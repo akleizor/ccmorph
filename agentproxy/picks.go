@@ -557,8 +557,14 @@ func pendingTTLFor(name string) time.Duration {
 	return pendingTTL
 }
 
-// sweepPending sweeps unanswered picks in every session's folder, and a folder
-// left empty; a flat pick from before the session folders existed goes too.
+func isSweepablePickFile(name string) bool {
+	return strings.HasSuffix(name, ".json") ||
+		(strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".tmp"))
+}
+
+// sweepPending sweeps unanswered picks and orphaned dot-temp artifacts in every
+// session's folder, and a folder left empty; a flat pick from before the session
+// folders existed goes too.
 func sweepPending(pending string, now time.Time) {
 	entries, err := os.ReadDir(pending)
 	if err != nil {
@@ -569,7 +575,7 @@ func sweepPending(pending string, now time.Time) {
 		if entry.IsDir() {
 			sweepWithTTL(path, now, pendingTTLFor)
 			os.Remove(path) // only when the sweep left it empty
-		} else if strings.HasSuffix(entry.Name(), ".json") {
+		} else if isSweepablePickFile(entry.Name()) {
 			if fi, err := entry.Info(); err == nil && fi.ModTime().Before(now.Add(-pendingTTLFor(entry.Name()))) {
 				os.Remove(path)
 			}
@@ -578,19 +584,20 @@ func sweepPending(pending string, now time.Time) {
 }
 
 func sweepWithTTL(dir string, now time.Time, ttl func(string) time.Duration) {
-	names, _ := filepath.Glob(filepath.Join(paths.GlobQuote(dir), "*.json"))
-	for _, n := range names {
-		if fi, err := os.Stat(n); err == nil && fi.ModTime().Before(now.Add(-ttl(filepath.Base(n)))) {
-			os.Remove(n)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !isSweepablePickFile(entry.Name()) {
+			continue
+		}
+		if fi, err := entry.Info(); err == nil && fi.ModTime().Before(now.Add(-ttl(entry.Name()))) {
+			os.Remove(filepath.Join(dir, entry.Name()))
 		}
 	}
 }
 
 func sweep(dir string, before time.Time) {
-	names, _ := filepath.Glob(filepath.Join(paths.GlobQuote(dir), "*.json"))
-	for _, n := range names {
-		if fi, err := os.Stat(n); err == nil && fi.ModTime().Before(before) {
-			os.Remove(n)
-		}
-	}
+	sweepWithTTL(dir, before, func(string) time.Duration { return 0 })
 }
