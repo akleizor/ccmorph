@@ -448,16 +448,31 @@ func dialectAuto(base, key, model string) (string, string, int) {
 	return declaredVerdict(data, model)
 }
 
+func verdictForDeclared(dialect string) (string, string, int) {
+	if dialect != "" {
+		return dialect, "declared supported_endpoints", 200
+	}
+	return "unusable", noInference + ": no per-model endpoint declaration or proven cache", 0
+}
+
 // declaredVerdict is the auto verdict a model's own row in an already-fetched
 // listing gives: the dialect it declares, or the no-inference verdict when it
 // declares none. It is what dialectAuto reads after its GET, so a classify pass
 // holding inventory's listing answers its fresh models without a second GET
 // (#598).
 func declaredVerdict(data []any, model string) (string, string, int) {
-	if dialect := declaredDialect(data, model); dialect != "" {
-		return dialect, "declared supported_endpoints", 200
+	return verdictForDeclared(declaredDialect(data, model))
+}
+
+func rowDialect(model string, endpoints []any) string {
+	for _, p := range endpointPrecedence {
+		for _, e := range endpoints {
+			if e == p[0] || p[1] == "gemini" && e == strings.Replace(p[0], "{model}", model, 1) {
+				return p[1]
+			}
+		}
 	}
-	return "unusable", noInference + ": no per-model endpoint declaration or proven cache", 0
+	return ""
 }
 
 // declaredDialect is dialectAuto's answer read from an already-fetched model
@@ -472,15 +487,37 @@ func declaredDialect(data []any, model string) string {
 			// The first row naming the model ends the search, declared or not.
 			return ""
 		}
-		for _, p := range endpointPrecedence {
-			for _, e := range r.endpoints {
-				if e == p[0] || p[1] == "gemini" && e == strings.Replace(p[0], "{model}", model, 1) {
-					return p[1]
-				}
-			}
+		if d := rowDialect(model, r.endpoints); d != "" {
+			return d
 		}
 	}
 	return ""
+}
+
+// declaredDialects indexes every model's declared dialect from an already-fetched
+// listing in one walkListing pass, preserving declaredDialect's exact per-model
+// precedence and first-nil-endpoints termination semantics.
+func declaredDialects(data []any) map[string]string {
+	if len(data) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(data))
+	stopped := make(map[string]bool)
+	for _, r := range walkListing(data, false) {
+		name, ok := r.id.(string)
+		if !ok || stopped[name] {
+			continue
+		}
+		if r.endpoints == nil {
+			stopped[name] = true
+			continue
+		}
+		if d := rowDialect(name, r.endpoints); d != "" {
+			out[name] = d
+			stopped[name] = true
+		}
+	}
+	return out
 }
 
 // listedModels is inventory's id list read from an already-fetched listing,
