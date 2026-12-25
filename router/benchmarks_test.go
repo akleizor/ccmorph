@@ -390,3 +390,33 @@ func TestBenchmarkCLIAndFallback(t *testing.T) {
 		t.Fatalf("missing worker usage: %v", row)
 	}
 }
+
+func TestReadBenchmarkIndexMemoizesUnchangedFileAndInvalidatesOnChange(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "benchmarks.json")
+	writeSnap := func(at string, score float64) {
+		t.Helper()
+		if err := writeJSON(path, BenchmarkSnapshot{
+			FetchedAt: at,
+			Models:    []BenchmarkEntry{{ID: "m1", Eng: &score}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeSnap("2026-01-01T00:00:00Z", 50)
+	first := readBenchmarkIndex(path)
+	if first == nil || first.at != "2026-01-01T00:00:00Z" {
+		t.Fatalf("first read = %+v", first)
+	}
+	second := readBenchmarkIndex(path)
+	if second != first {
+		t.Fatalf("expected unchanged file to reuse memoized *benchmarkIndex")
+	}
+
+	writeSnap("2026-01-02T00:00:00Z", 75)
+	third := readBenchmarkIndex(path)
+	if third == nil || third == first || third.at != "2026-01-02T00:00:00Z" {
+		t.Fatalf("updated file must invalidate memo: got %+v", third)
+	}
+}

@@ -554,7 +554,7 @@ func maintainRouterState() {
 	if entries, err := os.ReadDir(routerDir()); err == nil {
 		for _, de := range entries {
 			name := de.Name()
-			if !strings.HasPrefix(name, ".ledger-") && !strings.HasPrefix(name, ".router-") && !strings.HasPrefix(name, ".pools-") {
+			if !strings.HasPrefix(name, ".ledger-") && !strings.HasPrefix(name, ".router-") && !strings.HasPrefix(name, ".pools-") && !strings.HasPrefix(name, ".benchmarks-") {
 				continue
 			}
 			if info, err := de.Info(); err == nil && time.Since(info.ModTime()) > orphanTempAge {
