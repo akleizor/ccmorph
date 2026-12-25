@@ -424,6 +424,65 @@ func TestTranslatorForwardsConfiguredAffinityHeader(t *testing.T) {
 	}
 }
 
+func TestTranslatorAnthropicCountTokensPassthrough(t *testing.T) {
+	var gotPath, gotBody, gotKey, gotBeta string
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		gotKey = r.Header.Get("X-Api-Key")
+		gotBeta = r.Header.Get("Anthropic-Beta")
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"input_tokens":42}`)
+	}))
+	defer gw.Close()
+
+	s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+	cfg := Config{
+		Host:       "127.0.0.1",
+		APIKey:     "test-key",
+		Upstream:   gw.URL,
+		OpenAIBase: gw.URL + "/v1",
+		Models: []ModelRoute{
+			{Name: "m-anthropic", Dialect: "anthropic"},
+			{Name: "m-chat", Dialect: "chat"},
+		},
+	}
+	publish(t, s, cfg)
+
+	// Anthropic-dialect route forwards POST /v1/messages/count_tokens verbatim.
+	payload := `{"model":"m-anthropic","messages":[{"role":"user","content":"hello"}]}`
+	req := httptest.NewRequest("POST", "/v1/messages/count_tokens", strings.NewReader(payload))
+	req.Header.Set("X-Api-Key", cfg.APIKey)
+	req.Header.Set("Anthropic-Beta", "token-counting-2024-11-01")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != 200 || w.Body.String() != `{"input_tokens":42}` {
+		t.Fatalf("anthropic count_tokens: status=%d body=%q", w.Code, w.Body.String())
+	}
+	if gotPath != "/v1/messages/count_tokens" || gotBody != payload || gotKey != "test-key" || gotBeta != "token-counting-2024-11-01" {
+		t.Fatalf("upstream request mismatch: path=%q body=%q key=%q beta=%q", gotPath, gotBody, gotKey, gotBeta)
+	}
+
+	// Non-anthropic dialect still returns 404 unknown endpoint.
+	req2 := httptest.NewRequest("POST", "/v1/messages/count_tokens", strings.NewReader(`{"model":"m-chat","messages":[{"role":"user","content":"hi"}]}`))
+	req2.Header.Set("X-Api-Key", cfg.APIKey)
+	w2 := httptest.NewRecorder()
+	s.ServeHTTP(w2, req2)
+	if w2.Code != 404 || !strings.Contains(w2.Body.String(), "unknown endpoint") {
+		t.Fatalf("chat count_tokens: status=%d body=%q, want 404 unknown endpoint", w2.Code, w2.Body.String())
+	}
+
+	// Unknown model returns 404 unknown model.
+	req3 := httptest.NewRequest("POST", "/v1/messages/count_tokens", strings.NewReader(`{"model":"m-missing","messages":[{"role":"user","content":"hi"}]}`))
+	req3.Header.Set("X-Api-Key", cfg.APIKey)
+	w3 := httptest.NewRecorder()
+	s.ServeHTTP(w3, req3)
+	if w3.Code != 404 || !strings.Contains(w3.Body.String(), "unknown model") {
+		t.Fatalf("unknown model count_tokens: status=%d body=%q, want 404 unknown model", w3.Code, w3.Body.String())
+	}
+}
+
 func TestToolReplay(t *testing.T) {
 	const first = `{"id":"call_a","index":0,"function":{"name":"a","arguments":"{}"},"extra_content":{"google":{"thought_signature":"real"}}}`
 	const second = `{"id":"call_b","index":0,"function":{"name":"b","arguments":"{}"}}`
