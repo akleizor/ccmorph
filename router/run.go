@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -414,9 +415,6 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		o.Out, o.Status = w.out, w.status
 		if cf.Cause != CauseNone {
 			failText := w.answer + "\n" + w.errText + "\n" + w.apiError
-			if hint := completeClassified(c, job, failText, cf, turnUsage{}, startedAt); hint != "" {
-				o.Hints = append(o.Hints, hint)
-			}
 			upd := Row{"outcome": "error", "failure": cf.LegacyKind, "failure_cause": string(cf.Cause), "exit_code": w.status}
 			if cf.Scope != ScopeNone {
 				upd["failure_scope"] = string(cf.Scope)
@@ -424,7 +422,9 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			if cf.Phase != "" {
 				upd["exec_phase"] = string(cf.Phase)
 			}
-			ledgerUpdate(job, upd)
+			if hint := completeClassifiedWith(c, job, failText, cf, turnUsage{}, startedAt, upd); hint != "" {
+				o.Hints = append(o.Hints, hint)
+			}
 			attempts = append(attempts, fmt.Sprintf("%s/%s: %s (exit %d)", d.Pick.Profile, d.Pick.Model, cf.LegacyKind, w.status))
 			if last := strings.TrimSpace(w.answer + "\n" + w.errText); last != "" {
 				attempts = append(attempts, "worker said:\n"+last)
@@ -439,8 +439,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			}
 			continue
 		}
-		completeClassified(c, job, w.answer, ClassifiedFailure{}, w.usage, startedAt)
-		ledgerUpdate(job, Row{"exit_code": w.status})
+		completeClassifiedWith(c, job, w.answer, ClassifiedFailure{}, w.usage, startedAt, Row{"exit_code": w.status})
 		return o
 	}
 	if !o.Aborted {
@@ -960,13 +959,11 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 }
 
 func completeClassified(c Config, id, text string, cf ClassifiedFailure, usage turnUsage, startedAt float64) string {
-	var row Row
-	for _, r := range readRows(ledgerPath()) {
-		if r.matches(id) {
-			row = r
-			break
-		}
-	}
+	return completeClassifiedWith(c, id, text, cf, usage, startedAt, nil)
+}
+
+func completeClassifiedWith(c Config, id, text string, cf ClassifiedFailure, usage turnUsage, startedAt float64, extra Row) string {
+	row := findLedgerRow(id)
 	if row == nil {
 		return ""
 	}
@@ -999,6 +996,7 @@ func completeClassified(c Config, id, text string, cf ClassifiedFailure, usage t
 		for k, v := range usage.fields(model) {
 			dst[k] = v
 		}
+		maps.Copy(dst, extra)
 		ledgerUpdate(id, dst)
 	}
 	settle := func(dst Row) { settleWith(dst, 0) }

@@ -644,7 +644,7 @@ func accept(args []string, stdout, stderr io.Writer) int {
 	// one whose answer the caller got. Only accept reads caller_id: a hook's
 	// tool or agent id never settles a dispatch row.
 	id := words[0]
-	found, err := ledgerRewrite(func(r Row) bool { return r["caller_id"] == id || r["id"] == id }, true, fields)
+	found, err := ledgerRewrite(id, func(r Row) bool { return r["caller_id"] == id || r["id"] == id }, true, fields)
 	if err != nil {
 		fmt.Fprintf(stderr, "ccmorph: router: could not record %s: %v\n", id, err)
 		return 1

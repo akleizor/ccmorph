@@ -151,3 +151,28 @@ func TestALockThatCannotBeOpenedRefusesTheWriteInsteadOfRunningItUnlocked(t *tes
 		t.Fatal("kind 16: withLock ran its write unlocked — the blocking lock could not be taken safely, so the work escaped the deadline that was supposed to bound it; fix: refuse the write when the lock cannot be acquired inside the absolute deadline")
 	}
 }
+
+func TestFindAndUpdateLedgerRowHandlesPlainSubstringAndEscapedIDs(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	ledgerAppend(Row{"id": "other-1", "brief": "mentions job-42 in prose"})
+	ledgerAppend(Row{"id": "job-42", "profile": "gw", "model": "m1"})
+	ledgerAppend(Row{"id": `esc<a&b>"1`, "profile": "gw", "model": "m2"})
+
+	got := findLedgerRow("job-42")
+	if got == nil || got["id"] != "job-42" || got["model"] != "m1" {
+		t.Fatalf("findLedgerRow(job-42) = %v, want id=job-42 model=m1", got)
+	}
+	if !ledgerUpdate("job-42", Row{"outcome": "completed", "exit_code": 0}) {
+		t.Fatal("ledgerUpdate(job-42) returned false")
+	}
+	if esc := findLedgerRow(`esc<a&b>"1`); esc == nil || esc["model"] != "m2" {
+		t.Fatalf("findLedgerRow(escaped) = %v, want model=m2", esc)
+	}
+	if !ledgerUpdate(`esc<a&b>"1`, Row{"outcome": "completed"}) {
+		t.Fatal("ledgerUpdate(escaped) returned false")
+	}
+	rows := readRows(ledgerPath())
+	if len(rows) != 3 || rows[0]["outcome"] != nil || rows[1]["outcome"] != "completed" || rows[2]["outcome"] != "completed" {
+		t.Fatalf("unexpected ledger rows after updates: %v", rows)
+	}
+}
