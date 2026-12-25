@@ -1124,3 +1124,55 @@ func TestPostToolUseFailureSettlesHealthLeasesAndInterrupts(t *testing.T) {
 		t.Fatalf("non-Agent PostToolUseFailure produced output: %q", out.String())
 	}
 }
+
+func TestPreToolUseReusesClassificationOnProbeLeaseRetry(t *testing.T) {
+	root := hookEnv(t, true)
+	gateProfile(t, root)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "profiles", "gate"))
+	t.Setenv(modelid.TierEnvKey("sonnet"), "claude-sonnet-5-5")
+	t.Setenv(modelid.TierEnvKey("haiku"), "deepseek-v4.1-flash")
+	quotaSnapshot(t, map[string]float64{"gate": 0.5})
+
+	// Seed claude-sonnet-5-5 in half-open probe state and pre-claim its probe
+	// lease from a racing sibling right when Decide runs, forcing PreToolUse's
+	// probe-lease contention retry loop onto attempt 1.
+	now := nowSec()
+	seedHalfOpenProbe(t, "gate/claude-sonnet-5-5", now)
+
+	var classifyCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Questions map[string]any `json:"questions"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, classify := body.Questions["domain"]; classify {
+			if classifyCalls.Add(1) == 1 {
+				// Simulate a sibling claiming the half-open probe lease between
+				// Decide's read and deliver()'s claimProbeLeases on attempt 0.
+				_ = claimProbeLeaseKeys([]string{"gate/claude-sonnet-5-5"}, nowSec())
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{
+			"domain": map[string]string{"choice": "code"}, "tier": map[string]string{"choice": "mid"},
+		}})
+	}))
+	defer srv.Close()
+
+	cfg := fmt.Sprintf(`{"enabled":true,"order":["claude-sonnet-5-5","deepseek-v4.1-flash"],"decider":{"url":%q}}`, srv.URL)
+	if err := os.WriteFile(ConfigPath(), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	PreToolUse(strings.NewReader(agentCall), &out)
+	if !strings.Contains(out.String(), `"model":"haiku"`) {
+		t.Fatalf("expected retry to fall back to haiku after contested sonnet probe lease, got: %s", out.String())
+	}
+	if got := classifyCalls.Load(); got != 1 {
+		t.Fatalf("decider classification POSTs = %d, want 1 across probe-lease retry", got)
+	}
+	rows := readRows(ledgerPath())
+	if len(rows) == 0 || rows[len(rows)-1]["tier_source"] != "decider" {
+		t.Fatalf("expected retry ledger row to preserve tier_source=decider, got: %+v", rows)
+	}
+}
