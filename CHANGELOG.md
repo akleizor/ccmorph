@@ -7,6 +7,16 @@
 
 ## Unreleased
 
+## v0.6.58 — 2026-12-25
+
+### Changed
+
+- `router`, `quota`: separate permanent capability mismatches (`(profile, model)` and `(profile, model, effort)`, invalidated on `.conf` mtime change or after 7 days) from transient availability (`unavailable/` with timestamp-guarded clearing, single-probe cooldown leases, per-cause streaks, and locked maintenance), unify profile/route/pin eligibility with fresh `401`/"not signed in" auth gating and stale-cache pin safety, classify failures by typed cause/scope/execution phase (never failing over or poisoning models on caller/request `400` errors), support dynamic quota window durations (`duration_seconds` and `<N>(m|h|d|w)`), and group `ccmorph router report` by `dispatch_id` with `preflight_rejected` telemetry (#1792).
+
+### Fixed
+
+- `router`: bound non-spent subscription `429` lockouts to escalating backoff instead of locking until a multi-day weekly reset, and clear stale subscription quota lockouts via revision-checked compare-and-delete when a fresh live sweep proves every covering window is below 100% (#1786).
+
 ## v0.6.57 — 2026-12-25
 
 ### Fixed
