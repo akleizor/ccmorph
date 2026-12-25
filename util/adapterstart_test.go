@@ -8,15 +8,22 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
 
 // fakeCore writes a stub `core adapter` script answering with body.
+// Holding syscall.ForkLock across the open+write+close prevents a concurrent
+// t.Parallel() fork/exec on Linux from inheriting the open write fd and causing
+// ETXTBSY when the script is executed immediately (golang/go#22315).
 func fakeCore(t *testing.T, body string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "core")
-	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+	syscall.ForkLock.Lock()
+	err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755)
+	syscall.ForkLock.Unlock()
+	if err != nil {
 		t.Fatal(err)
 	}
 	return p
