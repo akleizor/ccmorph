@@ -310,7 +310,7 @@ func TestCapabilityInvalidatedWhenProfileConfChanges(t *testing.T) {
 
 func TestStaleCompletionDoesNotClearNewerOutage(t *testing.T) {
 	hookEnv(t, true)
-	markBackoff("gw/m1", 200, "quota")
+	markBackoffWithMin("gw/m1", 200, "quota", 0)
 	// Worker started at t=100 (before the outage at t=200) completes: must NOT clear.
 	clearUnavailableAfter("gw/m1", 100)
 	if !isAvailabilityBlocked("gw/m1", 210) {
@@ -326,13 +326,13 @@ func TestStaleCompletionDoesNotClearNewerOutage(t *testing.T) {
 func TestProbeLeasePreventsThunderingHerdAfterCooldownExpiry(t *testing.T) {
 	hookEnv(t, true)
 	t0 := 1_700_000_000.0
-	until := markBackoff("gw/m1", t0, "error")
+	until := markBackoffWithMin("gw/m1", t0, "error", 0)
 	// Immediately after cooldown expires, first probe claims a short lease.
 	probeAt := until + 1
 	if isAvailabilityBlocked("gw/m1", probeAt) {
 		t.Fatalf("route should be open for the first probe at %v", probeAt)
 	}
-	claimProbeLease("gw/m1", probeAt)
+	claimProbeLeaseKeys([]string{"gw/m1"}, probeAt)
 	// Concurrent second caller sees the lease and avoids thundering herd.
 	if !isAvailabilityBlocked("gw/m1", probeAt+1) {
 		t.Fatalf("expected active probe lease to block concurrent callers")
@@ -346,13 +346,13 @@ func TestProbeLeasePreventsThunderingHerdAfterCooldownExpiry(t *testing.T) {
 func TestBackoffCauseSwitchResetsStreak(t *testing.T) {
 	hookEnv(t, true)
 	t0 := 1_700_000_000.0
-	u1 := markBackoff("gw/m1", t0, "timeout")
-	u2 := markBackoff("gw/m1", u1+10, "timeout")
+	u1 := markBackoffWithMin("gw/m1", t0, "timeout", 0)
+	u2 := markBackoffWithMin("gw/m1", u1+10, "timeout", 0)
 	if rec := readUnavailable("gw/m1"); rec.Streak != 2 {
 		t.Fatalf("timeout streak = %d, want 2", rec.Streak)
 	}
 	// Switching to a different failure cause starts a fresh streak (15m, not 4h).
-	u3 := markBackoff("gw/m1", u2+10, "quota")
+	u3 := markBackoffWithMin("gw/m1", u2+10, "quota", 0)
 	rec := readUnavailable("gw/m1")
 	if rec.Streak != 1 || rec.Reason != "quota" {
 		t.Fatalf("cause switch rec = %+v, want streak=1 reason=quota", rec)

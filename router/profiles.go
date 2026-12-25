@@ -703,14 +703,6 @@ func splitPoolName(name string) (base, pool string, isPool bool) {
 	return base, pool, isPool && base != "" && pool != ""
 }
 
-// quotaPools splits a provider profile whose non-display-only quota windows
-// partition its models into 2+ disjoint pools (e.g. agy's "Gemini Models" and
-// "Claude and GPT models") with no profile-wide window. Returns nil for single-
-// pool profiles (Claude subscriptions, Codex, budgets, APIs) so they stay whole.
-func quotaPools(e quota.Entry) []quotaPool {
-	return assignStableSlugs(extractPoolGroups(e), nil)
-}
-
 // cachedPoolIDs returns the split pool IDs ("<base>:<slug>") known for base
 // from pools.json, falling back to the cached quota snapshot without ever
 // triggering a network fetch or background refresh.

@@ -499,7 +499,7 @@ func TestNonAvailabilityOutcomesReleaseProbeLease(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			claimProbeLease(key, now)
+			claimProbeLeaseKeys([]string{key}, now)
 			if !isAvailabilityBlocked(key, now) {
 				t.Fatal("precondition: probe lease should block key")
 			}
