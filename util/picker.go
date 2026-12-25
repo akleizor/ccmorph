@@ -388,27 +388,65 @@ func orDefault(s, d string) string {
 	return s
 }
 
-// LaunchWindow is the one-run window facts a launch needs, six fields: the launched
-// model's record (4 fields), the route ceiling, the saved auto-compact budget; every
-// fact falls through on its own. It reads the profile through the environment's
-// state dir and MODEL_WINDOW_PROFILE_CONF, as the resolver does.
-func LaunchWindow(profile, model string, sources []string) []string {
+// LaunchWindow returns the one-run window facts a launch needs in a single pass
+// over the profile conf and merged settings: six fields (the launched model's
+// 4-field record, the route ceiling, the saved auto-compact budget) and, when
+// withModelWindows is true, the per-model autoCompactWindow map (>= 100,000
+// tokens) for every offered non-Claude, non-tier model plus the launched model.
+// Reads the profile through the environment's state dir and MODEL_WINDOW_PROFILE_CONF.
+func LaunchWindow(profile, model string, sources []string, withModelWindows bool) ([]string, map[string]int64) {
 	fields := make([]string, 6)
 	doc := settingscompose.MergedView(sources)
-	if model != "" {
-		copy(fields[0:4], ctxwindow.Resolve(profile, model).Fields())
+	path, pathErr := ctxwindow.ProfilePath(profile)
+	var inputs *ctxwindow.Inputs
+	if pathErr == nil {
+		inputs = ctxwindow.LoadInputs(path)
+	} else {
+		inputs = ctxwindow.NewInputs(nil)
 	}
-	values, _ := ctxwindow.ProfileWindows(profile)
+	var launchedRec ctxwindow.Record
+	if model != "" {
+		launchedRec = inputs.Resolve(model)
+		copy(fields[0:4], launchedRec.Fields())
+	}
+	var values map[string]int64
+	if pathErr == nil {
+		values = inputs.Windows()
+	}
+	wantModelWindows := withModelWindows && pathErr == nil
+	var modelWindows map[string]int64
+	recordModelWindow := func(m string, rec ctxwindow.Record) {
+		if !rec.Unprobed && rec.Window >= 100_000 {
+			if modelWindows == nil {
+				modelWindows = map[string]int64{}
+			}
+			modelWindows[m] = rec.Window
+		}
+	}
+	if wantModelWindows && model != "" {
+		if m := modelid.CutWindowMarker(strings.TrimSpace(model)); m != "" && !strings.HasPrefix(m, "claude-") && !modelid.IsTier(m) {
+			rec := launchedRec
+			if m != model {
+				rec = inputs.Resolve(m)
+			}
+			recordModelWindow(m, rec)
+		}
+	}
 	var best int64
 	models, _ := getKey(doc, "availableModels").([]any)
 	for _, mv := range models {
-		m, ok := mv.(string)
+		raw, ok := mv.(string)
 		if !ok {
 			continue
 		}
-		m = modelid.CutWindowMarker(m)
-		if strings.HasPrefix(m, "claude-") || modelid.IsTier(m) {
+		m := modelid.CutWindowMarker(strings.TrimSpace(raw))
+		if m == "" || strings.HasPrefix(m, "claude-") || modelid.IsTier(m) {
 			continue
+		}
+		if wantModelWindows {
+			if _, done := modelWindows[m]; !done {
+				recordModelWindow(m, inputs.Resolve(m))
+			}
 		}
 		if w := values[m]; w > best {
 			best = w
@@ -420,46 +458,5 @@ func LaunchWindow(profile, model string, sources []string) []string {
 	if v, has := doc.Get("autoCompactWindow"); has && settingscompose.ACWValid(v) {
 		fields[5] = acwString(v)
 	}
-	return fields
-}
-
-// LaunchModelWindows resolves the per-model autoCompactWindow map (>= 100,000
-// tokens) for every offered non-Claude, non-tier model plus the launched model
-// itself (when non-Claude and sized). Reads the profile through the environment's
-// state dir and MODEL_WINDOW_PROFILE_CONF, as LaunchWindow does.
-func LaunchModelWindows(profile, launched string, sources []string) map[string]int64 {
-	path, err := ctxwindow.ProfilePath(profile)
-	if err != nil {
-		return nil
-	}
-	inputs := ctxwindow.LoadInputs(path)
-	doc := settingscompose.MergedView(sources)
-	out := map[string]int64{}
-	add := func(raw string) {
-		m := modelid.CutWindowMarker(strings.TrimSpace(raw))
-		if m == "" || strings.HasPrefix(m, "claude-") || modelid.IsTier(m) {
-			return
-		}
-		if _, done := out[m]; done {
-			return
-		}
-		rec := inputs.Resolve(m)
-		if !rec.Unprobed && rec.Window >= 100_000 {
-			out[m] = rec.Window
-		}
-	}
-	if launched != "" {
-		add(launched)
-	}
-	if models, ok := getKey(doc, "availableModels").([]any); ok {
-		for _, mv := range models {
-			if s, ok := mv.(string); ok {
-				add(s)
-			}
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	return fields, modelWindows
 }

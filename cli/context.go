@@ -106,7 +106,7 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 		}
 		// The probe sizes the window the engine sizes, so it cuts the marker
 		// where the engine does (modelid.CutWindowMarker), anywhere in the id.
-		plw = l.launchWindow(name, modelid.CutWindowMarker(pmodel))
+		plw, modelACW = l.launchWindow(name, modelid.CutWindowMarker(pmodel), needsAdapter || isProvider)
 		plwRan = true
 		pwin := ""
 		if pmodel != "" {
@@ -118,9 +118,6 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 					pwin = field(plw, 1)
 				}
 			}
-		}
-		if needsAdapter || isProvider {
-			modelACW = l.launchModelWindows(name, modelid.CutWindowMarker(pmodel))
 		}
 		pseed := ""
 		if pwin != "" && !strings.HasPrefix(pmodel, "claude-") {
@@ -183,12 +180,10 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 			pceil = engineInt(v)
 		}
 	}
-	saved := ""
-	if plwRan {
-		saved = field(plw, 6)
-	} else {
-		saved = field(l.launchWindow(name, ""), 6)
+	if !plwRan {
+		plw, _ = l.launchWindow(name, "", false)
 	}
+	saved := field(plw, 6)
 	envACW, _ := envGet(penv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
 	userACW := util.EffectiveACW(envACW, saved, "")
 	pacw := userACW

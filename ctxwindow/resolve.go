@@ -147,6 +147,8 @@ type Inputs struct {
 	haveMapping   bool
 	doc           obj
 	haveDoc       bool
+	manual        map[string]int64
+	haveManual    bool
 	values        map[string]int64
 	haveValues    bool
 	sources       map[string]obj
@@ -173,6 +175,7 @@ func LoadInputs(path string) *Inputs {
 func (in *Inputs) Preload() {
 	in.endpointRows()
 	in.modelMap()
+	in.manualValues()
 	in.discoveredDoc()
 	if routed(in.fields) {
 		in.catalogueModels()
@@ -213,6 +216,22 @@ func (in *Inputs) discoveredValues() map[string]int64 {
 		in.values = valuesOf(in.discoveredDoc())
 	}
 	return in.values
+}
+
+func (in *Inputs) manualValues() map[string]int64 {
+	if !in.haveManual {
+		in.haveManual = true
+		in.manual = ManualValues(in.fields)
+	}
+	return in.manual
+}
+
+// Windows is the profile's discovered and manual windows, manual winning,
+// built from the already-loaded conf fields without re-reading the file.
+func (in *Inputs) Windows() map[string]int64 {
+	out := maps.Clone(in.discoveredValues())
+	maps.Copy(out, in.manualValues())
+	return out
 }
 
 // discoveredSources is the provenance table, built once from the cached doc.
@@ -342,7 +361,7 @@ func (in *Inputs) Resolve(model string) Record {
 	bare := modelid.TrimWindowMarker(model)
 	// The served id sizes the session; the requested id stays what the client sees.
 	target := in.mappedTarget(bare)
-	manual := ManualValues(fields)
+	manual := in.manualValues()
 	// An explicit pin wins, on the requested id first (as written, then bare:
 	// a pin may be saved under the marked spelling) and then on the served id.
 	window, have := manual[model]
