@@ -699,6 +699,13 @@ func (p *launchPolicy) runWorker(ctx context.Context, pick *Option, prompt, cwd,
 	case err := <-done:
 		if ee, ok := err.(*exec.ExitError); ok {
 			w.status = ee.ExitCode()
+			if w.status < 0 {
+				if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+					w.status = 128 + int(ws.Signal())
+				} else {
+					w.status = 1
+				}
+			}
 		} else if err != nil {
 			w.status = 1
 		}
@@ -871,7 +878,7 @@ var (
 	cliErrorPrefix = regexp.MustCompile(`(?i)^\s*(?:(?:api )?(?:error|failed)\s*:|monthly budget cap\b)`)
 	// A provider balance is shared: unlike an ordinary rate limit, "insufficient
 	// balance" means no model behind that account can serve anything.
-	balanceExhausted = regexp.MustCompile(`(?i)\binsufficient[\s_-]+(?:balance|funds?)\b|\b(?:no|zero|empty)\s+(?:account\s+)?balance\b|\bout\s+of\s+(?:balance|credits?|funds?)\b|\b(?:account\s+)?balance\b[^.\n]{0,24}\b(?:too\s+low|low|exhausted|depleted|empty|zero)\b|\b(?:credits?|funds?)\s+(?:are\s+|is\s+)?(?:exhausted|depleted|too\s+low|empty|zero)\b|\btop\s+up\s+(?:your\s+)?(?:account|balance|credits?)\b`)
+	balanceExhausted = regexp.MustCompile(`(?i)\binsufficient[\s_-]+(?:balance|funds?|credits?)\b|\b(?:no|zero|empty)\s+(?:account\s+)?balance\b|\bout\s+of\s+(?:balance|credits?|funds?)\b|\b(?:account\s+)?balance\b[^.\n]{0,24}\b(?:too\s+low|low|exhausted|depleted|empty|zero)\b|\b(?:credits?|funds?)\s+(?:are\s+|is\s+)?(?:exhausted|depleted|too\s+low|empty|zero)\b|\btop\s+up\s+(?:your\s+)?(?:account|balance|credits?)\b`)
 )
 
 // hardFailure detects structured protocol/transport failures (HTTP 429/401/403,

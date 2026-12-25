@@ -395,10 +395,20 @@ func PostToolUse(in io.Reader, w io.Writer) {
 	if failed {
 		errText = hookFailureText(text, resp["error"], ev.Error)
 	}
-	hard := classifyFailure(c, errText, failed, status)
+	hard := classifyHookFailure(c, errText, failed, status)
 	if hint := completeWithUsage(c, ev.ToolUseID, errText, hard, responseUsage(resp)); hint != "" {
 		hookOut(w, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PostToolUse", "additionalContext": hint}})
 	}
+}
+
+// classifyHookFailure skips the empty-text failure verdict when the hook
+// reports a non-error completion with no trailing assistant text (matching
+// classifyWorkerFailure's blank-answer success guard).
+func classifyHookFailure(c Config, text string, failed bool, status string) string {
+	if !failed && strings.TrimSpace(text) == "" && (status == "" || status == "<nil>" || status == "completed") {
+		return ""
+	}
+	return classifyFailure(c, text, failed, status)
 }
 
 // SubagentStop joins a background agent's final answer to its route.
@@ -432,7 +442,7 @@ func SubagentStop(in io.Reader, w io.Writer) {
 	if failed {
 		errText = hookFailureText(text, ev.Error)
 	}
-	hard := classifyFailure(c, errText, failed, ev.Status)
+	hard := classifyHookFailure(c, errText, failed, ev.Status)
 	// The agent's binding stays: Claude Code can resume a stopped agent under
 	// the same id, and its transcript holds the pick's reasoning blocks, which
 	// only the pick's endpoint accepts. The run dir goes with the run, and the
