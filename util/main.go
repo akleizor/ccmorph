@@ -25,6 +25,7 @@ var verbs = map[string]verb{
 	"fpath-bound":            fpathBoundVerb,
 	"rc-conf":                rcConf,
 	"rc-probe":               rcProbe,
+	"rc-bridge-refusal":      rcBridgeRefusal,
 }
 
 // Register adds verbs this package cannot reach itself. `util` sits above

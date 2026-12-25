@@ -7049,6 +7049,273 @@ def test_the_last_word_going_away_forgets_its_failure_mark(tmp_path, monkeypatch
     assert sw.failed == {}
 
 
+def test_bridge_refusal_parks_a_word_for_an_hour_and_says_it_once(tmp_path, monkeypatch, capsys):
+    """GH-1813: a session word naming a profile whose bridge cannot start was
+    re-handed on every tick, a --switch --rehand child every backoff forever.
+    The supervisor now asks the core before dispatching it, parks it, and says
+    why once instead of bringing the same doomed child up for an hour."""
+    m = load()
+    w = _switcher(m, monkeypatch, tmp_path)
+    w.edge("gateway", 500)
+    m.INFERENCE.write_text("route\n")
+    m.WANTED.write_text("\n")
+    m.SESSION_WORDS.mkdir(parents=True, exist_ok=True)
+    (m.SESSION_WORDS / "cse_a").write_text("agy\n")
+    why = "no auth directory for 'agy' — run: ccmorph login agy"
+    refusal = {"agy": why}
+    monkeypatch.setattr(m, "provider_start_refusal", lambda word: refusal.get(word, ""), raising=False)
+    sw = m.Switcher()
+    sw.reload("")
+    capsys.readouterr()                               # setup log is not the park line
+    for t in range(0, 3601, 30):                      # one simulated hour, half-minute ticks
+        sw.tend(t)
+        if w.children and w.children[-1].rc is None:
+            w.finish(w.children[-1], rc_=1)           # a real refused switch fails too
+    out = capsys.readouterr().out
+    assert w.children == []                           # not one doomed --rehand child
+    assert sw.refused == {"agy": why}
+    said = [line for line in out.splitlines() if "agy" in line]
+    assert len(said) == 1 and "cannot start" in said[0] and why in said[0]
+
+
+def test_bridge_refusal_does_not_starve_an_allowed_word(tmp_path, monkeypatch, capsys):
+    """GH-1813: a refused word is parked, not in charge: another session's word
+    is still dispatched, held, and re-handed after a proxy restart."""
+    m = load()
+    w = _switcher(m, monkeypatch, tmp_path)
+    w.edge("gateway", 500)
+    m.INFERENCE.write_text("route\n")
+    m.WANTED.write_text("\n")
+    m.SESSION_WORDS.mkdir(parents=True, exist_ok=True)
+    (m.SESSION_WORDS / "cse_a").write_text("agy\n")
+    (m.SESSION_WORDS / "cse_b").write_text("kimi\n")
+    why = "no auth directory for 'agy' — run: ccmorph login agy"
+    refusal = {"agy": why}
+    monkeypatch.setattr(m, "provider_start_refusal", lambda word: refusal.get(word, ""), raising=False)
+    sw = m.Switcher()
+    sw.reload("")
+    capsys.readouterr()
+    sw.tend(0)
+    assert [c.word for c in w.children] == ["kimi"] and w.children[0].rehand
+    w.finish(w.children[0])
+    sw.tend(1)
+    assert len(w.children) == 1 and sw.refused == {"agy": why}
+    w.proxy_restart(500)                              # agy is still refused; kimi still needs its endpoint
+    sw.tend(2)
+    assert [c.word for c in w.children] == ["kimi", "kimi"]
+    w.finish(w.children[1])
+    for t in range(3, 8):
+        sw.tend(t)
+    out = capsys.readouterr().out
+    assert [c.word for c in w.children] == ["kimi", "kimi"]
+    assert out.count("agy cannot start") == 1         # consulted every tick, said once
+
+
+def test_bridge_refusal_retries_only_after_the_refusal_clears(tmp_path, monkeypatch, capsys):
+    """GH-1813: a parked word stays parked while the refusal stands and is tried
+    again on the tick after it clears (a login)."""
+    m = load()
+    w = _switcher(m, monkeypatch, tmp_path)
+    w.edge("gateway", 500)
+    m.INFERENCE.write_text("route\n")
+    m.WANTED.write_text("\n")
+    m.SESSION_WORDS.mkdir(parents=True, exist_ok=True)
+    (m.SESSION_WORDS / "cse_a").write_text("agy\n")
+    why = "no auth directory for 'agy' — run: ccmorph login agy"
+    refusal = {"agy": why}
+    monkeypatch.setattr(m, "provider_start_refusal", lambda word: refusal.get(word, ""), raising=False)
+    sw = m.Switcher()
+    sw.reload("")
+    sw.tend(0)
+    for t in range(1, 5):
+        sw.tend(t)
+    assert w.children == [] and sw.refused == {"agy": why}
+    refusal.clear()                                   # ccmorph login agy made the bridge startable
+    sw.tend(5)
+    assert [c.word for c in w.children] == ["agy"]
+    assert w.children[0].rehand and sw.refused == {}
+    w.finish(w.children[0])
+    for t in range(6, 10):
+        sw.tend(t)
+    assert [c.word for c in w.children] == ["agy"]    # held: not handed again
+
+
+def test_bridge_refusal_re_evaluates_the_words_when_the_word_set_changes(tmp_path, monkeypatch, capsys):
+    """GH-1813: a session word change re-evaluates every word against the current
+    refusal; the refused word stays parked while a new word is served, and its
+    mark is dropped when no session names it any more."""
+    m = load()
+    w = _switcher(m, monkeypatch, tmp_path)
+    w.edge("gateway", 500)
+    m.INFERENCE.write_text("route\n")
+    m.WANTED.write_text("\n")
+    m.SESSION_WORDS.mkdir(parents=True, exist_ok=True)
+    (m.SESSION_WORDS / "cse_a").write_text("agy\n")
+    (m.SESSION_WORDS / "cse_b").write_text("kimi\n")
+    why = "no auth directory for 'agy' — run: ccmorph login agy"
+    refusal = {"agy": why}
+    monkeypatch.setattr(m, "provider_start_refusal", lambda word: refusal.get(word, ""), raising=False)
+    sw = m.Switcher()
+    sw.reload("")
+    sw.tend(0)
+    assert [c.word for c in w.children] == ["kimi"]
+    w.finish(w.children[0])
+    sw.tend(1)
+    (m.SESSION_WORDS / "cse_c").write_text("codex\n")  # new word: agy is still refused
+    sw.tend(2)
+    assert [c.word for c in w.children] == ["kimi", "codex"]
+    w.finish(w.children[1])
+    sw.tend(3)
+    assert [c.word for c in w.children] == ["kimi", "codex"] and sw.refused == {"agy": why}
+    (m.SESSION_WORDS / "cse_a").write_text("kimi\n")   # agy is named no more: its mark goes
+    sw.tend(4)
+    assert sw.refused == {} and [c.word for c in w.children] == ["kimi", "codex"]
+    (m.SESSION_WORDS / "cse_a").write_text("agy\n")    # named again, still refused: parked again
+    sw.tend(5)
+    assert sw.refused == {"agy": why} and [c.word for c in w.children] == ["kimi", "codex"]
+    for name in ("cse_a", "cse_b", "cse_c"):           # no word at all: no refusal kept
+        (m.SESSION_WORDS / name).unlink()
+    sw.tend(6)
+    assert sw.refused == {} and [c.word for c in w.children] == ["kimi", "codex"]
+
+
+def test_bridge_refusal_core_unavailable_is_not_a_refusal(tmp_path, monkeypatch, capsys):
+    """GH-1813: a core that cannot be asked is unknown (None), not a successful
+    empty answer; it must not be read as a refusal of every word, and the failed
+    question is said once per word."""
+    m = load()
+
+    def unavailable(*args, **kw):
+        raise m.CoreUnavailable("core is not there")
+
+    real = m.core_line
+    monkeypatch.setattr(m, "core_line", unavailable)
+    assert m.provider_start_refusal("agy") is None
+    assert m.provider_start_refusal("agy") is None
+    assert capsys.readouterr().out.count("cannot ask whether agy can start") == 1
+    monkeypatch.setattr(m, "core_line", lambda *a, **kw: "")   # the core answered again
+    assert m.provider_start_refusal("agy") == ""
+    monkeypatch.setattr(m, "core_line", unavailable)
+    assert m.provider_start_refusal("agy") is None             # a later outage is said once more
+    assert capsys.readouterr().out.count("cannot ask whether agy can start") == 1
+    monkeypatch.setattr(m, "core_line", real)                  # any non-zero exit is unknown too
+    fake = tmp_path / "ccmorph-core"
+    fake.write_text("#!/bin/sh\nexit 1\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(m, "CORE", fake)
+    assert m.provider_start_refusal("agy") is None
+
+
+def test_bridge_refusal_failed_query_does_not_clear_a_known_refusal(tmp_path, monkeypatch, capsys):
+    """GH-1813: a failed refusal query is not evidence that the refusal cleared.
+    A word already parked stays parked while the core cannot be asked, is not
+    said again, and is handed only once the core answers that it may start."""
+    m = load()
+    w = _switcher(m, monkeypatch, tmp_path)
+    w.edge("gateway", 500)
+    m.INFERENCE.write_text("route\n")
+    m.WANTED.write_text("\n")
+    m.SESSION_WORDS.mkdir(parents=True, exist_ok=True)
+    (m.SESSION_WORDS / "cse_a").write_text("agy\n")
+    why = "no auth directory for 'agy' — run: ccmorph login agy"
+    answer = [why]
+
+    def ask(*args, **kw):
+        if isinstance(answer[0], BaseException):
+            raise answer[0]
+        return answer[0]
+
+    monkeypatch.setattr(m, "core_line", ask)
+    sw = m.Switcher()
+    sw.reload("")
+    capsys.readouterr()
+    sw.tend(0)
+    assert w.children == [] and sw.refused == {"agy": why}
+    capsys.readouterr()                               # the first park line is not this tick's
+    answer[0] = m.CoreUnavailable("refusal query timed out")
+    sw.tend(1)
+    assert w.children == [] and sw.refused == {"agy": why}
+    out = capsys.readouterr().out
+    assert out.count("agy cannot start") == 0
+    assert out.count("cannot ask whether agy can start") == 1
+    answer[0] = ""                                    # login made the bridge startable
+    sw.tend(2)
+    assert [c.word for c in w.children] == ["agy"] and sw.refused == {}
+    w.finish(w.children[0])
+    sw.tend(3)
+    assert [c.word for c in w.children] == ["agy"] and sw.refused == {}
+
+
+def test_bridge_refusal_unavailable_core_does_not_park_every_word(tmp_path, monkeypatch, capsys):
+    """GH-1813: when the core cannot be asked the ordinary bring-up still runs
+    for every word; a real failure just gets its ordinary backoff, not a park."""
+    m = load()
+    w = _switcher(m, monkeypatch, tmp_path)
+    w.edge("gateway", 500)
+    m.INFERENCE.write_text("route\n")
+    m.WANTED.write_text("\n")
+    m.SESSION_WORDS.mkdir(parents=True, exist_ok=True)
+    (m.SESSION_WORDS / "cse_a").write_text("agy\n")
+    (m.SESSION_WORDS / "cse_b").write_text("kimi\n")
+
+    def unavailable(*args, **kw):
+        raise m.CoreUnavailable("core is not there")
+
+    monkeypatch.setattr(m, "core_line", unavailable)
+    sw = m.Switcher()
+    sw.reload("")
+    capsys.readouterr()
+    sw.tend(0)
+    assert [c.word for c in w.children] == ["agy"] and sw.refused == {}
+    w.finish(w.children[0], rc_=1)
+    sw.tend(1)
+    sw.tend(3)
+    assert [c.word for c in w.children] == ["agy", "kimi"]
+    out = capsys.readouterr().out
+    assert out.count("cannot ask whether agy can start") == 1
+    assert out.count("cannot ask whether kimi can start") == 1
+
+
+def test_bridge_refusal_asks_the_real_core_and_retries_after_login(tmp_path, monkeypatch, capsys):
+    """GH-1813 end to end: the supervisor asks the built core's rc-bridge-refusal
+    (the launch's own bridgeRefusal words), parks a provider profile without an
+    auth directory, and hands it once the directory exists."""
+    m = load()
+    if not m.CORE.exists():
+        pytest.skip(f"{m.CORE} is not built: run `make shim` first")
+    state = m.STATE_ROOT
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "agy.conf").write_text("type=provider\nprovider=antigravity\n")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cliproxy = bin_dir / "cliproxyapi"
+    cliproxy.write_text("#!/bin/sh\nexit 0\n")
+    cliproxy.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    w = _switcher(m, monkeypatch, tmp_path)
+    w.edge("gateway", 500)
+    m.INFERENCE.write_text("route\n")
+    m.WANTED.write_text("\n")
+    m.SESSION_WORDS.mkdir(parents=True, exist_ok=True)
+    (m.SESSION_WORDS / "cse_a").write_text("agy\n")
+    sw = m.Switcher()
+    sw.reload("")
+    capsys.readouterr()
+    sw.tend(0)
+    why = "no auth directory for 'agy' — run: ccmorph login agy"
+    assert w.children == [] and sw.refused == {"agy": why}
+    sw.tend(1)
+    out = capsys.readouterr().out
+    assert w.children == [] and out.count("agy cannot start") == 1
+    (state / "auth" / "agy").mkdir(parents=True)      # ccmorph login agy
+    sw.tend(2)
+    assert [c.word for c in w.children] == ["agy"]
+    w.finish(w.children[0])
+    for t in range(3, 6):
+        sw.tend(t)
+    assert [c.word for c in w.children] == ["agy"] and sw.refused == {}
+
+
 def _two_account_profiles(state_dir: Path) -> None:
     """Two Claude account profiles on the machine: the state under which the
     one-shot `default_account()` refuses, and a refusal there is SystemExit."""

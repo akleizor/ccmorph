@@ -92,8 +92,7 @@ func meteredSettingsForbidsEnv(k string) bool {
 }
 
 func bridgeRefusal(dir, name string) string {
-	_, why := util.BridgeDriverForConf(filepath.Join(dir, name+".conf")).CheckPrereq(dir, name)
-	return why
+	return util.BridgeRefusal(dir, name)
 }
 
 // acquireBridge starts or joins the profile's shared bridge and holds this
