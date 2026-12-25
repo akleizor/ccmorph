@@ -328,6 +328,25 @@ func TestRenderUserAgentFromTheShimItRuns(t *testing.T) { // test_passthrough_us
 	}
 }
 
+func TestRenderAffinityHeaderFromShimEnv(t *testing.T) {
+	env := []string{"CCMORPH_AFFINITY_HEADER=X-Session-ID"}
+	for _, dialect := range []string{"anthropic", "chat"} {
+		cfg := decodeRenderedConfig(t, render([]Row{row(dialect)}, "k", 1234, "https://gw", "", "", env))
+		if cfg.AffinityHeader != "X-Session-ID" {
+			t.Fatalf("dialect %s: affinity_header = %q, want X-Session-ID", dialect, cfg.AffinityHeader)
+		}
+	}
+	for _, off := range [][]string{
+		nil,
+		{"CCMORPH_AFFINITY_HEADER=X-Session-ID", "CCMORPH_QUIRKS=off"},
+		{"CCMORPH_AFFINITY_HEADER=bad header!"},
+	} {
+		if raw := render([]Row{row("chat")}, "k", 1234, "https://gw", "", "", off); strings.Contains(raw, "affinity_header") {
+			t.Fatalf("affinity_header rendered unexpectedly for %v: %s", off, raw)
+		}
+	}
+}
+
 func TestOutputCapUsesVersionedBase(t *testing.T) { // test_output_cap_uses_versioned_base_without_duplicate_v1
 	var calls []string
 	swap(t, &post, func(u string, _ map[string]any, _ map[string]string) (int, string) {

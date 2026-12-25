@@ -54,20 +54,24 @@ func q(v string) string {
 	return b.String()
 }
 
+func shimEnvLookup(shimEnv []string) func(string) string {
+	return func(k string) string {
+		for i := len(shimEnv) - 1; i >= 0; i-- {
+			if v, ok := strings.CutPrefix(shimEnv[i], k+"="); ok {
+				return v
+			}
+		}
+		return ""
+	}
+}
+
 // shimUserAgent is the passthrough User-Agent the shim states for this profile,
 // or "". The shim the adapter will run (the stock one, or a profile's own build)
 // prints it for `translator-user-agent`, from the profile's CCMORPH_* env.
 // Failing soft is deliberate: the shim dies loudly at spawn when it is broken.
 func shimUserAgent(shimPath string, shimEnv []string) string {
 	if shimPath == "" { // the stock shim runs in this process: ask its hooks
-		h, err := quirks.FromGetenv(func(k string) string {
-			for i := len(shimEnv) - 1; i >= 0; i-- {
-				if v, ok := strings.CutPrefix(shimEnv[i], k+"="); ok {
-					return v
-				}
-			}
-			return ""
-		})
+		h, err := quirks.FromGetenv(shimEnvLookup(shimEnv))
 		if err != nil || h.TranslatorUserAgent == nil {
 			return ""
 		}
@@ -132,15 +136,16 @@ func renderConfig(rows []Row, key string, port int, upstream, proxy, shimPath st
 	}
 
 	return translator.Config{
-		Host:         "127.0.0.1",
-		Port:         port,
-		APIKey:       key,
-		Upstream:     upstream,
-		OpenAIBase:   ctxwindow.APIURL(upstream, "/v1"),
-		ProxyURL:     proxyURL,
-		UserAgent:    ua,
-		RequestRetry: 3,
-		Models:       models,
+		Host:           "127.0.0.1",
+		Port:           port,
+		APIKey:         key,
+		Upstream:       upstream,
+		OpenAIBase:     ctxwindow.APIURL(upstream, "/v1"),
+		ProxyURL:       proxyURL,
+		UserAgent:      ua,
+		AffinityHeader: quirks.AffinityHeader(shimEnvLookup(shimEnv)),
+		RequestRetry:   3,
+		Models:         models,
 	}
 }
 

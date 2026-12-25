@@ -369,6 +369,61 @@ func TestNativeReloadAuthAndRetry(t *testing.T) {
 	}
 }
 
+func TestTranslatorForwardsConfiguredAffinityHeader(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		dialect string
+		reply   string
+	}{
+		{
+			name:    "anthropic passthrough",
+			dialect: "anthropic",
+			reply:   `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`,
+		},
+		{
+			name:    "chat translated",
+			dialect: "chat",
+			reply:   `{"id":"chatcmpl_1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotAffinity, gotXFF string
+			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotAffinity = r.Header.Get("X-Session-ID")
+				gotXFF = r.Header.Get("X-Forwarded-For")
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, tc.reply)
+			}))
+			defer gw.Close()
+			s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+			cfg := Config{
+				Host:           "127.0.0.1",
+				APIKey:         "test-key",
+				Upstream:       gw.URL,
+				OpenAIBase:     gw.URL + "/v1",
+				AffinityHeader: "X-Session-ID",
+				Models:         []ModelRoute{{Name: "m-1", Dialect: tc.dialect}},
+			}
+			publish(t, s, cfg)
+			req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"m-1","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set("X-Api-Key", cfg.APIKey)
+			req.Header.Set("X-Session-ID", "sess-abc-123")
+			req.Header.Set("X-Forwarded-For", "1.2.3.4")
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, req)
+			if w.Code != 200 {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			if gotAffinity != "sess-abc-123" {
+				t.Fatalf("upstream X-Session-ID = %q, want sess-abc-123", gotAffinity)
+			}
+			if gotXFF != "" {
+				t.Fatalf("upstream X-Forwarded-For = %q, want empty", gotXFF)
+			}
+		})
+	}
+}
+
 func TestToolReplay(t *testing.T) {
 	const first = `{"id":"call_a","index":0,"function":{"name":"a","arguments":"{}"},"extra_content":{"google":{"thought_signature":"real"}}}`
 	const second = `{"id":"call_b","index":0,"function":{"name":"b","arguments":"{}"}}`

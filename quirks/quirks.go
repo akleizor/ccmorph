@@ -47,6 +47,19 @@ func FromGetenv(getenv func(string) string) (shim.Hooks, error) {
 	return build(getenv("CCMORPH_AFFINITY_HEADER"), getenv("CCMORPH_USER_AGENT"))
 }
 
+// AffinityHeader returns the validated CCMORPH_AFFINITY_HEADER name from getenv,
+// or "" when unset, disabled via CCMORPH_QUIRKS=off, or invalid.
+func AffinityHeader(getenv func(string) string) string {
+	if strings.TrimSpace(getenv("CCMORPH_QUIRKS")) == "off" {
+		return ""
+	}
+	name := strings.TrimSpace(getenv("CCMORPH_AFFINITY_HEADER"))
+	if name == "" || !headerName.MatchString(name) {
+		return ""
+	}
+	return name
+}
+
 func build(affinity, uaTemplate string) (shim.Hooks, error) {
 	affinity = strings.TrimSpace(affinity)
 	uaTemplate = strings.TrimSpace(uaTemplate)
