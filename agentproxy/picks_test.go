@@ -106,6 +106,57 @@ func TestAPickNobodyClaimsIsSwept(t *testing.T) {
 	}
 }
 
+func TestSweepReclaimsStaleTempArtifactsAndEmptySessionDirs(t *testing.T) {
+	agents := t.TempDir()
+	now := time.Now()
+	stalePending := now.Add(-pendingTTL - 5*time.Second)
+	staleBound := now.Add(-boundTTL - 5*time.Second)
+
+	staleSessionDir := filepath.Join(agents, "pending", "s-stale")
+	liveSessionDir := filepath.Join(agents, "pending", "s-live")
+	for _, dir := range []string{staleSessionDir, liveSessionDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeWithTime := func(path string, mt time.Time) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	staleSessionTmp := filepath.Join(staleSessionDir, ".pick.orphan.tmp")
+	staleFlatPendingTmp := filepath.Join(agents, "pending", ".pick.flat.tmp")
+	staleBoundTmp := filepath.Join(agents, ".bound.orphan.tmp")
+	staleClaimTmp := filepath.Join(agents, ".claim-a1-0123456789abcdef.tmp")
+	freshSessionTmp := filepath.Join(liveSessionDir, ".pick.inflight.tmp")
+	freshBoundJSON := filepath.Join(agents, "a-live.json")
+
+	writeWithTime(staleSessionTmp, stalePending)
+	writeWithTime(staleFlatPendingTmp, stalePending)
+	writeWithTime(staleBoundTmp, staleBound)
+	writeWithTime(staleClaimTmp, staleBound)
+	writeWithTime(freshSessionTmp, now)
+	writeWithTime(freshBoundJSON, now)
+
+	Claim(agents, "s-live", "a1", firstRequest("unmatched"), now)
+
+	for _, gone := range []string{staleSessionTmp, staleSessionDir, staleFlatPendingTmp, staleBoundTmp, staleClaimTmp} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be swept, stat err=%v", gone, err)
+		}
+	}
+	for _, kept := range []string{liveSessionDir, freshSessionTmp, freshBoundJSON} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Errorf("expected %s to survive sweep, stat err=%v", kept, err)
+		}
+	}
+}
+
 func forkRequest(lastContent string) []byte {
 	return []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"parent turn 1"},{"role":"assistant","content":"parent reply"},{"role":"user","content":[{"type":"text","text":"<system-reminder>ctx</system-reminder>"},{"type":"text","text":` + quote(lastContent) + `}]}]}`)
 }
