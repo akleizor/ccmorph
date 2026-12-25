@@ -20,11 +20,24 @@ import (
 	"github.com/akleizor/ccmorph/shim"
 )
 
+// bridgeMissRefreshTTL bounds how often a missing/unlisted model triggers a
+// synchronous GET /v1/models refresh on the hot /v1/messages path.
+const bridgeMissRefreshTTL = 30 * time.Second
+
 // The published bridge has one immutable connection and a changing catalog.
 // Never reload the child YAML as an adapter config or discard replay metadata.
 type bridgeCatalog struct {
-	provider string
-	routes   atomic.Pointer[map[string]ModelRoute]
+	provider      string
+	routes        atomic.Pointer[map[string]ModelRoute]
+	lastRefreshNs atomic.Int64
+	now           func() time.Time
+}
+
+func (b *bridgeCatalog) nowTime() time.Time {
+	if b.now != nil {
+		return b.now()
+	}
+	return time.Now()
 }
 
 func bridgeDialect(id, kind, owner, provider string) string {
@@ -63,9 +76,12 @@ func (b *bridgeCatalog) route(ctx context.Context, c *snapshot, model string) Mo
 	if r := lookup(); r.Name != "" {
 		return r
 	}
-	b.list(ctx, c, nil, "")
-	if r := lookup(); r.Name != "" {
-		return r
+	last := b.lastRefreshNs.Load()
+	if last == 0 || b.nowTime().UnixNano()-last >= int64(bridgeMissRefreshTTL) {
+		b.list(ctx, c, nil, "")
+		if r := lookup(); r.Name != "" {
+			return r
+		}
 	}
 	return ModelRoute{Name: model, Dialect: bridgeDialect(model, "", "", b.provider)}
 }
@@ -85,6 +101,9 @@ func (b *bridgeCatalog) list(ctx context.Context, c *snapshot, w http.ResponseWr
 		raw, err = io.ReadAll(resp.Body)
 	}
 	if err != nil {
+		if b.routes.Load() != nil {
+			b.lastRefreshNs.Store(b.nowTime().UnixNano())
+		}
 		if w != nil {
 			sendJSON(w, 502, failure(502, "provider listing unavailable"))
 		}
@@ -100,6 +119,9 @@ func (b *bridgeCatalog) list(ctx context.Context, c *snapshot, w http.ResponseWr
 		_, _ = w.Write(raw)
 	}
 	if resp.StatusCode != http.StatusOK {
+		if b.routes.Load() != nil {
+			b.lastRefreshNs.Store(b.nowTime().UnixNano())
+		}
 		return false
 	}
 	doc, _ := decode(bytes.NewReader(raw))
@@ -116,6 +138,7 @@ func (b *bridgeCatalog) list(ctx context.Context, c *snapshot, w http.ResponseWr
 		}
 	}
 	b.routes.Store(&routes)
+	b.lastRefreshNs.Store(b.nowTime().UnixNano())
 	return verdict == ctxwindow.ListingServed
 }
 

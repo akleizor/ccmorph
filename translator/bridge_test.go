@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/shim"
 )
@@ -77,5 +79,56 @@ func TestBridgeRefreshOnMiss(t *testing.T) {
 	defer gw.Close()
 	if got := send(t, newBridge(gw.URL, "test-key", "codex"), `{"model":"alias"}`); !strings.Contains(got, "fresh") {
 		t.Fatal(got)
+	}
+}
+
+func TestBridgeThrottlesUnlistedModelRefresh(t *testing.T) {
+	var listCalls atomic.Int32
+	var listAlias atomic.Bool
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			listCalls.Add(1)
+			if listAlias.Load() {
+				io.WriteString(w, `{"data":[{"id":"unlisted","type":"gemini"}]}`)
+			} else {
+				io.WriteString(w, `{"data":[{"id":"known","owned_by":"openai"}]}`)
+			}
+		case "/v1/responses":
+			io.WriteString(w, `{"output":[{"type":"message","content":[{"type":"output_text","text":"fallback"}]}]}`)
+		case "/v1beta/models/unlisted:generateContent":
+			io.WriteString(w, `{"candidates":[{"content":{"parts":[{"text":"discovered"}]}}]}`)
+		default:
+			t.Errorf("unexpected path: %s", r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer gw.Close()
+
+	now := time.Unix(1_700_000_000, 0)
+	s := newBridge(gw.URL, "test-key", "codex")
+	s.bridge.now = func() time.Time { return now }
+
+	// First request triggers one listing refresh, then falls back to provider dialect.
+	if got := send(t, s, `{"model":"unlisted"}`); !strings.Contains(got, "fallback") {
+		t.Fatalf("first unlisted: %s", got)
+	}
+	// Repeat requests within TTL must not re-fetch /v1/models.
+	now = now.Add(bridgeMissRefreshTTL - time.Second)
+	if got := send(t, s, `{"model":"unlisted"}`); !strings.Contains(got, "fallback") {
+		t.Fatalf("second unlisted: %s", got)
+	}
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("GET /v1/models called %d times within TTL, want 1", got)
+	}
+
+	// Once TTL elapses, a miss refreshes the catalog and picks up a newly listed model.
+	listAlias.Store(true)
+	now = now.Add(2 * time.Second)
+	if got := send(t, s, `{"model":"unlisted"}`); !strings.Contains(got, "discovered") {
+		t.Fatalf("post-TTL unlisted: %s", got)
+	}
+	if got := listCalls.Load(); got != 2 {
+		t.Fatalf("GET /v1/models called %d times after TTL, want 2", got)
 	}
 }
