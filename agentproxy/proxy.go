@@ -182,6 +182,9 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 		ModifyResponse: func(r *http.Response) error {
 			d := r.Request.Context().Value(ctxKey{}).(*decision)
 			p.budget.tapUsage(r, d.lease, d.trackBudget, d.billedProfile)
+			if isFallbackStatus(r.StatusCode) && !shim.RetryForbidden(r.Header) {
+				peekBalanceExhausted(r)
+			}
 			if p.Ticket != nil && r.StatusCode >= 300 && r.StatusCode < 400 {
 				r.Header.Del("Location")
 			}
@@ -443,6 +446,8 @@ type bodyReadCloser struct {
 	io.Closer
 }
 
+const balancePeekMax = 64 << 10
+
 // peekBalanceExhausted reports whether a fallback response signals profile-wide
 // balance exhaustion (HTTP 402, or HTTP 429 carrying a balance-exhausted body),
 // stamping X-Should-Retry: false and restoring resp.Body intact so callers
@@ -455,9 +460,13 @@ func peekBalanceExhausted(resp *http.Response) bool {
 	if resp.StatusCode != http.StatusTooManyRequests || resp.Body == nil {
 		return false
 	}
-	head, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	head, _ := io.ReadAll(io.LimitReader(resp.Body, balancePeekMax))
 	resp.Body = bodyReadCloser{io.MultiReader(bytes.NewReader(head), resp.Body), resp.Body}
-	if shim.IsNonRetryableError(resp.StatusCode, head) {
+	body := head
+	if plain, _, err := decodeBody(head, resp.Header, balancePeekMax); err == nil {
+		body = plain
+	}
+	if shim.IsNonRetryableError(resp.StatusCode, body) {
 		resp.Header.Set(shim.ShouldRetryHeader, "false")
 		return true
 	}
