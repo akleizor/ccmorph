@@ -45,14 +45,15 @@ func (l *launcher) context(args []string) int {
 	}
 	// One argv serves both forms (GH-561): the save appends the value's rest —
 	// a fresh slice each time, since argv is sized to what it holds — and the
-	// read runs it as it stands.
-	argv := []string{"model-window", "--context", name, model}
+	// read runs it as it stands, in-process through windowCall.
+	argv := []string{"--context", name, model}
 	if len(rest) > 0 {
-		cmd := exec.Command(filepath.Join(l.libexec, "ccmorph-core"), append(argv, rest...)...)
-		cmd.Env = append(os.Environ(), "CCMORPH_STATE_DIR="+l.dir)
-		cmd.Stdin, cmd.Stderr = os.Stdin, os.Stderr
-		cmd.Stdout = os.Stdout
-		rc := runRC(cmd)
+		rc, ok := windowCall(l, "model-window", name, func() int {
+			return ctxwindow.WindowMain(append(argv, rest...), os.Stdout, os.Stderr)
+		})
+		if !ok {
+			rc = 1
+		}
 		// The save rewrites a conf that still carries its discovered record
 		// inline, so the reads the warning makes must not be the memoized ones
 		// (GH-561).
@@ -75,17 +76,17 @@ func (l *launcher) context(args []string) int {
 	// inspect does, and the shell's exported ceiling is dropped so the
 	// profile's own state answers.
 	l.migrateState()
-	read := exec.Command(filepath.Join(l.libexec, "ccmorph-core"), argv...)
-	read.Env = append(envDrop(os.Environ(), "CLAUDE_CODE_MAX_CONTEXT_TOKENS"), l.windowEnv(name)...)
-	read.Stderr = os.Stderr
-	out, err := read.Output()
-	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			return ee.ExitCode()
-		}
-		return 127
+	var out strings.Builder
+	rc, ok := windowCall(l, "model-window", name, func() int {
+		return ctxwindow.WindowMain(argv, &out, os.Stderr)
+	})
+	if !ok {
+		return 1
 	}
-	w, unprobed, label, ok := util.WindowLabel(strings.TrimRight(string(out), "\n"))
+	if rc != 0 {
+		return rc
+	}
+	w, unprobed, label, ok := util.WindowLabel(strings.TrimRight(out.String(), "\n"))
 	n, perr := strconv.ParseInt(w, 10, 64)
 	if !ok || perr != nil || n <= 0 {
 		l.err("no context window could be read for " + model)
