@@ -46,22 +46,6 @@ var (
 	}
 )
 
-// adapterStart is `util adapter-start <core> <profile> <model or ""> <parent pid> <log>`:
-// start `<core> adapter` for a launch and wait for its first readiness line. Prints
-// PID=<n> and then PORT=<n> or NATIVE=1; exit 1 with the reason on stderr —
-// after a Refused line on stdout when the adapter's own refusal is the whole
-// message.
-//
-// stdin is /dev/null, never the tty (the 610137d wedge). stdout goes to a file the
-// adapter keeps after this verb exits, so a later line can never hit a closed pipe.
-func adapterStart(args []string, _ io.Reader, out, errw io.Writer) int {
-	if len(args) != 5 {
-		return 2
-	}
-	core, profile, model, parent, logPath := args[0], args[1], args[2], args[3], args[4]
-	return spawnAdapter(core, profile, model, []string{"--parent-pid", parent}, false, logPath, out, errw)
-}
-
 // GuardedAdapter uses the usual readiness protocol but sends a validated pair
 // only to a private adapter. The stop handle belongs to that exact child.
 func GuardedAdapter(core, profile, model, logPath string, budget *TicketBudget, errw io.Writer) (pid int, port string, stop func(), ok bool) {
