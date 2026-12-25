@@ -271,6 +271,49 @@ ccmorph-rc-hosts --check-login --expect-login signed-out --observe-seconds 30
 ccmorph-rc-hosts --check-login --expect-login valid --observe-seconds 30
 ```
 
+### Verify the installed supervisor and a parked profile
+
+`ccmorph-rc-hosts --check-supervisor` waits (default 15 s, `--observe-seconds`
+1-120) for the identity record the installed supervisor writes atomically to
+`profiles/.rc-bridge/supervisor.json`, and passes only when the named pid is
+alive with the same process start, `launchctl print` reports that pid (or an
+ancestor, such as the `tcc-host` launcher) as the running
+`gui/<uid>/com.ccmorph.rc-hosts` job (`--launchd-target DOMAIN/LABEL` names
+another), the record names the installed script path, its byte digest equals the
+installed file's, and its loaded-code signature equals a fresh compile of that
+file. The signature is of the module's own code object, so a changed
+module-level constant counts as much as a changed function. `install.sh` runs
+this check after `launchctl bootstrap` and exits nonzero if launchd did not
+start the installed supervisor. A running supervisor compares its loaded code
+signature with the installed file before adopting its baseline and again
+detects any installed-byte change, exits 0 and lets launchd's KeepAlive start
+the new code.
+
+```sh
+# Confirm the live LaunchAgent is the installed supervisor, not an older process.
+ccmorph-rc-hosts --check-supervisor --observe-seconds 15
+
+# Run the installer (or `launchctl bootout` + `bootstrap`) and let install.sh
+# refuse if the restarted job is not the installed supervisor.
+"$(brew --prefix ccmorph)/libexec/addons/remote-control/install.sh"
+```
+
+`ccmorph-rc-hosts --check-parked PROFILE` is a read-only, bounded witness that a
+profile is parked while its `auth/PROFILE` directory is absent. It requires the
+installed supervisor record to be live and run by launchd (as above), the core
+still to refuse `PROFILE`, and the auth path to stay absent. The record names
+the file the supervisor's own stdout is (device and inode), which must be the
+log observed, and the log's current `watching` session must carry the
+supervisor's `supervisor identity` line for that pid and start, so an old
+parking notice in some other file or session never counts. The session needs a
+parking notice and no fresh bring-up failure, dispatch or supervisor restart
+across `--observe-seconds` (default 75, longer than the 60 s retry interval).
+
+```sh
+# While ~/.config/ccmorph/auth/agy is absent and agy is parked:
+ccmorph-rc-hosts --check-parked agy --observe-seconds 75
+```
+
 A conversation that moves between providers carries thinking blocks the previous one signed; a provider may refuse them.
 
 The proxy takes a handoff within a second, not on the next request for that profile,

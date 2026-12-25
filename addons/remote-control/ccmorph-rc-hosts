@@ -113,6 +113,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -133,6 +134,117 @@ def _script_dir(file: str) -> Path:
     raise OSError(errno.ELOOP, "too many levels of symbolic links", str(p))
 
 
+SUPERVISOR_SCRIPT = Path(os.path.abspath(__file__))
+
+
+def installed_script_snapshot(path: Path) -> "tuple[bytes, str] | None":
+    """(bytes, SHA-256) of the installed supervisor, or None when it is missing,
+    unreadable, non-regular or changing under the read (mid-upgrade: retry)."""
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            return None
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after = os.fstat(fd)
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+    if ((before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+            != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+        return None
+    data = b"".join(chunks)
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def installed_script_digest(path: Path) -> str | None:
+    """SHA-256 of the installed supervisor's bytes (see installed_script_snapshot)."""
+    snapshot = installed_script_snapshot(path)
+    return None if snapshot is None else snapshot[1]
+
+
+def _blob(value: bytes) -> bytes:
+    return len(value).to_bytes(8, "big") + value
+
+
+def _encode_code_value(value) -> bytes:
+    if isinstance(value, types.CodeType):
+        return b"C" + _code_blob(value)
+    if value is None:
+        return b"N"
+    if value is True:
+        return b"T"
+    if value is False:
+        return b"F"
+    if value is Ellipsis:
+        return b"E"
+    if isinstance(value, int):
+        return b"i" + _blob(str(value).encode())
+    if isinstance(value, float):
+        return b"f" + _blob(repr(value).encode())
+    if isinstance(value, complex):
+        return b"x" + _blob(repr(value).encode())
+    if isinstance(value, str):
+        return b"s" + _blob(value.encode("utf-8"))
+    if isinstance(value, bytes):
+        return b"b" + _blob(value)
+    if isinstance(value, tuple):
+        return b"(" + _blob(b"".join(_blob(_encode_code_value(v)) for v in value))
+    if isinstance(value, frozenset):
+        return b"{" + _blob(b"".join(sorted(_blob(_encode_code_value(v)) for v in value)))
+    return b"?" + _blob(repr(value).encode())
+
+
+def _code_blob(code: types.CodeType) -> bytes:
+    """Identity of a compiled code object: everything Python executes, without
+    the file name and line numbers that a comment-only edit moves."""
+    fields = [
+        ("name", code.co_name.encode("utf-8")),
+        ("qual", getattr(code, "co_qualname", code.co_name).encode("utf-8")),
+        ("args", b"".join(int(n).to_bytes(4, "big") for n in (
+            code.co_argcount, code.co_posonlyargcount, code.co_kwonlyargcount,
+            code.co_nlocals, code.co_stacksize, code.co_flags))),
+        ("code", code.co_code),
+        ("exc", getattr(code, "co_exceptiontable", b"")),
+        ("names", _encode_code_value(tuple(code.co_names))),
+        ("vars", _encode_code_value(tuple(code.co_varnames))),
+        ("free", _encode_code_value(tuple(code.co_freevars))),
+        ("cell", _encode_code_value(tuple(code.co_cellvars))),
+        ("consts", _encode_code_value(tuple(code.co_consts))),
+    ]
+    return b"".join(tag.encode() + _blob(data) for tag, data in fields)
+
+
+def code_signature(code: types.CodeType) -> str:
+    """The identity of one compiled code object and every code object nested in
+    it. Given a module's own code object it covers everything Python executes
+    for that file -- module-level assignments, constants and the class and
+    function bodies -- and none of the file name or line numbers a comment-only
+    edit moves."""
+    return hashlib.sha256(_code_blob(code)).hexdigest()
+
+
+def compiled_code_signature(source: bytes, filename: "str | Path") -> "str | None":
+    """The code_signature of the module `source` compiles to, or None when it is
+    not a complete Python file (a partial install: retry)."""
+    try:
+        root = compile(source, str(filename), "exec", dont_inherit=True,
+                       optimize=sys.flags.optimize)
+    except (SyntaxError, ValueError, TypeError, UnicodeDecodeError, OverflowError):
+        return None
+    return code_signature(root)
+
+
+BOOT_SCRIPT_DIGEST = installed_script_digest(SUPERVISOR_SCRIPT)
 HERE = _script_dir(__file__)
 # The core that owns the edge rules, found the way this add-on finds every other
 # installed ccmorph file -- and naming a file must not load the launcher (#845: a
@@ -164,6 +276,12 @@ CHECK_DECISION_MS = 100     # a permission decision at or above this is a prompt
 # before login) leaves the file, so it also carries the writer's identity and
 # `ccmorph doctor` believes it only while that exact process runs (#926).
 HOSTED = STATE_ROOT / "profiles" / ".rc-bridge" / "hosted.json"
+# The running supervisor's identity for `--check-supervisor` and
+# `--check-parked`: which pid, process start, executable and code identity is
+# serving the installed script right now. Separate from HOSTED so a blocked or
+# missing route list never hides it and old hosted.json readers stay unchanged.
+SUPERVISOR_RECORD = HOSTED.parent / "supervisor.json"
+AUTH_ROOT = STATE_ROOT / "auth"
 # The settings file a bypass host spawns with. The CLI takes --settings as the
 # path of a JSON file and refuses the same JSON as a string, so the one seam that
 # reaches a project thread ("auto off, permissions.defaultMode decides") has to be
@@ -804,6 +922,216 @@ def unpublish_hosted() -> None:
     """A clean stop hosts nothing: the record goes with the hosts."""
     with suppress(OSError):
         HOSTED.unlink(missing_ok=True)
+
+
+_supervisor_unwritten = False   # a failed identity publish was logged
+
+
+def installed_code_identity() -> "tuple[str | None, str | None, str | None]":
+    """(digest, compiled code signature, fixed problem) of the installed script."""
+    snapshot = installed_script_snapshot(SUPERVISOR_SCRIPT)
+    if snapshot is None:
+        return None, None, "installed script unreadable"
+    data, digest = snapshot
+    signature = compiled_code_signature(data, SUPERVISOR_SCRIPT)
+    if signature is None:
+        return digest, None, "installed script does not compile"
+    return digest, signature, None
+
+
+def stdout_identity() -> "list | None":
+    """[device, inode] of the regular file this process's stdout (and, under
+    launchd, stderr) is: the log it really writes to, whatever path an observer
+    was told. None when stdout is a pipe, a terminal or unreadable."""
+    try:
+        st = os.fstat(1)
+    except OSError:
+        return None
+    return [st.st_dev, st.st_ino] if stat.S_ISREG(st.st_mode) else None
+
+
+def supervisor_record(script_digest: str) -> dict:
+    pid = os.getpid()
+    return {"pid": pid,
+            "started": proc_started(pid),
+            "script": os.path.realpath(str(SUPERVISOR_SCRIPT)),
+            "script_digest": script_digest,
+            "code_signature": LOADED_CODE_SIGNATURE,
+            "log": stdout_identity()}
+
+
+def identity_marker(record: dict) -> str:
+    """The log line that ties a supervisor session in the log to the process that
+    wrote it: `--check-parked` reads the session after the last `watching` line
+    and believes it only when this line names the verified pid and start."""
+    return "supervisor identity " + json.dumps(
+        {"pid": record["pid"], "started": record["started"]}, sort_keys=True)
+
+
+def publish_supervisor(record: dict) -> bool:
+    """SUPERVISOR_RECORD, atomically; False with one log line per failure episode
+    while the tick goes on (a read-only state dir cannot take supervision down)."""
+    global _supervisor_unwritten
+    tmp = None
+    try:
+        SUPERVISOR_RECORD.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=SUPERVISOR_RECORD.parent,
+                                   prefix=SUPERVISOR_RECORD.name + ".", suffix=".tmp")
+        with os.fdopen(fd, "w") as fh:
+            json.dump(record, fh)
+        os.replace(tmp, SUPERVISOR_RECORD)
+    except OSError as e:
+        if tmp is not None:
+            with suppress(OSError):
+                os.unlink(tmp)
+        if not _supervisor_unwritten:
+            _supervisor_unwritten = True
+            log(f"cannot publish {SUPERVISOR_RECORD} ({e}); running supervisor identity "
+                "stays unverifiable until it lands")
+        return False
+    _supervisor_unwritten = False
+    return True
+
+
+def unpublish_supervisor() -> None:
+    with suppress(OSError):
+        SUPERVISOR_RECORD.unlink(missing_ok=True)
+
+
+def _read_supervisor_record():
+    """(record, None) or (None, fixed reason) reading only a regular file."""
+    try:
+        st = SUPERVISOR_RECORD.lstat()
+    except FileNotFoundError:
+        return None, "supervisor record missing"
+    except OSError:
+        return None, "supervisor record unreadable"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "supervisor record is not a regular file"
+    try:
+        if st.st_size > 65536:
+            return None, "supervisor record unreadable"
+        record = json.loads(SUPERVISOR_RECORD.read_text())
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None, "supervisor record unreadable"
+    if not isinstance(record, dict):
+        return None, "supervisor record unreadable"
+    return record, None
+
+
+LAUNCHD_LABEL = "com.ccmorph.rc-hosts"
+_LAUNCHD_PID = re.compile(r"^\tpid = (\d+)[ \t]*$", re.MULTILINE)
+LAUNCHD_DEPTH = 16   # parents walked from the supervisor up to launchd's job process
+
+
+def default_launchd_target() -> str:
+    return f"gui/{os.getuid()}/{LAUNCHD_LABEL}"
+
+
+def launchd_job_pid(target: str) -> "tuple[int | None, str | None]":
+    """(pid launchd reports for the job `target`, None) or (None, fixed reason):
+    what `launchctl print` says, never what a record claims."""
+    try:
+        done = subprocess.run(["launchctl", "print", target], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None, "launchd job unavailable"
+    if done.returncode != 0:
+        return None, "launchd job unavailable"
+    found = _LAUNCHD_PID.search(done.stdout.decode("utf-8", "replace"))
+    if found is None:
+        return None, "launchd job not running"
+    return int(found.group(1)), None
+
+
+def parent_pid(pid: int) -> "int | None":
+    try:
+        done = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = done.stdout.decode("utf-8", "replace").strip()
+    return int(text) if done.returncode == 0 and text.isdigit() else None
+
+
+def launchd_problem(pid: int, target: str) -> "str | None":
+    """None only when launchd itself reports `target` running with a process that
+    is `pid` or one of its ancestors (a launcher such as tcc-host runs the
+    supervisor as its child), so a supervisor started by hand beside the job --
+    or an older one launchd no longer owns -- is never taken for the job."""
+    job, problem = launchd_job_pid(target)
+    if problem is not None:
+        return problem
+    if job is None or job <= 1:
+        return "launchd job not running"
+    here = pid
+    for _ in range(LAUNCHD_DEPTH):
+        if here == job:
+            return None
+        parent = parent_pid(here)
+        if parent is None or parent <= 1:
+            break
+        here = parent
+    return "supervisor is not the process launchd runs for the job"
+
+
+def supervisor_verdict(digest: str, signature: str,
+                       target: "str | None" = None) -> "str | None":
+    """None only when the published supervisor is alive as this exact process,
+    is the process launchd runs for `target`, runs this installed script, and its
+    loaded code signature matches `signature`."""
+    record, problem = _read_supervisor_record()
+    if problem is not None:
+        return problem
+    pid = record.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return "supervisor record malformed"
+    started = record.get("started")
+    if not isinstance(started, str) or not started:
+        return "supervisor record malformed"
+    actual = proc_started(pid)
+    if actual is None or actual != started:
+        return "supervisor not running"
+    try:
+        state = probe(pid)
+    except CoreUnavailable:
+        return "supervisor probe unavailable"
+    if state != "alive":
+        return "supervisor not running" if state == "gone" else "supervisor liveness unknown"
+    script = record.get("script")
+    if not isinstance(script, str) or os.path.realpath(script) != os.path.realpath(str(SUPERVISOR_SCRIPT)):
+        return "supervisor record names another script"
+    if record.get("script_digest") != digest:
+        return "supervisor script digest differs from the installed script"
+    if record.get("code_signature") != signature:
+        return "supervisor code signature differs from the installed script"
+    return launchd_problem(pid, target or default_launchd_target())
+
+
+def check_supervisor(seconds: int, target: "str | None" = None) -> int:
+    """Wait up to `seconds` for the installed supervisor's identity record and
+    pass only when it names a live process running this exact installed script."""
+    digest, signature, problem = installed_code_identity()
+    if problem is not None:
+        print(f"supervisor: FAIL {problem}")
+        return 1
+    if signature != LOADED_CODE_SIGNATURE:
+        print("supervisor: FAIL check process code differs from the installed script")
+        return 1
+    deadline = time.monotonic() + seconds
+    reason = "supervisor record missing"
+    while True:
+        reason = supervisor_verdict(digest, signature, target)
+        if reason is None:
+            record, _ = _read_supervisor_record()
+            print(f"supervisor: PASS pid {record['pid']} digest {digest[:12]}")
+            return 0
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        time.sleep(min(CHECK_POLL, deadline - now))
+    print(f"supervisor: FAIL {reason}")
+    return 1
 
 
 class Host:
@@ -3004,6 +3332,213 @@ def check_login(config: Path, log_path: Path, expect_login: "str | None" = None,
     return 0
 
 
+_STAMP_LINE = r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} "
+
+
+def _line_re(pattern: str):
+    return re.compile(_STAMP_LINE + pattern, re.MULTILINE)
+
+
+def _parking_checks(profile: str):
+    word = re.escape(profile)
+    return (
+        _line_re(r"watching .*"),
+        _line_re(rf"inference: {word} cannot start: .*; parked, not re-handed$"),
+        _line_re(rf"inference: {word} bring-up failed \(rc=[^)]*\); retrying in "),
+        _line_re(rf"inference: (?:bringing up|re-handing) {word}(?:\s|$)"),
+    )
+
+
+def _profile_problem(profile: str) -> "str | None":
+    if (not profile or profile in (".", "..") or "/" in profile
+            or "\x00" in profile or len(profile) > 255):
+        return "profile name is not one path component"
+    return None
+
+
+_IDENTITY_LINE = _line_re(r"supervisor identity (\{.*\})$")
+
+
+def _session_belongs_to(line: str, record: dict) -> bool:
+    """Whether a log line is the identity line of the process `record` names."""
+    found = _IDENTITY_LINE.match(line)
+    if found is None:
+        return False
+    try:
+        said = json.loads(found.group(1))
+    except ValueError:
+        return False
+    return (isinstance(said, dict) and said.get("pid") == record.get("pid")
+            and said.get("started") == record.get("started"))
+
+
+def check_parked(profile: str, log_path: Path, seconds: int = 75,
+                 target: "str | None" = None) -> int:
+    """Observe across the retry interval that `profile` is parked for a missing
+    auth directory while the installed supervisor is the live one.
+
+    Read-only and bounded: the auth path must remain absent, the core must still
+    refuse to start `profile`, the installed supervisor's identity record must
+    name the live process launchd runs, running this installed code, and that
+    process must be the one that writes the observed log: the record names the
+    file its stdout is (device and inode) and the log's current `watching`
+    session must carry that process's identity line. The session must show a
+    parking notice with no fresh bring-up failure, dispatch or supervisor
+    restart in the observed window. Fails closed on missing, non-regular,
+    replaced, truncated or runaway log evidence."""
+    bad_profile = _profile_problem(profile)
+    if bad_profile is not None:
+        print(f"parked: {safe_label(profile)}: FAIL {bad_profile}")
+        return 1
+    reasons: "list[str]" = []
+
+    def fail(reason: str) -> None:
+        if reason not in reasons:
+            reasons.append(reason)
+
+    def auth_problem() -> "str | None":
+        path = AUTH_ROOT / profile
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return "auth path unreadable"
+        return "auth directory present"
+
+    def refusal_problem() -> "str | None":
+        try:
+            why = provider_start_refusal(profile)
+        except OSError:
+            return "refusal unavailable"
+        if why is None:
+            return "refusal unavailable"
+        if why == "":
+            return "profile is not refused"
+        return None
+
+    digest, signature, identity_problem = installed_code_identity()
+    if identity_problem is not None:
+        print(f"parked: {safe_label(profile)}: FAIL {identity_problem}")
+        return 1
+    if signature != LOADED_CODE_SIGNATURE:
+        print(f"parked: {safe_label(profile)}: FAIL check process code differs from the installed script")
+        return 1
+    supervisor_problem = supervisor_verdict(digest, signature, target)
+    if supervisor_problem is not None:
+        print(f"parked: {safe_label(profile)}: FAIL {supervisor_problem}")
+        return 1
+    start_record, _ = _read_supervisor_record()
+    start_identity = (start_record.get("pid"), start_record.get("started"))
+    problem = refusal_problem()
+    if problem is not None:
+        fail(problem)
+    problem = auth_problem()
+    if problem is not None:
+        fail(problem)
+
+    size, ident = file_state(log_path)
+    if size is None:
+        print("ccmorph-rc-hosts: check-parked: supervisor log is missing or not a regular file",
+              file=sys.stderr)
+        return 1
+    try:
+        with open(log_path, "rb") as fh:
+            before = os.fstat(fh.fileno())
+            read_from = max(0, size - CHECK_READ_CAP)
+            fh.seek(read_from)
+            tail = fh.read(size - read_from)
+            after = os.fstat(fh.fileno())
+    except OSError:
+        print("ccmorph-rc-hosts: check-parked: supervisor log could not be read",
+              file=sys.stderr)
+        return 1
+    if (not stat.S_ISREG(before.st_mode)
+            or (before.st_dev, before.st_ino) != ident
+            or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+            != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+            or len(tail) != size - read_from):
+        print("parked: " + safe_label(profile) + ": FAIL supervisor log changed while reading")
+        return 1
+    offset = size
+    if start_record.get("log") != [ident[0], ident[1]]:
+        print("parked: " + safe_label(profile)
+              + ": FAIL supervisor does not write to the observed log")
+        return 1
+    watch_re, park_re, failed_re, dispatch_re = _parking_checks(profile)
+    lines = tail.decode("utf-8", "replace").splitlines()
+    last_watch = None
+    for i, line in enumerate(lines):
+        if watch_re.match(line):
+            last_watch = i
+    if last_watch is None:
+        fail("no supervisor session in the log")
+    else:
+        session = lines[last_watch + 1:]
+        if not any(_session_belongs_to(line, start_record) for line in session):
+            fail("current session is not the verified supervisor's")
+        park_at = None
+        for i, line in enumerate(session):
+            if park_re.match(line):
+                park_at = i
+        if park_at is None:
+            fail("no parking notice in current session")
+        else:
+            for line in session[park_at + 1:]:
+                if failed_re.match(line):
+                    fail("bring-up failure after parking")
+                if dispatch_re.match(line):
+                    fail("word dispatched while parked")
+
+    fresh_bytes = bytearray()
+    deadline = time.monotonic() + seconds
+    while not reasons:
+        data, offset, log_problem = read_fresh(log_path, offset, ident)
+        if data:
+            if len(fresh_bytes) + len(data) > CHECK_READ_CAP:
+                fail("supervisor log backlog")
+                break
+            fresh_bytes.extend(data)
+            text = fresh_bytes.decode("utf-8", "replace")
+            if failed_re.search(text):
+                fail("bring-up failure repeated")
+            if dispatch_re.search(text):
+                fail("word dispatched while parked")
+            if watch_re.search(text):
+                fail("supervisor restarted during window")
+        if log_problem is not None:
+            fail(f"supervisor log {log_problem}")
+            break
+        problem = auth_problem()
+        if problem is not None:
+            fail(problem)
+        if reasons:
+            break
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        time.sleep(min(CHECK_POLL, deadline - now))
+
+    problem = auth_problem()
+    if problem is not None:
+        fail(problem)
+    problem = refusal_problem()
+    if problem is not None:
+        fail(problem)
+    end_problem = supervisor_verdict(digest, signature, target)
+    if end_problem is not None:
+        fail(end_problem)
+    else:
+        end_record, _ = _read_supervisor_record()
+        if (end_record.get("pid"), end_record.get("started")) != start_identity:
+            fail("supervisor changed during window")
+    if reasons:
+        print(f"parked: {safe_label(profile)}: FAIL " + ", ".join(reasons))
+        return 1
+    print(f"parked: {safe_label(profile)}: PASS no bring-up retry; auth absent")
+    return 0
+
+
 def woke(s: dict, mark: tuple) -> bool:
     """Whether a parked session got input since it was parked: a new user message
     (count) or any new event on the server (a phone message reaches the server
@@ -4011,16 +4546,29 @@ def main(argv: list[str]) -> int:
                     help="with --check-bypass: require this session id to pass")
     ap.add_argument("--check-login", action="store_true",
                     help="watch stored login state, supervisor log and hosts for signed-out no-restart or normal startup, then exit")
+    ap.add_argument("--check-supervisor", action="store_true",
+                    help="wait for the installed supervisor's identity record and pass only when it is the live installed code, then exit")
+    ap.add_argument("--check-parked", metavar="PROFILE", default=None,
+                    help="observe across the retry interval that PROFILE is parked while its auth directory is absent, then exit")
+    ap.add_argument("--launchd-target", metavar="DOMAIN/LABEL", default=None,
+                    help="with --check-supervisor or --check-parked: the launchd job the supervisor must be "
+                         "(default: gui/<uid>/com.ccmorph.rc-hosts)")
     ap.add_argument("--expect-login", choices=("signed-out", "valid"), default=None,
                     help="with --check-login: require the stored login to be signed-out or valid")
     ap.add_argument("--log", metavar="PATH", type=config_path, default=None,
-                    help="with --check-login: supervisor log to watch (default: ~/Library/Logs/ccmorph/rc-hosts.log)")
+                    help="with --check-login or --check-parked: supervisor log to watch (default: ~/Library/Logs/ccmorph/rc-hosts.log)")
     ap.add_argument("--observe-seconds", type=observe_seconds, default=None, metavar="N",
-                    help="with --check-bypass or --check-login: the bounded window, 1-120 seconds (default 30)")
+                    help="with --check-bypass, --check-login, --check-supervisor or --check-parked: bounded window, 1-120 seconds")
     args = ap.parse_args(argv)
-    if sum(bool(x) for x in (args.check_bypass, args.check_login,
-                             args.list_sessions, args.session_titles)) > 1:
-        ap.error("--check-bypass, --check-login, --list-sessions and --session-titles cannot be combined")
+    if sum(bool(x) for x in (
+            args.check_bypass, args.check_login, args.check_supervisor,
+            args.check_parked is not None, args.list_sessions,
+            args.session_titles)) > 1:
+        ap.error("--check-bypass, --check-login, --check-supervisor, --check-parked, "
+                 "--list-sessions and --session-titles cannot be combined")
+    if args.launchd_target is not None and not (
+            args.check_supervisor or args.check_parked is not None):
+        ap.error("--launchd-target goes with --check-supervisor or --check-parked")
     if args.check_bypass:
         if args.expect_login is not None or args.log is not None:
             ap.error("--expect-login and --log go with --check-login")
@@ -4033,8 +4581,25 @@ def main(argv: list[str]) -> int:
         log_path = Path(args.log) if args.log else SUPERVISOR_LOG
         return check_login(config, log_path, args.expect_login,
                            30 if args.observe_seconds is None else args.observe_seconds)
+    if args.check_supervisor:
+        if args.expect_new or args.expect_session:
+            ap.error("--expect-new and --expect-session go with --check-bypass")
+        if args.expect_login is not None or args.log is not None or args.config is not None:
+            ap.error("--expect-login, --log and --config go with --check-login")
+        return check_supervisor(15 if args.observe_seconds is None else args.observe_seconds,
+                                args.launchd_target)
+    if args.check_parked is not None:
+        if args.expect_new or args.expect_session:
+            ap.error("--expect-new and --expect-session go with --check-bypass")
+        if args.expect_login is not None:
+            ap.error("--expect-login and --log go with --check-login or --check-parked")
+        log_path = Path(args.log) if args.log else SUPERVISOR_LOG
+        return check_parked(args.check_parked, log_path,
+                            75 if args.observe_seconds is None else args.observe_seconds,
+                            args.launchd_target)
     if args.expect_new or args.expect_session or args.observe_seconds is not None:
-        ap.error("--expect-new, --expect-session and --observe-seconds go with --check-bypass")
+        ap.error("--expect-new, --expect-session and --observe-seconds go with "
+                 "--check-bypass, --check-login, --check-supervisor or --check-parked")
     if args.expect_login is not None or args.log is not None:
         ap.error("--expect-login and --log go with --check-login")
     configure_api_opener()
@@ -4075,11 +4640,39 @@ def main(argv: list[str]) -> int:
     stopping = []
     pending = None   # a hosted record not yet written
     edge_boot_until = 0.0   # bounded fast-poll window after launching an edge
+    script_digest = BOOT_SCRIPT_DIGEST
+    script_verified = False   # loaded code has been matched to the installed file
+    supervisor_published = False
     signal.signal(signal.SIGTERM, lambda *_: stopping.append(1))
     signal.signal(signal.SIGINT, lambda *_: stopping.append(1))
     log(f"watching {config}")
     sweep_logs()   # boot sweep; cycle() repeats it every idle check (#758)
     while not stopping:
+        snapshot = installed_script_snapshot(SUPERVISOR_SCRIPT)
+        if snapshot is not None:
+            data, current_digest = snapshot
+            if not script_verified:
+                current_signature = compiled_code_signature(data, SUPERVISOR_SCRIPT)
+                if current_signature is not None:
+                    if current_signature != LOADED_CODE_SIGNATURE:
+                        log(f"installed script changed ({SUPERVISOR_SCRIPT}); the running code "
+                            "does not match the installed script; stopping so launchd runs the new code")
+                        break
+                    if script_digest is None:
+                        script_digest = current_digest
+                    elif current_digest != script_digest:
+                        log(f"installed script changed ({SUPERVISOR_SCRIPT}); stopping so "
+                            "launchd runs the new code")
+                        break
+                    script_verified = True
+            elif current_digest != script_digest:
+                log(f"installed script changed ({SUPERVISOR_SCRIPT}); stopping so launchd runs the new code")
+                break
+        if script_verified and not supervisor_published:
+            record = supervisor_record(script_digest)
+            if publish_supervisor(record):
+                supervisor_published = True
+                log(identity_marker(record))
         stamp = mtime_of(config)
         profiles = profile_stamps(inference_routes)
         if stamp != seen or profiles != profiles_seen:
@@ -4236,7 +4829,17 @@ def main(argv: list[str]) -> int:
         time.sleep(0.1 if (waiting_for_edge and now < edge_boot_until) else TICK)
     stop_hosts(hosts.values())
     unpublish_hosted()
+    unpublish_supervisor()
     return 0
+
+
+# The identity of the code Python actually loaded, against which every tick's
+# installed-script read (and --check-supervisor / --check-parked) is compared.
+# It is this module's own code object (the frame executing right here), so every
+# statement Python ran to load the file counts -- a module-level constant such
+# as a retry ceiling as much as a function body -- and a replacement that differs
+# anywhere executable can never share the signature of the code that is running.
+LOADED_CODE_SIGNATURE = code_signature(sys._getframe().f_code)
 
 
 if __name__ == "__main__":

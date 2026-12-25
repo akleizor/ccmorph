@@ -85,4 +85,16 @@ cat > "$PLIST" <<PL
 PL
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
 launchctl bootstrap "$DOMAIN" "$PLIST"
+# A bootstrap can succeed while launchd keeps or starts an older supervisor.
+# Ask the installed script itself whether the live job is this exact installed
+# code (pid, process start, installed path, byte digest and loaded code identity)
+# and whether launchd itself runs that process for this job.
+# launchd's own PATH leads, so the check runs the interpreter launchd selected;
+# the caller's PATH follows only to find launchctl where this shell found it.
+if ! env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH" \
+    "$HERE/ccmorph-rc-hosts" --check-supervisor --observe-seconds 15 \
+    --launchd-target "$DOMAIN/$LABEL"; then
+  print -u2 "refusing: $LABEL did not start the installed supervisor"
+  exit 1
+fi
 print "running $LABEL (log: $LOG); folders: $STATE/rc-hosts"
