@@ -527,11 +527,6 @@ func newAgyModelRow(id, name string) Model {
 	}
 }
 
-func resolveEffort(model string, req messagesRequest) string {
-	_, fixed := util.StripAgyEffortSuffix(model)
-	return resolveEffortWithFixed(req, fixed)
-}
-
 func resolveEffortWithFixed(req messagesRequest, fixedEffortModel bool) string {
 	// Effort-suffixed agy model ids already fix the tier; agy rejects combining
 	// them with a conflicting --effort / thought_level setting.
@@ -891,22 +886,6 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, respMsg)
-}
-
-// buildPrompt renders the request's turns as one prompt. A role prefix keeps
-// multi-turn context legible to agy; a single user turn with no system prompt
-// stays bare.
-func buildPrompt(system string, msgs []message) string {
-	p, _ := buildPromptWithMedia(system, msgs)
-	return p
-}
-
-// buildPromptWithMedia renders turns as text while extracting any inline base64
-// images or binary documents (including ones inside tool_result blocks) so the
-// adapter can send them natively over ACP.
-func buildPromptWithMedia(system string, msgs []message) (string, []mediaAttachment) {
-	bare, media, _, singleUser := flattenMessages(msgs, nil)
-	return formatFullPrompt(system, bare, singleUser), media
 }
 
 func formatFullPrompt(system, bare string, singleUser bool) string {
@@ -1505,15 +1484,6 @@ func mapUpstreamStopReason(upstream string) string {
 	default:
 		return "end_turn"
 	}
-}
-
-func anthropicMessageWithTools(id, model string, res Result, tag string, allowed map[string]bool, stops []string, emitThinking bool) map[string]any {
-	msg, _ := buildAnthropicMessageWithToolsOpts(id, model, res, tag, allowed, stops, emitThinking, false, false)
-	return msg
-}
-
-func buildAnthropicMessageWithTools(id, model string, res Result, tag string, allowed map[string]bool, stops []string, emitThinking bool) (map[string]any, bool) {
-	return buildAnthropicMessageWithToolsOpts(id, model, res, tag, allowed, stops, emitThinking, false, false)
 }
 
 func buildAnthropicMessageWithToolsOpts(id, model string, res Result, tag string, allowed map[string]bool, stops []string, emitThinking, disableParallel, stripJSONFence bool) (map[string]any, bool) {

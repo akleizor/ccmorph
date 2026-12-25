@@ -148,7 +148,7 @@ func TestParseToolResponseVariants(t *testing.T) {
 	})
 
 	t.Run("unknown tool_choice.name is rejected", func(t *testing.T) {
-		_, _, err := activeTools([]toolDef{{Name: "Bash"}}, &toolChoice{Type: "tool", Name: "Missing"})
+		_, _, _, err := resolveActiveTools([]toolDef{{Name: "Bash"}}, &toolChoice{Type: "tool", Name: "Missing"})
 		if err == nil {
 			t.Fatal("expected error for unknown tool_choice.name")
 		}
@@ -738,7 +738,7 @@ func TestResponseParserChunkParityWithBatch(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			batch := anthropicMessageWithTools("msg_b", "m", Result{Response: tc.raw}, tag, allowed, stops, false)
+			batch, _ := buildAnthropicMessageWithToolsOpts("msg_b", "m", Result{Response: tc.raw}, tag, allowed, stops, false, false, false)
 			batchRawBlocks := batch["content"].([]map[string]any)
 			batchBlocks := make([]any, len(batchRawBlocks))
 			for i, b := range batchRawBlocks {
@@ -810,10 +810,37 @@ func TestStreamTurnFinishBlocksAppliesStopSequencesBeforeTools(t *testing.T) {
 	}
 }
 
+// parseToolResponse is a test helper that feeds a whole response through
+// responseParser and collects its prose and decoded tool calls.
+func parseToolResponse(text, tag string, allowed map[string]bool) (string, []toolCall) {
+	if tag == "" || len(allowed) == 0 {
+		return text, nil
+	}
+	var (
+		prose strings.Builder
+		calls []toolCall
+	)
+	p := newResponseParser(tag, allowed, nil)
+	handle := func(ev parsedEvent) {
+		switch ev.kind {
+		case parsedEventText:
+			prose.WriteString(ev.text)
+		case parsedEventTool:
+			calls = append(calls, ev.call)
+		}
+	}
+	p.feed(text, handle)
+	p.finish(handle, false)
+	if len(calls) == 0 {
+		return text, nil
+	}
+	return strings.TrimSpace(prose.String()), calls
+}
+
 func TestActiveToolsRejectsEmptyToolChoiceNameAndAuthorizedRequiresBearer(t *testing.T) {
 	tools := []toolDef{{Name: "Read"}}
-	if _, _, err := activeTools(tools, &toolChoice{Type: "tool", Name: ""}); err == nil {
-		t.Fatalf("activeTools accepted tool_choice type=tool with empty name")
+	if _, _, _, err := resolveActiveTools(tools, &toolChoice{Type: "tool", Name: ""}); err == nil {
+		t.Fatalf("resolveActiveTools accepted tool_choice type=tool with empty name")
 	}
 
 	s := &Server{Key: "secret-key"}
@@ -840,7 +867,7 @@ func TestParserAndProtocolHardening(t *testing.T) {
 		allowed := map[string]bool{"Read": true}
 		raw := "<" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + ">\n```\nAFTER"
 		for _, seq := range []string{"\n", "```"} {
-			msg, stopped := buildAnthropicMessageWithTools("msg_1", "m", Result{Response: raw}, tag, allowed, []string{seq}, false)
+			msg, stopped := buildAnthropicMessageWithToolsOpts("msg_1", "m", Result{Response: raw}, tag, allowed, []string{seq}, false, false, false)
 			rawJSON, _ := json.Marshal(msg)
 			if !stopped || strings.Contains(string(rawJSON), "AFTER") {
 				t.Fatalf("seq=%q: expected stopped=true and AFTER truncated, got stopped=%v msg=%s", seq, stopped, rawJSON)
@@ -858,17 +885,17 @@ func TestParserAndProtocolHardening(t *testing.T) {
 		}
 	})
 
-	t.Run("activeTools validates tool_choice when tools empty or type unknown", func(t *testing.T) {
-		if _, _, err := activeTools(nil, &toolChoice{Type: "any"}); err == nil {
+	t.Run("resolveActiveTools validates tool_choice when tools empty or type unknown", func(t *testing.T) {
+		if _, _, _, err := resolveActiveTools(nil, &toolChoice{Type: "any"}); err == nil {
 			t.Fatal("expected error for tool_choice=any with no tools")
 		}
-		if _, _, err := activeTools(nil, &toolChoice{Type: "tool", Name: "Read"}); err == nil {
+		if _, _, _, err := resolveActiveTools(nil, &toolChoice{Type: "tool", Name: "Read"}); err == nil {
 			t.Fatal("expected error for tool_choice=tool with no tools")
 		}
-		if _, _, err := activeTools([]toolDef{{Name: "Read"}}, &toolChoice{Type: "bogus"}); err == nil {
+		if _, _, _, err := resolveActiveTools([]toolDef{{Name: "Read"}}, &toolChoice{Type: "bogus"}); err == nil {
 			t.Fatal("expected error for unknown tool_choice.type")
 		}
-		if got, allowed, err := activeTools(nil, &toolChoice{Type: "auto"}); err != nil || len(got) != 0 || len(allowed) != 0 {
+		if got, allowed, _, err := resolveActiveTools(nil, &toolChoice{Type: "auto"}); err != nil || len(got) != 0 || len(allowed) != 0 {
 			t.Fatalf("tool_choice=auto with no tools: got=%v allowed=%v err=%v", got, allowed, err)
 		}
 	})

@@ -67,12 +67,12 @@ func TestExtractSystemTextTightHarnessMatchAndAppendSanitization(t *testing.T) {
 }
 
 func TestResolveEffortDisabledPrecedenceAndContinuedStepDown(t *testing.T) {
-	got := resolveEffort("model-alpha", messagesRequest{
+	got := resolveEffortWithFixed(messagesRequest{
 		Thinking:     &thinkingConfig{Type: "disabled"},
 		OutputConfig: &outputConfig{Effort: "high"},
-	})
+	}, false)
 	if got != "none" {
-		t.Fatalf("resolveEffort(thinking=disabled, output_config.effort=high) = %q, want none", got)
+		t.Fatalf("resolveEffortWithFixed(thinking=disabled, output_config.effort=high) = %q, want none", got)
 	}
 
 	picked, ok := pickAdvertisedEffort("none", []string{"low", "medium", "high"})
@@ -544,7 +544,7 @@ func TestLegitimateAnonymousCodeFenceAfterUnfencedToolPreserved(t *testing.T) {
 
 	// Unfenced tool call followed immediately by a legitimate anonymous markdown code block.
 	rawUnfenced := "<" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + ">\n```\nplain code\n```"
-	msg, _ := buildAnthropicMessageWithTools("msg_1", "model-alpha", Result{Response: rawUnfenced}, tag, allowed, nil, false)
+	msg, _ := buildAnthropicMessageWithToolsOpts("msg_1", "model-alpha", Result{Response: rawUnfenced}, tag, allowed, nil, false, false, false)
 	rawJSON, _ := json.Marshal(msg)
 	if !strings.Contains(string(rawJSON), "```\\nplain code\\n```") {
 		t.Fatalf("legitimate anonymous code fence after unfenced tool was stripped:\n%s", rawJSON)
@@ -552,7 +552,7 @@ func TestLegitimateAnonymousCodeFenceAfterUnfencedToolPreserved(t *testing.T) {
 
 	// Fenced tool call still strips both its opening and closing fences.
 	rawFenced := "```xml\n<" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + ">\n```\nAfter"
-	msgFenced, _ := buildAnthropicMessageWithTools("msg_2", "model-alpha", Result{Response: rawFenced}, tag, allowed, nil, false)
+	msgFenced, _ := buildAnthropicMessageWithToolsOpts("msg_2", "model-alpha", Result{Response: rawFenced}, tag, allowed, nil, false, false, false)
 	fencedJSON, _ := json.Marshal(msgFenced)
 	if strings.Contains(string(fencedJSON), "```") || !strings.Contains(string(fencedJSON), "After") {
 		t.Fatalf("fenced tool wrapper was not stripped cleanly:\n%s", fencedJSON)

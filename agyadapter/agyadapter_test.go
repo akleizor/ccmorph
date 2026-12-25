@@ -101,15 +101,20 @@ func killStubGroup(dir string) {
 	_ = syscall.Kill(-pid, syscall.SIGKILL)
 }
 
+func renderTestPrompt(system string, msgs []message) (string, []mediaAttachment) {
+	bare, media, _, singleUser := flattenMessages(msgs, nil)
+	return formatFullPrompt(system, bare, singleUser), media
+}
+
 // TestPromptFlattensSystemAndTurns: a single user turn stays bare; a system
 // prompt and multi-turn history keep role prefixes agy can read; a caller's
 // tool_use becomes a line rather than an executed tool.
 func TestPromptFlattensSystemAndTurns(t *testing.T) {
-	single := buildPrompt("", []message{{Role: "user", Content: "hello"}})
+	single, _ := renderTestPrompt("", []message{{Role: "user", Content: "hello"}})
 	if single != "hello" {
 		t.Fatalf("single turn = %q", single)
 	}
-	turns := buildPrompt("be terse", []message{
+	turns, _ := renderTestPrompt("be terse", []message{
 		{Role: "user", Content: "first"},
 		{Role: "assistant", Content: "second"},
 		{Role: "user", Content: []any{map[string]any{"type": "tool_result", "content": "ok"}}},
@@ -119,7 +124,7 @@ func TestPromptFlattensSystemAndTurns(t *testing.T) {
 			t.Fatalf("prompt %q does not carry %q", turns, want)
 		}
 	}
-	tool := buildPrompt("", []message{{Role: "user", Content: []any{
+	tool, _ := renderTestPrompt("", []message{{Role: "user", Content: []any{
 		map[string]any{"type": "tool_use", "name": "read_file", "input": map[string]any{"path": "a"}},
 	}}})
 	if !strings.Contains(tool, "[tool call read_file") {

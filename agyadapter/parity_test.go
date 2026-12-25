@@ -267,9 +267,9 @@ func TestToolFilteringAndDigestIncludeType(t *testing.T) {
 		{Type: "custom_20260101", Name: "CustomTool", Description: "Client tool with versioned type", InputSchema: json.RawMessage(`{"type":"object"}`)},
 		{Name: "PlainTool", Description: "Standard client tool", InputSchema: json.RawMessage(`{"type":"object"}`)},
 	}
-	active, allowed, err := activeTools(tools, nil)
+	active, allowed, _, err := resolveActiveTools(tools, nil)
 	if err != nil {
-		t.Fatalf("activeTools: %v", err)
+		t.Fatalf("resolveActiveTools: %v", err)
 	}
 	if len(active) != 2 || !allowed["CustomTool"] || !allowed["PlainTool"] || allowed["web_search"] || allowed["tool_search"] {
 		t.Fatalf("active=%+v allowed=%v", active, allowed)
@@ -327,7 +327,7 @@ func TestDisableParallelToolUseAndParserHardening(t *testing.T) {
 
 	t.Run("markdown closing code fence before tool tag is preserved in batch and 1-byte stream", func(t *testing.T) {
 		raw := "```go\nfmt.Println(\"hi\")\n```\n<" + tag + `>{"name":"Read","input":{"path":"a.go"}}</` + tag + ">"
-		batch := anthropicMessageWithTools("msg_b", "model-alpha", Result{Response: raw}, tag, allowed, nil, false)
+		batch, _ := buildAnthropicMessageWithToolsOpts("msg_b", "model-alpha", Result{Response: raw}, tag, allowed, nil, false, false, false)
 		blocks := batch["content"].([]map[string]any)
 		if len(blocks) != 2 || blocks[0]["type"] != "text" || blocks[1]["type"] != "tool_use" {
 			t.Fatalf("batch blocks = %+v, want [text, tool_use]", blocks)
@@ -569,7 +569,7 @@ func TestP22StopReasonsPrefillAndJSONFence(t *testing.T) {
 		allowed := map[string]bool{"Read": true}
 		raw := fmt.Sprintf(`prefix <%s>{"name":"Read","input":{"path":"cut`, tag)
 
-		msg := anthropicMessageWithTools("msg_1", "model-alpha", Result{Response: raw, StopReason: "max_tokens"}, tag, allowed, nil, false)
+		msg, _ := buildAnthropicMessageWithToolsOpts("msg_1", "model-alpha", Result{Response: raw, StopReason: "max_tokens"}, tag, allowed, nil, false, false, false)
 		if msg["stop_reason"] != "max_tokens" {
 			t.Fatalf("stop_reason = %v, want max_tokens", msg["stop_reason"])
 		}

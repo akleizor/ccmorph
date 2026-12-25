@@ -168,7 +168,7 @@ func assertBlocksMatchShape(t *testing.T, shape toolCallLeakShape, blocks []any)
 
 func batchBlocks(t *testing.T, raw, tag string, allowed map[string]bool) []any {
 	t.Helper()
-	msg := anthropicMessageWithTools("msg_b", "model-alpha", Result{Response: raw}, tag, allowed, nil, false)
+	msg, _ := buildAnthropicMessageWithToolsOpts("msg_b", "model-alpha", Result{Response: raw}, tag, allowed, nil, false, false, false)
 	rawBlocks := msg["content"].([]map[string]any)
 	blocks := make([]any, len(rawBlocks))
 	for i, b := range rawBlocks {
