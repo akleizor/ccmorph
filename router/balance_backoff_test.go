@@ -370,12 +370,12 @@ func TestBackoffEscalatesAcrossConsecutiveFailuresAndClearsOnCompletion(t *testi
 	want := []float64{15 * 60, 60 * 60, 4 * 3600, 24 * 3600, 24 * 3600}
 	cur := t0
 	for i, dur := range want {
-		until := markBackoff(key, cur, "quota")
+		until := markBackoffWithMin(key, cur, "quota", 0)
 		if got := until - cur; got != dur {
 			t.Fatalf("streak %d: backoff = %.0fs, want %.0fs", i+1, got, dur)
 		}
 		// A concurrent failure inside the active cooldown must not escalate the streak.
-		same := markBackoff(key, cur+30, "quota")
+		same := markBackoffWithMin(key, cur+30, "quota", 0)
 		if rec := readUnavailable(key); rec.Streak != i+1 || same != cur+30+dur {
 			t.Fatalf("streak %d concurrent failure escalated: rec=%+v until=%.0f want %.0f", i+1, rec, same, cur+30+dur)
 		}
@@ -402,14 +402,14 @@ func TestBackoffEscalatesAcrossConsecutiveFailuresAndClearsOnCompletion(t *testi
 
 	// A completed route clears both profile and model streaks so the next
 	// failure starts back at 15m.
-	markBackoff(msProfile, freshNow, "quota")
-	markBackoff(key, freshNow, "quota")
+	markBackoffWithMin(msProfile, freshNow, "quota", 0)
+	markBackoffWithMin(key, freshNow, "quota", 0)
 	ledgerAppend(Row{"id": "ok-1", "profile": msProfile, "model": msModelA, "domain": "code", "tier": "mid", "outcome": nil})
 	completeWithUsage(Config{}, "ok-1", "answer", "", turnUsage{In: 10, Out: 5})
 	if unavailableUntil(msProfile) != 0 || unavailableUntil(key) != 0 {
 		t.Fatalf("completion left backoff active: profile=%v model=%v", unavailableUntil(msProfile), unavailableUntil(key))
 	}
-	afterClear := markBackoff(key, freshNow+10, "quota")
+	afterClear := markBackoffWithMin(key, freshNow+10, "quota", 0)
 	if got := afterClear - (freshNow + 10); got != modelBackoff {
 		t.Fatalf("after completion reset, first failure backed off %.0fs, want %.0fs", got, float64(modelBackoff))
 	}

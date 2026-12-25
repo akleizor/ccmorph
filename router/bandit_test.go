@@ -269,8 +269,8 @@ func TestLedgerMaintenanceStripsBriefPrunesOldAndCleansOrphans(t *testing.T) {
 	}
 	oldTime := time.Now().Add(-30 * time.Minute)
 	_ = os.Chtimes(orphan, oldTime, oldTime)
-	markUnavailable("expired-prof", now-60)
-	markUnavailable("active-prof", now+3600)
+	markUnavailableReason("expired-prof", now-60, "")
+	markUnavailableReason("active-prof", now+3600, "")
 
 	maintainRouterState()
 

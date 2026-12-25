@@ -507,30 +507,6 @@ func spentQuotaReset(p Profile, m string, now float64) (float64, bool) {
 	return best, found
 }
 
-// quotaResetUntil picks the deadline for a subscription quota refusal on model
-// m: the latest reset among spent active windows m draws on. If the cached
-// reading lagged behind the live 429 and none reads >= 1 yet, it is bounded by
-// the soonest active covering reset and never extends past 5h.
-func quotaResetUntil(p Profile, m string, now float64) float64 {
-	if until, ok := spentQuotaReset(p, m, now); ok {
-		return until
-	}
-	limit := now + windowLength["5h"]
-	soonest := 0.0
-	for _, w := range p.Windows {
-		if !drawsOn(w, m) || w.ResetsAt <= now {
-			continue
-		}
-		if soonest == 0 || w.ResetsAt < soonest {
-			soonest = w.ResetsAt
-		}
-	}
-	if soonest > 0 && soonest < limit {
-		return soonest
-	}
-	return limit
-}
-
 func ceilingFit(o Option) int {
 	ti := slices.Index(Tiers, o.Tier)
 	ci := slices.Index(Tiers, o.Ceiling)

@@ -300,7 +300,7 @@ func TestSinglePoolClaudeSubscriptionDoesNotSplit(t *testing.T) {
 			{ID: "7d_opus", Label: "7d Opus", Used: &used, ResetsAt: &reset, Models: []string{"opus"}},
 		},
 	}
-	if pools := quotaPools(e); pools != nil {
+	if pools := assignStableSlugs(extractPoolGroups(e), nil); pools != nil {
 		t.Fatalf("Claude subscription with profile-wide 5h/7d must not split, got %+v", pools)
 	}
 }
@@ -512,8 +512,8 @@ func TestPoolRegistryFormatMatchesZshCompletionAndResetIgnoresUnrelatedWindows(t
 		}
 	}
 
-	// quotaResetUntil must respect drawsOn: a spent 7d_opus window must not
-	// pause sonnet when sonnet's own 5h window is the active one.
+	// spentQuotaReset must respect drawsOn: a spent 7d_opus window must not
+	// pause sonnet when sonnet's own 5h window is not spent.
 	now := 1000.0
 	p := Profile{
 		Name: "sub", Class: "subscription",
@@ -522,11 +522,11 @@ func TestPoolRegistryFormatMatchesZshCompletionAndResetIgnoresUnrelatedWindows(t
 			{Name: "7d_opus", Used: 1.0, ResetsAt: now + 7*86400, Length: 7 * 86400, Models: []string{"opus"}},
 		},
 	}
-	if got := quotaResetUntil(p, "sonnet", now); got != now+3600 {
-		t.Fatalf("sonnet quotaResetUntil = %v, want 5h reset %v (not 7d_opus)", got, now+3600)
+	if got, spent := spentQuotaReset(p, "sonnet", now); spent {
+		t.Fatalf("sonnet spentQuotaReset = (%v, true), want false (must ignore 7d_opus)", got)
 	}
-	if got := quotaResetUntil(p, "opus", now); got != now+7*86400 {
-		t.Fatalf("opus quotaResetUntil = %v, want spent 7d_opus reset %v", got, now+7*86400)
+	if got, spent := spentQuotaReset(p, "opus", now); !spent || got != now+7*86400 {
+		t.Fatalf("opus spentQuotaReset = (%v, %v), want (%v, true)", got, spent, now+7*86400)
 	}
 }
 

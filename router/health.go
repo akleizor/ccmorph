@@ -117,12 +117,6 @@ func isAvailabilityBlocked(key string, now float64) bool {
 	return unavailableUntil(key) > now
 }
 
-// markUnavailable keeps the later reset: two sessions may block one profile at
-// once, and a shorter block written last must not reopen it early.
-func markUnavailable(key string, until float64) {
-	markUnavailableReason(key, until, "")
-}
-
 // markUnavailableReason writes an unavailable record with reason while keeping
 // the later reset and existing streak. An empty reason preserves the previous
 // record's reason.
@@ -175,14 +169,6 @@ func clearableQuotaLockoutReason(reason string) bool {
 	return false
 }
 
-// markBackoff pauses key with exponential backoff (15m -> 1h -> 4h -> 24h)
-// across consecutive failed probes of the same cause. Concurrent failures
-// inside an active cooldown share the same streak step; switching cause starts
-// a fresh streak so unrelated faults never compound to 24h.
-func markBackoff(key string, now float64, reason string) float64 {
-	return markBackoffWithMin(key, now, reason, 0)
-}
-
 func backoffCauseFamily(reason string) string {
 	switch reason {
 	case quotaBackoffReason, legacyQuotaReason:
@@ -209,8 +195,12 @@ func nextBackoff(prev unavailableRecord, now float64, reason string, minDur floa
 	return max(prev.Until, now+dur), streak
 }
 
-// markBackoffWithMin is markBackoff honoring an explicit upstream Retry-After
-// lower bound when larger than the current step.
+// markBackoffWithMin pauses key with exponential backoff (15m -> 1h -> 4h ->
+// 24h) across consecutive failed probes of the same cause, honoring an
+// explicit upstream Retry-After lower bound when larger than the current step.
+// Concurrent failures inside an active cooldown share the same streak step;
+// switching cause starts a fresh streak so unrelated faults never compound to
+// 24h.
 func markBackoffWithMin(key string, now float64, reason string, minDur float64) float64 {
 	var until float64
 	withLock(func() {
@@ -226,13 +216,6 @@ func markBackoffWithMin(key string, now float64, reason string, minDur float64) 
 		})
 	})
 	return until
-}
-
-// claimProbeLease atomically claims a single-probe lease on key when an
-// escalating cooldown has expired, preventing concurrent cron/workers from
-// thundering-herding a recovering route at the same second.
-func claimProbeLease(key string, now float64) bool {
-	return claimProbeLeaseKeys([]string{key}, now)
 }
 
 // probeLeaseKeys returns the deduplicated set of availability keys whose probe
