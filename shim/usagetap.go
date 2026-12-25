@@ -227,6 +227,12 @@ func (u *usageTapReader) report(complete bool) {
 		if w.Output != nil {
 			out = *w.Output
 		}
+		cached := max(w.InputDetails.Cached, w.PromptDetails.Cached)
+		badCached := cached < 0 || cached > in || (cached > 0 && w.Read != 0)
+		if !badCached && cached > 0 {
+			in -= cached
+			w.Read = cached
+		}
 		if u.pending != nil && !u.refused && u.model != "" {
 			u.pending(u.model, in, w.Read, w.Write, out)
 		}
@@ -237,16 +243,8 @@ func (u *usageTapReader) report(complete bool) {
 			u.lease.settle(explicitMicro(w.Cost))
 			return
 		}
-		if w.Input == nil || w.Output == nil || u.model == "" {
+		if w.Input == nil || w.Output == nil || u.model == "" || badCached {
 			return
-		}
-		cached := max(w.InputDetails.Cached, w.PromptDetails.Cached)
-		if cached < 0 || cached > in || cached > 0 && w.Read != 0 {
-			return
-		}
-		if cached > 0 {
-			in -= cached
-			w.Read = cached
 		}
 		// A background refresh can populate the cache between turns.
 		p, ok := CachedOwnedPriceBook("").lookup(u.model)
