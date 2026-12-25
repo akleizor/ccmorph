@@ -167,12 +167,8 @@ func MigrationPreview() (string, error) {
 // automatic context-state migration so a held lock cannot stall startup.
 const MigrateTimeout = 30 * time.Second
 
-// Migrate folds the legacy registry and per-profile caches into each profile's conf.
-func Migrate(stderr io.Writer) (int, error) {
-	return MigrateCtx(context.Background(), stderr)
-}
-
-// MigrateCtx is Migrate honouring ctx across lock waits and per-profile writes.
+// MigrateCtx folds the legacy registry and per-profile caches into each
+// profile's conf, honouring ctx across lock waits and per-profile writes.
 func MigrateCtx(ctx context.Context, stderr io.Writer) (int, error) {
 	state := StateDir()
 	if !paths.IsDir(state) {

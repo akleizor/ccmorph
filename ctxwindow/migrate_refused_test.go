@@ -23,7 +23,7 @@ func TestMigrationSkipsARefusedConfAndMigratesTheRest(t *testing.T) {
 	write(t, e.b, read(t, e.b)+"type=apikey\n") // a duplicate key: the launch refuses it
 
 	var notes bytes.Buffer
-	code, err := Migrate(&notes)
+	code, err := MigrateCtx(context.Background(), &notes)
 	if err != nil || code != 0 {
 		t.Fatalf("migrate = %d, %v; want 0, nil", code, err)
 	}
