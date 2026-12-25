@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func exportReceiptJSON(id, stamp string, usage string) string {
@@ -86,6 +87,33 @@ func TestTaskSpendUSDPrefilterMatchesExactTaskOnly(t *testing.T) {
 	}
 	if got != 0.85 {
 		t.Fatalf("TaskSpendUSD(build) = %v, want 0.85", got)
+	}
+}
+
+func TestTaskSpendUSDPreservesUsageStoreBusySentinel(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	store := filepath.Join(state, "ccmorph", "usage")
+	if err := os.MkdirAll(store, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := paths.UsageStoreLock(store, true)
+	if err != nil {
+		t.Fatalf("acquire exclusive store lock: %v", err)
+	}
+	defer lock.Close()
+
+	prevWait := exportLockWait
+	exportLockWait = 5 * time.Millisecond
+	t.Cleanup(func() { exportLockWait = prevWait })
+
+	_, err = TaskSpendUSD("build")
+	if !errors.Is(err, paths.ErrUsageStoreBusy) {
+		t.Fatalf("TaskSpendUSD error = %v, want errors.Is(paths.ErrUsageStoreBusy)", err)
+	}
+	var ef *exportFault
+	if !errors.As(err, &ef) || !strings.Contains(ef.Error(), "usage store busy") {
+		t.Fatalf("TaskSpendUSD error must retain exportFault message, got %v", err)
 	}
 }
 

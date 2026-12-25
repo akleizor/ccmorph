@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 const (
@@ -88,11 +90,18 @@ func validSessionID(id string) bool {
 	return util.ValidTaskTag(id) && !strings.HasPrefix(id, "-")
 }
 
+var taskSpendUSD = quota.TaskSpendUSD
+
 func (p *launchPolicy) check() *Outcome {
 	if p.budget == 0 {
 		return nil
 	}
-	spent, err := quota.TaskSpendUSD(p.task)
+	spent, err := taskSpendUSD(p.task)
+	if errors.Is(err, paths.ErrUsageStoreBusy) {
+		// Compaction holds the usage lock briefly; retry once (reusing the
+		// store's own bounded lock wait) before failing closed.
+		spent, err = taskSpendUSD(p.task)
+	}
 	if err != nil {
 		return &Outcome{Status: 1, Err: "task_spend_unavailable: " + err.Error()}
 	}
