@@ -489,9 +489,9 @@ func isUsageCommand(command string) bool {
 	return filepath.Base(core) == "ccmorph-core"
 }
 
-// usageHookCommandOf is an entry's usage-writer command, or "" when the entry
-// carries none: the one reading of "this entry is ccmorph's usage hook".
-func usageHookCommandOf(entry value) string {
+// hookCommand returns the first command string inside entry's hooks list that
+// satisfies match, or "" when entry carries none.
+func hookCommand(entry value, match func(string) bool) string {
 	e, ok := entry.(*obj)
 	if !ok {
 		return ""
@@ -502,7 +502,7 @@ func usageHookCommandOf(entry value) string {
 	}
 	for _, h := range hooks {
 		if ho, ok := h.(*obj); ok {
-			if c, ok := getObj(ho, "command").(string); ok && isUsageCommand(c) {
+			if c, ok := getObj(ho, "command").(string); ok && match(c) {
 				return c
 			}
 		}
@@ -510,8 +510,18 @@ func usageHookCommandOf(entry value) string {
 	return ""
 }
 
+// usageHookCommandOf is an entry's usage-writer command, or "" when the entry
+// carries none: the one reading of "this entry is ccmorph's usage hook".
+func usageHookCommandOf(entry value) string { return hookCommand(entry, isUsageCommand) }
+
 // isUsageHook is an entry whose command is this profile's usage writer.
 func isUsageHook(entry value) bool { return usageHookCommandOf(entry) != "" }
+
+func isAdvise(entry value) bool {
+	return hookCommand(entry, func(c string) bool {
+		return c == adviseCommand || c == adviseCommandV1 || c == noticeCommand
+	}) != ""
+}
 
 // LiveUsageHook is the usage-writer command a profile's live settings already
 // carry, verbatim, or "" when they carry none. A launch built outside the
@@ -553,22 +563,19 @@ func LiveUsageHook(settings []byte) string {
 // next Stop. The writer's cursor makes the second read of a line a no-op.
 var usageEvents = []string{"SessionStart", "Stop", "SessionEnd"}
 
-// withoutUsage drops ccmorph's usage hook, so a fold never writes it into the
-// user's layer and a compose that no longer asks for one removes the old one.
-func withoutUsage(docIn *obj) *obj {
-	doc := ordjson.Clone(docIn).(*obj)
+func stripHooks(doc *obj, events []string, drop func(value) bool) {
 	hooks, ok := getObj(doc, "hooks").(*obj)
 	if !ok {
-		return doc
+		return
 	}
-	for _, event := range usageEvents {
+	for _, event := range events {
 		entries, ok := getObj(hooks, event).([]any)
 		if !ok {
 			continue
 		}
 		var kept []any
 		for _, e := range entries {
-			if !isUsageHook(e) {
+			if !drop(e) {
 				kept = append(kept, e)
 			}
 		}
@@ -581,6 +588,21 @@ func withoutUsage(docIn *obj) *obj {
 	if hooks.Len() == 0 {
 		doc.Delete("hooks")
 	}
+}
+
+// withoutUsage drops ccmorph's usage hook, so a fold never writes it into the
+// user's layer and a compose that no longer asks for one removes the old one.
+func withoutUsage(docIn *obj) *obj {
+	doc := ordjson.Clone(docIn).(*obj)
+	stripHooks(doc, usageEvents, isUsageHook)
+	return doc
+}
+
+// withoutManagedHooks drops both ccmorph's advise and usage hooks in one clone.
+func withoutManagedHooks(docIn *obj) *obj {
+	doc := ordjson.Clone(docIn).(*obj)
+	stripHooks(doc, []string{"SessionStart"}, isAdvise)
+	stripHooks(doc, usageEvents, isUsageHook)
 	return doc
 }
 
@@ -606,52 +628,6 @@ func addUsage(doc *obj, command string) *obj {
 		hooks.Set(event, append(entries, entry))
 	}
 	return doc
-}
-
-func withoutAdvise(docIn *obj) *obj {
-	doc := ordjson.Clone(docIn).(*obj)
-	hooks, ok := getObj(doc, "hooks").(*obj)
-	if !ok {
-		return doc
-	}
-	entries, ok := getObj(hooks, "SessionStart").([]any)
-	if !ok {
-		return doc
-	}
-	var kept []any
-	for _, e := range entries {
-		if !isAdvise(e) {
-			kept = append(kept, e)
-		}
-	}
-	if len(kept) > 0 {
-		hooks.Set("SessionStart", kept)
-	} else {
-		hooks.Delete("SessionStart")
-		if hooks.Len() == 0 {
-			doc.Delete("hooks")
-		}
-	}
-	return doc
-}
-
-func isAdvise(entry value) bool {
-	e, ok := entry.(*obj)
-	if !ok {
-		return false
-	}
-	hooks, ok := getObj(e, "hooks").([]any)
-	if !ok {
-		return false
-	}
-	for _, h := range hooks {
-		if ho, ok := h.(*obj); ok {
-			if c, ok := getObj(ho, "command").(string); ok && (c == adviseCommand || c == adviseCommandV1 || c == noticeCommand) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func owned(path []string, mapping map[string]bool) bool {
@@ -923,7 +899,7 @@ func fold(base, current, layerIn, canonical *obj, mapping map[string]bool) *obj 
 			}
 		}
 	}
-	walk(withoutUsage(withoutAdvise(base)), withoutUsage(withoutAdvise(current)), nil)
+	walk(withoutManagedHooks(base), withoutManagedHooks(current), nil)
 	setTombstones(layer, unset)
 	return layer
 }
@@ -1233,7 +1209,7 @@ func capture(profileDir string, current, canonical *obj, mapping map[string]bool
 	if current == nil {
 		current = ordjson.New()
 	}
-	return withoutInheritedHooks(withoutUsage(withoutAdvise(current)), canonical)
+	return withoutInheritedHooks(withoutManagedHooks(current), canonical)
 }
 
 func readCurrent(target string) ([]byte, *obj) {
