@@ -179,6 +179,8 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			PreToolUse(stdin, stdout)
 		case "post":
 			PostToolUse(stdin, stdout)
+		case "post-failure":
+			PostToolUseFailure(stdin, stdout)
 		case "stop":
 			SubagentStop(stdin, stdout)
 		}

@@ -433,6 +433,36 @@ func PostToolUse(in io.Reader, w io.Writer) {
 	}
 }
 
+// PostToolUseFailure settles a failed Agent/Task tool call when Claude Code
+// fires PostToolUseFailure instead of PostToolUse, so router health backoff,
+// capability mismatches, and probe leases update on tool errors. User
+// interrupts (is_interrupt) settle as aborted without penalising the model.
+func PostToolUseFailure(in io.Reader, w io.Writer) {
+	var ev struct {
+		ToolName    string `json:"tool_name"`
+		ToolUseID   string `json:"tool_use_id"`
+		Error       any    `json:"error"`
+		IsInterrupt bool   `json:"is_interrupt"`
+	}
+	if json.NewDecoder(in).Decode(&ev) != nil || ev.ToolName != "Agent" && ev.ToolName != "Task" {
+		return
+	}
+	c, err := LoadConfig()
+	if err != nil {
+		return
+	}
+	var errText, hard string
+	if ev.IsInterrupt {
+		hard = "aborted"
+	} else {
+		errText = strings.TrimSpace(resultText(ev.Error))
+		hard = classifyFailure(c, errText, true, "failed")
+	}
+	if hint := complete(c, ev.ToolUseID, errText, hard); hint != "" {
+		hookOut(w, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PostToolUseFailure", "additionalContext": hint}})
+	}
+}
+
 // classifyHookFailure skips the empty-text failure verdict when the hook
 // reports a non-error completion with no trailing assistant text (matching
 // classifyWorkerFailure's blank-answer success guard).
