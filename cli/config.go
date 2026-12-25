@@ -205,9 +205,11 @@ func (l *launcher) getSet(verb string, args []string) int {
 		l.err("usage: " + usageLine("set"))
 		return 2
 	}
-	if rc, done := l.locked(lockKey(name), append([]string{"set"}, args...)); done {
-		return rc
+	release, ok := l.acquireLock(name)
+	if !ok {
+		return 1
 	}
+	defer release()
 	value := args[2]
 	clearBudget := key == "monthly_budget_usd" && (value == "0" || strings.EqualFold(value, "none") || strings.EqualFold(value, "off"))
 	// A set is judged on the conf it will leave behind: overwriting the one
@@ -328,9 +330,11 @@ func (l *launcher) config(args []string) int {
 	if !l.requireProfile(&name, "config") {
 		return 1
 	}
-	if rc, done := l.locked(lockKey(name), []string{"config", name}); done {
-		return rc
+	release, ok := l.acquireLock(name)
+	if !ok {
+		return 1
 	}
+	defer release()
 	// The conf's one validator runs before any store read: a profile `list`
 	// would skip must not answer from the store with a different fault (GH-839).
 	f, ok := l.readRaw(name)

@@ -259,6 +259,13 @@ func (l *launcher) settingsSources(name string) []string {
 // the names in drop unset, then puts the environment back. For the readers that
 // take their state from the environment (the window resolver).
 func withEnv(set, drop []string, f func()) {
+	defer holdEnv(set, drop)()
+	f()
+}
+
+// holdEnv applies set (KEY=VALUE) and drop (KEY) to the process environment
+// and returns a restore function that puts every touched key back.
+func holdEnv(set, drop []string) func() {
 	type old struct {
 		v   string
 		had bool
@@ -279,7 +286,7 @@ func withEnv(set, drop []string, f func()) {
 		remember(k)
 		os.Setenv(k, v)
 	}
-	defer func() {
+	return func() {
 		for k, o := range saved {
 			if o.had {
 				os.Setenv(k, o.v)
@@ -287,8 +294,7 @@ func withEnv(set, drop []string, f func()) {
 				os.Unsetenv(k)
 			}
 		}
-	}()
-	f()
+	}
 }
 
 func (l *launcher) storeArgs(verb, name, key string) util.StoreArgs {

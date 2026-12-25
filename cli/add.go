@@ -326,22 +326,18 @@ func (l *launcher) login(args []string) int {
 	// away from this command, while `add` pointed at it — two repairs for one
 	// conf, and the profile was one sign-in from whole.
 	f, err := l.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
-	if err != nil {
-		if f["type"] != "sub" {
-			l.err(err.Error())
-			return 1
-		}
-		if rc, done := l.locked(lockKey(name), []string{"login", name}); done {
-			return rc
-		}
-		return l.subLogin(name, f)
+	if err != nil && f["type"] != "sub" {
+		l.err(err.Error())
+		return 1
 	}
 	if f["type"] == "sub" {
 		// The sign-in rewrites the conf's email line, so it takes the profile
 		// context lock config takes for the same write.
-		if rc, done := l.locked(lockKey(name), []string{"login", name}); done {
-			return rc
+		release, ok := l.acquireLock(name)
+		if !ok {
+			return 1
 		}
+		defer release()
 		return l.subLogin(name, f)
 	}
 	if f["type"] == "apikey" {

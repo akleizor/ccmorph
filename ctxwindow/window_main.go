@@ -5,10 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -138,30 +139,28 @@ func splitLockKey(key string) []string {
 	return append(names, b.String())
 }
 
-// runLocked holds every named profile's lock while it runs a command, which
-// gets CCMORPH_PROFILE_LOCK_HELD so its own writers do not deadlock.
-func runLocked(args []string, stderr io.Writer) (int, error) {
-	set := map[string]bool{}
-	for _, p := range splitLockKey(args[1]) {
-		set[p] = true
+// AcquireProfileLocks acquires exclusive locks for every named profile in
+// sorted order, deduplicating names that resolve to the same lock file (for
+// example, case twins on a case-insensitive volume). It returns the formatted
+// CCMORPH_PROFILE_LOCK_HELD value and a release function callers must invoke.
+func AcquireProfileLocks(names []string) (heldEnv string, release func(), err error) {
+	set := make(map[string]struct{}, len(names))
+	for _, p := range names {
+		set[p] = struct{}{}
 	}
-	var profiles []string
-	for p := range set {
-		profiles = append(profiles, p)
-	}
-	sort.Strings(profiles)
 	var locks []*os.File
 	var taken []os.FileInfo
-	defer func() {
+	closeAll := func() {
 		for _, f := range locks {
 			f.Close()
 		}
-	}()
+	}
 	var held []string
-	for _, profile := range profiles {
+	for _, profile := range slices.Sorted(maps.Keys(set)) {
 		path, err := lockProfilePath(profile)
 		if err != nil {
-			return 0, err
+			closeAll()
+			return "", nil, err
 		}
 		held = append(held, path)
 		if heldLock(path) {
@@ -169,16 +168,19 @@ func runLocked(args []string, stderr io.Writer) (int, error) {
 		}
 		lock, err := lockPath(path)
 		if err != nil {
-			return 0, err
+			closeAll()
+			return "", nil, err
 		}
 		f, err := os.OpenFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 		if err != nil {
-			return 0, err
+			closeAll()
+			return "", nil, err
 		}
 		locks = append(locks, f)
 		fi, err := f.Stat()
 		if err != nil {
-			return 0, err
+			closeAll()
+			return "", nil, err
 		}
 		again := false
 		for _, prev := range taken {
@@ -191,13 +193,25 @@ func runLocked(args []string, stderr io.Writer) (int, error) {
 			continue
 		}
 		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-			return 0, err
+			closeAll()
+			return "", nil, err
 		}
 		taken = append(taken, fi)
 	}
+	return strings.Join(held, ":"), closeAll, nil
+}
+
+// runLocked holds every named profile's lock while it runs a command, which
+// gets CCMORPH_PROFILE_LOCK_HELD so its own writers do not deadlock.
+func runLocked(args []string, stderr io.Writer) (int, error) {
+	heldEnv, release, err := AcquireProfileLocks(splitLockKey(args[1]))
+	if err != nil {
+		return 0, err
+	}
+	defer release()
 	cmd := exec.Command(args[2], args[3:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	cmd.Env = append(os.Environ(), "CCMORPH_PROFILE_LOCK_HELD="+strings.Join(held, ":"))
+	cmd.Env = append(os.Environ(), "CCMORPH_PROFILE_LOCK_HELD="+heldEnv)
 	if _, err := exec.LookPath(args[2]); err != nil {
 		return 0, fmt.Errorf("[Errno 2] No such file or directory: '%s'", args[2])
 	}
