@@ -176,3 +176,28 @@ func TestFindAndUpdateLedgerRowHandlesPlainSubstringAndEscapedIDs(t *testing.T) 
 		t.Fatalf("unexpected ledger rows after updates: %v", rows)
 	}
 }
+
+func TestMaintainRouterStateCleansOrphanBenchmarkTempFiles(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if err := os.MkdirAll(routerDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(routerDir(), ".benchmarks-stale")
+	fresh := filepath.Join(routerDir(), ".benchmarks-fresh")
+	for _, p := range []string{stale, fresh} {
+		if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := time.Now().Add(-2 * orphanTempAge)
+	if err := os.Chtimes(stale, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	maintainRouterState()
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale .benchmarks-* temp file must be removed, stat err = %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("fresh .benchmarks-* temp file must be kept, stat err = %v", err)
+	}
+}

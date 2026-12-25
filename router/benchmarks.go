@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/akleizor/ccmorph/shim"
@@ -206,6 +207,18 @@ func fetchBenchmarks(c Config, cache string) *benchmarkIndex {
 	return indexBenchmarks(snapshot)
 }
 
+type benchmarkMemoEntry struct {
+	stamp paths.FileStamp
+	index *benchmarkIndex
+}
+
+const maxBenchmarkMemoEntries = 16
+
+var benchmarkMemo struct {
+	mu      sync.Mutex
+	entries map[string]benchmarkMemoEntry
+}
+
 func readBenchmarkIndex(path string) *benchmarkIndex {
 	if strings.HasPrefix(path, "~/") {
 		home, err := os.UserHomeDir()
@@ -214,11 +227,33 @@ func readBenchmarkIndex(path string) *benchmarkIndex {
 		}
 		path = filepath.Join(home, path[2:])
 	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+	stamp, ok := paths.UsageFileStamp(info)
+	if ok {
+		benchmarkMemo.mu.Lock()
+		if e, hit := benchmarkMemo.entries[path]; hit && e.stamp == stamp {
+			benchmarkMemo.mu.Unlock()
+			return e.index
+		}
+		benchmarkMemo.mu.Unlock()
+	}
 	var snapshot BenchmarkSnapshot
 	if !readJSON(path, &snapshot) || len(snapshot.Models) == 0 {
 		return nil
 	}
-	return indexBenchmarks(snapshot)
+	idx := indexBenchmarks(snapshot)
+	if ok {
+		benchmarkMemo.mu.Lock()
+		if benchmarkMemo.entries == nil || len(benchmarkMemo.entries) >= maxBenchmarkMemoEntries {
+			benchmarkMemo.entries = make(map[string]benchmarkMemoEntry, 4)
+		}
+		benchmarkMemo.entries[path] = benchmarkMemoEntry{stamp: stamp, index: idx}
+		benchmarkMemo.mu.Unlock()
+	}
+	return idx
 }
 
 func indexBenchmarks(snapshot BenchmarkSnapshot) *benchmarkIndex {
