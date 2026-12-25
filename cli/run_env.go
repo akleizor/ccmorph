@@ -214,7 +214,7 @@ func (l *launcher) adapterModel(name string, penv []string, explicit, defaultMod
 
 func (l *launcher) adapterStart(name, model string) bool {
 	bin := filepath.Join(l.libexec, "ccmorph-core")
-	if fi, err := os.Stat(bin); err != nil || fi.Mode().Perm()&0o111 == 0 {
+	if !paths.IsExecutable(bin) {
 		l.err("profile '" + name + "' needs an adapter but " + bin + " is not executable")
 		return false
 	}

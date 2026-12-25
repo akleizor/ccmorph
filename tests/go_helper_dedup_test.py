@@ -138,6 +138,17 @@ spelling must stand exactly once in its function and the pre-fix line must be
 gone from it. Calls keeping an answer — keyapproval's exists-and-not-regular
 shape, usagerow's Stat FileInfo read, acp.go's ModTime compare — ask a
 different question and keep their os.Lstat/os.Stat.
+
+Issue #1796: the three boolean Stat questions asking whether a path's mode
+carries an exec bit — probeNudge's libexec-core gate, adapterStart's
+adapter-launch gate and adapterCommand's shebang-or-python pick — moved to
+paths.IsExecutable, os.Stat + Mode().Perm()&0o111, which answers false exactly
+where the discarded Stat answered an error or a mode without an exec bit, so
+each site's boolean is unchanged. The shim's check masked Mode() rather than
+Perm(); the 0o111 mask sits wholly inside the permission bits, so the answer
+is the same. adapter/adapter.go's syscall.Access(p, 1) asks the effective
+uid's X_OK, not mode bits, and stays. The table below pins the three
+replacement sites.
 """
 import os
 import re
@@ -1540,8 +1551,11 @@ def test_the_seven_lstat_replacements_stand_issue_1774(path, fixed, original, fu
 
 # The calls GH-1774 and GH-1776 left standing: each keeps an answer a predicate
 # would throw away — a FileInfo read (secureDirs' symlink, homeBlocker's IsDir,
-# catalogue's executable bit, linkGivesWay's compare) or an os.ErrNotExist
-# distinction; an over-applied sweep drops the answer and the line with it.
+# linkGivesWay's compare) or an os.ErrNotExist distinction; an over-applied
+# sweep drops the answer and the line with it. Catalogue's executable bit left
+# this table when GH-1796 moved that question to paths.IsExecutable, a
+# predicate that keeps exactly that answer; the GH-1796 table below pins its
+# replacement spelling in place.
 STAT_KEEPERS = {
     "cli/doctor.go": ["fi, err := os.Lstat(p)"],
     "cli/main.go": ["if fi, err := os.Lstat(active); err == nil {"],
@@ -1550,7 +1564,6 @@ STAT_KEEPERS = {
         '_, dataErr := os.Stat(dir + ".jsonl")',
         '_, metaErr := os.Stat(dir + ".jsonl.idx")',
     ],
-    "shim/catalogue.go": ["if st, err := os.Stat(adapter); err == nil && st.Mode()&0o111 != 0 {"],
     "util/migrate.go": ["o, err := os.Stat(f)"],
 }
 
@@ -1590,7 +1603,6 @@ def test_the_answer_keeping_stat_calls_stay_untouched_issue_1774():
                  '_, dataErr := os.Stat(dir + ".jsonl")',
                  'dataErr := paths.Exists(dir + ".jsonl")',
                  id="usage-rows-for-primary-pair"),
-    pytest.param("shim/catalogue.go", "if st, err := os.Stat(adapter); err == nil && st.Mode()&0o111 != 0 {", "if paths.Exists(adapter) {", id="catalogue-adapter-executable-read"),
     pytest.param("util/migrate.go", "o, err := os.Stat(f)", "exists := paths.Exists(f)", id="link-gives-way-fileinfo-compare"),
 ])
 def test_the_untouched_guard_rejects_an_over_applied_sweep_issue_1774(tmp_path, path, kept, over_applied):
@@ -1825,3 +1837,33 @@ def test_the_untouched_guard_rejects_an_over_applied_sweep_issue_1785(tmp_path, 
 ])
 def test_the_eight_lstat_regular_replacements_stand_issue_1791(path, fixed, original, func_name):
     assert_paths_site(path, func_name, fixed, original, "GH-1791")
+
+
+# GH-1796: the three boolean Stat questions asking whether a mode carries an
+# exec bit — probeNudge's libexec-core gate, adapterStart's adapter-launch
+# gate and adapterCommand's shebang-or-python pick — now ask
+# paths.IsExecutable, which answers false exactly where the discarded Stat
+# answered an error or a mode without an 0o111 bit, so each site's boolean is
+# unchanged. The table is those three sites and nothing wider: each
+# replacement spelling must stand exactly once in its function and the pre-fix
+# line must be gone from it. adapter/adapter.go's syscall.Access X_OK check
+# asks the effective uid, not mode bits, and keeps its call.
+@pytest.mark.parametrize("path, fixed, original, func_name", [
+    pytest.param("cli/context.go",
+                 '\tif !paths.IsExecutable(bin) {',
+                 '\tif fi, err := os.Stat(bin); err != nil || fi.Mode().Perm()&0o111 == 0 {',
+                 "probeNudge",
+                 id="probe-nudge-libexec-core-gate"),
+    pytest.param("cli/run_env.go",
+                 '\tif !paths.IsExecutable(bin) {',
+                 '\tif fi, err := os.Stat(bin); err != nil || fi.Mode().Perm()&0o111 == 0 {',
+                 "adapterStart",
+                 id="adapter-start-libexec-core-gate"),
+    pytest.param("shim/catalogue.go",
+                 '\tif paths.IsExecutable(adapter) {',
+                 '\tif st, err := os.Stat(adapter); err == nil && st.Mode()&0o111 != 0 {',
+                 "adapterCommand",
+                 id="adapter-command-shebang-or-python-pick"),
+])
+def test_the_three_stat_executable_replacements_stand_issue_1796(path, fixed, original, func_name):
+    assert_paths_site(path, func_name, fixed, original, "GH-1796")

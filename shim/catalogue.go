@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -347,7 +346,7 @@ func newModelRoutes(raw string, client *http.Client) (*ModelRoutes, error) {
 // adapterCommand runs the adapter the way its shebang would; an adapter that is
 // not executable is a script for python3.
 func adapterCommand(adapter string) []string {
-	if st, err := os.Stat(adapter); err == nil && st.Mode()&0o111 != 0 {
+	if paths.IsExecutable(adapter) {
 		return []string{adapter}
 	}
 	return []string{"python3", adapter}

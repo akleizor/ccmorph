@@ -176,3 +176,33 @@ func TestTheUnlistedModelWarningNamesAProfileWhoseConfItCannotRead(t *testing.T)
 		t.Fatalf("refused conf answers %q, want the skip line %q", msg, want)
 	}
 }
+
+// The sizing probe keeps off a libexec core it could not exec: the non-exec
+// name starts no probe, and the executable one starts exactly the one, joined
+// before the test returns (awaitProbes leaves nothing of its own behind).
+func TestProbeNudgeStartsOnlyAnExecutableCore(t *testing.T) {
+	t.Parallel()
+	probesWith := func(t *testing.T, mode os.FileMode) int {
+		dir := t.TempDir()
+		core := filepath.Join(dir, "ccmorph-core")
+		if err := os.WriteFile(core, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(core, mode); err != nil { // pin the mode: WriteFile filters it through the host umask
+			t.Fatal(err)
+		}
+		l := &launcher{libexec: dir, logPath: filepath.Join(dir, "launch.log"), launcherPID: os.Getpid()}
+		l.probeNudge("p")
+		l.mu.Lock()
+		n := len(l.probes)
+		l.mu.Unlock()
+		l.awaitProbes()
+		return n
+	}
+	if n := probesWith(t, 0o644); n != 0 {
+		t.Errorf("a core without an exec bit started %d probes, want none", n)
+	}
+	if n := probesWith(t, 0o755); n != 1 {
+		t.Errorf("an executable core started %d probes, want the one", n)
+	}
+}
