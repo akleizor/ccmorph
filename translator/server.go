@@ -4,6 +4,7 @@ package translator
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"flag"
@@ -281,6 +282,52 @@ type readCloser struct {
 	io.Closer
 }
 
+const (
+	forwardRetryBase = 250 * time.Millisecond
+	forwardRetryCap  = 5 * time.Second
+)
+
+var forwardRetrySleep = func(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func parseRetryAfterHeader(h http.Header) (time.Duration, bool) {
+	if h == nil {
+		return 0, false
+	}
+	raw := strings.TrimSpace(h.Get("Retry-After"))
+	if raw == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second, true
+	}
+	if when, err := http.ParseTime(raw); err == nil {
+		if d := time.Until(when); d > 0 {
+			return d, true
+		}
+	}
+	return 0, false
+}
+
+func forwardRetryDelay(h http.Header, attempt int) time.Duration {
+	if d, ok := parseRetryAfterHeader(h); ok {
+		return min(d, forwardRetryCap)
+	}
+	shift := min(attempt, 10)
+	return min(forwardRetryBase<<shift, forwardRetryCap)
+}
+
 // Peek before committing downstream headers: a connection dropped immediately
 // after the gateway's 200 is still a pre-stream transport failure.
 func (c *snapshot) forward(r *http.Request, target, dialect string, payload []byte) (*http.Response, error) {
@@ -310,6 +357,7 @@ func (c *snapshot) forward(r *http.Request, target, dialect string, payload []by
 		} else {
 			req.Header.Set("Authorization", "Bearer "+c.APIKey)
 		}
+		var retryHdr http.Header
 		resp, err := c.client.Do(req)
 		if err == nil {
 			code := resp.StatusCode
@@ -337,17 +385,21 @@ func (c *snapshot) forward(r *http.Request, target, dialect string, payload []by
 			} else if code == http.StatusTooManyRequests && !shim.RetryForbidden(resp.Header) {
 				errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 				nonRetryable := shim.IsNonRetryableError(code, errBody)
-				if nonRetryable || attempt >= c.RequestRetry {
+				ra, hasRA := parseRetryAfterHeader(resp.Header)
+				longLockout := hasRA && ra > forwardRetryCap
+				if nonRetryable || longLockout || attempt >= c.RequestRetry {
 					if nonRetryable {
 						resp.Header.Set(shim.ShouldRetryHeader, "false")
 					}
 					resp.Body = readCloser{io.MultiReader(bytes.NewReader(errBody), resp.Body), resp.Body}
 					return resp, nil
 				}
+				retryHdr = resp.Header
 				resp.Body.Close()
 			} else if attempt >= c.RequestRetry || shim.RetryForbidden(resp.Header) || (code != 408 && code != 429 && code < 500) {
 				return resp, nil
 			} else {
+				retryHdr = resp.Header
 				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 				resp.Body.Close()
 			}
@@ -357,6 +409,9 @@ func (c *snapshot) forward(r *http.Request, target, dialect string, payload []by
 		}
 		if attempt >= c.RequestRetry {
 			return nil, err
+		}
+		if !forwardRetrySleep(r.Context(), forwardRetryDelay(retryHdr, attempt)) {
+			return nil, r.Context().Err()
 		}
 	}
 }
