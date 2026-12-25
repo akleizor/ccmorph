@@ -123,7 +123,9 @@ var stages = map[string]func(l *launcher, args []string) int{
 	// from _CCM_CONFIG_{MODEL,EFFORT,SNAPSHOT,TYPE,ENDPOINT,CREDENTIAL} and _CCM_MATERIALIZE
 	"--config-store": func(l *launcher, args []string) int {
 		a := l.storeArgs(args[1], args[2], pad(args[3:], 1)[0])
-		a.Materialize = os.Getenv("_CCM_MATERIALIZE")
+		if m := os.Getenv("_CCM_MATERIALIZE"); m != "" {
+			a.Materialize = strings.Split(m, "\n")
+		}
 		a.Change = util.StoreChange{Model: os.Getenv("_CCM_CONFIG_MODEL"), Effort: os.Getenv("_CCM_CONFIG_EFFORT"),
 			Snapshot: os.Getenv("_CCM_CONFIG_SNAPSHOT"), Type: os.Getenv("_CCM_CONFIG_TYPE"),
 			Endpoint: os.Getenv("_CCM_CONFIG_ENDPOINT"), Credential: os.Getenv("_CCM_CONFIG_CREDENTIAL")}

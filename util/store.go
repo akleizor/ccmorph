@@ -131,11 +131,11 @@ type StoreChange struct {
 // StoreArgs is one operation of the profile's configuration store (get, snapshot,
 // model-settings, seed-model-defaults, prepare-launch, set, configure) over its
 // conf, settings layer and the shared canonical settings. A prepare-launch with a
-// Materialize argv (newline-joined) runs settings-compose over it afterwards.
+// Materialize argv runs settings-compose over it afterwards.
 type StoreArgs struct {
 	Op, Conf, Settings, Key, Shared string
 	Mapping                         []string
-	Materialize                     string
+	Materialize                     []string
 	Change                          StoreChange
 	// Live is the descriptor this process holds for the profile's live lock,
 	// nil when it holds none: a projection run inside a launch upgrades the
@@ -214,12 +214,12 @@ func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
 		}
 		return out.String(), 1
 	}
-	if exit != 0 || materialize == "" || op != "prepare-launch" {
+	if exit != 0 || len(materialize) == 0 || op != "prepare-launch" {
 		return out.String(), exit
 	}
 	// settings-compose's own statuses, shifted past the store's: exit 1 still means
 	// "the store failed, do not start".
-	argv := append(strings.Split(materialize, "\n"), "--saved", projectedJSON)
+	argv := slices.Concat(materialize, []string{"--saved", projectedJSON})
 	if rc := settingscompose.MainWithLive(argv, errw, a.Live); rc != 0 {
 		return out.String(), 10 + rc
 	}
@@ -700,7 +700,7 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 	}
 	switch {
 	case op == "prepare-launch":
-		if materialize == "" {
+		if len(materialize) == 0 {
 			fmt.Fprintln(out, jsonOut(projected))
 		}
 	case op == "seed-model-defaults" && key == "model":
