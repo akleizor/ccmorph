@@ -11,14 +11,15 @@ import (
 // --effort, UserEffort its bare presence), UserPermission (caller explicitly
 // passed --dangerously-skip-permissions, --permission-mode, or --restricted),
 // Minimal (caller explicitly passed --bare or --safe-mode), UserAutoCompact
-// (caller explicitly passed --autocompact), Resuming (any spelling that resumes
-// a conversation instead of starting one) and Drop (the 1-based indexes of
+// (caller explicitly passed --autocompact), Background (caller explicitly
+// passed --bg or --background), Resuming (any spelling that resumes a
+// conversation instead of starting one) and Drop (the 1-based indexes of
 // `--model -i` pairs to remove, highest first).
 type launchFlags struct {
 	Model, Resume, Effort                              string
 	UserModel, SkipModel, AskMissingModel, Interactive bool
 	UserEffort, UserPermission, Resuming               bool
-	Minimal, UserAutoCompact                           bool
+	Minimal, UserAutoCompact, Background               bool
 	Relay                                              []string
 	Drop                                               []int
 }
@@ -156,8 +157,10 @@ func parseLaunchFlags(routed bool, argv []string, arity map[string]string) (laun
 			// Its = spelling marks the launch resuming without forcing the
 			// model (pinned by TestLaunchFlags).
 			f.AskMissingModel, f.Resuming = false, true
+		case s.opt == "--bg" || s.opt == "--background":
+			f.AskMissingModel, f.Background = false, true
 		case s.opt == "-p" || s.opt == "--print" || s.opt == "-h" || s.opt == "--help" ||
-			s.opt == "-v" || s.opt == "--version" || s.opt == "--bg" || s.opt == "--background":
+			s.opt == "-v" || s.opt == "--version":
 			f.AskMissingModel = false
 		}
 		i += s.wide - 1

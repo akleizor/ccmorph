@@ -304,6 +304,22 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 		return nil, 1
 	}
 
+	// `claude --bg/--background` detaches and exits immediately, so any helper
+	// whose lifetime is bound to this launcher (local adapter, provider bridge,
+	// or monthly-budget proxy) would be torn down underneath the live session.
+	// Direct Anthropic profiles (sub, token, native apikey) stay supported
+	// without an ephemeral agent proxy (INTENT promise 8).
+	if opensSession && flags.Background && name != "" {
+		if needsAdapter || isProvider {
+			l.err("cannot run '" + name + "' with --bg/--background: its local adapter or bridge stops when ccmorph exits; run in the foreground (for example inside tmux) or serve it with `ccmorph serve`")
+			return nil, 1
+		}
+		if l.hasMonthlyBudget(name) {
+			l.err("cannot run '" + name + "' with --bg/--background: its monthly_budget_usd proxy stops when ccmorph exits; run in the foreground")
+			return nil, 1
+		}
+	}
+
 	// A gateway launch asks its endpoint first, bounded the way doctor is, so
 	// nothing after it can wait on a gateway in silence (#260). Silence ends
 	// the launch here; a cause named at once lets it go on as it always has.
@@ -678,7 +694,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 				setLayers = append(setLayers, k)
 			}
 		}
-		if opensSession && (l.ticket == nil || l.ticket.Metered()) && (!flags.Minimal || l.ticket.Metered() || l.hasMonthlyBudget(name)) {
+		if opensSession && !flags.Background && (l.ticket == nil || l.ticket.Metered()) && (!flags.Minimal || l.ticket.Metered() || l.hasMonthlyBudget(name)) {
 			penv = l.agentProxyEnv(name, penv)
 			if penv == nil {
 				return fail()
