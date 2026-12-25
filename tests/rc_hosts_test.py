@@ -8971,6 +8971,312 @@ def test_homebrew_opt_symlink_preserved_by_rc_and_supervisor(tmp_path, monkeypat
         assert exc.value.errno == errno.ELOOP
 
 
+def _installed_supervisor(tmp_path):
+    """A copy of the add-on at a path we can replace while it is running."""
+    import shutil
+    installed = tmp_path / "installed" / "remote-control" / "ccmorph-rc-hosts"
+    installed.parent.mkdir(parents=True)
+    shutil.copy2(SCRIPT, installed)
+    return installed
+
+
+def _empty_config(tmp_path):
+    cfg = tmp_path / "rc-hosts"
+    cfg.write_text("# no folders\n")
+    return cfg
+
+
+def _atomic_rewrite(path, data):
+    tmp = path.with_name(path.name + ".upgrade")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def test_supervisor_hands_off_to_changed_script_atomic_replace(
+        tmp_path, monkeypatch, capsys):
+    """A running supervisor loaded from a replaced installed script exits 0 so
+    launchd's KeepAlive relaunches it on the new code (GH-1911)."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_atomic_replace")
+    cfg = _empty_config(tmp_path)
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            _atomic_rewrite(installed, installed.read_bytes() + b"\n# upgraded\n")
+        elif ticks[0] >= 2:
+            raise SystemExit("supervisor outlived its replaced installed script")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 1
+    out = capsys.readouterr().out
+    assert "installed script changed" in out
+    assert "Traceback" not in out
+
+
+def test_supervisor_learns_baseline_when_initial_digest_unavailable(
+        tmp_path, monkeypatch, capsys):
+    """If the import-time read could not hash the installed script, the first
+    readable tick establishes the baseline instead of treating it as a change."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_missing_baseline")
+    monkeypatch.setattr(m, "BOOT_SCRIPT_DIGEST", None)
+    cfg = _empty_config(tmp_path)
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            _atomic_rewrite(installed, installed.read_bytes() + b"\n# upgraded\n")
+        elif ticks[0] >= 2:
+            raise SystemExit("supervisor outlived the real script change")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 1
+    out = capsys.readouterr().out
+    assert out.count("installed script changed") == 1
+
+
+def test_supervisor_hands_off_when_script_edited_in_place_preserving_size_and_mtime(
+        tmp_path, monkeypatch, capsys):
+    """Content, not mtime or size, decides: an in-place edit that restores the
+    old mtime and keeps the byte count is still a new installed script."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_in_place")
+    cfg = _empty_config(tmp_path)
+    original = installed.read_bytes()
+    changed = original.replace(b"ccmorph", b"ccmorpH", 1)
+    assert changed != original and len(changed) == len(original)
+    before = installed.stat()
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            installed.write_bytes(changed)
+            os.utime(installed, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = installed.stat()
+            assert after.st_size == before.st_size
+            assert after.st_mtime_ns == before.st_mtime_ns
+        elif ticks[0] >= 2:
+            raise SystemExit("supervisor outlived an in-place script edit")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 1
+    assert "installed script changed" in capsys.readouterr().out
+
+
+def test_supervisor_hands_off_when_homebrew_opt_symlink_repoints(
+        tmp_path, monkeypatch, capsys):
+    """Homebrew upgrades repoint opt/ccmorph while a supervisor keeps running
+    under that logical path; the new content must hand off to the new process."""
+    import shutil
+    old_root = tmp_path / "Cellar" / "ccmorph" / "0.6.4"
+    old_script = old_root / "libexec" / "addons" / "remote-control" / "ccmorph-rc-hosts"
+    old_script.parent.mkdir(parents=True)
+    shutil.copy2(SCRIPT, old_script)
+    new_root = tmp_path / "Cellar" / "ccmorph" / "0.6.5"
+    new_script = new_root / "libexec" / "addons" / "remote-control" / "ccmorph-rc-hosts"
+    new_script.parent.mkdir(parents=True)
+    new_script.write_bytes(old_script.read_bytes() + b"\n# upgraded\n")
+    opt = tmp_path / "opt" / "ccmorph"
+    opt.parent.mkdir(parents=True)
+    opt.symlink_to(old_root)
+    installed = opt / "libexec" / "addons" / "remote-control" / "ccmorph-rc-hosts"
+    m = load_script(installed, "rc_hosts_opt_repoint")
+    cfg = _empty_config(tmp_path)
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            staged = opt.parent / "ccmorph.next"
+            staged.symlink_to(new_root)
+            os.replace(staged, opt)
+            assert opt.resolve() == new_root.resolve()
+        elif ticks[0] >= 2:
+            raise SystemExit("supervisor outlived its repointed Homebrew opt path")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 1
+    assert "installed script changed" in capsys.readouterr().out
+
+
+def test_supervisor_hands_off_when_local_bin_symlink_repoints(
+        tmp_path, monkeypatch, capsys):
+    """An installed ~/.local/bin file symlink retargeted to a new add-on copy is
+    also a change of the script this running process loaded."""
+    import shutil
+    old_target = tmp_path / "old" / "ccmorph-rc-hosts"
+    old_target.parent.mkdir(parents=True)
+    shutil.copy2(SCRIPT, old_target)
+    new_target = tmp_path / "new" / "ccmorph-rc-hosts"
+    new_target.parent.mkdir(parents=True)
+    new_target.write_bytes(old_target.read_bytes() + b"\n# upgraded\n")
+    installed = tmp_path / "home" / ".local" / "bin" / "ccmorph-rc-hosts"
+    installed.parent.mkdir(parents=True)
+    installed.symlink_to(old_target)
+    m = load_script(installed, "rc_hosts_local_bin")
+    cfg = _empty_config(tmp_path)
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            staged = installed.with_name(installed.name + ".next")
+            staged.symlink_to(new_target)
+            os.replace(staged, installed)
+            assert installed.resolve() == new_target.resolve()
+        elif ticks[0] >= 2:
+            raise SystemExit("supervisor outlived its retargeted local bin symlink")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 1
+    assert "installed script changed" in capsys.readouterr().out
+
+
+def test_digest_skips_a_script_changing_under_the_read(tmp_path, monkeypatch):
+    """An in-place write that lands while the hash is being read is a transient
+    (None), not a digest to hand off to; the next stable read hashes the new file."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_digest_race")
+    mutated = [False]
+
+    class MidReadWrite:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def read(self, fd, size):
+            chunk = os.read(fd, size)
+            if not mutated[0]:
+                mutated[0] = True
+                with installed.open("ab") as fh:
+                    fh.write(b"\n# written during the hash read\n")
+            return chunk
+
+    monkeypatch.setattr(m, "os", MidReadWrite())
+    assert m.installed_script_digest(installed) is None
+    monkeypatch.setattr(m, "os", os)
+    assert m.installed_script_digest(installed) is not None
+
+
+def test_supervisor_skips_missing_and_nonregular_script_then_hands_off_when_readable(
+        tmp_path, monkeypatch, capsys):
+    """A mid-upgrade path that is gone, a directory, or a FIFO is skipped without
+    hanging or exiting; once a readable changed script is back it hands off."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_transient")
+    cfg = _empty_config(tmp_path)
+    original = installed.read_bytes()
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            installed.unlink()
+        elif ticks[0] == 2:
+            installed.mkdir()
+        elif ticks[0] == 3:
+            installed.rmdir()
+            os.mkfifo(installed)
+        elif ticks[0] == 4:
+            installed.unlink()
+            _atomic_rewrite(installed, original + b"\n# upgraded\n")
+        else:
+            raise SystemExit("supervisor outlived the restored upgraded script")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 4
+    out = capsys.readouterr().out
+    assert out.count("installed script changed") == 1
+    assert "Traceback" not in out
+
+
+def test_supervisor_ignores_identical_reinstall_then_hands_off_to_real_change(
+        tmp_path, monkeypatch, capsys):
+    """Reinstalling the same bytes with a new inode and mtime is not a change;
+    the next real content change is."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_identical")
+    cfg = _empty_config(tmp_path)
+    original = installed.read_bytes()
+    before = installed.stat()
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            tmp = installed.with_name(installed.name + ".same")
+            tmp.write_bytes(original)
+            os.utime(tmp, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+            os.replace(tmp, installed)
+            assert installed.stat().st_mtime_ns != before.st_mtime_ns
+        elif ticks[0] == 2:
+            _atomic_rewrite(installed, original + b"\n# upgraded\n")
+        else:
+            raise SystemExit("supervisor outlived the real script change")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 2
+    out = capsys.readouterr().out
+    assert out.count("installed script changed") == 1
+
+
+def test_supervisor_stops_hosts_and_unpublishes_before_handoff_exit(
+        tmp_path, monkeypatch, capsys):
+    """The handoff is the same clean stop as SIGTERM: every host is stopped and
+    the hosted record is removed before main() returns 0 for launchd."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_handoff_cleanup")
+    folder = tmp_path / "repo"
+    folder.mkdir()
+    cfg = tmp_path / "rc-hosts"
+    cfg.write_text(f"route=gateway\n{folder}\n")
+    started = []
+
+    def start(self):
+        self.proc, self.started = FakeProc(), m.time.time()
+        started.append(self.folder)
+
+    events = []
+    monkeypatch.setattr(m, "stop_hosts",
+                        lambda hosts: events.append(("stop", [h.folder for h in hosts])))
+    real_unpublish = m.unpublish_hosted
+
+    def unpublish():
+        events.append(("unpublish", Path(m.HOSTED).exists()))
+        real_unpublish()
+
+    monkeypatch.setattr(m, "unpublish_hosted", unpublish)
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            assert str(folder) in started
+            assert Path(m.HOSTED).exists()
+            _atomic_rewrite(installed, installed.read_bytes() + b"\n# upgraded\n")
+        elif ticks[0] >= 2:
+            raise SystemExit("supervisor outlived its replaced script with a host running")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, start,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 1
+    assert [e[0] for e in events] == ["stop", "unpublish"]
+    assert str(folder) in events[0][1]
+    assert events[1][1] is True
+    assert not Path(m.HOSTED).exists()
+    assert "installed script changed" in capsys.readouterr().out
+
+
 def test_hosts_behind_ready_edge_start_in_parallel_in_one_tick(tmp_path, monkeypatch):
     """Once the shared edge is ready, every folder host behind it launches in the
     same tick in parallel rather than staggering 1 per TICK."""
@@ -9084,3 +9390,540 @@ def test_waiting_for_edge_fast_poll_reverts_to_tick_after_boot_window(tmp_path, 
              edge_ready=lambda route: False, clock=now)
     assert sleeps[0] == 0.1
     assert sleeps[1] == m.TICK
+
+
+# --- GH-1911 merge-gate: loaded-code identity, shipped supervisor check, live parked check ---
+
+def _changed_code(data: bytes) -> bytes:
+    old = b'    _refusal_unread.discard(profile)\n    return why\n'
+    assert old in data
+    return data.replace(
+        old,
+        b'    _refusal_unread.discard(profile)\n    return why + " (upgraded)"\n',
+        1)
+
+
+class _WindowClock(_CheckClock):
+    """A bounded check window that advances only on sleep and runs a hook each look."""
+
+    def __init__(self, on_sleep=None):
+        super().__init__()
+        self.on_sleep = on_sleep
+        self.sleeps = 0
+
+    def sleep(self, seconds):
+        super().sleep(seconds)
+        self.sleeps += 1
+        if self.on_sleep is not None:
+            self.on_sleep(self.sleeps)
+
+
+def test_compiled_code_signature_identifies_loaded_code_not_only_path_bytes():
+    m = load()
+    source = SCRIPT.read_bytes()
+    signature = m.compiled_code_signature(source, SCRIPT)
+    assert signature
+    assert signature == m.LOADED_CODE_SIGNATURE
+    assert m.compiled_code_signature(source + b"\n# a comment\n", SCRIPT) == signature
+    changed = _changed_code(source)
+    assert m.compiled_code_signature(changed, SCRIPT) != signature
+    assert m.compiled_code_signature(b"def broken(:\n", SCRIPT) is None
+    assert m.installed_script_digest(SCRIPT) == m.installed_script_snapshot(SCRIPT)[1]
+
+
+def test_supervisor_hands_off_when_loaded_code_differs_despite_matching_boot_digest(
+        tmp_path, monkeypatch, capsys):
+    """A replacement landing after Python loaded the old code and before the
+    import-time path read is still caught: the running code fingerprint is not
+    the installed script's compiled fingerprint, even when the path digest the
+    boot saw is the replacement's own."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_loaded_mismatch")
+    _atomic_rewrite(installed, _changed_code(installed.read_bytes()))
+    monkeypatch.setattr(m, "BOOT_SCRIPT_DIGEST", m.installed_script_digest(installed))
+    cfg = _empty_config(tmp_path)
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        raise SystemExit("supervisor adopted a replacement it never loaded")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 0
+    out = capsys.readouterr().out
+    assert "installed script changed" in out
+    assert "running code" in out
+
+
+def test_supervisor_does_not_adopt_replacement_on_first_readable_tick(
+        tmp_path, monkeypatch, capsys):
+    """With no import-time digest, the first readable tick may only establish a
+    baseline when the compiled installed file is the code Python is running."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_first_readable_mismatch")
+    _atomic_rewrite(installed, _changed_code(installed.read_bytes()))
+    monkeypatch.setattr(m, "BOOT_SCRIPT_DIGEST", None)
+    cfg = _empty_config(tmp_path)
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        raise SystemExit("supervisor adopted a replacement on its first readable tick")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 0
+    out = capsys.readouterr().out
+    assert "installed script changed" in out
+    assert "running code" in out
+
+
+def test_supervisor_waits_for_compilable_script_then_hands_off(
+        tmp_path, monkeypatch, capsys):
+    """A partial install that does not compile yet is not a replacement to hand
+    off to; the running code keeps serving and hands off once the new file is
+    whole."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_uncompilable")
+    original = installed.read_bytes()
+    _atomic_rewrite(installed, original + b"\ndef broken(:\n")
+    cfg = _empty_config(tmp_path)
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 1:
+            assert "installed script changed" not in capsys.readouterr().out
+            _atomic_rewrite(installed, _changed_code(original))
+        else:
+            raise SystemExit("supervisor outlived the completed upgrade")
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert ticks[0] == 1
+    assert "installed script changed" in capsys.readouterr().out
+
+
+def test_supervisor_publishes_identity_record_and_removes_it_on_clean_stop(
+        tmp_path, monkeypatch, capsys):
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_identity_record")
+    record_path = tmp_path / "supervisor.json"
+    monkeypatch.setattr(m, "SUPERVISOR_RECORD", record_path)
+    monkeypatch.setattr(m, "proc_started", lambda pid: "start-self")
+    cfg = _empty_config(tmp_path)
+    seen = []
+
+    def sleep(_):
+        seen.append(json.loads(record_path.read_text()))
+        m.signal.getsignal(m.signal.SIGTERM)(m.signal.SIGTERM, None)
+
+    assert run_main(m, monkeypatch, tmp_path, cfg, lambda self: None,
+                    sleep=sleep, exits=False) == 0
+    assert len(seen) == 1
+    record = seen[0]
+    assert record["pid"] == os.getpid()
+    assert record["started"] == "start-self"
+    assert record["script"] == os.path.realpath(str(installed))
+    assert record["script_digest"] == m.installed_script_digest(installed)
+    assert record["code_signature"] == m.LOADED_CODE_SIGNATURE
+    assert not record_path.exists()
+
+
+def test_supervisor_identity_publish_failure_is_logged_once_and_retried(
+        tmp_path, monkeypatch, capsys):
+    """A blocked identity record directory cannot take the tick down; the record
+    lands after the block clears without one log line per second."""
+    installed = _installed_supervisor(tmp_path)
+    m = load_script(installed, "rc_hosts_identity_publish_blocked")
+    blocker = tmp_path / "blocker"
+    blocker.write_text("")
+    monkeypatch.setattr(m, "SUPERVISOR_RECORD", blocker / "supervisor.json")
+    monkeypatch.setattr(m, "proc_started", lambda pid: "start-self")
+    cfg = _empty_config(tmp_path)
+    ticks = [0]
+
+    def sleep(_):
+        ticks[0] += 1
+        if ticks[0] == 2:
+            blocker.unlink()
+        if ticks[0] > 3:
+            raise SystemExit
+
+    run_main(m, monkeypatch, tmp_path, cfg, lambda self: None, sleep=sleep)
+    out = capsys.readouterr().out
+    assert out.count("cannot publish") == 1
+    assert "supervisor" in out
+    assert json.loads((blocker / "supervisor.json").read_text())["pid"] == os.getpid()
+
+
+def _stub_live_process(m, monkeypatch, live=True, started="s-4242"):
+    monkeypatch.setattr(m, "proc_started", lambda pid: (
+        started if pid == 4242 and live else None))
+    monkeypatch.setattr(m, "probe", lambda pid: (
+        "alive" if pid == 4242 and live else "gone"))
+
+
+def _supervisor_record(m, **overrides):
+    digest, signature, problem = m.installed_code_identity()
+    assert problem is None
+    record = {
+        "pid": 4242,
+        "started": "s-4242",
+        "script": os.path.realpath(str(m.SUPERVISOR_SCRIPT)),
+        "script_digest": digest,
+        "code_signature": signature,
+    }
+    record.update(overrides)
+    return record, digest, signature
+
+
+def _supervisor_check_scene(tmp_path, monkeypatch, *, record=None, write=True,
+                            record_path=None, on_sleep=None, live=True,
+                            started="s-4242"):
+    m = load()
+    path = record_path or (tmp_path / "supervisor.json")
+    monkeypatch.setattr(m, "SUPERVISOR_RECORD", path)
+    _stub_live_process(m, monkeypatch, live=live, started=started)
+    if record is None:
+        record, _, _ = _supervisor_record(m)
+    if write:
+        if record == "malformed":
+            path.write_text("{not json")
+        else:
+            path.write_text(json.dumps(record))
+    monkeypatch.setattr(m, "time", _WindowClock(on_sleep=on_sleep))
+    return m, path, record
+
+
+def test_check_supervisor_passes_only_for_the_installed_running_supervisor(
+        tmp_path, monkeypatch, capsys):
+    m, _, _ = _supervisor_check_scene(tmp_path, monkeypatch)
+    assert m.main(["--check-supervisor", "--observe-seconds", "1"]) == 0
+    out = capsys.readouterr()
+    assert "supervisor: PASS pid 4242" in out.out
+    assert out.err == ""
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("missing", "installed script unreadable"),
+    ("uncompilable", "installed script does not compile"),
+])
+def test_check_supervisor_rejects_an_installed_script_it_cannot_verify(
+        tmp_path, monkeypatch, capsys, case, reason):
+    m = load()
+    script = tmp_path / "ccmorph-rc-hosts"
+    if case == "uncompilable":
+        script.write_bytes(b"def broken(:\n")
+    monkeypatch.setattr(m, "SUPERVISOR_SCRIPT", script)
+    assert m.main(["--check-supervisor", "--observe-seconds", "1"]) == 1
+    assert reason in capsys.readouterr().out
+
+
+def test_check_supervisor_refuses_when_the_check_process_runs_other_code_than_installed(
+        tmp_path, monkeypatch, capsys):
+    m = load()
+    script = tmp_path / "ccmorph-rc-hosts"
+    script.write_bytes(_changed_code(SCRIPT.read_bytes()))
+    monkeypatch.setattr(m, "SUPERVISOR_SCRIPT", script)
+    assert m.main(["--check-supervisor", "--observe-seconds", "1"]) == 1
+    assert "check process code differs from the installed script" in capsys.readouterr().out
+
+
+def test_check_supervisor_waits_for_the_new_record_after_bootstrap(
+        tmp_path, monkeypatch, capsys):
+    m, path, record = _supervisor_check_scene(tmp_path, monkeypatch, write=False)
+    clock_ref = {}
+
+    def on_sleep(_):
+        path.write_text(json.dumps(record))
+
+    monkeypatch.setattr(m, "time", _WindowClock(on_sleep=on_sleep))
+    assert m.main(["--check-supervisor", "--observe-seconds", "1"]) == 0
+    assert "supervisor: PASS pid 4242" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("case,reason", [
+    pytest.param("missing", "supervisor record missing", id="missing-record"),
+    pytest.param("malformed", "unreadable", id="malformed-record"),
+    pytest.param("other-script", "another script", id="other-script"),
+    pytest.param("old-digest", "script digest", id="old-installed-digest"),
+    pytest.param("old-signature", "code signature", id="old-loaded-code"),
+    pytest.param("dead", "not running", id="record-process-dead"),
+    pytest.param("reused", "not running", id="record-process-start-changed"),
+    pytest.param("symlink", "not a regular file", id="symlink-record"),
+    pytest.param("checker-mismatch", "check process code", id="checker-loaded-old-code"),
+    pytest.param("probe-gone", "not running", id="probe-gone"),
+    pytest.param("probe-unknown", "liveness unknown", id="probe-unknown"),
+])
+def test_check_supervisor_fails_closed_for_a_different_supervisor(
+        tmp_path, monkeypatch, capsys, case, reason):
+    m = load()
+    path = tmp_path / "supervisor.json"
+    monkeypatch.setattr(m, "SUPERVISOR_RECORD", path)
+    monkeypatch.setattr(m, "time", _WindowClock())
+    if case == "malformed":
+        path.write_text("{not json")
+        _stub_live_process(m, monkeypatch)
+    elif case == "symlink":
+        target = tmp_path / "real.json"
+        target.write_text(json.dumps(_supervisor_record(m)[0]))
+        path.symlink_to(target)
+        _stub_live_process(m, monkeypatch)
+    elif case == "checker-mismatch":
+        path.write_text(json.dumps(_supervisor_record(m)[0]))
+        _stub_live_process(m, monkeypatch)
+        monkeypatch.setattr(m, "LOADED_CODE_SIGNATURE", "0" * 64)
+    elif case != "missing":
+        overrides, live, started = {}, True, "s-4242"
+        if case == "other-script":
+            overrides = {"script": "/somewhere/else/ccmorph-rc-hosts"}
+        elif case == "old-digest":
+            overrides = {"script_digest": "0" * 64}
+        elif case == "old-signature":
+            overrides = {"code_signature": "0" * 64}
+        elif case == "dead":
+            live = False
+        elif case == "reused":
+            started = "a-newer-process"
+        record, _, _ = _supervisor_record(m, **overrides)
+        path.write_text(json.dumps(record))
+        _stub_live_process(m, monkeypatch, live=live, started=started)
+        if case == "probe-gone":
+            monkeypatch.setattr(m, "probe", lambda pid: "gone")
+        elif case == "probe-unknown":
+            monkeypatch.setattr(m, "probe", lambda pid: "unknown")
+    else:
+        _stub_live_process(m, monkeypatch)
+    assert m.main(["--check-supervisor", "--observe-seconds", "1"]) == 1
+    out = capsys.readouterr()
+    assert reason in out.out + out.err
+
+
+_PARKED_WATCH = "2026-12-26 05:00:00 watching /home/x/.config/ccmorph/rc-hosts\n"
+_PARKED_NOTICE = (
+    "2026-12-26 05:00:01 inference: agy cannot start: no auth directory for "
+    "'agy' \u2014 run: ccmorph login agy; parked, not re-handed\n")
+_PARKED_BRINGUP = (
+    "2026-12-26 05:01:01 inference: agy bring-up failed (rc=1); retrying in 60s "
+    "(see /home/x/.config/ccmorph/profiles/.rc-bridge/logs/switch.log)\n")
+
+
+def _parked_scene(tmp_path, monkeypatch, *, initial_log=None, on_sleep=None,
+                  refusal="no auth directory for 'agy' \u2014 run: ccmorph login agy",
+                  record_case="valid", auth_present=False, log_missing=False,
+                  log_symlink=False, read_cap=None):
+    m = load()
+    log = tmp_path / "rc-hosts.log"
+    if not log_missing and not log_symlink:
+        log.write_text(_PARKED_WATCH + _PARKED_NOTICE if initial_log is None else initial_log)
+    if log_symlink:
+        target = tmp_path / "real.log"
+        target.write_text(_PARKED_WATCH + _PARKED_NOTICE)
+        log.symlink_to(target)
+    auth = tmp_path / "auth"
+    monkeypatch.setattr(m, "AUTH_ROOT", auth)
+    if auth_present:
+        (auth / "agy").mkdir(parents=True)
+    monkeypatch.setattr(m, "provider_start_refusal", lambda profile: refusal)
+    if read_cap is not None:
+        monkeypatch.setattr(m, "CHECK_READ_CAP", read_cap)
+    record_path = tmp_path / "supervisor.json"
+    monkeypatch.setattr(m, "SUPERVISOR_RECORD", record_path)
+    _stub_live_process(m, monkeypatch)
+    if record_case == "valid":
+        record_path.write_text(json.dumps(_supervisor_record(m)[0]))
+    elif record_case == "missing":
+        pass
+    elif record_case == "old-signature":
+        record_path.write_text(json.dumps(_supervisor_record(
+            m, code_signature="0" * 64)[0]))
+    clock = _WindowClock(on_sleep=on_sleep)
+    monkeypatch.setattr(m, "time", clock)
+    return m, log, auth, record_path, clock
+
+
+def _run_parked(m, log, *extra):
+    return m.main(["--check-parked", "agy", "--log", str(log),
+                   "--observe-seconds", "1", *extra])
+
+
+def test_check_parked_passes_when_live_window_stays_parked_and_auth_is_absent(
+        tmp_path, monkeypatch, capsys):
+    m, log, auth, _, clock = _parked_scene(tmp_path, monkeypatch)
+    assert _run_parked(m, log) == 0
+    out = capsys.readouterr()
+    assert "parked: agy: PASS" in out.out
+    assert clock.sleeps >= 1
+    assert not (auth / "agy").exists()
+
+
+def test_check_parked_fails_when_a_bring_up_failure_repeats_in_the_window(
+        tmp_path, monkeypatch, capsys):
+    refs = {}
+
+    def on_sleep(n):
+        if n == 1:
+            with refs["log"].open("a") as fh:
+                fh.write("2026-12-26 05:00:30 inference: agy still parked\n")
+                fh.write(_PARKED_BRINGUP)
+
+    m, log, _, _, _ = _parked_scene(tmp_path, monkeypatch, on_sleep=on_sleep)
+    refs["log"] = log
+    assert _run_parked(m, log) == 1
+    out = capsys.readouterr()
+    assert "bring-up failure repeated" in out.out + out.err
+
+
+@pytest.mark.parametrize("case,reason", [
+    pytest.param("no-watch", "no supervisor session", id="no-session-anchor"),
+    pytest.param("no-notice", "no parking notice", id="no-parking-notice"),
+    pytest.param("failure-after", "bring-up failure after parking",
+                 id="failure-after-parking"),
+    pytest.param("dispatch-after", "word dispatched while parked",
+                 id="dispatch-after-parking"),
+    pytest.param("auth-present", "auth directory present", id="auth-already-present"),
+    pytest.param("auth-appears", "auth directory present", id="auth-appears"),
+    pytest.param("refusal-none", "refusal unavailable", id="refusal-unavailable"),
+    pytest.param("refusal-empty", "profile is not refused", id="profile-startable"),
+    pytest.param("missing-log", "missing or not a regular file", id="missing-log"),
+    pytest.param("symlink-log", "missing or not a regular file", id="symlink-log"),
+    pytest.param("truncated", "supervisor log truncated", id="truncated-log"),
+    pytest.param("replaced", "supervisor log replaced", id="replaced-log"),
+    pytest.param("restart", "supervisor restarted during window",
+                 id="supervisor-restart"),
+    pytest.param("dispatch", "word dispatched while parked",
+                 id="dispatch-during-park"),
+    pytest.param("no-record", "supervisor record missing", id="old-supervisor-no-record"),
+    pytest.param("old-signature", "code signature", id="supervisor-running-old-code"),
+    pytest.param("checker-mismatch", "check process code", id="checker-loaded-old-code"),
+    pytest.param("checker-installed-differs", "check process code",
+                 id="checker-runs-other-code-than-installed"),
+    pytest.param("refusal-clears", "profile is not refused", id="refusal-clears"),
+    pytest.param("record-disappears", "supervisor record missing",
+                 id="record-disappears"),
+    pytest.param("backlog", "supervisor log backlog", id="log-backlog"),
+])
+def test_check_parked_fails_closed_on_live_evidence_that_is_not_parked(
+        tmp_path, monkeypatch, capsys, case, reason):
+    refs = {}
+
+    def on_sleep(n):
+        if case == "backlog":
+            if n in (1, 2):
+                with refs["log"].open("a") as fh:
+                    fh.write(("x" * 99 + "\n") if n == 1 else ("y" * 199 + "\n"))
+            return
+        if n != 1:
+            return
+        if case == "auth-appears":
+            (refs["auth"] / "agy").mkdir(parents=True)
+        elif case == "truncated":
+            refs["log"].write_text("")
+        elif case == "replaced":
+            rep = refs["log"].with_suffix(".rep")
+            rep.write_text(_PARKED_WATCH + _PARKED_NOTICE)
+            os.replace(rep, refs["log"])
+        elif case == "restart":
+            with refs["log"].open("a") as fh:
+                fh.write("2026-12-26 05:00:30 inference: agy still parked\n")
+                fh.write("2026-12-26 05:00:50 watching /home/x/.config/ccmorph/rc-hosts\n")
+        elif case == "dispatch":
+            with refs["log"].open("a") as fh:
+                fh.write("2026-12-26 05:00:30 inference: agy still parked\n")
+                fh.write("2026-12-26 05:00:50 inference: re-handing agy to the live edge\n")
+        elif case == "refusal-clears":
+            monkeypatch.setattr(refs["m"], "provider_start_refusal", lambda profile: "")
+        elif case == "record-disappears":
+            refs["record"].unlink()
+
+    initial = _PARKED_WATCH + _PARKED_NOTICE
+    refusal = "no auth directory for 'agy' \u2014 run: ccmorph login agy"
+    record_case = "valid"
+    auth_present = False
+    log_missing = log_symlink = False
+    read_cap = None
+    if case == "no-watch":
+        initial = _PARKED_NOTICE
+    elif case == "no-notice":
+        initial = _PARKED_WATCH
+    elif case == "failure-after":
+        initial = _PARKED_WATCH + _PARKED_NOTICE + _PARKED_BRINGUP
+    elif case == "dispatch-after":
+        initial = (_PARKED_WATCH + _PARKED_NOTICE
+                   + "2026-12-26 05:01:01 inference: re-handing agy to the live edge\n")
+    elif case == "auth-present":
+        auth_present = True
+    elif case == "refusal-none":
+        refusal = None
+    elif case == "refusal-empty":
+        refusal = ""
+    elif case == "missing-log":
+        log_missing = True
+    elif case == "symlink-log":
+        log_symlink = True
+    elif case == "no-record":
+        record_case = "missing"
+    elif case == "old-signature":
+        record_case = "old-signature"
+    elif case == "backlog":
+        read_cap = 256
+    m, log, auth, record, _ = _parked_scene(
+        tmp_path, monkeypatch, initial_log=initial, on_sleep=on_sleep,
+        refusal=refusal, record_case=record_case, auth_present=auth_present,
+        log_missing=log_missing, log_symlink=log_symlink, read_cap=read_cap)
+    refs.update(log=log, auth=auth, m=m, record=record)
+    if case == "checker-mismatch":
+        monkeypatch.setattr(m, "LOADED_CODE_SIGNATURE", "0" * 64)
+    elif case == "checker-installed-differs":
+        other = tmp_path / "other-ccmorph-rc-hosts"
+        other.write_bytes(_changed_code(SCRIPT.read_bytes()))
+        monkeypatch.setattr(m, "SUPERVISOR_SCRIPT", other)
+    assert _run_parked(m, log) == 1
+    out = capsys.readouterr()
+    assert reason in out.out + out.err
+
+
+def test_check_parked_fails_when_supervisor_identity_changed_in_window(
+        tmp_path, monkeypatch, capsys):
+    refs = {}
+
+    def on_sleep(n):
+        if n == 1:
+            record = json.loads(refs["record"].read_text())
+            record["started"] = "s-new"
+            refs["record"].write_text(json.dumps(record))
+            monkeypatch.setattr(refs["m"], "proc_started",
+                                lambda pid: "s-new" if pid == 4242 else None)
+
+    m, log, _, record, _ = _parked_scene(tmp_path, monkeypatch, on_sleep=on_sleep)
+    refs.update(m=m, record=record)
+    assert _run_parked(m, log) == 1
+    assert "supervisor changed during window" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("profile", ["", ".", "..", "a/b", "a\x00b"])
+def test_check_parked_rejects_a_profile_that_is_not_one_path_component(
+        tmp_path, monkeypatch, capsys, profile):
+    m, _, _, _, _ = _parked_scene(tmp_path, monkeypatch)
+    assert m.main(["--check-parked", profile, "--observe-seconds", "1"]) == 1
+    out = capsys.readouterr()
+    assert "profile name is not one path component" in out.out + out.err
+
+
+@pytest.mark.parametrize("argv,expected_err", [
+    (["--check-parked", "agy", "--check-login"], "cannot be combined"),
+    (["--check-parked", "agy", "--check-supervisor"], "cannot be combined"),
+    (["--check-parked", "agy", "--expect-new"], "go with --check-bypass"),
+    (["--check-parked", "agy", "--expect-login", "valid"], "go with --check-login"),
+    (["--check-supervisor", "--check-login"], "cannot be combined"),
+    (["--check-supervisor", "--expect-login", "valid"], "go with --check-login"),
+    (["--check-supervisor", "--expect-new"], "go with --check-bypass"),
+])
+def test_check_parked_and_supervisor_option_guards(argv, expected_err, capsys):
+    m = load()
+    with pytest.raises(SystemExit) as done:
+        m.main(argv)
+    assert done.value.code == 2
+    assert expected_err in capsys.readouterr().err

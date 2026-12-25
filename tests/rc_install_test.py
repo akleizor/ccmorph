@@ -19,17 +19,96 @@ README = INSTALL.parent / "README.md"
 INVOCATION = re.compile(r"(?<![\w-])ccmorph-rc\s+(\S+)")
 
 
-def _invoke_install(script: Path, home: Path) -> subprocess.CompletedProcess:
+_LAUNCHCTL = r"""#!/usr/bin/env python3
+import os, plistlib, signal, subprocess, sys, time
+from pathlib import Path
+home = Path(os.environ["HOME"])
+pid_file = home / ".test-launchctl.pid"
+def stop():
+    try:
+        pid = int(pid_file.read_text().strip())
+    except (OSError, ValueError):
+        pid = None
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(100):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        except ProcessLookupError:
+            pass
+    try:
+        pid_file.unlink()
+    except FileNotFoundError:
+        pass
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "bootout":
+    stop()
+    sys.exit(0)
+if cmd == "bootstrap":
+    data = plistlib.loads(Path(sys.argv[3]).read_bytes())
+    argv = [str(a) for a in data["ProgramArguments"]]
+    log = Path(data.get("StandardOutPath", home / "supervisor.log"))
+    with log.open("ab") as out:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                cwd=data.get("WorkingDirectory", str(home)),
+                                start_new_session=True)
+    pid_file.write_text(str(proc.pid))
+sys.exit(0)
+"""
+
+
+def _stop_test_supervisor(home: Path) -> None:
+    pid_file = home / ".test-launchctl.pid"
+    try:
+        pid = int(pid_file.read_text().strip())
+    except (OSError, ValueError):
+        return
+    for sig, wait in ((15, 2.0), (9, 0.5)):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            break
+        deadline = __import__("time").monotonic() + wait
+        while __import__("time").monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            __import__("time").sleep(0.05)
+    try:
+        pid_file.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _invoke_install(script: Path, home: Path, launch: bool = True) -> subprocess.CompletedProcess:
     # A stub launchctl: bootstrap must not reach the operator's real launchd.
+    # With `launch` it starts the plist's program and boots it out on request,
+    # so the installer's post-bootstrap supervisor verification runs against a
+    # real local process; without it bootstrap claims success and starts nothing.
     stub = home / "bin"
     stub.mkdir(parents=True, exist_ok=True)
-    (stub / "launchctl").write_text("#!/bin/sh\nexit 0\n")
+    (stub / "launchctl").write_text(_LAUNCHCTL if launch else "#!/bin/sh\nexit 0\n")
     (stub / "launchctl").chmod(0o755)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CCMORPH_", "_CCMORPH_"))}
     env.update(HOME=str(home), ZDOTDIR=str(home), XDG_CONFIG_HOME=str(home / ".config"),
-               PATH=f"{stub}:/usr/bin:/bin")
-    return subprocess.run(["zsh", str(script)], env=env, text=True,
-                          capture_output=True, timeout=HANG_TIMEOUT)
+               PATH=f"{stub}:/usr/bin:/bin",
+               CCMORPH_LIB_DIR=str(INSTALL.parents[2] / "lib"))
+    try:
+        return subprocess.run(["zsh", str(script)], env=env, text=True,
+                              capture_output=True, timeout=HANG_TIMEOUT)
+    finally:
+        if launch:
+            _stop_test_supervisor(home)
 
 
 def _run_install(script: Path, home: Path) -> dict:
@@ -46,6 +125,18 @@ def test_supervisor_plist_is_interactive_and_kept_alive():
         assert plist["ProcessType"] == "Interactive"
         assert plist["KeepAlive"] is True
         assert plist["ThrottleInterval"] == 2
+
+
+def test_install_refuses_when_the_supervisor_did_not_restart():
+    """A successful `launchctl bootstrap` is not proof of which supervisor is
+    running: install.sh asks the installed script and refuses when no live
+    process running that installed code appears."""
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td)
+        done = _invoke_install(INSTALL, home, launch=False)
+        assert done.returncode != 0
+        assert "refusing: com.ccmorph.rc-hosts did not start the installed supervisor" in done.stderr
+        assert "supervisor: FAIL" in done.stdout
 
 
 def test_install_preserves_homebrew_opt_symlink(tmp_path):
