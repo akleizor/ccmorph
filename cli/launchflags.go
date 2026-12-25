@@ -7,15 +7,18 @@ import (
 
 // launchFlags is what the launch needs from Claude Code's own argv: model (an
 // explicit --model), UserModel, SkipModel, AskMissingModel, Resume, Interactive,
-// Relay (permission flags forwarded across hops), Effort (an explicit --effort,
-// UserEffort its bare presence), UserPermission (caller explicitly passed
-// --dangerously-skip-permissions or --permission-mode), Resuming (any spelling
-// that resumes a conversation instead of starting one) and Drop (the 1-based
-// indexes of `--model -i` pairs to remove, highest first).
+// Relay (permission/isolation flags forwarded across hops), Effort (an explicit
+// --effort, UserEffort its bare presence), UserPermission (caller explicitly
+// passed --dangerously-skip-permissions, --permission-mode, or --restricted),
+// Minimal (caller explicitly passed --bare or --safe-mode), UserAutoCompact
+// (caller explicitly passed --autocompact), Resuming (any spelling that resumes
+// a conversation instead of starting one) and Drop (the 1-based indexes of
+// `--model -i` pairs to remove, highest first).
 type launchFlags struct {
 	Model, Resume, Effort                              string
 	UserModel, SkipModel, AskMissingModel, Interactive bool
 	UserEffort, UserPermission, Resuming               bool
+	Minimal, UserAutoCompact                           bool
 	Relay                                              []string
 	Drop                                               []int
 }
@@ -47,7 +50,7 @@ func stepLaunch(argv []string, arity map[string]string, at int) launchStep {
 	switch {
 	case a == "--":
 		return launchStep{opt: "--", wide: 1}
-	case a == "--model" || a == "--effort" || a == "--permission-mode":
+	case a == "--model" || a == "--effort" || a == "--permission-mode" || a == "--autocompact":
 		// #356: the value is the person's own decision, so anything that is
 		// neither empty nor the separator is the value, flag-shaped or not.
 		if hasNext && next != "" && next != "--" {
@@ -55,6 +58,7 @@ func stepLaunch(argv []string, arity map[string]string, at int) launchStep {
 		}
 		return launchStep{opt: a, wide: 1}
 	case strings.HasPrefix(a, "--model=") || strings.HasPrefix(a, "--effort=") || strings.HasPrefix(a, "--permission-mode=") ||
+		strings.HasPrefix(a, "--autocompact=") ||
 		strings.HasPrefix(a, "--resume=") || strings.HasPrefix(a, "--from-pr=") || strings.HasPrefix(a, "--print="):
 		opt, value, _ := strings.Cut(a, "=")
 		return launchStep{opt: opt, value: value, inside: true, wide: 1}
@@ -65,6 +69,7 @@ func stepLaunch(argv []string, arity map[string]string, at int) launchStep {
 		}
 		return launchStep{opt: a, wide: 1}
 	case a == "--dangerously-skip-permissions" || a == "--allow-dangerously-skip-permissions" ||
+		a == "--restricted" || a == "--bare" || a == "--safe-mode" ||
 		a == "-c" || a == "--continue" || a == "--from-pr" ||
 		a == "-p" || a == "--print" || a == "-h" || a == "--help" || a == "-v" || a == "--version" ||
 		a == "--bg" || a == "--background":
@@ -115,8 +120,9 @@ func parseLaunchFlags(routed bool, argv []string, arity map[string]string) (laun
 			if s.value != "" || s.inside {
 				f.Effort = s.value
 			}
-		case s.opt == "--dangerously-skip-permissions":
-			// Process launch state Claude Code does not restore from a resumed transcript.
+		case s.opt == "--dangerously-skip-permissions" || s.opt == "--restricted":
+			// Process launch state Claude Code does not restore from a resumed transcript;
+			// --restricted refuses bypassPermissions so resume must never inject one.
 			f.UserPermission = true
 			f.Relay = append(f.Relay, s.opt)
 		case s.opt == "--allow-dangerously-skip-permissions":
@@ -128,6 +134,10 @@ func parseLaunchFlags(routed bool, argv []string, arity map[string]string) (laun
 			} else if s.value != "" {
 				f.Relay = append(f.Relay, s.opt, s.value)
 			}
+		case s.opt == "--bare" || s.opt == "--safe-mode":
+			f.Minimal = true
+		case s.opt == "--autocompact":
+			f.UserAutoCompact = true
 		case s.opt == "-r" || s.opt == "--resume":
 			f.AskMissingModel, f.Resuming = false, true
 			// The = spelling carries its value inside the token, empty or not:
