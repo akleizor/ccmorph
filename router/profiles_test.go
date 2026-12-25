@@ -702,3 +702,65 @@ func TestLabelerPrecedenceCanonicalFallbackAndCacheHygiene(t *testing.T) {
 		t.Fatalf("all-slots-same conf wrongly claimed alias tier: %+v", lSingle)
 	}
 }
+
+func TestReadQuotaPreservesFreshGatewayProbeVerdictOverStaleSpend(t *testing.T) {
+	root := hookEnv(t, true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"error":{"message":"insufficient balance"}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	if err := os.WriteFile(filepath.Join(root, "gw.conf"),
+		[]byte("type=apikey\nbase_url="+srv.URL+"\nmodel=m1\napi_key=test-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a stale healthy snapshot carrying Spend (as attached by prior sweeps).
+	stale := int64(nowSec() - 3600)
+	yes := true
+	budget := 50.0
+	if err := writeJSON(filepath.Join(routerDir(), "quota.json"), snapshot{
+		ReadAt:        float64(stale),
+		LastAttemptAt: float64(stale),
+		Entries: []quota.Entry{{
+			Profile: "gw",
+			Kind:    "gateway",
+			Checked: &yes,
+			ReadAt:  &stale,
+			Spend:   &quota.Spend{MonthUSD: 1.5, BudgetUSD: &budget},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Make the usage store unreadable (regular file instead of directory) so
+	// spendEntry sets e.Error with e.Spend=nil while endpointProbe still records
+	// Checked=false and GatewayProbeError{Status: 402}.
+	usagePath := filepath.Join(filepath.Dir(routerDir()), "usage")
+	if err := os.WriteFile(usagePath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldInput := QuotaInput
+	QuotaInput = func(names []string) string {
+		return "gw\tgateway\t" + srv.URL + "\t50\ttest-key\n"
+	}
+	t.Cleanup(func() { QuotaInput = oldInput })
+
+	entries, readAts, _ := readQuotaFor(Config{}, map[string]PoolRecord{}, []string{"gw"}, true, false, false)
+	e := entries["gw"]
+	if e.Checked == nil || *e.Checked {
+		t.Fatalf("fresh gateway probe Checked=false was dropped: %+v", e)
+	}
+	if e.GatewayProbeError == nil || e.GatewayProbeError.Status != 402 {
+		t.Fatalf("fresh GatewayProbeError(402) was dropped: %+v", e)
+	}
+	if readAts["gw"] <= float64(stale) {
+		t.Fatalf("readAt remained stale (%v <= %v)", readAts["gw"], stale)
+	}
+	if e.Spend == nil || e.Spend.MonthUSD != 1.5 {
+		t.Fatalf("prior Spend was lost on usage-store error: %+v", e.Spend)
+	}
+	if got := profileProbeError(e, !isStale(readAts["gw"], nowSec())); got == "" {
+		t.Fatalf("expected profileProbeError to drop 402 gateway after fresh sweep; entry=%+v", e)
+	}
+}

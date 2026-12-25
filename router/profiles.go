@@ -378,7 +378,7 @@ func readQuotaFor(c Config, reg map[string]PoolRecord, names []string, refresh, 
 				freshPools := map[string][]quotaPool{}
 				for _, e := range got.Profiles {
 					prev, hadPrev := existing[e.Profile]
-					hasData := len(e.Windows) > 0 || e.Spend != nil
+					hasData := len(e.Windows) > 0 || e.Spend != nil || e.Checked != nil || e.GatewayProbeError != nil || e.Balance != ""
 					if e.Error != "" && !hasData && hadPrev && (len(prev.Windows) > 0 || prev.Spend != nil) {
 						// Preserve the last good reading and its timestamp; surface the error.
 						prev.Error = e.Error
@@ -387,6 +387,9 @@ func readQuotaFor(c Config, reg map[string]PoolRecord, names []string, refresh, 
 					}
 					if !c.Profiles[e.Profile].Disabled {
 						attachLocalBudgetSpend(&e)
+					}
+					if e.Error != "" && e.Spend == nil && hadPrev && prev.Spend != nil {
+						e.Spend = prev.Spend
 					}
 					if e.ReadAt == nil || *e.ReadAt <= 0 {
 						ts := sweepUnix
