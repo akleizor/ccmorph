@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -906,6 +907,22 @@ func coreCopy(t *testing.T) string {
 // it runs util's own route-hold, so the process table shows the fixture's
 // holder the way it shows the real one (#408).
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "prelaunch" && os.Getenv("CCMORPH_TEST_PRELAUNCH_MODE") != "" {
+		out := os.Getenv("CCMORPH_TEST_PRELAUNCH_OUT")
+		switch os.Getenv("CCMORPH_TEST_PRELAUNCH_MODE") {
+		case "ok":
+			cwd := ""
+			if len(os.Args) > 2 {
+				cwd = os.Args[2]
+			}
+			_ = os.WriteFile(out, []byte(os.Args[1]+"|"+cwd+"|"+os.Getenv("CLAUDE_CONFIG_DIR")), 0o600)
+			os.Exit(0)
+		case "ignore-alrm":
+			signal.Ignore(syscall.SIGALRM)
+			_ = os.WriteFile(out, []byte(strconv.Itoa(os.Getpid())), 0o600)
+			select {}
+		}
+	}
 	if len(os.Args) > 1 && os.Args[1] == "model-window" {
 		os.Exit(ctxwindow.WindowMain(os.Args[2:], os.Stdout, os.Stderr))
 	}

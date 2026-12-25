@@ -7,6 +7,7 @@ package cli
 // Moved verbatim from run.go (GH-1709); behavior unchanged.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -289,6 +290,11 @@ func (l *launcher) takeLive(name string, policy livePolicy) (bool, error) {
 	return false, why
 }
 
+var (
+	prelaunchTimeout = 10 * time.Second
+	prelaunchGrace   = 2 * time.Second
+)
+
 // prelaunch runs CCMORPH_PRELAUNCH as `<exe> prelaunch <cwd>`: silent, 10s, best effort.
 func (l *launcher) prelaunch(name string) {
 	exe := os.Getenv("CCMORPH_PRELAUNCH")
@@ -310,19 +316,13 @@ func (l *launcher) prelaunch(name string) {
 		exe = real
 	}
 	cwd, _ := os.Getwd()
-	cmd := exec.Command(exe, "prelaunch", cwd)
+	ctx, cancel := context.WithTimeout(context.Background(), prelaunchTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "prelaunch", cwd)
 	cmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+filepath.Join(l.profileDirs, name))
-	if cmd.Start() != nil {
-		return
-	}
-	done := make(chan struct{})
-	go func() { cmd.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		cmd.Process.Signal(syscall.SIGALRM)
-		<-done
-	}
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGALRM) }
+	cmd.WaitDelay = prelaunchGrace
+	_ = cmd.Run()
 }
 
 // foldSettings is _ccm_fold_settings: fold Claude Code's own writes to the
