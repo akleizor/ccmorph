@@ -172,6 +172,22 @@ func retryStatus(code int) bool {
 	return false
 }
 
+// ShouldRetryHeader is Anthropic's response header telling clients whether an
+// error response is safe to retry.
+const ShouldRetryHeader = "X-Should-Retry"
+
+// RetryForbidden reports whether h explicitly forbids retries via
+// X-Should-Retry: false.
+func RetryForbidden(h http.Header) bool {
+	return strings.EqualFold(h.Get(ShouldRetryHeader), "false")
+}
+
+// shouldRetryResp honors X-Should-Retry: false so terminal 429/5xx refusals
+// (e.g. budget caps or exhausted accounts) fail fast without transport retries.
+func shouldRetryResp(resp *http.Response) bool {
+	return !RetryForbidden(resp.Header) && retryStatus(resp.StatusCode)
+}
+
 var errStall = errors.New("upstream stalled")
 
 // stallError is a stall during connect or send: Python wrapped those in
@@ -731,9 +747,9 @@ func (s *Server) relay(rq *request) {
 			}
 			var failed bool
 			if retrying {
-				failed = retryStatus(up.resp.StatusCode)
+				failed = shouldRetryResp(up.resp)
 			} else {
-				failed = rq.path != "" && strings.HasSuffix(rq.path, eofRetryPath) &&
+				failed = !RetryForbidden(up.resp.Header) && rq.path != "" && strings.HasSuffix(rq.path, eofRetryPath) &&
 					up.resp.StatusCode == 500 && bytes.Contains(data, []byte(eofRetryNeedle))
 			}
 			if failed && retries < limit {
@@ -754,7 +770,7 @@ func (s *Server) relay(rq *request) {
 				continue
 			}
 		}
-		if retrying && retryStatus(up.resp.StatusCode) && retries < limit {
+		if retrying && shouldRetryResp(up.resp) && retries < limit {
 			// A failing status that declares itself a stream, with nothing sent
 			// downstream yet: only a delivered stream's bytes are unreplayable.
 			up.close()
@@ -793,9 +809,11 @@ func (s *Server) relay(rq *request) {
 			}
 		}
 	}
+	if status == http.StatusPaymentRequired {
+		h.Set(ShouldRetryHeader, "false")
+	}
 	if s.Guarded || s.Budget != nil {
 		if status == http.StatusPaymentRequired {
-			h.Set("x-should-retry", "false")
 			sidecar = nil
 		}
 		guardRedirect(status, h)

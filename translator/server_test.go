@@ -39,6 +39,35 @@ func send(t *testing.T, s *server, body string) string {
 	return w.Body.String()
 }
 
+func TestTranslatorHonorsShouldRetryFalse(t *testing.T) {
+	var attempts atomic.Int32
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("x-should-retry", "false")
+		w.WriteHeader(429)
+		io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"exhausted"}}`)
+	}))
+	defer gw.Close()
+	s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+	publish(t, s, Config{
+		Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL, RequestRetry: 3,
+		Models: []ModelRoute{{Name: "m-anthropic", Dialect: "anthropic"}},
+	})
+	r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"m-anthropic","messages":[{"role":"user","content":"hi"}],"max_tokens":16}`))
+	r.Header.Set("X-Api-Key", "test-key")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != 429 {
+		t.Fatalf("status = %d, want 429", w.Code)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1 (x-should-retry: false must stop retries)", attempts.Load())
+	}
+	if got := w.Header().Get("x-should-retry"); got != "false" {
+		t.Fatalf("x-should-retry = %q, want false", got)
+	}
+}
+
 func TestNativeReloadAuthAndRetry(t *testing.T) {
 	var attempts atomic.Int32
 	const reply = `{"content":[{"type":"text","text":"ok"}]}`
