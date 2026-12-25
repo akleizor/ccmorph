@@ -47,6 +47,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"regexp"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -180,6 +181,24 @@ const ShouldRetryHeader = "X-Should-Retry"
 // X-Should-Retry: false.
 func RetryForbidden(h http.Header) bool {
 	return strings.EqualFold(h.Get(ShouldRetryHeader), "false")
+}
+
+// balanceExhaustedRE matches upstream error bodies proving a shared account
+// balance is empty (never transient, never worth transport or SDK retries).
+var balanceExhaustedRE = regexp.MustCompile(`(?i)\binsufficient[\s_-]+(?:balance|funds?|credits?)\b|\b(?:no|zero|empty)\s+(?:account\s+)?balance\b|\bout\s+of\s+(?:balance|credits?|funds?)\b|\b(?:account\s+)?balance\b[^.\n]{0,24}\b(?:too\s+low|low|exhausted|depleted|empty|zero)\b|\b(?:credits?|funds?)\s+(?:are\s+|is\s+)?(?:exhausted|depleted|too\s+low|empty|zero)\b|\btop\s+up\s+(?:your\s+)?(?:account|balance|credits?)\b`)
+
+// BalanceExhausted reports whether an upstream error body indicates an
+// exhausted shared account balance.
+func BalanceExhausted(body []byte) bool { return balanceExhaustedRE.Match(body) }
+
+// BalanceExhaustedText is the string form of BalanceExhausted.
+func BalanceExhaustedText(text string) bool { return balanceExhaustedRE.MatchString(text) }
+
+// IsNonRetryableError reports terminal billing/balance errors (HTTP 402 or
+// HTTP 429 carrying a balance-exhausted body) that must neither be retried
+// locally nor left without X-Should-Retry: false for the Claude Code SDK.
+func IsNonRetryableError(status int, body []byte) bool {
+	return status == http.StatusPaymentRequired || (status == http.StatusTooManyRequests && BalanceExhausted(body))
 }
 
 // shouldRetryResp honors X-Should-Retry: false so terminal 429/5xx refusals
@@ -438,7 +457,7 @@ func (rq *request) fail(status int) {
 
 // errorBody ends the exchange with an Anthropic-shaped error Claude Code can read.
 func (rq *request) errorBody(status int, body []byte) {
-	if status == http.StatusPaymentRequired {
+	if IsNonRetryableError(status, body) {
 		rq.w.Header().Set(ShouldRetryHeader, "false")
 	}
 	h := rq.w.Header()
@@ -685,6 +704,7 @@ func (s *Server) relay(rq *request) {
 	var firstType string
 	var firstData []byte
 	var haveFirst bool
+	var nonRetryable bool
 	for {
 		var err error
 		up, err = s.open(rq, body)
@@ -745,11 +765,12 @@ func (s *Server) relay(rq *request) {
 					continue
 				}
 			}
+			nonRetryable = !RetryForbidden(up.resp.Header) && IsNonRetryableError(up.resp.StatusCode, data)
 			var failed bool
 			if retrying {
-				failed = shouldRetryResp(up.resp)
+				failed = shouldRetryResp(up.resp) && !nonRetryable
 			} else {
-				failed = !RetryForbidden(up.resp.Header) && rq.path != "" && strings.HasSuffix(rq.path, eofRetryPath) &&
+				failed = !RetryForbidden(up.resp.Header) && strings.HasSuffix(rq.path, eofRetryPath) &&
 					up.resp.StatusCode == 500 && bytes.Contains(data, []byte(eofRetryNeedle))
 			}
 			if failed && retries < limit {
@@ -762,7 +783,7 @@ func (s *Server) relay(rq *request) {
 			}
 			break
 		}
-		data = nil
+		data, nonRetryable = nil, false
 		if !resent && isMessagePost && up.resp.StatusCode == 400 {
 			if nb := s.callResend(body, nil); nb != nil {
 				up.close()
@@ -809,7 +830,7 @@ func (s *Server) relay(rq *request) {
 			}
 		}
 	}
-	if status == http.StatusPaymentRequired {
+	if !restored && (nonRetryable || (isStream && status == http.StatusPaymentRequired)) {
 		h.Set(ShouldRetryHeader, "false")
 	}
 	if s.Guarded || s.Budget != nil {

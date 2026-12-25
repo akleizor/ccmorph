@@ -276,6 +276,11 @@ func (w flushWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+type readCloser struct {
+	io.Reader
+	io.Closer
+}
+
 // Peek before committing downstream headers: a connection dropped immediately
 // after the gateway's 200 is still a pre-stream transport failure.
 func (c *snapshot) forward(r *http.Request, target, dialect string, payload []byte) (*http.Response, error) {
@@ -312,10 +317,7 @@ func (c *snapshot) forward(r *http.Request, target, dialect string, payload []by
 				if isSSE(resp) {
 					reader := bufio.NewReader(resp.Body)
 					if _, err = reader.Peek(1); err == nil {
-						resp.Body = struct {
-							io.Reader
-							io.Closer
-						}{reader, resp.Body}
+						resp.Body = readCloser{reader, resp.Body}
 						return resp, nil
 					}
 					resp.Body.Close()
@@ -329,6 +331,20 @@ func (c *snapshot) forward(r *http.Request, target, dialect string, payload []by
 						return resp, nil
 					}
 				}
+			} else if code == http.StatusPaymentRequired {
+				resp.Header.Set(shim.ShouldRetryHeader, "false")
+				return resp, nil
+			} else if code == http.StatusTooManyRequests && !shim.RetryForbidden(resp.Header) {
+				errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+				nonRetryable := shim.IsNonRetryableError(code, errBody)
+				if nonRetryable || attempt >= c.RequestRetry {
+					if nonRetryable {
+						resp.Header.Set(shim.ShouldRetryHeader, "false")
+					}
+					resp.Body = readCloser{io.MultiReader(bytes.NewReader(errBody), resp.Body), resp.Body}
+					return resp, nil
+				}
+				resp.Body.Close()
 			} else if attempt >= c.RequestRetry || shim.RetryForbidden(resp.Header) || (code != 408 && code != 429 && code < 500) {
 				return resp, nil
 			} else {
