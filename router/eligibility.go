@@ -27,6 +27,32 @@ func profileAuthError(e quota.Entry) string {
 	return ""
 }
 
+// profileProbeError extracts a confirmed gateway outage (5xx, unreachable) or
+// zero account balance from a fresh quota snapshot (e.g. swept budget-class
+// gateways) so routing skips dead or empty gateways within the quota TTL while
+// failing open once the snapshot goes stale.
+func profileProbeError(e quota.Entry, fresh bool) string {
+	if !fresh || e.Stale {
+		return ""
+	}
+	if pe := e.GatewayProbeError; pe != nil {
+		if pe.Status >= 500 {
+			if pe.Reason != "" {
+				return "gateway error: " + pe.Reason
+			}
+			return fmt.Sprintf("gateway error (%d)", pe.Status)
+		}
+		return "" // 401 belongs to profileAuthError; other statuses answered
+	}
+	if e.Checked != nil && !*e.Checked {
+		return "gateway unreachable"
+	}
+	if quota.BalanceDepleted(e.Balance) {
+		return "account balance depleted (" + e.Balance + ")"
+	}
+	return ""
+}
+
 // checkProfileEligibility checks profile-level physical and policy eligibility
 // for automatic routing. Returns a non-empty drop reason if ineligible.
 func checkProfileEligibility(p Profile, now float64) string {
@@ -37,6 +63,8 @@ func checkProfileEligibility(p Profile, now float64) string {
 		return "disabled"
 	case p.AuthError != "":
 		return p.AuthError
+	case p.ProbeError != "":
+		return p.ProbeError
 	case p.UnavailableUntil > now:
 		return "unavailable"
 	case budgetSpent(p, now):

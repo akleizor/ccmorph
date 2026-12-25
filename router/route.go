@@ -90,6 +90,7 @@ type Profile struct {
 	Reserved         bool
 	Enabled          bool
 	AuthError        string
+	ProbeError       string
 	UnavailableUntil float64
 	QuotaReadAt      float64
 }

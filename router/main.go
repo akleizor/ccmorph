@@ -259,7 +259,7 @@ func formatAge(readAt, now float64) string {
 	return " (" + span + ")"
 }
 
-func profileMark(reserved, enabled bool, authErr string, unavailUntil, now float64) string {
+func profileMark(reserved, enabled bool, authErr, probeErr string, unavailUntil, now float64) string {
 	switch {
 	case reserved:
 		return " reserved"
@@ -267,7 +267,7 @@ func profileMark(reserved, enabled bool, authErr string, unavailUntil, now float
 		return " disabled"
 	case authErr != "":
 		return " auth-error"
-	case unavailUntil > now:
+	case probeErr != "" || unavailUntil > now:
 		return " unavailable"
 	}
 	return ""
@@ -304,10 +304,10 @@ func statusWith(stdout, stderr io.Writer, refresh bool) int {
 		if isPoolRow && !printedParent[p.Conf] {
 			printedParent[p.Conf] = true
 			base := c.Profiles[p.Conf]
-			parentMark := profileMark(base.Reserved, !base.Disabled, p.AuthError, unavailableUntil(p.Conf), now)
+			parentMark := profileMark(base.Reserved, !base.Disabled, p.AuthError, p.ProbeError, unavailableUntil(p.Conf), now)
 			fmt.Fprintf(stdout, "  %-14s %-12s (%d pools)%s\n", p.Conf, p.Class, poolCount[p.Conf], parentMark)
 		}
-		mark := profileMark(p.Reserved, p.Enabled, p.AuthError, p.UnavailableUntil, now)
+		mark := profileMark(p.Reserved, p.Enabled, p.AuthError, p.ProbeError, p.UnavailableUntil, now)
 		pace := noPace(p)
 		if r, lam, win, known := runwayOf(p, now, ""); known {
 			pace = fmt.Sprintf("R %.2f (%s) · λ %.2f%s", r, win, lam, formatAge(p.QuotaReadAt, now))

@@ -54,6 +54,119 @@ func TestAuthErrorFromQuotaDropsProfileBeforeLaunch(t *testing.T) {
 	}
 }
 
+func TestFreshGatewayProbeErrorAndDepletedBalanceDropProfileBeforeLaunch(t *testing.T) {
+	now := 1_700_000_000.0
+	no := false
+	yes := true
+	cases := []struct {
+		name    string
+		entry   quota.Entry
+		fresh   bool
+		wantSub string
+	}{
+		{
+			name: "fresh-502-gateway-error",
+			entry: quota.Entry{
+				Profile:           "gw502",
+				Checked:           &no,
+				GatewayProbeError: &quota.GatewayProbeError{Status: 502, Reason: "gateway answered 502"},
+			},
+			fresh:   true,
+			wantSub: "gateway error: gateway answered 502",
+		},
+		{
+			name: "stale-502-fails-open",
+			entry: quota.Entry{
+				Profile:           "gw502",
+				Checked:           &no,
+				GatewayProbeError: &quota.GatewayProbeError{Status: 502, Reason: "gateway answered 502"},
+			},
+			fresh:   false,
+			wantSub: "",
+		},
+		{
+			name: "fresh-unreachable-gateway",
+			entry: quota.Entry{
+				Profile: "gwdown",
+				Checked: &no,
+			},
+			fresh:   true,
+			wantSub: "gateway unreachable",
+		},
+		{
+			name: "fresh-401-handled-by-auth-error-not-probe-error",
+			entry: quota.Entry{
+				Profile:           "gw401",
+				Checked:           &no,
+				GatewayProbeError: &quota.GatewayProbeError{Status: 401, Reason: "sign-in refused"},
+			},
+			fresh:   true,
+			wantSub: "",
+		},
+		{
+			name: "fresh-depleted-balance",
+			entry: quota.Entry{
+				Profile: "ds",
+				Checked: &yes,
+				Balance: "¥0.00",
+			},
+			fresh:   true,
+			wantSub: "account balance depleted (¥0.00)",
+		},
+		{
+			name: "fresh-funded-balance-allowed",
+			entry: quota.Entry{
+				Profile: "ds",
+				Checked: &yes,
+				Balance: "¥40.75",
+			},
+			fresh:   true,
+			wantSub: "",
+		},
+		{
+			name: "stale-entry-flag-fails-open",
+			entry: quota.Entry{
+				Profile: "ds",
+				Stale:   true,
+				Balance: "$0.00",
+			},
+			fresh:   true,
+			wantSub: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := profileProbeError(tc.entry, tc.fresh)
+			if tc.wantSub == "" && got != "" {
+				t.Fatalf("got %q, want empty", got)
+			}
+			if tc.wantSub != "" && !strings.Contains(got, tc.wantSub) {
+				t.Fatalf("got %q, want substring %q", got, tc.wantSub)
+			}
+		})
+	}
+
+	profiles := []Profile{
+		{Name: "empty", Class: "budget", Enabled: true, ProbeError: "account balance depleted ($0.00)", Models: []string{"m1"}},
+		{Name: "down", Class: "budget", Enabled: true, ProbeError: "gateway unreachable", Models: []string{"m1"}},
+		{Name: "good", Class: "budget", Enabled: true, Models: []string{"m2"}},
+	}
+	labels := func(_, m string) (Label, bool) {
+		return Label{Family: "claude", Tier: "mid", Source: "config"}, true
+	}
+	opts, dropped, err := Options(Task{Domain: "code", Tier: "mid"}, profiles, labels, map[string][]string{"code": {"claude"}}, now, Pin{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opts) != 1 || opts[0].Profile != "good" {
+		t.Fatalf("opts = %+v, want only good", opts)
+	}
+	joined := strings.Join(dropped, "\n")
+	if !strings.Contains(joined, "empty: account balance depleted ($0.00)") || !strings.Contains(joined, "down: gateway unreachable") {
+		t.Fatalf("dropped = %v, want empty and down probe errors", dropped)
+	}
+}
+
 func TestStaleQuotaDoesNotRejectExplicitPin(t *testing.T) {
 	root := hookEnv(t, true)
 	now := int64(nowSec())
