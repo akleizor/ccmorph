@@ -69,7 +69,7 @@ func GCStale(state, profiles, tmp string) {
 			return false
 		}
 		if !read {
-			tab, read = processTable(), true
+			tab, read = processTableWithStart(), true
 		}
 		r, ok := tab[pid]
 		return !ok || r.start.IsZero() || !r.start.After(since.Add(time.Minute))
