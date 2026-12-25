@@ -84,6 +84,7 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 		return nil, nil, fmt.Errorf("gateway-shim: CCMORPH_MASK must be 1 or 0, got %q", v)
 	}
 	s.PreserveIDs, s.RandomDeviceID, s.RetryTransport = o.PreserveIDs, o.RandomDeviceID, o.RetryTransport
+	s.KeepAdvisor = util.EngineBool(getenv("CCMORPH_KEEP_ADVISOR"))
 	if s.RetryTransport {
 		s.Breaker = NewBreaker()
 	}

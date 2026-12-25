@@ -19,12 +19,18 @@ import (
 // changed. It is the one rule the launcher's agent proxy and the gateway shim
 // share.
 func DropServerTools(p *ordjson.Obj) bool {
+	return dropServerToolsObj(p, false)
+}
+
+func dropServerToolsObj(p *ordjson.Obj, keepAdvisor bool) bool {
 	changed := false
 	if l, ok := objField(p, "tools").([]any); ok {
 		kept := l[:0:0]
 		for _, t := range l {
 			if m, ok := t.(*ordjson.Obj); ok && isServerToolDecl(m) {
-				continue
+				if !keepAdvisor || !isAdvisorToolDecl(m) {
+					continue
+				}
 			}
 			kept = append(kept, t)
 		}
@@ -33,9 +39,14 @@ func DropServerTools(p *ordjson.Obj) bool {
 			changed = true
 		}
 	}
-	changed = dropServerToolHistory(p) || changed
+	changed = dropServerToolHistory(p, keepAdvisor) || changed
 	changed = sanitizeToolChoice(p) || changed
 	return changed
+}
+
+func isAdvisorToolDecl(m *ordjson.Obj) bool {
+	typ, ok := objStr(m, "type")
+	return ok && strings.HasPrefix(typ, "advisor_")
 }
 
 func isServerToolDecl(m *ordjson.Obj) bool {
@@ -51,8 +62,25 @@ func isServerToolDecl(m *ordjson.Obj) bool {
 
 // dropServerToolHistory removes server tool blocks from message history, for
 // an endpoint whose tools no longer declare them; true if it did.
-func dropServerToolHistory(p *ordjson.Obj) bool {
-	return filterServerToolBlocks(p, isServerToolBlock)
+func dropServerToolHistory(p *ordjson.Obj, keepAdvisor bool) bool {
+	return filterServerToolBlocks(p, func(b *ordjson.Obj) bool {
+		if !isServerToolBlock(b) {
+			return false
+		}
+		return !keepAdvisor || !isAdvisorServerBlock(b)
+	})
+}
+
+func isAdvisorServerBlock(b *ordjson.Obj) bool {
+	t, _ := objStr(b, "type")
+	if strings.HasPrefix(t, "advisor_") {
+		return true
+	}
+	if t == "server_tool_use" {
+		name, _ := objStr(b, "name")
+		return name == "advisor"
+	}
+	return false
 }
 
 // serverToolBlockType reports whether t names a server tool's use or result
@@ -199,7 +227,7 @@ func (s *Server) dropServerTools(body []byte, d *doc) ([]byte, *doc) {
 	}
 	v, err := ordjson.Parse(body)
 	p, ok := v.(*ordjson.Obj)
-	if err != nil || !ok || !DropServerTools(p) {
+	if err != nil || !ok || !dropServerToolsObj(p, s.KeepAdvisor) {
 		return body, d
 	}
 	out := ordjson.Marshal(p, false)

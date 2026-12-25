@@ -421,6 +421,24 @@ func modelNames(usable []Row) []string {
 // token for the endpoint key. The route's own fields stay each path's: the
 // direct route names the gateway's model list, the translator route the
 // adapter the shim calls back for a model selected mid-session.
+// adapterExtras extracts the CCMORPH_* shim environment keys from a profile's
+// env.* map, plus CCMORPH_KEEP_ADVISOR=1 when the profile explicitly opts into
+// native Advisor pass-through via env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0.
+func adapterExtras(env map[string]string) map[string]string {
+	extras := map[string]string{}
+	for k, v := range env {
+		if strings.HasPrefix(k, "CCMORPH_") && !util.IsTicketBudgetEnv(k) {
+			extras[k] = v
+		}
+	}
+	if _, explicit := extras["CCMORPH_KEEP_ADVISOR"]; !explicit {
+		if v, ok := env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"]; ok && strings.TrimSpace(v) != "" && !util.EngineBool(v) {
+			extras["CCMORPH_KEEP_ADVISOR"] = "1"
+		}
+	}
+	return extras
+}
+
 func shimEnv(route map[string]any, extras map[string]string, a *cliArgs, key string) map[string]string {
 	env := map[string]string{"CCMORPH_MODEL_ROUTE": mustJSON(route)}
 	for k, v := range extras {
@@ -767,12 +785,7 @@ func Main(argv []string) int {
 	// CCMORPH_SHIM_HOOKS names a shim binary built with the profile's own hooks,
 	// run in place of the stock one; validated before anything is spawned, so a
 	// stale profile fails loudly at launch instead of inside the shim.
-	extras := map[string]string{}
-	for k, v := range env {
-		if strings.HasPrefix(k, "CCMORPH_") && !util.IsTicketBudgetEnv(k) {
-			extras[k] = v
-		}
-	}
+	extras := adapterExtras(env)
 	hooksPath := strings.TrimSpace(extras["CCMORPH_SHIM_HOOKS"])
 	if hooksPath != "" {
 		if a.budget != nil {
