@@ -239,3 +239,72 @@ data: {"type":"message_stop"}
 		t.Fatalf("spent=%v hits=%d err=%v", spent, hits.Load(), err)
 	}
 }
+
+func TestBudgetGateWarmPrimesSpendAndSkipsUncapped(t *testing.T) {
+	confDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(confDir, "uncapped.conf"), []byte("type=token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(confDir, "capped.conf"), []byte("type=token\nmonthly_budget_usd=50\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	var failRead atomic.Bool
+	gate := &BudgetGate{
+		ConfDir:   confDir,
+		ReadLimit: readConfBudget,
+		ReadSpend: func(string) (float64, error) {
+			calls.Add(1)
+			if failRead.Load() {
+				return 0, fmt.Errorf("usage store busy")
+			}
+			return 55.0, nil
+		},
+		Now: func() time.Time { return time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC) },
+	}
+
+	if ch := gate.Warm("uncapped"); ch != nil {
+		t.Fatal("Warm(uncapped) returned non-nil channel, want nil")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("Warm(uncapped) called ReadSpend %d times, want 0", calls.Load())
+	}
+
+	ch := gate.Warm("capped")
+	if ch == nil {
+		t.Fatal("Warm(capped) returned nil channel")
+	}
+	<-ch
+	if calls.Load() != 1 {
+		t.Fatalf("Warm(capped) called ReadSpend %d times, want 1", calls.Load())
+	}
+
+	// A subsequent transient read error degrades to the primed spend rather than $0.
+	failRead.Store(true)
+	lim, spent, exceeded, err := gate.Check("capped")
+	if err == nil || !exceeded || lim != 50 || spent != 55 {
+		t.Fatalf("Check after warm + busy store: lim=%v spent=%v exceeded=%v err=%v", lim, spent, exceeded, err)
+	}
+
+	// Start with default budget gate warms capped profiles and waits in Close.
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	ca, err := LoadCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := Start(ca, Options{Dir: t.TempDir(), Profile: "capped", ConfDir: confDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.warmDone == nil {
+		p.Close()
+		t.Fatal("Start did not launch budget warm-up for capped profile")
+	}
+	p.Close()
+	select {
+	case <-p.warmDone:
+	default:
+		t.Fatal("Close returned before budget warm-up finished")
+	}
+}

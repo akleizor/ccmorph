@@ -107,8 +107,34 @@ func (g *BudgetGate) Check(name string) (limit, spent float64, exceeded bool, er
 		return 0, 0, false, nil
 	}
 	diskUSD, rerr := g.readSpend(name)
-	month := g.now().Format("2006-01")
+	total := g.recordSpend(name, diskUSD, rerr)
+	return lim, total, total >= lim, rerr
+}
 
+// Warm primes the calendar-month spend cache asynchronously for a capped
+// profile so first-pass usage-store maintenance runs off the first turn's
+// critical path and a later transient read error degrades to last-known spend
+// rather than zero. Returns nil without spawning a goroutine when the profile
+// has no positive monthly_budget_usd cap.
+func (g *BudgetGate) Warm(name string) <-chan struct{} {
+	if g == nil || !profile.ValidName(name) {
+		return nil
+	}
+	lim, ok := g.readLimit(name)
+	if !ok || lim <= 0 || math.IsNaN(lim) || math.IsInf(lim, 0) {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		diskUSD, rerr := g.readSpend(name)
+		g.recordSpend(name, diskUSD, rerr)
+	}()
+	return done
+}
+
+func (g *BudgetGate) recordSpend(name string, diskUSD float64, rerr error) float64 {
+	month := g.now().Format("2006-01")
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.state == nil {
@@ -126,8 +152,7 @@ func (g *BudgetGate) Check(name string) (limit, spent float64, exceeded bool, er
 		}
 		st.lastDiskUSD = diskUSD
 	}
-	total := st.lastDiskUSD + st.pendingDelta
-	return lim, total, total >= lim, rerr
+	return st.lastDiskUSD + st.pendingDelta
 }
 
 // AddPending records an estimated response cost before the session's Stop hook
