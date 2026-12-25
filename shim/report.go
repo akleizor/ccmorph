@@ -150,7 +150,7 @@ func report(days float64) {
 	readRow := func(data []byte, file fileID) {
 		d := parseDoc(data)
 		if d == nil {
-			d = parseDoc(nonFiniteToNull(data))
+			d = parseDoc(paths.NonFiniteToNull(data))
 		}
 		if d == nil {
 			return
@@ -600,33 +600,4 @@ func rowIdentity(d *doc, ts string, file fileID) string {
 		return "archive\x00" + file.archive + "\x00" + strconv.Itoa(file.line)
 	}
 	return "file\x00" + strconv.FormatUint(file.dev, 10) + "\x00" + strconv.FormatUint(file.ino, 10)
-}
-
-// nonFiniteToNull rewrites the NaN/Infinity/-Infinity tokens Python's json.dump
-// wrote for a bad cost into null, which stays out of every bucket: such a row is
-// "unknown spend", not a row to skip.
-func nonFiniteToNull(b []byte) []byte {
-	out := make([]byte, 0, len(b))
-	for i := 0; i < len(b); {
-		if b[i] == '"' {
-			e := scanString(b, i)
-			out = append(out, b[i:e]...)
-			i = e
-			continue
-		}
-		matched := false
-		for _, tok := range []string{"-Infinity", "Infinity", "NaN"} {
-			if strings.HasPrefix(string(b[i:min(len(b), i+len(tok))]), tok) {
-				out = append(out, "null"...)
-				i += len(tok)
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			out = append(out, b[i])
-			i++
-		}
-	}
-	return out
 }

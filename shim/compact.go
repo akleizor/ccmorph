@@ -412,7 +412,7 @@ func mergeDayRows(dir string, archived, folder []paths.UsageArchiveRow) (rows, d
 		merged[row.Name] = row
 	}
 	for _, row := range folder {
-		normalized := nonFiniteToNull(row.Data)
+		normalized := paths.NonFiniteToNull(row.Data)
 		if !json.Valid(normalized) || parseDoc(normalized) == nil {
 			dropped = append(dropped, row)
 			continue

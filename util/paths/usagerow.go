@@ -74,11 +74,17 @@ func NonFiniteToNull(b []byte) []byte {
 	return NonFiniteTo(b, "null")
 }
 
+var nonFiniteTokens = [][]byte{[]byte("-Infinity"), []byte("Infinity"), []byte("NaN")}
+
 // NonFiniteTo is NonFiniteToNull with the replacement the caller names, for a
 // reader that must tell such a token from an absent member: share/usage-export
 // writes a JSON string there, which no price or count accepts, so a row whose
 // cost was a bare NaN is counted unpriced instead of left for ccusage to price.
 func NonFiniteTo(b []byte, replacement string) []byte {
+	// "-Infinity" contains "Infinity", so absent both tokens nothing can match.
+	if !bytes.Contains(b, nonFiniteTokens[1]) && !bytes.Contains(b, nonFiniteTokens[2]) {
+		return b
+	}
 	out := make([]byte, 0, len(b))
 	for i := 0; i < len(b); {
 		if b[i] == '"' {
@@ -88,8 +94,8 @@ func NonFiniteTo(b []byte, replacement string) []byte {
 			continue
 		}
 		matched := false
-		for _, tok := range []string{"-Infinity", "Infinity", "NaN"} {
-			if bytes.HasPrefix(b[i:], []byte(tok)) {
+		for _, tok := range nonFiniteTokens {
+			if bytes.HasPrefix(b[i:], tok) {
 				out = append(out, replacement...)
 				i += len(tok)
 				matched = true
