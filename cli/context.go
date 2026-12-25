@@ -210,9 +210,6 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	if !paths.Exists(l.policy) {
 		policyPct = "75"
 	}
-	pmodelKey := modelid.CutWindowMarker(pmodel)
-	modelCovered := modelACW != nil && modelACW[pmodelKey] >= 100_000
-	injectEnvACW := !userAutoCompact && (explicit != "" || resumeCarried) && derived != "" && userACW == "" && !modelCovered
 	withhold := withheld() == "1"
 	diag := l.diagnostics(name, pctInEnv, pct, maxout, no1m, pacw, policyPct, hdrKey, withhold, pceil, routeKeys)
 	pctSet, hazardDone := false, false
@@ -275,22 +272,31 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	if launchModel != "" {
 		launchEnv = append(launchEnv, [2]string{"ANTHROPIC_MODEL", launchModel})
 	}
-	acwArg := []string{"--acw", derived}
-	if derived == "" {
-		acwArg[1] = "none"
-	}
-	if explicit != "" || resumeCarried {
-		acwArg = nil
-		if injectEnvACW {
+	var acwArg []string
+	switch {
+	case userAutoCompact:
+		// Native --autocompact overrides settings.json autoCompactWindow and
+		// modelSettings.*.autoCompactWindow in Claude Code; keep any existing
+		// derived settings untouched (leaving concurrent sessions intact) and
+		// skip CLAUDE_CODE_AUTO_COMPACT_WINDOW (which overrides the CLI flag).
+	case explicit != "" || resumeCarried:
+		if derived != "" && userACW == "" && modelACW[modelid.CutWindowMarker(pmodel)] == 0 {
 			launchEnv = append(launchEnv, [2]string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW", derived})
 		}
+	default:
+		if derived == "" {
+			acwArg = []string{"--acw", "none"}
+		} else {
+			acwArg = []string{"--acw", derived}
+		}
+		if len(modelACW) == 0 {
+			acwArg = append(acwArg, "--model-acw", "none")
+		}
 	}
-	if len(modelACW) > 0 {
+	if !userAutoCompact && len(modelACW) > 0 {
 		if raw, err := json.Marshal(modelACW); err == nil {
 			acwArg = append(acwArg, "--model-acw", string(raw))
 		}
-	} else if explicit == "" && !resumeCarried {
-		acwArg = append(acwArg, "--model-acw", "none")
 	}
 	if len(advisories) > 0 {
 		launchEnv = append(launchEnv, [2]string{"CCMORPH_ADVISE", util.Advise("ccmorph: " + strings.Join(advisories, "; "))})
