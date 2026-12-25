@@ -59,9 +59,11 @@ type ClassifiedFailure struct {
 }
 
 var (
-	http400ClassRE = regexp.MustCompile(`(?i)(?:api error:\s*(?:request rejected\s*\()?|\bhttp\s*)(?:400|404|422)\b`)
-	http401RE      = regexp.MustCompile(`\b401\b`)
-	http403RE      = regexp.MustCompile(`\b403\b`)
+	http400ClassRE       = regexp.MustCompile(`(?i)(?:api error:\s*(?:request rejected\s*\()?|\bhttp\s*)(?:400|404|422)\b`)
+	http401RE            = regexp.MustCompile(`\b401\b`)
+	http402RE            = regexp.MustCompile(`(?i)(?:api error:\s*(?:request rejected\s*\()?|\bhttp\s*|status\s*[:=]?\s*)402\b`)
+	http403RE            = regexp.MustCompile(`\b403\b`)
+	localTicketRefusalRE = regexp.MustCompile(`(?i)(?:ccmorph refused this request locally|nothing was sent to the provider)`)
 
 	// Effort/thinking incompatibility reported by an upstream (e.g. HTTP 400 [1210]
 	// "This model always engages in thinking and cannot be disabled; please use low, high, or max",
@@ -95,6 +97,13 @@ func parseRetryAfter(text string) float64 {
 		return 0
 	}
 	return v
+}
+
+// isUpstreamBalance reports whether a failure text indicates an exhausted
+// upstream account balance (HTTP 402 or explicit balance exhaustion message),
+// excluding ccmorph's own local ticket-budget refusals.
+func isUpstreamBalance(text string) bool {
+	return !localTicketRefusalRE.MatchString(text) && (balanceExhausted.MatchString(text) || http402RE.MatchString(text))
 }
 
 // isUpstreamTransient reports whether the failure text or structured API error
@@ -152,7 +161,7 @@ func classifyWorkerFailure(c Config, w workerRun, resume bool) ClassifiedFailure
 		}
 		// Never treat an explicit balance exhaustion or permanent capability
 		// mismatch as a same-route transient retry under --resume-on-transient.
-		if resume && !balanceExhausted.MatchString(fullText) &&
+		if resume && !isUpstreamBalance(fullText) && !localTicketRefusalRE.MatchString(fullText) &&
 			!effortUnsupportedRE.MatchString(fullText) &&
 			!modelUnsupportedRE.MatchString(fullText) &&
 			isUpstreamTransient(text, w.apiError) {
@@ -182,16 +191,22 @@ func classifyWorkerFailure(c Config, w workerRun, resume bool) ClassifiedFailure
 // typed ClassifiedFailure. Used by both Dispatch and PostToolUse/SubagentStop hooks.
 func classifyOutcome(text, legacyHard string, phase ExecPhase) ClassifiedFailure {
 	retryAfter := parseRetryAfter(text)
+	if legacyHard != "" && localTicketRefusalRE.MatchString(text) {
+		return ClassifiedFailure{
+			Cause: CauseBudgetExceeded, Scope: ScopeNone, Phase: phase,
+			Failover: false, LegacyKind: "budget_exceeded",
+		}
+	}
+	if (legacyHard == "quota" || legacyHard == "auth" || legacyHard == "error") && isUpstreamBalance(text) {
+		return ClassifiedFailure{
+			Cause: CauseBalance, Scope: ScopeProvider, Phase: phase,
+			RetryAfter: retryAfter, Failover: phase != PhaseStarted, LegacyKind: "quota",
+		}
+	}
 	switch legacyHard {
 	case "":
 		return ClassifiedFailure{Cause: CauseNone, Phase: phase}
 	case "quota":
-		if balanceExhausted.MatchString(text) {
-			return ClassifiedFailure{
-				Cause: CauseBalance, Scope: ScopeProvider, Phase: phase,
-				RetryAfter: retryAfter, Failover: phase != PhaseStarted, LegacyKind: "quota",
-			}
-		}
 		return ClassifiedFailure{
 			Cause: CauseQuota, Scope: ScopeModel, Phase: phase,
 			RetryAfter: retryAfter, Failover: phase != PhaseStarted, LegacyKind: "quota",

@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -280,5 +281,154 @@ func TestSplitPoolProviderFaultBacksOffBaseProfile(t *testing.T) {
 	statusWith(&stOut, &stOut, false)
 	if !strings.Contains(stOut.String(), "(2 pools) unavailable") {
 		t.Fatalf("status parent row missing unavailable mark:\n%s", stOut.String())
+	}
+}
+
+func TestUpstreamBalance402And403FailoverAndProviderBackoff(t *testing.T) {
+	c := Config{}
+	cases := []struct {
+		name      string
+		answer    string
+		wantCause FailureCause
+		wantScope FailureScope
+		wantFO    bool
+	}{
+		{
+			name:      "http-402-payment-required",
+			answer:    "API Error: 402 Payment Required",
+			wantCause: CauseBalance, wantScope: ScopeProvider, wantFO: true,
+		},
+		{
+			name:      "http-402-insufficient-balance",
+			answer:    "API Error: 402 Insufficient balance: top up your account",
+			wantCause: CauseBalance, wantScope: ScopeProvider, wantFO: true,
+		},
+		{
+			name:      "http-403-insufficient-credits",
+			answer:    "API Error: 403 insufficient credits on account",
+			wantCause: CauseBalance, wantScope: ScopeProvider, wantFO: true,
+		},
+		{
+			name:      "local-ticket-402-does-not-poison-provider",
+			answer:    "API Error: 402 ccmorph refused this request locally: the ticket's remaining budget cannot cover one attempt. Nothing was sent to the provider.",
+			wantCause: CauseBudgetExceeded, wantScope: ScopeNone, wantFO: false,
+		},
+		{
+			name:      "bare-402-in-error-not-balance",
+			answer:    "failed at line 402 in parser",
+			wantCause: CauseError, wantScope: ScopeModel, wantFO: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := workerRun{status: 1, isError: true, streamParsed: true, answer: tc.answer}
+			cf := classifyWorkerFailure(c, w, true)
+			if cf.Cause != tc.wantCause || cf.Scope != tc.wantScope || cf.Failover != tc.wantFO {
+				t.Fatalf("got %+v, want cause=%q scope=%q failover=%v", cf, tc.wantCause, tc.wantScope, tc.wantFO)
+			}
+		})
+	}
+
+	// End-to-end dispatch fails over on upstream 402 and backs off the whole provider.
+	root := hookEnv(t, true)
+	for name, model := range map[string]string{"emptygw": "m-empty", "goodgw": "m-good"} {
+		if err := os.WriteFile(filepath.Join(root, name+".conf"),
+			[]byte("type=apikey\nbase_url=https://"+name+".example\nmodel="+model+"\napi_key=test-key\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeJSON(ConfigPath(), Config{
+		Enabled: true,
+		Order:   []string{"m-empty", "m-good"},
+		Profiles: map[string]ProfileConfig{
+			"emptygw": {Class: "free"},
+			"goodgw":  {Class: "free"},
+		},
+		Labels: map[string]Label{
+			"m-empty": {Family: "glm", Tier: "mid", Source: "config"},
+			"m-good":  {Family: "gemini", Tier: "mid", Source: "config"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fakeWorker(t, `if [ "$2" = "emptygw" ]; then
+  echo '{"type":"result","is_error":true,"result":"API Error: 402 Insufficient balance: top up your account","usage":{"input_tokens":0,"output_tokens":0}}'
+  exit 1
+fi
+echo '{"type":"assistant","message":{"model":"'$4'","stop_reason":"end_turn","content":[{"type":"text","text":"paid-ok"}]}}'
+echo '{"type":"result","is_error":false,"result":"paid-ok","usage":{"input_tokens":10,"output_tokens":5}}'`)
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"dispatch", "--domain", "code", "--tier", "mid", "--no-decider", "check 402"},
+		strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("dispatch failed: exit %d err %q", code, errOut.String())
+	}
+	if out.String() != "paid-ok" {
+		t.Fatalf("out = %q, want paid-ok", out.String())
+	}
+	if !isAvailabilityBlocked("emptygw", nowSec()) {
+		t.Fatalf("expected provider-wide backoff on 'emptygw' after HTTP 402")
+	}
+}
+
+func TestHooksDoNotBackOffOnEmptyNonErrorCompletion(t *testing.T) {
+	hookEnv(t, true)
+	now := nowSec()
+	reserve := func(id string) {
+		t.Helper()
+		ledgerAppend(Row{"id": id, "ts": now, "profile": "here", "model": "claude-sonnet-5-5", "domain": "code", "tier": "mid", "effort": "high"})
+	}
+
+	// 1. PostToolUse with empty content and non-error completion must succeed cleanly.
+	reserve("tu-empty-ok")
+	var out bytes.Buffer
+	PostToolUse(strings.NewReader(`{"tool_name":"Agent","tool_use_id":"tu-empty-ok","tool_response":{"status":"completed","content":""}}`), &out)
+	if isAvailabilityBlocked("here/claude-sonnet-5-5", now) {
+		t.Fatalf("PostToolUse empty non-error completion must not back off healthy model")
+	}
+
+	// 2. SubagentStop with empty last_assistant_message and no error must succeed cleanly.
+	reserve("ag-empty-ok")
+	out.Reset()
+	SubagentStop(strings.NewReader(`{"agent_type":"worker","agent_id":"ag-empty-ok","last_assistant_message":""}`), &out)
+	if isAvailabilityBlocked("here/claude-sonnet-5-5", now) {
+		t.Fatalf("SubagentStop empty non-error completion must not back off healthy model")
+	}
+
+	// 3. Explicit error with empty content still settles as empty failure and backs off.
+	reserve("tu-empty-err")
+	out.Reset()
+	PostToolUse(strings.NewReader(`{"tool_name":"Agent","tool_use_id":"tu-empty-err","tool_response":{"is_error":true,"content":""}}`), &out)
+	if !isAvailabilityBlocked("here/claude-sonnet-5-5", now) {
+		t.Fatalf("PostToolUse is_error=true with empty content should still back off model")
+	}
+}
+
+func TestSignaledWorkerDecodesUnixExitStatus(t *testing.T) {
+	root := hookEnv(t, true)
+	if err := os.WriteFile(filepath.Join(root, "killgw.conf"),
+		[]byte("type=apikey\nbase_url=https://killgw.example\nmodel=m-kill\napi_key=test-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(ConfigPath(), Config{
+		Enabled:  true,
+		Order:    []string{"m-kill"},
+		Profiles: map[string]ProfileConfig{"killgw": {Class: "free"}},
+		Labels:   map[string]Label{"m-kill": {Family: "glm", Tier: "mid", Source: "config"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fakeWorker(t, `kill -9 $$`)
+
+	o := Dispatch(context.Background(), Request{
+		Prompt: "oom test", Domain: "code", Tier: "mid",
+		NoDecider: true, MaxRetries: 0,
+	}, "")
+	if o.Status != 137 {
+		t.Fatalf("Status = %d, want 137 (128+SIGKILL)", o.Status)
+	}
+	rows := readRows(ledgerPath())
+	if len(rows) != 1 || rows[0]["failure"] != "timeout" || rows[0]["failure_cause"] != string(CauseTimeout) || rows[0]["exit_code"] != float64(137) {
+		t.Fatalf("ledger row = %+v, want failure=timeout failure_cause=timeout exit_code=137", rows)
 	}
 }
