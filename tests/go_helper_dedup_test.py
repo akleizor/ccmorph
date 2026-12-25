@@ -678,9 +678,14 @@ def test_ps_runs_only_through_ps_cmd():
 
 
 # A profile's settings file names and the composed-or-not rule live in
-# settingscompose (GeneratedFile, LayerFile, BaseFile, ProfileLayer); cli and
-# util spelled them out and decided the layer on their own.
-SETTINGS_NAMES = ('"settings.profile.json"', '"settings.base.json"', '"cache", "settings.base.json"')
+# settingscompose (GeneratedFile, LayerFile, BaseFile, PolicyFile, ProfileLayer);
+# cli and util spelled them out and decided the layer on their own.
+SETTINGS_NAMES = (
+    '"settings.profile.json"',
+    '"settings.base.json"',
+    '"cache", "settings.base.json"',
+    '"settings.policy.json"',
+)
 SETTINGS_HOME = ROOT / "settingscompose" / "compose.go"
 
 

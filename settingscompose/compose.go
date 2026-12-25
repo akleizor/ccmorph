@@ -38,15 +38,16 @@ type (
 
 // The profile's settings files. GeneratedFile is the settings.json Claude Code
 // reads, written by compose; LayerFile is the profile's own layer once the
-// profile is composed; BaseFile is the last generated file, the fold's base.
+// profile is composed; BaseFile is the last generated file, the fold's base;
+// PolicyFile is the optional shared policy merged onto canonical settings.
 const (
 	GeneratedFile = "settings.json"
 	LayerFile     = "settings.profile.json"
 	BaseFile      = "cache/settings.base.json"
+	PolicyFile    = "settings.policy.json"
 )
 
 const (
-	policyFile  = "settings.policy.json"
 	pendingFile = "cache/settings.base.pending.json"
 	lockFile    = "cache/.settings.lock"
 	backupsDir  = "backups"
@@ -191,7 +192,7 @@ func load(path string) *obj {
 }
 
 func readPolicy(profileDir string) *obj {
-	policy := join(profileDir, policyFile)
+	policy := join(profileDir, PolicyFile)
 	b, err := readFile(policy)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -1467,7 +1468,7 @@ func fallbackOrRefuse(command, profileDir string, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintf(stderr, "settings-compose: %s: the settings generated last time do not carry this policy\n",
-		join(profileDir, policyFile))
+		join(profileDir, PolicyFile))
 	return 3
 }
 
@@ -1636,7 +1637,7 @@ func MergedView(paths []string) *ordjson.Obj {
 				continue
 			}
 			mergeInto(data, withoutTombstones(layer), nil)
-			if filepath.Base(path) == policyFile {
+			if filepath.Base(path) == PolicyFile {
 				continue
 			}
 			applyTombstones(data, layer)

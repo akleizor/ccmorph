@@ -337,7 +337,7 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 			return nil, false
 		}
 		if rc == 3 {
-			l.err("'" + name + "' will not start without its settings policy (" + filepath.Join(l.profileDirs, name, "settings.policy.json") + ")")
+			l.err("'" + name + "' will not start without its settings policy (" + filepath.Join(l.profileDirs, name, settingscompose.PolicyFile) + ")")
 			return nil, false
 		}
 		l.warn("'" + name + "': using previously generated settings")

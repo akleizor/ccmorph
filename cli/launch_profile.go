@@ -259,7 +259,7 @@ func (l *launcher) canonical() string {
 // settingsSources is _ccm_settings_sources: canon, policy when present, profile layer.
 func (l *launcher) settingsSources(name string) []string {
 	s := []string{l.canonical()}
-	if p := filepath.Join(l.profileDirs, name, "settings.policy.json"); paths.Exists(p) {
+	if p := filepath.Join(l.profileDirs, name, settingscompose.PolicyFile); paths.Exists(p) {
 		s = append(s, p)
 	}
 	return append(s, l.profileLayer(name))

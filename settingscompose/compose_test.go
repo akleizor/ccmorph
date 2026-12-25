@@ -53,7 +53,7 @@ func (f fixture) run(command string) (int, string) {
 func (f fixture) linkPolicy(t *testing.T, policy string) {
 	t.Helper()
 	write(t, f.shared, policy)
-	if err := os.Symlink(f.shared, filepath.Join(f.profile, policyFile)); err != nil {
+	if err := os.Symlink(f.shared, filepath.Join(f.profile, PolicyFile)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -89,7 +89,7 @@ func TestPolicyReadFailurePreservesTheGeneratedSandbox(t *testing.T) {
 				t.Fatalf("first projection: %d %s", code, stderr)
 			}
 			before := settingsBytes(t, f)
-			policy := filepath.Join(f.profile, policyFile)
+			policy := filepath.Join(f.profile, PolicyFile)
 			real := readFile
 			readFile = func(path string) ([]byte, error) {
 				if path == policy {
