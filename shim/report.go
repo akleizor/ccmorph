@@ -390,7 +390,7 @@ func report(days float64) {
 		perTask = fmt.Sprintf("$%.2f", spend/float64(len(accepted)))
 	}
 	fmt.Printf("  accepted %d  %s/task  first-pass %s  escalated %s\n",
-		len(accepted), perTask+"", pct(len(first), len(tasks)), pct(len(esc), len(tasks)))
+		len(accepted), perTask, pct(len(first), len(tasks)), pct(len(esc), len(tasks)))
 }
 
 // moveSettle is how new a flat row may be and still be skipped by the move. A
