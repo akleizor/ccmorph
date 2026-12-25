@@ -117,6 +117,45 @@ func TestPolicyReadFailurePreservesTheGeneratedSandbox(t *testing.T) {
 	}
 }
 
+func TestMaterializeReadsBaseFileOncePerPass(t *testing.T) {
+	f := newFixture(t)
+	var stderr bytes.Buffer
+	// Seed settings.json and settings.base.json with both top-level ACW and per-model ACW.
+	if code := Main([]string{
+		"materialize", f.profile,
+		"--canonical", f.canonical,
+		"--saved", "{}",
+		"--acw", "200000",
+		"--model-acw", `{"claude-sonnet-5-5":180000}`,
+	}, &stderr); code != 0 {
+		t.Fatalf("seed materialize: %d %s", code, stderr.String())
+	}
+	basePath := filepath.Join(f.profile, BaseFile)
+	baseReads := 0
+	real := readFile
+	readFile = func(path string) ([]byte, error) {
+		if path == basePath {
+			baseReads++
+		}
+		return real(path)
+	}
+	defer func() { readFile = real }()
+
+	// Steady-state materialize with no --acw / --model-acw (e.g. explicit --model,
+	// --resume, or --autocompact): capture, ACW carry-over, and saveBase must share
+	// the single read of settings.base.json under the directory lock.
+	if code, errOut := f.run("materialize"); code != 0 {
+		t.Fatalf("steady-state materialize: %d %s", code, errOut)
+	}
+	if baseReads != 1 {
+		t.Fatalf("settings.base.json read %d times in one materialize pass, want 1", baseReads)
+	}
+	got := string(settingsBytes(t, f))
+	if !strings.Contains(got, `"autoCompactWindow": 200000`) || !strings.Contains(got, `"autoCompactWindow": 180000`) {
+		t.Fatalf("steady-state materialize lost carried ACW values: %s", got)
+	}
+}
+
 // Python: test_a_policy_sharing_canonicals_deny_list_still_counts_as_carried.
 func TestPolicySharingCanonicalsDenyListCountsAsCarried(t *testing.T) {
 	t.Parallel()
