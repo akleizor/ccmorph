@@ -379,3 +379,28 @@ echo '{"type":"result","is_error":false,"result":"ok","usage":{"input_tokens":10
 		t.Fatalf("outcomes event = %v, want preflight_rejected", ev["event"])
 	}
 }
+
+func TestReportPrintsFailureCausesAndUnroutedPinSources(t *testing.T) {
+	hookEnv(t, true)
+	now := nowSec()
+	ledgerAppend(Row{"id": "d1", "dispatch_id": "disp-1", "ts": now, "profile": "here", "model": "m1", "outcome": "error", "failure": "quota", "failure_cause": "balance"})
+	ledgerAppend(Row{"id": "d2", "dispatch_id": "disp-1", "ts": now, "profile": "there", "model": "m2", "outcome": "completed"})
+	outcomeAppend(Row{"ts": now, "event": "unrouted", "reason": "pinned", "pin_source": "input", "model": "opus"})
+	outcomeAppend(Row{"ts": now, "event": "unrouted", "reason": "pinned", "pin_source": "input", "model": "sonnet"})
+	outcomeAppend(Row{"ts": now, "event": "unrouted", "reason": "pinned", "pin_source": "fork"})
+	outcomeAppend(Row{"ts": now, "event": "unrouted", "reason": "no profile serves this agent's domain and tier"})
+
+	var rep bytes.Buffer
+	if code := Main([]string{"report"}, strings.NewReader(""), &rep, io.Discard); code != 0 {
+		t.Fatalf("report exit = %d, want 0:\n%s", code, rep.String())
+	}
+	got := rep.String()
+	for _, want := range []string{
+		"failure causes: balance=1",
+		"unrouted: 4 (pinned: 3 [input=2, fork=1]; other: 1)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("report missing %q:\n%s", want, got)
+		}
+	}
+}
