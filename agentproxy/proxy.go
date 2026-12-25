@@ -67,13 +67,14 @@ type Options struct {
 type Proxy struct {
 	Options
 
-	ca     *CA
-	leafMu sync.Mutex
-	leaf   *tls.Certificate
-	ln     net.Listener
-	srv    *http.Server
-	rp     *httputil.ReverseProxy
-	budget *BudgetGate
+	ca       *CA
+	leafMu   sync.Mutex
+	leaf     *tls.Certificate
+	ln       net.Listener
+	srv      *http.Server
+	rp       *httputil.ReverseProxy
+	budget   *BudgetGate
+	warmDone <-chan struct{}
 }
 
 // firstParty is where a decrypted api.anthropic.com request goes; a test
@@ -214,6 +215,9 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 	}
 	p.srv = &http.Server{Handler: p, ReadHeaderTimeout: 30 * time.Second}
 	go p.srv.Serve(ln)
+	if o.Budget == nil && p.budget != nil && o.Profile != "" {
+		p.warmDone = p.budget.Warm(o.Profile)
+	}
 	return p, nil
 }
 
@@ -261,6 +265,9 @@ func (p *Proxy) Close() {
 	defer cancel()
 	p.srv.Shutdown(ctx)
 	p.srv.Close()
+	if p.warmDone != nil {
+		<-p.warmDone
+	}
 	if p.Edge == nil { // an edge's agents folder is the router's, and outlives the proxy
 		os.RemoveAll(p.Dir)
 	}
