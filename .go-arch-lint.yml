@@ -78,9 +78,9 @@ deps:
   router:
     mayDependOn: [leaf, domain, util, shim, quota, agentproxy]
   quirks:
-    mayDependOn: [leaf, domain, util, shim]
+    mayDependOn: [shim]
   translator:
-    mayDependOn: [leaf, domain, util, shim]
+    mayDependOn: [leaf, domain, shim]
   adapter:
     mayDependOn: [leaf, domain, util, shim, quirks, translator]
   cli:
