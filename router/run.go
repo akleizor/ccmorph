@@ -320,7 +320,9 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	dispatchID := newID("dispatch")
 	maxAttempts := 3
 	if pinnedPair {
-		maxAttempts = 2
+		// Decide always returns the exact pinned (profile, model), so retrying
+		// after an auth/quota refusal can only relaunch the same failing pair.
+		maxAttempts = 1
 	}
 	var firstTask Task
 	for attempt := range maxAttempts {
@@ -433,10 +435,9 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			if o.Status == 0 {
 				o.Status = 1
 			}
-			canFailover := cf.Failover && cf.Phase != PhaseStarted && !w.toolRan &&
-				(!pinnedPair || accountRefusal(cf.LegacyKind))
+			canFailover := !pinnedPair && cf.Failover && cf.Phase != PhaseStarted && !w.toolRan
 			if !canFailover {
-				break // the model answered, ran out of time, acted, or the request itself was invalid
+				break // the model answered, ran out of time, acted, was pinned, or the request itself was invalid
 			}
 			continue
 		}
