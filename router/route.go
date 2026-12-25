@@ -241,23 +241,6 @@ func quotaPrice(p Profile, now float64, model string) (runway, lambda float64, w
 	}
 }
 
-// Slack is elapsed minus used, in percentage points, for the tightest active
-// window the model draws on; 0 without a reading.
-func Slack(p Profile, now float64, model string) float64 {
-	best, any := math.Inf(1), false
-	for _, w := range p.Windows {
-		if !drawsOn(w, model) || w.Length <= 0 || w.ResetsAt <= now {
-			continue
-		}
-		elapsed := math.Max(0, math.Min(1, 1-(w.ResetsAt-now)/w.Length))
-		best, any = math.Min(best, elapsed-w.Used), true
-	}
-	if !any {
-		return 0
-	}
-	return 100 * best
-}
-
 func visionCapable(l Label) bool {
 	return l.Vision == nil || *l.Vision
 }

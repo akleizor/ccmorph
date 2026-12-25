@@ -73,8 +73,8 @@ func TestAgyDisplayOnlyWindowsDoNotPace(t *testing.T) {
 		!slices.Equal(got[0].Models, []string{"claude-opus-5-5-high"}) {
 		t.Fatalf("windows = %+v, want only the attributed pool's window", got)
 	}
-	if slack := Slack(Profile{Windows: got}, float64(at), "gpt-6-sol"); slack != 0 {
-		t.Fatalf("a display-only window paced an unrelated model: slack %v", slack)
+	if _, _, _, known := runwayOf(Profile{Windows: got}, float64(at), "gpt-6-sol"); known {
+		t.Fatalf("a display-only window paced an unrelated model: windows=%+v", got)
 	}
 }
 
@@ -123,24 +123,6 @@ func TestRouterDiscoversAgyModelsFromMissesAndQuotaPools(t *testing.T) {
 		if !slices.Contains(ps[0].Models, want) {
 			t.Fatalf("agy models = %v, missing %q", ps[0].Models, want)
 		}
-	}
-}
-
-func TestSlackIsElapsedMinusUsedOfTheTightestWindow(t *testing.T) {
-	now := 1000.0
-	p := Profile{Windows: []Window{
-		{Name: "5h", Used: 0.2, ResetsAt: now + 9000, Length: 18000},                                 // half elapsed: +30
-		{Name: "7d", Used: 0.9, ResetsAt: now + 302400, Length: 604800},                              // half elapsed: -40
-		{Name: "7d_opus", Used: 1, ResetsAt: now + 302400, Length: 604800, Models: []string{"opus"}}, // -50, opus only
-	}}
-	if got := Slack(p, now, "sonnet"); math.Abs(got+40) > 1e-9 {
-		t.Fatalf("sonnet slack %v, want -40", got)
-	}
-	if got := Slack(p, now, "opus"); math.Abs(got+50) > 1e-9 {
-		t.Fatalf("opus draws on its own spent pool: slack %v", got)
-	}
-	if Slack(Profile{}, now, "") != 0 {
-		t.Fatal("no reading is zero slack")
 	}
 }
 
