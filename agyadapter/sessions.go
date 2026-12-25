@@ -58,9 +58,13 @@ func (c sessionConfig) toolsCompatibleAt(want sessionConfig, wantTools []toolDef
 	}
 	var known map[string]bool
 	if len(activeNames) > 0 {
-		known = make(map[string]bool, len(activeNames))
+		if len(wantTools) > 0 {
+			known = make(map[string]bool, len(activeNames))
+		}
 		for _, name := range activeNames {
-			known[name] = true
+			if known != nil {
+				known[name] = true
+			}
 			oldDigest, hadDigest := c.toolDigests[name]
 			cur, ok := want.toolDigests[name]
 			if !ok || (hadDigest && cur != oldDigest) {
@@ -73,6 +77,9 @@ func (c sessionConfig) toolsCompatibleAt(want sessionConfig, wantTools []toolDef
 				return nil, false
 			}
 		}
+	}
+	if len(wantTools) == 0 {
+		return nil, true
 	}
 	var added []toolDef
 	for _, t := range wantTools {
@@ -981,7 +988,7 @@ func (st *acpSessionStore) estimateCalibrated(pt preparedTurn, msgs []message) (
 		if e.lastTotalTokens <= 0 || !e.matchesPrefix(want.fingerprint, pt.msgHashes, true) {
 			return 0, false
 		}
-		_, ok := e.cfg.toolsCompatible(want, pt.tools, false)
+		_, ok := e.cfg.toolsCompatible(want, nil, false)
 		return len(e.msgHashes), ok
 	})
 	if best == nil {
