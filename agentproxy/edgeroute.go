@@ -274,10 +274,6 @@ func inferenceChain(switchFile string) []string {
 	return []string{"route"}
 }
 
-func inferenceTarget(switchFile string) string {
-	return inferenceChain(switchFile)[0]
-}
-
 // Claude Code stamps every request with the session it belongs to, the same
 // for its subagents. A Remote Control session child is started with
 // `--sdk-url https://api.anthropic.com/v1/code/sessions/<cse_...>`, and Claude
@@ -321,13 +317,6 @@ func sessionChain(sessions, session string) []string {
 		}
 	}
 	return nil
-}
-
-func sessionTarget(sessions, session string) string {
-	if chain := sessionChain(sessions, session); len(chain) > 0 {
-		return chain[0]
-	}
-	return ""
 }
 
 // IsFirstPartyHost reports whether host names Anthropic's own API endpoint.
