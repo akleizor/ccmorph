@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -437,7 +438,7 @@ func runExport(root, output string, since time.Time) (exportStats, error) {
 		exportHook("owned")
 	}
 	readRoot := root
-	if slicesContainsDotDot(root) {
+	if slices.Contains(strings.Split(root, "/"), "..") {
 		// shim joins lexically; a `..` that follows a symlink must be walked, not collapsed.
 		if real, err := filepath.EvalSymlinks(root); err == nil {
 			readRoot = real
@@ -596,15 +597,6 @@ func runExport(root, output string, since time.Time) (exportStats, error) {
 		return stats, exportErr(err)
 	}
 	return stats, nil
-}
-
-func slicesContainsDotDot(p string) bool {
-	for _, part := range strings.Split(p, "/") {
-		if part == ".." {
-			return true
-		}
-	}
-	return false
 }
 
 // unwrapPath is the error under a path error, so a name is told once.
