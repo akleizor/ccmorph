@@ -103,11 +103,14 @@ func readUnavailable(key string) unavailableRecord {
 	return unavailableRecord{}
 }
 
+func (r unavailableRecord) effectiveUntil() float64 {
+	return max(r.Until, r.ProbeLeaseUntil)
+}
+
 // unavailableUntil returns the effective pause deadline for key (the later of
 // its cooldown Until and any active single-probe lease).
 func unavailableUntil(key string) float64 {
-	rec := readUnavailable(key)
-	return max(rec.Until, rec.ProbeLeaseUntil)
+	return readUnavailable(key).effectiveUntil()
 }
 
 func isAvailabilityBlocked(key string, now float64) bool {
@@ -223,23 +226,8 @@ func markBackoffWithMin(key string, now float64, reason string, minDur float64) 
 // claimProbeLease atomically claims a single-probe lease on key when an
 // escalating cooldown has expired, preventing concurrent cron/workers from
 // thundering-herding a recovering route at the same second.
-func claimProbeLease(key string, now float64) {
-	if key == "" {
-		return
-	}
-	p := unavailablePath(key)
-	if !paths.Exists(p) {
-		return
-	}
-	withLock(func() {
-		rec := readUnavailable(key)
-		if rec.Streak <= 0 || rec.Until > now || rec.ProbeLeaseUntil > now {
-			return
-		}
-		rec.Key = key
-		rec.ProbeLeaseUntil = now + probeLeaseSec
-		_ = writeUnavailable(rec)
-	})
+func claimProbeLease(key string, now float64) bool {
+	return claimProbeLeaseKeys([]string{key}, now)
 }
 
 // probeLeaseKeys returns the deduplicated set of availability keys whose probe
@@ -264,18 +252,77 @@ func probeLeaseKeys(profile, routerProf, model string) []string {
 	return keys
 }
 
-// claimProbeLeases claims single-probe leases on every key in probeLeaseKeys.
-func claimProbeLeases(profile, routerProf, model string, now float64) {
-	for _, k := range probeLeaseKeys(profile, routerProf, model) {
-		claimProbeLease(k, now)
-	}
+// claimProbeLeases atomically checks and claims single-probe leases on every
+// key in probeLeaseKeys under one lock. It returns false (writing nothing)
+// when any key is currently backed off or already leased by another probe,
+// and true when the route is healthy or this caller won its half-open lease(s).
+func claimProbeLeases(profile, routerProf, model string, now float64) bool {
+	return claimProbeLeaseKeys(probeLeaseKeys(profile, routerProf, model), now)
 }
 
-// releaseProbeLeases releases any active single-probe leases on probeLeaseKeys.
-func releaseProbeLeases(profile, routerProf, model string, startedAt float64) {
-	for _, k := range probeLeaseKeys(profile, routerProf, model) {
-		releaseProbeLease(k, startedAt)
+func claimProbeLeaseKeys(keys []string, now float64) bool {
+	var present []string
+	for _, k := range keys {
+		if k != "" && paths.Exists(unavailablePath(k)) {
+			present = append(present, k)
+		}
 	}
+	if len(present) == 0 {
+		return true
+	}
+	ok := true
+	withLock(func() {
+		var toClaim []unavailableRecord
+		for _, k := range present {
+			rec := readUnavailable(k)
+			if rec.effectiveUntil() > now {
+				ok = false
+				return
+			}
+			if rec.Streak > 0 {
+				rec.Key = k
+				rec.ProbeLeaseUntil = now + probeLeaseSec
+				toClaim = append(toClaim, rec)
+			}
+		}
+		for _, rec := range toClaim {
+			_ = writeUnavailable(rec)
+		}
+	})
+	return ok
+}
+
+// releaseProbeLeases releases active single-probe leases on probeLeaseKeys
+// owned by startedAt under a single lock, leaving another prober's live lease
+// intact.
+func releaseProbeLeases(profile, routerProf, model string, startedAt float64) {
+	var present []string
+	for _, k := range probeLeaseKeys(profile, routerProf, model) {
+		if paths.Exists(unavailablePath(k)) {
+			present = append(present, k)
+		}
+	}
+	if len(present) == 0 {
+		return
+	}
+	withLock(func() {
+		for _, k := range present {
+			rec := readUnavailable(k)
+			if rec.ProbeLeaseUntil == 0 {
+				continue
+			}
+			if startedAt > 0 {
+				if rec.UpdatedAt > 0 && startedAt < rec.UpdatedAt {
+					continue
+				}
+				if math.Abs(rec.ProbeLeaseUntil-(startedAt+probeLeaseSec)) > 1e-6 {
+					continue
+				}
+			}
+			rec.ProbeLeaseUntil = 0
+			_ = writeUnavailable(rec)
+		}
+	})
 }
 
 // withFreshUnavailable runs fn under the router lock on key's availability
@@ -294,19 +341,6 @@ func withFreshUnavailable(key string, startedAt float64, fn func(p string, rec u
 			return
 		}
 		fn(p, rec)
-	})
-}
-
-// releaseProbeLease clears an active single-probe lease on key without erasing
-// the underlying availability record (e.g. when a probe ends with a
-// non-availability outcome such as caller 400, capability mismatch, or abort).
-func releaseProbeLease(key string, startedAt float64) {
-	withFreshUnavailable(key, startedAt, func(_ string, rec unavailableRecord) {
-		if rec.ProbeLeaseUntil == 0 {
-			return
-		}
-		rec.ProbeLeaseUntil = 0
-		_ = writeUnavailable(rec)
 	})
 }
 

@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/akleizor/ccmorph/agentproxy"
 )
 
 func TestPrelaunchCcmorphErrorFailsOverAndBacksOffProvider(t *testing.T) {
@@ -506,5 +509,99 @@ func TestNonAvailabilityOutcomesReleaseProbeLease(t *testing.T) {
 				t.Fatalf("%s must release probe lease instead of leaving route blocked for 120s", tc.name)
 			}
 		})
+	}
+}
+
+func seedHalfOpenProbe(t *testing.T, key string, now float64) {
+	t.Helper()
+	if err := writeUnavailable(unavailableRecord{
+		Key: key, Until: now - 5, UpdatedAt: now - 60, Streak: 1, Reason: "error",
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClaimProbeLeasesAtomicAcrossKeys(t *testing.T) {
+	hookEnv(t, true)
+	now := nowSec()
+
+	// Two half-open keys for one route: first caller claims both atomically,
+	// second caller sees the lease and returns false.
+	seedHalfOpenProbe(t, "gw", now)
+	seedHalfOpenProbe(t, "gw/m1", now)
+	if !claimProbeLeases("gw", "gw", "m1", now) {
+		t.Fatal("first caller should win half-open probe leases")
+	}
+	if !isAvailabilityBlocked("gw", now) || !isAvailabilityBlocked("gw/m1", now) {
+		t.Fatal("both provider and model keys must be leased after claimProbeLeases")
+	}
+	if claimProbeLeases("gw", "gw", "m1", now) {
+		t.Fatal("second caller must fail while probe lease is active")
+	}
+	// Owner-scoped release: a non-owner timestamp must never clear the winner's lease.
+	releaseProbeLeases("gw", "gw", "m1", now+1)
+	if !isAvailabilityBlocked("gw", now) || !isAvailabilityBlocked("gw/m1", now) {
+		t.Fatal("non-owner releaseProbeLeases must leave active probe leases intact")
+	}
+	releaseProbeLeases("gw", "gw", "m1", now)
+	if isAvailabilityBlocked("gw", now) || isAvailabilityBlocked("gw/m1", now) {
+		t.Fatal("owner releaseProbeLeases must clear both probe leases")
+	}
+
+	// Atomicity: when the model key is already leased, claiming (p2, p2/m2)
+	// must return false without partially mutating p2's lease.
+	seedHalfOpenProbe(t, "p2", now)
+	if err := writeUnavailable(unavailableRecord{
+		Key: "p2/m2", Until: now - 5, UpdatedAt: now - 60, Streak: 1, Reason: "error", ProbeLeaseUntil: now + 60,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if claimProbeLeases("p2", "p2", "m2", now) {
+		t.Fatal("claimProbeLeases must fail when any key is already leased")
+	}
+	if got := readUnavailable("p2").ProbeLeaseUntil; got != 0 {
+		t.Fatalf("failed multi-key claim must not partially lease p2 (ProbeLeaseUntil=%v)", got)
+	}
+}
+
+func TestPreToolUseClaimsSingleProbeLeasePreventingParallelBurst(t *testing.T) {
+	hookEnv(t, true)
+	t.Setenv(agentproxy.DirEnv, t.TempDir())
+	quotaSnapshot(t, map[string]float64{"here": 0.9, "there": 0.1})
+
+	seedHalfOpenProbe(t, "there/sonnet", nowSec())
+
+	call := func(id string) string {
+		var out bytes.Buffer
+		payload := fmt.Sprintf(`{"session_id":"s1","tool_name":"Agent","tool_use_id":%q,"tool_input":{"prompt":"Fix the bug in parse()","description":"fix"}}`, id)
+		PreToolUse(strings.NewReader(payload), &out)
+		return out.String()
+	}
+
+	// First subagent gets the half-open route and claims its single-probe lease.
+	first := call("tu-probe-1")
+	if !strings.Contains(first, "→ there · sonnet") {
+		t.Fatalf("first subagent should probe expired half-open route there/sonnet: %s", first)
+	}
+	if !isAvailabilityBlocked("there/sonnet", nowSec()) {
+		t.Fatal("PreToolUse must claim probe lease on there/sonnet")
+	}
+
+	// Second parallel subagent must see the active probe lease on there/sonnet
+	// and route to another healthy candidate instead of thundering-herding it.
+	second := call("tu-probe-2")
+	if strings.Contains(second, "→ there · sonnet") || !strings.Contains(second, "router: code/mid → ") {
+		t.Fatalf("second parallel subagent must skip leased there/sonnet for a healthy candidate: %s", second)
+	}
+
+	// Once the probe succeeds via PostToolUse, the blocker clears and routing resumes on there.
+	var postOut bytes.Buffer
+	PostToolUse(strings.NewReader(`{"tool_name":"Agent","tool_use_id":"tu-probe-1","tool_response":{"status":"completed","content":"fixed"}}`), &postOut)
+	if isAvailabilityBlocked("there/sonnet", nowSec()) {
+		t.Fatal("successful PostToolUse must clear there/sonnet availability blocker")
+	}
+	third := call("tu-probe-3")
+	if !strings.Contains(third, "→ there · sonnet") {
+		t.Fatalf("third subagent should resume recovered there/sonnet: %s", third)
 	}
 }

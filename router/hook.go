@@ -275,21 +275,21 @@ func PreToolUse(in io.Reader, w io.Writer) {
 	// with instead of re-arming it (#873).
 	deadline := time.Now().Add(hookBudget)
 	homeModel := sessionModel(ev.TranscriptPath)
-	d, err := Decide(c, Request{Prompt: prompt, Domain: hint.Domain, Tier: hint.Tier, Effort: effort, Only: only, Home: session,
-		HomeModel: homeModel, Deadline: deadline})
-	if err != nil || d.Pick == nil { // the router picks a model; it never blocks the call
-		reason := "no profile serves this agent's domain and tier"
-		if err != nil {
-			reason = err.Error()
+	deliver := func(d Decision, alias, via string, extra Row, allowRetry bool, stage func() error) (delivered, retry bool) {
+		startedAt := nowSec()
+		claimed := claimProbeLeases(d.Pick.Profile, d.Pick.RouterProfile(), d.Pick.Model, startedAt)
+		if !claimed && allowRetry {
+			return false, true
 		}
-		unrouted(reason)
-		return
-	}
-	alias := ""
-	if d.Pick.Profile == session {
-		alias = aliasFor(session, d.Pick.Model)
-	}
-	route := func(alias string, extra Row, via string) {
+		if stage != nil {
+			if err := stage(); err != nil {
+				if claimed {
+					releaseProbeLeases(d.Pick.Profile, d.Pick.RouterProfile(), d.Pick.Model, startedAt)
+				}
+				return false, false
+			}
+		}
+		extra["ts"] = startedAt
 		emitted = true
 		reserve(newID("native"), d, prompt, extra)
 		input := cloneToolInput(ev.ToolInput, prompt, d.Pick.Effort)
@@ -300,37 +300,69 @@ func PreToolUse(in io.Reader, w io.Writer) {
 		}
 		hookOut(w, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PreToolUse", "updatedInput": input,
 			"additionalContext": fmt.Sprintf("router: %s → %s · %s · effort %s%s.", d.Task.Label(), d.Pick.RouterProfile(), d.Pick.Model, d.Pick.Effort, via)}})
+		return true, false
 	}
-	// An edge session's proxy serves any profile it holds: the pick runs as this
-	// session's own subagent, its requests sent to the picked profile. The Agent
-	// tool takes only Claude's aliases, so the model is left to the proxy.
-	if alias == "" {
-		if word, ok := edgeWord(d.Pick.Profile, deadline); ok && leavePick(ev.SessionID, prompt, word, d.Pick.Model) == nil {
-			route("", Row{"tool_use_id": ev.ToolUseID, "native": true, "edge": word}, " (through the edge)")
+	for attempt := range 2 {
+		allowRetry := attempt == 0 && time.Now().Before(deadline)
+		d, err := Decide(c, Request{Prompt: prompt, Domain: hint.Domain, Tier: hint.Tier, Effort: effort, Only: only, Home: session,
+			HomeModel: homeModel, Deadline: deadline})
+		if err != nil || d.Pick == nil { // the router picks a model; it never blocks the call
+			reason := "no profile serves this agent's domain and tier"
+			if err != nil {
+				reason = err.Error()
+			}
+			unrouted(reason)
 			return
 		}
-		// Any other ccmorph session runs behind the launcher's agent proxy,
-		// which serves the profiles whose sign-in it can carry.
-		if dir := os.Getenv(agentproxy.DirEnv); dir != "" && proxyServes(d.Pick.Profile) &&
-			agentproxy.LeavePick(dir, ev.SessionID, prompt, agentproxy.Pick{Word: d.Pick.Profile, Model: d.Pick.Model}) == nil {
-			route("", Row{"tool_use_id": ev.ToolUseID, "native": true, "proxy": d.Pick.Profile}, " (through the agent proxy)")
+		alias := ""
+		if d.Pick.Profile == session {
+			alias = aliasFor(session, d.Pick.Model)
+		}
+		// An edge session's proxy serves any profile it holds: the pick runs as this
+		// session's own subagent, its requests sent to the picked profile. The Agent
+		// tool takes only Claude's aliases, so the model is left to the proxy.
+		if alias == "" {
+			if word, ok := edgeWord(d.Pick.Profile, deadline); ok {
+				if done, retry := deliver(d, "", " (through the edge)", Row{"tool_use_id": ev.ToolUseID, "native": true, "edge": word}, allowRetry,
+					func() error { return leavePick(ev.SessionID, prompt, word, d.Pick.Model) }); done {
+					return
+				} else if retry {
+					continue
+				}
+			}
+			// Any other ccmorph session runs behind the launcher's agent proxy,
+			// which serves the profiles whose sign-in it can carry.
+			if dir := os.Getenv(agentproxy.DirEnv); dir != "" && proxyServes(d.Pick.Profile) {
+				if done, retry := deliver(d, "", " (through the agent proxy)", Row{"tool_use_id": ev.ToolUseID, "native": true, "proxy": d.Pick.Profile}, allowRetry,
+					func() error {
+						return agentproxy.LeavePick(dir, ev.SessionID, prompt, agentproxy.Pick{Word: d.Pick.Profile, Model: d.Pick.Model})
+					}); done {
+					return
+				} else if retry {
+					continue
+				}
+			}
+		}
+		if alias == "" && session != "" { // decide again among what this session runs natively
+			d2, err := Decide(c, Request{Prompt: prompt, Effort: effort, Domain: d.Task.Domain, Tier: d.Task.Tier, Only: []string{session}, Home: session,
+				HomeModel: homeModel,
+				Keep:      func(o Option) bool { return aliasFor(session, o.Model) != "" }, Deadline: deadline})
+			if err == nil && d2.Pick != nil {
+				d2.Task = d.Task
+				d, alias = d2, aliasFor(session, d2.Pick.Model)
+			}
+		}
+		if alias == "" { // never deny the call to force a delegate
+			unrouted("pick is on profile " + d.Pick.RouterProfile())
 			return
 		}
-	}
-	if alias == "" && session != "" { // decide again among what this session runs natively
-		d2, err := Decide(c, Request{Prompt: prompt, Effort: effort, Domain: d.Task.Domain, Tier: d.Task.Tier, Only: []string{session}, Home: session,
-			HomeModel: homeModel,
-			Keep:      func(o Option) bool { return aliasFor(session, o.Model) != "" }, Deadline: deadline})
-		if err == nil && d2.Pick != nil {
-			d2.Task = d.Task
-			d, alias = d2, aliasFor(session, d2.Pick.Model)
+		if done, retry := deliver(d, alias, "", Row{"tool_use_id": ev.ToolUseID, "native": true}, allowRetry, nil); done {
+			return
+		} else if retry {
+			continue
 		}
-	}
-	if alias == "" { // never deny the call to force a delegate
-		unrouted("pick is on profile " + d.Pick.RouterProfile())
 		return
 	}
-	route(alias, Row{"tool_use_id": ev.ToolUseID, "native": true}, "")
 }
 
 func resultText(v any) string {
