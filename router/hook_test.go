@@ -76,8 +76,8 @@ func TestPreToolUseRunsASameProfilePickNativelyAndAnotherProfilesPickFallsBackTo
 	if !strings.Contains(out.String(), `"updatedInput"`) || !strings.Contains(out.String(), `"model":"sonnet"`) {
 		t.Fatalf("same-profile pick runs natively: %s", out.String())
 	}
-	if !ledgerUpdate("tu1", Row{"seen": true}) {
-		t.Fatal("the native route is in the ledger under its tool_use_id")
+	if ok, err := ledgerUpdate("tu1", Row{"seen": true}); !ok || err != nil {
+		t.Fatalf("the native route is in the ledger under its tool_use_id: ok=%v err=%v", ok, err)
 	}
 	quotaSnapshot(t, map[string]float64{"here": 0.9, "there": 0.1})
 	out.Reset()
@@ -724,8 +724,8 @@ func TestPreToolUseHandsAnotherProfilesPickToTheEdgeProxy(t *testing.T) {
 	if b, err := os.ReadFile(pending); err != nil || json.Unmarshal(b, &pick) != nil || pick["word"] != "there" || pick["model"] == "" {
 		t.Fatalf("the pick waits for its agent under the prompt's key: %v %v", pick, err)
 	}
-	if !ledgerUpdate("tu1", Row{"seen": true}) {
-		t.Fatal("the edge route is in the ledger under its tool_use_id")
+	if ok, err := ledgerUpdate("tu1", Row{"seen": true}); !ok || err != nil {
+		t.Fatalf("the edge route is in the ledger under its tool_use_id: ok=%v err=%v", ok, err)
 	}
 
 	hold = errors.New("cannot serve")
@@ -1186,4 +1186,120 @@ func TestPreToolUseReusesClassificationOnProbeLeaseRetry(t *testing.T) {
 	if len(rows) == 0 || rows[len(rows)-1]["tier_source"] != "decider" {
 		t.Fatalf("expected retry ledger row to preserve tier_source=decider, got: %+v", rows)
 	}
+}
+
+func TestPostToolUseReportsLedgerPersistenceFailures(t *testing.T) {
+	t.Run("async update", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		if err := ledgerAppend(Row{"id": "tu-async", "profile": "gw", "model": "m1"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(routerDir(), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(routerDir(), 0o700) })
+		var notice, out bytes.Buffer
+		old := ledgerStderr
+		ledgerStderr = &notice
+		t.Cleanup(func() { ledgerStderr = old })
+		event := `{"tool_name":"Agent","tool_use_id":"tu-async","tool_response":{"status":"async_launched","agentId":"ag-1"}}`
+
+		PostToolUse(strings.NewReader(event), &out)
+		if out.Len() != 0 {
+			t.Fatalf("the hook wrote %q to stdout, want no diagnostic there", out.String())
+		}
+		if !strings.Contains(notice.String(), "could not record tu-async") {
+			t.Fatalf("a failed async ledger update was not reported on stderr: %q", notice.String())
+		}
+		if row := findLedgerRow("tu-async"); row == nil || row["agent_id"] != nil {
+			t.Fatalf("a failed async update changed the row: %v", row)
+		}
+		if err := os.Chmod(routerDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		notice.Reset()
+		PostToolUse(strings.NewReader(event), &out)
+		if notice.Len() != 0 {
+			t.Fatalf("a successful async update reported a failure: %q", notice.String())
+		}
+		if row := findLedgerRow("tu-async"); row == nil || row["agent_id"] != "ag-1" {
+			t.Fatalf("the async update did not land: %v", row)
+		}
+	})
+
+	t.Run("unrouted outcome", func(t *testing.T) {
+		hookEnv(t, true)
+		if err := os.MkdirAll(routerDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(routerDir(), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(routerDir(), 0o700) })
+		var notice, out bytes.Buffer
+		old := ledgerStderr
+		ledgerStderr = &notice
+		t.Cleanup(func() { ledgerStderr = old })
+		event := `{"tool_name":"Agent","tool_use_id":"tu-unrouted","tool_input":{"prompt":"fix","model":"claude-pinned"}}`
+
+		PreToolUse(strings.NewReader(event), &out)
+		if out.Len() != 0 {
+			t.Fatalf("the hook wrote %q to stdout, want no diagnostic there", out.String())
+		}
+		if !strings.Contains(notice.String(), "could not record unrouted outcome for tu-unrouted") {
+			t.Fatalf("a failed unrouted outcome was not reported on stderr: %q", notice.String())
+		}
+		if _, err := os.Stat(filepath.Join(routerDir(), "outcomes.jsonl")); !os.IsNotExist(err) {
+			t.Fatalf("a failed unrouted outcome created outcomes.jsonl: %v", err)
+		}
+		if err := os.Chmod(routerDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		notice.Reset()
+		PreToolUse(strings.NewReader(event), &out)
+		if notice.Len() != 0 {
+			t.Fatalf("a successful unrouted outcome reported a failure: %q", notice.String())
+		}
+		if b, err := os.ReadFile(filepath.Join(routerDir(), "outcomes.jsonl")); err != nil || !strings.Contains(string(b), "tu-unrouted") {
+			t.Fatalf("the unrouted outcome was not recorded once writable: %q %v", b, err)
+		}
+	})
+
+	t.Run("settled usage update", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		if err := ledgerAppend(Row{"id": "tu-use", "profile": "gw", "model": "m1", "outcome": "completed"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(routerDir(), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(routerDir(), 0o700) })
+		var notice, out bytes.Buffer
+		old := ledgerStderr
+		ledgerStderr = &notice
+		t.Cleanup(func() { ledgerStderr = old })
+		event := `{"tool_name":"Agent","tool_use_id":"tu-use","tool_response":{"status":"completed","content":"done","usage":{"input_tokens":10,"output_tokens":5}}}`
+
+		PostToolUse(strings.NewReader(event), &out)
+		if out.Len() != 0 {
+			t.Fatalf("the hook wrote %q to stdout, want no diagnostic there", out.String())
+		}
+		if !strings.Contains(notice.String(), "could not record tu-use") {
+			t.Fatalf("a failed settled-row usage update was not reported on stderr: %q", notice.String())
+		}
+		if row := findLedgerRow("tu-use"); row == nil || row["in_tok"] != nil {
+			t.Fatalf("a failed usage update changed the row: %v", row)
+		}
+		if err := os.Chmod(routerDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		notice.Reset()
+		PostToolUse(strings.NewReader(event), &out)
+		if notice.Len() != 0 {
+			t.Fatalf("a successful settled-row usage update reported a failure: %q", notice.String())
+		}
+		if row := findLedgerRow("tu-use"); row == nil || row["in_tok"] == nil {
+			t.Fatalf("the usage update did not land: %v", row)
+		}
+	})
 }

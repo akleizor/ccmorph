@@ -258,7 +258,9 @@ func PreToolUse(in io.Reader, w io.Writer) {
 				}
 			}
 		}
-		outcomeAppend(row)
+		if err := outcomeAppend(row); err != nil {
+			reportLedgerError("unrouted outcome for "+ev.ToolUseID, err)
+		}
 	}
 	subagent := str("subagent_type")
 	inputModel := str("model")
@@ -436,7 +438,9 @@ func PostToolUse(in io.Reader, w io.Writer) {
 		resp = map[string]any{"content": ev.ToolResponse}
 	}
 	if resp["status"] == "async_launched" {
-		ledgerUpdate(ev.ToolUseID, Row{"agent_id": resp["agentId"]})
+		if _, err := ledgerUpdate(ev.ToolUseID, Row{"agent_id": resp["agentId"]}); err != nil {
+			reportLedgerError(ev.ToolUseID, err)
+		}
 		return
 	}
 	c, err := LoadConfig()

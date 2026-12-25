@@ -3,6 +3,7 @@ package router
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -162,14 +163,14 @@ func TestFindAndUpdateLedgerRowHandlesPlainSubstringAndEscapedIDs(t *testing.T) 
 	if got == nil || got["id"] != "job-42" || got["model"] != "m1" {
 		t.Fatalf("findLedgerRow(job-42) = %v, want id=job-42 model=m1", got)
 	}
-	if !ledgerUpdate("job-42", Row{"outcome": "completed", "exit_code": 0}) {
-		t.Fatal("ledgerUpdate(job-42) returned false")
+	if ok, err := ledgerUpdate("job-42", Row{"outcome": "completed", "exit_code": 0}); !ok || err != nil {
+		t.Fatalf("ledgerUpdate(job-42) = %v, %v", ok, err)
 	}
 	if esc := findLedgerRow(`esc<a&b>"1`); esc == nil || esc["model"] != "m2" {
 		t.Fatalf("findLedgerRow(escaped) = %v, want model=m2", esc)
 	}
-	if !ledgerUpdate(`esc<a&b>"1`, Row{"outcome": "completed"}) {
-		t.Fatal("ledgerUpdate(escaped) returned false")
+	if ok, err := ledgerUpdate(`esc<a&b>"1`, Row{"outcome": "completed"}); !ok || err != nil {
+		t.Fatalf("ledgerUpdate(escaped) = %v, %v", ok, err)
 	}
 	rows := readRows(ledgerPath())
 	if len(rows) != 3 || rows[0]["outcome"] != nil || rows[1]["outcome"] != "completed" || rows[2]["outcome"] != "completed" {
@@ -200,4 +201,138 @@ func TestMaintainRouterStateCleansOrphanBenchmarkTempFiles(t *testing.T) {
 	if _, err := os.Stat(fresh); err != nil {
 		t.Fatalf("fresh .benchmarks-* temp file must be kept, stat err = %v", err)
 	}
+}
+
+func TestLedgerAppendReturnsPersistenceErrors(t *testing.T) {
+	t.Run("read-only directory", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		if err := os.MkdirAll(routerDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// An existing lock file lets withLock succeed; only the append's own
+		// create of ledger.jsonl fails in the unwritable directory.
+		if err := os.WriteFile(filepath.Join(routerDir(), "ledger.lock"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(routerDir(), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(routerDir(), 0o700) })
+
+		err := ledgerAppend(Row{"id": "lost"})
+		if err == nil {
+			t.Fatal("ledgerAppend into a read-only directory returned nil, silently losing the row")
+		}
+		if errors.Is(err, errLedgerLocked) {
+			t.Fatalf("want the append's open failure, got a lock error: %v", err)
+		}
+		if rows := readRows(ledgerPath()); len(rows) != 0 {
+			t.Fatalf("a failed ledgerAppend wrote %d row(s): %v", len(rows), rows)
+		}
+		if err := os.Chmod(routerDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := ledgerAppend(Row{"id": "kept", "profile": "gw", "model": "m1"}); err != nil {
+			t.Fatalf("ledgerAppend after restoring the directory: %v", err)
+		}
+		if row := findLedgerRow("kept"); row == nil || row["model"] != "m1" {
+			t.Fatalf("the restored append did not land: %v", row)
+		}
+	})
+
+	t.Run("unopenable lock", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		if err := os.MkdirAll(filepath.Join(routerDir(), "ledger.lock"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := ledgerAppend(Row{"id": "locked-out"}); !errors.Is(err, errLedgerLocked) {
+			t.Fatalf("ledgerAppend with an unopenable lock = %v, want errLedgerLocked", err)
+		}
+		if rows := readRows(ledgerPath()); len(rows) != 0 {
+			t.Fatalf("a refused ledgerAppend wrote %d row(s): %v", len(rows), rows)
+		}
+	})
+
+	t.Run("unmakeable directory", func(t *testing.T) {
+		dir := t.TempDir()
+		blocker := filepath.Join(dir, "blocker")
+		if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := appendLine(filepath.Join(blocker, "rows.jsonl"), Row{"id": "nope"}); err == nil {
+			t.Fatal("appendLine succeeded when its directory could not be created")
+		}
+	})
+
+	t.Run("unmarshalable row", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		path := filepath.Join(t.TempDir(), "rows.jsonl")
+		if err := appendLine(path, Row{"bad": func() {}}); err == nil {
+			t.Fatal("appendLine accepted a row it could not marshal")
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("appendLine created %s for an unmarshalable row (stat err = %v)", path, err)
+		}
+		if err := ledgerAppend(Row{"bad": func() {}}); err == nil {
+			t.Fatal("ledgerAppend accepted a row it could not marshal")
+		}
+		if rows := readRows(ledgerPath()); len(rows) != 0 {
+			t.Fatalf("an unmarshalable row reached the ledger: %v", rows)
+		}
+	})
+}
+
+func TestLedgerUpdateNeverReportsSuccessWhenPersistenceFails(t *testing.T) {
+	t.Run("read-only directory AtomicWrite failure", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		if err := ledgerAppend(Row{"id": "job-1", "profile": "gw", "model": "m1"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(routerDir(), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(routerDir(), 0o700) })
+
+		found, err := ledgerUpdate("job-1", Row{"outcome": "completed"})
+		if found || err == nil {
+			t.Fatalf("ledgerUpdate on a read-only directory = (%v, %v), want (false, non-nil error)", found, err)
+		}
+		if errors.Is(err, errLedgerLocked) {
+			t.Fatalf("want the AtomicWrite failure, got a lock error: %v", err)
+		}
+		if row := findLedgerRow("job-1"); row == nil || row["outcome"] != nil {
+			t.Fatalf("a failed ledgerUpdate changed the row: %v", row)
+		}
+		if err := os.Chmod(routerDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		found, err = ledgerUpdate("job-1", Row{"outcome": "completed"})
+		if !found || err != nil {
+			t.Fatalf("ledgerUpdate after restoring the directory = (%v, %v), want (true, nil)", found, err)
+		}
+		if row := findLedgerRow("job-1"); row == nil || row["outcome"] != "completed" {
+			t.Fatalf("the restored ledgerUpdate did not land: %v", row)
+		}
+	})
+
+	t.Run("lock refused", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		if err := ledgerAppend(Row{"id": "job-2", "profile": "gw", "model": "m1"}); err != nil {
+			t.Fatal(err)
+		}
+		lock := filepath.Join(routerDir(), "ledger.lock")
+		if err := os.Remove(lock); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(lock, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		found, err := ledgerUpdate("job-2", Row{"outcome": "completed"})
+		if found || !errors.Is(err, errLedgerLocked) {
+			t.Fatalf("ledgerUpdate with an unopenable lock = (%v, %v), want (false, errLedgerLocked)", found, err)
+		}
+		if row := findLedgerRow("job-2"); row == nil || row["outcome"] != nil {
+			t.Fatalf("a refused ledgerUpdate changed the row: %v", row)
+		}
+	})
 }

@@ -247,7 +247,9 @@ func reserve(id string, d Decision, brief string, extra Row) {
 	for k, v := range extra {
 		row[k] = v
 	}
-	ledgerAppend(row)
+	if err := ledgerAppend(row); err != nil {
+		reportLedgerError(id, err)
+	}
 }
 
 // Outcome is one dispatch as its caller sees it: the worker's stdout unchanged,
@@ -348,14 +350,16 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		}
 		if err != nil {
 			if attempt == 0 {
-				outcomeAppend(Row{
+				if err := outcomeAppend(Row{
 					"ts":          nowSec(),
 					"event":       "preflight_rejected",
 					"dispatch_id": dispatchID,
 					"profile":     r.Profile,
 					"model":       r.Model,
 					"reason":      err.Error(),
-				})
+				}); err != nil {
+					reportLedgerError("outcome for "+dispatchID, err)
+				}
 			}
 			attempts = append(attempts, err.Error())
 			o.Status = 1
@@ -373,14 +377,16 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 				miss = "no next available profile serves family " + r.Family + " at the same or another tier"
 			}
 			if attempt == 0 {
-				outcomeAppend(Row{
+				if err := outcomeAppend(Row{
 					"ts":          nowSec(),
 					"event":       "preflight_rejected",
 					"dispatch_id": dispatchID,
 					"profile":     r.Profile,
 					"model":       r.Model,
 					"reason":      miss,
-				})
+				}); err != nil {
+					reportLedgerError("outcome for "+dispatchID, err)
+				}
 			}
 			attempts = append(attempts, miss)
 			if o.Status == 0 {
@@ -412,7 +418,9 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			cf = ClassifiedFailure{Cause: CauseTimeout, Scope: ScopeModel, Phase: cf.Phase, LegacyKind: "timeout"}
 		} else if ctx.Err() != nil {
 			releaseProbeLeases(d.Pick.Profile, d.Pick.RouterProfile(), d.Pick.Model, startedAt)
-			ledgerUpdate(job, Row{"outcome": "error", "failure": "aborted", "finished": nowSec()})
+			if _, err := ledgerUpdate(job, Row{"outcome": "error", "failure": "aborted", "finished": nowSec()}); err != nil {
+				reportLedgerError(job, err)
+			}
 			return Outcome{Aborted: true, Out: w.out, Status: 130}
 		}
 		o.Out, o.Status = w.out, w.status
@@ -979,7 +987,9 @@ func completeClassifiedWith(c Config, id, text string, cf ClassifiedFailure, usa
 		// subagent's transcript: still attach measured token usage once.
 		if row["in_tok"] == nil {
 			if uf := usage.fields(model); len(uf) > 0 {
-				ledgerUpdate(id, uf)
+				if _, err := ledgerUpdate(id, uf); err != nil {
+					reportLedgerError(id, err)
+				}
 			}
 		}
 		return ""
@@ -999,7 +1009,9 @@ func completeClassifiedWith(c Config, id, text string, cf ClassifiedFailure, usa
 			dst[k] = v
 		}
 		maps.Copy(dst, extra)
-		ledgerUpdate(id, dst)
+		if _, err := ledgerUpdate(id, dst); err != nil {
+			reportLedgerError(id, err)
+		}
 	}
 	settle := func(dst Row) { settleWith(dst, 0) }
 	now := nowSec()

@@ -87,8 +87,8 @@ func TestAcceptSettlesTheNewestAttemptAndNeverClaimsAWriteItLost(t *testing.T) {
 	if rows[1]["accepted"] != false || rows[1]["accepted_by"] != nil {
 		t.Fatalf("the newest attempt keeps the old verdict or its source: %v", rows[1])
 	}
-	if ledgerUpdate("job-7", Row{"verdict": "wrong"}) {
-		t.Fatal("a hook id equal to a caller id settled the dispatch row")
+	if found, err := ledgerUpdate("job-7", Row{"verdict": "wrong"}); found || err != nil {
+		t.Fatalf("a hook id equal to a caller id touched the dispatch row: found=%v err=%v", found, err)
 	}
 	if code, _ := run("nope", "pass"); code != 1 {
 		t.Fatalf("an unknown id was accepted: %d", code)
@@ -642,4 +642,190 @@ func TestDispatchBudgetBlocksBeforeLaunch(t *testing.T) {
 	if code != ExitBudgetExceeded || !strings.Contains(diag.String(), "budget_exceeded task=build spend_usd=1 budget_usd=1") || len(readRows(ledgerPath())) != 0 {
 		t.Fatalf("exit %d: %s", code, diag.String())
 	}
+}
+
+func TestDispatchReportsLedgerPersistenceFailures(t *testing.T) {
+	t.Run("reserve", func(t *testing.T) {
+		hookEnv(t, true)
+		fakeWorker(t, "printf '%s' 'a decent answer'")
+		if err := writeJSON(ConfigPath(), Config{Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(routerDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(routerDir(), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(routerDir(), 0o700) })
+		var notice bytes.Buffer
+		old := ledgerStderr
+		ledgerStderr = &notice
+		t.Cleanup(func() { ledgerStderr = old })
+
+		o := Dispatch(context.Background(), Request{Prompt: "fix the bug", Domain: "code", Tier: "mid"}, t.TempDir())
+		if o.Status != 0 || o.Out != "a decent answer" {
+			t.Fatalf("dispatch with an unwritable ledger = %+v, want the worker's answer and status 0", o)
+		}
+		if !strings.Contains(notice.String(), "could not record delegate-") {
+			t.Fatalf("a failed ledger reserve was not reported on stderr: %q", notice.String())
+		}
+		if rows := readRows(ledgerPath()); len(rows) != 0 {
+			t.Fatalf("a failed reserve still wrote %d ledger row(s): %v", len(rows), rows)
+		}
+	})
+
+	t.Run("settle", func(t *testing.T) {
+		hookEnv(t, true)
+		fakeWorker(t, `chmod 500 "$XDG_STATE_HOME/ccmorph/router"
+printf '%s' 'a decent answer'`)
+		if err := writeJSON(ConfigPath(), Config{Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(routerDir(), 0o700) })
+		var notice bytes.Buffer
+		old := ledgerStderr
+		ledgerStderr = &notice
+		t.Cleanup(func() { ledgerStderr = old })
+
+		o := Dispatch(context.Background(), Request{Prompt: "fix the bug", Domain: "code", Tier: "mid"}, t.TempDir())
+		if o.Status != 0 || o.Out != "a decent answer" {
+			t.Fatalf("dispatch whose settle could not write = %+v, want the worker's answer and status 0", o)
+		}
+		rows := readRows(ledgerPath())
+		if len(rows) != 1 || rows[0]["outcome"] != nil {
+			t.Fatalf("the settle should have failed without changing the row: %v", rows)
+		}
+		if !strings.Contains(notice.String(), "could not record delegate-") {
+			t.Fatalf("a failed ledger settle was not reported on stderr: %q", notice.String())
+		}
+	})
+
+	t.Run("preflight outcome", func(t *testing.T) {
+		hookEnv(t, true)
+		if err := writeJSON(ConfigPath(), Config{Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(routerDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(routerDir(), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(routerDir(), 0o700) })
+		var notice bytes.Buffer
+		old := ledgerStderr
+		ledgerStderr = &notice
+		t.Cleanup(func() { ledgerStderr = old })
+		req := Request{Prompt: "fix the bug", Domain: "code", Tier: "mid", Profile: "nope", Model: "m"}
+
+		o := Dispatch(context.Background(), req, t.TempDir())
+		if o.Status != 1 {
+			t.Fatalf("dispatch with an unknown pinned profile = %+v, want a preflight rejection", o)
+		}
+		if !strings.Contains(notice.String(), "could not record outcome for dispatch-") {
+			t.Fatalf("a failed preflight outcome was not reported on stderr: %q", notice.String())
+		}
+		if err := os.Chmod(routerDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		notice.Reset()
+		if o := Dispatch(context.Background(), req, t.TempDir()); o.Status != 1 || notice.Len() != 0 {
+			t.Fatalf("writable preflight rejection = %+v, notice %q", o, notice.String())
+		}
+		if b, err := os.ReadFile(filepath.Join(routerDir(), "outcomes.jsonl")); err != nil || !strings.Contains(string(b), "preflight_rejected") {
+			t.Fatalf("the preflight rejection was not recorded once writable: %q %v", b, err)
+		}
+
+		// A valid route with no eligible pick reaches the second preflight
+		// outcome: a config Only list no profile model matches.
+		if err := writeJSON(ConfigPath(), Config{Enabled: true, Only: map[string][]string{"mid": {"missing-model"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(routerDir(), "outcomes.jsonl")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(routerDir(), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		notice.Reset()
+		o = Dispatch(context.Background(), Request{Prompt: "fix the bug", Domain: "code", Tier: "mid"}, t.TempDir())
+		if o.Status != 1 || !strings.Contains(notice.String(), "could not record outcome for dispatch-") {
+			t.Fatalf("no-pick preflight = %+v, notice %q", o, notice.String())
+		}
+		if err := os.Chmod(routerDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		notice.Reset()
+		if o = Dispatch(context.Background(), Request{Prompt: "fix the bug", Domain: "code", Tier: "mid"}, t.TempDir()); o.Status != 1 || notice.Len() != 0 {
+			t.Fatalf("writable no-pick preflight = %+v, notice %q", o, notice.String())
+		}
+		if b, err := os.ReadFile(filepath.Join(routerDir(), "outcomes.jsonl")); err != nil || strings.Count(string(b), "preflight_rejected") != 1 || !strings.Contains(string(b), "no next available profile") {
+			t.Fatalf("the no-pick preflight rejection was not recorded once writable: %q %v", b, err)
+		}
+	})
+
+	t.Run("aborted", func(t *testing.T) {
+		hookEnv(t, true)
+		fakeWorker(t, "printf '%s' 'not run'")
+		if err := writeJSON(ConfigPath(), Config{Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(routerDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// An existing lock and ledger let the reserve append land; only the
+		// abort's ledgerUpdate has to create a temp file in the unwritable dir.
+		if err := os.WriteFile(filepath.Join(routerDir(), "ledger.lock"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ledgerPath(), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(routerDir(), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(routerDir(), 0o700) })
+		var notice bytes.Buffer
+		old := ledgerStderr
+		ledgerStderr = &notice
+		t.Cleanup(func() { ledgerStderr = old })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		o := Dispatch(ctx, Request{Prompt: "fix the bug", Domain: "code", Tier: "mid"}, t.TempDir())
+		if !o.Aborted || o.Status != 130 {
+			t.Fatalf("canceled dispatch = %+v, want Aborted status 130", o)
+		}
+		if rows := readRows(ledgerPath()); len(rows) != 1 || rows[0]["outcome"] != nil {
+			t.Fatalf("the reserve should have landed and the failed abort should have left it unsettled: %v", rows)
+		}
+		if !strings.Contains(notice.String(), "could not record delegate-") {
+			t.Fatalf("a failed aborted-row update was not reported on stderr: %q", notice.String())
+		}
+	})
+
+	t.Run("success is silent", func(t *testing.T) {
+		hookEnv(t, true)
+		fakeWorker(t, "printf '%s' 'a decent answer'")
+		if err := writeJSON(ConfigPath(), Config{Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		var notice bytes.Buffer
+		old := ledgerStderr
+		ledgerStderr = &notice
+		t.Cleanup(func() { ledgerStderr = old })
+
+		o := Dispatch(context.Background(), Request{Prompt: "fix the bug", Domain: "code", Tier: "mid"}, t.TempDir())
+		if o.Status != 0 || o.Out != "a decent answer" {
+			t.Fatalf("dispatch = %+v, want the worker's answer and status 0", o)
+		}
+		if notice.Len() != 0 {
+			t.Fatalf("a successful dispatch reported a ledger failure: %q", notice.String())
+		}
+		rows := readRows(ledgerPath())
+		if len(rows) != 1 || rows[0]["outcome"] != "completed" {
+			t.Fatalf("the settled ledger row = %v, want one completed row", rows)
+		}
+	})
 }

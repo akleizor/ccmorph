@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
@@ -359,21 +360,42 @@ func withLock(fn func()) bool {
 	}
 }
 
-func appendLine(path string, row Row) {
-	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+// appendLine appends row as one JSON line to path, creating the directory and
+// file as needed. Every failure is returned: a caller that ignores one loses the row.
+func appendLine(path string, row Row) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	b, err := json.Marshal(row)
+	if err != nil {
+		return err
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		return
+		return err
 	}
-	defer f.Close()
-	if b, err := json.Marshal(row); err == nil {
-		_, _ = f.Write(append(b, '\n'))
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		_ = f.Close()
+		return err
 	}
+	return f.Close()
 }
 
-func ledgerAppend(row Row) { withLock(func() { appendLine(ledgerPath(), row) }) }
+// ledgerAppend appends row to the ledger under ledger.lock. A lock it cannot
+// take is refused as errLedgerLocked, never reported as a written row.
+func ledgerAppend(row Row) error {
+	var err error
+	if !withLock(func() { err = appendLine(ledgerPath(), row) }) {
+		return errLedgerLocked
+	}
+	return err
+}
 
-func outcomeAppend(row Row) { appendLine(filepath.Join(routerDir(), "outcomes.jsonl"), row) }
+// outcomeAppend appends row to outcomes.jsonl, returning appendLine's error so
+// a caller can report an outcome that was not persisted.
+func outcomeAppend(row Row) error {
+	return appendLine(filepath.Join(routerDir(), "outcomes.jsonl"), row)
+}
 
 func readRows(path string) []Row {
 	f, err := os.Open(path)
@@ -440,10 +462,29 @@ func findLedgerRow(id string) Row {
 	return nil
 }
 
+// ledgerStderr is where a ledger write that could not be persisted is named.
+// Hooks and dispatches write their answer to stdout, so a lost route or
+// outcome is reported here rather than swallowed. A variable so a test can read it.
+var ledgerStderr io.Writer = os.Stderr
+
+// reportLedgerError names a persistence failure on ledgerStderr. Callers keep
+// going after a failed ledger write, but must say what was lost.
+func reportLedgerError(what string, err error) {
+	if err == nil {
+		return
+	}
+	fmt.Fprintf(ledgerStderr, "ccmorph: router: could not record %s: %v\n", what, err)
+}
+
 // ledgerUpdate merges fields into the one row the id names, keeping every other line.
-func ledgerUpdate(id string, fields Row) bool {
-	found, _ := ledgerRewrite(id, func(r Row) bool { return r.matches(id) }, false, fields)
-	return found
+// found is true only when the rewrite landed; a failed write or lock returns
+// false with the error instead of claiming the update was recorded.
+func ledgerUpdate(id string, fields Row) (bool, error) {
+	found, err := ledgerRewrite(id, func(r Row) bool { return r.matches(id) }, false, fields)
+	if err != nil {
+		return false, err
+	}
+	return found, nil
 }
 
 var errLedgerLocked = errors.New("the ledger stayed locked")
