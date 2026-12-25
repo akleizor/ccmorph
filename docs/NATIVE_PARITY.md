@@ -118,12 +118,13 @@ Architectural north star: `ccmorph` is a **thin, low-friction layer over native 
 ## Ranked Backlog for Subsequent Cycles
 
 1. **Trim `over-engineered` layers (Track 2 & 3 — net-negative LOC)**:
-   - Simplify legacy `ctxwindow` / `cli/context.go` ACW fallback branches where native `modelSettings.<m>.autoCompactWindow` and `--autocompact` suffice.
-   - Reduce `addons/remote-control/` Python wrapper surface where native `--remote-control` + Go `edge-proxy` cover it.
+   - Completed `#1800` (`.go-arch-lint.yml` strict component isolation) and `#1808` (`stepLaunch` SSOT `needsClaudeArity`, deleting `nativeModelFlags`).
+   - Next: simplify legacy `ctxwindow` / `cli/context.go` ACW fallback branches where native `modelSettings.<m>.autoCompactWindow` and `--autocompact` suffice, and trim `addons/remote-control/` Python wrapper surface where native `--remote-control` + Go `edge-proxy` cover it.
 2. **Router completion rate continuous monitoring (Track 1)**:
-   - Completed in #1802: pre-launch `ccmorph:` failover (`PhaseNotStarted` + `ScopeProvider`), signed-out `CauseAuth` classification, `model: "inherit"` routing, and `pin_source` observability. Next: inspect live `outcomes.jsonl` `pin_source` distribution and post-fix ledger completion rate once released.
-3. **Completed Native Parity Gaps**:
+   - Completed: `#1802` (pre-launch failover, signed-out `CauseAuth`, `model: "inherit"`, `pin_source`), `#1807` (split-pool base-profile provider backoff & probe lease), `#1809` (`shim`/`translator` `X-Should-Retry: false` handling & forwarding), `#1810` (pre-start upstream 5xx/overload failover), `#1811` (`PostToolUse`/`SubagentStop` full error-field classification), and `#1812` (`router report` cause and `pin_source` observability).
+   - Next: verify post-release live completion rate (`>= 90%`) and `pin_source` distribution via `ccmorph router report`.
+3. **Completed Native Parity Gaps (zero `gap` rows remaining)**:
    - `#1803`: `--restricted`, `--bare`, `--safe-mode`, `--autocompact` native passthrough and isolation.
    - `#1804`: Advisor opt-in wire pass-through (`CCMORPH_KEEP_ADVISOR` + `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0/false`).
    - `#1805`: `--bg` / `--background` helper-lifecycle guard and ephemeral `agentproxy` skip.
-   - `--fallback-model` tier/alias/`model_map` and served-listing validation on routed profiles.
+   - `#1806`: `--fallback-model` tier/alias/`model_map` and served-listing validation on routed profiles.

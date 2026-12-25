@@ -304,7 +304,7 @@ func statusWith(stdout, stderr io.Writer, refresh bool) int {
 		if isPoolRow && !printedParent[p.Conf] {
 			printedParent[p.Conf] = true
 			base := c.Profiles[p.Conf]
-			parentMark := profileMark(base.Reserved, !base.Disabled, p.AuthError, 0, now)
+			parentMark := profileMark(base.Reserved, !base.Disabled, p.AuthError, unavailableUntil(p.Conf), now)
 			fmt.Fprintf(stdout, "  %-14s %-12s (%d pools)%s\n", p.Conf, p.Class, poolCount[p.Conf], parentMark)
 		}
 		mark := profileMark(p.Reserved, p.Enabled, p.AuthError, p.UnavailableUntil, now)
