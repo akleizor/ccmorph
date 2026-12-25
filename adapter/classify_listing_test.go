@@ -205,3 +205,42 @@ func TestClassifyAutoAgyUsesDeclaredEndpointWithoutInference(t *testing.T) {
 		t.Fatalf("fake agy ran %d turn(s) during classify, want 0: %s", strings.Count(string(raw), "\n"), missingEndpointsHint)
 	}
 }
+
+func TestClassifyDeduplicatesDuplicateListingModels(t *testing.T) {
+	var mu sync.Mutex
+	probes := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+			_, _ = io.WriteString(w, `{"data":[{"id":"m-dup"},{"id":"m-dup"},{"id":"m-one"}]}`)
+			return
+		}
+		var body struct {
+			Model string `json:"model"`
+		}
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		probes[body.Model]++
+		mu.Unlock()
+		if r.URL.Path == "/v1/messages" {
+			_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	rows, err := classify(srv.URL, "k", filepath.Join(t.TempDir(), "cache.json"), "", false)
+	if err != nil {
+		t.Fatalf("classify: %v", err)
+	}
+	if len(rows) != 2 || rows[0].Model != "m-dup" || rows[1].Model != "m-one" {
+		t.Fatalf("rows = %+v, want exactly [m-dup, m-one]", rows)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if probes["m-dup"] == 0 || probes["m-dup"] != probes["m-one"] {
+		t.Fatalf("probe counts = %v, want m-dup probed once like m-one", probes)
+	}
+}

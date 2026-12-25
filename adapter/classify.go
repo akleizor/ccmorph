@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -386,6 +387,12 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 			fellBackToCache = true
 			logf("inventory failed (%v); falling back to %d cached model(s) for %s", redactURLErr(err), len(known), shownBase)
 			models = knownNames()
+		} else {
+			// A gateway listing may name the same model id more than once;
+			// deduplicate before probing so each id is probed and returned once.
+			models = slices.Clone(models)
+			sort.Strings(models)
+			models = slices.Compact(models)
 		}
 	}
 
