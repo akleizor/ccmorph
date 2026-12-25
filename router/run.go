@@ -23,7 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -129,35 +129,16 @@ func Decide(c Config, r Request) (Decision, error) {
 		if r.Family != "" { // a family cannot narrow a pair already named; never drop it silently
 			return d, fmt.Errorf("family %q cannot narrow a named profile and model; name the family or the model, not both", r.Family)
 		}
-		if !knownRouterProfile(r.Profile) {
-			return d, fmt.Errorf("no ccmorph profile %q", r.Profile)
-		}
-		if r.Refresh { // the pair runs as named; the caller still asked for a live reading now
+		if r.Refresh && knownRouterProfile(r.Profile) { // the pair runs as named; the caller still asked for a live reading now
 			readQuota(profileNames(), true, false)
+		}
+		conf, pool, err := checkExplicitPin(c, r.Profile, r.Model)
+		if err != nil {
+			return d, err
 		}
 		effort := r.Effort
 		if effort == "" {
 			effort = defaultEffort(d.Task)
-		}
-		conf, slug, isPool := splitPoolName(r.Profile)
-		pool := ""
-		if isPool {
-			pool = r.Profile
-			// Validate that the named model belongs to this pool when the pool's
-			// model list is known in pools.json.
-			trimmed := modelid.TrimWindowMarker(r.Model)
-			for _, rec := range knownPoolsFor(c, conf) {
-				if rec.Slug == slug && len(rec.Models) > 0 && !slices.Contains(rec.Models, trimmed) {
-					return d, fmt.Errorf("model %q does not belong to pool %q", r.Model, r.Profile)
-				}
-			}
-		} else {
-			if live := enumeratedProviderModels(conf); len(live) > 0 && !slices.Contains(live, modelid.TrimWindowMarker(r.Model)) {
-				return d, fmt.Errorf("model %q is not served by %q", r.Model, r.Profile)
-			}
-			if resolved := resolvePoolForModel(conf, r.Model); resolved != "" {
-				pool = resolved
-			}
 		}
 		d.Pick = &Option{Profile: conf, Pool: pool, Model: r.Model, Effort: effort}
 		d.Shortlist = []Option{*d.Pick}
@@ -334,6 +315,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	source := ""
 	explicitTier := r.Tier != ""
 	pinnedPair := r.Profile != "" && r.Model != ""
+	dispatchID := newID("dispatch")
 	maxAttempts := 3
 	if pinnedPair {
 		maxAttempts = 2
@@ -361,6 +343,16 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			break
 		}
 		if err != nil {
+			if attempt == 0 {
+				outcomeAppend(Row{
+					"ts":          nowSec(),
+					"event":       "preflight_rejected",
+					"dispatch_id": dispatchID,
+					"profile":     r.Profile,
+					"model":       r.Model,
+					"reason":      err.Error(),
+				})
+			}
 			attempts = append(attempts, err.Error())
 			o.Status = 1
 			break
@@ -376,6 +368,16 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			if r.Family != "" {
 				miss = "no next available profile serves family " + r.Family + " at the same or another tier"
 			}
+			if attempt == 0 {
+				outcomeAppend(Row{
+					"ts":          nowSec(),
+					"event":       "preflight_rejected",
+					"dispatch_id": dispatchID,
+					"profile":     r.Profile,
+					"model":       r.Model,
+					"reason":      miss,
+				})
+			}
 			attempts = append(attempts, miss)
 			if o.Status == 0 {
 				o.Status = 1
@@ -383,40 +385,52 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			break
 		}
 		job := newID("delegate")
-		var caller Row
+		startedAt := nowSec()
+		claimProbeLease(d.Pick.RouterProfile(), startedAt)
+		claimProbeLease(d.Pick.RouterProfile()+"/"+d.Pick.Model, startedAt)
+		extra := Row{"dispatch_id": dispatchID, "attempt": attempt + 1}
 		if r.ID != "" {
-			caller = Row{"caller_id": r.ID} // the caller's name for the run, so `router accept` can settle it later
+			extra["caller_id"] = r.ID // the caller's name for the run, so `router accept` can settle it later
 		}
-		reserve(job, d, prompt, caller)
-		w, hard := policy.run(ctx, c, r, d.Pick, cwd, job, deadline)
+		reserve(job, d, prompt, extra)
+		w, cf := policy.run(ctx, c, r, d.Pick, cwd, job, deadline)
 
 		if ctx.Err() == context.DeadlineExceeded {
-			w.status, hard = 124, "timeout"
+			w.status = 124
+			cf = ClassifiedFailure{Cause: CauseTimeout, Scope: ScopeModel, Phase: cf.Phase, LegacyKind: "timeout"}
 		} else if ctx.Err() != nil {
 			ledgerUpdate(job, Row{"outcome": "error", "failure": "aborted", "finished": nowSec()})
 			return Outcome{Aborted: true, Out: w.out, Status: 130}
 		}
 		o.Out, o.Status = w.out, w.status
-		if hard != "" {
+		if cf.Cause != CauseNone {
 			failText := w.answer + "\n" + w.errText + "\n" + w.apiError
-			if hint := complete(c, job, failText, hard); hint != "" {
+			if hint := completeClassified(c, job, failText, cf, turnUsage{}, startedAt); hint != "" {
 				o.Hints = append(o.Hints, hint)
 			}
-			ledgerUpdate(job, Row{"outcome": "error", "failure": hard, "exit_code": w.status})
-			attempts = append(attempts, fmt.Sprintf("%s/%s: %s (exit %d)", d.Pick.Profile, d.Pick.Model, hard, w.status))
+			upd := Row{"outcome": "error", "failure": cf.LegacyKind, "failure_cause": string(cf.Cause), "exit_code": w.status}
+			if cf.Scope != ScopeNone {
+				upd["failure_scope"] = string(cf.Scope)
+			}
+			if cf.Phase != "" {
+				upd["exec_phase"] = string(cf.Phase)
+			}
+			ledgerUpdate(job, upd)
+			attempts = append(attempts, fmt.Sprintf("%s/%s: %s (exit %d)", d.Pick.Profile, d.Pick.Model, cf.LegacyKind, w.status))
 			if last := strings.TrimSpace(w.answer + "\n" + w.errText); last != "" {
 				attempts = append(attempts, "worker said:\n"+last)
 			}
 			if o.Status == 0 {
 				o.Status = 1
 			}
-			preInferenceReject := !pinnedPair && hard == "error" && w.usage.total() == 0 && routeRejectedStatus.MatchString(failText)
-			if (!accountRefusal(hard) && !preInferenceReject) || w.toolRan {
-				break // the model answered, ran out of time, or acted: a second run would pay twice or repeat it
+			canFailover := cf.Failover && cf.Phase != PhaseStarted && !w.toolRan &&
+				(!pinnedPair || accountRefusal(cf.LegacyKind))
+			if !canFailover {
+				break // the model answered, ran out of time, acted, or the request itself was invalid
 			}
 			continue
 		}
-		completeWithUsage(c, job, w.answer, "", w.usage)
+		completeClassified(c, job, w.answer, ClassifiedFailure{}, w.usage, startedAt)
 		ledgerUpdate(job, Row{"exit_code": w.status})
 		return o
 	}
@@ -590,6 +604,8 @@ type workerRun struct {
 	out, answer, errText          string
 	status                        int
 	toolRan                       bool
+	streamParsed                  bool
+	realTurns                     int
 	session, stopReason, apiError string
 	isError                       bool
 }
@@ -701,6 +717,7 @@ func (p *launchPolicy) runWorker(ctx context.Context, pick *Option, prompt, cwd,
 	}
 	if sr.ok {
 		w.out, w.answer, w.toolRan, w.usage = sr.answer, sr.answer, sr.toolRan, sr.usage
+		w.streamParsed, w.realTurns = true, sr.realTurns
 		w.session, w.stopReason, w.isError, w.apiError = sr.session, sr.stopReason, sr.isError, sr.apiError
 	}
 	if p.jsonResult {
@@ -718,6 +735,7 @@ type streamEvent struct {
 	Type       string          `json:"type"`
 	Result     string          `json:"result"`
 	Message    struct {
+		Model      string `json:"model"`
 		StopReason string `json:"stop_reason"`
 		Content    []struct {
 			Type string `json:"type"`
@@ -769,6 +787,7 @@ type streamReader struct {
 	toolRan                       bool
 	ok                            bool
 	turns                         int
+	realTurns                     int
 }
 
 func (sr *streamReader) feed(line string, progress io.Writer, start time.Time) {
@@ -799,6 +818,11 @@ func (sr *streamReader) feed(line string, progress io.Writer, start time.Time) {
 			case "thinking":
 				thinking = true
 			}
+		}
+		// Synthetic turns emitted by Claude Code on pre-inference API errors
+		// carry util.SyntheticModel and must not count as real model inference.
+		if ev.Message.Model != util.SyntheticModel && (sr.apiError == "" || len(tools) > 0) {
+			sr.realTurns++
 		}
 		if progress == nil {
 			return
@@ -845,9 +869,6 @@ var (
 	// A provider balance is shared: unlike an ordinary rate limit, "insufficient
 	// balance" means no model behind that account can serve anything.
 	balanceExhausted = regexp.MustCompile(`(?i)\binsufficient[\s_-]+(?:balance|funds?)\b|\b(?:no|zero|empty)\s+(?:account\s+)?balance\b|\bout\s+of\s+(?:balance|credits?|funds?)\b|\b(?:account\s+)?balance\b[^.\n]{0,24}\b(?:too\s+low|low|exhausted|depleted|empty|zero)\b|\b(?:credits?|funds?)\s+(?:are\s+|is\s+)?(?:exhausted|depleted|too\s+low|empty|zero)\b|\btop\s+up\s+(?:your\s+)?(?:account|balance|credits?)\b`)
-	// routeRejectedStatus matches protocol-level HTTP 400/404/422 rejections
-	// (unserved model, unsupported provider/effort) before any tokens ran.
-	routeRejectedStatus = regexp.MustCompile(`(?i)(?:api error:\s*(?:request rejected\s*\()?|\bhttp\s*)(?:400|404|422)\b`)
 )
 
 // hardFailure detects structured protocol/transport failures (HTTP 429/401/403,
@@ -922,6 +943,10 @@ func complete(c Config, id, text, hard string) string {
 }
 
 func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string {
+	return completeClassified(c, id, text, classifyOutcome(text, hard, PhaseUnknown), usage, 0)
+}
+
+func completeClassified(c Config, id, text string, cf ClassifiedFailure, usage turnUsage, startedAt float64) string {
 	var row Row
 	for _, r := range readRows(ledgerPath()) {
 		if r.matches(id) {
@@ -933,6 +958,10 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 		return ""
 	}
 	profile, model := fmt.Sprint(row["profile"]), fmt.Sprint(row["model"])
+	effort, _ := row["effort"].(string)
+	if startedAt == 0 {
+		startedAt, _ = row["ts"].(float64)
+	}
 	if row["outcome"] != nil {
 		// Sync calls settle in PostToolUse before SubagentStop reports the
 		// subagent's transcript: still attach measured token usage once.
@@ -950,23 +979,52 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 		ledgerUpdate(id, dst)
 	}
 	now := nowSec()
-	switch hard {
-	case "":
-		clearUnavailable(profile)
-		clearUnavailable(profile + "/" + model)
+	hard := cf.LegacyKind
+	if cf.Cause == CauseNone || hard == "" {
+		clearUnavailableAfter(profile, startedAt)
+		clearUnavailableAfter(profile+"/"+model, startedAt)
+		clearCapabilityAfter(profile, model, effort, startedAt)
 		if pool, _ := row["pool"].(string); pool != "" {
-			clearUnavailable(pool)
-			clearUnavailable(pool + "/" + model)
+			clearUnavailableAfter(pool, startedAt)
+			clearUnavailableAfter(pool+"/"+model, startedAt)
+			clearCapabilityAfter(pool, model, effort, startedAt)
 		}
 		settle(Row{"outcome": "completed", "quality": nil, "finished": now})
 		return ""
+	}
+	switch hard {
 	case "error", "empty", "timeout", "quota", "auth":
-	// Only these failures require a pause.
+		// Handled below by typed Cause and Scope.
 	default:
 		settle(Row{"outcome": hard, "finished": now})
 		return ""
 	}
 	pool := rowPoolFrom(loadPoolRegistry(), row)
+	routerProf := profile
+	if pool != "" {
+		routerProf = pool
+	}
+	// Caller/request-level 400s (e.g. context length exceeded) are not a fault
+	// of the selected model: settle without poisoning capability or availability.
+	if cf.Cause == CauseRequestInvalid {
+		settle(Row{"outcome": hard, "finished": now})
+		return fmt.Sprintf("router: %s/%s rejected the request (not a model outage).", routerProf, model)
+	}
+	// Effort incompatibility is stored in the capability store scoped strictly
+	// to (profile, model, effort), leaving other efforts on the same model usable.
+	if cf.Cause == CauseEffortUnsupported {
+		markCapabilityUnsupported(routerProf, model, effort, "effort "+effort+" unsupported", now)
+		settle(Row{"outcome": hard, "finished": now})
+		return fmt.Sprintf("router: %s/%s does not support effort %s; trying another route.", routerProf, model, effort)
+	}
+	// Unserved / missing-provider model mismatch is stored in the capability
+	// store scoped to (profile, model) until config changes or retention expires.
+	if cf.Cause == CauseModelUnsupported {
+		markCapabilityUnsupported(routerProf, model, "", "model unsupported", now)
+		settle(Row{"outcome": hard, "finished": now})
+		return fmt.Sprintf("router: %s/%s is not served by upstream; trying another route.", routerProf, model)
+	}
+
 	var matched *Profile
 	if accountRefusal(hard) {
 		ps, _ := Profiles(c, false, true, []string{profile})
@@ -986,8 +1044,6 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 			matched = &ps[0]
 		}
 	}
-	// Only a subscription's refusal is the account's: a gateway's 403 or 429 names
-	// the one upstream behind that model, and its other models still answer.
 	// A row sent through the edge or the agent proxy records the pick before anything
 	// served it: a quota or auth refusal may be the session's own account's, so no
 	// pause lands on the picked profile. A timeout or empty answer is still the
@@ -997,25 +1053,29 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 		return fmt.Sprintf("router: %s/%s failed after %s; retry the same brief at the same tier, or another tier if none can serve it.", profile, model, hard)
 	}
 	if matched == nil || matched.Class != "subscription" {
-		if pool != "" {
-			profile = pool
-		}
-		if hard == "quota" && (balanceExhausted.MatchString(text) || hasActiveSiblingQuotaBackoff(profile, model, now)) {
-			// Either an explicit shared-balance refusal or a second distinct
-			// model hitting 429 while a sibling is already in quota backoff:
-			// pause the whole provider so retries move to another profile.
+		if cf.Cause == CauseBalance {
 			// The reason is intentionally not a quota-lockout reason: gateway
 			// balance headroom is never proven by a subscription quota sweep.
-			markBackoff(profile, now, balanceBackoffReason)
+			markBackoffWithMin(routerProf, now, balanceBackoffReason, cf.RetryAfter)
 			settle(Row{"outcome": hard, "finished": now})
-			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", profile, hard)
+			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", routerProf, hard)
 		}
-		markBackoff(profile+"/"+model, now, hard)
+		if cf.Cause == CauseAuth && cf.Scope == ScopeProvider {
+			markBackoffWithMin(routerProf, now, "auth", cf.RetryAfter)
+			settle(Row{"outcome": hard, "finished": now})
+			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", routerProf, hard)
+		}
+		if cf.Cause == CauseQuota && hasActiveSiblingQuotaBackoff(routerProf, model, now) {
+			markBackoffWithMin(routerProf, now, balanceBackoffReason, cf.RetryAfter)
+			settle(Row{"outcome": hard, "finished": now})
+			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", routerProf, hard)
+		}
+		markBackoffWithMin(routerProf+"/"+model, now, hard, cf.RetryAfter)
 		settle(Row{"outcome": hard, "finished": now})
-		return fmt.Sprintf("router: %s/%s backed off after %s; retry the same brief at the same tier, or another tier if none can serve it.", profile, model, hard)
+		return fmt.Sprintf("router: %s/%s backed off after %s; retry the same brief at the same tier, or another tier if none can serve it.", routerProf, model, hard)
 	}
-	if hard == "auth" {
-		markBackoff(matched.Name, now, "auth")
+	if cf.Cause == CauseAuth {
+		markBackoffWithMin(matched.Name, now, "auth", cf.RetryAfter)
 		settle(Row{"outcome": hard, "finished": now})
 		return fmt.Sprintf("router: %s backed off after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
 	}
@@ -1025,11 +1085,14 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 	// live 429 may have been a transient burst, so it backs off instead of
 	// locking the account until a multi-day weekly reset (#1786).
 	if until, spent := spentQuotaReset(*matched, model, now); spent {
+		if cf.RetryAfter > 0 {
+			until = max(until, now+cf.RetryAfter)
+		}
 		markUnavailableReason(matched.Name, until, quotaLockoutReason)
 		settle(Row{"outcome": hard, "finished": now})
 		return fmt.Sprintf("router: %s unavailable until reset after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
 	}
-	markBackoff(matched.Name, now, quotaBackoffReason)
+	markBackoffWithMin(matched.Name, now, quotaBackoffReason, cf.RetryAfter)
 	settle(Row{"outcome": hard, "finished": now})
 	return fmt.Sprintf("router: %s backed off after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
 }

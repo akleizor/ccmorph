@@ -89,6 +89,7 @@ type Profile struct {
 	Windows          []Window
 	Reserved         bool
 	Enabled          bool
+	AuthError        string
 	UnavailableUntil float64
 	QuotaReadAt      float64
 }
@@ -372,18 +373,8 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 	var out []Option
 	var dropped []string
 	for _, p := range profiles {
-		switch {
-		case p.Reserved:
-			dropped = append(dropped, p.Name+": reserved")
-			continue
-		case !p.Enabled:
-			dropped = append(dropped, p.Name+": disabled")
-			continue
-		case p.UnavailableUntil > now:
-			dropped = append(dropped, p.Name+": unavailable")
-			continue
-		case budgetSpent(p, now):
-			dropped = append(dropped, p.Name+": monthly budget cap reached")
+		if reason := checkProfileEligibility(p, now); reason != "" {
+			dropped = append(dropped, p.Name+": "+reason)
 			continue
 		}
 		if pin.Profile != "" && p.Name != pin.Profile && p.ConfName() != pin.Profile {
@@ -396,8 +387,8 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			if pin.Model != "" && m != pin.Model || pin.Only != nil && !slices.Contains(pin.Only, m) {
 				continue
 			}
-			if unavailableUntil(p.Name+"/"+m) > now {
-				dropped = append(dropped, p.Name+"/"+m+": cooling down")
+			if reason := checkRouteEligibility(p, m, wantEffort, now); reason != "" {
+				dropped = append(dropped, p.Name+"/"+m+": "+reason)
 				continue
 			}
 			l, ok := labels(p.Name, m)
@@ -411,8 +402,6 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				reason = "image generation model only"
 			case t.Domain == "vision" && pin.floor == nil && !visionCapable(l):
 				reason = "cannot read images"
-			case poolSpent(p, m, now):
-				reason = "its quota pool is used up"
 			}
 			if reason != "" {
 				dropped = append(dropped, p.Name+"/"+m+": "+reason)
