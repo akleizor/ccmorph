@@ -980,3 +980,119 @@ func TestHookErrorFieldsDriveFailureClassification(t *testing.T) {
 		t.Fatalf("SubagentStop ev.Error 401 did not back off provider gw2; out=%q", out.String())
 	}
 }
+
+func TestPostToolUseFailureSettlesHealthLeasesAndInterrupts(t *testing.T) {
+	// Verify share/claude-plugin-router/hooks/hooks.json registers PostToolUseFailure
+	// for Agent|Task so failed native subagent tool calls never stay unsettled.
+	rawHooks, err := os.ReadFile(filepath.Join("..", "share", "claude-plugin-router", "hooks", "hooks.json"))
+	if err != nil {
+		t.Fatalf("read router hooks.json: %v", err)
+	}
+	var hooksDoc struct {
+		Hooks map[string][]struct {
+			Matcher string `json:"matcher"`
+			Hooks   []struct {
+				Command string `json:"command"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(rawHooks, &hooksDoc); err != nil {
+		t.Fatalf("parse router hooks.json: %v", err)
+	}
+	failEntries := hooksDoc.Hooks["PostToolUseFailure"]
+	if len(failEntries) == 0 || failEntries[0].Matcher != "Agent|Task" ||
+		len(failEntries[0].Hooks) == 0 || !strings.Contains(failEntries[0].Hooks[0].Command, "router hook post-failure") {
+		t.Fatalf("unexpected PostToolUseFailure registration: %+v", failEntries)
+	}
+
+	root := hookEnv(t, true)
+	for _, p := range []string{"gw", "gw2"} {
+		if err := os.WriteFile(filepath.Join(root, p+".conf"),
+			[]byte("type=apikey\nbase_url=https://"+p+".example\nmodel=m1\napi_key=k\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeJSON(ConfigPath(), Config{
+		Enabled:  true,
+		Profiles: map[string]ProfileConfig{"gw": {Class: "free"}, "gw2": {Class: "free"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := nowSec()
+
+	// 1. Balance exhaustion via CLI dispatch (`hook post-failure`): backs off provider gw,
+	//    settles the ledger row, and emits hookEventName=PostToolUseFailure.
+	ledgerAppend(Row{
+		"id": "native-fail-bal", "tool_use_id": "tu-fail-bal", "ts": now,
+		"profile": "gw", "model": "m1", "effort": "high", "domain": "code", "tier": "mid",
+	})
+	var out, errBuf bytes.Buffer
+	rc := Main([]string{"hook", "post-failure"},
+		strings.NewReader(`{"hook_event_name":"PostToolUseFailure","tool_name":"Agent","tool_use_id":"tu-fail-bal","error":"API Error: 402 insufficient balance","is_interrupt":false}`),
+		&out, &errBuf)
+	if rc != 0 {
+		t.Fatalf("Main(hook post-failure) rc=%d stderr=%q", rc, errBuf.String())
+	}
+	if !isAvailabilityBlocked("gw", now) {
+		t.Fatalf("PostToolUseFailure 402 balance error did not back off provider gw; out=%q", out.String())
+	}
+	var hookResp struct {
+		HookSpecificOutput struct {
+			HookEventName     string `json:"hookEventName"`
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &hookResp); err != nil {
+		t.Fatalf("unmarshal hook output %q: %v", out.String(), err)
+	}
+	if hookResp.HookSpecificOutput.HookEventName != "PostToolUseFailure" || hookResp.HookSpecificOutput.AdditionalContext == "" {
+		t.Fatalf("unexpected hookSpecificOutput: %+v", hookResp.HookSpecificOutput)
+	}
+
+	// 2. Effort incompatibility records capability mismatch scoped to (gw2, m1, medium).
+	ledgerAppend(Row{
+		"id": "native-fail-effort", "tool_use_id": "tu-fail-effort", "ts": now,
+		"profile": "gw2", "model": "m1", "effort": "medium", "domain": "code", "tier": "mid",
+	})
+	out.Reset()
+	PostToolUseFailure(strings.NewReader(`{"tool_name":"Task","tool_use_id":"tu-fail-effort","error":"API Error: 400 invalid reasoning_effort: unsupported effort medium"}`), &out)
+	if reason := capabilityUnsupportedReason("gw2", "m1", "medium", now); reason == "" {
+		t.Fatalf("PostToolUseFailure effort error did not record capability mismatch; out=%q", out.String())
+	}
+
+	// 3. User interrupt (is_interrupt: true) settles as aborted and releases probe lease
+	//    without backing off gw2/m2 or emitting a misleading retry hint.
+	seedHalfOpenProbe(t, "gw2/m2", now)
+	if !claimProbeLeaseKeys([]string{"gw2/m2"}, now) {
+		t.Fatal("failed to claim probe lease on gw2/m2")
+	}
+	ledgerAppend(Row{
+		"id": "native-fail-int", "tool_use_id": "tu-fail-int", "ts": now,
+		"profile": "gw2", "model": "m2", "effort": "high", "domain": "code", "tier": "mid",
+	})
+	out.Reset()
+	PostToolUseFailure(strings.NewReader(`{"tool_name":"Agent","tool_use_id":"tu-fail-int","error":"Request interrupted by user","is_interrupt":true}`), &out)
+	if out.Len() != 0 {
+		t.Fatalf("user interrupt must not emit retry hint, got %q", out.String())
+	}
+	if isAvailabilityBlocked("gw2/m2", now) {
+		t.Fatal("user interrupt must release probe lease and not cool down gw2/m2")
+	}
+	var gotOutcome any
+	for _, r := range readRows(ledgerPath()) {
+		if r.matches("tu-fail-int") {
+			gotOutcome = r["outcome"]
+			break
+		}
+	}
+	if gotOutcome != "aborted" {
+		t.Fatalf("interrupt ledger outcome = %v, want aborted", gotOutcome)
+	}
+
+	// 4. Non-Agent/Task tool failure is ignored.
+	out.Reset()
+	PostToolUseFailure(strings.NewReader(`{"tool_name":"Bash","tool_use_id":"tu-bash","error":"exit status 1"}`), &out)
+	if out.Len() != 0 {
+		t.Fatalf("non-Agent PostToolUseFailure produced output: %q", out.String())
+	}
+}

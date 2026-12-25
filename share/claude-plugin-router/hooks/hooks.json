@@ -1,6 +1,7 @@
 {
   "hooks": {
     "PostToolUse": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": "ccmorph router hook post", "timeout": 10}]}],
+    "PostToolUseFailure": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": "ccmorph router hook post-failure", "timeout": 10}]}],
     "SubagentStop": [{"hooks": [{"type": "command", "command": "ccmorph router hook stop", "timeout": 10}]}]
   }
 }
