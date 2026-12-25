@@ -26,15 +26,16 @@ import (
 )
 
 type Config struct {
-	Host         string       `json:"host"`
-	Port         int          `json:"port"`
-	APIKey       string       `json:"api_key"`
-	Upstream     string       `json:"upstream"`
-	OpenAIBase   string       `json:"openai_base"`
-	ProxyURL     string       `json:"proxy_url,omitempty"`
-	UserAgent    string       `json:"user_agent,omitempty"`
-	RequestRetry int          `json:"request_retry,omitempty"`
-	Models       []ModelRoute `json:"models"`
+	Host           string       `json:"host"`
+	Port           int          `json:"port"`
+	APIKey         string       `json:"api_key"`
+	Upstream       string       `json:"upstream"`
+	OpenAIBase     string       `json:"openai_base"`
+	ProxyURL       string       `json:"proxy_url,omitempty"`
+	UserAgent      string       `json:"user_agent,omitempty"`
+	AffinityHeader string       `json:"affinity_header,omitempty"`
+	RequestRetry   int          `json:"request_retry,omitempty"`
+	Models         []ModelRoute `json:"models"`
 }
 
 type ModelRoute struct {
@@ -374,6 +375,11 @@ func (c *snapshot) forward(r *http.Request, target, dialect string, payload []by
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
+		if c.AffinityHeader != "" {
+			if v := r.Header.Get(c.AffinityHeader); v != "" {
+				req.Header.Set(c.AffinityHeader, v)
+			}
+		}
 		if dialect == "anthropic" {
 			req.Header.Set("X-Api-Key", c.APIKey)
 			v := r.Header.Get("Anthropic-Version")
