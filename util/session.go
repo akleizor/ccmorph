@@ -1,6 +1,7 @@
 package util
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -21,6 +23,17 @@ import (
 var maskedKeys = []string{"CCMORPH_RANDOM_DEVICE_ID", "CCMORPH_AFFINITY_HEADER", "CCMORPH_USER_AGENT",
 	"CCMORPH_QUIRKS", "CCMORPH_STALL_TIMEOUT", "CCMORPH_UPSTREAM_PROXY", "CCMORPH_SHIM_HOOKS",
 	"CCMORPH_MASK", "CCMORPH_MASK_COMMANDS"}
+
+// childSessionEnvClear picks which marker to strip when CLAUDE_CODE_CHILD_SESSION=1
+// is set. A nil process table (ps timed out or failed) keeps the marker ("doubt
+// reads as alive") and only drops CLAUDE_CODE_SIMPLE; a readable table that proves
+// no Claude ancestor clears the stale CLAUDE_CODE_CHILD_SESSION marker instead.
+func childSessionEnvClear(tbl map[int]psRow, pid int) string {
+	if tbl == nil || underClaude(tbl, pid) {
+		return "CLAUDE_CODE_SIMPLE"
+	}
+	return "CLAUDE_CODE_CHILD_SESSION"
+}
 
 // privateSkip stays out of a private view: the session's own transcripts and state.
 var privateSkip = []string{"projects", "sessions", "session-env", "file-history", "history.jsonl",
@@ -93,14 +106,10 @@ func claudeSession(args []string, _ io.Reader, out, errw io.Writer) int {
 	// `claude --bare` sets CLAUDE_CODE_SIMPLE in its own children; a nested launch
 	// must not inherit that session's value.
 	if os.Getenv("CLAUDE_CODE_CHILD_SESSION") == "1" {
-		if underClaude(processTable(), os.Getpid()) {
-			clear = append(clear, "CLAUDE_CODE_SIMPLE")
-		} else {
-			// A stale marker: a terminal app started from a Claude Code shell hands
-			// it to every tab, and Claude Code then saves no transcript, so the
-			// session can never be resumed or hopped.
-			clear = append(clear, "CLAUDE_CODE_CHILD_SESSION")
-		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		tbl := processTableWithin(ctx)
+		cancel()
+		clear = append(clear, childSessionEnvClear(tbl, os.Getpid()))
 	}
 	for _, k := range clear {
 		os.Unsetenv(k)
