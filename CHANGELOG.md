@@ -7,6 +7,22 @@
 
 ## Unreleased
 
+## v0.6.59 — 2026-12-26
+
+### Added
+
+- `cli`, `docs`: add `docs/NATIVE_PARITY.md` parity matrix and native Claude Code `2.1.349` passthrough guards for `--restricted`, `--bare`/`--safe-mode`, `--autocompact`, `--bg`/`--background` lifecycle checks, `--fallback-model` served validation, Advisor opt-in (`CCMORPH_KEEP_ADVISOR`), `~/.claude/rules/` inheritance, and `POST /v1/messages/count_tokens` passthrough on Anthropic-dialect translator routes (#1799, #1803–#1806, #1828, #1898).
+- `plugin`: register `PostToolUseFailure` settlement hook and invoke the sibling `libexec/ccmorph-core` binary across all router plugin hooks (#1835, #1900).
+
+### Changed
+
+- `arch`, `core`: enforce strict unidirectional component isolation (`shim` -> `quota` -> `agentproxy` -> `router`; `quirks` -> `shim`; `translator` -> `leaf`/`domain`/`shim`) in `.go-arch-lint.yml`, move `ctxwindow` and profile-lock queries in-process, and remove dead wrappers and duplicated helpers across `cli`, `ctxwindow`, `settingscompose`, `agentproxy`, `agyadapter`, and `router` (#1800, #1808, #1816, #1820–#1823, #1834, #1836–#1837, #1843–#1853, #1856, #1867, #1875–#1890, #1892–#1893, #1904).
+
+### Fixed
+
+- `router`, `agentproxy`, `quota`: harden failover and cooldown reliability across pre-launch errors, upstream 5xx/overload/402/429 balance exhaustion (`X-Should-Retry: false`), split-pool parent backoff and atomic half-open probe leases, fresh quota error filtering, `ErrUsageStoreBusy` retry on budgeted dispatch, `PreToolUse` classification reuse and hook-latency memos, and stale pick temp-file sweeping (#1802, #1807, #1809–#1815, #1819, #1822, #1825, #1829, #1831–#1832, #1838–#1842, #1850, #1864–#1868, #1877, #1894–#1895, #1901).
+- `shim`, `translator`, `adapter`, `agyadapter`, `cli`, `rc`: fix cached prompt-token budget accounting, forward `CCMORPH_AFFINITY_HEADER` through the built-in translator, add bounded `Retry-After` backoff and non-blocking `Catalogue` `/v1/models` refresh, deduplicate repeated listing IDs in `classifyLocked`, escalate `prelaunch` hook timeouts past ignored `SIGALRM`, replace O(N^2) tool-tag scanning with an incremental scanner in `agyadapter`, and unify unique atomic temp writes and non-dict `keep_host` handling in `ccmorph-rc` (#1857–#1863, #1870–#1874, #1882, #1884–#1885, #1887, #1889, #1896–#1897, #1902–#1903, #1906).
+
 ## v0.6.58 — 2026-12-25
 
 ### Changed
