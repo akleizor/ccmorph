@@ -173,7 +173,8 @@ func SizeListing(ctx context.Context, profile, body, base, key string, op Opener
 	rows := ListingRows(data)
 	fields := snap.Fields
 	expected := snap.ID
-	known := DiscoveredValues(fields)
+	discDoc := discoveredDoc(fields)
+	known := valuesOf(discDoc)
 	for m := range ManualValues(fields) {
 		known[m] = 0
 	}
@@ -182,7 +183,7 @@ func SizeListing(ctx context.Context, profile, body, base, key string, op Opener
 		excluded[m] = true
 	}
 	today := time.Now().UTC().Format("2006-01-02")
-	misses := DiscoveredMisses(fields)
+	misses := missesOf(discDoc)
 	var todo []obj
 	for _, row := range rows {
 		id, _ := asStr(getv(row, "id"))

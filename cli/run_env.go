@@ -404,10 +404,11 @@ func (l *launcher) modelKnown(name, want string) int {
 		return 2
 	}
 	if f["type"] == "provider" && util.BridgeDriverForIn(l.dir, f["provider"]).UsesDiscoveredCatalog {
-		if ctxwindow.RouteKnown(f, want) {
+		d := ctxwindow.ParseDiscovered(f)
+		if d.RouteKnown(f, want) {
 			return int(util.ServedYes)
 		}
-		return int(util.ProviderModelServed(want, ctxwindow.DiscoveredValues(f), ctxwindow.DiscoveredMisses(f)))
+		return int(util.ProviderModelServed(want, d.Values, d.Misses))
 	}
 	return int(util.ModelServed(want, f["type"], f["base_url"], f["model_map"], f["api_key"]))
 }

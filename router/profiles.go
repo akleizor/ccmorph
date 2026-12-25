@@ -101,10 +101,11 @@ func readServed(name string) (served, error) {
 		s.class = "budget"
 	}
 	set := map[string]bool{}
-	for m := range ctxwindow.DiscoveredValues(f) {
+	d := ctxwindow.ParseDiscovered(f)
+	for m := range d.Values {
 		set[m] = true
 	}
-	for m := range ctxwindow.DiscoveredMisses(f) {
+	for m := range d.Misses {
 		set[m] = true
 	}
 	for _, k := range modelid.TierWords {
