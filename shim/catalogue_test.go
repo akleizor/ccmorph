@@ -207,6 +207,60 @@ func TestCatalogueRecoversAfterATrickle(t *testing.T) {
 	}
 }
 
+func TestCatalogueConcurrentCallerDoesNotBlockBehindRefresh(t *testing.T) {
+	shortDeadline(t)
+	inRefresh := make(chan struct{})
+	release := make(chan struct{})
+	var reads int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reads++
+		n := reads
+		mu.Unlock()
+		if n == 1 {
+			w.Write([]byte(`{"data":[{"id":"claude-opus-5-5"}]}`))
+			return
+		}
+		close(inRefresh)
+		select {
+		case <-release:
+			w.Write([]byte(`{"data":[{"id":"claude-opus-5-6"}]}`))
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	c := catalogueAt(srv.URL)
+	if ids := c.served("k", "claude-opus-5"); !ids["claude-opus-5-5"] {
+		t.Fatalf("seed ids = %v", ids)
+	}
+	c.expire(catalogueTTL + time.Second)
+
+	refreshDone := make(chan map[string]bool, 1)
+	go func() {
+		refreshDone <- c.served("k", "claude-opus-5")
+	}()
+	<-inRefresh
+
+	// While the refresh is blocked on the network, a concurrent caller must
+	// immediately receive the previous snapshot rather than blocking on c.mu.
+	got := c.served("k", "claude-opus-5")
+	if !got["claude-opus-5-5"] {
+		t.Fatalf("concurrent caller during refresh got %v, want previous snapshot", got)
+	}
+	close(release)
+	updated := <-refreshDone
+	if !updated["claude-opus-5-6"] {
+		t.Fatalf("refresher got %v, want updated catalogue", updated)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reads != 2 {
+		t.Fatalf("total /v1/models reads = %d, want 2 (single-flight)", reads)
+	}
+}
+
 func TestCatalogueBodySizeLimit(t *testing.T) {
 	payload := `{"data":[{"id":"served"}]}`
 	for _, tc := range []struct {
