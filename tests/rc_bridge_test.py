@@ -79,6 +79,30 @@ def test_a_folder_is_trusted_before_the_host_starts(tmp_path):
     assert (account / ".claude.json").read_text() == "{ not json"
 
 
+def test_concurrent_seed_trust_uses_unique_temps_without_tearing(tmp_path):
+    """Parallel folder-host starts on one account must not race on a fixed .claude.json.tmp."""
+    import stat
+    from concurrent.futures import ThreadPoolExecutor
+
+    rc = _launcher()
+    account = tmp_path / "account"
+    account.mkdir()
+    folders = [tmp_path / f"repo-{i}" for i in range(12)]
+    for f in folders:
+        f.mkdir()
+
+    with ThreadPoolExecutor(max_workers=len(folders)) as pool:
+        futs = [pool.submit(rc.seed_trust, str(account), str(f)) for f in folders]
+        for fut in futs:
+            fut.result()
+
+    cfg = account / ".claude.json"
+    data = json.loads(cfg.read_text())
+    assert isinstance(data, dict) and data.get("projects")
+    assert stat.S_IMODE(cfg.stat().st_mode) == 0o600
+    assert not list(account.glob("*.tmp"))
+
+
 def test_inherited_credentials_never_reach_the_session(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("CCMORPH_STATE_DIR", raising=False)
@@ -698,6 +722,12 @@ def test_a_folder_keeps_one_host_across_restarts(tmp_path):
     os.utime(pointer, (0, 0))                                    # stale (> 4h)
     rc.keep_host(str(account), str(folder))
     assert time.time() - pointer.stat().st_mtime < 60
+    kept = folder / ".claude" / "rc-host.json"
+    for bad in ("[]", "null"):
+        kept.write_text(bad)
+        os.utime(pointer, (0, 0))
+        rc.keep_host(str(account), str(folder))                  # non-dict: left alone, no crash
+        assert json.loads(pointer.read_text())["environmentId"] == "env_01K"
 
 
 def test_sessions_send_the_whole_conversation_never_a_server_thread():
