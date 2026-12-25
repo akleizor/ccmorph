@@ -72,8 +72,8 @@ def _pair_rows(text):
     return pairs
 
 
-def user_process_count():
-    """How many processes this account holds right now, selected by REAL uid.
+def user_process_pids():
+    """PIDs this account holds right now, selected by REAL uid.
     The kernel charges the fork — RLIMIT_NPROC and kern.maxprocperuid's refusal
     alike — against the real uid, while `ps -u` selects by EFFECTIVE uid: a
     process whose ids differ would hide from the very limit it spends. `ps -U`
@@ -86,7 +86,12 @@ def user_process_count():
                           capture_output=True, text=True, timeout=HANG_TIMEOUT)
     if not proc.stdout.strip():
         raise RuntimeError(f"ps printed no process table: {proc.stderr.strip()}")
-    return len(_pid_rows(proc.stdout))
+    return set(_pid_rows(proc.stdout))
+
+
+def user_process_count():
+    """How many processes this account holds right now, selected by REAL uid."""
+    return len(user_process_pids())
 
 
 def process_parent_pairs():
@@ -346,24 +351,34 @@ def test_the_pid_parser_takes_only_rows(text, expected):
 def test_the_account_count_asks_only_for_the_account():
     """The reader that scopes with `-U` must not add a scope flag: ps ORs
     different selections, and `ps -A -U <uid>` — the shape this file's table
-    reader uses for everything — printed the whole table for the account
-    (measured 200 rows for 50 processes), reading every other account's
-    processes as this one's storm. The pin: count the account's rows by their
-    REAL uid column in one full-table read, and the account reader must answer
-    that number. The two reads sit back to back and the live table turns over
-    between them, so the agreement is to a fifth of the count — the misread
-    this pins was 4x the answer, not a turnover."""
-    rows = _pair_rows(_ps("pid=,ruid="))
-    total = len(rows)
-    mine = sum(1 for _, ruid in rows if ruid == os.getuid())
-    if mine >= total:
+    reader uses for everything — printed the whole table for the account,
+    reading every other account's processes as this one's storm. The pin:
+    check PID membership rather than a live scalar count so concurrent xdist
+    workers spawning or reaping this account's processes cannot perturb the
+    assertion — other-account PIDs alive across the read must never appear in
+    `user_process_pids()`, while this process itself must."""
+    uid = os.getuid()
+
+    def other_pids():
+        return {pid for pid, ruid in _pair_rows(_ps("pid=,ruid=")) if ruid != uid}
+
+    others_before = other_pids()
+    if not others_before:
         pytest.skip("every process here belongs to this account: the union "
-                    "misread and the true count answer the same number")
-    count = user_process_count()
-    assert abs(count - mine) * 5 <= max(mine, 1), (
-        f"user_process_count said {count}; the table's own real-uid column "
-        f"says {mine} of {total} — the reader is counting rows it did not ask "
-        f"for")
+                    "misread and the true set answer the same pids")
+    seen = user_process_pids()
+    persistent_others = others_before & other_pids()
+    if not persistent_others:
+        pytest.skip("every persistent process here belongs to this account: "
+                    "the union misread and the true set answer the same pids")
+    assert os.getpid() in seen, (
+        f"user_process_pids omitted this process ({os.getpid()}): "
+        f"count={len(seen)}")
+    leaked = seen & persistent_others
+    assert not leaked, (
+        f"user_process_pids included {len(leaked)} of {len(persistent_others)} "
+        f"other-account pids (sample {sorted(leaked)[:5]}): the reader is "
+        f"counting rows it did not ask for")
 
 
 def test_the_account_count_selects_by_real_uid(monkeypatch):
@@ -438,33 +453,8 @@ stop()
 """
 
 
-QUIET_READS = 4
-
-
-def _count_reads(pick, reads=QUIET_READS):
-    """The account count across consecutive reads, `pick`ed to an extreme.
-
-    One read is a snapshot of a table the rest of the machine keeps churning.
-    A full-suite gate run — five concurrent suites and every xdist worker
-    spawning shells — showed the witness red once beside healthy churn: a
-    lone baseline caught another job's transient spike (or a lone during-read
-    a dip), and the burst's margin over the threshold is one process. The
-    extreme of a few reads is the closest the live table has to a steady
-    number, and on a quiet host it equals the single read. The reads need no
-    sleep between them: each is a full-table `ps`, tens of ms on a loaded
-    machine — the measuring itself is the gap, no spelled-out budget.
-    """
-    seen = [user_process_count()]
-    for _ in range(reads - 1):
-        seen.append(user_process_count())
-    return pick(seen)
-
-
 def test_a_burst_of_children_that_never_exit_is_seen_rising_and_clearing():
     base = descendants(process_parent_pairs(), os.getpid())
-    # The bar the burst must clear is the LOWEST quiet read of the account: a
-    # spike from a concurrent job must not raise it against us.
-    base_user = _count_reads(min)
     # The parent holds the READ end of `watch`; only this worker holds a write
     # end, so its exit — normal, terminated, or an os._exit that skips every
     # cleanup in this file — is EOF, and the burst puts itself away.
@@ -487,9 +477,16 @@ def test_a_burst_of_children_that_never_exit_is_seen_rising_and_clearing():
             f"burst: descendants are not counted and the live probes could never "
             f"see a fork storm")
         during = len(descendants(process_parent_pairs(), os.getpid()))
-        # The HIGH read while the burst is provably alive: a dip from the
-        # surrounding churn must not hide our own 41 processes.
-        during_user = _count_reads(max)
+        # Verify the account reader sees every provably-alive burst PID directly
+        # rather than diffing scalar process counts across concurrent xdist
+        # workers whose unrelated subprocess churn shifts the baseline.
+        during_pids = user_process_pids()
+        during_user = len(during_pids)
+        missing = set(observed) - during_pids
+        assert not missing, diagnostic(
+            f"user_process_pids missed {len(missing)} of {len(observed)} "
+            f"provably-alive burst processes ({sorted(missing)[:5]}): the "
+            f"account counter could never see the storm either")
 
         # The ACCOUNT verdict, asked through the live probe's own rule while
         # the storm it reads is provably on the table: with the cap injected
@@ -544,18 +541,11 @@ def test_a_burst_of_children_that_never_exit_is_seen_rising_and_clearing():
         f"{[pid for pid in observed if not gone(pid)]}, the orphan shape GH-330 "
         f"is made of too")
 
-    # The account counter saw the storm, judged only now that both sides are
-    # quiet: the burst's HIGH read must beat the LOWEST quiet read either side
-    # of it (the table trends while a gate runs, so the after-burst reading
-    # belongs in the bar too) by the burst's own size. A counter that misses
-    # processes outside its own tree — the GH-919 blindness this probe exists
-    # to catch — moves 0 and fails here.
-    base_after = _count_reads(min)
-    assert during_user >= min(base_user, base_after) + BURST_CHILDREN, diagnostic(
-        f"the account counter moved {during_user - min(base_user, base_after)} "
-        f"processes for {len(observed)} provably-alive new ones: it could "
-        f"never see the storm either")
-    message = run_tree_pressure(during + 1, RUN_SHARE, "the burst's own cap")
+    lingering = set(observed) & user_process_pids()
+    assert not lingering, diagnostic(
+        f"user_process_pids still reported {len(lingering)} reaped burst "
+        f"processes ({sorted(lingering)[:5]}) after they exited")
+    message = run_tree_pressure(injected, RUN_SHARE, "the burst's own cap")
     assert message is None, message
 
 
