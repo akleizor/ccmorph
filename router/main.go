@@ -745,6 +745,7 @@ func report(args []string, stdout, stderr io.Writer) int {
 		attempts            int
 	}
 	byDispatch := map[string]*dispatchStat{}
+	causeCounts := map[string]int{}
 	totalAttempts, failedAttempts := 0, 0
 	for _, r := range rows {
 		if r["outcome"] == nil {
@@ -753,6 +754,16 @@ func report(args []string, stdout, stderr io.Writer) int {
 		totalAttempts++
 		if r["outcome"] != "completed" {
 			failedAttempts++
+			cause, _ := r["failure_cause"].(string)
+			if cause == "" {
+				cause, _ = r["failure"].(string)
+			}
+			if cause == "" {
+				cause, _ = r["outcome"].(string)
+			}
+			if cause != "" {
+				causeCounts[cause]++
+			}
 		}
 		key, _ := r["dispatch_id"].(string)
 		if key == "" {
@@ -785,6 +796,8 @@ func report(args []string, stdout, stderr io.Writer) int {
 		failures = append(failures, fmt.Sprintf("%d/%d finished routes failed (exceeds 20%%)", failed, finished))
 	}
 	seen, bad, preflightRejected := 0, 0, 0
+	unroutedTotal, unroutedPinned := 0, 0
+	pinSources := map[string]int{}
 	for _, r := range readRows(filepath.Join(routerDir(), "outcomes.jsonl")) {
 		ts, _ := r["ts"].(float64)
 		if ts < cut {
@@ -798,6 +811,16 @@ func report(args []string, stdout, stderr io.Writer) int {
 			}
 		case "preflight_rejected":
 			preflightRejected++
+		case "unrouted":
+			unroutedTotal++
+			if r["reason"] == "pinned" {
+				unroutedPinned++
+				src, _ := r["pin_source"].(string)
+				if src == "" {
+					src = "unknown"
+				}
+				pinSources[src]++
+			}
 		}
 	}
 	if bad*5 > seen {
@@ -806,6 +829,18 @@ func report(args []string, stdout, stderr io.Writer) int {
 	if totalAttempts > finished || preflightRejected > 0 {
 		fmt.Fprintf(stdout, "dispatches: %d finished (%d passed, %d failed); attempts: %d (%d failed); preflight rejected: %d\n",
 			finished, finished-failed, failed, totalAttempts, failedAttempts, preflightRejected)
+	}
+	if len(causeCounts) > 0 {
+		fmt.Fprintf(stdout, "failure causes: %s\n", formatCountMap(causeCounts))
+	}
+	if unroutedTotal > 0 {
+		other := unroutedTotal - unroutedPinned
+		if unroutedPinned > 0 {
+			fmt.Fprintf(stdout, "unrouted: %d (pinned: %d [%s]; other: %d)\n",
+				unroutedTotal, unroutedPinned, formatCountMap(pinSources), other)
+		} else {
+			fmt.Fprintf(stdout, "unrouted: %d (pinned: 0; other: %d)\n", unroutedTotal, other)
+		}
 	}
 	for _, f := range slices.Compact(failures) {
 		fmt.Fprintln(stdout, "FAIL: "+f)
@@ -816,6 +851,26 @@ func report(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// formatCountMap formats a non-empty key->count map sorted by descending count
+// then ascending key (e.g. "balance=3, auth=1").
+func formatCountMap(m map[string]int) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b string) int {
+		if m[a] != m[b] {
+			return m[b] - m[a]
+		}
+		return strings.Compare(a, b)
+	})
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = fmt.Sprintf("%s=%d", k, m[k])
+	}
+	return strings.Join(parts, ", ")
 }
 
 // reportLegend defines report's columns and both ways a profile has no runway
