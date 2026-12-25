@@ -134,42 +134,42 @@ func TranslatorVerdict(base, cacheDir, model, listing string) (needed, known boo
 		// decide the answer, and an uncached model stays undecided (#767).
 		data = nil
 	}
-	cachedIndex := func(m string) int {
-		for i, r := range rows {
-			if r.Model == m {
-				return i
-			}
+	rowIndex := make(map[string]int, len(rows))
+	for i, r := range rows {
+		if _, exists := rowIndex[r.Model]; !exists {
+			rowIndex[r.Model] = i
 		}
-		return -1
 	}
-	applyDeclared := func(m string) bool {
-		idx := cachedIndex(m)
+	applyDeclared := func(m, dialect string) bool {
+		idx, found := rowIndex[m]
 		prev := Row{Model: m}
-		if idx >= 0 {
+		if found {
 			prev = rows[idx]
 			if prev.origin != expiredFallback {
 				return true
 			}
 		}
-		if row, ok := upgradeDeclaredRow(prev, declaredDialect(data, m)); ok {
-			if idx < 0 {
+		if row, ok := upgradeDeclaredRow(prev, dialect); ok {
+			if !found {
+				rowIndex[m] = len(rows)
 				rows = append(rows, row)
 			} else {
 				rows[idx] = row
 			}
 			return true
 		}
-		return idx >= 0
+		return found
 	}
 	model = modelid.TrimWindowMarker(strings.TrimSpace(model))
 	undecided := false
 	if model != "" {
-		if !applyDeclared(model) {
+		if !applyDeclared(model, declaredDialect(data, model)) {
 			undecided = true
 		}
 	} else {
+		dialects := declaredDialects(data)
 		for _, id := range listedModels(data, false) {
-			applyDeclared(id)
+			applyDeclared(id, dialects[id])
 		}
 	}
 	usable, native, _ := usableNative(rows)

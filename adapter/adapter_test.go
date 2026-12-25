@@ -448,6 +448,7 @@ func TestTheListingWalkReadsEveryRowShapeOnceIssue479(t *testing.T) {
 	if got := listedModels(data, false); !reflect.DeepEqual(got, want) {
 		t.Fatalf("listedModels = %v, want %v", got, want)
 	}
+	dialects := declaredDialects(data)
 	for _, tc := range []struct{ model, want string }{
 		{"m-denied", "chat"},    // a capabilities denial hides no declaration
 		{"m-evil ok:", ""},      // an unsafe id is still matched as written
@@ -458,6 +459,9 @@ func TestTheListingWalkReadsEveryRowShapeOnceIssue479(t *testing.T) {
 	} {
 		if got := declaredDialect(data, tc.model); got != tc.want {
 			t.Errorf("declaredDialect(%q) = %q, want %q", tc.model, got, tc.want)
+		}
+		if got := dialects[tc.model]; got != tc.want {
+			t.Errorf("declaredDialects[%q] = %q, want %q", tc.model, got, tc.want)
 		}
 	}
 	// The unsafe-id log is the walk's own, so inventory and the quiet readers

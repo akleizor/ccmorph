@@ -315,11 +315,11 @@ func classify(base, key, cache, required string, auto bool) ([]Row, error) {
 // listing — a selected-model launch never ran inventory, or inventory failed —
 // falls back to dialectAuto's own GET; re-fetching the same document once per
 // model is what shoved a large gateway's launch past selectTimeout (#598).
-func autoVerdict(listing []any, base, key, model string) (string, string, int) {
+func autoVerdict(listing []any, dialects map[string]string, base, key, model string) (string, string, int) {
 	if listing == nil {
 		return dialectAutoFn(base, key, model)
 	}
-	return declaredVerdict(listing, model)
+	return verdictForDeclared(dialects[model])
 }
 
 func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error) {
@@ -389,6 +389,11 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 		}
 	}
 
+	var dialects map[string]string
+	if auto && listing != nil {
+		dialects = declaredDialects(listing)
+	}
+
 	var fresh []string
 	for _, m := range models {
 		cur, ok := known[m]
@@ -409,7 +414,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 		// listing declares a strictly higher-precedence dialect (anthropic or
 		// responses); never overwrite chat-noreason / Cap with metadata-only chat.
 		if auto {
-			if _, upgrade := upgradeDeclaredRow(cur, declaredDialect(listing, m)); !upgrade {
+			if _, upgrade := upgradeDeclaredRow(cur, dialects[m]); !upgrade {
 				continue
 			}
 		}
@@ -427,7 +432,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 		one := func(model string) Row {
 			var r Row
 			if auto {
-				dialect, note, status := autoVerdict(listing, base, key, model)
+				dialect, note, status := autoVerdict(listing, dialects, base, key, model)
 				fromMeta := dialect != "unusable"
 				if dialect == "unusable" && model == required && status != 401 && status != 403 {
 					// A key the endpoint rejected answers every inference request
