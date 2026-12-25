@@ -16,7 +16,7 @@ import (
 var windowMovedDecls = []string{
 	"launcher.migrateState", "launcher.migrateOnce", "launcher.migrateContextState",
 	"launcher.legacyContextState", "launcher.migrateContextPaths", "isDarwin",
-	"launcher.windowEnv", "launcher.coreNoCeiling", "launcher.modelWindowFields",
+	"launcher.windowEnv", "launcher.modelWindowJSON", "launcher.modelWindowFields",
 	"launcher.launchWindow", "launcher.launchModelWindows", "launcher.tierAlias",
 }
 
@@ -78,5 +78,8 @@ func TestModelWindowFieldsResolvesInProcessWithoutCoreBinary(t *testing.T) {
 	}
 	if send := field(got, 4); send != "claude-sonnet-5-5[1m]" {
 		t.Fatalf("send_id field = %q (fields=%q), want claude-sonnet-5-5[1m]", send, got)
+	}
+	if j := l.modelWindowJSON("gw", "claude-sonnet-5-5"); j == "" || j[0] != '{' {
+		t.Fatalf("modelWindowJSON = %q, want JSON object", j)
 	}
 }

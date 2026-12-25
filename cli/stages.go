@@ -96,11 +96,8 @@ var stages = map[string]func(l *launcher, args []string) int{
 	},
 	"--migrate-state": func(l *launcher, _ []string) int { return rc(l.migrateState()) },
 	"--model-window": func(l *launcher, args []string) int { // <profile> <model>
-		if !l.migrateState() {
-			return 1
-		}
 		a := pad(args[1:], 2)
-		out := l.coreNoCeiling(l.windowEnv(a[0]), "model-window", a[0], a[1])
+		out := l.modelWindowJSON(a[0], a[1])
 		if out == "" {
 			return 1
 		}
