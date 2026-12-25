@@ -172,6 +172,19 @@ func retryStatus(code int) bool {
 	return false
 }
 
+// shouldRetryResp honors Anthropic's x-should-retry: false response header so
+// terminal 429/5xx refusals (e.g. budget caps or exhausted accounts) fail fast
+// without wasting transport retries.
+func shouldRetryResp(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("x-should-retry")), "false") {
+		return false
+	}
+	return retryStatus(resp.StatusCode)
+}
+
 var errStall = errors.New("upstream stalled")
 
 // stallError is a stall during connect or send: Python wrapped those in
@@ -731,7 +744,7 @@ func (s *Server) relay(rq *request) {
 			}
 			var failed bool
 			if retrying {
-				failed = retryStatus(up.resp.StatusCode)
+				failed = shouldRetryResp(up.resp)
 			} else {
 				failed = rq.path != "" && strings.HasSuffix(rq.path, eofRetryPath) &&
 					up.resp.StatusCode == 500 && bytes.Contains(data, []byte(eofRetryNeedle))
@@ -754,7 +767,7 @@ func (s *Server) relay(rq *request) {
 				continue
 			}
 		}
-		if retrying && retryStatus(up.resp.StatusCode) && retries < limit {
+		if retrying && shouldRetryResp(up.resp) && retries < limit {
 			// A failing status that declares itself a stream, with nothing sent
 			// downstream yet: only a delivered stream's bytes are unreplayable.
 			up.close()
@@ -793,9 +806,11 @@ func (s *Server) relay(rq *request) {
 			}
 		}
 	}
+	if status == http.StatusPaymentRequired {
+		h.Set("x-should-retry", "false")
+	}
 	if s.Guarded || s.Budget != nil {
 		if status == http.StatusPaymentRequired {
-			h.Set("x-should-retry", "false")
 			sidecar = nil
 		}
 		guardRedirect(status, h)

@@ -246,7 +246,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 	if native || resp.StatusCode/100 != 2 {
-		for _, h := range []string{"Content-Type", "Retry-After", "Request-Id", "X-Request-Id", "Cache-Control"} {
+		for _, h := range []string{"Content-Type", "Retry-After", "X-Should-Retry", "Request-Id", "X-Request-Id", "Cache-Control"} {
 			if v := resp.Header.Get(h); v != "" {
 				w.Header().Set(h, v)
 			}
@@ -329,7 +329,9 @@ func (c *snapshot) forward(r *http.Request, target, dialect string, payload []by
 						return resp, nil
 					}
 				}
-			} else if attempt >= c.RequestRetry || (code != 408 && code != 429 && code < 500) {
+			} else if attempt >= c.RequestRetry ||
+				strings.EqualFold(strings.TrimSpace(resp.Header.Get("x-should-retry")), "false") ||
+				(code != 408 && code != 429 && code < 500) {
 				return resp, nil
 			} else {
 				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))

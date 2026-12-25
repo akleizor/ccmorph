@@ -82,6 +82,48 @@ func (r *retrying) post() (int, string) {
 	return resp.StatusCode, b.String()
 }
 
+func TestTransportRetryHonorsShouldRetryFalseAnd402(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		hdr     string
+		sse     bool
+		wantHdr string
+	}{
+		{"json 429 with x-should-retry false", 429, "false", false, "false"},
+		{"sse 503 with x-should-retry FALSE", 503, "FALSE", true, "FALSE"},
+		{"upstream 402 marks x-should-retry false", 402, "", false, "false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if tc.sse {
+					w.Header().Set("Content-Type", "text/event-stream")
+				}
+				if tc.hdr != "" {
+					w.Header().Set("x-should-retry", tc.hdr)
+				}
+				w.WriteHeader(tc.status)
+				w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"stop"}}`))
+			}))
+			defer up.Close()
+			r := newRetrying(t, up.URL)
+			resp := post(t, r.url, "/v1/messages", retryBody)
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.status {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.status)
+			}
+			if calls != 1 || len(r.delays) != 0 {
+				t.Fatalf("calls = %d sleeps = %d, want 1 and 0", calls, len(r.delays))
+			}
+			if got := resp.Header.Get("x-should-retry"); got != tc.wantHdr {
+				t.Fatalf("x-should-retry = %q, want %q", got, tc.wantHdr)
+			}
+		})
+	}
+}
+
 func TestTransportRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name                          string
