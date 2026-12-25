@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
@@ -27,7 +28,7 @@ var routeDefaults = []string{
 
 // triggerEnv is _ccm_trigger_env: the env's compaction percentage, output
 // reserve and 1M kill switch, read as the engine reads them.
-func (l *launcher) triggerEnv(penv []string) (pct, maxout, no1m string) {
+func (l *launcher) triggerEnv(penv []string) (pct, maxout string, no1m bool) {
 	for _, e := range penv {
 		k, v, _ := strings.Cut(e, "=")
 		switch k {
@@ -36,14 +37,7 @@ func (l *launcher) triggerEnv(penv []string) (pct, maxout, no1m string) {
 		case "CLAUDE_CODE_MAX_OUTPUT_TOKENS":
 			maxout = engineInt(v)
 		case "CLAUDE_CODE_DISABLE_1M_CONTEXT":
-			no1m = v
-		}
-	}
-	if no1m != "" {
-		raw := no1m
-		no1m = ""
-		if util.EngineBool(raw) {
-			no1m = "1"
+			no1m = util.EngineBool(v)
 		}
 	}
 	return
@@ -75,7 +69,7 @@ func (l *launcher) hazardSet(name, budget, ceiling, settings string, penv []stri
 	}
 	pct, maxout, no1m := l.triggerEnv(penv)
 	rows, err := util.HazardSet(util.HazardIn{Profile: name, Budget: budget, Ceiling: ceiling, Sources: sources,
-		PctRaw: pct, RawOut: strings.TrimSpace(maxout), No1m: no1m != "", Conf: l.conf(name),
+		PctRaw: pct, RawOut: strings.TrimSpace(maxout), No1m: no1m, Conf: l.conf(name),
 		PctInEnv: envHas(penv, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -93,16 +87,8 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	var plw []string
 	var modelACW map[string]int64
 	if !envHas(penv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS") {
-		pbase := ""
-		for _, e := range penv {
-			k, v, _ := strings.Cut(e, "=")
-			switch k {
-			case "ANTHROPIC_BASE_URL":
-				pbase = v
-			case "ANTHROPIC_MODEL":
-				pmodel = v
-			}
-		}
+		pbase, _ := envGet(penv, "ANTHROPIC_BASE_URL")
+		pmodel, _ = envGet(penv, "ANTHROPIC_MODEL")
 		if explicit != "" {
 			pmodel = explicit
 		}
@@ -117,10 +103,6 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 			func(tier string) (string, bool) { return l.tierAlias(name, tier) }); ok && resolved != pmodel {
 			l.log("alias resolved profile=" + name + " alias=" + pmodel + " model=" + resolved)
 			pmodel = resolved
-		}
-		pmodelEnv := pmodel
-		if strings.HasPrefix(pmodelEnv, "claude-") {
-			pmodelEnv = ""
 		}
 		// The probe sizes the window the engine sizes, so it cuts the marker
 		// where the engine does (modelid.CutWindowMarker), anywhere in the id.
@@ -141,7 +123,7 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 			modelACW = l.launchModelWindows(name, modelid.CutWindowMarker(pmodel))
 		}
 		pseed := ""
-		if pmodelEnv != "" {
+		if pwin != "" && !strings.HasPrefix(pmodel, "claude-") {
 			pseed = pwin
 		}
 		// Every non-claude id shares CLAUDE_CODE_MAX_CONTEXT_TOKENS as its ceiling,
@@ -182,7 +164,7 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 				refresh = true
 			}
 			pdef := ""
-			if field(plw, 1) == "" && digits.MatchString(field(plw, 3)) {
+			if field(plw, 1) == "" && ordjson.IsDigits(field(plw, 3)) {
 				pdef = field(plw, 3)
 			}
 			if pdef != "" && !envHas(penv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW") {
@@ -197,10 +179,8 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 		}
 	}
 	if pceil == "" {
-		for _, e := range penv {
-			if v, ok := strings.CutPrefix(e, "CLAUDE_CODE_MAX_CONTEXT_TOKENS="); ok {
-				pceil = engineInt(v)
-			}
+		if v, ok := envGet(penv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"); ok {
+			pceil = engineInt(v)
 		}
 	}
 	saved := ""
@@ -361,7 +341,7 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 		}
 		l.warn("'" + name + "': using previously generated settings")
 	}
-	if os.Getenv("CCMORPH_WITHHOLD_FATAL") == "1" {
+	if withhold {
 		gen := filepath.Join(l.profileDirs, name, settingscompose.GeneratedFile)
 		if paths.IsFile(gen) {
 			if rows := l.hazardSet(name, pacw, pceil, gen, penv); len(rows) > 1 {
@@ -466,7 +446,7 @@ func (l *launcher) awaitProbes() {
 // settings layers and the profile's files in one core call: NUL-framed
 // `<kind>\t<text>` records. The invariant half reads only a regular
 // settings.json beside an existing conf.
-func (l *launcher) diagnostics(name string, pctInEnv bool, pct, maxout, no1m, budget, policyPct, hdrKey string, hazard bool, ceiling string, routeKeys []string) []util.Record {
+func (l *launcher) diagnostics(name string, pctInEnv bool, pct, maxout string, no1m bool, budget, policyPct, hdrKey string, hazard bool, ceiling string, routeKeys []string) []util.Record {
 	settings := filepath.Join(l.profileDirs, name, settingscompose.GeneratedFile)
 	if !paths.IsRegular(settings) || !paths.IsFile(l.conf(name)) {
 		settings = ""
@@ -475,5 +455,5 @@ func (l *launcher) diagnostics(name string, pctInEnv bool, pct, maxout, no1m, bu
 		Keys: append(append([]string{}, routeKeys...), l.tuning...), Paths: l.settingsSources(name),
 		Settings: settings, ProfileConf: l.conf(name), Profile: name, EnvPct: pct, MaxOut: maxout, Budget: budget,
 		Policy: l.policy, PolicyPct: policyPct, HdrKey: hdrKey, Ceiling: ceiling,
-		PctInEnv: pctInEnv, No1m: no1m != "", Hazard: hazard, Withheld: withheld() == "1"})
+		PctInEnv: pctInEnv, No1m: no1m, Hazard: hazard, Withheld: withheld() == "1"})
 }

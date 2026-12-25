@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -200,7 +201,7 @@ func (l *launcher) routeStop(args []string) int {
 	for len(parts) < 5 {
 		parts = append(parts, "")
 	}
-	if !digits.MatchString(parts[1]) {
+	if !ordjson.IsDigits(parts[1]) {
 		return 1
 	}
 	l.providerPID, l.providerTD, l.providerAuth, l.providerHolder = parts[1], parts[2], parts[3], parts[4]

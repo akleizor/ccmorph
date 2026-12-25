@@ -177,13 +177,8 @@ func pctPtr(raw string) *float64 {
 
 // digitsInt is int(v) if v.isdigit() else 0.
 func digitsInt(v string) int64 {
-	if v == "" {
+	if !ordjson.IsDigits(v) {
 		return 0
-	}
-	for _, c := range v {
-		if c < '0' || c > '9' {
-			return 0
-		}
 	}
 	n, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
@@ -487,20 +482,18 @@ func clampN(n int64) int64 { return min(max(n, 100000), 1000000) }
 func EffectiveACW(env, saved, derived string) string {
 	if n, ok := EngineInt(env); ok && env != "" {
 		return strconv.FormatInt(clampN(n), 10)
-	} else if saved != "" && strings.Trim(saved, "0123456789") == "" {
+	} else if ordjson.IsDigits(saved) {
 		return saved
 	}
 	return derived
 }
 
-// ClampACW clamps a decimal budget, by length first so a twenty-digit value is the
-// ceiling rather than an overflow. Anything not decimal comes back unchanged.
+// ClampACW clamps a decimal budget to [100000, 1000000]; non-decimal values
+// come back unchanged. ParseInt saturates oversized integers to MaxInt64,
+// which clampN caps at 1000000.
 func ClampACW(v string) string {
-	if v == "" || strings.Trim(v, "0123456789") != "" {
+	if !ordjson.IsDigits(v) {
 		return v
-	}
-	if len(strings.TrimLeft(v, "0")) > 7 {
-		return "1000000"
 	}
 	n, _ := strconv.ParseInt(v, 10, 64)
 	return strconv.FormatInt(clampN(n), 10)
