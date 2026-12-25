@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -659,6 +660,27 @@ func TestTranscriptUsageDeduplicatesStreamingBlocksAndRecordsLedgerUsage(t *test
 	rows := readRows(ledgerPath())
 	if len(rows) != 1 || rows[0]["in_tok"] != float64(120) || rows[0]["cache_write"] != float64(40000) || rows[0]["cache_read"] != float64(40200) || rows[0]["out_tok"] != float64(500) {
 		t.Fatalf("ledger row did not record transcript usage: %+v", rows)
+	}
+
+	// Tail scan on a >256 KiB transcript and FIFO non-blocking guard.
+	big := filepath.Join(t.TempDir(), "big.jsonl")
+	pad := strings.Repeat(`{"type":"user","message":{"role":"user","content":"`+strings.Repeat("x", 1000)+`"}}`+"\n", 300)
+	tail := `{"type":"assistant","message":{"role":"assistant","content":"final-answer"}}` + "\n"
+	if err := os.WriteFile(big, []byte(pad+tail), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := lastAssistant(big); got != "final-answer" {
+		t.Fatalf("lastAssistant(big) = %q, want final-answer", got)
+	}
+	fifo := filepath.Join(t.TempDir(), "pipe.jsonl")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := lastAssistant(fifo); got != "" {
+		t.Fatalf("lastAssistant(fifo) = %q, want empty", got)
+	}
+	if got := transcriptUsage(fifo); got != (turnUsage{}) {
+		t.Fatalf("transcriptUsage(fifo) = %+v, want zero", got)
 	}
 }
 

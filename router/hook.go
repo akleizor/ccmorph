@@ -522,28 +522,18 @@ func SubagentStop(in io.Reader, w io.Writer) {
 func sessionModel(path string) string { return util.TranscriptModel(path) }
 
 func lastAssistant(path string) string {
-	f, err := os.Open(path)
-	if err != nil {
+	b, ok := util.ReadTranscriptTail(path)
+	if !ok {
 		return ""
 	}
-	defer f.Close()
-	var lines []string
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64<<10), 16<<20)
-	for sc.Scan() {
-		lines = append(lines, sc.Text())
-		if len(lines) > 200 {
-			lines = lines[1:]
-		}
-	}
-	for _, line := range slices.Backward(lines) {
+	for _, line := range slices.Backward(bytes.Split(b, []byte{'\n'})) {
 		var e struct {
 			Message struct {
 				Role    string `json:"role"`
 				Content any    `json:"content"`
 			} `json:"message"`
 		}
-		if json.Unmarshal([]byte(line), &e) == nil && e.Message.Role == "assistant" {
+		if json.Unmarshal(line, &e) == nil && e.Message.Role == "assistant" {
 			if t := resultText(e.Message.Content); t != "" {
 				return t
 			}
@@ -580,8 +570,8 @@ func transcriptUsage(path string) turnUsage {
 	if path == "" {
 		return turnUsage{}
 	}
-	f, err := os.Open(path)
-	if err != nil {
+	f, ok := util.OpenTranscript(path)
+	if !ok {
 		return turnUsage{}
 	}
 	defer f.Close()
