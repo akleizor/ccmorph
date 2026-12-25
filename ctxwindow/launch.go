@@ -6,7 +6,6 @@ import (
 	"maps"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -351,12 +350,7 @@ func Commit(ctx context.Context, values map[string]int64, baseline map[string]in
 		}
 		wrapLine(stderr, fmt.Sprintf("%s: found context window sizes for %s; %d saved for new sessions:",
 			profile, plural(len(models), "model"), len(changed)), "", "  ")
-		names := make([]string, 0, len(changed))
-		for m := range changed {
-			names = append(names, m)
-		}
-		sort.Strings(names)
-		for _, model := range names {
+		for _, model := range slices.Sorted(maps.Keys(changed)) {
 			note := ""
 			if _, tagged := groupedSources[profile][model]; tagged {
 				note = "  (catalogue estimate)"

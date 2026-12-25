@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -368,33 +367,34 @@ var stderr io.Writer = os.Stderr
 // guaranteed to be the catalogue's provider slug, so a bare id is only trusted
 // when it is unique across the whole catalogue.
 func CatalogueWindow(catalogue obj, modelID, ownedBy string) *Limit {
-	var entries []obj
+	var entry obj
 	if ownedBy != "" {
 		if prov := asObj(getv(catalogue, ownedBy)); prov != nil {
 			if exact := asObj(getv(prov, "models")); exact != nil {
-				if e := asObj(getv(exact, modelID)); e != nil {
-					entries = []obj{e}
-				}
+				entry = asObj(getv(exact, modelID))
 			}
 		}
 	}
-	if len(entries) == 0 {
-		for _, k := range slices.Sorted(maps.Keys(catalogue)) {
-			prov := asObj(getv(catalogue, k))
+	if entry == nil {
+		for _, v := range catalogue {
+			prov := asObj(v)
 			if prov == nil {
 				continue
 			}
 			if models := asObj(getv(prov, "models")); models != nil {
 				if e := asObj(getv(models, modelID)); e != nil {
-					entries = append(entries, e)
+					if entry != nil {
+						return nil // present under 2+ providers: no confident pick
+					}
+					entry = e
 				}
 			}
 		}
-		if len(entries) != 1 {
-			return nil // absent, or present under 2+ providers: no confident pick
+		if entry == nil {
+			return nil
 		}
 	}
-	return limitWindow(getv(entries[0], "limit"))
+	return limitWindow(getv(entry, "limit"))
 }
 
 // catalogueTag is the provenance record stored beside a catalogue-derived window.
