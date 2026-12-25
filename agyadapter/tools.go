@@ -88,15 +88,6 @@ func newToolUseID() string {
 	return "toolu_" + randHex(12)
 }
 
-// activeTools filters declared tools according to tool_choice and returns the
-// active list plus a fast lookup set of allowed names. Returns (nil, nil, nil)
-// when tools are absent or disabled by tool_choice.type == "none", and an error
-// when tool_choice forces a tool (or "any") that is unavailable.
-func activeTools(tools []toolDef, choice *toolChoice) ([]toolDef, map[string]bool, error) {
-	named, allowed, _, err := resolveActiveTools(tools, choice)
-	return named, allowed, err
-}
-
 // resolveActiveTools filters declared tools according to tool_choice and also
 // returns the effective tool_choice after downgrading any "any"/"tool" choice
 // that targeted only stripped server-executed tools (such as web_search_*).
@@ -243,34 +234,6 @@ func formatToolFooter(tag string, tools []toolDef) string {
 			"To call a client tool, emit raw %s and stop.]",
 		strings.Join(names, ", "), extra, toolCallSyntax(tag),
 	)
-}
-
-// parseToolResponse splits text into prose and any valid <tag>{...}</tag> tool
-// calls whose name is in allowed. Unrecognized or malformed tags stay in text.
-// Delegates to responseParser so batch and streaming share one implementation.
-func parseToolResponse(text, tag string, allowed map[string]bool) (string, []toolCall) {
-	if tag == "" || len(allowed) == 0 {
-		return text, nil
-	}
-	var (
-		prose strings.Builder
-		calls []toolCall
-	)
-	p := newResponseParser(tag, allowed, nil)
-	handle := func(ev parsedEvent) {
-		switch ev.kind {
-		case parsedEventText:
-			prose.WriteString(ev.text)
-		case parsedEventTool:
-			calls = append(calls, ev.call)
-		}
-	}
-	p.feed(text, handle)
-	p.finish(handle, false)
-	if len(calls) == 0 {
-		return text, nil
-	}
-	return strings.TrimSpace(prose.String()), calls
 }
 
 func decodeToolCall(payload string, allowed map[string]bool) (toolCall, bool) {

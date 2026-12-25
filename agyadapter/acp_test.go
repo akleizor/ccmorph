@@ -283,7 +283,7 @@ func TestVisibleThinkingAndWarmACPPool(t *testing.T) {
 }
 
 func TestDocumentTitleAndContextPreserved(t *testing.T) {
-	prompt, media := buildPromptWithMedia("", []message{
+	prompt, media := renderTestPrompt("", []message{
 		{
 			Role: "user",
 			Content: []any{
@@ -1782,31 +1782,31 @@ func TestBudgetTokensMappingServerToolsAndJSONSchemaWithTools(t *testing.T) {
 		{64000, "xhigh"},
 	}
 	for _, tc := range cases {
-		got := resolveEffort("claude-opus-5-5", messagesRequest{
+		got := resolveEffortWithFixed(messagesRequest{
 			Thinking: &thinkingConfig{Type: "enabled", BudgetTokens: tc.budget},
-		})
+		}, false)
 		if got != tc.want {
-			t.Errorf("resolveEffort(budget=%d) = %q, want %q", tc.budget, got, tc.want)
+			t.Errorf("resolveEffortWithFixed(budget=%d) = %q, want %q", tc.budget, got, tc.want)
 		}
 	}
 	// Explicit output_config.effort still takes precedence over budget_tokens.
-	if got := resolveEffort("claude-opus-5-5", messagesRequest{
+	if got := resolveEffortWithFixed(messagesRequest{
 		OutputConfig: &outputConfig{Effort: "low"},
 		Thinking:     &thinkingConfig{Type: "enabled", BudgetTokens: 64000},
-	}); got != "low" {
+	}, false); got != "low" {
 		t.Errorf("explicit effort precedence = %q, want low", got)
 	}
 
 	// 2. Unsupported Anthropic server-side tools (type != custom, empty input_schema) are skipped.
-	tools, allowed, err := activeTools([]toolDef{
+	tools, allowed, _, err := resolveActiveTools([]toolDef{
 		{Type: "web_search_20250305", Name: "web_search"},
 		{Name: "Read", Description: "Read file", InputSchema: json.RawMessage(`{"type":"object"}`)},
 	}, nil)
 	if err != nil || len(tools) != 1 || tools[0].Name != "Read" || allowed["web_search"] {
-		t.Fatalf("activeTools server-tool filter failed: tools=%+v allowed=%v err=%v", tools, allowed, err)
+		t.Fatalf("resolveActiveTools server-tool filter failed: tools=%+v allowed=%v err=%v", tools, allowed, err)
 	}
 	// Server-side-only tool list yields zero active tools.
-	onlyServer, _, err := activeTools([]toolDef{{Type: "web_search_20250305", Name: "web_search"}}, nil)
+	onlyServer, _, _, err := resolveActiveTools([]toolDef{{Type: "web_search_20250305", Name: "web_search"}}, nil)
 	if err != nil || len(onlyServer) != 0 {
 		t.Fatalf("server-only tools = %+v err=%v, want empty", onlyServer, err)
 	}
