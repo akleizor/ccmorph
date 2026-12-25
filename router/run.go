@@ -78,6 +78,7 @@ type Decision struct {
 	Shortlist    []Option `json:"shortlist"`
 	Dropped      []string `json:"dropped"`
 	Notes        []string `json:"notes"`
+	ranked       []Option
 }
 
 // Decide picks where one task runs.
@@ -165,12 +166,12 @@ func Decide(c Config, r Request) (Decision, error) {
 	markCold(r.Home, r.HomeModel, opts)
 	pin.score(c, opts, d.Task, stats)
 	d.Dropped = dropped
-	d.Shortlist = Choose(opts, c.Order)
-	if len(d.Shortlist) == 0 {
+	d.ranked = Choose(opts, c.Order)
+	if len(d.ranked) == 0 {
 		return d, nil
 	}
-	d.Pick = &d.Shortlist[0]
-	d.Shortlist = d.Shortlist[:min(8, len(d.Shortlist))]
+	d.Pick = &d.ranked[0]
+	d.Shortlist = d.ranked[:min(8, len(d.ranked))]
 	return d, nil
 }
 
