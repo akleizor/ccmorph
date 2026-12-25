@@ -23,4 +23,13 @@ func TestUnderClaude(t *testing.T) {
 			t.Errorf("underClaude(%d) = %v, want %v", pid, got, want)
 		}
 	}
+	if got := childSessionEnvClear(nil, 12); got != "CLAUDE_CODE_SIMPLE" {
+		t.Errorf("childSessionEnvClear(nil) = %q, want CLAUDE_CODE_SIMPLE (preserve child marker on unreadable table)", got)
+	}
+	if got := childSessionEnvClear(tab, 22); got != "CLAUDE_CODE_SIMPLE" {
+		t.Errorf("childSessionEnvClear(under claude) = %q, want CLAUDE_CODE_SIMPLE", got)
+	}
+	if got := childSessionEnvClear(tab, 12); got != "CLAUDE_CODE_CHILD_SESSION" {
+		t.Errorf("childSessionEnvClear(stale marker) = %q, want CLAUDE_CODE_CHILD_SESSION", got)
+	}
 }
