@@ -192,26 +192,31 @@ func backoffCauseFamily(reason string) string {
 	}
 }
 
+func nextBackoff(prev unavailableRecord, now float64, reason string, minDur float64) (float64, int) {
+	streak := prev.Streak
+	if prev.Reason != "" && reason != "" && backoffCauseFamily(prev.Reason) != backoffCauseFamily(reason) {
+		streak = 0
+	}
+	if prev.Until > now {
+		streak = max(1, streak)
+	} else {
+		if prev.Until > 0 && now-prev.Until > backoffStreakRetention {
+			streak = 0
+		}
+		streak++
+	}
+	dur := max(backoffDuration(streak), minDur)
+	return max(prev.Until, now+dur), streak
+}
+
 // markBackoffWithMin is markBackoff honoring an explicit upstream Retry-After
 // lower bound when larger than the current step.
 func markBackoffWithMin(key string, now float64, reason string, minDur float64) float64 {
 	var until float64
 	withLock(func() {
 		prev := readUnavailable(key)
-		streak := prev.Streak
-		if prev.Reason != "" && reason != "" && backoffCauseFamily(prev.Reason) != backoffCauseFamily(reason) {
-			streak = 0
-		}
-		if prev.Until > now {
-			streak = max(1, streak)
-		} else {
-			if prev.Until > 0 && now-prev.Until > backoffStreakRetention {
-				streak = 0
-			}
-			streak++
-		}
-		dur := max(backoffDuration(streak), minDur)
-		until = max(prev.Until, now+dur)
+		var streak int
+		until, streak = nextBackoff(prev, now, reason, minDur)
 		_ = writeUnavailable(unavailableRecord{
 			Key:       key,
 			Until:     until,
@@ -292,10 +297,14 @@ func claimProbeLeaseKeys(keys []string, now float64) bool {
 	return ok
 }
 
-// releaseProbeLeases releases active single-probe leases on probeLeaseKeys
-// owned by startedAt under a single lock, leaving another prober's live lease
-// intact.
-func releaseProbeLeases(profile, routerProf, model string, startedAt float64) {
+// settleProbeLeases releases or re-arms active single-probe leases owned by
+// startedAt under one lock. When rearmNow == 0, owned leases are cleared
+// (success, abort, or non-availability refusal). When rearmNow > 0
+// (availability failure), any expired half-open backoff whose lease belonged
+// to startedAt escalates its streak instead of reopening immediately for
+// sibling models; keys already backed off by completeClassified have
+// ProbeLeaseUntil == 0 and are untouched.
+func settleProbeLeases(profile, routerProf, model string, startedAt, rearmNow float64) {
 	var present []string
 	for _, k := range probeLeaseKeys(profile, routerProf, model) {
 		if paths.Exists(unavailablePath(k)) {
@@ -319,10 +328,28 @@ func releaseProbeLeases(profile, routerProf, model string, startedAt float64) {
 					continue
 				}
 			}
+			if rearmNow > 0 && startedAt > 0 && rec.Streak > 0 && rec.Until <= rearmNow {
+				until, streak := nextBackoff(rec, rearmNow, rec.Reason, 0)
+				_ = writeUnavailable(unavailableRecord{
+					Key:       k,
+					Until:     until,
+					Streak:    streak,
+					Reason:    rec.Reason,
+					UpdatedAt: max(rearmNow, rec.UpdatedAt),
+				})
+				continue
+			}
 			rec.ProbeLeaseUntil = 0
 			_ = writeUnavailable(rec)
 		}
 	})
+}
+
+// releaseProbeLeases releases active single-probe leases on probeLeaseKeys
+// owned by startedAt under a single lock, leaving another prober's live lease
+// intact.
+func releaseProbeLeases(profile, routerProf, model string, startedAt float64) {
+	settleProbeLeases(profile, routerProf, model, startedAt, 0)
 }
 
 // withFreshUnavailable runs fn under the router lock on key's availability

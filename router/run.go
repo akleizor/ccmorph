@@ -386,7 +386,16 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		}
 		job := newID("delegate")
 		startedAt := nowSec()
-		claimProbeLeases(d.Pick.Profile, d.Pick.RouterProfile(), d.Pick.Model, startedAt)
+		if !claimProbeLeases(d.Pick.Profile, d.Pick.RouterProfile(), d.Pick.Model, startedAt) && !pinnedPair {
+			if attempt+1 < maxAttempts {
+				continue
+			}
+			attempts = append(attempts, fmt.Sprintf("%s/%s: probe already in flight", d.Pick.Profile, d.Pick.Model))
+			if o.Status == 0 {
+				o.Status = 1
+			}
+			break
+		}
 		extra := Row{"ts": startedAt, "dispatch_id": dispatchID, "attempt": attempt + 1}
 		if r.ID != "" {
 			extra["caller_id"] = r.ID // the caller's name for the run, so `router accept` can settle it later
@@ -981,16 +990,18 @@ func completeClassified(c Config, id, text string, cf ClassifiedFailure, usage t
 	if pool != "" {
 		routerProf = pool
 	}
-	settle := func(dst Row) {
-		// Always release any leftover single-probe lease on settle: branches that
-		// already wrote a new backoff or cleared the file are fast no-ops, while
-		// non-availability outcomes can never strand a route blocked for 120s.
-		releaseProbeLeases(profile, routerProf, model, startedAt)
+	settleWith := func(dst Row, rearmNow float64) {
+		// Always settle any leftover single-probe lease in one lock: branches that
+		// already wrote a new backoff or cleared the file are fast no-ops, non-
+		// availability outcomes release without stranding the route for 120s, and
+		// availability failures re-arm expired parent half-open leases.
+		settleProbeLeases(profile, routerProf, model, startedAt, rearmNow)
 		for k, v := range usage.fields(model) {
 			dst[k] = v
 		}
 		ledgerUpdate(id, dst)
 	}
+	settle := func(dst Row) { settleWith(dst, 0) }
 	now := nowSec()
 	hard := cf.LegacyKind
 	if cf.Cause == CauseNone || hard == "" {
@@ -1060,36 +1071,37 @@ func completeClassified(c Config, id, text string, cf ClassifiedFailure, usage t
 		settle(Row{"outcome": hard, "finished": now})
 		return fmt.Sprintf("router: %s/%s failed after %s; retry the same brief at the same tier, or another tier if none can serve it.", profile, model, hard)
 	}
+	settleFailure := func(dst Row) { settleWith(dst, now) }
 	if matched == nil || matched.Class != "subscription" {
 		if cf.Cause == CauseBalance {
 			// Balance is account-wide (shared across any split pools on profile)
 			// and intentionally not a quota-lockout reason: gateway balance
 			// headroom is never proven by a subscription quota sweep.
 			markBackoffWithMin(profile, now, balanceBackoffReason, cf.RetryAfter)
-			settle(Row{"outcome": hard, "finished": now})
+			settleFailure(Row{"outcome": hard, "finished": now})
 			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", profile, hard)
 		}
 		if (cf.Cause == CauseAuth || cf.Cause == CauseError) && cf.Scope == ScopeProvider {
 			// Provider-wide auth or pre-launch outages belong to the base account
 			// conf so sibling split pools on the same account are paused together.
 			markBackoffWithMin(profile, now, hard, cf.RetryAfter)
-			settle(Row{"outcome": hard, "finished": now})
+			settleFailure(Row{"outcome": hard, "finished": now})
 			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", profile, hard)
 		}
 		if cf.Cause == CauseQuota && hasActiveSiblingQuotaBackoff(routerProf, model, now) {
 			markBackoffWithMin(profile, now, balanceBackoffReason, cf.RetryAfter)
-			settle(Row{"outcome": hard, "finished": now})
+			settleFailure(Row{"outcome": hard, "finished": now})
 			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", profile, hard)
 		}
 		markBackoffWithMin(routerProf+"/"+model, now, hard, cf.RetryAfter)
-		settle(Row{"outcome": hard, "finished": now})
+		settleFailure(Row{"outcome": hard, "finished": now})
 		return fmt.Sprintf("router: %s/%s backed off after %s; retry the same brief at the same tier, or another tier if none can serve it.", routerProf, model, hard)
 	}
 	if cf.Cause == CauseAuth {
 		// Auth is shared across all split pools of a subscription account (e.g.
 		// agy:claude and agy:gemini share one login), so pause the base profile.
 		markBackoffWithMin(profile, now, "auth", cf.RetryAfter)
-		settle(Row{"outcome": hard, "finished": now})
+		settleFailure(Row{"outcome": hard, "finished": now})
 		return fmt.Sprintf("router: %s backed off after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", profile, hard)
 	}
 	// Pause only the pool that refused (e.g. "agy:claude"), leaving any
@@ -1102,10 +1114,10 @@ func completeClassified(c Config, id, text string, cf ClassifiedFailure, usage t
 			until = max(until, now+cf.RetryAfter)
 		}
 		markUnavailableReason(matched.Name, until, quotaLockoutReason)
-		settle(Row{"outcome": hard, "finished": now})
+		settleFailure(Row{"outcome": hard, "finished": now})
 		return fmt.Sprintf("router: %s unavailable until reset after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
 	}
 	markBackoffWithMin(matched.Name, now, quotaBackoffReason, cf.RetryAfter)
-	settle(Row{"outcome": hard, "finished": now})
+	settleFailure(Row{"outcome": hard, "finished": now})
 	return fmt.Sprintf("router: %s backed off after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
 }
