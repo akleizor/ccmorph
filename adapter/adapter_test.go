@@ -1585,6 +1585,32 @@ func TestStopProcessesWaitsThenKillsAStubbornChild(t *testing.T) { // test_shutd
 	}
 }
 
+func TestStopProcessesOverlapsGraceAcrossStubbornChildren(t *testing.T) {
+	grace := 150 * time.Millisecond
+	swap(t, &stopGrace, grace)
+
+	procs := make([]*proc, 4)
+	logs := make([]*[]stopCall, 4)
+	for i := range procs {
+		procs[i], logs[i] = recordingProc(nil)
+	}
+	began := time.Now()
+	stopProcesses(procs...)
+	elapsed := time.Since(began)
+
+	for i, calls := range logs {
+		checkAskedThenKilled(t, *calls, grace)
+		if !procs[i].exited() {
+			t.Fatalf("proc %d outlived stopProcesses", i)
+		}
+	}
+	// Serial waits across 4 stubborn procs would take >= 4*grace (600ms);
+	// overlapping per-process deadlines finish in ~1*grace.
+	if elapsed >= 3*grace {
+		t.Fatalf("stopProcesses waited serially (%v for 4 procs with %v grace)", elapsed, grace)
+	}
+}
+
 // stopCall is one call stopProcesses made on a recordingProc.
 type stopCall struct {
 	method  string // "terminate", "kill" or "unknown"

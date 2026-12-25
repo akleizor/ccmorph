@@ -235,19 +235,32 @@ var stopGrace = 10 * time.Second
 // the whole window, so a later one was SIGKILLed with zero grace mid-token-refresh.
 // The waits overlap in wall-clock because all were already terminated.
 func stopProcesses(procs ...*proc) {
-	var live []*proc
+	type entry struct {
+		p        *proc
+		deadline time.Time
+	}
+	var live []entry
 	for _, p := range procs {
 		if p != nil && !p.exited() {
-			live = append(live, p)
 			p.terminate()
+			live = append(live, entry{p: p, deadline: time.Now().Add(stopGrace)})
 		}
 	}
 	var survivors []*proc
-	for _, p := range live {
+	for _, e := range live {
+		rem := time.Until(e.deadline)
+		if rem <= 0 {
+			if !e.p.exited() {
+				survivors = append(survivors, e.p)
+			}
+			continue
+		}
+		timer := time.NewTimer(rem)
 		select {
-		case <-p.done:
-		case <-time.After(stopGrace):
-			survivors = append(survivors, p)
+		case <-e.p.done:
+			timer.Stop()
+		case <-timer.C:
+			survivors = append(survivors, e.p)
 		}
 	}
 	for _, p := range survivors {
