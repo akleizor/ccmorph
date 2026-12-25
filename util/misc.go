@@ -525,18 +525,31 @@ func readOwnedRegular(path string, limit int64, owner int) ([]byte, bool) {
 	return readRegular(path, limit, owner, false)
 }
 
-func readRegular(path string, limit int64, owner int, private bool) ([]byte, bool) {
+func openOwnedRegular(path string, owner int, private bool) (*os.File, int64, bool) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, false
+		return nil, 0, false
 	}
-	defer f.Close()
 	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() || (limit > 0 && fi.Size() > limit) {
-		return nil, false
+	if err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, 0, false
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok || int(st.Uid) != owner || (private && fi.Mode().Perm()&0o022 != 0) {
+		f.Close()
+		return nil, 0, false
+	}
+	return f, fi.Size(), true
+}
+
+func readRegular(path string, limit int64, owner int, private bool) ([]byte, bool) {
+	f, size, ok := openOwnedRegular(path, owner, private)
+	if !ok {
+		return nil, false
+	}
+	defer f.Close()
+	if limit > 0 && size > limit {
 		return nil, false
 	}
 	var r io.Reader = f
@@ -582,15 +595,15 @@ func transcript(path string) (recs []*ordjson.Obj, ok bool) {
 
 func notSidechain(r *ordjson.Obj) bool { return getKey(r, "isSidechain") != true }
 
+// SyntheticModel is Claude Code's placeholder model ID for assistant events
+// synthesized on an error or refusal before real model inference ran.
+const SyntheticModel = "<synthetic>"
+
 // transcriptModelOf is the one record-selection rule of a transcript's model:
 // an assistant record and role, never a sidechain, and a model name that is
 // real -- never "" and never Claude Code's "<synthetic>", which a turn ending
 // in an error or refusal writes and which matches no route option. ResumeModel,
 // SessionState and TranscriptModel all answer through it.
-// SyntheticModel is Claude Code's placeholder model ID for assistant events
-// synthesized on an error or refusal before real model inference ran.
-const SyntheticModel = "<synthetic>"
-
 func transcriptModelOf(r *ordjson.Obj) (string, bool) {
 	msg := asObj(getKey(r, "message"))
 	if getKey(r, "type") != "assistant" || !notSidechain(r) || msg == nil || getKey(msg, "role") != "assistant" {
@@ -603,47 +616,68 @@ func transcriptModelOf(r *ordjson.Obj) (string, bool) {
 	return m, true
 }
 
-// TranscriptModel is the model the session's last real assistant turn ran, read
-// from the last 256 KB of its transcript. It answers through the record rule
-// ResumeModel and SessionState share (transcriptModelOf), so a synthetic,
-// non-assistant, wrong-role or sidechain record never names it. The tail bound
-// keeps a PreToolUse hook off a conversation's whole length; "" when the tail
-// cannot be read or holds no such turn, and the caller then falls back to the
-// profile's aliases.
-func TranscriptModel(path string) string {
-	f, err := os.Open(path)
+const transcriptTailBytes = 256 << 10
+
+// readTranscriptTail resolves symlinks and reads the last 256 KiB of a
+// same-owner regular transcript without blocking on FIFOs (#410). full is true
+// when the read covered the whole file from offset 0.
+func readTranscriptTail(path string) (b []byte, real string, full, ok bool) {
+	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return ""
+		return nil, "", false, false
+	}
+	f, size, ok := openOwnedRegular(real, os.Geteuid(), false)
+	if !ok {
+		return nil, "", false, false
 	}
 	defer f.Close()
-	const tail = 256 << 10
 	off := int64(0)
-	if fi, err := f.Stat(); err == nil && fi.Size() > tail {
-		off = fi.Size() - tail
+	if size > transcriptTailBytes {
+		off = size - transcriptTailBytes
 	}
 	if _, err := f.Seek(off, io.SeekStart); err != nil {
-		return ""
+		return nil, "", false, false
 	}
-	b, err := io.ReadAll(f)
+	b, err = io.ReadAll(f)
 	if err != nil {
-		return ""
+		return nil, "", false, false
 	}
 	if off > 0 { // the seek may land mid-line: drop the fragment
 		if i := bytes.IndexByte(b, '\n'); i >= 0 {
 			b = b[i+1:]
 		}
 	}
+	return b, real, off == 0, true
+}
+
+func scanTranscriptTail(b []byte, match func(*ordjson.Obj) (string, bool)) (string, bool) {
 	for _, line := range slices.Backward(bytes.Split(b, []byte{'\n'})) {
 		v, err := ordjson.Parse(line)
 		r := asObj(v)
 		if err != nil || r == nil {
 			continue
 		}
-		if m, ok := transcriptModelOf(r); ok {
-			return m
+		if got, ok := match(r); ok {
+			return got, true
 		}
 	}
-	return ""
+	return "", false
+}
+
+// TranscriptModel is the model the session's last real assistant turn ran, read
+// from the last 256 KiB of its transcript. It answers through the record rule
+// ResumeModel and SessionState share (transcriptModelOf), so a synthetic,
+// non-assistant, wrong-role or sidechain record never names it. The tail bound
+// keeps a PreToolUse hook off a conversation's whole length; "" when the tail
+// cannot be read or holds no such turn, and the caller then falls back to the
+// profile's aliases.
+func TranscriptModel(path string) string {
+	b, _, _, ok := readTranscriptTail(path)
+	if !ok {
+		return ""
+	}
+	m, _ := scanTranscriptTail(b, transcriptModelOf)
+	return m
 }
 
 // ResumeModel is the model a transcript's session last used: its last /model
@@ -711,66 +745,21 @@ func transcriptPermissionModeOf(r *ordjson.Obj) (string, bool) {
 // falling back to the whole transcript only when the tail holds no mode record.
 // Same-owner regular-file rules match transcript() (#410).
 func ResumePermissionMode(path string) (mode string, ok bool) {
-	real, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return "", false
-	}
-	f, err := os.OpenFile(real, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return "", false
-	}
-	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
-		f.Close()
-		return "", false
-	}
-	st, okSt := fi.Sys().(*syscall.Stat_t)
-	if !okSt || int(st.Uid) != os.Geteuid() {
-		f.Close()
-		return "", false
-	}
-	const tail = 256 << 10
-	off := int64(0)
-	if fi.Size() > tail {
-		off = fi.Size() - tail
-	}
-	if _, err := f.Seek(off, io.SeekStart); err != nil {
-		f.Close()
-		return "", false
-	}
-	b, err := io.ReadAll(f)
-	f.Close()
-	if err != nil {
-		return "", false
-	}
-	if off > 0 {
-		if i := bytes.IndexByte(b, '\n'); i >= 0 {
-			b = b[i+1:]
-		}
-	}
-	for _, line := range slices.Backward(bytes.Split(b, []byte{'\n'})) {
-		v, err := ordjson.Parse(line)
-		r := asObj(v)
-		if err != nil || r == nil {
-			continue
-		}
-		if m, ok := transcriptPermissionModeOf(r); ok {
-			return m, true
-		}
-	}
-	if off == 0 {
-		return "", false
-	}
-	recs, ok := transcript(real)
+	b, real, full, ok := readTranscriptTail(path)
 	if !ok {
 		return "", false
 	}
-	for _, r := range slices.Backward(recs) {
-		if m, ok := transcriptPermissionModeOf(r); ok {
-			return m, true
-		}
+	if m, found := scanTranscriptTail(b, transcriptPermissionModeOf); found {
+		return m, true
 	}
-	return "", false
+	if full {
+		return "", false
+	}
+	b, ok = readOwnedRegular(real, 0, os.Geteuid())
+	if !ok {
+		return "", false
+	}
+	return scanTranscriptTail(b, transcriptPermissionModeOf)
 }
 
 // SessionState is the model and effort of the last assistant turn that recorded both.
