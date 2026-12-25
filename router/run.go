@@ -387,7 +387,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		job := newID("delegate")
 		startedAt := nowSec()
 		claimProbeLeases(d.Pick.Profile, d.Pick.RouterProfile(), d.Pick.Model, startedAt)
-		extra := Row{"dispatch_id": dispatchID, "attempt": attempt + 1}
+		extra := Row{"ts": startedAt, "dispatch_id": dispatchID, "attempt": attempt + 1}
 		if r.ID != "" {
 			extra["caller_id"] = r.ID // the caller's name for the run, so `router accept` can settle it later
 		}
