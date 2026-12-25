@@ -385,7 +385,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 		target = explicit
 	}
 	if strings.HasPrefix(target, "claude-") && (needsAdapter || isProvider) {
-		rec := strings.Split(l.modelWindowFields(name, target), "\t")
+		rec := l.modelWindowFields(name, target)
 		if send := field(rec, 4); send != "" && send != target {
 			l.log("send_id derived profile=" + name + " from=" + target + " to=" + send)
 			switch {
