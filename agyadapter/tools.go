@@ -482,6 +482,8 @@ type responseParser struct {
 	stops              []string
 	needles            []string
 	buf                string
+	tagBuf             []byte
+	tagScan            tagScanner
 	preTag             string
 	inTag              bool
 	afterTool          bool
@@ -791,129 +793,163 @@ const (
 	tagScanNestedOpen
 )
 
-// scanToolTagClose locates a closing tool-call tag (active or stale id) or a
-// nested opening tool-call tag inside buf while respecting JSON string
-// literals so payloads that contain tag text never split mid-JSON or mistake
-// quoted tag text for a nested call. tag is the matched nested opening tag for
-// tagScanNestedOpen and the matched closing tag for tagScanClose.
-func scanToolTagClose(buf, activeClose, configuredOpen string) (idx int, status tagScanStatus, tag string) {
-	i := 0
-	for i < len(buf) && isJSONSpace(buf[i]) {
-		i++
+const (
+	tagPhaseLeadingSpace uint8 = iota
+	tagPhaseJSON
+	tagPhaseAfterJSON
+	tagPhaseFallback
+)
+
+// tagScanner incrementally locates a closing tool-call tag (active or stale id)
+// or a nested opening tool-call tag inside a growing []byte payload while
+// respecting JSON string literals. Carrying cursor/nesting state across feed
+// deltas keeps large streamed tool calls (e.g. Write arguments) O(N) instead of
+// re-walking the full buffer on every chunk.
+type tagScanner struct {
+	phase    uint8
+	pos      int
+	depth    int
+	inStr    bool
+	escaped  bool
+	scanFrom int
+}
+
+func (s *tagScanner) scan(buf []byte, activeClose, configuredOpen string) (idx int, status tagScanStatus, tag string) {
+	if s.phase == tagPhaseLeadingSpace {
+		for s.pos < len(buf) && isJSONSpace(buf[s.pos]) {
+			s.pos++
+		}
+		if s.pos == len(buf) {
+			return -1, tagScanNeedMore, ""
+		}
+		if buf[s.pos] == '{' {
+			s.phase = tagPhaseJSON
+		} else {
+			s.phase = tagPhaseFallback
+			s.scanFrom = 0
+		}
 	}
-	if i == len(buf) {
-		return -1, tagScanNeedMore, ""
-	}
-	scanFrom := 0
-	if buf[i] == '{' {
-		depth := 0
-		inStr := false
-		escaped := false
-		j := i
-		for j < len(buf) {
-			c := buf[j]
-			if inStr {
-				if escaped {
-					escaped = false
-					j++
+
+	if s.phase == tagPhaseJSON {
+		for s.pos < len(buf) {
+			c := buf[s.pos]
+			if s.inStr {
+				if s.escaped {
+					s.escaped = false
+					s.pos++
 					continue
 				}
 				switch c {
 				case '\\':
-					escaped = true
+					s.escaped = true
 				case '"':
-					inStr = false
+					s.inStr = false
 				case '\n':
 					// Raw newline inside a JSON string is invalid RFC 8259 JSON;
 					// scan only the tail from here so quoted tag text inside the
 					// broken string is never mistaken for a nested call.
-					scanFrom = j
+					s.phase = tagPhaseFallback
+					s.scanFrom = s.pos
 					goto fallback
 				}
-				j++
+				s.pos++
 				continue
 			}
 			switch c {
 			case '"':
-				inStr = true
-				j++
+				s.inStr = true
+				s.pos++
 			case '{':
-				depth++
-				j++
+				s.depth++
+				s.pos++
 			case '}':
-				depth--
-				j++
-				if depth == 0 {
-					// End of top-level JSON object: skip trailing whitespace and
-					// expect a closing tag (any id, since a stale closer still
-					// frames the complete payload).
-					k := j
-					for k < len(buf) && isJSONSpace(buf[k]) {
-						k++
-					}
-					if k == len(buf) {
-						return -1, tagScanNeedMore, ""
-					}
-					if closeTag, ok := matchCloseTagAt(buf[k:]); ok {
-						return k, tagScanClose, closeTag
-					}
-					if activeClose != "" && strings.HasPrefix(buf[k:], activeClose) {
-						return k, tagScanClose, activeClose
-					}
-					if (activeClose != "" && strings.HasPrefix(activeClose, buf[k:])) || isPartialCloseTagPrefix(buf[k:]) {
-						return -1, tagScanNeedMore, ""
-					}
-					if open, ok := matchOpenTagAt(buf[k:], configuredOpen); ok {
-						return k, tagScanNestedOpen, open
-					}
-					if isPartialOpenTagPrefix(buf[k:], configuredOpen) {
-						return -1, tagScanNeedMore, ""
-					}
-					// Unexpected bytes after closing '}': scan only the tail so
-					// quoted tag text inside the JSON string is never matched.
-					scanFrom = k
-					goto fallback
+				s.depth--
+				s.pos++
+				if s.depth == 0 {
+					s.phase = tagPhaseAfterJSON
+					goto afterJSON
 				}
 			case '<':
 				// Outside a JSON string, '<' cannot appear in valid JSON: check
 				// immediately for a closing or nested opening tool-call tag (or a
 				// partial prefix at a chunk boundary).
-				if closeTag, ok := matchCloseTagAt(buf[j:]); ok {
-					return j, tagScanClose, closeTag
+				tail := string(buf[s.pos:])
+				if closeTag, ok := matchCloseTagAt(tail); ok {
+					return s.pos, tagScanClose, closeTag
 				}
-				if activeClose != "" && strings.HasPrefix(buf[j:], activeClose) {
-					return j, tagScanClose, activeClose
+				if activeClose != "" && strings.HasPrefix(tail, activeClose) {
+					return s.pos, tagScanClose, activeClose
 				}
-				if open, ok := matchOpenTagAt(buf[j:], configuredOpen); ok {
-					return j, tagScanNestedOpen, open
+				if open, ok := matchOpenTagAt(tail, configuredOpen); ok {
+					return s.pos, tagScanNestedOpen, open
 				}
-				if isPartialOpenTagPrefix(buf[j:], configuredOpen) ||
-					(activeClose != "" && strings.HasPrefix(activeClose, buf[j:])) ||
-					isPartialCloseTagPrefix(buf[j:]) {
+				if isPartialOpenTagPrefix(tail, configuredOpen) ||
+					(activeClose != "" && strings.HasPrefix(activeClose, tail)) ||
+					isPartialCloseTagPrefix(tail) {
 					return -1, tagScanNeedMore, ""
 				}
-				j++
+				s.pos++
 			default:
-				j++
+				s.pos++
 			}
 		}
 		return -1, tagScanNeedMore, ""
 	}
 
-fallback:
-	closeIdx, closeTag := findCloseTag(buf[scanFrom:], activeClose)
-	if closeIdx >= 0 {
-		closeIdx += scanFrom
+afterJSON:
+	if s.phase == tagPhaseAfterJSON {
+		// End of top-level JSON object: skip trailing whitespace and expect a
+		// closing tag (any id, since a stale closer still frames the payload).
+		for s.pos < len(buf) && isJSONSpace(buf[s.pos]) {
+			s.pos++
+		}
+		if s.pos == len(buf) {
+			return -1, tagScanNeedMore, ""
+		}
+		tail := string(buf[s.pos:])
+		if closeTag, ok := matchCloseTagAt(tail); ok {
+			return s.pos, tagScanClose, closeTag
+		}
+		if activeClose != "" && strings.HasPrefix(tail, activeClose) {
+			return s.pos, tagScanClose, activeClose
+		}
+		if (activeClose != "" && strings.HasPrefix(activeClose, tail)) || isPartialCloseTagPrefix(tail) {
+			return -1, tagScanNeedMore, ""
+		}
+		if open, ok := matchOpenTagAt(tail, configuredOpen); ok {
+			return s.pos, tagScanNestedOpen, open
+		}
+		if isPartialOpenTagPrefix(tail, configuredOpen) {
+			return -1, tagScanNeedMore, ""
+		}
+		// Unexpected bytes after closing '}': scan only the tail so quoted tag
+		// text inside the JSON string is never matched.
+		s.phase = tagPhaseFallback
+		s.scanFrom = s.pos
 	}
-	openIdx, open := findOpenTag(buf[scanFrom:], configuredOpen)
+
+fallback:
+	tail := string(buf[s.scanFrom:])
+	closeIdx, closeTag := findCloseTag(tail, activeClose)
+	if closeIdx >= 0 {
+		closeIdx += s.scanFrom
+	}
+	openIdx, open := findOpenTag(tail, configuredOpen)
 	if openIdx >= 0 {
-		openIdx += scanFrom
+		openIdx += s.scanFrom
 	}
 	if openIdx >= 0 && (closeIdx < 0 || openIdx < closeIdx) {
 		return openIdx, tagScanNestedOpen, open
 	}
 	if closeIdx >= 0 {
 		return closeIdx, tagScanClose, closeTag
+	}
+	// Advance past bytes that cannot start a partial tag: only the last '<'
+	// (if any) can still complete into an opening or closing tag on later chunks.
+	if lastLT := bytes.LastIndexByte(buf[s.scanFrom:], '<'); lastLT >= 0 {
+		s.scanFrom += lastLT
+	} else {
+		s.scanFrom = len(buf)
 	}
 	return -1, tagScanNeedMore, ""
 }
@@ -922,7 +958,11 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 	if chunk == "" || p.stopped {
 		return
 	}
-	p.buf += chunk
+	if p.inTag {
+		p.tagBuf = append(p.tagBuf, chunk...)
+	} else {
+		p.buf += chunk
+	}
 	if len(p.needles) == 0 {
 		out := p.buf
 		p.buf = ""
@@ -931,16 +971,17 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 	}
 	for !p.stopped {
 		if p.inTag {
-			idx, status, matchedTag := scanToolTagClose(p.buf, p.activeClose, p.openTag)
+			idx, status, matchedTag := p.tagScan.scan(p.tagBuf, p.activeClose, p.openTag)
 			switch status {
 			case tagScanNeedMore:
 				return
 			case tagScanNestedOpen:
 				nestedOpen := matchedTag
+				prefix := string(p.tagBuf[:idx])
 				// A complete valid tool call before another opening tag is still
 				// that call even when the first tag never closed; malformed
 				// payloads stay literal as before.
-				if call, rest, ok := decodeToolCallPrefix(p.buf[:idx], p.allowed); ok {
+				if call, rest, ok := decodeToolCallPrefix(prefix, p.allowed); ok {
 					stripped := stripTrailingFenceOpen(p.preTag, p.fences)
 					p.preTag = ""
 					if stripped != "" {
@@ -958,15 +999,19 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 					}
 					p.activeOpen = nestedOpen
 					p.activeClose = closeTagForOpen(nestedOpen)
-					p.buf = p.buf[idx+len(nestedOpen):]
+					n := copy(p.tagBuf, p.tagBuf[idx+len(nestedOpen):])
+					p.tagBuf = p.tagBuf[:n]
+					p.tagScan = tagScanner{}
 					p.afterTool = false
 					continue
 				}
-				literal := p.preTag + p.activeOpen + p.buf[:idx]
+				literal := p.preTag + p.activeOpen + prefix
 				p.preTag = ""
 				p.activeOpen = nestedOpen
 				p.activeClose = closeTagForOpen(nestedOpen)
-				p.buf = p.buf[idx+len(nestedOpen):]
+				n := copy(p.tagBuf, p.tagBuf[idx+len(nestedOpen):])
+				p.tagBuf = p.tagBuf[:n]
+				p.tagScan = tagScanner{}
 				p.emitLiteralWithStops(literal, emit)
 				continue
 			case tagScanClose:
@@ -975,10 +1020,17 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 					closeTag = p.activeClose
 				}
 				end := idx
-				payload := strings.TrimSpace(p.buf[:end])
-				after := p.buf[end+len(closeTag):]
+				payload := strings.TrimSpace(string(p.tagBuf[:end]))
+				after := string(p.tagBuf[end+len(closeTag):])
+				var rawTag string
+				call, ok := decodeToolCall(payload, p.allowed)
+				if !ok {
+					rawTag = string(p.tagBuf[:end+len(closeTag)])
+				}
+				p.tagBuf = p.tagBuf[:0]
+				p.tagScan = tagScanner{}
 				p.inTag = false
-				if call, ok := decodeToolCall(payload, p.allowed); ok {
+				if ok {
 					stripped := stripTrailingFenceOpen(p.preTag, p.fences)
 					removedFence := len(stripped) < len(p.preTag)
 					if stripped != "" {
@@ -992,7 +1044,7 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 					}
 					continue
 				}
-				literal := p.preTag + p.activeOpen + p.buf[:end+len(closeTag)]
+				literal := p.preTag + p.activeOpen + rawTag
 				p.preTag = ""
 				p.buf = after
 				p.emitLiteralWithStops(literal, emit)
@@ -1039,7 +1091,9 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 			p.preTag = p.buf[:tagIdx]
 			p.activeOpen = openTag
 			p.activeClose = closeTagForOpen(openTag)
-			p.buf = p.buf[tagIdx+len(openTag):]
+			p.tagBuf = append(p.tagBuf[:0], p.buf[tagIdx+len(openTag):]...)
+			p.buf = ""
+			p.tagScan = tagScanner{}
 			p.inTag = true
 			continue
 		}
@@ -1064,6 +1118,9 @@ func (p *responseParser) finish(emit func(parsedEvent), dropUnclosedTag bool) {
 		return
 	}
 	for p.inTag && !p.stopped {
+		rawTag := string(p.tagBuf)
+		p.tagBuf = p.tagBuf[:0]
+		p.tagScan = tagScanner{}
 		p.inTag = false
 		if dropUnclosedTag {
 			// Truncated by max_tokens mid-tool-call: emit prose before <tag>
@@ -1073,7 +1130,7 @@ func (p *responseParser) finish(emit func(parsedEvent), dropUnclosedTag bool) {
 			p.preTag = ""
 			break
 		}
-		if call, rest, ok := decodeToolCallPrefix(p.buf, p.allowed); ok {
+		if call, rest, ok := decodeToolCallPrefix(rawTag, p.allowed); ok {
 			// The model sometimes drops the closing tag at the end of a turn
 			// (agy gemini-4-neon-medium): a complete, valid tool-call payload
 			// with no close tag is still that call, not prose.
@@ -1093,7 +1150,7 @@ func (p *responseParser) finish(emit func(parsedEvent), dropUnclosedTag bool) {
 			}
 			continue
 		}
-		p.buf = p.preTag + p.activeOpen + p.buf
+		p.buf = p.preTag + p.activeOpen + rawTag
 		p.preTag = ""
 		break
 	}
