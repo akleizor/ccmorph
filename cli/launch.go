@@ -449,12 +449,14 @@ func (l *launcher) logInit() {
 // drops every memoized read — what it wrote is not what they saw; the store's own
 // reads (#478) and the conf's (GH-561), since the save ops rewrite the conf.
 func (l *launcher) runStore(a util.StoreArgs, errw io.Writer) (string, int) {
+	var wrote bool
+	a.Wrote = &wrote
 	type res struct {
 		out string
 		rc  int
 	}
 	r, ok := try(l, "config-store "+a.Op, func() res { out, rc := util.ConfigStore(a, errw); return res{out, rc} })
-	if storeSaves(a.Op) {
+	if storeSaves(a.Op) && (!ok || wrote) {
 		l.storeReads = nil
 		l.confReads = nil
 	}

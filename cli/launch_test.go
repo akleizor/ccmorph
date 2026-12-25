@@ -2497,6 +2497,40 @@ func TestAReadAfterTheSameCommandsWriteSeesTheNewValue(t *testing.T) {
 	}
 }
 
+func TestNoOpSeedModelDefaultsKeepsLaunchMemos(t *testing.T) {
+	name := "seeded"
+	l := storeTestLauncher(t, name,
+		"type=apikey\nbase_url=https://gw.test\napi_key=gw-key-1\nmodel=m-first\n",
+		"{\"env\":{}}\n")
+	// Unseeded conf (no model_defaults=1): first seed-model-defaults rewrites
+	// the conf and must drop both memos so subsequent reads observe the seeded state.
+	if f, ok := l.readQuiet(name); !ok || f["model_defaults"] != "" {
+		t.Fatalf("initial unseeded readQuiet: %v, ok %v", f, ok)
+	}
+	if _, rc := l.configStore("seed-model-defaults", name, "model"); rc != 0 {
+		t.Fatalf("mutating seed-model-defaults: rc %d", rc)
+	}
+	if l.confReads != nil || l.storeReads != nil {
+		t.Fatalf("mutating seed-model-defaults must drop memos")
+	}
+
+	// Steady-state conf (canonical, model_defaults=1 already present): populating
+	// both memos and running seed-model-defaults again writes nothing and must
+	// keep both memos intact.
+	if f, ok := l.readQuiet(name); !ok || f["model_defaults"] != "1" || f["model"] != "m-first" {
+		t.Fatalf("seeded readQuiet: %v, ok %v", f, ok)
+	}
+	if got, rc := l.configStoreQ("get", name, "model"); rc != 0 || got != "m-first" {
+		t.Fatalf("seeded get: %q, rc %d", got, rc)
+	}
+	if got, rc := l.configStore("seed-model-defaults", name, "model"); rc != 0 || got != "m-first" {
+		t.Fatalf("no-op seed-model-defaults: %q, rc %d", got, rc)
+	}
+	if len(l.confReads) == 0 || len(l.storeReads) == 0 {
+		t.Fatalf("no-op seed-model-defaults dropped memos: confReads=%d storeReads=%d", len(l.confReads), len(l.storeReads))
+	}
+}
+
 // TestABrokenProfilesRefusalIsWordedTheSameOnEveryRead guards the memo's
 // refusal half (#478): a profile whose settings layer is broken refuses every
 // read, and one command that stacks reads must hear the store's one wording

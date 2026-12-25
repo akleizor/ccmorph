@@ -141,6 +141,10 @@ type StoreArgs struct {
 	// nil when it holds none: a projection run inside a launch upgrades the
 	// launch's own lock instead of waiting on it (#939).
 	Live *os.File
+	// Wrote, when non-nil, is set to true if ConfigStore replaced any file on
+	// disk (or failed/materialized so callers must treat on-disk state as changed)
+	// and false when a save op succeeded without touching any file.
+	Wrote *bool
 }
 
 // layerProfileDir is the profile dir a layer path names, "" when the path is
@@ -171,6 +175,9 @@ func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
 	maxAttempts := 1
 	if (op == "prepare-launch" || op == "seed-model-defaults") && a.Change.Snapshot == "" {
 		maxAttempts = 4
+	}
+	if a.Wrote != nil {
+		*a.Wrote = false
 	}
 	var (
 		exit          int
@@ -206,6 +213,9 @@ func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
 		}
 	}
 	if err != nil {
+		if a.Wrote != nil {
+			*a.Wrote = true
+		}
 		var r *refusal
 		if errors.As(err, &r) {
 			fmt.Fprintf(errw, "ccmorph: %v\n", err)
@@ -216,6 +226,9 @@ func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
 	}
 	if exit != 0 || len(materialize) == 0 || op != "prepare-launch" {
 		return out.String(), exit
+	}
+	if a.Wrote != nil {
+		*a.Wrote = true
 	}
 	// settings-compose's own statuses, shifted past the store's: exit 1 still means
 	// "the store failed, do not start".
@@ -688,6 +701,9 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 		return 0, "", cerr
 	}
 	cleanup()
+	if a.Wrote != nil && len(applied) > 0 {
+		*a.Wrote = true
+	}
 	// A replacement stops referencing the old login item. Remove it only
 	// after the new conf is committed; a failed save still needs the old item.
 	if runtime.GOOS == "darwin" && !a.Change.KeepCredential && credentialField != "" {
