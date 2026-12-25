@@ -7,6 +7,13 @@
 
 ## Unreleased
 
+## v0.6.57 — 2026-12-25
+
+### Fixed
+
+- `router`: escalate consecutive backoff durations (`15m -> 1h -> 4h -> 24h`, cleared on completion and retained across maintenance for 24h), back off the whole provider on `429 insufficient balance` or a second sibling model hitting `429`, fail over before tool use on zero-token pre-inference HTTP `400`/`404`/`422` rejections (including cross-tier failover), and reject unserved explicit `--profile`/`--model` pins before ledgering or launching (#1748, #1783).
+- `translator`: preserve images in tool results (#1667).
+
 ## v0.6.56 — 2026-12-23
 
 ### Added
