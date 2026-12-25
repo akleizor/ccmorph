@@ -268,4 +268,17 @@ func TestSplitPoolProviderFaultBacksOffBaseProfile(t *testing.T) {
 	if !isAvailabilityBlocked("agy", after) {
 		t.Fatalf("expected base profile 'agy' to be backed off after CauseBalance on split pool")
 	}
+
+	// 5. Status parent row for split-pool profile reflects base-profile unavailability.
+	if err := savePoolRegistry(map[string]PoolRecord{
+		"agy:claude": {Conf: "agy", Slug: "claude", Models: []string{"claude-sonnet-5-5"}},
+		"agy:gemini": {Conf: "agy", Slug: "gemini", Models: []string{"gemini-4-hydrogen"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var stOut bytes.Buffer
+	statusWith(&stOut, &stOut, false)
+	if !strings.Contains(stOut.String(), "(2 pools) unavailable") {
+		t.Fatalf("status parent row missing unavailable mark:\n%s", stOut.String())
+	}
 }

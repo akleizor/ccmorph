@@ -207,7 +207,7 @@ func budgetErrorResponse(r *http.Request, name string, spent, limit float64) (*h
 	b := compactErrorJSON("rate_limit_error", msg)
 	h := make(http.Header)
 	h.Set("Content-Type", "application/json")
-	h.Set("x-should-retry", "false")
+	h.Set(shim.ShouldRetryHeader, "false")
 	return &http.Response{
 		StatusCode:    http.StatusTooManyRequests,
 		Status:        "429 Too Many Requests",

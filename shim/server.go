@@ -439,7 +439,7 @@ func (rq *request) fail(status int) {
 // errorBody ends the exchange with an Anthropic-shaped error Claude Code can read.
 func (rq *request) errorBody(status int, body []byte) {
 	if status == http.StatusPaymentRequired {
-		rq.w.Header().Set("x-should-retry", "false")
+		rq.w.Header().Set(ShouldRetryHeader, "false")
 	}
 	h := rq.w.Header()
 	h.Set("Content-Type", "application/json")
