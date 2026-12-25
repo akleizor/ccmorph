@@ -282,10 +282,11 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 				} else {
 					o.Identities[profile] = snap.ID
 					fields = snap.Fields
-					for m, v := range DiscoveredValues(fields) {
+					doc := discoveredDoc(fields)
+					for m, v := range valuesOf(doc) {
 						baseline[profile+":"+m] = v
 					}
-					for m, t := range DiscoveredSources(fields) {
+					for m, t := range sourcesOf(doc) {
 						catalogueTags[profile+":"+m] = t
 					}
 				}

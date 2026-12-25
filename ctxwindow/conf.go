@@ -625,23 +625,28 @@ func mappedTarget(fields map[string]string, mapping obj, bare string) string {
 	return modelid.TrimWindowMarker(s)
 }
 
+// RouteKnown reports whether d.Values carries model directly or through a glob
+// pattern after mapping through fields' model_map.
+func (d Discovered) RouteKnown(fields map[string]string, model string) bool {
+	target := mappedTargetFromFields(fields, model)
+	if _, ok := d.Values[target]; ok {
+		return true
+	}
+	for p := range d.Values {
+		if glob(target, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // RouteKnown is whether the route's discovered table carries model, as itself
 // or through a glob pattern, mapped to its target first. It is the judgement
 // `ccmorph context`'s save form makes for a provider, whose catalogue is not
 // readable with the profile's own credentials — the probe that fills this
 // table is the evidence the route offers.
 func RouteKnown(fields map[string]string, model string) bool {
-	target := mappedTargetFromFields(fields, model)
-	discovered := DiscoveredValues(fields)
-	if _, ok := discovered[target]; ok {
-		return true
-	}
-	for p := range discovered {
-		if glob(target, p) {
-			return true
-		}
-	}
-	return false
+	return Discovered{Values: DiscoveredValues(fields)}.RouteKnown(fields, model)
 }
 
 // ProfileWindows is the profile's discovered and manual windows, manual winning.
