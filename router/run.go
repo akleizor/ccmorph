@@ -1060,8 +1060,8 @@ func completeClassified(c Config, id, text string, cf ClassifiedFailure, usage t
 			settle(Row{"outcome": hard, "finished": now})
 			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", routerProf, hard)
 		}
-		if cf.Cause == CauseAuth && cf.Scope == ScopeProvider {
-			markBackoffWithMin(routerProf, now, "auth", cf.RetryAfter)
+		if (cf.Cause == CauseAuth || cf.Cause == CauseError) && cf.Scope == ScopeProvider {
+			markBackoffWithMin(routerProf, now, hard, cf.RetryAfter)
 			settle(Row{"outcome": hard, "finished": now})
 			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", routerProf, hard)
 		}

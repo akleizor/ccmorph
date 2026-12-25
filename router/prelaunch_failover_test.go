@@ -1,0 +1,152 @@
+package router
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestPrelaunchCcmorphErrorFailsOverAndBacksOffProvider(t *testing.T) {
+	root := hookEnv(t, true)
+	writeProfileConf := func(name, model string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name+".conf"),
+			[]byte("type=apikey\nbase_url=https://"+name+".example\nmodel="+model+"\napi_key=test-key\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeProfileConf("deadgw", "m-dead")
+	writeProfileConf("goodgw", "m-good")
+	if err := writeJSON(ConfigPath(), Config{
+		Enabled: true,
+		Order:   []string{"m-dead", "m-good"},
+		Profiles: map[string]ProfileConfig{
+			"deadgw": {Class: "free"},
+			"goodgw": {Class: "free"},
+		},
+		Labels: map[string]Label{
+			"m-dead": {Family: "glm", Tier: "mid", Source: "config"},
+			"m-good": {Family: "gemini", Tier: "mid", Source: "config"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fakeWorker(t, `if [ "$2" = "deadgw" ]; then
+  echo "ccmorph: adapter for 'deadgw' did not become ready" >&2
+  exit 1
+fi
+echo '{"type":"assistant","message":{"model":"'$4'","stop_reason":"end_turn","content":[{"type":"text","text":"recovered-on-'$2'"}]}}'
+echo '{"type":"result","is_error":false,"result":"recovered-on-'$2'","usage":{"input_tokens":10,"output_tokens":5}}'`)
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"dispatch", "--domain", "code", "--tier", "mid", "--no-decider", "check route"},
+		strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("dispatch failed: exit %d err %q", code, errOut.String())
+	}
+	if out.String() != "recovered-on-goodgw" {
+		t.Fatalf("out = %q, want recovered-on-goodgw", out.String())
+	}
+	if !isAvailabilityBlocked("deadgw", nowSec()) {
+		t.Fatalf("expected deadgw provider to be backed off after pre-launch failure")
+	}
+	rows := readRows(ledgerPath())
+	if len(rows) < 2 {
+		t.Fatalf("expected 2 ledger attempts, got %d", len(rows))
+	}
+	if got := rows[0]["exec_phase"]; got != string(PhaseNotStarted) {
+		t.Fatalf("attempt 1 exec_phase = %v, want %q", got, PhaseNotStarted)
+	}
+	if got := rows[0]["failure_scope"]; got != string(ScopeProvider) {
+		t.Fatalf("attempt 1 failure_scope = %v, want %q", got, ScopeProvider)
+	}
+}
+
+func TestLauncherSignedOutErrorClassifiesAsProviderAuthAndFailsOver(t *testing.T) {
+	w := workerRun{
+		status:  1,
+		errText: "ccmorph: sub1: not signed in — sign in again: ccmorph login sub1\n",
+	}
+	cf := classifyWorkerFailure(Config{}, w, false)
+	if cf.Cause != CauseAuth || cf.Scope != ScopeProvider || cf.Phase != PhaseNotStarted || !cf.Failover || cf.LegacyKind != "auth" {
+		t.Fatalf("unexpected classification: %+v", cf)
+	}
+}
+
+func TestStartedWorkerWithCcmorphStderrNeverFailsOver(t *testing.T) {
+	w := workerRun{
+		status:       1,
+		streamParsed: true,
+		realTurns:    1,
+		toolRan:      true,
+		out:          "partial",
+		errText:      "ccmorph: warning after tool ran\n",
+	}
+	cf := classifyWorkerFailure(Config{}, w, false)
+	if cf.Phase != PhaseStarted || cf.Failover {
+		t.Fatalf("started worker must not fail over: %+v", cf)
+	}
+}
+
+func TestStreamParsedErrorWithProgressStderrStaysModelScoped(t *testing.T) {
+	w := workerRun{
+		status:       1,
+		streamParsed: true,
+		isError:      true,
+		answer:       "API Error: 500 internal error",
+		errText:      "ccmorph: connecting to 'gw' (up to 10s, Ctrl-C to cancel)\n",
+	}
+	cf := classifyWorkerFailure(Config{}, w, false)
+	if cf.Cause != CauseError || cf.Scope != ScopeModel || cf.Failover {
+		t.Fatalf("parsed stream error with launcher progress stderr must stay model-scoped: %+v", cf)
+	}
+}
+
+func TestPreToolUseInheritModelRoutesAndPinnedRecordsPinSource(t *testing.T) {
+	hookEnv(t, true)
+
+	// 1. model: "inherit" is not a pin — router routes it normally.
+	var out bytes.Buffer
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-inherit","tool_input":{"prompt":"write code","model":"inherit","subagent_type":"general-purpose"}}`), &out)
+	if out.Len() == 0 {
+		t.Fatalf("expected model: inherit to be routed, got empty PreToolUse output")
+	}
+	var resp struct {
+		HookSpecificOutput struct {
+			UpdatedInput map[string]any `json:"updatedInput"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatalf("decode PreToolUse output: %v (%q)", err, out.String())
+	}
+	if got, _ := resp.HookSpecificOutput.UpdatedInput["model"].(string); got == "" || strings.EqualFold(got, "inherit") {
+		t.Fatalf("updatedInput.model = %q, want a routed native alias", got)
+	}
+
+	// 2. Explicit model pin and fork record pin_source while keeping reason="pinned".
+	out.Reset()
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-model","tool_input":{"prompt":"review","model":"opus","subagent_type":"general-purpose"}}`), &out)
+	if out.Len() != 0 {
+		t.Fatalf("explicit model pin must stay unrouted, got %q", out.String())
+	}
+	PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-fork","tool_input":{"prompt":"branch","subagent_type":"fork"}}`), &out)
+	if out.Len() != 0 {
+		t.Fatalf("fork must stay unrouted, got %q", out.String())
+	}
+
+	outcomes := readRows(filepath.Join(routerDir(), "outcomes.jsonl"))
+	byID := map[string]Row{}
+	for _, r := range outcomes {
+		if id, ok := r["tool_use_id"].(string); ok {
+			byID[id] = r
+		}
+	}
+	if got := byID["tu-model"]; got["reason"] != "pinned" || got["pin_source"] != "input" || got["model"] != "opus" {
+		t.Fatalf("tu-model outcome = %+v, want reason=pinned pin_source=input model=opus", got)
+	}
+	if got := byID["tu-fork"]; got["reason"] != "pinned" || got["pin_source"] != "fork" || got["subagent_type"] != "fork" {
+		t.Fatalf("tu-fork outcome = %+v, want reason=pinned pin_source=fork subagent_type=fork", got)
+	}
+}

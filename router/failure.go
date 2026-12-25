@@ -75,6 +75,13 @@ var (
 	// must never poison healthy models with cooldowns).
 	requestInvalidRE = regexp.MustCompile(`(?i)(?:prompt is too long|context[_\s]+length[_\s]+exceeded|maximum context length|input is too long|too many tokens|exceeds[^\n]{0,30}context|malformed|json[_\s]+schema|invalid[_\s]+schema)`)
 
+	// Launcher preflight errors printed by ccmorph itself before Claude Code runs
+	// (unreachable gateway, dead bridge, adapter failure, refused credential).
+	ccmorphPreflightRE = regexp.MustCompile(`(?m)^\s*ccmorph:\s+`)
+
+	// Auth refusals reported by ccmorph's own preflight/quota probes without an HTTP 401 line.
+	launcherAuthRE = regexp.MustCompile(`(?i)(?:\bnot signed in\b|\bsign in again\b|\bccmorph login\b|was told not to use the api key)`)
+
 	retryAfterSecRE = regexp.MustCompile(`(?i)\bretry[-_\s]+(?:after|in)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?\b`)
 )
 
@@ -90,13 +97,21 @@ func parseRetryAfter(text string) float64 {
 	return v
 }
 
+// isPrelaunchError reports whether ccmorph itself failed before Claude Code
+// produced any output or stream events (dead bridge, unreachable gateway,
+// adapter startup failure).
+func isPrelaunchError(w workerRun) bool {
+	return !w.streamParsed && !w.toolRan && w.usage.total() == 0 && w.realTurns == 0 &&
+		strings.TrimSpace(w.out) == "" && ccmorphPreflightRE.MatchString(w.errText)
+}
+
 // workerExecPhase determines whether inference started before a worker failed.
 // Zero usage alone is not proof of non-execution when stream-json never parsed.
 func workerExecPhase(w workerRun, text string) ExecPhase {
 	if w.toolRan || w.usage.total() > 0 || w.realTurns > 0 {
 		return PhaseStarted
 	}
-	if w.streamParsed || cliErrorPrefix.MatchString(text) || strings.Contains(text, "is not served by") {
+	if w.streamParsed || cliErrorPrefix.MatchString(text) || strings.Contains(text, "is not served by") || isPrelaunchError(w) {
 		return PhaseNotStarted
 	}
 	return PhaseUnknown
@@ -141,7 +156,15 @@ func classifyWorkerFailure(c Config, w workerRun, resume bool) ClassifiedFailure
 	if legacy == "" {
 		return ClassifiedFailure{Cause: CauseNone, Phase: phase}
 	}
-	return classifyOutcome(fullText, legacy, phase)
+	cf := classifyOutcome(fullText, legacy, phase)
+	// Confirmed ccmorph pre-launch failure (dead bridge, unreachable gateway,
+	// adapter startup failure) before Claude emitted any stream output: pause
+	// the failing provider and fail over safely.
+	if cf.Cause == CauseError && isPrelaunchError(w) {
+		cf.Scope = ScopeProvider
+		cf.Failover = true
+	}
+	return cf
 }
 
 // classifyOutcome maps a failure's text, legacy kind, and execution phase to a
@@ -198,6 +221,14 @@ func classifyOutcome(text, legacyHard string, phase ExecPhase) ClassifiedFailure
 			return ClassifiedFailure{
 				Cause: CauseRequestInvalid, Scope: ScopeNone, Phase: phase,
 				Failover: false, LegacyKind: "error",
+			}
+		}
+		// Signed-out / refused-key launcher messages without an HTTP 401 line:
+		// pause the whole profile/provider and fail over when inference has not started.
+		if launcherAuthRE.MatchString(text) {
+			return ClassifiedFailure{
+				Cause: CauseAuth, Scope: ScopeProvider, Phase: phase,
+				RetryAfter: retryAfter, Failover: phase != PhaseStarted, LegacyKind: "auth",
 			}
 		}
 		return ClassifiedFailure{Cause: CauseError, Scope: ScopeModel, Phase: phase, Failover: false, LegacyKind: "error"}

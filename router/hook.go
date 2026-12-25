@@ -239,11 +239,29 @@ func PreToolUse(in io.Reader, w io.Writer) {
 	if err != nil || !c.Enabled {
 		return
 	}
-	unrouted := func(reason string) {
-		outcomeAppend(Row{"ts": nowSec(), "event": "unrouted", "reason": reason, "tool_use_id": ev.ToolUseID})
+	unrouted := func(reason string, extra ...Row) {
+		row := Row{"ts": nowSec(), "event": "unrouted", "reason": reason, "tool_use_id": ev.ToolUseID}
+		for _, e := range extra {
+			for k, v := range e {
+				if v != "" {
+					row[k] = v
+				}
+			}
+		}
+		outcomeAppend(row)
 	}
-	if str("model") != "" || str("subagent_type") == "fork" || agentPinnedModel(str("subagent_type")) != "" {
-		unrouted("pinned")
+	subagent := str("subagent_type")
+	inputModel := str("model")
+	if inputModel != "" && !strings.EqualFold(inputModel, "inherit") {
+		unrouted("pinned", Row{"pin_source": "input", "model": inputModel, "subagent_type": subagent})
+		return
+	}
+	if subagent == "fork" {
+		unrouted("pinned", Row{"pin_source": "fork", "subagent_type": subagent})
+		return
+	}
+	if fm := agentPinnedModel(subagent); fm != "" {
+		unrouted("pinned", Row{"pin_source": "agent", "model": fm, "subagent_type": subagent})
 		return
 	}
 	session := sessionProfile(ev.SessionID)
@@ -277,6 +295,8 @@ func PreToolUse(in io.Reader, w io.Writer) {
 		input := cloneToolInput(ev.ToolInput, prompt, d.Pick.Effort)
 		if alias != "" {
 			input["model"] = alias
+		} else if strings.EqualFold(inputModel, "inherit") {
+			delete(input, "model")
 		}
 		hookOut(w, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PreToolUse", "updatedInput": input,
 			"additionalContext": fmt.Sprintf("router: %s → %s · %s · effort %s%s.", d.Task.Label(), d.Pick.RouterProfile(), d.Pick.Model, d.Pick.Effort, via)}})
