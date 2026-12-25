@@ -513,3 +513,37 @@ func TestRmNamesTheWayOnWhenTheLastProfileGoes(t *testing.T) {
 		})
 	}
 }
+
+func TestAcquireLockRunsSetMvRmInProcessWithoutSpawningCore(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "argv.log")
+	body := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '" + logPath + "'\nexit 99\n"
+	if err := os.WriteFile(filepath.Join(dir, "ccmorph-core"), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	l := storeTestLauncher(t, "alpha",
+		"type=apikey\nbase_url=https://gw.test\napi_key={{SECRET_q4v7m2x8n5p1}}\n", "")
+	l.libexec = dir
+	t.Setenv("CCMORPH_CONTEXT_LOCKED", "")
+	t.Setenv("CCMORPH_PROFILE_LOCK_HELD", "")
+
+	if rc := l.getSet("set", []string{"alpha", "effort", "high"}); rc != 0 {
+		t.Fatalf("set under in-process lock: rc %d", rc)
+	}
+	if rc := l.mv([]string{"alpha", "beta"}); rc != 0 {
+		t.Fatalf("mv under in-process lock: rc %d", rc)
+	}
+	if _, stderr, rc := rmOutput(t, l, "beta", "y\n"); rc != 0 {
+		t.Fatalf("rm under in-process lock: rc %d stderr=%q", rc, stderr)
+	}
+	if got := os.Getenv("CCMORPH_CONTEXT_LOCKED"); got != "" {
+		t.Fatalf("CCMORPH_CONTEXT_LOCKED leaked after release: %q", got)
+	}
+	if got := os.Getenv("CCMORPH_PROFILE_LOCK_HELD"); got != "" {
+		t.Fatalf("CCMORPH_PROFILE_LOCK_HELD leaked after release: %q", got)
+	}
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		got, _ := os.ReadFile(logPath)
+		t.Fatalf("set/mv/rm spawned ccmorph-core unexpectedly: %q", got)
+	}
+}

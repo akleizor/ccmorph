@@ -6,7 +6,6 @@ import (
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -14,22 +13,35 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 )
 
-// locked re-runs this verb under the profile's context lock unless already
-// inside it, as the zsh did through `model-window --locked`.
-func (l *launcher) locked(key string, args []string) (int, bool) {
+// acquireLock holds every named profile's context lock in-process unless the
+// caller already holds that exact key (CCMORPH_CONTEXT_LOCKED), exporting
+// CCMORPH_PROFILE_LOCK_HELD so in-process writers and child commands do not
+// deadlock. The returned release restores the environment and closes the locks.
+func (l *launcher) acquireLock(names ...string) (release func(), ok bool) {
+	key := lockKey(names...)
 	if os.Getenv("CCMORPH_CONTEXT_LOCKED") == key {
-		return 0, false
+		return func() {}, true
 	}
-	core := filepath.Join(l.libexec, "ccmorph-core")
-	cmd := exec.Command(core, append([]string{"model-window", "--locked", key, core, "cli"}, args...)...)
-	cmd.Env = append(append(os.Environ(), l.handoff()...), "CCMORPH_STATE_DIR="+l.dir, "CCMORPH_CONTEXT_LOCKED="+key)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	return runRC(cmd), true
+	restoreEnv := holdEnv([]string{"CCMORPH_STATE_DIR=" + l.dir}, []string{"MODEL_WINDOW_PROFILE_CONF"})
+	heldEnv, unlock, err := ctxwindow.AcquireProfileLocks(names)
+	if err != nil {
+		restoreEnv()
+		l.err(err.Error())
+		return nil, false
+	}
+	restoreLock := holdEnv([]string{
+		"CCMORPH_CONTEXT_LOCKED=" + key,
+		"CCMORPH_PROFILE_LOCK_HELD=" + heldEnv,
+	}, nil)
+	return func() {
+		restoreLock()
+		restoreEnv()
+		unlock()
+	}, true
 }
 
 // rm is `ccmorph rm <profile>`: conf, private state, keychain item and lock.
 func (l *launcher) rm(args []string) int {
-	raw := args
 	args = afterDashDash(args)
 	name := ""
 	if len(args) > 0 {
@@ -53,11 +65,11 @@ func (l *launcher) rm(args []string) int {
 		l.noProfile(name)
 		return 1
 	}
-	// The re-exec keeps the separator a flag-shaped name came with: the inner
-	// rm must read the same name, not a flag.
-	if rc, done := l.locked(lockKey(name), append([]string{"rm"}, raw...)); done {
-		return rc
+	release, ok := l.acquireLock(name)
+	if !ok {
+		return 1
 	}
+	defer release()
 	// What rm offers is what it will remove (GH-837): a leftover from a
 	// cancelled sign-in is the profile home and the live lock, never the auth
 	// directory the browser logins use, so the offer names only paths on disk.
@@ -216,7 +228,6 @@ func (l *launcher) removeProfileDir(name string) bool {
 
 // mv is `ccmorph mv <old> <new>`, rolled back whole on any failure.
 func (l *launcher) mv(args []string) int {
-	raw := args
 	args = afterDashDash(args)
 	if len(args) < 2 {
 		l.err("usage: " + usageLine("mv"))
@@ -241,9 +252,11 @@ func (l *launcher) mv(args []string) int {
 		l.err("'" + to + "' differs from '" + from + "' only by letter case; a rename cannot change only the case. Choose another name.")
 		return 1
 	}
-	if rc, done := l.locked(lockKey(from, to), append([]string{"mv"}, raw...)); done {
-		return rc
+	release, locked := l.acquireLock(from, to)
+	if !locked {
+		return 1
 	}
+	defer release()
 	if !l.exists(from) {
 		l.noProfile(from)
 		return 1
