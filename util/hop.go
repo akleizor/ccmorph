@@ -26,18 +26,30 @@ type psRow struct {
 var sysctlTable = sysctlProcessTable
 
 // processTable is one read of the process table: pid -> parent, executable,
-// argv and start time; sysctl on darwin, ps elsewhere or when that read fails
-// its self-check. Its ps fallback reads without a deadline: a caller that needs
-// one uses processTableWithin.
+// and argv; sysctl on darwin, ps elsewhere or when that read fails its
+// self-check. Its ps fallback skips start times (only GCStale reads them) and
+// runs without a deadline: a caller that needs a deadline uses
+// processTableWithin, and a caller that needs start times uses
+// processTableWithStart.
 func processTable() map[int]psRow { return processTableWithin(context.Background()) }
+
+// processTableWithStart is processTable including process start times on the ps
+// fallback path, for callers (GCStale) that verify PID reuse against start time.
+func processTableWithStart() map[int]psRow {
+	return processTableOpts(context.Background(), true)
+}
 
 // processTableWithin is processTable with the ps fallback bounded by ctx: a
 // caller that has given up on the read leaves no ps of its own running.
 func processTableWithin(ctx context.Context) map[int]psRow {
+	return processTableOpts(ctx, false)
+}
+
+func processTableOpts(ctx context.Context, needStart bool) map[int]psRow {
 	if t, ok := sysctlTable(); ok {
 		return t
 	}
-	return psProcessTable(ctx)
+	return psProcessTable(ctx, needStart)
 }
 
 // psPipeGrace is how long a ps pass may keep its output pipe after the pass
@@ -76,12 +88,13 @@ func psOutput(ctx context.Context, env []string, args ...string) (raw []byte, gr
 	return raw, false, err
 }
 
-// psProcessTable is processTable through ps. The start times come from a read
-// of their own: a ps without lstart then costs the times and not the rows hop
-// needs, and a line that does not parse leaves its row at the cannot-tell zero.
-// Every pass runs under ctx, so a stalled ps is killed with the caller's
-// deadline rather than outliving the read.
-func psProcessTable(ctx context.Context) map[int]psRow {
+// psProcessTable is processTable through ps. Start times are read only when
+// needStart is set so hop, session ancestry, and adapter-liveness checks do not
+// pay a third ps invocation whose output they never read; a ps without lstart
+// then costs the times and not the rows hop needs, and a line that does not
+// parse leaves its row at the cannot-tell zero. Every pass runs under ctx, so a
+// stalled ps is killed with the caller's deadline rather than outliving the read.
+func psProcessTable(ctx context.Context, needStart bool) map[int]psRow {
 	// The skeleton pass answers from a graced flush too (#1072): the pass
 	// exited 0 with its whole table written, so hop and a nested launch act
 	// on the rows it named, not on a discard that reads as "no such process".
@@ -115,6 +128,9 @@ func psProcessTable(ctx context.Context) map[int]psRow {
 				rows[pid] = r
 			}
 		}
+	}
+	if !needStart {
+		return rows
 	}
 	// lstart is "Mon Jan _2 15:04:05 2006" in the locale's words, so the read
 	// pins LC_ALL and the fields are joined back for the one layout parsed. A

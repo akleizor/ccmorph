@@ -510,7 +510,7 @@ func TestPsProcessTableReadsStartTimes(t *testing.T) {
 	}
 	defer func() { cmd.Process.Kill(); cmd.Wait() }()
 
-	tab := psProcessTable(context.Background())
+	tab := psProcessTable(context.Background(), true)
 	r, ok := tab[cmd.Process.Pid]
 	if !ok || r.ppid != os.Getpid() || r.args != "/bin/sleep 30" {
 		t.Fatalf("the child must be read with its parent and argv, got %+v", r)
@@ -557,7 +557,7 @@ func TestPsProcessTableDoesNotWaitOnAGrandchildHoldingThePipe(t *testing.T) {
 	// The grace does not un-happen the read (#1072): the passes flushed their
 	// (here: empty) tables and exited 0, so the read answers with the table it
 	// made, not a nil discard.
-	if got := processTableWithin(ctx); got == nil {
+	if got := processTableOpts(ctx, true); got == nil {
 		t.Fatal("a graced read is a read: it must answer with the table it flushed, got nil")
 	}
 	// The sleeps outlive the bound by seconds: an answer at the bound can only
@@ -571,6 +571,52 @@ func TestPsProcessTableDoesNotWaitOnAGrandchildHoldingThePipe(t *testing.T) {
 	}
 	if n := len(strings.Fields(string(b))); n != 3 {
 		t.Fatalf("want all three ps passes to hold the pipe, got %d", n)
+	}
+}
+
+func TestPsProcessTableSkipsLstartWhenStartTimesAreNotRequested(t *testing.T) {
+	orig := sysctlTable
+	sysctlTable = func() (map[int]psRow, bool) { return nil, false }
+	t.Cleanup(func() { sysctlTable = orig })
+
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "ps.calls")
+	script := "#!/bin/sh\necho \"$*\" >> '" + logFile + "'\ncase \"$*\" in\n" +
+		"*command=*) printf '1001 claude --settings /s.json\\n' ;;\n" +
+		"*comm=*) printf '1001 1 claude\\n' ;;\n" +
+		"*lstart=*) printf '1001 Mon Jan  2 15:04:05 2006\\n' ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	tab := processTableWithin(context.Background())
+	if r := tab[1001]; r.ppid != 1 || r.comm != "claude" || r.args != "claude --settings /s.json" || !r.start.IsZero() {
+		t.Fatalf("processTableWithin returned unexpected row %+v", r)
+	}
+	b, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "lstart=") {
+		t.Fatalf("processTableWithin must skip lstart pass, saw ps calls:\n%s", b)
+	}
+	if got := len(strings.Split(strings.TrimSpace(string(b)), "\n")); got != 2 {
+		t.Fatalf("want 2 ps passes without start times, got %d:\n%s", got, b)
+	}
+
+	_ = os.Remove(logFile)
+	tabWithStart := processTableWithStart()
+	if tabWithStart[1001].start.IsZero() {
+		t.Fatalf("processTableWithStart must populate start time, got %+v", tabWithStart[1001])
+	}
+	b, err = os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "lstart=") {
+		t.Fatalf("processTableWithStart must invoke lstart pass, saw ps calls:\n%s", b)
 	}
 }
 
@@ -642,7 +688,7 @@ func TestPsProcessTableKeepsTheRowsAGracedPassFlushed(t *testing.T) {
 				return
 			}
 
-			tab := processTableWithin(context.Background())
+			tab := processTableOpts(context.Background(), true)
 			r, ok := tab[1002]
 			if !ok || r.ppid != 1001 || r.comm != "node" {
 				t.Fatalf("the rows the graced pass flushed must come back, got %+v (present=%v)", r, ok)
