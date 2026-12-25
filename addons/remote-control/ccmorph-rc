@@ -35,6 +35,7 @@ Scope guarantees:
 from __future__ import annotations
 
 import argparse
+import contextvars
 import fcntl
 import functools
 import json
@@ -358,6 +359,10 @@ def plugin_dirs(env) -> str:
     return out.stdout.strip()
 
 
+def _trim_window_marker(value: str) -> str:
+    return value[:-4] if value.endswith("[1m]") else value
+
+
 def parse_tier_overrides(items: list[str] | None) -> dict[str, str]:
     """Parse repeatable `--tier alias=model` arguments into {alias: model},
     stripping any `[1m]` suffix to match pinned_tiers."""
@@ -366,7 +371,7 @@ def parse_tier_overrides(items: list[str] | None) -> dict[str, str]:
         alias, sep, model = item.partition("=")
         alias, model = alias.strip().lower(), model.strip()
         if sep and alias and model:
-            out[alias] = model[:-4] if model.endswith("[1m]") else model
+            out[alias] = _trim_window_marker(model)
     return out
 
 
@@ -418,14 +423,14 @@ def session_env(base, route_env: dict, route_models: bool,
 def pinned_tiers(base) -> dict[str, str]:
     """{alias: model} for the tiers the caller pinned, so the proxy can pin the full
     ids the phone's picker sends, not only the bare alias."""
-    return {k.split("_")[2].lower(): (v[:-4] if v.endswith("[1m]") else v) for k, v in base.items()
+    return {k.split("_")[2].lower(): _trim_window_marker(v) for k, v in base.items()
             if k in MODEL_ENV and k.startswith("ANTHROPIC_DEFAULT_") and v}
 
 
 def _clean_model_map(parsed) -> dict[str, str]:
     if not isinstance(parsed, dict):
         return {}
-    return {k: (v[:-4] if v.endswith("[1m]") else v)
+    return {k: _trim_window_marker(v)
             for k, v in parsed.items()
             if isinstance(k, str) and isinstance(v, str) and k and v}
 
@@ -1023,30 +1028,43 @@ def write_inference(word: str, path: Path = INFERENCE) -> None:
         raise
 
 
-def get_tiers(profile: str) -> dict[str, str] | None:
-    """The profile's tier map from its owner, `ccmorph get <profile> --json` (no side
-    effect: nothing is started), `[1m]` stripped as pinned_tiers does; None if unread."""
-    try:
-        out = subprocess.run([str(ADAPTER), "cli", "get", profile, "--json"], stdin=subprocess.DEVNULL,
-                             capture_output=True, text=True, timeout=30)
-        tiers = json.loads(out.stdout)["tiers"] if out.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
-        return None
-    if not isinstance(tiers, dict):
-        return None
-    return {a: (m[:-4] if m.endswith("[1m]") else m) for a, m in tiers.items() if isinstance(m, str) and m}
+_profile_json_cache: contextvars.ContextVar[dict[str, dict | None] | None] = contextvars.ContextVar(
+    "profile_json_cache", default=None
+)
 
 
-def get_model_map(profile: str) -> dict[str, str] | None:
-    """The profile's exact-ID model_map from `ccmorph get <profile> --json`, `[1m]`
-    stripped as pinned_model_map does; {} when unset, None if unread."""
+def _get_profile_json(profile: str) -> dict | None:
+    """Read `ccmorph get <profile> --json` once per scoped call when cached."""
+    cache = _profile_json_cache.get()
+    if cache is not None and profile in cache:
+        return cache[profile]
     try:
         out = subprocess.run([str(ADAPTER), "cli", "get", profile, "--json"], stdin=subprocess.DEVNULL,
                              capture_output=True, text=True, timeout=30)
         doc = json.loads(out.stdout) if getattr(out, "returncode", None) == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, AttributeError):
+        doc = None
+    res = doc if isinstance(doc, dict) else None
+    if cache is not None:
+        cache[profile] = res
+    return res
+
+
+def get_tiers(profile: str) -> dict[str, str] | None:
+    """The profile's tier map from its owner, `ccmorph get <profile> --json` (no side
+    effect: nothing is started), `[1m]` stripped as pinned_tiers does; None if unread."""
+    doc = _get_profile_json(profile)
+    tiers = doc.get("tiers") if doc is not None else None
+    if not isinstance(tiers, dict):
         return None
-    if not isinstance(doc, dict):
+    return {a: _trim_window_marker(m) for a, m in tiers.items() if isinstance(m, str) and m}
+
+
+def get_model_map(profile: str) -> dict[str, str] | None:
+    """The profile's exact-ID model_map from `ccmorph get <profile> --json`, `[1m]`
+    stripped as pinned_model_map does; {} when unset, None if unread."""
+    doc = _get_profile_json(profile)
+    if doc is None:
         return None
     return _clean_model_map(doc.get("model_map"))
 
@@ -1341,8 +1359,12 @@ def switch(profile: str, account: str, session: str | None = None, rehand: bool 
                 "tell its proxy from a later one; nothing was switched (issue #595)")
         owner, started = int(edge["pid"]), str(edge["started"])   # the profile lives as long as that edge
         for target in targets:
-            current = get_tiers(target)
-            current_map = get_model_map(target)
+            token = _profile_json_cache.set({})
+            try:
+                current = get_tiers(target)
+                current_map = get_model_map(target)
+            finally:
+                _profile_json_cache.reset(token)
             stamped = (profile_type(target) == "provider" and
                        profile_fields(target, "bridge_core_stamped")["bridge_core_stamped"] == "true")
             current_core = (core_stamp() or None) if stamped else None

@@ -880,7 +880,7 @@ def test_an_rc_session_loads_the_router_plugin_while_the_router_is_on(tmp_path, 
     assert rc.plugin_dirs(env) == f"{share / 'claude-plugin'}:{share / 'claude-plugin-router'}"
 
 
-def _switch_state(tmp_path, monkeypatch):
+def _switch_state(tmp_path, monkeypatch, *, stub_tiers=True):
     """The launcher set up for `switch()` to bring the route profile "gw" up beside the
     one live shared edge: edge liveness, the route resolve and the adapter spawn are the
     outside world here, so each answers exactly what a healthy host would. A conf that
@@ -904,7 +904,8 @@ def _switch_state(tmp_path, monkeypatch):
     monkeypatch.setattr(rc, "retire_route_with", lambda pid, handle: None)
     monkeypatch.setattr(rc, "adapter_env", lambda: {})
     monkeypatch.setattr(rc, "start_adapter", lambda profile, owner, env: "http://127.0.0.1:54505")
-    monkeypatch.setattr(rc, "get_tiers", lambda profile: {"sonnet": "claude-sonnet-5-5"})
+    if stub_tiers:
+        monkeypatch.setattr(rc, "get_tiers", lambda profile: {"sonnet": "claude-sonnet-5-5"})
     monkeypatch.setattr(rc, "handoff_taken", proxy_took(rc))   # the edge's proxy took it
     return rc, route_env
 
@@ -979,6 +980,42 @@ def test_an_account_switch_records_the_accounts_own_tiers(tmp_path, monkeypatch)
     rc.switch("me", "me", "cse_01ABC")
     assert (rc.STATE / "sessions" / "cse_01ABC").read_text() == "account\n"
     assert json.loads((rc.STATE / "account-tiers.json").read_text()) == {"fable": "claude-fable-5-2"}
+
+
+def test_switch_reads_profile_json_once_per_target_and_stays_fresh(tmp_path, monkeypatch):
+    """switch() shares one `cli get <profile> --json` subprocess between get_tiers()
+    and get_model_map(), and drops the scoped cache as soon as the switch finishes so
+    a subsequent switch sees edited profile settings."""
+    import types
+    rc, _ = _switch_state(tmp_path, monkeypatch, stub_tiers=False)
+    calls = []
+    docs = [
+        {"tiers": {"sonnet": "claude-sonnet-5-5[1m]"}, "model_map": {"m1": "m2[1m]"}},
+        {"tiers": {"sonnet": "claude-opus-5-5[1m]"}, "model_map": {"m1": "m3[1m]"}},
+    ]
+    real_run = rc.subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if len(cmd) >= 4 and cmd[1:3] == ["cli", "get"] and cmd[-1] == "--json":
+            calls.append(cmd[3])
+            payload = docs[0] if len(calls) == 1 else docs[1]
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(rc.subprocess, "run", fake_run)
+
+    rc.switch("gw", "me", "cse_one")
+    assert calls == ["gw"], f"expected 1 cli get spawn per switch, got {calls}"
+    up_first = json.loads((rc.STATE / "up-gw.json").read_text())
+    assert up_first["tiers"] == {"sonnet": "claude-sonnet-5-5"}
+    assert up_first["model_map"] == {"m1": "m2"}
+
+    # A second switch must NOT reuse stale cached JSON from the first switch.
+    rc.switch("gw", "me", "cse_two")
+    assert calls == ["gw", "gw"], f"expected fresh cli get on 2nd switch, got {calls}"
+    up_second = json.loads((rc.STATE / "up-gw.json").read_text())
+    assert up_second["tiers"] == {"sonnet": "claude-opus-5-5"}
+    assert up_second["model_map"] == {"m1": "m3"}
 
 
 
