@@ -141,3 +141,44 @@ func TestLaunchWindowSinglePassResolvesFieldsAndModelWindows(t *testing.T) {
 		t.Fatalf("withModelWindows=false fields = %q, want 131072 / 262144 / 180000", fieldsOnly)
 	}
 }
+
+// TestMigrateContextStateRunsInProcessWithoutCoreBinary proves migrateContextState
+// migrates legacy per-profile cache/context-window files in-process without
+// spawning ccmorph-core and drops any ambient MODEL_WINDOW_PROFILE_CONF pin.
+func TestMigrateContextStateRunsInProcessWithoutCoreBinary(t *testing.T) {
+	t.Setenv("CCMORPH_CONTEXT_LOCKED", "")
+	dir := t.TempDir()
+	otherConf := filepath.Join(dir, "other.conf")
+	t.Setenv("MODEL_WINDOW_PROFILE_CONF", otherConf)
+	profiles := filepath.Join(dir, "profiles")
+	cache := filepath.Join(profiles, "gw", "cache")
+	if err := os.MkdirAll(cache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	conf := "type=apikey\nbase_url=https://gw.example\nmodel=claude-sonnet-4-5\n"
+	if err := os.WriteFile(filepath.Join(dir, "gw.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(cache, "context-window")
+	if err := os.WriteFile(legacy, []byte("claude-sonnet-4-5\t1000000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l := &launcher{
+		dir:         dir,
+		libexec:     t.TempDir(), // no ccmorph-core binary present
+		profileDirs: profiles,
+	}
+	if !l.migrateContextState() {
+		t.Fatal("migrateContextState failed without ccmorph-core binary")
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatalf("legacy context-window file was not migrated: err=%v", err)
+	}
+	if _, err := os.Stat(otherConf); !os.IsNotExist(err) {
+		t.Fatalf("ambient MODEL_WINDOW_PROFILE_CONF was unexpectedly written: err=%v", err)
+	}
+	got := l.modelWindowFields("gw", "claude-sonnet-4-5")
+	if w := field(got, 1); w != "1000000" {
+		t.Fatalf("migrated window = %q (fields=%q), want 1000000", w, got)
+	}
+}

@@ -1,6 +1,7 @@
 package ctxwindow
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -38,21 +39,9 @@ func windowRun(args []string, stdout, stderr io.Writer) (int, error) {
 		fmt.Fprintln(stdout, preview)
 		return 0, nil
 	case len(args) == 1 && args[0] == "--migrate":
-		type result struct {
-			code int
-			err  error
-		}
-		done := make(chan result, 1)
-		go func() {
-			code, err := Migrate(stderr)
-			done <- result{code, err}
-		}()
-		select {
-		case r := <-done:
-			return r.code, r.err
-		case <-time.After(30 * time.Second):
-			return 0, errors.New("context migration exceeded 30 seconds; retry to finish from retained backups")
-		}
+		ctx, cancel := context.WithTimeout(context.Background(), MigrateTimeout)
+		defer cancel()
+		return MigrateCtx(ctx, stderr)
 	case len(args) >= 3 && args[0] == "--locked":
 		return runLocked(args, stderr)
 	case (len(args) == 3 || len(args) == 4) && args[0] == "--context":

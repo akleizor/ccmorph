@@ -2,10 +2,13 @@ package ctxwindow
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // One conf the launch syntax refuses must not stop the migration of every
@@ -34,5 +37,24 @@ func TestMigrationSkipsARefusedConfAndMigratesTheRest(t *testing.T) {
 		if _, err := os.Stat(kept); err != nil {
 			t.Fatalf("the refused profile's legacy data must stay live: %v", err)
 		}
+	}
+}
+
+func TestMigrateCtxHonoursDeadlineOnHeldLock(t *testing.T) {
+	e := setup(t)
+	lockFile, err := os.OpenFile(filepath.Join(e.state, ".context-migration.lock"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	var notes bytes.Buffer
+	_, err = MigrateCtx(ctx, &notes)
+	if err == nil || !strings.Contains(err.Error(), "context migration exceeded 30 seconds") {
+		t.Fatalf("MigrateCtx err = %v, want timeout error", err)
 	}
 }
