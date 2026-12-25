@@ -1,15 +1,18 @@
 package translator
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -112,6 +115,104 @@ func TestTranslatorShouldRetryAndBalanceHandling(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestForwardRetryHonorsRetryAfterAndStopsOnLongLockout(t *testing.T) {
+	var slept []time.Duration
+	orig := forwardRetrySleep
+	forwardRetrySleep = func(ctx context.Context, d time.Duration) bool {
+		slept = append(slept, d)
+		return ctx.Err() == nil
+	}
+	t.Cleanup(func() { forwardRetrySleep = orig })
+
+	for _, tc := range []struct {
+		name       string
+		retryAfter string
+		wantCalls  int32
+		wantSleeps []time.Duration
+	}{
+		{
+			name:       "short Retry-After spaces retries",
+			retryAfter: "2",
+			wantCalls:  3,
+			wantSleeps: []time.Duration{2 * time.Second, 2 * time.Second},
+		},
+		{
+			name:       "long Retry-After returns 429 immediately for caller failover",
+			retryAfter: "60",
+			wantCalls:  1,
+			wantSleeps: nil,
+		},
+		{
+			name:       "missing Retry-After uses exponential backoff",
+			retryAfter: "",
+			wantCalls:  3,
+			wantSleeps: []time.Duration{250 * time.Millisecond, 500 * time.Millisecond},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slept = nil
+			var attempts atomic.Int32
+			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+				io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`)
+			}))
+			defer gw.Close()
+			s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+			publish(t, s, Config{
+				Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL, RequestRetry: 2,
+				Models: []ModelRoute{{Name: "m-anthropic", Dialect: "anthropic"}},
+			})
+			r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"m-anthropic","messages":[{"role":"user","content":"hi"}],"max_tokens":16}`))
+			r.Header.Set("X-Api-Key", "test-key")
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if w.Code != http.StatusTooManyRequests {
+				t.Fatalf("status = %d, want 429", w.Code)
+			}
+			if attempts.Load() != tc.wantCalls {
+				t.Fatalf("attempts = %d, want %d", attempts.Load(), tc.wantCalls)
+			}
+			if !slices.Equal(slept, tc.wantSleeps) {
+				t.Fatalf("slept = %v, want %v", slept, tc.wantSleeps)
+			}
+			if tc.retryAfter != "" && w.Header().Get("Retry-After") != tc.retryAfter {
+				t.Fatalf("Retry-After = %q, want %q", w.Header().Get("Retry-After"), tc.retryAfter)
+			}
+		})
+	}
+
+	t.Run("context cancel during retry backoff aborts without next attempt", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		forwardRetrySleep = func(c context.Context, d time.Duration) bool {
+			cancel()
+			return orig(c, d)
+		}
+		var attempts atomic.Int32
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			io.WriteString(w, `{"error":"busy"}`)
+		}))
+		defer gw.Close()
+		s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+		publish(t, s, Config{
+			Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL, RequestRetry: 3,
+			Models: []ModelRoute{{Name: "m-anthropic", Dialect: "anthropic"}},
+		})
+		r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"m-anthropic","messages":[{"role":"user","content":"hi"}],"max_tokens":16}`)).WithContext(ctx)
+		r.Header.Set("X-Api-Key", "test-key")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts = %d, want 1", attempts.Load())
+		}
+	})
 }
 
 func TestNativeReloadAuthAndRetry(t *testing.T) {
