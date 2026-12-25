@@ -3215,3 +3215,43 @@ func TestMeteredLaunchSuppressesRouterAndAllowsProviderBridge(t *testing.T) {
 		t.Fatalf("static launch must still refuse shared provider bridge, got %q", why)
 	}
 }
+
+// The launch's own libexec core must carry an exec bit for the adapter to
+// start at all: a core without one is named as not executable, not spawned.
+// The spawn side of the same gate is TestAnAdapterRefusalStandsAlone, whose
+// core is born 0755.
+func TestAdapterStartRefusesANonExecutableCore(t *testing.T) {
+	state, profiles, libexec := t.TempDir(), t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(profiles, "gw374b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "gw374b.conf"), []byte(
+		"type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	core := filepath.Join(libexec, "ccmorph-core")
+	if err := os.WriteFile(core, []byte("#!/bin/sh\nexit 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(core, 0o644); err != nil { // pin the mode: WriteFile filters it through the host umask
+		t.Fatal(err)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := os.Stderr
+	os.Stderr = w
+	l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launcherPID: os.Getpid()}
+	ok := l.adapterStart("gw374b", "")
+	w.Close()
+	os.Stderr = saved
+	outB, _ := io.ReadAll(r)
+	out := string(outB)
+	if ok {
+		t.Fatal("a core without an exec bit started an adapter")
+	}
+	if !strings.Contains(out, "is not executable") {
+		t.Fatalf("the refusal %q must name the non-executable core", out)
+	}
+}

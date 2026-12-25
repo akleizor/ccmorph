@@ -431,7 +431,7 @@ var waitProbe = func(cmd *exec.Cmd) { _ = cmd.Wait() }
 // --probe-nudge stage — return without waiting, as they always have.
 func (l *launcher) probeNudge(name string) {
 	bin := filepath.Join(l.libexec, "ccmorph-core")
-	if fi, err := os.Stat(bin); err != nil || fi.Mode().Perm()&0o111 == 0 {
+	if !paths.IsExecutable(bin) {
 		return
 	}
 	l.logInit()

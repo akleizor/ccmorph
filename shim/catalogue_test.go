@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -442,5 +444,35 @@ func TestMissingAdapterNamesTheUpdateAndTheRestart(t *testing.T) {
 	}
 	if strings.Contains(msg, "gateway availability") {
 		t.Fatalf("refusal %q still blames gateway availability", msg)
+	}
+}
+
+// The adapter's own mode picks how it runs: an exec bit rides the shebang, its
+// absence sends the file to python3, and a missing name asks the same question
+// and answers the same way — the one predicate paths.IsExecutable now owns.
+func TestAdapterCommandRunsAShebangOnlyWithAnExecBit(t *testing.T) {
+	dir := t.TempDir()
+	run := filepath.Join(dir, "run")
+	if err := os.WriteFile(run, []byte("#!/bin/sh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(run, 0o755); err != nil { // pin the mode: WriteFile filters it through the host umask
+		t.Fatal(err)
+	}
+	if got := adapterCommand(run); len(got) != 1 || got[0] != run {
+		t.Errorf("an executable adapter runs as %v, want just itself", got)
+	}
+	script := filepath.Join(dir, "script")
+	if err := os.WriteFile(script, []byte("pass\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(script, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := adapterCommand(script); len(got) != 2 || got[0] != "python3" || got[1] != script {
+		t.Errorf("a script without an exec bit runs as %v, want python3 then itself", got)
+	}
+	if got := adapterCommand(filepath.Join(dir, "missing")); len(got) != 2 || got[0] != "python3" {
+		t.Errorf("a missing adapter runs as %v, want python3 then itself, as the hand-rolled check answered", got)
 	}
 }

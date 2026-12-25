@@ -92,6 +92,54 @@ func TestIsRegularRefusesSymlinks(t *testing.T) { // GH-1791: IsFile's follow is
 	}
 }
 
+func TestIsExecutableReadsModeBitsThroughLinks(t *testing.T) { // GH-1796: the 0o111 question three launch gates hand-rolled; Stat follows links, so a linked binary answers as its target
+	dir := t.TempDir()
+	exec := filepath.Join(dir, "exec")
+	if err := os.WriteFile(exec, []byte("#!/bin/sh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(exec, 0o755); err != nil { // pin the mode: WriteFile filters it through the host umask
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(file, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(exec, link); err != nil {
+		t.Fatal(err)
+	}
+	broken := filepath.Join(dir, "broken")
+	if err := os.Symlink(filepath.Join(dir, "gone"), broken); err != nil {
+		t.Fatal(err)
+	}
+	d := filepath.Join(dir, "d")
+	if err := os.Mkdir(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !IsExecutable(exec) {
+		t.Error("a file with an exec bit is executable")
+	}
+	if IsExecutable(file) {
+		t.Error("a file without an exec bit is not executable")
+	}
+	if !IsExecutable(link) {
+		t.Error("a symlink to an executable is executable: IsExecutable follows the link where IsRegular refuses it")
+	}
+	if IsExecutable(broken) {
+		t.Error("a broken symlink is not executable: the Stat fails, as it did in the hand-rolled check")
+	}
+	if IsExecutable(filepath.Join(dir, "missing")) {
+		t.Error("a missing path is not executable")
+	}
+	if !IsExecutable(d) {
+		t.Error("a directory with exec bits answers true: the predicate reads mode bits, as the three replaced checks did")
+	}
+}
+
 func TestResolve(t *testing.T) { // #520: symlinks followed, a missing tail kept, an unset path unset
 	// The fixture sits on the resolved temp root: a runner may spell TMPDIR
 	// through a symlink (/var → /private/var on macOS) that EvalSymlinks —

@@ -170,6 +170,16 @@ func IsRegular(path string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
+// IsExecutable reports whether path's mode carries an exec bit for someone:
+// os.Stat + Perm()&0o111, links followed. It reads mode bits, not the
+// effective uid's X_OK — adapter's syscall.Access keeps that different
+// question — so a name's mode alone answers, same as the three hand-rolled
+// gates it replaced (GH-1796).
+func IsExecutable(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode().Perm()&0o111 != 0
+}
+
 // IsSymlink reports whether path itself is a symbolic link (a link to a
 // directory is a symlink, not a directory).
 func IsSymlink(path string) bool {
