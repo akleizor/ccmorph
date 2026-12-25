@@ -350,6 +350,22 @@ func resultText(v any) string {
 	return fmt.Sprint(v)
 }
 
+// hookFailureText joins a hook's answer text with any non-empty structured
+// error fields so both classifyFailure and completeWithUsage see the full
+// failure payload (including ev.Error on PostToolUse and SubagentStop).
+func hookFailureText(text string, errs ...any) string {
+	var parts []string
+	if strings.TrimSpace(text) != "" {
+		parts = append(parts, text)
+	}
+	for _, e := range errs {
+		if s := strings.TrimSpace(resultText(e)); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
 // PostToolUse joins an Agent result to its route; an async launch stores its agent id.
 func PostToolUse(in io.Reader, w io.Writer) {
 	var ev struct {
@@ -377,10 +393,10 @@ func PostToolUse(in io.Reader, w io.Writer) {
 	failed := ordjson.Truthy(resp["is_error"]) || ordjson.Truthy(resp["error"]) || ordjson.Truthy(ev.Error) || status == "failed" || status == "error"
 	errText := text
 	if failed {
-		errText = text + " " + fmt.Sprint(resp["error"])
+		errText = hookFailureText(text, resp["error"], ev.Error)
 	}
 	hard := classifyFailure(c, errText, failed, status)
-	if hint := completeWithUsage(c, ev.ToolUseID, text, hard, responseUsage(resp)); hint != "" {
+	if hint := completeWithUsage(c, ev.ToolUseID, errText, hard, responseUsage(resp)); hint != "" {
 		hookOut(w, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PostToolUse", "additionalContext": hint}})
 	}
 }
@@ -412,12 +428,16 @@ func SubagentStop(in io.Reader, w io.Writer) {
 		id = ev.ToolUseID
 	}
 	failed := ordjson.Truthy(ev.Error) || ev.Status == "failed" || ev.Status == "error"
-	hard := classifyFailure(c, text, failed, ev.Status)
+	errText := text
+	if failed {
+		errText = hookFailureText(text, ev.Error)
+	}
+	hard := classifyFailure(c, errText, failed, ev.Status)
 	// The agent's binding stays: Claude Code can resume a stopped agent under
 	// the same id, and its transcript holds the pick's reasoning blocks, which
 	// only the pick's endpoint accepts. The run dir goes with the run, and the
 	// edge sweeps an old binding.
-	if hint := completeWithUsage(c, id, text, hard, transcriptUsage(ev.TranscriptPath)); hint != "" {
+	if hint := completeWithUsage(c, id, errText, hard, transcriptUsage(ev.TranscriptPath)); hint != "" {
 		hookOut(w, map[string]any{"systemMessage": hint})
 	}
 }

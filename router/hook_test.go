@@ -926,3 +926,57 @@ func TestFlatDomainDeciderAndHookUseDomainWithoutTier(t *testing.T) {
 		t.Fatalf("flat domain label in hook: %s", out.String())
 	}
 }
+
+func TestHookErrorFieldsDriveFailureClassification(t *testing.T) {
+	root := hookEnv(t, true)
+	if err := os.WriteFile(filepath.Join(root, "gw.conf"),
+		[]byte("type=apikey\nbase_url=https://gw.example\nmodel=m1\napi_key=k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(ConfigPath(), Config{
+		Enabled:  true,
+		Profiles: map[string]ProfileConfig{"gw": {Class: "free"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := nowSec()
+
+	// 1. PostToolUse with empty content and top-level ev.Error reporting an
+	//    unsupported effort records the capability mismatch instead of generic error.
+	ledgerAppend(Row{
+		"id": "native-effort", "tool_use_id": "tu-effort", "ts": now,
+		"profile": "gw", "model": "m1", "effort": "medium", "domain": "code", "tier": "mid",
+	})
+	var out bytes.Buffer
+	PostToolUse(strings.NewReader(`{"tool_name":"Agent","tool_use_id":"tu-effort","tool_response":{"status":"failed"},"error":"API Error: 400 invalid reasoning_effort: unsupported effort medium"}`), &out)
+	if reason := capabilityUnsupportedReason("gw", "m1", "medium", now); reason == "" {
+		t.Fatalf("PostToolUse ev.Error did not record capability mismatch; out=%q", out.String())
+	}
+
+	// 2. PostToolUse with resp.error reporting balance exhaustion backs off provider gw.
+	ledgerAppend(Row{
+		"id": "native-bal", "tool_use_id": "tu-bal", "ts": now,
+		"profile": "gw", "model": "m1", "effort": "high", "domain": "code", "tier": "mid",
+	})
+	out.Reset()
+	PostToolUse(strings.NewReader(`{"tool_name":"Agent","tool_use_id":"tu-bal","tool_response":{"status":"failed","error":"API Error: 429 insufficient balance"}}`), &out)
+	if !isAvailabilityBlocked("gw", now) {
+		t.Fatalf("PostToolUse resp.error balance failure did not back off provider gw; out=%q", out.String())
+	}
+
+	// 3. SubagentStop with empty last_assistant_message and ev.Error reporting
+	//    HTTP 401 backs off provider gw2 via CauseAuth instead of generic empty/error.
+	if err := os.WriteFile(filepath.Join(root, "gw2.conf"),
+		[]byte("type=apikey\nbase_url=https://gw2.example\nmodel=m2\napi_key=k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ledgerAppend(Row{
+		"id": "native-substop", "agent_id": "ag-auth", "ts": now,
+		"profile": "gw2", "model": "m2", "effort": "high", "domain": "code", "tier": "mid",
+	})
+	out.Reset()
+	SubagentStop(strings.NewReader(`{"agent_type":"general-purpose","agent_id":"ag-auth","status":"failed","error":"API Error: 401 invalid api key"}`), &out)
+	if !isAvailabilityBlocked("gw2", now) {
+		t.Fatalf("SubagentStop ev.Error 401 did not back off provider gw2; out=%q", out.String())
+	}
+}
