@@ -605,3 +605,141 @@ func TestPreToolUseClaimsSingleProbeLeasePreventingParallelBurst(t *testing.T) {
 		t.Fatalf("third subagent should resume recovered there/sonnet: %s", third)
 	}
 }
+
+func TestFailedHalfOpenProbeRearmsParentBackoff(t *testing.T) {
+	hookEnv(t, true)
+	now := nowSec()
+
+	// Parent profile is in half-open balance cooldown (streak=2, expired).
+	// A probe claims the parent lease, runs model-a, and fails with a generic
+	// model-scoped error. Both model-a AND the parent profile must back off so
+	// sibling models do not immediately re-probe the broken profile.
+	if err := writeUnavailable(unavailableRecord{
+		Key: "ms", Until: now - 5, UpdatedAt: now - 60, Streak: 2, Reason: balanceBackoffReason,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !claimProbeLeases("ms", "ms", "model-a", now) {
+		t.Fatal("probe must claim expired parent balance lease")
+	}
+	ledgerAppend(Row{"id": "job-probe-fail", "profile": "ms", "model": "model-a", "ts": now})
+	completeClassified(Config{}, "job-probe-fail", "exit 1", ClassifiedFailure{
+		Cause: CauseError, Scope: ScopeModel, Phase: PhaseUnknown, LegacyKind: "error",
+	}, turnUsage{}, now)
+
+	if !isAvailabilityBlocked("ms/model-a", now) {
+		t.Fatal("model-a must be backed off after model-scoped failure")
+	}
+	parent := readUnavailable("ms")
+	if parent.Until <= now || parent.Streak != 3 || parent.Reason != balanceBackoffReason || parent.ProbeLeaseUntil != 0 {
+		t.Fatalf("parent half-open backoff must escalate on failed probe (got %+v)", parent)
+	}
+
+	// Non-availability failures (request invalid, capability mismatch) must only
+	// release the probe lease without escalating the parent's cooldown.
+	if err := writeUnavailable(unavailableRecord{
+		Key: "p-req", Until: now - 5, UpdatedAt: now - 60, Streak: 2, Reason: balanceBackoffReason,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !claimProbeLeases("p-req", "p-req", "model-x", now) {
+		t.Fatal("probe must claim p-req lease")
+	}
+	ledgerAppend(Row{"id": "job-req-invalid", "profile": "p-req", "model": "model-x", "ts": now})
+	completeClassified(Config{}, "job-req-invalid", "400 context length exceeded", ClassifiedFailure{
+		Cause: CauseRequestInvalid, Scope: ScopeNone, Phase: PhaseNotStarted, LegacyKind: "error",
+	}, turnUsage{}, now)
+	pReq := readUnavailable("p-req")
+	if pReq.Until > now || pReq.Streak != 2 || pReq.ProbeLeaseUntil != 0 {
+		t.Fatalf("request-invalid failure must release lease without re-arming parent (got %+v)", pReq)
+	}
+
+	// A failure whose startedAt does not own the active probe lease must never
+	// touch or re-arm another prober's live lease.
+	if err := writeUnavailable(unavailableRecord{
+		Key: "p-other", Until: now - 5, UpdatedAt: now - 60, Streak: 2, Reason: balanceBackoffReason,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ownerAt := now + 10
+	if !claimProbeLeases("p-other", "p-other", "model-y", ownerAt) {
+		t.Fatal("owner must claim p-other lease")
+	}
+	ledgerAppend(Row{"id": "job-non-owner", "profile": "p-other", "model": "model-y", "ts": now})
+	completeClassified(Config{}, "job-non-owner", "exit 1", ClassifiedFailure{
+		Cause: CauseError, Scope: ScopeModel, Phase: PhaseUnknown, LegacyKind: "error",
+	}, turnUsage{}, now)
+	pOther := readUnavailable("p-other")
+	if pOther.Streak != 2 || pOther.ProbeLeaseUntil != ownerAt+probeLeaseSec {
+		t.Fatalf("non-owner failure must leave owner's live probe lease intact (got %+v)", pOther)
+	}
+}
+
+func TestDispatchSkipsRouteWhenConcurrentProbeClaimsLease(t *testing.T) {
+	root := hookEnv(t, true)
+	writeProfileConf := func(name, model string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name+".conf"),
+			[]byte("type=apikey\nbase_url=https://"+name+".example\nmodel="+model+"\napi_key=test-key\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeProfileConf("halfopen", "m-half")
+	writeProfileConf("healthy", "m-good")
+	cfg := Config{
+		Enabled: true,
+		Order:   []string{"m-half", "m-good"},
+		Profiles: map[string]ProfileConfig{
+			"halfopen": {Class: "free"},
+			"healthy":  {Class: "free"},
+		},
+		Labels: map[string]Label{
+			"m-half": {Family: "glm", Tier: "mid", Source: "config"},
+			"m-good": {Family: "gemini", Tier: "mid", Source: "config"},
+		},
+	}
+	if err := writeJSON(ConfigPath(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	now := nowSec()
+	if err := writeUnavailable(unavailableRecord{
+		Key: "halfopen", Until: now - 5, UpdatedAt: now - 60, Streak: 2, Reason: balanceBackoffReason,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeWorker(t, `if [ "$2" = "halfopen" ]; then
+  echo "should not have launched leased halfopen" >&2
+  exit 99
+fi
+echo '{"type":"assistant","message":{"model":"'$4'","stop_reason":"end_turn","content":[{"type":"text","text":"ok-'$2'"}]}}'
+echo '{"type":"result","is_error":false,"result":"ok-'$2'","usage":{"input_tokens":10,"output_tokens":5}}'`)
+
+	raced := false
+	out := Dispatch(context.Background(), Request{
+		Prompt:    "check route",
+		Domain:    "code",
+		Tier:      "mid",
+		NoDecider: true,
+		Keep: func(o Option) bool {
+			// Simulate a concurrent worker winning halfopen's single-probe lease
+			// after Options() checked availability but before Dispatch claims it.
+			if !raced && o.Profile == "halfopen" {
+				raced = true
+				claimProbeLeases("halfopen", "halfopen", o.Model, nowSec())
+			}
+			return true
+		},
+	}, ".")
+	if out.Status != 0 || out.Out != "ok-healthy" {
+		t.Fatalf("expected clean fallback to healthy profile, got status=%d out=%q err=%q", out.Status, out.Out, out.Err)
+	}
+	if !raced {
+		t.Fatal("expected halfopen route to be shortlisted before losing lease race")
+	}
+	for _, row := range readRows(ledgerPath()) {
+		if fmt.Sprint(row["profile"]) == "halfopen" {
+			t.Fatalf("Dispatch must not reserve or spawn on already-leased halfopen route: %v", row)
+		}
+	}
+}
