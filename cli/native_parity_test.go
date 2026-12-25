@@ -321,3 +321,73 @@ func TestMinimalModeStripsCcmorphPluginsInResolveLaunch(t *testing.T) {
 		}
 	}
 }
+
+func TestBackgroundFlagGuardsHelperBoundProfiles(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "state")
+	profiles := filepath.Join(dir, "profiles")
+	writeProfile := func(name, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(profiles, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+".conf"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeProfile("tok", "type=token\ntoken=tok-test\n")
+	writeProfile("subp", "type=sub\nemail=user@example.com\n")
+	writeProfile("gw", "type=apikey\nbase_url=https://gw.example\napi_key=test-key\n")
+	writeProfile("prov", "type=provider\nprovider=codex\n")
+	writeProfile("capped", "type=token\nmonthly_budget_usd=10\ntoken=tok-test\n")
+
+	l := &launcher{dir: dir, profileDirs: profiles, libDir: filepath.Join(root, "lib"), libexec: filepath.Join(root, "libexec")}
+
+	// Direct Anthropic profiles (token/sub) succeed with --bg and --background
+	// and skip ephemeral agentproxy setup.
+	for _, tc := range []struct {
+		prof string
+		flag string
+	}{
+		{"tok", "--bg"},
+		{"tok", "--background"},
+		{"subp", "--bg"},
+	} {
+		plan, rc := l.resolveLaunch(tc.prof, false, false, []string{tc.flag, "hello"})
+		if rc != 0 || plan == nil {
+			t.Fatalf("resolveLaunch(%s, %s) = rc %d, want 0", tc.prof, tc.flag, rc)
+		}
+		os.Remove(plan.relayFile)
+		if !plan.flags.Background {
+			t.Fatalf("resolveLaunch(%s, %s): Background=false, want true", tc.prof, tc.flag)
+		}
+		if proxy, ok := envGet(plan.common, "HTTPS_PROXY"); ok && proxy != "" {
+			t.Fatalf("resolveLaunch(%s, %s): started ephemeral proxy %q under --bg", tc.prof, tc.flag, proxy)
+		}
+	}
+
+	// Non-session invocations (--help) are never blocked even on helper-bound profiles.
+	if plan, rc := l.resolveLaunch("gw", false, false, []string{"--bg", "--help"}); rc != 0 || plan == nil {
+		t.Fatalf("resolveLaunch(gw, --bg --help) = rc %d, want 0", rc)
+	} else {
+		os.Remove(plan.relayFile)
+	}
+
+	// Adapter, provider-bridge, and monthly_budget_usd profiles refuse --bg cleanly.
+	for _, prof := range []string{"gw", "prov", "capped"} {
+		plan, rc := l.resolveLaunch(prof, false, false, []string{"--bg", "hello"})
+		if rc == 0 || plan != nil {
+			if plan != nil {
+				os.Remove(plan.relayFile)
+			}
+			t.Fatalf("resolveLaunch(%s, --bg) succeeded, want refusal", prof)
+		}
+	}
+
+	// Non-session printouts (--bg --version) still pass through untouched.
+	plan, rc := l.resolveLaunch("gw", false, false, []string{"--bg", "--version"})
+	if rc != 0 || plan == nil {
+		t.Fatalf("resolveLaunch(gw, --bg --version) = rc %d, want 0", rc)
+	}
+	os.Remove(plan.relayFile)
+}
