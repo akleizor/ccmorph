@@ -22,7 +22,7 @@ Architectural north star: `ccmorph` is a **thin, low-friction layer over native 
 
 | Feature | Native Claude Code (`2.1.349`) | `ccmorph` Behavior (`file:line`) | Class | Notes / Next Action |
 |---|---|---|---|---|
-| Shared dirs (`skills`, `hooks`, `plugins`, `commands`, `output-styles`, `agents`, `session-env`, `file-history`, `projects`, `paste-cache`) | Read from `$CLAUDE_CONFIG_DIR` (default `~/.claude`) | Symlinked from each profile dir to `~/.claude/<item>` (`util/setup.go:25,86-91`) | `thin-extension` | Real profile-local files override; mergeable stores merge when idle. |
+| Shared dirs (`skills`, `hooks`, `plugins`, `commands`, `output-styles`, `rules`, `agents`, `session-env`, `file-history`, `projects`, `paste-cache`) | Read from `$CLAUDE_CONFIG_DIR` (default `~/.claude`) | Symlinked from each profile dir to `~/.claude/<item>` (`util/setup.go:25,86-91`) | `thin-extension` | Real profile-local files override; mergeable stores merge when idle; `rules/` inherited for modular user rules (`claude 2.1.x`). |
 | Shared files (`settings.local.json`, `keybindings.json`, `CLAUDE.md`) | Read from `$CLAUDE_CONFIG_DIR` | Symlinked to `~/.claude/<item>` when present (`util/setup.go:26,92-100`) | `thin-extension` | Profile-local copy acts as explicit override. |
 | Prompt history (`history.jsonl`) | Stored in `$CLAUDE_CONFIG_DIR/history.jsonl` | Symlinked into `~/.claude/history.jsonl` (`util/setup.go:106`) | `thin-extension` | Shared across profiles (see `docs/ARCHITECTURE.md` intent note). |
 | Settings composition (`settings.json`) | Single user `settings.json` + project/local layers | Composes `~/.claude/settings.json` + per-profile `settings.profile.json`, folding user/CLI edits back (`settingscompose/compose.go:38-45`) | `thin-extension` | Protects canonical permission deny/allow/ask rules against tombstones (`settingscompose/compose.go:67-71`). |
@@ -118,13 +118,14 @@ Architectural north star: `ccmorph` is a **thin, low-friction layer over native 
 ## Ranked Backlog for Subsequent Cycles
 
 1. **Trim `over-engineered` layers (Track 2 & 3 — net-negative LOC)**:
-   - Completed `#1800` (`.go-arch-lint.yml` strict component isolation) and `#1808` (`stepLaunch` SSOT `needsClaudeArity`, deleting `nativeModelFlags`).
+   - Completed `#1800` (`.go-arch-lint.yml` strict component isolation), `#1808` (`stepLaunch` SSOT `needsClaudeArity`, deleting `nativeModelFlags`), `#1816` (thin-core `cli`/`util`/`settingscompose` helper deduplication), `#1820`/`#1821` (in-process `modelWindowFields`/`modelWindowJSON` via `windowCall`, deleting `coreNoCeiling` subprocess spawns), and `#1823` (single-pass `LaunchWindow` with `Inputs.Windows()` and memoized `manualValues()`).
    - Next: simplify legacy `ctxwindow` / `cli/context.go` ACW fallback branches where native `modelSettings.<m>.autoCompactWindow` and `--autocompact` suffice, and trim `addons/remote-control/` Python wrapper surface where native `--remote-control` + Go `edge-proxy` cover it.
-2. **Router completion rate continuous monitoring (Track 1)**:
-   - Completed: `#1802` (pre-launch failover, signed-out `CauseAuth`, `model: "inherit"`, `pin_source`), `#1807` (split-pool base-profile provider backoff & probe lease), `#1809` (`shim`/`translator` `X-Should-Retry: false` handling & forwarding), `#1810` (pre-start upstream 5xx/overload failover), `#1811` (`PostToolUse`/`SubagentStop` full error-field classification), `#1812` (`router report` cause and `pin_source` observability), `#1814` (split-pool status parent unavailability + `ShouldRetryHeader` SSOT), and `#1815` (402/403 `CauseBalance`, empty non-error hook completion guard, signaled exit decoding).
+2. **Router & edge completion rate continuous monitoring (Track 1)**:
+   - Completed: `#1802` (pre-launch failover, signed-out `CauseAuth`, `model: "inherit"`, `pin_source`), `#1807` (split-pool base-profile provider backoff & probe lease), `#1809` (`shim`/`translator` `X-Should-Retry: false` handling & forwarding), `#1810` (pre-start upstream 5xx/overload failover), `#1811` (`PostToolUse`/`SubagentStop` full error-field classification), `#1812` (`router report` cause and `pin_source` observability), `#1814` (split-pool status parent unavailability + `ShouldRetryHeader` SSOT), `#1815` (402/403 `CauseBalance`, empty non-error hook completion guard, signaled exit decoding), `#1819` (`shim`/`translator`/`router` shared `BalanceExhausted` / `IsNonRetryableError` eliminating 190s 429 retry storms), `#1822` (probe-lease release on settle/abort + resolved split-pool clearing on success), and `#1825` (`agentproxy` edge profile-wide fallback on 402 and balance-exhausted 429).
    - Next: verify post-release live completion rate (`>= 90%`) and `pin_source` distribution via `ccmorph router report`.
-3. **Completed Native Parity Gaps (zero `gap` rows remaining)**:
+3. **Completed Native Parity Gaps & Inheritance (zero `gap` rows remaining)**:
    - `#1803`: `--restricted`, `--bare`, `--safe-mode`, `--autocompact` native passthrough and isolation.
    - `#1804`: Advisor opt-in wire pass-through (`CCMORPH_KEEP_ADVISOR` + `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0/false`).
    - `#1805`: `--bg` / `--background` helper-lifecycle guard and ephemeral `agentproxy` skip.
    - `#1806`: `--fallback-model` tier/alias/`model_map` and served-listing validation on routed profiles.
+   - Base -> child inheritance: `~/.claude/rules/` modular user rules shared across all profiles (`util/setup.go`).

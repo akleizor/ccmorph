@@ -10003,7 +10003,7 @@ test_setup_dir_shares_output_styles_with_canonical() {
   unset _ccm
 
   local rc=0 item link src
-  for item in output-styles commands skills hooks plugins agents projects paste-cache; do
+  for item in output-styles rules commands skills hooks plugins agents projects paste-cache; do
     link="$HOME/.config/ccmorph/profiles/gw/$item"
     src="$HOME/.claude/$item"
     if [[ ! -L "$link" || "${link:A}" != "${src:A}" ]]; then
@@ -10169,7 +10169,7 @@ test_setup_dir_links_the_harness_even_before_content_exists() {
   unset _ccm
 
   local rc=0 item link src
-  for item in skills hooks plugins commands output-styles session-env file-history; do
+  for item in skills hooks plugins commands output-styles rules session-env file-history; do
     link="$HOME/.config/ccmorph/profiles/gw/$item"
     src="$HOME/.claude/$item"
     [[ -d "$src" ]] || { print -u2 -- "canonical '$item' must be created"; rc=1 }
