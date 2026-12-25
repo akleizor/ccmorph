@@ -61,6 +61,34 @@ func TestExportCountsAResponseTheWayQuotaDoes(t *testing.T) {
 	}
 }
 
+func TestTaskSpendUSDPrefilterMatchesExactTaskOnly(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	store := filepath.Join(state, "ccmorph", "usage", "2026-10-16")
+	// Matching compact receipt, duplicate response_id, pretty-printed receipt,
+	// unicode-escaped task tag, partial superstring ("rebuild"), unrelated task
+	// whose response_id embeds "build", and non-finite non-cost field.
+	rows := map[string]string{
+		"match-compact.json": `{"schema":1,"response_id":"r1","response_model":"claude-opus-5-5","timestamp":"2026-10-16T01:00:00Z","profile":"p","complete":true,"task":"build","usage":{"input_tokens":5,"cost":0.25}}`,
+		"match-dup.json":     `{"schema":1,"response_id":"r1","response_model":"claude-opus-5-5","timestamp":"2026-10-16T01:00:00Z","profile":"p","complete":true,"task":"build","usage":{"input_tokens":5,"cost":0.25}}`,
+		"match-pretty.json":  `{"schema":1,"response_id":"r2","response_model":"claude-opus-5-5","timestamp":"2026-10-16T02:00:00Z","profile":"p","complete":true,"task": "build","extra":NaN,"usage":{"input_tokens":5,"cost":0.50}}`,
+		"match-unicode.json": `{"schema":1,"response_id":"r3","response_model":"claude-opus-5-5","timestamp":"2026-10-16T03:00:00Z","profile":"p","complete":true,"task":"\u0062uild","usage":{"input_tokens":5,"cost":0.10}}`,
+		"other-super.json":   `{"schema":1,"response_id":"r4","response_model":"claude-opus-5-5","timestamp":"2026-10-16T04:00:00Z","profile":"p","complete":true,"task":"rebuild","usage":{"input_tokens":5,"cost":9.00}}`,
+		"other-needle.json":  `{"schema":1,"response_id":"task-build-id","response_model":"claude-opus-5-5","timestamp":"2026-10-16T05:00:00Z","profile":"p","complete":true,"task":"other","usage":{"input_tokens":5,"cost":8.00}}`,
+		"unrelated.json":     `{"schema":1,"response_id":"r6","response_model":"claude-opus-5-5","timestamp":"2026-10-16T06:00:00Z","profile":"p","complete":true,"usage":{"input_tokens":5,"cost":7.00}}`,
+	}
+	for name, body := range rows {
+		writeSpendFixture(t, filepath.Join(store, name), body)
+	}
+	got, err := TaskSpendUSD("build")
+	if err != nil {
+		t.Fatalf("TaskSpendUSD: %v", err)
+	}
+	if got != 0.85 {
+		t.Fatalf("TaskSpendUSD(build) = %v, want 0.85", got)
+	}
+}
+
 // One pricing rule: a damaged billed cost falls through to a billable estimate
 // in quota and in the export alike; a price that is there and unusable, with no
 // other to fall to, is unpriced; no price at all is left for ccusage.

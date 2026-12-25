@@ -115,9 +115,17 @@ func TaskSpendUSD(task string) (float64, error) {
 		return 0, errUsageStoreUnreadable
 	}
 	seen := make(map[string]bool)
+	taskNeedle := []byte(task)
+	unicodeEscape := []byte(`\u`)
 	// Add decimal amounts before rounding once: ten $0.10 turns exhaust $1.
 	var total, amount big.Rat
 	for _, item := range receipts {
+		// ValidTaskTag restricts task to ASCII [A-Za-z0-9._-], so a receipt
+		// whose raw bytes contain neither task nor a JSON \u escape cannot
+		// match tagged.Task == task.
+		if !bytes.Contains(item.Raw, taskNeedle) && !bytes.Contains(item.Raw, unicodeEscape) {
+			continue
+		}
 		var tagged struct {
 			receipt
 			Task string `json:"task"`
