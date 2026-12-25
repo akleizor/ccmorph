@@ -4,7 +4,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -62,23 +61,17 @@ func windowOf(entry obj) *Limit {
 func CanonicalCatalogueWindow(catalogue obj, modelID, ownedBy string) *Limit {
 	var entry obj
 	if ownedBy != "" {
-		v := catalogue[ownedBy+"/"+modelID]
-		entry = asObj(v)
+		entry = asObj(catalogue[ownedBy+"/"+modelID])
 	}
 	if entry == nil {
 		suffix := "/" + modelID
-		var matches []obj
-		for _, k := range slices.Sorted(maps.Keys(catalogue)) {
-			v := catalogue[k]
+		for k, v := range catalogue {
 			if o := asObj(v); o != nil && strings.HasSuffix(k, suffix) {
-				matches = append(matches, o)
+				if entry != nil {
+					return nil // An alias must not override conflicting exact identities.
+				}
+				entry = o
 			}
-		}
-		if len(matches) > 1 {
-			return nil // An alias must not override conflicting exact identities.
-		}
-		if len(matches) == 1 {
-			entry = matches[0]
 		}
 	}
 	if entry != nil {
@@ -86,35 +79,30 @@ func CanonicalCatalogueWindow(catalogue obj, modelID, ownedBy string) *Limit {
 			return w
 		}
 		// An exact match with no usable window falls through to the family tier.
-		entry = nil
 	}
-	var family []obj
-	for _, k := range slices.Sorted(maps.Keys(catalogue)) {
-		v := catalogue[k]
+	var bestKey string
+	var best *Limit
+	for k, v := range catalogue {
 		o := asObj(v)
-		if o == nil {
+		if o == nil || o["family"] != modelID || (ownedBy != "" && !strings.HasPrefix(k, ownedBy+"/")) {
 			continue
 		}
-		if fam := o["family"]; fam == modelID && (ownedBy == "" || strings.HasPrefix(k, ownedBy+"/")) {
-			family = append(family, o)
+		w := windowOf(o)
+		if w == nil {
+			continue
+		}
+		if best == nil {
+			bestKey, best = k, w
+			continue
+		}
+		if w.Value != best.Value {
+			return nil
+		}
+		if k < bestKey {
+			bestKey, best = k, w
 		}
 	}
-	values := map[int64]bool{}
-	for _, o := range family {
-		if w := windowOf(o); w != nil {
-			values[w.Value] = true
-		}
-	}
-	if len(values) != 1 {
-		return nil
-	}
-	for _, o := range family {
-		if windowOf(o) != nil {
-			entry = o
-			break
-		}
-	}
-	return windowOf(entry)
+	return best
 }
 
 // ExecDir is the directory of the running binary, symlinks resolved.
@@ -378,16 +366,14 @@ func (in *Inputs) Resolve(model string) Record {
 		if _, ok := discovered[target]; ok {
 			matched, found = target, true
 		} else {
-			for _, p := range slices.Sorted(maps.Keys(discovered)) {
-				if glob(target, p) {
+			for p := range discovered {
+				if glob(target, p) && (!found || p < matched) {
 					matched, found = p, true
-					break
 				}
 			}
 		}
 		if found {
 			window, have = discovered[matched]
-			have = true
 			if tagged, ok := in.discoveredSources()[matched]; ok {
 				s := tagged["source"]
 				source = "conf-discovered-" + s.(string)

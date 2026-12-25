@@ -510,11 +510,7 @@ func DiscoveredValues(fields map[string]string) map[string]int64 {
 func valuesOf(doc obj) map[string]int64 {
 	out := map[string]int64{}
 	models := subObj(doc, "models")
-	if models == nil {
-		return out
-	}
-	for _, k := range slices.Sorted(maps.Keys(models)) {
-		v := models[k]
+	for k, v := range models {
 		if n, ok := asPosInt(v); ok && ValidModel(k) {
 			out[k] = n
 		}
@@ -532,23 +528,17 @@ func DiscoveredSources(fields map[string]string) map[string]obj {
 func sourcesOf(doc obj) map[string]obj {
 	out := map[string]obj{}
 	sources := subObj(doc, "sources")
-	if sources == nil {
-		return out
-	}
-	for _, k := range slices.Sorted(maps.Keys(sources)) {
-		v := sources[k]
+	for k, v := range sources {
 		entry, ok := v.(obj)
 		if !ok || !ValidModel(k) {
 			continue
 		}
-		if s := entry["source"]; isString(s) {
+		if _, ok := entry["source"].(string); ok {
 			out[k] = entry
 		}
 	}
 	return out
 }
-
-func isString(v any) bool { _, ok := v.(string); return ok }
 
 // DiscoveredMisses are models no lookup could size, with the day it last tried.
 func DiscoveredMisses(fields map[string]string) map[string]string {
@@ -559,11 +549,7 @@ func DiscoveredMisses(fields map[string]string) map[string]string {
 func missesOf(doc obj) map[string]string {
 	out := map[string]string{}
 	misses := subObj(doc, "misses")
-	if misses == nil {
-		return out
-	}
-	for _, k := range slices.Sorted(maps.Keys(misses)) {
-		v := misses[k]
+	for k, v := range misses {
 		if day, ok := v.(string); ok && ValidModel(k) {
 			out[k] = day
 		}
@@ -650,7 +636,7 @@ func RouteKnown(fields map[string]string, model string) bool {
 	if _, ok := discovered[target]; ok {
 		return true
 	}
-	for _, p := range slices.Sorted(maps.Keys(discovered)) {
+	for p := range discovered {
 		if glob(target, p) {
 			return true
 		}

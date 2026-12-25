@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"os/exec"
-	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -174,11 +173,11 @@ var priorWalk = func(profiles []string) (map[string]int64, map[string]obj) {
 		// twice (#539).
 		doc := discoveredDoc(fields)
 		d, s := valuesOf(doc), sourcesOf(doc)
-		for _, m := range slices.Sorted(maps.Keys(d)) {
-			values[profile+":"+m], _ = d[m]
+		for m, v := range d {
+			values[profile+":"+m] = v
 		}
-		for _, m := range slices.Sorted(maps.Keys(s)) {
-			tags[profile+":"+m], _ = s[m]
+		for m, v := range s {
+			tags[profile+":"+m] = v
 		}
 	}
 	return values, tags
@@ -399,8 +398,8 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 				}
 			}
 			sized := map[string]int64{}
-			for _, m := range slices.Sorted(maps.Keys(declared)) {
-				if v := declared[m]; inModels[m] && !pinned[m] {
+			for m, v := range declared {
+				if inModels[m] && !pinned[m] {
 					sized[m] = v
 				}
 			}
