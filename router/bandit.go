@@ -2,14 +2,18 @@ package router
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"os"
 	"slices"
+	"sync"
 
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // TimeValue is US dollars per minute a caller waits: the one price that turns
@@ -151,23 +155,108 @@ type banditRow struct {
 	OutTok     int64    `json:"out_tok"`
 }
 
+// maxBanditLedgerBytes bounds how much of the ledger tail readBanditRows scans
+// on cold start so shrunk-mean routing stats stay O(1) inside the hook budget
+// even across busy 8-week ledgers.
+var maxBanditLedgerBytes int64 = 2 << 20
+
+var (
+	banditStatsReader = readBanditRows
+	banditStatsMemo   struct {
+		sync.RWMutex
+		path  string
+		stamp paths.FileStamp
+		cap   int64
+		valid bool
+		stats banditStats
+	}
+)
+
+var banditSignalKeys = [][]byte{
+	[]byte(`"finished"`),
+	[]byte(`"in_tok"`),
+	[]byte(`"out_tok"`),
+	[]byte(`"cache_read"`),
+	[]byte(`"cache_write"`),
+}
+
+func lineHasBanditSignal(line []byte) bool {
+	for _, k := range banditSignalKeys {
+		if bytes.Contains(line, k) {
+			return true
+		}
+	}
+	return false
+}
+
 func readBanditRows(path string) []banditRow {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
+	tailed := false
+	if limit := maxBanditLedgerBytes; limit > 0 {
+		if info, err := f.Stat(); err == nil && info.Size() > limit {
+			if _, err := f.Seek(info.Size()-limit, io.SeekStart); err == nil {
+				tailed = true
+			}
+		}
+	}
 	var rows []banditRow
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	if tailed {
+		// Discard the partial line landed on by the byte seek.
+		if !sc.Scan() {
+			return nil
+		}
+	}
 	for sc.Scan() {
+		line := sc.Bytes()
+		if !lineHasBanditSignal(line) {
+			continue
+		}
 		var r banditRow
 		var typeErr *json.UnmarshalTypeError
-		if err := json.Unmarshal(sc.Bytes(), &r); err == nil || errors.As(err, &typeErr) {
+		if err := json.Unmarshal(line, &r); err == nil || errors.As(err, &typeErr) {
 			rows = append(rows, r)
 		}
 	}
 	return rows
+}
+
+func banditStatsFor(path string) banditStats {
+	capBytes := maxBanditLedgerBytes
+	var stamp paths.FileStamp
+	stampOK := false
+	if info, err := os.Stat(path); err == nil {
+		stamp, stampOK = paths.UsageFileStamp(info)
+	}
+	if stampOK {
+		banditStatsMemo.RLock()
+		if banditStatsMemo.valid && banditStatsMemo.path == path && banditStatsMemo.stamp == stamp && banditStatsMemo.cap == capBytes {
+			s := banditStatsMemo.stats
+			banditStatsMemo.RUnlock()
+			return s
+		}
+		banditStatsMemo.RUnlock()
+	}
+	stats := loadBanditStats(banditStatsReader(path))
+	if stampOK {
+		if info, err := os.Stat(path); err == nil {
+			if after, ok := paths.UsageFileStamp(info); ok && after == stamp {
+				banditStatsMemo.Lock()
+				banditStatsMemo.path = path
+				banditStatsMemo.stamp = stamp
+				banditStatsMemo.cap = capBytes
+				banditStatsMemo.stats = stats
+				banditStatsMemo.valid = true
+				banditStatsMemo.Unlock()
+			}
+		}
+	}
+	return stats
 }
 
 func (r banditRow) notTheModels() bool {

@@ -151,7 +151,7 @@ func Decide(c Config, r Request) (Decision, error) {
 		return d, errors.New("no ccmorph profiles")
 	}
 	d.Notes = append(d.Notes, notes...)
-	stats := loadBanditStats(readBanditRows(ledgerPath()))
+	stats := banditStatsFor(ledgerPath())
 	pin := taskPin(c, d.Task, r)
 	if pin.floor != nil {
 		d.BenchmarksAt = pin.floor.at
