@@ -2,16 +2,19 @@
 # under go-arch-lint; `make gate` runs it, so CI and the Hive's landing gate refuse a forbidden import and name it.
 # Tiers, lowest first; a tier imports only the tiers listed under it. Test files are out of scope.
 #
-#   leaf     one rule, one owner (ADR 0001): imports the standard library and other leaves
-#   domain   profile, context windows, settings composition: shared domain rules below util/engine
-#   util     the small verbs the CLI and launch share
-#   engine   shim, quota, agent proxy, router: generic, any Anthropic-compatible route
-#   gateway  quirks, translator and adapter: the code that exists for a particular gateway or backend
-#   cli      the command: composition of everything above
-#   cmd      the binary
+#   leaf       one rule, one owner (ADR 0001): imports the standard library and other leaves
+#   domain     profile, context windows, settings composition: shared domain rules below util/core
+#   util       the small verbs the CLI and launch share
+#   shim       generic Anthropic-compatible HTTP shim: imports nothing from quota, agentproxy, router, or gateway
+#   quota      plan/budget quota readers: imports shim, never agentproxy, router, or gateway
+#   agentproxy optional subagent/edge proxy extension: imports shim and quota, never router or gateway
+#   router     optional subagent router extension: imports shim, quota, and agentproxy, never gateway
+#   gateway    quirks, translator and adapter: particular gateway/backend logic; imports shim only from core
+#   cli        the command: composition of everything above
+#   cmd        the binary
 #
 # "Core stays generic": nothing below the gateway tier imports quirks, translator or adapter; the shim takes quirks as hooks
-# handed in by cmd.
+# handed in by cmd. Extensions (agentproxy, router) sit strictly above core (shim, quota) and gateway never imports them.
 version: 3
 workdir: .
 allow:
@@ -35,12 +38,14 @@ components:
       - settingscompose
   util:
     in: util
-  engine:
-    in:
-      - shim
-      - quota
-      - agentproxy
-      - router
+  shim:
+    in: shim
+  quota:
+    in: quota
+  agentproxy:
+    in: agentproxy
+  router:
+    in: router
   quirks:
     in: quirks
   translator:
@@ -64,18 +69,24 @@ deps:
     mayDependOn: [leaf, domain]
   util:
     mayDependOn: [leaf, domain]
-  engine:
-    mayDependOn: [engine, leaf, domain, util]
+  shim:
+    mayDependOn: [leaf, domain, util]
+  quota:
+    mayDependOn: [leaf, domain, util, shim]
+  agentproxy:
+    mayDependOn: [leaf, domain, util, shim, quota]
+  router:
+    mayDependOn: [leaf, domain, util, shim, quota, agentproxy]
   quirks:
-    mayDependOn: [leaf, domain, util, engine]
+    mayDependOn: [leaf, domain, util, shim]
   translator:
-    mayDependOn: [leaf, domain, util, engine]
+    mayDependOn: [leaf, domain, util, shim]
   adapter:
-    mayDependOn: [leaf, domain, util, engine, quirks, translator]
+    mayDependOn: [leaf, domain, util, shim, quirks, translator]
   cli:
-    mayDependOn: [leaf, domain, util, engine, adapter]
+    mayDependOn: [leaf, domain, util, shim, quota, agentproxy, router, adapter]
   cmd:
-    mayDependOn: [leaf, domain, util, engine, quirks, adapter, translator, cli]
+    mayDependOn: [leaf, domain, util, shim, quota, agentproxy, quirks, adapter, translator, cli]
   agyadapter:
     mayDependOn: [leaf, domain, util]
   cmd-driver-agy:
