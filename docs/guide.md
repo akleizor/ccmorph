@@ -1216,7 +1216,7 @@ CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/ -q  # black-box suite 
 TDD is the convention here: a behavior worth keeping gets a test that fails
 without it.
 
-CI runs the same suites on every push (`.github/workflows/ci.yml`), on Linux
+CI runs the same suites on every push (`.github/workflows/ci-suites.yml`), on Linux
 and on a macOS runner for the BSD-tool differences. It also proves the release
 tarball carries no live state, because this repository's working directory
 doubles as its author's live install.

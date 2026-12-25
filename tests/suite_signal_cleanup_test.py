@@ -29,7 +29,7 @@ Two of these cancellation cases (full stderr, full both) fail on a pre-fix
 tree on Linux too: the old handler's own diagnostic writes through the full
 stderr pipe it was never meant to touch, which is the same blocked-stdio
 class the issue names. The blocked-stdout cases fail on the macOS full-pipe
-reproduction; the macos-latest job that runs this file in ci.yml is where
+reproduction; the macos-latest job that runs this file in ci-suites.yml is where
 Darwin's libc answers for them.
 """
 import fcntl

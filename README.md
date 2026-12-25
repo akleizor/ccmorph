@@ -251,7 +251,7 @@ windows and probing, switching, and state migration.
 make test
 ```
 
-CI runs the same suites on Linux and macOS (`.github/workflows/ci.yml`).
+CI runs the same suites on Linux and macOS (`.github/workflows/ci-suites.yml`).
 
 ## License
 

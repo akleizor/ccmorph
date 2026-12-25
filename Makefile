@@ -33,7 +33,7 @@ override MAIN_COMMIT := $(call exact_commit,$(MAIN_REF))
 DIST := dist
 TARBALL := $(DIST)/ccmorph-$(TAG).tar.gz
 
-.PHONY: help shim test test-go test-go-vet test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-file verify gate check gate-launch gate-install gate-configure gate-py check-psgrace boundaries deadcode check-version tag-on-main dist release clean
+.PHONY: help shim test test-go test-go-vet test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-file verify gate check gate-launch gate-install gate-configure gate-py check-psgrace check-gofmt check-archive check-test-names boundaries deadcode check-version tag-on-main dist release clean
 
 help:
 	@echo "ccmorph $(VERSION)"
@@ -145,7 +145,7 @@ test-go-tier:
 # its own scratch homes and mostly waits on process spawns, so they overlap: 185 s
 # one after another, about a minute at once on a quiet host. Never chain them.
 gate: shim check-psgrace
-	@$(MAKE) -j7 boundaries deadcode gate-launch gate-install gate-configure gate-py test-go
+	@$(MAKE) -j7 boundaries deadcode gate-launch gate-install gate-configure gate-py test-go check-gofmt check-archive check-test-names
 
 gate-launch:
 	@zsh tests/ccmorph_test.zsh
@@ -195,6 +195,39 @@ deadcode:
 # file-wide exemption also let callers in util/hop.go bypass the shared read.
 check-psgrace:
 	@go test ./util/ -run '^TestPsGrace' -count=1 || { printf '%s\n' 'ERROR (#1072): ps grace guard failed; see the finding above. Fix: call psOutput and use its graced result to make only the consumer’s own decision.'; exit 1; }
+
+# Formatting is part of the gate: an unformatted tree fails with the diffs.
+check-gofmt:
+	@unformatted=$$(gofmt -l .); rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "ERROR: gofmt failed"; exit 1; fi; \
+	if [ -n "$$unformatted" ]; then \
+		echo "ERROR: these files are not gofmt-clean:"; \
+		printf '%s\n' "$$unformatted"; \
+		printf '%s\n' "$$unformatted" | xargs gofmt -d; \
+		exit 1; \
+	fi
+
+# A release archive must carry no live state, checked on the tracked tree.
+check-archive:
+	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
+	git archive --format=tar.gz --prefix=ccmorph/ -o "$$tmp" HEAD || exit 1; \
+	if tar tzf "$$tmp" | grep -E '\.conf$$|/(active|local\.sh|model-registry)$$'; then \
+		echo "ERROR: release artifact carries live state (a .conf, active, local.sh or model-registry entry)"; \
+		exit 1; \
+	fi
+
+# Base-to-head guard against silent test-definition deletions.
+check-test-names:
+	@base="$${CCMORPH_TEST_NAME_BASE:-}"; head="$${CCMORPH_TEST_NAME_HEAD:-}"; \
+	if [ -z "$$base" ] && [ -n "$$GITHUB_EVENT_PATH" ] && [ -f "$$GITHUB_EVENT_PATH" ]; then \
+		base=$$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); pr=d.get("pull_request") or {}; print(((pr.get("base") or {}).get("sha") if pr else d.get("before")) or "")' "$$GITHUB_EVENT_PATH" 2>/dev/null || true); \
+	fi; \
+	if [ -z "$$head" ] && [ -n "$$GITHUB_EVENT_PATH" ] && [ -f "$$GITHUB_EVENT_PATH" ]; then \
+		head=$$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); pr=d.get("pull_request") or {}; print(((pr.get("head") or {}).get("sha") if pr else d.get("sha")) or "")' "$$GITHUB_EVENT_PATH" 2>/dev/null || true); \
+	fi; \
+	[ -n "$$head" ] || head="$${GITHUB_SHA:-HEAD}"; \
+	[ -n "$$base" ] || base="HEAD~1"; \
+	python3 scripts/ci/test-name-guard "$$base" "$$head"
 
 # Three places state the version and nothing checked they agree: the assignment
 # the installer greps, the changelog a reader trusts, and the tag a package
