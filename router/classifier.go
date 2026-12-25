@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/akleizor/ccmorph/profile"
@@ -30,6 +31,53 @@ const defaultAnthropicBase = "https://api.anthropic.com"
 
 // keychainGet resolves keychain:<account> references; overridable in tests.
 var keychainGet = profile.KeychainGet
+
+type classifierKeyFlight struct {
+	done chan struct{}
+	val  string
+	err  error
+}
+
+var classifierKeyMemo struct {
+	mu       sync.Mutex
+	values   map[string]string
+	inflight map[string]*classifierKeyFlight
+}
+
+func resolveClassifierKey(ref string) (string, error) {
+	classifierKeyMemo.mu.Lock()
+	if val, ok := classifierKeyMemo.values[ref]; ok {
+		classifierKeyMemo.mu.Unlock()
+		return val, nil
+	}
+	if f := classifierKeyMemo.inflight[ref]; f != nil {
+		classifierKeyMemo.mu.Unlock()
+		<-f.done
+		return f.val, f.err
+	}
+	if classifierKeyMemo.inflight == nil {
+		classifierKeyMemo.inflight = make(map[string]*classifierKeyFlight)
+	}
+	f := &classifierKeyFlight{done: make(chan struct{})}
+	classifierKeyMemo.inflight[ref] = f
+	classifierKeyMemo.mu.Unlock()
+
+	got, err := keychainGet(ref)
+	val := strings.TrimSpace(got)
+
+	classifierKeyMemo.mu.Lock()
+	f.val, f.err = val, err
+	if err == nil && val != "" {
+		if classifierKeyMemo.values == nil {
+			classifierKeyMemo.values = make(map[string]string)
+		}
+		classifierKeyMemo.values[ref] = val
+	}
+	delete(classifierKeyMemo.inflight, ref)
+	close(f.done)
+	classifierKeyMemo.mu.Unlock()
+	return val, err
+}
 
 // classifierHTTPClient is shared across classifier calls so TLS connections
 // reuse their pool; per-call deadlines ride on request context, and redirects
@@ -69,11 +117,11 @@ func classifierTargetFromFields(profileName, modelOverride string, f map[string]
 	}
 	hVal := rawKey
 	if resolveKey && strings.HasPrefix(rawKey, "keychain:") {
-		got, err := keychainGet(rawKey)
-		if err != nil || strings.TrimSpace(got) == "" {
+		got, err := resolveClassifierKey(rawKey)
+		if err != nil || got == "" {
 			return classifierTarget{}, fmt.Errorf("classifier profile %q keychain credential unavailable", profileName)
 		}
-		hVal = strings.TrimSpace(got)
+		hVal = got
 	}
 	if hName == "authorization" {
 		hVal = "Bearer " + hVal
