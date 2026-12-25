@@ -37,10 +37,10 @@ def moved_out(original, shared, name):
     return original.is_symlink() and original.resolve() == shared.resolve()
 
 
-@pytest.mark.parametrize("name", ["agents", "session-env", "file-history"])
+@pytest.mark.parametrize("name", ["rules", "agents", "session-env", "file-history"])
 def test_sharable_content_collision_is_merged_into_the_shared_store(tmp_path, name):
-    # agents holds content (subagent definitions), like skills, so a profile that
-    # has a real agents/ before the shared store does is merged and linked rather
+    # rules and agents hold user-authored markdown content, so a profile that
+    # has a real dir before the shared store does is merged and linked rather
     # than refused — refusing bricked every launch for such a profile.
     result, original, shared = migrate(tmp_path, name)
     assert result.returncode == 0, result.stderr

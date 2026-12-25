@@ -22,13 +22,13 @@ import (
 // the paste cache and history.jsonl link into ~/.claude too, so /resume, the
 // prompt history and pasted text see every profile's sessions.
 var (
-	sharedDirs  = []string{"skills", "hooks", "plugins", "commands", "output-styles", "agents", "session-env", "file-history", "projects", "paste-cache"}
+	sharedDirs  = []string{"skills", "hooks", "plugins", "commands", "output-styles", "rules", "agents", "session-env", "file-history", "projects", "paste-cache"}
 	sharedFiles = []string{"settings.local.json", "keybindings.json", "CLAUDE.md", ".i-have-adhd-always"}
 )
 
 // mergeable stores hold content the profile owns, so a profile-local copy merges
 // into the shared store; any other collision belongs to its owning tool.
-var mergeable = map[string]bool{"agents": true, "projects": true, "session-env": true, "file-history": true, "paste-cache": true}
+var mergeable = map[string]bool{"rules": true, "agents": true, "projects": true, "session-env": true, "file-history": true, "paste-cache": true}
 
 // historyShares are the shared stores a live session writes through; they are
 // linked only while no session of the profile runs (#177).
