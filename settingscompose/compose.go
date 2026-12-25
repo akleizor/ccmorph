@@ -267,9 +267,14 @@ func settle(profileDir string) {
 
 // saveBase writes the copy load() re-reads on every later launch, so it carries
 // settings.json's content, never the BOM an editor prefixed the file with.
-func saveBase(profileDir string, data []byte) {
+// When cur is non-nil (the caller already read settings.base.json under the
+// same directory lock), it compares directly without re-reading the file.
+func saveBase(profileDir string, data, cur []byte) {
 	data = ordjson.StripBOM(data)
-	if cur := readBytes(join(profileDir, BaseFile)); cur == nil || !bytes.Equal(cur, data) {
+	if cur == nil {
+		cur = readBytes(join(profileDir, BaseFile))
+	}
+	if cur == nil || !bytes.Equal(cur, data) {
 		writeBytes(join(profileDir, BaseFile), data)
 	}
 }
@@ -1167,12 +1172,13 @@ func withLiveLock(profileDir string, held *os.File, fn func()) error {
 }
 
 // capture is the profile layer with every edit made to settings.json since it was generated.
-func capture(profileDir string, current, canonical *obj, mapping map[string]bool) *obj {
+func capture(profileDir string, current, canonical *obj, mapping map[string]bool, loadBase func() *obj) *obj {
 	layerPath, basePath := join(profileDir, LayerFile), join(profileDir, BaseFile)
-	if paths.Exists(basePath) || paths.Exists(layerPath) {
+	baseExists := paths.Exists(basePath)
+	if baseExists || paths.Exists(layerPath) {
 		layer := load(layerPath)
-		if paths.Exists(basePath) && current != nil {
-			layer = fold(load(basePath), current, layer, canonical, mapping)
+		if baseExists && current != nil {
+			layer = fold(loadBase(), current, layer, canonical, mapping)
 		}
 		return layer
 	}
@@ -1276,14 +1282,17 @@ func foldOnly(profileDir, canonicalPath string, mapping map[string]bool, live *o
 		locked(profileDir, func() {
 			settle(profileDir)
 			raw, current := readCurrent(join(profileDir, GeneratedFile))
-			layer := capture(profileDir, current, canonicalFor(profileDir, canonicalPath), mapping)
+			basePath := join(profileDir, BaseFile)
+			layer := capture(profileDir, current, canonicalFor(profileDir, canonicalPath), mapping, func() *obj {
+				return load(basePath)
+			})
 			if afterRead != nil {
 				afterRead()
 			}
 			saveLayer(profileDir, layer)
 			// The saved copy now matches the layer, so the same edits are never folded twice.
-			if raw != nil && paths.Exists(join(profileDir, BaseFile)) {
-				saveBase(profileDir, raw)
+			if raw != nil && paths.Exists(basePath) {
+				saveBase(profileDir, raw, nil)
 			}
 		})
 	})
@@ -1376,14 +1385,20 @@ func materialize(profileDir, canonicalPath string, saved *obj, strip, mapping ma
 		for i := 0; i < 3; i++ {
 			currentBytes, current := readCurrent(target)
 			canonical := canonicalFor(profileDir, canonicalPath)
-			layer := capture(profileDir, current, canonical, mapping)
-			var baseDoc *obj
+			var (
+				baseDoc   *obj
+				baseBytes []byte
+			)
 			loadBase := func() *obj {
 				if baseDoc == nil {
-					baseDoc = load(basePath)
+					baseBytes, baseDoc = readCurrent(basePath)
+					if baseDoc == nil {
+						baseDoc = ordjson.New()
+					}
 				}
 				return baseDoc
 			}
+			layer := capture(profileDir, current, canonical, mapping, loadBase)
 			var acw *int64
 			if acwArg == nil {
 				// Keep the budget derived last time; a set one in a layer wins anyway.
@@ -1417,7 +1432,7 @@ func materialize(profileDir, canonicalPath string, saved *obj, strip, mapping ma
 				cur = ordjson.New()
 			}
 			if ordjson.Equal(doc, cur) && currentBytes != nil {
-				saveBase(profileDir, currentBytes)
+				saveBase(profileDir, currentBytes, baseBytes)
 				done = true
 				return
 			}
