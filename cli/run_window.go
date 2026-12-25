@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -113,13 +112,6 @@ func (l *launcher) windowEnv(name string) []string {
 	return []string{"CCMORPH_STATE_DIR=" + l.dir, "MODEL_WINDOW_PROFILE_CONF=" + l.conf(name)}
 }
 
-func (l *launcher) coreNoCeiling(env []string, args ...string) string {
-	cmd := exec.Command(filepath.Join(l.libexec, "ccmorph-core"), args...)
-	cmd.Env = append(envDrop(os.Environ(), "CLAUDE_CODE_MAX_CONTEXT_TOKENS"), env...)
-	out, _ := cmd.Output()
-	return strings.TrimRight(string(out), "\n")
-}
-
 // windowCall runs an in-process context-window lookup under the profile's
 // windowEnv with any ambient CLAUDE_CODE_MAX_CONTEXT_TOKENS ceiling dropped.
 func windowCall[T any](l *launcher, what, name string, fn func() T) (T, bool) {
@@ -132,16 +124,23 @@ func windowCall[T any](l *launcher, what, name string, fn func() T) (T, bool) {
 	})
 }
 
+func (l *launcher) modelWindowJSON(name, model string) string {
+	if !l.migrateState() {
+		return ""
+	}
+	out, _ := windowCall(l, "model-window", name, func() string {
+		return ctxwindow.Resolve(name, model).JSON()
+	})
+	return out
+}
+
 func (l *launcher) modelWindowFields(name, model string) []string {
 	if !l.migrateState() {
 		return nil
 	}
-	fields, ok := windowCall(l, "model-window", name, func() []string {
+	fields, _ := windowCall(l, "model-window", name, func() []string {
 		return ctxwindow.Resolve(name, model).Fields()
 	})
-	if !ok {
-		return nil
-	}
 	return fields
 }
 

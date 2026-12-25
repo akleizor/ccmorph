@@ -108,22 +108,19 @@ func (l *launcher) inspect(args []string) int {
 	// default is not reported as though it were measured.
 	if model != "" && (typ == "apikey" || typ == "provider") {
 		tok, unprobed, source := "", "1", "probed"
-		if l.migrateState() {
-			if win := l.coreNoCeiling(l.windowEnv(name), "model-window", name, model); win != "" {
-				if w, un, lbl, ok := util.WindowLabel(win); ok && w != "" && !strings.ContainsAny(w+lbl, " \t\n") {
-					tok, unprobed, source = w, "0", lbl
-					if un {
-						unprobed = "1"
-					}
-				}
-			}
-		}
 		// A ceiling set by hand in the profile's env is the cap every model
 		// launches under — launch keeps it instead of deriving the window — so it
 		// is the window this line shows, named by its key: the count `ccmorph
 		// context` answers (#372).
 		if c, ok := envCeiling(f); ok {
 			tok, unprobed, source = strconv.FormatInt(c, 10), "0", "manual (env.CLAUDE_CODE_MAX_CONTEXT_TOKENS)"
+		} else if win := l.modelWindowJSON(name, model); win != "" {
+			if w, un, lbl, ok := util.WindowLabel(win); ok && w != "" && !strings.ContainsAny(w+lbl, " \t\n") {
+				tok, unprobed, source = w, "0", lbl
+				if un {
+					unprobed = "1"
+				}
+			}
 		}
 		n, err := strconv.ParseInt(tok, 10, 64)
 		if err == nil && n > 0 && unprobed == "0" {
