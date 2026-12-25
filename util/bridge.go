@@ -327,33 +327,18 @@ func probeHealthPath(port, path string) (string, bool) {
 	return info.Version, true
 }
 
-// BridgeRecordsTmp reports whether statePath exists, parses as a valid bridge
-// handle, and names ownTmp as its active TMPDIR.
-func BridgeRecordsTmp(statePath, ownTmp string) bool {
-	if statePath == "" || ownTmp == "" {
-		return false
+// BridgeRecordedTmp reads statePath and returns its recorded bridge TMPDIR if
+// statePath exists and parses as a valid bridge handle.
+func BridgeRecordedTmp(statePath string) (string, bool) {
+	if statePath == "" {
+		return "", false
 	}
 	raw, err := os.ReadFile(statePath)
 	if err != nil {
-		return false
+		return "", false
 	}
 	_, _, _, rtmp, ok := parseHandle(string(raw))
-	return ok && rtmp == ownTmp
-}
-
-// BridgeSuperseded reports whether statePath exists, parses as a valid bridge
-// handle, and names a different bridge TMPDIR than ownTmp. Used by a superseded
-// driver to self-retire cleanly once its last in-flight turns go idle.
-func BridgeSuperseded(statePath, ownTmp string) bool {
-	if statePath == "" || ownTmp == "" {
-		return false
-	}
-	raw, err := os.ReadFile(statePath)
-	if err != nil {
-		return false
-	}
-	_, _, _, rtmp, ok := parseHandle(string(raw))
-	return ok && rtmp != ownTmp
+	return rtmp, ok
 }
 
 // ProviderOf returns the selected provider or the empty string for unreadable configs.
@@ -406,7 +391,7 @@ func antigravityOnly(authDir string) bool {
 // listing, by ctxwindow.ListingShape (#767): a 200 that is not a listing — a
 // proxy's error envelope — is not ready, and neither is an empty list.
 func listsModel(port, key string) bool {
-	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
 	req, _ := http.NewRequest("GET", "http://127.0.0.1:"+port+"/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer "+key)
 	resp, err := client.Do(req)

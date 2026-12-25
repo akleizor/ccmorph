@@ -1553,11 +1553,9 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		if proc.Probe(oldCmd.Process.Pid) != proc.Alive {
 			t.Fatalf("held stale agy-serve pid %d must stay alive for in-flight turns", oldCmd.Process.Pid)
 		}
-		if !BridgeSuperseded(files[0], oldTmp) {
-			t.Fatal("BridgeSuperseded must report true for oldTmp once newTmp is recorded")
-		}
-		if BridgeSuperseded(files[0], newTmp) {
-			t.Fatal("BridgeSuperseded must report false for active newTmp")
+		recorded, ok := BridgeRecordedTmp(files[0])
+		if !ok || recorded != newTmp || recorded == oldTmp {
+			t.Fatalf("BridgeRecordedTmp = (%q, %v), want (%q, true) superseding %q", recorded, ok, newTmp, oldTmp)
 		}
 		// A subsequent upgraded caller joins the new v2 bridge without starting a third.
 		c, ok, err := AcquireBridge(root, "agy", func() (string, string, string, string, bool) {
