@@ -432,3 +432,79 @@ func TestSignaledWorkerDecodesUnixExitStatus(t *testing.T) {
 		t.Fatalf("ledger row = %+v, want failure=timeout failure_cause=timeout exit_code=137", rows)
 	}
 }
+
+func TestSuccessClearsSplitPoolBackoffOnEmptyPoolRow(t *testing.T) {
+	setupAgyProfile(t)
+	if err := savePoolRegistry(map[string]PoolRecord{
+		"agy:claude": {Conf: "agy", Slug: "claude", Models: []string{"claude-sonnet-5-5"}},
+		"agy:gemini": {Conf: "agy", Slug: "gemini", Models: []string{"gemini-4-hydrogen"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := nowSec()
+	markBackoffWithMin("agy:gemini", now-10, quotaBackoffReason, 0)
+	markBackoffWithMin("agy:gemini/gemini-4-hydrogen", now-10, "error", 0)
+	if !isAvailabilityBlocked("agy:gemini", now) || !isAvailabilityBlocked("agy:gemini/gemini-4-hydrogen", now) {
+		t.Fatal("precondition: split pool should be blocked before success")
+	}
+	// Legacy/cold row with no pool field completes successfully -> must clear resolved pool keys.
+	ledgerAppend(Row{
+		"id": "job-legacy-ok", "ts": now, "profile": "agy", "model": "gemini-4-hydrogen",
+		"domain": "code", "tier": "mid", "effort": "high",
+	})
+	completeClassified(Config{}, "job-legacy-ok", "ok", ClassifiedFailure{}, turnUsage{}, now)
+	if isAvailabilityBlocked("agy:gemini", now) || isAvailabilityBlocked("agy:gemini/gemini-4-hydrogen", now) {
+		t.Fatalf("expected successful empty-pool row to clear agy:gemini and agy:gemini/gemini-4-hydrogen backoffs")
+	}
+}
+
+func TestNonAvailabilityOutcomesReleaseProbeLease(t *testing.T) {
+	hookEnv(t, true)
+	now := nowSec()
+	cases := []struct {
+		name string
+		row  Row
+		cf   ClassifiedFailure
+	}{
+		{
+			name: "request_invalid",
+			row:  Row{"id": "job-400", "ts": now, "profile": "here", "model": "claude-sonnet-5-5", "domain": "code", "tier": "mid", "effort": "high"},
+			cf:   ClassifiedFailure{Cause: CauseRequestInvalid, Scope: ScopeNone, Phase: PhaseNotStarted, LegacyKind: "error"},
+		},
+		{
+			name: "effort_unsupported",
+			row:  Row{"id": "job-eff", "ts": now, "profile": "here", "model": "claude-sonnet-5-5", "domain": "code", "tier": "mid", "effort": "medium"},
+			cf:   ClassifiedFailure{Cause: CauseEffortUnsupported, Scope: ScopeModelEffort, Phase: PhaseNotStarted, LegacyKind: "error"},
+		},
+		{
+			name: "proxy_quota_refusal",
+			row:  Row{"id": "job-proxy", "ts": now, "profile": "here", "model": "claude-sonnet-5-5", "domain": "code", "tier": "mid", "effort": "high", "proxy": true},
+			cf:   ClassifiedFailure{Cause: CauseQuota, Scope: ScopeModel, Phase: PhaseNotStarted, LegacyKind: "quota"},
+		},
+		{
+			name: "budget_exceeded",
+			row:  Row{"id": "job-budget", "ts": now, "profile": "here", "model": "claude-sonnet-5-5", "domain": "code", "tier": "mid", "effort": "high"},
+			cf:   ClassifiedFailure{Cause: CauseBudgetExceeded, Scope: ScopeNone, Phase: PhaseNotStarted, LegacyKind: "budget_exceeded"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			key := "here/claude-sonnet-5-5"
+			// Seed an expired backoff record (Streak=1, Until in the past) and claim a probe lease.
+			if err := writeUnavailable(unavailableRecord{
+				Key: key, Until: now - 5, UpdatedAt: now - 60, Streak: 1, Reason: "error",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			claimProbeLease(key, now)
+			if !isAvailabilityBlocked(key, now) {
+				t.Fatal("precondition: probe lease should block key")
+			}
+			ledgerAppend(tc.row)
+			completeClassified(Config{}, tc.row["id"].(string), "failed", tc.cf, turnUsage{}, now)
+			if isAvailabilityBlocked(key, now) {
+				t.Fatalf("%s must release probe lease instead of leaving route blocked for 120s", tc.name)
+			}
+		})
+	}
+}
