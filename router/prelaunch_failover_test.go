@@ -150,3 +150,55 @@ func TestPreToolUseInheritModelRoutesAndPinnedRecordsPinSource(t *testing.T) {
 		t.Fatalf("tu-fork outcome = %+v, want reason=pinned pin_source=fork subagent_type=fork", got)
 	}
 }
+
+func TestSplitPoolProviderFaultBacksOffBaseProfile(t *testing.T) {
+	setupAgyProfile(t)
+	now := nowSec()
+	reserveJob := func(id, pool, model string) {
+		t.Helper()
+		ledgerAppend(Row{
+			"id": id, "ts": now, "profile": "agy", "pool": pool, "model": model,
+			"domain": "code", "tier": "mid", "effort": "high",
+		})
+	}
+
+	// 1. Provider-scoped pre-launch error on agy:gemini pauses base profile "agy"
+	//    so sibling pool agy:claude is not immediately retried on the same broken provider.
+	reserveJob("job-prelaunch", "agy:gemini", "gemini-4-hydrogen")
+	completeClassified(Config{}, "job-prelaunch", "ccmorph: bridge failed", ClassifiedFailure{
+		Cause: CauseError, Scope: ScopeProvider, Phase: PhaseNotStarted, Failover: true, LegacyKind: "error",
+	}, turnUsage{}, now)
+	if !isAvailabilityBlocked("agy", now) {
+		t.Fatalf("expected base profile 'agy' to be backed off after provider-scoped pre-launch error")
+	}
+	if isAvailabilityBlocked("agy:gemini", now) {
+		t.Fatalf("expected backoff on base 'agy', not pool-only 'agy:gemini'")
+	}
+
+	// 2. Completing a later job on agy:claude clears the base "agy" backoff.
+	after := now + 10
+	reserveJob("job-recover", "agy:claude", "claude-sonnet-5-5")
+	completeClassified(Config{}, "job-recover", "ok", ClassifiedFailure{}, turnUsage{}, after)
+	if isAvailabilityBlocked("agy", after) {
+		t.Fatalf("expected successful run on sibling pool to clear base 'agy' backoff")
+	}
+
+	// 3. Subscription CauseAuth on agy:gemini pauses base profile "agy" (shared login).
+	reserveJob("job-auth", "agy:gemini", "gemini-4-hydrogen")
+	completeClassified(Config{}, "job-auth", "401 unauthorized", ClassifiedFailure{
+		Cause: CauseAuth, Scope: ScopeProvider, Phase: PhaseNotStarted, Failover: true, LegacyKind: "auth",
+	}, turnUsage{}, after)
+	if !isAvailabilityBlocked("agy", after) {
+		t.Fatalf("expected base profile 'agy' to be backed off after CauseAuth on split pool")
+	}
+
+	// 4. CauseBalance on a split-pool gateway pauses base profile "agy".
+	_ = os.Remove(unavailablePath("agy"))
+	reserveJob("job-bal", "agy:gemini", "gemini-4-hydrogen")
+	completeClassified(Config{Profiles: map[string]ProfileConfig{"agy": {Class: "free"}}}, "job-bal", "insufficient balance", ClassifiedFailure{
+		Cause: CauseBalance, Scope: ScopeProvider, Phase: PhaseNotStarted, Failover: true, LegacyKind: "quota",
+	}, turnUsage{}, after)
+	if !isAvailabilityBlocked("agy", after) {
+		t.Fatalf("expected base profile 'agy' to be backed off after CauseBalance on split pool")
+	}
+}

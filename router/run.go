@@ -386,6 +386,9 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		}
 		job := newID("delegate")
 		startedAt := nowSec()
+		if d.Pick.Profile != "" && d.Pick.Profile != d.Pick.RouterProfile() {
+			claimProbeLease(d.Pick.Profile, startedAt)
+		}
 		claimProbeLease(d.Pick.RouterProfile(), startedAt)
 		claimProbeLease(d.Pick.RouterProfile()+"/"+d.Pick.Model, startedAt)
 		extra := Row{"dispatch_id": dispatchID, "attempt": attempt + 1}
@@ -1054,30 +1057,35 @@ func completeClassified(c Config, id, text string, cf ClassifiedFailure, usage t
 	}
 	if matched == nil || matched.Class != "subscription" {
 		if cf.Cause == CauseBalance {
-			// The reason is intentionally not a quota-lockout reason: gateway
-			// balance headroom is never proven by a subscription quota sweep.
-			markBackoffWithMin(routerProf, now, balanceBackoffReason, cf.RetryAfter)
+			// Balance is account-wide (shared across any split pools on profile)
+			// and intentionally not a quota-lockout reason: gateway balance
+			// headroom is never proven by a subscription quota sweep.
+			markBackoffWithMin(profile, now, balanceBackoffReason, cf.RetryAfter)
 			settle(Row{"outcome": hard, "finished": now})
-			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", routerProf, hard)
+			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", profile, hard)
 		}
 		if (cf.Cause == CauseAuth || cf.Cause == CauseError) && cf.Scope == ScopeProvider {
-			markBackoffWithMin(routerProf, now, hard, cf.RetryAfter)
+			// Provider-wide auth or pre-launch outages belong to the base account
+			// conf so sibling split pools on the same account are paused together.
+			markBackoffWithMin(profile, now, hard, cf.RetryAfter)
 			settle(Row{"outcome": hard, "finished": now})
-			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", routerProf, hard)
+			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", profile, hard)
 		}
 		if cf.Cause == CauseQuota && hasActiveSiblingQuotaBackoff(routerProf, model, now) {
-			markBackoffWithMin(routerProf, now, balanceBackoffReason, cf.RetryAfter)
+			markBackoffWithMin(profile, now, balanceBackoffReason, cf.RetryAfter)
 			settle(Row{"outcome": hard, "finished": now})
-			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", routerProf, hard)
+			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", profile, hard)
 		}
 		markBackoffWithMin(routerProf+"/"+model, now, hard, cf.RetryAfter)
 		settle(Row{"outcome": hard, "finished": now})
 		return fmt.Sprintf("router: %s/%s backed off after %s; retry the same brief at the same tier, or another tier if none can serve it.", routerProf, model, hard)
 	}
 	if cf.Cause == CauseAuth {
-		markBackoffWithMin(matched.Name, now, "auth", cf.RetryAfter)
+		// Auth is shared across all split pools of a subscription account (e.g.
+		// agy:claude and agy:gemini share one login), so pause the base profile.
+		markBackoffWithMin(profile, now, "auth", cf.RetryAfter)
 		settle(Row{"outcome": hard, "finished": now})
-		return fmt.Sprintf("router: %s backed off after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
+		return fmt.Sprintf("router: %s backed off after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", profile, hard)
 	}
 	// Pause only the pool that refused (e.g. "agy:claude"), leaving any
 	// sibling pool on the same provider ("agy:gemini") available. A spent

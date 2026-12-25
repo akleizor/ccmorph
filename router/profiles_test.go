@@ -598,8 +598,8 @@ func TestMultiPoolValidationReportAndBackoffWindows(t *testing.T) {
 	}
 	reserve("job-auth", dAuth, "draft", nil)
 	complete(c, "job-auth", "", "auth")
-	if u := unavailableUntil("agy:gemini"); u <= float64(now) || u > float64(now+modelBackoff+10) {
-		t.Fatalf("auth refusal backed off until %v (now=%d), want ~15m not 7d reset %d", u, now, partialReset)
+	if u := unavailableUntil("agy"); u <= float64(now) || u > float64(now+modelBackoff+10) {
+		t.Fatalf("auth refusal backed off base 'agy' until %v (now=%d), want ~15m not 7d reset %d", u, now, partialReset)
 	}
 
 	dQuota := Decision{
