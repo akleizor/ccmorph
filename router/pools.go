@@ -144,10 +144,11 @@ type rawPoolGroup struct {
 	raw    []quota.Window
 }
 
-// extractPoolGroups partitions e.Windows into 2+ pairwise-disjoint model-scoped
-// groups when there is no profile-wide window. Returns nil for single-pool or
-// empty readings.
-func extractPoolGroups(e quota.Entry) []rawPoolGroup {
+// extractModelGroups partitions e.Windows into disjoint model-scoped groups
+// when there is no profile-wide window. A partial upstream reply can yield one
+// group even though a provider is split, so callers that inspect a known pool
+// use this directly; split detection requires at least two groups.
+func extractModelGroups(e quota.Entry) []rawPoolGroup {
 	byKey := map[string]*rawPoolGroup{}
 	var keys []string
 	for _, w := range e.Windows {
@@ -179,9 +180,6 @@ func extractPoolGroups(e quota.Entry) []rawPoolGroup {
 		}
 		g.raw = append(g.raw, w)
 	}
-	if len(keys) < 2 {
-		return nil
-	}
 	seenModel := map[string]bool{}
 	for _, k := range keys {
 		for _, m := range byKey[k].models {
@@ -196,6 +194,17 @@ func extractPoolGroups(e quota.Entry) []rawPoolGroup {
 		out = append(out, *byKey[k])
 	}
 	return out
+}
+
+// extractPoolGroups partitions e.Windows into 2+ pairwise-disjoint model-scoped
+// groups when there is no profile-wide window. Returns nil for single-pool or
+// empty readings.
+func extractPoolGroups(e quota.Entry) []rawPoolGroup {
+	groups := extractModelGroups(e)
+	if len(groups) < 2 {
+		return nil
+	}
+	return groups
 }
 
 func modelOverlap(a, b []string) int {

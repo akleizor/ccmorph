@@ -1004,7 +1004,9 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 			// Either an explicit shared-balance refusal or a second distinct
 			// model hitting 429 while a sibling is already in quota backoff:
 			// pause the whole provider so retries move to another profile.
-			markBackoff(profile, now, "quota")
+			// The reason is intentionally not a quota-lockout reason: gateway
+			// balance headroom is never proven by a subscription quota sweep.
+			markBackoff(profile, now, balanceBackoffReason)
 			settle(Row{"outcome": hard, "finished": now})
 			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", profile, hard)
 		}
@@ -1018,8 +1020,16 @@ func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string 
 		return fmt.Sprintf("router: %s backed off after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
 	}
 	// Pause only the pool that refused (e.g. "agy:claude"), leaving any
-	// sibling pool on the same provider ("agy:gemini") available.
-	markUnavailable(matched.Name, quotaResetUntil(*matched, model, now))
+	// sibling pool on the same provider ("agy:gemini") available. A spent
+	// covering window pins the pause to its reset; with no spent window the
+	// live 429 may have been a transient burst, so it backs off instead of
+	// locking the account until a multi-day weekly reset (#1786).
+	if until, spent := spentQuotaReset(*matched, model, now); spent {
+		markUnavailableReason(matched.Name, until, quotaLockoutReason)
+		settle(Row{"outcome": hard, "finished": now})
+		return fmt.Sprintf("router: %s unavailable until reset after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
+	}
+	markBackoff(matched.Name, now, quotaBackoffReason)
 	settle(Row{"outcome": hard, "finished": now})
-	return fmt.Sprintf("router: %s unavailable until reset after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
+	return fmt.Sprintf("router: %s backed off after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
 }
