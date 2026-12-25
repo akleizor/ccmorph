@@ -46,10 +46,11 @@ type ModelRoute struct {
 
 type snapshot struct {
 	Config
-	info   os.FileInfo
-	client *http.Client
-	cache  *sidecar
-	routes map[string]ModelRoute
+	info      os.FileInfo
+	client    *http.Client
+	cache     *sidecar
+	routes    map[string]ModelRoute
+	hasNative bool
 }
 
 type server struct {
@@ -141,6 +142,9 @@ func (s *server) load() (*snapshot, error) {
 	}
 	for _, route := range c.Models {
 		c.routes[route.Name] = route
+		if route.Dialect == "anthropic" {
+			c.hasNative = true
+		}
 	}
 	if old != nil && old.APIKey == c.APIKey && old.Upstream == c.Upstream && old.OpenAIBase == c.OpenAIBase {
 		c.cache = old.cache
@@ -206,12 +210,30 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sendJSON(w, 404, failure(404, "unknown endpoint"))
 		return
 	}
-	body, err := decode(r.Body)
-	if err != nil {
-		sendJSON(w, 400, failure(400, "invalid request"))
-		return
+	var (
+		body  object
+		model string
+		raw   []byte
+		top   map[string]json.RawMessage
+	)
+	if s.bridge != nil || c.hasNative {
+		raw, err = io.ReadAll(r.Body)
+		if err == nil {
+			top, err = decodeTop(raw)
+		}
+		if err != nil {
+			sendJSON(w, 400, failure(400, "invalid request"))
+			return
+		}
+		_ = json.Unmarshal(top["model"], &model)
+	} else {
+		body, err = decode(r.Body)
+		if err != nil {
+			sendJSON(w, 400, failure(400, "invalid request"))
+			return
+		}
+		model = str(body["model"])
 	}
-	model := str(body["model"])
 	route, ok := c.routes[model]
 	if s.bridge != nil && model != "" {
 		route, ok = s.bridge.route(r.Context(), c, model), true
@@ -224,22 +246,37 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	native := route.Dialect == "anthropic"
 	var cd codec
 	var target string
+	var payload []byte
 	if native {
 		target = ctxwindow.APIURL(c.Upstream, "/v1/messages")
+		if top != nil && nativePassthroughUnchanged(route, top) {
+			payload = raw
+		}
 	} else {
 		cd = dialectCodec(route.Dialect)
 		if cd == nil {
 			sendJSON(w, 400, failure(400, "unsupported dialect"))
 			return
 		}
-		target = cd.endpoint(c, route, body["stream"] == true)
 	}
-	translated, err := translateRequestErr(cd, c.cache, route, body)
-	if err != nil {
-		sendJSON(w, 400, failure(400, err.Error()))
-		return
+	if payload == nil {
+		if body == nil {
+			body, err = decode(bytes.NewReader(raw))
+			if err != nil {
+				sendJSON(w, 400, failure(400, "invalid request"))
+				return
+			}
+		}
+		if !native {
+			target = cd.endpoint(c, route, body["stream"] == true)
+		}
+		translated, err := translateRequestErr(cd, c.cache, route, body)
+		if err != nil {
+			sendJSON(w, 400, failure(400, err.Error()))
+			return
+		}
+		payload, _ = json.Marshal(translated)
 	}
-	payload, _ := json.Marshal(translated)
 	resp, err := c.forward(r, target, route.Dialect, payload)
 	if err != nil {
 		sendJSON(w, 502, failure(502, "gateway request failed"))
