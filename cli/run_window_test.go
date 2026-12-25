@@ -4,7 +4,11 @@ package cli
 // context-window unit must live in run_window.go, while the pre-existing cli
 // tests keep exercising its behavior untouched.
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 // windowMovedDecls are the declarations the GH-1696 extraction moved from
 // run.go to run_window.go. Methods carry their receiver type as a prefix
@@ -49,5 +53,30 @@ func TestRunWindowFileDeclaresNoExportedSymbols(t *testing.T) {
 	}
 	for _, name := range exported {
 		t.Errorf("run_window.go declares exported symbol %s", name)
+	}
+}
+
+// TestModelWindowFieldsResolvesInProcessWithoutCoreBinary proves modelWindowFields
+// resolves model context windows in-process without spawning ccmorph-core and
+// drops any ambient CLAUDE_CODE_MAX_CONTEXT_TOKENS pin.
+func TestModelWindowFieldsResolvesInProcessWithoutCoreBinary(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "50000")
+	t.Setenv("MODEL_WINDOW_PROFILE_CONF", "")
+	dir := t.TempDir()
+	conf := "type=apikey\nbase_url=https://gw.example\nmodel=claude-sonnet-5-5\ncontext_window.claude-sonnet-5-5=1000000\n"
+	if err := os.WriteFile(filepath.Join(dir, "gw.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l := &launcher{
+		dir:         dir,
+		libexec:     t.TempDir(), // no ccmorph-core binary present
+		profileDirs: t.TempDir(),
+	}
+	got := l.modelWindowFields("gw", "claude-sonnet-5-5")
+	if w := field(got, 1); w != "1000000" {
+		t.Fatalf("window field = %q (fields=%q), want 1000000", w, got)
+	}
+	if send := field(got, 4); send != "claude-sonnet-5-5[1m]" {
+		t.Fatalf("send_id field = %q (fields=%q), want claude-sonnet-5-5[1m]", send, got)
 	}
 }

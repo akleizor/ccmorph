@@ -1,8 +1,8 @@
 package cli
 
-// Context-state migration and model context-window helpers: moving legacy
-// context state forward once, and computing the window a model gets at
-// launch. Moved verbatim from run.go (GH-1696); behavior unchanged.
+// Context-state migration and in-process model context-window helpers: moving
+// legacy context state forward once, and computing the window a model gets at
+// launch without spawning ccmorph-core.
 
 import (
 	"fmt"
@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -119,23 +120,37 @@ func (l *launcher) coreNoCeiling(env []string, args ...string) string {
 	return strings.TrimRight(string(out), "\n")
 }
 
-func (l *launcher) modelWindowFields(name, model string) string {
+// windowCall runs an in-process context-window lookup under the profile's
+// windowEnv with any ambient CLAUDE_CODE_MAX_CONTEXT_TOKENS ceiling dropped.
+func windowCall[T any](l *launcher, what, name string, fn func() T) (T, bool) {
+	return try(l, what, func() T {
+		var out T
+		withEnv(l.windowEnv(name), []string{"CLAUDE_CODE_MAX_CONTEXT_TOKENS"}, func() {
+			out = fn()
+		})
+		return out
+	})
+}
+
+func (l *launcher) modelWindowFields(name, model string) []string {
 	if !l.migrateState() {
-		return ""
+		return nil
 	}
-	return l.coreNoCeiling(l.windowEnv(name), "model-window", "--fields", name, model)
+	fields, ok := windowCall(l, "model-window", name, func() []string {
+		return ctxwindow.Resolve(name, model).Fields()
+	})
+	if !ok {
+		return nil
+	}
+	return fields
 }
 
 func (l *launcher) launchWindow(name, model string) []string {
 	if model != "" && !l.migrateState() {
 		model = ""
 	}
-	fields, ok := try(l, "launch-window", func() []string {
-		var f []string
-		withEnv(l.windowEnv(name), []string{"CLAUDE_CODE_MAX_CONTEXT_TOKENS"}, func() {
-			f = util.LaunchWindow(name, model, l.settingsSources(name))
-		})
-		return f
+	fields, ok := windowCall(l, "launch-window", name, func() []string {
+		return util.LaunchWindow(name, model, l.settingsSources(name))
 	})
 	if !ok {
 		return []string{""}
@@ -147,12 +162,8 @@ func (l *launcher) launchModelWindows(name, model string) map[string]int64 {
 	if model != "" && !l.migrateState() {
 		model = ""
 	}
-	var out map[string]int64
-	try(l, "launch-model-windows", func() int {
-		withEnv(l.windowEnv(name), []string{"CLAUDE_CODE_MAX_CONTEXT_TOKENS"}, func() {
-			out = util.LaunchModelWindows(name, model, l.settingsSources(name))
-		})
-		return 0
+	out, _ := windowCall(l, "launch-model-windows", name, func() map[string]int64 {
+		return util.LaunchModelWindows(name, model, l.settingsSources(name))
 	})
 	return out
 }
