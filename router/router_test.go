@@ -13,6 +13,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/quota"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func runCLI(t *testing.T, want int, args ...string) string {
@@ -433,5 +436,82 @@ func TestResolveSkipsDeciderForIneligibleAndBelowFloorModels(t *testing.T) {
 	}
 	if len(seen) != 1 || seen[0] != "eligible-model" {
 		t.Fatalf("decider must only classify eligible above-floor models, got %v", seen)
+	}
+}
+
+func TestInventoryFallbackMonthSpendSinglePass(t *testing.T) {
+	cfg := Config{Enabled: true}
+	hookSetup(t, cfg, map[string]string{
+		"a": "type=proxy\nbase_url=https://a.test\nmodel=claude-sonnet-5-5\nmonthly_budget_usd=100\n",
+		"b": "type=proxy\nbase_url=https://b.test\nmodel=claude-sonnet-5-5\nmonthly_budget_usd=50\n",
+		"c": "type=proxy\nbase_url=https://c.test\nmodel=claude-sonnet-5-5\nmonthly_budget_usd=20\n",
+	})
+	now := time.Now()
+	usageDir := filepath.Join(paths.StateDir(), "usage")
+	if err := os.MkdirAll(usageDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	day := now.UTC().Format("2006-01-02")
+	for _, rec := range []struct {
+		name string
+		cost float64
+	}{{"a", 25}, {"b", 10}, {"c", 15}} {
+		line := fmt.Sprintf(`{"schema":1,"response_id":"r-%s","timestamp":"%s","profile":%q,"complete":true,"usage":{"input_tokens":5,"cost":%.2f}}`,
+			rec.name, now.UTC().Format(time.RFC3339), rec.name, rec.cost)
+		if err := os.WriteFile(filepath.Join(usageDir, day+"-"+rec.name+".json"), []byte(line), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := 0
+	orig := readMonthSpends
+	readMonthSpends = func() (map[string]float64, error) {
+		calls++
+		return orig()
+	}
+	t.Cleanup(func() { readMonthSpends = orig })
+
+	// Profile "c" already has cached Spend in quota.json; "a" and "b" fall back to local receipts in one pass.
+	bud := 20.0
+	if err := save(data("quota.json"), map[string]any{
+		"read_at": float64(now.Unix()),
+		"entries": []quota.Entry{{Profile: "c", Spend: &quota.Spend{MonthUSD: 4, BudgetUSD: &bud}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := inventory(cfg, Request{preview: true}, now)
+	if err != nil {
+		t.Fatalf("inventory failed: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 MonthSpends pass for 2 fallback profiles, got %d", calls)
+	}
+	for name, want := range map[string]float64{"a": 25, "b": 10, "c": 4} {
+		sp := s.entries[name].Spend
+		if sp == nil || sp.MonthUSD != want {
+			t.Fatalf("profile %s spend = %+v, want MonthUSD=%.2f", name, sp, want)
+		}
+	}
+	// When every budget profile already has Spend or Error in quota.json,
+	// inventory must not touch the usage store at all.
+	calls = 0
+	if err := save(data("quota.json"), map[string]any{
+		"read_at": float64(now.Unix()),
+		"entries": []quota.Entry{
+			{Profile: "a", Error: "unavailable"},
+			{Profile: "b", Spend: &quota.Spend{MonthUSD: 7, BudgetUSD: &bud}},
+			{Profile: "c", Spend: &quota.Spend{MonthUSD: 4, BudgetUSD: &bud}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := inventory(cfg, Request{preview: true}, now)
+	if err != nil {
+		t.Fatalf("inventory with cached spend/error failed: %v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("expected 0 MonthSpends calls when Spend/Error already cached, got %d", calls)
+	}
+	if s2.entries["a"].Spend != nil || s2.entries["b"].Spend.MonthUSD != 7 || s2.entries["c"].Spend.MonthUSD != 4 {
+		t.Fatalf("unexpected cached spend entries: a=%+v b=%+v c=%+v", s2.entries["a"].Spend, s2.entries["b"].Spend, s2.entries["c"].Spend)
 	}
 }
