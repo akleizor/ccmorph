@@ -2,6 +2,7 @@ package router
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,14 +10,19 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // agentPin is a leading `@ccmorph` directive line in an Agent/Task tool prompt:
@@ -28,13 +34,8 @@ import (
 // `effort=...`) are also accepted. Explicit pins and domain/tier hints cannot
 // be combined in one directive.
 type agentPin struct {
-	Profile          string
-	Model            string
-	Domain           string
-	Tier             string
-	Effort           string
-	Prompt           string // prompt with the directive line and leading blank lines stripped
-	positionalDomain bool
+	Profile, Model, Domain, Tier, Effort, Prompt string
+	positionalDomain                             bool
 }
 
 func (p agentPin) isHint() bool { return p.Domain != "" || p.Tier != "" }
@@ -57,20 +58,26 @@ func inputString(m map[string]any, k string) string {
 	return s
 }
 
-func cloneToolInput(toolInput map[string]any, prompt, effort string) map[string]any {
-	input := maps.Clone(toolInput)
+// Preserve every host field not controlled by the router. Proxy picks remove
+// conflicting aliases, while non-routing hints only strip their directive.
+func updateAgent(w io.Writer, input map[string]any, prompt, effort, alias, note string) {
+	input = maps.Clone(input)
 	input["prompt"] = prompt
 	if effort != "" {
 		input["effort"] = effort
 	}
-	return input
+	output := Row{"hookEventName": "PreToolUse", "updatedInput": input}
+	if note != "" {
+		output["additionalContext"] = note
+		if alias != "" {
+			input["model"] = alias
+		} else {
+			delete(input, "model")
+		}
+	}
+	hookOut(w, Row{"hookSpecificOutput": output})
 }
 
-// parseAgentPin parses a leading `@ccmorph` directive on the first line of
-// prompt. found is false when the prompt does not begin with `@ccmorph`.
-// When found is true and err != nil, the caller wrote an invalid directive and
-// PreToolUse denies the call rather than leaking the raw directive or silently
-// falling back to another model.
 func parseAgentPin(prompt string) (pin agentPin, found bool, err error) {
 	prompt = strings.TrimLeftFunc(prompt, unicode.IsSpace)
 	line, rest, hasNL := strings.Cut(prompt, "\n")
@@ -101,27 +108,23 @@ func parseAgentPin(prompt string) (pin agentPin, found bool, err error) {
 			return agentPin{}, true, fmt.Errorf("ccmorph: @ccmorph directive has unexpected argument %q", tok)
 		}
 		left, right, hasSlash := strings.Cut(tok, "/")
-		if !hasSlash && slices.Contains(Domains, left) {
-			pin.Domain, pin.positionalDomain = left, true
+		hint := slices.Contains(Domains, left) && (!hasSlash || slices.Contains(Tiers, right))
+		key := "model"
+		if hint {
+			pin.Domain, pin.positionalDomain, key = left, true, "tier"
+		} else {
+			pin.Profile = left
+		}
+		if !hasSlash {
 			continue
 		}
-		if hasSlash && slices.Contains(Domains, left) && slices.Contains(Tiers, right) {
-			if pin.Tier != "" {
-				return agentPin{}, true, errors.New("ccmorph: @ccmorph directive names tier more than once")
-			}
-			pin.Domain, pin.Tier, pin.positionalDomain = left, right, true
-			continue
+		if right == "" {
+			return agentPin{}, true, errors.New("ccmorph: @ccmorph directive has empty model after '/'")
 		}
-		pin.Profile = left
-		if hasSlash {
-			if right == "" {
-				return agentPin{}, true, errors.New("ccmorph: @ccmorph directive has empty model after '/'")
-			}
-			if pin.Model != "" {
-				return agentPin{}, true, errors.New("ccmorph: @ccmorph directive names model more than once")
-			}
-			pin.Model = right
+		if *options[key] != "" {
+			return agentPin{}, true, fmt.Errorf("ccmorph: @ccmorph directive names %s more than once", key)
 		}
+		*options[key] = right
 	}
 	if pin.Profile == "" && !pin.isHint() {
 		return agentPin{}, true, errPinNoProfile
@@ -144,13 +147,7 @@ func parseAgentPin(prompt string) (pin agentPin, found bool, err error) {
 }
 
 func denyPreToolUse(w io.Writer, reason string) {
-	hookOut(w, map[string]any{
-		"hookSpecificOutput": map[string]any{
-			"hookEventName":            "PreToolUse",
-			"permissionDecision":       "deny",
-			"permissionDecisionReason": reason,
-		},
-	})
+	hookOut(w, Row{"hookSpecificOutput": Row{"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}})
 }
 
 func denyPin(w io.Writer, pin agentPin, format string, args ...any) {
@@ -170,10 +167,7 @@ func isFirstPartyConf(conf map[string]string) bool {
 	case "provider":
 		return false
 	}
-	base := strings.TrimSpace(conf["base_url"])
-	if base == "" {
-		base = strings.TrimSpace(conf["env.ANTHROPIC_BASE_URL"])
-	}
+	base := cmp.Or(strings.TrimSpace(conf["base_url"]), strings.TrimSpace(conf["env.ANTHROPIC_BASE_URL"]))
 	if base == "" {
 		return true
 	}
@@ -219,45 +213,28 @@ func edgeTargetSpec(word string, port int, conf map[string]string, spec agentpro
 	return spec
 }
 
-func denyBareTierGap(w io.Writer, pin agentPin, firstParty bool) {
-	if !firstParty {
-		denyPin(w, pin, "profile %q has no model configured for tier %q; pass a full model ID", pin.Profile, pin.Model)
-		return
-	}
-	denyPin(w, pin, "pass a full model ID when pinning tier %q on a fork or remapped session", pin.Model)
-}
-
-func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin agentPin) {
-	if inputString(toolInput, "resume") != "" {
+func routeAgentPin(w io.Writer, sessionID string, input map[string]any, pin agentPin) {
+	if inputString(input, "resume") != "" {
 		denyPin(w, pin, "cannot re-pin a resumed agent; start a new Agent call instead")
 		return
 	}
-	explicitModel := pin.Model != ""
-	pin.Model = cmp.Or(pin.Model, inputString(toolInput, "model"))
-	pin.Effort = cmp.Or(pin.Effort, inputString(toolInput, "effort"))
+	explicit := pin.Model != ""
+	pin.Model = cmp.Or(pin.Model, inputString(input, "model"))
+	pin.Effort = cmp.Or(pin.Effort, inputString(input, "effort"))
 	conf, err := readProfileConf(pin.Profile)
 	if err != nil {
 		denyPin(w, pin, "profile %q is not configured (%v)", pin.Profile, err)
 		return
 	}
-
-	if !explicitModel {
+	local := pin.Profile == sessionProfile(sessionID)
+	if !explicit {
 		cfg, err := LoadConfig()
-		if err != nil || !permittedTarget(cfg, pin.Profile, pin.Model, sessionProfile(sessionID) == pin.Profile, Task{}) {
+		if err != nil || !permittedTarget(cfg, pin.Profile, pin.Model, local, Task{}) {
 			denyPin(w, pin, "the profile or inherited model is disabled, advisor-only or unresolved; name a permitted model")
 			return
 		}
 	}
-	input := cloneToolInput(toolInput, pin.Prompt, pin.Effort)
-
 	allow := func(alias, via string) {
-		if alias != "" {
-			input["model"] = alias
-		} else if pin.Model != "" {
-			// When routed through edge/agentproxy with an explicit model, the
-			// proxy rewrites the wire model; drop any conflicting tier alias.
-			delete(input, "model")
-		}
 		parts := []string{pin.Profile}
 		if pin.Model != "" {
 			parts = append(parts, pin.Model)
@@ -265,102 +242,137 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 		if pin.Effort != "" {
 			parts = append(parts, "effort "+pin.Effort)
 		}
-		hookOut(w, map[string]any{
-			"hookSpecificOutput": map[string]any{
-				"hookEventName":     "PreToolUse",
-				"updatedInput":      input,
-				"additionalContext": fmt.Sprintf("ccmorph pin: %s%s.", strings.Join(parts, " · "), via),
-			},
-		})
+		updateAgent(w, input, pin.Prompt, pin.Effort, alias, "ccmorph pin: "+strings.Join(parts, " · ")+via+".")
 	}
-
-	def := strings.TrimSpace(conf["env.ANTHROPIC_MODEL"])
-	if def == "" {
-		def = strings.TrimSpace(conf["model"])
-	}
-	spec := agentproxy.TargetSpec{FirstParty: isFirstPartyConf(conf), Tiers: confEnvTiers(conf), DefaultModel: def}
-	session := sessionProfile(sessionID)
-	isFork := inputString(toolInput, "subagent_type") == "fork"
-	ePort, hasEdge := edgePort()
-
-	// Same-profile native path: only valid outside RC edge (on an edge session,
-	// every explicit pin must stage Strict: true so 429/backoff/switch never
-	// silently falls back and stale startup tier env never misroutes). A
-	// profile-only pin (pin.Model == "") keeps the session's own model and runs
-	// natively even on `fork`; explicit model pins on `fork` must go through a
-	// proxy because Claude Code ignores `model` overrides on `fork`.
-	if !hasEdge && pin.Profile == session {
-		if pin.Model == "" {
-			allow("", "")
-			return
-		}
-		if !isFork {
-			// The pin carries its model as the caller wrote it (opus[1m], OPUS):
-			// the tier question is asked of the normalized word, and a kept
-			// alias is that word — what Claude Code resolves.
-			if tier := modelid.TierWord(pin.Model); modelid.IsTier(tier) {
-				if spec.FirstParty || spec.HasTier(tier) {
-					allow(tier, "")
-					return
-				}
-				denyBareTierGap(w, pin, false)
+	spec := agentproxy.TargetSpec{FirstParty: isFirstPartyConf(conf), Tiers: confEnvTiers(conf),
+		DefaultModel: cmp.Or(strings.TrimSpace(conf["env.ANTHROPIC_MODEL"]), strings.TrimSpace(conf["model"]))}
+	fork := inputString(input, "subagent_type") == "fork"
+	tier := modelid.TierWord(pin.Model)
+	bare := modelid.IsTier(tier)
+	port, edge := edgePort()
+	if local && !edge && (!fork || pin.Model == "") {
+		alias := aliasFor(pin.Profile, pin.Model)
+		if bare {
+			if !spec.FirstParty && !spec.HasTier(tier) {
+				denyPin(w, pin, "profile %q has no model configured for tier %q; pass a full model ID", pin.Profile, pin.Model)
 				return
 			}
-			if alias := aliasFor(session, pin.Model); alias != "" {
-				allow(alias, "")
-				return
-			}
+			alias = tier
 		}
-	}
-
-	// For a non-fork bare tier pin (e.g. `@ccmorph kathy/sonnet`) on a
-	// first-party profile without a target-configured tier override, keep
-	// `model: <tier>` when the parent session has not remapped that tier env so
-	// Claude Code resolves it to the real first-party Claude model ID before
-	// hitting the proxy. Never do this for non-first-party profiles (which would
-	// leak a Claude ID to a non-Claude gateway/provider).
-	word, dir, kind := pin.Profile, os.Getenv(agentproxy.DirEnv), "agent proxy"
-	if hasEdge {
-		var ok bool
-		word, ok = edgeWord(pin.Profile, time.Now().Add(hookBudget))
-		if !ok {
-			denyPin(w, pin, "edge proxy cannot serve profile %q", pin.Profile)
+		if pin.Model == "" || alias != "" {
+			allow(alias, "")
 			return
 		}
-		dir, kind = edgeAgents(), "edge"
-		spec = edgeTargetSpec(word, ePort, conf, spec)
-	} else if dir == "" {
-		denyPin(w, pin, "no edge or agent proxy is active in this session (enable router or run in an edge session)")
-		return
-	} else if !proxyServes(pin.Profile) {
-		denyPin(w, pin, "agent proxy cannot serve profile %q", pin.Profile)
+	}
+	binding, err := bindAgent(pin.Profile, time.Now().Add(hookBudget), true)
+	if err != nil {
+		denyPin(w, pin, "%v", err)
 		return
 	}
-	alias := ""
-	if tier := modelid.TierWord(pin.Model); modelid.IsTier(tier) && !spec.HasTier(pin.Model) {
-		if isFork || !spec.FirstParty || os.Getenv(modelid.TierEnvKey(tier)) != "" {
-			denyBareTierGap(w, pin, spec.FirstParty)
+	model, alias := pin.Model, ""
+	if edge {
+		spec = edgeTargetSpec(binding.word, port, conf, spec)
+		model = spec.StagedModel(model, local)
+	}
+	if bare && !spec.HasTier(pin.Model) {
+		if !spec.FirstParty {
+			denyPin(w, pin, "profile %q has no model configured for tier %q; pass a full model ID", pin.Profile, pin.Model)
+			return
+		}
+		if fork || os.Getenv(modelid.TierEnvKey(tier)) != "" {
+			denyPin(w, pin, "pass a full model ID when pinning tier %q on a fork or remapped session", pin.Model)
 			return
 		}
 		alias = tier
 	}
-	model := pin.Model
-	if hasEdge {
-		model = spec.StagedModel(model, pin.Profile == session)
-	}
-	marked, err := stagePick(dir, sessionID, pin.Prompt, word, model)
+	pin.Prompt, err = stagePick(binding.dir, sessionID, pin.Prompt, binding.word, model)
 	if err != nil {
-		denyPin(w, pin, "failed to stage %s pick (%v)", kind, err)
+		denyPin(w, pin, "failed to stage %s pick (%v)", binding.kind, err)
 		return
 	}
-	input["prompt"] = marked
-	allow(alias, " (through the "+kind+")")
+	allow(alias, binding.via())
 }
 
-// A marker makes identical parallel prompts independent. A missing binding
-// or an unavailable target then fails at the proxy instead of using its default.
+// Explicit pins stop on a failed edge handoff. Automatic routing may still
+// try the agent proxy for the same target before a ranked native fallback.
+type agentBinding struct{ word, dir, key, kind string }
+
+func (b agentBinding) via() string { return " (through the " + b.kind + ")" }
+func bindAgent(name string, deadline time.Time, strict bool) (agentBinding, error) {
+	if word, ok := edgeWord(name, deadline); ok {
+		return agentBinding{word, edgeAgents(), "edge", "edge"}, nil
+	}
+	if _, edge := edgePort(); edge && strict {
+		return agentBinding{}, fmt.Errorf("edge proxy cannot serve profile %q", name)
+	}
+	dir := os.Getenv(agentproxy.DirEnv)
+	if dir == "" {
+		return agentBinding{}, errors.New("no edge or agent proxy is active in this session (enable router or run in an edge session)")
+	}
+	f, err := readProfileConf(name)
+	if err != nil || !slices.Contains([]string{"token", "apikey", "proxy", "provider", "sub"}, f["type"]) {
+		return agentBinding{}, fmt.Errorf("agent proxy cannot serve profile %q", name)
+	}
+	return agentBinding{name, dir, "proxy", "agent proxy"}, nil
+}
+
 func stagePick(dir, session, prompt, word, model string) (string, error) {
 	id := agentproxy.NewPinMarker()
 	err := agentproxy.LeaveMarkedPick(dir, session, id, agentproxy.Pick{Word: word, Model: model, Strict: true})
 	return agentproxy.AppendPinMarker(prompt, id), err
 }
+
+func rcBridge() string { return filepath.Join(paths.ProfileRoot(), "profiles", ".rc-bridge") }
+
+// edgePort is this session's edge proxy port, when it is an edge session.
+func edgePort() (int, bool) {
+	if os.Getenv("CCMORPH_EDGE_ROUTE_ENV") == "" {
+		return 0, false
+	}
+	return util.LoopbackProxyPort()
+}
+
+// rcHold makes the edge's proxy hold profile without changing any switch word
+// (`ccmorph-rc <profile> --switch --rehand`): a no-op when it already holds it.
+// A var so a test can stand in for the launcher.
+var rcHold = func(ctx context.Context, profile, account string) error {
+	rc, err := exec.LookPath("ccmorph-rc")
+	if err != nil {
+		rc = filepath.Join(paths.Home(), ".local", "bin", "ccmorph-rc") // where the add-on's install.sh links it
+	}
+	cmd := exec.CommandContext(ctx, rc, profile, "--as", account, "--switch", "--rehand")
+	// The deadline asks ccmorph-rc to stop (it finishes a handoff it is publishing
+	// on TERM) and kills it only after rcWaitDelay, inside the hook's headroom.
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = rcWaitDelay
+	return cmd.Run()
+}
+
+// rcWaitDelay is how long ccmorph-rc may finish after TERM. edgeWord sends TERM
+// this long before the hook's deadline, so the wait fits inside hookBudget.
+const rcWaitDelay = 3 * time.Second
+
+// edgeWord is the switch word under which this edge session's proxy serves
+// profile ("account", "route" or the profile's name), once the proxy holds it;
+// ok is false outside an edge session or when the proxy cannot serve it.
+func edgeWord(profile string, deadline time.Time) (string, bool) {
+	port, ok := edgePort()
+	if !ok {
+		return "", false
+	}
+	account := filepath.Base(os.Getenv("CLAUDE_CONFIG_DIR"))
+	switch profile {
+	case account:
+		return "account", true
+	case agentproxy.EdgeRoute(rcBridge(), port):
+		return "route", true
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline.Add(-rcWaitDelay))
+	defer cancel()
+	if rcHold(ctx, profile, account) != nil {
+		return "", false
+	}
+	return profile, true
+}
+
+func edgeAgents() string { return filepath.Join(rcBridge(), "agents") }

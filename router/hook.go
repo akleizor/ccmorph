@@ -28,103 +28,72 @@ import (
 
 func hookOut(w io.Writer, v any) { _ = json.NewEncoder(w).Encode(v) }
 
-// portableAgent reports whether agent can run on any profile. Built-in Claude
-// Code agents (no definition file), plugin agents (plugin:name), project agents
-// (<cwd>/.claude/agents/) and shared harness agents (~/.claude/agents/, whose
-// store util.SetupProfile symlinks into every provisioned profile) are all
-// visible outside this session's home, so every profile runs them. Only a
-// definition held solely inside this session's profile home is profile-local.
-// The two stores are compared as files, never as path strings: the profile's
-// agents dir is a symlink, and a home can be spelled with a trailing slash or
-// through a link.
-func validAgentName(agent string) bool {
-	return agent != "" && !strings.Contains(agent, ":") && !strings.ContainsAny(agent, "/\\") && agent != "." && agent != ".."
+// Project and shared definitions are portable. A definition private to the
+// active profile must run there; profile symlinks to the shared store are OK.
+func validAgentName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `:/\`)
 }
 
 func portableAgent(agent string) bool {
-	if !validAgentName(agent) {
-		return true // no name, a plugin namespace, or not a name a definition file could answer
-	}
 	home := os.Getenv("CLAUDE_CONFIG_DIR")
-	if home == "" {
-		return true // no separate profile home: ~/.claude/agents is the shared store itself
+	if home == "" || !validAgentName(agent) {
+		return true
 	}
-	localInfo, err := os.Stat(filepath.Join(home, "agents", agent+".md"))
-	if err != nil || localInfo.IsDir() {
-		return true // no profile-local definition: a built-in, or a project agent
+	path := filepath.Join("agents", agent+".md")
+	local, err := os.Stat(filepath.Join(home, path))
+	if err != nil || local.IsDir() {
+		return true
 	}
-	sharedInfo, err := os.Stat(filepath.Join(paths.ClaudeHome(), "agents", agent+".md"))
-	if err == nil && os.SameFile(localInfo, sharedInfo) {
-		return true // the shared store's own file: every profile's link reaches it
-	}
-	return false // defined only inside this session's profile home
+	shared, err := os.Stat(filepath.Join(paths.ClaudeHome(), path))
+	return err == nil && os.SameFile(local, shared)
 }
 
-// agentPinnedModel returns the explicit model pinned in agent's Markdown
-// frontmatter, following Claude Code's override order (project .claude/agents,
-// session CLAUDE_CONFIG_DIR/agents, shared ~/.claude/agents). The first
-// existing definition file wins; an absent model or "inherit" is not pinned.
 func agentPinnedModel(agent string) string {
 	if !validAgentName(agent) {
 		return ""
 	}
-	var dirs []string
-	if cwd, err := os.Getwd(); err == nil && cwd != "" {
-		dirs = append(dirs, filepath.Join(cwd, ".claude", "agents"))
-	}
-	if home := os.Getenv("CLAUDE_CONFIG_DIR"); home != "" {
-		dirs = append(dirs, filepath.Join(home, "agents"))
-	}
-	dirs = append(dirs, filepath.Join(paths.ClaudeHome(), "agents"))
-	for _, dir := range dirs {
-		p := filepath.Join(dir, agent+".md")
-		info, err := os.Stat(p)
-		if err != nil || info.IsDir() {
+	for _, home := range []string{".claude", os.Getenv("CLAUDE_CONFIG_DIR"), paths.ClaudeHome()} {
+		if home == "" {
 			continue
 		}
-		b, err := os.ReadFile(p)
-		if err != nil {
-			return ""
+		p := filepath.Join(home, "agents", agent+".md")
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			doc, _ := os.ReadFile(p)
+			return frontmatterModel(string(doc))
 		}
-		return frontmatterModel(string(b))
 	}
 	return ""
 }
 
 func frontmatterModel(doc string) string {
-	lines := strings.Split(doc, "\n")
-	if len(lines) < 2 || strings.TrimRight(lines[0], "\r") != "---" {
+	start, body, ok := strings.Cut(doc, "\n")
+	if !ok || strings.TrimRight(start, "\r") != "---" {
 		return ""
 	}
-	for _, raw := range lines[1:] {
-		line := strings.TrimRight(raw, "\r")
-		if line == "---" {
-			return ""
+	for line := range strings.SplitSeq(body, "\n") {
+		if strings.TrimRight(line, "\r") == "---" {
+			break
 		}
-		val, ok := strings.CutPrefix(line, "model:")
+		v, ok := strings.CutPrefix(line, "model:")
 		if !ok {
 			continue
 		}
-		val = strings.TrimSpace(val)
-		if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') {
-			if end := strings.IndexByte(val[1:], val[0]); end >= 0 {
-				val = strings.TrimSpace(val[1 : 1+end])
+		v = strings.TrimSpace(v)
+		if len(v) > 1 && (v[0] == '"' || v[0] == '\'') {
+			if quoted, _, ok := strings.Cut(v[1:], v[:1]); ok {
+				v = quoted
 			}
-		} else if i := strings.IndexByte(val, '#'); i >= 0 {
-			val = strings.TrimSpace(val[:i])
+		} else {
+			v, _, _ = strings.Cut(v, "#")
 		}
-		if val == "" || strings.EqualFold(val, "inherit") {
-			return ""
+		if v = strings.TrimSpace(v); !strings.EqualFold(v, "inherit") {
+			return v
 		}
-		return val
+		break
 	}
 	return ""
 }
 
-// aliasFor is the Agent tool's model alias that runs model natively in this
-// session. A tier the session's env does not pin runs as the profile's own tier
-// default, which is what a Remote Control edge serves when it passes the
-// aliases through as real Claude ids.
 func aliasFor(profile, model string) string {
 	want := modelid.TrimWindowMarker(model)
 	for _, a := range modelid.TierWords {
@@ -148,27 +117,21 @@ var (
 )
 
 // Report unreadable profiles once, not once per alias.
-func noteTierRefusal(name string, err error) {
-	tierRefusalMu.Lock()
-	defer tierRefusalMu.Unlock()
-	if tierRefusalSeen[name] {
-		return
-	}
-	tierRefusalSeen[name] = true
-	fmt.Fprintln(hookStderr, profileRefusalNotice(name, err))
-}
-
 func profileTier(name, tier string) string {
 	f, err := readProfileConf(name)
 	if err != nil {
-		noteTierRefusal(name, err)
+		tierRefusalMu.Lock()
+		defer tierRefusalMu.Unlock()
+		if !tierRefusalSeen[name] {
+			tierRefusalSeen[name] = true
+			fmt.Fprintln(hookStderr, profileRefusalNotice(name, err))
+		}
 		return ""
 	}
 	return f["env."+modelid.TierEnvKey(tier)]
 }
 
-// hookBudget is PreToolUse's deadline for the route and its ledger write, under
-// the 20 s hooks.json timeout. A variable so a test can shorten it.
+// One deadline covers classification, edge handoff and the ledger write.
 var hookBudget = 16 * time.Second
 
 // PreToolUse routes an Agent call: an explicit `@ccmorph` directive on the
@@ -183,7 +146,7 @@ func PreToolUse(in io.Reader, w io.Writer) {
 		ToolUseID      string         `json:"tool_use_id"`
 		TranscriptPath string         `json:"transcript_path"`
 	}
-	if err := json.NewDecoder(in).Decode(&ev); err != nil {
+	if json.NewDecoder(in).Decode(&ev) != nil {
 		if Enabled() {
 			denyPreToolUse(w, "ccmorph: invalid Agent hook input")
 		}
@@ -193,40 +156,29 @@ func PreToolUse(in io.Reader, w io.Writer) {
 		return
 	}
 	str := func(k string) string { return inputString(ev.ToolInput, k) }
-	prompt := str("prompt")
-	effort := str("effort")
-	var hint agentPin
-	if pin, found, err := parseAgentPin(prompt); found {
-		if err != nil {
-			denyPreToolUse(w, err.Error())
-			return
+	hint, found, err := parseAgentPin(str("prompt"))
+	switch {
+	case err != nil:
+		denyPreToolUse(w, err.Error())
+		return
+	case found && !hint.isHint():
+		routeAgentPin(w, ev.SessionID, ev.ToolInput, hint)
+		return
+	case hint.positionalDomain && knownRouterProfile(hint.Domain):
+		name := hint.Domain
+		if hint.Tier == "" {
+			denyPreToolUse(w, fmt.Sprintf("ccmorph: @ccmorph %q matches both a profile and a router domain; write profile=%s or domain=%s", name, name, name))
+		} else {
+			denyPreToolUse(w, fmt.Sprintf("ccmorph: @ccmorph %[1]s/%[2]s matches both profile %[1]q and router domain %[1]q; write profile=%[1]s model=%[2]s or domain=%[1]s tier=%[2]s", name, hint.Tier))
 		}
-		if !pin.isHint() {
-			routeAgentPin(w, ev.SessionID, ev.ToolInput, pin)
-			return
-		}
-		if pin.positionalDomain && knownRouterProfile(pin.Domain) {
-			if pin.Tier != "" {
-				denyPreToolUse(w, fmt.Sprintf("ccmorph: @ccmorph %s/%s matches both profile %q and router domain %q; write profile=%s model=%s or domain=%s tier=%s",
-					pin.Domain, pin.Tier, pin.Domain, pin.Domain, pin.Domain, pin.Tier, pin.Domain, pin.Tier))
-			} else {
-				denyPreToolUse(w, fmt.Sprintf("ccmorph: @ccmorph %q matches both a profile and a router domain; write profile=%s or domain=%s",
-					pin.Domain, pin.Domain, pin.Domain))
-			}
-			return
-		}
-		hint = pin
-		prompt = pin.Prompt
-		if pin.Effort != "" {
-			effort = pin.Effort
-		}
+		return
 	}
+	prompt, effort := cmp.Or(hint.Prompt, str("prompt")), cmp.Or(hint.Effort, str("effort"))
 	pass := func() {
-		if hint.isHint() {
-			hookOut(w, Row{"hookSpecificOutput": Row{"hookEventName": "PreToolUse", "updatedInput": cloneToolInput(ev.ToolInput, prompt, effort)}})
+		if found {
+			updateAgent(w, ev.ToolInput, prompt, effort, str("model"), "")
 		}
 	}
-
 	c, err := LoadConfig()
 	if err != nil {
 		denyPreToolUse(w, "ccmorph: cannot read router.json: "+err.Error())
@@ -314,42 +266,27 @@ func PreToolUse(in io.Reader, w io.Writer) {
 			continue
 		}
 		extra := Row{"ts": at, "tool_use_id": ev.ToolUseID, "native": true}
-		input := cloneToolInput(ev.ToolInput, prompt, o.Effort)
-		via := ""
+		text, via := prompt, ""
 		if alias == "" {
-			word, dir, kind := o.Profile, os.Getenv(agentproxy.DirEnv), "agent proxy"
-			if edge, ok := edgeWord(o.Profile, req.Deadline); ok {
-				dir, word, kind = edgeAgents(), edge, "edge"
-				extra["edge"] = edge
-			} else if dir != "" && proxyServes(o.Profile) {
-				extra["proxy"] = word
-			} else {
-				dir = ""
+			binding, err := bindAgent(o.Profile, req.Deadline, false)
+			if err == nil {
+				text, err = stagePick(binding.dir, ev.SessionID, prompt, binding.word, o.Model)
 			}
-			if dir == "" {
+			if err != nil {
 				releaseProbeLeases(o.Profile, o.RouterProfile(), o.Model, at)
 				continue
 			}
-			marked, e := stagePick(dir, ev.SessionID, prompt, word, o.Model)
-			if e != nil {
-				releaseProbeLeases(o.Profile, o.RouterProfile(), o.Model, at)
-				continue
-			}
-			input["prompt"] = marked
-			delete(input, "model")
-			// A first-party bare tier needs Claude Code's concrete request ID.
+			extra[binding.key] = binding.word
+			via = binding.via()
+			// First-party tiers need the concrete ID chosen by Claude Code.
 			if modelid.IsTier(o.Model) && os.Getenv(modelid.TierEnvKey(o.Model)) == "" {
 				alias = o.Model
 			}
-			via = " (through the " + kind + ")"
-		}
-		if alias != "" {
-			input["model"] = alias
 		}
 		d.Pick = o
 		reserve(newID("native"), d, prompt, extra)
-		hookOut(w, Row{"hookSpecificOutput": Row{"hookEventName": "PreToolUse", "updatedInput": input,
-			"additionalContext": fmt.Sprintf("router: %s → %s · %s · effort %s%s.", d.Task.Label(), o.RouterProfile(), o.Model, o.Effort, via)}})
+		note := fmt.Sprintf("router: %s → %s · %s · effort %s%s.", d.Task.Label(), o.RouterProfile(), o.Model, o.Effort, via)
+		updateAgent(w, ev.ToolInput, text, o.Effort, alias, note)
 		return
 	}
 	deny("no eligible route could be delivered")
@@ -393,7 +330,7 @@ func permittedTarget(c Config, name, model string, local bool, task Task) bool {
 	}
 	tier := modelid.TierWord(model)
 	target := cmp.Or(spec.ModelMap[model], spec.ModelMap[tier], spec.Tiers[tier], model)
-	pool := c.Profiles[resolvePoolForModel(name, modelid.TrimWindowMarker(target))]
+	pool := c.Profiles[resolvePoolForModelFrom(loadPoolRegistry(), name, target)]
 	if pool.Disabled || pool.Reserved {
 		return false
 	}
@@ -407,161 +344,108 @@ func permittedTarget(c Config, name, model string, local bool, task Task) bool {
 }
 
 func resultText(v any) string {
-	if blocks, ok := v.([]any); ok {
-		var parts []string
-		for _, b := range blocks {
-			if m, ok := b.(map[string]any); ok {
-				s, _ := m["text"].(string)
-				parts = append(parts, s)
-			}
-		}
-		return strings.Join(parts, "\n")
-	}
 	if v == nil {
 		return ""
 	}
-	return fmt.Sprint(v)
-}
-
-// hookFailureText joins a hook's answer text with any non-empty structured
-// error fields so both classifyFailure and completeWithUsage see the full
-// failure payload (including ev.Error on PostToolUse and SubagentStop).
-func hookFailureText(text string, errs ...any) string {
-	var parts []string
-	if strings.TrimSpace(text) != "" {
-		parts = append(parts, text)
+	blocks, ok := v.([]any)
+	if !ok {
+		return fmt.Sprint(v)
 	}
-	for _, e := range errs {
-		if s := strings.TrimSpace(resultText(e)); s != "" {
-			parts = append(parts, s)
+	var parts []string
+	for _, b := range blocks {
+		if m, ok := b.(map[string]any); ok {
+			parts = append(parts, inputString(m, "text"))
 		}
 	}
 	return strings.Join(parts, "\n")
 }
 
-// PostToolUse joins an Agent result to its route; an async launch stores its agent id.
-func PostToolUse(in io.Reader, w io.Writer) {
-	var ev struct {
-		ToolName     string `json:"tool_name"`
-		ToolUseID    string `json:"tool_use_id"`
-		ToolResponse any    `json:"tool_response"`
-		Error        any    `json:"error"`
-	}
-	if json.NewDecoder(in).Decode(&ev) != nil || ev.ToolName != "Agent" && ev.ToolName != "Task" {
-		return
-	}
-	resp, ok := ev.ToolResponse.(map[string]any)
-	if !ok {
-		resp = map[string]any{"content": ev.ToolResponse}
-	}
-	if resp["status"] == "async_launched" {
-		if _, err := ledgerUpdate(ev.ToolUseID, Row{"agent_id": resp["agentId"]}); err != nil {
-			reportLedgerError(ev.ToolUseID, err)
-		}
-		return
-	}
-	c, err := LoadConfig()
-	if err != nil {
-		return
-	}
-	text, status := resultText(resp["content"]), fmt.Sprint(resp["status"])
-	failed := ordjson.Truthy(resp["is_error"]) || ordjson.Truthy(resp["error"]) || ordjson.Truthy(ev.Error) || status == "failed" || status == "error"
-	errText := text
-	if failed {
-		errText = hookFailureText(text, resp["error"], ev.Error)
-	}
-	hard := classifyHookFailure(c, errText, failed, status)
-	if hint := completeWithUsage(c, ev.ToolUseID, errText, hard, responseUsage(resp)); hint != "" {
-		hookOut(w, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PostToolUse", "additionalContext": hint}})
-	}
-}
+func PostToolUse(in io.Reader, w io.Writer)        { settleHook(in, w, "PostToolUse") }
+func PostToolUseFailure(in io.Reader, w io.Writer) { settleHook(in, w, "PostToolUseFailure") }
+func SubagentStop(in io.Reader, w io.Writer)       { settleHook(in, w, "SubagentStop") }
 
-// PostToolUseFailure settles a failed Agent/Task tool call when Claude Code
-// fires PostToolUseFailure instead of PostToolUse, so router health backoff,
-// capability mismatches, and probe leases update on tool errors. User
-// interrupts (is_interrupt) settle as aborted without penalising the model.
-func PostToolUseFailure(in io.Reader, w io.Writer) {
+// Translate each host event into one outcome. An asynchronous launch only
+// attaches the agent ID: its later stop carries the answer and token totals.
+func settleHook(in io.Reader, w io.Writer, event string) {
 	var ev struct {
-		ToolName    string `json:"tool_name"`
-		ToolUseID   string `json:"tool_use_id"`
-		Error       any    `json:"error"`
-		IsInterrupt bool   `json:"is_interrupt"`
-	}
-	if json.NewDecoder(in).Decode(&ev) != nil || ev.ToolName != "Agent" && ev.ToolName != "Task" {
-		return
-	}
-	c, err := LoadConfig()
-	if err != nil {
-		return
-	}
-	var errText, hard string
-	if ev.IsInterrupt {
-		hard = "aborted"
-	} else {
-		errText = strings.TrimSpace(resultText(ev.Error))
-		hard = classifyFailure(c, errText, true, "failed")
-	}
-	if hint := complete(c, ev.ToolUseID, errText, hard); hint != "" {
-		hookOut(w, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PostToolUseFailure", "additionalContext": hint}})
-	}
-}
-
-// classifyHookFailure skips the empty-text failure verdict when the hook
-// reports a non-error completion with no trailing assistant text (matching
-// classifyWorkerFailure's blank-answer success guard).
-func classifyHookFailure(c Config, text string, failed bool, status string) string {
-	if !failed && strings.TrimSpace(text) == "" && (status == "" || status == "<nil>" || status == "completed") {
-		return ""
-	}
-	return classifyFailure(c, text, failed, status)
-}
-
-// SubagentStop joins a background agent's final answer to its route.
-func SubagentStop(in io.Reader, w io.Writer) {
-	var ev struct {
+		ToolName       string `json:"tool_name"`
+		ToolUseID      string `json:"tool_use_id"`
+		ToolResponse   any    `json:"tool_response"`
+		Error          any    `json:"error"`
+		IsInterrupt    bool   `json:"is_interrupt"`
 		AgentType      string `json:"agent_type"`
 		AgentID        string `json:"agent_id"`
-		ToolUseID      string `json:"tool_use_id"`
 		LastMessage    any    `json:"last_assistant_message"`
 		TranscriptPath string `json:"agent_transcript_path"`
-		Error          any    `json:"error"`
 		Status         string `json:"status"`
 	}
-	if json.NewDecoder(in).Decode(&ev) != nil || ev.AgentType == "" {
+	if json.NewDecoder(in).Decode(&ev) != nil {
 		return
 	}
-	text := resultText(ev.LastMessage)
-	if text == "" && ev.TranscriptPath != "" {
-		text = lastAssistant(ev.TranscriptPath)
+	stop := event == "SubagentStop"
+	if stop && ev.AgentType == "" || !stop && ev.ToolName != "Agent" && ev.ToolName != "Task" {
+		return
+	}
+	id, status := ev.ToolUseID, ev.Status
+	var usage turnUsage
+	var text, hard string
+	var responseErr any
+	failed := ordjson.Truthy(ev.Error)
+	switch event {
+	case "PostToolUse":
+		resp, ok := ev.ToolResponse.(map[string]any)
+		if !ok {
+			resp = map[string]any{"content": ev.ToolResponse}
+		}
+		if resp["status"] == "async_launched" {
+			if _, err := ledgerUpdate(id, Row{"agent_id": resp["agentId"]}); err != nil {
+				reportLedgerError(id, err)
+			}
+			return
+		}
+		text, status, usage = resultText(resp["content"]), fmt.Sprint(resp["status"]), responseUsage(resp)
+		responseErr = resp["error"]
+		failed = failed || ordjson.Truthy(resp["is_error"]) || ordjson.Truthy(responseErr)
+	case "PostToolUseFailure":
+		if ev.IsInterrupt {
+			hard = "aborted"
+		} else {
+			status = "failed"
+		}
+	case "SubagentStop":
+		id = cmp.Or(ev.AgentID, id)
+		text = resultText(ev.LastMessage)
+		if text == "" && ev.TranscriptPath != "" {
+			text = lastAssistant(ev.TranscriptPath)
+		}
+		usage = transcriptUsage(ev.TranscriptPath)
 	}
 	c, err := LoadConfig()
 	if err != nil {
 		return
 	}
-	id := ev.AgentID
-	if id == "" {
-		id = ev.ToolUseID
+	if hard == "" {
+		failed = failed || status == "failed" || status == "error"
+		if failed {
+			parts := []string{text, strings.TrimSpace(resultText(responseErr)), strings.TrimSpace(resultText(ev.Error))}
+			text = strings.Join(slices.DeleteFunc(parts, func(s string) bool { return strings.TrimSpace(s) == "" }), "\n")
+		}
+		// A successful empty hook event is not evidence of a model outage.
+		if failed || strings.TrimSpace(text) != "" || status != "" && status != "<nil>" && status != "completed" {
+			hard = classifyFailure(c, text, failed, status)
+		}
 	}
-	failed := ordjson.Truthy(ev.Error) || ev.Status == "failed" || ev.Status == "error"
-	errText := text
-	if failed {
-		errText = hookFailureText(text, ev.Error)
+	hint := completeWithUsage(c, id, text, hard, usage)
+	if hint == "" {
+		return
 	}
-	hard := classifyHookFailure(c, errText, failed, ev.Status)
-	// The agent's binding stays: Claude Code can resume a stopped agent under
-	// the same id, and its transcript holds the pick's reasoning blocks, which
-	// only the pick's endpoint accepts. The run dir goes with the run, and the
-	// edge sweeps an old binding.
-	if hint := completeWithUsage(c, id, errText, hard, transcriptUsage(ev.TranscriptPath)); hint != "" {
-		hookOut(w, map[string]any{"systemMessage": hint})
+	if stop {
+		hookOut(w, Row{"systemMessage": hint})
+	} else {
+		hookOut(w, Row{"hookSpecificOutput": Row{"hookEventName": event, "additionalContext": hint}})
 	}
 }
 
-// sessionModel is the model the session's last assistant turn ran: the hook is
-// handed the path, and that model is the only one whose prompt cache is warm
-// for a spawn. util.TranscriptModel owns the scan and the owner rule's edges;
-// "" when it cannot be read, and the caller then falls back to the profile's
-// aliases.
 func sessionModel(path string) string { return util.TranscriptModel(path) }
 
 func lastAssistant(path string) string {
@@ -588,27 +472,13 @@ func lastAssistant(path string) string {
 // responseUsage reads token counts from a PostToolUse Agent tool_response map
 // when Claude Code includes a usage summary object.
 func responseUsage(resp map[string]any) turnUsage {
-	u, ok := resp["usage"].(map[string]any)
-	if !ok {
-		return turnUsage{}
-	}
-	get := func(k string) int64 {
-		if f, ok := u[k].(float64); ok && f > 0 {
-			return int64(f)
-		}
-		return 0
-	}
-	return turnUsage{
-		In:         get("input_tokens"),
-		CacheRead:  get("cache_read_input_tokens"),
-		CacheWrite: get("cache_creation_input_tokens"),
-		Out:        get("output_tokens"),
-	}
+	usage, _ := resp["usage"].(map[string]any)
+	count := func(k string) int64 { v, _ := usage[k].(float64); return max(0, int64(v)) }
+	return turnUsage{In: count("input_tokens"), CacheRead: count("cache_read_input_tokens"), CacheWrite: count("cache_creation_input_tokens"), Out: count("output_tokens")}
 }
 
-// transcriptUsage sums token usage across assistant turns in a subagent
-// transcript JSONL, deduplicating streaming block records by message.id so each
-// API turn is counted once (using its final reported usage).
+// Streaming blocks repeat totals for the same message ID, so only the last
+// reading counts. Anonymous messages cannot be deduplicated.
 func transcriptUsage(path string) turnUsage {
 	if path == "" {
 		return turnUsage{}

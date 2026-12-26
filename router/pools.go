@@ -2,7 +2,7 @@ package router
 
 import (
 	"cmp"
-	"encoding/json"
+
 	"maps"
 	"path/filepath"
 	"slices"
@@ -24,17 +24,15 @@ type PoolRecord struct {
 }
 
 func (r PoolRecord) ID() string { return r.Conf + ":" + r.Slug }
+func poolsPath() string         { return filepath.Join(routerDir(), "pools.json") }
 
-func poolsPath() string { return filepath.Join(routerDir(), "pools.json") }
-
-// splitPoolName splits a router profile identity ("agy:gemini") into its
-// underlying ccmorph conf name ("agy") and pool slug ("gemini").
+// splitPoolName splits "<conf>:<slug>" into its base conf name and pool slug.
 func splitPoolName(name string) (base, pool string, isPool bool) {
 	base, pool, isPool = strings.Cut(name, ":")
 	return base, pool, isPool && base != "" && pool != ""
 }
 
-func sanitizeSlugWord(s string) string {
+func slugWord(s string) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(s) {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
@@ -44,8 +42,8 @@ func sanitizeSlugWord(s string) string {
 	return b.String()
 }
 
-// poolSlug derives a short stable pool slug (e.g. "7d Gemini Models" -> "gemini")
-// plus a longer fallback slug for disambiguating colliding leading words.
+// poolSlug derives a short stable slug ("7d Gemini Models" -> "gemini") plus a
+// longer fallback slug for disambiguating colliding leading words.
 func poolSlug(label string, models []string) (short, full string) {
 	parts := strings.Fields(label)
 	if len(parts) > 1 && parseWindowDuration(parts[0]) > 0 {
@@ -53,7 +51,7 @@ func poolSlug(label string, models []string) (short, full string) {
 	}
 	var words []string
 	for _, p := range parts {
-		if w := sanitizeSlugWord(p); w != "" {
+		if w := slugWord(p); w != "" {
 			words = append(words, w)
 		}
 	}
@@ -62,7 +60,7 @@ func poolSlug(label string, models []string) (short, full string) {
 	}
 	if len(models) > 0 {
 		first, _, _ := strings.Cut(models[0], "-")
-		if w := sanitizeSlugWord(first); w != "" {
+		if w := slugWord(first); w != "" {
 			return w, w
 		}
 	}
@@ -75,14 +73,14 @@ func loadPoolRegistry() map[string]PoolRecord {
 		return map[string]PoolRecord{}
 	}
 	for id, rec := range reg {
-		if rec.Conf == "" || rec.Slug == "" {
-			base, slug, ok := splitPoolName(id)
-			if !ok {
-				delete(reg, id)
-				continue
-			}
+		if rec.Conf != "" && rec.Slug != "" {
+			continue
+		}
+		if base, slug, ok := splitPoolName(id); ok {
 			rec.Conf, rec.Slug = base, slug
 			reg[id] = rec
+		} else {
+			delete(reg, id)
 		}
 	}
 	return reg
@@ -92,20 +90,10 @@ func loadPoolRegistry() map[string]PoolRecord {
 // each top-level "<conf>:<slug>" key sits on its own `  "<id>": {` line
 // (consumed by pure-zsh completion in share/zsh/site-functions/_ccmorph).
 func savePoolRegistry(reg map[string]PoolRecord) error {
-	b, err := json.MarshalIndent(reg, "", "  ")
-	if err != nil {
-		return err
-	}
-	return paths.AtomicWrite(paths.WriteIn{
-		Path:  poolsPath(),
-		Temp:  ".pools-*",
-		Data:  append(b, '\n'),
-		Mode:  0o600,
-		Mkdir: 0o700,
-	})
+	return writeIndented(poolsPath(), ".pools-*", reg)
 }
 
-func sortPoolRecords(recs []PoolRecord) []PoolRecord {
+func sortPools(recs []PoolRecord) []PoolRecord {
 	slices.SortFunc(recs, func(a, b PoolRecord) int { return cmp.Compare(a.Slug, b.Slug) })
 	return recs
 }
@@ -117,7 +105,7 @@ func registeredPoolsFrom(reg map[string]PoolRecord, conf string) []PoolRecord {
 			out = append(out, rec)
 		}
 	}
-	return sortPoolRecords(out)
+	return sortPools(out)
 }
 
 // knownPoolsFrom returns every split pool known for conf from either reg
@@ -126,26 +114,22 @@ func registeredPoolsFrom(reg map[string]PoolRecord, conf string) []PoolRecord {
 // unsplit conf.
 func knownPoolsFrom(reg map[string]PoolRecord, c Config, conf string) []PoolRecord {
 	bySlug := map[string]PoolRecord{}
-	for _, rec := range registeredPoolsFrom(reg, conf) {
-		bySlug[rec.Slug] = rec
+	for _, rec := range reg {
+		if rec.Conf == conf && rec.Slug != "" {
+			bySlug[rec.Slug] = rec
+		}
 	}
 	for name := range c.Profiles {
-		base, slug, isPool := splitPoolName(name)
-		if !isPool || base != conf {
-			continue
-		}
-		if _, exists := bySlug[slug]; !exists {
-			bySlug[slug] = PoolRecord{Conf: conf, Slug: slug}
+		if base, slug, ok := splitPoolName(name); ok && base == conf {
+			if _, exists := bySlug[slug]; !exists {
+				bySlug[slug] = PoolRecord{Conf: conf, Slug: slug}
+			}
 		}
 	}
 	if len(bySlug) == 0 {
 		return nil
 	}
-	return sortPoolRecords(slices.Collect(maps.Values(bySlug)))
-}
-
-func knownPoolsFor(c Config, conf string) []PoolRecord {
-	return knownPoolsFrom(loadPoolRegistry(), c, conf)
+	return sortPools(slices.Collect(maps.Values(bySlug)))
 }
 
 // cachedPoolIDs returns split pool IDs ("<base>:<slug>") known for base from
@@ -160,16 +144,13 @@ func cachedPoolIDs(base string) []string {
 		}
 		return out
 	}
-	readings := readQuota([]string{base}, false, true)
-	pools, needsWrite := reconcilePoolsInMemory(reg, base, readings[base])
-	if len(pools) < 2 {
+	_, pools := reconcilePools(reg, map[string]quota.Entry{base: readQuota([]string{base}, false, true)[base]})
+	live := pools[base]
+	if len(live) < 2 {
 		return nil
 	}
-	if needsWrite {
-		persistReconciledPools(map[string][]quotaPool{base: pools})
-	}
-	out := make([]string, len(pools))
-	for i, p := range pools {
+	out := make([]string, len(live))
+	for i, p := range live {
 		out[i] = base + ":" + p.slug
 	}
 	return out
@@ -181,22 +162,14 @@ func siblingPools(name string) []string {
 	if !isPool {
 		return nil
 	}
-	var out []string
-	add := func(id string) {
-		if id != "" && id != name {
-			out = append(out, id)
-		}
-	}
-	for _, id := range cachedPoolIDs(base) {
-		add(id)
-	}
+	out := cachedPoolIDs(base)
 	if c, err := LoadConfig(); err == nil {
-		for _, rec := range knownPoolsFor(c, base) {
-			add(rec.ID())
+		for _, rec := range knownPoolsFrom(loadPoolRegistry(), c, base) {
+			out = append(out, rec.ID())
 		}
 	}
 	slices.Sort(out)
-	return slices.Compact(out)
+	return slices.DeleteFunc(slices.Compact(out), func(id string) bool { return id == "" || id == name })
 }
 
 func resolvePoolForModelFrom(reg map[string]PoolRecord, conf, model string) string {
@@ -212,19 +185,14 @@ func resolvePoolForModelFrom(reg map[string]PoolRecord, conf, model string) stri
 	return ""
 }
 
-func resolvePoolForModel(conf, model string) string {
-	return resolvePoolForModelFrom(loadPoolRegistry(), conf, model)
-}
-
-// rowPoolFrom returns the split pool ID recorded on r, or resolved from reg by
-// (profile, model) for legacy rows without a pool field, else "".
+// rowPoolFrom returns r's pool ID, falling back to (profile, model) lookup for legacy rows.
 func rowPoolFrom(reg map[string]PoolRecord, r Row) string {
 	if pool, _ := r["pool"].(string); pool != "" {
 		return pool
 	}
-	profile, _ := r["profile"].(string)
-	model, _ := r["model"].(string)
-	return resolvePoolForModelFrom(reg, profile, model)
+	p, _ := r["profile"].(string)
+	m, _ := r["model"].(string)
+	return resolvePoolForModelFrom(reg, p, m)
 }
 
 type rawPoolGroup struct {
@@ -260,43 +228,31 @@ func extractModelGroups(e quota.Entry) []rawPoolGroup {
 			g = &rawPoolGroup{models: ms, label: w.Label}
 			byKey[key] = g
 			keys = append(keys, key)
-		} else if g.label == "" && w.Label != "" {
+		} else if g.label == "" {
 			g.label = w.Label
 		}
 		g.raw = append(g.raw, w)
 	}
-	seenModel := map[string]bool{}
-	for _, k := range keys {
-		for _, m := range byKey[k].models {
-			if seenModel[m] {
-				return nil
-			}
-			seenModel[m] = true
-		}
-	}
+	seen := make(map[string]bool)
 	out := make([]rawPoolGroup, len(keys))
 	for i, k := range keys {
-		out[i] = *byKey[k]
+		g := *byKey[k]
+		for _, m := range g.models {
+			if seen[m] {
+				return nil
+			}
+			seen[m] = true
+		}
+		out[i] = g
 	}
 	return out
 }
 
 func extractPoolGroups(e quota.Entry) []rawPoolGroup {
-	groups := extractModelGroups(e)
-	if len(groups) < 2 {
-		return nil
+	if gs := extractModelGroups(e); len(gs) >= 2 {
+		return gs
 	}
-	return groups
-}
-
-func modelOverlap(a, b []string) int {
-	n := 0
-	for _, m := range a {
-		if slices.Contains(b, m) {
-			n++
-		}
-	}
-	return n
+	return nil
 }
 
 // assignStableSlugs matches incoming disjoint pool groups to existing registered
@@ -306,63 +262,56 @@ func assignStableSlugs(groups []rawPoolGroup, existing []PoolRecord) []quotaPool
 		return nil
 	}
 	assigned := make([]string, len(groups))
-	usedSlug := map[string]bool{}
-
-	if len(existing) > 0 {
-		type pair struct {
-			gi, ei, score int
-			slug          string
-		}
-		var pairs []pair
-		for gi, g := range groups {
-			for ei, ex := range existing {
-				if score := modelOverlap(g.models, ex.Models); score > 0 {
-					pairs = append(pairs, pair{gi: gi, ei: ei, score: score, slug: ex.Slug})
+	usedSlug := make(map[string]bool)
+	type pair struct {
+		gi, ei, score int
+		slug          string
+	}
+	var pairs []pair
+	for gi, g := range groups {
+		for ei, ex := range existing {
+			score := 0
+			for _, m := range g.models {
+				if slices.Contains(ex.Models, m) {
+					score++
 				}
 			}
-		}
-		slices.SortFunc(pairs, func(a, b pair) int {
-			return cmp.Or(cmp.Compare(b.score, a.score), cmp.Compare(a.slug, b.slug))
-		})
-		usedExisting := map[int]bool{}
-		for _, p := range pairs {
-			if assigned[p.gi] != "" || usedExisting[p.ei] || usedSlug[p.slug] {
-				continue
+			if score > 0 {
+				pairs = append(pairs, pair{gi, ei, score, ex.Slug})
 			}
-			assigned[p.gi] = p.slug
-			usedExisting[p.ei] = true
-			usedSlug[p.slug] = true
 		}
 	}
-
-	shorts := make([]string, len(groups))
-	fulls := make([]string, len(groups))
+	slices.SortFunc(pairs, func(a, b pair) int {
+		return cmp.Or(cmp.Compare(b.score, a.score), cmp.Compare(a.slug, b.slug))
+	})
+	usedEx := make(map[int]bool)
+	for _, p := range pairs {
+		if assigned[p.gi] == "" && !usedEx[p.ei] && !usedSlug[p.slug] {
+			assigned[p.gi], usedEx[p.ei], usedSlug[p.slug] = p.slug, true, true
+		}
+	}
+	shorts, fulls := make([]string, len(groups)), make([]string, len(groups))
 	shortCount := map[string]int{}
 	for i, g := range groups {
-		if assigned[i] != "" {
-			continue
+		if assigned[i] == "" {
+			shorts[i], fulls[i] = poolSlug(g.label, g.models)
+			shortCount[shorts[i]]++
 		}
-		shorts[i], fulls[i] = poolSlug(g.label, g.models)
-		shortCount[shorts[i]]++
 	}
-	for i := range groups {
-		if assigned[i] != "" {
-			continue
-		}
-		slug := shorts[i]
-		if shortCount[slug] > 1 || usedSlug[slug] {
-			slug = fulls[i]
-		}
-		if usedSlug[slug] {
-			return nil // ambiguous pool labels: keep single profile
-		}
-		assigned[i] = slug
-		usedSlug[slug] = true
-	}
-
 	pools := make([]quotaPool, len(groups))
 	for i, g := range groups {
-		pools[i] = quotaPool{rawPoolGroup: g, slug: assigned[i]}
+		slug := assigned[i]
+		if slug == "" {
+			slug = shorts[i]
+			if shortCount[slug] > 1 || usedSlug[slug] {
+				slug = fulls[i]
+			}
+			if usedSlug[slug] {
+				return nil // ambiguous pool labels: keep single profile
+			}
+			usedSlug[slug] = true
+		}
+		pools[i] = quotaPool{rawPoolGroup: g, slug: slug}
 	}
 	slices.SortFunc(pools, func(a, b quotaPool) int { return cmp.Compare(a.slug, b.slug) })
 	return pools
@@ -381,46 +330,54 @@ func poolsMatchRegistry(reg map[string]PoolRecord, conf string, pools []quotaPoo
 	return true
 }
 
-func persistReconciledPools(updates map[string][]quotaPool) map[string]PoolRecord {
+// reconcilePools derives split pools for each entry in entries, persists any
+// changed non-errored pool sets under lock, and returns the updated registry
+// alongside all resolved multi-pool slices keyed by conf.
+func reconcilePools(reg map[string]PoolRecord, entries map[string]quota.Entry) (map[string]PoolRecord, map[string][]quotaPool) {
+	live := map[string][]quotaPool{}
+	updates := map[string][]quotaPool{}
+	for conf, e := range entries {
+		pools := assignStableSlugs(extractPoolGroups(e), registeredPoolsFrom(reg, conf))
+		if len(pools) < 2 {
+			continue
+		}
+		live[conf] = pools
+		if e.Error == "" && !poolsMatchRegistry(reg, conf, pools) {
+			updates[conf] = pools
+		}
+	}
+	if len(updates) == 0 {
+		return reg, live
+	}
 	var finalReg map[string]PoolRecord
 	if !withLock(func() {
-		reg := loadPoolRegistry()
+		disk := loadPoolRegistry()
 		changed := false
 		for conf, pools := range updates {
-			if len(pools) < 2 || poolsMatchRegistry(reg, conf, pools) {
+			if poolsMatchRegistry(disk, conf, pools) {
 				continue
 			}
-			for id, rec := range reg {
+			for id, rec := range disk {
 				if rec.Conf == conf {
-					delete(reg, id)
+					delete(disk, id)
 				}
 			}
 			for _, p := range pools {
 				rec := PoolRecord{Conf: conf, Slug: p.slug, Label: p.label, Models: p.models}
-				reg[rec.ID()] = rec
+				disk[rec.ID()] = rec
 			}
 			changed = true
 		}
 		if changed {
-			_ = savePoolRegistry(reg)
+			_ = savePoolRegistry(disk)
 		}
-		finalReg = reg
+		finalReg = disk
 	}) {
-		return loadPoolRegistry()
+		return loadPoolRegistry(), live
 	}
-	return finalReg
+	return finalReg, live
 }
 
-func reconcilePoolsInMemory(reg map[string]PoolRecord, conf string, e quota.Entry) ([]quotaPool, bool) {
-	groups := extractPoolGroups(e)
-	if len(groups) < 2 {
-		return nil, false
-	}
-	pools := assignStableSlugs(groups, registeredPoolsFrom(reg, conf))
-	if len(pools) < 2 {
-		return nil, false
-	}
-	return pools, e.Error == "" && !poolsMatchRegistry(reg, conf, pools)
+func hasPoolRegistry() bool {
+	return paths.Exists(poolsPath())
 }
-
-func hasPoolRegistry() bool { return paths.Exists(poolsPath()) }

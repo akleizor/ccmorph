@@ -97,18 +97,10 @@ type Profile struct {
 }
 
 // ConfName returns the underlying ccmorph .conf profile name.
-func (p Profile) ConfName() string {
-	if p.Conf != "" {
-		return p.Conf
-	}
-	return p.Name
-}
+func (p Profile) ConfName() string { return cmp.Or(p.Conf, p.Name) }
 
-// Label is what the router knows of one served model. Tier is the model's
-// Day-0 capability ceiling (hardest task tier it handles reliably), used as a
-// prior on q rather than a hard filter. Source names where Tier came from
-// ("config", "alias", "decider", "classifier"); cached labels without Source
-// are treated as misses and re-judged once.
+// Label's ceiling is a spend limit for lower tiers and a quality prior for
+// harder tasks. Nil capability flags mean unknown, not an explicit denial.
 type Label struct {
 	Family   string  `json:"family"`
 	Tier     string  `json:"tier"`
@@ -161,12 +153,7 @@ type Option struct {
 
 // RouterProfile returns the router-facing profile identity: Pool when split
 // from a multi-pool provider, otherwise Profile.
-func (o Option) RouterProfile() string {
-	if o.Pool != "" {
-		return o.Pool
-	}
-	return o.Profile
-}
+func (o Option) RouterProfile() string { return cmp.Or(o.Pool, o.Profile) }
 
 // Pin is what the caller or config fixed: a profile, a model, an allowed set
 // for the tier (Only, nil when unset) and a preferred order.
@@ -183,10 +170,7 @@ func drawsOn(w Window, model string) bool {
 
 const maxRunway = 999.0
 
-// runwayOf computes the tightest active window's runway R = (1-used)/(1-elapsed)
-// and largest quota price lambda = clamp(1-R, 0, 1) over every active window on
-// p that model draws on. Returns (0, 0, "", false) when no active window covers
-// model.
+// The tightest covering window sets R = remaining quota / remaining time.
 func runwayOf(p Profile, now float64, model string) (runway, lambda float64, winName string, known bool) {
 	bestR := math.Inf(1)
 	for _, w := range p.Windows {
@@ -195,15 +179,11 @@ func runwayOf(p Profile, now float64, model string) (runway, lambda float64, win
 		}
 		remTime := min(1, (w.ResetsAt-now)/w.Length)
 		remQuota := math.Max(0, 1-w.Used)
-		var r float64
-		if remTime <= 1e-6 {
-			if remQuota > 0 {
-				r = maxRunway
-			} else {
-				r = 0
-			}
-		} else {
-			r = math.Min(maxRunway, remQuota/remTime)
+		r := 0.0
+		if remTime > 1e-6 {
+			r = min(maxRunway, remQuota/remTime)
+		} else if remQuota > 0 {
+			r = maxRunway
 		}
 		if !known || r < bestR {
 			bestR, winName, known = r, w.Name, true
@@ -216,27 +196,17 @@ func runwayOf(p Profile, now float64, model string) (runway, lambda float64, win
 	return math.Round(bestR*100) / 100, math.Round(lam*1000) / 1000, winName, true
 }
 
-// quotaPrice returns (runway, lambda, winName, quotaUnknown) for profile p and
-// model according to p.Class:
-//   - free: lambda = 0, runway = 0 (known, non-expiring)
-//   - api: lambda = 1, runway = 0 (known, pays list price)
-//   - subscription/budget: runway R and lambda = clamp(1-R, 0, 1) from active
-//     covering windows; with no reading, subscription has lambda = 0 (flat-rate
-//     plan) while budget has lambda = 1 (still billed per token), both with
-//     quotaUnknown = true so known readings win ties.
+// Without a reading only subscriptions are flat-rate. Both unknowns lose ties.
 func quotaPrice(p Profile, now float64, model string) (runway, lambda float64, winName string, unknown bool) {
 	switch p.Class {
 	case "free":
 		return 0, 0, "", false
 	case "subscription", "budget":
 		r, lam, name, known := runwayOf(p, now, model)
-		if !known {
-			if p.Class == "budget" {
-				return 0, 1, "", true
-			}
-			return 0, 0, "", true
+		if !known && p.Class == "budget" {
+			lam = 1
 		}
-		return r, lam, name, false
+		return r, lam, name, !known
 	default:
 		return 0, 1, "", false
 	}
@@ -244,8 +214,12 @@ func quotaPrice(p Profile, now float64, model string) (runway, lambda float64, w
 
 func (l Label) imageOnly() bool { return l.ImageGen != nil && *l.ImageGen }
 
-func visionCapable(l Label) bool {
-	return l.Vision == nil || *l.Vision
+func (t Task) valid() bool {
+	spec, known := DomainSpecs[t.Domain]
+	if spec.Tiered {
+		return Efforts[t.Tier] != ""
+	}
+	return known && t.Tier == ""
 }
 
 // Capped stops a domain whose quality does not grow with model size at its tier.
@@ -266,17 +240,12 @@ var (
 func newer(a, b string) bool {
 	na := digits.FindAllString(modelid.TrimWindowMarker(a), -1)
 	nb := digits.FindAllString(modelid.TrimWindowMarker(b), -1)
-	for i := 0; i < len(na) && i < len(nb); i++ {
-		x, _ := strconv.Atoi(na[i])
-		y, _ := strconv.Atoi(nb[i])
-		if x != y {
-			return x > y
-		}
-	}
-	if len(na) != len(nb) {
-		return len(na) > len(nb)
-	}
-	return a > b
+	d := slices.CompareFunc(na, nb, func(a, b string) int {
+		x, _ := strconv.Atoi(a)
+		y, _ := strconv.Atoi(b)
+		return cmp.Compare(x, y)
+	})
+	return d > 0 || d == 0 && a > b
 }
 
 // lineOf groups versioned releases and effort variants of one model line
@@ -290,12 +259,8 @@ func lineOf(m string) string {
 // bakedEffort returns the lowercased effort suffix baked into a served model ID
 // (e.g. "xhigh" from "gemini-4-neon-xhigh"), or "" for a bare model ID.
 func bakedEffort(m string) string {
-	trimmed := modelid.TrimWindowMarker(m)
-	base, ok := util.StripAgyEffortSuffix(trimmed)
-	if !ok || len(trimmed) <= len(base)+1 {
-		return ""
-	}
-	return strings.ToLower(trimmed[len(base)+1:])
+	_, level, _ := util.SplitAgyEffortSuffix(modelid.TrimWindowMarker(m))
+	return level
 }
 
 // effortRank orders variants of the same canonical base model by how closely
@@ -315,20 +280,12 @@ func effortRank(m, wantEffort string) int {
 	if wi < 0 || bi < 0 {
 		return 100
 	}
-	dist := bi - wi
-	if dist < 0 {
-		dist = -dist
-	}
-	// Tie-break equal distance: prefer higher effort for top-tier+ targets, lower otherwise.
+	// At equal distance prefer more effort for high requests, less otherwise.
 	tie := 0
-	if wi >= slices.Index(profile.Efforts, Efforts["top"]) {
-		if bi < wi {
-			tie = 1
-		}
-	} else if bi > wi {
+	if (bi < wi) == (wi >= slices.Index(profile.Efforts, Efforts["top"])) {
 		tie = 1
 	}
-	return 2 + dist*2 + tie
+	return 2 + 2*max(bi-wi, wi-bi) + tie
 }
 
 // betterVariant compares two served IDs in the same model line: newer canonical
@@ -349,7 +306,7 @@ func betterVariant(m, prev, wantEffort string) bool {
 // best-effort model per line, with reasons for exclusions.
 func Options(t Task, profiles []Profile, labels func(profile, model string) (Label, bool),
 	domains map[string][]string, now float64, pin Pin) ([]Option, []string, error) {
-	if !slices.Contains(Domains, t.Domain) || (IsTiered(t.Domain) && Efforts[t.Tier] == "") || (!IsTiered(t.Domain) && t.Tier != "") {
+	if !t.valid() {
 		return nil, nil, fmt.Errorf("task needs a valid domain and tier")
 	}
 	order := domains[t.Domain]
@@ -364,12 +321,12 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 		if pin.Profile != "" && p.Name != pin.Profile && p.ConfName() != pin.Profile {
 			continue
 		}
-		type pick struct {
-			model string
-			label Label
+		pool := ""
+		if p.Name != p.ConfName() {
+			pool = p.Name
 		}
-		newest := map[string]pick{}
-		var lines []string
+		slots := make(map[string]int)
+		var belowFloor []string
 		for _, m := range p.Models {
 			if pin.Model != "" && m != pin.Model || pin.Only != nil && !slices.Contains(pin.Only, m) {
 				continue
@@ -387,63 +344,41 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				reason = "no search capability in config"
 			case l.imageOnly():
 				reason = "image generation model only"
-			case t.Domain == "vision" && !visionCapable(l):
+			case t.Domain == "vision" && l.Vision != nil && !*l.Vision:
 				reason = "cannot read images"
 			}
 			if reason != "" {
 				dropped = append(dropped, p.Name+"/"+m+": "+reason)
 				continue
 			}
-			// One model per line, the newest/matching effort (or earliest in pin.Order).
-			// Under a floor every release competes on its own score and cost.
-			if pin.floor != nil {
-				lines = append(lines, m)
-				newest[m] = pick{m, l}
-				continue
+			if !(l.Price > 0) {
+				l.Price = math.Inf(1)
 			}
-			key := lineOf(m)
-			prev, seen := newest[key]
-			// The user's order outranks a newer version of the same line:
-			// when both are ordered, the earlier entry wins; version/effort
-			// only decides between two the order says nothing about.
-			mp, pp := position(pin.Order, m), position(pin.Order, prev.model)
-			better := !seen || mp < pp || mp == pp && betterVariant(m, prev.model, wantEffort)
-			if !better {
-				dropped = append(dropped, p.Name+"/"+m+": older served model")
-				continue
-			}
-			if seen {
-				dropped = append(dropped, p.Name+"/"+prev.model+": older served model")
-			} else {
-				lines = append(lines, key)
-			}
-			newest[key] = pick{m, l}
-		}
-		for _, k := range lines {
-			m, l := newest[k].model, newest[k].label
-			rank := position(order, l.Family) + 1
-			price := l.Price
-			if price <= 0 || math.IsNaN(price) {
-				price = math.Inf(1)
-			}
-			pool := ""
-			if p.Conf != "" && p.Name != p.Conf {
-				pool = p.Name
-			}
-			runway, lambda, winName, unknown := quotaPrice(p, now, m)
-			o := Option{
-				Profile: p.ConfName(), Pool: pool, Model: m, Effort: wantEffort, Class: p.Class,
-				Family: l.Family, Tier: t.Tier, Ceiling: l.Tier, Runway: runway, RunwayWindow: winName,
-				Lambda: lambda, Rank: rank, QuotaUnknown: unknown, Price: price,
-			}
+			o := Option{Profile: p.ConfName(), Pool: pool, Model: m, Effort: wantEffort, Class: p.Class,
+				Family: l.Family, Tier: t.Tier, Ceiling: l.Tier, Rank: position(order, l.Family) + 1, Price: l.Price}
+			o.Runway, o.Lambda, o.RunwayWindow, o.QuotaUnknown = quotaPrice(p, now, m)
 			if pin.floor != nil {
 				if reason := pin.floor.qualify(&o); reason != "" {
-					dropped = append(dropped, p.Name+"/"+m+": "+reason)
+					belowFloor = append(belowFloor, p.Name+"/"+m+": "+reason)
 					continue
 				}
+			} else {
+				// Keep the first slot of each product line, replacing only its winner.
+				line := lineOf(m)
+				if i, seen := slots[line]; seen {
+					prev := out[i].Model
+					mp, pp := position(pin.Order, m), position(pin.Order, prev)
+					if mp < pp || mp == pp && betterVariant(m, prev, wantEffort) {
+						out[i], o = o, out[i]
+					}
+					dropped = append(dropped, p.Name+"/"+o.Model+": older served model")
+					continue
+				}
+				slots[line] = len(out)
 			}
 			out = append(out, o)
 		}
+		dropped = append(dropped, belowFloor...)
 	}
 	return out, dropped, nil
 }
@@ -522,7 +457,7 @@ type State struct {
 // Decide ranks eligible candidates without mutating the snapshot or reading
 // the clock, filesystem or network. Option is also the CLI's ranked row.
 func Decide(task Task, candidates []Option, state State) []Option {
-	if !slices.Contains(Domains, task.Domain) || IsTiered(task.Domain) && Efforts[task.Tier] == "" || !IsTiered(task.Domain) && task.Tier != "" {
+	if !task.valid() {
 		return nil
 	}
 	opts := slices.Clone(candidates)
@@ -559,118 +494,130 @@ func aboveTier(task Task, model, ceiling string) bool {
 	return slices.Index(Tiers, ceiling) > slices.Index(Tiers, task.Tier)
 }
 
-// Choose applies benchmark economics when a ruler is active. Otherwise:
-//  1. Explicit user model order (router.json "order").
-//  2. Expected cost per passed task, with options within tieBand(minCost)
-//     (max($0.01, 5% of bucket minimum)) forming a winning tie band.
-//  3. Inside the tie band (and to break equal costs outside it): known quota
-//     before unknown, largest behind-pace runway R >= 1 (spreading work across
-//     expiring subscriptions ahead of non-expiring free gateways without
-//     letting overburned plans outrank free), best family rank, warm cache
-//     before cold, lower exact cost, then name.
+// Choose honors explicit order first. Within each bucket, use benchmark
+// economics or break ties within tieBand of the minimum expected cost.
 func Choose(opts []Option, order []string) []Option {
 	return choose(slices.Clone(opts), order)
+}
+
+// Each comparison returns the first differing key and its user-facing reason.
+// The winner's explanation uses the same comparison as the stable sort.
+type difference struct {
+	order  int
+	reason string
+}
+
+func firstDifference(keys ...difference) difference {
+	for _, k := range keys {
+		if k.order != 0 {
+			return k
+		}
+	}
+	return difference{}
+}
+
+func costDiff(a, b float64) int {
+	if math.Abs(a-b) > 1e-9 {
+		return cmp.Compare(a, b)
+	}
+	return 0
 }
 
 func choose(out []Option, order []string) []Option {
 	if len(out) == 0 {
 		return out
 	}
-	pos := func(m string) int { return position(order, m) }
-	if out[0].BenchmarkMetric != "" {
-		chooseBenchmark(out, pos)
-		return out
-	}
-	anyScored := slices.ContainsFunc(out, func(o Option) bool { return o.ExpectedCost > 0 })
-	effCost := func(o Option) float64 {
-		if anyScored && o.ExpectedCost <= 0 {
+	benchmark := out[0].BenchmarkMetric != ""
+	pos := func(o Option) int { return position(order, o.Model) }
+	scored := !benchmark && slices.ContainsFunc(out, func(o Option) bool { return o.ExpectedCost > 0 })
+	cost := func(o Option) float64 {
+		if scored && o.ExpectedCost <= 0 {
 			return math.Inf(1)
 		}
 		return o.ExpectedCost
 	}
-	minCostByPos := map[int]float64{}
-	for _, o := range out {
-		p, c := pos(o.Model), effCost(o)
-		if cur, ok := minCostByPos[p]; !ok || c < cur {
-			minCostByPos[p] = c
+	// Only the lowest-cost band in each configured order bucket is a tie.
+	minimum := make(map[int]float64)
+	if !benchmark {
+		for _, o := range out {
+			p, c := pos(o), cost(o)
+			if cur, ok := minimum[p]; !ok || c < cur {
+				minimum[p] = c
+			}
 		}
 	}
 	inBand := func(o Option) bool {
-		c := effCost(o)
-		if math.IsInf(c, 1) {
-			return false
-		}
-		minCost := minCostByPos[pos(o.Model)]
-		return c <= minCost+tieBand(minCost)+1e-9
+		m := minimum[pos(o)]
+		return !math.IsInf(cost(o), 1) && cost(o) <= m+tieBand(m)+1e-9
 	}
-	burnRunway := func(o Option) float64 {
+	runway := func(o Option) float64 {
 		if o.Runway >= 1 {
 			return o.Runway
 		}
 		return 0
 	}
-	// ceilingFit prefers the smallest sufficient capability ceiling on a tie
-	// (e.g. sonnet over opus for a mid task on the same behind-pace plan) so
-	// alphabetical name order never hands mid/small work to an oversized model.
-	tieCompare := func(a, b Option) (int, string) {
-		if d := boolDiff(a.QuotaUnknown, b.QuotaUnknown); d != 0 {
-			return d, "tie → known quota"
+	compare := func(a, b Option) difference {
+		if d := pos(a) - pos(b); d != 0 {
+			return difference{d, "configured order"}
 		}
-		if d := burnRunway(b) - burnRunway(a); math.Abs(d) > 1e-9 {
-			return cmp.Compare(d, 0), "tie → runway"
-		}
-		if d := a.Rank - b.Rank; d != 0 {
-			return d, "tie → rank"
-		}
-		if d := boolDiff(a.Cold, b.Cold); d != 0 {
-			return d, "tie → warm"
-		}
-		if d := effCost(a) - effCost(b); math.Abs(d) > 1e-9 {
-			return cmp.Compare(d, 0), "tie → cost"
-		}
-		if d := cmp.Compare(a.Price, b.Price); d != 0 {
-			return d, "tie → price"
+		if benchmark {
+			ac, ap := economicOrder(a)
+			bc, bp := economicOrder(b)
+			if d := firstDifference(
+				difference{ac - bc, "profile priority"}, difference{cmp.Compare(ap, bp), "quota pace"},
+				difference{cmp.Compare(a.orderCost, b.orderCost), "lower cost"},
+				difference{cmp.Compare(b.BenchmarkScore, a.BenchmarkScore), "higher score"},
+				difference{boolDiff(a.Cold, b.Cold), "warm cache"},
+			); d.order != 0 {
+				return d
+			}
+		} else {
+			ab, bb := inBand(a), inBand(b)
+			if ab != bb {
+				return difference{boolDiff(bb, ab), ""}
+			}
+			delta := costDiff(cost(a), cost(b))
+			if !ab && delta != 0 {
+				return difference{delta, ""}
+			}
+			if d := firstDifference(
+				difference{boolDiff(a.QuotaUnknown, b.QuotaUnknown), "known quota"},
+				difference{costDiff(runway(b), runway(a)), "runway"},
+				difference{a.Rank - b.Rank, "rank"}, difference{boolDiff(a.Cold, b.Cold), "warm"},
+				difference{delta, "cost"}, difference{cmp.Compare(a.Price, b.Price), "price"},
+			); d.order != 0 {
+				return d
+			}
 		}
 		if d := ceilingFit(a) - ceilingFit(b); d != 0 {
-			return d, "tie → ceiling"
+			return difference{d, "ceiling"}
 		}
 		if d := effortRank(a.Model, a.Effort) - effortRank(b.Model, b.Effort); d != 0 {
-			return d, "tie → effort"
+			return difference{d, "effort"}
 		}
-		if d := cmp.Compare(b.exploration, a.exploration); d != 0 {
-			return d, "tie → exploration"
+		if d := cmp.Compare(b.exploration, a.exploration); !benchmark && d != 0 {
+			return difference{d, "exploration"}
 		}
-		return strings.Compare(a.RouterProfile()+"\x00"+a.Model, b.RouterProfile()+"\x00"+b.Model), "tie → name"
+		return difference{strings.Compare(a.RouterProfile()+"\x00"+a.Model, b.RouterProfile()+"\x00"+b.Model), "name"}
 	}
-	slices.SortStableFunc(out, func(a, b Option) int {
-		if d := pos(a.Model) - pos(b.Model); d != 0 {
-			return d
+	slices.SortStableFunc(out, func(a, b Option) int { return compare(a, b).order })
+	why := "only eligible route"
+	if len(out) > 1 {
+		why = compare(out[0], out[1]).reason
+	}
+	if benchmark {
+		if why == "effort" || why == "ceiling" {
+			why += " fit"
 		}
-		aBand, bBand := inBand(a), inBand(b)
-		if aBand != bBand {
-			return boolDiff(bBand, aBand)
-		}
-		if d := effCost(a) - effCost(b); !aBand && math.Abs(d) > 1e-9 {
-			return cmp.Compare(d, 0)
-		}
-		d, _ := tieCompare(a, b)
-		return d
-	})
-	// Annotate why the winning option beat its runner-up when both sat in the
-	// tie band so --explain and status surface the exact fairness rule.
-	if len(out) >= 2 && pos(out[0].Model) == pos(out[1].Model) && inBand(out[0]) && inBand(out[1]) {
-		if _, reason := tieCompare(out[0], out[1]); reason != "" {
-			out[0].TieReason = reason
-		}
+		out[0].Reason = why + " · " + out[0].Reason
+	} else if len(out) > 1 && pos(out[0]) == pos(out[1]) && inBand(out[0]) && inBand(out[1]) {
+		out[0].TieReason = "tie → " + why
 	}
 	return out
 }
 
-// markCold marks the options that share no prompt cache with the caller: only
-// the model the session's last turn ran, on the session's own profile, is
-// warm. With no reading of that model, the profile's own aliases stand in, as
-// every one of them may be the session's. A caller with no Home marks nothing:
-// a separate run has no cache to miss.
+// Without a last-turn model, any home alias may be warm. A standalone
+// dispatch has no home and therefore no cache to lose.
 func markCold(home, homeModel string, opts []Option) {
 	for i := range opts {
 		opts[i].Cold = home != "" && !warmOn(home, homeModel, opts[i])

@@ -33,8 +33,7 @@ type launchPolicy struct {
 	jsonResult           bool
 }
 
-// Forwarded flags cannot change the worker the parent selected, including
-// when the caller disables every child hook.
+// Forwarded flags cannot change the worker the parent selected, even with hooks disabled.
 func validateWorkerFlags(args []string) error {
 	for _, arg := range args {
 		k, _, _ := strings.Cut(arg, "=")
@@ -61,10 +60,10 @@ func dispatchPolicy(r Request) (launchPolicy, error) {
 	if raw != "" {
 		usd, err := strconv.ParseFloat(raw, 64)
 		if err != nil || usd < 0 || math.IsNaN(usd) || math.IsInf(usd, 0) {
-			return p, fmt.Errorf("--budget / CCMORPH_BUDGET_USD requires a finite non-negative USD amount")
+			return p, errors.New("--budget / CCMORPH_BUDGET_USD requires a finite non-negative USD amount")
 		}
 		if usd > 0 && !util.ValidTaskTag(p.task) {
-			return p, fmt.Errorf("a positive budget requires a valid CCMORPH_TASK or --id")
+			return p, errors.New("a positive budget requires a valid CCMORPH_TASK or --id")
 		}
 		p.budget = usd
 	}
@@ -86,13 +85,12 @@ func dispatchPolicy(r Request) (launchPolicy, error) {
 			}
 			if flag == "--output-format" {
 				if value != "json" {
-					return p, fmt.Errorf("--resume-on-transient only supports --output-format json or default output")
+					return p, errors.New("--resume-on-transient only supports --output-format json or default output")
 				}
 				p.jsonResult = true
+			} else if p.session != "" || !validSessionID(value) {
+				return p, fmt.Errorf("--resume-on-transient requires a single session ID with %s", flag)
 			} else {
-				if p.session != "" || !validSessionID(value) {
-					return p, fmt.Errorf("--resume-on-transient requires a single session ID with %s", flag)
-				}
 				p.sessionFlag, p.session = flag, value
 			}
 		default:
@@ -114,8 +112,7 @@ func (p *launchPolicy) check() *Outcome {
 	}
 	spent, err := taskSpendUSD(p.task)
 	if errors.Is(err, paths.ErrUsageStoreBusy) {
-		// Compaction holds the usage lock briefly; retry once (reusing the
-		// store's own bounded lock wait) before failing closed.
+		// Retry once on brief compaction lock contention before failing closed.
 		spent, err = taskSpendUSD(p.task)
 	}
 	if err != nil {
@@ -129,10 +126,11 @@ func (p *launchPolicy) check() *Outcome {
 }
 
 // Inspect protocol errors only, never retry because a successful answer discusses an outage.
-var transientError = regexp.MustCompile(`(?i)\b(?:408|429|5[0-9]{2}|rate_limit_error|rate limit exceeded|overloaded_error|network error|fetch failed|timed? out|timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|unexpected EOF|connection reset by peer|connection refused|i/o timeout|deadline exceeded|request timed out|connection error)\b`)
-var refusalError = regexp.MustCompile(`(?i)\b(?:policy_violation|content_policy_violation|content_filter|model_refusal|policy_refusal)\b`)
-
-var retryAfter = time.After
+var (
+	transientError = regexp.MustCompile(`(?i)\b(?:408|429|5[0-9]{2}|rate_limit_error|rate limit exceeded|overloaded_error|network error|fetch failed|timed? out|timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|unexpected EOF|connection reset by peer|connection refused|i/o timeout|deadline exceeded|request timed out|connection error)\b`)
+	refusalError   = regexp.MustCompile(`(?i)\b(?:policy_violation|content_policy_violation|content_filter|model_refusal|policy_refusal)\b`)
+	retryAfter     = time.After
+)
 
 // A transient retry is another turn on this route, not an account failover.
 // Once a tool ran, only a continuation can safely replace the failed turn.
@@ -141,10 +139,7 @@ func (p *launchPolicy) run(ctx context.Context, c Config, r Request, pick *Optio
 	if session != "" {
 		args = append(slices.Clone(p.args), p.sessionFlag, session)
 	}
-	// A caller's --resume names an existing session; a continuation prompt fits only a turn
-	// this run actually interrupted (a tool ran) or a session id the CLI newly reported.
-	resumable := false
-	acted := false
+	resumable, acted := false, false
 	for {
 		if ctx.Err() != nil {
 			return workerRun{status: 124}, ClassifiedFailure{Cause: CauseTimeout, Scope: ScopeModel, Phase: PhaseNotStarted, LegacyKind: "timeout"}
@@ -155,42 +150,41 @@ func (p *launchPolicy) run(ctx context.Context, c Config, r Request, pick *Optio
 		if ctx.Err() != nil {
 			return w, ClassifiedFailure{Cause: CauseTimeout, Scope: ScopeModel, Phase: workerExecPhase(w, w.answer+"\n"+w.errText), LegacyKind: "timeout"}
 		}
-		// Classify the decoded text first: JSON metadata can contain numbers like 503.
+		// Classify decoded text first: JSON metadata can contain numbers like 503.
 		cf := classifyWorkerFailure(c, w, r.ResumeOnTransient)
 		if p.jsonResult {
 			w.answer = w.out
 		}
-		switch cf.Cause {
-		case CauseRefusal:
+		if cf.Cause == CauseRefusal {
 			w.status = ExitRefusal
-		case CauseTransient:
-			w.status = ExitTransient
-			if p.retries >= r.MaxRetries {
-				return w, cf
-			}
-			if validSessionID(w.session) && w.session != session {
-				session = w.session
-				resumable = true
-			} else if acted && session != "" {
-				resumable = true
-			}
-			if resumable {
-				args = append(slices.Clone(p.args), "--resume", session)
-				prompt = "Continue from the interrupted turn without repeating completed work."
-			} else if acted {
-				return w, cf
-			}
-			select {
-			case <-ctx.Done():
-				return w, ClassifiedFailure{Cause: CauseTimeout, Scope: ScopeModel, Phase: cf.Phase, LegacyKind: "timeout"}
-			case <-retryAfter(time.Second << min(p.retries, 5)):
-				p.retries++
-			}
-			if stop := p.check(); stop != nil {
-				return workerRun{status: stop.Status, errText: stop.Err}, ClassifiedFailure{Cause: "admission", Scope: ScopeNone, Phase: cf.Phase, LegacyKind: "admission"}
-			}
-			continue
+			return w, cf
 		}
-		return w, cf
+		if cf.Cause != CauseTransient {
+			return w, cf
+		}
+		w.status = ExitTransient
+		if p.retries >= r.MaxRetries {
+			return w, cf
+		}
+		if validSessionID(w.session) && w.session != session {
+			session, resumable = w.session, true
+		} else if acted && session != "" {
+			resumable = true
+		}
+		if resumable {
+			args = append(slices.Clone(p.args), "--resume", session)
+			prompt = "Continue from the interrupted turn without repeating completed work."
+		} else if acted {
+			return w, cf
+		}
+		select {
+		case <-ctx.Done():
+			return w, ClassifiedFailure{Cause: CauseTimeout, Scope: ScopeModel, Phase: cf.Phase, LegacyKind: "timeout"}
+		case <-retryAfter(time.Second << min(p.retries, 5)):
+			p.retries++
+		}
+		if stop := p.check(); stop != nil {
+			return workerRun{status: stop.Status, errText: stop.Err}, ClassifiedFailure{Cause: "admission", Scope: ScopeNone, Phase: cf.Phase, LegacyKind: "admission"}
+		}
 	}
 }

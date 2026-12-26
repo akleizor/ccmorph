@@ -89,6 +89,17 @@ Dispatches run unbounded by default; an outer scheduler may set CCMORPH_DEADLINE
   --explain     with --dry-run: print the shortlist and every dropped model
 `
 
+var (
+	retiredVerbs = map[string]string{
+		"enable":  "'enable' was replaced by: ccmorph router on <profile>",
+		"disable": "'disable' was replaced by: ccmorph router off <profile>",
+		"accept":  "'accept' moved to: ccmorph router report accept ID pass|fail [--by SIGNAL]",
+	}
+	hookHandlers = map[string]func(io.Reader, io.Writer){
+		"pre": PreToolUse, "post": PostToolUse, "post-failure": PostToolUseFailure, "stop": SubagentStop,
+	}
+)
+
 // Main is `ccmorph router ...`. stdin carries the prompt for dispatch when no
 // words do, and the event for the hooks.
 func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -96,92 +107,71 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		verb, args = args[0], args[1:]
 	}
+	if msg, ok := retiredVerbs[verb]; ok {
+		return errf(stderr, 2, "%s", msg)
+	}
 	switch verb {
 	case "setup":
 		return routerSetup(args, stdin, stdout, stderr)
 	case "set":
 		return routerSet(args, stdout, stderr)
 	case "on", "off":
-		on := verb == "on"
-		if len(args) == 0 {
-			if err := SetEnabled(on); err != nil {
-				return fail(stderr, err)
-			}
-			if !on {
-				fmt.Fprintln(stdout, "Router off. New sessions start without it.")
-				return 0
-			}
-			fmt.Fprintln(stdout, "Router on. New sessions route subagents; open sessions keep running as they started.")
-			// Routing across no profiles is no routing at all (GH-1032).
-			if len(profileNames()) == 0 {
-				fmt.Fprintln(stdout, "No profiles yet, so the router has nothing to route. Add one with ccmorph add.")
-			}
-			return 0
-		}
-		if strings.HasPrefix(args[0], "-") {
-			return refuse(stderr, args[0])
-		}
-		if len(args) > 1 {
-			return refuse(stderr, args[1])
-		}
-		name := args[0]
-		if !knownRouterProfile(name) {
-			return fail(stderr, fmt.Sprintf("unknown profile '%s'", name))
-		}
-		if err := SetProfileEnabled(name, on); err != nil {
-			return fail(stderr, err)
-		}
-		state := "disabled"
-		if on {
-			state = "enabled"
-		}
-		fmt.Fprintf(stdout, "%s %s for routing.\n", name, state)
-		return 0
-	case "enable":
-		fmt.Fprintln(stderr, "ccmorph: router: 'enable' was replaced by: ccmorph router on <profile>")
-		return 2
-	case "disable":
-		fmt.Fprintln(stderr, "ccmorph: router: 'disable' was replaced by: ccmorph router off <profile>")
-		return 2
+		return routerToggle(verb == "on", args, stdout, stderr)
 	case "status":
-		refresh := false
-		for _, a := range args {
-			if a != "--refresh" {
-				return refuse(stderr, a)
-			}
-			refresh = true
+		var refresh bool
+		if _, _, _, code := parseFlags(args, stdout, stderr, flagSpec{bools: map[string]*bool{"--refresh": &refresh}}); code != 0 {
+			return max(0, code)
 		}
 		return statusWith(stdout, stderr, refresh)
 	case "_refresh":
 		return runBackgroundRefresh()
 	case "dispatch":
 		return task(args, stdin, stdout, stderr)
-	case "accept":
-		fmt.Fprintln(stderr, "ccmorph: router: 'accept' moved to: ccmorph router report accept ID pass|fail [--by SIGNAL]")
-		return 2
 	case "report":
 		if len(args) > 0 && args[0] == "accept" {
 			return accept(args[1:], stdout, stderr)
 		}
 		return report(args, stdout, stderr)
 	case "hook":
-		event := ""
 		if len(args) > 0 {
-			event = args[0]
-		}
-		switch event {
-		case "pre":
-			PreToolUse(stdin, stdout)
-		case "post":
-			PostToolUse(stdin, stdout)
-		case "post-failure":
-			PostToolUseFailure(stdin, stdout)
-		case "stop":
-			SubagentStop(stdin, stdout)
+			if fn := hookHandlers[args[0]]; fn != nil {
+				fn(stdin, stdout)
+			}
 		}
 		return 0 // a hook never fails the tool call
 	}
 	return refuse(stderr, verb)
+}
+
+func routerToggle(on bool, args []string, stdout, stderr io.Writer) int {
+	pos, _, _, code := parseFlags(args, stdout, stderr, flagSpec{pos: 1})
+	if code != 0 {
+		return max(0, code)
+	}
+	if len(pos) == 0 {
+		if err := SetEnabled(on); err != nil {
+			return fail(stderr, err)
+		}
+		if !on {
+			fmt.Fprintln(stdout, "Router off. New sessions start without it.")
+			return 0
+		}
+		fmt.Fprintln(stdout, "Router on. New sessions route subagents; open sessions keep running as they started.")
+		// Routing across no profiles is no routing at all (GH-1032).
+		if len(profileNames()) == 0 {
+			fmt.Fprintln(stdout, "No profiles yet, so the router has nothing to route. Add one with ccmorph add.")
+		}
+		return 0
+	}
+	name := pos[0]
+	if !knownRouterProfile(name) {
+		return errf(stderr, 1, "unknown profile '%s'", name)
+	}
+	if err := SetProfileEnabled(name, on); err != nil {
+		return fail(stderr, err)
+	}
+	fmt.Fprintf(stdout, "%s %s for routing.\n", name, pickStr(on, "enabled", "disabled"))
+	return 0
 }
 
 func fail(w io.Writer, msg ...any) int {
@@ -189,45 +179,117 @@ func fail(w io.Writer, msg ...any) int {
 	return 1
 }
 
-func usageErr(w io.Writer, format string, args ...any) int {
+func errf(w io.Writer, code int, format string, args ...any) int {
 	fmt.Fprintf(w, "ccmorph: router: "+format+"\n", args...)
+	return code
+}
+
+func usageErr(w io.Writer, format string, args ...any) int {
+	errf(w, 2, format, args...)
 	fmt.Fprintln(w, "usage: "+Usage)
 	return 2
 }
 
 // refuse names an unexpected word with the usage line before acting (#784).
 func refuse(stderr io.Writer, word string) int {
-	if strings.HasPrefix(word, "-") {
-		return usageErr(stderr, "unknown option '%s'", word)
-	}
-	return usageErr(stderr, "unexpected argument '%s'", word)
+	kind := pickStr(strings.HasPrefix(word, "-"), "unknown option", "unexpected argument")
+	return usageErr(stderr, "%s '%s'", kind, word)
 }
 
-func nextFlagValue(args []string, i *int, stderr io.Writer, flag string, dashDashMissing, emptyMissing bool) (string, int) {
-	if *i+1 >= len(args) || dashDashMissing && args[*i+1] == "--" || emptyMissing && args[*i+1] == "" {
-		return "", usageErr(stderr, "%s needs a value", flag)
+func pickStr(cond bool, yes, no string) string {
+	if cond {
+		return yes
 	}
-	if strings.HasPrefix(args[*i+1], "-") {
-		return "", usageErr(stderr, "%s needs a value, not the option '%s'", flag, args[*i+1])
-	}
-	*i++
-	return args[*i], 0
+	return no
 }
+
+// flagSpec describes a subcommand's CLI flags for parseFlags.
+type flagSpec struct {
+	vals    map[string]*string
+	parse   map[string]func(string) int
+	bools   map[string]*bool
+	actions map[string]func()
+	help    string
+	noDash  bool   // reject "--" as a flag value
+	noEmpty string // single flag that rejects "" as a value
+	pos     int    // 0: none, 1: at most one, 2: any
+	splitDD bool   // stop at "--" and return trailing args as rest
+}
+
+// parseFlags parses args against spec; code -1 means help was printed (exit 0).
+func parseFlags(args []string, stdout, stderr io.Writer, spec flagSpec) (words, rest []string, seen map[string]bool, code int) {
+	seen = map[string]bool{}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if spec.splitDD && a == "--" {
+			return words, args[i+1:], seen, 0
+		}
+		if spec.help != "" && (a == "-h" || a == "--help") {
+			fmt.Fprint(stdout, spec.help)
+			return nil, nil, seen, -1
+		}
+		if dst, isVal := spec.vals[a]; isVal || spec.parse[a] != nil {
+			if i+1 >= len(args) || spec.noDash && args[i+1] == "--" || a == spec.noEmpty && args[i+1] == "" {
+				return nil, nil, seen, usageErr(stderr, "%s needs a value", a)
+			}
+			if strings.HasPrefix(args[i+1], "-") {
+				return nil, nil, seen, usageErr(stderr, "%s needs a value, not the option '%s'", a, args[i+1])
+			}
+			i++
+			if isVal {
+				*dst = args[i]
+			} else if code := spec.parse[a](args[i]); code != 0 {
+				return nil, nil, seen, code
+			}
+			seen[a] = true
+			continue
+		}
+		if dst, ok := spec.bools[a]; ok {
+			*dst, seen[a] = true, true
+			continue
+		}
+		if fn, ok := spec.actions[a]; ok {
+			fn()
+			seen[a] = true
+			continue
+		}
+		if strings.HasPrefix(a, "-") || spec.pos == 0 || spec.pos == 1 && len(words) > 0 {
+			return nil, nil, seen, refuse(stderr, a)
+		}
+		words = append(words, a)
+	}
+	return words, nil, seen, 0
+}
+
+func loadRouterState(stderr io.Writer, refresh, withPath bool) (Config, []Profile, []string, float64, bool) {
+	c, err := LoadConfig()
+	if err != nil {
+		msg := err.Error()
+		if withPath {
+			msg = ConfigPath() + ": " + msg
+		}
+		fail(stderr, msg)
+		return Config{}, nil, nil, 0, false
+	}
+	ps, notes := Profiles(c, refresh, !refresh, nil)
+	return c, ps, notes, nowSec(), true
+}
+
+func status(stdout, stderr io.Writer) int { return statusWith(stdout, stderr, false) }
 
 const (
 	notPaced        = "not quota-paced"
 	awaitingReading = "no quota reading yet"
 )
 
-func noPace(p Profile) string {
-	if p.Class == "subscription" || p.Class == "budget" {
-		return awaitingReading
+func paceText(p Profile, now float64, withAge bool) string {
+	if r, lam, win, known := runwayOf(p, now, ""); known {
+		if withAge {
+			return fmt.Sprintf("R %.2f (%s) · λ %.2f%s", r, win, lam, formatAge(p.QuotaReadAt, now))
+		}
+		return fmt.Sprintf("R %.2f (%s, λ %.2f)", r, win, lam)
 	}
-	return notPaced
-}
-
-func status(stdout, stderr io.Writer) int {
-	return statusWith(stdout, stderr, false)
+	return pickStr(p.Class == "subscription" || p.Class == "budget", awaitingReading, notPaced)
 }
 
 func formatAge(readAt, now float64) string {
@@ -244,11 +306,7 @@ func formatAge(readAt, now float64) string {
 	case age < 86400:
 		unit, div = "h", 3600
 	}
-	stale := ""
-	if float64(age) >= quotaTTL {
-		stale = "stale "
-	}
-	return fmt.Sprintf(" (%s%d%s ago)", stale, age/div, unit)
+	return fmt.Sprintf(" (%s%d%s ago)", pickStr(float64(age) >= quotaTTL, "stale ", ""), age/div, unit)
 }
 
 func profileMark(reserved, enabled bool, authErr, probeErr string, unavailUntil, now float64) string {
@@ -266,55 +324,38 @@ func profileMark(reserved, enabled bool, authErr, probeErr string, unavailUntil,
 }
 
 func statusWith(stdout, stderr io.Writer, refresh bool) int {
-	c, err := LoadConfig()
-	if err != nil {
-		return fail(stderr, ConfigPath()+":", err)
-	}
-	state := "off"
-	if c.Enabled {
-		state = "on"
-	}
-	fmt.Fprintf(stdout, "Router %s (%s)\n", state, ConfigPath())
 	// status never blocks unless --refresh is requested; stale paced profiles
 	// trigger a detached background refresh.
-	ps, notes := Profiles(c, refresh, !refresh, nil)
-	now := nowSec()
+	c, ps, notes, now, ok := loadRouterState(stderr, refresh, true)
+	if !ok {
+		return 1
+	}
+	fmt.Fprintf(stdout, "Router %s (%s)\n", pickStr(c.Enabled, "on", "off"), ConfigPath())
 	if len(ps) > 0 {
 		fmt.Fprintf(stdout, "  %-14s %-12s %s\n", "profile", "class", "pace")
 	}
 	poolCount := map[string]int{}
 	for _, p := range ps {
-		if p.Conf != "" && p.Conf != p.Name {
-			poolCount[p.Conf]++
+		if p.ConfName() != p.Name {
+			poolCount[p.ConfName()]++
 		}
 	}
 	printedParent := map[string]bool{}
 	notPacedRow, awaitingRow := false, false
 	for _, p := range ps {
-		isPoolRow := p.Conf != "" && p.Conf != p.Name
-		if isPoolRow && !printedParent[p.Conf] {
-			printedParent[p.Conf] = true
-			base := c.Profiles[p.Conf]
-			parentMark := profileMark(base.Reserved, !base.Disabled, p.AuthError, p.ProbeError, unavailableUntil(p.Conf), now)
-			fmt.Fprintf(stdout, "  %-14s %-12s (%d pools)%s\n", p.Conf, p.Class, poolCount[p.Conf], parentMark)
+		conf := p.ConfName()
+		isPoolRow := conf != p.Name
+		if isPoolRow && !printedParent[conf] {
+			printedParent[conf] = true
+			base := c.Profiles[conf]
+			parentMark := profileMark(base.Reserved, !base.Disabled, p.AuthError, p.ProbeError, unavailableUntil(conf), now)
+			fmt.Fprintf(stdout, "  %-14s %-12s (%d pools)%s\n", conf, p.Class, poolCount[conf], parentMark)
 		}
+		pace := paceText(p, now, true)
+		notPacedRow = notPacedRow || pace == notPaced
+		awaitingRow = awaitingRow || pace == awaitingReading
 		mark := profileMark(p.Reserved, p.Enabled, p.AuthError, p.ProbeError, p.UnavailableUntil, now)
-		pace := noPace(p)
-		if r, lam, win, known := runwayOf(p, now, ""); known {
-			pace = fmt.Sprintf("R %.2f (%s) · λ %.2f%s", r, win, lam, formatAge(p.QuotaReadAt, now))
-		} else {
-			switch pace {
-			case notPaced:
-				notPacedRow = true
-			case awaitingReading:
-				awaitingRow = true
-			}
-		}
-		if isPoolRow {
-			fmt.Fprintf(stdout, "    %-12s %-12s %s%s\n", p.Name, p.Class, pace, mark)
-		} else {
-			fmt.Fprintf(stdout, "  %-14s %-12s %s%s\n", p.Name, p.Class, pace, mark)
-		}
+		fmt.Fprintf(stdout, pickStr(isPoolRow, "    %-12s %-12s %s%s\n", "  %-14s %-12s %s%s\n"), p.Name, p.Class, pace, mark)
 	}
 	if len(ps) > 0 {
 		statusDecision(stdout, c, ps, now, refresh)
@@ -331,18 +372,17 @@ func statusWith(stdout, stderr io.Writer, refresh bool) int {
 // formatOptionMetrics formats the scoring breakdown fields of one option
 // without its profile/model prefix.
 func formatOptionMetrics(o Option) string {
-	lamStr := fmt.Sprintf("λ %.2f", o.Lambda)
+	line := fmt.Sprintf("λ %.2f", o.Lambda)
 	switch {
 	case o.RunwayWindow != "":
-		lamStr = fmt.Sprintf("λ %.2f (%s R %.2f)", o.Lambda, o.RunwayWindow, o.Runway)
+		line = fmt.Sprintf("λ %.2f (%s R %.2f)", o.Lambda, o.RunwayWindow, o.Runway)
 	case o.Class == "free":
-		lamStr = "λ 0.00 (free)"
+		line = "λ 0.00 (free)"
 	case o.Class == "api":
-		lamStr = "λ 1.00 (api)"
+		line = "λ 1.00 (api)"
 	case o.QuotaUnknown:
-		lamStr = fmt.Sprintf("λ %.2f (unread)", o.Lambda)
+		line = fmt.Sprintf("λ %.2f (unread)", o.Lambda)
 	}
-	line := lamStr
 	if o.BenchmarkMetric != "" {
 		return line + " · " + o.Reason
 	}
@@ -359,9 +399,7 @@ func formatOptionMetrics(o Option) string {
 }
 
 // formatOptionLine prints one option's full scoring breakdown so every pick is
-// transparent from --explain and status:
-//
-//	codex · gpt-6.1-terra · λ 0.00 (7d R 1.22) · $0.000 + 6.5 min · r 0.94 × q 0.67 · $0.520/pass · tie → runway
+// transparent from --explain and status.
 func formatOptionLine(o Option) string {
 	return fmt.Sprintf("%s · %s · %s", o.RouterProfile(), o.Model, formatOptionMetrics(o))
 }
@@ -377,6 +415,7 @@ func statusDecision(w io.Writer, c Config, ps []Profile, now float64, refresh bo
 	index := loadBenchmarks(c, refresh)
 	pin := index.taskPin(c, task, Request{})
 	if index != nil && pin.floor == nil {
+	outer:
 		for _, tier := range []string{"", "mid", "small", "top"} {
 			for _, domain := range Domains {
 				if (tier == "") == IsTiered(domain) {
@@ -385,31 +424,25 @@ func statusDecision(w io.Writer, c Config, ps []Profile, now float64, refresh bo
 				candidate := Task{Domain: domain, Tier: tier}
 				if p := index.taskPin(c, candidate, Request{}); p.floor != nil {
 					task, pin = candidate, p
-					break
+					break outer
 				}
-			}
-			if pin.floor != nil {
-				break
 			}
 		}
 	}
-	labels := labeler(c, ps, nil, time.Time{}, true)
-	opts, _, err := Options(task, ps, labels, c.Domains, now, pin)
+	opts, _, err := Options(task, ps, labeler(c, ps, nil, time.Time{}, true), c.Domains, now, pin)
 	pick := "none — no matching profile"
 	if err == nil {
 		if shortlist := rankCandidates(task, opts, c, pin, stats); len(shortlist) > 0 {
 			pick = formatOptionLine(shortlist[0])
 		}
 	}
-	word := "first pick now"
-	if !c.Enabled {
-		word = "first pick if enabled"
-	}
+	word := pickStr(c.Enabled, "first pick now", "first pick if enabled")
+	order := "configured model order → lowest expected $/pass = (λ·price·tokens + time_value·(T+cold)) / (r·q); ties within max($0.01, 5%) go to largest runway R, then family rank, then warm cache."
 	if pin.floor != nil {
-		fmt.Fprintf(w, "  %s\n  picks in order: configured model order → quota pace and class → lowest cost → highest score.\n  %s (%s, no decider): %s\n", pin.floor.description(), word, task.Label(), pick)
-		return
+		fmt.Fprintf(w, "  %s\n", pin.floor.description())
+		order = "configured model order → quota pace and class → lowest cost → highest score."
 	}
-	fmt.Fprintf(w, "  picks in order: configured model order → lowest expected $/pass = (λ·price·tokens + time_value·(T+cold)) / (r·q); ties within max($0.01, 5%%) go to largest runway R, then family rank, then warm cache.\n  %s (writing, no decider): %s\n", word, pick)
+	fmt.Fprintf(w, "  picks in order: %s\n  %s (%s, no decider): %s\n", order, word, task.Label(), pick)
 }
 
 // statusLegend defines the words status's table prints, so the table reads
@@ -437,65 +470,34 @@ func statusLegend(w io.Writer, notPacedRow, awaitingRow bool) {
 
 func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var r Request
-	var words []string
-	retries := "2"
-	var retryFlag bool
-	asJSON, explain, dryRun, cwd := false, false, false, ""
-	values := map[string]*string{
-		"--effort": &r.Effort, "--domain": &r.Domain, "--lang": &r.Lang, "--tier": &r.Tier,
-		"--profile": &r.Profile, "--model": &r.Model, "--family": &r.Family,
-		"--cwd": &cwd, "--id": &r.ID, "--max-retries": &retries, "--budget": &r.BudgetUSD,
+	retries, asJSON, explain, dryRun, cwd := "2", false, false, false, ""
+	words, rest, seen, code := parseFlags(args, stdout, stderr, flagSpec{
+		vals: map[string]*string{
+			"--effort": &r.Effort, "--domain": &r.Domain, "--lang": &r.Lang, "--tier": &r.Tier,
+			"--profile": &r.Profile, "--model": &r.Model, "--family": &r.Family,
+			"--cwd": &cwd, "--id": &r.ID, "--max-retries": &retries, "--budget": &r.BudgetUSD,
+		},
+		bools: map[string]*bool{
+			"--resume-on-transient": &r.ResumeOnTransient, "--dry-run": &dryRun, "--json": &asJSON,
+			"--explain": &explain, "--no-decider": &r.NoDecider, "--refresh": &r.Refresh,
+		},
+		help: TaskHelp, noDash: true, noEmpty: "--budget", pos: 2, splitDD: true,
+	})
+	if code != 0 {
+		return max(0, code)
 	}
-	bools := map[string]*bool{
-		"--resume-on-transient": &r.ResumeOnTransient,
-		"--dry-run":             &dryRun,
-		"--json":                &asJSON,
-		"--explain":             &explain,
-		"--no-decider":          &r.NoDecider,
-		"--refresh":             &r.Refresh,
-	}
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if dst, ok := values[a]; ok {
-			retryFlag = retryFlag || a == "--max-retries"
-			v, code := nextFlagValue(args, &i, stderr, a, true, a == "--budget")
-			if code != 0 {
-				return code
-			}
-			*dst = v
-			continue
-		}
-		if dst, ok := bools[a]; ok {
-			*dst = true
-			continue
-		}
-		switch a {
-		case "--": // the rest go to the worker's claude
-			r.ClaudeArgs = args[i+1:]
-			i = len(args)
-			if err := validateWorkerFlags(r.ClaudeArgs); err != nil {
-				fmt.Fprintln(stderr, "ccmorph: router:", err)
-				return 2
-			}
-		case "-h", "--help":
-			fmt.Fprint(stdout, TaskHelp)
-			return 0
-		default:
-			if strings.HasPrefix(a, "-") {
-				return refuse(stderr, a)
-			}
-			words = append(words, a)
+	if r.ClaudeArgs = rest; rest != nil {
+		if err := validateWorkerFlags(r.ClaudeArgs); err != nil {
+			return errf(stderr, 2, "%v", err)
 		}
 	}
-	if retryFlag && !r.ResumeOnTransient {
-		fmt.Fprintln(stderr, "ccmorph: router: --max-retries requires --resume-on-transient")
-		return 2
+	if seen["--max-retries"] && !r.ResumeOnTransient {
+		return errf(stderr, 2, "--max-retries requires --resume-on-transient")
 	}
 	if r.ResumeOnTransient {
 		n, err := strconv.Atoi(retries)
 		if err != nil || n < 0 {
-			fmt.Fprintln(stderr, "ccmorph: router: --max-retries needs a non-negative integer")
-			return 2
+			return errf(stderr, 2, "--max-retries needs a non-negative integer")
 		}
 		r.MaxRetries = n
 	}
@@ -509,8 +511,7 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return usageErr(stderr, "dispatch needs a task: give it as words or on stdin")
 	}
 	if err := r.validateDomainTier(); err != nil {
-		fmt.Fprintln(stderr, "ccmorph: router:", err)
-		return 2
+		return errf(stderr, 2, "%v", err)
 	}
 	if !dryRun {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
@@ -520,10 +521,10 @@ func task(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		o := Dispatch(ctx, r, cwd)
 		fmt.Fprint(stdout, o.Out)
 		for _, h := range o.Hints {
-			fmt.Fprintln(stderr, "ccmorph: router: "+h)
+			errf(stderr, 0, "%s", h)
 		}
 		if o.Err != "" {
-			fmt.Fprintln(stderr, "ccmorph: router: "+o.Err)
+			errf(stderr, 0, "%s", o.Err)
 		}
 		if o.Aborted {
 			return 130
@@ -576,20 +577,11 @@ func show(w io.Writer, d Decision, explain bool) {
 // merged PR, a passing test run. This is an audit record, not a ranking signal.
 func accept(args []string, stdout, stderr io.Writer) int {
 	by := ""
-	var words []string
-	for i := 0; i < len(args); i++ {
-		switch a := args[i]; {
-		case a == "--by":
-			v, code := nextFlagValue(args, &i, stderr, a, true, false)
-			if code != 0 {
-				return code
-			}
-			by = v
-		case strings.HasPrefix(a, "-"):
-			return refuse(stderr, a)
-		default:
-			words = append(words, a)
-		}
+	words, _, _, code := parseFlags(args, stdout, stderr, flagSpec{
+		vals: map[string]*string{"--by": &by}, noDash: true, pos: 2,
+	})
+	if code != 0 {
+		return max(0, code)
 	}
 	if len(words) != 2 || words[1] != "pass" && words[1] != "fail" {
 		fmt.Fprintln(stderr, "usage: ccmorph router report accept ID pass|fail [--by SIGNAL]")
@@ -607,13 +599,12 @@ func accept(args []string, stdout, stderr io.Writer) int {
 	id := words[0]
 	found, err := ledgerRewrite(id, func(r Row) bool { return r["caller_id"] == id || r["id"] == id }, true, fields)
 	if err != nil {
-		return fail(stderr, fmt.Sprintf("could not record %s: %v", id, err))
+		return errf(stderr, 1, "could not record %s: %v", id, err)
 	}
 	if !found {
 		// Locate the ledger and the command that prints its ids (GH-1032).
-		fmt.Fprintf(stderr, "ccmorph: router: no route %s in the ledger (%s)\n", id, ledgerPath())
-		fmt.Fprintln(stderr, "ccmorph: router: route ids are printed by ccmorph router report")
-		return 1
+		errf(stderr, 1, "no route %s in the ledger (%s)", id, ledgerPath())
+		return errf(stderr, 1, "route ids are printed by ccmorph router report")
 	}
 	fmt.Fprintf(stdout, "Route %s: accepted %s.\n", id, words[1])
 	return 0
@@ -630,81 +621,38 @@ func firstStr(r Row, keys ...string) string {
 
 // report checks real traffic against the router's promises; non-zero when one fails.
 func report(args []string, stdout, stderr io.Writer) int {
-	since := "24h"
-	refresh := false
-	for i := 0; i < len(args); i++ {
-		if args[i] == "--refresh" {
-			refresh = true
-			continue
-		}
-		if args[i] != "--since" {
-			return refuse(stderr, args[i])
-		}
-		v, code := nextFlagValue(args, &i, stderr, "--since", true, false)
-		if code != 0 {
-			return code
-		}
-		since = v
+	since, refresh := "24h", false
+	if _, _, _, code := parseFlags(args, stdout, stderr, flagSpec{
+		vals: map[string]*string{"--since": &since}, bools: map[string]*bool{"--refresh": &refresh}, noDash: true,
+	}); code != 0 {
+		return max(0, code)
 	}
 	m := sinceRe.FindStringSubmatch(since)
 	if m == nil {
-		fmt.Fprintln(stderr, "ccmorph: router: --since is a duration such as 24h, 30m or 7d")
-		return 2
+		return errf(stderr, 2, "--since is a duration such as 24h, 30m or 7d")
 	}
 	n, _ := strconv.ParseFloat(m[1], 64)
-	cut := nowSec() - n*map[string]float64{"h": 3600, "m": 60, "d": 86400}[m[2]]
-	c, err := LoadConfig()
-	if err != nil {
-		return fail(stderr, err)
+	_, ps, _, now, ok := loadRouterState(stderr, refresh, false)
+	if !ok {
+		return 1
 	}
-	ps, _ := Profiles(c, refresh, !refresh, nil)
+	cut := now - n*map[string]float64{"h": 3600, "m": 60, "d": 86400}[m[2]]
 	reg := loadPoolRegistry()
+	ledgerRows := readRows(ledgerPath())
 	var rows []Row
 	calls := map[string]int{}
-	ledgerRows := readRows(ledgerPath())
-	for _, r := range ledgerRows {
-		if ts, _ := r["ts"].(float64); ts >= cut {
-			rows = append(rows, r)
-			id := rowPoolFrom(reg, r)
-			if id == "" {
-				id = fmt.Sprint(r["profile"])
-			}
-			calls[id]++
-		}
-	}
-	var failures []string
-	now := nowSec()
-	// A missing or empty ledger has no traffic to check: a fresh router's
-	// subscriptions have taken no calls because nothing ran yet, not because
-	// routing starved them. Once the ledger holds any route, the no-calls
-	// promise applies to enabled subscriptions that have available runway.
-	haveLedgerData := len(ledgerRows) > 0
-	fmt.Fprintln(stdout, "profile      calls runway")
-	for _, p := range ps {
-		pace := noPace(p)
-		r, lam, win, known := runwayOf(p, now, "")
-		if known {
-			pace = fmt.Sprintf("R %.2f (%s, λ %.2f)", r, win, lam)
-		}
-		fmt.Fprintf(stdout, "%-12s %5d %s\n", p.Name, calls[p.Name], pace)
-		switch {
-		case p.Reserved && calls[p.Name] > 0:
-			failures = append(failures, "reserved profile "+p.Name+" took calls")
-		case !p.Reserved && p.Enabled && p.Class == "subscription":
-			// Only flag starvation when the subscription has quota behind pace
-			// (R >= 1 or unread) and took zero calls while traffic ran.
-			if haveLedgerData && calls[p.Name] == 0 && (!known || r >= 1.0) {
-				failures = append(failures, "subscription "+p.Name+" took no calls")
-			}
-		}
-	}
 	// Group finished attempts by logical dispatch_id (falling back to each row's
 	// own id for legacy rows and hook rows) so failover retries that succeed do
 	// not inflate logical failure rate, while attempt totals remain visible.
-	completedByDispatch := make(map[string]bool)
+	completedByDispatch := map[string]bool{}
 	causeCounts := map[string]int{}
 	totalAttempts, failedAttempts := 0, 0
-	for _, r := range rows {
+	for _, r := range ledgerRows {
+		if ts, _ := r["ts"].(float64); ts < cut {
+			continue
+		}
+		rows = append(rows, r)
+		calls[cmp.Or(rowPoolFrom(reg, r), fmt.Sprint(r["profile"]))]++
 		if r["outcome"] == nil {
 			continue
 		}
@@ -715,11 +663,26 @@ func report(args []string, stdout, stderr io.Writer) int {
 				causeCounts[cause]++
 			}
 		}
-		key := firstStr(r, "dispatch_id", "id")
-		if key == "" {
-			key = fmt.Sprintf("row-%d", totalAttempts)
-		}
+		key := cmp.Or(firstStr(r, "dispatch_id", "id"), fmt.Sprintf("row-%d", totalAttempts))
 		completedByDispatch[key] = completedByDispatch[key] || r["outcome"] == "completed"
+	}
+	var failures []string
+	// A missing or empty ledger has no traffic to check: a fresh router's
+	// subscriptions have taken no calls because nothing ran yet, not because
+	// routing starved them. Once the ledger holds any route, the no-calls
+	// promise applies to enabled subscriptions that have available runway.
+	haveLedgerData := len(ledgerRows) > 0
+	fmt.Fprintln(stdout, "profile      calls runway")
+	for _, p := range ps {
+		r, _, _, known := runwayOf(p, now, "")
+		fmt.Fprintf(stdout, "%-12s %5d %s\n", p.Name, calls[p.Name], paceText(p, now, false))
+		switch {
+		case p.Reserved && calls[p.Name] > 0:
+			failures = append(failures, "reserved profile "+p.Name+" took calls")
+		case !p.Reserved && p.Enabled && p.Class == "subscription" && haveLedgerData && calls[p.Name] == 0 && (!known || r >= 1.0):
+			// Only flag starvation when the subscription has quota behind pace (R >= 1 or unread) and took zero calls while traffic ran.
+			failures = append(failures, "subscription "+p.Name+" took no calls")
+		}
 	}
 	finished, failed := len(completedByDispatch), 0
 	for _, completed := range completedByDispatch {
@@ -730,12 +693,10 @@ func report(args []string, stdout, stderr io.Writer) int {
 	if failed*5 > finished {
 		failures = append(failures, fmt.Sprintf("%d/%d finished routes failed (exceeds 20%%)", failed, finished))
 	}
-	seen, bad, preflightRejected := 0, 0, 0
-	unroutedTotal, unroutedPinned := 0, 0
+	seen, bad, preflightRejected, unroutedTotal, unroutedPinned := 0, 0, 0, 0, 0
 	pinSources := map[string]int{}
 	for _, r := range readRows(filepath.Join(routerDir(), "outcomes.jsonl")) {
-		ts, _ := r["ts"].(float64)
-		if ts < cut {
+		if ts, _ := r["ts"].(float64); ts < cut {
 			continue
 		}
 		switch r["event"] {
@@ -750,11 +711,7 @@ func report(args []string, stdout, stderr io.Writer) int {
 			unroutedTotal++
 			if r["reason"] == "pinned" {
 				unroutedPinned++
-				src, _ := r["pin_source"].(string)
-				if src == "" {
-					src = "unknown"
-				}
-				pinSources[src]++
+				pinSources[cmp.Or(firstStr(r, "pin_source"), "unknown")]++
 			}
 		}
 	}
@@ -792,16 +749,12 @@ func report(args []string, stdout, stderr io.Writer) int {
 func formatCountMap(m map[string]int) string {
 	keys := slices.Collect(maps.Keys(m))
 	slices.SortFunc(keys, func(a, b string) int {
-		if m[a] != m[b] {
-			return m[b] - m[a]
-		}
-		return strings.Compare(a, b)
+		return cmp.Or(m[b]-m[a], strings.Compare(a, b))
 	})
-	parts := make([]string, len(keys))
 	for i, k := range keys {
-		parts[i] = fmt.Sprintf("%s=%d", k, m[k])
+		keys[i] = fmt.Sprintf("%s=%d", k, m[k])
 	}
-	return strings.Join(parts, ", ")
+	return strings.Join(keys, ", ")
 }
 
 // reportLegend defines report's columns and both ways a profile has no runway
@@ -832,32 +785,20 @@ func recentRoutes(w io.Writer, rows []Row) {
 		fmt.Fprintln(w, "  none in this window")
 	}
 	for _, r := range sorted[:min(10, len(sorted))] {
-		domain, _ := r["domain"].(string)
-		tier, _ := r["tier"].(string)
-		fmt.Fprintf(w, "  %s  %s/%s  %s  %s\n", routeName(r), r["profile"], r["model"], (Task{Domain: domain, Tier: tier}).Label(), acceptedWord(r))
+		id := cmp.Or(firstStr(r, "caller_id"), fmt.Sprint(r["id"]))
+		label := (Task{Domain: firstStr(r, "domain"), Tier: firstStr(r, "tier")}).Label()
+		fmt.Fprintf(w, "  %s  %s/%s  %s  %s\n", id, r["profile"], r["model"], label, acceptedWord(r))
 	}
 	fmt.Fprintln(w, "ledger: "+ledgerPath())
-}
-
-// routeName is the id accept takes: the caller's own --id when the row has
-// one, else the route's own.
-func routeName(r Row) string {
-	if id, ok := r["caller_id"].(string); ok && id != "" {
-		return id
-	}
-	return fmt.Sprint(r["id"])
 }
 
 // acceptedWord is what accept recorded for the route, or that none has.
 func acceptedWord(r Row) string {
 	word := "not accepted"
 	if pass, ok := r["accepted"].(bool); ok {
-		word = "accepted fail"
-		if pass {
-			word = "accepted pass"
-		}
+		word = pickStr(pass, "accepted pass", "accepted fail")
 	}
-	if by, ok := r["accepted_by"].(string); ok && by != "" {
+	if by := firstStr(r, "accepted_by"); by != "" {
 		word += " (by " + by + ")"
 	}
 	return word

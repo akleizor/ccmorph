@@ -42,8 +42,7 @@ Interactive 3-step setup for the subagent router:
 
 // parseClassifier validates a "<profile>[:<model>]" or "off"/"none" spec.
 func parseClassifier(spec string, names []string) (*ClassifierConfig, error) {
-	low := normChoice(spec)
-	if low == "off" || low == "none" {
+	if low := normChoice(spec); low == "off" || low == "none" {
 		return nil, nil
 	}
 	prof, mod, _ := strings.Cut(spec, ":")
@@ -57,60 +56,64 @@ func parseClassifier(spec string, names []string) (*ClassifierConfig, error) {
 	return cand, nil
 }
 
+func optStr(seen map[string]bool, key string, val *string) *string {
+	if seen[key] {
+		return val
+	}
+	return nil
+}
+
+func parseRuler(v string, rulers map[string]string, stderr io.Writer) int {
+	key, id, ok := strings.Cut(v, "=")
+	domain, tier, hasTier := strings.Cut(key, ":")
+	if hasTier && slices.Contains(Domains, domain) && !IsTiered(domain) {
+		return errf(stderr, 2, "domain %q is not tiered; use %s=MODEL", domain, domain)
+	}
+	valid := hasTier && IsTiered(domain) && slices.Contains(Tiers, tier) ||
+		!hasTier && (slices.Contains(Tiers, key) || slices.Contains(Domains, key) && !IsTiered(key))
+	if !ok || !valid || strings.Contains(id, "=") || id != "" && benchmarkID(id) == "" {
+		return errf(stderr, 2, "--ruler needs flat-domain=MODEL, tier=MODEL or tiered-domain:tier=MODEL")
+	}
+	rulers[key] = id
+	return 0
+}
+
 func routerSet(args []string, stdout, stderr io.Writer) int {
-	var file, url *string
-	rulers := map[string]string{}
-	var profileName, classVal, classifierVal string
-	var setClass, setReserved, reservedVal, setClassifier bool
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		switch a {
-		case "-h", "--help":
-			fmt.Fprint(stdout, SetHelp)
-			return 0
-		case "--benchmarks-file", "--benchmarks-url", "--ruler", "--class", "--classifier":
-			v, code := nextFlagValue(args, &i, stderr, a, false, false)
-			if code != 0 {
-				return code
-			}
-			switch a {
-			case "--benchmarks-file":
-				file = &v
-			case "--benchmarks-url":
-				url = &v
-			case "--class":
-				classVal, setClass = strings.ToLower(v), true
-			case "--classifier":
-				classifierVal, setClassifier = v, true
-			case "--ruler":
-				key, id, ok := strings.Cut(v, "=")
-				domain, tier, hasTier := strings.Cut(key, ":")
-				if hasTier && slices.Contains(Domains, domain) && !IsTiered(domain) {
-					fmt.Fprintf(stderr, "ccmorph: router: domain %q is not tiered; use %s=MODEL\n", domain, domain)
-					return 2
-				}
-				valid := hasTier && IsTiered(domain) && slices.Contains(Tiers, tier) || !hasTier && (slices.Contains(Tiers, key) || slices.Contains(Domains, key) && !IsTiered(key))
-				if !ok || !valid || strings.Contains(id, "=") || id != "" && benchmarkID(id) == "" {
-					fmt.Fprintln(stderr, "ccmorph: router: --ruler needs flat-domain=MODEL, tier=MODEL or tiered-domain:tier=MODEL")
-					return 2
-				}
-				rulers[key] = id
-			}
-		case "--reserved":
-			setReserved, reservedVal = true, true
-		case "--no-reserved":
-			setReserved, reservedVal = true, false
-		default:
-			if strings.HasPrefix(a, "-") || profileName != "" {
-				return refuse(stderr, a)
-			}
-			profileName = a
+	var fileVal, urlVal, classVal, classifierVal string
+	rulers := make(map[string]string)
+	var setReserved, reservedVal bool
+	pos, _, seen, code := parseFlags(args, stdout, stderr, flagSpec{
+		vals: map[string]*string{
+			"--benchmarks-file": &fileVal, "--benchmarks-url": &urlVal,
+			"--class": &classVal, "--classifier": &classifierVal,
+		},
+		parse: map[string]func(string) int{"--ruler": func(v string) int { return parseRuler(v, rulers, stderr) }},
+		actions: map[string]func(){
+			"--reserved":    func() { setReserved, reservedVal = true, true },
+			"--no-reserved": func() { setReserved, reservedVal = true, false },
+		},
+		help: SetHelp, pos: 1,
+	})
+	if code != 0 {
+		return max(0, code)
+	}
+	profileName := ""
+	if len(pos) > 0 {
+		profileName = pos[0]
+	}
+	setClass, setClassifier := seen["--class"], seen["--classifier"]
+	classVal = strings.ToLower(classVal)
+	file, url := optStr(seen, "--benchmarks-file", &fileVal), optStr(seen, "--benchmarks-url", &urlVal)
+	helpErr := func(msg string) int {
+		if msg != "" {
+			errf(stderr, 2, "%s", msg)
 		}
+		fmt.Fprint(stderr, SetHelp)
+		return 2
 	}
 	if file != nil || url != nil || len(rulers) > 0 {
 		if profileName != "" || setClass || setReserved || setClassifier {
-			fmt.Fprint(stderr, SetHelp)
-			return 2
+			return helpErr("")
 		}
 		if err := setBenchmarks(file, url, rulers); err != nil {
 			return fail(stderr, err)
@@ -119,21 +122,16 @@ func routerSet(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if !setClass && !setReserved && !setClassifier {
-		fmt.Fprintln(stderr, "ccmorph: router: set needs --class, --reserved/--no-reserved, --classifier, --benchmarks-file, or --ruler")
-		fmt.Fprint(stderr, SetHelp)
-		return 2
+		return helpErr("set needs --class, --reserved/--no-reserved, --classifier, --benchmarks-file, or --ruler")
 	}
 	if (setClass || setReserved) && profileName == "" {
-		fmt.Fprintln(stderr, "ccmorph: router: set needs a profile name")
-		fmt.Fprint(stderr, SetHelp)
-		return 2
+		return helpErr("set needs a profile name")
 	}
 	if profileName != "" && !knownRouterProfile(profileName) {
-		return fail(stderr, fmt.Sprintf("unknown profile '%s'", profileName))
+		return errf(stderr, 1, "unknown profile '%s'", profileName)
 	}
 	if setClass && classVal != "auto" && !slices.Contains(ValidClasses, classVal) {
-		fmt.Fprintf(stderr, "ccmorph: router: --class must be one of %s or auto (got %q)\n", strings.Join(ValidClasses, ", "), classVal)
-		return 2
+		return errf(stderr, 2, "--class must be one of %s or auto (got %q)", strings.Join(ValidClasses, ", "), classVal)
 	}
 	var clsCfg *ClassifierConfig
 	if setClassifier {
@@ -147,16 +145,11 @@ func routerSet(args []string, stdout, stderr io.Writer) int {
 		var resPtr *bool
 		var parts []string
 		if setClass {
-			v := classVal
-			if v == "auto" {
-				v = ""
-			}
-			classPtr = &v
-			parts = append(parts, "class="+classVal)
+			v := pickStr(classVal == "auto", "", classVal)
+			classPtr, parts = &v, append(parts, "class="+classVal)
 		}
 		if setReserved {
-			resPtr = &reservedVal
-			parts = append(parts, map[bool]string{true: "reserved", false: "not reserved"}[reservedVal])
+			resPtr, parts = &reservedVal, append(parts, pickStr(reservedVal, "reserved", "not reserved"))
 		}
 		if err := SetProfileSettings(profileName, classPtr, resPtr); err != nil {
 			return fail(stderr, err)
@@ -167,13 +160,10 @@ func routerSet(args []string, stdout, stderr io.Writer) int {
 		if err := SetClassifier(clsCfg); err != nil {
 			return fail(stderr, err)
 		}
-		switch {
-		case clsCfg == nil:
+		if clsCfg == nil {
 			fmt.Fprintln(stdout, "Classifier cleared (using keyword rules).")
-		case clsCfg.Model != "":
-			fmt.Fprintf(stdout, "Classifier set to %s:%s.\n", clsCfg.Profile, clsCfg.Model)
-		default:
-			fmt.Fprintf(stdout, "Classifier set to %s.\n", clsCfg.Profile)
+		} else {
+			fmt.Fprintf(stdout, "Classifier set to %s.\n", clsCfg.Profile+pickStr(clsCfg.Model != "", ":"+clsCfg.Model, ""))
 		}
 	}
 	return 0
@@ -181,25 +171,19 @@ func routerSet(args []string, stdout, stderr io.Writer) int {
 
 func routerSetup(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	yes := false
-	for _, a := range args {
-		switch a {
-		case "-h", "--help":
-			fmt.Fprint(stdout, SetupHelp)
-			return 0
-		case "--yes", "-y":
-			yes = true
-		default:
-			return refuse(stderr, a)
-		}
+	if _, _, _, code := parseFlags(args, stdout, stderr, flagSpec{
+		bools: map[string]*bool{"--yes": &yes, "-y": &yes}, help: SetupHelp,
+	}); code != 0 {
+		return max(0, code)
 	}
 	names := profileNames()
 	if len(names) == 0 {
 		fmt.Fprintln(stderr, "No profiles found. Add at least two profiles first with: ccmorph add <name>")
 		return 1
 	}
-	c, err := LoadConfig()
-	if err != nil {
-		return fail(stderr, err)
+	c, ps, _, _, ok := loadRouterState(stderr, false, false)
+	if !ok {
+		return 1
 	}
 	interactive := !yes && stdinIsTerminal(stdin)
 	var reader *bufio.Reader
@@ -211,14 +195,12 @@ func routerSetup(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		line, _ := reader.ReadString('\n')
 		return strings.TrimSpace(line)
 	}
-
 	var apiProfiles []string
 	type setupItem struct {
 		name, role string
 		gwHint     bool
 	}
 	var items []setupItem
-	ps, _ := Profiles(c, false, true, nil)
 	byConf := map[string][]Profile{}
 	for _, p := range ps {
 		byConf[p.ConfName()] = append(byConf[p.ConfName()], p)
@@ -249,10 +231,7 @@ func routerSetup(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "  %-12s %s\n", it.name, it.role)
 			continue
 		}
-		hint := ""
-		if it.gwHint {
-			hint = " (type 'free' if this gateway costs nothing)"
-		}
+		hint := pickStr(it.gwHint, " (type 'free' if this gateway costs nothing)", "")
 		ans := strings.ToLower(ask(fmt.Sprintf("  %s [%s]%s — Enter to keep, or free/subscription/budget/api/reserved/disable: ", it.name, it.role, hint)))
 		var saveErr error
 		switch ans {
@@ -273,7 +252,6 @@ func routerSetup(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return fail(stderr, saveErr)
 		}
 	}
-
 	// Step 2: optional built-in profile-backed classifier.
 	switch {
 	case c.Decider.set():
@@ -298,13 +276,12 @@ func routerSetup(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				spec = apiProfiles[idx-1]
 			}
 			if cand, perr := parseClassifier(spec, names); perr != nil {
-				fmt.Fprintf(stderr, "ccmorph: router: %v (keeping keyword rules)\n", perr)
+				errf(stderr, 1, "%v (keeping keyword rules)", perr)
 			} else if err := SetClassifier(cand); err != nil {
 				return fail(stderr, err)
 			}
 		}
 	}
-
 	// Step 3: enable router and show live status.
 	if err := SetEnabled(true); err != nil {
 		return fail(stderr, err)

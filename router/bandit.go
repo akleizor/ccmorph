@@ -1,77 +1,33 @@
 package router
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
 	"math"
-	"os"
 	"slices"
-	"sync"
 
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
-	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// TimeValue is US dollars per minute a caller waits: the one price that turns
-// time into money. A default the user approved (2026-11-26); router.json's
-// time_value replaces it.
-const TimeValue = 0.05
-
-// tieBandUSD and tieBandRel bound the cost tolerance inside which two options
-// are treated as tied so runway (expiring quota), family rank, and warm cache
-// spread work. Scaling with bucket minimum cost keeps small estimation noise on
-// multi-dollar tasks from defeating expiring-subscription runway while real
-// quality (rank 1 vs rank 2 ≈ 12.5%) or overburn cash gaps still separate cleanly.
 const (
-	tieBandUSD = 0.01
-	tieBandRel = 0.05
+	TimeValue      = 0.05 // default dollars per minute of wait
+	tieBandUSD     = 0.01
+	tieBandRel     = 0.05
+	maxDurationMin = 30.0 // exclude the long tail of suspended async work
+	tokensPerCall  = 50_000
+	coldTimeMin    = 0.25
+	coldWrite      = 1.25 // cold prefix write multiplier
 )
 
 func tieBand(minCost float64) float64 {
 	return max(tieBandUSD, minCost*tieBandRel)
 }
 
-// maxDurationMin caps one route's observed duration when estimating expected
-// wait time so an overnight sleep or suspended async agent cannot poison the mean.
-const maxDurationMin = 30.0
-
-// tokensPerCall prices a paid call when nothing better is known: list prices
-// are per 1M tokens, and a delegated task reads and writes on this order.
-const tokensPerCall = 50_000
-
-// coldTimeMin is the latency overhead of writing a cold prompt prefix (~15 s TTFT).
-const coldTimeMin = 0.25
-
-// coldWrite is the 1.25x list input multiplier for a cold prompt-cache prefix write.
-const coldWrite = 1.25
-
 func canonicalQualityModel(model string) string {
 	base, _ := util.StripAgyEffortSuffix(modelid.TrimWindowMarker(model))
 	return base
-}
-
-// unknownAPIPrice conservatively prices a model absent from the price book
-// (US$ per 1M tokens) when lambda > 0.
-func unknownAPIPrice(tier string) float64 {
-	switch tier {
-	case "small":
-		return 2
-	case "top":
-		return 30
-	default:
-		return 10
-	}
-}
-
-func configTimeValue(c Config) float64 {
-	if c.TimeValue > 0 {
-		return c.TimeValue
-	}
-	return TimeValue
 }
 
 type usageKey struct{ model, domain, tier string }
@@ -79,49 +35,40 @@ type usageTotals struct {
 	input, output float64
 	count         int
 }
-type durations struct{ sum, n float64 }
 
-func (d *durations) add(v float64) { d.sum += v; d.n++ }
+// Each measurement shrinks toward one fleet-wide observation. Pool by task,
+// not model: a slower task or async lifetime should not penalize a model.
+type measurements struct {
+	sum, n float64
+	byTask map[[2]string]sample
+}
+type sample struct{ sum, n float64 }
 
-// Only measured usage and elapsed time feed routing. Verdicts are audit data.
+func (m *measurements) add(key [2]string, v float64) {
+	if m.byTask == nil {
+		m.byTask = make(map[[2]string]sample)
+	}
+	d := m.byTask[key]
+	m.byTask[key] = sample{d.sum + v, d.n + 1}
+	m.sum += v
+	m.n++
+}
+
+func (m measurements) estimate(domain, tier string, base float64) float64 {
+	if m.n > 0 {
+		base = m.sum / m.n
+	}
+	d := m.byTask[[2]string{domain, tier}]
+	return (d.sum + base) / (d.n + 1)
+}
+
 type banditStats struct {
-	usage         map[usageKey]usageTotals
-	task          map[[2]string]durations // duration in minutes per (domain, tier)
-	allDur        durations
-	tokens        map[[2]string]durations // base tokens (no cache write) per (domain, tier)
-	allTokens     durations
-	cacheWrite    map[[2]string]durations // cache_creation_input_tokens per (domain, tier)
-	allCacheWrite durations
-}
-
-// taskMinutes returns the expected wait time in minutes for (domain, tier),
-// shrunk toward the fleet mean (or 1 min when nothing is timed). Using the
-// domain+tier mean rather than per-model times prevents task difficulty and async
-// lifetimes from distorting model ranking.
-func (s banditStats) taskMinutes(domain, tier string) float64 {
-	base := 1.0
-	if s.allDur.n > 0 {
-		base = s.allDur.sum / s.allDur.n
-	}
-	d := s.task[[2]string{domain, tier}]
-	return (d.sum + base) / (d.n + 1)
-}
-
-func shrunkTokens(m map[[2]string]durations, all durations, domain, tier string) float64 {
-	base := float64(tokensPerCall)
-	if all.n > 0 {
-		base = all.sum / all.n
-	}
-	d := m[[2]string{domain, tier}]
-	return (d.sum + base) / (d.n + 1)
+	usage                            map[usageKey]usageTotals
+	allDur, allTokens, allCacheWrite measurements
 }
 
 func (s banditStats) expectedTokens(domain, tier string) float64 {
-	return shrunkTokens(s.tokens, s.allTokens, domain, tier)
-}
-
-func (s banditStats) expectedCacheWrite(domain, tier string) float64 {
-	return shrunkTokens(s.cacheWrite, s.allCacheWrite, domain, tier)
+	return s.allTokens.estimate(domain, tier, tokensPerCall)
 }
 
 // Without a floor, quality depends only on family rank and capability ceiling.
@@ -160,102 +107,29 @@ type banditRow struct {
 // even across busy 8-week ledgers.
 var maxBanditLedgerBytes int64 = 2 << 20
 
-var (
-	banditStatsReader = readBanditRows
-	banditStatsMemo   struct {
-		sync.RWMutex
-		path  string
-		stamp paths.FileStamp
-		cap   int64
-		valid bool
-		stats banditStats
-	}
-)
-
-var banditSignalKeys = [][]byte{
-	[]byte(`"finished"`),
-	[]byte(`"in_tok"`),
-	[]byte(`"out_tok"`),
-	[]byte(`"cache_read"`),
-	[]byte(`"cache_write"`),
-}
-
-func lineHasBanditSignal(line []byte) bool {
-	for _, k := range banditSignalKeys {
-		if bytes.Contains(line, k) {
-			return true
-		}
-	}
-	return false
-}
+var banditStatsReader = readBanditRows
+var banditStatsMemo fileMemo[fileKey, banditStats]
+var banditSignalKeys = []string{`"finished"`, `"in_tok"`, `"out_tok"`, `"cache_read"`, `"cache_write"`}
 
 func readBanditRows(path string) []banditRow {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	tailed := false
-	if limit := maxBanditLedgerBytes; limit > 0 {
-		if info, err := f.Stat(); err == nil && info.Size() > limit {
-			if _, err := f.Seek(info.Size()-limit, io.SeekStart); err == nil {
-				tailed = true
+	var rows []banditRow
+	scanJSONL(path, maxBanditLedgerBytes, func(line []byte) bool {
+		if slices.ContainsFunc(banditSignalKeys, func(k string) bool { return bytes.Contains(line, []byte(k)) }) {
+			var r banditRow
+			var typeErr *json.UnmarshalTypeError
+			if err := json.Unmarshal(line, &r); err == nil || errors.As(err, &typeErr) {
+				rows = append(rows, r)
 			}
 		}
-	}
-	var rows []banditRow
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64<<10), 16<<20)
-	if tailed {
-		// Discard the partial line landed on by the byte seek.
-		if !sc.Scan() {
-			return nil
-		}
-	}
-	for sc.Scan() {
-		line := sc.Bytes()
-		if !lineHasBanditSignal(line) {
-			continue
-		}
-		var r banditRow
-		var typeErr *json.UnmarshalTypeError
-		if err := json.Unmarshal(line, &r); err == nil || errors.As(err, &typeErr) {
-			rows = append(rows, r)
-		}
-	}
+		return true
+	})
 	return rows
 }
 
 func banditStatsFor(path string) banditStats {
-	capBytes := maxBanditLedgerBytes
-	var stamp paths.FileStamp
-	stampOK := false
-	if info, err := os.Stat(path); err == nil {
-		stamp, stampOK = paths.UsageFileStamp(info)
-	}
-	if stampOK {
-		banditStatsMemo.RLock()
-		if banditStatsMemo.valid && banditStatsMemo.path == path && banditStatsMemo.stamp == stamp && banditStatsMemo.cap == capBytes {
-			s := banditStatsMemo.stats
-			banditStatsMemo.RUnlock()
-			return s
-		}
-		banditStatsMemo.RUnlock()
-	}
-	stats := loadBanditStats(banditStatsReader(path))
-	if stampOK {
-		if info, err := os.Stat(path); err == nil {
-			if after, ok := paths.UsageFileStamp(info); ok && after == stamp {
-				banditStatsMemo.Lock()
-				banditStatsMemo.path = path
-				banditStatsMemo.stamp = stamp
-				banditStatsMemo.cap = capBytes
-				banditStatsMemo.stats = stats
-				banditStatsMemo.valid = true
-				banditStatsMemo.Unlock()
-			}
-		}
-	}
+	stats, _ := banditStatsMemo.read(1, fileIdentity(path, maxBanditLedgerBytes), func() (banditStats, error) {
+		return loadBanditStats(banditStatsReader(path)), nil
+	})
 	return stats
 }
 
@@ -264,47 +138,33 @@ func (r banditRow) notTheModels() bool {
 }
 
 func loadBanditStats(rows []banditRow) banditStats {
-	s := banditStats{
-		usage:      make(map[usageKey]usageTotals),
-		task:       map[[2]string]durations{},
-		tokens:     map[[2]string]durations{},
-		cacheWrite: map[[2]string]durations{},
-	}
+	s := banditStats{usage: make(map[usageKey]usageTotals)}
 	for _, r := range rows {
 		if r.Model == "" || r.Domain == "" || r.Tier == "" || r.notTheModels() {
 			continue
 		}
 		k := [2]string{r.Domain, r.Tier}
 		if r.TS != nil && r.Finished > *r.TS {
-			m := min((r.Finished-*r.TS)/60, maxDurationMin)
-			t := s.task[k]
-			t.add(m)
-			s.task[k] = t
-			s.allDur.add(m)
+			s.allDur.add(k, min((r.Finished-*r.TS)/60, maxDurationMin))
 		}
-		if r.InTok >= 0 && r.OutTok >= 0 && r.CacheRead >= 0 && r.CacheWrite >= 0 {
-			// Base billable-equivalent tokens WITHOUT cache_write: cold routes
-			// add cache_write separately so prefix writes are never double-counted.
-			if base := float64(r.InTok) + float64(r.OutTok) + 0.1*float64(r.CacheRead); base > 0 {
-				t := s.tokens[k]
-				t.add(base)
-				s.tokens[k] = t
-				s.allTokens.add(base)
-				if r.Outcome == "completed" || r.Outcome == "quality_fail" {
-					key := usageKey{benchmarkID(r.Model), r.Domain, r.Tier}
-					u := s.usage[key]
-					u.input += float64(r.InTok) + 0.1*float64(r.CacheRead)
-					u.output += float64(r.OutTok)
-					u.count++
-					s.usage[key] = u
-				}
-			}
-			if r.CacheWrite > 0 {
-				cw := s.cacheWrite[k]
-				cw.add(float64(r.CacheWrite))
-				s.cacheWrite[k] = cw
-				s.allCacheWrite.add(float64(r.CacheWrite))
-			}
+		if min(r.InTok, r.OutTok, r.CacheRead, r.CacheWrite) < 0 {
+			continue
+		}
+		if r.CacheWrite > 0 {
+			s.allCacheWrite.add(k, float64(r.CacheWrite))
+		}
+		base := float64(r.InTok) + float64(r.OutTok) + 0.1*float64(r.CacheRead)
+		if base == 0 {
+			continue
+		}
+		s.allTokens.add(k, base)
+		if r.Outcome == "completed" || r.Outcome == "quality_fail" {
+			key := usageKey{benchmarkID(r.Model), r.Domain, r.Tier}
+			u := s.usage[key]
+			u.input += float64(r.InTok) + 0.1*float64(r.CacheRead)
+			u.output += float64(r.OutTok)
+			u.count++
+			s.usage[key] = u
 		}
 	}
 	return s
@@ -313,7 +173,13 @@ func loadBanditStats(rows []banditRow) banditStats {
 // unpricedFallbackPrice returns a conservative per-1M token list price for
 // models absent from the price book when lambda > 0.
 func unpricedFallbackPrice(opts []Option, tier string) float64 {
-	fallback := unknownAPIPrice(tier)
+	fallback := 10.0
+	switch tier {
+	case "small":
+		fallback = 2
+	case "top":
+		fallback = 30
+	}
 	for _, o := range opts {
 		if !math.IsInf(o.Price, 1) && o.Price > 0 {
 			fallback = max(fallback, o.Price*1.5)
@@ -326,11 +192,14 @@ func unpricedFallbackPrice(opts []Option, tier string) float64 {
 //
 //	cost = (lambda * price * tokens + time_value * (T + cold_min)) / (r * q)
 func scoreOptions(c Config, opts []Option, t Task, s banditStats) {
-	timeValue := configTimeValue(c)
+	timeValue := c.TimeValue
+	if !(timeValue > 0) {
+		timeValue = TimeValue
+	}
 	fallback := unpricedFallbackPrice(opts, t.Tier)
 	expTok := s.expectedTokens(t.Domain, t.Tier)
-	expCW := s.expectedCacheWrite(t.Domain, t.Tier)
-	taskMin := s.taskMinutes(t.Domain, t.Tier)
+	expCW := s.allCacheWrite.estimate(t.Domain, t.Tier, tokensPerCall)
+	taskMin := s.allDur.estimate(t.Domain, t.Tier, 1)
 	// UCB exploration is the final tie-break only. Never buy evidence by
 	// crossing a price, quality, cache, effort or quota boundary.
 	var total int
@@ -363,7 +232,7 @@ func scoreOptions(c Config, opts []Option, t Task, s banditStats) {
 		opts[i].WaitMin = math.Round(waitMin*100) / 100
 		opts[i].Reliability = 1
 		opts[i].Quality = math.Round(p*1000) / 1000
-		opts[i].PassRate = math.Round(p*1000) / 1000
+		opts[i].PassRate = opts[i].Quality
 		opts[i].ExpectedCost = math.Round(expected*1e6) / 1e6
 	}
 }

@@ -3,6 +3,7 @@ package router
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -11,7 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/akleizor/ccmorph/shim"
@@ -64,27 +64,15 @@ func benchmarkMetric(t Task) string {
 }
 
 func (e BenchmarkEntry) populated() int {
-	n := 0
-	for _, v := range []*float64{e.Eng, e.Intel, e.WritingElo, e.ChineseElo, e.VisionElo, e.WebdevElo, e.SearchElo} {
-		if v != nil {
-			n++
-		}
-	}
+	metrics := []*float64{e.Eng, e.Intel, e.WritingElo, e.ChineseElo, e.VisionElo, e.WebdevElo, e.SearchElo}
 	for _, v := range e.Variants {
-		if v.Eng != nil {
-			n++
-		}
-		if v.Intel != nil {
-			n++
-		}
+		metrics = append(metrics, v.Eng, v.Intel)
 	}
-	return n
+	return len(slices.DeleteFunc(metrics, func(v *float64) bool { return v == nil }))
 }
 
 func (e BenchmarkEntry) lookup(metric, effort string) (score, cost *float64) {
-	cost = e.CostPerTask
-	switch metric {
-	case "eng", "intel":
+	if metric == "eng" || metric == "intel" {
 		for _, v := range e.Variants {
 			if !strings.EqualFold(v.Effort, effort) {
 				continue
@@ -94,28 +82,15 @@ func (e BenchmarkEntry) lookup(metric, effort string) (score, cost *float64) {
 				score = v.Intel
 			}
 			if score != nil {
-				if v.CostPerTask != nil {
-					cost = v.CostPerTask
-				}
-				return
+				return score, cmp.Or(v.CostPerTask, e.CostPerTask)
 			}
 		}
-		score = e.Eng
-		if metric == "intel" {
-			score = e.Intel
-		}
-	case "writingElo":
-		score = e.WritingElo
-	case "chineseElo":
-		score = e.ChineseElo
-	case "visionElo":
-		score = e.VisionElo
-	case "webdevElo":
-		score = e.WebdevElo
-	case "searchElo":
-		score = e.SearchElo
 	}
-	return
+	metrics := map[string]*float64{
+		"eng": e.Eng, "intel": e.Intel, "writingElo": e.WritingElo, "chineseElo": e.ChineseElo,
+		"visionElo": e.VisionElo, "webdevElo": e.WebdevElo, "searchElo": e.SearchElo,
+	}
+	return metrics[metric], e.CostPerTask
 }
 
 type benchmarkFloor struct {
@@ -144,28 +119,13 @@ func loadBenchmarksForDeadline(c Config, refresh bool, deadline time.Time) *benc
 		return nil
 	}
 	cache := filepath.Join(routerDir(), "benchmarks.json")
-	if refresh && deadline.IsZero() {
+	cached := readBenchmarkIndex(cache)
+	if deadline.IsZero() && (refresh || cached == nil) {
 		if index := fetchBenchmarks(c, cache); index != nil {
 			return index
 		}
-		if cached := readBenchmarkIndex(cache); cached != nil {
-			return cached
-		}
-		return readBenchmarkIndex(bundledBenchmarksPath())
-	}
-	info, err := os.Stat(cache)
-	cached := readBenchmarkIndex(cache)
-	stale := cached == nil || err != nil || time.Since(info.ModTime()) >= benchmarksTTL
-	if !deadline.IsZero() {
-		if refresh || stale {
-			refreshBenchmarksInBackground(c, cache)
-		}
-	} else if cached != nil {
-		if stale {
-			refreshBenchmarksInBackground(c, cache)
-		}
-	} else if index := fetchBenchmarks(c, cache); index != nil {
-		return index
+	} else if info, err := os.Stat(cache); refresh || cached == nil || err != nil || time.Since(info.ModTime()) >= benchmarksTTL {
+		refreshBenchmarksInBackground(c, cache)
 	}
 	if cached != nil {
 		return cached
@@ -178,7 +138,7 @@ func bundledBenchmarksPath() string {
 }
 
 func refreshBenchmarksInBackground(c Config, cache string) {
-	if lock, ok := tryRouterLock("benchmarks.lock"); ok {
+	if lock := routerLock("benchmarks.lock", time.Time{}); lock != nil {
 		go func() { defer lock.Close(); fetchBenchmarks(c, cache) }()
 	}
 }
@@ -201,23 +161,13 @@ func fetchBenchmarks(c Config, cache string) *benchmarkIndex {
 	if json.Unmarshal(data, &snapshot) != nil || len(snapshot.Models) == 0 {
 		return nil
 	}
-	if paths.AtomicWrite(paths.WriteIn{Path: cache, Temp: ".benchmarks-*", Data: data, Mode: 0o600, Mkdir: 0o700}) != nil {
+	if atomicWrite(cache, ".benchmarks-*", data) != nil {
 		return nil
 	}
 	return indexBenchmarks(snapshot)
 }
 
-type benchmarkMemoEntry struct {
-	stamp paths.FileStamp
-	index *benchmarkIndex
-}
-
-const maxBenchmarkMemoEntries = 16
-
-var benchmarkMemo struct {
-	mu      sync.Mutex
-	entries map[string]benchmarkMemoEntry
-}
+var benchmarkMemo fileMemo[fileKey, *benchmarkIndex]
 
 func readBenchmarkIndex(path string) *benchmarkIndex {
 	if strings.HasPrefix(path, "~/") {
@@ -227,33 +177,14 @@ func readBenchmarkIndex(path string) *benchmarkIndex {
 		}
 		path = filepath.Join(home, path[2:])
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil
-	}
-	stamp, ok := paths.UsageFileStamp(info)
-	if ok {
-		benchmarkMemo.mu.Lock()
-		if e, hit := benchmarkMemo.entries[path]; hit && e.stamp == stamp {
-			benchmarkMemo.mu.Unlock()
-			return e.index
+	index, _ := benchmarkMemo.read(16, fileIdentity(path, 0), func() (*benchmarkIndex, error) {
+		var snapshot BenchmarkSnapshot
+		if !readJSON(path, &snapshot) || len(snapshot.Models) == 0 {
+			return nil, errors.New("no benchmark snapshot")
 		}
-		benchmarkMemo.mu.Unlock()
-	}
-	var snapshot BenchmarkSnapshot
-	if !readJSON(path, &snapshot) || len(snapshot.Models) == 0 {
-		return nil
-	}
-	idx := indexBenchmarks(snapshot)
-	if ok {
-		benchmarkMemo.mu.Lock()
-		if benchmarkMemo.entries == nil || len(benchmarkMemo.entries) >= maxBenchmarkMemoEntries {
-			benchmarkMemo.entries = make(map[string]benchmarkMemoEntry, 4)
-		}
-		benchmarkMemo.entries[path] = benchmarkMemoEntry{stamp: stamp, index: idx}
-		benchmarkMemo.mu.Unlock()
-	}
-	return idx
+		return indexBenchmarks(snapshot), nil
+	})
+	return index
 }
 
 func indexBenchmarks(snapshot BenchmarkSnapshot) *benchmarkIndex {
@@ -424,42 +355,4 @@ func economicOrder(o Option) (int, float64) {
 	default:
 		return 2, o.Lambda
 	}
-}
-
-func chooseBenchmark(opts []Option, pos func(string) int) {
-	compare := func(a, b Option) (int, string) {
-		if d := pos(a.Model) - pos(b.Model); d != 0 {
-			return d, "configured order"
-		}
-		ac, ap := economicOrder(a)
-		bc, bp := economicOrder(b)
-		if ac != bc {
-			return ac - bc, "profile priority"
-		}
-		if d := cmp.Compare(ap, bp); d != 0 {
-			return d, "quota pace"
-		}
-		if d := cmp.Compare(a.orderCost, b.orderCost); d != 0 {
-			return d, "lower cost"
-		}
-		if d := cmp.Compare(b.BenchmarkScore, a.BenchmarkScore); d != 0 {
-			return d, "higher score"
-		}
-		if a.Cold != b.Cold {
-			return boolDiff(a.Cold, b.Cold), "warm cache"
-		}
-		if d := ceilingFit(a) - ceilingFit(b); d != 0 {
-			return d, "ceiling fit"
-		}
-		if d := effortRank(a.Model, a.Effort) - effortRank(b.Model, b.Effort); d != 0 {
-			return d, "effort fit"
-		}
-		return strings.Compare(a.RouterProfile()+"\x00"+a.Model, b.RouterProfile()+"\x00"+b.Model), "name"
-	}
-	slices.SortStableFunc(opts, func(a, b Option) int { d, _ := compare(a, b); return d })
-	why := "only eligible route"
-	if len(opts) > 1 {
-		_, why = compare(opts[0], opts[1])
-	}
-	opts[0].Reason = why + " · " + opts[0].Reason
 }
