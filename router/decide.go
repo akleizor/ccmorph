@@ -1,0 +1,330 @@
+package router
+
+import (
+	"cmp"
+	"encoding/json"
+	"errors"
+	"math"
+	"net/http"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/quota"
+	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
+)
+
+const TimeValue = 0.05
+
+var metrics = map[string]string{"code": "eng", "mechanical": "intel", "writing": "writingElo", "vision": "visionElo", "design": "webdevElo", "search": "searchElo"}
+
+func tiered(d string) bool { return d == "code" || d == "mechanical" }
+
+type Task struct {
+	Domain string `json:"domain"`
+	Tier   string `json:"tier,omitempty"`
+}
+type Option struct {
+	Profile string `json:"profile"`
+	Model   string `json:"model"`
+	Class   string `json:"class"`
+	Effort  string `json:"effort"`
+	Label
+	Lambda         float64 `json:"lambda"`
+	Runway         float64 `json:"runway"`
+	Window         string  `json:"runway_window,omitempty"`
+	Cost           float64 `json:"expected_cost"`
+	Score          float64 `json:"benchmark_score,omitempty"`
+	Warm           bool    `json:"warm"`
+	Samples        int     `json:"observations"`
+	aliases        []string
+	kind           string
+	spent          bool
+	in, out, bonus float64
+	order, rank    int
+}
+type Decision struct {
+	Task      Task     `json:"task"`
+	Pick      *Option  `json:"pick"`
+	Shortlist []Option `json:"shortlist"`
+	Dropped   []string `json:"dropped"`
+}
+
+func pace(o *Option, e quota.Entry, now int64) {
+	o.Lambda = 1
+	switch o.Class {
+	case "free":
+		o.Lambda = 0
+		return
+	case "subscription":
+		o.Lambda = 0
+	case "budget":
+	default:
+		return
+	}
+	for _, w := range e.Windows {
+		id, model, _ := strings.Cut(w.ID, "_")
+		if w.DisplayOnly || w.ResetsAt == nil || *w.ResetsAt <= now || w.Used == nil {
+			continue
+		}
+		if o.Model != "" && (len(w.Models) > 0 && !slices.ContainsFunc(w.Models, o.matches) || len(w.Models) == 0 && model != "" && !o.matches(model)) {
+			continue
+		}
+		o.spent = o.spent || *w.Used >= 1
+		duration := w.DurationSeconds
+		if duration <= 0 {
+			if days, ok := strings.CutSuffix(id, "d"); ok {
+				n, _ := strconv.Atoi(days)
+				duration = float64(n) * 86400
+			} else {
+				d, _ := time.ParseDuration(id)
+				duration = d.Seconds()
+			}
+		}
+		if duration <= 0 {
+			continue
+		}
+		runway := max(0, 1-*w.Used) / min(1, float64(*w.ResetsAt-now)/duration)
+		if o.Window == "" || runway < o.Runway {
+			o.Runway, o.Window, o.Lambda = runway, w.ID, min(1, max(0, 1-runway))
+		}
+	}
+}
+
+type benchmark struct {
+	ID, Effort                                                          string
+	Eng, Intel, WritingElo, ChineseElo, VisionElo, WebdevElo, SearchElo float64
+	PriceIn, PriceOut, CostPerTask                                      float64
+	Variants                                                            []benchmark
+}
+
+func (b benchmark) metric(metric, effort string) (float64, float64) {
+	for _, v := range b.Variants {
+		if v.Effort == effort && (metric == "eng" && v.Eng != 0 || metric == "intel" && v.Intel != 0) {
+			b.Eng, b.Intel, b.CostPerTask = v.Eng, v.Intel, cmp.Or(v.CostPerTask, b.CostPerTask)
+		}
+	}
+	return map[string]float64{"eng": b.Eng, "intel": b.Intel, "writingElo": b.WritingElo, "chineseElo": b.ChineseElo,
+		"visionElo": b.VisionElo, "webdevElo": b.WebdevElo, "searchElo": b.SearchElo}[metric], b.CostPerTask
+}
+
+var version = regexp.MustCompile(`\d+(?:[.-]\d+)*`)
+var digits = regexp.MustCompile(`\d+`)
+var punctuation = regexp.MustCompile(`[^a-z0-9]`)
+
+func base(m string) string {
+	v, _ := util.StripAgyEffortSuffix(modelid.TrimWindowMarker(m))
+	return strings.ToLower(v)
+}
+func index(m string) string { return punctuation.ReplaceAllString(filepath.Base(base(m)), "") }
+func newer(a, b string) bool {
+	n := func(s string) []int {
+		var ns []int
+		for _, v := range digits.FindAllString(s, -1) {
+			i, _ := strconv.Atoi(v)
+			ns = append(ns, i)
+		}
+		return ns
+	}
+	return cmp.Or(slices.Compare(n(a), n(b)), cmp.Compare(a, b)) > 0
+}
+func benchmarks(c Config, refresh bool) map[string]benchmark {
+	type snapshotFile struct {
+		Models []benchmark
+		Source string
+	}
+	var doc snapshotFile
+	path := cmp.Or(c.BenchmarksFile, filepath.Join(filepath.Dir(paths.LibDir()), "share", "benchmarks.json"))
+	if c.BenchmarksFile == "" && c.BenchmarksURL != "" {
+		cache := data("benchmarks.json")
+		_ = read(cache, &doc)
+		if doc.Source != c.BenchmarksURL {
+			doc.Models = nil
+		}
+		if refresh || len(doc.Models) == 0 {
+			client := http.Client{Timeout: 4 * time.Second}
+			if resp, err := client.Get(c.BenchmarksURL); err == nil {
+				defer resp.Body.Close()
+				var fresh snapshotFile
+				if resp.StatusCode == 200 && json.NewDecoder(resp.Body).Decode(&fresh) == nil && len(fresh.Models) > 0 {
+					doc.Models, doc.Source = fresh.Models, c.BenchmarksURL
+					_ = save(cache, doc)
+				}
+			}
+		}
+	}
+	if len(doc.Models) == 0 {
+		_ = read(path, &doc)
+	}
+	out := map[string]benchmark{}
+	for _, b := range doc.Models {
+		out[index(b.ID)] = b
+		for _, a := range modelid.TierWords {
+			if strings.HasPrefix(b.ID, "claude-"+a+"-") && !strings.Contains(b.ID, "fallback") && newer(b.ID, out[a].ID) {
+				out[a] = b
+			}
+		}
+	}
+	return out
+}
+func floor(c Config, r Request, metric string) float64 {
+	if _, ok := c.Only[r.tier]; ok || r.model != "" {
+		return 0
+	}
+	id := cmp.Or(r.ruler, c.Rulers[r.domain+":"+r.tier], c.Rulers[r.tier], c.Rulers[r.domain])
+	if id != "" {
+		score, _ := r.scores[index(id)].metric(metric, r.effort)
+		return score
+	}
+	for _, alias := range []string{"haiku", "sonnet", "opus"}[level(cmp.Or(r.tier, "mid")):] {
+		if v, _ := r.scores[alias].metric(metric, r.effort); v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+// Shrink sparse task estimates toward one global observation. Cache creation
+// is accounted for separately, only on cold routes.
+type mean struct{ sum, n float64 }
+
+func (m *mean) add(v float64) { m.sum += v; m.n++ }
+func (m mean) estimate(all mean, prior float64) float64 {
+	if all.n > 0 {
+		prior = all.sum / all.n
+	}
+	return (m.sum + prior) / (m.n + 1)
+}
+func (o *Option) price(c Config, r Request, cost float64) {
+	var task, all [3]mean
+	var measured mean
+	for _, v := range r.history {
+		same := v.Domain == r.domain && v.Tier == r.tier
+		if same && v.Model == o.Model && v.Profile == o.Profile {
+			o.Samples++
+			if v.In+v.Out+v.Read > 0 {
+				measured.add((float64(v.In+v.Read)*o.in + float64(v.Out)*o.out) / 1e6)
+			}
+		}
+		for i, x := range []float64{min(30, float64(v.End-v.Start)/60), float64(v.In + v.Out + v.Read), float64(v.Write)} {
+			if x > 0 {
+				all[i].add(x)
+				if same {
+					task[i].add(x)
+				}
+			}
+		}
+	}
+	wait := task[0].estimate(all[0], 1)
+	blended := (3*o.in + o.out) / 4
+	if measured.n >= 3 {
+		cost = measured.sum / measured.n
+	} else if cost == 0 {
+		cost = blended * task[1].estimate(all[1], 50000) / 1e6
+	}
+	if !o.Warm {
+		wait += .25
+		cost += 1.25 * o.in * task[2].estimate(all[2], 50000) / 1e6
+	}
+	q := .5
+	if gap := level(r.tier) - level(o.Tier); o.Tier != "" && gap > 0 {
+		q = 1 / float64(2+gap)
+	} else if o.rank == 0 {
+		q = .75
+	} else if o.rank == 1 {
+		q = 2.0 / 3
+	}
+	o.Cost = (o.Lambda*cost + cmp.Or(c.TimeValue, TimeValue)*wait) / q
+	o.bonus = math.Sqrt(2 * math.Log(float64(len(r.history)+2)) / float64(o.Samples+1))
+}
+func position(order []string, v string) int {
+	if i := slices.Index(order, v); i >= 0 {
+		return i
+	}
+	return len(order) + 2
+}
+func effortRank(m, want string) int {
+	_, e, ok := util.SplitAgyEffortSuffix(m)
+	if !ok {
+		return 1
+	}
+	if e == want {
+		return 0
+	}
+	return 2 + int(math.Abs(float64(slices.Index(profile.Efforts, e)-slices.Index(profile.Efforts, want))))
+}
+func tieBand(cost float64) float64 { return max(.01, .05*cost) }
+
+// Decide only reads its arguments. Anchor each tie band at its minimum,
+// never use pairwise epsilon comparisons (which are non-transitive).
+func Decide(c Config, r Request) (Decision, error) {
+	d := Decision{Task: Task{r.domain, r.tier}}
+	if metrics[r.domain] == "" || tiered(r.domain) && level(r.tier) < 0 {
+		return d, errors.New("invalid task")
+	}
+	metric := metrics[r.domain]
+	if r.domain == "writing" && r.lang == "zh" {
+		metric = "chineseElo"
+	}
+	minimum := floor(c, r, metric)
+	opts, drops := Authorize(c, r)
+	d.Dropped = drops
+	lines := map[string]int{}
+	for _, o := range opts {
+		b := r.scores[index(o.Model)]
+		score, cost := b.metric(metric, o.Effort)
+		if score < minimum || r.domain == "vision" && o.Vision == nil && score == 0 && !r.fullPin {
+			d.Dropped = append(d.Dropped, o.key()+": below floor")
+			continue
+		}
+		o.Score = score
+		o.order, o.rank = position(c.Order, o.Model), position(c.Domains[r.domain], o.Family)
+		o.Warm = r.state[o.key()].Warm > r.now || r.home == o.Profile && o.matches(r.homeModel)
+		fallback := cmp.Or(map[string]float64{"small": 2, "top": 30}[r.tier], 10)
+		o.in, o.out = cmp.Or(o.in, b.PriceIn, fallback), cmp.Or(o.out, b.PriceOut, fallback)
+		o.price(c, r, cost)
+		line := o.Profile + "/" + version.ReplaceAllString(base(o.Model), "#")
+		if i, ok := lines[line]; ok {
+			prev := d.Shortlist[i]
+			preferred := newer(base(o.Model), base(prev.Model))
+			if base(o.Model) == base(prev.Model) {
+				preferred = effortRank(o.Model, r.effort) < effortRank(prev.Model, r.effort)
+			}
+			if o.order > prev.order || o.order == prev.order && !preferred {
+				continue
+			}
+			d.Shortlist[i] = o
+		} else {
+			lines[line] = len(d.Shortlist)
+			d.Shortlist = append(d.Shortlist, o)
+		}
+	}
+	if len(d.Shortlist) == 0 {
+		return d, errors.New(strings.Join(append([]string{"no authorized candidates"}, d.Dropped...), "; "))
+	}
+	slices.SortStableFunc(d.Shortlist, func(a, b Option) int { return cmp.Or(cmp.Compare(a.order, b.order), cmp.Compare(a.Cost, b.Cost)) })
+	for rest := d.Shortlist; len(rest) > 0; {
+		best := rest[0]
+		n := 1
+		for n < len(rest) && rest[n].order == best.order && rest[n].Cost <= best.Cost+tieBand(best.Cost) {
+			n++
+		}
+		slices.SortStableFunc(rest[:n], func(a, b Option) int {
+			if a.Runway != b.Runway && max(a.Runway, b.Runway) >= 1 {
+				return cmp.Compare(b.Runway, a.Runway)
+			}
+			warm := map[bool]int{true: 1}
+			return cmp.Or(cmp.Compare(a.rank, b.rank), cmp.Compare(b.Score, a.Score), cmp.Compare(warm[b.Warm], warm[a.Warm]),
+				cmp.Compare(a.Cost, b.Cost), cmp.Compare(level(a.Tier), level(b.Tier)), cmp.Compare(b.bonus, a.bonus), cmp.Compare(a.key(), b.key()))
+		})
+		rest = rest[n:]
+	}
+	d.Pick = &d.Shortlist[0]
+	return d, nil
+}

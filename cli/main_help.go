@@ -391,20 +391,18 @@ Omit the profile to list every profile.`},
 	// appears anywhere in this entry, so the path line visibly ends at
 	// router.json here exactly as it does on the page (GH-730).
 	"router": {router.Usage, "Route subagent work across your profiles. Off by default.\n" +
-		"setup walks through profile classes, optional classifier, and turns routing\n" +
-		"on. on and off toggle routing globally (for sessions started afterwards) or,\n" +
+		"on and off toggle routing globally (for sessions started afterwards) or,\n" +
 		"with a profile name, for that one profile. With the router on, each session\n" +
 		"gets Agent hooks that route native subagents across your profiles: lowest\n" +
 		"expected cost per passed task, using expiring subscriptions behind pace and\n" +
 		"free gateways before paid keys while demoting unreliable models and preserving\n" +
-		"warm cache.\n" +
+		"warm cache. When routing is enabled and no eligible profile qualifies, automatic\n" +
+		"routing denies rather than passing through; only a full profile/model pin\n" +
+		"bypasses autorouting checks.\n" +
 		"status (the default) lists each profile's class and pace. set configures a\n" +
 		"profile's class or a built-in LLM task classifier (see router set --help).\n" +
-		"dispatch \"<task>\" runs a task where the router picks; with --dry-run it only\n" +
-		"shows that pick: it runs no worker and reserves no route. report checks the\n" +
-		"last day's routes and lists route ids; report accept ID pass|fail [--by\n" +
-		"SIGNAL] records whether a run's effect held (a second accept replaces the\n" +
-		"first). Its settings live in:\n" +
+		"dispatch \"<task>\" runs a task where the router picks. task or dispatch --dry-run\n" +
+		"only shows the pick: it runs no worker and reserves no route. Its settings live in:\n" +
 		"  ~/.config/ccmorph/router.json"},
 	"use": {"ccmorph use [profile|-i]", "Set the default without launching. No argument shows the current default."},
 	"inspect": {"ccmorph inspect [profile|-i]", `Show effective settings and their sources, never the stored credential.

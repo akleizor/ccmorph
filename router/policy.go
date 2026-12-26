@@ -1,0 +1,121 @@
+package router
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/akleizor/ccmorph/quota"
+	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/modelid"
+)
+
+var tiers = []string{"small", "mid", "top"}
+
+func aliasTier(alias string) string {
+	if i := slices.Index(modelid.TierWords, alias); i >= 0 {
+		return tiers[min(2, len(modelid.TierWords)-1-i)]
+	}
+	return ""
+}
+
+func level(t string) int { return slices.Index(tiers, t) }
+func servedClass(override string, f map[string]string) string {
+	switch override {
+	case "free", "subscription", "budget":
+		return override
+	case "":
+		if f["type"] == "sub" || f["type"] == "token" || f["type"] == "provider" && slices.Contains([]string{"codex", "agy", "antigravity"}, f["provider"]) {
+			return "subscription"
+		}
+		if f["monthly_budget_usd"] != "" {
+			return "budget"
+		}
+	}
+	return "api"
+}
+
+type Request struct {
+	prompt, domain, tier, lang, effort, ruler        string
+	profile, model, family, home, homeModel          string
+	fullPin, edge, native, preview, refresh, noJudge bool
+	maxTier                                          string
+	exclude                                          map[string]bool
+	snapshot
+}
+
+func (o Option) key() string { return o.Profile + "/" + o.Model }
+func (o Option) matches(m string) bool {
+	m = modelid.TrimWindowMarker(m)
+	if modelid.IsTier(m) {
+		return slices.Contains(o.aliases, m)
+	}
+	return o.Model == m
+}
+func (o Option) blocked(list []string, fragment bool) bool {
+	base, _ := util.StripAgyEffortSuffix(o.Model)
+	for _, v := range list {
+		if v != "" && (o.matches(v) || strings.EqualFold(base, v) || fragment && strings.Contains(strings.ToLower(o.Model), strings.ToLower(v))) {
+			return true
+		}
+	}
+	return false
+}
+
+// Authorize is the only producer of eligible routes. Only the directive
+// parser can grant an exception; combining two independent filters cannot.
+func Authorize(c Config, r Request) ([]Option, []string) {
+	var allowed []Option
+	var dropped []string
+	maxTier := min(level(cmp.Or(r.maxTier, "top")), level(cmp.Or(r.tier, "top")))
+	if cap := c.TierCap[r.domain]; cap != "" {
+		maxTier = min(maxTier, level(cap))
+	}
+	only, limited := c.Only[r.tier]
+	for _, o := range r.routes {
+		if r.profile != "" && o.Profile != r.profile || r.model != "" && !o.matches(r.model) || r.family != "" && o.Family != r.family {
+			continue
+		}
+		o.Effort = r.effort
+		p, e := c.Profiles[o.Profile], r.entries[o.Profile]
+		pace(&o, e, r.now)
+		reason := ""
+		switch {
+		case !slices.Contains([]string{"sub", "token", "proxy", "apikey", "provider"}, o.kind):
+			reason = "unsupported profile"
+		case r.exclude[o.key()] || e.GatewayProbeError != nil && e.GatewayProbeError.Status == 401,
+			strings.Contains(e.Error, "401") || strings.Contains(e.Error, "not signed in") || quota.BalanceDepleted(e.Balance):
+			reason = "unavailable"
+		case r.state[o.Profile].Until > r.now || r.state[o.key()].Until > r.now || r.state[o.key()+"/"+o.Effort].Until > r.now:
+			reason = "backoff"
+		case o.spent:
+			reason = "spent"
+		case r.fullPin && r.profile != "" && r.model != "":
+		case p.Disabled:
+			reason = "disabled"
+		case p.Reserved:
+			reason = "reserved"
+		case o.blocked(p.DisabledModels, false) || o.blocked(c.DisabledModels, false):
+			reason = "disabled model"
+		case o.blocked(c.AdvisorOnly, true):
+			reason = "advisor only"
+		case level(o.Tier) > maxTier || maxTier < 0 || o.Tier != "" && level(o.Tier) < 0:
+			reason = "tier ceiling"
+		case limited && !slices.Contains(only, o.Model):
+			reason = "not on only list"
+		case o.ImageGen != nil && *o.ImageGen:
+			reason = "image generation only"
+		case r.domain == "vision" && o.Vision != nil && !*o.Vision:
+			reason = "no vision"
+		case r.domain == "search" && !slices.Contains(c.Domains[r.domain], o.Family):
+			reason = "no search"
+		}
+		if reason != "" {
+			dropped = append(dropped, fmt.Sprintf("%s: %s", o.Profile, reason))
+			continue
+		}
+		allowed = append(allowed, o)
+	}
+	return allowed, dropped
+}

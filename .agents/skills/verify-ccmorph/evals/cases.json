@@ -57,7 +57,7 @@
   {
    "id": "doctor-drops-claude-row",
    "feature": "doctor",
-   "file": "cli/doctor.go",
+   "file": "cli/doctor_env.go",
    "old": "l.status(\"OK\", \"claude executable: \"+p)",
    "new": "l.status(\"OK\", \"claude binary: \"+p)",
    "red": [
@@ -67,7 +67,7 @@
   {
    "id": "router-status-misnames-the-off-state",
    "feature": "router",
-   "file": "router/main.go",
+   "file": "router/cli.go",
    "old": "state := \"off\"",
    "new": "state := \"idle\"",
    "red": [
@@ -88,7 +88,7 @@
  "changed": [
   {
    "paths": [
-    "router/main.go"
+    "router/cli.go"
    ],
    "features": [
     "router"

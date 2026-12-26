@@ -52,12 +52,11 @@ func TestRouterHelpIsAnsweredBeforeTheRouterActs(t *testing.T) {
 		{[]string{"router", "off", "-h"}, "Usage: ccmorph router "},
 		{[]string{"router", "status", "--help"}, "Usage: ccmorph router "},
 		{[]string{"router", "on", "extra9", "--help"}, "Usage: ccmorph router "},
-		{[]string{"router", "report", "--since", "1h", "--help"}, "Usage: ccmorph router "},
+		{[]string{"router", "task", "--help"}, "usage: ccmorph router "},
 		{[]string{"router", "dispatch", "--help"}, "usage: ccmorph router dispatch "},
 		{[]string{"router", "dispatch", "fix the parser", "--tier", "-h"}, "usage: ccmorph router dispatch "},
 		{[]string{"router", "dispatch", "--profile", "--help", "--", "--tools", "Read"}, "usage: ccmorph router dispatch "},
 		{[]string{"router", "set", "--help"}, "usage: ccmorph router set"},
-		{[]string{"router", "setup", "--help"}, "usage: ccmorph router setup"},
 	} {
 		for _, enabled := range []bool{false, true} {
 			name := strings.Join(c.args, "_") + map[bool]string{false: "_while_off", true: "_while_on"}[enabled]

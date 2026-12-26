@@ -57,6 +57,42 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
+	entries, unread := ReadEntries(stdin)
+	if len(entries) == 0 {
+		if jsonOut {
+			fmt.Fprintln(stdout, `{"profiles":[]}`)
+			return 0
+		}
+		fmt.Fprintln(stdout, "No profiles.")
+		return 0
+	}
+	if jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(struct {
+			Profiles []Entry `json:"profiles"`
+		}{entries}); err != nil {
+			fmt.Fprintln(stderr, "ccmorph-core quota:", err)
+			return 1
+		}
+		if unread {
+			return 1
+		}
+		return 0
+	}
+	renderText(stdout, entries, color)
+	if unread {
+		return 1
+	}
+	return 0
+}
+
+// ReadEntries reads one profile per line from stdin in the same TSV format Main
+// accepts ("name<TAB>kind<TAB>arg<TAB>extra", optional fifth field for a
+// gateway API key) and returns each Entry in input order. unread is true when a
+// gateway or budget entry carries an error without a whole spend read (nil
+// spend or unreadable receipts).
+func ReadEntries(stdin io.Reader) ([]Entry, bool) {
 	client := httpClient()
 	sc := bufio.NewScanner(stdin)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
@@ -106,33 +142,7 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			unread = true
 		}
 	}
-	if len(entries) == 0 {
-		if jsonOut {
-			fmt.Fprintln(stdout, `{"profiles":[]}`)
-			return 0
-		}
-		fmt.Fprintln(stdout, "No profiles.")
-		return 0
-	}
-	if jsonOut {
-		enc := json.NewEncoder(stdout)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(struct {
-			Profiles []Entry `json:"profiles"`
-		}{entries}); err != nil {
-			fmt.Fprintln(stderr, "ccmorph-core quota:", err)
-			return 1
-		}
-		if unread {
-			return 1
-		}
-		return 0
-	}
-	renderText(stdout, entries, color)
-	if unread {
-		return 1
-	}
-	return 0
+	return entries, unread
 }
 
 // read dispatches one stdin line. A gateway line's spend is read from the

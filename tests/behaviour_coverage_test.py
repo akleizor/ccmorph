@@ -7,7 +7,6 @@ isolated HOME with a stub `claude`; nothing touches the network or a real home.
 """
 import datetime
 import fcntl
-import hashlib
 import json
 import os
 import pty
@@ -1764,7 +1763,6 @@ def router_usage(box):
 ROUTER_HELP = [
     ['router', '--help'], ['router', '-h'], ['router', 'on', '--help'], ['router', 'on', '-h'],
     ['router', 'off', '--help'], ['router', 'status', '--help'], ['router', 'on', 'extra9', '--help'],
-    ['router', 'report', '--since', '1h', '--help'],
 ]
 
 
@@ -1822,7 +1820,7 @@ def test_router_dispatch_help_after_the_delimiter_is_the_workers(box):
     assert not result.stdout.startswith('Usage: ccmorph router'), result.stdout
     assert result.stdout == '', result.stdout
     assert 'ccmorph: router: dispatch needs a task: give it as words or on stdin' in result.stderr, result.stderr
-    assert 'usage: ccmorph router [setup|on|off|set|status|dispatch|report]' in result.stderr
+    assert 'usage: ccmorph router [on|off|set|status|task|dispatch|hook]' in result.stderr
     assert result.returncode == 2
 
 
@@ -1855,15 +1853,13 @@ ROUTER_REFUSED = [
     (['router', 'status', '--bogus'], "unknown option '--bogus'"),
     (['router', '--bogus'], "unknown option '--bogus'"),
     (['router', 'bogus'], "unexpected argument 'bogus'"),
+    (['router', 'setup'], "unexpected argument 'setup'"),
+    (['router', 'report'], "unexpected argument 'report'"),
+    (['router', 'accept'], "unexpected argument 'accept'"),
     (['router', 'status', 'extra9'], "unexpected argument 'extra9'"),
     (['router', 'on', 'tok', 'extra9'], "unexpected argument 'extra9'"),
     (['router', 'on', '--bogus'], "unknown option '--bogus'"),
     (['router', 'off', 'tok', 'extra9'], "unexpected argument 'extra9'"),
-    (['router', 'report', '--bogus'], "unknown option '--bogus'"),
-    (['router', 'report', 'extra9'], "unexpected argument 'extra9'"),
-    (['router', 'report', '--since', '1h', '--bogus'], "unknown option '--bogus'"),
-    (['router', 'report', '--since'], '--since needs a value'),
-    (['router', 'report', '--since', '--bogus'], "--since needs a value, not the option '--bogus'"),
     (['router', 'dispatch', '--bogus', 'fix the parser'], "unknown option '--bogus'"),
     (['router', 'dispatch', 'fix the parser', '--bogus'], "unknown option '--bogus'"),
     (['router', 'dispatch', '--tier=top', 'fix the parser'], "unknown option '--tier=top'"),
@@ -1896,7 +1892,7 @@ def test_router_refuses_a_word_it_does_not_take_and_changes_nothing(box, argv, m
     assert usage in result.stderr, result.stderr
     assert result.stdout == ''
     assert state_files(box.state) == before
-    assert not (box.home / '.local/state/ccmorph/router/ledger.jsonl').exists()
+    assert not any((_router_state(box) / name).exists() for name in ('state.json', 'outcomes.jsonl', 'ledger.jsonl'))
     assert box.log() == ''
 
 
@@ -1933,13 +1929,22 @@ def _window(used, models=None):
     return w
 
 
+def _write_empty_benchmarks(box):
+    bench = box.home / 'benchmarks.json'
+    bench.write_text(json.dumps({'fetchedAt': '2026-12-20T00:00:00Z', 'models': []}))
+    return str(bench)
+
+
 def _seed_status_fixture(box, confs, entries=(), cfg=None, prices=None):
     """The status fixture: its own profile root and XDG state root, a fresh
-    stored quota snapshot (so status never sweeps), and a decider address at
-    loopback that only the fixture names — a preview must not call it."""
+    stored quota snapshot (so status never sweeps), an empty benchmarks snapshot
+    (so synthetic model names are not filtered by a shipped floor), and a
+    decider address at loopback that only the fixture names — a preview must
+    not call it."""
     for name, text in confs.items():
         box.conf(name, text)
-    config = {'decider': {'url': 'http://127.0.0.1:1'}}
+    config = {'decider': {'url': 'http://127.0.0.1:1'},
+              'benchmarks_file': _write_empty_benchmarks(box)}
     config.update(cfg or {})
     (box.state / 'router.json').write_text(json.dumps(config))
     router = _router_state(box)
@@ -2026,11 +2031,9 @@ def _case_skipped_profiles(box):
     # Every one of these would rank first on class (free) or would tie the
     # winner; each is skipped for a different reason. zsub remains eligible.
     router = _router_state(box)
-    (router / 'unavailable').mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256(b'cfree').hexdigest()
+    router.mkdir(parents=True, exist_ok=True)
     until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=1)
-    (router / 'unavailable' / f'{digest}.json').write_text(
-        json.dumps({'until': until.timestamp()}))
+    (router / 'state.json').write_text(json.dumps({'cfree': {'until': int(until.timestamp())}}))
     _seed_status_fixture(box, {
         'afree': _api_conf('gemini-test', 'https://free.test'),
         'bfree': _api_conf('gemini-test', 'https://free.test'),
@@ -2171,7 +2174,6 @@ def test_router_status_decision_1212(box, case):
         assert before == after, f'{argv} changed state: {set(after[0]) ^ set(before[0]) | set(after[1]) ^ set(before[1])}'
         assert box.log() == '', box.log()
         assert not (router / 'labels').exists(), f'{argv} wrote a label cache'
-        assert not (router / 'ledger.jsonl').exists(), f'{argv} wrote a ledger'
         _check_status_page(result.stdout, expected, on=True)
         pages[argv] = result.stdout
     assert (_decision_line(pages[('router', 'status')])
@@ -2270,6 +2272,8 @@ def _seed_dryrun_fixture(box):
     box.conf('apioff', _api_conf('gpt-off'))
     store = _router_state(box)
     store.mkdir(parents=True, exist_ok=True)
+    (box.state / 'router.json').write_text(
+        json.dumps({'benchmarks_file': _write_empty_benchmarks(box)}))
     (store / 'quota.json').write_text(json.dumps({'read_at': time.time(), 'entries': []}))
     worker = box.home / 'bin/ccmorph'
     worker.write_text('#!/bin/sh\necho "run $*" >> "$HOME/worker.log"\nprintf \'haiku-answer\\n\'\n')
@@ -2277,46 +2281,33 @@ def _seed_dryrun_fixture(box):
 
 
 def _seed_route_history(box):
-    """One in-window completed route for the profile a preview would pick,
-    under an unrelated caller id, with an agreeing shadow pick, and one
-    successful delegate outcome: the report shows one call, one recent route
-    and one shadow route before any preview runs."""
+    """Seed router state and append-only outcome history so a dry-run proves
+    it leaves existing state files byte-for-byte unchanged."""
     store = _router_state(box)
     store.mkdir(parents=True, exist_ok=True)
     now = time.time()
-    row = {'id': 'route-seeded', 'ts': now, 'domain': 'writing', 'tier': 'mid', 'tier_source': 'heuristic',
-           'profile': 'apiter', 'model': 'gpt-terra', 'family': 'gpt', 'effort': 'medium',
-           'brief': 'summarize last quarter', 'outcome': 'completed', 'finished': now,
-           'caller_id': 'other-run',
-           'shadow': {'profile': 'apiter', 'model': 'gpt-terra', 'p': 0.5, 'cost': 0.02}}
-    (store / 'ledger.jsonl').write_text(json.dumps(row) + '\n')
+    (store / 'state.json').write_text(json.dumps({'other': {'until': int(now) + 3600}}) + '\n')
     (store / 'outcomes.jsonl').write_text(json.dumps({'event': 'delegate', 'result': 'ok', 'ts': now}) + '\n')
 
 
 def _route_bookkeeping(box):
-    """The route store's three bookkeeping files, as bytes or None for absent.
+    """The route store's bookkeeping files, as bytes or None for absent.
     The labels cache is a chooser input cache, not route bookkeeping, and is
     deliberately not this fixture's concern."""
     store = _router_state(box)
     return {name: (store / name).read_bytes() if (store / name).exists() else None
-            for name in ('ledger.jsonl', 'ledger.lock', 'outcomes.jsonl')}
-
-
-def _report_lines(page, name, calls):
-    return [line for line in page.splitlines()
-            if ' '.join(line.split()) == f'{name} {calls} not quota-paced']
+            for name in ('state.json', 'outcomes.jsonl', 'ledger.jsonl', 'ledger.lock')}
 
 
 @pytest.mark.parametrize('enabled', [False, True], ids=['router-off', 'router-on'])
 @pytest.mark.parametrize('history', [False, True], ids=['no-history', 'seeded-history'])
 @pytest.mark.parametrize('mode', [(), ('--explain',), ('--json',)], ids=['plain', 'explain', 'json'])
 def test_router_dispatch_dry_run_leaves_no_route(box, enabled, history, mode):
-    """#1265: `router dispatch --dry-run` reserved a real route id, printed the
-    `router accept` instruction, and was counted by `router report` — even with
-    the router off. A preview answers who-would-serve and nothing else: no
-    reservation, no accept line, nothing counted, and no `--id` it leaves
-    behind for `router accept` to settle. A real run still records, accepts
-    and reports under its caller id."""
+    """#1265: `router dispatch --dry-run` used to reserve a real route id and
+    print an accept instruction even with the router off. A preview answers
+    who-would-serve and nothing else: no worker runs, no reservation, no accept
+    line, and store files (`state.json`, `outcomes.jsonl`) stay untouched. A
+    real dispatch still runs the worker."""
     box.env['XDG_STATE_HOME'] = str(box.home / '.local/state')
     box.env.pop('MODEL_WINDOW_PROFILE_CONF', None)
     _seed_dryrun_fixture(box)
@@ -2328,16 +2319,8 @@ def test_router_dispatch_dry_run_leaves_no_route(box, enabled, history, mode):
         _seed_route_history(box)
     config_before = (box.state / 'router.json').read_bytes()
     before = _route_bookkeeping(box)
-
-    baseline = box.run('router', 'report', '--since', '24h')
-    assert baseline.returncode == 0, baseline.stderr
-    if history:
-        assert _report_lines(baseline.stdout, 'apiter', 1), baseline.stdout
-        assert 'other-run' in baseline.stdout, baseline.stdout
-    else:
+    if not history:
         assert all(value is None for value in before.values()), before
-        assert _report_lines(baseline.stdout, 'apiter', 0), baseline.stdout
-        assert 'none in this window' in baseline.stdout, baseline.stdout
 
     for extra in ([], ['--id', 'preview-only']):
         result = box.run('router', 'dispatch', 'write a haiku', '--dry-run', '--no-decider', *mode, *extra)
@@ -2362,104 +2345,18 @@ def test_router_dispatch_dry_run_leaves_no_route(box, enabled, history, mode):
             assert 'dropped: apioff: disabled' in out, out
             assert 'apiter · gpt-terra · λ 1.00 (api)' in out, out
 
-    # No route bookkeeping exists or changed: no ledger row, no lock, no
-    # outcome row — a fresh store stays empty on disk, and a seeded store is
-    # byte-for-byte the store it was.
+    # No route bookkeeping exists or changed: a fresh store stays empty on disk,
+    # and a seeded store is byte-for-byte the store it was.
     assert _route_bookkeeping(box) == before, (before, _route_bookkeeping(box))
-    after = box.run('router', 'report', '--since', '24h')
-    assert (after.returncode, after.stdout, after.stderr) == (
-        baseline.returncode, baseline.stdout, baseline.stderr)
     assert not (box.home / 'worker.log').exists(), 'a preview ran a worker'
     assert box.log() == ''
     assert (box.state / 'router.json').read_bytes() == config_before
 
-    # The --id a preview was given names nothing: no route was reserved under
-    # it, so accept refuses it. (accept takes the ledger lock itself; that
-    # write is accept's, never a preview's — only the row files are compared.)
-    refused = box.run('router', 'report', 'accept', 'preview-only', 'pass')
-    assert refused.returncode == 1, (refused.stdout, refused.stderr)
-    assert 'no route preview-only in the ledger' in refused.stderr, refused.stderr
-    store = _route_bookkeeping(box)
-    assert store['ledger.jsonl'] == before['ledger.jsonl']
-    assert store['outcomes.jsonl'] == before['outcomes.jsonl']
-
-    # The real workflow is untouched: a real dispatch records under its caller
-    # id, report accept records the verdict and a second accept replaces it, and
-    # report locates the ledger and shows them.
+    # The real workflow still runs the worker under its caller id.
     run = box.run('router', 'dispatch', 'write a haiku', '--no-decider', '--id', 'mine')
     assert run.returncode == 0, (run.stdout, run.stderr)
     assert run.stdout == 'haiku-answer\n', run.stdout
     assert (box.home / 'worker.log').exists(), 'a real dispatch ran no worker'
-    acc = box.run('router', 'report', 'accept', 'mine', 'pass', '--by', 'merged')
-    assert acc.returncode == 0, (acc.stdout, acc.stderr)
-    assert 'Route mine: accepted pass.' in acc.stdout, acc.stdout
-    page = box.run('router', 'report', '--since', '24h')
-    assert page.returncode == 0, page.stdout + page.stderr
-    assert 'mine' in page.stdout and 'accepted pass (by merged)' in page.stdout, page.stdout
-    box.run('router', 'report', 'accept', 'mine', 'fail')
-    page = box.run('router', 'report', '--since', '24h')
-    assert page.returncode == 0, page.stdout + page.stderr
-    assert 'accepted fail' in page.stdout and 'accepted pass' not in page.stdout, page.stdout
-
-
-def _router_slo_row(index, outcome, dispatch_id=None, attempt=1):
-    row = {'id': f'route-{index}', 'ts': time.time(), 'domain': 'code', 'tier': 'mid',
-           'profile': 'gw', 'model': 'gpt-test', 'family': 'gpt', 'effort': 'medium',
-           'outcome': outcome}
-    if dispatch_id is not None:
-        row['dispatch_id'] = dispatch_id
-        row['attempt'] = attempt
-    if outcome != 'completed':
-        row['failure'] = 'quota'
-    return row
-
-
-def _write_router_ledger(box, rows):
-    store = _router_state(box)
-    store.mkdir(parents=True, exist_ok=True)
-    (store / 'ledger.jsonl').write_text(
-        ''.join(json.dumps(row) + '\n' for row in rows))
-
-
-def test_router_report_slo_fails_collapsed_pass_rate_and_passes_failover_recovery(box):
-    """`router report` must gate a pass-rate collapse at the 20% threshold,
-    pass at or below it, and count failover retries by logical dispatch so a
-    recovered dispatch does not lower the pass rate."""
-    box.env['XDG_STATE_HOME'] = str(box.home / '.local/state')
-    box.env.pop('MODEL_WINDOW_PROFILE_CONF', None)
-    box.conf('gw', _api_conf('gpt-test'))
-
-    collapsed = [_router_slo_row(i, 'completed' if i < 13 else 'error', f'dispatch-{i}')
-                 for i in range(100)]
-    _write_router_ledger(box, collapsed)
-    page = box.run('router', 'report', '--since', '24h')
-    assert page.returncode == 1, (page.stdout, page.stderr)
-    assert 'FAIL: 87/100 finished routes failed (exceeds 20%)' in page.stdout, page.stdout
-
-    at_threshold = [_router_slo_row(i, 'completed' if i < 4 else 'error', f'dispatch-{i}')
-                    for i in range(5)]
-    _write_router_ledger(box, at_threshold)
-    page = box.run('router', 'report', '--since', '24h')
-    assert page.returncode == 0, (page.stdout, page.stderr)
-    assert 'FAIL:' not in page.stdout, page.stdout
-
-    over_threshold = [_router_slo_row(i, 'completed' if i < 3 else 'error', f'dispatch-{i}')
-                      for i in range(5)]
-    _write_router_ledger(box, over_threshold)
-    page = box.run('router', 'report', '--since', '24h')
-    assert page.returncode == 1, (page.stdout, page.stderr)
-    assert 'FAIL: 2/5 finished routes failed (exceeds 20%)' in page.stdout, page.stdout
-
-    recovered = []
-    for i in range(10):
-        recovered.append(_router_slo_row(i * 2, 'error', f'dispatch-{i}', attempt=1))
-        recovered.append(_router_slo_row(i * 2 + 1, 'completed', f'dispatch-{i}', attempt=2))
-    _write_router_ledger(box, recovered)
-    page = box.run('router', 'report', '--since', '24h')
-    assert page.returncode == 0, (page.stdout, page.stderr)
-    assert ('dispatches: 10 finished (10 passed, 0 failed); attempts: 20 (10 failed)'
-            in page.stdout), page.stdout
-    assert 'FAIL:' not in page.stdout, page.stdout
 
 
 def test_list_and_inspect_say_where_the_model_came_from_gh_862(box):

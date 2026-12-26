@@ -33,7 +33,7 @@ var ownVerbs = map[string]bool{"list": true, "inspect": true, "show": true, "add
 var routerSubHelp = map[string]string{
 	"dispatch": router.TaskHelp,
 	"set":      router.SetHelp,
-	"setup":    router.SetupHelp,
+	"task":     router.TaskHelp,
 }
 
 // verbArity is the most words each public command takes after the verb itself.

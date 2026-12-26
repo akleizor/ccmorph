@@ -315,27 +315,10 @@ func TestHelpRouterNamesTheSettingsFileAsTheRouterDoes(t *testing.T) {
 	}
 }
 
-// GH-1032: accept appeared on help router only in the usage line — what ID
-// it takes, what pass and fail record, and what --by SIGNAL is were on no
-// screen, and no screen printed the route ID accept needs. The page now
-// explains accept, and says report lists the ids; report and the router's
-// own screens carry the rest (see router/main_test.go).
-func TestHelpRouterExplainsAccept(t *testing.T) {
-	t.Setenv("PATH", t.TempDir()) // no bridge on PATH: the plain page
-	for _, width := range []int{0, 80} {
-		flat := strings.Join(strings.Fields(helpPage(t, "router", width)), " ")
-		for _, want := range []string{"accept ID pass|fail", "--by SIGNAL", "report", "route ids"} {
-			if !strings.Contains(flat, want) {
-				t.Errorf("help router at %d columns never explains %q:\n%s", width, want, flat)
-			}
-		}
-	}
-}
-
 // #1265: the page sold --dry-run as "shows that pick, and names the route it
 // reserved" — a preview that mutates the standing report reads as a promise
 // it keeps only by polluting it. The page says the preview runs no worker and
-// reserves no route; acceptance stays on the real runs that need it.
+// reserves no route.
 func TestHelpRouterSaysDryRunReservesNothing(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // no bridge on PATH: the plain page
 	for _, width := range []int{0, 80} {
@@ -369,7 +352,7 @@ func TestHelpRouterTemplateHoldsNoBacktick(t *testing.T) {
 }
 
 // GH-730, same screen: help all sold the router as `ccmorph router [on|off]`
-// while its own page, and the command, teach status, dispatch and report.
+// while its own page, and the command, teach status, set and dispatch.
 // The list line is the page's synopsis, so the two cannot drift apart.
 func TestHelpAllCarriesTheRouterSynopsis(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())

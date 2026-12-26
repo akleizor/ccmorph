@@ -1,182 +1,221 @@
 package router
 
 import (
+	"bytes"
+	"cmp"
 	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/quota"
+	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-const (
-	ExitBudgetExceeded = 20 // Local task spend reached the launch cap.
-	ExitRefusal        = 21 // Explicit model or policy refusal, never retried.
-	ExitTransient      = 22 // Transient failure, exhausted or unsafe to resume.
-)
-
-type launchPolicy struct {
-	task                 string
-	budget, remaining    float64
-	explicit             bool
-	retries              int
-	args                 []string
-	sessionFlag, session string
-	jsonResult           bool
+type job struct {
+	Request
+	cwd, id, budget string
+	args            []string
 }
 
-func dispatchPolicy(r Request) (launchPolicy, error) {
-	p := launchPolicy{task: strings.TrimSpace(os.Getenv("CCMORPH_TASK")), explicit: r.BudgetUSD != ""}
-	if p.task == "" && util.ValidTaskTag(r.ID) {
-		p.task = r.ID
-	}
-	raw := r.BudgetUSD
-	if !p.explicit {
-		raw = strings.TrimSpace(os.Getenv("CCMORPH_BUDGET_USD"))
-	}
-	if raw != "" {
-		usd, err := strconv.ParseFloat(raw, 64)
-		if err != nil || usd < 0 || math.IsNaN(usd) || math.IsInf(usd, 0) {
-			return p, fmt.Errorf("--budget / CCMORPH_BUDGET_USD requires a finite non-negative USD amount")
+var faults = []struct {
+	kind  string
+	match *regexp.Regexp
+}{
+	{"budget_exceeded", regexp.MustCompile(`(?i)ccmorph refused this request locally|nothing was sent to the provider`)},
+	{"refused", regexp.MustCompile(`(?i)policy_violation|content_filter|model_refusal|policy_refusal`)},
+	{"effort", regexp.MustCompile(`(?i)(unsupported|invalid|not support).*effort|effort.*(unsupported|not supported)`)},
+	{"model", regexp.MustCompile(`(?i)model_not_found|unknown model|model.*(not found|not available|does not exist|unsupported)`)},
+	{"auth", regexp.MustCompile(`(?i)\b401\b|authentication_error|invalid api key|not signed in`)},
+	{"balance", regexp.MustCompile(`(?i)insufficient.*(balance|credit)|credit balance`)},
+	{"quota", regexp.MustCompile(`(?i)\b429\b|rate.limit|quota exceeded`)},
+	{"transient", regexp.MustCompile(`(?i)\b(408|5\d\d|timeout|ECONNRESET|ETIMEDOUT)\b|overloaded|connection reset|timed out`)},
+}
+
+func failure(text string) string {
+	for i, f := range faults {
+		if i == 1 && shim.BalanceExhaustedText(text) {
+			return "balance"
 		}
-		if usd > 0 && !util.ValidTaskTag(p.task) {
-			return p, fmt.Errorf("a positive budget requires a valid CCMORPH_TASK or --id")
+		if f.match.MatchString(text) {
+			return f.kind
 		}
-		p.budget = usd
 	}
-	if !r.ResumeOnTransient {
-		p.args = r.ClaudeArgs
-		return p, nil
-	}
-	// Keep session selection separate so a continuation replaces it, never appends to it.
-	for i := 0; i < len(r.ClaudeArgs); i++ {
-		arg := r.ClaudeArgs[i]
-		flag, value, inline := strings.Cut(arg, "=")
-		switch flag {
-		case "--continue", "-c", "--fork-session", "--no-session-persistence":
-			return p, fmt.Errorf("--resume-on-transient conflicts with %s", flag)
-		case "--output-format", "--resume", "-r", "--session-id":
-			if !inline && i+1 < len(r.ClaudeArgs) {
-				i++
-				value = r.ClaudeArgs[i]
+	return "request"
+}
+
+type streamEvent struct {
+	Type, Result string
+	Error        any
+	IsError      bool `json:"is_error"`
+	Turns        *int `json:"num_turns"`
+	Usage        *usage
+	Message      struct {
+		Model   string `json:"model"`
+		Content []struct{ Type string }
+	} `json:"message"`
+}
+
+// Child arguments are data, never a second routing interface. Only forward
+// worker options whose arity and effect are known, not arbitrary settings.
+func child(args []string) ([]string, string, error) {
+	var out []string
+	format := "text"
+	for len(args) > 0 {
+		k, v, inline := strings.Cut(args[0], "=")
+		args = args[1:]
+		switch k {
+		case "--verbose", "--no-session-persistence", "--strict-mcp-config":
+			if !inline {
+				out = append(out, k)
+				continue
 			}
-			if flag == "--output-format" {
-				if value != "json" {
-					return p, fmt.Errorf("--resume-on-transient only supports --output-format json or default output")
-				}
-				p.jsonResult = true
-			} else {
-				if p.session != "" || !validSessionID(value) {
-					return p, fmt.Errorf("--resume-on-transient requires a single session ID with %s", flag)
-				}
-				p.sessionFlag, p.session = flag, value
+		case "--mcp-config", "--allowedTools", "--disallowedTools", "--tools", "--permission-mode", "--max-turns", "--json-schema", "--append-system-prompt", "--output-format", "--session-id", "--resume", "-r":
+			if !inline && len(args) > 0 {
+				v, args = args[0], args[1:]
 			}
-		default:
-			p.args = append(p.args, arg)
+			if v != "" && !strings.HasPrefix(v, "-") {
+				if k == "--output-format" {
+					format = v
+				} else {
+					out = append(out, k, v)
+				}
+				continue
+			}
 		}
+		return nil, "", fmt.Errorf("unsupported worker argument %s", k)
 	}
-	return p, nil
+	return out, format, nil
 }
-
-func validSessionID(id string) bool {
-	return util.ValidTaskTag(id) && !strings.HasPrefix(id, "-")
-}
-
-var taskSpendUSD = quota.TaskSpendUSD
-
-func (p *launchPolicy) check() *Outcome {
-	if p.budget == 0 {
-		return nil
+func Dispatch(c Config, j job, out, stderr io.Writer) int {
+	cwd := cmp.Or(j.cwd, ".")
+	if !paths.IsDir(cwd) {
+		fmt.Fprintln(stderr, "invalid working directory")
+		return 2
 	}
-	spent, err := taskSpendUSD(p.task)
-	if errors.Is(err, paths.ErrUsageStoreBusy) {
-		// Compaction holds the usage lock briefly; retry once (reusing the
-		// store's own bounded lock wait) before failing closed.
-		spent, err = taskSpendUSD(p.task)
-	}
+	args, format, err := child(j.args)
 	if err != nil {
-		return &Outcome{Status: 1, Err: "task_spend_unavailable: " + err.Error()}
+		fmt.Fprintln(stderr, err)
+		return 2
 	}
-	if spent >= p.budget {
-		return &Outcome{Status: ExitBudgetExceeded, Err: fmt.Sprintf("budget_exceeded task=%s spend_usd=%g budget_usd=%g", p.task, spent, p.budget)}
+	task := cmp.Or(os.Getenv("CCMORPH_TASK"), j.id)
+	budget, err := strconv.ParseFloat(cmp.Or(j.budget, os.Getenv("CCMORPH_BUDGET_USD"), "0"), 64)
+	if err != nil || budget < 0 || math.IsNaN(budget) || math.IsInf(budget, 0) || budget > 0 && !util.ValidTaskTag(task) {
+		fmt.Fprintln(stderr, "invalid task budget or task tag")
+		return 2
 	}
-	p.remaining = p.budget - spent
-	return nil
-}
-
-// Inspect protocol errors only, never retry because a successful answer discusses an outage.
-var transientError = regexp.MustCompile(`(?i)\b(?:408|429|5[0-9]{2}|rate_limit_error|rate limit exceeded|overloaded_error|network error|fetch failed|timed? out|timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|unexpected EOF|connection reset by peer|connection refused|i/o timeout|deadline exceeded|request timed out|connection error)\b`)
-var refusalError = regexp.MustCompile(`(?i)\b(?:policy_violation|content_policy_violation|content_filter|model_refusal|policy_refusal)\b`)
-
-var retryAfter = time.After
-
-// A transient retry is another turn on this route, not an account failover.
-// Once a tool ran, only a continuation can safely replace the failed turn.
-func (p *launchPolicy) run(ctx context.Context, c Config, r Request, pick *Option, cwd, job string, deadline time.Time) (workerRun, ClassifiedFailure) {
-	args, prompt, session := p.args, r.Prompt, p.session
-	if session != "" {
-		args = append(slices.Clone(p.args), p.sessionFlag, session)
+	id := cmp.Or(j.id, agentproxy.NewPinMarker())
+	ctx := context.Background()
+	deadline, _ := strconv.ParseInt(os.Getenv("CCMORPH_DEADLINE"), 10, 64)
+	if limit := time.Now().Add(time.Duration(c.Timeout * 1e9)).Unix(); c.Timeout > 0 && (deadline == 0 || limit < deadline) {
+		deadline = limit
 	}
-	// A caller's --resume names an existing session; a continuation prompt fits only a turn
-	// this run actually interrupted (a tool ran) or a session id the CLI newly reported.
-	resumable := false
-	acted := false
-	for {
+	if deadline > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, time.Unix(deadline, 0))
+		defer cancel()
+	}
+	j.exclude = make(map[string]bool)
+	for attempt := 1; ; attempt++ {
+		d, err := Resolve(c, &j.Request)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 3
+		}
+		o := d.Pick
+		env := append(os.Environ(), WorkerEnv+"=1", "CCMORPH_TASK="+cmp.Or(task, id), fmt.Sprintf("CCMORPH_BUDGET_USD=%g", budget))
+		if budget > 0 {
+			spent, err := quota.TaskSpendUSD(task)
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+			if spent >= budget {
+				fmt.Fprintln(stderr, "budget_exceeded")
+				return 20
+			}
+			env = append(env, fmt.Sprintf("CCMORPH_BUDGET_REMAINING_USD=%g", budget-spent))
+		}
+		settings := `{"disableAllHooks":true,"env":{"CLAUDE_CODE_PROMPT_CACHE_TTL":"5m","CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL":"5m"}}`
+		argv := []string{"run", o.Profile, "--model", o.Model, "--", "--effort", o.Effort, "--strict-mcp-config", "--settings", settings, "--output-format", "stream-json", "--verbose"}
+		cmd := exec.CommandContext(ctx, "ccmorph", append(append(argv, args...), "-p")...)
+		var log bytes.Buffer
+		cmd.Env, cmd.Dir, cmd.Stdin, cmd.Stderr = env, cwd, strings.NewReader(j.prompt), &log
+		v := d.start(id, attempt)
+		raw, runErr := cmd.Output()
+		var result streamEvent
+		var final []byte
+		active := false
+		for line := range bytes.Lines(raw) {
+			var ev streamEvent
+			if json.Unmarshal(line, &ev) != nil {
+				active = true
+				continue
+			}
+			if ev.Type == "result" {
+				result, final = ev, line
+			}
+			if ev.Type == "assistant" && ev.Message.Model != util.SyntheticModel || slices.ContainsFunc(ev.Message.Content, func(b struct{ Type string }) bool { return b.Type == "tool_use" }) {
+				active = true
+			}
+		}
+		if result.Usage != nil {
+			v.usage = *result.Usage
+		}
+		v.End = time.Now().Unix()
+		if runErr != nil || result.IsError {
+			v.Failure = failure(fmt.Sprint(log.String(), result.Result, result.Error))
+			if ctx.Err() != nil {
+				v.Failure = "aborted"
+			}
+			v.Preflight = !active && result.Turns != nil && *result.Turns == 0 && result.Usage != nil && v.usage == (usage{})
+		}
+		if err := changeState(v.End, v.settle); err != nil {
+			fmt.Fprintln(stderr, err)
+		}
 		if ctx.Err() != nil {
-			return workerRun{status: 124}, ClassifiedFailure{Cause: CauseTimeout, Scope: ScopeModel, Phase: PhaseNotStarted, LegacyKind: "timeout"}
+			return 124
 		}
-		w := p.runWorker(ctx, pick, prompt, cwd, job, deadline, args, r.Progress)
-		acted = acted || w.toolRan
-		w.toolRan = acted
-		if ctx.Err() != nil {
-			return w, ClassifiedFailure{Cause: CauseTimeout, Scope: ScopeModel, Phase: workerExecPhase(w, w.answer+"\n"+w.errText), LegacyKind: "timeout"}
-		}
-		// Classify the decoded text first: JSON metadata can contain numbers like 503.
-		cf := classifyWorkerFailure(c, w, r.ResumeOnTransient)
-		if p.jsonResult {
-			w.answer = w.out
-		}
-		switch cf.Cause {
-		case CauseBudgetExceeded:
-			w.status = ExitBudgetExceeded
-		case CauseRefusal:
-			w.status = ExitRefusal
-		case CauseTransient:
-			w.status = ExitTransient
-			if p.retries >= r.MaxRetries {
-				return w, cf
-			}
-			if validSessionID(w.session) && w.session != session {
-				session = w.session
-				resumable = true
-			} else if acted && session != "" {
-				resumable = true
-			}
-			if resumable {
-				args = append(slices.Clone(p.args), "--resume", session)
-				prompt = "Continue from the interrupted turn without repeating completed work."
-			} else if acted {
-				return w, cf
-			}
-			select {
-			case <-ctx.Done():
-				return w, ClassifiedFailure{Cause: CauseTimeout, Scope: ScopeModel, Phase: cf.Phase, LegacyKind: "timeout"}
-			case <-retryAfter(time.Second << min(p.retries, 5)):
-				p.retries++
-			}
-			if stop := p.check(); stop != nil {
-				return workerRun{status: stop.Status, errText: stop.Err}, ClassifiedFailure{Cause: "admission", Scope: ScopeNone, Phase: cf.Phase, LegacyKind: "admission"}
+		if v.Preflight && attempt < 3 && !j.fullPin && slices.Contains([]string{"quota", "auth", "balance", "model", "effort"}, v.Failure) {
+			j.exclude[o.key()] = true
+			j.maxTier = cmp.Or(o.Tier, j.tier, "top")
+			if level(j.tier) > level(j.maxTier) {
+				j.tier = j.maxTier
+				j.effort = ""
 			}
 			continue
 		}
-		return w, cf
+		stderr.Write(log.Bytes())
+		switch {
+		case format == "stream-json" || final == nil:
+			out.Write(raw)
+		case format == "json":
+			out.Write(final)
+		default:
+			fmt.Fprintln(out, result.Result)
+		}
+		switch {
+		case v.Failure == "budget_exceeded":
+			return 20
+		case v.Failure == "refused":
+			return 21
+		case runErr != nil && cmd.ProcessState != nil:
+			return cmd.ProcessState.ExitCode()
+		case runErr != nil || result.IsError:
+			return 1
+		default:
+			return 0
+		}
 	}
 }

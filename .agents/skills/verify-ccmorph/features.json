@@ -7,7 +7,7 @@
   {"name": "default", "paths": ["cli/entry.go", "cli/main.go", "cli/config.go", "cli/verbs.go"], "gate": true},
   {"name": "settings", "paths": ["cli/entry.go", "cli/config.go", "cli/inspect.go", "cli/models.go", "settingscompose/", "util/", "profile/"], "gate": true},
   {"name": "launch", "paths": ["cli/entry.go", "cli/launch.go", "cli/launchargv.go", "cli/launchflags.go", "settingscompose/", "bin/ccmorph", "libexec/"], "gate": true},
-  {"name": "doctor", "paths": ["cli/entry.go", "cli/doctor.go", "cli/check.go", "quirks/"], "gate": true},
+  {"name": "doctor", "paths": ["cli/entry.go", "cli/doctor.go", "cli/doctor_env.go", "cli/check.go", "quirks/"], "gate": true},
   {"name": "router", "paths": ["router/", "cli/main.go"], "gate": true},
   {"name": "help", "paths": ["cli/claudehelp.go", "cli/help_wrap.go", "cli/menus.go", "cli/version.go", "bin/ccmorph"], "gate": true},
   {"name": "quota", "paths": ["quota/"], "gate": false},

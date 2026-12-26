@@ -1,0 +1,277 @@
+package router
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func runCLI(t *testing.T, want int, args ...string) string {
+	t.Helper()
+	var out, stderr bytes.Buffer
+	if got := Main(args, strings.NewReader(""), &out, &stderr); got != want {
+		t.Fatalf("%v returned %d, want %d: %s %s", args, got, want, out.String(), stderr.String())
+	}
+	return out.String()
+}
+func TestCommands(t *testing.T) {
+	e := hookSetup(t, Config{}, hookDefaultConfs())
+	for _, verb := range []string{"setup", "report", "accept"} {
+		runCLI(t, 2, verb)
+	}
+	runCLI(t, 0, "on")
+	runCLI(t, 0, "set", "free", "--class", "free", "--reserved")
+	runCLI(t, 0, "set", "--ruler", "code:mid=alpha", "--ruler", "writing=beta", "--classifier", "other:lite")
+	c, err := LoadConfig()
+	if err != nil || !Enabled() || !c.Profiles["free"].Reserved || c.Profiles["free"].Class != "free" || c.Rulers["code:mid"] != "alpha" || c.Rulers["writing"] != "beta" || c.Classifier.Model != "lite" {
+		t.Fatalf("saved config: %+v %v", c, err)
+	}
+	runCLI(t, 0, "set", "--classifier", "off")
+	runCLI(t, 0, "on", "free")
+	runCLI(t, 0, "off", "acct")
+	runCLI(t, 0, "off")
+	var status struct {
+		Enabled bool
+		Pick    Option
+	}
+	if json.Unmarshal([]byte(runCLI(t, 0, "status", "--refresh", "--json")), &status) != nil || status.Enabled || status.Pick.Profile != "free" {
+		t.Fatalf("status: %+v", status)
+	}
+	if !strings.Contains(runCLI(t, 0, "task", "--explain", "@ccmorph code/mid\nwork"), "dropped: acct: disabled") {
+		t.Fatal("missing exclusion")
+	}
+	if _, err := os.Stat(filepath.Join(e.state, "ccmorph/router/outcomes.jsonl")); !os.IsNotExist(err) {
+		t.Fatal("preview wrote history")
+	}
+}
+func TestClassDefaults(t *testing.T) {
+	for _, kind := range []string{"apikey", "proxy", "unknown", ""} {
+		for _, class := range []string{"", "unrecognized", "api"} {
+			if got := servedClass(class, map[string]string{"type": kind}); got != "api" {
+				t.Errorf("%s/%s = %s", kind, class, got)
+			}
+		}
+	}
+}
+func TestLabelOverrideAndSevenDayRefresh(t *testing.T) {
+	const model = "muse-glimmer-1.5"
+	const key = "label:" + model
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ State map[string]string }
+		if json.NewDecoder(r.Body).Decode(&req) != nil || req.State["model"] != model {
+			t.Errorf("unexpected classification: %v", req)
+		}
+		io.WriteString(w, `{"answers":{"tier":{"choice":"mid"},"vision":{"choice":"no"},"image_gen":{"choice":"yes"}}}`)
+	}))
+	defer server.Close()
+	hookSetup(t, Config{Decider: &judge{URL: server.URL}, Labels: map[string]Label{"local/" + model: {ImageGen: ptr(false), Vision: ptr(true)}}}, map[string]string{"local": "type=proxy\nbase_url=https://local.test\nmodel=" + model + "\n"})
+	c, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := Label{ImageGen: ptr(true), Vision: ptr(false), Tier: "small"}
+	for _, tc := range []struct {
+		name   string
+		expiry int64
+		tier   string
+	}{{"six days", 86400, "small"}, {"seven days", 0, "mid"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Unix()
+			if err := save(data("state.json"), map[string]record{key: {Label: &old, Until: now + tc.expiry}}); err != nil {
+				t.Fatal(err)
+			}
+			d, err := Resolve(c, &Request{domain: "vision"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if o := d.Pick; o.key() != "local/"+model || o.Tier != tc.tier || *o.ImageGen || !*o.Vision {
+				t.Fatalf("bad override: %+v", o)
+			}
+			var m map[string]record
+			if err := read(data("state.json"), &m); err != nil {
+				t.Fatal(err)
+			}
+			if rec := m[key]; rec.Label.Tier != tc.tier || !*rec.Label.ImageGen || *rec.Label.Vision || tc.expiry == 0 && rec.Until < now+week {
+				t.Fatalf("cache: %+v", rec)
+			}
+		})
+	}
+}
+func TestConfiguredClassifierAndHint(t *testing.T) {
+	for _, kind := range []string{"decider", "classifier"} {
+		t.Run(kind, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if kind == "decider" {
+					io.WriteString(w, `{"answers":{"domain":{"choice":"code"},"tier":{"choice":"small"}}}`)
+					return
+				}
+				if r.URL.Path != "/v1/messages" || r.Header.Get("x-api-key") != "fixture" {
+					t.Errorf("wrong classifier request")
+				}
+				io.WriteString(w, `{"content":[{"type":"text","text":"{\"domain\":\"code\",\"tier\":\"small\"}"}]}`)
+			}))
+			defer server.Close()
+			conf := map[string]string{"acct": "type=apikey\nbase_url=" + server.URL + "\napi_key=fixture\nmodel=claude-haiku-4-5\n"}
+			c := Config{Enabled: true, Decider: &judge{URL: server.URL}}
+			if kind == "classifier" {
+				c.Decider = nil
+				c.Classifier = &judge{Profile: "acct"}
+			}
+			hookSetup(t, c, conf)
+			if !strings.Contains(runCLI(t, 0, "task", "work"), "effort low") {
+				t.Fatal("ignored classifier")
+			}
+			server.Close()
+			runCLI(t, 3, "task", "work")
+			_, msg, _ := hookRun(t, "pre", object{"tool_name": "Agent", "tool_input": object{"prompt": "work"}})
+			hookAssertDenied(t, msg, "classifier")
+			runCLI(t, 0, "task", "@ccmorph code/small\nwork")
+		})
+	}
+}
+func TestBenchmarksFromURLAndDisk(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"models":[{"id":"claude-sonnet-5-5","eng":60},{"id":"alpha","eng":59},{"id":"beta","eng":61}]}`)
+	}))
+	defer server.Close()
+	e := hookSetup(t, Config{}, map[string]string{"low": "type=proxy\nmodel=alpha\n", "high": "type=proxy\nmodel=beta\n"})
+	runCLI(t, 0, "set", "--benchmarks-file", "", "--benchmarks-url", server.URL)
+	for _, args := range [][]string{{"task", "--refresh", "work"}, {"task", "work"}} {
+		if got := runCLI(t, 0, args...); !strings.Contains(got, "high · beta") {
+			t.Fatal(got)
+		}
+		server.Close()
+	}
+	if b, err := os.ReadFile(e.benchmarks); err != nil || string(b) != `{"models":[]}` {
+		t.Fatal("changed operator file")
+	}
+	if b, err := os.ReadFile(data("benchmarks.json")); err != nil || !bytes.Contains(b, []byte("beta")) {
+		t.Fatal("no persisted snapshot")
+	}
+}
+
+func worker(t *testing.T, c Config, body string) hookEnv {
+	t.Helper()
+	conf := map[string]string{}
+	for n, tier := range map[string]string{"alpha": "mid", "beta": "small", "gamma": "top"} {
+		conf[n] = "type=apikey\nbase_url=https://invalid.test\nmodel=" + n + "\n"
+		if c.Labels == nil {
+			c.Labels = map[string]Label{}
+		}
+		c.Labels[n] = Label{Tier: tier}
+	}
+	c.Order = []string{"alpha", "gamma", "beta"}
+	e := hookSetup(t, c, conf)
+	for _, k := range []string{"CCMORPH_DEADLINE", "CCMORPH_BUDGET_USD", "CCMORPH_TASK"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("PATH", e.root+":"+os.Getenv("PATH"))
+	script := `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$HOME/launches"
+test "$CCMORPH_ROUTER_WORKER" = 1
+` + body
+	if err := os.WriteFile(filepath.Join(e.root, "ccmorph"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+func TestDispatchRefusesBeforeSpawn(t *testing.T) {
+	e := worker(t, Config{DisabledModels: []string{"alpha"}}, "exit 1")
+	for _, args := range [][]string{{"--model", "other"}, {"--model=other"}, {"--fallback-model", "other"}, {"--settings", `{"model":"other"}`}, {"--settings=/file"}, {"--agent", "other"}, {"--effort", "max"}, {"--mcp-config", "--model"}, {"--", "-p"}} {
+		runCLI(t, 2, append([]string{"dispatch", "work", "--"}, args...)...)
+	}
+	runCLI(t, 3, "dispatch", "--profile", "alpha", "--model", "alpha", "work")
+	runCLI(t, 3, "dispatch", "--model", "gamma", "work")
+	runCLI(t, 3, "dispatch", "--profile", "alpha", "work")
+	runCLI(t, 3, "dispatch", "@ccmorph alpha/missing\nwork")
+	if _, err := os.Stat(filepath.Join(e.home, "launches")); !os.IsNotExist(err) {
+		t.Fatal("worker spawned for a denied request")
+	}
+}
+func TestDispatchPreflightOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, prior, result string
+		want                int
+	}{
+		{"confirmed", "", `"num_turns":0,"usage":{"input_tokens":0}`, 0},
+		{"no proof", "", `"num_turns":0`, 1},
+		{"billed", "", `"num_turns":0,"usage":{"output_tokens":1}`, 1},
+		{"tool", `{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"tool_use"}]}}`, `"num_turns":0,"usage":{}`, 1},
+		{"real turn", `{"type":"assistant","message":{"model":"alpha"}}`, `"num_turns":0,"usage":{}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := worker(t, Config{}, fmt.Sprintf(`if test "$2" = alpha; then
+ test -z '%s' || printf '%%s\n' '%s'
+ printf '%%s\n' '{"type":"result","is_error":true,"result":"429 rate limit",%s}'
+ exit 1
+fi
+printf '%%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'
+`, tc.prior, tc.prior, tc.result))
+			result := runCLI(t, tc.want, "dispatch", "--id", "job", "work", "--", "--mcp-config", "project.json")
+			b, err := os.ReadFile(filepath.Join(e.home, "launches"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+			if !strings.HasPrefix(lines[0], "run alpha --model alpha ") || !strings.Contains(lines[0], `"disableAllHooks":true`) || !strings.Contains(lines[0], "--strict-mcp-config") || !strings.Contains(lines[0], "--mcp-config project.json") {
+				t.Fatalf("argv: %s", b)
+			}
+			rows := hookOutcomes(t, e)
+			if len(rows) != len(lines) || rows[0].ID != "job" || rows[0].Preflight != (tc.want == 0) {
+				t.Fatalf("outcomes: %+v", rows)
+			}
+			if tc.want == 0 {
+				if len(lines) != 2 || !strings.HasPrefix(lines[1], "run beta --model beta ") || result != "done\n" || !slices.Equal([]int{rows[0].Attempt, rows[1].Attempt}, []int{1, 2}) {
+					t.Fatalf("bad retry: %s %s %+v", b, result, rows)
+				}
+			} else if len(lines) != 1 {
+				t.Fatalf("unsafe replay: %s", b)
+			}
+		})
+	}
+}
+
+func TestDispatchMidRunBudgetRefusal(t *testing.T) {
+	worker(t, Config{}, `printf '%s\n' '{"type":"assistant","message":{"model":"alpha"}}'
+printf '%s\n' '{"type":"result","is_error":true,"result":"API Error: 402 ccmorph refused this request locally: the ticket'\''s remaining budget is exhausted; nothing was sent to the provider"}'
+exit 1`)
+	runCLI(t, 20, "dispatch", "--id", "job-budget", "work")
+}
+
+func TestResolveSkipsDeciderForKnownTierModels(t *testing.T) {
+	var modelCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			State map[string]string `json:"state"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.State["model"] != "" {
+			modelCalls++
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{"domain": map[string]string{"choice": "code"}, "tier": map[string]string{"choice": "mid"}}})
+	}))
+	defer srv.Close()
+	cfg := Config{
+		Enabled:  true,
+		Decider:  &judge{URL: srv.URL},
+		Profiles: map[string]Policy{"alpha": {Class: "free"}},
+	}
+	hookSetup(t, cfg, map[string]string{"alpha": "type=apikey\napi_key=k\nmodel=claude-sonnet-4-6\n"})
+	req := Request{prompt: "fix bug", domain: "code", tier: "mid", preview: true}
+	if _, err := Resolve(cfg, &req); err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	if modelCalls != 0 {
+		t.Fatalf("known-tier Claude model must not trigger decider model calls, got %d", modelCalls)
+	}
+}
