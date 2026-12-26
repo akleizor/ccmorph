@@ -54,6 +54,13 @@ type agentHop struct {
 	bridges  []heldBridge          // provider bridges this session holds a use of
 	adapters []*util.SharedAdapter // gateway adapters this session holds a use of
 	logMu    sync.Mutex
+
+	// idleAfter releases a subagent's SharedAdapter hold once no request has
+	// used its target for this long (zero means idleSubagentHold). idleNow and
+	// idleAfterFunc are test hooks for the clock and timer.
+	idleAfter     time.Duration
+	idleNow       func() time.Time
+	idleAfterFunc func(time.Duration, func()) *time.Timer
 }
 
 type confStamp struct {
@@ -65,20 +72,28 @@ type confStamp struct {
 // first, and a failure is kept a while so a broken profile is not retried by
 // every request of a busy agent.
 type target struct {
-	once     sync.Once
-	t        agentproxy.Target
-	err      error
-	at       time.Time
-	stamp    confStamp           // <profile>.conf mtime+size: edits evict the cached target
-	sub      bool                // a subscription token, which its own sessions refresh in place
-	gateway  bool                // a non-native gateway profile: validate per-pick AdapterModel
-	sa       *util.SharedAdapter // its gateway adapter: a dead one evicts the cached target
-	sb       *util.SharedBridge  // its provider bridge: a dead one evicts the cached target
-	sbAuth   string              // the provider bridge's auth dir, for Release on eviction
-	inFlight int                 // active requests using this target; holds release once drained
-	evicted  bool                // removed from h.targets; holds release once inFlight == 0
-	released bool                // holds already detached for Release
+	once      sync.Once
+	t         agentproxy.Target
+	err       error
+	at        time.Time
+	stamp     confStamp           // <profile>.conf mtime+size: edits evict the cached target
+	sub       bool                // a subscription token, which its own sessions refresh in place
+	gateway   bool                // a non-native gateway profile: validate per-pick AdapterModel
+	sa        *util.SharedAdapter // its gateway adapter: a dead one evicts the cached target
+	sb        *util.SharedBridge  // its provider bridge: a dead one evicts the cached target
+	sbAuth    string              // the provider bridge's auth dir, for Release on eviction
+	inFlight  int                 // active requests using this target; holds release once drained
+	evicted   bool                // removed from h.targets; holds release once inFlight == 0
+	released  bool                // holds already detached for Release
+	lastUse   time.Time           // when the last request for this target finished
+	idleTimer *time.Timer         // pending idle-release timer
+	idleGen   uint64              // identifies the timer this target last armed
 }
+
+// idleSubagentHold is how long a subagent gateway target may go unused before
+// its SharedAdapter hold is released. A later subagent request for the same
+// profile resolves again and acquires the current adapter.
+const idleSubagentHold = 10 * time.Minute
 
 // adapterGone: the adapter a cached target names has exited, so the target is
 // resolved again (a new adapter) instead of failing every later request.
@@ -289,6 +304,11 @@ func (h *agentHop) stop() {
 	for _, e := range h.targets {
 		e.evicted = true
 		e.released = true
+		e.idleGen++
+		if e.idleTimer != nil {
+			e.idleTimer.Stop()
+			e.idleTimer = nil
+		}
 	}
 	bridges := h.bridges
 	adapters := h.adapters
@@ -333,6 +353,70 @@ func releaseTargetHolds(dead *util.SharedAdapter, deadBridge heldBridge) {
 	if deadBridge.b != nil {
 		deadBridge.b.Release(deadBridge.auth)
 	}
+}
+
+func (h *agentHop) idleHoldFor() time.Duration {
+	if h.idleAfter > 0 {
+		return h.idleAfter
+	}
+	return idleSubagentHold
+}
+
+func (h *agentHop) idleNowTime() time.Time {
+	if h.idleNow != nil {
+		return h.idleNow()
+	}
+	return time.Now()
+}
+
+// armIdleLocked schedules releasing e's SharedAdapter hold once d passes with
+// no new use. A previous timer is stopped, and idleGen makes an already-fired
+// callback stale.
+func (h *agentHop) armIdleLocked(id string, e *target, d time.Duration) {
+	if e.sa == nil || e.evicted || e.released || e.inFlight > 0 || h.targets[id] != e {
+		return
+	}
+	if e.idleTimer != nil {
+		e.idleTimer.Stop()
+		e.idleTimer = nil
+	}
+	e.idleGen++
+	gen := e.idleGen
+	if h.idleAfterFunc != nil {
+		e.idleTimer = h.idleAfterFunc(d, func() { h.releaseIdle(id, e, gen) })
+	} else {
+		e.idleTimer = time.AfterFunc(d, func() { h.releaseIdle(id, e, gen) })
+	}
+}
+
+// releaseIdle runs when e's idle timer fires: it drops the cached target and
+// its SharedAdapter hold only if the target is still idle and no request is in
+// flight, releasing the hold outside h.mu.
+func (h *agentHop) releaseIdle(id string, e *target, gen uint64) {
+	h.mu.Lock()
+	if h.targets[id] != e || e.idleGen != gen || e.sa == nil {
+		h.mu.Unlock()
+		return
+	}
+	if e.inFlight > 0 {
+		h.mu.Unlock()
+		return
+	}
+	if rem := h.idleHoldFor() - h.idleNowTime().Sub(e.lastUse); rem > 0 {
+		h.armIdleLocked(id, e, rem)
+		h.mu.Unlock()
+		return
+	}
+	delete(h.targets, id)
+	e.evicted = true
+	e.idleGen++
+	if e.idleTimer != nil {
+		e.idleTimer.Stop()
+		e.idleTimer = nil
+	}
+	sa, hb := h.detachHoldsLocked(e)
+	h.mu.Unlock()
+	releaseTargetHolds(sa, hb)
 }
 
 // errNotServed: a profile whose sign-in the proxy cannot carry yet.
@@ -460,6 +544,11 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 				return
 			}
 			e.evicted = true
+			e.idleGen++
+			if e.idleTimer != nil {
+				e.idleTimer.Stop()
+				e.idleTimer = nil
+			}
 			if e.inFlight == 0 {
 				dead, deadBridge = h.detachHoldsLocked(e)
 			}
@@ -498,8 +587,11 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 				)
 				h.mu.Lock()
 				e.inFlight--
+				e.lastUse = h.idleNowTime()
 				if e.evicted && e.inFlight == 0 {
 					sa, hb = h.detachHoldsLocked(e)
+				} else if e.inFlight == 0 {
+					h.armIdleLocked(id, e, h.idleHoldFor())
 				}
 				h.mu.Unlock()
 				releaseTargetHolds(sa, hb)

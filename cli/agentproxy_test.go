@@ -6,6 +6,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // A Bash command in the session runs with the env the session had before the
@@ -48,5 +53,250 @@ export HTTPS_PROXY=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 NODE_EXTRA_
 	// CLAUDE_CODE_TETHER_LIVE gets back the person's own value.
 	if got := strings.TrimSpace(string(out)); got != "kept|http://corp:3128|unset|/corp/ca's.pem|unset|unset|1" {
 		t.Fatalf("Bash env: %s", got)
+	}
+}
+
+// gatewayHopFixture is a launcher and agent hop for one gateway profile whose
+// stand-in core starts a shared adapter and runs the real subagent route-hold.
+func gatewayHopFixture(t *testing.T) (*launcher, *agentHop, string) {
+	t.Helper()
+	state, profiles := t.TempDir(), t.TempDir()
+	conf := filepath.Join(state, "gw.conf")
+	if err := os.WriteFile(conf, []byte("type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	core := filepath.Join(bin, "ccmorph-core")
+	script := "#!/bin/sh\nif [ \"$1\" = util ]; then export CCMORPH_TEST_HOLD_USERS=1; exec " + shellQuote(coreCopy(t)) + " \"$@\"; fi\n" +
+		"trap 'kill $!; exit 0' TERM; echo PORT=$$; sleep 60 & wait\n"
+	if err := os.WriteFile(core, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l := &launcher{dir: state, profileDirs: profiles, libexec: bin}
+	h := &agentHop{targets: map[string]*target{}}
+	t.Cleanup(h.stop)
+	return l, h, conf
+}
+
+func gatewayUsers(l *launcher, conf string) string {
+	core := filepath.Join(l.libexec, "ccmorph-core")
+	return util.AdapterBase(filepath.Join(l.dir, "auth"), "gw", util.AdapterKey("gw", conf, core)) + ".users"
+}
+
+type idleArm struct {
+	d  time.Duration
+	fn func()
+}
+
+// idleClock drives agentHop's idle timer and clock without sleeping.
+type idleClock struct {
+	now  time.Time
+	arms []idleArm
+}
+
+func (c *idleClock) install(h *agentHop, idle time.Duration) {
+	h.idleAfter = idle
+	h.idleNow = func() time.Time { return c.now }
+	h.idleAfterFunc = func(d time.Duration, fn func()) *time.Timer {
+		c.arms = append(c.arms, idleArm{d: d, fn: fn})
+		return nil
+	}
+}
+
+func (c *idleClock) last(t *testing.T) idleArm {
+	t.Helper()
+	if len(c.arms) == 0 {
+		t.Fatal("no idle timer was armed")
+	}
+	return c.arms[len(c.arms)-1]
+}
+
+func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
+	l, h, conf := gatewayHopFixture(t)
+	clk := &idleClock{now: time.Unix(1000, 0)}
+	const idleFor = 10 * time.Minute
+	clk.install(h, idleFor)
+	users := gatewayUsers(l, conf)
+	resolve := h.resolver(l)
+	pick := agentproxy.Pick{Word: "gw", Model: "m1", Strict: true}
+
+	t1, err := resolve(pick)
+	if err != nil {
+		t.Fatalf("first resolve: %v", err)
+	}
+	h.mu.Lock()
+	if len(h.adapters) != 1 || h.targets["gw"] == nil {
+		h.mu.Unlock()
+		t.Fatalf("first resolve: adapters=%d targets=%d", len(h.adapters), len(h.targets))
+	}
+	firstPID := h.adapters[0].PID
+	h.mu.Unlock()
+	if !usersHeld(users) {
+		t.Fatal("the subagent adapter hold is not held while the request is active")
+	}
+	t1.Release()
+	if got := clk.last(t); got.d != idleFor {
+		t.Fatalf("idle timer = %v, want %v", got.d, idleFor)
+	}
+
+	// A later request restarts the idle window from its own completion.
+	clk.now = clk.now.Add(idleFor / 2)
+	t2, err := resolve(pick)
+	if err != nil {
+		t.Fatalf("second resolve: %v", err)
+	}
+	t2.Release()
+
+	// Firing just before the window elapses since the last use must not release,
+	// and must re-arm for the remaining time.
+	clk.now = clk.now.Add(idleFor - time.Second)
+	clk.last(t).fn()
+	if next := clk.last(t); next.d != time.Second {
+		t.Fatalf("early idle wake re-armed for %v, want 1s", next.d)
+	}
+	h.mu.Lock()
+	cached := h.targets["gw"] != nil
+	nHold := len(h.adapters)
+	h.mu.Unlock()
+	if !cached || nHold != 1 || !usersHeld(users) {
+		t.Fatalf("released before the idle period elapsed: cached=%v adapters=%d held=%v", cached, nHold, usersHeld(users))
+	}
+
+	clk.now = clk.now.Add(time.Second)
+	clk.last(t).fn()
+	h.mu.Lock()
+	cached = h.targets["gw"] != nil
+	nHold = len(h.adapters)
+	h.mu.Unlock()
+	if cached || nHold != 0 || usersHeld(users) {
+		t.Fatalf("idle release left state: cached=%v adapters=%d held=%v", cached, nHold, usersHeld(users))
+	}
+	if proc.Probe(firstPID) != proc.Gone {
+		t.Fatalf("released adapter %d still runs", firstPID)
+	}
+
+	// The next request transparently resolves again and acquires a fresh adapter.
+	t3, err := resolve(pick)
+	if err != nil {
+		t.Fatalf("resolve after idle release: %v", err)
+	}
+	h.mu.Lock()
+	reacquired := len(h.adapters) == 1 && h.targets["gw"] != nil
+	newPID := 0
+	if len(h.adapters) == 1 {
+		newPID = h.adapters[0].PID
+	}
+	h.mu.Unlock()
+	if !reacquired || newPID == firstPID || proc.Probe(newPID) != proc.Alive {
+		t.Fatalf("re-acquisition did not start a fresh adapter: reacquired=%v pid=%d old=%d", reacquired, newPID, firstPID)
+	}
+	if !usersHeld(users) {
+		t.Fatal("re-acquired adapter hold is not held")
+	}
+	t3.Release()
+}
+
+func TestAnActiveSubagentAdapterIsNotReleasedWhileInFlight(t *testing.T) {
+	l, h, conf := gatewayHopFixture(t)
+	clk := &idleClock{now: time.Unix(2000, 0)}
+	const idleFor = time.Minute
+	clk.install(h, idleFor)
+	users := gatewayUsers(l, conf)
+	resolve := h.resolver(l)
+	pick := agentproxy.Pick{Word: "gw", Model: "m1", Strict: true}
+
+	t1, err := resolve(pick)
+	if err != nil {
+		t.Fatalf("first resolve: %v", err)
+	}
+	t1.Release()
+
+	t2, err := resolve(pick)
+	if err != nil {
+		t.Fatalf("resolve with pending idle timer: %v", err)
+	}
+	h.mu.Lock()
+	target := h.targets["gw"]
+	inFlight := 0
+	if target != nil {
+		inFlight = target.inFlight
+	}
+	nHold := len(h.adapters)
+	h.mu.Unlock()
+	if target == nil || inFlight != 1 || nHold != 1 {
+		t.Fatalf("pending idle timer lost the target or hold: target=%v inFlight=%d adapters=%d", target != nil, inFlight, nHold)
+	}
+
+	// The armed timer fires past the first use's deadline while t2 is active.
+	clk.now = clk.now.Add(idleFor + time.Minute)
+	clk.last(t).fn()
+	h.mu.Lock()
+	stillCached := h.targets["gw"] == target
+	stillHeld := !target.released && len(h.adapters) == 1
+	h.mu.Unlock()
+	if !stillCached || !stillHeld || !usersHeld(users) {
+		t.Fatalf("idle timer released an in-flight target: cached=%v held=%v users=%v", stillCached, stillHeld, usersHeld(users))
+	}
+
+	// Once the in-flight request completes, a fresh idle window releases it.
+	releasedAt := clk.now
+	t2.Release()
+	if got := clk.last(t); got.d != idleFor {
+		t.Fatalf("post-drain idle timer = %v, want %v", got.d, idleFor)
+	}
+	clk.now = releasedAt.Add(idleFor)
+	clk.last(t).fn()
+	h.mu.Lock()
+	stillCached = h.targets["gw"] != nil
+	nHold = len(h.adapters)
+	h.mu.Unlock()
+	if stillCached || nHold != 0 || usersHeld(users) {
+		t.Fatalf("after drain and idle window: cached=%v adapters=%d held=%v", stillCached, nHold, usersHeld(users))
+	}
+}
+
+func TestSessionExitReleasesAdapterWithPendingIdleTimer(t *testing.T) {
+	l, h, conf := gatewayHopFixture(t)
+	clk := &idleClock{now: time.Unix(3000, 0)}
+	const idleFor = time.Minute
+	clk.install(h, idleFor)
+	users := gatewayUsers(l, conf)
+	resolve := h.resolver(l)
+
+	tg, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1", Strict: true})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	h.mu.Lock()
+	pid := h.adapters[0].PID
+	h.mu.Unlock()
+	tg.Release()
+	pending := clk.last(t)
+	before := len(clk.arms)
+
+	h.stop()
+	h.mu.Lock()
+	nAdapters, nBridges := len(h.adapters), len(h.bridges)
+	e := h.targets["gw"]
+	released := e != nil && e.released
+	h.mu.Unlock()
+	if nAdapters != 0 || nBridges != 0 || !released {
+		t.Fatalf("stop left holds: adapters=%d bridges=%d released=%v", nAdapters, nBridges, released)
+	}
+	if usersHeld(users) {
+		t.Fatal("stop left the adapter users lock held")
+	}
+	if proc.Probe(pid) != proc.Gone {
+		t.Fatalf("adapter %d still runs after stop", pid)
+	}
+	// A timer that fired after stop must not touch the stopped hop.
+	clk.now = clk.now.Add(idleFor)
+	pending.fn()
+	h.mu.Lock()
+	afterE := h.targets["gw"]
+	afterAdapters := len(h.adapters)
+	h.mu.Unlock()
+	if len(clk.arms) != before || afterE != e || afterAdapters != 0 {
+		t.Fatalf("stale idle callback changed stopped hop: arms %d->%d target=%v adapters=%d", before, len(clk.arms), afterE == e, afterAdapters)
 	}
 }
