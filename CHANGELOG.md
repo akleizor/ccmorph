@@ -7,6 +7,20 @@
 
 ## Unreleased
 
+## v0.6.63 — 2026-12-27
+
+### Fixed
+
+- `shim`: forward Anthropic-only `cache_control` marker fields (`ttl`, `scope`) only to first-party targets so post-Stop 5m forks do not evict 1h gateway message caches (#1961).
+- `shim`: detect an upgraded `ccmorph-core` binary underneath a long-lived adapter session and surface `--ensure-config` stderr on mid-session `/model` switches (#1982).
+- `router`: validate worker args, cwd, and budget on `dispatch --dry-run` (#1952), allow `--append-system-prompt-file` and `--agents` in dispatch child args (#1958), apply dispatch deadline to route resolution (#1968), and settle pending dispatches on `StopFailure` hooks (#1975).
+- `cli`: bound `prepare_cmd` execution and kill its process group (#1967), detect Darwin PTY hangups with `poll` (#1987), and guard `Atoi` pids in `cli/launch_test.go` (#1955).
+
+### Changed
+
+- `rc`: simplify remote-control host management by removing embedded `--check-bypass`/`--check-login` witness modes, legacy pinned-session self-editing retirement, and dead test helpers, unifying recovery in `recover_processless` (#1962, #1963, #1964, #1966).
+- `core`, `cli`: prune orphaned exports after router rewrite and `ParseDiscovered` (#1951), and consolidate idle-hold lifecycle handling in `agentHop` (#1627).
+
 ## v0.6.62 — 2026-12-26
 
 ### Fixed
