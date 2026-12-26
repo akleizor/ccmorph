@@ -471,8 +471,16 @@ func TestAnOldSpillInAnotherDayIsRetired(t *testing.T) {
 // route and returns the written rows keyed by the response id that answers it.
 func relayRows(t *testing.T, bodies ...string) map[string]string {
 	t.Helper()
+	return relayRowsTo(t, "http://up.invalid", bodies...)
+}
+
+// relayRowsTo is relayRows over one named route upstream. The upstream is what
+// decides whether the pipeline rewrites the body for portability, so a
+// first-party upstream here records the client's own marker fields.
+func relayRowsTo(t *testing.T, upstream string, bodies ...string) map[string]string {
+	t.Helper()
 	dir := stateHome(t)
-	s := NewServer("http://up.invalid")
+	s := NewServer(upstream)
 	n := 0
 	s.remote = &http.Client{Transport: roundTrip(func(*http.Request) *http.Response {
 		n++
@@ -483,7 +491,7 @@ func relayRows(t *testing.T, bodies ...string) map[string]string {
 			ContentLength: int64(len(body))}
 	})}
 	sum := sha256.Sum256([]byte("k"))
-	spec := `{"profile":"p","identity":"i","upstream":"http://up.invalid","timeout":1,"key_sha256":"` + hex.EncodeToString(sum[:]) + `"}`
+	spec := `{"profile":"p","identity":"i","upstream":` + strconv.Quote(upstream) + `,"timeout":1,"key_sha256":"` + hex.EncodeToString(sum[:]) + `"}`
 	routes, err := newModelRoutes(spec, s.remote)
 	if err != nil {
 		t.Fatal(err)
@@ -572,14 +580,14 @@ func TestRowsCorrelateTheWarmCacheLineageFromMetadataOnly(t *testing.T) {
 			t.Fatalf("an append-only history moved the head digest: %q vs %q", h1, h2)
 		}
 		e1, n1 := lineageEntries(t, r1)
-		if want := []string{"t1:5m", "s0:1h", "m0.0:1h"}; strings.Join(n1, ",") != strings.Join(want, ",") {
+		if want := []string{"t1:5m", "s0:5m", "m0.0:5m"}; strings.Join(n1, ",") != strings.Join(want, ",") {
 			t.Fatalf("call 1 breakpoints %v, want %v", n1, want)
 		}
 		e2, n2 := lineageEntries(t, r2)
-		if strings.Join(n2, ",") != "t1:5m,s0:1h,m0.0:1h,m2.0:1h" {
+		if strings.Join(n2, ",") != "t1:5m,s0:5m,m0.0:5m,m2.0:5m" {
 			t.Fatalf("call 2 breakpoints %v", n2)
 		}
-		for _, name := range []string{"t1:5m", "s0:1h", "m0.0:1h"} {
+		for _, name := range []string{"t1:5m", "s0:5m", "m0.0:5m"} {
 			if e2[name] != e1[name] {
 				t.Fatalf("the warm prefix at %q was rewritten by an append-only history: %q vs %q", name, e1[name], e2[name])
 			}
@@ -594,7 +602,7 @@ func TestRowsCorrelateTheWarmCacheLineageFromMetadataOnly(t *testing.T) {
 		if e3["t1:5m"] != e2["t1:5m"] {
 			t.Fatal("the digest above the rewritten system block moved: the head digest cannot say where the divergence starts")
 		}
-		if e3["s0:1h"] == e2["s0:1h"] || e3["m2.0:1h"] == e2["m2.0:1h"] {
+		if e3["s0:5m"] == e2["s0:5m"] || e3["m2.0:5m"] == e2["m2.0:5m"] {
 			t.Fatal("a rewritten system block left a digest below it unchanged")
 		}
 	})
@@ -642,10 +650,23 @@ func TestRowsCorrelateTheWarmCacheLineageFromMetadataOnly(t *testing.T) {
 		got := relayRows(t, call("1h"), call("5m"))
 		e1, n1 := lineageEntries(t, got["msg_lin_1"])
 		e2, n2 := lineageEntries(t, got["msg_lin_2"])
-		if strings.Join(n1, ",") != "auto@m0.0:1h" || strings.Join(n2, ",") != "auto@m0.0:5m" {
-			t.Fatalf("automatic breakpoints %v and %v, want [auto@m0.0:1h] and [auto@m0.0:5m]", n1, n2)
+		if strings.Join(n1, ",") != "auto@m0.0:5m" || strings.Join(n2, ",") != "auto@m0.0:5m" {
+			t.Fatalf("automatic breakpoints %v and %v, want the gateway route to record both ttls as the portable :5m", n1, n2)
 		}
-		if e1["auto@m0.0:1h"] != e2["auto@m0.0:5m"] {
+		if e1["auto@m0.0:5m"] != e2["auto@m0.0:5m"] {
+			t.Fatal("the same prompt hashed differently across the two calls: the scope change cannot be told from a byte change")
+		}
+		// The first-party relay forwards both explicit ttls, so it is where
+		// the scope-not-bytes witness still runs: the ttl lives in the
+		// entry's name, never in the digest, so two bodies differing only
+		// in it must still hash identically.
+		fp := relayRowsTo(t, "https://api.anthropic.com", call("1h"), call("5m"))
+		fe1, f1 := lineageEntries(t, fp["msg_lin_1"])
+		fe2, f2 := lineageEntries(t, fp["msg_lin_2"])
+		if strings.Join(f1, ",") != "auto@m0.0:1h" || strings.Join(f2, ",") != "auto@m0.0:5m" {
+			t.Fatalf("a first-party relay must record the ttl it forwards, got %v and %v", f1, f2)
+		}
+		if fe1["auto@m0.0:1h"] != fe2["auto@m0.0:5m"] {
 			t.Fatal("the same prompt hashed differently across the two calls: the scope change cannot be told from a byte change")
 		}
 	})
@@ -654,12 +675,23 @@ func TestRowsCorrelateTheWarmCacheLineageFromMetadataOnly(t *testing.T) {
 		body := `{"model":"m","cache_control":{"type":"ephemeral","ttl":"canary-here"},` +
 			`"system":[{"type":"text","text":"s","cache_control":{"type":"ephemeral","ttl":"canary-one"}}],` +
 			`"messages":[{"role":"user","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral","ttl":"canary-two"}}]}]}`
-		for _, row := range relayRows(t, body) {
-			if strings.Contains(row, "canary") {
-				t.Fatalf("the row carries the supplied ttl text: %s", row)
-			}
-			if _, names := lineageEntries(t, row); strings.Join(names, ",") != "s0:invalid,m0.0:invalid,auto@m0.0:invalid" {
-				t.Fatalf("unrecognized ttls read as %v, want [s0:invalid m0.0:invalid auto@m0.0:invalid]", names)
+		// The gateway relay never sees the supplied text at all: the field is
+		// dropped on the way out. The first-party relay forwards it, and the
+		// row still names the marker by a fixed word, not by the input.
+		gateway := relayRows(t, body)
+		first := relayRowsTo(t, "https://api.anthropic.com", body)
+		want := map[string]string{
+			"gateway":     "s0:5m,m0.0:5m,auto@m0.0:5m",
+			"first-party": "s0:invalid,m0.0:invalid,auto@m0.0:invalid",
+		}
+		for kind, got := range map[string]map[string]string{"gateway": gateway, "first-party": first} {
+			for _, row := range got {
+				if strings.Contains(row, "canary") {
+					t.Fatalf("the %s row carries the supplied ttl text: %s", kind, row)
+				}
+				if _, names := lineageEntries(t, row); strings.Join(names, ",") != want[kind] {
+					t.Fatalf("%s unrecognized ttls read as %v, want [%s]", kind, names, strings.ReplaceAll(want[kind], ",", " "))
+				}
 			}
 		}
 	})
@@ -677,7 +709,7 @@ func TestRowsCorrelateTheWarmCacheLineageFromMetadataOnly(t *testing.T) {
 		}
 		e1, n1 := lineageEntries(t, r1)
 		e2, n2 := lineageEntries(t, r2)
-		if strings.Join(n1, ",") != strings.Join(n2, ",") || e1["s0:1h"] != e2["s0:1h"] {
+		if strings.Join(n1, ",") != strings.Join(n2, ",") || e1["s0:5m"] != e2["s0:5m"] {
 			t.Fatal("a tool_choice change moved the prompt's own prefix digest: the head alone must carry it")
 		}
 	})
@@ -699,19 +731,19 @@ func TestRowsCorrelateTheWarmCacheLineageFromMetadataOnly(t *testing.T) {
 		e2, n2 := lineageEntries(t, r2)
 		e3, n3 := lineageEntries(t, r3)
 		e4, n4 := lineageEntries(t, r4)
-		if strings.Join(n1, ",") != "s0:1h,auto@m0.0:1h" {
-			t.Fatalf("one message reads as %v, want [s0:1h auto@m0.0:1h]", n1)
+		if strings.Join(n1, ",") != "s0:5m,auto@m0.0:5m" {
+			t.Fatalf("one message reads as %v, want [s0:5m auto@m0.0:5m]", n1)
 		}
-		if strings.Join(n2, ",") != "s0:1h,auto@m2.0:1h" {
-			t.Fatalf("an appended history left the automatic breakpoint at %v, want [s0:1h auto@m2.0:1h]", n2)
+		if strings.Join(n2, ",") != "s0:5m,auto@m2.0:5m" {
+			t.Fatalf("an appended history left the automatic breakpoint at %v, want [s0:5m auto@m2.0:5m]", n2)
 		}
 		if strings.Join(n3, ",") != strings.Join(n2, ",") || strings.Join(n4, ",") != strings.Join(n2, ",") {
 			t.Fatalf("a text edit moved the breakpoint name: %v and %v, want %v", n3, n4, n2)
 		}
-		if e3["auto@m2.0:1h"] == e2["auto@m2.0:1h"] || e4["auto@m2.0:1h"] == e2["auto@m2.0:1h"] {
+		if e3["auto@m2.0:5m"] == e2["auto@m2.0:5m"] || e4["auto@m2.0:5m"] == e2["auto@m2.0:5m"] {
 			t.Fatal("a text edit at or before the breakpoint left its digest unchanged")
 		}
-		if e1["s0:1h"] != e2["s0:1h"] || e2["s0:1h"] != e3["s0:1h"] || e3["s0:1h"] != e4["s0:1h"] {
+		if e1["s0:5m"] != e2["s0:5m"] || e2["s0:5m"] != e3["s0:5m"] || e3["s0:5m"] != e4["s0:5m"] {
 			t.Fatal("an append or a message edit moved the system prefix digest")
 		}
 		h1, h2 := rowField(t, r1, "head_sha256"), rowField(t, r2, "head_sha256")

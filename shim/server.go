@@ -656,6 +656,10 @@ func (s *Server) relay(rq *request) {
 	// before hooks see the body. A first-party target keeps its own server tools.
 	if isPost && len(body) > 0 && (rq.path == pathMessages || rq.path == pathCount) && !s.firstParty() {
 		body, d = s.dropServerTools(body, docOf())
+		// Anthropic-only cache marker fields split one session's cacheable
+		// prefix in two on a gateway that has no write tiers to price them;
+		// a first-party target keeps the ttl and scope it can honor.
+		body, d = s.portableCacheMarkers(body, docOf())
 	}
 	// Request hooks (if any) read every POST body, whatever the path; the
 	// device-id swap only the two metadata endpoints.

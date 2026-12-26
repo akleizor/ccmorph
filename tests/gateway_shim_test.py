@@ -1221,3 +1221,82 @@ class StallDeadlineTest(unittest.TestCase):
         self.assertEqual(status, 504)
         self.assertIn("gateway sent nothing", json.loads(data)["error"]["message"])
         self.assertLess(elapsed, 10)
+
+
+MARKER_UP_BODIES = []
+
+MARKER_UP_RESPONSE = json.dumps({
+    "id": "msg_marker", "type": "message", "role": "assistant",
+    "content": [{"type": "text", "text": "ok"}],
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}).encode()
+
+
+class MarkerUpstream(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("content-length") or 0)
+        MARKER_UP_BODIES.append(self.rfile.read(length))
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(MARKER_UP_RESPONSE)))
+        self.end_headers()
+        self.wfile.write(MARKER_UP_RESPONSE)
+
+
+def marker_body(ttl, scope):
+    marker = {"type": "ephemeral"}
+    if scope:
+        marker["scope"] = "global"
+    marker["ttl"] = ttl
+    return json.dumps({
+        "model": "m",
+        "tools": [{"name": "Read", "input_schema": {"type": "object"},
+                   "cache_control": dict(marker)}],
+        "system": [{"type": "text", "text": "sys", "cache_control": dict(marker)}],
+        "messages": [{"role": "user", "content":
+                      [{"type": "text", "text": "q", "cache_control": dict(marker)}]}],
+    }, separators=(",", ":")).encode()
+
+
+@needs_loopback
+class CacheMarkerPortabilityTest(unittest.TestCase):
+    """A forked 5m side-query and the session's 1h main turn share one
+    cacheable prefix, and only Anthropic's own endpoint reads a marker's ttl
+    and scope. Anywhere else the two requests must reach the upstream with
+    identical marker bytes, or they divide the single cache entry a gateway
+    without 5m-versus-1h write tiers can hold between them."""
+
+    @classmethod
+    def setUpClass(cls):
+        upstream = serve(MarkerUpstream, cls.addClassCleanup)
+        _, cls.port = start_shim(
+            cls, f"http://127.0.0.1:{upstream.server_address[1]}",
+            cleanup=cls.addClassCleanup)
+
+    def post(self, body):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/v1/messages", data=body,
+            headers={"content-type": "application/json"}, method="POST")
+        urllib.request.urlopen(req, timeout=HANG_TIMEOUT).read()
+        return MARKER_UP_BODIES[-1]
+
+    def test_fork_and_main_markers_reach_the_gateway_identical(self):
+        got_main = self.post(marker_body("1h", True))
+        got_fork = self.post(marker_body("5m", False))
+        self.assertNotIn(b'"ttl"', got_main, got_main)
+        self.assertNotIn(b'"scope"', got_main, got_main)
+        self.assertIn(b'"cache_control":{"type":"ephemeral"}', got_main, got_main)
+        self.assertEqual(got_main, got_fork,
+                         "one session's 1h turn and 5m fork reached the "
+                         "gateway as different requests")
+
+    def test_unmarked_body_is_not_rewritten(self):
+        body = json.dumps({"model": "m",
+                           "messages": [{"role": "user", "content": "hi"}]},
+                          separators=(",", ":")).encode()
+        self.assertEqual(self.post(body), body)

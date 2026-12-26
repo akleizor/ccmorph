@@ -62,6 +62,31 @@ func TestExportCountsAResponseTheWayQuotaDoes(t *testing.T) {
 	}
 }
 
+// The instance records the export writes carry the receipt's per-response
+// token buckets, cache reads included: the export is the in-tree reader of
+// whether a turn's warm prefix was actually re-read, not just what it cost.
+func TestExportCarriesCacheReadIntoTheInstance(t *testing.T) {
+	tmp := t.TempDir()
+	store, out := filepath.Join(tmp, "usage"), filepath.Join(tmp, "out")
+	row := exportReceiptJSON("r1", "2026-10-16T01:00:00Z",
+		`{"input_tokens":5,"cache_creation_input_tokens":3,"cache_read_input_tokens":1200,"output_tokens":9,"cost":1.5}`)
+	writeSpendFixture(t, filepath.Join(store, "2026-10-16", "a.json"), row)
+	if _, err := exportOnce(t, store, out); err != nil {
+		t.Fatal(err)
+	}
+	day, err := os.ReadFile(filepath.Join(out, "projects", "ledger", "2026-10-16.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec exportRecord
+	if err := json.Unmarshal(day, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.Message.Usage.CacheRead.String(); got != "1200" {
+		t.Fatalf("the exported instance records cache_read %s, want 1200: %s", got, day)
+	}
+}
+
 func TestTaskSpendUSDPrefilterMatchesExactTaskOnly(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
