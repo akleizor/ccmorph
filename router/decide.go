@@ -261,16 +261,21 @@ func effortRank(m, want string) int {
 }
 func tieBand(cost float64) float64 { return max(.01, .05*cost) }
 
+func taskMetric(r Request) string {
+	m := metrics[r.domain]
+	if r.domain == "writing" && r.lang == "zh" {
+		return "chineseElo"
+	}
+	return m
+}
+
 // Decide only reads its arguments. Anchor each tie band at its minimum,
 // never use pairwise epsilon comparisons (which are non-transitive).
 func Decide(c Config, r Request) (Decision, error) {
 	d := Decision{Task: Task{r.domain, r.tier}}
-	if metrics[r.domain] == "" || tiered(r.domain) && level(r.tier) < 0 {
+	metric := taskMetric(r)
+	if metric == "" || tiered(r.domain) && level(r.tier) < 0 {
 		return d, errors.New("invalid task")
-	}
-	metric := metrics[r.domain]
-	if r.domain == "writing" && r.lang == "zh" {
-		metric = "chineseElo"
 	}
 	minimum := floor(c, r, metric)
 	opts, drops := Authorize(c, r)
