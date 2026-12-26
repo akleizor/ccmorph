@@ -61,8 +61,15 @@ func withPrepareBounds(t *testing.T, timeout, grace time.Duration) {
 	t.Cleanup(func() { prepareTimeout, prepareGrace = origTimeout, origGrace })
 }
 
+// prepareHookBlock is how long the blocking hook stays in its sleep before
+// exiting on its own. It must stay well clear of every test's prepare
+// timeout: when the block ends near the deadline, the hook races its own
+// timeout, exits 0, and the launch continues as a success instead of being
+// refused (#1999).
+const prepareHookBlock = 30 * time.Second
+
 func blockingPrepareHook(shellPID, childPID, started string) string {
-	return "sleep 3 & echo $! > " + shellQuote(childPID) +
+	return "sleep " + strconv.Itoa(int(prepareHookBlock/time.Second)) + " & echo $! > " + shellQuote(childPID) +
 		"; echo $$ > " + shellQuote(shellPID) +
 		"; touch " + shellQuote(started) + "; wait"
 }
@@ -111,10 +118,23 @@ func assertHookStopped(t *testing.T, shellPID, childPID int) {
 
 func TestPrepareCmdTimeoutRefusesActivationAndLaunch(t *testing.T) {
 	const (
-		timeout = 400 * time.Millisecond
-		grace   = 100 * time.Millisecond
-		secret  = "canary-prepare-token"
+		// timeout must clear how long /bin/sh takes to exec and run its
+		// first commands on a loaded CI runner: under parallel test load
+		// on macos-latest the 400ms budget could fire while the hook was
+		// still starting, so the process-group kill assertions raced shell
+		// startup instead of the timeout (#1999).
+		timeout = 3 * time.Second
+		// slowStart turns the activation hook into a late-starter whose
+		// started marker lands only after that old 400ms deadline would
+		// have fired: it must still write its marker and be blocked when
+		// the deadline kills it. Keep it well under timeout.
+		slowStart = "sleep 1; "
+		grace     = 100 * time.Millisecond
+		secret    = "canary-prepare-token"
 	)
+	if timeout >= prepareHookBlock {
+		t.Fatalf("timeout %v must stay well under the hook's %v block, or the hook outruns the deadline and the launch succeeds", timeout, prepareHookBlock)
+	}
 
 	hookWithSecret := func(shellPID, childPID, started string) string {
 		return "HOOK_ACCESS_TOKEN=" + secret + "; " + blockingPrepareHook(shellPID, childPID, started)
@@ -138,7 +158,7 @@ func TestPrepareCmdTimeoutRefusesActivationAndLaunch(t *testing.T) {
 		shellPIDFile := filepath.Join(l.dir, "shell.pid")
 		childPIDFile := filepath.Join(l.dir, "child.pid")
 		started := filepath.Join(l.dir, "started")
-		hook := hookWithSecret(shellPIDFile, childPIDFile, started)
+		hook := slowStart + hookWithSecret(shellPIDFile, childPIDFile, started)
 		conf := strings.Join([]string{
 			"type=sub",
 			"email=a",
@@ -154,7 +174,7 @@ func TestPrepareCmdTimeoutRefusesActivationAndLaunch(t *testing.T) {
 			return l.use([]string{"stuck"})
 		})
 		elapsed := time.Since(start)
-		if elapsed >= 2*time.Second {
+		if elapsed >= timeout+3*time.Second {
 			t.Errorf("activation waited %v, want a refusal bounded by the %v deadline", elapsed, timeout)
 		}
 		if rc == 0 {
@@ -235,7 +255,7 @@ func TestPrepareCmdTimeoutRefusesActivationAndLaunch(t *testing.T) {
 			return gotRC
 		})
 		elapsed := time.Since(start)
-		if elapsed >= 2*time.Second {
+		if elapsed >= timeout+3*time.Second {
 			t.Errorf("session launch waited %v, want a refusal bounded by the %v deadline", elapsed, timeout)
 		}
 		if rc == 0 {
