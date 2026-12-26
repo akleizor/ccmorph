@@ -78,9 +78,23 @@ def _function_params(fn):
     return [arg.arg for arg in args]
 
 
+def _dotted_name(node):
+    # GH-2006: Python 3.8 has no ast.unparse (added in 3.9).  The validator
+    # only ever compares dotted names, so rebuild the Name/Attribute chain;
+    # anything else (subscript, call) has no dotted name and returns None.
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
 def _fixture_autouse(decorator):
-    target = ast.unparse(decorator.func) if isinstance(decorator, ast.Call) else ast.unparse(decorator)
-    if not (target == "pytest.fixture" or target.endswith(".fixture")):
+    target = _dotted_name(decorator.func) if isinstance(decorator, ast.Call) else _dotted_name(decorator)
+    if target is None or not (target == "pytest.fixture" or target.endswith(".fixture")):
         return None
     if isinstance(decorator, ast.Call):
         for keyword in decorator.keywords:
@@ -99,7 +113,8 @@ def _literal_string_list(node):
 
 
 def _pytest_param_id(node):
-    if isinstance(node, ast.Call) and ast.unparse(node.func).endswith(".param"):
+    target = _dotted_name(node.func) if isinstance(node, ast.Call) else None
+    if target is not None and target.endswith(".param"):
         for keyword in node.keywords:
             if keyword.arg == "id" and isinstance(keyword.value, ast.Constant):
                 if isinstance(keyword.value.value, str):
@@ -110,10 +125,8 @@ def _pytest_param_id(node):
 def _extract_parametrize(fn, constants):
     dimensions = []
     for decorator in fn.decorator_list:
-        if not (
-            isinstance(decorator, ast.Call)
-            and ast.unparse(decorator.func).endswith(".parametrize")
-        ):
+        target = _dotted_name(decorator.func) if isinstance(decorator, ast.Call) else None
+        if target is None or not target.endswith(".parametrize"):
             continue
         if len(decorator.args) < 2:
             raise ManifestError(f"{fn.name}: parametrize without names and cases")
@@ -197,7 +210,7 @@ def _direct_requirements(fn):
                     found.add("loopback")
             if isinstance(func, ast.Name) and func.id == "port_outside_the_ephemeral_pool":
                 found.add("loopback")
-            call_name = ast.unparse(func)
+            call_name = _dotted_name(func)
             if call_name in {
                 "subprocess.run",
                 "subprocess.Popen",
@@ -1133,6 +1146,57 @@ def test_validator_rejects_schema_errors_and_allows_recorded_migrations():
         "note": "Removed in an upstream Go migration commit.",
     }
     validate_manifest(migrated, sources)
+
+
+def test_validator_extracts_dotted_decorator_and_call_targets_on_the_python38_floor():
+    # GH-2006: the floor runs this suite on Python 3.8, where ast.unparse does
+    # not exist, so dotted decorator and call targets must resolve from the
+    # AST node chain alone.  A dotted alias of @pytest.fixture and of
+    # pytest.param keeps matching, call targets that are not dotted chains
+    # (registry["pick"](…), reg["x"](…)) are ignored instead of crashing the
+    # extractor, and dotted subprocess calls still record the shell need.
+    suite = "tests/dotted_targets_parity_test.py"
+    source = """\
+import os
+import subprocess
+
+import pytest
+
+
+@pytest.fixture
+def plain_fixture():
+    return 1
+
+
+@other.fixture(autouse=True)
+def aliased_autouse_fixture():
+    return None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("a", id="first"),
+        registry["pick"]("b"),
+    ],
+)
+def test_dotted_targets(value):
+    subprocess.run(["bash", "-c", "true"])
+    os.environ.get("HOME")
+    reg["x"](1)
+"""
+    sources = {suite: source}
+    definitions, fixtures = collect_definitions(sources)
+    by_name = {entry["name"]: entry for entry in fixtures[suite]}
+    assert by_name["plain_fixture"]["autouse"] is False
+    assert by_name["aliased_autouse_fixture"]["autouse"] is True
+    dimensions = definitions[f"{suite}::test_dotted_targets"]["parametrize"]
+    assert dimensions == [
+        {"names": ["value"], "cases": 2, "ids": None, "source": None}
+    ]
+    assert definitions[f"{suite}::test_dotted_targets"]["requirements"] == ["bash"]
+    manifest = _manifest_for_sources(sources)
+    validate_manifest(manifest, sources)
 
 
 def test_validator_rejects_unrecorded_suite_fixture_or_parameter_drift():
