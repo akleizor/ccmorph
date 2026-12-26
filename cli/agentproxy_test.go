@@ -1,6 +1,9 @@
 package cli
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -298,5 +301,85 @@ func TestSessionExitReleasesAdapterWithPendingIdleTimer(t *testing.T) {
 	h.mu.Unlock()
 	if len(clk.arms) != before || afterE != e || afterAdapters != 0 {
 		t.Fatalf("stale idle callback changed stopped hop: arms %d->%d target=%v adapters=%d", before, len(clk.arms), afterE == e, afterAdapters)
+	}
+}
+
+// Ending a target's idle hold is one step: idleGen++ reads an already-fired
+// callback stale, and the pending timer is stopped and forgotten. A lifecycle
+// path (stop, rearm, idle release, eviction) that stops the timer without
+// bumping the generation — or bumps it while leaving the timer armed — lets a
+// stale callback release a live target's hold. All four paths repeated the
+// idiom by hand, so one drifting copy was enough; the idiom now lives only in
+// cancelIdleLocked, and this gate reads the package's sources so the four
+// copies cannot return (#1627).
+func TestIdleHoldEndsOnlyThroughItsLifecycleHelper(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	paths, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var helper *ast.FuncDecl
+	var files []*ast.File
+	for _, path := range paths {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, file)
+		for _, d := range file.Decls {
+			if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == "cancelIdleLocked" {
+				helper = fn
+			}
+		}
+	}
+	if helper == nil {
+		t.Fatal("no cancelIdleLocked in package cli: ending the idle hold is duplicated across the lifecycle paths, where one drifted copy releases a live target's hold; fix: move idleGen++ and the timer stop/clear into cancelIdleLocked and call it from every path (#1627)")
+	}
+	// token.Pos runs across every file in the FileSet, so this window names
+	// the helper itself and no same-numbered line of another file.
+	lo, hi := helper.Pos(), helper.End()
+	stops, bumps := 0, 0
+	for _, file := range files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			if n == nil {
+				return true
+			}
+			inside := n.Pos() >= lo && n.Pos() < hi
+			switch x := n.(type) {
+			case *ast.CallExpr:
+				sel, ok := x.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "Stop" {
+					return true
+				}
+				if recv, ok := sel.X.(*ast.SelectorExpr); !ok || recv.Sel.Name != "idleTimer" {
+					return true
+				}
+				stops++
+				if !inside {
+					t.Errorf("%s stops an idle timer outside cancelIdleLocked; end the idle hold by calling cancelIdleLocked instead (#1627)", fset.Position(x.Pos()))
+				}
+			case *ast.IncDecStmt:
+				if sel, ok := x.X.(*ast.SelectorExpr); !ok || sel.Sel.Name != "idleGen" {
+					return true
+				}
+				bumps++
+				if !inside {
+					t.Errorf("%s bumps idleGen outside cancelIdleLocked; invalidating a fired callback without stopping its timer (or the reverse) leaves a stale callback that releases a live target — end the hold with cancelIdleLocked instead (#1627)", fset.Position(x.Pos()))
+				}
+			}
+			return true
+		})
+	}
+	// The scan passes vacuously if the helper's own halves go missing: both
+	// must still be inside it, or nothing ends the hold at all.
+	if stops == 0 {
+		t.Fatal("cancelIdleLocked stops no timer: ending the idle hold must stop and clear the pending timer (#1627)")
+	}
+	if bumps == 0 {
+		t.Fatal("cancelIdleLocked bumps no idleGen: ending the idle hold must read an already-fired callback stale (#1627)")
 	}
 }

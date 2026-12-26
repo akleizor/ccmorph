@@ -304,11 +304,7 @@ func (h *agentHop) stop() {
 	for _, e := range h.targets {
 		e.evicted = true
 		e.released = true
-		e.idleGen++
-		if e.idleTimer != nil {
-			e.idleTimer.Stop()
-			e.idleTimer = nil
-		}
+		e.cancelIdleLocked()
 	}
 	bridges := h.bridges
 	adapters := h.adapters
@@ -369,6 +365,20 @@ func (h *agentHop) idleNowTime() time.Time {
 	return time.Now()
 }
 
+// cancelIdleLocked ends e's pending idle hold in one step: idleGen++ reads an
+// already-fired callback stale, and the timer is stopped and forgotten. Every
+// path that ends a hold — stop, rearm, idle release, eviction — goes through
+// here, so the invalidation and the stop cannot drift apart: a target whose
+// timer outlived its invalidation releases a hold a live request has taken
+// back. Callers hold h.mu (#1627).
+func (e *target) cancelIdleLocked() {
+	e.idleGen++
+	if e.idleTimer != nil {
+		e.idleTimer.Stop()
+		e.idleTimer = nil
+	}
+}
+
 // armIdleLocked schedules releasing e's SharedAdapter hold once d passes with
 // no new use. A previous timer is stopped, and idleGen makes an already-fired
 // callback stale.
@@ -376,11 +386,7 @@ func (h *agentHop) armIdleLocked(id string, e *target, d time.Duration) {
 	if e.sa == nil || e.evicted || e.released || e.inFlight > 0 || h.targets[id] != e {
 		return
 	}
-	if e.idleTimer != nil {
-		e.idleTimer.Stop()
-		e.idleTimer = nil
-	}
-	e.idleGen++
+	e.cancelIdleLocked()
 	gen := e.idleGen
 	if h.idleAfterFunc != nil {
 		e.idleTimer = h.idleAfterFunc(d, func() { h.releaseIdle(id, e, gen) })
@@ -409,11 +415,7 @@ func (h *agentHop) releaseIdle(id string, e *target, gen uint64) {
 	}
 	delete(h.targets, id)
 	e.evicted = true
-	e.idleGen++
-	if e.idleTimer != nil {
-		e.idleTimer.Stop()
-		e.idleTimer = nil
-	}
+	e.cancelIdleLocked()
 	sa, hb := h.detachHoldsLocked(e)
 	h.mu.Unlock()
 	releaseTargetHolds(sa, hb)
@@ -544,11 +546,7 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 				return
 			}
 			e.evicted = true
-			e.idleGen++
-			if e.idleTimer != nil {
-				e.idleTimer.Stop()
-				e.idleTimer = nil
-			}
+			e.cancelIdleLocked()
 			if e.inFlight == 0 {
 				dead, deadBridge = h.detachHoldsLocked(e)
 			}
