@@ -436,6 +436,9 @@ func (l *launcher) use(args []string) int {
 	if !ok || !l.setupDir(name, f["type"], liveSilent) {
 		return 1
 	}
+	if !l.prepare(name, f["prepare_cmd"]) {
+		return 1
+	}
 	if err := atomicWrite(filepath.Join(l.dir, "active"), name+"\n"); err != nil {
 		l.err("could not set default profile")
 		return 1

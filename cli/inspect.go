@@ -144,6 +144,9 @@ func (l *launcher) inspect(args []string) int {
 	if f["private"] == "1" {
 		grid(10, "history", "deleted when the session ends  "+l.dim+"private=1"+l.reset)
 	}
+	if prep := f["prepare_cmd"]; prep != "" {
+		grid(10, "prepare", prep)
+	}
 
 	// Masking is a promise about what leaves the machine, so it gets a row
 	// whatever the profile: on, off, or not available on the route — and a
