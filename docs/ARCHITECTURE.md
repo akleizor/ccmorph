@@ -2137,8 +2137,8 @@ delegated worker (`CCMORPH_ROUTER_WORKER=1`) never loads it, so a worker cannot
 delegate again.
 
 The plugin registers Claude Code's native Agent hooks (`ccmorph router hook
-pre|post|stop`) and routing skill — no MCP server is auto-loaded into Claude
-Code sessions. Every enabled route goes through `Authorize`:
+pre|post|fail|stop|stopfailure`) and routing skill — no MCP server is
+auto-loaded into Claude Code sessions. Every enabled route goes through `Authorize`:
 
 - **Policy gate (`Authorize`).** Aliases, `model=`, subagent frontmatter
   `model`, and profile-only pins (`@ccmorph <profile>`) are all subject to

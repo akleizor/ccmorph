@@ -166,7 +166,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		verb, args = args[0], args[1:]
 	}
-	if verb == "hook" && len(args) == 1 && slices.Contains([]string{"pre", "post", "fail", "stop"}, args[0]) {
+	if verb == "hook" && len(args) == 1 && slices.Contains([]string{"pre", "post", "fail", "stop", "stopfailure"}, args[0]) {
 		return fail(hook(args[0], stdin, stdout))
 	}
 	var j job

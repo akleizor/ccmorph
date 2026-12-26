@@ -64,6 +64,7 @@ type record struct {
 	Failures int      `json:"failures,omitempty"`
 	Label    *Label   `json:"label,omitempty"`
 	Pending  *outcome `json:"pending,omitempty"`
+	Session  string   `json:"session,omitempty"`
 }
 
 const week = 7 * 86400

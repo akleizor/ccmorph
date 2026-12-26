@@ -30,6 +30,7 @@ type event struct {
 	Transcript string          `json:"transcript_path"`
 	Input      object          `json:"tool_input"`
 	Response   json.RawMessage `json:"tool_response"`
+	Message    string          `json:"last_assistant_message"`
 	Interrupt  bool            `json:"is_interrupt"`
 	Error      any
 	Status     string
@@ -198,7 +199,7 @@ func pre(c Config, ev event) (object, error) {
 	if ev.ID != "" {
 		v := d.start(ev.ID, 1)
 		err = changeState(v.Start, func(m map[string]record) error {
-			m["pending:"+ev.ID] = record{Until: v.Start + week, Pending: &v}
+			m["pending:"+ev.ID] = record{Until: v.Start + week, Pending: &v, Session: ev.Session}
 			return nil
 		})
 	}
@@ -207,7 +208,7 @@ func pre(c Config, ev event) (object, error) {
 func hook(verb string, in io.Reader, out io.Writer) error {
 	var ev event
 	err := json.NewDecoder(in).Decode(&ev)
-	if err == nil && verb != "stop" && ev.Tool != "Agent" && ev.Tool != "Task" {
+	if err == nil && verb != "stop" && verb != "stopfailure" && ev.Tool != "Agent" && ev.Tool != "Task" {
 		return nil
 	}
 	if verb == "pre" {
@@ -259,26 +260,46 @@ func hook(verb string, in io.Reader, out io.Writer) error {
 	}
 	now := time.Now().Unix()
 	return changeState(now, func(m map[string]record) error {
+		settle := func(key string) error {
+			rec := m[key]
+			v := rec.Pending
+			if v == nil {
+				return nil
+			}
+			delete(m, key)
+			if resp.Status == "async_launched" && resp.AgentID != "" {
+				m["pending:"+resp.AgentID] = rec
+				return nil
+			}
+			v.End, v.usage = now, resp.Usage
+			if ev.Interrupt {
+				v.Failure = "aborted"
+			} else if verb == "fail" || verb == "stopfailure" || ev.Error != nil || resp.Error != nil || resp.IsError || slices.Contains([]string{"failed", "error"}, cmp.Or(resp.Status, ev.Status)) {
+				v.Failure = failure(fmt.Sprint(ev.Error, ev.Message, string(ev.Response)))
+			}
+			return v.settle(m)
+		}
+		if verb == "stopfailure" {
+			if ev.Agent != "" {
+				return settle("pending:" + ev.Agent)
+			}
+			var keys []string
+			for k, rec := range m {
+				if ev.Session != "" && rec.Pending != nil && rec.Session == ev.Session && k == "pending:"+rec.Pending.ID {
+					keys = append(keys, k)
+				}
+			}
+			for _, k := range keys {
+				if err := settle(k); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		key := "pending:" + ev.ID
 		if ev.Agent != "" && m["pending:"+ev.Agent].Pending != nil {
 			key = "pending:" + ev.Agent
 		}
-		rec := m[key]
-		v := rec.Pending
-		if v == nil {
-			return nil
-		}
-		delete(m, key)
-		if resp.Status == "async_launched" && resp.AgentID != "" {
-			m["pending:"+resp.AgentID] = rec
-			return nil
-		}
-		v.End, v.usage = now, resp.Usage
-		if ev.Interrupt {
-			v.Failure = "aborted"
-		} else if verb == "fail" || ev.Error != nil || resp.Error != nil || resp.IsError || slices.Contains([]string{"failed", "error"}, cmp.Or(resp.Status, ev.Status)) {
-			v.Failure = failure(fmt.Sprint(ev.Error, string(ev.Response)))
-		}
-		return v.settle(m)
+		return settle(key)
 	})
 }
