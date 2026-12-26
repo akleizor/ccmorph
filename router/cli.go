@@ -36,8 +36,7 @@ func status(c Config, refresh, jsonOut bool, out io.Writer) error {
 	if jsonOut {
 		return json.NewEncoder(out).Encode(object{"enabled": c.Enabled, "routes": s.routes, "pick": d.Pick, "notes": s.notes})
 	}
-	state := "off"
-	word := "if enabled"
+	state, word := "off", "if enabled"
 	if c.Enabled {
 		state, word = "on", "now"
 	}
@@ -69,11 +68,10 @@ func status(c Config, refresh, jsonOut bool, out io.Writer) error {
 		fmt.Fprintf(out, "  %-14s %-12s R %.2f (%s) · λ %.2f %s\n", last, o.Class, o.Runway, cmp.Or(o.Window, "not quota-paced"), o.Lambda, mark)
 	}
 	pick := "none — no matching profile"
-	if o := d.Pick; o != nil {
-		pick = o.Profile + " · " + o.Model
+	if d.Pick != nil {
+		pick = d.Pick.Profile + " · " + d.Pick.Model
 	}
-	fmt.Fprintln(out, "  picks in order: configured model order, expected cost, runway, capability, warm cache.")
-	fmt.Fprintf(out, "  first pick %s (writing, no decider): %s\n", word, pick)
+	fmt.Fprintf(out, "  picks in order: configured model order, expected cost, runway, capability, warm cache.\n  first pick %s (writing, no decider): %s\n", word, pick)
 	fmt.Fprintln(out, `legend: free (no plan), subscription (a paid plan), budget (a monthly cap) or api (a key billed per call).
   Runway R is (1-used)/(1-elapsed). R >= 1 means behind pace (λ = 0, free to burn).
   Costs within max($0.01, 5%) tie and pick the largest runway R first among behind-pace plans.
@@ -147,8 +145,7 @@ func configure(verb, name string, flags map[string]string) error {
 }
 func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	bad := func(msg string) int {
-		fmt.Fprintln(stderr, "ccmorph: router:", msg)
-		fmt.Fprintln(stderr, "usage:", Usage)
+		fmt.Fprintf(stderr, "ccmorph: router: %s\nusage: %s\n", msg, Usage)
 		return 2
 	}
 	fail := func(err error) int {
@@ -198,8 +195,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				return bad(k + " needs a value")
 			}
 			v := args[0]
-			args = args[1:]
-			if strings.HasPrefix(v, "-") {
+			if args = args[1:]; strings.HasPrefix(v, "-") {
 				return bad(k + " needs a value, not the option '" + v + "'")
 			}
 			if task {

@@ -788,3 +788,24 @@ func TestHookSettlement(t *testing.T) {
 		}
 	})
 }
+
+func TestHookResumedAgent(t *testing.T) {
+	hookSetup(t, Config{Enabled: true, Profiles: map[string]Policy{"alpha": {Class: "free"}}}, hookDefaultConfs())
+	code, out, stderr := hookRun(t, "pre", map[string]any{
+		"tool_name":  "Agent",
+		"session_id": "s1",
+		"tool_input": map[string]any{"prompt": "continue", "resume": "ag-1"},
+	})
+	if code != 0 || out != nil || stderr != "" {
+		t.Fatalf("resumed agent without directive must pass through: code=%d out=%v stderr=%q", code, out, stderr)
+	}
+	code, out, _ = hookRun(t, "pre", map[string]any{
+		"tool_name":  "Agent",
+		"session_id": "s1",
+		"tool_input": map[string]any{"prompt": "@ccmorph alpha/claude-sonnet-4-6\ncontinue", "resume": "ag-1"},
+	})
+	if code != 0 {
+		t.Fatalf("pre exit %d", code)
+	}
+	hookAssertDenied(t, out, "cannot reroute a resumed agent")
+}

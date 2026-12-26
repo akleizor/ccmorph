@@ -177,7 +177,7 @@ func Resolve(c Config, r *Request) (Decision, error) {
 			key := "label:" + o.Model
 			hit := s.state[key]
 			s.routes[i].Label = labels(c, o, s.state)
-			if hit.Until > s.now || hit.Label == nil && o.Tier != "" || r.profile != "" && r.profile != o.Profile || r.model != "" && !o.matches(r.model) {
+			if hit.Until > s.now || hit.Label == nil && s.routes[i].Tier != "" || r.profile != "" && r.profile != o.Profile || r.model != "" && !o.matches(r.model) {
 				continue
 			}
 			var l Label

@@ -240,3 +240,31 @@ printf '%%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'
 		})
 	}
 }
+
+func TestResolveSkipsDeciderForKnownTierModels(t *testing.T) {
+	var modelCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			State map[string]string `json:"state"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.State["model"] != "" {
+			modelCalls++
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{"domain": map[string]string{"choice": "code"}, "tier": map[string]string{"choice": "mid"}}})
+	}))
+	defer srv.Close()
+	cfg := Config{
+		Enabled:  true,
+		Decider:  &judge{URL: srv.URL},
+		Profiles: map[string]Policy{"alpha": {Class: "free"}},
+	}
+	hookSetup(t, cfg, map[string]string{"alpha": "type=apikey\napi_key=k\nmodel=claude-sonnet-4-6\n"})
+	req := Request{prompt: "fix bug", domain: "code", tier: "mid", preview: true}
+	if _, err := Resolve(cfg, &req); err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	if modelCalls != 0 {
+		t.Fatalf("known-tier Claude model must not trigger decider model calls, got %d", modelCalls)
+	}
+}

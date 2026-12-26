@@ -116,8 +116,14 @@ func pre(c Config, ev event) (object, error) {
 	if !c.Enabled && r.profile == "" {
 		return nil, nil
 	}
-	if in == nil || str(in, "resume") != "" {
-		return nil, errors.New("cannot route a missing or resumed agent")
+	if in == nil {
+		return nil, errors.New("missing agent input")
+	}
+	if str(in, "resume") != "" && (r.profile != "" || r.domain != "") {
+		return nil, errors.New("cannot reroute a resumed agent")
+	}
+	if str(in, "resume") != "" {
+		return nil, nil
 	}
 	account := filepath.Base(os.Getenv("CLAUDE_CONFIG_DIR"))
 	bridge := filepath.Join(paths.ProfileRoot(), "profiles", ".rc-bridge")
@@ -247,10 +253,8 @@ func hook(verb string, in io.Reader, out io.Writer) error {
 			}
 		}
 		for _, u := range turns {
-			resp.Usage.In += u.In
-			resp.Usage.Out += u.Out
-			resp.Usage.Read += u.Read
-			resp.Usage.Write += u.Write
+			resp.Usage.In, resp.Usage.Out = resp.Usage.In+u.In, resp.Usage.Out+u.Out
+			resp.Usage.Read, resp.Usage.Write = resp.Usage.Read+u.Read, resp.Usage.Write+u.Write
 		}
 	}
 	now := time.Now().Unix()
