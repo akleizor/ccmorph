@@ -7,6 +7,17 @@
 
 ## Unreleased
 
+## v0.6.61 — 2026-12-26
+
+### Changed
+
+- `router`: first-principles rewrite (`9,053 -> ~1,850` LOC) with a single `Authorize()` spend-policy chokepoint, atomic `state.json` + append-only `outcomes.jsonl` persistence, and `task`/`dispatch`/`hook` CLI surface (#1941).
+- `adapter`, `cli`: share one gateway adapter per `(profile, conf, core)` across all models and sessions while keeping per-pick strict model validation outside the cache (#1942).
+
+### Fixed
+
+- `router`: return `ExitBudgetExceeded` (20) without poisoning healthy models on mid-run local budget refusals, reset model and provider failure streaks on recovery, fail over on prelaunch empty-stdout gateway/adapter outages, classify only eligible above-floor routes in `Resolve` with batched state writes, and match `advisor_only` fragments strictly by model name rather than tier alias (#1940, #1943, #1944).
+
 ## v0.6.60 — 2026-12-26
 
 ### Added
