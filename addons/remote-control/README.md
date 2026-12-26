@@ -209,68 +209,6 @@ settings file -- never from a listing.
 
 [#1200]: https://github.com/akleizor/ccmorph/issues/1200
 
-### Verify a new RC session end to end
-
-This is the live check for the two halves of the 2026-12-03 miss: the power-list
-row and the child's permission mode. It runs on the target RC host against the real
-account; neither a launch argv nor fixture data proves it.
-
-`ccmorph-rc-hosts --check-bypass` is a read-only witness. For a bounded window it
-follows each live RC child through its own `--debug-file` and exact bridge
-transcript, and passes only when the child's own environment has `HTTPS_PROXY` and
-no `CLAUDE_CODE_BRIDGE_CHILD_HELD_TO_AUTO`, its fresh bytes carry
-`ctx.mode=bypassPermissions` and a permission decision under 100 ms, and no
-permission prompt appears. It writes nothing and makes no request; exit 0 means a
-nonempty all-pass set for that window, and any doubt is a named failure.
-
-```sh
-# 1. The feed before the create. Configure the repo host in rc-hosts first.
-ccmorph-rc-hosts --list-sessions | jq -e '.sessions'
-
-# 2. Start the verifier before the session exists; --expect-new requires a
-#    passing child that was not running when it started. Its exit status is the
-#    bypass verdict for this window.
-ccmorph-rc-hosts --check-bypass --expect-new --observe-seconds 90 &
-
-# 3. Create an RC session on an explicitly opted-in repo host from the phone, then
-#    take its cse_… id (the verifier reports the new id if it was not known).
-RC_SESSION_ID=cse_...
-
-# 4. The very next power-list refresh must carry that exact id and its title.
-ccmorph-rc-hosts --list-sessions | jq -e --arg id "$RC_SESSION_ID" \
-  'any(.sessions[]; .id == $id)'
-
-# 5. Run one harmless local tool turn from that session (Bash: printf '%s\n' rc-bypass-check)
-#    and collect the verifier's status. It must be 0, and the id it reports must
-#    be this one.
-wait %1
-```
-
-A permission prompt, a child held to auto mode, missing runtime telemetry, a
-nonzero verifier, or a build without `--check-bypass` is not a bypass pass. The
-same id must appear on the next Stark refresh; a correct feed with a missing Stark
-row is consumer-side evidence, not a reason to change the feed again. Step 3 is an
-authenticated UI/runtime observation and happens after this change lands.
-
-### Verify signed-out no-restart and normal host startup
-
-`ccmorph-rc-hosts --check-login` is a read-only, bounded witness for the
-account-login restart guard. It classifies the stored login via
-`account_login()` without echoing any token, watches fresh bytes of
-`~/Library/Logs/ccmorph/rc-hosts.log` (or `--log PATH`) across
-`--observe-seconds` (default 30, spanning at least one 20 s recovery cycle), and
-checks the configured hosts in `rc-hosts`.
-
-```sh
-# While the stored keychain entry has empty or expired tokens: confirms no
-# valid-login host restart, no host relaunch and no rc=1 exit loop.
-ccmorph-rc-hosts --check-login --expect-login signed-out --observe-seconds 30
-
-# After `ccmorph login <account>` restores tokens: confirms the stored login is
-# valid, every configured folder host is running, and no nonzero exit occurs.
-ccmorph-rc-hosts --check-login --expect-login valid --observe-seconds 30
-```
-
 A conversation that moves between providers carries thinking blocks the previous one signed; a provider may refuse them.
 
 The proxy takes a handoff within a second, not on the next request for that profile,
