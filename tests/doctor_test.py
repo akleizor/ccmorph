@@ -1304,10 +1304,10 @@ STALE_HAIKU = ("WARN remote control: the hosted edge pins haiku=claude-haiku-5-5
     # A folder's own `route=demo` before the ` -- ` separator hosts demo, exactly
     # where the same token after it is only a forwarded argument (see the other
     # test's forwarded-arg case).
-    ("route=other\n~/proj route=demo -- --session-id session_01X\n", STALE, STALE_HAIKU),
+    ("route=other\n~/proj route=demo -- --name work\n", STALE, STALE_HAIKU),
     # The gate's round-3 repro: a no-break space ends the supervisor's `\S+`
     # word, so this folder is hosted on demo, whatever a token scan says.
-    ("route=other\n~/proj route=demo  -- --session-id session_01X\n", STALE, STALE_HAIKU),
+    ("route=other\n~/proj route=demo  -- --name work\n", STALE, STALE_HAIKU),
 ])
 def test_doctor_names_the_tiers_a_hosted_edge_pins_wrong_gh_881(tmp_path, hosts, tiers, named):
     """A hosted edge whose pins drift from the profile is named alias by alias,
@@ -1379,7 +1379,7 @@ def test_doctor_reports_a_hosted_edge_only_when_its_pins_are_the_question_gh_881
     elif case == "forwarded-arg":
         # The supervisor hosts this folder on `other` and forwards route=demo to
         # Claude as written: demo is named nowhere the config uses as a route.
-        setup = rc_state(hosts="route=other\n~/proj -- route=demo --session-id session_01X\n",
+        setup = rc_state(hosts="route=other\n~/proj -- route=demo --name work\n",
                          tiers=tiers)
     elif case == "inference-value":
         setup = rc_state(hosts="route=other\n~/proj\ninference=route=demo\n", tiers=tiers)

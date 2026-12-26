@@ -52,51 +52,10 @@ def test_one_route_line_serves_every_folder_and_a_folder_may_override(tmp_path):
     a, b = tmp_path / "a", tmp_path / "b"
     got = m.parse(f"# comment\nroute=profile\n{a}\n{b} route=ds   # own provider\n\n")
     assert got == {str(a): ("profile", ()), str(b): ("ds", ())}
-    got = m.parse(f"route=profile\n{a} -- --session-id session_01X\n{b} route=ds -- -c\n")
-    assert got == {str(a): ("profile", ("--session-id", "session_01X")), str(b): ("ds", ("-c",))}
+    got = m.parse(f"route=profile\n{a} -- --name work\n{b} route=ds -- -c\n")
+    assert got == {str(a): ("profile", ("--name", "work")), str(b): ("ds", ("-c",))}
+    assert m.parse(f"route=profile\n{a} -- --session-id session_01X\n") == {}
     assert m.parse(f"{a}\n") == {}                      # no route anywhere: nothing to run
-
-
-@pytest.mark.parametrize("line, kept", [
-    pytest.param("{a}", True, id="bare-folder"),
-    pytest.param("{a} -- --session-id session_01X", True, id="valued-pin"),
-    pytest.param("{a} -- --continue", True, id="known-passthrough"),
-    pytest.param("{a} -- --no-create-session-in-dir", True, id="unknown-passthrough"),
-    pytest.param("{a} -- --session-id", False, id="valueless-pin-issue-342"),
-    pytest.param("{a} -- --session-id  ", False, id="valueless-pin-trailing-space-issue-342"),
-    pytest.param("{a} -- --session-id # note", False, id="valueless-pin-with-comment-issue-342"),
-])
-def test_only_a_pin_that_names_a_conversation_is_hosted(tmp_path, line, kept):
-    """A valueless `--session-id` crashed Host construction with IndexError, out of
-    main() at every config reload (issue #342). It may not be hosted unpinned
-    either: the bridge treats any `--session-id` as a pin (`ccmorph-rc` skips
-    keep_host for one), so an unpinned host would take worktree mode and git-init
-    the folder. Args the line does carry still pass through unchanged."""
-    m = load()
-    a = tmp_path / "a"
-    got = m.parse(f"route=gateway\n{line.format(a=a)}\n")
-    assert bool(got) is kept
-    if kept:                       # whatever was typed after `--` reaches the child as typed
-        assert got[str(a)] == ("gateway", tuple(line.format(a=a).partition(" -- ")[2].split()))
-
-
-@pytest.mark.parametrize("line, want", [
-    pytest.param("{a} -- --session-id s1", [("{a}", "s1")], id="valued-pin"),
-    pytest.param("{a} --session-id s1", [], id="pin-without-separator"),
-    pytest.param("{a} -- --session-id", [], id="valueless-pin"),
-    pytest.param("{a} -- --continue", [], id="not-a-pin"),
-    pytest.param("{a}/.claude/worktrees/bridge-s1 -- --session-id s1", [], id="worktree-pin"),
-])
-def test_session_entries_lists_only_pins_that_name_a_conversation(tmp_path, line, want):
-    """A pin line with no ` -- ` separator raised ValueError out of main()'s idle
-    cleanup, and launchd restarted the supervisor into the same crash with every
-    host (issue #388, same class as #342). The line names a conversation nowhere,
-    so idle cleanup simply skips it, as parse() already did. A worktree pin
-    parse() refuses (issue #416) is skipped the same way: no host ever ran it,
-    so idle cleanup may not retire it."""
-    m = load()
-    a = tmp_path / "a"
-    assert list(m.session_entries(line.format(a=a) + "\n")) == [(m.resolve(f.format(a=a)), s) for f, s in want]
 
 
 def test_a_valueless_pin_does_not_take_the_supervisor_down(tmp_path, monkeypatch):
@@ -112,7 +71,7 @@ def test_a_valueless_pin_does_not_take_the_supervisor_down(tmp_path, monkeypatch
     cfg.write_text(f"route=gateway\n{repo}\n{bad} -- --session-id\n")
     started = []
     def start(self):
-        if not self.session_id and not self.edge:   # as the real start() does
+        if not self.edge:   # as the real start() does
             self.ensure_repo()
         self.proc, self.started = FakeProc(), m.time.time()
         started.append(self.folder)
@@ -140,7 +99,7 @@ def test_a_pin_without_a_separator_does_not_take_the_supervisor_down(tmp_path, m
         self.proc, self.started = FakeProc(), clock[0]
         started.append(self.folder)
     monkeypatch.setattr(m, "clean_archived",
-                        lambda folders, now, lim, p, pinned: cleaned.append(folders))
+                        lambda folders, now, lim, p: cleaned.append(folders))
 
     def sleep(_):
         clock[0] += m.IDLE_CHECK            # every sleep puts the idle check due again
@@ -241,200 +200,6 @@ def test_an_unreadable_config_does_not_take_the_supervisor_down(tmp_path, monkey
     assert "config not read" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("blackout", [False, True],
-                         ids=["readable", "unreadable-after-our-write"])
-def test_our_own_retire_edit_is_not_read_as_a_config_change(tmp_path, monkeypatch, capsys, blackout):
-    """The retire paths rewrite the config themselves; that rewrite must not act
-    as an operator's change (found by review of #340). A folder with a bare line
-    shadowed by a pinned line used to stay unhosted once the pin's line was
-    retired; reloading our own edit launched an unpinned host for the shadowed
-    line -- and stopped the edge for a tick -- with no external change at all.
-    A successful edit commits the observed mtime, so the next tick does not
-    reload it -- and the acknowledgement must not depend on reading the file
-    back: a config that turns unreadable right after our own write (review
-    round on the merge-gate head) left the edit unacknowledged, and recovery
-    read it as an operator's change."""
-    m = load()
-    f = tmp_path / "repo"
-    f.mkdir()
-    cfg = tmp_path / "rc-hosts"
-    cfg.write_text(f"route=gateway\n{f}\n{f} -- --session-id session_01X\n")  # the pin shadows the bare line
-    os.utime(cfg, (1_000_000, 1_000_000))   # a fixed mtime: no filesystem granularity decides this test
-    monkeypatch.setattr(m.Path, "home", staticmethod(lambda: tmp_path))  # project_dir stays in tmp
-    monkeypatch.setattr(m, "account_token", lambda: "tok")   # the idle check's purge pass
-    monkeypatch.setattr(m, "sessions", lambda token, status: [])
-    monkeypatch.setattr(m.os, "killpg", lambda pid, sig: None)  # a retire may stop hosts; no real signal
-    started = []
-    pinned = {}               # the pinned Host, once start() has run for it
-
-    def start(self):
-        self.proc, self.started = DyingProc(), m.time.time()
-        started.append(self.folder)
-        if self.session_id:
-            pinned["h"] = self
-
-    clock, ticks = [1000.0], [0]
-    if blackout:
-        wrote = []         # the ticks our own retire edits landed on
-        real_read, real_replace = type(cfg).read_text, os.replace
-        target = cfg.resolve()
-
-        def replace(src, dst):
-            r = real_replace(src, dst)
-            if Path(dst) == target:
-                wrote.append(ticks[0])
-            return r
-
-        def read_text(self, *a, **k):
-            # the #340 window turned on our own write: the rest of that tick and
-            # the next cannot read the config back (the stat still succeeds)
-            if self == cfg and wrote and ticks[0] <= wrote[-1] + 1:
-                raise PermissionError(13, "injected read error after successful stat")
-            return real_read(self, *a, **k)
-
-        monkeypatch.setattr(m.os, "replace", replace)
-        monkeypatch.setattr(type(cfg), "read_text", read_text)
-
-    def sleep(_):
-        ticks[0] += 1
-        clock[0] += m.TICK
-        if ticks[0] == 2:      # the pinned bridge exits; its session log names the archive
-            pinned["h"].proc.rc = 0
-            d = pinned["h"].debugfile
-            d.with_name(d.stem + "-cse_01X.log").write_text(
-                "session_not_active (409): the conversation was archived")
-        if ticks[0] == 4:      # past IDLE_CHECK and idle_days: the line is retired
-            clock[0] += 100_000
-        if ticks[0] > 12:
-            raise SystemExit
-
-    run_main(m, monkeypatch, tmp_path, cfg, start, sleep=sleep, clock=clock)
-    assert started == [str(m.EDGES.parent), str(f)]   # the pin once; never an unpinned host
-    out = capsys.readouterr().out
-    assert out.count("config:") == 1                  # only the first load: our edits reload nothing
-    assert "# idle-retired" in cfg.read_text()        # the retire did happen (not vacuously green)
-
-
-@pytest.mark.parametrize("method, boom", EDIT_FAILURES)
-def test_a_failed_retire_edit_neither_stops_the_supervisor_nor_unarchives(
-        tmp_path, monkeypatch, capsys, method, boom):
-    """The retire paths edit the config from inside main()'s loop, and that edit
-    read and rewrote the config unguarded too: the #340 window at the edit_config
-    call also exited main() (found by the merge gate). The edit is logged and
-    skipped, and the supervisor keeps running the other hosts through their
-    restarts -- but the skipped edit leaves the pinned line active-looking in the
-    file, so the next reload hosts that folder again and restarts the
-    conversation that was archived, un-archiving it: an operator touch inside the
-    window is enough (#355). The retire now stands until its marker is in the
-    file: the folder is not re-hosted on a reload the window let through, and the
-    marker write is retried on later ticks until it lands."""
-    m = load()
-    repo, a, b = tmp_path / "repo", tmp_path / "a", tmp_path / "b"
-    for d in (repo, a, b):
-        d.mkdir()
-    cfg = tmp_path / "rc-hosts"
-    cfg.write_text(f"route=profile\n{repo}\n{a} -- --session-id session_01AAA\n"
-                   f"{b} -- --session-id session_01BBB\n")
-    os.utime(cfg, (1_000_000, 1_000_000))
-    monkeypatch.setattr(m.os, "killpg", lambda pid, sig: None)  # a retire may stop hosts
-    started = []
-    procs = {}
-
-    def start(self):
-        self.proc, self.started = DyingProc(), m.time.time()
-        procs[self.folder] = self
-        started.append(self.folder)
-
-    ticks, clock = [0], [1000.0]
-    # ticks 4-8: every host is up, the bridges exit, the config fails exactly
-    # when the retire path edits it, and an operator touch lands mid-window
-    if method == "read_text":   # the read half of the window
-        monkeypatch.setattr(type(cfg), method, _unreadable_between(cfg, ticks, 4, 9, boom))
-    else:                       # the rewrite half: one os.replace now (#412)
-        monkeypatch.setattr(m.os, method, _unwritable_between(cfg, ticks, 4, 9, boom))
-
-    def sleep(_):
-        ticks[0] += 1
-        clock[0] = 1000.0 + ticks[0] * m.TICK
-        if ticks[0] == 4:      # every bridge exits rc=0; a's session log names the archive
-            for f in (repo, a, b):
-                procs[str(f)].proc.rc = 0
-            d = procs[str(a)].debugfile
-            d.with_name(d.stem + "-cse_01AAA.log").write_text(
-                "session_not_active (409): the conversation was archived")
-        if ticks[0] == 7:      # the operator touches the file: the load still fails, or
-            os.utime(cfg, (3_000_000, 3_000_000))   # a's marker never landed, so a reload
-        if ticks[0] > 14:                          # lists a again and restarts it
-            raise SystemExit
-
-    run_main(m, monkeypatch, tmp_path, cfg, start, sleep=sleep, clock=clock)
-    assert started.count(str(a)) == 1            # retired: never restarted, marker or no
-    assert started.count(str(repo)) == 2         # the others ride out the window
-    assert started.count(str(b)) == 2
-    out = capsys.readouterr().out
-    assert "archived or expired; bridge retired" in out   # the retire did happen
-    assert "config not edited" in out                     # the failed edit, logged not fatal
-    assert f"archived={a}" in cfg.read_text()             # and retried until it landed
-
-
-def test_a_config_rewrite_that_fails_mid_replace_leaves_the_file_it_had(
-        tmp_path, monkeypatch, capsys):
-    """GH-412: edit_config() rewrote the config with Path.write_text(), which
-    truncates the file on open and then writes -- a write that failed after the
-    truncate (disk full, an I/O error) left the config empty or cut short, and
-    the next reload stopped every host it listed. The rewrite now lands in one
-    os.replace of a temp file written beside the config: the moment the replace
-    fails, the config still holds exactly what it held, and the half-done temp
-    is taken out with the failure."""
-    m = load()
-    folder = tmp_path / "repo"
-    folder.mkdir()
-    f = m.resolve(str(folder))
-    cfg = tmp_path / "rc-hosts"
-    before = f"route=profile\n{f} -- --session-id session_01X\n"
-    cfg.write_text(before)
-    cfg_here, real_replace, faults = cfg.resolve(), m.os.replace, [1]
-
-    def replace(src, dst):   # the rewrite's one landing step, refused once
-        if Path(dst) == cfg_here and faults:
-            faults.pop()
-            raise OSError(28, "injected replace error: no space left on device")
-        return real_replace(src, dst)
-
-    monkeypatch.setattr(m.os, "replace", replace)
-
-    assert m.edit_config(cfg, f, "session_01X", loaded=before) is None   # did not land
-    assert cfg.read_text() == before      # the previous content, byte for byte
-    assert sorted(p.name for p in cfg.parent.iterdir()) == ["rc-hosts", "repo"]  # no temp left
-    assert "config not edited" in capsys.readouterr().out
-
-    assert m.edit_config(cfg, f, "session_01X", loaded=before) is not None  # not vacuous:
-    assert "# idle-retired" in cfg.read_text()   # the same edit lands once the replace can
-
-
-def test_the_rewrite_keeps_a_symlinked_config_its_link_and_its_mode(tmp_path):
-    """GH-412: the one-step rewrite os.replace()s a temp file over the config
-    path -- which, for a config the operator symlinked into place, would replace
-    the link itself and leave the real file stale, silently unmoved by every
-    later edit. The temp is written and replaced beside the *resolved* config,
-    with the mode the config had; the link keeps pointing at the file the
-    supervisor edits."""
-    m = load()
-    folder = tmp_path / "repo"
-    folder.mkdir()
-    f = m.resolve(str(folder))
-    real = tmp_path / "real-hosts"
-    real.write_text(f"route=profile\n{f} -- --session-id session_01X\n")
-    cfg = tmp_path / "rc-hosts"
-    cfg.symlink_to(real)
-    os.chmod(real, 0o640)   # the mode the operator set survives the rewrite
-
-    assert m.edit_config(cfg, f, "session_01X", loaded=real.read_text()) is not None
-    assert cfg.is_symlink()                        # the link itself was not replaced
-    assert "# idle-retired" in real.read_text()    # the edit landed in the linked file
-    assert real.stat().st_mode & 0o777 == 0o640
-
-
 def _unreadable_once(cfg, window, boom):
     """A read_text standing in for the shortest #340 window: cfg alone raises a
     fresh `boom()` for the single read while `window[0]` is armed, then the
@@ -450,70 +215,6 @@ def _unreadable_once(cfg, window, boom):
     return read_text
 
 
-def test_a_retire_edit_does_not_acknowledge_a_config_it_never_loaded(tmp_path, monkeypatch, capsys):
-    """The retire acknowledgement commits the edit's (text, mtime) as already
-    loaded (review round 3 of #340's rebase): valid only while what edit_config
-    read is the configuration the hosts are running. An operator change that
-    landed during an unreadable window left the reload pending; the retire edit
-    of that same tick then read -- and rewrote -- the changed file. Carrying that
-    edit's text (it was never acked) handed the second retire in the same tick a
-    file equal to what the loop carried, so *its* edit acknowledged: the
-    operator's change was committed as loaded, the pending reload was swallowed,
-    and the added folder never started (review of the #355 landing). Two pinned
-    bridges is the smallest shape of it: the first edit only has to leave the
-    caller holding the changed file."""
-    m = load()
-    repo, a, c, b = (tmp_path / n for n in ("repo", "a", "c", "b"))
-    for d in (repo, a, c, b):
-        d.mkdir()
-    cfg = tmp_path / "rc-hosts"
-    cfg.write_text(f"route=gateway\n{repo}\n{a} -- --session-id session_01AAA\n"
-                   f"{c} -- --session-id session_01CCC\n")
-    os.utime(cfg, (1_000_000, 1_000_000))   # a fixed mtime: no filesystem granularity decides this test
-    monkeypatch.setattr(m.os, "killpg", lambda pid, sig: None)  # a retire may stop hosts
-    started = []
-    pinned = {}               # the pinned Hosts, keyed by folder, once start() has run
-
-    def start(self):
-        self.proc, self.started = DyingProc(), m.time.time()
-        started.append(self.folder)
-        if self.session_id:
-            pinned[self.folder] = self
-
-    ticks, clock, window = [0], [1000.0], [False]
-
-    def sleep(_):
-        ticks[0] += 1
-        clock[0] = 1000.0 + ticks[0] * m.TICK
-        if ticks[0] == 4:      # the operator adds a folder; both pinned bridges exit archived
-            cfg.write_text(f"route=gateway\n{repo}\n{a} -- --session-id session_01AAA\n"
-                           f"{c} -- --session-id session_01CCC\n{b}\n")
-            os.utime(cfg, (2_000_000, 2_000_000))
-            window[0] = True   # and pulls readability until the next read has failed once
-            for folder, sid in ((a, "01AAA"), (c, "01CCC")):
-                pinned[str(folder)].proc.rc = 0
-                d = pinned[str(folder)].debugfile
-                d.with_name(f"{d.stem}-cse_{sid}.log").write_text(
-                    "session_not_active (409): the conversation was archived")
-        if ticks[0] > 8:
-            raise SystemExit
-
-    # tick 5: the reload's read fails (the window), then both retire edits read --
-    # and rewrite -- the changed file; neither may count as already loaded
-    monkeypatch.setattr(type(cfg), "read_text",
-                        _unreadable_once(cfg, window, lambda: PermissionError(
-                            13, "injected read error after successful stat")))
-
-    run_main(m, monkeypatch, tmp_path, cfg, start, sleep=sleep, clock=clock)
-    assert [f for f in started if f != str(m.EDGES.parent)] == \
-        [str(repo), str(a), str(c), str(b)]     # b last: the reload happened after the retires
-    out = capsys.readouterr().out
-    assert "config not read" in out             # the reload really failed first
-    assert out.count("config:") == 2            # ...and was retried, not swallowed
-    text = cfg.read_text()
-    assert f"archived={a}" in text and f"archived={c}" in text  # both retires did happen
-
-
 def test_the_idle_purge_does_not_run_under_a_config_it_never_loaded(tmp_path, monkeypatch, capsys):
     """The destructive idle pass must wait for the config it will apply (review
     round 2 on the rebase): a reload that failed, or a retire edit that landed
@@ -524,54 +225,44 @@ def test_the_idle_purge_does_not_run_under_a_config_it_never_loaded(tmp_path, mo
     then it runs with the operator's settings, and the session survives."""
     import json
     m = load()
-    repo, a = tmp_path / "repo", tmp_path / "a"
-    for d in (repo, a):
-        d.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
     (repo / ".claude").mkdir()
     (repo / ".claude" / "rc-host.json").write_text(json.dumps({"environmentId": "env_01R"}))
     cfg = tmp_path / "rc-hosts"
-    cfg.write_text(f"route=gateway\n{repo}\n{a} -- --session-id session_01AAA\n")
+    cfg.write_text(f"route=gateway\n{repo}\n")
     os.utime(cfg, (1_000_000, 1_000_000))   # a fixed mtime: no filesystem granularity decides this test
     monkeypatch.setattr(m.Path, "home", staticmethod(lambda: tmp_path))  # project_dir stays in tmp
     monkeypatch.setattr(m, "account_token", lambda: "tok")
-    monkeypatch.setattr(m.os, "killpg", lambda pid, sig: None)  # a retire may stop hosts
     base = m.stamp("2026-10-20T12:00:00Z")   # a fake now: the session below is ten days archived
     archived = [{"id": "cse_01OLD", "environment_id": "env_01R", "updated_at": "2026-10-10T12:00:00Z",
                  "environment_kind": "bridge"}]
     monkeypatch.setattr(m, "sessions", lambda token, status: archived if status == "archived" else [])
-    deleted = []
+    deleted, ran_purge = [], []
     monkeypatch.setattr(m, "api", lambda method, path, token, body=None:
                         deleted.append(path) or {})   # the purge's DELETE, recorded not sent
-    started = []
-    pinned = {}               # the pinned Host, once start() has run for it
+    real_purge = m.purge_archived
+    monkeypatch.setattr(m, "purge_archived", lambda folders, now, purge:
+                        (ran_purge.append(purge), real_purge(folders, now, purge)))
 
     def start(self):
-        self.proc, self.started = DyingProc(), m.time.time()
-        started.append(self.folder)
-        if self.session_id:
-            pinned["h"] = self
+        self.proc, self.started = FakeProc(), m.time.time()
 
     ticks, clock, window = [0], [base], [False]
 
     def sleep(_):
         ticks[0] += 1
         clock[0] += m.TICK
-        if ticks[0] == 4:      # the operator demands 30-day retention, pulls readability for
-            clock[0] += 100_000   # one read, and the pinned bridge exits archived
-            cfg.write_text(f"route=gateway\n{repo}\n{a} -- --session-id session_01AAA\npurge_days=30\n")
+        if ticks[0] == 4:      # the operator demands 30-day retention, pulls readability for one read
+            clock[0] += 100_000
+            cfg.write_text(f"route=gateway\n{repo}\npurge_days=30\n")
             os.utime(cfg, (2_000_000, 2_000_000))
             window[0] = True
-            pinned["h"].proc.rc = 0
-            d = pinned["h"].debugfile
-            d.with_name(d.stem + "-cse_01AAA.log").write_text(
-                "session_not_active (409): the conversation was archived")
         if ticks[0] == 6:      # past IDLE_CHECK again: the deferred pass must run, on the loaded config
             clock[0] += 1_200
         if ticks[0] > 9:
             raise SystemExit
 
-    # tick 5: the reload's read fails (the window); the retire edit reads the
-    # changed, restored file -- unacknowledged, so `text` stays stale all tick
     monkeypatch.setattr(type(cfg), "read_text",
                         _unreadable_once(cfg, window, lambda: PermissionError(
                             13, "injected read error after successful stat")))
@@ -579,73 +270,8 @@ def test_the_idle_purge_does_not_run_under_a_config_it_never_loaded(tmp_path, mo
     run_main(m, monkeypatch, tmp_path, cfg, start, sleep=sleep, clock=clock)
     out = capsys.readouterr().out
     assert deleted == []                       # ten days old: kept, the loaded 30 days say
-    assert "# idle-retired" in cfg.read_text() # the deferred pass did run after the reload
+    assert ran_purge == [30 * 86400]           # the deferred pass ran only once purge_days=30 loaded
     assert "config not read" in out            # the premise held: the reload failed first
-    assert "config edited but changed" in out  # ...and the retire edit was left unacknowledged
-
-
-@pytest.mark.parametrize("where", ["archived-bridge", "idle-retired"])
-def test_an_operator_edit_saved_with_a_self_edit_is_still_loaded(tmp_path, monkeypatch, capsys, where):
-    """GH-357: no read fails here -- the operator saved the config in the tick
-    that the supervisor also edited it, so the window test above is a different
-    path. The edit reads their changed text and rewrites it: an edit on content
-    the hosts never loaded. Acknowledging it commits their mtime as applied and
-    swallows the reload that was already due, so the folder they added never
-    starts. Neither self-edit site -- a bridge that exited archived, the idle
-    pass -- may acknowledge it."""
-    m = load()
-    repo, a, b = tmp_path / "repo", tmp_path / "a", tmp_path / "b"
-    for d in (repo, a, b):
-        d.mkdir()
-    marker = f"archived={a}\n" if where == "idle-retired" else ""
-    cfg = tmp_path / "rc-hosts"
-    cfg.write_text(f"route=gateway\n{repo}\n{a} -- --session-id session_01AAA\n{marker}")
-    os.utime(cfg, (1_000_000, 1_000_000))   # a fixed mtime: no filesystem granularity decides this test
-    monkeypatch.setattr(m.Path, "home", staticmethod(lambda: tmp_path))  # project_dir stays in tmp
-    monkeypatch.setattr(m, "account_token", lambda: "tok")
-    monkeypatch.setattr(m, "sessions", lambda token, status: [])
-    monkeypatch.setattr(m.os, "killpg", lambda pid, sig: None)  # a retire may stop hosts
-    monkeypatch.setattr(m, "IDLE_CHECK", 0)                     # the idle pass is due every tick
-    started = []
-    pinned = {}               # the pinned Host, once start() has run for it
-
-    def start(self):
-        self.proc, self.started = DyingProc(), m.time.time()
-        started.append(self.folder)
-        if self.session_id:
-            pinned["h"] = self
-
-    ticks, clock, saved = [0], [200_000.0], [False]
-    real_edit = m.edit_config
-
-    def edit(config, folder, sid=None, **kw):
-        if config == cfg and not saved[0]:   # the operator saves, with the supervisor's edit
-            saved[0] = True
-            config.write_text(config.read_text() + f"{b}\n")
-        return real_edit(config, folder, sid, **kw)
-
-    monkeypatch.setattr(m, "edit_config", edit)
-
-    def sleep(_):
-        ticks[0] += 1
-        clock[0] += m.TICK
-        if ticks[0] == 4 and where == "archived-bridge":   # the pinned bridge exits archived
-            pinned["h"].proc.rc = 0
-            d = pinned["h"].debugfile
-            d.with_name(d.stem + "-cse_01AAA.log").write_text(
-                "session_not_active (409): the conversation was archived")
-        if ticks[0] > 8:
-            raise SystemExit
-
-    run_main(m, monkeypatch, tmp_path, cfg, start, sleep=sleep, clock=clock)
-    assert saved[0]        # the premise held: a self-edit ran, so the operator's save landed with it
-    # the idle pass retires `a`'s line in the tick it first runs, before that
-    # host's turn to start: `b` -- the folder the operator added -- is what must host
-    expected = [str(repo), str(b)] if where == "idle-retired" else [str(repo), str(a), str(b)]
-    assert [f for f in started if f != str(m.EDGES.parent)] == expected
-    out = capsys.readouterr().out
-    assert out.count("config:") == 2            # the operator's change was reloaded, not swallowed
-    assert str(b) in cfg.read_text()            # and their line survived the edit (not vacuous)
 
 
 def test_a_worktree_session_is_never_pinned(tmp_path):
@@ -693,52 +319,6 @@ def test_resolve_answers_none_for_what_path_resolve_raises(monkeypatch, boom):
             raise boom
     monkeypatch.setattr(m, "Path", UnresolvablePath)
     assert m.resolve("/tmp/self/x") is None
-
-
-def test_an_archived_worktree_pin_is_not_retired_by_idle_cleanup(tmp_path, monkeypatch):
-    """parse() refuses a worktree pin (it would take over its repo's host), but
-    session_entries() still yielded the pair, so main()'s idle cleanup deleted a
-    host row and commented the line out for a session no host ever ran (issue
-    #416). The pin rule now lives in one place and both readers apply it, so a
-    refused pin is never listed and never retired, while a hosted archived pin
-    in the same cycle still is: that is what the list is for."""
-    m = load()
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    wt = repo / ".claude" / "worktrees" / "bridge-cse_01X"
-    bridge = tmp_path / "bridge"   # a hosted pin, archived and idle: retired as before
-    bridge.mkdir()
-    cfg = tmp_path / "rc-hosts"
-    cfg.write_text(f"route=profile\n{repo}\n{wt} -- --session-id cse_01X\n"
-                   f"archived={wt}\n{bridge} -- --session-id ses_01X\narchived={bridge}\n")
-    clock = [1_000_000.0]
-    cleaned, deleted = [], []
-
-    def start(self):
-        self.proc, self.started = FakeProc(), clock[0]
-
-    monkeypatch.setattr(m, "clean_archived",
-                        lambda folders, now, lim, p, pinned: cleaned.append(folders))
-    monkeypatch.setattr(m, "last_activity", lambda folder: 0.0)      # idle past any limit
-
-    def delete(h):                   # settled, as the server's record answering would be
-        deleted.append(h.folder)
-        return True
-    monkeypatch.setattr(m, "delete_host", delete)
-
-    def sleep(_):
-        clock[0] += m.IDLE_CHECK            # every sleep puts the idle check due again
-        if len(cleaned) >= 2:
-            raise SystemExit                # the idle seam ran twice and stayed clean
-    run_main(m, monkeypatch, tmp_path, cfg, start, sleep, clock=clock)
-    assert len(cleaned) >= 2                # the cleanup cycle ran, was not skipped
-    assert deleted == [str(bridge)]         # only the hosted pin's row is deleted
-    text = cfg.read_text()
-    active = [l.split("#", 1)[0].strip() for l in text.splitlines()]
-    assert f"{wt} -- --session-id cse_01X" in active   # never hosted: line left alone
-    assert f"archived={wt}" in active       # its marker is left for the app-side retire path
-    assert f"{bridge} -- --session-id ses_01X" not in active and f"archived={bridge}" not in active
-    assert f": {bridge} -- --session-id ses_01X" in text and text.count("idle-retired") == 1
 
 
 class FakeProc:
@@ -1022,9 +602,10 @@ def test_session_args_reach_ccmorph_rc_after_a_separator(tmp_path, monkeypatch):
     monkeypatch.setattr(m.Host, "ensure_repo", lambda self: None)   # argv test: git is separate
     monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: seen.setdefault("cmd", cmd) and P()))
     monkeypatch.setattr(m, "LOGS", tmp_path)
-    m.Host(str(tmp_path), "profile", ("--session-id", "session_01X")).start()
-    assert seen["cmd"][-5:-1] == ["profile", "--", "--session-id", "session_01X"]
-    assert seen["cmd"][-1].startswith("--debug-file=")
+    m.Host(str(tmp_path), "profile", ("--name", "devbox")).start()
+    assert seen["cmd"][-6:-2] == ["profile", "--", "--name", "devbox"]
+    assert seen["cmd"][-2].startswith("--debug-file=")
+    assert seen["cmd"][-1] == "--spawn=worktree"
 
 
 def test_hosts_start_one_at_a_time(tmp_path, monkeypatch):
@@ -1053,294 +634,10 @@ def _git_repo(path):
     return path
 
 
-def test_a_session_that_is_gone_server_side_retires_instead_of_retrying(tmp_path, monkeypatch):
-    """An archived conversation 409s; a deleted or expired one 404s. Both are
-    terminal: the bridge must stop, not retry every backoff interval forever."""
-    m = load()
-    expired = "Error: Session session_01GONE not found. It may have been archived or expired."
-    assert m.ARCHIVED_SIGNAL.search(expired)
-    assert m.ARCHIVED_SIGNAL.search("Session not active (409): the session was archived or deleted.")
-    assert not m.ARCHIVED_SIGNAL.search("Could not reach the server to look up session session_01X")
-    monkeypatch.setattr(m, "LOGS", tmp_path)
-    h = m.Host("/x/bridge", "testprofile", ("--session-id", "session_01GONE"))
-    h.logfile.write_text(expired)
-    assert h.archived()                       # the plain host log carries the verdict
-
-
-def test_a_dead_repo_host_reattaches_nothing_and_an_archived_conversation_stays_down(tmp_path, monkeypatch):
-    """Archiving in the app ends the bridge with rc=0 like any failure; restarting it
-    would un-archive the conversation. Only the debug log tells them apart."""
-    m = load()
-    repo, a, b = tmp_path / "project", tmp_path / "a", tmp_path / "b"
-    for d in (repo, a, b):
-        d.mkdir()
-    cfg = tmp_path / "rc-hosts"
-    cfg.write_text(f"route=profile\n{repo}\n{a} -- --session-id session_01AAA\n"
-                   f"{b} -- --session-id session_01BBB\n")
-    clock = [1_000_000.0]
-    procs, starts = {}, []
-    def start(self):
-        self.proc, self.started = FakeProc(), clock[0]
-        procs[self.folder] = self
-        starts.append(self.folder)
-    script = []
-    def sleep(_):
-        clock[0] += 5
-        if not script:
-            raise SystemExit
-        script.pop(0)()
-    idle = lambda: None
-    def exits():
-        for f in (repo, a, b):
-            procs[str(f)].proc.rc = 0
-        archived = procs[str(a)].debugfile
-        archived.with_name(archived.stem + "-cse_01AAA.log").write_text(
-            "CCRClient: Epoch mismatch (409, reason=session_not_active), shutting down")
-    script += [idle] * 4 + [exits] + [idle] * 30
-    run_main(m, monkeypatch, tmp_path, cfg, start, sleep, clock=clock)
-    assert {h.args for h in procs.values()} == {(), ("--session-id", "session_01AAA"),
-                                                 ("--session-id", "session_01BBB")}
-    assert starts.count(str(a)) == 1                 # archived: never restarted
-    assert starts.count(str(b)) == 2                 # plain failure: restarted
-    assert starts.count(str(repo)) == 2
-    assert "archived=" in cfg.read_text() and f"{b} -- --session-id session_01BBB\n" in cfg.read_text()
-
-
-def test_a_transcript_that_vanishes_mid_idle_check_keeps_the_supervisor_up(
-        tmp_path, monkeypatch, capsys):
-    """GH-380: last_activity() stat'ed every transcript of the folder with no
-    guard, and Claude Code rotates and deletes transcripts while the supervisor
-    runs. A transcript going between the glob and the stat raised
-    FileNotFoundError out of main()'s idle check and stopped supervision -- the
-    #340 class on the transcripts path. Unreadable activity is unknown, not
-    idle, so the line waits for the next check instead of being retired."""
-    m = load()
-    monkeypatch.setattr(m.Path, "home", staticmethod(lambda: tmp_path))
-    folder = tmp_path / "bridge"
-    folder.mkdir()
-    f = m.resolve(str(folder))
-    cfg = tmp_path / "rc-hosts"
-    cfg.write_text(f"route=profile\nidle_days=1\n{f} -- --session-id session_01X\n")
-    m.edit_config(cfg, f, loaded=cfg.read_text())   # archived in the app: dormant, no host starts
-    proj = m.project_dirs(f)[0]
-    proj.mkdir(parents=True)
-    transcript = proj / "session_01X.jsonl"
-    transcript.write_text("{}\n")
-    m.os.utime(transcript, (1_000_000.0, 1_000_000.0))   # 3 days before `now`: past the limit
-    clock = [1_000_000.0 + 3 * 86400]
-    monkeypatch.setattr(m, "cycle", lambda hosts, repos, now, c: True)   # idle check due every tick
-    monkeypatch.setattr(m, "clean_archived", lambda *a: None)
-    retired = []
-    def delete(h):
-        retired.append(h.session_id)
-        return True
-    monkeypatch.setattr(m, "delete_host", delete)
-    faults, real_stat = [1], m.Path.stat
-    def stat(self, *a, **k):
-        if self == transcript and faults:       # the file went between glob and stat
-            faults.pop()
-            raise FileNotFoundError(2, "transcript vanished between glob and stat")
-        return real_stat(self, *a, **k)
-    monkeypatch.setattr(m.Path, "stat", stat)
-    snap = []
-    def sleep(_):
-        snap.append((list(retired), cfg.read_text()))
-        if len(snap) > 2:                      # the supervisor outlived the idle seam
-            raise SystemExit
-    run_main(m, monkeypatch, tmp_path, cfg, lambda self: pytest.fail("the line is archived"),
-             sleep, clock=clock)
-    assert not faults                            # the idle check hit the fault, not something else
-    assert "transcript vanished" in capsys.readouterr().out
-    assert snap[0][0] == []                      # unknown activity: not retired on this check
-    assert f"{f} -- --session-id session_01X" in snap[0][1]   # left for the next check
-    assert snap[1][0] == ["session_01X"]         # readable again: retired on the next check
-    assert retired == ["session_01X"] and "# idle-retired" in cfg.read_text()
-
-
-def test_a_transient_listing_failure_defers_the_retire_instead_of_losing_the_row(
-        tmp_path, monkeypatch, capsys):
-    """GH-450: delete_host finds the row to delete by listing the account's
-    archived sessions, and that listing can fail transiently (a 503, a cut-off
-    reply). Retiring the pin anyway would leave its host row behind with no pin
-    left to name it -- undeletable for good. The retire waits for the listing,
-    like every other unknown here: this check leaves the pin, the next one,
-    with the server answering, deletes the row and retires the line."""
-    m = load()
-    monkeypatch.setattr(m.Path, "home", staticmethod(lambda: tmp_path))
-    folder = tmp_path / "bridge"
-    folder.mkdir()
-    f = m.resolve(str(folder))
-    cfg = tmp_path / "rc-hosts"
-    cfg.write_text(f"route=profile\nidle_days=1\n{f} -- --session-id session_01X\n")
-    m.edit_config(cfg, f, loaded=cfg.read_text())   # archived in the app: dormant, no host starts
-    proj = m.project_dirs(f)[0]
-    proj.mkdir(parents=True)
-    transcript = proj / "session_01X.jsonl"
-    transcript.write_text("{}\n")
-    m.os.utime(transcript, (1_000_000.0, 1_000_000.0))   # 3 days before `now`: past the limit
-    clock = [1_000_000.0 + 3 * 86400]
-    monkeypatch.setattr(m, "cycle", lambda hosts, repos, now, c: True)   # idle check due every tick
-    monkeypatch.setattr(m, "clean_archived", lambda *a: None)
-    monkeypatch.setattr(m, "account_token", lambda: "tok")
-    faults, calls = [1], []
-
-    def api(method, path, token, body=None):
-        if faults and path.startswith("/v1/code/sessions"):
-            faults.pop()
-            raise m.urllib.error.HTTPError(path, 503, "Service Unavailable", None, None)
-        if method == "DELETE":
-            calls.append((method, path))
-            return {}
-        return {"data": [{"id": "cse_01X", "environment_id": "env_01OLD"}]}
-
-    monkeypatch.setattr(m, "api", api)
-    snap = []
-
-    def sleep(_):
-        snap.append((list(calls), cfg.read_text()))
-        if len(snap) > 2:                      # the supervisor outlived the idle seam
-            raise SystemExit
-
-    run_main(m, monkeypatch, tmp_path, cfg, lambda self: pytest.fail("the line is archived"),
-             sleep, clock=clock)
-    assert not faults                            # the fault was hit, not dodged
-    assert "host not deleted" in capsys.readouterr().out
-    assert snap[0][0] == []                      # nothing deleted under the failed listing
-    assert "# idle-retired" not in snap[0][1]    # the pin waited for the listing, not retired
-    assert snap[1][0] == [("DELETE", "/v1/environments/bridge/env_01OLD")]
-    assert "# idle-retired" in cfg.read_text()
-
-
-def test_the_idle_pass_retires_one_pin_of_a_folder_and_keeps_the_sibling_hosted(
-        tmp_path, monkeypatch, capsys):
-    """GH-449: the idle pass snapshotted the archived set once and walked every
-    pin of a folder in it, but a retire drops the folder's archived marker, so
-    from the folder's second pin on the gate read a set the file no longer held:
-    both pins of a two-pin folder were retired in one tick and parse() hosted
-    nothing for it -- the #415 harm, reached through the supervisor. The gate
-    reads what the retire left, so the sibling line survives and parse() hosts
-    it."""
-    m = load()
-    monkeypatch.setattr(m.Path, "home", staticmethod(lambda: tmp_path))
-    folder = tmp_path / "bridge"
-    folder.mkdir()
-    f = m.resolve(str(folder))
-    cfg = tmp_path / "rc-hosts"
-    cfg.write_text(f"route=profile\nidle_days=1\n{f} -- --session-id session_01X\n"
-                   f"{f} -- --session-id session_01XB\n")
-    m.edit_config(cfg, f, loaded=cfg.read_text())   # archived in the app: dormant, no host starts
-    proj = m.project_dirs(f)[0]
-    proj.mkdir(parents=True)
-    transcript = proj / "session_01X.jsonl"
-    transcript.write_text("{}\n")
-    m.os.utime(transcript, (1_000_000.0, 1_000_000.0))   # 3 days before `now`: past the limit
-    clock = [1_000_000.0 + 3 * 86400]
-    monkeypatch.setattr(m, "cycle", lambda hosts, repos, now, c: True)   # idle check due every tick
-    monkeypatch.setattr(m, "clean_archived", lambda *a: None)
-    deleted = []
-    def delete(h):
-        deleted.append(h.session_id)
-        return True
-    monkeypatch.setattr(m, "delete_host", delete)
-    ticks = [0]
-    def sleep(_):
-        ticks[0] += 1
-        if ticks[0] > 2:                      # the supervisor outlived the idle seam
-            raise SystemExit
-    run_main(m, monkeypatch, tmp_path, cfg, lambda self: pytest.fail("the line is archived"),
-             sleep, clock=clock)
-    text = cfg.read_text()
-    assert deleted == ["session_01X"]         # one host row deleted, not the sibling's too
-    assert text.count("# idle-retired") == 1  # one line retired, not the sibling's too
-    assert m.parse(text) == {f: ("profile", ("--session-id", "session_01XB"))}
-    assert capsys.readouterr().out.count("archived and idle") == 1
-
-
-def test_archived_line_is_dormant_and_cleaned_only_after_idle_limit(tmp_path):
-    """An archived pin makes its whole folder dormant, and retiring it cleans only
-    its own line. One folder's pin ids share prefixes, and a substring match over
-    the raw line retired a sibling pin too, so parse() hosted nothing for the
-    folder until the line was restored by hand (issue #415)."""
-    m = load()
-    cfg = tmp_path / "rc-hosts"
-    folder = tmp_path / "bridge"
-    folder.mkdir()
-    cfg.write_text(f"route=profile\n{folder} -- --session-id session_01X\n"
-                   f"{folder} -- --session-id session_01XB\n")
-    m.edit_config(cfg, str(folder), loaded=cfg.read_text())
-    again = m.edit_config(cfg, str(folder), loaded=cfg.read_text())   # idempotent
-    # #355: a marker already in the file is a landed edit -- the text comes back,
-    # with no mtime, so a caller deferring its retire can tell "recorded" from
-    # "never reached the file" (which is a bare None).
-    assert again is not None and again[1] is None and f"archived={folder}" in again[0]
-    assert cfg.read_text().count("archived=") == 1
-    assert str(folder) not in m.parse(cfg.read_text())  # dormant: never started
-    m.edit_config(cfg, str(folder), "session_01X", loaded=cfg.read_text())
-    text = cfg.read_text()
-    assert "# idle-retired" in text and "archived=" not in text
-    assert text.count("# idle-retired") == 1            # its own line, not the sibling's
-    assert m.parse(text) == {str(folder): ("profile", ("--session-id", "session_01XB"))}
-
-
-@pytest.mark.parametrize("marker", ["archived={folder}", "archived= {folder}  # note"],
-                         ids=["plain", "space-and-comment"])
-def test_the_retired_pin_takes_its_archived_marker_with_it(tmp_path, marker):
-    """GH-847 review: archived_set() reads `archived= <folder> # note` as the
-    folder under the one line rule, but edit_config() matched the marker with
-    `line[9:]` -- the space included -- resolving " <folder>", so the marker
-    stayed after the pin it retired was dropped. The folder and its sibling pin
-    stayed dormant under a marker that should have gone. Reader and writer now
-    extract the value the same way."""
-    m = load()
-    cfg = tmp_path / "rc-hosts"
-    folder = tmp_path / "bridge"
-    folder.mkdir()
-    cfg.write_text(f"route=profile\n{marker.format(folder=folder)}\n"
-                   f"{folder} -- --session-id session_01X\n"
-                   f"{folder} -- --session-id session_01XB\n")
-    assert m.parse(cfg.read_text()) == {}           # the marker makes the folder dormant
-    m.edit_config(cfg, str(folder), "session_01X", loaded=cfg.read_text())
-    text = cfg.read_text()
-    assert "archived=" not in text                  # its marker went with its pin
-    assert text.count("# idle-retired") == 1        # its own line, not the sibling's
-    assert m.parse(text) == {str(folder): ("profile", ("--session-id", "session_01XB"))}
-
-
-def test_an_edit_that_cannot_be_statd_back_comes_back_without_a_stamp(tmp_path, monkeypatch, capsys):
-    """#355: the marker reached the file but nothing could be committed for it --
-    the post-write stat failed. The caller reads that as landed-and-unacked (the
-    text, no stamp), not as a failed edit, which is a bare None: called failed,
-    the pinned line would be held active-looking and the retire retried against
-    a file that already carries the marker."""
-    m = load()
-    cfg = tmp_path / "rc-hosts"
-    folder = tmp_path / "bridge"
-    cfg.write_text(f"route=profile\n{folder} -- --session-id session_01X\n")
-    monkeypatch.setattr(m, "mtime_of", lambda path: None)   # written, not observable
-    after = m.edit_config(cfg, str(folder), loaded=cfg.read_text())
-    assert after is not None and after[1] is None
-    assert f"archived={folder}" in after[0] and f"archived={folder}" in cfg.read_text()
-    assert "edited but not stat'd afterwards" in capsys.readouterr().out
-
-
-def test_edit_config_leaves_an_unresolvable_marker_alone_and_retires_the_rest(tmp_path):
-    """GH-414: edit_config re-resolves config lines to find the one to retire,
-    from main()'s idle cleanup; an unresolvable path raised there too. The bad
-    marker is left alone (it matches no folder) and the good line is still
-    retired."""
-    m = load()
-    folder = tmp_path / "bridge"
-    cfg = tmp_path / "rc-hosts"
-    cfg.write_text(f"archived=a\x00b\n{folder} -- --session-id session_01X\n")
-    m.edit_config(cfg, str(folder), "session_01X", loaded=cfg.read_text())
-    text = cfg.read_text()
-    assert "# idle-retired" in text and "archived=a\x00b" in text
-
-
 def test_the_shared_edge_starts_first_and_bridges_wait_for_it(tmp_path, monkeypatch):
     m = load()
     cfg = tmp_path / "rc-hosts"
-    cfg.write_text(f"route=profile\n{tmp_path}/a\n{tmp_path}/b -- --session-id session_01X\n")
+    cfg.write_text(f"route=profile\n{tmp_path}/a\n{tmp_path}/b -- --name work\n")
     (tmp_path / "a").mkdir(); (tmp_path / "b").mkdir()
     order, ready = [], [False]
     def start(self):
@@ -1459,10 +756,6 @@ def test_a_host_running_as_a_profile_is_found_in_that_profiles_history(tmp_path,
     me = m.os.getppid()
     proj.joinpath("bridge-pointer.json").write_text(m.json.dumps({"pid": me}))
     assert h.live_pointer_pid() == me
-    t = proj / "s.jsonl"
-    t.write_text("{}\n")
-    m.os.utime(t, (5.0, 5.0))
-    assert m.last_activity(str(tmp_path)) == 5.0
 
 
 def test_a_host_that_released_its_environment_is_reported(tmp_path, monkeypatch):
@@ -1481,9 +774,9 @@ def test_tier_alias_points_one_alias_at_the_route_model(tmp_path, monkeypatch):
     """gateway serves no claude-fable model, so `fable` needs pointing at what it
     does serve -- from the config, and only that alias."""
     m = load()
-    text = "route=gateway\ntier.fable=gpt-6-astra\n{a} -- --session-id session_01X\n"
+    text = "route=gateway\ntier.fable=gpt-6-astra\n{a} -- --name work\n"
     assert m.tier_map(text) == {"fable": "gpt-6-astra"}
-    assert m.parse(text.format(a=tmp_path)) == {str(tmp_path): ("gateway", ("--session-id", "session_01X"))}
+    assert m.parse(text.format(a=tmp_path)) == {str(tmp_path): ("gateway", ("--name", "work"))}
     assert m.tier_map("route=gateway\n") == {}          # untouched config: identity
 
 
@@ -1912,7 +1205,7 @@ def test_settings_lines_are_not_read_as_folders(tmp_path):
     """Every `key=value` setting must be skipped by parse(); a stray one becomes
     "<home>/<setting>" -- a phantom folder the supervisor then waits on forever."""
     m = load()
-    text = (f"route=gateway\nidle_days=3\nretire=archived\narchived=/a\n"
+    text = (f"route=gateway\nidle_days=3\nretire=archived\n"
             f"permission=bypassPermissions\ntier.fable=gpt-6-astra\n{tmp_path}\n")
     got = m.parse(text)
     assert len(got) == 1, f"settings leaked into folders: {sorted(got)}"
@@ -1983,7 +1276,6 @@ def settings_samples(m, tmp_path, *, commented=False):
     return {"idle_days=": f"{pad}3{note}", "purge_days=": f"{pad}3{note}",
             "park_hours=": f"{pad}3{note}",
             "permission=": f"{pad}plan{note}", "inference=": f"{pad}oli{note}",
-            "archived=": f"{pad}{tmp_path / 'archived'}{note}",
             "retire=": f"{pad}{tmp_path / 'retired'}{note}",
             m.TIER_PREFIX: f"opus{pad}={pad}m{note}"}
 
@@ -2088,97 +1380,6 @@ def test_a_worktree_host_keeps_a_debug_log(tmp_path, monkeypatch):
     assert cmd.index("--") < cmd.index("--spawn=worktree"), cmd
     debug = [c for c in cmd if c.startswith("--debug-file=")]
     assert len(debug) == 1 and cmd.index(debug[0]) > cmd.index("--"), cmd
-
-
-def test_a_retired_conversation_has_its_host_deleted(tmp_path, monkeypatch):
-    """Archived + idle past the limit: its host row is deleted, by the id its
-    own conversation has on the server, with the account's own login. The id
-    comes from the server's record of the pinned session, not the folder's
-    debug log -- that is every pin's, each pinned start clears it, and here the
-    sibling ran last, so the folder holds only the sibling's environment: the
-    retired conversation's own row is deleted anyway, and only it (GH-450)."""
-    m = load()
-    monkeypatch.setattr(m, "LOGS", tmp_path)
-    h = m.Host(str(tmp_path / "bridge"), "", ("--session-id", "session_01X"))
-    h.debugfile.write_text("[bridge:init] reuseEnvironmentId=env_BBBBBB\n"
-                           "[bridge:init] Registered, server environmentId=env_BBBBBB\n")
-    monkeypatch.setattr(m, "sessions", lambda token, status:
-                        [{"id": "cse_01X", "environment_id": "env_01OLD"},
-                         {"id": "cse_01XB", "environment_id": "env_BBBBBB"}]
-                        if status == "archived" else [])
-    calls = []
-
-    class FakeRc:
-        @staticmethod
-        def account_candidates(): return ["acct"]
-        @staticmethod
-        def profile_env(p): return {"CLAUDE_CONFIG_DIR": "/x/acct"}
-
-    monkeypatch.setattr(m, "rc_module", lambda: FakeRc)
-    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, run=lambda *a, **k: type(
-        "R", (), {"stdout": '{"claudeAiOauth": {"accessToken": "tok"}}'})()))
-
-    class Resp:
-        def __enter__(self): return self
-        def __exit__(self, *a): pass
-        def read(self): return b""
-    monkeypatch.setattr(m.DIRECT, "open", lambda req, timeout: calls.append(req) or Resp())
-    m.delete_host(h)
-    assert calls[0].get_method() == "DELETE"
-    assert calls[0].full_url.endswith("/v1/environments/bridge/env_01OLD")
-    assert calls[0].headers["Authorization"] == "Bearer tok"
-    assert len(calls) == 1        # the archived sibling's row stays while its pin does
-
-
-def test_retiring_a_pin_that_never_ran_deletes_no_host_row(tmp_path, monkeypatch):
-    """GH-450: delete_host read the folder's logs, so on a folder with two pins
-    where only the sibling had run, the last environment id on disk was the
-    sibling's: retiring the never-started pin deleted the sibling's host row in
-    the app while its pin stayed, and the conversation vanished from the phone.
-    The server lists each conversation under its own id, and a pin that never
-    ran has no archived session of its own -- not even beside its sibling's --
-    so its retire issues no delete at all."""
-    m = load()
-    monkeypatch.setattr(m, "LOGS", tmp_path)
-    deleted = []
-    monkeypatch.setattr(m, "api", lambda method, path, token, body=None: deleted.append(path))
-    monkeypatch.setattr(m, "account_token", lambda: "tok")
-    folder = str(tmp_path / "bridge")
-    sibling = m.Host(folder, "", ("--session-id", "session_01XB"))
-    sibling.debugfile.write_text("[bridge:init] reuseEnvironmentId=env_BBBBBB\n"
-                                 "[bridge:init] Registered, server environmentId=env_BBBBBB\n")
-    monkeypatch.setattr(m, "sessions", lambda token, status:
-                        [{"id": "cse_01XB", "environment_id": "env_BBBBBB"}]
-                        if status == "archived" else [])
-    m.delete_host(m.Host(folder, "", ("--session-id", "session_01XA")))
-    assert deleted == []        # the sibling's row is not this pin's to delete
-
-
-def test_purging_keeps_a_session_whose_conversation_is_still_pinned(tmp_path, monkeypatch):
-    """Retirement finds the host row to delete in the session's own record
-    (GH-450), so a purge must not eat that record while its pin still exists --
-    however long the folder's other pins keep its retirement waiting. Once the
-    pin line is gone, the session ages out like any other."""
-    m = load()
-    logs = tmp_path / "logs"
-    logs.mkdir()
-    monkeypatch.setattr(m, "LOGS", logs)
-    deleted = []
-    def delete(method, path, token, body=None):
-        deleted.append(path)
-        found[:] = [s for s in found if f"/v1/code/sessions/{s['id']}" != path]
-    monkeypatch.setattr(m, "api", delete)
-    monkeypatch.setattr(m, "account_token", lambda: "tok")
-    old = {"environment_kind": "bridge", "environment_id": "env_01X",
-           "updated_at": "2026-10-01T00:00:00Z"}
-    found = [{"id": "cse_01PIN", **old}, {"id": "cse_01OLD", **old}]
-    monkeypatch.setattr(m, "sessions", lambda token, status: found)
-    monkeypatch.setattr(m, "host_envs", lambda folders: {})
-    now = m.stamp("2026-10-10T12:00:00Z")
-    m.purge_archived([], now, 86400, ("session_01PIN",))
-    assert deleted == ["/v1/code/sessions/cse_01OLD"]   # only the pinned one waits
-    m.purge_archived([], now, 86400)
-    assert deleted == ["/v1/code/sessions/cse_01OLD", "/v1/code/sessions/cse_01PIN"]
 
 
 @pytest.mark.parametrize("name, default", [("idle_days", 1.0), ("purge_days", 7.0)])
@@ -2904,7 +2105,7 @@ def test_a_malformed_days_setting_falls_back_to_the_documented_default(
         self.proc, self.started = FakeProc(), clock[0]
     cleaned = []
     monkeypatch.setattr(m, "clean_archived",
-                        lambda folders, now, lim, p, pinned: cleaned.append((lim, p)))
+                        lambda folders, now, lim, p: cleaned.append((lim, p)))
     day = 86400
     run_main(m, monkeypatch, tmp_path, cfg, start, idle_sleep(m, clock, cleaned), clock=clock)
     assert len(cleaned) >= 2
@@ -2934,7 +2135,7 @@ def test_an_unresolvable_folder_does_not_take_the_supervisor_down_past_the_idle_
         self.proc, self.started = FakeProc(), clock[0]
     cleaned = []
     monkeypatch.setattr(m, "clean_archived",
-                        lambda folders, now, lim, p, pinned: cleaned.append(folders))
+                        lambda folders, now, lim, p: cleaned.append(folders))
     run_main(m, monkeypatch, tmp_path, cfg, start, idle_sleep(m, clock, cleaned), clock=clock)
     assert len(cleaned) == 2                # two idle checks ran, session_entries() and all
     assert [f for f in started if f != str(m.EDGES.parent)] == [str(repo)]
@@ -3295,12 +2496,6 @@ def test_a_repo_host_restart_keeps_its_session_debug_logs(tmp_path, monkeypatch)
     h.start()
     assert crash.exists()
 
-    pinned = m.Host(str(tmp_path / "repo"), "gw", ("--session-id", "session_01X"))
-    stale = logs / f"{pinned.debugfile.stem}-cse_01OLD.log"
-    stale.write_text("x")
-    pinned.start()
-    assert not stale.exists()
-
 
 def test_a_repo_host_rotates_an_oversized_debug_log_at_start(tmp_path, monkeypatch):
     """`claude --debug-file` appends, so a repo host's <name>.debug.log grew without
@@ -3329,23 +2524,6 @@ def test_a_running_repo_host_log_is_truncated_in_place_past_the_cap(tmp_path, mo
     assert child.stat().st_size == 0
     assert h.logfile.stat().st_size == 0     # the host's own log reached 300 MB uncapped
     assert h.debugfile.with_suffix(".log.1").stat().st_size == m.LOG_CAP + 1
-
-
-def test_a_pinned_host_does_not_rotate_its_debug_log_into_a_leftover(tmp_path, monkeypatch):
-    """A pinned host unlinks its debug log at start; rotating it first left a
-    .log.1 behind that nothing ever removed."""
-    m = load()
-    logs = tmp_path / "logs"
-    logs.mkdir()
-    monkeypatch.setattr(m, "LOGS", logs)
-    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    h = m.Host(str(repo), "gw", ("--session-id", "session_01X"))
-    h.debugfile.write_bytes(b"x" * 5_000_001)
-    h.start()
-    assert not h.debugfile.exists()
-    assert not h.debugfile.with_suffix(".log.1").exists()
 
 
 def test_purging_a_session_removes_its_debug_log(tmp_path, monkeypatch):
@@ -3568,14 +2746,9 @@ def test_on_a_running_host_the_periodic_sweep_removes_only_dead_sessions_records
     _ps_table(monkeypatch, m, "/x/claude --print --session-id cse_01LIVE --sdk-url wss://x\n")
     hosts = _running_host(m, tmp_path / "repo", [time.time()])
     h = next(iter(hosts.values()))
-    pin = m.Host(str(tmp_path / "pin"), "gw", ("--session-id", "session_01PIN"))
-    pin.proc = FakeProc()
-    hosts[pin.folder] = pin
     stem = h.debugfile.stem
     held = [h.logfile, h.debugfile, h.logfile.with_suffix(".log.1"),
-            logs / f"{stem}-cse_01LIVE.log", logs / "bridge-transcript-cse_01LIVE.jsonl",
-            pin.logfile, logs / "bridge-transcript-session_01PIN.jsonl",
-            logs / f"{pin.debugfile.stem}-cse_01PIN.log"]
+            logs / f"{stem}-cse_01LIVE.log", logs / "bridge-transcript-cse_01LIVE.jsonl"]
     dead = [logs / f"{stem}-cse_01DEAD.log", logs / f"{stem}-cse_01DEAD.log.1",
             logs / "bridge-transcript-cse_01DEAD.jsonl"]
     fresh = logs / f"{stem}-cse_01DONE.log"
@@ -3587,40 +2760,6 @@ def test_on_a_running_host_the_periodic_sweep_removes_only_dead_sessions_records
     assert [f.name for f in held if not f.exists()] == []    # still written, or a host's: kept
     assert [f.name for f in dead if f.exists()] == []        # same host, session over: gone
     assert fresh.exists()                                    # inside the week: kept
-
-
-@pytest.mark.parametrize("managed", [True, False], ids=["beside-a-managed-host", "alone"])
-@pytest.mark.parametrize("row", [
-    "",
-    "/Users/me/.local/bin/claude remote-control --session-id session_01PIN --debug-file={debug}",
-    "/usr/bin/script -q /dev/null {rc} gw -- --session-id session_01PIN --debug-file={debug}",
-], ids=["no-row", "claude-row", "pty-row"])
-def test_the_periodic_sweep_keeps_a_pin_an_earlier_supervisor_started(tmp_path, monkeypatch, row, managed):
-    """#758: a pinned host outlives the supervisor that started it, and the one
-    after holds no Popen for it -- start() only waits on its live pointer. Its
-    records are a live session's all the same: the config names its session, so
-    the sweep keeps them whatever ps shows of the pin (no-row: nothing), while a
-    dead session's records still go."""
-    m = load()
-    logs = tmp_path / "logs"
-    logs.mkdir()
-    monkeypatch.setattr(m, "LOGS", logs)
-    pin = m.Host(str(tmp_path / "pin"), "gw", ("--session-id", "session_01PIN"))   # proc None
-    hosts = {pin.folder: pin}
-    if managed:
-        hosts.update(_running_host(m, tmp_path / "repo", [time.time()]))
-    _ps_table(monkeypatch, m, row.format(debug=pin.debugfile, rc=m.HERE / "ccmorph-rc")
-              + "\n/bin/printf %s --session-id cse_01DEAD\n")
-    held = [logs / "bridge-transcript-session_01PIN.jsonl",
-            logs / f"{pin.debugfile.stem}-cse_01PIN.log", pin.logfile, pin.debugfile]
-    dead = logs / "bridge-transcript-cse_01DEAD.jsonl"
-    for f in (*held, dead):
-        f.write_text("x")
-    _age_past_retention(m, *held, dead)
-    state, now = _idle_check_due(m)
-    assert m.cycle(hosts, [], now, state) is True
-    assert [f.name for f in held if not f.exists()] == []
-    assert not dead.exists()
 
 
 def test_the_periodic_sweep_leaves_a_log_while_its_writer_names_it(tmp_path, monkeypatch):
@@ -4452,23 +3591,6 @@ def test_the_periodic_sweep_reads_a_live_pin_and_adapter_under_a_path_with_space
     assert [f.name for f in dead if f.exists()] == []
 
 
-def test_a_pinned_host_start_removes_its_stale_bridge_transcript(tmp_path, monkeypatch):
-    m = load()
-    logs = tmp_path / "logs"
-    logs.mkdir()
-    monkeypatch.setattr(m, "LOGS", logs)
-    monkeypatch.setattr(m, "subprocess", ScriptedPopen(m.subprocess, lambda cmd, **kw: FakeProc()))
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    mine = logs / "bridge-transcript-session_01X.jsonl"
-    other = logs / "bridge-transcript-session_01Y.jsonl"
-    mine.write_text("x")
-    other.write_text("x")
-    m.Host(str(repo), "gw", ("--session-id", "session_01X")).start()
-    assert not mine.exists()
-    assert other.exists()
-
-
 def test_a_failing_hand_back_is_retried_at_most_once_per_rewake_after(tmp_path, monkeypatch):
     """A 409 or 503 left `done` unset, so the POST repeated every RECOVER_EVERY.
     A transient error (no answer from the server) is still retried at the next check."""
@@ -5115,12 +4237,10 @@ def test_malformed_later_session_page_is_not_actionable(tmp_path, monkeypatch, c
 
     parked = {}
     m.park_idle([str(repo)], now, parked, 3600)
-    m.clean_archived([str(repo)], now, limit, purge, pinned=("session_01H",))
-    settled = m.delete_host(m.Host(str(tmp_path / "bridge"), "", ("--session-id", "session_01H")))
+    m.clean_archived([str(repo)], now, limit, purge)
 
     assert killed == [] and git_runs == [] and deletes == []
     assert parked == {}
-    assert settled is False                 # the pin waits for a complete list
 
     malformed[0] = False                    # a complete answer is not held back
     m.purge_archived([str(repo)], now, purge)
@@ -7515,11 +6635,10 @@ def test_no_unique_account_profile_is_a_readable_cause_at_every_keychain_reader(
     m.host_sessions(["repo"], "active")
     m.restart_logged_out({"repo": Host()}, 0.0)
     m.purge_archived(["repo"], 0.0, 1.0)
-    assert m.delete_host(Host()) is False
     out = capsys.readouterr().out
     cause = "no unique Claude account profile (acct1, acct2)"
     for prefix in ("active session check failed: ", "archived session purge failed: ",
-                   "host not deleted: ", "account login is unreadable too ("):
+                   "account login is unreadable too ("):
         assert any(prefix in line and cause in line for line in out.splitlines()), prefix
     assert "failed: 1" not in out and "unreadable too (1)" not in out
 
