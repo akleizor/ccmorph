@@ -2,6 +2,7 @@ package router
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -90,15 +91,19 @@ type snapshot struct {
 	notes   []string
 }
 
-func readings(names []string, now time.Time, refresh, preview bool) map[string]quota.Entry {
+func readings(ctx context.Context, names []string, now time.Time, refresh, preview bool) map[string]quota.Entry {
 	var cache struct {
 		At      float64       `json:"read_at"`
 		Entries []quota.Entry `json:"entries"`
 	}
 	path := data("quota.json")
 	_ = read(path, &cache)
-	if QuotaInput != nil && (refresh || !preview && float64(now.Unix())-cache.At >= 300) {
-		cache.Entries, _ = quota.ReadEntries(strings.NewReader(QuotaInput(names)))
+	if QuotaInput != nil && ctx.Err() == nil && (refresh || !preview && float64(now.Unix())-cache.At >= 300) {
+		entries, _ := quota.ReadEntriesContext(ctx, strings.NewReader(QuotaInput(names)))
+		if ctx.Err() != nil {
+			return map[string]quota.Entry{}
+		}
+		cache.Entries = entries
 		cache.At = float64(now.Unix())
 		_ = save(path, cache)
 	}
@@ -111,16 +116,32 @@ func readings(names []string, now time.Time, refresh, preview bool) map[string]q
 
 // Inventory is the serveability boundary. Never synthesize a model from a request.
 func inventory(c Config, r Request, now time.Time) (snapshot, error) {
+	return inventoryContext(context.Background(), c, r, now)
+}
+
+func inventoryContext(ctx context.Context, c Config, r Request, now time.Time) (snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return snapshot{}, err
+	}
 	s := snapshot{now: now.Unix(), state: map[string]record{}}
 	if err := read(data("state.json"), &s.state); err != nil || s.state == nil {
 		return s, fmt.Errorf("invalid router state: %v", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return s, err
 	}
 	var names []string
 	for _, path := range util.ValidConfs(paths.ProfileRoot()) {
 		names = append(names, strings.TrimSuffix(filepath.Base(path), ".conf"))
 	}
-	s.entries = readings(names, now, r.refresh, r.preview || r.native)
-	s.scores = benchmarks(c, r.refresh)
+	s.entries = readings(ctx, names, now, r.refresh, r.preview || r.native)
+	if err := ctx.Err(); err != nil {
+		return s, err
+	}
+	s.scores = benchmarks(ctx, c, r.refresh)
+	if err := ctx.Err(); err != nil {
+		return s, err
+	}
 	s.history = history()
 	book := shim.CachedOwnedPriceBook("")
 	var monthSpends map[string]float64

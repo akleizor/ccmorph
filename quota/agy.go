@@ -21,11 +21,11 @@ import (
 // the fraction remaining, which the view carries as the fraction used. A group
 // names its models by display name while routing matches ids, so `agy models`
 // maps each listed name to the ids of its effort variants.
-func readAgy(name, agyPath string) Entry {
+func readAgy(parent context.Context, name, agyPath string) Entry {
 	e := Entry{Profile: name, Kind: "agy", Windows: []Window{}}
 	// An agent CLI's own read is not instant; the whole view still runs each
 	// profile's read at once, so the bound only guards a hung process.
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	defer cancel()
 	var (
 		usage  []byte

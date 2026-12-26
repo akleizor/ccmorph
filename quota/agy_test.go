@@ -1,6 +1,7 @@
 package quota
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -45,7 +46,7 @@ func fakeAgy(t *testing.T, usage, models string) string {
 func TestAgyReadsEachGroupWithItsModels(t *testing.T) {
 	useClock(t, time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	e := readAgy("agy", fakeAgy(t, agyUsageReply, agyModelsReply))
+	e := readAgy(context.Background(), "agy", fakeAgy(t, agyUsageReply, agyModelsReply))
 	if e.Error != "" {
 		t.Fatalf("read: %v", e.Error)
 	}
@@ -101,7 +102,7 @@ func TestAgyReadsEachGroupWithItsModels(t *testing.T) {
 
 func TestAgyKeepsTheCLIsOwnRefusal(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	e := readAgy("agy", fakeAgy(t, `{"status":"ERROR","error":"PERMISSION_DENIED (403): terms of service"}`, agyModelsReply))
+	e := readAgy(context.Background(), "agy", fakeAgy(t, `{"status":"ERROR","error":"PERMISSION_DENIED (403): terms of service"}`, agyModelsReply))
 	if e.Error != "PERMISSION_DENIED (403): terms of service" {
 		t.Fatalf("error = %q, want the CLI's words", e.Error)
 	}
@@ -112,14 +113,14 @@ func TestAgyKeepsTheCLIsOwnRefusal(t *testing.T) {
 
 func TestAgyUnreadableReplyIsNamed(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	if e := readAgy("agy", fakeAgy(t, "not json", agyModelsReply)); e.Error != "unreadable usage reply" {
+	if e := readAgy(context.Background(), "agy", fakeAgy(t, "not json", agyModelsReply)); e.Error != "unreadable usage reply" {
 		t.Fatalf("error = %q", e.Error)
 	}
 }
 
 func TestAgyMissingCLISaysHowToInstallIt(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	e := readAgy("agy", filepath.Join(t.TempDir(), "absent"))
+	e := readAgy(context.Background(), "agy", filepath.Join(t.TempDir(), "absent"))
 	if e.Error != "not read yet: agy not found — install the Antigravity CLI" {
 		t.Fatalf("error = %q", e.Error)
 	}
@@ -136,7 +137,7 @@ func TestAgyKeepsAnUnattributedPoolDisplayOnly(t *testing.T) {
  {"name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-12-12T21:47:33Z"}]},
 {"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5","buckets":[
  {"name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-12-10T07:08:56Z"}]}]}}}`
-	e := readAgy("agy", fakeAgy(t, usage, agyModelsReply))
+	e := readAgy(context.Background(), "agy", fakeAgy(t, usage, agyModelsReply))
 	if e.Error != "" {
 		t.Fatalf("read: %v", e.Error)
 	}
@@ -355,7 +356,7 @@ func TestAgyReportsEachPoolsOwnNumbers(t *testing.T) {
  {"name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.6,"reset_time":"2026-12-10T07:08:56Z"}]},
 {"name":"Codex","description":"Models within this group: GPT-5.1 Codex","buckets":[
  {"name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.91,"reset_time":"2026-12-11T09:30:00Z"}]}]}}}`
-	e := readAgy("agy", fakeAgy(t, usage, agyTwoPoolModelsReply))
+	e := readAgy(context.Background(), "agy", fakeAgy(t, usage, agyTwoPoolModelsReply))
 	if e.Error != "" {
 		t.Fatalf("read: %v", e.Error)
 	}
@@ -398,7 +399,7 @@ func TestAgyKeepsTheProvidersPoolsTogether(t *testing.T) {
  {"window":"weekly","remaining_fraction":0.8,"reset_time":"2026-12-10T07:08:56Z"}]},
 {"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, GPT-5.1 Codex","buckets":[
  {"window":"weekly","remaining_fraction":0.7,"reset_time":"2026-12-10T07:08:56Z"}]}]}}}`
-	e := readAgy("agy", fakeAgy(t, usage, agyTwoPoolModelsReply))
+	e := readAgy(context.Background(), "agy", fakeAgy(t, usage, agyTwoPoolModelsReply))
 	if e.Error != "" {
 		t.Fatalf("read: %v", e.Error)
 	}
@@ -420,7 +421,7 @@ func TestAgyKeepsTheProvidersPoolsTogether(t *testing.T) {
 	}
 
 	// No upstream Codex group: the other fixture's windows never invent one.
-	plain := readAgy("agy", fakeAgy(t, agyUsageReply, agyModelsReply))
+	plain := readAgy(context.Background(), "agy", fakeAgy(t, agyUsageReply, agyModelsReply))
 	if plain.Error != "" {
 		t.Fatalf("read: %v", plain.Error)
 	}
@@ -446,7 +447,7 @@ func TestAgyBucketEdgeCases(t *testing.T) {
  {"window":"weekly"},
  {"window":"5h","remaining_fraction":0,"reset_time":"1970-01-01T00:00:00Z"},
  {"window":"monthly","remaining_fraction":0.5}]}]}}}`
-	e := readAgy("agy", fakeAgy(t, usage, agyModelsReply))
+	e := readAgy(context.Background(), "agy", fakeAgy(t, usage, agyModelsReply))
 	if e.Error != "" {
 		t.Fatalf("read: %v", e.Error)
 	}
@@ -476,7 +477,7 @@ func TestAgyUsageSurvivesAFailingCatalogue(t *testing.T) {
 		ID: "7d", Label: "7d Claude", Used: &priorUsed, Models: []string{"claude-opus-5-5-high"},
 	}}, ReadAt: 111})
 
-	e := readAgy("agy", fakeAgyModelsFail(t, agyUsageReply, "catalogue unavailable"))
+	e := readAgy(context.Background(), "agy", fakeAgyModelsFail(t, agyUsageReply, "catalogue unavailable"))
 	if e.Error != "agy models: catalogue unavailable" {
 		t.Fatalf("error = %q, want the failed catalogue command named", e.Error)
 	}

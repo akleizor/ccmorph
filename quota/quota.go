@@ -22,7 +22,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -57,7 +56,7 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
-	entries, unread := ReadEntries(stdin)
+	entries, unread := ReadEntriesContext(context.Background(), stdin)
 	if len(entries) == 0 {
 		if jsonOut {
 			fmt.Fprintln(stdout, `{"profiles":[]}`)
@@ -93,6 +92,12 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 // gateway or budget entry carries an error without a whole spend read (nil
 // spend or unreadable receipts).
 func ReadEntries(stdin io.Reader) ([]Entry, bool) {
+	return ReadEntriesContext(context.Background(), stdin)
+}
+
+// ReadEntriesContext is ReadEntries bounded by ctx: every endpoint read,
+// gateway probe, balance check, and sign-in refresh stops when ctx ends.
+func ReadEntriesContext(ctx context.Context, stdin io.Reader) ([]Entry, bool) {
 	client := httpClient()
 	sc := bufio.NewScanner(stdin)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
@@ -109,25 +114,36 @@ func ReadEntries(stdin io.Reader) ([]Entry, bool) {
 	}
 	// Each profile's read waits on its own endpoint or on the receipts, never on
 	// another's, so they run at once and the call takes as long as the slowest.
-	entries := make([]Entry, len(lines))
-	var wg sync.WaitGroup
+	type indexedEntry struct {
+		i int
+		e Entry
+	}
+	results := make(chan indexedEntry, len(lines))
 	for i, f := range lines {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			e := read(client, f[0], f[1], f[2], f[3])
+		go func(i int, f []string) {
+			e := read(ctx, client, f[0], f[1], f[2], f[3])
 			if f[1] == "gateway" {
 				// The endpoint is asked whether it answers healthily, so a dead
 				// gateway's receipts stop answering as a healthy zero (#726) and a
 				// refused key or broken gateway is named here, not at launch
 				// (#1213).
-				e.Checked, e.GatewayProbeError = endpointProbe(client, f[0], f[2], f[4])
-				e.Balance, e.Error = balance(client, f[2], f[4], e.Error)
+				if ctx.Err() == nil {
+					e.Checked, e.GatewayProbeError = endpointProbe(ctx, client, f[0], f[2], f[4])
+					e.Balance, e.Error = balance(ctx, client, f[2], f[4], e.Error)
+				}
 			}
-			entries[i] = e
-		}()
+			results <- indexedEntry{i, e}
+		}(i, f)
 	}
-	wg.Wait()
+	entries := make([]Entry, len(lines))
+	for range lines {
+		select {
+		case r := <-results:
+			entries[r.i] = r.e
+		case <-ctx.Done():
+			return nil, false
+		}
+	}
 	// A spend entry that carries a reason and no spend is a store the run could
 	// not read whole (#545): the view says so, and the run fails rather than
 	// answer a healthy zero. Other reasons keep the run's exit — a refused
@@ -149,7 +165,7 @@ func ReadEntries(stdin io.Reader) ([]Entry, bool) {
 // receipts alone; the endpoint is asked only beside that, in Main, and only
 // whether its listing answers healthily (endpointProbe) or what a balance
 // costs (balance.go).
-func read(client *http.Client, name, kind, arg, extra string) Entry {
+func read(ctx context.Context, client *http.Client, name, kind, arg, extra string) Entry {
 	switch kind {
 	case "sub":
 		token, plan, err := SubscriptionToken(arg)
@@ -162,20 +178,20 @@ func read(client *http.Client, name, kind, arg, extra string) Entry {
 			}
 			return Entry{Profile: name, Kind: "claude", Plan: plan, Windows: []Window{}, Error: msg}
 		}
-		return readClaude(client, name, token, plan, false)
+		return readClaude(ctx, client, name, token, plan, false)
 	case "token":
 		if extra == "" {
 			return Entry{Profile: name, Kind: "claude", Windows: []Window{}, Error: "not signed in"}
 		}
 		// The token's read is still sent, but its row does not follow the
 		// endpoint's answer: anything but a usage reply is tokenNoPlanUsage (#270).
-		return readClaude(client, name, extra, "", true)
+		return readClaude(ctx, client, name, extra, "", true)
 	case "codex":
-		return readCodex(client, name, arg)
+		return readCodex(ctx, client, name, arg)
 	case "antigravity":
-		return readAntigravity(client, name, arg)
+		return readAntigravity(ctx, client, name, arg)
 	case "agy":
-		return readAgy(name, arg)
+		return readAgy(ctx, name, arg)
 	default:
 		return spendEntry(name, extra)
 	}
@@ -246,16 +262,16 @@ const probeWait = 5 * time.Second
 // like x-api-key, and following a redirect would hand the profile's credential
 // to whoever the endpoint names. doctor's curl probe sends its request exactly
 // once too (no -L), so the two probes ask the same single question.
-func endpointProbe(client *http.Client, name, base, key string) (*bool, *GatewayProbeError) {
+func endpointProbe(ctx context.Context, client *http.Client, name, base, key string) (*bool, *GatewayProbeError) {
 	if key == "" || base == "" || util.NativeBase(base) {
 		return nil, nil
 	}
 	if u, err := url.Parse(base); err != nil || u.Host == "" {
 		return nil, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), probeWait)
+	probeCtx, cancel := context.WithTimeout(ctx, probeWait)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", ctxwindow.APIURL(base, "/v1/models?limit=1"), nil)
+	req, err := http.NewRequestWithContext(probeCtx, "GET", ctxwindow.APIURL(base, "/v1/models?limit=1"), nil)
 	if err != nil {
 		return nil, nil
 	}

@@ -2,6 +2,7 @@ package quota
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,9 +28,9 @@ type antigravityAnswer struct {
 }
 
 // readAntigravity reads one Antigravity (Google AI plan) profile's quota pools.
-func readAntigravity(client *http.Client, name, dir string) Entry {
+func readAntigravity(ctx context.Context, client *http.Client, name, dir string) Entry {
 	e := Entry{Profile: name, Kind: "antigravity", Windows: []Window{}}
-	a, err := clipAuthFile(dir, "antigravity")
+	a, err := clipAuthFile(ctx, dir, "antigravity")
 	if errors.Is(err, errSignInExpired) {
 		return stale(e.Profile, e.Kind, e.Plan, "sign-in expired", "sign-in expired; run `ccmorph login "+name+"` to sign in again")
 	}
@@ -37,7 +38,7 @@ func readAntigravity(client *http.Client, name, dir string) Entry {
 		e.Error = err.Error()
 		return e
 	}
-	quota, list := antigravityAnswers(client, a)
+	quota, list := antigravityAnswers(ctx, client, a)
 	// The list is judged first: its sign-in rung is the whole read's, and it
 	// must fire before the summary's degrade can turn a refused sign-in into
 	// a stale row — the summary verdict's premise is this call order (#1241).
@@ -84,18 +85,18 @@ func antigravitySummaryVerdict(e Entry, a antigravityAnswer) (Entry, bool) {
 
 // antigravityAnswers asks both of the plan's endpoints at once: the quota
 // summary that carries its windows, and the model list that names their ids.
-func antigravityAnswers(client *http.Client, a clipAuth) (quota, list antigravityAnswer) {
+func antigravityAnswers(ctx context.Context, client *http.Client, a clipAuth) (quota, list antigravityAnswer) {
 	quotaCh, listCh := make(chan antigravityAnswer, 1), make(chan antigravityAnswer, 1)
-	go func() { quotaCh <- antigravityGet(client, a, antigravityQuotaURL) }()
-	go func() { listCh <- antigravityGet(client, a, antigravityModelsURL) }()
+	go func() { quotaCh <- antigravityGet(ctx, client, a, antigravityQuotaURL) }()
+	go func() { listCh <- antigravityGet(ctx, client, a, antigravityModelsURL) }()
 	return <-quotaCh, <-listCh
 }
 
 // antigravityGet asks one of Antigravity's endpoints with the profile's token;
 // the project names the plan the answer describes.
-func antigravityGet(client *http.Client, a clipAuth, url string) antigravityAnswer {
+func antigravityGet(ctx context.Context, client *http.Client, a clipAuth, url string) antigravityAnswer {
 	payload, _ := json.Marshal(map[string]string{"project": a.ProjectID})
-	req, _ := http.NewRequest("POST", url, bytes.NewReader(payload))
+	req, _ := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(payload))
 	req.Header.Set("Authorization", "Bearer "+a.AccessToken)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "antigravity")

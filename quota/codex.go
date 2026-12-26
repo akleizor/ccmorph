@@ -1,6 +1,7 @@
 package quota
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,14 +22,14 @@ type codexWindow struct {
 }
 
 // readCodex reads one Codex subscription's windows and plan.
-func readCodex(client *http.Client, name, dir string) Entry {
+func readCodex(ctx context.Context, client *http.Client, name, dir string) Entry {
 	e := Entry{Profile: name, Kind: "codex", Windows: []Window{}}
-	a, err := clipAuthFile(dir, "codex")
+	a, err := clipAuthFile(ctx, dir, "codex")
 	if err != nil {
 		e.Error = err.Error()
 		return e
 	}
-	req, _ := http.NewRequest("GET", codexUsageURL, nil)
+	req, _ := http.NewRequestWithContext(ctx, "GET", codexUsageURL, nil)
 	req.Header.Set("Authorization", "Bearer "+a.AccessToken)
 	req.Header.Set("User-Agent", "codex-cli")
 	if a.AccountID != "" {

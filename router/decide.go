@@ -2,6 +2,7 @@ package router
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"math"
@@ -134,7 +135,7 @@ func newer(a, b string) bool {
 	}
 	return cmp.Or(slices.Compare(n(a), n(b)), cmp.Compare(a, b)) > 0
 }
-func benchmarks(c Config, refresh bool) map[string]benchmark {
+func benchmarks(ctx context.Context, c Config, refresh bool) map[string]benchmark {
 	type snapshotFile struct {
 		Models []benchmark
 		Source string
@@ -149,12 +150,14 @@ func benchmarks(c Config, refresh bool) map[string]benchmark {
 		}
 		if refresh || len(doc.Models) == 0 {
 			client := http.Client{Timeout: 4 * time.Second}
-			if resp, err := client.Get(c.BenchmarksURL); err == nil {
-				defer resp.Body.Close()
-				var fresh snapshotFile
-				if resp.StatusCode == 200 && json.NewDecoder(resp.Body).Decode(&fresh) == nil && len(fresh.Models) > 0 {
-					doc.Models, doc.Source = fresh.Models, c.BenchmarksURL
-					_ = save(cache, doc)
+			if req, err := http.NewRequestWithContext(ctx, "GET", c.BenchmarksURL, nil); err == nil {
+				if resp, err := client.Do(req); err == nil {
+					defer resp.Body.Close()
+					var fresh snapshotFile
+					if resp.StatusCode == 200 && json.NewDecoder(resp.Body).Decode(&fresh) == nil && len(fresh.Models) > 0 {
+						doc.Models, doc.Source = fresh.Models, c.BenchmarksURL
+						_ = save(cache, doc)
+					}
 				}
 			}
 		}

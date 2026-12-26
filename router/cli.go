@@ -2,6 +2,7 @@ package router
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -259,7 +260,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
-	d, err := Resolve(c, &j.Request)
+	d, err := Resolve(context.Background(), c, &j.Request)
 	if jsonOut {
 		_ = json.NewEncoder(stdout).Encode(d)
 	}

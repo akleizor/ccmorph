@@ -3,6 +3,7 @@ package router
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -29,7 +30,10 @@ type judge struct {
 
 var invalid = errors.New("classifier failed or returned invalid data")
 
-func ask(c Config, key, text string, dst any) error {
+func ask(ctx context.Context, c Config, key, text string, dst any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	j := cmp.Or(c.Decider, c.Classifier)
 	url, header, secret := j.URL, "Authorization", ""
 	questions := object{}
@@ -77,7 +81,7 @@ func ask(c Config, key, text string, dst any) error {
 		}
 	}
 	b, _ := json.Marshal(body)
-	req, err := http.NewRequest("POST", url, bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(b))
 	if err != nil {
 		return invalid
 	}
@@ -93,6 +97,9 @@ func ask(c Config, key, text string, dst any) error {
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return invalid
 	}
 	defer resp.Body.Close()
@@ -101,6 +108,9 @@ func ask(c Config, key, text string, dst any) error {
 		Content []struct{ Text string }
 	}
 	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&reply) != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return invalid
 	}
 	if c.Decider == nil {
@@ -140,7 +150,10 @@ func labels(c Config, o Option, state map[string]record) Label {
 	return Label{cmp.Or(fixed.Family, cached.Family, family), cmp.Or(fixed.Tier, tier, cached.Tier), cmp.Or(fixed.Vision, cached.Vision), cmp.Or(fixed.ImageGen, cached.ImageGen)}
 }
 
-func classifyRoutes(c Config, r *Request) error {
+func classifyRoutes(ctx context.Context, c Config, r *Request) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	metric := taskMetric(*r)
 	if metric == "" || tiered(r.domain) && level(r.tier) < 0 {
 		return nil
@@ -148,6 +161,9 @@ func classifyRoutes(c Config, r *Request) error {
 	minimum := floor(c, *r, metric)
 	dirty := map[string]record{}
 	for i, o := range r.routes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !eligibleForLabel(c, *r, o) {
 			continue
 		}
@@ -161,7 +177,16 @@ func classifyRoutes(c Config, r *Request) error {
 			continue
 		}
 		var l Label
-		if ask(c, "model", o.Model, &l) != nil || level(l.Tier) < 0 {
+		if err := ask(ctx, c, "model", o.Model, &l); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return invalid
+		}
+		if level(l.Tier) < 0 {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			return invalid
 		}
 		rec := record{Until: r.now + week, Label: &l}
@@ -180,12 +205,24 @@ func classifyRoutes(c Config, r *Request) error {
 
 // Resolve freezes all external inputs before ranking. Explicit hints do not
 // need a task classifier. Stored judgments never replace operator labels.
-func Resolve(c Config, r *Request) (Decision, error) {
+func Resolve(ctx context.Context, c Config, r *Request) (Decision, error) {
+	if err := ctx.Err(); err != nil {
+		return Decision{}, err
+	}
 	now := time.Now()
 	judgeOn := !r.noJudge && !r.fullPin && (c.Decider != nil || c.Classifier != nil)
 	if judgeOn && (r.domain == "" || tiered(r.domain) && r.tier == "") {
 		var t Task
-		if ask(c, "task", r.prompt, &t) != nil || metrics[t.Domain] == "" || tiered(t.Domain) && level(t.Tier) < 0 {
+		if err := ask(ctx, c, "task", r.prompt, &t); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return Decision{}, ctxErr
+			}
+			return Decision{}, invalid
+		}
+		if metrics[t.Domain] == "" || tiered(t.Domain) && level(t.Tier) < 0 {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return Decision{}, ctxErr
+			}
 			return Decision{}, invalid
 		}
 		r.domain = cmp.Or(r.domain, t.Domain)
@@ -206,26 +243,40 @@ func Resolve(c Config, r *Request) (Decision, error) {
 	if !slices.Contains(profile.Efforts, r.effort) {
 		return Decision{}, errors.New("invalid effort")
 	}
-	s, err := inventory(c, *r, now)
+	s, err := inventoryContext(ctx, c, *r, now)
 	if err != nil {
+		return Decision{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return Decision{}, err
 	}
 	r.snapshot = s
 	if judgeOn {
-		if err := classifyRoutes(c, r); err != nil {
+		if err := classifyRoutes(ctx, c, r); err != nil {
 			return Decision{}, err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return Decision{}, err
+	}
 	d, err := Decide(c, *r)
 	for err != nil && r.maxTier != "" && level(r.tier) > 0 {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Decision{}, ctxErr
+		}
 		r.tier = tiers[level(r.tier)-1]
 		r.effort = map[string]string{"small": "low", "mid": "medium"}[r.tier]
 		if judgeOn {
-			if cerr := classifyRoutes(c, r); cerr != nil {
+			if cerr := classifyRoutes(ctx, c, r); cerr != nil {
 				return Decision{}, cerr
 			}
 		}
 		d, err = Decide(c, *r)
+	}
+	if err == nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Decision{}, ctxErr
+		}
 	}
 	return d, err
 }

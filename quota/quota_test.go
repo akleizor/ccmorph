@@ -2,6 +2,7 @@ package quota
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -3389,7 +3390,7 @@ func TestEndpointProbeFlags402AndBalanceExhausted429(t *testing.T) {
 					return reply(tc.status, tc.body), nil
 				}),
 			}
-			checked, pe := endpointProbe(client, "gw", "https://gw.example", "sk-test")
+			checked, pe := endpointProbe(context.Background(), client, "gw", "https://gw.example", "sk-test")
 			if checked == nil || *checked != tc.wantCheck {
 				t.Fatalf("checked = %v, want %v", checked, tc.wantCheck)
 			}
@@ -3403,5 +3404,23 @@ func TestEndpointProbeFlags402AndBalanceExhausted429(t *testing.T) {
 				t.Fatalf("probe error = %+v, want status=%d reason=%q", pe, tc.wantStatus, tc.wantReason)
 			}
 		})
+	}
+}
+
+func TestReadEntriesContextStopsAtDeadline(t *testing.T) {
+	useTransport(t, func(*http.Request) (*http.Response, error) {
+		time.Sleep(2 * time.Second)
+		return reply(http.StatusServiceUnavailable, ""), nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	entries, unread := ReadEntriesContext(ctx, strings.NewReader("alpha\tgateway\thttps://gw.example\t\tkey\n"))
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("ReadEntriesContext took %v; a slow endpoint outlived the 100ms deadline", elapsed)
+	}
+	if entries != nil || unread {
+		t.Fatalf("ReadEntriesContext after deadline = (%v, %v), want (nil, false)", entries, unread)
 	}
 }

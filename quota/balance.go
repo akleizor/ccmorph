@@ -1,6 +1,7 @@
 package quota
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -42,7 +43,7 @@ func path(p string) func(string) string {
 // balance is what is left behind an API key, and the row's error with any
 // balance failure added. A base URL on no known provider host sends nothing and
 // adds nothing: most gateways publish no balance.
-func balance(client *http.Client, baseURL, key, prior string) (string, string) {
+func balance(ctx context.Context, client *http.Client, baseURL, key, prior string) (string, string) {
 	u, err := url.Parse(baseURL)
 	if err != nil || u.Host == "" || key == "" {
 		return "", prior
@@ -53,7 +54,7 @@ func balance(client *http.Client, baseURL, key, prior string) (string, string) {
 			if host != h {
 				continue
 			}
-			got, err := readBalance(client, r, h, key)
+			got, err := readBalance(ctx, client, r, h, key)
 			if err != nil {
 				return "", strings.TrimPrefix(prior+"; balance: "+err.Error(), "; ")
 			}
@@ -63,8 +64,8 @@ func balance(client *http.Client, baseURL, key, prior string) (string, string) {
 	return "", prior
 }
 
-func readBalance(client *http.Client, r balanceReader, host, key string) (string, error) {
-	req, _ := http.NewRequest("GET", r.url(host), nil)
+func readBalance(ctx context.Context, client *http.Client, r balanceReader, host, key string) (string, error) {
+	req, _ := http.NewRequestWithContext(ctx, "GET", r.url(host), nil)
 	if r.bare {
 		req.Header.Set("Authorization", key)
 	} else {

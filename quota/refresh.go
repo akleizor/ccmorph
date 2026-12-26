@@ -24,7 +24,7 @@ func refreshConfig(dir string) string {
 // every OAuth sign-in there that expires soon is refreshed and saved. cliproxyapi
 // owns each provider's OAuth client and the file; ccmorph only reads the token.
 // A var so tests never start a process.
-var refreshAuthDir = func(dir string) error {
+var refreshAuthDir = func(ctx context.Context, dir string) error {
 	bin, err := exec.LookPath("cliproxyapi")
 	if err != nil {
 		return err
@@ -38,7 +38,7 @@ var refreshAuthDir = func(dir string) error {
 	if err := os.WriteFile(conf, []byte(refreshConfig(dir)), 0o600); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	return exec.CommandContext(ctx, bin, "-refresh", "-config", conf).Run()
 }
@@ -57,9 +57,9 @@ var errSignInExpired = errors.New("sign-in expired; start a session on it to ref
 
 // clipAuthFile is the profile's cliproxyapi sign-in of the given type, refreshed
 // through cliproxyapi first when it has expired.
-func clipAuthFile(dir, kind string) (clipAuth, error) {
+func clipAuthFile(ctx context.Context, dir, kind string) (clipAuth, error) {
 	a, err := findClipAuth(dir, kind)
-	if errors.Is(err, errSignInExpired) && refreshAuthDir(dir) == nil {
+	if errors.Is(err, errSignInExpired) && refreshAuthDir(ctx, dir) == nil {
 		a, err = findClipAuth(dir, kind)
 	}
 	return a, err

@@ -1,6 +1,7 @@
 package quota
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -22,9 +23,9 @@ var readKeychain = util.ReadSigninKeychain
 const tokenNoPlanUsage = "plan usage needs a Claude account profile (ccmorph add)"
 
 // readClaude reads one Claude subscription or setup-token profile.
-func readClaude(client *http.Client, name, token, plan string, tokenOnly bool) Entry {
+func readClaude(ctx context.Context, client *http.Client, name, token, plan string, tokenOnly bool) Entry {
 	e := Entry{Profile: name, Kind: "claude", Plan: plan, Windows: []Window{}}
-	req, _ := http.NewRequest("GET", usageURL, nil)
+	req, _ := http.NewRequestWithContext(ctx, "GET", usageURL, nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
 	body, status, err := fetch(client, req)
