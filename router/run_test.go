@@ -500,6 +500,7 @@ func TestDispatchTaskAdmissionAndResume(t *testing.T) {
 		{"bounded rate limit", `echo 'API Error: 429'; exit 1`, ExitTransient, "API Error: 429\n", "transient", 2},
 		{"recheck budget", `echo '` + receipt + `' > "$state/second.json"
  echo 'ECONNRESET' >&2; exit 1`, ExitBudgetExceeded, "", "budget_exceeded", 1},
+		{"local ticket budget refusal", `echo '{"type":"result","is_error":true,"result":"API Error: 402 ccmorph refused this request locally: the ticket'\''s remaining budget (0 micro-USD) cannot cover this launch'\''s guaranteed maximum charge of one attempt. Nothing was sent to the provider."}'; exit 1`, ExitBudgetExceeded, "API Error: 402 ccmorph refused this request locally: the ticket's remaining budget (0 micro-USD) cannot cover this launch's guaranteed maximum charge of one attempt. Nothing was sent to the provider.", "budget_exceeded", 1},
 		{"successful prose", `echo 'explain 503 and content_filter'`, 0, "explain 503 and content_filter\n", "", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
