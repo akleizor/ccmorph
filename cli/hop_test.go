@@ -205,7 +205,7 @@ func TestHopInANativeSessionIgnoresASubagentsAdapter(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The running adapter another launcher started: the subagent joins it.
-	base := util.AdapterBase(auth, "gw", util.AdapterKey("gw", "m", conf, core))
+	base := util.AdapterBase(auth, "gw", util.AdapterKey("gw", conf, core))
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)

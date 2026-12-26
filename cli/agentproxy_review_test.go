@@ -4,6 +4,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -112,12 +114,65 @@ func TestATargetWhoseAdapterDiedIsResolvedAgain(t *testing.T) {
 	if err := dead.Run(); err != nil {
 		t.Fatal(err)
 	}
-	id := "gw\x00m1"
+	id := "gw"
 	stale := &target{t: agentproxy.Target{Base: &url.URL{Scheme: "http", Host: "127.0.0.1:1"}}, sa: &util.SharedAdapter{PID: dead.Process.Pid}}
 	stale.once.Do(func() {})
 	h.targets[id] = stale
 	tg, err := h.resolver(l)(agentproxy.Pick{Word: "gw", Model: "m1"})
 	if err == nil || tg.Base != nil {
 		t.Fatalf("the dead adapter's target was served: %+v %v", tg, err)
+	}
+}
+
+// Different models on one gateway profile share one target and one subagent
+// adapter hold, while a strict unconfigured tier is still rejected without
+// poisoning valid picks on the same profile.
+func TestGatewayPicksShareOneTargetPerProfile(t *testing.T) {
+	state := t.TempDir()
+	profiles := t.TempDir()
+	conf := filepath.Join(state, "gw.conf")
+	if err := os.WriteFile(conf, []byte("type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	core := filepath.Join(bin, "ccmorph-core")
+	script := "#!/bin/sh\nif [ \"$1\" = util ]; then export CCMORPH_TEST_HOLD_USERS=1; exec " + shellQuote(coreCopy(t)) + " \"$@\"; fi\n" +
+		"trap 'kill $!; exit 0' TERM; echo PORT=$$; sleep 60 & wait\n"
+	if err := os.WriteFile(core, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l := &launcher{dir: state, profileDirs: profiles, libexec: bin}
+	h := &agentHop{targets: map[string]*target{}}
+	defer h.stop()
+	resolve := h.resolver(l)
+
+	// Strict unconfigured tier fails without poisoning subsequent valid picks.
+	if _, err := resolve(agentproxy.Pick{Word: "gw", Model: "opus", Strict: true}); err == nil || !strings.Contains(err.Error(), "no concrete model") {
+		t.Fatalf("strict unconfigured tier = %v; want ErrNoConcreteModel", err)
+	}
+
+	t1, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1", Strict: true})
+	if err != nil {
+		t.Fatalf("resolve m1: %v", err)
+	}
+	defer t1.Release()
+	t2, err := resolve(agentproxy.Pick{Word: "gw", Model: "m2", Strict: true})
+	if err != nil {
+		t.Fatalf("resolve m2: %v", err)
+	}
+	defer t2.Release()
+
+	if t1.Base.String() != t2.Base.String() {
+		t.Fatalf("two models on one profile got different bases: %s vs %s", t1.Base, t2.Base)
+	}
+	h.mu.Lock()
+	nTargets, nAdapters := len(h.targets), len(h.adapters)
+	h.mu.Unlock()
+	if nTargets != 1 || nAdapters != 1 {
+		t.Fatalf("want 1 target and 1 adapter hold per profile, got targets=%d adapters=%d", nTargets, nAdapters)
+	}
+	// Strict unconfigured tier still fails even when the profile target is cached.
+	if _, err := resolve(agentproxy.Pick{Word: "gw", Model: "opus", Strict: true}); err == nil || !strings.Contains(err.Error(), "no concrete model") {
+		t.Fatalf("strict unconfigured tier on cached target = %v; want ErrNoConcreteModel", err)
 	}
 }

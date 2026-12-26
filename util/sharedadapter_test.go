@@ -53,20 +53,20 @@ func TestSessionsWithOneKeyShareOneAdapter(t *testing.T) {
 	os.WriteFile(conf, []byte("base_url=x\n"), 0o600)
 	a := acquire(t, core, root, "m1", conf)
 	b := acquire(t, core, root, "m1[1m]", conf) // the context marker is no model
-	if a.PID != b.PID || a.Port != b.Port || a.PID == 0 {
-		t.Fatalf("two sessions, one key: pids %d and %d", a.PID, b.PID)
+	c := acquire(t, core, root, "m2", conf)     // another model on the same profile shares the adapter
+	if a.PID != b.PID || a.Port != b.Port || a.PID != c.PID || a.Port != c.Port || a.PID == 0 {
+		t.Fatalf("sessions on one profile must share one adapter: pids %d, %d, %d", a.PID, b.PID, c.PID)
 	}
-	// A different model, and a rotated conf, are other adapters.
-	c := acquire(t, core, root, "m2", conf)
+	// A rotated conf is another adapter.
 	os.WriteFile(conf, []byte("base_url=y\n"), 0o600)
 	d := acquire(t, core, root, "m1", conf)
-	if c.PID == a.PID || d.PID == a.PID || c.PID == d.PID {
-		t.Fatalf("pids %d %d %d must differ", a.PID, c.PID, d.PID)
+	if d.PID == a.PID || d.PID == 0 {
+		t.Fatalf("rotated conf must start a new adapter: pids %d and %d", a.PID, d.PID)
 	}
 	for _, s := range []*SharedAdapter{a, b, c, d} {
 		s.Release()
 	}
-	for _, s := range []*SharedAdapter{a, c, d} {
+	for _, s := range []*SharedAdapter{a, d} {
 		waitExit(t, s.PID)
 	}
 }
@@ -77,7 +77,7 @@ func TestTheLastReleaseStopsTheAdapterAndNoLauncherExitKillsOneInUse(t *testing.
 	conf := filepath.Join(t.TempDir(), "gw.conf")
 	a := acquire(t, core, root, "m", conf)
 	b := acquire(t, core, root, "m", conf)
-	base := AdapterBase(root, "gw", AdapterKey("gw", "m", conf, core))
+	base := AdapterBase(root, "gw", AdapterKey("gw", conf, core))
 	a.Release() // the session that started it ends first
 	time.Sleep(200 * time.Millisecond)
 	if !alive(a.PID) {
@@ -270,7 +270,7 @@ func TestASubagentAcquisitionMarksItsHold(t *testing.T) {
 		t.Fatal("the pick's adapter did not start")
 	}
 	defer a.Release()
-	users := AdapterBase(root, "gw", AdapterKey("gw", "m", conf, core)) + ".users"
+	users := AdapterBase(root, "gw", AdapterKey("gw", conf, core)) + ".users"
 	role, found := holdNone, 0
 	for pid, r := range processTable() {
 		if r.ppid != os.Getpid() {
@@ -303,7 +303,7 @@ trap 'kill $!; exit 0' TERM; echo PORT=$$; sleep 60 & wait`)
 	if err := os.WriteFile(conf, []byte("base_url=x\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	base := AdapterBase(root, "gw", AdapterKey("gw", "m", conf, core))
+	base := AdapterBase(root, "gw", AdapterKey("gw", conf, core))
 	t.Run("starter", func(t *testing.T) {
 		if err := os.WriteFile(flag, nil, 0o600); err != nil {
 			t.Fatal(err)
