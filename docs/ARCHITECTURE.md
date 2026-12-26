@@ -164,13 +164,16 @@ these tiers. A package imports its own tier and the tiers below it; test files a
 | core engine | `shim`, `quota` | leaf, domain, util (`quota` also imports `shim`) |
 | extensions | `agentproxy`, `router` | leaf, domain, util, `shim`, `quota` (`router` also imports `agentproxy`) |
 | gateway | `quirks`, `translator`, `adapter` | leaf, domain, util, `shim` (`adapter` also imports `quirks` and `translator`) |
+| rc extension | `rc` | leaf, domain, util, `agentproxy` |
 | cli | `cli` | leaf, domain, util, core engine, extensions, `adapter` |
-| cmd | `cmd/ccmorph-core` | leaf, domain, util, core engine, `agentproxy`, gateway, `cli` |
+| cmd | `cmd/ccmorph-core` | leaf, domain, util, core engine, `agentproxy`, gateway, `cli`, `rc` |
 | external adapter | `agyadapter` | leaf, domain, util |
 | external command | `cmd/ccmorph-driver-agy` | util, agyadapter |
 
 The core stays generic: nothing below the gateway tier imports `quirks`, `translator` or `adapter`, and `shim` takes the quirks as hooks
-that `cmd` hands it. Optional extensions (`agentproxy`, `router`) sit strictly above the core engine (`shim`, `quota`) and gateway packages cannot import them. A new package joins a tier in `.go-arch-lint.yml` in the commit that adds it.
+that `cmd` hands it. Optional extensions (`agentproxy`, `router`) sit strictly above the core engine (`shim`, `quota`) and gateway packages cannot import them.
+The optional `rc` extension sits above the core engine and gateway too and imports only leaf, domain, util and `agentproxy`; only `cmd` may import it,
+so the core, `cli` and every lower layer never import `rc`. A new package joins a tier in `.go-arch-lint.yml` in the commit that adds it.
 
 ## 1. Profile model
 

@@ -10,6 +10,7 @@
 #   agentproxy optional subagent/edge proxy extension: imports shim and quota, never router or gateway
 #   router     optional subagent router extension: imports shim, quota, and agentproxy, never gateway
 #   gateway    quirks, translator and adapter: particular gateway/backend logic; imports shim only from core
+#   rc         optional remote-control extension: imports leaves, domain, util and agentproxy; never cli or cmd
 #   cli        the command: composition of everything above
 #   cmd        the binary
 #
@@ -54,6 +55,8 @@ components:
     in: adapter
   agyadapter:
     in: agyadapter
+  rc:
+    in: rc
   cli:
     in: cli
   cmd:
@@ -86,8 +89,10 @@ deps:
   cli:
     mayDependOn: [leaf, domain, util, shim, quota, agentproxy, router, adapter]
   cmd:
-    mayDependOn: [leaf, domain, util, shim, quota, agentproxy, quirks, adapter, translator, cli]
+    mayDependOn: [leaf, domain, util, shim, quota, agentproxy, quirks, adapter, translator, cli, rc]
   agyadapter:
     mayDependOn: [leaf, domain, util]
+  rc:
+    mayDependOn: [leaf, domain, util, agentproxy]
   cmd-driver-agy:
     mayDependOn: [util, agyadapter]
