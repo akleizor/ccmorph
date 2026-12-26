@@ -3659,6 +3659,18 @@ def live_word() -> str | None:
         return None
 
 
+def switch_words(entries) -> list[str]:
+    """The profile words switch entries name, in order, deduplicated: comma chains
+    are split and words that ask for no endpoint (account, route) or are malformed
+    are dropped."""
+    return list(dict.fromkeys(
+        p
+        for entry in entries if entry
+        for p in (part.strip() for part in entry.split(","))
+        if p not in ("", "account", "route") and SWITCH_WORD.fullmatch(p)
+    ))
+
+
 class Switcher:
     """The one owner of the `inference=` promise across boot, reloads and restarts (issue #595).
 
@@ -3796,6 +3808,43 @@ class Switcher:
             self.fail(("rehand", type(e).__name__, e.errno),
                       f"inference: cannot keep the live word's endpoint ({e}); retrying next tick")
 
+    def refusal_words(self) -> list[str]:
+        """The words whose bridge refusal holds hosted lanes right now. While the
+        configured ask is still pending and apply would use it, both the ask and
+        the live switch word can be what a lane starts behind; once the ask is
+        applied (`ask == done`) or a hand switch moved live away from the base the
+        ask arrived at, only the live word -- what rehand keeps served -- is in
+        force. A superseded ask's refusal must not hold lanes or be said again
+        after rehand drops it (GH-1813 follow-up)."""
+        live = live_word()
+        pending = self.ask is not None and self.ask != self.done
+        if pending and (live is None or live == self.base):
+            return switch_words((live, self.ask))
+        return switch_words((live,))
+
+    def inference_refusal(self) -> tuple[str, str] | None:
+        """(word, why) when the core refuses a bridge word the hosts' inference
+        would use (the live switch word or a still-pending, non-superseded config
+        ask), else None. Hosted lanes are held while this stands: a lane spawned
+        behind a refused route exits rc=1 a second later for the same missing
+        prerequisite and retries at the backoff cap forever (GH-1813 follow-up).
+        A failed query is not an answer that the refusal cleared: a word already
+        known refused stays so."""
+        refused = {}
+        for w in self.refusal_words():
+            why = provider_start_refusal(w)
+            if why is None:
+                if w in self.refused:
+                    refused[w] = self.refused[w]
+            elif why:
+                refused[w] = why
+                if self.refused.get(w) != why:
+                    log(f"inference: {w} cannot start: {why}; parked, not starting hosted lanes")
+                self.refused[w] = why
+            else:
+                self.refused.pop(w, None)
+        return next(iter(refused.items()), None)
+
     def apply(self) -> None:
         ask = self.ask
         try:
@@ -3838,7 +3887,23 @@ class Switcher:
             if n != 1:
                 self.say(f"inference: {word} waits for exactly one live shared edge ({n} live)")
                 return
-            self.dispatch(word, applies=True, context=ask)    # --switch itself names any refusal (switch.log)
+            refused = {}
+            for target in rc.chain_targets(word):
+                why = provider_start_refusal(target)
+                if why is None:
+                    if target in self.refused:
+                        refused[target] = self.refused[target]
+                elif why:
+                    refused[target] = why
+                    if self.refused.get(target) != why:
+                        log(f"inference: {target} cannot start: {why}; parked, not brought up")
+                    self.refused[target] = why
+                else:
+                    self.refused.pop(target, None)
+            if refused:
+                self.said = None
+                return
+            self.dispatch(word, applies=True, context=ask)
             self.failure = None
         except OSError as e:
             self.fail((word, type(e).__name__, e.errno),
@@ -3882,12 +3947,7 @@ class Switcher:
         same doomed child is not brought up every backoff forever; it is tried
         again only when the core answers that the refusal cleared (a login) or
         the word changes (GH-1813)."""
-        words = list(dict.fromkeys(
-            p
-            for entry in (live_word(), *self.session_words()) if entry
-            for p in (part.strip() for part in entry.split(","))
-            if p not in ("", "account", "route") and SWITCH_WORD.fullmatch(p)
-        ))
+        words = switch_words((live_word(), *self.session_words()))
         self.failed = {w: k for w, k in self.failed.items() if w in words}   # a word nothing names keeps no mark
         self.refused = {w: why for w, why in self.refused.items() if w in words}
         if not words:
@@ -4179,6 +4239,7 @@ def main(argv: list[str]) -> int:
         # tick so gateway probes never stampede), while launching every folder
         # host behind an already-ready shared edge in parallel in the same tick.
         now, edge_launched, ready = time.time(), False, {}
+        start_refusal = sw.inference_refusal()
         for folder, h in list(hosts.items()):
             if h.edge:
                 if h.tend(now, not edge_launched):
@@ -4187,7 +4248,9 @@ def main(argv: list[str]) -> int:
             else:
                 if h.route not in ready:
                     ready[h.route] = edge_ready(h.route)   # once per route per tick (#381)
-                h.tend(now, ready[h.route])
+                h.tend(now, ready[h.route] and start_refusal is None)
+                if start_refusal is not None and h.proc is None:
+                    h.next_try = now       # login recovery starts it on the next tick, not after backoff
             if h.exited is not None and h.session_id and h.archived():
                 hosts.pop(folder)
                 after = edit_config(config, folder, loaded=text)
