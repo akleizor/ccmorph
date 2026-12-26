@@ -245,7 +245,11 @@ func (chatCodec) stream(t *turn, r io.Reader) {
 	stopped := false
 	err := scanSSE(r, func(line []byte) bool {
 		if string(line) == "[DONE]" {
-			t.finish(ct.metaFor)
+			if finished {
+				t.finish(ct.metaFor)
+			} else {
+				t.fail(nil)
+			}
 			stopped = true
 			return true
 		}
