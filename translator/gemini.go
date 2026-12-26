@@ -321,7 +321,6 @@ func (geminiCodec) stream(t *turn, r io.Reader) {
 	var failure object
 	err := scanSSE(r, func(line []byte) bool {
 		if string(line) == "[DONE]" {
-			g.finished = true
 			return true
 		}
 		out, err := decode(bytes.NewReader(line))
