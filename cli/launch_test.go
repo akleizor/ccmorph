@@ -1095,7 +1095,7 @@ func newRouteFixtureWithHold(t *testing.T, hold string) *routeFixture {
 		if err != nil || len(strings.Fields(string(b))) == 0 {
 			return
 		}
-		if n, err := strconv.Atoi(strings.Fields(string(b))[0]); err == nil {
+		if n, err := strconv.Atoi(strings.Fields(string(b))[0]); err == nil && n > 0 {
 			syscall.Kill(n, syscall.SIGTERM)
 		}
 	})
@@ -1211,6 +1211,92 @@ func stopHolder(holder string) {
 	}
 }
 
+// probePID is the pid a test is about to probe with signal 0, failed on the
+// test when the text names none: strconv.Atoi answers 0 for a value it cannot
+// parse, and syscall.Kill(0, 0) answers nil for the caller's whole process
+// group, so an unguarded parse silently passes every liveness assertion that
+// follows it (#1955).
+func probePID(t *testing.T, text, want string) int {
+	t.Helper()
+	n, err := strconv.Atoi(text)
+	if err != nil || n <= 0 {
+		t.Fatalf("%s: no positive pid in %q", want, text)
+	}
+	return n
+}
+
+// TestARouteFixtureBackstopNeverSignalsTheGroup is the route fixture's backstop
+// cleanup under a corrupt bridge record. The test binary re-runs itself in its
+// own process group and leaves the record naming the fixed pid 0 — the mode
+// selector names the mode, never a pid, so no run can signal a process it does
+// not own; the cleanup's exit is the verdict: Kill(0, SIGTERM) signals every
+// process in the group, so the child dies of it, while a guarded cleanup skips
+// the pid the record cannot name and the child exits clean (#1955).
+func TestARouteFixtureBackstopNeverSignalsTheGroup(t *testing.T) {
+	if os.Getenv("CCMORPH_TEST_BACKSTOP_CHILD") != "" {
+		fx := newRouteFixture(t)
+		record := filepath.Join(fx.state, "auth", ".codex.bridge")
+		if err := os.WriteFile(record, []byte("0 4199 stubkey /nonexistent\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return // the fixture's backstop cleanup now reads this corrupt record
+	}
+	t.Parallel()
+	cmd := exec.Command(os.Args[0], "-test.run", "^TestARouteFixtureBackstopNeverSignalsTheGroup$")
+	cmd.Env = append(os.Environ(), "CCMORPH_TEST_BACKSTOP_CHILD=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // a group kill must stay inside the child
+	if end, ok := t.Deadline(); ok {
+		cmd.WaitDelay = time.Until(end) / 2 // the child answers in its own right; this only bounds the wait, like holdSession's (#998)
+	}
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		if !strings.Contains(string(out), "PASS") {
+			t.Fatalf("the backstop child never reported PASS: %s", out)
+		}
+		return
+	}
+	if ee, ok := err.(*exec.ExitError); ok {
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			t.Fatalf("the fixture's backstop signalled its whole process group (the child died of %v) over a record naming pid 0; it must signal only a positive pid: %s", ws.Signal(), out)
+		}
+	}
+	t.Fatalf("the backstop child failed: %v\n%s", err, out)
+}
+
+// TestAPIDProbeRefusesTextThatNamesNoPid keeps probePID honest. The test binary
+// re-run feeds it one text per child: junk must fail the child with the probe's
+// own verdict — never return 0, whose probe Kill(0, 0) answers nil for, the
+// false-pass #1955 silently asserted through — and a live pid must pass through
+// unchanged so the assertion that follows still probes a real process.
+func TestAPIDProbeRefusesTextThatNamesNoPid(t *testing.T) {
+	if text, ok := os.LookupEnv("CCMORPH_TEST_PROBE_PID"); ok {
+		n := probePID(t, text, "the route's handle must name its holder's pid")
+		os.Stdout.WriteString("PROBE-RETURNED " + strconv.Itoa(n) + "\n")
+		return
+	}
+	t.Parallel()
+	run := func(t *testing.T, text string) (string, error) {
+		cmd := exec.Command(os.Args[0], "-test.run", "^TestAPIDProbeRefusesTextThatNamesNoPid$")
+		cmd.Env = append(os.Environ(), "CCMORPH_TEST_PROBE_PID="+text)
+		if end, ok := t.Deadline(); ok {
+			cmd.WaitDelay = time.Until(end) / 2 // bound the wait like holdSession's, never predict it (#998)
+		}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	for _, junk := range []string{"abc", "0", "-5", ""} {
+		if out, err := run(t, junk); err == nil || strings.Contains(out, "PROBE-RETURNED") {
+			t.Fatalf("probePID(%q) returned a pid its caller would probe as Kill(0, 0) instead of failing the test: err=%v out=%s", junk, err, out)
+		} else if !strings.Contains(out, "no positive pid in") {
+			t.Fatalf("probePID(%q) must fail the test with its own verdict: %s", junk, out)
+		}
+	}
+	live := strconv.Itoa(os.Getpid())
+	if out, err := run(t, live); err != nil || !strings.Contains(out, "PROBE-RETURNED "+live+"\n") {
+		t.Fatalf("probePID(%q) must return the live pid unchanged: err=%v out=%s", live, err, out)
+	}
+}
+
 // A route env for a provider profile runs on the profile's one shared bridge.
 // It used to start a private one beside it, and two bridges on one auth
 // directory spend the same single-use refresh token twice, signing the profile
@@ -1288,7 +1374,7 @@ func TestASessionEndingLeavesABridgeARouteUsesRunning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the bridge a route starts must be recorded: %v", err)
 	}
-	bridgePID, _ := strconv.Atoi(strings.Fields(string(before))[0])
+	bridgePID := probePID(t, strings.Fields(string(before))[0], "the bridge record must name the bridge's pid")
 	// A session of the profile joins the bridge the route started, then ends.
 	s := fx.freshLauncher()
 	if !s.providerStart("codex") {
@@ -1351,7 +1437,7 @@ func TestOneOfTwoRoutesRetiringLeavesTheOthersBridgeRunning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the shared bridge must be recorded: %v", err)
 	}
-	bridgePID, _ := strconv.Atoi(strings.Fields(string(before))[0])
+	bridgePID := probePID(t, strings.Fields(string(before))[0], "the bridge record must name the bridge's pid")
 	fx.l.providerStop() // each route env process ends with its print
 	r2.providerStop()
 	release() // the session leaves
@@ -1464,7 +1550,7 @@ func TestARouteEnvsCapturedOutputEndsWhenItExits(t *testing.T) {
 	if h == "" {
 		t.Fatalf("the route must own its use of the shared bridge through a holder: %q", out.String())
 	}
-	if n, _ := strconv.Atoi(h); syscall.Kill(n, 0) != nil {
+	if n := probePID(t, h, "the route's handle must name its holder's pid"); syscall.Kill(n, 0) != nil {
 		t.Fatal("the holder must outlive the env process: only _route_stop ends the route's hold")
 	}
 	users, err := os.OpenFile(filepath.Join(fx.state, "auth", ".codex.bridge.users"), os.O_RDWR, 0)
@@ -2121,7 +2207,7 @@ func TestLaunchPassWaitsForEveryProcessItStarts(t *testing.T) {
 			f.Close()
 		}
 		if b, err := os.ReadFile(pidfile); err == nil {
-			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
 				_ = syscall.Kill(pid, syscall.SIGKILL)
 			}
 		}
