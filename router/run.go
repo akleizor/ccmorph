@@ -1093,7 +1093,7 @@ func completeClassifiedWith(c Config, id, text string, cf ClassifiedFailure, usa
 			settleFailure(Row{"outcome": hard, "finished": now})
 			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", profile, hard)
 		}
-		if (cf.Cause == CauseAuth || cf.Cause == CauseError) && cf.Scope == ScopeProvider {
+		if (cf.Cause == CauseAuth || cf.Cause == CauseError || cf.Cause == CauseTimeout) && cf.Scope == ScopeProvider {
 			// Provider-wide auth or pre-launch outages belong to the base account
 			// conf so sibling split pools on the same account are paused together.
 			markBackoffWithMin(profile, now, hard, cf.RetryAfter)

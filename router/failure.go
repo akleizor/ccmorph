@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util"
 )
 
 // FailureCause classifies why a route attempt failed so policy, health updates,
@@ -121,7 +122,7 @@ func isUpstreamTransient(text, apiError string) bool {
 // adapter startup failure).
 func isPrelaunchError(w workerRun) bool {
 	return !w.streamParsed && !w.toolRan && w.usage.total() == 0 && w.realTurns == 0 &&
-		strings.TrimSpace(w.out) == "" && ccmorphPreflightRE.MatchString(w.errText)
+		strings.TrimSpace(w.out) == "" && (w.status == util.RCGatewayDown || ccmorphPreflightRE.MatchString(w.errText))
 }
 
 // workerExecPhase determines whether inference started before a worker failed.
@@ -176,9 +177,9 @@ func classifyWorkerFailure(c Config, w workerRun, resume bool) ClassifiedFailure
 	}
 	cf := classifyOutcome(fullText, legacy, phase)
 	// Confirmed ccmorph pre-launch failure (dead bridge, unreachable gateway,
-	// adapter startup failure) before Claude emitted any stream output: pause
-	// the failing provider and fail over safely.
-	if cf.Cause == CauseError && isPrelaunchError(w) {
+	// adapter startup failure, or preflight reachability timeout) before Claude
+	// emitted any stream output: pause the failing provider and fail over safely.
+	if (cf.Cause == CauseError || cf.Cause == CauseTimeout) && isPrelaunchError(w) {
 		cf.Scope = ScopeProvider
 		cf.Failover = true
 	} else if cf.Cause == CauseError && cf.Phase == PhaseNotStarted && isUpstreamTransient(text, w.apiError) {

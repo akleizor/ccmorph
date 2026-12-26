@@ -14,57 +14,88 @@ import (
 )
 
 func TestPrelaunchCcmorphErrorFailsOverAndBacksOffProvider(t *testing.T) {
-	root := hookEnv(t, true)
-	writeProfileConf := func(name, model string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(root, name+".conf"),
-			[]byte("type=apikey\nbase_url=https://"+name+".example\nmodel="+model+"\napi_key=test-key\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writeProfileConf("deadgw", "m-dead")
-	writeProfileConf("goodgw", "m-good")
-	if err := writeJSON(ConfigPath(), Config{
-		Enabled: true,
-		Order:   []string{"m-dead", "m-good"},
-		Profiles: map[string]ProfileConfig{
-			"deadgw": {Class: "free"},
-			"goodgw": {Class: "free"},
+	for _, tc := range []struct {
+		name      string
+		errLine   string
+		exitCode  int
+		wantCause FailureCause
+	}{
+		{
+			name:      "adapter_not_ready",
+			errLine:   "ccmorph: adapter for 'deadgw' did not become ready",
+			exitCode:  1,
+			wantCause: CauseError,
 		},
-		Labels: map[string]Label{
-			"m-dead": {Family: "glm", Tier: "mid", Source: "config"},
-			"m-good": {Family: "gemini", Tier: "mid", Source: "config"},
+		{
+			name:      "gateway_probe_timeout_rc75",
+			errLine:   "ccmorph: cannot reach 'deadgw' (https://deadgw.example): Operation timed out",
+			exitCode:  75,
+			wantCause: CauseTimeout,
 		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	fakeWorker(t, `if [ "$2" = "deadgw" ]; then
-  echo "ccmorph: adapter for 'deadgw' did not become ready" >&2
-  exit 1
+		{
+			name:      "adapter_startup_timeout",
+			errLine:   "ccmorph: 'deadgw': adapter timed out after 10s; session not started.",
+			exitCode:  1,
+			wantCause: CauseTimeout,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := hookEnv(t, true)
+			writeProfileConf := func(name, model string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(root, name+".conf"),
+					[]byte("type=apikey\nbase_url=https://"+name+".example\nmodel="+model+"\napi_key=test-key\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeProfileConf("deadgw", "m-dead")
+			writeProfileConf("goodgw", "m-good")
+			if err := writeJSON(ConfigPath(), Config{
+				Enabled: true,
+				Order:   []string{"m-dead", "m-good"},
+				Profiles: map[string]ProfileConfig{
+					"deadgw": {Class: "free"},
+					"goodgw": {Class: "free"},
+				},
+				Labels: map[string]Label{
+					"m-dead": {Family: "glm", Tier: "mid", Source: "config"},
+					"m-good": {Family: "gemini", Tier: "mid", Source: "config"},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			fakeWorker(t, fmt.Sprintf(`if [ "$2" = "deadgw" ]; then
+  echo %q >&2
+  exit %d
 fi
 echo '{"type":"assistant","message":{"model":"'$4'","stop_reason":"end_turn","content":[{"type":"text","text":"recovered-on-'$2'"}]}}'
-echo '{"type":"result","is_error":false,"result":"recovered-on-'$2'","usage":{"input_tokens":10,"output_tokens":5}}'`)
+echo '{"type":"result","is_error":false,"result":"recovered-on-'$2'","usage":{"input_tokens":10,"output_tokens":5}}'`, tc.errLine, tc.exitCode))
 
-	var out, errOut bytes.Buffer
-	if code := Main([]string{"dispatch", "--domain", "code", "--tier", "mid", "--no-decider", "check route"},
-		strings.NewReader(""), &out, &errOut); code != 0 {
-		t.Fatalf("dispatch failed: exit %d err %q", code, errOut.String())
-	}
-	if out.String() != "recovered-on-goodgw" {
-		t.Fatalf("out = %q, want recovered-on-goodgw", out.String())
-	}
-	if !isAvailabilityBlocked("deadgw", nowSec()) {
-		t.Fatalf("expected deadgw provider to be backed off after pre-launch failure")
-	}
-	rows := readRows(ledgerPath())
-	if len(rows) < 2 {
-		t.Fatalf("expected 2 ledger attempts, got %d", len(rows))
-	}
-	if got := rows[0]["exec_phase"]; got != string(PhaseNotStarted) {
-		t.Fatalf("attempt 1 exec_phase = %v, want %q", got, PhaseNotStarted)
-	}
-	if got := rows[0]["failure_scope"]; got != string(ScopeProvider) {
-		t.Fatalf("attempt 1 failure_scope = %v, want %q", got, ScopeProvider)
+			var out, errOut bytes.Buffer
+			if code := Main([]string{"dispatch", "--domain", "code", "--tier", "mid", "--no-decider", "check route"},
+				strings.NewReader(""), &out, &errOut); code != 0 {
+				t.Fatalf("dispatch failed: exit %d err %q", code, errOut.String())
+			}
+			if out.String() != "recovered-on-goodgw" {
+				t.Fatalf("out = %q, want recovered-on-goodgw", out.String())
+			}
+			if !isAvailabilityBlocked("deadgw", nowSec()) {
+				t.Fatalf("expected deadgw provider to be backed off after %s", tc.name)
+			}
+			rows := readRows(ledgerPath())
+			if len(rows) < 2 {
+				t.Fatalf("expected 2 ledger attempts, got %d", len(rows))
+			}
+			if got := rows[0]["exec_phase"]; got != string(PhaseNotStarted) {
+				t.Fatalf("attempt 1 exec_phase = %v, want %q", got, PhaseNotStarted)
+			}
+			if got := rows[0]["failure_scope"]; got != string(ScopeProvider) {
+				t.Fatalf("attempt 1 failure_scope = %v, want %q", got, ScopeProvider)
+			}
+			if got := rows[0]["failure_cause"]; got != string(tc.wantCause) {
+				t.Fatalf("attempt 1 failure_cause = %v, want %q", got, tc.wantCause)
+			}
+		})
 	}
 }
 
@@ -91,6 +122,19 @@ func TestStartedWorkerWithCcmorphStderrNeverFailsOver(t *testing.T) {
 	cf := classifyWorkerFailure(Config{}, w, false)
 	if cf.Phase != PhaseStarted || cf.Failover {
 		t.Fatalf("started worker must not fail over: %+v", cf)
+	}
+	// Dispatch-deadline timeout (124) and stream-parsed timeout stay model-scoped and never fail over.
+	for _, tc := range []struct {
+		name string
+		w    workerRun
+	}{
+		{"deadline_124", workerRun{status: 124, errText: "ccmorph: connecting to 'gw' (up to 10s)\n"}},
+		{"stream_timeout", workerRun{status: 1, streamParsed: true, isError: true, answer: "Request timed out", errText: "ccmorph: connecting to 'gw'\n"}},
+	} {
+		cf := classifyWorkerFailure(Config{}, tc.w, false)
+		if cf.Cause != CauseTimeout || cf.Scope != ScopeModel || cf.Failover {
+			t.Fatalf("%s must stay model-scoped without failover: %+v", tc.name, cf)
+		}
 	}
 }
 
