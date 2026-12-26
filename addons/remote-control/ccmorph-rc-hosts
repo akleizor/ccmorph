@@ -55,8 +55,9 @@ the account's active sessions; one on a repo host's environment that has no
 process is handed back to its host -- once that host is up, so the call is not
 dropped by a bridge that has not started polling yet -- at most once per
 REWAKE_AFTER (bridge/reconnect, the call Claude Code itself uses to re-queue a
-session), which spawns it again in a fresh or the kept worktree. The same call
-brings back a session whose turn a host restart cut off (recover_interrupted).
+session), which spawns it again in a fresh or the kept worktree. Seeing a
+session connected again clears its cooldown so a later host restart or crash
+that cuts off a new turn hands it back at once.
 The server answers 200 to a wake it then never starts, so a session still
 processless after REWAKE_TRIES answered hand-backs is parked as an idle one is:
 handed back no more until its next input, instead of every REWAKE_AFTER forever
@@ -2400,53 +2401,42 @@ def park_idle(folders: list[str], now: float, parked: dict[str, tuple], limit: f
 
 def recover_processless(folders: list[str], done: dict[tuple[str, int], float],
                         up: set[str],
-                        failed: "set[tuple[str, int]] | None" = None,
                         parked: "dict[str, tuple] | None" = None,
-                        tries: "dict[tuple[str, int], int] | None" = None) -> dict[str, bool]:
+                        tries: "dict[tuple[str, int], int] | None" = None) -> None:
     """Hand every active, processless session of a repo host back to it.
 
     A phone session must answer whenever it is opened. Its process can end while
-    the session stays active (an archive and unarchive, an idle exit, a crash), and
-    the server does not reliably wake it on the next message: on 2026-10-12 six
-    sessions sat disconnected and a message in one waited hours on "Cooking". So
-    every active session that reads disconnected is handed back, not only an
-    unarchived one. The server is asked, not the disk: archiving a session with
-    nothing to keep removes its worktree, so no folder is left to find.
+    the session stays active (an archive and unarchive, an idle exit, a crash, or
+    a host restart cutting off a turn), and the server does not reliably wake it
+    on the next message: on 2026-10-12 six sessions sat disconnected and a
+    message in one waited hours on "Cooking". So every active session that reads
+    disconnected is handed back, not only an unarchived one. The server is asked,
+    not the disk: archiving a session with nothing to keep removes its worktree,
+    so no folder is left to find.
 
-    One hand-back per session per REWAKE_AFTER (`done`), and at once again after a
-    new unarchive: a session that keeps failing to start is retried slowly, never
-    in a loop. A connected one already has its process. A session the server keeps
-    answering without ever starting (`tries` counts the answered hand-backs that
-    found it processless again, #974) is parked once `REWAKE_TRIES` of them have
-    passed, exactly as an idle one is: no more hand-backs, no more log lines, until
-    it gets input, is opened and connects, or is unarchived again (a park belongs to
-    the unarchive epoch it was made in); the one park line says why.
+    One hand-back per session per REWAKE_AFTER (`done`), and at once again after
+    a new unarchive or after the session is seen connected again (clearing `done`
+    and `tries` so a new turn cut off inside REWAKE_AFTER is handed back at
+    once): a session that keeps failing to start is retried slowly, never in a
+    loop. A session the server keeps answering without ever starting (`tries`
+    counts the answered hand-backs that found it processless again, #974) is
+    parked once `REWAKE_TRIES` of them have passed, exactly as an idle one is:
+    no more hand-backs, no more log lines, until it gets input, is opened and
+    connects, or is unarchived again (a park belongs to the unarchive epoch it
+    was made in); the one park line says why.
 
     Only a folder in `up` is asked about (`Host.proc` set, started at least
-    RECOVER_EVERY ago), as in recover_interrupted: work queued for a host still
-    starting is lost, and this call is what hands back a session whose host went
-    away, so on a cold start it reached every session before its host was polling.
-    The dropped POST was then recorded in `done` and suppressed the hand-back for
-    REWAKE_AFTER -- the window in which it was needed.
-
-    Returns every disconnected session it is responsible for this cycle: True
-    when its hand-back POST succeeded now, False when the POST failed now, its
-    last one failed within REWAKE_AFTER (`failed`, which the caller keeps across
-    cycles beside `done`), or it is parked: held back, so recover_interrupted
-    sends it no POST of its own while the park stands. recover_interrupted sends none of these a second POST
-    (a failed one waits for this function's own retry: REWAKE_AFTER after an HTTP
-    answer, the next check after none) and records only a True one requeued. One
-    held back after a successful hand-back is not returned: recover_interrupted
-    may re-queue it once if a new turn is cut off.
+    RECOVER_EVERY ago): work queued for a host still starting is lost, and this
+    call is what hands back a session whose host went away, so on a cold start it
+    reached every session before its host was polling. The dropped POST was then
+    recorded in `done` and suppressed the hand-back for REWAKE_AFTER -- the
+    window in which it was needed.
     """
-    if failed is None:
-        failed = set()
     if tries is None:
         tries = {}
-    sent: dict[str, bool] = {}
     folders = [f for f in folders if f in up]
     if not folders:                       # nothing hosts these sessions yet
-        return sent
+        return
     token, found = host_sessions(folders, "active")
     now = time.time()
     parked = {} if parked is None else parked
@@ -2456,19 +2446,17 @@ def recover_processless(folders: list[str], done: dict[tuple[str, int], float],
         if s.get("connection_status") == "connected":
             parked.pop(sid, None)                # woken some other way: no longer parked
             tries.pop(key, None)                 # it started: a later death gets its hand-backs
+            done.pop(key, None)                  # running again: a later cut-off wakes at once
             continue
         if sid in parked:
             count, last, epoch = parked[sid]
             if epoch == key[1] and not woke(s, (count, last)):
-                sent[sid] = False                  # held back: recover_interrupted stands down too
                 continue                           # parked and nothing new: stay processless
             parked.pop(sid)
             tries.pop(key, None)                   # new input, or a new unarchive: tries start over
             log(f"{folder}: {sid} {'got input' if epoch == key[1] else 'was unarchived again'}; "
                 f"waking it")
         if now - done.get(key, float("-inf")) < REWAKE_AFTER:
-            if key in failed:
-                sent[sid] = False
             continue
         if tries.get(key, 0) >= REWAKE_TRIES:
             # #974: the server answered every hand-back and the process never came.
@@ -2476,23 +2464,18 @@ def recover_processless(folders: list[str], done: dict[tuple[str, int], float],
             # next input (or its owner opening it) is what tries again, and the one
             # line here is all the log says about it from now on. The park belongs
             # to this unarchive epoch -- a new one is new work, and main hands it
-            # back at once -- and the session is reported held back below, so
-            # recover_interrupted sends it no POST of its own while the park stands.
+            # back at once.
             parked[sid] = (s.get("user_message_count") or 0, stamp(s.get("last_event_at")) or 0,
                            key[1])
             tries.pop(key, None)
-            sent[sid] = False
             log(f"{folder}: {sid} still had no process after {REWAKE_TRIES} hand-backs; "
                 f"parked until it gets input")
             continue
-        sent[sid] = False
         try:
             api("POST", f"/v1/environments/{s['environment_id']}/bridge/reconnect", token,
                 {"session_id": sid})
-            sent[sid] = True
             done[key] = now
             tries[key] = tries.get(key, 0) + 1
-            failed.discard(key)
             log(f"{folder}: {sid} had no process; handed back to its host")
         except urllib.error.HTTPError as e:
             # The server answered: any status waits REWAKE_AFTER, 400/404 for good.
@@ -2501,11 +2484,9 @@ def recover_processless(folders: list[str], done: dict[tuple[str, int], float],
             done[key] = float("inf") if e.code in (400, 404) else now
             if e.code not in (400, 404):
                 tries[key] = tries.get(key, 0) + 1
-            failed.add(key)
             log(f"{folder}: {sid} recovery failed: HTTP {e.code}")
         except TRANSIENT as e:                    # transient: the next check retries
             log(f"{folder}: {sid} recovery failed: {e}")
-    return sent
 
 
 def session_titles() -> dict | None:
@@ -2560,71 +2541,6 @@ def list_sessions(folders: list[str],
                 with suppress(OSError):
                     path.unlink()
     return {"account": account_name(), "sessions": listed}
-
-
-BUSY = STATE_ROOT / "profiles" / ".rc-bridge" / "busy.json"
-
-
-def recover_interrupted(folders: list[str], up: set[str],
-                        handed_back: "dict[str, bool] | None" = None) -> None:
-    """Hand back every session whose turn a host restart cut off.
-
-    A host that exits takes its sessions' processes with it, and the restarted
-    host adopts none of them: each sits disconnected until someone opens it on the
-    phone. So the sessions seen mid-turn are remembered on disk (a supervisor
-    restart is what stops every host at once), and one found disconnected while
-    remembered busy is re-queued once (bridge/reconnect, as for an unarchive),
-    after its host is back (`up`): work queued for a host still starting is lost.
-    It must read disconnected on two checks running: a network drop the host
-    rides out also reads disconnected for a few seconds, with its process alive.
-    It is forgotten when seen idle or gone; a session that crashes again after
-    its re-queue is left to the phone rather than retried in a loop. A session in
-    `handed_back` is recover_processless's this cycle and gets no second POST:
-    one handed back now (True) counts as re-queued, whatever it was remembered
-    as; one whose hand-back failed now, last failed within REWAKE_AFTER, or is
-    parked by recover_processless (False) keeps its state, `busy` becoming `lost`,
-    and waits for recover_processless -- a parked one until its input, its opening
-    or a new unarchive lifts the park.
-    """
-    handed_back = handed_back or {}
-    try:
-        state = json.loads(BUSY.read_text())
-    except (OSError, ValueError):
-        state = {}
-    token, found = host_sessions(folders, "active")
-    if not token:
-        return
-    new = {}
-    for folder, s in found:
-        sid, connected = s.get("id", ""), s.get("connection_status") == "connected"
-        if connected and s.get("worker_status") == "running":
-            new[sid] = "requeued" if state.get(sid) == "requeued" else "busy"
-        elif connected or sid not in state:
-            continue
-        elif handed_back.get(sid):            # whatever it was: it has its one hand-back
-            new[sid] = "requeued"
-        elif (state[sid] == "busy" or state[sid] == "requeued" or folder not in up
-              or sid in handed_back):         # failed or held back: recover_processless retries
-            new[sid] = "lost" if state[sid] == "busy" else state[sid]
-        else:
-            try:
-                api("POST", f"/v1/environments/{s['environment_id']}/bridge/reconnect", token,
-                    {"session_id": sid})
-                new[sid] = "requeued"
-                log(f"{folder}: {sid} was cut off mid-turn; handed back to its host")
-            except urllib.error.HTTPError as e:
-                if e.code not in (400, 404):      # 400/404: not resumable, stop asking
-                    new[sid] = "lost"
-                log(f"{folder}: {sid} recovery failed: HTTP {e.code}")
-            except TRANSIENT as e:                # transient: the next check retries
-                new[sid] = "lost"
-                log(f"{folder}: {sid} recovery failed: {e}")
-    if new != state:
-        try:
-            BUSY.parent.mkdir(parents=True, exist_ok=True)
-            BUSY.write_text(json.dumps(new))
-        except OSError as e:      # the check must never take the supervisor down
-            log(f"busy state not written: {e}")
 
 
 def stamp(iso: object) -> float | None:
@@ -3141,7 +3057,6 @@ class Clock:
         self.last_idle_check = time.time()   # first check after IDLE_CHECK: let bridges settle
         self.last_recover = self.last_idle_check  # ditto: hosts start one per tick, so nothing is up yet
         self.recovered: dict = {}
-        self.hand_back_failed: set = set()   # keys in `recovered` whose last hand-back failed
         self.parked: dict = {}               # session id -> (messages, last event, epoch) when parked
         self.hand_back_tries: dict = {}      # keys whose hand-back found no process again (#974)
         self.refresher: subprocess.Popen | None = None   # the running account login refresh
@@ -3158,9 +3073,7 @@ def cycle(hosts: "dict[str, Host]", repos: list[str], now: float, clock: Clock) 
         keep_login_fresh(clock, now)     # nothing else refreshes the account login (route sessions)
         restart_logged_out(hosts, now)   # a host that cannot log its sessions in: replace it
         up = {h.folder for h in hosts.values() if h.proc and now - h.started >= RECOVER_EVERY}
-        handed_back = recover_processless(repos, clock.recovered, up, clock.hand_back_failed,
-                                          clock.parked, clock.hand_back_tries)
-        recover_interrupted(repos, up, handed_back)
+        recover_processless(repos, clock.recovered, up, clock.parked, clock.hand_back_tries)
     if now - clock.last_idle_check < IDLE_CHECK:
         return False
     for h in hosts.values():
