@@ -1,0 +1,6393 @@
+{
+  "schema_version": 1,
+  "source_issue": 1992,
+  "description": "Frozen baseline parity inventory for the Remote Control Go migration (GH-1992, parent epic GH-1991 Phase A / Wave 1): every test definition in the five dedicated Python RC suites, its parametrized dimensions and fixtures, platform requirement, target Go owner, ancillary RC tests, and open upstream RC PR obligations.",
+  "owners": {
+    "rc": "Go package rc/: launcher, supervisor, host lifecycle, switching, handoff, session/account orchestration migrated from addons/remote-control scripts.",
+    "agentproxy": "Go package agentproxy/: Remote Control edge naming, edge records, edge-proxy behavior and exported rc-* verbs.",
+    "util": "Go package util/: shared config/settings parsing, profile-field reads, process argv/process-table readers and rc-* utility verbs.",
+    "cli": "Kept public CLI contract: cmd/cli and ccmorph run/doctor/install/README/launch behavior that remains user-facing."
+  },
+  "platforms": {
+    "portable": "Runs on Linux and macOS; any conditional platform branch is contained inside the test.",
+    "darwin": "Requires a macOS platform behavior or volume property (for example a case-insensitive volume) to exercise the assertion."
+  },
+  "requirement_vocabulary": {
+    "loopback": "Requires loopback network sockets/listeners.",
+    "non-root": "Requires a non-root effective user for the permission-sensitive assertion.",
+    "zsh": "Requires zsh on PATH.",
+    "bash": "Requires bash on PATH."
+  },
+  "ownership_policy": "rc owns add-on behavior; agentproxy owns edge naming/record/proxy rules and exported rc verbs; util owns shared config/profile/process readers; cli covers kept public CLI, installer, README and nested ccmorph run contracts.",
+  "baseline": {
+    "test_definitions": 322,
+    "by_suite": {
+      "tests/rc_bridge_nested_launch_test.py": 9,
+      "tests/rc_bridge_test.py": 80,
+      "tests/rc_hosts_test.py": 226,
+      "tests/rc_install_test.py": 5,
+      "tests/rc_route_key_repro_test.py": 2
+    },
+    "ancillary_tests": 22
+  },
+  "suite_fixtures": {
+    "tests/rc_hosts_test.py": [
+      {
+        "name": "state_dir",
+        "autouse": true,
+        "params": [
+          "tmp_path",
+          "monkeypatch"
+        ]
+      }
+    ],
+    "tests/rc_bridge_test.py": [
+      {
+        "name": "serving_edge",
+        "autouse": false,
+        "params": []
+      }
+    ],
+    "tests/rc_bridge_nested_launch_test.py": [
+      {
+        "name": "box",
+        "autouse": false,
+        "params": [
+          "tmp_path",
+          "monkeypatch"
+        ]
+      }
+    ],
+    "tests/rc_install_test.py": [],
+    "tests/rc_route_key_repro_test.py": []
+  },
+  "tests": [
+    {
+      "id": "tests/rc_bridge_nested_launch_test.py::test_a_named_profile_is_not_carried_to_the_session_route",
+      "file": "tests/rc_bridge_nested_launch_test.py",
+      "name": "test_a_named_profile_is_not_carried_to_the_session_route",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "box"
+      ],
+      "target_owner": "cli",
+      "platform": "portable",
+      "platform_note": "Runs the real ccmorph CLI with an isolated HOME and stub claude; portable CLI contract.",
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_nested_launch_test.py::test_a_plain_launch_still_clears_an_inherited_flag",
+      "file": "tests/rc_bridge_nested_launch_test.py",
+      "name": "test_a_plain_launch_still_clears_an_inherited_flag",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "box"
+      ],
+      "target_owner": "cli",
+      "platform": "portable",
+      "platform_note": "Runs the real ccmorph CLI with an isolated HOME and stub claude; portable CLI contract.",
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_nested_launch_test.py::test_a_profile_with_its_own_endpoint_is_left_alone",
+      "file": "tests/rc_bridge_nested_launch_test.py",
+      "name": "test_a_profile_with_its_own_endpoint_is_left_alone",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "box",
+        "tmp_path"
+      ],
+      "target_owner": "cli",
+      "platform": "portable",
+      "platform_note": "Runs the real ccmorph CLI with an isolated HOME and stub claude; portable CLI contract.",
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_nested_launch_test.py::test_a_profile_with_the_native_anthropic_url_skips_the_edge",
+      "file": "tests/rc_bridge_nested_launch_test.py",
+      "name": "test_a_profile_with_the_native_anthropic_url_skips_the_edge",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "url"
+          ],
+          "cases": 2,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "box"
+      ],
+      "target_owner": "cli",
+      "platform": "portable",
+      "platform_note": "Runs the real ccmorph CLI with an isolated HOME and stub claude; portable CLI contract.",
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_nested_launch_test.py::test_a_profileless_launch_honours_a_route_that_serves_the_advisor",
+      "file": "tests/rc_bridge_nested_launch_test.py",
+      "name": "test_a_profileless_launch_honours_a_route_that_serves_the_advisor",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "box"
+      ],
+      "target_owner": "cli",
+      "platform": "portable",
+      "platform_note": "Runs the real ccmorph CLI with an isolated HOME and stub claude; portable CLI contract.",
+      "requirements": [
+        "zsh"
+      ],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_nested_launch_test.py::test_a_profileless_nested_launch_keeps_the_route_flags",
+      "file": "tests/rc_bridge_nested_launch_test.py",
+      "name": "test_a_profileless_nested_launch_keeps_the_route_flags",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "box"
+      ],
+      "target_owner": "cli",
+      "platform": "portable",
+      "platform_note": "Runs the real ccmorph CLI with an isolated HOME and stub claude; portable CLI contract.",
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_nested_launch_test.py::test_a_remote_proxy_is_not_a_local_bridge",
+      "file": "tests/rc_bridge_nested_launch_test.py",
+      "name": "test_a_remote_proxy_is_not_a_local_bridge",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "box"
+      ],
+      "target_owner": "cli",
+      "platform": "portable",
+      "platform_note": "Runs the real ccmorph CLI with an isolated HOME and stub claude; portable CLI contract.",
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_nested_launch_test.py::test_a_users_own_loopback_proxy_is_kept",
+      "file": "tests/rc_bridge_nested_launch_test.py",
+      "name": "test_a_users_own_loopback_proxy_is_kept",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "box"
+      ],
+      "target_owner": "cli",
+      "platform": "portable",
+      "platform_note": "Runs the real ccmorph CLI with an isolated HOME and stub claude; portable CLI contract.",
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_nested_launch_test.py::test_the_route_conf_declares_no_flag_itself",
+      "file": "tests/rc_bridge_nested_launch_test.py",
+      "name": "test_the_route_conf_declares_no_flag_itself",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "box"
+      ],
+      "target_owner": "cli",
+      "platform": "portable",
+      "platform_note": "Runs the real ccmorph CLI with an isolated HOME and stub claude; portable CLI contract.",
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_case_twin_never_adopts_a_route_less_record_on_a_case_insensitive_volume",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_case_twin_never_adopts_a_route_less_record_on_a_case_insensitive_volume",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "serving_edge"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "darwin",
+      "platform_note": "Requires a case-insensitive volume (macOS default APFS); skips on case-sensitive filesystems.",
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_failed_start_stops_the_proxy_it_spawned",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_failed_start_stops_the_proxy_it_spawned",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "shape",
+            "message"
+          ],
+          "cases": 4,
+          "ids": [
+            "proxy-never-listens",
+            "ca-never-generated",
+            "proxy-never-reads-the-key",
+            "healthy-start-keeps-its-proxy"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_folder_is_trusted_before_the_host_starts",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_folder_is_trusted_before_the_host_starts",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_folder_keeps_one_host_across_restarts",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_folder_keeps_one_host_across_restarts",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_handoff_no_proxy_takes_is_removed_and_nothing_changes",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_handoff_no_proxy_takes_is_removed_and_nothing_changes",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_held_record_goes_with_the_edge_it_describes",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_held_record_goes_with_the_edge_it_describes",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_network_outage_does_not_take_the_shared_edge_down",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_network_outage_does_not_take_the_shared_edge_down",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_profile_already_up_is_shared_not_brought_up_again",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_profile_already_up_is_shared_not_brought_up_again",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_provider_edge_pins_route_tiers_not_inherited_shell_env",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_provider_edge_pins_route_tiers_not_inherited_shell_env",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_provider_route_is_dialed_at_its_own_bridge",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_provider_route_is_dialed_at_its_own_bridge",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_provider_route_launches_with_the_route_model_map",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_provider_route_launches_with_the_route_model_map",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "kind"
+          ],
+          "cases": 2,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_provider_route_with_no_endpoint_is_refused",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_provider_route_with_no_endpoint_is_refused",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_published_edge_record_sits_under_its_edge_name_and_names_its_route",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_published_edge_record_sits_under_its_edge_name_and_names_its_route",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "serving_edge"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_rehand_holds_a_profile_without_a_word",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_rehand_holds_a_profile_without_a_word",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_rehand_of_a_profile_another_edge_serves_exits_nonzero",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_rehand_of_a_profile_another_edge_serves_exits_nonzero",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_rehand_writes_no_word_and_never_overtakes_a_switch_in_flight",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_rehand_writes_no_word_and_never_overtakes_a_switch_in_flight",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_restarted_proxy_holds_nothing_so_a_repeat_switch_hands_it_over_again",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_restarted_proxy_holds_nothing_so_a_repeat_switch_hands_it_over_again",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_route_declared_model_mask_reaches_the_session",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_route_declared_model_mask_reaches_the_session",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_route_less_edge_record_is_read_only_under_its_own_spelling",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_route_less_edge_record_is_read_only_under_its_own_spelling",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "serving_edge"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_session_switch_moves_that_session_only",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_session_switch_moves_that_session_only",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_session_switch_refuses_an_id_that_is_a_path",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_session_switch_refuses_an_id_that_is_a_path",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "sid"
+          ],
+          "cases": 4,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_shared_edge_whose_adapter_died_reports_itself_down",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_shared_edge_whose_adapter_died_reports_itself_down",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_sidecar_is_ours_only_by_its_own_operands",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_sidecar_is_ours_only_by_its_own_operands",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "argv",
+            "ours"
+          ],
+          "cases": 6,
+          "ids": [
+            "the-sidecar-start_adapter-launched",
+            "another-edges-adapter-issue-595",
+            "profile-only-as-a-flag-value-issue-595",
+            "not-ccmorph-core",
+            "no-parent-value",
+            "gone"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_sidecar_is_reused_only_beside_the_edge_process_it_was_made_for",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_sidecar_is_reused_only_beside_the_edge_process_it_was_made_for",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "recorded",
+            "now"
+          ],
+          "cases": 2,
+          "ids": [
+            "recycled-edge-pid-retires-the-old-sidecar-issue-595",
+            "ledger-without-an-edge-start-is-not-reused-issue-595"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_sidecar_that_refuses_to_die_aborts_the_switch_instead_of_doubling",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_sidecar_that_refuses_to_die_aborts_the_switch_instead_of_doubling",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_sidecar_whose_record_cannot_be_written_is_stopped",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_sidecar_whose_record_cannot_be_written_is_stopped",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_signal_as_the_route_key_file_is_created_leaves_no_file",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_signal_as_the_route_key_file_is_created_leaves_no_file",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "sig",
+            "expected"
+          ],
+          "cases": 2,
+          "ids": [
+            "sigterm",
+            "sigint"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_stale_ledger_never_signals_another_edges_adapter",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_stale_ledger_never_signals_another_edges_adapter",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_stalled_switch_never_overwrites_the_handoff_of_the_edge_that_replaced_its_own",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_stalled_switch_never_overwrites_the_handoff_of_the_edge_that_replaced_its_own",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "kind"
+          ],
+          "cases": 2,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_stalled_switch_never_retires_the_sidecar_of_the_edge_that_replaced_its_own",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_stalled_switch_never_retires_the_sidecar_of_the_edge_that_replaced_its_own",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_start_counts_only_its_own_proxy_as_ready",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_start_counts_only_its_own_proxy_as_ready",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "shape",
+            "message"
+          ],
+          "cases": 3,
+          "ids": [
+            "an-old-proxy-holds-the-fixed-port",
+            "ready-names-another-process",
+            "ready-on-its-own-port"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_start_removes_what_a_killed_launcher_left_and_keeps_live_ones",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_start_removes_what_a_killed_launcher_left_and_keeps_live_ones",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_switch_handoff_pins_its_tiers_through_pinned_tiers",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_switch_handoff_pins_its_tiers_through_pinned_tiers",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_switch_lands_only_once_the_edges_proxy_says_it_holds_the_handoff",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_switch_lands_only_once_the_edges_proxy_says_it_holds_the_handoff",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_switch_that_cannot_read_its_edges_start_changes_nothing",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_switch_that_cannot_read_its_edges_start_changes_nothing",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_switch_that_started_earlier_never_overwrites_a_later_one_that_landed",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_switch_that_started_earlier_never_overwrites_a_later_one_that_landed",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_switch_whose_edge_is_replaced_while_it_waits_for_the_word_lock_hands_nothing_over",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_switch_whose_edge_is_replaced_while_it_waits_for_the_word_lock_hands_nothing_over",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "kind"
+          ],
+          "cases": 2,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_switch_whose_handoff_rename_fails_leaves_no_temp_holding_the_key",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_switch_whose_handoff_rename_fails_leaves_no_temp_holding_the_key",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_switch_whose_word_never_lands_leaves_no_handoff_holding_the_key",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_switch_whose_word_never_lands_leaves_no_handoff_holding_the_key",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_taken_file_whose_takers_start_is_unknown_is_judged_by_its_pid",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_taken_file_whose_takers_start_is_unknown_is_judged_by_its_pid",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_a_tier_pinned_by_the_caller_survives_into_the_session",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_a_tier_pinned_by_the_caller_survives_into_the_session",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_adapter_is_told_the_route_model",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_adapter_is_told_the_route_model",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_adapter_keeps_the_ambient_proxy_but_no_inherited_credential",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_adapter_keeps_the_ambient_proxy_but_no_inherited_credential",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_an_account_switch_records_the_accounts_own_tiers",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_an_account_switch_records_the_accounts_own_tiers",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_an_edge_is_identified_by_its_start_not_just_its_pid",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_an_edge_is_identified_by_its_start_not_just_its_pid",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_an_edge_record_naming_another_route_is_not_adopted",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_an_edge_record_naming_another_route_is_not_adopted",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "serving_edge"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_an_edge_record_written_under_the_raw_route_is_still_found",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_an_edge_record_written_under_the_raw_route_is_still_found",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "serving_edge"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_an_edge_state_name_keeps_a_profile_name_and_cleans_every_other_route",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_an_edge_state_name_keeps_a_profile_name_and_cleans_every_other_route",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "serving_edge"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_an_ignored_hangup_stays_ignored_during_startup",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_an_ignored_hangup_stays_ignored_during_startup",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_an_older_switch_overtaken_by_the_same_profile_keeps_the_later_handoff",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_an_older_switch_overtaken_by_the_same_profile_keeps_the_later_handoff",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_an_overtaken_switch_never_touches_a_handoff_it_did_not_write",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_an_overtaken_switch_never_touches_a_handoff_it_did_not_write",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_an_rc_session_loads_the_router_plugin_while_the_router_is_on",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_an_rc_session_loads_the_router_plugin_while_the_router_is_on",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_bring_up_reuse_is_proved_against_the_records_own_host",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_bring_up_reuse_is_proved_against_the_records_own_host",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "upstream",
+            "alive"
+          ],
+          "cases": 3,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_concurrent_seed_trust_uses_unique_temps_without_tearing",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_concurrent_seed_trust_uses_unique_temps_without_tearing",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_default_account_names_claude_account_profiles",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_default_account_names_claude_account_profiles",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_edge_proxy_reads_proxy_from_local_sh",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_edge_proxy_reads_proxy_from_local_sh",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_edge_record_and_brought_up_track_model_map",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_edge_record_and_brought_up_track_model_map",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_inference_word_resolves_multi_fallback_chains",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_inference_word_resolves_multi_fallback_chains",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_inherited_credentials_never_reach_the_session",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_inherited_credentials_never_reach_the_session",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_no_failed_start_ever_leaves_the_route_key_behind",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_no_failed_start_ever_leaves_the_route_key_behind",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "shape",
+            "message"
+          ],
+          "cases": 4,
+          "ids": [
+            "edge-proxy-binary-missing",
+            "stub-proxy-dies-at-once",
+            "ca-never-generated",
+            "proxy-never-reads-the-key"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_one_sidecar_adapter_per_edge_and_profile",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_one_sidecar_adapter_per_edge_and_profile",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "alive",
+            "serving",
+            "starts",
+            "sigs"
+          ],
+          "cases": 4,
+          "ids": [
+            "first-switch-starts-one",
+            "repeat-switch-reuses-the-serving-adapter-issue-595",
+            "dead-sidecar-retired-then-replaced-issue-595",
+            "foreign-pid-in-the-record-gets-no-signal-issue-595"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_overlapping_switches_start_one_sidecar",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_overlapping_switches_start_one_sidecar",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_own_edge_hands_ambient_proxy_to_edge_proxy",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_own_edge_hands_ambient_proxy_to_edge_proxy",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_profiles_whose_names_clean_alike_keep_their_own_sidecar",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_profiles_whose_names_clean_alike_keep_their_own_sidecar",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_remote_control_does_not_inject_saved_effort",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_remote_control_does_not_inject_saved_effort",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "tail"
+          ],
+          "cases": 2,
+          "ids": [
+            "no-tail",
+            "native-args-after-dash-dash"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_route_behaviour_flags_reach_the_session_either_way",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_route_behaviour_flags_reach_the_session_either_way",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_route_profile_is_resolved_through_route_env",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_route_profile_is_resolved_through_route_env",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_session_keeps_claude_prompt_prefix_stable_behind_the_adapter",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_session_keeps_claude_prompt_prefix_stable_behind_the_adapter",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_session_models_are_real_claude_one_to_one",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_session_models_are_real_claude_one_to_one",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_sessions_send_the_whole_conversation_never_a_server_thread",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_sessions_send_the_whole_conversation_never_a_server_thread",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_shared_edge_carries_route_flags_for_later_hosts",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_shared_edge_carries_route_flags_for_later_hosts",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_switch_multi_fallback_hands_off_all_profiles_and_lands_chain",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_switch_multi_fallback_hands_off_all_profiles_and_lands_chain",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_switch_multi_fallback_rejects_account_and_empty_segments",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_switch_multi_fallback_rejects_account_and_empty_segments",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_switch_reads_profile_json_once_per_target_and_stays_fresh",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_switch_reads_profile_json_once_per_target_and_stays_fresh",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_switches_hand_over_one_at_a_time",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_switches_hand_over_one_at_a_time",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_termination_during_a_switch_leaves_no_handoff_holding_the_key",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_termination_during_a_switch_leaves_no_handoff_holding_the_key",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "point",
+            "lands"
+          ],
+          "cases": 3,
+          "ids": [
+            "key-in-temp-word-fails",
+            "key-in-handoff-word-fails",
+            "key-in-handoff-word-lands"
+          ],
+          "source": null
+        },
+        {
+          "names": [
+            "sig"
+          ],
+          "cases": 4,
+          "ids": [
+            "sigterm",
+            "sighup",
+            "sigquit",
+            "sigint"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_termination_during_proxy_startup_removes_the_route_key",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_termination_during_proxy_startup_removes_the_route_key",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "spawn_mode"
+          ],
+          "cases": 2,
+          "ids": [
+            "spawned-child",
+            "handle-with-no-stop-api"
+          ],
+          "source": null
+        },
+        {
+          "names": [
+            "sig",
+            "expected"
+          ],
+          "cases": 4,
+          "ids": [
+            "sigterm",
+            "sighup",
+            "sigquit",
+            "sigint"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_the_account_refusal_names_a_step_that_can_be_taken",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_the_account_refusal_names_a_step_that_can_be_taken",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "confs",
+            "must",
+            "must_not"
+          ],
+          "cases": 2,
+          "ids": [
+            "none-names-add-issue-276",
+            "two-still-ask-for-as"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_the_edge_record_names_the_tiers_its_proxy_pins",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_the_edge_record_names_the_tiers_its_proxy_pins",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_bridge_test.py::test_the_proxy_inherits_a_raised_open_file_limit",
+      "file": "tests/rc_bridge_test.py",
+      "name": "test_the_proxy_inherits_a_raised_open_file_limit",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_bare_session_id_in_an_unrelated_command_does_not_keep_a_dead_record",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_bare_session_id_in_an_unrelated_command_does_not_keep_a_dead_record",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_bridge_that_quits_cleanly_after_an_outage_is_relaunched_at_once",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_bridge_that_quits_cleanly_after_an_outage_is_relaunched_at_once",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_capped_log_regrown_past_its_old_position_is_read_from_its_head_issue_417",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_capped_log_regrown_past_its_old_position_is_read_from_its_head_issue_417",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_clean_stop_takes_the_published_record_with_it_gh_881",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_clean_stop_takes_the_published_record_with_it_gh_881",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_comment_reload_keeps_a_manual_switch_whatever_the_edge_says",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_comment_reload_keeps_a_manual_switch_whatever_the_edge_says",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_config_argument_without_a_path_is_a_usage_error",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_config_argument_without_a_path_is_a_usage_error",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "argv",
+            "says"
+          ],
+          "cases": 4,
+          "ids": [
+            "valueless-issue-417",
+            "flag-valued-issue-417",
+            "empty-attached-issue-417",
+            "flag-valued-attached-issue-417"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_config_flag_without_a_path_is_a_usage_error_not_a_crash",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_config_flag_without_a_path_is_a_usage_error_not_a_crash",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "capsys"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_config_reload_never_dies_on_account_resolution",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_config_reload_never_dies_on_account_resolution",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "mapping",
+            "named",
+            "hosted"
+          ],
+          "cases": 2,
+          "ids": [
+            "ambiguous-account-issue-596",
+            "comment-mentions-inference-issue-596"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_created_edge_leaves_no_git_repo_in_the_state_dir",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_created_edge_leaves_no_git_repo_in_the_state_dir",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_dead_host_is_relaunched_with_growing_backoff_reset_when_healthy",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_dead_host_is_relaunched_with_growing_backoff_reset_when_healthy",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_debug_log_truncated_after_start_is_read_from_its_start",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_debug_log_truncated_after_start_is_read_from_its_start",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_detached_head_commit_or_a_missing_branch_keeps_the_worktree",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_detached_head_commit_or_a_missing_branch_keeps_the_worktree",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_dns_outage_leaves_hosts_running_and_hands_back_once_it_ends",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_dns_outage_leaves_hosts_running_and_hands_back_once_it_ends",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_down_edge_is_probed_once_per_tick_not_once_per_folder",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_down_edge_is_probed_once_per_tick_not_once_per_folder",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_failed_bring_up_retries_until_it_lands",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_failed_bring_up_retries_until_it_lands",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_failed_profile_read_keeps_the_last_map_and_logs_once",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_failed_profile_read_keeps_the_last_map_and_logs_once",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_failed_ps_leaves_the_records_for_the_next_check",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_failed_ps_leaves_the_records_for_the_next_check",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_failed_write_inference_raises_its_own_error_and_leaves_no_temp",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_failed_write_inference_raises_its_own_error_and_leaves_no_temp",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_failing_hand_back_is_retried_at_most_once_per_rewake_after",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_failing_hand_back_is_retried_at_most_once_per_rewake_after",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_failure_line_is_detected_however_much_output_follows_it",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_failure_line_is_detected_however_much_output_follows_it",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "where"
+          ],
+          "cases": 3,
+          "ids": [
+            "host-log",
+            "host-debug",
+            "session-log"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_failure_line_the_writer_had_not_finished_is_still_detected",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_failure_line_the_writer_had_not_finished_is_still_detected",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_file_named_head_does_not_make_the_work_check_ambiguous",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_file_named_head_does_not_make_the_work_check_ambiguous",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_first_config_with_inference_creates_its_switch_log",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_first_config_with_inference_creates_its_switch_log",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_folder_listed_for_hosting_is_made_a_repo_before_worktree_mode",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_folder_listed_for_hosting_is_made_a_repo_before_worktree_mode",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_folder_log_name_keeps_the_cleaning_it_always_had",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_folder_log_name_keeps_the_cleaning_it_always_had",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_folder_with_a_live_host_is_not_duplicated",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_folder_with_a_live_host_is_not_duplicated",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_folder_with_no_host_at_all_is_not_checked_for_its_login",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_folder_with_no_host_at_all_is_not_checked_for_its_login",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_foreign_sleeper_cannot_advance_a_clock_patched_main",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_foreign_sleeper_cannot_advance_a_clock_patched_main",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_fresh_cursor_on_every_page_ends_the_pass_at_the_page_bound",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_fresh_cursor_on_every_page_ends_the_pass_at_the_page_bound",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "prefix"
+          ],
+          "cases": 2,
+          "ids": [
+            "ordinary",
+            "leading-ampersand"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_host_an_earlier_supervisor_left_running_is_restarted_when_it_lost_its_login",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_host_an_earlier_supervisor_left_running_is_restarted_when_it_lost_its_login",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_host_carries_its_tier_into_the_child_environment",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_host_carries_its_tier_into_the_child_environment",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "ambient_opus"
+          ],
+          "cases": 2,
+          "ids": [
+            "absent",
+            "parent-opus-issue-256"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_host_running_as_a_profile_is_found_in_that_profiles_history",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_host_running_as_a_profile_is_found_in_that_profiles_history",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_host_that_loses_its_login_after_a_cap_truncation_is_restarted_issue_417",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_host_that_loses_its_login_after_a_cap_truncation_is_restarted_issue_417",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_host_that_loses_its_login_again_is_restarted_at_most_once_per_window",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_host_that_loses_its_login_again_is_restarted_at_most_once_per_window",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "line_after_the_window"
+          ],
+          "cases": 2,
+          "ids": [
+            "a-new-line-arrives",
+            "only-the-line-inside-the-window"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_host_that_lost_its_login_is_restarted_and_its_sessions_keep_their_ids",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_host_that_lost_its_login_is_restarted_and_its_sessions_keep_their_ids",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_host_that_released_its_environment_is_reported",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_host_that_released_its_environment_is_reported",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_kept_worktree_is_reported_once_per_run",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_kept_worktree_is_reported_once_per_run",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_lagging_host_head_does_not_keep_an_empty_archived_worktree",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_lagging_host_head_does_not_keep_an_empty_archived_worktree",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_line_whose_path_cannot_be_resolved_is_skipped_not_fatal",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_line_whose_path_cannot_be_resolved_is_skipped_not_fatal",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "line"
+          ],
+          "cases": 2,
+          "ids": [
+            "nul-pin-issue-414",
+            "nul-archived-issue-414"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_live_edge_from_a_previous_supervisor_is_reused",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_live_edge_from_a_previous_supervisor_is_reused",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "recorded",
+            "configured",
+            "killed"
+          ],
+          "cases": 3,
+          "ids": [
+            "same-tiers",
+            "changed-tier-issue-356",
+            "record-without-tiers-issue-356"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_live_edge_is_the_record_its_own_file_holds",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_live_edge_is_the_record_its_own_file_holds",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [
+        "loopback"
+      ],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_lost_login_counts_only_when_this_run_of_the_host_wrote_it",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_lost_login_counts_only_when_this_run_of_the_host_wrote_it",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "where",
+            "line",
+            "signal"
+          ],
+          "cases": 3,
+          "ids": [
+            "host-log-no-access-token",
+            "host-debug-resolve-auth",
+            "session-bootstrap"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_lost_login_does_not_restart_a_host_while_the_account_login_is_unreadable",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_lost_login_does_not_restart_a_host_while_the_account_login_is_unreadable",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_malformed_days_setting_falls_back_to_the_documented_default",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_malformed_days_setting_falls_back_to_the_documented_default",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "line",
+            "limit",
+            "purge"
+          ],
+          "cases": 5,
+          "ids": [
+            "idle-dot-issue-341",
+            "idle-dots-issue-341",
+            "purge-dot-issue-341",
+            "purge-dots-issue-341",
+            "valid-passes-through"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_manual_switch_while_the_ask_waits_is_not_overruled",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_manual_switch_while_the_ask_waits_is_not_overruled",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_missing_switch_launcher_at_bring_up_is_logged_and_retried",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_missing_switch_launcher_at_bring_up_is_logged_and_retried",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_missing_switch_launcher_does_not_take_the_supervisor_down",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_missing_switch_launcher_does_not_take_the_supervisor_down",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_new_turn_cut_off_soon_after_a_hand_back_is_requeued_once",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_new_turn_cut_off_soon_after_a_hand_back_is_requeued_once",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_non_string_next_cursor_on_an_empty_page",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_non_string_next_cursor_on_an_empty_page",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_park_does_not_carry_across_a_new_unarchive",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_park_does_not_carry_across_a_new_unarchive",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_permission_value_no_mode_names_is_refused_out_loud",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_permission_value_no_mode_names_is_refused_out_loud",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_pid_reused_after_the_interrupt_is_never_signalled_issue_297",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_pid_reused_after_the_interrupt_is_never_signalled_issue_297",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_pin_without_a_separator_does_not_take_the_supervisor_down",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_pin_without_a_separator_does_not_take_the_supervisor_down",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_profile_is_brought_up_once_its_edge_is_live_and_the_outcome_is_logged",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_profile_is_brought_up_once_its_edge_is_live_and_the_outcome_is_logged",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_profile_tier_reaches_a_host_without_a_tier_line",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_profile_tier_reaches_a_host_without_a_tier_line",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_ps_that_cannot_show_the_live_orphan_does_not_record_a_stop",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_ps_that_cannot_show_the_live_orphan_does_not_record_a_stop",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "returncode"
+          ],
+          "cases": 2,
+          "ids": [
+            "ps-failed-issue-297",
+            "ps-blind-issue-297"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_publish_that_cannot_land_is_logged_once_and_retried_each_tick_gh_881",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_publish_that_cannot_land_is_logged_once_and_retried_each_tick_gh_881",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_read_only_bridge_does_not_end_the_tick_at_host_start",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_read_only_bridge_does_not_end_the_tick_at_host_start",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [
+        "non-root"
+      ],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_record_naming_a_pid_that_is_not_an_edge_is_left_alone",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_record_naming_a_pid_that_is_not_an_edge_is_left_alone",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_record_with_no_usable_timestamp_is_skipped_not_fatal",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_record_with_no_usable_timestamp_is_skipped_not_fatal",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_refresh_turn_that_never_exits_is_killed_and_replaced",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_refresh_turn_that_never_exits_is_killed_and_replaced",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_refused_inference_word_does_not_take_the_supervisor_down",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_refused_inference_word_does_not_take_the_supervisor_down",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [
+        "non-root"
+      ],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_rehand_of_a_word_with_its_own_edge_sets_no_backoff",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_rehand_of_a_word_with_its_own_edge_sets_no_backoff",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_rehand_waits_for_a_change_when_the_word_has_its_own_edge",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_rehand_waits_for_a_change_when_the_word_has_its_own_edge",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "change"
+          ],
+          "cases": 3,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_rejected_route_key_is_not_a_lost_account_login",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_rejected_route_key_is_not_a_lost_account_login",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "line"
+          ],
+          "cases": 2,
+          "ids": [
+            "stop-failure",
+            "route-401"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_reload_during_a_bring_up_waits_for_it_and_then_wins",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_reload_during_a_bring_up_waits_for_it_and_then_wins",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_reload_overrules_a_manual_switch_only_when_its_own_target_moved",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_reload_overrules_a_manual_switch_only_when_its_own_target_moved",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "manual",
+            "change",
+            "writes",
+            "word_after"
+          ],
+          "cases": 4,
+          "ids": [
+            "manual-switch-survives-an-unchanged-reload-issue-595",
+            "unchanged-reload-writes-nothing-issue-595",
+            "manual-switch-yields-to-a-moved-target-issue-595",
+            "moved-target-rewrites-the-word-issue-595"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_repeating_next_cursor_is_malformed_not_a_forever_poll",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_repeating_next_cursor_is_malformed_not_a_forever_poll",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "cursor",
+            "requests_made"
+          ],
+          "cases": 3,
+          "ids": [
+            "ordinary",
+            "leading-ampersand",
+            "lone-surrogate"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_repo_host_restart_keeps_its_session_debug_logs",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_repo_host_restart_keeps_its_session_debug_logs",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_repo_host_rotates_an_oversized_debug_log_at_start",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_repo_host_rotates_an_oversized_debug_log_at_start",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_restart_rehands_a_session_word_too",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_restart_rehands_a_session_word_too",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_restart_rehands_the_live_word_without_manual_repair",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_restart_rehands_the_live_word_without_manual_repair",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "case"
+          ],
+          "cases": 6,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_retired_folder_is_not_hosted",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_retired_folder_is_not_hosted",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_route_spelled_as_another_routes_cleaned_name_gets_its_own_edge_log",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_route_spelled_as_another_routes_cleaned_name_gets_its_own_edge_log",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_running_edge_keeps_its_name_when_a_case_twin_arrives_with_more_folders",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_running_edge_keeps_its_name_when_a_case_twin_arrives_with_more_folders",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_running_repo_host_log_is_truncated_in_place_past_the_cap",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_running_repo_host_log_is_truncated_in_place_past_the_cap",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_running_supervisor_removes_session_records_past_retention",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_running_supervisor_removes_session_records_past_retention",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_script_row_running_a_shell_keeps_no_dead_record",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_script_row_running_a_shell_keeps_no_dead_record",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_second_route_pushed_onto_an_owned_edge_name_is_refused_in_the_log",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_second_route_pushed_onto_an_owned_edge_name_is_refused_in_the_log",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_session_child_is_read_only_from_the_claude_that_runs_it",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_session_child_is_read_only_from_the_claude_that_runs_it",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_session_that_only_ever_gets_500_parks_too",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_session_that_only_ever_gets_500_parks_too",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_session_the_server_never_starts_is_parked_not_rewoken_forever",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_session_the_server_never_starts_is_parked_not_rewoken_forever",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_session_the_server_will_not_resume_is_not_asked_again",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_session_the_server_will_not_resume_is_not_asked_again",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "code"
+          ],
+          "cases": 2,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_signed_out_or_expired_account_login_never_relaunches_a_host",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_signed_out_or_expired_account_login_never_relaunches_a_host",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "bad_login"
+          ],
+          "cases": 2,
+          "ids": [
+            "empty-access-token-and-refresh-token",
+            "expired-expires-at"
+          ],
+          "source": "_BAD_LOGINS"
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_signed_out_or_expired_account_login_never_restarts_a_host",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_signed_out_or_expired_account_login_never_restarts_a_host",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "login"
+          ],
+          "cases": 9,
+          "ids": [
+            "empty-access-token-and-refresh-token",
+            "empty-access-token",
+            "whitespace-access-token",
+            "expired-expires-at",
+            "empty-refresh-token",
+            "missing-expires-at",
+            "non-numeric-expires-at",
+            "bool-expires-at",
+            "inf-expires-at"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_signed_out_or_expired_account_starts_no_host_until_login_is_valid",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_signed_out_or_expired_account_starts_no_host_until_login_is_valid",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "bad_login"
+          ],
+          "cases": 2,
+          "ids": [
+            "empty-access-token-and-refresh-token",
+            "expired-expires-at"
+          ],
+          "source": "_BAD_LOGINS"
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_signed_out_session_report_never_dies_on_account_resolution",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_signed_out_session_report_never_dies_on_account_resolution",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_slashed_route_gets_a_cleaned_edge_log_and_survives_the_tick",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_slashed_route_gets_a_cleaned_edge_log_and_survives_the_tick",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_start_removes_session_records_past_retention",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_start_removes_session_records_past_retention",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_started_host_logs_nowhere_under_the_users_config",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_started_host_logs_nowhere_under_the_users_config",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_switch_log_handed_to_a_child_outlives_the_sweep_and_then_ages_out",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_switch_log_handed_to_a_child_outlives_the_sweep_and_then_ages_out",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "launched"
+          ],
+          "cases": 2,
+          "ids": [
+            "launched",
+            "launch-refused"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_switch_log_stamp_that_fails_never_loses_the_running_child",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_switch_log_stamp_that_fails_never_loses_the_running_child",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_tier_set_on_the_route_profile_restarts_the_hosts_with_no_config_edit",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_tier_set_on_the_route_profile_restarts_the_hosts_with_no_config_edit",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_truncated_api_reply_does_not_stop_the_supervisor",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_truncated_api_reply_does_not_stop_the_supervisor",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [
+        "loopback"
+      ],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_valid_account_login_still_restarts_a_host_that_lost_its_login",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_valid_account_login_still_restarts_a_host_that_lost_its_login",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_valueless_pin_does_not_take_the_supervisor_down",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_valueless_pin_does_not_take_the_supervisor_down",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_word_whose_rehand_fails_and_is_named_no_more_forgets_its_mark",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_word_whose_rehand_fails_and_is_named_no_more_forgets_its_mark",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_word_whose_rehand_fails_never_starves_the_others",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_word_whose_rehand_fails_never_starves_the_others",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "shared",
+            "files",
+            "failing",
+            "expected_first"
+          ],
+          "cases": 3,
+          "ids": [
+            "a-failing-first-session-word",
+            "a-failing-shared-word",
+            "every-word-failing-takes-turns"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_word_whose_rehand_fails_then_succeeds_is_held_and_forgets_its_mark",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_word_whose_rehand_fails_then_succeeds_is_held_and_forgets_its_mark",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_worktree_host_keeps_a_debug_log",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_worktree_host_keeps_a_debug_log",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_a_worktree_session_is_never_pinned",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_a_worktree_session_is_never_pinned",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_account_name_resolves_one_profile_and_degrades_on_zero_or_several",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_account_name_resolves_one_profile_and_degrades_on_zero_or_several",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_an_archived_sessions_worktree_is_removed_after_the_limit_unless_it_holds_work",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_an_archived_sessions_worktree_is_removed_after_the_limit_unless_it_holds_work",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_an_edge_on_a_fresh_state_dir_makes_the_bridge_dir_and_starts",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_an_edge_on_a_fresh_state_dir_makes_the_bridge_dir_and_starts",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_an_idle_session_parks_and_wakes_only_on_input",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_an_idle_session_parks_and_wakes_only_on_input",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_an_inference_line_is_a_setting_not_a_ghost_folder",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_an_inference_line_is_a_setting_not_a_ghost_folder",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_an_npm_claude_under_a_path_with_any_number_of_spaces_is_read",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_an_npm_claude_under_a_path_with_any_number_of_spaces_is_read",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "dirs"
+          ],
+          "cases": 4,
+          "ids": [
+            "one-space",
+            "32-spaces",
+            "33-spaces",
+            "200-spaces"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_an_npm_installed_claude_is_read_through_node",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_an_npm_installed_claude_is_read_through_node",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_an_older_bring_up_never_overwrites_a_manual_switch_that_landed_meanwhile",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_an_older_bring_up_never_overwrites_a_manual_switch_that_landed_meanwhile",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_an_orphan_that_ignores_sigint_is_escalated_and_only_a_confirmed_stop_is_a_restart",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_an_orphan_that_ignores_sigint_is_escalated_and_only_a_confirmed_stop_is_a_restart",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "dies_on",
+            "expected",
+            "restarted"
+          ],
+          "cases": 2,
+          "ids": [
+            "ignores-sigint-issue-297",
+            "outlives-sigkill-issue-297"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_an_unreadable_config_does_not_take_the_supervisor_down",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_an_unreadable_config_does_not_take_the_supervisor_down",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "boom"
+          ],
+          "cases": 2,
+          "ids": [
+            "permissions-pulled",
+            "undecodable-bytes"
+          ],
+          "source": "READ_FAILURES"
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_an_unreadable_profile_conf_does_not_take_the_supervisor_down",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_an_unreadable_profile_conf_does_not_take_the_supervisor_down",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "damage"
+          ],
+          "cases": 2,
+          "ids": [
+            "mode-000-conf",
+            "undecodable-conf"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_an_unresolvable_folder_does_not_take_the_supervisor_down_past_the_idle_check",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_an_unresolvable_folder_does_not_take_the_supervisor_down_past_the_idle_check",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_api_proxy_and_opener_read_local_sh_and_ignore_loopback",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_api_proxy_and_opener_read_local_sh_and_ignore_loopback",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_argv_decides_a_command_whose_path_reads_like_claude",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_argv_decides_a_command_whose_path_reads_like_claude",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_boot_waits_for_exactly_one_live_edge_and_says_so_once",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_boot_waits_for_exactly_one_live_edge_and_says_so_once",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_boot_with_the_ask_already_applied_keeps_a_manual_choice",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_boot_with_the_ask_already_applied_keeps_a_manual_choice",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_bridge_refusal_asks_the_real_core_and_retries_after_login",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_bridge_refusal_asks_the_real_core_and_retries_after_login",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_bridge_refusal_core_unavailable_is_not_a_refusal",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_bridge_refusal_core_unavailable_is_not_a_refusal",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_bridge_refusal_does_not_starve_an_allowed_word",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_bridge_refusal_does_not_starve_an_allowed_word",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_bridge_refusal_failed_query_does_not_clear_a_known_refusal",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_bridge_refusal_failed_query_does_not_clear_a_known_refusal",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_bridge_refusal_parks_a_word_for_an_hour_and_says_it_once",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_bridge_refusal_parks_a_word_for_an_hour_and_says_it_once",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_bridge_refusal_re_evaluates_the_words_when_the_word_set_changes",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_bridge_refusal_re_evaluates_the_words_when_the_word_set_changes",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_bridge_refusal_retries_only_after_the_refusal_clears",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_bridge_refusal_retries_only_after_the_refusal_clears",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_bridge_refusal_unavailable_core_does_not_park_every_word",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_bridge_refusal_unavailable_core_does_not_park_every_word",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_bypass_settings_is_a_file_path_not_a_json_string",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_bypass_settings_is_a_file_path_not_a_json_string",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_claude_named_in_another_node_scripts_arguments_is_not_its_child",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_claude_named_in_another_node_scripts_arguments_is_not_its_child",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "case"
+          ],
+          "cases": 5,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_darwin_procargs_asks_sysctl_for_argmax_then_the_pids_arguments",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_darwin_procargs_asks_sysctl_for_argmax_then_the_pids_arguments",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": "Exercises macOS sysctl procargs behavior with a stubbed libc; runs on Linux and macOS.",
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_days_settings_fall_back_to_the_documented_default_when_absent_or_malformed",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_days_settings_fall_back_to_the_documented_default_when_absent_or_malformed",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "name",
+            "default"
+          ],
+          "cases": 2,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "capsys"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_every_processless_session_is_handed_back_and_retried_slowly",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_every_processless_session_is_handed_back_and_retried_slowly",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_every_settings_prefix_has_a_reader_and_is_skipped",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_every_settings_prefix_has_a_reader_and_is_skipped",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "commented"
+          ],
+          "cases": 2,
+          "ids": [
+            "plain",
+            "space-and-comment"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_every_settings_reader_applies_parse_s_line_rule",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_every_settings_reader_applies_parse_s_line_rule",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_every_shipped_python_helper_uses_nothing_newer_than_the_python_38_floor",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_every_shipped_python_helper_uses_nothing_newer_than_the_python_38_floor",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_gh_1202_a_failed_registry_page_lists_nothing_and_removes_no_pick",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_gh_1202_a_failed_registry_page_lists_nothing_and_removes_no_pick",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_gh_1202_a_listing_whose_account_scope_cannot_be_read_fails_cleanly",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_gh_1202_a_listing_whose_account_scope_cannot_be_read_fails_cleanly",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "failure"
+          ],
+          "cases": 2,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_gh_1202_a_live_scope_keeps_picks_only_the_saved_scope_would_abandon",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_gh_1202_a_live_scope_keeps_picks_only_the_saved_scope_would_abandon",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_gh_1202_a_new_registry_session_is_listed_on_the_next_refresh",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_gh_1202_a_new_registry_session_is_listed_on_the_next_refresh",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "saved"
+          ],
+          "cases": 2,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_gh_1202_an_unhashable_saved_id_is_no_scope_not_a_crash",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_gh_1202_an_unhashable_saved_id_is_no_scope_not_a_crash",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "bad_id"
+          ],
+          "cases": 2,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_gh_1202_listing_never_touches_the_bypass_launch",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_gh_1202_listing_never_touches_the_bypass_launch",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_gh_1202_only_a_live_pointer_id_overrides_the_saved_environment",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_gh_1202_only_a_live_pointer_id_overrides_the_saved_environment",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "pointer_state"
+          ],
+          "cases": 7,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_homebrew_opt_symlink_preserved_by_rc_and_supervisor",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_homebrew_opt_symlink_preserved_by_rc_and_supervisor",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "cli",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_host_at_reads_the_exact_native_claude_under_a_folder_named_like_node",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_host_at_reads_the_exact_native_claude_under_a_folder_named_like_node",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "folder"
+          ],
+          "cases": 4,
+          "ids": [
+            "node-33-spaces",
+            "node-space",
+            "nodejs-two-spaces",
+            "claude-space"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_host_stdin_stays_open",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_host_stdin_stays_open",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_hosted_record_is_the_routes_the_tier_overrides_and_its_writer_gh_881_926",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_hosted_record_is_the_routes_the_tier_overrides_and_its_writer_gh_881_926",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_hosts_behind_ready_edge_start_in_parallel_in_one_tick",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_hosts_behind_ready_edge_start_in_parallel_in_one_tick",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_hosts_start_one_at_a_time",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_hosts_start_one_at_a_time",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_inference_and_the_login_resolution_share_one_ambiguity_notice",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_inference_and_the_login_resolution_share_one_ambiguity_notice",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_inference_reads_the_literal_value_and_no_line_is_empty",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_inference_reads_the_literal_value_and_no_line_is_empty",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_kill_stub_guard_requires_the_probe_on_the_module",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_kill_stub_guard_requires_the_probe_on_the_module",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "target",
+            "attribute",
+            "offenders"
+          ],
+          "cases": 4,
+          "ids": [
+            "core-probe",
+            "other-module",
+            "os-module",
+            "dotted-attribute-on-object"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_list_sessions_prints_only_json_and_asks_only_about_repo_hosts",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_list_sessions_prints_only_json_and_asks_only_about_repo_hosts",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_live_sessions_reads_session_children_and_pins",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_live_sessions_reads_session_children_and_pins",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_login_refresh_picks_up_local_sh_proxy_when_env_has_none",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_login_refresh_picks_up_local_sh_proxy_when_env_has_none",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_main_loop_cycle_caps_an_oversized_running_log",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_main_loop_cycle_caps_an_oversized_running_log",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_main_loop_cycle_hands_back_once_per_rewake_after_on_a_503",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_main_loop_cycle_hands_back_once_per_rewake_after_on_a_503",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_main_publishes_the_routes_it_hosts_at_every_config_load_gh_881",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_main_publishes_the_routes_it_hosts_at_every_config_load_gh_881",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_main_stamps_the_switch_log_it_hands_a_bring_up",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_main_stamps_the_switch_log_it_hands_a_bring_up",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_malformed_later_session_page_is_not_actionable",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_malformed_later_session_page_is_not_actionable",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_malformed_session_list_diagnostic",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_malformed_session_list_diagnostic",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "status",
+            "body",
+            "content_type",
+            "via_error",
+            "token",
+            "cursor"
+          ],
+          "cases": 19,
+          "ids": [
+            "200-html",
+            "urllib-http-error-503-html",
+            "missing-content-type",
+            "blank-body",
+            "long-control-non-utf8",
+            "escaped-media-type",
+            "reflected-bearer",
+            "reflected-cursor",
+            "bearer-crossing-the-cutoff",
+            "cursor-crossing-the-cutoff",
+            "percent-decoded-cursor",
+            "plus-decoded-cursor",
+            "decoder-nan",
+            "decoder-infinity",
+            "json-null",
+            "json-array",
+            "data-a-string",
+            "data-an-int",
+            "data-rows-not-objects"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_malformed_session_list_diagnostics_share_a_cooldown",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_malformed_session_list_diagnostics_share_a_cooldown",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_malformed_session_list_keeps_state_and_recovers",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_malformed_session_list_keeps_state_and_recovers",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_model_map_is_read_from_ccmorph_get_and_restarts_only_the_edge",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_model_map_is_read_from_ccmorph_get_and_restarts_only_the_edge",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_no_hand_back_before_the_host_that_serves_it_is_up",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_no_hand_back_before_the_host_that_serves_it_is_up",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_no_kill_stub_forgets_the_core_probe",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_no_kill_stub_forgets_the_core_probe",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_no_reader_reads_without_its_registry_entry",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_no_reader_reads_without_its_registry_entry",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "commented"
+          ],
+          "cases": 2,
+          "ids": [
+            "plain",
+            "space-and-comment"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_no_shipped_python_helper_loads_a_module_with_load_module",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_no_shipped_python_helper_loads_a_module_with_load_module",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_no_unique_account_profile_is_a_readable_cause_at_every_keychain_reader",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_no_unique_account_profile_is_a_readable_cause_at_every_keychain_reader",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_on_a_running_host_the_periodic_sweep_removes_only_dead_sessions_records",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_on_a_running_host_the_periodic_sweep_removes_only_dead_sessions_records",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_one_route_line_serves_every_folder_and_a_folder_may_override",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_one_route_line_serves_every_folder_and_a_folder_may_override",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_one_rule_decides_the_route_word_at_both_entry_points",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_one_rule_decides_the_route_word_at_both_entry_points",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "edge_live",
+            "word"
+          ],
+          "cases": 2,
+          "ids": [
+            "a-profile-with-its-own-live-edge-spells-route-issue-595",
+            "a-profile-without-one-stays-a-profile-issue-595"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_only_this_routes_own_edge_process_is_signalled",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_only_this_routes_own_edge_process_is_signalled",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "command",
+            "ours"
+          ],
+          "cases": 4,
+          "ids": [
+            "this-routes-edge",
+            "another-routes-edge",
+            "a-bridge-of-the-same-route",
+            "something-that-merely-mentions-it"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_park_hours_zero_keeps_every_process",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_park_hours_zero_keeps_every_process",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_permission_and_tier_changes_restart_the_hosts_that_carry_them",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_permission_and_tier_changes_restart_the_hosts_that_carry_them",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "before",
+            "after",
+            "edge",
+            "folders"
+          ],
+          "cases": 9,
+          "ids": [
+            "permission-changed-issue-339",
+            "permission-removed-issue-339",
+            "permission-added-issue-339",
+            "permission-kept-issue-339",
+            "tier-changed-issue-339",
+            "tier-removed-issue-339",
+            "tier-added-issue-339",
+            "tier-kept-issue-339",
+            "alias-no-launch-reads-issue-339"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_permission_mode_reaches_spawned_sessions",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_permission_mode_reaches_spawned_sessions",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_proc_argv_reads_each_argument_whole_from_the_kernel",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_proc_argv_reads_each_argument_whole_from_the_kernel",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_procargs2_argv_reads_a_macos_kern_procargs2_buffer",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_procargs2_argv_reads_a_macos_kern_procargs2_buffer",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": "Exercises macOS KERN_PROCARGS2 buffer parsing with a stubbed platform; runs on Linux and macOS.",
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_process_table_keeps_rows_whole_and_refuses_a_failed_ps",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_process_table_keeps_rows_whole_and_refuses_a_failed_ps",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_profile_fields_reads_an_unreadable_conf_as_no_field",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_profile_fields_reads_an_unreadable_conf_as_no_field",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "capsys"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_provider_route_keeps_same_family_tiers_and_adopts_edge_under_ambient_env",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_provider_route_keeps_same_family_tiers_and_adopts_edge_under_ambient_env",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_provider_route_uses_tiers_route_and_honors_explicit_tier_overrides",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_provider_route_uses_tiers_route_and_honors_explicit_tier_overrides",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_purge_days_is_a_setting_not_a_folder",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_purge_days_is_a_setting_not_a_folder",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_purging_a_session_removes_its_bridge_transcript",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_purging_a_session_removes_its_bridge_transcript",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_purging_a_session_removes_its_debug_log",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_purging_a_session_removes_its_debug_log",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_purging_a_session_removes_its_rotated_debug_log",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_purging_a_session_removes_its_rotated_debug_log",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_record_session_names_the_session_a_log_file_records",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_record_session_names_the_session_a_log_file_records",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_rehand_orders_the_words_and_writes_none_of_them",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_rehand_orders_the_words_and_writes_none_of_them",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "shared",
+            "files",
+            "expected"
+          ],
+          "cases": 4,
+          "ids": [
+            "words-that-need-no-endpoint-ask-for-nothing",
+            "the-shared-word-goes-first-and-the-session-follows",
+            "a-session-on-the-live-word-asks-for-one-child-not-two",
+            "a-word-file-that-is-not-text-is-skipped-like-an-unreadable-one"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_removing_an_applied_inference_line_restores_the_route",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_removing_an_applied_inference_line_restores_the_route",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "removed"
+          ],
+          "cases": 2,
+          "ids": [
+            "line-removed-restores-the-route",
+            "line-commented-out-restores-the-route"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_resolve_answers_none_for_what_path_resolve_raises",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_resolve_answers_none_for_what_path_resolve_raises",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "boom"
+          ],
+          "cases": 2,
+          "ids": [
+            "symlink-loop-issue-414",
+            "oserror-issue-414"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_routes_that_differ_only_by_letter_case_run_one_edge",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_routes_that_differ_only_by_letter_case_run_one_edge",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_session_args_reach_ccmorph_rc_after_a_separator",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_session_args_reach_ccmorph_rc_after_a_separator",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_session_list_keeps_http_error_and_empty_mutation_semantics",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_session_list_keeps_http_error_and_empty_mutation_semantics",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_session_titles_degrades_when_the_login_or_reply_dies",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_session_titles_degrades_when_the_login_or_reply_dies",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "dies"
+          ],
+          "cases": 2,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_session_titles_name_every_session_active_and_archived",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_session_titles_name_every_session_active_and_archived",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_sessions_formats_only_a_string_next_cursor",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_sessions_formats_only_a_string_next_cursor",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "cursor",
+            "stops"
+          ],
+          "cases": 6,
+          "ids": [
+            "an-int",
+            "a-boolean",
+            "an-object",
+            "an-array",
+            "an-empty-string",
+            "null-stops-the-pass"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_settings_lines_are_not_read_as_folders",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_settings_lines_are_not_read_as_folders",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_signed_out_login_does_not_refresh_and_reports_once_per_episode",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_signed_out_login_does_not_refresh_and_reports_once_per_episode",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_stop_hosts_signals_all_hosts_in_parallel",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_stop_hosts_signals_all_hosts_in_parallel",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_stop_hosts_stops_folders_before_edges",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_stop_hosts_stops_folders_before_edges",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_switcher_multi_fallback_applies_and_rehands_each_profile",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_switcher_multi_fallback_applies_and_rehands_each_profile",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_switching_away_and_back_brings_the_profile_up_again",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_switching_away_and_back_brings_the_profile_up_again",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_tend_on_a_running_host_returns_false_not_none",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_tend_on_a_running_host_returns_false_not_none",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_account_login_is_refreshed_before_it_expires",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_account_login_is_refreshed_before_it_expires",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_attached_config_spelling_names_the_file_watched",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_attached_config_spelling_names_the_file_watched",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_idle_purge_does_not_run_under_a_config_it_never_loaded",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_idle_purge_does_not_run_under_a_config_it_never_loaded",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_issue_974_loop_ends_through_cycle_at_the_real_cadence",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_issue_974_loop_ends_through_cycle_at_the_real_cadence",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_last_word_going_away_forgets_its_failure_mark",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_last_word_going_away_forgets_its_failure_mark",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_periodic_sweep_drops_a_retired_folders_logs",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_periodic_sweep_drops_a_retired_folders_logs",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_periodic_sweep_keeps_no_record_for_session_flags_in_another_command",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_periodic_sweep_keeps_no_record_for_session_flags_in_another_command",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "install"
+          ],
+          "cases": 3,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_periodic_sweep_leaves_a_log_while_its_writer_names_it",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_periodic_sweep_leaves_a_log_while_its_writer_names_it",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_periodic_sweep_reads_a_live_pin_and_adapter_under_a_path_with_spaces",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_periodic_sweep_reads_a_live_pin_and_adapter_under_a_path_with_spaces",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "managed"
+          ],
+          "cases": 2,
+          "ids": [
+            "beside-a-managed-host",
+            "alone"
+          ],
+          "source": null
+        },
+        {
+          "names": [
+            "row"
+          ],
+          "cases": 2,
+          "ids": null,
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_periodic_sweep_reads_no_switch_writer_from_ps",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_periodic_sweep_reads_no_switch_writer_from_ps",
+      "class": null,
+      "parametrize": [
+        {
+          "names": [
+            "row"
+          ],
+          "cases": 8,
+          "ids": [
+            "env-python",
+            "abs-python",
+            "direct",
+            "apple-python",
+            "spaced-apple-python",
+            "shell-carrying-python",
+            "echo-row",
+            "no-child"
+          ],
+          "source": null
+        }
+      ],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_periodic_sweep_waits_when_the_process_table_is_unread",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_periodic_sweep_waits_when_the_process_table_is_unread",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_permission_flag_goes_after_the_separator",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_permission_flag_goes_after_the_separator",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_profile_tiers_are_read_from_ccmorph_get",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_profile_tiers_are_read_from_ccmorph_get",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_session_list_names_each_sessions_own_word_and_drops_stale_ones",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_session_list_names_each_sessions_own_word_and_drops_stale_ones",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_shared_edge_starts_first_and_bridges_wait_for_it",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_shared_edge_starts_first_and_bridges_wait_for_it",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_supervisor_never_calls_the_one_shot_account_helper",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_supervisor_never_calls_the_one_shot_account_helper",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_the_usage_line_survives_an_interpreter_without_docstrings",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_the_usage_line_survives_an_interpreter_without_docstrings",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_tier_alias_points_one_alias_at_the_route_model",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_tier_alias_points_one_alias_at_the_route_model",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_tiers_come_from_the_route_profile_and_lines_override",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_tiers_come_from_the_route_profile_and_lines_override",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_two_account_profiles_still_report_a_signed_out_login",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_two_account_profiles_still_report_a_signed_out_login",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_two_account_profiles_still_retry_the_login_refresh",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_two_account_profiles_still_retry_the_login_refresh",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch",
+        "capsys"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_two_concurrent_write_inference_callers_each_land_a_whole_word",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_two_concurrent_write_inference_callers_each_land_a_whole_word",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_two_real_processes_with_one_ps_row_are_told_apart_by_their_argv",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_two_real_processes_with_one_ps_row_are_told_apart_by_their_argv",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "util",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_two_routes_that_clean_alike_open_their_own_edge_logs",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_two_routes_that_clean_alike_open_their_own_edge_logs",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_waiting_for_edge_fast_poll_reverts_to_tick_after_boot_window",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_waiting_for_edge_fast_poll_reverts_to_tick_after_boot_window",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_hosts_test.py::test_work_a_worktree_holds_but_head_does_not_survives_clean_and_purge",
+      "file": "tests/rc_hosts_test.py",
+      "name": "test_work_a_worktree_holds_but_head_does_not_survives_clean_and_purge",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path",
+        "monkeypatch"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": null,
+      "requirements": [],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_install_test.py::test_every_example_writes_the_profile_where_a_profile_goes",
+      "file": "tests/rc_install_test.py",
+      "name": "test_every_example_writes_the_profile_where_a_profile_goes",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "cli",
+      "platform": "portable",
+      "platform_note": "Validates the macOS LaunchAgent/Homebrew install contract with stubbed launchctl; runs on Linux with zsh.",
+      "requirements": [
+        "zsh"
+      ],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_install_test.py::test_install_preserves_homebrew_opt_symlink",
+      "file": "tests/rc_install_test.py",
+      "name": "test_install_preserves_homebrew_opt_symlink",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "cli",
+      "platform": "portable",
+      "platform_note": "Validates the macOS LaunchAgent/Homebrew install contract with stubbed launchctl; runs on Linux with zsh.",
+      "requirements": [
+        "zsh"
+      ],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_install_test.py::test_install_refuses_foreign_symlink_with_uninstall_hint",
+      "file": "tests/rc_install_test.py",
+      "name": "test_install_refuses_foreign_symlink_with_uninstall_hint",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "cli",
+      "platform": "portable",
+      "platform_note": "Validates the macOS LaunchAgent/Homebrew install contract with stubbed launchctl; runs on Linux with zsh.",
+      "requirements": [
+        "zsh"
+      ],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_install_test.py::test_supervisor_plist_is_interactive_and_kept_alive",
+      "file": "tests/rc_install_test.py",
+      "name": "test_supervisor_plist_is_interactive_and_kept_alive",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "cli",
+      "platform": "portable",
+      "platform_note": "Validates the macOS LaunchAgent/Homebrew install contract with stubbed launchctl; runs on Linux with zsh.",
+      "requirements": [
+        "zsh"
+      ],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_install_test.py::test_the_page_opens_with_requirements_and_reach_before_the_first_command",
+      "file": "tests/rc_install_test.py",
+      "name": "test_the_page_opens_with_requirements_and_reach_before_the_first_command",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [],
+      "target_owner": "cli",
+      "platform": "portable",
+      "platform_note": "Validates the macOS LaunchAgent/Homebrew install contract with stubbed launchctl; runs on Linux with zsh.",
+      "requirements": [
+        "zsh"
+      ],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_route_key_repro_test.py::test_the_refusals_concurrent_switch_repro_keeps_the_other_switchs_handoff",
+      "file": "tests/rc_route_key_repro_test.py",
+      "name": "test_the_refusals_concurrent_switch_repro_keeps_the_other_switchs_handoff",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": "Runs embedded bash repro scripts against the repository launcher.",
+      "requirements": [
+        "bash"
+      ],
+      "disposition": "active"
+    },
+    {
+      "id": "tests/rc_route_key_repro_test.py::test_the_refusals_startup_sigterm_repro_leaves_no_route_key",
+      "file": "tests/rc_route_key_repro_test.py",
+      "name": "test_the_refusals_startup_sigterm_repro_leaves_no_route_key",
+      "class": null,
+      "parametrize": [],
+      "fixtures": [
+        "tmp_path"
+      ],
+      "target_owner": "rc",
+      "platform": "portable",
+      "platform_note": "Runs embedded bash repro scripts against the repository launcher.",
+      "requirements": [
+        "bash"
+      ],
+      "disposition": "active"
+    }
+  ],
+  "ancillary_tests": [
+    {
+      "id": "tests/credential_rc_trust_test.py::RemoteControlTrustSeed::test_remote_control_trust_seed_keeps_claude_json_private",
+      "path": "tests/credential_rc_trust_test.py",
+      "kind": "python",
+      "name": "RemoteControlTrustSeed::test_remote_control_trust_seed_keeps_claude_json_private",
+      "target_owner": "rc",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "cli/doctor_rc_test.go::TestRemoteControlUnitLivesInDoctorRCFile",
+      "path": "cli/doctor_rc_test.go",
+      "kind": "go",
+      "name": "TestRemoteControlUnitLivesInDoctorRCFile",
+      "target_owner": "cli",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "agentproxy/rcverbs_test.go::TestRCNamingVerbsAnswerTheSameNamesTheRuleDoes",
+      "path": "agentproxy/rcverbs_test.go",
+      "kind": "go",
+      "name": "TestRCNamingVerbsAnswerTheSameNamesTheRuleDoes",
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "agentproxy/rcverbs_test.go::TestRCEdgeNameTakesARouteArgvCannotCarry",
+      "path": "agentproxy/rcverbs_test.go",
+      "kind": "go",
+      "name": "TestRCEdgeNameTakesARouteArgvCannotCarry",
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "agentproxy/rcverbs_test.go::TestRCProcStartedSaysWhetherItKnows",
+      "path": "agentproxy/rcverbs_test.go",
+      "kind": "go",
+      "name": "TestRCProcStartedSaysWhetherItKnows",
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "agentproxy/rcverbs_test.go::TestRCStartTagNamesAnUnreadableStartUnknown",
+      "path": "agentproxy/rcverbs_test.go",
+      "kind": "go",
+      "name": "TestRCStartTagNamesAnUnreadableStartUnknown",
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "agentproxy/rcverbs_test.go::TestRCRouteEdgeAnswersOnlyForTheRouteThatWroteIt",
+      "path": "agentproxy/rcverbs_test.go",
+      "kind": "go",
+      "name": "TestRCRouteEdgeAnswersOnlyForTheRouteThatWroteIt",
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "agentproxy/rcverbs_test.go::TestRCSwitchEdgePrintsTheCountEvenWithNoRecord",
+      "path": "agentproxy/rcverbs_test.go",
+      "kind": "go",
+      "name": "TestRCSwitchEdgePrintsTheCountEvenWithNoRecord",
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "agentproxy/rcverbs_test.go::TestRCVerbsRefuseAWrongCallWithoutAnswering",
+      "path": "agentproxy/rcverbs_test.go",
+      "kind": "go",
+      "name": "TestRCVerbsRefuseAWrongCallWithoutAnswering",
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "agentproxy/rcverbs_test.go::TestRCExportedRulesAndVerbsAgree",
+      "path": "agentproxy/rcverbs_test.go",
+      "kind": "go",
+      "name": "TestRCExportedRulesAndVerbsAgree",
+      "target_owner": "agentproxy",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "util/rcrules_test.go::TestRCConfAnswersOnlyTheFieldsItIsAsked",
+      "path": "util/rcrules_test.go",
+      "kind": "go",
+      "name": "TestRCConfAnswersOnlyTheFieldsItIsAsked",
+      "target_owner": "util",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "util/rcrules_test.go::TestRCConfPrintsAFieldTheConfDoesNotCarryAsEmpty",
+      "path": "util/rcrules_test.go",
+      "kind": "go",
+      "name": "TestRCConfPrintsAFieldTheConfDoesNotCarryAsEmpty",
+      "target_owner": "util",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "util/rcrules_test.go::TestRCConfRefusesAConfTheLaunchRefuses",
+      "path": "util/rcrules_test.go",
+      "kind": "go",
+      "name": "TestRCConfRefusesAConfTheLaunchRefuses",
+      "target_owner": "util",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "util/rcrules_test.go::TestRCConfNeverPrintsASecret",
+      "path": "util/rcrules_test.go",
+      "kind": "go",
+      "name": "TestRCConfNeverPrintsASecret",
+      "target_owner": "util",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "util/rcrules_test.go::TestRCConfRefusesAWrongCall",
+      "path": "util/rcrules_test.go",
+      "kind": "go",
+      "name": "TestRCConfRefusesAWrongCall",
+      "target_owner": "util",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "util/rcrules_test.go::TestRCConfLeavesTheConfAsItFoundIt",
+      "path": "util/rcrules_test.go",
+      "kind": "go",
+      "name": "TestRCConfLeavesTheConfAsItFoundIt",
+      "target_owner": "util",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "util/rcrules_test.go::TestRCProbeTellsTheThreeAnswersApart",
+      "path": "util/rcrules_test.go",
+      "kind": "go",
+      "name": "TestRCProbeTellsTheThreeAnswersApart",
+      "target_owner": "util",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "util/rcrules_test.go::TestRCProbeAlwaysAnswersANumericPid",
+      "path": "util/rcrules_test.go",
+      "kind": "go",
+      "name": "TestRCProbeAlwaysAnswersANumericPid",
+      "target_owner": "util",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "util/rcrules_test.go::TestRCProbeRefusesAWrongCall",
+      "path": "util/rcrules_test.go",
+      "kind": "go",
+      "name": "TestRCProbeRefusesAWrongCall",
+      "target_owner": "util",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "util/rcrules_test.go::TestRCBridgeRefusalAnswersWhatLaunchWouldRefuse",
+      "path": "util/rcrules_test.go",
+      "kind": "go",
+      "name": "TestRCBridgeRefusalAnswersWhatLaunchWouldRefuse",
+      "target_owner": "util",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "util/rcrules_test.go::TestRCBridgeRefusalNamesTheBridgeWhenItsBinaryIsMissing",
+      "path": "util/rcrules_test.go",
+      "kind": "go",
+      "name": "TestRCBridgeRefusalNamesTheBridgeWhenItsBinaryIsMissing",
+      "target_owner": "util",
+      "platform": "portable",
+      "disposition": "active"
+    },
+    {
+      "id": "util/rcrules_test.go::TestRCBridgeRefusalRefusesAWrongCall",
+      "path": "util/rcrules_test.go",
+      "kind": "go",
+      "name": "TestRCBridgeRefusalRefusesAWrongCall",
+      "target_owner": "util",
+      "platform": "portable",
+      "disposition": "active"
+    }
+  ],
+  "upstream_prs": [
+    {
+      "number": 1833,
+      "title": "fix(rc-hosts): park refused inference bring-up and hold lanes (#1813)",
+      "state": "OPEN",
+      "url": "https://github.com/akleizor/ccmorph/pull/1833",
+      "touched_files": [
+        "addons/remote-control/ccmorph-rc-hosts",
+        "tests/rc_hosts_test.py"
+      ],
+      "behavioral_obligations": [
+        "Park inference-word bring-up when the core's rc-bridge-refusal check refuses the target bridge; log the named refusal once and dispatch no doomed child.",
+        "Park a comma-chain inference ask as a whole when any target in the chain is refused, then retry after login clears the refusal.",
+        "Hold hosted lane starts while the live switch word or a still-pending, non-superseded config ask is refused; lane exit backoff must not delay login recovery.",
+        "Drop a superseded ask's refusal once the ask is applied or a hand switch moves the live word away; do not repeat that refusal or use it to hold lanes.",
+        "Keep a known refusal when the refusal query fails, treat an unavailable core as not a refusal, and never park every word when the core is unavailable.",
+        "Use the built core's rc-bridge-refusal verb for apply and lane gating, and recover lanes and bring-up after login."
+      ],
+      "test_obligations": {
+        "adds": [
+          {
+            "file": "tests/rc_hosts_test.py",
+            "name": "test_bridge_refusal_apply_parks_bring_up_and_recovers_after_login"
+          },
+          {
+            "file": "tests/rc_hosts_test.py",
+            "name": "test_bridge_refusal_apply_parks_a_chain_with_any_refused_target"
+          },
+          {
+            "file": "tests/rc_hosts_test.py",
+            "name": "test_bridge_refusal_holds_lanes_for_a_live_word_and_recovers_after_login"
+          },
+          {
+            "file": "tests/rc_hosts_test.py",
+            "name": "test_bridge_refusal_holds_lanes_for_a_pending_ask_and_applies_after_login"
+          },
+          {
+            "file": "tests/rc_hosts_test.py",
+            "name": "test_bridge_refusal_lane_exit_backoff_does_not_delay_login_recovery"
+          },
+          {
+            "file": "tests/rc_hosts_test.py",
+            "name": "test_bridge_refusal_asks_the_real_core_for_apply_and_lanes_and_recovers_after_login"
+          },
+          {
+            "file": "tests/rc_hosts_test.py",
+            "name": "test_bridge_refusal_lane_gate_drops_superseded_applied_ask"
+          },
+          {
+            "file": "tests/rc_hosts_test.py",
+            "name": "test_bridge_refusal_lane_gate_drops_pending_ask_superseded_by_hand_switch"
+          },
+          {
+            "file": "tests/rc_hosts_test.py",
+            "name": "test_bridge_refusal_superseded_ask_refusal_said_once"
+          },
+          {
+            "file": "tests/rc_hosts_test.py",
+            "name": "test_bridge_refusal_lanes_start_when_only_superseded_ask_refused"
+          }
+        ],
+        "modifies": []
+      },
+      "disposition": "pending-upstream-merge: when #1833 lands, add its ten new tests/rc_hosts_test.py definitions to tests[] and reconcile their rc/ obligations before migration; until then they stay recorded here as unmapped upstream obligations."
+    },
+    {
+      "number": 1302,
+      "title": "fix(rc): require a persistent lock for worktree installs",
+      "state": "OPEN",
+      "url": "https://github.com/akleizor/ccmorph/pull/1302",
+      "touched_files": [
+        "addons/remote-control/README.md",
+        "addons/remote-control/install.sh",
+        "tests/rc_install_test.py"
+      ],
+      "behavioral_obligations": [
+        "install.sh refuses to install from an unlocked linked worktree or one locked only by a session lock, naming git worktree lock --reason 'Remote Control deployment' as the requirement.",
+        "A permanent clone and a linked worktree locked with reason 'Remote Control deployment' remain supported and install the same symlinks and LaunchAgent plist.",
+        "Refusing an unlocked worktree writes no ~/.local/bin symlinks and no LaunchAgent plist.",
+        "README tells the user to run git worktree lock --reason 'Remote Control deployment' from a linked worktree root before installing and to leave it locked until the add-on no longer uses it."
+      ],
+      "test_obligations": {
+        "adds": [],
+        "modifies": [
+          {
+            "file": "tests/rc_install_test.py",
+            "name": "test_supervisor_plist_is_interactive_and_kept_alive",
+            "change": "adds the checkout parameter with unlocked, session-lock, deployment-lock and clone variants"
+          }
+        ]
+      },
+      "disposition": "pending-upstream-merge: when #1302 lands, update tests/rc_install_test.py::test_supervisor_plist_is_interactive_and_kept_alive in tests[] with its checkout parametrize dimension and keep its cli/public-install obligation."
+    },
+    {
+      "number": 1196,
+      "title": "test(rc-hosts): a bypass host passes the settings file that picks bypass",
+      "state": "OPEN",
+      "url": "https://github.com/akleizor/ccmorph/pull/1196",
+      "touched_files": [
+        "tests/rc_hosts_test.py"
+      ],
+      "behavioral_obligations": [
+        "A host started with permission=bypassPermissions passes both --permission-mode=bypassPermissions and --settings=<temp settings file>.",
+        "The settings file JSON is exactly {\"disableAutoMode\": \"disable\", \"permissions\": {\"defaultMode\": \"bypassPermissions\"}} so held project threads enter bypass rather than prompting under auto mode."
+      ],
+      "test_obligations": {
+        "adds": [
+          {
+            "file": "tests/rc_hosts_test.py",
+            "name": "test_a_bypass_host_passes_a_settings_file_that_holds_threads_in_bypass"
+          }
+        ],
+        "modifies": []
+      },
+      "disposition": "pending-upstream-merge: when #1196 lands, add its new tests/rc_hosts_test.py definition to tests[] under rc/ host-start ownership and keep the bypass settings obligation."
+    }
+  ]
+}
