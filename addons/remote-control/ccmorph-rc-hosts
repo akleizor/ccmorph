@@ -8,8 +8,6 @@ Config (default $CCMORPH_STATE_DIR/rc-hosts, i.e. ~/.config/ccmorph/rc-hosts):
     route=profile                    # ccmorph profile serving inference for every folder
     ~/project                     # one folder per line
     ~/code/secondary-project route=ds    # a folder may name its own route
-    ~/x -- --session-id session_01…   # args after -- go to remote-control (one
-                                      # conversation pinned by id)
     retire=~/project                  # stop hosting this folder (its line may stay)
 
 Each folder gets `ccmorph-rc <route>` (under a pty: remote-control is a terminal
@@ -45,16 +43,6 @@ and runs `ccmorph-rc <profile> --switch --rehand` for whatever profile the switc
 file names -- the config's or a manual one -- when that proxy does not hold it. A
 re-hand writes no word and takes no place in line, so it never overtakes a choice
 made meanwhile.
-
-A worktree session (`.claude/worktrees/...`) is never pinned: it shares its repo
-host's environment, and pinning it takes over that host's row in the app.
-
-A pinned conversation archived in the app stops for good: its bridge exits, the
-supervisor finds the archive in the bridge's debug log, adds `archived=<folder>`
-and never restarts it (a restart would un-archive it). After idle_days (default
-1) without transcript activity its line is commented out and its host is deleted
-from the app. Unarchived conversations are never retired: idle only means "not
-used lately".
 
 An active phone session keeps a process until it has had no event for
 park_hours (default 6, 0 = never): then an idle one's process is ended and the
@@ -368,10 +356,6 @@ STOP_POLL = 0.1        # seconds between liveness probes while a stop waits for 
 IDLE_CHECK = 600
 LOG_CAP = 5_000_000   # a log past this is rotated to .log.1 (at start, and while running)
 LOG_KEEP_DAYS = 7     # session records stay a week: enough to debug a turn, and nothing reads an older file
-# Terminal from the app side: archived (409) or the session itself is gone (404).
-# A network outage says "Could not reach the server" and must not match.
-ARCHIVED_SIGNAL = re.compile(
-    r"session_not_active|Session not active|not found\. It may have been archived")
 # A login the host itself cannot perform any more (#239): Claude Code says one
 # of these when it has no usable account credential, and every session that host
 # spawns then answers with a login error. A route's own 401 and
@@ -490,14 +474,8 @@ def settings_key(reader) -> str | None:
 def config_lines(text: str):
     """Every config line under the one line rule: cut at the first `#`, strip.
 
-    parse(), session_entries(), edit_config() and every settings reader below
-    read through this, so a line means the same to all of them. Read separately,
-    the settings readers matched the raw text: `retire=<folder>#done` retired a
-    folder spelled with the note while the one the operator named stayed hosted,
-    `inference=oli#x` named a profile `oli#x`, and a space after `=`, which the
-    folder lines accept, made a setting read as absent (GH-847). Yields
-    (raw, line): the raw text stays available to a writer that keeps what it did
-    not author."""
+    parse() and every settings reader below read through this, so a line means
+    the same to all of them (GH-847)."""
     for raw in text.splitlines():
         yield raw, raw.split("#", 1)[0].strip()
 
@@ -514,13 +492,7 @@ def setting_value(text: str, reader) -> str | None:
 
 def setting_text(line: str, prefix: str) -> str:
     """The value a config line already under the one line rule names for
-    `prefix`: what follows it, stripped, or "" when the line carries none.
-
-    setting_values() reads every reader's value here, and edit_config() reads the
-    archived marker it removes here too, so the writer and the reader agree on a
-    value's whitespace. With `line[9:]` the writer resolved " <folder>" from
-    `archived= <folder> # note`, kept a marker the reader had already consumed,
-    and left the folder and its sibling pins dormant (GH-847 review)."""
+    `prefix`: what follows it, stripped, or "" when the line carries none."""
     return line[len(prefix):].strip() if line.startswith(prefix) else ""
 
 
@@ -689,35 +661,9 @@ def route_tiers(route: str, text: str) -> dict[str, str]:
     return {a: m for a, m in tier_map(text, read).items() if a in ALIAS_ENV}
 
 
-def pin_refusal(folder: str, argv: list[str]) -> str | None:
-    """Why this line's pin cannot be hosted, or None when it can. A worktree
-    session belongs to the multi-session host of the repo above it and shares
-    that host's environment: pinning it re-registers the repo's row in the app
-    as this worktree. And the bridge treats any --session-id as a pinned
-    conversation, so a --session-id naming no id asks for a pin that cannot
-    run unpinned either (launching it would give it worktree mode and git-init
-    the folder; the crash on it is what #342 fixed). The one refusal rule both
-    readers of a pin line apply: parse() skips a line on it and
-    session_entries() skips the same line, so idle cleanup never retires a
-    line no host ran (#416). Only this rule is shared: parse() also skips an
-    archived pin so its bridge is never reattached, and session_entries()
-    still lists that one, as an archived, idle pin is what idle cleanup
-    retires. Written separately, the copies disagreed on the same line three
-    times: #342, #388, #416."""
-    if "--session-id" not in argv:
-        return None
-    if "/.claude/worktrees/" in folder + "/":
-        return "a worktree session cannot be pinned (it would take over its repo's host)"
-    if argv.index("--session-id") + 1 == len(argv):
-        return "--session-id names no conversation to pin"
-    return None
-
-
 def parse(text: str) -> dict[str, tuple[str, tuple[str, ...]]]:
-    """{absolute folder: (route, remote-control args)}, excluding archived and
-    retired bridges."""
+    """{absolute folder: (route, remote-control args)}, excluding retired hosts."""
     route, folders = None, {}
-    archived = archived_set(text)
     retired = retire_set(text)
     for _, line in config_lines(text):
         if not line:
@@ -732,12 +678,11 @@ def parse(text: str) -> dict[str, tuple[str, tuple[str, ...]]]:
         folder = resolve(path)
         if folder is None:
             continue                     # unresolvable: resolve() logged the refusal
-        if folder in archived or folder in retired:
-            continue         # archived in the app, or retired in the config: never reattach it
+        if folder in retired:
+            continue                     # retired in the config: never reattach it
         argv = args.split()
-        refused = pin_refusal(folder, argv)
-        if refused:
-            log(f"{folder}: refused, {refused}")
+        if "--session-id" in argv:
+            log(f"{folder}: refused, pinned --session-id hosts are not supported in rc-hosts (use ccmorph-rc directly)")
             continue
         own = re.search(r"route=(\S+)", rest)
         folders[folder] = (own.group(1) if own else None, tuple(argv))
@@ -809,8 +754,6 @@ class Host:
         self.permission = permission
         self.proc: subprocess.Popen | None = None
         self.started = 0.0
-        self.exited: int | None = None      # rc of the last exit, consumed by main()
-        self.session_id = args[args.index("--session-id") + 1] if "--session-id" in args else None
         self.edge = False                   # the route's shared adapter+proxy
         self.backoff = BACKOFF_MIN
         self.next_try = 0.0
@@ -826,15 +769,6 @@ class Host:
     def debug_logs(self) -> list[Path]:
         """The bridge's debug log and its session child's (<name>.debug-<id>.log)."""
         return [self.debugfile, *LOGS.glob(f"{self.debugfile.stem}-*.log")]
-
-    def archived(self) -> bool:
-        """Whether this conversation is gone from the app side: archived (409) or
-        deleted/expired (404). Both end the bridge like any other failure; only the
-        logs name the cause, and retrying is pointless or actively wrong -- a
-        restart of an archived session un-archives it.
-        """
-        logs = [self.logfile, *self.debug_logs()]   # the verdict may land in either
-        return any(ARCHIVED_SIGNAL.search(tail(f)) for f in logs)
 
     def mark_logs(self) -> None:
         """Remember where each of this host's logs ended, so lost_login() reads
@@ -992,7 +926,7 @@ class Host:
             self.next_try = time.time() + BACKOFF_MIN
             return
         LOGS.mkdir(parents=True, exist_ok=True)
-        for f in (self.logfile, *(() if self.session_id else (self.debugfile,))):  # --debug-file appends; a pinned host unlinks its own below
+        for f in (self.logfile, self.debugfile):  # --debug-file appends
             if f.exists() and f.stat().st_size > LOG_CAP:
                 f.replace(f.with_suffix(".log.1"))
         env = self.child_env()
@@ -1011,18 +945,12 @@ class Host:
         # at startup with rc=1 while the string form was passed.
         if self.permission == "bypassPermissions":
             extra += (f"--settings={bypass_settings_file()}",)
-        if self.session_id:              # a pinned host: one conversation's log, no stale
-            for old in (*self.debug_logs(), LOGS / f"bridge-transcript-{self.session_id}.jsonl"):
-                old.unlink(missing_ok=True)  # siblings. A repo host keeps its sessions' logs.
-        # Every host keeps one, the worktree host too. A turn that goes wrong can
-        # leave no trace anywhere else -- the only record was the log of a
-        # conversation host that happened to exist, which is nothing to debug a
-        # fresh phone session with.
+        # Every host keeps a debug log so a failed turn leaves a trace.
         extra += (f"--debug-file={self.debugfile}",)
         # The edge is no session host: `extra` is dropped whole for it below, no
         # worktree is ever spawned, and its folder is the shared bridge state dir --
         # a repo there would serve nothing (#418).
-        if not self.session_id and not self.edge:   # worktree spawn mode is the only mode: a
+        if not self.edge:   # worktree spawn mode is the only mode: a
             self.ensure_repo()                     # capacity-1 session host reads as dead
             extra += ("--spawn=worktree",)
         tier_flags = (
@@ -1117,7 +1045,6 @@ class Host:
         self.backoff = BACKOFF_MIN if ran >= HEALTHY_AFTER else min(self.backoff * 2, BACKOFF_MAX)
         self.next_try = now + self.backoff
         self.proc = None
-        self.exited = rc
         log(f"{self.folder}: exited rc={rc} after {int(ran)}s; retry in {self.backoff}s (log: {self.logfile})")
         return False
 
@@ -1245,12 +1172,6 @@ def park_hours(text: str) -> float:
     return days_setting(text, park_hours, 6.0)   # 0 keeps every idle session's process
 
 
-def archived_set(text: str) -> set[str]:
-    """Folders archived in the app, kept until idle cleanup comments their line
-    out. An unresolvable marker is dropped: it can match no folder."""
-    return {f for f in map(resolve, setting_values(text, archived_set)) if f}
-
-
 def retire_set(text: str) -> set[str]:
     """Folders the config retires from hosting: the line may stay (so nothing is
     commented out by hand), but no host starts for the folder and its bridge is
@@ -1273,45 +1194,10 @@ SETTINGS_READERS = {
     "park_hours=": park_hours,
     "permission=": permission_mode,
     "inference=": inference_name,
-    "archived=": archived_set,
     "retire=": retire_set,
     TIER_PREFIX: tier_map,
 }
 SETTINGS_PREFIXES = tuple(SETTINGS_READERS)
-
-
-def session_entries(text: str):
-    """(folder, session id) of every line that pins a conversation and is not
-    refused by the pin rule parse() hosts on (a worktree session, a
-    `--session-id` naming no conversation): a refused pin is never hosted, so
-    idle cleanup may not retire it either (#416: an archived, idle worktree
-    pin had a host row deleted and its line retired, though no host ran it).
-    An archived pin is still listed, unlike in parse(): skipping it there
-    keeps its bridge from being reattached, while this list is what retires
-    it once idle."""
-    for _, line in config_lines(text):
-        head, _, args = line.partition(" -- ")
-        argv = args.split()
-        if "--session-id" not in argv:        # no separator, or no pin asked for
-            continue
-        folder = resolve(head.split(" ", 1)[0])
-        if folder is None:
-            continue                 # unresolvable: skip the line, not the supervisor
-        if pin_refusal(folder, argv):         # parse() would refuse to host it
-            continue
-        yield folder, argv[argv.index("--session-id") + 1]
-
-
-def last_activity(folder: str, since: float = 0.0) -> float | None:
-    """Newest transcript write for the conversation pinned to this folder (its
-    project dir holds only that conversation), else `since`. None when a
-    transcript cannot be read (Claude Code rotates and deletes them while this
-    runs): its activity is unknown, so retiring it waits for the next check."""
-    try:
-        return max((f.stat().st_mtime for d in project_dirs(folder) for f in d.glob("*.jsonl")), default=since)
-    except OSError as e:
-        log(f"{folder}: transcript activity unreadable, not retiring this check: {e}")
-        return None
 
 
 API = "https://api.anthropic.com"
@@ -2769,8 +2655,7 @@ def kept_once(line: str) -> None:
         log(line)
 
 
-def clean_archived(folders: list[str], now: float, limit: float, purge: float,
-                   pinned: tuple[str, ...] = ()) -> None:
+def clean_archived(folders: list[str], now: float, limit: float, purge: float) -> None:
     """Retire each archived session in two steps, by the time since it was archived.
 
     After `limit` s its kept worktree (and branch) is removed: unarchiving still
@@ -2827,20 +2712,16 @@ def clean_archived(folders: list[str], now: float, limit: float, purge: float,
                                 capture_output=True, text=True)
             log(f"{folder}: {sid} archived > {limit / 86400:g} days; worktree removed"
                 + ("" if br.returncode == 0 else f", branch kept: {br.stderr.strip()[:200]}"))
-    purge_archived(folders, now, purge, pinned)
+    purge_archived(folders, now, purge)
 
 
-def purge_archived(folders: list[str], now: float, purge: float,
-                   pinned: tuple[str, ...] = ()) -> None:
+def purge_archived(folders: list[str], now: float, purge: float) -> None:
     """Delete every Remote Control session archived longer than `purge` s.
 
     Every bridge session of the account counts, not only the current hosts': a
     host that re-registered leaves its old sessions on an environment nothing
     lists any more, and those must age out too. A session whose worktree is still
-    kept here (it holds work) stays, so it can be resumed -- and so does one
-    whose conversation is still pinned: its retirement reads that record to
-    find the host row to delete (#450), so it waits for the pin line to go and
-    then ages out like any other.
+    kept here (it holds work) stays, so it can be resumed.
     """
     envs = host_envs(folders)
     try:
@@ -2854,8 +2735,6 @@ def purge_archived(folders: list[str], now: float, purge: float,
         sid = s.get("id", "")
         if s.get("environment_kind") != "bridge":
             continue
-        if any(same_session(sid, p) for p in pinned):
-            continue      # a pinned conversation's retirement reads this record
         when = stamp(s.get("updated_at"))
         if when is None:      # never delete a session that cannot be shown to be old
             log(f"{sid} archived with no usable timestamp; not deleted")
@@ -2876,55 +2755,10 @@ def purge_archived(folders: list[str], now: float, purge: float,
             log(f"{sid} delete failed: {e}")
 
 
-def delete_host(h: "Host") -> bool:
-    """Remove a retired conversation's host from the app.
-
-    A pinned bridge preserves its environment on exit (that is what lets it
-    resume), so archiving the conversation leaves its row behind for good. Only
-    the account can delete it: the call is made with the account's own login,
-    read from where Claude Code keeps it, and never leaves this machine.
-
-    The id is the server's own record of the pinned conversation, not the
-    folder's logs: those collect every pin's ids (each pinned start clears the
-    folder's debug log, and the session children hold none), so the last id on
-    disk can be a sibling's, whose row must stay while its pin does (#450).
-    The record is looked up among the account's archived sessions, matched by
-    id body (the app and the API render one session id as session_… and
-    cse_…), and only its own environment is deleted. A pin not listed as
-    archived -- it never ran, its conversation is still active, or its row is
-    already gone -- has no row to delete.
-
-    Returns whether the pin is settled: its row deleted, or the server's own
-    list holding none for it. A transient failure -- of this lookup or of the
-    delete itself -- returns False, so the caller keeps the pin for its next
-    check: retiring it anyway would leave a row behind that no pin will ever
-    name again.
-    """
-    try:
-        token = account_token()
-        found = sessions(token, "archived")
-    except LOGIN_ERRORS as e:
-        if not isinstance(e, MalformedSessionList):
-            log(f"{h.folder}: host not deleted: {e}")
-        return False
-    env_id = next((s.get("environment_id") for s in found
-                   if same_session(s.get("id"), h.session_id)), None)
-    if not env_id:
-        return True
-    try:
-        api("DELETE", f"/v1/environments/bridge/{env_id}", token)
-        log(f"{h.folder}: host {env_id} deleted")
-    except LOGIN_ERRORS as e:
-        log(f"{h.folder}: host {env_id} not deleted: {e}")
-        return False
-    return True
-
-
 def mtime_of(path: Path) -> float | None:
     """The path's mtime, or None when it cannot be stat'd (gone, or mid-replace),
     so no stat inside main()'s loop crashes it (#340). The reload reads None as
-    the empty config (a gone config stops hosting, as it always has); the retire
-    sites read it as nothing to commit, retry next tick."""
+    the empty config (a gone config stops hosting, as it always has)."""
     try:
         return path.stat().st_mtime
     except OSError:
@@ -2948,97 +2782,6 @@ def read_config(config: Path) -> str | None:
     except (OSError, ValueError) as e:
         log(f"config not read, keeping the loaded folders: {e}")
         return None
-
-
-def edit_config(config: Path, folder: str, sid: str | None = None, *,
-                loaded: str) -> "tuple[str, float | None] | None":
-    """Without `sid`: record `folder` as archived. With it: comment that pinned
-    line out, dated so it can be re-enabled, and drop its archived marker.
-
-    Returns (text, mtime): the text as the file now holds it, and the mtime to
-    commit for it, for the caller to commit so its own edit is never read as an
-    operator's change -- the acknowledgement comes from the write itself, not
-    from reading the file back, so a config that turns unreadable right after
-    our write cannot make recovery reload it (review round on the merge-gate
-    head). But it is an acknowledgement of `loaded` -- the configuration the
-    hosts are running -- so the mtime is returned only when what was read
-    matches it: a file that changed underneath (an operator edit that landed
-    during an unreadable window, with its reload still pending) is edited
-    anyway -- the retire stands -- yet returns a None stamp, leaving the
-    observed mtime uncommitted for the next tick to reload and reconcile the
-    operator's change too (review round 3). A None stamp, not a None return, is
-    also what an already-recorded marker gives (nothing was written; the marker
-    asked for is in the file) and what a write that cannot be stat'd afterwards
-    gives (written, but nothing to commit).
-
-    The caller may carry that text on -- as the config its next edit reads, and
-    as `seen` -- only when an mtime came with it. Carrying an unacknowledged
-    edit anyway makes the next edit of the same tick read the file the first one
-    wrote, find it equal to what the caller carries, and acknowledge it: `seen`
-    then advances over content the hosts never loaded, swallowing the operator's
-    pending reload, and the folder they added never starts (the #355 landing
-    review). A None stamp means the caller keeps the config it loaded; the text
-    beside it is what the file now holds, not what a caller may adopt.
-
-    None -- rather than the text -- means the edit did not land: a config that
-    cannot be read or rewritten (unreadable, undecodable, or unwritable) is
-    logged, the retire stands, and the line keeps its place in the file (#340).
-    The archived retire's caller reads that as "the marker is not in the file
-    yet", which is what stops a later reload from restarting -- un-archiving --
-    the conversation it retired (#355)."""
-    try:
-        text = config.read_text()
-        ack = text == loaded                     # a delta on what the hosts run?
-        if sid is None:
-            if folder in archived_set(text):
-                return text, None              # already recorded: nothing to write
-            text = text.rstrip() + f"\narchived={folder}\n"
-        else:
-            out = []
-            for raw, line in config_lines(text):
-                marker = setting_text(line, "archived=")
-                if marker and resolve(marker) == folder:
-                    continue
-                # The line to retire is the one whose pin names this sid, read from the
-                # args after ` -- `: one folder's pin ids share prefixes, and a substring
-                # over the raw line retired a sibling pin too (#415).
-                head, _, args = line.partition(" -- ")
-                argv = args.split()
-                if "--session-id" in argv[:-1] and argv[argv.index("--session-id") + 1] == sid \
-                        and resolve(head.split(" ", 1)[0]) == folder:
-                    raw = f"# idle-retired {time.strftime('%F')}: {raw}"
-                out.append(raw)
-            text = "\n".join(out) + "\n"
-        # The rewrite lands in one replace (#412): write_text truncates the file
-        # on open, and a write that failed after the truncate -- disk full, an
-        # I/O error -- left the config empty or cut short, for the next reload
-        # to stop every host on. The temp is written beside the *resolved*
-        # config, so a symlinked config keeps its link and the replace stays
-        # within one filesystem, and it takes the config's mode before it
-        # steps in; a failure anywhere in between leaves the config as it was
-        # and takes the temp with it.
-        target = config.resolve()
-        fd, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
-        tmp = Path(name)
-        try:
-            os.close(fd)
-            tmp.write_text(text)
-            shutil.copymode(target, tmp)
-            os.replace(tmp, target)
-        except BaseException:
-            with suppress(OSError):
-                tmp.unlink()
-            raise
-        stamp = mtime_of(config)
-        if stamp is None:                      # written but not observable: no ack to commit
-            log("config edited but not stat'd afterwards: a later tick may reload it")
-            return text, None
-        if not ack:                            # edited, but on content never loaded
-            log("config edited but changed since the loaded one: a later tick reloads it")
-            return text, None
-        return text, stamp
-    except (OSError, ValueError) as e:
-        log(f"config not edited: {e}")
 
 
 def held_logs(hosts: "dict[str, Host]") -> "set[Path] | None":
@@ -3071,7 +2814,6 @@ def held_logs(hosts: "dict[str, Host]") -> "set[Path] | None":
     if table is None:
         return None
     live = live_sessions(table)
-    live |= {h.session_id.split("_", 1)[-1] for h in hosts.values() if h.session_id}
     held: set = set()
     routes = {h.route for h in hosts.values()}
     for h in hosts.values():
@@ -3474,8 +3216,8 @@ def main(argv: list[str]) -> int:
         except OSError as e:
             print(f"ccmorph-rc-hosts: {config}: {e}", file=sys.stderr)
             return 1
-        repos = [f for f, (_, a) in parse(text).items() if "--session-id" not in a]
         with redirect_stdout(sys.stderr):      # log() writes stdout; the JSON alone goes there
+            repos = list(parse(text))
             envs = list_envs(repos)
             record = None if envs is None else list_sessions(repos, envs=envs)
         if record is None:
@@ -3486,7 +3228,6 @@ def main(argv: list[str]) -> int:
     os.environ["PATH"] = os.pathsep.join([str(Path.home() / ".local/bin"), "/opt/homebrew/bin",
                                           "/usr/local/bin", os.environ.get("PATH", "/usr/bin:/bin")])
     hosts: dict[str, Host] = {}
-    unrecorded: set[str] = set()   # retired here, marker not in the file yet (#355)
     seen = None
     profiles_seen = None   # the loaded routes' profile mtimes: a tier set there reloads too
     text = ""
@@ -3508,11 +3249,7 @@ def main(argv: list[str]) -> int:
             if fresh is not None:      # unreadable: keep the loaded folders, retry next tick
                 seen = stamp           # only a load that succeeded commits the mtime
                 text = fresh
-                # A folder retired here whose marker never reached the file is
-                # not yet archived as far as the file is concerned: hosting it
-                # again would restart -- un-archive -- the conversation it was
-                # retired for, so it stays out until the marker lands (#355).
-                want = {f: v for f, v in parse(text).items() if f not in unrecorded}
+                want = parse(text)
                 routes = {r for r, _ in want.values()}
                 profiles_seen = profile_stamps(routes)   # stat'd before the read: an edit after it reloads again
                 # Each route pins its profile's tiers, overlaid by `tier.` lines (route_tiers).
@@ -3581,21 +3318,8 @@ def main(argv: list[str]) -> int:
                     hosts.setdefault(folder, Host(folder, route, args, tiers[route], perm))
                 log(f"config: {len(want)} folder(s): " + ", ".join(
                     f"{f} via {r}{' ' + ' '.join(a) if a else ''}" for f, (r, a) in want.items()))
-        # A retire whose edit did not land left the pinned line active-looking:
-        # write its marker now, on every tick, until one lands -- an unreadable
-        # or read-only config is retried rather than abandoned (the state is
-        # in-memory: a supervisor restarted before it lands starts that one
-        # conversation again, #355).
         if pending is not None and publish_hosted(pending):
             pending = None
-        for folder in sorted(unrecorded):
-            after = edit_config(config, folder, loaded=text)
-            if after is None:                  # unreadable or read-only still: retry next tick
-                continue
-            unrecorded.discard(folder)         # the marker is in the file now
-            if after[1] is not None:           # acknowledged: our own edit, no reload churn
-                text, seen = after             # (unacknowledged: `text` stays the loaded config)
-            log(f"{folder}: archived marker recorded")
         # Stagger edge boots across distinct routes (at most one edge launch per
         # tick so gateway probes never stampede), while launching every folder
         # host behind an already-ready shared edge in parallel in the same tick.
@@ -3609,47 +3333,20 @@ def main(argv: list[str]) -> int:
                 if h.route not in ready:
                     ready[h.route] = edge_ready(h.route)   # once per route per tick (#381)
                 h.tend(now, ready[h.route])
-            if h.exited is not None and h.session_id and h.archived():
-                hosts.pop(folder)
-                after = edit_config(config, folder, loaded=text)
-                if after is None:                  # the marker is not in the file yet
-                    unrecorded.add(folder)         # hold it out of reloads; retry above
-                elif after[1] is not None:         # acknowledged: our own edit, no reload churn
-                    text, seen = after             # (unacknowledged: `text` stays the loaded config)
-                log(f"{folder}: {h.session_id} archived or expired; bridge retired")
-            h.exited = None
         sw.tend(now)   # after the host loop: an edge started this tick is not live yet
-        repos = [h.folder for h in hosts.values() if not h.edge and not h.session_id]
+        repos = [h.folder for h in hosts.values() if not h.edge]
         idle_due = cycle(hosts, repos, now, clock)
         # The destructive pass must not run under a config the file no longer
-        # holds: a reload that failed, or a retire edit that landed on changed
-        # content, leaves `seen` behind the file, and purging then deletes under
-        # retention settings the operator has already replaced -- a delete
-        # cannot be undone. The pass waits for a reload to commit the file's
-        # mtime (indefinitely, while the file stays unreadable: fail closed)
+        # holds: a reload that failed leaves `seen` behind the file, and purging
+        # then deletes under retention settings the operator has already replaced
+        # -- a delete cannot be undone. The pass waits for a reload to commit the
+        # file's mtime (indefinitely, while the file stays unreadable: fail closed)
         # and retries on its next interval once one does.
         if idle_due:
             park_idle(repos, now, clock.parked, park_hours(text) * 3600)
         if idle_due and mtime_of(config) == seen:
             limit = idle_days(text) * 86400
-            clean_archived(repos, now, limit, purge_days(text) * 86400,
-                           tuple(sid for _, sid in session_entries(text)))
-            for folder, sid in list(session_entries(text)):
-                # The archived gate reads the text the last retire left, not a set
-                # taken before the loop: a retire drops the folder's archived marker,
-                # and judging the folder's next pin by the old set retired it under
-                # a marker the file no longer held (#449).
-                if folder not in archived_set(text):
-                    continue
-                active = last_activity(folder)   # None: a transcript went unread, so wait a check
-                if active is None or now - active < limit:
-                    continue
-                if not delete_host(Host(folder, "", ("--session-id", sid))):
-                    continue     # the row is not settled: this pin waits for its next check
-                after = edit_config(config, folder, sid, loaded=text)
-                if after is not None and after[1] is not None:  # acknowledged: our own edit
-                    text, seen = after             # (unacknowledged: `text` stays the loaded config)
-                log(f"{folder}: {sid} archived and idle > {limit / 86400:g} days; line retired")
+            clean_archived(repos, now, limit, purge_days(text) * 86400)
         waiting_for_edge = any(
             not h.edge and h.proc is None and not ready.get(h.route, True)
             for h in hosts.values()

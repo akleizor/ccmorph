@@ -72,8 +72,7 @@ ccmorph-rc <route-profile> -- --continue   # reattach the session last served he
 
 Pass-through: anything after `--` goes to `claude remote-control` unchanged.
 `ccmorph-rc-hosts` (LaunchAgent `com.ccmorph.rc-hosts`, installed by install.sh) keeps every folder listed in
-`rc-hosts` served and relaunches a dead host within seconds; an archived pinned
-conversation's host is deleted after `idle_days` (default 1). A host that is alive but can no longer log its
+`rc-hosts` served and relaunches a dead host within seconds. A host that is alive but can no longer log its
 sessions in -- Claude Code read the account token when it started and the keychain
 rotated it away, so every session answers with a login error while the account
 profile is logged in -- is restarted at the next recovery check (inside a few
@@ -200,8 +199,7 @@ unreadable or malformed. A session created from the phone is therefore in the po
 list on the **first refresh after the registry publishes its active row**, with no
 host restart and no saved-row rewrite. Every refresh starts a new pass at the first
 page, so a row added since the previous call is never missed. Rows on any other
-environment, another account's pointer for the same folder, and a pinned
-conversation's line create no entry. A pick is removed only when the live scope
+environment or another account's pointer for the same folder create no entry. A pick is removed only when the live scope
 equals the saved scope: an id absent from a differently scoped refresh is not proof
 its pick is abandoned. Listing only reads: the permission mode a host starts with
 comes from `permission=` in `rc-hosts` and, when the host opts in, [#1200]'s bypass
