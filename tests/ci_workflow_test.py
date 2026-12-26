@@ -100,10 +100,12 @@ SYNTAX_FIRST = [
     "syntax tests/install_test.zsh",
 ]
 
-# stand-in for zsh: records every call, makes the launch group and install rendezvous
-# through start markers (waited to the shared hang bound, so a serial step fails the
-# success scenario with a named cause instead of a hang), and fails the suites the
-# scenario names.
+# stand-in for zsh: records every call in one ordered log, and when the scenario
+# sets FAKE_ZSH_REQUIRE_SERIAL (the all-green run) fails install with a named cause
+# if it starts before the launch group finished — overlapping the two groups puts
+# 16 sharded workers on the 3-vCPU macOS VM, where the PTY/terminal timing suites
+# lose their bounds; failure scenarios leave install free to run so a masked
+# earlier failure stays visible. Fails the suites the scenario names.
 FAKE_ZSH = r"""#!/usr/bin/env bash
 set -eu
 log="$FAKE_ZSH_LOG"
@@ -115,19 +117,9 @@ if [ "$1" = "-n" ]; then
   fi
   exit 0
 fi
-printf 'run %s jobs=%s install_jobs=%s\n' "$1" "${CCMORPH_TEST_JOBS-}" "${CCMORPH_INSTALL_JOBS-}" >> "$log"
-wait_for_marker() {
-  local end=$(( $(date +%s) + FAKE_ZSH_BOUND ))
-  while [ ! -e "$1" ]; do
-    [ "$(date +%s)" -ge "$end" ] && break
-    sleep 0.1
-  done
-  [ -e "$1" ]
-}
+printf 'start %s jobs=%s install_jobs=%s\n' "$1" "${CCMORPH_TEST_JOBS-}" "${CCMORPH_INSTALL_JOBS-}" >> "$log"
 case "$1" in
   *ccmorph_test.zsh)
-    touch "$FAKE_ZSH_DIR/started-launch"
-    wait_for_marker "$FAKE_ZSH_DIR/started-install" || { echo 'serial: the launch group waited its whole bound without install starting' >&2; exit 8; }
     echo 'launch-suite: ran'
     case ",${FAKE_ZSH_FAIL-}," in *,launch,*) echo 'launch-suite: boom' >&2; exit 9;; esac
     ;;
@@ -136,13 +128,18 @@ case "$1" in
     case ",${FAKE_ZSH_FAIL-}," in *,configure,*) echo 'configure-suite: boom' >&2; exit 9;; esac
     ;;
   *install_test.zsh)
-    touch "$FAKE_ZSH_DIR/started-install"
-    wait_for_marker "$FAKE_ZSH_DIR/started-launch" || { echo 'serial: install waited its whole bound without the launch group starting' >&2; exit 8; }
+    if [ -n "${FAKE_ZSH_REQUIRE_SERIAL:-}" ]; then
+      grep -qx 'end tests/cli_configure_test.zsh' "$log" 2>/dev/null || {
+        echo 'concurrent: install started before the launch group finished' >&2
+        exit 8
+      }
+    fi
     echo 'install-suite: ran'
     case ",${FAKE_ZSH_FAIL-}," in *,install,*) echo 'install-suite: boom' >&2; exit 9;; esac
     ;;
   *) echo "fake zsh: unexpected invocation: $*" >&2; exit 64;;
 esac
+printf 'end %s\n' "$1" >> "$log"
 """
 
 
@@ -169,7 +166,7 @@ def zsh_suites_step_body():
     return "\n".join(body) + "\n"
 
 
-def run_zsh_suites_step(tmp_path, *, fail="", syntax_fail=False):
+def run_zsh_suites_step(tmp_path, *, fail="", syntax_fail=False, require_serial=False):
     """Run the extracted step under GitHub's `bash -e` default shell with a fake zsh."""
     root = Path(tmp_path)
     (root / "bin").mkdir()
@@ -181,8 +178,9 @@ def run_zsh_suites_step(tmp_path, *, fail="", syntax_fail=False):
         suite = root / rel
         suite.parent.mkdir(parents=True, exist_ok=True)
         suite.write_text("#!/bin/zsh\n")
-    runner_temp, scratch = root / "runner-temp", root / "scratch"
+    runner_temp = root / "runner-temp"
     runner_temp.mkdir()
+    scratch = root / "scratch"
     scratch.mkdir()
     script = root / "step.sh"
     script.write_text(zsh_suites_step_body())
@@ -191,12 +189,12 @@ def run_zsh_suites_step(tmp_path, *, fail="", syntax_fail=False):
         PATH=f"{root / 'bin'}{os.pathsep}{env['PATH']}",
         RUNNER_TEMP=str(runner_temp),
         FAKE_ZSH_LOG=str(scratch / "calls.log"),
-        FAKE_ZSH_DIR=str(scratch),
         FAKE_ZSH_FAIL=fail,
-        FAKE_ZSH_BOUND=str(int(HANG_TIMEOUT) + 1),
     )
     if syntax_fail:
         env["FAKE_ZSH_SYNTAX_FAIL"] = "1"
+    if require_serial:
+        env["FAKE_ZSH_REQUIRE_SERIAL"] = "1"
     try:
         proc = subprocess.run(["bash", "-e", str(script)], cwd=root, env=env,
                               capture_output=True, text=True, timeout=HANG_TIMEOUT)
@@ -210,45 +208,51 @@ def run_zsh_suites_step(tmp_path, *, fail="", syntax_fail=False):
     return proc, calls
 
 
-def test_zsh_suites_step_runs_both_groups_concurrently_and_prints_both_logs(tmp_path):
-    proc, calls = run_zsh_suites_step(tmp_path)
+def test_zsh_suites_step_runs_the_suites_sequentially(tmp_path):
+    code = "\n".join(l.split("#", 1)[0] for l in zsh_suites_step_body().splitlines())
+    assert "&&" not in code, \
+        "every suite must be its own bash -e command: on the runner's bash -e a failing " \
+        f"left side of `&&` does not exit, so a later command decides the step's status:\n{code}"
+    for line in code.splitlines():
+        assert not line.rstrip().endswith("&"), \
+            f"step backgrounds a job, running the two groups concurrently again:\n{line}"
+        assert "$!" not in line and not re.search(r"\bwait\b", line), \
+            f"step tracks a background pid, so the groups overlap:\n{line}"
+    proc, calls = run_zsh_suites_step(tmp_path, require_serial=True)
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, f"step failed: rc={proc.returncode}\n{out}\ncalls:\n{calls}"
-    lines = calls.splitlines()
-    assert lines[:4] == SYNTAX_FIRST, f"syntax checks must run first, unchanged:\n{calls}"
-    assert "run tests/ccmorph_test.zsh jobs=8 install_jobs=" in lines
-    assert "run tests/cli_configure_test.zsh jobs= install_jobs=" in lines
-    assert "run tests/install_test.zsh jobs= install_jobs=8" in lines
-    order = [l.split()[1] for l in lines if l.startswith("run ")]
-    assert order.index("tests/ccmorph_test.zsh") < order.index("tests/cli_configure_test.zsh"), \
-        "cli_configure must stay in the launch group, after ccmorph_test succeeds"
-    assert (tmp_path / "scratch" / "started-launch").exists() and (tmp_path / "scratch" / "started-install").exists()
+    assert calls.splitlines() == [
+        *SYNTAX_FIRST,
+        "start tests/ccmorph_test.zsh jobs=8 install_jobs=",
+        "end tests/ccmorph_test.zsh",
+        "start tests/cli_configure_test.zsh jobs= install_jobs=",
+        "end tests/cli_configure_test.zsh",
+        "start tests/install_test.zsh jobs= install_jobs=8",
+        "end tests/install_test.zsh",
+    ], f"the step must run syntax checks, then the launch group, then install — one at a time:\n{calls}"
     for line in ("launch-suite: ran", "configure-suite: ran", "install-suite: ran"):
-        assert line in out, f"{line!r} missing from step output — a suite's log is hidden:\n{out}"
+        assert line in out, f"{line!r} missing from step output — a suite never ran:\n{out}"
 
 
-@pytest.mark.parametrize(("fail", "boom", "completed_elsewhere", "must_not_run"), [
-    ("launch", "launch-suite: boom", ["install-suite: ran"], "configure-suite: ran"),
-    ("install", "install-suite: boom", ["launch-suite: ran", "configure-suite: ran"], None),
-    ("configure", "configure-suite: boom", ["launch-suite: ran", "install-suite: ran"], None),
+@pytest.mark.parametrize(("fail", "must_not_run"), [
+    ("launch", ("configure-suite: ran", "install-suite: ran")),
+    ("configure", ("install-suite: ran",)),
+    ("install", ()),
 ])
-def test_zsh_suites_step_fails_and_prints_both_logs(tmp_path, fail, boom, completed_elsewhere, must_not_run):
+def test_zsh_suites_step_fails_when_a_suite_fails(tmp_path, fail, must_not_run):
     proc, calls = run_zsh_suites_step(tmp_path, fail=fail)
     out = proc.stdout + proc.stderr
-    assert proc.returncode != 0, f"{fail} suite failed but the step passed:\n{calls}"
-    assert boom in out, f"failure output of {fail} hidden:\n{out}"
-    for line in completed_elsewhere:
-        assert line in out, f"step must wait on both groups and print the other's log, {line!r} missing:\n{out}"
-    if must_not_run:
-        assert must_not_run not in out, f"launch group must short-circuit on first-suite failure like &&"
+    assert proc.returncode != 0, f"{fail} suite failed but the step passed:\n{out}\ncalls:\n{calls}"
+    assert f"{fail}-suite: boom" in out, f"failure output of {fail} hidden:\n{out}"
+    assert "launch-suite: ran" in out, f"launch suite must still run first:\n{out}"
+    for line in must_not_run:
+        assert line not in out, \
+            f"the step must stop at the failing {fail} suite, but {line!r} ran:\n{out}"
 
 
 def test_zsh_suites_step_keeps_syntax_checks_first(tmp_path):
     proc, calls = run_zsh_suites_step(tmp_path, syntax_fail=True)
     assert proc.returncode != 0, "step passed although the syntax check failed"
     lines = calls.splitlines()
-    assert lines and lines[0] == SYNTAX_FIRST[0]
-    assert all(l.startswith("syntax ") for l in lines), \
-        f"a suite started although the syntax check failed:\n{calls}"
-    assert not (tmp_path / "scratch" / "started-launch").exists()
-    assert not (tmp_path / "scratch" / "started-install").exists()
+    assert lines == [SYNTAX_FIRST[0]], \
+        f"a suite started although the first syntax check failed:\n{calls}"
