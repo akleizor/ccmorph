@@ -100,21 +100,26 @@ func child(args []string) ([]string, string, error) {
 	}
 	return out, format, nil
 }
-func Dispatch(c Config, j job, out, stderr io.Writer) int {
-	cwd := cmp.Or(j.cwd, ".")
+func prepareJob(j job) (cwd string, args []string, format, task string, budget float64, err error) {
+	cwd = cmp.Or(j.cwd, ".")
 	if !paths.IsDir(cwd) {
-		fmt.Fprintln(stderr, "invalid working directory")
-		return 2
+		return "", nil, "", "", 0, fmt.Errorf("invalid working directory")
 	}
-	args, format, err := child(j.args)
+	args, format, err = child(j.args)
+	if err != nil {
+		return "", nil, "", "", 0, err
+	}
+	task = cmp.Or(os.Getenv("CCMORPH_TASK"), j.id)
+	budget, err = strconv.ParseFloat(cmp.Or(j.budget, os.Getenv("CCMORPH_BUDGET_USD"), "0"), 64)
+	if err != nil || budget < 0 || math.IsNaN(budget) || math.IsInf(budget, 0) || budget > 0 && !util.ValidTaskTag(task) {
+		return "", nil, "", "", 0, fmt.Errorf("invalid task budget or task tag")
+	}
+	return cwd, args, format, task, budget, nil
+}
+func Dispatch(c Config, j job, out, stderr io.Writer) int {
+	cwd, args, format, task, budget, err := prepareJob(j)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 2
-	}
-	task := cmp.Or(os.Getenv("CCMORPH_TASK"), j.id)
-	budget, err := strconv.ParseFloat(cmp.Or(j.budget, os.Getenv("CCMORPH_BUDGET_USD"), "0"), 64)
-	if err != nil || budget < 0 || math.IsNaN(budget) || math.IsInf(budget, 0) || budget > 0 && !util.ValidTaskTag(task) {
-		fmt.Fprintln(stderr, "invalid task budget or task tag")
 		return 2
 	}
 	id := cmp.Or(j.id, agentproxy.NewPinMarker())
