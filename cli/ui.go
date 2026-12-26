@@ -35,13 +35,9 @@ type uiTheme struct {
 // names the cause reads it apart from a deliberate leave (#1030).
 const uiInputEnded = 3
 
-// ttyGone reports a terminal whose other end has closed. A pty in that state
-// answers a read with the same zero length an idle raw read does — Go reports
-// either as io.EOF — so the read result cannot say which happened; the
-// terminal's own termios can, because a closed one answers no ioctl (EIO) and
-// an idle one still does (#1030, #1042). A stream that is no terminal at all
-// answers ENOTTY, which says nothing about a terminal closing: tests hand the
-// key reader their own stream, and a pipe feeding fzf is not the closed pty.
+// ttyGone distinguishes a hung-up terminal from an idle terminal or a stream
+// that was never a terminal. Linux reports EIO after a PTY master closes;
+// Darwin still answers termios, so poll must detect its hangup (#1654).
 func ttyGone(r io.Reader) bool {
 	f, ok := r.(*os.File)
 	if !ok {
@@ -52,13 +48,12 @@ func ttyGone(r io.Reader) bool {
 		_, err := ioctlTermios(fd)
 		switch {
 		case err == nil:
-			return false
+			return pollHangup(fd)
 		case errors.Is(err, syscall.EINTR):
 			continue
-		case errors.Is(err, syscall.ENOTTY):
-			return false
 		default:
-			return true
+			// ENOTTY, ENODEV and other non-terminal refusals are not hangups.
+			return errors.Is(err, syscall.EIO)
 		}
 	}
 }
@@ -182,10 +177,9 @@ func (k *keys) next(timeout time.Duration, stop, winch <-chan os.Signal) (int, o
 			return 0, nil, false
 		}
 		if err == io.EOF && (k.gone() || time.Since(readStart) < ttyIdleWindow/2) {
-			// A terminal that closed answers no ioctl, and a zero-length read
-			// that came back before the VTIME window is no idle tick: either
-			// way the input ended. An idle one has answered here and the wait
-			// goes on (#1030, #1042).
+			// A terminal that hung up, or a zero-length read that came back
+			// before the VTIME window, is not an idle tick: either way the input
+			// ended. An idle terminal keeps waiting (#1030, #1042).
 			return 0, nil, false
 		}
 		if timeout > 0 && time.Since(start) >= timeout {
