@@ -696,7 +696,7 @@ func scanTranscriptTail(b []byte, match func(*ordjson.Obj) (string, bool)) (stri
 // cannot be read or holds no such turn, and the caller then falls back to the
 // profile's aliases.
 func TranscriptModel(path string) string {
-	b, _, _, ok := readTranscriptTail(path)
+	b, ok := ReadTranscriptTail(path)
 	if !ok {
 		return ""
 	}

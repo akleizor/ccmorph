@@ -1,0 +1,214 @@
+package router
+
+import (
+	"cmp"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/quota"
+	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
+)
+
+const WorkerEnv = "CCMORPH_ROUTER_WORKER"
+
+var QuotaInput func([]string) string
+
+type Label struct {
+	Family   string `json:"family,omitempty"`
+	Tier     string `json:"tier,omitempty"`
+	Vision   *bool  `json:"vision,omitempty"`
+	ImageGen *bool  `json:"image_gen,omitempty"`
+}
+type Policy struct {
+	Class          string   `json:"class,omitempty"`
+	Disabled       bool     `json:"disabled,omitempty"`
+	Reserved       bool     `json:"reserved,omitempty"`
+	DisabledModels []string `json:"disabled_models,omitempty"`
+}
+type Config struct {
+	Enabled        bool                `json:"enabled"`
+	Profiles       map[string]Policy   `json:"profiles,omitempty"`
+	Labels         map[string]Label    `json:"labels,omitempty"`
+	Domains        map[string][]string `json:"domains,omitempty"`
+	Only           map[string][]string `json:"only,omitempty"`
+	Order          []string            `json:"order,omitempty"`
+	TierCap        map[string]string   `json:"tier_cap,omitempty"`
+	DisabledModels []string            `json:"disabled_models,omitempty"`
+	AdvisorOnly    []string            `json:"advisor_only,omitempty"`
+	TimeValue      float64             `json:"time_value,omitempty"`
+	Timeout        float64             `json:"timeout,omitempty"`
+	BenchmarksFile string              `json:"benchmarks_file,omitempty"`
+	BenchmarksURL  string              `json:"benchmarks_url,omitempty"`
+	Rulers         map[string]string   `json:"rulers,omitempty"`
+	Decider        *judge              `json:"decider,omitempty"`
+	Classifier     *judge              `json:"classifier,omitempty"`
+}
+
+func ConfigPath() string      { return filepath.Join(paths.ProfileRoot(), "router.json") }
+func data(name string) string { return filepath.Join(paths.StateDir(), "router", name) }
+func LoadConfig() (Config, error) {
+	var c Config
+	err := read(ConfigPath(), &c)
+	return c, err
+}
+func Enabled() bool { c, err := LoadConfig(); return err == nil && c.Enabled }
+func SetEnabled(on bool) error {
+	return update(ConfigPath(), func(m map[string]any) error { m["enabled"] = on; return nil })
+}
+func fields(name string) (map[string]string, error) {
+	path, err := ctxwindow.ProfilePath(name)
+	if err != nil {
+		return nil, err
+	}
+	_, f, err := ctxwindow.ReadConf(path)
+	if err != nil && path == os.Getenv("MODEL_WINDOW_PROFILE_CONF") {
+		err = fmt.Errorf("MODEL_WINDOW_PROFILE_CONF=%q: %w", path, err)
+	}
+	return f, err
+}
+
+type snapshot struct {
+	now     int64
+	routes  []Option
+	entries map[string]quota.Entry
+	state   map[string]record
+	scores  map[string]benchmark
+	history []outcome
+	notes   []string
+}
+
+func readings(names []string, now time.Time, refresh, preview bool) map[string]quota.Entry {
+	var cache struct {
+		At      float64       `json:"read_at"`
+		Entries []quota.Entry `json:"entries"`
+	}
+	path := data("quota.json")
+	_ = read(path, &cache)
+	if QuotaInput != nil && (refresh || !preview && float64(now.Unix())-cache.At >= 300) {
+		cache.Entries, _ = quota.ReadEntries(strings.NewReader(QuotaInput(names)))
+		cache.At = float64(now.Unix())
+		_ = save(path, cache)
+	}
+	out := map[string]quota.Entry{}
+	for _, e := range cache.Entries {
+		out[e.Profile] = e
+	}
+	return out
+}
+
+// Inventory is the serveability boundary. Never synthesize a model from a request.
+func inventory(c Config, r Request, now time.Time) (snapshot, error) {
+	s := snapshot{now: now.Unix(), state: map[string]record{}}
+	if err := read(data("state.json"), &s.state); err != nil || s.state == nil {
+		return s, fmt.Errorf("invalid router state: %v", err)
+	}
+	var names []string
+	for _, path := range util.ValidConfs(paths.ProfileRoot()) {
+		names = append(names, strings.TrimSuffix(filepath.Base(path), ".conf"))
+	}
+	s.entries = readings(names, now, r.refresh, r.preview || r.native)
+	s.scores = benchmarks(c, r.refresh)
+	s.history = history()
+	book := shim.CachedOwnedPriceBook("")
+	for _, name := range names {
+		f, err := fields(name)
+		if err != nil {
+			s.notes = append(s.notes, err.Error())
+			continue
+		}
+		e := s.entries[name]
+		if lim, err := strconv.ParseFloat(f["monthly_budget_usd"], 64); err == nil && lim > 0 {
+			spent, err := quota.MonthSpendUSD(name)
+			if err == nil && spent > 0 && e.Spend == nil && e.Error == "" {
+				e.Spend = &quota.Spend{MonthUSD: spent, BudgetUSD: &lim}
+			}
+		}
+		if v := e.Spend; v != nil && v.BudgetUSD != nil && *v.BudgetUSD > 0 && !v.AllUnpriced() && v.UnreadableReceipts == 0 && !v.NoReceiptsYet {
+			start := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+			end := start.AddDate(0, 1, 0)
+			reset, used := end.Unix(), v.MonthUSD / *v.BudgetUSD
+			e.Windows = append(e.Windows, quota.Window{ID: "month", Used: &used, ResetsAt: &reset, DurationSeconds: end.Sub(start).Seconds()})
+		}
+		s.entries[name] = e
+		for _, o := range served(name, f, r, e) {
+			o.Class = servedClass(c.Profiles[name].Class, f)
+			o.in, o.out, _ = book.Lookup(o.Model)
+			o.Label = labels(c, o, s.state)
+			s.routes = append(s.routes, o)
+		}
+	}
+	return s, nil
+}
+
+func served(name string, f map[string]string, r Request, e quota.Entry) []Option {
+	models := map[string][]string{}
+	add := func(id, alias string) {
+		m := modelid.TrimWindowMarker(id)
+		if m != "" && !ctxwindow.IsExcluded(f, m) {
+			models[m] = append(models[m], strings.Fields(alias)...)
+		}
+	}
+	d := ctxwindow.ParseDiscovered(f)
+	for m := range d.Values {
+		add(m, "")
+	}
+	for m := range d.Misses {
+		add(m, "")
+	}
+	add(cmp.Or(f["env.ANTHROPIC_MODEL"], f["model"]), "")
+	if f["type"] == "provider" && !e.Stale && e.Error == "" {
+		for _, w := range e.Windows {
+			if !w.DisplayOnly {
+				for _, m := range w.Models {
+					add(m, "")
+				}
+			}
+		}
+	}
+	var mapping map[string]string
+	_ = json.Unmarshal([]byte(f["model_map"]), &mapping)
+	first := f["type"] == "sub" || f["type"] == "token" || f["type"] == "apikey" && cmp.Or(f["base_url"], f["env.ANTHROPIC_BASE_URL"], "https://api.anthropic.com") == "https://api.anthropic.com"
+	var held map[string]string
+	if r.edge {
+		bridge := filepath.Join(paths.ProfileRoot(), "profiles", ".rc-bridge")
+		port, _ := util.LoopbackProxyPort()
+		if name == agentproxy.EdgeRoute(bridge, port) {
+			if t, mm, ok := agentproxy.EdgeRouteTiers(bridge, port); ok {
+				held, mapping = t, mm
+			}
+		} else if name == filepath.Base(os.Getenv("CLAUDE_CONFIG_DIR")) {
+			held = agentproxy.AccountTiers(bridge)
+		}
+	}
+	for _, a := range modelid.TierWords {
+		key := modelid.TierEnvKey(a)
+		id := cmp.Or(held[a], f["env."+key])
+		if name == r.home && !r.edge {
+			id = cmp.Or(os.Getenv(key), id)
+		}
+		if first && id == "" {
+			id = a
+		}
+		add(cmp.Or(mapping[a], mapping[id], id), a)
+	}
+	var opts []Option
+	for _, m := range slices.Sorted(maps.Keys(models)) {
+		if target := mapping[m]; target != "" && target != m {
+			continue
+		}
+		opts = append(opts, Option{Profile: name, Model: m, aliases: models[m], kind: f["type"]})
+	}
+	return opts
+}

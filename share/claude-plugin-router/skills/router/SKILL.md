@@ -7,9 +7,9 @@ description: Route subagent work through ccmorph's router, which picks the profi
 
 You decide whether to delegate. The router decides where it runs.
 
-Use Claude Code's native **Agent** tool for subagent work and leave its `model` and `effort` unset. The router's `PreToolUse` hook picks the best profile, model and effort automatically: same-profile picks set the native model alias and effort, and cross-profile picks route transparently through ccmorph's agent proxy (or Remote Control edge) while keeping native Agent streaming, background execution, worktree isolation and `SendMessage`.
+Use Claude Code's native **Agent** tool for subagent work and leave its `model` and `effort` unset. The router's `PreToolUse` hook picks the best profile, model and effort automatically: same-profile picks set the native model alias and effort, and cross-profile picks route transparently through ccmorph's agent proxy (or Remote Control edge) while keeping native Agent streaming, background execution, worktree isolation and `SendMessage`. When automatic routing is enabled and no eligible profile qualifies, `PreToolUse` denies rather than passing through.
 
-An explicit `model` on an Agent call, or `subagent_type: "fork"`, is never overridden by automatic routing.
+Explicit `model`, alias, or frontmatter values and profile-only `@ccmorph` pins are checked by routing (including disabled, advisor, and tier rules); only a full `profile/model` pin is exempt from autorouting checks.
 
 To pin a specific `(profile, model, effort)` on a native **Agent** call — including non-alias gateway models, explicit second opinions, or `subagent_type: "fork"` — put a `@ccmorph` directive on the first line of `prompt`:
 

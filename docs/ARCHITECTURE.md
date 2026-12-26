@@ -2127,92 +2127,99 @@ and the upstream and read the `reasoning` object.
 
 ## 6b. Subagent router
 
-`ccmorph router on` turns on an optional module, off by default, that decides
-where a session's subagent work runs. `router/` holds it; `router.json` beside
-the profiles holds its settings, and `enabled` is the switch. Off, a launch is
-unchanged: `pluginDirs` (cli/run.go) adds `share/claude-plugin-router` to
-`CLAUDE_CODE_PLUGIN_DIRS` only while it is on, so no hook, no MCP server and no
-ledger exist without it. A delegated worker (`CCMORPH_ROUTER_WORKER=1`) never
-loads it, so a worker cannot delegate again.
+`ccmorph router on` enables an optional module, disabled by default, that
+decides where a session's subagent work runs. `router/` holds it; `router.json`
+beside the profiles holds its settings, and `enabled` is the switch. Off, a
+launch is unchanged: `pluginDirs` (`cli/run.go`) adds
+`share/claude-plugin-router` to `CLAUDE_CODE_PLUGIN_DIRS` only while `enabled`
+is true, so no hook, no proxy wiring, and no routing state exist when off. A
+delegated worker (`CCMORPH_ROUTER_WORKER=1`) never loads it, so a worker cannot
+delegate again.
 
-The plugin gives a session Claude Code's native Agent hooks (`ccmorph router hook
-pre|post|stop`) and routing skill — no MCP server is auto-loaded into Claude Code
-sessions. Same-profile picks fill the call's native model alias and effort;
-cross-profile picks route transparently through the agent proxy or RC edge while
-keeping native Agent subagents. Unpinned auto-routing never denies a call: an
-unroutable pick, no pick, or a delegated worker's own Agent call runs as written.
-An Agent call with an explicit model, or a fork, is never auto-routed (promise 2).
-A caller can still explicitly pin `(profile, model, effort)` on any native Agent
-call (including `fork`) with a leading `@ccmorph <profile>[/<model>] [effort=<level>]`
-line in `prompt` (`router/pin.go`): `PreToolUse` strips that line from `updatedInput`,
-bypasses auto-router restrictions, stages a `Strict: true` pick when routed through
-edge or `agentproxy` (matching both `messages[0]` and a forked subagent's last
-message in `agentproxy.Claim`), and denies loudly rather than silently falling back
-if the requested target cannot be served. A caller can instead hint the task's
-domain and tier without pinning a model via `@ccmorph <domain>[/<tier>] [effort=<level>]`
-(or `domain=... tier=... effort=...`): `PreToolUse` strips the line and passes
-the domain/tier into `Decide()`, skipping the classifier when both are known.
+The plugin registers Claude Code's native Agent hooks (`ccmorph router hook
+pre|post|stop`) and routing skill — no MCP server is auto-loaded into Claude
+Code sessions. Every enabled route goes through `Authorize`:
+
+- **Policy gate (`Authorize`).** Aliases, `model=`, subagent frontmatter
+  `model`, and profile-only pins (`@ccmorph <profile>`) are all subject to
+  `disabled`, `advisor_only`, and tier ceiling checks — even on `free`
+  profiles.
+- **Only bypass.** A full explicit `@ccmorph <profile>/<model> [effort=<level>]`
+  line in `prompt` bypasses policy (`disabled`, `advisor_only`, tier ceiling),
+  but the target must still be served — otherwise the route denies loudly with
+  no fallback. `PreToolUse` strips the `@ccmorph` directive line from
+  `updatedInput`.
+- **Domain/tier hint.** `@ccmorph <domain>[/<tier>] [effort=<level>]` (or
+  `domain=... tier=... effort=...`) steers automatic selection and skips the
+  classifier when supplied. `DomainSpec` divides tasks into tiered domains
+  (`code`, `mechanical`) and flat domains (`writing`, `vision`, `design`,
+  `search`).
+- **Fail closed.** There is no implicit fallback to the parent session or its
+  native aliases. Missing eligible candidates or a configured
+  classifier/decider failure deny the route.
 
 For standalone CLI delegation outside Claude Code, `ccmorph router dispatch`
-runs a brief through `ccmorph run <profile> --model <id> -- --effort <e>
---strict-mcp-config --settings <5m cache TTL> -p`, skipping global MCP servers
-and defaulting both prompt cache TTLs to 5m (callers can attach specific servers
-via `-- --mcp-config <file>` or override TTL keys in `-- --settings`).
+runs headlessly via `ccmorph run <profile> --model <id>` with
+`--strict-mcp-config` and `disableAllHooks` set in headless settings. Child
+overrides are disallowed. Preflight failover runs only before inference starts
+and retries only at the same or lower tier (never escalates).
 
-In a Remote Control edge session (section on `ccmorph-rc`), a pick on any
-profile still runs as Claude Code's own subagent. The Agent tool takes only
-Claude's aliases, so the pick travels beside the call: the hook has the edge's
-proxy hold the profile (`ccmorph-rc <profile> --switch --rehand`, which changes
-no switch word), writes `{word, model}` to
-`.rc-bridge/agents/pending/<session id>/<sha256 of the stripped prompt>.json`
-(the session id the request carries in `X-Claude-Code-Session-Id`), and leaves the
-call's model unset. Every subagent request carries `X-Claude-Code-Agent-Id` and
-its session's header; the proxy parks a new agent's first request on a port
-nothing answers (fail closed), reads the prompt from its first message, renames
-the pending pick from that session's own folder to `agents/<agent id>.json`, and
-sends that request and every later one of that agent to the pick with the pick's
-model. A pick binds only an agent of the session that left it: two sessions
-sending one prompt leave two picks, and in a same-session fan-out the later agent
-finds none and runs on the session's own models. The binding outlives
-SubagentStop, because Claude Code can resume a stopped agent under the same id
-and its transcript carries the pick's reasoning blocks; it goes with the run's
-proxy dir, and the edge sweeps one a week old. A pick unclaimed after ten minutes is swept. When the proxy cannot hold
-the profile, the hook falls back to the session's native aliases.
+Cross-profile picks for Remote Control edge sessions and launcher `agentproxy`
+sessions travel as strict `pin-<id>.json` files paired with a unique marker
+scoped to the session folder:
+
+- In a Remote Control edge session (`ccmorph-rc`), the hook has the edge's
+  proxy hold the profile (`ccmorph-rc <profile> --switch --rehand`, which
+  changes no switch word), writes a strict `pin-<id>.json` record in
+  `.rc-bridge/agents/pending/<session id>/` tied to a unique marker inserted
+  for that call, and lets the proxy match the marker strictly when the subagent
+  request arrives (renaming the pin to `agents/<agent id>.json` and stripping
+  the marker before forwarding). A missing or unservable pin fails closed
+  (no fallback to native aliases).
+- A binding outlives `SubagentStop`, because Claude Code can resume a stopped
+  agent under the same id and its transcript carries the pick's reasoning
+  blocks; it is cleaned up with the run's proxy dir (or swept after a week on
+  the edge). Unclaimed pending picks expire after ten minutes.
 
 Every other session the launcher opens with the router on runs behind the
 launcher's agent proxy (`agentproxy/`, wired in `cli/agentproxy.go`), which
-keeps the same session-scoped pick protocol in `run/agent-proxy.<launcher pid>/agents`
-and names that dir to the session in `CCMORPH_AGENT_PROXY`. Its proxy reads the
-request's `X-Claude-Code-Session-Id` as the edge's does, so an agent claims only
-a pick its own session left. Each Claude Code run
-gets its own proxy, stopped when that run exits. A session on Anthropic's own endpoint keeps
-`api.anthropic.com` as its base URL, so Claude Code keeps its first-party
-behaviour, and reaches it through the proxy as `HTTPS_PROXY`: the proxy
-decrypts only `api.anthropic.com`, with a leaf from ccmorph's own CA
-(`agent-proxy/ca.pem`, key 0600, generated on first use), which only that
-Claude Code trusts through `NODE_EXTRA_CA_CERTS` (a bundle of the CA and any
-the session already trusted; the session's own `HTTPS_PROXY` becomes the
-proxy's upstream). This changes the session's network path: the session gets
-`HTTPS_PROXY`, `https_proxy` and `NODE_EXTRA_CA_CERTS`, and `CLAUDE_CODE_TETHER_LIVE=0`
-(the proxy cannot serve a tether `thread: continue` request on a routed agent, as
-the edge's session env also sets). Only Bash commands get the session's own values
-back, through a `CLAUDE_ENV_FILE` the launcher writes (after the person's own, if
-set), so curl or Python run by Bash never meet the proxy. Hooks, stdio MCP servers
-and the statusline inherit the proxy: Node clients and clients built on
-`netroute.ExtraCAs` trust the CA, other TLS stacks do not and fail their handshake
-to `api.anthropic.com`. A backend key the session never had (such as
-`ANTHROPIC_BASE_URL`) is unset in that file, not restored from the launcher. The
-run dir `run/agent-proxy.<launcher pid>/` is removed when the run ends, and
-`gc-stale` removes one whose launcher died. Every other host is a CONNECT tunnel the proxy
-never reads. A session on any other endpoint gets the proxy as its base URL,
-and the proxy sends everything on to that endpoint. Only a request whose agent
-holds a pick changes: it leaves for the picked profile with that profile's
-credential (a Claude token, or another Claude account's keychain sign-in, as OAuth bearer; an API key; a gateway through an
-adapter shared by every session and model on that profile and held for the session; a provider profile through its shared bridge, joined or started as its own launch does and released when the session ends), its
-model set to the pick, and, off first party, the fields only first party
-accepts made portable as the edge does. Main-thread requests pass through
-untouched. An expired account sign-in is renewed by Claude Code itself (`claude auth status`), never by a token call of ccmorph's. The hook leaves a pick only for a profile the proxy can carry
-(`token`, `apikey`, `proxy`, `provider`, `sub`); any other falls back to the session's aliases.
+uses the same session-scoped strict `pin-<id>.json` + unique marker protocol
+in `run/agent-proxy.<launcher pid>/agents` and names that dir to the session in
+`CCMORPH_AGENT_PROXY`. Its proxy reads the request's
+`X-Claude-Code-Session-Id` as the edge's does, so an agent claims only a pick
+its own session left. Each Claude Code run gets its own proxy, stopped when
+that run exits. A session on Anthropic's own endpoint keeps `api.anthropic.com`
+as its base URL, so Claude Code keeps its first-party behaviour, and reaches
+it through the proxy as `HTTPS_PROXY`: the proxy decrypts only
+`api.anthropic.com`, with a leaf from ccmorph's own CA (`agent-proxy/ca.pem`,
+key 0600, generated on first use), which only that Claude Code trusts through
+`NODE_EXTRA_CA_CERTS` (a bundle of the CA and any the session already trusted;
+the session's own `HTTPS_PROXY` becomes the proxy's upstream). This changes
+the session's network path: the session gets `HTTPS_PROXY`, `https_proxy` and
+`NODE_EXTRA_CA_CERTS`, and `CLAUDE_CODE_TETHER_LIVE=0` (the proxy cannot serve
+a tether `thread: continue` request on a routed agent, as the edge's session
+env also sets). Only Bash commands get the session's own values back, through
+a `CLAUDE_ENV_FILE` the launcher writes (after the person's own, if set), so
+curl or Python run by Bash never meet the proxy. Hooks, stdio MCP servers and
+the statusline inherit the proxy: Node clients and clients built on
+`netroute.ExtraCAs` trust the CA, other TLS stacks do not and fail their
+handshake to `api.anthropic.com`. A backend key the session never had (such as
+`ANTHROPIC_BASE_URL`) is unset in that file, not restored from the launcher.
+The run dir `run/agent-proxy.<launcher pid>/` is removed when the run ends, and
+`gc-stale` removes one whose launcher died. Every other host is a CONNECT
+tunnel the proxy never reads. A session on any other endpoint gets the proxy
+as its base URL, and the proxy sends everything on to that endpoint. Only a
+request whose agent holds a pick changes: it leaves for the picked profile with
+that profile's credential (a Claude token, or another Claude account's keychain
+sign-in, as OAuth bearer; an API key; a gateway through an adapter shared by
+every session and model on that profile and held for the session; a provider
+profile through its shared bridge, joined or started as its own launch does and
+released when the session ends), its model set to the pick, and, off first
+party, the fields only first party accepts made portable as the edge does.
+Main-thread requests pass through untouched. An expired account sign-in is
+renewed by Claude Code itself (`claude auth status`), never by a token call of
+ccmorph's. Unservable picks fail closed rather than falling back to session
+aliases.
 
 **The Remote Control edge is the same proxy in edge mode** (`agentproxy/edge*.go`,
 started as `ccmorph-core edge-proxy` by `ccmorph-rc`). One option set, not a second
@@ -2223,135 +2230,59 @@ dial, from the files `ccmorph-rc` writes under `profiles/.rc-bridge/`. The word 
 claude.ai login), `route` (the edge's own endpoint) or a profile handed over by
 `ccmorph-rc <profile> --switch` (`switch-<profile>.json`, taken within 500 ms by
 the proxy of the edge it names, which records it in `held.<edge pid>.json`). A
-subagent's pick is the per-session pick above, so a pick reaches an RC agent through
-its own session's folder (#959). A switch takes effect at a session's next turn,
-never inside a tool loop: every backend wants its own reasoning blocks on the
-assistant turns of the current loop and accepts none before it, so a loop that
-changed backend halfway would carry the old backend's thinking into one that
-refuses it (llmgate to DeepSeek: `thinking ... must be passed back`; the reverse:
-a foreign signature on Anthropic). The edge keeps, in memory per session and agent
-id, the route that served the request that began the loop. A request whose last
-message is a user message holding a `tool_result` block continues the loop and goes
-to that route; anything else (a string or text prompt, an image, a stop-hook or
-resume continuation, which arrive as text) is a new turn: it takes the word held now
-and re-pins. The body is read for this only when the pin and the held word differ.
-No pin (edge restart, or idle past two hours) means the held word, as before. A
-subagent's loop is keyed apart from its session's, and a picked agent is bound to
-its pick for life, so neither has the exposure. Each inference turn logs `asked=` and `served-by=`
-(`miss` when another endpoint answered). Unrouted first-party inference never dials:
-a decision error is a 502, and the transport refuses `api.anthropic.com/v1/messages`
-unless the account word applies. Event uploads (`/v1/code/sessions/<cse>/worker/events`)
-are slimmed for the phone, and rerouted bodies are made portable. On first start the
-edge adopts the CA the mitmproxy it replaced kept, so running sessions keep trusting it.
-`DomainSpec` divides tasks into tiered domains (`code`, `mechanical`) and flat
-domains (`writing`, `vision`, `design`, `search`), each mapped to one benchmark metric.
+subagent's pick is the per-session strict pick above, so a pick reaches an RC
+agent through its own session's folder (#959). A switch takes effect at a
+session's next turn, never inside a tool loop: every backend wants its own
+reasoning blocks on the assistant turns of the current loop and accepts none
+before it, so a loop that changed backend halfway would carry the old
+backend's thinking into one that refuses it (llmgate to DeepSeek: `thinking ...
+must be passed back`; the reverse: a foreign signature on Anthropic). The edge
+keeps, in memory per session and agent id, the route that served the request
+that began the loop. A request whose last message is a user message holding a
+`tool_result` block continues the loop and goes to that route; anything else
+(a string or text prompt, an image, a stop-hook or resume continuation, which
+arrive as text) is a new turn: it takes the word held now and re-pins. The body
+is read for this only when the pin and the held word differ. No pin (edge
+restart, or idle past two hours) means the held word, as before. A subagent's
+loop is keyed apart from its session's, and a picked agent is bound to its pick
+for life, so neither has the exposure. Each inference turn logs `asked=` and
+`served-by=` (`miss` when another endpoint answered). Unrouted first-party
+inference never dials: a decision error is a 502, and the transport refuses
+`api.anthropic.com/v1/messages` unless the account word applies. Event uploads
+(`/v1/code/sessions/<cse>/worker/events`) are slimmed for the phone, and
+rerouted bodies are made portable. On first start the edge adopts the CA the
+mitmproxy it replaced kept, so running sessions keep trusting it.
 
 One route, in order:
 
-1. Domain and tier: the caller's, else the configured decider or profile
-   classifier's answer, else the neutral default (`code` / `mid`). Optional
-   `tier_cap` in `router.json` caps configured domains.
-2. Profiles: every ccmorph profile; reserved, disabled and unavailable ones drop.
-   Class comes from the profile (Claude, Codex and Google AI plans are
-   subscriptions; a `monthly_budget_usd` is a budget; other keys are API) unless
-   `router.json` sets it (`free` for a gateway that costs nothing).
-3. Pace: windows from `ccmorph quota`'s own readers, cached per profile for five
-   minutes (`status`, `report` and hooks read cached values and trigger a
-   detached lock-guarded background refresh when stale; `--refresh` sweeps
-   synchronously). Split-pool providers persist their pool identities in
-   `router/pools.json` (matched across label renames by model overlap) and fail
-   closed so per-pool `reserved`/`disabled` flags survive cold or errored reads.
-   Each active covering window has runway `R = (1 - used) / (1 - elapsed)` and
-   quota price `λ = clamp(1 - R, 0, 1)` (taking the tightest `R` / largest `λ`):
-   `free` has `λ = 0`, `api` has `λ = 1`, behind-pace quota (`R >= 1`) has
-   `λ = 0`, ahead-of-pace quota (`R < 1`) approaches list price, and an unread
-   subscription/budget has `λ = 0` while losing ties to known readings.
-4. Benchmark floor: the built-in snapshot is fetched automatically, with
-   `share/benchmarks.json` as the offline fallback. `router set --benchmarks-file PATH`
-   selects a local snapshot; `--benchmarks-url URL` selects its refresh source. The newest scored Haiku, Sonnet or Opus sets the small, mid or top
-   floor, moving up a tier if the domain score is missing. A request ruler beats
-   `router set --ruler domain:tier=MODEL`, then `tier=MODEL`. Explicit models and
-   tier `only` lists bypass floors. Empty paths and empty override values clear
-   the corresponding settings.
+1. **Classification.** Caller-provided domain/tier, else the configured decider
+   or classifier. If a configured classifier/decider fails, deny (fail closed).
+2. **Candidates & `Authorize`.** Every ccmorph profile is considered. Unknown
+   profile class defaults to `api` (`λ = 1`). All routes except a full explicit
+   `@ccmorph <profile>/<model>` pass `Authorize` (`disabled`, `advisor_only`,
+   tier ceiling), even on `free` profiles. Missing eligible candidates deny.
+3. **Quota.** Read directly from `ccmorph quota`'s profile/model windows — no
+   `pools.json` and no pool identity reconciliation. Active covering windows
+   compute runway `R = (1 - used) / (1 - elapsed)` and shadow price
+   `λ = clamp(1 - R, 0, 1)` (tightest `R` / largest `λ`): `free` has `λ = 0`,
+   behind pace (`R >= 1`) has `λ = 0`, ahead of pace (`R < 1`) approaches `1`,
+   and `api` or unread `budget` profiles have `λ = 1`.
+4. **Capabilities.** `image_gen` and `vision` are tri-state (supported,
+   unsupported, unknown) and cached for 7 days.
+5. **Benchmarks.** Load the shipped `share/benchmarks.json` snapshot, with
+   optional local file or URL overrides (`--benchmarks-file` /
+   `--benchmarks-url`).
+6. **Scoring.** Combine `price` (scaled by `λ`), `time`, `cold`, and `family`
+   prior/rank. Candidates within `tieBand` of the best score form a tie band;
+   bounded UCB breaks ties within that band.
 
-   Code uses `eng`, mechanical uses `intel` (both prefer the requested effort),
-   writing uses `writingElo` or `chineseElo` (`--lang zh`), vision uses `visionElo`,
-   design uses `webdevElo` and search uses `searchElo`. Only releases with a score
-   at least as high as the ruler on that metric qualify. Within `order`, spend
-   behind-pace plans first (largest runway), then free, ahead-of-pace plans
-   (lowest λ), unread plans and metered API. Within a group, prefer the lowest
-   measured cost per request from three or more settled token samples for the
-   model, domain and tier, otherwise benchmark cost per task, then blended list
-   price. Break ties by score, warm cache, ceiling fit, effort and name.
-5. Without a usable snapshot and ruler, use `order` first, then lowest expected
-   cost per passed task in US dollars:
+State and outcomes stay minimal:
 
-       cost = (λ × price × tokens + time_value × (T + cold_min)) / (r × q)
-
-   - `T` is the empirical-Bayes expected wait time per `(domain, tier)` (capped at
-     30 min per route, never per model so task difficulty does not distort model
-     ranking).
-   - `tokens` is base billable tokens per `(domain, tier)` excluding cache writes;
-     a cold route (another profile, or a model outside the session's last real
-     turn / aliases) adds the expected prefix write (`1.25×` list input, priced
-     at `λ`) plus `0.25` min latency (`cold_min`), with no double-counting.
-   - `r` is 1 for every available route. `q` is a fixed family-rank prior
-     (3/4, 2/3, otherwise 1/2). Above a known capability ceiling, `q` is
-     `1 / (2 + tier gap)` instead. Configured labels override declared aliases,
-     then cached classifier or decider labels. Completed answers are not graded;
-     historical verdicts and `report accept` remain audit data only.
-   - Per profile, models deduplicate by product line (`lineOf`, collapsing
-     version spans after stripping effort suffixes so sibling lines such as
-     `gemini-4-neon` and `gemini-4-carbon` stay distinct), picking the newest
-     release and the effort-suffixed variant matching `Efforts[task.Tier]`
-     (or explicit `--effort`).
-   - Options within `max($0.01, 5%)` of the cheapest cost in their `order`
-     bucket form a tie band ordered by known quota, largest behind-pace runway
-     `R >= 1` (spreading work across expiring subscriptions ahead of
-     non-expiring free gateways), family rank, warm cache, exact cost, list
-     price, smallest sufficient ceiling fit, then baked effort match.
-   `domains` supplies a soft Day-0 family-rank prior without hard-dropping
-   unranked families at top tier; `only` limits a tier to named models with no
-   fallback within that tier (a failover retry that moves to another tier
-   honors that tier's `only` list).
-
-Route health separates permanent capability mismatches from transient
-availability. Capability incompatibilities (`capability/<hash>.json`) are
-scoped to `(profile, model)` for unserved models or `(profile, model, effort)`
-when a model rejects a specific effort level (so rejecting `medium` never blocks
-`low`, and completing at `low` never clears `medium`), and invalidate when the
-profile `.conf` changes or after 7 days. Transient availability
-(`unavailable/<hash>.json`) uses per-cause exponential backoff (15 minutes,
-1 hour, 4 hours, then 24 hours), timestamp-guarded clearing (a completion only
-clears blockers older than its start time), and a short single-probe lease after
-cooldown expiry so concurrent callers do not thundering-herd a recovering route.
-A refused subscription quota waits until the spent covering window resets;
-when no covering window reads spent yet (for example a transient 429 while the
-cached reading lags), it backs off on the escalating schedule instead of
-locking the account until a multi-day weekly reset. A fresh live quota sweep
-confirming every covering window for a subscription profile (or one of its
-split pools) is below 100% clears its stale quota lockout via compare-and-delete
-on the record's write revision (`rev`); local budget spend and non-subscription
-balance pauses are not treated as that proof. Fresh auth errors from quota
-probes (`401` or `"not signed in"`) drop the profile before launch.
-Non-subscription quota refusals with an exhausted shared balance, `401` invalid
-credentials, or sibling-model `429` back off the whole provider; per-model
-`403`, `429`, errors, timeouts and empty answers pause only that model;
-caller/request-level `400` errors (such as context-length exceeded) neither fail
-over nor poison model health. Cancellation pauses nothing. `dispatch` fails over
-before inference starts (confirmed zero real turns, zero tokens, no tool calls)
-on account refusals or model/effort capability rejections (up to two failover
-attempts when unpinned, one retry when pinned on account refusal), first at the
-same tier on another eligible profile and then, when that tier has none, at
-another tier for the same domain; caller pins and filters still apply to every
-retry. Ledger rows carry `dispatch_id` and `attempt` while preflight rejections
-log to `outcomes.jsonl` (`preflight_rejected`); `ccmorph router report` checks
-real traffic by pool and groups finished attempts by `dispatch_id` so logical
-pass rate stays distinct from attempt retries. Settled ledger rows drop their
-`brief`; background maintenance prunes rows past 8 weeks, orphaned temp files,
-stale capability records, and expired availability files under `ledger.lock`
-(keeping escalating streak records for 24 hours past expiry so repeated probes
-keep escalating).
+- **Single atomic `state.json`.** Health, backoff, and capability entries
+  (including tri-state `image_gen`/`vision` with 7-day TTL) live in one atomic
+  `state.json` map with TTL expiry and no probe leases.
+- **Append-only `outcomes.jsonl`.** Route decisions and outcomes append to
+  `outcomes.jsonl` for audit.
 
 ## 7. Known gaps
 

@@ -1,0 +1,281 @@
+package router
+
+import (
+	"cmp"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/akleizor/ccmorph/util"
+)
+
+const Usage = "ccmorph router [on|off|set|status|task|dispatch|hook]"
+const SetHelp = `usage: ccmorph router set <profile> [--class free|subscription|budget|api|auto] [--reserved|--no-reserved]
+       ccmorph router set [--classifier PROFILE[:MODEL]|off] [--benchmarks-file PATH] [--benchmarks-url URL] [--ruler KEY=MODEL]`
+const TaskHelp = `usage: ccmorph router dispatch [--dry-run] [flags] [brief] [-- worker flags]
+       ccmorph router task [flags] [brief]
+Read the brief from words or stdin. task and --dry-run never run a worker.
+  --domain D --tier small|mid|top --lang L --effort E --ruler M
+  --profile P --model M --family F   constrain selection, not policy
+  --refresh --no-decider --json --explain
+  --cwd DIR --id ID --budget USD    worker directory, task tag and spend cap
+  -- --mcp-config FILE              attach servers to the isolated worker`
+
+func status(c Config, refresh, jsonOut bool, out io.Writer) error {
+	r := Request{domain: "writing", preview: true, refresh: refresh, noJudge: true, effort: "medium"}
+	s, err := inventory(c, r, time.Now())
+	if err != nil {
+		return err
+	}
+	r.snapshot = s
+	d, _ := Decide(c, r)
+	if jsonOut {
+		return json.NewEncoder(out).Encode(object{"enabled": c.Enabled, "routes": s.routes, "pick": d.Pick, "notes": s.notes})
+	}
+	state := "off"
+	word := "if enabled"
+	if c.Enabled {
+		state, word = "on", "now"
+	}
+	fmt.Fprintf(out, "Router %s (%s)\n", state, ConfigPath())
+	for _, note := range s.notes {
+		fmt.Fprintln(out, note)
+	}
+	if len(s.routes) == 0 {
+		return nil
+	}
+	last := ""
+	for _, o := range s.routes {
+		if last == o.Profile {
+			continue
+		}
+		last = o.Profile
+		p := c.Profiles[last]
+		mark := ""
+		switch {
+		case p.Disabled:
+			mark = "disabled"
+		case p.Reserved:
+			mark = "reserved"
+		case s.state[last].Until > s.now:
+			mark = "unavailable"
+		}
+		o.Model = "" // Show the tightest profile window across models.
+		pace(&o, s.entries[last], s.now)
+		fmt.Fprintf(out, "  %-14s %-12s R %.2f (%s) · λ %.2f %s\n", last, o.Class, o.Runway, cmp.Or(o.Window, "not quota-paced"), o.Lambda, mark)
+	}
+	pick := "none — no matching profile"
+	if o := d.Pick; o != nil {
+		pick = o.Profile + " · " + o.Model
+	}
+	fmt.Fprintln(out, "  picks in order: configured model order, expected cost, runway, capability, warm cache.")
+	fmt.Fprintf(out, "  first pick %s (writing, no decider): %s\n", word, pick)
+	fmt.Fprintln(out, `legend: free (no plan), subscription (a paid plan), budget (a monthly cap) or api (a key billed per call).
+  Runway R is (1-used)/(1-elapsed). R >= 1 means behind pace (λ = 0, free to burn).
+  Costs within max($0.01, 5%) tie and pick the largest runway R first among behind-pace plans.
+  Actual picks also depend on the task and session. Free and API are not quota-paced.
+  reserved keeps it for you alone, disabled is off, unavailable is in a backoff.`)
+	return nil
+}
+func section(m object, key string) object {
+	sub, _ := m[key].(object)
+	if sub == nil {
+		sub = object{}
+		m[key] = sub
+	}
+	return sub
+}
+func configure(verb, name string, flags map[string]string) error {
+	if verb != "set" && name == "" {
+		return SetEnabled(verb == "on")
+	}
+	return update(ConfigPath(), func(m object) error {
+		var p object
+		if name != "" {
+			if _, err := fields(name); err != nil {
+				return err
+			}
+			p = section(section(m, "profiles"), name)
+		}
+		if verb != "set" {
+			p["disabled"] = verb == "off"
+			if verb == "on" {
+				delete(p, "reserved")
+			}
+			return nil
+		}
+		if len(flags) == 0 {
+			return fmt.Errorf("set needs an option")
+		}
+		for k, v := range flags {
+			switch k {
+			case "--reserved", "--no-reserved", "--class":
+				if p == nil {
+					return fmt.Errorf("%s needs a profile", k)
+				}
+				if k != "--class" {
+					p["reserved"] = k == "--reserved"
+				} else if v == "auto" {
+					delete(p, "class")
+				} else if slices.Contains([]string{"api", "free", "subscription", "budget"}, v) {
+					p["class"] = v
+				} else {
+					return fmt.Errorf("invalid class %s", v)
+				}
+			case "--classifier":
+				if v == "off" {
+					delete(m, "classifier")
+					continue
+				}
+				n, model, _ := strings.Cut(v, ":")
+				if f, err := fields(n); err != nil || f["type"] != "apikey" {
+					return fmt.Errorf("expected API-key classifier profile")
+				}
+				m["classifier"] = judge{Profile: n, Model: model}
+			case "--benchmarks-file", "--benchmarks-url":
+				m[strings.ReplaceAll(k[2:], "-", "_")] = v
+			default:
+				section(m, "rulers")[k[8:]] = v
+			}
+		}
+		return nil
+	})
+}
+func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	bad := func(msg string) int {
+		fmt.Fprintln(stderr, "ccmorph: router:", msg)
+		fmt.Fprintln(stderr, "usage:", Usage)
+		return 2
+	}
+	fail := func(err error) int {
+		if err == nil {
+			return 0
+		}
+		fmt.Fprintln(stderr, "ccmorph: router:", err)
+		return 1
+	}
+	unexpected := func(v string) int {
+		if strings.HasPrefix(v, "-") {
+			return bad("unknown option '" + v + "'")
+		}
+		return bad("unexpected argument '" + v + "'")
+	}
+	verb := "status"
+	if len(args) > 0 {
+		verb, args = args[0], args[1:]
+	}
+	if verb == "hook" && len(args) == 1 && slices.Contains([]string{"pre", "post", "fail", "stop"}, args[0]) {
+		return fail(hook(args[0], stdin, stdout))
+	}
+	var j job
+	task := verb == "task" || verb == "dispatch"
+	j.preview = verb == "task"
+	flags := map[string]string{}
+	var words []string
+	vals := map[string]*string{"--domain": &j.domain, "--tier": &j.tier, "--lang": &j.lang, "--effort": &j.effort, "--ruler": &j.ruler,
+		"--profile": &j.profile, "--model": &j.model, "--family": &j.family, "--cwd": &j.cwd, "--id": &j.id, "--budget": &j.budget}
+	for len(args) > 0 {
+		k := args[0]
+		args = args[1:]
+		switch {
+		case k == "--" && verb == "dispatch":
+			j.args, args = args, nil
+		case !strings.HasPrefix(k, "-"):
+			if !task && (len(words) > 0 || !slices.Contains([]string{"set", "on", "off"}, verb)) {
+				return unexpected(k)
+			}
+			words = append(words, k)
+		case (task || verb == "status") && (k == "--refresh" || k == "--json"),
+			task && (k == "--dry-run" || k == "--no-decider" || k == "--explain"),
+			verb == "set" && (k == "--reserved" || k == "--no-reserved"):
+			flags[k] = "yes"
+		case task && vals[k] != nil, verb == "set" && slices.Contains([]string{"--class", "--classifier", "--benchmarks-url", "--benchmarks-file", "--ruler"}, k):
+			if len(args) == 0 {
+				return bad(k + " needs a value")
+			}
+			v := args[0]
+			args = args[1:]
+			if strings.HasPrefix(v, "-") {
+				return bad(k + " needs a value, not the option '" + v + "'")
+			}
+			if task {
+				*vals[k] = v
+			} else if k == "--ruler" {
+				id, m, ok := strings.Cut(v, "=")
+				if !ok {
+					return bad("expected KEY=MODEL")
+				}
+				flags["--ruler="+id] = m
+			} else {
+				flags[k] = v
+			}
+		default:
+			return unexpected(k)
+		}
+	}
+	j.prompt = strings.Join(words, " ")
+	j.refresh, j.noJudge = flags["--refresh"] != "", flags["--no-decider"] != ""
+	jsonOut := flags["--json"] != ""
+	if verb == "on" || verb == "off" || verb == "set" {
+		if err := configure(verb, j.prompt, flags); err != nil {
+			return fail(err)
+		}
+		fmt.Fprintf(stdout, "Router %s. %s\n", verb, j.prompt)
+		return 0
+	}
+	c, err := LoadConfig()
+	if err != nil {
+		return fail(err)
+	}
+	if verb == "status" {
+		return fail(status(c, j.refresh, jsonOut, stdout))
+	}
+	if !task {
+		return unexpected(verb)
+	}
+	if j.prompt == "" {
+		if f, ok := stdin.(*os.File); ok && util.IsTerminal(int(f.Fd())) {
+			stdin = strings.NewReader("")
+		}
+		b, err := io.ReadAll(stdin)
+		if err != nil {
+			return fail(err)
+		}
+		j.prompt = strings.TrimSpace(string(b))
+	}
+	if j.prompt == "" {
+		return bad(verb + " needs a task: give it as words or on stdin")
+	}
+	if err := directive(&j.Request); err != nil {
+		return bad(err.Error())
+	}
+	j.preview = j.preview || flags["--dry-run"] != ""
+	if !j.preview {
+		return Dispatch(c, j, stdout, stderr)
+	}
+	d, err := Resolve(c, &j.Request)
+	if jsonOut {
+		_ = json.NewEncoder(stdout).Encode(d)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 3
+	}
+	if !jsonOut {
+		o := d.Pick
+		fmt.Fprintf(stdout, "→ %s · %s · effort %s · %s · %s · λ %.2f (%s)\n", o.Profile, o.Model, o.Effort, strings.TrimSuffix(j.domain+"/"+j.tier, "/"), o.Class, o.Lambda, cmp.Or(o.Window, o.Class))
+		if flags["--explain"] != "" {
+			for _, a := range d.Shortlist {
+				fmt.Fprintf(stdout, "  %s · %s · λ %.2f (%s) · $%.4f\n", a.Profile, a.Model, a.Lambda, cmp.Or(a.Window, a.Class), a.Cost)
+			}
+			for _, reason := range d.Dropped {
+				fmt.Fprintln(stdout, "dropped:", reason)
+			}
+		}
+	}
+	return 0
+}

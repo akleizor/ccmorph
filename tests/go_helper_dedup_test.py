@@ -1173,7 +1173,7 @@ TRANSCRIPT_MODEL_OTHER_RULES = {
                         "every line answers for itself, not the session's one model",
     "quota/export.go": "it writes a ccusage export record; it reads no transcript",
     "shim/usagetap.go": "it parses an HTTP SSE/JSON response body, not a transcript",
-    "router/run.go": "it parses live claude stream-json stdout events (using util.SyntheticModel) "
+    "router/dispatch.go": "it parses live claude stream-json stdout events (using util.SyntheticModel) "
                      "to distinguish pre-inference synthetic turns from real turns, not a transcript",
 }
 
@@ -1679,11 +1679,11 @@ def test_the_five_lstat_replacements_stand_issue_1780(path, fixed, original, fun
     assert_paths_site(path, func_name, fixed, original, "GH-1780")
 
 
-# GH-1785: the six boolean questions in ctxwindow/, router/, settingscompose/
+# GH-1785: the boolean questions in ctxwindow/, router/, settingscompose/
 # and agyadapter/ that still spelled existence, directory-ness or symlink-ness
 # out of os.Stat/os.Lstat with both answers discarded: Migrate's state
 # directory gate, migrateLocked's cache directory scan, Dispatch's cwd gate,
-# hasPoolRegistry's pools.json gate, refuseSymlinks' linked-conf gate and
+# refuseSymlinks' linked-conf gate and
 # syncExistingStrictAuthSymlinks' isolated-gemini-dir gate. One definition
 # each: paths.IsDir, paths.Lexists, paths.Exists, paths.IsSymlink — every
 # predicate answers false exactly where the discarded Stat/Lstat answered an
@@ -1703,16 +1703,11 @@ def test_the_five_lstat_replacements_stand_issue_1780(path, fixed, original, fun
                  '\t\t\tif _, err := os.Lstat(c); err == nil {',
                  "migrateLocked",
                  id="migrate-locked-cache-dir-scan"),
-    pytest.param("router/run.go",
+    pytest.param("router/dispatch.go",
                  '\tif !paths.IsDir(cwd) {',
                  '\tif fi, err := os.Stat(cwd); err != nil || !fi.IsDir() {',
                  "Dispatch",
                  id="dispatch-cwd-dir-gate"),
-    pytest.param("router/pools.go",
-                 '\treturn paths.Exists(poolsPath())',
-                 '\t_, err := os.Stat(poolsPath())\n\treturn err == nil',
-                 "hasPoolRegistry",
-                 id="pools-registry-exists-gate"),
     pytest.param("settingscompose/compose.go",
                  '\t\tif paths.IsSymlink(join(profileDir, name)) {',
                  '\t\tif fi, err := os.Lstat(join(profileDir, name)); err == nil && fi.Mode()&os.ModeSymlink != 0 {',

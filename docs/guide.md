@@ -896,121 +896,91 @@ refusal or server error also carries `gateway_probe_error` with the HTTP `status
 
 ## Subagent router
 
-The subagent router (`ccmorph router`) is opt-in and off by default. When enabled,
-new `ccmorph run` sessions automatically route Claude Code `Agent` subagent calls
-whose `model` is left unset across your configured profiles — keeping subagents
-native inside Claude Code and leaving explicit `--model` or pinned agent calls
-untouched.
+The subagent router (`ccmorph router`) is disabled by default. When enabled,
+new `ccmorph run` sessions route Claude Code `Agent` subagent calls across
+your configured profiles. Every enabled route passes `Authorize` policy checks
+(`disabled`, `advisor_only`, and tier ceiling) — including aliases, `model=`,
+agent frontmatter, and profile-only pins, even on `free` profiles.
 
-### Explicit per-call pinning on native `Agent`
+There is no implicit fallback to the parent session. Missing eligible
+candidates or a configured classifier/decider failure deny the route (fail
+closed).
 
-When a Claude Code session needs a specific `(profile, model, effort)` for one
-native `Agent` call — including non-alias gateway models or `subagent_type: "fork"`
-— put a `@ccmorph` directive on the first line of `prompt`:
+### Directives on native `Agent`
+
+Put a `@ccmorph` directive on the first line of `prompt` (`PreToolUse` strips it
+before the subagent sees the prompt):
 
 ```
-@ccmorph <profile>[/<model>] [effort=<level>]
+@ccmorph <profile>/<model> [effort=<level>]
 
 <task prompt>
 ```
 
-Key=value forms (`@ccmorph profile=... model=... effort=...`) are also accepted,
-and `effort` may be passed via Claude Code's native `Agent` `effort` parameter.
-`PreToolUse` strips the directive line before the subagent sees the prompt, routes
-the subagent through the session's native alias, RC edge, or launcher agent proxy,
-and fails closed (`deny` / 502) if the requested profile cannot be served — an
-explicit pin never silently falls back to another profile or model, and works even
-when automatic routing is turned off.
+- Only a **full explicit** `@ccmorph <profile>/<model>` bypasses `Authorize`
+  policy (`disabled`, `advisor_only`, tier ceiling), and it must still be
+  served — otherwise it fails closed (`deny` / 502) without falling back.
+- A profile-only pin (`@ccmorph <profile>`), alias, `model=`, or agent
+  frontmatter remains subject to `Authorize` policy, even on `free` profiles.
+- A domain/tier hint (`@ccmorph <domain>[/<tier>] [effort=<level>]`, or
+  `domain=... tier=... effort=...`) steers automatic selection and skips the
+  classifier when provided. Tiered domains (`code`, `mechanical`) accept
+  `small`, `mid`, or `top`; flat domains (`writing`, `vision`, `design`,
+  `search`) reject a tier.
+- Directives apply only while routing is enabled.
 
-To steer the automatic router without pinning a specific profile or model (skipping
-the task classifier), put a domain/tier hint on the first line of `prompt`:
+### Configuration and control
 
-```
-@ccmorph <domain>[/<tier>] [effort=<level>]
-
-<task prompt>
-```
-
-Key=value forms (`@ccmorph domain=... [tier=...] [effort=...]`) are also accepted.
-Tiered domains (`code`, `mechanical`) accept `small`, `mid`, or `top`; flat domains
-(`writing`, `vision`, `design`, `search`) reject a tier. `PreToolUse`
-strips the directive line before the subagent sees the prompt.
-
-### Prerequisites
-
-Add at least two profiles first (for example, a Claude subscription plus a free
-gateway or a cheap API-key provider):
-
-```sh
-ccmorph add main       # e.g. Claude subscription
-ccmorph add freegw     # e.g. free or internal gateway (API key + custom endpoint)
-ccmorph add deepseek   # e.g. low-cost API key
-```
-
-### Quick setup
-
-Run the interactive setup wizard:
-
-```sh
-ccmorph router setup
-```
-
-`setup` walks through three steps:
-
-1. **Profile classes & roles.** Confirm each profile's class (`subscription`,
-   `free`, `budget`, or `api`), mark your interactive profile `reserved` so
-   subagents never consume its quota, or disable profiles you want kept out of
-   routing. Custom-endpoint gateways default to `api`; type `free` during setup
-   if a gateway costs you nothing.
-2. **Task classifier (optional).** Pick any API-key profile (for example a fast
-   Haiku or Flash endpoint) to classify task kind/tier and label unknown model
-   IDs over the standard Anthropic Messages API. Choose `0` to stay offline
-   with built-in keyword rules at zero cost.
-3. **Enable & verify.** Writes `~/.config/ccmorph/router.json`, turns routing
-   on for future sessions, and prints `ccmorph router status`.
-
-### Non-interactive setup
-
-Every setting is scriptable without editing `router.json` by hand:
+All router configuration lives in `~/.config/ccmorph/router.json` (mode `0600`).
+Configure profiles and toggle routing from the CLI:
 
 ```sh
 ccmorph router set freegw --class free
 ccmorph router set main --reserved
-ccmorph router set --classifier deepseek:deepseek-chat   # or "off" for keyword rules
+ccmorph router set --classifier deepseek:deepseek-chat
 ccmorph router off backup
 ccmorph router on
 ```
 
-To revert a profile's class override back to its `.conf` default, pass
-`--class auto`. To unreserve a profile, pass `--no-reserved`.
+To revert a profile's class override to its `.conf` default, pass
+`--class auto`. To unreserve a profile, pass `--no-reserved`. Unknown profile
+classes default to `api`. Turn routing off anytime with `ccmorph router off`, or
+toggle one profile with `ccmorph router on <profile>` /
+`ccmorph router off <profile>`.
 
-### Checking and tuning
+When configured, `"decider"` in `router.json` takes precedence over
+`"classifier"`. If a configured classifier or decider fails, routing denies
+rather than falling back to keyword rules.
+
+### Checking and headless dispatch
 
 ```sh
 ccmorph router status
 ccmorph router dispatch --dry-run --explain "fix the bug in auth handler"
-ccmorph router report
-ccmorph router report accept <route-id> pass --by "tests passed"
 ```
 
-- `status` shows every profile's class, quota runway `R` and shadow price `λ`
-  (`R >= 1` = behind pace, `λ = 0`; `R < 1` = ahead of pace, `λ = 1 - R`),
-  reading age, and a read-only preview pick (pass `--refresh` to sweep live).
-- `dispatch --dry-run --explain` shows the classified kind/tier, shortlisted
-  candidates, and why other models were skipped, without running a worker.
-- `report` summarizes recent routes, pass/error rates, and route IDs for
-  `router report accept`.
-- Turn routing off anytime with `ccmorph router off`, or toggle one profile
-  with `ccmorph router on <profile>` / `ccmorph router off <profile>`.
-- Providers whose quota splits into disjoint pools (for example `agy`'s
-  `agy:claude` and `agy:gemini` pools) appear as separate router profiles: each
-  pool tracks its own pace and backoff and can be toggled (`on`/`off`), reserved,
-  or pinned (`--profile agy:gemini`) independently while still running through
-  the underlying profile.
+- `status` shows each profile's class, direct profile/model quota windows,
+  runway `R` and shadow price `λ` (`R >= 1` behind pace → `λ = 0`; `R < 1`
+  ahead of pace → `λ = clamp(1 - R, 0, 1)`; `free` → `λ = 0`; `api` and unread
+  `budget` → `λ = 1`), reading age, and a read-only preview pick (`--refresh`
+  sweeps live). There is no pool reconciliation.
+- `dispatch --dry-run --explain` shows the classified domain/tier, shortlisted
+  candidates, and skip reasons without launching a worker.
+- `dispatch` runs headlessly with `--strict-mcp-config` and `disableAllHooks`
+  enabled, rejects child overrides, and retries preflight failures only at the
+  same or lower tier.
+- Outcomes append to `outcomes.jsonl`. Runtime health and tri-state
+  `image_gen`/`vision` capability entries (7-day cache) live in a single atomic
+  `state.json` map with TTL expiry and no probe leases.
 
-All router configuration lives in `~/.config/ccmorph/router.json` (mode `0600`).
-Advanced users running a custom typed-decision HTTP service can set `"decider"`
-in `router.json`; when present, `"decider"` takes precedence over `"classifier"`.
+### Scoring and benchmarks
+
+- Benchmarks load from the shipped `share/benchmarks.json` snapshot, with
+  optional local file or URL overrides (`--benchmarks-file PATH`,
+  `--benchmarks-url URL`).
+- Candidate scoring combines `price` (scaled by `λ`), `time`, `cold`, and
+  `family`. Candidates within `tieBand` of the best score form a tie band,
+  broken by bounded UCB exploration within ties.
 
 ## What is isolated, and what is shared
 

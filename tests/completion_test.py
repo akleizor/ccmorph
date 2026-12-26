@@ -78,6 +78,9 @@ def test_tab_after_a_profile_verb_offers_the_profile_names(home, verb):
     ("ccmorph models ", sorted(["price", "context", "probe", *PROFILES])),
     ("ccmorph models context ", PROFILES),
     ("ccmorph models probe ", PROFILES),
+    ("ccmorph router ", ["dispatch", "hook", "off", "on", "set", "status", "task"]),
+    ("ccmorph router dispatch ", ["--domain", "--lang", "--tier"]),
+    ("ccmorph router task ", ["--domain", "--lang", "--tier"]),
     ("ccmorph set work ", ["effort", "model"]),
     ("ccmorph run work --add-dir ", ["<files>"]),
 ])
@@ -106,11 +109,6 @@ def test_compinit_binds_the_function_to_the_ccmorph_command(home):
     assert proc.stdout.strip() == "_ccmorph"
 
 
-def test_router_completion_includes_registered_split_pools(home, tmp_path):
-    pools_dir = tmp_path / ".local/state/ccmorph/router"
-    pools_dir.mkdir(parents=True)
-    (pools_dir / "pools.json").write_text(
-        '{\n  "agy:claude": {\n    "conf": "agy"\n  },\n  "agy:gemini": {\n    "conf": "agy"\n  }\n}\n'
-    )
+def test_router_completion_lists_profiles(home):
     for sub in ("on", "off", "set"):
-        assert offered(home, f"ccmorph router {sub} ") == sorted([*PROFILES, "agy:claude", "agy:gemini"])
+        assert offered(home, f"ccmorph router {sub} ") == sorted(PROFILES)

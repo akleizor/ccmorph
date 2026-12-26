@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"sort"
@@ -262,6 +263,13 @@ func TestQuota(t *testing.T) {
 		if p.Error != "plan usage needs a Claude account profile (ccmorph add)" || p.Windows == nil {
 			t.Fatalf("token entry %+v", p)
 		}
+	}
+	entries, unread := ReadEntries(strings.NewReader(in))
+	if unread {
+		t.Fatal("ReadEntries reported unread for clean Claude profiles")
+	}
+	if !reflect.DeepEqual(entries, doc.Profiles) {
+		t.Fatalf("ReadEntries mismatch:\n got %+v\nwant %+v", entries, doc.Profiles)
 	}
 }
 

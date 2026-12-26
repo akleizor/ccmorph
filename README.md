@@ -21,11 +21,10 @@
   and `ccmorph profile` answers from the prompt.
 - **Any endpoint.** Gateways that do not speak Anthropic's API are translated
   automatically through a per-launch adapter.
-- **Model router.** `ccmorph router setup` configures and enables subagent
-  routing across your profiles — minimizing expected cost per passed task across
-  free gateways, subscriptions behind pace, and paid API keys. Off by default;
-  `ccmorph router status` shows each profile's standing, and see
-  [Subagent router](docs/guide.md#subagent-router) for full setup.
+- **Model router.** Opt-in subagent routing across your profiles (disabled by
+  default). `ccmorph router on` enables it, `ccmorph router status` shows each
+  profile's standing, and every enabled route passes `Authorize` policy checks.
+  See [Subagent router](docs/guide.md#subagent-router).
 - **Cost per profile.** Every gateway turn leaves a receipt with the billed cost;
   [ccusage](https://github.com/ccusage/ccusage) turns them into daily reports.
 - **Leaves `claude` alone.** No wrapper, no patch: native arguments pass through.
@@ -135,7 +134,7 @@ ccmorph set <profile> model -i     # save a default model, chosen from the endpo
 ccmorph inspect [<profile>]        # effective settings and where each came from
 ccmorph doctor [<profile>]         # check why a profile is not working
 ccmorph quota [<profile>] [--json] # every profile's plan usage, spend and API balance
-ccmorph router on                  # spread subagents across your profiles (off by default)
+ccmorph router on                  # route subagents across your profiles (disabled by default)
 ```
 
 To switch a running session, type in the Claude Code prompt:
