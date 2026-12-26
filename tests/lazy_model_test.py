@@ -50,12 +50,14 @@ class Gateway(BaseHTTPRequestHandler):
 class Rig:
     """One shim in front of one fake gateway, with a fake adapter."""
 
-    def __init__(self, tmp, models=(), model_map=None, ok_model=None):
+    def __init__(self, tmp, models=(), model_map=None, ok_model=None, adapter=None):
         self.state = Path(tmp) / "state"
         self.log = Path(tmp) / "adapter.log"
-        adapter = Path(tmp) / "adapter"
-        adapter.write_text(ADAPTER)
-        adapter.chmod(0o755)
+        if adapter is None:
+            adapter = Path(tmp) / "adapter"
+            adapter.write_text(ADAPTER)
+            adapter.chmod(0o755)
+        adapter = Path(adapter)
         self.gateway = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
         self.gateway.received, self.gateway.catalogue_reads = [], 0
         threading.Thread(target=self.gateway.serve_forever, daemon=True).start()
@@ -89,6 +91,18 @@ class Rig:
         with response:
             response.read()
             return response.status
+
+    def refusal(self, path, body, key="key"):
+        """The error message of a request the shim refuses."""
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=body,
+                                     headers={"x-api-key": key})
+        try:
+            with self.opener.open(req, timeout=HANG_TIMEOUT) as response:
+                response.read()
+        except urllib.error.HTTPError as error:
+            with error:
+                return json.loads(error.read())["error"]["message"]
+        raise AssertionError("request was not refused")
 
     @property
     def prepared(self):
@@ -170,3 +184,31 @@ def test_unknown_model_prepared_once_before_forwarding(rig):
     assert request('bad')[0] == 400
     assert request('bad')[0] == 400  # failures can recover on a later request
     assert r.prepared == ['new', 'bad', 'bad'] and len(r.gateway.received) == 3
+
+
+def test_mid_session_symlinked_adapter_upgrade_names_restart(rig, tmp_path):
+    old, new, ran = tmp_path / "old-core", tmp_path / "new-core", tmp_path / "new-ran"
+    old.write_text(ADAPTER)
+    old.chmod(0o755)
+    new.write_text(f'#!/bin/sh\necho ran > "{ran}"\nexit 0\n')
+    new.chmod(0o755)
+    link = tmp_path / "ccmorph-core"
+    link.symlink_to(old)
+    r = rig(adapter=link)
+    link.unlink()
+    link.symlink_to(new)
+    msg = r.refusal("/v1/messages", b'{"model":"claude-opus-5-6","messages":[]}')
+    assert "update" in msg.lower() and "restart" in msg.lower()
+    assert "gateway availability" not in msg
+    assert not ran.exists()
+
+
+def test_failed_prepare_surfaces_adapter_stderr(rig, tmp_path):
+    adapter = tmp_path / "noisy-adapter"
+    adapter.write_text('#!/bin/sh\n'
+                       'echo "ccmorph-adapter: model is not advertised by this gateway" >&2\n'
+                       'exit 1\n')
+    adapter.chmod(0o755)
+    r = rig(adapter=adapter)
+    msg = r.refusal("/v1/messages", b'{"model":"claude-opus-5-6","messages":[]}')
+    assert "not advertised by this gateway" in msg
