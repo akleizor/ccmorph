@@ -352,7 +352,7 @@ func TestAJoiningLauncherCanNameItsSharedAdapter(t *testing.T) {
 		t.Fatalf("the second launcher must join the first's adapter: pids %d and %d", first.adapter, second.adapter)
 	}
 	// Each launcher keeps exactly one hold, on the one adapter's users file.
-	users := AdapterBase(root, "gw", AdapterKey("gw", "m", conf, core)) + ".users"
+	users := AdapterBase(root, "gw", AdapterKey("gw", conf, core)) + ".users"
 	sessionHoldOf(t, first.cmd.Process.Pid, users)
 	sessionHoldOf(t, second.cmd.Process.Pid, users)
 	tab := ProcessTable()
@@ -414,7 +414,7 @@ func TestASessionHoldDiesWithItsLauncher(t *testing.T) {
 	}
 	first := startAdapterLauncher(t, core, root, "gw", conf)
 	second := startAdapterLauncher(t, core, root, "gw", conf)
-	users := AdapterBase(root, "gw", AdapterKey("gw", "m", conf, core)) + ".users"
+	users := AdapterBase(root, "gw", AdapterKey("gw", conf, core)) + ".users"
 	hold := sessionHoldOf(t, second.cmd.Process.Pid, users)
 
 	second.kill() // no release runs: the pipe is the only thing that can end the hold

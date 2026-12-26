@@ -260,8 +260,8 @@ func (l *launcher) adapterStart(name, model string) bool {
 		l.adapterPID, l.adapterPort, l.adapterProfile, l.guardedAdapterStop = pid, port, name, stop
 		return true
 	}
-	// The adapter is shared by every session of this profile and model: joined
-	// when one runs, started when none does, and held until adapterStop.
+	// The adapter is shared by every session of this profile: joined when one
+	// runs, started when none does, and held until adapterStop.
 	sa, ok := util.AcquireAdapter(bin, filepath.Join(l.dir, "auth"), name, model, l.conf(name), os.Stderr)
 	if !ok {
 		// A refusal the adapter worded itself — the cause and the one command

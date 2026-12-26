@@ -164,7 +164,7 @@ func TestTargetReloadDefersReleaseWhileRequestInFlight(t *testing.T) {
 
 	// Capture the underlying target entry for v1 before rewriting conf.
 	h.mu.Lock()
-	e1 := h.targets["tokprof\x00claude-sonnet-5-5"]
+	e1 := h.targets["tokprof"]
 	h.mu.Unlock()
 	if e1 == nil || e1.inFlight != 1 {
 		t.Fatalf("e1=%+v, want inFlight=1", e1)

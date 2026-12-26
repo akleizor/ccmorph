@@ -13,13 +13,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
-// A gateway profile's adapter is shared by every session that asks for the same
-// thing: one adapter per (profile, model, conf content, core binary), however
-// many sessions run on it. The mechanism is the shared bridge's: a mutex file, a
+// A gateway profile's adapter is shared by every session on that profile: one
+// adapter per (profile, conf content, core binary), however many sessions or
+// models run on it (the adapter's shim prepares newly requested models on
+// demand). The mechanism is the shared bridge's: a mutex file, a
 // users file every session holds LOCK_SH on, and a record naming the adapter.
 // The last session out stops the adapter; one that dies without releasing —
 // SIGKILL, a crash — leaves an adapter that notices, by itself, that nobody holds
@@ -96,16 +96,17 @@ func AdapterFiles(root, name string) []string {
 }
 
 // AdapterKey is everything that makes two adapters identical: the profile, the
-// bare model id, the profile's conf (a rotated key or base_url is a new
-// adapter) and the core binary (an upgrade is a new adapter).
-func AdapterKey(name, model, confPath, core string) string {
+// profile's conf (a rotated key or base_url is a new adapter) and the core
+// binary (an upgrade is a new adapter). One adapter serves every model on the
+// profile.
+func AdapterKey(name, confPath, core string) string {
 	h := sha256.New()
 	conf, _ := os.ReadFile(confPath)
 	identity := core
 	if fi, err := os.Stat(core); err == nil {
 		identity += fmt.Sprintf(" %d %d", fi.ModTime().UnixNano(), fi.Size())
 	}
-	for _, part := range []string{name, modelid.TrimWindowMarker(model), string(conf), identity} {
+	for _, part := range []string{name, string(conf), identity} {
 		fmt.Fprintf(h, "%d:%s\n", len(part), part)
 	}
 	return hex.EncodeToString(h.Sum(nil))[:16]
@@ -155,12 +156,12 @@ func stopProcess(pid int) {
 	}
 }
 
-// AcquireAdapter returns the running adapter for (name, model) or starts one,
-// and holds this session's use of it until Release. The result's Port/Native/
-// Refused say what `util adapter-start` would have printed; ok is false when
-// the adapter did not start (its reason is already on errw). Its hold names the
-// profile `ccmorph hop` reports for the session, so it is the session launcher's
-// own profile that may call this.
+// AcquireAdapter returns the running adapter for name or starts one (preparing
+// model on cold start), and holds this session's use of it until Release. The
+// result's Port/Native/Refused say what `util adapter-start` would have printed;
+// ok is false when the adapter did not start (its reason is already on errw).
+// Its hold names the profile `ccmorph hop` reports for the session, so it is
+// the session launcher's own profile that may call this.
 func AcquireAdapter(core, root, name, model, confPath string, errw io.Writer) (*SharedAdapter, bool) {
 	return acquireAdapter(core, root, name, model, confPath, holdSession, errw)
 }
@@ -174,7 +175,7 @@ func AcquireAdapterForSubagent(core, root, name, model, confPath string, errw io
 }
 
 func acquireAdapter(core, root, name, model, confPath string, role holdRole, errw io.Writer) (*SharedAdapter, bool) {
-	base := AdapterBase(root, name, AdapterKey(name, model, confPath, core))
+	base := AdapterBase(root, name, AdapterKey(name, confPath, core))
 	a := &SharedAdapter{sharedDaemon: sharedDaemon{state: base}, Log: base + ".log", role: role}
 	if os.MkdirAll(root, 0o700) != nil {
 		fmt.Fprintf(errw, "ccmorph: '%s': could not create %s.\n", name, root)

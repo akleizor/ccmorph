@@ -39,9 +39,10 @@ type heldBridge struct {
 }
 
 type resolvedHolds struct {
-	sa     *util.SharedAdapter
-	sb     *util.SharedBridge
-	sbAuth string
+	sa      *util.SharedAdapter
+	sb      *util.SharedBridge
+	sbAuth  string
+	gateway bool
 }
 
 type agentHop struct {
@@ -60,9 +61,9 @@ type confStamp struct {
 	size  int64
 }
 
-// target is one profile and model's resolution, made once: requests for it
-// wait on the first, and a failure is kept a while so a broken profile is not
-// retried by every request of a busy agent.
+// target is one profile's resolution, made once: requests for it wait on the
+// first, and a failure is kept a while so a broken profile is not retried by
+// every request of a busy agent.
 type target struct {
 	once     sync.Once
 	t        agentproxy.Target
@@ -70,6 +71,7 @@ type target struct {
 	at       time.Time
 	stamp    confStamp           // <profile>.conf mtime+size: edits evict the cached target
 	sub      bool                // a subscription token, which its own sessions refresh in place
+	gateway  bool                // a non-native gateway profile: validate per-pick AdapterModel
 	sa       *util.SharedAdapter // its gateway adapter: a dead one evicts the cached target
 	sb       *util.SharedBridge  // its provider bridge: a dead one evicts the cached target
 	sbAuth   string              // the provider bridge's auth dir, for Release on eviction
@@ -406,14 +408,20 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		if native {
 			return t, holds, nil
 		}
-		// The adapter is the one every session of this profile and model shares,
-		// held for this session until it ends. It is a subagent's route, not the
+		// The adapter is shared by every session and model on this profile, held
+		// for this session until it ends. It is a subagent's route, not the
 		// profile this session runs on, so its hold must never answer `ccmorph hop`
 		// for the session (#1022). Resolve tier aliases and profile default model=
-		// before acquiring so the adapter never probes a bare alias like "opus".
-		adapterModel, err := t.Spec().AdapterModel(pick)
-		if err != nil {
-			return agentproxy.Target{}, holds, err
+		// before acquiring so a cold-start adapter never probes a bare alias like
+		// "opus"; per-pick Strict validation runs outside the per-profile cache.
+		hint := agentproxy.Pick{Word: pick.Word, Model: pick.Model}
+		adapterModel, _ := t.Spec().AdapterModel(hint)
+		if modelid.IsTier(adapterModel) {
+			hint.Model = ""
+			adapterModel, _ = t.Spec().AdapterModel(hint)
+			if modelid.IsTier(adapterModel) {
+				adapterModel = ""
+			}
 		}
 		sa, ok := util.AcquireAdapterForSubagent(core, filepath.Join(dir, "auth"), pick.Word, adapterModel, filepath.Join(dir, pick.Word+".conf"), io.Discard)
 		if !ok {
@@ -434,12 +442,13 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		if port != "" { // else the endpoint serves this model as it is
 			t.Base = &url.URL{Scheme: "http", Host: "127.0.0.1:" + port}
 		}
+		holds.gateway = true
 		return t, holds, nil
 	}
 	return func(pick agentproxy.Pick) (agentproxy.Target, error) {
-		// A gateway's adapter is started for one model (its translator is the
-		// model's), so a target is one profile and model.
-		id := pick.Word + "\x00" + pick.Model
+		// One shared adapter serves every model on a profile (its shim prepares
+		// newly requested models on demand), so a target is one profile.
+		id := pick.Word
 		confPath := filepath.Join(dir, pick.Word+".conf")
 		st, statErr := os.Stat(confPath)
 		var (
@@ -500,15 +509,21 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		e.once.Do(func() {
 			t, holds, err := resolve(pick)
 			h.mu.Lock()
-			e.t, e.err, e.at, e.sub, e.sa, e.sb, e.sbAuth = t, err, time.Now(), t.OAuth != "", holds.sa, holds.sb, holds.sbAuth
+			e.t, e.err, e.at, e.sub, e.gateway, e.sa, e.sb, e.sbAuth = t, err, time.Now(), t.OAuth != "", holds.gateway, holds.sa, holds.sb, holds.sbAuth
 			h.mu.Unlock()
 		})
 		h.mu.Lock()
-		t, err := e.t, e.err
+		t, err, gateway := e.t, e.err, e.gateway
 		h.mu.Unlock()
 		if err != nil {
 			releaseUse()
 			return agentproxy.Target{}, err
+		}
+		if gateway {
+			if _, err := t.Spec().AdapterModel(pick); err != nil {
+				releaseUse()
+				return agentproxy.Target{}, err
+			}
 		}
 		t.Release = releaseUse
 		return t, nil
