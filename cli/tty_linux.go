@@ -33,3 +33,22 @@ func winsize(fd int) (int, int) {
 	}
 	return int(ws.Row), int(ws.Col)
 }
+
+// foregroundPgrp is the terminal's foreground process group.
+func foregroundPgrp(fd int) (int32, error) {
+	var pgrp int32
+	_, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.TIOCGPGRP, uintptr(unsafe.Pointer(&pgrp)))
+	if e != 0 {
+		return 0, e
+	}
+	return pgrp, nil
+}
+
+// setForegroundPgrp gives the terminal's foreground to pgid.
+func setForegroundPgrp(fd int, pgid int32) error {
+	_, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.TIOCSPGRP, uintptr(unsafe.Pointer(&pgid)))
+	if e != 0 {
+		return e
+	}
+	return nil
+}
