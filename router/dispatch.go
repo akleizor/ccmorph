@@ -145,6 +145,8 @@ func (p *launchPolicy) run(ctx context.Context, c Config, r Request, pick *Optio
 			w.answer = w.out
 		}
 		switch cf.Cause {
+		case CauseBudgetExceeded:
+			w.status = ExitBudgetExceeded
 		case CauseRefusal:
 			w.status = ExitRefusal
 		case CauseTransient:
