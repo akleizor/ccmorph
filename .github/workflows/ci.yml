@@ -352,26 +352,9 @@ jobs:
                    tests/ccmorph_test.zsh tests/install_test.zsh; do
             zsh -n "$f"
           done
-          # The two groups are independent (isolated homes, like the Linux suites
-          # matrix runs separately), so they overlap on the one macOS VM. Each
-          # group's output lands in its own log; both are printed whether or not
-          # the group passed, and the step fails on either group's exit code —
-          # a plain `A && B` under bash -e would hide a failing A from the step.
-          (CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh && zsh tests/cli_configure_test.zsh) \
-            >"$RUNNER_TEMP/ccm-zsh-launch.log" 2>&1 &
-          launch_pid=$!
-          CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh >"$RUNNER_TEMP/ccm-zsh-install.log" 2>&1 &
-          install_pid=$!
-          rc_launch=0; wait "$launch_pid" || rc_launch=$?
-          rc_install=0; wait "$install_pid" || rc_install=$?
-          echo "== launch group output (exit $rc_launch) =="
-          cat "$RUNNER_TEMP/ccm-zsh-launch.log"
-          echo "== install suite output (exit $rc_install) =="
-          cat "$RUNNER_TEMP/ccm-zsh-install.log"
-          if [ "$rc_launch" -ne 0 ] || [ "$rc_install" -ne 0 ]; then
-            echo "::error::zsh suites failed (launch exit $rc_launch, install exit $rc_install)"
-            exit 1
-          fi
+          CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh
+          zsh tests/cli_configure_test.zsh
+          CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         if: needs.plan.outputs.run_python == 'true'
         with:
