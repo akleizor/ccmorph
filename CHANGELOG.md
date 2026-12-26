@@ -7,6 +7,13 @@
 
 ## Unreleased
 
+## v0.6.62 — 2026-12-26
+
+### Fixed
+
+- `router`, `quota`: skip redundant local usage-store scans when `quota.json` already provides `Spend` or `Error`, and batch fallback reads into a single `quota.MonthSpends()` pass while keeping `quota.MonthSpendUSD()` zero-copy on `agentproxy`'s per-request `BudgetGate` path (#1947).
+- `agentproxy`, `cli`: release idle subagent `SharedAdapter` holds after 10 minutes of inactivity while keeping in-flight targets alive (#1939).
+
 ## v0.6.61 — 2026-12-26
 
 ### Changed
