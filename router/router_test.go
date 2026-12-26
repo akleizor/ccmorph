@@ -331,3 +331,107 @@ func TestResolveSkipsDeciderForKnownTierModels(t *testing.T) {
 		t.Fatalf("known-tier Claude model must not trigger decider model calls, got %d", modelCalls)
 	}
 }
+
+func TestAdvisorOnlyMatchesModelNameNotTierAlias(t *testing.T) {
+	benchPath := filepath.Join(t.TempDir(), "benchmarks.json")
+	if err := os.WriteFile(benchPath, []byte(`{"models":[{"id":"claude-sonnet-5-5","eng":34},{"id":"workhorse-1","eng":40}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		Enabled:        true,
+		AdvisorOnly:    []string{"fable"},
+		BenchmarksFile: benchPath,
+		Profiles: map[string]Policy{
+			"gateway": {Class: "free"},
+			"first":   {Class: "free"},
+		},
+	}
+	hookSetup(t, cfg, map[string]string{
+		"gateway": "type=proxy\nbase_url=https://gateway.test\nmodel=vendor/workhorse-1\n" +
+			"env.ANTHROPIC_DEFAULT_FABLE_MODEL=vendor/workhorse-1\n" +
+			"env.ANTHROPIC_DEFAULT_OPUS_MODEL=vendor/workhorse-1\n" +
+			"env.ANTHROPIC_DEFAULT_SONNET_MODEL=vendor/workhorse-1\n" +
+			"env.ANTHROPIC_DEFAULT_HAIKU_MODEL=vendor/workhorse-1\n",
+		"first": "type=apikey\napi_key=test-key\n",
+	})
+	d, err := Resolve(cfg, &Request{prompt: "fix bug", domain: "code", tier: "mid", preview: true, noJudge: true})
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	var sawGateway, sawFable bool
+	for _, o := range d.Shortlist {
+		if o.key() == "gateway/vendor/workhorse-1" {
+			sawGateway = true
+		}
+		if o.Model == "fable" {
+			sawFable = true
+		}
+	}
+	if !sawGateway {
+		t.Fatalf("gateway model bound to FABLE alias must not be blocked by advisor_only; shortlist=%+v dropped=%v", d.Shortlist, d.Dropped)
+	}
+	if sawFable {
+		t.Fatalf("actual fable model must still be blocked by advisor_only; shortlist=%+v", d.Shortlist)
+	}
+}
+
+func TestResolveSkipsDeciderForIneligibleAndBelowFloorModels(t *testing.T) {
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			State map[string]string `json:"state"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if m := body.State["model"]; m != "" {
+			seen = append(seen, m)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"answers": map[string]any{
+				"tier":      map[string]string{"choice": "mid"},
+				"vision":    map[string]string{"choice": "no"},
+				"image_gen": map[string]string{"choice": "no"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	benchPath := filepath.Join(t.TempDir(), "benchmarks.json")
+	benchData := `{"models":[
+		{"id":"claude-sonnet-5-5","eng":50},
+		{"id":"eligible-model","eng":55},
+		{"id":"weak-model","eng":10},
+		{"id":"disabled-prof-model","eng":60},
+		{"id":"banned-model","eng":60},
+		{"id":"astra-advisor","eng":60}
+	]}`
+	if err := os.WriteFile(benchPath, []byte(benchData), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		Enabled:        true,
+		Decider:        &judge{URL: srv.URL},
+		BenchmarksFile: benchPath,
+		DisabledModels: []string{"banned-model"},
+		AdvisorOnly:    []string{"astra"},
+		Profiles: map[string]Policy{
+			"live": {Class: "free"},
+			"off":  {Class: "free", Disabled: true},
+		},
+	}
+	hookSetup(t, cfg, map[string]string{
+		"live": "type=proxy\nbase_url=https://live.test\nmodel=eligible-model\n" +
+			"discovered_models=eligible-model:128000,weak-model:128000,banned-model:128000,astra-advisor:128000\n",
+		"off": "type=proxy\nbase_url=https://off.test\nmodel=disabled-prof-model\n",
+	})
+	req := Request{prompt: "fix bug", domain: "code", tier: "mid", preview: true}
+	d, err := Resolve(cfg, &req)
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	if d.Pick == nil || d.Pick.key() != "live/eligible-model" {
+		t.Fatalf("unexpected pick: %+v", d.Pick)
+	}
+	if len(seen) != 1 || seen[0] != "eligible-model" {
+		t.Fatalf("decider must only classify eligible above-floor models, got %v", seen)
+	}
+}

@@ -56,11 +56,62 @@ func (o Option) matches(m string) bool {
 func (o Option) blocked(list []string, fragment bool) bool {
 	base, _ := util.StripAgyEffortSuffix(o.Model)
 	for _, v := range list {
-		if v != "" && (o.matches(v) || strings.EqualFold(base, v) || fragment && strings.Contains(strings.ToLower(o.Model), strings.ToLower(v))) {
+		if v == "" {
+			continue
+		}
+		if fragment {
+			if strings.Contains(strings.ToLower(o.Model), strings.ToLower(v)) {
+				return true
+			}
+			continue
+		}
+		if o.matches(v) || strings.EqualFold(base, v) {
 			return true
 		}
 	}
 	return false
+}
+
+// staticDrop evaluates policy checks that do not depend on o.Label.
+func staticDrop(c Config, r Request, o *Option) string {
+	o.Effort = r.effort
+	p, e := c.Profiles[o.Profile], r.entries[o.Profile]
+	pace(o, e, r.now)
+	switch {
+	case !slices.Contains([]string{"sub", "token", "proxy", "apikey", "provider"}, o.kind):
+		return "unsupported profile"
+	case r.exclude[o.key()] || e.GatewayProbeError != nil && e.GatewayProbeError.Status == 401,
+		strings.Contains(e.Error, "401") || strings.Contains(e.Error, "not signed in") || quota.BalanceDepleted(e.Balance):
+		return "unavailable"
+	case r.state[o.Profile].Until > r.now || r.state[o.key()].Until > r.now || r.state[o.key()+"/"+o.Effort].Until > r.now:
+		return "backoff"
+	case o.spent:
+		return "spent"
+	case r.fullPin && r.profile != "" && r.model != "":
+		return ""
+	case p.Disabled:
+		return "disabled"
+	case p.Reserved:
+		return "reserved"
+	case o.blocked(p.DisabledModels, false) || o.blocked(c.DisabledModels, false):
+		return "disabled model"
+	case o.blocked(c.AdvisorOnly, true):
+		return "advisor only"
+	}
+	return ""
+}
+
+func eligibleForLabel(c Config, r Request, o Option) bool {
+	if r.profile != "" && o.Profile != r.profile || r.model != "" && !o.matches(r.model) {
+		return false
+	}
+	if staticDrop(c, r, &o) != "" {
+		return false
+	}
+	if only, limited := c.Only[r.tier]; limited && !slices.Contains(only, o.Model) {
+		return false
+	}
+	return true
 }
 
 // Authorize is the only producer of eligible routes. Only the directive
@@ -77,39 +128,20 @@ func Authorize(c Config, r Request) ([]Option, []string) {
 		if r.profile != "" && o.Profile != r.profile || r.model != "" && !o.matches(r.model) || r.family != "" && o.Family != r.family {
 			continue
 		}
-		o.Effort = r.effort
-		p, e := c.Profiles[o.Profile], r.entries[o.Profile]
-		pace(&o, e, r.now)
-		reason := ""
-		switch {
-		case !slices.Contains([]string{"sub", "token", "proxy", "apikey", "provider"}, o.kind):
-			reason = "unsupported profile"
-		case r.exclude[o.key()] || e.GatewayProbeError != nil && e.GatewayProbeError.Status == 401,
-			strings.Contains(e.Error, "401") || strings.Contains(e.Error, "not signed in") || quota.BalanceDepleted(e.Balance):
-			reason = "unavailable"
-		case r.state[o.Profile].Until > r.now || r.state[o.key()].Until > r.now || r.state[o.key()+"/"+o.Effort].Until > r.now:
-			reason = "backoff"
-		case o.spent:
-			reason = "spent"
-		case r.fullPin && r.profile != "" && r.model != "":
-		case p.Disabled:
-			reason = "disabled"
-		case p.Reserved:
-			reason = "reserved"
-		case o.blocked(p.DisabledModels, false) || o.blocked(c.DisabledModels, false):
-			reason = "disabled model"
-		case o.blocked(c.AdvisorOnly, true):
-			reason = "advisor only"
-		case level(o.Tier) > maxTier || maxTier < 0 || o.Tier != "" && level(o.Tier) < 0:
-			reason = "tier ceiling"
-		case limited && !slices.Contains(only, o.Model):
-			reason = "not on only list"
-		case o.ImageGen != nil && *o.ImageGen:
-			reason = "image generation only"
-		case r.domain == "vision" && o.Vision != nil && !*o.Vision:
-			reason = "no vision"
-		case r.domain == "search" && !slices.Contains(c.Domains[r.domain], o.Family):
-			reason = "no search"
+		reason := staticDrop(c, r, &o)
+		if reason == "" && !(r.fullPin && r.profile != "" && r.model != "") {
+			switch {
+			case level(o.Tier) > maxTier || maxTier < 0 || o.Tier != "" && level(o.Tier) < 0:
+				reason = "tier ceiling"
+			case limited && !slices.Contains(only, o.Model):
+				reason = "not on only list"
+			case o.ImageGen != nil && *o.ImageGen:
+				reason = "image generation only"
+			case r.domain == "vision" && o.Vision != nil && !*o.Vision:
+				reason = "no vision"
+			case r.domain == "search" && !slices.Contains(c.Domains[r.domain], o.Family):
+				reason = "no search"
+			}
 		}
 		if reason != "" {
 			dropped = append(dropped, fmt.Sprintf("%s: %s", o.Profile, reason))

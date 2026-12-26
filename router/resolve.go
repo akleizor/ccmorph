@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -139,6 +140,44 @@ func labels(c Config, o Option, state map[string]record) Label {
 	return Label{cmp.Or(fixed.Family, cached.Family, family), cmp.Or(fixed.Tier, tier, cached.Tier), cmp.Or(fixed.Vision, cached.Vision), cmp.Or(fixed.ImageGen, cached.ImageGen)}
 }
 
+func classifyRoutes(c Config, r *Request) error {
+	metric := taskMetric(*r)
+	if metric == "" || tiered(r.domain) && level(r.tier) < 0 {
+		return nil
+	}
+	minimum := floor(c, *r, metric)
+	dirty := map[string]record{}
+	for i, o := range r.routes {
+		if !eligibleForLabel(c, *r, o) {
+			continue
+		}
+		if score, _ := r.scores[index(o.Model)].metric(metric, r.effort); score < minimum {
+			continue
+		}
+		key := "label:" + o.Model
+		hit := r.state[key]
+		r.routes[i].Label = labels(c, o, r.state)
+		if hit.Until > r.now || hit.Label == nil && r.routes[i].Tier != "" {
+			continue
+		}
+		var l Label
+		if ask(c, "model", o.Model, &l) != nil || level(l.Tier) < 0 {
+			return invalid
+		}
+		rec := record{Until: r.now + week, Label: &l}
+		r.state[key] = rec
+		dirty[key] = rec
+		r.routes[i].Label = labels(c, o, r.state)
+	}
+	if !r.preview && len(dirty) > 0 {
+		_ = changeState(r.now, func(m map[string]record) error {
+			maps.Copy(m, dirty)
+			return nil
+		})
+	}
+	return nil
+}
+
 // Resolve freezes all external inputs before ranking. Explicit hints do not
 // need a task classifier. Stored judgments never replace operator labels.
 func Resolve(c Config, r *Request) (Decision, error) {
@@ -173,28 +212,19 @@ func Resolve(c Config, r *Request) (Decision, error) {
 	}
 	r.snapshot = s
 	if judgeOn {
-		for i, o := range s.routes {
-			key := "label:" + o.Model
-			hit := s.state[key]
-			s.routes[i].Label = labels(c, o, s.state)
-			if hit.Until > s.now || hit.Label == nil && s.routes[i].Tier != "" || r.profile != "" && r.profile != o.Profile || r.model != "" && !o.matches(r.model) {
-				continue
-			}
-			var l Label
-			if ask(c, "model", o.Model, &l) != nil || level(l.Tier) < 0 {
-				return Decision{}, invalid
-			}
-			s.state[key] = record{Until: s.now + week, Label: &l}
-			s.routes[i].Label = labels(c, o, s.state)
-			if !r.preview {
-				_ = changeState(s.now, func(m map[string]record) error { m[key] = s.state[key]; return nil })
-			}
+		if err := classifyRoutes(c, r); err != nil {
+			return Decision{}, err
 		}
 	}
 	d, err := Decide(c, *r)
 	for err != nil && r.maxTier != "" && level(r.tier) > 0 {
 		r.tier = tiers[level(r.tier)-1]
 		r.effort = map[string]string{"small": "low", "mid": "medium"}[r.tier]
+		if judgeOn {
+			if cerr := classifyRoutes(c, r); cerr != nil {
+				return Decision{}, cerr
+			}
+		}
 		d, err = Decide(c, *r)
 	}
 	return d, err
