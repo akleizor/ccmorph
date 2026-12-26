@@ -518,12 +518,6 @@ func valuesOf(doc obj) map[string]int64 {
 	return out
 }
 
-// DiscoveredSources is the provenance of windows filled by something other
-// than a live probe or declared listing.
-func DiscoveredSources(fields map[string]string) map[string]obj {
-	return sourcesOf(discoveredDoc(fields))
-}
-
 // sourcesOf is the provenance table from an already-parsed doc.
 func sourcesOf(doc obj) map[string]obj {
 	out := map[string]obj{}
@@ -540,11 +534,6 @@ func sourcesOf(doc obj) map[string]obj {
 	return out
 }
 
-// DiscoveredMisses are models no lookup could size, with the day it last tried.
-func DiscoveredMisses(fields map[string]string) map[string]string {
-	return missesOf(discoveredDoc(fields))
-}
-
 // missesOf is the miss table from an already-parsed doc.
 func missesOf(doc obj) map[string]string {
 	out := map[string]string{}
@@ -557,9 +546,7 @@ func missesOf(doc obj) map[string]string {
 	return out
 }
 
-// Discovered is a conf's discovered record as one parse reads it: the three
-// tables the Discovered* wrappers above would each parse the record again to
-// produce, for a caller outside this package that reads more than one (GH-561).
+// Discovered is a conf's discovered record as one parse reads it (GH-561).
 type Discovered struct {
 	Values  map[string]int64
 	Sources map[string]obj
