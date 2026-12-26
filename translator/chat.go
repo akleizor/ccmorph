@@ -206,6 +206,8 @@ func (ct *chatTurn) applyChunk(t *turn, chunk object) bool {
 	}
 	t.text("thinking", thought)
 	t.text("text", str(m["content"]))
+	// Chat Completions refusals carry their text in refusal with content null.
+	t.text("text", str(m["refusal"]))
 	for i, v := range array(m["tool_calls"]) {
 		call := obj(v)
 		fn := obj(call["function"])
