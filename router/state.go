@@ -95,6 +95,7 @@ type outcome struct {
 	End       int64  `json:"finished"`
 	Failure   string `json:"failure,omitempty"`
 	Preflight bool   `json:"preflight_rejected,omitempty"`
+	provider  bool
 	usage
 }
 
@@ -104,17 +105,21 @@ func (d Decision) start(id string, attempt int) outcome {
 }
 func (v outcome) settle(m map[string]record) error {
 	key := v.Profile + "/" + v.Model
-	switch v.Failure {
-	case "auth", "balance":
+	switch {
+	case v.provider || v.Failure == "auth" || v.Failure == "balance":
 		key = v.Profile
-	case "effort":
+	case v.Failure == "effort":
 		key += "/" + v.Effort
 	}
 	s := m[key]
 	switch v.Failure {
-	case "aborted", "request", "refused":
+	case "aborted", "request", "refused", "budget_exceeded":
 	case "":
-		s.Warm = v.End + 300
+		s.Warm, s.Failures, s.Until = v.End+300, 0, 0
+		if p := m[v.Profile]; p.Failures > 0 || p.Until > 0 {
+			p.Failures, p.Until = 0, 0
+			m[v.Profile] = p
+		}
 	case "model", "effort":
 		s.Until = v.End + week
 	default:

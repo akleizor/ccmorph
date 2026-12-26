@@ -29,6 +29,8 @@ type job struct {
 	args            []string
 }
 
+var prelaunchErr = regexp.MustCompile(`(?m)^\s*ccmorph:\s+`)
+
 var faults = []struct {
 	kind  string
 	match *regexp.Regexp
@@ -179,7 +181,14 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 			if ctx.Err() != nil {
 				v.Failure = "aborted"
 			}
-			v.Preflight = !active && result.Turns != nil && *result.Turns == 0 && result.Usage != nil && v.usage == (usage{})
+			prelaunch := !active && len(bytes.TrimSpace(raw)) == 0 && (cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == util.RCGatewayDown || prelaunchErr.MatchString(log.String()))
+			if prelaunch {
+				v.provider = true
+				if v.Failure == "request" {
+					v.Failure = "transient"
+				}
+			}
+			v.Preflight = prelaunch || !active && result.Turns != nil && *result.Turns == 0 && result.Usage != nil && v.usage == (usage{})
 		}
 		if err := changeState(v.End, v.settle); err != nil {
 			fmt.Fprintln(stderr, err)
@@ -187,7 +196,7 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 		if ctx.Err() != nil {
 			return 124
 		}
-		if v.Preflight && attempt < 3 && !j.fullPin && slices.Contains([]string{"quota", "auth", "balance", "model", "effort"}, v.Failure) {
+		if v.Preflight && attempt < 3 && !j.fullPin && slices.Contains([]string{"quota", "auth", "balance", "model", "effort", "transient"}, v.Failure) {
 			j.exclude[o.key()] = true
 			j.maxTier = cmp.Or(o.Tier, j.tier, "top")
 			if level(j.tier) > level(j.maxTier) {
