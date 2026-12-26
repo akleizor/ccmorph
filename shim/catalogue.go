@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -299,18 +302,20 @@ type routeSpec struct {
 // translator). Declared non-Messages mapped targets are rejected before
 // incompatible forwarding.
 type ModelRoutes struct {
-	command   []string
-	guarded   bool
-	adapter   string
-	known     map[string]bool
-	modelMap  map[string]*string
-	catalogue *Catalogue
-	upstream  string
-	keySHA256 string
-	timeout   time.Duration
-	lock      chan struct{}
-	usage     *UsageSidecar
-	knownMu   sync.Mutex
+	command         []string
+	guarded         bool
+	adapter         string
+	adapterResolved string
+	adapterInfo     os.FileInfo
+	known           map[string]bool
+	modelMap        map[string]*string
+	catalogue       *Catalogue
+	upstream        string
+	keySHA256       string
+	timeout         time.Duration
+	lock            chan struct{}
+	usage           *UsageSidecar
+	knownMu         sync.Mutex
 }
 
 func newModelRoutes(raw string, client *http.Client) (*ModelRoutes, error) {
@@ -356,6 +361,7 @@ func newModelRoutes(raw string, client *http.Client) (*ModelRoutes, error) {
 		r.command = append(r.command, spec.Profile, "--ensure-config", spec.Config,
 			"--ensure-port", port, "--ensure-identity", spec.Identity)
 		r.adapter = spec.Adapter
+		r.adapterResolved, r.adapterInfo = adapterIdentity(spec.Adapter)
 	}
 	// The adapter always names the profile; without one there is no route to
 	// attribute a row to, so the sidecar stays off and the shim writes nothing.
@@ -379,6 +385,45 @@ func adapterCommand(adapter string) []string {
 	}
 	return []string{"python3", adapter}
 }
+
+// adapterIdentity records which file an adapter path resolves to: the
+// symlink-free path and the file it stats to now, so a later check can tell
+// when the install underneath the session was replaced.
+func adapterIdentity(path string) (string, os.FileInfo) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", nil
+	}
+	resolved, _ := filepath.EvalSymlinks(path)
+	return resolved, info
+}
+
+const (
+	ensureStderrLimit = 2048
+	// ensurePipeGrace bounds how long preparation waits after the adapter
+	// exits or is stopped when a descendant still holds its stderr pipe.
+	ensurePipeGrace = time.Second
+)
+
+// boundedStderr keeps the first limit bytes written to it and drains the rest,
+// so a chatty adapter cannot block on a full pipe or grow a refusal without
+// bound.
+type boundedStderr struct {
+	limit int
+	buf   []byte
+}
+
+func (b *boundedStderr) Write(p []byte) (int, error) {
+	if room := b.limit - len(b.buf); room > 0 {
+		if len(p) < room {
+			room = len(p)
+		}
+		b.buf = append(b.buf, p[:room]...)
+	}
+	return len(p), nil
+}
+
+func (b *boundedStderr) String() string { return string(b.buf) }
 
 // mappingTarget is the explicit map target for a request's wire id.
 func (r *ModelRoutes) mappingTarget(model string) (string, bool) {
@@ -453,12 +498,31 @@ func (r *ModelRoutes) ensure(d *doc, key string, requested *string, path string)
 			"install underneath this session. Restart the session to switch models.",
 			pyRepr(model), r.adapter)
 	}
+	// A stable path (a Homebrew symlink, or a binary replaced in place) still
+	// exists after an upgrade but resolves to a different file: the command
+	// below would run the new binary through this session's old route.
+	resolved, info := adapterIdentity(r.adapter)
+	if r.adapterInfo != nil && !(resolved == r.adapterResolved && os.SameFile(r.adapterInfo, info)) {
+		return fmt.Sprintf("Model %s could not be prepared: the adapter this session "+
+			"started with (%s) now resolves to a different binary — a ccmorph update "+
+			"replaced the install underneath this session. Restart the session to "+
+			"switch models.", pyRepr(model), r.adapter)
+	}
 	args := append(slices.Clone(r.command[1:]), "--model", model)
-	err := exec.CommandContext(ctx, r.command[0], args...).Run()
-	if ctx.Err() != nil || (err != nil && !isExit(err)) {
+	var stderr boundedStderr
+	stderr.limit = ensureStderrLimit
+	cmd := exec.CommandContext(ctx, r.command[0], args...)
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = ensurePipeGrace
+	err := cmd.Run()
+	if ctx.Err() != nil || (err != nil && !isExit(err) && !errors.Is(err, exec.ErrWaitDelay)) {
 		return fmt.Sprintf("Could not prepare model %s within the compatibility deadline.", pyRepr(model))
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		if cause := strings.TrimSpace(stderr.String()); cause != "" {
+			return fmt.Sprintf("Model %s could not be prepared; check gateway availability and adapter compatibility: %s",
+				pyRepr(model), cause)
+		}
 		return fmt.Sprintf("Model %s could not be prepared; check gateway availability and adapter compatibility.", pyRepr(model))
 	}
 	r.knownMu.Lock()
