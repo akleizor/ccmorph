@@ -221,7 +221,7 @@ func (rt *responsesTurn) applyEvent(t *turn, e object) bool {
 		t.start()
 	case "response.output_item.added", "response.output_item.done":
 		rt.applyItem(t, i, obj(e["item"]), e["type"] == "response.output_item.done")
-	case "response.reasoning_summary_text.delta", "response.output_text.delta":
+	case "response.reasoning_summary_text.delta", "response.output_text.delta", "response.refusal.delta":
 		kind := "text"
 		if e["type"] == "response.reasoning_summary_text.delta" {
 			kind = "thinking"
@@ -287,7 +287,14 @@ func (rt *responsesTurn) applyItemText(t *turn, i int, kind string, parts []any)
 	}
 	var last *block
 	for _, p := range parts {
-		if b := t.text(kind, str(obj(p)["text"])); b != nil {
+		part := obj(p)
+		text := str(part["text"])
+		if kind == "text" && (text == "" || part["type"] == "refusal") {
+			if refusal := str(part["refusal"]); refusal != "" {
+				text = refusal
+			}
+		}
+		if b := t.text(kind, text); b != nil {
 			last = b
 		}
 	}
