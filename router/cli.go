@@ -253,6 +253,12 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if !j.preview {
 		return Dispatch(c, j, stdout, stderr)
 	}
+	if verb == "dispatch" {
+		if _, _, _, _, _, err := prepareJob(j); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+	}
 	d, err := Resolve(c, &j.Request)
 	if jsonOut {
 		_ = json.NewEncoder(stdout).Encode(d)

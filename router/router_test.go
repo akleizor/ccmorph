@@ -192,7 +192,10 @@ func TestDispatchRefusesBeforeSpawn(t *testing.T) {
 	e := worker(t, Config{DisabledModels: []string{"alpha"}}, "exit 1")
 	for _, args := range [][]string{{"--model", "other"}, {"--model=other"}, {"--fallback-model", "other"}, {"--settings", `{"model":"other"}`}, {"--settings=/file"}, {"--agent", "other"}, {"--effort", "max"}, {"--mcp-config", "--model"}, {"--", "-p"}} {
 		runCLI(t, 2, append([]string{"dispatch", "work", "--"}, args...)...)
+		runCLI(t, 2, append([]string{"dispatch", "--dry-run", "work", "--"}, args...)...)
 	}
+	runCLI(t, 2, "dispatch", "--dry-run", "--cwd", filepath.Join(e.home, "missing"), "work")
+	runCLI(t, 2, "dispatch", "--dry-run", "--budget", "-1", "work")
 	runCLI(t, 3, "dispatch", "--profile", "alpha", "--model", "alpha", "work")
 	runCLI(t, 3, "dispatch", "--model", "gamma", "work")
 	runCLI(t, 3, "dispatch", "--profile", "alpha", "work")
