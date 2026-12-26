@@ -134,31 +134,6 @@ def _unreadable_between(cfg, ticks, lo, hi, boom):
     return read_text
 
 
-def _unwritable_between(cfg, ticks, lo, hi, boom):
-    """The other half of the same window (issue #355): cfg alone refuses the
-    rewrite with a fresh `boom()` while ticks[0] is in [lo, hi) -- a config that
-    turned read-only at the moment of the retire, which reads back fine. The
-    rewrite lands in one os.replace of a temp written beside cfg (#412), so
-    that is where the refusal lands: the temp is taken out, cfg untouched."""
-    real, target = os.replace, cfg.resolve()
-
-    def replace(src, dst):
-        if lo <= ticks[0] < hi and Path(dst) == target:
-            raise boom()
-        return real(src, dst)
-
-    return replace
-
-
-# The retire edit's two halves can each fail: the read it starts with, or the
-# rewrite it ends with. Same factories as READ_FAILURES, so a fix that holds for
-# one selection of the window's halves holds for the other. The rewrite lands
-# in one os.replace (#412), so that half is injected at the replace.
-EDIT_FAILURES = [pytest.param("read_text", p.values[0], id=p.id) for p in READ_FAILURES] + [
-    pytest.param("replace", lambda: PermissionError(13, "injected write error"), id="write-refused"),
-]
-
-
 @pytest.mark.parametrize("boom", READ_FAILURES)
 def test_an_unreadable_config_does_not_take_the_supervisor_down(tmp_path, monkeypatch, capsys, boom):
     """config.read_text() ran unguarded after a successful stat (issue #340): a
@@ -503,13 +478,6 @@ def test_the_usage_line_survives_an_interpreter_without_docstrings(monkeypatch, 
     assert "usage: ccmorph-rc-hosts" in capsys.readouterr().out
 
 
-class DyingProc(FakeProc):
-    """A proc whose bridge already exited: stop() may wait() on it."""
-
-    def wait(self, *_a):
-        return 0
-
-
 def idle_sleep(m, clock, done, checks=2):
     """A sleep for run_main that puts the idle check due again every tick and
     ends the run once `done` (a list the idle path appends to) holds `checks`
@@ -624,14 +592,6 @@ def test_tend_on_a_running_host_returns_false_not_none(tmp_path):
     h = m.Host(str(tmp_path), "profile")
     h.proc, h.started = FakeProc(), 1000.0
     assert h.tend(1001.0) is False
-
-
-def _git_repo(path):
-    import subprocess
-    path.mkdir(parents=True)
-    run = lambda *a: subprocess.run(["git", "-C", str(path), *a], check=True, capture_output=True, timeout=HANG_TIMEOUT)
-    run("init", "-q"); run("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init")
-    return path
 
 
 def test_the_shared_edge_starts_first_and_bridges_wait_for_it(tmp_path, monkeypatch):
