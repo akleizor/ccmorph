@@ -148,7 +148,7 @@ func pre(c Config, ev event) (object, error) {
 		r.model = model
 		r.profile = cmp.Or(r.profile, r.home)
 	}
-	d, err := Resolve(c, &r)
+	d, err := Resolve(context.Background(), c, &r)
 	if err != nil {
 		return nil, err
 	}

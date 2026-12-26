@@ -2,7 +2,9 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -92,7 +95,7 @@ func TestLabelOverrideAndSevenDayRefresh(t *testing.T) {
 			if err := save(data("state.json"), map[string]record{key: {Label: &old, Until: now + tc.expiry}}); err != nil {
 				t.Fatal(err)
 			}
-			d, err := Resolve(c, &Request{domain: "vision"})
+			d, err := Resolve(context.Background(), c, &Request{domain: "vision"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -165,12 +168,14 @@ func TestBenchmarksFromURLAndDisk(t *testing.T) {
 func worker(t *testing.T, c Config, body string) hookEnv {
 	t.Helper()
 	conf := map[string]string{}
+	if c.Labels == nil {
+		c.Labels = map[string]Label{}
+	}
 	for n, tier := range map[string]string{"alpha": "mid", "beta": "small", "gamma": "top"} {
 		conf[n] = "type=apikey\nbase_url=https://invalid.test\nmodel=" + n + "\n"
-		if c.Labels == nil {
-			c.Labels = map[string]Label{}
+		if _, ok := c.Labels[n]; !ok {
+			c.Labels[n] = Label{Tier: tier}
 		}
-		c.Labels[n] = Label{Tier: tier}
 	}
 	c.Order = []string{"alpha", "gamma", "beta"}
 	e := hookSetup(t, c, conf)
@@ -258,6 +263,358 @@ func TestDispatchChildWorkerArgs(t *testing.T) {
 	line := strings.TrimSpace(string(b))
 	if !strings.Contains(line, "--append-system-prompt-file R.md ") || !strings.Contains(line, "--agents agents.json ") || !strings.Contains(line, "--tools default ") {
 		t.Fatalf("worker argv lost worker flags: %s", b)
+	}
+}
+
+func deciderRequestState(r *http.Request) map[string]string {
+	var req struct {
+		State map[string]string `json:"state"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	return req.State
+}
+
+func writeDeciderAnswer(w http.ResponseWriter, answers map[string]string) {
+	encoded := map[string]any{}
+	for k, v := range answers {
+		encoded[k] = map[string]string{"choice": v}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"answers": encoded})
+}
+
+func writeDeciderLabels(w http.ResponseWriter, model string) {
+	tier := map[string]string{"alpha": "mid", "beta": "small", "gamma": "top"}[model]
+	if tier == "" {
+		tier = "mid"
+	}
+	writeDeciderAnswer(w, map[string]string{"tier": tier, "vision": "no", "image_gen": "no"})
+}
+
+func writeDeciderTask(w http.ResponseWriter) {
+	writeDeciderAnswer(w, map[string]string{"domain": "code", "tier": "mid"})
+}
+
+func TestResolveBindsDeciderRequestToContext(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		req  Request
+	}{
+		{"task", Config{Enabled: true}, Request{prompt: "work"}},
+		{"model", Config{Enabled: true}, Request{prompt: "fix bug", domain: "code", tier: "mid", preview: true}},
+		{"benchmark", Config{Enabled: true}, Request{prompt: "fix bug", domain: "code", tier: "mid", preview: true, noJudge: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			canceled := make(chan struct{}, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = deciderRequestState(r)
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				select {
+				case <-r.Context().Done():
+					select {
+					case canceled <- struct{}{}:
+					default:
+					}
+				case <-time.After(2 * time.Second):
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+			}))
+			defer srv.Close()
+			cfg := tc.cfg
+			if tc.name == "benchmark" {
+				cfg.BenchmarksURL = srv.URL
+			} else {
+				cfg.Decider = &judge{URL: srv.URL}
+			}
+			if tc.name == "model" {
+				benchPath := filepath.Join(t.TempDir(), "benchmarks.json")
+				if err := os.WriteFile(benchPath, []byte(`{"models":[{"id":"acct-model","eng":55}]}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+				cfg.BenchmarksFile = benchPath
+				cfg.BenchmarksURL = ""
+				cfg.Profiles = map[string]Policy{"acct": {Class: "free"}}
+			}
+			hookSetup(t, cfg, map[string]string{"acct": "type=apikey\nbase_url=https://invalid.test\nmodel=acct-model\n"})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := Resolve(ctx, cfg, &tc.req)
+				done <- err
+			}()
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("route resolution request was never made")
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Resolve error = %v, want context canceled", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Resolve did not stop after cancellation")
+			}
+			select {
+			case <-canceled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("route resolution request was not bound to the context")
+			}
+		})
+	}
+}
+
+func TestDispatchDeadlineCancelsStalledBenchmarkFetch(t *testing.T) {
+	started := make(chan struct{}, 1)
+	canceled := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+			select {
+			case canceled <- struct{}{}:
+			default:
+			}
+		case <-time.After(2 * time.Second):
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	e := worker(t, Config{Timeout: 0.5}, `printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
+	c, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.BenchmarksFile = ""
+	c.BenchmarksURL = srv.URL
+	if err := save(ConfigPath(), c); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	runCLI(t, 124, "dispatch", "--domain", "code", "--tier", "mid", "work")
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("dispatch took %v; benchmark fetch ignored the 500ms deadline", elapsed)
+	}
+	select {
+	case <-started:
+	default:
+		t.Fatal("benchmark request was never made")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("benchmark request was not canceled at the deadline")
+	}
+	if _, err := os.Stat(filepath.Join(e.home, "launches")); !os.IsNotExist(err) {
+		t.Fatalf("worker launched after the benchmark deadline: %v", err)
+	}
+}
+
+func TestDispatchRejectsInvalidDeadline(t *testing.T) {
+	e := worker(t, Config{}, `printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
+	t.Setenv("CCMORPH_DEADLINE", "not-a-timestamp")
+	runCLI(t, 1, "dispatch", "work")
+	if _, err := os.Stat(filepath.Join(e.home, "launches")); !os.IsNotExist(err) {
+		t.Fatalf("worker launched with invalid CCMORPH_DEADLINE: %v", err)
+	}
+}
+
+func TestDispatchDeadlineCancelsStalledDecider(t *testing.T) {
+	started := make(chan struct{}, 1)
+	canceled := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		state := deciderRequestState(r)
+		if state["task"] == "" {
+			writeDeciderLabels(w, state["model"])
+			return
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+			select {
+			case canceled <- struct{}{}:
+			default:
+			}
+		case <-time.After(2 * time.Second):
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	e := worker(t, Config{Timeout: 0.5, Decider: &judge{URL: srv.URL}}, `printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
+	start := time.Now()
+	runCLI(t, 124, "dispatch", "work")
+	elapsed := time.Since(start)
+	select {
+	case <-started:
+	default:
+		t.Fatal("decider request was never made")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("decider request was not canceled at the deadline")
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("dispatch took %v; routing ignored the 500ms deadline", elapsed)
+	}
+	if _, err := os.Stat(filepath.Join(e.home, "launches")); !os.IsNotExist(err) {
+		t.Fatalf("worker launched after the routing deadline: %v", err)
+	}
+}
+
+func TestDispatchDeadlineSharesAcrossFallback(t *testing.T) {
+	var marker string
+	var first sync.Once
+	started := make(chan struct{}, 1)
+	canceled := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		state := deciderRequestState(r)
+		model := state["model"]
+		if model == "" {
+			writeDeciderTask(w)
+			return
+		}
+		if _, err := os.Stat(marker); err != nil {
+			first.Do(func() { time.Sleep(2 * time.Second) })
+			writeDeciderLabels(w, model)
+			return
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+			select {
+			case canceled <- struct{}{}:
+			default:
+			}
+		case <-time.After(12 * time.Second):
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	e := worker(t, Config{
+		Timeout: 6.0,
+		Decider: &judge{URL: srv.URL},
+		Labels:  map[string]Label{"alpha": {}, "beta": {}, "gamma": {}},
+	}, `if test "$2" = alpha; then
+  rm -f "$XDG_STATE_HOME/ccmorph/router/state.json"
+  touch "$HOME/failed"
+  printf '%s\n' '{"type":"result","is_error":true,"result":"429 rate limit","num_turns":0,"usage":{"input_tokens":0}}'
+  exit 1
+fi
+printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
+	marker = filepath.Join(e.home, "failed")
+	start := time.Now()
+	runCLI(t, 124, "dispatch", "--domain", "code", "--tier", "mid", "work")
+	elapsed := time.Since(start)
+	select {
+	case <-started:
+	default:
+		t.Fatal("fallback route resolution did not make a decider request")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fallback decider request was not canceled at the original deadline")
+	}
+	if elapsed > 7500*time.Millisecond {
+		t.Fatalf("fallback took %v; it did not share the original deadline", elapsed)
+	}
+	b, err := os.ReadFile(filepath.Join(e.home, "launches"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) != 1 || !strings.HasPrefix(lines[0], "run alpha ") {
+		t.Fatalf("fallback launches = %q, want only alpha", b)
+	}
+}
+
+func TestDispatchFractionalTimeoutPrecision(t *testing.T) {
+	t.Run("deadline", func(t *testing.T) {
+		t.Setenv("CCMORPH_DEADLINE", "")
+		const timeout = 0.123456789
+		want := time.Duration(timeout * float64(time.Second))
+		before := time.Now()
+		deadline, err := dispatchDeadline(Config{Timeout: timeout})
+		after := time.Now()
+		if err != nil {
+			t.Fatalf("dispatchDeadline failed: %v", err)
+		}
+		if deadline.Before(before.Add(want)) || deadline.After(after.Add(want)) {
+			t.Fatalf("deadline = %v (in %v), want precise timeout %v between %v and %v", deadline, time.Until(deadline), want, before.Add(want), after.Add(want))
+		}
+	})
+	t.Run("expires", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		canceled := make(chan struct{}, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			state := deciderRequestState(r)
+			if state["task"] == "" {
+				writeDeciderLabels(w, state["model"])
+				return
+			}
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+				select {
+				case canceled <- struct{}{}:
+				default:
+				}
+			case <-time.After(2 * time.Second):
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		}))
+		defer srv.Close()
+		e := worker(t, Config{Timeout: 0.5, Decider: &judge{URL: srv.URL}}, `printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
+		start := time.Now()
+		runCLI(t, 124, "dispatch", "work")
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("dispatch took %v; 500ms fractional deadline was not precise", elapsed)
+		}
+		select {
+		case <-started:
+		default:
+			t.Fatal("decider request was never made")
+		}
+		select {
+		case <-canceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("decider request was not canceled at the 500ms deadline")
+		}
+		if _, err := os.Stat(filepath.Join(e.home, "launches")); !os.IsNotExist(err) {
+			t.Fatalf("worker launched after the fractional deadline: %v", err)
+		}
+	})
+}
+
+func TestDispatchClassifierErrorBeforeDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	e := worker(t, Config{Timeout: 2.0, Decider: &judge{URL: srv.URL}}, `printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
+	runCLI(t, 3, "dispatch", "work")
+	if _, err := os.Stat(filepath.Join(e.home, "launches")); !os.IsNotExist(err) {
+		t.Fatalf("worker launched after classifier error: %v", err)
 	}
 }
 
@@ -387,7 +744,7 @@ func TestResolveSkipsDeciderForKnownTierModels(t *testing.T) {
 	}
 	hookSetup(t, cfg, map[string]string{"alpha": "type=apikey\napi_key=k\nmodel=claude-sonnet-4-6\n"})
 	req := Request{prompt: "fix bug", domain: "code", tier: "mid", preview: true}
-	if _, err := Resolve(cfg, &req); err != nil {
+	if _, err := Resolve(context.Background(), cfg, &req); err != nil {
 		t.Fatalf("Resolve failed: %v", err)
 	}
 	if modelCalls != 0 {
@@ -417,7 +774,7 @@ func TestAdvisorOnlyMatchesModelNameNotTierAlias(t *testing.T) {
 			"env.ANTHROPIC_DEFAULT_HAIKU_MODEL=vendor/workhorse-1\n",
 		"first": "type=apikey\napi_key=test-key\n",
 	})
-	d, err := Resolve(cfg, &Request{prompt: "fix bug", domain: "code", tier: "mid", preview: true, noJudge: true})
+	d, err := Resolve(context.Background(), cfg, &Request{prompt: "fix bug", domain: "code", tier: "mid", preview: true, noJudge: true})
 	if err != nil {
 		t.Fatalf("Resolve failed: %v", err)
 	}
@@ -487,7 +844,7 @@ func TestResolveSkipsDeciderForIneligibleAndBelowFloorModels(t *testing.T) {
 		"off": "type=proxy\nbase_url=https://off.test\nmodel=disabled-prof-model\n",
 	})
 	req := Request{prompt: "fix bug", domain: "code", tier: "mid", preview: true}
-	d, err := Resolve(cfg, &req)
+	d, err := Resolve(context.Background(), cfg, &req)
 	if err != nil {
 		t.Fatalf("Resolve failed: %v", err)
 	}

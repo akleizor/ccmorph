@@ -116,29 +116,57 @@ func prepareJob(j job) (cwd string, args []string, format, task string, budget f
 	}
 	return cwd, args, format, task, budget, nil
 }
+func dispatchDeadline(c Config) (time.Time, error) {
+	var deadline time.Time
+	if raw := strings.TrimSpace(os.Getenv("CCMORPH_DEADLINE")); raw != "" {
+		ts, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || ts <= 0 {
+			return time.Time{}, fmt.Errorf("CCMORPH_DEADLINE has invalid value %q; it takes unix epoch seconds", raw)
+		}
+		deadline = time.Unix(ts, 0)
+	}
+	if c.Timeout > 0 {
+		limit := time.Now().Add(time.Duration(c.Timeout * float64(time.Second)))
+		if deadline.IsZero() || limit.Before(deadline) {
+			deadline = limit
+		}
+	}
+	return deadline, nil
+}
+
 func Dispatch(c Config, j job, out, stderr io.Writer) int {
 	cwd, args, format, task, budget, err := prepareJob(j)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	deadline, err := dispatchDeadline(c)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 	id := cmp.Or(j.id, agentproxy.NewPinMarker())
 	ctx := context.Background()
-	deadline, _ := strconv.ParseInt(os.Getenv("CCMORPH_DEADLINE"), 10, 64)
-	if limit := time.Now().Add(time.Duration(c.Timeout * 1e9)).Unix(); c.Timeout > 0 && (deadline == 0 || limit < deadline) {
-		deadline = limit
-	}
-	if deadline > 0 {
+	if !deadline.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, time.Unix(deadline, 0))
+		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
 	j.exclude = make(map[string]bool)
 	for attempt := 1; ; attempt++ {
-		d, err := Resolve(c, &j.Request)
+		if ctx.Err() != nil {
+			return 124
+		}
+		d, err := Resolve(ctx, c, &j.Request)
 		if err != nil {
+			if ctx.Err() != nil {
+				return 124
+			}
 			fmt.Fprintln(stderr, err)
 			return 3
+		}
+		if ctx.Err() != nil {
+			return 124
 		}
 		o := d.Pick
 		env := append(os.Environ(), WorkerEnv+"=1", "CCMORPH_TASK="+cmp.Or(task, id), fmt.Sprintf("CCMORPH_BUDGET_USD=%g", budget))
@@ -153,6 +181,9 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 				return 20
 			}
 			env = append(env, fmt.Sprintf("CCMORPH_BUDGET_REMAINING_USD=%g", budget-spent))
+		}
+		if ctx.Err() != nil {
+			return 124
 		}
 		settings := `{"disableAllHooks":true,"env":{"CLAUDE_CODE_PROMPT_CACHE_TTL":"5m","CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL":"5m"}}`
 		argv := []string{"run", o.Profile, "--model", o.Model, "--", "--effort", o.Effort, "--strict-mcp-config", "--settings", settings, "--output-format", "stream-json", "--verbose"}
