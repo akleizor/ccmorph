@@ -20,42 +20,6 @@ from support import (HANG_TIMEOUT, ScriptedPopen, _ScriptedTime, load_script,
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "addons" / "remote-control"))
 
-OAUTH = "sk-ant-oat01-ACCOUNT-SECRET"
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-def _turn(header_tail, messages):
-    """One first-party turn: the billing header, a stable system prompt, the turn's messages."""
-    return {"model": "claude-opus-5-5", "tools": [{"name": "t"}],
-            "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.302.a1b;"
-                                                " cc_entrypoint=sdk-cli;" + header_tail},
-                       {"type": "text", "text": "You are Claude Code.",
-                        "cache_control": {"type": "ephemeral", "ttl": "1h", "scope": "global"}}],
-            "messages": messages}
-
-
-
-
-
-
-
-
-
 
 def _launcher():
     return load_script(Path(__file__).resolve().parent.parent / "addons" / "remote-control" / "ccmorph-rc",
@@ -862,40 +826,6 @@ def test_remote_control_does_not_inject_saved_effort(tmp_path, monkeypatch, tail
 
 
 
-
-
-
-
-
-
-ADDON = Path(__file__).resolve().parent.parent / "addons" / "remote-control" / "rc_addon.py"
-
-
-
-
-class _Flow:
-    """What requestheaders touches: the request and the flow's metadata."""
-
-    class Request:
-        pretty_host = "api.anthropic.com"
-        path = "/v1/messages"
-        method = "POST"
-        scheme, host, port = "https", "api.anthropic.com", 443
-
-        def __init__(self):
-            self.headers = {"authorization": "Bearer ACCOUNT"}
-
-    def __init__(self):
-        self.request = self.Request()
-        self.metadata = {}
-
-
-
-
-
-
-
-
 def test_an_rc_session_loads_the_router_plugin_while_the_router_is_on(tmp_path, monkeypatch):
     """`claude remote-control` is exec'd directly, not through `ccmorph run`, so
     the session took no plugin path and never saw the router's delegate tool."""
@@ -938,13 +868,6 @@ def _switch_state(tmp_path, monkeypatch, *, stub_tiers=True):
         monkeypatch.setattr(rc, "get_tiers", lambda profile: {"sonnet": "claude-sonnet-5-5"})
     monkeypatch.setattr(rc, "handoff_taken", proxy_took(rc))   # the edge's proxy took it
     return rc, route_env
-
-
-# The edge's own route map, as ccmorph-rc hands it to the proxy at start (RC_TIERS). It differs
-# from every handoff below, so a test can tell which of the two maps a turn used.
-_BOOT_TIERS = {"sonnet": "boot-route-sonnet"}
-
-
 
 
 def test_a_switch_handoff_pins_its_tiers_through_pinned_tiers(tmp_path, monkeypatch):
@@ -1615,36 +1538,6 @@ raise SystemExit(3)
     assert list(state.rglob("route-key.*")) == []
 
 
-
-
-def _routed_port(addon):
-    flow = _Flow()
-    addon.requestheaders(flow)
-    return flow.request.port
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_a_handoff_no_proxy_takes_is_removed_and_nothing_changes(tmp_path, monkeypatch):
     """A proxy started before the handoff poller never reads a handoff no request
     asks for: the switch removes its key file again and puts the word back."""
@@ -2218,42 +2111,6 @@ def test_a_taken_file_whose_takers_start_is_unknown_is_judged_by_its_pid(tmp_pat
 
 
 
-
-
-
-
-# Cross-profile subagents: the router's PreToolUse leaves a pick under the Agent
-# prompt's key; the proxy binds the subagent whose first request carries that
-# prompt, and sends every request of that agent to the pick.
-
-
-
-def _first_request(prompt):
-    return {"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": [
-        {"type": "text", "text": "<system-reminder>context</system-reminder>"},
-        {"type": "text", "text": prompt}]}]}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-def _agent_flow(agent, body, session=None):
-    flow = _Flow()
-    if agent:
-        flow.request.headers["x-claude-code-agent-id"] = agent
-    if session:
-        flow.request.headers["x-claude-code-session-id"] = session
-    flow.request.content = json.dumps(body).encode()
-    return flow
 
 
 
