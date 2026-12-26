@@ -3,6 +3,9 @@ package cli
 import (
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"maps"
 	"net/http"
@@ -1095,7 +1098,7 @@ func newRouteFixtureWithHold(t *testing.T, hold string) *routeFixture {
 		if err != nil || len(strings.Fields(string(b))) == 0 {
 			return
 		}
-		if n, err := strconv.Atoi(strings.Fields(string(b))[0]); err == nil {
+		if n, err := strconv.Atoi(strings.Fields(string(b))[0]); err == nil && n > 0 {
 			syscall.Kill(n, syscall.SIGTERM)
 		}
 	})
@@ -1211,6 +1214,91 @@ func stopHolder(holder string) {
 	}
 }
 
+// probePID is the pid a test is about to probe with signal 0, failed on the
+// test when the text names none: strconv.Atoi answers 0 for a value it cannot
+// parse, and syscall.Kill(0, 0) answers nil for the caller's whole process
+// group, so an unguarded parse silently passes every liveness assertion that
+// follows it (#1955).
+func probePID(t *testing.T, text, want string) int {
+	t.Helper()
+	n, err := strconv.Atoi(text)
+	if err != nil || n <= 0 {
+		t.Fatalf("%s: no positive pid in %q", want, text)
+	}
+	return n
+}
+
+// TestARouteFixtureBackstopNeverSignalsTheGroup is the route fixture's backstop
+// cleanup under a corrupt bridge record. The test binary re-runs itself in its
+// own process group and leaves the record naming a pid that is not one; the
+// cleanup's exit is the verdict: Kill(0, SIGTERM) signals every process in the
+// group, so the child dies of it, while a guarded cleanup skips the pid the
+// record cannot name and the child exits clean (#1955).
+func TestARouteFixtureBackstopNeverSignalsTheGroup(t *testing.T) {
+	if pid := os.Getenv("CCMORPH_TEST_BACKSTOP_PID"); pid != "" {
+		fx := newRouteFixture(t)
+		record := filepath.Join(fx.state, "auth", ".codex.bridge")
+		if err := os.WriteFile(record, []byte(pid+" 4199 stubkey /nonexistent\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return // the fixture's backstop cleanup now reads this corrupt record
+	}
+	t.Parallel()
+	cmd := exec.Command(os.Args[0], "-test.run", "^TestARouteFixtureBackstopNeverSignalsTheGroup$")
+	cmd.Env = append(os.Environ(), "CCMORPH_TEST_BACKSTOP_PID=0")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // a group kill must stay inside the child
+	if end, ok := t.Deadline(); ok {
+		cmd.WaitDelay = time.Until(end) / 2 // the child answers in its own right; this only bounds the wait, like holdSession's (#998)
+	}
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		if !strings.Contains(string(out), "PASS") {
+			t.Fatalf("the backstop child never reported PASS: %s", out)
+		}
+		return
+	}
+	if ee, ok := err.(*exec.ExitError); ok {
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			t.Fatalf("the fixture's backstop signalled its whole process group (the child died of %v) over a record naming pid 0; it must signal only a positive pid: %s", ws.Signal(), out)
+		}
+	}
+	t.Fatalf("the backstop child failed: %v\n%s", err, out)
+}
+
+// TestAPIDProbeRefusesTextThatNamesNoPid keeps probePID honest. The test binary
+// re-run feeds it one text per child: junk must fail the child with the probe's
+// own verdict — never return 0, whose probe Kill(0, 0) answers nil for, the
+// false-pass #1955 silently asserted through — and a live pid must pass through
+// unchanged so the assertion that follows still probes a real process.
+func TestAPIDProbeRefusesTextThatNamesNoPid(t *testing.T) {
+	if text, ok := os.LookupEnv("CCMORPH_TEST_PROBE_PID"); ok {
+		n := probePID(t, text, "the route's handle must name its holder's pid")
+		os.Stdout.WriteString("PROBE-RETURNED " + strconv.Itoa(n) + "\n")
+		return
+	}
+	t.Parallel()
+	run := func(t *testing.T, text string) (string, error) {
+		cmd := exec.Command(os.Args[0], "-test.run", "^TestAPIDProbeRefusesTextThatNamesNoPid$")
+		cmd.Env = append(os.Environ(), "CCMORPH_TEST_PROBE_PID="+text)
+		if end, ok := t.Deadline(); ok {
+			cmd.WaitDelay = time.Until(end) / 2 // bound the wait like holdSession's, never predict it (#998)
+		}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	for _, junk := range []string{"abc", "0", "-5", ""} {
+		if out, err := run(t, junk); err == nil || strings.Contains(out, "PROBE-RETURNED") {
+			t.Fatalf("probePID(%q) returned a pid its caller would probe as Kill(0, 0) instead of failing the test: err=%v out=%s", junk, err, out)
+		} else if !strings.Contains(out, "no positive pid in") {
+			t.Fatalf("probePID(%q) must fail the test with its own verdict: %s", junk, out)
+		}
+	}
+	live := strconv.Itoa(os.Getpid())
+	if out, err := run(t, live); err != nil || !strings.Contains(out, "PROBE-RETURNED "+live+"\n") {
+		t.Fatalf("probePID(%q) must return the live pid unchanged: err=%v out=%s", live, err, out)
+	}
+}
+
 // A route env for a provider profile runs on the profile's one shared bridge.
 // It used to start a private one beside it, and two bridges on one auth
 // directory spend the same single-use refresh token twice, signing the profile
@@ -1288,7 +1376,7 @@ func TestASessionEndingLeavesABridgeARouteUsesRunning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the bridge a route starts must be recorded: %v", err)
 	}
-	bridgePID, _ := strconv.Atoi(strings.Fields(string(before))[0])
+	bridgePID := probePID(t, strings.Fields(string(before))[0], "the bridge record must name the bridge's pid")
 	// A session of the profile joins the bridge the route started, then ends.
 	s := fx.freshLauncher()
 	if !s.providerStart("codex") {
@@ -1351,7 +1439,7 @@ func TestOneOfTwoRoutesRetiringLeavesTheOthersBridgeRunning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the shared bridge must be recorded: %v", err)
 	}
-	bridgePID, _ := strconv.Atoi(strings.Fields(string(before))[0])
+	bridgePID := probePID(t, strings.Fields(string(before))[0], "the bridge record must name the bridge's pid")
 	fx.l.providerStop() // each route env process ends with its print
 	r2.providerStop()
 	release() // the session leaves
@@ -1464,7 +1552,7 @@ func TestARouteEnvsCapturedOutputEndsWhenItExits(t *testing.T) {
 	if h == "" {
 		t.Fatalf("the route must own its use of the shared bridge through a holder: %q", out.String())
 	}
-	if n, _ := strconv.Atoi(h); syscall.Kill(n, 0) != nil {
+	if n := probePID(t, h, "the route's handle must name its holder's pid"); syscall.Kill(n, 0) != nil {
 		t.Fatal("the holder must outlive the env process: only _route_stop ends the route's hold")
 	}
 	users, err := os.OpenFile(filepath.Join(fx.state, "auth", ".codex.bridge.users"), os.O_RDWR, 0)
@@ -2121,7 +2209,7 @@ func TestLaunchPassWaitsForEveryProcessItStarts(t *testing.T) {
 			f.Close()
 		}
 		if b, err := os.ReadFile(pidfile); err == nil {
-			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
 				_ = syscall.Kill(pid, syscall.SIGKILL)
 			}
 		}
@@ -3305,4 +3393,212 @@ func TestAdapterStartRefusesANonExecutableCore(t *testing.T) {
 	if !strings.Contains(out, "is not executable") {
 		t.Fatalf("the refusal %q must name the non-executable core", out)
 	}
+}
+
+// TestNoUnguardedAtoiPidReachesSyscallKill is the #1955 tripwire: a pid read by
+// strconv.Atoi and handed to syscall.Kill must be guarded against a parse error
+// and against a non-positive value — Kill(0, sig) signals this process's whole
+// group, and Kill(0, 0) answers nil for it, so an unguarded parse either
+// signals everything nearby or silently passes a liveness check. Every such
+// site in this file reads its pid through a guarded parse — an
+// `err == nil && n > 0` if-init, or probePID, which fails the test otherwise —
+// and a site that regresses fails here, at its own line.
+func TestNoUnguardedAtoiPidReachesSyscallKill(t *testing.T) {
+	t.Parallel()
+	src, err := os.ReadFile("launch_test.go")
+	if err != nil {
+		t.Fatalf("the guard must read the file it polices: %v", err)
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "launch_test.go", src, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings := unguardedAtoiKills(f, fset)
+	if findings == nil && !hasGuardedKillBody(f) {
+		t.Fatal("the guard read launch_test.go but proved neither a flagged nor a guarded Atoi-to-Kill site; it is no longer wired to the pattern it polices")
+	}
+	for _, pos := range findings {
+		t.Errorf("%s: a syscall.Kill pid from strconv.Atoi is unguarded (#1955): signal it only under `err == nil && n > 0`, or read it through probePID before probing", fset.Position(pos))
+	}
+}
+
+// atoiBinding names a pid variable and the error variable its strconv.Atoi
+// assignment wrote, or "" when the error was discarded.
+type atoiBinding struct {
+	pidName string
+	errName string
+}
+
+// atoiCall reports the (pid, err) names an expression binds from a
+// strconv.Atoi call — `n, err := strconv.Atoi(...)` or `n, _ := ...`.
+func atoiCall(s ast.Stmt) (atoiBinding, bool) {
+	as, ok := s.(*ast.AssignStmt)
+	if !ok || len(as.Rhs) != 1 || len(as.Lhs) == 0 {
+		return atoiBinding{}, false
+	}
+	call, ok := as.Rhs[0].(*ast.CallExpr)
+	if !ok {
+		return atoiBinding{}, false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Atoi" {
+		return atoiBinding{}, false
+	}
+	if pkg, ok := sel.X.(*ast.Ident); !ok || pkg.Name != "strconv" {
+		return atoiBinding{}, false
+	}
+	pid, ok := as.Lhs[0].(*ast.Ident)
+	if !ok {
+		return atoiBinding{}, false
+	}
+	b := atoiBinding{pidName: pid.Name}
+	if len(as.Lhs) > 1 {
+		if e2, ok := as.Lhs[1].(*ast.Ident); ok && e2.Name != "_" {
+			b.errName = e2.Name
+		}
+	}
+	return b, true
+}
+
+// condProves reports whether a guard condition establishes that the named pid
+// is positive and that the named error was checked for nil. An `||` anywhere in
+// the condition proves neither on the path that reaches the body, so such a
+// condition proves nothing here.
+func condProves(cond ast.Expr, b atoiBinding) bool {
+	positive, errChecked, disjunctive := false, false, false
+	ast.Inspect(cond, func(n ast.Node) bool {
+		be, ok := n.(*ast.BinaryExpr)
+		if !ok {
+			return true
+		}
+		if be.Op == token.LOR {
+			disjunctive = true
+		}
+		identIs := func(e ast.Expr, name string) bool {
+			id, ok := e.(*ast.Ident)
+			return ok && id.Name == name
+		}
+		litIs := func(e ast.Expr, v string) bool {
+			l, ok := e.(*ast.BasicLit)
+			return ok && l.Kind == token.INT && l.Value == v
+		}
+		switch be.Op {
+		case token.GTR:
+			if (identIs(be.X, b.pidName) && litIs(be.Y, "0")) || (identIs(be.Y, b.pidName) && litIs(be.X, "0")) {
+				positive = true
+			}
+		case token.GEQ:
+			if (identIs(be.X, b.pidName) && litIs(be.Y, "1")) || (identIs(be.Y, b.pidName) && litIs(be.X, "1")) {
+				positive = true
+			}
+		case token.EQL, token.NEQ:
+			if b.errName != "" && (identIs(be.X, b.errName) || identIs(be.Y, b.errName)) {
+				errChecked = true
+			}
+		}
+		return true
+	})
+	return positive && errChecked && !disjunctive
+}
+
+// unguardedAtoiKills returns the position of every syscall.Kill in f whose pid
+// argument is a variable bound from strconv.Atoi in the same function without a
+// guarding if (an if-init performing that very binding, whose condition proves
+// the pid positive and the error checked, and whose body holds the Kill).
+func unguardedAtoiKills(f *ast.File, fset *token.FileSet) []token.Pos {
+	var findings []token.Pos
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		var bindings []atoiBinding
+		type guarded struct {
+			pidName    string
+			bodyLo, hi token.Pos
+		}
+		var guards []guarded
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.IfStmt:
+				if b, ok := atoiCall(x.Init); ok {
+					bindings = append(bindings, b)
+					if condProves(x.Cond, b) {
+						guards = append(guards, guarded{b.pidName, x.Body.Pos(), x.Body.End()})
+					}
+				}
+			case *ast.AssignStmt:
+				if b, ok := atoiCall(x); ok {
+					bindings = append(bindings, b)
+				}
+			case *ast.CallExpr:
+				sel, ok := x.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "Kill" {
+					return true
+				}
+				if pkg, ok := sel.X.(*ast.Ident); !ok || pkg.Name != "syscall" || len(x.Args) == 0 {
+					return true
+				}
+				arg, ok := x.Args[0].(*ast.Ident)
+				if !ok {
+					return true
+				}
+				matched := false
+				for _, b := range bindings {
+					if b.pidName != arg.Name {
+						continue
+					}
+					matched = true
+					for _, g := range guards {
+						if g.pidName == arg.Name && x.Pos() >= g.bodyLo && x.Pos() < g.hi {
+							return true
+						}
+					}
+				}
+				if matched {
+					findings = append(findings, x.Pos())
+				}
+			}
+			return true
+		})
+	}
+	return findings
+}
+
+// hasGuardedKillBody proves the guard still sees the pattern it polices: at
+// least one guarded Atoi-to-Kill if exists in the file. Without it, a scanner
+// that stopped matching anything would report success as happily as a fixed file.
+func hasGuardedKillBody(f *ast.File) bool {
+	seen := false
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			x, ok := n.(*ast.IfStmt)
+			if !ok {
+				return true
+			}
+			b, ok := atoiCall(x.Init)
+			if !ok || !condProves(x.Cond, b) {
+				return true
+			}
+			ast.Inspect(x.Body, func(m ast.Node) bool {
+				call, ok := m.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Kill" {
+					if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "syscall" {
+						seen = true
+					}
+				}
+				return true
+			})
+			return true
+		})
+	}
+	return seen
 }
