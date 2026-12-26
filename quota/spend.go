@@ -145,21 +145,40 @@ func TaskSpendUSD(task string) (float64, error) {
 	return usd, nil
 }
 
-// MonthSpendUSD is one profile's billed or estimated spend in the current local
-// calendar month, read from the same usage store and cache as `ccmorph quota`.
-func MonthSpendUSD(name string) (float64, error) {
+func readMonthTallies() (map[string]tally, error) {
 	dir := filepath.Join(paths.StateDir(), "usage")
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		return 0, nil
+		return nil, nil
 	}
 	today := now()
 	todayStart := time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, time.Local)
 	monthStart := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, time.Local)
 	tallies, err := monthTallies(dir, today, monthStart, todayStart)
 	var gaps *unreadableReceipts
-	if errors.As(err, &gaps) {
-		return tallies[name].MonthUSD, nil
+	if err != nil && !errors.As(err, &gaps) {
+		return nil, err
 	}
+	return tallies, nil
+}
+
+// MonthSpends returns every profile's billed or estimated spend in the current
+// local calendar month in one pass over the usage store and cache.
+func MonthSpends() (map[string]float64, error) {
+	tallies, err := readMonthTallies()
+	if err != nil || len(tallies) == 0 {
+		return nil, err
+	}
+	out := make(map[string]float64, len(tallies))
+	for name, t := range tallies {
+		out[name] = t.MonthUSD
+	}
+	return out, nil
+}
+
+// MonthSpendUSD is one profile's billed or estimated spend in the current local
+// calendar month, read from the same usage store and cache as `ccmorph quota`.
+func MonthSpendUSD(name string) (float64, error) {
+	tallies, err := readMonthTallies()
 	if err != nil {
 		return 0, err
 	}

@@ -24,6 +24,7 @@ import (
 const WorkerEnv = "CCMORPH_ROUTER_WORKER"
 
 var QuotaInput func([]string) string
+var readMonthSpends = quota.MonthSpends
 
 type Label struct {
 	Family   string `json:"family,omitempty"`
@@ -122,6 +123,8 @@ func inventory(c Config, r Request, now time.Time) (snapshot, error) {
 	s.scores = benchmarks(c, r.refresh)
 	s.history = history()
 	book := shim.CachedOwnedPriceBook("")
+	var monthSpends map[string]float64
+	var monthSpendsLoaded bool
 	for _, name := range names {
 		f, err := fields(name)
 		if err != nil {
@@ -129,10 +132,15 @@ func inventory(c Config, r Request, now time.Time) (snapshot, error) {
 			continue
 		}
 		e := s.entries[name]
-		if lim, err := strconv.ParseFloat(f["monthly_budget_usd"], 64); err == nil && lim > 0 {
-			spent, err := quota.MonthSpendUSD(name)
-			if err == nil && spent > 0 && e.Spend == nil && e.Error == "" {
-				e.Spend = &quota.Spend{MonthUSD: spent, BudgetUSD: &lim}
+		if e.Spend == nil && e.Error == "" {
+			if lim, err := strconv.ParseFloat(f["monthly_budget_usd"], 64); err == nil && lim > 0 {
+				if !monthSpendsLoaded {
+					monthSpends, _ = readMonthSpends()
+					monthSpendsLoaded = true
+				}
+				if spent := monthSpends[name]; spent > 0 {
+					e.Spend = &quota.Spend{MonthUSD: spent, BudgetUSD: &lim}
+				}
 			}
 		}
 		if v := e.Spend; v != nil && v.BudgetUSD != nil && *v.BudgetUSD > 0 && !v.AllUnpriced() && v.UnreadableReceipts == 0 && !v.NoReceiptsYet {
