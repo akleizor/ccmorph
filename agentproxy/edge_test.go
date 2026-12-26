@@ -481,7 +481,7 @@ func live(t *testing.T, edges, name string, extra map[string]any) {
 
 // test_the_note_names_switch_only_where_switch_lands
 func TestTheNoteNamesSwitchOnlyWhereSwitchLands(t *testing.T) {
-	me, ok := procStarted(os.Getpid())
+	me, ok := ProcStarted(os.Getpid())
 	if !ok {
 		t.Skip("no process start on this system")
 	}
@@ -526,7 +526,7 @@ func TestTheNoteNamesSwitchOnlyWhereSwitchLands(t *testing.T) {
 
 // test_a_sessions_note_names_the_session_switch
 func TestASessionsNoteNamesTheSessionSwitch(t *testing.T) {
-	me, ok := procStarted(os.Getpid())
+	me, ok := ProcStarted(os.Getpid())
 	if !ok {
 		t.Skip("no process start on this system")
 	}
@@ -542,10 +542,10 @@ func TestASessionsNoteNamesTheSessionSwitch(t *testing.T) {
 func TestTheNoteSkipsAnEdgeRecordNamingAnotherRoute(t *testing.T) {
 	bridge := t.TempDir()
 	live(t, filepath.Join(bridge, "edges"), "GW", map[string]any{"route": "gw"})
-	if routeEdge(filepath.Join(bridge, "edges"), "GW") != nil {
+	if RouteEdge(filepath.Join(bridge, "edges"), "GW") != nil {
 		t.Fatal("a case twin's record counted")
 	}
-	if n, e := switchEdge(filepath.Join(bridge, "edges")); n != 0 || e != nil {
+	if n, e := SwitchEdge(filepath.Join(bridge, "edges")); n != 0 || e != nil {
 		t.Fatalf("%d %v", n, e)
 	}
 	note := lostEndpointNote("oli", bridge, os.Getpid(), "", "")
@@ -554,19 +554,19 @@ func TestTheNoteSkipsAnEdgeRecordNamingAnotherRoute(t *testing.T) {
 	}
 	// a record naming no route counts only under its own spelling
 	live(t, filepath.Join(bridge, "edges"), "gx", nil)
-	if routeEdge(filepath.Join(bridge, "edges"), "gx") == nil {
+	if RouteEdge(filepath.Join(bridge, "edges"), "gx") == nil {
 		t.Fatal("a record under its own name did not count")
 	}
 }
 
 // test_an_edge_state_name_keeps_a_profile_name_and_cleans_every_other_route
 func TestEdgeNameKeepsAProfileNameAndCleansEveryOtherRoute(t *testing.T) {
-	if edgeName("gw_eu") != "gw_eu" {
+	if EdgeName("gw_eu") != "gw_eu" {
 		t.Fatal("a profile name was changed")
 	}
 	seen := map[string]string{}
 	for _, route := range []string{"gw/eu", "gw-eu", "gw.eu", "../gw", "", strings.Repeat("a", 300) + "/"} {
-		n := edgeName(route)
+		n := EdgeName(route)
 		if strings.ContainsAny(n, "/\\") || len(n) > 100 {
 			t.Errorf("%q -> %q", route, n)
 		}

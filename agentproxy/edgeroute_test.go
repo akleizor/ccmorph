@@ -17,10 +17,10 @@ import (
 // nonempty handoff id. The 2026-11-24 incident was a second reader believing
 // the word alone (kind 59); every "want the route" row below is that mistake's
 // answer refused. No live provider: positive identity is this test process,
-// its start read by procStarted, and the snapshots written by PublishHeld.
+// its start read by ProcStarted, and the snapshots written by PublishHeld.
 func TestEdgeSessionProfileUsesTheOwnersSelectionAndHeldEvidence(t *testing.T) {
 	me := os.Getpid()
-	myStart, ok := procStarted(me)
+	myStart, ok := ProcStarted(me)
 	if !ok {
 		t.Fatalf("this process's own start cannot be read; the held-evidence cases cannot mean anything")
 	}

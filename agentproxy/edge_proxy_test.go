@@ -822,7 +822,7 @@ func TestEdgeProxyAsAProcess(t *testing.T) {
 	ln, _ := net.Listen("tcp4", "127.0.0.1:0")
 	port := ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
-	started, _ := procStarted(edge.Process.Pid)
+	started, _ := ProcStarted(edge.Process.Pid)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestEdgeProxyAsAProcess$")
 	cmd.Env = append(os.Environ(), "EDGE_PROXY_HELPER=1",
 		"EDGE_PROXY_ARGS=--listen 127.0.0.1:"+itoa(port)+" --ca-dir "+filepath.Join(state, "ca"),
@@ -936,7 +936,7 @@ func TestEdgeProxyHonorsHTTPSProxy(t *testing.T) {
 	state := t.TempDir()
 	keyFile := filepath.Join(state, "route-key.1.up")
 	write(t, keyFile, []byte("sk-route-key"))
-	started, _ := procStarted(os.Getpid())
+	started, _ := ProcStarted(os.Getpid())
 
 	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
 		t.Setenv(k, "")

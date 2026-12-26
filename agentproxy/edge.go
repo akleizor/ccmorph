@@ -112,10 +112,10 @@ func NewEdge(e *Edge) *Edge {
 	e.handoff = map[string]endpoint{}
 	e.held = map[string]any{}
 	e.backoff = map[backoffKey]time.Time{}
-	if started, ok := procStarted(os.Getpid()); ok {
-		e.ownTag = startTag(started)
+	if started, ok := ProcStarted(os.Getpid()); ok {
+		e.ownTag = StartTag(started)
 	} else {
-		e.ownTag = startTag("")
+		e.ownTag = StartTag("")
 	}
 	return e
 }

@@ -13,8 +13,8 @@ import (
 // of these rules (rc_route.py); two copies of one rule drift, and these had:
 // the Python copy refused a pid of 0 or less a start and the Go one read
 // macOS's kern.proc.pid for pid 0 and answered with the kernel's own mark. The
-// owner of each rule is the Go code right above these wrappers — edgeName,
-// safePart, procStarted, startTag, edgeServes, routeEdge, switchEdge — so this
+// owner of each rule is the Go code right above these wrappers — EdgeName,
+// SafePart, ProcStarted, StartTag, edgeServes, RouteEdge, SwitchEdge — so this
 // file adds no rule, only a line-oriented spelling of their answers that
 // Python 3.8 reads with str.splitlines(). Precedent: #555, where the installer
 // stopped re-spelling the completion scan and asked the core.
@@ -69,7 +69,7 @@ func rcEdgeName(args []string, in io.Reader, out, errw io.Writer) int {
 		fmt.Fprintln(errw, "rc-edge-name:", err)
 		return 2
 	}
-	fmt.Fprintln(out, edgeName(route))
+	fmt.Fprintln(out, EdgeName(route))
 	return 0
 }
 
@@ -83,7 +83,7 @@ func rcSafePart(args []string, in io.Reader, out, errw io.Writer) int {
 		fmt.Fprintln(errw, "rc-safe-part:", err)
 		return 2
 	}
-	fmt.Fprintln(out, safePart(token))
+	fmt.Fprintln(out, SafePart(token))
 	return 0
 }
 
@@ -101,7 +101,7 @@ func rcProcStarted(args []string, _ io.Reader, out, errw io.Writer) int {
 		fmt.Fprintln(errw, "rc-proc-started: pid must be a number")
 		return 2
 	}
-	started, ok := procStarted(pid)
+	started, ok := ProcStarted(pid)
 	if !ok {
 		return 1
 	}
@@ -120,7 +120,7 @@ func rcStartTag(args []string, _ io.Reader, out, errw io.Writer) int {
 	if len(args) == 1 {
 		started = args[0]
 	}
-	fmt.Fprintln(out, startTag(started))
+	fmt.Fprintln(out, StartTag(started))
 	return 0
 }
 
@@ -134,7 +134,7 @@ func rcRouteEdge(args []string, in io.Reader, out, errw io.Writer) int {
 		fmt.Fprintln(errw, "rc-route-edge:", err)
 		return 2
 	}
-	edge := routeEdge(args[0], route)
+	edge := RouteEdge(args[0], route)
 	if edge == nil {
 		return 1
 	}
@@ -152,7 +152,7 @@ func rcSwitchEdge(args []string, _ io.Reader, out, errw io.Writer) int {
 		fmt.Fprintln(errw, "usage: ccmorph-core util rc-switch-edge <edges dir>")
 		return 2
 	}
-	n, edge := switchEdge(args[0])
+	n, edge := SwitchEdge(args[0])
 	fmt.Fprintln(out, n)
 	if edge == nil {
 		return 0

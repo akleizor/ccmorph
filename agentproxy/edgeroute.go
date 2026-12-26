@@ -36,18 +36,18 @@ var (
 	eventsPath  = regexp.MustCompile(`^/v1/code/sessions/[A-Za-z0-9_]+/worker/events$`)
 )
 
-// safePart is any token as one file-name part: every run of characters a path
+// SafePart is any token as one file-name part: every run of characters a path
 // segment cannot hold becomes a single dash.
-func safePart(s string) string { return strings.Trim(notNamePart.ReplaceAllString(s, "-"), "-") }
+func SafePart(s string) string { return strings.Trim(notNamePart.ReplaceAllString(s, "-"), "-") }
 
-// edgeName is a route as the file-name part of its edge's record: a valid
+// EdgeName is a route as the file-name part of its edge's record: a valid
 // profile name whole (the only route whose edge can have run), any other route
 // cleaned and carrying a digest of the whole route so no two share a file.
-func edgeName(route string) string {
+func EdgeName(route string) string {
 	if profileName.MatchString(route) {
 		return route
 	}
-	part := strings.Trim(truncate(safePart(route), 64), "-")
+	part := strings.Trim(truncate(SafePart(route), 64), "-")
 	if part == "" {
 		part = "route"
 	}
@@ -62,7 +62,7 @@ func truncate(s string, n int) string {
 	return s
 }
 
-// procStarted is when the process at pid started, exactly enough that no later
+// ProcStarted is when the process at pid started, exactly enough that no later
 // process the OS gives the same number can share it, spelled as the Remote
 // Control add-on spells it ("darwin:<sec>.<usec>", "<boot id>:<ticks>").
 //
@@ -73,7 +73,7 @@ func truncate(s string, n int) string {
 // every later read and passed for a live edge's identity. The add-on's own
 // copy of this rule refused pid <= 0 and the Go rule did not; the refusal is
 // the right one and is now the only one (#595: identity is pid and start).
-func procStarted(pid int) (string, bool) {
+func ProcStarted(pid int) (string, bool) {
 	if pid <= 0 {
 		return "", false
 	}
@@ -87,9 +87,9 @@ func procStarted(pid int) (string, bool) {
 	return tok, true
 }
 
-// startTag is a process start as one file-name part: the first 16 hex digits
+// StartTag is a process start as one file-name part: the first 16 hex digits
 // of its sha256, or "unknown" when the start could not be read.
-func startTag(started string) string {
+func StartTag(started string) string {
 	if started == "" {
 		return "unknown"
 	}
@@ -145,27 +145,27 @@ func edgeServes(record, route string) map[string]any {
 	return edge
 }
 
-// routeEdge is route's shared edge under edges if it can serve now.
-func routeEdge(edges, route string) map[string]any {
-	return edgeServes(filepath.Join(edges, edgeName(route)+".json"), route)
+// RouteEdge is route's shared edge under edges if it can serve now.
+func RouteEdge(edges, route string) map[string]any {
+	return edgeServes(filepath.Join(edges, EdgeName(route)+".json"), route)
 }
 
-// switchEdge is the shared edge `ccmorph-rc <profile> --switch` hands a profile
+// SwitchEdge is the shared edge `ccmorph-rc <profile> --switch` hands a profile
 // to: how many edges under edges serve, and that edge's record with its start
 // added, or nil unless exactly one serves and its start can be read.
-func switchEdge(edges string) (int, map[string]any) {
+func SwitchEdge(edges string) (int, map[string]any) {
 	files, _ := filepath.Glob(filepath.Join(paths.GlobQuote(edges), "*.json"))
 	sort.Strings(files)
 	var live []map[string]any
 	for _, f := range files {
-		if e := routeEdge(edges, strings.TrimSuffix(filepath.Base(f), ".json")); e != nil {
+		if e := RouteEdge(edges, strings.TrimSuffix(filepath.Base(f), ".json")); e != nil {
 			live = append(live, e)
 		}
 	}
 	if len(live) != 1 {
 		return len(live), nil
 	}
-	started, ok := procStarted(int(live[0]["pid"].(float64)))
+	started, ok := ProcStarted(int(live[0]["pid"].(float64)))
 	if !ok {
 		return 1, nil
 	}
@@ -186,11 +186,11 @@ func lostEndpointNote(target, bridgeDir string, parent int, session, parentStart
 	if session != "" {
 		how += " --session " + session
 	}
-	if routeEdge(edges, target) != nil {
+	if RouteEdge(edges, target) != nil {
 		return fmt.Sprintf("switch    %s has its own live edge, so `%s` writes the word 'route', which "+
 			"each proxy serves from its own route; on this proxy's route meanwhile", target, how)
 	}
-	n, edge := switchEdge(edges)
+	n, edge := SwitchEdge(edges)
 	if edge != nil && int(edge["pid"].(float64)) == parent {
 		switch {
 		case edge["started"] == parentStarted && parentStarted != "":
@@ -471,7 +471,7 @@ func EdgeSessionProfile(bridge, session, account string, port int) string {
 	}
 	started := ""
 	if pid > 0 {
-		started, _ = procStarted(pid)
+		started, _ = ProcStarted(pid)
 	}
 	for _, word := range chain {
 		if word == "route" {

@@ -24,7 +24,7 @@ func runVerb(t *testing.T, verb, in string, args ...string) (int, string) {
 }
 
 // TestRCNamingVerbsAnswerTheSameNamesTheRuleDoes pins the two naming verbs to
-// edgeName and safePart, and to the shape the Python add-on reads back: one
+// EdgeName and SafePart, and to the shape the Python add-on reads back: one
 // line, the name, and nothing else.
 func TestRCNamingVerbsAnswerTheSameNamesTheRuleDoes(t *testing.T) {
 	for _, route := range []string{"gw", "gw_eu", "GW", strings.Repeat("a", 200),
@@ -33,15 +33,15 @@ func TestRCNamingVerbsAnswerTheSameNamesTheRuleDoes(t *testing.T) {
 		if rc != 0 {
 			t.Fatalf("rc-edge-name %q: exit %d", route, rc)
 		}
-		if got := strings.TrimSuffix(out, "\n"); got != edgeName(route) {
-			t.Errorf("rc-edge-name %q = %q, want %q", route, got, edgeName(route))
+		if got := strings.TrimSuffix(out, "\n"); got != EdgeName(route) {
+			t.Errorf("rc-edge-name %q = %q, want %q", route, got, EdgeName(route))
 		}
 		if strings.Count(out, "\n") != 1 {
 			t.Errorf("rc-edge-name %q printed %q; one line only", route, out)
 		}
 	}
 	rc, out := runVerb(t, "rc-safe-part", "/Users/x/a b//c")
-	if rc != 0 || strings.TrimSuffix(out, "\n") != safePart("/Users/x/a b//c") {
+	if rc != 0 || strings.TrimSuffix(out, "\n") != SafePart("/Users/x/a b//c") {
 		t.Errorf("rc-safe-part = %d %q", rc, out)
 	}
 }
@@ -55,8 +55,8 @@ func TestRCEdgeNameTakesARouteArgvCannotCarry(t *testing.T) {
 	for _, route := range []string{"\x00", "a\x00b", "\xed\xb2\x80"} {
 		rc, out := runVerb(t, "rc-edge-name", route)
 		name := strings.TrimSuffix(out, "\n")
-		if rc != 0 || name != edgeName(route) {
-			t.Fatalf("rc-edge-name %q = %d %q, want 0 %q", route, rc, name, edgeName(route))
+		if rc != 0 || name != EdgeName(route) {
+			t.Fatalf("rc-edge-name %q = %d %q, want 0 %q", route, rc, name, EdgeName(route))
 		}
 		for _, r := range name {
 			if !(r == '-' || r == '_' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
@@ -80,7 +80,7 @@ func TestRCProcStartedSaysWhetherItKnows(t *testing.T) {
 	if rc != 0 || strings.TrimSuffix(out, "\n") == "" {
 		t.Fatalf("own pid: exit %d, out %q", rc, out)
 	}
-	want, _ := procStarted(os.Getpid())
+	want, _ := ProcStarted(os.Getpid())
 	if got := strings.TrimSuffix(out, "\n"); got != want {
 		t.Errorf("own pid = %q, want %q", got, want)
 	}
@@ -101,7 +101,7 @@ func TestRCStartTagNamesAnUnreadableStartUnknown(t *testing.T) {
 		t.Errorf("no operand = %d %q, want 0 \"unknown\"", rc, out)
 	}
 	rc, out = runVerb(t, "rc-start-tag", "", "darwin:1764100000.000002")
-	if rc != 0 || strings.TrimSuffix(out, "\n") != startTag("darwin:1764100000.000002") {
+	if rc != 0 || strings.TrimSuffix(out, "\n") != StartTag("darwin:1764100000.000002") {
 		t.Errorf("a start = %d %q", rc, out)
 	}
 }
@@ -201,6 +201,214 @@ func TestRCVerbsRefuseAWrongCallWithoutAnswering(t *testing.T) {
 		if rc, out := runVerb(t, verb, "", args...); rc != 2 || out != "" {
 			t.Errorf("%s %v = %d %q; a wrong call is exit 2 and no answer", verb, args, rc, out)
 		}
+	}
+}
+
+// TestRCExportedRulesAndVerbsAgree pins the six exported edge rules to the
+// legacy rc-* verbs on the same fixtures: Go callers call the rules in-process,
+// while Python keeps asking ccmorph-core util rc-*, and both must answer
+// identically for every input class, including bytes argv cannot carry.
+func TestRCExportedRulesAndVerbsAgree(t *testing.T) {
+	t.Run("EdgeName", func(t *testing.T) {
+		routes := []string{
+			"", "gw", "gw_eu", "GW", strings.Repeat("a", 200),
+			"gw/eu", "gw.eu", "gw eu", ".", "..", "///", "é",
+			"\x00", "a\x00b", "a\x01b\x1f", "\xed\xb2\x80",
+			strings.Repeat("a", 300) + "/",
+		}
+		seen := map[string]string{}
+		for _, route := range routes {
+			want := EdgeName(route)
+			rc, out := runVerb(t, "rc-edge-name", route)
+			if rc != 0 || out != want+"\n" {
+				t.Errorf("rc-edge-name %q = %d %q, want 0 %q", route, rc, out, want+"\n")
+			}
+			if other, dup := seen[want]; dup {
+				t.Errorf("routes %q and %q share EdgeName %q", other, route, want)
+			}
+			seen[want] = route
+		}
+	})
+
+	t.Run("SafePart", func(t *testing.T) {
+		tokens := []string{
+			"", "/Users/x/a b//c", "gw", "GW", "-a-b-", "///",
+			"\x00", "a\x00b", "a\x01b", "é", strings.Repeat("a b", 100), "\xed\xb2\x80",
+		}
+		for _, token := range tokens {
+			want := SafePart(token)
+			rc, out := runVerb(t, "rc-safe-part", token)
+			if rc != 0 || out != want+"\n" {
+				t.Errorf("rc-safe-part %q = %d %q, want 0 %q", token, rc, out, want+"\n")
+			}
+		}
+	})
+
+	t.Run("ProcStarted", func(t *testing.T) {
+		if _, ok := ProcStarted(os.Getpid()); !ok {
+			t.Fatalf("ProcStarted(%d) could not read this process start", os.Getpid())
+		}
+		for _, pid := range []int{os.Getpid(), 0, -5, 1, 2147483647} {
+			want, ok := ProcStarted(pid)
+			rc, out := runVerb(t, "rc-proc-started", "", strconv.Itoa(pid))
+			if ok {
+				if rc != 0 || out != want+"\n" {
+					t.Errorf("rc-proc-started %d = %d %q, want 0 %q", pid, rc, out, want+"\n")
+				}
+			} else if rc != 1 || out != "" {
+				t.Errorf("rc-proc-started %d = %d %q, want 1 and no output", pid, rc, out)
+			}
+		}
+	})
+
+	t.Run("StartTag", func(t *testing.T) {
+		for _, started := range []string{"", "x", "darwin:1764100000.000002", "bootid:12345", "a\tb\x01", "é", strings.Repeat("f", 100)} {
+			want := StartTag(started)
+			args := []string{}
+			if started != "" {
+				args = []string{started}
+			}
+			rc, out := runVerb(t, "rc-start-tag", "", args...)
+			if rc != 0 || out != want+"\n" {
+				t.Errorf("rc-start-tag %q = %d %q, want 0 %q", started, rc, out, want+"\n")
+			}
+		}
+		// The explicit empty operand must answer as the absent one does.
+		rc, out := runVerb(t, "rc-start-tag", "", "")
+		if rc != 0 || out != StartTag("")+"\n" {
+			t.Errorf("rc-start-tag \"\" = %d %q, want 0 %q", rc, out, StartTag("")+"\n")
+		}
+	})
+
+	t.Run("RouteEdge", func(t *testing.T) {
+		edges := t.TempDir()
+		body := servingRecord(t, edges)
+		writeRecord(t, filepath.Join(edges, "gw.json"), merge(body, "route", "gw"))
+		writeRecord(t, filepath.Join(edges, "legacy.json"), body)
+		writeRecord(t, filepath.Join(edges, "GW.json"), merge(body, "route", "gw"))
+		writeRecord(t, filepath.Join(edges, "dead.json"), merge(body, "route", "dead", "pid", 0))
+		writeRecord(t, filepath.Join(edges, EdgeName("a/b c")+".json"), merge(body, "route", "a/b c"))
+		writeRecord(t, filepath.Join(edges, EdgeName("\x00")+".json"), merge(body, "route", "\x00"))
+		writeRecord(t, filepath.Join(edges, EdgeName("a\x01b")+".json"), merge(body, "route", "a\x01b"))
+
+		for _, c := range []struct {
+			edges string
+			route string
+		}{
+			{edges, "gw"},
+			{edges, "legacy"},
+			{edges, "GW"},
+			{edges, "missing"},
+			{edges, "dead"},
+			{edges, "a/b c"},
+			{edges, "\x00"},
+			{edges, "a\x01b"},
+			{edges, ""},
+			{filepath.Join(edges, "missing"), "gw"},
+		} {
+			checkRouteEdgeAgrees(t, c.edges, c.route)
+		}
+	})
+
+	t.Run("SwitchEdge", func(t *testing.T) {
+		checkSwitchEdgeAgrees(t, t.TempDir())
+
+		edges := t.TempDir()
+		body := servingRecord(t, edges)
+		writeRecord(t, filepath.Join(edges, "gw.json"), merge(body, "route", "gw"))
+		checkSwitchEdgeAgrees(t, edges)
+		if n, edge := SwitchEdge(edges); n != 1 || edge == nil || edge["started"] == nil {
+			t.Fatalf("one live route record: SwitchEdge = %d %v, want 1 and started", n, edge)
+		}
+
+		// A legacy record (no route field) counts under its own spelling.
+		legacy := t.TempDir()
+		legacyBody := servingRecord(t, legacy)
+		writeRecord(t, filepath.Join(legacy, "gw.json"), legacyBody)
+		checkSwitchEdgeAgrees(t, legacy)
+		if n, edge := SwitchEdge(legacy); n != 1 || edge == nil {
+			t.Fatalf("one live legacy record: SwitchEdge = %d %v, want 1", n, edge)
+		}
+
+		// A case twin's record (file GW.json naming route gw) counts for nobody.
+		twin := t.TempDir()
+		twinBody := servingRecord(t, twin)
+		writeRecord(t, filepath.Join(twin, "GW.json"), merge(twinBody, "route", "gw"))
+		checkSwitchEdgeAgrees(t, twin)
+		if n, edge := SwitchEdge(twin); n != 0 || edge != nil {
+			t.Fatalf("case twin record: SwitchEdge = %d %v, want 0 nil", n, edge)
+		}
+
+		// One live edge beside one dead record still selects the live edge.
+		mixed := t.TempDir()
+		mixedBody := servingRecord(t, mixed)
+		writeRecord(t, filepath.Join(mixed, "gw.json"), merge(mixedBody, "route", "gw"))
+		writeRecord(t, filepath.Join(mixed, "dead.json"), merge(mixedBody, "route", "dead", "pid", 0))
+		checkSwitchEdgeAgrees(t, mixed)
+		if n, edge := SwitchEdge(mixed); n != 1 || edge == nil || edge["route"] != "gw" {
+			t.Fatalf("one live with one dead: SwitchEdge = %d %v, want 1 naming gw", n, edge)
+		}
+
+		// Two live edges leave nothing for --switch to hand to.
+		two := t.TempDir()
+		twoBody := servingRecord(t, two)
+		writeRecord(t, filepath.Join(two, "gw.json"), merge(twoBody, "route", "gw"))
+		writeRecord(t, filepath.Join(two, "other.json"), merge(twoBody, "route", "other"))
+		checkSwitchEdgeAgrees(t, two)
+		if n, edge := SwitchEdge(two); n != 2 || edge != nil {
+			t.Fatalf("two live edges: SwitchEdge = %d %v, want 2 nil", n, edge)
+		}
+	})
+}
+
+func checkRouteEdgeAgrees(t *testing.T, edges, route string) {
+	t.Helper()
+	edge := RouteEdge(edges, route)
+	rc, out := runVerb(t, "rc-route-edge", route, edges)
+	if edge == nil {
+		if rc != 1 || out != "" {
+			t.Errorf("rc-route-edge %q under %s = %d %q; RouteEdge nil, want exit 1 and no output", route, edges, rc, out)
+		}
+		return
+	}
+	b, err := json.Marshal(edge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rc != 0 || out != string(b)+"\n" {
+		t.Errorf("rc-route-edge %q under %s = %d %q, want 0 %q", route, edges, rc, out, string(b)+"\n")
+	}
+}
+
+func checkSwitchEdgeAgrees(t *testing.T, edges string) {
+	t.Helper()
+	n, edge := SwitchEdge(edges)
+	rc, out := runVerb(t, "rc-switch-edge", "", edges)
+	if rc != 0 {
+		t.Errorf("rc-switch-edge %s = exit %d, want 0", edges, rc)
+		return
+	}
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) < 1 || lines[0] != strconv.Itoa(n) {
+		t.Errorf("rc-switch-edge %s first line = %q, want %q (SwitchEdge n=%d)", edges, out, strconv.Itoa(n), n)
+		return
+	}
+	if edge == nil {
+		if len(lines) != 1 {
+			t.Errorf("rc-switch-edge %s = %q, want one line for nil edge", edges, out)
+		}
+		return
+	}
+	if len(lines) != 2 {
+		t.Errorf("rc-switch-edge %s = %q, want count plus one record line", edges, out)
+		return
+	}
+	b, err := json.Marshal(edge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines[1] != string(b) {
+		t.Errorf("rc-switch-edge %s record = %q, want %q", edges, lines[1], string(b))
 	}
 }
 
