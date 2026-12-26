@@ -33,6 +33,7 @@ var faults = []struct {
 	kind  string
 	match *regexp.Regexp
 }{
+	{"budget_exceeded", regexp.MustCompile(`(?i)ccmorph refused this request locally|nothing was sent to the provider`)},
 	{"refused", regexp.MustCompile(`(?i)policy_violation|content_filter|model_refusal|policy_refusal`)},
 	{"effort", regexp.MustCompile(`(?i)(unsupported|invalid|not support).*effort|effort.*(unsupported|not supported)`)},
 	{"model", regexp.MustCompile(`(?i)model_not_found|unknown model|model.*(not found|not available|does not exist|unsupported)`)},
@@ -43,10 +44,10 @@ var faults = []struct {
 }
 
 func failure(text string) string {
-	if shim.BalanceExhaustedText(text) {
-		return "balance"
-	}
-	for _, f := range faults {
+	for i, f := range faults {
+		if i == 1 && shim.BalanceExhaustedText(text) {
+			return "balance"
+		}
 		if f.match.MatchString(text) {
 			return f.kind
 		}
@@ -117,11 +118,8 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 	id := cmp.Or(j.id, agentproxy.NewPinMarker())
 	ctx := context.Background()
 	deadline, _ := strconv.ParseInt(os.Getenv("CCMORPH_DEADLINE"), 10, 64)
-	if c.Timeout > 0 {
-		limit := time.Now().Add(time.Duration(c.Timeout * 1e9)).Unix()
-		if deadline == 0 || limit < deadline {
-			deadline = limit
-		}
+	if limit := time.Now().Add(time.Duration(c.Timeout * 1e9)).Unix(); c.Timeout > 0 && (deadline == 0 || limit < deadline) {
+		deadline = limit
 	}
 	if deadline > 0 {
 		var cancel context.CancelFunc
@@ -189,47 +187,12 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 		if ctx.Err() != nil {
 			return 124
 		}
-		w := p.runWorker(ctx, pick, prompt, cwd, job, deadline, args, r.Progress)
-		acted = acted || w.toolRan
-		w.toolRan = acted
-		if ctx.Err() != nil {
-			return w, ClassifiedFailure{Cause: CauseTimeout, Scope: ScopeModel, Phase: workerExecPhase(w, w.answer+"\n"+w.errText), LegacyKind: "timeout"}
-		}
-		// Classify the decoded text first: JSON metadata can contain numbers like 503.
-		cf := classifyWorkerFailure(c, w, r.ResumeOnTransient)
-		if p.jsonResult {
-			w.answer = w.out
-		}
-		switch cf.Cause {
-		case CauseBudgetExceeded:
-			w.status = ExitBudgetExceeded
-		case CauseRefusal:
-			w.status = ExitRefusal
-		case CauseTransient:
-			w.status = ExitTransient
-			if p.retries >= r.MaxRetries {
-				return w, cf
-			}
-			if validSessionID(w.session) && w.session != session {
-				session = w.session
-				resumable = true
-			} else if acted && session != "" {
-				resumable = true
-			}
-			if resumable {
-				args = append(slices.Clone(p.args), "--resume", session)
-				prompt = "Continue from the interrupted turn without repeating completed work."
-			} else if acted {
-				return w, cf
-			}
-			select {
-			case <-ctx.Done():
-				return w, ClassifiedFailure{Cause: CauseTimeout, Scope: ScopeModel, Phase: cf.Phase, LegacyKind: "timeout"}
-			case <-retryAfter(time.Second << min(p.retries, 5)):
-				p.retries++
-			}
-			if stop := p.check(); stop != nil {
-				return workerRun{status: stop.Status, errText: stop.Err}, ClassifiedFailure{Cause: "admission", Scope: ScopeNone, Phase: cf.Phase, LegacyKind: "admission"}
+		if v.Preflight && attempt < 3 && !j.fullPin && slices.Contains([]string{"quota", "auth", "balance", "model", "effort"}, v.Failure) {
+			j.exclude[o.key()] = true
+			j.maxTier = cmp.Or(o.Tier, j.tier, "top")
+			if level(j.tier) > level(j.maxTier) {
+				j.tier = j.maxTier
+				j.effort = ""
 			}
 			continue
 		}
@@ -242,15 +205,17 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 		default:
 			fmt.Fprintln(out, result.Result)
 		}
-		if v.Failure == "refused" {
+		switch {
+		case v.Failure == "budget_exceeded":
+			return 20
+		case v.Failure == "refused":
 			return 21
-		}
-		if runErr != nil && cmd.ProcessState != nil {
+		case runErr != nil && cmd.ProcessState != nil:
 			return cmd.ProcessState.ExitCode()
-		}
-		if runErr != nil || result.IsError {
+		case runErr != nil || result.IsError:
 			return 1
+		default:
+			return 0
 		}
-		return 0
 	}
 }

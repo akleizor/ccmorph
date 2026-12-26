@@ -241,6 +241,13 @@ printf '%%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'
 	}
 }
 
+func TestDispatchMidRunBudgetRefusal(t *testing.T) {
+	worker(t, Config{}, `printf '%s\n' '{"type":"assistant","message":{"model":"alpha"}}'
+printf '%s\n' '{"type":"result","is_error":true,"result":"API Error: 402 ccmorph refused this request locally: the ticket'\''s remaining budget is exhausted; nothing was sent to the provider"}'
+exit 1`)
+	runCLI(t, 20, "dispatch", "--id", "job-budget", "work")
+}
+
 func TestResolveSkipsDeciderForKnownTierModels(t *testing.T) {
 	var modelCalls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
