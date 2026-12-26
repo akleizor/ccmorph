@@ -1706,7 +1706,7 @@ def test_the_five_lstat_replacements_stand_issue_1780(path, fixed, original, fun
     pytest.param("router/dispatch.go",
                  '\tif !paths.IsDir(cwd) {',
                  '\tif fi, err := os.Stat(cwd); err != nil || !fi.IsDir() {',
-                 "Dispatch",
+                 "prepareJob",
                  id="dispatch-cwd-dir-gate"),
     pytest.param("settingscompose/compose.go",
                  '\t\tif paths.IsSymlink(join(profileDir, name)) {',
