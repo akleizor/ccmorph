@@ -190,7 +190,7 @@ test "$CCMORPH_ROUTER_WORKER" = 1
 }
 func TestDispatchRefusesBeforeSpawn(t *testing.T) {
 	e := worker(t, Config{DisabledModels: []string{"alpha"}}, "exit 1")
-	for _, args := range [][]string{{"--model", "other"}, {"--model=other"}, {"--fallback-model", "other"}, {"--settings", `{"model":"other"}`}, {"--settings=/file"}, {"--agent", "other"}, {"--effort", "max"}, {"--mcp-config", "--model"}, {"--", "-p"}} {
+	for _, args := range [][]string{{"--model", "other"}, {"--model=other"}, {"--fallback-model", "other"}, {"--settings", `{"model":"other"}`}, {"--settings=/file"}, {"--setting-sources", "user"}, {"--setting-sources=user,project"}, {"--agent", "other"}, {"--effort", "max"}, {"--mcp-config", "--model"}, {"--", "-p"}} {
 		runCLI(t, 2, append([]string{"dispatch", "work", "--"}, args...)...)
 		runCLI(t, 2, append([]string{"dispatch", "--dry-run", "work", "--"}, args...)...)
 	}
@@ -204,6 +204,63 @@ func TestDispatchRefusesBeforeSpawn(t *testing.T) {
 		t.Fatal("worker spawned for a denied request")
 	}
 }
+
+// Scheduled research leads launch as `dispatch -- --append-system-prompt-file
+// R.md --agents agents.json --tools ...`: worker data flags must pass child()
+// and prepareJob() in both space and = form and reach the worker argv, while
+// model/effort/settings routing overrides stay rejected.
+func TestDispatchChildWorkerArgs(t *testing.T) {
+	// prepareJob reads the task tag and budget from the process environment
+	// before it ever sees child()'s verdict, so a caller's scheduled-run
+	// environment (CCMORPH_TASK, CCMORPH_BUDGET_USD) must not decide whether
+	// these cases pass or fail; clear it before the first call.
+	for _, k := range []string{"CCMORPH_DEADLINE", "CCMORPH_BUDGET_USD", "CCMORPH_TASK"} {
+		t.Setenv(k, "")
+	}
+	for _, tc := range []struct{ in, want []string }{
+		{[]string{"--append-system-prompt-file", "RESEARCH-STANDARD.md"}, []string{"--append-system-prompt-file", "RESEARCH-STANDARD.md"}},
+		{[]string{"--append-system-prompt-file=docs/RESEARCH-STANDARD.md"}, []string{"--append-system-prompt-file", "docs/RESEARCH-STANDARD.md"}},
+		{[]string{"--agents", "agents.json"}, []string{"--agents", "agents.json"}},
+		{[]string{`--agents={"lead":{"model":"sonnet"}}`}, []string{"--agents", `{"lead":{"model":"sonnet"}}`}},
+		{[]string{"--append-system-prompt-file", "R.md", "--agents", "agents.json", "--tools", "default"},
+			[]string{"--append-system-prompt-file", "R.md", "--agents", "agents.json", "--tools", "default"}},
+	} {
+		out, _, err := child(tc.in)
+		if err != nil || !slices.Equal(out, tc.want) {
+			t.Fatalf("child(%v) = %v, %v; want %v", tc.in, out, err, tc.want)
+		}
+		_, forwarded, _, _, _, err := prepareJob(job{cwd: t.TempDir(), id: "job", args: tc.in})
+		if err != nil || !slices.Equal(forwarded, tc.want) {
+			t.Fatalf("prepareJob(%v) = %v, %v; want %v", tc.in, forwarded, err, tc.want)
+		}
+	}
+	for _, in := range [][]string{
+		{"--agent", "other"}, {"--settings", `{"model":"other"}`}, {"--setting-sources", "user"},
+		{"--model", "other"}, {"--effort", "max"}, {"--fallback-model", "other"},
+		{"--append-system-prompt-file", "--model"}, {"--agents", "--model"},
+		{"--append-system-prompt-file"}, {"--agents"}, {"--append-system-prompt-file="},
+		{"--append-system-prompt-file", "R.md", "--model", "other"},
+	} {
+		if out, _, err := child(in); err == nil || out != nil {
+			t.Fatalf("child(%v) = %v, %v; want rejection", in, out, err)
+		}
+		if _, _, _, _, _, err := prepareJob(job{cwd: t.TempDir(), id: "job", args: in}); err == nil {
+			t.Fatalf("prepareJob(%v) passed; want rejection", in)
+		}
+	}
+	e := worker(t, Config{}, `printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
+	runCLI(t, 0, "dispatch", "--dry-run", "work", "--", "--append-system-prompt-file", "R.md", "--agents", "agents.json")
+	runCLI(t, 0, "dispatch", "--id", "job-flags", "work", "--", "--append-system-prompt-file", "R.md", "--agents", "agents.json", "--tools", "default")
+	b, err := os.ReadFile(filepath.Join(e.home, "launches"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.TrimSpace(string(b))
+	if !strings.Contains(line, "--append-system-prompt-file R.md ") || !strings.Contains(line, "--agents agents.json ") || !strings.Contains(line, "--tools default ") {
+		t.Fatalf("worker argv lost worker flags: %s", b)
+	}
+}
+
 func TestDispatchPreflightOnly(t *testing.T) {
 	for _, tc := range []struct {
 		name, prior, result string

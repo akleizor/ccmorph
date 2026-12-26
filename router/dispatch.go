@@ -83,7 +83,7 @@ func child(args []string) ([]string, string, error) {
 				out = append(out, k)
 				continue
 			}
-		case "--mcp-config", "--allowedTools", "--disallowedTools", "--tools", "--permission-mode", "--max-turns", "--json-schema", "--append-system-prompt", "--output-format", "--session-id", "--resume", "-r":
+		case "--mcp-config", "--allowedTools", "--disallowedTools", "--tools", "--permission-mode", "--max-turns", "--json-schema", "--append-system-prompt", "--append-system-prompt-file", "--agents", "--output-format", "--session-id", "--resume", "-r":
 			if !inline && len(args) > 0 {
 				v, args = args[0], args[1:]
 			}
