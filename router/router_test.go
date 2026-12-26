@@ -246,6 +246,62 @@ func TestDispatchMidRunBudgetRefusal(t *testing.T) {
 printf '%s\n' '{"type":"result","is_error":true,"result":"API Error: 402 ccmorph refused this request locally: the ticket'\''s remaining budget is exhausted; nothing was sent to the provider"}'
 exit 1`)
 	runCLI(t, 20, "dispatch", "--id", "job-budget", "work")
+	var state map[string]record
+	if err := read(data("state.json"), &state); err != nil {
+		t.Fatal(err)
+	}
+	if s := state["alpha/alpha"]; s.Until != 0 || s.Failures != 0 {
+		t.Fatalf("local budget refusal must not back off model: %+v", s)
+	}
+	if p := state["alpha"]; p.Until != 0 || p.Failures != 0 {
+		t.Fatalf("local budget refusal must not back off provider: %+v", p)
+	}
+}
+
+func TestDispatchPrelaunchOutageFailsOverAndRecoveryResetsFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		errLine  string
+		exitCode int
+		wantFail string
+	}{
+		{"gateway_timeout_rc75", "ccmorph: cannot reach 'alpha': Operation timed out", 75, "transient"},
+		{"adapter_not_ready", "ccmorph: adapter for 'alpha' did not become ready", 1, "transient"},
+		{"launcher_signed_out", "ccmorph: alpha: not signed in", 1, "auth"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := worker(t, Config{}, fmt.Sprintf(`if test "$2" = alpha; then
+ printf '%%s\n' %q >&2
+ exit %d
+fi
+printf '%%s\n' '{"type":"result","result":"recovered","usage":{"output_tokens":3}}'
+`, tc.errLine, tc.exitCode))
+			if got := runCLI(t, 0, "dispatch", "--id", "job-prelaunch", "work"); got != "recovered\n" {
+				t.Fatalf("got %q, want recovered", got)
+			}
+			var state map[string]record
+			if err := read(data("state.json"), &state); err != nil {
+				t.Fatal(err)
+			}
+			if p := state["alpha"]; p.Until <= time.Now().Unix() || p.Failures != 1 {
+				t.Fatalf("expected provider-scoped backoff on alpha, got %+v", p)
+			}
+			rows := hookOutcomes(t, e)
+			if len(rows) != 2 || !rows[0].Preflight || rows[0].Failure != tc.wantFail || rows[1].Failure != "" {
+				t.Fatalf("outcomes: %+v", rows)
+			}
+			// A subsequent success on alpha clears both provider and model failure streaks.
+			now := time.Now().Unix()
+			state["alpha/alpha"] = record{Until: now - 10, Failures: 2}
+			state["alpha"] = record{Until: now - 10, Failures: 2}
+			if err := (outcome{Profile: "alpha", Model: "alpha", End: now}).settle(state); err != nil {
+				t.Fatal(err)
+			}
+			if m, p := state["alpha/alpha"], state["alpha"]; m.Failures != 0 || m.Until != 0 || p.Failures != 0 || p.Until != 0 {
+				t.Fatalf("success must reset failure streaks: model=%+v provider=%+v", m, p)
+			}
+		})
+	}
 }
 
 func TestResolveSkipsDeciderForKnownTierModels(t *testing.T) {
