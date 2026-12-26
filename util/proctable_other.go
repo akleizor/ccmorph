@@ -41,10 +41,11 @@ func ProcStartToken(pid int) (string, bool) {
 	return strings.TrimSpace(string(boot)) + ":" + f[19], true
 }
 
-// imageOf is pid's executable path and argv, from /proc/<pid>/exe and
-// /proc/<pid>/cmdline; false when the command line cannot be read, an
-// unreadable executable link leaving the path empty.
-func imageOf(pid int) (exe string, argv []string, ok bool) {
+// ProcImage is pid's executable path and complete argv, from /proc/<pid>/exe
+// and /proc/<pid>/cmdline; false when the command line cannot be read (no
+// /proc, the pid is gone, or the command line is empty), an unreadable
+// executable link leaving the path empty.
+func ProcImage(pid int) (exe string, argv []string, ok bool) {
 	argv, ok = argvOf(pid)
 	if !ok {
 		return "", nil, false
@@ -53,6 +54,13 @@ func imageOf(pid int) (exe string, argv []string, ok bool) {
 		exe = p
 	}
 	return exe, argv, true
+}
+
+// parseProcCmdline splits /proc/<pid>/cmdline at its NUL boundaries, keeping
+// empty arguments between them and dropping only the terminator's trailing
+// empty string.
+func parseProcCmdline(b []byte) []string {
+	return strings.Split(strings.TrimSuffix(string(b), "\x00"), "\x00")
 }
 
 // A just-exec'd process reaches /proc without its command line for a moment:
@@ -76,7 +84,7 @@ func argvOf(pid int) ([]string, bool) {
 			return nil, false
 		}
 		if len(b) > 0 {
-			return strings.Split(strings.TrimSuffix(string(b), "\x00"), "\x00"), true
+			return parseProcCmdline(b), true
 		}
 		if i == argvOfReads-1 || zombie(pid) {
 			break

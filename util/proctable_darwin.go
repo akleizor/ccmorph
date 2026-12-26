@@ -3,7 +3,6 @@
 package util
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -74,27 +73,14 @@ func sysctlRead(mib []int32, buf []byte) ([]byte, bool) {
 // procImage is pid's executable path and argv from one kern.procargs2 read: the
 // record carries argc, the path of the image the kernel ran, then the arguments
 // as the process was started with them. False when it cannot be read (another
-// user's process, a process that left between the two reads).
+// user's process, a process that left between the two reads) or when the record
+// is malformed or cut short before argc complete arguments.
 func procImage(pid int, buf []byte) (exe string, argv []string, ok bool) {
 	b, ok := sysctlRaw([]int32{1, 49, int32(pid)}, buf)
-	if !ok || len(b) < 4 {
+	if !ok {
 		return "", nil, false
 	}
-	argc := int(binary.LittleEndian.Uint32(b))
-	rest := b[4:]
-	i := bytes.IndexByte(rest, 0) // the exec path, then NUL padding
-	if i < 0 {
-		return "", nil, false
-	}
-	exe = string(rest[:i])
-	rest = bytes.TrimLeft(rest[i:], "\x00")
-	args := make([]string, 0, argc)
-	for len(args) < argc && len(rest) > 0 {
-		a, r, _ := bytes.Cut(rest, []byte{0})
-		args = append(args, string(a))
-		rest = r
-	}
-	return exe, args, true
+	return parseProcArgs2(b)
 }
 
 // procArgv is a process's argv from kern.procargs2, one element per argument as
@@ -105,10 +91,14 @@ func procArgv(pid int, buf []byte) []string {
 	return argv
 }
 
-// imageOf is pid's executable path and argv, from one read of the kernel's own
-// record: the executable is what pid ran, not argv[0], which the program
-// itself chooses.
-func imageOf(pid int) (string, []string, bool) { return procImage(pid, nil) }
+// ProcImage is pid's executable path and complete argv, from one read of the
+// kernel's own record: the executable is what pid ran, not argv[0], which the
+// program itself chooses. ok is false when the record cannot be read or is
+// malformed or truncated; a caller deciding whether to signal a process must
+// treat false as "not this process", never as a match.
+func ProcImage(pid int) (exe string, argv []string, ok bool) {
+	return procImage(pid, nil)
+}
 
 // procArgs is procArgv space-joined the way ps's command= column reads; ""
 // when it cannot be read.

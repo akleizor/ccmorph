@@ -88,6 +88,116 @@ func psOutput(ctx context.Context, env []string, args ...string) (raw []byte, gr
 	return raw, false, err
 }
 
+// ProcessTableComplete is one complete read of the process table: the kernel's
+// table when its self-check passes, otherwise ps bounded by ctx. Unlike
+// ProcessTable, which keeps whatever rows a ps pass managed to print, it answers
+// false and a nil table unless the whole read succeeded: a ps that exits
+// non-zero, prints no rows, or prints any malformed or duplicate line fails the
+// read rather than letting a caller act on a subset.
+func ProcessTableComplete(ctx context.Context) (ProcTable, bool) {
+	if t, ok := sysctlTable(); ok && len(t) > 0 {
+		return ProcTable(t), true
+	}
+	return psProcessTableComplete(ctx)
+}
+
+func psProcessTableComplete(ctx context.Context) (ProcTable, bool) {
+	raw, _, err := psOutput(ctx, nil, "-axo", "pid=,ppid=,comm=")
+	if err != nil {
+		return nil, false
+	}
+	rows, ok := parsePSProcSkeleton(raw)
+	if !ok || len(rows) == 0 {
+		return nil, false
+	}
+	// The command pass is required here, not enrichment: a table without every
+	// row's argv is incomplete for a caller deciding what a process is.
+	raw, _, err = psOutput(ctx, nil, "-axo", "pid=,command=")
+	if err != nil {
+		return nil, false
+	}
+	if !applyPSProcCommands(rows, raw) {
+		return nil, false
+	}
+	return ProcTable(rows), true
+}
+
+// psDecimal parses a non-negative decimal field ps prints, rejecting signs and
+// other spellings Atoi would take.
+func psDecimal(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	return n, err == nil
+}
+
+// parsePSProcSkeleton parses one `ps -axo pid=,ppid=,comm=` output; false if
+// any non-blank line lacks a decimal pid, a ppid and a comm, or repeats a pid.
+// Pid 0 is the kernel task on darwin, so it is a valid row.
+func parsePSProcSkeleton(raw []byte) (map[int]psRow, bool) {
+	rows := map[int]psRow{}
+	for _, l := range strings.Split(string(raw), "\n") {
+		f := strings.Fields(l)
+		if len(f) == 0 {
+			continue
+		}
+		if len(f) < 3 {
+			return nil, false
+		}
+		pid, ok := psDecimal(f[0])
+		if !ok {
+			return nil, false
+		}
+		ppid, ok := psDecimal(f[1])
+		if !ok {
+			return nil, false
+		}
+		if _, dup := rows[pid]; dup {
+			return nil, false
+		}
+		rows[pid] = psRow{ppid: ppid, comm: strings.Join(f[2:], " ")}
+	}
+	return rows, true
+}
+
+// applyPSProcCommands sets each skeleton row's args from one
+// `ps -axo pid=,command=` output; false on a non-blank line without a decimal
+// pid, a repeated pid, or a pass that enriches no skeleton row. A row for a pid
+// the skeleton pass did not see is ignored (a process started between passes,
+// or the second ps itself), so the command pass never adds a row without its
+// parent and comm.
+func applyPSProcCommands(rows map[int]psRow, raw []byte) bool {
+	seen := map[int]bool{}
+	matched := 0
+	for _, l := range strings.Split(string(raw), "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		p, rest := l, ""
+		if i := strings.IndexAny(l, " \t"); i >= 0 {
+			p, rest = l[:i], strings.TrimSpace(l[i+1:])
+		}
+		pid, ok := psDecimal(p)
+		if !ok || seen[pid] {
+			return false
+		}
+		seen[pid] = true
+		if r, exists := rows[pid]; exists {
+			r.args = rest
+			rows[pid] = r
+			matched++
+		}
+	}
+	return matched > 0
+}
+
 // psProcessTable is processTable through ps. Start times are read only when
 // needStart is set so hop, session ancestry, and adapter-liveness checks do not
 // pay a third ps invocation whose output they never read; a ps without lstart

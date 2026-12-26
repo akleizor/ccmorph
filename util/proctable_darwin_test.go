@@ -5,9 +5,33 @@ package util
 import (
 	"os"
 	"os/exec"
+	"slices"
 	"testing"
 	"time"
 )
+
+func TestProcImageParsesKernProcArgs2AndRejectsTruncatedBuffers(t *testing.T) {
+	orig := sysctlRaw
+	t.Cleanup(func() { sysctlRaw = orig })
+	var gotMIB []int32
+	payload := kernProcArgs2(3, "/usr/local/bin/node\x00\x00node\x00/a b/cli.js\x00\x00HOME=/x\x00")
+	sysctlRaw = func(mib []int32, buf []byte) ([]byte, bool) {
+		gotMIB = append([]int32(nil), mib...)
+		return payload, true
+	}
+	exe, argv, ok := ProcImage(42)
+	if !ok || exe != "/usr/local/bin/node" || !slices.Equal(argv, []string{"node", "/a b/cli.js", ""}) {
+		t.Fatalf("ProcImage: got exe %q argv %q ok=%v", exe, argv, ok)
+	}
+	if !slices.Equal(gotMIB, []int32{1, 49, 42}) {
+		t.Fatalf("kern.procargs2 MIB = %v, want [1 49 42]", gotMIB)
+	}
+
+	payload = kernProcArgs2(3, "/usr/local/bin/node\x00\x00node\x00/a b/cli.js\x00\x00x")
+	if exe, argv, ok := ProcImage(42); ok || exe != "" || argv != nil {
+		t.Fatalf("a truncated record must not answer, got %q %q ok=%v", exe, argv, ok)
+	}
+}
 
 func TestSysctlProcessTableSeesAChild(t *testing.T) {
 	before := time.Now()
