@@ -160,7 +160,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 
 	defaultModel, tag := "", ""
 	routeBase, routeKey, routeVia := "", "", "" // a gateway's endpoint, key and profile proxy, for the reach probe (#260)
-	typ, usageRoute := "", ""
+	typ, usageRoute, prepareCmd := "", "", ""
 	l.usageHook = ""
 	routed, isProvider, needsAdapter := false, false, false
 	if name != "" {
@@ -172,7 +172,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 		if !ok {
 			return nil, 1
 		}
-		typ, usageRoute = f["type"], f["usage_route"]
+		typ, usageRoute, prepareCmd = f["type"], f["usage_route"], f["prepare_cmd"]
 		l.usageHook = l.usageHookFor(name, typ, usageRoute)
 		if pricing := usagePricing(typ, usageRoute); pricing != "" {
 			// A turn's row is priced from the models.dev slice on disk; keep it
@@ -300,6 +300,10 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 			l.err("cannot run '" + name + "' with --bg/--background: its monthly_budget_usd proxy stops when ccmorph exits; run in the foreground")
 			return nil, 1
 		}
+	}
+
+	if opensSession && !l.prepare(name, prepareCmd) {
+		return nil, 1
 	}
 
 	// A gateway launch asks its endpoint first, bounded the way doctor is, so

@@ -145,7 +145,7 @@ var (
 	budgetRE = regexp.MustCompile(`^([0-9]+\.?[0-9]*|\.[0-9]+)$`)
 	digits   = regexp.MustCompile(`^[0-9]+$`)
 	modelID  = regexp.MustCompile(`^[A-Za-z0-9._:\[\]()@/-]+$`)
-	common   = []string{"type", "model", "model_defaults", "model_source", "private", "monthly_budget_usd", "effort", "effort.*", "context_discovered"}
+	common   = []string{"type", "model", "model_defaults", "model_source", "private", "monthly_budget_usd", "effort", "effort.*", "context_discovered", "prepare_cmd"}
 	perType  = map[string][]string{
 		"sub":      {"email", "usage_route"},
 		"token":    {"token", "usage_route"},
@@ -344,6 +344,10 @@ func checkKey(name, k, v string, lists Lists) error {
 	case k == "type" || k == "email" || k == "token" || k == "base_url" || k == "api_key" || k == "model" ||
 		k == "adapter" || k == "tag" || k == "provider" || k == "context_discovered" || k == "window_sources" ||
 		k == "usage_route":
+	case k == "prepare_cmd":
+		if strings.TrimSpace(v) == "" {
+			return fail("prepare_cmd must not be empty")
+		}
 	case k == "excluded_models":
 		if v == "" || strings.ContainsAny(v, " \t\v\f") || strings.HasPrefix(v, ",") || strings.HasSuffix(v, ",") || strings.Contains(v, ",,") {
 			return fail("excluded_models must be comma-separated exact model IDs")

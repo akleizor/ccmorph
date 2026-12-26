@@ -53,6 +53,9 @@ effort=medium
 #              sub, token, provider: install no usage hook, so the profile
 #              writes no usage receipt. Default: the hook. The launch still
 #              reaches its upstream exactly as it otherwise would.
+# prepare_cmd  shell command run via /bin/sh -c on `ccmorph use` and before a
+#              session launches (e.g. switch a local model server or open a
+#              tunnel). Runs with CCMORPH_PROFILE set; stdout goes to stderr.
 # env.CCMORPH_MASK=1
 #              mask secrets before they reach the endpoint: keys, tokens and
 #              personal data go upstream as placeholders and are put back in

@@ -163,6 +163,19 @@ func TestValidateRefusesAnUnknownUsageRoute(t *testing.T) {
 	}
 }
 
+func TestReadAcceptsPrepareCmdAndRefusesEmptyValue(t *testing.T) {
+	f, _, err := read(t, "type=sub\nemail=a\nprepare_cmd=echo ready\n")
+	if err != nil || f["prepare_cmd"] != "echo ready" {
+		t.Fatalf("prepare_cmd did not load: f=%v err=%v", f, err)
+	}
+	if err := Validate("p", f); err != nil {
+		t.Fatalf("Validate rejected prepare_cmd: %v", err)
+	}
+	if _, _, err := read(t, "type=sub\nemail=a\nprepare_cmd=   \n"); err == nil || !strings.Contains(err.Error(), "prepare_cmd") {
+		t.Fatalf("blank prepare_cmd must be refused: %v", err)
+	}
+}
+
 func TestReadRefusesWithTheMessageZshPrinted(t *testing.T) {
 	for conf, want := range map[string]string{
 		"type=sub\n":                                                "has no email",
