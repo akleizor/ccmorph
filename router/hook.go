@@ -3,9 +3,11 @@ package router
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -125,47 +127,27 @@ func frontmatterModel(doc string) string {
 // aliases through as real Claude ids.
 func aliasFor(profile, model string) string {
 	want := modelid.TrimWindowMarker(model)
-	var conf map[string]string
-	confRead := false
 	for _, a := range modelid.TierWords {
 		v := os.Getenv(modelid.TierEnvKey(a))
 		if v == "" {
-			if !confRead {
-				confRead = true
-				var err error
-				conf, err = readProfileConf(profile)
-				if err != nil {
-					noteTierRefusal(profile, err)
-				}
-			}
-			v = conf["env."+modelid.TierEnvKey(a)]
+			v = profileTier(profile, a)
 		}
-		if v != "" && modelid.TrimWindowMarker(v) == want || v == "" && want == a {
+		if v != "" && modelid.TrimWindowMarker(v) == want || want == a && (v == "" || strings.HasPrefix(modelid.TierWord(v), "claude-"+a+"-")) {
 			return a
 		}
 	}
 	return ""
 }
 
-// hookStderr is where the hook says what the event's answer must not carry:
-// stdout belongs to the PreToolUse contract's JSON, so a conf the hook cannot
-// read is named here — for `ccmorph router hook pre` that is the process's
-// stderr, where a hook's diagnostics belong (GH-1138). A variable so a test
-// can read it.
+// Hook stdout is reserved for the host's JSON response.
 var hookStderr io.Writer = os.Stderr
 
-// tierRefusalSeen remembers the profiles this process has already named a tier
-// refusal for: aliasFor reads a profile's tiers up to three times per route,
-// and a notice on each reading is noise — every refused profile is named once
-// per process (GH-1138).
 var (
 	tierRefusalMu   sync.Mutex
 	tierRefusalSeen = map[string]bool{}
 )
 
-// noteTierRefusal says the skip line every reader shares — the one util spells
-// — for a profile whose conf the tier read could not, once per profile per
-// process (GH-1138).
+// Report unreadable profiles once, not once per alias.
 func noteTierRefusal(name string, err error) {
 	tierRefusalMu.Lock()
 	defer tierRefusalMu.Unlock()
@@ -192,7 +174,7 @@ var hookBudget = 16 * time.Second
 // PreToolUse routes an Agent call: an explicit `@ccmorph` directive on the
 // first line of the prompt pins (profile, model, effort) strictly and never
 // falls back silently; otherwise a pick the session runs natively gets its
-// alias and effort filled in, and unpinned auto-routing never denies a call.
+// alias and effort filled in. A failed decision never inherits a default.
 func PreToolUse(in io.Reader, w io.Writer) {
 	var ev struct {
 		SessionID      string         `json:"session_id"`
@@ -201,7 +183,13 @@ func PreToolUse(in io.Reader, w io.Writer) {
 		ToolUseID      string         `json:"tool_use_id"`
 		TranscriptPath string         `json:"transcript_path"`
 	}
-	if json.NewDecoder(in).Decode(&ev) != nil || ev.ToolName != "Agent" && ev.ToolName != "Task" {
+	if err := json.NewDecoder(in).Decode(&ev); err != nil {
+		if Enabled() {
+			denyPreToolUse(w, "ccmorph: invalid Agent hook input")
+		}
+		return
+	}
+	if ev.ToolName != "Agent" && ev.ToolName != "Task" {
 		return
 	}
 	str := func(k string) string { return inputString(ev.ToolInput, k) }
@@ -233,160 +221,189 @@ func PreToolUse(in io.Reader, w io.Writer) {
 			effort = pin.Effort
 		}
 	}
-	emitted := false
-	defer func() {
-		if !emitted && hint.isHint() {
-			hookOut(w, map[string]any{"hookSpecificOutput": map[string]any{
-				"hookEventName": "PreToolUse",
-				"updatedInput":  cloneToolInput(ev.ToolInput, prompt, effort),
-			}})
+	pass := func() {
+		if hint.isHint() {
+			hookOut(w, Row{"hookSpecificOutput": Row{"hookEventName": "PreToolUse", "updatedInput": cloneToolInput(ev.ToolInput, prompt, effort)}})
 		}
-	}()
-	if os.Getenv(WorkerEnv) == "1" { // a worker's own subagents run as it asked
-		return
 	}
+
 	c, err := LoadConfig()
-	if err != nil || !c.Enabled {
+	if err != nil {
+		denyPreToolUse(w, "ccmorph: cannot read router.json: "+err.Error())
 		return
 	}
-	unrouted := func(reason string, extra ...Row) {
+	if !c.Enabled {
+		pass()
+		return
+	}
+	unrouted := func(reason string, fields Row) {
 		row := Row{"ts": nowSec(), "event": "unrouted", "reason": reason, "tool_use_id": ev.ToolUseID}
-		for _, e := range extra {
-			for k, v := range e {
-				if v != "" {
-					row[k] = v
-				}
-			}
-		}
+		maps.Copy(row, fields)
 		if err := outcomeAppend(row); err != nil {
 			reportLedgerError("unrouted outcome for "+ev.ToolUseID, err)
 		}
 	}
-	subagent := str("subagent_type")
-	inputModel := str("model")
-	if inputModel != "" && !strings.EqualFold(inputModel, "inherit") {
-		unrouted("pinned", Row{"pin_source": "input", "model": inputModel, "subagent_type": subagent})
-		return
+	deny := func(reason string) {
+		unrouted(reason, nil)
+		denyPreToolUse(w, "ccmorph: "+reason+"; check ccmorph router status or pin @ccmorph <profile>/<model>")
 	}
-	if subagent == "fork" {
-		unrouted("pinned", Row{"pin_source": "fork", "subagent_type": subagent})
-		return
-	}
-	if fm := agentPinnedModel(subagent); fm != "" {
-		unrouted("pinned", Row{"pin_source": "agent", "model": fm, "subagent_type": subagent})
-		return
-	}
-	session := sessionProfile(ev.SessionID)
-	var only []string
-	if !portableAgent(str("subagent_type")) {
-		only = []string{session}
-	}
-	// One window for both routes: hookBudget is an absolute deadline under the
-	// hooks.json timeout, and Decide hands its deadline to every ledger write
-	// that follows, so the second route shares the window the hook started
-	// with instead of re-arming it (#873).
-	deadline := time.Now().Add(hookBudget)
-	homeModel := sessionModel(ev.TranscriptPath)
-	deliver := func(d Decision, alias, via string, extra Row, allowRetry bool, stage func() error) (delivered, retry bool) {
-		startedAt := nowSec()
-		claimed := claimProbeLeases(d.Pick.Profile, d.Pick.RouterProfile(), d.Pick.Model, startedAt)
-		if !claimed && allowRetry {
-			return false, true
-		}
-		if stage != nil {
-			if err := stage(); err != nil {
-				if claimed {
-					releaseProbeLeases(d.Pick.Profile, d.Pick.RouterProfile(), d.Pick.Model, startedAt)
-				}
-				return false, false
-			}
-		}
-		extra["ts"] = startedAt
-		emitted = true
-		reserve(newID("native"), d, prompt, extra)
-		input := cloneToolInput(ev.ToolInput, prompt, d.Pick.Effort)
-		if alias != "" {
-			input["model"] = alias
-		} else if strings.EqualFold(inputModel, "inherit") {
-			delete(input, "model")
-		}
-		hookOut(w, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PreToolUse", "updatedInput": input,
-			"additionalContext": fmt.Sprintf("router: %s → %s · %s · effort %s%s.", d.Task.Label(), d.Pick.RouterProfile(), d.Pick.Model, d.Pick.Effort, via)}})
-		return true, false
-	}
-	reqDomain, reqTier, taskSource := hint.Domain, hint.Tier, ""
-	for attempt := range 2 {
-		allowRetry := attempt == 0 && time.Now().Before(deadline)
-		d, err := Decide(c, Request{Prompt: prompt, Domain: reqDomain, Tier: reqTier, Effort: effort, Only: only, Home: session,
-			HomeModel: homeModel, Deadline: deadline})
-		if err != nil || d.Pick == nil { // the router picks a model; it never blocks the call
-			reason := "no profile serves this agent's domain and tier"
-			if err != nil {
-				reason = err.Error()
-			}
-			unrouted(reason)
-			return
-		}
-		if taskSource == "" {
-			reqDomain, reqTier, taskSource = d.Task.Domain, d.Task.Tier, d.Task.Source
+	session, agent := sessionProfile(ev.SessionID), str("subagent_type")
+	model, source := strings.TrimSpace(str("model")), "input"
+	if model == "" || strings.EqualFold(model, "inherit") {
+		if agent == "fork" {
+			model, source = sessionModel(ev.TranscriptPath), "fork"
 		} else {
-			d.Task.Source = taskSource
+			model, source = agentPinnedModel(agent), "agent"
 		}
+	}
+	if model != "" || source == "fork" {
+		if !permittedTarget(c, session, model, true, Task{}) {
+			deny("agent profile or model is disabled, advisor-only or unresolved")
+			return
+		}
+		fields := Row{"pin_source": source}
+		if agent != "" {
+			fields["subagent_type"] = agent
+		}
+		if model != "" {
+			fields["model"] = model
+		}
+		unrouted("pinned", fields)
+		pass()
+		return
+	}
+	if os.Getenv(WorkerEnv) == "1" {
+		pass()
+		return
+	}
+	if strings.TrimSpace(prompt) == "" && str("resume") == "" {
+		deny("missing Agent prompt")
+		return
+	}
+	req := Request{Prompt: prompt, Domain: hint.Domain, Tier: hint.Tier, Effort: effort, Home: session,
+		HomeModel: sessionModel(ev.TranscriptPath), Deadline: time.Now().Add(hookBudget)}
+	if !portableAgent(agent) {
+		req.Only = []string{session}
+	}
+	d, err := decideBy(req.Deadline, c, req)
+	if err != nil {
+		deny(err.Error())
+		return
+	}
+	if d.Pick == nil {
+		deny("no profile serves this agent's domain and tier")
+		return
+	}
+	// Consider the winning remote route once, then only already-ranked native
+	// candidates. No second classification, fresh quota sweep or default model.
+	for i := range d.ranked {
+		o := &d.ranked[i]
+		local := o.Profile == session
 		alias := ""
-		if d.Pick.Profile == session {
-			alias = aliasFor(session, d.Pick.Model)
+		if local {
+			alias = aliasFor(session, o.Model)
 		}
-		// An edge session's proxy serves any profile it holds: the pick runs as this
-		// session's own subagent, its requests sent to the picked profile. The Agent
-		// tool takes only Claude's aliases, so the model is left to the proxy.
-		if alias == "" {
-			if word, ok := edgeWord(d.Pick.Profile, deadline); ok {
-				if done, retry := deliver(d, "", " (through the edge)", Row{"tool_use_id": ev.ToolUseID, "native": true, "edge": word}, allowRetry,
-					func() error { return leavePick(ev.SessionID, prompt, word, d.Pick.Model) }); done {
-					return
-				} else if retry {
-					continue
-				}
-			}
-			// Any other ccmorph session runs behind the launcher's agent proxy,
-			// which serves the profiles whose sign-in it can carry.
-			if dir := os.Getenv(agentproxy.DirEnv); dir != "" && proxyServes(d.Pick.Profile) {
-				if done, retry := deliver(d, "", " (through the agent proxy)", Row{"tool_use_id": ev.ToolUseID, "native": true, "proxy": d.Pick.Profile}, allowRetry,
-					func() error {
-						return agentproxy.LeavePick(dir, ev.SessionID, prompt, agentproxy.Pick{Word: d.Pick.Profile, Model: d.Pick.Model})
-					}); done {
-					return
-				} else if retry {
-					continue
-				}
-			}
-		}
-		if alias == "" && session != "" { // pick the best model this session runs natively from the scored pool
-			var native []Option
-			for _, o := range d.ranked {
-				if o.Profile == session && aliasFor(session, o.Model) != "" {
-					native = append(native, o)
-				}
-			}
-			if len(native) > 0 {
-				ranked := Choose(native, c.Order)
-				d.ranked = ranked
-				d.Pick = &ranked[0]
-				d.Shortlist = ranked[:min(8, len(ranked))]
-				alias = aliasFor(session, d.Pick.Model)
-			}
-		}
-		if alias == "" { // never deny the call to force a delegate
-			unrouted("pick is on profile " + d.Pick.RouterProfile())
-			return
-		}
-		if done, retry := deliver(d, alias, "", Row{"tool_use_id": ev.ToolUseID, "native": true}, allowRetry, nil); done {
-			return
-		} else if retry {
+		if i > 0 && alias == "" {
 			continue
 		}
+		if !permittedTarget(c, o.Profile, o.Model, local, d.Task) || alias != "" && !modelRoutable(c, c.Profiles[session], c.Profiles[o.RouterProfile()], alias) {
+			continue
+		}
+		at := nowSec()
+		if !claimProbeLeases(o.Profile, o.RouterProfile(), o.Model, at) {
+			continue
+		}
+		extra := Row{"ts": at, "tool_use_id": ev.ToolUseID, "native": true}
+		input := cloneToolInput(ev.ToolInput, prompt, o.Effort)
+		via := ""
+		if alias == "" {
+			word, dir, kind := o.Profile, os.Getenv(agentproxy.DirEnv), "agent proxy"
+			if edge, ok := edgeWord(o.Profile, req.Deadline); ok {
+				dir, word, kind = edgeAgents(), edge, "edge"
+				extra["edge"] = edge
+			} else if dir != "" && proxyServes(o.Profile) {
+				extra["proxy"] = word
+			} else {
+				dir = ""
+			}
+			if dir == "" {
+				releaseProbeLeases(o.Profile, o.RouterProfile(), o.Model, at)
+				continue
+			}
+			marked, e := stagePick(dir, ev.SessionID, prompt, word, o.Model)
+			if e != nil {
+				releaseProbeLeases(o.Profile, o.RouterProfile(), o.Model, at)
+				continue
+			}
+			input["prompt"] = marked
+			delete(input, "model")
+			// A first-party bare tier needs Claude Code's concrete request ID.
+			if modelid.IsTier(o.Model) && os.Getenv(modelid.TierEnvKey(o.Model)) == "" {
+				alias = o.Model
+			}
+			via = " (through the " + kind + ")"
+		}
+		if alias != "" {
+			input["model"] = alias
+		}
+		d.Pick = o
+		reserve(newID("native"), d, prompt, extra)
+		hookOut(w, Row{"hookSpecificOutput": Row{"hookEventName": "PreToolUse", "updatedInput": input,
+			"additionalContext": fmt.Sprintf("router: %s → %s · %s · effort %s%s.", d.Task.Label(), o.RouterProfile(), o.Model, o.Effort, via)}})
 		return
 	}
+	deny("no eligible route could be delivered")
+}
+
+// permittedTarget checks both the requested name and its effective binding.
+// Only an explicit profile/model directive may bypass these checks.
+func permittedTarget(c Config, name, model string, local bool, task Task) bool {
+	base := c.Profiles[name]
+	if base.Disabled || base.Reserved {
+		return false
+	}
+	conf, err := readProfileConf(name)
+	if err != nil {
+		return false
+	}
+	if model == "" || strings.EqualFold(model, "inherit") {
+		model = cmp.Or(conf["env.ANTHROPIC_MODEL"], conf["model"])
+		if local {
+			model = cmp.Or(os.Getenv("ANTHROPIC_MODEL"), model)
+		}
+		if model == "" {
+			return len(c.DisabledModels)+len(c.AdvisorOnly)+len(base.DisabledModels) == 0
+		}
+	}
+	spec := agentproxy.TargetSpec{Tiers: confEnvTiers(conf), ModelMap: parseConfModelMap(conf)}
+	if local {
+		for _, a := range modelid.TierWords {
+			if v := os.Getenv(modelid.TierEnvKey(a)); v != "" {
+				spec.Tiers[a] = v
+			}
+		}
+		if port, ok := edgePort(); ok {
+			switch name {
+			case filepath.Base(os.Getenv("CLAUDE_CONFIG_DIR")):
+				spec = edgeTargetSpec("account", port, conf, spec)
+			case agentproxy.EdgeRoute(rcBridge(), port):
+				spec = edgeTargetSpec("route", port, conf, spec)
+			}
+		}
+	}
+	tier := modelid.TierWord(model)
+	target := cmp.Or(spec.ModelMap[model], spec.ModelMap[tier], spec.Tiers[tier], model)
+	pool := c.Profiles[resolvePoolForModel(name, modelid.TrimWindowMarker(target))]
+	if pool.Disabled || pool.Reserved {
+		return false
+	}
+	for _, id := range []string{model, target} {
+		l, _ := configLabel(c.Labels, id)
+		if !modelRoutable(c, base, pool, id) || aboveTier(task, id, l.Tier) {
+			return false
+		}
+	}
+	return true
 }
 
 func resultText(v any) string {
@@ -613,14 +630,9 @@ func transcriptUsage(path string) turnUsage {
 		}
 		var e struct {
 			Message struct {
-				ID    string `json:"id"`
-				Role  string `json:"role"`
-				Usage *struct {
-					In         int64 `json:"input_tokens"`
-					CacheRead  int64 `json:"cache_read_input_tokens"`
-					CacheWrite int64 `json:"cache_creation_input_tokens"`
-					Out        int64 `json:"output_tokens"`
-				} `json:"usage"`
+				ID    string     `json:"id"`
+				Role  string     `json:"role"`
+				Usage *turnUsage `json:"usage"`
 			} `json:"message"`
 		}
 		if json.Unmarshal(line, &e) != nil || e.Message.Role != "assistant" || e.Message.Usage == nil {

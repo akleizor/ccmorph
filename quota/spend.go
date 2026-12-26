@@ -166,6 +166,12 @@ func MonthSpendUSD(name string) (float64, error) {
 	return tallies[name].MonthUSD, nil
 }
 
+// MonthlyBudget accepts only positive, finite plan limits.
+func MonthlyBudget(raw string) (float64, bool) {
+	v, err := strconv.ParseFloat(raw, 64)
+	return v, err == nil && v > 0 && !math.IsInf(v, 0)
+}
+
 // spendEntry is a gateway or budget profile's row. It reads the receipts the
 // profile's own turns wrote; it never makes a request, so it costs nothing. A
 // store the read could not see whole is not an empty month: the entry carries
@@ -178,7 +184,7 @@ func spendEntry(name, budgetRaw string) Entry {
 	e := Entry{Profile: name, Kind: "gateway", Windows: []Window{}}
 	s := &Spend{}
 	var budget *float64
-	if v, err := strconv.ParseFloat(budgetRaw, 64); err == nil && v > 0 && !math.IsInf(v, 0) {
+	if v, ok := MonthlyBudget(budgetRaw); ok {
 		budget = &v
 		s.BudgetUSD = budget
 		e.Kind = "budget"

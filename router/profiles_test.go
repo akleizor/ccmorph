@@ -199,7 +199,7 @@ func TestMultiPoolProviderSplitsIntoIndependentRouterProfiles(t *testing.T) {
 	}
 	// Claude pool is 100% spent, Gemini pool is healthy: writing/mid picks agy:gemini
 	// while executing against the underlying conf profile "agy".
-	d, err := Decide(Config{}, Request{Prompt: "draft release notes", Domain: "writing"})
+	d, err := Resolve(Config{}, Request{Prompt: "draft release notes", Domain: "writing"})
 	if err != nil || d.Pick == nil {
 		t.Fatalf("Decide failed: pick=%+v err=%v", d.Pick, err)
 	}
@@ -207,9 +207,9 @@ func TestMultiPoolProviderSplitsIntoIndependentRouterProfiles(t *testing.T) {
 		t.Fatalf("pick = %+v, want profile=agy pool=agy:gemini model=gemini-4-hydrogen-medium", d.Pick)
 	}
 	// --profile agy:claude pins only Claude (which is spent), returning nil pick.
-	dClaude, err := Decide(Config{}, Request{Prompt: "fix bug", Domain: "code", Tier: "mid", Profile: "agy:claude"})
+	dClaude, err := Resolve(Config{}, Request{Prompt: "fix bug", Domain: "code", Tier: "mid", Profile: "agy:claude"})
 	if err != nil {
-		t.Fatalf("Decide(agy:claude): %v", err)
+		t.Fatalf("Resolve(agy:claude): %v", err)
 	}
 	if dClaude.Pick != nil {
 		t.Fatalf("spent agy:claude pool must not be picked: %+v", dClaude.Pick)
@@ -538,7 +538,7 @@ func TestMultiPoolValidationReportAndBackoffWindows(t *testing.T) {
 	_, _ = Profiles(Config{}, false, true, nil)
 
 	// (1) Named pool + mismatched model is rejected by Decide.
-	if _, err := Decide(Config{}, Request{
+	if _, err := Resolve(Config{}, Request{
 		Prompt: "fix", Domain: "code", Tier: "mid", Profile: "agy:claude", Model: "gemini-4-carbon-high",
 	}); err == nil || !strings.Contains(err.Error(), "does not belong to pool") {
 		t.Fatalf("expected pool/model mismatch error, got %v", err)
@@ -671,7 +671,7 @@ func TestLabelerPrecedenceCanonicalFallbackAndCacheHygiene(t *testing.T) {
 	}
 	// Priority 3: legacy sourceless cache entry is re-judged and replaced with Source="decider" + Vision.
 	lLeg, _ := labels("gw", "m-legacy")
-	if lLeg.Family != "m" || lLeg.Tier != "mid" || lLeg.Source != "decider" || lLeg.Vision == nil || !*lLeg.Vision || lLeg.ImageGen {
+	if lLeg.Family != "m" || lLeg.Tier != "mid" || lLeg.Source != "decider" || lLeg.Vision == nil || !*lLeg.Vision || lLeg.imageOnly() {
 		t.Fatalf("re-judged legacy label = %+v, want m/mid/decider/vision=true/image_gen=false", lLeg)
 	}
 	if !slices.Equal(judged, []string{"m-legacy"}) {
@@ -749,7 +749,7 @@ func TestRouterJSONLabelOverrideClearsFalseDeciderCapabilities(t *testing.T) {
 
 		labels := labeler(cfg, ps, d, time.Now().Add(5*time.Second), false)
 		got, ok := labels("gw", model)
-		if !ok || got.Source != "decider" || got.ImageGen || got.Vision == nil || *got.Vision {
+		if !ok || got.Source != "decider" || got.imageOnly() || got.Vision == nil || *got.Vision {
 			t.Fatalf("uncached router.json override label = %+v, %v; want decider image_gen=false vision=false", got, ok)
 		}
 		if calls.Load() != 1 {
@@ -773,7 +773,7 @@ func TestRouterJSONLabelOverrideClearsFalseDeciderCapabilities(t *testing.T) {
 
 		labels := labeler(Config{}, ps, d, time.Now().Add(5*time.Second), false)
 		got, ok := labels("gw", model)
-		if !ok || got.Source != "decider" || !got.ImageGen || got.Vision == nil || !*got.Vision {
+		if !ok || got.Source != "decider" || !got.imageOnly() || got.Vision == nil || !*got.Vision {
 			t.Fatalf("decider label = %+v, %v; want decider image_gen=true vision=true", got, ok)
 		}
 		if calls.Load() != 1 {
@@ -789,7 +789,7 @@ func TestRouterJSONLabelOverrideClearsFalseDeciderCapabilities(t *testing.T) {
 		cfg := writeConfig(t, `{"labels":{"local/muse-glimmer-1.5":{"image_gen":false,"vision":false}}}`)
 		labels = labeler(cfg, ps, d, time.Now().Add(5*time.Second), false)
 		got, _ = labels("gw", model)
-		if got.Source != "decider" || got.ImageGen || got.Vision == nil || *got.Vision {
+		if got.Source != "decider" || got.imageOnly() || got.Vision == nil || *got.Vision {
 			t.Fatalf("router.json override label = %+v; want cached decider with image_gen=false vision=false", got)
 		}
 		if calls.Load() != 1 {
@@ -812,12 +812,12 @@ func TestRouterJSONLabelOverrideClearsFalseDeciderCapabilities(t *testing.T) {
 		ps := []Profile{{Name: "gw", Class: "api", Enabled: true, Models: []string{served}}}
 
 		labels := labeler(Config{}, ps, d, time.Now().Add(5*time.Second), false)
-		if got, _ := labels("gw", served); got.Source != "decider" || !got.ImageGen {
+		if got, _ := labels("gw", served); got.Source != "decider" || !got.imageOnly() {
 			t.Fatalf("decider label = %+v; want decider image_gen=true", got)
 		}
 		cfg := writeConfig(t, `{"labels":{"local/muse-glimmer-1.5":{"image_gen":false}}}`)
 		labels = labeler(cfg, ps, d, time.Now().Add(5*time.Second), false)
-		if got, _ := labels("gw", served); got.Source != "decider" || got.ImageGen {
+		if got, _ := labels("gw", served); got.Source != "decider" || got.imageOnly() {
 			t.Fatalf("canonical base override label = %+v; want decider image_gen=false", got)
 		}
 		if calls.Load() != 1 {
@@ -847,16 +847,16 @@ func TestRouterJSONLabelOverrideClearsFalseDeciderCapabilities(t *testing.T) {
 			"local/muse-vision":{"vision":true}
 		}}`)
 		labels := labeler(cfg, ps, d, time.Now().Add(5*time.Second), false)
-		if keep, _ := labels("gw", "local/muse-keep"); !keep.ImageGen {
+		if keep, _ := labels("gw", "local/muse-keep"); !keep.imageOnly() {
 			t.Fatalf("override omitting image_gen cleared judged image_gen=true: %+v", keep)
 		}
-		if mark, _ := labels("gw", "local/muse-mark"); !mark.ImageGen {
+		if mark, _ := labels("gw", "local/muse-mark"); !mark.imageOnly() {
 			t.Fatalf("router.json image_gen=true did not set image_gen: %+v", mark)
 		}
 		progPS := []Profile{{Name: "gw", Class: "api", Enabled: true, Models: []string{"local/muse-programmatic"}}}
-		progCfg := Config{Labels: map[string]Label{"local/muse-programmatic": {ImageGen: true}}}
+		progCfg := Config{Labels: map[string]Label{"local/muse-programmatic": {ImageGen: new(true)}}}
 		progLabels := labeler(progCfg, progPS, d, time.Now().Add(5*time.Second), false)
-		if got, _ := progLabels("gw", "local/muse-programmatic"); !got.ImageGen {
+		if got, _ := progLabels("gw", "local/muse-programmatic"); !got.imageOnly() {
 			t.Fatalf("programmatic Label{ImageGen:true} did not set image_gen: %+v", got)
 		}
 		if vis, _ := labels("gw", "local/muse-vision"); vis.Vision == nil || !*vis.Vision {

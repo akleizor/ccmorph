@@ -290,7 +290,7 @@ func labelWithProfile(cfg *ClassifierConfig, model string, timeout time.Duration
 		Family   string `json:"family"`
 		Tier     string `json:"tier"`
 		Vision   *bool  `json:"vision"`
-		ImageGen bool   `json:"image_gen"`
+		ImageGen *bool  `json:"image_gen"`
 	}
 	if err := cfg.askJSON(labelClassifierSystem, "Model ID: "+model, timeout, &out); err != nil {
 		return Label{}, err

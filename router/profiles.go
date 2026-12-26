@@ -1,17 +1,15 @@
 package router
 
 import (
-	"bytes"
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,15 +44,28 @@ type served struct {
 // profileNames is every valid, non-symlinked conf in the profile root,
 // the one scan util.ValidConfs holds for both its readers (#848).
 func profileNames() []string {
-	var names []string
-	for _, conf := range util.ValidConfs(paths.ProfileRoot()) {
+	confs := util.ValidConfs(paths.ProfileRoot())
+	names := make([]string, 0, len(confs))
+	for _, conf := range confs {
 		names = append(names, strings.TrimSuffix(filepath.Base(conf), ".conf"))
 	}
 	return names
 }
 
+// trimModels trims window markers, drops empty IDs (and any excluded by conf
+// fields when excluded != nil), and returns a sorted, deduplicated slice.
+func trimModels(raw []string, excluded map[string]string) []string {
+	var out []string
+	for _, r := range raw {
+		if m := modelid.TrimWindowMarker(r); m != "" && (excluded == nil || !ctxwindow.IsExcluded(excluded, m)) {
+			out = append(out, m)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // confOverrideError preserves the file that failed, not the nominal profile.
-// Removing the nominal profile would not repair a refused override.
 type confOverrideError struct {
 	path string
 	err  error
@@ -144,43 +155,48 @@ func profileRefusalNotice(name string, err error) string {
 	return util.SkipNotice(name, profile.Repair(err, name))
 }
 
+// servedClassFromFields derives a profile's default class from its conf fields.
+// Missing, unknown, and apikey/proxy profiles NEVER default to "free"; only an
+// explicit router.json class override may mark a profile "free".
+func servedClassFromFields(f map[string]string) string {
+	switch strings.TrimSpace(f["type"]) {
+	case "sub", "token":
+		return "subscription"
+	case "provider":
+		switch strings.TrimSpace(f["provider"]) {
+		case "codex", "antigravity", "agy":
+			return "subscription"
+		}
+	}
+	if _, ok := quota.MonthlyBudget(strings.TrimSpace(f["monthly_budget_usd"])); ok {
+		return "budget"
+	}
+	return "api"
+}
+
 // readServed reads one profile's class and served IDs without using the network.
 func readServed(name string) (served, error) {
 	f, err := readProfileConf(name)
 	if err != nil {
 		return served{}, err
 	}
-	s := served{name: name, class: "api", fields: f}
-	typ := f["type"]
-	switch {
-	case typ == "sub" || typ == "token":
-		s.class, s.models = "subscription", subscriptionModels
-		return s, nil
-	case typ == "provider" && (f["provider"] == "codex" || f["provider"] == "antigravity" || f["provider"] == "agy"):
-		s.class = "subscription"
-	case f["monthly_budget_usd"] != "":
-		s.class = "budget"
+	cls := servedClassFromFields(f)
+	if typ := strings.TrimSpace(f["type"]); typ == "sub" || typ == "token" {
+		return served{name: name, class: cls, models: subscriptionModels, fields: f}, nil
 	}
-	set := map[string]bool{}
 	d := ctxwindow.ParseDiscovered(f)
+	raw := make([]string, 0, len(d.Values)+len(d.Misses)+len(modelid.TierWords)+1)
 	for m := range d.Values {
-		set[m] = true
+		raw = append(raw, m)
 	}
 	for m := range d.Misses {
-		set[m] = true
+		raw = append(raw, m)
 	}
 	for _, k := range modelid.TierWords {
-		set[f["env."+modelid.TierEnvKey(k)]] = true
+		raw = append(raw, f["env."+modelid.TierEnvKey(k)])
 	}
-	set[f["model"]] = true
-	for m := range set {
-		m = modelid.TrimWindowMarker(m)
-		if m != "" && !ctxwindow.IsExcluded(f, m) && !slices.Contains(s.models, m) {
-			s.models = append(s.models, m)
-		}
-	}
-	sort.Strings(s.models)
-	return s, nil
+	raw = append(raw, f["model"])
+	return served{name: name, class: cls, models: trimModels(raw, f), fields: f}, nil
 }
 
 type snapshot struct {
@@ -198,21 +214,31 @@ func entryReadAt(snap snapshot, e quota.Entry) float64 {
 	return snap.ReadAt
 }
 
-// classWithOverride applies a base profile's explicit router.json class over
-// the class read from its conf. poolClassWithOverride applies a split pool's own
-// override over that base class.
-func classWithOverride(c Config, conf, servedClass string) string {
-	if cls := c.Profiles[conf].Class; cls != "" {
-		return cls
+func resolveClass(override, fallback string, allowFreeFallback bool) string {
+	cls := strings.ToLower(strings.TrimSpace(override))
+	if cls == "" {
+		cls = strings.ToLower(strings.TrimSpace(fallback))
+		if cls == "free" && !allowFreeFallback {
+			return "api"
+		}
 	}
-	return servedClass
+	if !slices.Contains(ValidClasses, cls) {
+		return "api"
+	}
+	return cls
 }
 
+// classWithOverride applies a base profile's explicit router.json class over
+// the class read from its conf. Missing, unknown, or unexplicit "free" values
+// fail closed to "api" so nothing defaults free by accident.
+func classWithOverride(c Config, conf, servedClass string) string {
+	return resolveClass(c.Profiles[conf].Class, servedClass, false)
+}
+
+// poolClassWithOverride applies a split pool's explicit override over its
+// resolved base class, failing closed to "api" on missing or unknown classes.
 func poolClassWithOverride(c Config, conf, poolID, baseClass string) string {
-	if cls := c.Profiles[poolID].Class; cls != "" {
-		return cls
-	}
-	return baseClass
+	return resolveClass(c.Profiles[poolID].Class, baseClass, true)
 }
 
 // effectiveProfileClass resolves the class Profiles exposes for name, which
@@ -245,8 +271,10 @@ func sweepTargets(c Config, reg map[string]PoolRecord, names []string, includeDi
 		if !includeDisabled && base.Disabled {
 			continue
 		}
-		cls := base.Class
-		if cls == "" {
+		var cls string
+		if strings.TrimSpace(base.Class) != "" {
+			cls = classWithOverride(c, n, "")
+		} else {
 			s, err := readServed(n)
 			if err != nil {
 				continue
@@ -258,14 +286,9 @@ func sweepTargets(c Config, reg map[string]PoolRecord, names []string, includeDi
 		}
 		if !includeDisabled {
 			if known := knownPoolsFrom(reg, c, n); len(known) > 0 {
-				anyEnabled := false
-				for _, rec := range known {
-					if !c.Profiles[rec.ID()].Disabled {
-						anyEnabled = true
-						break
-					}
-				}
-				if !anyEnabled {
+				if !slices.ContainsFunc(known, func(rec PoolRecord) bool {
+					return !c.Profiles[rec.ID()].Disabled
+				}) {
 					continue
 				}
 			}
@@ -316,10 +339,7 @@ func refreshLocked() bool {
 		return false
 	}
 	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return true
-	}
-	return false
+	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil
 }
 
 // maybeTriggerBackgroundRefresh starts at most one detached refresh when any
@@ -328,14 +348,7 @@ func maybeTriggerBackgroundRefresh(targets []string, readAts map[string]float64,
 	if QuotaInput == nil || len(targets) == 0 || !isStale(lastAttempt, now) {
 		return
 	}
-	stale := false
-	for _, n := range targets {
-		if isStale(readAts[n], now) {
-			stale = true
-			break
-		}
-	}
-	if !stale || refreshLocked() {
+	if !slices.ContainsFunc(targets, func(n string) bool { return isStale(readAts[n], now) }) || refreshLocked() {
 		return
 	}
 	spawnRefresh()
@@ -356,8 +369,7 @@ func runBackgroundRefresh() int {
 		_ = f.Close()
 		return 1
 	}
-	reg := loadPoolRegistry()
-	_, _, _ = readQuotaFor(c, reg, profileNames(), true, false, false)
+	_, _, _ = readQuotaFor(c, loadPoolRegistry(), profileNames(), true, false, false)
 	maintainRouterState()
 	// Release refresh.lock before draining closed usage day folders so future
 	// quota refreshes are never delayed by a multi-day compaction backlog.
@@ -385,17 +397,6 @@ func readQuotaFor(c Config, reg map[string]PoolRecord, names []string, refresh, 
 	var snap snapshot
 	have := readJSON(path, &snap)
 	now := nowSec()
-	if cachedOnly && !have {
-		byName := make(map[string]quota.Entry, len(names))
-		readAts := make(map[string]float64, len(names))
-		for _, n := range names {
-			byName[n] = quota.Entry{Profile: n, Error: "not read yet: no stored quota reading"}
-		}
-		if allowBgRefresh {
-			maybeTriggerBackgroundRefresh(sweepTargets(c, reg, names, false), readAts, 0, now)
-		}
-		return byName, readAts, reg
-	}
 	existing := map[string]quota.Entry{}
 	readAts := map[string]float64{}
 	for _, e := range snap.Entries {
@@ -406,6 +407,11 @@ func readQuotaFor(c Config, reg map[string]PoolRecord, names []string, refresh, 
 	}
 	lastAttempt := max(snap.LastAttemptAt, snap.ReadAt)
 	if cachedOnly {
+		if !have {
+			for _, n := range names {
+				existing[n] = quota.Entry{Profile: n, Error: "not read yet: no stored quota reading"}
+			}
+		}
 		if allowBgRefresh {
 			maybeTriggerBackgroundRefresh(sweepTargets(c, reg, names, false), readAts, lastAttempt, now)
 		}
@@ -417,73 +423,62 @@ func readQuotaFor(c Config, reg map[string]PoolRecord, names []string, refresh, 
 	targets := sweepTargets(c, reg, names, refresh)
 	needsSweep := refresh || (!have && len(targets) > 0)
 	if !needsSweep && isStale(lastAttempt, now) {
-		for _, n := range targets {
-			if isStale(readAts[n], now) {
-				needsSweep = true
-				break
+		needsSweep = slices.ContainsFunc(targets, func(n string) bool { return isStale(readAts[n], now) })
+	}
+	if !needsSweep {
+		return existing, readAts, reg
+	}
+	if len(targets) == 0 && refresh {
+		targets = names
+	}
+	if len(targets) == 0 {
+		return existing, readAts, reg
+	}
+	entries := quota.ReadEntries(strings.NewReader(QuotaInput(targets)))
+	sweepNow := nowSec()
+	sweepUnix := int64(sweepNow)
+	poolUpdates := map[string][]quotaPool{}
+	freshPools := map[string][]quotaPool{}
+	for _, e := range entries {
+		prev, hadPrev := existing[e.Profile]
+		hasData := len(e.Windows) > 0 || e.Spend != nil || e.Checked != nil || e.GatewayProbeError != nil || e.Balance != ""
+		if e.Error != "" && !hasData && hadPrev && (len(prev.Windows) > 0 || prev.Spend != nil) {
+			// Preserve the last good reading and its timestamp; surface the error.
+			prev.Error = e.Error
+			existing[e.Profile] = prev
+			continue
+		}
+		if !c.Profiles[e.Profile].Disabled {
+			attachLocalBudgetSpend(&e)
+		}
+		if e.Error != "" && e.Spend == nil && hadPrev && prev.Spend != nil {
+			e.Spend = prev.Spend
+		}
+		if e.ReadAt == nil || *e.ReadAt <= 0 {
+			ts := sweepUnix
+			e.ReadAt = &ts
+		}
+		existing[e.Profile] = e
+		readAts[e.Profile] = float64(*e.ReadAt)
+		if pools, needsWrite := reconcilePoolsInMemory(reg, e.Profile, e); len(pools) >= 2 {
+			freshPools[e.Profile] = pools
+			if needsWrite {
+				poolUpdates[e.Profile] = pools
 			}
 		}
 	}
-	if needsSweep {
-		poll := targets
-		if len(poll) == 0 && refresh {
-			poll = names
-		}
-		if len(poll) > 0 {
-			var out bytes.Buffer
-			quota.Main([]string{"--json"}, strings.NewReader(QuotaInput(poll)), &out, io.Discard)
-			var got struct{ Profiles []quota.Entry }
-			if json.Unmarshal(out.Bytes(), &got) == nil {
-				sweepNow := nowSec()
-				sweepUnix := int64(sweepNow)
-				poolUpdates := map[string][]quotaPool{}
-				freshPools := map[string][]quotaPool{}
-				for _, e := range got.Profiles {
-					prev, hadPrev := existing[e.Profile]
-					hasData := len(e.Windows) > 0 || e.Spend != nil || e.Checked != nil || e.GatewayProbeError != nil || e.Balance != ""
-					if e.Error != "" && !hasData && hadPrev && (len(prev.Windows) > 0 || prev.Spend != nil) {
-						// Preserve the last good reading and its timestamp; surface the error.
-						prev.Error = e.Error
-						existing[e.Profile] = prev
-						continue
-					}
-					if !c.Profiles[e.Profile].Disabled {
-						attachLocalBudgetSpend(&e)
-					}
-					if e.Error != "" && e.Spend == nil && hadPrev && prev.Spend != nil {
-						e.Spend = prev.Spend
-					}
-					if e.ReadAt == nil || *e.ReadAt <= 0 {
-						ts := sweepUnix
-						e.ReadAt = &ts
-					}
-					existing[e.Profile] = e
-					readAts[e.Profile] = float64(*e.ReadAt)
-					if pools, needsWrite := reconcilePoolsInMemory(reg, e.Profile, e); len(pools) >= 2 {
-						freshPools[e.Profile] = pools
-						if needsWrite {
-							poolUpdates[e.Profile] = pools
-						}
-					}
-				}
-				if len(poolUpdates) > 0 {
-					reg = persistReconciledPools(poolUpdates)
-				}
-				for _, e := range got.Profiles {
-					clearQuotaLockouts(c, reg, e, freshPools[e.Profile], sweepNow)
-				}
-				merged := make([]quota.Entry, 0, len(existing))
-				for _, e := range existing {
-					merged = append(merged, e)
-				}
-				sort.Slice(merged, func(i, j int) bool { return merged[i].Profile < merged[j].Profile })
-				snap.ReadAt = sweepNow
-				snap.LastAttemptAt = sweepNow
-				snap.Entries = merged
-				_ = writeJSON(path, snap)
-			}
-		}
+	if len(poolUpdates) > 0 {
+		reg = persistReconciledPools(poolUpdates)
 	}
+	for _, e := range entries {
+		clearQuotaLockouts(c, reg, e, freshPools[e.Profile], sweepNow)
+	}
+	merged := slices.Collect(maps.Values(existing))
+	slices.SortFunc(merged, func(a, b quota.Entry) int { return cmp.Compare(a.Profile, b.Profile) })
+	snap.ReadAt = sweepNow
+	snap.LastAttemptAt = sweepNow
+	snap.Entries = merged
+	_ = writeJSON(path, snap)
 	return existing, readAts, reg
 }
 
@@ -492,19 +487,22 @@ func readQuotaFor(c Config, reg map[string]PoolRecord, names []string, refresh, 
 // never walk the receipt tree.
 var monthSpendUSD = quota.MonthSpendUSD
 
-func parseMonthlyBudget(raw string) (float64, bool) {
-	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil || !(v > 0) || math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0, false
+func monthWindow(spent, limit, now float64) Window {
+	t := time.Unix(int64(now), 0)
+	start := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
+	end := start.AddDate(0, 1, 0)
+	return Window{
+		Name:     "month",
+		Used:     math.Min(1, spent/limit),
+		ResetsAt: float64(end.Unix()),
+		Length:   end.Sub(start).Seconds(),
 	}
-	return v, true
 }
 
 // attachLocalBudgetSpend populates e.Spend from the local usage store during a
-// live sweep when the profile declares monthly_budget_usd and quota.Main left
-// Spend unset (e.g. a native token/sub profile). Caching it in quota.json lets
-// cachedOnly reads (status, report, hooks) enforce the cap without scanning the
-// usage tree synchronously.
+// live sweep when the profile declares monthly_budget_usd and the quota reader left
+// Spend unset. Caching it in quota.json lets cachedOnly reads enforce the cap
+// without scanning the usage tree synchronously.
 func attachLocalBudgetSpend(e *quota.Entry) {
 	if e.Spend != nil {
 		return
@@ -513,7 +511,7 @@ func attachLocalBudgetSpend(e *quota.Entry) {
 	if err != nil {
 		return
 	}
-	lim, ok := parseMonthlyBudget(s.fields["monthly_budget_usd"])
+	lim, ok := quota.MonthlyBudget(strings.TrimSpace(s.fields["monthly_budget_usd"]))
 	if !ok {
 		return
 	}
@@ -562,8 +560,6 @@ func parseWindowLength(w quota.Window) float64 {
 	return windowLength[w.ID[:min(2, len(w.ID))]]
 }
 
-// windows turns a quota entry into router windows. A window past its reset
-// starts again empty; a budget is one window over the calendar month.
 func windows(e quota.Entry, now float64) []Window {
 	return windowsWithAge(e, now, 0, false)
 }
@@ -576,18 +572,11 @@ func quotaWindows(e quota.Entry, now float64) []Window {
 	return windows(e, now)
 }
 
-// allWindowsBelowSpent reports whether ws has at least one covering window and
-// none reads spent (Used >= 1).
 func allWindowsBelowSpent(ws []Window) bool {
 	if len(ws) == 0 {
 		return false
 	}
-	for _, w := range ws {
-		if w.Used >= 1 {
-			return false
-		}
-	}
-	return true
+	return !slices.ContainsFunc(ws, func(w Window) bool { return w.Used >= 1 })
 }
 
 // windowsCoveringModels returns the live windows that cover models: profile-
@@ -605,15 +594,10 @@ func windowsCoveringModels(ws []quota.Window, models []string) []quota.Window {
 		if w.DisplayOnly {
 			continue
 		}
-		if len(w.Models) == 0 {
+		if len(w.Models) == 0 || slices.ContainsFunc(w.Models, func(raw string) bool {
+			return want[modelid.TrimWindowMarker(raw)]
+		}) {
 			out = append(out, w)
-			continue
-		}
-		for _, raw := range w.Models {
-			if want[modelid.TrimWindowMarker(raw)] {
-				out = append(out, w)
-				break
-			}
 		}
 	}
 	return out
@@ -622,20 +606,18 @@ func windowsCoveringModels(ws []quota.Window, models []string) []quota.Window {
 // clearQuotaLockouts lifts stale subscription quota lockouts after a fresh
 // live sweep proves every active covering window is below 100%. Only
 // subscription classes qualify, and only real quota windows (not local budget
-// Spend) are evidence. Split pools are matched against every known pool
-// individually so a partial reply that returns one pool's group still clears
-// that pool's lockout, while a pool with no fresh covering window keeps its.
+// Spend) are evidence.
 func clearQuotaLockouts(c Config, reg map[string]PoolRecord, e quota.Entry, fresh []quotaPool, now float64) {
 	if e.Error != "" {
 		return
 	}
 	baseClass := effectiveProfileClass(c, e.Profile)
 	if baseClass == "subscription" {
-		if ws := quotaWindows(e, now); allWindowsBelowSpent(ws) {
+		if allWindowsBelowSpent(quotaWindows(e, now)) {
 			clearQuotaLockout(e.Profile, now)
 		}
 	}
-	freshModels := map[string][]string{}
+	freshModels := make(map[string][]string, len(fresh))
 	for _, p := range fresh {
 		freshModels[p.slug] = p.models
 	}
@@ -658,7 +640,7 @@ func clearQuotaLockouts(c Config, reg map[string]PoolRecord, e quota.Entry, fres
 			}
 		}
 		if len(models) == 0 {
-			continue // no model ownership known, so nothing can be attributed to this pool
+			continue
 		}
 		covering := windowsCoveringModels(e.Windows, models)
 		if allWindowsBelowSpent(quotaWindows(quota.Entry{Windows: covering}, now)) {
@@ -669,26 +651,19 @@ func clearQuotaLockouts(c Config, reg map[string]PoolRecord, e quota.Entry, fres
 
 // windowsWithAge converts e into active router windows. On a cached-only read
 // whose snapshot is older than quotaTTL, an expired window is dropped instead
-// of rolled over to 0% used so a stale cache never masquerades as fresh free
-// quota (hooks and non-blocking status trigger a background refresh instead).
+// of rolled over to 0% used so stale cache never masquerades as free quota.
 func windowsWithAge(e quota.Entry, now, readAt float64, cachedOnly bool) []Window {
 	staleCache := cachedOnly && readAt > 0 && isStale(readAt, now)
 	var out []Window
 	for _, w := range e.Windows {
-		// A display-only window is measured but unattributed: the view shows
-		// it, and no model is paced on it. Skipped before any reset or
-		// implicit model handling, since neither can make it attributable.
 		if w.DisplayOnly {
 			continue
 		}
 		length := parseWindowLength(w)
-		// A window with no share is not a reading to pace on: a budget month
-		// whose cost is unknown carries none (#795).
 		if length == 0 || w.ResetsAt == nil || w.Used == nil {
 			continue
 		}
 		x := Window{Name: w.ID, Used: math.Max(0, math.Min(1, *w.Used)), ResetsAt: float64(*w.ResetsAt), Length: length, Models: w.Models}
-		// Claude's per-model weekly windows ("7d_opus") pace only that alias.
 		if _, model, ok := strings.Cut(w.ID, "_"); ok && len(x.Models) == 0 {
 			x.Models = []string{model}
 		}
@@ -701,100 +676,15 @@ func windowsWithAge(e quota.Entry, now, readAt float64, cachedOnly bool) []Windo
 		}
 		out = append(out, x)
 	}
-	// A budget is the month's priced spend over the budget. When no turn this
-	// month carried a price there is no share to show, so the bar carries no
-	// number: the profile answers like one with no reading, quota-unknown,
-	// never a 0% picture of a month with unknown spend (#301, #776).
 	if s := e.Spend; s != nil && s.BudgetUSD != nil && *s.BudgetUSD > 0 && !s.AllUnpriced() {
-		t := time.Unix(int64(now), 0)
-		start := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
-		end := start.AddDate(0, 1, 0)
-		out = append(out, Window{Name: "month", Used: math.Min(1, s.MonthUSD/(*s.BudgetUSD)),
-			ResetsAt: float64(end.Unix()), Length: end.Sub(start).Seconds()})
-	}
-	return out
-}
-
-type quotaPool struct {
-	rawPoolGroup
-	slug string
-}
-
-// sanitizeSlugWord strips everything outside ASCII [a-z0-9].
-func sanitizeSlugWord(s string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(s) {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
-
-// poolSlug derives a short stable pool slug (e.g. "7d Gemini Models" -> "gemini",
-// "7d Claude and GPT models" -> "claude") plus a longer fallback slug for
-// disambiguating pools that share their leading word.
-func poolSlug(label string, models []string) (short, full string) {
-	parts := strings.Fields(label)
-	if len(parts) > 1 && parseWindowDuration(parts[0]) > 0 {
-		parts = parts[1:]
-	}
-	var words []string
-	for _, p := range parts {
-		if w := sanitizeSlugWord(p); w != "" {
-			words = append(words, w)
-		}
-	}
-	if len(words) > 0 {
-		return words[0], strings.Join(words, "-")
-	}
-	if len(models) > 0 {
-		first, _, _ := strings.Cut(models[0], "-")
-		if w := sanitizeSlugWord(first); w != "" {
-			return w, w
-		}
-	}
-	return "pool", "pool"
-}
-
-// splitPoolName splits a router profile identity ("agy:gemini") into its
-// underlying ccmorph conf name ("agy") and pool slug ("gemini"). For a plain
-// profile ("codex"), base is name, pool is "", and isPool is false.
-func splitPoolName(name string) (base, pool string, isPool bool) {
-	base, pool, isPool = strings.Cut(name, ":")
-	return base, pool, isPool && base != "" && pool != ""
-}
-
-// cachedPoolIDs returns the split pool IDs ("<base>:<slug>") known for base
-// from pools.json, falling back to the cached quota snapshot without ever
-// triggering a network fetch or background refresh.
-func cachedPoolIDs(base string) []string {
-	reg := loadPoolRegistry()
-	if recs := registeredPoolsFrom(reg, base); len(recs) >= 2 {
-		out := make([]string, 0, len(recs))
-		for _, r := range recs {
-			out = append(out, r.ID())
-		}
-		return out
-	}
-	readings := readQuota([]string{base}, false, true)
-	pools, needsWrite := reconcilePoolsInMemory(reg, base, readings[base])
-	if len(pools) < 2 {
-		return nil
-	}
-	if needsWrite {
-		persistReconciledPools(map[string][]quotaPool{base: pools})
-	}
-	out := make([]string, 0, len(pools))
-	for _, p := range pools {
-		out = append(out, base+":"+p.slug)
+		out = append(out, monthWindow(s.MonthUSD, *s.BudgetUSD, now))
 	}
 	return out
 }
 
 // knownRouterProfile reports whether name is either a real ccmorph .conf
-// profile or a split pool profile ("<base>:<pool>") known for a real profile
-// from pools.json, the cached quota snapshot, or router.json.
+// profile or a split pool profile ("<base>:<pool>") known from pools.json,
+// the cached quota snapshot, or router.json.
 func knownRouterProfile(name string) bool {
 	names := profileNames()
 	if slices.Contains(names, name) {
@@ -817,14 +707,13 @@ func knownRouterProfile(name string) bool {
 
 // enumeratedProviderModels returns the provider's cached live model list when
 // its non-errored quota reading enumerates Models on every non-display-only
-// window (e.g. agy). Returns nil for profiles with profile-wide windows or no
-// reading so explicit pins on those profiles stay unconstrained.
+// window (e.g. agy). Returns nil otherwise so explicit pins stay unconstrained.
 func enumeratedProviderModels(conf string) []string {
 	e, ok := readQuota([]string{conf}, false, true)[conf]
 	if !ok || e.Error != "" || e.Stale {
 		return nil
 	}
-	seen := map[string]bool{}
+	var raw []string
 	windowsFound := 0
 	for _, w := range e.Windows {
 		if w.DisplayOnly || w.ID == "month" {
@@ -834,289 +723,179 @@ func enumeratedProviderModels(conf string) []string {
 		if len(w.Models) == 0 {
 			return nil
 		}
-		for _, m := range w.Models {
-			if m = modelid.TrimWindowMarker(m); m != "" {
-				seen[m] = true
-			}
-		}
+		raw = append(raw, w.Models...)
 	}
-	if windowsFound == 0 || len(seen) == 0 {
+	if windowsFound == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(seen))
-	for m := range seen {
-		out = append(out, m)
+	out := trimModels(raw, nil)
+	if len(out) == 0 {
+		return nil
 	}
-	sort.Strings(out)
 	return out
 }
 
-// siblingPools returns the other pool profile IDs sharing the same base conf as
-// name (e.g. for "agy:gemini", returns ["agy:claude"]), drawing from pools.json
-// (or a cached multi-pool snapshot) and any sibling entries in router.json.
-func siblingPools(name string) []string {
-	base, _, isPool := splitPoolName(name)
-	if !isPool {
-		return nil
-	}
-	seen := map[string]bool{}
-	for _, id := range cachedPoolIDs(base) {
-		if id != name {
-			seen[id] = true
-		}
-	}
-	if c, err := LoadConfig(); err == nil {
-		for _, rec := range knownPoolsFor(c, base) {
-			if id := rec.ID(); id != name {
-				seen[id] = true
-			}
-		}
-	}
-	if len(seen) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(seen))
-	for id := range seen {
-		out = append(out, id)
-	}
-	sort.Strings(out)
-	return out
+// normModelKey normalizes a model ID for policy comparisons (disabled_models,
+// advisor_only) by trimming whitespace, un-cloaking translator disguises, and
+// applying modelid.TierWord (lowercase + trailing [1m] stripped).
+func normModelKey(m string) string {
+	return modelid.TierWord(ctxwindow.RealID(strings.TrimSpace(m)))
 }
 
-// modelRoutable reports whether model m passes disabled and advisor
-// checks for a profile (plus an optional split pool override).
-func modelRoutable(c Config, base, ov ProfileConfig, m string) bool {
-	if slices.Contains(c.DisabledModels, m) ||
-		slices.Contains(base.DisabledModels, m) ||
-		slices.Contains(ov.DisabledModels, m) ||
-		advisor(m, c.AdvisorOnly) {
-		return false
-	}
-	return true
-}
-
-// Profiles is every ccmorph profile as the router sees it, with the notes a
-// missing reading left. A multi-pool provider whose quota windows partition its
-// models into disjoint pools (such as agy's Gemini and Claude pools) is exposed
-// as separate router profiles ("<profile>:<pool>") backed by pools.json, and
-// fails closed to its known pools whenever a reading is cold, stale, or errored.
-func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []string) {
-	names := profileNames()
-	reg := loadPoolRegistry()
-	readings, readAts, reg := readQuotaFor(c, reg, names, refresh, cachedOnly, true)
-	if only != nil {
-		baseOnly := make([]string, 0, len(only))
-		for _, want := range only {
-			base, _, _ := splitPoolName(want)
-			if !slices.Contains(baseOnly, base) {
-				baseOnly = append(baseOnly, base)
-			}
-		}
-		names = slices.DeleteFunc(names, func(n string) bool { return !slices.Contains(baseOnly, n) })
-	}
-	now := nowSec()
-	// First pass: reconcile any multi-pool readings in memory and persist any
-	// new/updated pools under a single lock.
-	livePoolsByConf := map[string]map[string]quotaPool{}
-	pendingWrites := map[string][]quotaPool{}
-	servedByConf := map[string]served{}
-	var notes []string
-	var validNames []string
-	for _, n := range names {
-		s, err := readServed(n)
-		if err != nil {
-			notes = append(notes, profileRefusalNotice(n, err))
-			continue
-		}
-		servedByConf[n] = s
-		validNames = append(validNames, n)
-		baseClass := classWithOverride(c, n, s.class)
-		e, hasReading := readings[n]
-		if hasReading && (baseClass == "subscription" || baseClass == "budget") {
-			if e.Error != "" {
-				notes = append(notes, n+": "+e.Error)
-			}
-			if live, needsWrite := reconcilePoolsInMemory(reg, n, e); len(live) >= 2 {
-				bySlug := make(map[string]quotaPool, len(live))
-				for _, p := range live {
-					bySlug[p.slug] = p
-				}
-				livePoolsByConf[n] = bySlug
-				if needsWrite {
-					pendingWrites[n] = live
-				}
-			}
-		}
-	}
-	if len(pendingWrites) > 0 {
-		reg = persistReconciledPools(pendingWrites)
-	}
-	var out []Profile
-	for _, n := range validNames {
-		s := servedByConf[n]
-		base := c.Profiles[n]
-		baseClass := classWithOverride(c, n, s.class)
-		e, hasReading := readings[n]
-		readAt := readAts[n]
-		liveBySlug := livePoolsByConf[n]
-		authErr := ""
-		probeErr := ""
-		if hasReading {
-			// Auth refusals stay active until replaced by a non-stale reading;
-			// transient probe health / zero-balance drops fail open past quotaTTL.
-			authErr = profileAuthError(e)
-			probeErr = profileProbeError(e, !isStale(readAt, now))
-		}
-		// Fail closed: if pools.json or router.json knows split pools for this
-		// conf, ALWAYS return split pool profiles so a cold/stale/errored reading
-		// never collapses back to an unsplit base row and bypasses pool flags.
-		if known := knownPoolsFrom(reg, c, n); len(known) > 0 {
-			baseUnavail := unavailableUntil(n)
-			for _, rec := range known {
-				poolID := rec.ID()
-				if only != nil && !slices.Contains(only, n) && !slices.Contains(only, poolID) {
-					continue
-				}
-				ov := c.Profiles[poolID]
-				cls := poolClassWithOverride(c, n, poolID, baseClass)
-				var pWindows []Window
-				models := rec.Models
-				if lp, ok := liveBySlug[rec.Slug]; ok {
-					pWindows = windowsWithAge(quota.Entry{Windows: lp.raw}, now, readAt, cachedOnly)
-					models = lp.models
-				}
-				p := Profile{
-					Name:             poolID,
-					Conf:             n,
-					Class:            cls,
-					Windows:          pWindows,
-					Reserved:         base.Reserved || ov.Reserved,
-					Enabled:          !base.Disabled && !ov.Disabled,
-					AuthError:        authErr,
-					ProbeError:       probeErr,
-					UnavailableUntil: max(baseUnavail, unavailableUntil(poolID)),
-					QuotaReadAt:      readAt,
-				}
-				for _, m := range models {
-					if !ctxwindow.IsExcluded(s.fields, m) && modelRoutable(c, base, ov, m) {
-						p.Models = append(p.Models, m)
-					}
-				}
-				out = append(out, p)
-			}
-			continue
-		}
-		if only != nil && !slices.Contains(only, n) {
-			continue
-		}
-		p := Profile{
-			Name:        n,
-			Class:       baseClass,
-			Reserved:    base.Reserved,
-			Enabled:     !base.Disabled,
-			AuthError:   authErr,
-			ProbeError:  probeErr,
-			QuotaReadAt: readAt,
-		}
-		candidates := slices.Clone(s.models)
-		if hasReading && (p.Class == "subscription" || p.Class == "budget") {
-			p.Windows = windowsWithAge(e, now, readAt, cachedOnly)
-			if s.fields["type"] == "provider" {
-				added := false
-				for _, w := range p.Windows {
-					for _, raw := range w.Models {
-						m := modelid.TrimWindowMarker(raw)
-						if m != "" && !ctxwindow.IsExcluded(s.fields, m) && !slices.Contains(candidates, m) {
-							candidates = append(candidates, m)
-							added = true
-						}
-					}
-				}
-				if added {
-					sort.Strings(candidates)
-				}
-			}
-		}
-		p.UnavailableUntil = unavailableUntil(n)
-		// Any enabled profile declaring monthly_budget_usd (including native
-		// token/sub profiles whose quota reading carries no Spend block) gets a
-		// local calendar-month budget window during live sweeps so Options()
-		// drops it once spent. Skip on cachedOnly (status, report, hooks) and
-		// disabled profiles: monthSpendUSD walks the usage receipt tree and
-		// must never block cached reads or PreToolUse hooks.
-		if !cachedOnly && p.Enabled {
-			if lim, ok := parseMonthlyBudget(s.fields["monthly_budget_usd"]); ok {
-				hasMonth := false
-				for _, w := range p.Windows {
-					if w.Name == "month" {
-						hasMonth = true
-						break
-					}
-				}
-				if !hasMonth {
-					if spent, serr := monthSpendUSD(n); serr == nil && spent > 0 {
-						t := time.Unix(int64(now), 0)
-						start := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
-						end := start.AddDate(0, 1, 0)
-						p.Windows = append(p.Windows, Window{
-							Name:     "month",
-							Used:     math.Min(1, spent/lim),
-							ResetsAt: float64(end.Unix()),
-							Length:   end.Sub(start).Seconds(),
-						})
-					}
-				}
-			}
-		}
-		for _, m := range candidates {
-			if modelRoutable(c, base, ProfileConfig{}, m) {
-				p.Models = append(p.Models, m)
-			}
-		}
-		out = append(out, p)
-	}
-	return out, notes
-}
-
-func advisor(model string, fragments []string) bool {
-	for _, a := range fragments {
-		if a != "" && strings.Contains(strings.ToLower(model), strings.ToLower(a)) {
+func modelDisabled(list []string, normModel string) bool {
+	for _, entry := range list {
+		k := normModelKey(entry)
+		if k != "" && (k == normModel || k == canonicalQualityModel(normModel) || modelid.IsTier(normModel) && strings.HasPrefix(k, "claude-"+normModel+"-")) {
 			return true
 		}
 	}
 	return false
 }
 
-// blendedPrices is list price in $ per 1M tokens at an agent's usual 3 input : 1 output.
-func blendedPrices(models []string) map[string]float64 {
-	book := shim.CachedOwnedPriceBook("")
-	out := map[string]float64{}
+func advisor(model string, fragments []string) bool {
+	low := normModelKey(model)
+	for _, a := range fragments {
+		if f := strings.ToLower(strings.TrimSpace(a)); f != "" && (strings.Contains(low, f) || modelid.IsTier(low) && strings.HasPrefix(f, "claude-"+low)) {
+			return true
+		}
+	}
+	return false
+}
+
+// modelRoutable reports whether model m passes disabled and advisor
+// checks for a profile (plus an optional split pool override).
+func modelRoutable(c Config, base, ov ProfileConfig, m string) bool {
+	norm := normModelKey(m)
+	if norm == "" {
+		return false
+	}
+	return !modelDisabled(c.DisabledModels, norm) && !modelDisabled(base.DisabledModels, norm) && !modelDisabled(ov.DisabledModels, norm) && !advisor(m, c.AdvisorOnly)
+}
+
+func filterRoutableModels(c Config, base, ov ProfileConfig, fields map[string]string, models []string) []string {
+	var out []string
 	for _, m := range models {
-		if in, outp, ok := book.Lookup(m); ok {
-			out[m] = (3*in + outp) / 4
+		if !ctxwindow.IsExcluded(fields, m) && modelRoutable(c, base, ov, m) {
+			out = append(out, m)
 		}
 	}
 	return out
 }
 
+// Profiles is every ccmorph profile as the router sees it, with the notes a
+// missing reading left. A multi-pool provider whose quota windows partition its
+// models into disjoint pools is exposed as separate router profiles
+// ("<profile>:<pool>") backed by pools.json, failing closed to known pools
+// whenever a reading is cold, stale, or errored.
+func Profiles(c Config, refresh, cachedOnly bool, only []string) ([]Profile, []string) {
+	names := profileNames()
+	reg := loadPoolRegistry()
+	readings, readAts, reg := readQuotaFor(c, reg, names, refresh, cachedOnly, true)
+	now := nowSec()
+	var notes []string
+	var servedProfiles []served
+	pending := map[string][]quotaPool{}
+	live := map[string]quotaPool{}
+	for _, n := range names {
+		if only != nil && !slices.ContainsFunc(only, func(w string) bool { base, _, _ := splitPoolName(w); return n == base }) {
+			continue
+		}
+		s, err := readServed(n)
+		if err != nil {
+			notes = append(notes, profileRefusalNotice(n, err))
+			continue
+		}
+		s.class = classWithOverride(c, n, s.class)
+		servedProfiles = append(servedProfiles, s)
+		e, ok := readings[n]
+		if !ok || s.class != "subscription" && s.class != "budget" {
+			continue
+		}
+		if e.Error != "" {
+			notes = append(notes, n+": "+e.Error)
+		}
+		pools, changed := reconcilePoolsInMemory(reg, n, e)
+		for _, pool := range pools {
+			live[n+":"+pool.slug] = pool
+		}
+		if changed {
+			pending[n] = pools
+		}
+	}
+	if len(pending) > 0 {
+		reg = persistReconciledPools(pending)
+	}
+	var out []Profile
+	for _, s := range servedProfiles {
+		n := s.name
+		base, e, readAt := c.Profiles[n], readings[n], readAts[n]
+		e.Profile = n
+		p := Profile{Name: n, Class: s.class, Reserved: base.Reserved, Enabled: !base.Disabled,
+			AuthError: profileAuthError(e), ProbeError: profileProbeError(e, !isStale(readAt, now)),
+			UnavailableUntil: unavailableUntil(n), QuotaReadAt: readAt}
+		// A shared monthly cap applies to every split pool, even when the
+		// router class is explicitly free. Hooks only use cached spend.
+		if !cachedOnly && p.Enabled && s.fields["monthly_budget_usd"] != "" {
+			attachLocalBudgetSpend(&e)
+		}
+		budget := windowsWithAge(quota.Entry{Spend: e.Spend}, now, readAt, cachedOnly)
+		pools := knownPoolsFrom(reg, c, n)
+		if len(pools) == 0 {
+			if only != nil && !slices.Contains(only, n) {
+				continue
+			}
+			models := s.models
+			p.Windows = budget
+			if s.class == "subscription" || s.class == "budget" {
+				p.Windows = windowsWithAge(e, now, readAt, cachedOnly)
+				if s.fields["type"] == "provider" {
+					for _, w := range p.Windows {
+						models = append(models, w.Models...)
+					}
+					models = trimModels(models, s.fields)
+				}
+			}
+			p.Models = filterRoutableModels(c, base, ProfileConfig{}, s.fields, models)
+			out = append(out, p)
+			continue
+		}
+		for _, rec := range pools {
+			id := rec.ID()
+			if only != nil && !slices.Contains(only, n) && !slices.Contains(only, id) {
+				continue
+			}
+			q, ov := p, c.Profiles[id]
+			q.Name, q.Conf = id, n
+			q.Class = poolClassWithOverride(c, n, id, s.class)
+			q.Enabled = q.Enabled && !ov.Disabled
+			q.Reserved = q.Reserved || ov.Reserved
+			q.UnavailableUntil = max(q.UnavailableUntil, unavailableUntil(id))
+			q.Windows = budget
+			models := rec.Models
+			if lp, ok := live[id]; ok {
+				q.Windows = windowsWithAge(quota.Entry{Windows: lp.raw, Spend: e.Spend}, now, readAt, cachedOnly)
+				models = lp.models
+			}
+			q.Models = filterRoutableModels(c, base, ov, s.fields, models)
+			out = append(out, q)
+		}
+	}
+	return out, notes
+}
+
 // labeler is every routable model's label: aliases by their own words, other
 // IDs by a cached decider label, the user's labels over both, and prices from
-// ccmorph's price book. A deadline stops new decider calls (the hook's budget).
-// readOnly labels a screen's preview, not a route: a cache miss takes the ID's
-// own words, so status never asks the decider or writes the cache (#1212).
+// ccmorph's price book. readOnly skips decider calls and cache writes (#1212).
 func labeler(c Config, profiles []Profile, d *Decider, deadline time.Time, readOnly bool) func(string, string) (Label, bool) {
 	return labelerWith(c, profiles, d, c.Classifier, deadline, readOnly)
 }
 
-// tierWordCeilings maps modelid.TierWords (highest ceiling first: fable, opus,
-// sonnet, haiku) to router task tiers without re-spelling tier words (#544).
+// tierWordCeilings maps modelid.TierWords (fable, opus, sonnet, haiku) to router task tiers.
 var tierWordCeilings = []string{"top", "top", "mid", "small"}
 
 // confAliasMap builds a lowercased-model → tier lookup from one profile conf's
-// declared tier alias slots (highest ceiling wins when a model fills two slots).
-// When every populated slot points to the same single model (e.g. a single-model
-// conf with model_defaults=1 pinning all four slots identically), the slots
-// carry no tier signal and an empty map is returned so the judge decides.
+// declared tier alias slots (highest ceiling wins). Returns nil when every
+// populated slot points to the same single model (no tier signal).
 func confAliasMap(confFields map[string]string) map[string]string {
 	m := map[string]string{}
 	var firstTier string
@@ -1145,8 +924,6 @@ func confAliasMap(confFields map[string]string) map[string]string {
 	return m
 }
 
-// bareTierWordCeiling returns the ceiling for a bare Claude Code tier alias
-// served directly on a subscription profile (e.g. subscriptionModels).
 func bareTierWordCeiling(model string) string {
 	if i := slices.Index(modelid.TierWords, modelid.TierWord(model)); i >= 0 && i < len(tierWordCeilings) {
 		return tierWordCeilings[i]
@@ -1155,8 +932,7 @@ func bareTierWordCeiling(model string) string {
 }
 
 // configLabel looks up an explicit router.json label for m, falling back to its
-// canonical base model (e.g. gemini-4-carbon-medium inherits gemini-4-carbon)
-// when no exact variant override exists.
+// canonical base model when no exact variant override exists.
 func configLabel(labels map[string]Label, m string) (Label, bool) {
 	if l, ok := labels[m]; ok {
 		return l, true
@@ -1180,129 +956,76 @@ func applyConfigLabel(l, fixed Label) Label {
 	if fixed.Vision != nil {
 		l.Vision = fixed.Vision
 	}
-	if fixed.imageGenSet || fixed.ImageGen {
+	if fixed.ImageGen != nil {
 		l.ImageGen = fixed.ImageGen
 	}
 	return l
 }
 
 func labelerWith(c Config, profiles []Profile, d *Decider, cls *ClassifierConfig, deadline time.Time, readOnly bool) func(string, string) (Label, bool) {
-	type pmKey struct{ profile, model string }
-	perProfile := map[pmKey]Label{}
-	pending := map[pmKey]string{} // pmKey -> canonical model awaiting judge
-	var toJudge []string
-	seenJudge := map[string]bool{}
-	heur := map[string]Label{}
-	aliasCache := map[string]map[string]string{}
-	seenModel := map[string]bool{}
-	var models []string
-	heurOf := func(m string) Label {
-		if l, ok := heur[m]; ok {
-			return l
-		}
-		l := HeuristicLabel(m)
-		heur[m] = l
-		return l
-	}
+	type key struct{ profile, model string }
+	// All variants of a canonical model share one bounded lookup. Keep alias
+	// labels per profile, then overlay manual fields last on every path.
+	labels := map[key]*Label{}
+	pending := map[string]*Label{}
 	for _, p := range profiles {
 		if p.Reserved || !p.Enabled {
 			continue
 		}
-		confName := p.ConfName()
-		aliases, loaded := aliasCache[confName]
-		if !loaded {
-			if f, err := readProfileConf(confName); err == nil {
-				aliases = confAliasMap(f)
-			}
-			aliasCache[confName] = aliases
-		}
+		f, _ := readProfileConf(p.ConfName())
+		aliases := confAliasMap(f)
 		for _, m := range p.Models {
-			if !seenModel[m] {
-				seenModel[m] = true
-				models = append(models, m)
-			}
-			// Priority 1: explicit router.json labels override (skip judge if tier is set).
-			if fixed, ok := configLabel(c.Labels, m); ok && fixed.Tier != "" {
-				perProfile[pmKey{p.Name, m}] = applyConfigLabel(heurOf(m), fixed)
-				continue
-			}
-			// Priority 2: declared profile alias slot (or bare tier alias on subscription).
+			k := key{p.Name, m}
+			fixed, _ := configLabel(c.Labels, m)
 			tier := aliases[modelid.TierWord(m)]
 			if tier == "" && p.Class == "subscription" {
 				tier = bareTierWordCeiling(m)
 			}
-			if tier != "" {
-				l := heurOf(m)
-				l.Tier = tier
-				l.Source = "alias"
-				perProfile[pmKey{p.Name, m}] = l
+			if fixed.Tier != "" || tier != "" {
+				l := HeuristicLabel(m)
+				l.Tier, l.Source = tier, "alias"
+				labels[k] = &l
 				continue
 			}
-			// Priority 3 & 4: judge by canonical base model (cached once judged) or neutral Tier == "".
 			cm := canonicalQualityModel(m)
-			pending[pmKey{p.Name, m}] = cm
-			if !seenJudge[cm] {
-				seenJudge[cm] = true
-				toJudge = append(toJudge, cm)
+			if pending[cm] == nil {
+				pending[cm] = new(Label)
 			}
+			labels[k] = pending[cm]
 		}
 	}
-	judged := make(map[string]Label, len(toJudge))
-	if len(toJudge) > 0 {
-		results := make([]Label, len(toJudge))
-		sem := make(chan struct{}, min(8, len(toJudge)))
-		var wg sync.WaitGroup
-		for i, cm := range toJudge {
-			wg.Add(1)
-			go func(idx int, model string) {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				left := time.Until(deadline)
-				if deadline.IsZero() {
-					left = judgeTimeout
-				}
-				results[idx] = labelModel(model, d, cls, min(left, judgeTimeout), readOnly)
-			}(i, cm)
-		}
-		wg.Wait()
-		for i, cm := range toJudge {
-			judged[cm] = results[i]
-		}
-		for k, cm := range pending {
-			perProfile[k] = judged[cm]
-		}
-	}
-	prices := blendedPrices(models)
-	for k, l := range perProfile {
-		if l.Source != "config" {
-			if fixed, ok := configLabel(c.Labels, k.model); ok {
-				l = applyConfigLabel(l, fixed)
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 8)
+	for model, dst := range pending {
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			timeout := judgeTimeout
+			if !deadline.IsZero() {
+				timeout = min(timeout, time.Until(deadline))
 			}
-		}
-		if p, ok := prices[k.model]; ok {
-			l.Price = p
-		}
-		perProfile[k] = l
+			*dst = labelModel(model, d, cls, timeout, readOnly)
+		})
 	}
-	return func(profileName, m string) (Label, bool) { l, ok := perProfile[pmKey{profileName, m}]; return l, ok }
+	wg.Wait()
+	book := shim.CachedOwnedPriceBook("")
+	return func(name, m string) (Label, bool) {
+		l := labels[key{name, m}]
+		if l == nil {
+			return Label{}, false
+		}
+		fixed, _ := configLabel(c.Labels, m)
+		result := applyConfigLabel(*l, fixed)
+		if in, out, ok := book.Lookup(m); ok {
+			result.Price = (3*in + out) / 4
+		}
+		return result, true
+	}
 }
 
 // SessionProfile is the profile this Claude Code session's inference runs on.
-// Its config dir names the Claude account profile; inside a Remote Control edge
-// session the edge's word decides, asked of its owner: agentproxy's shared
-// switch selection answers this session's own word when it has one, and
-// believes a switched-in profile's word only on that edge's published hold
-// (held.<pid>.json), so a word a restart left behind answers the edge's route,
-// never a profile whose aliases the hook would build for nothing (#1187; the
-// ported reader this replaced was kind 59's 2026-11-24 incident). The hold is
-// the proxy's last published snapshot, not a live lock: a handoff that waits
-// after this read, or a pin inside a running loop, stays the proxy's to
-// honour on the request itself.
 func SessionProfile() string { return sessionProfile("") }
 
-// sessionProfile is SessionProfile asked for one session id, so the hook's
-// answer honours `--switch --session` the way the proxy's own routing does.
 func sessionProfile(sessionID string) string {
 	n := filepath.Base(os.Getenv("CLAUDE_CONFIG_DIR"))
 	if port, ok := edgePort(); ok {

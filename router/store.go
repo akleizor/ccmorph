@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,10 +20,9 @@ import (
 
 // ProfileConfig is the user's say over one profile; every field is optional.
 type ProfileConfig struct {
-	Class    string `json:"class,omitempty"` // free, subscription, budget, api; read from the profile when unset
-	Reserved bool   `json:"reserved,omitempty"`
-	Disabled bool   `json:"disabled,omitempty"`
-	// DisabledModels are never routed on this profile.
+	Class          string   `json:"class,omitempty"` // free, subscription, budget, api
+	Reserved       bool     `json:"reserved,omitempty"`
+	Disabled       bool     `json:"disabled,omitempty"`
 	DisabledModels []string `json:"disabled_models,omitempty"`
 }
 
@@ -40,20 +38,16 @@ type Config struct {
 	Domains        map[string][]string      `json:"domains,omitempty"`
 	TierCap        map[string]string        `json:"tier_cap,omitempty"`
 	Profiles       map[string]ProfileConfig `json:"profiles,omitempty"`
-	// AdvisorOnly are name fragments of models never routed, any version.
-	AdvisorOnly    []string `json:"advisor_only,omitempty"`
-	DisabledModels []string `json:"disabled_models,omitempty"`
-	// Order is tried first among qualifying models; Only limits a tier to its models.
-	Order  []string            `json:"order,omitempty"`
-	Only   map[string][]string `json:"only,omitempty"`
-	Labels map[string]Label    `json:"labels,omitempty"`
-	// TimeValue is US dollars per minute of waiting; 0 keeps TimeValue.
-	TimeValue float64 `json:"time_value,omitempty"`
+	AdvisorOnly    []string                 `json:"advisor_only,omitempty"`
+	DisabledModels []string                 `json:"disabled_models,omitempty"`
+	Order          []string                 `json:"order,omitempty"`
+	Only           map[string][]string      `json:"only,omitempty"`
+	Labels         map[string]Label         `json:"labels,omitempty"`
+	TimeValue      float64                  `json:"time_value,omitempty"` // USD per minute; 0 keeps TimeValue
 }
 
 func ConfigPath() string { return filepath.Join(paths.ProfileRoot(), "router.json") }
-
-func routerDir() string { return filepath.Join(paths.StateDir(), "router") }
+func routerDir() string  { return filepath.Join(paths.StateDir(), "router") }
 
 // LoadConfig reads router.json; a missing file is the default, which is off.
 func LoadConfig() (Config, error) {
@@ -67,31 +61,10 @@ func LoadConfig() (Config, error) {
 			return c, err
 		}
 	}
-	if c.Timeout <= 0 || math.IsNaN(c.Timeout) || math.IsInf(c.Timeout, 0) {
+	if c.Timeout <= 0 || !validTime(c.Timeout) {
 		c.Timeout = 0
 	}
 	return c, nil
-}
-
-// UnmarshalJSON keeps an explicit image_gen=false distinguishable from an
-// omitted key so router.json can clear a false-positive judged label.
-func (l *Label) UnmarshalJSON(b []byte) error {
-	type plain Label
-	p := plain(*l)
-	var v struct {
-		*plain
-		ImageGen *bool `json:"image_gen"`
-	}
-	v.plain = &p
-	if err := json.Unmarshal(b, &v); err != nil {
-		return err
-	}
-	*l = Label(p)
-	l.imageGenSet = v.ImageGen != nil
-	if v.ImageGen != nil {
-		l.ImageGen = *v.ImageGen
-	}
-	return nil
 }
 
 // Enabled reports whether the router is on, without failing a launch on a bad file.
@@ -100,25 +73,19 @@ func Enabled() bool {
 	return err == nil && c.Enabled
 }
 
-// SetEnabled flips only the enabled key, keeping every other key the user wrote.
+// SetEnabled flips only the enabled key, keeping every other key intact.
 func SetEnabled(on bool) error {
 	return editConfig(func(raw map[string]any) { raw["enabled"] = on })
 }
 
-// splitParentFlags pushes parent-level boolean flags (disabled or reserved)
-// down onto sibling pools when a user explicitly clears them on one split pool
-// profile ("<base>:<pool>"). If sibling pools are unknown (neither pools.json
-// nor router.json names them), it returns an error rather than silently
-// dropping or ignoring the parent flag.
+// splitParentFlags pushes parent disabled/reserved flags onto sibling pools when
+// clearing them on one split pool ("<base>:<pool>"). Refuses when siblings are unknown.
 func splitParentFlags(ps map[string]any, name string, keys ...string) error {
 	base, _, isPool := splitPoolName(name)
 	if !isPool {
 		return nil
 	}
 	parent, _ := ps[base].(map[string]any)
-	if len(parent) == 0 {
-		return nil
-	}
 	var active []string
 	for _, k := range keys {
 		if v, _ := parent[k].(bool); v {
@@ -152,10 +119,7 @@ func splitParentFlags(ps map[string]any, name string, keys ...string) error {
 	return nil
 }
 
-// SetProfileEnabled turns routing to one profile on or off in router.json,
-// keeping every other key and profile setting untouched. Enabling clears both
-// disabled and reserved (a reserved profile would otherwise stay skipped).
-func SetProfileEnabled(name string, on bool) error {
+func editProfile(name string, fn func(ps, entry map[string]any) error) error {
 	return editConfigE(func(raw map[string]any) error {
 		ps, _ := raw["profiles"].(map[string]any)
 		if ps == nil {
@@ -166,55 +130,8 @@ func SetProfileEnabled(name string, on bool) error {
 		if entry == nil {
 			entry = map[string]any{}
 		}
-		if on {
-			if err := splitParentFlags(ps, name, "disabled", "reserved"); err != nil {
-				return err
-			}
-			delete(entry, "disabled")
-			delete(entry, "reserved")
-			if len(entry) == 0 {
-				delete(ps, name)
-			} else {
-				ps[name] = entry
-			}
-		} else {
-			entry["disabled"] = true
-			ps[name] = entry
-		}
-		return nil
-	})
-}
-
-// SetProfileSettings updates one profile's class override ("" clears it back to
-// the conf's default) and/or reserved flag in router.json, preserving all other
-// settings.
-func SetProfileSettings(name string, class *string, reserved *bool) error {
-	return editConfigE(func(raw map[string]any) error {
-		ps, _ := raw["profiles"].(map[string]any)
-		if ps == nil {
-			ps = map[string]any{}
-			raw["profiles"] = ps
-		}
-		entry, _ := ps[name].(map[string]any)
-		if entry == nil {
-			entry = map[string]any{}
-		}
-		if class != nil {
-			if *class == "" {
-				delete(entry, "class")
-			} else {
-				entry["class"] = *class
-			}
-		}
-		if reserved != nil {
-			if *reserved {
-				entry["reserved"] = true
-			} else {
-				if err := splitParentFlags(ps, name, "reserved"); err != nil {
-					return err
-				}
-				delete(entry, "reserved")
-			}
+		if err := fn(ps, entry); err != nil {
+			return err
 		}
 		if len(entry) == 0 {
 			delete(ps, name)
@@ -225,8 +142,43 @@ func SetProfileSettings(name string, class *string, reserved *bool) error {
 	})
 }
 
-// SetClassifier sets or clears the built-in profile-backed classifier in
-// router.json, preserving every other key.
+// SetProfileEnabled toggles routing to one profile in router.json. Enabling
+// clears both disabled and reserved so the profile is not left skipped.
+func SetProfileEnabled(name string, on bool) error {
+	return editProfile(name, func(ps, entry map[string]any) error {
+		if !on {
+			entry["disabled"] = true
+			return nil
+		}
+		if err := splitParentFlags(ps, name, "disabled", "reserved"); err != nil {
+			return err
+		}
+		delete(entry, "disabled")
+		delete(entry, "reserved")
+		return nil
+	})
+}
+
+// SetProfileSettings updates a profile's class override ("" clears) and/or reserved flag.
+func SetProfileSettings(name string, class *string, reserved *bool) error {
+	return editProfile(name, func(ps, entry map[string]any) error {
+		setOptString(entry, "class", class)
+		if reserved == nil {
+			return nil
+		}
+		if *reserved {
+			entry["reserved"] = true
+			return nil
+		}
+		if err := splitParentFlags(ps, name, "reserved"); err != nil {
+			return err
+		}
+		delete(entry, "reserved")
+		return nil
+	})
+}
+
+// SetClassifier sets or clears the built-in profile-backed classifier in router.json.
 func SetClassifier(cfg *ClassifierConfig) error {
 	return editConfig(func(raw map[string]any) {
 		if !cfg.set() {
@@ -237,22 +189,21 @@ func SetClassifier(cfg *ClassifierConfig) error {
 	})
 }
 
+func setOptString(m map[string]any, key string, val *string) {
+	if val == nil {
+		return
+	}
+	if *val == "" {
+		delete(m, key)
+	} else {
+		m[key] = *val
+	}
+}
+
 func setBenchmarks(file, url *string, changes map[string]string) error {
 	return editConfigE(func(raw map[string]any) error {
-		if url != nil {
-			if *url == "" {
-				delete(raw, "benchmarks_url")
-			} else {
-				raw["benchmarks_url"] = *url
-			}
-		}
-		if file != nil {
-			if *file == "" {
-				delete(raw, "benchmarks_file")
-			} else {
-				raw["benchmarks_file"] = *file
-			}
-		}
+		setOptString(raw, "benchmarks_url", url)
+		setOptString(raw, "benchmarks_file", file)
 		if len(changes) == 0 {
 			return nil
 		}
@@ -263,12 +214,9 @@ func setBenchmarks(file, url *string, changes map[string]string) error {
 		if rulers == nil {
 			rulers = map[string]any{}
 		}
-		for key, id := range changes {
-			if id == "" {
-				delete(rulers, key)
-			} else {
-				rulers[key] = id
-			}
+		for k, id := range changes {
+			v := id
+			setOptString(rulers, k, &v)
 		}
 		if len(rulers) == 0 {
 			delete(raw, "rulers")
@@ -317,38 +265,38 @@ func writeJSON(path string, v any) error {
 
 func nowSec() float64 { return float64(time.Now().UnixNano()) / 1e9 }
 
-// --- ledger: one row per route; outcomes joined later by id, tool_use_id or agent_id ---
+// --- ledger: one row per route; outcomes joined by id, tool_use_id or agent_id ---
 
 type Row map[string]any
 
 func ledgerPath() string { return filepath.Join(routerDir(), "ledger.jsonl") }
 
 const (
-	// lockPoll is how often a writer retries ledger.lock.
-	lockPoll = 10 * time.Millisecond
-	// lockWait bounds the wait when no hook deadline owns the process.
-	lockWait = 2 * time.Second
+	lockPoll           = 10 * time.Millisecond
+	lockWait           = 2 * time.Second
+	ledgerRetentionSec = 56 * 86400 // 8 weeks
+	orphanTempAge      = 10 * time.Minute
 )
 
-// ledgerDeadline is the process's budget for taking ledger.lock, as UnixNano;
-// zero means lockWait from each call. armLock sets it once at the routing entry:
-// a hook hands its own deadline, so every later write shares the time the hook
-// has left; a dispatch hands none, so each write gets the bounded default.
-var ledgerDeadline atomic.Int64
+var (
+	// ledgerDeadline is the absolute UnixNano budget for acquiring ledger.lock;
+	// zero means lockWait per call.
+	ledgerDeadline  atomic.Int64
+	ledgerStderr    io.Writer = os.Stderr
+	errLedgerLocked           = errors.New("the ledger stayed locked")
+)
 
 func armLock(deadline time.Time) {
-	var d int64
-	if !deadline.IsZero() {
-		d = deadline.UnixNano()
+	if deadline.IsZero() {
+		ledgerDeadline.Store(0)
+		return
 	}
-	ledgerDeadline.Store(d)
+	ledgerDeadline.Store(deadline.UnixNano())
 }
 
-// withLock serializes ledger changes across the hooks and delegates of every
-// session. The lock is taken without blocking and polled until this process's
-// budget runs out; a write it cannot protect is refused rather than parked past
-// the hook's deadline. A lock file that cannot be opened is the same refusal,
-// never an unlocked write.
+// withLock serializes router state mutations across processes via non-blocking
+// flock polled until ledgerDeadline (or lockWait). A spent budget or unopenable
+// lock file refuses rather than blocking or running unlocked.
 func withLock(fn func()) bool {
 	if err := os.MkdirAll(routerDir(), 0o700); err != nil {
 		return false
@@ -367,8 +315,7 @@ func withLock(fn func()) bool {
 		if err != nil && !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
 			return false
 		}
-		// The budget is checked after every attempt, taken or not: a spent
-		// budget refuses even a free lock, and the deferred Close drops it.
+		// Recheck after every attempt so a spent budget refuses even a free lock.
 		left := time.Until(deadline)
 		if left <= 0 {
 			return false
@@ -381,8 +328,6 @@ func withLock(fn func()) bool {
 	}
 }
 
-// appendLine appends row as one JSON line to path, creating the directory and
-// file as needed. Every failure is returned: a caller that ignores one loses the row.
 func appendLine(path string, row Row) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -402,8 +347,6 @@ func appendLine(path string, row Row) error {
 	return f.Close()
 }
 
-// ledgerAppend appends row to the ledger under ledger.lock. A lock it cannot
-// take is refused as errLedgerLocked, never reported as a written row.
 func ledgerAppend(row Row) error {
 	var err error
 	if !withLock(func() { err = appendLine(ledgerPath(), row) }) {
@@ -412,27 +355,31 @@ func ledgerAppend(row Row) error {
 	return err
 }
 
-// outcomeAppend appends row to outcomes.jsonl, returning appendLine's error so
-// a caller can report an outcome that was not persisted.
 func outcomeAppend(row Row) error {
 	return appendLine(filepath.Join(routerDir(), "outcomes.jsonl"), row)
 }
 
-func readRows(path string) []Row {
+func scanJSONL(path string, fn func(line []byte) bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		return
 	}
 	defer f.Close()
-	var rows []Row
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<10), 16<<20)
-	for sc.Scan() {
+	for sc.Scan() && fn(sc.Bytes()) {
+	}
+}
+
+func readRows(path string) []Row {
+	var rows []Row
+	scanJSONL(path, func(line []byte) bool {
 		var r Row
-		if json.Unmarshal(sc.Bytes(), &r) == nil && r != nil {
+		if json.Unmarshal(line, &r) == nil && r != nil {
 			rows = append(rows, r)
 		}
-	}
+		return true
+	})
 	return rows
 }
 
@@ -440,81 +387,52 @@ func (r Row) matches(id string) bool {
 	return id != "" && (r["id"] == id || r["tool_use_id"] == id || r["agent_id"] == id)
 }
 
-// plainIDNeedle returns id as raw bytes when every byte appears unescaped in
-// JSON strings (including encoding/json's HTML escapes), allowing JSONL scans
-// to skip json.Unmarshal on non-matching lines.
+// plainIDNeedle returns id bytes when every byte appears unescaped in JSON
+// strings, letting scans skip json.Unmarshal on non-matching lines.
 func plainIDNeedle(id string) []byte {
 	if id == "" {
 		return nil
 	}
 	for i := 0; i < len(id); i++ {
-		c := id[i]
-		if c < 0x20 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' || c >= 0x7f {
+		if c := id[i]; c < 0x20 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' || c >= 0x7f {
 			return nil
 		}
 	}
 	return []byte(id)
 }
 
-// findLedgerRow returns the first ledger row matching id without decoding
-// non-matching lines.
 func findLedgerRow(id string) Row {
 	if id == "" {
 		return nil
 	}
-	f, err := os.Open(ledgerPath())
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
 	needle := plainIDNeedle(id)
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64<<10), 16<<20)
-	for sc.Scan() {
-		line := sc.Bytes()
+	var found Row
+	scanJSONL(ledgerPath(), func(line []byte) bool {
 		if needle != nil && !bytes.Contains(line, needle) {
-			continue
+			return true
 		}
 		var r Row
 		if json.Unmarshal(line, &r) == nil && r != nil && r.matches(id) {
-			return r
+			found = r
+			return false
 		}
-	}
-	return nil
+		return true
+	})
+	return found
 }
 
-// ledgerStderr is where a ledger write that could not be persisted is named.
-// Hooks and dispatches write their answer to stdout, so a lost route or
-// outcome is reported here rather than swallowed. A variable so a test can read it.
-var ledgerStderr io.Writer = os.Stderr
-
-// reportLedgerError names a persistence failure on ledgerStderr. Callers keep
-// going after a failed ledger write, but must say what was lost.
 func reportLedgerError(what string, err error) {
-	if err == nil {
-		return
-	}
-	fmt.Fprintf(ledgerStderr, "ccmorph: router: could not record %s: %v\n", what, err)
-}
-
-// ledgerUpdate merges fields into the one row the id names, keeping every other line.
-// found is true only when the rewrite landed; a failed write or lock returns
-// false with the error instead of claiming the update was recorded.
-func ledgerUpdate(id string, fields Row) (bool, error) {
-	found, err := ledgerRewrite(id, func(r Row) bool { return r.matches(id) }, false, fields)
 	if err != nil {
-		return false, err
+		fmt.Fprintf(ledgerStderr, "ccmorph: router: could not record %s: %v\n", what, err)
 	}
-	return found, nil
 }
 
-var errLedgerLocked = errors.New("the ledger stayed locked")
+func ledgerUpdate(id string, fields Row) (bool, error) {
+	return ledgerRewrite(id, func(r Row) bool { return r.matches(id) }, false, fields)
+}
 
-// ledgerRewrite merges fields into the first row match accepts (the one
-// complete reads), or the last when newest, keeping every other line. idHint,
-// when plain ASCII, skips json.Unmarshal on lines that cannot contain it.
-// found is whether a row matched; err is a lock, encode or write that failed,
-// so nothing was recorded.
+// ledgerRewrite merges fields into the first matching row (or last when newest),
+// stripping brief once outcome is set.
 func ledgerRewrite(idHint string, match func(Row) bool, newest bool, fields Row) (found bool, err error) {
 	needle := plainIDNeedle(idHint)
 	locked := withLock(func() {
@@ -555,17 +473,11 @@ func ledgerRewrite(idHint string, match func(Row) bool, newest bool, fields Row)
 	if !locked && err == nil {
 		err = errLedgerLocked
 	}
-	return found, err
+	return found && err == nil, err
 }
 
-const (
-	ledgerRetentionSec = 56 * 86400 // 8 weeks
-	orphanTempAge      = 10 * time.Minute
-)
-
-// maintainRouterState prunes ledger rows older than 8 weeks (while stripping
-// briefs from legacy settled rows), removes orphaned temp files in routerDir,
-// and deletes expired backoff files under routerDir/unavailable.
+// maintainRouterState prunes aged ledger rows (stripping briefs from legacy
+// settled rows), removes orphaned temp files, and prunes health records.
 func maintainRouterState() {
 	now := nowSec()
 	cutoff := now - ledgerRetentionSec
@@ -574,19 +486,18 @@ func maintainRouterState() {
 		if err != nil {
 			return
 		}
-		rawLines := bytes.Split(b, []byte("\n"))
-		var kept [][]byte
+		var buf bytes.Buffer
 		changed := false
-		for _, line := range rawLines {
+		for _, line := range bytes.Split(b, []byte("\n")) {
 			if len(bytes.TrimSpace(line)) == 0 {
 				continue
 			}
 			var r Row
 			if json.Unmarshal(line, &r) != nil || r == nil {
-				kept = append(kept, line)
+				buf.Write(line)
+				buf.WriteByte('\n')
 				continue
 			}
-			// Keep synthetic small test timestamps (< 1e9) and rows within 8 weeks.
 			if ts, ok := r["ts"].(float64); ok && ts > 1e9 && ts < cutoff {
 				changed = true
 				continue
@@ -595,28 +506,25 @@ func maintainRouterState() {
 				if _, hasBrief := r["brief"]; hasBrief {
 					delete(r, "brief")
 					if enc, err := json.Marshal(r); err == nil {
-						kept = append(kept, enc)
+						buf.Write(enc)
+						buf.WriteByte('\n')
 						changed = true
 						continue
 					}
 				}
 			}
-			kept = append(kept, line)
+			buf.Write(line)
+			buf.WriteByte('\n')
 		}
 		if changed {
-			var buf bytes.Buffer
-			for _, l := range kept {
-				buf.Write(l)
-				buf.WriteByte('\n')
-			}
 			_ = paths.AtomicWrite(paths.WriteIn{Path: ledgerPath(), Temp: ".ledger-*", Data: buf.Bytes(), Mode: 0o600, Mkdir: 0o700})
 		}
 	})
-	// Clean orphaned temp files in routerDir older than orphanTempAge.
 	if entries, err := os.ReadDir(routerDir()); err == nil {
 		for _, de := range entries {
 			name := de.Name()
-			if !strings.HasPrefix(name, ".ledger-") && !strings.HasPrefix(name, ".router-") && !strings.HasPrefix(name, ".pools-") && !strings.HasPrefix(name, ".benchmarks-") {
+			if !strings.HasPrefix(name, ".ledger-") && !strings.HasPrefix(name, ".router-") &&
+				!strings.HasPrefix(name, ".pools-") && !strings.HasPrefix(name, ".benchmarks-") {
 				continue
 			}
 			if info, err := de.Info(); err == nil && time.Since(info.ModTime()) > orphanTempAge {

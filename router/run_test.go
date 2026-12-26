@@ -444,13 +444,13 @@ func TestFlatDomainExplicitRequest(t *testing.T) {
 	defer srv.Close()
 	c := Config{Decider: &Decider{URL: srv.URL}}
 	r := Request{Prompt: "write a note", Domain: "writing", Profile: "here", Model: "model"}
-	d, err := Decide(c, r)
+	d, err := Resolve(c, r)
 	if err != nil || d.Task.Domain != "writing" || d.Task.Tier != "" || d.Task.Source != "given" || d.Pick == nil || d.Pick.Effort != "medium" {
 		t.Fatalf("decision=%+v err=%v", d, err)
 	}
 	r.Tier = "mid"
 	want := `domain "writing" is not tiered; omit --tier`
-	if _, err := Decide(c, r); err == nil || err.Error() != want {
+	if _, err := Resolve(c, r); err == nil || err.Error() != want {
 		t.Fatalf("Decide error=%v", err)
 	}
 	if got := Dispatch(context.Background(), r, ""); got.Err != want {
@@ -470,7 +470,7 @@ func TestFlatDomainExplicitRequest(t *testing.T) {
 		_, _ = w.Write([]byte(`{"answers":{"domain":{"choice":"writing"},"tier":{"choice":"mid"}}}`))
 	}))
 	defer flatDecider.Close()
-	d2, err := Decide(Config{Decider: &Decider{URL: flatDecider.URL}}, Request{Prompt: "write a note", Tier: "mid"})
+	d2, err := Resolve(Config{Decider: &Decider{URL: flatDecider.URL}}, Request{Prompt: "write a note", Tier: "mid"})
 	if err != nil || d2.Task.Domain != "writing" || d2.Task.Tier != "" || d2.Pick == nil {
 		t.Fatalf("classified flat domain with --tier: decision=%+v err=%v", d2, err)
 	}

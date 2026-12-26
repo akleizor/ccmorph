@@ -1950,6 +1950,19 @@ def _seed_status_fixture(box, confs, entries=(), cfg=None, prices=None):
         (box.home / '.local/state/ccmorph/prices-owned-any.json').write_text(json.dumps(prices))
 
 
+def test_router_hook_denies_a_disabled_alias_even_when_the_agent_names_it(box):
+    box.env['XDG_STATE_HOME'] = str(box.home / '.local/state')
+    box.env['CLAUDE_CONFIG_DIR'] = str(box.state / 'profiles' / 'gw')
+    _seed_status_fixture(box, {'gw': _api_conf('premium') + 'env.ANTHROPIC_DEFAULT_OPUS_MODEL=premium\n'},
+                         cfg={'enabled': True, 'profiles': {'gw': {'class': 'free', 'disabled_models': ['premium']}}})
+    event = {'tool_name': 'Agent', 'tool_input': {'model': 'opus', 'prompt': 'review'}}
+    result = box.run('router', 'hook', 'pre', answer=json.dumps(event))
+    assert result.returncode == 0, result.stderr
+    decision = json.loads(result.stdout)['hookSpecificOutput']
+    assert decision['permissionDecision'] == 'deny' and 'updatedInput' not in decision
+    assert box.log() == ''
+
+
 def _case_higher_slack(box):
     _seed_status_fixture(box, {
         'asub': 'type=sub\n',

@@ -1,10 +1,12 @@
 package router
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"slices"
@@ -56,10 +58,7 @@ func inputString(m map[string]any, k string) string {
 }
 
 func cloneToolInput(toolInput map[string]any, prompt, effort string) map[string]any {
-	input := make(map[string]any, len(toolInput)+2)
-	for k, v := range toolInput {
-		input[k] = v
-	}
+	input := maps.Clone(toolInput)
 	input["prompt"] = prompt
 	if effort != "" {
 		input["effort"] = effort
@@ -83,41 +82,19 @@ func parseAgentPin(prompt string) (pin agentPin, found bool, err error) {
 	if len(fields) == 0 {
 		return agentPin{}, true, errPinNoProfile
 	}
+	options := map[string]*string{"profile": &pin.Profile, "model": &pin.Model, "domain": &pin.Domain, "tier": &pin.Tier, "effort": &pin.Effort}
 	for _, tok := range fields {
-		if k, v, isKV := strings.Cut(tok, "="); isKV {
-			v = strings.TrimSpace(v)
-			if v == "" {
+		if k, v, ok := strings.Cut(tok, "="); ok {
+			field := options[k]
+			switch {
+			case v == "":
 				return agentPin{}, true, fmt.Errorf("ccmorph: @ccmorph directive has empty value for %q", k)
-			}
-			switch k {
-			case "profile":
-				if pin.Profile != "" {
-					return agentPin{}, true, errors.New("ccmorph: @ccmorph directive names profile more than once")
-				}
-				pin.Profile = v
-			case "model":
-				if pin.Model != "" {
-					return agentPin{}, true, errors.New("ccmorph: @ccmorph directive names model more than once")
-				}
-				pin.Model = v
-			case "domain":
-				if pin.Domain != "" {
-					return agentPin{}, true, errors.New("ccmorph: @ccmorph directive names domain more than once")
-				}
-				pin.Domain = v
-			case "tier":
-				if pin.Tier != "" {
-					return agentPin{}, true, errors.New("ccmorph: @ccmorph directive names tier more than once")
-				}
-				pin.Tier = v
-			case "effort":
-				if pin.Effort != "" {
-					return agentPin{}, true, errors.New("ccmorph: @ccmorph directive names effort more than once")
-				}
-				pin.Effort = v
-			default:
+			case field == nil:
 				return agentPin{}, true, fmt.Errorf("ccmorph: @ccmorph directive has unknown option %q (supported: profile, model, domain, tier, effort)", k)
+			case *field != "":
+				return agentPin{}, true, fmt.Errorf("ccmorph: @ccmorph directive names %s more than once", k)
 			}
+			*field = v
 			continue
 		}
 		if pin.Profile != "" || pin.Domain != "" {
@@ -255,18 +232,22 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 		denyPin(w, pin, "cannot re-pin a resumed agent; start a new Agent call instead")
 		return
 	}
-	if pin.Model == "" {
-		pin.Model = inputString(toolInput, "model")
-	}
-	if pin.Effort == "" {
-		pin.Effort = inputString(toolInput, "effort")
-	}
+	explicitModel := pin.Model != ""
+	pin.Model = cmp.Or(pin.Model, inputString(toolInput, "model"))
+	pin.Effort = cmp.Or(pin.Effort, inputString(toolInput, "effort"))
 	conf, err := readProfileConf(pin.Profile)
 	if err != nil {
 		denyPin(w, pin, "profile %q is not configured (%v)", pin.Profile, err)
 		return
 	}
 
+	if !explicitModel {
+		cfg, err := LoadConfig()
+		if err != nil || !permittedTarget(cfg, pin.Profile, pin.Model, sessionProfile(sessionID) == pin.Profile, Task{}) {
+			denyPin(w, pin, "the profile or inherited model is disabled, advisor-only or unresolved; name a permitted model")
+			return
+		}
+	}
 	input := cloneToolInput(toolInput, pin.Prompt, pin.Effort)
 
 	allow := func(alias, via string) {
@@ -277,8 +258,7 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 			// proxy rewrites the wire model; drop any conflicting tier alias.
 			delete(input, "model")
 		}
-		var parts []string
-		parts = append(parts, pin.Profile)
+		parts := []string{pin.Profile}
 		if pin.Model != "" {
 			parts = append(parts, pin.Model)
 		}
@@ -339,57 +319,48 @@ func routeAgentPin(w io.Writer, sessionID string, toolInput map[string]any, pin 
 	// Claude Code resolves it to the real first-party Claude model ID before
 	// hitting the proxy. Never do this for non-first-party profiles (which would
 	// leak a Claude ID to a non-Claude gateway/provider).
-	stageAndAllow := func(spec agentproxy.TargetSpec, leave func(id string) error, via, kind string) {
-		// The same normalization as the native path: IsTier, HasTier and the
-		// tier env key all answer the bare word, so a marked or uppercased pin
-		// can never slip past denyBareTierGap; the staged pick keeps the model
-		// as pinned, marker included, for the proxy to resolve.
-		tier := modelid.TierWord(pin.Model)
-		isTier := modelid.IsTier(tier)
-		hasTargetTier := spec.HasTier(pin.Model)
-		keepTierAlias := ""
-		if !isFork && isTier && spec.FirstParty &&
-			!hasTargetTier && os.Getenv(modelid.TierEnvKey(tier)) == "" {
-			keepTierAlias = tier
-		}
-		if isTier && keepTierAlias == "" && !hasTargetTier {
-			denyBareTierGap(w, pin, spec.FirstParty)
-			return
-		}
-		id := agentproxy.NewPinMarker()
-		if err := leave(id); err != nil {
-			denyPin(w, pin, "failed to stage %s pick (%v)", kind, err)
-			return
-		}
-		input["prompt"] = agentproxy.AppendPinMarker(pin.Prompt, id)
-		allow(keepTierAlias, via)
-	}
-
-	deadline := time.Now().Add(hookBudget)
+	word, dir, kind := pin.Profile, os.Getenv(agentproxy.DirEnv), "agent proxy"
 	if hasEdge {
-		word, ok := edgeWord(pin.Profile, deadline)
+		var ok bool
+		word, ok = edgeWord(pin.Profile, time.Now().Add(hookBudget))
 		if !ok {
 			denyPin(w, pin, "edge proxy cannot serve profile %q", pin.Profile)
 			return
 		}
+		dir, kind = edgeAgents(), "edge"
 		spec = edgeTargetSpec(word, ePort, conf, spec)
-		pickModel := spec.StagedModel(pin.Model, pin.Profile == session)
-		stageAndAllow(spec, func(id string) error {
-			return leaveMarkedPick(sessionID, id, agentproxy.Pick{Word: word, Model: pickModel, Strict: true})
-		}, " (through the edge)", "edge")
+	} else if dir == "" {
+		denyPin(w, pin, "no edge or agent proxy is active in this session (enable router or run in an edge session)")
+		return
+	} else if !proxyServes(pin.Profile) {
+		denyPin(w, pin, "agent proxy cannot serve profile %q", pin.Profile)
 		return
 	}
-
-	if dir := os.Getenv(agentproxy.DirEnv); dir != "" {
-		if !proxyServes(pin.Profile) {
-			denyPin(w, pin, "agent proxy cannot serve profile %q", pin.Profile)
+	alias := ""
+	if tier := modelid.TierWord(pin.Model); modelid.IsTier(tier) && !spec.HasTier(pin.Model) {
+		if isFork || !spec.FirstParty || os.Getenv(modelid.TierEnvKey(tier)) != "" {
+			denyBareTierGap(w, pin, spec.FirstParty)
 			return
 		}
-		stageAndAllow(spec, func(id string) error {
-			return agentproxy.LeaveMarkedPick(dir, sessionID, id, agentproxy.Pick{Word: pin.Profile, Model: pin.Model, Strict: true})
-		}, " (through the agent proxy)", "agent proxy")
+		alias = tier
+	}
+	model := pin.Model
+	if hasEdge {
+		model = spec.StagedModel(model, pin.Profile == session)
+	}
+	marked, err := stagePick(dir, sessionID, pin.Prompt, word, model)
+	if err != nil {
+		denyPin(w, pin, "failed to stage %s pick (%v)", kind, err)
 		return
 	}
+	input["prompt"] = marked
+	allow(alias, " (through the "+kind+")")
+}
 
-	denyPin(w, pin, "no edge or agent proxy is active in this session (enable router or run in an edge session)")
+// A marker makes identical parallel prompts independent. A missing binding
+// or an unavailable target then fails at the proxy instead of using its default.
+func stagePick(dir, session, prompt, word, model string) (string, error) {
+	id := agentproxy.NewPinMarker()
+	err := agentproxy.LeaveMarkedPick(dir, session, id, agentproxy.Pick{Word: word, Model: model, Strict: true})
+	return agentproxy.AppendPinMarker(prompt, id), err
 }

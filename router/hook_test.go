@@ -135,7 +135,7 @@ func TestAHookPathQuotaReadNeverRunsTheLiveSweep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, err := Decide(c, Request{Prompt: "Fix the bug in parse()", Deadline: time.Now().Add(16 * time.Second)})
+	d, err := Resolve(c, Request{Prompt: "Fix the bug in parse()", Deadline: time.Now().Add(16 * time.Second)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +224,7 @@ func TestAGatewayRefusalBacksOffTheModelAndASubscriptionRefusalTheAccount(t *tes
 	}
 }
 
-func TestPreToolUseNeverBlocksWhenNoProfileCanTakeTheCall(t *testing.T) {
+func TestPreToolUseDeniesWhenNoProfileCanTakeTheCall(t *testing.T) {
 	t.Setenv("HOME", t.TempDir()) // the host's ~/.claude/agents never leaks into this fixture
 	root := hookEnv(t, true)
 	// "worker" is defined only inside this session's profile home — the one
@@ -239,8 +239,8 @@ func TestPreToolUseNeverBlocksWhenNoProfileCanTakeTheCall(t *testing.T) {
 	quotaSnapshot(t, map[string]float64{"here": 1, "there": 0.1})
 	var out bytes.Buffer
 	PreToolUse(strings.NewReader(`{"tool_name":"Agent","tool_use_id":"tu2","tool_input":{"prompt":"Fix the bug in parse()","subagent_type":"worker"}}`), &out)
-	if strings.Contains(out.String(), `"deny"`) {
-		t.Fatalf("an unplaceable call runs as asked, never denied: %s", out.String())
+	if !strings.Contains(out.String(), `"deny"`) {
+		t.Fatalf("an unplaceable call must not inherit the default: %s", out.String())
 	}
 	b, err := os.ReadFile(filepath.Join(routerDir(), "outcomes.jsonl"))
 	if err != nil || !strings.Contains(string(b), "tu2") || !strings.Contains(string(b), "no profile serves this agent's domain and tier") {
@@ -503,14 +503,14 @@ func TestPreToolUseDecidesAgainAmongNativeAliasesWhenThePickHasNone(t *testing.T
 	if !strings.Contains(out.String(), `"model":"sonnet"`) {
 		t.Fatalf("the native sonnet runs the call: %q", out.String())
 	}
-	// With no native alias at all, the call is still left as written.
+	// No usable alias must not silently inherit the session model.
 	t.Setenv(modelid.TierEnvKey("sonnet"), "gpt-x")
 	t.Setenv(modelid.TierEnvKey("haiku"), "gpt-y")
 	t.Setenv(modelid.TierEnvKey("opus"), "gpt-z")
 	out.Reset()
 	PreToolUse(strings.NewReader(agentCall), &out)
-	if out.Len() != 0 {
-		t.Fatalf("no native alias leaves the call as written: %s", out.String())
+	if !strings.Contains(out.String(), `"deny"`) {
+		t.Fatalf("no native alias must deny: %s", out.String())
 	}
 }
 
@@ -620,9 +620,8 @@ func TestPreToolUseInAnEdgeSessionRunsTheRoutesPickThroughTheEdge(t *testing.T) 
 	if !strings.Contains(out.String(), "→ gate · kimi-k3") || !strings.Contains(out.String(), "through the edge") {
 		t.Fatalf("the route's pick runs through the edge: %q", out.String())
 	}
-	b, err := os.ReadFile(filepath.Join(root, "profiles", ".rc-bridge", "agents", "pending", "s1", agentproxy.PromptKey("Fix the bug in parse()")+".json"))
-	if err != nil || string(b) != `{"model":"kimi-k3","word":"route"}` {
-		t.Fatalf("the pick names the route word and its model: %s %v", b, err)
+	if pick := claimHookPick(t, edgeAgents(), out.String()); pick.Word != "route" || pick.Model != "kimi-k3" {
+		t.Fatalf("wrong route: %+v", pick)
 	}
 }
 
@@ -713,16 +712,14 @@ func TestPreToolUseHandsAnotherProfilesPickToTheEdgeProxy(t *testing.T) {
 	var out bytes.Buffer
 	PreToolUse(strings.NewReader(agentCall), &out)
 	if !strings.Contains(out.String(), "→ there · ") || !strings.Contains(out.String(), "through the edge") ||
-		strings.Contains(out.String(), `"model":`) || !strings.Contains(out.String(), `"effort":`) {
+		!strings.Contains(out.String(), `"model":"sonnet"`) || !strings.Contains(out.String(), `"effort":`) {
 		t.Fatalf("the pick goes through the edge with no alias: %s", out.String())
 	}
 	if !slices.Equal(held, []string{"there@here"}) {
 		t.Fatalf("the proxy is asked to hold the pick's profile for the account: %v", held)
 	}
-	pending := filepath.Join(root, "profiles", ".rc-bridge", "agents", "pending", "s1", agentproxy.PromptKey(" Fix the bug in parse()\n")+".json")
-	var pick map[string]string
-	if b, err := os.ReadFile(pending); err != nil || json.Unmarshal(b, &pick) != nil || pick["word"] != "there" || pick["model"] == "" {
-		t.Fatalf("the pick waits for its agent under the prompt's key: %v %v", pick, err)
+	if pick := claimHookPick(t, edgeAgents(), out.String()); pick.Word != "there" || pick.Model == "" {
+		t.Fatalf("wrong pick: %+v", pick)
 	}
 	if ok, err := ledgerUpdate("tu1", Row{"seen": true}); !ok || err != nil {
 		t.Fatalf("the edge route is in the ledger under its tool_use_id: ok=%v err=%v", ok, err)
@@ -757,11 +754,11 @@ func TestPreToolUseHandsAnotherProfilesPickToTheAgentProxy(t *testing.T) {
 	var out bytes.Buffer
 	PreToolUse(strings.NewReader(agentCall), &out)
 	if !strings.Contains(out.String(), "→ there · ") || !strings.Contains(out.String(), "through the agent proxy") ||
-		strings.Contains(out.String(), `"model":`) {
+		!strings.Contains(out.String(), `"model":"sonnet"`) {
 		t.Fatalf("the pick goes through the agent proxy with no alias: %s", out.String())
 	}
-	if p, ok := agentproxy.Claim(dir, "s1", "a1", []byte(`{"messages":[{"content":"Fix the bug in parse()"}]}`), time.Now()); !ok || p.Word != "there" || p.Model == "" {
-		t.Fatalf("the proxy claims the pick from the agent's prompt: %+v %v", p, ok)
+	if p := claimHookPick(t, dir, out.String()); p.Word != "there" || p.Model == "" {
+		t.Fatalf("the proxy claims the pick from the agent's prompt: %+v", p)
 	}
 	SubagentStop(strings.NewReader(`{"agent_type":"general-purpose","agent_id":"a1","last_assistant_message":"done"}`), io.Discard)
 	if _, ok := agentproxy.Bound(dir, "a1"); !ok {
@@ -800,30 +797,36 @@ func TestPromptKeyMatchesTheProxys(t *testing.T) {
 	}
 }
 
-// #959: the pending file names the session that left it, so two edge sessions
-// sending one prompt leave two picks instead of one overwriting the other. A
-// pick with no valid session to name is never left at all.
-func TestTheEdgePickNamesItsSession(t *testing.T) {
-	root := hookEnv(t, true)
-	prompt := " Fix the bug in parse()\n"
-	key := agentproxy.PromptKey(prompt)
-	want := map[string]string{"s1": "m1", "s2": "m2"}
-	for session, model := range want {
-		if err := leavePick(session, prompt, "there", model); err != nil {
-			t.Fatalf("leave the pick for %s: %v", session, err)
-		}
+func claimHookPick(t *testing.T, dir, raw string) agentproxy.Pick {
+	t.Helper()
+	input := decodeHookOutput(t, raw)["updatedInput"].(map[string]any)
+	body, _ := json.Marshal(Row{"messages": []Row{{"role": "user", "content": input["prompt"]}}})
+	p, ok := agentproxy.Claim(dir, "s1", "a1", body, time.Now())
+	if !ok || !p.Strict {
+		t.Fatalf("expected a strict pick for %s, got %+v", raw, p)
 	}
-	for session, model := range want {
-		path := filepath.Join(root, "profiles", ".rc-bridge", "agents", "pending", session, key+".json")
-		var pick map[string]string
-		if b, err := os.ReadFile(path); err != nil || json.Unmarshal(b, &pick) != nil ||
-			pick["word"] != "there" || pick["model"] != model {
-			t.Fatalf("pick for %s waits in its session's folder: %v %v", session, pick, err)
+	return p
+}
+
+// #959: identical prompts are scoped to their own session, even in parallel.
+func TestTheEdgePickNamesItsSession(t *testing.T) {
+	hookEnv(t, true)
+	for _, session := range []string{"s1", "s2"} {
+		prompt, err := stagePick(edgeAgents(), session, "same prompt", "there", session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := json.Marshal(Row{"messages": []Row{{"role": "user", "content": prompt}}})
+		if _, ok := agentproxy.Claim(edgeAgents(), "other", "wrong", body, time.Now()); ok {
+			t.Fatal("wrong session claimed pick")
+		}
+		if p, ok := agentproxy.Claim(edgeAgents(), session, session, body, time.Now()); !ok || p.Model != session || !p.Strict {
+			t.Fatalf("%s: %+v", session, p)
 		}
 	}
 	for _, session := range []string{"", "../s1", "a/b", "s 1"} {
-		if err := leavePick(session, prompt, "there", "m"); err == nil {
-			t.Fatalf("a pick with session %q must not be left: no claim could match it", session)
+		if _, err := stagePick(edgeAgents(), session, "same prompt", "there", "m"); err == nil {
+			t.Fatalf("invalid session %q accepted", session)
 		}
 	}
 }

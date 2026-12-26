@@ -214,28 +214,17 @@ func writeTierFailoverEnv(t *testing.T) string {
 	return root
 }
 
-// retryTiers tries the nearest capability first (lower on a tie), keeps
-// flat domains out of tier failover, and honors a tier cap on unexplicit routes.
-func TestRetryTiersOrdersCandidatesAndHonorsTierCap(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		task     Task
-		explicit bool
-		caps     map[string]string
-		want     string
-	}{
-		{"mid tries lower before upper", Task{Domain: "code", Tier: "mid"}, true, nil, "small,top"},
-		{"top tries mid before small", Task{Domain: "code", Tier: "top"}, true, nil, "mid,small"},
-		{"small tries mid before top", Task{Domain: "code", Tier: "small"}, true, nil, "mid,top"},
-		{"flat domain has no tier failover", Task{Domain: "writing", Tier: "mid"}, true, nil, ""},
-		{"tier cap folds an upper candidate into the tried tier", Task{Domain: "code", Tier: "mid"}, false, map[string]string{"code": "mid"}, "small"},
-		{"tier cap leaves no other tier", Task{Domain: "code", Tier: "small"}, false, map[string]string{"code": "small"}, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := strings.Join(retryTiers(tc.task, tc.explicit, tc.caps), ","); got != tc.want {
-				t.Fatalf("retryTiers = %q, want %q", got, tc.want)
-			}
-		})
+// Retry the same tier or downgrade; an exhausted small route must stop.
+func TestDispatchDoesNotUpgradeOnFailure(t *testing.T) {
+	writeTierFailoverEnv(t)
+	runs := filepath.Join(t.TempDir(), "runs")
+	fakeWorker(t, `echo "$2 $4" >> "`+runs+`"
+printf 'API Error: Request rejected (429) - insufficient balance'; exit 1`)
+	var stderr bytes.Buffer
+	code := Main([]string{"dispatch", "--domain", "code", "--tier", "small", "task"}, strings.NewReader(""), io.Discard, &stderr)
+	got, err := os.ReadFile(runs)
+	if code == 0 || err != nil || strings.TrimSpace(string(got)) != "other gemini-4-carbon" {
+		t.Fatalf("exit %d runs %q (%v) stderr: %s", code, got, err, &stderr)
 	}
 }
 

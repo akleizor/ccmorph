@@ -280,9 +280,9 @@ func TestSplitPoolProviderFaultBacksOffBaseProfile(t *testing.T) {
 	// 1. Provider-scoped pre-launch error on agy:gemini pauses base profile "agy"
 	//    so sibling pool agy:claude is not immediately retried on the same broken provider.
 	reserveJob("job-prelaunch", "agy:gemini", "gemini-4-hydrogen")
-	completeClassified(Config{}, "job-prelaunch", "ccmorph: bridge failed", ClassifiedFailure{
+	completeClassified(Config{}, "job-prelaunch", ClassifiedFailure{
 		Cause: CauseError, Scope: ScopeProvider, Phase: PhaseNotStarted, Failover: true, LegacyKind: "error",
-	}, turnUsage{}, now)
+	}, turnUsage{}, now, nil)
 	if !isAvailabilityBlocked("agy", now) {
 		t.Fatalf("expected base profile 'agy' to be backed off after provider-scoped pre-launch error")
 	}
@@ -293,16 +293,16 @@ func TestSplitPoolProviderFaultBacksOffBaseProfile(t *testing.T) {
 	// 2. Completing a later job on agy:claude clears the base "agy" backoff.
 	after := now + 10
 	reserveJob("job-recover", "agy:claude", "claude-sonnet-5-5")
-	completeClassified(Config{}, "job-recover", "ok", ClassifiedFailure{}, turnUsage{}, after)
+	completeClassified(Config{}, "job-recover", ClassifiedFailure{}, turnUsage{}, after, nil)
 	if isAvailabilityBlocked("agy", after) {
 		t.Fatalf("expected successful run on sibling pool to clear base 'agy' backoff")
 	}
 
 	// 3. Subscription CauseAuth on agy:gemini pauses base profile "agy" (shared login).
 	reserveJob("job-auth", "agy:gemini", "gemini-4-hydrogen")
-	completeClassified(Config{}, "job-auth", "401 unauthorized", ClassifiedFailure{
+	completeClassified(Config{}, "job-auth", ClassifiedFailure{
 		Cause: CauseAuth, Scope: ScopeProvider, Phase: PhaseNotStarted, Failover: true, LegacyKind: "auth",
-	}, turnUsage{}, after)
+	}, turnUsage{}, after, nil)
 	if !isAvailabilityBlocked("agy", after) {
 		t.Fatalf("expected base profile 'agy' to be backed off after CauseAuth on split pool")
 	}
@@ -310,9 +310,9 @@ func TestSplitPoolProviderFaultBacksOffBaseProfile(t *testing.T) {
 	// 4. CauseBalance on a split-pool gateway pauses base profile "agy".
 	_ = os.Remove(unavailablePath("agy"))
 	reserveJob("job-bal", "agy:gemini", "gemini-4-hydrogen")
-	completeClassified(Config{Profiles: map[string]ProfileConfig{"agy": {Class: "free"}}}, "job-bal", "insufficient balance", ClassifiedFailure{
+	completeClassified(Config{Profiles: map[string]ProfileConfig{"agy": {Class: "free"}}}, "job-bal", ClassifiedFailure{
 		Cause: CauseBalance, Scope: ScopeProvider, Phase: PhaseNotStarted, Failover: true, LegacyKind: "quota",
-	}, turnUsage{}, after)
+	}, turnUsage{}, after, nil)
 	if !isAvailabilityBlocked("agy", after) {
 		t.Fatalf("expected base profile 'agy' to be backed off after CauseBalance on split pool")
 	}
@@ -499,7 +499,7 @@ func TestSuccessClearsSplitPoolBackoffOnEmptyPoolRow(t *testing.T) {
 		"id": "job-legacy-ok", "ts": now, "profile": "agy", "model": "gemini-4-hydrogen",
 		"domain": "code", "tier": "mid", "effort": "high",
 	})
-	completeClassified(Config{}, "job-legacy-ok", "ok", ClassifiedFailure{}, turnUsage{}, now)
+	completeClassified(Config{}, "job-legacy-ok", ClassifiedFailure{}, turnUsage{}, now, nil)
 	if isAvailabilityBlocked("agy:gemini", now) || isAvailabilityBlocked("agy:gemini/gemini-4-hydrogen", now) {
 		t.Fatalf("expected successful empty-pool row to clear agy:gemini and agy:gemini/gemini-4-hydrogen backoffs")
 	}
@@ -548,7 +548,7 @@ func TestNonAvailabilityOutcomesReleaseProbeLease(t *testing.T) {
 				t.Fatal("precondition: probe lease should block key")
 			}
 			ledgerAppend(tc.row)
-			completeClassified(Config{}, tc.row["id"].(string), "failed", tc.cf, turnUsage{}, now)
+			completeClassified(Config{}, tc.row["id"].(string), tc.cf, turnUsage{}, now, nil)
 			if isAvailabilityBlocked(key, now) {
 				t.Fatalf("%s must release probe lease instead of leaving route blocked for 120s", tc.name)
 			}
@@ -667,9 +667,9 @@ func TestFailedHalfOpenProbeRearmsParentBackoff(t *testing.T) {
 		t.Fatal("probe must claim expired parent balance lease")
 	}
 	ledgerAppend(Row{"id": "job-probe-fail", "profile": "ms", "model": "model-a", "ts": now})
-	completeClassified(Config{}, "job-probe-fail", "exit 1", ClassifiedFailure{
+	completeClassified(Config{}, "job-probe-fail", ClassifiedFailure{
 		Cause: CauseError, Scope: ScopeModel, Phase: PhaseUnknown, LegacyKind: "error",
-	}, turnUsage{}, now)
+	}, turnUsage{}, now, nil)
 
 	if !isAvailabilityBlocked("ms/model-a", now) {
 		t.Fatal("model-a must be backed off after model-scoped failure")
@@ -690,9 +690,9 @@ func TestFailedHalfOpenProbeRearmsParentBackoff(t *testing.T) {
 		t.Fatal("probe must claim p-req lease")
 	}
 	ledgerAppend(Row{"id": "job-req-invalid", "profile": "p-req", "model": "model-x", "ts": now})
-	completeClassified(Config{}, "job-req-invalid", "400 context length exceeded", ClassifiedFailure{
+	completeClassified(Config{}, "job-req-invalid", ClassifiedFailure{
 		Cause: CauseRequestInvalid, Scope: ScopeNone, Phase: PhaseNotStarted, LegacyKind: "error",
-	}, turnUsage{}, now)
+	}, turnUsage{}, now, nil)
 	pReq := readUnavailable("p-req")
 	if pReq.Until > now || pReq.Streak != 2 || pReq.ProbeLeaseUntil != 0 {
 		t.Fatalf("request-invalid failure must release lease without re-arming parent (got %+v)", pReq)
@@ -710,9 +710,9 @@ func TestFailedHalfOpenProbeRearmsParentBackoff(t *testing.T) {
 		t.Fatal("owner must claim p-other lease")
 	}
 	ledgerAppend(Row{"id": "job-non-owner", "profile": "p-other", "model": "model-y", "ts": now})
-	completeClassified(Config{}, "job-non-owner", "exit 1", ClassifiedFailure{
+	completeClassified(Config{}, "job-non-owner", ClassifiedFailure{
 		Cause: CauseError, Scope: ScopeModel, Phase: PhaseUnknown, LegacyKind: "error",
-	}, turnUsage{}, now)
+	}, turnUsage{}, now, nil)
 	pOther := readUnavailable("p-other")
 	if pOther.Streak != 2 || pOther.ProbeLeaseUntil != ownerAt+probeLeaseSec {
 		t.Fatalf("non-owner failure must leave owner's live probe lease intact (got %+v)", pOther)

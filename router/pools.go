@@ -1,10 +1,11 @@
 package router
 
 import (
+	"cmp"
 	"encoding/json"
+	"maps"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/akleizor/ccmorph/quota"
@@ -26,7 +27,48 @@ func (r PoolRecord) ID() string { return r.Conf + ":" + r.Slug }
 
 func poolsPath() string { return filepath.Join(routerDir(), "pools.json") }
 
-// loadPoolRegistry reads router/pools.json; missing or unreadable returns empty.
+// splitPoolName splits a router profile identity ("agy:gemini") into its
+// underlying ccmorph conf name ("agy") and pool slug ("gemini").
+func splitPoolName(name string) (base, pool string, isPool bool) {
+	base, pool, isPool = strings.Cut(name, ":")
+	return base, pool, isPool && base != "" && pool != ""
+}
+
+func sanitizeSlugWord(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// poolSlug derives a short stable pool slug (e.g. "7d Gemini Models" -> "gemini")
+// plus a longer fallback slug for disambiguating colliding leading words.
+func poolSlug(label string, models []string) (short, full string) {
+	parts := strings.Fields(label)
+	if len(parts) > 1 && parseWindowDuration(parts[0]) > 0 {
+		parts = parts[1:]
+	}
+	var words []string
+	for _, p := range parts {
+		if w := sanitizeSlugWord(p); w != "" {
+			words = append(words, w)
+		}
+	}
+	if len(words) > 0 {
+		return words[0], strings.Join(words, "-")
+	}
+	if len(models) > 0 {
+		first, _, _ := strings.Cut(models[0], "-")
+		if w := sanitizeSlugWord(first); w != "" {
+			return w, w
+		}
+	}
+	return "pool", "pool"
+}
+
 func loadPoolRegistry() map[string]PoolRecord {
 	var reg map[string]PoolRecord
 	if !readJSON(poolsPath(), &reg) || reg == nil {
@@ -48,7 +90,7 @@ func loadPoolRegistry() map[string]PoolRecord {
 
 // savePoolRegistry writes router/pools.json atomically with indented JSON so
 // each top-level "<conf>:<slug>" key sits on its own `  "<id>": {` line
-// (locked by TestPoolRegistryFormatMatchesZshCompletion for pure-zsh _ccmorph).
+// (consumed by pure-zsh completion in share/zsh/site-functions/_ccmorph).
 func savePoolRegistry(reg map[string]PoolRecord) error {
 	b, err := json.MarshalIndent(reg, "", "  ")
 	if err != nil {
@@ -63,6 +105,11 @@ func savePoolRegistry(reg map[string]PoolRecord) error {
 	})
 }
 
+func sortPoolRecords(recs []PoolRecord) []PoolRecord {
+	slices.SortFunc(recs, func(a, b PoolRecord) int { return cmp.Compare(a.Slug, b.Slug) })
+	return recs
+}
+
 func registeredPoolsFrom(reg map[string]PoolRecord, conf string) []PoolRecord {
 	var out []PoolRecord
 	for _, rec := range reg {
@@ -70,8 +117,7 @@ func registeredPoolsFrom(reg map[string]PoolRecord, conf string) []PoolRecord {
 			out = append(out, rec)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
-	return out
+	return sortPoolRecords(out)
 }
 
 // knownPoolsFrom returns every split pool known for conf from either reg
@@ -95,20 +141,64 @@ func knownPoolsFrom(reg map[string]PoolRecord, c Config, conf string) []PoolReco
 	if len(bySlug) == 0 {
 		return nil
 	}
-	out := make([]PoolRecord, 0, len(bySlug))
-	for _, rec := range bySlug {
-		out = append(out, rec)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
-	return out
+	return sortPoolRecords(slices.Collect(maps.Values(bySlug)))
 }
 
 func knownPoolsFor(c Config, conf string) []PoolRecord {
 	return knownPoolsFrom(loadPoolRegistry(), c, conf)
 }
 
-// resolvePoolForModelFrom returns the registered "<conf>:<slug>" owning model
-// from an already-loaded registry, or "" if none matches.
+// cachedPoolIDs returns split pool IDs ("<base>:<slug>") known for base from
+// pools.json, falling back to the cached quota snapshot without network or
+// background refresh.
+func cachedPoolIDs(base string) []string {
+	reg := loadPoolRegistry()
+	if recs := registeredPoolsFrom(reg, base); len(recs) >= 2 {
+		out := make([]string, len(recs))
+		for i, r := range recs {
+			out[i] = r.ID()
+		}
+		return out
+	}
+	readings := readQuota([]string{base}, false, true)
+	pools, needsWrite := reconcilePoolsInMemory(reg, base, readings[base])
+	if len(pools) < 2 {
+		return nil
+	}
+	if needsWrite {
+		persistReconciledPools(map[string][]quotaPool{base: pools})
+	}
+	out := make([]string, len(pools))
+	for i, p := range pools {
+		out[i] = base + ":" + p.slug
+	}
+	return out
+}
+
+// siblingPools returns other pool profile IDs sharing the same base conf as name.
+func siblingPools(name string) []string {
+	base, _, isPool := splitPoolName(name)
+	if !isPool {
+		return nil
+	}
+	var out []string
+	add := func(id string) {
+		if id != "" && id != name {
+			out = append(out, id)
+		}
+	}
+	for _, id := range cachedPoolIDs(base) {
+		add(id)
+	}
+	if c, err := LoadConfig(); err == nil {
+		for _, rec := range knownPoolsFor(c, base) {
+			add(rec.ID())
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 func resolvePoolForModelFrom(reg map[string]PoolRecord, conf, model string) string {
 	m := modelid.TrimWindowMarker(model)
 	if conf == "" || m == "" {
@@ -137,17 +227,19 @@ func rowPoolFrom(reg map[string]PoolRecord, r Row) string {
 	return resolvePoolForModelFrom(reg, profile, model)
 }
 
-// rawPoolGroup is one disjoint model group extracted from a quota reading.
 type rawPoolGroup struct {
 	label  string
 	models []string
 	raw    []quota.Window
 }
 
+type quotaPool struct {
+	rawPoolGroup
+	slug string
+}
+
 // extractModelGroups partitions e.Windows into disjoint model-scoped groups
-// when there is no profile-wide window. A partial upstream reply can yield one
-// group even though a provider is split, so callers that inspect a known pool
-// use this directly; split detection requires at least two groups.
+// when there is no profile-wide window.
 func extractModelGroups(e quota.Entry) []rawPoolGroup {
 	byKey := map[string]*rawPoolGroup{}
 	var keys []string
@@ -158,17 +250,10 @@ func extractModelGroups(e quota.Entry) []rawPoolGroup {
 		if len(w.Models) == 0 {
 			return nil // profile-wide window: one shared pool, never split
 		}
-		var ms []string
-		for _, raw := range w.Models {
-			m := modelid.TrimWindowMarker(raw)
-			if m != "" && !slices.Contains(ms, m) {
-				ms = append(ms, m)
-			}
-		}
+		ms := trimModels(w.Models, nil)
 		if len(ms) == 0 {
 			return nil
 		}
-		sort.Strings(ms)
 		key := strings.Join(ms, "\x00")
 		g, ok := byKey[key]
 		if !ok {
@@ -189,16 +274,13 @@ func extractModelGroups(e quota.Entry) []rawPoolGroup {
 			seenModel[m] = true
 		}
 	}
-	out := make([]rawPoolGroup, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, *byKey[k])
+	out := make([]rawPoolGroup, len(keys))
+	for i, k := range keys {
+		out[i] = *byKey[k]
 	}
 	return out
 }
 
-// extractPoolGroups partitions e.Windows into 2+ pairwise-disjoint model-scoped
-// groups when there is no profile-wide window. Returns nil for single-pool or
-// empty readings.
 func extractPoolGroups(e quota.Entry) []rawPoolGroup {
 	groups := extractModelGroups(e)
 	if len(groups) < 2 {
@@ -217,10 +299,8 @@ func modelOverlap(a, b []string) int {
 	return n
 }
 
-// assignStableSlugs matches incoming disjoint pool groups to any existing
-// registered pools by model-set overlap so an upstream label rename never
-// changes a pool's slug or detaches its router.json settings. Unmatched groups
-// derive a new slug from their label/models.
+// assignStableSlugs matches incoming disjoint pool groups to existing registered
+// pools by model-set overlap so label renames keep slugs stable.
 func assignStableSlugs(groups []rawPoolGroup, existing []PoolRecord) []quotaPool {
 	if len(groups) < 2 {
 		return nil
@@ -241,11 +321,8 @@ func assignStableSlugs(groups []rawPoolGroup, existing []PoolRecord) []quotaPool
 				}
 			}
 		}
-		sort.Slice(pairs, func(i, j int) bool {
-			if pairs[i].score != pairs[j].score {
-				return pairs[i].score > pairs[j].score
-			}
-			return pairs[i].slug < pairs[j].slug
+		slices.SortFunc(pairs, func(a, b pair) int {
+			return cmp.Or(cmp.Compare(b.score, a.score), cmp.Compare(a.slug, b.slug))
 		})
 		usedExisting := map[int]bool{}
 		for _, p := range pairs {
@@ -277,26 +354,22 @@ func assignStableSlugs(groups []rawPoolGroup, existing []PoolRecord) []quotaPool
 			slug = fulls[i]
 		}
 		if usedSlug[slug] {
-			return nil // ambiguous pool labels: keep single profile rather than inventing numbered names
+			return nil // ambiguous pool labels: keep single profile
 		}
 		assigned[i] = slug
 		usedSlug[slug] = true
 	}
 
-	pools := make([]quotaPool, 0, len(groups))
+	pools := make([]quotaPool, len(groups))
 	for i, g := range groups {
-		pools = append(pools, quotaPool{rawPoolGroup: g, slug: assigned[i]})
+		pools[i] = quotaPool{rawPoolGroup: g, slug: assigned[i]}
 	}
-	sort.Slice(pools, func(i, j int) bool { return pools[i].slug < pools[j].slug })
+	slices.SortFunc(pools, func(a, b quotaPool) int { return cmp.Compare(a.slug, b.slug) })
 	return pools
 }
 
-// poolsMatchRegistry reports whether every pool in pools already matches reg
-// for conf (same count, slugs, labels, and models) so callers skip locking and
-// rewriting pools.json on unchanged cached reads.
 func poolsMatchRegistry(reg map[string]PoolRecord, conf string, pools []quotaPool) bool {
-	existing := registeredPoolsFrom(reg, conf)
-	if len(existing) != len(pools) {
+	if len(registeredPoolsFrom(reg, conf)) != len(pools) {
 		return false
 	}
 	for _, p := range pools {
@@ -308,8 +381,6 @@ func poolsMatchRegistry(reg map[string]PoolRecord, conf string, pools []quotaPoo
 	return true
 }
 
-// persistReconciledPools writes every updated conf in updates into pools.json
-// under a single lock, returning the refreshed registry.
 func persistReconciledPools(updates map[string][]quotaPool) map[string]PoolRecord {
 	var finalReg map[string]PoolRecord
 	if !withLock(func() {
@@ -340,8 +411,6 @@ func persistReconciledPools(updates map[string][]quotaPool) map[string]PoolRecor
 	return finalReg
 }
 
-// reconcilePoolsInMemory extracts and matches disjoint pools for conf against
-// reg without touching disk, reporting whether pools.json would change.
 func reconcilePoolsInMemory(reg map[string]PoolRecord, conf string, e quota.Entry) ([]quotaPool, bool) {
 	groups := extractPoolGroups(e)
 	if len(groups) < 2 {
@@ -351,11 +420,7 @@ func reconcilePoolsInMemory(reg map[string]PoolRecord, conf string, e quota.Entr
 	if len(pools) < 2 {
 		return nil, false
 	}
-	needsWrite := e.Error == "" && !poolsMatchRegistry(reg, conf, pools)
-	return pools, needsWrite
+	return pools, e.Error == "" && !poolsMatchRegistry(reg, conf, pools)
 }
 
-// hasPoolRegistry reports whether pools.json exists.
-func hasPoolRegistry() bool {
-	return paths.Exists(poolsPath())
-}
+func hasPoolRegistry() bool { return paths.Exists(poolsPath()) }

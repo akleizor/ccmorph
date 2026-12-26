@@ -278,7 +278,7 @@ echo '{"type":"result","is_error":false,"result":"ok-'$4'-'$7'","usage":{"input_
 	// 2. Low dispatch picks msModelA directly and succeeds — and MUST NOT clear @medium!
 	out.Reset()
 	errOut.Reset()
-	if code := Main([]string{"dispatch", "--domain", "code", "--tier", "small", "--no-decider", "quick check"},
+	if code := Main([]string{"dispatch", "--domain", "code", "--tier", "mid", "--effort", "low", "--no-decider", "quick check"},
 		strings.NewReader(""), &out, &errOut); code != 0 {
 		t.Fatalf("low dispatch failed: exit %d err %q", code, errOut.String())
 	}

@@ -67,7 +67,7 @@ func TestProfileClassifierClassifiesTaskAndLabelsUnknownModel(t *testing.T) {
 
 	// Unknown model labeling calls the profile classifier once, then serves from disk cache.
 	lbl1 := labelModel("opaque-custom-v9", nil, cls, 3*time.Second, false)
-	if lbl1.Family != "deepseek" || lbl1.Tier != "mid" || lbl1.Vision == nil || *lbl1.Vision || lbl1.ImageGen {
+	if lbl1.Family != "deepseek" || lbl1.Tier != "mid" || lbl1.Vision == nil || *lbl1.Vision || lbl1.imageOnly() {
 		t.Fatalf("labelModel = %+v, want deepseek/mid/vision=false/image_gen=false", lbl1)
 	}
 	before := calls
@@ -103,8 +103,8 @@ func TestProfileClassifierRefusesRedirectsAndNeverLeaksKey(t *testing.T) {
 	if targetHit {
 		t.Fatal("classifier followed a 3xx redirect with an API key")
 	}
-	if task.Source != "default" || task.Domain != "code" || task.Tier != "mid" || note == "" {
-		t.Fatalf("expected neutral default fallback with note, got task=%+v note=%q", task, note)
+	if task != (Task{}) || note == "" {
+		t.Fatalf("expected failure without a fallback, got task=%+v note=%q", task, note)
 	}
 	if strings.Contains(note, canary) {
 		t.Fatalf("classifier note leaked API key: %q", note)

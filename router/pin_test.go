@@ -808,14 +808,14 @@ func TestPreToolUseDomainAndTierHints(t *testing.T) {
 		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-p","tool_input":{"prompt":"@ccmorph domain=writing\nDraft release note","description":"draft"}}`), &out)
 		hso := decodeHookOutput(t, out.String())
 		upd, _ := hso["updatedInput"].(map[string]any)
-		if upd["prompt"] != "Draft release note" {
+		if !strings.HasPrefix(inputString(upd, "prompt"), "Draft release note\n\n[ccmorph-pin:") {
 			t.Fatalf("updatedInput = %#v", upd)
 		}
 		body, _ := json.Marshal(map[string]any{
 			"model":    "claude-sonnet-5-5",
-			"messages": []any{map[string]any{"role": "user", "content": "Draft release note"}},
+			"messages": []any{map[string]any{"role": "user", "content": upd["prompt"]}},
 		})
-		if pick, ok := agentproxy.Claim(proxyDir, "s1", "a1", body, time.Now()); !ok || pick.Word != "there" {
+		if pick, ok := agentproxy.Claim(proxyDir, "s1", "a1", body, time.Now()); !ok || !pick.Strict || pick.Word != "there" {
 			t.Fatalf("claimed pick = %+v ok=%v, want profile there via stripped prompt", pick, ok)
 		}
 	})
@@ -857,7 +857,10 @@ func TestPreToolUseDomainAndTierHints(t *testing.T) {
 			t.Fatalf("reason %q must tell caller how to disambiguate", reason)
 		}
 
-		// Explicit profile=search pins profile search; explicit domain=search hints domain search.
+		// Make search routable so an ambiguous name is the only cause of denial.
+		if err := writeJSON(ConfigPath(), Config{Enabled: true, Domains: map[string][]string{"search": {"claude"}}}); err != nil {
+			t.Fatal(err)
+		}
 		out.Reset()
 		PreToolUse(strings.NewReader(`{"session_id":"s1","tool_name":"Agent","tool_use_id":"tu-prof","tool_input":{"prompt":"@ccmorph profile=search\nCheck docs"}}`), &out)
 		if hso := decodeHookOutput(t, out.String()); hso["permissionDecision"] == "deny" {

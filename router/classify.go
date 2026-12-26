@@ -18,6 +18,7 @@ import (
 )
 
 const (
+	labelTTL     = 7 * 24 * time.Hour
 	maxChars     = 7000
 	judgeTimeout = 3 * time.Second
 )
@@ -120,13 +121,13 @@ func classifyTask(prompt string, d *Decider, cls *ClassifierConfig, timeout time
 			}
 			return Task{Domain: domain, Tier: tier, Source: "decider"}, ""
 		}
-		return defaultTask, "decider unavailable; used default code/mid"
+		return Task{}, "decider unavailable; supply a domain and tier"
 	}
 	if cls.set() {
 		if t, err := classifyWithProfile(cls, prompt, timeout); err == nil {
 			return t, ""
 		}
-		return defaultTask, "classifier unavailable; used default code/mid"
+		return Task{}, "classifier unavailable; supply a domain and tier"
 	}
 	return defaultTask, ""
 }
@@ -154,6 +155,13 @@ func HeuristicLabel(model string) Label {
 		return Label{Family: tok}
 	}
 	return Label{Family: "unknown"}
+}
+
+func choiceBool(a answer) *bool {
+	if a.Choice != "yes" && a.Choice != "no" {
+		return nil
+	}
+	return new(a.Choice == "yes")
 }
 
 func labelCachePath(model string) string {
@@ -188,7 +196,11 @@ func labelModel(model string, d *Decider, cls *ClassifierConfig, timeout time.Du
 	var hit Label
 	hasHit := readJSON(path, &hit) && hit.Family != "" && hit.Source != "" && Efforts[hit.Tier] != ""
 	if hasHit && hit.Vision != nil {
-		return hit
+		// Refresh old judgments on the next live lookup. Offline reads and
+		// failed refreshes retain the last known capability restrictions.
+		if info, err := os.Stat(path); err == nil && time.Since(info.ModTime()) < labelTTL {
+			return hit
+		}
 	}
 	l := HeuristicLabel(model)
 	if hasHit {
@@ -205,17 +217,12 @@ func labelModel(model string, d *Decider, cls *ClassifierConfig, timeout time.Du
 			"image_gen": choice("Is this an image-generation model rather than a general text/chat model?", imageGenCriteria),
 		}, timeout)
 		if err == nil && Efforts[a["tier"].Choice] != "" {
-			var vis *bool
-			if vc := a["vision"].Choice; vc == "yes" || vc == "no" {
-				v := vc == "yes"
-				vis = &v
-			}
 			l = Label{
 				Family:   l.Family,
 				Tier:     a["tier"].Choice,
 				Source:   "decider",
-				Vision:   vis,
-				ImageGen: a["image_gen"].Choice == "yes",
+				Vision:   choiceBool(a["vision"]),
+				ImageGen: choiceBool(a["image_gen"]),
 			}
 			_ = writeJSON(path, l)
 		}

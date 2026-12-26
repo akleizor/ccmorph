@@ -123,14 +123,14 @@ func TestNoDeciderSkipsTheClassificationCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Decider = &Decider{URL: "http://127.0.0.1:1/decide"} // nothing answers there
-	d, err := Decide(c, Request{Prompt: "fix the bug in parse()"})
-	if err != nil || d.Pick == nil {
+	d, err := Resolve(c, Request{Prompt: "fix the bug in parse()"})
+	if err == nil || d.Pick != nil {
 		t.Fatalf("%v %+v", err, d)
 	}
 	if !strings.Contains(strings.Join(d.Notes, " "), "decider unavailable") {
 		t.Fatalf("an asked decider that cannot answer leaves its note: %+v", d.Notes)
 	}
-	d, err = Decide(c, Request{Prompt: "fix the bug in parse()", NoDecider: true})
+	d, err = Resolve(c, Request{Prompt: "fix the bug in parse()", NoDecider: true})
 	if err != nil || d.Pick == nil {
 		t.Fatalf("%v %+v", err, d)
 	}

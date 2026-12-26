@@ -226,19 +226,19 @@ func TestBenchmarkEligibilityAndMeasuredCost(t *testing.T) {
 	rows := banditRows(t, row, row, Row{"model": "model-1", "domain": "code", "tier": "top", "outcome": "completed", "in_tok": 10000},
 		Row{"model": "model-1", "domain": "code", "tier": "mid", "in_tok": 20000})
 	stats2 := loadBanditStats(rows)
-	pin.score(c, opts, task, stats2)
+	pin.score(c, opts, task, stats2, nil)
 	wantEst2 := 1.25 * stats2.expectedTokens(task.Domain, task.Tier) / 1e6
 	if pick := Choose(opts, nil)[0]; pick.Model != "model-2" || math.Abs(pick.orderCost-wantEst2) > 1e-10 {
 		t.Fatalf("two samples: %+v (want est %g)", pick, wantEst2)
 	}
 	// Three heavy runs on expensive model-1 must NOT beat cheap model-2 (same $/request unit).
 	heavy := Row{"model": "model-1", "domain": "code", "tier": "mid", "outcome": "completed", "in_tok": 40000, "out_tok": 10000}
-	pin.score(c, opts, task, loadBanditStats(banditRows(t, heavy, heavy, heavy)))
+	pin.score(c, opts, task, loadBanditStats(banditRows(t, heavy, heavy, heavy)), nil)
 	if pick := Choose(opts, nil)[0]; pick.Model != "model-2" {
 		t.Fatalf("heavy measured model-1 must lose to cheaper est model-2: %+v", pick)
 	}
 	// Three tiny runs on model-1 truly cost less per request than model-2's estimated $/request.
-	pin.score(c, opts, task, loadBanditStats(append(rows, rows[0])))
+	pin.score(c, opts, task, loadBanditStats(append(rows, rows[0])), nil)
 	pick := Choose(opts, nil)[0]
 	if pick.Model != "model-1" || math.Abs(pick.orderCost-.003) > 1e-10 || pick.Observations != 3 || pick.RulerFloor != 50 || pick.BenchmarkScore != 50 || !strings.Contains(pick.Reason, "measured") {
 		t.Fatalf("three samples: %+v", pick)
@@ -294,7 +294,7 @@ func TestBenchmarkEffortChangesEligibilityAndCost(t *testing.T) {
 		if err != nil || len(opts) != tc.count {
 			t.Fatalf("%s: %v %v", tc.effort, opts, err)
 		}
-		pin.score(c, opts, task, banditStats{})
+		pin.score(c, opts, task, banditStats{}, nil)
 		if pick := Choose(opts, nil)[0]; pick.Model != tc.model || pick.RulerFloor != tc.floor || pick.orderCost != tc.cost {
 			t.Fatalf("%s: %+v", tc.effort, pick)
 		}
@@ -378,7 +378,7 @@ func TestBenchmarkCLIAndFallback(t *testing.T) {
 	}
 	for _, path := range []string{"", filepath.Join(t.TempDir(), "missing"), ConfigPath()} {
 		cfg.BenchmarksFile = path
-		d, err := Decide(cfg, Request{NoDecider: true})
+		d, err := Resolve(cfg, Request{NoDecider: true})
 		if err != nil || d.Pick == nil || d.Pick.Model != "gpt-6-terra" || d.BenchmarksAt != "" || d.Pick.ExpectedCost == 0 {
 			t.Fatalf("fallback: %+v %v", d, err)
 		}

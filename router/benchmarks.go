@@ -340,12 +340,34 @@ func (b *benchmarkFloor) qualify(o *Option) string {
 	return ""
 }
 
-func (p Pin) score(c Config, opts []Option, t Task, s banditStats) {
+// rankCandidates snapshots disk prices before entering the pure decision core.
+func rankCandidates(t Task, opts []Option, c Config, pin Pin, stats banditStats) []Option {
+	state := State{Config: c, Pin: pin, stats: stats}
+	if pin.floor != nil {
+		book := shim.CachedOwnedPriceBook("")
+		state.prices = make(map[string][2]float64)
+		for _, o := range opts {
+			e := pin.floor.models[benchmarkID(o.Model)]
+			if e.PriceIn != nil && e.PriceOut != nil {
+				continue
+			}
+			in, out, ok := book.Lookup(o.Model)
+			if !ok {
+				in, out, ok = book.Lookup(e.ID)
+			}
+			if ok {
+				state.prices[o.Model] = [2]float64{in, out}
+			}
+		}
+	}
+	return Decide(t, opts, state)
+}
+
+func (p Pin) score(c Config, opts []Option, t Task, s banditStats, prices map[string][2]float64) {
 	if p.floor == nil {
 		scoreOptions(c, opts, t, s)
 		return
 	}
-	book := shim.CachedOwnedPriceBook("")
 	expTok := s.expectedTokens(t.Domain, t.Tier)
 	for i := range opts {
 		o := &opts[i]
@@ -354,15 +376,10 @@ func (p Pin) score(c Config, opts []Option, t Task, s banditStats) {
 		_, cost := e.lookup(o.BenchmarkMetric, o.Effort)
 		u := s.usage[usageKey{key, t.Domain, t.Tier}]
 		o.Observations = float64(u.count)
-		var in, out float64
-		priced := e.PriceIn != nil && e.PriceOut != nil
-		if priced {
-			in, out = *e.PriceIn, *e.PriceOut
-		} else {
-			in, out, priced = book.Lookup(o.Model)
-			if !priced {
-				in, out, priced = book.Lookup(e.ID)
-			}
+		price, priced := prices[o.Model]
+		in, out := price[0], price[1]
+		if e.PriceIn != nil && e.PriceOut != nil {
+			in, out, priced = *e.PriceIn, *e.PriceOut, true
 		}
 		var source string
 		switch {
@@ -429,10 +446,7 @@ func chooseBenchmark(opts []Option, pos func(string) int) {
 			return d, "higher score"
 		}
 		if a.Cold != b.Cold {
-			if a.Cold {
-				return 1, "warm cache"
-			}
-			return -1, "warm cache"
+			return boolDiff(a.Cold, b.Cold), "warm cache"
 		}
 		if d := ceilingFit(a) - ceilingFit(b); d != 0 {
 			return d, "ceiling fit"

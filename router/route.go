@@ -5,6 +5,7 @@
 package router
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"regexp"
@@ -113,11 +114,8 @@ type Label struct {
 	Tier     string  `json:"tier"`
 	Source   string  `json:"source,omitempty"`
 	Vision   *bool   `json:"vision,omitempty"`
-	ImageGen bool    `json:"image_gen,omitempty"`
+	ImageGen *bool   `json:"image_gen,omitempty"`
 	Price    float64 `json:"-"` // blended $ per 1M tokens; +Inf when unknown
-
-	// imageGenSet records that router.json explicitly set image_gen, so false overrides.
-	imageGenSet bool
 }
 
 type Option struct {
@@ -149,6 +147,7 @@ type Option struct {
 	RulerFloor      float64 `json:"ruler_floor,omitempty"`
 	Reason          string  `json:"reason,omitempty"`
 	orderCost       float64
+	exploration     float64
 	// Legacy scoring fields populated by scoreOptions before Choose.
 	CashCost     float64 `json:"cash_cost,omitempty"`
 	WaitMin      float64 `json:"wait_min,omitempty"`
@@ -194,8 +193,7 @@ func runwayOf(p Profile, now float64, model string) (runway, lambda float64, win
 		if !drawsOn(w, model) || w.Length <= 0 || w.ResetsAt <= now {
 			continue
 		}
-		elapsed := math.Max(0, math.Min(1, 1-(w.ResetsAt-now)/w.Length))
-		remTime := 1 - elapsed
+		remTime := min(1, (w.ResetsAt-now)/w.Length)
 		remQuota := math.Max(0, 1-w.Used)
 		var r float64
 		if remTime <= 1e-6 {
@@ -230,9 +228,7 @@ func quotaPrice(p Profile, now float64, model string) (runway, lambda float64, w
 	switch p.Class {
 	case "free":
 		return 0, 0, "", false
-	case "api":
-		return 0, 1, "", false
-	default:
+	case "subscription", "budget":
 		r, lam, name, known := runwayOf(p, now, model)
 		if !known {
 			if p.Class == "budget" {
@@ -241,8 +237,12 @@ func quotaPrice(p Profile, now float64, model string) (runway, lambda float64, w
 			return 0, 0, "", true
 		}
 		return r, lam, name, false
+	default:
+		return 0, 1, "", false
 	}
 }
+
+func (l Label) imageOnly() bool { return l.ImageGen != nil && *l.ImageGen }
 
 func visionCapable(l Label) bool {
 	return l.Vision == nil || *l.Vision
@@ -353,10 +353,7 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 		return nil, nil, fmt.Errorf("task needs a valid domain and tier")
 	}
 	order := domains[t.Domain]
-	wantEffort := defaultEffort(t)
-	if pin.Effort != "" {
-		wantEffort = pin.Effort
-	}
+	wantEffort := cmp.Or(pin.Effort, defaultEffort(t))
 	var out []Option
 	var dropped []string
 	for _, p := range profiles {
@@ -367,7 +364,10 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 		if pin.Profile != "" && p.Name != pin.Profile && p.ConfName() != pin.Profile {
 			continue
 		}
-		type pick struct{ model, family string }
+		type pick struct {
+			model string
+			label Label
+		}
 		newest := map[string]pick{}
 		var lines []string
 		for _, m := range p.Models {
@@ -385,9 +385,9 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 				reason = "no family label"
 			case t.Domain == "search" && !slices.Contains(order, l.Family):
 				reason = "no search capability in config"
-			case l.ImageGen:
+			case l.imageOnly():
 				reason = "image generation model only"
-			case t.Domain == "vision" && pin.floor == nil && !visionCapable(l):
+			case t.Domain == "vision" && !visionCapable(l):
 				reason = "cannot read images"
 			}
 			if reason != "" {
@@ -398,7 +398,7 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			// Under a floor every release competes on its own score and cost.
 			if pin.floor != nil {
 				lines = append(lines, m)
-				newest[m] = pick{m, l.Family}
+				newest[m] = pick{m, l}
 				continue
 			}
 			key := lineOf(m)
@@ -406,10 +406,8 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			// The user's order outranks a newer version of the same line:
 			// when both are ordered, the earlier entry wins; version/effort
 			// only decides between two the order says nothing about.
-			mPref, pPref := preferred(m, pin.Order), preferred(prev.model, pin.Order)
-			better := !seen || mPref && !pPref ||
-				mPref && pPref && slices.Index(pin.Order, m) < slices.Index(pin.Order, prev.model) ||
-				!mPref && !pPref && betterVariant(m, prev.model, wantEffort)
+			mp, pp := position(pin.Order, m), position(pin.Order, prev.model)
+			better := !seen || mp < pp || mp == pp && betterVariant(m, prev.model, wantEffort)
 			if !better {
 				dropped = append(dropped, p.Name+"/"+m+": older served model")
 				continue
@@ -419,17 +417,13 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			} else {
 				lines = append(lines, key)
 			}
-			newest[key] = pick{m, l.Family}
+			newest[key] = pick{m, l}
 		}
 		for _, k := range lines {
-			m, f := newest[k].model, newest[k].family
-			l, _ := labels(p.Name, m)
-			rank := slices.Index(order, f) + 1
-			if rank == 0 {
-				rank = len(order) + 1
-			}
+			m, l := newest[k].model, newest[k].label
+			rank := position(order, l.Family) + 1
 			price := l.Price
-			if price == 0 || math.IsNaN(price) {
+			if price <= 0 || math.IsNaN(price) {
 				price = math.Inf(1)
 			}
 			pool := ""
@@ -439,7 +433,7 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 			runway, lambda, winName, unknown := quotaPrice(p, now, m)
 			o := Option{
 				Profile: p.ConfName(), Pool: pool, Model: m, Effort: wantEffort, Class: p.Class,
-				Family: f, Tier: t.Tier, Ceiling: l.Tier, Runway: runway, RunwayWindow: winName,
+				Family: l.Family, Tier: t.Tier, Ceiling: l.Tier, Runway: runway, RunwayWindow: winName,
 				Lambda: lambda, Rank: rank, QuotaUnknown: unknown, Price: price,
 			}
 			if pin.floor != nil {
@@ -454,7 +448,12 @@ func Options(t Task, profiles []Profile, labels func(profile, model string) (Lab
 	return out, dropped, nil
 }
 
-func preferred(m string, order []string) bool { return slices.Contains(order, m) }
+func position(order []string, m string) int {
+	if i := slices.Index(order, m); i >= 0 {
+		return i
+	}
+	return len(order)
+}
 
 // budgetSpent reports whether a profile's local monthly budget cap is reached.
 func budgetSpent(p Profile, now float64) bool {
@@ -469,12 +468,8 @@ func budgetSpent(p Profile, now float64) bool {
 // poolSpent reports whether any active quota window that model m draws on
 // (either profile-wide with empty Models, or a model-specific pool) is spent.
 func poolSpent(p Profile, m string, now float64) bool {
-	for _, w := range p.Windows {
-		if drawsOn(w, m) && w.Used >= 1 && w.ResetsAt > now {
-			return true
-		}
-	}
-	return false
+	_, spent := spentQuotaReset(p, m, now)
+	return spent
 }
 
 // spentQuotaReset returns the latest reset among active windows m draws on
@@ -505,6 +500,65 @@ func ceilingFit(o Option) int {
 	return len(Tiers) + (ti - ci)
 }
 
+func boolDiff(a, b bool) int {
+	if a == b {
+		return 0
+	}
+	if a {
+		return 1
+	}
+	return -1
+}
+
+// State is the read-only snapshot for one decision. The caller resolves
+// profile aliases, health, quota, cache warmth and prices before ranking.
+type State struct {
+	Config Config
+	Pin    Pin
+	stats  banditStats
+	prices map[string][2]float64
+}
+
+// Decide ranks eligible candidates without mutating the snapshot or reading
+// the clock, filesystem or network. Option is also the CLI's ranked row.
+func Decide(task Task, candidates []Option, state State) []Option {
+	if !slices.Contains(Domains, task.Domain) || IsTiered(task.Domain) && Efforts[task.Tier] == "" || !IsTiered(task.Domain) && task.Tier != "" {
+		return nil
+	}
+	opts := slices.Clone(candidates)
+	opts = slices.DeleteFunc(opts, func(o Option) bool {
+		base, pool := state.Config.Profiles[o.Profile], state.Config.Profiles[o.RouterProfile()]
+		return o.Profile == "" || o.Model == "" || base.Disabled || base.Reserved || pool.Disabled || pool.Reserved ||
+			!modelRoutable(state.Config, base, pool, o.Model) || aboveTier(task, o.Model, o.Ceiling)
+	})
+	for i := range opts {
+		o := &opts[i]
+		if o.Class == "api" || !slices.Contains(ValidClasses, o.Class) {
+			o.Class, o.Lambda = "api", 1
+		}
+	}
+	state.Pin.score(state.Config, opts, task, state.stats, state.prices)
+	return choose(opts, state.Config.Order)
+}
+
+// The quality prior can discount an underpowered candidate; it must not
+// authorize a higher spend tier. Include native aliases and their full IDs.
+func aboveTier(task Task, model, ceiling string) bool {
+	if !IsTiered(task.Domain) || task.Tier == "top" {
+		return false
+	}
+	if ceiling == "" {
+		base := benchmarkBase(normModelKey(model))
+		for _, word := range modelid.TierWords {
+			if base == word || strings.HasPrefix(base, "claude-"+word+"-") {
+				ceiling = bareTierWordCeiling(word)
+				break
+			}
+		}
+	}
+	return slices.Index(Tiers, ceiling) > slices.Index(Tiers, task.Tier)
+}
+
 // Choose applies benchmark economics when a ruler is active. Otherwise:
 //  1. Explicit user model order (router.json "order").
 //  2. Expected cost per passed task, with options within tieBand(minCost)
@@ -515,27 +569,19 @@ func ceilingFit(o Option) int {
 //     letting overburned plans outrank free), best family rank, warm cache
 //     before cold, lower exact cost, then name.
 func Choose(opts []Option, order []string) []Option {
-	out := slices.Clone(opts)
+	return choose(slices.Clone(opts), order)
+}
+
+func choose(out []Option, order []string) []Option {
 	if len(out) == 0 {
 		return out
 	}
-	pos := func(m string) int {
-		if i := slices.Index(order, m); i >= 0 {
-			return i
-		}
-		return len(order)
-	}
+	pos := func(m string) int { return position(order, m) }
 	if out[0].BenchmarkMetric != "" {
 		chooseBenchmark(out, pos)
 		return out
 	}
-	anyScored := false
-	for _, o := range out {
-		if o.ExpectedCost > 0 {
-			anyScored = true
-			break
-		}
-	}
+	anyScored := slices.ContainsFunc(out, func(o Option) bool { return o.ExpectedCost > 0 })
 	effCost := func(o Option) float64 {
 		if anyScored && o.ExpectedCost <= 0 {
 			return math.Inf(1)
@@ -557,15 +603,6 @@ func Choose(opts []Option, order []string) []Option {
 		minCost := minCostByPos[pos(o.Model)]
 		return c <= minCost+tieBand(minCost)+1e-9
 	}
-	boolDiff := func(a, b bool) int {
-		if a == b {
-			return 0
-		}
-		if a {
-			return 1
-		}
-		return -1
-	}
 	burnRunway := func(o Option) float64 {
 		if o.Runway >= 1 {
 			return o.Runway
@@ -580,45 +617,41 @@ func Choose(opts []Option, order []string) []Option {
 			return d, "tie → known quota"
 		}
 		if d := burnRunway(b) - burnRunway(a); math.Abs(d) > 1e-9 {
-			return sign(d), "tie → runway"
+			return cmp.Compare(d, 0), "tie → runway"
 		}
 		if d := a.Rank - b.Rank; d != 0 {
-			return sign(float64(d)), "tie → rank"
+			return d, "tie → rank"
 		}
 		if d := boolDiff(a.Cold, b.Cold); d != 0 {
 			return d, "tie → warm"
 		}
 		if d := effCost(a) - effCost(b); math.Abs(d) > 1e-9 {
-			return sign(d), "tie → cost"
+			return cmp.Compare(d, 0), "tie → cost"
 		}
-		if d := cmpInf(a.Price, b.Price); math.Abs(d) > 1e-9 {
-			return sign(d), "tie → price"
+		if d := cmp.Compare(a.Price, b.Price); d != 0 {
+			return d, "tie → price"
 		}
 		if d := ceilingFit(a) - ceilingFit(b); d != 0 {
-			return sign(float64(d)), "tie → ceiling"
+			return d, "tie → ceiling"
 		}
 		if d := effortRank(a.Model, a.Effort) - effortRank(b.Model, b.Effort); d != 0 {
-			return sign(float64(d)), "tie → effort"
+			return d, "tie → effort"
+		}
+		if d := cmp.Compare(b.exploration, a.exploration); d != 0 {
+			return d, "tie → exploration"
 		}
 		return strings.Compare(a.RouterProfile()+"\x00"+a.Model, b.RouterProfile()+"\x00"+b.Model), "tie → name"
 	}
 	slices.SortStableFunc(out, func(a, b Option) int {
 		if d := pos(a.Model) - pos(b.Model); d != 0 {
-			return sign(float64(d))
+			return d
 		}
 		aBand, bBand := inBand(a), inBand(b)
 		if aBand != bBand {
-			if aBand {
-				return -1
-			}
-			return 1
+			return boolDiff(bBand, aBand)
 		}
-		if aBand {
-			d, _ := tieCompare(a, b)
-			return d
-		}
-		if d := effCost(a) - effCost(b); math.Abs(d) > 1e-9 {
-			return sign(d)
+		if d := effCost(a) - effCost(b); !aBand && math.Abs(d) > 1e-9 {
+			return cmp.Compare(d, 0)
 		}
 		d, _ := tieCompare(a, b)
 		return d
@@ -652,21 +685,4 @@ func warmOn(home, homeModel string, o Option) bool {
 		return modelid.TrimWindowMarker(o.Model) == modelid.TrimWindowMarker(homeModel)
 	}
 	return aliasFor(home, modelid.TrimWindowMarker(o.Model)) != ""
-}
-
-func cmpInf(a, b float64) float64 {
-	if a == b {
-		return 0
-	}
-	if a < b {
-		return -1
-	}
-	return 1
-}
-
-func sign(d float64) int {
-	if d < 0 {
-		return -1
-	}
-	return 1
 }

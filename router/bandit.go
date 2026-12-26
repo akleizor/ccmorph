@@ -331,6 +331,12 @@ func scoreOptions(c Config, opts []Option, t Task, s banditStats) {
 	expTok := s.expectedTokens(t.Domain, t.Tier)
 	expCW := s.expectedCacheWrite(t.Domain, t.Tier)
 	taskMin := s.taskMinutes(t.Domain, t.Tier)
+	// UCB exploration is the final tie-break only. Never buy evidence by
+	// crossing a price, quality, cache, effort or quota boundary.
+	var total int
+	for _, o := range opts {
+		total += s.usage[usageKey{benchmarkID(o.Model), t.Domain, t.Tier}].count
+	}
 	for i := range opts {
 		o := opts[i]
 		price := o.Price
@@ -350,6 +356,9 @@ func scoreOptions(c Config, opts []Option, t Task, s banditStats) {
 		if math.IsInf(expected, 0) || math.IsNaN(expected) {
 			continue
 		}
+		n := s.usage[usageKey{benchmarkID(o.Model), t.Domain, t.Tier}].count
+		opts[i].Observations = float64(n)
+		opts[i].exploration = math.Sqrt(2 * math.Log1p(float64(total)) / float64(n+1))
 		opts[i].CashCost = math.Round(cash*1e6) / 1e6
 		opts[i].WaitMin = math.Round(waitMin*100) / 100
 		opts[i].Reliability = 1

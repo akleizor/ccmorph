@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,6 +24,7 @@ import (
 
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -81,8 +81,8 @@ type Decision struct {
 	ranked       []Option
 }
 
-// Decide picks where one task runs.
-func Decide(c Config, r Request) (Decision, error) {
+// Resolve picks where one task runs.
+func Resolve(c Config, r Request) (Decision, error) {
 	// The ledger writes that follow share the route's budget: a hook's own
 	// deadline, else the bounded default.
 	armLock(r.Deadline)
@@ -92,7 +92,7 @@ func Decide(c Config, r Request) (Decision, error) {
 	}
 	decider := c.Decider
 	classifier := c.Classifier
-	if r.NoDecider {
+	if r.NoDecider || r.Profile != "" && r.Model != "" {
 		decider = nil
 		classifier = nil
 	}
@@ -107,6 +107,7 @@ func Decide(c Config, r Request) (Decision, error) {
 		d.Task, note = classifyTask(r.Prompt, decider, classifier, timeout)
 		if note != "" {
 			d.Notes = append(d.Notes, note)
+			return d, errors.New(note)
 		}
 		if r.Domain != "" {
 			d.Task.Domain = r.Domain
@@ -164,9 +165,8 @@ func Decide(c Config, r Request) (Decision, error) {
 	}
 	opts = slices.DeleteFunc(opts, r.drops)
 	markCold(r.Home, r.HomeModel, opts)
-	pin.score(c, opts, d.Task, stats)
 	d.Dropped = dropped
-	d.ranked = Choose(opts, c.Order)
+	d.ranked = rankCandidates(d.Task, opts, c, pin, stats)
 	if len(d.ranked) == 0 {
 		return d, nil
 	}
@@ -244,9 +244,7 @@ func reserve(id string, d Decision, brief string, extra Row) {
 	if d.Pick.Pool != "" {
 		row["pool"] = d.Pick.Pool
 	}
-	for k, v := range extra {
-		row[k] = v
-	}
+	maps.Copy(row, extra)
 	if err := ledgerAppend(row); err != nil {
 		reportLedgerError(id, err)
 	}
@@ -268,7 +266,7 @@ type Outcome struct {
 // and every one of them routes this dispatch as surely as it routes
 // `dispatch --dry-run`. One deadline bounds routing and every attempt. An
 // account refusal (quota, auth) is retried once: first at the same tier on an
-// eligible profile, and when that tier has none, at another tier for the same
+// eligible profile, and when that tier has none, at a lower tier for the same
 // domain; only when the worker ran no tool, so a retry never repeats a side
 // effect. A pinned profile or model is retried as named, never swapped. Opt-in
 // transient retries stay on the selected route. Cancelling ctx kills the worker.
@@ -314,19 +312,23 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 	if !paths.IsDir(cwd) {
 		return fail("cwd is not a directory: " + cwd)
 	}
+	policy.args, err = workerSettings(policy.args, cwd)
+	if err != nil {
+		return Outcome{Status: 2, Err: err.Error()}
+	}
 	var o Outcome
 	var attempts []string
 	source := ""
-	explicitTier := r.Tier != ""
+
 	pinnedPair := r.Profile != "" && r.Model != ""
 	dispatchID := newID("dispatch")
 	maxAttempts := 3
 	if pinnedPair {
-		// Decide always returns the exact pinned (profile, model), so retrying
+		// Resolve always returns the exact pinned (profile, model), so retrying
 		// after an auth/quota refusal can only relaunch the same failing pair.
 		maxAttempts = 1
 	}
-	var firstTask Task
+
 	for attempt := range maxAttempts {
 		if ctx.Err() == context.DeadlineExceeded { // checked again before a retry's worker starts
 			o.Status = 124
@@ -341,62 +343,44 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		if attempt == 0 {
 			d, err = decideBy(deadline, c, r)
 		} else {
-			d, err = decideRetry(deadline, c, r, firstTask, explicitTier)
+			d, err = decideRetry(deadline, c, r)
 		}
 		if err == errStopped {
 			o.Status = 124
 			attempts = append(attempts, "routing ran past the deadline")
 			break
 		}
+		if err == nil && d.Pick != nil && !pinnedPair && !permittedTarget(c, d.Pick.Profile, d.Pick.Model, false, d.Task) {
+			err = errors.New("selected model is disabled, advisor-only or unresolved")
+		}
+		if err == nil && d.Pick == nil {
+			msg := "no next available profile"
+			if r.Family != "" {
+				msg += " serves family " + r.Family
+			}
+			err = errors.New(msg + " at the same or a lower tier")
+		}
 		if err != nil {
 			if attempt == 0 {
-				if err := outcomeAppend(Row{
-					"ts":          nowSec(),
-					"event":       "preflight_rejected",
-					"dispatch_id": dispatchID,
-					"profile":     r.Profile,
-					"model":       r.Model,
-					"reason":      err.Error(),
-				}); err != nil {
-					reportLedgerError("outcome for "+dispatchID, err)
+				row := Row{"ts": nowSec(), "event": "preflight_rejected", "dispatch_id": dispatchID, "profile": r.Profile, "model": r.Model, "reason": err.Error()}
+				if e := outcomeAppend(row); e != nil {
+					reportLedgerError("outcome for "+dispatchID, e)
 				}
 			}
 			attempts = append(attempts, err.Error())
-			o.Status = 1
-			break
-		}
-		r.Domain, r.Tier = d.Task.Domain, d.Task.Tier
-		if source == "" {
-			source = d.Task.Source
-			firstTask = d.Task
-		}
-		d.Task.Source = source // a retry keeps who chose the tier
-		if d.Pick == nil {
-			miss := "no next available profile at the same or another tier"
-			if r.Family != "" {
-				miss = "no next available profile serves family " + r.Family + " at the same or another tier"
-			}
-			if attempt == 0 {
-				if err := outcomeAppend(Row{
-					"ts":          nowSec(),
-					"event":       "preflight_rejected",
-					"dispatch_id": dispatchID,
-					"profile":     r.Profile,
-					"model":       r.Model,
-					"reason":      miss,
-				}); err != nil {
-					reportLedgerError("outcome for "+dispatchID, err)
-				}
-			}
-			attempts = append(attempts, miss)
 			if o.Status == 0 {
 				o.Status = 1
 			}
 			break
 		}
+		r.Domain, r.Tier = d.Task.Domain, d.Task.Tier
+		if source == "" {
+			source = d.Task.Source
+		}
+		d.Task.Source = source
 		job := newID("delegate")
 		startedAt := nowSec()
-		if !claimProbeLeases(d.Pick.Profile, d.Pick.RouterProfile(), d.Pick.Model, startedAt) && !pinnedPair {
+		if !pinnedPair && !claimProbeLeases(d.Pick.Profile, d.Pick.RouterProfile(), d.Pick.Model, startedAt) {
 			if attempt+1 < maxAttempts {
 				continue
 			}
@@ -425,7 +409,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 		}
 		o.Out, o.Status = w.out, w.status
 		if cf.Cause != CauseNone {
-			failText := w.answer + "\n" + w.errText + "\n" + w.apiError
+
 			upd := Row{"outcome": "error", "failure": cf.LegacyKind, "failure_cause": string(cf.Cause), "exit_code": w.status}
 			if cf.Scope != ScopeNone {
 				upd["failure_scope"] = string(cf.Scope)
@@ -433,7 +417,7 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			if cf.Phase != "" {
 				upd["exec_phase"] = string(cf.Phase)
 			}
-			if hint := completeClassifiedWith(c, job, failText, cf, turnUsage{}, startedAt, upd); hint != "" {
+			if hint := completeClassified(c, job, cf, w.usage, startedAt, upd); hint != "" {
 				o.Hints = append(o.Hints, hint)
 			}
 			attempts = append(attempts, fmt.Sprintf("%s/%s: %s (exit %d)", d.Pick.Profile, d.Pick.Model, cf.LegacyKind, w.status))
@@ -449,77 +433,24 @@ func Dispatch(ctx context.Context, r Request, cwd string) Outcome {
 			}
 			continue
 		}
-		completeClassifiedWith(c, job, w.answer, ClassifiedFailure{}, w.usage, startedAt, Row{"exit_code": w.status})
+		completeClassified(c, job, ClassifiedFailure{}, w.usage, startedAt, Row{"exit_code": w.status})
 		return o
 	}
-	if !o.Aborted {
-		o.Err = strings.Join(attempts, "; ")
-	}
+	o.Err = strings.Join(attempts, "; ")
 	return o
 }
 
-// decideRetry routes an account-refusal retry. It first keeps the failed
-// task's tier and filters, so a sibling profile can take the brief; only when
-// that tier has no eligible pick does it try the other tiers for the same
-// domain. Every candidate still goes through Decide, so a caller's profile,
-// model, family or only filters are never bypassed.
-func decideRetry(deadline time.Time, c Config, r Request, task Task, explicitTier bool) (Decision, error) {
-	d, err := decideBy(deadline, c, r)
-	if err != nil || d.Pick != nil {
-		return d, err
-	}
-	var altErr error
-	for _, tier := range retryTiers(task, explicitTier, c.TierCap) {
-		alt := r
-		alt.Tier = tier
-		ad, aerr := decideBy(deadline, c, alt)
-		if aerr == errStopped {
-			return Decision{}, aerr
+// Re-resolve current health before each attempt. Once a retry downgrades,
+// that tier is the new upper bound, even if a higher tier recovers.
+func decideRetry(deadline time.Time, c Config, r Request) (Decision, error) {
+	for {
+		d, err := decideBy(deadline, c, r)
+		i := slices.Index(Tiers, r.Tier)
+		if err != nil || d.Pick != nil || i <= 0 || !IsTiered(r.Domain) {
+			return d, err
 		}
-		if aerr != nil {
-			if altErr == nil {
-				altErr = aerr
-			}
-			continue
-		}
-		if ad.Pick != nil {
-			return ad, nil
-		}
+		r.Tier = Tiers[i-1]
 	}
-	if altErr != nil {
-		return Decision{}, altErr
-	}
-	return d, nil
-}
-
-// retryTiers returns the other tiers a failover retry may try after task.Tier
-// has no eligible pick, nearest capability first and the lower tier on a tie.
-// A configured tier cap still applies unless the caller named the tier; a
-// candidate that caps back to a tier already tried is dropped.
-func retryTiers(task Task, explicitTier bool, caps map[string]string) []string {
-	start := slices.Index(Tiers, task.Tier)
-	if !IsTiered(task.Domain) || start < 0 {
-		return nil
-	}
-	seen := map[string]bool{task.Tier: true}
-	var out []string
-	for dist := 1; len(out) < len(Tiers)-1 && dist < len(Tiers); dist++ {
-		for _, i := range []int{start - dist, start + dist} {
-			if i < 0 || i >= len(Tiers) {
-				continue
-			}
-			tier := Tiers[i]
-			if !explicitTier {
-				tier = Capped(Task{Domain: task.Domain, Tier: tier}, caps).Tier
-			}
-			if seen[tier] {
-				continue
-			}
-			seen[tier] = true
-			out = append(out, tier)
-		}
-	}
-	return out
 }
 
 var errStopped = errors.New("stopped")
@@ -527,10 +458,10 @@ var errStopped = errors.New("stopped")
 // decideBy is Decide bounded by the dispatch deadline: a slow quota refresh or
 // decider call never holds a dispatch past it. A caller's cancel lets routing
 // finish, so the ledger records the pick the aborted worker would have run.
-// Decide itself runs on past the deadline; its result is dropped.
+// Resolve itself runs on past the deadline; its result is dropped.
 func decideBy(deadline time.Time, c Config, r Request) (Decision, error) {
 	if deadline.IsZero() {
-		return Decide(c, r)
+		return Resolve(c, r)
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
@@ -539,7 +470,7 @@ func decideBy(deadline time.Time, c Config, r Request) (Decision, error) {
 		err error
 	}
 	ch := make(chan result, 1)
-	go func() { d, err := Decide(c, r); ch <- result{d, err} }()
+	go func() { d, err := Resolve(c, r); ch <- result{d, err} }()
 	select {
 	case x := <-ch:
 		return x.d, x.err
@@ -548,71 +479,76 @@ func decideBy(deadline time.Time, c Config, r Request) (Decision, error) {
 	}
 }
 
-// withDefaultCacheTTL ensures a headless dispatch worker defaults both prompt
-// cache TTLs to 5m via --settings (which wins over ~/.claude/settings.json's
-// env block, where interactive sessions may keep 1h). A caller-supplied
-// --settings (last flag wins, matching Claude CLI) is merged in place without
-// overwriting explicit TTL keys, resolving relative file paths against cwd.
-func withDefaultCacheTTL(claudeArgs []string, cwd string) []string {
-	idx, val, eq := -1, "", false
-	for i := 0; i < len(claudeArgs); i++ {
-		a := claudeArgs[i]
-		if a == "--settings" && i+1 < len(claudeArgs) {
-			idx, val, eq = i+1, claudeArgs[i+1], false
+// Merge the worker cache defaults once, before routing. Settings may opt out
+// of hooks, but must not replace the selected model or a tier binding.
+func workerSettings(args []string, cwd string) ([]string, error) {
+	out := slices.Clone(args)
+	found := false
+	for i := 0; i < len(out); i++ {
+		k, v, inline := strings.Cut(out[i], "=")
+		if k != "--settings" {
+			continue
+		}
+		if !inline {
 			i++
-		} else if after, ok := strings.CutPrefix(a, "--settings="); ok {
-			idx, val, eq = i, after, true
+			if i == len(out) {
+				return nil, errors.New("--settings needs a value")
+			}
+			v = out[i]
 		}
-	}
-	if idx < 0 {
-		out := make([]string, 0, len(claudeArgs)+2)
-		return append(append(out, "--settings", defaultDispatchSettings), claudeArgs...)
-	}
-	raw := []byte(strings.TrimSpace(val))
-	if len(raw) == 0 || raw[0] != '{' {
-		path := val
-		if !filepath.IsAbs(path) && cwd != "" {
-			path = filepath.Join(cwd, path)
+		found = true
+		raw := []byte(strings.TrimSpace(v))
+		if len(raw) == 0 || raw[0] != '{' {
+			if !filepath.IsAbs(v) {
+				v = filepath.Join(cwd, v)
+			}
+			data, err := os.ReadFile(v)
+			if err != nil {
+				return nil, err
+			}
+			raw = data
 		}
-		b, err := os.ReadFile(path)
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) != nil || obj == nil {
+			return nil, errors.New("invalid worker --settings")
+		}
+		env, ok := obj["env"].(map[string]any)
+		if !ok && obj["env"] != nil {
+			return nil, errors.New("invalid worker --settings env")
+		}
+		if obj["model"] != nil || obj["fallbackModel"] != nil || env["ANTHROPIC_MODEL"] != nil || env["CLAUDE_CODE_SUBAGENT_MODEL"] != nil {
+			return nil, errors.New("worker --settings cannot override the routed model")
+		}
+		for _, alias := range modelid.TierWords {
+			if env[modelid.TierEnvKey(alias)] != nil {
+				return nil, errors.New("worker --settings cannot override a routed alias")
+			}
+		}
+		if env == nil {
+			env = map[string]any{}
+		}
+		if env[promptCacheTTLEnv] != nil && env[subagentPromptCacheTTLEnv] != nil {
+			continue
+		}
+		for _, key := range []string{promptCacheTTLEnv, subagentPromptCacheTTLEnv} {
+			if _, set := env[key]; !set {
+				env[key] = dispatchCacheTTL
+			}
+		}
+		obj["env"] = env
+		merged, err := json.Marshal(obj)
 		if err != nil {
-			return claudeArgs
+			return nil, err
 		}
-		raw = b
-	}
-	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-		return claudeArgs
-	}
-	env, ok := obj["env"].(map[string]any)
-	if !ok {
-		if obj["env"] != nil {
-			return claudeArgs
-		}
-		env = map[string]any{}
-	}
-	changed := false
-	for _, k := range []string{promptCacheTTLEnv, subagentPromptCacheTTLEnv} {
-		if _, set := env[k]; !set {
-			env[k] = dispatchCacheTTL
-			changed = true
+		out[i] = string(merged)
+		if inline {
+			out[i] = "--settings=" + out[i]
 		}
 	}
-	if !changed {
-		return claudeArgs
+	if !found {
+		return append([]string{"--settings", defaultDispatchSettings}, out...), nil
 	}
-	obj["env"] = env
-	merged, err := json.Marshal(obj)
-	if err != nil {
-		return claudeArgs
-	}
-	out := slices.Clone(claudeArgs)
-	if eq {
-		out[idx] = "--settings=" + string(merged)
-	} else {
-		out[idx] = string(merged)
-	}
-	return out
+	return out, nil
 }
 
 // workerRun is one attempt: its stdout as the caller asked for it, the final
@@ -638,7 +574,7 @@ func (p *launchPolicy) runWorker(ctx context.Context, pick *Option, prompt, cwd,
 	if !slices.Contains(claudeArgs, "--strict-mcp-config") {
 		argv = append(argv, "--strict-mcp-config")
 	}
-	workerArgs := withDefaultCacheTTL(claudeArgs, cwd)
+	workerArgs := claudeArgs
 	stream := !slices.ContainsFunc(workerArgs, func(a string) bool { return a == "--output-format" || strings.HasPrefix(a, "--output-format=") })
 	if stream {
 		argv = append(argv, "--output-format", "stream-json", "--verbose")
@@ -881,49 +817,6 @@ func (sr *streamReader) feed(line string, progress io.Writer, start time.Time) {
 	}
 }
 
-var (
-	protocolFailures = []struct {
-		kind string
-		re   *regexp.Regexp
-	}{
-		{"quota", regexp.MustCompile(`(?i)\b429\b|monthly budget cap`)},
-		{"auth", regexp.MustCompile(`\b(?:401|403)\b`)},
-		{"timeout", regexp.MustCompile(`(?i)\b(?:timed?\s*out|timeout|deadline exceeded)\b`)},
-	}
-	cliErrorPrefix = regexp.MustCompile(`(?i)^\s*(?:(?:api )?(?:error|failed)\s*:|monthly budget cap\b)`)
-)
-
-// hardFailure detects structured protocol/transport failures (HTTP 429/401/403,
-// ccmorph's own monthly budget cap notice, Go transport timeouts, empty output)
-// without English keyword heuristics.
-func hardFailure(text string, isError bool, status string) string {
-	isError = isError || cliErrorPrefix.MatchString(text)
-	for _, p := range protocolFailures {
-		if p.re.MatchString(status) || isError && p.re.MatchString(text) {
-			return p.kind
-		}
-	}
-	if strings.TrimSpace(text) == "" {
-		return "empty"
-	}
-	return ""
-}
-
-// classifyFailure identifies a failed run using protocol codes first, then
-// model judgment via the configured decider/classifier for unstructured errors.
-func classifyFailure(c Config, text string, isError bool, status string) string {
-	if kind := hardFailure(text, isError, status); kind != "" {
-		return kind
-	}
-	if !isError {
-		return ""
-	}
-	if kind := judgeFailure(c.Decider, c.Classifier, text, judgeTimeout); kind != "" {
-		return kind
-	}
-	return "error"
-}
-
 // turnUsage holds summed token counts captured from a completed subagent run.
 type turnUsage struct {
 	In         int64 `json:"input_tokens"`
@@ -957,179 +850,4 @@ func (u turnUsage) fields(model string) Row {
 		}
 	}
 	return r
-}
-
-// complete settles a route's outcome and returns a hint for the caller, if any.
-func complete(c Config, id, text, hard string) string {
-	return completeWithUsage(c, id, text, hard, turnUsage{})
-}
-
-func completeWithUsage(c Config, id, text, hard string, usage turnUsage) string {
-	return completeClassified(c, id, text, classifyOutcome(text, hard, PhaseUnknown), usage, 0)
-}
-
-func completeClassified(c Config, id, text string, cf ClassifiedFailure, usage turnUsage, startedAt float64) string {
-	return completeClassifiedWith(c, id, text, cf, usage, startedAt, nil)
-}
-
-func completeClassifiedWith(c Config, id, text string, cf ClassifiedFailure, usage turnUsage, startedAt float64, extra Row) string {
-	row := findLedgerRow(id)
-	if row == nil {
-		return ""
-	}
-	profile, model := fmt.Sprint(row["profile"]), fmt.Sprint(row["model"])
-	effort, _ := row["effort"].(string)
-	if startedAt == 0 {
-		startedAt, _ = row["ts"].(float64)
-	}
-	if row["outcome"] != nil {
-		// Sync calls settle in PostToolUse before SubagentStop reports the
-		// subagent's transcript: still attach measured token usage once.
-		if row["in_tok"] == nil {
-			if uf := usage.fields(model); len(uf) > 0 {
-				if _, err := ledgerUpdate(id, uf); err != nil {
-					reportLedgerError(id, err)
-				}
-			}
-		}
-		return ""
-	}
-	pool := rowPoolFrom(loadPoolRegistry(), row)
-	routerProf := profile
-	if pool != "" {
-		routerProf = pool
-	}
-	settleWith := func(dst Row, rearmNow float64) {
-		// Always settle any leftover single-probe lease in one lock: branches that
-		// already wrote a new backoff or cleared the file are fast no-ops, non-
-		// availability outcomes release without stranding the route for 120s, and
-		// availability failures re-arm expired parent half-open leases.
-		settleProbeLeases(profile, routerProf, model, startedAt, rearmNow)
-		for k, v := range usage.fields(model) {
-			dst[k] = v
-		}
-		maps.Copy(dst, extra)
-		if _, err := ledgerUpdate(id, dst); err != nil {
-			reportLedgerError(id, err)
-		}
-	}
-	settle := func(dst Row) { settleWith(dst, 0) }
-	now := nowSec()
-	hard := cf.LegacyKind
-	if cf.Cause == CauseNone || hard == "" {
-		for _, p := range []string{profile, pool} {
-			if p == "" {
-				continue
-			}
-			clearUnavailableAfter(p, startedAt)
-			clearUnavailableAfter(p+"/"+model, startedAt)
-			clearCapabilityAfter(p, model, effort, startedAt)
-		}
-		settle(Row{"outcome": "completed", "quality": nil, "finished": now})
-		return ""
-	}
-	switch hard {
-	case "error", "empty", "timeout", "quota", "auth":
-		// Handled below by typed Cause and Scope.
-	default:
-		settle(Row{"outcome": hard, "finished": now})
-		return ""
-	}
-	// Caller/request-level 400s (e.g. context length exceeded) are not a fault
-	// of the selected model: settle without poisoning capability or availability.
-	if cf.Cause == CauseRequestInvalid {
-		settle(Row{"outcome": hard, "finished": now})
-		return fmt.Sprintf("router: %s/%s rejected the request (not a model outage).", routerProf, model)
-	}
-	// Effort incompatibility is stored in the capability store scoped strictly
-	// to (profile, model, effort), leaving other efforts on the same model usable.
-	if cf.Cause == CauseEffortUnsupported {
-		markCapabilityUnsupported(routerProf, model, effort, "effort "+effort+" unsupported", now)
-		settle(Row{"outcome": hard, "finished": now})
-		return fmt.Sprintf("router: %s/%s does not support effort %s; trying another route.", routerProf, model, effort)
-	}
-	// Unserved / missing-provider model mismatch is stored in the capability
-	// store scoped to (profile, model) until config changes or retention expires.
-	if cf.Cause == CauseModelUnsupported {
-		markCapabilityUnsupported(routerProf, model, "", "model unsupported", now)
-		settle(Row{"outcome": hard, "finished": now})
-		return fmt.Sprintf("router: %s/%s is not served by upstream; trying another route.", routerProf, model)
-	}
-
-	var matched *Profile
-	if accountRefusal(hard) {
-		ps, _ := Profiles(c, false, true, []string{profile})
-		for i := range ps {
-			if pool != "" && ps[i].Name == pool {
-				matched = &ps[i]
-				break
-			}
-			if pool == "" && len(ps) > 1 && slices.Contains(ps[i].Models, model) {
-				matched = &ps[i]
-				break
-			}
-		}
-		// Never fall back to pausing the base conf when split pools exist and
-		// this model did not match any known pool.
-		if matched == nil && len(ps) == 1 && (ps[0].Conf == "" || ps[0].Conf == ps[0].Name) {
-			matched = &ps[0]
-		}
-	}
-	// A row sent through the edge or the agent proxy records the pick before anything
-	// served it: a quota or auth refusal may be the session's own account's, so no
-	// pause lands on the picked profile. A timeout or empty answer is still the
-	// picked model's and backs it off below.
-	if accountRefusal(hard) && (row["edge"] != nil || row["proxy"] != nil) {
-		settle(Row{"outcome": hard, "finished": now})
-		return fmt.Sprintf("router: %s/%s failed after %s; retry the same brief at the same tier, or another tier if none can serve it.", profile, model, hard)
-	}
-	settleFailure := func(dst Row) { settleWith(dst, now) }
-	if matched == nil || matched.Class != "subscription" {
-		if cf.Cause == CauseBalance {
-			// Balance is account-wide (shared across any split pools on profile)
-			// and intentionally not a quota-lockout reason: gateway balance
-			// headroom is never proven by a subscription quota sweep.
-			markBackoffWithMin(profile, now, balanceBackoffReason, cf.RetryAfter)
-			settleFailure(Row{"outcome": hard, "finished": now})
-			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", profile, hard)
-		}
-		if (cf.Cause == CauseAuth || cf.Cause == CauseError || cf.Cause == CauseTimeout) && cf.Scope == ScopeProvider {
-			// Provider-wide auth or pre-launch outages belong to the base account
-			// conf so sibling split pools on the same account are paused together.
-			markBackoffWithMin(profile, now, hard, cf.RetryAfter)
-			settleFailure(Row{"outcome": hard, "finished": now})
-			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", profile, hard)
-		}
-		if cf.Cause == CauseQuota && hasActiveSiblingQuotaBackoff(routerProf, model, now) {
-			markBackoffWithMin(profile, now, balanceBackoffReason, cf.RetryAfter)
-			settleFailure(Row{"outcome": hard, "finished": now})
-			return fmt.Sprintf("router: %s backed off after %s; retry the same brief on the next profile or another tier.", profile, hard)
-		}
-		markBackoffWithMin(routerProf+"/"+model, now, hard, cf.RetryAfter)
-		settleFailure(Row{"outcome": hard, "finished": now})
-		return fmt.Sprintf("router: %s/%s backed off after %s; retry the same brief at the same tier, or another tier if none can serve it.", routerProf, model, hard)
-	}
-	if cf.Cause == CauseAuth {
-		// Auth is shared across all split pools of a subscription account (e.g.
-		// agy:claude and agy:gemini share one login), so pause the base profile.
-		markBackoffWithMin(profile, now, "auth", cf.RetryAfter)
-		settleFailure(Row{"outcome": hard, "finished": now})
-		return fmt.Sprintf("router: %s backed off after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", profile, hard)
-	}
-	// Pause only the pool that refused (e.g. "agy:claude"), leaving any
-	// sibling pool on the same provider ("agy:gemini") available. A spent
-	// covering window pins the pause to its reset; with no spent window the
-	// live 429 may have been a transient burst, so it backs off instead of
-	// locking the account until a multi-day weekly reset (#1786).
-	if until, spent := spentQuotaReset(*matched, model, now); spent {
-		if cf.RetryAfter > 0 {
-			until = max(until, now+cf.RetryAfter)
-		}
-		markUnavailableReason(matched.Name, until, quotaLockoutReason)
-		settleFailure(Row{"outcome": hard, "finished": now})
-		return fmt.Sprintf("router: %s unavailable until reset after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
-	}
-	markBackoffWithMin(matched.Name, now, quotaBackoffReason, cf.RetryAfter)
-	settleFailure(Row{"outcome": hard, "finished": now})
-	return fmt.Sprintf("router: %s backed off after %s; retry the same brief at the same tier on the next profile, or another tier if none can serve it.", matched.Name, hard)
 }

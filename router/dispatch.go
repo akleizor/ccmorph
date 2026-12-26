@@ -33,7 +33,23 @@ type launchPolicy struct {
 	jsonResult           bool
 }
 
+// Forwarded flags cannot change the worker the parent selected, including
+// when the caller disables every child hook.
+func validateWorkerFlags(args []string) error {
+	for _, arg := range args {
+		k, _, _ := strings.Cut(arg, "=")
+		bundle := len(arg) > 2 && arg[0] == '-' && arg[1] != '-' && strings.ContainsRune(arg[1:], 'p')
+		if bundle || slices.Contains([]string{"--", "--model", "--fallback-model", "--effort", "-p", "--print"}, k) {
+			return fmt.Errorf("%s belongs to the dispatch, not to the claude flags", arg)
+		}
+	}
+	return nil
+}
+
 func dispatchPolicy(r Request) (launchPolicy, error) {
+	if err := validateWorkerFlags(r.ClaudeArgs); err != nil {
+		return launchPolicy{}, err
+	}
 	p := launchPolicy{task: strings.TrimSpace(os.Getenv("CCMORPH_TASK")), explicit: r.BudgetUSD != ""}
 	if p.task == "" && util.ValidTaskTag(r.ID) {
 		p.task = r.ID

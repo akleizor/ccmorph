@@ -384,7 +384,7 @@ func TestDecideSendsWorkToTheSubscriptionFurthestBehindItsPace(t *testing.T) {
 	}
 	c, _ := LoadConfig()
 	c.Profiles = map[string]ProfileConfig{"main": {Reserved: true}}
-	d, err := Decide(c, Request{Prompt: "x", Domain: "code", Tier: "mid"})
+	d, err := Resolve(c, Request{Prompt: "x", Domain: "code", Tier: "mid"})
 	if err != nil || d.Pick == nil {
 		t.Fatalf("no pick: %v %+v", err, d)
 	}
@@ -396,7 +396,7 @@ func TestDecideSendsWorkToTheSubscriptionFurthestBehindItsPace(t *testing.T) {
 	}
 	c.Profiles["gw"] = ProfileConfig{Class: "free"}
 	// Behind-pace expiring subscription (+40% slack) is consumed ahead of free at equal quality.
-	if d, _ = Decide(c, Request{Prompt: "x", Domain: "code", Tier: "mid"}); d.Pick == nil || d.Pick.Profile != "idle" {
+	if d, _ = Resolve(c, Request{Prompt: "x", Domain: "code", Tier: "mid"}); d.Pick == nil || d.Pick.Profile != "idle" {
 		t.Fatalf("behind-pace subscription should consume expiring quota first: %+v", d.Pick)
 	}
 	// Once every subscription is ahead of pace, the free gateway takes over.
@@ -404,7 +404,7 @@ func TestDecideSendsWorkToTheSubscriptionFurthestBehindItsPace(t *testing.T) {
 		Entries: []quota.Entry{entry("busy", 0.8), entry("idle", 0.7), entry("main", 0)}}); err != nil {
 		t.Fatal(err)
 	}
-	if d, _ = Decide(c, Request{Prompt: "x", Domain: "code", Tier: "mid"}); d.Pick == nil || d.Pick.Profile != "gw" {
+	if d, _ = Resolve(c, Request{Prompt: "x", Domain: "code", Tier: "mid"}); d.Pick == nil || d.Pick.Profile != "gw" {
 		t.Fatalf("free gateway should take over when subscriptions are ahead of pace: %+v", d.Pick)
 	}
 }
@@ -418,11 +418,11 @@ func TestANamedProfileAndModelRunAsNamedPastEveryRoutingFilter(t *testing.T) {
 	}
 	c := Config{Enabled: true, AdvisorOnly: []string{"fable"},
 		Profiles: map[string]ProfileConfig{"boss": {Disabled: true}}}
-	d, err := Decide(c, Request{Prompt: "review", Domain: "design", Profile: "boss", Model: "claude-fable-5-2"})
+	d, err := Resolve(c, Request{Prompt: "review", Domain: "design", Profile: "boss", Model: "claude-fable-5-2"})
 	if err != nil || d.Pick == nil || d.Pick.Profile != "boss" || d.Pick.Model != "claude-fable-5-2" {
 		t.Fatalf("an explicit choice must run as named: %+v %v", d.Pick, err)
 	}
-	if _, err := Decide(c, Request{Prompt: "x", Domain: "code", Tier: "mid", Profile: "nope", Model: "m"}); err == nil {
+	if _, err := Resolve(c, Request{Prompt: "x", Domain: "code", Tier: "mid", Profile: "nope", Model: "m"}); err == nil {
 		t.Fatal("an unknown named profile must fail loudly")
 	}
 }
@@ -716,7 +716,7 @@ func TestOptionsDedupeByModelLineAndMatchBakedEffortVariant(t *testing.T) {
 		l := HeuristicLabel(m)
 		switch m {
 		case "gpt-image-2.6", "gemini-imagen-4":
-			l.ImageGen = true
+			l.ImageGen = new(true)
 		case "text-only-v1":
 			l.Vision = &noVis
 		case "ernie-5.0":

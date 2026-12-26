@@ -2139,19 +2139,20 @@ The plugin gives a session Claude Code's native Agent hooks (`ccmorph router hoo
 pre|post|stop`) and routing skill — no MCP server is auto-loaded into Claude Code
 sessions. Same-profile picks fill the call's native model alias and effort;
 cross-profile picks route transparently through the agent proxy or RC edge while
-keeping native Agent subagents. Unpinned auto-routing never denies a call: an
-unroutable pick, no pick, or a delegated worker's own Agent call runs as written.
-An Agent call with an explicit model, or a fork, is never auto-routed (promise 2).
+keeping native Agent subagents. When routing is enabled, a failed decision or
+undeliverable pick denies the call instead of inheriting the parent model. An
+explicit Agent model, frontmatter model or fork is never silently replaced
+(promise 2). Disabled and advisor-only targets are denied, including aliases.
 A caller can still explicitly pin `(profile, model, effort)` on any native Agent
 call (including `fork`) with a leading `@ccmorph <profile>[/<model>] [effort=<level>]`
 line in `prompt` (`router/pin.go`): `PreToolUse` strips that line from `updatedInput`,
-bypasses auto-router restrictions, stages a `Strict: true` pick when routed through
+allows a policy override only for a named profile/model pair, stages a `Strict: true` pick through
 edge or `agentproxy` (matching both `messages[0]` and a forked subagent's last
 message in `agentproxy.Claim`), and denies loudly rather than silently falling back
 if the requested target cannot be served. A caller can instead hint the task's
 domain and tier without pinning a model via `@ccmorph <domain>[/<tier>] [effort=<level>]`
 (or `domain=... tier=... effort=...`): `PreToolUse` strips the line and passes
-the domain/tier into `Decide()`, skipping the classifier when both are known.
+the domain/tier into `Resolve`, skipping task classification when both are known.
 
 For standalone CLI delegation outside Claude Code, `ccmorph router dispatch`
 runs a brief through `ccmorph run <profile> --model <id> -- --effort <e>
@@ -2159,25 +2160,15 @@ runs a brief through `ccmorph run <profile> --model <id> -- --effort <e>
 and defaulting both prompt cache TTLs to 5m (callers can attach specific servers
 via `-- --mcp-config <file>` or override TTL keys in `-- --settings`).
 
-In a Remote Control edge session (section on `ccmorph-rc`), a pick on any
-profile still runs as Claude Code's own subagent. The Agent tool takes only
-Claude's aliases, so the pick travels beside the call: the hook has the edge's
-proxy hold the profile (`ccmorph-rc <profile> --switch --rehand`, which changes
-no switch word), writes `{word, model}` to
-`.rc-bridge/agents/pending/<session id>/<sha256 of the stripped prompt>.json`
-(the session id the request carries in `X-Claude-Code-Session-Id`), and leaves the
-call's model unset. Every subagent request carries `X-Claude-Code-Agent-Id` and
-its session's header; the proxy parks a new agent's first request on a port
-nothing answers (fail closed), reads the prompt from its first message, renames
-the pending pick from that session's own folder to `agents/<agent id>.json`, and
-sends that request and every later one of that agent to the pick with the pick's
-model. A pick binds only an agent of the session that left it: two sessions
-sending one prompt leave two picks, and in a same-session fan-out the later agent
-finds none and runs on the session's own models. The binding outlives
-SubagentStop, because Claude Code can resume a stopped agent under the same id
-and its transcript carries the pick's reasoning blocks; it goes with the run's
-proxy dir, and the edge sweeps one a week old. A pick unclaimed after ten minutes is swept. When the proxy cannot hold
-the profile, the hook falls back to the session's native aliases.
+In Remote Control, the hook asks the edge to hold a profile (`ccmorph-rc
+<profile> --switch --rehand`, which changes no switch word). Both the edge and
+agent proxy use strict picks in `agents/pending/<session id>/pin-<id>.json`.
+The hook appends a unique marker to the stripped prompt. This keeps identical
+parallel prompts separate and makes a missing pick an error. A first-party tier
+may also need its native alias so Claude Code supplies the concrete model ID.
+The proxy binds the pick to the agent ID on first use. That binding survives
+SubagentStop for resumed agents. If the hook cannot stage the pick, only an
+eligible native candidate from the same decision can replace it.
 
 Every other session the launcher opens with the router on runs behind the
 launcher's agent proxy (`agentproxy/`, wired in `cli/agentproxy.go`), which
@@ -2212,7 +2203,7 @@ adapter started for that profile and model and tied to the Claude process; a pro
 model set to the pick, and, off first party, the fields only first party
 accepts made portable as the edge does. Main-thread requests pass through
 untouched. An expired account sign-in is renewed by Claude Code itself (`claude auth status`), never by a token call of ccmorph's. The hook leaves a pick only for a profile the proxy can carry
-(`token`, `apikey`, `proxy`, `provider`, `sub`); any other falls back to the session's aliases.
+(`token`, `apikey`, `proxy`, `provider`, `sub`).
 
 **The Remote Control edge is the same proxy in edge mode** (`agentproxy/edge*.go`,
 started as `ccmorph-core edge-proxy` by `ccmorph-rc`). One option set, not a second
@@ -2249,12 +2240,17 @@ domains (`writing`, `vision`, `design`, `search`), each mapped to one benchmark 
 One route, in order:
 
 1. Domain and tier: the caller's, else the configured decider or profile
-   classifier's answer, else the neutral default (`code` / `mid`). Optional
+   classifier's answer. Only when no classifier is requested is the neutral default
+   (`code` / `mid`) used. A configured classifier failure stops selection. Optional
    `tier_cap` in `router.json` caps configured domains.
 2. Profiles: every ccmorph profile; reserved, disabled and unavailable ones drop.
    Class comes from the profile (Claude, Codex and Google AI plans are
    subscriptions; a `monthly_budget_usd` is a budget; other keys are API) unless
-   `router.json` sets it (`free` for a gateway that costs nothing).
+   `router.json` sets it (`free` for a subsidized gateway). Unknown classes are
+   metered. `free` never exempts a model from disabled, advisor or tier rules.
+   An automatic tiered task cannot select a known higher-tier model. Configured
+   `image_gen` and `vision` booleans override cached labels in either direction.
+   Live lookups refresh judgments after seven days.
 3. Pace: windows from `ccmorph quota`'s own readers, cached per profile for five
    minutes (`status`, `report` and hooks read cached values and trigger a
    detached lock-guarded background refresh when stale; `--refresh` sweeps
@@ -2265,7 +2261,7 @@ One route, in order:
    quota price `λ = clamp(1 - R, 0, 1)` (taking the tightest `R` / largest `λ`):
    `free` has `λ = 0`, `api` has `λ = 1`, behind-pace quota (`R >= 1`) has
    `λ = 0`, ahead-of-pace quota (`R < 1`) approaches list price, and an unread
-   subscription/budget has `λ = 0` while losing ties to known readings.
+   subscription has `λ = 0` and an unread budget has `λ = 1`. Both lose ties to known readings.
 4. Benchmark floor: the built-in snapshot is fetched automatically, with
    `share/benchmarks.json` as the offline fallback. `router set --benchmarks-file PATH`
    selects a local snapshot; `--benchmarks-url URL` selects its refresh source. The newest scored Haiku, Sonnet or Opus sets the small, mid or top
@@ -2309,7 +2305,8 @@ One route, in order:
      bucket form a tie band ordered by known quota, largest behind-pace runway
      `R >= 1` (spreading work across expiring subscriptions ahead of
      non-expiring free gateways), family rank, warm cache, exact cost, list
-     price, smallest sufficient ceiling fit, then baked effort match.
+     price, smallest sufficient ceiling fit, then baked effort match. For otherwise equal routes the UCB exploration
+     bonus favors fewer settled samples before the final name tie-break.
    `domains` supplies a soft Day-0 family-rank prior without hard-dropping
    unranked families at top tier; `only` limits a tier to named models with no
    fallback within that tier (a failover retry that moves to another tier
@@ -2341,9 +2338,9 @@ caller/request-level `400` errors (such as context-length exceeded) neither fail
 over nor poison model health. Cancellation pauses nothing. `dispatch` fails over
 before inference starts (confirmed zero real turns, zero tokens, no tool calls)
 on account refusals or model/effort capability rejections (up to two failover
-attempts when unpinned, one retry when pinned on account refusal), first at the
-same tier on another eligible profile and then, when that tier has none, at
-another tier for the same domain; caller pins and filters still apply to every
+attempts when unpinned, none for a named pair), first at the same tier on
+another eligible profile and then, when that tier has none, at a lower tier
+for the same domain; caller pins and filters still apply to every
 retry. Ledger rows carry `dispatch_id` and `attempt` while preflight rejections
 log to `outcomes.jsonl` (`preflight_rejected`); `ccmorph router report` checks
 real traffic by pool and groups finished attempts by `dispatch_id` so logical
