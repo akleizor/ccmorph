@@ -5,6 +5,7 @@ package util
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -41,18 +42,37 @@ func ProcStartToken(pid int) (string, bool) {
 	return strings.TrimSpace(string(boot)) + ":" + f[19], true
 }
 
-// imageOf is pid's executable path and argv, from /proc/<pid>/exe and
-// /proc/<pid>/cmdline; false when the command line cannot be read, an
-// unreadable executable link leaving the path empty.
-func imageOf(pid int) (exe string, argv []string, ok bool) {
-	argv, ok = argvOf(pid)
+// ProcImage is pid's executable path and complete argv, from /proc/<pid>/exe
+// and /proc/<pid>/cmdline. ok is false when either cannot be read completely
+// (no /proc, the pid is gone, the command line is empty, is not NUL-terminated,
+// or the executable link is unreadable): a caller must treat false as "not this
+// process", never as a match with a partial image.
+func ProcImage(pid int) (exe string, argv []string, ok bool) {
+	return procImageAt("/proc", pid)
+}
+
+// procImageAt is ProcImage rooted at a proc filesystem, so a test can supply
+// the files and links the kernel would expose without racing a live pid.
+func procImageAt(root string, pid int) (exe string, argv []string, ok bool) {
+	argv, ok = argvOfAt(root, pid)
 	if !ok {
 		return "", nil, false
 	}
-	if p, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe"); err == nil {
-		exe = p
+	p, err := os.Readlink(filepath.Join(root, strconv.Itoa(pid), "exe"))
+	if err != nil {
+		return "", nil, false
 	}
-	return exe, argv, true
+	return p, argv, true
+}
+
+// parseProcCmdline splits /proc/<pid>/cmdline at its NUL boundaries. It rejects
+// a record whose final argument is not NUL-terminated, keeps empty arguments
+// between and after non-empty arguments, and drops only the final terminator.
+func parseProcCmdline(b []byte) ([]string, bool) {
+	if len(b) == 0 || b[len(b)-1] != 0 {
+		return nil, false
+	}
+	return strings.Split(string(b[:len(b)-1]), "\x00"), true
 }
 
 // A just-exec'd process reaches /proc without its command line for a moment:
@@ -66,19 +86,23 @@ const (
 )
 
 // argvOf is pid's argv with its argument boundaries, from /proc/<pid>/cmdline,
-// whose arguments are NUL-ended; false where there is no /proc, the pid is gone
-// or the command line is empty.
+// whose arguments are NUL-ended; false where there is no /proc, the pid is gone,
+// the command line is empty, or its final argument is not terminated.
 func argvOf(pid int) ([]string, bool) {
-	path := "/proc/" + strconv.Itoa(pid) + "/cmdline"
+	return argvOfAt("/proc", pid)
+}
+
+func argvOfAt(root string, pid int) ([]string, bool) {
+	path := filepath.Join(root, strconv.Itoa(pid), "cmdline")
 	for i := 0; i < argvOfReads; i++ {
 		b, err := os.ReadFile(path)
 		if err != nil {
 			return nil, false
 		}
 		if len(b) > 0 {
-			return strings.Split(strings.TrimSuffix(string(b), "\x00"), "\x00"), true
+			return parseProcCmdline(b)
 		}
-		if i == argvOfReads-1 || zombie(pid) {
+		if i == argvOfReads-1 || zombieAt(root, pid) {
 			break
 		}
 		time.Sleep(argvOfPause)
@@ -86,10 +110,10 @@ func argvOf(pid int) ([]string, bool) {
 	return nil, false
 }
 
-// zombie is whether pid has exited and waits for its parent to reap it: its
+// zombieAt is whether pid has exited and waits for its parent to reap it: its
 // command line is empty and will not come back, so there is nothing to wait for.
-func zombie(pid int) bool {
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+func zombieAt(root string, pid int) bool {
+	b, err := os.ReadFile(filepath.Join(root, strconv.Itoa(pid), "stat"))
 	if err != nil {
 		return false
 	}

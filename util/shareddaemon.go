@@ -160,7 +160,7 @@ func routeHoldUsers(pid int) (users string, role holdRole, ok bool) {
 	if pid <= 0 {
 		return "", holdNone, false
 	}
-	exe, argv, ok := imageOf(pid)
+	exe, argv, ok := ProcImage(pid)
 	if !ok || len(argv) == 0 || !isLauncherComm(filepath.Base(exe)) ||
 		!isLauncherComm(filepath.Base(argv[0])) {
 		return "", holdNone, false
