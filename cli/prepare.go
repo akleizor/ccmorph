@@ -16,6 +16,14 @@ var (
 	prepareGrace   = 2 * time.Second
 )
 
+// prepareContext returns the context that bounds prepare_cmd. Tests replace it
+// to arm the deadline only after the hook writes its started marker, so shell
+// startup cannot race the timeout (#1999).
+var prepareContext = func(timeout time.Duration) (context.Context, context.CancelCauseFunc) {
+	ctx, cancel := context.WithTimeoutCause(context.Background(), timeout, context.DeadlineExceeded)
+	return ctx, func(error) { cancel() }
+}
+
 // openTerminal returns ccmorph's controlling terminal and whether ccmorph's
 // group is its foreground now. A prepare hook keeps the caller's terminal
 // stdin, so moving it into its own process group must also give that group
@@ -80,8 +88,8 @@ func (l *launcher) prepare(name, cmd string) bool {
 		return true
 	}
 	tty, inFG := openTerminal()
-	ctx, cancel := context.WithTimeout(context.Background(), prepareTimeout)
-	defer cancel()
+	ctx, cancel := prepareContext(prepareTimeout)
+	defer cancel(context.Canceled)
 	c := exec.CommandContext(ctx, "/bin/sh", "-c", cmd)
 	c.Env = append(os.Environ(), "CCMORPH_PROFILE="+name)
 	c.Stdin = os.Stdin
@@ -130,7 +138,7 @@ func (l *launcher) prepare(name, cmd string) bool {
 		tty.Close()
 	}
 	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
+		if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
 			l.err("prepare_cmd for '" + name + "' timed out after " + prepareTimeout.String())
 			fmt.Fprintf(os.Stderr, "  Fix or remove prepare_cmd in %s, then retry.\n", l.conf(name))
 			return false
