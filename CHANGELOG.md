@@ -7,6 +7,17 @@
 
 ## Unreleased
 
+## v0.6.60 — 2026-12-26
+
+### Added
+
+- `profile`, `cli`: add generic `prepare_cmd` hook for profile activation and launch (#1936).
+
+### Fixed
+
+- `router`: do not self-retry pinned `(profile, model)` pairs on auth/quota refusals, fail over and back off the provider on prelaunch gateway/adapter timeouts (`exit 75` / `util.RCGatewayDown`), allow `router.json` label overrides to clear false `image_gen` flags, report ledger append/rewrite persistence errors to stderr, and add CLI SLO regression coverage for `router report` (#1910, #1913, #1915, #1916, #1928).
+- `translator`: buffer multi-line SSE `data:` events in `scanSSE`, fail incomplete chat/Gemini streams ending with `[DONE]`, and translate Chat Completions and Responses API refusals as text (#1922, #1925, #1927, #1931, #1933).
+
 ## v0.6.59 — 2026-12-26
 
 ### Added
