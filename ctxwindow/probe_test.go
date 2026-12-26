@@ -523,7 +523,7 @@ func TestCatalogueTagLifecycle(t *testing.T) {
 		t.Fatal("commit failed")
 	}
 	_, fields, _ := ReadConf(filepath.Join(dir, "gw.conf"))
-	if s, ok := DiscoveredSources(fields)["acme/solo"]; !ok || getv(s, "source") != "catalogue" {
+	if s, ok := ParseDiscovered(fields).Sources["acme/solo"]; !ok || getv(s, "source") != "catalogue" {
 		t.Fatal("tag not stored")
 	}
 
@@ -1581,12 +1581,12 @@ func TestLaunchSizesOnlyNewModelsAndRemembersMisses(t *testing.T) {
 	}
 	_, fields, _ = ReadConf(conf)
 	today := time.Now().UTC().Format("2006-01-02")
-	if m := DiscoveredMisses(fields); len(m) != 1 {
+	if m := ParseDiscovered(fields).Misses; len(m) != 1 {
 		t.Fatal(slices.Sorted(maps.Keys(m)))
 	} else if d, _ := m["mystery-new"]; d != today {
 		t.Fatal(d)
 	}
-	if s, _ := DiscoveredSources(fields)["gpt-5"]; getv(s, "source") != "catalogue" || fetches == 0 {
+	if s, _ := ParseDiscovered(fields).Sources["gpt-5"]; getv(s, "source") != "catalogue" || fetches == 0 {
 		t.Fatal("catalogue estimate not tagged")
 	}
 	for _, line := range []string{"sized gw:declared-new 500000\n", "sized gw:gpt-5 272000 (catalogue estimate)\n", "no size for gw:mystery-new; launch fallback applies\n"} {
@@ -1612,7 +1612,7 @@ func TestLaunchSizesOnlyNewModelsAndRemembersMisses(t *testing.T) {
 	v["mystery-new"] = 64000
 	SaveDiscovered("gw", v, ProfileIdentity("gw"), true, nil, nil)
 	_, fields, _ = ReadConf(conf)
-	if len(DiscoveredMisses(fields)) != 0 {
+	if len(ParseDiscovered(fields).Misses) != 0 {
 		t.Fatal("miss survived")
 	}
 }
@@ -1715,8 +1715,8 @@ func TestSizeListingSizesUnknownModelsConcurrentlyIssue603(t *testing.T) {
 	})
 	w := windowsOf("gw")
 	_, fields, _ := ReadConf(filepath.Join(dir, "gw.conf"))
-	if len(w) != 8 || len(DiscoveredMisses(fields)) != 8 {
-		t.Fatalf("values %v, misses %v", w, DiscoveredMisses(fields))
+	if len(w) != 8 || len(ParseDiscovered(fields).Misses) != 8 {
+		t.Fatalf("values %v, misses %v", w, ParseDiscovered(fields).Misses)
 	}
 	for i := range 16 {
 		model := fmt.Sprintf("new-model-%02d", i)
@@ -1768,7 +1768,7 @@ func TestSizeListingDuplicateIDsKeepListingOrderIssue603(t *testing.T) {
 		t.Fatalf("saved %d for a model listed twice; the later row's catalogue 32768 must win", w["same"])
 	}
 	_, fields, _ := ReadConf(filepath.Join(dir, "gw.conf"))
-	if s := DiscoveredSources(fields)["same"]; getv(s, "source") != "catalogue" {
+	if s := ParseDiscovered(fields).Sources["same"]; getv(s, "source") != "catalogue" {
 		t.Fatalf("provenance %v, want the later row's catalogue tag", s)
 	}
 }
@@ -2056,11 +2056,11 @@ func TestDeadlineLeavesUnprobedModelsForTheNextLaunchIssue775(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, missed := DiscoveredMisses(fields)["slow-model"]; missed {
-		t.Errorf("the launch recorded a miss for a model whose probe never answered: %v", DiscoveredMisses(fields))
+	if _, missed := ParseDiscovered(fields).Misses["slow-model"]; missed {
+		t.Errorf("the launch recorded a miss for a model whose probe never answered: %v", ParseDiscovered(fields).Misses)
 	}
-	if _, missed := DiscoveredMisses(fields)["refused-model"]; !missed {
-		t.Fatalf("the answered-unsizeable model's miss was not recorded: %v", DiscoveredMisses(fields))
+	if _, missed := ParseDiscovered(fields).Misses["refused-model"]; !missed {
+		t.Fatalf("the answered-unsizeable model's miss was not recorded: %v", ParseDiscovered(fields).Misses)
 	}
 
 	// The next launch is healthy: the timed-out model is sized; the answered
@@ -2792,7 +2792,7 @@ func TestUnreachableSourceLeavesTheModelForTheNextLaunch(t *testing.T) {
 		t.Fatal(c)
 	}
 	_, fields, _ := ReadConf(filepath.Join(dir, "codex.conf"))
-	if w := windowsOf("codex"); len(w) != 0 || len(DiscoveredMisses(fields)) != 0 {
+	if w := windowsOf("codex"); len(w) != 0 || len(ParseDiscovered(fields).Misses) != 0 {
 		t.Fatal("a bare declaration was stored while the source was down")
 	}
 }
@@ -2854,8 +2854,8 @@ func TestProviderBridgeIsNeverValidatedWithARequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, missed := DiscoveredMisses(fields)["gpt-unknown"]; !missed {
-		t.Fatalf("the provider listing was not processed: misses %v", DiscoveredMisses(fields))
+	if _, missed := ParseDiscovered(fields).Misses["gpt-unknown"]; !missed {
+		t.Fatalf("the provider listing was not processed: misses %v", ParseDiscovered(fields).Misses)
 	}
 }
 
@@ -2924,11 +2924,11 @@ func TestRateLimitedProbeLeavesTheModelForTheNextLaunchIssue775(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, missed := DiscoveredMisses(fields)["slow-model"]; missed {
-		t.Errorf("the launch recorded a miss for a model whose probe never answered: %v", DiscoveredMisses(fields))
+	if _, missed := ParseDiscovered(fields).Misses["slow-model"]; missed {
+		t.Errorf("the launch recorded a miss for a model whose probe never answered: %v", ParseDiscovered(fields).Misses)
 	}
-	if _, missed := DiscoveredMisses(fields)["refused-model"]; !missed {
-		t.Fatalf("the answered-unsizeable model's miss was not recorded: %v", DiscoveredMisses(fields))
+	if _, missed := ParseDiscovered(fields).Misses["refused-model"]; !missed {
+		t.Fatalf("the answered-unsizeable model's miss was not recorded: %v", ParseDiscovered(fields).Misses)
 	}
 
 	if c := SizeListing(context.Background(), "gw", listing, "https://gw.invalid", "canary", busyGateway{healthy: true}); c != 0 {

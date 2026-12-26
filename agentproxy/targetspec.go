@@ -63,20 +63,6 @@ func (s TargetSpec) HasTier(tier string) bool {
 		strings.TrimSpace(s.Tiers[tierKey(tier)]) != ""
 }
 
-// StagedModel supplies the cross-profile default when no tier might match.
-// Otherwise the edge must wait for the request to know the incoming model.
-func (s TargetSpec) StagedModel(model string, sameProfile bool) string {
-	if model != "" || sameProfile || s.FirstParty {
-		return model
-	}
-	for _, tier := range modelid.TierWords {
-		if s.HasTier(tier) {
-			return ""
-		}
-	}
-	return modelid.TrimWindowMarker(s.DefaultModel)
-}
-
 func (s TargetSpec) tier(tier string) string { return modelid.TrimWindowMarker(s.Tiers[tierKey(tier)]) }
 
 // explicitModel resolves an explicit model. Only automatic edge picks remap a
