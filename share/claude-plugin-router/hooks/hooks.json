@@ -2,6 +2,7 @@
   "hooks": {
     "PostToolUse": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": "\"$CLAUDE_PLUGIN_ROOT/../../libexec/ccmorph-core\" cli router hook post", "timeout": 10}]}],
     "PostToolUseFailure": [{"matcher": "Agent|Task", "hooks": [{"type": "command", "command": "\"$CLAUDE_PLUGIN_ROOT/../../libexec/ccmorph-core\" cli router hook fail", "timeout": 10}]}],
-    "SubagentStop": [{"hooks": [{"type": "command", "command": "\"$CLAUDE_PLUGIN_ROOT/../../libexec/ccmorph-core\" cli router hook stop", "timeout": 10}]}]
+    "SubagentStop": [{"hooks": [{"type": "command", "command": "\"$CLAUDE_PLUGIN_ROOT/../../libexec/ccmorph-core\" cli router hook stop", "timeout": 10}]}],
+    "StopFailure": [{"hooks": [{"type": "command", "command": "\"$CLAUDE_PLUGIN_ROOT/../../libexec/ccmorph-core\" cli router hook stopfailure", "timeout": 10}]}]
   }
 }

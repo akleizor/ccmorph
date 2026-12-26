@@ -45,7 +45,8 @@ var faults = []struct {
 	{"transient", regexp.MustCompile(`(?i)\b(408|5\d\d|timeout|ECONNRESET|ETIMEDOUT)\b|overloaded|connection reset|timed out`)},
 }
 
-func failure(text string) string {
+func failure(parts ...string) string {
+	text := strings.Join(parts, "\n")
 	for i, f := range faults {
 		if i == 1 && shim.BalanceExhaustedText(text) {
 			return "balance"
@@ -205,7 +206,7 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 		}
 		v.End = time.Now().Unix()
 		if runErr != nil || result.IsError {
-			v.Failure = failure(fmt.Sprint(log.String(), result.Result, result.Error))
+			v.Failure = failure(log.String(), result.Result, fmt.Sprint(result.Error))
 			if ctx.Err() != nil {
 				v.Failure = "aborted"
 			}

@@ -710,6 +710,24 @@ exit 1`)
 	}
 }
 
+func TestDispatchFailureTextSeparatesResultAndError(t *testing.T) {
+	e := worker(t, Config{}, `printf '%s\n' '{"type":"assistant","message":{"model":"alpha"}}'
+printf '%s\n' '{"type":"result","is_error":true,"result":"server_error","error":"500 Internal Server Error."}'
+exit 1`)
+	runCLI(t, 1, "dispatch", "--id", "job-fields", "work")
+	rows := hookOutcomes(t, e)
+	if len(rows) != 1 || rows[0].ID != "job-fields" || rows[0].Failure != "transient" {
+		t.Fatalf("outcomes = %+v, want single transient failure", rows)
+	}
+	var state map[string]record
+	if err := read(data("state.json"), &state); err != nil {
+		t.Fatal(err)
+	}
+	if rec := state["alpha/alpha"]; rec.Until == 0 || rec.Failures != 1 {
+		t.Fatalf("state[alpha/alpha] = %+v, want transient backoff", rec)
+	}
+}
+
 func TestDispatchPrelaunchOutageFailsOverAndRecoveryResetsFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

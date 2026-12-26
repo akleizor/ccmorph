@@ -641,15 +641,10 @@ func TestHookParallelIdenticalPromptsGetUniqueStrictMarkers(t *testing.T) {
 }
 
 func TestHookSettlement(t *testing.T) {
-	seed := func(t *testing.T, id string) hookEnv {
+	prePending := func(t *testing.T, env hookEnv, session, id string) {
 		t.Helper()
-		cfg := Config{
-			Enabled:  true,
-			Profiles: map[string]Policy{"free": {Disabled: true}, "freetop": {Disabled: true}, "other": {Disabled: true}},
-		}
-		env := hookSetup(t, cfg, hookDefaultConfs())
 		code, out, stderr := hookRun(t, "pre", map[string]any{
-			"session_id":  "s1",
+			"session_id":  session,
 			"tool_name":   "Agent",
 			"tool_use_id": id,
 			"tool_input":  map[string]any{"prompt": "@ccmorph code/mid\nfix bug"},
@@ -661,7 +656,20 @@ func TestHookSettlement(t *testing.T) {
 		if hookState(t, env)["pending:"+id].Pending == nil {
 			t.Fatalf("expected pending:%s after pre", id)
 		}
+	}
+	seedOn := func(t *testing.T, session, id string) hookEnv {
+		t.Helper()
+		cfg := Config{
+			Enabled:  true,
+			Profiles: map[string]Policy{"free": {Disabled: true}, "freetop": {Disabled: true}, "other": {Disabled: true}},
+		}
+		env := hookSetup(t, cfg, hookDefaultConfs())
+		prePending(t, env, session, id)
 		return env
+	}
+	seed := func(t *testing.T, id string) hookEnv {
+		t.Helper()
+		return seedOn(t, "s1", id)
 	}
 	const key = "acct/claude-sonnet-4-6"
 
@@ -787,6 +795,255 @@ func TestHookSettlement(t *testing.T) {
 			t.Fatalf("outcomes = %+v, want single settled async outcome", rows)
 		}
 	})
+
+	t.Run("stopfailure-agent-quota-backoff", func(t *testing.T) {
+		env := seed(t, "tu-sf-agent")
+		code, _, stderr := hookRun(t, "post", map[string]any{
+			"session_id":  "s1",
+			"tool_name":   "Agent",
+			"tool_use_id": "tu-sf-agent",
+			"tool_response": map[string]any{
+				"status":  "async_launched",
+				"agentId": "ag-sf",
+			},
+		})
+		if code != 0 {
+			t.Fatalf("async post exit %d (stderr=%q)", code, stderr)
+		}
+		code, _, stderr = hookRun(t, "stopfailure", map[string]any{
+			"session_id":             "s1",
+			"agent_id":               "ag-sf",
+			"agent_type":             "general-purpose",
+			"hook_event_name":        "StopFailure",
+			"error":                  "rate_limit",
+			"last_assistant_message": "API Error: Request rejected (429) · The usage limit has been reached",
+		})
+		if code != 0 {
+			t.Fatalf("stopfailure exit %d (stderr=%q)", code, stderr)
+		}
+		st := hookState(t, env)
+		if st["pending:ag-sf"].Pending != nil {
+			t.Fatal("pending:ag-sf not cleared by stopfailure")
+		}
+		if rec := st[key]; rec.Until == 0 || rec.Failures != 1 {
+			t.Fatalf("state[%s] = %+v, want until>0 and failures=1", key, rec)
+		}
+		rows := hookOutcomes(t, env)
+		if len(rows) != 1 || rows[0].ID != "tu-sf-agent" || rows[0].Failure != "quota" || rows[0].End == 0 {
+			t.Fatalf("outcomes = %+v, want single quota failure for the async dispatch", rows)
+		}
+	})
+
+	t.Run("stopfailure-main-settles-sync", func(t *testing.T) {
+		env := seed(t, "tu-sf-sync")
+		code, _, stderr := hookRun(t, "stopfailure", map[string]any{
+			"session_id":             "s1",
+			"hook_event_name":        "StopFailure",
+			"error":                  "rate_limit",
+			"last_assistant_message": "API Error: Request rejected (429) · The usage limit has been reached",
+		})
+		if code != 0 {
+			t.Fatalf("stopfailure exit %d (stderr=%q)", code, stderr)
+		}
+		st := hookState(t, env)
+		if st["pending:tu-sf-sync"].Pending != nil {
+			t.Fatal("pending:tu-sf-sync not cleared by main stopfailure")
+		}
+		if rec := st[key]; rec.Until == 0 || rec.Failures != 1 {
+			t.Fatalf("state[%s] = %+v, want until>0 and failures=1", key, rec)
+		}
+		rows := hookOutcomes(t, env)
+		if len(rows) != 1 || rows[0].ID != "tu-sf-sync" || rows[0].Failure != "quota" || rows[0].End == 0 {
+			t.Fatalf("outcomes = %+v, want single quota failure for the sync dispatch", rows)
+		}
+	})
+
+	t.Run("stopfailure-main-keeps-other-session", func(t *testing.T) {
+		env := seed(t, "tu-sf-mine")
+		prePending(t, env, "s2", "tu-sf-theirs")
+		code, _, stderr := hookRun(t, "stopfailure", map[string]any{
+			"session_id":             "s1",
+			"hook_event_name":        "StopFailure",
+			"error":                  "rate_limit",
+			"last_assistant_message": "API Error: Request rejected (429) · The usage limit has been reached",
+		})
+		if code != 0 {
+			t.Fatalf("stopfailure exit %d (stderr=%q)", code, stderr)
+		}
+		st := hookState(t, env)
+		if st["pending:tu-sf-mine"].Pending != nil {
+			t.Fatal("pending:tu-sf-mine not cleared by its session's stopfailure")
+		}
+		if st["pending:tu-sf-theirs"].Pending == nil {
+			t.Fatal("stopfailure must not settle another session's pending dispatch")
+		}
+		rows := hookOutcomes(t, env)
+		if len(rows) != 1 || rows[0].ID != "tu-sf-mine" {
+			t.Fatalf("outcomes = %+v, want only the failing session's dispatch", rows)
+		}
+	})
+
+	t.Run("stopfailure-main-keeps-background", func(t *testing.T) {
+		env := seed(t, "tu-sf-bg")
+		code, _, stderr := hookRun(t, "post", map[string]any{
+			"session_id":  "s1",
+			"tool_name":   "Agent",
+			"tool_use_id": "tu-sf-bg",
+			"tool_response": map[string]any{
+				"status":  "async_launched",
+				"agentId": "ag-bg",
+			},
+		})
+		if code != 0 {
+			t.Fatalf("async post exit %d (stderr=%q)", code, stderr)
+		}
+		code, _, stderr = hookRun(t, "stopfailure", map[string]any{
+			"session_id":             "s1",
+			"hook_event_name":        "StopFailure",
+			"error":                  "rate_limit",
+			"last_assistant_message": "API Error: Request rejected (429) · The usage limit has been reached",
+		})
+		if code != 0 {
+			t.Fatalf("stopfailure exit %d (stderr=%q)", code, stderr)
+		}
+		st := hookState(t, env)
+		if st["pending:ag-bg"].Pending == nil {
+			t.Fatal("main stopfailure must leave a background agent pending for its own StopFailure")
+		}
+		if rows := hookOutcomes(t, env); len(rows) != 0 {
+			t.Fatalf("outcomes = %+v, want no settlement of a background agent from the main turn", rows)
+		}
+	})
+
+	t.Run("stopfailure-main-requires-session", func(t *testing.T) {
+		env := seedOn(t, "", "tu-sf-unscoped")
+		code, _, stderr := hookRun(t, "stopfailure", map[string]any{
+			"hook_event_name":        "StopFailure",
+			"error":                  "rate_limit",
+			"last_assistant_message": "API Error: Request rejected (429) · The usage limit has been reached",
+		})
+		if code != 0 {
+			t.Fatalf("stopfailure exit %d (stderr=%q)", code, stderr)
+		}
+		if hookState(t, env)["pending:tu-sf-unscoped"].Pending == nil {
+			t.Fatal("stopfailure without a session must not settle an unscoped pending dispatch")
+		}
+		if rows := hookOutcomes(t, env); len(rows) != 0 {
+			t.Fatalf("outcomes = %+v, want no settlement without a session match", rows)
+		}
+	})
+
+	t.Run("stopfailure-without-error-still-fails", func(t *testing.T) {
+		env := seed(t, "tu-sf-bare")
+		code, _, stderr := hookRun(t, "stopfailure", map[string]any{
+			"session_id":      "s1",
+			"hook_event_name": "StopFailure",
+			"is_interrupt":    true,
+		})
+		if code != 0 {
+			t.Fatalf("stopfailure exit %d (stderr=%q)", code, stderr)
+		}
+		if hookState(t, env)["pending:tu-sf-bare"].Pending != nil {
+			t.Fatal("pending:tu-sf-bare not cleared by stopfailure")
+		}
+		rows := hookOutcomes(t, env)
+		if len(rows) != 1 || rows[0].ID != "tu-sf-bare" || rows[0].Failure == "" || rows[0].Failure == "aborted" || rows[0].End == 0 {
+			t.Fatalf("outcomes = %+v, want a failed (not successful or aborted) outcome", rows)
+		}
+	})
+
+	t.Run("stopfailure-ignores-interrupt", func(t *testing.T) {
+		env := seed(t, "tu-sf-int")
+		code, _, stderr := hookRun(t, "stopfailure", map[string]any{
+			"session_id":             "s1",
+			"hook_event_name":        "StopFailure",
+			"is_interrupt":           true,
+			"error":                  "rate_limit",
+			"last_assistant_message": "API Error: Request rejected (429) · The usage limit has been reached",
+		})
+		if code != 0 {
+			t.Fatalf("stopfailure exit %d (stderr=%q)", code, stderr)
+		}
+		st := hookState(t, env)
+		if st["pending:tu-sf-int"].Pending != nil {
+			t.Fatal("pending:tu-sf-int not cleared by stopfailure")
+		}
+		if rec := st[key]; rec.Until == 0 || rec.Failures != 1 {
+			t.Fatalf("state[%s] = %+v, want quota backoff even when is_interrupt is set", key, rec)
+		}
+		rows := hookOutcomes(t, env)
+		if len(rows) != 1 || rows[0].ID != "tu-sf-int" || rows[0].Failure != "quota" || rows[0].End == 0 {
+			t.Fatalf("outcomes = %+v, want quota failure, never aborted", rows)
+		}
+	})
+
+	t.Run("stopfailure-separates-error-and-message", func(t *testing.T) {
+		env := seed(t, "tu-sf-sep")
+		code, _, stderr := hookRun(t, "stopfailure", map[string]any{
+			"session_id":             "s1",
+			"hook_event_name":        "StopFailure",
+			"error":                  "server_error",
+			"last_assistant_message": "500 Internal Server Error.",
+		})
+		if code != 0 {
+			t.Fatalf("stopfailure exit %d (stderr=%q)", code, stderr)
+		}
+		if rec := hookState(t, env)[key]; rec.Until == 0 || rec.Failures != 1 {
+			t.Fatalf("state[%s] = %+v, want transient backoff from adjacent error/message fields", key, rec)
+		}
+		rows := hookOutcomes(t, env)
+		if len(rows) != 1 || rows[0].ID != "tu-sf-sep" || rows[0].Failure != "transient" {
+			t.Fatalf("outcomes = %+v, want single transient failure", rows)
+		}
+	})
+
+	t.Run("stopfailure-message-classifies", func(t *testing.T) {
+		env := seed(t, "tu-sf-msg")
+		code, _, stderr := hookRun(t, "stopfailure", map[string]any{
+			"session_id":             "s1",
+			"hook_event_name":        "StopFailure",
+			"error":                  "server_error",
+			"last_assistant_message": "API Error: 500 Internal server error.",
+		})
+		if code != 0 {
+			t.Fatalf("stopfailure exit %d (stderr=%q)", code, stderr)
+		}
+		if rec := hookState(t, env)[key]; rec.Until == 0 || rec.Failures != 1 {
+			t.Fatalf("state[%s] = %+v, want transient backoff from last_assistant_message", key, rec)
+		}
+		rows := hookOutcomes(t, env)
+		if len(rows) != 1 || rows[0].ID != "tu-sf-msg" || rows[0].Failure != "transient" {
+			t.Fatalf("outcomes = %+v, want single transient failure", rows)
+		}
+	})
+}
+
+func TestHookPluginRegistersStopFailure(t *testing.T) {
+	b, err := os.ReadFile("../share/claude-plugin-router/hooks/hooks.json")
+	if err != nil {
+		t.Fatalf("read router plugin hooks: %v", err)
+	}
+	var cfg struct {
+		Hooks map[string][]struct {
+			Hooks []struct {
+				Command string `json:"command"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatalf("decode router plugin hooks: %v", err)
+	}
+	found := false
+	for _, group := range cfg.Hooks["StopFailure"] {
+		for _, h := range group.Hooks {
+			if strings.Contains(h.Command, "cli router hook stopfailure") {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("router plugin must register a StopFailure hook calling `cli router hook stopfailure`")
+	}
 }
 
 func TestHookResumedAgent(t *testing.T) {
