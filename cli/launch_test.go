@@ -958,7 +958,47 @@ func TestMain(m *testing.M) {
 	}
 	testStateRoot = root
 	os.Setenv("XDG_STATE_HOME", root)
-	os.Exit(m.Run())
+	// GH-2138: dispatch's secureDirs reads paths.Home() before a fixture's
+	// own assertions, so a legacy ~/.claude-profiles link in the operator's
+	// home — a refusal that is right for that real home — made every
+	// dispatch-style fixture that pinned no HOME die there, on exactly the
+	// machines still carrying one. A fresh harness process pins a private
+	// home here; a fixture's own t.Setenv("HOME", …) still answers for its
+	// test. The pin is one decision per fresh process: a child keeps an
+	// inherited HOME only on the harness token pair written and exported
+	// together (harnessHomeVouched), so a stray CCMORPH_TEST_HOME in the
+	// operator's environment — even one naming the incoming HOME — never
+	// lets a fresh run consult that home; helpers hand a home down with
+	// vouchHome.
+	pinnedHome := ""
+	if !harnessHomeVouched() {
+		// The pin moves a fixture's home, not the compiler's cache: tests
+		// that compile (a stub driver, a parity build) inherit this home, and
+		// HOME-relative Go resolution following it into an empty tree would
+		// rebuild the world, or fail outright where downloads are refused.
+		// Resolve the toolchain's own view once, while the operator's home is
+		// still readable, and hand those answers down explicitly.
+		for _, kv := range goEnvForPin() {
+			name, value, _ := strings.Cut(kv, "=")
+			os.Setenv(name, value)
+		}
+		pinnedHome, err = os.MkdirTemp("", "ccmorph-home.")
+		if err != nil {
+			panic(err)
+		}
+		nonce, err := writeHarnessHome(pinnedHome)
+		if err != nil {
+			panic(err)
+		}
+		os.Setenv("CCMORPH_TEST_HOME", pinnedHome)
+		os.Setenv("CCMORPH_TEST_HOME_NONCE", nonce)
+		os.Setenv("HOME", pinnedHome)
+	}
+	rc := m.Run()
+	if pinnedHome != "" {
+		os.RemoveAll(pinnedHome)
+	}
+	os.Exit(rc)
 }
 
 // The holder is this test binary under the name ccmorph-core running util's
