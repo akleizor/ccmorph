@@ -31,7 +31,7 @@ func transcriptPermissionModeOf(r *ordjson.Obj) (string, bool) {
 // ResumePermissionMode is the permission mode a transcript's session last ran
 // in, read from the last 256 KiB first (matching TranscriptModel's bound) and
 // falling back to the whole transcript only when the tail holds no mode record.
-// Same-owner regular-file rules match transcript() (#410).
+// Both paths read only a same-owner regular file (#410).
 func ResumePermissionMode(path string) (mode string, ok bool) {
 	b, real, full, ok := readTranscriptTail(path)
 	if !ok {
