@@ -38,6 +38,7 @@ type Config struct {
 	UserAgent      string       `json:"user_agent,omitempty"`
 	AffinityHeader string       `json:"affinity_header,omitempty"`
 	RequestRetry   int          `json:"request_retry,omitempty"`
+	TransportRetry int          `json:"transport_retry,omitempty"`
 	Models         []ModelRoute `json:"models"`
 }
 
@@ -111,6 +112,9 @@ func buildSnapshot(old *snapshot, cfg Config, requireLoopback bool) (*snapshot, 
 	c := &snapshot{Config: cfg, routes: make(map[string]ModelRoute, len(cfg.Models))}
 	if c.RequestRetry == 0 {
 		c.RequestRetry = 3
+	}
+	if c.TransportRetry == 0 {
+		c.TransportRetry = DefaultTransportRetry
 	}
 	if c.OpenAIBase == "" {
 		c.OpenAIBase = ctxwindow.APIURL(c.Upstream, "/v1")
@@ -445,8 +449,13 @@ type readCloser struct {
 }
 
 const (
-	forwardRetryBase = 250 * time.Millisecond
-	forwardRetryCap  = 5 * time.Second
+	// DefaultTransportRetry bounds pre-stream transport/proxy retries. With
+	// 250 ms..5 s exponential backoff, 12 retries span ~43 s — clearing proxy
+	// fast-fail holds and brief tunnel or daemon reconnects while canceling
+	// immediately when the caller's request context ends.
+	DefaultTransportRetry = 12
+	forwardRetryBase      = 250 * time.Millisecond
+	forwardRetryCap       = 5 * time.Second
 )
 
 var forwardRetrySleep = func(ctx context.Context, d time.Duration) bool {
@@ -493,7 +502,8 @@ func forwardRetryDelay(h http.Header, attempt int) time.Duration {
 // Peek before committing downstream headers: a connection dropped immediately
 // after the gateway's 200 is still a pre-stream transport failure.
 func (c *snapshot) forward(r *http.Request, target, dialect string, payload []byte) (*http.Response, error) {
-	for attempt := 0; ; attempt++ {
+	httpAttempts, transportAttempts := 0, 0
+	for {
 		req, err := http.NewRequestWithContext(r.Context(), "POST", target, bytes.NewReader(payload))
 		if err != nil {
 			return nil, err
@@ -554,7 +564,7 @@ func (c *snapshot) forward(r *http.Request, target, dialect string, payload []by
 				nonRetryable := shim.IsNonRetryableError(code, errBody)
 				ra, hasRA := parseRetryAfterHeader(resp.Header)
 				longLockout := hasRA && ra > forwardRetryCap
-				if nonRetryable || longLockout || attempt >= c.RequestRetry {
+				if nonRetryable || longLockout || httpAttempts >= c.RequestRetry {
 					if nonRetryable {
 						resp.Header.Set(shim.ShouldRetryHeader, "false")
 					}
@@ -563,7 +573,7 @@ func (c *snapshot) forward(r *http.Request, target, dialect string, payload []by
 				}
 				retryHdr = resp.Header
 				resp.Body.Close()
-			} else if attempt >= c.RequestRetry || shim.RetryForbidden(resp.Header) || (code != 408 && code != 429 && code < 500) {
+			} else if httpAttempts >= c.RequestRetry || shim.RetryForbidden(resp.Header) || (code != 408 && code != 429 && code < 500) {
 				return resp, nil
 			} else {
 				retryHdr = resp.Header
@@ -574,10 +584,21 @@ func (c *snapshot) forward(r *http.Request, target, dialect string, payload []by
 		if r.Context().Err() != nil {
 			return nil, r.Context().Err()
 		}
-		if attempt >= c.RequestRetry {
-			return nil, err
+		var delay time.Duration
+		if err != nil {
+			// Evict pooled idle sockets so the next attempt dials a fresh tunnel
+			// instead of reusing half-open connections left behind by a network drop.
+			c.client.CloseIdleConnections()
+			if transportAttempts >= c.TransportRetry {
+				return nil, err
+			}
+			delay = forwardRetryDelay(nil, transportAttempts)
+			transportAttempts++
+		} else {
+			delay = forwardRetryDelay(retryHdr, httpAttempts)
+			httpAttempts++
 		}
-		if !forwardRetrySleep(r.Context(), forwardRetryDelay(retryHdr, attempt)) {
+		if !forwardRetrySleep(r.Context(), delay) {
 			return nil, r.Context().Err()
 		}
 	}

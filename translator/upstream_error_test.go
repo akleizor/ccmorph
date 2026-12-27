@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -44,12 +45,13 @@ func TestUpstreamConnectFailureNamesUpstreamAndProxyCause(t *testing.T) {
 			const proxySecret = "proxy-secret-value"
 			s := &server{path: filepath.Join(t.TempDir(), "config.json")}
 			publish(t, s, Config{
-				Host:         "127.0.0.1",
-				APIKey:       "test-key",
-				Upstream:     "https://alice:" + upstreamSecret + "@gateway.example.test:18443",
-				ProxyURL:     "http://bob:" + proxySecret + "@" + proxyAddr,
-				Models:       []ModelRoute{{Name: "gemini-4-neon", Dialect: "anthropic"}},
-				RequestRetry: 1,
+				Host:           "127.0.0.1",
+				APIKey:         "test-key",
+				Upstream:       "https://alice:" + upstreamSecret + "@gateway.example.test:18443",
+				ProxyURL:       "http://bob:" + proxySecret + "@" + proxyAddr,
+				Models:         []ModelRoute{{Name: "gemini-4-neon", Dialect: "anthropic"}},
+				RequestRetry:   1,
+				TransportRetry: 1,
 			})
 
 			body := `{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"}],"max_tokens":16}`
@@ -135,4 +137,170 @@ func TestNativeGeminiThinkingAndCachePreservedAcrossTransportRetry(t *testing.T)
 	if got != payload {
 		t.Fatalf("retried payload changed:\ngot  %s\nwant %s", got, payload)
 	}
+}
+
+// Pre-stream transport failures (dropped socket before response bytes, proxy
+// CONNECT 502 during a brief fast-fail hold or tunnel reconnect) must use the
+// dedicated TransportRetry budget without burning HTTP status retries, and must
+// still cancel immediately when the caller's context ends.
+func TestTransportRetryRidesOutTransientOutageBeyondHTTPBudget(t *testing.T) {
+	t.Run("recovers after outage longer than RequestRetry and keeps HTTP retry budget", func(t *testing.T) {
+		var slept []time.Duration
+		origSleep := forwardRetrySleep
+		forwardRetrySleep = func(ctx context.Context, d time.Duration) bool {
+			slept = append(slept, d)
+			return ctx.Err() == nil
+		}
+		t.Cleanup(func() { forwardRetrySleep = origSleep })
+
+		const payload = `{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"}],"max_tokens":16}`
+		var calls atomic.Int32
+		var got string
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			// First 5 attempts drop the socket before sending any response (transport errors),
+			// exceeding RequestRetry (3) and spanning > 2 s of backoff.
+			if n <= 5 {
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						conn.Close()
+						return
+					}
+				}
+				t.Errorf("ResponseWriter did not support Hijack")
+				return
+			}
+			// 6th attempt reaches upstream but gets 503 — must still have HTTP retry budget.
+			if n == 6 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				io.WriteString(w, `{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`)
+				return
+			}
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read body: %v", err)
+			}
+			got = string(b)
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"id":"msg_ok","type":"message","role":"assistant","content":[],"usage":{"input_tokens":1}}`)
+		}))
+		defer gw.Close()
+
+		s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+		publish(t, s, Config{
+			Host:         "127.0.0.1",
+			APIKey:       "test-key",
+			Upstream:     gw.URL,
+			Models:       []ModelRoute{{Name: "gemini-4-neon", Dialect: "anthropic"}},
+			RequestRetry: 3, // TransportRetry omitted -> DefaultTransportRetry (12)
+		})
+		r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(payload))
+		r.Header.Set("X-Api-Key", "test-key")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+		}
+		if calls.Load() != 7 {
+			t.Fatalf("calls = %d, want 7 (5 transport drops + 1 HTTP 503 + 1 OK)", calls.Load())
+		}
+		wantSleeps := []time.Duration{
+			250 * time.Millisecond,
+			500 * time.Millisecond,
+			1 * time.Second,
+			2 * time.Second,
+			4 * time.Second,
+			250 * time.Millisecond, // HTTP 503 starts its own backoff ladder
+		}
+		if !slices.Equal(slept, wantSleeps) {
+			t.Fatalf("slept = %v, want %v", slept, wantSleeps)
+		}
+		if got != payload {
+			t.Fatalf("payload changed after retries:\ngot  %s\nwant %s", got, payload)
+		}
+	})
+
+	t.Run("persistent proxy outage exhausts DefaultTransportRetry and names cause", func(t *testing.T) {
+		var slept []time.Duration
+		origSleep := forwardRetrySleep
+		forwardRetrySleep = func(ctx context.Context, d time.Duration) bool {
+			slept = append(slept, d)
+			return ctx.Err() == nil
+		}
+		t.Cleanup(func() { forwardRetrySleep = origSleep })
+
+		var connects atomic.Int32
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			connects.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer proxy.Close()
+
+		s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+		publish(t, s, Config{
+			Host:         "127.0.0.1",
+			APIKey:       "test-key",
+			Upstream:     "https://gateway.example.test:18443",
+			ProxyURL:     proxy.URL,
+			Models:       []ModelRoute{{Name: "gemini-4-neon", Dialect: "anthropic"}},
+			RequestRetry: 3, // TransportRetry omitted -> DefaultTransportRetry (12)
+		})
+		r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"}],"max_tokens":16}`))
+		r.Header.Set("X-Api-Key", "test-key")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+
+		if w.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+		}
+		if connects.Load() != DefaultTransportRetry+1 {
+			t.Fatalf("connects = %d, want %d", connects.Load(), DefaultTransportRetry+1)
+		}
+		if len(slept) != DefaultTransportRetry {
+			t.Fatalf("sleeps = %d, want %d", len(slept), DefaultTransportRetry)
+		}
+		var total time.Duration
+		for _, d := range slept {
+			total += d
+		}
+		if total < 40*time.Second {
+			t.Fatalf("total transport retry window = %v, want >= 40s to clear proxy holds and brief tunnel reconnects", total)
+		}
+	})
+
+	t.Run("context cancel aborts transport backoff immediately", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		origSleep := forwardRetrySleep
+		forwardRetrySleep = func(c context.Context, d time.Duration) bool {
+			cancel()
+			return origSleep(c, d)
+		}
+		t.Cleanup(func() { forwardRetrySleep = origSleep })
+
+		var connects atomic.Int32
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			connects.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer proxy.Close()
+
+		s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+		publish(t, s, Config{
+			Host:     "127.0.0.1",
+			APIKey:   "test-key",
+			Upstream: "https://gateway.example.test:18443",
+			ProxyURL: proxy.URL,
+			Models:   []ModelRoute{{Name: "gemini-4-neon", Dialect: "anthropic"}},
+		})
+		r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"hi"}],"max_tokens":16}`)).WithContext(ctx)
+		r.Header.Set("X-Api-Key", "test-key")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+
+		if connects.Load() != 1 {
+			t.Fatalf("connects = %d, want 1 after context cancel", connects.Load())
+		}
+	})
 }
