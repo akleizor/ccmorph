@@ -1,13 +1,6 @@
-// Package agyadapter serves the Anthropic Messages API from the Antigravity
-// `agy` CLI, so a ccmorph profile can route Claude Code, the router and Remote
-// Control at agy with full tool calling, effort, token counting, streaming,
-// error mapping, and model-catalogue caching.
-//
-// Every HTTP request runs over `agy acp --stdio` as native ACP JSON-RPC turns
-// (including multimodal images and binary documents). agy's answer becomes an
-// Anthropic message (with tool_use blocks when the caller supplied tools). A
-// streaming client reads agy's own deltas as they are written; its terminal
-// result closes the stream with the turn's usage.
+// Package agyadapter serves the Anthropic Messages API over `agy acp --stdio`,
+// keeping all traffic on the official Antigravity CLI with tool calling,
+// streaming, multimodal attachments, effort mapping, and in-memory session reuse.
 package agyadapter
 
 import (
@@ -24,10 +17,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -37,13 +28,9 @@ import (
 
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
-	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
-// Model is one row of `agy models` in the listing's own shape: the id a
-// request names, its display name, the endpoint this adapter serves, and the
-// observed context window once reported by ACP usage_update.size.
 type Model struct {
 	ID                 string   `json:"id"`
 	Object             string   `json:"object"`
@@ -52,7 +39,6 @@ type Model struct {
 	ContextWindow      int      `json:"context_window,omitempty"`
 }
 
-// Result is the terminal result event of one agy turn.
 type Result struct {
 	ConversationID string `json:"conversation_id"`
 	Status         string `json:"status"`
@@ -70,45 +56,29 @@ type Result struct {
 	} `json:"usage"`
 }
 
-// Server answers Anthropic requests from agy turns. Agy is the CLI to run,
-// Key (when set) must match the caller's x-api-key or bearer token, WorkDir
-// (when set) isolates agy's working directory from the bridge daemon,
-// SessionStorePath persists opaque session metadata across restarts, and
-// AppendClientSystem opts out of native agy system-prompt mode by forwarding
-// Claude Code's built-in identity and harness prompt blocks verbatim.
 type Server struct {
 	Agy                string
 	Key                string
 	WorkDir            string
 	ModelsTTL          time.Duration
-	SessionStorePath   string
-	PathLog            io.Writer
 	BinaryID           string
 	AppendClientSystem bool
 
-	mu                 sync.Mutex
-	cachedModels       []Model
-	knownModels        map[string]bool
-	effortVariants     map[string]string // effort-suffixed model ID -> bare base ID
-	modelsAt           time.Time
-	modelsInflight     chan struct{}
-	modelWindows       map[string]int
-	modelWindowsLoaded bool
-	modelWindowsPath   string
-	modelWindowsSaveMu sync.Mutex
+	mu             sync.Mutex
+	cachedModels   []Model
+	knownModels    map[string]bool
+	effortVariants map[string]string
+	modelsAt       time.Time
+	modelsInflight chan struct{}
+	modelWindows   map[string]int
 
-	pool acpPool
-
+	runner     acpRunner
 	inFlight   atomic.Int64
 	lastActive atomic.Int64
 }
 
-func (s *Server) touchActivity() {
-	s.lastActive.Store(time.Now().UnixNano())
-}
+func (s *Server) touchActivity() { s.lastActive.Store(time.Now().UnixNano()) }
 
-// Activity returns the count of active non-health requests and the last
-// recorded activity timestamp (falling back to zero time if none yet).
 func (s *Server) Activity() (inFlight int64, lastActive time.Time) {
 	inFlight = s.inFlight.Load()
 	if ns := s.lastActive.Load(); ns > 0 {
@@ -129,89 +99,9 @@ func (s *Server) trackActivity(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// Prewarm boots the shared multiplexed ACP client through initialize and a
-// warm-up session/new so the first user turn avoids agy's cold start.
-func (s *Server) Prewarm(ctx context.Context) {
-	s.pool.prewarm(ctx, s.Agy, s.WorkDir)
-}
-
-// BeginShutdown marks the server as shutting down so cancelled turns skip
-// best-effort per-session session/close RPCs ahead of Close() reaping agy.
-func (s *Server) BeginShutdown() {
-	s.pool.shuttingDown.Store(true)
-}
-
-// Close shuts down the shared ACP client process owned by this Server.
-func (s *Server) Close() {
-	s.pool.closeAll()
-}
-
-func (s *Server) modelWindowsCachePath() string {
-	if s.SessionStorePath == "" {
-		return ""
-	}
-	return filepath.Join(filepath.Dir(s.SessionStorePath), ".agy-model-windows.json")
-}
-
-func (s *Server) loadModelWindowsLocked() {
-	path := s.modelWindowsCachePath()
-	if path == "" || (s.modelWindowsLoaded && s.modelWindowsPath == path) {
-		return
-	}
-	s.modelWindowsLoaded = true
-	s.modelWindowsPath = path
-	raw, err := paths.ReadRegularFile(path)
-	if err != nil {
-		return
-	}
-	var disk map[string]int
-	if err := json.Unmarshal(raw, &disk); err != nil || len(disk) == 0 {
-		return
-	}
-	if s.modelWindows == nil {
-		s.modelWindows = make(map[string]int, len(disk))
-	}
-	for k, v := range disk {
-		if k != "" && v > 0 && s.modelWindows[k] == 0 {
-			s.modelWindows[k] = v
-		}
-	}
-}
-
-func (s *Server) saveModelWindows(path string, snap map[string]int) {
-	if path == "" || len(snap) == 0 {
-		return
-	}
-	s.modelWindowsSaveMu.Lock()
-	defer s.modelWindowsSaveMu.Unlock()
-	merged := make(map[string]int, len(snap))
-	if raw, err := paths.ReadRegularFile(path); err == nil {
-		var disk map[string]int
-		if json.Unmarshal(raw, &disk) == nil {
-			for k, v := range disk {
-				if k != "" && v > 0 {
-					merged[k] = v
-				}
-			}
-		}
-	}
-	for k, v := range snap {
-		if k != "" && v > 0 {
-			merged[k] = v
-		}
-	}
-	data, err := json.Marshal(merged)
-	if err != nil {
-		return
-	}
-	_ = paths.AtomicWrite(paths.WriteIn{
-		Path:  path,
-		Temp:  ".agy-model-windows-*.tmp",
-		Data:  data,
-		Mode:  0o600,
-		Mkdir: 0o700,
-	})
-}
+func (s *Server) Prewarm(ctx context.Context) { s.runner.prewarm(ctx, s.Agy, s.WorkDir) }
+func (s *Server) BeginShutdown()              { s.runner.shuttingDown.Store(true) }
+func (s *Server) Close()                      { s.runner.closeAll() }
 
 func (s *Server) effortVariantBaseLocked(model string) (string, bool) {
 	if len(s.knownModels) > 0 {
@@ -233,67 +123,40 @@ func (s *Server) recordContextWindow(model string, size int) {
 		return
 	}
 	s.mu.Lock()
-	s.loadModelWindowsLocked()
 	if s.modelWindows == nil {
 		s.modelWindows = make(map[string]int)
 	}
-	changed := s.modelWindows[model] != size
 	s.modelWindows[model] = size
 	if base, ok := s.effortVariantBaseLocked(model); ok && s.modelWindows[base] == 0 {
 		s.modelWindows[base] = size
-		changed = true
-	}
-	var (
-		path string
-		snap map[string]int
-	)
-	if changed {
-		path = s.modelWindowsCachePath()
-		if path != "" {
-			snap = maps.Clone(s.modelWindows)
-		}
 	}
 	s.mu.Unlock()
-	if path != "" {
-		s.saveModelWindows(path, snap)
-	}
 }
 
 func (s *Server) applyContextWindowsLocked(rows []Model) []Model {
-	s.loadModelWindowsLocked()
 	out := make([]Model, len(rows))
 	copy(out, rows)
-	if len(s.modelWindows) == 0 {
-		return out
-	}
 	for i := range out {
 		if w := s.modelWindows[out[i].ID]; w > 0 {
 			out[i].ContextWindow = w
-		} else if base, ok := s.effortVariantBaseLocked(out[i].ID); ok {
-			if w := s.modelWindows[base]; w > 0 {
-				out[i].ContextWindow = w
-			}
+		} else if base, ok := s.effortVariantBaseLocked(out[i].ID); ok && s.modelWindows[base] > 0 {
+			out[i].ContextWindow = s.modelWindows[base]
 		}
 	}
 	return out
 }
 
-// turnTimeout bounds one turn: an agentic turn may take several minutes, and
-// no caller waits forever.
 const (
-	turnTimeout      = 15 * time.Minute
-	defaultModelsTTL = 5 * time.Minute
-	maxRequestBytes  = 32 << 20 // 32 MiB: covers long Claude Code sessions with 100+ tool schemas
+	turnTimeout         = 15 * time.Minute
+	defaultModelsTTL    = 5 * time.Minute
+	maxRequestBytes     = 32 << 20
+	agyThoughtSignature = "agy-thought"
 )
 
-// Handler routes the Anthropic endpoints Claude Code and ccmorph's readers use.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
-		if s.BinaryID != "" {
-			w.Header().Set(util.CoreIdentityHeader, s.BinaryID)
-			w.Header().Set(util.DriverIdentityHeader, s.BinaryID)
-		}
+		s.setIdentityHeaders(w)
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("/v1/models", s.trackActivity(s.models))
@@ -309,9 +172,13 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
-// authorized is whether the caller may use this endpoint: an empty Key keeps
-// the endpoint open (a loopback test server), a set Key is required on every
-// request as either header Anthropic clients send.
+func (s *Server) setIdentityHeaders(w http.ResponseWriter) {
+	if s.BinaryID != "" {
+		w.Header().Set(util.CoreIdentityHeader, s.BinaryID)
+		w.Header().Set(util.DriverIdentityHeader, s.BinaryID)
+	}
+}
+
 func (s *Server) authorized(r *http.Request) bool {
 	if s.Key == "" {
 		return true
@@ -331,8 +198,10 @@ func (s *Server) modelsTTL() time.Duration {
 	return defaultModelsTTL
 }
 
-// loadModels returns the cached catalogue while fresh, coalescing concurrent
-// cold refreshes into one `agy models` invocation.
+func newAgyModelRow(id, name string) Model {
+	return Model{ID: id, Object: "model", DisplayName: name, SupportedEndpoints: []string{"/v1/messages"}}
+}
+
 func (s *Server) loadModels(ctx context.Context) ([]Model, error) {
 	for {
 		s.mu.Lock()
@@ -370,21 +239,16 @@ func (s *Server) loadModels(ctx context.Context) ([]Model, error) {
 				knownModels[m.ID] = true
 				rows = append(rows, newAgyModelRow(m.ID, m.Name))
 			}
-			// Also expose each effort-suffixed family's bare base id when the
-			// display name carries a matching "(<Level>)" label or multiple
-			// effort variants share that base id, so standalone "-max" models
-			// are never split into bogus bare ids.
 			for _, m := range list {
 				base, ok := util.AgyEffortVariantBase(m, counts)
 				if !ok {
 					continue
 				}
 				effortVariants[m.ID] = base
-				if knownModels[base] {
-					continue
+				if !knownModels[base] {
+					knownModels[base] = true
+					rows = append(rows, newAgyModelRow(base, util.StripAgyEffortLabel(m.Name)))
 				}
-				knownModels[base] = true
-				rows = append(rows, newAgyModelRow(base, util.StripAgyEffortLabel(m.Name)))
 			}
 		}
 
@@ -420,10 +284,7 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "api_error", "agy models failed: "+err.Error())
 		return
 	}
-	if s.BinaryID != "" {
-		w.Header().Set(util.CoreIdentityHeader, s.BinaryID)
-		w.Header().Set(util.DriverIdentityHeader, s.BinaryID)
-	}
+	s.setIdentityHeaders(w)
 	writeJSON(w, http.StatusOK, map[string]any{"data": rows, "has_more": false})
 }
 
@@ -451,15 +312,9 @@ func (s *Server) modelByID(w http.ResponseWriter, r *http.Request) {
 	trimmed := modelid.TrimWindowMarker(id)
 	var matched *Model
 	for i := range rows {
-		if rows[i].ID == id {
+		if rows[i].ID == id || (matched == nil && trimmed != id && rows[i].ID == trimmed) {
 			matched = &rows[i]
-			break
-		}
-	}
-	if matched == nil && trimmed != id {
-		for i := range rows {
-			if rows[i].ID == trimmed {
-				matched = &rows[i]
+			if rows[i].ID == id {
 				break
 			}
 		}
@@ -468,10 +323,7 @@ func (s *Server) modelByID(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found_error", "model not found: "+id)
 		return
 	}
-	if s.BinaryID != "" {
-		w.Header().Set(util.CoreIdentityHeader, s.BinaryID)
-		w.Header().Set(util.DriverIdentityHeader, s.BinaryID)
-	}
+	s.setIdentityHeaders(w)
 	writeJSON(w, http.StatusOK, matched)
 }
 
@@ -491,8 +343,6 @@ type outputConfig struct {
 	Format *outputFormat `json:"format,omitempty"`
 }
 
-// messagesRequest is the Anthropic Messages API request surface this adapter
-// translates into an agy turn.
 type messagesRequest struct {
 	Model         string          `json:"model"`
 	System        any             `json:"system"`
@@ -511,25 +361,7 @@ type message struct {
 	Content any    `json:"content"`
 }
 
-type agyOpts struct {
-	model      string
-	effort     string
-	jsonSchema string
-	workDir    string
-}
-
-func newAgyModelRow(id, name string) Model {
-	return Model{
-		ID:                 id,
-		Object:             "model",
-		DisplayName:        name,
-		SupportedEndpoints: []string{"/v1/messages"},
-	}
-}
-
-func resolveEffortWithFixed(req messagesRequest, fixedEffortModel bool) string {
-	// Effort-suffixed agy model ids already fix the tier; agy rejects combining
-	// them with a conflicting --effort / thought_level setting.
+func resolveEffort(req messagesRequest, fixedEffortModel bool) string {
 	if fixedEffortModel {
 		return ""
 	}
@@ -541,32 +373,28 @@ func resolveEffortWithFixed(req messagesRequest, fixedEffortModel bool) string {
 			return e
 		}
 	}
-	if req.Thinking != nil {
-		if b := req.Thinking.BudgetTokens; b > 0 {
-			switch {
-			case b <= 4096:
-				return "low"
-			case b <= 16384:
-				return "medium"
-			case b <= 32768:
-				return "high"
-			default:
-				return "xhigh"
-			}
+	if req.Thinking != nil && req.Thinking.BudgetTokens > 0 {
+		switch b := req.Thinking.BudgetTokens; {
+		case b <= 4096:
+			return "low"
+		case b <= 16384:
+			return "medium"
+		case b <= 32768:
+			return "high"
+		default:
+			return "xhigh"
 		}
 	}
 	return ""
 }
 
 func resolveJSONSchema(req messagesRequest) string {
-	if req.OutputConfig == nil || req.OutputConfig.Format == nil {
-		return ""
-	}
-	if req.OutputConfig.Format.Type != "json_schema" || len(req.OutputConfig.Format.Schema) == 0 {
+	if req.OutputConfig == nil || req.OutputConfig.Format == nil ||
+		req.OutputConfig.Format.Type != "json_schema" || len(req.OutputConfig.Format.Schema) == 0 {
 		return ""
 	}
 	var compact bytes.Buffer
-	if err := json.Compact(&compact, req.OutputConfig.Format.Schema); err != nil {
+	if json.Compact(&compact, req.OutputConfig.Format.Schema) != nil {
 		return ""
 	}
 	return compact.String()
@@ -580,36 +408,21 @@ func jsonSchemaInstruction(schema string, withTools bool) string {
 	return "Return ONLY raw JSON matching this schema (no markdown fences): " + schema
 }
 
-type preparedTurn struct {
-	model           string
-	effort          string
-	fp              [32]byte
-	baseSys         string
-	sys             string
-	toolFooter      string
-	toolChoiceNote  string
-	messagesPrompt  string
-	prompt          string
-	tag             string
-	tools           []toolDef
-	toolDigests     map[string][32]byte
-	allowed         map[string]bool
-	hasActiveTools  bool
-	disableParallel bool
-	hasJSONSchema   bool
-	cliJSONSchema   string
-	media           []mediaAttachment
-	msgHashes       [][32]byte
+func appendPromptBlock(base, extra string) string {
+	if base == "" {
+		return extra
+	}
+	if extra == "" {
+		return base
+	}
+	return base + "\n\n" + extra
 }
 
-func (pt preparedTurn) sessionConfig() sessionConfig {
-	return sessionConfig{
-		fingerprint: pt.fp,
-		effort:      pt.effort,
-		hasTools:    pt.hasActiveTools,
-		toolTag:     pt.tag,
-		toolDigests: pt.toolDigests,
-	}
+type preparedTurn struct {
+	turnIn          acpTurnInput
+	allowed         map[string]bool
+	disableParallel bool
+	hasJSONSchema   bool
 }
 
 func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) {
@@ -617,107 +430,61 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 	if err != nil {
 		return preparedTurn{}, err
 	}
-	s.pool.store.setPath(s.SessionStorePath)
 	model := modelid.TrimWindowMarker(req.Model)
-	effort := resolveEffortWithFixed(req, s.isFixedEffortModel(model))
-	var pt preparedTurn
-	pt.model = model
-	pt.effort = effort
-	pt.tools = tools
-	pt.toolDigests = buildToolDigests(tools)
-	pt.allowed = allowed
-	pt.disableParallel = effectiveChoice != nil && effectiveChoice.DisableParallelToolUse
+	effort := resolveEffort(req, s.isFixedEffortModel(model))
 	schema := resolveJSONSchema(req)
-	pt.hasJSONSchema = schema != ""
-	pt.baseSys = extractSystemText(req.System, s.AppendClientSystem)
-	// Flatten messages once before selecting the tool tag so we can look up any
-	// persisted session's tool_tag across bridge restarts without flattening twice.
-	bare, media, msgHashes, singleUser := flattenMessages(req.Messages, nil)
-	pt.messagesPrompt = bare
-	pt.media = media
-	pt.msgHashes = msgHashes
+	baseSys := extractSystemText(req.System, s.AppendClientSystem)
+	var media []mediaAttachment
+	bare, msgHashes, singleUser := flattenMessageSlice(req.Messages, &media, nil, true, true)
+
+	in := acpTurnInput{
+		model:          model,
+		effort:         effort,
+		workDir:        s.WorkDir,
+		messagesPrompt: bare,
+		fullMedia:      media,
+		messages:       req.Messages,
+		msgHashes:      msgHashes,
+	}
+	tHash := toolsDigest(tools)
 	if len(tools) > 0 {
 		if schema != "" {
-			pt.baseSys = appendPromptBlock(pt.baseSys, jsonSchemaInstruction(schema, true))
+			baseSys = appendPromptBlock(baseSys, jsonSchemaInstruction(schema, true))
 		}
-		pt.hasActiveTools = true
-		pt.fp = acpSessionFingerprint(model, pt.cliJSONSchema, pt.baseSys)
-		if tag := s.pool.store.preferredToolTag(sessionMatchQuery{
-			cfg:       pt.sessionConfig(),
-			tools:     tools,
-			msgHashes: msgHashes,
-		}); tag != "" {
-			pt.tag = tag
+		in.fp = sessionFingerprint(model, "", baseSys, tHash)
+		if tag := s.runner.preferredToolTag(in.fp, msgHashes); tag != "" {
+			in.toolTag = tag
 		} else {
-			pt.tag = newToolTag()
+			in.toolTag = newToolTag()
 		}
-		pt.sys = appendPromptBlock(formatToolInstructions(pt.tag, tools), pt.baseSys)
-		pt.toolFooter = formatToolFooter(pt.tag, tools)
-		pt.toolChoiceNote = toolChoiceRule(effectiveChoice)
+		in.sys = appendPromptBlock(formatToolInstructions(in.toolTag, tools), baseSys)
+		in.toolFooter = formatToolFooter(in.toolTag, tools)
+		in.toolChoiceNote = toolChoiceRule(effectiveChoice)
 	} else {
-		pt.cliJSONSchema = schema
+		in.jsonSchema = schema
 		if len(req.Tools) > 0 && effectiveChoice != nil && effectiveChoice.Type == "none" {
-			const noToolsNote = "Do not invoke any tools (neither client tools nor your own built-in tools); answer in plain text only."
-			pt.baseSys = appendPromptBlock(noToolsNote, pt.baseSys)
+			baseSys = appendPromptBlock("Do not invoke any tools; answer in plain text only.", baseSys)
 		}
-		pt.sys = pt.baseSys
-		pt.fp = acpSessionFingerprint(model, pt.cliJSONSchema, pt.baseSys)
+		in.sys = baseSys
+		in.fp = sessionFingerprint(model, schema, baseSys, tHash)
 	}
-	pt.prompt = formatFullPrompt(pt.sys, pt.messagesPrompt, singleUser)
-	fullFooter := appendPromptBlock(pt.toolFooter, pt.toolChoiceNote)
-	if fullFooter != "" {
-		if pt.prompt != "" {
-			pt.prompt += "\n\n" + fullFooter
+	in.fullPrompt = formatFullPrompt(in.sys, bare, singleUser)
+	if footer := appendPromptBlock(in.toolFooter, in.toolChoiceNote); footer != "" {
+		if in.fullPrompt != "" {
+			in.fullPrompt += "\n\n" + footer
 		}
-		if pt.messagesPrompt != "" {
-			pt.messagesPrompt += "\n\n" + fullFooter
+		if in.messagesPrompt != "" {
+			in.messagesPrompt += "\n\n" + footer
 		}
 	}
-	return pt, nil
+	return preparedTurn{
+		turnIn:          in,
+		allowed:         allowed,
+		disableParallel: effectiveChoice != nil && effectiveChoice.DisableParallelToolUse,
+		hasJSONSchema:   schema != "",
+	}, nil
 }
 
-func digestMessageParts(role, text string, media []mediaAttachment) [32]byte {
-	h := sha256.New()
-	h.Write([]byte(role))
-	h.Write([]byte{0})
-	h.Write([]byte(text))
-	for _, a := range media {
-		h.Write([]byte{0})
-		h.Write([]byte(a.kind))
-		h.Write([]byte{0})
-		h.Write([]byte(a.mediaType))
-		h.Write([]byte{0})
-		h.Write([]byte(a.payload))
-	}
-	var sum [32]byte
-	h.Sum(sum[:0])
-	return sum
-}
-
-func roleOf(m message) string {
-	if m.Role == "" {
-		return "user"
-	}
-	return m.Role
-}
-
-func messageDigest(m message) [32]byte {
-	var media []mediaAttachment
-	text := strings.TrimSpace(flattenContent(m.Content, &media, nil))
-	return digestMessageParts(roleOf(m), text, media)
-}
-
-func assistantBlocksDigest(blocks []map[string]any) [32]byte {
-	content := make([]any, len(blocks))
-	for i, b := range blocks {
-		content[i] = b
-	}
-	return messageDigest(message{Role: "assistant", Content: content})
-}
-
-// decodeRequestJSON reads an Anthropic JSON request body, transparently
-// decompressing Content-Encoding: gzip / x-gzip / deflate (matching the codings
-// agentproxy preserves and re-encodes for Remote Control) under maxRequestBytes.
 func decodeRequestJSON(r *http.Request, dst any) (int, string, error) {
 	var codings []string
 	for _, v := range r.Header.Values("Content-Encoding") {
@@ -789,11 +556,14 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	if est, ok := s.pool.store.estimateCalibrated(pt, req.Messages); ok {
-		writeJSON(w, http.StatusOK, map[string]int{"input_tokens": est})
-		return
+	est := max(1, (len(pt.turnIn.fullPrompt)+3)/4)
+	for _, m := range pt.turnIn.fullMedia {
+		if m.kind == "image" {
+			est += 1600
+		} else {
+			est += max(256, len(m.payload)/16)
+		}
 	}
-	est := estimateTokens(pt.prompt, pt.media)
 	writeJSON(w, http.StatusOK, map[string]int{"input_tokens": est})
 }
 
@@ -816,49 +586,24 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	if len(req.Messages) == 0 || (pt.messagesPrompt == "" && len(pt.media) == 0) {
+	if len(req.Messages) == 0 || (pt.turnIn.messagesPrompt == "" && len(pt.turnIn.fullMedia) == 0) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "request carries no messages")
 		return
-	}
-	opts := agyOpts{
-		model:      pt.model,
-		effort:     pt.effort,
-		jsonSchema: pt.cliJSONSchema,
-		workDir:    s.WorkDir,
-	}
-	turnIn := acpTurnInput{
-		opts:           opts,
-		cfg:            pt.sessionConfig(),
-		sys:            pt.sys,
-		messagesPrompt: pt.messagesPrompt,
-		fullPrompt:     pt.prompt,
-		fullMedia:      pt.media,
-		tools:          pt.tools,
-		msgHashes:      pt.msgHashes,
-		messages:       req.Messages,
-		toolFooter:     pt.toolFooter,
-		toolChoiceNote: pt.toolChoiceNote,
-		pathLog:        s.PathLog,
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
 	defer cancel()
 	emitThinking := req.Thinking != nil && req.Thinking.Type != "disabled" && req.Thinking.Display != "omitted"
 	id := "msg_" + randHex(12)
+
 	if req.Stream {
-		// One event stream written as agy produces the answer: thinking streams
-		// live via thinking_delta, prose streams live, and tool calls buffer
-		// until </tag> so only validated tool_use blocks are emitted (with
-		// periodic SSE ping keepalives while buffering large arguments).
-		turn := newStreamTurn(w, id, req.Model, pt.tag, pt.allowed, req.StopSequences, emitThinking)
-		turn.disableParallel = pt.disableParallel
-		turn.stripJSONFence = pt.hasJSONSchema
+		turn := newStreamTurn(w, id, req.Model, pt.turnIn.toolTag, pt.allowed, req.StopSequences, emitThinking, pt.disableParallel, pt.hasJSONSchema)
 		var (
 			stopReason string
 			stopSeq    any
 		)
-		res, err := s.pool.run(ctx, s.Agy, turnIn, turn.thought, turn.delta, turn.isStopped, turn.ping, func(res Result) ([32]byte, bool) {
+		res, err := s.runner.run(ctx, s.Agy, pt.turnIn, turn.thought, turn.delta, turn.isStopped, turn.ping, func(res Result) ([32]byte, bool) {
 			if res.ContextWindow > 0 {
-				s.recordContextWindow(pt.model, res.ContextWindow)
+				s.recordContextWindow(pt.turnIn.model, res.ContextWindow)
 			}
 			stopReason, stopSeq = turn.finishBlocks(res)
 			return messageDigest(message{Role: "assistant", Content: turn.emitted}), !turn.stopped && !turn.droppedExtraTool && !turn.parser.droppedUnclosedTag
@@ -870,15 +615,20 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 		turn.finishMessage(res, stopReason, stopSeq)
 		return
 	}
+
 	var respMsg map[string]any
-	_, err = s.pool.run(ctx, s.Agy, turnIn, nil, nil, nil, nil, func(res Result) ([32]byte, bool) {
+	_, err = s.runner.run(ctx, s.Agy, pt.turnIn, nil, nil, nil, nil, func(res Result) ([32]byte, bool) {
 		if res.ContextWindow > 0 {
-			s.recordContextWindow(pt.model, res.ContextWindow)
+			s.recordContextWindow(pt.turnIn.model, res.ContextWindow)
 		}
 		var unrecordable bool
-		respMsg, unrecordable = buildAnthropicMessageWithToolsOpts(id, req.Model, res, pt.tag, pt.allowed, req.StopSequences, emitThinking, pt.disableParallel, pt.hasJSONSchema)
+		respMsg, unrecordable = buildAnthropicMessage(id, req.Model, res, pt.turnIn.toolTag, pt.allowed, req.StopSequences, emitThinking, pt.disableParallel, pt.hasJSONSchema)
 		blocks, _ := respMsg["content"].([]map[string]any)
-		return assistantBlocksDigest(blocks), !unrecordable
+		content := make([]any, len(blocks))
+		for i, b := range blocks {
+			content[i] = b
+		}
+		return messageDigest(message{Role: "assistant", Content: content}), !unrecordable
 	})
 	if err != nil {
 		status, kind := classifyAgyError(err)
@@ -901,20 +651,43 @@ func formatFullPrompt(system, bare string, singleUser bool) string {
 	return "System instructions:\n" + system + "\n\n" + bare
 }
 
-// flattenMessageSlice renders msgs into text while appending extracted base64
-// media to *media (when non-nil). When allowSingleUserBare is true and msgs is
-// one user turn, the leading "user: " prefix is omitted; seeded transcripts
-// pass false so role labels stay explicit and deterministic across resume/fork.
-// When markTrailingPrefill is true and the final message has role "assistant",
-// it is wrapped as an explicit <assistant_prefill> continuation cue instead of
-// an already-completed history line.
+func roleOf(m message) string {
+	if m.Role == "" {
+		return "user"
+	}
+	return m.Role
+}
+
+func digestMessageParts(role, text string, media []mediaAttachment) [32]byte {
+	h := sha256.New()
+	h.Write([]byte(role))
+	h.Write([]byte{0})
+	h.Write([]byte(text))
+	for _, a := range media {
+		h.Write([]byte{0})
+		h.Write([]byte(a.kind))
+		h.Write([]byte{0})
+		h.Write([]byte(a.mediaType))
+		h.Write([]byte{0})
+		h.Write([]byte(a.payload))
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func messageDigest(m message) [32]byte {
+	var media []mediaAttachment
+	return digestMessageParts(roleOf(m), strings.TrimSpace(flattenContent(m.Content, &media, nil)), media)
+}
+
 func flattenMessageSlice(msgs []message, media *[]mediaAttachment, toolNames map[string]string, allowSingleUserBare, markTrailingPrefill bool) (string, [][32]byte, bool) {
 	var (
 		b       strings.Builder
 		digests [][32]byte
 	)
 	if toolNames == nil && allowSingleUserBare {
-		digests = make([][32]byte, len(msgs), len(msgs)+1)
+		digests = make([][32]byte, len(msgs))
 	}
 	singleUser := allowSingleUserBare && len(msgs) == 1 && roleOf(msgs[0]) == "user"
 	for i, m := range msgs {
@@ -939,7 +712,7 @@ func flattenMessageSlice(msgs []message, media *[]mediaAttachment, toolNames map
 			continue
 		}
 		if markTrailingPrefill && i == len(msgs)-1 && role == "assistant" {
-			b.WriteString(formatAssistantPrefill(text) + "\n\n")
+			b.WriteString("<assistant_prefill>\n" + text + "\n</assistant_prefill>\n\nContinue directly from the assistant prefill above.\n\n")
 			continue
 		}
 		b.WriteString(role + ": " + text + "\n\n")
@@ -947,39 +720,20 @@ func flattenMessageSlice(msgs []message, media *[]mediaAttachment, toolNames map
 	return strings.TrimSpace(b.String()), digests, singleUser
 }
 
-func formatAssistantPrefill(text string) string {
-	return "<assistant_prefill>\n" + text + "\n</assistant_prefill>\n\n" + assistantPrefillCue
-}
-
-// flattenMessages flattens msgs once into the bare messages-only prompt, any
-// extracted media attachments, per-message SHA-256 digests (computed only when
-// toolNames is nil), and whether msgs is a single user turn.
-func flattenMessages(msgs []message, toolNames map[string]string) (bare string, media []mediaAttachment, digests [][32]byte, singleUser bool) {
-	bare, digests, singleUser = flattenMessageSlice(msgs, &media, toolNames, true, true)
-	return bare, media, digests, singleUser
-}
-
-// extractSystemText flattens req.System while stripping Claude Code's per-turn
-// x-anthropic-billing-header block (which rotates cch=/cc_turn_index= on every
-// request and has no meaning to agy, otherwise breaking stateful continuation).
-//
-// When appendClientSystem is false (the default), Claude Code's built-in client
-// identity and harness system prompt blocks are omitted so agy's own native
-// system prompt governs the agent without conflicting identities or duplicate
-// instructions. Custom system prompts (e.g. --system-prompt, compaction, custom
-// subagents, or non-Claude-Code API callers) and all user context in messages
-// (CLAUDE.md, AGENTS.md, skills, MCP instructions) remain intact.
+// extractSystemText flattens req.System, strips per-turn billing headers, and
+// omits Claude Code's built-in identity/harness blocks by default so agy's
+// native system prompt governs the session (unless AppendClientSystem is set).
 func extractSystemText(v any, appendClientSystem bool) string {
 	blocks, isSlice := v.([]any)
 	if !isSlice {
-		return stripBillingHeaderLines(textOf(v))
+		return stripBillingHeaderLines(flattenContent(v, nil, nil))
 	}
 	rawTexts := make([]string, 0, len(blocks))
-	hasBillingHeader := false
+	hasBilling := false
 	for _, blk := range blocks {
-		t := textOf([]any{blk})
+		t := flattenContent([]any{blk}, nil, nil)
 		if strings.Contains(t, "x-anthropic-billing-header:") {
-			hasBillingHeader = true
+			hasBilling = true
 		}
 		rawTexts = append(rawTexts, t)
 	}
@@ -989,10 +743,10 @@ func extractSystemText(v any, appendClientSystem bool) string {
 		if cleaned == "" {
 			continue
 		}
-		if !appendClientSystem && hasBillingHeader && (isClaudeCodeIdentityBlock(cleaned) || isClaudeCodeHarnessBlock(cleaned)) {
+		if !appendClientSystem && hasBilling && (isClaudeCodeIdentityBlock(cleaned) || isClaudeCodeHarnessBlock(cleaned)) {
 			continue
 		}
-		if appendClientSystem && hasBillingHeader {
+		if appendClientSystem && hasBilling {
 			cleaned = util.SanitizeAntigravityText(cleaned)
 		}
 		kept = append(kept, cleaned)
@@ -1004,22 +758,18 @@ func stripBillingHeaderLines(raw string) string {
 	if !strings.Contains(raw, "x-anthropic-billing-header:") {
 		return strings.TrimSpace(raw)
 	}
-	lines := strings.Split(raw, "\n")
-	kept := make([]string, 0, len(lines))
-	for _, line := range lines {
-		if strings.HasPrefix(strings.TrimSpace(line), "x-anthropic-billing-header:") {
-			continue
+	var kept []string
+	for _, line := range strings.Split(raw, "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "x-anthropic-billing-header:") {
+			kept = append(kept, line)
 		}
-		kept = append(kept, line)
 	}
 	return strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
 func isClaudeCodeIdentityBlock(s string) bool {
-	if len(s) >= 300 || strings.ContainsRune(s, '\n') {
-		return false
-	}
-	return strings.HasPrefix(s, "You are Claude Code") || strings.HasPrefix(s, "You are a Claude agent")
+	return len(s) < 300 && !strings.ContainsRune(s, '\n') &&
+		(strings.HasPrefix(s, "You are Claude Code") || strings.HasPrefix(s, "You are a Claude agent"))
 }
 
 func isClaudeCodeHarnessBlock(s string) bool {
@@ -1029,17 +779,14 @@ func isClaudeCodeHarnessBlock(s string) bool {
 	if !strings.HasPrefix(s, "You are an interactive agent") || len(s) <= 500 {
 		return false
 	}
-	return strings.Contains(s, "# Environment") ||
-		strings.Contains(s, "# Context management") ||
-		strings.Contains(s, "# Memory") ||
-		strings.Contains(s, "Output Style") ||
-		strings.Contains(s, "# Using your tools") ||
-		strings.Contains(s, "# Doing tasks")
+	for _, m := range []string{"# Environment", "# Context management", "# Memory", "Output Style", "# Using your tools", "# Doing tasks"} {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
 }
 
-// toolNamesByUseID indexes tool_use id -> tool name across prior assistant
-// messages so continued delta prompts can label parallel tool_result blocks
-// with their tool name even though agy never saw the adapter-minted toolu_ id.
 func toolNamesByUseID(msgs []message) map[string]string {
 	var m map[string]string
 	for _, msg := range msgs {
@@ -1069,19 +816,6 @@ func toolNamesByUseID(msgs []message) map[string]string {
 	return m
 }
 
-// textOf flattens an Anthropic system value or message content — a string, or
-// content blocks a client sent — into text. Prior tool_use and tool_result
-// blocks preserve their names, ids, error status, and arguments so multi-turn
-// tool loops stay coherent across requests.
-func textOf(v any) string {
-	return flattenContent(v, nil, nil)
-}
-
-// flattenContent renders Anthropic system or message content into text. Prior
-// tool calls stay prose records ("[tool call ...]"); the seeded/handoff
-// preamble tells the model those lines are history, never invocations. Unknown
-// non-thinking blocks leave an explicit omission marker instead of evaporating,
-// so a message whose blocks are all unsupported never becomes an empty request.
 func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string) string {
 	switch x := v.(type) {
 	case nil:
@@ -1093,21 +827,14 @@ func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string
 		for _, raw := range x {
 			block, ok := raw.(map[string]any)
 			if !ok {
-				parts = append(parts, "[unknown content block omitted: not an object]")
+				parts = append(parts, "[unknown content block omitted]")
 				continue
 			}
-			switch block["type"] {
+			typ, _ := block["type"].(string)
+			switch typ {
 			case "text":
 				if t, ok := block["text"].(string); ok {
 					parts = append(parts, t)
-				} else {
-					parts = append(parts, "[text content block omitted: text is not a string]")
-				}
-			case "tool_reference":
-				if name, ok := block["tool_name"].(string); ok && name != "" {
-					parts = append(parts, "[tool reference "+name+"]")
-				} else {
-					parts = append(parts, "[tool reference omitted: missing tool_name]")
 				}
 			case "tool_use":
 				name, _ := block["name"].(string)
@@ -1121,14 +848,10 @@ func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string
 				id, _ := block["tool_use_id"].(string)
 				isErr, _ := block["is_error"].(bool)
 				body := flattenContent(block["content"], media, toolNames)
-				name := ""
-				if id != "" && len(toolNames) > 0 {
-					name = toolNames[id]
-				}
 				var hdr strings.Builder
 				hdr.WriteString("[tool result")
-				if name != "" {
-					hdr.WriteString(" " + name)
+				if id != "" && toolNames[id] != "" {
+					hdr.WriteString(" " + toolNames[id])
 				}
 				if id != "" {
 					hdr.WriteString(" tool_use_id=" + id)
@@ -1141,28 +864,16 @@ func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string
 			case "image":
 				if note, ok := attachBase64Media(block, "image", "image/png", "image", media); ok {
 					parts = append(parts, note)
-					continue
-				}
-				if nestedString(block, "source", "type") == "url" {
-					if u := nestedString(block, "source", "url"); u != "" {
-						parts = append(parts, "[image url: "+u+"]")
-						continue
-					}
-				}
-				if mt := nestedString(block, "source", "media_type"); mt != "" {
-					parts = append(parts, "[image ("+mt+") omitted: base64 source required]")
+				} else if u := nestedString(block, "source", "url"); u != "" {
+					parts = append(parts, "[image url: "+u+"]")
 				} else {
 					parts = append(parts, "[image omitted: base64 source required]")
 				}
 			case "document":
-				prefix := formatDocumentHeader(block)
 				var body string
 				switch nestedString(block, "source", "type") {
 				case "text":
 					body = nestedString(block, "source", "data")
-					if body == "" && prefix == "" {
-						body = "[empty text document]"
-					}
 				case "content":
 					if src, ok := block["source"].(map[string]any); ok {
 						body = flattenContent(src["content"], media, toolNames)
@@ -1170,112 +881,42 @@ func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string
 				case "url":
 					if u := nestedString(block, "source", "url"); u != "" {
 						body = "[document url: " + u + "]"
-					} else {
-						body = "[document omitted: url source missing url]"
 					}
 				default:
 					if note, ok := attachBase64Media(block, "resource", "application/pdf", "document", media); ok {
 						body = note
-					} else if mt := nestedString(block, "source", "media_type"); mt != "" {
-						body = "[document (" + mt + ") omitted: text or base64 source required]"
 					} else {
 						body = "[document omitted: text or base64 source required]"
 					}
 				}
-				parts = append(parts, prefix+body)
+				if title, _ := block["title"].(string); title != "" {
+					body = "[document title=" + title + "]\n" + body
+				}
+				parts = append(parts, body)
 			case "compaction":
-				body := strings.TrimSpace(flattenContent(block["content"], media, toolNames))
-				if body != "" {
+				if body := strings.TrimSpace(flattenContent(block["content"], media, toolNames)); body != "" {
 					parts = append(parts, "[compaction summary]\n"+body)
-				} else {
-					parts = append(parts, "[compaction content block omitted: empty content]")
 				}
 			case "thinking", "redacted_thinking":
-				// Internal model reasoning from an earlier turn is not replayed
-				// as user-visible prompt prose.
 			default:
-				typ, _ := block["type"].(string)
-				switch {
-				case typ == "":
-					parts = append(parts, "[unknown content block omitted: missing type]")
-				case strings.HasSuffix(typ, "_tool_use"):
-					name, _ := block["name"].(string)
-					id, _ := block["id"].(string)
-					srv, _ := block["server_name"].(string)
-					var hdr strings.Builder
-					hdr.WriteString("[" + typ)
-					if name != "" {
-						hdr.WriteString(" " + name)
+				if t, ok := block["text"].(string); ok && t != "" {
+					parts = append(parts, "["+typ+"] "+t)
+				} else if c, ok := block["content"]; ok && c != nil {
+					if body := strings.TrimSpace(flattenContent(c, media, toolNames)); body != "" {
+						parts = append(parts, "["+typ+"] "+body)
 					}
-					if srv != "" {
-						hdr.WriteString(" server=" + srv)
+				} else if typ != "" {
+					s := compactJSON(block)
+					if len(s) > 4096 {
+						s = s[:4096] + "..."
 					}
-					if id != "" {
-						hdr.WriteString(" id=" + id)
-					}
-					if args := compactJSON(block["input"]); args != "" {
-						hdr.WriteString(" " + args)
-					}
-					hdr.WriteString("]")
-					parts = append(parts, hdr.String())
-				case strings.HasSuffix(typ, "_tool_result"):
-					id, _ := block["tool_use_id"].(string)
-					isErr, _ := block["is_error"].(bool)
-					body := flattenContent(block["content"], media, toolNames)
-					name := ""
-					if id != "" && len(toolNames) > 0 {
-						name = toolNames[id]
-					}
-					var hdr strings.Builder
-					hdr.WriteString("[" + typ)
-					if name != "" {
-						hdr.WriteString(" " + name)
-					}
-					if id != "" {
-						hdr.WriteString(" tool_use_id=" + id)
-					}
-					if isErr {
-						hdr.WriteString(" is_error=true")
-					}
-					hdr.WriteString("]")
-					if body != "" {
-						parts = append(parts, hdr.String()+" "+body)
-					} else {
-						parts = append(parts, hdr.String())
-					}
-				default:
-					if t, ok := block["text"].(string); ok && t != "" {
-						parts = append(parts, "["+typ+"] "+t)
-					} else if c, ok := block["content"]; ok && c != nil {
-						if body := strings.TrimSpace(flattenContent(c, media, toolNames)); body != "" {
-							parts = append(parts, "["+typ+"] "+body)
-						} else {
-							parts = append(parts, "["+typ+" "+boundedCompactJSON(block, 4096)+"]")
-						}
-					} else {
-						parts = append(parts, "["+typ+" "+boundedCompactJSON(block, 4096)+"]")
-					}
+					parts = append(parts, "["+typ+" "+s+"]")
 				}
 			}
 		}
 		return strings.Join(parts, "\n")
 	default:
 		return compactJSON(v)
-	}
-}
-
-func formatDocumentHeader(block map[string]any) string {
-	title, _ := block["title"].(string)
-	docCtx, _ := block["context"].(string)
-	switch {
-	case title != "" && docCtx != "":
-		return "[document title=" + title + "] [document context=" + docCtx + "]\n"
-	case title != "":
-		return "[document title=" + title + "]\n"
-	case docCtx != "":
-		return "[document context=" + docCtx + "]\n"
-	default:
-		return ""
 	}
 }
 
@@ -1308,9 +949,6 @@ func compactJSON(v any) string {
 	if v == nil {
 		return ""
 	}
-	// Canonicalize raw JSON (e.g. non-streaming tool_use input) through an
-	// untyped decode so object keys sort identically to the decoded map echoed
-	// back on the follow-up request.
 	if raw, ok := v.(json.RawMessage); ok {
 		var canonical any
 		if json.Unmarshal(raw, &canonical) == nil {
@@ -1324,26 +962,13 @@ func compactJSON(v any) string {
 	return string(out)
 }
 
-func boundedCompactJSON(v any, maxBytes int) string {
-	s := compactJSON(v)
-	if maxBytes > 0 && len(s) > maxBytes {
-		return s[:maxBytes] + "..."
-	}
-	return s
-}
-
-// termGrace is the time a cancelled turn's agy process group gets after SIGTERM
-// before escalating to SIGKILL; killConfirm bounds the wait for ESRCH after
-// SIGKILL. Together they finish well inside util.bridgeStop's 5s SIGTERM window
-// so a bridge retirement confirms the whole child group gone before Serve exits.
 var (
-	termGrace   = 2 * time.Second
-	killConfirm = 1 * time.Second
+	termGrace       = 2 * time.Second
+	killConfirm     = 1 * time.Second
+	ssePingInterval = 5 * time.Second
+	rateLimit429Re  = regexp.MustCompile(`\b(?:http|status|code|error|returned|got)\s*[:=]?\s*429\b|\(429\)|\b429\s*[:,-]?\s*(?:too many|rate|quota|resource)`)
 )
 
-// reapGroup ensures every process left in a cancelled turn's group is gone
-// before returning: if any descendant survived SIGTERM past termGrace, it
-// escalates the whole group to SIGKILL and waits for ESRCH.
 func reapGroup(pgid int, cancelNano int64) {
 	var grace time.Duration
 	if cancelNano > 0 {
@@ -1372,12 +997,6 @@ func waitGroupGone(pgid int, d time.Duration) bool {
 	}
 }
 
-var rateLimit429Re = regexp.MustCompile(`\b(?:http|status|code|error|returned|got)\s*[:=]?\s*429\b|\(429\)|\b429\s*[:,-]?\s*(?:too many|rate|quota|resource)`)
-
-// classifyAgyError maps agy CLI error text and AGY_ERROR JSON codes to the
-// matching Anthropic HTTP status and error type so Claude Code handles rate
-// limits, auth expiry, permissions, bad models, and overload with its native
-// behavior.
 func classifyAgyError(err error) (int, string) {
 	if errors.Is(err, exec.ErrNotFound) {
 		return http.StatusBadGateway, "api_error"
@@ -1408,13 +1027,8 @@ func classifyAgyError(err error) (int, string) {
 		}
 	}
 	low := strings.ToLower(msg)
-	if strings.Contains(low, "resource_exhausted") ||
-		strings.Contains(low, "quota reached") ||
-		strings.Contains(low, "quota exhausted") ||
-		strings.Contains(low, "quota exceeded") ||
-		strings.Contains(low, "rate limit") ||
-		strings.Contains(low, "too many requests") ||
-		rateLimit429Re.MatchString(low) {
+	if strings.Contains(low, "resource_exhausted") || strings.Contains(low, "quota") ||
+		strings.Contains(low, "rate limit") || strings.Contains(low, "too many requests") || rateLimit429Re.MatchString(low) {
 		return http.StatusTooManyRequests, "rate_limit_error"
 	}
 	var rpcErr *acpRPCError
@@ -1422,46 +1036,28 @@ func classifyAgyError(err error) (int, string) {
 		return http.StatusBadRequest, "invalid_request_error"
 	}
 	switch {
-	case strings.Contains(low, "unauthenticated") ||
-		strings.Contains(low, "not logged in"):
+	case strings.Contains(low, "unauthenticated") || strings.Contains(low, "not logged in"):
 		return http.StatusUnauthorized, "authentication_error"
-	case strings.Contains(low, "permission_denied") ||
-		strings.Contains(low, "permission denied"):
+	case strings.Contains(low, "permission_denied") || strings.Contains(low, "permission denied"):
 		return http.StatusForbidden, "permission_error"
-	case strings.Contains(low, "invalid_argument") ||
-		strings.Contains(low, "unknown model") ||
-		strings.Contains(low, "invalid model") ||
-		strings.Contains(low, "is not available") ||
-		strings.Contains(low, "is not offered for") ||
-		strings.Contains(low, "has no \"") ||
-		strings.Contains(low, "prompt is too long") ||
-		strings.Contains(low, "exceed agy limit") ||
-		strings.Contains(low, "context length"):
+	case strings.Contains(low, "invalid_argument") || strings.Contains(low, "unknown model") ||
+		strings.Contains(low, "invalid model") || strings.Contains(low, "is not available") ||
+		strings.Contains(low, "is not offered for") || strings.Contains(low, "prompt is too long") ||
+		strings.Contains(low, "exceed agy limit") || strings.Contains(low, "context length"):
 		return http.StatusBadRequest, "invalid_request_error"
-	case strings.Contains(low, "unavailable") ||
-		strings.Contains(low, "overloaded"):
+	case strings.Contains(low, "unavailable") || strings.Contains(low, "overloaded"):
 		return 529, "overloaded_error"
 	case errors.Is(err, errACPWorkerGone):
 		return http.StatusBadGateway, "api_error"
-	case strings.Contains(low, "not_found") ||
-		strings.Contains(low, "not found"):
+	case strings.Contains(low, "not_found") || strings.Contains(low, "not found"):
 		return http.StatusNotFound, "not_found_error"
 	default:
 		return http.StatusBadGateway, "api_error"
 	}
 }
 
-// agyThoughtSignature is a placeholder Anthropic thinking-block signature
-// required by clients that expect signature_delta on streamed thinking blocks.
-// agy does not support thinking replay, so flattenContent drops thinking blocks
-// from subsequent turns.
-const agyThoughtSignature = "agy-thought"
-
 func usagePayload(res Result) map[string]int {
-	u := map[string]int{
-		"input_tokens":  res.Usage.InputTokens,
-		"output_tokens": res.Usage.OutputTokens,
-	}
+	u := map[string]int{"input_tokens": res.Usage.InputTokens, "output_tokens": res.Usage.OutputTokens}
 	if res.Usage.CacheReadTokens > 0 {
 		u["cache_read_input_tokens"] = res.Usage.CacheReadTokens
 	}
@@ -1471,82 +1067,64 @@ func usagePayload(res Result) map[string]int {
 	return u
 }
 
-func mapUpstreamStopReason(upstream string) string {
+func resolveStopReason(upstream string, toolCount int, matchedStop string) (string, any) {
 	switch upstream {
-	case "max_tokens":
-		return "max_tokens"
+	case "max_tokens", "model_context_window_exceeded":
+		return upstream, nil
 	case "max_turn_requests":
-		return "pause_turn"
-	case "model_context_window_exceeded":
-		return "model_context_window_exceeded"
+		if toolCount > 0 {
+			return "tool_use", nil
+		}
+		return "pause_turn", nil
 	case "refusal":
-		return "refusal"
-	default:
-		return "end_turn"
+		return "refusal", nil
 	}
+	if toolCount > 0 {
+		return "tool_use", nil
+	}
+	if matchedStop != "" {
+		return "stop_sequence", matchedStop
+	}
+	return "end_turn", nil
 }
 
-func buildAnthropicMessageWithToolsOpts(id, model string, res Result, tag string, allowed map[string]bool, stops []string, emitThinking, disableParallel, stripJSONFence bool) (map[string]any, bool) {
+func buildAnthropicMessage(id, model string, res Result, tag string, allowed map[string]bool, stops []string, emitThinking, disableParallel, stripJSONFence bool) (map[string]any, bool) {
 	var (
 		content          []map[string]any
 		curText          strings.Builder
-		postToolWS       strings.Builder
-		hasTextOpen      bool
 		toolCount        int
 		droppedExtraTool bool
 		matchedStop      string
 	)
 	if emitThinking && res.Thought != "" {
-		content = append(content, map[string]any{
-			"type":      "thinking",
-			"thinking":  res.Thought,
-			"signature": agyThoughtSignature,
-		})
+		content = append(content, map[string]any{"type": "thinking", "thinking": res.Thought, "signature": agyThoughtSignature})
 	}
 	flushText := func() {
-		if hasTextOpen {
-			text := curText.String()
-			if stripJSONFence && toolCount == 0 {
-				text = stripJSONCodeFence(text)
-			}
-			content = append(content, map[string]any{"type": "text", "text": text})
-			curText.Reset()
-			hasTextOpen = false
+		if curText.Len() == 0 {
+			return
 		}
+		text := curText.String()
+		curText.Reset()
+		if stripJSONFence && toolCount == 0 {
+			text = stripJSONCodeFence(text)
+		}
+		if toolCount > 0 && strings.TrimSpace(text) == "" {
+			return
+		}
+		content = append(content, map[string]any{"type": "text", "text": text})
 	}
 	handle := func(ev parsedEvent) {
 		switch ev.kind {
 		case parsedEventText:
-			text := ev.text
-			if text == "" {
-				return
-			}
-			if toolCount > 0 && !hasTextOpen {
-				if strings.TrimSpace(text) == "" {
-					postToolWS.WriteString(text)
-					return
-				}
-				if postToolWS.Len() > 0 {
-					text = postToolWS.String() + text
-					postToolWS.Reset()
-				}
-			}
-			hasTextOpen = true
-			curText.WriteString(text)
+			curText.WriteString(ev.text)
 		case parsedEventTool:
 			if disableParallel && toolCount > 0 {
 				droppedExtraTool = true
 				return
 			}
 			flushText()
-			postToolWS.Reset()
 			toolCount++
-			content = append(content, map[string]any{
-				"type":  "tool_use",
-				"id":    ev.call.ID,
-				"name":  ev.call.Name,
-				"input": ev.call.Input,
-			})
+			content = append(content, map[string]any{"type": "tool_use", "id": ev.call.ID, "name": ev.call.Name, "input": ev.call.Input})
 		case parsedEventStop:
 			matchedStop = ev.stop
 		}
@@ -1555,7 +1133,6 @@ func buildAnthropicMessageWithToolsOpts(id, model string, res Result, tag string
 	p.feed(res.Response, handle)
 	p.finish(handle, res.StopReason == "max_tokens")
 	flushText()
-
 	stopReason, stopSeq := resolveStopReason(res.StopReason, toolCount, matchedStop)
 	if len(content) == 0 {
 		content = append(content, map[string]any{"type": "text", "text": ""})
@@ -1578,14 +1155,6 @@ const (
 	blockText
 )
 
-var ssePingInterval = 5 * time.Second
-
-// streamTurn writes one Anthropic event stream as agy produces the turn. Its
-// headers go out with the first emitted block, so a turn that fails before
-// writing anything still answers as a normal JSON error with the right status.
-// Thinking chunks stream via thinking_delta, prose streams via text_delta, and
-// tool calls are parsed by the same incremental responseParser used for batch
-// responses (emitting periodic SSE ping keepalives while buffering inside <tag>).
 type streamTurn struct {
 	w               http.ResponseWriter
 	flush           http.Flusher
@@ -1606,29 +1175,26 @@ type streamTurn struct {
 	stopped          bool
 	matchedStop      string
 	lastWrite        time.Time
-
-	postToolWS    strings.Builder
-	jsonFenceBuf  strings.Builder
-	jsonFenceHeld bool
-	jsonFenceDone bool
-
-	// Emitted non-thinking content blocks recorded so stateful ACP session
-	// tracking computes the exact assistant message digest Claude Code echoes
-	// back on the next turn.
-	emitted []any
-	curText strings.Builder
+	postToolWS       strings.Builder
+	jsonFenceBuf     strings.Builder
+	jsonFenceHeld    bool
+	jsonFenceDone    bool
+	emitted          []any
+	curText          strings.Builder
 }
 
-func newStreamTurn(w http.ResponseWriter, id, model, tag string, allowed map[string]bool, stops []string, emitThinking bool) *streamTurn {
+func newStreamTurn(w http.ResponseWriter, id, model, tag string, allowed map[string]bool, stops []string, emitThinking, disableParallel, stripJSONFence bool) *streamTurn {
 	flush, _ := w.(http.Flusher)
 	return &streamTurn{
-		w:            w,
-		flush:        flush,
-		id:           id,
-		model:        model,
-		emitThinking: emitThinking,
-		parser:       newResponseParser(tag, allowed, stops),
-		lastWrite:    time.Now(),
+		w:               w,
+		flush:           flush,
+		id:              id,
+		model:           model,
+		emitThinking:    emitThinking,
+		disableParallel: disableParallel,
+		stripJSONFence:  stripJSONFence,
+		parser:          newResponseParser(tag, allowed, stops),
+		lastWrite:       time.Now(),
 	}
 }
 
@@ -1660,68 +1226,51 @@ func (s *streamTurn) closeBlock() {
 	if s.openBlock == blockNone {
 		return
 	}
-	switch s.openBlock {
-	case blockThinking:
+	if s.openBlock == blockThinking {
 		s.send("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.blockIdx,
 			"delta": map[string]any{"type": "signature_delta", "signature": agyThoughtSignature}})
-	case blockText:
-		if s.curText.Len() > 0 {
-			s.emitted = append(s.emitted, map[string]any{"type": "text", "text": s.curText.String()})
-			s.curText.Reset()
-		}
+	} else if s.openBlock == blockText && s.curText.Len() > 0 {
+		s.emitted = append(s.emitted, map[string]any{"type": "text", "text": s.curText.String()})
+		s.curText.Reset()
 	}
 	s.send("content_block_stop", map[string]any{"type": "content_block_stop", "index": s.blockIdx})
 	s.openBlock = blockNone
 	s.blockIdx++
 }
 
-func (s *streamTurn) openThinkingBlock() {
+func (s *streamTurn) openKind(kind int, block map[string]any) {
 	s.beginMessage()
-	if s.openBlock == blockThinking {
+	if s.openBlock == kind {
 		return
 	}
 	s.closeBlock()
-	s.openBlock = blockThinking
-	s.send("content_block_start", map[string]any{"type": "content_block_start", "index": s.blockIdx,
-		"content_block": map[string]any{"type": "thinking", "thinking": ""}})
+	s.openBlock = kind
+	s.send("content_block_start", map[string]any{"type": "content_block_start", "index": s.blockIdx, "content_block": block})
 }
 
-func (s *streamTurn) isStopped() bool {
-	return s.stopped
-}
+func (s *streamTurn) isStopped() bool { return s.stopped }
 
 func (s *streamTurn) thought(chunk string) {
 	if !s.emitThinking || chunk == "" || s.stopped {
 		return
 	}
 	s.sawThought = true
-	s.openThinkingBlock()
+	s.openKind(blockThinking, map[string]any{"type": "thinking", "thinking": ""})
 	s.send("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.blockIdx,
 		"delta": map[string]any{"type": "thinking_delta", "thinking": chunk}})
 }
 
-func (s *streamTurn) openTextBlock() {
-	s.beginMessage()
-	if s.openBlock == blockText {
-		return
-	}
-	s.closeBlock()
-	s.openBlock = blockText
-	s.send("content_block_start", map[string]any{"type": "content_block_start", "index": s.blockIdx,
-		"content_block": map[string]any{"type": "text", "text": ""}})
-}
-
-func (s *streamTurn) writeTextDelta(text string) {
+func (s *streamTurn) writeText(text string) {
 	if text == "" {
 		return
 	}
-	s.openTextBlock()
+	s.openKind(blockText, map[string]any{"type": "text", "text": ""})
 	s.curText.WriteString(text)
 	s.send("content_block_delta", map[string]any{"type": "content_block_delta", "index": s.blockIdx,
 		"delta": map[string]any{"type": "text_delta", "text": text}})
 }
 
-func (s *streamTurn) flushJSONFenceBuf(strip bool) {
+func (s *streamTurn) flushJSONFence(strip bool) {
 	if s.jsonFenceBuf.Len() == 0 {
 		return
 	}
@@ -1730,7 +1279,7 @@ func (s *streamTurn) flushJSONFenceBuf(strip bool) {
 	if strip {
 		text = stripJSONCodeFence(text)
 	}
-	s.writeTextDelta(text)
+	s.writeText(text)
 }
 
 func (s *streamTurn) emitText(text string) {
@@ -1757,15 +1306,14 @@ func (s *streamTurn) emitText(text string) {
 			return
 		}
 		if trimmed[0] == '`' {
-			// Might be an outer ```json ... ``` fence; hold until finishBlocks.
 			s.jsonFenceHeld = true
 			return
 		}
 		s.jsonFenceDone = true
-		s.flushJSONFenceBuf(false)
+		s.flushJSONFence(false)
 		return
 	}
-	s.writeTextDelta(text)
+	s.writeText(text)
 }
 
 func (s *streamTurn) emitToolCall(c toolCall) {
@@ -1775,31 +1323,17 @@ func (s *streamTurn) emitToolCall(c toolCall) {
 	}
 	if s.jsonFenceBuf.Len() > 0 {
 		s.jsonFenceDone = true
-		s.flushJSONFenceBuf(false)
+		s.flushJSONFence(false)
 	}
 	s.beginMessage()
 	s.closeBlock()
 	s.postToolWS.Reset()
 	s.emittedTools++
 	idx := s.blockIdx
-	s.send("content_block_start", map[string]any{
-		"type":  "content_block_start",
-		"index": idx,
-		"content_block": map[string]any{
-			"type":  "tool_use",
-			"id":    c.ID,
-			"name":  c.Name,
-			"input": map[string]any{},
-		},
-	})
-	s.send("content_block_delta", map[string]any{
-		"type":  "content_block_delta",
-		"index": idx,
-		"delta": map[string]any{
-			"type":         "input_json_delta",
-			"partial_json": string(c.Input),
-		},
-	})
+	s.send("content_block_start", map[string]any{"type": "content_block_start", "index": idx,
+		"content_block": map[string]any{"type": "tool_use", "id": c.ID, "name": c.Name, "input": map[string]any{}}})
+	s.send("content_block_delta", map[string]any{"type": "content_block_delta", "index": idx,
+		"delta": map[string]any{"type": "input_json_delta", "partial_json": string(c.Input)}})
 	s.send("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx})
 	s.blockIdx++
 
@@ -1807,12 +1341,7 @@ func (s *streamTurn) emitToolCall(c toolCall) {
 	if json.Unmarshal(c.Input, &parsed) != nil {
 		parsed = map[string]any{}
 	}
-	s.emitted = append(s.emitted, map[string]any{
-		"type":  "tool_use",
-		"id":    c.ID,
-		"name":  c.Name,
-		"input": parsed,
-	})
+	s.emitted = append(s.emitted, map[string]any{"type": "tool_use", "id": c.ID, "name": c.Name, "input": parsed})
 }
 
 func (s *streamTurn) handleEvent(ev parsedEvent) {
@@ -1827,15 +1356,8 @@ func (s *streamTurn) handleEvent(ev parsedEvent) {
 	}
 }
 
-// ping emits an SSE keepalive frame once the stream has already opened (after
-// message_start) if no bytes were written within ssePingInterval. It never opens
-// headers prematurely so pre-stream HTTP 429/400 errors stay intact for proxy
-// quota fallback.
 func (s *streamTurn) ping() {
-	if !s.msgOpen || s.stopped || ssePingInterval <= 0 {
-		return
-	}
-	if time.Since(s.lastWrite) >= ssePingInterval {
+	if s.msgOpen && !s.stopped && ssePingInterval > 0 && time.Since(s.lastWrite) >= ssePingInterval {
 		s.send("ping", map[string]any{"type": "ping"})
 	}
 }
@@ -1846,14 +1368,13 @@ func (s *streamTurn) delta(text string) {
 	}
 	s.sawDelta = true
 	s.parser.feed(text, s.handleEvent)
-	// Keep SSE connections alive while buffering a large tool payload inside <tag>.
 	if s.parser.inTag && ssePingInterval > 0 && time.Since(s.lastWrite) >= ssePingInterval {
 		s.beginMessage()
 		s.send("ping", map[string]any{"type": "ping"})
 	}
 }
 
-func (s *streamTurn) finishBlocks(res Result) (stopReason string, stopSeq any) {
+func (s *streamTurn) finishBlocks(res Result) (string, any) {
 	if !s.sawThought && s.emitThinking && res.Thought != "" {
 		s.thought(res.Thought)
 	}
@@ -1861,28 +1382,12 @@ func (s *streamTurn) finishBlocks(res Result) (stopReason string, stopSeq any) {
 		s.parser.feed(res.Response, s.handleEvent)
 	}
 	s.parser.finish(s.handleEvent, res.StopReason == "max_tokens")
-	s.flushJSONFenceBuf(s.stripJSONFence && s.emittedTools == 0)
-
-	stopReason, stopSeq = resolveStopReason(res.StopReason, s.emittedTools, s.matchedStop)
+	s.flushJSONFence(s.stripJSONFence && s.emittedTools == 0)
+	stopReason, stopSeq := resolveStopReason(res.StopReason, s.emittedTools, s.matchedStop)
 	if s.blockIdx == 0 && s.openBlock == blockNone {
-		s.openTextBlock()
+		s.openKind(blockText, map[string]any{"type": "text", "text": ""})
 	}
 	s.closeBlock()
-	return stopReason, stopSeq
-}
-
-func resolveStopReason(upstream string, toolCount int, matchedStop string) (string, any) {
-	stopReason := mapUpstreamStopReason(upstream)
-	var stopSeq any
-	switch {
-	case stopReason == "max_tokens" || stopReason == "model_context_window_exceeded":
-		// Preserve upstream limit stop reasons even if an earlier tool block completed.
-	case toolCount > 0:
-		stopReason = "tool_use"
-	case matchedStop != "":
-		stopReason = "stop_sequence"
-		stopSeq = matchedStop
-	}
 	return stopReason, stopSeq
 }
 
@@ -1895,17 +1400,13 @@ func (s *streamTurn) finishMessage(res Result, stopReason string, stopSeq any) {
 	s.send("message_stop", map[string]any{"type": "message_stop"})
 }
 
-// fail ends the stream with the Anthropic error event when it had begun, and
-// answers a classified JSON error before that: a client reading events never
-// mistakes a broken turn for an empty answer.
 func (s *streamTurn) fail(err error) {
 	status, kind := classifyAgyError(err)
 	if !s.msgOpen {
 		writeError(s.w, status, kind, err.Error())
 		return
 	}
-	s.send("error", map[string]any{"type": "error",
-		"error": map[string]string{"type": kind, "message": err.Error()}})
+	s.send("error", map[string]any{"type": "error", "error": map[string]string{"type": kind, "message": err.Error()}})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -1914,9 +1415,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// writeError answers with the Anthropic error envelope, so a client's own
-// error reader shows agy's words. Retryable 429/529 errors carry a Retry-After
-// header so SDK retry loops back off cleanly.
 func writeError(w http.ResponseWriter, status int, kind, msg string) {
 	if (status == http.StatusTooManyRequests || status == 529) && w.Header().Get("Retry-After") == "" {
 		w.Header().Set("Retry-After", "5")
