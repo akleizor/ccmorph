@@ -7,6 +7,10 @@
 
 ## Unreleased
 
+## v0.6.66 — 2026-12-27
+
+- **Single in-process daemon**: unify all gateway profile routes into one in-process `ccmorph` daemon per state directory (`run/daemon.sock`), removing per-profile child `adapter`/`translator`/`tether`/`route-hold` processes and `.adapter.*` flock files. `ccmorph serve` acts as the supervised daemon, while `ccmorph run` auto-starts a detached daemon when none is running (#2040).
+
 ## v0.6.65 — 2026-12-27
 
 - **Fix Homebrew outdated-session detection**: `ccmorph sessions` now compares live session binaries against the resolved `libexec/ccmorph-core` binary (and treats hardlinked binaries as identical via `paths.SameFile`), preventing current Homebrew sessions from showing as `(outdated)` after codesigning `ccmorph-core`.
