@@ -36,6 +36,11 @@ import (
 
 // --- helpers -------------------------------------------------------------------
 
+// testStateRoot is the throwaway usage-ledger root TestMain pins for this
+// test binary (GH-2181): the state guards refuse to serve a turn unless
+// paths.StateDir() is exactly testStateRoot/ccmorph.
+var testStateRoot string
+
 // The tether re-executes the running binary, which here is the test binary:
 // never spawn it from a test.
 func TestMain(m *testing.M) {
@@ -44,6 +49,21 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	tether = func(string, *proc, string) {}
+	// The in-process shim appends usage rows at paths.StateDir():
+	// $XDG_STATE_HOME/ccmorph, else ~/.local/state/ccmorph. Neither inherited
+	// value is safe: unset, the shim appends to the operator's real ledger;
+	// set, a runner's value is indistinguishable from a live root and the same
+	// rows land there (GH-2181 and its review). Pin a fresh throwaway root for
+	// this binary unconditionally — testStateRoot keeps it, and the state
+	// guards refuse to run unless paths.StateDir() is exactly that root. A
+	// test that wants another root still sets its own, because its t.Setenv
+	// runs after this.
+	root, err := os.MkdirTemp("", "ccmorph-test-state-")
+	if err != nil {
+		panic(err)
+	}
+	testStateRoot = root
+	os.Setenv("XDG_STATE_HOME", root)
 	os.Exit(m.Run())
 }
 

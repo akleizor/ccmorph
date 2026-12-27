@@ -1,0 +1,64 @@
+#!/bin/sh
+# GH-2181 post-landing check (and cleanup) for the machine whose real usage
+# ledger the Go tests used to reach: before the pin fix, cli and adapter
+# in-process shim turns appended fixture usage rows to whatever state root the
+# runner carried — profile "gw" rows with response_id c1 (demo-chat) and
+# chatcmpl-test (model-a/model-b). Rows are one JSON line each, stored per
+# response under a day dir or inside a <day>.jsonl archive, so a row counts
+# only when the SAME line carries the fixture profile and a fixture response
+# id: a day archive can hold a live gw row and a fixture id in different rows,
+# which is why a file-level grep is not enough (review note).
+#
+#   scripts/ci/usage-fixture-rows           list leaked rows; exit 1 if any
+#   scripts/ci/usage-fixture-rows --purge   remove them; an edited file keeps a
+#                                           .bak-gh2181 backup, a file holding
+#                                           only fixture rows is removed
+set -eu
+
+if [ "$#" -gt 1 ]; then
+  echo "usage: usage-fixture-rows [--purge]" >&2
+  exit 2
+fi
+purge=0
+if [ "${1:-}" = "--purge" ]; then purge=1; fi
+
+# paths.StateDir(): $XDG_STATE_HOME/ccmorph unless the value is blank.
+state="${XDG_STATE_HOME:-}"
+if [ -z "$(printf '%s' "$state" | tr -d ' \t')" ]; then
+  state="$HOME/.local/state"
+fi
+root="$state/ccmorph/usage"
+if [ ! -d "$root" ]; then
+  echo "no usage ledger at $root — nothing to check"
+  exit 0
+fi
+
+hits=$(mktemp)
+trap 'rm -f "$hits"' EXIT
+find "$root" -type f ! -name '*.bak-gh2181' -print | while IFS= read -r f; do
+  awk '/"profile":"gw"/ && /"response_id":"(c1|chatcmpl-test)(\.[0-9]+)?"/{found=1} END{exit !found}' "$f" || continue
+  printf '%s\n' "$f" >> "$hits"
+  if [ "$purge" = 1 ]; then
+    cp -p "$f" "$f.bak-gh2181"
+    tmp="$f.gh2181.tmp"
+    awk '!(/"profile":"gw"/ && /"response_id":"(c1|chatcmpl-test)(\.[0-9]+)?"/)' "$f" > "$tmp"
+    if [ -s "$tmp" ]; then
+      mv "$tmp" "$f"
+      echo "purged fixture rows from $f (backup $f.bak-gh2181)"
+    else
+      rm -f "$f" "$f.bak-gh2181" "$tmp"
+      echo "removed $f (held only fixture rows)"
+    fi
+  else
+    echo "$f"
+  fi
+done
+if [ ! -s "$hits" ]; then
+  echo "no fixture rows under $root"
+  exit 0
+fi
+if [ "$purge" = 1 ]; then
+  exec "$0" # re-check what the purge left behind
+fi
+echo "fixture rows found above; re-run with --purge to remove them"
+exit 1

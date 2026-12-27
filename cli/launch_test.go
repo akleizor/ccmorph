@@ -901,6 +901,11 @@ func coreCopy(t *testing.T) string {
 	return core
 }
 
+// testStateRoot is the throwaway usage-ledger root TestMain pins for this
+// test binary (GH-2181): the state guards refuse to serve a turn unless
+// paths.StateDir() is exactly testStateRoot/ccmorph.
+var testStateRoot string
+
 // TestMain lets a fixture run this test binary as the core: started as
 // `<core> util route-hold <users>` with CCMORPH_TEST_HOLD_USERS set
 // it runs util's own route-hold, so the process table shows the fixture's
@@ -938,6 +943,21 @@ func TestMain(m *testing.M) {
 	// Unit tests must not spawn background models.dev HTTP fetches that write
 	// into a test's HOME t.TempDir() during RemoveAll cleanup.
 	refreshOwnedPrices = func(string) {}
+	// In-process daemons and shims append usage rows at paths.StateDir():
+	// $XDG_STATE_HOME/ccmorph, else ~/.local/state/ccmorph. Neither inherited
+	// value is safe: unset, the shim appends to the operator's real ledger;
+	// set, a runner's value is indistinguishable from a live root and the same
+	// rows land there (GH-2181 and its review). Pin a fresh throwaway root for
+	// this binary unconditionally — testStateRoot keeps it, and the state
+	// guards refuse to run unless paths.StateDir() is exactly that root. A
+	// test that wants another root still sets its own, because its t.Setenv
+	// runs after this.
+	root, err := os.MkdirTemp("", "ccmorph-test-state-")
+	if err != nil {
+		panic(err)
+	}
+	testStateRoot = root
+	os.Setenv("XDG_STATE_HOME", root)
 	os.Exit(m.Run())
 }
 
