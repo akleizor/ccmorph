@@ -520,6 +520,68 @@ func TestPsProcessTableReadsStartTimes(t *testing.T) {
 	}
 }
 
+// A just-exec'd process can reach procps with /proc/<pid>/cmdline still empty,
+// which makes ps print its comm in brackets instead of its argv. The table read
+// resolves that placeholder from the kernel's record for a live process, keeps
+// it where no kernel argv is readable, and never replaces a normal command line.
+func TestPsProcessTableResolvesBracketedCommandFromKernel(t *testing.T) {
+	cmd := exec.Command("/bin/sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	pid := cmd.Process.Pid
+
+	t.Run("bracketed live child resolves to kernel argv", func(t *testing.T) {
+		installFakePS(t, fmt.Sprintf("case \"$*\" in\n"+
+			"*comm=*) printf '%d %d sleep\\n' ;;\n"+
+			"*command=*) printf '%d [sleep]\\n' ;;\n"+
+			"esac\n", pid, os.Getpid(), pid))
+		tab := psProcessTable(context.Background(), false)
+		if r, ok := tab[pid]; !ok || r.ppid != os.Getpid() || r.comm != "sleep" || r.args != "/bin/sleep 30" {
+			t.Fatalf("the bracketed placeholder must resolve to the kernel argv, got %+v ok=%v", r, ok)
+		}
+	})
+
+	t.Run("bracketed pid with no kernel argv stays bracketed", func(t *testing.T) {
+		const gone = 1 << 30
+		installFakePS(t, fmt.Sprintf("case \"$*\" in\n"+
+			"*comm=*) printf '%d 1 gone\\n' ;;\n"+
+			"*command=*) printf '%d [gone]\\n' ;;\n"+
+			"esac\n", gone, gone))
+		tab := psProcessTable(context.Background(), false)
+		if r, ok := tab[gone]; !ok || r.args != "[gone]" {
+			t.Fatalf("an unresolvable placeholder must stay, got %+v ok=%v", r, ok)
+		}
+	})
+
+	t.Run("normal command line is kept verbatim", func(t *testing.T) {
+		installFakePS(t, fmt.Sprintf("case \"$*\" in\n"+
+			"*comm=*) printf '%d %d sleep\\n' ;;\n"+
+			"*command=*) printf '%d /from/ps --kept\\n' ;;\n"+
+			"esac\n", pid, os.Getpid(), pid))
+		tab := psProcessTable(context.Background(), false)
+		if r, ok := tab[pid]; !ok || r.args != "/from/ps --kept" {
+			t.Fatalf("a normal command line must be kept verbatim, got %+v ok=%v", r, ok)
+		}
+	})
+
+	t.Run("complete read resolves the placeholder", func(t *testing.T) {
+		forcePSProcessTable(t)
+		installFakePS(t, fmt.Sprintf("case \"$*\" in\n"+
+			"*comm=*) printf '%d %d sleep\\n' ;;\n"+
+			"*command=*) printf '%d [sleep]\\n' ;;\n"+
+			"esac\n", pid, os.Getpid(), pid))
+		tab, ok := ProcessTableComplete(context.Background())
+		if !ok {
+			t.Fatal("a complete table with a resolvable placeholder must be accepted")
+		}
+		if r, ok := tab[pid]; !ok || r.args != "/bin/sleep 30" {
+			t.Fatalf("the complete read must resolve the placeholder too, got %+v ok=%v", r, ok)
+		}
+	})
+}
+
 // A ps pass that exits but whose stdout a subprocess still holds must not hold
 // the read until that subprocess ends (GH-449): the pass's pipes are the read's
 // own, and WaitDelay closes them at the grace instead of reading to EOF. The

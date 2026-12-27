@@ -186,6 +186,22 @@ func parsePSProcSkeleton(raw []byte) (map[int]psRow, bool) {
 	return rows, true
 }
 
+// resolvePSCommand replaces ps's bracketed [comm] placeholder, printed when a
+// live process's cmdline read empty during exec, with the kernel's argv when it
+// is readable. A kernel thread or zombie keeps the placeholder, and an ordinary
+// command line is returned unchanged.
+func resolvePSCommand(pid int, args string) string {
+	if !strings.HasPrefix(args, "[") || !strings.HasSuffix(args, "]") {
+		return args
+	}
+	if argv, ok := argvOf(pid); ok {
+		if joined := strings.Join(argv, " "); joined != "" {
+			return joined
+		}
+	}
+	return args
+}
+
 // applyPSProcCommands sets each skeleton row's args from one
 // `ps -axo pid=,command=` output; false on a non-blank line without a decimal
 // pid and non-empty command, a repeated pid, or any skeleton row left without a
@@ -210,7 +226,7 @@ func applyPSProcCommands(rows map[int]psRow, raw []byte) bool {
 		}
 		seen[pid] = true
 		if r, exists := rows[pid]; exists {
-			r.args = rest
+			r.args = resolvePSCommand(pid, rest)
 			rows[pid] = r
 			matched++
 		}
@@ -254,7 +270,7 @@ func psProcessTable(ctx context.Context, needStart bool) map[int]psRow {
 			p, rest, _ := strings.Cut(l, " ")
 			if pid, err := strconv.Atoi(p); err == nil {
 				r := rows[pid]
-				r.args = strings.TrimSpace(rest)
+				r.args = resolvePSCommand(pid, strings.TrimSpace(rest))
 				rows[pid] = r
 			}
 		}

@@ -102,12 +102,36 @@ func argvOfAt(root string, pid int) ([]string, bool) {
 		if len(b) > 0 {
 			return parseProcCmdline(b)
 		}
-		if i == argvOfReads-1 || zombieAt(root, pid) {
+		if i == argvOfReads-1 || zombieAt(root, pid) || kernelThreadAt(root, pid) {
 			break
 		}
 		time.Sleep(argvOfPause)
 	}
 	return nil, false
+}
+
+// procPFKThread is PF_KTHREAD in /proc/<pid>/stat's flags field: a kernel
+// thread has no command line for its whole life, so an empty cmdline needs no
+// retry window.
+const procPFKThread = 0x00200000
+
+// kernelThreadAt is whether pid is a kernel thread, read from the flags field
+// after the parenthesized comm in /proc/<pid>/stat.
+func kernelThreadAt(root string, pid int) bool {
+	b, err := os.ReadFile(filepath.Join(root, strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return false
+	}
+	i := bytes.LastIndexByte(b, ')')
+	if i < 0 {
+		return false
+	}
+	f := strings.Fields(string(b[i+1:]))
+	if len(f) < 7 {
+		return false
+	}
+	flags, err := strconv.ParseUint(f[6], 10, 64)
+	return err == nil && flags&procPFKThread != 0
 }
 
 // zombieAt is whether pid has exited and waits for its parent to reap it: its
