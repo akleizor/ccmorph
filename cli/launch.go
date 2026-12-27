@@ -389,7 +389,7 @@ func (l *launcher) log(msg string) {
 	if err != nil {
 		return
 	}
-	fmt.Fprintf(f, "%s [%d] %s\n", time.Now().Format("2006-01-02 15:04:05"), l.launcherPID, msg)
+	fmt.Fprintf(f, "%s [%d] %s\n", time.Now().Format("2006-01-02 15:04:05.000"), l.launcherPID, msg)
 	f.Close()
 	if fi, err := os.Stat(l.logPath); err == nil && fi.Mode().IsRegular() && fi.Size() > 102400 {
 		data, err := os.ReadFile(l.logPath)
