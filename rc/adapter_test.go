@@ -71,12 +71,12 @@ func maybeRunFakeAdapter() {
 	if line := os.Getenv("TEST_STDOUT_LINE"); line != "" {
 		fmt.Fprintln(os.Stdout, line)
 	}
-	if sigFile := os.Getenv("TEST_SIGNAL_FILE"); sigFile != "" {
+	if signalFile := os.Getenv("TEST_SIGNAL_FILE"); signalFile != "" {
 		text := os.Getenv("TEST_SIGNAL_TEXT")
 		if text == "" {
 			text = "ready"
 		}
-		if err := routeWriteSignal(sigFile, text+"\n"); err != nil {
+		if err := routeWriteSignal(signalFile, text+"\n"); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -290,8 +290,8 @@ func TestAdapterReadiness(t *testing.T) {
 			tempDir := t.TempDir()
 			argsFile := filepath.Join(t.TempDir(), "args")
 			stdinFile := filepath.Join(t.TempDir(), "stdin")
-			readySig := newRouteSignal(t, "signal")
-			termSig := newRouteSignal(t, "signal")
+			readySig := newRouteSignal(t, "ready.signal")
+			termSig := newRouteSignal(t, "term.signal")
 			env := map[string]string{
 				fakeAdapterEnv:     "1",
 				"TEST_ARGS_FILE":   argsFile,
@@ -381,8 +381,8 @@ func TestAdapterReadiness(t *testing.T) {
 }
 
 func TestAdapterExplicitExit(t *testing.T) {
-	termSig := newRouteSignal(t, "signal")
-	readySig := newRouteSignal(t, "signal")
+	termSig := newRouteSignal(t, "term.signal")
+	readySig := newRouteSignal(t, "ready.signal")
 	env := map[string]string{
 		fakeAdapterEnv:     "1",
 		"TEST_STDOUT_LINE": "EXIT=no route for work",
@@ -456,8 +456,8 @@ func TestAdapterMissingOutput(t *testing.T) {
 }
 
 func TestAdapterTimeout(t *testing.T) {
-	termSig := newRouteSignal(t, "signal")
-	readySig := newRouteSignal(t, "signal")
+	termSig := newRouteSignal(t, "term.signal")
+	readySig := newRouteSignal(t, "ready.signal")
 	env := map[string]string{
 		fakeAdapterEnv:     "1",
 		"TEST_SIGNAL_FILE": readySig.path,
@@ -538,8 +538,8 @@ func TestAdapterFailedStartup(t *testing.T) {
 }
 
 func TestAdapterMalformedReadiness(t *testing.T) {
-	termSig := newRouteSignal(t, "signal")
-	readySig := newRouteSignal(t, "signal")
+	termSig := newRouteSignal(t, "term.signal")
+	readySig := newRouteSignal(t, "ready.signal")
 	env := map[string]string{
 		fakeAdapterEnv:     "1",
 		"TEST_STDOUT_LINE": "PORT=not-a-port",
@@ -572,8 +572,8 @@ func TestAdapterMalformedReadiness(t *testing.T) {
 }
 
 func TestAdapterNonReadinessLineIgnored(t *testing.T) {
-	termSig := newRouteSignal(t, "signal")
-	readySig := newRouteSignal(t, "signal")
+	termSig := newRouteSignal(t, "term.signal")
+	readySig := newRouteSignal(t, "ready.signal")
 	env := map[string]string{
 		fakeAdapterEnv:     "1",
 		"TEST_STDOUT_LINE": "hello",
