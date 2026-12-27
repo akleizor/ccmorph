@@ -177,10 +177,11 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 		return &dialedConn{Conn: c, addr: addr}, nil
 	}
 	var rt http.RoundTripper = failClosed{next: tr}
+	if o.Ticket == nil && (o.OriginFunc != nil || o.Resolve != nil) {
+		rt = originRetry{next: rt, proxy: p, closeIdle: tr.CloseIdleConnections}
+	}
 	if o.Edge != nil {
 		rt = quotaFallback{next: rt, proxy: p}
-	} else if o.OriginFunc != nil && o.Ticket == nil {
-		rt = originRetry{next: rt, proxy: p, closeIdle: tr.CloseIdleConnections}
 	}
 	p.rp = &httputil.ReverseProxy{
 		Transport:     rt,
@@ -536,8 +537,12 @@ type originRetry struct {
 
 func (o originRetry) RoundTrip(r *http.Request) (*http.Response, error) {
 	d, _ := r.Context().Value(ctxKey{}).(*decision)
-	eligible := d != nil && d.target == nil && d.lease == nil && d.reqURL != nil && d.origin != nil && o.proxy.OriginFunc != nil
-	if !eligible {
+	if d == nil || d.lease != nil {
+		return o.next.RoundTrip(r)
+	}
+	canSessionOrigin := d.target == nil && d.reqURL != nil && d.origin != nil && o.proxy.OriginFunc != nil
+	canRoutedLoopback := d.target != nil && d.target.Base != nil && netroute.Loopback(d.target.Base) && d.pick.Word != "" && o.proxy.Resolve != nil
+	if !canSessionOrigin && !canRoutedLoopback {
 		return o.next.RoundTrip(r)
 	}
 	attempt := r.Clone(r.Context())
@@ -557,50 +562,91 @@ func (o originRetry) RoundTrip(r *http.Request) (*http.Response, error) {
 			attempt.Body = drb
 		}
 	}
-	resp, err := o.next.RoundTrip(attempt)
-	if err == nil {
+	const maxRefreshes = 2
+	var resp *http.Response
+	var err error
+	for refresh := 0; ; refresh++ {
+		resp, err = o.next.RoundTrip(attempt)
+		if err == nil {
+			if drb != nil {
+				drb.disarm()
+			}
+			return resp, nil
+		}
+		canRetry := false
 		if drb != nil {
-			drb.disarm()
+			canRetry = isDialError(err) && drb.canReuse()
+		} else {
+			canRetry = isOriginConnError(err)
 		}
-		return resp, nil
-	}
-	canRetry := false
-	if drb != nil {
-		canRetry = isDialError(err) && drb.canReuse()
-	} else {
-		canRetry = isOriginConnError(err)
-	}
-	if !canRetry {
-		if drb != nil {
-			drb.disarm()
+		if !canRetry || refresh >= maxRefreshes {
+			if drb != nil {
+				drb.disarm()
+			}
+			return nil, err
 		}
-		return nil, err
-	}
-	fresh, rerr := o.proxy.OriginFunc(d.origin)
-	if rerr != nil || fresh == nil || fresh.Host == r.URL.Host {
-		if rerr != nil {
-			o.proxy.Logf("agent proxy: origin refresh after transport failure failed: %v", rerr)
+		retryReq := r.Clone(r.Context())
+		if canSessionOrigin {
+			staleHost := attempt.URL.Host
+			fresh, rerr := o.proxy.OriginFunc(d.origin)
+			if rerr != nil || fresh == nil || fresh.Host == staleHost {
+				if rerr != nil {
+					o.proxy.Logf("agent proxy: origin refresh after transport failure failed: %v", rerr)
+				}
+				if drb != nil {
+					drb.disarm()
+				}
+				return nil, err
+			}
+			if o.closeIdle != nil {
+				o.closeIdle()
+			}
+			newURL := join(fresh, d.reqURL)
+			d.origin, d.url = fresh, newURL
+			retryReq.URL = newURL
+			retryReq.Host = newURL.Host
+			if d.body != nil {
+				replaceBody(retryReq, d.body)
+			} else if drb != nil {
+				retryReq.Body = drb
+			}
+			o.proxy.Logf("agent proxy: origin moved %s -> %s; retrying %s %s", staleHost, fresh.Host, r.Method, newURL.Path)
+		} else {
+			oldTarget := d.target
+			staleHost := oldTarget.Base.Host
+			relPath := strings.TrimPrefix(d.url.Path, originPath(oldTarget.Base))
+			refreshPick := d.pick
+			refreshPick.RefreshHost = staleHost
+			freshTarget, rerr := o.proxy.Resolve(refreshPick)
+			if rerr != nil || freshTarget.Base == nil || freshTarget.Base.Host == "" || freshTarget.Base.Host == staleHost {
+				if freshTarget.Release != nil {
+					freshTarget.Release()
+				}
+				if rerr != nil {
+					o.proxy.Logf("agent proxy: target refresh for %s after transport failure failed: %v", d.pick.Word, rerr)
+				}
+				if drb != nil {
+					drb.disarm()
+				}
+				return nil, err
+			}
+			if o.closeIdle != nil {
+				o.closeIdle()
+			}
+			if oldTarget.Release != nil {
+				oldTarget.Release()
+			}
+			newURL := join(freshTarget.Base, &url.URL{Path: relPath, RawQuery: d.url.RawQuery})
+			d.target = &freshTarget
+			d.url = newURL
+			applyDecision(retryReq, d)
+			if d.body == nil && drb != nil {
+				retryReq.Body = drb
+			}
+			o.proxy.Logf("agent proxy: target %s moved %s -> %s; retrying %s %s", d.pick.Word, staleHost, freshTarget.Base.Host, r.Method, newURL.Path)
 		}
-		if drb != nil {
-			drb.disarm()
-		}
-		return nil, err
+		attempt = retryReq
 	}
-	if o.closeIdle != nil {
-		o.closeIdle()
-	}
-	retryReq := r.Clone(r.Context())
-	newURL := join(fresh, d.reqURL)
-	d.origin, d.url = fresh, newURL
-	retryReq.URL = newURL
-	retryReq.Host = newURL.Host
-	if d.body != nil {
-		replaceBody(retryReq, d.body)
-	} else if drb != nil {
-		retryReq.Body = drb.rc
-	}
-	o.proxy.Logf("agent proxy: origin moved %s -> %s; retrying %s %s", r.URL.Host, fresh.Host, r.Method, newURL.Path)
-	return o.next.RoundTrip(retryReq)
 }
 
 func billingProfile(via, routeProfile string) string {

@@ -42,6 +42,11 @@ const (
 	maxUnixSockPathLen           = 95 // macOS sun_path is 104 bytes incl. NUL
 )
 
+// supervisedRestartGrace is how long ensureDaemonRunning polls for a supervised
+// `ccmorph serve` replacement to rebind daemon.sock after an expected restart
+// before falling back to auto-spawning an unsupervised daemon.
+var supervisedRestartGrace = 2500 * time.Millisecond
+
 type daemonHealth struct {
 	PID        int      `json:"pid"`
 	Binary     string   `json:"binary"`
@@ -114,6 +119,10 @@ func daemonLockPath(stateDir string) string {
 
 func daemonLogPath(stateDir string) string {
 	return filepath.Join(daemonRunDir(stateDir), "daemon.log")
+}
+
+func daemonSupervisedPath(stateDir string) string {
+	return filepath.Join(daemonRunDir(stateDir), "daemon.supervised")
 }
 
 // daemonSocketPath returns a deterministic owner-only Unix socket path for
@@ -318,6 +327,16 @@ func (d *daemonServer) StartControl() error {
 		Data: append(rec, '\n'),
 		Mode: 0o600,
 	})
+	if d.supervised {
+		_ = paths.AtomicWrite(paths.WriteIn{
+			Path: daemonSupervisedPath(d.stateDir),
+			Temp: ".daemon-sup-",
+			Data: []byte(strconv.Itoa(os.Getpid()) + "\n"),
+			Mode: 0o600,
+		})
+	} else {
+		_ = os.Remove(daemonSupervisedPath(d.stateDir))
+	}
 
 	go func() {
 		_ = d.srv.Serve(ln)
@@ -1034,21 +1053,41 @@ func ensureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
 	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
 
 	// Re-check under the startup lock.
-	if h, err := probeDaemonHealth(sockPath); err == nil && !h.Draining {
-		if reusable(h) {
-			return sockPath, nil
-		}
-		// Auto-spawned daemon running an older binary or stale ambient proxy
-		// environment: drain it so existing sessions finish cleanly while our
-		// new daemon takes daemon.sock.
-		_ = sendDaemonDrain(sockPath)
-		dl := time.Now().Add(2 * time.Second)
-		for time.Now().Before(dl) {
-			if _, err := os.Stat(sockPath); os.IsNotExist(err) {
-				break
+	sawDraining := false
+	if h, err := probeDaemonHealth(sockPath); err == nil {
+		if !h.Draining {
+			if reusable(h) {
+				return sockPath, nil
 			}
-			time.Sleep(25 * time.Millisecond)
+			// Auto-spawned daemon running an older binary or stale ambient proxy
+			// environment: drain it so existing sessions finish cleanly while our
+			// new daemon takes daemon.sock.
+			_ = sendDaemonDrain(sockPath)
+			dl := time.Now().Add(2 * time.Second)
+			for time.Now().Before(dl) {
+				if _, err := os.Stat(sockPath); os.IsNotExist(err) {
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+		} else {
+			sawDraining = true
 		}
+	}
+
+	// If a supervised `ccmorph serve` previously owned daemon.sock (or a daemon
+	// is mid-drain), wait briefly for the supervisor (launchd/systemd) to bring
+	// the replacement online before spawning a competing unsupervised daemon.
+	supPath := daemonSupervisedPath(stateDir)
+	if (paths.Exists(supPath) || sawDraining) && supervisedRestartGrace > 0 {
+		dl := time.Now().Add(supervisedRestartGrace)
+		for time.Now().Before(dl) {
+			if h, err := probeDaemonHealth(sockPath); err == nil && !h.Draining && reusable(h) {
+				return sockPath, nil
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		_ = os.Remove(supPath)
 	}
 
 	logPath := daemonLogPath(stateDir)
@@ -1122,7 +1161,9 @@ func acquireDaemonLease(core, stateDir, profileDirs, profileName, model, role st
 		LauncherPID: launcherPID,
 	})
 	var lastErr string
-	for attempt := range 2 {
+	const maxAttempts = 5
+	retryWait := 50 * time.Millisecond
+	for attempt := range maxAttempts {
 		sockPath, err := ensureDaemonRunning(core, stateDir, profileDirs)
 		if err != nil {
 			fmt.Fprintf(errw, "ccmorph: '%s': %v\n", profileName, err)
@@ -1151,7 +1192,9 @@ func acquireDaemonLease(core, stateDir, profileDirs, profileName, model, role st
 			cancel()
 			tr.CloseIdleConnections()
 			lastErr = fmt.Sprintf("ccmorph: '%s': daemon lease failed: %v", profileName, err)
-			if attempt == 0 {
+			if attempt+1 < maxAttempts {
+				time.Sleep(retryWait)
+				retryWait *= 2
 				continue
 			}
 			fmt.Fprintln(errw, lastErr)
@@ -1164,7 +1207,9 @@ func acquireDaemonLease(core, stateDir, profileDirs, profileName, model, role st
 			resp.Body.Close()
 			tr.CloseIdleConnections()
 			lastErr = fmt.Sprintf("ccmorph: '%s': daemon closed before readiness.", profileName)
-			if attempt == 0 {
+			if attempt+1 < maxAttempts {
+				time.Sleep(retryWait)
+				retryWait *= 2
 				continue
 			}
 			fmt.Fprintln(errw, lastErr)

@@ -241,10 +241,11 @@ func FindPinMarker(body []byte) (string, bool) {
 // profile or model, and (once bound on a multi-message fork request) the number
 // of inherited parent messages at the front of the fork's history.
 type Pick struct {
-	Word       string `json:"word"`
-	Model      string `json:"model,omitempty"`
-	Strict     bool   `json:"strict,omitempty"`
-	ForkPrefix int    `json:"fork_prefix,omitempty"`
+	Word        string `json:"word"`
+	Model       string `json:"model,omitempty"`
+	Strict      bool   `json:"strict,omitempty"`
+	ForkPrefix  int    `json:"fork_prefix,omitempty"`
+	RefreshHost string `json:"-"` // internal hint to evict a stale loopback host after daemon restart
 }
 
 type pickRecord struct {

@@ -52,6 +52,7 @@ type agentHop struct {
 
 	mu       sync.Mutex
 	stopped  bool
+	stopCh   chan struct{}
 	targets  map[string]*target
 	bridges  []heldBridge   // provider bridges this session holds a use of
 	adapters []*daemonLease // daemon leases this session holds a use of
@@ -60,6 +61,7 @@ type agentHop struct {
 	// originMu serializes session-origin lease refreshes across daemon restarts
 	// and guards bashEnvBase/bashEnvTheirs so bash-env.sh stays in sync.
 	originMu      sync.Mutex
+	originRefresh func(*url.URL) (*url.URL, error)
 	bashEnvBase   []string
 	bashEnvTheirs string
 
@@ -164,7 +166,8 @@ func (l *launcher) agentProxyEnv(name string, env []string) []string {
 		l.log("agent proxy not started: " + err.Error())
 		return env
 	}
-	if !nativeTicket && (inEdge() || ((!router.Enabled() || metered) && !l.hasMonthlyBudget(name))) {
+	daemonOrigin := l.hasDaemonSessionLease(name)
+	if !nativeTicket && (inEdge() || (!daemonOrigin && (!router.Enabled() || metered) && !l.hasMonthlyBudget(name))) {
 		return env
 	}
 	get := func(k string) string {
@@ -173,7 +176,7 @@ func (l *launcher) agentProxyEnv(name string, env []string) []string {
 		}
 		return os.Getenv(k)
 	}
-	o := agentproxy.Options{Profile: name, ConfDir: l.dir, DisableRouting: metered}
+	o := agentproxy.Options{Profile: name, ConfDir: l.dir, DisableRouting: metered || !router.Enabled()}
 	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
 	b, native := nativeBase(base)
 	if nativeTicket {
@@ -197,6 +200,7 @@ func (l *launcher) agentProxyEnv(name string, env []string) []string {
 		l.swapAgents(nil).stop()
 		return fail(err)
 	}
+	h.startOriginWatch(l)
 	addr := "http://127.0.0.1:" + strconv.Itoa(h.p.Port())
 	if native {
 		if nativeTicket {
@@ -235,7 +239,11 @@ func (l *launcher) startAgentHop(o agentproxy.Options, extra string) (*agentHop,
 	if err != nil {
 		return nil, "", err
 	}
-	h := &agentHop{run: filepath.Join(l.dir, "run", "agent-proxy."+strconv.Itoa(l.launcherPID)), targets: map[string]*target{}}
+	h := &agentHop{
+		run:     filepath.Join(l.dir, "run", "agent-proxy."+strconv.Itoa(l.launcherPID)),
+		stopCh:  make(chan struct{}),
+		targets: map[string]*target{},
+	}
 	if err := os.MkdirAll(h.run, 0o700); err != nil {
 		return nil, "", err
 	}
@@ -260,6 +268,7 @@ func (l *launcher) startAgentHop(o agentproxy.Options, extra string) (*agentHop,
 	o.Resolve = h.resolver(l)
 	if o.Origin != nil && l.hasDaemonSessionLease(o.Profile) {
 		o.OriginFunc = h.originRefresher(l, o.Profile, o.Origin)
+		h.originRefresh = o.OriginFunc
 	}
 	o.Logf = func(format string, args ...any) {
 		h.logMu.Lock()
@@ -384,6 +393,48 @@ func (h *agentHop) originRefresher(l *launcher, name string, initial *url.URL) f
 	}
 }
 
+// startOriginWatch monitors the session's daemon lease EOF channel so a
+// ccmorph-serve restart while the session is idle proactively re-acquires the
+// lease and updates bash-env.sh immediately instead of waiting for the next turn.
+func (h *agentHop) startOriginWatch(l *launcher) {
+	if h.originRefresh == nil || h.stopCh == nil {
+		return
+	}
+	refresh := h.originRefresh
+	go func() {
+		for {
+			l.mu.Lock()
+			lease := l.daemonLease
+			l.mu.Unlock()
+			if lease == nil || lease.lost == nil {
+				return
+			}
+			select {
+			case <-h.stopCh:
+				return
+			case <-lease.lost:
+			}
+			if h.isStopped() {
+				return
+			}
+			backoff := 100 * time.Millisecond
+			for !h.isStopped() {
+				if _, err := refresh(nil); err == nil {
+					break
+				}
+				select {
+				case <-h.stopCh:
+					return
+				case <-time.After(backoff):
+					if backoff < 2*time.Second {
+						backoff *= 2
+					}
+				}
+			}
+		}
+	}()
+}
+
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // stop ends the proxy and removes its run dir, and lets go of the provider
@@ -393,7 +444,12 @@ func (h *agentHop) stop() {
 		return
 	}
 	h.mu.Lock()
-	h.stopped = true
+	if !h.stopped {
+		h.stopped = true
+		if h.stopCh != nil {
+			close(h.stopCh)
+		}
+	}
 	p := h.p
 	for _, e := range h.targets {
 		e.evicted = true
@@ -661,7 +717,8 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		stamp := confStamp{mtime: st.ModTime().UnixNano(), size: st.Size()}
 		h.mu.Lock()
 		e := h.targets[id]
-		if e == nil || e.stamp != stamp || (e.err != nil && time.Since(e.at) > failureKept) || (e.sub && time.Since(e.at) > subTokenKept) || adapterGone(e.lease) || bridgeGone(e.sb) {
+		staleHost := pick.RefreshHost != "" && e != nil && e.t.Base != nil && e.t.Base.Host == pick.RefreshHost
+		if e == nil || e.stamp != stamp || (e.err != nil && time.Since(e.at) > failureKept) || (e.sub && time.Since(e.at) > subTokenKept) || adapterGone(e.lease) || bridgeGone(e.sb) || staleHost {
 			evictLocked(e)
 			e = &target{stamp: stamp}
 			h.targets[id] = e

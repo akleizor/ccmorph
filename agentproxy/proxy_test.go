@@ -923,3 +923,85 @@ func TestOriginRefreshRetriesOnStaleKeepAliveConnection(t *testing.T) {
 		t.Fatalf("retried POST body = %q, want %q", gotBody, wantPayload)
 	}
 }
+
+func TestOriginRetryRefreshesRoutedLoopbackSubagentTarget(t *testing.T) {
+	t.Parallel()
+	var up1Hits atomic.Int32
+	up1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up1Hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"served":"target-up1"}`))
+	}))
+	var up2Hits atomic.Int32
+	up2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up2Hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"served":"target-up2"}`))
+	}))
+	defer up2.Close()
+
+	// Session origin is a different host (simulating e.g. a sub/token session with
+	// OriginFunc == nil whose subagent routes to a daemon-backed gateway profile).
+	mainOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	defer mainOrigin.Close()
+
+	uMain, _ := url.Parse(mainOrigin.URL)
+	u1, _ := url.Parse(up1.URL)
+	u2, _ := url.Parse(up2.URL)
+
+	var cur atomic.Pointer[url.URL]
+	cur.Store(u1)
+	var refreshCalls atomic.Int32
+
+	dir := filepath.Join(t.TempDir(), "agents")
+	ca, err := LoadCA(filepath.Join(t.TempDir(), "ca"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := Start(ca, Options{
+		Dir:    dir,
+		Origin: uMain,
+		Resolve: func(pick Pick) (Target, error) {
+			if pick.RefreshHost == u1.Host {
+				refreshCalls.Add(1)
+				cur.Store(u2)
+			}
+			return Target{Base: cur.Load(), Key: "k"}, nil
+		},
+		Logf: t.Logf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	// Pre-bind agent "a1" to profile "gw" so inference calls route to d.target.
+	if err := os.WriteFile(filepath.Join(dir, "a1.json"), []byte(`{"word":"gw","model":"demo-chat"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tear down up1 BEFORE Resolve has been told it died (race between Resolve and RoundTrip).
+	up1.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+itoa(p.Port())+"/v1/messages",
+		strings.NewReader(`{"model":"claude-sonnet-5-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(AgentHeader, "a1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST routed subagent: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `{"served":"target-up2"}` {
+		t.Fatalf("routed subagent after target death: status=%d body=%q, want 200 target-up2", resp.StatusCode, string(body))
+	}
+	if refreshCalls.Load() != 1 {
+		t.Fatalf("Resolve(RefreshHost=%s) calls = %d, want 1", u1.Host, refreshCalls.Load())
+	}
+	if up2Hits.Load() != 1 {
+		t.Fatalf("up2 hits = %d, want 1", up2Hits.Load())
+	}
+}

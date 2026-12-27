@@ -637,3 +637,95 @@ func TestDaemonCorePrefersStableBrewOptPath(t *testing.T) {
 		t.Fatalf("daemonCore(plain) = %q, want %q", got, wantPlain)
 	}
 }
+
+func TestProactiveOriginWatchUpdatesBashEnvWhileIdleAndRouterOff(t *testing.T) {
+	state := t.TempDir()
+	profiles := filepath.Join(state, "profiles")
+	if err := os.MkdirAll(profiles, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CCMORPH_STATE_DIR", state)
+	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	// Router explicitly OFF and no monthly_budget_usd: daemon-backed gateway
+	// sessions must still sit behind the lightweight session-local agent proxy.
+	if err := router.SetEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+
+	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n")
+
+	libexec := t.TempDir()
+	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("\x7fELF"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ds1 := newDaemonServer(state, profiles, true, nil)
+	ds1.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+		return &adapter.Instance{Profile: o.Profile, Port: 46101}, nil
+	}
+	if err := ds1.StartControl(); err != nil {
+		t.Fatalf("ds1 StartControl: %v", err)
+	}
+	defer ds1.Close()
+
+	l := &launcher{
+		dir:         state,
+		profileDirs: profiles,
+		libexec:     libexec,
+		launcherPID: 61234,
+	}
+	defer l.stopHelpers()
+
+	if !l.adapterStart("gw", "demo-chat") {
+		t.Fatal("adapterStart failed")
+	}
+	env := l.agentProxyEnv("gw", []string{
+		"ANTHROPIC_BASE_URL=http://127.0.0.1:46101",
+		"ANTHROPIC_API_KEY=k",
+	})
+	proxyBase, _ := envGet(env, "ANTHROPIC_BASE_URL")
+	if !strings.HasPrefix(proxyBase, "http://127.0.0.1:") || proxyBase == "http://127.0.0.1:46101" {
+		t.Fatalf("router-off daemon gateway session bypassed agent proxy: base=%q", proxyBase)
+	}
+	bashEnvPath, _ := envGet(env, "CLAUDE_ENV_FILE")
+	if raw, err := os.ReadFile(bashEnvPath); err != nil || !strings.Contains(string(raw), "127.0.0.1:46101") {
+		t.Fatalf("initial bash-env.sh missing 46101: err=%v body=%q", err, string(raw))
+	}
+
+	// Simulate real launchd restart gap: ds1 shuts down, and ds2 starts 250ms later.
+	// Note libexec/ccmorph-core is a non-executable dummy ELF so if ensureDaemonRunning
+	// tried to spawn an orphan daemon instead of waiting for ds2, refresh would fail.
+	ds1.Close()
+	ds2 := newDaemonServer(state, profiles, true, nil)
+	ds2.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+		return &adapter.Instance{Profile: o.Profile, Port: 46102}, nil
+	}
+	go func() {
+		time.Sleep(250 * time.Millisecond)
+		_ = ds2.StartControl()
+	}()
+	defer ds2.Close()
+
+	// Without sending ANY HTTP request (session completely idle), the proactive
+	// lease watcher must detect EOF, wait for ds2, re-acquire the lease, and
+	// update bash-env.sh to 46102 automatically.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(bashEnvPath); err == nil && strings.Contains(string(raw), "127.0.0.1:46102") {
+			l.mu.Lock()
+			gotPort := l.adapterPort
+			l.mu.Unlock()
+			if gotPort == "46102" {
+				return
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	raw, _ := os.ReadFile(bashEnvPath)
+	t.Fatalf("idle bash-env.sh was not proactively updated to 46102: body=%q", string(raw))
+}
