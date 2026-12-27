@@ -7,6 +7,11 @@
 
 ## Unreleased
 
+## v0.6.67 — 2026-12-27
+
+- **Fix daemon usage-archive memory retention**: use `paths.ReadUsageArchiveUncached` for one-shot startup compaction and flat-row migration (`shim/report.go`, `shim/compact.go`), preventing historical day archives from being pinned permanently in `archiveMemos` (~450+ MiB heap reduction in `ccmorph serve`) (#2057).
+- **Daemon and context-window simplifications**: unlock `ensureModel` I/O from `Instance.Alive()`, cache gateway conf metadata per stamp, extract lifecycle helpers (#2046), and size models in-process from route metadata (#2053).
+
 ## v0.6.66 — 2026-12-27
 
 - **Single in-process daemon**: unify all gateway profile routes into one in-process `ccmorph` daemon per state directory (`run/daemon.sock`), removing per-profile child `adapter`/`translator`/`tether`/`route-hold` processes and `.adapter.*` flock files. `ccmorph serve` acts as the supervised daemon, while `ccmorph run` auto-starts a detached daemon when none is running (#2040).
