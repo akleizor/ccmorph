@@ -205,15 +205,15 @@ type daemonServer struct {
 	evictGen   uint64
 
 	// For non-gateway profiles resolved by `ccmorph serve` (sub, token, provider).
-	nonGW      map[string]*target
-	bridges    []heldBridge
-	sockBound  bool
-	sockInfo   os.FileInfo
-	ln         net.Listener
-	srv        *http.Server
-	done       chan struct{}
-	closeOnce  sync.Once
-	startInst  func(adapter.InstanceOptions) (*adapter.Instance, error)
+	nonGW     map[string]*target
+	bridges   []heldBridge
+	sockBound bool
+	sockInfo  os.FileInfo
+	ln        net.Listener
+	srv       *http.Server
+	done      chan struct{}
+	closeOnce sync.Once
+	startInst func(adapter.InstanceOptions) (*adapter.Instance, error)
 }
 
 func newDaemonServer(stateDir, profileDirs string, supervised bool, logf func(string, ...any)) *daemonServer {

@@ -29,8 +29,8 @@ var listenFn = net.Listen
 type Options struct {
 	Port                                        int
 	Target                                      string
-	Budget                                      *util.TicketBudget                       // direct paid boundary
-	Guarded                                     bool                                     // translated front; allowance lives downstream
+	Budget                                      *util.TicketBudget // direct paid boundary
+	Guarded                                     bool               // translated front; allowance lives downstream
 	PreserveIDs, RandomDeviceID, RetryTransport bool
 	EnsureModel                                 func(ctx context.Context, model string) error // in-process model preparation
 }
