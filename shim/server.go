@@ -282,14 +282,19 @@ func NewServer(target string) *Server {
 }
 
 func (s *Server) setClients() {
-	redirect := RedirectPolicy(s.Guarded || s.Budget != nil)
+	s.CloseIdleConnections()
+	guarded := s.Guarded || s.Budget != nil
+	redirect := RedirectPolicy(guarded)
 	mk := func(proxy func(*http.Request) (*url.URL, error)) *http.Client {
 		return &http.Client{
 			CheckRedirect: redirect,
 			Transport: &http.Transport{
-				Proxy:             proxy,
-				DisableKeepAlives: true, // one connection per request, as urllib did
-				DialContext:       (&net.Dialer{Timeout: ConnectTimeout(s.Stall)}).DialContext,
+				Proxy:               proxy,
+				DisableKeepAlives:   guarded, // guarded routes keep a fresh connection per request
+				MaxIdleConns:        32,
+				MaxIdleConnsPerHost: 16,
+				IdleConnTimeout:     60 * time.Second,
+				DialContext:         (&net.Dialer{Timeout: ConnectTimeout(s.Stall)}).DialContext,
 			},
 		}
 	}
@@ -300,6 +305,20 @@ func (s *Server) setClients() {
 	// inherited NO_PROXY exemption never bypasses the profile's explicit route.
 	s.loopback = mk(nil)
 	s.remote = mk(func(r *http.Request) (*url.URL, error) { return netroute.Proxy(s.Upstream, r) })
+}
+
+// CloseIdleConnections releases idle upstream keep-alive sockets owned by this
+// shim server.
+func (s *Server) CloseIdleConnections() {
+	if s == nil {
+		return
+	}
+	if s.loopback != nil {
+		s.loopback.CloseIdleConnections()
+	}
+	if s.remote != nil {
+		s.remote.CloseIdleConnections()
+	}
 }
 
 // RedirectPolicy keeps guarded attempts from following a redirect upstream:

@@ -98,7 +98,9 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 	if err != nil {
 		return nil, nil, fmt.Errorf("shim: %w", err)
 	}
-	return &http.Server{Handler: s, ErrorLog: nil}, ln, nil
+	srv := &http.Server{Handler: s, ErrorLog: nil}
+	srv.RegisterOnShutdown(s.CloseIdleConnections)
+	return srv, ln, nil
 }
 
 var pidRE = regexp.MustCompile(`^[0-9]+$`)
