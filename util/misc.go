@@ -55,7 +55,7 @@ func MigrateProfileHome(legacy, target string) (moved bool, err error) {
 	defer syscall.Close(fd)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		err := flockFile(fd, syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
 			break
 		}

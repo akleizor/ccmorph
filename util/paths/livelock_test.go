@@ -81,3 +81,29 @@ func TestTakeLiveReportsAHolderPastTheWait(t *testing.T) {
 		t.Fatalf("err=%v waited=%d", err, waited)
 	}
 }
+
+func TestFlockWithinRetriesInterruptedFlock(t *testing.T) {
+	t.Cleanup(SetLockWait(0))
+	path := liveFixture(t)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	calls := 0
+	old := flockSyscall
+	flockSyscall = func(fd, how int) error {
+		calls++
+		if calls == 1 {
+			return syscall.EINTR
+		}
+		return syscall.Flock(fd, how)
+	}
+	t.Cleanup(func() { flockSyscall = old })
+	if !FlockWithin(f, syscall.LOCK_EX) {
+		t.Fatalf("FlockWithin gave up after one EINTR (calls=%d)", calls)
+	}
+	if calls != 2 {
+		t.Errorf("flock calls = %d, want 2", calls)
+	}
+}

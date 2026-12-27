@@ -1,6 +1,7 @@
 package util
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -56,15 +57,15 @@ func (d sharedDaemon) writeRecord(fields ...string) error {
 // must not be recreated, but its old daemon can still be stopped.
 func (d *sharedDaemon) release(endMarker, last func()) {
 	if f, err := os.OpenFile(d.mutexPath(), os.O_RDWR, 0); err == nil {
-		syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		flockFile(int(f.Fd()), syscall.LOCK_EX)
 		defer f.Close()
 	}
 	fd := int(d.users.Fd())
-	syscall.Flock(fd, syscall.LOCK_UN)
+	flockFile(fd, syscall.LOCK_UN)
 	if endMarker != nil {
 		endMarker()
 	}
-	if syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+	if flockFile(fd, syscall.LOCK_EX|syscall.LOCK_NB) == nil {
 		last()
 	}
 	d.users.Close()
@@ -92,11 +93,26 @@ func openLockedFile(path string, flags, how int) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), how); err != nil {
+	if err := flockFile(int(f.Fd()), how); err != nil {
 		f.Close()
 		return nil, err
 	}
 	return f, nil
+}
+
+// flockSyscall is syscall.Flock; tests swap it to inject an interrupted call.
+var flockSyscall = syscall.Flock
+
+// flockFile takes how on fd, retrying when the kernel interrupts the call.
+// EINTR can come from async preemption and is not an answer about the lock:
+// treating it as contention makes a free lock read as held.
+func flockFile(fd, how int) error {
+	for {
+		err := flockSyscall(fd, how)
+		if !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
 }
 
 // othersHold is whether a session other than this one still holds the users

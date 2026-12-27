@@ -165,7 +165,7 @@ func historyLock(to string) (func(), bool) {
 		return func() {}, false // a stuck holder defers the merge to the next launch (#185)
 	}
 	return func() {
-		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		flockFile(int(f.Fd()), syscall.LOCK_UN)
 		f.Close()
 	}, true
 }
