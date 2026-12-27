@@ -15,6 +15,7 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
@@ -276,7 +277,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if model != askedModel {
 			outBody = encodeBody(shim.Apply(plain, []shim.Edit{{
-				Start: modelSpan.Start, End: modelSpan.End, Raw: shim.Quote(model),
+				Start: modelSpan.Start, End: modelSpan.End, Raw: ordjson.Marshal(model, false),
 			}}), bodyCoding)
 		}
 	}
@@ -295,7 +296,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 // gatewayModelSpan reads only top-level members, without decoding the message
 // tree. Duplicate model keys retain the legacy parser's deduplication semantics.
 func gatewayModelSpan(plain []byte) (string, shim.Span, *ordjson.Obj) {
-	if !json.Valid(plain) {
+	if !utf8.Valid(plain) || !json.Valid(plain) {
 		return "", shim.Span{}, nil
 	}
 	i := 0
