@@ -87,10 +87,10 @@ func TestFallbackDialectCacheExpiresAfterTTLWhileAnthropicPersists(t *testing.T)
 	if len(before) != 5 {
 		t.Fatalf("before TTL want 5 rows, got %d", len(before))
 	}
-	if sel := cachedSelection(base, cache, before, "m-chat"); len(sel) != 5 {
+	if sel, err := cachedSelection(base, cache, before, "m-chat"); err != nil || len(sel) != 5 {
 		t.Fatalf("before TTL m-chat should hit cachedSelection, got %+v", sel)
 	}
-	if sel := cachedSelection(base, cache, before, "m-legacy-chat"); sel != nil {
+	if sel, err := cachedSelection(base, cache, before, "m-legacy-chat"); err != nil || sel != nil {
 		t.Fatalf("legacy chat without probed_at must miss cachedSelection to re-probe, got %+v", sel)
 	}
 
@@ -113,10 +113,10 @@ func TestFallbackDialectCacheExpiresAfterTTLWhileAnthropicPersists(t *testing.T)
 	if stale["m-anthropic"] || stale["m-responses"] {
 		t.Fatalf("unexpected staleFallback on non-expiring rows: %+v", stale)
 	}
-	if sel := cachedSelection(base, cache, got, "m-chat"); sel != nil {
+	if sel, err := cachedSelection(base, cache, got, "m-chat"); err != nil || sel != nil {
 		t.Fatalf("expired m-chat must miss cachedSelection to force re-probe, got %+v", sel)
 	}
-	if sel := cachedSelection(base, cache, got, "m-anthropic"); len(sel) != 5 {
+	if sel, err := cachedSelection(base, cache, got, "m-anthropic"); err != nil || len(sel) != 5 {
 		t.Fatalf("selecting m-anthropic must keep m-chat in active rows, got %+v", sel)
 	}
 }

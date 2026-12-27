@@ -3,6 +3,7 @@ package adapter
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -651,9 +652,10 @@ func TestTransientCompatibilityFailureIsNotCached(t *testing.T) { // test_failed
 	cache := filepath.Join(t.TempDir(), "cache.json")
 	swap(t, &dialectAutoFn, func(_, _, _ string) (string, string, int) { return "unusable", "no metadata", 0 })
 	swap(t, &dialectOfFn, func(_, _, _ string, _ bool) (string, string, int) { return "unusable", "timeout", 0 })
-	code, did := exits(t, func() { classify("https://gateway", "k", cache, "m", true) })
-	if !did || code != 1 {
-		t.Fatalf("exit %d did %v, want a failing exit", code, did)
+	_, err := classify("https://gateway", "k", cache, "m", true)
+	var fatal classifyFatalError
+	if !errors.As(err, &fatal) || fatal.msg != "model 'm' is unusable on https://gateway (timeout)" {
+		t.Fatalf("classification error = %v, want fatal timeout", err)
 	}
 	if _, err := os.Stat(cache); err == nil {
 		t.Fatal("a transient result was cached")
@@ -2450,5 +2452,31 @@ func TestPrintConfigPrintsWhenTheInventoryFallsBackToAnUnusableCache(t *testing.
 	}
 	if strings.Contains(text, "compatibility probes failed") {
 		t.Fatalf("a launch printed the --print-config note: %q", text)
+	}
+}
+
+func TestMainClassifyFatalPreservesStandaloneExit(t *testing.T) {
+	for _, printConfig := range []bool{false, true} {
+		t.Run(fmt.Sprintf("print-config=%t", printConfig), func(t *testing.T) {
+			stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway"})
+			swap(t, &profileDirs, t.TempDir())
+			cache := cachePath(profileDirs, "https://gateway")
+			if err := writeCache(cache, "https://gateway", []Row{{Model: "bad", Dialect: "unusable", Status: 404, Note: "unsupported"}}); err != nil {
+				t.Fatal(err)
+			}
+			output := captureStdio(t)
+			args := []string{"demo", "--auto", "--model", "bad"}
+			if printConfig {
+				args = append(args, "--print-config")
+			}
+			code, did := exits(t, func() { Main(args) })
+			if !did || code != 1 {
+				t.Fatalf("exit = %d, did exit = %t", code, did)
+			}
+			want := fmt.Sprintf("ccmorph-adapter: model 'bad' is cached as unusable on https://gateway (unsupported); choose another model. Cache: %s\n", cache)
+			if got := output(); got != want {
+				t.Fatalf("output = %q, want %q", got, want)
+			}
+		})
 	}
 }

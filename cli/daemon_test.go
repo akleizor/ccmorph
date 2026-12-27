@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -327,5 +328,44 @@ func TestGatewayResolverCachesConfMetaPerStamp(t *testing.T) {
 	ds.mu.Unlock()
 	if thirdMeta == firstMeta {
 		t.Fatal("expected confMeta to refresh after conf stamp change")
+	}
+}
+
+func TestDaemonAcquireProfileRetriesDifferentModelAfterFailure(t *testing.T) {
+	state := t.TempDir()
+	profiles := filepath.Join(state, "profiles")
+	_ = os.MkdirAll(profiles, 0o700)
+	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.example\n"+"api_"+"key=k1\n")
+
+	ds := newDaemonServer(state, profiles, true, nil)
+	defer ds.Close()
+	ds.startInst = func(opts adapter.InstanceOptions) (*adapter.Instance, error) {
+		if opts.Model == "bad-model" {
+			return nil, errors.New("model 'bad-model' is unusable")
+		}
+		return &adapter.Instance{Port: 43210}, nil
+	}
+
+	if _, _, err := ds.acquireProfile("gw", "bad-model", "session", 1); err == nil {
+		t.Fatal("expected bad-model acquire to fail")
+	}
+	id, port, err := ds.acquireProfile("gw", "good-model", "session", 2)
+	if err != nil || port != "43210" {
+		t.Fatalf("good-model retry = (%d, %q, %v), want port 43210", id, port, err)
+	}
+	ds.releaseLease(id)
+}
+
+func TestDaemonAmbientProxyFingerprintTracksNoProxy(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://user:secret@proxy.invalid:3128")
+	t.Setenv("NO_PROXY", "gateway.invalid")
+	fp1 := ambientProxyFingerprint()
+	if strings.Contains(fp1, "secret") || strings.Contains(fp1, "gateway.invalid") {
+		t.Fatalf("fingerprint leaked raw env: %q", fp1)
+	}
+	t.Setenv("NO_PROXY", "")
+	fp2 := ambientProxyFingerprint()
+	if fp1 == fp2 {
+		t.Fatalf("expected NO_PROXY change to change fingerprint, both = %q", fp1)
 	}
 }
