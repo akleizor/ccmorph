@@ -7,6 +7,10 @@
 
 ## Unreleased
 
+## v0.6.71 — 2026-12-27
+
+- **Close remaining daemon-restart port-mismatch paths**: add a proactive `/lease` EOF watcher in `agentHop` to re-acquire the session lease and atomically refresh `bash-env.sh` immediately while idle; keep daemon-backed gateway sessions behind the lightweight session-local agent proxy even when routing is off and no monthly budget is configured; extend `originRetry` to routed loopback subagent targets (`Pick.RefreshHost`, up to 2 refresh retries) and wrap it independently of Edge fallback and `OriginFunc` presence; persist a `daemon.supervised` marker so `ensureDaemonRunning` waits briefly for supervisor restarts instead of spawning a competing unsupervised daemon, with bounded backoff on transient `/lease` reconnects (#2124).
+
 ## v0.6.70 — 2026-12-27
 
 - **Zero-downtime daemon restart recovery**: track `/lease` NDJSON EOF (`daemonLease.Dead`), add `agentproxy.Options.OriginFunc` and a dial-only `originRetry` RoundTripper preserving unread POST bodies, refresh session origin and `bash-env.sh` atomically when `ccmorph serve` moves its loopback gateway port, and prefer Homebrew's stable `opt/ccmorph` core binary path (#2065, #2118).
