@@ -68,8 +68,8 @@
    "id": "router-status-misnames-the-off-state",
    "feature": "router",
    "file": "router/cli.go",
-   "old": "state := \"off\"",
-   "new": "state := \"idle\"",
+   "old": "state, word := \"off\", \"if enabled\"",
+   "new": "state, word := \"idle\", \"if enabled\"",
    "red": [
     "off_by_default"
    ]
