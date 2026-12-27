@@ -20,11 +20,9 @@ import (
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
-	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
@@ -587,79 +585,32 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 	dir, profiles, core, logPath := l.dir, l.profileDirs, daemonCore(l.libexec), l.logOrNull()
 	resolve := func(pick agentproxy.Pick) (agentproxy.Target, resolvedHolds, error) {
 		var holds resolvedHolds
-		typ, env, err := util.ProfileEnv(dir, profiles, pick.Word, func(string) {})
+		meta, err := loadProfileTargetMeta(dir, profiles, pick.Word, confStamp{})
 		if err != nil {
 			return agentproxy.Target{}, holds, err
 		}
-		if !agentProxyServes(typ) {
-			return agentproxy.Target{}, holds, errNotServed
+		t, err := targetFromMeta(meta)
+		if err != nil {
+			return agentproxy.Target{}, holds, err
 		}
-		t := agentproxy.Target{Base: anthropicURL, Tiers: map[string]string{}}
-		for _, tier := range modelid.TierWords {
-			if v, ok := envGet(env, modelid.TierEnvKey(tier)); ok && v != "" {
-				t.Tiers[tier] = v
-			}
-		}
-		defaultModel, _ := envGet(env, "ANTHROPIC_MODEL")
-		if defaultModel == "" {
-			if f, err := profile.Read(dir, pick.Word, false, profile.Defaults(), func(string) {}); err == nil {
-				defaultModel = f["model"]
-			}
-		}
-		t.DefaultModel = modelid.TrimWindowMarker(defaultModel)
-		switch typ {
-		case "sub":
-			tok, err := subToken(filepath.Join(profiles, pick.Word), quota.SubscriptionToken, l.claudeAuthCtx)
+		if meta.typ != "apikey" && meta.typ != "proxy" {
+			res, sb, sbAuth, err := resolveNonGatewayTarget(meta.typ, meta.env, t, dir, profiles, core, logPath, pick.Word, l.claudeAuthCtx)
 			if err != nil {
 				return agentproxy.Target{}, holds, err
 			}
-			t.OAuth = tok
-			return t, holds, nil
-		case "provider":
-			// The profile's bridge, joined or started as its own launch does,
-			// and held for this session until it ends (or evicted if it dies).
-			b, err := acquireBridge(dir, filepath.Dir(core), logPath, pick.Word, io.Discard)
-			if err != nil {
-				return agentproxy.Target{}, holds, err
+			if sb != nil {
+				h.mu.Lock()
+				h.bridges = append(h.bridges, heldBridge{b: sb, auth: sbAuth})
+				h.mu.Unlock()
+				holds.sb, holds.sbAuth = sb, sbAuth
 			}
-			auth := filepath.Join(dir, "auth", pick.Word)
-			h.mu.Lock()
-			h.bridges = append(h.bridges, heldBridge{b: b, auth: auth})
-			h.mu.Unlock()
-			holds.sb, holds.sbAuth = b, auth
-			t.Base, t.Key = &url.URL{Scheme: "http", Host: "127.0.0.1:" + b.Port}, b.Key
-			return t, holds, nil
-		case "token":
-			if t.OAuth, _ = envGet(env, "CLAUDE_CODE_OAUTH_TOKEN"); t.OAuth == "" {
-				return agentproxy.Target{}, holds, errors.New("no OAuth token")
-			}
-			return t, holds, nil
+			return res, holds, nil
 		}
-		t.Key, _ = envGet(env, "ANTHROPIC_API_KEY")
-		base, _ := envGet(env, "ANTHROPIC_BASE_URL")
-		b, native := nativeBase(base)
-		if t.Base, err = url.Parse(b); err != nil || t.Base.Host == "" {
-			return agentproxy.Target{}, holds, fmt.Errorf("profile %s has no usable base URL", pick.Word)
+		t, native, err := prepareGatewayTarget(meta.env, t, pick.Word)
+		if err != nil || native {
+			return t, holds, err
 		}
-		if native {
-			return t, holds, nil
-		}
-		// The adapter is shared by every session and model on this profile, held
-		// for this session until it ends. It is a subagent's route, not the
-		// profile this session runs on, so its hold must never answer `ccmorph hop`
-		// for the session (#1022). Resolve tier aliases and profile default model=
-		// before acquiring so a cold-start adapter never probes a bare alias like
-		// "opus"; per-pick Strict validation runs outside the per-profile cache.
-		hint := agentproxy.Pick{Word: pick.Word, Model: pick.Model}
-		adapterModel, _ := t.Spec().AdapterModel(hint)
-		if modelid.IsTier(adapterModel) {
-			hint.Model = ""
-			adapterModel, _ = t.Spec().AdapterModel(hint)
-			if modelid.IsTier(adapterModel) {
-				adapterModel = ""
-			}
-		}
-		lease, ok := acquireAdapterLease(core, dir, profiles, pick.Word, adapterModel, "subagent", l.launcherPID, io.Discard)
+		lease, ok := acquireAdapterLease(core, dir, profiles, pick.Word, adapterModelHint(t, pick), "subagent", l.launcherPID, io.Discard)
 		if !ok {
 			return agentproxy.Target{}, holds, fmt.Errorf("adapter for %s did not start", pick.Word)
 		}

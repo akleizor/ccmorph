@@ -27,7 +27,6 @@ import (
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -722,28 +721,10 @@ func (d *daemonServer) gatewayResolver(l *launcher) func(agentproxy.Pick) (agent
 		meta := d.confMeta[pick.Word]
 		d.mu.Unlock()
 		if meta == nil || meta.stamp != stamp {
-			typ, env, err := util.ProfileEnv(dir, profiles, pick.Word, func(string) {})
+			var err error
+			meta, err = loadProfileTargetMeta(dir, profiles, pick.Word, stamp)
 			if err != nil {
 				return agentproxy.Target{}, err
-			}
-			tiers := map[string]string{}
-			for _, tier := range modelid.TierWords {
-				if v, ok := envGet(env, modelid.TierEnvKey(tier)); ok && v != "" {
-					tiers[tier] = v
-				}
-			}
-			defaultModel, _ := envGet(env, "ANTHROPIC_MODEL")
-			if defaultModel == "" {
-				if f, err := profile.Read(dir, pick.Word, false, profile.Defaults(), func(string) {}); err == nil {
-					defaultModel = f["model"]
-				}
-			}
-			meta = &cachedConfMeta{
-				stamp:        stamp,
-				typ:          typ,
-				env:          env,
-				tiers:        tiers,
-				defaultModel: modelid.TrimWindowMarker(defaultModel),
 			}
 			d.mu.Lock()
 			d.confMeta[pick.Word] = meta
@@ -751,39 +732,17 @@ func (d *daemonServer) gatewayResolver(l *launcher) func(agentproxy.Pick) (agent
 		}
 
 		typ, env := meta.typ, meta.env
-		if !agentProxyServes(typ) {
-			return agentproxy.Target{}, errNotServed
-		}
-		t := agentproxy.Target{
-			Base:         anthropicURL,
-			Tiers:        make(map[string]string, len(meta.tiers)),
-			DefaultModel: meta.defaultModel,
-		}
-		for k, v := range meta.tiers {
-			t.Tiers[k] = v
+		t, err := targetFromMeta(meta)
+		if err != nil {
+			return agentproxy.Target{}, err
 		}
 
-		var err error
 		if typ == "apikey" || typ == "proxy" {
-			t.Key, _ = envGet(env, "ANTHROPIC_API_KEY")
-			base, _ := envGet(env, "ANTHROPIC_BASE_URL")
-			b, native := nativeBase(base)
-			if t.Base, err = url.Parse(b); err != nil || t.Base.Host == "" {
-				return agentproxy.Target{}, fmt.Errorf("profile %s has no usable base URL", pick.Word)
+			t, native, err := prepareGatewayTarget(env, t, pick.Word)
+			if err != nil || native {
+				return t, err
 			}
-			if native {
-				return t, nil
-			}
-			hint := agentproxy.Pick{Word: pick.Word, Model: pick.Model}
-			adapterModel, _ := t.Spec().AdapterModel(hint)
-			if modelid.IsTier(adapterModel) {
-				hint.Model = ""
-				adapterModel, _ = t.Spec().AdapterModel(hint)
-				if modelid.IsTier(adapterModel) {
-					adapterModel = ""
-				}
-			}
-			leaseID, port, err := d.acquireProfile(pick.Word, adapterModel, "subagent", 0)
+			leaseID, port, err := d.acquireProfile(pick.Word, adapterModelHint(t, pick), "subagent", 0)
 			if err != nil {
 				return agentproxy.Target{}, err
 			}
@@ -815,39 +774,11 @@ func (d *daemonServer) gatewayResolver(l *launcher) func(agentproxy.Pick) (agent
 		}
 
 		e.once.Do(func() {
-			var res agentproxy.Target
-			var sb *util.SharedBridge
-			var sbAuth string
-			var rerr error
-			res = t
-			switch typ {
-			case "sub":
-				tok, err := subToken(filepath.Join(profiles, pick.Word), quota.SubscriptionToken, l.claudeAuthCtx)
-				if err != nil {
-					rerr = err
-				} else {
-					res.OAuth = tok
-				}
-			case "token":
-				if res.OAuth, _ = envGet(env, "CLAUDE_CODE_OAUTH_TOKEN"); res.OAuth == "" {
-					rerr = errors.New("no OAuth token")
-				}
-			case "provider":
-				b, err := acquireBridge(dir, filepath.Dir(core), logPath, pick.Word, io.Discard)
-				if err != nil {
-					rerr = err
-				} else {
-					auth := filepath.Join(dir, "auth", pick.Word)
-					d.mu.Lock()
-					d.bridges = append(d.bridges, heldBridge{b: b, auth: auth})
-					d.mu.Unlock()
-					sb, sbAuth = b, auth
-					res.Base, res.Key = &url.URL{Scheme: "http", Host: "127.0.0.1:" + b.Port}, b.Key
-				}
-			default:
-				rerr = fmt.Errorf("unsupported profile type %q", typ)
-			}
+			res, sb, sbAuth, rerr := resolveNonGatewayTarget(typ, env, t, dir, profiles, core, logPath, pick.Word, l.claudeAuthCtx)
 			d.mu.Lock()
+			if sb != nil {
+				d.bridges = append(d.bridges, heldBridge{b: sb, auth: sbAuth})
+			}
 			e.t, e.err, e.at, e.sub, e.sb, e.sbAuth = res, rerr, time.Now(), res.OAuth != "", sb, sbAuth
 			d.mu.Unlock()
 		})
