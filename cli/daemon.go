@@ -38,7 +38,6 @@ const (
 	defaultAutoProfileIdle       = 60 * time.Second
 	defaultAutoDaemonIdle        = 30 * time.Second
 	daemonStartTimeout           = 15 * time.Second
-	daemonAcquireTimeout         = 600 * time.Second
 	maxUnixSockPathLen           = 95 // macOS sun_path is 104 bytes incl. NUL
 )
 
@@ -103,10 +102,7 @@ func daemonLogPath(stateDir string) string {
 // stateDir that stays within macOS's 104-byte sun_path bound even inside deep
 // test temp directories.
 func daemonSocketPath(stateDir string) string {
-	real := filepath.Clean(stateDir)
-	if r, err := filepath.EvalSymlinks(real); err == nil && r != "" {
-		real = r
-	}
+	real := paths.Resolve(stateDir)
 	direct := filepath.Join(real, "run", "daemon.sock")
 	if len(direct) <= maxUnixSockPathLen {
 		return direct
@@ -118,24 +114,6 @@ func daemonSocketPath(stateDir string) string {
 		return inTmp
 	}
 	return filepath.Join("/tmp", "ccmd-"+tag+".sock")
-}
-
-func binaryIdentity(bin string) string {
-	if bin == "" {
-		bin, _ = os.Executable()
-	}
-	if bin == "" {
-		return ""
-	}
-	resolved := bin
-	if r, err := filepath.EvalSymlinks(bin); err == nil && r != "" {
-		resolved = r
-	}
-	st, err := os.Stat(resolved)
-	if err != nil {
-		return resolved
-	}
-	return fmt.Sprintf("%s|%d|%d", resolved, st.ModTime().UnixNano(), st.Size())
 }
 
 // isScriptFile reports whether path begins with a #! shebang (used to honour
@@ -151,29 +129,40 @@ func isScriptFile(path string) bool {
 	return n == 2 && hdr[0] == '#' && hdr[1] == '!'
 }
 
-type daemonProfile struct {
-	name       string
-	stamp      confStamp
-	once       sync.Once
-	inst       *adapter.Instance
-	err        error
-	at         time.Time
-	leases     int
-	evicted    bool
-	evictTimer *time.Timer
-	evictGen   uint64
+type evictGate struct {
+	timer *time.Timer
+	gen   uint64
 }
 
-func (dp *daemonProfile) cancelEvictLocked() {
-	if dp.evictTimer != nil {
-		dp.evictTimer.Stop()
-		dp.evictTimer = nil
+func (g *evictGate) cancel() {
+	if g.timer != nil {
+		g.timer.Stop()
+		g.timer = nil
 	}
-	dp.evictGen++
+	g.gen++
+}
+
+type cachedConfMeta struct {
+	stamp        confStamp
+	typ          string
+	env          []string
+	tiers        map[string]string
+	defaultModel string
+}
+
+type daemonProfile struct {
+	name    string
+	stamp   confStamp
+	once    sync.Once
+	inst    *adapter.Instance
+	err     error
+	at      time.Time
+	leases  int
+	evicted bool
+	evict   evictGate
 }
 
 type activeLease struct {
-	id          uint64
 	dp          *daemonProfile
 	profile     string
 	role        string
@@ -195,16 +184,16 @@ type daemonServer struct {
 	idleDaemon  time.Duration
 	logf        func(format string, args ...any)
 
-	mu         sync.Mutex
-	profiles   map[string]*daemonProfile
-	leases     map[uint64]*activeLease
-	nextLease  uint64
-	draining   bool
-	closed     bool
-	evictTimer *time.Timer
-	evictGen   uint64
+	mu        sync.Mutex
+	profiles  map[string]*daemonProfile
+	leases    map[uint64]*activeLease
+	nextLease uint64
+	draining  bool
+	closed    bool
+	evict     evictGate
 
-	// For non-gateway profiles resolved by `ccmorph serve` (sub, token, provider).
+	// For profiles resolved by `ccmorph serve` (stamp-cached conf metadata + non-gateway targets).
+	confMeta  map[string]*cachedConfMeta
 	nonGW     map[string]*target
 	bridges   []heldBridge
 	sockBound bool
@@ -233,13 +222,14 @@ func newDaemonServer(stateDir, profileDirs string, supervised bool, logf func(st
 		stateDir:    stateDir,
 		profileDirs: profileDirs,
 		sockPath:    daemonSocketPath(stateDir),
-		binID:       binaryIdentity(""),
+		binID:       util.CurrentCoreIdentity(),
 		supervised:  supervised,
 		idleProfile: profIdle,
 		idleDaemon:  daemonIdle,
 		logf:        logf,
 		profiles:    map[string]*daemonProfile{},
 		leases:      map[uint64]*activeLease{},
+		confMeta:    map[string]*cachedConfMeta{},
 		nonGW:       map[string]*target{},
 		done:        make(chan struct{}),
 		startInst:   adapter.StartInstance,
@@ -335,33 +325,26 @@ func (d *daemonServer) unlinkOwnedSocketLocked() {
 	}
 }
 
-func (d *daemonServer) cancelEvictLocked() {
-	if d.evictTimer != nil {
-		d.evictTimer.Stop()
-		d.evictTimer = nil
-	}
-	d.evictGen++
-}
-
 // Close shuts down the control socket, all in-process profile instances, and
 // any provider bridges held by this daemon.
 func (d *daemonServer) Close() {
 	d.closeOnce.Do(func() {
 		d.mu.Lock()
 		d.closed = true
-		d.cancelEvictLocked()
+		d.evict.cancel()
 		d.unlinkOwnedSocketLocked()
 		srv := d.srv
 		ln := d.ln
 		var insts []*adapter.Instance
 		for _, dp := range d.profiles {
-			dp.cancelEvictLocked()
+			dp.evict.cancel()
 			if dp.inst != nil {
 				insts = append(insts, dp.inst)
 				dp.inst = nil
 			}
 		}
 		d.profiles = map[string]*daemonProfile{}
+		d.confMeta = map[string]*cachedConfMeta{}
 		bridges := d.bridges
 		d.bridges = nil
 		d.nonGW = map[string]*target{}
@@ -404,12 +387,12 @@ func (d *daemonServer) acquireProfile(name, model, role string, launcherPID int)
 		d.mu.Unlock()
 		return 0, "", errors.New("daemon closed")
 	}
-	d.cancelEvictLocked()
+	d.evict.cancel()
 	dp := d.profiles[name]
 	if dp == nil || dp.stamp != stamp || (dp.err != nil && time.Since(dp.at) > failureKept) || (dp.inst != nil && !dp.inst.Alive()) {
 		if dp != nil {
 			dp.evicted = true
-			dp.cancelEvictLocked()
+			dp.evict.cancel()
 			if dp.leases == 0 && dp.inst != nil {
 				closeOld = dp.inst
 				dp.inst = nil
@@ -418,12 +401,11 @@ func (d *daemonServer) acquireProfile(name, model, role string, launcherPID int)
 		dp = &daemonProfile{name: name, stamp: stamp}
 		d.profiles[name] = dp
 	}
-	dp.cancelEvictLocked()
+	dp.evict.cancel()
 	dp.leases++
 	d.nextLease++
 	id := d.nextLease
 	d.leases[id] = &activeLease{
-		id:          id,
 		dp:          dp,
 		profile:     name,
 		role:        role,
@@ -483,10 +465,10 @@ func (d *daemonServer) releaseLease(id uint64) {
 				toClose = dp.inst
 				dp.inst = nil
 			} else if d.idleProfile > 0 {
-				dp.cancelEvictLocked()
-				gen := dp.evictGen
+				dp.evict.cancel()
+				gen := dp.evict.gen
 				name := dp.name
-				dp.evictTimer = time.AfterFunc(d.idleProfile, func() {
+				dp.evict.timer = time.AfterFunc(d.idleProfile, func() {
 					d.expireIdleProfile(name, dp, gen)
 				})
 			}
@@ -496,9 +478,9 @@ func (d *daemonServer) releaseLease(id uint64) {
 		if d.draining {
 			shouldClose = true
 		} else if !d.supervised && d.idleDaemon > 0 {
-			d.cancelEvictLocked()
-			gen := d.evictGen
-			d.evictTimer = time.AfterFunc(d.idleDaemon, func() {
+			d.evict.cancel()
+			gen := d.evict.gen
+			d.evict.timer = time.AfterFunc(d.idleDaemon, func() {
 				d.expireIdleDaemon(gen)
 			})
 		}
@@ -516,10 +498,10 @@ func (d *daemonServer) releaseLease(id uint64) {
 func (d *daemonServer) expireIdleProfile(name string, dp *daemonProfile, gen uint64) {
 	var toClose *adapter.Instance
 	d.mu.Lock()
-	if !d.closed && d.profiles[name] == dp && dp.leases == 0 && dp.evictGen == gen {
+	if !d.closed && d.profiles[name] == dp && dp.leases == 0 && dp.evict.gen == gen {
 		delete(d.profiles, name)
 		dp.evicted = true
-		dp.evictTimer = nil
+		dp.evict.timer = nil
 		toClose = dp.inst
 		dp.inst = nil
 	}
@@ -531,7 +513,7 @@ func (d *daemonServer) expireIdleProfile(name string, dp *daemonProfile, gen uin
 
 func (d *daemonServer) expireIdleDaemon(gen uint64) {
 	d.mu.Lock()
-	shouldClose := !d.closed && !d.supervised && len(d.leases) == 0 && d.evictGen == gen
+	shouldClose := !d.closed && !d.supervised && len(d.leases) == 0 && d.evict.gen == gen
 	d.mu.Unlock()
 	if shouldClose {
 		d.Close()
@@ -543,9 +525,10 @@ func (d *daemonServer) expireIdleDaemon(gen uint64) {
 func (d *daemonServer) Evict(name string) {
 	var toClose *adapter.Instance
 	d.mu.Lock()
+	delete(d.confMeta, name)
 	if dp := d.profiles[name]; dp != nil {
 		dp.evicted = true
-		dp.cancelEvictLocked()
+		dp.evict.cancel()
 		delete(d.profiles, name)
 		if dp.leases == 0 && dp.inst != nil {
 			toClose = dp.inst
@@ -693,28 +676,53 @@ func (d *daemonServer) gatewayResolver(l *launcher) func(agentproxy.Pick) (agent
 			}
 			return agentproxy.Target{}, statErr
 		}
-		typ, env, err := util.ProfileEnv(dir, profiles, pick.Word, func(string) {})
-		if err != nil {
-			return agentproxy.Target{}, err
+		stamp := confStamp{mtime: st.ModTime().UnixNano(), size: st.Size()}
+		d.mu.Lock()
+		meta := d.confMeta[pick.Word]
+		d.mu.Unlock()
+		if meta == nil || meta.stamp != stamp {
+			typ, env, err := util.ProfileEnv(dir, profiles, pick.Word, func(string) {})
+			if err != nil {
+				return agentproxy.Target{}, err
+			}
+			tiers := map[string]string{}
+			for _, tier := range modelid.TierWords {
+				if v, ok := envGet(env, modelid.TierEnvKey(tier)); ok && v != "" {
+					tiers[tier] = v
+				}
+			}
+			defaultModel, _ := envGet(env, "ANTHROPIC_MODEL")
+			if defaultModel == "" {
+				if f, err := profile.Read(dir, pick.Word, false, profile.Defaults(), func(string) {}); err == nil {
+					defaultModel = f["model"]
+				}
+			}
+			meta = &cachedConfMeta{
+				stamp:        stamp,
+				typ:          typ,
+				env:          env,
+				tiers:        tiers,
+				defaultModel: modelid.TrimWindowMarker(defaultModel),
+			}
+			d.mu.Lock()
+			d.confMeta[pick.Word] = meta
+			d.mu.Unlock()
 		}
 
+		typ, env := meta.typ, meta.env
 		if !agentProxyServes(typ) {
 			return agentproxy.Target{}, errNotServed
 		}
-		t := agentproxy.Target{Base: anthropicURL, Tiers: map[string]string{}}
-		for _, tier := range modelid.TierWords {
-			if v, ok := envGet(env, modelid.TierEnvKey(tier)); ok && v != "" {
-				t.Tiers[tier] = v
-			}
+		t := agentproxy.Target{
+			Base:         anthropicURL,
+			Tiers:        make(map[string]string, len(meta.tiers)),
+			DefaultModel: meta.defaultModel,
 		}
-		defaultModel, _ := envGet(env, "ANTHROPIC_MODEL")
-		if defaultModel == "" {
-			if f, err := profile.Read(dir, pick.Word, false, profile.Defaults(), func(string) {}); err == nil {
-				defaultModel = f["model"]
-			}
+		for k, v := range meta.tiers {
+			t.Tiers[k] = v
 		}
-		t.DefaultModel = modelid.TrimWindowMarker(defaultModel)
 
+		var err error
 		if typ == "apikey" || typ == "proxy" {
 			t.Key, _ = envGet(env, "ANTHROPIC_API_KEY")
 			base, _ := envGet(env, "ANTHROPIC_BASE_URL")
@@ -749,7 +757,6 @@ func (d *daemonServer) gatewayResolver(l *launcher) func(agentproxy.Pick) (agent
 		}
 
 		// Non-gateway profiles (sub, token, provider): cached per confStamp.
-		stamp := confStamp{mtime: st.ModTime().UnixNano(), size: st.Size()}
 		var deadBridge heldBridge
 		d.mu.Lock()
 		e := d.nonGW[pick.Word]
@@ -950,7 +957,10 @@ func daemonEvictProfile(stateDir, name string) {
 
 func ensureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
 	sockPath := daemonSocketPath(stateDir)
-	wantBin := binaryIdentity(core)
+	wantBin := util.CurrentCoreIdentity()
+	if core != "" {
+		wantBin = util.BinaryIdentity(core)
+	}
 	if h, err := probeDaemonHealth(sockPath); err == nil && !h.Draining {
 		if h.Supervised || h.Binary == wantBin {
 			return sockPath, nil
@@ -1019,9 +1029,16 @@ func ensureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
 	go func() { _ = cmd.Wait(); close(died) }()
 
 	deadline := time.Now().Add(daemonStartTimeout)
+	pollCl, pollTr := unixClient(sockPath, 2*time.Second)
+	defer pollTr.CloseIdleConnections()
 	for time.Now().Before(deadline) {
-		if h, err := probeDaemonHealth(sockPath); err == nil && !h.Draining {
-			return sockPath, nil
+		if resp, err := pollCl.Get("http://daemon/health"); err == nil {
+			var h daemonHealth
+			ok := resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&h) == nil
+			resp.Body.Close()
+			if ok && !h.Draining {
+				return sockPath, nil
+			}
 		}
 		select {
 		case <-died:
@@ -1030,6 +1047,19 @@ func ensureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("daemon did not become ready within %ds (see %s)", int(daemonStartTimeout.Seconds()), logPath)
+}
+
+// acquireAdapterLease acquires a gateway route lease from the single daemon,
+// falling back to a private per-launch adapter only when core is a `#!` script
+// test double.
+func acquireAdapterLease(core, stateDir, profileDirs, profileName, model, role string, launcherPID int, errw io.Writer) (*daemonLease, bool) {
+	if isScriptFile(core) {
+		_ = os.MkdirAll(daemonRunDir(stateDir), 0o700)
+		logPath := daemonLogPath(stateDir)
+		pid, port, native, refused, stop, ok := util.PrivateAdapter(core, profileName, model, launcherPID, logPath, errw)
+		return &daemonLease{PID: pid, Port: port, Native: native, Refused: refused, Log: logPath, closeFn: stop}, ok
+	}
+	return acquireDaemonLease(core, stateDir, profileDirs, profileName, model, role, launcherPID, errw)
 }
 
 func acquireDaemonLease(core, stateDir, profileDirs, profileName, model, role string, launcherPID int, errw io.Writer) (*daemonLease, bool) {
@@ -1056,7 +1086,7 @@ func acquireDaemonLease(core, stateDir, profileDirs, profileName, model, role st
 			return d.DialContext(ctx, "unix", sockPath)
 		},
 		DisableKeepAlives:     true,
-		ResponseHeaderTimeout: daemonAcquireTimeout,
+		ResponseHeaderTimeout: util.AdapterReadyLimit(),
 	}
 	cl := &http.Client{Transport: tr}
 	resp, err := cl.Post("http://daemon/lease", "application/json", bytes.NewReader(payload))

@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func fakeChatGateway(t *testing.T, models []string, wantKey string) *httptest.Server {
@@ -168,6 +170,50 @@ func TestStartInstanceConcurrentMultiProfile(t *testing.T) {
 			t.Fatalf("instance %s not alive", inst.Profile)
 		}
 	}
+}
+
+func TestInstanceAliveDoesNotBlockDuringEnsureModel(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	prevInv := inventoryFn
+	t.Cleanup(func() { inventoryFn = prevInv })
+
+	state := t.TempDir()
+	profiles := filepath.Join(state, "profiles")
+	_ = os.MkdirAll(profiles, 0o700)
+	gw := fakeChatGateway(t, []string{"m-old", "m-new"}, "sk-lock")
+	defer gw.Close()
+	conf := "type=apikey\nbase_url=" + gw.URL + "\n" + "api_" + "key=sk-lock\nmodel=m-old\n"
+	if err := os.WriteFile(filepath.Join(state, "gw.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inst, err := StartInstance(InstanceOptions{Profile: "gw", Model: "m-old", StateDir: state, ProfileDirs: profiles})
+	if err != nil {
+		t.Fatalf("StartInstance: %v", err)
+	}
+	defer inst.Close()
+
+	inventoryFn = func(string, string, *http.Client) ([]any, []string, error) {
+		close(entered)
+		<-release
+		return nil, nil, context.DeadlineExceeded
+	}
+	done := make(chan error, 1)
+	go func() { done <- inst.ensureModel(context.Background(), "m-new") }()
+	<-entered
+
+	aliveDone := make(chan bool, 1)
+	go func() { aliveDone <- inst.Alive() }()
+	select {
+	case ok := <-aliveDone:
+		if !ok {
+			t.Fatal("Alive() returned false while instance was running")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Alive() blocked while ensureModel was in network I/O")
+	}
+	close(release)
+	<-done
 }
 
 func itoa(n int) string {

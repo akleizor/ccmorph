@@ -509,15 +509,7 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 				adapterModel = ""
 			}
 		}
-		var lease *daemonLease
-		var ok bool
-		if isScriptFile(core) {
-			pid, p, native, refused, stop, pok := util.PrivateAdapter(core, pick.Word, adapterModel, l.launcherPID, logPath, io.Discard)
-			lease = &daemonLease{PID: pid, Port: p, Native: native, Refused: refused, closeFn: stop}
-			ok = pok
-		} else {
-			lease, ok = acquireDaemonLease(core, dir, profiles, pick.Word, adapterModel, "subagent", l.launcherPID, io.Discard)
-		}
+		lease, ok := acquireAdapterLease(core, dir, profiles, pick.Word, adapterModel, "subagent", l.launcherPID, io.Discard)
 		if !ok {
 			return agentproxy.Target{}, holds, fmt.Errorf("adapter for %s did not start", pick.Word)
 		}
