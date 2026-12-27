@@ -82,20 +82,7 @@ type StateRecord interface {
 type RouteEnv map[string]string
 
 func isAllowedRouteEnvKey(key string) bool {
-	switch key {
-	case "ANTHROPIC_SMALL_FAST_MODEL",
-		"CLAUDE_CODE_SUBAGENT_MODEL",
-		"CLAUDE_CODE_DISABLE_ADVISOR_TOOL",
-		"CLAUDE_CODE_MODEL_CAPABILITIES",
-		"CLAUDE_CODE_ALWAYS_ENABLE_EFFORT":
-		return true
-	}
-	for _, tier := range modelid.TierWords {
-		if key == modelid.TierEnvKey(tier) {
-			return true
-		}
-	}
-	return false
+	return isModelEnvKey(key) || isRouteEnvKey(key)
 }
 
 func validateRouteEnv(env map[string]string) error {

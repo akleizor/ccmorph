@@ -7,7 +7,6 @@ import (
 	"unicode"
 
 	"github.com/akleizor/ccmorph/util/argparse"
-	"github.com/akleizor/ccmorph/util/modelid"
 )
 
 // Program names and exit statuses the Python CLI contract uses. Usage errors
@@ -521,10 +520,10 @@ func ParseTierOverrides(items []string) map[string]string {
 	out := map[string]string{}
 	for _, item := range items {
 		alias, model, ok := strings.Cut(item, "=")
-		alias = strings.ToLower(strings.TrimSpace(alias))
-		model = strings.TrimSpace(model)
+		alias = strings.ToLower(pyStrip(alias))
+		model = pyStrip(model)
 		if ok && alias != "" && model != "" {
-			out[alias] = strings.TrimSuffix(model, modelid.WindowMarker)
+			out[alias] = TrimWindowMarker(model)
 		}
 	}
 	return out
