@@ -6,7 +6,7 @@ credential finder and the quota sign-in reader globbed one account directory
 down as well. A mixed dir whose other provider signed in below the top read as
 Antigravity-only, and the catalogue handed to the bridge blanked that
 provider's models. The fix gave the sign-in pattern set one owner
-(util/signinfiles.go: SignInFiles, with AuthJSONFiles sharing its first two
+(util/signin_files.go: SignInFiles, with AuthJSONFiles sharing its first two
 patterns for the login's umask repair); this guard fails when a tracked Go file
 spells the pattern set itself again, because a private spelling is how the
 readers drifted apart in the first place.
@@ -30,7 +30,7 @@ from support import HANG_TIMEOUT
 
 ROOT = Path(__file__).resolve().parent.parent
 # The one file allowed to spell the auth dir's JSON patterns.
-OWNER = Path("util") / "signinfiles.go"
+OWNER = Path("util") / "signin_files.go"
 # The one-level-down literal: a sign-in pattern set always carries it.
 SIGNIN_DEEP = "*/*.json"
 # A Go string literal that is a sign-in-shaped JSON glob: the wildcard starts a

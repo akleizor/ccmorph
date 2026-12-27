@@ -195,7 +195,7 @@ def test_the_fake_ends_when_its_own_launcher_is_gone_gh_434(tmp_path, output):
 
 
 def _start_like_the_launcher(tmp_path: Path, env: dict) -> subprocess.Popen:
-    """Start the fake the way `util adapter-start` does (util/adapterstart.go).
+    """Start the fake the way `util adapter-start` does (util/adapter_start.go).
 
     The named parent is this test process, an ancestor of the fake, as the
     launcher is. The starter sends the fake's stdout to a ready file, waits for

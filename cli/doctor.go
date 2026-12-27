@@ -333,7 +333,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	// classification cache and the listing's declared protocols), so doctor
 	// reports what launch would actually do, never a guess. A tier word above is
 	// already the id a launch resolves it to; then launch strips its window
-	// marker (modelid.TrimWindowMarker) before the adapter sees it (util/adapterstart), translates
+	// marker (modelid.TrimWindowMarker) before the adapter sees it (util/adapter_start), translates
 	// that wire id through model_map, and classifies the target; so the verdict
 	// is asked about that id. A row decided for a model the launch never
 	// classifies would call a profile ready that dies at adapter start (#412,
