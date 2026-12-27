@@ -143,14 +143,18 @@ func (e *RecordTooLargeError) Error() string {
 // socket or device under the name is refused without blocking, and a regular
 // file is read only up to limit bytes. A limit <= 0 selects MaxRecordBytes.
 func ReadRecordBytes(path string, limit int64) ([]byte, error) {
-	if limit <= 0 {
-		limit = MaxRecordBytes
-	}
 	f, info, err := paths.OpenRegular(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	return readBounded(f, info, path, limit)
+}
+
+func readBounded(f *os.File, info os.FileInfo, path string, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		limit = MaxRecordBytes
+	}
 	if info.Size() > limit {
 		return nil, &RecordTooLargeError{Path: path, Limit: limit, Size: info.Size()}
 	}
