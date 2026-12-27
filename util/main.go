@@ -18,8 +18,6 @@ var verbs = map[string]verb{
 	"bridge-start":           bridgeStart,
 	"route-hold":             routeHold,
 	"claude-session":         claudeSession,
-	"profile-read":           profileRead,
-	"profile-env":            profileEnv,
 	"normalize-plugin-index": normalizePluginIndexVerb,
 	"compinit-runs":          compinitRunsVerb,
 	"fpath-bound":            fpathBoundVerb,

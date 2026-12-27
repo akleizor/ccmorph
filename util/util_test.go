@@ -295,3 +295,33 @@ func TestPickerRewriteLeavesInvalidUTF8Alone(t *testing.T) {
 		t.Fatalf("the rewrite changed the file:\n got %q\nwant %q", got, want)
 	}
 }
+
+// SLIM-03: `util profile-read` and `util profile-env` left with the zsh launch
+// that read them (SLIM-02). The words answer like any other unknown verb:
+// usage on stderr, exit 2, stdout silent — even in a v0.4.3 launcher's
+// 5-operand form (#137).
+func TestLegacyProfileVerbsAnswerUsage(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for _, verb := range []string{"profile-read", "profile-env"} {
+		if verbs[verb] != nil {
+			t.Errorf("util still dispatches %q", verb)
+		}
+		for _, args := range [][]string{
+			{verb, dir, "gone", "0", "PL", "ML"},
+			{verb, dir, "gone", "0"},
+			{verb, dir, "gone"},
+		} {
+			var out, errw bytes.Buffer
+			if got := Main(args, nil, &out, &errw); got != 2 {
+				t.Errorf("%v = %d, want 2", args, got)
+			}
+			if !strings.HasPrefix(errw.String(), "usage: ccmorph-core util") {
+				t.Errorf("%v answered stderr %q, want the usage line", args, errw.String())
+			}
+			if out.Len() != 0 {
+				t.Errorf("%v wrote %q to stdout, want nothing", args, out.String())
+			}
+		}
+	}
+}

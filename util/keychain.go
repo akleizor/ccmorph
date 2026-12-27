@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -231,66 +230,4 @@ func keychainMoveFields(conf, name, path, old, text string, before map[string]st
 		deleteKeychainItem(ref, "")
 	}
 	return nil
-}
-
-// profileRead: profile-read <state> <name> <secure 0|1> [<profile env> <mapping env>]
-// prints the profile's fields as NUL-separated key/value pairs for _ccm_read,
-// or the refusal on stdout with exit 1. Removed-key notices go to stderr.
-// The two trailing operands are the env-key lists a v0.4.3 launcher still passes
-// when it outlives an update (#137); the lists live in Go now (#130), so they
-// are accepted and ignored.
-func profileRead(args []string, _ io.Reader, out, errw io.Writer) int {
-	if len(args) != 3 && len(args) != 5 {
-		return 2
-	}
-	fields, err := profile.Read(args[0], args[1], args[2] == "1",
-		profile.Defaults(),
-		func(line string) { fmt.Fprintln(errw, line) })
-	if err != nil {
-		io.WriteString(out, err.Error())
-		return 1
-	}
-	var b strings.Builder
-	for k, v := range fields {
-		b.WriteString(k + "\x00" + v + "\x00")
-	}
-	io.WriteString(out, b.String()+".") // $(…) strips trailing NULs; the dot keeps the last empty value
-	return 0
-}
-
-// ProfileEnv reads, validates and builds the profile's launch environment, one
-// VAR=value per entry, with its type. A refusal is the error; removed-key notices
-// go to notice.
-func ProfileEnv(state, profiles, name string, notice func(string)) (typ string, env []string, err error) {
-	f, err := profile.Read(state, name, true, profile.Defaults(), notice)
-	if err == nil {
-		err = profile.Validate(name, f)
-	}
-	if err == nil {
-		env, err = profile.Env(name, profiles, f)
-	}
-	if err != nil {
-		return "", nil, err
-	}
-	return f["type"], env, nil
-}
-
-// profileEnv is `util profile-env <state dir> <profiles dir> <name>`: ProfileEnv as
-// text, one VAR=value per line after a first `type=<type>` line. A refusal goes to
-// stdout with exit 1. A v0.4.3 launcher's two trailing env-key list operands are
-// accepted and ignored (#137, tests/old_launcher_contract_test.py).
-func profileEnv(args []string, _ io.Reader, out, errw io.Writer) int {
-	if len(args) != 3 && len(args) != 5 {
-		return 2
-	}
-	typ, env, err := ProfileEnv(args[0], args[1], args[2], func(line string) { fmt.Fprintln(errw, line) })
-	if err != nil {
-		io.WriteString(out, err.Error())
-		return 1
-	}
-	fmt.Fprintln(out, "type="+typ)
-	for _, l := range env {
-		fmt.Fprintln(out, l)
-	}
-	return 0
 }

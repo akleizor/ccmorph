@@ -26,10 +26,10 @@ import (
 // secret whatever it is asked for: profile.Read resolves `api_key` and `token`
 // out of the login keychain, and a value that left this process could reach a
 // log, a `ps` row or a supervisor's stderr. The add-on needs `type` and
-// `model`; nothing it needs is a secret. That is why it is not the existing
-// `profile-read`, which answers the launch with every field, secrets among
-// them, NUL-separated for zsh: one reader (profile.Read), two callers that may
-// see different amounts of it.
+// `model`; nothing it needs is a secret. That is why it is not the launch's
+// own read (ProfileEnv), which answers with every field, secrets among
+// them: one reader (profile.Read), two callers that may see different amounts
+// of it.
 //
 // They live in util, not in agentproxy beside the edge verbs: profile and
 // util/proc are leaves util already imports, so the words reach their owners
