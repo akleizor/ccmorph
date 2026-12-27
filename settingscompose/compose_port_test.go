@@ -3,6 +3,7 @@ package settingscompose
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -487,28 +488,34 @@ func TestComposeLayering(t *testing.T) {
 
 func TestComposeSavedCopy(t *testing.T) {
 	t.Parallel()
-	t.Run("a projection interrupted after writing settings is not folded as an edit", func(t *testing.T) { // test_a_projection_interrupted_after_writing_settings_is_not_folded_as_an_edit
-		h := newHome(t)
-		h.put(h.canonical, `{"theme":"dark"}`)
-		h.run("--acw", "none")
-		// Killed after settings.json was replaced but before the saved copy was promoted.
-		doc := h.get(h.p("settings.json"))
-		doc["autoCompactWindow"] = 300000
-		data, _ := json.MarshalIndent(doc, "", "  ")
-		data = append(data, '\n')
-		os.WriteFile(h.p("cache", "settings.base.pending.json"), data, 0o644)
-		os.WriteFile(h.p("settings.json"), data, 0o644)
-		h.fold()
-		if _, ok := h.get(h.p("settings.profile.json"))["autoCompactWindow"]; ok {
-			t.Fatal("a budget ccmorph derived became the profile's own choice")
-		}
-		if !bytes.Equal(h.bytes(h.p("cache", "settings.base.json")), data) {
-			t.Fatal("the saved copy was not promoted")
-		}
-		if _, err := os.Stat(h.p("cache", "settings.base.pending.json")); err == nil {
-			t.Fatal("the pending copy was left behind")
-		}
-	})
+	for _, mode := range []string{"fold", "materialize"} {
+		t.Run(mode+" promotes a pending copy after settings were written", func(t *testing.T) {
+			h := newHome(t)
+			h.put(h.canonical, `{"theme":"dark"}`)
+			h.run("--acw", "none")
+			// Killed after settings.json was replaced but before the saved copy was promoted.
+			doc := h.get(h.p("settings.json"))
+			doc["autoCompactWindow"] = 300000
+			data, _ := json.MarshalIndent(doc, "", "  ")
+			data = append(data, '\n')
+			os.WriteFile(h.p("cache", "settings.base.pending.json"), data, 0o644)
+			os.WriteFile(h.p("settings.json"), data, 0o644)
+			if mode == "fold" {
+				h.fold()
+			} else {
+				h.run()
+			}
+			if _, ok := h.get(h.p("settings.profile.json"))["autoCompactWindow"]; ok {
+				t.Fatal("a budget ccmorph derived became the profile's own choice")
+			}
+			if !bytes.Equal(h.bytes(h.p("cache", "settings.base.json")), data) {
+				t.Fatal("the saved copy was not promoted")
+			}
+			if _, err := os.Stat(h.p("cache", "settings.base.pending.json")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the pending copy was not removed: %v", err)
+			}
+		})
+	}
 	t.Run("a projection interrupted before writing settings is discarded", func(t *testing.T) { // test_a_projection_interrupted_before_writing_settings_is_discarded
 		h := newHome(t)
 		h.put(h.canonical, `{"theme":"dark"}`)
