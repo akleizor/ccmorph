@@ -234,23 +234,27 @@ func TestInstallPlatformArtifact(t *testing.T) {
 	})
 }
 
-func installParseShellList(t *testing.T, text, name string) []string {
-	t.Helper()
-	prefix := name + "=\""
-	start := strings.Index(text, prefix)
-	if start < 0 {
-		t.Fatalf("install.sh has no %s list", name)
-	}
-	rest := text[start+len(prefix):]
-	end := strings.Index(rest, "\"")
-	if end < 0 {
-		t.Fatalf("install.sh %s list is unterminated", name)
-	}
-	return strings.Split(rest[:end], "\n")
-}
-
 func TestInstallManifestAndPriorSnapshot(t *testing.T) {
-	t.Run("manifest matches install.sh", func(t *testing.T) {
+	t.Run("manifest is the explicit install allowlist", func(t *testing.T) {
+		want := []InstallManifestEntry{
+			{Rel: "install.sh", Executable: true},
+			{Rel: "share/usage-export", Executable: true},
+			{Rel: "share/model-catalogue.json"},
+			{Rel: "share/drivers/agy.json"},
+			{Rel: "share/benchmarks.json"},
+			{Rel: "share/window-sources.json"},
+			{Rel: "share/provider-presets.tsv"},
+			{Rel: "share/claude-plugin/.claude-plugin/plugin.json"},
+			{Rel: "share/claude-plugin/commands/hop.md"},
+			{Rel: "share/claude-plugin/commands/profile.md"},
+			{Rel: "share/claude-plugin/hooks/hooks.json"},
+			{Rel: "share/claude-plugin-router/.claude-plugin/plugin.json"},
+			{Rel: "share/claude-plugin-router/hooks/hooks.json"},
+			{Rel: "share/claude-plugin-router/skills/router/SKILL.md"},
+			{Rel: "share/zsh/site-functions/_ccmorph"},
+			{Rel: "share/local.sh.example", DestRel: "local.sh.example"},
+			{Rel: "share/profile.conf.example", DestRel: "profile.conf.example"},
+		}
 		_, file, _, ok := runtime.Caller(0)
 		if !ok {
 			t.Fatal("cannot locate test source")
@@ -261,18 +265,8 @@ func TestInstallManifestAndPriorSnapshot(t *testing.T) {
 			t.Fatalf("read install.sh: %v", err)
 		}
 		text := string(script)
-		var want []InstallManifestEntry
-		for _, rel := range installParseShellList(t, text, "EXECUTABLES") {
-			want = append(want, InstallManifestEntry{Rel: rel, Executable: true})
-		}
-		for _, rel := range installParseShellList(t, text, "DATA_FILES") {
-			want = append(want, InstallManifestEntry{Rel: rel})
-		}
-		for _, rel := range []string{"share/local.sh.example", "share/profile.conf.example"} {
-			if !strings.Contains(text, `_replace "$SRC/`+rel+`"`) {
-				t.Fatalf("install.sh no longer copies %s", rel)
-			}
-			want = append(want, InstallManifestEntry{Rel: rel})
+		if strings.Contains(text, "EXECUTABLES=") || strings.Contains(text, "DATA_FILES=") {
+			t.Fatal("install.sh still carries a shell manifest list; Go owns the allowlist")
 		}
 		got := InstallManifest()
 		if !reflect.DeepEqual(got, want) {

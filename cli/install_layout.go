@@ -149,10 +149,20 @@ func InstallDriverArtifactHost(sourceRoot string) string {
 }
 
 // InstallManifestEntry is one source-root file the installer copies into the
-// config root.
+// config root. DestRel overrides Rel when the installed path differs from the
+// source path (for example share/local.sh.example -> local.sh.example).
 type InstallManifestEntry struct {
 	Rel        string
+	DestRel    string
 	Executable bool
+}
+
+// Dest returns the installed relative path under the config root.
+func (e InstallManifestEntry) Dest() string {
+	if e.DestRel != "" {
+		return e.DestRel
+	}
+	return e.Rel
 }
 
 var installManifest = []InstallManifestEntry{
@@ -171,12 +181,13 @@ var installManifest = []InstallManifestEntry{
 	{Rel: "share/claude-plugin-router/hooks/hooks.json"},
 	{Rel: "share/claude-plugin-router/skills/router/SKILL.md"},
 	{Rel: "share/zsh/site-functions/_ccmorph"},
-	{Rel: "share/local.sh.example"},
-	{Rel: "share/profile.conf.example"},
+	{Rel: "share/local.sh.example", DestRel: "local.sh.example"},
+	{Rel: "share/profile.conf.example", DestRel: "profile.conf.example"},
 }
 
 // InstallManifest returns the explicit allowlist of files copied from the
-// source root, in install.sh order: executables, data files, then examples.
+// source root, in order: executables, data files, then examples. It is the
+// sole manifest; install.sh is a thin bootstrapper and carries no list.
 func InstallManifest() []InstallManifestEntry {
 	out := make([]InstallManifestEntry, len(installManifest))
 	copy(out, installManifest)

@@ -11850,10 +11850,10 @@ test_the_installer_wires_no_shell_and_installs_managed_commands() {
   # ccmorph installs only its own command. Anthropic's native `claude` command
   # remains entirely user-owned and is never copied, renamed, or shadowed.
   local installer="$(<"$REPO_ROOT/install.sh")"
-  local rc=0
+  local rc=0 test_home
 
-  assert_contains "$installer" '_link "$CONFIG_DIR/bin/ccmorph" "$BIN_DIR/ccmorph"' \
-    'installer must place ccmorph on PATH' || rc=1
+  assert_contains "$installer" 'exec "$_ccm_core" install' \
+    'installer must delegate installation to ccmorph-core' || rc=1
   assert_not_contains "$installer" 'cp "$SRC/claude" "$BIN_DIR/claude"' \
     'installer must not install a claude wrapper' || rc=1
   assert_not_contains "$installer" 'source \"$CONFIG_DIR/lib/ccmorph.sh\"' \
@@ -11864,6 +11864,29 @@ test_the_installer_wires_no_shell_and_installs_managed_commands() {
     'installer must not resurrect the retired per-operator launcher' || rc=1
   assert_not_contains "$installer" 'source "$RC"' \
     'installer must not source or edit startup files' || rc=1
+
+  test_home=$(mktemp -d)
+  mkdir -p "$test_home/stub"
+  printf '#!/bin/sh\nexit 0\n' > "$test_home/stub/claude"
+  chmod +x "$test_home/stub/claude"
+  if ! env -i HOME="$test_home" ZDOTDIR="$test_home" PATH="$test_home/stub:/usr/bin:/bin" \
+    sh "$REPO_ROOT/install.sh" >/dev/null 2>&1 </dev/null; then
+    print -u2 -- 'install.sh failed in isolated home'
+    rc=1
+  fi
+  if [[ ! -L "$test_home/.local/bin/ccmorph" ]] || [[ "$(readlink "$test_home/.local/bin/ccmorph")" != "$test_home/.config/ccmorph/bin/ccmorph" ]]; then
+    print -u2 -- 'installer must link ~/.local/bin/ccmorph to ~/.config/ccmorph/bin/ccmorph'
+    rc=1
+  fi
+  if [[ -e "$test_home/.local/bin/claude" || -L "$test_home/.local/bin/claude" ]]; then
+    print -u2 -- 'installer must not place a claude wrapper on PATH'
+    rc=1
+  fi
+  if [[ -e "$test_home/.zshrc" || -e "$test_home/.bashrc" ]]; then
+    print -u2 -- 'installer must not create or edit shell startup files'
+    rc=1
+  fi
+  rm -rf "$test_home"
   return $rc
 }
 
