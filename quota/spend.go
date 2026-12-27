@@ -892,6 +892,17 @@ func canRead(path string, mode uint32) bool {
 	return err == nil || errors.Is(err, fs.ErrNotExist)
 }
 
+// ownerReadableRegular is the mode-bit fast path for an owned receipt.
+// A symlink's mode says nothing about its target; root also needs canRead.
+func ownerReadableRegular(info fs.FileInfo, euid int) bool {
+	mode := info.Mode()
+	if euid <= 0 || !mode.IsRegular() || mode.Perm()&0o400 == 0 {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == euid
+}
+
 // dirEntries is a directory's listing, with a directory that is not there
 // counted as empty: a store nothing has written yet is an empty store, not an
 // unreadable one. ok is false only when the listing itself could not be read,
@@ -939,6 +950,7 @@ func receiptMarks(dir string) (marks []fileMark, partial, ok bool) {
 		receiptsListed(dir)
 	}
 	marks = make([]fileMark, 0, len(entries))
+	euid := os.Geteuid()
 	for _, e := range entries {
 		n := e.Name()
 		if e.IsDir() || !paths.IsReceiptName(n) {
@@ -952,7 +964,7 @@ func receiptMarks(dir string) (marks []fileMark, partial, ok bool) {
 			partial = true
 			continue
 		}
-		if !canRead(filepath.Join(dir, n), accessRead) {
+		if !ownerReadableRegular(info, euid) && !canRead(filepath.Join(dir, n), accessRead) {
 			partial = true
 			continue
 		}
@@ -1124,6 +1136,7 @@ func folderMarks(dir string) (fingerprint string, partial, ok bool) {
 		return "", false, false
 	}
 	marks := make([]string, 0, len(entries))
+	euid := os.Geteuid()
 	for _, e := range entries {
 		n := e.Name()
 		if e.IsDir() || !paths.IsReceiptName(n) {
@@ -1137,7 +1150,7 @@ func folderMarks(dir string) (fingerprint string, partial, ok bool) {
 			partial = true
 			continue
 		}
-		if !canRead(filepath.Join(dir, n), accessRead) {
+		if !ownerReadableRegular(info, euid) && !canRead(filepath.Join(dir, n), accessRead) {
 			partial = true
 			continue
 		}
