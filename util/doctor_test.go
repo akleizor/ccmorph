@@ -161,11 +161,22 @@ func TestRunningAdapterMatchesArgvAcrossSpaces(t *testing.T) {
 // it must still match.
 func TestRunningAdapterReadsPastACallerWidthLimit(t *testing.T) {
 	t.Setenv("COLUMNS", "80")
+	// On darwin the table is the kernel's sysctl, which no exported width can
+	// truncate; the ps fallback is the reader the unlimited ask exists for, so
+	// force it here, as the stalled-ps test does (GH-2179).
+	orig := sysctlTable
+	sysctlTable = func() (map[int]psRow, bool) { return nil, false }
+	t.Cleanup(func() { sysctlTable = orig })
 	profile := "rw" + strconv.Itoa(os.Getpid())
 	long := filepath.Join(t.TempDir(), strings.Repeat("d", 70), "ccmorph-core")
 	cmd := holdProc(t, os.Args[0], BridgeFiles(t.TempDir(), "p")[2], long, "adapter", profile)
 	want := fmt.Sprintf("%d\t%d:shim", cmd.Process.Pid, cmd.Process.Pid)
-	if got := runningAdapter(profile); got != want {
+	// The table without runningAdapter's one-second bound: the unlimited width
+	// is under test, not how fast a loaded machine reads its process list; the
+	// bound answered __UNKNOWN__ past 1s on a loaded runner and this test
+	// flakes red with it (GH-2179).
+	table := processTableWithin(context.Background())
+	if got := adapterSession(table, profile); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
