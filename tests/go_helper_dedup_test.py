@@ -1625,7 +1625,7 @@ def test_the_untouched_guard_rejects_an_over_applied_sweep_issue_1774(tmp_path, 
     ("util/setup.go", '\t\tcase paths.SameFile(hLink, hSrc):', '\t\tcase sameTarget(hLink, hSrc):', "setupProfile"),
     ("cli/doctor_completion.go", '\tif paths.SameFile(spelled, dir) {', '\twant, err := os.Stat(dir)\n\tif err != nil {\n\t\treturn ""\n\t}\n\tif same, err := os.Stat(spelled); err == nil && os.SameFile(same, want) {', "completionSpelling"),
     ("shim/catalogue.go", '\tif !paths.Exists(r.adapter) {', '\tif _, err := os.Stat(r.adapter); err != nil {', "ensure"),
-    ("util/paths/usagestore.go", '\t\tif IsDir(strings.TrimSuffix(dayPath, ".jsonl")) {', '\t\tif info, err := os.Stat(strings.TrimSuffix(dayPath, ".jsonl")); err == nil && info.IsDir() {', "ReadUsageArchive"),
+    ("util/paths/usagestore.go", '\t\tif IsDir(strings.TrimSuffix(dayPath, ".jsonl")) {', '\t\tif info, err := os.Stat(strings.TrimSuffix(dayPath, ".jsonl")); err == nil && info.IsDir() {', "readUsageArchive"),
 ])
 def test_the_same_target_callers_and_three_sites_stand_issue_1776(path, fixed, original, func_name):
     assert_paths_site(path, func_name, fixed, original, "GH-1776")

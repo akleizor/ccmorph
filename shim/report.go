@@ -457,7 +457,7 @@ func moveFlatRows() {
 		dir := filepath.Join(base, info.ModTime().UTC().Format(paths.DayLayout))
 		names, checked := archiveNames[dir]
 		if !checked {
-			rows, err := paths.ReadUsageArchive(dir + ".jsonl")
+			rows, err := paths.ReadUsageArchiveUncached(dir + ".jsonl")
 			if err != nil {
 				continue
 			}

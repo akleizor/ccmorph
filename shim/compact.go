@@ -265,12 +265,12 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	archived, err := paths.ReadUsageArchive(archivePath)
+	archived, err := paths.ReadUsageArchiveUncached(archivePath)
 	if err != nil {
 		if recoverErr := recoverFirstArchive(archivePath, folder); recoverErr != nil {
 			return false, errors.Join(err, recoverErr)
 		}
-		archived, err = paths.ReadUsageArchive(archivePath)
+		archived, err = paths.ReadUsageArchiveUncached(archivePath)
 		if err != nil {
 			return false, err
 		}
@@ -297,7 +297,7 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 				return
 			}
 			if archived != nil {
-				active, _ := paths.ReadUsageArchive(archivePath)
+				active, _ := paths.ReadUsageArchiveUncached(archivePath)
 				err = errors.Join(err, writeUsageArchiveWithPrevious(archivePath, archived, active))
 			} else {
 				for _, path := range []string{archivePath, archivePath + ".idx"} {
@@ -312,7 +312,7 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 			return false, err
 		}
 		compactPublished(archivePath)
-		verified, verr := paths.ReadUsageArchive(archivePath)
+		verified, verr := paths.ReadUsageArchiveUncached(archivePath)
 		if verr != nil {
 			return false, verr
 		}

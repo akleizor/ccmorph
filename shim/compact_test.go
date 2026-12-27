@@ -972,3 +972,31 @@ func TestCompactUsageBackgroundSingletonAndCooldown(t *testing.T) {
 		t.Fatalf("background pass did not resume after cooldown expired: %v", err)
 	}
 }
+
+// Background compaction must not pin historical day archives into the
+// process-global archive memo of a long-lived daemon.
+func TestCompactUsageDoesNotPinArchiveInGlobalMemo(t *testing.T) {
+	oldSettle := paths.ArchiveSettle
+	paths.ArchiveSettle = 0
+	t.Cleanup(func() { paths.ArchiveSettle = oldSettle })
+
+	base := stateHome(t)
+	seedCompactRow(t, base, "2026-11-14", "a.json", `{"response_id":"a","turn_id":"t","usage":{"cost":1}}`, 10)
+	if _, err := CompactUsage(base, compactNow, 0); err != nil {
+		t.Fatalf("CompactUsage: %v", err)
+	}
+	// A subsequent cached read must still hit disk (1 load), proving
+	// CompactUsage did not leave 2026-11-14 pinned in archiveMemos.
+	var loads int
+	oldLoaded := paths.UsageArchiveLoaded
+	paths.UsageArchiveLoaded = func(string) { loads++ }
+	t.Cleanup(func() { paths.UsageArchiveLoaded = oldLoaded })
+
+	rows, err := paths.ReadUsageArchive(filepath.Join(base, "2026-11-14.jsonl"))
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("ReadUsageArchive: rows=%d err=%v", len(rows), err)
+	}
+	if loads != 1 {
+		t.Fatalf("post-compaction ReadUsageArchive loads = %d, want 1 (compaction must not populate memo)", loads)
+	}
+}
