@@ -59,15 +59,6 @@ func (s *testFIFOSignal) wait(t *testing.T) string {
 	}
 }
 
-func (s *testFIFOSignal) none(t *testing.T) {
-	t.Helper()
-	select {
-	case got := <-s.events:
-		t.Fatalf("unexpected FIFO signal %q on %s", got, s.path)
-	default:
-	}
-}
-
 func writeAdapterTestCore(t *testing.T, body string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "core")
