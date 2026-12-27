@@ -781,7 +781,7 @@ def test_quota_and_the_export_count_a_receipt_by_one_rule():
     assert "costLimit" not in export and "EstimatedCost" not in export, (
         "quota/export.go prices a receipt by its own cost bound; priceOf owns it")
     # The export reads the store through the one reader the report and quota use.
-    assert "shim.ReadUsageReceipts(" in export, "the export walks the store its own way"
+    assert "shim.VisitUsageReceiptsUncached(" in export, "the export walks the store its own way"
 
 
 # #521: the write-temp-then-rename dance — a temp in the target's own

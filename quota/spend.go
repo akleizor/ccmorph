@@ -105,41 +105,41 @@ func TaskSpendUSD(task string) (float64, error) {
 		return 0, errors.New("invalid task tag: use 1-64 letters, digits, dots, underscores or hyphens")
 	}
 	var unreadable bool
-	receipts, err := exportReceipts(filepath.Join(paths.StateDir(), "usage"), time.Time{}, shim.ReceiptNotes{
-		Unreadable: func(string, error) { unreadable = true },
-	})
-	if err != nil {
-		return 0, err
-	}
-	if unreadable {
-		return 0, errUsageStoreUnreadable
-	}
 	seen := make(map[string]bool)
 	taskNeedle := []byte(task)
 	unicodeEscape := []byte(`\u`)
 	// Add decimal amounts before rounding once: ten $0.10 turns exhaust $1.
 	var total, amount big.Rat
-	for _, item := range receipts {
+	err := visitExportReceipts(filepath.Join(paths.StateDir(), "usage"), time.Time{}, shim.ReceiptNotes{
+		Unreadable: func(string, error) { unreadable = true },
+	}, func(item shim.UsageReceipt) error {
 		// ValidTaskTag restricts task to ASCII [A-Za-z0-9._-], so a receipt
 		// whose raw bytes contain neither task nor a JSON \u escape cannot
 		// match tagged.Task == task.
 		if !bytes.Contains(item.Raw, taskNeedle) && !bytes.Contains(item.Raw, unicodeEscape) {
-			continue
+			return nil
 		}
 		var tagged struct {
 			receipt
 			Task string `json:"task"`
 		}
 		if json.Unmarshal(paths.NonFiniteToNull(item.Raw), &tagged) != nil || tagged.Task != task {
-			continue
+			return nil
 		}
 		row := tagged.receipt.spendRow()
 		if row == nil || !row.Priced || seen[row.Key] {
-			continue
+			return nil
 		}
 		seen[row.Key] = true
 		amount.SetString(strconv.FormatFloat(row.Cost, 'g', -1, 64))
 		total.Add(&total, &amount)
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if unreadable {
+		return 0, errUsageStoreUnreadable
 	}
 	usd, _ := total.Float64()
 	return usd, nil
