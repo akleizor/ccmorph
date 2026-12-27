@@ -14,7 +14,6 @@ import (
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/cli"
-	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/quirks"
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/settingscompose"
@@ -39,7 +38,6 @@ var commands = map[string]func(args []string){
 	// internal: outlives a SIGKILLed adapter to stop its children
 	"tether":           func(a []string) { adapter.Tether(a) },
 	"settings-compose": func(a []string) { os.Exit(settingscompose.Main(a, os.Stderr)) },
-	"model-window":     func(a []string) { os.Exit(ctxwindow.WindowMain(a, os.Stdout, os.Stderr)) },
 	// `ccmorph run`: the launch and relaunch loop
 	"launch": func(a []string) { os.Exit(cli.Main(a)) },
 	// the command itself, for a caller that reaches the core by path: bin/ccmorph
@@ -61,8 +59,7 @@ var commands = map[string]func(args []string){
 		}
 		shim.Main(h)
 	},
-	"context-probe": func(a []string) { os.Exit(ctxwindow.ProbeMain(a, os.Stdin, os.Stdout, os.Stderr)) },
-	"quota":         func(a []string) { os.Exit(quota.Main(a, os.Stdin, os.Stdout, os.Stderr)) },
+	"quota": func(a []string) { os.Exit(quota.Main(a, os.Stdin, os.Stdout, os.Stderr)) },
 	// the ccusage export of the receipt store; share/usage-export execs it
 	"usage-export": func(a []string) { os.Exit(quota.ExportMain(a, os.Stdout, os.Stderr)) },
 }

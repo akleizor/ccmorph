@@ -313,7 +313,7 @@ var FetchCatalogue = func(ctx context.Context, timeout time.Duration) obj {
 
 // FetchCanonicalCatalogue is the flat canonical-id catalogue; offline it falls
 // back to the bundled snapshot and says so.
-var FetchCanonicalCatalogue = func(ctx context.Context, timeout time.Duration) obj {
+var FetchCanonicalCatalogue = func(ctx context.Context, timeout time.Duration, log io.Writer) obj {
 	if live := fetchJSONDict(ctx, canonicalCatalogueURL, timeout); len(live) > 0 {
 		return live
 	}
@@ -337,7 +337,7 @@ var FetchCanonicalCatalogue = func(ctx context.Context, timeout time.Duration) o
 	if r, ok := snapshot["retrieved"]; ok {
 		retrieved = pyStr(r)
 	}
-	fmt.Fprintf(stderr, "Catalogue unavailable; using bundled snapshot from %s (models.dev).\n", retrieved)
+	fmt.Fprintf(log, "Catalogue unavailable; using bundled snapshot from %s (models.dev).\n", retrieved)
 	return models
 }
 
@@ -424,7 +424,7 @@ func CatalogueLookup(ctx context.Context, model, ownedBy string, cache *Cache, t
 		// api.json's per-provider nesting was ambiguous or empty (a common shape
 		// for reselling gateways); try the flat, provider-independent catalogue.
 		if cache.flat == nil {
-			cache.flat = FetchCanonicalCatalogue(ctx, timeout)
+			cache.flat = FetchCanonicalCatalogue(ctx, timeout, cache.log)
 			cache.flatFetches++
 		}
 		found = CanonicalCatalogueWindow(cache.flat, model, ownedBy)
@@ -434,6 +434,7 @@ func CatalogueLookup(ctx context.Context, model, ownedBy string, cache *Cache, t
 
 // Cache holds what one run fetched once: the catalogues and window sources.
 type Cache struct {
+	log                     io.Writer
 	mu                      sync.Mutex // the launch sizes models concurrently (#603); one lazy fetch per run still
 	api, flat               obj
 	apiFetches, flatFetches int
@@ -446,7 +447,7 @@ type Cache struct {
 // NewCache returns an empty run cache; launch marks the launch path, which
 // remembers an unreachable window source for ten minutes.
 func NewCache(launch bool) *Cache {
-	return &Cache{launch: launch, tables: map[string]map[string][2]int64{}}
+	return &Cache{launch: launch, log: stderr, tables: map[string]map[string][2]int64{}}
 }
 
 func (c *Cache) sourceTable(ctx context.Context, source obj, timeout time.Duration) map[string][2]int64 {

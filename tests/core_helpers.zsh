@@ -41,7 +41,6 @@ _ccm_gw_models_json() {  # REPLY = the profile's /v1/models listing
 }
 
 _ccm_model_window() { ( _ccm_launch_core --model-window "$@" ); }
-_ccm_migrate_state() { ( _ccm_launch_core --migrate-state ); }
 _ccm_prelaunch() { ( _ccm_launch_core --prelaunch "$@" ); }
 _ccm_remove_profile_dir() { ( _ccm_launch_core --remove-profile "$@" ); }
 _ccm_carry_session() { ( _ccm_launch_core --carry-session "$@" ); }

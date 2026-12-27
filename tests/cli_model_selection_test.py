@@ -25,10 +25,11 @@ import tempfile
 import unittest
 
 import fake_adapter
-from support import HANG_TIMEOUT, helper_cmd, stdin_a_terminal
+from support import CORE, HANG_TIMEOUT, write_discovered, stdin_a_terminal
 
 ROOT = Path(__file__).resolve().parents[1]
 LIB_FILES = ('share/window-sources.json', 'share/model-catalogue.json')
+
 
 CLAUDE = '''#!/bin/sh
 case "$1" in --help) exit 0 ;; esac
@@ -101,7 +102,7 @@ class ModelSelection(unittest.TestCase):
             'context_window.pinned-x=424242\n')
 
     def cli(self, *args, tool='bin/ccmorph', stdin=subprocess.DEVNULL):
-        cmd = helper_cmd('model-window') if tool == 'libexec/model-window' else [str(ROOT / tool)]
+        cmd = [str(CORE)] if tool == 'libexec/ccmorph-core' else [str(ROOT / tool)]
         return subprocess.run([*cmd, *args], env=self.env, stdin=stdin,
                               capture_output=True, text=True, timeout=HANG_TIMEOUT)
 
@@ -116,7 +117,7 @@ class ModelSelection(unittest.TestCase):
         return rows[0]
 
     def window(self, profile, model):
-        result = self.cli(profile, model, tool='libexec/model-window')
+        result = self.cli('launch', '--model-window', profile, model, tool='libexec/ccmorph-core')
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
@@ -220,11 +221,7 @@ class ModelSelection(unittest.TestCase):
         self.assertEqual(self.launch('gw')['env']['ANTHROPIC_MODEL'], 'pinned-x')
 
     def test_resolved_window_for_each_source(self):
-        cache = self.state / 'profiles/gw/cache/context-window'
-        cache.parent.mkdir(parents=True)
-        cache.write_text('disc-model\t333000\n')
-        # Migration turns the legacy cache into discovered windows stored in the conf.
-        self.assertEqual(self.cli('--migrate', tool='libexec/model-window').returncode, 0)
+        write_discovered(self.state, 'gw', {'disc-model': 333000})
         got = self.window('gw', 'claude-opus-5')
         self.assertEqual((got['window'], got['send_id']), (1000000, 'claude-opus-5[1m]'))
         got = self.window('gw', 'claude-opus-5[1m]')
@@ -237,7 +234,7 @@ class ModelSelection(unittest.TestCase):
         got = self.window('gw', 'disc-model')
         self.assertEqual((got['window'], got['source']), (333000, 'conf-discovered'))
         # A manual pin outranks a discovered value for the same id.
-        self.assertEqual(self.cli('--context', 'gw', 'disc-model', '111111', tool='libexec/model-window').returncode, 0)
+        self.assertEqual(self.cli('models', 'context', 'gw', 'disc-model', '111111').returncode, 0)
         self.assertEqual(self.window('gw', 'disc-model')['window'], 111111)
 
     def test_launch_writes_the_window_and_default_for_the_session_to_switch_within(self):

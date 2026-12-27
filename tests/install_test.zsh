@@ -27,7 +27,6 @@ typeset -gA _unit_cost=(
   basics     3   # 1 + 1b + 2: the legacy check reuses 1b's case dir
   options    4   # 1c: hostile .zshenv options, clean and flipped runs
   inplace    1   # 2b
-  migrate    1   # 2c
   symlink    1   # 3
   uninstall  1   # 4
   residue    4   # 5
@@ -458,44 +457,6 @@ grep -qF '# >>> ccmorph >>>' "$d/home/.zshrc" 2>/dev/null \
 [[ -x "$d/home/.local/bin/ccmorph" ]] \
   && ok "in-place alias (symlinked source) still places the command" \
   || fail "in-place alias (symlinked source) skipped the command"
-fi
-
-# --- 2c. upgrading migrates legacy registry data INTO the owning profile's conf --
-if _own migrate; then
-# An upgrade must never hand the user a chore. Installing over a pre-consolidation
-# layout has to carry the probed/scoped registry data across on its own, before the
-# first command runs — install.sh calls `ccmorph-core model-window --migrate`, which attributes
-# each `<profile>:<model>=<value>` row to that profile's OWN conf (as
-# context_discovered) and archives the legacy file with a .migrated suffix. There
-# is no cross-profile fallback and no rename-in-place: a bare (unscoped) row with no
-# owning profile is left unattributed rather than guessed at.
-d=$(fresh_env upgrade)
-mkdir -p "$d/home/.config/ccmorph"
-print -r -- 'type=apikey
-base_url=http://gw.invalid
-api_key=sk_test' > "$d/home/.config/ccmorph/work.conf"
-print -r -- 'work:claude-opus-5=1000000' > "$d/home/.config/ccmorph/model-registry.conf"
-run_installer "$d"; rc=$?
-(( rc == 0 )) || { fail "upgrade install rc=$rc"; cat "$d/out" }
-[[ ! -e "$d/home/.config/ccmorph/model-registry.conf" ]] \
-  && ok "migration archives the legacy registry rather than leaving it live" \
-  || fail "the legacy registry survived under its live name, and will be parsed as a profile"
-[[ -f "$d/home/.config/ccmorph/model-registry.conf.migrated" ]] \
-  && ok "the legacy registry is kept as a .migrated backup" \
-  || fail "migration destroyed the legacy registry instead of archiving it"
-grep -qF '"models"' "$d/home/.config/ccmorph/profiles/work/models.json" \
-  && ok "migration writes the probed window into the owning profile's models.json" \
-  || fail "migration did not carry the scoped row into work's models.json"
-grep -qF '1000000' "$d/home/.config/ccmorph/profiles/work/models.json" \
-  && ok "migration preserves the probed value" \
-  || fail "migration lost the probed window's value"
-
-# Re-running install again (nothing left to migrate) must not error or re-migrate.
-run_installer "$d"; rc=$?
-(( rc == 0 )) || { fail "second install after migration rc=$rc"; cat "$d/out" }
-[[ ! -e "$d/home/.config/ccmorph/model-registry" && ! -e "$d/home/.config/ccmorph/model-registry.conf" ]] \
-  && ok "a second install does not resurrect the legacy registry" \
-  || fail "a second install re-created the legacy registry"
 fi
 
 # --- 3. symlinked and partial startup files remain untouched ------------------
@@ -1702,9 +1663,9 @@ run_installer "$d"; rc=$?
 (( rc == 0 )) || { fail "rerun-case install rc=$rc"; cat "$d/out" }
 cfg="$d/home/.config/ccmorph"
 
-# User state, as a real install would hold it. Probed/manual context now lives
-# INSIDE the owning profile's own conf (context_discovered / context_window.*),
-# not in a separate registry file — a re-run must leave that line alone too.
+# User state, as a real install would hold it. Manual context lives in the
+# owning profile's own conf (context_window.*), while discovered limits live in
+# profiles/<name>/models.json — a re-run must leave both alone.
 print 'type=apikey\napi_key=sk_test\nbase_url=https://example.invalid\nadapter=true\ncontext_window.claude-opus-5=1000000' > "$cfg/work.conf"
 print 'type=sub'                                   > "$cfg/personal.conf"
 print 'export CCMORPH_TEST_LOCAL=1'               > "$cfg/local.sh"

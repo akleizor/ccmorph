@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"context"
 	"fmt"
+	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"io"
@@ -389,8 +391,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 		target = explicit
 	}
 	if strings.HasPrefix(target, "claude-") && (needsAdapter || isProvider) {
-		rec := l.modelWindowFields(name, target)
-		if send := field(rec, 4); send != "" && send != target {
+		if send := l.modelWindow(name, target).SendID; send != "" && send != target {
 			l.log("send_id derived profile=" + name + " from=" + target + " to=" + send)
 			switch {
 			case userModel:
@@ -598,16 +599,14 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 				l.noteUnservedMappings(name, listing)
 				if unsized, ok := try(l, "listing-has-unsized", func() bool { return l.ticket == nil && util.ListingHasUnsized(l.conf(name), listing) }); l.ticket == nil && (!ok || unsized) {
 					l.logInit()
-					// The sizing save waits on the profile lock, which a person at
-					// `ccmorph rm`'s confirm can hold for as long as they think:
-					// the deadline keeps that wait from holding the launch with no
-					// output (#757). It matches the probe's own default, so the
-					// launch ceiling holds even if the verb forgets it.
-					l.core([]string{"CCMORPH_STATE_DIR=" + l.dir, "ANTHROPIC_BASE_URL=" + base, "ANTHROPIC_API_KEY=" + key},
-						listing+"\n", "context-probe", "--listing-stdin", "--profile", name, "--deadline", "30")
-					// The probe's save rewrites a conf that still carries its
-					// discovered record inline, so the next read must not be the
-					// memoized one (GH-561).
+					// Bound the requests and the profile lock together (#757). Failure
+					// leaves sizing to a later launch; it cannot block the session.
+					windowCall(l, "size listing", name, func() int {
+						ctx, cancel := context.WithTimeout(context.Background(), ctxwindow.DefaultDeadline)
+						defer cancel()
+						return ctxwindow.SizeListing(ctx, io.Discard, name, listing, base, key, nil)
+					})
+					delete(l.storeReads, name)
 					delete(l.confReads, name)
 				}
 			}

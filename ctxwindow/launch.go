@@ -3,6 +3,7 @@ package ctxwindow
 import (
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"regexp"
 	"slices"
@@ -34,6 +35,20 @@ func retryLater(code int) bool {
 		return true
 	}
 	return false
+}
+
+type shape struct {
+	name, path string
+	headers    func(key string) [][2]string
+}
+
+var shapes = []shape{
+	{"anthropic", "/v1/messages", func(k string) [][2]string {
+		return [][2]string{{"x-api-key", k}, {"anthropic-version", "2023-06-01"}}
+	}},
+	{"openai", "/v1/chat/completions", func(k string) [][2]string {
+		return [][2]string{{"Authorization", "Bearer " + k}}
+	}},
 }
 
 // ValidationWindow is the window a gateway states when it refuses an impossible
@@ -68,7 +83,7 @@ func ValidationWindow(ctx context.Context, base, key, model string, op Opener, t
 		if !ok {
 			continue // no response at all says nothing; ask the other shape
 		}
-		detail := unicodeGT.Replace(decodeReplace(he.Body))
+		detail := unicodeGT.Replace(DecodeHexBodies(decodeReplace(he.Body)))
 		if m := validationWindow.FindStringSubmatch(detail); m != nil {
 			if n, ok := parseCount(m[1]); ok {
 				return n, true
@@ -151,7 +166,7 @@ func collectSizes(results []sized, today string) (values map[string]int64, sourc
 // else — when the pass reached a verdict — a dated miss that stops the lookup
 // repeating for a week. Silent by design: the outcome goes to the log, never to
 // the person launching.
-func SizeListing(ctx context.Context, profile, body, base, key string, op Opener) int {
+func SizeListing(ctx context.Context, log io.Writer, profile, body, base, key string, op Opener) int {
 	doc, err := parseJSON([]byte(body))
 	if err != nil {
 		return 0 // not a listing: nothing to size
@@ -165,7 +180,7 @@ func SizeListing(ctx context.Context, profile, body, base, key string, op Opener
 	}
 	// One read of the profile carries both the fields and the identity the
 	// save pins, so the conf and its sidecar are each opened once — the
-	// snapshot form the probe and migrate readers already use (#485, GH-522).
+	// snapshot form discovery uses (#485, GH-522).
 	snap, serr := profileSnapshot(profile)
 	if serr != nil || snap == nil {
 		return 0
@@ -208,6 +223,7 @@ func SizeListing(ctx context.Context, profile, body, base, key string, op Opener
 		return 0
 	}
 	cache := NewCache(true)
+	cache.log = log
 	to := launchCatalogueTimeout * time.Second
 	declared, pending := ProviderWindows(ctx, DeclaredSizes(todo), todo, fields, to, cache)
 	var rest []obj
@@ -244,9 +260,8 @@ func SizeListing(ctx context.Context, profile, body, base, key string, op Opener
 				}
 				// A provider bridge answers from the user's subscription, and a probe it
 				// accepts generates a reply: size such a model from metadata only.
-				paid := fields["type"] == "provider"
 				switch {
-				case paid:
+				case fields["type"] == "provider":
 					// No request may ask a bridge, so its catalogue-only lookup is the
 					// pass's verdict.
 					r.answered = true
@@ -269,9 +284,9 @@ func SizeListing(ctx context.Context, profile, body, base, key string, op Opener
 	values, sources, missed := collectSizes(results, today)
 	// SaveDiscoveredCtx, not SaveDiscovered: the profile lock this save takes
 	// may be held by a person at `ccmorph rm`'s prompt, and the caller's
-	// deadline — the launch's --deadline — bounds that wait (#757).
+	// deadline bounds that wait (#757).
 	if saved, err := SaveDiscoveredCtx(ctx, profile, values, expected, false, sources, missed); err != nil {
-		fmt.Fprintf(stderr, "%s: %s\n", prog, err)
+		fmt.Fprintf(log, "ccmorph: %s\n", err)
 		return 1
 	} else if !saved {
 		return 1
@@ -281,10 +296,10 @@ func SizeListing(ctx context.Context, profile, body, base, key string, op Opener
 		if _, tagged := sources[model]; tagged {
 			note = " (catalogue estimate)"
 		}
-		fmt.Fprintf(stderr, "sized %s:%s %d%s\n", profile, model, values[model], note)
+		fmt.Fprintf(log, "sized %s:%s %d%s\n", profile, model, values[model], note)
 	}
 	for _, model := range slices.Sorted(maps.Keys(missed)) {
-		fmt.Fprintf(stderr, "no size for %s:%s; launch fallback applies\n", profile, model)
+		fmt.Fprintf(log, "no size for %s:%s; launch fallback applies\n", profile, model)
 	}
 	return 0
 }
@@ -330,7 +345,7 @@ func Commit(ctx context.Context, values map[string]int64, baseline map[string]in
 			saved, err = SaveDiscoveredCtx(ctx, profile, models, expected, true, groupedSources[profile], nil)
 		}
 		if err != nil {
-			fmt.Fprintf(stderr, "%s: %s\n", prog, err)
+			fmt.Fprintf(stderr, "ccmorph: %s\n", err)
 			return 1, false
 		}
 		if !saved {

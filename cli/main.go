@@ -7,7 +7,6 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -371,7 +370,8 @@ func (l *launcher) secureDirs(allowInvalidActive bool) bool {
 		}
 		os.Chmod(c, 0o600)
 	}
-	return l.migrateState()
+	l.migrateCredentials(confs)
+	return true
 }
 
 func (l *launcher) normalizePluginIndex() {
@@ -494,67 +494,4 @@ func (l *launcher) runVerb(args []string) int {
 	err := syscall.Exec(core, append([]string{core, "launch"}, args...), append(base, env...))
 	l.err("cannot start the launch: " + err.Error())
 	return 1
-}
-
-// probeVerb is `ccmorph models probe [profile|-i] [options]`: context-probe with the
-// profile positional, and `--model -i` (or a bare trailing --model) picked.
-func (l *launcher) probeVerb(args []string) int {
-	var a []string
-	if len(args) > 0 && (args[0] == "-i" || args[0] == "--interactive") {
-		p, ok := l.menuProfile()
-		if !ok {
-			return 1
-		}
-		a, args = append(a, "--profile", p), args[1:]
-	}
-	// context-probe takes long options only; its one short, -h, is answered as
-	// help before a verb runs. Any other short word in the profile slot is a
-	// name typed with a leading hyphen, not an option (#373).
-	if len(args) > 0 && strings.HasPrefix(args[0], "-") && !strings.HasPrefix(args[0], "--") {
-		return l.badName("models probe", args[0])
-	}
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		a, args = append(a, "--profile", args[0]), args[1:]
-	}
-	a = append(a, args...)
-	for i, v := range a {
-		p, named := "", false
-		if v == "--profile" && i+1 < len(a) {
-			p, named = a[i+1], true
-		} else if strings.HasPrefix(v, "--profile=") {
-			p, named = strings.TrimPrefix(v, "--profile="), true
-		}
-		if !named {
-			continue
-		}
-		if !l.judgeProfile(p, "models probe") {
-			return 1
-		}
-		if l.noModelList(p) {
-			return 1
-		}
-	}
-	if mi := lastIndex(a, "--model"); mi >= 0 && (mi+1 >= len(a) || a[mi+1] == "" || interactive(a[mi+1])) {
-		pi := lastIndex(a, "--profile")
-		if pi < 0 || pi+1 >= len(a) {
-			l.err("--model -i needs a profile: ccmorph models probe <profile> --model -i")
-			return 2
-		}
-		m, ok := l.pickValue("model", a[pi+1])
-		if !ok {
-			return 1
-		}
-		if mi+1 >= len(a) {
-			a = append(a, m)
-		} else {
-			a[mi+1] = m
-		}
-	}
-	if lastIndex(a, "--allow-inference") >= 0 {
-		fmt.Fprintln(os.Stderr, "ccmorph: Checking context limits; inference requests may incur charges.")
-	}
-	cmd := exec.Command(filepath.Join(l.libexec, "ccmorph-core"), append([]string{"context-probe"}, a...)...)
-	cmd.Env = append(os.Environ(), l.handoff()...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	return exitCode(cmd.Run())
 }

@@ -421,6 +421,25 @@ def helper_cmd(name, binary=None):
     return [str(binary or CORE), name]
 
 
+def write_discovered(state, profile, models):
+    """Seed a route-bound models.json for a simple, literal test profile."""
+    import hashlib
+    import json
+    import re
+
+    conf = Path(state) / f"{profile}.conf"
+    fields = dict(line.split("=", 1) for line in conf.read_text().splitlines()
+                  if "=" in line and not line.startswith("#"))
+    keys = ("type", "base_url", "provider", "adapter", "api_key", "token")
+    route = {key: fields.get(key, "") for key in keys}
+    choice = re.compile(r"env\.ANTHROPIC_(?:DEFAULT_[A-Z]+_MODEL(?:_NAME|_DESCRIPTION)?|SMALL_FAST_MODEL|MODEL)")
+    route.update({k: v for k, v in fields.items() if k.startswith("env.ANTHROPIC_") and not choice.fullmatch(k)})
+    fingerprint = hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
+    path = conf.parent / "profiles" / profile / "models.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"route": fingerprint, "models": models}))
+
+
 def stub_core(lib):
     """Stand a fake `ccmorph` command in beside `lib` (a CCMORPH_LIB_DIR):
     the core callers now run is ../libexec/ccmorph-core under the name

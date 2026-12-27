@@ -95,14 +95,13 @@ var stages = map[string]func(l *launcher, args []string) int{
 		}
 		return 0
 	},
-	"--migrate-state": func(l *launcher, _ []string) int { return rc(l.migrateState()) },
 	"--model-window": func(l *launcher, args []string) int { // <profile> <model>
 		a := pad(args[1:], 2)
-		out := l.modelWindowJSON(a[0], a[1])
-		if out == "" {
+		rec := l.modelWindow(a[0], a[1])
+		if rec.Window == 0 {
 			return 1
 		}
-		fmt.Println(out)
+		fmt.Println(rec.JSON())
 		return 0
 	},
 	"--prelaunch":      func(l *launcher, args []string) int { l.prelaunch(args[1]); return 0 },
@@ -171,7 +170,6 @@ var stageOperands = map[string]struct {
 	"--launch-window":       {1, "<profile> [model]"},
 	"--fold":                {1, "<profile>"},
 	"--hazard-set":          {5, "<profile> <budget> <ceiling> <settings> -- [penv...]"},
-	"--migrate-state":       {0, ""},
 	"--model-window":        {2, "<profile> <model>"},
 	"--prelaunch":           {1, "<profile>"},
 	"--remove-profile":      {1, "<profile>"},

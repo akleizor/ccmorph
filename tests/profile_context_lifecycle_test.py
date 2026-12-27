@@ -1,4 +1,5 @@
 """Profile removal/rename must not leak or resurrect context state."""
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -18,14 +19,15 @@ class ProfileCommands(unittest.TestCase):
             state.mkdir(parents=True)
             profiles = state / 'profiles'
             (profiles / 'gw').mkdir(parents=True)
+            (profiles / 'other').mkdir(parents=True)
             shared = home / '.claude/projects'
             shared.mkdir(parents=True)
             (shared / 'history').write_text('keep')
             (profiles / 'gw/projects').symlink_to(shared)
             (state / 'gw.conf').write_text('type=apikey\napi_key=canary\n')
-            registry = state / 'model-registry'
-            registry.write_text('gw:m=123456\nother:m=222222\n')
+            (profiles / 'gw/models.json').write_text(json.dumps({'route': 'gw', 'models': {'m': 123456}}))
             (state / 'other.conf').write_text('type=apikey\napi_key=other\n')
+            (profiles / 'other/models.json').write_text(json.dumps({'route': 'other', 'models': {'m': 222222}}))
             env = {k: v for k, v in os.environ.items() if not k.startswith(('CCMORPH', '_CCMORPH', 'CLAUDE_', 'MODEL_WINDOW'))}
             env.update(HOME=tmp, XDG_CONFIG_HOME=str(home / '.config'),
                        CCMORPH_STATE_DIR=str(state), CCMORPH_LIB_DIR=str(ROOT / "lib"))
@@ -35,7 +37,6 @@ class ProfileCommands(unittest.TestCase):
             renamed = run('mv', 'gw', 'renamed')
             self.assertEqual(renamed.returncode, 0, renamed.stderr)
             self.assertIn('"m": 123456', (profiles / 'renamed/models.json').read_text())
-            self.assertFalse(registry.exists())
             (state / 'active').write_text('renamed\n')
             removed = run('rm', 'renamed', answer='y\n')
             self.assertEqual(removed.returncode, 0, removed.stderr)

@@ -1,31 +1,24 @@
-"""The profile-owned resolver's public subprocess contract."""
-import hashlib
+"""The profile-owned resolver's launch-stage contract."""
 import json
 import os
 from pathlib import Path
 import subprocess
-import signal
 import tempfile
 import unittest
 
-from support import HANG_TIMEOUT, helper_cmd
+from support import CORE, HANG_TIMEOUT, write_discovered
 
+ROOT = Path(__file__).resolve().parents[1]
 UNKNOWN_BUDGET = 128_000
 DECLARED_FIELDS = ("max_input_tokens", "max_context_length", "context_length", "context_window")
-ROUTE_FIELDS = ("type", "base_url", "provider", "adapter", "api_key", "token")
 
 
-def route_fingerprint(fields):
-    """The route hash the conf writer stamps on a discovery record (ctxwindow.RouteFingerprint)."""
-    return hashlib.sha256(json.dumps({key: fields.get(key, "") for key in ROUTE_FIELDS}, sort_keys=True).encode()).hexdigest()
-
-
-def run(profile, model, windows=None, manual=None, env=None, fields=False, model_map=None, base_url=None):
-    """One resolver run. `fields` asks for the flat record the launch path reads,
-    which parses it in one line instead of a second interpreter for the JSON.
+def run(profile, model, windows=None, manual=None, env=None, model_map=None, base_url=None, with_cli=None):
+    """One resolver run through `ccmorph-core launch --model-window`.
     `model_map` is written before the fingerprint, as the conf writer does; it is
     not part of the route, so the order only keeps the doc shaped like a real one.
-    `base_url` overrides the default routed gateway when a case needs a native one."""
+    `base_url` overrides the default routed gateway when a case needs a native one.
+    When `with_cli` is given, it runs `bin/ccmorph *with_cli` in the same state dir."""
     with tempfile.TemporaryDirectory() as tmp:
         fields_doc = {"type": "apikey", "api_key": "canary", "base_url": "https://gateway.invalid"}
         if base_url is not None:
@@ -33,38 +26,22 @@ def run(profile, model, windows=None, manual=None, env=None, fields=False, model
         fields_doc.update({f"context_window.{key}": str(value) for key, value in (manual or {}).items()})
         if model_map is not None:
             fields_doc["model_map"] = json.dumps(model_map)
-        fields_doc["context_discovered"] = json.dumps({"route": route_fingerprint(fields_doc), "models": windows or {}})
         Path(tmp, f"{profile}.conf").write_text("".join(f"{key}={value}\n" for key, value in fields_doc.items()))
+        write_discovered(tmp, profile, windows or {})
         e = {key: value for key, value in os.environ.items()
-             if key not in ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "MODEL_WINDOW_REGISTRY", "MODEL_WINDOW_PROFILE_CONF", "MODEL_WINDOW_ENDPOINT_JSON")}
-        e.update(CCMORPH_STATE_DIR=tmp)
+             if key not in ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "MODEL_WINDOW_PROFILE_CONF", "MODEL_WINDOW_ENDPOINT_JSON")}
+        e.update(CCMORPH_STATE_DIR=tmp, HOME=tmp)
         e.update(env or {})
-        argv = helper_cmd("model-window") + (["--fields"] if fields else []) + [profile, model]
+        argv = [str(CORE), "launch", "--model-window", profile, model]
         result = subprocess.run(argv, env=e, capture_output=True, text=True, timeout=HANG_TIMEOUT)
-        if fields:
-            return result.returncode, result.stdout.rstrip("\n").split("\t"), result.stderr
+        if with_cli is not None:
+            cli_res = subprocess.run([str(ROOT / "bin/ccmorph"), *with_cli], env=e,
+                                     capture_output=True, text=True, timeout=HANG_TIMEOUT)
+            return result.returncode, json.loads(result.stdout), cli_res
         return result.returncode, json.loads(result.stdout), result.stderr
 
 
 class Resolver(unittest.TestCase):
-    def test_locked_interrupt_cancels_without_traceback_and_releases_lock(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, 'CCMORPH_STATE_DIR': tmp}
-            # Only signal the parent lock runner created by this test.
-            result = subprocess.run([
-                *helper_cmd('model-window'), '--locked', 'demo', 'python3', '-c',
-                'import os, signal; os.kill(os.getppid(), signal.SIGINT)',
-            ], env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
-                # A backgrounded runner ignores SIGINT; start the child with the default.
-                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
-            self.assertEqual(result.returncode, 130, result.stderr)
-            self.assertIn('Cancelled', result.stderr)
-            self.assertNotIn('Traceback', result.stderr)
-            result = subprocess.run([
-                *helper_cmd('model-window'), '--locked', 'demo', 'python3', '-c', 'pass',
-            ], env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
-            self.assertEqual(result.returncode, 0, result.stderr)
-
     def test_claude_at_1m_gets_suffix_but_haiku_below_does_not(self):
         for model, value, expected in (("claude-opus-5", 1000000, "claude-opus-5[1m]"),
                                        ("claude-haiku-4-5", 200000, "claude-haiku-4-5"),
@@ -74,18 +51,15 @@ class Resolver(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(result["window"], value)
                 self.assertEqual(result["send_id"], expected)
-                # The flat record the launch path reads must carry the same id: it
-                # is what replaces the launch's own JSON parse of this answer.
-                self.assertEqual(run("gw", model, {model: value}, fields=True)[1][3], expected)
 
     def test_manual_pin_beats_discovery_and_uses_common_suffix_finalization(self):
         rc, result, _ = run("gw", "claude-opus-5", {"claude-opus-5": 200000}, {"claude-opus-5": 1000000})
         self.assertEqual(result["source"], "conf-manual")
         self.assertEqual(result["send_id"], "claude-opus-5[1m]")
 
-    def test_legacy_launch_pin_is_still_authoritative(self):
+    def test_launch_stage_ignores_the_parent_sessions_cap(self):
         _, result, _ = run("gw", "m", {"m": 300000}, {"m": 400000}, {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "150000"})
-        self.assertEqual(result, {"window": 150000, "send_id": "m", "source": "conf"})
+        self.assertEqual(result, {"window": 400000, "send_id": "m", "source": "conf-manual"})
 
     def test_manual_keys_are_exact_and_colon_model_ids_survive(self):
         _, result, _ = run("gw", "qwen3-coder:64k", {"qwen3-coder:64k": 128000}, {"qwen3-coder": 300000})
@@ -121,11 +95,13 @@ class Resolver(unittest.TestCase):
         self.assertNotIn("unprobed", result)
 
     def test_unknown_is_explicit_and_never_silent(self):
-        _, result, err = run("gw", "claude-sonnet-9")
+        _, result, cli_res = run("gw", "claude-sonnet-9",
+                                 with_cli=("models", "context", "gw", "claude-sonnet-9"))
         self.assertEqual(result["window"], 200000)
         self.assertEqual(result["source"], "default")
         self.assertTrue(result["unprobed"])
-        self.assertIn("no known context", err)
+        self.assertEqual(cli_res.returncode, 0, cli_res.stderr)
+        self.assertIn("left at Claude Code's default", cli_res.stdout)
 
     def test_existing_suffix_is_not_doubled(self):
         _, result, _ = run("gw", "claude-opus-5[1m]", {"claude-opus-5": 1000000})
@@ -151,10 +127,6 @@ class MappedTarget(unittest.TestCase):
         self.assertEqual(result["window"], 128000)
         self.assertEqual(result["source"], "conf-discovered")
         self.assertEqual(result["send_id"], "claude-opus-5")
-        row = run("gw", "claude-opus-5", {"claude-opus-5": 1000000, "small-target": 128000},
-                  model_map=self.MAP, fields=True)[1]
-        self.assertEqual(row[0], "128000")
-        self.assertEqual(row[3], "claude-opus-5")
 
     def test_a_1m_suffixed_request_maps_like_its_bare_id(self):
         # The shim strips the marker before its one map lookup, so `src[1m]` and
@@ -183,10 +155,10 @@ class MappedTarget(unittest.TestCase):
         self.assertEqual(result["window"], 1000000)
         self.assertEqual(result["send_id"], "claude-opus-5[1m]")
 
-    def test_the_env_pin_still_wins(self):
+    def test_the_parent_sessions_cap_does_not_hide_the_target(self):
         _, result, _ = run("gw", "claude-opus-5", {"claude-opus-5": 1000000, "small-target": 128000},
                            model_map=self.MAP, env={"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "150000"})
-        self.assertEqual(result, {"window": 150000, "send_id": "claude-opus-5", "source": "conf"})
+        self.assertEqual(result, {"window": 128000, "send_id": "claude-opus-5", "source": "conf-discovered"})
 
     def test_a_manual_source_pin_beats_the_target(self):
         _, result, _ = run("gw", "claude-opus-5", {"small-target": 128000}, {"claude-opus-5": 300000},

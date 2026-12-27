@@ -129,8 +129,10 @@ Know these before trusting the tool with a key.
 ccmorph itself makes only metadata requests — model listings and reachability
 probes — never inference, except where it says so:
 
-- `ccmorph models probe` is metadata-only by default. Context-limit inference requires
-  `--allow-inference` and a selected profile/model. Accepted requests may be billed.
+- `ccmorph models probe` reads only model metadata and catalogues. Launch may
+  also send a short validation request to a gateway with an unknown window.
+  It asks for an impossible output limit so the gateway can state its ceiling
+  in the refusal. Provider bridges skip this validation.
 - Automatic compatibility uses cache and per-model protocol metadata first. If
   those cannot answer, it may send up to four requests for the selected model,
   capped at 8 output tokens for Messages/Chat or 16 for Responses within a
