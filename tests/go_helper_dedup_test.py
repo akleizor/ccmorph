@@ -801,7 +801,7 @@ NOT_THE_DANCE = {
     "shim/mask.go": "a masking key linked into place: the name only ever holds a whole key",
     "shim/sidecar.go": "a usage row's claim: hardlink or exclusive create, never a blind rename",
     "util/config_store_write.go": "configure's staged set: temps staged, then committed as one transaction",
-    "util/migrate.go": "a streaming copy that verifies its hash before it renames",
+    "util/verified_copy.go": "a streaming copy that verifies its hash before it renames",
     "util/adapterstart.go": "the adapter's readiness file, written by the child process",
     "rc/adapter.go": "the RC adapter's readiness file, written by the child process",
     "cli/run_env.go": "the session env file: the temp is the file, nothing is replaced",
@@ -809,7 +809,7 @@ NOT_THE_DANCE = {
     # #539: the repair names itself here though the scanners cannot see its
     # write — it spells no CreateTemp and no WriteFile, only copyVerified and
     # a fixed-name temp — so the record, not the guard, carries its reason.
-    "util/setup.go": "the history repair's verified copy (#205): streamed, hashed and read "
+    "util/profile_setup.go": "the history repair's verified copy (#205): streamed, hashed and read "
                      "back at a temp beside the store, then renamed over the store's link, so "
                      "the shared path always names a file — semantics AtomicWrite cannot "
                      "express, its guard never seeing the temp nor streaming the bytes",
@@ -1494,7 +1494,7 @@ def assert_paths_site(path, func_name, fixed, original, issue):
                  "\tif fi, err := os.Stat(auth); err != nil || !fi.IsDir() {",
                  "CheckPrereq",
                  id="check-prereq-auth-dir"),
-    pytest.param("util/migrate.go",
+    pytest.param("util/migration_paths.go",
                  "\tif !paths.IsDir(r) {",
                  "\tif fi, err := os.Stat(r); err != nil || !fi.IsDir() {",
                  "physDir",
@@ -1565,7 +1565,7 @@ STAT_KEEPERS = {
         '_, dataErr := os.Stat(dir + ".jsonl")',
         '_, metaErr := os.Stat(dir + ".jsonl.idx")',
     ],
-    "util/migrate.go": ["o, err := os.Stat(f)"],
+    "util/migration_paths.go": ["o, err := os.Stat(f)"],
 }
 
 
@@ -1604,7 +1604,7 @@ def test_the_answer_keeping_stat_calls_stay_untouched_issue_1774():
                  '_, dataErr := os.Stat(dir + ".jsonl")',
                  'dataErr := paths.Exists(dir + ".jsonl")',
                  id="usage-rows-for-primary-pair"),
-    pytest.param("util/migrate.go", "o, err := os.Stat(f)", "exists := paths.Exists(f)", id="link-gives-way-fileinfo-compare"),
+    pytest.param("util/migration_paths.go", "o, err := os.Stat(f)", "exists := paths.Exists(f)", id="link-gives-way-fileinfo-compare"),
 ])
 def test_the_untouched_guard_rejects_an_over_applied_sweep_issue_1774(tmp_path, path, kept, over_applied):
     source = (ROOT / path).read_text()
@@ -1620,10 +1620,10 @@ def test_the_untouched_guard_rejects_an_over_applied_sweep_issue_1774(tmp_path, 
 # GH-1776: sameTarget was paths.SameFile spelled out a second time (name now
 # banned in CONSOLIDATED, forwarder included); below, its callers and the strays.
 @pytest.mark.parametrize("path, fixed, original, func_name", [
-    ("util/history.go", '\tif paths.SameFile(from, to) {', '\tif sameTarget(from, to) {', "mergeHistory"),
-    ("util/migrate.go", '\t\t\tcase d.Type()&fs.ModeSymlink != 0 && paths.SameFile(f, dest):', '\t\t\tcase d.Type()&fs.ModeSymlink != 0 && sameTarget(f, dest):', "migrateProjects"),
-    ("util/migrate.go", '\t\t\t\tcase d.Type()&fs.ModeSymlink != 0 && paths.SameFile(f, dest):', '\t\t\t\tcase d.Type()&fs.ModeSymlink != 0 && sameTarget(f, dest):', "mergeParks"),
-    ("util/setup.go", '\t\tcase paths.SameFile(hLink, hSrc):', '\t\tcase sameTarget(hLink, hSrc):', "setupProfile"),
+    ("util/history_merge.go", '\tif paths.SameFile(from, to) {', '\tif sameTarget(from, to) {', "mergeHistory"),
+    ("util/shared_store_migration.go", '\t\t\tcase d.Type()&fs.ModeSymlink != 0 && paths.SameFile(f, dest):', '\t\t\tcase d.Type()&fs.ModeSymlink != 0 && sameTarget(f, dest):', "migrateProjects"),
+    ("util/shared_store_migration.go", '\t\t\t\tcase d.Type()&fs.ModeSymlink != 0 && paths.SameFile(f, dest):', '\t\t\t\tcase d.Type()&fs.ModeSymlink != 0 && sameTarget(f, dest):', "mergeParks"),
+    ("util/profile_setup.go", '\t\tcase paths.SameFile(hLink, hSrc):', '\t\tcase sameTarget(hLink, hSrc):', "setupProfile"),
     ("cli/doctor_completion.go", '\tif paths.SameFile(spelled, dir) {', '\twant, err := os.Stat(dir)\n\tif err != nil {\n\t\treturn ""\n\t}\n\tif same, err := os.Stat(spelled); err == nil && os.SameFile(same, want) {', "completionSpelling"),
     ("shim/catalogue.go", '\tif !paths.Exists(r.adapter) {', '\tif _, err := os.Stat(r.adapter); err != nil {', "ensure"),
     ("util/paths/usagestore.go", '\t\tif IsDir(strings.TrimSuffix(dayPath, ".jsonl")) {', '\t\tif info, err := os.Stat(strings.TrimSuffix(dayPath, ".jsonl")); err == nil && info.IsDir() {', "readUsageArchive"),
@@ -1660,12 +1660,12 @@ def test_the_same_target_callers_and_three_sites_stand_issue_1776(path, fixed, o
                  '\t\tif st, serr := os.Stat(dir); !errors.Is(err, fs.ErrExist) || serr != nil || !st.IsDir() {',
                  "writeLocked",
                  id="sidecar-dir-mkdir-eexist-gate"),
-    pytest.param("util/migrate.go",
+    pytest.param("util/shared_store_migration.go",
                  '\t\t\tif paths.IsSymlink(f) {',
                  '\t\t\tif li, err := os.Lstat(f); err == nil && li.Mode()&fs.ModeSymlink != 0 {',
                  "migrateProjects",
                  id="migrate-diverge-park-symlink-gate"),
-    pytest.param("util/migrate.go",
+    pytest.param("util/shared_store_migration.go",
                  '\treturn !paths.Lexists(root)',
                  '\t_, err := os.Lstat(root)\n\treturn err != nil',
                  "pruneEmpty",
