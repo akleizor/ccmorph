@@ -800,7 +800,7 @@ TEMP_FILE = re.compile(r"os\.CreateTemp\(")
 NOT_THE_DANCE = {
     "shim/mask.go": "a masking key linked into place: the name only ever holds a whole key",
     "shim/sidecar.go": "a usage row's claim: hardlink or exclusive create, never a blind rename",
-    "util/store.go": "configure's staged set: temps staged, then committed as one transaction",
+    "util/config_store_write.go": "configure's staged set: temps staged, then committed as one transaction",
     "util/migrate.go": "a streaming copy that verifies its hash before it renames",
     "util/adapterstart.go": "the adapter's readiness file, written by the child process",
     "cli/run_env.go": "the session env file: the temp is the file, nothing is replaced",

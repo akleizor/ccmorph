@@ -451,7 +451,7 @@ func (l *launcher) runStore(a util.StoreArgs, errw io.Writer) (string, int) {
 }
 
 // storeSaves names the ops that write the store's files: set, configure,
-// seed-model-defaults, prepare-launch and migrate-native (util/store.go).
+// seed-model-defaults, prepare-launch and migrate-native (util/config_store_write.go).
 func storeSaves(op string) bool {
 	return slices.Contains([]string{"set", "configure", "seed-model-defaults", "prepare-launch", "migrate-native"}, op)
 }
