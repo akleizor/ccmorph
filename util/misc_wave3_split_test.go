@@ -42,7 +42,7 @@ var miscWave3Groups = []miscWave3Group{
 	},
 	{
 		file:   "transcript_io.go",
-		funcs:  []string{"transcript", "openTranscript", "OpenTranscript", "readTranscriptTail", "ReadTranscriptTail", "scanTranscriptTail"},
+		funcs:  []string{"openTranscript", "OpenTranscript", "readTranscriptTail", "ReadTranscriptTail", "scanTranscriptTail"},
 		consts: []string{"transcriptTailBytes"},
 	},
 	{
@@ -195,7 +195,6 @@ func TestMiscWave3SplitKeepsSignatures(t *testing.T) {
 		{"owned_file.go", "readOwnedRegular", []string{"string", "int64", "int"}, []string{"[]byte", "bool"}},
 		{"owned_file.go", "openOwnedRegular", []string{"string", "int", "bool"}, []string{"*os.File", "int64", "bool"}},
 		{"owned_file.go", "readRegular", []string{"string", "int64", "int", "bool"}, []string{"[]byte", "bool"}},
-		{"transcript_io.go", "transcript", []string{"string"}, []string{"[]*ordjson.Obj", "bool"}},
 		{"transcript_io.go", "openTranscript", []string{"string"}, []string{"*os.File", "string", "int64", "bool"}},
 		{"transcript_io.go", "OpenTranscript", []string{"string"}, []string{"*os.File", "bool"}},
 		{"transcript_io.go", "readTranscriptTail", []string{"string"}, []string{"[]byte", "string", "bool", "bool"}},

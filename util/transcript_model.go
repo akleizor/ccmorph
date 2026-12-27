@@ -1,6 +1,7 @@
 package util
 
 import (
+	"bytes"
 	"regexp"
 	"strings"
 
@@ -51,34 +52,31 @@ func TranscriptModel(path string) string {
 // ResumeModel is the model a transcript's session last used: its last /model
 // command, else its last assistant turn. ok is false for an unreadable transcript.
 func ResumeModel(path string) (model string, ok bool) {
-	recs, ok := transcript(path)
-	if !ok {
-		return "", false
-	}
 	var commandModel, assistantModel string
 	sawCommand := false
-	for _, r := range recs {
+	ok = scanTranscript(path, func(line []byte) bool {
+		// Match the opening tag only: JSON can escape the slashes in the marker.
+		return bytes.Contains(line, []byte(`"assistant"`)) || bytes.Contains(line, []byte("<command-name>"))
+	}, func(r *ordjson.Obj) {
 		if m, ok := transcriptModelOf(r); ok {
 			assistantModel = m
 		}
 		msg := asObj(getKey(r, "message"))
 		if getKey(r, "type") != "user" || !notSidechain(r) || msg == nil || getKey(msg, "role") != "user" {
-			continue
+			return
 		}
 		content, ok := getKey(msg, "content").(string)
 		if !ok || !strings.Contains(content, "<command-name>/model</command-name>") {
-			continue
+			return
 		}
 		sawCommand = true
-		value := ""
-		if m := commandArgs.FindStringSubmatch(content); m != nil {
-			value = m[1]
+		commandModel = ""
+		if m := commandArgs.FindStringSubmatch(content); m != nil && !strings.ContainsAny(m[1], "\r\n") {
+			commandModel = m[1]
 		}
-		if value != "" && !strings.ContainsAny(value, "\r\n") {
-			commandModel = value
-		} else {
-			commandModel = ""
-		}
+	})
+	if !ok {
+		return "", false
 	}
 	if sawCommand {
 		return commandModel, true
@@ -88,22 +86,20 @@ func ResumeModel(path string) (model string, ok bool) {
 
 // SessionState is the model and effort of the last assistant turn that recorded both.
 func SessionState(path string) (model, effort string, ok bool) {
-	recs, ok := transcript(path)
-	if !ok {
-		return "", "", false
-	}
-	for _, r := range recs {
+	ok = scanTranscript(path, func(line []byte) bool {
+		return bytes.Contains(line, []byte(`"assistant"`)) && bytes.Contains(line, []byte(`"effort"`))
+	}, func(r *ordjson.Obj) {
 		m, ok := transcriptModelOf(r)
 		if !ok {
-			continue
+			return
 		}
 		e := getKey(r, "effort")
 		if e == nil || e == "" {
-			continue
+			return
 		}
 		model, effort = m, pyStr(e)
-	}
-	if model == "" || effort == "" || strings.ContainsAny(model+effort, "\t\r\n") {
+	})
+	if !ok || model == "" || effort == "" || strings.ContainsAny(model, "\t\r\n") || strings.ContainsAny(effort, "\t\r\n") {
 		return "", "", false
 	}
 	return model, effort, true

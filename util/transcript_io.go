@@ -1,45 +1,63 @@
 package util
 
 import (
+	"bufio"
 	"bytes"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/akleizor/ccmorph/ordjson"
 )
 
-// transcript reads a session transcript: one JSON record per line, unreadable
-// lines skipped. carrySession carries a session into another profile with a
-// symlink, and Claude Code writes that session's transcript through it, so a
-// valid SessionEnd input names the link (#410): resolve it to the real file
-// first, then read only a regular file this account owns, refusing another
-// account's link target or a FIFO without waiting. There is no size cap — a
-// conversation's length is the user's.
-func transcript(path string) (recs []*ordjson.Obj, ok bool) {
-	real, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return nil, false
+// scanTranscript visits candidate objects in file order. Malformed JSON lines
+// are ignored; invalid UTF-8 or a valid non-object line rejects the whole file.
+func scanTranscript(path string, candidate func([]byte) bool, visit func(*ordjson.Obj)) bool {
+	f, ok := OpenTranscript(path)
+	if !ok {
+		return false
 	}
-	b, ok := readOwnedRegular(real, 0, os.Geteuid())
-	if !ok || !utf8.Valid(b) {
-		return nil, false
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		v, err := ordjson.Parse([]byte(line))
+	defer f.Close()
+	r := bufio.NewReaderSize(f, 64<<10)
+	var longLine []byte
+	for {
+		line, err := r.ReadSlice('\n')
+		// A literal NUL cannot occur in JSON. Sparse padding can run for
+		// many buffers: drop complete UTF-8 fragments without saving them.
+		invalidJSON := err == bufio.ErrBufferFull && bytes.IndexByte(line, 0) >= 0
+		if invalidJSON {
+			for err == bufio.ErrBufferFull && utf8.Valid(line) {
+				line, err = r.ReadSlice('\n')
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			longLine = append(longLine[:0], line...)
+			for err == bufio.ErrBufferFull {
+				line, err = r.ReadSlice('\n')
+				longLine = append(longLine, line...)
+			}
+			line = longLine
+		}
+		if !utf8.Valid(line) {
+			return false
+		}
+		line = bytes.TrimLeft(line, " \t\r\n")
+		// A Unicode escape could hide any key or value in the filter.
+		if !invalidJSON && len(line) > 0 && (line[0] != '{' || candidate(line) || bytes.Contains(line, []byte(`\u`))) {
+			if v, parseErr := ordjson.Parse(line); parseErr == nil {
+				obj := asObj(v)
+				if obj == nil {
+					return false
+				}
+				visit(obj)
+			}
+		}
 		if err != nil {
-			continue
+			return err == io.EOF
 		}
-		o := asObj(v)
-		if o == nil {
-			return nil, false // record.get on a non-object crashes the python program
-		}
-		recs = append(recs, o)
 	}
-	return recs, true
 }
 
 const transcriptTailBytes = 256 << 10

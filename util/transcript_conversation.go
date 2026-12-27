@@ -15,9 +15,9 @@ import (
 // the identity it resumes by -- which is every session that has yet to see its
 // first message, the file still empty or not written (#288).
 //
-// Streams line-by-line under the same #410 owner/regular/no-FIFO guards as
-// transcript() so large transcripts return on the first matching record instead
-// of reading and parsing the entire file on every resume launch.
+// Streams line-by-line under the #410 owner/regular/no-FIFO guards so large
+// transcripts return on the first matching record instead of reading and
+// parsing the entire file on every resume launch.
 func HasConversation(path string) bool {
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
