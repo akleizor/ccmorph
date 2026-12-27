@@ -131,6 +131,12 @@ func dispatchDeadline(c Config) time.Time {
 	return deadline
 }
 
+// dispatchContext bounds Dispatch; tests replace it to arm the deadline only
+// after the quota gateway probe starts, so setup cannot race the timeout.
+var dispatchContext = func(deadline time.Time) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(context.Background(), deadline)
+}
+
 func Dispatch(c Config, j job, out, stderr io.Writer) int {
 	cwd, args, format, task, budget, err := prepareJob(j)
 	if err != nil {
@@ -142,7 +148,7 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 	ctx := context.Background()
 	if !deadline.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline)
+		ctx, cancel = dispatchContext(deadline)
 		defer cancel()
 	}
 	j.exclude = make(map[string]bool)
