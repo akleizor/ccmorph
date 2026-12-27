@@ -63,6 +63,23 @@ var miscWave3Groups = []miscWave3Group{
 		file:  "session_advice.go",
 		funcs: []string{"Advise"},
 	},
+	{
+		file:  "adapter_proc.go",
+		funcs: []string{"execIndex", "runningAdapter", "adapterSession", "adapterChildren", "listenerOf"},
+		vars:  []string{"pythonName"},
+	},
+	{
+		file: "model_listing.go",
+		funcs: []string{
+			"modelsCountDoc", "listing", "DeniedForChat", "chatModel", "ModelsFilteredJSON",
+			"pyStr", "GwModels", "gwModelsDoc", "modelInListing", "modelInListingDoc",
+			"modelIDShape", "ServedRefusal", "servedRefusalDoc",
+		},
+	},
+	{
+		file:  "model_prefs.go",
+		funcs: []string{"EffortRows", "SavedProviderModels"},
+	},
 }
 
 type miscWave3FileDecls struct {
@@ -115,9 +132,8 @@ func TestMiscWave3SplitMovesSymbolsIntoFocusedFiles(t *testing.T) {
 	for name, f := range files {
 		decls[name] = miscWave3DeclsOf(f)
 	}
-	misc, ok := decls["misc.go"]
-	if !ok {
-		t.Fatal("util/misc.go is not part of package util")
+	if _, exists := decls["misc.go"]; exists {
+		t.Fatal("util/misc.go must remain removed after SLIM-07")
 	}
 	for _, group := range miscWave3Groups {
 		t.Run(group.file, func(t *testing.T) {
@@ -129,9 +145,6 @@ func TestMiscWave3SplitMovesSymbolsIntoFocusedFiles(t *testing.T) {
 				if got.funcs[name] == nil {
 					t.Errorf("util/%s does not declare %s", group.file, name)
 				}
-				if misc.funcs[name] != nil {
-					t.Errorf("util/misc.go still declares %s; it belongs in util/%s", name, group.file)
-				}
 				for otherFile, other := range decls {
 					if otherFile != group.file && other.funcs[name] != nil {
 						t.Errorf("util/%s also declares %s; it belongs only in util/%s", otherFile, name, group.file)
@@ -142,9 +155,6 @@ func TestMiscWave3SplitMovesSymbolsIntoFocusedFiles(t *testing.T) {
 				if !got.consts[name] {
 					t.Errorf("util/%s does not declare const %s", group.file, name)
 				}
-				if misc.consts[name] {
-					t.Errorf("util/misc.go still declares const %s; it belongs in util/%s", name, group.file)
-				}
 				for otherFile, other := range decls {
 					if otherFile != group.file && other.consts[name] {
 						t.Errorf("util/%s also declares const %s; it belongs only in util/%s", otherFile, name, group.file)
@@ -154,9 +164,6 @@ func TestMiscWave3SplitMovesSymbolsIntoFocusedFiles(t *testing.T) {
 			for _, name := range group.vars {
 				if !got.vars[name] {
 					t.Errorf("util/%s does not declare var %s", group.file, name)
-				}
-				if misc.vars[name] {
-					t.Errorf("util/misc.go still declares var %s; it belongs in util/%s", name, group.file)
 				}
 				for otherFile, other := range decls {
 					if otherFile != group.file && other.vars[name] {

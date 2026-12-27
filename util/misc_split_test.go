@@ -101,9 +101,8 @@ func miscSplitTopLevelVars(f *ast.File) map[string]bool {
 }
 
 // TestMiscSplitReplacesGrabBagSymbols witnesses the extraction #2050 asks for:
-// the four focused files are part of package util and util/misc.go no longer
-// declares any moved symbol. Before the split the new files do not exist, so
-// this test fails on the pre-change tree.
+// the four focused files are part of package util and util/misc.go has been
+// dissolved completely (SLIM-07).
 func TestMiscSplitReplacesGrabBagSymbols(t *testing.T) {
 	files, _ := parseUtilPackageForMiscSplit(t)
 	for _, name := range miscSplitFiles {
@@ -111,37 +110,8 @@ func TestMiscSplitReplacesGrabBagSymbols(t *testing.T) {
 			t.Errorf("%s is not part of package util", name)
 		}
 	}
-	misc := files["misc.go"]
-	if misc == nil {
-		t.Fatal("util/misc.go is not part of package util")
-	}
-	moved := []string{
-		"MigrateProfileHome", "rename", "symlink",
-		"NormalizePluginIndex", "normalizePluginIndexVerb",
-		"SettingsValid", "UnwireStatusline",
-	}
-	for _, d := range misc.Decls {
-		switch d := d.(type) {
-		case *ast.FuncDecl:
-			if slices.Contains(moved, d.Name.Name) {
-				t.Errorf("util/misc.go still declares %s; it belongs in a focused file", d.Name.Name)
-			}
-		case *ast.GenDecl:
-			if d.Tok != token.VAR {
-				continue
-			}
-			for _, spec := range d.Specs {
-				vs, ok := spec.(*ast.ValueSpec)
-				if !ok {
-					continue
-				}
-				for _, name := range vs.Names {
-					if slices.Contains(moved, name.Name) {
-						t.Errorf("util/misc.go still declares %s; it belongs in util/profile_home_migration.go", name.Name)
-					}
-				}
-			}
-		}
+	if files["misc.go"] != nil {
+		t.Fatal("util/misc.go must remain removed after SLIM-07")
 	}
 }
 
