@@ -40,6 +40,16 @@ func SetLockWait(d time.Duration) (restore func()) {
 // caller must go on without it.
 func FlockWithin(f *os.File, how int) bool { return flockWaiting(f, how, nil) }
 
+// TryUpgradeLive attempts to upgrade an already-shared live lock without
+// waiting for other sessions to end. On failure, restored reports whether
+// the shared lock was retaken: a failed conversion can drop it on Linux.
+func TryUpgradeLive(f *os.File) (upgraded, restored bool) {
+	if flockRetry(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+		return true, false
+	}
+	return false, FlockWithin(f, syscall.LOCK_SH)
+}
+
 // flockWaiting is FlockWithin calling waiting, when set, once after the first
 // try finds the lock held.
 func flockWaiting(f *os.File, how int, waiting func()) bool {

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -112,6 +113,40 @@ func TestOpenLockedFileRetriesInterruptedFlock(t *testing.T) {
 			t.Fatalf("err = %v, want EBADF", err)
 		}
 	})
+}
+
+func TestLiveExclusiveLockSkipsASecondSharedHolder(t *testing.T) {
+	t.Cleanup(paths.SetLockWait(time.Second))
+	profiles := filepath.Join(t.TempDir(), "profiles")
+	if _, err := HoldLive(profiles, "p", nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ReleaseLive(profiles, "p") })
+	lock := paths.LiveLockPath(profiles, "p")
+	other, err := paths.TakeLive(lock, syscall.LOCK_SH, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+
+	start := time.Now()
+	release, err := liveExclusiveLock(profiles, "p", "")
+	elapsed := time.Since(start)
+	if release != nil {
+		release()
+	}
+	if !errors.Is(err, ErrProfileInUse) {
+		t.Fatalf("upgrade = %v, want ErrProfileInUse", err)
+	}
+	if elapsed >= 200*time.Millisecond {
+		t.Errorf("upgrade took %v with LockWait %v; want under 200ms", elapsed, paths.LockWait)
+	}
+	if err := testFlock(int(other.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := probeFlock(lock, syscall.LOCK_EX); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("exclusive probe after failed upgrade = %v, want EWOULDBLOCK", err)
+	}
 }
 
 func TestUtilFlockCallSitesRetryInterruptedFlock(t *testing.T) {
@@ -299,12 +334,20 @@ func TestUtilFlockCallSitesRetryInterruptedFlock(t *testing.T) {
 		if err != nil {
 			t.Fatalf("liveExclusiveLock: %v", err)
 		}
+		lock := paths.LiveLockPath(profiles, "p")
+		if err := probeFlock(lock, syscall.LOCK_SH); !errors.Is(err, syscall.EWOULDBLOCK) {
+			release()
+			t.Fatalf("shared probe during exclusive write = %v, want EWOULDBLOCK", err)
+		}
 		release()
 		if *injected != 1 {
 			t.Errorf("injected EINTRs = %d, want 1 on the shared re-take", *injected)
 		}
-		if err := probeFlock(paths.LiveLockPath(profiles, "p"), syscall.LOCK_SH); err != nil {
+		if err := probeFlock(lock, syscall.LOCK_SH); err != nil {
 			t.Fatalf("live lock not shared after EINTR on re-share: %v", err)
+		}
+		if err := probeFlock(lock, syscall.LOCK_EX); !errors.Is(err, syscall.EWOULDBLOCK) {
+			t.Fatalf("exclusive probe after release = %v, want EWOULDBLOCK", err)
 		}
 	})
 
