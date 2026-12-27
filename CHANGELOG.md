@@ -7,6 +7,18 @@
 
 ## Unreleased
 
+## v0.6.64 — 2026-12-27
+
+### Added
+
+- `cli`: add atomic `ccmorph sessions [--json]` query and `ccmorph reload <id> [--if-idle] [--json]` single-session reload with in-place `syscall.Exec` relay upgrade onto the installed binary (#2027).
+- `rc`, `agentproxy`: establish Go Remote Control component scaffolding, argument/profile parsing, atomic state primitives, and exported edge rules (#1992, #1993, #1994, #2013, #2014).
+
+### Fixed
+
+- `util`: validate complete process argv/table reads (#1995), resolve bracketed `ps` placeholders from kernel argv (#2020), and retry interrupted `flock` calls on `EINTR` (#2017).
+- `tests`, `router`, `cli`: guard narrow router exported surface (#2008), synchronize `prepare` timeout test startup (#1999), and drop `ast.unparse` for Python 3.8 compatibility (#2006).
+
 ## v0.6.63 — 2026-12-27
 
 ### Fixed
