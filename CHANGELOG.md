@@ -7,6 +7,13 @@
 
 ## Unreleased
 
+## v0.6.68 — 2026-12-27
+
+- **Shared daemon fault isolation & concurrency**: return typed errors instead of calling `os.Exit(1)` from `adapter/classify.go`, track ambient proxy fingerprint and failed-model cache keying on the shared daemon (#2076), remove global `classifyMu` serialization, propagate context cancellation/deadlines to probes, and reuse `/v1/models` inventory listings in `ensureModel` (#2082).
+- **Usage-store streaming & migration efficiency**: stream usage receipts day-by-day without populating `archiveMemos` in `TaskSpendUSD`, `export`, and `report` (#2075), and suppress repeated no-op archive scans in `moveFlatRows` via identity-only metadata stamps (#2072).
+- **Hot-path transport, gateway & CLI speedups**: enable bounded upstream HTTP keep-alives on non-guarded `shim` routes with `CloseIdleConnections` cleanup (#2079), switch `/p/<profile>` gateway model rewriting to a top-level JSON span fast path preserving UTF-8 and lone surrogates (#2074, #2078), dispatch `ccmorph quota` in-process when `ccmorph-core` is the same binary (#2073), and align provider `listingAdvice` / `models` help text (#2066).
+- **Internal Go migration progress**: continue installer Go porting (`SLIM-06`–`SLIM-09`: #2051, #2061, #2068, #2083) and Go Remote Control porting (`RC-07`, `RC-08`: #2063, #2067).
+
 ## v0.6.67 — 2026-12-27
 
 - **Fix daemon usage-archive memory retention**: use `paths.ReadUsageArchiveUncached` for one-shot startup compaction and flat-row migration (`shim/report.go`, `shim/compact.go`), preventing historical day archives from being pinned permanently in `archiveMemos` (~450+ MiB heap reduction in `ccmorph serve`) (#2057).
