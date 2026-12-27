@@ -221,8 +221,8 @@ func TestUninstallRootsCollectsRetainedInventory(t *testing.T) {
 		t.Fatalf("prior profiles = %d (%v), want 1", plan.PriorProfiles, plan.PriorProfileConfs)
 	}
 	wantKeychain := []string{"work.api_key", "team.token", "prior.token"}
-	if strings.Join(plan.Keychain, ",") != strings.Join(wantKeychain, ",") {
-		t.Fatalf("keychain refs = %v, want %v", plan.Keychain, wantKeychain)
+	if strings.Join(plan.CredentialRefs, ",") != strings.Join(wantKeychain, ",") {
+		t.Fatalf("credential refs = %v, want %v", plan.CredentialRefs, wantKeychain)
 	}
 
 	code, out, errOut := uninstallRunInstallMain(t, "--uninstall", "--os", "Darwin")

@@ -54,7 +54,7 @@ type uninstallPlan struct {
 	History            []string
 	HasState           bool
 	StateNamed         string
-	Keychain           []string
+	CredentialRefs     []string
 }
 
 func runUninstall(opts installArgs, stdout, stderr io.Writer, guard uninstallPlanFilter) int {
@@ -237,7 +237,7 @@ func discoverUninstall(ctx *uninstallContext) *uninstallPlan {
 	plan.Links = collector.links
 	plan.Unread = collector.unreadList
 	if installOSIsDarwin(ctx.opts.osName) {
-		plan.Keychain = uninstallKeychainRefs(plan)
+		plan.CredentialRefs = uninstallKeychainRefs(plan)
 	}
 	return plan
 }

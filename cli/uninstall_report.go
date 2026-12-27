@@ -34,10 +34,10 @@ func renderUninstallReport(w io.Writer, plan *uninstallPlan) {
 	if plan.HasState {
 		fmt.Fprintf(w, "  %s  (usage receipts)\n", plan.StateNamed)
 	}
-	if len(plan.Keychain) > 0 {
-		fmt.Fprintf(w, "  macOS keychains  (%d ccmorph item(s))\n", len(plan.Keychain))
+	if len(plan.CredentialRefs) > 0 {
+		fmt.Fprintf(w, "  macOS keychains  (%d ccmorph item(s))\n", len(plan.CredentialRefs))
 	}
-	if len(plan.Rm) > 0 || len(plan.Keychain) > 0 {
+	if len(plan.Rm) > 0 || len(plan.CredentialRefs) > 0 {
 		fmt.Fprintln(w, "To remove those too:")
 	}
 	if len(plan.Rm) > 0 {
@@ -49,10 +49,10 @@ func renderUninstallReport(w io.Writer, plan *uninstallPlan) {
 	}
 
 	loginKeychain := ""
-	if uninstallHasLoginRef(plan.Keychain) {
+	if uninstallHasLoginRef(plan.CredentialRefs) {
 		loginKeychain = uninstallLoginKeychain()
 	}
-	for _, ref := range plan.Keychain {
+	for _, ref := range plan.CredentialRefs {
 		if strings.HasPrefix(ref, "login.") {
 			if loginKeychain != "" {
 				fmt.Fprintf(w, "  security delete-generic-password -s ccmorph -a %s %s\n", installShellQuote(ref), installShellQuote(loginKeychain))
