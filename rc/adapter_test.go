@@ -388,7 +388,7 @@ func TestAdapterReadiness(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read args file: %v", err)
 			}
-			gotArgs := pySplitLines(string(data))
+			gotArgs := splitLines(string(data))
 			if strings.Join(gotArgs, "\n") != strings.Join(tc.wantArgs, "\n") {
 				t.Fatalf("adapter argv = %q, want %q", gotArgs, tc.wantArgs)
 			}

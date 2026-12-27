@@ -363,7 +363,7 @@ func readAdapterFirstLine(path string) string {
 	if err != nil {
 		return ""
 	}
-	lines := pySplitLines(string(data))
+	lines := splitLines(string(data))
 	if len(lines) == 0 {
 		return ""
 	}

@@ -2,6 +2,7 @@ package rc
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
 	"os"
 	"slices"
@@ -52,16 +53,22 @@ func CleanModelMap(parsed any) map[string]string {
 	return out
 }
 
+func parseJSONObject(raw string) (map[string]any, bool) {
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil || doc == nil {
+		return nil, false
+	}
+	return doc, true
+}
+
 // PinnedModelMap parses exact-ID {model: model} overrides from
-// base["CCMORPH_MODEL_MAP"] using Python json.loads semantics (tolerating
-// non-string values like 1e400/NaN/Infinity by discarding only those entries),
-// stripping any trailing window marker from target values.
+// base["CCMORPH_MODEL_MAP"], stripping any trailing window marker.
 func PinnedModelMap(base map[string]string) map[string]string {
 	raw := base["CCMORPH_MODEL_MAP"]
 	if raw == "" {
 		return map[string]string{}
 	}
-	doc, ok := pyParseJSONObject(raw)
+	doc, ok := parseJSONObject(raw)
 	if !ok {
 		return map[string]string{}
 	}
@@ -106,7 +113,7 @@ func (s *EnvSession) fetchProfileJSON(ctx context.Context, profileName string) (
 	if err != nil || res.ExitCode != 0 {
 		return nil, false
 	}
-	return pyParseJSONObject(res.Stdout)
+	return parseJSONObject(res.Stdout)
 }
 
 // GetTiers returns the profile's tier map from `ccmorph-core cli get <profile> --json`,
@@ -159,8 +166,8 @@ func HostTierMap(configText string, profileTiers map[string]string) map[string]s
 	}
 	for _, pin := range tierSettingValues(configText) {
 		rawAlias, rawModel, _ := strings.Cut(pin, "=")
-		alias := pyStrip(rawAlias)
-		model := pyStrip(rawModel)
+		alias := strings.TrimSpace(rawAlias)
+		model := strings.TrimSpace(rawModel)
 		if alias != "" && model != "" {
 			out[alias] = model
 		}
@@ -279,8 +286,8 @@ func (s *EnvSession) RouteTiers(ctx context.Context, route, configText string) m
 		}
 		for _, pin := range tierSettingValues(configText) {
 			rawAlias, rawModel, _ := strings.Cut(pin, "=")
-			alias := pyStrip(rawAlias)
-			model := pyStrip(rawModel)
+			alias := strings.TrimSpace(rawAlias)
+			model := strings.TrimSpace(rawModel)
 			if modelid.IsTier(alias) && model != "" {
 				out[alias] = model
 			}

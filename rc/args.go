@@ -520,8 +520,8 @@ func ParseTierOverrides(items []string) map[string]string {
 	out := map[string]string{}
 	for _, item := range items {
 		alias, model, ok := strings.Cut(item, "=")
-		alias = strings.ToLower(pyStrip(alias))
-		model = pyStrip(model)
+		alias = strings.ToLower(strings.TrimSpace(alias))
+		model = strings.TrimSpace(model)
 		if ok && alias != "" && model != "" {
 			out[alias] = TrimWindowMarker(model)
 		}
