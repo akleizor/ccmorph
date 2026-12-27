@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -129,5 +130,19 @@ func TestStableCoreResolvesHomebrewOptSymlinkWithoutHomebrewPrefix(t *testing.T)
 	}
 	if got := stableCore(cellarLibexec); got != want {
 		t.Fatalf("stableCore(cellar) = %q, want %q", got, want)
+	}
+}
+
+func TestLauncherLogIncludesMilliseconds(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "ccmorph.log")
+	l := &launcher{logPath: logPath, launcherPID: 42}
+	l.log("stage ready")
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} \[42\] stage ready\n$`)
+	if !re.Match(data) {
+		t.Fatalf("log line = %q, want millisecond timestamp format", string(data))
 	}
 }
