@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -119,8 +120,11 @@ func ReadEntriesContext(ctx context.Context, stdin io.Reader) ([]Entry, bool) {
 		e Entry
 	}
 	results := make(chan indexedEntry, len(lines))
+	var wg sync.WaitGroup
 	for i, f := range lines {
+		wg.Add(1)
 		go func(i int, f []string) {
+			defer wg.Done()
 			e := read(ctx, client, f[0], f[1], f[2], f[3])
 			if f[1] == "gateway" {
 				// The endpoint is asked whether it answers healthily, so a dead
@@ -135,6 +139,7 @@ func ReadEntriesContext(ctx context.Context, stdin io.Reader) ([]Entry, bool) {
 			results <- indexedEntry{i, e}
 		}(i, f)
 	}
+	defer wg.Wait()
 	entries := make([]Entry, len(lines))
 	for range lines {
 		select {

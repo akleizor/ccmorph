@@ -25,6 +25,22 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 )
 
+// TestMain gives every quota test its own home and state root. quota resolves
+// its receipts and cache under paths.StateDir, so a test that forgot to isolate
+// them would otherwise read or write the operator's usage store.
+func TestMain(m *testing.M) {
+	home, err := os.MkdirTemp("", "ccmorph-quota-test-")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "quota tests: %v\n", err)
+		os.Exit(1)
+	}
+	os.Setenv("HOME", home)
+	os.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	code := m.Run()
+	_ = os.RemoveAll(home)
+	os.Exit(code)
+}
+
 // roundTrip is an in-process upstream: quota never needs a listening port to be
 // verified, and a test that tried to bind one fails in a sandbox.
 type roundTrip func(*http.Request) (*http.Response, error)
@@ -3408,9 +3424,16 @@ func TestEndpointProbeFlags402AndBalanceExhausted429(t *testing.T) {
 }
 
 func TestReadEntriesContextStopsAtDeadline(t *testing.T) {
-	useTransport(t, func(*http.Request) (*http.Response, error) {
-		time.Sleep(2 * time.Second)
-		return reply(http.StatusServiceUnavailable, ""), nil
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	useTransport(t, func(r *http.Request) (*http.Response, error) {
+		select {
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		case <-time.After(2 * time.Second):
+			return reply(http.StatusServiceUnavailable, ""), nil
+		}
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -3422,5 +3445,57 @@ func TestReadEntriesContextStopsAtDeadline(t *testing.T) {
 	}
 	if entries != nil || unread {
 		t.Fatalf("ReadEntriesContext after deadline = (%v, %v), want (nil, false)", entries, unread)
+	}
+}
+
+// ReadEntriesContext must wait for its worker goroutines before returning after
+// cancellation: a worker still inside an endpoint read would otherwise outlive
+// the call and race with whatever runs next, including a test mutating
+// time.Local.
+func TestReadEntriesContextWaitsForWorkersOnCancel(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseWorker()
+	var startOnce, canceledOnce sync.Once
+	useTransport(t, func(r *http.Request) (*http.Response, error) {
+		startOnce.Do(func() { close(started) })
+		<-r.Context().Done()
+		canceledOnce.Do(func() { close(canceled) })
+		<-release
+		return nil, r.Context().Err()
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type outcome struct {
+		entries []Entry
+		unread  bool
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		entries, unread := ReadEntriesContext(ctx, strings.NewReader("alpha\tgateway\thttps://gw.example\t\tkey\n"))
+		done <- outcome{entries, unread}
+	}()
+	<-started
+	cancel()
+	<-canceled
+	select {
+	case got := <-done:
+		t.Fatalf("ReadEntriesContext returned (%v, %v) while its worker was still running", got.entries, got.unread)
+	case <-time.After(200 * time.Millisecond):
+	}
+	releaseWorker()
+	select {
+	case got := <-done:
+		if got.entries != nil || got.unread {
+			t.Fatalf("ReadEntriesContext after cancellation = (%v, %v), want (nil, false)", got.entries, got.unread)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadEntriesContext did not return after its worker stopped")
 	}
 }
