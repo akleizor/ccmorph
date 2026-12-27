@@ -85,9 +85,6 @@ func TestTrustPrivateCreationAndExistingModesUnderUmasks(t *testing.T) {
 					if got := st.Mode().Perm(); got != tc.wantMode {
 						t.Fatalf("mode = %#o, want %#o (umask %#o)", got, tc.wantMode, umask)
 					}
-					if err := os.Chmod(cfg, 0o600); err != nil {
-						t.Fatal(err)
-					}
 					resolved, err := filepath.EvalSymlinks(folder)
 					if err != nil {
 						t.Fatal(err)
@@ -147,6 +144,9 @@ func TestTrustPreservesUnrelatedFieldsAndSkipsAlreadyTrusted(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "https://example.com/?a=1&b=2") {
 		t.Fatalf("URL ampersand unexpectedly escaped in %s", string(raw))
+	}
+	if i1, i2, i3 := strings.Index(string(raw), `"numStartups"`), strings.Index(string(raw), `"bigInt"`), strings.Index(string(raw), `"url"`); !(i1 >= 0 && i1 < i2 && i2 < i3) {
+		t.Fatalf("top-level key order reshuffled in %s", string(raw))
 	}
 
 	doc := readJSONObject(t, cfg)
@@ -351,6 +351,7 @@ func TestTrustConcurrentWritesProduceWholeValidJSON(t *testing.T) {
 						}
 						return
 					}
+					time.Sleep(time.Millisecond)
 				}
 			}
 		}()
