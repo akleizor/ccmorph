@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.70 — 2026-12-27
+
+- **Zero-downtime daemon restart recovery**: track `/lease` NDJSON EOF (`daemonLease.Dead`), add `agentproxy.Options.OriginFunc` and a dial-only `originRetry` RoundTripper preserving unread POST bodies, refresh session origin and `bash-env.sh` atomically when `ccmorph serve` moves its loopback gateway port, and prefer Homebrew's stable `opt/ccmorph` core binary path (#2065, #2118).
+- **Pre-stream transport retry & cause reporting**: separate `translator.Config.TransportRetry` (default 12, ~43 s bounded 250 ms..5 s backoff) from HTTP `RequestRetry`, evict stale pooled idle sockets (`CloseIdleConnections`) before transport retries while honoring immediate context cancellation (#2116), and log/return redacted upstream host, proxy, and transport cause instead of a generic `"gateway request failed"` 502 (#2109).
+- **Internal Go migration progress**: port Remote Control adapter startup and route lifetime management (`RC-09`: #2113), port uninstall discovery/retained-data reporting and native-layer uninstall guards (`SLIM-10`: #2096, `SLIM-11`: #2102), and split `util/store.go` (`SLIM-14`: #2103).
+
 ## v0.6.69 — 2026-12-27
 
 - **Session launch latency & lock contention**: skip the 2-second exclusive lock wait when upgrading an already-held shared live lock in `util/paths/livelock.go`, `util/profilejson.go`, and `settingscompose/compose.go` (preserving bounded wait for standalone callers and Linux shared-lock restoration) (#2093), and log millisecond timestamps in `cli/launch.go` for stage profiling (#2097).
