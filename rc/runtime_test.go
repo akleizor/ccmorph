@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -197,37 +196,7 @@ func TestRuntimeDefaults(t *testing.T) {
 	}
 }
 
-func TestRuntimeNoProductionDispatch(t *testing.T) {
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, filepath.Join("..", "cmd", "ccmorph-core", "main.go"), nil, 0)
-	if err != nil {
-		t.Fatalf("parse cmd/ccmorph-core/main.go: %v", err)
-	}
-	for _, imp := range file.Imports {
-		path, err := strconv.Unquote(imp.Path.Value)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if path == "github.com/akleizor/ccmorph/rc" || strings.HasSuffix(path, "/rc") {
-			t.Errorf("cmd/ccmorph-core/main.go imports rc package %q", path)
-		}
-	}
-	ast.Inspect(file, func(n ast.Node) bool {
-		lit, ok := n.(*ast.BasicLit)
-		if !ok || lit.Kind != token.STRING {
-			return true
-		}
-		val, err := strconv.Unquote(lit.Value)
-		if err != nil {
-			return true
-		}
-		switch val {
-		case "rc", "rc-hosts", "remote-control":
-			t.Errorf("cmd/ccmorph-core/main.go dispatches production RC literal %q", val)
-		}
-		return true
-	})
-
+func TestLegacyRCAddOnsRemainPython(t *testing.T) {
 	for _, name := range []string{"ccmorph-rc", "ccmorph-rc-hosts"} {
 		path := filepath.Join("..", "addons", "remote-control", name)
 		fi, err := os.Lstat(path)

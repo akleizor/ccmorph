@@ -1,0 +1,475 @@
+package rc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/util/modelid"
+)
+
+const (
+	hostTick          = 2 * time.Second
+	hostBackoffMax    = time.Minute
+	hostHealthy       = 5 * time.Minute
+	hostGrace         = 5 * time.Second
+	hostLogAge        = 7 * 24 * time.Hour
+	hostSweepInterval = 10 * time.Minute
+)
+
+// HostsMain keeps the configured Remote Control folders running until stopped.
+func HostsMain(argv []string, stdout, stderr io.Writer) int {
+	args, err := ParseHostsArgs(argv)
+	if err != nil {
+		return rcArgError(err, stdout, stderr)
+	}
+	if args.ListSessions || args.SessionTitles {
+		fmt.Fprintln(stderr, "ccmorph-rc-hosts: session listing is not supported by the native supervisor")
+		return RefusalExitCode
+	}
+	rt, err := nativeRuntime(stdout, stderr)
+	if err != nil {
+		fmt.Fprintln(stderr, "ccmorph-rc-hosts:", err)
+		return RefusalExitCode
+	}
+	config := args.Config
+	if config == "" {
+		config = rt.ConfigPath()
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	tick := time.NewTicker(hostTick)
+	defer tick.Stop()
+	newHostsSupervisor(rt, config).watch(ctx, tick.C)
+	return 0
+}
+
+type managedRC struct {
+	args                  []string
+	log, folder           string
+	process               *os.Process
+	done                  chan struct{}
+	err                   error // written by Wait before it closes done
+	started, next, stopAt time.Time
+	backoff               time.Duration
+	adopted               string // start identity of an edge we did not spawn
+	stamp                 FileStamp
+}
+
+func (m *managedRC) running() bool {
+	if m.process == nil {
+		return false
+	}
+	if m.adopted != "" {
+		return (ProcessMatch{}).EdgeIdentity(m.process.Pid, m.adopted)
+	}
+	select {
+	case <-m.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (m *managedRC) signal(sig os.Signal) {
+	if m.running() {
+		_ = m.process.Signal(sig)
+	}
+}
+
+func (m *managedRC) delay(now time.Time) {
+	if now.Sub(m.started) >= hostHealthy {
+		m.backoff = 0
+	}
+	m.backoff = min(hostBackoffMax, max(hostTick, 2*m.backoff))
+	m.next = now.Add(m.backoff)
+}
+
+func (m *managedRC) spawn(core string, now time.Time) error {
+	m.started = now
+	if err := os.MkdirAll(newLogicalPath(m.log).parent().String(), PrivateDirMode); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(m.log, os.O_CREATE|os.O_WRONLY|os.O_APPEND, PrivateFileMode)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	cmd := exec.Command(core, m.args...)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = m.folder, f, f
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	m.process, m.done, m.adopted = cmd.Process, make(chan struct{}), ""
+	go func() { m.err = cmd.Wait(); close(m.done) }()
+	return nil
+}
+
+// IsOurEdge matches an exact launcher invocation, never a PID or a route word
+// that happened to appear in another process's arguments.
+func IsOurEdge(argv []string, route string) bool {
+	if len(argv) < 2 {
+		return false
+	}
+	switch filepath.Base(argv[0]) {
+	case "ccmorph-core":
+		if argv[1] != "rc" {
+			return false
+		}
+		argv = argv[1:]
+	case "ccmorph-rc":
+	default:
+		if !strings.HasPrefix(filepath.Base(argv[0]), "python") || filepath.Base(argv[1]) != "ccmorph-rc" {
+			return false
+		}
+		argv = argv[1:]
+	}
+	a, err := ParseLauncherArgs(argv[1:])
+	return err == nil && a.Edge && !a.Switch && a.Unswitch == "" && a.Route == route
+}
+
+type hostsSupervisor struct {
+	rt              *Runtime
+	bridge          string
+	reload          *ConfigReloader
+	snapshot        ConfigSnapshot
+	edges, hosts    map[string]*managedRC
+	publish         bool
+	sweepAt         time.Time
+	asked, baseline string
+	applied         Optional[string]
+	move            *managedRC
+	applying        bool
+	moveRetry       managedRC
+}
+
+func newHostsSupervisor(rt *Runtime, config string) *hostsSupervisor {
+	s := &hostsSupervisor{rt: rt, bridge: newLogicalPath(rt.EdgesRoot()).parent().String(), edges: map[string]*managedRC{}, hosts: map[string]*managedRC{}}
+	s.reload = NewConfigReloader(config, rt.StateRoot(), NewEnvSession(rt), s.logf)
+	if b, err := ReadRecordBytes(newLogicalPath(s.bridge).join("inference-wanted").String(), MaxRecordBytes); err == nil {
+		s.applied = Some(strings.TrimSpace(string(b)))
+	}
+	return s
+}
+
+func (s *hostsSupervisor) logf(format string, args ...any) {
+	fmt.Fprintf(s.rt.Stderr, "ccmorph-rc-hosts: "+format+"\n", args...)
+}
+
+func (s *hostsSupervisor) watch(ctx context.Context, ticks <-chan time.Time) {
+	defer s.shutdown()
+	s.logf("watching %s", s.reload.ConfigPath)
+	for ctx.Err() == nil {
+		s.cycle(ctx, s.rt.Now())
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks:
+		}
+	}
+}
+
+func (s *hostsSupervisor) cycle(ctx context.Context, now time.Time) {
+	if snap, changed, _ := s.reload.Check(ctx); changed {
+		if s.asked != snap.Inference {
+			s.baseline = ReadInference(InferencePath(s.bridge))
+		}
+		if s.asked != snap.Inference {
+			if s.move != nil {
+				s.move.signal(syscall.SIGTERM)
+			}
+			s.moveRetry = managedRC{}
+		}
+		s.asked, s.snapshot, s.publish = snap.Inference, snap, true
+	}
+	ready := make(map[string]EdgeRecord)
+	edgeWant, hostWant := make(map[string]*managedRC), make(map[string]*managedRC)
+	for _, route := range s.snapshot.Routes {
+		args := []string{"rc", route, "--edge"}
+		for _, tier := range slices.Sorted(maps.Keys(s.snapshot.Tiers[route])) {
+			args = append(args, "--tier", tier+"="+s.snapshot.Tiers[route][tier])
+		}
+		edgeWant[route] = &managedRC{args: args, log: newLogicalPath(s.rt.LogRoot()).join("edge-" + agentproxy.EdgeName(route) + ".log").String(),
+			stamp: MtimeOf(newLogicalPath(s.rt.StateRoot()).join(route + ".conf").String())}
+	}
+	s.reconcile(now, s.edges, edgeWant)
+	for route, m := range s.edges {
+		live, serves := servingEdge(s.rt.EdgesRoot(), route)
+		if m.process == nil && !m.next.After(now) {
+			if serves {
+				s.adopt(now, m, route, live)
+			} else {
+				s.begin(now, m)
+			}
+		}
+		if serves && m.running() && m.process.Pid == live.PID.Value && m.stopAt.IsZero() {
+			ready[route] = live
+		}
+	}
+	for folder, spec := range s.snapshot.Hosts {
+		args := []string{"rc", spec.Route}
+		if edge := edgeWant[spec.Route]; edge != nil {
+			args = append(args, edge.args[3:]...)
+		}
+		args = append(args, "--")
+		if s.snapshot.Permission != "" && !hasPermissionMode(spec.Args) {
+			args = append(args, "--permission-mode", s.snapshot.Permission)
+		}
+		args = append(args, spec.Args...)
+		hostWant[folder] = &managedRC{args: args, folder: folder, log: newLogicalPath(s.rt.LogRoot()).join("host-" + agentproxy.EdgeName(folder) + ".log").String()}
+	}
+	s.reconcile(now, s.hosts, hostWant)
+	for _, m := range s.hosts {
+		if _, ok := ready[m.args[1]]; ok && m.process == nil && !m.next.After(now) {
+			s.begin(now, m)
+		}
+	}
+	s.tendInference(now, ready)
+	if s.publish {
+		s.publishHosted()
+	}
+	if !s.sweepAt.After(now) {
+		s.sweepLogs(now)
+		s.sweepAt = now.Add(hostSweepInterval)
+	}
+}
+
+func hasPermissionMode(args []string) bool {
+	return slices.ContainsFunc(args, func(a string) bool { return a == "--permission-mode" || strings.HasPrefix(a, "--permission-mode=") })
+}
+
+func (s *hostsSupervisor) begin(now time.Time, m *managedRC) {
+	if err := m.spawn(s.rt.CorePath, now); err != nil {
+		m.delay(now)
+		s.logf("start %s (%s): %v", m.args[1], m.folder, err)
+	}
+}
+
+func (s *hostsSupervisor) reconcile(now time.Time, live, want map[string]*managedRC) {
+	for name, m := range live {
+		w := want[name]
+		changed := w == nil || m.stamp != w.stamp || !slices.Equal(m.args, w.args)
+		if !m.stopAt.IsZero() || changed {
+			if !m.running() {
+				delete(live, name)
+			} else if m.stopAt.IsZero() {
+				m.signal(syscall.SIGTERM)
+				m.stopAt = now.Add(hostGrace)
+			} else if !m.stopAt.After(now) {
+				m.signal(syscall.SIGKILL)
+			}
+		} else if m.process != nil && !m.running() {
+			m.process = nil
+			m.delay(now)
+			s.logf("%s exited (%v); restarting after %s", name, m.err, m.backoff)
+		}
+	}
+	for name, w := range want {
+		if live[name] == nil {
+			live[name] = w
+		}
+	}
+}
+
+func (s *hostsSupervisor) adopt(now time.Time, m *managedRC, route string, edge EdgeRecord) {
+	pid := edge.PID.Value
+	started, known := agentproxy.ProcStarted(pid)
+	_, argv, ok := (ProcessMatch{}).ImageOf(pid)
+	if !ok || !known || !IsOurEdge(argv, route) || !(ProcessMatch{}).EdgeIdentity(pid, started) {
+		m.started = now
+		m.delay(now)
+		s.logf("cannot adopt %s: process %d is not an identified edge", route, pid)
+		return
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return
+	}
+	m.process, m.adopted, m.started = p, started, now
+	// The legacy port stays fixed. Replace an identified edge whose pins or
+	// CA disagree before permitting it to serve any new host.
+	expected := make(map[string]string)
+	if p, _ := ReadProfile(s.rt.StateRoot(), route); p.Type != "provider" {
+		expected = PinnedTiers(envMap(os.Environ()))
+	}
+	for k, v := range s.snapshot.Tiers[route] {
+		expected[k] = TrimWindowMarker(v)
+	}
+	if !maps.Equal(expected, edge.Tiers.Value) || !maps.Equal(s.snapshot.ModelMaps[route], edge.ModelMap.Value) || edge.CA.Value != newLogicalPath(s.bridge).join("edge-ca", "ca.pem").String() {
+		m.signal(syscall.SIGTERM)
+		m.stopAt = now.Add(hostGrace)
+	}
+}
+
+func (s *hostsSupervisor) tendInference(now time.Time, ready map[string]EdgeRecord) {
+	if m := s.move; m != nil {
+		if m.running() {
+			return
+		}
+		s.move = nil
+		if m.err != nil {
+			s.moveRetry.started = now
+			s.moveRetry.delay(now)
+			s.logf("inference %s: %v (see %s)", m.args[1], m.err, m.log)
+		} else {
+			s.moveRetry = managedRC{}
+			if s.applying {
+				s.recordAsk(m.args[1])
+			}
+		}
+	}
+	if s.moveRetry.next.After(now) {
+		return
+	}
+	word := ReadInference(InferencePath(s.bridge))
+	applying := !s.applied.Set || s.asked != s.applied.Value
+	var target string
+	if applying {
+		if (!s.applied.Set && s.asked == "" && word != "") || (word != "" && word != s.baseline) {
+			s.recordAsk(s.asked) // never overwrite a later manual switch
+			return
+		}
+		target = s.asked
+		if target == "" {
+			target = wordRoute
+		}
+		if target == wordRoute && word == "" {
+			s.recordAsk(s.asked)
+			return
+		}
+		if len(ready) == 0 && target != wordRoute && target != wordAccount {
+			return
+		}
+	} else if len(ready) == 1 {
+		for _, edge := range ready {
+			pid := edge.PID.Value
+			started, ok := agentproxy.ProcStarted(pid)
+			if !ok {
+				return
+			}
+			lookup := launcherSession{bridge: s.bridge}
+			for _, profile := range ChainTargets(word) {
+				if lookup.heldID(profile, pid, started) == "" && InferenceWord(s.rt.EdgesRoot(), profile, "") == profile {
+					target = profile
+					break
+				}
+			}
+		}
+	}
+	if target == "" {
+		return
+	}
+	args := []string{"rc", target, "--switch"}
+	if !applying {
+		args = append(args, "--rehand")
+	}
+	m := &managedRC{args: args, log: newLogicalPath(s.rt.LogRoot()).join("switch.log").String()}
+	if err := m.spawn(s.rt.CorePath, now); err != nil {
+		s.moveRetry.started = now
+		s.moveRetry.delay(now)
+		s.logf("start inference switch: %v", err)
+		return
+	}
+	s.move, s.applying = m, applying
+}
+
+func (s *hostsSupervisor) recordAsk(target string) {
+	if target != s.asked && !(target == wordRoute && s.asked == "") {
+		return
+	}
+	if err := WriteInference(s.asked, newLogicalPath(s.bridge).join("inference-wanted").String()); err != nil {
+		s.logf("record inference: %v", err)
+		return
+	}
+	s.applied = Some(s.asked)
+}
+
+func (s *hostsSupervisor) hostedPath() string {
+	return newLogicalPath(s.bridge).join("hosted.json").String()
+}
+
+func (s *hostsSupervisor) publishHosted() {
+	started, ok := agentproxy.ProcStarted(os.Getpid())
+	stamp := Null[string]()
+	if ok {
+		stamp = Some(started)
+	}
+	overrides := make(OverrideMap)
+	for alias, m := range HostTierMap(s.snapshot.Text, nil) {
+		if modelid.IsTier(alias) {
+			overrides[alias] = m
+		}
+	}
+	rec := HostedRecord{Routes: Some(append([]string{}, s.snapshot.Routes...)), Overrides: Some(overrides),
+		Supervisor: Some(SupervisorRecord{PID: Some(os.Getpid()), Started: stamp})}
+	if err := WriteStateRecord(s.hostedPath(), rec, AtomicWriteOptions{MkdirMode: PrivateDirMode}); err != nil {
+		s.logf("publish hosted: %v", err)
+		return
+	}
+	s.publish = false
+}
+
+func (s *hostsSupervisor) sweepLogs(now time.Time) {
+	keep := make(map[string]bool)
+	for _, group := range []map[string]*managedRC{s.hosts, s.edges} {
+		for _, m := range group {
+			keep[m.log] = true
+		}
+	}
+	if s.move != nil {
+		keep[s.move.log] = true
+	}
+	entries, _ := os.ReadDir(s.rt.LogRoot())
+	for _, entry := range entries {
+		path := newLogicalPath(s.rt.LogRoot()).join(entry.Name()).String()
+		if keep[path] {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && info.Mode().IsRegular() && now.Sub(info.ModTime()) > hostLogAge {
+			_ = os.Remove(path)
+		}
+	}
+}
+
+func (s *hostsSupervisor) shutdown() {
+	var children []*managedRC
+	for _, group := range []map[string]*managedRC{s.hosts, s.edges} {
+		for _, m := range group {
+			if m.adopted == "" && m.running() {
+				children = append(children, m)
+			}
+		}
+	}
+	if s.move != nil && s.move.running() {
+		children = append(children, s.move)
+	}
+	for _, m := range children {
+		m.signal(syscall.SIGTERM)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), hostGrace)
+	defer cancel()
+	for _, m := range children {
+		select {
+		case <-m.done:
+		case <-ctx.Done():
+			m.signal(syscall.SIGKILL)
+		}
+	}
+	rec, err := ReadStateRecord[HostedRecord](s.hostedPath())
+	if err == nil && rec.Supervisor.Value.PID.Value == os.Getpid() {
+		if err := os.Remove(s.hostedPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.logf("unpublish hosted: %v", err)
+		}
+	}
+}

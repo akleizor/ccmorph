@@ -1,0 +1,267 @@
+package rc
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/akleizor/ccmorph/agentproxy"
+)
+
+func TestHostsLifecycle(t *testing.T) {
+	seed := launcherTestSession(t)
+	rt := seed.rt
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CCMORPH_NATIVE_TEST_BIN", rt.CorePath)
+	rt.CorePath = writeAdapterTestCore(t, `
+if [ "$1" = cli ]; then printf '{"tiers":{}}\n'; exit 0; fi
+exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
+`)
+	first, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := rt.ConfigPath()
+	launcherWriteFile(t, config, "route=shared\npermission=acceptEdits\nidle_days=2\npurge_days=7\npark_hours=1\n"+first+" -- --name first\n", PrivateFileMode)
+	s := newHostsSupervisor(rt, config)
+	t.Cleanup(s.shutdown)
+	now := time.Now()
+	cycle := func() { s.cycle(t.Context(), now); now = now.Add(hostTick) }
+	cycle()
+	waitHostsCondition(t, func() bool { _, ok := servingEdge(rt.EdgesRoot(), "shared"); return ok })
+	cycle()
+	old := s.hosts[first]
+	if old == nil || old.process == nil {
+		t.Fatal("configured folder was not hosted")
+	}
+	waitHostsLog(t, old.log, "host --permission-mode acceptEdits --name first")
+	if err := old.process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	awaitManaged(t, old)
+	cycle()
+	if old.process != nil || old.next != now {
+		t.Fatalf("crash did not schedule the initial backoff: %+v, next tick %v", old, now)
+	}
+	s.cycle(t.Context(), now.Add(-time.Nanosecond))
+	if old.process != nil {
+		t.Fatal("host restarted before its backoff elapsed")
+	}
+	cycle()
+	if old.process == nil {
+		t.Fatal("host was not restarted at its backoff deadline")
+	}
+	// The configured folder moves and the explicit folder permission wins.
+	launcherWriteFile(t, config, "route=shared\npermission=acceptEdits\ninference=next\n"+second+" -- --permission-mode=plan\n", PrivateFileMode)
+	if err := os.Chtimes(config, now, now); err != nil {
+		t.Fatal(err)
+	}
+	cycle()
+	awaitManaged(t, old)
+	fresh := s.hosts[second]
+	if fresh == nil || fresh.process == nil {
+		t.Fatal("added folder was not hosted")
+	}
+	waitHostsLog(t, fresh.log, "host --permission-mode=plan")
+	log, _ := os.ReadFile(fresh.log)
+	if strings.Contains(string(log), "acceptEdits") {
+		t.Fatalf("default permission overrode folder args: %s", log)
+	}
+	waitHostsCondition(t, func() bool { return ReadInference(InferencePath(s.bridge)) == "next" })
+	awaitManaged(t, s.move)
+	cycle()
+	if s.hosts[first] != nil {
+		t.Fatal("removed folder is still supervised")
+	}
+	rec, err := ReadStateRecord[HostedRecord](s.hostedPath())
+	if err != nil || !slices.Equal(rec.Routes.Value, []string{"shared"}) || rec.Supervisor.Value.PID.Value != os.Getpid() {
+		t.Fatalf("hosted file: %+v, %v", rec, err)
+	}
+	// Changing only the route profile (not the host config) replaces the edge.
+	previousEdge := s.edges["shared"]
+	launcherWriteFile(t, filepath.Join(rt.StateRoot(), "shared.conf"), "type=apikey\napi_key=test\nbase_url=http://127.0.0.1:1\n", PrivateFileMode)
+	cycle()
+	awaitManaged(t, previousEdge)
+	cycle()
+	waitHostsCondition(t, func() bool {
+		edge, ok := servingEdge(rt.EdgesRoot(), "shared")
+		return ok && edge.PID.Value != previousEdge.process.Pid
+	})
+	cycle()
+	waitHostsLog(t, filepath.Join(rt.LogRoot(), "switch.log"), "switch next --switch --rehand")
+	if s.hosts[second] != fresh {
+		t.Fatal("an unchanged folder host was replaced with its edge")
+	}
+	s.shutdown()
+	awaitManaged(t, fresh)
+	if _, err := os.Stat(s.hostedPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("hosted file remained on shutdown: %v", err)
+	}
+}
+
+func TestHostsMainSignal(t *testing.T) {
+	s := launcherTestSession(t)
+	var output bytes.Buffer
+	if code := HostsMain([]string{"--help"}, &output, io.Discard); code != 0 || !strings.Contains(output.String(), "usage: ccmorph-rc-hosts") {
+		t.Fatalf("help exit %d: %s", code, &output)
+	}
+	ctx, stop := context.WithTimeout(t.Context(), edgeReadyTimeout)
+	defer stop()
+	cmd := exec.CommandContext(ctx, s.rt.CorePath, "-test.run", "^TestNativeHostsChild$", "--", "supervisor", "--config", filepath.Join(t.TempDir(), "rc-hosts"))
+	cmd.Stdout, cmd.Stderr = &output, &output
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	path := filepath.Join(s.bridge, "hosted.json")
+	waitHostsCondition(t, func() bool {
+		r, err := ReadStateRecord[HostedRecord](path)
+		return err == nil && r.Supervisor.Value.PID.Value == cmd.Process.Pid
+	})
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("supervisor SIGTERM: %v (%s)", err, &output)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("hosted file remained after SIGTERM: %v", err)
+	}
+}
+
+func TestIsOurEdge(t *testing.T) {
+	for _, tc := range []struct {
+		cmd  []string
+		want bool
+	}{
+		{[]string{"/tmp/ccmorph-core", "rc", "a", "--edge", "--tier", "sonnet=test"}, true},
+		{[]string{"/tmp/python3", "/tmp/ccmorph-rc", "a", "--edge"}, true},
+		{[]string{"/tmp/ccmorph-core", "rc", "b", "--edge"}, false},
+		{[]string{"/tmp/ccmorph-core", "rc", "a", "--", "--edge"}, false},
+		{[]string{"/tmp/other", "rc", "a", "--edge"}, false},
+	} {
+		if got := IsOurEdge(tc.cmd, "a"); got != tc.want {
+			t.Errorf("match %q = %t, want %t", tc.cmd, got, tc.want)
+		}
+	}
+}
+
+func TestHostsSweepKeepsActiveLogs(t *testing.T) {
+	x := launcherTestSession(t)
+	s := newHostsSupervisor(x.rt, x.rt.ConfigPath())
+	keep, old := filepath.Join(x.rt.LogRoot(), "kept.log"), filepath.Join(x.rt.LogRoot(), "old.log")
+	now := time.Now()
+	for _, path := range []string{keep, old} {
+		launcherWriteFile(t, path, "log", PrivateFileMode)
+		past := now.Add(-2 * hostLogAge)
+		if err := os.Chtimes(path, past, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.hosts["kept"] = &managedRC{log: keep}
+	s.sweepLogs(now)
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(old); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old log remains: %v", err)
+	}
+}
+
+func waitHostsCondition(t *testing.T, condition func() bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), edgeReadyTimeout)
+	defer cancel()
+	if err := pollUntil(ctx, nil, func() (bool, error) { return condition(), nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitHostsLog(t *testing.T, path, line string) {
+	t.Helper()
+	waitHostsCondition(t, func() bool { b, _ := os.ReadFile(path); return strings.Contains(string(b), line) })
+}
+
+func awaitManaged(t *testing.T, m *managedRC) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), hostGrace)
+	defer cancel()
+	select {
+	case <-m.done:
+	case <-ctx.Done():
+		t.Fatal("managed child did not exit")
+	}
+}
+
+func TestNativeHostsChild(t *testing.T) {
+	i := slices.Index(os.Args, "--")
+	if i < 0 || i+1 >= len(os.Args) {
+		return
+	}
+	args := os.Args[i+1:]
+	if args[0] == "supervisor" {
+		os.Exit(HostsMain(args[1:], os.Stdout, os.Stderr))
+	}
+	if args[0] != "rc" {
+		t.Fatalf("unexpected command: %q", args)
+	}
+	paths, err := ResolveState(os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	if slices.Contains(args, "--switch") {
+		_, edge := agentproxy.SwitchEdge(paths.Edges)
+		if edge != nil {
+			pid, started := int(edge["pid"].(float64)), edge["started"].(string)
+			held := HeldRecord{Edge: Some(pid), EdgeStarted: Some(started), Profiles: Some(ProfileIDs{args[1]: Some("test")})}
+			if err := WriteStateRecord(filepath.Join(paths.Bridge, fmt.Sprintf("held.%d.json", pid)), held, AtomicWriteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fmt.Fprintln(os.Stdout, "switch", strings.Join(args[1:], " "))
+		if !slices.Contains(args, "--rehand") {
+			if err := WriteInference(args[1], InferencePath(paths.Bridge)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return
+	}
+	if slices.Contains(args, "--edge") {
+		l := launcherTestListener(t)
+		ca := filepath.Join(paths.Bridge, "edge-ca", "ca.pem")
+		launcherWriteFile(t, ca, "test CA", PrivateFileMode)
+		rec := EdgeRecord{PID: Some(os.Getpid()), Port: Some(l.Addr().(*net.TCPAddr).Port), CA: Some(ca), Route: Some(args[1])}
+		if err := WriteStateRecord(filepath.Join(paths.Edges, agentproxy.EdgeName(args[1])+".json"), rec, AtomicWriteOptions{MkdirMode: PrivateDirMode}); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		fmt.Fprintln(os.Stdout, "host", strings.Join(args[slices.Index(args, "--")+1:], " "))
+	}
+	<-signals
+}
