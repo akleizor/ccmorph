@@ -11,10 +11,10 @@ func TestMatches(t *testing.T) {
 		name string
 		want []string
 	}{
-		{"--profile", []string{"--profile"}},            // an exact name is its own only match
+		{"--profile", []string{"--profile"}},                // an exact name is its own only match
 		{"--pro", []string{"--profile", "--probe-timeout"}}, // prefixes, in opts order
-		{"--model", []string{"--model"}},                // exact wins even beside prefixes
-		{"--x", nil},                                    // nothing matches
+		{"--model", []string{"--model"}},                    // exact wins even beside prefixes
+		{"--x", nil},                                        // nothing matches
 	} {
 		if got := Matches(tc.name, opts); !slices.Equal(got, tc.want) {
 			t.Errorf("Matches(%q) = %v, want %v", tc.name, got, tc.want)
