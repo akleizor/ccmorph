@@ -84,6 +84,65 @@ func raiseNofile() error {
 // Main runs the native ccmorph-rc entrypoint. On a successful host launch it
 // replaces itself with Claude, preserving the PID that owns the private edge.
 func Main(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) >= 1 && (argv[0] == "--print-strip-env" || argv[0] == "--print-session-env" || argv[0] == "--print-route-env") {
+		rt, err := nativeRuntime(stdout, stderr)
+		if err != nil {
+			fmt.Fprintln(stderr, "ccmorph-rc:", err)
+			return RefusalExitCode
+		}
+		env := NewEnvSession(rt)
+		ctx := context.Background()
+		switch argv[0] {
+		case "--print-strip-env":
+			names, err := env.StripEnv(ctx)
+			if err != nil {
+				fmt.Fprintln(stderr, "ccmorph-rc:", err)
+				return RefusalExitCode
+			}
+			for _, n := range names {
+				fmt.Fprintln(stdout, n)
+			}
+			return 0
+		case "--print-route-env":
+			if len(argv) != 2 {
+				fmt.Fprintln(stderr, "ccmorph-rc: --print-route-env requires <route>")
+				return RefusalExitCode
+			}
+			routeEnv, err := env.ResolveRoute(ctx, argv[1])
+			if err != nil {
+				fmt.Fprintln(stderr, "ccmorph-rc:", err)
+				return RefusalExitCode
+			}
+			b, _ := json.Marshal(routeEnv)
+			fmt.Fprintln(stdout, string(b))
+			return 0
+		case "--print-session-env":
+			var routeEnv map[string]string
+			if len(argv) == 2 && strings.HasPrefix(argv[1], "{") {
+				if err := json.Unmarshal([]byte(argv[1]), &routeEnv); err != nil {
+					fmt.Fprintln(stderr, "ccmorph-rc:", err)
+					return RefusalExitCode
+				}
+			} else if len(argv) == 2 {
+				routeEnv, err = env.ResolveRoute(ctx, argv[1])
+				if err != nil {
+					fmt.Fprintln(stderr, "ccmorph-rc:", err)
+					return RefusalExitCode
+				}
+			} else {
+				fmt.Fprintln(stderr, "ccmorph-rc: --print-session-env requires <route|json>")
+				return RefusalExitCode
+			}
+			out, err := env.SessionEnv(ctx, envMap(env.baseEnvSlice()), routeEnv, false, nil)
+			if err != nil {
+				fmt.Fprintln(stderr, "ccmorph-rc:", err)
+				return RefusalExitCode
+			}
+			b, _ := json.Marshal(out)
+			fmt.Fprintln(stdout, string(b))
+			return 0
+		}
+	}
 	args, err := ParseLauncherArgs(argv)
 	if err != nil {
 		return rcArgError(err, stdout, stderr)
@@ -135,11 +194,11 @@ func (s *launcherSession) run(ctx context.Context, args LauncherArgs) (int, erro
 			return 0, errors.New(strings.TrimPrefix(err.Error(), "ccmorph-rc: "))
 		}
 	}
-	if args.Switch {
-		return s.switchRoute(ctx, args, account)
-	}
 	if err := raiseNofile(); err != nil {
 		return 0, fmt.Errorf("raise open-file limit: %w", err)
+	}
+	if args.Switch {
+		return s.switchRoute(ctx, args, account)
 	}
 	p, err := ReadProfile(s.rt.StateRoot(), account)
 	if err != nil {
@@ -505,6 +564,11 @@ func (s *launcherSession) sweepOrphans() error {
 	for _, e := range entries {
 		name := e.Name()
 		path := newLogicalPath(s.bridge).join(name).String()
+		if strings.HasPrefix(name, "switch-") && strings.HasSuffix(name, ".tmp") && !e.IsDir() {
+			// Under SwitchLock no switch is mid-stage, so any switch-*.tmp is a crashed key orphan.
+			_ = os.Remove(path)
+			continue
+		}
 		if strings.HasPrefix(name, "switch-") && strings.HasSuffix(name, ".json") {
 			b, err := ReadRecordBytes(path, MaxRecordBytes)
 			if err != nil {
@@ -526,9 +590,14 @@ func (s *launcherSession) sweepOrphans() error {
 			continue
 		}
 		gone := proc.Probe(pid) == proc.Gone
-		if len(parts) == 4 && parts[2] != "unknown" && (parts[0] == "taken" || parts[0] == "route-key" || parts[0] == "proxy-ready") {
-			if now, ok := agentproxy.ProcStarted(pid); ok {
-				gone = agentproxy.StartTag(now) != parts[2]
+		hasTag := len(parts) == 4 && parts[2] != "unknown" &&
+			((parts[0] == "route-key" || parts[0] == "proxy-ready") ||
+				(parts[0] == "taken" && strings.HasSuffix(parts[3], ".json") && len(parts[2]) == 16))
+		if hasTag {
+			if _, hexErr := hex.DecodeString(parts[2]); hexErr == nil {
+				if now, ok := agentproxy.ProcStarted(pid); ok {
+					gone = agentproxy.StartTag(now) != parts[2]
+				}
 			}
 		}
 		if gone {
@@ -576,6 +645,8 @@ func (s *launcherSession) switchRoute(ctx context.Context, args LauncherArgs, ac
 	// Resolve the endpoints before taking the publish lock. A later switch
 	// that needs no sidecar must be able to land while this one starts it.
 	var publish []func() error
+	var owner int
+	var started string
 	if len(targets) > 0 {
 		n, edge := agentproxy.SwitchEdge(s.rt.EdgesRoot())
 		if n != 1 {
@@ -584,7 +655,7 @@ func (s *launcherSession) switchRoute(ctx context.Context, args LauncherArgs, ac
 		if edge == nil {
 			return 0, errors.New("the start of the live shared edge cannot be read; nothing was switched")
 		}
-		owner, started := int(edge["pid"].(float64)), edge["started"].(string)
+		owner, started = int(edge["pid"].(float64)), edge["started"].(string)
 		for _, target := range targets {
 			write, err := s.prepareHandoff(ctx, target, account, owner, started)
 			if err != nil {
@@ -620,6 +691,11 @@ func (s *launcherSession) switchRoute(ctx context.Context, args LauncherArgs, ac
 		if err := WriteStateRecord(newLogicalPath(s.bridge).join("account-tiers.json").String(),
 			accountTierRecord(tiers), AtomicWriteOptions{Guard: ctx.Err}); err != nil {
 			return 0, err
+		}
+	}
+	if len(targets) > 0 {
+		if now, ok := agentproxy.ProcStarted(owner); !ok || now != started {
+			return 0, errors.New("shared edge was replaced while this switch ran")
 		}
 	}
 	for _, write := range publish {

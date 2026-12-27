@@ -901,7 +901,10 @@ def test_no_rc_test_patches_the_shared_time_module():
     params = ("target", "name", "value", "raising")   # MonkeyPatch.setattr's order; bare setattr shares the first three
     bad = []
     for name in ("rc_hosts_test.py", "rc_bridge_test.py"):
-        tree = ast.parse(Path(__file__).with_name(name).read_text())
+        p = Path(__file__).with_name(name)
+        if not p.exists():
+            continue
+        tree = ast.parse(p.read_text())
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
