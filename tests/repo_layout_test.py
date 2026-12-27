@@ -115,3 +115,83 @@ def test_the_makefile_records_the_rig_needs_trade_issue_1408():
         "the comment beside `# rig-needs:` must name the exit 75 trade a tool "
         "no node has costs, or the next editor cannot know it (#1408)")
 
+
+# SLIM-18: util filenames are snake_case, with matched test files renamed too.
+# The RC files are pinned at their old names; they must not be renamed.
+UTIL_RENAMES_SLIM_18 = {
+    "confs.go": "profile_confs.go",
+    "gc.go": "stale_gc.go",
+    "personanswers.go": "person_answers.go",
+    "profilejson.go": "profile_json.go",
+    "adapterstart.go": "adapter_start.go",
+    "bridgedriver.go": "bridge_driver.go",
+    "plugindriver.go": "plugin_driver.go",
+    "envseconds.go": "env_seconds.go",
+    "installstep.go": "install_step.go",
+    "keyapproval.go": "key_approval.go",
+    "launchenv.go": "launch_env.go",
+    "modelblock.go": "model_block.go",
+    "sharedbridge.go": "shared_bridge.go",
+    "shareddaemon.go": "shared_daemon.go",
+    "signinfiles.go": "signin_files.go",
+    "skipnotice.go": "skip_notice.go",
+    "ticketbudget.go": "ticket_budget.go",
+}
+UTIL_TEST_RENAMES_SLIM_18 = {
+    "gc_test.go": "stale_gc_test.go",
+    "gc_agentproxy_test.go": "stale_gc_agentproxy_test.go",
+    "gc_darwin_test.go": "stale_gc_darwin_test.go",
+    "gc_overlay_test.go": "stale_gc_overlay_test.go",
+    "personanswers_test.go": "person_answers_test.go",
+    "profilejson_test.go": "profile_json_test.go",
+    "adapterstart_test.go": "adapter_start_test.go",
+    "bridgedriver_test.go": "bridge_driver_test.go",
+    "plugindriver_test.go": "plugin_driver_test.go",
+    "envseconds_test.go": "env_seconds_test.go",
+    "installstep_test.go": "install_step_test.go",
+    "keyapproval_test.go": "key_approval_test.go",
+    "launchenv_test.go": "launch_env_test.go",
+    "modelblock_test.go": "model_block_test.go",
+    "modelblock_mapping_test.go": "model_block_mapping_test.go",
+    "sharedbridge_test.go": "shared_bridge_test.go",
+    "shareddaemon_test.go": "shared_daemon_test.go",
+    "signinfiles_test.go": "signin_files_test.go",
+    "skipnotice_test.go": "skip_notice_test.go",
+    "ticketbudget_test.go": "ticket_budget_test.go",
+}
+FROZEN_UTIL_SLIM_18 = (
+    "hop.go", "rc.go", "edge.go", "rcrules.go", "procargs.go",
+    "proctable_darwin.go", "proctable_other.go",
+)
+
+
+def test_util_tidy_filenames_slim_18():
+    util = ROOT / "util"
+    renames = {**UTIL_RENAMES_SLIM_18, **UTIL_TEST_RENAMES_SLIM_18}
+    for old, new in renames.items():
+        assert (util / new).is_file(), f"SLIM-18: util/{old} must exist as util/{new}"
+        assert not (util / old).exists(), f"SLIM-18: old util/{old} still exists"
+    for frozen in FROZEN_UTIL_SLIM_18:
+        assert (util / frozen).is_file(), f"#1991-frozen util/{frozen} must stay in place"
+        assert frozen not in renames, f"#1991-frozen util/{frozen} must not be renamed"
+    assert sorted(util.glob("proctable_*.go")), "#1991 proctable_*.go files must stay"
+
+
+def test_util_tidy_citations_retargeted_slim_18():
+    old_names = sorted({
+        Path(name).stem for name in (*UTIL_RENAMES_SLIM_18, *UTIL_TEST_RENAMES_SLIM_18)
+    })
+    pattern = re.compile(r"\b(" + "|".join(re.escape(n) for n in old_names) + r")\.go\b")
+    me = Path(__file__).resolve()
+    offenders = []
+    for base in (ROOT / "tests", ROOT / "docs"):
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.resolve() == me:
+                continue
+            if path.suffix not in {".py", ".zsh", ".sh", ".md"}:
+                continue
+            for n, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+                match = pattern.search(line)
+                if match:
+                    offenders.append(f"{path.relative_to(ROOT)}:{n}: {match.group(0)}")
+    assert not offenders, "SLIM-18 left old util filename citations: " + "; ".join(offenders)

@@ -327,7 +327,7 @@ func TestKeychainPutGetRoundTripsTheQuotedSecret(t *testing.T) {
 // no test may depend on a host tool to keep them apart. security is replaced by
 // this test binary itself: stubSecurity copies the binary beside a state
 // directory and puts that one directory on PATH, and TestMain (in
-// sharedbridge_test.go) dispatches it to fakeSecurity. There is no shell, no
+// shared_bridge_test.go) dispatches it to fakeSecurity. There is no shell, no
 // eval and no dirname/cat: a TMPDIR with a space or a shadowed host tool cannot
 // change what runs.
 const fakeSecurityEnv = "CCMORPH_TEST_FAKE_SECURITY"

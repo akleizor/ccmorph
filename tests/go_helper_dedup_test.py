@@ -662,7 +662,7 @@ def test_a_legitimate_home_shape_stays_exempt_issue_1065(shape):
 
 # Every ps pass goes through util.psCmd, which runs it under a deadline with
 # a WaitDelay (REVIEW.md kind 16): a bare exec of ps can hang the launch on a
-# stalled table read, as util/gc.go's overlay scan could.
+# stalled table read, as util/stale_gc.go's overlay scan could.
 BARE_PS = re.compile(r'exec\.Command(?:Context)?\([^)]*"ps"')
 PS_HOME = ROOT / "util" / "hop.go"
 
@@ -802,7 +802,7 @@ NOT_THE_DANCE = {
     "shim/sidecar.go": "a usage row's claim: hardlink or exclusive create, never a blind rename",
     "util/config_store_write.go": "configure's staged set: temps staged, then committed as one transaction",
     "util/verified_copy.go": "a streaming copy that verifies its hash before it renames",
-    "util/adapterstart.go": "the adapter's readiness file, written by the child process",
+    "util/adapter_start.go": "the adapter's readiness file, written by the child process",
     "rc/adapter.go": "the RC adapter's readiness file, written by the child process",
     "cli/run_env.go": "the session env file: the temp is the file, nothing is replaced",
     "adapter/adapter_test.go": "a test's own stdio capture",
@@ -1314,7 +1314,7 @@ def test_a_planted_curl_exec_fails_the_guard_issue_1290(tmp_path, monkeypatch):
 
 # GH-1767: the pure existence question — can this path be stat'ed at all? — was
 # hand-spelled inline five times across shim/compact.go, shim/usagerow.go and
-# util/sharedbridge.go as `if _, err := os.Stat(p); err == nil` (or err != nil),
+# util/shared_bridge.go as `if _, err := os.Stat(p); err == nil` (or err != nil),
 # discarding both the FileInfo and the error. Its one definition is paths.Exists.
 # A call that keeps an answer — reads the FileInfo, or distinguishes
 # os.ErrNotExist — is not that question and keeps its os.Stat; the guard exempts
@@ -1322,7 +1322,7 @@ def test_a_planted_curl_exec_fails_the_guard_issue_1290(tmp_path, monkeypatch):
 # still stands in the agentproxy, agyadapter, cli and ctxwindow packages, and
 # converting them is beyond these issues; GH-1776's catalogue gate joins the ban.
 STAT_EXISTS = re.compile(r'\b_,\s*err\s*:?=\s*os\.Stat\([^;]*\)\s*;\s*err\s*(?:==|!=)\s*nil')
-STAT_EXISTS_FILES = ("shim/compact.go", "shim/usagerow.go", "util/sharedbridge.go", "shim/catalogue.go")
+STAT_EXISTS_FILES = ("shim/compact.go", "shim/usagerow.go", "util/shared_bridge.go", "shim/catalogue.go")
 
 
 def stat_existence_checks(text):
@@ -1388,7 +1388,7 @@ def test_a_stat_call_that_keeps_its_answer_stays_exempt_issue_1767(shape):
                  "\tif paths.Exists(cursorPath) {",
                  "\tif _, err := os.Stat(cursorPath); err == nil {",
                  id="start-transcript-cursor"),
-    pytest.param("util/sharedbridge.go",
+    pytest.param("util/shared_bridge.go",
                  "\t\tif paths.Exists(tmp) && strings.Contains(filepath.Base(tmp), BridgeScratchPrefix) {",
                  "\t\tif _, err := os.Stat(tmp); err == nil && strings.Contains(filepath.Base(tmp), BridgeScratchPrefix) {",
                  id="stop-if-ours-scratch-removal"),
@@ -1450,7 +1450,7 @@ def assert_paths_site(path, func_name, fixed, original, issue):
 # paths.IsDir and paths.IsFile: two policy gates in cli/context.go, two
 # directory answers in cli/rm.go, a dangling-symlink home check in
 # cli/doctor.go, a profile-template check in cli/main_help.go, checkPrereq's
-# auth directory in util/bridgedriver.go and physDir's evaluated root in
+# auth directory in util/bridge_driver.go and physDir's evaluated root in
 # util/migrate.go. The table below is those eight sites and nothing wider:
 # each replacement spelling must stand exactly once in its file and the
 # pre-fix line must be gone from it. A call that keeps an answer — reads
@@ -1489,7 +1489,7 @@ def assert_paths_site(path, func_name, fixed, original, issue):
                  "\t\tif fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {",
                  "profileTemplate",
                  id="profile-template-regular-file"),
-    pytest.param("util/bridgedriver.go",
+    pytest.param("util/bridge_driver.go",
                  "\tif !paths.IsDir(auth) {",
                  "\tif fi, err := os.Stat(auth); err != nil || !fi.IsDir() {",
                  "CheckPrereq",

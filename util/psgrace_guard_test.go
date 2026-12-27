@@ -131,7 +131,7 @@ import "errors"
 	_ = exec.Command(` + "`/bin/ps`" + `) // want
 	_ = exec.Command("\x70s") // want
 }`, true},
-		{"other file helper and caller", "util/gc.go", header + `func psOutput() {
+		{"other file helper and caller", "util/stale_gc.go", header + `func psOutput() {
 	_ = exec.Command("ps") // want
 	_ = errors.Is(nil, exec.ErrWaitDelay) // want
 }
@@ -140,11 +140,11 @@ func alive() { _ = exec.ErrWaitDelay } // want
 		{"method", psGraceHelperFile, header + `type T struct{}
 func (T) psOutput() { _ = exec.ErrWaitDelay } // want
 `, false},
-		{"aliased import", "util/gc.go", `package util
+		{"aliased import", "util/stale_gc.go", `package util
 import osexec "os/exec"
 var _ = osexec.ErrWaitDelay // want
 `, false},
-		{"dot import", "util/gc.go", `package util
+		{"dot import", "util/stale_gc.go", `package util
 import . "os/exec"
 var _ = ErrWaitDelay // want
 `, false},

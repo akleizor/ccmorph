@@ -170,8 +170,8 @@ func TestAcquireBridgeHandlesProviderDriverChange(t *testing.T) {
 func TestBridgeDriverBoundary(t *testing.T) {
 	literal := regexp.MustCompile("[\"'`]agy(-serve)?[\"'`]")
 	for _, path := range []string{
-		"sharedbridge.go",
-		"gc.go",
+		"shared_bridge.go",
+		"stale_gc.go",
 		"../cli/run.go",
 		"../cli/check.go",
 		"../cli/doctor.go",

@@ -2206,7 +2206,7 @@ fi
 
 # --- 10. one install command for the package manager that is there -----------
 if _own hint; then
-# Go owns the single package-manager table (util/installstep.go, pinned by
+# Go owns the single package-manager table (util/install_step.go, pinned by
 # TestFzfStepsOwnTheInstallerTable and TestFzfInstallStep). install.sh is a
 # thin bootstrapper and carries no shell copy; here we verify the complete
 # precedence ladder end-to-end through install.sh -> ccmorph-core install

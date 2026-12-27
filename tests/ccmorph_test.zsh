@@ -5225,7 +5225,7 @@ test_hop_to_a_wrong_name_inside_claude_answers_in_one_line() {
 # A launch whose adapter readiness wait passes one second prints advisory
 # lines to the same stream as its status: "ccmorph: Starting adapter for
 # '<label>'…" at one second, then "ccmorph: Waiting for '<profile>' adapter
-# (Ns); Ctrl-C to cancel." every five after (util/adapterstart.go). Its reach
+# (Ns); Ctrl-C to cancel." every five after (util/adapter_start.go). Its reach
 # probe prints a third the same way once a gateway has gone unanswered past
 # its progress bound: "ccmorph: Checking '<name>' gateway (up to Ns); Ctrl-C
 # to cancel." (util/reach.go, cli/run.go). On a loaded host either wait
