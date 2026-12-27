@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -229,8 +230,7 @@ func TestApproveKeyUnderALiveSessionKeepsTheSessionsSaveAndLandsWhenItEnds(t *te
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
 		t.Fatal(err)
 	}
-	restore := paths.SetLockWait(0)
-	defer restore()
+	t.Cleanup(paths.SetLockWait(0))
 
 	if err := ApproveKey(profiles, "p", key); !errors.Is(err, ErrProfileInUse) {
 		t.Fatalf("an open session must hold off the rewrite: %v", err)
@@ -242,11 +242,17 @@ func TestApproveKeyUnderALiveSessionKeepsTheSessionsSaveAndLandsWhenItEnds(t *te
 	if err := os.WriteFile(path, []byte(`{"numStartups":4}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+	// A standalone approval still waits for a brief holder to release SH.
+	t.Cleanup(paths.SetLockWait(time.Second))
+	fd := int(f.Fd())
+	unlocked := make(chan error, 1)
+	time.AfterFunc(50*time.Millisecond, func() { unlocked <- syscall.Flock(fd, syscall.LOCK_UN) })
+	approvalErr := ApproveKey(profiles, "p", key)
+	if err := <-unlocked; err != nil {
 		t.Fatal(err)
 	}
-	if err := ApproveKey(profiles, "p", key); err != nil {
-		t.Fatal(err)
+	if approvalErr != nil {
+		t.Fatal(approvalErr)
 	}
 	got := mustRead(t, path)
 	for _, want := range []string{`"numStartups":4`, `"` + tail + `"`} {

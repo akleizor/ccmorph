@@ -1127,19 +1127,15 @@ func liveLockFor(profileDir string) string {
 
 // takeLiveLock takes the profile's live lock exclusively and returns its
 // release. held is the descriptor this process already holds for that lock — a
-// launch's shared one — upgraded in place and handed back shared: flock locks
-// the open file description, so a second descriptor in the same process would
-// wait on its own lock (#939). nil opens the lock at the profile's path, as
-// util's HoldLive does. A holder that outlasts the wait returns nil: the caller
-// must leave the layer alone.
+// launch's shared one — upgraded once without waiting and handed back shared:
+// flock locks the open file description, so a second descriptor in the same
+// process would wait on its own lock (#939). nil opens the lock at the
+// profile's path and waits up to paths.LockWait for a holder to let go.
 func takeLiveLock(profileDir string, held *os.File) (func(), error) {
 	path := liveLockFor(profileDir)
 	if held != nil {
-		if !paths.FlockWithin(held, syscall.LOCK_EX) {
-			// A failed conversion can leave the descriptor without its shared
-			// lock (Linux drops SH before trying EX), so take the launch's
-			// coverage back before saying the layer was left alone (#205).
-			if !paths.FlockWithin(held, syscall.LOCK_SH) {
+		if upgraded, restored := paths.TryUpgradeLive(held); !upgraded {
+			if !restored {
 				return nil, fmt.Errorf("%s: %w, and this launch's shared lock was lost", path, errLiveBusy)
 			}
 			return nil, fmt.Errorf("%s: %w", path, errLiveBusy)

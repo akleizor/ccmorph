@@ -1,11 +1,13 @@
 package settingscompose
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -44,4 +46,65 @@ func TestMaterializeUnderTheLiveLockKeepsThePolicyAndTheLayer(t *testing.T) {
 	if got, err := os.ReadFile(layer); err != nil || string(got) != `{"effortLevel":"high"}` {
 		t.Fatalf("the layer changed under a live holder: %s (%v)", got, err)
 	}
+}
+
+func TestTakeLiveLockSkipsASecondSharedHolder(t *testing.T) {
+	t.Cleanup(paths.SetLockWait(time.Second))
+	profile := filepath.Join(t.TempDir(), "profiles", "p")
+	lock := liveLockFor(profile)
+	held := openSharedLive(t, lock)
+	other := openSharedLive(t, lock)
+
+	start := time.Now()
+	release, err := takeLiveLock(profile, held)
+	elapsed := time.Since(start)
+	if release != nil {
+		release()
+	}
+	if !errors.Is(err, errLiveBusy) {
+		t.Fatalf("upgrade = %v, want errLiveBusy", err)
+	}
+	if elapsed >= 200*time.Millisecond {
+		t.Errorf("upgrade took %v with LockWait %v; want under 200ms", elapsed, paths.LockWait)
+	}
+	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := os.OpenFile(lock, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("exclusive probe after failed upgrade = %v, want EWOULDBLOCK", err)
+	}
+}
+
+func TestTakeLiveLockWithoutAHolderWaits(t *testing.T) {
+	t.Cleanup(paths.SetLockWait(time.Second))
+	profile := filepath.Join(t.TempDir(), "profiles", "p")
+	other := openSharedLive(t, liveLockFor(profile))
+	fd := int(other.Fd())
+	unlocked := make(chan error, 1)
+	time.AfterFunc(50*time.Millisecond, func() { unlocked <- syscall.Flock(fd, syscall.LOCK_UN) })
+	release, err := takeLiveLock(profile, nil)
+	if release != nil {
+		defer release()
+	}
+	if unlockErr := <-unlocked; unlockErr != nil {
+		t.Fatal(unlockErr)
+	}
+	if err != nil {
+		t.Fatalf("standalone lock did not wait for the shared holder: %v", err)
+	}
+}
+
+func openSharedLive(t *testing.T, lock string) *os.File {
+	t.Helper()
+	f, err := paths.TakeLive(lock, syscall.LOCK_SH, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
 }

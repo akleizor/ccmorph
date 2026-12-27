@@ -145,17 +145,21 @@ func TestAFoldInALaunchHandsTheSharedLockBack(t *testing.T) {
 		t.Fatal(why)
 	}
 	t.Cleanup(func() { ReleaseLive(profiles, "gw") })
-	if err := settingscompose.Fold(dir, canonical, nil, LiveFile(profiles, "gw"), nil); err != nil {
+	if err := settingscompose.Fold(dir, canonical, nil, LiveFile(profiles, "gw"), func() {
+		if takeLive(t, profiles, "gw", syscall.LOCK_SH) {
+			t.Error("the fold did not hold the live lock exclusively while writing")
+		}
+	}); err != nil {
 		t.Fatalf("fold: %v", err)
 	}
 	if !strings.Contains(mustRead(t, layer), `"theme"`) {
 		t.Fatalf("the fold did not run: %s", mustRead(t, layer))
 	}
 	if takeLive(t, profiles, "gw", syscall.LOCK_EX) {
-		t.Fatal("the fold left the launch's live lock exclusive")
+		t.Fatal("the fold dropped the launch's shared live lock")
 	}
 	if !takeLive(t, profiles, "gw", syscall.LOCK_SH) {
-		t.Fatal("the fold dropped the launch's shared live lock")
+		t.Fatal("the fold left the launch's live lock exclusive")
 	}
 }
 

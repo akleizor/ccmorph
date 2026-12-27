@@ -82,14 +82,15 @@ func liveExclusiveLock(profiles, name, path string) (func(), error) {
 		}
 		return nil, fmt.Errorf("%s: %w: %v", lock, errLiveLockUnavailable, why)
 	}
-	if !paths.FlockWithin(live, syscall.LOCK_EX) {
-		// The failed conversion can leave this fd unlocked (Linux drops the
-		// shared lock first), so the lock the session runs under is taken back
-		// or gone; either way this writer waits for a caller that holds it.
-		restored := paths.FlockWithin(live, syscall.LOCK_SH)
-		if !held || !restored {
-			ReleaseLive(profiles, name)
+	if held {
+		if upgraded, restored := paths.TryUpgradeLive(live); !upgraded {
+			if !restored {
+				ReleaseLive(profiles, name)
+			}
+			return nil, fmt.Errorf("%s: %w", path, ErrProfileInUse)
 		}
+	} else if !paths.FlockWithin(live, syscall.LOCK_EX) {
+		ReleaseLive(profiles, name)
 		return nil, fmt.Errorf("%s: %w", path, ErrProfileInUse)
 	}
 	liveMu.Lock()
