@@ -2,11 +2,15 @@ package util
 
 import (
 	"fmt"
+	"math"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/settingscompose"
+	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -208,6 +212,168 @@ func LaunchDiagnostics(in DiagIn) (recs []Record) {
 		}()
 	}
 	return recs
+}
+
+type HazardIn struct {
+	Profile, Budget, Ceiling string
+	Sources                  []string
+	PctRaw, RawOut           string
+	No1m                     bool
+	Conf                     string
+	PctInEnv                 bool
+}
+
+// hazardRows is the whole calculation behind the switch advisory: the trigger,
+// then one "<wall>\t<name>" row per model that dies before it compacts, largest
+// wall first. Nothing to say is nil.
+func hazardRows(in HazardIn) ([]string, error) {
+	return hazardRowsWith(in, nil, nil)
+}
+
+func hazardRowsWith(in HazardIn, doc *ordjson.Obj, getWalls func() map[string]int64) ([]string, error) {
+	budget, ceiling := digitsInt(in.Budget), digitsInt(in.Ceiling)
+	if doc == nil {
+		doc = settingscompose.MergedView(in.Sources)
+	}
+	pctRaw := in.PctRaw
+	if !in.PctInEnv {
+		if env := asObj(getKey(doc, "env")); env != nil {
+			if s, ok := getKey(env, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").(string); ok {
+				pctRaw = s
+			}
+		}
+	}
+	pct := pctPtr(pctRaw)
+	var window int64
+	switch {
+	case budget != 0 && ceiling != 0:
+		window = min(budget, ceiling)
+	case budget != 0:
+		window = budget
+	case ceiling != 0:
+		window = ceiling
+	}
+	if window == 0 {
+		return nil, nil
+	}
+	var rawOut int64
+	if in.RawOut != "" {
+		n, err := strconv.ParseInt(in.RawOut, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid literal for int() with base 10: '%s'", in.RawOut)
+		}
+		rawOut = n
+	}
+	reserve := engineReserve("", rawOut)
+	usable := window - min(window, reserve)
+	trigger := engineTrigger(usable, pct)
+	if trigger <= 0 {
+		return nil, nil
+	}
+	offered, _ := getKey(doc, "availableModels").([]any)
+	if len(offered) == 0 {
+		return nil, nil
+	}
+	var w map[string]int64
+	if getWalls != nil {
+		w = getWalls()
+	} else {
+		w = walls(in.Profile, in.Conf)
+	}
+	sz := modelSizing{profile: in.Profile, walls: w, budget: budget, window: window, pct: pct, pinned: rawOut, no1m: in.No1m}
+	// Deduped on (bare, trigger) rather than the ceiling it came from: the wall
+	// is a function of the bare id and the verdict of (wall, trigger), so two
+	// offered variants that agree on both — a bare/[1m] pair whose floors
+	// collide — share one verdict and one row, which is named once below
+	// regardless.
+	type seenKey struct {
+		bare    string
+		trigger int64
+	}
+	seen := map[seenKey]bool{}
+	named := map[string]bool{}
+	type row struct {
+		wall int64
+		name string
+	}
+	var rows []row
+	for _, mv := range offered {
+		m, ok := mv.(string)
+		if !ok {
+			continue
+		}
+		bare, wall, triggerM, _ := engineModel(sz, m)
+		if modelid.IsTier(bare) {
+			continue
+		}
+		if wall == 0 {
+			continue
+		}
+		k := seenKey{bare, triggerM}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		if wall < triggerM && !named[bare] {
+			named[bare] = true
+			rows = append(rows, row{wall, bare})
+		}
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].wall != rows[j].wall {
+			return rows[i].wall > rows[j].wall
+		}
+		return rows[i].name > rows[j].name
+	})
+	out := []string{strconv.FormatInt(trigger, 10)}
+	for _, r := range rows {
+		out = append(out, fmt.Sprintf("%d\t%s", r.wall, r.name))
+	}
+	return out, nil
+}
+
+func kTokens(n int64) string { return fmt.Sprintf("%dk", int64(math.RoundToEven(float64(n)/1000))) }
+
+// HazardMessage words hazard rows (trigger first, largest wall first) for the
+// SessionStart advisory when CCMORPH_WITHHOLD_FATAL=1 actively hid models from
+// /model. Normal launches stay silent: per-model autoCompactWindow handles
+// mid-session switches without an intrusive startup banner.
+func HazardMessage(rows []string, withheld bool) string {
+	if !withheld || len(rows) < 2 {
+		return ""
+	}
+	trigger, err := strconv.ParseInt(strings.TrimSpace(rows[0]), 10, 64)
+	if err != nil {
+		return ""
+	}
+	type nw struct {
+		wall int64
+		name string
+	}
+	var named []nw
+	for _, line := range rows[1:] {
+		wall, name, _ := strings.Cut(line, "\t")
+		n, err := strconv.ParseInt(strings.TrimSpace(wall), 10, 64)
+		if err != nil {
+			return ""
+		}
+		named = append(named, nw{n, name})
+	}
+	var shown []string
+	for i, n := range named {
+		if i == 3 {
+			break
+		}
+		shown = append(shown, fmt.Sprintf("%s (%s)", n.name, kTokens(n.wall)))
+	}
+	more := ""
+	if len(named) > 3 {
+		more = fmt.Sprintf(" +%d more", len(named)-3)
+	}
+	return fmt.Sprintf("hid %s%s from /model (limit < %s compact threshold)", strings.Join(shown, ", "), more, kTokens(trigger))
 }
 
 // HazardSet is the switch advisory's rows, or the error that ended the calculation.

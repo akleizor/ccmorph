@@ -383,10 +383,10 @@ SETTINGS_LOAD = "loadJSON(settings)"
 
 
 def test_the_invariants_load_the_settings_once():
-    diag = ROOT / "util" / "diag.go"
+    diag = ROOT / "util" / "diagnostics.go"
     loads = diag.read_text().count(SETTINGS_LOAD)
     assert loads == 1, (
-        f"util/diag.go loads the settings {loads} times; the model record and "
+        f"util/diagnostics.go loads the settings {loads} times; the model record and "
         "the walk read one load (#520)")
 
 
