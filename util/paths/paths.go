@@ -116,6 +116,30 @@ func InstallerSpelling(rel string) string {
 	return root + "/ccmorph/" + rel
 }
 
+// ProfileRootSpelling is the profile/state root as install.sh spells it:
+// "${CCMORPH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}", never
+// lexically cleaned so a `..` after a symlink reaches physical leaf resolution
+// intact.
+func ProfileRootSpelling() string {
+	if v := os.Getenv("CCMORPH_STATE_DIR"); v != "" {
+		return v
+	}
+	if root := os.Getenv("XDG_CONFIG_HOME"); root != "" {
+		return root + "/ccmorph"
+	}
+	return Home() + "/.config/ccmorph"
+}
+
+// StateDirSpelling is the usage-receipts root as install.sh spells it:
+// "${XDG_STATE_HOME:-$HOME/.local/state}/ccmorph", never lexically cleaned so
+// trailing slashes and `symlink/..` segments reach physical leaf resolution.
+func StateDirSpelling() string {
+	if root := os.Getenv("XDG_STATE_HOME"); root != "" {
+		return root + "/ccmorph"
+	}
+	return Home() + "/.local/state/ccmorph"
+}
+
 // LibDir is the installation's lib/ directory: $CCMORPH_LIB_DIR, else the
 // lib/ beside the running binary (lib/ finds libexec/ and share/ beside
 // itself).
