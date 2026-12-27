@@ -118,12 +118,30 @@ func (b benchmark) metric(metric, effort string) (float64, float64) {
 var version = regexp.MustCompile(`\d+(?:[.-]\d+)*`)
 var digits = regexp.MustCompile(`\d+`)
 var punctuation = regexp.MustCompile(`[^a-z0-9]`)
+var precision = regexp.MustCompile(`(?i)[-_](?:(?:nv|mx)?fp\d+|bf16|int\d+|awq|gptq)$`)
+var routing = regexp.MustCompile(`:[^:/\\]+$`)
+var dateSuffix = regexp.MustCompile(`[-_.](\d{8}|\d{4})$`)
 
 func base(m string) string {
 	v, _ := util.StripAgyEffortSuffix(modelid.TrimWindowMarker(m))
 	return strings.ToLower(v)
 }
-func index(m string) string { return punctuation.ReplaceAllString(filepath.Base(base(m)), "") }
+func lookupBase(m string) string {
+	v := modelid.TrimWindowMarker(m)
+	for {
+		prev := v
+		v, _ = util.StripAgyEffortSuffix(v)
+		v = precision.ReplaceAllString(v, "")
+		v = routing.ReplaceAllString(v, "")
+		if v == prev {
+			break
+		}
+	}
+	return strings.ToLower(v)
+}
+func index(m string) string {
+	return punctuation.ReplaceAllString(filepath.Base(lookupBase(m)), "")
+}
 func newer(a, b string) bool {
 	n := func(s string) []int {
 		var ns []int
@@ -135,10 +153,97 @@ func newer(a, b string) bool {
 	}
 	return cmp.Or(slices.Compare(n(a), n(b)), cmp.Compare(a, b)) > 0
 }
+func splitDate(m string) (string, string, bool) {
+	v := lookupBase(m)
+	loc := dateSuffix.FindStringSubmatchIndex(v)
+	if loc == nil {
+		return "", "", false
+	}
+	key := punctuation.ReplaceAllString(filepath.Base(v[:loc[0]]), "")
+	return key, v[loc[2]:loc[3]], true
+}
+
+func parseBenchmarkDate(digits string, ref time.Time, haveRef bool) (time.Time, bool) {
+	if len(digits) == 8 {
+		t, err := time.Parse("20060102", digits)
+		if err != nil {
+			return time.Time{}, false
+		}
+		return t.UTC(), true
+	}
+	md, err := time.Parse("0102", digits)
+	if err != nil {
+		return time.Time{}, false
+	}
+	year := 0
+	if haveRef {
+		refDate := time.Date(ref.Year(), ref.Month(), ref.Day(), 0, 0, 0, 0, time.UTC)
+		year = refDate.Year()
+		if time.Date(year, md.Month(), md.Day(), 0, 0, 0, 0, time.UTC).After(refDate) {
+			year--
+		}
+	}
+	t := time.Date(year, md.Month(), md.Day(), 0, 0, 0, 0, time.UTC)
+	if t.Month() != md.Month() || t.Day() != md.Day() {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func datedKey(m string, ref time.Time, haveRef bool) (string, time.Time, bool) {
+	key, digits, ok := splitDate(m)
+	if !ok {
+		return "", time.Time{}, false
+	}
+	at, ok := parseBenchmarkDate(digits, ref, haveRef)
+	return key, at, ok
+}
+
+func snapshotReference(fetchedAt string, models []benchmark) (time.Time, bool) {
+	if t, err := time.Parse(time.RFC3339, fetchedAt); err == nil {
+		return t.UTC(), true
+	}
+	var latest time.Time
+	found := false
+	for _, b := range models {
+		_, digits, ok := splitDate(b.ID)
+		if !ok || len(digits) != 8 {
+			continue
+		}
+		t, ok := parseBenchmarkDate(digits, time.Time{}, false)
+		if ok && (!found || t.After(latest)) {
+			latest, found = t, true
+		}
+	}
+	if !found {
+		return time.Time{}, false
+	}
+	return time.Date(latest.Year(), time.December, 31, 0, 0, 0, 0, time.UTC), true
+}
+func mergeDated(older, latest benchmark) benchmark {
+	latest.Eng = cmp.Or(latest.Eng, older.Eng)
+	latest.Intel = cmp.Or(latest.Intel, older.Intel)
+	latest.WritingElo = cmp.Or(latest.WritingElo, older.WritingElo)
+	latest.ChineseElo = cmp.Or(latest.ChineseElo, older.ChineseElo)
+	latest.VisionElo = cmp.Or(latest.VisionElo, older.VisionElo)
+	latest.WebdevElo = cmp.Or(latest.WebdevElo, older.WebdevElo)
+	latest.SearchElo = cmp.Or(latest.SearchElo, older.SearchElo)
+	latest.PriceIn = cmp.Or(latest.PriceIn, older.PriceIn)
+	latest.PriceOut = cmp.Or(latest.PriceOut, older.PriceOut)
+	latest.CostPerTask = cmp.Or(latest.CostPerTask, older.CostPerTask)
+	latest.Effort = cmp.Or(latest.Effort, older.Effort)
+	for _, v := range older.Variants {
+		if !slices.ContainsFunc(latest.Variants, func(x benchmark) bool { return x.Effort == v.Effort }) {
+			latest.Variants = append(latest.Variants, v)
+		}
+	}
+	return latest
+}
 func benchmarks(ctx context.Context, c Config, refresh bool) map[string]benchmark {
 	type snapshotFile struct {
-		Models []benchmark
-		Source string
+		Models    []benchmark
+		Source    string
+		FetchedAt string `json:"fetchedAt"`
 	}
 	var doc snapshotFile
 	path := cmp.Or(c.BenchmarksFile, filepath.Join(filepath.Dir(paths.LibDir()), "share", "benchmarks.json"))
@@ -147,6 +252,7 @@ func benchmarks(ctx context.Context, c Config, refresh bool) map[string]benchmar
 		_ = read(cache, &doc)
 		if doc.Source != c.BenchmarksURL {
 			doc.Models = nil
+			doc.FetchedAt = ""
 		}
 		if refresh || len(doc.Models) == 0 {
 			client := http.Client{Timeout: 4 * time.Second}
@@ -155,7 +261,7 @@ func benchmarks(ctx context.Context, c Config, refresh bool) map[string]benchmar
 					defer resp.Body.Close()
 					var fresh snapshotFile
 					if resp.StatusCode == 200 && json.NewDecoder(resp.Body).Decode(&fresh) == nil && len(fresh.Models) > 0 {
-						doc.Models, doc.Source = fresh.Models, c.BenchmarksURL
+						doc.Models, doc.Source, doc.FetchedAt = fresh.Models, c.BenchmarksURL, fresh.FetchedAt
 						_ = save(cache, doc)
 					}
 				}
@@ -165,14 +271,39 @@ func benchmarks(ctx context.Context, c Config, refresh bool) map[string]benchmar
 	if len(doc.Models) == 0 {
 		_ = read(path, &doc)
 	}
+	type datedBenchmark struct {
+		b  benchmark
+		at time.Time
+	}
+	ref, haveRef := snapshotReference(doc.FetchedAt, doc.Models)
 	out := map[string]benchmark{}
+	exact := map[string]bool{}
+	dated := map[string][]datedBenchmark{}
 	for _, b := range doc.Models {
-		out[index(b.ID)] = b
+		key := index(b.ID)
+		out[key] = b
+		exact[key] = true
+		if alias, at, ok := datedKey(b.ID, ref, haveRef); ok {
+			dated[alias] = append(dated[alias], datedBenchmark{b, at})
+		}
 		for _, a := range modelid.TierWords {
 			if strings.HasPrefix(b.ID, "claude-"+a+"-") && !strings.Contains(b.ID, "fallback") && newer(b.ID, out[a].ID) {
 				out[a] = b
 			}
 		}
+	}
+	for key, entries := range dated {
+		if exact[key] {
+			continue
+		}
+		slices.SortStableFunc(entries, func(a, b datedBenchmark) int {
+			return cmp.Or(a.at.Compare(b.at), cmp.Compare(a.b.ID, b.b.ID))
+		})
+		merged := entries[0].b
+		for _, e := range entries[1:] {
+			merged = mergeDated(merged, e.b)
+		}
+		out[key] = merged
 	}
 	return out
 }

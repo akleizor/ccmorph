@@ -17,6 +17,7 @@ The routing table is features.json; the CLI (FEATURE, all, --changed, --list, --
 the evidence dir and the exit codes are verify_core.py's. Each disposable home is
 removed when its feature ends; the evidence is not.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -181,17 +182,38 @@ def f_doctor(h):
     }, out + err)
 
 
+def _router_pick(text):
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return ""
+    pick = doc.get("pick") or {}
+    return pick.get("model", "")
+
+
 def f_router(h):
-    """`ccmorph router status` names every profile's standing, and the router stays off by default."""
-    h.profile("work", CONF_APIKEY)
-    h.profile("gw", CONF_APIKEY)
+    """`ccmorph router status` names every profile's standing, router stays off by default,
+    and dry-run dispatch selects benchmarked routes instead of dropping them below floor."""
+    h.profile("work", CONF_APIKEY + "base_url=https://work.test\nmodel=unbenchmarked-work\n")
+    h.profile("gw", CONF_APIKEY + "base_url=https://gw.test\nmodel=unbenchmarked-gw\n")
     rc, out, err = h.run("router", "status")
-    return Result("ccmorph router status", "ccmorph router status", rc, {
+    h.profile("llmgate", "type=proxy\nbase_url=https://llmgate.test\nmodel=Qwen4-35B-A3B-FP8\n")
+    h.profile("ms", "type=proxy\nbase_url=https://ms.test\nmodel=deepseek-v4.1-flash\n")
+    qrc, qout, qerr = h.run("router", "dispatch", "--dry-run", "--json", "--domain", "mechanical", "--tier", "small", "work")
+    drc, dout, derr = h.run("router", "dispatch", "--dry-run", "--json", "--domain", "code", "--tier", "mid", "work")
+    command = ("ccmorph router status && ccmorph router dispatch --dry-run --json --domain mechanical --tier small work "
+               "&& ccmorph router dispatch --dry-run --json --domain code --tier mid work")
+    return Result("ccmorph router status and dispatch", command, rc or qrc or drc, {
         "exit_0": rc == 0,
         "off_by_default": "Router off" in out,
         "names_each_profile": "work" in out and "gw" in out,
         "names_each_class": "api" in out,
-    }, out + err)
+        "mechanical_small_dispatch_exit_0": qrc == 0,
+        "mechanical_small_picks_qwen": _router_pick(qout) == "Qwen4-35B-A3B-FP8",
+        "code_mid_dispatch_exit_0": drc == 0,
+        "code_mid_picks_deepseek": _router_pick(dout) == "deepseek-v4.1-flash",
+        "leaks_no_key": FAKE_KEY not in out + err + qout + qerr + dout + derr,
+    }, out + err + qout + qerr + dout + derr)
 
 
 def f_help(h):

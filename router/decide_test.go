@@ -1,7 +1,10 @@
 package router
 
 import (
+	"context"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -825,6 +828,182 @@ func TestDecide_BenchmarkFloorEloVariantsEffort(t *testing.T) {
 			assertNear(t, "cost", d.Pick.Cost, tc.wantCost)
 			if tc.wantDrop != "" {
 				assertDropped(t, d.Dropped, tc.wantDrop)
+			}
+		})
+	}
+}
+
+const benchmarkLookupFixture = `{
+  "fetchedAt": "2026-12-20T15:02:06.765Z",
+  "models": [
+    {"id": "claude-haiku-5-5", "eng": 39, "intel": 34, "priceIn": 0.1, "priceOut": 0.5, "costPerTask": 2.28,
+     "variants": [{"effort": "low", "eng": 25, "intel": 17, "costPerTask": 0.18}]},
+    {"id": "claude-sonnet-5-5", "eng": 55, "intel": 52, "priceIn": 2, "priceOut": 10, "costPerTask": 12.25,
+     "variants": [{"effort": "medium", "eng": 34, "intel": 28, "costPerTask": 0.94}]},
+    {"id": "claude-opus-5-5", "eng": 61, "intel": 55, "priceIn": 3, "priceOut": 15, "costPerTask": 15.0},
+    {"id": "qwen4-35b-a3b", "eng": 31, "intel": 24, "priceIn": 0.06, "priceOut": 0.36, "costPerTask": 0.71,
+     "variants": [{"effort": "xhigh", "eng": 31, "intel": 24, "costPerTask": 0.71}]},
+    {"id": "glm-5-3-flash", "eng": 32, "intel": 26, "priceIn": 0.15, "priceOut": 0.5, "costPerTask": 0.81},
+    {"id": "deepseek-v4-1-flash-1214", "eng": 41, "intel": 38, "writingElo": 1400, "priceIn": 0.3, "priceOut": 1.2, "costPerTask": 0.97,
+     "variants": [{"effort": "high", "eng": 39, "intel": 36, "costPerTask": 0.96},
+                  {"effort": "max", "eng": 41, "intel": 38, "costPerTask": 0.97}]},
+    {"id": "deepseek-v4-1-flash-1017", "eng": 35, "intel": 31, "priceIn": 0.3, "priceOut": 1.2, "costPerTask": 0.69},
+    {"id": "deepseek-v4-1-flash-20261214", "webdevElo": 1709.6},
+    {"id": "deepseek-v4-1-flash-20261017", "webdevElo": 1656.6, "writingElo": 1300},
+    {"id": "deepseek-v4-1-flash-20260910", "visionElo": 1278.3},
+    {"id": "qwen3-8-flash-next", "webdevElo": 1626.9, "priceIn": 0.15, "priceOut": 0.47},
+    {"id": "demo-model", "eng": 44, "intel": 44},
+    {"id": "demo-model-20260101", "eng": 10, "intel": 10},
+    {"id": "gpt-6-2-sol", "eng": 57, "intel": 54, "priceIn": 2, "priceOut": 10, "costPerTask": 1.14,
+     "variants": [{"effort": "medium", "eng": 51, "intel": 48, "costPerTask": 0.47}]}
+  ]
+}`
+
+func loadBenchmarkFixture(t *testing.T, body string) map[string]benchmark {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "benchmarks.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return benchmarks(context.Background(), Config{BenchmarksFile: path}, false)
+}
+
+// GH-2145: quantization, routing and dated snapshot spellings resolve to the
+// same benchmark row, and undated ids take the newest populated snapshot values.
+func TestDecide_BenchmarkLookupNormalization(t *testing.T) {
+	scores := loadBenchmarkFixture(t, benchmarkLookupFixture)
+	cases := []struct {
+		name      string
+		domain    string
+		tier      string
+		effort    string
+		model     string
+		wantScore float64
+		wantErr   bool
+	}{
+		{name: "qwen_fp8_small_mechanical", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-FP8", wantScore: 24},
+		{name: "qwen_bf16_small_mechanical", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-BF16", wantScore: 24},
+		{name: "qwen_int4_small_mechanical", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-INT4", wantScore: 24},
+		{name: "qwen_nvfp4_small_mechanical", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-NVFP4", wantScore: 24},
+		{name: "qwen_awq_small_mechanical", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-AWQ", wantScore: 24},
+		{name: "qwen_gptq_small_mechanical", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-GPTQ", wantScore: 24},
+		{name: "qwen_fp8_small_code", domain: "code", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-FP8", wantScore: 31},
+		{name: "qwen_fp8_routed_small_mechanical", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-FP8:auto", wantScore: 24},
+		{name: "qwen_unknown_suffix_stays_below_floor", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-AIR", wantErr: true},
+		{name: "qwen_missing_snapshot_score_stays_below_floor", domain: "code", tier: "mid", effort: "medium", model: "Qwen3.8-Flash-Next-FP8", wantErr: true},
+		{name: "deepseek_routed_dated_mid_code", domain: "code", tier: "mid", effort: "medium", model: "ms/deepseek-ai/DeepSeek-V4.1-Flash-1214:auto", wantScore: 41},
+		{name: "deepseek_routed_uppercase_mid_code", domain: "code", tier: "mid", effort: "medium", model: "ms/deepseek-ai/DeepSeek-V4.1-Flash-1214:AUTO", wantScore: 41},
+		{name: "deepseek_routed_undated_mid_code", domain: "code", tier: "mid", effort: "medium", model: "ms/deepseek-ai/DeepSeek-V4.1-Flash:auto", wantScore: 41},
+		{name: "deepseek_undated_mid_code", domain: "code", tier: "mid", effort: "medium", model: "llmgate/deepseek-v4.1-flash", wantScore: 41},
+		{name: "deepseek_undated_mid_mechanical", domain: "mechanical", tier: "mid", effort: "medium", model: "llmgate/deepseek-v4.1-flash", wantScore: 38},
+		{name: "deepseek_exact_older_date_mid_code", domain: "code", tier: "mid", effort: "medium", model: "llmgate/deepseek-v4.1-flash-1017", wantScore: 35},
+		{name: "exact_undated_row_beats_dated_alias", domain: "code", tier: "mid", effort: "medium", model: "llmgate/demo-model", wantScore: 44},
+		{name: "colon_in_provider_path", domain: "code", tier: "mid", effort: "medium", model: "reg:tag/demo-model", wantScore: 44},
+		{name: "deepseek_undated_newest_elo", domain: "design", tier: "", effort: "medium", model: "deepseek-v4.1-flash", wantScore: 1709.6},
+		{name: "deepseek_undated_newest_vision", domain: "vision", tier: "", effort: "medium", model: "deepseek-v4.1-flash", wantScore: 1278.3},
+		{name: "deepseek_undated_conflicting_metric_uses_calendar_newest", domain: "writing", tier: "", effort: "medium", model: "deepseek-v4.1-flash", wantScore: 1400},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			routeTier := tc.tier
+			if routeTier == "" {
+				routeTier = "small"
+			}
+			r := baseReq(tc.domain, tc.tier, route("p", tc.model, "api", routeTier, "other", 10, 20))
+			r.effort = tc.effort
+			r.state = warmState("p/" + tc.model)
+			r.scores = scores
+			d, err := Decide(Config{}, r)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("Decide picked %s, want error", d.Pick.key())
+				}
+				assertDropped(t, d.Dropped, "below floor")
+				return
+			}
+			if err != nil {
+				t.Fatalf("Decide err = %v", err)
+			}
+			if d.Pick.Model != tc.model {
+				t.Fatalf("pick model = %q, want %q", d.Pick.Model, tc.model)
+			}
+			assertNear(t, "score", d.Pick.Score, tc.wantScore)
+		})
+	}
+}
+
+// GH-2145: a suffix-normalized lookup must not invent scores the snapshot
+// leaves null.
+func TestBenchmarkLookupMissingScore(t *testing.T) {
+	scores := loadBenchmarkFixture(t, benchmarkLookupFixture)
+	b := scores[index("Qwen3.8-Flash-Next-FP8")]
+	if b.ID != "qwen3-8-flash-next" {
+		t.Fatalf("FP8 lookup ID = %q, want qwen3-8-flash-next", b.ID)
+	}
+	if b.Eng != 0 || b.Intel != 0 {
+		t.Fatalf("missing scores = eng %.1f intel %.1f, want 0/0", b.Eng, b.Intel)
+	}
+	r := baseReq("code", "mid", route("p", "Qwen3.8-Flash-Next-FP8", "api", "mid", "other", 10, 20))
+	r.scores = scores
+	d, err := Decide(Config{}, r)
+	if err == nil {
+		t.Fatalf("Decide picked %s, want below floor", d.Pick.key())
+	}
+	assertDropped(t, d.Dropped, "below floor")
+}
+
+// GH-2145: dated snapshot ordering uses calendar dates, not raw digit
+// magnitude, and invalid date suffixes do not create undated aliases.
+func TestBenchmarkDatedMergeUsesCalendarOrder(t *testing.T) {
+	scores := loadBenchmarkFixture(t, `{
+  "fetchedAt": "2026-01-05T12:00:00Z",
+  "models": [
+    {"id": "roll-1230", "writingElo": 1400},
+    {"id": "roll-20251215", "writingElo": 1300},
+    {"id": "bad-date-9999", "writingElo": 100},
+    {"id": "invalid-day-0231", "writingElo": 100}
+  ]
+}`)
+	if got := scores[index("roll")]; got.WritingElo != 1400 || got.ID != "roll-1230" {
+		t.Fatalf("roll alias = %+v, want newest calendar row roll-1230 (writingElo 1400)", got)
+	}
+	if got := scores[index("bad-date-9999")]; got.WritingElo != 100 {
+		t.Fatalf("exact invalid-date row = %+v, want preserved", got)
+	}
+	if got := scores[index("bad-date")]; got.ID != "" || got.WritingElo != 0 {
+		t.Fatalf("invalid date suffix created undated alias: %+v", got)
+	}
+	if got := scores[index("invalid-day")]; got.ID != "" || got.WritingElo != 0 {
+		t.Fatalf("invalid month/day suffix created undated alias: %+v", got)
+	}
+}
+
+// GH-2145: benchmark suffix normalization is lookup-only; routes whose
+// served ids differ still have distinct shortlist entries and cost ranking.
+func TestDecide_ShortlistKeepsSuffixDistinctRoutes(t *testing.T) {
+	scores := loadBenchmarkFixture(t, benchmarkLookupFixture)
+	for _, tc := range []struct {
+		name, expensive, cheap string
+	}{
+		{name: "quantization", expensive: "deepseek-v4.1-flash-FP8", cheap: "deepseek-v4.1-flash-BF16"},
+		{name: "routing", expensive: "deepseek-v4.1-flash:auto", cheap: "deepseek-v4.1-flash:backup"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := baseReq("code", "mid",
+				route("llmgate", tc.expensive, "api", "mid", "other", 20, 40),
+				route("llmgate", tc.cheap, "api", "mid", "other", 0.3, 1.2),
+			)
+			r.effort = "medium"
+			r.scores = scores
+			d, err := Decide(Config{}, r)
+			if err != nil {
+				t.Fatalf("Decide err = %v", err)
+			}
+			if len(d.Shortlist) != 2 {
+				t.Fatalf("shortlist = %+v, want both suffix-distinct routes", d.Shortlist)
+			}
+			if d.Pick == nil || d.Pick.Model != tc.cheap {
+				t.Fatalf("pick = %+v, want cheaper suffix-distinct route %q", d.Pick, tc.cheap)
 			}
 		})
 	}

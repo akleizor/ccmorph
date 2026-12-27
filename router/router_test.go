@@ -1104,3 +1104,96 @@ func TestInventoryFallbackMonthSpendSinglePass(t *testing.T) {
 		t.Fatalf("unexpected cached spend entries: a=%+v b=%+v c=%+v", s2.entries["a"].Spend, s2.entries["b"].Spend, s2.entries["c"].Spend)
 	}
 }
+
+// GH-2145: live dry-run dispatch selects the benchmarked Qwen and DeepSeek
+// routes instead of dropping them below floor. Candidate routes are ranked by
+// their benchmarked list prices using recorded outcomes; no Config.Order
+// preference is supplied.
+func TestDispatchDryRunBenchmarkLookup(t *testing.T) {
+	const (
+		qwenModel = "Qwen4-35B-A3B-FP8"
+		glmModel  = "glm-5.3-flash"
+		dsModel   = "deepseek-v4.1-flash"
+		msModel   = "deepseek-ai/DeepSeek-V4.1-Flash-1214:auto"
+		solModel  = "gpt-6.2-sol"
+	)
+	confs := map[string]string{
+		"qwen":     "type=proxy\nmodel=" + qwenModel + "\n",
+		"glm":      "type=proxy\nmodel=" + glmModel + "\n",
+		"deepseek": "type=proxy\nmodel=" + dsModel + "\n",
+		"ms":       "type=proxy\nmodel=" + msModel + "\n",
+		"sol":      "type=proxy\nmodel=" + solModel + "\n",
+	}
+	labels := map[string]Label{
+		"qwen/" + qwenModel:   {Tier: "small"},
+		"glm/" + glmModel:     {Tier: "small"},
+		"deepseek/" + dsModel: {Tier: "mid"},
+		"ms/" + msModel:       {Tier: "mid"},
+		"sol/" + solModel:     {Tier: "mid"},
+	}
+	e := hookSetup(t, Config{Labels: labels}, confs)
+	var outcomes []outcome
+	for _, c := range []struct {
+		profile, model, tier string
+	}{
+		{"qwen", qwenModel, "small"},
+		{"glm", glmModel, "small"},
+		{"deepseek", dsModel, "mid"},
+		{"ms", msModel, "mid"},
+		{"sol", solModel, "mid"},
+	} {
+		for _, domain := range []string{"code", "mechanical"} {
+			for i := 0; i < 3; i++ {
+				outcomes = append(outcomes, settled(c.profile, c.model, domain, c.tier, 100, 160, 50000, 0, 50000, 0))
+			}
+		}
+	}
+	outPath := data("outcomes.jsonl")
+	if err := os.MkdirAll(filepath.Dir(outPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := json.NewEncoder(f)
+	for _, row := range outcomes {
+		if err := enc.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join("..", "share", "benchmarks.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.benchmarks, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name        string
+		domain      string
+		tier        string
+		wantProfile string
+		wantModel   string
+	}{
+		{name: "mechanical_small", domain: "mechanical", tier: "small", wantProfile: "qwen", wantModel: qwenModel},
+		{name: "code_small", domain: "code", tier: "small", wantProfile: "qwen", wantModel: qwenModel},
+		{name: "code_mid", domain: "code", tier: "mid", wantProfile: "deepseek", wantModel: dsModel},
+		{name: "mechanical_mid", domain: "mechanical", tier: "mid", wantProfile: "deepseek", wantModel: dsModel},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := runCLI(t, 0, "dispatch", "--dry-run", "--json", "--domain", tc.domain, "--tier", tc.tier, "work")
+			var d Decision
+			if err := json.Unmarshal([]byte(out), &d); err != nil {
+				t.Fatalf("decode decision %q: %v", out, err)
+			}
+			if d.Pick == nil || d.Pick.Profile != tc.wantProfile || d.Pick.Model != tc.wantModel {
+				t.Fatalf("pick = %+v, want %s/%s", d.Pick, tc.wantProfile, tc.wantModel)
+			}
+		})
+	}
+}

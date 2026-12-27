@@ -35,7 +35,7 @@ This is the maintained source for driving the CLI: read the index, then the feat
 | settings | `ccmorph set` / `inspect` | yes | [settings.md](settings.md) | the conf on disk holds the new model; `inspect` says where it came from |
 | launch | `ccmorph run <p>` | yes | [launch.md](launch.md) | `claude` launched on that profile's own home, its `settings.json` carrying the model and status line |
 | doctor | `ccmorph doctor <p>` | yes | [doctor.md](doctor.md) | each check named, the credential hidden |
-| router | `ccmorph router status` | yes | `SKILL.md` | off by default, every profile's class named |
+| router | `ccmorph router status` / `router dispatch --dry-run` | yes | `SKILL.md` | off by default, every profile's class named; dry-run dispatch picks benchmarked Qwen/DeepSeek routes |
 | help | `ccmorph --help` | yes | `SKILL.md` | answers on a home with no profile, without sourcing a host opt-in |
 | quota | `ccmorph quota` | no | `SKILL.md` | needs a real plan and credential over the network |
 | picker | `ccmorph set -i` | no | `SKILL.md` | needs real `fzf` on a real tty (`tests/native_picker_smoke.py`) |
