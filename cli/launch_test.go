@@ -935,6 +935,9 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("CCMORPH_LIB_DIR", lib)
+	// Unit tests must not spawn background models.dev HTTP fetches that write
+	// into a test's HOME t.TempDir() during RemoveAll cleanup.
+	refreshOwnedPrices = func(string) {}
 	os.Exit(m.Run())
 }
 

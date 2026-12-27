@@ -19,9 +19,6 @@ func TestABusyFoldIsLoggedAndTheLaunchGoesOn(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("CCMORPH_SUBCOMMAND_LAUNCH", "0")
 	t.Setenv("CCMORPH_PRELAUNCH", "")
-	old := refreshOwnedPrices
-	refreshOwnedPrices = func(string) {}
-	t.Cleanup(func() { refreshOwnedPrices = old })
 	t.Cleanup(paths.SetLockWait(0))
 
 	state, profiles := t.TempDir(), filepath.Join(t.TempDir(), "profiles")
