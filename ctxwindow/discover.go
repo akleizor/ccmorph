@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -18,10 +17,7 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// Note is what a run learned about a profile or model. Profile is the profile
-// the note belongs to, or "" for a note about the whole run; Failed marks
-// something that could not be looked up at all, which is not the same as a
-// working profile whose models publish no size.
+// Note records a result; Failed distinguishes a broken lookup from a missing size.
 type Note struct {
 	Reason  string
 	Subject string
@@ -34,8 +30,7 @@ type RouteUnavailable struct{ Msg string }
 
 func (e *RouteUnavailable) Error() string { return e.Msg }
 
-// runDeadline escapes nested request handlers without treating a clock as a
-// model limit; it is raised by panic and recovered where the deadline is armed.
+// runDeadline unwinds nested discovery steps without treating a timeout as a size.
 type runDeadline struct{}
 
 func check(ctx context.Context) {
@@ -77,10 +72,7 @@ func runCcmorph(ctx context.Context, args ...string) (stdout, stderr string, cod
 	return out.String(), errb.String(), 0, err
 }
 
-// ccmorphEnv asks ccmorph, the only definition, for a profile's endpoint and
-// credential. It uses _route_env rather than _env: a provider profile has no
-// endpoint until its bridge runs, and only _route_env starts one. It hands back
-// a handle to retire with routeStop.
+// ccmorphEnv uses _route_env to start the bridge if needed and returns its handle.
 var ccmorphEnv = func(ctx context.Context, profile string) (map[string]string, error) {
 	// Starting a provider bridge is not a local read.
 	cctx, cancel := context.WithTimeout(ctx, 180*time.Second)
@@ -109,13 +101,8 @@ var ccmorphEnv = func(ctx context.Context, profile string) (map[string]string, e
 	return env, nil
 }
 
-// routeStop retires a route opened by ccmorphEnv. Best effort: a route left up
-// is reused by the next caller, so failing to close one must never fail a run
-// that already got its numbers. It keeps its own 30-second budget and ignores
-// the caller's cancellation, because a Ctrl-C or a deadline arriving mid-stop
-// must not abort the one step that retires the bridge process and its
-// key-bearing /tmp config — and ProbeAll clears its handle before calling here,
-// so nothing retries a stop that was skipped.
+// routeStop gets its own budget even on cancellation: a bridge and its key-bearing
+// config must be retired. A bridge left up is reused on the next run.
 var routeStop = func(ctx context.Context, handle string) {
 	if handle == "" {
 		return
@@ -145,10 +132,7 @@ func stem(path string) string {
 	return strings.TrimSuffix(name, ".conf")
 }
 
-// routedProfiles are the profiles with a routed endpoint, each with the one
-// snapshot of it the probe reuses instead of reading again: every routed
-// profile has a listing to size. The type never comes from the sidecar, whose
-// merge only sets context_discovered.
+// routedProfiles returns the routed profiles and the snapshots the sweep reuses.
 func routedProfiles() ([]string, map[string]*Snapshot) {
 	var names []string
 	snaps := map[string]*Snapshot{}
@@ -203,10 +187,7 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 	identities := make(map[string]*Identity)
 	cache := NewCache(false)
 	handle := ""
-	cleanupBudget := o.Deadline / 10
-	if cleanupBudget > 1 {
-		cleanupBudget = 1
-	}
+	cleanupBudget := min(o.Deadline/10, 1)
 
 	stopRoute := func(ctx context.Context) {
 		closing := handle
@@ -231,9 +212,9 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 			if snap != nil {
 				identities[profile] = snap.ID
 				fields = snap.Fields
-				doc := discoveredDoc(fields)
-				tags = sourcesOf(doc)
-				for m, v := range valuesOf(doc) {
+				stored := ParseDiscovered(fields)
+				tags = stored.Sources
+				for m, v := range stored.Values {
 					baseline[profile+":"+m] = v
 				}
 			}
@@ -280,56 +261,19 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 				}
 			}
 			if len(o.Only) > 0 {
-				have := map[string]bool{}
-				for _, m := range models {
-					have[m] = true
-				}
-				var wantedMissing []string
-				for w := range o.Only {
-					if !have[w] {
-						wantedMissing = append(wantedMissing, w)
+				for _, wanted := range slices.Sorted(maps.Keys(o.Only)) {
+					if !slices.Contains(models, wanted) {
+						notes = append(notes, Note{Reason: missingModel(wanted, models), Subject: profile, Profile: profile, Failed: true})
 					}
 				}
-				sort.Strings(wantedMissing)
-				for _, wanted := range wantedMissing {
-					var near string
-					for _, m := range models {
-						if strings.Contains(strings.ToLower(m), strings.ToLower(wanted)) {
-							near = m
-							break
-						}
-					}
-					if near == "" {
-						near = ClosestMatch(wanted, models)
-					}
-					hint := ""
-					if near != "" {
-						hint = "; did you mean " + near + "?"
-					}
-					notes = append(notes, Note{Reason: fmt.Sprintf("'%s' is not on this route%s", wanted, hint), Subject: profile, Profile: profile, Failed: true})
-				}
-				var kept []string
-				for _, m := range models {
-					if o.Only[m] {
-						kept = append(kept, m)
-					}
-				}
-				models = kept
-			} else {
-				// The operator already hid these from the picker; a model nobody can
-				// select needs no window, and listing it as unresolved is noise.
-				excluded := map[string]bool{}
-				for _, m := range strings.Split(fields["excluded_models"], ",") {
-					excluded[m] = true
-				}
-				var kept []string
-				for _, m := range models {
-					if !excluded[m] {
-						kept = append(kept, m)
-					}
-				}
-				models = kept
 			}
+			excluded := excludedIDs(fields)
+			models = slices.DeleteFunc(slices.Clone(models), func(model string) bool {
+				if len(o.Only) > 0 {
+					return !o.Only[model]
+				}
+				return excluded[model]
+			})
 			sized := make(map[string]int64)
 			for _, model := range models {
 				if v, ok := declared[model]; ok && !pinnedValue(fields["context_window."+model]) {
@@ -341,20 +285,23 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 			maps.Copy(declared, raised)
 			ownedBy := map[string]string{}
 			for _, row := range listingRows {
-				if ob, ok := asStr(getv(row, "owned_by")); ok {
-					id, _ := asStr(getv(row, "id"))
+				if ob, ok := asStr(row["owned_by"]); ok {
+					id, _ := asStr(row["id"])
 					ownedBy[id] = ob
 				}
 			}
 			for _, model := range models {
 				check(ctx)
+				note := func(reason string, failed bool) {
+					notes = append(notes, Note{Reason: reason, Subject: model, Profile: profile, Failed: failed})
+				}
 				if pending[model] {
-					notes = append(notes, Note{Reason: "provider catalogue unreachable; size left for the next run", Subject: model, Profile: profile, Failed: true})
+					note("provider catalogue unreachable; size left for the next run", true)
 					continue
 				}
 				pin := fields["context_window."+model]
 				if pinnedValue(pin) {
-					notes = append(notes, Note{Reason: "manual context override configured; not probed", Subject: model, Profile: profile})
+					note("manual context override configured; not probed", false)
 					continue
 				}
 				scoped := profile + ":" + model
@@ -372,21 +319,21 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 					}
 					if d, ok := declared[model]; ok && d != known {
 						reason := fmt.Sprintf("kept saved limit %s; gateway now declares %s", Commas(known), Commas(d))
-						notes = append(notes, Note{Reason: reason, Subject: model, Profile: profile})
+						note(reason, false)
 					}
 					continue
 				}
-				if d, ok := declared[model]; ok {
-					values[scoped] = d
-					continue
+				fresh := metadataSize(ctx, model, ownedBy[model], declared, cache, catalogueTimeout*time.Second)
+				if _, declared := declared[model]; !declared {
+					check(ctx) // discard a catalogue lookup cut short by the deadline
 				}
-				found := CatalogueLookup(ctx, model, ownedBy[model], cache, catalogueTimeout*time.Second)
-				check(ctx)
-				if found != nil {
-					values[scoped] = found.Value
-					sources[scoped] = catalogueTag(found)
+				if fresh.value > 0 {
+					values[scoped] = fresh.value
+					if fresh.source != nil {
+						sources[scoped] = fresh.source
+					}
 				} else {
-					notes = append(notes, Note{Reason: Unresolved, Subject: model, Profile: profile})
+					note(Unresolved, false)
 				}
 			}
 			stopRoute(ctx)
@@ -406,4 +353,18 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 		}
 	}
 	return Run{Values: values, Notes: notes, Sources: sources, Baseline: baseline, Identities: identities, Profiles: profiles, started: started, deadline: o.Deadline}
+}
+
+func missingModel(wanted string, models []string) string {
+	reason := fmt.Sprintf("'%s' is not on this route", wanted)
+	lower := strings.ToLower(wanted)
+	for _, model := range models {
+		if strings.Contains(strings.ToLower(model), lower) {
+			return reason + "; did you mean " + model + "?"
+		}
+	}
+	if near := ClosestMatch(wanted, models); near != "" {
+		return reason + "; did you mean " + near + "?"
+	}
+	return reason
 }

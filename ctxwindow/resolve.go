@@ -25,37 +25,23 @@ func posIntPtr(v any) *int64 {
 	return nil
 }
 
-// limitWindow derives {value, input, context} from a models.dev `limit` object.
-// The operational budget is the tighter of input and context: an input
-// sub-limit below the combined context still refuses a larger send.
+// limitWindow uses the tighter of a model's input limit and total context.
 func limitWindow(limit any) *Limit {
-	o, ok := limit.(map[string]any)
-	if !ok {
-		return nil
-	}
-	cv := o["context"]
-	iv := o["input"]
-	context, input := posIntPtr(cv), posIntPtr(iv)
-	var value int64
+	o := asObj(limit)
+	input, context := posIntPtr(o["input"]), posIntPtr(o["context"])
 	switch {
 	case input != nil && context != nil:
-		value = *input
-		if *context < value {
-			value = *context
-		}
+		return &Limit{min(*input, *context), input, context}
 	case input != nil:
-		value = *input
+		return &Limit{*input, input, nil}
 	case context != nil:
-		value = *context
-	default:
-		return nil
+		return &Limit{*context, nil, context}
 	}
-	return &Limit{value, input, context}
+	return nil
 }
 
 func windowOf(entry obj) *Limit {
-	v := entry["limit"]
-	return limitWindow(v)
+	return limitWindow(entry["limit"])
 }
 
 // CanonicalCatalogueWindow is an exact canonical-leaf match in the flat
@@ -122,27 +108,27 @@ func ExecDir() string {
 // ShareDir holds the bundled catalogue; a var so tests can point it elsewhere.
 var ShareDir = func() string { return filepath.Join(ExecDir(), "..", "share") }
 
-// Inputs is what Resolve reads outside the launched environment and that cannot
-// change while one caller runs: a conf's fields, the endpoint's declared
-// windows, and for a routed profile the bundled catalogue. Build it once and
-// resolve every model, so a caller resolving many models reads and parses each
-// input once instead of once per model (#424).
+// Inputs caches the profile and endpoint metadata for a walk over many models.
 type Inputs struct {
-	fields        map[string]string
-	endpoints     []any
-	haveEndpoints bool
-	catalogue     obj
-	haveCatalogue bool
-	mapping       obj
-	haveMapping   bool
-	doc           obj
-	haveDoc       bool
-	manual        map[string]int64
-	haveManual    bool
-	values        map[string]int64
-	haveValues    bool
-	sources       map[string]obj
-	haveSources   bool
+	fields                  map[string]string
+	endpoints               memo[[]any]
+	catalogue, mapping, doc memo[obj]
+	manual, values          memo[map[string]int64]
+	sources                 memo[map[string]obj]
+}
+
+// memo also caches absent or malformed inputs, represented by nil.
+type memo[T any] struct {
+	ready bool
+	value T
+}
+
+func (m *memo[T]) get(load func() T) T {
+	if !m.ready {
+		m.ready = true
+		m.value = load()
+	}
+	return m.value
 }
 
 // NewInputs is a resolver over conf fields its caller has already read.
@@ -150,18 +136,11 @@ func NewInputs(fields map[string]string) *Inputs { return &Inputs{fields: fields
 
 // LoadInputs reads the conf at path once and returns its resolver inputs.
 func LoadInputs(path string) *Inputs {
-	var fields map[string]string
-	if _, f, err := ReadConf(path); err == nil {
-		fields = f
-	}
+	_, fields, _ := ReadConf(path)
 	return NewInputs(fields)
 }
 
-// Preload reads and parses every input Resolve can consult: the endpoint env
-// JSON, the model map and discovered record in the fields, and, for a routed
-// profile, the bundled catalogue. Afterwards Resolve touches no file,
-// environment variable or field text, so a caller resolving many models calls
-// it once before its loop.
+// Preload parses the local inputs before a walk and opens the routed catalogue.
 func (in *Inputs) Preload() {
 	in.endpointRows()
 	in.modelMap()
@@ -172,79 +151,35 @@ func (in *Inputs) Preload() {
 	}
 }
 
-// modelMap is the conf's model_map parsed once, nil when it holds no mapping.
 func (in *Inputs) modelMap() obj {
-	if !in.haveMapping {
-		in.haveMapping = true
-		in.mapping = parseModelMap(in.fields)
-	}
-	return in.mapping
+	return in.mapping.get(func() obj { return parseModelMap(in.fields) })
 }
 
-// mappedTarget is the id the shim serves for bare, from the cached model map.
-func (in *Inputs) mappedTarget(bare string) string {
-	return mappedTarget(in.fields, in.modelMap(), bare)
-}
-
-// discoveredDoc is the route-bound discovered record parsed once; nil when its
-// text is not a JSON object or the route changed.
 func (in *Inputs) discoveredDoc() obj {
-	if !in.haveDoc {
-		in.haveDoc = true
-		in.doc = discoveredDoc(in.fields)
-	}
-	return in.doc
+	return in.doc.get(func() obj { return discoveredDoc(in.fields) })
 }
 
-// discoveredValues is the route-bound window table, built once from the cached
-// doc: the doc was already one parse per Inputs (#424), but the table was still
-// rebuilt and re-sorted on every Resolve — a picker walk over N models did N
-// builds of the same table (GH-561).
 func (in *Inputs) discoveredValues() map[string]int64 {
-	if !in.haveValues {
-		in.haveValues = true
-		in.values = valuesOf(in.discoveredDoc())
-	}
-	return in.values
+	return in.values.get(func() map[string]int64 { return valuesOf(in.discoveredDoc()) })
 }
 
 func (in *Inputs) manualValues() map[string]int64 {
-	if !in.haveManual {
-		in.haveManual = true
-		in.manual = ManualValues(in.fields)
-	}
-	return in.manual
+	return in.manual.get(func() map[string]int64 { return ManualValues(in.fields) })
 }
 
-// Windows is the profile's discovered and manual windows, manual winning,
-// built from the already-loaded conf fields without re-reading the file.
+// Windows returns a copy of the merged windows, with manual entries winning.
 func (in *Inputs) Windows() map[string]int64 {
 	out := maps.Clone(in.discoveredValues())
 	maps.Copy(out, in.manualValues())
 	return out
 }
 
-// discoveredSources is the provenance table, built once from the cached doc.
-func (in *Inputs) discoveredSources() map[string]obj {
-	if !in.haveSources {
-		in.haveSources = true
-		in.sources = sourcesOf(in.discoveredDoc())
-	}
-	return in.sources
-}
-
 func (in *Inputs) endpointRows() []any {
-	if !in.haveEndpoints {
-		in.haveEndpoints = true
-		text, ok := os.LookupEnv("MODEL_WINDOW_ENDPOINT_JSON")
-		if !ok {
-			text = "[]"
-		}
-		if v, err := parseJSON([]byte(text)); err == nil {
-			in.endpoints, _ = v.([]any)
-		}
-	}
-	return in.endpoints
+	return in.endpoints.get(func() []any {
+		v, _ := parseJSON([]byte(os.Getenv("MODEL_WINDOW_ENDPOINT_JSON")))
+		rows, _ := v.([]any)
+		return rows
+	})
 }
 
 func (in *Inputs) endpointWindow(model string) (int64, bool) {
@@ -288,15 +223,7 @@ func readCatalogueModels(path string) obj {
 	if err != nil {
 		return nil
 	}
-	v, err := parseJSON(b)
-	if err != nil {
-		return nil
-	}
-	top := asObj(v)
-	if top == nil {
-		return nil
-	}
-	models := asObj(top["models"])
+	models := asObj(parseDict(b)["models"])
 	if models != nil && ok {
 		catalogueMemo.mu.Lock()
 		if catalogueMemo.entries == nil || len(catalogueMemo.entries) >= maxCatalogueMemoEntries {
@@ -309,22 +236,9 @@ func readCatalogueModels(path string) obj {
 }
 
 func (in *Inputs) catalogueModels() obj {
-	if !in.haveCatalogue {
-		in.haveCatalogue = true
-		in.catalogue = readCatalogueModels(filepath.Join(ShareDir(), "model-catalogue.json"))
-	}
-	return in.catalogue
-}
-
-func (in *Inputs) bundledWindow(model string) (int64, bool) {
-	models := in.catalogueModels()
-	if models == nil {
-		return 0, false
-	}
-	if found := CanonicalCatalogueWindow(models, model, ""); found != nil {
-		return found.Value, true
-	}
-	return 0, false
+	return in.catalogue.get(func() obj {
+		return readCatalogueModels(filepath.Join(ShareDir(), "model-catalogue.json"))
+	})
 }
 
 func stated(row obj) (int64, bool) {
@@ -375,9 +289,7 @@ func routed(fields map[string]string) bool {
 	return false
 }
 
-// Resolve sizes model on profile: env pin, manual pin, discovered window,
-// endpoint metadata, bundled catalogue, then the unknown budget. A caller
-// resolving many models builds Inputs once and calls its Resolve instead.
+// Resolve sizes a profile model, honoring the launch environment pin first.
 func Resolve(profile, model string) Record {
 	if pin, ok := Positive(os.Getenv("CLAUDE_CODE_MAX_CONTEXT_TOKENS")); ok {
 		return Record{Window: pin, SendID: model, Source: "conf"}
@@ -388,61 +300,53 @@ func Resolve(profile, model string) Record {
 	return NewInputs(nil).Resolve(model)
 }
 
-// Resolve sizes model from the preloaded inputs. It ignores the
-// CLAUDE_CODE_MAX_CONTEXT_TOKENS pin: that belongs to Resolve's environment.
+// Resolve applies manual, discovered, endpoint and bundled limits in order.
+// It does not consult the launch environment pin; the package Resolve does.
 func (in *Inputs) Resolve(model string) Record {
-	fields := in.fields
 	bare := modelid.TrimWindowMarker(model)
-	// The served id sizes the session; the requested id stays what the client sees.
-	target := in.mappedTarget(bare)
+	target := mappedTarget(in.fields, in.modelMap(), bare)
 	manual := in.manualValues()
-	// An explicit pin wins, on the requested id first (as written, then bare:
-	// a pin may be saved under the marked spelling) and then on the served id.
-	window, have := manual[model]
-	if !have {
-		window, have = manual[bare]
-	}
-	if !have {
-		window, have = manual[target]
-	}
-	source := "conf-manual"
-	if !have {
-		discovered := in.discoveredValues()
-		matched, found := "", false
-		if _, ok := discovered[target]; ok {
-			matched, found = target, true
-		} else {
-			for p := range discovered {
-				if glob(target, p) && (!found || p < matched) {
-					matched, found = p, true
-				}
-			}
-		}
-		if found {
-			window, have = discovered[matched]
-			if tagged, ok := in.discoveredSources()[matched]; ok {
-				s := tagged["source"]
-				source = "conf-discovered-" + s.(string)
-			} else {
-				source = "conf-discovered"
-			}
+	for _, id := range [...]string{model, bare, target} {
+		if window, ok := manual[id]; ok {
+			return resolvedRecord(bare, window, "conf-manual")
 		}
 	}
-	if !have {
-		window, have = in.endpointWindow(target)
-		source = "endpoint"
+	values := in.discoveredValues()
+	if matched, ok := windowKey(values, target); ok {
+		source := "conf-discovered"
+		tags := in.sources.get(func() map[string]obj { return sourcesOf(in.discoveredDoc()) })
+		if tag := tags[matched]; tag != nil {
+			source += "-" + tag["source"].(string)
+		}
+		return resolvedRecord(bare, values[matched], source)
 	}
-	if !have && routed(fields) {
-		window, have = in.bundledWindow(target)
-		source = "catalogue-bundled"
+	if window, ok := in.endpointWindow(target); ok {
+		return resolvedRecord(bare, window, "endpoint")
 	}
-	rec := Record{Window: window, SendID: bare, Source: source}
-	if !have {
-		rec.Window, rec.Source = CCDefaultWindow, "default"
-		rec.Unprobed, rec.Budget = true, UnknownBudget
+	if routed(in.fields) {
+		if found := CanonicalCatalogueWindow(in.catalogueModels(), target, ""); found != nil {
+			return resolvedRecord(bare, found.Value, "catalogue-bundled")
+		}
 	}
-	if strings.HasPrefix(bare, "claude-") && rec.Window >= oneM {
-		rec.SendID = bare + modelid.WindowMarker
+	return Record{Window: CCDefaultWindow, SendID: bare, Source: "default", Unprobed: true, Budget: UnknownBudget}
+}
+
+func resolvedRecord(id string, window int64, source string) Record {
+	if strings.HasPrefix(id, "claude-") && window >= oneM {
+		id += modelid.WindowMarker
 	}
-	return rec
+	return Record{Window: window, SendID: id, Source: source}
+}
+
+// windowKey prefers an exact key, then the lexically first matching pattern.
+func windowKey(windows map[string]int64, model string) (key string, found bool) {
+	if _, ok := windows[model]; ok {
+		return model, true
+	}
+	for pattern := range windows {
+		if (!found || pattern < key) && glob(model, pattern) {
+			key, found = pattern, true
+		}
+	}
+	return key, found
 }

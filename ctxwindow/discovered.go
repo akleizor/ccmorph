@@ -74,35 +74,13 @@ func asciiJSON(s string) string {
 	return out.String()
 }
 
-// discoveredDoc is the route-bound discovered record of a conf's fields: the
-// sidecar JSON parsed, its route checked. A var so tests can count the parses
-// a walk makes over one conf (#539).
+// discoveredDoc verifies the sidecar route. Tests count parses through this seam.
 var discoveredDoc = func(fields map[string]string) obj {
-	text, ok := fields["context_discovered"]
-	if !ok {
-		text = "{}"
+	doc := parseDict([]byte(fields["context_discovered"]))
+	if doc != nil && doc["route"] == RouteFingerprint(fields) {
+		return doc
 	}
-	v, err := parseJSON([]byte(text))
-	if err != nil {
-		return nil
-	}
-	doc, ok := v.(obj)
-	if !ok {
-		return nil
-	}
-	if route := doc["route"]; route != RouteFingerprint(fields) {
-		return nil
-	}
-	return doc
-}
-
-func subObj(doc obj, key string) obj {
-	if doc == nil {
-		return nil
-	}
-	v := doc[key]
-	o, _ := v.(obj)
-	return o
+	return nil
 }
 
 // DiscoveredValues is the route-bound window table, in stored order.
@@ -113,7 +91,7 @@ func DiscoveredValues(fields map[string]string) map[string]int64 {
 // valuesOf is the route-bound window table from an already-parsed doc.
 func valuesOf(doc obj) map[string]int64 {
 	out := map[string]int64{}
-	models := subObj(doc, "models")
+	models := asObj(doc["models"])
 	for k, v := range models {
 		if n, ok := asPosInt(v); ok && ValidModel(k) {
 			out[k] = n
@@ -125,7 +103,7 @@ func valuesOf(doc obj) map[string]int64 {
 // sourcesOf is the provenance table from an already-parsed doc.
 func sourcesOf(doc obj) map[string]obj {
 	out := map[string]obj{}
-	sources := subObj(doc, "sources")
+	sources := asObj(doc["sources"])
 	for k, v := range sources {
 		entry, ok := v.(obj)
 		if !ok || !ValidModel(k) {
@@ -141,7 +119,7 @@ func sourcesOf(doc obj) map[string]obj {
 // missesOf is the miss table from an already-parsed doc.
 func missesOf(doc obj) map[string]string {
 	out := map[string]string{}
-	misses := subObj(doc, "misses")
+	misses := asObj(doc["misses"])
 	for k, v := range misses {
 		if day, ok := v.(string); ok && ValidModel(k) {
 			out[k] = day
@@ -166,41 +144,24 @@ func ParseDiscovered(fields map[string]string) Discovered {
 // RouteKnown reports whether d.Values carries model directly or through a glob
 // pattern after mapping through fields' model_map.
 func (d Discovered) RouteKnown(fields map[string]string, model string) bool {
-	target := mappedTargetFromFields(fields, model)
-	if _, ok := d.Values[target]; ok {
-		return true
-	}
-	for p := range d.Values {
-		if glob(target, p) {
-			return true
-		}
-	}
-	return false
+	_, found := windowKey(d.Values, mappedTargetFromFields(fields, model))
+	return found
 }
 
-// RouteKnown is whether the route's discovered table carries model, as itself
-// or through a glob pattern, mapped to its target first. It is the judgement
-// `ccmorph context`'s save form makes for a provider, whose catalogue is not
-// readable with the profile's own credentials.
+// RouteKnown checks whether the served model has a route-bound size.
 func RouteKnown(fields map[string]string, model string) bool {
 	return Discovered{Values: DiscoveredValues(fields)}.RouteKnown(fields, model)
 }
 
-// SaveDiscovered merges values (and their provenance and misses) into the
-// profile's context_discovered record. sources tags entries that came from
-// something other than a declared listing or validation refusal; a value
-// written without a tag retires any catalogue tag the model carried. It returns
-// false when the conf changed since expected was read.
+// SaveDiscovered merges route-bound sizes, provenance and misses, or returns
+// false if the profile no longer matches expected. An unsourced overwrite
+// retires the saved catalogue tag.
 func SaveDiscovered(profile string, values map[string]int64, expected *Identity, overwrite bool,
 	sources map[string]obj, misses map[string]string) (bool, error) {
 	return SaveDiscoveredCtx(context.Background(), profile, values, expected, overwrite, sources, misses)
 }
 
-// SaveDiscoveredCtx is SaveDiscovered under a caller's deadline: a context
-// already done writes nothing, and a deadline that lands while the profile lock
-// is taken or the record is merged skips the callback's write. A lock still held
-// elsewhere at ctx.Done writes nothing either. A pass cut short by its deadline
-// therefore leaves the profile as it was, to retry next time (#757, #775).
+// SaveDiscoveredCtx also bounds lock acquisition and skips writes on cancellation.
 func SaveDiscoveredCtx(ctx context.Context, profile string, values map[string]int64, expected *Identity, overwrite bool,
 	sources map[string]obj, misses map[string]string) (saved bool, err error) {
 	if expected == nil {
@@ -230,58 +191,36 @@ func SaveDiscoveredCtx(ctx context.Context, profile string, values map[string]in
 			return err
 		}
 		fields := snap.Fields
-		// All three tables share the
-		// already-parsed doc, where the Discovered* wrappers would each re-run
-		// discoveredDoc — three parses of the one read the save holds (#539, GH-561).
-		doc := discoveredDoc(fields)
-		merged := valuesOf(doc)
-		mergedSources := sourcesOf(doc)
-		valid := map[string]int64{}
-		for m, v := range values {
-			if ValidModel(m) && v > 0 {
-				valid[m] = v
+		previous := ParseDiscovered(fields)
+		for model, value := range values {
+			if !ValidModel(model) || value <= 0 {
+				continue
+			}
+			_, hadValue := previous.Values[model]
+			if overwrite || !hadValue {
+				previous.Values[model] = value
+			}
+			tag, supplied := sources[model]
+			if _, hadTag := previous.Sources[model]; supplied && (overwrite || !hadTag) {
+				previous.Sources[model] = tag
+			} else if overwrite && !supplied {
+				delete(previous.Sources, model)
 			}
 		}
-		tags := map[string]obj{}
-		for m, t := range sources {
-			if _, ok := valid[m]; ok {
-				tags[m] = t
-			}
+		maps.Copy(previous.Misses, misses)
+		maps.DeleteFunc(previous.Sources, func(model string, _ obj) bool {
+			_, keep := previous.Values[model]
+			return !keep
+		})
+		for model := range previous.Values {
+			delete(previous.Misses, model)
 		}
-		if overwrite {
-			maps.Copy(merged, valid)
-			maps.Copy(mergedSources, tags)
-			for m := range valid {
-				if _, ok := tags[m]; !ok {
-					delete(mergedSources, m) // a fresh unsourced write is a real value
-				}
-			}
-		} else {
-			maps.Copy(valid, merged) // a stored value outranks a new one
-			merged = valid
-			maps.Copy(tags, mergedSources)
-			mergedSources = tags
+		record := obj{"route": RouteFingerprint(fields), "models": previous.Values}
+		if len(previous.Sources) > 0 {
+			record["sources"] = previous.Sources
 		}
-		record := obj{"route": RouteFingerprint(fields), "models": merged}
-		kept := obj{}
-		for m, t := range mergedSources {
-			if _, ok := merged[m]; ok {
-				kept[m] = t
-			}
-		}
-		if len(kept) > 0 {
-			record["sources"] = kept
-		}
-		keptMisses := obj{}
-		allMisses := missesOf(doc)
-		maps.Copy(allMisses, misses)
-		for m, d := range allMisses {
-			if _, ok := merged[m]; !ok { // any value for the model retires its miss
-				keptMisses[m] = d
-			}
-		}
-		if len(keptMisses) > 0 {
-			record["misses"] = keptMisses
+		if len(previous.Misses) > 0 {
+			record["misses"] = previous.Misses
 		}
 		if ctx.Err() != nil {
 			return nil // the deadline landed while merging; write nothing
@@ -295,9 +234,7 @@ func SaveDiscoveredCtx(ctx context.Context, profile string, values map[string]in
 	return saved, nil
 }
 
-// writeDiscovered stores record as indented JSON in DiscoveredPath and drops any
-// inline context_discovered line the conf still carries. The caller holds the
-// profile lock, has checked expected, and passes the conf text it read.
+// writeDiscovered stores a sidecar and removes the legacy inline field under lock.
 func writeDiscovered(conf, text string, record obj, expected *Identity) (bool, error) {
 	inline := false
 	for _, line := range strings.Split(text, "\n") {
@@ -305,10 +242,7 @@ func writeDiscovered(conf, text string, record obj, expected *Identity) (bool, e
 			inline = true
 		}
 	}
-	target := DiscoveredPath(conf)
-	b, _ := json.MarshalIndent(record, "", "  ")
-	// NoChmod: the record keeps the temp's own mode, as this write always did.
-	if err := paths.AtomicWrite(paths.WriteIn{Path: target, Temp: ".models-", Data: append(b, '\n'), NoChmod: true, Mkdir: 0o700}); err != nil {
+	if err := writeSidecar(DiscoveredPath(conf), record, 0o700); err != nil {
 		return false, err
 	}
 	if !inline {
@@ -330,7 +264,10 @@ func Restamp(conf, old, new string) {
 		return
 	}
 	doc["route"] = new
+	_ = writeSidecar(path, doc, 0)
+}
+
+func writeSidecar(path string, doc obj, mkdir os.FileMode) error {
 	b, _ := json.MarshalIndent(doc, "", "  ")
-	// NoChmod: the record keeps the temp's own mode, as this write always did.
-	_ = paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".models-", Data: append(b, '\n'), NoChmod: true})
+	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".models-", Data: append(b, '\n'), NoChmod: true, Mkdir: mkdir})
 }
