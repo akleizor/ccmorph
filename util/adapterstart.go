@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -51,8 +52,9 @@ var (
 func GuardedAdapter(core, profile, model, logPath string, budget *TicketBudget, errw io.Writer) (pid int, port string, stop func(), ok bool) {
 	var out strings.Builder
 	var child *os.Process
+	var died <-chan struct{}
 	code := spawnAdapterProcess(core, profile, model, []string{"--parent-pid", strconv.Itoa(os.Getpid())},
-		false, logPath, &out, errw, budget, &child)
+		false, logPath, &out, errw, budget, &child, &died)
 	if code != 0 {
 		return 0, "", nil, false
 	}
@@ -64,21 +66,77 @@ func GuardedAdapter(core, profile, model, logPath string, budget *TicketBudget, 
 		fmt.Fprintln(errw, "ccmorph: a guarded launch needs a private shim listener; choose a supported gateway or relaunch without the budget knobs")
 		return 0, "", nil, false
 	}
-	return child.Pid, value, func() { _ = child.Signal(syscall.SIGTERM) }, true
+	return child.Pid, value, func() { stopChild(child, died) }, true
+}
+
+func stopChild(child *os.Process, died <-chan struct{}) {
+	if child == nil {
+		return
+	}
+	_ = child.Signal(syscall.SIGTERM)
+	if died == nil {
+		return
+	}
+	select {
+	case <-died:
+	case <-time.After(2 * time.Second):
+		_ = child.Signal(syscall.SIGKILL)
+		select {
+		case <-died:
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+// PrivateAdapter runs `<core> adapter <profile> --auto [--model m] --parent-pid <pid>`
+// for a single launch (used when a test replaces ccmorph-core with a script double).
+func PrivateAdapter(core, profile, model string, parentPID int, logPath string, errw io.Writer) (pid int, port string, native, refused bool, stop func(), ok bool) {
+	if parentPID <= 0 {
+		parentPID = os.Getpid()
+	}
+	var out strings.Builder
+	var child *os.Process
+	var died <-chan struct{}
+	code := spawnAdapterProcess(core, profile, model, []string{"--parent-pid", strconv.Itoa(parentPID)},
+		false, logPath, &out, errw, nil, &child, &died)
+	for _, line := range strings.Split(out.String(), "\n") {
+		k, v, _ := strings.Cut(line, "=")
+		switch {
+		case line == Refused:
+			refused = true
+		case k == "PID":
+			pid, _ = strconv.Atoi(v)
+		case k == "PORT":
+			port = v
+		case line == "NATIVE=1":
+			native = true
+		}
+	}
+	if code != 0 {
+		return pid, "", false, refused, nil, false
+	}
+	if native {
+		stopChild(child, died)
+		return pid, "", true, false, nil, true
+	}
+	return pid, port, false, false, func() { stopChild(child, died) }, true
+}
+
+// AdapterFiles returns any leftover shared-adapter state files under root for
+// name (from pre-daemon installs), so `rm` and `mv` remove or rename them too.
+func AdapterFiles(root, name string) []string {
+	files, _ := filepath.Glob(filepath.Join(root, "."+name+".adapter.*"))
+	return files
 }
 
 // spawnAdapter starts `<core> adapter <profile> --auto [--model m] <lifetime>`
-// and waits for its first readiness line, as adapterStart's doc says. lifetime
-// is what ends the adapter: --parent-pid <launcher> for a private one, --shared
-// <base> for one every session of a key shares. A shared adapter gets a session
-// of its own, so a Ctrl-C or a hang-up on the terminal of the launch that
-// happened to start it never reaches the sessions that joined it.
+// and waits for its first readiness line, as adapterStart's doc says.
 func spawnAdapter(core, profile, model string, lifetime []string, detach bool, logPath string, out, errw io.Writer) int {
-	return spawnAdapterProcess(core, profile, model, lifetime, detach, logPath, out, errw, nil, nil)
+	return spawnAdapterProcess(core, profile, model, lifetime, detach, logPath, out, errw, nil, nil, nil)
 }
 
 func spawnAdapterProcess(core, profile, model string, lifetime []string, detach bool, logPath string, out, errw io.Writer,
-	budget *TicketBudget, process **os.Process) int {
+	budget *TicketBudget, process **os.Process, exited *<-chan struct{}) int {
 	// The bare id is the one the adapter is asked for and the one the
 	// progress line names: a trailing [1m] is ccmorph's own context-window
 	// marker, an internal that a person saw in "Starting adapter for
@@ -122,6 +180,9 @@ func spawnAdapterProcess(core, profile, model string, lifetime []string, detach 
 	}
 	died := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(died) }()
+	if exited != nil {
+		*exited = died
+	}
 	firstLine := func() string {
 		b, _ := os.ReadFile(ready.Name())
 		line, _, _ := strings.Cut(string(b), "\n")

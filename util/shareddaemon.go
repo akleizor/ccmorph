@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -200,60 +199,8 @@ func holdsRoute(pid int, users string) bool {
 	return ok && got == users
 }
 
-// sessionHold keeps the write end of a pipe so a route-hold exits when its
-// launcher releases the pipe or dies.
-type sessionHold struct {
-	pid int
-	in  *os.File
-}
-
-const sessionHoldReady = 10 * time.Second
-
-// startSessionHold waits for the child to acknowledge its shared users lock.
-func startSessionHold(core, users string, role holdRole) (*sessionHold, bool) {
-	inR, inW, err := os.Pipe()
-	if err != nil {
-		return nil, false
-	}
-	readyR, readyW, err := os.Pipe()
-	if err != nil {
-		inR.Close()
-		inW.Close()
-		return nil, false
-	}
-	argv := []string{"util", "route-hold", users, routeHoldExitStdin}
-	if role == holdSubagent {
-		argv = append(argv, routeHoldSubagent)
-	}
-	cmd := exec.Command(core, argv...)
-	cmd.Stdin, cmd.Stdout = inR, readyW
-	// Its own session: a terminal signal to the launch's group must not end a
-	// hold whose launch keeps running.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
-		inR.Close()
-		inW.Close()
-		readyR.Close()
-		readyW.Close()
-		return nil, false
-	}
-	inR.Close()
-	readyW.Close()
-	go cmd.Wait() // reap it; the pipe says when it goes
-	readyR.SetReadDeadline(time.Now().Add(sessionHoldReady))
-	one := make([]byte, 1)
-	_, err = io.ReadFull(readyR, one)
-	readyR.Close()
-	if err != nil || one[0] != '1' {
-		inW.Close()
-		cmd.Process.Kill()
-		return nil, false
-	}
-	return &sessionHold{pid: cmd.Process.Pid, in: inW}, true
-}
-
 // routeHold takes the same shared lock as a session and acks it with "1".
-// Routes hold until signaled; adapter markers also exit when stdin closes.
+// Routes hold until signaled; --exit-on-stdin-eof also exits when stdin closes.
 func routeHold(args []string, in io.Reader, out, errw io.Writer) int {
 	watch := false
 	switch {
@@ -298,12 +245,6 @@ func routeHold(args []string, in io.Reader, out, errw io.Writer) int {
 	case <-eof:
 	}
 	return 0
-}
-
-// Session markers watch only their PID; probing the users lock could recreate
-// a file after the profile was removed.
-func endSessionHold(holder int, users string) {
-	endHolder(holder, users, false)
 }
 
 // EndRouteHold ends a route's hold without retiring the bridge. It waits for

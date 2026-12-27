@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -111,10 +112,22 @@ var loopback = &http.Client{CheckRedirect: shim.CheckRedirect, Transport: &http.
 // cannot dial reads every new model as unusable. It is the explicit profile
 // route, so an inherited NO_PROXY exemption does not bypass it; loopback
 // still dials direct.
-var probeVia *url.URL
+var (
+	probeViaMu sync.RWMutex
+	probeVia   *url.URL
+)
+
+func setProbeVia(u *url.URL) {
+	probeViaMu.Lock()
+	probeVia = u
+	probeViaMu.Unlock()
+}
 
 func probeProxy(r *http.Request) (*url.URL, error) {
-	return netroute.Proxy(probeVia, r)
+	probeViaMu.RLock()
+	u := probeVia
+	probeViaMu.RUnlock()
+	return netroute.Proxy(u, r)
 }
 
 // Swappable in unit tests, as the Python tests patched the module.

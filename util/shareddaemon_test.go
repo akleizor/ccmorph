@@ -114,26 +114,6 @@ func TestOpenLockedFileRetriesInterruptedFlock(t *testing.T) {
 	})
 }
 
-func TestSharedAdapterIdleRetriesInterruptedFlock(t *testing.T) {
-	base := AdapterBase(t.TempDir(), "gw", "k")
-	if err := os.WriteFile(base+".lock", nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(base, []byte("4242 9"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	injected := interruptFlock(t, func(_, _, attempt int) bool { return attempt == 1 })
-	if !SharedAdapterIdle(base, 4242) {
-		t.Fatalf("an adapter nobody holds must read as idle after EINTR (injected=%d)", *injected)
-	}
-	if *injected != 2 {
-		t.Errorf("injected EINTRs = %d, want one on the mutex and one on the users lock (2)", *injected)
-	}
-	if _, err := os.Stat(base); !os.IsNotExist(err) {
-		t.Fatalf("idle adapter record remains: %v", err)
-	}
-}
-
 func TestUtilFlockCallSitesRetryInterruptedFlock(t *testing.T) {
 	t.Run("setupSerialize", func(t *testing.T) {
 		profiles := filepath.Join(t.TempDir(), "profiles")

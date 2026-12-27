@@ -302,6 +302,7 @@ type routeSpec struct {
 // incompatible forwarding.
 type ModelRoutes struct {
 	command         []string
+	ensureFn        func(ctx context.Context, model string) error
 	guarded         bool
 	adapter         string
 	adapterResolved string
@@ -444,7 +445,7 @@ func (r *ModelRoutes) ensure(d *doc, key string, requested *string, path string)
 		return ""
 	}
 	model = modelid.TrimWindowMarker(model)
-	if r.command == nil {
+	if r.command == nil && r.ensureFn == nil {
 		// Same rule as resolve: one key, the wire id. A suffixed key decides
 		// nothing, so this request must not count as mapped either.
 		base := ""
@@ -486,6 +487,23 @@ func (r *ModelRoutes) ensure(d *doc, key string, requested *string, path string)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
 	defer cancel()
+	if r.ensureFn != nil {
+		err := r.ensureFn(ctx, model)
+		if ctx.Err() != nil {
+			return fmt.Sprintf("Could not prepare model %s within the compatibility deadline.", pyRepr(model))
+		}
+		if err != nil {
+			if cause := strings.TrimSpace(err.Error()); cause != "" {
+				return fmt.Sprintf("Model %s could not be prepared; check gateway availability and adapter compatibility: %s",
+					pyRepr(model), cause)
+			}
+			return fmt.Sprintf("Model %s could not be prepared; check gateway availability and adapter compatibility.", pyRepr(model))
+		}
+		r.knownMu.Lock()
+		r.known[model] = true
+		r.knownMu.Unlock()
+		return ""
+	}
 	// The adapter path is named by this session's route spec, so a ccmorph
 	// update that deletes it (the v0.3.0 upgrade removed the pre-Go-port
 	// Python adapter that way, #52) turns every later /model into the refusal

@@ -149,6 +149,7 @@ func (l *launcher) rm(args []string) int {
 	} else if err != nil {
 		l.err("kept " + live + ": " + err.Error())
 	}
+	daemonEvictProfile(l.dir, name)
 	for _, p := range append(util.BridgeFiles(filepath.Join(l.dir, "auth"), name), util.AdapterFiles(filepath.Join(l.dir, "auth"), name)...) {
 		os.Remove(p)
 	}

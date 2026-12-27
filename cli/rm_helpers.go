@@ -104,7 +104,9 @@ func moveBridgeFiles(root, from, to string) bool {
 	// A shared adapter's key names the profile it was made for, so none carries
 	// over: its files go, and an adapter still running on them sees them gone and
 	// ends.
+	stateDir := filepath.Dir(root)
 	for _, name := range []string{from, to} {
+		daemonEvictProfile(stateDir, name)
 		for _, f := range util.AdapterFiles(root, name) {
 			os.Remove(f)
 		}

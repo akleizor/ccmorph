@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -81,11 +80,6 @@ func gatewayHopFixture(t *testing.T) (*launcher, *agentHop, string) {
 	return l, h, conf
 }
 
-func gatewayUsers(l *launcher, conf string) string {
-	core := filepath.Join(l.libexec, "ccmorph-core")
-	return util.AdapterBase(filepath.Join(l.dir, "auth"), "gw", util.AdapterKey("gw", conf, core)) + ".users"
-}
-
 type idleArm struct {
 	d  time.Duration
 	fn func()
@@ -114,12 +108,22 @@ func (c *idleClock) last(t *testing.T) idleArm {
 	return c.arms[len(c.arms)-1]
 }
 
+func waitGone(pid int) bool {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if proc.Probe(pid) == proc.Gone {
+			return true
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	return proc.Probe(pid) == proc.Gone
+}
+
 func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
-	l, h, conf := gatewayHopFixture(t)
+	l, h, _ := gatewayHopFixture(t)
 	clk := &idleClock{now: time.Unix(1000, 0)}
 	const idleFor = 10 * time.Minute
 	clk.install(h, idleFor)
-	users := gatewayUsers(l, conf)
 	resolve := h.resolver(l)
 	pick := agentproxy.Pick{Word: "gw", Model: "m1", Strict: true}
 
@@ -134,8 +138,8 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	}
 	firstPID := h.adapters[0].PID
 	h.mu.Unlock()
-	if !usersHeld(users) {
-		t.Fatal("the subagent adapter hold is not held while the request is active")
+	if proc.Probe(firstPID) != proc.Alive {
+		t.Fatal("the subagent adapter is not alive while the request is active")
 	}
 	t1.Release()
 	if got := clk.last(t); got.d != idleFor {
@@ -161,8 +165,8 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	cached := h.targets["gw"] != nil
 	nHold := len(h.adapters)
 	h.mu.Unlock()
-	if !cached || nHold != 1 || !usersHeld(users) {
-		t.Fatalf("released before the idle period elapsed: cached=%v adapters=%d held=%v", cached, nHold, usersHeld(users))
+	if !cached || nHold != 1 || proc.Probe(firstPID) != proc.Alive {
+		t.Fatalf("released before the idle period elapsed: cached=%v adapters=%d", cached, nHold)
 	}
 
 	clk.now = clk.now.Add(time.Second)
@@ -171,10 +175,10 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	cached = h.targets["gw"] != nil
 	nHold = len(h.adapters)
 	h.mu.Unlock()
-	if cached || nHold != 0 || usersHeld(users) {
-		t.Fatalf("idle release left state: cached=%v adapters=%d held=%v", cached, nHold, usersHeld(users))
+	if cached || nHold != 0 {
+		t.Fatalf("idle release left state: cached=%v adapters=%d", cached, nHold)
 	}
-	if proc.Probe(firstPID) != proc.Gone {
+	if !waitGone(firstPID) {
 		t.Fatalf("released adapter %d still runs", firstPID)
 	}
 
@@ -193,18 +197,14 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	if !reacquired || newPID == firstPID || proc.Probe(newPID) != proc.Alive {
 		t.Fatalf("re-acquisition did not start a fresh adapter: reacquired=%v pid=%d old=%d", reacquired, newPID, firstPID)
 	}
-	if !usersHeld(users) {
-		t.Fatal("re-acquired adapter hold is not held")
-	}
 	t3.Release()
 }
 
 func TestAnActiveSubagentAdapterIsNotReleasedWhileInFlight(t *testing.T) {
-	l, h, conf := gatewayHopFixture(t)
+	l, h, _ := gatewayHopFixture(t)
 	clk := &idleClock{now: time.Unix(2000, 0)}
 	const idleFor = time.Minute
 	clk.install(h, idleFor)
-	users := gatewayUsers(l, conf)
 	resolve := h.resolver(l)
 	pick := agentproxy.Pick{Word: "gw", Model: "m1", Strict: true}
 
@@ -212,6 +212,9 @@ func TestAnActiveSubagentAdapterIsNotReleasedWhileInFlight(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first resolve: %v", err)
 	}
+	h.mu.Lock()
+	pid := h.adapters[0].PID
+	h.mu.Unlock()
 	t1.Release()
 
 	t2, err := resolve(pick)
@@ -237,8 +240,8 @@ func TestAnActiveSubagentAdapterIsNotReleasedWhileInFlight(t *testing.T) {
 	stillCached := h.targets["gw"] == target
 	stillHeld := !target.released && len(h.adapters) == 1
 	h.mu.Unlock()
-	if !stillCached || !stillHeld || !usersHeld(users) {
-		t.Fatalf("idle timer released an in-flight target: cached=%v held=%v users=%v", stillCached, stillHeld, usersHeld(users))
+	if !stillCached || !stillHeld || proc.Probe(pid) != proc.Alive {
+		t.Fatalf("idle timer released an in-flight target: cached=%v held=%v", stillCached, stillHeld)
 	}
 
 	// Once the in-flight request completes, a fresh idle window releases it.
@@ -253,17 +256,16 @@ func TestAnActiveSubagentAdapterIsNotReleasedWhileInFlight(t *testing.T) {
 	stillCached = h.targets["gw"] != nil
 	nHold = len(h.adapters)
 	h.mu.Unlock()
-	if stillCached || nHold != 0 || usersHeld(users) {
-		t.Fatalf("after drain and idle window: cached=%v adapters=%d held=%v", stillCached, nHold, usersHeld(users))
+	if stillCached || nHold != 0 || !waitGone(pid) {
+		t.Fatalf("after drain and idle window: cached=%v adapters=%d", stillCached, nHold)
 	}
 }
 
 func TestSessionExitReleasesAdapterWithPendingIdleTimer(t *testing.T) {
-	l, h, conf := gatewayHopFixture(t)
+	l, h, _ := gatewayHopFixture(t)
 	clk := &idleClock{now: time.Unix(3000, 0)}
 	const idleFor = time.Minute
 	clk.install(h, idleFor)
-	users := gatewayUsers(l, conf)
 	resolve := h.resolver(l)
 
 	tg, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1", Strict: true})
@@ -286,10 +288,7 @@ func TestSessionExitReleasesAdapterWithPendingIdleTimer(t *testing.T) {
 	if nAdapters != 0 || nBridges != 0 || !released {
 		t.Fatalf("stop left holds: adapters=%d bridges=%d released=%v", nAdapters, nBridges, released)
 	}
-	if usersHeld(users) {
-		t.Fatal("stop left the adapter users lock held")
-	}
-	if proc.Probe(pid) != proc.Gone {
+	if !waitGone(pid) {
 		t.Fatalf("adapter %d still runs after stop", pid)
 	}
 	// A timer that fired after stop must not touch the stopped hop.

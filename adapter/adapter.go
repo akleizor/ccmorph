@@ -383,13 +383,6 @@ func (a *cliArgs) checkParent(shutdown func(int)) {
 		logf("parent gone, shutting down")
 		shutdown(0)
 	}
-	// A shared adapter outlives the launch that started it: it ends when no
-	// session holds its users file, which also reaps the one left by a last
-	// session that was killed without a chance to release it.
-	if a.shared != "" && util.SharedAdapterIdle(a.shared, os.Getpid()) {
-		logf("no session uses this adapter, shutting down")
-		shutdown(0)
-	}
 }
 
 // watchSignals runs shutdown(0) on TERM, INT or HUP. HUP matters as much as
@@ -780,7 +773,7 @@ func Main(argv []string) int {
 	upstreamProxy := strings.TrimSpace(env["CCMORPH_UPSTREAM_PROXY"])
 	// An unparsable proxy leaves probes on the environment's proxy, as before;
 	// never echo it here, it may carry a password.
-	probeVia = netroute.Parse(upstreamProxy)
+	setProbeVia(netroute.Parse(upstreamProxy))
 	// Profile request quirks ride as CCMORPH_* env to the shim, not as shim flags.
 	// CCMORPH_SHIM_HOOKS names a shim binary built with the profile's own hooks,
 	// run in place of the stock one; validated before anything is spawned, so a
@@ -1011,6 +1004,9 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 	// when every usable row is plain Anthropic.
 	if a.auto && native && !a.printConfig {
 		return frontDirectlyFn(a, upstream, key, routeIdentity, usable, extras, randomDeviceID, modelMap)
+	}
+	if !a.printConfig && shimBinary == "" && strings.TrimSpace(os.Getenv("CCMORPH_TRANSLATOR")) == "" {
+		return serveInProcess(a, rows, usable, recyclesIDs, upstream, key, routeIdentity, upstreamProxy, extras, env, modelMap, randomDeviceID)
 	}
 
 	tmpRoot := os.Getenv("TMPDIR")

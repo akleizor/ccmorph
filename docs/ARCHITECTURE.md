@@ -664,29 +664,11 @@ Lifecycle, per adapter (shared by every session and model of one profile):
    the selected model, using the serving client's URL convention. Headless launches
    without usable metadata/cache ask for an explicit model instead of probing the
    whole catalogue. Cache proven results.
-4. Render a `0600` JSON translator config (`config.json`) inside a private temporary directory.
-5. Supervise `ccmorph-core translator -config config.json` on an ephemeral loopback port; print `PORT=<n>` for the shim in front of it.
+4. Inside the single `ccmorph` daemon (`ccmorph serve` when supervised, or auto-spawned `ccmorph-core daemon`), start an in-process `translator.Handler` and in-process `shim` (`adapter.StartInstance`) for the profile — zero child `translator`, zero `tether`, and zero temporary `config.json` on disk.
+5. Hand the profile's loopback port back over the owner-only Unix control socket (`run/daemon.sock`) on a streaming `/lease` connection.
 6. Rewrite `ANTHROPIC_BASE_URL` to that port, then launch Claude Code.
 
-Steps 4 and 5 run once per key — profile, bare model id, the conf's content (a
-rotated key or `base_url` is a new adapter) and the `ccmorph-core` binary (an
-upgrade is a new adapter). A launch takes the key's mutex, takes a shared lock on
-its users file, and reads its record: an adapter that is running with the key's
-`--shared <base>` argument is joined and its `PORT` handed back at once; else one
-is started (own session, so no terminal's Ctrl-C reaches it) and recorded. The
-same mechanism shares the provider bridge. The last session out (`Release`)
-stops it; a launcher never signals an adapter other sessions hold, and a hop
-releases its use of the profile it leaves. Each session also keeps one child,
-`ccmorph-core util route-hold <users> --exit-on-stdin-eof`, on the key's users
-file; it carries the session's shared lock, ends when its launcher dies (its
-stdin is a pipe only the launcher keeps), and is how `ccmorph hop` names the
-profile of a session that joined an adapter it did not start
-(`util.SessionAdapter`); `Release` ends it first, under the mutex. A subagent
-pick's hold (`--subagent`) has the same lifetime but answers for the profile the
-subagent borrowed, never for the session's own, so hop ignores it. An adapter
-whose last session was SIGKILLed notices on its own poll, under the mutex, that
-no one holds the users lock any more, removes its record and exits. `--parent-pid` stays for callers
-without sessions (the Remote Control edge, tests); `--port` runs until signalled.
+Steps 4 and 5 run once per profile and conf stamp (a rotated key or `base_url` evicts the cached instance once drained, and an upgraded binary drains an auto-spawned daemon smoothly by unlinking `daemon.sock` so new launches start on the new binary while active sessions finish). Each launch holds its `/lease` Unix socket connection open for the life of the session (`role="session"` for the launcher's own profile, `role="subagent"` for router subagent picks so `ccmorph hop` ignores subagent routes, #1022). Closing the lease or killing the launcher (`SIGKILL`) closes the socket immediately via the kernel, releasing the lease with zero `route-hold` child processes and zero `.adapter.*` flock files. `ccmorph hop` and `ccmorph sessions` query `GET /sessions` on `daemon.sock` (falling back to `util.SessionAdapter` for private guarded adapters). When supervised via `ccmorph serve --listen ...`, the same daemon serves external `/p/<profile>/...` HTTP clients and local `daemon.sock` leases from one process; an auto-spawned daemon exits cleanly after an idle grace with zero leases. Provider bridges (`cliproxyapi`) keep their shared bridge lock. `--parent-pid` stays for guarded ticket launches and tests; `--port` runs until signalled.
 
 ### The long-lived endpoint form
 

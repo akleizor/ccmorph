@@ -447,10 +447,9 @@ def test_a_killed_launch_leaves_no_adapter_stub_behind(launch):
         stub_pid = int(pids[0])
         argv = subprocess.run(['ps', '-ww', '-o', 'args=', '-p', str(stub_pid)],
                               capture_output=True, text=True, timeout=HANG_TIMEOUT).stdout
-        # The adapter is shared by the sessions of its key, so no launch is its
-        # parent: what reaps it once every session is gone is the users lock the
-        # --shared base names.
-        assert ' --shared ' in argv, 'the stub must watch the sessions that hold it'
+        # Script test doubles run as private adapters bound to the launcher's
+        # PID, so a SIGKILL on the launcher still reaps the stub.
+        assert ' --parent-pid ' in argv, 'the stub must watch the launcher that holds it'
         proc.kill()  # SIGKILL skips the EXIT trap that normally stops the stub
         proc.wait(timeout=HANG_TIMEOUT)
 

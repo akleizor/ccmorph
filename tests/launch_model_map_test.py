@@ -206,9 +206,9 @@ def launch(tmp_path):
                 pass
         log = tmp_path / "launch.json"
         row = json.loads(log.read_text()) if log.exists() else None
-        # The adapter is shared by the sessions of its key and logs beside its
-        # record, not into one launch's log.
-        adapter_text = "".join(p.read_text() for p in sorted((state / "auth").glob(".gw.adapter.*.log")))
+        # The single daemon hosts the profile's route and logs under run/daemon.log.
+        daemon_log = state / "run" / "daemon.log"
+        adapter_text = daemon_log.read_text() if daemon_log.exists() else ""
         detail = (f"exit={process.returncode}\nstdout={stdout}\nstderr={stderr}\n"
                   f"launch={row}\nupstream={requests}\nadapter={adapter_text}")
         assert process.returncode == 0, detail

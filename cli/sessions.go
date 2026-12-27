@@ -281,6 +281,9 @@ func (l *launcher) discoverSessions() SessionsReport {
 			seenClaude[pid] = true
 			prof := root.profile
 			if prof == "" {
+				prof = daemonSessionProfile(l.dir, relayPID)
+			}
+			if prof == "" {
 				prof = util.SessionAdapter(table, relayPID)
 			}
 			ver := versionFromCommand(relayArgs)
