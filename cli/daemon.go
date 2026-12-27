@@ -44,11 +44,28 @@ const (
 type daemonHealth struct {
 	PID        int      `json:"pid"`
 	Binary     string   `json:"binary"`
+	ProxyEnv   string   `json:"proxy_env,omitempty"`
 	Version    string   `json:"version"`
 	Supervised bool     `json:"supervised"`
 	Draining   bool     `json:"draining"`
 	Leases     int      `json:"leases"`
 	Profiles   []string `json:"profiles"`
+}
+
+// ambientProxyFingerprint hashes the process's ambient proxy variables so an
+// auto-spawned daemon is replaced when a later launch changes proxy or NO_PROXY
+// settings, without ever exposing proxy credentials over /health.
+func ambientProxyFingerprint() string {
+	h := sha256.New()
+	for _, k := range profile.SessionProxyEnv {
+		v, ok := os.LookupEnv(k)
+		if ok {
+			fmt.Fprintf(h, "%s=1:%s\x00", k, v)
+		} else {
+			fmt.Fprintf(h, "%s=0:\x00", k)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
 type leaseRequest struct {
@@ -152,6 +169,7 @@ type cachedConfMeta struct {
 
 type daemonProfile struct {
 	name    string
+	model   string
 	stamp   confStamp
 	once    sync.Once
 	inst    *adapter.Instance
@@ -179,6 +197,7 @@ type daemonServer struct {
 	profileDirs string
 	sockPath    string
 	binID       string
+	proxyEnv    string
 	supervised  bool
 	idleProfile time.Duration
 	idleDaemon  time.Duration
@@ -223,6 +242,7 @@ func newDaemonServer(stateDir, profileDirs string, supervised bool, logf func(st
 		profileDirs: profileDirs,
 		sockPath:    daemonSocketPath(stateDir),
 		binID:       util.CurrentCoreIdentity(),
+		proxyEnv:    ambientProxyFingerprint(),
 		supervised:  supervised,
 		idleProfile: profIdle,
 		idleDaemon:  daemonIdle,
@@ -389,7 +409,7 @@ func (d *daemonServer) acquireProfile(name, model, role string, launcherPID int)
 	}
 	d.evict.cancel()
 	dp := d.profiles[name]
-	if dp == nil || dp.stamp != stamp || (dp.err != nil && time.Since(dp.at) > failureKept) || (dp.inst != nil && !dp.inst.Alive()) {
+	if dp == nil || dp.stamp != stamp || (dp.err != nil && (dp.model != model || time.Since(dp.at) > failureKept)) || (dp.inst != nil && !dp.inst.Alive()) {
 		if dp != nil {
 			dp.evicted = true
 			dp.evict.cancel()
@@ -398,7 +418,7 @@ func (d *daemonServer) acquireProfile(name, model, role string, launcherPID int)
 				dp.inst = nil
 			}
 		}
-		dp = &daemonProfile{name: name, stamp: stamp}
+		dp = &daemonProfile{name: name, model: model, stamp: stamp}
 		d.profiles[name] = dp
 	}
 	dp.evict.cancel()
@@ -573,6 +593,7 @@ func (d *daemonServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	h := daemonHealth{
 		PID:        os.Getpid(),
 		Binary:     d.binID,
+		ProxyEnv:   d.proxyEnv,
 		Version:    Version,
 		Supervised: d.supervised,
 		Draining:   d.draining,
@@ -961,8 +982,12 @@ func ensureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
 	if core != "" {
 		wantBin = util.BinaryIdentity(core)
 	}
+	wantProxy := ambientProxyFingerprint()
+	reusable := func(h daemonHealth) bool {
+		return h.Supervised || (h.Binary == wantBin && h.ProxyEnv == wantProxy)
+	}
 	if h, err := probeDaemonHealth(sockPath); err == nil && !h.Draining {
-		if h.Supervised || h.Binary == wantBin {
+		if reusable(h) {
 			return sockPath, nil
 		}
 	}
@@ -989,11 +1014,12 @@ func ensureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
 
 	// Re-check under the startup lock.
 	if h, err := probeDaemonHealth(sockPath); err == nil && !h.Draining {
-		if h.Supervised || h.Binary == wantBin {
+		if reusable(h) {
 			return sockPath, nil
 		}
-		// Auto-spawned daemon running an older binary: drain it so existing
-		// sessions finish cleanly while our new daemon takes daemon.sock.
+		// Auto-spawned daemon running an older binary or stale ambient proxy
+		// environment: drain it so existing sessions finish cleanly while our
+		// new daemon takes daemon.sock.
 		_ = sendDaemonDrain(sockPath)
 		dl := time.Now().Add(2 * time.Second)
 		for time.Now().Before(dl) {
