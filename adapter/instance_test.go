@@ -4,14 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util"
 )
 
 func fakeChatGateway(t *testing.T, models []string, wantKey string) *httptest.Server {
@@ -223,4 +228,120 @@ func itoa(n int) string {
 func mustMarshalInt(n int) []byte {
 	b, _ := json.Marshal(n)
 	return b
+}
+
+// A failure preparing one profile must not terminate either shared-daemon route.
+func TestInstanceClassificationFailureIsolation(t *testing.T) {
+	for _, operation := range []string{"start", "guarded-start", "ensure"} {
+		for _, failure := range []string{"cached-unusable", "probed-unusable", "lock-required", "lock-empty"} {
+			if operation == "ensure" && failure == "lock-empty" {
+				continue
+			}
+			t.Run(operation+"/"+failure, func(t *testing.T) {
+				first := fakeChatGateway(t, []string{"good"}, "key-one")
+				defer first.Close()
+				second := fakeChatGateway(t, []string{"good", "bad"}, "key-two")
+				defer second.Close()
+				state := t.TempDir()
+				profiles := filepath.Join(state, "profiles")
+				if err := os.MkdirAll(profiles, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				for _, p := range []struct{ name, base, key string }{{"p1", first.URL, "key-one"}, {"p2", second.URL, "key-two"}} {
+					writeFile(t, filepath.Join(state, p.name+".conf"), "type=apikey\nbase_url="+p.base+"\napi_key="+p.key+"\n", 0o600)
+				}
+				opts := InstanceOptions{Profile: "p1", Model: "good", StateDir: state, ProfileDirs: profiles}
+				a, err := StartInstance(opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer a.Close()
+				opts.Profile = "p2"
+				b, err := StartInstance(opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer b.Close()
+				swap(t, &exitFn, func(code int) { t.Errorf("classification invoked process exit(%d)", code) })
+				cache := cachePath(profiles, second.URL)
+				required := "bad"
+				var want string
+				switch failure {
+				case "cached-unusable":
+					if err := writeCache(cache, second.URL, []Row{{Model: "bad", Dialect: "unusable", Status: 404, Note: "unsupported"}}); err != nil {
+						t.Fatal(err)
+					}
+					want = fmt.Sprintf("model 'bad' is cached as unusable on %s (unsupported); choose another model. Cache: %s", second.URL, cache)
+				case "probed-unusable":
+					swap(t, &dialectAutoFn, func(string, string, string) (string, string, int) { return "unusable", "no metadata", 404 })
+					swap(t, &dialectOfFn, func(string, string, string, bool) (string, string, int) { return "unusable", "unsupported", 404 })
+					want = fmt.Sprintf("model 'bad' is unusable on %s (unsupported)", second.URL)
+				case "lock-required", "lock-empty":
+					swap(t, &lockWait, time.Duration(0))
+					if err := os.Remove(cache); err != nil {
+						t.Fatal(err)
+					}
+					lock, err := os.OpenFile(cache+".lock", os.O_WRONLY|os.O_CREATE, 0o600)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer lock.Close()
+					if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+						t.Fatal(err)
+					}
+					want = fmt.Sprintf("another classification of %s has held the lock for 0s and 'bad' is still not cached; retry after the active check finishes", second.URL)
+					if failure == "lock-empty" {
+						required = ""
+						want = fmt.Sprintf("another classification of %s has held the lock for 0s and nothing is cached yet; retry after the active check finishes", second.URL)
+					}
+				}
+				if operation != "ensure" {
+					if operation == "guarded-start" {
+						opts.Budget = &util.TicketBudget{}
+					}
+					opts.Model = required
+					failed, startErr := StartInstance(opts)
+					if failed != nil {
+						failed.Close()
+						t.Fatal("failed classification started an instance")
+					}
+					err = startErr
+				} else {
+					err = b.ensureModel(context.Background(), required)
+				}
+				if err == nil || err.Error() != want {
+					t.Fatalf("error = %v, want %q", err, want)
+				}
+				if operation == "guarded-start" {
+					var refusal *RefusalError
+					if !errors.As(err, &refusal) || !refusal.Refused {
+						t.Fatalf("guarded launch error = %T, want RefusalError", err)
+					}
+				} else {
+					var fatal classifyFatalError
+					if !errors.As(err, &fatal) {
+						t.Fatalf("error = %T, want classifyFatalError", err)
+					}
+				}
+				for _, inst := range []*Instance{a, b} {
+					if !inst.Alive() {
+						t.Fatalf("profile %s stopped after another classification failed", inst.Profile)
+					}
+					req, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+itoa(inst.Port)+"/v1/models", nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					req.Header.Set("x-api-key", inst.key)
+					resp, err := http.DefaultClient.Do(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					resp.Body.Close()
+					if resp.StatusCode != http.StatusOK {
+						t.Fatalf("profile %s no longer serves: HTTP %d", inst.Profile, resp.StatusCode)
+					}
+				}
+			})
+		}
+	}
 }

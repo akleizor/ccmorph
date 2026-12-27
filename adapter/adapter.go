@@ -808,6 +808,10 @@ func Main(argv []string) int {
 	classifyFallback = nil // a stale fallback from an earlier pass never reaches this print
 	rows, err := classifyFn(upstream, key, cacheFile, required, a.auto)
 	stop()
+	var fatal classifyFatalError
+	if errors.As(err, &fatal) {
+		die("%s", fatal.msg)
+	}
 	// The --print-config contract (GH-592): --print-config is how a person
 	// confirms masking without a live session (#47, #65, #139, #164), so a
 	// failed compatibility probe -- the profile's upstream proxy not

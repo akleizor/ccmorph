@@ -26,16 +26,21 @@ const (
 	// hide the refusal behind a later probe's 404, so it is re-asked.
 	refusalVerdicts = 1
 	jobs            = 8
-	// How long to wait for another process's classification before falling back
-	// to the cache. Must stay under the caller's readiness budget (600 s).
-	lockWait = 120 * time.Second
 	// fallbackTTL is how long a degraded chat/chat-noreason verdict stays cached
 	// before re-probing, so gateway upgrades adding /v1/messages or /v1/responses
 	// (or transient 403 downgrades) heal automatically without manual cache edits.
 	fallbackTTL = 7 * 24 * time.Hour
 )
 
+// How long to wait for another process's classification before falling back
+// to the cache. Must stay under the caller's readiness budget (600 s).
+var lockWait = 120 * time.Second
+
 var nowFn = time.Now
+
+type classifyFatalError struct{ msg string }
+
+func (e classifyFatalError) Error() string { return e.msg }
 
 // Row is one model's cached classification.
 type Row struct {
@@ -226,7 +231,7 @@ func unsettled(r Row) bool {
 	return r.origin == provisionalProbe || (r.Dialect == "unusable" && (r.origin == legacyRefusal || indeterminate(r.Status)))
 }
 
-func cachedSelection(base, cache string, cached []Row, required string) []Row {
+func cachedSelection(base, cache string, cached []Row, required string) ([]Row, error) {
 	var row *Row
 	for i := range cached {
 		if cached[i].Model == required {
@@ -235,24 +240,24 @@ func cachedSelection(base, cache string, cached []Row, required string) []Row {
 		}
 	}
 	if row == nil || (row.origin == expiredFallback && !guardedLaunch()) {
-		return nil
+		return nil, nil
 	}
 	if row.Dialect == "unusable" {
 		// A row the gateway itself refused (or never answered) is stale the
 		// moment it is read: ask again instead of dying on it (#375).
 		if unsettled(*row) {
-			return nil
+			return nil, nil
 		}
 		note := row.Note
 		if note == "" {
 			note = "no usable dialect answered"
 		}
-		die("model %s is cached as unusable on %s (%s); choose another model. Cache: %s",
-			shim.PyRepr(required), profile.RedactURL(base), note, cache)
+		return nil, classifyFatalError{msg: fmt.Sprintf("model %s is cached as unusable on %s (%s); choose another model. Cache: %s",
+			shim.PyRepr(required), profile.RedactURL(base), note, cache)}
 	}
 	out := append([]Row(nil), cached...)
 	sortRows(out)
-	return out
+	return out, nil
 }
 
 // classify returns every model's row, probing the ones never seen on this
@@ -262,8 +267,8 @@ func cachedSelection(base, cache string, cached []Row, required string) []Row {
 // opened the work is done unlocked, because losing the launch costs the session.
 func classify(base, key, cache, required string, auto bool) ([]Row, error) {
 	if required != "" {
-		if rows := cachedSelection(base, cache, cachedRows(base, cache), required); rows != nil {
-			return rows, nil
+		if rows, err := cachedSelection(base, cache, cachedRows(base, cache), required); rows != nil || err != nil {
+			return rows, err
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(cache), 0o777); err != nil {
@@ -289,8 +294,8 @@ func classify(base, key, cache, required string, auto bool) ([]Row, error) {
 					found = found || (r.Model == required && !unsettled(r))
 				}
 				if !found {
-					die("another classification of %s has held the lock for %ds and %s is still not cached; retry after the active check finishes",
-						profile.RedactURL(base), int(lockWait.Seconds()), shim.PyRepr(required))
+					return nil, classifyFatalError{msg: fmt.Sprintf("another classification of %s has held the lock for %ds and %s is still not cached; retry after the active check finishes",
+						profile.RedactURL(base), int(lockWait.Seconds()), shim.PyRepr(required))}
 				}
 			}
 			if len(cached) > 0 {
@@ -299,8 +304,8 @@ func classify(base, key, cache, required string, auto bool) ([]Row, error) {
 				sortRows(cached)
 				return cached, nil
 			}
-			die("another classification of %s has held the lock for %ds and nothing is cached yet; retry after the active check finishes",
-				profile.RedactURL(base), int(lockWait.Seconds()))
+			return nil, classifyFatalError{msg: fmt.Sprintf("another classification of %s has held the lock for %ds and nothing is cached yet; retry after the active check finishes",
+				profile.RedactURL(base), int(lockWait.Seconds()))}
 		}
 		if !announced {
 			logf("waiting for an in-flight classification of %s (up to %ds)", profile.RedactURL(base), int(lockWait.Seconds()))
@@ -335,8 +340,8 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 	}
 	// The launch we waited on may have just cached the selected model.
 	if required != "" {
-		if rows := cachedSelection(base, cache, cached, required); rows != nil {
-			return rows, nil
+		if rows, err := cachedSelection(base, cache, cached, required); rows != nil || err != nil {
+			return rows, err
 		}
 	}
 
@@ -564,7 +569,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 				if note == "" {
 					note = "no usable dialect answered"
 				}
-				die("model %s is unusable on %s (%s)", shim.PyRepr(required), shownBase, note)
+				return nil, classifyFatalError{msg: fmt.Sprintf("model %s is unusable on %s (%s)", shim.PyRepr(required), shownBase, note)}
 			}
 		}
 	}
