@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.69 — 2026-12-27
+
+- **Session launch latency & lock contention**: skip the 2-second exclusive lock wait when upgrading an already-held shared live lock in `util/paths/livelock.go`, `util/profilejson.go`, and `settingscompose/compose.go` (preserving bounded wait for standalone callers and Linux shared-lock restoration) (#2093), and log millisecond timestamps in `cli/launch.go` for stage profiling (#2097).
+- **Resume & transcript memory reduction**: scan transcripts sequentially in 64 KiB overlapping chunks for `"agy-thought"` markers instead of calling `os.ReadFile` on clean transcripts, deduplicate symlinked `projects` directories by realpath in `sessionFile` (#2094), and stream `ResumeModel` / `SessionState` recovery with a 64 KiB buffer (~104 MB → ~72–89 kB/op on multi-MiB transcripts) (#2091).
+- **Quota, CLI & SSE streaming speedups**: skip redundant per-file `access(2)` checks for owner-readable regular receipts in `quota/spend.go` (-83% scan latency on 2,000 receipts) (#2089), parallelize profile reads with per-`HOME` `/usr/bin/security login-keychain` caching in `list` and `quota` (#2092), batch `shim` SSE flushes across ready buffered lines (30 → 1 flushes per 10-event chunk) (#2090), and wait for `ReadEntriesContext` workers on cancellation (#2081).
+
 ## v0.6.68 — 2026-12-27
 
 - **Shared daemon fault isolation & concurrency**: return typed errors instead of calling `os.Exit(1)` from `adapter/classify.go`, track ambient proxy fingerprint and failed-model cache keying on the shared daemon (#2076), remove global `classifyMu` serialization, propagate context cancellation/deadlines to probes, and reuse `/v1/models` inventory listings in `ensureModel` (#2082).
