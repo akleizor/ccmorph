@@ -500,7 +500,9 @@ func TestAgentProxySurvivesServeRestartAndPortMove(t *testing.T) {
 	if err := ds2.StartControl(); err != nil {
 		t.Fatalf("ds2 StartControl: %v", err)
 	}
-	defer ds2.Close()
+	// Close ds2 via t.Cleanup (after defer l.stopHelpers()) so tearing down
+	// the server does not fire lease.lost into an active originWatch loop.
+	t.Cleanup(ds2.Close)
 
 	// Concurrent turns immediately after serve restart must all succeed without 502.
 	const workers = 4
@@ -705,11 +707,18 @@ func TestProactiveOriginWatchUpdatesBashEnvWhileIdleAndRouterOff(t *testing.T) {
 	ds2.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
 		return &adapter.Instance{Profile: o.Profile, Port: 46102}, nil
 	}
+	ds2Started := make(chan struct{})
 	go func() {
+		defer close(ds2Started)
 		time.Sleep(250 * time.Millisecond)
 		_ = ds2.StartControl()
 	}()
-	defer ds2.Close()
+	// Close ds2 after defer l.stopHelpers() and after StartControl finishes so
+	// neither originWatch nor the delayed StartControl races t.TempDir cleanup.
+	t.Cleanup(func() {
+		<-ds2Started
+		ds2.Close()
+	})
 
 	// Without sending ANY HTTP request (session completely idle), the proactive
 	// lease watcher must detect EOF, wait for ds2, re-acquire the lease, and
