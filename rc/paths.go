@@ -196,19 +196,53 @@ func ResolveInstall(executable string, getenv func(string) string) (InstallPaths
 	}, nil
 }
 
+// evalAbs resolves symlinks in p and returns its canonical absolute path.
+// When p is relative and EvalSymlinks yields a relative result, the second
+// EvalSymlinks resolves any symlinked ancestor in the working directory.
+func evalAbs(p string) (string, bool) {
+	r, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", false
+	}
+	if filepath.IsAbs(r) {
+		return r, true
+	}
+	abs, err := filepath.Abs(r)
+	if err != nil {
+		return "", false
+	}
+	if r2, err := filepath.EvalSymlinks(abs); err == nil {
+		return r2, true
+	}
+	return abs, true
+}
+
+// resolveLogicalPath mirrors Python pathlib's Path(p).resolve() (strict=False):
+// symlinks are followed before ".." through the OS on the deepest existing
+// prefix, and any non-existent trailing segments are joined onto it.
+func resolveLogicalPath(p string) (string, error) {
+	if resolved, ok := evalAbs(p); ok {
+		return resolved, nil
+	}
+	root, parts := parseLogicalPath(p)
+	for cut := len(parts) - 1; cut >= 0; cut-- {
+		prefix := formatLogicalPath(root, parts[:cut]).String()
+		if abs, ok := evalAbs(prefix); ok {
+			segs := append([]string{abs}, parts[cut:]...)
+			return filepath.Join(segs...), nil
+		}
+	}
+	return filepath.Abs(p)
+}
+
 // ResolvedCore returns the symlink-resolved path of the core executable, or
 // "" when CorePath cannot be resolved (for example, a missing core). This is
 // the Cellar identity on Homebrew while CorePath keeps the opt spelling.
 func (p InstallPaths) ResolvedCore() string {
-	real, err := filepath.EvalSymlinks(p.CorePath)
-	if err != nil {
-		return ""
+	if abs, ok := evalAbs(p.CorePath); ok {
+		return abs
 	}
-	abs, err := filepath.Abs(real)
-	if err != nil {
-		return ""
-	}
-	return abs
+	return ""
 }
 
 // CoreStamp returns the cache-invalidation stamp for the core executable:
