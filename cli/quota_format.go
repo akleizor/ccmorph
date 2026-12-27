@@ -42,23 +42,18 @@ func notServedAdvice(model, name, typ string) string {
 
 // listingAdvice names the command that answers what a profile's route carries
 // (#449). `ccmorph models` refuses a sub or token profile, and so does
-// `ccmorph probe` (#390): their model is chosen through set's picker.
-// A provider's listing is not readable with the profile's own credentials, so
-// its probe — which records what the route serves — is the command that answers.
+// `ccmorph models probe` (#390): their model is chosen through set's picker.
+// API-key and provider profiles both answer `ccmorph models <name>`.
 // noModelList's advice line reads it too (#562), so this policy lives here alone.
 func listingAdvice(name, typ string) string {
 	switch typ {
-	case "provider":
-		return "ccmorph models probe " + name
 	case "sub", "token":
 		return "ccmorph set " + name + " model -i"
 	}
 	return "ccmorph models " + name
 }
 
-// unlistedWarningText is the sentence itself. A provider's listing is not
-// readable with the profile's own credentials, so its advice is the probe that
-// records what the route serves.
+// unlistedWarningText is the sentence itself.
 func unlistedWarningText(model, name, typ string) string {
 	return "'" + model + "' is not listed by " + name + "; the limit is saved for when it appears. Check the listing with: " + listingAdvice(name, typ)
 }

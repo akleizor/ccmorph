@@ -423,7 +423,7 @@ Subcommand:
   ccmorph doctor check <profile> <model> [--json]
     Ask one model whether it answers right now (one output token).
     See: ccmorph doctor check --help`},
-	"models": {"ccmorph models [profile] [--filtered|--filtered-json]", `List models from an API-key endpoint. Omit the profile to choose one.
+	"models": {"ccmorph models [profile] [--filtered|--filtered-json]", `List models from an API-key or provider profile. Omit the profile to choose one.
 --filtered applies profile exclusions; --filtered-json returns JSON.
 
 Subcommands:
