@@ -53,7 +53,7 @@ done`)
 		"HOME="+home,
 		"AGY_SERVE_HELPER=1",
 		"CCMORPH_BRIDGE_KEY=test-key",
-		"AGY_SERVE_ARGS=" + strings.Join([]string{"--port", "0", "--tmp", tmp, "--agy", agy}, "\n"),
+		"AGY_SERVE_ARGS="+strings.Join([]string{"--port", "0", "--tmp", tmp, "--agy", agy}, "\n"),
 	)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
