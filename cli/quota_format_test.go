@@ -136,7 +136,7 @@ func TestNotServedAdviceIsOneSentenceNamingTheListingCommand(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ typ, want string }{
 		{"apikey", "m-1 is not served by gw. Run: ccmorph models gw"},
-		{"provider", "m-1 is not served by gw. Run: ccmorph models probe gw"},
+		{"provider", "m-1 is not served by gw. Run: ccmorph models gw"},
 		{"sub", "m-1 is not served by gw. Run: ccmorph set gw model -i"},
 		{"token", "m-1 is not served by gw. Run: ccmorph set gw model -i"},
 		{"", "m-1 is not served by gw. Run: ccmorph models gw"},
@@ -156,7 +156,7 @@ func TestNotServedAdviceIsOneSentenceNamingTheListingCommand(t *testing.T) {
 func TestListingAdviceNamesTheCommandPerRoute(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ typ, want string }{
-		{"provider", "ccmorph models probe p"},
+		{"provider", "ccmorph models p"},
 		{"sub", "ccmorph set p model -i"},
 		{"token", "ccmorph set p model -i"},
 		{"apikey", "ccmorph models p"},
@@ -178,7 +178,7 @@ func TestUnlistedWarningTextIsTheSentenceWithItsAdvice(t *testing.T) {
 	t.Parallel()
 	const head = "'x-model' is not listed by p; the limit is saved for when it appears. Check the listing with: "
 	for _, tc := range []struct{ typ, advice string }{
-		{"provider", "ccmorph models probe p"},
+		{"provider", "ccmorph models p"},
 		{"sub", "ccmorph set p model -i"},
 		{"token", "ccmorph set p model -i"},
 		{"apikey", "ccmorph models p"},
