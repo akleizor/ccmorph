@@ -254,7 +254,7 @@ func (s *EnvSession) ProfileEnv(ctx context.Context, profileName, cmd string) (m
 		return nil, fmt.Errorf("ccmorph %s %s failed: %s", cmd, profileName, strings.TrimSpace(res.Stderr))
 	}
 	out := make(map[string]string)
-	for _, line := range pySplitLines(res.Stdout) {
+	for _, line := range splitLines(res.Stdout) {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			out[k] = v
 		}
@@ -305,9 +305,9 @@ func (s *EnvSession) PluginDirs(ctx context.Context, env map[string]string) (str
 	if err != nil {
 		return "", fmt.Errorf("ccmorph-core cli _plugin_dirs failed: %w", err)
 	}
-	trimmed := pyStrip(res.Stdout)
+	trimmed := strings.TrimSpace(res.Stdout)
 	if res.ExitCode != 0 || trimmed == "" {
-		detail := pyStrip(res.Stderr)
+		detail := strings.TrimSpace(res.Stderr)
 		if detail == "" {
 			detail = fmt.Sprintf("%d", res.ExitCode)
 		}

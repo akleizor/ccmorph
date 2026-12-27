@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Default numeric settings matching ccmorph-rc-hosts.
@@ -86,14 +87,25 @@ type ConfigLine struct {
 	Clean string
 }
 
-// ConfigLines applies the one rc-hosts line rule: split using Python's
-// str.splitlines(), cut at the first `#`, and trim using Python's str.strip().
+// splitLines splits text on LF, CRLF, or CR without keeping a trailing empty
+// element after a final line break.
+func splitLines(s string) []string {
+	if s == "" {
+		return nil
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.TrimSuffix(s, "\n")
+	return strings.Split(s, "\n")
+}
+
+// ConfigLines splits text into lines, strips `#` comments, and trims whitespace.
 func ConfigLines(text string) []ConfigLine {
-	raws := pySplitLines(text)
+	raws := splitLines(text)
 	out := make([]ConfigLine, len(raws))
 	for i, raw := range raws {
 		head, _, _ := strings.Cut(raw, "#")
-		out[i] = ConfigLine{Raw: raw, Clean: pyStrip(head)}
+		out[i] = ConfigLine{Raw: raw, Clean: strings.TrimSpace(head)}
 	}
 	return out
 }
@@ -104,7 +116,7 @@ func SettingText(line, prefix string) string {
 	if !strings.HasPrefix(line, prefix) {
 		return ""
 	}
-	return pyStrip(line[len(prefix):])
+	return strings.TrimSpace(line[len(prefix):])
 }
 
 // SettingValues returns every non-empty value for setting id under ConfigLines.
@@ -374,27 +386,8 @@ func hasAnyPrefix(s string, prefixes []string) bool {
 	return false
 }
 
-// pyFields splits s on runs of Python whitespace (matching str.split()).
-func pyFields(s string) []string {
-	var fields []string
-	start := -1
-	for i, r := range s {
-		if isPySpace(r) {
-			if start >= 0 {
-				fields = append(fields, s[start:i])
-				start = -1
-			}
-		} else if start < 0 {
-			start = i
-		}
-	}
-	if start >= 0 {
-		fields = append(fields, s[start:])
-	}
-	return fields
-}
+func pyFields(s string) []string { return strings.Fields(s) }
 
-// extractInlineRoute mirrors Python `re.search(r"route=(\S+)", rest)`.
 func extractInlineRoute(rest string) string {
 	idx := strings.Index(rest, "route=")
 	if idx < 0 {
@@ -404,14 +397,10 @@ func extractInlineRoute(rest string) string {
 	if tail == "" {
 		return ""
 	}
-	end := len(tail)
-	for i, r := range tail {
-		if isPySpace(r) {
-			end = i
-			break
-		}
+	if end := strings.IndexFunc(tail, unicode.IsSpace); end >= 0 {
+		return tail[:end]
 	}
-	return tail[:end]
+	return tail
 }
 
 // ParseHostsConfig parses rc-hosts config text into {canonical folder: HostSpec},
@@ -432,7 +421,7 @@ func ParseHostsConfig(text string, logf func(string, ...any)) map[string]HostSpe
 			continue
 		}
 		if strings.HasPrefix(line, "route=") {
-			defaultRoute = pyStrip(line[len("route="):])
+			defaultRoute = strings.TrimSpace(line[len("route="):])
 			continue
 		}
 		if hasAnyPrefix(line, prefixes) {

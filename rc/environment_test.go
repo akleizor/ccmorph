@@ -114,7 +114,7 @@ func TestEnvProfileEnvAndResolveRoute(t *testing.T) {
 			seenCmds = append(seenCmds, strings.Join(args, " "))
 			return CoreResult{
 				Stdout: "ANTHROPIC_BASE_URL=http://127.0.0.1:9999\r\n" +
-					"TOKEN=a=b=c\u2028" +
+					"TOKEN=a=b=c\n" +
 					"IGNORED_LINE_WITHOUT_EQ\n" +
 					"CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0\n",
 			}, nil
