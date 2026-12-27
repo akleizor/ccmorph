@@ -24,11 +24,9 @@ const (
 	sizingWorkers = 8
 )
 
-var validationWindow = regexpMust(`(?i)(?:max_model_len|max_total_tokens|maximum context length is)\D{0,20}(\d[\d,]*)`)
+var validationWindow = regexp.MustCompile(`(?i)(?:max_model_len|max_total_tokens|maximum context length is)\D{0,20}(\d[\d,]*)`)
 
-// retryLater reports an HTTP status that defers a request instead of judging
-// it: a timeout (408, 504), a rate limit (429), or an overloaded or unreachable
-// upstream (502, 503). Such a reply says nothing about the model (#775).
+// retryLater identifies HTTP replies that do not constitute a model verdict.
 func retryLater(code int) bool {
 	switch code {
 	case 408, 429, 502, 503, 504:
@@ -37,45 +35,29 @@ func retryLater(code int) bool {
 	return false
 }
 
-type shape struct {
-	name, path string
-	headers    func(key string) [][2]string
+var validationShapes = []struct {
+	path, stop string
+	anthropic  bool
+}{
+	{"/v1/messages", "stop_sequences", true},
+	{"/v1/chat/completions", "stop", false},
 }
 
-var shapes = []shape{
-	{"anthropic", "/v1/messages", func(k string) [][2]string {
-		return [][2]string{{"x-api-key", k}, {"anthropic-version", "2023-06-01"}}
-	}},
-	{"openai", "/v1/chat/completions", func(k string) [][2]string {
-		return [][2]string{{"Authorization", "Bearer " + k}}
-	}},
-}
-
-// ValidationWindow is the window a gateway states when it refuses an impossible
-// max_tokens. The request is rejected at validation, before any generation, and
-// many servers (vLLM behind most internal gateways) name the model's total
-// length in that refusal. answered reports whether the gateway judged the
-// request: it accepted it, or replied with a status other than a retry-later one
-// (408, 429, 502, 503, 504). A transport error, a request deadline, the caller's
-// cancellation or a retry-later reply states nothing and is not a verdict (#775).
+// ValidationWindow looks for an explicit size in a gateway validation refusal.
+// answered excludes transport failures and retry-later statuses unless they
+// state a size. Provider-bridge callers must not use this probe.
 func ValidationWindow(ctx context.Context, base, key, model string, op Opener, timeout time.Duration) (window int64, answered bool) {
 	op = pick(op)
-	for _, sh := range shapes {
-		body := obj{}
-		body["model"] = model
-		body["max_tokens"] = oversizedMaxTokens
-		msg := obj{}
-		msg["role"] = "user"
-		msg["content"] = "hi"
-		body["messages"] = []any{msg}
-		stop := "stop"
-		if sh.name == "anthropic" {
-			stop = "stop_sequences"
+	body := obj{"model": model, "max_tokens": oversizedMaxTokens,
+		"messages": []obj{{"role": "user", "content": "hi"}}}
+	for _, sh := range validationShapes {
+		body[sh.stop] = []string{"\n\n"}
+		headers := [][2]string{bearerHeader(key)}
+		if sh.anthropic {
+			headers = [][2]string{apiKeyHeader(key), anthropicVersion}
 		}
-		body[stop] = []any{"\n\n"}
-		headers := append([][2]string{{"content-type", "application/json"}}, sh.headers(key)...)
-		_, err := op.Open(ctx, Request{Method: "POST", URL: APIURL(base, sh.path), Header: headers,
-			Body: []byte(jsonString(body))}, timeout)
+		_, err := op.Open(ctx, jsonPOST(APIURL(base, sh.path), body, headers), timeout)
+		delete(body, sh.stop)
 		if err == nil {
 			return 0, true // accepted: nothing stated, nothing more to ask
 		}
@@ -96,8 +78,6 @@ func ValidationWindow(ctx context.Context, base, key, model string, op Opener, t
 	return 0, answered
 }
 
-func regexpMust(s string) *regexp.Regexp { return regexp.MustCompile(s) }
-
 func parseCount(s string) (int64, bool) {
 	n, err := strconv.ParseInt(strings.ReplaceAll(s, ",", ""), 10, 64)
 	return n, err == nil && n > 0
@@ -107,51 +87,41 @@ var unicodeGT = strings.NewReplacer(`\u003e`, ">")
 
 // RecentlyMissed reports whether a dated miss is still inside the retry window.
 func RecentlyMissed(day, today string) bool {
-	d, ok1 := parseDay(day)
-	t, ok2 := parseDay(today)
-	if !ok1 || !ok2 {
-		return false
-	}
-	return int(t.Sub(d).Hours()/24) < missRetryDays
+	d, de := time.Parse(time.DateOnly, day)
+	t, te := time.Parse(time.DateOnly, today)
+	return de == nil && te == nil && int(t.Sub(d).Hours()/24) < missRetryDays
 }
 
-func parseDay(s string) (time.Time, bool) {
-	t, err := time.Parse("2006-01-02", s)
-	return t, err == nil
-}
-
-// sized is one model's outcome from the sizing pass. answered says the pass
-// reached a verdict for it — a size, an answer naming none, or a mode where no
-// probe may ask (a provider bridge). A lookup the caller's deadline or the
-// probe's own request deadline cut short has answered false and must not become
-// a dated miss (#775).
+// An unanswered lookup cannot become a dated miss.
 type sized struct {
-	model         string
-	value         int64
-	stated        int64
-	source        obj
-	declared      bool
-	fromCatalogue bool
-	answered      bool
+	model    string
+	value    int64
+	source   obj
+	answered bool
 }
 
-// collectSizes turns the workers' outcomes into the save's tables. A model
-// without a size becomes a dated miss only when the pass reached a verdict for
-// it; a cancelled lookup stays unsized and unrecorded, so the next launch asks
-// again (#775).
+// Discovery and launch prefer fresh gateway declarations to catalogue estimates.
+func metadataSize(ctx context.Context, model, owner string, declared map[string]int64, cache *Cache, timeout time.Duration) sized {
+	if n, ok := declared[model]; ok {
+		return sized{model: model, value: n}
+	}
+	if found := CatalogueLookup(ctx, model, owner, cache, timeout); found != nil {
+		return sized{model: model, value: found.Value, source: catalogueTag(found)}
+	}
+	return sized{model: model}
+}
+
 func collectSizes(results []sized, today string) (values map[string]int64, sources map[string]obj, missed map[string]string) {
 	values = map[string]int64{}
 	sources = map[string]obj{}
 	missed = map[string]string{}
 	for _, r := range results {
 		switch {
-		case r.declared:
+		case r.value > 0:
 			values[r.model] = r.value
-		case r.fromCatalogue:
-			values[r.model] = r.value
-			sources[r.model] = r.source
-		case r.stated > 0:
-			values[r.model] = r.stated
+			if r.source != nil {
+				sources[r.model] = r.source
+			}
 		case r.answered:
 			missed[r.model] = today
 		}
@@ -159,13 +129,8 @@ func collectSizes(results []sized, today string) (values map[string]int64, sourc
 	return values, sources, missed
 }
 
-// SizeListing sizes, before launch, every listed model this profile has no
-// limit for yet. The listing is the one launch already fetched, so a launch
-// where every model is known costs a local comparison and nothing else. A model
-// the gateway added since gets its declared size, else a models.dev estimate,
-// else — when the pass reached a verdict — a dated miss that stops the lookup
-// repeating for a week. Silent by design: the outcome goes to the log, never to
-// the person launching.
+// SizeListing fills gaps in the already-fetched listing before launch. It logs
+// results and records a retry date only for completed lookups without a size.
 func SizeListing(ctx context.Context, log io.Writer, profile, body, base, key string, op Opener) int {
 	doc, err := parseJSON([]byte(body))
 	if err != nil {
@@ -188,34 +153,19 @@ func SizeListing(ctx context.Context, log io.Writer, profile, body, base, key st
 	rows := ListingRows(data)
 	fields := snap.Fields
 	expected := snap.ID
-	discDoc := discoveredDoc(fields)
-	known := valuesOf(discDoc)
-	for m := range ManualValues(fields) {
-		known[m] = 0
-	}
-	excluded := map[string]bool{}
-	for _, m := range strings.Split(fields["excluded_models"], ",") {
-		excluded[m] = true
-	}
-	today := time.Now().UTC().Format("2006-01-02")
-	misses := missesOf(discDoc)
+	discovered := ParseDiscovered(fields)
+	known := discovered.Values
+	maps.Copy(known, ManualValues(fields))
+	today := time.Now().UTC().Format(time.DateOnly)
+	excluded := excludedIDs(fields)
 	var todo []obj
 	for _, row := range rows {
-		id, _ := asStr(getv(row, "id"))
-		if !ValidModel(id) || excluded[id] {
+		id, _ := row["id"].(string)
+		if !ValidModel(id) || excluded[id] || RecentlyMissed(discovered.Misses[id], today) {
 			continue
 		}
-		if day, ok := misses[id]; ok && RecentlyMissed(day, today) {
-			continue
-		}
-		covered := false
-		for pattern := range known {
-			if glob(id, pattern) {
-				covered = true
-				break
-			}
-		}
-		if !covered {
+		// Launch filters listing IDs as served; manual globs also suppress fetches.
+		if _, covered := windowKey(known, id); !covered {
 			todo = append(todo, row)
 		}
 	}
@@ -228,7 +178,7 @@ func SizeListing(ctx context.Context, log io.Writer, profile, body, base, key st
 	declared, pending := ProviderWindows(ctx, DeclaredSizes(todo), todo, fields, to, cache)
 	var rest []obj
 	for _, row := range todo {
-		if id, _ := asStr(getv(row, "id")); !pending[id] { // retried next launch
+		if id, _ := asStr(row["id"]); !pending[id] { // retried next launch
 			rest = append(rest, row)
 		}
 	}
@@ -242,20 +192,14 @@ func SizeListing(ctx context.Context, log io.Writer, profile, body, base, key st
 	work := make(chan int, len(rest))
 	var wg sync.WaitGroup
 	for range min(sizingWorkers, len(rest)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range work {
 				row := rest[i]
+				model, _ := row["id"].(string)
+				owner, _ := row["owned_by"].(string)
 				r := &results[i]
-				r.model, _ = asStr(getv(row, "id"))
-				if v, ok := declared[r.model]; ok {
-					r.declared, r.value, r.answered = true, v, true
-					continue
-				}
-				ownedBy, _ := asStr(getv(row, "owned_by"))
-				if found := CatalogueLookup(ctx, r.model, ownedBy, cache, to); found != nil {
-					r.fromCatalogue, r.value, r.source, r.answered = true, found.Value, catalogueTag(found), true
+				*r = metadataSize(ctx, model, owner, declared, cache, to)
+				if r.value > 0 {
 					continue
 				}
 				// A provider bridge answers from the user's subscription, and a probe it
@@ -269,12 +213,12 @@ func SizeListing(ctx context.Context, log io.Writer, profile, body, base, key st
 					// The probe reports whether it got an answer at all: a request that
 					// timed out on its own deadline or was cancelled stated nothing and
 					// must not become a miss (#775).
-					r.stated, r.answered = validationWindowFn(ctx, base, key, r.model, op, to)
+					r.value, r.answered = validationWindowFn(ctx, base, key, r.model, op, to)
 				}
 				// With no route there was nothing to ask, so there is no verdict: the
 				// model stays unsized and unrecorded for a launch that has a route.
 			}
-		}()
+		})
 	}
 	for i := range rest {
 		work <- i
@@ -305,85 +249,3 @@ func SizeListing(ctx context.Context, log io.Writer, profile, body, base, key st
 }
 
 var validationWindowFn = ValidationWindow
-
-// Commit gives each profile its own write: no shared registry or cross-profile fallback.
-func Commit(ctx context.Context, values map[string]int64, baseline map[string]int64, identities map[string]*Identity, sources map[string]obj) (code int, cut bool) {
-	grouped := map[string]map[string]int64{}
-	groupedSources := map[string]map[string]obj{}
-	changes := map[string]map[string]int64{}
-	var order []string
-	for _, scoped := range slices.Sorted(maps.Keys(values)) {
-		value := values[scoped]
-		profile, model, _ := strings.Cut(scoped, ":")
-		if grouped[profile] == nil {
-			grouped[profile] = map[string]int64{}
-			order = append(order, profile)
-		}
-		grouped[profile][model] = value
-		if b, ok := baseline[scoped]; !ok || b != value {
-			if changes[profile] == nil {
-				changes[profile] = map[string]int64{}
-			}
-			changes[profile][model] = value
-		}
-		if tag := sources[scoped]; tag != nil {
-			if groupedSources[profile] == nil {
-				groupedSources[profile] = map[string]obj{}
-			}
-			groupedSources[profile][model] = tag
-		}
-	}
-	failed := false
-	for _, profile := range order {
-		if ctx.Err() != nil {
-			return 1, true
-		}
-		models := grouped[profile]
-		expected := identities[profile]
-		saved, err := false, error(nil)
-		if expected != nil {
-			saved, err = SaveDiscoveredCtx(ctx, profile, models, expected, true, groupedSources[profile], nil)
-		}
-		if err != nil {
-			fmt.Fprintf(stderr, "ccmorph: %s\n", err)
-			return 1, false
-		}
-		if !saved {
-			if ctx.Err() != nil {
-				return 1, true
-			}
-			wrapLine(stderr, fmt.Sprintf("%s: changed during discovery; its context window sizes were not saved", profile), "", "  ")
-			failed = true
-			continue
-		}
-		// "wrote 1 context entries to gateway.conf" answers a question nobody has;
-		// say what is different from before the command ran.
-		changed := changes[profile]
-		if len(changed) == 0 {
-			wrapLine(stderr, fmt.Sprintf("%s: found context window sizes for %s; all were already saved.",
-				profile, plural(len(models), "model")), "", "  ")
-			continue
-		}
-		wrapLine(stderr, fmt.Sprintf("%s: found context window sizes for %s; %d saved for new sessions:",
-			profile, plural(len(models), "model"), len(changed)), "", "  ")
-		for _, model := range slices.Sorted(maps.Keys(changed)) {
-			note := ""
-			if _, tagged := groupedSources[profile][model]; tagged {
-				note = "  (catalogue estimate)"
-			}
-			row := fmt.Sprintf("  %s %s%s", pad(model, 30), padLeft(Commas(changed[model]), 11), note)
-			if cells(row) <= reportWidth {
-				fmt.Fprintln(stderr, row)
-				continue
-			}
-			// A model id too long for the row goes on its own line, with its
-			// size and provenance under it, so the id is never split.
-			fmt.Fprintln(stderr, "  "+model)
-			fmt.Fprintln(stderr, "    "+Commas(changed[model])+note)
-		}
-	}
-	if failed {
-		return 1, false
-	}
-	return 0, false
-}

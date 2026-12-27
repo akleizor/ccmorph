@@ -12,9 +12,7 @@ import (
 	"unicode"
 )
 
-// reportWidth is the width the probe's report wraps to. ccmorph-core has no
-// terminal to ask, and 80 is the narrowest terminal a reader is likely to use,
-// so every line fits there and on any wider one.
+// reportWidth is the report's terminal-cell budget.
 const reportWidth = 80
 
 // plural is "1 model" and "3 models".
@@ -25,9 +23,7 @@ func plural(n int, word string) string {
 	return fmt.Sprintf("%d %ss", n, word)
 }
 
-// wideRanges are the East Asian Wide (W) and Fullwidth (F) code points, which
-// take two terminal cells each: the scripts and forms a model id, a profile
-// name or a report sentence can carry.
+// wideRanges covers East Asian wide and fullwidth terminal glyphs.
 var wideRanges = [][2]rune{
 	{0x1100, 0x115F},   // Hangul Jamo initial consonants
 	{0x2E80, 0x303E},   // CJK radicals, Kangxi, CJK symbols and punctuation
@@ -70,10 +66,7 @@ func wide(r rune) bool {
 	return false
 }
 
-// cells is how many terminal cells s takes: an East Asian wide or fullwidth
-// rune takes two, a combining mark none, every other rune one. The report's
-// wrapping and columns measure this, so a CJK model id keeps them aligned; a
-// rune count made such a line twice as wide as the terminal (#449).
+// cells counts wide runes twice and combining marks zero times.
 func cells(s string) int {
 	n := 0
 	for _, r := range s {
@@ -88,9 +81,7 @@ func cells(s string) int {
 	return n
 }
 
-// wrapLine writes text as lines no wider than reportWidth cells. It breaks
-// only at spaces, so no word is split, and starts continuations with cont. A
-// word longer than the line stays whole on a line of its own.
+// wrapLine breaks at spaces and leaves a too-long word on its own line.
 func wrapLine(w io.Writer, text, first, cont string) {
 	words := strings.Fields(text)
 	if len(words) == 0 {
@@ -109,9 +100,7 @@ func wrapLine(w io.Writer, text, first, cont string) {
 	fmt.Fprintln(w, line)
 }
 
-// ReportUnresolved says, under the profile's name, what the run looked for and
-// did not find, then how to give those models a window. A model with no size
-// still runs at Claude Code's default, so this is a result, not a failure.
+// ReportUnresolved explains metadata gaps and the manual override.
 func ReportUnresolved(w io.Writer, profile string, models []string) {
 	wrapLine(w, fmt.Sprintf("%s: looked for context window sizes for %s and found none:",
 		profile, plural(len(models), "model")), "", "  ")
@@ -133,28 +122,22 @@ func ReportUnresolved(w io.Writer, profile string, models []string) {
 
 }
 
-// reportNotes prints the notes every tried profile collected, in the report's
-// per-profile words. It is for an exit that never reaches reportProfiles: a
-// cancelled or timed-out run still names what it had found so far (#554). A
-// note about the whole run was printed as it happened and is not repeated.
+// reportNotes prints partial profile results on an early exit.
 func reportNotes(w io.Writer, tried []string, notes []Note) {
 	for _, profile := range tried {
 		printProfileNotes(w, profile, notes)
 	}
 }
 
-// printProfileNotes prints one profile's notes, grouped by reason, then the
-// models it could not size and how to size them. It reports whether it printed
-// anything.
+// printProfileNotes groups a profile's notes by reason and reports if it printed any.
 func printProfileNotes(w io.Writer, profile string, notes []Note) bool {
-	printed := false
 	var order []string
 	subjects := map[string][]string{}
 	for _, n := range notes {
-		if n.Profile != profile || n.Reason == Unresolved {
+		if n.Profile != profile {
 			continue
 		}
-		if _, ok := subjects[n.Reason]; !ok {
+		if _, ok := subjects[n.Reason]; !ok && n.Reason != Unresolved {
 			order = append(order, n.Reason)
 		}
 		subjects[n.Reason] = append(subjects[n.Reason], n.Subject)
@@ -175,32 +158,17 @@ func printProfileNotes(w io.Writer, profile string, notes []Note) bool {
 		default:
 			wrapLine(w, profile+": "+names[0]+": "+reason, "", "  ")
 		}
-		printed = true
 	}
-	var unknown []string
-	seen := map[string]bool{}
-	for _, n := range notes {
-		if n.Profile == profile && n.Reason == Unresolved && !seen[n.Subject] {
-			seen[n.Subject] = true
-			unknown = append(unknown, n.Subject)
-		}
-	}
+	unknown := subjects[Unresolved]
 	if len(unknown) > 0 {
 		sort.Strings(unknown)
-		ReportUnresolved(w, profile, unknown)
-		printed = true
+		ReportUnresolved(w, profile, slices.Compact(unknown))
 	}
-	return printed
+	return len(subjects) > 0
 }
 
-// reportProfiles prints one result group per profile, in the order the run
-// tried them, each starting with the profile's name. Notes about the whole run
-// (no profile) were printed as they happened and are not repeated here.
-//
-// sized counts the profile's models with a window. checked is nil for a run
-// that saved its values (Commit already gave each profile its summary) and
-// holds, per profile, how many values would change for --check, which saves
-// nothing and so must say its own result.
+// reportProfiles groups results in attempted order. checked is nil on save
+// because Commit printed the sized profiles already.
 func reportProfiles(w io.Writer, tried []string, notes []Note, sized, checked map[string]int) {
 	for _, profile := range tried {
 		printed := printProfileNotes(w, profile, notes)
@@ -220,12 +188,9 @@ func reportProfiles(w io.Writer, tried []string, notes []Note, sized, checked ma
 			}
 			continue
 		}
-		if printed {
-			// Notes already say what this profile's run was; there is no result
-			// line left to print.
-			continue
+		if !printed {
+			wrapLine(w, profile+": found no models to look up.", "", "  ")
 		}
-		wrapLine(w, profile+": found no models to look up.", "", "  ")
 	}
 }
 
@@ -275,9 +240,9 @@ func (result Run) Finish(sigctx context.Context, checkOnly bool, stdout, errw io
 		changed := map[string]int{}
 		for _, k := range slices.Sorted(maps.Keys(result.Values)) {
 			v := result.Values[k]
-			if b, ok := baseline[k]; !ok || b != v {
+			if windowChanged(baseline, k, v) {
 				before := "None"
-				if ok {
+				if b, ok := baseline[k]; ok {
 					before = fmt.Sprint(b)
 				}
 				fmt.Fprintf(stdout, "DRIFT %s: %s -> %d\n", k, before, v)
@@ -327,4 +292,99 @@ func (result Run) Finish(sigctx context.Context, checkOnly bool, stdout, errw io
 		return 1
 	}
 	return 0
+}
+
+func pad(s string, width int) string {
+	if n := cells(s); n < width {
+		return s + strings.Repeat(" ", width-n)
+	}
+	return s
+}
+
+func padLeft(s string, width int) string {
+	if n := cells(s); n < width {
+		return strings.Repeat(" ", width-n) + s
+	}
+	return s
+}
+
+// Commit gives each profile its own write: no shared registry or cross-profile fallback.
+func Commit(ctx context.Context, values map[string]int64, baseline map[string]int64, identities map[string]*Identity, sources map[string]obj) (code int, cut bool) {
+	type batch struct {
+		models, changes map[string]int64
+		tags            map[string]obj
+	}
+	grouped := map[string]*batch{}
+	var order []string
+	for _, scoped := range slices.Sorted(maps.Keys(values)) {
+		value := values[scoped]
+		profile, model, _ := strings.Cut(scoped, ":")
+		b := grouped[profile]
+		if b == nil {
+			b = &batch{map[string]int64{}, map[string]int64{}, map[string]obj{}}
+			grouped[profile] = b
+			order = append(order, profile)
+		}
+		b.models[model] = value
+		if windowChanged(baseline, scoped, value) {
+			b.changes[model] = value
+		}
+		if tag := sources[scoped]; tag != nil {
+			b.tags[model] = tag
+		}
+	}
+	failed := false
+	for _, profile := range order {
+		if ctx.Err() != nil {
+			return 1, true
+		}
+		b := grouped[profile]
+		saved, err := SaveDiscoveredCtx(ctx, profile, b.models, identities[profile], true, b.tags, nil)
+		if err != nil {
+			fmt.Fprintf(stderr, "ccmorph: %s\n", err)
+			return 1, false
+		}
+		if !saved {
+			if ctx.Err() != nil {
+				return 1, true
+			}
+			wrapLine(stderr, fmt.Sprintf("%s: changed during discovery; its context window sizes were not saved", profile), "", "  ")
+			failed = true
+			continue
+		}
+		// "wrote 1 context entries to gateway.conf" answers a question nobody has;
+		// say what is different from before the command ran.
+		changed := b.changes
+		if len(changed) == 0 {
+			wrapLine(stderr, fmt.Sprintf("%s: found context window sizes for %s; all were already saved.",
+				profile, plural(len(b.models), "model")), "", "  ")
+			continue
+		}
+		wrapLine(stderr, fmt.Sprintf("%s: found context window sizes for %s; %d saved for new sessions:",
+			profile, plural(len(b.models), "model"), len(changed)), "", "  ")
+		for _, model := range slices.Sorted(maps.Keys(changed)) {
+			note := ""
+			if _, tagged := b.tags[model]; tagged {
+				note = "  (catalogue estimate)"
+			}
+			row := fmt.Sprintf("  %s %s%s", pad(model, 30), padLeft(Commas(changed[model]), 11), note)
+			if cells(row) <= reportWidth {
+				fmt.Fprintln(stderr, row)
+				continue
+			}
+			// A model id too long for the row goes on its own line, with its
+			// size and provenance under it, so the id is never split.
+			fmt.Fprintln(stderr, "  "+model)
+			fmt.Fprintln(stderr, "    "+Commas(changed[model])+note)
+		}
+	}
+	if failed {
+		return 1, false
+	}
+	return 0, false
+}
+
+func windowChanged(baseline map[string]int64, key string, value int64) bool {
+	old, present := baseline[key]
+	return !present || old != value
 }

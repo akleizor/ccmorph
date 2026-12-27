@@ -33,6 +33,16 @@ type Request struct {
 	Body        []byte
 }
 
+func bearerHeader(key string) [2]string { return [2]string{"Authorization", "Bearer " + key} }
+func apiKeyHeader(key string) [2]string { return [2]string{"x-api-key", key} }
+
+var anthropicVersion = [2]string{"anthropic-version", "2023-06-01"}
+
+func jsonPOST(url string, body obj, headers [][2]string) Request {
+	return Request{Method: "POST", URL: url, Body: []byte(jsonString(body)),
+		Header: append([][2]string{{"content-type", "application/json"}}, headers...)}
+}
+
 // HTTPError reports a non-success response.
 type HTTPError struct {
 	Code int
@@ -61,11 +71,8 @@ type sameOriginClient struct{ client *http.Client }
 
 func origin(u *url.URL) string { return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) }
 
-// BuildOpener never carries the credential to another origin: Go
-// copies request headers (x-api-key included) onto a redirect, so a cross-origin
-// redirect fails as a transport error and a same-origin one is followed. It
-// reads HTTPS_PROXY/NO_PROXY from the environment, so an ambient proxy exported
-// by whatever bridge the operator runs reaches the probe unchanged.
+// BuildOpener honors the ambient proxy and refuses cross-origin redirects
+// so the HTTP client does not forward gateway credentials to a different host.
 func BuildOpener() Opener {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = http.ProxyFromEnvironment
@@ -83,10 +90,7 @@ func BuildOpener() Opener {
 	}}
 }
 
-// progress resets the idle timer whenever bytes move, so the timeout bounds
-// each wait on the socket (connect, the headers, the first body byte, every
-// read), not the whole exchange. The run's own deadline still arrives
-// through ctx and bounds the total.
+// progress resets the idle limit when bytes move; ctx bounds the whole exchange.
 type progress struct {
 	io.ReadCloser
 	timer waitTimer
@@ -110,6 +114,12 @@ func (c *sameOriginClient) Open(ctx context.Context, r Request, timeout time.Dur
 		cancel()
 	})
 	defer timer.Stop()
+	idleError := func(err error) error {
+		if idle.Load() {
+			return context.DeadlineExceeded
+		}
+		return err
+	}
 	var body io.Reader
 	if r.Body != nil {
 		body = bytes.NewReader(r.Body)
@@ -132,10 +142,7 @@ func (c *sameOriginClient) Open(ctx context.Context, r Request, timeout time.Dur
 		if errors.As(err, &ue) {
 			err = ue.Err
 		}
-		if idle.Load() {
-			err = context.DeadlineExceeded
-		}
-		return nil, err
+		return nil, idleError(err)
 	}
 	// The headers are in: that wait is over, and the first body byte gets
 	// a wait of its own, as the shim's upstream timer does.
@@ -143,10 +150,7 @@ func (c *sameOriginClient) Open(ctx context.Context, r Request, timeout time.Dur
 	defer resp.Body.Close()
 	data, err := io.ReadAll(&progress{resp.Body, timer, timeout})
 	if err != nil {
-		if idle.Load() {
-			err = context.DeadlineExceeded
-		}
-		return nil, err
+		return nil, idleError(err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &HTTPError{resp.StatusCode, data}
@@ -235,15 +239,8 @@ func DecodeHexBodies(detail string) string {
 	return detail
 }
 
-// APIURL is the one join of a base with a /v1 path (#563 — util's and the
-// adapter's spellings of it are gone): a base whose path ends in a version
-// segment (the OpenAI SDK convention, ".../v1" in either case, after every
-// trailing slash) absorbs a /v1 prefix — except /v1/messages, which is
-// appended verbatim, because Claude Code and cliproxyapi's Anthropic client
-// append it verbatim too, doubled version and all. The base is a profile's
-// validated endpoint — scheme://netloc, userinfo kept — so the shapes on
-// which the old spellings differed (a query on the base, an uppercase or
-// missing scheme) cannot reach this join.
+// APIURL absorbs /v1 when base already ends in a version segment. Messages
+// is the exception: the Anthropic clients append /v1/messages verbatim.
 func APIURL(base, path string) string {
 	trimmed := strings.TrimRight(base, "/")
 	u, err := url.Parse(trimmed)
@@ -263,24 +260,7 @@ func APIURL(base, path string) string {
 
 var versionSuffix = regexp.MustCompile(`(?i)/v[0-9]+$`)
 
-func pad(s string, width int) string {
-	if n := cells(s); n < width {
-		return s + strings.Repeat(" ", width-n)
-	}
-	return s
-}
-
-func padLeft(s string, width int) string {
-	if n := cells(s); n < width {
-		return strings.Repeat(" ", width-n) + s
-	}
-	return s
-}
-
-// Commas is printf "%'d" in an en_US-style locale: the digits grouped in
-// threes, a negative count keeping its minus before them (#562). The minus is
-// split off the formatted string, never negated out of the value: -n overflows
-// at math.MinInt64 and would print two minuses.
+// Commas groups digits in threes without negating n (which could overflow).
 func Commas(n int64) string {
 	s := fmt.Sprint(n)
 	minus := ""

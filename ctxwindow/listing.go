@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -35,11 +36,10 @@ const (
 	launchCatalogueTimeout = 3
 )
 
-// Unresolved is the one reason a model can end a metadata-only run with no
-// number; the summary keys its "here is how to resolve it" block off this note.
+// Unresolved is the reason for a completed metadata-only lookup with no size.
 const Unresolved = "no size published by the gateway, and no catalogue entry for this model id"
 
-// probeShareDir is a var so tests can point it at a fixture. It follows CCMORPH_LIB_DIR; the resolver's ShareDir follows the executable (shortcut: two roots kept to preserve both commands' behaviour, unify when one is chosen).
+// probeShareDir follows CCMORPH_LIB_DIR, unlike the resolver's executable-relative ShareDir.
 var probeShareDir = func() string { return filepath.Join(paths.LibDir(), "..", "share") }
 
 func asObj(v val) obj { o, _ := v.(map[string]any); return o }
@@ -87,11 +87,7 @@ func parseDict(b []byte) obj {
 	return asObj(v)
 }
 
-// ListingVerdict is what one /v1/models reply says about the endpoint's model
-// list. Only a data list — empty or not — is the endpoint's own answer;
-// anything else is no listing at all, never a confident "serves nothing".
-// Every reader of the reply shape answers from this one verdict (#558, #695,
-// #747).
+// ListingVerdict distinguishes the endpoint's list (even empty) from other replies.
 type ListingVerdict int
 
 const (
@@ -154,14 +150,12 @@ func ListingRows(data val) []obj {
 		if row == nil {
 			continue
 		}
-		id, ok := asStr(getv(row, "id"))
+		id, ok := asStr(row["id"])
 		if !ok || id == "" {
 			continue
 		}
-		if caps := asObj(getv(row, "capabilities")); caps != nil {
-			if b, ok := getv(caps, "chat_completion").(bool); ok && !b {
-				continue
-			}
+		if chat, ok := asObj(row["capabilities"])["chat_completion"].(bool); ok && !chat {
+			continue
 		}
 		c := maps.Clone(row)
 		c["id"] = RealID(id)
@@ -170,21 +164,16 @@ func ListingRows(data val) []obj {
 	return rows
 }
 
-func getv(o obj, k string) val { return o[k] }
-
 // DeclaredSizes reads explicit limits; equal values are not evidence of fabrication.
 func DeclaredSizes(rows []obj) map[string]int64 {
 	out := map[string]int64{}
 	for _, row := range rows {
-		id, ok := asStr(getv(row, "id"))
+		id, ok := asStr(row["id"])
 		if !ok || id == "" {
 			continue
 		}
-		for _, f := range DeclaredFields {
-			if n, ok := asPosInt(getv(row, f)); ok {
-				out[id] = n
-				break
-			}
+		if n, ok := stated(row); ok {
+			out[id] = n
 		}
 	}
 	return out
@@ -196,7 +185,7 @@ var numCtx = regexp.MustCompile(`(?m)^\s*num_ctx\s+([0-9]+)\s*$`)
 func ListModels(ctx context.Context, base, key string, timeout time.Duration, op Opener) ([]string, map[string]int64, []obj, error) {
 	op = pick(op)
 	body, err := op.Open(ctx, Request{Method: "GET", URL: APIURL(base, "/v1/models"), Header: [][2]string{
-		{"Authorization", "Bearer " + key}, {"x-api-key", key}, {"anthropic-version", "2023-06-01"}}}, timeout)
+		bearerHeader(key), apiKeyHeader(key), anthropicVersion}}, timeout)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -219,35 +208,20 @@ func ListModels(ctx context.Context, base, key string, timeout time.Duration, op
 	rows := ListingRows(data)
 	ids := make([]string, len(rows))
 	for i, r := range rows {
-		ids[i], _ = asStr(getv(r, "id"))
+		ids[i], _ = asStr(r["id"])
 	}
 	sizes := DeclaredSizes(rows)
 	for _, row := range rows {
-		model, _ := asStr(getv(row, "id"))
-		if _, has := sizes[model]; has || getv(row, "owned_by") != "ollama" {
+		model, _ := asStr(row["id"])
+		if _, has := sizes[model]; has || row["owned_by"] != "ollama" {
 			continue
 		}
 		// Ollama's listing identifies the protocol but omits the served num_ctx.
 		// /api/show is metadata, not generation; architectural context_length can
 		// exceed the configured window and must not substitute for num_ctx.
-		reqBody := obj{"model": model}
-		resp, err := op.Open(ctx, Request{Method: "POST", URL: strings.TrimRight(base, "/") + "/api/show",
-			Body: []byte(jsonString(reqBody)), Header: [][2]string{
-				{"content-type", "application/json"}, {"Authorization", "Bearer " + key}, {"x-api-key", key}}}, timeout)
-		if err != nil {
-			continue // Missing metadata stays unknown; never start inference.
-		}
-		show := parseDict(resp)
-		if show == nil {
-			continue
-		}
-		params, ok := asStr(getv(show, "parameters"))
-		if !ok {
-			if _, present := show["parameters"]; present {
-				continue
-			}
-			params = ""
-		}
+		show := dictOrEmpty(op.Open(ctx, jsonPOST(strings.TrimRight(base, "/")+"/api/show", obj{"model": model},
+			[][2]string{bearerHeader(key), apiKeyHeader(key)}), timeout))
+		params, _ := show["parameters"].(string)
 		if m := numCtx.FindStringSubmatch(params); m != nil {
 			if n, ok := Positive(m[1]); ok {
 				sizes[model] = n
@@ -277,10 +251,7 @@ func pyType(v val) string {
 	return "dict"
 }
 
-// openURL is the windows' transport for a catalogue GET: each wait on the
-// socket gets the budget, so a flowing transfer over a slow link finishes
-// while a stalled one times out (TestTimeoutBoundsEachWaitNotTheWholeTransfer)
-// — a launch must not lose the 5.9 MB api.json to a 3 s whole-exchange cap.
+// openURL gives catalogue downloads an idle timeout, not a whole-transfer cap.
 func openURL(ctx context.Context, url string, header [][2]string, timeout time.Duration) ([]byte, error) {
 	return pick(nil).Open(ctx, Request{Method: "GET", URL: url, Header: header}, timeout)
 }
@@ -297,16 +268,12 @@ func dictOrEmpty(body []byte, err error) obj {
 	return obj{}
 }
 
-// fetchJSONDict is a var so tests run offline. It never fails. It sends
-// modelsdev's User-Agent: models.json is a models.dev document too, and the
-// window sources just see who is asking.
+// fetchJSONDict uses the models.dev User-Agent; tests replace the transport seam.
 var fetchJSONDict = func(ctx context.Context, url string, timeout time.Duration) obj {
 	return dictOrEmpty(openURL(ctx, url, [][2]string{{"User-Agent", modelsdev.UserAgent}}, timeout))
 }
 
-// FetchCatalogue is the models.dev provider/model catalogue, or {} on any
-// failure. Always fresh, never the price book's state-dir cache: the choice
-// and its reason are modelsdev.Get's to own.
+// FetchCatalogue reads the live models.dev provider catalogue, or {} on failure.
 var FetchCatalogue = func(ctx context.Context, timeout time.Duration) obj {
 	return dictOrEmpty(modelsdev.Get(ctx, timeout, openURL))
 }
@@ -362,39 +329,26 @@ func pyStr(v val) string {
 // stderr is where progress goes; tests swap it.
 var stderr io.Writer = os.Stderr
 
-// CatalogueWindow is an exact provider+model or unambiguous bare-model catalogue
-// match. There is no family, alias or fuzzy matching: a gateway's owned_by is not
-// guaranteed to be the catalogue's provider slug, so a bare id is only trusted
-// when it is unique across the whole catalogue.
+// CatalogueWindow matches provider and model exactly or requires a unique bare ID.
 func CatalogueWindow(catalogue obj, modelID, ownedBy string) *Limit {
-	var entry obj
+	entryFor := func(provider any) obj {
+		return asObj(asObj(asObj(provider)["models"])[modelID])
+	}
 	if ownedBy != "" {
-		if prov := asObj(getv(catalogue, ownedBy)); prov != nil {
-			if exact := asObj(getv(prov, "models")); exact != nil {
-				entry = asObj(getv(exact, modelID))
-			}
+		if exact := entryFor(catalogue[ownedBy]); exact != nil {
+			return windowOf(exact)
 		}
 	}
-	if entry == nil {
-		for _, v := range catalogue {
-			prov := asObj(v)
-			if prov == nil {
-				continue
+	var entry obj
+	for _, provider := range catalogue {
+		if match := entryFor(provider); match != nil {
+			if entry != nil {
+				return nil // ambiguous across providers
 			}
-			if models := asObj(getv(prov, "models")); models != nil {
-				if e := asObj(getv(models, modelID)); e != nil {
-					if entry != nil {
-						return nil // present under 2+ providers: no confident pick
-					}
-					entry = e
-				}
-			}
-		}
-		if entry == nil {
-			return nil
+			entry = match
 		}
 	}
-	return limitWindow(getv(entry, "limit"))
+	return windowOf(entry)
 }
 
 // catalogueTag is the provenance record stored beside a catalogue-derived window.
@@ -451,67 +405,56 @@ func NewCache(launch bool) *Cache {
 }
 
 func (c *Cache) sourceTable(ctx context.Context, source obj, timeout time.Duration) map[string][2]int64 {
-	u, _ := asStr(getv(source, "url"))
-	rowsKey, _ := asStr(getv(source, "rows"))
-	idKey, _ := asStr(getv(source, "id"))
-	windowKey, _ := asStr(getv(source, "window"))
-	defaultKey, _ := asStr(getv(source, "default"))
+	u, hasURL := source["url"].(string)
+	if table, ok := c.tables[u]; ok {
+		return table
+	}
 	name := "unnamed"
-	if n, ok := source["name"]; ok {
-		name = pyStr(n)
+	if raw, ok := source["name"]; ok {
+		name = pyStr(raw)
 	}
-	slot := "source:" + u
 	down := filepath.Join(StateDir(), "cache", "window-source-"+name+".unreachable")
-	if _, ok := c.tables[slot]; !ok && c.launch {
+	table := map[string][2]int64{}
+	c.tables[u] = table
+	if c.launch {
 		if fi, err := os.Stat(down); err == nil && time.Since(fi.ModTime()).Seconds() < sourceRetrySeconds {
-			c.tables[slot] = map[string][2]int64{}
+			return table
 		}
 	}
-	if _, ok := c.tables[slot]; !ok {
-		table := map[string][2]int64{}
-		if _, isStr := asStr(getv(source, "url")); isStr {
-			rows := fetchJSONDict(ctx, u, timeout)[rowsKey]
-			list, _ := rows.([]any)
-			for _, r := range list {
-				row := asObj(r)
-				if row == nil {
-					continue
-				}
-				model, ok := asStr(getv(row, idKey))
-				if !ok {
-					continue
-				}
-				if window, ok := asPosInt(getv(row, windowKey)); ok {
-					def := int64(-1)
-					if defaultKey != "" {
-						if d, ok := anyInt(getv(row, defaultKey)); ok {
-							def = d
-						}
-					}
-					table[model] = [2]int64{def, window}
-				}
+	if hasURL {
+		rowsKey, _ := source["rows"].(string)
+		idKey, _ := source["id"].(string)
+		windowKey, _ := source["window"].(string)
+		defaultKey, _ := source["default"].(string)
+		rows, _ := fetchJSONDict(ctx, u, timeout)[rowsKey].([]any)
+		for _, raw := range rows {
+			row := asObj(raw)
+			model, hasModel := row[idKey].(string)
+			window, hasWindow := asPosInt(row[windowKey])
+			if !hasModel || !hasWindow {
+				continue
 			}
-		}
-		c.tables[slot] = table
-		if len(table) > 0 {
-			os.Remove(down)
-		} else if c.launch {
-			if os.MkdirAll(filepath.Dir(down), 0o777) == nil {
-				if f, err := os.OpenFile(down, os.O_CREATE|os.O_WRONLY, 0o666); err == nil {
-					f.Close()
-					now := time.Now()
-					os.Chtimes(down, now, now)
-				}
+			def := int64(-1)
+			if n, ok := anyInt(row[defaultKey]); defaultKey != "" && ok {
+				def = n
 			}
+			table[model] = [2]int64{def, window}
 		}
 	}
-	return c.tables[slot]
+	if len(table) > 0 {
+		os.Remove(down)
+	} else if c.launch && os.MkdirAll(filepath.Dir(down), 0o777) == nil {
+		if f, err := os.OpenFile(down, os.O_CREATE|os.O_WRONLY, 0o666); err == nil {
+			f.Close()
+			now := time.Now()
+			os.Chtimes(down, now, now)
+		}
+	}
+	return table
 }
 
-// ProviderWindows applies the window sources a profile opts into (contract:
-// share/window-sources.json). It returns the raised sizes and the models whose
-// source could not be read: those stay undecided this run, because a stored
-// bare declaration would pin them.
+// ProviderWindows raises declarations through configured window sources.
+// Unreachable sources leave affected models pending so bare limits are not pinned.
 func ProviderWindows(ctx context.Context, declared map[string]int64, rows []obj, fields map[string]string, timeout time.Duration, cache *Cache) (map[string]int64, map[string]bool) {
 	wanted := map[string]bool{}
 	for _, n := range strings.Split(fields["window_sources"], ",") {
@@ -526,9 +469,7 @@ func ProviderWindows(ctx context.Context, declared map[string]int64, rows []obj,
 	if !cache.sourcesLoaded {
 		cache.sourcesLoaded = true
 		if b, err := os.ReadFile(filepath.Join(probeShareDir(), "window-sources.json")); err == nil {
-			if doc := parseDict(b); doc != nil {
-				cache.sources, _ = getv(doc, "sources").([]any)
-			}
+			cache.sources, _ = parseDict(b)["sources"].([]any)
 		}
 	}
 	out := maps.Clone(declared)
@@ -537,41 +478,30 @@ func ProviderWindows(ctx context.Context, declared map[string]int64, rows []obj,
 		if source == nil {
 			continue
 		}
-		name, _ := asStr(getv(source, "name"))
-		ownedBy, isList := getv(source, "owned_by").([]any)
+		name, _ := asStr(source["name"])
+		ownedBy, isList := source["owned_by"].([]any)
 		if !wanted[name] || !isList {
 			continue
 		}
 		models := map[string]bool{}
 		for _, row := range rows {
-			owner := getv(row, "owned_by")
-			for _, o := range ownedBy {
-				if reflect.DeepEqual(owner, o) {
-					if id, _ := asStr(getv(row, "id")); out[id] != 0 {
-						models[id] = true
-					}
-					break
-				}
+			owner := row["owned_by"]
+			if id, _ := row["id"].(string); out[id] != 0 && slices.ContainsFunc(ownedBy, func(o any) bool {
+				return reflect.DeepEqual(owner, o)
+			}) {
+				models[id] = true
 			}
 		}
 		if len(models) == 0 {
 			continue // nothing this source speaks for: no fetch
 		}
 		table := cache.sourceTable(ctx, source, timeout)
-		if len(table) == 0 {
-			for m := range models {
-				pending[m] = true
-			}
-			continue
-		}
-		for m := range models {
-			entry, ok := table[m]
-			if !ok {
-				continue
-			}
-			cur := out[m]
-			if entry[0] != -1 && cur == entry[0] && entry[1] > cur {
-				out[m] = entry[1]
+		for model := range models {
+			switch entry, ok := table[model]; {
+			case len(table) == 0:
+				pending[model] = true
+			case ok && entry[0] != -1 && out[model] == entry[0] && entry[1] > entry[0]:
+				out[model] = entry[1]
 			}
 		}
 	}

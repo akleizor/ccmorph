@@ -430,7 +430,7 @@ func TestCatalogueTagLifecycle(t *testing.T) {
 	r := ProbeAll(context.Background(), []string{"gw"}, DefaultOptions())
 	eq(t, vals(r), map[string]int64{"gw:acme/solo": 100000})
 	tag := r.Sources["gw:acme/solo"]
-	if tag == nil || getv(tag, "source") != "catalogue" {
+	if tag == nil || tag["source"] != "catalogue" {
 		t.Fatal("untagged catalogue value")
 	}
 	v := tag["context"]
@@ -444,7 +444,7 @@ func TestCatalogueTagLifecycle(t *testing.T) {
 		t.Fatal("commit failed")
 	}
 	_, fields, _ := ReadConf(filepath.Join(dir, "gw.conf"))
-	if s, ok := ParseDiscovered(fields).Sources["acme/solo"]; !ok || getv(s, "source") != "catalogue" {
+	if s, ok := ParseDiscovered(fields).Sources["acme/solo"]; !ok || s["source"] != "catalogue" {
 		t.Fatal("tag not stored")
 	}
 
@@ -1235,7 +1235,7 @@ func TestLaunchSizesOnlyNewModelsAndRemembersMisses(t *testing.T) {
 	} else if d, _ := m["mystery-new"]; d != today {
 		t.Fatal(d)
 	}
-	if s, _ := ParseDiscovered(fields).Sources["gpt-5"]; getv(s, "source") != "catalogue" || fetches == 0 {
+	if s, _ := ParseDiscovered(fields).Sources["gpt-5"]; s["source"] != "catalogue" || fetches == 0 {
 		t.Fatal("catalogue estimate not tagged")
 	}
 	for _, line := range []string{"sized gw:declared-new 500000\n", "sized gw:gpt-5 272000 (catalogue estimate)\n", "no size for gw:mystery-new; launch fallback applies\n"} {
@@ -1417,7 +1417,7 @@ func TestSizeListingDuplicateIDsKeepListingOrderIssue603(t *testing.T) {
 		t.Fatalf("saved %d for a model listed twice; the later row's catalogue 32768 must win", w["same"])
 	}
 	_, fields, _ := ReadConf(filepath.Join(dir, "gw.conf"))
-	if s := ParseDiscovered(fields).Sources["same"]; getv(s, "source") != "catalogue" {
+	if s := ParseDiscovered(fields).Sources["same"]; s["source"] != "catalogue" {
 		t.Fatalf("provenance %v, want the later row's catalogue tag", s)
 	}
 }

@@ -1,19 +1,20 @@
-// Package ctxwindow is a model's context window: resolving it and storing it.
-// Manual context_window.<model> entries beat context_discovered metadata bound
-// to the profile's route. Resolvers and setters send no network request;
-// discovery reads gateway-declared limits from /v1/models and falls back to the
-// models.dev catalogue.
+// Package ctxwindow resolves, discovers and stores per-model context windows.
 package ctxwindow
 
 import (
+	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 
@@ -35,14 +36,11 @@ const (
 // DeclaredFields are the listing fields a gateway may use to state a window.
 var DeclaredFields = []string{"max_input_tokens", "max_context_length", "context_length", "context_window"}
 
-// ValidProfileName reports whether s may name a profile. The rule is profile's
-// one gate (#638): a name the launcher refuses is refused here too.
+// ValidProfileName uses the same profile-name gate as launch.
 func ValidProfileName(s string) bool { return profile.ValidProfileName(s) }
 
 // StateDir is where ccmorph keeps profile configuration.
-func StateDir() string {
-	return paths.ProfileRoot()
-}
+func StateDir() string { return paths.ProfileRoot() }
 
 // ProfilePath is the conf file for a profile (MODEL_WINDOW_PROFILE_CONF overrides).
 func ProfilePath(profile string) (string, error) {
@@ -63,19 +61,26 @@ func profilePath(name string) string {
 // ReadConf returns the conf text and its key=value fields, merging the
 // profile's models.json sidecar into context_discovered when not inline.
 func ReadConf(path string) (string, map[string]string, error) {
-	if paths.IsSymlink(path) {
-		return "", nil, errors.New("profile configuration must not be a symlink")
+	f, err := openConf(path)
+	if err != nil {
+		return "", nil, err
 	}
-	b, err := os.ReadFile(path)
+	defer f.Close()
+	b, err := io.ReadAll(f)
 	if err != nil {
 		return "", nil, err
 	}
 	return decodeConf(path, b, func() []byte { return readSidecar(path) })
 }
 
-// decodeConf decodes UTF-8 conf bytes, parses them with the launch syntax, and
-// merges loadSidecar() into context_discovered when the conf has no inline
-// context_discovered line.
+func openConf(path string) (*os.File, error) {
+	if paths.IsSymlink(path) {
+		return nil, errors.New("profile configuration must not be a symlink")
+	}
+	return os.Open(path)
+}
+
+// decodeConf uses the launch syntax and prefers an inline record to the sidecar.
 func decodeConf(path string, data []byte, loadSidecar func() []byte) (string, map[string]string, error) {
 	text, err := textOf(data, path)
 	if err != nil {
@@ -87,7 +92,7 @@ func decodeConf(path string, data []byte, loadSidecar func() []byte) (string, ma
 	}
 	// Machine-written windows live beside the profile; a conf that still carries
 	// the old inline record wins until the next save moves it out.
-	if _, inline := fields["context_discovered"]; !inline && loadSidecar != nil {
+	if _, inline := fields["context_discovered"]; !inline {
 		if sidecar := loadSidecar(); sidecar != nil {
 			fields["context_discovered"] = string(sidecar)
 		}
@@ -114,11 +119,7 @@ var textOf = func(b []byte, path string) (string, error) {
 	return string(b), nil
 }
 
-// parseConf is conf text as key=value fields, read by profile.ParseConf, the
-// syntax a launch reads: a conf it refuses is refused here too. This reader
-// stores every parsed key, removed ones included, so its callback refuses any
-// repeated key: a launch-only warning keeps a real field here, and two values
-// for one field must not silently pick the later line (GH-1090).
+// parseConf uses launch syntax but rejects duplicate keys even for keys launch ignores.
 func parseConf(path, text string) (map[string]string, error) {
 	name := strings.TrimSuffix(filepath.Base(path), ".conf")
 	fields := map[string]string{}
@@ -210,21 +211,20 @@ func RealID(modelID string) string {
 	return modelID
 }
 
-// IsExcluded reports whether excluded_models names this model, directly or
-// through the tier alias it maps.
+// IsExcluded checks both the real model ID and its configured tier target.
 func IsExcluded(fields map[string]string, modelID string) bool {
-	excluded := map[string]bool{}
-	for _, m := range strings.Split(fields["excluded_models"], ",") {
-		if m != "" {
-			excluded[m] = true
-		}
-	}
 	bare := modelid.TrimWindowMarker(RealID(modelID))
-	mapped, ok := fields["env."+modelid.TierEnvKey(bare)]
-	if !ok {
-		mapped = bare
+	mapped := modelid.TrimWindowMarker(fields["env."+modelid.TierEnvKey(bare)])
+	excluded := excludedIDs(fields)
+	return bare != "" && excluded[bare] || mapped != "" && excluded[mapped]
+}
+
+func excludedIDs(fields map[string]string) map[string]bool {
+	out := map[string]bool{}
+	for _, id := range strings.Split(fields["excluded_models"], ",") {
+		out[id] = true
 	}
-	return excluded[bare] || excluded[modelid.TrimWindowMarker(mapped)]
+	return out
 }
 
 // ValidModel rejects empty ids and ids with whitespace or "=".
@@ -249,16 +249,7 @@ func mappedTargetFromFields(fields map[string]string, bare string) string {
 // parseModelMap is the conf's model_map as a JSON object; nil when absent or
 // not one, which mappedTarget reads as "no mapping".
 func parseModelMap(fields map[string]string) obj {
-	text := fields["model_map"]
-	if text == "" {
-		text = "{}"
-	}
-	v, err := parseJSON([]byte(text))
-	if err != nil {
-		return nil
-	}
-	mapping, _ := v.(obj)
-	return mapping
+	return parseDict([]byte(fields["model_map"]))
 }
 
 // mappedTarget is mappedTargetFromFields over an already-parsed mapping.
@@ -267,20 +258,14 @@ func mappedTarget(fields map[string]string, mapping obj, bare string) string {
 	if base == "" || base == "https://api.anthropic.com" {
 		return bare
 	}
-	if mapping == nil {
-		return bare
-	}
-	target := mapping[bare]
-	s, ok := target.(string)
-	if !ok || s == "" {
+	s, _ := mapping[bare].(string)
+	if s == "" {
 		return bare
 	}
 	return modelid.TrimWindowMarker(s)
 }
 
-// Canonical layout of a <profile>.conf: connection, model choice, behaviour,
-// context, then machine-written state. A comment block travels with the key
-// line below it.
+// Conf sections keep keys and their preceding comments in canonical order.
 var confSections = [][]string{
 	{"type", "provider", "email", "token", "base_url", "api_key", "adapter", "tag"},
 	slices.Concat([]string{"model", "model_map", "effort", "effort.*"}, tierConfKeys(),
@@ -385,14 +370,10 @@ type Field struct {
 
 func str(s string) *string { return &s }
 
-// errConfChanged is the sentinel replaceFields' guard returns when the conf
-// changed under the rewrite: the write gives up with no error, and the caller
-// learns the file was not its to replace.
+// errConfChanged signals that a concurrent editor won the atomic replace.
 var errConfChanged = errors.New("conf changed since it was read")
 
-// replaceFields rewrites path with fields over conf text the caller already
-// read and lays it out canonically; it reads the conf's mode and re-checks its
-// identity, giving up (false) if the file changed since expected.
+// replaceFields preserves the conf mode and checks its identity before replacing it.
 func replaceFields(path, text string, fields []Field, expected *Identity) (bool, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
@@ -432,8 +413,8 @@ func replaceFields(path, text string, fields []Field, expected *Identity) (bool,
 		if err != nil {
 			return err
 		}
+		defer cur.Close()
 		now, _, err := identityOf(cur)
-		cur.Close()
 		if err != nil {
 			return err
 		}
@@ -443,11 +424,136 @@ func replaceFields(path, text string, fields []Field, expected *Identity) (bool,
 		}
 		return nil
 	}
-	if err := paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".context-", Data: []byte(updated), Mode: mode, Guard: recheck}); err != nil {
-		if errors.Is(err, errConfChanged) {
-			return false, nil
-		}
-		return false, err
+	err = paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".context-", Data: []byte(updated), Mode: mode, Guard: recheck})
+	if errors.Is(err, errConfChanged) {
+		return false, nil
 	}
-	return true, nil
+	return err == nil, err
+}
+
+// Identity pins a conf file's inode, mtime and content so a writer can tell
+// the file changed under it.
+type Identity struct {
+	dev, ino    uint64
+	mtimeNs     int64
+	sum, models [32]byte
+}
+
+func identityOf(f *os.File) (*Identity, []byte, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, nil, err
+	}
+	id := &Identity{mtimeNs: fi.ModTime().UnixNano(), sum: sha256.Sum256(data)}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		id.dev, id.ino = uint64(st.Dev), uint64(st.Ino) //nolint: portable across the unix targets
+	}
+	return id, data, nil
+}
+
+// Snapshot is one profile read, including the sidecar in both identity and fields.
+type Snapshot struct {
+	ID     *Identity
+	Text   string
+	Fields map[string]string
+}
+
+func profileSnapshot(profile string) (*Snapshot, error) {
+	path, err := ProfilePath(profile)
+	if err != nil {
+		return nil, err
+	}
+	return snapshotOf(path)
+}
+
+// snapshotOf pins both files, even if the conf fails syntax validation.
+func snapshotOf(path string) (*Snapshot, error) {
+	f, err := openConf(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	id, data, err := identityOf(f)
+	if err != nil {
+		return nil, err
+	}
+	sidecar := readSidecar(path)
+	if sidecar != nil {
+		id.models = sha256.Sum256(sidecar)
+	}
+	text, fields, err := decodeConf(path, data, func() []byte { return sidecar })
+	return &Snapshot{ID: id, Text: text, Fields: fields}, err
+}
+
+// ProfileIdentity is nil for a symlink or an unreadable conf. It also pins the
+// profile's models.json, so a writer sees a discovery saved since it read.
+func ProfileIdentity(profile string) *Identity {
+	snap, _ := profileSnapshot(profile)
+	if snap == nil {
+		return nil
+	}
+	return snap.ID
+}
+
+// ManualValues are the user's context_window.<model> pins.
+func ManualValues(fields map[string]string) map[string]int64 {
+	const prefix = "context_window."
+	out := map[string]int64{}
+	for k, v := range fields {
+		id, found := strings.CutPrefix(k, prefix)
+		if !found || !ValidModel(id) {
+			continue
+		}
+		if n, ok := Positive(v); ok {
+			out[id] = n
+		}
+	}
+	return out
+}
+
+// ProfileWindows is the profile's discovered and manual windows, manual winning.
+func ProfileWindows(profile string) (map[string]int64, error) {
+	path, err := ProfilePath(profile)
+	if err != nil {
+		return nil, err
+	}
+	return LoadInputs(path).Windows(), nil
+}
+
+// SetContext pins model's window, or clears the pin with "auto".
+func SetContext(profile, model, value string) error {
+	if !ValidModel(model) {
+		return errors.New("context model id is invalid")
+	}
+	parsed, ok := ParseTokens(value)
+	if value != "auto" && !ok {
+		return errors.New("context tokens must be a positive integer of at most 10 digits, with an optional k or m suffix (for example 100000, 100k or 2m), or auto")
+	}
+	_, err := ProfileLockCtx(context.Background(), profile, func() error {
+		path, err := ProfilePath(profile)
+		if err != nil {
+			return err
+		}
+		snap, err := snapshotOf(path)
+		if err != nil {
+			return err
+		}
+		if !routed(snap.Fields) {
+			return errors.New("context overrides apply to routed profiles")
+		}
+		f := Field{Key: "context_window." + model}
+		if ok {
+			f.Value = str(strconv.FormatInt(parsed, 10))
+		}
+		replaced, err := replaceFields(path, snap.Text, []Field{f}, snap.ID)
+		if err == nil && !replaced {
+			err = errors.New("profile changed while setting context; retry")
+		}
+		return err
+	})
+	return err
 }
