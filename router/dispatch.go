@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -71,8 +72,11 @@ type streamEvent struct {
 }
 
 // Child arguments are data, never a second routing interface. Only forward
-// worker options whose arity and effect are known, not arbitrary settings.
-func child(args []string) ([]string, string, error) {
+// worker options whose arity and effect are known. --settings is accepted only
+// as a path to a readable regular file, never inline JSON; a relative path is
+// checked against the worker working directory that will run the worker. Hive
+// remote turns pass --settings <file> after -- and that is the one accepted form.
+func child(args []string, cwd string) ([]string, string, error) {
 	var out []string
 	format := "text"
 	for len(args) > 0 {
@@ -84,11 +88,11 @@ func child(args []string) ([]string, string, error) {
 				out = append(out, k)
 				continue
 			}
-		case "--mcp-config", "--allowedTools", "--disallowedTools", "--tools", "--permission-mode", "--max-turns", "--json-schema", "--append-system-prompt", "--append-system-prompt-file", "--agents", "--output-format", "--session-id", "--resume", "-r":
+		case "--mcp-config", "--allowedTools", "--disallowedTools", "--tools", "--permission-mode", "--max-turns", "--json-schema", "--append-system-prompt", "--append-system-prompt-file", "--agents", "--settings", "--output-format", "--session-id", "--resume", "-r":
 			if !inline && len(args) > 0 {
 				v, args = args[0], args[1:]
 			}
-			if v != "" && !strings.HasPrefix(v, "-") {
+			if v != "" && !strings.HasPrefix(v, "-") && (k != "--settings" || readableSettingsFile(v, cwd)) {
 				if k == "--output-format" {
 					format = v
 				} else {
@@ -101,12 +105,34 @@ func child(args []string) ([]string, string, error) {
 	}
 	return out, format, nil
 }
+
+// readableSettingsFile accepts only a readable regular file at path, refusing
+// inline JSON values that would smuggle settings instead of a file. Relative
+// paths are resolved from cwd, the worker's directory.
+func readableSettingsFile(path, cwd string) bool {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" || strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return false
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(cmp.Or(cwd, "."), path)
+	}
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	return f.Close() == nil
+}
 func prepareJob(j job) (cwd string, args []string, format, task string, budget float64, err error) {
 	cwd = cmp.Or(j.cwd, ".")
 	if !paths.IsDir(cwd) {
 		return "", nil, "", "", 0, fmt.Errorf("invalid working directory")
 	}
-	args, format, err = child(j.args)
+	args, format, err = child(j.args, cwd)
 	if err != nil {
 		return "", nil, "", "", 0, err
 	}
