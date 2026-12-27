@@ -679,15 +679,16 @@ func canRead(path string, mode uint32) bool {
 	return err == nil || errors.Is(err, fs.ErrNotExist)
 }
 
-// ownerReadableRegular is the mode-bit fast path for an owned receipt.
-// A symlink's mode says nothing about its target; root also needs canRead.
-func ownerReadableRegular(info fs.FileInfo, euid int) bool {
-	mode := info.Mode()
-	if euid <= 0 || !mode.IsRegular() || mode.Perm()&0o400 == 0 {
-		return false
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	return ok && int(st.Uid) == euid
+// receiptReadable is every scan of the receipt store's one permission
+// verdict: whether this process may read this listed receipt now, asked of
+// the OS. The mode bits are never proof — darwin can deny read to the very
+// owner a 0600 mode still promises (a deny ACL), an ACL change moves no size
+// or mtime the caches compare, and #2089's owner-read fast path therefore let
+// a scan certify a receipt its next open had to refuse (#2136). A name that
+// is gone reads as readable, the way canRead treats absence: a move owns a
+// vanished name.
+func receiptReadable(dir, name string) bool {
+	return canRead(filepath.Join(dir, name), accessRead)
 }
 
 // A missing dir is empty; a dir we cannot list or search is unreadable.
@@ -731,14 +732,13 @@ func scanReceipts(dir string, mode scanMode) (marks []fileMark, fingerprint stri
 	} else if mode == fingerprintOverlay {
 		stamps = make([]string, 0, len(entries))
 	}
-	euid := os.Geteuid()
 	for _, e := range entries {
 		n := e.Name()
 		if e.IsDir() || !paths.IsReceiptName(n) {
 			continue
 		}
 		if mode == checkReadability {
-			if !canRead(filepath.Join(dir, n), accessRead) {
+			if !receiptReadable(dir, n) {
 				return nil, "", true, true
 			}
 			continue
@@ -747,7 +747,7 @@ func scanReceipts(dir string, mode scanMode) (marks []fileMark, fingerprint stri
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		if err != nil || (!ownerReadableRegular(info, euid) && !canRead(filepath.Join(dir, n), accessRead)) {
+		if err != nil || !receiptReadable(dir, n) {
 			partial = true
 			continue
 		}
