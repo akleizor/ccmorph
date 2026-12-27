@@ -81,3 +81,47 @@ func TestTakeLiveReportsAHolderPastTheWait(t *testing.T) {
 		t.Fatalf("err=%v waited=%d", err, waited)
 	}
 }
+
+func TestFlockWithinRetriesInterruptedFlock(t *testing.T) {
+	t.Cleanup(SetLockWait(0))
+	path := liveFixture(t)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	type flockKey struct{ fd, how int }
+	attempts := make(map[flockKey]int)
+	injected := 0
+	old := flockSyscall
+	flockSyscall = func(fd, how int) error {
+		key := flockKey{fd: fd, how: how}
+		attempts[key]++
+		if attempts[key] == 1 {
+			injected++
+			return syscall.EINTR
+		}
+		return syscall.Flock(fd, how)
+	}
+	t.Cleanup(func() { flockSyscall = old })
+	if !FlockWithin(f, syscall.LOCK_EX) {
+		t.Fatalf("FlockWithin gave up after injected EINTR (injected=%d)", injected)
+	}
+	if injected != 1 {
+		t.Errorf("injected EINTRs = %d, want 1", injected)
+	}
+	probe, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	for {
+		err = syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("probe flock = %v, want EWOULDBLOCK while FlockWithin holds the lock", err)
+	}
+}

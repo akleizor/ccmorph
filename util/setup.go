@@ -167,7 +167,7 @@ func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(
 	exclusive := false
 	if serialized && live != nil {
 		lock := paths.LiveLockPath(profiles, name)
-		if syscall.Flock(int(live.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+		if flockFile(int(live.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
 			exclusive = true
 			liveMu.Lock()
 			liveEx[lock]++
@@ -186,7 +186,7 @@ func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(
 				_, still := liveFDs[lock]
 				liveMu.Unlock()
 				if rem <= 0 && still {
-					syscall.Flock(int(live.Fd()), syscall.LOCK_SH) // back to live, for claude
+					flockFile(int(live.Fd()), syscall.LOCK_SH) // back to live, for claude
 				}
 			}()
 		} else if !paths.FlockWithin(live, syscall.LOCK_SH) {
@@ -498,7 +498,7 @@ func RemoveLive(profiles, name string) error {
 		if liveAfterOpen != nil {
 			liveAfterOpen()
 		}
-		if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		if flockFile(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 			f.Close()
 			return paths.ErrLiveHeld
 		}
@@ -536,7 +536,7 @@ func guardLiveRemoval(profiles string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := flockFile(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -613,12 +613,12 @@ func setupSerialize(profiles, name string) (func(), bool) {
 	if err != nil {
 		return func() {}, false
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := flockFile(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
 		return func() {}, false
 	}
 	return func() {
-		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		flockFile(int(f.Fd()), syscall.LOCK_UN)
 		f.Close()
 	}, true
 }

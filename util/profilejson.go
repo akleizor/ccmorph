@@ -113,7 +113,7 @@ func liveExclusiveLock(profiles, name, path string) (func(), error) {
 			ReleaseLive(profiles, name)
 			return
 		}
-		syscall.Flock(int(live.Fd()), syscall.LOCK_SH)
+		flockFile(int(live.Fd()), syscall.LOCK_SH)
 	}, nil
 }
 

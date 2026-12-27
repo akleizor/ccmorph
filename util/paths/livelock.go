@@ -45,7 +45,7 @@ func FlockWithin(f *os.File, how int) bool { return flockWaiting(f, how, nil) }
 func flockWaiting(f *os.File, how int, waiting func()) bool {
 	deadline := time.Now().Add(LockWait)
 	for first := true; ; first = false {
-		if syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB) == nil {
+		if flockRetry(int(f.Fd()), how|syscall.LOCK_NB) == nil {
 			return true
 		}
 		if first && waiting != nil {
@@ -55,6 +55,20 @@ func flockWaiting(f *os.File, how int, waiting func()) bool {
 			return false
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// flockSyscall is syscall.Flock; tests swap it to inject an interrupted call.
+var flockSyscall = syscall.Flock
+
+// flockRetry takes how on fd, retrying when the kernel interrupts the call.
+// An interruption is asynchronous preemption, not an answer about the lock.
+func flockRetry(fd, how int) error {
+	for {
+		err := flockSyscall(fd, how)
+		if !errors.Is(err, syscall.EINTR) {
+			return err
+		}
 	}
 }
 

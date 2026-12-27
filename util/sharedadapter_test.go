@@ -100,7 +100,9 @@ func TestTheLastReleaseStopsTheAdapterAndNoLauncherExitKillsOneInUse(t *testing.
 }
 
 func TestAnAdapterWhoseSessionsAllVanishedEndsByItself(t *testing.T) {
-	t.Parallel()
+	// Not parallel: another test forking a child inherits this test's open
+	// mutex descriptor until exec closes it (CLOEXEC), making the next idle
+	// check see EWOULDBLOCK on a lock nobody holds.
 	root := t.TempDir()
 	base := AdapterBase(root, "gw", "k")
 	os.WriteFile(base+".lock", nil, 0o600)
