@@ -9,13 +9,16 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/router"
 )
 
 func writeGatewayConf(t *testing.T, state, name, body string) string {
@@ -367,5 +370,270 @@ func TestDaemonAmbientProxyFingerprintTracksNoProxy(t *testing.T) {
 	fp2 := ambientProxyFingerprint()
 	if fp1 == fp2 {
 		t.Fatalf("expected NO_PROXY change to change fingerprint, both = %q", fp1)
+	}
+}
+
+func TestAgentProxySurvivesServeRestartAndPortMove(t *testing.T) {
+	state := t.TempDir()
+	profiles := filepath.Join(state, "profiles")
+	if err := os.MkdirAll(profiles, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CCMORPH_STATE_DIR", state)
+	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("http_proxy", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	t.Setenv("NODE_EXTRA_CA_CERTS", "")
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+	if err := router.SetEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+
+	var reqCount atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/models"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"demo-chat","object":"model","supported_endpoints":["/v1/chat/completions"]}]}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			body, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(body), "hello-after-restart") && !strings.Contains(string(body), "hello-before-restart") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"missing prompt"}`))
+				return
+			}
+			reqCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","model":"demo-chat","choices":[{"index":0,"message":{"role":"assistant","content":"ok-turn"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":3}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url="+upstream.URL+"\napi_"+"key=k\nmodel=demo-chat\n")
+
+	// Start serve #1 owning daemon.sock.
+	ds1 := newDaemonServer(state, profiles, true, nil)
+	if err := ds1.StartControl(); err != nil {
+		t.Fatalf("ds1 StartControl: %v", err)
+	}
+	defer ds1.Close()
+
+	// Stand-in executable libexec/ccmorph-core path (not a #! script so acquireAdapterLease uses daemon.sock).
+	libexec := t.TempDir()
+	coreBin := filepath.Join(libexec, "ccmorph-core")
+	if err := os.WriteFile(coreBin, []byte("\x7fELF"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	l := &launcher{
+		dir:         state,
+		profileDirs: profiles,
+		libexec:     libexec,
+		launcherPID: 54321,
+	}
+	defer l.stopHelpers()
+
+	if !l.adapterStart("gw", "demo-chat") {
+		t.Fatal("adapterStart failed")
+	}
+	port1 := l.adapterPort
+	if port1 == "" {
+		t.Fatal("expected non-empty initial adapter port")
+	}
+
+	env := l.agentProxyEnv("gw", []string{
+		"ANTHROPIC_BASE_URL=http://127.0.0.1:" + port1,
+		"ANTHROPIC_API_KEY=k",
+	})
+	proxyBase, _ := envGet(env, "ANTHROPIC_BASE_URL")
+	if !strings.HasPrefix(proxyBase, "http://127.0.0.1:") || proxyBase == "http://127.0.0.1:"+port1 {
+		t.Fatalf("expected agent proxy base URL distinct from adapter port %s, got %q", port1, proxyBase)
+	}
+	bashEnvPath, _ := envGet(env, "CLAUDE_ENV_FILE")
+	if raw, err := os.ReadFile(bashEnvPath); err != nil || !strings.Contains(string(raw), "127.0.0.1:"+port1) {
+		t.Fatalf("initial bash-env.sh missing port1 %s: err=%v body=%q", port1, err, string(raw))
+	}
+
+	postTurn := func(prompt string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, proxyBase+"/v1/messages",
+			strings.NewReader(`{"model":"demo-chat","max_tokens":32,"messages":[{"role":"user","content":"`+prompt+`"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-api-key", "k")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /v1/messages: %v", err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	if status, body := postTurn("hello-before-restart"); status != http.StatusOK || !strings.Contains(body, "ok-turn") {
+		t.Fatalf("turn before restart: status=%d body=%s", status, body)
+	}
+
+	// Simulate ccmorph-serve restart (e.g. brew upgrade): ds1 shuts down, closing port1,
+	// and ds2 binds daemon.sock with zero pre-warmed profile instances. If the OS
+	// ever recycles port1 for ds2's first :0 listener, keep it open while allocating a
+	// distinct ephemeral port so port2 != port1 without binding a non-:0 port in tests.
+	ds1.Close()
+
+	ds2 := newDaemonServer(state, profiles, true, nil)
+	ds2.startInst = func(opts adapter.InstanceOptions) (*adapter.Instance, error) {
+		inst, err := adapter.StartInstance(opts)
+		if err == nil && strconv.Itoa(inst.Port) == port1 {
+			defer inst.Close()
+			return adapter.StartInstance(opts)
+		}
+		return inst, err
+	}
+	if err := ds2.StartControl(); err != nil {
+		t.Fatalf("ds2 StartControl: %v", err)
+	}
+	defer ds2.Close()
+
+	// Concurrent turns immediately after serve restart must all succeed without 502.
+	const workers = 4
+	errs := make(chan string, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, _ := http.NewRequest(http.MethodPost, proxyBase+"/v1/messages",
+				strings.NewReader(`{"model":"demo-chat","max_tokens":32,"messages":[{"role":"user","content":"hello-after-restart"}]}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-api-key", "k")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				errs <- err.Error()
+				return
+			}
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || !strings.Contains(string(b), "ok-turn") {
+				errs <- resp.Status + ": " + string(b)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatalf("turn after serve restart failed: %s", msg)
+	}
+
+	l.mu.Lock()
+	port2 := l.adapterPort
+	l.mu.Unlock()
+	if port2 == "" || port2 == port1 {
+		t.Fatalf("expected adapter port to move off %s, got %q", port1, port2)
+	}
+	if prof := daemonSessionProfile(state, 54321); prof != "gw" {
+		t.Fatalf("restarted daemon missing re-acquired session lease for 54321: got %q, want gw", prof)
+	}
+	if h, err := probeDaemonHealth(ds2.sockPath); err != nil || h.Leases != 1 {
+		t.Fatalf("expected exactly 1 coalesced session lease on ds2, got health=%+v err=%v", h, err)
+	}
+	if raw, err := os.ReadFile(bashEnvPath); err != nil || !strings.Contains(string(raw), "127.0.0.1:"+port2) {
+		t.Fatalf("bash-env.sh not updated to port2 %s: err=%v body=%q", port2, err, string(raw))
+	}
+}
+
+func TestSubagentTargetEvictsWhenDaemonClosesInProcess(t *testing.T) {
+	state := t.TempDir()
+	profiles := filepath.Join(state, "profiles")
+	if err := os.MkdirAll(profiles, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CCMORPH_STATE_DIR", state)
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n")
+
+	libexec := t.TempDir()
+	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("\x7fELF"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ds1 := newDaemonServer(state, profiles, true, nil)
+	ds1.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+		return &adapter.Instance{Profile: o.Profile, Port: 45101}, nil
+	}
+	if err := ds1.StartControl(); err != nil {
+		t.Fatal(err)
+	}
+	defer ds1.Close()
+
+	l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launcherPID: 65432}
+	h := &agentHop{targets: map[string]*target{}}
+	defer h.stop()
+	resolve := h.resolver(l)
+
+	t1, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1"})
+	if err != nil || t1.Base.Host != "127.0.0.1:45101" {
+		t.Fatalf("first resolve = (%+v, %v), want 127.0.0.1:45101", t1, err)
+	}
+	t1.Release()
+
+	// Closing ds1 in-process keeps os.Getpid() alive; lease.Dead() must still
+	// notice the /lease stream EOF and re-resolve against ds2.
+	ds1.Close()
+	ds2 := newDaemonServer(state, profiles, true, nil)
+	ds2.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+		return &adapter.Instance{Profile: o.Profile, Port: 45102}, nil
+	}
+	if err := ds2.StartControl(); err != nil {
+		t.Fatal(err)
+	}
+	defer ds2.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		t2, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1"})
+		if err == nil && t2.Base.Host == "127.0.0.1:45102" {
+			t2.Release()
+			return
+		}
+		if t2.Release != nil {
+			t2.Release()
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("cached subagent target did not evict after in-process daemon restart")
+}
+
+func TestDaemonCorePrefersStableBrewOptPath(t *testing.T) {
+	prefix := t.TempDir()
+	cellarLibexec := filepath.Join(prefix, "Cellar", "ccmorph", "0.6.67", "libexec", "libexec")
+	optLibexec := filepath.Join(prefix, "opt", "ccmorph", "libexec", "libexec")
+	if err := os.MkdirAll(cellarLibexec, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(optLibexec, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	optCore := filepath.Join(optLibexec, "ccmorph-core")
+	if err := os.WriteFile(optCore, []byte("\x7fELF"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := daemonCore(cellarLibexec); got != optCore {
+		t.Fatalf("daemonCore(cellar) = %q, want %q", got, optCore)
+	}
+	plain := t.TempDir()
+	wantPlain := filepath.Join(plain, "ccmorph-core")
+	if got := daemonCore(plain); got != wantPlain {
+		t.Fatalf("daemonCore(plain) = %q, want %q", got, wantPlain)
 	}
 }

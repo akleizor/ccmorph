@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/netroute"
@@ -38,6 +40,12 @@ type Options struct {
 	// base URL, path included, when it is not first party. nil for an
 	// account session.
 	Origin *url.URL
+	// OriginFunc resolves the session's current origin URL when its gateway
+	// listener can move across daemon restarts. When stale is nil it returns
+	// the current origin (re-acquiring only if the held lease is already dead);
+	// when stale is non-nil (after a dial failure to stale) it refreshes if
+	// the cached origin still points to stale.Host.
+	OriginFunc func(stale *url.URL) (*url.URL, error)
 	// Upstream is the proxy the session itself was given (its HTTPS_PROXY),
 	// which every outbound call and tunnel takes; nil dials directly.
 	Upstream *url.URL
@@ -86,6 +94,8 @@ type ctxKey struct{}
 type decision struct {
 	lease  *shim.Lease
 	url    *url.URL
+	origin *url.URL // session origin resolved for this request
+	reqURL *url.URL // original relative request URL before joining origin
 	target *Target
 	pick   Pick
 	body   []byte
@@ -169,6 +179,8 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 	var rt http.RoundTripper = failClosed{next: tr}
 	if o.Edge != nil {
 		rt = quotaFallback{next: rt, proxy: p}
+	} else if o.OriginFunc != nil && o.Ticket == nil {
+		rt = originRetry{next: rt, proxy: p, closeIdle: tr.CloseIdleConnections}
 	}
 	p.rp = &httputil.ReverseProxy{
 		Transport:     rt,
@@ -279,25 +291,40 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := *r.URL
+	origin := p.Origin
+	var reqURL *url.URL
 	switch {
 	case u.IsAbs(): // a plain-HTTP forward-proxy request
-	case p.Origin != nil:
-		u = *join(p.Origin, r.URL)
 	default:
-		http.Error(w, "agent proxy: no origin for "+r.URL.Path, http.StatusBadGateway)
-		return
+		if p.OriginFunc != nil {
+			cur, err := p.OriginFunc(nil)
+			if err != nil {
+				p.Logf("agent proxy: %s %s: %v", r.Method, r.URL.Path, err)
+				writeAPIError(w, http.StatusBadGateway, "agent proxy: "+err.Error())
+				return
+			}
+			if cur != nil {
+				origin = cur
+			}
+		}
+		if origin == nil {
+			http.Error(w, "agent proxy: no origin for "+r.URL.Path, http.StatusBadGateway)
+			return
+		}
+		reqURL = r.URL
+		u = *join(origin, r.URL)
 	}
-	p.forward(w, r, &u)
+	p.forward(w, r, &u, origin, reqURL)
 }
 
 // forward sends one request on: to the agent's pick when its agent has one,
 // else where it was going. At the edge every inference request is decided by
 // its switch words instead (edge.go).
-func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
-	d := &decision{url: u}
+func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u, origin, reqURL *url.URL) {
+	d := &decision{url: u, origin: origin, reqURL: reqURL}
 	billable := false
 	if p.Ticket != nil {
-		path := strings.TrimPrefix(u.Path, originPath(p.Origin))
+		path := strings.TrimPrefix(u.Path, originPath(d.origin))
 		var allowed bool
 		billable, allowed = shim.GuardedOperation(r.Method, path)
 		if !allowed || r.Header.Get("Upgrade") != "" {
@@ -330,7 +357,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u *url.URL) {
 		if d.edge != nil && d.edge.inference {
 			d.billedProfile = billingProfile(d.edge.via, p.Profile)
 		}
-	} else if isInference(strings.TrimPrefix(u.Path, originPath(p.Origin))) {
+	} else if isInference(strings.TrimPrefix(u.Path, originPath(d.origin))) {
 		if agent := r.Header.Get(AgentHeader); agent != "" && p.Ticket == nil && !p.DisableRouting {
 			pick, ok, err := resolveAgentPick(p.Dir, r.Header.Get(SessionHeader), agent, r.Method == http.MethodPost, func() ([]byte, error) { return d.read(r) })
 			if err != nil {
@@ -424,6 +451,156 @@ func (f failClosed) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 	return f.next.RoundTrip(r)
+}
+
+func isDialError(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+// isOriginConnError reports a pre-response transport failure on a local origin
+// hop: either a fresh TCP dial refused, or a pooled keep-alive socket torn down
+// while the old daemon shut down (EPIPE, ECONNRESET, ECONNABORTED, EOF).
+// Retries remain gated on OriginFunc returning a different host, so a live
+// upstream never receives a duplicate request.
+func isOriginConnError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if isDialError(err) {
+		return true
+	}
+	return errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// dialRetryBody keeps an unread request body open when http.Transport closes
+// it on a dial error (before any byte was sent), used when a body exceeds
+// inferenceMax and is streamed instead of buffered.
+type dialRetryBody struct {
+	rc              io.ReadCloser
+	mu              sync.Mutex
+	armed           bool
+	read            bool
+	transportClosed bool
+}
+
+func (b *dialRetryBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	b.read = true
+	b.mu.Unlock()
+	return b.rc.Read(p)
+}
+
+func (b *dialRetryBody) Close() error {
+	b.mu.Lock()
+	b.transportClosed = true
+	deferClose := b.armed && !b.read
+	b.mu.Unlock()
+	if deferClose {
+		return nil
+	}
+	return b.rc.Close()
+}
+
+func (b *dialRetryBody) disarm() {
+	b.mu.Lock()
+	b.armed = false
+	shouldClose := b.transportClosed && !b.read
+	b.mu.Unlock()
+	if shouldClose {
+		_ = b.rc.Close()
+	}
+}
+
+func (b *dialRetryBody) canReuse() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return !b.read
+}
+
+// originRetry recovers from a gateway port move that happened in the window
+// between OriginFunc(nil) and sending the request (either a refused TCP dial or
+// a stale pooled keep-alive socket torn down by the restarting daemon): it
+// refreshes the session origin once and retries only when the daemon moved to a
+// new host.
+type originRetry struct {
+	next      http.RoundTripper
+	proxy     *Proxy
+	closeIdle func()
+}
+
+func (o originRetry) RoundTrip(r *http.Request) (*http.Response, error) {
+	d, _ := r.Context().Value(ctxKey{}).(*decision)
+	eligible := d != nil && d.target == nil && d.lease == nil && d.reqURL != nil && d.origin != nil && o.proxy.OriginFunc != nil
+	if !eligible {
+		return o.next.RoundTrip(r)
+	}
+	attempt := r.Clone(r.Context())
+	var drb *dialRetryBody
+	if d.body != nil {
+		replaceBody(attempt, d.body)
+	} else if r.Body != nil && r.Body != http.NoBody {
+		wire, whole, rerr := readUpTo(attempt, inferenceMax)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if whole {
+			d.body = wire
+			replaceBody(attempt, d.body)
+		} else {
+			drb = &dialRetryBody{rc: attempt.Body, armed: true}
+			attempt.Body = drb
+		}
+	}
+	resp, err := o.next.RoundTrip(attempt)
+	if err == nil {
+		if drb != nil {
+			drb.disarm()
+		}
+		return resp, nil
+	}
+	canRetry := false
+	if drb != nil {
+		canRetry = isDialError(err) && drb.canReuse()
+	} else {
+		canRetry = isOriginConnError(err)
+	}
+	if !canRetry {
+		if drb != nil {
+			drb.disarm()
+		}
+		return nil, err
+	}
+	fresh, rerr := o.proxy.OriginFunc(d.origin)
+	if rerr != nil || fresh == nil || fresh.Host == r.URL.Host {
+		if rerr != nil {
+			o.proxy.Logf("agent proxy: origin refresh after transport failure failed: %v", rerr)
+		}
+		if drb != nil {
+			drb.disarm()
+		}
+		return nil, err
+	}
+	if o.closeIdle != nil {
+		o.closeIdle()
+	}
+	retryReq := r.Clone(r.Context())
+	newURL := join(fresh, d.reqURL)
+	d.origin, d.url = fresh, newURL
+	retryReq.URL = newURL
+	retryReq.Host = newURL.Host
+	if d.body != nil {
+		replaceBody(retryReq, d.body)
+	} else if drb != nil {
+		retryReq.Body = drb.rc
+	}
+	o.proxy.Logf("agent proxy: origin moved %s -> %s; retrying %s %s", r.URL.Host, fresh.Host, r.Method, newURL.Path)
+	return o.next.RoundTrip(retryReq)
 }
 
 func billingProfile(via, routeProfile string) string {
@@ -586,7 +763,7 @@ func (p *Proxy) route(r *http.Request, d *decision, agent string, pick Pick) err
 	}
 	v, _ := ordjson.Parse(plain)
 	obj, _ := v.(*ordjson.Obj)
-	if err := checkBoundBody(pick, obj, r.Method, strings.TrimPrefix(d.url.Path, originPath(p.Origin))); err != nil {
+	if err := checkBoundBody(pick, obj, r.Method, strings.TrimPrefix(d.url.Path, originPath(d.origin))); err != nil {
 		return fmt.Errorf("agent proxy: %w", err)
 	}
 	t, err := p.Resolve(pick)
@@ -607,7 +784,7 @@ func (p *Proxy) route(r *http.Request, d *decision, agent string, pick Pick) err
 	if !bytes.Equal(out, d.plain) {
 		d.body = encodeBody(out, d.coding)
 	}
-	outURL := join(t.Base, &url.URL{Path: strings.TrimPrefix(d.url.Path, originPath(p.Origin)), RawQuery: d.url.RawQuery})
+	outURL := join(t.Base, &url.URL{Path: strings.TrimPrefix(d.url.Path, originPath(d.origin)), RawQuery: d.url.RawQuery})
 	d.url, d.target, d.pick = outURL, &t, pick
 	p.Logf("agent proxy: route %s %s via %s", r.Method, outURL.Path, pick.Word)
 	return nil
@@ -742,7 +919,7 @@ func (p *Proxy) serveTLS(raw net.Conn) {
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			u := *r.URL
 			u.Scheme, u.Host = firstParty.Scheme, firstParty.Host
-			p.forward(w, r, &u)
+			p.forward(w, r, &u, nil, nil)
 		}),
 		ReadHeaderTimeout: 5 * time.Minute,
 	}

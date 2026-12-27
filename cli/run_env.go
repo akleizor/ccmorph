@@ -241,8 +241,27 @@ func (l *launcher) validateFallbackModels(name string, penv, fallbacks []string,
 	return true
 }
 
+// daemonCore returns the ccmorph-core path used to auto-spawn a daemon if no
+// supervised serve is listening. Under a Homebrew Cellar path, prefer the
+// stable <prefix>/opt/ccmorph link when present so a long-lived session whose
+// launch Cellar version was cleaned up after `brew upgrade` still finds the
+// upgraded binary. Elsewhere keep libexec's own path so isolated test builds
+// never fall back to a host install.
+func daemonCore(libexec string) string {
+	core := filepath.Join(libexec, "ccmorph-core")
+	for _, candidate := range []string{libexec, func() string { r, _ := filepath.EvalSymlinks(libexec); return r }()} {
+		if m := brewCellarRE.FindStringSubmatch(candidate); m != nil {
+			stable := filepath.Join(filepath.Clean(m[1]+"/opt/ccmorph"+m[2]), "ccmorph-core")
+			if paths.IsExecutable(stable) {
+				return stable
+			}
+		}
+	}
+	return core
+}
+
 func (l *launcher) adapterStart(name, model string) bool {
-	bin := filepath.Join(l.libexec, "ccmorph-core")
+	bin := daemonCore(l.libexec)
 	if !paths.IsExecutable(bin) {
 		l.err("profile '" + name + "' needs an adapter but " + bin + " is not executable")
 		return false
@@ -257,7 +276,9 @@ func (l *launcher) adapterStart(name, model string) bool {
 		if !ok {
 			return false
 		}
-		l.adapterPID, l.adapterPort, l.adapterProfile, l.guardedAdapterStop = pid, port, name, stop
+		l.mu.Lock()
+		l.adapterPID, l.adapterPort, l.adapterProfile, l.adapterModelHint, l.guardedAdapterStop = pid, port, name, model, stop
+		l.mu.Unlock()
 		return true
 	}
 	pid := l.launcherPID
@@ -277,24 +298,32 @@ func (l *launcher) adapterStart(name, model string) bool {
 		}
 		return false
 	}
+	l.mu.Lock()
 	l.adapterProfile = name
+	l.adapterModelHint = model
 	if lease.Native {
 		l.adapterPort = ""
+		l.mu.Unlock()
 		return true
 	}
 	l.daemonLease, l.adapterPID, l.adapterPort = lease, lease.PID, lease.Port
+	l.mu.Unlock()
 	return true
 }
 
 // adapterStop lets go of this launch's daemon lease (or private guarded adapter).
 func (l *launcher) adapterStop() {
-	if l.guardedAdapterStop != nil {
-		l.guardedAdapterStop()
-		l.guardedAdapterStop = nil
-	}
-	l.daemonLease.Close()
+	l.mu.Lock()
+	guarded := l.guardedAdapterStop
+	lease := l.daemonLease
+	l.guardedAdapterStop = nil
 	l.daemonLease = nil
-	l.adapterPID, l.adapterProfile, l.adapterPort = 0, "", ""
+	l.adapterPID, l.adapterProfile, l.adapterPort, l.adapterModelHint = 0, "", "", ""
+	l.mu.Unlock()
+	if guarded != nil {
+		guarded()
+	}
+	lease.Close()
 }
 
 // runClaude is _ccm_run_claude: Claude Code as this launcher's child, through the

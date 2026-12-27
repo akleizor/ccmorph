@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -752,5 +753,173 @@ func TestProxyStampsNoRetryOnBalanceExhausted(t *testing.T) {
 				t.Fatalf("body = %q, want %q", gotBody, tc.body)
 			}
 		})
+	}
+}
+
+func TestOriginRefreshRetriesOnDialRefusedWithoutLosingPOSTBody(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	up1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"served":"up1"}`))
+	}))
+	var gotBody string
+	var gotPath string
+	up2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		gotPath = r.URL.RequestURI()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"served":"up2"}`))
+	}))
+	defer up2.Close()
+
+	u1, _ := url.Parse(up1.URL)
+	u2, _ := url.Parse(up2.URL)
+
+	// Close up1 before the request so the first dial gets connection refused,
+	// while OriginFunc(nil) still hands back u1 (simulating the race before
+	// lease EOF is observed) and OriginFunc(stale) moves to u2.
+	up1.Close()
+
+	var cur atomic.Pointer[url.URL]
+	cur.Store(u1)
+	var staleCalls atomic.Int32
+
+	ca, err := LoadCA(filepath.Join(t.TempDir(), "ca"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := Start(ca, Options{
+		Dir:    filepath.Join(t.TempDir(), "agents"),
+		Origin: u1,
+		OriginFunc: func(stale *url.URL) (*url.URL, error) {
+			if stale != nil && stale.Host == u1.Host {
+				staleCalls.Add(1)
+				cur.Store(u2)
+			}
+			return cur.Load(), nil
+		},
+		Logf: t.Logf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	wantPayload := `{"model":"demo","messages":[{"role":"user","content":"keep-every-byte"}]}`
+	resp, err := http.Post("http://127.0.0.1:"+itoa(p.Port())+"/v1/messages?beta=true", "application/json", strings.NewReader(wantPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK || string(body) != `{"served":"up2"}` {
+		t.Fatalf("status=%d body=%q, want 200 up2", resp.StatusCode, string(body))
+	}
+	if staleCalls.Load() != 1 {
+		t.Fatalf("OriginFunc(stale) calls = %d, want 1", staleCalls.Load())
+	}
+	if gotBody != wantPayload {
+		t.Fatalf("retried POST body = %q, want %q", gotBody, wantPayload)
+	}
+	if gotPath != "/v1/messages?beta=true" {
+		t.Fatalf("retried request URI = %q, want /v1/messages?beta=true", gotPath)
+	}
+
+	// If up2 also dies and OriginFunc returns the same stale host, no infinite retry: returns 502.
+	up2.Close()
+	resp2, err := http.Post("http://127.0.0.1:"+itoa(p.Port())+"/v1/messages", "application/json", strings.NewReader(wantPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadGateway {
+		t.Fatalf("dead origin without new host: status=%d, want 502", resp2.StatusCode)
+	}
+}
+
+func TestOriginRefreshRetriesOnStaleKeepAliveConnection(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	up1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"served":"up1"}`))
+	}))
+	var gotBody string
+	up2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"served":"up2"}`))
+	}))
+	defer up2.Close()
+
+	u1, _ := url.Parse(up1.URL)
+	u2, _ := url.Parse(up2.URL)
+
+	var cur atomic.Pointer[url.URL]
+	cur.Store(u1)
+	var staleCalls atomic.Int32
+
+	ca, err := LoadCA(filepath.Join(t.TempDir(), "ca"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := Start(ca, Options{
+		Dir:    filepath.Join(t.TempDir(), "agents"),
+		Origin: u1,
+		OriginFunc: func(stale *url.URL) (*url.URL, error) {
+			if stale != nil && stale.Host == u1.Host {
+				staleCalls.Add(1)
+				cur.Store(u2)
+			}
+			return cur.Load(), nil
+		},
+		Logf: t.Logf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	// Warm a pooled keep-alive connection from agentproxy to up1.
+	resp1, err := http.Post("http://127.0.0.1:"+itoa(p.Port())+"/v1/messages", "application/json", strings.NewReader(`{"turn":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK || string(b1) != `{"served":"up1"}` {
+		t.Fatalf("warm turn: status=%d body=%q", resp1.StatusCode, string(b1))
+	}
+
+	// Tear down up1 while OriginFunc(nil) still hands back u1, leaving a dead
+	// idle keep-alive socket in the proxy transport pool (write: broken pipe / EOF).
+	up1.Close()
+
+	wantPayload := `{"turn":2,"messages":[{"role":"user","content":"survive-keepalive-close"}]}`
+	resp2, err := http.Post("http://127.0.0.1:"+itoa(p.Port())+"/v1/messages", "application/json", strings.NewReader(wantPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || string(b2) != `{"served":"up2"}` {
+		t.Fatalf("post after keep-alive close: status=%d body=%q, want 200 up2", resp2.StatusCode, string(b2))
+	}
+	if staleCalls.Load() != 1 {
+		t.Fatalf("OriginFunc(stale) calls = %d, want 1", staleCalls.Load())
+	}
+	if gotBody != wantPayload {
+		t.Fatalf("retried POST body = %q, want %q", gotBody, wantPayload)
 	}
 }
