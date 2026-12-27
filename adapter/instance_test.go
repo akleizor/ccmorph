@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -19,7 +21,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 )
 
-func fakeChatGateway(t *testing.T, models []string, wantKey string) *httptest.Server {
+func fakeChatGateway(t *testing.T, models []string, wantKey string, onListing ...func(*http.Request)) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
@@ -31,6 +33,9 @@ func fakeChatGateway(t *testing.T, models []string, wantKey string) *httptest.Se
 		}
 		switch {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/models"):
+			for _, hook := range onListing {
+				hook(r)
+			}
 			data := make([]map[string]any, 0, len(models))
 			for _, m := range models {
 				data = append(data, map[string]any{
@@ -61,7 +66,8 @@ func fakeChatGateway(t *testing.T, models []string, wantKey string) *httptest.Se
 }
 
 func TestStartInstanceTranslatedInProcessAndDynamicEnsureModel(t *testing.T) {
-	srv := fakeChatGateway(t, []string{"model-a", "model-b"}, "sk-inproc")
+	var listings atomic.Int32
+	srv := fakeChatGateway(t, []string{"model-a", "model-b"}, "sk-inproc", func(*http.Request) { listings.Add(1) })
 	defer srv.Close()
 
 	state := t.TempDir()
@@ -126,16 +132,32 @@ func TestStartInstanceTranslatedInProcessAndDynamicEnsureModel(t *testing.T) {
 	if got := call("model-a"); got != "hi from model-a" {
 		t.Fatalf("model-a reply = %q, want %q", got, "hi from model-a")
 	}
-	// Mid-session switch to model-b must prepare in-process via EnsureModel.
+	// Mid-session switch reuses one inventory document for membership and dialect.
+	before := listings.Load()
 	if got := call("model-b"); got != "hi from model-b" {
 		t.Fatalf("model-b reply = %q, want %q", got, "hi from model-b")
+	}
+	if got := listings.Load() - before; got != 1 {
+		t.Fatalf("dynamic ensure fetched /v1/models %d times, want 1", got)
 	}
 }
 
 func TestStartInstanceConcurrentMultiProfile(t *testing.T) {
-	srv1 := fakeChatGateway(t, []string{"m1"}, "key-one")
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	barrier := func(r *http.Request) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}
+	srv1 := fakeChatGateway(t, []string{"m1"}, "key-one", barrier)
 	defer srv1.Close()
-	srv2 := fakeChatGateway(t, []string{"m2"}, "key-two")
+	srv2 := fakeChatGateway(t, []string{"m2"}, "key-two", barrier)
 	defer srv2.Close()
 
 	state := t.TempDir()
@@ -164,6 +186,21 @@ func TestStartInstanceConcurrentMultiProfile(t *testing.T) {
 			insts[idx] = inst
 		}(i, tc.prof, tc.model)
 	}
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			unblock()
+			wg.Wait()
+			for _, inst := range insts {
+				if inst != nil {
+					inst.Close()
+				}
+			}
+			t.Fatal("different gateways did not reach classification concurrently")
+		}
+	}
+	unblock()
 	wg.Wait()
 	close(errs)
 	for err := range errs {
@@ -346,5 +383,67 @@ func TestInstanceClassificationFailureIsolation(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Cancellation covers both discovery and the selected-model inference path.
+func TestEnsureModelCancellation(t *testing.T) {
+	for _, phase := range []string{"expired", "inventory", "inference"} {
+		t.Run(phase, func(t *testing.T) {
+			initial := fakeChatGateway(t, []string{"old"}, "key")
+			defer initial.Close()
+			state := t.TempDir()
+			writeFile(t, filepath.Join(state, "gw.conf"), "type=apikey\nbase_url="+initial.URL+"\napi_key=key\n", 0o600)
+			inst, err := StartInstance(InstanceOptions{Profile: "gw", Model: "old", StateDir: state, ProfileDirs: filepath.Join(state, "profiles")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer inst.Close()
+			if phase == "expired" {
+				ctx, cancel := context.WithDeadline(context.Background(), time.Time{})
+				defer cancel()
+				if err := inst.ensureModel(ctx, "new"); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("expired ensure = %v, want DeadlineExceeded", err)
+				}
+				return
+			}
+			entered, cancelled := make(chan struct{}), make(chan struct{})
+			var enteredOnce, cancelledOnce sync.Once
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if phase == "inference" && r.Method == http.MethodGet {
+					_, _ = w.Write([]byte(`{"data":[{"id":"new"}]}`))
+					return
+				}
+				_, _ = io.Copy(io.Discard, r.Body)
+				enteredOnce.Do(func() { close(entered) })
+				<-r.Context().Done()
+				cancelledOnce.Do(func() { close(cancelled) })
+			}))
+			defer func() { upstream.CloseClientConnections(); upstream.Close() }()
+			inst.upstream = upstream.URL
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- inst.ensureModel(ctx, "new") }()
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("probe never reached upstream")
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancelled ensure = %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("ensure did not return on cancellation")
+			}
+			select {
+			case <-cancelled:
+			case <-time.After(time.Second):
+				t.Fatal("upstream request was not cancelled")
+			}
+		})
 	}
 }

@@ -18,7 +18,6 @@ import (
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/netroute"
-	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quirks"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/translator"
@@ -26,10 +25,6 @@ import (
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 )
-
-// classifyMu serializes classification and probeVia updates across concurrent
-// in-process profile starts inside a single daemon.
-var classifyMu sync.Mutex
 
 // RefusalError carries an actionable launch refusal worded by the adapter
 // itself, so callers print it verbatim without appending a generic route guess.
@@ -132,30 +127,33 @@ func (inst *Instance) bringUpTranslator(env map[string]string, budget *util.Tick
 }
 
 func classifyInProcess(upstream, key, cacheFile, required, proxy string, timeout time.Duration) ([]Row, error) {
-	classifyMu.Lock()
-	defer classifyMu.Unlock()
-	setProbeVia(netroute.Parse(proxy))
-	classifyFallback = nil
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return classifyInProcessContext(ctx, upstream, key, cacheFile, required, proxy, nil)
+}
 
+func classifyInProcessContext(ctx context.Context, upstream, key, cacheFile, required, proxy string, listing []any) ([]Row, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx = withProbeVia(ctx, netroute.Parse(proxy))
+	if sameProbeFunc(classifyFn, classify) {
+		var fallback error
+		return classifyContext(ctx, upstream, key, cacheFile, required, true, listing, &fallback)
+	}
+	// Legacy injected classifiers have no context argument. Production classification
+	// is synchronous and its HTTP calls and cache lock waits obey ctx.
 	type result struct {
 		rows []Row
 		err  error
 	}
 	ch := make(chan result, 1)
-	go func() {
-		rows, err := classifyFn(upstream, key, cacheFile, required, true)
-		ch <- result{rows, err}
-	}()
-	if timeout <= 0 {
-		r := <-ch
-		return r.rows, r.err
-	}
+	go func() { rows, err := classifyFn(upstream, key, cacheFile, required, true); ch <- result{rows, err} }()
 	select {
 	case r := <-ch:
 		return r.rows, r.err
-	case <-time.After(timeout):
-		return nil, fmt.Errorf("classifying %s on %s exceeded %ds",
-			shim.PyRepr(required), profile.RedactURL(upstream), int(timeout.Seconds()))
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
@@ -412,6 +410,11 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 // a config file to disk. Network I/O runs outside inst.mu so Alive()/Close()
 // never stall behind an upstream probe.
 func (inst *Instance) ensureModel(ctx context.Context, model string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, selectTimeout)
+	defer cancel()
 	model = modelid.TrimWindowMarker(strings.TrimSpace(model))
 	if model == "" {
 		return errors.New("empty model id")
@@ -430,10 +433,8 @@ func (inst *Instance) ensureModel(ctx context.Context, model string) error {
 		return errors.New("adapter instance closed")
 	}
 
-	classifyMu.Lock()
-	setProbeVia(netroute.Parse(proxy))
-	_, advertised, err := inventoryFn(upstream, key, nil)
-	classifyMu.Unlock()
+	ctx = withProbeVia(ctx, netroute.Parse(proxy))
+	listing, advertised, err := inventoryListingContext(ctx, upstream, key, nil)
 	if err != nil {
 		return err
 	}
@@ -441,13 +442,7 @@ func (inst *Instance) ensureModel(ctx context.Context, model string) error {
 		return fmt.Errorf("model %s is not advertised by this gateway", shim.PyRepr(model))
 	}
 
-	timeout := selectTimeout
-	if dl, ok := ctx.Deadline(); ok {
-		if rem := time.Until(dl); rem < timeout {
-			timeout = rem
-		}
-	}
-	rows, err := classifyInProcess(upstream, key, cacheFile, model, proxy, timeout)
+	rows, err := classifyInProcessContext(ctx, upstream, key, cacheFile, model, proxy, listing)
 	if err != nil {
 		return err
 	}
