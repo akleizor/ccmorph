@@ -210,9 +210,10 @@ func (l *launcher) quota(args []string) int {
 	// same skip line a listing gives (GH-915), on stderr in both modes, so
 	// `--json` stdout stays JSON and the exit stays 0. Without it a configured
 	// profile vanished from the machine-readable report in silence.
-	for _, n := range names {
-		if _, err := l.readProfile(n, func(string) {}); err != nil {
-			say(l.skipNotice(n, err))
+	loaded := l.readProfilesParallel(names, false)
+	for i, m := range loaded {
+		if m.err != nil {
+			say(l.skipNotice(names[i], m.err))
 		}
 	}
 	// The core's stdin contract has no next step in it; the sentence is the
@@ -221,7 +222,7 @@ func (l *launcher) quota(args []string) int {
 		fmt.Println(noProfilesMsg)
 		return 0
 	}
-	input := l.quotaInput(names)
+	input := l.quotaInputWith(names, loaded)
 	flags := []string{}
 	if asJSON {
 		flags = append(flags, "--json")
@@ -241,13 +242,17 @@ func (l *launcher) quota(args []string) int {
 // quotaInput is the quota core's stdin for these profiles: one line each, the
 // secret a read needs on stdin, never in argv.
 func (l *launcher) quotaInput(names []string) string {
+	return l.quotaInputWith(names, l.readProfilesParallel(names, false))
+}
+
+func (l *launcher) quotaInputWith(names []string, loaded []confMemo) string {
 	var in strings.Builder
 	row := func(f ...string) { in.WriteString(strings.Join(f, "\t") + "\n") }
-	for _, n := range names {
-		f, ok := l.readQuiet(n)
-		if !ok {
+	for i, m := range loaded {
+		if m.err != nil {
 			continue
 		}
+		n, f := names[i], m.fields
 		dir := filepath.Join(l.profileDirs, n)
 		budget := f["monthly_budget_usd"]
 		switch f["type"] {

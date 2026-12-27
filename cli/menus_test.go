@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -254,5 +255,36 @@ func TestProfileRowsSayWhereTheModelCameFromIssue862(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDescribeProfilesKeepsRowsAndDiagnosticsInProfileOrder(t *testing.T) {
+	l := testLauncher(t)
+	var wantRows []string
+	var wantErr strings.Builder
+	for i := range 6 {
+		bad, ok := fmt.Sprintf("p%d_bad", i), fmt.Sprintf("p%d_ok", i)
+		conf := map[string]string{
+			bad: "type=sub\nlean=1\nbad_key=1\n",
+			ok:  "type=sub\nrole=1\nemail=fixture@example.com\n",
+		}
+		for name, text := range conf {
+			if err := os.WriteFile(filepath.Join(l.dir, name+".conf"), []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wantRows = append(wantRows, ok+"\tClaude account\tfixture@example.com\t")
+		wantErr.WriteString("ccmorph: lean= was removed; launch behavior no longer varies by it\n")
+		fmt.Fprintf(&wantErr, "ccmorph: unknown key 'bad_key' in '%s'\n", bad)
+		fmt.Fprintf(&wantErr, "ccmorph: skipping invalid profile '%s' — remove the unknown key 'bad_key' from %s.conf, or delete it: ccmorph rm %s\n", bad, bad, bad)
+		wantErr.WriteString("ccmorph: role= was removed; pick the model with --model instead\n")
+	}
+	var rows []string
+	_, stderr, _ := capturePrepareOutput(t, func() int {
+		rows = l.profileRows("", nil, nil)
+		return 0
+	})
+	if !slices.Equal(rows, wantRows) || stderr != wantErr.String() {
+		t.Fatalf("profile rows = %q, stderr = %q; want %q and %q", rows, stderr, wantRows, wantErr.String())
 	}
 }
