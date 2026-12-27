@@ -594,7 +594,7 @@ def test_claude_home_is_built_once():
                  '\tfor _, name := range []string{"known_marketplaces.json", "installed_plugins.json"} {\n'
                  '\t\tb, err := os.ReadFile(filepath.Join(home, ".claude", "plugins", name))',
                  id="launch-plugin-index"),
-    pytest.param("util/misc.go",
+    pytest.param("util/plugin_index.go",
                  '\tif !filepath.IsAbs(home) {\n\t\thome = filepath.Clean(paths.Home())\n\t}\n',
                  '', id="installer-plugin-index"),
 ])

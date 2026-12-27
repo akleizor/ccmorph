@@ -385,7 +385,7 @@ def test_guide_add_names_the_shared_home_issue_1037():
     with install.sh: uninstall removes the command, RETAINS the shared home
     and names the session history it keeps — and it does not leave the home
     untouched, because it repairs plugin index paths under ~/.claude/plugins
-    (install.sh, util/misc.go), so an untouched phrasing passes only beside
+    (install.sh, util/plugin_index.go), so an untouched phrasing passes only beside
     that repair named."""
     para = _add_paragraph(GUIDE.read_text(encoding="utf-8"))
     assert not EXCLUSIVE_WRITE_PROMISE.search(para), (
