@@ -1,0 +1,19 @@
+{
+  "pid": 4242,
+  "port": 43111,
+  "ca": "/tmp/ccmorph-synthetic/rc-ca.pem",
+  "upstream": "http://127.0.0.1:43111",
+  "tiers": {
+    "opus": "claude-opus-4-6",
+    "sonnet": "claude-sonnet-4-5"
+  },
+  "model_map": {
+    "claude-opus-4-6": "claude-opus-4-6",
+    "claude-sonnet-4-5": "claude-sonnet-4-5"
+  },
+  "route_env": {
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-5",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-6"
+  },
+  "route": "gw"
+}

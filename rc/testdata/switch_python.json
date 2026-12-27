@@ -1,0 +1,15 @@
+{
+  "upstream": "http://127.0.0.1:43111",
+  "key": "synthetic-handoff-credential",
+  "tiers": {
+    "opus": "claude-opus-4-6",
+    "sonnet": "claude-sonnet-4-5"
+  },
+  "model_map": {
+    "claude-opus-4-6": "claude-opus-4-6",
+    "claude-sonnet-4-5": "claude-sonnet-4-5"
+  },
+  "edge": 4242,
+  "edge_started": "darwin:1700000000.123456",
+  "id": "a1b2c3d4e5f60718"
+}
