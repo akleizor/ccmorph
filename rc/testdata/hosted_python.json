@@ -1,0 +1,10 @@
+{
+  "routes": ["gw", "oli"],
+  "overrides": {
+    "claude-opus-4-6": "claude-opus-4-6"
+  },
+  "supervisor": {
+    "pid": 7777,
+    "started": "darwin:1700000000.123456"
+  }
+}
