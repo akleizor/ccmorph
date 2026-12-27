@@ -44,8 +44,10 @@ var commands = map[string]func(args []string){
 	// is the same program, and the first word is what it would be under that name
 	"ccmorph": func(a []string) { os.Exit(cli.Entry(a, os.Stderr)) },
 	// the `ccmorph` verbs that run in the core
-	"cli":  func(a []string) { os.Exit(cli.Verb(a)) },
-	"util": func(a []string) { os.Exit(util.Main(a, os.Stdin, os.Stdout, os.Stderr)) },
+	"cli": func(a []string) { os.Exit(cli.Verb(a)) },
+	// internal: install.sh's local path hands the installer source root and platform here
+	"install": func(a []string) { os.Exit(cli.InstallMain(a, os.Stdin, os.Stdout, os.Stderr)) },
+	"util":    func(a []string) { os.Exit(util.Main(a, os.Stdin, os.Stdout, os.Stderr)) },
 	// the Stop hook: rows from the client's own transcript
 	"usage-row":     func(a []string) { os.Exit(shim.UsageRowMain(a, os.Stdin)) },
 	"usage-compact": func(a []string) { os.Exit(shim.UsageCompactMain(a, os.Stdout, os.Stderr)) },
