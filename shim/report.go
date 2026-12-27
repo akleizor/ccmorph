@@ -292,7 +292,7 @@ func report(days float64) {
 	}
 	flatRowsRead()
 	for _, name := range paths.DayNames(usageDir, lo.UTC().Format(paths.DayLayout), now.Format(paths.DayLayout)) {
-		rows, err := readUsageDayNoting(filepath.Join(usageDir, name), noteUnreadable)
+		rows, err := readUsageDayNotingUncached(filepath.Join(usageDir, name), noteUnreadable)
 		if err != nil {
 			// A day this run cannot read whole is named on stderr and skipped,
 			// the pre-#537 behavior: the store's own writers leave windows

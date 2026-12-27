@@ -385,10 +385,10 @@ func ownedDays(projects string) map[dayKey]int64 {
 	return days
 }
 
-// exportReceipts reads the store under its shared lock: every receipt from the
+// visitExportReceipts visits the store under its shared lock: every receipt from the
 // UTC day of since on, through shim's one reader. A store folder that does not
 // exist is an empty store, not an error.
-func exportReceipts(root string, since time.Time, notes shim.ReceiptNotes) ([]shim.UsageReceipt, error) {
+func visitExportReceipts(root string, since time.Time, notes shim.ReceiptNotes, visit func(shim.UsageReceipt) error) error {
 	first := ""
 	if !since.IsZero() {
 		first = since.UTC().Format(paths.DayLayout)
@@ -396,18 +396,18 @@ func exportReceipts(root string, since time.Time, notes shim.ReceiptNotes) ([]sh
 	lock, err := paths.UsageStoreLockWithin(root, false, exportLockWait)
 	switch {
 	case errors.Is(err, paths.ErrUsageStoreBusy):
-		return nil, &exportFault{msg: "usage store busy; retry after compaction finishes", err: err}
+		return &exportFault{msg: "usage store busy; retry after compaction finishes", err: err}
 	case errors.Is(err, fs.ErrNotExist):
 		// Before the first session the store folder itself does not exist
 		// (#647): nothing to read, and a reader leaves no trace.
-		return nil, nil
+		return nil
 	case err != nil:
-		return nil, err
+		return err
 	}
 	if lock != nil {
 		defer lock.Close()
 	}
-	return shim.ReadUsageReceipts(root, first, "9999-12-31", notes)
+	return shim.VisitUsageReceiptsUncached(root, first, "9999-12-31", notes, visit)
 }
 
 func readExportRow(data []byte) (map[string]any, bool) {
@@ -458,18 +458,18 @@ func runExport(root, output string, since time.Time) (exportStats, error) {
 		// read: a relocation, not damage, counted and skipped (#583).
 		Moved: func(string) { stats.Moved++ },
 	}
-	receipts, err := exportReceipts(readRoot, since, notes)
-	if err != nil {
-		return stats, exportErr(err)
-	}
-	if exportHook != nil {
-		exportHook("listed")
-	}
 	cleanRoot := filepath.Clean(readRoot)
-	for _, rc := range receipts {
+	// Finish reading even after a conversion fault: read errors take precedence,
+	// and the listed hook runs after a successful snapshot, as before streaming.
+	var conversionErr error
+	var unpriced int
+	err := visitExportReceipts(readRoot, since, notes, func(rc shim.UsageReceipt) error {
+		if conversionErr != nil {
+			return nil
+		}
 		row, ok := readExportRow(rc.Raw)
 		if !ok {
-			continue
+			return nil
 		}
 		stamp, rec, counts, err := convertReceipt(row) // every receipt in range is parsed: its own stamp decides the range
 		if err != nil {
@@ -477,22 +477,23 @@ func runExport(root, output string, since time.Time) (exportStats, error) {
 			if rerr != nil {
 				rel = rc.Path
 			}
-			return stats, faultf("%s: %v", rel, err)
+			conversionErr = faultf("%s: %v", rel, err)
+			return nil
 		}
 		if !counts {
-			continue
+			return nil
 		}
 		// The requested range is a property of the receipt, so it is applied to
 		// every outcome before any statistic counts it.
 		if !since.IsZero() && stamp.Before(since) {
-			continue
+			return nil
 		}
 		if rec == nil {
-			stats.Unpriced++ // a damaged price: no record to export, only a count
-			continue
+			unpriced++ // a damaged price: no record to export, only a count
+			return nil
 		}
 		if seen[rec.RequestID] {
-			continue
+			return nil
 		}
 		seen[rec.RequestID] = true
 		// The profile name is the whole label, so nothing constant eats the
@@ -510,6 +511,17 @@ func runExport(root, output string, since time.Time) (exportStats, error) {
 			order = append(order, key)
 		}
 		days[key] = append(days[key], *rec)
+		return nil
+	})
+	if err != nil {
+		return stats, exportErr(err)
+	}
+	stats.Unpriced = unpriced
+	if exportHook != nil {
+		exportHook("listed")
+	}
+	if conversionErr != nil {
+		return stats, conversionErr
 	}
 	// Validate the whole input before replacing any prior export — and the
 	// output too: a destination folder that is already there and not this

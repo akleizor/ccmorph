@@ -33,9 +33,17 @@ func readUsageDayNoting(dir string, unreadable func(path string, err error)) ([]
 	return readUsageDayNotes(dir, unreadable, nil)
 }
 
+func readUsageDayNotingUncached(dir string, unreadable func(path string, err error)) ([]storedUsageRow, error) {
+	return readUsageDayNotesWith(dir, false, unreadable, nil)
+}
+
 // readUsageDayNotes is readUsageDayNoting that also tells moved about each
 // listed row gone before its read, for the reader that counts them.
 func readUsageDayNotes(dir string, unreadable func(path string, err error), moved func(path string)) ([]storedUsageRow, error) {
+	return readUsageDayNotesWith(dir, true, unreadable, moved)
+}
+
+func readUsageDayNotesWith(dir string, memoize bool, unreadable func(path string, err error), moved func(path string)) ([]storedUsageRow, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -64,7 +72,7 @@ func readUsageDayNotes(dir string, unreadable func(path string, err error), move
 		rows[entry.Name()] = storedUsageRow{UsageArchiveRow: paths.UsageArchiveRow{Name: entry.Name(), MTimeNS: file.mtimeNS, Data: data}, file: file}
 	}
 	archivePath := dir + ".jsonl"
-	archived, err := paths.ReadUsageArchive(archivePath)
+	archived, err := readUsageArchiveWith(archivePath, memoize)
 	if err != nil {
 		if !indexOverNoContent(archivePath, dir) {
 			return nil, err
@@ -286,17 +294,49 @@ func ReadUsageWindow(base, first, last string, unreadable func(path string, err 
 // the store through it, so the export, the report and quota walk one store the
 // one way.
 func ReadUsageReceipts(base, first, last string, notes ReceiptNotes) ([]UsageReceipt, error) {
+	var out []UsageReceipt
+	err := VisitUsageReceipts(base, first, last, notes, func(row UsageReceipt) error {
+		out = append(out, row)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// VisitUsageReceipts reads flat receipts first, then visits each merged day and
+// finally the flat receipts, in ReadUsageReceipts counting order. The caller
+// holds the store's shared lock. A visitor error stops the scan immediately.
+func VisitUsageReceipts(base, first, last string, notes ReceiptNotes, visit func(UsageReceipt) error) error {
+	return visitUsageReceipts(base, first, last, notes, true, visit)
+}
+
+// VisitUsageReceiptsUncached visits the same receipts without retaining archived
+// days in the process cache. Only one merged day's rows are held at a time.
+func VisitUsageReceiptsUncached(base, first, last string, notes ReceiptNotes, visit func(UsageReceipt) error) error {
+	return visitUsageReceipts(base, first, last, notes, false, visit)
+}
+
+func readUsageArchiveWith(path string, memoize bool) ([]paths.UsageArchiveRow, error) {
+	if !memoize {
+		return paths.ReadUsageArchiveUncached(path)
+	}
+	return paths.ReadUsageArchive(path)
+}
+
+func visitUsageReceipts(base, first, last string, notes ReceiptNotes, memoize bool, visit func(UsageReceipt) error) error {
 	unreadable := notes.Unreadable
 	if unreadable == nil {
 		unreadable = func(string, error) {}
 	}
 	if err := searchable(base); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return nil
 		}
-		return nil, err
+		return err
 	}
-	var out, flat []UsageReceipt
+	var flat []UsageReceipt
 	for _, path := range flatRowFiles(base) {
 		data, _, err := readRowFile(path)
 		if err == nil {
@@ -312,24 +352,33 @@ func ReadUsageReceipts(base, first, last string, notes ReceiptNotes) ([]UsageRec
 	for _, name := range paths.DayNames(base, first, last) {
 		dir := filepath.Join(base, name)
 		if err := searchable(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
-			archived, aerr := paths.ReadUsageArchive(dir + ".jsonl")
+			archived, aerr := readUsageArchiveWith(dir+".jsonl", memoize)
 			if aerr != nil || archived == nil {
-				return nil, fmt.Errorf("%s: %w", dir, err)
+				return fmt.Errorf("%s: %w", dir, err)
 			}
 			for _, row := range archived {
-				out = append(out, UsageReceipt{filepath.Join(dir, row.Name), row.Data})
+				if err := visit(UsageReceipt{filepath.Join(dir, row.Name), row.Data}); err != nil {
+					return err
+				}
 			}
 			continue
 		}
-		rows, err := readUsageDayNotes(dir, unreadable, notes.Moved)
+		rows, err := readUsageDayNotesWith(dir, memoize, unreadable, notes.Moved)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for _, row := range rows {
-			out = append(out, UsageReceipt{filepath.Join(dir, row.Name), row.Data})
+			if err := visit(UsageReceipt{filepath.Join(dir, row.Name), row.Data}); err != nil {
+				return err
+			}
 		}
 	}
-	return append(out, flat...), nil
+	for _, row := range flat {
+		if err := visit(row); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // searchable is whether dir can be listed and the names it lists reached: a

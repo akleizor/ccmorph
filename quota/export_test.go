@@ -286,3 +286,81 @@ func TestExportMainRefusals(t *testing.T) {
 		t.Errorf("help: code %d", code)
 	}
 }
+
+// Full-history consumers agree across archives, live rows and flat duplicates,
+// without leaving any historical archive in the process memo.
+func TestFullHistoryConsumersDoNotMemoizeArchives(t *testing.T) {
+	for _, consumer := range []string{"task spend", "export"} {
+		t.Run(consumer, func(t *testing.T) {
+			state := t.TempDir()
+			t.Setenv("XDG_STATE_HOME", state)
+			store := filepath.Join(paths.StateDir(), "usage")
+			row := func(id, day, cost string) string {
+				return strings.Replace(exportReceiptJSON(id, day+"T01:00:00Z", `{"cost":`+cost+`}`), `"schema":1`, `"schema":1,"task":"build"`, 1)
+			}
+			a := row("a", "2026-10-15", "0.1")
+			b := row("b", "2026-10-16", "0.2")
+			archives := []string{
+				writeSpendArchive(t, store, "2026-10-15", map[string]string{"a.json": a}),
+				writeSpendArchive(t, store, "2026-10-16", map[string]string{"b.json": b}),
+			}
+			writeSpendFixture(t, filepath.Join(store, "2026-10-16", "c.json"), row("c", "2026-10-16", "0.3"))
+			writeSpendFixture(t, filepath.Join(store, "flat.json"), row("d", "2026-10-17", "0.4"))
+			writeSpendFixture(t, filepath.Join(store, "duplicate.json"), a)
+			oldSettle, oldLoaded := paths.ArchiveSettle, paths.UsageArchiveLoaded
+			paths.ArchiveSettle = 0
+			loads := map[string]int{}
+			paths.UsageArchiveLoaded = func(p string) { loads[p]++ }
+			t.Cleanup(func() { paths.ArchiveSettle, paths.UsageArchiveLoaded = oldSettle, oldLoaded })
+			if consumer == "task spend" {
+				got, err := TaskSpendUSD("build")
+				if err != nil || got != 1 {
+					t.Fatalf("TaskSpendUSD = %v, %v; want 1", got, err)
+				}
+			} else {
+				out := filepath.Join(state, "out")
+				stats, err := exportOnce(t, store, out)
+				if err != nil || stats.Rows != 4 || stats.GatewayRows != 4 || stats.USD != 1 {
+					t.Fatalf("stats=%+v err=%v", stats, err)
+				}
+				var records []exportRecord
+				files, err := filepath.Glob(filepath.Join(out, "projects", "ledger", "*.jsonl"))
+				if err != nil || len(files) != 3 {
+					t.Fatalf("files=%v err=%v", files, err)
+				}
+				for _, file := range files {
+					data, err := os.ReadFile(file)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+						var rec exportRecord
+						if err := json.Unmarshal(line, &rec); err != nil {
+							t.Fatal(err)
+						}
+						records = append(records, rec)
+					}
+				}
+				if len(records) != 4 {
+					t.Fatalf("records = %+v", records)
+				}
+				for i, want := range []float64{0.1, 0.2, 0.3, 0.4} {
+					if records[i].CostUSD == nil || *records[i].CostUSD != want || records[i].SessionID != "build" {
+						t.Fatalf("record %d = %+v", i, records[i])
+					}
+				}
+			}
+			for _, archive := range archives {
+				if loads[archive] != 1 {
+					t.Fatalf("initial loads[%s] = %d", archive, loads[archive])
+				}
+				if rows, err := paths.ReadUsageArchive(archive); err != nil || len(rows) != 1 {
+					t.Fatalf("rows=%v err=%v", rows, err)
+				}
+				if loads[archive] != 2 {
+					t.Fatalf("cached read reused scan's memo for %s: loads=%d", archive, loads[archive])
+				}
+			}
+		})
+	}
+}

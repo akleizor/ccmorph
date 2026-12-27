@@ -1,6 +1,11 @@
 package shim
 
 import (
+	"errors"
+	"fmt"
+	"reflect"
+
+	"github.com/akleizor/ccmorph/util/paths"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,11 +17,14 @@ import (
 // relocation: told to Moved, never to Unreadable, and not returned (#583). One
 // that is still there and cannot be read is told to Unreadable.
 func TestReadUsageReceiptsTellsAMovedReceiptFromAnUnreadableOne(t *testing.T) {
-	for _, where := range []string{"flat", "day"} {
-		t.Run(where, func(t *testing.T) {
+	for _, tc := range []struct {
+		where    string
+		uncached bool
+	}{{"flat", false}, {"day", false}, {"flat", true}, {"day", true}} {
+		t.Run(tc.where+"/uncached="+fmt.Sprint(tc.uncached), func(t *testing.T) {
 			base := t.TempDir()
 			dir := base
-			if where == "day" {
+			if tc.where == "day" {
 				dir = filepath.Join(base, "2026-10-16")
 			}
 			if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -27,6 +35,10 @@ func TestReadUsageReceiptsTellsAMovedReceiptFromAnUnreadableOne(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			bad := filepath.Join(dir, "c.json")
+			if err := syscall.Mkfifo(bad, 0o600); err != nil {
+				t.Fatal(err)
+			}
 			gone := filepath.Join(dir, "b.json")
 			rowFileRead = func(p string) {
 				if p == gone {
@@ -35,14 +47,24 @@ func TestReadUsageReceiptsTellsAMovedReceiptFromAnUnreadableOne(t *testing.T) {
 			}
 			t.Cleanup(func() { rowFileRead = nil })
 			var moved, unreadable []string
-			got, err := ReadUsageReceipts(base, "", "9999-12-31", ReceiptNotes{
+			read := ReadUsageReceipts
+			if tc.uncached {
+				read = func(base, first, last string, notes ReceiptNotes) (out []UsageReceipt, err error) {
+					err = VisitUsageReceiptsUncached(base, first, last, notes, func(r UsageReceipt) error {
+						out = append(out, r)
+						return nil
+					})
+					return
+				}
+			}
+			got, err := read(base, "", "9999-12-31", ReceiptNotes{
 				Moved:      func(p string) { moved = append(moved, p) },
 				Unreadable: func(p string, _ error) { unreadable = append(unreadable, p) },
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(got) != 1 || got[0].Path != filepath.Join(dir, "a.json") || len(moved) != 1 || moved[0] != gone || len(unreadable) != 0 {
+			if len(got) != 1 || got[0].Path != filepath.Join(dir, "a.json") || len(moved) != 1 || moved[0] != gone || len(unreadable) != 1 || unreadable[0] != bad {
 				t.Fatalf("got %v, moved %v, unreadable %v", got, moved, unreadable)
 			}
 		})
@@ -94,5 +116,60 @@ func TestReadUsageReceiptsReadsADayWhoseIndexIsAFIFOFromItsFolder(t *testing.T) 
 	}
 	if info, err := os.Lstat(fifo); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
 		t.Fatalf("the damaged name was not left whole: %v", err)
+	}
+}
+
+// Each day is visited before the next is loaded, and a stopped visit never
+// loads the remaining history. Successful scans do not memoize archived days.
+func TestVisitUsageReceiptsUncachedStreamsDays(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		t.Run(fmt.Sprint(stop), func(t *testing.T) {
+			base := t.TempDir()
+			for _, day := range []string{"2026-11-14", "2026-11-15"} {
+				seedCompactRow(t, base, day, "a.json", `{"response_id":"`+day+`","usage":{"cost":1}}`, 10)
+			}
+			if _, err := CompactUsage(base, compactNow, 0); err != nil {
+				t.Fatal(err)
+			}
+			seedCompactRow(t, base, "2026-11-14", "b.json", `{"response_id":"live"}`, 20)
+			if err := os.WriteFile(filepath.Join(base, "flat.json"), []byte(`{}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			oldSettle, oldLoaded := paths.ArchiveSettle, paths.UsageArchiveLoaded
+			paths.ArchiveSettle = 0
+			var events []string
+			paths.UsageArchiveLoaded = func(p string) { events = append(events, "load "+filepath.Base(p)) }
+			t.Cleanup(func() { paths.ArchiveSettle, paths.UsageArchiveLoaded = oldSettle, oldLoaded })
+			stopped := errors.New("stop")
+			err := VisitUsageReceiptsUncached(base, "", "9999-12-31", ReceiptNotes{}, func(r UsageReceipt) error {
+				rel, _ := filepath.Rel(base, r.Path)
+				events = append(events, "visit "+rel)
+				if stop {
+					return stopped
+				}
+				return nil
+			})
+			want := []string{"load 2026-11-14.jsonl", "visit 2026-11-14/a.json"}
+			if stop {
+				if err != stopped {
+					t.Fatalf("error = %v, want stop", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, "visit 2026-11-14/b.json", "load 2026-11-15.jsonl", "visit 2026-11-15/a.json", "visit flat.json")
+			}
+			if !reflect.DeepEqual(events, want) {
+				t.Fatalf("events = %v, want %v", events, want)
+			}
+			events = nil
+			if rows, err := paths.ReadUsageArchive(filepath.Join(base, "2026-11-14.jsonl")); err != nil || len(rows) != 1 {
+				t.Fatalf("rows=%v err=%v", rows, err)
+			}
+			if !reflect.DeepEqual(events, []string{"load 2026-11-14.jsonl"}) {
+				t.Fatalf("cached read did not load archive: %v", events)
+			}
+		})
 	}
 }
