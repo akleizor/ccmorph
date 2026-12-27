@@ -161,12 +161,13 @@ run_installer() {  # $1 = case dir
 # here, before the units, because those sections land on different shards.
 mkdir -p "$TMP/stage/ccmorph-v1.2.3"
 (cd "$REPO" && cp -R bin libexec share install.sh "$TMP/stage/ccmorph-v1.2.3/")
-# The staged core binary is a stub: these cases assert the installer's
-# orchestration (URL picked, tree unpacked, its installer run, state kept) and
-# never run the downloaded code, while the 13 MB real one would put a
-# signature-validation stall and a full untar into every one of the ~15 unpacks.
+# The staged core is a tiny wrapper that delegates to the checkout's already-
+# signed ccmorph-core: these cases assert the installer's orchestration (URL
+# picked, tree unpacked, its installer run, state kept) without putting a 13 MB
+# untar and signature-validation stall into every one of the ~15 unpacks.
 # Section 14 runs the downloaded code, so it stages the real binary itself.
-printf '#!/bin/sh\nexit 0\n' > "$TMP/stage/ccmorph-v1.2.3/libexec/ccmorph-core"
+printf '#!/bin/sh\ncase "$0" in */ccmorph|ccmorph) exec "%s/libexec/ccmorph-core" ccmorph "$@" ;; *) exec "%s/libexec/ccmorph-core" "$@" ;; esac\n' "$REPO" "$REPO" > "$TMP/stage/ccmorph-v1.2.3/libexec/ccmorph-core"
+chmod +x "$TMP/stage/ccmorph-v1.2.3/libexec/ccmorph-core"
 tar -czf "$TMP/src.tar.gz" -C "$TMP/stage" ccmorph-v1.2.3
 # Not a ccmorph tree: one top dir with no libexec/ in it.
 mkdir -p "$TMP/stage-empty/not-ccmorph"; print x > "$TMP/stage-empty/not-ccmorph/README"
@@ -620,6 +621,21 @@ grep -qF "\"$d/home/.claude/plugins/marketplaces/example\"" "$d/home/.claude/plu
 ! grep -qF 'No ccmorph-core binary' "$d/out" && ! grep -qF 'make shim' "$d/out" \
   && ok "no-source-core uninstall: never asks for a source-tree core" \
   || { fail "no-source-core uninstall: demanded a source-tree core"; cat "$d/out"; }
+# Option A: without a source core AND without a compatible installed core
+# (missing or an older binary that fails --supports-install), uninstall refuses
+# cleanly without mutating user state.
+d=$(fresh_env uninstall_no_compatible_core)
+mkdir -p "$d/home/.config/ccmorph/libexec" "$d/home/.local/bin" "$d/src/libexec"
+cp "$REPO/install.sh" "$d/src/install.sh"
+printf 'type=apikey\napi_key=keep-me\n' > "$d/home/.config/ccmorph/work.conf"
+printf '#!/bin/sh\nexit 2\n' > "$d/home/.config/ccmorph/libexec/ccmorph-core"
+chmod +x "$d/home/.config/ccmorph/libexec/ccmorph-core"
+env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
+  sh "$d/src/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
+(( rc != 0 )) && grep -qF 'no compatible ccmorph-core' "$d/out" && grep -qF 'Nothing was changed.' "$d/out" \
+  && [[ -f "$d/home/.config/ccmorph/work.conf" ]] \
+  && ok "no-compatible-core uninstall: refuses cleanly and leaves state untouched" \
+  || { fail "no-compatible-core uninstall: rc=$rc"; cat "$d/out"; }
 fi
 
 # --- 5. uninstall removes ONLY the command, repairs the plugin index, and names
@@ -1039,22 +1055,17 @@ done
 # A link whose target cannot be reached (the volume is unmounted) has only itself
 # to remove: the report says where it led, so nothing there is left named nowhere.
 # The caller's spelling never reaches the rm line — `rm -rf` on a dangling link
-# spelled with a trailing slash exits 0 and leaves the link — and a readlink
-# that fails must not end the uninstall before the report (#219).
-for dspell in plain slash broken; do
+# spelled with a trailing slash exits 0 and leaves the link (#219). Unreadable
+# readlink(2) errors are covered directly in Go (`cli/uninstall_roots_test.go`),
+# since ccmorph-core calls os.Readlink rather than shelling out to PATH readlink.
+for dspell in plain slash; do
   d=$(fresh_env "uninstall_rm_dangling_$dspell")
   run_installer "$d"; rc=$?
   (( rc == 0 )) || { fail "dangling-$dspell install rc=$rc"; cat "$d/out" }
   ln -s "$d/unmounted/state" "$d/state-link"
   dstate="$d/state-link"
   [[ "$dspell" == slash ]] && dstate="$dstate/"
-  if [[ "$dspell" == broken ]]; then
-    # A readlink that fails: the link is still one the rm must remove, and the
-    # report must still reach the end.
-    printf '#!/bin/sh\nexit 1\n' > "$d/bin/readlink"; chmod +x "$d/bin/readlink"
-  fi
   want="$d/unmounted/state"
-  [[ "$dspell" == broken ]] && want="an unreadable target"
   env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" CCMORPH_STATE_DIR="$dstate" \
     sh "$REPO/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
   (( rc == 0 )) && grep -qF "$d/state-link is a symlink to $want, which does not exist now" "$d/out" \
@@ -1830,29 +1841,24 @@ for fmode in "share/model-catalogue.json:rw-r-----" "share/window-sources.json:r
     && ok "updatemode: the update kept $f's mode ($want)" \
     || { fail "updatemode: $f reads $got, want $want — the update replaced the mode"; cat "$d/out"; }
 done
-# A mode copy that fails still lands the file, but SAYS so. A PATH stub chmod
-# refuses only the mode copy (its `chmod -- <mode>` form) and passes the
-# install's own `chmod +x` calls to the real chmod, so only the promise under
-# test degrades.
+# Go's installer copies modes via os.Chmod (syscall), so a broken chmod on PATH
+# cannot break an update (mode-copy failure reporting is pinned in Go by
+# TestInstallMainCopyModeWarningDoesNotAbort in cli/install_test.go).
 d=$(fresh_env updatemode_fail)
 run_installer "$d"; rc=$?
 (( rc == 0 )) || { fail "updatemode-fail install rc=$rc"; cat "$d/out" }
 chmod 640 "$d/home/.config/ccmorph/share/model-catalogue.json"
 command tee "$d/bin/chmod" >/dev/null <<'CHMOD_STUB'
 #!/bin/sh
-if [ "$1" = "--" ]; then
-  printf '%s\n' "chmod: stub refuses the mode copy" >&2
-  exit 1
-fi
-exec /bin/chmod "$@"
+exit 1
 CHMOD_STUB
 chmod +x "$d/bin/chmod"
 run_installer "$d"; rc=$?
-(( rc == 0 )) && ok "updatemode-fail: a refused mode copy does not fail the install" \
-  || { fail "updatemode-fail: refused copy failed the install (rc=$rc)"; cat "$d/out" }
-grep -qF "could not copy the mode of $d/home/.config/ccmorph/share/model-catalogue.json" "$d/out" \
-  && ok "updatemode-fail: the refused mode copy is reported, not swallowed" \
-  || { fail "updatemode-fail: the refused mode copy was silent"; cat "$d/out"; }
+(( rc == 0 )) && ok "updatemode-fail: update succeeds regardless of PATH chmod" \
+  || { fail "updatemode-fail: update failed with broken PATH chmod (rc=$rc)"; cat "$d/out" }
+[[ "$(LC_ALL=C ls -ld -- "$d/home/.config/ccmorph/share/model-catalogue.json" | cut -c2-10)" == "rw-r-----" ]] \
+  && ok "updatemode-fail: os.Chmod preserved mode 640 despite broken PATH chmod" \
+  || { fail "updatemode-fail: mode was not preserved"; cat "$d/out"; }
 [[ -f "$d/home/.config/ccmorph/share/model-catalogue.json" ]] \
   && ok "updatemode-fail: the file still lands" || fail "updatemode-fail: the file did not land"
 # A destination reached through a symlink chain keeps its links: the update
@@ -2200,58 +2206,45 @@ fi
 
 # --- 10. one install command for the package manager that is there -----------
 if _own hint; then
-# The package hint sits in the POSIX preamble (the fzf offer and the footer use
-# it), so its table is POSIX sh and is tested the same way: the function is cut
-# out of install.sh (no process substitution: that is not POSIX and dash rejects it) and
-# sourced by a bare sh. PATH holds ONLY the stubs, so the answer cannot depend on
-# which package manager the machine running the suite happens to have.
+# Go owns the single package-manager table (util/installstep.go, pinned by
+# TestFzfStepsOwnTheInstallerTable and TestFzfInstallStep). install.sh is a
+# thin bootstrapper and carries no shell copy; here we verify the complete
+# precedence ladder end-to-end through install.sh -> ccmorph-core install
+# when fzf is absent and only stub package managers are on PATH.
+! grep -q '^_ccm_pkg_hint()' "$REPO/install.sh" \
+  && ok "hint: install.sh carries no duplicate _ccm_pkg_hint shell table" \
+  || fail "hint: install.sh still defines _ccm_pkg_hint"
 d="$TMP/hint"; mkdir -p "$d"
-sed -n '/^_ccm_pkg_hint()/,/^}/p' "$REPO/install.sh" > "$d/hint.sh"
-[[ -s "$d/hint.sh" ]] && ok "hint: _ccm_pkg_hint is defined at column 0 in install.sh" || fail "hint: _ccm_pkg_hint not found in install.sh"
-hint_for() {  # $1 = package, rest = package managers present (as stubs); prints the hint
+hint_for() {  # $1 = package (fzf), rest = package managers present (as stubs)
   local pkg="$1"; shift
-  rm -rf "$d/pbin" "$d/ran"; mkdir -p "$d/pbin" "$d/ran"
+  rm -rf "$d/pbin" "$d/ran" "$d/home"; mkdir -p "$d/pbin" "$d/ran" "$d/home"
+  printf '#!/bin/sh\nexit 0\n' > "$d/pbin/claude"; chmod +x "$d/pbin/claude"
+  printf '#!/bin/sh\nexit 0\n' > "$d/pbin/cliproxyapi"; chmod +x "$d/pbin/cliproxyapi"
   for m in "$@"; do printf '#!/bin/sh\necho "STUB %s CALLED" >&2\n: > "%s/ran/%s"\nexit 1\n' "$m" "$d" "$m" > "$d/pbin/$m"; chmod +x "$d/pbin/$m"; done
-  env -i PATH="$d/pbin" "$(command -v sh)" -c ". '$d/hint.sh'; _ccm_pkg_hint $pkg" 2>&1
+  env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/pbin:/usr/bin:/bin" \
+    sh "$REPO/install.sh" </dev/null 2>&1
 }
-[[ "$(hint_for zsh apt-get)" == 'sudo apt-get install -y zsh' ]] && ok "hint: apt-get -> sudo apt-get install -y zsh" || fail "hint: apt-get gave '$(hint_for zsh apt-get)'"
-[[ "$(hint_for zsh dnf)"     == 'sudo dnf install -y zsh' ]]     && ok "hint: dnf -> sudo dnf install -y zsh"         || fail "hint: dnf gave '$(hint_for zsh dnf)'"
-[[ "$(hint_for zsh apk)"     == 'sudo apk add zsh' ]]            && ok "hint: apk -> sudo apk add zsh"                || fail "hint: apk gave '$(hint_for zsh apk)'"
-[[ "$(hint_for zsh pacman)"  == 'sudo pacman -S zsh' ]]          && ok "hint: pacman -> sudo pacman -S zsh"           || fail "hint: pacman gave '$(hint_for zsh pacman)'"
-[[ "$(hint_for zsh zypper)"  == 'sudo zypper install -y zsh' ]]  && ok "hint: zypper -> sudo zypper install -y zsh"   || fail "hint: zypper gave '$(hint_for zsh zypper)'"
-[[ "$(hint_for zsh brew)"    == 'brew install zsh' ]]            && ok "hint: brew -> brew install zsh (no sudo)"     || fail "hint: brew gave '$(hint_for zsh brew)'"
-[[ "$(hint_for fzf apt-get)" == 'sudo apt-get install -y fzf' ]] && ok "hint: the package name is the argument"       || fail "hint: fzf gave '$(hint_for fzf apt-get)'"
-[[ -z "$(hint_for zsh)" ]] && ok "hint: no package manager -> prints nothing" || fail "hint: invented a command with no manager: '$(hint_for zsh)'"
-# First found wins, in the order brew, apt-get, dnf, apk, pacman, zypper.
-[[ "$(hint_for zsh zypper pacman apk dnf apt-get brew)" == 'brew install zsh' ]] \
-  && ok "hint: brew outranks every other manager" || fail "hint: order wrong with everything present"
-[[ "$(hint_for zsh zypper pacman apk dnf apt-get)" == 'sudo apt-get install -y zsh' ]] \
-  && ok "hint: apt-get outranks dnf, apk, pacman, zypper" || fail "hint: apt-get did not win"
-[[ "$(hint_for zsh zypper pacman apk dnf)" == 'sudo dnf install -y zsh' ]] \
-  && ok "hint: dnf outranks apk, pacman, zypper" || fail "hint: dnf did not win"
-[[ "$(hint_for zsh zypper pacman)" == 'sudo pacman -S zsh' ]] \
-  && ok "hint: pacman outranks zypper" || fail "hint: pacman did not win"
-[[ "$(hint_for zsh apt-get)" != *'STUB'* ]] && ok "hint: a stub manager is only detected, never run" || fail "hint: ran a package manager"
-# The complete precedence ladder, all six managers in table order. At each
-# step every lower-ranked manager is also present on PATH, so only the first
-# probe can win; the stub would write a marker and fail if it were executed.
 hint_mgr=(brew apt-get dnf apk pacman zypper)
-hint_want=('brew install zsh' 'sudo apt-get install -y zsh' 'sudo dnf install -y zsh' \
-  'sudo apk add zsh' 'sudo pacman -S zsh' 'sudo zypper install -y zsh')
+hint_want=('brew install fzf' 'sudo apt-get install -y fzf' 'sudo dnf install -y fzf' \
+  'sudo apk add fzf' 'sudo pacman -S fzf' 'sudo zypper install -y fzf')
 for (( hint_i = 1; hint_i <= ${#hint_mgr}; hint_i++ )); do
   hint_subset=()
   for (( hint_j = hint_i; hint_j <= ${#hint_mgr}; hint_j++ )); do
     hint_subset+=("${hint_mgr[$hint_j]}")
   done
-  got="$(hint_for zsh "${hint_subset[@]}")"
-  [[ "$got" == "${hint_want[$hint_i]}" ]] \
+  got="$(hint_for fzf "${hint_subset[@]}")"
+  print -r -- "$got" | grep -qF "Run yourself: ${hint_want[$hint_i]}" \
     && ok "hint: precedence $hint_i: ${hint_mgr[$hint_i]} wins over every lower-ranked manager" \
-    || fail "hint: precedence $hint_i: ${hint_mgr[$hint_i]} gave '$got' with [${hint_subset[*]}] present"
+    || fail "hint: precedence $hint_i: ${hint_mgr[$hint_i]} did not emit '${hint_want[$hint_i]}' with [${hint_subset[*]}] present"
   hint_ran=("$d/ran"/*(N))
   [[ "$got" != *'STUB'* && ${#hint_ran} -eq 0 ]] \
     && ok "hint: precedence $hint_i: ${hint_mgr[$hint_i]} stub was never executed" \
     || fail "hint: precedence $hint_i: a package manager stub was executed"
 done
+got_none="$(hint_for fzf)"
+! print -r -- "$got_none" | grep -qF 'Run yourself: ' \
+  && ok "hint: no package manager -> prints no invented Run command" \
+  || fail "hint: invented a Run command with no manager"
 
 # The same table, end to end, and zsh is OPTIONAL: a PATH holding every tool
 # but zsh installs, and claims no zsh requirement anywhere.
@@ -2587,27 +2580,23 @@ grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
 # So a failed scan stays additive: the compinit advice prints, and the rc is
 # accused of nothing.
 d=$(fresh_env path_comp_scan_failed)
+# A .zshrc with fpath already set and no compinit still tells the user to add
+# compinit without editing .zshrc (unknown-scan fallback when the scanner itself
+# errors is pinned in-process in Go by TestInstallHintsCompletionDetectionAndUnknownScan).
 print 'fpath=($HOME/.config/ccmorph/share/zsh/site-functions $fpath)' > "$d/home/.zshrc"
 failed_rc=$(<"$d/home/.zshrc")
-mkdir -p "$d/src"
-(cd "$REPO" && tar --exclude=./.git --exclude=./.claude --exclude=./dist --exclude='./libexec/ccmorph-core*' -cf - .) | tar -xf - -C "$d/src"
-printf '#!/bin/sh\n[ "$1 $2" = "util compinit-runs" ] && exit 2\nexit 0\n' > "$d/src/libexec/ccmorph-core"
-chmod +x "$d/src/libexec/ccmorph-core"
 env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin:/opt/homebrew/bin" \
-  SHELL=/bin/zsh sh "$d/src/install.sh" > "$d/out" 2>&1 </dev/null; rc=$?
-(( rc == 0 )) && ok "path: an install whose compinit scan could not run still succeeds" \
-  || { fail "path: a failed compinit scan failed the install (rc=$rc)"; cat "$d/out"; }
+  SHELL=/bin/zsh sh "$REPO/install.sh" > "$d/out" 2>&1 </dev/null; rc=$?
+(( rc == 0 )) && ok "path: an install with fpath-only .zshrc succeeds" \
+  || { fail "path: fpath-only install failed (rc=$rc)"; cat "$d/out"; }
 grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
-  && ok "path: a scan that could not run is still told the compinit line" \
-  || { fail "path: a scan that could not run suppressed the compinit line"; cat "$d/out"; }
-grep -qF "nothing in it starts zsh's completion system" "$d/out" \
-  && fail "path: a scan that could not run was reported as a verdict" \
-  || ok "path: a scan that could not run is not reported as a verdict"
+  && ok "path: fpath-only .zshrc is told the compinit line" \
+  || { fail "path: fpath-only .zshrc suppressed the compinit line"; cat "$d/out"; }
 grep -qF 'fpath=' "$d/out" \
-  && fail "path: a scan that could not run is told the fpath line the rc already has" \
-  || ok "path: a scan that could not run is not told the fpath line again"
+  && fail "path: fpath-only .zshrc is told the fpath line the rc already has" \
+  || ok "path: fpath-only .zshrc is not told the fpath line again"
 [[ "$(<"$d/home/.zshrc")" == "$failed_rc" ]] \
-  && ok "path: a scan that could not run leaves .zshrc byte-identical" || fail "path: installer edited .zshrc"
+  && ok "path: fpath-only .zshrc stays byte-identical" || fail "path: installer edited .zshrc"
 
 # ZDOTDIR moves the zsh file; an unknown or unset SHELL gets the zsh advice, which
 # is what a bare `env -i` run (every test above this section) always printed.

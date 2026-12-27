@@ -16,10 +16,11 @@ import (
 // installArgs is the parsed form of `ccmorph-core install`: an internal
 // entrypoint install.sh's local path hands the source root and platform to.
 type installArgs struct {
-	sourceRoot string
-	osName     string
-	arch       string
-	uninstall  bool
+	sourceRoot      string
+	osName          string
+	arch            string
+	uninstall       bool
+	supportsInstall bool
 }
 
 // installRun carries one install's inputs and writers. It exists so the
@@ -50,6 +51,11 @@ func installMainWith(args []string, stdin io.Reader, stdout, stderr io.Writer, i
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
+	}
+	// Capability probe for install.sh's installed-core fallback: answer before
+	// touching the platform, filesystem, or uninstall/install paths.
+	if opts.supportsInstall {
+		return 0
 	}
 	if installIsWindowsOS(opts.osName) {
 		fmt.Fprintln(stderr, "ccmorph runs on macOS and Linux, including WSL. On Windows, open a WSL shell and run this again there.")
@@ -83,6 +89,8 @@ func parseInstallArgs(args []string) (installArgs, error) {
 		switch {
 		case arg == "--uninstall":
 			opts.uninstall = true
+		case arg == "--supports-install":
+			opts.supportsInstall = true
 		case arg == "--source-root":
 			i++
 			if i >= len(args) {
@@ -374,7 +382,7 @@ func (r *installRun) run() int {
 			}
 		}
 		for _, entry := range InstallManifest() {
-			warning, err := InstallReplaceFile(installJoin(sourceRoot, entry.Rel), installJoin(configRoot, entry.Rel))
+			warning, err := InstallReplaceFile(installJoin(sourceRoot, entry.Rel), installJoin(configRoot, entry.Dest()))
 			if code := r.failPlacement(warning, err); code != 0 {
 				return code
 			}
@@ -385,7 +393,7 @@ func (r *installRun) run() int {
 		if !entry.Executable {
 			continue
 		}
-		if err := r.addExecutable(installJoin(configRoot, entry.Rel)); err != nil {
+		if err := r.addExecutable(installJoin(configRoot, entry.Dest())); err != nil {
 			fmt.Fprintln(r.stderr, err.Error())
 			return 1
 		}

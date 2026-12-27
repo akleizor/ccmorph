@@ -242,6 +242,72 @@ func TestInstallMainArgumentParsing(t *testing.T) {
 	})
 }
 
+func TestInstallMainSupportsInstallProbe(t *testing.T) {
+	t.Run("parser accepts the capability flag", func(t *testing.T) {
+		got, err := parseInstallArgs([]string{"--supports-install"})
+		if err != nil {
+			t.Fatalf("parseInstallArgs: %v", err)
+		}
+		if !got.supportsInstall || got.uninstall || got.sourceRoot != "" {
+			t.Fatalf("parsed = %#v, want only supportsInstall set", got)
+		}
+		got, err = parseInstallArgs([]string{"--supports-install", "--uninstall", "--os", "Darwin"})
+		if err != nil {
+			t.Fatalf("parseInstallArgs combined: %v", err)
+		}
+		if !got.supportsInstall || !got.uninstall || got.osName != "Darwin" {
+			t.Fatalf("parsed combined = %#v", got)
+		}
+		if _, err := parseInstallArgs([]string{"--supports-install", "--bogus"}); err == nil {
+			t.Fatal("parseInstallArgs accepted an unknown argument beside --supports-install")
+		}
+	})
+
+	t.Run("probe exits 0 with no output and no writes", func(t *testing.T) {
+		base := t.TempDir()
+		home := filepath.Join(base, "missing home")
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", "")
+		t.Setenv("CCMORPH_STATE_DIR", "")
+		cases := [][]string{
+			{"--supports-install"},
+			{"--supports-install", "--os", "windows"},
+			{"--supports-install", "--uninstall"},
+			{"--supports-install", "--source-root", filepath.Join(base, "no source"), "--os", "windows", "--arch", "arm64"},
+		}
+		for _, args := range cases {
+			var out, errOut bytes.Buffer
+			code := InstallMain(args, strings.NewReader(""), &out, &errOut)
+			if code != 0 {
+				t.Errorf("InstallMain(%v) = %d, want 0", args, code)
+			}
+			if out.Len() != 0 || errOut.Len() != 0 {
+				t.Errorf("InstallMain(%v) output = stdout %q stderr %q, want both empty", args, out.String(), errOut.String())
+			}
+			if _, err := os.Lstat(home); !os.IsNotExist(err) {
+				t.Errorf("InstallMain(%v) touched HOME: %v", args, err)
+			}
+		}
+	})
+
+	t.Run("bad arguments beside the probe still exit 2", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "home")
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", "")
+		var out, errOut bytes.Buffer
+		code := InstallMain([]string{"--supports-install", "--bogus"}, strings.NewReader(""), &out, &errOut)
+		if code != 2 {
+			t.Fatalf("code = %d, want 2", code)
+		}
+		if out.Len() != 0 || !strings.HasPrefix(errOut.String(), "ccmorph install: ") {
+			t.Fatalf("stdout %q stderr %q", out.String(), errOut.String())
+		}
+		if _, err := os.Lstat(home); !os.IsNotExist(err) {
+			t.Fatalf("bad probe argv touched HOME: %v", err)
+		}
+	})
+}
+
 func TestInstallMainFreshInstallFlow(t *testing.T) {
 	f := newInstallFixture(t)
 	// Inherited secure variables must be overridden by the installer.
@@ -266,7 +332,7 @@ func TestInstallMainFreshInstallFlow(t *testing.T) {
 		t.Fatalf("stderr = %q, want empty", errOut)
 	}
 	for _, entry := range InstallManifest() {
-		dst := filepath.Join(f.config, filepath.FromSlash(entry.Rel))
+		dst := filepath.Join(f.config, filepath.FromSlash(entry.Dest()))
 		src := filepath.Join(f.src, filepath.FromSlash(entry.Rel))
 		if got, want := readInstallFile(t, dst), readInstallFile(t, src); got != want {
 			t.Errorf("%s content = %q, want %q", entry.Rel, got, want)
