@@ -141,35 +141,18 @@ func (s *EnvSession) GetModelMap(ctx context.Context, profileName string) (map[s
 	return CleanModelMap(doc["model_map"]), true
 }
 
-// tierSettingValues extracts `tier.<alias>=<model>` values from rc-hosts config
-// text using Python's config_lines rule (splitlines, cut at first `#`, strip).
-func tierSettingValues(text string) []string {
-	const prefix = "tier."
-	var values []string
-	for _, raw := range pySplitLines(text) {
-		head, _, _ := strings.Cut(raw, "#")
-		line := pyStrip(head)
-		if !strings.HasPrefix(line, prefix) {
-			continue
-		}
-		if val := pyStrip(line[len(prefix):]); val != "" {
-			values = append(values, val)
-		}
-	}
-	return values
-}
-
-// HostTierMap returns the {alias: model} pins a host applies: out-of-family tiers
+// TierMap returns the {alias: model} pins a host applies: out-of-family tiers
 // from profileTiers (skipping aliases whose model begins with "claude-"+alias)
-// overlaid by explicit `tier.<alias>=<model>` lines in configText.
-func HostTierMap(configText string, profileTiers map[string]string) map[string]string {
+// overlaid by explicit `tier.<alias>=<model>` lines read through this settings
+// registry. An unmapped tier reader applies no lines.
+func (s Settings) TierMap(configText string, profileTiers map[string]string) map[string]string {
 	out := make(map[string]string)
 	for alias, model := range profileTiers {
 		if model != "" && !strings.HasPrefix(strings.ToLower(model), "claude-"+alias) {
 			out[alias] = model
 		}
 	}
-	for _, pin := range tierSettingValues(configText) {
+	for _, pin := range s.Values(configText, ReaderTierMap) {
 		rawAlias, rawModel, _ := strings.Cut(pin, "=")
 		alias := pyStrip(rawAlias)
 		model := pyStrip(rawModel)
@@ -178,6 +161,12 @@ func HostTierMap(configText string, profileTiers map[string]string) map[string]s
 		}
 	}
 	return out
+}
+
+// HostTierMap returns the {alias: model} pins a host applies under the default
+// settings registry.
+func HostTierMap(configText string, profileTiers map[string]string) map[string]string {
+	return DefaultSettings().TierMap(configText, profileTiers)
 }
 
 // ReadProfileTiers reads a route's tier map from `ccmorph-core cli get <route> --json`,
@@ -289,7 +278,7 @@ func (s *EnvSession) RouteTiers(ctx context.Context, route, configText string) m
 				out[alias] = model
 			}
 		}
-		for _, pin := range tierSettingValues(configText) {
+		for _, pin := range SettingValues(configText, ReaderTierMap) {
 			rawAlias, rawModel, _ := strings.Cut(pin, "=")
 			alias := pyStrip(rawAlias)
 			model := pyStrip(rawModel)
