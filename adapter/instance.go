@@ -355,7 +355,13 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 		}
 		shim.MoveFlatRowsAsync()
 		inst.Port = ln.Addr().(*net.TCPAddr).Port
-		p := &proc{done: make(chan struct{}), stop: func() { srv.Close(); ln.Close() }}
+		p := &proc{done: make(chan struct{}), stop: func() {
+			srv.Close()
+			ln.Close()
+			if c, ok := srv.Handler.(interface{ CloseIdleConnections() }); ok {
+				c.CloseIdleConnections()
+			}
+		}}
 		go func() { srv.Serve(ln); close(p.done) }()
 		inst.shimProc = p
 	} else {
