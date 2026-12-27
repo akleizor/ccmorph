@@ -369,4 +369,3 @@ func TestDaemonAmbientProxyFingerprintTracksNoProxy(t *testing.T) {
 		t.Fatalf("expected NO_PROXY change to change fingerprint, both = %q", fp1)
 	}
 }
-
