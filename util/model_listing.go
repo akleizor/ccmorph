@@ -1,15 +1,9 @@
 package util
 
 import (
-	"context"
 	"encoding/json"
-	"fmt"
-	"os/exec"
-	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/ordjson"
@@ -22,109 +16,6 @@ import (
 func modelsCountDoc(payload any) (int, bool) {
 	rows, verdict := ctxwindow.ListingShape(payload)
 	return len(rows), verdict != ctxwindow.ListingNotAListing
-}
-
-var pythonName = regexp.MustCompile(`(?i)^python(?:\d+(?:\.\d+)*)?$`)
-
-func execIndex(args []string) int {
-	if len(args) == 0 {
-		return -1
-	}
-	if pythonName.MatchString(filepath.Base(args[0])) {
-		if len(args) > 1 {
-			return 1
-		}
-		return -1
-	}
-	return 0
-}
-
-// runningAdapter is "<pid>\t<holder>:<name>,..." for the profile's running adapter,
-// "" when there is none, and __UNKNOWN__ when the process table cannot be read.
-// The holders are the spawned children worth checking (`ccmorph-core translator`;
-// a CCMORPH_SHIM_HOOKS build, any other child) and, when no hooks child exists,
-// the adapter process itself as "shim": the stock shim is served in-process, so
-// its listener is the adapter's own.
-func runningAdapter(profile string) string {
-	// Bounded at a second (GH-467): the sysctl read is the kernel's own cost,
-	// but the ps it falls back to makes three passes — an answer past the bound
-	// is SKIP, never a hang and never a half report. The goroutine cannot be
-	// joined, so the same deadline bounds the work itself (GH-515): the ps it is
-	// in is killed with the context, not left running behind the answer.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	done := make(chan map[int]psRow, 1)
-	go func() { done <- processTableWithin(ctx) }()
-	select {
-	case t := <-done:
-		if t == nil {
-			return "__UNKNOWN__"
-		}
-		return adapterSession(t, profile)
-	case <-ctx.Done():
-		return "__UNKNOWN__"
-	}
-}
-
-// adapterSession is runningAdapter's answer from a table already read: the
-// adapter's pid and the children worth a listener check, in the pid order the
-// table itself prints.
-func adapterSession(t map[int]psRow, profile string) string {
-	pid := findAdapter(t, profile)
-	if pid == 0 {
-		return ""
-	}
-	return adapterChildren(t, pid, argvOf)
-}
-
-func adapterChildren(t map[int]psRow, pid int, readArgv func(int) ([]string, bool)) string {
-	var children []string
-	shimChild := false
-	for _, cpid := range sortedPids(t) {
-		if t[cpid].ppid != pid {
-			continue
-		}
-		argv, ok := readArgv(cpid)
-		if !ok {
-			continue
-		}
-		if ci := execIndex(argv); ci >= 0 {
-			base := filepath.Base(argv[ci])
-			if isLauncherComm(base) {
-				if ci+1 < len(argv) && argv[ci+1] == "translator" {
-					children = append(children, fmt.Sprintf("%d:translator", cpid))
-				}
-				continue
-			}
-			children = append(children, fmt.Sprintf("%d:%s", cpid, base))
-			shimChild = true
-		}
-	}
-	// The stock shim is served inside the adapter process, not spawned (only
-	// a CCMORPH_SHIM_HOOKS build runs as a child): with no such
-	// child, the adapter's own pid is the listener doctor must be told to
-	// check — the port a live session's base_url points at.
-	if !shimChild {
-		children = append(children, fmt.Sprintf("%d:shim", pid))
-	}
-	return fmt.Sprintf("%d\t%s", pid, strings.Join(children, ","))
-}
-
-// listenerOf is the first TCP listen address of a pid, __UNKNOWN__ when lsof cannot say.
-func listenerOf(pid string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	raw, err := exec.CommandContext(ctx, "lsof", "-nP", "-a", "-p", pid, "-iTCP", "-sTCP:LISTEN").Output()
-	if err != nil {
-		return "__UNKNOWN__"
-	}
-	rows := strings.Split(string(raw), "\n")
-	for _, row := range rows[min(1, len(rows)):] {
-		if f := strings.Fields(row); len(f) > 0 {
-			return f[max(len(f)-2, 0)]
-		}
-	}
-	return ""
 }
 
 // listing returns the data list of a /v1/models payload, ok=false when the
@@ -181,7 +72,7 @@ func ModelsFilteredJSON(conf, body string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	allowed := map[string]bool{}
+	allowed := make(map[string]bool)
 	for _, m := range entries {
 		if id, ok := chatModel(m); ok && !ctxwindow.IsExcluded(fields, id) {
 			allowed[id] = true
@@ -222,45 +113,6 @@ func pyStr(v any) string {
 		return string(t)
 	}
 	return jsonOut(v)
-}
-
-// EffortRow is one model's effort override.
-type EffortRow struct{ Model, Effort string }
-
-// EffortRows are the per-model effort overrides of a projected model-settings
-// document (JSON), by model name.
-func EffortRows(doc string) []EffortRow {
-	v, err := ordjson.Parse([]byte(doc))
-	d := asObj(v)
-	if err != nil || d == nil {
-		return nil
-	}
-	rows := asObj(getKey(d, "modelSettings"))
-	if rows == nil {
-		return nil
-	}
-	keys := rows.Keys()
-	sort.Strings(keys)
-	var out []EffortRow
-	for _, k := range keys {
-		rv, _ := rows.Get(k)
-		out = append(out, EffortRow{k, pyStr(getKey(asObj(rv), "effortLevel"))})
-	}
-	return out
-}
-
-// SavedProviderModels are the picker values saved in a provider's .claude.json.
-func SavedProviderModels(claudeJSON string) (values []string) {
-	var rows []any
-	if v, err := loadJSON(claudeJSON); err == nil {
-		rows, _ = getKey(asObj(v), "additionalModelOptionsCache").([]any)
-	}
-	for _, r := range rows {
-		if value, ok := getKey(asObj(r), "value").(string); ok && value != "" && !hasSpace(value) {
-			values = append(values, value)
-		}
-	}
-	return values
 }
 
 // ModelRow is one model of a gateway listing and its label: the owner when the
@@ -430,7 +282,7 @@ func servedRefusalDoc(payload any, want, mapJSON, who string) (string, bool) {
 	}
 	rows, _ := gwModelsDoc(payload, nil)
 	var ids []string
-	seen := map[string]bool{}
+	seen := make(map[string]bool)
 	for _, r := range rows {
 		if seen[r.ID] {
 			continue
