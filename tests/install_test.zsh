@@ -2214,14 +2214,23 @@ if _own hint; then
 ! grep -q '^_ccm_pkg_hint()' "$REPO/install.sh" \
   && ok "hint: install.sh carries no duplicate _ccm_pkg_hint shell table" \
   || fail "hint: install.sh still defines _ccm_pkg_hint"
-d="$TMP/hint"; mkdir -p "$d"
+d="$TMP/hint"; rm -rf "$d"; mkdir -p "$d/sys"
+# Filter host package managers and fzf/claude/cliproxyapi out of /usr/bin and /bin
+# so Ubuntu's /usr/bin/apt-get never outranks lower-precedence stubs.
+for _hf in /usr/bin/*(N) /bin/*(N); do
+  _ht=${_hf:t}
+  case "$_ht" in
+    brew|apt-get|dnf|apk|pacman|zypper|fzf|claude|cliproxyapi) continue ;;
+  esac
+  [[ -e "$d/sys/$_ht" || -L "$d/sys/$_ht" ]] || ln -s "$_hf" "$d/sys/$_ht"
+done
 hint_for() {  # $1 = package (fzf), rest = package managers present (as stubs)
   local pkg="$1"; shift
   rm -rf "$d/pbin" "$d/ran" "$d/home"; mkdir -p "$d/pbin" "$d/ran" "$d/home"
   printf '#!/bin/sh\nexit 0\n' > "$d/pbin/claude"; chmod +x "$d/pbin/claude"
   printf '#!/bin/sh\nexit 0\n' > "$d/pbin/cliproxyapi"; chmod +x "$d/pbin/cliproxyapi"
   for m in "$@"; do printf '#!/bin/sh\necho "STUB %s CALLED" >&2\n: > "%s/ran/%s"\nexit 1\n' "$m" "$d" "$m" > "$d/pbin/$m"; chmod +x "$d/pbin/$m"; done
-  env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/pbin:/usr/bin:/bin" \
+  env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/pbin:$d/sys" \
     sh "$REPO/install.sh" </dev/null 2>&1
 }
 hint_mgr=(brew apt-get dnf apk pacman zypper)
