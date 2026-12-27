@@ -56,7 +56,7 @@ func installMainWith(args []string, stdin io.Reader, stdout, stderr io.Writer, i
 		return 1
 	}
 	if opts.uninstall {
-		return runUninstall(opts, stdout, stderr, nil)
+		return runUninstall(opts, stdout, stderr, guardUninstallPlan)
 	}
 	layout, err := installResolveLayout(opts)
 	if err != nil {

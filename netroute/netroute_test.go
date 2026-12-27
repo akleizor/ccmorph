@@ -34,7 +34,7 @@ func TestParse(t *testing.T) {
 		{"   ", ""},
 		{"http://bridge.test:3128", "http://bridge.test:3128"},
 		{" http://bridge.test:3128 ", "http://bridge.test:3128"}, // the conf's trailing space is no proxy it names
-		{"127.0.0.1:3128", ""}, // no scheme: unparsable, as it always was
+		{"127.0.0.1:3128", ""},                                   // no scheme: unparsable, as it always was
 		{"://bad", ""},
 		{"http://proxy:bad-port", ""},  // a port Go refuses and no reading recovers
 		{"http://[::1", ""},            // an unclosed host
