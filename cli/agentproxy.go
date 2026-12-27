@@ -25,6 +25,7 @@ import (
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -50,10 +51,17 @@ type agentHop struct {
 	run string // its run dir: picks, the trust bundle, the Bash env file
 
 	mu       sync.Mutex
+	stopped  bool
 	targets  map[string]*target
 	bridges  []heldBridge   // provider bridges this session holds a use of
 	adapters []*daemonLease // daemon leases this session holds a use of
 	logMu    sync.Mutex
+
+	// originMu serializes session-origin lease refreshes across daemon restarts
+	// and guards bashEnvBase/bashEnvTheirs so bash-env.sh stays in sync.
+	originMu      sync.Mutex
+	bashEnvBase   []string
+	bashEnvTheirs string
 
 	// idleAfter releases a subagent's daemon lease once no request has
 	// used its target for this long (zero means idleSubagentHold). idleNow and
@@ -98,7 +106,7 @@ const idleSubagentHold = 10 * time.Minute
 // adapterGone: the daemon/adapter a cached target names has exited, so the target is
 // resolved again instead of failing every later request.
 func adapterGone(lease *daemonLease) bool {
-	return lease != nil && lease.PID > 0 && proc.Probe(lease.PID) == proc.Gone
+	return lease != nil && lease.Dead()
 }
 
 // bridgeGone: the provider bridge a cached target names has exited, so the
@@ -250,6 +258,9 @@ func (l *launcher) startAgentHop(o agentproxy.Options, extra string) (*agentHop,
 	}
 	o.Dir = filepath.Join(h.run, "agents")
 	o.Resolve = h.resolver(l)
+	if o.Origin != nil && l.hasDaemonSessionLease(o.Profile) {
+		o.OriginFunc = h.originRefresher(l, o.Profile, o.Origin)
+	}
 	o.Logf = func(format string, args ...any) {
 		h.logMu.Lock()
 		defer h.logMu.Unlock()
@@ -272,12 +283,20 @@ func (l *launcher) startAgentHop(o agentproxy.Options, extra string) (*agentHop,
 // session's own value of every key the proxy changed, after the person's own
 // CLAUDE_ENV_FILE, if any.
 func (h *agentHop) bashEnv(env []string, theirs string) (string, error) {
+	h.originMu.Lock()
+	defer h.originMu.Unlock()
+	h.bashEnvBase = slices.Clone(env)
+	h.bashEnvTheirs = theirs
+	return h.writeBashEnvLocked()
+}
+
+func (h *agentHop) writeBashEnvLocked() (string, error) {
 	var b strings.Builder
-	if theirs != "" {
-		fmt.Fprintf(&b, "[ -r %s ] && . %s\n", shellQuote(theirs), shellQuote(theirs))
+	if h.bashEnvTheirs != "" {
+		fmt.Fprintf(&b, "[ -r %s ] && . %s\n", shellQuote(h.bashEnvTheirs), shellQuote(h.bashEnvTheirs))
 	}
 	for _, k := range append(slices.Clone(sessionKeys), profile.ProxyExemptionEnv...) {
-		if v, ok := envGet(env, k); ok {
+		if v, ok := envGet(h.bashEnvBase, k); ok {
 			fmt.Fprintf(&b, "export %s=%s\n", k, shellQuote(v))
 		} else if v, ok := os.LookupEnv(k); ok && k != agentproxy.DirEnv && !slices.Contains(profile.BackendEnv, k) {
 			// A backend key absent from the launch env is one `util claude-session`
@@ -288,7 +307,81 @@ func (h *agentHop) bashEnv(env []string, theirs string) (string, error) {
 		}
 	}
 	path := filepath.Join(h.run, "bash-env.sh")
-	return path, os.WriteFile(path, []byte(b.String()), 0o600)
+	return path, paths.AtomicWrite(paths.WriteIn{
+		Path: path,
+		Temp: ".bash-env-",
+		Data: []byte(b.String()),
+		Mode: 0o600,
+	})
+}
+
+func (h *agentHop) isStopped() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.stopped
+}
+
+func (l *launcher) hasDaemonSessionLease(name string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.guardedAdapterStop == nil && l.daemonLease != nil && l.daemonLease.daemon && l.adapterProfile == name
+}
+
+// originRefresher keeps a daemon-backed gateway session's origin URL pointing
+// at the live daemon's current port across ccmorph-serve restarts and upgrades.
+// On the fast path (lease alive and no stale dial), it returns the current URL
+// with zero I/O; when the lease died or a dial was refused, concurrent callers
+// coalesce under originMu to re-acquire one session lease and update bash-env.sh.
+func (h *agentHop) originRefresher(l *launcher, name string, initial *url.URL) func(*url.URL) (*url.URL, error) {
+	cur := initial
+	return func(stale *url.URL) (*url.URL, error) {
+		h.originMu.Lock()
+		defer h.originMu.Unlock()
+		if h.isStopped() {
+			return nil, errors.New("agent proxy stopped")
+		}
+		l.mu.Lock()
+		lease := l.daemonLease
+		model := l.adapterModelHint
+		pid := l.launcherPID
+		l.mu.Unlock()
+		if pid <= 0 {
+			pid = os.Getpid()
+		}
+		if lease != nil && !lease.Dead() && (stale == nil || cur.Host != stale.Host) {
+			return cur, nil
+		}
+		newLease, ok := acquireDaemonLease(daemonCore(l.libexec), l.dir, l.profileDirs, name, model, "session", pid, io.Discard)
+		if !ok || newLease.Port == "" {
+			newLease.Close()
+			return nil, fmt.Errorf("adapter for %s did not restart", name)
+		}
+		if h.isStopped() {
+			newLease.Close()
+			return nil, errors.New("agent proxy stopped")
+		}
+		next := *cur
+		next.Scheme = "http"
+		next.Host = "127.0.0.1:" + newLease.Port
+		l.mu.Lock()
+		oldLease := l.daemonLease
+		l.daemonLease, l.adapterPID, l.adapterPort = newLease, newLease.PID, newLease.Port
+		l.mu.Unlock()
+		oldLease.Close()
+		cur = &next
+		if len(h.bashEnvBase) > 0 {
+			h.bashEnvBase = setEnv(h.bashEnvBase, "ANTHROPIC_BASE_URL", next.String())
+			if _, err := h.writeBashEnvLocked(); err != nil {
+				h.logMu.Lock()
+				l.log("agent proxy: failed to update bash-env.sh: " + err.Error())
+				h.logMu.Unlock()
+			}
+		}
+		h.logMu.Lock()
+		l.log("agent proxy: refreshed origin for " + name + " -> " + next.Host)
+		h.logMu.Unlock()
+		return cur, nil
+	}
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
@@ -300,6 +393,7 @@ func (h *agentHop) stop() {
 		return
 	}
 	h.mu.Lock()
+	h.stopped = true
 	p := h.p
 	for _, e := range h.targets {
 		e.evicted = true
@@ -434,7 +528,7 @@ func agentProxyServes(typ string) bool {
 // resolver is where a pick's profile is served. Only the launcher's state is
 // read, never a method that changes it: this runs on the proxy's goroutines.
 func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Target, error) {
-	dir, profiles, core, logPath := l.dir, l.profileDirs, filepath.Join(l.libexec, "ccmorph-core"), l.logOrNull()
+	dir, profiles, core, logPath := l.dir, l.profileDirs, daemonCore(l.libexec), l.logOrNull()
 	resolve := func(pick agentproxy.Pick) (agentproxy.Target, resolvedHolds, error) {
 		var holds resolvedHolds
 		typ, env, err := util.ProfileEnv(dir, profiles, pick.Word, func(string) {})

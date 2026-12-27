@@ -629,7 +629,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 			}
 		}
 		if needsAdapter && opensSession {
-			if l.adapterProfile != name {
+			if l.adapterProfile != name || l.daemonLease.Dead() {
 				l.adapterStop()
 				// No model given or saved, a listing that names no chat model, and
 				// no cached protocol: the adapter has nothing to start. Say so in

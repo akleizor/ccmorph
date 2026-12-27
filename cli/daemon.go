@@ -31,6 +31,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 const (
@@ -886,8 +887,28 @@ type daemonLease struct {
 	Refused bool
 	Log     string
 
+	daemon  bool
+	lost    <-chan struct{}
 	closeFn func()
 	once    sync.Once
+}
+
+// Dead reports whether the daemon or process holding this lease is gone. For a
+// daemon.sock lease, EOF on the open /lease stream signals shutdown or restart
+// immediately (even before OS PID reaping or in-process restarts).
+func (l *daemonLease) Dead() bool {
+	if l == nil {
+		return false
+	}
+	if l.lost != nil {
+		select {
+		case <-l.lost:
+			return true
+		default:
+			return false
+		}
+	}
+	return l.PID > 0 && proc.Probe(l.PID) == proc.Gone
 }
 
 func (l *daemonLease) Close() {
@@ -1093,12 +1114,6 @@ func acquireDaemonLease(core, stateDir, profileDirs, profileName, model, role st
 		errw = io.Discard
 	}
 	logPath := daemonLogPath(stateDir)
-	sockPath, err := ensureDaemonRunning(core, stateDir, profileDirs)
-	if err != nil {
-		fmt.Fprintf(errw, "ccmorph: '%s': %v\n", profileName, err)
-		return &daemonLease{Log: logPath}, false
-	}
-
 	bare := modelid.TrimWindowMarker(model)
 	payload, _ := json.Marshal(leaseRequest{
 		Profile:     profileName,
@@ -1106,52 +1121,95 @@ func acquireDaemonLease(core, stateDir, profileDirs, profileName, model, role st
 		Role:        role,
 		LauncherPID: launcherPID,
 	})
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", sockPath)
-		},
-		DisableKeepAlives:     true,
-		ResponseHeaderTimeout: util.AdapterReadyLimit(),
-	}
-	cl := &http.Client{Transport: tr}
-	resp, err := cl.Post("http://daemon/lease", "application/json", bytes.NewReader(payload))
-	if err != nil {
-		tr.CloseIdleConnections()
-		fmt.Fprintf(errw, "ccmorph: '%s': daemon lease failed: %v\n", profileName, err)
-		return &daemonLease{Log: logPath}, false
-	}
-	line, err := bufio.NewReader(resp.Body).ReadBytes('\n')
-	if err != nil {
-		resp.Body.Close()
-		tr.CloseIdleConnections()
-		fmt.Fprintf(errw, "ccmorph: '%s': daemon closed before readiness.\n", profileName)
-		return &daemonLease{Log: logPath}, false
-	}
-	var lr leaseResponse
-	if err := json.Unmarshal(line, &lr); err != nil {
-		resp.Body.Close()
-		tr.CloseIdleConnections()
-		fmt.Fprintf(errw, "ccmorph: '%s': invalid daemon response: %v\n", profileName, err)
-		return &daemonLease{Log: logPath}, false
-	}
-	if !lr.OK {
-		resp.Body.Close()
-		tr.CloseIdleConnections()
-		if lr.Error != "" {
-			fmt.Fprintln(errw, "ccmorph: "+lr.Error)
-		} else {
-			fmt.Fprintf(errw, "ccmorph: '%s': adapter did not start.\n", profileName)
+	var lastErr string
+	for attempt := range 2 {
+		sockPath, err := ensureDaemonRunning(core, stateDir, profileDirs)
+		if err != nil {
+			fmt.Fprintf(errw, "ccmorph: '%s': %v\n", profileName, err)
+			return &daemonLease{Log: logPath}, false
 		}
-		return &daemonLease{Refused: lr.Refused, Log: logPath}, false
-	}
-	return &daemonLease{
-		PID:  lr.PID,
-		Port: lr.Port,
-		Log:  logPath,
-		closeFn: func() {
+		tr := &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sockPath)
+			},
+			DisableKeepAlives:     true,
+			ResponseHeaderTimeout: util.AdapterReadyLimit(),
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://daemon/lease", bytes.NewReader(payload))
+		if err != nil {
+			cancel()
+			tr.CloseIdleConnections()
+			fmt.Fprintf(errw, "ccmorph: '%s': daemon lease request failed: %v\n", profileName, err)
+			return &daemonLease{Log: logPath}, false
+		}
+		req.Header.Set("Content-Type", "application/json")
+		cl := &http.Client{Transport: tr}
+		resp, err := cl.Do(req)
+		if err != nil {
+			cancel()
+			tr.CloseIdleConnections()
+			lastErr = fmt.Sprintf("ccmorph: '%s': daemon lease failed: %v", profileName, err)
+			if attempt == 0 {
+				continue
+			}
+			fmt.Fprintln(errw, lastErr)
+			return &daemonLease{Log: logPath}, false
+		}
+		br := bufio.NewReader(resp.Body)
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			cancel()
 			resp.Body.Close()
 			tr.CloseIdleConnections()
-		},
-	}, true
+			lastErr = fmt.Sprintf("ccmorph: '%s': daemon closed before readiness.", profileName)
+			if attempt == 0 {
+				continue
+			}
+			fmt.Fprintln(errw, lastErr)
+			return &daemonLease{Log: logPath}, false
+		}
+		var lr leaseResponse
+		if err := json.Unmarshal(line, &lr); err != nil {
+			cancel()
+			resp.Body.Close()
+			tr.CloseIdleConnections()
+			fmt.Fprintf(errw, "ccmorph: '%s': invalid daemon response: %v\n", profileName, err)
+			return &daemonLease{Log: logPath}, false
+		}
+		if !lr.OK {
+			cancel()
+			resp.Body.Close()
+			tr.CloseIdleConnections()
+			if lr.Error != "" {
+				fmt.Fprintln(errw, "ccmorph: "+lr.Error)
+			} else {
+				fmt.Fprintf(errw, "ccmorph: '%s': adapter did not start.\n", profileName)
+			}
+			return &daemonLease{Refused: lr.Refused, Log: logPath}, false
+		}
+		lost := make(chan struct{})
+		go func() {
+			defer func() {
+				resp.Body.Close()
+				tr.CloseIdleConnections()
+				close(lost)
+			}()
+			_, _ = io.Copy(io.Discard, br)
+		}()
+		return &daemonLease{
+			PID:    lr.PID,
+			Port:   lr.Port,
+			Log:    logPath,
+			daemon: true,
+			lost:   lost,
+			closeFn: func() {
+				cancel()
+				<-lost
+			},
+		}, true
+	}
+	fmt.Fprintln(errw, lastErr)
+	return &daemonLease{Log: logPath}, false
 }

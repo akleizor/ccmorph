@@ -45,6 +45,7 @@ type launcher struct {
 	guardedAdapterStop func()
 	adapterProfile     string
 	adapterPort        string
+	adapterModelHint   string
 	// ticket is the guarded launch's validated budget pair (issue #1285);
 	// nil marks an ordinary launch. A guarded launch gets a private adapter,
 	// never a shared one: the shared listener serves its profile unguarded,
@@ -330,9 +331,9 @@ func (l *launcher) signals(ch chan os.Signal) {
 }
 
 func (l *launcher) stopHelpers() {
+	l.swapAgents(nil).stop()
 	l.providerStop()
 	l.adapterStop()
-	l.swapAgents(nil).stop()
 }
 
 // swapAgents sets the agent proxy under the lock (the signal goroutine stops it
