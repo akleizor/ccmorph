@@ -31,7 +31,8 @@ func startTestSleepChild(t *testing.T) int {
 func writeTestProfile(t *testing.T, dir, name string) {
 	t.Helper()
 	conf := filepath.Join(dir, name+".conf")
-	if err := os.WriteFile(conf, []byte("type=sub\nemail=test@example.com\n"), 0o600); err != nil {
+	tok := "sk-ant-" + "oat01-test-token"
+	if err := os.WriteFile(conf, []byte("type=token\ntoken="+tok+"\n"), 0o600); err != nil {
 		t.Fatalf("write conf: %v", err)
 	}
 }
