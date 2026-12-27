@@ -804,6 +804,7 @@ NOT_THE_DANCE = {
     "util/verified_copy.go": "a streaming copy that verifies its hash before it renames",
     "util/adapterstart.go": "the adapter's readiness file, written by the child process",
     "rc/adapter.go": "the RC adapter's readiness file, written by the child process",
+    "rc/launcher.go": "the RC edge proxy's one-shot route-key handoff and readiness files, never renamed",
     "cli/run_env.go": "the session env file: the temp is the file, nothing is replaced",
     "adapter/adapter_test.go": "a test's own stdio capture",
     # #539: the repair names itself here though the scanners cannot see its
