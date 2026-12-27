@@ -161,8 +161,21 @@ func versionFromCommand(args string) string {
 	return ""
 }
 
+func (l *launcher) currentCorePath() string {
+	if l.libexec != "" {
+		core := filepath.Join(l.libexec, "ccmorph-core")
+		if _, err := os.Stat(core); err == nil {
+			if real, err := filepath.EvalSymlinks(core); err == nil {
+				return real
+			}
+			return core
+		}
+	}
+	return currentExecPath()
+}
+
 func (l *launcher) discoverSessions() SessionsReport {
-	curBin := currentExecPath()
+	curBin := l.currentCorePath()
 	report := SessionsReport{
 		CurrentVersion: l.version,
 		CurrentBinary:  curBin,
@@ -307,7 +320,7 @@ func isSessionOutdated(ver, bin, curVer, curBin string, canReload bool) bool {
 	if ver != "" && curVer != "" && ver != curVer {
 		return true
 	}
-	if bin != "" && curBin != "" && bin != curBin {
+	if bin != "" && curBin != "" && bin != curBin && !paths.SameFile(bin, curBin) {
 		return true
 	}
 	return false
