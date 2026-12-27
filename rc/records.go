@@ -302,6 +302,7 @@ type EdgeRecord struct {
 	ModelMap Optional[ModelMap] `json:"model_map,omitzero"`
 	RouteEnv Optional[RouteEnv] `json:"route_env,omitzero"`
 	Route    Optional[string]   `json:"route,omitzero"`
+	Started  Optional[string]   `json:"started,omitzero"`
 }
 
 func (EdgeRecord) isStateRecord() {}
