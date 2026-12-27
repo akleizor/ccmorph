@@ -71,7 +71,9 @@ type streamEvent struct {
 }
 
 // Child arguments are data, never a second routing interface. Only forward
-// worker options whose arity and effect are known, not arbitrary settings.
+// worker options whose arity and effect are known. --settings is accepted only
+// as a path to a readable settings file, never inline JSON: Hive remote turns
+// pass --settings <file> after -- and that is the one accepted form.
 func child(args []string) ([]string, string, error) {
 	var out []string
 	format := "text"
@@ -84,11 +86,11 @@ func child(args []string) ([]string, string, error) {
 				out = append(out, k)
 				continue
 			}
-		case "--mcp-config", "--allowedTools", "--disallowedTools", "--tools", "--permission-mode", "--max-turns", "--json-schema", "--append-system-prompt", "--append-system-prompt-file", "--agents", "--output-format", "--session-id", "--resume", "-r":
+		case "--mcp-config", "--allowedTools", "--disallowedTools", "--tools", "--permission-mode", "--max-turns", "--json-schema", "--append-system-prompt", "--append-system-prompt-file", "--agents", "--settings", "--output-format", "--session-id", "--resume", "-r":
 			if !inline && len(args) > 0 {
 				v, args = args[0], args[1:]
 			}
-			if v != "" && !strings.HasPrefix(v, "-") {
+			if v != "" && !strings.HasPrefix(v, "-") && (k != "--settings" || readableSettingsFile(v)) {
 				if k == "--output-format" {
 					format = v
 				} else {
@@ -100,6 +102,24 @@ func child(args []string) ([]string, string, error) {
 		return nil, "", fmt.Errorf("unsupported worker argument %s", k)
 	}
 	return out, format, nil
+}
+
+// readableSettingsFile accepts only a readable regular file at path, refusing
+// inline JSON values that would smuggle settings instead of a file.
+func readableSettingsFile(path string) bool {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" || strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return false
+	}
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	return f.Close() == nil
 }
 func prepareJob(j job) (cwd string, args []string, format, task string, budget float64, err error) {
 	cwd = cmp.Or(j.cwd, ".")
