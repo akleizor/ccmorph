@@ -2,6 +2,7 @@ package agentproxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -541,4 +542,136 @@ func TestGatewayCallsTargetReleaseOnlyAfterStreamCompletes(t *testing.T) {
 	resp.Body.Close()
 
 	<-released
+}
+
+func TestGatewayModelBodyPreservation(t *testing.T) {
+	type captured struct {
+		body   []byte
+		header http.Header
+		err    error
+	}
+	bodies := make(chan captured, 1)
+	picks := make(chan Pick, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		bodies <- captured{body, r.Header.Clone(), err}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+	base, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw, err := StartGateway(GatewayOptions{
+		AllowUnauthenticated: true,
+		Resolve: func(p Pick) (Target, error) {
+			picks <- p
+			return Target{Base: base, Tiers: map[string]string{"sonnet": "provider-sonnet-v2"}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { gw.Close() })
+
+	// Nested model keys, escapes, whitespace, Unicode and number spellings are
+	// not the gateway's to rewrite, even when the top-level model changes.
+	const rest = `, "messages" : [{"role":"user","content":"香港 \u4f60 \/ \" \\","model":"sonnet[1m]","input":{"n":1e+03,"n":2}}], "max_tokens":16 }` + "\n"
+	large := `{"model":"concrete-model-id","messages":[` + strings.Repeat(`{"role":"user","content":"hello"},`, 32768) + `{"role":"user","content":"last"}]}`
+	cases := []struct {
+		name, body, asked, want string
+	}{
+		{"normal unchanged", " \n{ \"model\" : \"concrete-model-id\"" + rest, "concrete-model-id", " \n{ \"model\" : \"concrete-model-id\"" + rest},
+		{"large unchanged", large, "concrete-model-id", large},
+		{"escaped unchanged", `{"model":"concrete\u002dmodel-id"` + rest, "concrete-model-id", `{"model":"concrete\u002dmodel-id"` + rest},
+		{"window marker", `{"model":"claude-sonnet-5-5[1m]"` + rest, "claude-sonnet-5-5[1m]", `{"model":"claude-sonnet-5-5"` + rest},
+		{"200k marker unchanged", `{"model":"claude-sonnet-5-5[200k]"` + rest, "claude-sonnet-5-5[200k]", `{"model":"claude-sonnet-5-5[200k]"` + rest},
+		{"tier", `{"model":"sonnet"` + rest, "sonnet", `{"model":"provider-sonnet-v2"` + rest},
+		{"tier with marker", `{"model":"sonnet[1m]"` + rest, "sonnet[1m]", `{"model":"provider-sonnet-v2"` + rest},
+		{"escaped key", `{"mo\u0064el":"sonnet"` + rest, "sonnet", `{"mo\u0064el":"provider-sonnet-v2"` + rest},
+		{"duplicate rewrite", ` {"model":"first", "x":{"n":1,"n":2}, "mo\u0064el":"sonnet[1m]"} `, "sonnet[1m]", `{"model":"provider-sonnet-v2","x":{"n":2}}`},
+		{"duplicate unchanged", ` {"model":"sonnet", "model":"concrete-model-id"} `, "concrete-model-id", ` {"model":"sonnet", "model":"concrete-model-id"} `},
+		{"duplicate non-string", `{"model":"sonnet[1m]","model":null}`, "", `{"model":"sonnet[1m]","model":null}`},
+		{"null model", `{"model":null` + rest, "", `{"model":null` + rest},
+		{"number model", `{"model":42` + rest, "", `{"model":42` + rest},
+		{"object model", `{"model":{"model":"sonnet"}` + rest, "", `{"model":{"model":"sonnet"}` + rest},
+		{"missing model", `{"messages":[{"model":"sonnet"}]}`, "", `{"messages":[{"model":"sonnet"}]}`},
+		{"malformed", `{"model":"sonnet","messages":[}`, "", `{"model":"sonnet","messages":[}`},
+		{"trailing garbage", `{"model":"sonnet"} bad`, "", `{"model":"sonnet"} bad`},
+		{"array", `[{"model":"sonnet"}]`, "", `[{"model":"sonnet"}]`},
+		{"scalar", `"sonnet"`, "", `"sonnet"`},
+		{"empty object", ` { } `, "", ` { } `},
+		{"whitespace", " \n\t\r", "", " \n\t\r"},
+	}
+	for _, tc := range cases {
+		for _, compressed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/gzip=%t", tc.name, compressed), func(t *testing.T) {
+				wire := []byte(tc.body)
+				if compressed {
+					var buf bytes.Buffer
+					zw := gzip.NewWriter(&buf)
+					zw.Name = "original-wire.json" // Re-encoding would lose this header.
+					if _, err := zw.Write(wire); err != nil {
+						t.Fatal(err)
+					}
+					if err := zw.Close(); err != nil {
+						t.Fatal(err)
+					}
+					wire = buf.Bytes()
+				}
+				req, err := http.NewRequest(http.MethodPost, "http://"+gw.Addr()+"/p/gw/v1/messages", bytes.NewReader(wire))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				if compressed {
+					req.Header.Set("Content-Encoding", "gzip")
+				}
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status = %d", resp.StatusCode)
+				}
+				got, pick := <-bodies, <-picks
+				if got.err != nil {
+					t.Fatal(got.err)
+				}
+				if pick.Model != tc.asked {
+					t.Errorf("resolver model = %q, want %q", pick.Model, tc.asked)
+				}
+				if got.header.Get("Content-Encoding") != req.Header.Get("Content-Encoding") {
+					t.Fatal("content coding changed")
+				}
+				if tc.body == tc.want && !bytes.Equal(got.body, wire) {
+					t.Fatal("unchanged request wire bytes were re-encoded")
+				}
+				plain, _, err := decodeBody(got.body, got.header, inferenceMax)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(plain, []byte(tc.want)) {
+					t.Fatalf("forwarded body differs: got %d bytes, want %d bytes", len(plain), len(tc.want))
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkGatewayModelRewrite(b *testing.B) {
+	for _, messages := range []int{1, 32768} {
+		body := []byte(`{"model":"claude-sonnet-5-5","messages":[` + strings.Repeat(`{"role":"user","content":"hello"},`, messages-1) + `{"role":"user","content":"last"}]}`)
+		b.Run(fmt.Sprintf("messages=%d", messages), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				model, span, obj := gatewayModelSpan(body)
+				if model != "claude-sonnet-5-5" || span.End == 0 || obj != nil {
+					b.Fatal("unexpected model scan")
+				}
+			}
+		})
+	}
 }
