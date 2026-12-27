@@ -705,6 +705,14 @@ func TestStubSecurityIsTheOnlySecurityOnPath(t *testing.T) {
 	if calls, err := os.ReadFile(filepath.Join(state, "calls")); err != nil || string(calls) != "default-keychain\n" {
 		t.Fatalf("calls %q %v", calls, err)
 	}
+	for range 2 {
+		if got, err := profile.LoginKeychainPath(); err != nil || got != fakeLoginPath(state) {
+			t.Fatalf("stubbed login keychain = %q, %v; want %q", got, err, fakeLoginPath(state))
+		}
+	}
+	if calls, err := os.ReadFile(filepath.Join(state, "calls")); err != nil || string(calls) != "default-keychain\nlogin-keychain\nlogin-keychain\n" {
+		t.Fatalf("stubbed security calls = %q, %v; want both login keychain lookups", calls, err)
+	}
 	if err := exec.Command("security", "dump-keychain").Run(); err == nil {
 		t.Error("the fake answered unknown command dump-keychain")
 	}

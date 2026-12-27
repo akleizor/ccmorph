@@ -2,13 +2,15 @@ package cli
 
 import (
 	"fmt"
-	"github.com/akleizor/ccmorph/util"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util"
 )
 
 // profileDesc is one profile as every surface that describes it shows it: the
@@ -20,6 +22,47 @@ type profileDesc struct {
 	typ             string
 	kind, detail    string
 	private, active bool
+}
+
+// Workers load uncached profiles without touching the launcher memo or emitting
+// diagnostics. Callers replay diagnostics from the results in input order.
+func (l *launcher) readProfilesParallel(names []string, keepWarnings bool) []confMemo {
+	loaded := make([]*confMemo, len(names))
+	var misses []int
+	for i, name := range names {
+		loaded[i] = l.confReads[name]
+		if loaded[i] == nil {
+			misses = append(misses, i)
+		}
+	}
+	if len(misses) > 0 {
+		const maxProfileReaders = 8
+		jobs := make(chan int)
+		var workers sync.WaitGroup
+		for range min(len(misses), maxProfileReaders) {
+			workers.Go(func() {
+				for i := range jobs {
+					loaded[i] = l.loadProfile(names[i])
+				}
+			})
+		}
+		for _, i := range misses {
+			jobs <- i
+		}
+		close(jobs)
+		workers.Wait()
+		for _, i := range misses {
+			l.memoProfile(names[i], loaded[i])
+		}
+	}
+	results := make([]confMemo, len(names))
+	for i, m := range loaded {
+		results[i] = confMemo{fields: maps.Clone(m.fields), err: m.err}
+		if keepWarnings {
+			results[i].notices = m.notices
+		}
+	}
+	return results
 }
 
 // describeProfiles is the one walk that describes every profile: enumeration,
@@ -35,8 +78,12 @@ type profileDesc struct {
 func (l *launcher) describeProfiles(active string, types []string, accept func(map[string]string) bool) ([]profileDesc, int) {
 	var descs []profileDesc
 	skipped := 0
-	for _, n := range l.confNames() {
-		f, err := l.readProfile(n, func(line string) { fmt.Fprintln(os.Stderr, line) })
+	names := l.confNames()
+	for i, m := range l.readProfilesParallel(names, true) {
+		n, f, err := names[i], m.fields, m.err
+		for _, line := range m.notices {
+			say(line)
+		}
 		if err != nil {
 			// The fault line names what the skip line does not — but only for
 			// a content fault: a name the validator itself rejects is fully

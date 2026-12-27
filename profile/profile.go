@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/akleizor/ccmorph/ordjson"
@@ -491,10 +492,48 @@ func IsLoginKeychainRef(ref string) bool {
 	return strings.HasPrefix(ref, "keychain:"+LoginKeychainAccountPrefix)
 }
 
+const systemSecurity = "/usr/bin/security"
+
+type loginKeychainPaths struct {
+	mu    sync.Mutex
+	paths map[string]string
+}
+
+var loginKeychains loginKeychainPaths
+
+func (c *loginKeychainPaths) get(home string, resolve func() (string, error)) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if path, ok := c.paths[home]; ok {
+		return path, nil
+	}
+	path, err := resolve()
+	if err == nil {
+		if c.paths == nil {
+			c.paths = make(map[string]string)
+		}
+		c.paths[home] = path
+	}
+	return path, err
+}
+
 // LoginKeychainPath reads the path printed by security login-keychain. Apple
 // prints the raw path between quotes (not a Go or shell string literal).
 func LoginKeychainPath() (string, error) {
-	out, err := exec.Command("security", "login-keychain").Output()
+	security, err := exec.LookPath("security")
+	if err != nil {
+		return "", err
+	}
+	if security == systemSecurity {
+		return loginKeychains.get(os.Getenv("HOME"), func() (string, error) {
+			return readLoginKeychainPath(security)
+		})
+	}
+	return readLoginKeychainPath(security)
+}
+
+func readLoginKeychainPath(security string) (string, error) {
+	out, err := exec.Command(security, "login-keychain").Output()
 	if err != nil {
 		return "", err
 	}

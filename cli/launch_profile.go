@@ -207,23 +207,30 @@ type confMemo struct {
 // returned as a copy — the fresh map profile.Read hands each caller, which some
 // of them then edit.
 func (l *launcher) readProfile(name string, warn func(string)) (map[string]string, error) {
-	if m, ok := l.confReads[name]; ok {
-		for _, line := range m.notices {
-			warn(line)
-		}
-		return maps.Clone(m.fields), m.err
+	m := l.confReads[name]
+	if m == nil {
+		m = l.loadProfile(name)
+		l.memoProfile(name, m)
 	}
-	m := &confMemo{}
-	f, err := profile.Read(l.dir, name, true, profile.Defaults(), func(line string) {
-		m.notices = append(m.notices, line)
+	for _, line := range m.notices {
 		warn(line)
+	}
+	return maps.Clone(m.fields), m.err
+}
+
+func (l *launcher) loadProfile(name string) *confMemo {
+	m := &confMemo{}
+	m.fields, m.err = profile.Read(l.dir, name, true, profile.Defaults(), func(line string) {
+		m.notices = append(m.notices, line)
 	})
-	m.fields, m.err = f, err
+	return m
+}
+
+func (l *launcher) memoProfile(name string, m *confMemo) {
 	if l.confReads == nil {
 		l.confReads = map[string]*confMemo{}
 	}
 	l.confReads[name] = m
-	return maps.Clone(f), err
 }
 
 // writeConf is one profile's conf written the way every verb writes it, and the

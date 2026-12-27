@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -32,18 +34,56 @@ func TestQuotaDispatchExternalExecutable(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	l := testLauncher(t)
 	l.libexec = t.TempDir()
-	if err := os.WriteFile(filepath.Join(l.dir, "demo.conf"), []byte("type=token\ntoken=quota-test-secret\n"), 0o600); err != nil {
+	security := t.TempDir()
+	t.Setenv("PATH", security)
+	t.Setenv("LOOKUP_LOG_DIR", security)
+	stubSecurity := `#!/bin/sh
+case "$1" in
+login-keychain) printf '"/test/login.keychain-db"\n' ;;
+find-generic-password)
+  printf 'lookup\n' >> "$LOOKUP_LOG_DIR/$5"
+  case "$5" in
+    login.bad_*) exit 1 ;;
+    login.ok_*) printf 'fixture-token\n' ;;
+    *) exit 2 ;;
+  esac ;;
+*) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(security, "security"), []byte(stubSecurity), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	stub := "#!/bin/sh\nprintf 'argv:%s\\n' \"$@\"\nIFS= read -r row\nprintf 'stdin:%s\\n' \"$row\"\nprintf 'stub stderr\\n' >&2\nexit 7\n"
+	var wantOut, wantErr strings.Builder
+	wantOut.WriteString("argv:quota\nargv:--json\n")
+	var accounts []string
+	for i := range 5 {
+		bad, ok := fmt.Sprintf("bad_%d", i), fmt.Sprintf("ok_%d", i)
+		for _, name := range []string{bad, ok} {
+			account := "login." + name + ".token"
+			accounts = append(accounts, account)
+			conf := "type=token\nlean=1\ntoken=keychain:" + account + "\n"
+			if err := os.WriteFile(filepath.Join(l.dir, name+".conf"), []byte(conf), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fmt.Fprintf(&wantErr, "ccmorph: skipping invalid profile '%s' — set it again with: ccmorph config %s\n", bad, bad)
+		fmt.Fprintf(&wantOut, "stdin:%s\ttoken\t%s\tfixture-token\n", ok, filepath.Join(l.profileDirs, ok))
+	}
+	wantErr.WriteString("stub stderr\n")
+	stub := "#!/bin/sh\nprintf 'argv:%s\\n' \"$@\"\nwhile IFS= read -r row; do printf 'stdin:%s\\n' \"$row\"; done\nprintf 'stub stderr\\n' >&2\nexit 7\n"
 	if err := os.WriteFile(filepath.Join(l.libexec, "ccmorph-core"), []byte(stub), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	stdout, stderr, rc := capturePrepareOutput(t, func() int {
-		return l.quota([]string{"demo", "--json"})
+		return l.quota([]string{"--json"})
 	})
-	want := "argv:quota\nargv:--json\nstdin:demo\ttoken\t" + filepath.Join(l.profileDirs, "demo") + "\tquota-test-secret\n"
-	if rc != 7 || stdout != want || stderr != "stub stderr\n" {
-		t.Fatalf("quota = (%q, %q, %d), want (%q, %q, 7)", stdout, stderr, rc, want, "stub stderr\n")
+	if rc != 7 || stdout != wantOut.String() || stderr != wantErr.String() {
+		t.Fatalf("quota = (%q, %q, %d), want (%q, %q, 7)", stdout, stderr, rc, wantOut.String(), wantErr.String())
+	}
+	for _, account := range accounts {
+		b, err := os.ReadFile(filepath.Join(security, account))
+		if err != nil || string(b) != "lookup\n" {
+			t.Errorf("quota lookups for %s = %q, %v; want one lookup", account, b, err)
+		}
 	}
 }
