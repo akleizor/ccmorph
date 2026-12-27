@@ -25,6 +25,7 @@ const retiredVerb = "mea" + "sure"
 var ownVerbs = map[string]bool{"list": true, "inspect": true, "show": true, "add": true, "config": true,
 	"login": true, "default": true, "use": true, "rm": true, "mv": true, "get": true, "set": true,
 	"context": true, "cred": true, "secret": true, "creds": true, "probe": true, "hop": true, "profile": true,
+	"sessions": true, "reload": true,
 	"help": true, "version": true, "run": true, "start": true, "price": true, "router": true, "serve": true, "check": true, retiredVerb: true}
 
 // routerSubHelp maps router subcommands with their own help pages. Kept out of
@@ -43,7 +44,7 @@ var routerSubHelp = map[string]string{
 var verbArity = map[string]int{"list": 0, "use": 1, "inspect": 1,
 	"rm": 1, "mv": 2, "get": 2, "set": 3, "config": 1, "add": 1, "login": 1,
 	"hop": 1, "quota": 2, "update": 1, "uninstall": 0, "version": 0, "help": 1,
-	"profile": 0}
+	"profile": 0, "sessions": 1, "reload": 3}
 
 // extraArg refuses a word beyond what the command takes, naming it.
 func (l *launcher) extraArg(verb, word string) int {
@@ -234,7 +235,7 @@ func (l *launcher) dispatch(args []string) int {
 	case "_env":
 		return l.envVerb(args[1:])
 	case "list", "use", "inspect", "models", "_models", "rm", "mv", "get", "set",
-		"_menu", "_ui", "config", "add", "login", "hop", "profile", "quota", "router", "serve":
+		"_menu", "_ui", "config", "add", "login", "hop", "profile", "sessions", "reload", "quota", "router", "serve":
 		return l.verb(args)
 	}
 	return l.unknown(first, args)

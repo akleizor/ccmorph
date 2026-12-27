@@ -12,8 +12,11 @@ import (
 // ErrNoRelay is the normal end of a launch: no hop request was left behind.
 var ErrNoRelay = errors.New("no relay signal")
 
-// Relay is a session's hop request.
-type Relay struct{ Profile, Session, Model, Effort string }
+// Relay is a session's hop or reload request.
+type Relay struct {
+	Profile, Session, Model, Effort string
+	Reload                          bool
+}
 
 // ReadRelay consumes the hop request a session left behind, removing the file.
 // No file (or a symlink) is ErrNoRelay; a malformed one is an error with the
@@ -29,7 +32,7 @@ func ReadRelay(path string) (Relay, error) {
 	if err != nil {
 		return Relay{}, errors.New("invalid relay signal")
 	}
-	fields := map[string]string{"profile": "", "session": "", "model": "", "effort": ""}
+	fields := map[string]string{"profile": "", "session": "", "model": "", "effort": "", "reload": ""}
 	seen := map[string]bool{}
 	for _, line := range strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n") {
 		k, v, _ := strings.Cut(line, "=")
@@ -44,5 +47,19 @@ func ReadRelay(path string) (Relay, error) {
 	if fields["session"] == "" {
 		return Relay{}, errors.New("invalid relay signal")
 	}
-	return Relay{fields["profile"], fields["session"], fields["model"], fields["effort"]}, nil
+	reload := false
+	switch fields["reload"] {
+	case "", "0":
+	case "1":
+		reload = true
+	default:
+		return Relay{}, errors.New("invalid relay signal")
+	}
+	return Relay{
+		Profile: fields["profile"],
+		Session: fields["session"],
+		Model:   fields["model"],
+		Effort:  fields["effort"],
+		Reload:  reload,
+	}, nil
 }

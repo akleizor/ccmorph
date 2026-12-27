@@ -354,6 +354,39 @@ func HopTarget(t ProcTable, relay, pid int) int {
 	return 0
 }
 
+// IsRelayChild reports whether claudePID is a live Claude Code child of relayPID
+// in the process table snapshot t (matching HopTarget's ancestry rule).
+func IsRelayChild(t ProcTable, relayPID, claudePID int) bool {
+	if relayPID <= 0 || claudePID <= 0 {
+		return false
+	}
+	if _, ok := t[relayPID]; !ok {
+		return false
+	}
+	return HopTarget(t, relayPID, claudePID) == claudePID
+}
+
+// RelayAncestor finds the nearest ccmorph launcher process above claudePID in t,
+// returning its PID and command line (or 0, "" when none exists).
+func RelayAncestor(t ProcTable, claudePID int) (int, string) {
+	r, ok := t[claudePID]
+	if !ok {
+		return 0, ""
+	}
+	pid := r.ppid
+	for n := 0; pid > 1 && n < 8; n++ {
+		p, ok := t[pid]
+		if !ok {
+			return 0, ""
+		}
+		if isLauncherComm(filepath.Base(p.comm)) {
+			return pid, p.args
+		}
+		pid = p.ppid
+	}
+	return 0, ""
+}
+
 // underClaude says whether a Claude Code process is an ancestor of pid.
 func underClaude(t map[int]psRow, pid int) bool {
 	for n := 0; pid > 1 && n < 64; n++ {

@@ -330,6 +330,32 @@ func (l *launcher) runClaude(env, args []string) int {
 	l.ranClaude = true
 	l.child = cmd.Process
 	l.mu.Unlock()
+	configDir, _ := envGet(env, "CLAUDE_CONFIG_DIR")
+	if relayID, ok := envGet(env, "CCMORPH_RELAY_ID"); ok && relayID != "" && l.activeSession != nil {
+		rec := *l.activeSession
+		rec.RelayID = relayID
+		rec.RelayPID = l.launcherPID
+		if rec.RelayPID <= 0 {
+			rec.RelayPID = os.Getpid()
+		}
+		rec.ClaudePID = cmd.Process.Pid
+		rec.Version = l.version
+		rec.Binary = currentExecPath()
+		rec.ConfigDir = configDir
+		if rec.ConfigDir == "" {
+			rec.ConfigDir = paths.ClaudeHome()
+		}
+		if cwd, cerr := os.Getwd(); cerr == nil {
+			rec.CWD = cwd
+		}
+		if privateViewProfile(configDir) != "" {
+			rec.Private = true
+		}
+		rec.StartedAt = currentTimestamp()
+		if recPath := l.writeSessionRecord(rec); recPath != "" {
+			defer os.Remove(recPath)
+		}
+	}
 	err = cmd.Wait()
 	l.mu.Lock()
 	l.child = nil
@@ -337,7 +363,6 @@ func (l *launcher) runClaude(env, args []string) int {
 	l.ended = readEndedSession(cmd.Process.Pid)
 	// The child runs in this process's working directory (cmd.Dir is unset), so a
 	// relative CLAUDE_CONFIG_DIR names the store transcriptStore resolves against it.
-	configDir, _ := envGet(env, "CLAUDE_CONFIG_DIR")
 	l.endedTranscript = readEndedTranscript(cmd.Process.Pid, l.profileDirs, configDir)
 	if err == nil {
 		return 0

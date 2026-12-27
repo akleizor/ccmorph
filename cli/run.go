@@ -728,7 +728,20 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 			}
 		}
 		args, table = l.inheritResumePermission(args, resume, flags, opensSession, table)
+		if opensSession {
+			isPriv := false
+			if cf, ok := l.readQuiet(name); ok {
+				isPriv = cf["private"] == "1"
+			}
+			l.activeSession = &sessionRecord{
+				Profile:   name,
+				SessionID: resume,
+				Flags:     append([]string{}, relayArgs...),
+				Private:   isPriv,
+			}
+		}
 		rcClaude = l.runClaude(env, args)
+		l.activeSession = nil
 		if l.forwardedSig() != 0 {
 			os.Remove(relayFile)
 			l.log(fmt.Sprintf("signal %d forwarded to claude; no relay", l.forwardedSig()))
@@ -742,7 +755,14 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 			l.carrySessionFor(resume, filepath.Join(paths.ClaudeHome(), "projects"), true)
 		}
 		args, table = l.inheritResumePermission(args, resume, flags, opensSession, table)
+		if opensSession {
+			l.activeSession = &sessionRecord{
+				SessionID: resume,
+				Flags:     append([]string{}, relayArgs...),
+			}
+		}
 		rcClaude = l.runClaude(append(edge, common...), args)
+		l.activeSession = nil
 		if l.forwardedSig() != 0 {
 			os.Remove(relayFile)
 			l.log(fmt.Sprintf("signal %d forwarded to claude; no relay", l.forwardedSig()))
@@ -763,18 +783,20 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 		return nil, 1
 	}
 	to := rs.Profile
-	if !profile.ValidName(to) || !l.exists(to) || rs.Session == "" {
+	if rs.Session == "" || (!rs.Reload && to == "") || (to != "" && (!profile.ValidName(to) || !l.exists(to))) {
 		l.err("invalid relay signal")
 		return nil, 1
 	}
-	f, ok := l.read(to)
-	if !ok {
-		return nil, 1
+	if to != "" {
+		f, ok := l.read(to)
+		if !ok {
+			return nil, 1
+		}
+		if !l.setupDir(to, f["type"], liveRefuse) {
+			return nil, 1
+		}
 	}
-	if !l.setupDir(to, f["type"], liveRefuse) {
-		return nil, 1
-	}
-	next := &relayNext{args: append([]string{}, relayArgs...), profile: to, session: rs.Session}
+	next := &relayNext{args: append([]string{}, relayArgs...), profile: to, session: rs.Session, reload: rs.Reload}
 	// Claude Code cannot resume a session whose transcript holds no conversation
 	// yet: a hop before the first message would hand it an empty id and end at
 	// Claude Code's own "No conversation found" (#288). Start the target on a
@@ -809,7 +831,7 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 		}
 		next.fresh = true
 	}
-	next.crossed = name == "" || !paths.SameFile(l.conf(name), l.conf(to))
+	next.crossed = (name != to) && (name == "" || to == "" || !paths.SameFile(l.conf(name), l.conf(to)))
 	return next, 0
 }
 

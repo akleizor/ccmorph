@@ -103,6 +103,38 @@ func GCStale(state, profiles, tmp string) {
 		_ = os.Remove(f)
 	}
 
+	// Live session registry files (<state>/sessions/<relay_id>.json) follow the
+	// same relay_id ownership rule as .reswitch.* files.
+	if sessDir, err := os.ReadDir(filepath.Join(state, "sessions")); err == nil {
+		for _, e := range sessDir {
+			if !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			f := filepath.Join(state, "sessions", e.Name())
+			stem := strings.TrimSuffix(e.Name(), ".json")
+			owner, rest, _ := strings.Cut(stem, ".")
+			pid, err := strconv.Atoi(owner)
+			stamp, _, _ := strings.Cut(rest, ".")
+			secS, usecS, hasUsec := strings.Cut(stamp, "_")
+			sec, serr := strconv.ParseInt(secS, 10, 64)
+			usec := 0
+			if hasUsec {
+				usec, _ = strconv.Atoi(usecS)
+			}
+			if err != nil || !paths.IsFile(f) || !old(f, time.Minute) {
+				continue
+			}
+			if serr != nil {
+				if proc.Probe(pid) == proc.Alive {
+					continue
+				}
+			} else if holds(pid, time.Unix(sec, int64(usec)*1000)) {
+				continue
+			}
+			_ = os.Remove(f)
+		}
+	}
+
 	overlays, _ := filepath.Glob(filepath.Join(paths.GlobQuote(profiles), "*", "cache", "launch-settings.*"))
 	var bridges, envs, ends, views, agentRuns []string
 	ents, _ := os.ReadDir(tmp)
