@@ -223,6 +223,7 @@ func TestDispatchChildWorkerArgs(t *testing.T) {
 	for _, k := range []string{"CCMORPH_DEADLINE", "CCMORPH_BUDGET_USD", "CCMORPH_TASK"} {
 		t.Setenv(k, "")
 	}
+	cwd := t.TempDir()
 	for _, tc := range []struct{ in, want []string }{
 		{[]string{"--append-system-prompt-file", "RESEARCH-STANDARD.md"}, []string{"--append-system-prompt-file", "RESEARCH-STANDARD.md"}},
 		{[]string{"--append-system-prompt-file=docs/RESEARCH-STANDARD.md"}, []string{"--append-system-prompt-file", "docs/RESEARCH-STANDARD.md"}},
@@ -231,11 +232,11 @@ func TestDispatchChildWorkerArgs(t *testing.T) {
 		{[]string{"--append-system-prompt-file", "R.md", "--agents", "agents.json", "--tools", "default"},
 			[]string{"--append-system-prompt-file", "R.md", "--agents", "agents.json", "--tools", "default"}},
 	} {
-		out, _, err := child(tc.in)
+		out, _, err := child(tc.in, cwd)
 		if err != nil || !slices.Equal(out, tc.want) {
 			t.Fatalf("child(%v) = %v, %v; want %v", tc.in, out, err, tc.want)
 		}
-		_, forwarded, _, _, _, err := prepareJob(job{cwd: t.TempDir(), id: "job", args: tc.in})
+		_, forwarded, _, _, _, err := prepareJob(job{cwd: cwd, id: "job", args: tc.in})
 		if err != nil || !slices.Equal(forwarded, tc.want) {
 			t.Fatalf("prepareJob(%v) = %v, %v; want %v", tc.in, forwarded, err, tc.want)
 		}
@@ -247,10 +248,10 @@ func TestDispatchChildWorkerArgs(t *testing.T) {
 		{"--append-system-prompt-file"}, {"--agents"}, {"--append-system-prompt-file="},
 		{"--append-system-prompt-file", "R.md", "--model", "other"},
 	} {
-		if out, _, err := child(in); err == nil || out != nil {
+		if out, _, err := child(in, cwd); err == nil || out != nil {
 			t.Fatalf("child(%v) = %v, %v; want rejection", in, out, err)
 		}
-		if _, _, _, _, _, err := prepareJob(job{cwd: t.TempDir(), id: "job", args: in}); err == nil {
+		if _, _, _, _, _, err := prepareJob(job{cwd: cwd, id: "job", args: in}); err == nil {
 			t.Fatalf("prepareJob(%v) passed; want rejection", in)
 		}
 	}
@@ -264,6 +265,140 @@ func TestDispatchChildWorkerArgs(t *testing.T) {
 	line := strings.TrimSpace(string(b))
 	if !strings.Contains(line, "--append-system-prompt-file R.md ") || !strings.Contains(line, "--agents agents.json ") || !strings.Contains(line, "--tools default ") {
 		t.Fatalf("worker argv lost worker flags: %s", b)
+	}
+}
+
+func TestDispatchChildSettingsFile(t *testing.T) {
+	for _, k := range []string{"CCMORPH_DEADLINE", "CCMORPH_BUDGET_USD", "CCMORPH_TASK"} {
+		t.Setenv(k, "")
+	}
+	dir := t.TempDir()
+	settings := filepath.Join(dir, "hive-turn.json")
+	if err := os.WriteFile(settings, []byte(`{"env":{"HIVE_TURN":"1"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := filepath.Join(dir, "unreadable.json")
+	if err := os.WriteFile(unreadable, []byte(`{}`), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
+	for _, tc := range []struct{ in, want []string }{
+		{[]string{"--settings", settings}, []string{"--settings", settings}},
+		{[]string{"--settings=" + settings}, []string{"--settings", settings}},
+		{[]string{"--settings", settings, "--append-system-prompt-file", "R.md"}, []string{"--settings", settings, "--append-system-prompt-file", "R.md"}},
+	} {
+		out, _, err := child(tc.in, dir)
+		if err != nil || !slices.Equal(out, tc.want) {
+			t.Fatalf("child(%v) = %v, %v; want %v", tc.in, out, err, tc.want)
+		}
+		_, forwarded, _, _, _, err := prepareJob(job{cwd: dir, id: "job", args: tc.in})
+		if err != nil || !slices.Equal(forwarded, tc.want) {
+			t.Fatalf("prepareJob(%v) = %v, %v; want %v", tc.in, forwarded, err, tc.want)
+		}
+	}
+	for _, inline := range []string{`{"model":"other"}`, `["model"]`} {
+		if err := os.WriteFile(filepath.Join(dir, inline), []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rejected := [][]string{
+		{"--settings", `{"model":"other"}`},
+		{"--settings=" + `{"model":"other"}`},
+		{"--settings", `["model"]`},
+		{"--settings=" + `["model"]`},
+		{"--settings", filepath.Join(dir, "missing.json")},
+		{"--settings", dir},
+		{"--settings"},
+		{"--settings="},
+		{"--settings", "--model"},
+		{"--settings", settings, "--model", "other"},
+		{"--settings", settings, "--effort", "max"},
+		{"--settings", settings, "--unknown-flag"},
+		{"--settings", settings, "--bogus=1"},
+	}
+	if os.Geteuid() != 0 {
+		rejected = append(rejected, []string{"--settings", unreadable})
+	}
+	for _, in := range rejected {
+		if out, _, err := child(in, dir); err == nil || out != nil {
+			t.Fatalf("child(%v) = %v, %v; want rejection", in, out, err)
+		}
+		if _, _, _, _, _, err := prepareJob(job{cwd: dir, id: "job", args: in}); err == nil {
+			t.Fatalf("prepareJob(%v) passed; want rejection", in)
+		}
+	}
+
+	routerDir := t.TempDir()
+	workerDir := t.TempDir()
+	relative := "hive-relative.json"
+	if err := os.WriteFile(filepath.Join(workerDir, relative), []byte(`{"env":{"HIVE_TURN":"1"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(routerDir, "only-router.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(workerDir, "present"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workerDir, "blocker"), []byte("plain file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(routerDir)
+	for _, tc := range []struct{ in, want []string }{
+		{[]string{"--settings", relative}, []string{"--settings", relative}},
+		{[]string{"--settings=" + relative}, []string{"--settings", relative}},
+		{[]string{"--settings", "present/../" + relative}, []string{"--settings", "present/../" + relative}},
+		{[]string{"--settings", relative, "--append-system-prompt-file", "R.md"}, []string{"--settings", relative, "--append-system-prompt-file", "R.md"}},
+	} {
+		out, _, err := child(tc.in, workerDir)
+		if err != nil || !slices.Equal(out, tc.want) {
+			t.Fatalf("child(%v, workerDir) = %v, %v; want %v", tc.in, out, err, tc.want)
+		}
+		_, forwarded, _, _, _, err := prepareJob(job{cwd: workerDir, id: "job", args: tc.in})
+		if err != nil || !slices.Equal(forwarded, tc.want) {
+			t.Fatalf("prepareJob(%v, workerDir) = %v, %v; want %v", tc.in, forwarded, err, tc.want)
+		}
+	}
+	for _, in := range [][]string{
+		{"--settings", "only-router.json"},
+		{"--settings=only-router.json"},
+		{"--settings", "missing-relative.json"},
+		{"--settings", "missing/../" + relative},
+		{"--settings=missing/../" + relative},
+		{"--settings", "blocker/../" + relative},
+		{"--settings", `  {"model":"other"}`},
+		{"--settings", workerDir + string(os.PathSeparator) + "missing/../" + relative},
+	} {
+		if out, _, err := child(in, workerDir); err == nil || out != nil {
+			t.Fatalf("child(%v, workerDir) = %v, %v; want rejection", in, out, err)
+		}
+		if _, _, _, _, _, err := prepareJob(job{cwd: workerDir, id: "job", args: in}); err == nil {
+			t.Fatalf("prepareJob(%v, workerDir) passed; want rejection", in)
+		}
+	}
+	t.Setenv("EXPECTED_WORKER_DIR", workerDir)
+	e := worker(t, Config{}, `[ "$(pwd)" != "$EXPECTED_WORKER_DIR" ] || test -r hive-relative.json
+printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
+	runCLI(t, 0, "dispatch", "--dry-run", "--cwd", workerDir, "hive remote turn", "--", "--settings", relative, "--append-system-prompt-file", "R.md")
+	runCLI(t, 0, "dispatch", "--cwd", workerDir, "--id", "job-relative-settings", "hive remote turn", "--", "--settings", relative)
+	runCLI(t, 0, "dispatch", "--cwd", workerDir, "--id", "job-uncleaned-settings", "hive remote turn", "--", "--settings", "present/../"+relative)
+	runCLI(t, 2, "dispatch", "--dry-run", "--cwd", workerDir, "hive remote turn", "--", "--settings", "only-router.json")
+	runCLI(t, 2, "dispatch", "--dry-run", "--cwd", workerDir, "hive remote turn", "--", "--settings", "missing/../"+relative)
+	b, err := os.ReadFile(filepath.Join(e.home, "launches"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "--settings "+relative) || !strings.Contains(string(b), "--settings present/../"+relative) {
+		t.Fatalf("worker argv lost caller settings file: %s", b)
+	}
+	runCLI(t, 0, "dispatch", "--dry-run", "hive remote turn", "--", "--settings", settings, "--append-system-prompt-file", "R.md")
+	runCLI(t, 0, "dispatch", "--id", "job-settings", "hive remote turn", "--", "--settings", settings)
+	b, err = os.ReadFile(filepath.Join(e.home, "launches"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "--settings "+settings) {
+		t.Fatalf("worker argv lost caller settings file: %s", b)
 	}
 }
 
