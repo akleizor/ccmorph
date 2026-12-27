@@ -118,9 +118,21 @@ func (b benchmark) metric(metric, effort string) (float64, float64) {
 var version = regexp.MustCompile(`\d+(?:[.-]\d+)*`)
 var digits = regexp.MustCompile(`\d+`)
 var punctuation = regexp.MustCompile(`[^a-z0-9]`)
+var precision = regexp.MustCompile(`(?i)[-_](?:(?:nv|mx)?fp\d+|bf16|int\d+|awq|gptq)$`)
+var routing = regexp.MustCompile(`:[^:/\\]+$`)
+var dateSuffix = regexp.MustCompile(`[-_.](?:\d{8}|\d{4})$`)
 
 func base(m string) string {
-	v, _ := util.StripAgyEffortSuffix(modelid.TrimWindowMarker(m))
+	v := modelid.TrimWindowMarker(m)
+	for {
+		prev := v
+		v, _ = util.StripAgyEffortSuffix(v)
+		v = precision.ReplaceAllString(v, "")
+		v = routing.ReplaceAllString(v, "")
+		if v == prev {
+			break
+		}
+	}
 	return strings.ToLower(v)
 }
 func index(m string) string { return punctuation.ReplaceAllString(filepath.Base(base(m)), "") }
@@ -134,6 +146,33 @@ func newer(a, b string) bool {
 		return ns
 	}
 	return cmp.Or(slices.Compare(n(a), n(b)), cmp.Compare(a, b)) > 0
+}
+func undatedIndex(m string) (string, bool) {
+	v := base(m)
+	u := dateSuffix.ReplaceAllString(v, "")
+	if u == v {
+		return "", false
+	}
+	return index(u), true
+}
+func mergeDated(older, latest benchmark) benchmark {
+	latest.Eng = cmp.Or(latest.Eng, older.Eng)
+	latest.Intel = cmp.Or(latest.Intel, older.Intel)
+	latest.WritingElo = cmp.Or(latest.WritingElo, older.WritingElo)
+	latest.ChineseElo = cmp.Or(latest.ChineseElo, older.ChineseElo)
+	latest.VisionElo = cmp.Or(latest.VisionElo, older.VisionElo)
+	latest.WebdevElo = cmp.Or(latest.WebdevElo, older.WebdevElo)
+	latest.SearchElo = cmp.Or(latest.SearchElo, older.SearchElo)
+	latest.PriceIn = cmp.Or(latest.PriceIn, older.PriceIn)
+	latest.PriceOut = cmp.Or(latest.PriceOut, older.PriceOut)
+	latest.CostPerTask = cmp.Or(latest.CostPerTask, older.CostPerTask)
+	latest.Effort = cmp.Or(latest.Effort, older.Effort)
+	for _, v := range older.Variants {
+		if !slices.ContainsFunc(latest.Variants, func(x benchmark) bool { return x.Effort == v.Effort }) {
+			latest.Variants = append(latest.Variants, v)
+		}
+	}
+	return latest
 }
 func benchmarks(ctx context.Context, c Config, refresh bool) map[string]benchmark {
 	type snapshotFile struct {
@@ -166,13 +205,39 @@ func benchmarks(ctx context.Context, c Config, refresh bool) map[string]benchmar
 		_ = read(path, &doc)
 	}
 	out := map[string]benchmark{}
+	exact := map[string]bool{}
+	dated := map[string][]benchmark{}
 	for _, b := range doc.Models {
-		out[index(b.ID)] = b
+		key := index(b.ID)
+		out[key] = b
+		exact[key] = true
+		if key, ok := undatedIndex(b.ID); ok {
+			dated[key] = append(dated[key], b)
+		}
 		for _, a := range modelid.TierWords {
 			if strings.HasPrefix(b.ID, "claude-"+a+"-") && !strings.Contains(b.ID, "fallback") && newer(b.ID, out[a].ID) {
 				out[a] = b
 			}
 		}
+	}
+	for key, entries := range dated {
+		if exact[key] {
+			continue
+		}
+		slices.SortStableFunc(entries, func(a, b benchmark) int {
+			if newer(a.ID, b.ID) {
+				return 1
+			}
+			if newer(b.ID, a.ID) {
+				return -1
+			}
+			return 0
+		})
+		merged := entries[0]
+		for _, b := range entries[1:] {
+			merged = mergeDated(merged, b)
+		}
+		out[key] = merged
 	}
 	return out
 }

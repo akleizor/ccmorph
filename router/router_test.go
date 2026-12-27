@@ -1104,3 +1104,60 @@ func TestInventoryFallbackMonthSpendSinglePass(t *testing.T) {
 		t.Fatalf("unexpected cached spend entries: a=%+v b=%+v c=%+v", s2.entries["a"].Spend, s2.entries["b"].Spend, s2.entries["c"].Spend)
 	}
 }
+
+// GH-2145: live dry-run dispatch selects the benchmarked Qwen and DeepSeek
+// routes instead of dropping them below floor.
+func TestDispatchDryRunBenchmarkLookup(t *testing.T) {
+	const (
+		qwenModel = "Qwen4-35B-A3B-FP8"
+		glmModel  = "glm-5.3-flash"
+		dsModel   = "deepseek-v4.1-flash"
+		msModel   = "deepseek-ai/DeepSeek-V4.1-Flash-1214:auto"
+		solModel  = "gpt-6.2-sol"
+	)
+	confs := map[string]string{
+		"qwen":     "type=proxy\nmodel=" + qwenModel + "\n",
+		"glm":      "type=proxy\nmodel=" + glmModel + "\n",
+		"deepseek": "type=proxy\nmodel=" + dsModel + "\n",
+		"ms":       "type=proxy\nmodel=" + msModel + "\n",
+		"sol":      "type=proxy\nmodel=" + solModel + "\n",
+	}
+	labels := map[string]Label{
+		"qwen/" + qwenModel:   {Tier: "small"},
+		"glm/" + glmModel:     {Tier: "small"},
+		"deepseek/" + dsModel: {Tier: "mid"},
+		"ms/" + msModel:       {Tier: "mid"},
+		"sol/" + solModel:     {Tier: "mid"},
+	}
+	e := hookSetup(t, Config{Order: []string{dsModel, solModel}, Labels: labels}, confs)
+	raw, err := os.ReadFile(filepath.Join("..", "share", "benchmarks.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.benchmarks, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name      string
+		domain    string
+		tier      string
+		wantModel []string
+	}{
+		{name: "mechanical_small", domain: "mechanical", tier: "small", wantModel: []string{qwenModel}},
+		{name: "code_small", domain: "code", tier: "small", wantModel: []string{qwenModel}},
+		{name: "code_mid", domain: "code", tier: "mid", wantModel: []string{dsModel}},
+		{name: "mechanical_mid", domain: "mechanical", tier: "mid", wantModel: []string{dsModel}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := runCLI(t, 0, "dispatch", "--dry-run", "--json", "--domain", tc.domain, "--tier", tc.tier, "work")
+			var d Decision
+			if err := json.Unmarshal([]byte(out), &d); err != nil {
+				t.Fatalf("decode decision %q: %v", out, err)
+			}
+			if d.Pick == nil || !slices.Contains(tc.wantModel, d.Pick.Model) {
+				t.Fatalf("pick = %+v, want one of %v", d.Pick, tc.wantModel)
+			}
+		})
+	}
+}
