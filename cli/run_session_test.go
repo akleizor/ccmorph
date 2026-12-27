@@ -11,6 +11,9 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -236,6 +239,135 @@ func TestStripForeignThinkingLine(t *testing.T) {
 				t.Fatalf("rewritten when the line must stay: %s", out)
 			}
 		})
+	}
+}
+
+func TestFileContainsBytesP02(t *testing.T) {
+	const chunk = 64 << 10
+	const marker = `"agy-thought"`
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"absent", strings.Repeat("x", 2*chunk), false},
+		{"start", marker + "tail", true},
+		{"middle", "head" + marker + "tail", true},
+		{"end", strings.Repeat("x", chunk) + marker, true},
+		{"split-chunk", strings.Repeat("x", chunk-5) + marker, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "session.jsonl")
+			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := fileContainsBytes(path, []byte(marker)); err != nil || got != tc.want {
+				t.Fatalf("fileContainsBytes = %v, %v; want %v, nil", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCarrySessionForP02(t *testing.T) {
+	root := realTempDir(t)
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	l := &launcher{profileDirs: filepath.Join(root, "profiles")}
+	srcProjects := filepath.Join(l.profileDirs, "src", "projects")
+	const start = `{"type":"assistant","message":{"role":"assistant","content":[`
+	const kept = `{"type":"text","text":"kept answer"}]}}` + "\n"
+	const thinking = `{"type":"thinking","thinking":"internal","signature":`
+	// Pad a valid, unrelated JSONL record so the opening quote of the
+	// signature lands five bytes before the 64 KiB boundary.
+	const userPrefix = `{"type":"user","message":{"role":"user","content":"`
+	const userSuffix = `"}}` + "\n"
+	padding := (64 << 10) - 5 - len(userPrefix+userSuffix+start+thinking)
+	userLine := userPrefix + strings.Repeat("x", padding) + userSuffix
+	realThinking := start + `{"type":"thinking","thinking":"real","signature":"real-sig"},` + kept
+	clean := userLine + start + kept + realThinking
+	dirty := userLine + start + thinking + `"agy-thought"},` + kept + realThinking
+
+	for _, tc := range []struct {
+		name, input string
+		prelinked   bool
+		wantLink    bool
+	}{
+		{"clean-new", clean, false, true},
+		{"clean-existing-link", clean, true, true},
+		{"split-marker-new", dirty, false, false},
+		{"split-marker-existing-link", dirty, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := tc.name
+			src := filepath.Join(srcProjects, "project", id+".jsonl")
+			dstProjects := filepath.Join(t.TempDir(), "projects")
+			dst := filepath.Join(dstProjects, "project", id+".jsonl")
+			if err := os.MkdirAll(filepath.Dir(src), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(src, []byte(tc.input), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.prelinked {
+				if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(src, dst); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !l.carrySessionFor(id, dstProjects, true) {
+				t.Fatal("transcript was not carried")
+			}
+			info, err := os.Lstat(dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if linked := info.Mode()&os.ModeSymlink != 0; linked != tc.wantLink {
+				t.Errorf("destination symlink = %v, want %v", linked, tc.wantLink)
+			}
+			if got, err := os.ReadFile(dst); err != nil || string(got) != clean {
+				t.Errorf("destination does not match clean transcript: %v", err)
+			}
+			if got, err := os.ReadFile(src); err != nil || string(got) != tc.input {
+				t.Errorf("source transcript changed: %v", err)
+			}
+		})
+	}
+}
+
+func TestSessionFileDeduplicatesLinkedStoresP21(t *testing.T) {
+	root := realTempDir(t)
+	home := filepath.Join(root, "home[1]")
+	t.Setenv("HOME", home)
+	l := &launcher{profileDirs: filepath.Join(root, "profiles[2]")}
+	native := filepath.Join(home, ".claude", "projects")
+	private := filepath.Join(l.profileDirs, "00-private", "projects")
+	for _, store := range []string{native, private} {
+		dir := filepath.Join(store, "project")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "shared.jsonl"), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, profile := range []string{"10-alias", "20-alias"} {
+		dir := filepath.Join(l.profileDirs, profile)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(native, filepath.Join(dir, "projects")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := l.sessionStores(), []string{native, private}; !slices.Equal(got, want) {
+		t.Errorf("session stores = %q, want %q", got, want)
+	}
+	if got, ok := l.sessionFile("shared"); !ok || got != filepath.Join(native, "project", "shared.jsonl") {
+		t.Errorf("native transcript should take precedence: got %q, %v", got, ok)
+	}
+	if got, ok := l.sessionFile("missing"); ok || got != "" {
+		t.Errorf("missing transcript = %q, %v", got, ok)
 	}
 }
 

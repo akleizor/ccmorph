@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -205,15 +206,36 @@ func (l *launcher) resumeHint(name string) {
 		l.accent, l.reset, l.bold, name, sid, l.reset)
 }
 
+// sessionStores keeps the first spelling of each physical projects store in
+// search order, so profiles linked to the native store don't repeat its scan.
+func (l *launcher) sessionStores() []string {
+	stores := []string{filepath.Join(paths.ClaudeHome(), "projects")}
+	more, _ := filepath.Glob(filepath.Join(paths.GlobQuote(l.profileDirs), "*", "projects"))
+	stores = append(stores, more...)
+	seen := make(map[string]bool, len(stores))
+	unique := stores[:0]
+	for _, store := range stores {
+		key := filepath.Clean(store)
+		if real, err := filepath.EvalSymlinks(store); err == nil {
+			if abs, err := filepath.Abs(real); err == nil {
+				key = abs
+			}
+		}
+		if !seen[key] {
+			seen[key] = true
+			unique = append(unique, store)
+		}
+	}
+	return unique
+}
+
 // sessionFile is _ccm_session_file: the physical transcript of a session, from
 // native Claude Code's history or any profile's.
 func (l *launcher) sessionFile(id string) (string, bool) {
 	if !sessionID.MatchString(id) {
 		return "", false
 	}
-	stores := []string{filepath.Join(paths.ClaudeHome(), "projects")}
-	more, _ := filepath.Glob(filepath.Join(paths.GlobQuote(l.profileDirs), "*", "projects"))
-	for _, store := range append(stores, more...) {
+	for _, store := range l.sessionStores() {
 		hits, _ := filepath.Glob(filepath.Join(paths.GlobQuote(store), "*", id+".jsonl"))
 		for _, h := range hits {
 			if paths.IsFile(h) {
@@ -280,19 +302,9 @@ func (l *launcher) carrySessionFor(id, dst string, sanitizeForeignThinking bool)
 	for _, h := range hits {
 		if paths.IsFile(h) {
 			if sanitizeForeignThinking {
-				if raw, err := os.ReadFile(h); err == nil {
-					if clean, changed := sanitizeForeignThinkingJSONL(raw); changed {
-						// Write directly to h (atomically replacing any symlink in dst)
-						// so we never mutate another profile's source transcript.
-						_ = paths.AtomicWrite(paths.WriteIn{
-							Path:  h,
-							Temp:  ".session-clean-*.tmp",
-							Data:  clean,
-							Mode:  0o600,
-							Mkdir: 0o700,
-						})
-					}
-				}
+				// Atomically replace any symlink in dst rather than mutating
+				// another profile's source transcript.
+				_, _ = writeSanitizedTranscript(h, h)
 			}
 			return true
 		}
@@ -309,19 +321,10 @@ func (l *launcher) carrySessionFor(id, dst string, sanitizeForeignThinking bool)
 	os.Remove(link)
 	wroteSanitized := false
 	if sanitizeForeignThinking {
-		if raw, err := os.ReadFile(f); err == nil {
-			if clean, changed := sanitizeForeignThinkingJSONL(raw); changed {
-				if paths.AtomicWrite(paths.WriteIn{
-					Path:  link,
-					Temp:  ".session-clean-*.tmp",
-					Data:  clean,
-					Mode:  0o600,
-					Mkdir: 0o700,
-				}) != nil {
-					return false
-				}
-				wroteSanitized = true
-			}
+		var err error
+		wroteSanitized, err = writeSanitizedTranscript(f, link)
+		if err != nil {
+			return false
 		}
 	}
 	if !wroteSanitized {
@@ -340,11 +343,71 @@ func (l *launcher) carrySessionFor(id, dst string, sanitizeForeignThinking bool)
 
 const agyPlaceholderSignature = "agy-thought"
 
+var agyPlaceholderNeedle = []byte(`"` + agyPlaceholderSignature + `"`)
+
+// fileContainsBytes reads 64 KiB at a time, retaining only enough bytes from
+// the preceding reads to detect a match that crosses a chunk boundary.
+func fileContainsBytes(path string, needle []byte) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	if len(needle) == 0 {
+		return true, nil
+	}
+
+	const chunk = 64 << 10
+	buf := make([]byte, chunk+len(needle)-1)
+	overlap := 0
+	for {
+		n, err := f.Read(buf[overlap : overlap+chunk])
+		end := overlap + n
+		if bytes.Contains(buf[:end], needle) {
+			return true, nil
+		}
+		if err == io.EOF {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		overlap = min(end, len(needle)-1)
+		copy(buf[:overlap], buf[end-overlap:end])
+	}
+}
+
+// writeSanitizedTranscript reads the whole source only when it may need a
+// rewrite. Unreadable sources are skipped; only a failed write returns an error.
+func writeSanitizedTranscript(src, dst string) (bool, error) {
+	if has, err := fileContainsBytes(src, agyPlaceholderNeedle); err != nil || !has {
+		return false, nil
+	}
+	raw, err := os.ReadFile(src)
+	if err != nil {
+		return false, nil
+	}
+	clean, changed := sanitizeForeignThinkingJSONL(raw)
+	if !changed {
+		return false, nil
+	}
+	if err := paths.AtomicWrite(paths.WriteIn{
+		Path:  dst,
+		Temp:  ".session-clean-*.tmp",
+		Data:  clean,
+		Mode:  0o600,
+		Mkdir: 0o700,
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // sanitizeForeignThinkingJSONL strips assistant thinking blocks carrying the
 // foreign placeholder signature "agy-thought" from a Claude Code JSONL
 // transcript, preserving all other lines byte-for-byte.
 func sanitizeForeignThinkingJSONL(raw []byte) ([]byte, bool) {
-	if !bytes.Contains(raw, []byte(`"`+agyPlaceholderSignature+`"`)) {
+	if !bytes.Contains(raw, agyPlaceholderNeedle) {
 		return nil, false
 	}
 	var out bytes.Buffer
@@ -362,7 +425,7 @@ func sanitizeForeignThinkingJSONL(raw []byte) ([]byte, bool) {
 			line = rem
 			rem = nil
 		}
-		if bytes.Contains(line, []byte(`"`+agyPlaceholderSignature+`"`)) {
+		if bytes.Contains(line, agyPlaceholderNeedle) {
 			if rewritten, ok := stripForeignThinkingLine(line); ok {
 				line = rewritten
 				changed = true
