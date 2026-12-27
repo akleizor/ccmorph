@@ -1,7 +1,6 @@
 package util
 
 import (
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,16 +101,4 @@ func NormalizePluginIndex(homeDir, profileDir string) bool {
 		}
 	}
 	return true
-}
-
-// normalizePluginIndexVerb is `util normalize-plugin-index <home> <profiles dir>`,
-// a verb install.sh runs.
-func normalizePluginIndexVerb(args []string, _ io.Reader, _, _ io.Writer) int {
-	if len(args) != 2 {
-		return 2
-	}
-	if !NormalizePluginIndex(args[0], args[1]) {
-		return 1
-	}
-	return 0
 }

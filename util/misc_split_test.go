@@ -127,7 +127,6 @@ func TestMiscSplitPlacesSymbolsInFocusedFiles(t *testing.T) {
 	}{
 		{"profile_home_migration.go", "MigrateProfileHome", []string{"string", "string"}, []string{"bool", "error"}},
 		{"plugin_index.go", "NormalizePluginIndex", []string{"string", "string"}, []string{"bool"}},
-		{"plugin_index.go", "normalizePluginIndexVerb", []string{"[]string", "io.Reader", "io.Writer", "io.Writer"}, []string{"int"}},
 		{"settings_validation.go", "SettingsValid", []string{"...string"}, []string{"bool"}},
 		{"statusline_cleanup.go", "UnwireStatusline", []string{"string", "...string"}, []string{"error"}},
 	} {
