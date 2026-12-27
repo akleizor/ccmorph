@@ -16,6 +16,7 @@ import (
 	"github.com/akleizor/ccmorph/cli"
 	"github.com/akleizor/ccmorph/quirks"
 	"github.com/akleizor/ccmorph/quota"
+	"github.com/akleizor/ccmorph/rc"
 	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/translator"
@@ -33,7 +34,10 @@ var commands = map[string]func(args []string){
 	"translator": func(a []string) { translator.Main(a, adapter.WatchChild) },
 	"adapter":    func(a []string) { cli.ApplyLocal(os.Stderr); adapter.Exit(adapter.Main(a)) },
 	"daemon":     func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(cli.RunDaemon(a)) },
-	// the Remote Control edge's proxy (addons/remote-control/ccmorph-rc starts it)
+	// The native RC commands share the same entrypoints with their symlink names.
+	"rc":       func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(rc.Main(a, os.Stdout, os.Stderr)) },
+	"rc-hosts": func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(rc.HostsMain(a, os.Stdout, os.Stderr)) },
+	// The Remote Control edge's proxy.
 	"edge-proxy": func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(agentproxy.EdgeMain(a, os.Stdout, os.Stderr)) },
 	// internal: outlives a SIGKILLed adapter to stop its children
 	"tether":           func(a []string) { adapter.Tether(a) },
@@ -82,8 +86,13 @@ func usage() string {
 
 func main() {
 	// bin/ccmorph is a link to this binary: under that name it is the command.
-	if filepath.Base(os.Args[0]) == "ccmorph" {
+	switch filepath.Base(os.Args[0]) {
+	case "ccmorph":
 		os.Exit(cli.Entry(os.Args[1:], os.Stderr))
+	case "ccmorph-rc":
+		commands["rc"](os.Args[1:])
+	case "ccmorph-rc-hosts":
+		commands["rc-hosts"](os.Args[1:])
 	}
 	// The core answers its own version, whatever name it was run under: the
 	// installer reads it from this path, with no lib/ or command in place yet.

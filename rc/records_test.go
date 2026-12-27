@@ -801,9 +801,10 @@ func TestProtocolRCImportBoundary(t *testing.T) {
 	}
 }
 
-func TestProtocolNoProductionDispatchChange(t *testing.T) {
+func TestProtocolDispatchOnlyInCore(t *testing.T) {
 	root := ".."
 	rcRoot := filepath.Clean(filepath.Join(root, "rc"))
+	core := filepath.Join(root, "cmd", "ccmorph-core", "main.go")
 	var offenders []string
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -819,7 +820,7 @@ func TestProtocolNoProductionDispatchChange(t *testing.T) {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+		if path == core || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
 			return nil
 		}
 		fset := token.NewFileSet()
@@ -843,22 +844,5 @@ func TestProtocolNoProductionDispatchChange(t *testing.T) {
 	}
 	if len(offenders) > 0 {
 		t.Errorf("production files outside rc import rc: %v", offenders)
-	}
-	for _, name := range []string{"ccmorph-rc", "ccmorph-rc-hosts"} {
-		path := filepath.Join(root, "addons", "remote-control", name)
-		fi, err := os.Lstat(path)
-		if err != nil {
-			t.Fatalf("lstat %s: %v", path, err)
-		}
-		if !fi.Mode().IsRegular() {
-			t.Errorf("%s is not a regular file; Python RC must remain the production default", name)
-		}
-		body, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		if !strings.HasPrefix(string(body), "#!/usr/bin/env python3\n") {
-			t.Errorf("%s no longer has a Python shebang", name)
-		}
 	}
 }
