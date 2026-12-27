@@ -228,7 +228,11 @@ func (l *launcher) quota(args []string) int {
 	} else if isTTY(1) && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" {
 		flags = append(flags, "--color")
 	}
-	cmd := exec.Command(filepath.Join(l.libexec, "ccmorph-core"), append([]string{"quota"}, flags...)...)
+	core := filepath.Join(l.libexec, "ccmorph-core")
+	if exe, err := os.Executable(); err == nil && paths.SameFile(exe, core) {
+		return quota.Main(flags, strings.NewReader(input), os.Stdout, os.Stderr)
+	}
+	cmd := exec.Command(core, append([]string{"quota"}, flags...)...)
 	cmd.Stdin = strings.NewReader(input)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return runRC(cmd)

@@ -906,6 +906,10 @@ func coreCopy(t *testing.T) string {
 // it runs util's own route-hold, so the process table shows the fixture's
 // holder the way it shows the real one (#408).
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "quota" && os.Getenv("CCMORPH_TEST_QUOTA_NO_EXEC") == "1" {
+		_, _ = io.WriteString(os.Stderr, "quota unexpectedly spawned the test executable\n")
+		os.Exit(99)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "prelaunch" && os.Getenv("CCMORPH_TEST_PRELAUNCH_MODE") != "" {
 		out := os.Getenv("CCMORPH_TEST_PRELAUNCH_OUT")
 		switch os.Getenv("CCMORPH_TEST_PRELAUNCH_MODE") {
