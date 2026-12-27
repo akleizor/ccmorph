@@ -67,6 +67,37 @@ func TestIsSessionOutdated(t *testing.T) {
 	if !isSessionOutdated("0.6.64", "/bin/a", "0.6.64", "/bin/a", false) {
 		t.Error("non-reloadable legacy session should be outdated")
 	}
+
+	// Hardlinked binaries (same inode, different path) are the same build.
+	tmp := t.TempDir()
+	binA := filepath.Join(tmp, "ccmorph")
+	binB := filepath.Join(tmp, "ccmorph-core")
+	if err := os.WriteFile(binA, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(binA, binB); err != nil {
+		t.Fatal(err)
+	}
+	if isSessionOutdated("0.6.64", binA, "0.6.64", binB, true) {
+		t.Error("hardlinked ccmorph and ccmorph-core should not be outdated")
+	}
+}
+
+func TestCurrentCorePathPrefersLibexecCore(t *testing.T) {
+	t.Parallel()
+	libexec := t.TempDir()
+	core := filepath.Join(libexec, "ccmorph-core")
+	if err := os.WriteFile(core, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.EvalSymlinks(core)
+	if err != nil {
+		want = core
+	}
+	l := &launcher{libexec: libexec}
+	if got := l.currentCorePath(); got != want {
+		t.Fatalf("currentCorePath() = %q, want %q", got, want)
+	}
 }
 
 func TestSessionsListsLiveAndEnrichesClaudeState(t *testing.T) {
