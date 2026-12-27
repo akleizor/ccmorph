@@ -253,15 +253,15 @@ jobs:
               ;;
           esac
 
-  # macOS: one VM per push:main / workflow_dispatch run. GitHub Free Plan grants
-  # 1 concurrent macOS runner, so fanning out 8 separate macOS jobs caused queued
-  # jobs to hit the 15-minute runner queue timeout without starting. Running all
-  # gated macOS suites sequentially on one warm VM avoids queue eviction and
-  # removes macOS artifact upload/download round-trips.
+  # macOS: one VM per run (pull_request, push:main, workflow_dispatch). GitHub
+  # Free Plan grants 1 concurrent macOS runner, so fanning out 8 separate macOS
+  # jobs caused queued jobs to hit the 15-minute runner queue timeout without
+  # starting. Running all gated macOS suites sequentially on one warm VM avoids
+  # queue eviction and removes macOS artifact upload/download round-trips.
   test-macos:
     name: test (macos-latest)
     needs: plan
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && (needs.plan.outputs.run_go == 'true' || needs.plan.outputs.run_shell == 'true' || needs.plan.outputs.run_python == 'true' || needs.plan.outputs.run_install == 'true') }}
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && (needs.plan.outputs.run_go == 'true' || needs.plan.outputs.run_shell == 'true' || needs.plan.outputs.run_python == 'true' || needs.plan.outputs.run_install == 'true') }}
     timeout-minutes: 30
     runs-on: macos-latest
     steps:

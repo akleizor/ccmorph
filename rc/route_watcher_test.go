@@ -10,31 +10,120 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
 )
 
-// TestMain lets a copied test binary act as the fake core for the detached
-// route watcher's `util rc-proc-started <pid>` identity checks and final
-// `exec -a ccmorph <core> _route_stop <handle>` call. Ordinary test runs never
-// have these argv shapes.
-func TestMain(m *testing.M) {
-	maybeRunFakeAdapter()
-	if len(os.Args) == 4 && os.Args[1] == "util" && os.Args[2] == "rc-proc-started" {
-		pid, err := strconv.Atoi(os.Args[3])
-		if err != nil {
-			os.Exit(2)
-		}
-		started, ok := agentproxy.ProcStarted(pid)
-		if !ok {
+// routeWriteSignal publishes a test signal atomically so a polling reader never
+// sees a half-written file.
+func routeWriteSignal(path, text string) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(text), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// routeExecPostArg marks the re-executed image that may publish the post-exec
+// readiness signal. The pre-exec image only writes it after syscall.Exec has
+// replaced the process image with this mode.
+const routeExecPostArg = "_route_exec_post"
+
+// maybeRunRouteExecOwner turns the compiled test binary into the owner process
+// for TestRouteLifetimeOwnerBindingSurvivesExec: the pre-exec image announces
+// readiness, waits for the test's go file, then execs itself in post-exec mode.
+// Only the post-exec image announces post-exec readiness and execs
+// /bin/sleep 300 (preserving PID and kernel start token).
+func maybeRunRouteExecOwner() {
+	if os.Getenv("ROUTE_EXEC_OWNER") != "1" {
+		return
+	}
+	pre := os.Getenv("ROUTE_EXEC_PRE_FILE")
+	goFile := os.Getenv("ROUTE_EXEC_GO_FILE")
+	post := os.Getenv("ROUTE_EXEC_POST_FILE")
+	if pre == "" || goFile == "" || post == "" {
+		fmt.Fprintln(os.Stderr, "ROUTE_EXEC_PRE_FILE, ROUTE_EXEC_GO_FILE and ROUTE_EXEC_POST_FILE are required")
+		os.Exit(2)
+	}
+	if len(os.Args) == 1 && os.Args[0] == routeExecPostArg {
+		if err := routeWriteSignal(post, "post "+os.Args[0]+"\n"); err != nil {
+			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		fmt.Fprintln(os.Stdout, started)
+		if err := syscall.Exec("/bin/sleep", []string{"sleep", "300"}, os.Environ()); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	if err := routeWriteSignal(pre, "pre\n"); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	for {
+		if _, err := os.Stat(goFile); err == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		exe = os.Args[0]
+	}
+	if err := syscall.Exec(exe, []string{routeExecPostArg}, os.Environ()); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+// maybeRunFakeRouteCore lets a copied test binary act as the fake core for the
+// detached route watcher's `util rc-proc-started <pid>` identity checks and
+// final `exec -a ccmorph <core> _route_stop <handle>` call. Fixture runs set
+// ROUTE_START_FILE for the token and record poll/stop events in ROUTE_POLL_FILE
+// and ROUTE_STOP_FILE, avoiding /bin/sh per poll and FIFO signal races.
+func maybeRunFakeRouteCore() {
+	if len(os.Args) == 4 && os.Args[1] == "util" && os.Args[2] == "rc-proc-started" {
+		var output string
+		if startFile := os.Getenv("ROUTE_START_FILE"); startFile != "" {
+			data, err := os.ReadFile(startFile)
+			if err != nil {
+				os.Exit(1)
+			}
+			output = string(data)
+		} else {
+			pid, err := strconv.Atoi(os.Args[3])
+			if err != nil {
+				os.Exit(2)
+			}
+			started, ok := agentproxy.ProcStarted(pid)
+			if !ok {
+				os.Exit(1)
+			}
+			output = started + "\n"
+		}
+		// Publish the poll after reading the start token so a test that observes
+		// poll and updates ROUTE_START_FILE cannot race the token read.
+		if pollFile := os.Getenv("ROUTE_POLL_FILE"); pollFile != "" {
+			if err := routeWriteSignal(pollFile, "poll\n"); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+		}
+		if _, err := fmt.Fprint(os.Stdout, output); err != nil {
+			os.Exit(1)
+		}
 		os.Exit(0)
 	}
 	if len(os.Args) == 3 && os.Args[1] == "_route_stop" {
+		if stopFile := os.Getenv("ROUTE_STOP_FILE"); stopFile != "" {
+			if err := routeWriteSignal(stopFile, "_route_stop\n"+os.Args[2]+"\n"); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			os.Exit(0)
+		}
 		f, err := os.OpenFile(os.Args[2], os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err == nil {
 			_, err = fmt.Fprintf(f, "argv0=%s\narg1=%s\narg2=%s\n", os.Args[0], os.Args[1], os.Args[2])
@@ -48,6 +137,16 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
+}
+
+// TestMain lets a copied test binary act as the fake core for the detached
+// route watcher's `util rc-proc-started <pid>` identity checks and final
+// `exec -a ccmorph <core> _route_stop <handle>` call. Ordinary test runs never
+// have these argv shapes.
+func TestMain(m *testing.M) {
+	maybeRunFakeAdapter()
+	maybeRunRouteExecOwner()
+	maybeRunFakeRouteCore()
 	os.Exit(m.Run())
 }
 
@@ -94,47 +193,52 @@ func routeWaitFile(t *testing.T, path string, timeout time.Duration) []byte {
 	}
 }
 
+const routeWatchTestPATH = "/usr/bin:/bin"
+
+type routeSignal struct {
+	path string
+}
+
+func newRouteSignal(t *testing.T, name string) *routeSignal {
+	t.Helper()
+	return &routeSignal{path: filepath.Join(t.TempDir(), name)}
+}
+
+func (s *routeSignal) wait(t *testing.T) string {
+	t.Helper()
+	return string(routeWaitFile(t, s.path, 5*time.Second))
+}
+
+func (s *routeSignal) none(t *testing.T) {
+	t.Helper()
+	if data, err := os.ReadFile(s.path); err == nil {
+		t.Fatalf("unexpected signal %q at %s", data, s.path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read signal %s: %v", s.path, err)
+	}
+}
+
 type routeWatchFixture struct {
-	binDir    string
 	core      string
-	poll      *testFIFOSignal
-	stop      *testFIFOSignal
-	pollFlag  string
+	poll      *routeSignal
+	stop      *routeSignal
 	startFile string
 }
 
 func newRouteWatchFixture(t *testing.T, initialStart string) *routeWatchFixture {
 	t.Helper()
-	poll := newTestFIFOSignal(t)
-	stop := newTestFIFOSignal(t)
-	binDir := t.TempDir()
-	pollFlag := filepath.Join(t.TempDir(), "polled")
+	poll := newRouteSignal(t, "poll.signal")
+	stop := newRouteSignal(t, "stop.signal")
 	startFile := filepath.Join(t.TempDir(), "start-token")
 	if initialStart != "" {
 		if err := os.WriteFile(startFile, []byte(initialStart+"\n"), 0o600); err != nil {
 			t.Fatalf("write start token: %v", err)
 		}
 	}
-	sleepScript := "#!/bin/sh\n" +
-		"if [ ! -e \"$ROUTE_POLL_FLAG\" ]; then\n" +
-		"  : > \"$ROUTE_POLL_FLAG\"\n" +
-		"  printf 'poll\\n' > \"$ROUTE_POLL_FIFO\"\n" +
-		"fi\n" +
-		"exec /bin/sleep \"$@\"\n"
-	writeTestFile(t, filepath.Join(binDir, "sleep"), sleepScript)
-	coreScript := "if [ \"$1\" = \"util\" ] && [ \"$2\" = \"rc-proc-started\" ]; then\n" +
-		"  [ -f \"$ROUTE_START_FILE\" ] || exit 1\n" +
-		"  cat \"$ROUTE_START_FILE\"\n" +
-		"  exit 0\n" +
-		"fi\n" +
-		"printf '%s\\n' \"$1\" \"$2\" > \"$ROUTE_STOP_FIFO\""
-	core := writeAdapterTestCore(t, coreScript)
 	return &routeWatchFixture{
-		binDir:    binDir,
-		core:      core,
+		core:      routeCoreCopy(t),
 		poll:      poll,
 		stop:      stop,
-		pollFlag:  pollFlag,
 		startFile: startFile,
 	}
 }
@@ -152,10 +256,9 @@ func (f *routeWatchFixture) setStartToken(t *testing.T, token string) {
 
 func (f *routeWatchFixture) env() []string {
 	return []string{
-		"PATH=" + f.binDir + ":/usr/bin:/bin",
-		"ROUTE_POLL_FLAG=" + f.pollFlag,
-		"ROUTE_POLL_FIFO=" + f.poll.path,
-		"ROUTE_STOP_FIFO=" + f.stop.path,
+		"PATH=" + routeWatchTestPATH,
+		"ROUTE_POLL_FILE=" + f.poll.path,
+		"ROUTE_STOP_FILE=" + f.stop.path,
 		"ROUTE_START_FILE=" + f.startFile,
 	}
 }
@@ -279,16 +382,20 @@ func TestRouteLifetimeOwnerBindingPreRecordedMismatch(t *testing.T) {
 
 func TestRouteLifetimeOwnerBindingSurvivesExec(t *testing.T) {
 	core := routeCoreCopy(t)
-	execReady := newTestFIFOSignal(t)
-	afterExec := newTestFIFOSignal(t)
+	execReady := newRouteSignal(t, "pre-exec.signal")
+	afterExec := newRouteSignal(t, "post-exec.signal")
 	goFlag := filepath.Join(t.TempDir(), "go-exec")
-	// Owner starts as /bin/sh, announces readiness so the watcher binds to its
-	// real kernel start token, then execs into a second /bin/sh that announces
-	// post-exec readiness and sleeps. execve preserves both PID and start token,
-	// so the route must stay open until the exec'd process exits.
-	cmd := exec.Command("/bin/sh", "-c",
-		`printf 'pre\n' > "$1"; while [ ! -e "$2" ]; do /bin/sleep 0.01; done; exec /bin/sh -c 'printf "post\n" > "$1"; exec /bin/sleep 300' sh "$3"`,
-		"sh", execReady.path, goFlag, afterExec.path,
+	// Owner starts as the compiled test binary, announces readiness so the
+	// watcher binds to its real kernel start token, waits for the go file, then
+	// execs itself in post-exec mode to announce post-exec readiness before
+	// execing /bin/sleep 300. execve preserves both PID and start token, so the
+	// route must stay open until it exits.
+	cmd := exec.Command(fakeAdapterExe(t))
+	cmd.Env = append(os.Environ(),
+		"ROUTE_EXEC_OWNER=1",
+		"ROUTE_EXEC_PRE_FILE="+execReady.path,
+		"ROUTE_EXEC_GO_FILE="+goFlag,
+		"ROUTE_EXEC_POST_FILE="+afterExec.path,
 	)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start exec owner: %v", err)
@@ -320,8 +427,8 @@ func TestRouteLifetimeOwnerBindingSurvivesExec(t *testing.T) {
 	if err := os.WriteFile(goFlag, []byte("go"), 0o600); err != nil {
 		t.Fatalf("write goFlag: %v", err)
 	}
-	if got := strings.TrimSpace(afterExec.wait(t)); got != "post" {
-		t.Fatalf("post-exec signal = %q, want post", got)
+	if got := strings.TrimSpace(afterExec.wait(t)); got != "post "+routeExecPostArg {
+		t.Fatalf("post-exec signal = %q, want post from exec'd image %q", got, routeExecPostArg)
 	}
 	// Let several polls pass after exec; the route must not be stopped yet.
 	time.Sleep(80 * time.Millisecond)
@@ -403,11 +510,9 @@ func TestRouteLifetimePipeHygiene(t *testing.T) {
 		"CCMORPH_TEST_ROUTE_OWNER="+strconv.Itoa(owner.cmd.Process.Pid),
 		"CCMORPH_TEST_ROUTE_CORE="+fx.core,
 		"CCMORPH_TEST_ROUTE_HANDLE="+handle,
-		"CCMORPH_TEST_ROUTE_PATH="+fx.binDir+":/usr/bin:/bin",
-		"ROUTE_POLL_FLAG="+fx.pollFlag,
-		"ROUTE_POLL_FIFO="+fx.poll.path,
-		"ROUTE_STOP_FIFO="+fx.stop.path,
-		"ROUTE_START_FILE="+fx.startFile,
+		"CCMORPH_TEST_ROUTE_POLL_FILE="+fx.poll.path,
+		"CCMORPH_TEST_ROUTE_STOP_FILE="+fx.stop.path,
+		"CCMORPH_TEST_ROUTE_START_FILE="+fx.startFile,
 	)
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
@@ -444,11 +549,10 @@ func TestRouteLifetimePipeHygieneDriver(t *testing.T) {
 		CorePath:     os.Getenv("CCMORPH_TEST_ROUTE_CORE"),
 		PollInterval: 10 * time.Millisecond,
 		Env: []string{
-			"PATH=" + os.Getenv("CCMORPH_TEST_ROUTE_PATH"),
-			"ROUTE_POLL_FLAG=" + os.Getenv("ROUTE_POLL_FLAG"),
-			"ROUTE_POLL_FIFO=" + os.Getenv("ROUTE_POLL_FIFO"),
-			"ROUTE_STOP_FIFO=" + os.Getenv("ROUTE_STOP_FIFO"),
-			"ROUTE_START_FILE=" + os.Getenv("ROUTE_START_FILE"),
+			"PATH=" + routeWatchTestPATH,
+			"ROUTE_POLL_FILE=" + os.Getenv("CCMORPH_TEST_ROUTE_POLL_FILE"),
+			"ROUTE_STOP_FILE=" + os.Getenv("CCMORPH_TEST_ROUTE_STOP_FILE"),
+			"ROUTE_START_FILE=" + os.Getenv("CCMORPH_TEST_ROUTE_START_FILE"),
 		},
 	}
 	if err := watcher.Retire(ownerPID, os.Getenv("CCMORPH_TEST_ROUTE_HANDLE")); err != nil {

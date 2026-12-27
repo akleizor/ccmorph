@@ -92,6 +92,14 @@ def test_macos_ci_runs_on_single_vm():
     assert "test-macos" in "\n".join(jobs["ci-gate"])
 
 
+def test_macos_ci_runs_on_pull_requests():
+    jobs = jobs_by_name(CI.read_text())
+    condition = next(line for line in jobs["test-macos"] if line.strip().startswith("if:"))
+    assert "github.event_name != 'pull_request'" not in condition, (
+        "test-macos must run on pull_request so `test (macos-latest)` is green on PRs, not only main"
+    )
+
+
 ZSH_STEP = "zsh suites (launch and install)"
 SYNTAX_FIRST = [
     "syntax tests/harness/ccmorph.sh",
