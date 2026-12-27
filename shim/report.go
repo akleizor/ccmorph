@@ -1,6 +1,7 @@
 package shim
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -414,6 +416,18 @@ func MoveFlatRowsAsync() {
 	}()
 }
 
+// moveNoopMemo retains only identities, never archive receipt bytes. Missing or
+// unsettled archives cannot prove a no-op and are never remembered.
+type moveNoopMemo struct {
+	flatDigest [32]byte
+	dayStamps  map[string]paths.ArchiveStamp
+}
+
+var moveNoopMemos = struct {
+	sync.Mutex
+	byBase map[string]moveNoopMemo
+}{byBase: map[string]moveNoopMemo{}}
+
 // moveFlatRows is the one-time move of a pre-shard store: each flat row goes
 // into the day folder of its mtime, so a windowed read stops opening it. The
 // mtime, not the row's own stamp, picks the folder — the move reads no
@@ -431,35 +445,81 @@ func MoveFlatRowsAsync() {
 // claim, so the flat name goes, and a remove that fails takes the claim back,
 // so no row is read from both stores (#298).
 func moveFlatRows() {
-	base := usageBase()
+	base := filepath.Clean(usageBase())
 	lock, ok := moveLock(base)
 	if !ok {
 		return // another report is moving this store; it leaves every row in one place
 	}
 	defer lock.Close()
+	// A failed or changed pass must not leave an earlier proof reusable.
+	moveNoopMemos.Lock()
+	memo, memoOK := moveNoopMemos.byBase[base]
+	delete(moveNoopMemos.byBase, base)
+	moveNoopMemos.Unlock()
 	now := time.Now()
 	entries, err := os.ReadDir(base)
 	if err != nil {
 		return
 	}
-	archiveNames := map[string]map[string]bool{}
-	for _, e := range entries {
+	type flatEntry struct{ name, dir string }
+	var flats []flatEntry
+	digest := sha256.New()
+	dayStamps := map[string]paths.ArchiveStamp{}
+	hadErr, movedAny, allColliding, settled := false, false, true, true
+	for _, e := range entries { // ReadDir supplies the digest's sorted name order.
 		if e.IsDir() || !paths.IsReceiptName(e.Name()) {
 			continue // a day folder, AppleDouble sidecar, or the atomic writer's in-flight tmp
 		}
 		info, err := e.Info()
 		if err != nil {
+			hadErr = true
 			continue
 		}
 		if now.Sub(info.ModTime()) < moveSettle {
 			continue // a writer before the shards may still rewrite it
 		}
+		stamp, ok := paths.UsageFileStamp(info)
+		if !ok {
+			settled = false // no trustworthy inode/ctime identity for memo reuse
+		}
+		fmt.Fprintf(digest, "%q:%d:%d:%d:%d\n", e.Name(), info.Size(), info.ModTime().UnixNano(), stamp.Ino, stamp.CTime)
 		dir := filepath.Join(base, info.ModTime().UTC().Format(paths.DayLayout))
+		flats = append(flats, flatEntry{e.Name(), dir})
+		dayStamps[dir] = paths.ArchiveStamp{}
+	}
+	if len(flats) == 0 {
+		return
+	}
+	var flatDigest [32]byte
+	copy(flatDigest[:], digest.Sum(nil))
+	unchanged := memoOK && !hadErr && settled && memo.flatDigest == flatDigest && len(memo.dayStamps) == len(dayStamps)
+	for dir := range dayStamps {
+		stamp, ok := paths.UsageArchiveStamp(dir + ".jsonl")
+		dayStamps[dir] = stamp
+		if !ok || time.Since(time.Unix(0, max(stamp.Data.CTime, stamp.Meta.CTime))) < paths.ArchiveSettle {
+			settled = false
+		}
+		previous, recorded := memo.dayStamps[dir]
+		unchanged = unchanged && ok && recorded && previous == stamp
+	}
+	if unchanged && settled {
+		moveNoopMemos.Lock()
+		moveNoopMemos.byBase[base] = memo
+		moveNoopMemos.Unlock()
+		return
+	}
+	archiveNames := map[string]map[string]bool{}
+	for _, e := range flats {
+		dir := e.dir
 		names, checked := archiveNames[dir]
 		if !checked {
 			rows, err := paths.ReadUsageArchiveUncached(dir + ".jsonl")
 			if err != nil {
+				hadErr = true
 				continue
+			}
+			if after, ok := paths.UsageArchiveStamp(dir + ".jsonl"); !ok || after != dayStamps[dir] {
+				settled = false
 			}
 			names = map[string]bool{}
 			for _, row := range rows {
@@ -467,23 +527,28 @@ func moveFlatRows() {
 			}
 			archiveNames[dir] = names
 		}
-		if names[e.Name()] {
+		if names[e.name] {
 			continue
 		} // Archived filenames remain occupied, even by equal no-id bytes.
+		allColliding = false
 		if err := os.MkdirAll(dir, 0o700); err != nil {
+			hadErr = true
 			continue
 		}
-		from := filepath.Join(base, e.Name())
-		to := filepath.Join(dir, e.Name())
+		from := filepath.Join(base, e.name)
+		to := filepath.Join(dir, e.name)
 		if err := link(from, to); err != nil {
 			// A taken name is this very row only when it is a second name for
 			// the flat file: an earlier move linked it and stopped before its
 			// remove. Any other file there is another row's; the flat one stays.
 			if !errors.Is(err, fs.ErrExist) || !paths.SameInode(from, to) {
+				hadErr = true
 				continue
 			}
 		}
+		movedAny = true
 		if err := remove(from); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			hadErr = true
 			// The flat name would not go: take the day name back, so the row is
 			// read from one place until a later run can finish the move — only
 			// while the flat name still holds this very file, never a row's
@@ -492,6 +557,11 @@ func moveFlatRows() {
 				remove(to)
 			}
 		}
+	}
+	if !movedAny && !hadErr && allColliding && settled {
+		moveNoopMemos.Lock()
+		moveNoopMemos.byBase[base] = moveNoopMemo{flatDigest: flatDigest, dayStamps: dayStamps}
+		moveNoopMemos.Unlock()
 	}
 }
 
