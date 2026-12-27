@@ -21,10 +21,15 @@ func installJoin(dir, base string) string {
 	return dir + "/" + base
 }
 
-func installPathDir(p string) string {
+func installTrimTrailingSlashes(p string) string {
 	for len(p) > 1 && strings.HasSuffix(p, "/") {
 		p = p[:len(p)-1]
 	}
+	return p
+}
+
+func installPathDir(p string) string {
+	p = installTrimTrailingSlashes(p)
 	if p == "" || p == "/" {
 		return "/"
 	}
@@ -38,9 +43,7 @@ func installPathDir(p string) string {
 }
 
 func installPathBase(p string) string {
-	for len(p) > 1 && strings.HasSuffix(p, "/") {
-		p = p[:len(p)-1]
-	}
+	p = installTrimTrailingSlashes(p)
 	if p == "" || p == "/" {
 		return "/"
 	}
@@ -145,21 +148,28 @@ func InstallReplaceFile(src, dst string) (string, error) {
 // InstallSymlink replaces dst itself with a symlink to target by renaming a
 // staged link into place, never following a symlink already at dst.
 func InstallSymlink(target, dst string) error {
+	if !installStageLink(target, dst, os.Symlink) {
+		return installPlaceError(dst)
+	}
+	return nil
+}
+
+func installStageLink(src, dst string, link func(string, string) error) bool {
 	for attempts := 0; attempts < 100; attempts++ {
 		tmp := installStagingPath(dst)
-		if err := os.Symlink(target, tmp); err != nil {
+		if err := link(src, tmp); err != nil {
 			if errors.Is(err, os.ErrExist) {
 				continue
 			}
-			return installPlaceError(dst)
+			return false
 		}
 		if err := os.Rename(tmp, dst); err != nil {
 			os.Remove(tmp)
-			return installPlaceError(dst)
+			return false
 		}
-		return nil
+		return true
 	}
-	return installPlaceError(dst)
+	return false
 }
 
 // installAbsoluteSpelling makes p absolute without cleaning it, preserving
@@ -175,20 +185,20 @@ func installAbsoluteSpelling(p string) (string, error) {
 	return installJoin(wd, p), nil
 }
 
+func installPhysicalParent(path string) (string, error) {
+	dir, err := installAbsoluteSpelling(installPathDir(path))
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(dir)
+}
+
 func installRelativeTarget(src, dst string) (string, error) {
-	srcDir, err := installAbsoluteSpelling(installPathDir(src))
+	canonicalSrcDir, err := installPhysicalParent(src)
 	if err != nil {
 		return "", err
 	}
-	canonicalSrcDir, err := filepath.EvalSymlinks(srcDir)
-	if err != nil {
-		return "", err
-	}
-	dstDir, err := installAbsoluteSpelling(installPathDir(dst))
-	if err != nil {
-		return "", err
-	}
-	canonicalDstDir, err := filepath.EvalSymlinks(dstDir)
+	canonicalDstDir, err := installPhysicalParent(dst)
 	if err != nil {
 		return "", err
 	}
@@ -206,19 +216,7 @@ func installHardlinkVia(src, dst string, link func(string, string) error) error 
 	if _, err := os.Lstat(src); err != nil {
 		return installPlaceError(dst)
 	}
-	for attempts := 0; attempts < 100; attempts++ {
-		tmp := installStagingPath(dst)
-		err := link(src, tmp)
-		if err != nil {
-			if errors.Is(err, os.ErrExist) {
-				continue
-			}
-			break
-		}
-		if err := os.Rename(tmp, dst); err != nil {
-			os.Remove(tmp)
-			break
-		}
+	if installStageLink(src, dst, link) {
 		return nil
 	}
 	rel, err := installRelativeTarget(src, dst)

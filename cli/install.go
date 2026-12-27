@@ -145,19 +145,11 @@ func installResolveLayout(opts installArgs) (InstallLayout, error) {
 	if source == "" {
 		return InstallLayout{}, fmt.Errorf("ccmorph install: cannot resolve the source root: no --source-root and no install directory beside the executable")
 	}
-	configRoot := InstallConfigRoot()
-	if configRoot == "" {
-		return InstallLayout{}, fmt.Errorf("ccmorph install: cannot resolve the config directory: XDG_CONFIG_HOME and HOME are unset")
+	layout, err := installDestinationRoots()
+	if err == nil {
+		layout.SourceRoot = installResolvePhysical(source)
 	}
-	binRoot := InstallBinRoot()
-	if binRoot == "" {
-		return InstallLayout{}, fmt.Errorf("ccmorph install: cannot resolve the bin directory: HOME is unset")
-	}
-	return InstallLayout{
-		SourceRoot: installResolvePhysical(source),
-		ConfigRoot: configRoot,
-		BinRoot:    binRoot,
-	}, nil
+	return layout, err
 }
 
 // installExecutableSourceRoot finds the source root when an install core is
@@ -168,10 +160,7 @@ func installExecutableSourceRoot() string {
 	if err != nil || exe == "" {
 		return ""
 	}
-	if physical, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = physical
-	}
-	dir := filepath.Dir(exe)
+	dir := filepath.Dir(installPhysicalPath(exe))
 	switch filepath.Base(dir) {
 	case "libexec", "bin":
 		return filepath.Dir(dir)
@@ -186,13 +175,7 @@ func installResolvePhysical(path string) string {
 	if err != nil {
 		resolved = path
 	}
-	if physical, err := filepath.EvalSymlinks(resolved); err == nil {
-		resolved = physical
-	}
-	for len(resolved) > 1 && strings.HasSuffix(resolved, "/") {
-		resolved = resolved[:len(resolved)-1]
-	}
-	return resolved
+	return installTrimTrailingSlashes(installPhysicalPath(resolved))
 }
 
 func installPhysicalPath(path string) string {
@@ -202,22 +185,11 @@ func installPhysicalPath(path string) string {
 	return path
 }
 
-func installPhysicalConfigPath(configRoot, rel string) string {
-	root := configRoot
-	if physical, err := filepath.EvalSymlinks(configRoot); err == nil {
-		root = physical
-	}
-	return installJoin(root, rel)
-}
-
 // installSourceVersion is install.sh's NEW_VERSION: the source core's own
 // --version answer when the plain core is executable, else cli/version.go.
 func installSourceVersion(sourceRoot string) string {
-	plain := sourceRoot + "/libexec/ccmorph-core"
-	if installCanExecute(plain) {
-		if version := installCoreVersion(plain); version != "" {
-			return version
-		}
+	if version := installCoreVersion(sourceRoot + "/libexec/ccmorph-core"); version != "" {
+		return version
 	}
 	data, err := os.ReadFile(sourceRoot + "/cli/version.go")
 	if err != nil {
@@ -274,10 +246,7 @@ func installRemoveFile(path string) error {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("ccmorph install: could not remove %s", path)
-	}
-	if info.IsDir() {
+	if err != nil || info.IsDir() {
 		return fmt.Errorf("ccmorph install: could not remove %s", path)
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -337,6 +306,32 @@ func (r *installRun) failPlacement(warning string, err error) int {
 	return 0
 }
 
+func (r *installRun) makeDirs(dirs ...string) int {
+	for _, dir := range dirs {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			fmt.Fprintf(r.stderr, "ccmorph install: cannot create %s\n", dir)
+			return 1
+		}
+	}
+	return 0
+}
+
+func (r *installRun) copyFile(src, dst string) int {
+	return r.failPlacement(InstallReplaceFile(src, dst))
+}
+
+func (r *installRun) placeBinary(src, rel string) int {
+	root := r.layout.ConfigRoot
+	dst := root + "/" + rel
+	// Compare the physical root, but do not resolve the final destination link.
+	if installPhysicalPath(src) != installJoin(installPhysicalPath(root), rel) {
+		if code := r.copyFile(src, dst); code != 0 {
+			return code
+		}
+	}
+	return r.failPlacement("", r.addExecutable(dst))
+}
+
 func (r *installRun) run() int {
 	sourceRoot := r.layout.SourceRoot
 	configRoot := r.layout.ConfigRoot
@@ -347,7 +342,7 @@ func (r *installRun) run() int {
 	r.snapshot = ReadInstallSnapshot(configRoot)
 	r.newVer = installSourceVersion(sourceRoot)
 	if r.snapshot.IsUpdate {
-		if r.snapshot.PriorVersion != "" && r.snapshot.PriorVersion != r.newVer {
+		if r.snapshot.versionChanges(r.newVer) {
 			fmt.Fprintf(r.stdout, "Updating ccmorph %s -> %s\n", r.snapshot.PriorVersion, r.newVer)
 		} else {
 			fmt.Fprintf(r.stdout, "Re-running ccmorph %s installer (update in place)\n", r.newVer)
@@ -364,32 +359,25 @@ func (r *installRun) run() int {
 		return 1
 	}
 
-	if err := os.MkdirAll(configRoot, 0o755); err != nil {
-		fmt.Fprintf(r.stderr, "ccmorph install: cannot create %s\n", configRoot)
-		return 1
-	}
-	if err := os.MkdirAll(binRoot, 0o755); err != nil {
-		fmt.Fprintf(r.stderr, "ccmorph install: cannot create %s\n", binRoot)
-		return 1
+	if code := r.makeDirs(configRoot, binRoot); code != 0 {
+		return code
 	}
 
 	same := InstallSameDirectory(sourceRoot, configRoot)
 	if !same {
 		for _, dir := range installLayoutDirs {
-			if err := os.MkdirAll(installJoin(configRoot, dir), 0o755); err != nil {
-				fmt.Fprintf(r.stderr, "ccmorph install: cannot create %s\n", installJoin(configRoot, dir))
-				return 1
+			if code := r.makeDirs(installJoin(configRoot, dir)); code != 0 {
+				return code
 			}
 		}
-		for _, entry := range InstallManifest() {
-			warning, err := InstallReplaceFile(installJoin(sourceRoot, entry.Rel), installJoin(configRoot, entry.Dest()))
-			if code := r.failPlacement(warning, err); code != 0 {
+		for _, entry := range installManifest {
+			if code := r.copyFile(installJoin(sourceRoot, entry.Rel), installJoin(configRoot, entry.Dest())); code != 0 {
 				return code
 			}
 		}
 	}
 
-	for _, entry := range InstallManifest() {
+	for _, entry := range installManifest {
 		if !entry.Executable {
 			continue
 		}
@@ -400,30 +388,14 @@ func (r *installRun) run() int {
 	}
 
 	if driver := InstallDriverArtifact(sourceRoot, r.args.osName, r.args.arch); driver != "" {
-		dst := configRoot + "/libexec/ccmorph-driver-agy"
-		if installPhysicalPath(driver) != installPhysicalConfigPath(configRoot, "libexec/ccmorph-driver-agy") {
-			warning, err := InstallReplaceFile(driver, dst)
-			if code := r.failPlacement(warning, err); code != 0 {
-				return code
-			}
-		}
-		if err := r.addExecutable(dst); err != nil {
-			fmt.Fprintln(r.stderr, err.Error())
-			return 1
-		}
-	}
-
-	coreDst := configRoot + "/libexec/ccmorph-core"
-	if installPhysicalPath(coreSrc) != installPhysicalConfigPath(configRoot, "libexec/ccmorph-core") {
-		warning, err := InstallReplaceFile(coreSrc, coreDst)
-		if code := r.failPlacement(warning, err); code != 0 {
+		if code := r.placeBinary(driver, "libexec/ccmorph-driver-agy"); code != 0 {
 			return code
 		}
 	}
-	if err := r.addExecutable(coreDst); err != nil {
-		fmt.Fprintln(r.stderr, err.Error())
-		return 1
+	if code := r.placeBinary(coreSrc, "libexec/ccmorph-core"); code != 0 {
+		return code
 	}
+	coreDst := configRoot + "/libexec/ccmorph-core"
 
 	if !same {
 		if err := InstallHardlink(coreDst, configRoot+"/bin/ccmorph"); err != nil {

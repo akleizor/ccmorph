@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -28,14 +27,7 @@ func InstallSourceRoot(scriptPath string) string {
 	if scriptPath == "" {
 		return ""
 	}
-	resolved, err := filepath.Abs(scriptPath)
-	if err != nil {
-		resolved = scriptPath
-	}
-	if physical, err := filepath.EvalSymlinks(resolved); err == nil {
-		resolved = physical
-	}
-	return installPathDir(resolved)
+	return installPathDir(installResolvePhysical(scriptPath))
 }
 
 // InstallConfigRoot is the config directory as install.sh builds it:
@@ -62,6 +54,14 @@ func ResolveInstallLayout(scriptPath string) (InstallLayout, error) {
 	if scriptPath == "" {
 		return InstallLayout{}, fmt.Errorf("ccmorph install: cannot resolve the source root: no installer path")
 	}
+	layout, err := installDestinationRoots()
+	if err == nil {
+		layout.SourceRoot = InstallSourceRoot(scriptPath)
+	}
+	return layout, err
+}
+
+func installDestinationRoots() (InstallLayout, error) {
 	configRoot := InstallConfigRoot()
 	if configRoot == "" {
 		return InstallLayout{}, fmt.Errorf("ccmorph install: cannot resolve the config directory: XDG_CONFIG_HOME and HOME are unset")
@@ -71,7 +71,6 @@ func ResolveInstallLayout(scriptPath string) (InstallLayout, error) {
 		return InstallLayout{}, fmt.Errorf("ccmorph install: cannot resolve the bin directory: HOME is unset")
 	}
 	return InstallLayout{
-		SourceRoot: InstallSourceRoot(scriptPath),
 		ConfigRoot: configRoot,
 		BinRoot:    binRoot,
 	}, nil
@@ -99,6 +98,10 @@ func installCanExecute(path string) bool {
 // It only looks; it never builds a missing binary.
 func InstallPlatformArtifact(sourceRoot, name, osName, arch string) string {
 	osName, arch = installPlatformNames(osName, arch)
+	return installPlatformArtifact(sourceRoot, name, osName, arch)
+}
+
+func installPlatformArtifact(sourceRoot, name, osName, arch string) string {
 	for _, file := range []string{name + "-" + osName + "-" + arch, name} {
 		candidate := sourceRoot + "/libexec/" + file
 		if paths.IsFile(candidate) && installCanExecute(candidate) {
@@ -125,7 +128,7 @@ func (e *InstallMissingCoreError) Error() string {
 // InstallCoreArtifact selects the ccmorph-core binary for a platform.
 func InstallCoreArtifact(sourceRoot, osName, arch string) (string, error) {
 	osName, arch = installPlatformNames(osName, arch)
-	if found := InstallPlatformArtifact(sourceRoot, "ccmorph-core", osName, arch); found != "" {
+	if found := installPlatformArtifact(sourceRoot, "ccmorph-core", osName, arch); found != "" {
 		return found, nil
 	}
 	return "", &InstallMissingCoreError{OS: osName, Arch: arch}
@@ -198,11 +201,8 @@ func InstallManifest() []InstallManifestEntry {
 // written: the core's own --version answer, else the first version line in
 // lib/ccmorph.sh left by an older release.
 func InstallPriorVersion(configRoot string) string {
-	core := configRoot + "/libexec/ccmorph-core"
-	if installCanExecute(core) {
-		if version := installCoreVersion(core); version != "" {
-			return version
-		}
+	if version := installCoreVersion(configRoot + "/libexec/ccmorph-core"); version != "" {
+		return version
 	}
 	script := configRoot + "/lib/ccmorph.sh"
 	if !paths.IsFile(script) {
@@ -222,6 +222,9 @@ func InstallPriorVersion(configRoot string) string {
 }
 
 func installCoreVersion(core string) string {
+	if !installCanExecute(core) {
+		return ""
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, core, "--version").Output()
@@ -257,6 +260,10 @@ type InstallSnapshot struct {
 	PriorVersion  string
 	PriorProfiles int
 	IsUpdate      bool
+}
+
+func (s InstallSnapshot) versionChanges(newVersion string) bool {
+	return s.PriorVersion != "" && s.PriorVersion != newVersion
 }
 
 // ReadInstallSnapshot captures the prior installed version and profile count.

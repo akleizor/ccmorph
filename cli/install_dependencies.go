@@ -42,9 +42,7 @@ func (r *installRun) checkDependencies() int {
 		fmt.Fprintln(r.stdout, "  It is optional — needed only for browser or device-code sign-in")
 		fmt.Fprintln(r.stdout, "  through a provider bridge. API-key gateways work without it.")
 		if _, err := exec.LookPath("brew"); err == nil {
-			if cmd := installPackageCommand(adapter.ClipInstallStep()); cmd != nil {
-				r.offer(cmd)
-			}
+			r.offerPackageStep(adapter.ClipInstallStep())
 		} else {
 			fmt.Fprintln(r.stdout, "  No brew on PATH — "+adapter.ClipInstallStep())
 		}
@@ -53,9 +51,7 @@ func (r *installRun) checkDependencies() int {
 	if _, err := exec.LookPath("fzf"); err != nil {
 		fmt.Fprintln(r.stdout, "note: fzf not found — interactive pickers will use numbered menus.")
 		fmt.Fprintln(r.stdout, "  Install fzf for searchable lists; explicit command-line values also work.")
-		if cmd := installPackageCommand(util.FzfInstallStep()); cmd != nil {
-			r.offer(cmd)
-		}
+		r.offerPackageStep(util.FzfInstallStep())
 	}
 	return 0
 }
@@ -93,6 +89,12 @@ func installReadLine(r io.Reader) (string, error) {
 		if err != nil {
 			return string(line), err
 		}
+	}
+}
+
+func (r *installRun) offerPackageStep(step string) {
+	if cmd := installPackageCommand(step); cmd != nil {
+		r.offer(cmd)
 	}
 }
 
