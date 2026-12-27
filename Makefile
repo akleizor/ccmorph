@@ -33,7 +33,7 @@ override MAIN_COMMIT := $(call exact_commit,$(MAIN_REF))
 DIST := dist
 TARBALL := $(DIST)/ccmorph-$(TAG).tar.gz
 
-.PHONY: help shim test test-go test-go-vet test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-file verify gate check gate-launch gate-install gate-configure gate-py check-psgrace boundaries deadcode check-version tag-on-main dist release clean
+.PHONY: help shim test test-go test-go-vet test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome test-file verify gate check gate-launch gate-install gate-configure gate-py check-psgrace boundaries deadcode check-version tag-on-main dist release clean
 
 help:
 	@echo "ccmorph $(VERSION)"
@@ -114,13 +114,13 @@ check: gate
 # And once more under the env a live ccmorph session itself carries, so a test
 # that reads the session's ANTHROPIC_BASE_URL or https_proxy fails on the dev
 # machine that runs it from inside a session, not only on that machine (#973).
-# The five passes are independent processes with their own scratch dirs, so they run at once
+# The six passes are independent processes with their own scratch dirs, so they run at once
 # (`make -j`): vet once, build once to warm the cache, then every pass in parallel. Each pass
 # buffers its output and prints it whole when it ends, so logs never interleave; a red pass
 # prints its own message and exits non-zero, and make reports the first failure.
 GOTEST_RUN = out=$$(mktemp); ( $(1) ) >"$$out" 2>&1; rc=$$?; cat "$$out"; rm -f "$$out"
 test-go: test-go-vet
-	@$(MAKE) --no-print-directory -j5 test-go-default test-go-umask test-go-proxy test-go-session test-go-tier
+	@$(MAKE) --no-print-directory -j6 test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome
 
 test-go-vet:
 	go vet ./...
@@ -140,6 +140,15 @@ test-go-session:
 
 test-go-tier:
 	@$(call GOTEST_RUN,ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5-5 ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-5 ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-5 scripts/ci/test-go-variant -count=1); [ $$rc -eq 0 ] || { echo "red under the tier env a live ccmorph session carries (ANTHROPIC_DEFAULT_HAIKU/SONNET/OPUS_MODEL): env is a tool too — the launcher exports these for every session, so every package's tests run on the machine that carries them; fix it by pinning with t.Setenv every tier env the subject reads and by paying a stub's first exec in the test, not by scrubbing this line (#1146, #1155, REVIEW.md)"; exit 1; }
+
+# And once more with a hostile HOME: an outer HOME whose ~/.claude-profiles is
+# an existing link pointing elsewhere. The refusal there is production
+# behavior and right for the real home; the constraint a fixture must keep is
+# to never read the operator's home before its own assertions, so the link
+# here is synthetic and this pass must hold on every host. secureDirs is the
+# CLI's door, so the pass runs the cli suite.
+test-go-legacyhome:
+	@$(call GOTEST_RUN,home="$$(mktemp -d)" && mkdir "$$home/foreign" && ln -s foreign "$$home/.claude-profiles" && HOME="$$home" CCMORPH_GO_JOB_SHARD=cli scripts/ci/test-go-variant -count=1; rc=$$?; rm -rf "$$home"; exit $$rc); [ $$rc -eq 0 ] || { echo "red under a legacy ~/.claude-profiles link in the outer HOME (#2138): env is a tool too — a fixture that reads the operator's home is the same failure as a test that reads the operator's bridge binary; fix it with t.Setenv in the test, or let the CLI harness's private home answer, not by scrubbing this line"; exit 1; }
 
 # The Hive's gate on every landing, and what `make test` runs. Each suite works in
 # its own scratch homes and mostly waits on process spawns, so they overlap: 185 s

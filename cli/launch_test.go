@@ -935,7 +935,28 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("CCMORPH_LIB_DIR", lib)
-	os.Exit(m.Run())
+	// GH-2138: dispatch's secureDirs reads paths.Home() before a fixture's
+	// own assertions, so a legacy ~/.claude-profiles link in the operator's
+	// home — a refusal that is right for that real home — made every
+	// dispatch-style fixture that pinned no HOME die there, on exactly the
+	// machines still carrying one. A fresh harness process gets a private
+	// home here; a fixture's own t.Setenv("HOME", …) still answers for its
+	// test, and a child this harness re-executes inherits the marker and
+	// keeps the HOME it was given rather than a fresh pin.
+	pinnedHome := ""
+	if os.Getenv("CCMORPH_TEST_HOME") == "" {
+		pinnedHome, err = os.MkdirTemp("", "ccmorph-home.")
+		if err != nil {
+			panic(err)
+		}
+		os.Setenv("CCMORPH_TEST_HOME", pinnedHome)
+		os.Setenv("HOME", pinnedHome)
+	}
+	rc := m.Run()
+	if pinnedHome != "" {
+		os.RemoveAll(pinnedHome)
+	}
+	os.Exit(rc)
 }
 
 // The holder is this test binary under the name ccmorph-core running util's
