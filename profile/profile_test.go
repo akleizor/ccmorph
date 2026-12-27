@@ -45,6 +45,16 @@ func TestReadAcceptsEachTypeAndFoldsProxy(t *testing.T) {
 	}
 }
 
+// SLIM-02: `ccmorph inspect` reads through Read, so the provider's picker
+// exclusions must survive the read for inspect's row to show them — the
+// witness the retired zsh read helper used to give.
+func TestReadKeepsProviderPickerExclusions(t *testing.T) {
+	f, warned, err := read(t, "type=provider\nprovider=codex\nexcluded_models=gpt-5.5,gpt-image-2\n")
+	if err != nil || f["excluded_models"] != "gpt-5.5,gpt-image-2" || len(warned) != 0 {
+		t.Fatalf("provider excluded_models refused: f=%v warned=%v err=%v", f, warned, err)
+	}
+}
+
 // Every level the template documents loads in a conf: the reader is one of the
 // surfaces that must name the same list of levels (#264).
 func TestReadAcceptsEveryEffortLevel(t *testing.T) {
@@ -261,6 +271,39 @@ func TestARemovedKeyMayRepeatButALiveKeyMayNot(t *testing.T) {
 	}
 }
 
+// SLIM-02: the legacy-key profile the zsh suite migrated onto `inspect`/`_env`
+// — one conf carrying every removed key beside a valid apikey route: each warns
+// exactly once, none survives into the fields (the check the zsh assoc made
+// possible), and the profile still validates for launch.
+func TestAllRemovedKeysWarnOnceAndDropFromAValidatingAPIKeyProfile(t *testing.T) {
+	f, warned, err := read(t, "type=apikey\napi_key=k\nbase_url=https://g\n"+
+		"transport=runner-token@east\nforward_ip=192.0.2.46\n"+
+		"subagent_model=legacy-subagent-model\nlean=true\nrole=worker\n")
+	if err != nil {
+		t.Fatalf("a conf carrying only removed keys beside a valid route must load: %v", err)
+	}
+	if len(warned) != len(removed) {
+		t.Fatalf("warned=%q, want one line per removed key", warned)
+	}
+	for k := range removed {
+		if v, kept := f[k]; kept {
+			t.Errorf("removed key %q survived into the fields: %q", k, v)
+		}
+		n := 0
+		for _, line := range warned {
+			if strings.HasPrefix(line, "ccmorph: "+k+"= was removed") {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("%q warned %d times, want once: %q", k, n, warned)
+		}
+	}
+	if err := Validate("p", f); err != nil {
+		t.Fatalf("a profile carrying removed keys must still validate: %v", err)
+	}
+}
+
 // The launch's whole accept/refuse set through Read, pinned as one table
 // (GH-1090): the day a parser unification or syntax move shifts one verdict,
 // its named row fails. A kept key twice is refused; a removed key twice loads
@@ -302,6 +345,27 @@ func TestTheLaunchAcceptAndRefuseSetThroughRead(t *testing.T) {
 		}
 		if got, kept := f[c.key]; c.key != "" && (!kept || got != c.want) {
 			t.Errorf("%s: %s=%q present=%t, want %s=%q", c.name, c.key, got, kept, c.key, c.want)
+		}
+	}
+}
+
+// SLIM-02: the mapping test's negative half now runs through `ccmorph _env`
+// refusing the conf; underneath, the reader must refuse a window-ceiling env
+// key on sub and token (a ProfileEnv key, not a MappingEnv one) while the tier
+// mapping still loads — non-secure, as the zsh helper read it.
+func TestReadRefusesTheWindowCeilingForSubAndToken(t *testing.T) {
+	quiet := func(string) {}
+	for _, base := range []string{"type=sub\nemail=a@b\n", "type=token\ntoken=t\n"} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "p.conf")
+		os.WriteFile(path, []byte(base+"env.ANTHROPIC_DEFAULT_OPUS_MODEL=custom-opus\n"), 0o644)
+		if _, err := Read(dir, "p", false, Defaults(), quiet); err != nil {
+			t.Fatalf("%q: the tier mapping must load: %v", base, err)
+		}
+		os.WriteFile(path, []byte(base+"env.ANTHROPIC_DEFAULT_OPUS_MODEL=custom-opus\nenv.CLAUDE_CODE_MAX_CONTEXT_TOKENS=999999\n"), 0o644)
+		if _, err := Read(dir, "p", false, Defaults(), quiet); err == nil ||
+			!strings.Contains(err.Error(), "CLAUDE_CODE_MAX_CONTEXT_TOKENS") {
+			t.Fatalf("%q: the window ceiling must be refused by name: %v", base, err)
 		}
 	}
 }

@@ -1,8 +1,6 @@
 # Test vocabulary: the old zsh helper names, each a thin call into the Go verb that
 # replaced it, so the zsh suite keeps driving the real core. Not shipped.
 
-_ccm_util() { "$_CCMORPH_LIBEXEC_DIR/ccmorph-core" util "$@"; }
-
 # The env-key lists, as the Go core holds them (profile/envkeys.go). Read once per
 # suite run and passed down through the env; an empty list fails here, not later
 # as a loop that checks nothing. The refusal returns from this file itself: inside
@@ -37,24 +35,6 @@ _ccm_launch_window() { ( _ccm_launch_core --launch-window "$@" ); }
 _ccm_fold_settings() { ( _ccm_launch_core --fold "$@" ); }
 # The launch env the old helper read from its caller's scope is passed explicitly.
 _ccm_hazard_set() { ( _ccm_launch_core --hazard-set "$1" "$2" "$3" "${4:-}" -- "${penv[@]}" ); }
-
-_ccm_read() {  # fills the global assoc _ccm from the core's profile reader
-  typeset -gA _ccm=()
-  local name="$1" readonly="${2:-0}" out
-  out=$(_ccm_util profile-read "$_CCMORPH_DIR" "$name" $(( ! readonly ))) || {
-    _ccm_err "${out:-could not read profile '$name'}"
-    unset _ccm
-    return 1
-  }
-  out="${out%.}"
-  [[ -z "$out" ]] || _ccm=("${(@0)${out%$'\0'}}")
-}
-
-_ccm_validate_loaded() {  # the loaded apikey profile $1 passes the core's validation
-  [[ "${_ccm[type]:-}" == apikey ]] || return 0
-  local out
-  out=$(_ccm_util profile-env "$_CCMORPH_DIR" "$_CCMORPH_PROFILE_DIRS" "$1") || { _ccm_err "$out"; return 1; }
-}
 
 _ccm_gw_models_json() {  # REPLY = the profile's /v1/models listing
   REPLY=$( _ccm_launch_core --models-json "$@" )

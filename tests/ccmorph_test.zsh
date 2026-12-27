@@ -6315,8 +6315,10 @@ test_provider_profile_accepts_picker_exclusions() {
   setup_home "$test_home"
   printf '%s\n' 'type=provider' 'provider=codex' 'excluded_models=gpt-5.5,gpt-image-2' > "$HOME/.config/ccmorph/cx.conf"
   source "$CCMORPH_SOURCE"
-  local rc=0
-  _ccm_read cx || { print -u2 -- "a provider profile must accept excluded_models"; rc=1; }
+  local rc=0 out
+  out=$(ccmorph inspect cx) || { print -u2 -- "a provider profile must accept excluded_models"; rc=1; }
+  assert_contains "$out" 'gpt-5.5, gpt-image-2' \
+    'the exclusions that survive the read must show in inspect' || rc=1
   rm -rf "$test_home"
   return $rc
 }
@@ -6333,7 +6335,7 @@ test_quota_hands_every_profile_to_the_core_with_no_key_in_argv() {
   # ccmorph-core quota echoes its argv and stdin: credentials must arrive on stdin
   # only, and an api_key must never be handed over at all.
   mkdir -p "$test_home/libexec"
-  # Everything but quota reaches the real core (profile-read parses each conf).
+  # Everything but quota reaches the real core (the conf reader parses each conf).
   printf '%s\n' '#!/bin/sh' '[ "$1" = quota ] || exec "'"$_CCMORPH_LIBEXEC_DIR"'/ccmorph-core" "$@"' 'echo "argv:$*"' 'cat' > "$test_home/libexec/ccmorph-core"
   chmod +x "$test_home/libexec/ccmorph-core"
   local _CCMORPH_LIBEXEC_DIR="$test_home/libexec"
@@ -6764,8 +6766,12 @@ test_a_legacy_transport_key_is_reported_and_ignored() {
   source "$CCMORPH_SOURCE"
 
   local rc=0 err
-  err=$(_ccm_read gw 2>&1 >/dev/null) || {
-    print -u2 -- 'a conf still declaring legacy keys must still load'
+  # `inspect` is the read-only CLI view: it reads the conf alone, prints the
+  # removal notices on stderr, and shows the profile — the read witness the
+  # retired zsh helper gave. (Field omission is asserted in Go, where a test
+  # can look at the parsed fields: profile.TestAllRemovedKeysWarnOnce...)
+  err=$(ccmorph inspect gw 2>&1 >/dev/null) || {
+    print -u2 -- "a conf still declaring legacy keys must still load: ${(qqq)err}"
     rc=1
   }
   assert_contains "$err" 'transport= was removed' \
@@ -6780,29 +6786,26 @@ test_a_legacy_transport_key_is_reported_and_ignored() {
     'the lean removal must name itself on stderr' || rc=1
   assert_contains "$err" 'role= was removed' \
     'the role removal must name itself on stderr (GH-425)' || rc=1
-  _ccm_read gw 2>/dev/null
-  local _legacy_k
-  for _legacy_k in transport forward_ip subagent_model lean role; do
-    [[ -z "${_ccm[$_legacy_k]:-}" ]] || {
-      print -u2 -- "the removed key '$_legacy_k' must not survive into the profile; got ${(qqq)_ccm[$_legacy_k]}"
-      rc=1
-    }
-  done
-  _ccm_validate_loaded gw || {
-    print -u2 -- 'a profile carrying legacy keys must still validate'
+  # `_env` is the public read+validate+env path: the legacy profile still
+  # passes it, and its answer stays clean — the removed-key notices belong to
+  # the human paths, and the removed keys themselves never reach the fields.
+  if ! err=$(ccmorph _env gw 2>&1 >/dev/null); then
+    print -u2 -- "a profile carrying legacy keys must still validate: ${(qqq)err}"
+    rc=1
+  fi
+  [[ -z "$err" ]] || {
+    print -u2 -- "_env must suppress the removal notices; a script reads its stderr-clean env: ${(qqq)err}"
     rc=1
   }
-  unset _ccm
 
   # The earlier rename carries NO back-compat alias either: a profile still
   # writing `via=` is rejected as invalid rather than silently ignored.
   write_apikey_conf old 'api_key=sk-test' 'base_url=https://g.invalid' \
     'via=runner-token@east'
-  if _ccm_read old 2>/dev/null && _ccm_validate_loaded old; then
+  if ccmorph _env old >/dev/null 2>&1; then
     print -u2 -- 'the old `via=` key must no longer be recognised'
     rc=1
   fi
-  unset _ccm
   rm -rf "$test_home"
   return $rc
 }
@@ -14379,7 +14382,7 @@ run_test test_picker_uses_gateway_before_adapter_and_settings_overlay
 test_model_mappings_work_for_every_credential_type() {
   local test_home; test_home=$(mktemp -d); setup_home "$test_home"
   source "$CCMORPH_SOURCE"
-  local rc=0 kind name output
+  local rc=0 kind name output out
   for kind in sub token apikey proxy provider; do
     name="mapping_$kind"
     case "$kind" in
@@ -14393,8 +14396,17 @@ test_model_mappings_work_for_every_credential_type() {
     assert_contains "$output" 'ANTHROPIC_DEFAULT_OPUS_MODEL=custom-opus' "$kind exports its tier mapping" || rc=1
     assert_contains "$output" 'ANTHROPIC_SMALL_FAST_MODEL=custom-fast' "$kind exports its helper mapping" || rc=1
     if [[ "$kind" == sub || "$kind" == token ]]; then
+      # A window ceiling belongs to a routed endpoint's env list, not to the
+      # mapping list every kind may carry: the public `_env` read must refuse
+      # it for these two kinds, naming the key.
       print -r -- 'env.CLAUDE_CODE_MAX_CONTEXT_TOKENS=999999' >> "$_CCMORPH_DIR/$name.conf"
-      _ccm_read "$name" 1 >/dev/null 2>&1 && rc=1
+      if out=$(ccmorph _env "$name" 2>&1 >/dev/null); then
+        print -u2 -- "$kind must refuse the window-ceiling env key"
+        rc=1
+      else
+        assert_contains "$out" 'CLAUDE_CODE_MAX_CONTEXT_TOKENS' \
+          "the $kind refusal must name the key" || rc=1
+      fi
     fi
   done
   rm -rf "$test_home"
@@ -15789,8 +15801,7 @@ test_profile_history_is_shared_and_a_real_dir_merges() {
   mkdir -p "$HOME/.claude/projects/p" "$dir/projects/p"
   print -r -- old > "$HOME/.claude/projects/p/native.jsonl"
   print -r -- mine > "$dir/projects/p/own.jsonl"
-  _ccm_read proxy && _ccm_setup_dir proxy || rc=1
-  unset _ccm
+  _ccm_setup_dir proxy || rc=1
   # The profile's own history merges into the shared store; nothing is lost.
   [[ -L "$dir/projects" ]] || { print -u2 'profile history must link to the shared store'; rc=1; }
   [[ "$(<"$HOME/.claude/projects/p/native.jsonl")" == old ]] || { print -u2 'native history must survive'; rc=1; }
