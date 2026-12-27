@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -266,6 +267,13 @@ func cachedSelection(base, cache string, cached []Row, required string) ([]Row, 
 // lock, which is an optimisation and never a precondition: if it cannot be
 // opened the work is done unlocked, because losing the launch costs the session.
 func classify(base, key, cache, required string, auto bool) ([]Row, error) {
+	return classifyContext(context.Background(), base, key, cache, required, auto, nil, &classifyFallback)
+}
+
+func classifyContext(ctx context.Context, base, key, cache, required string, auto bool, listing []any, fallback *error) ([]Row, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if required != "" {
 		if rows, err := cachedSelection(base, cache, cachedRows(base, cache), required); rows != nil || err != nil {
 			return rows, err
@@ -273,12 +281,12 @@ func classify(base, key, cache, required string, auto bool) ([]Row, error) {
 	}
 	if err := os.MkdirAll(filepath.Dir(cache), 0o777); err != nil {
 		logf("cache directory unavailable (%s); classifying without a lock", pyOSError(err))
-		return classifyLocked(base, key, cache, required, auto)
+		return classifyLockedContext(ctx, base, key, cache, required, auto, listing, fallback)
 	}
 	lock, err := os.OpenFile(cache+".lock", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666)
 	if err != nil {
 		logf("lock unavailable (%s); classifying without one -- a concurrent run may duplicate this sweep, which is slow but correct", pyOSError(err))
-		return classifyLocked(base, key, cache, required, auto)
+		return classifyLockedContext(ctx, base, key, cache, required, auto, listing, fallback)
 	}
 	defer lock.Close()
 	deadline := time.Now().Add(lockWait)
@@ -311,9 +319,13 @@ func classify(base, key, cache, required string, auto bool) ([]Row, error) {
 			logf("waiting for an in-flight classification of %s (up to %ds)", profile.RedactURL(base), int(lockWait.Seconds()))
 			announced = true
 		}
-		time.Sleep(250 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
 	}
-	return classifyLocked(base, key, cache, required, auto)
+	return classifyLockedContext(ctx, base, key, cache, required, auto, listing, fallback)
 }
 
 // autoVerdict answers one fresh model's protocol for the auto sweep from the
@@ -322,13 +334,21 @@ func classify(base, key, cache, required string, auto bool) ([]Row, error) {
 // falls back to dialectAuto's own GET; re-fetching the same document once per
 // model is what shoved a large gateway's launch past selectTimeout (#598).
 func autoVerdict(listing []any, dialects map[string]string, base, key, model string) (string, string, int) {
-	if listing == nil {
-		return dialectAutoFn(base, key, model)
+	return autoVerdictContext(context.Background(), listing, dialects, base, key, model)
+}
+
+func autoVerdictContext(ctx context.Context, listing []any, dialects map[string]string, base, key, model string) (string, string, int) {
+	if listing == nil || !sameProbeFunc(dialectAutoFn, dialectAuto) {
+		return dialectAutoContext(ctx, base, key, model)
 	}
 	return verdictForDeclared(dialects[model])
 }
 
 func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error) {
+	return classifyLockedContext(context.Background(), base, key, cache, required, auto, nil, &classifyFallback)
+}
+
+func classifyLockedContext(ctx context.Context, base, key, cache, required string, auto bool, listing []any, fallback *error) ([]Row, error) {
 	// Load the cache FIRST so an inventory failure can fall back to it.
 	cached := cachedRows(base, cache)
 	known := map[string]Row{}
@@ -358,7 +378,6 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 	// listing is the model listing this pass fetched, nil when none was fetched
 	// (the selected-model path skips inventory, or inventory failed); the auto
 	// sweep answers its fresh models from it rather than GET it once per model.
-	var listing []any
 	var models []string
 	fellBackToCache := false
 	shownBase := profile.RedactURL(base)
@@ -373,7 +392,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 		// Inventory only discovers models NEW since the last launch; if it fails,
 		// fall back to the cache rather than dying.
 		var err error
-		listing, models, err = inventoryFn(base, key, nil)
+		listing, models, err = inventoryListingContext(ctx, base, key, nil)
 		if err != nil {
 			listing = nil
 			// A refusal the endpoint answered is not a discovery failure: with no
@@ -388,7 +407,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 			}
 			// The cache answers with no error from here on, so record why: a
 			// --print-config pass must still know its probes failed (GH-592).
-			classifyFallback = err
+			*fallback = err
 			fellBackToCache = true
 			logf("inventory failed (%v); falling back to %d cached model(s) for %s", redactURLErr(err), len(known), shownBase)
 			models = knownNames()
@@ -444,7 +463,7 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 		one := func(model string) Row {
 			var r Row
 			if auto {
-				dialect, note, status := autoVerdict(listing, dialects, base, key, model)
+				dialect, note, status := autoVerdictContext(ctx, listing, dialects, base, key, model)
 				fromMeta := dialect != "unusable"
 				if dialect == "unusable" && model == required && status != 401 && status != 403 {
 					// A key the endpoint rejected answers every inference request
@@ -458,18 +477,18 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 						return Row{Model: model, Dialect: dialect, Note: noInference + ": guarded launch needs declared endpoints or a cached dialect"}
 					}
 					logf("Checking compatibility for %s: up to four small inference requests (8/16 output tokens each); charges may apply.", shim.PyRepr(model))
-					dialect, note, status = dialectOfFn(base, key, model, true)
+					dialect, note, status = dialectOfContext(ctx, base, key, model, true)
 				}
 				r = Row{Model: model, Dialect: dialect, Note: note, Status: status}
 				if fromMeta {
 					r.origin = declaredRow
 				}
 			} else {
-				dialect, note, status := dialectOfFn(base, key, model, false)
-				r = Row{Model: model, Dialect: dialect, Note: note, Status: status, Cap: outputCapFn(base, key, model, dialect)}
+				dialect, note, status := dialectOfContext(ctx, base, key, model, false)
+				r = Row{Model: model, Dialect: dialect, Note: note, Status: status, Cap: outputCapContext(ctx, base, key, model, dialect)}
 				if dialect == "anthropic" {
-					r.Nothink = reasonsFn(base, key, model)
-					r.IDRecycle = recyclesFn(base, key, model)
+					r.Nothink = reasonsByDefaultContext(ctx, base, key, model)
+					r.IDRecycle = recyclesToolIDsContext(ctx, base, key, model)
 				}
 			}
 			r.ProbedAt = nowFn().Unix()
@@ -510,6 +529,9 @@ func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error)
 		logf("%d model(s) known for %s", len(models), shownBase)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rows := make([]Row, 0, len(models))
 	for _, m := range models {
 		rows = append(rows, known[m])
