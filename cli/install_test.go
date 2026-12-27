@@ -839,4 +839,3 @@ func TestInstallAddExecutableRespectsUmask(t *testing.T) {
 		}
 	})
 }
-
