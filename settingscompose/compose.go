@@ -1,9 +1,4 @@
-// Package settingscompose is the Go port of libexec/settings-compose: it writes a
-// profile's native settings.json as canonical settings plus the profile's own
-// layer, and folds Claude Code's own edits back into that layer. See the Python
-// helper for the long-form contract; this port keeps its argv, files and exit
-// codes (0 ok, 1 failed with a safe fallback, 2 usage, 3 refused: the settings
-// generated last time do not carry the linked policy).
+// Package settingscompose projects native settings and folds live edits back into the profile layer.
 package settingscompose
 
 import (
@@ -36,10 +31,7 @@ type (
 	obj   = ordjson.Obj
 )
 
-// The profile's settings files. GeneratedFile is the settings.json Claude Code
-// reads, written by compose; LayerFile is the profile's own layer once the
-// profile is composed; BaseFile is the last generated file, the fold's base;
-// PolicyFile is the optional shared policy merged onto canonical settings.
+// Files read or written by the composer.
 const (
 	GeneratedFile = "settings.json"
 	LayerFile     = "settings.profile.json"
@@ -62,19 +54,81 @@ const (
 	noticeCommand = `[ -n "$CCMORPH_PROFILE" ] && printf '{"systemMessage":"ccmorph profile: %s"}' "$CCMORPH_PROFILE" || true`
 )
 
-var (
-	ownedTop = []string{"model", "effortLevel", "availableModels", "modelPicker"}
-	ownedEnv = []string{"ANTHROPIC_MODEL", "CLAUDE_CODE_EFFORT_LEVEL"}
-	// Deny rules only ever accumulate.
-	permissionLists = [][]string{{"permissions", "deny"}}
-	// Every canonical rule list survives a tombstone: the person's guard rails
-	// are not the profile's, so deleting a materialized block may not delete
-	// them (#750).
-	permissionRuleLists = [][]string{{"permissions", "deny"}, {"permissions", "allow"}, {"permissions", "ask"}}
+const statusLineKey = "statusLine"
+
+type pathRule uint8
+
+const (
+	noFold pathRule = 1 << iota
+	noTombstone
+	appendList
+	unionList
+	stripBeforeSaved
+	stripAfterSaved
+	restoreCanonical
+	projectedStatus
 )
 
-// failure is a panic carrying why a projection failed; Main recovers it. A policy
-// failure refuses the fallback (exit 3), any other one keeps the old settings (exit 1).
+var topRules = map[string]pathRule{
+	"model":             noFold | stripBeforeSaved,
+	"effortLevel":       noFold | stripBeforeSaved,
+	"availableModels":   noFold,
+	"modelPicker":       noFold,
+	"cleanupPeriodDays": restoreCanonical,
+	statusLineKey:       projectedStatus,
+}
+
+// ruleFor keeps fold ownership separate from what each projection pass strips.
+func ruleFor(path []string, mapping, strip map[string]bool) pathRule {
+	if len(path) == 0 {
+		return 0
+	}
+	switch path[0] {
+	case "hooks":
+		return noFold | noTombstone | appendList
+	case "permissions":
+		if len(path) == 1 {
+			return noTombstone
+		}
+		switch path[1] {
+		case "deny", "allow", "ask":
+			if len(path) == 2 && path[1] == "deny" {
+				return noTombstone | unionList
+			}
+			return noTombstone
+		}
+	case "env":
+		if len(path) != 2 {
+			return 0
+		}
+		key := path[1]
+		mapped, present := mapping[key]
+		_, stripped := strip[key]
+		proxy := slices.Contains(profile.SessionProxyEnv, key)
+		model := key == "ANTHROPIC_MODEL" || key == "CLAUDE_CODE_EFFORT_LEVEL"
+		var rule pathRule
+		if mapped || proxy || model {
+			rule |= noFold
+		}
+		if present || model {
+			rule |= stripBeforeSaved
+		}
+		if stripped || proxy || slices.Contains(profile.TicketBudgetEnv, key) {
+			rule |= stripAfterSaved
+		}
+		return rule
+	case "modelSettings":
+		if len(path) == 3 && path[2] == "effortLevel" {
+			return noFold | stripBeforeSaved
+		}
+	}
+	if len(path) == 1 {
+		return topRules[path[0]]
+	}
+	return 0
+}
+
+// failure is recovered at the CLI boundary; policy failures forbid fallback.
 type failure struct {
 	policy bool
 	msg    string
@@ -82,16 +136,19 @@ type failure struct {
 
 func (f *failure) Error() string { return f.msg }
 
-func osFail(err error) { panic(&failure{msg: err.Error()}) }
-func valueFail(format string, a ...any) {
-	panic(&failure{msg: fmt.Sprintf(format, a...)})
-}
-func policyFail(format string, a ...any) {
-	panic(&failure{policy: true, msg: fmt.Sprintf(format, a...)})
+func require(err error) {
+	if err != nil {
+		valueFail("%s", err)
+	}
 }
 
-// catch runs fn and returns the failure it raised, if any. A foreign panic (a
-// settings file of an unexpected shape) is a failure too, never a crash of the launch.
+func valueFail(format string, a ...any)  { fail(false, format, a...) }
+func policyFail(format string, a ...any) { fail(true, format, a...) }
+func fail(policy bool, format string, a ...any) {
+	panic(&failure{policy: policy, msg: fmt.Sprintf(format, a...)})
+}
+
+// catch converts even unexpected panics into a launch failure.
 func catch(fn func()) (out *failure) {
 	defer func() {
 		switch r := recover().(type) {
@@ -115,14 +172,6 @@ var (
 	readFile     = os.ReadFile
 	readPolicyFn = readPolicy
 )
-
-func parse(b []byte) value {
-	v, err := ordjson.Parse(b)
-	if err != nil {
-		valueFail("%s", err)
-	}
-	return v
-}
 
 // pyPath normalises a path the way pathlib prints it: no empty or "." parts.
 func pyPath(p string) string {
@@ -174,21 +223,24 @@ func asList(v value) []any {
 	return l
 }
 
-func load(path string) *obj {
-	b, err := readFile(path)
+func decode(data []byte, context, rootError string, policy bool) *obj {
+	v, err := ordjson.Parse(data)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return ordjson.New()
-		}
-		osFail(err)
+		fail(policy, "%s%s", context, err)
 	}
-	// Every settings file here is one a user's editor may have prefixed with a
-	// BOM: read them all the way settings.json itself is read.
-	o, ok := parse(ordjson.StripBOM(b)).(*obj)
+	o, ok := v.(*obj)
 	if !ok {
-		valueFail("%s: root is not a JSON object", path)
+		fail(policy, "%s", rootError)
 	}
 	return o
+}
+
+func load(path string) *obj {
+	_, doc := readCurrent(path)
+	if doc == nil {
+		return ordjson.New()
+	}
+	return doc
 }
 
 func readPolicy(profileDir string) *obj {
@@ -207,14 +259,8 @@ func readPolicy(profileDir string) *obj {
 		}
 		policyFail("%s: %s", policy, err.Error())
 	}
-	v, perr := ordjson.Parse(ordjson.StripBOM(b))
-	if perr != nil {
-		policyFail("%s: %s", policy, perr)
-	}
-	doc, ok := v.(*obj)
-	if !ok {
-		policyFail("%s: root is not a JSON object", policy)
-	}
+	doc := decode(ordjson.StripBOM(b), policy+": ", policy+": root is not a JSON object", true)
+
 	doc.Delete(unsetKey) // tombstones belong to profile layers, not to a shared policy
 	return doc
 }
@@ -232,7 +278,7 @@ func readBytes(path string) []byte {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
-		osFail(err)
+		require(err)
 	}
 	if b == nil {
 		b = []byte{}
@@ -245,31 +291,25 @@ func encode(doc *obj) []byte {
 }
 
 func writeBytes(path string, data []byte) {
-	if err := paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".settings.", Data: data, Mode: 0o600, Mkdir: 0o777}); err != nil {
-		osFail(err)
-	}
+	require(paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".settings.", Data: data, Mode: 0o600, Mkdir: 0o777}))
 }
 
-// settle finishes or discards a projection that was interrupted between its writes.
+func promote(profileDir string) {
+	require(os.Rename(join(profileDir, pendingFile), join(profileDir, BaseFile)))
+}
+
+// settle only promotes a pending base if the live file reached disk too.
 func settle(profileDir string) {
 	pending := join(profileDir, pendingFile)
-	data := readBytes(pending)
-	if data == nil {
-		return
-	}
-	if bytes.Equal(readBytes(join(profileDir, GeneratedFile)), data) {
-		if err := os.Rename(pending, join(profileDir, BaseFile)); err != nil {
-			osFail(err)
+	if data := readBytes(pending); data != nil {
+		if bytes.Equal(readBytes(join(profileDir, GeneratedFile)), data) {
+			promote(profileDir)
+		} else {
+			require(os.Remove(pending))
 		}
-	} else if err := os.Remove(pending); err != nil {
-		osFail(err)
 	}
 }
 
-// saveBase writes the copy load() re-reads on every later launch, so it carries
-// settings.json's content, never the BOM an editor prefixed the file with.
-// When cur is non-nil (the caller already read settings.base.json under the
-// same directory lock), it compares directly without re-reading the file.
 func saveBase(profileDir string, data, cur []byte) {
 	data = ordjson.StripBOM(data)
 	if cur == nil {
@@ -286,72 +326,58 @@ func getObj(o *obj, k string) value {
 }
 
 func withoutInheritedHooks(layerIn, canonical *obj) *obj {
-	layer := ordjson.Clone(layerIn).(*obj)
-	hooksV := getObj(layer, "hooks")
-	var hooks *obj
-	if ordjson.Truthy(hooksV) {
-		hooks = asObj(hooksV, "items")
-	}
-	if hooks != nil {
-		canonHooks := ordjson.New()
+	layer := clone(layerIn)
+	if h := getObj(layer, "hooks"); ordjson.Truthy(h) {
+		hooks := asObj(h, "items")
+		var canon *obj
 		if h := getObj(canonical, "hooks"); ordjson.Truthy(h) {
-			canonHooks = asObj(h, "get")
+			canon = asObj(h, "get")
 		}
 		for _, event := range hooks.Keys() {
 			entries := asList(getObj(hooks, event))
-			type ident struct{ matcher, command value }
-			var inherited []ident
-			if raw, ok := canonHooks.Get(event); ok {
-				for _, g := range asList(raw) {
-					group := asObj(g, "get")
-					for _, h := range asList(orEmptyList(group, "hooks")) {
-						inherited = append(inherited, ident{orDefault(group, "matcher", ""), getObj(asObj(h, "get"), "command")})
+			var inherited []hookIdentity
+			if canon != nil && canon.Has(event) {
+				for _, entry := range asList(getObj(canon, event)) {
+					group := asObj(entry, "get")
+					for _, hook := range groupItems(group) {
+						inherited = append(inherited, identity(group, asObj(hook, "get")))
 					}
 				}
-			}
-			has := func(i ident) bool {
-				for _, x := range inherited {
-					if ordjson.Equal(x.matcher, i.matcher) && ordjson.Equal(x.command, i.command) {
-						return true
-					}
-				}
-				return false
 			}
 			var kept []any
-			for _, g := range entries {
-				group := asObj(g, "get")
+			for _, entry := range entries {
+				group := asObj(entry, "get")
 				var keep []any
-				for _, h := range asList(orEmptyList(group, "hooks")) {
-					hook := asObj(h, "get")
-					if !has(ident{orDefault(group, "matcher", ""), getObj(hook, "command")}) {
+				for _, item := range groupItems(group) {
+					hook := asObj(item, "get")
+					id := identity(group, hook)
+					if !slices.ContainsFunc(inherited, func(other hookIdentity) bool {
+						return ordjson.Equal(other.matcher, id.matcher) && ordjson.Equal(other.command, id.command)
+					}) {
 						keep = append(keep, hook)
 					}
 				}
-				if len(keep) > 0 {
-					c := ordjson.Clone(group).(*obj)
-					c.Set("hooks", keep)
-					kept = append(kept, c)
+				if len(keep) != 0 {
+					group.Set("hooks", keep) // layer is already a deep clone
+					kept = append(kept, group)
 				}
 			}
-			if len(kept) > 0 {
-				hooks.Set(event, kept)
-			} else {
-				hooks.Delete(event)
-			}
+			setHookEntries(hooks, event, kept)
 		}
 	}
-	if v, ok := layer.Get("hooks"); ok && !ordjson.Truthy(v) {
+	if !ordjson.Truthy(getObj(layer, "hooks")) {
 		layer.Delete("hooks")
 	}
 	return layer
 }
 
-func orEmptyList(o *obj, k string) value {
-	if v, ok := o.Get(k); ok {
-		return v
-	}
-	return []any{}
+type hookIdentity struct{ matcher, command value }
+
+func identity(group, hook *obj) hookIdentity {
+	return hookIdentity{orDefault(group, "matcher", ""), getObj(hook, "command")}
 }
+
+func groupItems(group *obj) []any { return asList(orDefault(group, "hooks", []any{})) }
 
 func orDefault(o *obj, k string, d value) value {
 	if v, ok := o.Get(k); ok {
@@ -360,97 +386,69 @@ func orDefault(o *obj, k string, d value) value {
 	return d
 }
 
-func hasPath(paths [][]string, p []string) bool {
-	return slices.ContainsFunc(paths, func(q []string) bool { return slices.Equal(p, q) })
-}
-
 func hasPrefix(p, prefix []string) bool {
 	return len(p) >= len(prefix) && slices.Equal(p[:len(prefix)], prefix)
 }
 
-// merge is a deep merge with special handling for hook and permission lists:
-// lists under .hooks.* append, permissions.deny combines without duplicates,
-// other lists replace. base and override are left untouched.
-func merge(base, override *obj, path []string) *obj {
-	result := ordjson.Clone(base).(*obj)
-	mergeInto(result, override, path)
+func containsValue(list []any, v value) bool {
+	return slices.ContainsFunc(list, func(item any) bool { return ordjson.Equal(v, item) })
+}
+
+func clone(doc *obj) *obj { return ordjson.Clone(doc).(*obj) }
+
+func merge(base, override *obj) *obj {
+	result := clone(base)
+	mergeInto(result, override, nil)
 	return result
 }
 
 func mergeInto(result, override *obj, path []string) {
 	for _, key := range override.Keys() {
-		v, _ := override.Get(key)
-		cur := append(append([]string(nil), path...), key)
-		existing, _ := result.Get(key)
-		vo, vIsObj := v.(*obj)
-		eo, eIsObj := existing.(*obj)
-		vl, vIsList := v.([]any)
-		el, eIsList := existing.([]any)
-		switch {
-		case vIsObj && eIsObj:
-			mergeInto(eo, vo, cur)
-		case vIsList && eIsList:
-			switch {
-			case len(cur) >= 2 && cur[0] == "hooks":
-				result.Set(key, append(append([]any(nil), el...), ordjson.Clone(vl).([]any)...))
-			case hasPath(permissionLists, cur):
-				out := append([]any(nil), el...)
-				for _, item := range vl {
-					found := false
-					for _, e := range el {
-						if ordjson.Equal(item, e) {
-							found = true
-							break
+		v, existing := getObj(override, key), getObj(result, key)
+		here := append(path, key)
+		if vo, ok := v.(*obj); ok {
+			if eo, ok := existing.(*obj); ok {
+				mergeInto(eo, vo, here)
+				continue
+			}
+		}
+		if vl, ok := v.([]any); ok {
+			if el, ok := existing.([]any); ok {
+				rule := ruleFor(here, nil, nil)
+				switch {
+				case rule&appendList != 0 && len(here) > 1:
+					result.Set(key, append(slices.Clone(el), ordjson.Clone(vl).([]any)...))
+					continue
+				case rule&unionList != 0:
+					out := slices.Clone(el)
+					for _, item := range vl {
+						if !containsValue(el, item) {
+							out = append(out, ordjson.Clone(item))
 						}
 					}
-					if !found {
-						out = append(out, ordjson.Clone(item))
-					}
+					result.Set(key, out)
+					continue
 				}
-				result.Set(key, out)
-			default:
-				result.Set(key, ordjson.Clone(v))
 			}
-		default:
-			result.Set(key, ordjson.Clone(v))
 		}
+		result.Set(key, ordjson.Clone(v))
 	}
 }
 
-// usageHookMark is the verb in the one command ccmorph owns in a profile's hook
-// lists: the launch's own usage-row writer.
-const usageHookMark = "usage-row"
-
-// shSafeChars is the character class a word keeps bare in a hook command,
-// without the dash: each class that adds it places it last, where it stays a
-// literal instead of starting a range. Any other word is written
-// single-quoted, with an embedded quote as the shQuotedWord escape.
-const shSafeChars = `A-Za-z0-9_./`
-
-// shSafeWord is shSafeChars as a whole word, dash included.
-const shSafeWord = `[` + shSafeChars + `-]+`
-
-// shQuotedWord is the shape shQuote writes for a word shSafeWord does not
-// cover: single-quoted, with an embedded quote written as shQuote's one escape.
-const shQuotedWord = `'(?:[^']|'\\'')*'`
+const (
+	shSafeChars  = `A-Za-z0-9_./`
+	shSafeWord   = `[` + shSafeChars + `-]+`
+	shQuotedWord = `'(?:[^']|'\\'')*'`
+	// Recognize legacy bare $HOME and ~ as well as what shQuote writes (#638).
+	usageWord     = `(?:[` + shSafeChars + `~$-]+|` + shQuotedWord + `)`
+	usageHookMark = "usage-row"
+)
 
 var (
-	shSafe = regexp.MustCompile(`^` + shSafeWord + `$`)
-	// usageWord matches one shell word of that command. It accepts the words
-	// shQuote writes, bare or single-quoted, and the wider bare spelling a
-	// user's hook may already carry: $HOME or ~ left unquoted for the shell to
-	// expand. The builder quotes those now, but the matcher must still read the
-	// hook it wrote before as ccmorph's own (#638), so its bare word is
-	// shSafeChars plus the two expansion characters.
-	usageWord = `(?:[` + shSafeChars + `~$-]+|` + shQuotedWord + `)`
-	// usageCommandRE is the whole command UsageHookCommand builds: the core
-	// path, the verb and the two flags it passes. A user's own hook that wraps
-	// the verb, redirects from it, or runs something after it is not this
-	// command and stays the user's.
+	shSafe         = regexp.MustCompile(`^` + shSafeWord + `$`)
 	usageCommandRE = regexp.MustCompile(`^(` + usageWord + `) ` + usageHookMark + ` --profile ` + usageWord + ` --pricing ` + usageWord + `$`)
 )
 
-// shQuote is the one quoting a usage hook command uses.
 func shQuote(s string) string {
 	if shSafe.MatchString(s) {
 		return s
@@ -458,16 +456,11 @@ func shQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// UsageHookCommand is the one command ccmorph puts in a profile's hook lists:
-// the core's usage-row writer, for this profile and pricing slice. The matcher
-// below is built from the same word shapes, so what this writes is exactly what
-// ccmorph recognizes as its own (#638).
+// UsageHookCommand builds the exact command the composer recognizes as its usage writer.
 func UsageHookCommand(corePath, profile, pricing string) string {
 	return shQuote(corePath) + " " + usageHookMark + " --profile " + shQuote(profile) + " --pricing " + shQuote(pricing)
 }
 
-// isUsageCommand is true for that command and no other: its first word, once
-// unquoted, names the ccmorph-core binary.
 func isUsageCommand(command string) bool {
 	m := usageCommandRE.FindStringSubmatch(command)
 	if m == nil {
@@ -480,8 +473,6 @@ func isUsageCommand(command string) bool {
 	return filepath.Base(core) == "ccmorph-core"
 }
 
-// hookCommand returns the first command string inside entry's hooks list that
-// satisfies match, or "" when entry carries none.
 func hookCommand(entry value, match func(string) bool) string {
 	e, ok := entry.(*obj)
 	if !ok {
@@ -501,12 +492,7 @@ func hookCommand(entry value, match func(string) bool) string {
 	return ""
 }
 
-// usageHookCommandOf is an entry's usage-writer command, or "" when the entry
-// carries none: the one reading of "this entry is ccmorph's usage hook".
-func usageHookCommandOf(entry value) string { return hookCommand(entry, isUsageCommand) }
-
-// isUsageHook is an entry whose command is this profile's usage writer.
-func isUsageHook(entry value) bool { return usageHookCommandOf(entry) != "" }
+func isUsageHook(entry value) bool { return hookCommand(entry, isUsageCommand) != "" }
 
 func isAdvise(entry value) bool {
 	return hookCommand(entry, func(c string) bool {
@@ -514,11 +500,7 @@ func isAdvise(entry value) bool {
 	}) != ""
 }
 
-// LiveUsageHook is the usage-writer command a profile's live settings already
-// carry, verbatim, or "" when they carry none. A launch built outside the
-// install, with no installed core to name, passes it back as its own hook so
-// the fold leaves that line exactly where it found it (#987). Unreadable or
-// unparseable bytes carry no hook to keep.
+// LiveUsageHook returns a profile's existing usage writer for a launch with no installed core (#987).
 func LiveUsageHook(settings []byte) string {
 	v, err := ordjson.Parse(settings)
 	if err != nil {
@@ -538,7 +520,7 @@ func LiveUsageHook(settings []byte) string {
 			continue
 		}
 		for _, e := range entries {
-			if c := usageHookCommandOf(e); c != "" {
+			if c := hookCommand(e, isUsageCommand); c != "" {
 				return c
 			}
 		}
@@ -546,12 +528,7 @@ func LiveUsageHook(settings []byte) string {
 	return ""
 }
 
-// usageEvents are the hook events that carry the usage writer. SessionStart
-// writes no row: it marks where this launch begins reading, so a resumed
-// transcript's history stays the profile's that served it. Stop fires before
-// Claude Code flushes the turn's last response to the transcript, so that response
-// is read on the next Stop; SessionEnd reads the session's last one, which has no
-// next Stop. The writer's cursor makes the second read of a line a no-op.
+// SessionStart sets the cursor, Stop reads flushed rows, SessionEnd drains the last row.
 var usageEvents = []string{"SessionStart", "Stop", "SessionEnd"}
 
 func stripHooks(doc *obj, events []string, drop func(value) bool) {
@@ -570,20 +547,24 @@ func stripHooks(doc *obj, events []string, drop func(value) bool) {
 				kept = append(kept, e)
 			}
 		}
-		if len(kept) > 0 {
-			hooks.Set(event, kept)
-		} else {
-			hooks.Delete(event)
-		}
+		setHookEntries(hooks, event, kept)
 	}
+
 	if hooks.Len() == 0 {
 		doc.Delete("hooks")
 	}
 }
 
-// withoutManagedHooks drops both ccmorph's advise and usage hooks in one clone.
+func setHookEntries(hooks *obj, event string, entries []any) {
+	if len(entries) == 0 {
+		hooks.Delete(event)
+	} else {
+		hooks.Set(event, entries)
+	}
+}
+
 func withoutManagedHooks(docIn *obj) *obj {
-	doc := ordjson.Clone(docIn).(*obj)
+	doc := clone(docIn)
 	stripHooks(doc, []string{"SessionStart"}, isAdvise)
 	stripHooks(doc, usageEvents, isUsageHook)
 	return doc
@@ -596,83 +577,55 @@ func addUsage(doc *obj, command string) {
 	if command == "" {
 		return
 	}
-	hooks, ok := getObj(doc, "hooks").(*obj)
-	if !ok {
-		hooks = ordjson.New()
-		doc.Set("hooks", hooks)
-	}
+	hooks := ensureObject(doc, "hooks")
 	for _, event := range usageEvents {
 		entries, _ := getObj(hooks, event).([]any)
-		hook := ordjson.New()
-		hook.Set("type", "command")
-		hook.Set("command", command)
-		entry := ordjson.New()
-		entry.Set("hooks", []any{hook})
-		hooks.Set(event, append(entries, entry))
+		appendHook(hooks, event, entries, command)
 	}
 }
 
-func owned(path []string, mapping map[string]bool) bool {
-	if len(path) > 0 && path[0] == "hooks" {
-		// Hooks flow one way, canonical -> profile; folding them back out of
-		// settings.json would re-capture canonical hooks into the layer.
-		return true
-	}
-	if len(path) == 1 {
-		return slices.Contains(ownedTop, path[0])
-	}
-	if len(path) == 2 && path[0] == "env" {
-		return slices.Contains(ownedEnv, path[1]) || slices.Contains(profile.SessionProxyEnv, path[1]) || mapping[path[1]]
-	}
-	if len(path) == 3 && path[0] == "modelSettings" {
-		return path[2] == "effortLevel"
-	}
-	return false
+func appendHook(hooks *obj, event string, entries []any, command string) {
+	hook := ordjson.New()
+	hook.Set("type", "command")
+	hook.Set("command", command)
+	entry := ordjson.New()
+	entry.Set("hooks", []any{hook})
+	hooks.Set(event, append(entries, entry))
 }
 
-func getPath(doc value, path []string) value {
-	node := doc
-	for _, k := range path {
+func getPath(node value, path []string) value {
+	for _, key := range path {
 		o, ok := node.(*obj)
 		if !ok {
 			return missing
 		}
-		v, ok := o.Get(k)
-		if !ok {
-			return missing
-		}
-		node = v
+		node = orDefault(o, key, missing)
 	}
 	return node
 }
 
-func setPath(doc *obj, path []string, v value) {
-	node := doc
-	for _, k := range path[:len(path)-1] {
-		next, ok := getObj(node, k).(*obj)
-		if !ok {
-			next = ordjson.New()
-			node.Set(k, next)
-		}
-		node = next
+func ensureObject(doc *obj, key string) *obj {
+	if o, ok := getObj(doc, key).(*obj); ok {
+		return o
 	}
-	node.Set(path[len(path)-1], ordjson.Clone(v))
+	o := ordjson.New()
+	doc.Set(key, o)
+	return o
 }
 
-func deletePath(doc *obj, path []string) bool {
-	node := doc
-	for _, k := range path[:len(path)-1] {
-		next, ok := getObj(node, k).(*obj)
-		if !ok {
-			return false
+// editPath takes missing as deletion and creates parents only for writes.
+func editPath(doc *obj, path []string, v value) {
+	parents, key := path[:len(path)-1], path[len(path)-1]
+	if v == missing {
+		if node, ok := getPath(doc, parents).(*obj); ok {
+			node.Delete(key)
 		}
-		node = next
+		return
 	}
-	if node.Has(path[len(path)-1]) {
-		node.Delete(path[len(path)-1])
-		return true
+	for _, k := range parents {
+		doc = ensureObject(doc, k)
 	}
-	return false
+	doc.Set(key, ordjson.Clone(v))
 }
 
 func typeName(v value) string {
@@ -732,79 +685,42 @@ func withoutTombstones(layer *obj) *obj {
 	out := ordjson.New()
 	for _, k := range layer.Keys() {
 		if k != unsetKey {
-			v, _ := layer.Get(k)
-			out.Set(k, v)
+			out.Set(k, getObj(layer, k))
 		}
 	}
 	return out
 }
 
-// accumulates reports whether path names a list a tombstone must never delete:
-// hooks, or a canonical permission rule list (permissions.deny, .allow or .ask).
-// merge() appends to hooks and deny, so a tombstone on those — or on a path
-// above or below them — would delete what it combined; allow and ask replace
-// layer by layer, but their canonical entries are the person's guard rails and
-// must survive a tombstone too (#750).
-func accumulates(path []string) bool {
-	if path[0] == "hooks" {
-		return true
-	}
-	for _, list := range permissionRuleLists {
-		if hasPrefix(path, list) || hasPrefix(list, path) {
-			return true
-		}
-	}
-	return false
-}
-
-// applyTombstones deletes what the layer tombstones. Two guards are exempt:
-// hooks and permissionRuleLists paths, whose canonical entries merge() adds
-// back and a tombstone would delete.
-func applyTombstones(doc, layer *obj) {
-	for _, p := range tombstones(layer) {
-		if !accumulates(p) {
-			deletePath(doc, p)
+func applyTombstones(doc *obj, tombs [][]string) {
+	for _, p := range tombs {
+		if ruleFor(p, nil, nil)&noTombstone == 0 {
+			editPath(doc, p, missing)
 		}
 	}
 }
 
 func setTombstones(layer *obj, paths [][]string) {
-	sort.Slice(paths, func(i, j int) bool { return pathLess(paths[i], paths[j]) })
-	var unique [][]string
-	for _, p := range paths {
-		if len(unique) == 0 || !slices.Equal(unique[len(unique)-1], p) {
-			unique = append(unique, p)
-		}
-	}
-	if len(unique) == 0 {
+	slices.SortFunc(paths, slices.Compare[[]string])
+	paths = slices.CompactFunc(paths, slices.Equal[[]string])
+	if len(paths) == 0 {
 		layer.Delete(unsetKey)
 		return
 	}
-	out := make([]any, len(unique))
-	for i, p := range unique {
-		l := make([]any, len(p))
+	out := make([]any, len(paths))
+	for i, p := range paths {
+		keys := make([]any, len(p))
 		for j, k := range p {
-			l[j] = k
+			keys[j] = k
 		}
-		out[i] = l
+		out[i] = keys
 	}
 	layer.Set(unsetKey, out)
 }
 
-func pathLess(a, b []string) bool {
-	for i := 0; i < len(a) && i < len(b); i++ {
-		if a[i] != b[i] {
-			return a[i] < b[i]
-		}
-	}
-	return len(a) < len(b)
-}
-
-// fold carries edits made to settings.json since base into the profile layer.
+// fold walks the old keys first, then new keys in their on-disk order.
 func fold(base, current, layerIn, canonical *obj, mapping map[string]bool) *obj {
-	layer := ordjson.Clone(layerIn).(*obj)
+	layer := clone(layerIn)
 	unset := tombstones(layer)
-
 	var walk func(b, c *obj, path []string)
 	walk = func(b, c *obj, path []string) {
 		keys := b.Keys()
@@ -814,74 +730,43 @@ func fold(base, current, layerIn, canonical *obj, mapping map[string]bool) *obj 
 			}
 		}
 		for _, key := range keys {
-			here := append(append([]string(nil), path...), key)
-			if owned(here, mapping) {
+			here := append(path, key)
+			rule := ruleFor(here, mapping, nil)
+			if rule&noFold != 0 {
 				continue
 			}
-			before, after := value(missing), value(missing)
-			if v, ok := b.Get(key); ok {
-				before = v
-			}
-			if v, ok := c.Get(key); ok {
-				after = v
-			}
+			before, after := orDefault(b, key, missing), orDefault(c, key, missing)
 			if ordjson.Equal(before, after) {
 				continue
 			}
 			bo, bok := before.(*obj)
 			ao, aok := after.(*obj)
 			switch {
-			// An edit to the projection's own status line is saved whole, not
-			// as a diff: nothing beneath the layer supplies its required type.
-			// Any other status line, inherited from canonical or the layer,
-			// is folded as a diff, so a removed field is tombstoned and sticks.
-			case bok && aok && !(len(here) == 1 && here[0] == "statusLine" && isProjectedLine(before)):
+			// A generated status line has no inherited type; save the whole edit.
+			case bok && aok && !(rule&projectedStatus != 0 && isProjectedLine(before)):
 				walk(bo, ao, here)
 			case after == missing:
-				deletePath(layer, here)
-				// A deleted top-level statusLine must stay deleted: it was the
-				// profile's own or the projection's (#275), and either way the
-				// next projection would bring one back.
-				if getPath(canonical, here) != missing ||
-					(len(here) == 1 && here[0] == "statusLine") {
-					unset = append(unset, here)
+				editPath(layer, here, missing)
+				if getPath(canonical, here) != missing || rule&projectedStatus != 0 {
+					unset = append(unset, slices.Clone(here))
 				}
 			default:
-				if al, ok := after.([]any); ok && hasPath(permissionLists, here) {
-					// merge() adds canonical rules back; keep only the profile's own.
-					canon, canonIsList := getPath(canonical, here).([]any)
-					var own []any
-					for _, r := range al {
-						inCanon := false
-						if canonIsList {
-							for _, e := range canon {
-								if ordjson.Equal(r, e) {
-									inCanon = true
-									break
-								}
-							}
-						}
-						if !inCanon {
+				if rules, ok := after.([]any); ok && rule&unionList != 0 {
+					canon, _ := getPath(canonical, here).([]any)
+					own := []any{}
+					for _, r := range rules {
+						if !containsValue(canon, r) {
 							own = append(own, r)
 						}
 					}
 					after = own
-					if own == nil {
-						after = []any{}
-					}
 				}
-				setPath(layer, here, after)
-				kept := unset[:0:0]
-				for _, p := range unset {
-					if !hasPrefix(p, here) {
-						kept = append(kept, p)
-					}
-				}
-				unset = kept
+				editPath(layer, here, after)
+				unset = slices.DeleteFunc(unset, func(p []string) bool { return hasPrefix(p, here) })
 			}
 		}
 	}
-	walk(withoutManagedHooks(base), withoutManagedHooks(current), nil)
+	walk(base, current, nil) // the entire hooks subtree is excluded by ruleFor
 	setTombstones(layer, unset)
 	return layer
 }
@@ -920,16 +805,7 @@ func ModelACWTokens(v value) (int64, bool) {
 	return int64(f), true
 }
 
-// machineKeys are settings the shared store makes machine-wide: a profile
-// layer never overrides them (#185).
-var machineKeys = []string{"cleanupPeriodDays"}
-
-// statusLineFor is the status line a projection gives a profile that has none
-// of its own: Claude Code renders the command's first output line at the bottom
-// of every session, so the profile a session runs on is visible without running
-// a command (#275). The name is baked into a single-quoted shell word, and a
-// directory whose name is not a profile name — the only way that word could
-// break — gets no line at all.
+// statusLineFor names the profile in the default line; only a valid name can be quoted here.
 func statusLineFor(name string) *obj {
 	if !profile.ValidName(name) {
 		return nil
@@ -940,9 +816,6 @@ func statusLineFor(name string) *obj {
 	return line
 }
 
-// isProjectedLine reports whether v is exactly the status line a projection
-// made (statusLineFor), not one a profile set: nothing beneath the layer
-// supplies its fields, so an edit to it is saved whole.
 func isProjectedLine(v value) bool {
 	o, ok := v.(*obj)
 	if !ok {
@@ -955,56 +828,62 @@ func isProjectedLine(v value) bool {
 	return found && closed && line != nil && ordjson.Equal(o, line)
 }
 
+func stripKeys(doc *obj, prefix []string, pass pathRule, mapping, strip map[string]bool) {
+	for _, key := range doc.Keys() {
+		if ruleFor(append(prefix, key), mapping, strip)&pass != 0 {
+			doc.Delete(key)
+		}
+	}
+}
+
 func build(profileName string, canonical, layerIn, saved *obj, strip, mapping map[string]bool, acw *int64, modelACW map[string]int64, usageHook string) *obj {
 	layer := withoutInheritedHooks(layerIn, canonical)
-	data := merge(canonical, withoutTombstones(layer), nil)
-	applyTombstones(data, layer)
-	data.Delete("model")
-	data.Delete("effortLevel")
+	data := merge(canonical, withoutTombstones(layer))
+	tombs := tombstones(layer)
+	applyTombstones(data, tombs)
+	stripKeys(data, nil, stripBeforeSaved, mapping, strip)
 	if ms := getObj(data, "modelSettings"); ordjson.Truthy(ms) {
-		for _, k := range asObj(ms, "values").Keys() {
-			if row, ok := getObj(ms.(*obj), k).(*obj); ok {
-				row.Delete("effortLevel")
+		models := asObj(ms, "values")
+		for _, model := range models.Keys() {
+			if row, ok := getObj(models, model).(*obj); ok {
+				stripKeys(row, []string{"modelSettings", model}, stripBeforeSaved, mapping, strip)
 			}
 		}
 	}
 	if env, ok := getObj(data, "env").(*obj); ok {
-		for _, k := range ownedEnv {
-			env.Delete(k)
-		}
-		for k := range mapping {
-			env.Delete(k)
-		}
+		stripKeys(env, []string{"env"}, stripBeforeSaved, mapping, strip)
 	}
 	mergeInto(data, saved, nil)
-	// #185: session history is shared, so the value that decides how much of
-	// it is pruned belongs to the machine alone; a profile layer holding the
-	// old per-profile value would prune every profile's history.
-	for _, k := range machineKeys {
-		if v, ok := canonical.Get(k); ok {
-			data.Set(k, ordjson.Clone(v))
-		} else {
-			data.Delete(k)
+	// Shared history has one retention policy, from canonical alone (#185).
+	for _, k := range slices.Sorted(maps.Keys(topRules)) {
+		if topRules[k]&restoreCanonical != 0 {
+			editPath(data, []string{k}, getPath(canonical, []string{k}))
 		}
 	}
 	if env, ok := getObj(data, "env").(*obj); ok {
-		for k := range strip {
-			env.Delete(k)
-		}
-		// Ticket controls belong to the caller, never to a nested launch.
-		for _, k := range profile.TicketBudgetEnv {
-			env.Delete(k)
-		}
-		// Proxy variables belong to the launch environment (local.sh / edge-proxy),
-		// never to a projected settings.json: Claude Code's settings.json env
-		// overrides process env and would hijack ccmorph-rc's loopback edge-proxy.
-		for _, k := range profile.SessionProxyEnv {
-			env.Delete(k)
-		}
+		stripKeys(env, []string{"env"}, stripAfterSaved, mapping, strip)
 		if env.Len() == 0 {
 			data.Delete("env")
 		}
 	}
+	applyACW(data, acw, modelACW)
+	if line := statusLineFor(profileName); line != nil && !data.Has(statusLineKey) &&
+		!slices.ContainsFunc(tombs, func(p []string) bool { return ruleFor(p, nil, nil)&projectedStatus != 0 }) {
+		data.Set(statusLineKey, line)
+	}
+	if !data.Has("hooks") {
+		data.Set("hooks", ordjson.New())
+	}
+	if hooks, ok := getObj(data, "hooks").(*obj); ok {
+		if entries, ok := orDefault(hooks, "SessionStart", []any{}).([]any); ok {
+			appendHook(hooks, "SessionStart", entries, adviseCommand)
+		}
+	}
+	addUsage(data, usageHook)
+	return data
+}
+
+func applyACW(data *obj, acw *int64, modelACW map[string]int64) {
 	var userTopACW int64
 	if raw := getObj(data, "autoCompactWindow"); ACWValid(raw) {
 		f, _ := raw.(json.Number).Float64()
@@ -1012,82 +891,27 @@ func build(profileName string, canonical, layerIn, saved *obj, strip, mapping ma
 	} else if acw != nil {
 		data.Set("autoCompactWindow", json.Number(strconv.FormatInt(*acw, 10)))
 	}
-	if len(modelACW) > 0 {
-		var ms *obj
-		for _, m := range slices.Sorted(maps.Keys(modelACW)) {
-			win := modelACW[m]
-			// A user-set top-level autoCompactWindow already caps every model
-			// whose real limit is at or above it; only smaller models need a
-			// per-model entry to tighten compaction below the top-level cap.
-			if userTopACW > 0 && win >= userTopACW {
-				continue
-			}
-			if ms == nil {
-				if existing, ok := getObj(data, "modelSettings").(*obj); ok {
-					ms = existing
-				} else {
-					ms = ordjson.New()
-					data.Set("modelSettings", ms)
-				}
-			}
-			row, ok := getObj(ms, m).(*obj)
-			if ok && ModelACWValid(getObj(row, "autoCompactWindow")) {
-				continue
-			}
-			if !ok {
-				row = ordjson.New()
-				ms.Set(m, row)
-			}
+	for _, model := range slices.Sorted(maps.Keys(modelACW)) {
+		win := modelACW[model]
+		// Only smaller models need a cap below an explicit top-level cap.
+		if userTopACW > 0 && win >= userTopACW {
+			continue
+		}
+		row := ensureObject(ensureObject(data, "modelSettings"), model)
+		if !ModelACWValid(getObj(row, "autoCompactWindow")) {
 			row.Set("autoCompactWindow", json.Number(strconv.FormatInt(win, 10)))
 		}
 	}
-	// #275: name the profile in the one surface Claude Code renders on its own,
-	// but only while the profile has no status line of its own — the user's,
-	// wherever they set it, wins, and the layer's tombstone for a deleted one
-	// keeps this projection from bringing it back. A profile that keeps its own
-	// status line still gets the profile named, by the session-start notice below.
-	ownLine := getPath(data, []string{"statusLine"}) != missing
-	if line := statusLineFor(profileName); line != nil && !ownLine &&
-		!hasPath(tombstones(layer), []string{"statusLine"}) {
-		data.Set("statusLine", line)
-	}
-	hv, ok := data.Get("hooks")
-	if !ok {
-		hv = ordjson.New()
-		data.Set("hooks", hv)
-	}
-	if hooks, ok := hv.(*obj); ok {
-		ev, ok := hooks.Get("SessionStart")
-		if !ok {
-			ev = []any{}
-		}
-		if entries, ok := ev.([]any); ok {
-			hook := ordjson.New()
-			hook.Set("type", "command")
-			hook.Set("command", adviseCommand)
-			entry := ordjson.New()
-			entry.Set("hooks", []any{hook})
-			hooks.Set("SessionStart", append(entries, entry))
-		}
-	}
-	addUsage(data, usageHook)
-	return data
 }
 
 func backup(profileDir string, content []byte) {
 	folder := join(profileDir, backupsDir)
-	if err := os.MkdirAll(folder, 0o777); err != nil {
-		osFail(err)
-	}
+	require(os.MkdirAll(folder, 0o777))
 	now := time.Now()
 	stamp := now.Format("20060102T150405") + fmt.Sprintf(".%06d", now.UnixNano()%1_000_000)
 	target := join(folder, "settings."+stamp+".json")
-	if err := os.WriteFile(target, content, 0o666); err != nil {
-		osFail(err)
-	}
-	if err := os.Chmod(target, 0o600); err != nil {
-		osFail(err)
-	}
+	require(os.WriteFile(target, content, 0o666))
+	require(os.Chmod(target, 0o600))
 	old, _ := filepath.Glob(join(paths.GlobQuote(folder), "settings.*.json"))
 	sort.Strings(old)
 	if len(old) > keepBackups {
@@ -1099,38 +923,24 @@ func backup(profileDir string, content []byte) {
 
 func locked(profileDir string, fn func()) {
 	path := join(profileDir, lockFile)
-	if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
-		osFail(err)
-	}
+	require(os.MkdirAll(filepath.Dir(path), 0o777))
 	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
-		osFail(&fs.PathError{Op: "open", Path: path, Err: err})
+		require(&fs.PathError{Op: "open", Path: path, Err: err})
 	}
 	defer syscall.Close(fd)
-	if err := syscall.Flock(fd, syscall.LOCK_EX); err != nil {
-		osFail(err)
-	}
+	require(syscall.Flock(fd, syscall.LOCK_EX))
 	fn()
 }
 
-// errLiveBusy is why a fold or a projection did not run: another session,
-// launch or whole-file writer holds the profile's live lock past the bounded
-// wait (paths.LockWait), so renaming the layer now could lose that holder's
-// edit (#939).
 var errLiveBusy = errors.New("another session or launch of the profile holds its live lock")
 
-// liveLockFor names a profile's live lock from its profile dir: the profiles
-// dir is the profile dir's parent.
 func liveLockFor(profileDir string) string {
 	return paths.LiveLockPath(filepath.Dir(profileDir), filepath.Base(profileDir))
 }
 
-// takeLiveLock takes the profile's live lock exclusively and returns its
-// release. held is the descriptor this process already holds for that lock — a
-// launch's shared one — upgraded once without waiting and handed back shared:
-// flock locks the open file description, so a second descriptor in the same
-// process would wait on its own lock (#939). nil opens the lock at the
-// profile's path and waits up to paths.LockWait for a holder to let go.
+// Upgrade an already-held description without waiting on our own flock (#939).
+// Otherwise open the lock and wait up to paths.LockWait.
 func takeLiveLock(profileDir string, held *os.File) (func(), error) {
 	path := liveLockFor(profileDir)
 	if held != nil {
@@ -1153,19 +963,6 @@ func takeLiveLock(profileDir string, held *os.File) (func(), error) {
 		return nil, err // the open or mkdir error already names the path
 	}
 	return func() { f.Close() }, nil
-}
-
-// withLiveLock runs fn holding the profile's live lock exclusively. A holder
-// that outlasts the wait leaves fn unrun and returns errLiveBusy, so the layer
-// is untouched.
-func withLiveLock(profileDir string, held *os.File, fn func()) error {
-	release, err := takeLiveLock(profileDir, held)
-	if release == nil {
-		return err
-	}
-	defer release()
-	fn()
-	return nil
 }
 
 // capture is the profile layer with every edit made to settings.json since it was generated.
@@ -1191,11 +988,7 @@ func readCurrent(target string) ([]byte, *obj) {
 	if raw == nil {
 		return nil, nil
 	}
-	doc, ok := parse(ordjson.StripBOM(raw)).(*obj)
-	if !ok {
-		valueFail("%s: root is not a JSON object", target)
-	}
-	return raw, doc
+	return raw, decode(ordjson.StripBOM(raw), "", target+": root is not a JSON object", false)
 }
 
 func carriesPolicy(profileDir string, policy *obj) (carried bool) {
@@ -1215,40 +1008,32 @@ func carriesPolicyUnsafe(profileDir string, policy *obj) bool {
 		return false
 	}
 	layer := load(join(profileDir, LayerFile))
-	expected := merge(policy, withoutTombstones(layer), nil)
-	applyTombstones(expected, layer)
+	expected := merge(policy, withoutTombstones(layer))
+	applyTombstones(expected, tombstones(layer))
 
 	var held func(v value, here []string) bool
 	held = func(v value, here []string) bool {
 		if o, ok := v.(*obj); ok && o.Len() > 0 {
 			for _, k := range o.Keys() {
-				item, _ := o.Get(k)
-				if !held(item, append(append([]string(nil), here...), k)) {
+				if !held(getObj(o, k), append(here, k)) {
 					return false
 				}
 			}
 			return true
 		}
-		if vl, ok := v.([]any); ok && ((len(here) > 0 && here[0] == "hooks") || hasPath(permissionLists, here)) {
-			// Hooks only ever accumulate: a policy's entry is carried when it is still somewhere in the list.
+		if list, ok := v.([]any); ok && ruleFor(here, nil, nil)&(appendList|unionList) != 0 {
 			generated, ok := getPath(current, here).([]any)
 			if !ok {
 				return false
 			}
-			for _, entry := range vl {
-				found := false
-				for _, g := range generated {
-					if ordjson.Equal(entry, g) {
-						found = true
-						break
-					}
-				}
-				if !found {
+			for _, entry := range list {
+				if !containsValue(generated, entry) {
 					return false
 				}
 			}
 			return true
 		}
+
 		a, b := getPath(current, here), getPath(expected, here)
 		if a == missing || b == missing {
 			return a == b
@@ -1273,39 +1058,76 @@ func saveLayer(profileDir string, layer *obj) {
 	}
 }
 
-func foldOnly(profileDir, canonicalPath string, mapping map[string]bool, live *os.File, afterRead func()) {
+// project is nil for fold-only: capture the layer and advance an existing base,
+// without writing or backing up settings.json.
+type project func(canonical, layer, current *obj, loadBase func() *obj) *obj
+
+func compose(profileDir, canonicalPath string, mapping map[string]bool, live *os.File, afterRead func(), project project) {
 	refuseSymlinks(profileDir)
-	err := withLiveLock(profileDir, live, func() {
-		locked(profileDir, func() {
-			settle(profileDir)
-			raw, current := readCurrent(join(profileDir, GeneratedFile))
-			basePath := join(profileDir, BaseFile)
-			layer := capture(profileDir, current, canonicalFor(profileDir, canonicalPath), mapping, func() *obj {
-				return load(basePath)
-			})
+	release, err := takeLiveLock(profileDir, live)
+	if release != nil {
+		defer release()
+	} else if project == nil {
+		valueFail("%s: %v; the settings layer was left as it was", join(profileDir, LayerFile), err)
+	}
+	// A busy live lock forbids the layer write, not a policy-required projection.
+	locked(profileDir, func() {
+		settle(profileDir)
+		target, basePath := join(profileDir, GeneratedFile), join(profileDir, BaseFile)
+		for range 3 {
+			raw, current := readCurrent(target)
+			canonical := canonicalFor(profileDir, canonicalPath)
+			var base *obj
+			var baseBytes []byte
+			loadBase := func() *obj {
+				if base == nil {
+					baseBytes, base = readCurrent(basePath)
+					if base == nil {
+						base = ordjson.New()
+					}
+				}
+				return base
+			}
+			layer := capture(profileDir, current, canonical, mapping, loadBase)
+			var next *obj
+			if project != nil {
+				next = project(canonical, layer, current, loadBase)
+				// Do not replace a live edit that arrived while we read the inputs.
+				if disk := readBytes(target); !bytes.Equal(disk, raw) || (disk == nil) != (raw == nil) {
+					continue
+				}
+			}
 			if afterRead != nil {
 				afterRead()
 			}
-			saveLayer(profileDir, layer)
-			// The saved copy now matches the layer, so the same edits are never folded twice.
-			if raw != nil && paths.Exists(basePath) {
-				saveBase(profileDir, raw, nil)
+			if release != nil {
+				saveLayer(profileDir, layer)
 			}
-		})
+			if project == nil {
+				if raw != nil && paths.Exists(basePath) {
+					saveBase(profileDir, raw, nil)
+				}
+			} else if raw != nil && ordjson.Equal(next, current) {
+				saveBase(profileDir, raw, baseBytes)
+			} else {
+				if raw != nil {
+					backup(profileDir, raw)
+				}
+				data := encode(next)
+				writeBytes(join(profileDir, pendingFile), data)
+				writeBytes(target, data)
+				promote(profileDir)
+			}
+			return
+		}
+		valueFail("%s kept changing while it was being regenerated", target)
 	})
-	if err != nil {
-		valueFail("%s: %v; the settings layer was left as it was", join(profileDir, LayerFile), err)
-	}
 }
 
-// Fold is foldOnly without Main's exit path: it folds the profile layer under
-// the profile's live lock, exclusively, from the layer's read to its rename.
-// live is the descriptor this process already holds for that lock (a launch's
-// shared one), nil when it holds none; afterRead, nil in production, runs
-// inside the locked window before the save, so a test can land the picker's
-// rewrite there (#939). The error says why nothing was written.
+// Fold captures live edits under the exclusive live lock. afterRead runs before
+// any save, within the locked window; live is the caller's existing shared lock.
 func Fold(profileDir, canonicalPath string, mapping map[string]bool, live *os.File, afterRead func()) error {
-	if fail := catch(func() { foldOnly(profileDir, canonicalPath, mapping, live, afterRead) }); fail != nil {
+	if fail := catch(func() { compose(profileDir, canonicalPath, mapping, live, afterRead, nil) }); fail != nil {
 		return errors.New(fail.msg)
 	}
 	return nil
@@ -1336,25 +1158,14 @@ func prevModelACW(base, current *obj) map[string]int64 {
 		}
 		out[m] = v
 	}
-	if len(out) == 0 {
-		return nil
-	}
 	return out
 }
 
 func parseModelACW(raw string) map[string]int64 {
-	v, err := ordjson.Parse([]byte(raw))
-	if err != nil {
-		valueFail("--model-acw: %s", err)
-	}
-	o, ok := v.(*obj)
-	if !ok {
-		valueFail("--model-acw must be a JSON object or none")
-	}
+	o := decode([]byte(raw), "--model-acw: ", "--model-acw must be a JSON object or none", false)
 	out := map[string]int64{}
 	for _, k := range o.Keys() {
-		val, _ := o.Get(k)
-		n, ok := ModelACWTokens(val)
+		n, ok := ModelACWTokens(getObj(o, k))
 		if !ok {
 			valueFail("--model-acw: %s must be an integer >= 100000", k)
 		}
@@ -1363,97 +1174,6 @@ func parseModelACW(raw string) map[string]int64 {
 	return out
 }
 
-func materialize(profileDir, canonicalPath string, saved *obj, strip, mapping map[string]bool, acwArg, modelACWArg *string, usageHook string, live *os.File) {
-	target := join(profileDir, GeneratedFile)
-	basePath, pending := join(profileDir, BaseFile), join(profileDir, pendingFile)
-	refuseSymlinks(profileDir)
-	done := false
-	// The generated settings.json is written whether or not the profile's live
-	// lock can be taken: a launch must get the settings its policy requires.
-	// Only the layer is the guarded whole-file write — a live session of the
-	// profile leaves settings.profile.json exactly as it was (#939).
-	release, _ := takeLiveLock(profileDir, live)
-	layerWrite := release != nil
-	if layerWrite {
-		defer release()
-	}
-	locked(profileDir, func() {
-		settle(profileDir)
-		for i := 0; i < 3; i++ {
-			currentBytes, current := readCurrent(target)
-			canonical := canonicalFor(profileDir, canonicalPath)
-			var (
-				baseDoc   *obj
-				baseBytes []byte
-			)
-			loadBase := func() *obj {
-				if baseDoc == nil {
-					baseBytes, baseDoc = readCurrent(basePath)
-					if baseDoc == nil {
-						baseDoc = ordjson.New()
-					}
-				}
-				return baseDoc
-			}
-			layer := capture(profileDir, current, canonical, mapping, loadBase)
-			var acw *int64
-			if acwArg == nil {
-				// Keep the budget derived last time; a set one in a layer wins anyway.
-				if prev := getObj(loadBase(), "autoCompactWindow"); ACWValid(prev) {
-					f, _ := prev.(json.Number).Float64()
-					v := int64(f)
-					acw = &v
-				}
-			} else if *acwArg != "none" {
-				n, _ := strconv.ParseInt(*acwArg, 10, 64)
-				acw = &n
-			}
-			var modelACW map[string]int64
-			if modelACWArg == nil {
-				modelACW = prevModelACW(loadBase(), current)
-			} else if *modelACWArg != "none" {
-				modelACW = parseModelACW(*modelACWArg)
-			}
-			doc := build(filepath.Base(profileDir), canonical, layer, saved, strip, mapping, acw, modelACW, usageHook)
-			// Claude Code may be writing the same file; start over rather than
-			// replace an edit that landed while this pass was reading.
-			onDisk := readBytes(target)
-			if !bytes.Equal(onDisk, currentBytes) || (onDisk == nil) != (currentBytes == nil) {
-				continue
-			}
-			if layerWrite {
-				saveLayer(profileDir, layer)
-			}
-			cur := current
-			if cur == nil {
-				cur = ordjson.New()
-			}
-			if ordjson.Equal(doc, cur) && currentBytes != nil {
-				saveBase(profileDir, currentBytes, baseBytes)
-				done = true
-				return
-			}
-			if currentBytes != nil {
-				backup(profileDir, currentBytes)
-			}
-			data := encode(doc)
-			writeBytes(pending, data)
-			writeBytes(target, data)
-			if err := os.Rename(pending, basePath); err != nil {
-				osFail(err)
-			}
-			done = true
-			return
-		}
-	})
-	if !done {
-		valueFail("%s kept changing while it was being regenerated", target)
-	}
-}
-
-// fallbackOrRefuse is the exit code for a projection that failed after saying
-// why. fold just fails; a launch may fall back to the settings generated last
-// time, but only if they already enforce the linked policy.
 func fallbackOrRefuse(command, profileDir string, stderr io.Writer) int {
 	if command != "materialize" {
 		return 1
@@ -1480,11 +1200,7 @@ type options struct {
 	usageHook  string
 }
 
-func usage(stderr io.Writer, msg string) int {
-	fmt.Fprintln(stderr, "usage: settings-compose [-h] {materialize,fold} ...")
-	fmt.Fprintf(stderr, "settings-compose: error: %s\n", msg)
-	return 2
-}
+const usageLine = "usage: settings-compose [-h] {materialize,fold} ..."
 
 // parseArgs is a small argparse: --opt value, --opt=value, unique prefixes.
 func parseArgs(args []string) (*options, string) {
@@ -1539,7 +1255,7 @@ func parseArgs(args []string) (*options, string) {
 		}
 		switch name {
 		case "--canonical":
-			o.canonical = pyPath(val)
+			o.canonical = val
 		case "--saved":
 			o.saved = val
 		case "--strip":
@@ -1547,11 +1263,9 @@ func parseArgs(args []string) (*options, string) {
 		case "--mapping":
 			o.mapping = append(o.mapping, val)
 		case "--acw":
-			v := val
-			o.acw = &v
+			o.acw = &val
 		case "--model-acw":
-			v := val
-			o.modelACW = &v
+			o.modelACW = &val
 		case "--usage-hook":
 			o.usageHook = val
 		}
@@ -1562,7 +1276,7 @@ func parseArgs(args []string) (*options, string) {
 	if len(positionals) > 1 {
 		return nil, fmt.Sprintf("unrecognized arguments: %s", strings.Join(positionals[1:], " "))
 	}
-	o.profileDir = pyPath(positionals[0])
+	o.profileDir, o.canonical = pyPath(positionals[0]), pyPath(o.canonical)
 	return o, ""
 }
 
@@ -1571,39 +1285,51 @@ func Main(args []string, stderr io.Writer) int {
 	return MainWithLive(args, stderr, nil)
 }
 
-// MainWithLive is Main with the descriptor this process already holds for the
-// profile's live lock (nil when it holds none), so a projection or fold run
-// inside a launch upgrades the launch's own lock instead of waiting on it
-// (#939).
+// MainWithLive upgrades the launch's existing lock rather than opening a second one.
 func MainWithLive(args []string, stderr io.Writer, live *os.File) int {
 	o, bad := parseArgs(args)
-	if bad == "help" {
-		fmt.Fprintln(stderr, "usage: settings-compose [-h] {materialize,fold} ...")
-		return 0
-	}
 	if bad != "" {
-		return usage(stderr, bad)
+		fmt.Fprintln(stderr, usageLine)
+		if bad == "help" {
+			return 0
+		}
+		fmt.Fprintf(stderr, "settings-compose: error: %s\n", bad)
+		return 2
 	}
 	fail := catch(func() {
+		mapping := profile.SetOf(o.mapping)
 		if o.command == "fold" {
-			foldOnly(o.profileDir, o.canonical, profile.SetOf(o.mapping), live, nil)
+			compose(o.profileDir, o.canonical, mapping, live, nil, nil)
 			return
 		}
-		savedV, err := ordjson.Parse([]byte(o.saved))
-		if err != nil {
-			valueFail("--saved: %s", err)
+		saved := decode([]byte(o.saved), "--saved: ", "--saved must be a JSON object", false)
+		var acw *int64
+		if o.acw != nil && *o.acw != "none" {
+			if !ordjson.IsDigits(*o.acw) {
+				valueFail("--acw must be a token count or none")
+			}
+			n, _ := strconv.ParseInt(*o.acw, 10, 64)
+			acw = &n
 		}
-		saved, ok := savedV.(*obj)
-		if !ok {
-			valueFail("--saved must be a JSON object")
-		}
-		if o.acw != nil && *o.acw != "none" && !ordjson.IsDigits(*o.acw) {
-			valueFail("--acw must be a token count or none")
-		}
+		var modelACW map[string]int64
 		if o.modelACW != nil && *o.modelACW != "none" {
-			_ = parseModelACW(*o.modelACW)
+			modelACW = parseModelACW(*o.modelACW)
 		}
-		materialize(o.profileDir, o.canonical, saved, profile.SetOf(o.strip), profile.SetOf(o.mapping), o.acw, o.modelACW, o.usageHook, live)
+		strip := profile.SetOf(o.strip)
+		compose(o.profileDir, o.canonical, mapping, live, nil, func(canonical, layer, current *obj, loadBase func() *obj) *obj {
+			top, models := acw, modelACW
+			if o.acw == nil {
+				if prev := getObj(loadBase(), "autoCompactWindow"); ACWValid(prev) {
+					f, _ := prev.(json.Number).Float64()
+					n := int64(f)
+					top = &n
+				}
+			}
+			if o.modelACW == nil {
+				models = prevModelACW(loadBase(), current)
+			}
+			return build(filepath.Base(o.profileDir), canonical, layer, saved, strip, mapping, top, models, o.usageHook)
+		})
 	})
 	if fail == nil {
 		return 0
@@ -1615,9 +1341,7 @@ func MainWithLive(args []string, stderr io.Writer, live *os.File) int {
 	return fallbackOrRefuse(o.command, o.profileDir, stderr)
 }
 
-// MergedView is what settings.json would hold for these layers, canon first: the
-// merge plus every layer's tombstones, except a shared policy's. An unreadable or
-// non-object layer is skipped. It is the one reading of the layers other readers share.
+// MergedView merges layers in order, skipping unreadable files and policy tombstones.
 func MergedView(paths []string) *ordjson.Obj {
 	data := ordjson.New()
 	if catch(func() {
@@ -1626,9 +1350,11 @@ func MergedView(paths []string) *ordjson.Obj {
 			if catch(func() {
 				b, err := readFile(path)
 				if err != nil {
-					osFail(err)
+					require(err)
 				}
-				layer, _ = parse(b).(*obj)
+				v, err := ordjson.Parse(b)
+				require(err)
+				layer, _ = v.(*obj)
 			}) != nil || layer == nil {
 				continue
 			}
@@ -1636,7 +1362,7 @@ func MergedView(paths []string) *ordjson.Obj {
 			if filepath.Base(path) == PolicyFile {
 				continue
 			}
-			applyTombstones(data, layer)
+			applyTombstones(data, tombstones(layer))
 		}
 	}) != nil {
 		return ordjson.New() // a layer too malformed to merge reads as no settings at all
@@ -1644,10 +1370,7 @@ func MergedView(paths []string) *ordjson.Obj {
 	return data
 }
 
-// ProfileLayer is the file a profile's own settings are edited in: LayerFile
-// once the profile is composed (its layer or its base exists, even as a
-// dangling link, which compose refuses rather than skips), else the
-// GeneratedFile a first run has not split yet.
+// ProfileLayer selects the layer for a composed profile, or settings.json before the first split.
 func ProfileLayer(profileDir string) string {
 	for _, name := range []string{LayerFile, BaseFile} {
 		if paths.Lexists(join(profileDir, name)) {
