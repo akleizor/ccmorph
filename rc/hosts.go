@@ -2,6 +2,7 @@ package rc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,30 @@ const (
 
 // HostsMain keeps the configured Remote Control folders running until stopped.
 func HostsMain(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) >= 1 && argv[0] == "--print-hosted" {
+		rt, err := nativeRuntime(stdout, stderr)
+		if err != nil {
+			fmt.Fprintln(stderr, "ccmorph-rc-hosts:", err)
+			return RefusalExitCode
+		}
+		config := rt.ConfigPath()
+		if len(argv) >= 2 && argv[1] != "" {
+			config = argv[1]
+		}
+		s := newHostsSupervisor(rt, config)
+		snap, _, ok := s.reload.Check(context.Background())
+		if !ok {
+			return RefusalExitCode
+		}
+		s.snapshot = snap
+		b, err := json.Marshal(s.hostedRecord())
+		if err != nil {
+			fmt.Fprintln(stderr, "ccmorph-rc-hosts:", err)
+			return RefusalExitCode
+		}
+		_, _ = fmt.Fprintln(stdout, string(b))
+		return 0
+	}
 	args, err := ParseHostsArgs(argv)
 	if err != nil {
 		return rcArgError(err, stdout, stderr)
@@ -399,7 +424,7 @@ func (s *hostsSupervisor) hostedPath() string {
 	return newLogicalPath(s.bridge).join("hosted.json").String()
 }
 
-func (s *hostsSupervisor) publishHosted() {
+func (s *hostsSupervisor) hostedRecord() HostedRecord {
 	started, ok := agentproxy.ProcStarted(os.Getpid())
 	stamp := Null[string]()
 	if ok {
@@ -411,9 +436,12 @@ func (s *hostsSupervisor) publishHosted() {
 			overrides[alias] = m
 		}
 	}
-	rec := HostedRecord{Routes: Some(append([]string{}, s.snapshot.Routes...)), Overrides: Some(overrides),
+	return HostedRecord{Routes: Some(append([]string{}, s.snapshot.Routes...)), Overrides: Some(overrides),
 		Supervisor: Some(SupervisorRecord{PID: Some(os.Getpid()), Started: stamp})}
-	if err := WriteStateRecord(s.hostedPath(), rec, AtomicWriteOptions{MkdirMode: PrivateDirMode}); err != nil {
+}
+
+func (s *hostsSupervisor) publishHosted() {
+	if err := WriteStateRecord(s.hostedPath(), s.hostedRecord(), AtomicWriteOptions{MkdirMode: PrivateDirMode}); err != nil {
 		s.logf("publish hosted: %v", err)
 		return
 	}

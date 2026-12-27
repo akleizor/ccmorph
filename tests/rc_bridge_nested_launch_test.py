@@ -22,13 +22,28 @@ from pathlib import Path
 import pytest
 
 import fake_adapter
-from support import HANG_TIMEOUT, anthropic_accepts_the_key, load_script
+from support import HANG_TIMEOUT, anthropic_accepts_the_key
 
 ROOT = Path(__file__).resolve().parents[1]
+CORE = ROOT / "libexec" / "ccmorph-core"
 
 
-def _load_rc():
-    return load_script(ROOT / "addons/remote-control/ccmorph-rc", "ccmorph_rc_nested")
+class _GoRC:
+    def __init__(self, env):
+        self._env = env
+
+    def _run(self, *args, env=None):
+        if not CORE.exists():
+            pytest.skip(f"{CORE} is not built: run `make shim` first")
+        done = subprocess.run([str(CORE), "rc", *args], env=env or self._env,
+                              capture_output=True, text=True, check=True, timeout=HANG_TIMEOUT)
+        return json.loads(done.stdout)
+
+    def resolve_route(self, route):
+        return self._run("--print-route-env", route)
+
+    def session_env(self, base, route_env, route_models=False):
+        return self._run("--print-session-env", json.dumps(route_env), env=base)
 
 
 class Box:
@@ -66,7 +81,7 @@ class Box:
             'type=apikey\nbase_url=https://gw.example.invalid/\napi_key=route-key\nadapter=true\n')
         for k, v in self.env.items():
             monkeypatch.setenv(k, v)
-        self.rc = _load_rc()
+        self.rc = _GoRC(self.env)
 
     def session(self, route_env=None):
         """The environment ccmorph-rc gives a bridge session on `gateway`."""

@@ -1225,15 +1225,21 @@ def rc_state(hosts=RC_HOSTS, tiers=None, route="demo", supervisor=None):
     def setup(state):
         if hosts is not None:
             (state / "rc-hosts").write_text(hosts)
-            with patch.dict(os.environ, {"CCMORPH_STATE_DIR": str(state)}):
-                m = load_script(RC_HOSTS_SCRIPT, "rc_hosts")
+            core = ROOT / "libexec" / "ccmorph-core"
+            if not core.exists():
+                pytest.skip(f"{core} is not built: run `make shim` first")
+            env = {**os.environ, "CCMORPH_STATE_DIR": str(state)}
+            done = subprocess.run([str(core), "rc-hosts", "--print-hosted", str(state / "rc-hosts")],
+                                  env=env, capture_output=True, text=True, check=True, timeout=HANG_TIMEOUT)
             bridge = state / "profiles" / ".rc-bridge"
             bridge.mkdir(parents=True, exist_ok=True)
-            record = m.hosted_record({r for r, _ in m.parse(hosts).values()}, hosts)
+            record = json.loads(done.stdout)
             if callable(supervisor):
                 record["supervisor"] = supervisor()
             elif supervisor is not None:
                 record["supervisor"] = supervisor
+            else:
+                record["supervisor"] = {"pid": os.getpid(), "started": rc_start_mark(os.getpid())}
             (bridge / "hosted.json").write_text(json.dumps(record))
         if tiers is not None:
             edges = state / "profiles" / ".rc-bridge" / "edges"
