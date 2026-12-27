@@ -70,6 +70,9 @@ func testPrepareTerminalInput(t *testing.T, bg string) {
 	master, slave := openPTY(t)
 	defer master.Close()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestPrepareCmdTerminalInputChild$", "-test.v=false")
+	// HOME=home is a deliberate hand-down, so it travels with the harness
+	// pipe voucher: the child's TestMain keeps the home it was given instead
+	// of pinning a fresh one, and the fixture's own config paths answer.
 	cmd.Env = append(os.Environ(),
 		"_CCM1967_TTY_CHILD=1",
 		"_CCM1967_TTY_DIR="+work,
@@ -78,6 +81,7 @@ func testPrepareTerminalInput(t *testing.T, bg string) {
 		"XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
 		"TMPDIR="+root,
 	)
+	vouchHome(t, cmd, home)
 	cmd.Stdin = slave
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
