@@ -349,7 +349,7 @@ VERDICT_SWITCH = 'HasPrefix(code, "2")'
 
 
 def test_the_probe_verdict_switch_is_spelled_once():
-    home = ROOT / "util" / "fetch.go"
+    home = ROOT / "util" / "reach.go"
     spelled = [path for path in go_sources() if VERDICT_SWITCH in path.read_text()]
     offenders = [str(path.relative_to(ROOT)) for path in spelled if path != home]
     assert not offenders, (

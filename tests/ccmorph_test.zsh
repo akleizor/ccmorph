@@ -13838,7 +13838,7 @@ run_test test_every_credential_type_states_how_it_authenticates
 
 # Bootstrap must observe the projected rows, not race a background refresh.
 # The launch asks the gateway more than once: the reach probe first
-# (util/reach.go, a five-second bound), the key probe next (util/fetch.go
+# (util/reach.go, a five-second bound), the key probe next (util/reach.go
 # probeListing), and the picker's own listing fetch later (LaunchListing).
 # Under load any request's stub exec can fail. A reach-probe failure does NOT
 # produce this test's failure: an unclassified failure is no cause and not
