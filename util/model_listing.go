@@ -2,6 +2,7 @@ package util
 
 import (
 	"encoding/json"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -300,4 +301,15 @@ func servedRefusalDoc(payload any, want, mapJSON, who string) (string, bool) {
 	}
 	msg += "; served: " + served
 	return msg, true
+}
+
+// quotedDisguise matches a quoted claude-<cover>-dd-<reversed> id that
+// undisguise restores to its real id.
+var quotedDisguise = regexp.MustCompile(`"(claude-[^"]*-dd-[^"]+)"`)
+
+// undisguise restores every quoted claude-<cover>-dd-<reversed> id to its real id.
+func undisguise(body string) string {
+	return quotedDisguise.ReplaceAllStringFunc(body, func(q string) string {
+		return `"` + ctxwindow.RealID(q[1:len(q)-1]) + `"`
+	})
 }

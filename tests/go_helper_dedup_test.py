@@ -1275,7 +1275,7 @@ def test_a_planted_transcript_model_scan_fails_the_guard_issue_1147(tmp_path, mo
 
 # #1290: curlFed gained the loopback --noproxy * guard in #1243 while reachDial
 # kept its own exec.Command("curl", ...) and leaked the profile key to ambient
-# proxies. One builder (util.curlCmd in util/fetch.go) owns every curl exec.
+# proxies. One builder (util.curlCmd in util/curl_transport.go) owns every curl exec.
 BARE_CURL_EXEC = re.compile(
     r'exec\.Command(?:Context)?\([^)]*"curl"\s*[,)]')
 
@@ -1289,7 +1289,7 @@ def bare_curl_execs(text):
 
 
 def test_curl_is_execd_only_through_curl_cmd_issue_1290():
-    curl_home = ROOT / "util" / "fetch.go"
+    curl_home = ROOT / "util" / "curl_transport.go"
     offenders = [f"{path.relative_to(ROOT)}:{n}"
                  for path in go_sources()
                  if not path.name.endswith("_test.go") and path != curl_home
