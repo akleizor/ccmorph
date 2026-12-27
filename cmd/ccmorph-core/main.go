@@ -33,6 +33,7 @@ func init() {
 var commands = map[string]func(args []string){
 	"translator": func(a []string) { translator.Main(a, adapter.WatchChild) },
 	"adapter":    func(a []string) { cli.ApplyLocal(os.Stderr); adapter.Exit(adapter.Main(a)) },
+	"daemon":     func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(cli.RunDaemon(a)) },
 	// the Remote Control edge's proxy (addons/remote-control/ccmorph-rc starts it)
 	"edge-proxy": func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(agentproxy.EdgeMain(a, os.Stdout, os.Stderr)) },
 	// internal: outlives a SIGKILLed adapter to stop its children

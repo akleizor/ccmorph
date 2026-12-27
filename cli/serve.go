@@ -80,20 +80,24 @@ func (l *launcher) serveIO(args []string, stdout, stderr io.Writer, stopCh <-cha
 		}
 	}
 
-	h := &agentHop{targets: map[string]*target{}}
-	defer h.stop()
+	logf := func(format string, a ...any) {
+		fmt.Fprintf(stderr, format+"\n", a...)
+	}
+	ds := newDaemonServer(l.dir, l.profileDirs, true, logf)
+	if err := ds.StartControl(); err != nil {
+		logf("ccmorph: serve: control socket disabled (%v)", err)
+	}
+	defer ds.Close()
 
 	gw, err := agentproxy.StartGateway(agentproxy.GatewayOptions{
 		Listen:               *listen,
 		Token:                token,
 		AllowUnauthenticated: *noAuth,
 		AllowedProfiles:      allowed,
-		Resolve:              h.resolver(l),
+		Resolve:              ds.gatewayResolver(l),
 		ConfDir:              l.dir,
 		Upstream:             netroute.HTTPSProxy(os.Getenv),
-		Logf: func(format string, a ...any) {
-			fmt.Fprintf(stderr, format+"\n", a...)
-		},
+		Logf:                 logf,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "ccmorph: serve: %v\n", err)

@@ -61,6 +61,84 @@ type server struct {
 	mu     sync.Mutex
 }
 
+// Handler serves the translator HTTP API in-process with atomic config updates.
+type Handler struct {
+	s *server
+}
+
+// NewHandler builds an in-process translator Handler from cfg without a file on disk.
+func NewHandler(cfg Config) (*Handler, error) {
+	s := &server{}
+	snap, err := buildSnapshot(nil, cfg, false)
+	if err != nil {
+		return nil, err
+	}
+	s.active.Store(snap)
+	return &Handler{s: s}, nil
+}
+
+// Update atomically swaps the in-process translator's active configuration,
+// preserving the tool-signature sidecar and HTTP client when unchanged.
+func (h *Handler) Update(cfg Config) error {
+	h.s.mu.Lock()
+	defer h.s.mu.Unlock()
+	snap, err := buildSnapshot(h.s.active.Load(), cfg, false)
+	if err != nil {
+		return err
+	}
+	h.s.active.Store(snap)
+	return nil
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.s.ServeHTTP(w, r)
+}
+
+// Close releases idle upstream connections held by the active snapshot.
+func (h *Handler) Close() {
+	if snap := h.s.active.Load(); snap != nil && snap.client != nil {
+		snap.client.CloseIdleConnections()
+	}
+}
+
+func buildSnapshot(old *snapshot, cfg Config, requireLoopback bool) (*snapshot, error) {
+	if cfg.APIKey == "" || (requireLoopback && cfg.Host != "127.0.0.1") {
+		return nil, fmt.Errorf("expected loopback host and a nonempty key")
+	}
+	c := &snapshot{Config: cfg, routes: make(map[string]ModelRoute, len(cfg.Models))}
+	if c.RequestRetry == 0 {
+		c.RequestRetry = 3
+	}
+	if c.OpenAIBase == "" {
+		c.OpenAIBase = ctxwindow.APIURL(c.Upstream, "/v1")
+	}
+	for _, route := range c.Models {
+		c.routes[route.Name] = route
+		if route.Dialect == "anthropic" {
+			c.hasNative = true
+		}
+	}
+	if old != nil && old.APIKey == c.APIKey && old.Upstream == c.Upstream && old.OpenAIBase == c.OpenAIBase {
+		c.cache = old.cache
+	} else {
+		c.cache = &sidecar{}
+	}
+	if old != nil && old.ProxyURL == c.ProxyURL {
+		c.client = old.client
+	} else {
+		via := netroute.Parse(c.ProxyURL)
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.MaxIdleConnsPerHost = tr.MaxIdleConns
+		tr.Proxy = func(r *http.Request) (*url.URL, error) { return netroute.Proxy(via, r) }
+		tr.TLSClientConfig = netroute.ExtraCAs()
+		c.client = &http.Client{Transport: tr, CheckRedirect: shim.RedirectPolicy(false)}
+		if old != nil && old.client != nil {
+			old.client.CloseIdleConnections()
+		}
+	}
+	return c, nil
+}
+
 func Main(args []string, watch func(int) error) {
 	flags := flag.NewFlagSet("translator", flag.ExitOnError)
 	path := flags.String("config", "", "adapter configuration")
@@ -97,7 +175,7 @@ func isSSE(resp *http.Response) bool {
 // attached to a snapshot always refers to the bytes we decoded.
 func (s *server) load() (*snapshot, error) {
 	old := s.active.Load()
-	if s.bridge != nil {
+	if s.bridge != nil || s.path == "" {
 		return old, nil
 	}
 	if old != nil {
@@ -117,54 +195,26 @@ func (s *server) load() (*snapshot, error) {
 		return nil, err
 	}
 	defer f.Close()
-	c := &snapshot{routes: make(map[string]ModelRoute)}
-	c.info, err = f.Stat()
+	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
-	if old != nil && sameFile(old.info, c.info) {
+	if old != nil && sameFile(old.info, info) {
 		return old, nil
 	}
 	raw, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}
-	if err = json.Unmarshal(raw, &c.Config); err != nil {
+	var cfg Config
+	if err = json.Unmarshal(raw, &cfg); err != nil {
 		return nil, err
 	}
-	if c.APIKey == "" || c.Host != "127.0.0.1" {
-		return nil, fmt.Errorf("expected loopback host and a nonempty key")
+	c, err := buildSnapshot(old, cfg, true)
+	if err != nil {
+		return nil, err
 	}
-	if c.RequestRetry == 0 {
-		c.RequestRetry = 3
-	}
-	if c.OpenAIBase == "" {
-		c.OpenAIBase = ctxwindow.APIURL(c.Upstream, "/v1")
-	}
-	for _, route := range c.Models {
-		c.routes[route.Name] = route
-		if route.Dialect == "anthropic" {
-			c.hasNative = true
-		}
-	}
-	if old != nil && old.APIKey == c.APIKey && old.Upstream == c.Upstream && old.OpenAIBase == c.OpenAIBase {
-		c.cache = old.cache
-	} else {
-		c.cache = &sidecar{}
-	}
-	if old != nil && old.ProxyURL == c.ProxyURL {
-		c.client = old.client
-	} else {
-		via := netroute.Parse(c.ProxyURL)
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.MaxIdleConnsPerHost = tr.MaxIdleConns
-		tr.Proxy = func(r *http.Request) (*url.URL, error) { return netroute.Proxy(via, r) }
-		tr.TLSClientConfig = netroute.ExtraCAs()
-		c.client = &http.Client{Transport: tr, CheckRedirect: shim.RedirectPolicy(false)}
-		if old != nil {
-			old.client.CloseIdleConnections()
-		}
-	}
+	c.info = info
 	s.active.Store(c)
 	return c, nil
 }

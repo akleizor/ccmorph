@@ -39,7 +39,7 @@ type heldBridge struct {
 }
 
 type resolvedHolds struct {
-	sa      *util.SharedAdapter
+	lease   *daemonLease
 	sb      *util.SharedBridge
 	sbAuth  string
 	gateway bool
@@ -51,11 +51,11 @@ type agentHop struct {
 
 	mu       sync.Mutex
 	targets  map[string]*target
-	bridges  []heldBridge          // provider bridges this session holds a use of
-	adapters []*util.SharedAdapter // gateway adapters this session holds a use of
+	bridges  []heldBridge   // provider bridges this session holds a use of
+	adapters []*daemonLease // daemon leases this session holds a use of
 	logMu    sync.Mutex
 
-	// idleAfter releases a subagent's SharedAdapter hold once no request has
+	// idleAfter releases a subagent's daemon lease once no request has
 	// used its target for this long (zero means idleSubagentHold). idleNow and
 	// idleAfterFunc are test hooks for the clock and timer.
 	idleAfter     time.Duration
@@ -76,29 +76,29 @@ type target struct {
 	t         agentproxy.Target
 	err       error
 	at        time.Time
-	stamp     confStamp           // <profile>.conf mtime+size: edits evict the cached target
-	sub       bool                // a subscription token, which its own sessions refresh in place
-	gateway   bool                // a non-native gateway profile: validate per-pick AdapterModel
-	sa        *util.SharedAdapter // its gateway adapter: a dead one evicts the cached target
-	sb        *util.SharedBridge  // its provider bridge: a dead one evicts the cached target
-	sbAuth    string              // the provider bridge's auth dir, for Release on eviction
-	inFlight  int                 // active requests using this target; holds release once drained
-	evicted   bool                // removed from h.targets; holds release once inFlight == 0
-	released  bool                // holds already detached for Release
-	lastUse   time.Time           // when the last request for this target finished
-	idleTimer *time.Timer         // pending idle-release timer
-	idleGen   uint64              // identifies the timer this target last armed
+	stamp     confStamp          // <profile>.conf mtime+size: edits evict the cached target
+	sub       bool               // a subscription token, which its own sessions refresh in place
+	gateway   bool               // a non-native gateway profile: validate per-pick AdapterModel
+	lease     *daemonLease       // its daemon lease: a dead daemon evicts the cached target
+	sb        *util.SharedBridge // its provider bridge: a dead one evicts the cached target
+	sbAuth    string             // the provider bridge's auth dir, for Release on eviction
+	inFlight  int                // active requests using this target; holds release once drained
+	evicted   bool               // removed from h.targets; holds release once inFlight == 0
+	released  bool               // holds already detached for Release
+	lastUse   time.Time          // when the last request for this target finished
+	idleTimer *time.Timer        // pending idle-release timer
+	idleGen   uint64             // identifies the timer this target last armed
 }
 
 // idleSubagentHold is how long a subagent gateway target may go unused before
-// its SharedAdapter hold is released. A later subagent request for the same
-// profile resolves again and acquires the current adapter.
+// its daemon lease is released. A later subagent request for the same
+// profile resolves again and acquires the current route.
 const idleSubagentHold = 10 * time.Minute
 
-// adapterGone: the adapter a cached target names has exited, so the target is
-// resolved again (a new adapter) instead of failing every later request.
-func adapterGone(sa *util.SharedAdapter) bool {
-	return sa != nil && sa.PID > 0 && proc.Probe(sa.PID) == proc.Gone
+// adapterGone: the daemon/adapter a cached target names has exited, so the target is
+// resolved again instead of failing every later request.
+func adapterGone(lease *daemonLease) bool {
+	return lease != nil && lease.PID > 0 && proc.Probe(lease.PID) == proc.Gone
 }
 
 // bridgeGone: the provider bridge a cached target names has exited, so the
@@ -314,7 +314,7 @@ func (h *agentHop) stop() {
 		p.Close()
 	}
 	for _, a := range adapters {
-		a.Release()
+		a.Close()
 	}
 	for _, b := range bridges {
 		b.b.Release(b.auth)
@@ -324,18 +324,18 @@ func (h *agentHop) stop() {
 	}
 }
 
-func (h *agentHop) detachHoldsLocked(e *target) (*util.SharedAdapter, heldBridge) {
+func (h *agentHop) detachHoldsLocked(e *target) (*daemonLease, heldBridge) {
 	if e == nil || e.released {
 		return nil, heldBridge{}
 	}
 	e.released = true
 	var (
-		dead       *util.SharedAdapter
+		dead       *daemonLease
 		deadBridge heldBridge
 	)
-	if e.sa != nil {
-		dead = e.sa
-		h.adapters = slices.DeleteFunc(h.adapters, func(a *util.SharedAdapter) bool { return a == dead })
+	if e.lease != nil {
+		dead = e.lease
+		h.adapters = slices.DeleteFunc(h.adapters, func(a *daemonLease) bool { return a == dead })
 	}
 	if e.sb != nil {
 		deadBridge = heldBridge{b: e.sb, auth: e.sbAuth}
@@ -344,8 +344,8 @@ func (h *agentHop) detachHoldsLocked(e *target) (*util.SharedAdapter, heldBridge
 	return dead, deadBridge
 }
 
-func releaseTargetHolds(dead *util.SharedAdapter, deadBridge heldBridge) {
-	dead.Release()
+func releaseTargetHolds(dead *daemonLease, deadBridge heldBridge) {
+	dead.Close()
 	if deadBridge.b != nil {
 		deadBridge.b.Release(deadBridge.auth)
 	}
@@ -383,7 +383,7 @@ func (e *target) cancelIdleLocked() {
 // no new use. A previous timer is stopped, and idleGen makes an already-fired
 // callback stale.
 func (h *agentHop) armIdleLocked(id string, e *target, d time.Duration) {
-	if e.sa == nil || e.evicted || e.released || e.inFlight > 0 || h.targets[id] != e {
+	if e.lease == nil || e.evicted || e.released || e.inFlight > 0 || h.targets[id] != e {
 		return
 	}
 	e.cancelIdleLocked()
@@ -396,11 +396,11 @@ func (h *agentHop) armIdleLocked(id string, e *target, d time.Duration) {
 }
 
 // releaseIdle runs when e's idle timer fires: it drops the cached target and
-// its SharedAdapter hold only if the target is still idle and no request is in
-// flight, releasing the hold outside h.mu.
+// its daemon lease only if the target is still idle and no request is in
+// flight, releasing the lease outside h.mu.
 func (h *agentHop) releaseIdle(id string, e *target, gen uint64) {
 	h.mu.Lock()
-	if h.targets[id] != e || e.idleGen != gen || e.sa == nil {
+	if h.targets[id] != e || e.idleGen != gen || e.lease == nil {
 		h.mu.Unlock()
 		return
 	}
@@ -509,21 +509,29 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 				adapterModel = ""
 			}
 		}
-		sa, ok := util.AcquireAdapterForSubagent(core, filepath.Join(dir, "auth"), pick.Word, adapterModel, filepath.Join(dir, pick.Word+".conf"), io.Discard)
+		var lease *daemonLease
+		var ok bool
+		if isScriptFile(core) {
+			pid, p, native, refused, stop, pok := util.PrivateAdapter(core, pick.Word, adapterModel, l.launcherPID, logPath, io.Discard)
+			lease = &daemonLease{PID: pid, Port: p, Native: native, Refused: refused, closeFn: stop}
+			ok = pok
+		} else {
+			lease, ok = acquireDaemonLease(core, dir, profiles, pick.Word, adapterModel, "subagent", l.launcherPID, io.Discard)
+		}
 		if !ok {
 			return agentproxy.Target{}, holds, fmt.Errorf("adapter for %s did not start", pick.Word)
 		}
-		port := sa.Port
-		if sa.Native {
+		port := lease.Port
+		if lease.Native {
 			port = ""
 		} else if port == "" {
-			sa.Release()
+			lease.Close()
 			return agentproxy.Target{}, holds, fmt.Errorf("adapter for %s named no port", pick.Word)
 		} else {
 			h.mu.Lock()
-			h.adapters = append(h.adapters, sa)
+			h.adapters = append(h.adapters, lease)
 			h.mu.Unlock()
-			holds.sa = sa
+			holds.lease = lease
 		}
 		if port != "" { // else the endpoint serves this model as it is
 			t.Base = &url.URL{Scheme: "http", Host: "127.0.0.1:" + port}
@@ -532,13 +540,13 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		return t, holds, nil
 	}
 	return func(pick agentproxy.Pick) (agentproxy.Target, error) {
-		// One shared adapter serves every model on a profile (its shim prepares
+		// One daemon route serves every model on a profile (its shim prepares
 		// newly requested models on demand), so a target is one profile.
 		id := pick.Word
 		confPath := filepath.Join(dir, pick.Word+".conf")
 		st, statErr := os.Stat(confPath)
 		var (
-			dead       *util.SharedAdapter
+			dead       *daemonLease
 			deadBridge heldBridge
 		)
 		evictLocked := func(e *target) {
@@ -567,39 +575,39 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		stamp := confStamp{mtime: st.ModTime().UnixNano(), size: st.Size()}
 		h.mu.Lock()
 		e := h.targets[id]
-		if e == nil || e.stamp != stamp || (e.err != nil && time.Since(e.at) > failureKept) || (e.sub && time.Since(e.at) > subTokenKept) || adapterGone(e.sa) || bridgeGone(e.sb) {
+		if e == nil || e.stamp != stamp || (e.err != nil && time.Since(e.at) > failureKept) || (e.sub && time.Since(e.at) > subTokenKept) || adapterGone(e.lease) || bridgeGone(e.sb) {
 			evictLocked(e)
 			e = &target{stamp: stamp}
 			h.targets[id] = e
 		}
 		e.inFlight++
 		h.mu.Unlock()
-		releaseTargetHolds(dead, deadBridge) // outside h.mu: it takes the adapter's file locks
+		releaseTargetHolds(dead, deadBridge) // outside h.mu
 
 		var releaseOnce sync.Once
 		releaseUse := func() {
 			releaseOnce.Do(func() {
 				var (
-					sa *util.SharedAdapter
-					hb heldBridge
+					lease *daemonLease
+					hb    heldBridge
 				)
 				h.mu.Lock()
 				e.inFlight--
 				e.lastUse = h.idleNowTime()
 				if e.evicted && e.inFlight == 0 {
-					sa, hb = h.detachHoldsLocked(e)
+					lease, hb = h.detachHoldsLocked(e)
 				} else if e.inFlight == 0 {
 					h.armIdleLocked(id, e, h.idleHoldFor())
 				}
 				h.mu.Unlock()
-				releaseTargetHolds(sa, hb)
+				releaseTargetHolds(lease, hb)
 			})
 		}
 
 		e.once.Do(func() {
 			t, holds, err := resolve(pick)
 			h.mu.Lock()
-			e.t, e.err, e.at, e.sub, e.gateway, e.sa, e.sb, e.sbAuth = t, err, time.Now(), t.OAuth != "", holds.gateway, holds.sa, holds.sb, holds.sbAuth
+			e.t, e.err, e.at, e.sub, e.gateway, e.lease, e.sb, e.sbAuth = t, err, time.Now(), t.OAuth != "", holds.gateway, holds.lease, holds.sb, holds.sbAuth
 			h.mu.Unlock()
 		})
 		h.mu.Lock()

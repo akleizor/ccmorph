@@ -260,45 +260,50 @@ func (l *launcher) adapterStart(name, model string) bool {
 		l.adapterPID, l.adapterPort, l.adapterProfile, l.guardedAdapterStop = pid, port, name, stop
 		return true
 	}
-	// The adapter is shared by every session of this profile: joined when one
-	// runs, started when none does, and held until adapterStop.
-	sa, ok := util.AcquireAdapter(bin, filepath.Join(l.dir, "auth"), name, model, l.conf(name), os.Stderr)
+	var lease *daemonLease
+	var ok bool
+	pid := l.launcherPID
+	if pid <= 0 {
+		pid = os.Getpid()
+	}
+	if isScriptFile(bin) {
+		_ = os.MkdirAll(daemonRunDir(l.dir), 0o700)
+		logPath := daemonLogPath(l.dir)
+		apid, port, native, refused, stop, pok := util.PrivateAdapter(bin, name, model, pid, logPath, os.Stderr)
+		lease = &daemonLease{PID: apid, Port: port, Native: native, Refused: refused, Log: logPath, closeFn: stop}
+		ok = pok
+	} else {
+		lease, ok = acquireDaemonLease(bin, l.dir, l.profileDirs, name, model, "session", pid, os.Stderr)
+	}
 	if !ok {
-		// A refusal the adapter worded itself — the cause and the one command
-		// that repairs it — is the whole message: the route checks would repeat
-		// the cause and name a command that disagrees with it (#374). A bare
-		// death or a timeout still gets plain words first when the cause is the
-		// route itself (#286), then the one command that diagnoses the route.
-		if !sa.Refused {
+		if !lease.Refused {
 			if why := l.routeRefusal(name); why != "" {
 				fmt.Fprintln(os.Stderr, "  "+why+".")
 			}
 			fmt.Fprintln(os.Stderr, "  Check the route: ccmorph doctor "+name)
 		}
-		if sa.Log != "" && paths.Exists(sa.Log) {
-			fmt.Fprintln(os.Stderr, "  Log: "+sa.Log)
+		if lease.Log != "" && paths.Exists(lease.Log) {
+			fmt.Fprintln(os.Stderr, "  Log: "+lease.Log)
 		}
 		return false
 	}
 	l.adapterProfile = name
-	if sa.Native {
+	if lease.Native {
 		l.adapterPort = ""
 		return true
 	}
-	l.sharedAdapter, l.adapterPID, l.adapterPort = sa, sa.PID, sa.Port
+	l.daemonLease, l.adapterPID, l.adapterPort = lease, lease.PID, lease.Port
 	return true
 }
 
-// adapterStop lets go of this launch's use of the adapter. The adapter itself
-// is never signalled here while another session holds it: the last session out
-// stops it, and one whose holders all died ends by itself.
+// adapterStop lets go of this launch's daemon lease (or private guarded adapter).
 func (l *launcher) adapterStop() {
 	if l.guardedAdapterStop != nil {
 		l.guardedAdapterStop()
 		l.guardedAdapterStop = nil
 	}
-	l.sharedAdapter.Release()
-	l.sharedAdapter = nil
+	l.daemonLease.Close()
+	l.daemonLease = nil
 	l.adapterPID, l.adapterProfile, l.adapterPort = 0, "", ""
 }
 

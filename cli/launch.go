@@ -44,7 +44,7 @@ type launcher struct {
 	migrated   bool
 
 	adapterPID         int
-	sharedAdapter      *util.SharedAdapter
+	daemonLease        *daemonLease
 	guardedAdapterStop func()
 	adapterProfile     string
 	adapterPort        string

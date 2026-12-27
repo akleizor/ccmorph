@@ -286,8 +286,11 @@ func (l *launcher) sessionCurrent(relay string) (string, util.ProcTable) {
 	var table util.ProcTable // one read, when the first question needs it
 	current := ""
 	if n, err := strconv.Atoi(relayPID); err == nil {
-		table = util.ProcessTable()
-		current = util.SessionAdapter(table, n)
+		current = daemonSessionProfile(l.dir, n)
+		if current == "" {
+			table = util.ProcessTable()
+			current = util.SessionAdapter(table, n)
+		}
 	}
 	if current == "" {
 		current = l.sessionProfile()

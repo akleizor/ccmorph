@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 )
@@ -39,47 +39,24 @@ func hopFixture(t *testing.T) (*launcher, string) {
 	return &launcher{dir: state, profileDirs: profiles}, state
 }
 
-// startJoinedAdapterHold is this test binary under the name ccmorph-core
-// running the core's route hold on a shared adapter's users file — the child
-// AcquireAdapter spawns for a session that joined an adapter. The process is a
-// child of this test, which stands in for the session's launcher.
-func startJoinedAdapterHold(t *testing.T, users string) {
+// startJoinedDaemonSession starts a daemonServer on state with an active
+// session lease for os.Getpid() on profileName (standing in for a live
+// `ccmorph run` session holding a daemon lease).
+func startJoinedDaemonSession(t *testing.T, state, profiles, profileName, role string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(users), 0o700); err != nil {
-		t.Fatal(err)
+	ds := newDaemonServer(state, profiles, true, nil)
+	ds.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+		return &adapter.Instance{Profile: o.Profile, Port: 31337}, nil
 	}
-	core := coreCopy(t)
-	inR, inW, err := os.Pipe()
+	if err := ds.StartControl(); err != nil {
+		t.Fatalf("StartControl: %v", err)
+	}
+	t.Cleanup(ds.Close)
+	leaseID, _, err := ds.acquireProfile(profileName, "m", role, os.Getpid())
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("acquireProfile: %v", err)
 	}
-	readyR, readyW, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(core, "util", "route-hold", users, "--exit-on-stdin-eof")
-	cmd.Env = append(os.Environ(), "CCMORPH_TEST_HOLD_USERS="+users)
-	cmd.Stdin, cmd.Stdout = inR, readyW
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	inR.Close()
-	readyW.Close()
-	go cmd.Wait()
-	t.Cleanup(func() {
-		inW.Close()
-		cmd.Process.Kill()
-	})
-	end, ok := t.Deadline()
-	if !ok {
-		end = time.Now().Add(10 * time.Minute)
-	}
-	readyR.SetReadDeadline(time.Now().Add(end.Sub(time.Now()) / 2))
-	one := make([]byte, 1)
-	if _, err := io.ReadFull(readyR, one); err != nil || one[0] != '1' {
-		t.Fatalf("the session hold never landed: %v %q", err, one)
-	}
-	readyR.Close()
+	t.Cleanup(func() { ds.releaseLease(leaseID) })
 }
 
 // hopRun runs one hop with stdout captured, as the Claude Code prompt would.
@@ -99,13 +76,11 @@ func hopRun(t *testing.T, l *launcher, args ...string) (int, string) {
 	return rc, string(out)
 }
 
-// TestHopNamesAJoinedSessionsProfile is #1022: a session that joined a shared
-// adapter has no adapter of its own, and its profile sets env.CLAUDE_CONFIG_DIR,
-// so only the adapter's session hold can name the profile it runs on.
+// TestHopNamesAJoinedSessionsProfile is #1022: a session holding a daemon lease
+// whose profile sets env.CLAUDE_CONFIG_DIR still names the profile it runs on.
 func TestHopNamesAJoinedSessionsProfile(t *testing.T) {
 	l, state := hopFixture(t)
-	users := util.AdapterBase(filepath.Join(state, "auth"), "gw", "0123456789abcdef") + ".users"
-	startJoinedAdapterHold(t, users)
+	startJoinedDaemonSession(t, state, l.profileDirs, "gw", "session")
 
 	// The no-profile answer marks the profile the session is on.
 	rc, out := hopRun(t, l)
@@ -120,13 +95,12 @@ func TestHopNamesAJoinedSessionsProfile(t *testing.T) {
 	}
 }
 
-// TestHopToAJoinedSessionsProfileChangesNothing is #257 against a joined shared
-// adapter: hopping to the profile the session already runs on must answer
-// `Already on` and end nothing — the guard the missing marker used to lose.
+// TestHopToAJoinedSessionsProfileChangesNothing is #257 against a daemon-leased
+// session: hopping to the profile the session already runs on must answer
+// `Already on` and end nothing.
 func TestHopToAJoinedSessionsProfileChangesNothing(t *testing.T) {
 	l, state := hopFixture(t)
-	users := util.AdapterBase(filepath.Join(state, "auth"), "gw", "0123456789abcdef") + ".users"
-	startJoinedAdapterHold(t, users)
+	startJoinedDaemonSession(t, state, l.profileDirs, "gw", "session")
 
 	rc, out := hopRun(t, l, "gw")
 	if rc != 0 {
@@ -141,13 +115,12 @@ func TestHopToAJoinedSessionsProfileChangesNothing(t *testing.T) {
 }
 
 // TestHopToAnotherProfileFromAJoinedSessionIsNotAlreadyOn is the other side of
-// #257: the marker must not over-block. A hop to another profile proceeds to
+// #257: the daemon lease must not over-block. A hop to another profile proceeds to
 // its normal path — here there is no Claude Code process under the relay to end,
 // so it answers with that error and rc 1, never "Already on" (#1022).
 func TestHopToAnotherProfileFromAJoinedSessionIsNotAlreadyOn(t *testing.T) {
 	l, state := hopFixture(t)
-	users := util.AdapterBase(filepath.Join(state, "auth"), "gw", "0123456789abcdef") + ".users"
-	startJoinedAdapterHold(t, users)
+	startJoinedDaemonSession(t, state, l.profileDirs, "gw", "session")
 
 	rc, out := hopRun(t, l, "other")
 	if strings.Contains(out, "Already on") {
@@ -184,64 +157,18 @@ func TestHopInAPrivateViewMarksTheProfileFromCCMORPH_PROFILE(t *testing.T) {
 }
 
 // TestHopInANativeSessionIgnoresASubagentsAdapter is #1022's second half: the
-// session launcher's router acquires shared adapters for subagent picks, and
-// that hold is a child of the same launcher. It must never answer for the
-// profile the session itself runs on — here a native session on `native` whose
-// subagent joined another launcher's gw adapter still answers `Already on
-// native — nothing changed` (#257).
+// session launcher's router acquires daemon leases for subagent picks with
+// role="subagent". It must never answer for the profile the session itself runs
+// on — here a native session on `native` whose subagent leased `gw` still
+// answers `Already on native — nothing changed` (#257).
 func TestHopInANativeSessionIgnoresASubagentsAdapter(t *testing.T) {
 	state, profiles := gatewayProfile(t, "native", "type=apikey\nbase_url=https://api.anthropic.com\napi_key=k")
 	conf := filepath.Join(state, "gw.conf")
 	if err := os.WriteFile(conf, []byte("type=apikey\nbase_url=https://gw.test\napi_key=k"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	bin := t.TempDir()
-	core := filepath.Join(bin, "ccmorph-core")
-	if err := os.WriteFile(core, []byte("#!/bin/sh\n[ \"$1\" = util ] || exit 3\nexport CCMORPH_TEST_HOLD_USERS=1\nexec "+shellQuote(coreCopy(t))+" \"$@\"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	auth := filepath.Join(state, "auth")
-	if err := os.Mkdir(auth, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	// The running adapter another launcher started: the subagent joins it.
-	base := util.AdapterBase(auth, "gw", util.AdapterKey("gw", conf, core))
-	pr, pw, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	adapter := exec.Command("/bin/sh", "-c", "read line", "adapter-fixture", "--shared", base)
-	adapter.Stdin = pr
-	if err := adapter.Start(); err != nil {
-		t.Fatal(err)
-	}
-	pr.Close()
-	t.Cleanup(func() {
-		pw.Close()
-		adapter.Wait()
-	})
-	f, err := os.OpenFile(base+".users", os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(base, []byte(strconv.Itoa(adapter.Process.Pid)+" 31337"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	l := &launcher{dir: state, profileDirs: profiles, libexec: bin}
-	h := &agentHop{targets: map[string]*target{}}
-	dst, err := h.resolver(l)(agentproxy.Pick{Word: "gw", Model: "m"})
-	if err != nil || dst.Base == nil || dst.Base.Port() != "31337" {
-		t.Fatalf("the router did not join the running adapter: %v (%v)", dst.Base, err)
-	}
-	defer func() {
-		for _, a := range h.adapters {
-			a.Release()
-		}
-	}()
+	startJoinedDaemonSession(t, state, profiles, "gw", "subagent")
+	l := &launcher{dir: state, profileDirs: profiles, libexec: t.TempDir()}
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "native-session")
 	t.Setenv("CCMORPH_RELAY_ID", strconv.Itoa(os.Getpid())+".0")
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(profiles, "native"))
@@ -249,7 +176,7 @@ func TestHopInANativeSessionIgnoresASubagentsAdapter(t *testing.T) {
 
 	rc, out := hopRun(t, l, "native")
 	if rc != 0 || !strings.Contains(out, "Already on native — nothing changed") {
-		t.Fatalf("hop must ignore the joined subagent adapter: rc=%d output=%q", rc, out)
+		t.Fatalf("hop must ignore the joined subagent lease: rc=%d output=%q", rc, out)
 	}
 }
 

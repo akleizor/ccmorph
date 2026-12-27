@@ -810,7 +810,7 @@ func TestEndRouteHoldSignalsOnlyTheRouteHold(t *testing.T) {
 func TestRouteHoldFlag(t *testing.T) {
 	t.Parallel()
 	core := coreCopy(t)
-	users := AdapterBase(t.TempDir(), "gw", "0123456789abcdef") + ".users"
+	users := filepath.Join(t.TempDir(), ".gw.bridge.users")
 
 	// start runs the real verb as a child and hands back its stdout and the
 	// result of its Wait; cleanup kills a child a failed subtest left behind.

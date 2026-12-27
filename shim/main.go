@@ -1,6 +1,7 @@
 package shim
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -28,9 +29,10 @@ var listenFn = net.Listen
 type Options struct {
 	Port                                        int
 	Target                                      string
-	Budget                                      *util.TicketBudget // direct paid boundary
-	Guarded                                     bool               // translated front; allowance lives downstream
+	Budget                                      *util.TicketBudget                       // direct paid boundary
+	Guarded                                     bool                                     // translated front; allowance lives downstream
 	PreserveIDs, RandomDeviceID, RetryTransport bool
+	EnsureModel                                 func(ctx context.Context, model string) error // in-process model preparation
 }
 
 // Listen builds the server for o, reading its settings through getenv, and binds
@@ -61,6 +63,9 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 	if spec := getenv("CCMORPH_MODEL_ROUTE"); spec != "" {
 		if s.Routes, err = newModelRoutes(spec, s.remote); err != nil {
 			return nil, nil, fmt.Errorf("shim: %w", err)
+		}
+		if o.EnsureModel != nil {
+			s.Routes.ensureFn = o.EnsureModel
 		}
 	}
 	if raw := getenv("CCMORPH_INBOUND"); raw != "" {

@@ -53,7 +53,7 @@ func CachedRoute(base, profileDirs, model string) string {
 // subscription's headers. proxy is the profile's CCMORPH_UPSTREAM_PROXY. The
 // note never carries secret.
 func Check(base, secret, model, proxy string, oauth bool, routes []string) CheckResult {
-	probeVia = netroute.Parse(proxy)
+	setProbeVia(netroute.Parse(proxy))
 	var tried []CheckResult
 	for _, route := range routes {
 		r := checkRoute(base, secret, model, route, oauth)
