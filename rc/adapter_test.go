@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -14,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util"
 )
 
 type testFIFOSignal struct {
@@ -77,22 +80,86 @@ func writeAdapterTestCore(t *testing.T, body string) string {
 	return path
 }
 
-// adapterStayingBody builds a fake child that installs a TERM trap before
-// signalling readiness, keeps a sleep child alive while waiting, and reports
-// termination over TEST_TERM_FIFO. That makes timeout/decline cleanup
-// observable without sleeping in the test.
-func adapterStayingBody(commands string) string {
-	return `child=""
-gone() {
-  [ -n "$child" ] && kill "$child" 2>/dev/null
-  printf 'term\n' > "$TEST_TERM_FIFO"
-  exit 0
+const fakeAdapterEnv = "CCMORPH_TEST_FAKE_ADAPTER"
+
+func writeFIFOLine(path, line string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, werr := fmt.Fprintln(f, line)
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
 }
-trap gone TERM
-/bin/sleep 300 &
-child=$!
-` + commands + `
-wait "$child"`
+
+// maybeRunFakeAdapter runs the test binary as a deterministic fake adapter
+// child when CCMORPH_TEST_FAKE_ADAPTER=1 is set. Registering signal.Notify
+// before emitting readiness avoids macOS /bin/sh (bash 3.2) trap/wait races
+// when SIGTERM arrives around readiness publication or during wait.
+func maybeRunFakeAdapter() {
+	if os.Getenv(fakeAdapterEnv) != "1" {
+		return
+	}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM)
+
+	if path := os.Getenv("TEST_ARGS_FILE"); path != "" {
+		var b strings.Builder
+		for _, arg := range os.Args[1:] {
+			b.WriteString(arg)
+			b.WriteByte('\n')
+		}
+		if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	if path := os.Getenv("TEST_STDIN_FILE"); path != "" {
+		probe := "notty"
+		if util.IsTerminal(int(os.Stdin.Fd())) {
+			probe = "tty"
+		}
+		if err := os.WriteFile(path, []byte(probe), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	if line := os.Getenv("TEST_STDERR_LINE"); line != "" {
+		fmt.Fprintln(os.Stderr, line)
+	}
+	if line := os.Getenv("TEST_STDOUT_LINE"); line != "" {
+		fmt.Fprintln(os.Stdout, line)
+	}
+	if fifo := os.Getenv("TEST_SIGNAL_FIFO"); fifo != "" {
+		text := os.Getenv("TEST_SIGNAL_TEXT")
+		if text == "" {
+			text = "ready"
+		}
+		if err := writeFIFOLine(fifo, text); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	if termFIFO := os.Getenv("TEST_TERM_FIFO"); termFIFO != "" {
+		<-sigCh
+		if err := writeFIFOLine(termFIFO, "term"); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	os.Exit(0)
+}
+
+func fakeAdapterExe(t *testing.T) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		return os.Args[0]
+	}
+	return exe
 }
 
 type adapterTestClock struct {
@@ -288,23 +355,16 @@ func TestAdapterReadiness(t *testing.T) {
 			readySig := newTestFIFOSignal(t)
 			termSig := newTestFIFOSignal(t)
 			env := map[string]string{
+				fakeAdapterEnv:     "1",
 				"TEST_ARGS_FILE":   argsFile,
 				"TEST_STDIN_FILE":  stdinFile,
+				"TEST_STDERR_LINE": "adapter stderr line",
+				"TEST_STDOUT_LINE": "PORT=4242",
 				"TEST_SIGNAL_FIFO": readySig.path,
+				"TEST_SIGNAL_TEXT": "ready",
 				"TEST_TERM_FIFO":   termSig.path,
 			}
-			commands := `for arg in "$@"; do
-  printf '%s\n' "$arg"
-done > "$TEST_ARGS_FILE"
-if [ -t 0 ]; then
-  printf 'tty' > "$TEST_STDIN_FILE"
-else
-  printf 'notty' > "$TEST_STDIN_FILE"
-fi
-printf 'adapter stderr line\n' >&2
-printf 'PORT=4242\n'
-printf 'ready\n' > "$TEST_SIGNAL_FIFO"`
-			core := writeAdapterTestCore(t, adapterStayingBody(commands))
+			core := fakeAdapterExe(t)
 			clock := newAdapterTestClock()
 			sess := &AdapterSession{
 				CorePath:  core,
@@ -386,11 +446,13 @@ func TestAdapterExplicitExit(t *testing.T) {
 	termSig := newTestFIFOSignal(t)
 	readySig := newTestFIFOSignal(t)
 	env := map[string]string{
+		fakeAdapterEnv:     "1",
+		"TEST_STDOUT_LINE": "EXIT=no route for work",
 		"TEST_SIGNAL_FIFO": readySig.path,
+		"TEST_SIGNAL_TEXT": "ready",
 		"TEST_TERM_FIFO":   termSig.path,
 	}
-	core := writeAdapterTestCore(t, adapterStayingBody(`printf 'EXIT=no route for work\n'
-printf 'ready\n' > "$TEST_SIGNAL_FIFO"`))
+	core := fakeAdapterExe(t)
 	tempDir := t.TempDir()
 	clock := newAdapterTestClock()
 	sess := &AdapterSession{
@@ -459,10 +521,12 @@ func TestAdapterTimeout(t *testing.T) {
 	termSig := newTestFIFOSignal(t)
 	readySig := newTestFIFOSignal(t)
 	env := map[string]string{
+		fakeAdapterEnv:     "1",
 		"TEST_SIGNAL_FIFO": readySig.path,
+		"TEST_SIGNAL_TEXT": "started",
 		"TEST_TERM_FIFO":   termSig.path,
 	}
-	core := writeAdapterTestCore(t, adapterStayingBody(`printf 'started\n' > "$TEST_SIGNAL_FIFO"`))
+	core := fakeAdapterExe(t)
 	tempDir := t.TempDir()
 	clock := newAdapterTestClock()
 	sess := &AdapterSession{
@@ -539,11 +603,13 @@ func TestAdapterMalformedReadiness(t *testing.T) {
 	termSig := newTestFIFOSignal(t)
 	readySig := newTestFIFOSignal(t)
 	env := map[string]string{
+		fakeAdapterEnv:     "1",
+		"TEST_STDOUT_LINE": "PORT=not-a-port",
 		"TEST_SIGNAL_FIFO": readySig.path,
+		"TEST_SIGNAL_TEXT": "ready",
 		"TEST_TERM_FIFO":   termSig.path,
 	}
-	core := writeAdapterTestCore(t, adapterStayingBody(`printf 'PORT=not-a-port\n'
-printf 'ready\n' > "$TEST_SIGNAL_FIFO"`))
+	core := fakeAdapterExe(t)
 	tempDir := t.TempDir()
 	clock := newAdapterTestClock()
 	sess := &AdapterSession{
@@ -571,11 +637,13 @@ func TestAdapterNonReadinessLineIgnored(t *testing.T) {
 	termSig := newTestFIFOSignal(t)
 	readySig := newTestFIFOSignal(t)
 	env := map[string]string{
+		fakeAdapterEnv:     "1",
+		"TEST_STDOUT_LINE": "hello",
 		"TEST_SIGNAL_FIFO": readySig.path,
+		"TEST_SIGNAL_TEXT": "started",
 		"TEST_TERM_FIFO":   termSig.path,
 	}
-	core := writeAdapterTestCore(t, adapterStayingBody(`printf 'hello\n'
-printf 'started\n' > "$TEST_SIGNAL_FIFO"`))
+	core := fakeAdapterExe(t)
 	clock := newAdapterTestClock()
 	sess := &AdapterSession{
 		CorePath:  core,

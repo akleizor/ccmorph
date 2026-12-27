@@ -21,6 +21,7 @@ import (
 // `exec -a ccmorph <core> _route_stop <handle>` call. Ordinary test runs never
 // have these argv shapes.
 func TestMain(m *testing.M) {
+	maybeRunFakeAdapter()
 	if len(os.Args) == 4 && os.Args[1] == "util" && os.Args[2] == "rc-proc-started" {
 		pid, err := strconv.Atoi(os.Args[3])
 		if err != nil {
