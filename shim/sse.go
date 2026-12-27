@@ -129,6 +129,9 @@ func (t *thinkingStream) fill() {
 	t.buf = buf
 }
 
+// Partial lines in either read buffer cannot guarantee a nonblocking readline.
+func (t *thinkingStream) hasBuffered() bool { return len(t.out) > 0 }
+
 // readline returns the next line; at the end of the stream or a read error it
 // returns what is left first, then the error (io.EOF for a clean end).
 func (t *thinkingStream) readline() ([]byte, error) {
@@ -492,30 +495,43 @@ func (t *thinkingStream) reindex(line []byte, obj *doc) []byte {
 	return append(append(append([]byte{}, prefix...), payload...), eol...)
 }
 
-// relayStream copies the SSE stream line by line, flushing each so streaming
-// latency is unchanged. It returns when the stream ends (clean EOF or a
-// terminal event), with the upstream read error that cut it short, or the
-// client write error.
+// relayStream batches flushes across ready lines, never leaving writes pending
+// across a potentially blocking read. It returns on EOF, a terminal event,
+// or a read or write error.
 func (s *Server) relayStream(rq *request, t lineSource, sidecar *UsageSidecar, requested *string, answerAs string) (readErr, writeErr error) {
 	var rec *record
 	needles := parseNeedles
 	if sidecar != nil || answerAs != "" {
 		needles = captureNeedles
 	}
+	dirty := false
+	flush := func() error {
+		if !dirty {
+			return nil
+		}
+		dirty = false
+		return rq.flush()
+	}
 	write := func(b []byte) error {
 		if _, err := rq.w.Write(b); err != nil {
 			return err
 		}
-		return rq.flush()
+		dirty = true
+		return nil
 	}
 	for {
+		if dirty && !t.hasBuffered() {
+			if err := flush(); err != nil {
+				return nil, err
+			}
+		}
 		line, err := t.readline()
 		if err != nil {
 			// Upstream EOF, including a truncated stream with no message_stop.
 			if errors.Is(err, io.EOF) {
 				err = nil
 			}
-			return err, nil
+			return err, flush()
 		}
 		prefix, payload, eol, isData := dataPayload(line)
 		if !isData || bytes.Equal(bytes.TrimRight(line, "\r\n"), []byte("data: [DONE]")) {
@@ -544,38 +560,48 @@ func (s *Server) relayStream(rq *request, t lineSource, sidecar *UsageSidecar, r
 		if err := write(line); err != nil {
 			return nil, err
 		}
-		// After the client has the event, so capture never sits in the
-		// stream's latency path. A stream that dies with no terminal event
-		// leaves the row it last wrote, complete:false.
 		d := parseDoc(payload)
-		if sidecar != nil {
-			rec = sidecar.observe(d, rec, requested)
-		}
-		// message_stop, and an error event, are terminal: upstreams keep the
-		// connection alive and send NOTHING after them, so the reply ends here
-		// and never reads the upstream again. The rest of this event already
-		// read (a field after its data line, the blank line closing it)
-		// relays as is, so the event reaches the client whole. If its blank
-		// line has not arrived, it is written for it, after the event's own
-		// name when the upstream was cut off sending that (terminalName).
+		kind := ""
 		if d != nil {
-			if kind, _ := d.str("type"); terminalEvent(kind) {
-				lines, cut := t.inHand()
-				for _, rest := range lines {
-					if err := write(rest); err != nil {
-						return nil, err
-					}
-					if len(bytes.TrimRight(rest, "\r\n")) == 0 {
-						return nil, nil
-					}
+			kind, _ = d.str("type")
+		}
+		// Terminal events end without another read. Relay any remaining fields
+		// in the event, adding its closing blank line if it has not arrived.
+		terminal := terminalEvent(kind)
+		if terminal {
+			lines, cut := t.inHand()
+			for _, rest := range lines {
+				if err := write(rest); err != nil {
+					return nil, err
 				}
+				if len(bytes.TrimRight(rest, "\r\n")) == 0 {
+					eol = nil
+					break
+				}
+			}
+			if len(eol) > 0 {
 				if name := terminalName(cut, kind, eol); name != nil {
 					if err := write(name); err != nil {
 						return nil, err
 					}
 				}
-				return nil, write(eol)
+				if err := write(eol); err != nil {
+					return nil, err
+				}
 			}
+		}
+		// Flush ahead of capture, which can write to disk, and before ending
+		// the reply on a terminal event.
+		if terminal || sidecar != nil {
+			if err := flush(); err != nil {
+				return nil, err
+			}
+		}
+		if sidecar != nil {
+			rec = sidecar.observe(d, rec, requested)
+		}
+		if terminal {
+			return nil, nil
 		}
 	}
 }

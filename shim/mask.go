@@ -777,6 +777,7 @@ func maskedJSON(masked map[string]int) string {
 
 type lineSource interface {
 	readline() ([]byte, error)
+	hasBuffered() bool                    // a line is ready without any upstream read
 	inHand() (lines [][]byte, cut []byte) // takes what is already read, never reading
 }
 
@@ -832,6 +833,9 @@ func terminalData(line []byte) bool {
 }
 
 var terminalNeedles = [][]byte{[]byte(`"message_stop"`), []byte(`"error"`)}
+
+// Inner lines may form an incomplete event or a delta held for restoration.
+func (u *unmaskStream) hasBuffered() bool { return len(u.out) > 0 }
 
 func (u *unmaskStream) readline() ([]byte, error) {
 	for len(u.out) == 0 {
