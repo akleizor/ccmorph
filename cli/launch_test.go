@@ -938,6 +938,20 @@ func TestMain(m *testing.M) {
 	// Unit tests must not spawn background models.dev HTTP fetches that write
 	// into a test's HOME t.TempDir() during RemoveAll cleanup.
 	refreshOwnedPrices = func(string) {}
+	// In-process daemons and shims append usage rows at paths.StateDir():
+	// $XDG_STATE_HOME/ccmorph, else ~/.local/state/ccmorph — the operator's
+	// real ledger when the variable is unset, which is where a served turn in
+	// a daemon test wrote its fixture rows (GH-2181). Pin a throwaway root for
+	// this binary: a runner that already pinned the suite (the harness) keeps
+	// its own root, and a test that wants the fallback default still clears it,
+	// because its t.Setenv runs after this.
+	if strings.TrimSpace(os.Getenv("XDG_STATE_HOME")) == "" {
+		root, err := os.MkdirTemp("", "ccmorph-test-state-")
+		if err != nil {
+			panic(err)
+		}
+		os.Setenv("XDG_STATE_HOME", root)
+	}
 	os.Exit(m.Run())
 }
 

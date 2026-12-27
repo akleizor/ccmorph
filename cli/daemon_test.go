@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/router"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func writeGatewayConf(t *testing.T, state, name, body string) string {
@@ -737,4 +739,117 @@ func TestProactiveOriginWatchUpdatesBashEnvWhileIdleAndRouterOff(t *testing.T) {
 	}
 	raw, _ := os.ReadFile(bashEnvPath)
 	t.Fatalf("idle bash-env.sh was not proactively updated to 46102: body=%q", string(raw))
+}
+
+// usageRowPath finds a usage row under the pinned state root whose content
+// contains needle. The needle is a response id no other test uses, so only a
+// row this test's own turn wrote can satisfy it — a row another test left in
+// the shared root answers no.
+func usageRowPath(root, needle string) (string, bool) {
+	usage := filepath.Join(root, "usage")
+	found := ""
+	_ = filepath.WalkDir(usage, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if data, err := os.ReadFile(p); err == nil && strings.Contains(string(data), needle) {
+			found = p
+		}
+		return nil
+	})
+	return found, found != ""
+}
+
+// GH-2181: the in-process shim writes usage rows at paths.StateDir() —
+// $XDG_STATE_HOME/ccmorph, else ~/.local/state/ccmorph — which CCMORPH_STATE_DIR
+// never redirected. The daemon tests that served a turn appended their fixtures
+// to the operator's real usage ledger. The binary's TestMain pins the root;
+// this is that promise, served through the same gateway path that leaked: HOME
+// points at a temp dir so the fallback root this test would pollute is its own,
+// observable, and must stay empty.
+func TestDaemonTurnKeepsUsageRowsOutOfHomeState(t *testing.T) {
+	if strings.TrimSpace(os.Getenv("XDG_STATE_HOME")) == "" {
+		t.Fatal("GH-2181: XDG_STATE_HOME is unset for this test binary, so an in-process shim's usage rows fall back to the operator's ~/.local/state/ccmorph; TestMain must pin it")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/models"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"gh2181-chat","object":"model","supported_endpoints":["/v1/chat/completions"]}]}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"gh2181-cli-row","object":"chat.completion","model":"gh2181-chat","choices":[{"index":0,"message":{"role":"assistant","content":"served"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":3}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	state := t.TempDir()
+	profiles := filepath.Join(state, "profiles")
+	_ = os.MkdirAll(profiles, 0o700)
+	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url="+upstream.URL+"\napi_"+"key=sk-gw\nmodel=demo-chat\n")
+
+	tokFile := filepath.Join(t.TempDir(), "serve.token")
+	_ = os.WriteFile(tokFile, []byte("gw-secret\n"), 0o600)
+
+	l := &launcher{dir: state, profileDirs: profiles, libexec: t.TempDir()}
+	pr, pw := io.Pipe()
+	var stderr bytes.Buffer
+	stopCh := make(chan struct{})
+	done := make(chan int, 1)
+	go func() {
+		done <- l.serveIO([]string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
+		pw.Close()
+	}()
+	defer func() {
+		close(stopCh)
+		<-done
+	}()
+
+	readyLine, err := bufio.NewReader(pr).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read READY: %v stderr=%q", err, stderr.String())
+	}
+	_, addr, _ := strings.Cut(strings.TrimSpace(readyLine), "addr=")
+
+	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/p/gw/v1/messages",
+		strings.NewReader(`{"model":"gh2181-chat","max_tokens":32,"messages":[{"role":"user","content":"gh2181"}]}`))
+	req.Header.Set("Authorization", "Bearer gw-secret")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("gateway POST: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("gateway status=%d body=%s stderr=%s", resp.StatusCode, string(body), stderr.String())
+	}
+
+	// The row lands after the client has its bytes (server.go: the response is
+	// the product, the row is bookkeeping), so wait for the write.
+	root := paths.StateDir()
+	deadline := time.Now().Add(5 * time.Second)
+	rowPath := ""
+	for time.Now().Before(deadline) {
+		if p, ok := usageRowPath(root, `"gh2181-cli-row"`); ok {
+			rowPath = p
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if rowPath == "" {
+		t.Fatalf("the served turn's usage row never landed under the pinned state root %s", root)
+	}
+	if data, _ := os.ReadFile(rowPath); !strings.Contains(string(data), `"profile":"gw"`) {
+		t.Fatalf("row %s is not this fixture's gw row: %s", rowPath, data)
+	}
+	fallback := filepath.Join(home, ".local", "state", "ccmorph")
+	if _, err := os.Stat(fallback); !os.IsNotExist(err) {
+		t.Fatalf("GH-2181: the turn wrote into the $HOME fallback ledger %s (err=%v)", fallback, err)
+	}
 }

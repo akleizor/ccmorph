@@ -44,6 +44,20 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	tether = func(string, *proc, string) {}
+	// The in-process shim appends usage rows at paths.StateDir():
+	// $XDG_STATE_HOME/ccmorph, else ~/.local/state/ccmorph — the operator's
+	// real ledger when the variable is unset, which is where every turn these
+	// tests served wrote its fixture rows (GH-2181). Pin a throwaway root for
+	// this binary: a runner that already pinned the suite (the harness) keeps
+	// its own root, and a test that wants the fallback default still clears it,
+	// because its t.Setenv runs after this.
+	if strings.TrimSpace(os.Getenv("XDG_STATE_HOME")) == "" {
+		root, err := os.MkdirTemp("", "ccmorph-test-state-")
+		if err != nil {
+			panic(err)
+		}
+		os.Setenv("XDG_STATE_HOME", root)
+	}
 	os.Exit(m.Run())
 }
 

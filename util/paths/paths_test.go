@@ -36,6 +36,14 @@ func TestStateDir(t *testing.T) { // where usage rows live: the XDG state root, 
 	if got := StateDir(); got != "/home/u/.local/state/ccmorph" {
 		t.Errorf("default %s, want /home/u/.local/state/ccmorph", got)
 	}
+	// GH-2181: CCMORPH_STATE_DIR redirects the profiles, never the usage
+	// ledger. A launched session carries CCMORPH_STATE_DIR set to the config
+	// root, so folding the two roots here would move every session's rows into
+	// it; XDG_STATE_HOME is the ledger's only override.
+	t.Setenv("CCMORPH_STATE_DIR", "/profiles/elsewhere")
+	if got := StateDir(); got != "/home/u/.local/state/ccmorph" {
+		t.Errorf("CCMORPH_STATE_DIR moved the usage root: %s", got)
+	}
 }
 
 func TestLexistsCountsABrokenSymlink(t *testing.T) { // #520: the Lstat half of the predicate pair
