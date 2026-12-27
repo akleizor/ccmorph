@@ -1465,13 +1465,7 @@ if [ -x "$REPLY/bin/ccmorph" ]; then
 else
   _secure_run "$REPLY/libexec/ccmorph-core" ccmorph _secure
 fi
-# Consolidate legacy context state only after the owning tool is installed.
-# The migration runs the SOURCE binary, not the copy just placed — same bytes,
-# but macOS validates a freshly copied binary's signature on its first exec
-# (a sub-second stall per file), so the install defers that to the first launch.
-CCMORPH_STATE_DIR="$CONFIG_DIR" "$_core_src" model-window --migrate
-# Three of the four Python helpers (v0.3.0) are now `ccmorph-core` subcommands
-# and nothing running names them, so an upgrade clears that dead weight.
+# Remove obsolete standalone helpers on upgrade.
 # ccmorph-adapter is the exception: a session launched before the Go port keeps
 # naming it in its route spec for a mid-session /model (the shim execs it for
 # --ensure-config), and deleting the file under that session breaks the switch

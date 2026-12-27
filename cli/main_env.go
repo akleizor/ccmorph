@@ -46,15 +46,6 @@ func (l *launcher) runFlag(word string) bool {
 	return l.claudeArity()[short] != ""
 }
 
-func lastIndex(a []string, v string) int {
-	for i := len(a) - 1; i >= 0; i-- {
-		if a[i] == v {
-			return i
-		}
-	}
-	return -1
-}
-
 // runSeparator is the index of run's own `--`, or -1.
 func runSeparator(args []string) int {
 	for i := 0; i < len(args); i++ {

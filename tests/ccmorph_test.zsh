@@ -281,7 +281,7 @@ setup_home() {
   unset NO_PROXY no_proxy
 
   # Tests source ccmorph.sh from the REPO, so its derived library path is the repo
-  # — but they stub helpers (ccmorph-adapter, model-window) inside the scratch
+  # — but they stub helpers (ccmorph-adapter) inside the scratch
   # $HOME. Point the library seam at the scratch dir so a stub is found where the
   # tests put it. This is the seam a package manager uses for the same reason: the
   # library does not have to live beside the state.
@@ -5677,22 +5677,6 @@ test_onboarding_documents_no_wiring_step_at_all() {
 
 
 
-test_a_failed_migration_is_loud() {
-  local test_home rc=0 err
-  test_home=$(mktemp -d)
-  setup_home "$test_home"
-  source "$CCMORPH_SOURCE"
-  print 'legacy=100000' > "$HOME/.config/ccmorph/model-registry"
-  mkdir -p "$HOME/.config/ccmorph/profiles/gw/cache"
-  ln -s /nonexistent "$HOME/.config/ccmorph/profiles/gw/cache/context-window"
-  err=$(_ccm_migrate_state 2>&1) && rc=1
-  assert_contains "$err" 'migration incomplete' 'failed migration must preserve legacy context' || rc=1
-  [[ -f "$HOME/.config/ccmorph/model-registry" ]] || rc=1
-  rm -rf "$test_home"
-  return $rc
-}
-
-
 test_installers_are_portable_and_leak_nothing() {
   # 1. The installer is POSIX sh and must never need zsh: /bin/sh exists on
   # every supported machine, and a zsh shebang (or an exec into zsh) would make
@@ -5738,27 +5722,6 @@ test_installers_are_portable_and_leak_nothing() {
   return $rc
 }
 
-test_a_renamed_state_file_migrates_itself() {
-  local test_home rc=0
-  test_home=$(mktemp -d)
-  setup_home "$test_home"
-  print 'proxy:bootstrap-model=321000' > "$HOME/.config/ccmorph/model-registry.conf"
-  source "$CCMORPH_SOURCE"
-  ccmorph list >/dev/null 2>&1 || rc=1
-  [[ ! -e "$HOME/.config/ccmorph/model-registry.conf" ]] || rc=1
-  [[ -f "$HOME/.config/ccmorph/model-registry.conf.migrated" ]] || rc=1
-  local out=$(_ccm_model_window proxy bootstrap-model)
-  assert_contains "$out" '321000' 'legacy scoped context must move into its profile' || rc=1
-  ccmorph list >/dev/null 2>&1 || rc=1
-  rm -rf "$test_home"
-  return $rc
-}
-
-
-
-
-
-
 test_every_state_file_is_gitignored() {
   # The 2026-08-24 data loss: v1.4.0 renamed model-registry.conf to
   # model-registry. The `*.conf` rule had been what kept it out of git, so the new
@@ -5777,7 +5740,7 @@ test_every_state_file_is_gitignored() {
   # Machine-local state ccmorph creates in $_CCMORPH_DIR. A new one added here
   # without an ignore rule fails this test rather than the user's data.
   local -a state=(
-    model-registry            # probed windows (context-probe)
+    model-registry            # legacy probed windows
     active                    # the default-profile pointer
     local.sh                  # host opt-ins
     ccmorph.log              # runtime log
@@ -5908,15 +5871,14 @@ test_code_and_state_are_separate_directories() {
   #    themselves — the bug that only worked while both were one directory.
   mkdir -p "$test_home/state"
   printf 'type=apikey\ncontext_window.pinned=424242\n' > "$test_home/state/someprofile.conf"
-  # Scrubbed exactly as _ccm_model_window scrubs it: rung 1 of the resolver's
-  # precedence is an author's env/conf pin, and every ccmorph-launched shell
-  # exports one (the route ceiling), so an unscrubbed call here answers from the
-  # ambient session instead of the registry under test.
-  got=$(command env -u CLAUDE_CODE_MAX_CONTEXT_TOKENS \
-        CCMORPH_STATE_DIR="$test_home/state" \
-        "$REPO_ROOT/libexec/ccmorph-core" model-window someprofile pinned 2>/dev/null)
+  local CCMORPH_STATE_DIR="$test_home/state" CCMORPH_LIB_DIR="$REPO_ROOT/lib" CCMORPH_LIBEXEC_DIR="$REPO_ROOT/libexec"
+  local _CCMORPH_DIR _CCMORPH_PROFILE_DIRS _CCMORPH_LIB_DIR _CCMORPH_LIBEXEC_DIR _CCMORPH_CONTEXT_POLICY _CCMORPH_LOG
+  source "$CCMORPH_SOURCE"
+  # _ccm_model_window drops CLAUDE_CODE_MAX_CONTEXT_TOKENS via windowCall so an
+  # ambient session ceiling cannot mask the state directory under test.
+  got=$(_ccm_model_window someprofile pinned 2>/dev/null)
   [[ "$got" == *424242* ]] || {
-    print -u2 -- "FAIL: model-window must read the registry from state, got '$got'"
+    print -u2 -- "FAIL: _ccm_model_window must read the registry from state, got '$got'"
     rc=1
   }
 
@@ -6277,7 +6239,7 @@ p.write_text("\n".join(lines) + "\n")
 PYCTX
 }
 
-# Writes a context_discovered=<json> blob whose route fingerprint matches the
+# Writes profiles/<name>/models.json whose route fingerprint matches the
 # profile's CURRENT conf contents, so resolve()'s discovery lookup (which
 # includes glob-pattern matching, unlike manual context_window.* keys) accepts
 # it. The route hash restates ctxwindow.RouteFingerprint; a drift fails the
@@ -6297,15 +6259,19 @@ write_profile_discovered() {
   CCMORPH_STATE_DIR="$HOME/.config/ccmorph" python3 - "$name" "$models_json" <<'PY'
 import hashlib, json, os, re, sys
 name, models = sys.argv[1], json.loads(sys.argv[2])
-path = os.path.join(os.environ["CCMORPH_STATE_DIR"], name + ".conf")
-lines = [l for l in open(path).read().split("\n") if l and not l.startswith("context_discovered=")]
+state = os.environ["CCMORPH_STATE_DIR"]
+path = os.path.join(state, name + ".conf")
+lines = [l for l in open(path).read().split("\n") if l]
 fields = dict(l.split("=", 1) for l in lines if "=" in l and not l.startswith("#"))
 route = {k: fields.get(k, "") for k in ("type", "base_url", "provider", "adapter", "api_key", "token")}
 choice = re.compile(r"env\.ANTHROPIC_(?:DEFAULT_[A-Z]+_MODEL(?:_NAME|_DESCRIPTION)?|SMALL_FAST_MODEL|MODEL)")
 route.update({k: v for k, v in fields.items() if k.startswith("env.ANTHROPIC_") and not choice.fullmatch(k)})
 fingerprint = hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
-lines.append("context_discovered=" + json.dumps({"route": fingerprint, "models": models}, separators=(",", ":")))
-open(path, "w").write("\n".join(lines) + "\n")
+dest = os.path.join(state, "profiles", name, "models.json")
+os.makedirs(os.path.dirname(dest), exist_ok=True)
+with open(dest, "w") as out:
+    json.dump({"route": fingerprint, "models": models}, out, indent=2)
+    out.write("\n")
 PY
 }
 
@@ -10252,16 +10218,12 @@ test_profile_local_harness_content_survives_an_upgrade() {
   return $rc
 }
 
-# Record scheduling without starting work; any direct invocation is a regression.
+# Record background sizing nudges without starting work.
 fake_context_refresh() {
-  printf '%s\n' '#!/bin/sh' \
-    'printf "%s\\n" "$*" >> "$HOME/refresh.direct"' \
-    'exit 1' > "$CCMORPH_LIB_DIR/../libexec/context-probe"
-  chmod +x "$CCMORPH_LIB_DIR/../libexec/context-probe"
-  # The launch spawns its background sizing through the core: this one records it.
+  # The launch and add spawn background sizing through the core: this wrapper records it.
   mkdir -p "$HOME/core"
   printf '%s\n' '#!/bin/sh' "real='$_CCMORPH_LIBEXEC_DIR/ccmorph-core'" \
-    'if [ "$1 $2" = "context-probe --declared-only" ]; then printf "%s\n" "$*" >> "$HOME/background.args"; exit 0; fi' \
+    'if [ "$1 $2 $3 $4" = "cli models probe --declared-only" ]; then printf "%s\n" "$*" >> "$HOME/background.args"; exit 0; fi' \
     'exec "$real" "$@"' > "$HOME/core/ccmorph-core"
   chmod +x "$HOME/core/ccmorph-core"
   _CCMORPH_LIBEXEC_DIR="$HOME/core"  # the caller's local
@@ -10282,9 +10244,8 @@ test_add_context_refresh_is_background_and_declared_only() {
   # The refresh is detached by design; wait on the shared bound for its record.
   for (( i = 0; i < CCMORPH_TEST_HANG_TIMEOUT * 10; i++ )); do [[ -s "$HOME/background.args" ]] && break; sleep 0.1; done
   [[ -f "$HOME/background.args" ]] && scheduled="$(<"$HOME/background.args")"
-  assert_contains "$scheduled" 'context-probe --declared-only --profile gw --deadline 30' \
+  assert_contains "$scheduled" 'cli models probe --declared-only --profile gw --deadline 30' \
     'add must schedule only a bounded, free metadata refresh' || rc=1
-  [[ ! -f "$HOME/refresh.direct" ]] || { print -u2 'add synchronously ran the refresh'; rc=1; }
   rm -rf "$test_home"
   return $rc
 }
@@ -10295,15 +10256,16 @@ test_launch_resolves_scoped_registry_globs() {
   setup_home "$test_home"
   install_model_window
   write_apikey_conf gw 'api_key=test-key' 'base_url=https://gateway.invalid' 'model=gpt-example'
-  print -r -- 'gw:gpt-*=333333' > "$HOME/.config/ccmorph/model-registry"
+  write_profile_discovered gw 'gpt-*=333333'
   source "$CCMORPH_SOURCE"
   local _CCMORPH_LIBEXEC_DIR="$_CCMORPH_LIBEXEC_DIR"
   fake_context_refresh
-  local rc=0
+  local rc=0 scheduled=""
   _ccm_launch -a gw prompt >/dev/null 2>&1 || rc=1
   assert_contains "$(<"$CCMORPH_TEST_LOG")" 'MAX_CONTEXT=333333' \
     'launch must use canonical scoped wildcard registry matching' || rc=1
-  assert_not_contains "$(<"$HOME/background.args")" 'context-probe' \
+  [[ -f "$HOME/background.args" ]] && scheduled="$(<"$HOME/background.args")"
+  assert_not_contains "$scheduled" 'models probe' \
     'a wildcard-known window needs no refresh' || rc=1
   rm -rf "$test_home"
   return $rc
@@ -10314,12 +10276,16 @@ test_context_refresh_does_not_wait_for_metadata() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   source "$CCMORPH_SOURCE"
-  # Exercise the actual background helper with a bounded slow executable, not
-  # network traffic. Its completion belongs to the log, never to the caller.
-  printf '%s\n' '#!/usr/bin/env python3' 'import time' \
-    'time.sleep(2)' 'print("metadata complete", flush=True)' \
-    > "$CCMORPH_LIB_DIR/../libexec/context-probe"
-  chmod +x "$CCMORPH_LIB_DIR/../libexec/context-probe"
+  local _CCMORPH_LIBEXEC_DIR="$_CCMORPH_LIBEXEC_DIR"
+  # Exercise the actual background probe spawn with a bounded slow executable,
+  # not network traffic. Its completion belongs to the log, never to the caller.
+  mkdir -p "$HOME/core"
+  printf '%s\n' '#!/bin/sh' "real='$_CCMORPH_LIBEXEC_DIR/ccmorph-core'" \
+    'if [ "$1 $2 $3 $4" = "cli models probe --declared-only" ]; then exec python3 -c '\''import time; time.sleep(2); print("metadata complete", flush=True)'\''; fi' \
+    'exec "$real" "$@"' \
+    > "$HOME/core/ccmorph-core"
+  chmod +x "$HOME/core/ccmorph-core"
+  _CCMORPH_LIBEXEC_DIR="$HOME/core"
   local _CCMORPH_LOG="$HOME/refresh.log"
   local rc=0
   _ccm_probe_nudge gw
@@ -10355,64 +10321,37 @@ test_launch_context_lookup_is_local_before_background_refresh() {
   source "$CCMORPH_SOURCE"
   local _CCMORPH_LIBEXEC_DIR="$_CCMORPH_LIBEXEC_DIR"
   fake_context_refresh
-  local rc=0 actual scheduled
+  local rc=0 actual scheduled=""
   _ccm_launch -a gw prompt >/dev/null 2>&1 || rc=1
   actual="$(<"$CCMORPH_TEST_LOG")"
-  scheduled="$(<"$HOME/background.args")"
+  [[ -f "$HOME/background.args" ]] && scheduled="$(<"$HOME/background.args")"
   assert_not_contains "$actual" 'Context limit unknown for opaque-model' \
     'unknown context is a silent safe default, not a warning' || rc=1
-  assert_contains "$scheduled" 'context-probe --declared-only --profile gw --deadline 30' \
+  assert_contains "$scheduled" 'cli models probe --declared-only --profile gw --deadline 30' \
     'an unknown launch must schedule free metadata work off its critical path' || rc=1
   [[ ! -f "$HOME/context.endpoint" ]] || { print -u2 'launch fetched context synchronously'; rc=1; }
-  [[ ! -f "$HOME/refresh.direct" ]] || { print -u2 'launch ran the refresh synchronously'; rc=1; }
 
-  # A remembered window is useful even if the registry has no entry. Launching it
-  # again must neither fetch context nor schedule another context refresh.
-  mkdir -p "$HOME/.config/ccmorph/profiles/gw/cache"
-  print -r -- $'other-model\t123456\nopaque-model\t372000' \
-    > "$HOME/.config/ccmorph/profiles/gw/cache/context-window"
-  : > "$HOME/background.args"
-  : > "$CCMORPH_TEST_LOG"
-  _ccm_launch -a gw prompt >/dev/null 2>&1 || rc=1
-  actual="$(<"$CCMORPH_TEST_LOG")"
-  assert_contains "$actual" 'MAX_CONTEXT=372000' 'a cached model keeps its known ceiling' || rc=1
-  assert_contains "$actual" '"autoCompactWindow":372000' 'the cache supplies the native budget' || rc=1
-  assert_not_contains "$(<"$HOME/background.args")" 'context-probe' \
-    'a known cached window must not schedule redundant work' || rc=1
-
-  # A route-specific registry update outranks the older per-model cache.
+  # A known profile context window supplies the ceiling without scheduling redundant work.
   write_profile_context gw opaque-model=512000
   : > "$HOME/background.args"
   : > "$CCMORPH_TEST_LOG"
   _ccm_launch -a gw prompt >/dev/null 2>&1 || rc=1
   assert_contains "$(<"$CCMORPH_TEST_LOG")" 'MAX_CONTEXT=512000' \
-    'registry state must precede the remembered launch cache' || rc=1
-  assert_not_contains "$(<"$HOME/background.args")" 'context-probe' \
+    'profile context state must supply the launch ceiling' || rc=1
+  assert_not_contains "$(<"$HOME/background.args")" 'models probe' \
     'a known registry window must not schedule redundant work' || rc=1
-  [[ ! -f "$HOME/context.endpoint" && ! -f "$HOME/refresh.direct" ]] || rc=1
+  [[ ! -f "$HOME/context.endpoint" ]] || rc=1
   rm -rf "$test_home"
   return $rc
 }
 
-test_probe_dispatch_preserves_explicit_inference_arguments() {
-  local test_home
+test_probe_declared_only_reports_empty_state() {
+  local test_home out rc=0
   test_home=$(mktemp -d)
-  setup_home "$test_home"
-  source "$CCMORPH_SOURCE"
-  print -r -- 'type=apikey' > "$HOME/.config/ccmorph/gw.conf"
-  printf '%s\n' '#!/bin/sh' 'printf "%s\\n" "$@" > "$HOME/probe.args"' \
-    > "$CCMORPH_LIB_DIR/../libexec/context-probe"
-  chmod +x "$CCMORPH_LIB_DIR/../libexec/context-probe"
-  local out rc=0
-  out=$(ccmorph models probe --profile gw --model opaque-model --allow-inference --deadline 30)
-  [[ "$(<"$HOME/probe.args")" == $'--profile\ngw\n--model\nopaque-model\n--allow-inference\n--deadline\n30' ]] || {
-    print -u2 'probe must preserve option values rather than turn them into profile flags'; rc=1
-  }
-  out=$(ccmorph models probe gw --declared-only 2>&1)
-  [[ "$(<"$HOME/probe.args")" == $'--profile\ngw\n--declared-only' ]] || rc=1
-  # Metadata-only is the default and needs no banner; only paid mode warns.
-  assert_not_contains "$out" 'may incur charges' 'the default run must not print the paid-mode warning' || rc=1
-  assert_not_contains "$out" 'one probe per model' 'the default must not promise an inference sweep' || rc=1
+  out=$(HOME="$test_home" CCMORPH_STATE_DIR="$test_home/state" CCMORPH_LIB_DIR="$REPO_ROOT/lib" \
+    "$REPO_ROOT/bin/ccmorph" models probe --declared-only 2>&1) || rc=1
+  assert_contains "$out" 'No profiles yet — run: ccmorph add <name>' \
+    'declared-only probe with no profiles must report the shared message' || rc=1
   rm -rf "$test_home"
   return $rc
 }
@@ -11746,35 +11685,6 @@ test_launch_hints_when_a_routed_window_is_unprobed() {
   return $rc
 }
 
-test_an_unwritable_window_cache_is_silent_and_nonfatal() {
-  # The per-model window cache is an optimisation. In a sandboxed shell its path
-  # can be read-only while the registry and the launched Claude remain usable.
-  # A trailing `|| :` kept the launch alive, but zsh reports a redirection failure
-  # BEFORE the command's own `2>/dev/null` is installed, so every launch still
-  # printed `_ccm_launch:… operation not permitted: …/cache/context-window`.
-  local test_home
-  test_home=$(mktemp -d)
-  setup_home "$test_home"
-  fake_gateway_with_windows
-  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' \
-    'model=opaque-model' > "$HOME/.config/ccmorph/readonly.conf"
-  write_profile_context readonly opaque-model=500000
-  mkdir -p "$HOME/.config/ccmorph/profiles/readonly/cache"
-  : > "$HOME/.config/ccmorph/profiles/readonly/cache/context-window"
-  chmod 400 "$HOME/.config/ccmorph/profiles/readonly/cache/context-window"
-  source "$CCMORPH_SOURCE"
-
-  local err rc=0
-  err=$(    _ccm_launch -a readonly prompt 2>&1 >/dev/null) || rc=1
-  assert_not_contains "$err" 'operation not permitted' \
-    'a refused best-effort cache write must not leak a shell error into launch UX' || rc=1
-  assert_not_contains "$err" 'permission denied' \
-    'a refused best-effort cache write must stay silent' || rc=1
-  chmod 600 "$HOME/.config/ccmorph/profiles/readonly/cache/context-window"
-  rm -rf "$test_home"
-  return $rc
-}
-
 test_flag_errors_name_the_spelling_the_user_typed() {
   # -a, --profile and --profile=<name> are one flag; the diagnostics used to
   # say "-a" whatever the user typed, sending them to look for an argument
@@ -12212,47 +12122,35 @@ test_source_names_no_operator_profile() {
   return $rc
 }
 
-# The REAL shipped resolver, placed where the product looks for it
-# ($_CCMORPH_DIR/libexec/model-window under the scratch $HOME) — these tests pin the
-# true integration, not a stand-in's reading of the contract.
+# The real compiled core, placed where the product looks for it
+# ($_CCMORPH_DIR/libexec/ccmorph-core under the scratch $HOME) — these tests pin
+# the true integration, not a stand-in's reading of the contract.
 install_model_window() {
-  # ccmorph-core is a dispatcher here: a stub placed beside it under the helper's
-  # old name (libexec/model-window, libexec/ccmorph-adapter ...) overrides that
-  # subcommand; anything unstubbed runs in the real compiled core.
+  # ccmorph-core is a dispatcher here: a stub placed beside it under a helper's
+  # name (for example libexec/ccmorph-adapter) overrides that subcommand;
+  # anything unstubbed runs in the real compiled core.
   printf '%s\n' '#!/bin/sh' \
     'sub=$1; shift; here=$(dirname "$0"); stub=$sub' \
     '[ "$sub" = adapter ] && stub=ccmorph-adapter' \
     '[ -x "$here/$stub" ] && exec "$here/$stub" "$@"' \
     "exec '$REPO_ROOT/libexec/ccmorph-core' \"\$sub\" \"\$@\"" \
     > "$HOME/.config/ccmorph/libexec/ccmorph-core"
-  # A test stub named libexec/model-window shadows the dispatch, so tests that stub it do so after.
   chmod +x "$HOME/.config/ccmorph/libexec/ccmorph-core"
 }
 
-test_picker_without_a_registry_offers_rows_and_spawns_nothing() {
+test_picker_without_a_registry_offers_rows() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  # A machine that has never run `ccmorph probe` has no registry at all. Two things
-  # must hold together, and they used to be in tension:
-  #   * every non-claude model is still OFFERED (the launcher's `[[ -f $registry ]] ||
-  #     return 0` guard used to return before writing a single row, so such a machine
-  #     got an empty picker on a working gateway);
-  #   * and no `model-window` process is spawned for the claude- ids, because with no
-  #     registry it can only answer `unprobed`, which derived_send_id discards --
-  #     ~50ms of interpreter startup each, for nothing.
-  # The resolver is replaced by a counting stub, so the spawn count is observable.
+  # A machine that has never run `ccmorph models probe` has no models.json at all.
+  # Every non-claude model must still be OFFERED (returning before writing a single
+  # row left such a machine with an empty picker on a working gateway).
   printf '%s\n' \
     '#!/bin/sh' 'cat <<JSON' \
     '{"data":[{"id":"glm-5.3"},{"id":"claude-opus-5"},{"id":"claude-sonnet-5"}]}' \
     'JSON' > "$HOME/bin/curl"
   chmod +x "$HOME/bin/curl"
   install_model_window
-  # Count every invocation, then behave as the real resolver would with no registry.
-  printf '%s\n' '#!/bin/sh' 'echo x >> "$HOME/mw-calls"' \
-    'echo "{\"window\":200000,\"send_id\":\"$2\",\"source\":\"default\",\"unprobed\":true}"' \
-    > "$HOME/.config/ccmorph/libexec/model-window"
-  chmod +x "$HOME/.config/ccmorph/libexec/model-window"
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
   print -r -- '{"availableModels":[]}' > "$HOME/.config/ccmorph/profiles/gw/settings.json"
@@ -12261,19 +12159,13 @@ test_picker_without_a_registry_offers_rows_and_spawns_nothing() {
   source "$CCMORPH_SOURCE"
 
   local rc=0
-  # No registry file exists under this isolated state root.
+  # No models.json exists under this isolated state root.
   _ccm_project_picker gw http://gw.invalid sk_t
   local state="$(<"$HOME/.config/ccmorph/profiles/gw/settings.json")"
 
   assert_contains "$state" '"model": "glm-5.3"' \
     'with no registry a served model must still be offered -- an absent registry costs
      the [1m] suffix on claude rows, never the rows themselves' || rc=1
-  local calls=0
-  [[ -f "$HOME/mw-calls" ]] && calls=$(command wc -l < "$HOME/mw-calls" | tr -d ' ')
-  [[ "$calls" == 0 ]] || {
-    print -u2 -- "no registry must mean no model-window spawns, got $calls"
-    rc=1
-  }
   rm -rf "$test_home"
   return $rc
 }
@@ -13552,7 +13444,7 @@ run_test test_add_context_refresh_is_background_and_declared_only
 run_test test_launch_resolves_scoped_registry_globs
 run_test test_context_refresh_does_not_wait_for_metadata
 run_test test_launch_context_lookup_is_local_before_background_refresh
-run_test test_probe_dispatch_preserves_explicit_inference_arguments
+run_test test_probe_declared_only_reports_empty_state
 run_test test_add_gateway_profile_offers_probe
 run_test test_add_native_profile_stays_quiet_about_probe
 run_test test_add_apikey_profile_approves_its_key
@@ -13665,7 +13557,6 @@ test_a_busy_launch_leaves_the_auth_files_alone_and_starts() {
   return $rc
 }
 run_test test_a_busy_launch_leaves_the_auth_files_alone_and_starts
-run_test test_an_unwritable_window_cache_is_silent_and_nonfatal
 run_test test_flag_errors_name_the_spelling_the_user_typed
 run_test test_source_names_no_machine_local_files
 run_test test_provider_profile_accepts_picker_exclusions
@@ -13834,9 +13725,7 @@ run_test test_shipped_surface_never_names_the_transport_product
 run_test test_no_context_window_is_written_into_the_source
 run_test test_no_reader_instruction_carries_an_authors_placeholder
 run_test test_onboarding_documents_no_wiring_step_at_all
-run_test test_a_failed_migration_is_loud
 run_test test_installers_are_portable_and_leak_nothing
-run_test test_a_renamed_state_file_migrates_itself
 run_test test_every_state_file_is_gitignored
 run_test test_runtime_data_never_looks_like_a_profile
 run_test test_one_models_listing_per_launch_is_shared
@@ -13904,7 +13793,7 @@ run_test test_picker_uses_a_route_scoped_registry_probe
 run_test test_the_launch_sweep_clears_every_allowlisted_env_key
 run_test test_launch_warns_about_a_hand_set_disguised_model
 run_test test_projection_omits_models_that_cannot_serve_a_session
-run_test test_picker_without_a_registry_offers_rows_and_spawns_nothing
+run_test test_picker_without_a_registry_offers_rows
 run_test test_picker_projects_a_derived_1m_row_for_a_probed_claude
 run_test test_launch_substitutes_the_derived_send_id_for_a_claude_model
 run_test test_inspect_uses_the_fleet_or_default_compaction_percent

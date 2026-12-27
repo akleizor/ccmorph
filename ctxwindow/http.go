@@ -3,6 +3,7 @@ package ctxwindow
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -20,11 +21,9 @@ import (
 )
 
 const (
-	// OvershootChars is what an opt-in probe sends: characters, NOT a token count.
-	OvershootChars = 6_000_000
-	probeTimeout   = 10
-	listTimeout    = 5
-	runTimeout     = 30
+	probeTimeout    = 10
+	listTimeout     = 5
+	DefaultDeadline = 30 * time.Second
 )
 
 // Request is one HTTP exchange.
@@ -34,40 +33,13 @@ type Request struct {
 	Body        []byte
 }
 
-// HTTPError is urllib.error.HTTPError: a response with a status of 400 or more.
+// HTTPError reports a non-success response.
 type HTTPError struct {
 	Code int
 	Body []byte
 }
 
 func (e *HTTPError) Error() string { return fmt.Sprintf("HTTP Error %d", e.Code) }
-
-// URLError is urllib.error.URLError: the request never produced a response.
-type URLError struct{ Reason error }
-
-func (e *URLError) Error() string { return "<urlopen error " + reasonText(e.Reason) + ">" }
-func (e *URLError) Unwrap() error { return e.Reason }
-
-// errnoText is the system's message for errno, capitalised as Python's OSError prints it.
-func errnoText(errno syscall.Errno) string {
-	msg := []rune(errno.Error())
-	msg[0] = unicode.ToUpper(msg[0])
-	return fmt.Sprintf("[Errno %d] %s", int(errno), string(msg))
-}
-
-func reasonText(err error) string {
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
-		return errnoText(errno)
-	}
-	return err.Error()
-}
-
-// crossOriginError is a refused redirect; urllib raises it as a URLError whose
-// reason is text, which asStr() shows inside <urlopen error ...>.
-type crossOriginError struct{ msg string }
-
-func (e *crossOriginError) Error() string { return e.msg }
 
 // Opener performs requests; tests substitute their own.
 type Opener interface {
@@ -89,7 +61,7 @@ type sameOriginClient struct{ client *http.Client }
 
 func origin(u *url.URL) string { return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) }
 
-// BuildOpener never carries the credential to another origin: Go, like urllib,
+// BuildOpener never carries the credential to another origin: Go
 // copies request headers (x-api-key included) onto a redirect, so a cross-origin
 // redirect fails as a transport error and a same-origin one is followed. It
 // reads HTTPS_PROXY/NO_PROXY from the environment, so an ambient proxy exported
@@ -104,7 +76,7 @@ func BuildOpener() Opener {
 				return errors.New("stopped after 10 redirects")
 			}
 			if origin(req.URL) != origin(via[0].URL) {
-				return &crossOriginError{fmt.Sprintf("cross-origin redirect refused: %s -> %s", via[len(via)-1].URL, req.URL)}
+				return errors.New("cross-origin redirect refused")
 			}
 			return nil
 		},
@@ -113,7 +85,7 @@ func BuildOpener() Opener {
 
 // progress resets the idle timer whenever bytes move, so the timeout bounds
 // each wait on the socket (connect, the headers, the first body byte, every
-// read) the way urllib's timeout did, not the whole exchange. The run's own deadline still arrives
+// read), not the whole exchange. The run's own deadline still arrives
 // through ctx and bounds the total.
 type progress struct {
 	io.ReadCloser
@@ -144,7 +116,7 @@ func (c *sameOriginClient) Open(ctx context.Context, r Request, timeout time.Dur
 	}
 	req, err := http.NewRequestWithContext(rctx, r.Method, r.URL, body)
 	if err != nil {
-		return nil, &URLError{err}
+		return nil, err
 	}
 	if r.Body != nil {
 		// A slow upload is a slow socket operation too. The wrapper keeps
@@ -163,7 +135,7 @@ func (c *sameOriginClient) Open(ctx context.Context, r Request, timeout time.Dur
 		if idle.Load() {
 			err = context.DeadlineExceeded
 		}
-		return nil, &URLError{err}
+		return nil, err
 	}
 	// The headers are in: that wait is over, and the first body byte gets
 	// a wait of its own, as the shim's upstream timer does.
@@ -174,7 +146,7 @@ func (c *sameOriginClient) Open(ctx context.Context, r Request, timeout time.Dur
 		if idle.Load() {
 			err = context.DeadlineExceeded
 		}
-		return nil, &URLError{err}
+		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &HTTPError{resp.StatusCode, data}
@@ -217,34 +189,21 @@ func WhyUnreachable(err error, base string) string {
 		}
 		return fmt.Sprintf("%s: model listing failed (HTTP %d)", host, he.Code)
 	}
-	// URLError wraps the real cause, sometimes more than once; the useful
-	// sentence is in the innermost one.
-	cause := err
-	for {
-		var ue *URLError
-		if !errors.As(cause, &ue) || ue.Reason == nil {
-			break
-		}
-		cause = ue.Reason
-	}
 	var dns *net.DNSError
 	var errno syscall.Errno
-	var cross *crossOriginError
 	var detail string
 	switch {
-	case errors.As(cause, &cross):
-		detail = fmt.Sprintf("did not answer at %s (<urlopen error %s>)", host, cross.msg)
-	case IsTimeout(cause):
+	case IsTimeout(err):
 		detail = fmt.Sprintf("did not answer at %s (timed out)", host)
-	case errors.As(cause, &dns):
+	case errors.As(err, &dns):
 		detail = fmt.Sprintf("could not resolve %s (DNS)", host)
-	case errors.As(cause, &errno):
-		// The note names the errno's sentence, as Python's OSError branch did;
-		// errnoText keeps the "[Errno N]" prefix for reasonText's callers.
-		_, text, _ := strings.Cut(errnoText(errno), "] ")
+	case errors.As(err, &errno):
+		msg := []rune(errno.Error())
+		msg[0] = unicode.ToUpper(msg[0])
+		text := string(msg)
 		detail = fmt.Sprintf("did not answer at %s (%s)", host, text)
 	default:
-		detail = fmt.Sprintf("could not be reached at %s (%s)", host, cause)
+		detail = fmt.Sprintf("could not be reached at %s (%s)", host, err)
 	}
 	return detail + "; check the endpoint and network access"
 }
@@ -268,25 +227,12 @@ func decodeReplace(b []byte) string {
 // original: a gateway may hand back the upstream body as a hex blob.
 func DecodeHexBodies(detail string) string {
 	for _, m := range sdkBytes.FindAllStringSubmatch(detail, -1) {
-		raw := make([]byte, len(m[1])/2)
-		for i := range raw {
-			raw[i] = unhex(m[1][2*i])<<4 | unhex(m[1][2*i+1])
-		}
+		raw, _ := hex.DecodeString(m[1]) // sdkBytes matches complete hex pairs.
 		if text := decodeReplace(raw); text != "" {
 			detail = detail + " " + text
 		}
 	}
 	return detail
-}
-
-func unhex(c byte) byte {
-	switch {
-	case c >= 'a':
-		return c - 'a' + 10
-	case c >= 'A':
-		return c - 'A' + 10
-	}
-	return c - '0'
 }
 
 // APIURL is the one join of a base with a /v1 path (#563 — util's and the
@@ -316,17 +262,6 @@ func APIURL(base, path string) string {
 }
 
 var versionSuffix = regexp.MustCompile(`(?i)/v[0-9]+$`)
-
-func payload(nChars int) string {
-	var sb strings.Builder
-	n := 0
-	for i := 0; n < nChars; i++ {
-		s := fmt.Sprintf("The quick brown fox jumps over the lazy dog number %d. ", i)
-		sb.WriteString(s)
-		n += len(s)
-	}
-	return sb.String()
-}
 
 func pad(s string, width int) string {
 	if n := cells(s); n < width {

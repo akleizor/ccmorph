@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
-	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util"
@@ -304,20 +303,12 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		// for the model it carries — a 1M claude model is sent under its [1m]
 		// send id, and the launch keys this lookup by that id (runLaunch), so
 		// doctor asks the resolver's own rule for it in place, as the launch's
-		// model-window --fields does — else the profile's own default (#449).
+		// window lookup does — else the profile's own default (#449).
 		effortModel := savedModel
 		if strings.HasPrefix(effortModel, "claude-") &&
 			(typ == "provider" || (typ == "apikey" && !util.NativeBase(base))) {
-			// The launch's model-window read migrates legacy state first; doctor
-			// asks the resolver in place (#449), so it must move that state
-			// forward itself or key the lookup by an id the launch would have
-			// replaced (#556). The context half alone: doctor is otherwise
-			// read-only, so it never moves credentials. A failed migration leaves
-			// the saved spelling, as it leaves the launch's requested model.
-			if l.migrateContextState() {
-				if send := ctxwindow.LoadInputs(l.conf(name)).Resolve(effortModel).SendID; send != "" {
-					effortModel = send
-				}
+			if send := l.modelWindow(name, effortModel).SendID; send != "" {
+				effortModel = send
 			}
 		}
 		switch effort := l.savedEffort(name, effortModel); effort {

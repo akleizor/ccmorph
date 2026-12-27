@@ -410,7 +410,8 @@ func (l *launcher) probeNudge(name string) {
 	if err != nil {
 		f, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	}
-	cmd := exec.Command(bin, "context-probe", "--declared-only", "--profile", name, "--deadline", "30")
+	cmd := exec.Command(bin, "cli", "models", "probe", "--declared-only", "--profile", name, "--deadline", "30")
+	cmd.Env = append(os.Environ(), l.handoff()...)
 	cmd.Stdout, cmd.Stderr = f, f
 	if cmd.Start() == nil {
 		l.mu.Lock()

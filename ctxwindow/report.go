@@ -1,10 +1,14 @@
 package ctxwindow
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -121,14 +125,12 @@ func ReportUnresolved(w io.Writer, profile string, models []string) {
 	model := "<model>"
 	if len(models) == 1 {
 		free := "    ccmorph models context " + profile + " " + models[0] + " <tokens>"
-		paid := "    ccmorph models probe " + profile + " --model " + models[0] + " --allow-inference"
-		if cells(free) <= reportWidth && cells(paid) <= reportWidth {
+		if cells(free) <= reportWidth {
 			model = models[0]
 		}
 	}
 	wrapLine(w, "ccmorph models context "+profile+" "+model+" <tokens>", "    ", "      ")
-	wrapLine(w, "To measure a size (sends one large prompt, may be billed):", "  ", "  ")
-	wrapLine(w, "ccmorph models probe "+profile+" --model "+model+" --allow-inference", "    ", "      ")
+
 }
 
 // reportNotes prints the notes every tried profile collected, in the report's
@@ -225,4 +227,104 @@ func reportProfiles(w io.Writer, tried []string, notes []Note, sized, checked ma
 		}
 		wrapLine(w, profile+": found no models to look up.", "", "  ")
 	}
+}
+
+// NoProfilesMsg is shared by discovery and other profile commands.
+const NoProfilesMsg = "No profiles yet — run: ccmorph add <name>"
+
+// Finish reports the result and saves it unless this is a check. The save
+// shares the discovery deadline, including time waiting on profile locks.
+func (result Run) Finish(sigctx context.Context, checkOnly bool, stdout, errw io.Writer) int {
+	tried, notes := result.Profiles, result.Notes
+	if len(tried) == 0 {
+		if len(confScan(StateDir())) == 0 {
+			fmt.Fprintln(errw, NoProfilesMsg)
+		} else {
+			fmt.Fprintln(errw, "Nothing to probe.")
+		}
+		return 0
+	}
+	if sigctx.Err() != nil {
+		reportNotes(errw, tried, notes)
+		return 130
+	}
+	baseline := result.Baseline
+	unknown := slices.ContainsFunc(notes, func(n Note) bool { return n.Reason == Unresolved })
+
+	// A profile is sized when it has at least one window to save; one with none
+	// still gets its own group in the report.
+	sized := map[string]int{}
+	for scoped := range result.Values {
+		profile, _, _ := strings.Cut(scoped, ":")
+		sized[profile]++
+	}
+
+	if len(result.Values) == 0 {
+		reportProfiles(errw, tried, notes, sized, nil)
+		// A model with no size is a result: it runs at Claude Code's default.
+		// A note that Failed means the lookup itself broke, and that is exit 1.
+		for _, n := range notes {
+			if n.Failed {
+				return 1
+			}
+		}
+		return 0
+	}
+
+	if checkOnly {
+		changed := map[string]int{}
+		for _, k := range slices.Sorted(maps.Keys(result.Values)) {
+			v := result.Values[k]
+			if b, ok := baseline[k]; !ok || b != v {
+				before := "None"
+				if ok {
+					before = fmt.Sprint(b)
+				}
+				fmt.Fprintf(stdout, "DRIFT %s: %s -> %d\n", k, before, v)
+				profile, _, _ := strings.Cut(k, ":")
+				changed[profile]++
+			}
+		}
+		if len(changed) == 0 && !unknown {
+			fmt.Fprintln(stdout, "No context-limit changes found.")
+		}
+		reportProfiles(errw, tried, notes, sized, changed)
+		switch {
+		case len(changed) > 0:
+			return 2
+		case unknown:
+			return 1
+		}
+		return 0
+	}
+
+	remaining := result.deadline - time.Since(result.started).Seconds()
+	if remaining <= 0 {
+		reportNotes(errw, tried, notes)
+		fmt.Fprintln(errw, "deadline reached before profile write; existing values left unchanged")
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(sigctx, time.Duration(remaining*float64(time.Second)))
+	defer cancel()
+	committed, cut := Commit(ctx, result.Values, baseline, result.Identities, result.Sources)
+	if sigctx.Err() != nil {
+		reportNotes(errw, tried, notes)
+		fmt.Fprintln(errw, "interrupted; completed profile updates were kept")
+		return 130
+	}
+	if cut {
+		reportNotes(errw, tried, notes)
+		fmt.Fprintln(errw, "Save deadline reached; completed profile updates were kept, and no partial files were written.")
+		return 1
+	}
+	// What happened, THEN what is still open and how to close it.
+	reportProfiles(errw, tried, notes, sized, nil)
+	// A run that sized something keeps the exit it had: unsized models are
+	// reported, but only a run that found no sizes at all (above) treats them
+	// as the result rather than an unfinished lookup. A failed save is a
+	// failure either way.
+	if committed != 0 || unknown {
+		return 1
+	}
+	return 0
 }

@@ -132,9 +132,9 @@ add-on) run it the same way, under that name. No zsh library ships: the tests so
 The repository and the installed copy under `~/.config/ccmorph` share one layout:
 `bin/ccmorph` (the command, a link to the core), `libexec/`
 (Go binaries `ccmorph-core` and `ccmorph-driver-agy`, built by `make shim` from `cmd/`);
-`ccmorph-core <cli|launch|adapter|translator|shim|settings-compose|model-window|context-probe|quota|usage-export|util>`
+`ccmorph-core <cli|launch|adapter|translator|shim|settings-compose|quota|usage-export|util>`
 is the one binary every launch, install and zsh caller runs;
-`model-window` and `context-probe` are one Go package, `ctxwindow/`;
+the CLI calls `ctxwindow/` directly for context discovery and resolution;
 `ccmorph-core shim` is the standalone stock shim, for a script that runs it directly.
 The install is recognized by its `libexec/`: the command finds it beside itself.
 No Python runs in the core or the usage export: `python3` is needed only by the Remote Control launcher in `addons/remote-control/`. `share/` holds data (
@@ -192,7 +192,7 @@ whole-file rewrite ccmorph makes of the profile's `config.json` or `.claude.json
 answers) or, by the picker, of its settings layer
 holds it exclusively from its read to its rename. A conf from before this
 split still carrying an inline `context_discovered=`
-line is read as before and moved out by the next migration. On macOS a new
+line is read in place until the next discovery save writes the sidecar. On macOS a new
 API-key profile stores its key in the login keychain (service `ccmorph`) when
 `add` saves it, and keeps the mode-`0600` conf if that fails; plain `api_key` and
 `token` values already in a conf move there on first use. The conf keeps
@@ -215,33 +215,19 @@ per type, the `env.` allowlist, and the removed keys that report themselves and 
 ignored. Unknown keys and wrong-type keys refuse the profile. `profile.conf.example`
 is the same contract in human form: what it names must load, and every accepted key
 must appear in it, both pinned by `test_the_profile_template_is_a_valid_conf_naming_every_key`.
-Ordering is separate and has one owner: `CONF_SECTIONS` with `canonical_conf()` in
-model-window. Every writer goes through it — `replace_fields` for `context_discovered`
-and `context_window.<model>`, and `util config-store` for model, effort, mappings and
+`ctxwindow.CanonicalConf` owns key ordering. Every writer uses it, including
+`ctxwindow.SetContext` for `context_window.<model>` and `util config-store` for model, effort, mappings and
 a first configure — so a file rewritten by any of them comes out in the same five
 sections (connection, model choice, behaviour, context, machine-written state),
 regardless of how it was hand-edited. Comments travel with the key line below them,
 and a line the layout does not know keeps its place after the known ones.
-
-**Migration off the legacy shared registry runs automatically.** `model-window
---migrate` looks for a legacy `model-registry` file and per-profile
-`cache/context-window` files; `install.sh` invokes it on every install/upgrade,
-and the CLI's state migration (`cli/main.go`) invokes it again from the CLI path the
-first time it sees leftover legacy state (so a host that skips reinstalling still
-gets migrated on next use). A row scoped to a profile (`<profile>:<model>`)
-migrates straight into that profile's `context_discovered`. An unscoped legacy
-row has no route provenance of its own — it is attributed to a profile only when
-that profile's own `cache/context-window` corroborates it; otherwise it is left
-in the archived legacy file rather than guessed into a profile it might not
-belong to. Migrated source files are never deleted, only renamed to `.migrated`
-(numbered on collision), so a mis-migration is always recoverable by hand.
 
 ### One state root, and the overrides that must reach all of it
 
 The state root is `$CCMORPH_STATE_DIR`, else `$XDG_CONFIG_HOME/ccmorph`, else
 `~/.config/ccmorph`. Profile runtime state is `profiles/<name>` **under that
 root**, not a sibling of `~/.claude`. Both overrides therefore mean what they
-say: every reader — launcher, adapter, and context migration — derives the
+say: every reader — launcher, adapter, and context resolver — derives the
 profile directory from the same root. Overrides select a location; changing one
 after migration does not move an existing state tree. A hardcoded
 `~/.claude-profiles` silently ignored both, which is
@@ -279,11 +265,6 @@ concurrent launches cannot both move the same directory. Its rules:
 Unaffected: native `~/.claude` and the shared harness layer symlinked into it.
 Each profile's secure storage follows its own `CLAUDE_CONFIG_DIR` (§2).
 Uninstall retains profile state, as before.
-
-Context migration (`model-window`) reads its per-profile `cache/context-window`
-files from the new root, and falls back to the legacy root only when the new one
-does not exist and no explicit `CCMORPH_PROFILE_DIRS` was given — legacy cache
-recovery must still work on a host whose profile move has not happened yet.
 
 | Type | What it sets | Backend |
 |---|---|---|
@@ -524,10 +505,7 @@ evaluate is named and skipped, never run. Help, version and doctor skip the file
 is gitignored and never ships — it is the single seam where a host's own tooling
 opts into optional behavior without the product carrying any knowledge of that
 tooling. Host opt-ins via `local.sh`: `CCMORPH_PRELAUNCH`, naming an executable
-to run before launch. Legacy context migration reads `model-registry` or
-`model-registry.conf` under the state root. Profile caches live under that same
-root's `profiles/` directory, with recovery from the old `~/.claude-profiles`
-location retained when the new directory does not exist.
+to run before launch.
 A fresh install has no `local.sh`, every opt-in defaults off, and no tracked
 source names this host's layout; `test_source_carries_no_host_specific_defaults`
 pins that. A hardcoded institution path in shipped code is contamination; an
@@ -596,7 +574,7 @@ profile and nothing else. No change to `codex` or `gateway`, no new service.
 3. Nothing. `_ccm_launch_window` reads `num_ctx` from the endpoint's own
    `/api/show` at launch, so an authored copy could only drift from it.
 4. Nothing else required — an unprobed tag is clamped to Claude Code's 200,000
-   default. Optionally, the internal model-window resolver records
+   default. Optionally, the context resolver records
    a manual `context_window.<tag>` override in that profile's `.conf` ahead of
    any glob a discovered entry might match.
 
@@ -612,7 +590,7 @@ dial is a separate product: it starts a local CONNECT proxy, and the caller runs
 
 ccmorph's whole duty is to pass that ambient value through **unchanged** —
 `HTTPS_PROXY`, `https_proxy` and `NO_PROXY` reach the Claude child, the adapter,
-`ccmorph-core adapter`'s built-in translator, model listing, and `ccmorph-core context-probe`
+`ccmorph-core adapter`'s built-in translator, model listing, and `ccmorph models probe`
 exactly as exported; a `settings.json` spelling of any proxy URL or `NO_PROXY`/`no_proxy`
 var is stripped on projection so it never overrides what the launch exported. `HTTPS_PROXY` is deliberately absent from
 `ProfileEnv`, so [the launch sweep](#the-env-lists-and-the-sweep)
@@ -1271,11 +1249,11 @@ So on one profile a `claude-*` model and a routed model get different windows fr
 the same config, and both are correct.
 
 For a routed id, the launcher reads only local data. `_ccm_launch_window`
-uses the canonical `model-window` resolver: an explicit `CLAUDE_CODE_MAX_CONTEXT_TOKENS`
+uses the canonical `ctxwindow` resolver: an explicit `CLAUDE_CODE_MAX_CONTEXT_TOKENS`
 pin wins outright; otherwise the profile's exact manual override
 (`context_window.<model>`) wins over its `context_discovered` metadata, which is
 tried by exact model id first and then by glob pattern. If no value is known
-there, `model-window` falls to `MODEL_WINDOW_ENDPOINT_JSON` (the current launch's
+there, `ctxwindow` falls to `MODEL_WINDOW_ENDPOINT_JSON` (the current launch's
 own endpoint listing), then to Claude Code's 200,000 default. There is no
 separate on-disk cache file and no cross-profile registry read — everything but
 the endpoint listing lives in the one profile's `.conf`.
@@ -1370,7 +1348,7 @@ nothing in Claude Code knows the real ceiling. `window ≤ ceiling` is sufficien
 
 Launch uses a manual profile/model override when configured, then the profile's
 own `context_discovered` metadata. Before the picker projection, launch hands the
-`/v1/models` listing it already fetched to `ccmorph-core context-probe --listing-stdin`,
+`/v1/models` listing it already fetched to `ctxwindow.SizeListing`,
 which sizes only listed models the profile has no limit for, in this order:
 
 1. the gateway's declared size in the listing;
@@ -1546,10 +1524,9 @@ default, and a switched-into model becomes exact again when explicitly
 selected for a future launch.
 
 Context limits are configuration or discovered data, never constants in the
-source. the internal model-window resolver sets or removes an
-exact manual override in the profile `.conf`. That same `.conf` also holds
-`context_discovered`, a JSON blob keyed by the profile's current route
-fingerprint that `ccmorph models probe` writes. A tier alias (`opus`, `fable`) resolves
+source. `ccmorph models context` sets or removes an exact manual override in
+the profile `.conf`. `ccmorph models probe` saves discovered sizes in
+`profiles/<name>/models.json`, keyed by the route fingerprint. A tier alias (`opus`, `fable`) resolves
 through the profile's own `ANTHROPIC_DEFAULT_<TIER>_MODEL` to the model that
 actually answers. No schema bound, budget or window lives in `ccmorph.sh`
 either — a value outside Claude Code's own bounds on the setting
@@ -1558,27 +1535,15 @@ only pretend to guard it.
 `test_no_context_window_is_written_into_the_source` fails the build if a window
 literal reappears.
 
-`ccmorph models probe <account>` is metadata-only by default. It spends 0 inference
+`ccmorph models probe <account>` is metadata-only. It spends 0 inference
 tokens, runs under a 30s whole-run deadline with `min(1s, 10%)` reserved for
 cleanup, and records positive integer gateway fields even when their values are
-equal. It preserves an existing discovered value for a model already known on
-the current route; if the listing now states a
-different value for that same profile/model, `context_discovered` records a note and
-waits for explicit retest rather than guessing which value is right. A route
+equal. A new declaration supersedes a catalogue estimate. If it conflicts
+with a saved gateway limit, the report names both and keeps the saved limit.
+A route
 change (endpoint or credential) invalidates the whole
 `context_discovered` blob for that profile, so stale data from a retired route
 can never masquerade as proof for the new one.
-
-Inference probing is a paid last resort: `ccmorph models probe <account> --model <id>
---allow-inference` requires a single profile/model pair, skips already known
-windows unless `--probe-all` is also set, and uses a 10s per-wait
-`--probe-timeout` by default (each socket wait, not the whole exchange; the run's
-`--deadline` bounds the total). `--bisect` additionally enables hidden-ceiling
-search and requires `--allow-inference`; only an actual context overflow counts
-as the ceiling, not generic errors or timeouts. Rejections and timeouts are not
-guaranteed free, and the first accepted prompt itself can be billed; the request
-uses character estimates up to 6,000,000 characters, not a known token count. No
-live paid probe evidence exists for this change.
 
 ## 5b. Choosing a model
 
@@ -1646,14 +1611,14 @@ Everything else in a row is derived. Ids and names come from the endpoint as it 
 now, and **every chat-capable model it serves is offered, probed or not**. A row used to
 require a ceiling — from the endpoint's declaration or from discovered data — and was
 dropped otherwise, so as never to promise headroom a model lacks. That reasoning was
-inverted: with no window, `model-window` falls to its last rung and the session gets Claude
+inverted: with no window, `ctxwindow` falls to its last rung and the session gets Claude
 Code's 200,000, the *smallest* budget available, so such a row under-promises and cannot
 overflow. What the gate cost was every model added since the last successful probe,
 and every model whose provider refuses the probe at all — a permanent condition, not a
 temporary gap. Probed on one gateway 2026-09-08: **43 served, 30 offered**; four models
 were invisible for having no discovered entry, and one for having an entry bound to a
 different
-route. Existence is the endpoint's fact, capacity is `model-window`'s, and fusing the two
+route. Existence is the endpoint's fact, capacity is `ctxwindow`'s, and fusing the two
 questions into one `if` answered neither. A model whose window is genuinely too small to
 compact remains selectable and is handled downstream, where the real budget is known: the
 live launch advisory names it, and `CCMORPH_WITHHOLD_FATAL=1` removes it from that session
@@ -1731,8 +1696,8 @@ effort variants (`GPT 5.6 Sol (xhigh)`), gateway its own set (`glm-5.2`), each t
 with the profile's route. The label is the bare model name — a `· 700k` suffix went
 stale the day a route was reprobed, and the session budgets the real window
 engine-side anyway. `availableModels` is written from the endpoint inventory, not the
-discovered-window data, so newly served chat-capable models are selectable before any paid
-ceiling probe. Known sub-trigger models are still named by that invariant check, and
+discovered-window data, so newly served chat-capable models are selectable even
+without a known limit. Known sub-trigger models are still named by that invariant check, and
 `CCMORPH_WITHHOLD_FATAL=1` can remove them from that launch's generated settings.
 
 ### Hiding the models the profile cannot serve
@@ -2326,7 +2291,7 @@ compatibility.
 | No launch preflight for a plain proxy | An adapter profile fails loudly (`adapter for 'gateway' did not become ready`). A plain `proxy` profile never checks its endpoint, so a down backend first appears as a mid-session API error. Low severity: the brew `:<translator-port>` plist carries `KeepAlive: true`, so launchd restarts it — the gap is the error message, not availability. |
 | Mid-session `408` | `stream disconnected before completion` appears intermittently on the gpt route. A fault-injection proxy exists; Claude Code's recovery behaviour is uncharacterised. |
 | Forced summarisation compact | Never observed. Context would not grow past 47k against the windows in use. |
-| The invariant check is only as current as the last probe | `_ccm_invariant_warn` — reached from a launch through `_ccm_launch_diagnostics` — compares each offered model against the profile's own `context_discovered` data at launch, so a widened allowlist is caught. What it cannot catch is a ceiling that changed since it was last discovered, or a model that was never discovered at all — an unknown id is passed over rather than flagged, on the grounds that a check which cries wolf gets ignored. Refresh metadata with `ccmorph models probe <account>`; use `--allow-inference` only as an explicit paid last resort. |
+| The invariant check is only as current as the last probe | `_ccm_invariant_warn` — reached from a launch through `_ccm_launch_diagnostics` — compares each offered model against the profile's own `context_discovered` data at launch, so a widened allowlist is caught. What it cannot catch is a ceiling that changed since it was last discovered, or a model that was never discovered at all — an unknown id is passed over rather than flagged, on the grounds that a check which cries wolf gets ignored. Refresh metadata with `ccmorph models probe <account>`. |
 
 ## 8. Re-verifying any claim here
 

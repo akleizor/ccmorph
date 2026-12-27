@@ -3,7 +3,6 @@ package ctxwindow
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -106,8 +104,8 @@ func stubCore(t *testing.T, dir, body string) {
 // stubs replaces the discovery seams; restore is automatic.
 func stubs(t *testing.T, env func(string) (map[string]string, error), list func(base string) ([]string, map[string]int64, []obj, error)) {
 	t.Helper()
-	oe, ol, op, os_ := ccmorphEnv, listModelsFn, priorWalk, routeStop
-	t.Cleanup(func() { ccmorphEnv, listModelsFn, priorWalk, routeStop = oe, ol, op, os_ })
+	oe, ol, os_ := ccmorphEnv, listModelsFn, routeStop
+	t.Cleanup(func() { ccmorphEnv, listModelsFn, routeStop = oe, ol, os_ })
 	ccmorphEnv = func(ctx context.Context, p string) (map[string]string, error) { return env(p) }
 	listModelsFn = func(ctx context.Context, base, key string, timeout time.Duration, op Opener) ([]string, map[string]int64, []obj, error) {
 		ids, sizes, rows, err := list(base)
@@ -167,107 +165,46 @@ func TestWhyUnreachable(t *testing.T) {
 	if !strings.Contains(denied, "HTTP 403") || !strings.Contains(denied, "access") {
 		t.Fatal(denied)
 	}
-	to := WhyUnreachable(&URLError{context.DeadlineExceeded}, "https://gw")
+	to := WhyUnreachable(context.DeadlineExceeded, "https://gw")
 	if !strings.Contains(to, "did not answer at gw") || strings.Contains(to, "URLError") || len(to) >= 150 {
 		t.Fatal(to)
 	}
-	if got := WhyUnreachable(&URLError{&net.DNSError{Name: "x"}}, "https://gw/api"); got != "could not resolve gw (DNS); check the endpoint and network access" {
+	if got := WhyUnreachable(&net.DNSError{Name: "x"}, "https://gw/api"); got != "could not resolve gw (DNS); check the endpoint and network access" {
 		t.Fatal(got)
 	}
 	if got := WhyUnreachable(errors.New("boom"), "https://gw"); got != "could not be reached at gw (boom); check the endpoint and network access" {
 		t.Fatal(got)
 	}
-	refused := &URLError{&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}}
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
 	if got := WhyUnreachable(refused, "https://gw"); got != "did not answer at gw (Connection refused); check the endpoint and network access" {
 		t.Fatalf("errno branch: %q", got)
 	}
 }
 
-// Python: test_partial_probe_failure_prints_its_reason, ClaudeModelsAreProbed,
-// test_declared_models_are_recorded_without_probing, test_direct_discovery_default_never_builds_or_sends_a_prompt.
-func TestProbeAllModes(t *testing.T) {
+func TestProbeUsesDeclaredSizes(t *testing.T) {
 	state(t)
 	stubs(t, okEnv, func(string) ([]string, map[string]int64, []obj, error) {
 		return []string{"a", "b", "c"}, map[string]int64{"a": 128000, "b": 1000000}, nil, nil
 	})
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { return map[string]int64{}, map[string]obj{} }
-	var probed []string
-	oldProbe, oldPayload := probeFn, payloadFn
-	t.Cleanup(func() { probeFn, payloadFn = oldProbe, oldPayload })
-	probeFn = func(ctx context.Context, base, key, model, blob string, timeout time.Duration, op Opener, bisect int) ProbeResult {
-		probed = append(probed, model)
-		return ProbeResult{"anthropic:declared", 700000, ""}
-	}
-	payloadFn = func(int) string { t.Fatal("a metadata-only run built a prompt"); return "" }
-	captureStderr(t)
-
 	r := ProbeAll(context.Background(), []string{"gw"}, DefaultOptions())
-	eq(t, vals(r), map[string]int64{"gw:a": 128000, "gw:b": 1000000})
-	if len(probed) != 0 || !hasNote(r, Unresolved) {
-		t.Fatal("declared models must not be probed; c is unresolved")
-	}
-
-	payloadFn = func(int) string { return "blob" }
-	o := DefaultOptions()
-	o.Mode = "probe-all"
-	r = ProbeAll(context.Background(), []string{"gw"}, o)
-	eq(t, vals(r), map[string]int64{"gw:a": 700000, "gw:b": 700000, "gw:c": 700000}) // claude-* and gpt-* alike are probed
-	if len(probed) != 3 {
-		t.Fatal(probed)
-	}
-}
-
-// GH-371/#449: a probe failure is shown once. ProbeAll's progress row names the
-// model and the kind; the note itself is the report's, and printing it under
-// the row as well made one report carry the same sentence twice.
-func TestProbeFailureReasonIsPrinted(t *testing.T) {
-	dir := state(t)
-	put(t, filepath.Join(dir, "gw.conf"), "type=apikey\napi_key=k\n")
-	stubs(t, okEnv, func(string) ([]string, map[string]int64, []obj, error) {
-		return []string{"known", "failed"}, map[string]int64{"known": 300000}, nil, nil
-	})
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { return nil, nil }
-	oldProbe := probeFn
-	t.Cleanup(func() { probeFn = oldProbe })
-	probeFn = func(ctx context.Context, base, key, model, blob string, timeout time.Duration, op Opener, bisect int) ProbeResult {
-		return ProbeResult{"anthropic:error", 0, "gateway timed out"}
-	}
-	out := captureStderr(t)
-	o := DefaultOptions()
-	o.Mode = "auto"
-	r := ProbeAll(context.Background(), []string{"gw"}, o)
-	var report bytes.Buffer
-	reportProfiles(&report, []string{"gw"}, r.Notes, nil, nil)
-	if n := strings.Count(out.String()+report.String(), "gateway timed out"); n != 1 {
-		t.Fatalf("the failure's note is printed %d times, want once:\n%s\n%s", n, out.String(), report.String())
-	}
-	if !strings.Contains(out.String(), "paid probe enabled") {
-		t.Errorf("the cost warning must still print:\n%s", out.String())
-	}
-	if !strings.Contains(out.String(), "failed") || !strings.Contains(out.String(), "anthropic:error") {
-		t.Errorf("the progress row must still name the model and the kind:\n%s", out.String())
-	}
-	if !strings.Contains(report.String(), "gw: failed: gateway timed out") {
-		t.Errorf("the report must carry the failure's note:\n%s", report.String())
+	eq(t, r.Values, map[string]int64{"gw:a": 128000, "gw:b": 1000000})
+	if !hasNote(r, Unresolved) {
+		t.Fatal(r.Notes)
 	}
 }
 
 // Python: RouteScopedMetadata + cached_readings_survive_lower_metadata.
 func TestBaselineIsScopedAndCachedReadingsSurvive(t *testing.T) {
-	state(t)
+	dir := state(t)
+	put(t, filepath.Join(dir, "gw.conf"), "type=apikey\n")
+	save("gw", one("a", 1000000))
 	stubs(t, okEnv, func(string) ([]string, map[string]int64, []obj, error) {
 		return []string{"a"}, map[string]int64{"a": 200000}, nil, nil
 	})
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { return map[string]int64{"a": 1000000}, nil }
+
 	eq(t, vals(ProbeAll(context.Background(), []string{"other"}, DefaultOptions())), map[string]int64{"other:a": 200000})
 
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { return map[string]int64{"gw:a": 1000000}, nil }
-	probeFn = func(ctx context.Context, base, key, model, blob string, timeout time.Duration, op Opener, bisect int) ProbeResult {
-		t.Fatal("a cached reading was spent again")
-		return ProbeResult{}
-	}
 	o := DefaultOptions()
-	o.Mode = "auto"
 	captureStderr(t)
 	eq(t, vals(ProbeAll(context.Background(), []string{"gw"}, o)), map[string]int64{"gw:a": 1000000})
 }
@@ -283,7 +220,7 @@ func TestOneDeadlineCoversEveryPhase(t *testing.T) {
 			}, func(string) ([]string, map[string]int64, []obj, error) {
 				return []string{"a"}, map[string]int64{"a": 123000}, nil, nil
 			})
-			priorWalk = func([]string) (map[string]int64, map[string]obj) { return nil, nil }
+
 			ctxEnv, ctxList, ctxStop := ccmorphEnv, listModelsFn, routeStop
 			switch phase {
 			case "ccmorph_env":
@@ -320,7 +257,7 @@ func TestDeadlineDuringCleanupKeepsValuesAndTriesCleanup(t *testing.T) {
 	}, func(string) ([]string, map[string]int64, []obj, error) {
 		return []string{"a"}, map[string]int64{"a": 123000}, nil, nil
 	})
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { return nil, nil }
+
 	var stops []string
 	routeStop = func(ctx context.Context, h string) { stops = append(stops, h); panic(runDeadline{}) }
 	captureStderr(t)
@@ -360,7 +297,7 @@ func TestCancelInsideRouteStopStillRetiresTheRoute(t *testing.T) {
 	}, func(string) ([]string, map[string]int64, []obj, error) {
 		return []string{"a"}, map[string]int64{"a": 123000}, nil, nil
 	})
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { return nil, nil }
+
 	parent, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	routeStop = func(ctx context.Context, h string) { cancel(); realStop(ctx, h) }
@@ -372,38 +309,19 @@ func TestCancelInsideRouteStopStillRetiresTheRoute(t *testing.T) {
 	}
 }
 
-// GH-554: #449 moved a failed probe's note from the inline print into the
-// report, but a Ctrl-C leaves before the report: every note the run had
-// collected was lost, with only "interrupted" left. The probe fails first; the
-// route stop then sends the Ctrl-C the probe catches, and waits until the run
-// has seen it, so the exit is the one a person's Ctrl-C takes.
+// GH-554: interrupted runs still report failures seen before route cleanup.
 func TestCancelAfterAFailedProbeStillPrintsItsNote(t *testing.T) {
-	dir := state(t)
-	put(t, filepath.Join(dir, "gw.conf"), "type=apikey\napi_key=k\n")
+	state(t)
 	stubs(t, okEnv, func(string) ([]string, map[string]int64, []obj, error) {
-		return []string{"failed"}, nil, nil, nil
+		return nil, nil, nil, context.DeadlineExceeded
 	})
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { return nil, nil }
-	oldProbe, oldPayload := probeFn, payloadFn
-	t.Cleanup(func() { probeFn, payloadFn = oldProbe, oldPayload })
-	payloadFn = func(int) string { return "blob" }
-	probeFn = func(context.Context, string, string, string, string, time.Duration, Opener, int) ProbeResult {
-		return ProbeResult{"anthropic:error", 0, "gateway timed out"}
-	}
-	routeStop = func(ctx context.Context, h string) {
-		if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
-			t.Fatal(err)
-		}
-		<-ctx.Done()
-	}
-	var out, errb bytes.Buffer
-	code := ProbeMain([]string{"--profile", "gw", "--model", "failed", "--allow-inference"},
-		strings.NewReader(""), &out, &errb)
-	if code != 130 {
-		t.Fatalf("exit %d, want 130:\n%s", code, errb.String())
-	}
-	if !strings.Contains(errb.String(), "gw: failed: gateway timed out") {
-		t.Fatalf("a cancelled run lost the note it had collected:\n%s", errb.String())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	routeStop = func(context.Context, string) { cancel() }
+	var errb bytes.Buffer
+	code := ProbeAll(ctx, []string{"gw"}, DefaultOptions()).Finish(ctx, false, io.Discard, &errb)
+	if code != 130 || !strings.Contains(errb.String(), "timed out") {
+		t.Fatalf("exit %d: %s", code, errb.String())
 	}
 }
 
@@ -417,7 +335,7 @@ func TestHeldProfileLockCannotOutliveTheDeadline(t *testing.T) {
 	stubs(t, okEnv, func(string) ([]string, map[string]int64, []obj, error) {
 		return []string{"known"}, map[string]int64{"known": 922000}, nil, nil
 	})
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { return map[string]int64{}, nil }
+
 	lockFile, err := lockPath(filepath.Join(dir, "gw.conf"))
 	if err != nil {
 		t.Fatal(err)
@@ -430,10 +348,13 @@ func TestHeldProfileLockCannotOutliveTheDeadline(t *testing.T) {
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	var out, errb bytes.Buffer
+	var out bytes.Buffer
+	errw := captureStderr(t)
 	done := make(chan int, 1)
 	go func() {
-		done <- ProbeMain([]string{"--profile", "gw", "--deadline", "0.5"}, strings.NewReader(""), &out, &errb)
+		opts := DefaultOptions()
+		opts.Deadline = 0.5
+		done <- ProbeAll(context.Background(), []string{"gw"}, opts).Finish(context.Background(), false, &out, errw)
 	}()
 	var code int
 	select {
@@ -441,10 +362,10 @@ func TestHeldProfileLockCannotOutliveTheDeadline(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 		<-done
-		t.Fatal("kind 16: the registry run outlived its 0.5s deadline behind a held lock — a blocking profile lock waits past the deadline the caller honours only between steps; fix: pass the probe's context into the nonblocking lock loop and refuse the save at ctx.Done")
+		t.Fatal("kind 16: discovery outlived its 0.5s deadline behind a held lock — a blocking profile lock waits past the deadline the caller honours only between steps; fix: pass the probe's context into the nonblocking lock loop and refuse the save at ctx.Done")
 	}
-	if code != 1 || !strings.Contains(errb.String(), "Save deadline reached") {
-		t.Fatalf("kind 16: code %d stderr %q — a held profile lock must end the save at --deadline with exit 1 and a named deadline, not block or write late; fix: poll the profile lock nonblocking against the probe's context and write nothing after expiry", code, errb.String())
+	if code != 1 || !strings.Contains(errw.String(), "Save deadline reached") {
+		t.Fatalf("kind 16: code %d stderr %q — a held profile lock must end the save at --deadline with exit 1 and a named deadline, not block or write late; fix: poll the profile lock nonblocking against the probe's context and write nothing after expiry", code, errw.String())
 	}
 	if _, fields, _ := ReadConf(filepath.Join(dir, "gw.conf")); fields["context_discovered"] != "" {
 		t.Fatal("kind 16: a value was written past the deadline — the lock wait outlived --deadline and the save still ran; fix: cancel the nonblocking lock loop at ctx.Done and skip the write once the deadline has passed")
@@ -458,7 +379,7 @@ func TestScopeExclusionsAndNearMisses(t *testing.T) {
 		func(string) ([]string, map[string]int64, []obj, error) {
 			return []string{"kept", "hidden", "claude-opus-5-5", "gpt-5"}, nil, nil, nil
 		})
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { return nil, nil }
+
 	captureStderr(t)
 	r := ProbeAll(context.Background(), []string{"gw"}, DefaultOptions())
 	for _, n := range r.Notes {
@@ -467,7 +388,7 @@ func TestScopeExclusionsAndNearMisses(t *testing.T) {
 		}
 	}
 	o := DefaultOptions()
-	o.OnlySet, o.Only = true, map[string]bool{"opus-5-5": true}
+	o.Only = map[string]bool{"opus-5-5": true}
 	r = ProbeAll(context.Background(), []string{"gw"}, o)
 	if !hasNote(r, "did you mean claude-opus-5-5") {
 		t.Fatal(r.Notes)
@@ -480,7 +401,7 @@ func TestScopeExclusionsAndNearMisses(t *testing.T) {
 
 	// With the listing down, an explicit --model still reaches the catalogue.
 	listModelsFn = func(ctx context.Context, base, key string, timeout time.Duration, op Opener) ([]string, map[string]int64, []obj, error) {
-		return nil, nil, nil, &URLError{context.DeadlineExceeded}
+		return nil, nil, nil, context.DeadlineExceeded
 	}
 	os.WriteFile(filepath.Join(probeShareDir(), "x"), nil, 0) // no-op: share dir may not exist
 	put(t, filepath.Join(probeShareDir(), "model-catalogue.json"), `{"retrieved":"2026-01-01","models":{"openai/gpt-5":{"limit":{"context":400000,"input":272000}}}}`)
@@ -528,14 +449,12 @@ func TestCatalogueTagLifecycle(t *testing.T) {
 	}
 
 	// A second run with no declared size carries the value AND the tag, without refetching.
-	priorWalk = func([]string) (map[string]int64, map[string]obj) {
-		return map[string]int64{"gw:acme/solo": 100000}, map[string]obj{"gw:acme/solo": tag}
-	}
+
 	fetchJSONDict = func(context.Context, string, time.Duration) obj { t.Fatal("refetched"); return nil }
 	FetchCatalogue = func(context.Context, time.Duration) obj { t.Fatal("refetched"); return nil }
 	r = ProbeAll(context.Background(), []string{"gw"}, DefaultOptions())
 	eq(t, vals(r), map[string]int64{"gw:acme/solo": 100000})
-	if !reflect.DeepEqual(r.Sources["gw:acme/solo"], tag) {
+	if jsonString(r.Sources["gw:acme/solo"]) != jsonString(tag) {
 		t.Fatal("the tag was dropped")
 	}
 
@@ -626,7 +545,7 @@ func TestBlockedCatalogueUsesTheBundledSnapshot(t *testing.T) {
 	put(t, filepath.Join(probeShareDir(), "model-catalogue.json"),
 		`{"retrieved":"2026-09-01","models":{"openai/gpt-5":{"limit":{"context":400000,"input":272000}}}}`)
 	out := captureStderr(t)
-	cat := FetchCanonicalCatalogue(context.Background(), time.Second)
+	cat := FetchCanonicalCatalogue(context.Background(), time.Second, stderr)
 	got := CanonicalCatalogueWindow(cat, "gpt-5", "")
 	if got == nil || got.Value != 272000 || *got.Input != 272000 || *got.Context != 400000 {
 		t.Fatal(got)
@@ -751,288 +670,16 @@ func TestDecodeHexBodies(t *testing.T) {
 	if !strings.Contains(text, "prompt is too long: 2277794 tokens > 1000000 maximum") {
 		t.Fatal(text)
 	}
-	if n, ok := matchDeclared(text); !ok || n != 1_000_000 {
-		t.Fatal(n, ok)
-	}
 	for _, junk := range []string{"0x7b226", "0xzz", "no hex here", ""} {
 		_ = DecodeHexBodies(junk)
 	}
 }
 
-// Python: classify_accepted tests.
-func TestClassifyAccepted(t *testing.T) {
-	if k, v, n := ClassifyAccepted(reading{0, "model_context_window_exceeded"}, nil); k != "exceeded" || v != 0 || !strings.Contains(n, "stop_reason") {
-		t.Fatal(k, v, n)
-	}
-	if k, v, n := ClassifyAccepted(reading{131072, "end_turn"}, &reading{131010, "end_turn"}); k != "truncated" || v != 131072 || !strings.Contains(n, "plateau near 131,072") {
-		t.Fatal(k, v, n)
-	}
-	if k, v, n := ClassifyAccepted(reading{1100000, "end_turn"}, &reading{550000, "end_turn"}); k != "intact" || v != 0 || !strings.Contains(n, "at least 1,100,000") {
-		t.Fatal(k, v, n)
-	}
-	if k, v, _ := ClassifyAccepted(reading{900000, "end_turn"}, nil); k != "inconclusive" || v != 0 {
-		t.Fatal(k, v)
-	}
-	if k, _, n := ClassifyAccepted(reading{0, ""}, &reading{5, ""}); k != "inconclusive" || n != "no usable token counts reported" {
-		t.Fatal(k, n)
-	}
-}
-
-func overflowOpener(code int, body string) Opener {
-	return &fake{reply: func(Request) ([]byte, error) { return nil, httpErr(code, body) }}
-}
-
-// Python: OverLimitErrorParsing + ProbeFailuresAreExplained.
-func TestProbeReadsTheCeilingOutOfTheRefusal(t *testing.T) {
-	ctx := context.Background()
-	for _, tc := range []struct {
-		name, body string
-		want       int64
-	}{
-		{"escaped", `{"error":{"message":"prompt is too long: 1552710 tokens > 1000000 maximum"}}`, 1_000_000},
-		{"text-prefixed", `tencent 400 client error {"error":{"message":"prompt is too long: 2277794 tokens > 1000000 maximum"}}`, 1_000_000},
-		{"text-prefixed-escaped", `tencent 400 client error {"error":{"message":"prompt is too long: 2277794 tokens \u003e 1000000 maximum"}}`, 1_000_000},
-		{"nested", `{"error":{"message":"maximum context length is 131072 tokens"}}`, 131072},
-		{"wrapped", `cloudsway 400 client error {"error":{"message":"Anthropic Claude bad request: [1261][prompt is too long: 2277794 tokens > 204800 maximum]"}}`, 204800},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			op := overflowOpener(400, tc.body).(*fake)
-			r := Probe(ctx, "http://x", "k", "claude-opus-4-6", "blob", time.Second, op, 1)
-			if r.Kind != "anthropic:declared" || r.Value != tc.want {
-				t.Fatalf("%+v", r)
-			}
-			// A stated ceiling costs one request: no truncation reread, no bisect.
-			if len(op.seen) != 1 {
-				t.Fatalf("a declared ceiling needs one request; sent %d", len(op.seen))
-			}
-		})
-	}
-}
-
-func TestProbeErrorWording(t *testing.T) {
-	ctx := context.Background()
-	slow := &fake{reply: func(Request) ([]byte, error) { return nil, &URLError{context.DeadlineExceeded} }}
-	r := Probe(ctx, "https://gw", "k", "m", "blob", time.Second, slow, 0)
-	for _, want := range []string{"over-limit", "timed out", "--probe-timeout"} {
-		if !strings.Contains(r.Note, want) {
-			t.Errorf("%q missing from %q", want, r.Note)
+func TestWrappedTimeout(t *testing.T) {
+	for _, err := range []error{context.DeadlineExceeded, fmt.Errorf("wrapped: %w", context.DeadlineExceeded), os.ErrDeadlineExceeded} {
+		if !IsTimeout(err) {
+			t.Fatalf("not recognized: %v", err)
 		}
-	}
-	if strings.Contains(r.Note, "TimeoutError(") || r.Kind != "anthropic:error" {
-		t.Fatal(r)
-	}
-	// An opaque body keeps up to 300 characters, whitespace collapsed.
-	body := "no number here\n" + strings.Repeat("x ", 400)
-	r = Probe(ctx, "https://gw", "k", "m", "blob", time.Second, overflowOpener(400, body), 0)
-	if r.Kind != "anthropic:opaque" || len([]rune(r.Note)) > 300 || strings.Contains(r.Note, "\n") {
-		t.Fatal(r)
-	}
-	// 404 on both shapes is "unsupported".
-	r = Probe(ctx, "https://gw", "k", "m", "blob", time.Second, overflowOpener(404, ""), 0)
-	if r.Kind != "unsupported" || r.Note != "rejected on both shapes" {
-		t.Fatal(r)
-	}
-	// A shape mismatch moves on to the openai shape.
-	calls := 0
-	op := &fake{reply: func(r Request) ([]byte, error) {
-		calls++
-		if strings.HasSuffix(r.URL, "/v1/messages") {
-			return nil, httpErr(400, `{"error":"does not support the required API"}`)
-		}
-		return nil, httpErr(400, "maximum context length is 65536 tokens")
-	}}
-	if r := Probe(ctx, "https://gw", "k", "m", "blob", time.Second, op, 0); r.Kind != "openai:declared" || r.Value != 65536 || calls != 2 {
-		t.Fatal(r, calls)
-	}
-}
-
-// Python: ATimeoutIsNeverACeiling + ProbeErrorBoundaries + OneSenderOnePolicy.
-func TestAccepted200ClassificationAndRereadSizes(t *testing.T) {
-	ctx := context.Background()
-	var sizes []int
-	op := &fake{reply: func(r Request) ([]byte, error) {
-		sizes = append(sizes, len(r.Body))
-		if len(sizes) == 1 {
-			return []byte(`{"usage":{"input_tokens":131072},"stop_reason":"end_turn"}`), nil
-		}
-		return []byte(`{"usage":{"input_tokens":131010},"stop_reason":"end_turn"}`), nil
-	}}
-	r := Probe(ctx, "https://gw", "k", "m", strings.Repeat("a", 4000), time.Second, op, 0)
-	if r.Kind != "anthropic:truncated" || r.Value != 131072 || len(sizes) != 2 || sizes[1] >= sizes[0] {
-		t.Fatal(r, sizes)
-	}
-}
-
-func TestTimeoutIsNeverACeiling(t *testing.T) {
-	ctx := context.Background()
-	// A timed-out bisection step must report "timeout", never "refused".
-	n := 0
-	op := &fake{reply: func(r Request) ([]byte, error) {
-		n++
-		if n == 1 {
-			return nil, httpErr(400, "prompt is too long")
-		}
-		return nil, &URLError{context.DeadlineExceeded}
-	}}
-	r := Probe(ctx, "https://gw", "k", "m", strings.Repeat("x", 4_000_000), time.Second, op, 1)
-	if r.Value != 0 || !strings.HasSuffix(r.Kind, ":opaque") || !strings.Contains(r.Note, "search timed out after 1 step(s); nothing was recorded") {
-		t.Fatal(r)
-	}
-	for _, e := range []error{context.DeadlineExceeded, &URLError{context.DeadlineExceeded}, os.ErrDeadlineExceeded} {
-		if !IsTimeout(e) {
-			t.Errorf("%v not recognised", e)
-		}
-	}
-	if IsTimeout(errors.New("x")) {
-		t.Fatal("a plain error is not a timeout")
-	}
-}
-
-func TestPostSizedIsTheOneRequestBuilder(t *testing.T) {
-	var seen Request
-	op := &fake{reply: func(r Request) ([]byte, error) { seen = r; return []byte(`{"usage":{"input_tokens":7}}`), nil }}
-	doc, err := postSized(context.Background(), "https://gw/", "k", "m", "blob", "/v1/messages",
-		func(k string) [][2]string { return [][2]string{{"x-api-key", k}} }, 5*time.Second, op)
-	if err != nil || seen.URL != "https://gw/v1/messages" {
-		t.Fatal(err, seen.URL)
-	}
-	body := parse(t, string(seen.Body))
-	if n, _ := getv(body, "max_tokens").(json.Number); n != "8" {
-		t.Fatal(string(seen.Body))
-	}
-	if tokens(doc) != 7 {
-		t.Fatal(tokens(doc))
-	}
-}
-
-// Python: BisectFindsAnUnstatedCeiling + BisectSpendsAlmostNothing.
-func gateway(realLimit int, reportsTokens bool) (Sender, *[]int, *int) {
-	var calls []int
-	accepts := 0
-	return func(blob string) (string, int64) {
-		tokens := len(blob) / 4
-		calls = append(calls, tokens)
-		if tokens > realLimit {
-			return "refused", 0
-		}
-		accepts++
-		if reportsTokens {
-			return "accepted", int64(tokens)
-		}
-		return "accepted", 0
-	}, &calls, &accepts
-}
-
-func TestBisectFindsTheBoundaryAndSpendsAlmostNothing(t *testing.T) {
-	blob := strings.Repeat("x", 6_000_000)
-	send, calls, accepts := gateway(200_000, true)
-	val, note, spent := BisectCeiling(send, blob, 1000, bisectTolerance, 1, bisectMaxSteps)
-	if val > 200_000 || val < 100_000 {
-		t.Fatalf("val %d", val) // only ever understates
-	}
-	if len(*calls) > 20 || *accepts != 1 || spent != 1 {
-		t.Fatalf("calls %d accepts %d", len(*calls), *accepts)
-	}
-	if !strings.Contains(note, "reported") || !strings.Contains(note, "potentially billed") {
-		t.Fatal(note)
-	}
-	send, _, accepts = gateway(0, true)
-	if val, note, _ := BisectCeiling(send, blob, 1000, bisectTolerance, 1, bisectMaxSteps); val != 0 || *accepts != 0 || !strings.Contains(note, "no limit identified") {
-		t.Fatal(val, note)
-	}
-	send, _, _ = gateway(200_000, false)
-	if val, note, _ := BisectCeiling(send, blob, 1000, bisectTolerance, 1, bisectMaxSteps); val == 0 || !strings.Contains(note, "no token count reported") {
-		t.Fatal(val, note)
-	}
-	// Two accepts narrow further than one.
-	send, _, _ = gateway(200_000, true)
-	two, _, _ := BisectCeiling(send, blob, 1000, bisectTolerance, 2, bisectMaxSteps)
-	send, _, _ = gateway(200_000, true)
-	one, _, _ := BisectCeiling(send, blob, 1000, bisectTolerance, 1, bisectMaxSteps)
-	if two < one {
-		t.Fatal(one, two)
-	}
-	// Hitting the accept cap says the answer understates.
-	send, _, _ = gateway(500_000, true)
-	if _, note, _ := BisectCeiling(send, blob, 1000, bisectTolerance, 1, bisectMaxSteps); !strings.Contains(note, "understates") && !strings.Contains(note, "reported") {
-		t.Fatal(note)
-	}
-}
-
-func TestBisectNeverReadsATimeoutAsARefusal(t *testing.T) {
-	send := func(string) (string, int64) { return "timeout", 0 }
-	val, note, _ := BisectCeiling(send, strings.Repeat("x", 4_000_000), 1000, bisectTolerance, 1, bisectMaxSteps)
-	if val != 0 || !strings.Contains(note, "timed out") {
-		t.Fatal(val, note)
-	}
-	send = func(string) (string, int64) { return "HTTP 500: not a context-overflow refusal", 0 }
-	if val, note, _ := BisectCeiling(send, strings.Repeat("x", 4_000_000), 1000, bisectTolerance, 1, bisectMaxSteps); val != 0 || !strings.Contains(note, "search abandoned after 1 step(s)") {
-		t.Fatal(val, note)
-	}
-}
-
-// Python: InferenceDisclosesItsCost.
-func TestWarningPrecedesTheFirstPaidRequest(t *testing.T) {
-	state(t)
-	stubs(t, okEnv, func(string) ([]string, map[string]int64, []obj, error) { return []string{"m"}, nil, nil, nil })
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { return nil, nil }
-	out := captureStderr(t)
-	oldProbe := probeFn
-	t.Cleanup(func() { probeFn = oldProbe })
-	probeCalls := 0
-	probeFn = func(ctx context.Context, base, key, model, blob string, timeout time.Duration, op Opener, bisect int) ProbeResult {
-		probeCalls++
-		if !strings.Contains(out.String(), "may be billed in full") {
-			t.Fatal("the cost warning must come first")
-		}
-		return ProbeResult{"anthropic:declared", 1, ""}
-	}
-	o := DefaultOptions()
-	o.Mode = "auto"
-	ProbeAll(context.Background(), []string{"gw"}, o)
-	// The stub above can only assert anything if the run reaches it; without
-	// this witness a path that never probes passes the test having checked
-	// nothing.
-	if probeCalls == 0 {
-		t.Fatal("the auto path never reached the paid probe")
-	}
-	if !strings.Contains(out.String(), "may be billed in full") {
-		t.Fatalf("the cost warning was not printed:\n%s", out.String())
-	}
-}
-
-// GH-371: the paid-probe warning is probe output, so it wraps at 80 too; a
-// long profile and model id must not push a line past the terminal.
-func TestPaidProbeWarningFitsEightyColumns(t *testing.T) {
-	dir := state(t)
-	profile := "a_profile_with_a_rather_long_name"
-	model := strings.Repeat("m", 40)
-	put(t, filepath.Join(dir, profile+".conf"), "type=apikey\napi_key=k\n")
-	stubs(t, okEnv, func(string) ([]string, map[string]int64, []obj, error) {
-		return []string{model}, nil, nil, nil
-	})
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { return nil, nil }
-	out := captureStderr(t)
-	oldProbe := probeFn
-	t.Cleanup(func() { probeFn = oldProbe })
-	probeFn = func(ctx context.Context, base, key, model, blob string, timeout time.Duration, op Opener, bisect int) ProbeResult {
-		return ProbeResult{"anthropic:declared", 1, ""}
-	}
-	o := DefaultOptions()
-	o.Mode = "auto"
-	ProbeAll(context.Background(), []string{profile}, o)
-	for _, line := range strings.Split(strings.TrimRight(out.String(), "\n"), "\n") {
-		if n := len([]rune(line)); n > 80 {
-			t.Errorf("line of %d cells: %q", n, line)
-		}
-		if strings.TrimSpace(line) == ")" || strings.Count(line, "(") != strings.Count(line, ")") {
-			t.Errorf("line splits a bracket: %q", line)
-		}
-	}
-	text := strings.Join(strings.Fields(out.String()), " ")
-	if !strings.Contains(text, "paid probe enabled") || !strings.Contains(text, "may be billed in full") ||
-		!strings.Contains(text, "A timeout does not undo billing.") {
-		t.Errorf("warning lost its words:\n%s", out.String())
 	}
 }
 
@@ -1055,9 +702,8 @@ func TestStaleResultIsRejectedAndOtherProfileSurvives(t *testing.T) {
 	if c, _ := Commit(context.Background(), v, nil, ids, nil); c != 1 {
 		t.Fatal("the stale profile must fail the commit")
 	}
-	prior, _ := priorWalk(nil)
-	if prior["a:m"] != 500000 || prior["b:m"] != 300000 {
-		t.Fatal(prior)
+	if windowsOf("a")["m"] != 500000 || windowsOf("b")["m"] != 300000 {
+		t.Fatal("lost saved windows")
 	}
 }
 
@@ -1076,8 +722,12 @@ func TestNewModelWritePreservesExistingValuesAndManualPin(t *testing.T) {
 			t.Fatal(code)
 		}
 	}
-	prior, _ := priorWalk(nil)
-	if len(prior) != 2 || prior["a:one"] != 200000 || prior["a:two"] != 300000 || window("a", "manual").Window != 100000 {
+	_, fields, err := ReadConf(filepath.Join(dir, "a.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior := DiscoveredValues(fields)
+	if len(prior) != 2 || prior["one"] != 200000 || prior["two"] != 300000 || window("a", "manual").Window != 100000 {
 		t.Fatal(prior)
 	}
 }
@@ -1134,8 +784,7 @@ func TestOpenerUsesTheAmbientProxyAndRefusesCrossOriginRedirects(t *testing.T) {
 		t.Fatalf("same origin must follow: %v", err)
 	}
 	err = op.client.CheckRedirect(mk("http://b.example/x"), []*http.Request{mk("http://a.example/y")})
-	var cross *crossOriginError
-	if !errors.As(err, &cross) {
+	if err == nil || !strings.Contains(err.Error(), "cross-origin") {
 		t.Fatalf("cross origin must fail: %v", err)
 	}
 }
@@ -1572,7 +1221,7 @@ func TestLaunchSizesOnlyNewModelsAndRemembersMisses(t *testing.T) {
 	t.Cleanup(func() { validationWindowFn = oldV })
 	validationWindowFn = func(context.Context, string, string, string, Opener, time.Duration) (int64, bool) { return 0, true }
 	out := captureStderr(t)
-	if c := SizeListing(context.Background(), "gw", listing, "https://gw.invalid", "canary", nil); c != 0 {
+	if c := SizeListing(context.Background(), stderr, "gw", listing, "https://gw.invalid", "canary", nil); c != 0 {
 		t.Fatal(c)
 	}
 	w := windowsOf("gw")
@@ -1601,7 +1250,7 @@ func TestLaunchSizesOnlyNewModelsAndRemembersMisses(t *testing.T) {
 		t.Fatal("asked again")
 		return 0, true
 	}
-	if c := SizeListing(context.Background(), "gw", listing, "https://gw.invalid", "canary", nil); c != 0 {
+	if c := SizeListing(context.Background(), stderr, "gw", listing, "https://gw.invalid", "canary", nil); c != 0 {
 		t.Fatal(c)
 	}
 	if RecentlyMissed("2026-09-01", "2026-09-08") || !RecentlyMissed("2026-09-02", "2026-09-08") || RecentlyMissed("garbage", "2026-09-08") {
@@ -1620,7 +1269,7 @@ func TestLaunchSizesOnlyNewModelsAndRemembersMisses(t *testing.T) {
 // GH-522: the launch's sizing read opens the conf once. It used to read the
 // fields with ReadConf and then re-open the conf, re-read the sidecar and
 // re-parse the text through ProfileIdentity, only to take the identity — the
-// two-read path #485 closed for the probe and migrate readers. One read of a
+// two-read path #485 closed for discovery. One read of a
 // profile with nothing to size is all a launch may spend.
 func TestSizeListingReadsTheConfOnceIssue522(t *testing.T) {
 	dir := state(t)
@@ -1642,7 +1291,7 @@ func TestSizeListingReadsTheConfOnceIssue522(t *testing.T) {
 	}
 	// The one listed model is already sized, so the run sizes nothing and the
 	// only conf reads left are the sizing read's own.
-	if c := SizeListing(context.Background(), "gw", `{"data":[{"id":"known-model"}]}`, "", "", nil); c != 0 {
+	if c := SizeListing(context.Background(), stderr, "gw", `{"data":[{"id":"known-model"}]}`, "", "", nil); c != 0 {
 		t.Fatal(c)
 	}
 	if reads != 1 {
@@ -1697,7 +1346,7 @@ func TestSizeListingSizesUnknownModelsConcurrentlyIssue603(t *testing.T) {
 		release = make(chan struct{})
 		done := make(chan int, 1)
 		go func() {
-			done <- SizeListing(context.Background(), "gw", unknownListing(16), "https://gw.invalid", "canary", nil)
+			done <- SizeListing(context.Background(), stderr, "gw", unknownListing(16), "https://gw.invalid", "canary", nil)
 		}()
 		// Every worker is now at its validation call; one model at a time would
 		// leave exactly one there.
@@ -1743,7 +1392,7 @@ func TestSizeListingDuplicateIDsKeepListingOrderIssue603(t *testing.T) {
 	FetchCatalogue = func(context.Context, time.Duration) obj {
 		return parse(t, `{"acme":{"models":{"same":{"limit":{"input":32768}}}},"beta":{"models":{"same":{"limit":{"input":16384}}}}}`)
 	}
-	FetchCanonicalCatalogue = func(context.Context, time.Duration) obj { return obj{} }
+	FetchCanonicalCatalogue = func(context.Context, time.Duration, io.Writer) obj { return obj{} }
 	var release chan struct{}
 	validationWindowFn = func(context.Context, string, string, string, Opener, time.Duration) (int64, bool) {
 		<-release
@@ -1754,7 +1403,7 @@ func TestSizeListingDuplicateIDsKeepListingOrderIssue603(t *testing.T) {
 		release = make(chan struct{}) // made in the bubble, as synctest requires
 		done := make(chan int, 1)
 		go func() {
-			done <- SizeListing(context.Background(), "gw",
+			done <- SizeListing(context.Background(), stderr, "gw",
 				`{"data":[{"id":"same","owned_by":"gamma"},{"id":"same","owned_by":"acme"}]}`,
 				"https://gw.invalid", "canary", nil)
 		}()
@@ -1809,7 +1458,7 @@ func TestSizeListingUnknownModelsDoNotSerializeTheLaunchIssue603(t *testing.T) {
 	gw := &sleepingGateway{}
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
-		if c := SizeListing(context.Background(), "gw", unknownListing(16), "https://gw.invalid", "canary", gw); c != 0 {
+		if c := SizeListing(context.Background(), stderr, "gw", unknownListing(16), "https://gw.invalid", "canary", gw); c != 0 {
 			t.Fatal(c)
 		}
 		elapsed := time.Since(start)
@@ -1861,7 +1510,7 @@ func TestInternalModelIsSizedFromItsValidationRefusal(t *testing.T) {
 	}
 	// A request that never got a response — its own deadline, or the caller's
 	// cancellation — states nothing and is not an answer (#775).
-	timedOut := &fake{reply: func(Request) ([]byte, error) { return nil, &URLError{Reason: context.DeadlineExceeded} }}
+	timedOut := &fake{reply: func(Request) ([]byte, error) { return nil, context.DeadlineExceeded }}
 	if got, answered := ValidationWindow(ctx, "https://gw", "k", "m", timedOut, time.Second); got != 0 || answered {
 		t.Fatal("a timeout was recorded as an answer", got, answered)
 	}
@@ -1879,7 +1528,7 @@ func TestProviderProfileKeepsWindowsSizedThroughItsBridge(t *testing.T) {
 		return nil
 	}
 	body := `{"data":[{"id":"claude-fable-5-dd-los-6-tpg","context_length":272000}]}`
-	if c := SizeListing(context.Background(), "codex", body, "http://127.0.0.1:54321", "ephemeral", nil); c != 0 {
+	if c := SizeListing(context.Background(), stderr, "codex", body, "http://127.0.0.1:54321", "ephemeral", nil); c != 0 {
 		t.Fatal(c)
 	}
 	if w := windowsOf("codex"); len(w) != 1 || w["gpt-6-sol"] != 272000 {
@@ -1894,7 +1543,7 @@ func TestOpenRouterShapedListingNeedsNoManualNumber(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c := SizeListing(context.Background(), "or", string(fixture), "https://openrouter.ai/api", "canary", nil); c != 0 {
+	if c := SizeListing(context.Background(), stderr, "or", string(fixture), "https://openrouter.ai/api", "canary", nil); c != 0 {
 		t.Fatal(c)
 	}
 	_, fields, _ := ReadConf(filepath.Join(dir, "or.conf"))
@@ -1913,7 +1562,7 @@ func TestOpenRouterShapedListingNeedsNoManualNumber(t *testing.T) {
 	}
 }
 
-func TestListingStdinIgnoresGarbage(t *testing.T) {
+func TestSizeListingIgnoresGarbage(t *testing.T) {
 	dir := state(t)
 	put(t, filepath.Join(dir, "gw.conf"), "type=apikey\napi_key=k\n")
 	out := captureStderr(t)
@@ -1934,7 +1583,7 @@ func TestListingStdinIgnoresGarbage(t *testing.T) {
 		// along with the body by a SizeListing that never reads its argument.
 		{`{"data":[{"id":"new","max_input_tokens":500000}]}`, 500000},
 	} {
-		if c := SizeListing(context.Background(), "gw", tc.body, "", "", nil); c != 0 {
+		if c := SizeListing(context.Background(), stderr, "gw", tc.body, "", "", nil); c != 0 {
 			t.Errorf("%q: %d", tc.body, c)
 		}
 		if got := windowsOf("gw")["new"]; got != tc.want {
@@ -1952,7 +1601,7 @@ func TestListingStdinIgnoresGarbage(t *testing.T) {
 // nothing, and leaves the model unsized for the next launch to retry. A flock
 // belongs to an open file description, so a second fd is a second holder even
 // inside this process, exactly as another process's fd is.
-func TestListingStdinGivesUpOnAHeldProfileLockIssue757(t *testing.T) {
+func TestSizeListingGivesUpOnAHeldProfileLockIssue757(t *testing.T) {
 	dir := state(t)
 	conf := filepath.Join(dir, "gw.conf")
 	put(t, conf, "type=apikey\napi_key=k\n")
@@ -1975,8 +1624,9 @@ func TestListingStdinGivesUpOnAHeldProfileLockIssue757(t *testing.T) {
 	listing := `{"data":[{"id":"new","max_input_tokens":500000}]}`
 	done := make(chan int, 1)
 	go func() {
-		done <- ProbeMain([]string{"--listing-stdin", "--profile", "gw", "--deadline", "2"},
-			strings.NewReader(listing), io.Discard, io.Discard)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		done <- SizeListing(ctx, stderr, "gw", listing, "", "", nil)
 	}()
 	start := time.Now()
 	var code int
@@ -2023,7 +1673,7 @@ func (g timeoutGateway) Open(_ context.Context, r Request, _ time.Duration) ([]b
 		if g.healthy {
 			return nil, &HTTPError{400, []byte("maximum context length is 131072")}
 		}
-		return nil, &URLError{Reason: context.DeadlineExceeded}
+		return nil, context.DeadlineExceeded
 	}
 	return nil, &HTTPError{400, []byte("no window stated")}
 }
@@ -2049,7 +1699,7 @@ func TestDeadlineLeavesUnprobedModelsForTheNextLaunchIssue775(t *testing.T) {
 	// First launch: slow-model's validation requests time out while the launch
 	// context is still live, so the save runs. No clock: the fake opener reports
 	// the probe's own deadline, exactly as sameOriginClient does.
-	if c := SizeListing(context.Background(), "gw", listing, "https://gw.invalid", "canary", timeoutGateway{}); c != 0 {
+	if c := SizeListing(context.Background(), stderr, "gw", listing, "https://gw.invalid", "canary", timeoutGateway{}); c != 0 {
 		t.Fatalf("the timed-out launch exited %d", c)
 	}
 	_, fields, err := ReadConf(conf)
@@ -2065,7 +1715,7 @@ func TestDeadlineLeavesUnprobedModelsForTheNextLaunchIssue775(t *testing.T) {
 
 	// The next launch is healthy: the timed-out model is sized; the answered
 	// one stays out on its dated miss.
-	if c := SizeListing(context.Background(), "gw", listing, "https://gw.invalid", "canary", timeoutGateway{healthy: true}); c != 0 {
+	if c := SizeListing(context.Background(), stderr, "gw", listing, "https://gw.invalid", "canary", timeoutGateway{healthy: true}); c != 0 {
 		t.Fatalf("the healthy launch exited %d", c)
 	}
 	w := windowsOf("gw")
@@ -2076,7 +1726,7 @@ func TestDeadlineLeavesUnprobedModelsForTheNextLaunchIssue775(t *testing.T) {
 		t.Fatalf("the answered-unsizeable model was sized %d instead of kept out: %v", got, w)
 	}
 	// Nothing is left to ask: one size, one recent miss.
-	if c := SizeListing(context.Background(), "gw", listing, "https://gw.invalid", "canary", probeMustNotRun{t}); c != 0 {
+	if c := SizeListing(context.Background(), stderr, "gw", listing, "https://gw.invalid", "canary", probeMustNotRun{t}); c != 0 {
 		t.Fatalf("the third launch exited %d", c)
 	}
 	if w := windowsOf("gw"); len(w) != 1 || w["slow-model"] != 131072 {
@@ -2182,60 +1832,43 @@ func TestASavedMissMustCiteAnAnswerIssue775(t *testing.T) {
 	}
 }
 
-// Python: ArgumentValidation + SafeDiscovery.test_paid_modes_require_explicit_consent_and_one_model +
-// PartialDiscoveryStatus (the exit codes and the reporting).
-func TestMainArgumentsAndReporting(t *testing.T) {
+func TestDiscoveryReporting(t *testing.T) {
 	dir := state(t)
 	put(t, filepath.Join(dir, "gw.conf"), "type=apikey\napi_key=k\n")
-	routes := 0
-	stubs(t, func(string) (map[string]string, error) {
-		routes++
-		return map[string]string{"ANTHROPIC_API_KEY": "k"}, nil
-	},
+	stubs(t, okEnv,
 		func(string) ([]string, map[string]int64, []obj, error) {
 			return []string{"known", "gpt-5.6-sol"}, map[string]int64{"known": 922000}, nil, nil
 		})
-	for _, args := range [][]string{
-		{"--profile", "gw", "--jobs", "0"}, {"--profile", "gw", "--jobs", "-1"}, {"--profile", "gw", "--bisect"},
-		{"--profile", "gw", "--probe-all"}, {"--profile", "gw", "--allow-inference"},
-		{"--profile", "gw", "--allow-inference", "--model", "a", "--model", "b"},
-		{"--profile", "gw", "--declared-only", "--allow-inference", "--model", "a"},
-		{"--listing-stdin"}, {"--nope"}, {"--deadline", "inf"}, {"--deadline", "0"},
-	} {
-		var out, errb bytes.Buffer
-		if code := ProbeMain(args, strings.NewReader(""), &out, &errb); code != 2 || !strings.Contains(errb.String(), "error:") || strings.Contains(errb.String(), "Traceback") {
-			t.Errorf("%v: %d %q", args, code, errb.String())
-		}
-	}
-	if routes != 0 {
-		t.Fatal("a refused invocation reached a route")
-	}
-	var out, errb bytes.Buffer
-	code := ProbeMain([]string{"--profile", "gw"}, strings.NewReader(""), &out, &errb)
+
+	var out bytes.Buffer
+	errw := captureStderr(t)
+	code := ProbeAll(context.Background(), []string{"gw"}, DefaultOptions()).Finish(context.Background(), false, &out, errw)
 	// GH-371: an unsized model is reported in the profile's group, and a run that
 	// sized something keeps its old exit status when one stayed unsized. A
 	// lookup that breaks is exit 1 too, and is not passed off as a result, as
 	// the not-on-this-route run below shows.
-	if code != 1 || !strings.Contains(errb.String(), "gw: looked for context window sizes for 1 model and found none:") ||
-		!strings.Contains(errb.String(), "ccmorph models context gw gpt-5.6-sol <tokens>") ||
-		!strings.Contains(errb.String(), "To measure a size (sends one large prompt, may be billed):") ||
+	if code != 1 || !strings.Contains(errw.String(), "gw: looked for context window sizes for 1 model and found none:") ||
+		!strings.Contains(errw.String(), "ccmorph models context gw gpt-5.6-sol <tokens>") ||
 		strings.Contains(out.String(), "matches discovery") {
-		t.Fatal(code, errb.String())
+		t.Fatal(code, errw.String())
 	}
 	out.Reset()
-	errb.Reset()
-	code = ProbeMain([]string{"--profile", "gw", "--model", "not-on-this-route"}, strings.NewReader(""), &out, &errb)
-	if code != 1 || !strings.Contains(errb.String(), "gw: 'not-on-this-route' is not on this route") ||
-		strings.Contains(errb.String(), "The profile still works") {
-		t.Fatal(code, errb.String())
+	errw.Reset()
+	opts := DefaultOptions()
+	opts.Only = make(map[string]bool)
+	opts.Only["not-on-this-route"] = true
+	code = ProbeAll(context.Background(), []string{"gw"}, opts).Finish(context.Background(), false, &out, errw)
+	if code != 1 || !strings.Contains(errw.String(), "gw: 'not-on-this-route' is not on this route") ||
+		strings.Contains(errw.String(), "The profile still works") {
+		t.Fatal(code, errw.String())
 	}
 	out.Reset()
-	errb.Reset()
+	errw.Reset()
 	// The run above saved its sizes; a --check compares against what is stored
 	// (GH-485: the baseline is the run's own read of the profile), so clear the
 	// sidecar to give this run a drift to report.
 	os.Remove(DiscoveredPath(filepath.Join(dir, "gw.conf")))
-	code = ProbeMain([]string{"--profile", "gw", "--check"}, strings.NewReader(""), &out, &errb)
+	code = ProbeAll(context.Background(), []string{"gw"}, DefaultOptions()).Finish(context.Background(), true, &out, errw)
 	if code != 2 || out.String() != "DRIFT gw:known: None -> 922000\n" { // drift wins over the unresolved exit
 		t.Fatal(code, out.String())
 	}
@@ -2256,15 +1889,16 @@ func TestCheckSaysWhatItFoundWhenNothingChanged(t *testing.T) {
 	stubs(t, okEnv, func(string) ([]string, map[string]int64, []obj, error) {
 		return []string{"a", "b"}, map[string]int64{"a": 1000, "b": 2000}, nil, nil
 	})
-	var out, errb bytes.Buffer
-	if code := ProbeMain([]string{"--profile", "gw", "--check"}, strings.NewReader(""), &out, &errb); code != 0 {
-		t.Fatalf("exit %d\n%s", code, errb.String())
+	var out bytes.Buffer
+	errw := captureStderr(t)
+	if code := ProbeAll(context.Background(), []string{"gw"}, DefaultOptions()).Finish(context.Background(), true, &out, errw); code != 0 {
+		t.Fatalf("exit %d\n%s", code, errw.String())
 	}
 	if out.String() != "No context-limit changes found.\n" {
 		t.Errorf("stdout = %q", out.String())
 	}
-	if errb.String() != "gw: found context window sizes for 2 models; no changes.\n" {
-		t.Errorf("stderr = %q", errb.String())
+	if errw.String() != "gw: found context window sizes for 2 models; no changes.\n" {
+		t.Errorf("stderr = %q", errw.String())
 	}
 }
 
@@ -2282,10 +1916,7 @@ func TestTheProductionProbeSkipsTheBaselineSweepIssue485(t *testing.T) {
 	stubs(t, okEnv, func(string) ([]string, map[string]int64, []obj, error) {
 		return nil, nil, nil, nil
 	})
-	sweeps := 0
-	ow := priorWalk
-	t.Cleanup(func() { priorWalk = ow })
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { sweeps++; return nil, nil }
+
 	reads := map[string]int{}
 	ox := textOf
 	t.Cleanup(func() { textOf = ox })
@@ -2293,13 +1924,12 @@ func TestTheProductionProbeSkipsTheBaselineSweepIssue485(t *testing.T) {
 		reads[path]++
 		return ox(b, path)
 	}
-	var out, errb bytes.Buffer
-	if code := ProbeMain(nil, strings.NewReader(""), &out, &errb); code != 0 {
-		t.Fatalf("exit %d\n%s", code, errb.String())
+	var out bytes.Buffer
+	errw := captureStderr(t)
+	if code := ProbeAll(context.Background(), nil, DefaultOptions()).Finish(context.Background(), false, &out, errw); code != 0 {
+		t.Fatalf("exit %d\n%s", code, errw.String())
 	}
-	if sweeps != 0 {
-		t.Fatalf("the production path ran a baseline sweep %d time(s)", sweeps)
-	}
+
 	for _, name := range []string{"gw", "other"} {
 		if n := reads[filepath.Join(dir, name+".conf")]; n != 1 {
 			t.Fatalf("the production run read %s's conf %d time(s)", name, n)
@@ -2357,7 +1987,9 @@ func TestTheEntrySweepParsesEachSidecarOnceIssue539(t *testing.T) {
 		parses++
 		return od(fields)
 	}
-	values, tags := priorWalk([]string{"gw"})
+	stubs(t, okEnv, func(string) ([]string, map[string]int64, []obj, error) { return []string{"known-model"}, nil, nil, nil })
+	r := ProbeAll(context.Background(), []string{"gw"}, DefaultOptions())
+	values, tags := r.Baseline, r.Sources
 	if parses != 1 {
 		t.Fatalf("the entry sweep parsed the sidecar %d time(s)", parses)
 	}
@@ -2401,10 +2033,10 @@ func TestTheSaveParsesTheSidecarOnceIssue561(t *testing.T) {
 }
 
 // #449 (from #371): a --check run's per-profile result is the found/would-change
-// line. A note about one model — here a paid probe that failed — must not stand
+// line. A note about one model — here a failed listing — must not stand
 // in for it: the run that found sizes still says how many would change.
 func TestCheckSummaryPrintsBesideANote(t *testing.T) {
-	notes := []Note{{Profile: "gw", Subject: "paid-model", Reason: "probe failed: connection refused"}}
+	notes := []Note{{Profile: "gw", Subject: "unlisted-model", Reason: "probe failed: connection refused"}}
 	var b bytes.Buffer
 	reportProfiles(&b, []string{"gw"}, notes, map[string]int{"gw": 3}, map[string]int{"gw": 1})
 	s := b.String()
@@ -2424,12 +2056,11 @@ func TestCheckSummaryPrintsBesideANote(t *testing.T) {
 	}
 }
 
-func TestReportUnresolvedOrdersTheFreeFixBeforeThePaidOne(t *testing.T) {
+func TestReportUnresolvedNamesTheManualOverride(t *testing.T) {
 	var b bytes.Buffer
 	ReportUnresolved(&b, "gateway", []string{"deepseek-v4.1-flash"})
 	s := b.String()
-	if !strings.Contains(s, "ccmorph models context gateway deepseek-v4.1-flash") || !strings.Contains(s, "200,000") ||
-		strings.Index(s, "ccmorph models context") > strings.Index(s, "--allow-inference") {
+	if !strings.Contains(s, "ccmorph models context gateway deepseek-v4.1-flash") || !strings.Contains(s, "200,000") {
 		t.Fatal(s)
 	}
 	b.Reset()
@@ -2454,31 +2085,29 @@ func TestProbeSaysWhatItLookedForWhenNoSizeIsPublished(t *testing.T) {
 	}, func(string) ([]string, map[string]int64, []obj, error) {
 		return []string{"alpha-haiku-1", "alpha-opus-1", "alpha-sonnet-1"}, nil, nil, nil
 	})
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { return nil, nil }
-	var out, errb bytes.Buffer
-	code := ProbeMain([]string{"--profile", "work"}, strings.NewReader(""), &out, &errb)
+
+	var out bytes.Buffer
+	errw := captureStderr(t)
+	code := ProbeAll(context.Background(), []string{"work"}, DefaultOptions()).Finish(context.Background(), false, &out, errw)
 	if code != 0 {
-		t.Fatalf("exit %d, want 0 (an unsized model is not a failure):\n%s", code, errb.String())
+		t.Fatalf("exit %d, want 0 (an unsized model is not a failure):\n%s", code, errw.String())
 	}
 	want := "work: looked for context window sizes for 3 models and found none:\n" +
 		"  alpha-haiku-1, alpha-opus-1, alpha-sonnet-1\n"
-	if !strings.HasPrefix(errb.String(), want) {
-		t.Fatalf("stderr starts:\n%s\nwant:\n%s", errb.String(), want)
+	if !strings.HasPrefix(errw.String(), want) {
+		t.Fatalf("stderr starts:\n%s\nwant:\n%s", errw.String(), want)
 	}
-	s := errb.String()
+	s := errw.String()
 	for _, needle := range []string{
 		"The profile still works",
 		"200,000",
 		"ccmorph models context work <model> <tokens>",
-		"ccmorph models probe work --model <model> --allow-inference",
 	} {
 		if !strings.Contains(s, needle) {
 			t.Errorf("missing %q:\n%s", needle, s)
 		}
 	}
-	if strings.Index(s, "ccmorph models context") > strings.Index(s, "--allow-inference") {
-		t.Errorf("the free fix must come before the paid one:\n%s", s)
-	}
+
 	if strings.Contains(s, "Nothing discovered") || out.Len() != 0 {
 		t.Errorf("old wording or stdout output:\nstdout %q\nstderr %s", out.String(), s)
 	}
@@ -2486,10 +2115,10 @@ func TestProbeSaysWhatItLookedForWhenNoSizeIsPublished(t *testing.T) {
 	// A lookup that broke is still a failure, and still names its profile.
 	put(t, filepath.Join(dir, "nokey.conf"), "type=apikey\n")
 	out.Reset()
-	errb.Reset()
-	if code := ProbeMain([]string{"--profile", "nokey"}, strings.NewReader(""), &out, &errb); code != 1 ||
-		!strings.Contains(errb.String(), "nokey: profile has no api key, skipped") {
-		t.Fatalf("a run with no key: exit %d\n%s", code, errb.String())
+	errw.Reset()
+	if code := ProbeAll(context.Background(), []string{"nokey"}, DefaultOptions()).Finish(context.Background(), false, &out, errw); code != 1 ||
+		!strings.Contains(errw.String(), "nokey: profile has no api key, skipped") {
+		t.Fatalf("a run with no key: exit %d\n%s", code, errw.String())
 	}
 }
 
@@ -2508,30 +2137,31 @@ func TestProbeReportsEveryProfileInOneShape(t *testing.T) {
 		}
 		return []string{"alpha-haiku-1", "alpha-opus-1", "alpha-sonnet-1"}, nil, nil, nil
 	})
-	var out, errb bytes.Buffer
+	var out bytes.Buffer
+	errw := captureStderr(t)
 	// gamma was sized, so the run keeps the old exit while work stays unsized.
-	if code := ProbeMain(nil, strings.NewReader(""), &out, &errb); code != 1 {
-		t.Fatalf("sweep: exit %d\n%s", code, errb.String())
+	if code := ProbeAll(context.Background(), nil, DefaultOptions()).Finish(context.Background(), false, &out, errw); code != 1 {
+		t.Fatalf("sweep: exit %d\n%s", code, errw.String())
 	}
-	for _, line := range strings.Split(strings.TrimSpace(errb.String()), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(errw.String()), "\n") {
 		if line != "" && !strings.HasPrefix(line, " ") &&
 			!strings.HasPrefix(line, "gamma: ") && !strings.HasPrefix(line, "work: ") {
 			t.Errorf("result line does not start with its profile: %q", line)
 		}
 	}
-	if !strings.Contains(errb.String(), "gamma: found context window sizes for 3 models; 3 saved for new sessions:") {
-		t.Errorf("first run does not say what it saved:\n%s", errb.String())
+	if !strings.Contains(errw.String(), "gamma: found context window sizes for 3 models; 3 saved for new sessions:") {
+		t.Errorf("first run does not say what it saved:\n%s", errw.String())
 	}
-	if !strings.Contains(errb.String(), "work: looked for context window sizes for 3 models and found none:") {
-		t.Errorf("first run does not say what it looked for:\n%s", errb.String())
+	if !strings.Contains(errw.String(), "work: looked for context window sizes for 3 models and found none:") {
+		t.Errorf("first run does not say what it looked for:\n%s", errw.String())
 	}
 	out.Reset()
-	errb.Reset()
-	if code := ProbeMain(nil, strings.NewReader(""), &out, &errb); code != 1 {
-		t.Fatalf("second sweep: exit %d\n%s", code, errb.String())
+	errw.Reset()
+	if code := ProbeAll(context.Background(), nil, DefaultOptions()).Finish(context.Background(), false, &out, errw); code != 1 {
+		t.Fatalf("second sweep: exit %d\n%s", code, errw.String())
 	}
-	if !strings.Contains(errb.String(), "gamma: found context window sizes for 3 models; all were already saved.") {
-		t.Errorf("second run does not say the sizes were already saved:\n%s", errb.String())
+	if !strings.Contains(errw.String(), "gamma: found context window sizes for 3 models; all were already saved.") {
+		t.Errorf("second run does not say the sizes were already saved:\n%s", errw.String())
 	}
 }
 
@@ -2567,14 +2197,15 @@ func TestProbeOutputFitsEightyColumns(t *testing.T) {
 	stubs(t, okEnv, func(string) ([]string, map[string]int64, []obj, error) {
 		return append(append([]string{}, ids...), "sized-model"), map[string]int64{"sized-model": 1000}, nil, nil
 	})
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { return nil, nil }
-	var out, errb bytes.Buffer
+
+	var out bytes.Buffer
+	errw := captureStderr(t)
 	// One model was sized, so the run keeps the old exit; its output is what
 	// this test is about.
-	if code := ProbeMain([]string{"--profile", profile}, strings.NewReader(""), &out, &errb); code != 1 {
-		t.Fatalf("exit %d\n%s", code, errb.String())
+	if code := ProbeAll(context.Background(), []string{profile}, DefaultOptions()).Finish(context.Background(), false, &out, errw); code != 1 {
+		t.Fatalf("exit %d\n%s", code, errw.String())
 	}
-	s := errb.String()
+	s := errw.String()
 	for _, line := range strings.Split(strings.TrimRight(s, "\n"), "\n") {
 		if n := len([]rune(line)); n > 80 {
 			t.Errorf("line of %d cells: %q", n, line)
@@ -2608,7 +2239,7 @@ func TestNotesNameTheirProfileAndWhetherTheyFailed(t *testing.T) {
 	}, func(string) ([]string, map[string]int64, []obj, error) {
 		return []string{"mystery"}, nil, nil, nil
 	})
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { return nil, nil }
+
 	r := ProbeAll(context.Background(), []string{"nokey", "work"}, DefaultOptions())
 	var noKey, unresolved *Note
 	for i := range r.Notes {
@@ -2646,11 +2277,7 @@ func TestDifflibMatchesPython(t *testing.T) {
 	}
 }
 
-func TestPayloadAndFormatting(t *testing.T) {
-	p := payload(200)
-	if len(p) < 200 || !strings.HasPrefix(p, "The quick brown fox jumps over the lazy dog number 0. The quick brown fox jumps over the lazy dog number 1. ") {
-		t.Fatal(p)
-	}
+func TestFormatting(t *testing.T) {
 	// #562: the negative half the cli spelling of the rule dropped (-,123) —
 	// no count a caller prints is negative today, but the one helper every
 	// count goes through keeps the minus before the digits.
@@ -2671,21 +2298,16 @@ func TestPayloadAndFormatting(t *testing.T) {
 var _ = io.Discard
 
 // Ported from tests/profile_context_lifecycle_test.py (ProfileDiscoveryLifecycle).
-func TestManualOverrideSkipsPaidProbeWithoutBecomingDiscoveredData(t *testing.T) {
+func TestManualOverrideNeverBecomesDiscoveredData(t *testing.T) {
 	dir := state(t)
 	put(t, filepath.Join(dir, "gw.conf"), "type=apikey\napi_key=canary\ncontext_window.manual=333333\n")
 	stubs(t, okEnv, func(string) ([]string, map[string]int64, []obj, error) {
 		return []string{"manual"}, map[string]int64{}, nil, nil
 	})
-	oldProbe := probeFn
-	t.Cleanup(func() { probeFn = oldProbe })
-	probeFn = func(context.Context, string, string, string, string, time.Duration, Opener, int) ProbeResult {
-		t.Fatal("a manual window must not be probed")
-		return ProbeResult{}
-	}
+
 	captureStderr(t)
 	o := DefaultOptions()
-	o.Mode, o.Only, o.OnlySet = "auto", map[string]bool{"manual": true}, true
+	o.Only = map[string]bool{"manual": true}
 	r := ProbeAll(context.Background(), []string{"gw"}, o)
 	if _, ok := vals(r)["gw:manual"]; ok {
 		t.Fatal("manual model became discovered data")
@@ -2788,7 +2410,7 @@ func TestUnreachableSourceLeavesTheModelForTheNextLaunch(t *testing.T) {
 	dir := state(t)
 	shippedSources(t)
 	put(t, filepath.Join(dir, "codex.conf"), "type=provider\nprovider=codex\nwindow_sources=codex\n")
-	if c := SizeListing(context.Background(), "codex", codexListing(), "http://127.0.0.1:1", "k", nil); c != 0 {
+	if c := SizeListing(context.Background(), stderr, "codex", codexListing(), "http://127.0.0.1:1", "k", nil); c != 0 {
 		t.Fatal(c)
 	}
 	_, fields, _ := ReadConf(filepath.Join(dir, "codex.conf"))
@@ -2813,8 +2435,8 @@ func TestUnreachableSourceIsFetchedOncePerRetryWindow(t *testing.T) {
 		t.Fatal("quota spent")
 		return 0, true
 	}
-	SizeListing(context.Background(), "codex", codexListing(), "http://127.0.0.1:1", "k", nil)
-	SizeListing(context.Background(), "codex", codexListing(), "http://127.0.0.1:1", "k", nil)
+	SizeListing(context.Background(), stderr, "codex", codexListing(), "http://127.0.0.1:1", "k", nil)
+	SizeListing(context.Background(), stderr, "codex", codexListing(), "http://127.0.0.1:1", "k", nil)
 	n := 0
 	for _, u := range urls {
 		if strings.Contains(u, "codex_client_models") {
@@ -2841,7 +2463,7 @@ func TestProviderBridgeIsNeverValidatedWithARequest(t *testing.T) {
 		t.Fatal("quota spent")
 		return 0, true
 	}
-	if c := SizeListing(context.Background(), "codex", `{"data":[{"id":"gpt-unknown","owned_by":"openai"}]}`, "http://127.0.0.1:1", "k", nil); c != 0 {
+	if c := SizeListing(context.Background(), stderr, "codex", `{"data":[{"id":"gpt-unknown","owned_by":"openai"}]}`, "http://127.0.0.1:1", "k", nil); c != 0 {
 		t.Fatal(c)
 	}
 	if validationCalls != 0 {
@@ -2917,7 +2539,7 @@ func TestRateLimitedProbeLeavesTheModelForTheNextLaunchIssue775(t *testing.T) {
 	listing := `{"data":[{"id":"slow-model"},{"id":"refused-model"}]}`
 	captureStderr(t)
 
-	if c := SizeListing(context.Background(), "gw", listing, "https://gw.invalid", "canary", busyGateway{}); c != 0 {
+	if c := SizeListing(context.Background(), stderr, "gw", listing, "https://gw.invalid", "canary", busyGateway{}); c != 0 {
 		t.Fatalf("the rate-limited launch exited %d", c)
 	}
 	_, fields, err := ReadConf(conf)
@@ -2931,7 +2553,7 @@ func TestRateLimitedProbeLeavesTheModelForTheNextLaunchIssue775(t *testing.T) {
 		t.Fatalf("the answered-unsizeable model's miss was not recorded: %v", ParseDiscovered(fields).Misses)
 	}
 
-	if c := SizeListing(context.Background(), "gw", listing, "https://gw.invalid", "canary", busyGateway{healthy: true}); c != 0 {
+	if c := SizeListing(context.Background(), stderr, "gw", listing, "https://gw.invalid", "canary", busyGateway{healthy: true}); c != 0 {
 		t.Fatalf("the healthy launch exited %d", c)
 	}
 	w := windowsOf("gw")
@@ -2941,7 +2563,7 @@ func TestRateLimitedProbeLeavesTheModelForTheNextLaunchIssue775(t *testing.T) {
 	if got, sized := w["refused-model"]; sized {
 		t.Fatalf("the answered-unsizeable model was sized %d instead of kept out: %v", got, w)
 	}
-	if c := SizeListing(context.Background(), "gw", listing, "https://gw.invalid", "canary", probeMustNotRun{t}); c != 0 {
+	if c := SizeListing(context.Background(), stderr, "gw", listing, "https://gw.invalid", "canary", probeMustNotRun{t}); c != 0 {
 		t.Fatalf("the third launch exited %d", c)
 	}
 	if w := windowsOf("gw"); len(w) != 1 || w["slow-model"] != 131072 {

@@ -1,10 +1,9 @@
-"""rm takes a pre-#373 name through its lock, as a person runs it.
+"""rm removes a pre-#373 name through its lock, as a person runs it.
 
 GH-551: the Go tests set CCMORPH_CONTEXT_LOCKED to test the removal itself, but
-the normal command re-execs under `model-window --locked <name>` first, and that
-key was validated at ValidName: a legacy name was refused before the widened
-removal rule could run, and a legacy default's `active` was never cleared. These
-run the real core, with no lock bypass.
+the normal command takes the profile lock directly first; a legacy name was
+refused before the widened removal rule could run, and a legacy default's
+`active` was never cleared. These run the real core, with no lock bypass.
 """
 import os
 import subprocess

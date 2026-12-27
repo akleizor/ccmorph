@@ -1503,14 +1503,14 @@ def test_the_eight_stat_replacements_stand_issue_1770(path, fixed, original, fun
     assert_paths_site(path, func_name, fixed, original, "GH-1770")
 
 
-# GH-1774: these seven sites ask existence or symlink-ness and discard both
+# GH-1774: these sites ask existence or symlink-ness and discard both
 # answers — doctor's legacy profile-dirs gate (an Lstat compound-gated with
 # two paths predicates on the same line), doctor's rc-hosts row, secureDirs'
 # legacy-home migration gate, runInstaller's git-checkout gate,
 # authDirQuiet's symlink gate (fi.Mode()&os.ModeSymlink spelled inline),
-# migrateContextPaths' legacy-path gate, and indexOverNoContent's two-line
+# and indexOverNoContent's two-line
 # Stat-then-IsDir tail. One definition each: paths.Lexists, paths.IsSymlink,
-# paths.IsDir. The table is those seven sites and nothing wider: each
+# paths.IsDir. The table is those sites and nothing wider: each
 # replacement spelling must stand exactly once in its function and the
 # pre-fix line must be gone from it.
 @pytest.mark.parametrize("path, fixed, original, func_name", [
@@ -1539,11 +1539,6 @@ def test_the_eight_stat_replacements_stand_issue_1770(path, fixed, original, fun
                  '\t\tif fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink != 0 {',
                  "authDirQuiet",
                  id="auth-dir-symlink-gate"),
-    pytest.param("cli/run_window.go",
-                 '\tif !slices.ContainsFunc(legacy, paths.Lexists) {',
-                 '\t\tif _, err := os.Lstat(p); err == nil {',
-                 "migrateContextPaths",
-                 id="migrate-context-legacy-path-gate"),
     pytest.param("shim/usagearchive.go",
                  '\treturn paths.IsDir(dir)',
                  '\tinfo, err := os.Stat(dir)\n\treturn err == nil && info.IsDir()',
@@ -1679,30 +1674,19 @@ def test_the_five_lstat_replacements_stand_issue_1780(path, fixed, original, fun
     assert_paths_site(path, func_name, fixed, original, "GH-1780")
 
 
-# GH-1785: the boolean questions in ctxwindow/, router/, settingscompose/
+# GH-1785: the boolean questions in router/, settingscompose/
 # and agyadapter/ that still spelled existence, directory-ness or symlink-ness
-# out of os.Stat/os.Lstat with both answers discarded: Migrate's state
-# directory gate, migrateLocked's cache directory scan, Dispatch's cwd gate,
+# out of os.Stat/os.Lstat with both answers discarded: Dispatch's cwd gate,
 # refuseSymlinks' linked-conf gate and
 # syncExistingStrictAuthSymlinks' isolated-gemini-dir gate. One definition
 # each: paths.IsDir, paths.Lexists, paths.Exists, paths.IsSymlink — every
 # predicate answers false exactly where the discarded Stat/Lstat answered an
 # error, so the boolean each site computes is unchanged. The table is those
-# six sites and nothing wider: each replacement spelling must stand exactly
+# sites and nothing wider: each replacement spelling must stand exactly
 # once in its function and the pre-fix line must be gone from it. Calls
 # keeping an answer — readPolicy's ErrNotExist branch, acp.go's ModTime and
 # SameFile reads — ask a different question and keep their os.Stat/os.Lstat.
 @pytest.mark.parametrize("path, fixed, original, func_name", [
-    pytest.param("ctxwindow/migrate.go",
-                 '\tif !paths.IsDir(state) {',
-                 '\tif fi, err := os.Stat(state); err != nil || !fi.IsDir() {',
-                 "MigrateCtx",
-                 id="migrate-state-dir-gate"),
-    pytest.param("ctxwindow/migrate.go",
-                 '\t\t\tif paths.Lexists(c) {',
-                 '\t\t\tif _, err := os.Lstat(c); err == nil {',
-                 "migrateLocked",
-                 id="migrate-locked-cache-dir-scan"),
     pytest.param("router/dispatch.go",
                  '\tif !paths.IsDir(cwd) {',
                  '\tif fi, err := os.Stat(cwd); err != nil || !fi.IsDir() {',

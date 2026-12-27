@@ -516,7 +516,7 @@ Needs the install.sh that sits beside the library.`},
 in what the gateway publishes and in the model catalogue, and save the sizes for
 new sessions. Omit the profile to look up every API-key, proxy and provider
 profile. A model with no size found still works, at Claude Code's 200,000-token
-default. No inference request is made unless --allow-inference.
+default. This command uses metadata only and sends no prompts.
 
 Options:
   -i                         Choose the profile from a list
@@ -524,18 +524,9 @@ Options:
   --model <id>               Only this model; repeat for more, or -i to choose
   --check                    Show what would change and save nothing
   --declared-only            Use published sizes only, no inference (default)
-  --allow-inference          Measure --model with a large prompt; may be billed
-  --probe-all                With --allow-inference, measure a sized model too
-  --bisect                   If a refusal names no limit, try shorter prompts
-  --bisect-accepts <n>       Stop --bisect after n accepted prompts (default 1)
   --probe-timeout <seconds>  Longest wait for each gateway reply (default 10)
   --deadline <seconds>       Time limit for the whole run (default 30)
-  --listing-stdin            Size a model listing read from stdin (used by run)
-  --jobs <n>                 Ignored; kept so older scripts still work
-  -h, --help                 Show this page
-
---allow-inference needs one profile and one --model; --probe-all and --bisect
-need --allow-inference.`},
+  -h, --help                 Show this page`},
 	"models context": {"ccmorph models context <profile> <model> [tokens|auto]", `Read a context limit, set a known token count, or restore automatic discovery.
 Normally unnecessary: compatibility and context limits are automatic.`},
 	"help": {"ccmorph help [command|all]", `Show the everyday commands, every command (all), or one command's page.

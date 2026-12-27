@@ -8,10 +8,12 @@ import shutil
 import signal
 import socket
 import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from support import HANG_TIMEOUT, stdin_a_terminal, wait_until
+from support import HANG_TIMEOUT, LOOPBACK_SKIP, can_bind_loopback, stdin_a_terminal, wait_until
 
 ROOT = Path(__file__).resolve().parents[1]
 FZF = '#!/usr/bin/env python3\nimport sys\nsys.stdout.write(sys.stdin.read())\n'
@@ -122,19 +124,6 @@ def ensure_compiled_core(root=ROOT, build_timeout=BUILD_TIMEOUT):
 ensure_compiled_core()
 
 
-def stub_sizer(lib, args_file):
-    """Replace the networked sizer in a copied lib; it records its arguments instead.
-
-    The sizer is `ccmorph-core context-probe`: the copied core becomes
-    ccmorph-core.real and a wrapper answers that one subcommand."""
-    core = lib.parent / 'libexec/ccmorph-core'
-    real = core.with_name('ccmorph-core.real')
-    core.rename(real)
-    core.write_text(f'#!/bin/sh\nif [ "$1" = context-probe ]; then shift; echo "$@" > "{args_file}"; exit 0; fi\n'
-                    f'exec "{real}" "$@"\n')
-    core.chmod(0o755)
-
-
 def setup(tmp_path, excluded):
     state = tmp_path / 'state'
     (state / 'profiles/demo').mkdir(parents=True)
@@ -242,18 +231,10 @@ export PATH="$HOME/fakebin:$PATH"
 
 
 def test_launch_projects_filtered_rows_and_keeps_discovery_off(tmp_path):
-    lib = copied_lib(tmp_path)
-    stub_sizer(lib, tmp_path / 'sizer.ran')
     state, env = setup(tmp_path, 'blocked')
-    env['CCMORPH_LIB_DIR'] = str(lib)
+    env['HTTPS_PROXY'] = 'http://127.0.0.1:9'  # models.dev fails fast if reached
     r = zsh(FAKE_CURL + 'ccmorph run demo -p hi', env)
     assert r.returncode == 0, r.stderr
-    # The copied lib's sizer stub writes this; the real one would size the synthetic
-    # ids against models.dev and the live endpoint on every launch. A missing marker
-    # means the real, networked sizer ran again. The deadline is the launch's bound
-    # on the pass (#757): its save waits on the profile lock, which `ccmorph rm`
-    # parked at its confirm holds for as long as the person thinks.
-    assert (tmp_path / 'sizer.ran').read_text().split() == ['--listing-stdin', '--profile', 'demo', '--deadline', '30']
     assert '-p hi' in claude_calls(tmp_path)
     assert 'GATEWAY_MODEL_DISCOVERY' not in (tmp_path / 'claude.env').read_text()
     home = state / 'profiles/demo'
@@ -264,14 +245,40 @@ def test_launch_projects_filtered_rows_and_keeps_discovery_off(tmp_path):
 
 def test_probe_model_interactive_honours_exclusions(tmp_path):
     # `--model -i` is the probe flag; it must offer the same filtered rows as `set ... -i`.
-    lib = copied_lib(tmp_path)
-    stub_sizer(lib, tmp_path / 'probe.args')
-    state, env = setup(tmp_path, 'allowed')
-    env['CCMORPH_LIB_DIR'] = str(lib)
-    with stdin_a_terminal() as tty:
-        r = zsh(FAKE_CURL + 'ccmorph models probe demo --model -i', env, stdin=tty)
-    assert r.returncode == 0, r.stderr
-    assert '--model blocked' in (tmp_path / 'probe.args').read_text()
+    if not can_bind_loopback():
+        pytest.skip(LOOPBACK_SKIP)
+    listing = json.dumps({'data': [
+        {'id': 'blocked', 'max_input_tokens': 128000},
+        {'id': 'allowed', 'max_input_tokens': 64000},
+    ]}).encode()
+
+    class Gateway(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header('content-length', str(len(listing)))
+            self.end_headers()
+            self.wfile.write(listing)
+
+    server = HTTPServer(('127.0.0.1', 0), Gateway)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        state, env = setup(tmp_path, 'allowed')
+        conf = state / 'demo.conf'
+        conf.write_text(''.join(
+            f'base_url=http://127.0.0.1:{server.server_port}\n' if line.startswith('base_url=') else line
+            for line in conf.read_text().splitlines(keepends=True)))
+        env['HTTPS_PROXY'] = 'http://127.0.0.1:9'
+        with stdin_a_terminal() as tty:
+            r = zsh(FAKE_CURL + 'ccmorph models probe demo --model -i', env, stdin=tty)
+        assert r.returncode == 0, r.stderr
+        stored = json.loads((state / 'profiles/demo/models.json').read_text())
+        assert stored['models'] == {'blocked': 128000}
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_a_fresh_checkout_builds_the_core_the_tests_drive(tmp_path):

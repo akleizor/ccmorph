@@ -6,13 +6,7 @@
 # must never reach history, `make release` builds only from tracked files, and a
 # worktree-sweeping tool reads an unignored stray as an edit to move aside.
 #
-# That last one is not hypothetical. v1.4.0 renamed `model-registry.conf` to
-# `model-registry`; the `*.conf` rule had been the only thing keeping it out of
-# git, so the new name was ignored by nothing, a reconcile read it as a stray,
-# and 52 probed context windows went to a quarantine branch. The rule landed
-# nine minutes after the loss.
-#
-# So: a state file's name and its ignore rule are one fact.
+# A state file's name and its ignore rule are one fact.
 # `test_every_state_file_is_gitignored` asserts they agree, in both directions —
 # state must be ignored, shipped components must not be. Add a rule here and add
 # the path there, or the test is the thing that fails instead of your data.
@@ -26,18 +20,12 @@
 *.system.md
 
 # ── Machine-local state ──────────────────────────────────────────────────────
-# Probed context ceilings, written by `ccmorph probe`. Machine-local because
-# a ceiling is a property of the ROUTE this host takes to a gateway; another
-# host's registry is wrong here, sometimes dangerously (too high means a session
-# dies mid-conversation instead of compacting).
+# Keep obsolete local state private even though it is no longer imported.
 model-registry
-# Sidecar lock serializing concurrent registry writes (context-probe).
 model-registry.lock
-# Single-profile context writes and migration coordination contain no configuration.
 *.conf.lock
 .context-migration.lock
 .profile-home-migration.lock
-# Recoverable legacy context sources, never active configuration.
 model-registry*.migrated*
 # Which profile a bare `claude` uses.
 active

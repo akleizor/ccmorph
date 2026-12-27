@@ -422,27 +422,6 @@ func pyStr(v any) string {
 	return jsonOut(v)
 }
 
-// WindowLabel reads a model-window resolver record (JSON): the window, whether it
-// is unprobed, and how it was learned.
-func WindowLabel(record string) (window string, unprobed bool, label string, ok bool) {
-	v, err := ordjson.Parse([]byte(record))
-	d := asObj(v)
-	if err != nil || d == nil {
-		return "", false, "", false
-	}
-	if w := getKey(d, "window"); ordjson.Truthy(w) {
-		window = pyStr(w)
-	}
-	label = "probed"
-	switch src, _ := getKey(d, "source").(string); src {
-	case "conf-discovered-catalogue", "catalogue-bundled":
-		label = "catalogue-estimate"
-	case "conf-manual":
-		label = "manual"
-	}
-	return window, ordjson.Truthy(getKey(d, "unprobed")), label, true
-}
-
 // EffortRow is one model's effort override.
 type EffortRow struct{ Model, Effort string }
 

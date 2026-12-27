@@ -79,9 +79,8 @@ func TestDiscoveryNamesTheEndpointForA200ThatIsNotAListing(t *testing.T) {
 			return []byte(`{"error":{"type":"upstream_error"}}`), nil
 		}})
 	}
-	priorWalk = func([]string) (map[string]int64, map[string]obj) { return nil, nil }
 	o := DefaultOptions()
-	o.OnlySet, o.Only = true, map[string]bool{"any-model": true}
+	o.Only = map[string]bool{"any-model": true}
 	captureStderr(t)
 	r := ProbeAll(context.Background(), []string{"gw"}, o)
 	if hasNote(r, "is not on this route") {

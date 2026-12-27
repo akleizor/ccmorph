@@ -13,11 +13,8 @@
 # if/fi, ${NAME:-x}), that line is named and none of the file is applied.
 
 # ── Context windows ───────────────────────────────────────────────────────
-# Each profile owns manual and discovered limits in its .conf file.
-# `ccmorph models probe <profile>` reads metadata without inference by default.
-# Context sizing is automatic; existing manual limits are preserved on upgrade.
-# Legacy registry import uses model-registry (or model-registry.conf) under the
-# state root; there is no separate registry-path setting.
+# Manual limits live in the profile's .conf; discovery writes profiles/<name>/models.json.
+# `ccmorph models probe <profile>` reads metadata without sending prompts.
 
 # ── Pre-launch step ─────────────────────────────────────────────────────────
 # An executable run as `<exe> prelaunch <cwd>` before each Claude launch, with

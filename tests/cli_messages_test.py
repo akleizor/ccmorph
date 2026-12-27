@@ -31,7 +31,7 @@ def test_probe_help_has_no_progress_banner_and_remains_actionable(argv):
         assert result.stdout.startswith('Usage: ccmorph models probe [profile] [options]'), result.stdout
         assert 'Refreshing' not in result.stdout
         assert 'inference probe' not in result.stdout
-        assert '--allow-inference' in result.stdout
+        assert 'metadata only' in result.stdout
         assert 'context window' in result.stdout
         helped = subprocess.run([str(ROOT / "bin/ccmorph"), 'help', 'models', 'probe'], env=env,
                                 capture_output=True, text=True, timeout=HANG_TIMEOUT)
@@ -123,7 +123,7 @@ def test_help_is_concise_truthful_and_read_only(tmp_path):
     assert len(result.stdout.splitlines()) <= 28
     assert 'ccmorph run -i' in result.stdout
     assert 'ccmorph help <command>' in result.stdout
-    for advanced in ('--filtered-json', '--allow-inference', 'oauth_token', 'ccmorph cred', 'ccmorph context',
+    for advanced in ('--filtered-json', '--probe-timeout', 'oauth_token', 'ccmorph cred', 'ccmorph context',
                      'ccmorph update', 'ccmorph uninstall'):
         assert advanced not in result.stdout
     result = subprocess.run([cli, 'help', 'all'], env=env, capture_output=True,

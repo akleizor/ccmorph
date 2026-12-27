@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -123,64 +126,23 @@ var routeStop = func(ctx context.Context, handle string) {
 	check(ctx)
 }
 
-var (
-	listModelsFn = ListModels
-	probeFn      = Probe
-	payloadFn    = payload
-)
+var listModelsFn = ListModels
 
-func confFields(path string) (fields map[string]string, ok bool) {
-	_, fields, err := ReadConf(path)
-	return fields, err == nil
-}
-
-func confPaths(profiles []string) []string {
-	var paths []string
-	if profiles != nil {
-		for _, p := range profiles {
-			if path, err := ProfilePath(p); err == nil {
-				paths = append(paths, path)
-			}
-		}
-		return paths
-	}
-	return confScan(StateDir())
-}
-
-// priorWalk is the one walk behind both prior maps: it walks the confs once,
-// reading and parsing each a single time, and yields the stored
-// `profile:model` windows together with their provenance tags — the same one
-// read the pinned path takes per profile (GH-485). The tags mark every
-// catalogue-derived (not verified) baseline entry; they double as the "is
-// this key catalogue-derived" test and as the exact tag to carry forward when
-// a run repeats a prior value, so an unverified guess never reads as
-// verified. A var so tests can pin the sweep's inputs by swapping it.
-var priorWalk = func(profiles []string) (map[string]int64, map[string]obj) {
-	values := map[string]int64{}
-	tags := map[string]obj{}
-	for _, path := range confPaths(profiles) {
-		profile := stem(path)
-		if !ValidProfileName(profile) {
-			continue
-		}
-		fields, ok := confFields(path)
-		if !ok {
-			continue
-		}
-		// One parse, as the doc above promises: both maps read the already-
-		// parsed doc, where DiscoveredValues and DiscoveredSources would each
-		// re-run discoveredDoc — parsing the sidecar and checking its route
-		// twice (#539).
-		doc := discoveredDoc(fields)
-		d, s := valuesOf(doc), sourcesOf(doc)
-		for m, v := range d {
-			values[profile+":"+m] = v
-		}
-		for m, v := range s {
-			tags[profile+":"+m] = v
+// confScan lists dir's *.conf files as paths; ReadDir returns them sorted by name.
+func confScan(dir string) []string {
+	entries, _ := os.ReadDir(dir)
+	var out []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".conf") {
+			out = append(out, filepath.Join(dir, e.Name()))
 		}
 	}
-	return values, tags
+	return out
+}
+
+func stem(path string) string {
+	name := path[strings.LastIndex(path, "/")+1:]
+	return strings.TrimSuffix(name, ".conf")
 }
 
 // routedProfiles are the profiles with a routed endpoint, each with the one
@@ -196,8 +158,7 @@ func routedProfiles() ([]string, map[string]*Snapshot) {
 		if err != nil {
 			continue
 		}
-		switch snap.Fields["type"] {
-		case "apikey", "proxy", "provider":
+		if routed(snap.Fields) {
 			s := stem(path)
 			names = append(names, s)
 			snaps[s] = snap
@@ -208,29 +169,26 @@ func routedProfiles() ([]string, map[string]*Snapshot) {
 
 // Run is the outcome of one discovery pass.
 type Run struct {
-	Values   map[string]int64
-	Notes    []Note
-	Sources  map[string]obj
-	Baseline map[string]int64
+	Values     map[string]int64
+	Notes      []Note
+	Sources    map[string]obj
+	Baseline   map[string]int64
+	Identities map[string]*Identity
+	Profiles   []string
+	started    time.Time
+	deadline   float64
 }
 
 // Options configures ProbeAll.
 type Options struct {
-	Mode         string // "declared-only", "auto" or "probe-all"
 	Only         map[string]bool
-	OnlySet      bool
 	ProbeTimeout float64
 	Deadline     float64
-	Bisect       int
-	Identities   map[string]*Identity
-	// Snaps is the selection's one read of each profile; the pinned loop
-	// reuses it instead of reading the conf again (GH-485).
-	Snaps map[string]*Snapshot
 }
 
 // DefaultOptions are the CLI defaults.
 func DefaultOptions() Options {
-	return Options{Mode: "declared-only", ProbeTimeout: probeTimeout, Deadline: runTimeout}
+	return Options{ProbeTimeout: probeTimeout, Deadline: DefaultDeadline.Seconds()}
 }
 
 func pinnedValue(s string) bool { return ordjson.IsDigits(s) && strings.Trim(s, "0") != "" }
@@ -241,15 +199,9 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 	sources := map[string]obj{}
 	var notes []Note
 	baseline := map[string]int64{}
-	catalogueTags := map[string]obj{}
-	if o.Identities == nil {
-		// The entry sweep reads every profile once up front, both prior maps
-		// from the one walk. The pinned path below reads each profile once
-		// itself, so it skips this sweep (GH-485).
-		baseline, catalogueTags = priorWalk(profiles)
-	}
+	started := time.Now()
+	identities := make(map[string]*Identity)
 	cache := NewCache(false)
-	var blob string
 	handle := ""
 	cleanupBudget := o.Deadline / 10
 	if cleanupBudget > 1 {
@@ -263,32 +215,26 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 	}
 
 	expired := runWithDeadline(parent, o.Deadline-cleanupBudget, func(ctx context.Context) {
-		snaps := o.Snaps
+		var snaps map[string]*Snapshot
 		if profiles == nil {
 			profiles, snaps = routedProfiles()
 		}
 		for _, profile := range profiles {
-			fields := map[string]string{}
-			if o.Identities != nil {
-				// One read of the profile pins its identity and yields the fields,
-				// the baseline and the catalogue tags the loop needs: the
-				// selection's snapshot when there is one, its own otherwise (GH-485).
-				snap := snaps[profile]
-				if snap == nil {
-					snap, _ = profileSnapshot(profile)
-				}
-				if snap == nil {
-					o.Identities[profile] = nil
-				} else {
-					o.Identities[profile] = snap.ID
-					fields = snap.Fields
-					doc := discoveredDoc(fields)
-					for m, v := range valuesOf(doc) {
-						baseline[profile+":"+m] = v
-					}
-					for m, t := range sourcesOf(doc) {
-						catalogueTags[profile+":"+m] = t
-					}
+			// Reuse the selection snapshot for sweeps. An explicit profile also
+			// contributes its identity, values and source tags from just one read.
+			snap := snaps[profile]
+			if snap == nil {
+				snap, _ = profileSnapshot(profile)
+			}
+			var fields map[string]string
+			var tags map[string]obj
+			if snap != nil {
+				identities[profile] = snap.ID
+				fields = snap.Fields
+				doc := discoveredDoc(fields)
+				tags = sourcesOf(doc)
+				for m, v := range valuesOf(doc) {
+					baseline[profile+":"+m] = v
 				}
 			}
 			env, err := ccmorphEnv(ctx, profile)
@@ -322,10 +268,10 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 			check(ctx)
 			if err != nil {
 				notes = append(notes, Note{Reason: WhyUnreachable(err, base), Subject: profile, Profile: profile, Failed: true})
-				if o.Mode == "declared-only" && o.OnlySet && len(o.Only) > 0 {
+				if len(o.Only) > 0 {
 					// Explicit model selection is enough for a catalogue lookup; an
 					// unavailable gateway is not evidence of model absence.
-					models = sortedKeys(o.Only)
+					models = slices.Sorted(maps.Keys(o.Only))
 					declared, listingRows = map[string]int64{}, nil
 					fmt.Fprintf(stderr, "[%s] gateway metadata unavailable; trying catalogue for requested models\n", profile)
 				} else {
@@ -333,13 +279,7 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 					continue
 				}
 			}
-			if o.Identities == nil {
-				path, _ := ProfilePath(profile)
-				if f, ok := confFields(path); ok {
-					fields = f
-				}
-			}
-			if o.OnlySet {
+			if len(o.Only) > 0 {
 				have := map[string]bool{}
 				for _, m := range models {
 					have[m] = true
@@ -390,18 +330,10 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 				}
 				models = kept
 			}
-			inModels := map[string]bool{}
-			pinned := map[string]bool{}
-			for _, m := range models {
-				inModels[m] = true
-				if o.Mode != "probe-all" && pinnedValue(fields["context_window."+m]) {
-					pinned[m] = true
-				}
-			}
-			sized := map[string]int64{}
-			for m, v := range declared {
-				if inModels[m] && !pinned[m] {
-					sized[m] = v
+			sized := make(map[string]int64)
+			for _, model := range models {
+				if v, ok := declared[model]; ok && !pinnedValue(fields["context_window."+model]) {
+					sized[model] = v
 				}
 			}
 			raised, pending := ProviderWindows(ctx, sized, listingRows, fields, listTO, cache)
@@ -421,17 +353,17 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 					continue
 				}
 				pin := fields["context_window."+model]
-				if pinnedValue(pin) && o.Mode != "probe-all" {
+				if pinnedValue(pin) {
 					notes = append(notes, Note{Reason: "manual context override configured; not probed", Subject: model, Profile: profile})
 					continue
 				}
 				scoped := profile + ":" + model
 				known, haveKnown := baseline[scoped]
-				priorTag := catalogueTags[scoped]
+				priorTag := tags[model]
 				// A prior catalogue guess is not verified: a fresh declared value this
-				// run always supersedes it, unlike a real probed/declared value, which
+				// run always supersedes it, unlike a saved declared value, which
 				// stays pinned.
-				if o.Mode != "probe-all" && haveKnown && known != 0 && !(priorTag != nil && declared[model] != 0) {
+				if haveKnown && known != 0 && !(priorTag != nil && declared[model] != 0) {
 					values[scoped] = known
 					if priorTag != nil {
 						// Repeating the same value must not look like a fresh unsourced
@@ -444,55 +376,17 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 					}
 					continue
 				}
-				if d, ok := declared[model]; ok && o.Mode != "probe-all" {
+				if d, ok := declared[model]; ok {
 					values[scoped] = d
 					continue
 				}
-				if o.Mode == "declared-only" {
-					found := CatalogueLookup(ctx, model, ownedBy[model], cache, catalogueTimeout*time.Second)
-					check(ctx)
-					if found != nil {
-						values[scoped] = found.Value
-						sources[scoped] = catalogueTag(found)
-					} else {
-						notes = append(notes, Note{Reason: Unresolved, Subject: model, Profile: profile})
-					}
-					continue
-				}
-				// The warning is output too: wrap it at the same width as the
-				// report, so a narrow terminal never breaks a word in it.
-				wrapLine(stderr, fmt.Sprintf("[%s] %s: paid probe enabled.", profile, model), "", "  ")
-				wrapLine(stderr, fmt.Sprintf("The first %s-character prompt may be billed in full.",
-					Commas(OvershootChars)), "  ", "  ")
-				wrapLine(stderr, "Confirmation and search requests add cost; rates and tokenization "+
-					"depend on the gateway. A timeout does not undo billing.", "  ", "  ")
-				if blob == "" {
-					blob = payloadFn(OvershootChars)
-				}
-				res := probeFn(ctx, base, key, model, blob, time.Duration(o.ProbeTimeout*float64(time.Second)), op, o.Bisect)
+				found := CatalogueLookup(ctx, model, ownedBy[model], cache, catalogueTimeout*time.Second)
 				check(ctx)
-				noteInReport := false
-				if (strings.HasSuffix(res.Kind, ":declared") || strings.HasSuffix(res.Kind, ":truncated") || strings.HasSuffix(res.Kind, ":bisected")) && res.Value > 0 {
-					values[scoped] = res.Value
+				if found != nil {
+					values[scoped] = found.Value
+					sources[scoped] = catalogueTag(found)
 				} else {
-					why := res.Note
-					if why == "" {
-						why = res.Kind
-					}
-					notes = append(notes, Note{Reason: why, Subject: model, Profile: profile, Failed: true})
-					noteInReport = true
-				}
-				shown := "-"
-				if res.Value != 0 {
-					shown = fmt.Sprint(res.Value)
-				}
-				fmt.Fprintf(stderr, "  %s %s %s\n", pad(model, 30), pad(res.Kind, 12), shown)
-				// A failure's note is reportProfiles' to print after the run; saying it
-				// here as well made one report carry the same sentence twice (#449). A
-				// sized probe's note — what a bisect or a declaration left open — is
-				// said only here.
-				if res.Note != "" && !noteInReport {
-					fmt.Fprintf(stderr, "    %s\n", res.Note)
+					notes = append(notes, Note{Reason: Unresolved, Subject: model, Profile: profile})
 				}
 			}
 			stopRoute(ctx)
@@ -511,14 +405,5 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 			fmt.Fprintln(stderr, "route cleanup timed out; a provider bridge may still be running")
 		}
 	}
-	return Run{values, notes, sources, baseline}
-}
-
-func sortedKeys(m map[string]bool) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
+	return Run{Values: values, Notes: notes, Sources: sources, Baseline: baseline, Identities: identities, Profiles: profiles, started: started, deadline: o.Deadline}
 }

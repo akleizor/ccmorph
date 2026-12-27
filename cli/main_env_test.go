@@ -23,7 +23,7 @@ import (
 // and name so the guard proves the method, not a same-named free function:
 // run_args.go holds a free runFlag that is not this unit.
 var mainEnvUnitDecls = []string{
-	"method launcher.runFlag", "func lastIndex", "func runSeparator",
+	"method launcher.runFlag", "func runSeparator",
 	"method launcher.isClaudeSubcommand", "method launcher.hasClaudeSubcommand",
 	"method launcher.envVerb", "method launcher.routeEnv", "method launcher.routeStop",
 	"method launcher.runInstaller", "func shQuote", "func exitCode",

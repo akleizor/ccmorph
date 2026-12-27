@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/adapter"
-	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -138,7 +137,7 @@ func TestHelpAddWrapsTheProviderSentenceAsOneListItem(t *testing.T) {
 	}
 }
 
-// GH-371: probe --help used to be context-probe's argparse dump, twelve
+// GH-371: probe --help used to be a list of
 // options and no meaning. The page is the cli's now: it opens with a capital
 // Usage line, says what the command looks up, and gives every option the
 // parser accepts — plus -i, which the cli adds — one line with its meaning.
@@ -168,7 +167,7 @@ func TestProbeHelpGivesEveryOptionOneLine(t *testing.T) {
 				meanings[name], counts[name] = meaning, counts[name]+1
 			}
 		}
-		names := append(append([]string{}, ctxwindow.ProbeOptions...), "-i")
+		names := append(append([]string{}, probeOptions...), "-i")
 		for _, name := range names {
 			if meanings[name] == "" || counts[name] != 1 {
 				t.Errorf("width %d: want one option row with a meaning for %s, got %d:\n%s",

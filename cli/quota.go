@@ -43,52 +43,45 @@ func (l *launcher) context(args []string) int {
 		l.err("usage: " + usageLine("models context"))
 		return 2
 	}
-	// One argv serves both forms (GH-561): the save appends the value's rest —
-	// a fresh slice each time, since argv is sized to what it holds — and the
-	// read runs it as it stands, in-process through windowCall.
-	argv := []string{"--context", name, model}
-	if len(rest) > 0 {
-		rc, ok := windowCall(l, "model-window", name, func() int {
-			return ctxwindow.WindowMain(append(argv, rest...), os.Stdout, os.Stderr)
-		})
-		if !ok {
-			rc = 1
-		}
-		// The save rewrites a conf that still carries its discovered record
-		// inline, so the reads the warning makes must not be the memoized ones
-		// (GH-561).
-		delete(l.confReads, name)
-		// The save is done; a model the route does not carry — its listing for a
-		// gateway, the record its probe fills for a provider — is named after it
-		// (#370), the way the read form names a model it cannot answer auto for
-		// (#268). A listing that cannot be read says nothing, and the warning
-		// never fails the save.
-		if rc == 0 {
-			_, cols := termSize()
-			for _, line := range warnLines(l.unlistedWarning(name, model, rest[0]), cols) {
-				fmt.Fprintln(os.Stderr, line)
-			}
-		}
-		return rc
-	}
-	// The read answers the window the session will use, the record inspect's
-	// window line reads (#372): legacy discovered state moves forward first, as
-	// inspect does, and the shell's exported ceiling is dropped so the
-	// profile's own state answers.
-	l.migrateState()
-	var out strings.Builder
-	rc, ok := windowCall(l, "model-window", name, func() int {
-		return ctxwindow.WindowMain(argv, &out, os.Stderr)
-	})
-	if !ok {
+	if !ctxwindow.ValidModel(model) {
+		l.err("context model id is invalid")
 		return 1
 	}
-	if rc != 0 {
-		return rc
+	if len(rest) > 0 {
+		err, ok := windowCall(l, "set context", name, func() error { return ctxwindow.SetContext(name, model, rest[0]) })
+		if !ok {
+			return 1
+		}
+		if err != nil {
+			l.err(err.Error())
+			return 1
+		}
+		delete(l.confReads, name)
+		delete(l.storeReads, name)
+		pinned, numeric := ctxwindow.ParseTokens(rest[0])
+		what := "set to automatic"
+		if numeric {
+			what = "set to " + strconv.FormatInt(pinned, 10) + " tokens"
+		}
+		fmt.Fprintf(os.Stdout, "%s: %s context %s (new sessions)\n", name, model, what)
+		if numeric && !(pinned >= 100000 && pinned <= 1_000_000) {
+			fmt.Fprintln(os.Stderr, "Limit saved. New sessions use it: the model's auto-compact window is sized from it, clamped into the 100,000–1,000,000 tokens Claude Code supports, and the session's context cap is the route's largest window, this limit included — set a value in that range, or auto, for a limit that is applied without clamping.")
+		}
+		// Only a successful listing can say the saved model is absent.
+		_, cols := termSize()
+		for _, line := range warnLines(l.unlistedWarning(name, model, rest[0]), cols) {
+			fmt.Fprintln(os.Stderr, line)
+		}
+		return 0
 	}
-	w, unprobed, label, ok := util.WindowLabel(strings.TrimRight(out.String(), "\n"))
-	n, perr := strconv.ParseInt(w, 10, 64)
-	if !ok || perr != nil || n <= 0 {
+	_, fields, err := ctxwindow.ReadConf(l.conf(name))
+	if err != nil {
+		l.err(err.Error())
+		return 1
+	}
+	rec := ctxwindow.NewInputs(fields).Resolve(model)
+	n, label, unprobed := rec.Window, windowLabel(rec), rec.Unprobed
+	if n <= 0 {
 		l.err("no context window could be read for " + model)
 		return 1
 	}

@@ -6,8 +6,6 @@
 package cli
 
 import (
-	"bytes"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -41,7 +39,6 @@ type launcher struct {
 	storeReads map[string]*storeMemo // one profile's store, parsed once per command (#478)
 	confReads  map[string]*confMemo  // one profile's conf, parsed once per command (GH-561)
 	version    string
-	migrated   bool
 
 	adapterPID         int
 	daemonLease        *daemonLease
@@ -346,35 +343,6 @@ func (l *launcher) swapAgents(h *agentHop) *agentHop {
 	old := l.agents
 	l.agents = h
 	return old
-}
-
-// core runs a ccmorph-core verb as the zsh did: stdout with trailing newlines
-// stripped like $(…), stderr kept for the callers that report it.
-func (l *launcher) core(env []string, stdin string, args ...string) (string, string, int) {
-	cmd := exec.Command(filepath.Join(l.libexec, "ccmorph-core"), args...)
-	cmd.Env = append(os.Environ(), env...)
-	if stdin != "" {
-		cmd.Stdin = strings.NewReader(stdin)
-	}
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	err := cmd.Run()
-	// A core child can rewrite the store's files (a settings fold, a context
-	// migration, a probe's discoveries), so the memoized reads read them again (#478).
-	l.storeReads = nil
-	rc := 0
-	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			rc = ee.ExitCode()
-			if rc < 0 {
-				rc = 1
-			}
-		} else {
-			rc = 127
-		}
-	}
-	return strings.TrimRight(out.String(), "\n"), strings.TrimRight(errb.String(), "\n"), rc
 }
 
 // try runs a util call whose failure must degrade a launch, never end it: a

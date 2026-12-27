@@ -902,8 +902,7 @@ func coreCopy(t *testing.T) string {
 }
 
 // TestMain lets a fixture run this test binary as the core: started as
-// `<core> model-window …` it runs the real resolver's migration and reads, and
-// started as `<core> util route-hold <users>` with CCMORPH_TEST_HOLD_USERS set
+// `<core> util route-hold <users>` with CCMORPH_TEST_HOLD_USERS set
 // it runs util's own route-hold, so the process table shows the fixture's
 // holder the way it shows the real one (#408).
 func TestMain(m *testing.M) {
@@ -922,9 +921,6 @@ func TestMain(m *testing.M) {
 			_ = os.WriteFile(out, []byte(strconv.Itoa(os.Getpid())), 0o600)
 			select {}
 		}
-	}
-	if len(os.Args) > 1 && os.Args[1] == "model-window" {
-		os.Exit(ctxwindow.WindowMain(os.Args[2:], os.Stdout, os.Stderr))
 	}
 	if os.Getenv("CCMORPH_TEST_HOLD_USERS") != "" && len(os.Args) > 1 && os.Args[1] == "util" {
 		os.Exit(util.Main(os.Args[2:], os.Stdin, os.Stdout, io.Discard))
@@ -2165,7 +2161,7 @@ func TestLaunchPassWaitsForEveryProcessItStarts(t *testing.T) {
 	pidfile := filepath.Join(libexec, "probe.pid")
 	// Only the sizing probe blocks: it stands in for metadata work that takes
 	// longer than the session — exactly the case a pass must not leave behind.
-	body := "#!/bin/sh\nif [ \"$1\" = adapter ]; then echo NATIVE=1; fi\nif [ \"$1\" = context-probe ]; then echo $$ > '" + pidfile +
+	body := "#!/bin/sh\nif [ \"$1\" = adapter ]; then echo NATIVE=1; fi\nif [ \"$1 $2 $3\" = \"cli models probe\" ]; then echo $$ > '" + pidfile +
 		"'; read x < '" + release + "'; fi\nexit 0\n"
 	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(body), 0o755); err != nil {
 		t.Fatal(err)
@@ -2213,7 +2209,7 @@ func TestLaunchPassWaitsForEveryProcessItStarts(t *testing.T) {
 		}
 		t.Fatalf("the pass returned without joining the sizing probe it started")
 	}
-	if !strings.Contains(joined, "context-probe --declared-only --profile gw983") {
+	if !strings.Contains(joined, "cli models probe --declared-only --profile gw983") {
 		t.Fatalf("the pass joined %q, not the sizing probe it started", joined)
 	}
 }

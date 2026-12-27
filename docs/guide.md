@@ -117,11 +117,7 @@ updated with git; `ccmorph update` refuses it. **It is an
 update, not a reinstall** — it replaces the runtime scripts and never touches
 your profiles' settings or credentials, or `local.sh`.
 It reports the version it moved you from and names what it preserved, so you can
-see that nothing was lost. One exception, and it only adds: if legacy
-shared-registry or per-profile cache state is present, install folds it into the
-owning profile's `.conf` as `context_discovered` and leaves the original behind
-as a `.migrated` backup — your profile gains its own context data, nothing in it
-is removed. There is no shell to re-source: the
+see that nothing was lost. There is no shell to re-source: the
 new code is live on the next run. `ccmorph uninstall` removes the command
 and leaves your profiles alone: it lists what stays, wherever one of these
 exists — the state root with its profiles and credentials (unless
@@ -222,12 +218,10 @@ carried over from the machine it was built on.
 If you were handed a working profile by a colleague, copy the `.conf` in but
 **use your own credential**. The model picker offers every chat-capable model the
 endpoint serves, probed or not, so a copied profile works immediately. Running
-`ccmorph models probe <profile>` is still worth it — by default it records published
-metadata only, without inference tokens — but a model with no known window is
-budgeted at Claude Code's 200,000 default. A colleague's discovered context data
-(`context_discovered` in that `.conf`) is bound to their route's fingerprint, so
-it is ignored the moment your credential or endpoint differs, and reprobes clean
-on your own route.
+`ccmorph models probe <profile>` records published sizes without sending prompts.
+A model with no known window gets Claude Code's 200,000-token default. Discovered
+limits are bound to the route fingerprint. Changing the credential or endpoint
+invalidates them.
 
 ## Profile types
 
@@ -652,9 +646,10 @@ Anthropic-compatible bases must be the prefix before `/v1/messages`, as required
 Claude Code and the translator. Compatibility and context probes use those same
 client URL conventions.
 
-Context-limit inference probes remain opt-in; ordinary context refresh reads free
-endpoint or catalogue metadata automatically, and an unknown limit uses the
-conservative 200,000-token fallback without blocking launch.
+`ccmorph models probe` reads endpoint and catalogue metadata only. At launch,
+if neither source gives a size, a gateway may be asked to validate a short
+request with an impossible output limit. An unknown limit uses the conservative
+200,000-token fallback without blocking launch.
 
 In translating sessions, selecting an uncached model with `/model` prepares its
 route before the first inference request. The adapter confirms gateway membership,
@@ -1005,7 +1000,7 @@ Everything ccmorph configures is under one root: profile `.conf` files sit in
 it, and profile runtime state sits in `profiles/<name>` beneath it, with the
 registry and router settings beside them. The root is
 `$CCMORPH_STATE_DIR` if you set it, otherwise `$XDG_CONFIG_HOME/ccmorph`,
-otherwise `~/.config/ccmorph`. The launcher, adapter, and context migration derive the profile directory from
+otherwise `~/.config/ccmorph`. The launcher and adapter derive the profile directory from
 that root. These variables select a location; changing them after migration does
 not automatically move an existing state tree.
 
@@ -1059,8 +1054,7 @@ launch settings.
 Context limits are managed automatically from endpoint metadata and route-bound
 profile state. `models probe` is the explicit command for refreshing metadata, and
 `ccmorph models context <profile> <model> [tokens|auto]` reads, sets, or clears one
-model's limit by hand — the free answer for a model too new for the gateway and
-every catalogue to publish a size, where the only alternative is a paid probe.
+model's limit by hand when neither the gateway nor the catalogue publishes it.
 `auto` returns that model to discovery. Reading answers the window the session
 will use — the same count `inspect` shows — as a token count with where it came
 from: set by hand, found by ccmorph, estimated from the model catalogue, or left
@@ -1076,8 +1070,8 @@ read saves in silence. A provider answers through the record its probe keeps,
 so an unprobed model warns with the probe that would list it.
 
 `ccmorph models probe <profile>` refreshes that profile's discovered context data,
-stored as `context_discovered` in the same `.conf`. The default probe is
-metadata-only: it lists the route, accepts positive integer context fields even
+stored in `profiles/<name>/models.json`. Discovery uses only metadata:
+it lists the route, accepts positive integer context fields even
 when they are equal, preserves existing readings for the current route, and
 spends **0 inference tokens**. The whole run has a 30s deadline, with
 `min(1s, 10%)` reserved for cleanup; `--deadline` can raise it. Conflicting
@@ -1112,19 +1106,9 @@ a gateway's own figure is never lowered or overridden (rules: ARCHITECTURE.md §
 Supporting a new provider is one entry in the shipped file; installs and upgrades
 replace it, so add entries upstream, not locally.
 
-Paid probing is explicit. Use
-`ccmorph models probe <profile> --model <id> --allow-inference` when metadata cannot
-answer one profile/model pair. Known models are skipped unless `--probe-all` is
-also set. `--bisect` additionally enables hidden-ceiling search and requires
-`--allow-inference`. Bisection starts only after an explicit context-overflow
-refusal; the refusal need not contain a number. Generic errors and timeouts stop
-the search without recording a new limit. A retry is a separate, potentially paid
-operator decision; the tool does not automatically retry with a larger budget.
-`--probe-timeout` defaults to 10 seconds per wait on the gateway — connect, first
-byte, each read — so a slow but flowing response is not cut off; the run's
-`--deadline` bounds the whole command. Rejections and timeouts are not guaranteed to be free, and the first
-accepted prompt — up to 6,000,000 characters — can be billed; character estimates
-are not known token counts.
+`--probe-timeout` limits idle waits for gateway replies (10 seconds by default,
+up to 5 seconds for direct listings). Data in transit resets the idle timer;
+`--deadline` bounds the whole run, including the save.
 
 Probing never changes WHICH models the picker offers — that is the endpoint's
 answer alone — only how large a window each one is given. Values discovered in a
@@ -1163,7 +1147,7 @@ transcript instead. `ARCHITECTURE.md` has the detail.
 `env.CCMORPH_UPSTREAM_PROXY` is narrower than this ambient contract: it names
 the route for one profile's session only, wins over an inherited `NO_PROXY`
 exemption for non-loopback targets, and leaves loopback direct. The
-model-window read, quota, listings and the price book do not read it; they
+context lookup, quota, listings and the price book do not read it; they
 resolve through `HTTPS_PROXY`/`NO_PROXY` as above.
 
 ## Evidence markers in ARCHITECTURE.md

@@ -6,13 +6,13 @@ import (
 )
 
 func TestMatches(t *testing.T) {
-	opts := []string{"--profile", "--model", "--check", "--probe-all"}
+	opts := []string{"--profile", "--model", "--check", "--probe-timeout"}
 	for _, tc := range []struct {
 		name string
 		want []string
 	}{
 		{"--profile", []string{"--profile"}},            // an exact name is its own only match
-		{"--pro", []string{"--profile", "--probe-all"}}, // prefixes, in opts order
+		{"--pro", []string{"--profile", "--probe-timeout"}}, // prefixes, in opts order
 		{"--model", []string{"--model"}},                // exact wins even beside prefixes
 		{"--x", nil},                                    // nothing matches
 	} {
@@ -22,7 +22,7 @@ func TestMatches(t *testing.T) {
 	}
 	// A longer option that starts with name must not survive name's own exact
 	// entry, wherever the two sit in opts.
-	if got := Matches("--p", []string{"--probe-all", "--p"}); !slices.Equal(got, []string{"--p"}) {
+	if got := Matches("--p", []string{"--probe-timeout", "--p"}); !slices.Equal(got, []string{"--p"}) {
 		t.Errorf("Matches exact-beats-prefix = %v, want [--p]", got)
 	}
 }

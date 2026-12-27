@@ -1,40 +1,15 @@
-#!/usr/bin/env python3
-"""What a 200 from an over-limit request actually means.
+"""Public metadata discovery: route deadlines, persistence and cancellation."""
 
-The generator used to read every 200 as "accepted, therefore this model truncates
-silently and has no observable ceiling". Three different things arrive as 200 and only
-one of them is that:
-
-  - the model refuses in 200 clothing, naming the reason in stop_reason
-  - the model took the whole prompt, so the ceiling is merely above what was sent
-  - the model quietly kept a prefix, and the tokens it reports are the ceiling
-
-Conflating them cost a real probe: glm-5.2 was recorded as unmeasurable when it
-had in fact reported its own limit through stop_reason. These tests pin each case
-without sending anything, so the classification can be trusted before it is paid for.
-"""
-
-from __future__ import annotations
-
-import os
-import pathlib
-import io
 import json
-import shutil
-import sys
+import os
+import subprocess
 import tempfile
 import unittest
-import unittest.mock
-import urllib.error
-import urllib.request
 from pathlib import Path
 
-from support import HANG_TIMEOUT, helper_cmd, needs_loopback, stub_core
+from support import HANG_TIMEOUT, needs_loopback, stub_core
 
-
-
-
-
+PROBE = [str(Path(__file__).resolve().parents[1] / "bin/ccmorph"), "models", "probe", "gw"]
 
 
 def _alive(pid):
@@ -48,17 +23,17 @@ def _alive(pid):
 class MetadataCompatibility(unittest.TestCase):
 
     def test_real_route_subprocess_is_killed_on_deadline(self):
-        import subprocess
         with tempfile.TemporaryDirectory() as tmp:
             lib = Path(tmp) / "lib"
             lib.mkdir()
             (lib / "ccmorph.sh").write_text('ccmorph() { exec sleep 30; }\n')
             stub_core(lib)
+            Path(tmp, "gw.conf").write_text("type=apikey\nbase_url=https://gw.invalid\napi_key=canary\n")
             # The outer wait includes cold interpreter startup; the deadline must
             # interrupt the blocking route, not benchmark the host's scheduler.
             env = {**os.environ, "CCMORPH_LIB_DIR": str(lib),
-                   "CCMORPH_STATE_DIR": tmp}
-            result = subprocess.run([*helper_cmd("context-probe"), "--profile", "gw",
+                   "CCMORPH_STATE_DIR": tmp, "HOME": tmp, "CCMORPH_CONTEXT_LOCKED": "gw"}
+            result = subprocess.run([*PROBE,
                                      "--deadline", "0.2"], env=env,
                                     capture_output=True, text=True, timeout=HANG_TIMEOUT)
             self.assertIn("deadline reached", result.stderr)
@@ -117,13 +92,12 @@ class DiscoveryHTTP(unittest.TestCase):
             f'"ANTHROPIC_BASE_URL={self.base}"; }}\n')
         stub_core(self.root / "lib")
         self.conf = self.root / "gw.conf"
-        self.conf.write_text("type=apikey\napi_key=canary\n")
+        self.conf.write_text(f"type=apikey\nbase_url={self.base}\napi_key=canary\n")
         self.env = {**os.environ, "CCMORPH_LIB_DIR": str(self.root / "lib"),
-                    "CCMORPH_STATE_DIR": tmp.name}
-        self.command = [*helper_cmd("context-probe"), "--profile", "gw"]
+                    "CCMORPH_STATE_DIR": tmp.name, "HOME": tmp.name, "CCMORPH_CONTEXT_LOCKED": "gw", "NO_PROXY": "127.0.0.1"}
+        self.command = PROBE
 
     def test_real_cli_gets_metadata_without_post_and_persists_it(self):
-        import subprocess
         first = subprocess.run(self.command, env=self.env, capture_output=True,
                                text=True, timeout=HANG_TIMEOUT)
         self.assertEqual(first.returncode, 0, first.stderr)
@@ -134,6 +108,14 @@ class DiscoveryHTTP(unittest.TestCase):
         self.assertFalse((self.root / "registry").exists())
         self.assertEqual(self.requests, [("GET", "/v1/models", "2023-06-01")])
 
+    def test_a_route_without_a_key_is_skipped(self):
+        self.script.write_text(f'ccmorph() {{ echo "ANTHROPIC_BASE_URL={self.base}"; }}\n')
+        result = subprocess.run(self.command, env=self.env, capture_output=True,
+                                text=True, timeout=HANG_TIMEOUT)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("gw: profile has no api key, skipped", result.stderr)
+        self.assertEqual(self.requests, [])
+
     def test_ctrl_c_mid_run_retires_the_provider_bridge(self):
         # Python ran stop_route() in a finally: block, so Ctrl-C left neither a
         # bridge process nor its key-bearing /tmp config. The Go port had no
@@ -141,7 +123,6 @@ class DiscoveryHTTP(unittest.TestCase):
         # profile's OAuth login alive on a loopback port.
         import signal
         import stat
-        import subprocess
         root = self.root
         bridge, auth = root / "bridge", root / "auth"
         auth.mkdir()
@@ -219,7 +200,6 @@ class DiscoveryHTTP(unittest.TestCase):
                 os.kill(pid, signal.SIGKILL)
 
     def test_issue_259_route_deadline_can_expire_before_any_get(self):
-        import subprocess
         stored = self.conf.read_text()
         # Route setup is inside the whole-run deadline. It cannot promise a GET.
         self.script.write_text('ccmorph() { exec sleep 30; }\n')
@@ -230,31 +210,3 @@ class DiscoveryHTTP(unittest.TestCase):
         self.assertEqual(self.conf.read_text(), stored)
         self.assertFalse((self.root / "registry").exists())
         self.assertEqual(self.requests, [])
-
-
-
-
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
-
-
-
-
-if __name__ == "__main__":  # pragma: no cover
-    raise SystemExit(unittest.main())
-
-
-
-
-
-
-
-
-
-
-
-
-
