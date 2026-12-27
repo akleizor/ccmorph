@@ -85,6 +85,20 @@ func (p logicalPath) parent() logicalPath {
 	return formatLogicalPath(root, parts[:len(parts)-1])
 }
 
+// splitLogicalFile splits a non-directory file path into its logical parent
+// (preserving ".." before symlinks) and final file name in a single parse.
+// Returns ok=false for empty paths, trailing slashes, roots, or trailing "..".
+func splitLogicalFile(path string) (parent logicalPath, base string, ok bool) {
+	if path == "" || strings.HasSuffix(path, "/") {
+		return "", "", false
+	}
+	root, parts := parseLogicalPath(path)
+	if len(parts) == 0 || parts[len(parts)-1] == ".." {
+		return "", "", false
+	}
+	return formatLogicalPath(root, parts[:len(parts)-1]), parts[len(parts)-1], true
+}
+
 // join mirrors pathlib's "/" operator without resolving "..". An absolute
 // element replaces the current path, as pathlib does.
 func (p logicalPath) join(elems ...string) logicalPath {
