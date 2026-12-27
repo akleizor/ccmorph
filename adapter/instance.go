@@ -214,6 +214,64 @@ func envLinesToMap(lines []string) map[string]string {
 	return env
 }
 
+type routeSpec struct {
+	modelMap      map[string]any
+	required      string
+	key           string
+	upstream      string
+	upstreamProxy string
+	extras        map[string]string
+	hooksPath     string
+	routeIdentity string
+	cacheFile     string
+}
+
+func prepareRouteSpec(profileName, model string, env map[string]string, pdirs string, budget *util.TicketBudget, mapModel bool) (routeSpec, error) {
+	modelMap := map[string]any{}
+	if raw := env["CCMORPH_MODEL_MAP"]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &modelMap); err != nil {
+			return routeSpec{}, fmt.Errorf("profile %s: CCMORPH_MODEL_MAP is not a JSON object: %w", profileName, err)
+		}
+	}
+	required := modelid.TrimWindowMarker(strings.TrimSpace(model))
+	if model != "" && mapModel {
+		required = LaunchModel(model, modelMap)
+	}
+	key := env["ANTHROPIC_API_KEY"]
+	if key == "" {
+		return routeSpec{}, fmt.Errorf("profile %s has no key", profileName)
+	}
+	upstream := strings.TrimRight(env["ANTHROPIC_BASE_URL"], "/")
+	if upstream == "" {
+		return routeSpec{}, fmt.Errorf("profile %s has no base_url to front", profileName)
+	}
+	upstreamProxy := strings.TrimSpace(env["CCMORPH_UPSTREAM_PROXY"])
+	extras := adapterExtras(env)
+	hooksPath := strings.TrimSpace(extras["CCMORPH_SHIM_HOOKS"])
+	if hooksPath != "" {
+		if budget != nil {
+			return routeSpec{}, &RefusalError{
+				Message: "a guarded launch cannot use a custom shim; remove CCMORPH_SHIM_HOOKS or relaunch without the budget knobs",
+				Refused: true,
+			}
+		}
+		if st, err := os.Stat(hooksPath); err != nil || !st.Mode().IsRegular() || !executable(hooksPath) {
+			return routeSpec{}, fmt.Errorf("profile %s points CCMORPH_SHIM_HOOKS at a missing or non-executable file: %s", profileName, hooksPath)
+		}
+	}
+	return routeSpec{
+		modelMap:      modelMap,
+		required:      required,
+		key:           key,
+		upstream:      upstream,
+		upstreamProxy: upstreamProxy,
+		extras:        extras,
+		hooksPath:     hooksPath,
+		routeIdentity: hashHex("[" + q(upstream) + ", " + q(key) + "]"),
+		cacheFile:     cachePath(pdirs, upstream),
+	}, nil
+}
+
 // StartInstance classifies opts.Profile and starts its shim (and in-process
 // translator when translation is needed) inside the current process.
 func StartInstance(opts InstanceOptions) (*Instance, error) {
@@ -235,42 +293,12 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 	}
 	env := envLinesToMap(envLines)
 
-	modelMap := map[string]any{}
-	if raw := env["CCMORPH_MODEL_MAP"]; raw != "" {
-		if err := json.Unmarshal([]byte(raw), &modelMap); err != nil {
-			return nil, fmt.Errorf("profile %s: CCMORPH_MODEL_MAP is not a JSON object: %w", opts.Profile, err)
-		}
+	spec, err := prepareRouteSpec(opts.Profile, opts.Model, env, pdirs, opts.Budget, true)
+	if err != nil {
+		return nil, err
 	}
-	required := ""
-	if opts.Model != "" {
-		required = LaunchModel(opts.Model, modelMap)
-	}
-	key := env["ANTHROPIC_API_KEY"]
-	if key == "" {
-		return nil, fmt.Errorf("profile %s has no key", opts.Profile)
-	}
-	upstream := strings.TrimRight(env["ANTHROPIC_BASE_URL"], "/")
-	if upstream == "" {
-		return nil, fmt.Errorf("profile %s has no base_url to front", opts.Profile)
-	}
-	upstreamProxy := strings.TrimSpace(env["CCMORPH_UPSTREAM_PROXY"])
-
-	extras := adapterExtras(env)
-	hooksPath := strings.TrimSpace(extras["CCMORPH_SHIM_HOOKS"])
-	if hooksPath != "" {
-		if opts.Budget != nil {
-			return nil, &RefusalError{
-				Message: "a guarded launch cannot use a custom shim; remove CCMORPH_SHIM_HOOKS or relaunch without the budget knobs",
-				Refused: true,
-			}
-		}
-		if st, err := os.Stat(hooksPath); err != nil || !st.Mode().IsRegular() || !executable(hooksPath) {
-			return nil, fmt.Errorf("profile %s points CCMORPH_SHIM_HOOKS at a missing or non-executable file: %s", opts.Profile, hooksPath)
-		}
-	}
-
-	routeIdentity := hashHex("[" + q(upstream) + ", " + q(key) + "]")
-	cacheFile := cachePath(pdirs, upstream)
+	modelMap, required, key, upstream, upstreamProxy := spec.modelMap, spec.required, spec.key, spec.upstream, spec.upstreamProxy
+	extras, hooksPath, routeIdentity, cacheFile := spec.extras, spec.hooksPath, spec.routeIdentity, spec.cacheFile
 
 	rows, err := classifyInProcess(upstream, key, cacheFile, required, upstreamProxy, selectTimeout)
 	if err != nil {

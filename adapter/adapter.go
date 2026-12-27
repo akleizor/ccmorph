@@ -745,52 +745,20 @@ func Main(argv []string) int {
 	}
 
 	env := profileEnvFn(a.profile)
-	modelMap := map[string]any{}
-	if raw := env["CCMORPH_MODEL_MAP"]; raw != "" {
-		if err := json.Unmarshal([]byte(raw), &modelMap); err != nil {
-			die("profile %s: CCMORPH_MODEL_MAP is not a JSON object: %v", a.profile, err)
+	spec, err := prepareRouteSpec(a.profile, a.model, env, profileDirs, a.budget, a.ensureConfig == "")
+	if err != nil {
+		var ref *RefusalError
+		if errors.As(err, &ref) {
+			fmt.Printf("EXIT=%s\n", ref.Message)
+			return 1
 		}
+		die("%v", err)
 	}
-	// Preparation keys the map by the wire model id, like the shim's request-side
-	// lookup: never by the spelling the caller used.
-	if a.model != "" && a.ensureConfig == "" {
-		required = LaunchModel(a.model, modelMap)
-	}
-	key := env["ANTHROPIC_API_KEY"]
-	if key == "" {
-		die("profile %s has no key", a.profile)
-	}
-	upstream := strings.TrimRight(env["ANTHROPIC_BASE_URL"], "/")
-	if upstream == "" {
-		die("profile %s has no base_url to front", a.profile)
-	}
-	upstreamProxy := strings.TrimSpace(env["CCMORPH_UPSTREAM_PROXY"])
+	modelMap, required, key, upstream, upstreamProxy := spec.modelMap, spec.required, spec.key, spec.upstream, spec.upstreamProxy
+	extras, shimBinary, routeIdentity, cacheFile := spec.extras, spec.hooksPath, spec.routeIdentity, spec.cacheFile
 	// An unparsable proxy leaves probes on the environment's proxy, as before;
 	// never echo it here, it may carry a password.
 	setProbeVia(netroute.Parse(upstreamProxy))
-	// Profile request quirks ride as CCMORPH_* env to the shim, not as shim flags.
-	// CCMORPH_SHIM_HOOKS names a shim binary built with the profile's own hooks,
-	// run in place of the stock one; validated before anything is spawned, so a
-	// stale profile fails loudly at launch instead of inside the shim.
-	extras := adapterExtras(env)
-	hooksPath := strings.TrimSpace(extras["CCMORPH_SHIM_HOOKS"])
-	if hooksPath != "" {
-		if a.budget != nil {
-			fmt.Println("EXIT=a guarded launch cannot use a custom shim; remove CCMORPH_SHIM_HOOKS or relaunch without the budget knobs")
-			return 1
-		}
-		if st, err := os.Stat(hooksPath); err != nil || !st.Mode().IsRegular() || !executable(hooksPath) {
-			die("profile %s points CCMORPH_SHIM_HOOKS at a missing or non-executable file: %s", a.profile, hooksPath)
-		}
-	}
-	shimBinary := hooksPath // "": the stock shim, served inside this process
-
-	// Dialect classification is a property of the ENDPOINT, not the profile, so
-	// the cache is keyed by base_url in a shared dir: a second profile on a gateway
-	// another already classified starts instantly. The stored endpoint is still
-	// checked on load, so a hash collision or a moved URL is never mis-served.
-	routeIdentity := hashHex("[" + q(upstream) + ", " + q(key) + "]")
-	cacheFile := cachePath(profileDirs, upstream)
 
 	if a.ensureConfig != "" {
 		return ensureConfig(a, required, upstream, key, routeIdentity, cacheFile, upstreamProxy, shimBinary, extras)
@@ -838,57 +806,17 @@ func Main(argv []string) int {
 		err = nil
 	}
 	if err != nil {
-		// A launch with no model can discover one only from a listing; a
-		// refusal the endpoint answered must reach the ready-file reader as
-		// its true cause and the one step that repairs it — never a bare
-		// process death, and never a cause that is not what happened (#357).
-		// A rejected key is dead whatever model is named, so its refusal needs
-		// no model to be actionable (#374); the other refusals are about the
-		// listing itself, where no model named means no launch can pick one.
-		var refused refusingStatus
-		if a.auto && errors.As(err, &refused) {
-			if refused.code == 401 || refused.code == 403 {
-				fmt.Printf("EXIT=the endpoint rejected the API key (HTTP %d); replace it: ccmorph config %s\n",
-					refused.code, a.profile)
+		if a.auto {
+			var refusal messageRefusal
+			if required != "" && errors.As(err, &refusal) {
+				logf("%v", refusal)
+			}
+			var ref *RefusalError
+			if errors.As(classifyRefusal(a.profile, required, a.budget, err), &ref) {
+				fmt.Printf("EXIT=%s\n", ref.Message)
 				return 1
 			}
-			if required == "" {
-				switch refused.code {
-				case 404:
-					fmt.Printf("EXIT=the endpoint offers no model list (HTTP 404) and no model is set; set a model with ccmorph set %s model <model-id> and retry (the compatibility check may incur a small charge)\n",
-						a.profile)
-				default:
-					fmt.Printf("EXIT=the endpoint answered HTTP %d when asked for its model list; check the endpoint, or change it: ccmorph config %s\n",
-						refused.code, a.profile)
-				}
-				return 1
-			}
-		}
-		// A gateway that answered the launch's message with a refusal — an
-		// empty balance, a rate limit, its own failure — has named the launch's
-		// true cause: the reader sees the status and the gateway's own words,
-		// never an adapter problem (#375).
-		var refusal messageRefusal
-		if a.auto && required != "" && errors.As(err, &refusal) {
-			// The launcher passes a REFUSED line through untouched, so this
-			// line is the whole message: the repair its siblings carry has to
-			// be on it too (#448). An empty balance or a rate limit is the
-			// provider's own account, not this route, so it says so and names
-			// the command that shows or changes the endpoint this profile
-			// reaches; any other refusal is the gateway's own failure, where
-			// doctor is the one command that checks the route.
-			repair := "retry, or check the route: ccmorph doctor " + a.profile
-			switch refusal.status {
-			case 402:
-				repair = "top up the provider account, then retry; or change the route: ccmorph config " + a.profile
-			case 429:
-				repair = "wait for the provider's rate limit to reset, then retry; or change the route: ccmorph config " + a.profile
-			}
-			logf("%v", refusal)
-			fmt.Printf("EXIT=%v; %s\n", refusal, repair)
-			return 1
-		}
-		if a.budget != nil {
+		} else if a.budget != nil {
 			fmt.Printf("EXIT=%v\n", err)
 			return 1
 		}
