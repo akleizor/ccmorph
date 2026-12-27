@@ -1167,7 +1167,7 @@ TRANSCRIPT_RECORD_TAGS = ('json:"message"', 'json:"model"')
 # the model key by name, whichever accessor the copy chooses.
 TRANSCRIPT_MESSAGE_KEY = re.compile(r'Get\(\s*"message"\s*\)|\[\s*"message"\s*\]')
 TRANSCRIPT_MODEL_KEY = re.compile(r'Get\(\s*"model"\s*\)|\[\s*"model"\s*\]')
-TRANSCRIPT_MODEL_HOME = ROOT / "util" / "misc.go"
+TRANSCRIPT_MODEL_HOME = ROOT / "util" / "transcript_model.go"
 TRANSCRIPT_MODEL_OTHER_RULES = {
     "shim/usagerow.go": "it attributes each line's usage to the model that line names; "
                         "every line answers for itself, not the session's one model",
