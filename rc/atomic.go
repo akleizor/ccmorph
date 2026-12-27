@@ -150,3 +150,20 @@ func ReadRecordBytes(path string, limit int64) ([]byte, error) {
 	}
 	return data, nil
 }
+
+// ReadAccountConfigBytes reads a whole Claude account config (.claude.json)
+// with no size bound. MaxRecordBytes bounds the small RC state records this
+// package publishes; an account config is Claude Code's own growing document,
+// and the Python RC's seed_trust reads it whole (GH-2031): a config past
+// MaxRecordBytes must still get its trust marker instead of a
+// RecordTooLargeError that silently skips the seeding. The open still goes
+// through paths.OpenRegular, so a FIFO, socket or device under the name is
+// refused without blocking.
+func ReadAccountConfigBytes(path string) ([]byte, error) {
+	f, _, err := paths.OpenRegular(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}

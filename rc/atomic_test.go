@@ -425,6 +425,48 @@ func TestAtomicReadBoundedNonblocking(t *testing.T) {
 	})
 }
 
+func TestAtomicReadAccountConfigWhole(t *testing.T) {
+	t.Run("reads past MaxRecordBytes whole", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), ".claude.json")
+		body := strings.Repeat("h", int(MaxRecordBytes)+4096)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadAccountConfigBytes(path)
+		if err != nil || len(got) != len(body) {
+			t.Errorf("ReadAccountConfigBytes over a %d-byte config = %d bytes, %v; want the whole file",
+				len(body), len(got), err)
+		}
+	})
+
+	t.Run("fifo and directory are refused without blocking", func(t *testing.T) {
+		dir := t.TempDir()
+		fifo := filepath.Join(dir, ".claude.json")
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := ReadAccountConfigBytes(fifo)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, paths.ErrNotRegular) {
+				t.Errorf("ReadAccountConfigBytes FIFO error = %v, want ErrNotRegular", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("ReadAccountConfigBytes blocked on a FIFO")
+		}
+		if _, err := ReadAccountConfigBytes(dir); !errors.Is(err, paths.ErrNotRegular) {
+			t.Errorf("ReadAccountConfigBytes(directory) error = %v, want ErrNotRegular", err)
+		}
+		if _, err := ReadAccountConfigBytes(filepath.Join(dir, "missing.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("ReadAccountConfigBytes(missing) error = %v, want os.ErrNotExist", err)
+		}
+	})
+}
+
 func TestAtomicConcurrentWriters(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "hosted.json")
