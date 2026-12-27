@@ -81,6 +81,11 @@ func AtomicWrite(path string, data []byte, opts AtomicWriteOptions) error {
 	if path == "" {
 		return errors.New("rc: empty atomic write path")
 	}
+	parentLP, base, ok := splitLogicalFile(path)
+	if !ok {
+		return fmt.Errorf("rc: invalid atomic write path %q", path)
+	}
+	parent := parentLP.String()
 	mode := opts.Mode
 	if mode == 0 {
 		mode = PrivateFileMode
@@ -93,18 +98,30 @@ func AtomicWrite(path string, data []byte, opts AtomicWriteOptions) error {
 	}
 	prefix := opts.TempPrefix
 	if prefix == "" {
-		prefix = filepath.Base(path) + "."
+		prefix = base + "."
 	}
 	if strings.ContainsAny(prefix, `/\`) {
 		return errors.New("rc: temp prefix must be a file name in the target directory")
 	}
+	// Resolve the parent through the OS rather than filepath.Dir so paths
+	// containing "link/.." follow symlinks before ".." (matching Python's
+	// pathlib and os.OpenFile): util/paths.AtomicWrite calls filepath.Dir,
+	// which would otherwise collapse "link/.." lexically into another directory.
+	if opts.MkdirMode != 0 {
+		if err := os.MkdirAll(parent, opts.MkdirMode); err != nil {
+			return err
+		}
+	}
+	realParent, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return err
+	}
 	return paths.AtomicWrite(paths.WriteIn{
-		Path:  path,
+		Path:  filepath.Join(realParent, base),
 		Temp:  prefix + "*.tmp",
 		Data:  data,
 		Mode:  mode,
 		Sync:  true,
-		Mkdir: opts.MkdirMode,
 		Guard: opts.Guard,
 	})
 }
