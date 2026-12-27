@@ -39,6 +39,38 @@ func TestFzfInstallStep(t *testing.T) {
 	if got := FzfInstallStep(); got != fzfProjectPage {
 		t.Fatalf("without a package manager: %q", got)
 	}
+	// The complete precedence ladder across all six managers in the installer's
+	// order: each lower-ranked manager is also on PATH and must lose, and a
+	// manager script that would leave a marker when run must never run (#369).
+	managers := []struct{ probe, step string }{
+		{"brew", "brew install fzf"},
+		{"apt-get", "sudo apt-get install -y fzf"},
+		{"dnf", "sudo dnf install -y fzf"},
+		{"apk", "sudo apk add fzf"},
+		{"pacman", "sudo pacman -S fzf"},
+		{"zypper", "sudo zypper install -y fzf"},
+	}
+	markerDir := t.TempDir()
+	marker := filepath.Join(markerDir, "ran")
+	t.Setenv("CCMORPH_INSTALLSTEP_MARKER", marker)
+	for i, want := range managers {
+		dir := t.TempDir()
+		for _, m := range managers[i:] {
+			script := "#!/bin/sh\n: > \"$CCMORPH_INSTALLSTEP_MARKER\"\nexit 42\n"
+			if err := os.WriteFile(filepath.Join(dir, m.probe), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("PATH", dir)
+		if got := FzfInstallStep(); got != want.step {
+			t.Fatalf("with %s and lower managers on PATH: got %q, want %q", want.probe, got, want.step)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatalf("with %s on PATH: FzfInstallStep executed a package manager", want.probe)
+		} else if !os.IsNotExist(err) {
+			t.Fatalf("checking package-manager marker: %v", err)
+		}
+	}
 }
 
 // fzfSteps is install.sh's _ccm_pkg_hint table copied into Go, and nothing

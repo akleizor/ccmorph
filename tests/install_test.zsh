@@ -401,6 +401,63 @@ grep -qF '# >>> ccmorph >>>' "$d/home/.zshrc" \
   && fail "in-place install wired the rc" || ok "in-place install leaves the rc alone"
 [[ -x "$d/home/.local/bin/ccmorph" ]] \
   && ok "in-place install still places the command" || fail "in-place install skipped the command"
+
+# "Already home" resolves both directories: a source tree reached through a
+# symlinked HOME parent path, and a symlinked source path pointing at the
+# config dir, are both the same directory. Every copy must be skipped (the
+# source components keep their inodes), while the command is still placed and
+# the rc untouched.
+inplace_tree() {  # $1 = source tree placed at/aliased to the config dir
+  local src="$1"
+  mkdir -p "$src/bin" "$src/libexec"
+  cp "$REPO/bin/ccmorph" "$src/bin/ccmorph"
+  cp "$REPO/libexec/ccmorph-core" "$src/libexec/ccmorph-core"
+  cp -R "$REPO/share" "$src/share"
+  cp "$REPO/install.sh" "$src/install.sh"
+  chmod +x "$src/install.sh" "$src/bin/ccmorph" "$src/libexec/ccmorph-core"
+}
+d=$(fresh_env inplace_alias_home)
+real="$d/home"
+src="$real/.config/ccmorph"; inplace_tree "$src"
+ln -s "$real" "$d/home-link"
+ln "$src/share/model-catalogue.json" "$d/marker.model"
+ln "$src/install.sh" "$d/marker.install"
+env -i HOME="$d/home-link" ZDOTDIR="$d/home-link" \
+  PATH="$d/bin:/usr/bin:/bin:/opt/homebrew/bin" \
+  sh "$src/install.sh" >"$d/out" 2>&1; rc=$?
+(( rc == 0 )) && ok "in-place alias (symlinked home): exits 0" \
+  || { fail "in-place alias (symlinked home) rc=$rc"; cat "$d/out"; }
+[[ "$src/share/model-catalogue.json" -ef "$d/marker.model" \
+   && "$src/install.sh" -ef "$d/marker.install" ]] \
+  && ok "in-place alias (symlinked home): copies nothing onto itself (inodes survive)" \
+  || fail "in-place alias (symlinked home): copied a component onto itself"
+grep -qF '# >>> ccmorph >>>' "$d/home-link/.zshrc" 2>/dev/null \
+  && fail "in-place alias (symlinked home) wired the rc" \
+  || ok "in-place alias (symlinked home) leaves the rc alone"
+[[ -x "$d/home-link/.local/bin/ccmorph" ]] \
+  && ok "in-place alias (symlinked home) still places the command" \
+  || fail "in-place alias (symlinked home) skipped the command"
+
+d=$(fresh_env inplace_alias_source)
+src="$d/home/.config/ccmorph"; inplace_tree "$src"
+ln -s "$src" "$d/src-link"
+ln "$src/share/model-catalogue.json" "$d/marker.model"
+ln "$src/install.sh" "$d/marker.install"
+env -i HOME="$d/home" ZDOTDIR="$d/home" \
+  PATH="$d/bin:/usr/bin:/bin:/opt/homebrew/bin" \
+  sh "$d/src-link/install.sh" >"$d/out" 2>&1; rc=$?
+(( rc == 0 )) && ok "in-place alias (symlinked source): exits 0" \
+  || { fail "in-place alias (symlinked source) rc=$rc"; cat "$d/out"; }
+[[ "$src/share/model-catalogue.json" -ef "$d/marker.model" \
+   && "$src/install.sh" -ef "$d/marker.install" ]] \
+  && ok "in-place alias (symlinked source): copies nothing onto itself (inodes survive)" \
+  || fail "in-place alias (symlinked source): copied a component onto itself"
+grep -qF '# >>> ccmorph >>>' "$d/home/.zshrc" 2>/dev/null \
+  && fail "in-place alias (symlinked source) wired the rc" \
+  || ok "in-place alias (symlinked source) leaves the rc alone"
+[[ -x "$d/home/.local/bin/ccmorph" ]] \
+  && ok "in-place alias (symlinked source) still places the command" \
+  || fail "in-place alias (symlinked source) skipped the command"
 fi
 
 # --- 2c. upgrading migrates legacy registry data INTO the owning profile's conf --
@@ -565,6 +622,43 @@ if (( EUID != 0 )); then
     && ok "uninstall: an unreadable state-root link never names ~/.claude on the rm" \
     || { fail "uninstall: the unread state-root link names the native layer"; cat "$d/out.rootunread"; }
 fi
+# A source tree with no built core (the tag-archive shape: libexec/ exists but
+# holds no ccmorph-core) can still uninstall. The installed core is the one
+# that repairs known_marketplaces.json, and the command leaves while profiles
+# stay. Nothing here runs or needs a core beside install.sh.
+d=$(fresh_env uninstall_no_source_core)
+run_installer "$d"; rc=$?
+(( rc == 0 )) || { fail "no-source-core uninstall install rc=$rc"; cat "$d/out" }
+cfg="$d/home/.config/ccmorph"
+printf 'type=%s\nbase_url=%s\napi_key=%s\n' apikey http://gw.invalid sk_test > "$cfg/work.conf"
+mkdir -p "$d/home/.claude/plugins/marketplaces/example"
+print -r -- '{"example": {"source": {"source": "github", "repo": "owner/repo"}, "installLocation": "'"$cfg"'/profiles/work/plugins/marketplaces/example"}}' \
+  > "$d/home/.claude/plugins/known_marketplaces.json"
+src="$d/src"
+mkdir -p "$src/libexec"
+: > "$src/libexec/.gitkeep"
+cp "$REPO/install.sh" "$src/install.sh"
+chmod +x "$src/install.sh"
+[[ ! -e "$src/libexec/ccmorph-core" && -x "$cfg/libexec/ccmorph-core" ]] \
+  || fail "no-source-core uninstall: test setup lacks the intended core layout"
+env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" \
+  sh "$src/install.sh" --uninstall >"$d/out" 2>&1; rc=$?
+(( rc == 0 )) \
+  && ok "no-source-core uninstall: exits 0 from a source tree without a built core" \
+  || { fail "no-source-core uninstall: rc=$rc"; cat "$d/out"; }
+[[ ! -e "$d/home/.local/bin/ccmorph" ]] \
+  && ok "no-source-core uninstall: removes the command" \
+  || fail "no-source-core uninstall: left the command on PATH"
+[[ -f "$cfg/work.conf" ]] \
+  && ok "no-source-core uninstall: preserves the profile" \
+  || fail "no-source-core uninstall: deleted the profile"
+grep -qF "\"$d/home/.claude/plugins/marketplaces/example\"" "$d/home/.claude/plugins/known_marketplaces.json" \
+  && ! grep -qF "$cfg/profiles/work/plugins/marketplaces/example" "$d/home/.claude/plugins/known_marketplaces.json" \
+  && ok "no-source-core uninstall: the installed core repairs the plugin index" \
+  || { fail "no-source-core uninstall: plugin index still spelled through the profile"; cat "$d/home/.claude/plugins/known_marketplaces.json"; }
+! grep -qF 'No ccmorph-core binary' "$d/out" && ! grep -qF 'make shim' "$d/out" \
+  && ok "no-source-core uninstall: never asks for a source-tree core" \
+  || { fail "no-source-core uninstall: demanded a source-tree core"; cat "$d/out"; }
 fi
 
 # --- 5. uninstall removes ONLY the command, repairs the plugin index, and names
@@ -1800,6 +1894,74 @@ grep -qF "could not copy the mode of $d/home/.config/ccmorph/share/model-catalog
   || { fail "updatemode-fail: the refused mode copy was silent"; cat "$d/out"; }
 [[ -f "$d/home/.config/ccmorph/share/model-catalogue.json" ]] \
   && ok "updatemode-fail: the file still lands" || fail "updatemode-fail: the file did not land"
+# A destination reached through a symlink chain keeps its links: the update
+# follows every hop and replaces the final target by a rename beside it,
+# preserving that target's mode. A chain ending at a missing target creates
+# the final file there, never replacing a link in between.
+d=$(fresh_env updatemode_chain)
+run_installer "$d"; rc=$?
+(( rc == 0 )) || { fail "updatemode-chain install rc=$rc"; cat "$d/out" }
+cfg="$d/home/.config/ccmorph"
+chain_dir="$d/chain-targets"
+mkdir -p "$chain_dir/deep"
+mv "$cfg/share/model-catalogue.json" "$chain_dir/deep/catalogue.json"
+printf 'stale catalogue content that the update must replace\n' > "$chain_dir/deep/catalogue.json"
+chmod 640 "$chain_dir/deep/catalogue.json"
+# Keep a hardlink to the stale file: replacement by rename leaves this old
+# inode with stale bytes, while an in-place overwrite would rewrite both names.
+ln "$chain_dir/deep/catalogue.json" "$d/stale-target-before"
+cmp -s "$REPO/share/model-catalogue.json" "$chain_dir/deep/catalogue.json" \
+  && fail "updatemode-chain: fixture seeded the source bytes, so replacement would be invisible"
+ln -s ../../../../chain-targets/deep/mid "$cfg/share/model-catalogue.json"
+ln -s catalogue.json "$chain_dir/deep/mid"
+link_before=$(readlink "$cfg/share/model-catalogue.json")
+mid_before=$(readlink "$chain_dir/deep/mid")
+run_installer "$d"; rc=$?
+(( rc == 0 )) && ok "updatemode-chain: an update through a symlink chain exits 0" \
+  || { fail "updatemode-chain: update rc=$rc"; cat "$d/out" }
+[[ -L "$cfg/share/model-catalogue.json" && "$(readlink "$cfg/share/model-catalogue.json")" == "$link_before" \
+   && -L "$chain_dir/deep/mid" && "$(readlink "$chain_dir/deep/mid")" == "$mid_before" ]] \
+  && ok "updatemode-chain: every link in the chain stays a link to the same target" \
+  || { fail "updatemode-chain: the update replaced a link in the chain"; ls -l "$cfg/share/model-catalogue.json" "$chain_dir/deep"; }
+cmp -s "$REPO/share/model-catalogue.json" "$chain_dir/deep/catalogue.json" \
+  && ok "updatemode-chain: the final target receives the current source" \
+  || fail "updatemode-chain: the final target is not the source file"
+[[ "$(<"$d/stale-target-before")" == 'stale catalogue content that the update must replace' ]] \
+  && ok "updatemode-chain: the existing final target is replaced by rename, not overwritten in place" \
+  || fail "updatemode-chain: the existing final target was overwritten in place"
+got="$(LC_ALL=C ls -ld -- "$chain_dir/deep/catalogue.json" | cut -c2-10)"
+[[ "$got" == "rw-r-----" ]] \
+  && ok "updatemode-chain: the final target keeps its mode (rw-r-----)" \
+  || { fail "updatemode-chain: final target reads $got, want rw-r-----"; cat "$d/out"; }
+[[ -z "$(find "$chain_dir" -name '*.new.*' -print 2>/dev/null)" ]] \
+  && ok "updatemode-chain: no staging file is left beside the final target" \
+  || fail "updatemode-chain: a staging file was left beside the final target"
+
+d=$(fresh_env updatemode_dangling)
+run_installer "$d"; rc=$?
+(( rc == 0 )) || { fail "updatemode-dangling install rc=$rc"; cat "$d/out" }
+cfg="$d/home/.config/ccmorph"
+dangle_dir="$d/dangle-targets"
+mkdir -p "$dangle_dir"
+mv "$cfg/share/window-sources.json" "$dangle_dir/old.json"
+ln -s "$dangle_dir/mid1" "$cfg/share/window-sources.json"
+ln -s mid2 "$dangle_dir/mid1"
+ln -s window-sources.json "$dangle_dir/mid2"
+run_installer "$d"; rc=$?
+(( rc == 0 )) && ok "updatemode-dangling: an update through a chain to a missing target exits 0" \
+  || { fail "updatemode-dangling: update rc=$rc"; cat "$d/out" }
+[[ -L "$cfg/share/window-sources.json" && "$(readlink "$cfg/share/window-sources.json")" == "$dangle_dir/mid1" \
+   && -L "$dangle_dir/mid1" && "$(readlink "$dangle_dir/mid1")" == mid2 \
+   && -L "$dangle_dir/mid2" && "$(readlink "$dangle_dir/mid2")" == window-sources.json ]] \
+  && ok "updatemode-dangling: the links stay in place when the final target is missing" \
+  || { fail "updatemode-dangling: a link was replaced instead of the missing target"; ls -l "$cfg/share/window-sources.json" "$dangle_dir"; }
+[[ -f "$dangle_dir/window-sources.json" && ! -L "$dangle_dir/window-sources.json" ]] \
+  && cmp -s "$REPO/share/window-sources.json" "$dangle_dir/window-sources.json" \
+  && ok "updatemode-dangling: the missing final target is created with the source content" \
+  || { fail "updatemode-dangling: final target missing or wrong content"; ls -l "$dangle_dir"; }
+[[ -z "$(find "$dangle_dir" -name '*.new.*' -print 2>/dev/null)" ]] \
+  && ok "updatemode-dangling: no staging file is left in the final target's directory" \
+  || fail "updatemode-dangling: a staging file was left"
 fi
 
 # --- 7. missing optional deps warn, and never install unattended ------------
@@ -2087,8 +2249,8 @@ sed -n '/^_ccm_pkg_hint()/,/^}/p' "$REPO/install.sh" > "$d/hint.sh"
 [[ -s "$d/hint.sh" ]] && ok "hint: _ccm_pkg_hint is defined at column 0 in install.sh" || fail "hint: _ccm_pkg_hint not found in install.sh"
 hint_for() {  # $1 = package, rest = package managers present (as stubs); prints the hint
   local pkg="$1"; shift
-  rm -rf "$d/pbin"; mkdir -p "$d/pbin"
-  for m in "$@"; do printf '#!/bin/sh\necho "STUB %s CALLED" >&2\nexit 1\n' "$m" > "$d/pbin/$m"; chmod +x "$d/pbin/$m"; done
+  rm -rf "$d/pbin" "$d/ran"; mkdir -p "$d/pbin" "$d/ran"
+  for m in "$@"; do printf '#!/bin/sh\necho "STUB %s CALLED" >&2\n: > "%s/ran/%s"\nexit 1\n' "$m" "$d" "$m" > "$d/pbin/$m"; chmod +x "$d/pbin/$m"; done
   env -i PATH="$d/pbin" "$(command -v sh)" -c ". '$d/hint.sh'; _ccm_pkg_hint $pkg" 2>&1
 }
 [[ "$(hint_for zsh apt-get)" == 'sudo apt-get install -y zsh' ]] && ok "hint: apt-get -> sudo apt-get install -y zsh" || fail "hint: apt-get gave '$(hint_for zsh apt-get)'"
@@ -2109,6 +2271,26 @@ hint_for() {  # $1 = package, rest = package managers present (as stubs); prints
 [[ "$(hint_for zsh zypper pacman)" == 'sudo pacman -S zsh' ]] \
   && ok "hint: pacman outranks zypper" || fail "hint: pacman did not win"
 [[ "$(hint_for zsh apt-get)" != *'STUB'* ]] && ok "hint: a stub manager is only detected, never run" || fail "hint: ran a package manager"
+# The complete precedence ladder, all six managers in table order. At each
+# step every lower-ranked manager is also present on PATH, so only the first
+# probe can win; the stub would write a marker and fail if it were executed.
+hint_mgr=(brew apt-get dnf apk pacman zypper)
+hint_want=('brew install zsh' 'sudo apt-get install -y zsh' 'sudo dnf install -y zsh' \
+  'sudo apk add zsh' 'sudo pacman -S zsh' 'sudo zypper install -y zsh')
+for (( hint_i = 1; hint_i <= ${#hint_mgr}; hint_i++ )); do
+  hint_subset=()
+  for (( hint_j = hint_i; hint_j <= ${#hint_mgr}; hint_j++ )); do
+    hint_subset+=("${hint_mgr[$hint_j]}")
+  done
+  got="$(hint_for zsh "${hint_subset[@]}")"
+  [[ "$got" == "${hint_want[$hint_i]}" ]] \
+    && ok "hint: precedence $hint_i: ${hint_mgr[$hint_i]} wins over every lower-ranked manager" \
+    || fail "hint: precedence $hint_i: ${hint_mgr[$hint_i]} gave '$got' with [${hint_subset[*]}] present"
+  hint_ran=("$d/ran"/*(N))
+  [[ "$got" != *'STUB'* && ${#hint_ran} -eq 0 ]] \
+    && ok "hint: precedence $hint_i: ${hint_mgr[$hint_i]} stub was never executed" \
+    || fail "hint: precedence $hint_i: a package manager stub was executed"
+done
 
 # The same table, end to end, and zsh is OPTIONAL: a PATH holding every tool
 # but zsh installs, and claims no zsh requirement anywhere.
