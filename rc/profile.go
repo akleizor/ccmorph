@@ -37,8 +37,8 @@ func (e *ProfileError) Error() string {
 // ReadProfile reads stateDir/<name>.conf through the launch's own reader
 // (profile.Read) without securing or writing it, and projects only its
 // non-secret fields. BridgeCoreStamped is derived from the validated provider
-// through util.BridgeDriverForIn, exactly as `ccmorph-core util rc-conf`
-// derives it; it is false for every non-provider profile. A refusal is always
+// through util.BridgeDriverForIn, matching the provider driver's core-stamp
+// capability; it is false for every non-provider profile. A refusal is always
 // a *ProfileError, never the reader's own message.
 func ReadProfile(stateDir, name string) (Profile, error) {
 	conf, err := profile.Read(stateDir, name, false, profile.Defaults(), func(string) {})
@@ -75,10 +75,9 @@ func LookupProfile(stateDir, name string, report func(string)) Profile {
 
 // ProviderStartRefusal returns why the bridge for profile cannot start in the
 // words its own launch would say, "" when it may start, and "" when the
-// profile is not a readable provider profile. It applies the same
-// qualification as `ccmorph-core util rc-bridge-refusal`: only a readable
-// provider conf produces a bridge refusal; another type, a missing conf or a
-// conf the launch refuses is not a bridge refusal.
+// profile is not a readable provider profile. Only a readable provider conf
+// produces a bridge refusal; another type, a missing conf or a conf the launch
+// refuses is not a bridge refusal.
 func ProviderStartRefusal(stateDir, name string) string {
 	p, err := ReadProfile(stateDir, name)
 	if err != nil || p.Type != "provider" {

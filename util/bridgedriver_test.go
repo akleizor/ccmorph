@@ -20,18 +20,24 @@ func TestBridgeDriverCapabilities(t *testing.T) {
 		{"other", "cliproxyapi", false, false},
 	} {
 		t.Run(tc.provider, func(t *testing.T) {
-			root := confRoot(t, "demo", "type=provider\nprovider="+tc.provider+"\n")
-			d := BridgeDriverForConf(filepath.Join(root, "demo.conf"))
-			if d.Binary != tc.binary || d.UsesDiscoveredCatalog != tc.discovery {
-				t.Fatalf("binary=%q discovery=%t", d.Binary, d.UsesDiscoveredCatalog)
+			root := t.TempDir()
+			t.Setenv("CCMORPH_STATE_DIR", root)
+			conf := filepath.Join(root, "demo.conf")
+			if err := os.WriteFile(conf, []byte("type=provider\nprovider="+tc.provider+"\n"), 0o600); err != nil {
+				t.Fatal(err)
 			}
-			want := "bridge_core_stamped=false\n"
-			if tc.stamped {
-				want = "bridge_core_stamped=true\n"
-			}
-			out, stderr, code := runRCVerb(t, "rc-conf", "demo", "bridge_core_stamped")
-			if code != 0 || out != want {
-				t.Fatalf("rc-conf: exit %d, stdout %q, stderr %q", code, out, stderr)
+			for _, want := range []struct {
+				source string
+				driver BridgeDriver
+			}{
+				{"profile file", BridgeDriverForConf(conf)},
+				{"direct provider", BridgeDriverForIn(root, tc.provider)},
+			} {
+				d := want.driver
+				if d.Binary != tc.binary || d.UsesDiscoveredCatalog != tc.discovery || d.CoreStamped != tc.stamped {
+					t.Fatalf("%s driver binary=%q discovery=%t stamped=%t, want binary=%q discovery=%t stamped=%t",
+						want.source, d.Binary, d.UsesDiscoveredCatalog, d.CoreStamped, tc.binary, tc.discovery, tc.stamped)
+				}
 			}
 		})
 	}

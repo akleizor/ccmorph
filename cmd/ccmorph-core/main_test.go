@@ -2,10 +2,14 @@ package main
 
 import (
 	"errors"
+	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/akleizor/ccmorph/util"
 )
 
 func TestInstallCommandRegistered(t *testing.T) {
@@ -45,4 +49,29 @@ func TestInstallCommandRegisteredDispatchHelper(t *testing.T) {
 		return
 	}
 	commands["install"]([]string{"--bogus"})
+}
+
+func TestRetiredRCVerbsAreRejected(t *testing.T) {
+	t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
+	for _, tc := range []struct {
+		verb string
+		args []string
+		in   string
+	}{
+		{verb: "rc-conf", args: []string{"demo", "type"}},
+		{verb: "rc-probe", args: []string{strconv.Itoa(os.Getpid())}},
+		{verb: "rc-bridge-refusal", args: []string{"demo"}},
+		{verb: "rc-edge-name", in: "gw"},
+		{verb: "rc-safe-part", in: "gw"},
+		{verb: "rc-start-tag", args: []string{"x"}},
+		{verb: "rc-route-edge", args: []string{t.TempDir()}, in: "gw"},
+		{verb: "rc-switch-edge", args: []string{t.TempDir()}},
+	} {
+		t.Run(tc.verb, func(t *testing.T) {
+			argv := append([]string{tc.verb}, tc.args...)
+			if got := util.Main(argv, strings.NewReader(tc.in), io.Discard, io.Discard); got != 2 {
+				t.Errorf("util.Main(%q) = %d, want 2 (retired verb)", argv, got)
+			}
+		})
+	}
 }

@@ -1051,9 +1051,9 @@ def test_a_go_file_created_after_a_walk_is_seen(tmp_path, monkeypatch):
 # the Go core owns. The Go guards above cannot see those files, so a reader that
 # came back in Python would come back unseen. These two walk the add-on instead.
 #
-# Both rules are asked of the core by word now (`ccmorph-core util rc-probe`,
-# `... rc-conf`), so each guard bans the hand-rolled shape and nothing else: a
-# signal-sending kill is not a probe, and a line a script reads for any reason
+# Both rules live in the Go core now (util/proc.Probe and profile.Read through
+# profile.ParseConf), so each guard bans the hand-rolled shape and nothing else:
+# a signal-sending kill is not a probe, and a line a script reads for any reason
 # other than a conf field is not a conf reader.
 ADDON = ROOT / "addons" / "remote-control"
 
@@ -1104,9 +1104,9 @@ def test_addon_liveness_is_probed_only_through_the_core():
                  for path in addon_sources()
                  for n in py_bare_liveness(path.read_text())]
     assert not offenders, (
-        "os.kill(pid, 0) in the Remote Control add-on: ask the core instead "
-        "(`ccmorph-core util rc-probe <pid>`, which is util/proc.Probe), and say "
-        "at the call site how that site reads \"unknown\": " + "; ".join(offenders))
+        "os.kill(pid, 0) in the Remote Control add-on: ask the Go core instead "
+        "(util/proc.Probe in-process), and say at the call site how that site "
+        "reads \"unknown\": " + "; ".join(offenders))
 
 
 # A conf field read by matching `<field>=` at the start of a line: the shape
@@ -1144,9 +1144,8 @@ def test_the_addon_reads_a_conf_only_through_the_core():
                  for n in py_conf_readers(path.read_text())]
     assert not offenders, (
         "a profile conf is read line by line in the Remote Control add-on: ask "
-        "the core instead (`ccmorph-core util rc-conf <profile> <field>...`, "
-        "which is profile.Read over profile.ParseConf, the launch's own "
-        "syntax): " + "; ".join(offenders))
+        "the Go core instead (profile.Read over profile.ParseConf through "
+        "rc.ReadProfile, the launch's own syntax): " + "; ".join(offenders))
 
 
 # A transcript's model — the model that names a session's warm prompt cache —

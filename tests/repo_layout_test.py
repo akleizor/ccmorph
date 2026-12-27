@@ -115,3 +115,101 @@ def test_the_makefile_records_the_rig_needs_trade_issue_1408():
         "the comment beside `# rig-needs:` must name the exit 75 trade a tool "
         "no node has costs, or the next editor cannot know it (#1408)")
 
+
+SLIM_19_RETIRED_RC_VERBS = (
+    "rc-conf",
+    "rc-probe",
+    "rc-bridge-refusal",
+    "rc-edge-name",
+    "rc-safe-part",
+    "rc-start-tag",
+    "rc-route-edge",
+    "rc-switch-edge",
+)
+
+SLIM_19_PROC_RENAMES = {
+    "procargs.go": "proc_args.go",
+    "procargs_test.go": "proc_args_test.go",
+    "proctable_darwin.go": "proc_table_darwin.go",
+    "proctable_darwin_test.go": "proc_table_darwin_test.go",
+    "proctable_other.go": "proc_table_other.go",
+    "proctable_other_test.go": "proc_table_other_test.go",
+    "proctable_test.go": "proc_table_test.go",
+    "proctable_complete_test.go": "proc_table_complete_test.go",
+}
+
+SLIM_19_CITATION_FILES = (
+    "tests/go_helper_dedup_test.py",
+    "docs/ARCHITECTURE.md",
+    "docs/entropy-progress.md",
+    "rc/profile.go",
+    "rc/profile_test.go",
+    "util/bridgedriver.go",
+)
+
+
+def test_slim_19_retired_rc_helpers_removed():
+    util = ROOT / "util"
+    for name in ("rcrules.go", "rcrules_test.go"):
+        assert not (util / name).exists(), f"util/{name} must be deleted"
+    main_src = (util / "main.go").read_text()
+    for verb in ("rc-conf", "rc-probe", "rc-bridge-refusal"):
+        assert f'"{verb}"' not in main_src, f"util/main.go still registers {verb}"
+    rcverbs = (ROOT / "agentproxy" / "rcverbs.go").read_text()
+    for verb in SLIM_19_RETIRED_RC_VERBS:
+        assert f'"{verb}"' not in rcverbs, f"agentproxy/rcverbs.go still registers {verb}"
+    assert '"rc-proc-started"' in rcverbs, "agentproxy/rcverbs.go must keep rc-proc-started"
+    assert "ScriptedPopen" not in (ROOT / "tests" / "support.py").read_text(), \
+        "tests/support.py still defines ScriptedPopen"
+    me = Path(__file__).resolve()
+    for path in sorted((ROOT / "tests").rglob("*.py")):
+        if path.resolve() == me:
+            continue
+        assert "ScriptedPopen" not in path.read_text(errors="replace"), \
+            f"{path.relative_to(ROOT)} still references ScriptedPopen"
+
+
+def test_slim_19_proc_filenames_renamed():
+    util = ROOT / "util"
+    for old, new in SLIM_19_PROC_RENAMES.items():
+        assert (util / new).is_file(), f"util/{old} must be renamed to util/{new}"
+        assert not (util / old).exists(), f"old util/{old} still exists"
+    old_pattern = re.compile(
+        r"\b(" + "|".join(re.escape(old) for old in SLIM_19_PROC_RENAMES) + r")\b")
+    me = Path(__file__).resolve()
+    offenders = []
+    for base in (ROOT / "tests", ROOT / "docs"):
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.resolve() == me:
+                continue
+            if path.suffix not in {".py", ".md", ".sh", ".zsh"}:
+                continue
+            for lineno, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+                match = old_pattern.search(line)
+                if match:
+                    offenders.append(f"{path.relative_to(ROOT)}:{lineno}: {match.group(0)}")
+    assert not offenders, "old util proc filename citations remain: " + "; ".join(offenders)
+
+
+def test_slim_19_citations_retargeted():
+    for rel in SLIM_19_CITATION_FILES:
+        path = ROOT / rel
+        if rel == "util/bridgedriver.go" and not path.exists():
+            path = ROOT / "util" / "bridge_driver.go"
+        assert path.is_file(), f"citation file missing: {rel}"
+        text = path.read_text(errors="replace")
+        for verb in SLIM_19_RETIRED_RC_VERBS:
+            assert verb not in text, f"{path.relative_to(ROOT)} still cites {verb}"
+    bridge_test = ROOT / "util" / "bridgedriver_test.go"
+    if not bridge_test.exists():
+        bridge_test = ROOT / "util" / "bridge_driver_test.go"
+    assert bridge_test.is_file(), "bridge driver test missing"
+    bridge_test_src = bridge_test.read_text(errors="replace")
+    assert "rc-conf" not in bridge_test_src and "runRCVerb" not in bridge_test_src, \
+        "bridge driver test must call BridgeDriverForIn directly instead of rc-conf"
+    arch = (ROOT / "docs" / "ARCHITECTURE.md").read_text(errors="replace")
+    assert "BridgeCoreStamped" in arch and "BridgeDriverForIn" in arch, \
+        "ARCHITECTURE must describe the in-process stamped bridge read"
+    assert "rc.ReadProfile" in arch or "ReadProfile" in arch, \
+        "ARCHITECTURE must name the remote-control profile reader"
+
