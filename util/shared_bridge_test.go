@@ -126,7 +126,7 @@ func stubProbe(t *testing.T, f func(port, key string) bool) {
 // Two sessions of one provider profile share one bridge; the last one out stops it (#250).
 // The bridge is a sleep process plus an in-process listing: bridgeStart has its own test.
 //
-// Same check as on main (util/sharedbridge_test.go:17 there): one start for two
+// Same check as on main (util/shared_bridge_test.go:17 there): one start for two
 // sessions, the first release leaves it running, the last stops it and removes
 // the handle, and a later launch starts a new one. Two things moved: the
 // listing is a stub because a sandbox may refuse loopback ports, and the fake

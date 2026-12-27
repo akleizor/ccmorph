@@ -37,7 +37,7 @@
   {
    "id": "inspect-hides-origin",
    "feature": "settings",
-   "file": "util/modelblock.go",
+   "file": "util/model_block.go",
    "old": "return \"saved in this profile\"",
    "new": "return \"from the profile\"",
    "red": [

@@ -144,7 +144,7 @@ SLIM_19_CITATION_FILES = (
     "docs/entropy-progress.md",
     "rc/profile.go",
     "rc/profile_test.go",
-    "util/bridgedriver.go",
+    "util/bridge_driver.go",
 )
 
 
@@ -194,15 +194,11 @@ def test_slim_19_proc_filenames_renamed():
 def test_slim_19_citations_retargeted():
     for rel in SLIM_19_CITATION_FILES:
         path = ROOT / rel
-        if rel == "util/bridgedriver.go" and not path.exists():
-            path = ROOT / "util" / "bridge_driver.go"
         assert path.is_file(), f"citation file missing: {rel}"
         text = path.read_text(errors="replace")
         for verb in SLIM_19_RETIRED_RC_VERBS:
             assert verb not in text, f"{path.relative_to(ROOT)} still cites {verb}"
-    bridge_test = ROOT / "util" / "bridgedriver_test.go"
-    if not bridge_test.exists():
-        bridge_test = ROOT / "util" / "bridge_driver_test.go"
+    bridge_test = ROOT / "util" / "bridge_driver_test.go"
     assert bridge_test.is_file(), "bridge driver test missing"
     bridge_test_src = bridge_test.read_text(errors="replace")
     assert "rc-conf" not in bridge_test_src and "runRCVerb" not in bridge_test_src, \
