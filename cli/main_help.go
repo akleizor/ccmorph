@@ -203,6 +203,8 @@ func (l *launcher) usageAt(topic string, width int) int {
 			help(usageLine("mv"), "Rename a profile")
 			help(usageLine("rm"), "Delete a profile and its private sign-in state")
 			help(usageLine("profile"), "Name the profile a session runs on")
+			help(usageLine("sessions"), "List live ccmorph sessions and their binary versions")
+			help(usageLine("reload"), "Reload one running session in place onto the installed binary")
 			help(usageLine("update"), "Update to the latest version, or to a branch or tag")
 			help(usageLine("uninstall"), "Remove the command; profiles stay")
 		}
@@ -483,6 +485,15 @@ This command does not work from an unrelated terminal.`},
 	"profile": {"ccmorph profile", `Inside a running Claude session, type: ! ccmorph profile
 It prints the profile the session runs on. The status line names the same
 profile without a command, and a hop changes both.`},
+	"sessions": {"ccmorph sessions [--json]", `List live interactive Claude Code sessions launched by ccmorph.
+Each row shows its profile, ccmorph version (marked outdated when it differs
+from the installed binary), live status, session id, and title or folder.
+--json emits structured facts for callers; this command is read-only.`},
+	"reload": {"ccmorph reload <id> [--if-idle] [--json]", `Reload one running ccmorph session in place by session id or relay id.
+The launcher stops its helpers and execs the installed ccmorph binary with
+--resume and the session's original launch flags, keeping the terminal pane.
+--if-idle refuses unless Claude Code currently reports idle.
+Private sessions and sessions started by an older ccmorph build are refused.`},
 	"update": {"ccmorph update [ref]", `Download the latest release and run its installer, which updates this install
 in place. A branch or tag may be named instead (ccmorph update main), but that
 archive contains no ccmorph-core binary, so a plain branch update is refused

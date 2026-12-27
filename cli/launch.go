@@ -79,15 +79,18 @@ type launcher struct {
 	// relayCrossed marks the pass that follows a hop onto another profile's
 	// config: only there can first-run questions meet a person mid-session, so
 	// only there does the launch say which answer is safe (#258).
-	relayCrossed bool
+	relayCrossed  bool
+	activeSession *sessionRecord // non-nil only during an interactive runClaude pass
 }
 
 // relayNext is what one launch hands the driver when Claude Code exited for a hop.
 // fresh marks a hop with no conversation to carry: the target starts a new one.
+// reload marks an atomic `ccmorph reload` request that re-execs the installed binary.
 type relayNext struct {
 	args             []string
 	profile, session string
 	crossed, fresh   bool
+	reload           bool
 }
 
 // Main runs one `ccmorph run`. Paths and env-key lists come from _CCMORPH_*
@@ -171,6 +174,19 @@ func (l *launcher) launchMain(args []string) int {
 		from, relaySession = l.launched, next.session
 		args, profileName, interactive, native = next.args, next.profile, false, true
 		l.relayCrossed = next.crossed
+		if next.reload {
+			l.log("relay reload profile=" + next.profile + " session=" + next.session)
+			label := next.profile
+			if label == "" {
+				label = "session"
+			}
+			fmt.Printf("\n%sccmorph:%s reloading %s%s%s...\n\n", l.accent, l.reset, l.bold, label, l.reset)
+			l.stopHelpers()
+			if err := l.execInstalled(next); err != nil {
+				l.log("relay reload exec fallback err=" + err.Error())
+			}
+			continue
+		}
 		if next.fresh {
 			// No conversation to carry: one line says so, and the cache notice a
 			// resume owes stays unsaid (#288).
