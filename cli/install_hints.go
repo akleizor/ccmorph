@@ -137,12 +137,10 @@ func installCompletionHint(w io.Writer, ctx installHintContext) bool {
 		return false
 	}
 	fmt.Fprintln(w)
-	quoted := installShellQuote(compDir)
 	switch {
 	case compinitRuns:
 		fmt.Fprintf(w, "Tab completion for ccmorph is in %s, which zsh does not search yet.\n", compDir)
 		fmt.Fprintf(w, "  Add this line to %s yourself, above the line that runs compinit (or loads Oh My Zsh); Tab completes in the next zsh you start:\n", zshrc)
-		fmt.Fprintf(w, "  fpath=(%s $fpath)\n", quoted)
 	case bound:
 		if compinitKnown {
 			fmt.Fprintf(w, "%s puts %s on fpath, but nothing in it starts zsh's completion system.\n", zshrc, compDir)
@@ -150,7 +148,6 @@ func installCompletionHint(w io.Writer, ctx installHintContext) bool {
 			fmt.Fprintf(w, "%s puts %s on fpath, but whether it starts zsh's completion system could not be checked.\n", zshrc, compDir)
 		}
 		fmt.Fprintf(w, "  Add this line to %s yourself, under the fpath line; Tab completes in the next zsh you start:\n", zshrc)
-		fmt.Fprintln(w, "  autoload -Uz compinit && compinit")
 	default:
 		if compinitKnown {
 			fmt.Fprintf(w, "Tab completion for ccmorph is in %s, which zsh does not search — and nothing starts zsh's completion system.\n", compDir)
@@ -158,7 +155,11 @@ func installCompletionHint(w io.Writer, ctx installHintContext) bool {
 			fmt.Fprintf(w, "Tab completion for ccmorph is in %s, which zsh does not search — and whether zsh's completion system starts could not be checked.\n", compDir)
 		}
 		fmt.Fprintf(w, "  Add these two lines to %s yourself; Tab completes in the next zsh you start:\n", zshrc)
-		fmt.Fprintf(w, "  fpath=(%s $fpath)\n", quoted)
+	}
+	if !bound {
+		fmt.Fprintf(w, "  fpath=(%s $fpath)\n", installShellQuote(compDir))
+	}
+	if !compinitRuns {
 		fmt.Fprintln(w, "  autoload -Uz compinit && compinit")
 	}
 	return true
@@ -169,7 +170,7 @@ func installCompletionHint(w io.Writer, ctx installHintContext) bool {
 func installClosingReport(w io.Writer, ctx installHintContext, snapshot InstallSnapshot, newVersion, ccmorphCmd string) {
 	fmt.Fprintln(w)
 	if snapshot.IsUpdate {
-		if snapshot.PriorVersion != "" && snapshot.PriorVersion != newVersion {
+		if snapshot.versionChanges(newVersion) {
 			fmt.Fprintf(w, "Done. Updated ccmorph %s -> %s.\n", snapshot.PriorVersion, newVersion)
 		} else {
 			fmt.Fprintf(w, "Done. ccmorph %s reinstalled in place.\n", newVersion)
