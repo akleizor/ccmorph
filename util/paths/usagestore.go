@@ -332,8 +332,20 @@ func callerRows(rows []UsageArchiveRow) []UsageArchiveRow {
 // Neither file present returns nil, nil; incomplete or mismatched generations
 // return no rows and an error.
 func ReadUsageArchive(dayPath string) ([]UsageArchiveRow, error) {
+	return readUsageArchive(dayPath, true)
+}
+
+// ReadUsageArchiveUncached reads and verifies usage/<day>.jsonl without
+// inserting it into the process-global archive memo. One-shot maintenance
+// (migration and background compaction) uses this so scanning historical days
+// does not pin hundreds of megabytes in a long-lived daemon's heap.
+func ReadUsageArchiveUncached(dayPath string) ([]UsageArchiveRow, error) {
+	return readUsageArchive(dayPath, false)
+}
+
+func readUsageArchive(dayPath string, memoize bool) ([]UsageArchiveRow, error) {
 	stamp, haveStamp := UsageArchiveStamp(dayPath)
-	if haveStamp {
+	if memoize && haveStamp {
 		if rows, ok := archiveMemoGet(dayPath, stamp); ok {
 			return rows, nil
 		}
@@ -411,7 +423,7 @@ func ReadUsageArchive(dayPath string) ([]UsageArchiveRow, error) {
 	// Remember the generation only if it did not move under this read: the
 	// bytes just read belong to the stamp taken before them, and a pair that
 	// changed in between is answered but never memoised.
-	if haveStamp {
+	if memoize && haveStamp {
 		if after, ok := UsageArchiveStamp(dayPath); ok && after == stamp {
 			archiveMemoPut(dayPath, after, rows)
 		}

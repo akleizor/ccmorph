@@ -174,3 +174,28 @@ func TestReadUsageArchiveForgetsNothingUnsettled(t *testing.T) {
 		t.Fatalf("a settled generation was not remembered: %d loads, want 3", got)
 	}
 }
+
+// One-shot maintenance reads via ReadUsageArchiveUncached must never populate
+// archiveMemos so scanning historical days does not pin them in daemon memory.
+func TestReadUsageArchiveUncachedDoesNotPopulateMemo(t *testing.T) {
+	settleTestArchive(t)
+	path := writeArchiveTestDay(t, t.TempDir(), "2026-10-18", map[string]string{"a.json": `{"x":1}`})
+	loads := countArchiveLoads(t)
+	for i := 0; i < 2; i++ {
+		rows, err := ReadUsageArchiveUncached(path)
+		if err != nil || len(rows) != 1 || rows[0].Name != "a.json" {
+			t.Fatalf("ReadUsageArchiveUncached = (%v, %v)", rows, err)
+		}
+	}
+	if got := atomic.LoadInt32(loads); got != 2 {
+		t.Fatalf("ReadUsageArchiveUncached hit memo: %d loads, want 2", got)
+	}
+	// A subsequent cached ReadUsageArchive must still miss once because
+	// ReadUsageArchiveUncached did not insert into archiveMemos.
+	if _, err := ReadUsageArchive(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(loads); got != 3 {
+		t.Fatalf("ReadUsageArchive after uncached read had %d loads, want 3 (no prior memo entry)", got)
+	}
+}
