@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +24,7 @@ import (
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/netroute"
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/shim"
 )
 
@@ -284,7 +287,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		target := ctxwindow.APIURL(c.Upstream, "/v1/messages/count_tokens")
 		resp, err := c.forward(r, target, route.Dialect, raw)
 		if err != nil {
-			sendJSON(w, 502, failure(502, "gateway request failed"))
+			c.upstreamFailure(w, r, target, err)
 			return
 		}
 		defer resp.Body.Close()
@@ -364,7 +367,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := c.forward(r, target, route.Dialect, payload)
 	if err != nil {
-		sendJSON(w, 502, failure(502, "gateway request failed"))
+		c.upstreamFailure(w, r, target, err)
 		return
 	}
 	defer resp.Body.Close()
@@ -383,6 +386,39 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		t.complete(out)
 	}
+}
+
+// urlInError matches a URL embedded in an error string so its userinfo can
+// be removed before the error reaches a client or the log.
+var urlInError = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"']+`)
+
+// upstreamFailureMessage names the upstream and proxy route a transport error
+// happened on, never a credential. The bare "gateway request failed" made an
+// unreachable private route look like a healthy local gateway's transient
+// server error; the cause is what the person needs.
+func upstreamFailureMessage(target, proxyURL string, err error) string {
+	cause := err
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		cause = ue.Err
+	}
+	detail := urlInError.ReplaceAllStringFunc(cause.Error(), profile.RedactURL)
+	msg := "upstream request to " + profile.RedactURL(target) + " failed"
+	if proxyURL != "" {
+		msg += " via proxy " + profile.RedactURL(proxyURL)
+	}
+	if detail != "" {
+		msg += ": " + detail
+	}
+	return msg
+}
+
+// upstreamFailure logs the transport error and answers the client with the
+// cause, not a generic 502. Headers and payload bytes never reach this path.
+func (c *snapshot) upstreamFailure(w http.ResponseWriter, r *http.Request, target string, err error) {
+	msg := upstreamFailureMessage(target, c.ProxyURL, err)
+	fmt.Fprintf(os.Stderr, "translator: upstream error on %s %s: %s\n", r.Method, r.URL.Path, msg)
+	sendJSON(w, 502, failure(502, msg))
 }
 
 func copyUpstreamResponse(w http.ResponseWriter, resp *http.Response) {
