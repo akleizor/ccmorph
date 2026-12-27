@@ -12,7 +12,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -108,25 +107,7 @@ var pickerHasTerminal = func() bool { return isTTY(0) || ttyUsable() }
 
 // label is _ccm_ui_label: ROW is label[<TAB>description].
 func (t uiTheme) label(row string, width int, focused bool, rowWidth int) string {
-	lab, detail, has := strings.Cut(row, "\t")
-	lab = fit(lab, width)
-	pad := ""
-	if has {
-		if rowWidth > 0 {
-			detail = fit(detail, rowWidth-width-uiGap)
-		}
-		if detail != "" {
-			pad = strings.Repeat(" ", max(0, width-cells(lab)+uiGap))
-		}
-	}
-	out := lab
-	if focused {
-		out = t.focus + lab + t.reset
-	}
-	if has && detail != "" {
-		out += pad + t.gray + noCntrl(detail) + t.reset
-	}
-	return out
+	return t.rowLines(row, width, focused, rowWidth, rowWidth == 0)[0]
 }
 
 // searchRows is the lines a search picker feeds fzf, one per row: the row's
@@ -210,53 +191,32 @@ func (t uiTheme) search(prompt string, rows []string) (string, int) {
 			case err = <-done:
 				break waitFZF
 			case <-sigs:
-				// A hangup while fzf waits is the input ending, not the
-				// ordinary Esc cancel fzf reports with exit 130.
-				ended = true
-				_ = cmd.Process.Kill()
-				err = <-done
-				break waitFZF
 			case <-ticker.C:
-				// A terminal that closed while fzf runs must end the wait
-				// even if the child does not return on its own.
-				if ttyGone(os.Stdin) {
-					ended = true
-					_ = cmd.Process.Kill()
-					err = <-done
-					break waitFZF
+				if !ttyGone(os.Stdin) {
+					continue
 				}
 			}
+			ended = true
+			_ = cmd.Process.Kill()
+			<-done
+			break
 		}
-		if !ended {
-			// A hangup delivered to the process group may end fzf just as it
-			// reaches us; keep the hangup even when the child's exit is seen
-			// first.
-			select {
-			case <-sigs:
-				ended = true
-			default:
+		// The child may report SIGHUP before the parent sees it.
+		select {
+		case <-sigs:
+			ended = true
+		default:
+		}
+		var ee *exec.ExitError
+		if !ended && errors.As(err, &ee) {
+			if ws, ok := ee.Sys().(syscall.WaitStatus); ok {
+				ended = ws.Signaled() && ws.Signal() == syscall.SIGHUP
 			}
-			var ee *exec.ExitError
-			if !ended && errors.As(err, &ee) {
-				if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() && ws.Signal() == syscall.SIGHUP {
-					ended = true
-				}
-			}
 		}
-		choice := ""
-		if !ended {
-			choice = strings.TrimRight(outBuf.String(), "\n")
-		}
-		if ended {
+		choice := strings.TrimRight(outBuf.String(), "\n")
+		if ended || err != nil || choice == "" {
 			t.cancelled()
-			return "", uiInputEnded
-		}
-		if err != nil || choice == "" {
-			// fzf answers Esc with exit 130 and no choice: a leave, like any
-			// picker. A terminal that closed under it is not that leave: the
-			// terminal is gone, so the input ended (#1030).
-			t.cancelled()
-			if ttyGone(os.Stdin) {
+			if ended || ttyGone(os.Stdin) {
 				return "", uiInputEnded
 			}
 			return "", 1
@@ -357,22 +317,15 @@ func uiInputShown(prompt string, secret bool, shown func(string) string) (string
 	}
 	// Signals and raw mode before the prompt: a key typed the moment it shows
 	// must not reach a cooked terminal or kill the process unrestored.
-	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(sigs)
+	sigs, stop := watchInputSignals()
+	defer stop()
 	restore, err := rawTTY(os.Stdin)
 	if err != nil {
 		return "", 1
 	}
 	_, columns := termSize()
 	fold := isTTY(2) && os.Getenv("TERM") != "dumb"
-	if fold {
-		// The hint is fitted like the heading, so the block is always two
-		// lines plus the answer: the fold's erase counts what was printed.
-		fmt.Fprint(w, t.heading(prompt, columns)+"\n"+uiMargin+t.gray+fit("Enter Submit · Esc Cancel", columns-len(uiMargin))+t.reset+"\n"+t.focus+"❯"+t.reset+" ")
-	} else {
-		fmt.Fprint(w, prompt+" (Enter Submit · Esc Cancel) ")
-	}
+	t.paintPrompt(prompt, "Enter Submit · Esc Cancel", columns, fold, nil)
 	value, rc := readKeyLine(readKeys(), sigs, secret, w)
 	restore()
 	fmt.Fprintln(w)
@@ -425,85 +378,84 @@ func readLine(f *os.File) (string, bool) {
 // line; callers ignore the value when rc is not 0.
 func readKeyLine(k *keys, sigs <-chan os.Signal, secret bool, w *os.File) (string, int) {
 	var value []byte
-	erase := func(removed []byte) {
-		if !secret {
-			fmt.Fprint(w, strings.Repeat("\b \b", cells(string(removed))))
-		}
-	}
 	for {
 		c, s, ok := k.next(0, sigs, nil)
-		if s != nil {
+		switch {
+		case s != nil:
 			return string(value), sigRC(s)
-		}
-		if !ok {
-			// The terminal's input ended, which is not the leave Esc and ^D
-			// ask for: the status says so and the caller names the cause
-			// (#1030).
+		case !ok:
 			return string(value), uiInputEnded
 		}
-		switch {
-		case c == '\r' || c == '\n':
+		switch c {
+		case '\r', '\n':
 			return string(value), 0
-		case c == 3:
+		case 3:
 			return string(value), 130
-		case c == 4:
+		case 4:
 			return string(value), 1
-		case c == 27:
-			n, s, ok := k.next(80*time.Millisecond, sigs, nil)
-			if s != nil {
-				return string(value), sigRC(s)
-			}
-			if !ok {
-				// Esc's window closing with nothing is a bare Esc; a terminal
-				// that closed inside it is the input ending (#1030).
-				if k.gone() {
-					return string(value), uiInputEnded
-				}
-				return string(value), 1
-			}
-			if n != '[' && n != 'O' {
-				return string(value), 1
+		case 27:
+			if rc := k.escape(sigs); rc != 0 {
+				return string(value), rc
 			}
 			for {
-				n, s, ok = k.next(80*time.Millisecond, sigs, nil)
-				if s != nil {
-					return string(value), sigRC(s)
+				tail, done, sig := k.seqTail(sigs)
+				if sig != nil {
+					return string(value), sigRC(sig)
 				}
-				if !ok {
-					if k.gone() {
+				if done || len(tail) < 16 {
+					if !done && k.gone() {
 						return string(value), uiInputEnded
 					}
 					break
 				}
-				if unicode.IsLetter(rune(n)) || n == '~' {
-					break
-				}
 			}
-		case c == 127 || c == 8:
-			if len(value) > 0 {
-				_, n := utf8.DecodeLastRune(value)
-				erase(value[len(value)-n:])
-				value = value[:len(value)-n]
-			}
-		case c == 21:
-			erase(value)
-			value = nil
-		case c == 23:
-			rest := bytes.TrimRight(value, " \t")
-			if i := bytes.LastIndexAny(rest, " \t"); i >= 0 {
-				rest = rest[:i+1]
-			} else {
-				rest = nil
-			}
-			erase(value[len(rest):])
-			value = append([]byte(nil), rest...)
-		case c < 32:
 		default:
-			value = append(value, byte(c))
+			before := value
+			value = editKeyLine(value, c)
 			if !secret {
-				w.Write([]byte{byte(c)})
+				echoEdit(w, before, value)
 			}
 		}
+	}
+}
+
+func watchInputSignals() (chan os.Signal, func()) {
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	return sigs, func() { signal.Stop(sigs) }
+}
+
+func (t uiTheme) paintPrompt(prompt, hint string, columns int, fold bool, input []byte) int {
+	if !fold {
+		line := prompt + " (" + hint + ") "
+		fmt.Fprint(os.Stderr, line)
+		return cells(line)/columns + 1
+	}
+	fmt.Fprint(os.Stderr, t.heading(prompt, columns)+"\n"+t.hintLine(hint, columns)+"\n"+t.focus+"❯"+t.reset+" "+string(input))
+	return 2 + typedLines(cells(string(input)), columns)
+}
+
+func editKeyLine(value []byte, key int) []byte {
+	switch {
+	case key == 127 || key == 8:
+		_, n := utf8.DecodeLastRune(value)
+		return value[:len(value)-n]
+	case key == 21:
+		return nil
+	case key == 23:
+		rest := bytes.TrimRight(value, " \t")
+		return rest[:bytes.LastIndexAny(rest, " \t")+1]
+	case key >= 32:
+		return append(value, byte(key))
+	}
+	return value
+}
+
+func echoEdit(w *os.File, before, after []byte) {
+	if len(after) > len(before) {
+		w.Write(after[len(before):])
+	} else if len(after) < len(before) {
+		fmt.Fprint(w, strings.Repeat("\b \b", cells(string(before[len(after):]))))
 	}
 }
 
