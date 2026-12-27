@@ -14177,8 +14177,8 @@ test_context_save_warns_only_for_models_the_listing_leaves_out_issue_370() {
   if err=$(ccmorph models context b nosuch-model 100000 2>&1 >/dev/null); then
     assert_contains "$err" "'nosuch-model' is not listed by b" \
       'the provider warning must say the route does not list the model' || rc=1
-    assert_contains "$err" 'ccmorph models probe b' \
-      'the provider warning must name the probe that lists the route' || rc=1
+    assert_contains "$err" 'ccmorph models b' \
+      'the provider warning must name the models command that lists the route' || rc=1
   else
     print -u2 -- 'saving an unprobed provider model must still succeed'
     rc=1
@@ -14188,8 +14188,8 @@ test_context_save_warns_only_for_models_the_listing_leaves_out_issue_370() {
       'an out-of-range provider save must still print the clamp advisory' || rc=1
     assert_contains "$err" "'nosuch-model' is not listed by b" \
       'an out-of-range provider save must still warn' || rc=1
-    assert_contains "$err" 'ccmorph models probe b' \
-      'the out-of-range provider warning must name the probe' || rc=1
+    assert_contains "$err" 'ccmorph models b' \
+      'the out-of-range provider warning must name the models command' || rc=1
   else
     print -u2 -- 'an out-of-range unprobed provider save must still succeed'
     rc=1

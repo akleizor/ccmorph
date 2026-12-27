@@ -35,7 +35,7 @@ func TestTheUnlistedModelWarningAsksTheRouteThatCannotBeAskedOffline(t *testing.
 			for _, needle := range []string{
 				"'" + model + "' is not listed by b",
 				"the limit is saved for when it appears",
-				"ccmorph models probe b",
+				"ccmorph models b",
 			} {
 				if !strings.Contains(msg, needle) {
 					t.Fatalf("provider warning for %s at %s is missing %q: %q", model, value, needle, msg)
@@ -51,13 +51,13 @@ func TestTheUnlistedModelWarningAsksTheRouteThatCannotBeAskedOffline(t *testing.
 
 // #449 (from #268, #372, #390): both not-served sentences named `ccmorph
 // models` for every kind, but models refuses a sub or token profile, and probe
-// refuses them too; a provider's listing is read by its probe, not by models.
+// refuses them too. Both API-key and provider profiles answer `ccmorph models`.
 // Each sentence names the verb its profile accepts.
 func TestTheNotServedAdviceNamesAVerbTheProfileAccepts(t *testing.T) {
 	t.Parallel()
 	cases := []struct{ typ, want, refused string }{
 		{"apikey", "ccmorph models gw", ""},
-		{"provider", "ccmorph models probe gw", "ccmorph models gw"},
+		{"provider", "ccmorph models gw", ""},
 		{"sub", "ccmorph set gw model -i", "ccmorph models gw"},
 		{"token", "ccmorph set gw model -i", "ccmorph models gw"},
 	}

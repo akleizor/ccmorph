@@ -135,5 +135,5 @@ class ContextOverride(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('Limit saved', result.stderr)
             self.assertIn("'nosuch-model' is not listed by b", result.stderr)
-            self.assertIn('ccmorph models probe b', result.stderr)
+            self.assertIn('ccmorph models b', result.stderr)
             self.assertEqual(result.stderr.count('\n'), 2, result.stderr)
