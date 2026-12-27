@@ -18,6 +18,7 @@ import (
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -202,6 +203,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		plain       []byte
 		bodyCoding  coding
 		obj         *ordjson.Obj
+		modelSpan   shim.Span
 		askedModel  string
 		trackBudget bool
 	)
@@ -231,12 +233,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if whole && len(wire) > 0 {
 			if p, c, derr := decodeBody(wire, r.Header, inferenceMax); derr == nil {
 				plain, bodyCoding = p, c
-				if v, perr := ordjson.Parse(plain); perr == nil {
-					if o, ok := v.(*ordjson.Obj); ok {
-						obj = o
-						askedModel, _ = str(obj, "model")
-					}
-				}
+				askedModel, modelSpan, obj = gatewayModelSpan(plain)
 			}
 		} else {
 			// Body exceeded inferenceMax; readUpTo restored r.Body so ReverseProxy streams it untouched.
@@ -270,6 +267,18 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if changed {
 			outBody = encodeBody(ordjson.Marshal(obj, false), bodyCoding)
 		}
+	} else if modelSpan.End != 0 {
+		model := modelid.TrimWindowMarker(askedModel)
+		if modelid.IsTier(modelid.TierWord(model)) {
+			if mapped := target.Spec().tier(model); mapped != "" && mapped != model {
+				model = mapped
+			}
+		}
+		if model != askedModel {
+			outBody = encodeBody(shim.Apply(plain, []shim.Edit{{
+				Start: modelSpan.Start, End: modelSpan.End, Raw: shim.Quote(model),
+			}}), bodyCoding)
+		}
 	}
 
 	outURL := join(target.Base, &url.URL{Path: restPath, RawPath: restRawPath, RawQuery: r.URL.RawQuery})
@@ -281,6 +290,43 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		trackBudget: trackBudget,
 	}
 	g.rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), gatewayCtxKey{}, d)))
+}
+
+// gatewayModelSpan reads only top-level members, without decoding the message
+// tree. Duplicate model keys retain the legacy parser's deduplication semantics.
+func gatewayModelSpan(plain []byte) (string, shim.Span, *ordjson.Obj) {
+	if !json.Valid(plain) {
+		return "", shim.Span{}, nil
+	}
+	i := 0
+	for plain[i] == ' ' || plain[i] == '\t' || plain[i] == '\n' || plain[i] == '\r' {
+		i++
+	}
+	if plain[i] != '{' {
+		return "", shim.Span{}, nil
+	}
+	members, _ := shim.Object(plain, i)
+	var span shim.Span
+	for _, member := range members {
+		if member.Key != "model" {
+			continue
+		}
+		if span.End != 0 {
+			v, err := ordjson.Parse(plain)
+			if err == nil {
+				if obj, ok := v.(*ordjson.Obj); ok {
+					asked, _ := str(obj, "model")
+					return asked, shim.Span{}, obj
+				}
+			}
+			return "", shim.Span{}, nil
+		}
+		span = member.Value
+	}
+	if span.End == 0 || plain[span.Start] != '"' {
+		return "", shim.Span{}, nil
+	}
+	return shim.Unquote(plain[span.Start:span.End]), span, nil
 }
 
 // gatewayRoute restricts forwarding to the Anthropic Messages and Models API
