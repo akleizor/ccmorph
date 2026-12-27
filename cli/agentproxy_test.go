@@ -4,9 +4,11 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -380,5 +382,62 @@ func TestIdleHoldEndsOnlyThroughItsLifecycleHelper(t *testing.T) {
 	}
 	if bumps == 0 {
 		t.Fatal("cancelIdleLocked bumps no idleGen: ending the idle hold must read an already-fired callback stale (#1627)")
+	}
+}
+
+// TestAgentHopStopWaitsForOriginWatch proves agentHop.stop joins an in-flight
+// startOriginWatch refresh before removing h.run, so teardown cannot race a
+// background reconnect writing into the run or state directory.
+func TestAgentHopStopWaitsForOriginWatch(t *testing.T) {
+	runDir := filepath.Join(t.TempDir(), "run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lost := make(chan struct{})
+	inRefresh := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	refreshWriteErr := make(chan error, 1)
+
+	l := &launcher{daemonLease: &daemonLease{daemon: true, lost: lost}}
+	h := &agentHop{
+		run:    runDir,
+		stopCh: make(chan struct{}),
+		originRefresh: func(*url.URL) (*url.URL, error) {
+			close(inRefresh)
+			<-releaseRefresh
+			refreshWriteErr <- os.WriteFile(filepath.Join(runDir, "bash-env.sh"), []byte("# ok\n"), 0o600)
+			return nil, nil
+		},
+	}
+	h.startOriginWatch(l)
+	close(lost)
+	<-inRefresh
+
+	stopDone := make(chan struct{})
+	go func() {
+		h.stop()
+		close(stopDone)
+	}()
+	for !h.isStopped() {
+		runtime.Gosched()
+	}
+	select {
+	case <-stopDone:
+		close(releaseRefresh)
+		t.Fatal("agentHop.stop returned before in-flight originWatch refresh exited")
+	default:
+	}
+
+	close(releaseRefresh)
+	select {
+	case <-stopDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("agentHop.stop hung after originWatch refresh completed")
+	}
+	if err := <-refreshWriteErr; err != nil {
+		t.Fatalf("in-flight refresh write raced h.run removal: %v", err)
+	}
+	if _, err := os.Stat(runDir); !os.IsNotExist(err) {
+		t.Fatalf("h.run still exists after stop(): err=%v", err)
 	}
 }

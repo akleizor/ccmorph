@@ -51,6 +51,7 @@ type agentHop struct {
 	mu       sync.Mutex
 	stopped  bool
 	stopCh   chan struct{}
+	watchWG  sync.WaitGroup
 	targets  map[string]*target
 	bridges  []heldBridge   // provider bridges this session holds a use of
 	adapters []*daemonLease // daemon leases this session holds a use of
@@ -398,8 +399,16 @@ func (h *agentHop) startOriginWatch(l *launcher) {
 	if h.originRefresh == nil || h.stopCh == nil {
 		return
 	}
+	h.mu.Lock()
+	if h.stopped {
+		h.mu.Unlock()
+		return
+	}
+	h.watchWG.Add(1)
+	h.mu.Unlock()
 	refresh := h.originRefresh
 	go func() {
+		defer h.watchWG.Done()
 		for {
 			l.mu.Lock()
 			lease := l.daemonLease
@@ -467,6 +476,7 @@ func (h *agentHop) stop() {
 	for _, b := range bridges {
 		b.b.Release(b.auth)
 	}
+	h.watchWG.Wait()
 	if h.run != "" {
 		os.RemoveAll(h.run)
 	}
