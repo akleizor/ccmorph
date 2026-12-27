@@ -59,6 +59,11 @@ func TestMoveFlatRowsNoopMemo(t *testing.T) {
 			if data, err := os.ReadFile(flat); err != nil || string(data) != `{"v":1}` {
 				t.Fatalf("collision changed: %s %v", data, err)
 			}
+			if change == "unsettled archive" {
+				// Making the archive eligible now must still require a read:
+				// the first, unsettled pass must not have stored a proof.
+				paths.ArchiveSettle = 0
+			}
 			loads = 0
 			moveFlatRows()
 			want := 0
@@ -69,6 +74,8 @@ func TestMoveFlatRowsNoopMemo(t *testing.T) {
 				t.Fatalf("unchanged pass loaded %d archives, want %d", loads, want)
 			}
 			switch change {
+			case "unsettled archive":
+				paths.ArchiveSettle = time.Hour
 			case "add flat":
 				writeFlat(filepath.Join(base, "b.json"), `{"v":3}`)
 			case "rewrite flat":
