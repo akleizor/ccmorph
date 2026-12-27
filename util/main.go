@@ -15,15 +15,12 @@ import (
 type verb func(args []string, in io.Reader, out, errw io.Writer) int
 
 var verbs = map[string]verb{
-	"bridge-start":           bridgeStart,
-	"route-hold":             routeHold,
-	"claude-session":         claudeSession,
-	"normalize-plugin-index": normalizePluginIndexVerb,
-	"compinit-runs":          compinitRunsVerb,
-	"fpath-bound":            fpathBoundVerb,
-	"rc-conf":                rcConf,
-	"rc-probe":               rcProbe,
-	"rc-bridge-refusal":      rcBridgeRefusal,
+	"bridge-start":      bridgeStart,
+	"route-hold":        routeHold,
+	"claude-session":    claudeSession,
+	"rc-conf":           rcConf,
+	"rc-probe":          rcProbe,
+	"rc-bridge-refusal": rcBridgeRefusal,
 }
 
 // Register adds verbs this package cannot reach itself. `util` sits above

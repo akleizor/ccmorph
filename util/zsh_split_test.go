@@ -144,9 +144,7 @@ func TestZshSplitPreservesExistingTestNames(t *testing.T) {
 	for _, name := range []string{
 		"TestCompinitDetectionReadsOnlyLinesThatRun",
 		"TestCompinitDetectionMatchesZshOnWordStartsAndCRs",
-		"TestCompinitRunsVerbAnswersByExitStatus",
 		"TestFpathBoundIsDoctorRule",
-		"TestFpathBoundVerbAnswersByExitStatus",
 	} {
 		if !strings.Contains(string(testSrc), "func "+name+"(") {
 			t.Errorf("util/compinit_test.go lost %s", name)

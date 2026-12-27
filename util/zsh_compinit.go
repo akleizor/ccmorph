@@ -1,9 +1,7 @@
 package util
 
 import (
-	"io"
 	"iter"
-	"os"
 	"strings"
 )
 
@@ -166,22 +164,4 @@ func namePrefix(word string) bool {
 		return false
 	}
 	return true
-}
-
-// compinitRunsVerb is `util compinit-runs <rc>`, a verb install.sh runs for
-// its completion hint: exit 0 when the rc starts zsh's completion system, 1
-// when it does not or the rc could not be read — the status is the verdict,
-// so no output has to be parsed.
-func compinitRunsVerb(args []string, _ io.Reader, _, _ io.Writer) int {
-	if len(args) != 1 {
-		return 2
-	}
-	rc, err := os.ReadFile(args[0])
-	if err != nil {
-		return 1
-	}
-	if CompinitRuns(rc) {
-		return 0
-	}
-	return 1
 }

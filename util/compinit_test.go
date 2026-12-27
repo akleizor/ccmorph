@@ -2,6 +2,7 @@ package util
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -588,37 +589,8 @@ func TestCompinitDetectionMatchesZshOnWordStartsAndCRs(t *testing.T) {
 	}
 }
 
-// TestCompinitRunsVerbAnswersByExitStatus pins the contract install.sh reads:
-// the verb's exit status alone is the verdict, so the hint needs no output
-// parsing, and an rc that cannot be read answers not-running rather than
-// failing the install.
-func TestCompinitRunsVerbAnswersByExitStatus(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	runs := filepath.Join(dir, "runs")
-	if err := os.WriteFile(runs, []byte("autoload -Uz compinit && compinit\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	idle := filepath.Join(dir, "idle")
-	if err := os.WriteFile(idle, []byte("# autoload -Uz compinit && compinit\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got := Main([]string{"compinit-runs", runs}, nil, nil, nil); got != 0 {
-		t.Errorf("compinit-runs on an rc that runs compinit = %d, want 0", got)
-	}
-	if got := Main([]string{"compinit-runs", idle}, nil, nil, nil); got != 1 {
-		t.Errorf("compinit-runs on a commented-out rc = %d, want 1", got)
-	}
-	if got := Main([]string{"compinit-runs", filepath.Join(dir, "absent")}, nil, nil, nil); got != 1 {
-		t.Errorf("compinit-runs on an unreadable rc = %d, want 1", got)
-	}
-	if got := Main([]string{"compinit-runs"}, nil, nil, nil); got != 2 {
-		t.Errorf("compinit-runs with no operand = %d, want 2", got)
-	}
-}
-
-// #638: the fpath question is one rule. doctor asks FpathBound in-process and
-// install.sh asks `util fpath-bound`; these are the shapes both answers cover.
+// #638: the fpath question is one rule shared in-process by doctor and the Go
+// installer; these are the shapes it covers.
 func TestFpathBoundIsDoctorRule(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -652,32 +624,14 @@ func TestFpathBoundIsDoctorRule(t *testing.T) {
 	}
 }
 
-// TestFpathBoundVerbAnswersByExitStatus pins the contract install.sh reads: the
-// status alone is the verdict, an absent rc is empty as doctor reads it, and
-// the live FPATH in the environment counts.
-func TestFpathBoundVerbAnswersByExitStatus(t *testing.T) {
-	t.Setenv("FPATH", "")
-	dir := t.TempDir()
-	site := filepath.Join(dir, "site-functions")
-	if err := os.MkdirAll(site, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	rc := filepath.Join(dir, "rc")
-	if err := os.WriteFile(rc, []byte("fpath=("+site+" $fpath)\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got := Main([]string{"fpath-bound", rc, site}, nil, nil, nil); got != 0 {
-		t.Errorf("fpath-bound on an rc naming the dir = %d, want 0", got)
-	}
-	t.Setenv("FPATH", site)
-	if got := Main([]string{"fpath-bound", filepath.Join(dir, "absent"), site}, nil, nil, nil); got != 0 {
-		t.Errorf("fpath-bound with the dir on FPATH = %d, want 0", got)
-	}
-	t.Setenv("FPATH", "")
-	if got := Main([]string{"fpath-bound", filepath.Join(dir, "absent"), site}, nil, nil, nil); got != 1 {
-		t.Errorf("fpath-bound with no rc and empty FPATH = %d, want 1", got)
-	}
-	if got := Main([]string{"fpath-bound", rc}, nil, nil, nil); got != 2 {
-		t.Errorf("fpath-bound with one operand = %d, want 2", got)
+// TestRetiredInstallerUtilVerbsAreRejected ensures the shell-era installer
+// verbs removed in SLIM-13 stay off the `util` dispatch table now that the
+// installer calls Go helpers in-process.
+func TestRetiredInstallerUtilVerbsAreRejected(t *testing.T) {
+	t.Parallel()
+	for _, verb := range []string{"normalize-plugin-index", "compinit-runs", "fpath-bound"} {
+		if got := Main([]string{verb}, nil, io.Discard, io.Discard); got != 2 {
+			t.Errorf("Main(%q) = %d, want 2 (retired verb)", verb, got)
+		}
 	}
 }
