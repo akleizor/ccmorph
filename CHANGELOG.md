@@ -7,6 +7,10 @@
 
 ## Unreleased
 
+## v0.6.65 — 2026-12-27
+
+- **Fix Homebrew outdated-session detection**: `ccmorph sessions` now compares live session binaries against the resolved `libexec/ccmorph-core` binary (and treats hardlinked binaries as identical via `paths.SameFile`), preventing current Homebrew sessions from showing as `(outdated)` after codesigning `ccmorph-core`.
+
 ## v0.6.64 — 2026-12-27
 
 ### Added
