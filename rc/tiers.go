@@ -142,21 +142,9 @@ func (s *EnvSession) GetModelMap(ctx context.Context, profileName string) (map[s
 }
 
 // tierSettingValues extracts `tier.<alias>=<model>` values from rc-hosts config
-// text using Python's config_lines rule (splitlines, cut at first `#`, strip).
+// text through the single SettingsRegistry reader.
 func tierSettingValues(text string) []string {
-	const prefix = "tier."
-	var values []string
-	for _, raw := range pySplitLines(text) {
-		head, _, _ := strings.Cut(raw, "#")
-		line := pyStrip(head)
-		if !strings.HasPrefix(line, prefix) {
-			continue
-		}
-		if val := pyStrip(line[len(prefix):]); val != "" {
-			values = append(values, val)
-		}
-	}
-	return values
+	return SettingValues(text, SettingTier)
 }
 
 // HostTierMap returns the {alias: model} pins a host applies: out-of-family tiers
