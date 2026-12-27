@@ -115,9 +115,10 @@ how a backend sends a request.
    owns locks and publication. It identifies an existing process by its
    arguments, not by a profile that may have changed since launch.
 
-Remote Control reads the derived `bridge_core_stamped` field through
-`util rc-conf` to check whether a core upgrade invalidates a cached route.
-Only route resolution starts a bridge, never this check.
+Remote Control reads the derived `bridge_core_stamped` field
+(`Profile.BridgeCoreStamped`) through `rc.ReadProfile`, backed by
+`util.BridgeDriverForIn`, to check whether a core upgrade invalidates a cached
+route. Only route resolution starts a bridge, never this check.
 
 ## Code layout
 

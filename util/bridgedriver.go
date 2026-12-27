@@ -91,7 +91,7 @@ func BridgeDriverForConf(path string) BridgeDriver {
 
 // BridgeRefusal is why a profile's bridge cannot start at all, in the words its
 // own launch would say; "" when the prerequisites are there. cli's bridgeRefusal
-// and `util rc-bridge-refusal` both ask here, so the supervisor and the launch
+// and rc.ProviderStartRefusal both ask here, so the supervisor and the launch
 // cannot disagree (GH-1813).
 func BridgeRefusal(dir, name string) string {
 	_, why := BridgeDriverForConf(filepath.Join(dir, name+".conf")).CheckPrereq(dir, name)

@@ -255,8 +255,8 @@ func TestProfileBridgeStampAndProviderRefusal(t *testing.T) {
 		t.Fatalf("ReadProfile(acct) = %+v, want %+v", got, want)
 	}
 
-	// ProviderStartRefusal applies rc-bridge-refusal's qualification and
-	// delegates the words to util.BridgeRefusal.
+	// ProviderStartRefusal qualifies the profile before delegating the words
+	// to util.BridgeRefusal.
 	for _, name := range []string{"prov", "plain"} {
 		got := ProviderStartRefusal(stateDir, name)
 		want := util.BridgeRefusal(stateDir, name)
