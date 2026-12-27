@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -18,46 +17,6 @@ import (
 
 	"github.com/akleizor/ccmorph/util"
 )
-
-type testFIFOSignal struct {
-	path   string
-	events chan string
-}
-
-func newTestFIFOSignal(t *testing.T) *testFIFOSignal {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "signal.fifo")
-	if err := syscall.Mkfifo(path, 0o600); err != nil {
-		t.Fatalf("mkfifo %s: %v", path, err)
-	}
-	sig := &testFIFOSignal{path: path, events: make(chan string, 1)}
-	go func() {
-		f, err := os.OpenFile(path, os.O_RDONLY, 0)
-		if err != nil {
-			sig.events <- "open error: " + err.Error()
-			return
-		}
-		defer f.Close()
-		data, err := io.ReadAll(f)
-		if err != nil {
-			sig.events <- "read error: " + err.Error()
-			return
-		}
-		sig.events <- string(data)
-	}()
-	return sig
-}
-
-func (s *testFIFOSignal) wait(t *testing.T) string {
-	t.Helper()
-	select {
-	case got := <-s.events:
-		return got
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for FIFO signal %s", s.path)
-		return ""
-	}
-}
 
 func writeAdapterTestCore(t *testing.T, body string) string {
 	t.Helper()
@@ -73,23 +32,11 @@ func writeAdapterTestCore(t *testing.T, body string) string {
 
 const fakeAdapterEnv = "CCMORPH_TEST_FAKE_ADAPTER"
 
-func writeFIFOLine(path, line string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		return err
-	}
-	_, werr := fmt.Fprintln(f, line)
-	cerr := f.Close()
-	if werr != nil {
-		return werr
-	}
-	return cerr
-}
-
 // maybeRunFakeAdapter runs the test binary as a deterministic fake adapter
 // child when CCMORPH_TEST_FAKE_ADAPTER=1 is set. Registering signal.Notify
-// before emitting readiness avoids macOS /bin/sh (bash 3.2) trap/wait races
-// when SIGTERM arrives around readiness publication or during wait.
+// before emitting readiness and publishing ready/term events via atomic
+// regular-file signals avoids both shell trap/wait races and macOS FIFO
+// open/close races under load.
 func maybeRunFakeAdapter() {
 	if os.Getenv(fakeAdapterEnv) != "1" {
 		return
@@ -124,19 +71,19 @@ func maybeRunFakeAdapter() {
 	if line := os.Getenv("TEST_STDOUT_LINE"); line != "" {
 		fmt.Fprintln(os.Stdout, line)
 	}
-	if fifo := os.Getenv("TEST_SIGNAL_FIFO"); fifo != "" {
+	if sigFile := os.Getenv("TEST_SIGNAL_FILE"); sigFile != "" {
 		text := os.Getenv("TEST_SIGNAL_TEXT")
 		if text == "" {
 			text = "ready"
 		}
-		if err := writeFIFOLine(fifo, text); err != nil {
+		if err := routeWriteSignal(sigFile, text+"\n"); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 	}
-	if termFIFO := os.Getenv("TEST_TERM_FIFO"); termFIFO != "" {
+	if termFile := os.Getenv("TEST_TERM_FILE"); termFile != "" {
 		<-sigCh
-		if err := writeFIFOLine(termFIFO, "term"); err != nil {
+		if err := routeWriteSignal(termFile, "term\n"); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -343,17 +290,17 @@ func TestAdapterReadiness(t *testing.T) {
 			tempDir := t.TempDir()
 			argsFile := filepath.Join(t.TempDir(), "args")
 			stdinFile := filepath.Join(t.TempDir(), "stdin")
-			readySig := newTestFIFOSignal(t)
-			termSig := newTestFIFOSignal(t)
+			readySig := newRouteSignal(t, "signal")
+			termSig := newRouteSignal(t, "signal")
 			env := map[string]string{
 				fakeAdapterEnv:     "1",
 				"TEST_ARGS_FILE":   argsFile,
 				"TEST_STDIN_FILE":  stdinFile,
 				"TEST_STDERR_LINE": "adapter stderr line",
 				"TEST_STDOUT_LINE": "PORT=4242",
-				"TEST_SIGNAL_FIFO": readySig.path,
+				"TEST_SIGNAL_FILE": readySig.path,
 				"TEST_SIGNAL_TEXT": "ready",
-				"TEST_TERM_FIFO":   termSig.path,
+				"TEST_TERM_FILE":   termSig.path,
 			}
 			core := fakeAdapterExe(t)
 			clock := newAdapterTestClock()
@@ -434,14 +381,14 @@ func TestAdapterReadiness(t *testing.T) {
 }
 
 func TestAdapterExplicitExit(t *testing.T) {
-	termSig := newTestFIFOSignal(t)
-	readySig := newTestFIFOSignal(t)
+	termSig := newRouteSignal(t, "signal")
+	readySig := newRouteSignal(t, "signal")
 	env := map[string]string{
 		fakeAdapterEnv:     "1",
 		"TEST_STDOUT_LINE": "EXIT=no route for work",
-		"TEST_SIGNAL_FIFO": readySig.path,
+		"TEST_SIGNAL_FILE": readySig.path,
 		"TEST_SIGNAL_TEXT": "ready",
-		"TEST_TERM_FIFO":   termSig.path,
+		"TEST_TERM_FILE":   termSig.path,
 	}
 	core := fakeAdapterExe(t)
 	tempDir := t.TempDir()
@@ -509,13 +456,13 @@ func TestAdapterMissingOutput(t *testing.T) {
 }
 
 func TestAdapterTimeout(t *testing.T) {
-	termSig := newTestFIFOSignal(t)
-	readySig := newTestFIFOSignal(t)
+	termSig := newRouteSignal(t, "signal")
+	readySig := newRouteSignal(t, "signal")
 	env := map[string]string{
 		fakeAdapterEnv:     "1",
-		"TEST_SIGNAL_FIFO": readySig.path,
+		"TEST_SIGNAL_FILE": readySig.path,
 		"TEST_SIGNAL_TEXT": "started",
-		"TEST_TERM_FIFO":   termSig.path,
+		"TEST_TERM_FILE":   termSig.path,
 	}
 	core := fakeAdapterExe(t)
 	tempDir := t.TempDir()
@@ -591,14 +538,14 @@ func TestAdapterFailedStartup(t *testing.T) {
 }
 
 func TestAdapterMalformedReadiness(t *testing.T) {
-	termSig := newTestFIFOSignal(t)
-	readySig := newTestFIFOSignal(t)
+	termSig := newRouteSignal(t, "signal")
+	readySig := newRouteSignal(t, "signal")
 	env := map[string]string{
 		fakeAdapterEnv:     "1",
 		"TEST_STDOUT_LINE": "PORT=not-a-port",
-		"TEST_SIGNAL_FIFO": readySig.path,
+		"TEST_SIGNAL_FILE": readySig.path,
 		"TEST_SIGNAL_TEXT": "ready",
-		"TEST_TERM_FIFO":   termSig.path,
+		"TEST_TERM_FILE":   termSig.path,
 	}
 	core := fakeAdapterExe(t)
 	tempDir := t.TempDir()
@@ -625,14 +572,14 @@ func TestAdapterMalformedReadiness(t *testing.T) {
 }
 
 func TestAdapterNonReadinessLineIgnored(t *testing.T) {
-	termSig := newTestFIFOSignal(t)
-	readySig := newTestFIFOSignal(t)
+	termSig := newRouteSignal(t, "signal")
+	readySig := newRouteSignal(t, "signal")
 	env := map[string]string{
 		fakeAdapterEnv:     "1",
 		"TEST_STDOUT_LINE": "hello",
-		"TEST_SIGNAL_FIFO": readySig.path,
+		"TEST_SIGNAL_FILE": readySig.path,
 		"TEST_SIGNAL_TEXT": "started",
-		"TEST_TERM_FIFO":   termSig.path,
+		"TEST_TERM_FILE":   termSig.path,
 	}
 	core := fakeAdapterExe(t)
 	clock := newAdapterTestClock()
