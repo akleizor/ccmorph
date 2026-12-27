@@ -1,14 +1,11 @@
 package util
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 
-	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -148,61 +145,4 @@ func mergeHistory(from, to string) bool {
 		}
 	}
 	return remove()
-}
-
-// historyLock takes the one machine-wide lock every shared-history merge
-// holds — beside the shared file, so any ccmorph, any profile, any launch
-// serializes through it — and returns its release with whether it was taken
-// at all (#177). It waits no longer than paths.LockWait: the merge it guards is file
-// I/O only and brief, and a stuck holder must never hang a launch (#185).
-func historyLock(to string) (func(), bool) {
-	f, err := os.OpenFile(filepath.Join(filepath.Dir(to), ".ccm-history.lock"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return func() {}, false
-	}
-	if !paths.FlockWithin(f, syscall.LOCK_EX) {
-		f.Close()
-		return func() {}, false // a stuck holder defers the merge to the next launch (#185)
-	}
-	return func() {
-		flockFile(int(f.Fd()), syscall.LOCK_UN)
-		f.Close()
-	}, true
-}
-
-// readHistory reads a prompt-history file as its lines, newline included; a
-// missing file is no history, an unreadable one is a failure.
-func readHistory(p string) ([]string, bool) {
-	b, err := os.ReadFile(p)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, true
-		}
-		return nil, false
-	}
-	lines := strings.SplitAfter(string(b), "\n")
-	if n := len(lines); n > 0 && lines[n-1] == "" {
-		lines = lines[:n-1]
-	} else if n > 0 {
-		lines[n-1] += "\n" // an unterminated last record still compares as a record
-	}
-	return lines, true
-}
-
-// historyTime is a prompt record's timestamp — the field Claude Code orders
-// history by — false when the line is not a record a reader can order.
-func historyTime(line string) (int64, bool) {
-	v, err := ordjson.Parse([]byte(line))
-	if err != nil {
-		return 0, false
-	}
-	n, ok := getKey(asObj(v), "timestamp").(json.Number)
-	if !ok {
-		return 0, false
-	}
-	i, err := n.Int64()
-	if err != nil {
-		return 0, false
-	}
-	return i, true
 }
