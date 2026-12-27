@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -420,34 +421,108 @@ func TestDispatchDeadlineCancelsStalledBenchmarkFetch(t *testing.T) {
 	}
 }
 
-func TestDispatchDeadlineCancelsStalledQuotaRefresh(t *testing.T) {
-	started := make(chan struct{}, 1)
-	canceled := make(chan struct{}, 1)
+// dispatchDeadlineOverhead keeps the pre-#2071 1.5s budget for a 500ms
+// dispatch timeout: the deadline arms after the quota gateway probe starts, so
+// prerequisite setup no longer consumes this margin.
+const dispatchDeadlineOverhead = time.Second
+
+// quotaProbeServer serves a stalled quota gateway probe. started closes once
+// the probe request reaches the handler; canceled receives when that request's
+// context is canceled.
+func quotaProbeServer(t *testing.T) (url string, started, canceled <-chan struct{}) {
+	t.Helper()
+	startedCh := make(chan struct{})
+	canceledCh := make(chan struct{}, 1)
+	var once sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		select {
-		case started <- struct{}{}:
-		default:
-		}
+		once.Do(func() { close(startedCh) })
 		select {
 		case <-r.Context().Done():
 			select {
-			case canceled <- struct{}{}:
+			case canceledCh <- struct{}{}:
 			default:
 			}
 		case <-time.After(2 * time.Second):
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 	}))
-	defer srv.Close()
-	e := worker(t, Config{Timeout: 0.5}, `printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
+	t.Cleanup(srv.Close)
+	return srv.URL, startedCh, canceledCh
+}
+
+// dispatchDeadlineArm records when the test-armed dispatch deadline started
+// counting; zero until the helper sees the quota gateway probe.
+type dispatchDeadlineArm struct {
+	at atomic.Int64
+}
+
+func (a *dispatchDeadlineArm) since() (time.Duration, bool) {
+	ns := a.at.Load()
+	if ns == 0 {
+		return 0, false
+	}
+	return time.Since(time.Unix(0, ns)), true
+}
+
+// withDispatchDeadlineAfterStart replaces dispatchContext so the dispatch
+// timeout starts only after the quota gateway probe reaches its server.
+// Configuration, inventory, quota preparation and transport setup can
+// therefore take arbitrarily long on a loaded runner without the deadline
+// firing before the probe exists, while the probe still gets the full timeout
+// and is canceled when it stalls (#2071).
+func withDispatchDeadlineAfterStart(t *testing.T, started <-chan struct{}) *dispatchDeadlineArm {
+	t.Helper()
+	orig := dispatchContext
+	arm := &dispatchDeadlineArm{}
+	stop := make(chan struct{})
+	dispatchContext = func(deadline time.Time) (context.Context, context.CancelFunc) {
+		timeout := time.Until(deadline)
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			select {
+			case <-started:
+			case <-stop:
+				cancel()
+				return
+			case <-time.After(5 * time.Second):
+				cancel()
+				return
+			}
+			arm.at.Store(time.Now().UnixNano())
+			timer := time.NewTimer(timeout)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				cancel()
+			case <-stop:
+				cancel()
+			}
+		}()
+		return ctx, cancel
+	}
+	t.Cleanup(func() {
+		dispatchContext = orig
+		close(stop)
+	})
+	return arm
+}
+
+func TestDispatchDeadlineCancelsStalledQuotaRefresh(t *testing.T) {
+	url, started, canceled := quotaProbeServer(t)
+	const timeout = 500 * time.Millisecond
+	e := worker(t, Config{Timeout: timeout.Seconds()}, `printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
 	prevQuota := QuotaInput
-	QuotaInput = func([]string) string { return "alpha\tgateway\t" + srv.URL + "\t\tkey\n" }
+	QuotaInput = func([]string) string { return "alpha\tgateway\t" + url + "\t\tkey\n" }
 	t.Cleanup(func() { QuotaInput = prevQuota })
-	start := time.Now()
+	arm := withDispatchDeadlineAfterStart(t, started)
 	runCLI(t, 124, "dispatch", "--refresh", "--domain", "code", "--tier", "mid", "work")
-	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
-		t.Fatalf("dispatch took %v; quota refresh ignored the 500ms deadline", elapsed)
+	elapsed, armed := arm.since()
+	if !armed {
+		t.Fatal("quota gateway probe was never made")
+	}
+	if elapsed > timeout+dispatchDeadlineOverhead {
+		t.Fatalf("dispatch took %v after the deadline was armed; quota refresh ignored the 500ms deadline", elapsed)
 	}
 	select {
 	case <-started:
@@ -458,6 +533,49 @@ func TestDispatchDeadlineCancelsStalledQuotaRefresh(t *testing.T) {
 	case <-canceled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("quota gateway probe was not canceled at the deadline")
+	}
+	if _, err := os.Stat(filepath.Join(e.home, "launches")); !os.IsNotExist(err) {
+		t.Fatalf("worker launched after the quota deadline: %v", err)
+	}
+}
+
+// TestDispatchDeadlineStartsAfterQuotaProbeStarted pins the startup
+// synchronization from #2071: a quota gateway whose preparation takes longer
+// than the whole dispatch timeout still makes its stalled probe, because the
+// deadline does not arm until the probe starts. Without the synchronization the
+// 20ms deadline expires during the 100ms preparation and the probe is never
+// made.
+func TestDispatchDeadlineStartsAfterQuotaProbeStarted(t *testing.T) {
+	const (
+		timeout   = 20 * time.Millisecond
+		prepDelay = 100 * time.Millisecond
+	)
+	url, started, canceled := quotaProbeServer(t)
+	e := worker(t, Config{Timeout: timeout.Seconds()}, `printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
+	prevQuota := QuotaInput
+	QuotaInput = func([]string) string {
+		time.Sleep(prepDelay)
+		return "alpha\tgateway\t" + url + "\t\tkey\n"
+	}
+	t.Cleanup(func() { QuotaInput = prevQuota })
+	arm := withDispatchDeadlineAfterStart(t, started)
+	runCLI(t, 124, "dispatch", "--refresh", "--domain", "code", "--tier", "mid", "work")
+	elapsed, armed := arm.since()
+	if !armed {
+		t.Fatal("quota gateway probe was never made after slow quota preparation")
+	}
+	if elapsed > timeout+dispatchDeadlineOverhead {
+		t.Fatalf("dispatch took %v after the deadline was armed; quota refresh ignored the %v deadline", elapsed, timeout)
+	}
+	select {
+	case <-started:
+	default:
+		t.Fatal("quota gateway probe was never made after slow quota preparation")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled quota gateway probe was not canceled at the deadline")
 	}
 	if _, err := os.Stat(filepath.Join(e.home, "launches")); !os.IsNotExist(err) {
 		t.Fatalf("worker launched after the quota deadline: %v", err)
