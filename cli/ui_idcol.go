@@ -2,24 +2,12 @@ package cli
 
 import "strings"
 
-// cutIDs is each id as it shows in a column of width cells, the ids that do
-// not fit cut so the part that tells them from every other id stays in sight
-// (#385), and the column's width. An id that fits stays whole. A cut id is its
-// head, one "…" and its tail — each side taken in cells, a CJK rune two — when
-// such a cut parts every two ids and keeps every place that tells the cut id
-// from another, the ids shown whole included; else it is cut at its
-// differences by cutAtDifferences when the places that part the ids fit the
-// column; else each id keeps a head and a tail of its own and the characters
-// that tell it from another, by cutOneEach, as many repeats of one id need.
-// Each cut is only taken when no
-// two ids then read alike. The column grows only when none of these fits, to
-// the fewest marks cutAtDifferences needs, which parts every two ids by
-// construction, even one id and the same id repeated; the ids stay whole only
-// when a cut id would read as an id shown whole, which takes an id with an "…"
-// of its own: two rows never read alike.
+// cutIDs prefers a balanced head/tail cut, then cuts around distinguishing
+// characters. Widen only when no distinct forms fit (#385).
 func cutIDs(ids []string, width int) ([]string, int) {
 	out := make([]string, len(ids))
 	runes := make([][]rune, len(ids))
+	whole := map[string]bool{}
 	var cut []int
 	widest := width
 	for i, id := range ids {
@@ -28,19 +16,13 @@ func cutIDs(ids []string, width int) ([]string, int) {
 		if c := cells(out[i]); c > width {
 			cut = append(cut, i)
 			widest = max(widest, c)
+		} else {
+			whole[out[i]] = true
 		}
 	}
 	if len(cut) == 0 {
 		return out, width
 	}
-	whole := map[string]bool{}
-	for i := range ids {
-		if cells(out[i]) <= width {
-			whole[out[i]] = true
-		}
-	}
-	// parts is whether forms, the cut ids in order, fit w cells and no two
-	// different ids then read alike.
 	parts := func(forms []string, w int) bool {
 		seen := map[string]string{}
 		for k, i := range cut {
@@ -54,49 +36,22 @@ func cutIDs(ids []string, width int) ([]string, int) {
 		}
 		return true
 	}
-	cutRunes := make([][]rune, len(cut))
-	for k, i := range cut {
-		cutRunes[k] = runes[i]
-	}
 	set := func(forms []string, w int) ([]string, int) {
 		for k, i := range cut {
 			out[i] = forms[k]
 		}
 		return out, w
 	}
-	// own is, for each id, the places where its text tells it from another id,
-	// a copy of itself no other id. It is taken over every id, not only the
-	// ones cut: beside an id shown whole, a cut id that hid its difference
-	// showed nothing that told the two rows apart (#385).
+	// Include whole IDs when locating each ID's distinguishing characters.
 	own := ownPlaces(runes)
-	cutOwn := make([][]int, len(cut))
+	cutRunes, cutOwn := make([][]rune, len(cut)), make([][]int, len(cut))
 	for k, i := range cut {
-		cutOwn[k] = own[i]
+		cutRunes[k], cutOwn[k] = runes[i], own[i]
 	}
 	keep := width - 1 // cells the head and the tail take beside the "…"
-	// headTail is r with the runes that fit hc cells from its start and tc
-	// cells from its end, one "…" between, when that keeps every own place;
-	// false when a side is empty or the two overlap. Each side is taken in
-	// cells, so a CJK rune costs its two (#385).
 	headTail := func(r []rune, own []int, hc, tc int) (string, bool) {
-		h, hcells := 0, 0
-		for h < len(r) {
-			w := cells(string(r[h]))
-			if hcells+w > hc {
-				break
-			}
-			hcells += w
-			h++
-		}
-		t, tcells := 0, 0
-		for t < len(r) && h+t < len(r) {
-			w := cells(string(r[len(r)-1-t]))
-			if tcells+w > tc {
-				break
-			}
-			tcells += w
-			t++
-		}
+		h := edgeRunes(r, hc, false)
+		t := edgeRunes(r[h:], tc, true)
 		if h < 1 || t < 1 || h+t >= len(r) {
 			return "", false
 		}
@@ -127,12 +82,8 @@ func cutIDs(ids []string, width int) ([]string, int) {
 		if first > 0 && first < keep {
 			heads = append(heads, max(half, first))
 		}
-		for d := 0; d < keep; d++ {
-			for _, h := range []int{half - d, half + d} {
-				if h >= 1 && h < keep {
-					heads = append(heads, h)
-				}
-			}
+		for h := range balancedHeads(keep) {
+			heads = append(heads, h)
 		}
 		for _, hc := range heads {
 			forms := make([]string, len(cut))
@@ -161,18 +112,8 @@ func cutIDs(ids []string, width int) ([]string, int) {
 	return out, widest
 }
 
-// cutOneEach is ids, each wider than width cells, each cut to its head, one
-// "…" and its tail, a head and a tail of its own so that no two forms are the
-// same, in a column of width cells (#385). It is for ids that few places part,
-// as one id repeated 20 to 74 times, which cutAtDifferences parts only by
-// widening the column. A head and a tail of its own parts ids that only a
-// length tells apart; an id that differs from another by a character also
-// keeps that character in sight, with one on each side where they fit, so it
-// never differs only in where its "…" falls (own). own holds the places each
-// id differs at, taken over every id — the ones cut here and the ones shown
-// whole — so a cut id keeps what tells it from both. The same id twice gets
-// the same form. Each id takes the widest form, the nearest an even split,
-// that no id before it took. It is nil when an id has no form left that fits.
+// cutOneEach gives length-only differences distinct forms without widening.
+// Prefer one rune of context on both sides of each distinguishing character.
 func cutOneEach(ids [][]rune, own [][]int, width int) []string {
 	for _, reach := range []int{1, 0} {
 		if forms := cutOneEachShowing(ids, own, reach, width); forms != nil {
@@ -182,8 +123,6 @@ func cutOneEach(ids [][]rune, own [][]int, width int) []string {
 	return nil
 }
 
-// cutOneEachShowing is cutOneEach with each id's own places kept, and reach
-// characters on each side of them.
 func cutOneEachShowing(ids [][]rune, own [][]int, reach, width int) []string {
 	forms := make([]string, len(ids))
 	used := map[string]bool{}
@@ -199,38 +138,12 @@ func cutOneEachShowing(ids [][]rune, own [][]int, reach, width int) []string {
 				window[i] = true
 			}
 		}
-		draw := func(h, t int) string {
-			var s strings.Builder
-			gap := false
-			for i, c := range r {
-				switch kept := window[i] || i < h || i >= len(r)-t; {
-				case !kept:
-					gap = true
-				default:
-					if gap {
-						s.WriteString("…")
-					}
-					s.WriteRune(c)
-					gap = false
-				}
-			}
-			if gap {
-				s.WriteString("…")
-			}
-			return s.String()
-		}
 		for total := min(width-1, len(r)-1); total >= 2 && forms[k] == ""; total-- {
-			half := total - total/2
-			for d := 0; d < total && forms[k] == ""; d++ {
-				for _, h := range []int{half - d, half + d} {
-					if h < 1 || h >= total {
-						continue
-					}
-					f := draw(h, total-h)
-					if cells(f) <= width && !used[f] {
-						used[f], forms[k] = true, f
-						break
-					}
+			for h := range balancedHeads(total) {
+				f := markedID(r, func(i int) bool { return window[i] || i < h || i >= len(r)-(total-h) })
+				if cells(f) <= width && !used[f] {
+					used[f], forms[k] = true, f
+					break
 				}
 			}
 		}
@@ -242,14 +155,54 @@ func cutOneEachShowing(ids [][]rune, own [][]int, reach, width int) []string {
 	return forms
 }
 
-// ownPlaces is, for each id, the places where it differs from another id by a
-// character, not by where one of the two ends, and holds there a character no
-// more ids share than hold the other's (#385). Two ids are compared at the
-// first place they differ from the start, or, when one begins the other, at
-// the first from the end; the ids counted are the distinct ids that read the
-// same up to that place, a row repeated counting once. So a copy of an id with
-// one character changed owns the changed character, and the many ids it was
-// copied beside own nothing there.
+func edgeRunes(r []rune, budget int, tail bool) int {
+	for n := range r {
+		i := n
+		if tail {
+			i = len(r) - 1 - n
+		}
+		budget -= runeCells(r[i])
+		if budget < 0 {
+			return n
+		}
+	}
+	return len(r)
+}
+
+func balancedHeads(total int) func(func(int) bool) {
+	return func(yield func(int) bool) {
+		half := total - total/2
+		for d := 0; d < half; d++ {
+			if !yield(half-d) || d > 0 && half+d < total && !yield(half+d) {
+				return
+			}
+		}
+	}
+}
+
+// markedID replaces each contiguous run of hidden runes with one ellipsis.
+func markedID(runes []rune, keep func(int) bool) string {
+	var s strings.Builder
+	gap := false
+	for i, r := range runes {
+		if !keep(i) {
+			gap = true
+			continue
+		}
+		if gap {
+			s.WriteString("…")
+			gap = false
+		}
+		s.WriteRune(r)
+	}
+	if gap {
+		s.WriteString("…")
+	}
+	return s.String()
+}
+
+// ownPlaces assigns a distinguishing rune to the rarer side of a pair (both
+// sides on ties). Repeated rows do not vote twice for the same ID.
 func ownPlaces(ids [][]rune) [][]int {
 	own := make([][]int, len(ids))
 	add := func(i, at int) {
@@ -318,22 +271,9 @@ func ownPlaces(ids [][]rune) [][]int {
 	return own
 }
 
-// cutAtDifferences is ids, each wider than width cells, cut at the places
-// where they differ — and the places own gives where an id tells itself from
-// one shown whole too — and the width they take: width, or more when the
-// places that part the ids do not fit it (#385). Each id is read between two edges,
-// one before its first character and one after its last, so two different
-// ids always differ first at a place p counted from the start and at a place
-// s counted from the end: where one id ends and the other goes on counts too,
-// so an id and the same id repeated, as "aa" and "aaa", differ at the end of
-// the shorter. Every id keeps each place p it has up to its own depth front,
-// with nothing from its end before it, and each place s up to its depth back,
-// with nothing from its start after it; everything else is the same for two
-// ids up to a place they share. So two ids read alike up to the place where
-// they differ and differently there, or the one that ends there is the
-// shorter: no two ids read alike, by construction. An edge shows nothing and
-// hides nothing. Room left in the column goes to the head, to a window at
-// each place and to the tail, a character to each in turn.
+// cutAtDifferences keeps the first differing place from one edge for each
+// pair, treating the end of an ID as a place. First find the cheapest split
+// between front and back differences, then spend remaining cells on context.
 func cutAtDifferences(ids [][]rune, own [][]int, width int) ([]string, int) {
 	// edge is the place before an id's first character and after its last;
 	// no character is a negative rune.
@@ -388,25 +328,7 @@ func cutAtDifferences(ids [][]rune, own [][]int, width int) ([]string, int) {
 			for _, at := range own[i] {
 				mark(at, at+2, 1, len(r)-2)
 			}
-			var s strings.Builder
-			gap := false
-			for k, kept := range keep {
-				switch {
-				case r[k] == edge:
-				case !kept:
-					gap = true
-				default:
-					if gap {
-						s.WriteString("…")
-					}
-					s.WriteRune(r[k])
-					gap = false
-				}
-			}
-			if gap {
-				s.WriteString("…")
-			}
-			forms[i] = s.String()
+			forms[i] = markedID(r[1:len(r)-1], func(k int) bool { return keep[k+1] })
 		}
 		return forms
 	}
@@ -486,7 +408,7 @@ func commonSuffix(a, b []rune) int {
 func idColumn(rows []string, display string, width int) ([]string, int) {
 	var ids []string
 	for _, r := range rows {
-		ids = append(ids, noCntrl(rowID(visible(r, display))))
+		ids = append(ids, rowID(visible(r, display)))
 	}
 	out, width := cutIDs(ids, width)
 	for i, r := range rows {

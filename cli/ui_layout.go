@@ -1,17 +1,9 @@
 package cli
 
-// Terminal layout and theme rendering: the theme one stream draws with and
-// its error line, the cells a string takes (control folding, the row cut
-// that lands on a whole word), the row's visible form and ID, the label and
-// column widths a menu measures, the lines an answered prompt occupies and
-// the terminal size a picker draws into, the wrap a row's detail takes and
-// the window a line budget fills, the height and painted lines a row takes,
-// and the theme's heading, cancelled and footer renderings with the row
-// splitter and the line eraser between them. Moved verbatim from ui.go
-// (GH-1728); behavior unchanged.
-
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -37,22 +29,25 @@ func themeFor(fd int) uiTheme {
 
 func uiErr(t uiTheme, msg string) { fmt.Fprintf(os.Stderr, "%sccmorph:%s %s\n", t.red, t.reset, msg) }
 
-// cells is the terminal width of s.
-// shortcut: wide ranges are CJK/Hangul/fullwidth/emoji only, no full East Asian Width table; add one if a picker misaligns.
+// cells counts terminal columns, including wide CJK and zero-width marks.
 func cells(s string) int {
 	n := 0
 	for _, r := range s {
-		switch {
-		case unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || r == 0x200d:
-		case r >= 0x1100 && r <= 0x115f, r >= 0x2e80 && r <= 0xa4cf, r >= 0xac00 && r <= 0xd7a3,
-			r >= 0xf900 && r <= 0xfaff, r >= 0xfe30 && r <= 0xfe4f, r >= 0xff00 && r <= 0xff60,
-			r >= 0xffe0 && r <= 0xffe6, r >= 0x1f300 && r <= 0x1faff, r >= 0x20000 && r <= 0x3fffd:
-			n += 2
-		default:
-			n++
-		}
+		n += runeCells(r)
 	}
 	return n
+}
+
+func runeCells(r rune) int {
+	switch {
+	case unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || r == 0x200d:
+		return 0
+	case r >= 0x1100 && r <= 0x115f, r >= 0x2e80 && r <= 0xa4cf, r >= 0xac00 && r <= 0xd7a3,
+		r >= 0xf900 && r <= 0xfaff, r >= 0xfe30 && r <= 0xfe4f, r >= 0xff00 && r <= 0xff60,
+		r >= 0xffe0 && r <= 0xffe6, r >= 0x1f300 && r <= 0x1faff, r >= 0x20000 && r <= 0x3fffd:
+		return 2
+	}
+	return 1
 }
 
 func noCntrl(s string) string {
@@ -73,12 +68,14 @@ func fit(s string, width int) string {
 	if width < 1 {
 		return ""
 	}
-	if cells(s) <= width {
+	n := cells(s)
+	if n <= width {
 		return s
 	}
-	for cells(s) >= width {
-		_, n := utf8.DecodeLastRuneInString(s)
-		s = s[:len(s)-n]
+	for n >= width {
+		r, size := utf8.DecodeLastRuneInString(s)
+		n -= runeCells(r)
+		s = s[:len(s)-size]
 	}
 	if i := strings.LastIndexByte(s, ' '); i > 0 {
 		s = strings.TrimRight(s[:i], " ") + " "
@@ -159,7 +156,7 @@ func wrapDetail(s string, width int) []string {
 	for cells(s) > width {
 		end, space, used := 0, -1, 0
 		for i, r := range s {
-			w := cells(string(r))
+			w := runeCells(r)
 			if used+w > width {
 				break
 			}
@@ -229,27 +226,191 @@ func rowHeight(row string, labelWidth, rowWidth int) int {
 // are indented to it, and every detail chunk keeps its gray. A caller puts
 // its pointer or row number in front of the first line and the same number of
 // spaces in front of the rest.
-func (t uiTheme) rowLines(row string, labelWidth int, focused bool, rowWidth int) []string {
-	lab, detail, has := strings.Cut(row, "\t")
+func (t uiTheme) rowLines(row string, labelWidth int, focused bool, rowWidth int, unwrapped ...bool) []string {
+	lab, detail, _ := strings.Cut(row, "\t")
 	lab = fit(lab, labelWidth)
 	first := lab
 	if focused {
 		first = t.focus + lab + t.reset
 	}
-	if !has || detail == "" {
-		return []string{first}
+	var chunks []string
+	if len(unwrapped) > 0 && unwrapped[0] {
+		// fzf needs the full detail to match even beyond its viewport.
+		if detail != "" {
+			chunks = []string{noCntrl(detail)}
+		}
+	} else {
+		chunks = wrapDetail(detail, rowWidth-labelWidth-uiGap)
 	}
-	pad := strings.Repeat(" ", max(0, labelWidth-cells(lab)+uiGap))
-	chunks := wrapDetail(detail, rowWidth-labelWidth-uiGap)
 	if len(chunks) == 0 {
 		return []string{first}
 	}
+	pad := strings.Repeat(" ", max(0, labelWidth-cells(lab)+uiGap))
 	indent := strings.Repeat(" ", labelWidth+uiGap)
 	out := []string{first + pad + t.gray + chunks[0] + t.reset}
 	for _, chunk := range chunks[1:] {
 		out = append(out, indent+t.gray+chunk+t.reset)
 	}
 	return out
+}
+
+func (t uiTheme) hintLine(text string, columns int) string {
+	return uiMargin + t.gray + fit(text, columns-len(uiMargin)) + t.reset
+}
+
+func menuWidths(rows []menuRow, columns, end int, numbered bool) (index, room, width int) {
+	room = columns - len(uiMargin)
+	if numbered {
+		index = len(strconv.Itoa(end))
+		room -= index + 2
+	}
+	for _, r := range rows {
+		width = max(width, cells(noCntrl(rowID(r.text))))
+	}
+	width = columnWidth(width, room)
+	if !numbered {
+		width = max(1, width)
+	}
+	return
+}
+
+// menuLayout fits wrapped rows into each mode's chrome. Native can reuse
+// its measurements until SIGWINCH; numbered rows can change after Enter.
+type menuLayout struct {
+	columns, width, budget int
+	heights                []int
+	cut, edges             bool
+}
+
+func (t uiTheme) measureMenu(rows []menuRow, numbered, noted bool) menuLayout {
+	height, columns := termSize()
+	if t.footer != "" {
+		height--
+	}
+	_, room, width := menuWidths(rows, columns, len(rows), numbered)
+	v := menuLayout{columns: columns, width: width, heights: make([]int, len(rows))}
+	total := 0
+	for i, r := range rows {
+		v.heights[i] = rowHeight(r.text, width, room)
+		total += v.heights[i]
+	}
+	if numbered {
+		v.budget, v.cut = numberWindow(total, height, noted)
+	} else {
+		v.budget = max(1, height-5)
+		v.cut = total > v.budget
+		v.edges = v.cut && height >= 8
+		if v.edges {
+			v.budget = height - 7
+		}
+	}
+	return v
+}
+
+func (v menuLayout) window(anchor int) (start, end int) {
+	if !v.cut {
+		return 0, len(v.heights)
+	}
+	start, end, _ = visibleWindow(v.heights, anchor, v.budget)
+	return
+}
+
+// paintRows writes one shared row body. Numbered lists may abbreviate IDs;
+// native screens clear each line and cap the number of physical lines drawn.
+func (t uiTheme) paintRows(w io.Writer, title string, rows []menuRow, columns, start, selected, limit, nativeWidth int, numbered, abbreviate bool, upper func(io.Writer)) int {
+	index, room, width := menuWidths(rows, columns, start+len(rows), numbered)
+	if !numbered {
+		width = nativeWidth
+	}
+	clear := ""
+	if !numbered {
+		clear = "\033[2K"
+	}
+	fmt.Fprint(w, clear+t.heading(title, columns)+"\n"+clear+"\n")
+	if upper != nil {
+		upper(w)
+	}
+	var forms []string
+	if abbreviate {
+		forms = make([]string, len(rows))
+		for i, r := range rows {
+			forms[i] = r.text
+		}
+		forms, width = idColumn(forms, "all", width)
+	}
+	indent := strings.Repeat(" ", columns-room)
+	printed := 0
+	for i, r := range rows {
+		focused := start+i == selected
+		prefix := uiMargin
+		if focused {
+			prefix = "❯ "
+			if !numbered {
+				prefix = t.focus + "❯" + t.reset + " "
+			}
+		}
+		if numbered {
+			prefix += fmt.Sprintf("%*d) ", index, start+i+1)
+		}
+		text := r.text
+		if abbreviate {
+			text = forms[i]
+		}
+		for _, line := range t.rowLines(text, width, focused, room) {
+			if !numbered && printed >= limit {
+				return 2 + printed
+			}
+			fmt.Fprint(w, clear+prefix+line+"\n")
+			prefix = indent
+			printed++
+		}
+	}
+	return 2 + printed
+}
+
+func (t uiTheme) paintMenu(title string, m *menuState, v menuLayout, dumb bool) (lines, promptLines int) {
+	columns := v.columns
+	anchor := m.sel
+	if anchor < 0 {
+		anchor = m.start
+	}
+	start, end := v.window(anchor)
+	m.start = start
+	if m.numbered {
+		selected := m.sel
+		if len(m.input) > 0 {
+			selected = -1
+		}
+		lines = t.paintRows(os.Stderr, title, m.rows[start:end], columns, start, selected, 0, 0, true, false, nil)
+		mode := numberFold
+		if dumb {
+			mode = numberDumb
+		}
+		lines += t.numberChrome(columns, start, len(m.rows)-end, v.cut, mode, m.note, true)
+		return lines, t.paintPrompt(numberPrompt(len(m.rows)), numberKeysHint, columns, !dumb, m.input)
+	}
+	var w bytes.Buffer
+	var upper func(io.Writer)
+	if v.edges {
+		upper = func(w io.Writer) { fmt.Fprintln(w, t.moreLine("↑", start)) }
+	}
+	// Native measures labels over all rows, not just those in the viewport.
+	lines = t.paintRows(&w, title, m.rows[start:end], columns, start, m.sel, v.budget, v.width, false, false, upper)
+	if v.edges {
+		fmt.Fprintln(&w, t.moreLine("↓", len(m.rows)-end))
+		lines += 2
+	}
+	if t.footer != "" {
+		fmt.Fprintln(&w, "\033[2K"+t.footLine(columns))
+		lines++
+	}
+	foot := "↑/↓ Move · Home/End Jump · Enter Select · Esc Cancel"
+	if v.cut && !v.edges {
+		foot = fmt.Sprintf("%d/%d · %s", m.sel+1, len(m.rows), foot)
+	}
+	fmt.Fprint(&w, "\033[2K\n\033[2K"+uiMargin+t.gray+foot+t.reset+"\n")
+	os.Stderr.Write(w.Bytes())
+	return lines + 2, 0
 }
 
 func splitRows(rows string) []string {

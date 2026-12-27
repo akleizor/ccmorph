@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -100,23 +99,7 @@ func uiSelect(mode, title, rows, display string, footer ...string) (string, int)
 // lines it printed, the count a fold over it erases.
 func (t uiTheme) list(prompt string, rows []string, display string) int {
 	_, columns := termSize()
-	index := len(strconv.Itoa(len(rows)))
-	rowWidth := columns - len(uiMargin) - index - 2
-	labels, width := idColumn(rows, display, columnWidth(labelWidth(rows, display), rowWidth))
-	fmt.Fprintln(os.Stderr, t.heading(prompt, columns))
-	fmt.Fprintln(os.Stderr)
-	indent := strings.Repeat(" ", len(uiMargin)+index+2)
-	printed := 0
-	for i, r := range labels {
-		lines := t.rowLines(r, width, false, rowWidth)
-		fmt.Fprintf(os.Stderr, "%s%*d) %s\n", uiMargin, index, i+1, lines[0])
-		printed++
-		for _, cont := range lines[1:] {
-			fmt.Fprintf(os.Stderr, "%s%s\n", indent, cont)
-			printed++
-		}
-	}
-	return 2 + printed // heading, blank, every row line
+	return t.paintRows(os.Stderr, prompt, parseMenuRows(rows, display), columns, 0, -1, 0, 0, true, true, nil)
 }
 
 // rawTTY puts the terminal in -echo -icanon -isig min 0 time 1 (reads return within 0.1s) and returns its restore.
@@ -142,7 +125,14 @@ type keys struct{ in io.Reader }
 
 func readKeys() *keys { return &keys{in: os.Stdin} }
 
-const keyResize = -2
+const (
+	keyResize = -2 - iota
+	keyUp
+	keyDown
+	keyHome
+	keyEnd
+	keyUnknown
+)
 
 // ttyIdleWindow is rawTTY's VTIME: a zero-length read that waited out this
 // window is the terminal's idle tick, and one that came back at once is the
@@ -230,218 +220,250 @@ func (t uiTheme) native(prompt string, rows []string, display string) (string, i
 		return "", 1
 	}
 	if !isTTY(0) || !isTTY(2) {
-		// Real values first, and only real values: one bare ID a line, never
-		// the menu's row format and never its @-records, so the refusal ends
-		// at its help line over a list a person can pass back (#840, GH-971).
-		if rows := publicRows(rows); len(rows) > 0 {
-			fmt.Fprintln(os.Stderr, strings.Join(rows, "\n"))
-		}
-		uiErr(t, "selection needs a terminal; pass the value directly")
-		// rc 2, not a cancel: no picker ran, so the caller needs the direct
-		// command, not a Cancelled line.
+		t.refuseNoTerminal(rows, true)
 		return "", 2
 	}
 	if os.Getenv("TERM") == "dumb" {
 		return t.numbered(prompt, rows, display)
 	}
-	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	value, rc, ok := t.pickKeys(prompt, parseMenuRows(rows, display), false, false)
+	if !ok {
+		return "", 1
+	}
+	return value, rc
+}
+
+// menuRow keeps the returned ID separate from the text the picker shows.
+type menuRow struct{ raw, id, text string }
+
+func parseMenuRows(rows []string, display string) []menuRow {
+	out := make([]menuRow, len(rows))
+	for i, r := range rows {
+		out[i] = menuRow{r, rowID(r), visible(r, display)}
+	}
+	return out
+}
+
+type menuState struct {
+	rows           []menuRow
+	numbered       bool
+	sel, start     int
+	note           string
+	input, pending []byte
+}
+
+// step reduces a decoded key to a selection, repaint, or an inline edit.
+// A j/k run moves the pointer until another printable key makes it a name.
+func (m *menuState) step(key int) (row menuRow, done, repaint bool, rc int) {
+	if key == keyResize {
+		return row, false, true, 0
+	}
+	run := m.pending
+	m.pending = nil
+	switch key {
+	case '\n', '\r':
+		row, done = m.submit(string(m.input))
+		m.input = nil
+		return row, done, !done, 0
+	case 3:
+		if !m.numbered {
+			return row, true, false, 130
+		}
+		return row, true, false, 1
+	case 4, 27:
+		return row, true, false, 1
+	}
+	if len(m.input) == 0 {
+		if m.numbered {
+			switch key {
+			case 'q', 'Q':
+				return row, true, false, 1
+			case 'j', 'k':
+				m.pending = append(run, byte(key))
+				if key == 'j' {
+					key = keyDown
+				} else {
+					key = keyUp
+				}
+			}
+		}
+		switch key {
+		case keyUp:
+			m.sel = max(m.sel-1, 0)
+		case keyDown:
+			m.sel = min(m.sel+1, len(m.rows)-1)
+		case keyHome:
+			m.sel = 0
+		case keyEnd:
+			m.sel = len(m.rows) - 1
+		}
+		if key <= keyUp && key >= keyEnd {
+			return row, false, true, 0
+		}
+	}
+	if !m.numbered {
+		return row, false, true, 0
+	}
+	before := len(m.input)
+	if key >= 32 && key != 127 && before == 0 && len(run) > 0 {
+		m.input = append(run, byte(key))
+		return row, false, true, 0
+	}
+	m.input = editKeyLine(m.input, key)
+	repaint = (before == 0) != (len(m.input) == 0) || key == 21 || key == 23
+	return row, false, m.sel >= 0 && repaint, 0
+}
+
+// escape consumes the introducer shared by menus and the line editor. A
+// partial CSI on an open terminal is distinct from a bare Escape.
+func (k *keys) escape(stop <-chan os.Signal) int {
+	n, s, ok := k.next(80*time.Millisecond, stop, nil)
+	switch {
+	case s != nil:
+		return sigRC(s)
+	case !ok && k.gone():
+		return uiInputEnded
+	case !ok || n != '[' && n != 'O':
+		return 1
+	}
+	return 0
+}
+
+func (k *keys) menuKey(stop, winch <-chan os.Signal) (int, int) {
+	key, s, ok := k.next(0, stop, winch)
+	if s != nil {
+		return 0, sigRC(s)
+	}
+	if !ok {
+		return 0, uiInputEnded
+	}
+	if key != 27 {
+		return key, 0
+	}
+	if rc := k.escape(stop); rc != 0 {
+		if rc == 1 {
+			return 27, 0
+		}
+		return 0, rc
+	}
+	tail, done, sig := k.seqTail(stop)
+	if sig != nil {
+		return 0, sigRC(sig)
+	}
+	if !done && tail == "" {
+		if k.gone() {
+			return 0, uiInputEnded
+		}
+		return 27, 0
+	}
+	switch tail {
+	case "A":
+		return keyUp, 0
+	case "B":
+		return keyDown, 0
+	case "H", "1~", "7~":
+		return keyHome, 0
+	case "F", "4~", "8~":
+		return keyEnd, 0
+	}
+	return keyUnknown, 0
+}
+
+func (t uiTheme) pickKeys(prompt string, rows []menuRow, numbered, dumb bool) (string, int, bool) {
+	sigs, stop := watchInputSignals()
+	defer stop()
 	winch := make(chan os.Signal, 4)
 	signal.Notify(winch, syscall.SIGWINCH)
-	defer signal.Stop(sigs)
 	defer signal.Stop(winch)
 	restore, err := rawTTY(os.Stdin)
 	if err != nil {
-		return "", 1
+		return "", 0, false
 	}
-	k := readKeys()
-	width := labelWidth(rows, display)
-	selected, drawn, result, rc := 0, 0, 1, 0
-	var heading string
-	var height, rowWidth, lw, columns int
-	var heights []int
-	var hidden, cut bool
-	resize := func() {
-		r, c := termSize()
-		columns = c
-		foot := 0
-		if t.footer != "" {
-			foot = 1 // the one non-row line under the rows
-		}
-		rowWidth = columns - len(uiMargin)
-		// An outlier label takes no more than half the row: the detail beside
-		// it carries the method and the side effect, and the widest label must
-		// not be the reason a narrow screen drops them (#1210 review).
-		lw = max(1, columnWidth(width, rowWidth))
-		// A row too wide for its detail column wraps under that column rather
-		// than dropping the tail, so the window is measured in the terminal
-		// lines the rows actually take.
-		heights = heights[:0]
-		total := 0
-		for _, row := range rows {
-			h := rowHeight(visible(row, display), lw, rowWidth)
-			heights = append(heights, h)
-			total += h
-		}
-		height = max(1, r-5-foot)
-		// Rows the window cuts off are named by an "N more" line at each edge.
-		// They come out of the item window, so the menu still fits the terminal.
-		// Below eight rows — one more when a footer is owed — there is no room
-		// for the edge lines, so the key-controls line carries the position
-		// instead (see counted): a cut list never stops silently (#278).
-		cut = total > height
-		hidden = cut && r >= 8+foot
-		if hidden {
-			height = max(1, r-7-foot)
-		}
-		heading = t.heading(prompt, columns)
-	}
-	resize()
-	w := os.Stderr
-	fmt.Fprint(w, "\033[?25l\033[?7l")
-	func() {
-		defer func() {
+	defer func() {
+		if restore != nil {
 			restore()
-			if drawn > 0 {
-				fmt.Fprintf(w, "\033[%dA\r\033[J", drawn)
-			}
-			fmt.Fprint(w, t.reset+"\033[?7h\033[?25h")
-		}()
-		for {
-			if drawn > 0 {
-				fmt.Fprintf(w, "\033[%dA\r", drawn)
-			}
-			first, last, _ := visibleWindow(heights, selected, height)
-			var b bytes.Buffer
-			b.WriteString("\033[2K" + heading + "\n\033[2K\n")
-			if hidden {
-				b.WriteString(t.moreLine("↑", first) + "\n")
-			}
-			printed := 0
-			for i := first; i < last && printed < height; i++ {
-				lines := t.rowLines(visible(rows[i], display), lw, i == selected, rowWidth)
-				ptr := "  "
-				if i == selected {
-					ptr = t.focus + "❯" + t.reset + " "
-				}
-				for j, line := range lines {
-					if printed >= height {
-						break
-					}
-					if j == 0 {
-						b.WriteString("\033[2K" + ptr + line + "\n")
-					} else {
-						b.WriteString("\033[2K  " + line + "\n")
-					}
-					printed++
-				}
-			}
-			if hidden {
-				b.WriteString(t.moreLine("↓", len(rows)-last) + "\n")
-			}
-			// The caller's one footer line sits under the rows and edge hints,
-			// above the key controls. Not a row: Enter never takes it.
-			if t.footer != "" {
-				b.WriteString("\033[2K" + t.footLine(columns) + "\n")
-			}
-			foot := "↑/↓ Move · Home/End Jump · Enter Select · Esc Cancel"
-			if cut && !hidden {
-				foot = fmt.Sprintf("%d/%d · %s", selected+1, len(rows), foot)
-			}
-			b.WriteString("\033[2K\n\033[2K" + uiMargin + t.gray + foot + t.reset + "\n")
-			w.Write(b.Bytes())
-			drawn = printed + 4
-			if hidden {
-				drawn += 2
-			}
-			if t.footer != "" {
-				drawn++
-			}
-			c, s, ok := k.next(0, sigs, winch)
-			if c == keyResize {
-				resize()
-				continue
-			}
-			if s != nil {
-				rc = sigRC(s)
-				return
-			}
-			if !ok {
-				// The terminal's input ended: the cancel line stays, and the
-				// status carries the result to a wizard that names the cause
-				// (#1030).
-				result = uiInputEnded
-				return
-			}
-			switch c {
-			case '\r', '\n':
-				result = 0
-				return
-			case 3:
-				rc = 130
-				return
-			case 4:
-				return
-			case 27:
-				// A signal read inside the sequence's windows is not part of
-				// the key: it ends the menu with its own exit status, the
-				// same answer the wait at the top of the loop would give.
-				n, s, ok := k.next(80*time.Millisecond, sigs, nil)
-				if s != nil {
-					rc = sigRC(s)
-					return
-				}
-				if !ok {
-					// A bare Esc leaves; a terminal that closed inside the
-					// window is the input ending (#1030).
-					if k.gone() {
-						result = uiInputEnded
-					}
-					return
-				}
-				if n != '[' && n != 'O' {
-					return
-				}
-				tail, done, s := k.seqTail(sigs)
-				if s != nil {
-					rc = sigRC(s)
-					return
-				}
-				if !done && tail == "" {
-					// An unfinished sequence on an open terminal is the bare
-					// Esc it began as; on a terminal that closed mid-way it is
-					// the input ending (#1030).
-					if k.gone() {
-						result = uiInputEnded
-					}
-					return
-				}
-				// ↑/↓ stop at the ends as they always did; Home/End put either
-				// end one key away (#278), in every terminal's spelling of
-				// them: xterm and application mode end the key with a letter,
-				// tmux, screen and rxvt with digits and ~ (#388).
-				switch tail {
-				case "A":
-					selected = max(selected-1, 0)
-				case "B":
-					selected = min(selected+1, len(rows)-1)
-				case "H", "1~", "7~":
-					selected = 0
-				case "F", "4~", "8~":
-					selected = len(rows) - 1
-				}
-			}
 		}
 	}()
+	k := readKeys()
+	m := menuState{rows: rows, numbered: numbered}
+	if numbered {
+		m.sel = -1
+	} else {
+		fmt.Fprint(os.Stderr, "\033[?25l\033[?7l")
+	}
+	var picked menuRow
+	lines, promptLines, rc, repaint := 0, 0, 0, true
+	v := t.measureMenu(rows, numbered, false)
+	for {
+		if repaint {
+			if lines > 0 {
+				if numbered {
+					fmt.Fprintln(os.Stderr)
+					if !dumb {
+						eraseLines(lines + promptLines)
+					}
+				} else {
+					fmt.Fprintf(os.Stderr, "\033[%dA\r", lines)
+				}
+			}
+			if numbered && lines > 0 {
+				v = t.measureMenu(m.rows, true, m.note != "")
+			}
+			lines, promptLines = t.paintMenu(prompt, &m, v, dumb)
+		}
+		before := m.input
+		key, status := k.menuKey(sigs, winch)
+		if status != 0 {
+			rc = status
+			if numbered {
+				switch status {
+				case sigRC(syscall.SIGHUP):
+					rc = uiInputEnded
+				case uiInputEnded:
+				default:
+					rc = 1
+				}
+			}
+			break
+		}
+		if key == keyResize && !numbered {
+			v = t.measureMenu(m.rows, false, false)
+		}
+		var done bool
+		picked, done, repaint, rc = m.step(key)
+		if done {
+			break
+		}
+		if numbered && key != '\r' && key != '\n' && (!repaint || len(m.input) < len(before)) {
+			echoEdit(os.Stderr, before, m.input)
+			if !dumb {
+				_, columns := termSize()
+				promptLines = 2 + typedLines(cells(string(m.input)), columns)
+			}
+		}
+
+	}
+	if !numbered {
+		restore()
+		restore = nil
+		eraseLines(lines)
+		fmt.Fprint(os.Stderr, t.reset+"\033[?7h\033[?25h")
+	} else {
+		fmt.Fprintln(os.Stderr)
+		if !dumb {
+			eraseLines(lines + promptLines)
+		}
+	}
 	if rc != 0 {
-		return "", rc
+		if rc == 1 || rc == uiInputEnded {
+			t.cancelled()
+		}
+		return "", rc, true
 	}
-	if result != 0 {
-		t.cancelled()
-		return "", result
+	if !dumb {
+		t.receipt(prompt, rowID(picked.text))
 	}
-	t.receipt(prompt, rowID(visible(rows[selected], display)))
-	return rowID(rows[selected]), 0
+	return picked.id, 0, true
 }
 
 // moreLine is one edge of a native menu's window: how many rows sit beyond it.
