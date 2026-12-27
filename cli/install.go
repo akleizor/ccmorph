@@ -19,6 +19,7 @@ type installArgs struct {
 	sourceRoot string
 	osName     string
 	arch       string
+	uninstall  bool
 }
 
 // installRun carries one install's inputs and writers. It exists so the
@@ -54,6 +55,9 @@ func installMainWith(args []string, stdin io.Reader, stdout, stderr io.Writer, i
 		fmt.Fprintln(stderr, "ccmorph runs on macOS and Linux, including WSL. On Windows, open a WSL shell and run this again there.")
 		return 1
 	}
+	if opts.uninstall {
+		return runUninstall(opts, stdout, stderr, nil)
+	}
 	layout, err := installResolveLayout(opts)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -77,6 +81,8 @@ func parseInstallArgs(args []string) (installArgs, error) {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
+		case arg == "--uninstall":
+			opts.uninstall = true
 		case arg == "--source-root":
 			i++
 			if i >= len(args) {
