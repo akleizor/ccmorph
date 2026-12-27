@@ -354,10 +354,6 @@ func inventoryListingContextImpl(ctx context.Context, base, key string, c *http.
 	return data, listedModels(data, true), nil
 }
 
-func fetchListing(base, key string, c *http.Client, timeout time.Duration) ([]any, error) {
-	return fetchListingContext(context.Background(), base, key, c, timeout)
-}
-
 func fetchListingContext(ctx context.Context, base, key string, c *http.Client, timeout time.Duration) ([]any, error) {
 	resp, err := doContext(ctx, c, "GET", ctxwindow.APIURL(base, "/v1/models"), nil, keyHeaders(key), timeout)
 	if err != nil {

@@ -328,15 +328,11 @@ func classifyContext(ctx context.Context, base, key, cache, required string, aut
 	return classifyLockedContext(ctx, base, key, cache, required, auto, listing, fallback)
 }
 
-// autoVerdict answers one fresh model's protocol for the auto sweep from the
-// model listing this classify pass already fetched. Only a pass holding no
+// autoVerdictContext answers one fresh model's protocol for the auto sweep from
+// the model listing this classify pass already fetched. Only a pass holding no
 // listing — a selected-model launch never ran inventory, or inventory failed —
 // falls back to dialectAuto's own GET; re-fetching the same document once per
 // model is what shoved a large gateway's launch past selectTimeout (#598).
-func autoVerdict(listing []any, dialects map[string]string, base, key, model string) (string, string, int) {
-	return autoVerdictContext(context.Background(), listing, dialects, base, key, model)
-}
-
 func autoVerdictContext(ctx context.Context, listing []any, dialects map[string]string, base, key, model string) (string, string, int) {
 	if listing == nil || !sameProbeFunc(dialectAutoFn, dialectAuto) {
 		return dialectAutoContext(ctx, base, key, model)
