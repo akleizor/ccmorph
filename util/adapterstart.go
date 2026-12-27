@@ -27,12 +27,16 @@ const Refused = "REFUSED"
 // CCMORPH_ADAPTER_START_TIMEOUT to a positive number of seconds that fits a
 // duration; anything else keeps the default. Parsing and the range check are
 // EnvSeconds' (#770).
-func adapterReadyLimit() time.Duration {
+// AdapterReadyLimit returns the adapter readiness wait bound, honouring
+// CCMORPH_ADAPTER_START_TIMEOUT (default 600s, #766/#770).
+func AdapterReadyLimit() time.Duration {
 	if limit, err := EnvSeconds(os.Getenv, "CCMORPH_ADAPTER_START_TIMEOUT", 600); err == nil {
 		return limit
 	}
 	return 600 * time.Second
 }
+
+func adapterReadyLimit() time.Duration { return AdapterReadyLimit() }
 
 // adapterNow and adapterTicker are the readiness loop's clock and poll, package
 // vars so a test can drive the bound in virtual time: a starved host stretches

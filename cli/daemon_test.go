@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/agentproxy"
 )
 
 func writeGatewayConf(t *testing.T, state, name, body string) string {
@@ -275,5 +276,56 @@ func TestServeGatewayRoutesTranslatedProfileInProcessAndExposesDaemonSocket(t *t
 	}
 	if !h.Supervised || h.PID != os.Getpid() {
 		t.Fatalf("unexpected daemon health: %+v", h)
+	}
+}
+
+func TestGatewayResolverCachesConfMetaPerStamp(t *testing.T) {
+	state := t.TempDir()
+	profiles := filepath.Join(state, "profiles")
+	_ = os.MkdirAll(profiles, 0o700)
+	confPath := writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://api.anthropic.com\n"+"api_"+"key=k1\nmodel=claude-sonnet-5-5\n")
+
+	ds := newDaemonServer(state, profiles, true, nil)
+	defer ds.Close()
+	l := &launcher{dir: state, profileDirs: profiles, libexec: state}
+	resolve := ds.gatewayResolver(l)
+
+	t1, err := resolve(agentproxy.Pick{Word: "gw"})
+	if err != nil || t1.Key != "k1" || t1.DefaultModel != "claude-sonnet-5-5" {
+		t.Fatalf("first resolve = (%+v, %v)", t1, err)
+	}
+	// Cached entry must be populated and reused when conf stamp is unchanged.
+	ds.mu.Lock()
+	firstMeta := ds.confMeta["gw"]
+	ds.mu.Unlock()
+	if firstMeta == nil {
+		t.Fatal("expected confMeta cache entry after first resolve")
+	}
+
+	t2, err := resolve(agentproxy.Pick{Word: "gw"})
+	if err != nil || t2.Key != "k1" {
+		t.Fatalf("second resolve = (%+v, %v)", t2, err)
+	}
+	ds.mu.Lock()
+	secondMeta := ds.confMeta["gw"]
+	ds.mu.Unlock()
+	if secondMeta != firstMeta {
+		t.Fatal("expected identical cached confMeta pointer when conf stamp is unchanged")
+	}
+
+	// Modifying conf updates stamp and refreshes cached metadata.
+	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://api.anthropic.com\n"+"api_"+"key=k2-longer\nmodel=claude-opus-5-5\n")
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(confPath, future, future)
+
+	t3, err := resolve(agentproxy.Pick{Word: "gw"})
+	if err != nil || t3.Key != "k2-longer" || t3.DefaultModel != "claude-opus-5-5" {
+		t.Fatalf("refreshed resolve = (%+v, %v)", t3, err)
+	}
+	ds.mu.Lock()
+	thirdMeta := ds.confMeta["gw"]
+	ds.mu.Unlock()
+	if thirdMeta == firstMeta {
+		t.Fatal("expected confMeta to refresh after conf stamp change")
 	}
 }

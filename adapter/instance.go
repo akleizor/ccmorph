@@ -62,7 +62,8 @@ type Instance struct {
 	Port    int
 
 	mu            sync.Mutex
-	closed        bool
+	ensureMu      sync.Mutex
+	closed        atomic.Bool
 	rows          []Row
 	upstream      string
 	key           string
@@ -80,6 +81,54 @@ type Instance struct {
 	trPort   int
 	shimProc *proc
 	paidStop func()
+}
+
+func newRouteMap(profileName, routeIdentity, upstream, key string, usable []Row, modelMap map[string]any, native, guarded bool) map[string]any {
+	route := map[string]any{
+		"profile":    profileName,
+		"identity":   routeIdentity,
+		"upstream":   upstream,
+		"models":     modelNames(usable),
+		"model_map":  modelMap,
+		"timeout":    int(selectTimeout.Seconds()),
+		"key_sha256": hashHex(key),
+	}
+	if native {
+		route["models_url"] = ctxwindow.APIURL(upstream, "/v1/models")
+	} else {
+		route["guarded"] = guarded
+	}
+	return route
+}
+
+func (inst *Instance) bringUpTranslator(env map[string]string, budget *util.TicketBudget) error {
+	if budget != nil {
+		base, stop, err := startPaidForwarderOwned(inst.upstream, inst.upstreamProxy, inst.key, env, budget)
+		if err != nil {
+			return &RefusalError{
+				Message: "cannot guard this translated endpoint; use a supported HTTP gateway or relaunch without the budget knobs",
+				Refused: true,
+			}
+		}
+		inst.renderBase, inst.renderProxy, inst.paidStop = base, "", stop
+	}
+	trLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		inst.Close()
+		return fmt.Errorf("translator listen: %w", err)
+	}
+	inst.trLn = trLn
+	inst.trPort = trLn.Addr().(*net.TCPAddr).Port
+	cfg := renderConfig(inst.rows, inst.key, inst.trPort, inst.renderBase, inst.renderProxy, inst.shimBinary, environWith(inst.extras))
+	tr, err := translator.NewHandler(cfg)
+	if err != nil {
+		inst.Close()
+		return fmt.Errorf("translator init: %w", err)
+	}
+	inst.tr = tr
+	inst.trSrv = &http.Server{Handler: tr, ReadHeaderTimeout: 10 * time.Second}
+	go inst.trSrv.Serve(trLn)
+	return nil
 }
 
 func classifyInProcess(upstream, key, cacheFile, required, proxy string, timeout time.Duration) ([]Row, error) {
@@ -260,7 +309,6 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 	}
 
 	var shimOpts shim.Options
-	var route map[string]any
 	if native {
 		shimOpts = shim.Options{
 			Port:           opts.Port,
@@ -270,44 +318,10 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 			RandomDeviceID: randomDeviceID,
 			Budget:         opts.Budget,
 		}
-		route = map[string]any{
-			"profile":    opts.Profile,
-			"identity":   routeIdentity,
-			"upstream":   upstream,
-			"models_url": ctxwindow.APIURL(upstream, "/v1/models"),
-			"models":     modelNames(usable),
-			"model_map":  modelMap,
-			"timeout":    int(selectTimeout.Seconds()),
-			"key_sha256": hashHex(key),
-		}
 	} else {
-		if opts.Budget != nil {
-			base, stop, err := startPaidForwarderOwned(upstream, upstreamProxy, key, env, opts.Budget)
-			if err != nil {
-				return nil, &RefusalError{
-					Message: "cannot guard this translated endpoint; use a supported HTTP gateway or relaunch without the budget knobs",
-					Refused: true,
-				}
-			}
-			inst.renderBase, inst.renderProxy, inst.paidStop = base, "", stop
+		if err := inst.bringUpTranslator(env, opts.Budget); err != nil {
+			return nil, err
 		}
-		trLn, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			inst.Close()
-			return nil, fmt.Errorf("translator listen: %w", err)
-		}
-		inst.trLn = trLn
-		inst.trPort = trLn.Addr().(*net.TCPAddr).Port
-		cfg := renderConfig(rows, key, inst.trPort, inst.renderBase, inst.renderProxy, hooksPath, environWith(extras))
-		tr, err := translator.NewHandler(cfg)
-		if err != nil {
-			inst.Close()
-			return nil, fmt.Errorf("translator init: %w", err)
-		}
-		inst.tr = tr
-		inst.trSrv = &http.Server{Handler: tr, ReadHeaderTimeout: 10 * time.Second}
-		go inst.trSrv.Serve(trLn)
-
 		shimOpts = shim.Options{
 			Port:           opts.Port,
 			Target:         "http://127.0.0.1:" + strconv.Itoa(inst.trPort),
@@ -316,17 +330,8 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 			Guarded:        opts.Budget != nil,
 			EnsureModel:    inst.ensureModel,
 		}
-		route = map[string]any{
-			"guarded":    opts.Budget != nil,
-			"profile":    opts.Profile,
-			"identity":   routeIdentity,
-			"upstream":   upstream,
-			"models":     modelNames(usable),
-			"model_map":  modelMap,
-			"timeout":    int(selectTimeout.Seconds()),
-			"key_sha256": hashHex(key),
-		}
 	}
+	route := newRouteMap(opts.Profile, routeIdentity, upstream, key, usable, modelMap, native, opts.Budget != nil)
 
 	senv := map[string]string{"CCMORPH_MODEL_ROUTE": mustJSON(route)}
 	for k, v := range extras {
@@ -398,21 +403,30 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 
 // ensureModel classifies a newly requested model mid-session and atomically
 // updates the in-process translator without spawning any subprocess or writing
-// a config file to disk.
+// a config file to disk. Network I/O runs outside inst.mu so Alive()/Close()
+// never stall behind an upstream probe.
 func (inst *Instance) ensureModel(ctx context.Context, model string) error {
 	model = modelid.TrimWindowMarker(strings.TrimSpace(model))
 	if model == "" {
 		return errors.New("empty model id")
 	}
+	inst.ensureMu.Lock()
+	defer inst.ensureMu.Unlock()
+
+	if inst.closed.Load() {
+		return errors.New("adapter instance closed")
+	}
 	inst.mu.Lock()
-	defer inst.mu.Unlock()
-	if inst.closed || inst.tr == nil {
+	tr := inst.tr
+	upstream, key, proxy, cacheFile := inst.upstream, inst.key, inst.upstreamProxy, inst.cacheFile
+	inst.mu.Unlock()
+	if tr == nil {
 		return errors.New("adapter instance closed")
 	}
 
 	classifyMu.Lock()
-	setProbeVia(netroute.Parse(inst.upstreamProxy))
-	_, advertised, err := inventoryFn(inst.upstream, inst.key, nil)
+	setProbeVia(netroute.Parse(proxy))
+	_, advertised, err := inventoryFn(upstream, key, nil)
 	classifyMu.Unlock()
 	if err != nil {
 		return err
@@ -427,9 +441,15 @@ func (inst *Instance) ensureModel(ctx context.Context, model string) error {
 			timeout = rem
 		}
 	}
-	rows, err := classifyInProcess(inst.upstream, inst.key, inst.cacheFile, model, inst.upstreamProxy, timeout)
+	rows, err := classifyInProcess(upstream, key, cacheFile, model, proxy, timeout)
 	if err != nil {
 		return err
+	}
+
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	if inst.closed.Load() || inst.tr == nil {
+		return errors.New("adapter instance closed")
 	}
 	merged := mergeActiveRows(rows, inst.rows, model)
 	cfg := renderConfig(merged, inst.key, inst.trPort, inst.renderBase, inst.renderProxy, inst.shimBinary, environWith(inst.extras))
@@ -442,29 +462,21 @@ func (inst *Instance) ensureModel(ctx context.Context, model string) error {
 
 // Alive reports whether the instance's shim is still running.
 func (inst *Instance) Alive() bool {
-	if inst == nil {
+	if inst == nil || inst.closed.Load() {
 		return false
 	}
 	inst.mu.Lock()
-	closed, p := inst.closed, inst.shimProc
+	p := inst.shimProc
 	inst.mu.Unlock()
-	if closed {
-		return false
-	}
 	return p == nil || !p.exited()
 }
 
 // Close shuts down the in-process shim, translator, and any paid forwarder.
 func (inst *Instance) Close() {
-	if inst == nil {
+	if inst == nil || !inst.closed.CompareAndSwap(false, true) {
 		return
 	}
 	inst.mu.Lock()
-	if inst.closed {
-		inst.mu.Unlock()
-		return
-	}
-	inst.closed = true
 	p := inst.shimProc
 	trSrv := inst.trSrv
 	trLn := inst.trLn
@@ -489,58 +501,42 @@ func (inst *Instance) Close() {
 	}
 }
 
+type inProcessSpec struct {
+	rows           []Row
+	usable         []Row
+	recyclesIDs    bool
+	upstream       string
+	key            string
+	routeIdentity  string
+	upstreamProxy  string
+	extras         map[string]string
+	env            map[string]string
+	modelMap       map[string]any
+	randomDeviceID bool
+}
+
 // serveInProcess runs the standalone `ccmorph-core adapter <profile>` translated
 // path with both the translator and the shim in-process: zero child translator,
 // zero tether, and zero config file on disk.
-func serveInProcess(a *cliArgs, rows, usable []Row, recyclesIDs bool,
-	upstream, key, routeIdentity, upstreamProxy string,
-	extras, env map[string]string, modelMap map[string]any, randomDeviceID bool) int {
-	renderBase, renderProxy := upstream, upstreamProxy
-	var paidStop func()
-	if a.budget != nil {
-		var err error
-		renderBase, paidStop, err = startPaidForwarderOwned(upstream, upstreamProxy, key, env, a.budget)
-		if err != nil {
-			fmt.Println("EXIT=cannot guard this translated endpoint; use a supported HTTP gateway or relaunch without the budget knobs")
-			return 1
-		}
-		renderProxy = ""
-	}
-	trLn, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		if paidStop != nil {
-			paidStop()
-		}
-		die("no free port: %v", err)
-	}
-	trPort := trLn.Addr().(*net.TCPAddr).Port
-	cfg := renderConfig(rows, key, trPort, renderBase, renderProxy, "", environWith(extras))
-	tr, err := translator.NewHandler(cfg)
-	if err != nil {
-		_ = trLn.Close()
-		if paidStop != nil {
-			paidStop()
-		}
-		die("cannot start translator: %v", err)
-	}
-	trSrv := &http.Server{Handler: tr, ReadHeaderTimeout: 10 * time.Second}
-	go trSrv.Serve(trLn)
-
+func serveInProcess(a *cliArgs, spec inProcessSpec) int {
 	inst := &Instance{
 		Profile:       a.profile,
-		rows:          rows,
-		upstream:      upstream,
-		key:           key,
-		upstreamProxy: upstreamProxy,
-		renderBase:    renderBase,
-		renderProxy:   renderProxy,
-		cacheFile:     cachePath(profileDirs, upstream),
-		extras:        extras,
-		tr:            tr,
-		trSrv:         trSrv,
-		trLn:          trLn,
-		trPort:        trPort,
-		paidStop:      paidStop,
+		rows:          spec.rows,
+		upstream:      spec.upstream,
+		key:           spec.key,
+		upstreamProxy: spec.upstreamProxy,
+		renderBase:    spec.upstream,
+		renderProxy:   spec.upstreamProxy,
+		cacheFile:     cachePath(profileDirs, spec.upstream),
+		extras:        spec.extras,
+	}
+	if err := inst.bringUpTranslator(spec.env, a.budget); err != nil {
+		var refusal *RefusalError
+		if errors.As(err, &refusal) {
+			fmt.Println("EXIT=" + refusal.Message)
+			return 1
+		}
+		die("%v", err)
 	}
 
 	var shimProc atomic.Pointer[proc]
@@ -550,6 +546,7 @@ func serveInProcess(a *cliArgs, rows, usable []Row, recyclesIDs bool,
 		exit(status)
 	}
 
+	var err error
 	shimPort := 0
 	if a.port != nil {
 		shimPort = *a.port
@@ -558,42 +555,33 @@ func serveInProcess(a *cliArgs, rows, usable []Row, recyclesIDs bool,
 		die("no free port: %v", err)
 	}
 	why := []string{"prepare models selected mid-session"}
-	if recyclesIDs {
+	if spec.recyclesIDs {
 		why = append(why, "upstream recycles tool_use ids")
 	}
 	probeAuth := a.token
 	if probeAuth == "" {
-		probeAuth = key
+		probeAuth = spec.key
 	}
 	launchShim(a, shimLaunch{
 		bin: "",
 		opts: shim.Options{
 			Port:           shimPort,
-			Target:         "http://127.0.0.1:" + strconv.Itoa(trPort),
-			PreserveIDs:    !recyclesIDs,
-			RandomDeviceID: randomDeviceID,
+			Target:         "http://127.0.0.1:" + strconv.Itoa(inst.trPort),
+			PreserveIDs:    !spec.recyclesIDs,
+			RandomDeviceID: spec.randomDeviceID,
 			Guarded:        a.budget != nil,
 			EnsureModel:    inst.ensureModel,
 		},
-		route: map[string]any{
-			"guarded":    a.budget != nil,
-			"profile":    a.profile,
-			"identity":   routeIdentity,
-			"upstream":   upstream,
-			"models":     modelNames(usable),
-			"model_map":  modelMap,
-			"timeout":    int(selectTimeout.Seconds()),
-			"key_sha256": hashHex(key),
-		},
-		extras:     extras,
-		key:        key,
+		route:      newRouteMap(a.profile, spec.routeIdentity, spec.upstream, spec.key, spec.usable, spec.modelMap, false, a.budget != nil),
+		extras:     spec.extras,
+		key:        spec.key,
 		stderr:     os.Stderr,
 		shutdown:   shutdown,
 		shim:       &shimProc,
 		probe:      func() bool { return servingFn(shimPort, probeAuth) },
 		fail:       func(*proc, bool) { logf("shim did not serve on :%d", shimPort) },
 		interposed: "shim interposed (" + strings.Join(why, "; ") + ")",
-		serving:    fmt.Sprintf("serving %d model(s) for profile %s on :%d (in-process translator :%d)", len(usable), a.profile, shimPort, trPort),
+		serving:    fmt.Sprintf("serving %d model(s) for profile %s on :%d (in-process translator :%d)", len(spec.usable), a.profile, shimPort, inst.trPort),
 	})
 	return 0
 }

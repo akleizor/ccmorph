@@ -210,13 +210,7 @@ func profileEnv(profile string) map[string]string {
 	if code != 0 {
 		die("ccmorph _env %s failed: %s", profile, strings.TrimSpace(errText))
 	}
-	env := map[string]string{}
-	for _, line := range strings.Split(out, "\n") {
-		if k, v, ok := strings.Cut(strings.TrimSuffix(line, "\r"), "="); ok {
-			env[k] = v
-		}
-	}
-	return env
+	return envLinesToMap(strings.Split(out, "\n"))
 }
 
 // cachePath is the classification cache of one endpoint under a profiles dir.
@@ -1006,7 +1000,19 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 		return frontDirectlyFn(a, upstream, key, routeIdentity, usable, extras, randomDeviceID, modelMap)
 	}
 	if !a.printConfig && shimBinary == "" && strings.TrimSpace(os.Getenv("CCMORPH_TRANSLATOR")) == "" {
-		return serveInProcess(a, rows, usable, recyclesIDs, upstream, key, routeIdentity, upstreamProxy, extras, env, modelMap, randomDeviceID)
+		return serveInProcess(a, inProcessSpec{
+			rows:           rows,
+			usable:         usable,
+			recyclesIDs:    recyclesIDs,
+			upstream:       upstream,
+			key:            key,
+			routeIdentity:  routeIdentity,
+			upstreamProxy:  upstreamProxy,
+			extras:         extras,
+			env:            env,
+			modelMap:       modelMap,
+			randomDeviceID: randomDeviceID,
+		})
 	}
 
 	tmpRoot := os.Getenv("TMPDIR")

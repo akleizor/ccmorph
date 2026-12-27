@@ -260,21 +260,11 @@ func (l *launcher) adapterStart(name, model string) bool {
 		l.adapterPID, l.adapterPort, l.adapterProfile, l.guardedAdapterStop = pid, port, name, stop
 		return true
 	}
-	var lease *daemonLease
-	var ok bool
 	pid := l.launcherPID
 	if pid <= 0 {
 		pid = os.Getpid()
 	}
-	if isScriptFile(bin) {
-		_ = os.MkdirAll(daemonRunDir(l.dir), 0o700)
-		logPath := daemonLogPath(l.dir)
-		apid, port, native, refused, stop, pok := util.PrivateAdapter(bin, name, model, pid, logPath, os.Stderr)
-		lease = &daemonLease{PID: apid, Port: port, Native: native, Refused: refused, Log: logPath, closeFn: stop}
-		ok = pok
-	} else {
-		lease, ok = acquireDaemonLease(bin, l.dir, l.profileDirs, name, model, "session", pid, os.Stderr)
-	}
+	lease, ok := acquireAdapterLease(bin, l.dir, l.profileDirs, name, model, "session", pid, os.Stderr)
 	if !ok {
 		if !lease.Refused {
 			if why := l.routeRefusal(name); why != "" {
