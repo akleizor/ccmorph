@@ -1,6 +1,7 @@
 package acpbridge
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -78,6 +79,80 @@ func TestACPOversizedPromptSeedsPriorHistoryAndRejectsUnseedable(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(single)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("oversized single turn = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+
+	// Single short turn whose tool footer pushes prompt over acpMaxPromptBytes spills footer into systemPromptAppend.
+	_ = os.WriteFile(logPath, nil, 0o600)
+	withTools := `{"model":"claude-sonnet-5-5","tools":[{"name":"VeryLongToolNameAlpha","input_schema":{"type":"object"}},{"name":"VeryLongToolNameBeta","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"short"}]}`
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(withTools)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("spilled tool footer turn = %d: %s", rec.Code, rec.Body.String())
+	}
+	rpcLog, _ = os.ReadFile(logPath)
+	if !strings.Contains(string(rpcLog), "Anthropic API Bridge Reminder") {
+		t.Fatalf("expected spilled tool footer in session/new meta:\n%s", rpcLog)
+	}
+
+	// Multi-turn oversized history + oversized tool footer spills both into systemPromptAppend.
+	_ = os.WriteFile(logPath, nil, 0o600)
+	multiTools := `{"model":"claude-sonnet-5-5","tools":[{"name":"VeryLongToolNameAlpha","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"` + big + `"},{"role":"assistant","content":"ok"},{"role":"user","content":"short"}]}`
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(multiTools)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("multi-turn spilled tool footer = %d: %s", rec.Code, rec.Body.String())
+	}
+	rpcLog, _ = os.ReadFile(logPath)
+	if !strings.Contains(string(rpcLog), "Prior conversation history") || !strings.Contains(string(rpcLog), "Anthropic API Bridge Reminder") {
+		t.Fatalf("expected both history and tool footer in session/new meta:\n%s", rpcLog)
+	}
+}
+
+func TestCountTokensCalibrationAndCJKWeight(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	// Baseline estimator weights CJK and JSON heavier than naive bytes/4.
+	cjk := strings.Repeat("中", 100) // 300 UTF-8 bytes; naive bytes/4 = 75
+	if got := estimateTokens(cjk, nil); got < 140 {
+		t.Fatalf("CJK estimateTokens = %d, want >= 140", got)
+	}
+	js := `{"a":{"b":[1,2,3],"c":"d"}}`
+	if got := estimateTokens(js, nil); got <= len(js)/4 {
+		t.Fatalf("JSON estimateTokens = %d, want > %d", got, len(js)/4)
+	}
+
+	// Live turn populates cachedSession.usedTokens=150 from usage_update.used.
+	s := &Server{Backend: testBackend(), Binary: fakeCLI(t, acpFakeScript("Reply one", "", false))}
+	defer s.Close()
+	h := s.Handler()
+
+	t1 := `{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"first question"}]}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(t1)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("turn 1 = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Exact prefix count_tokens returns calibrated 150.
+	exact := `{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"first question"},{"role":"assistant","content":[{"type":"text","text":"Reply one"}]}]}`
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(exact)))
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"input_tokens":150}` {
+		t.Fatalf("exact calibrated count_tokens = %d %s, want 150", rec.Code, rec.Body.String())
+	}
+
+	// Follow-up delta count_tokens returns 150 + delta estimate (> 150).
+	follow := `{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"first question"},{"role":"assistant","content":[{"type":"text","text":"Reply one"}]},{"role":"user","content":"follow up message"}]}`
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(follow)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("follow count_tokens = %d: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		InputTokens int `json:"input_tokens"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.InputTokens <= 150 {
+		t.Fatalf("follow calibrated input_tokens = %d (err=%v), want > 150", out.InputTokens, err)
 	}
 }
 

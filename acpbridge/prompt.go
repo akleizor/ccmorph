@@ -130,6 +130,7 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 		model:          model,
 		effort:         effort,
 		workDir:        s.WorkDir,
+		barePrompt:     bare,
 		messagesPrompt: bare,
 		fullMedia:      media,
 		messages:       req.Messages,
@@ -484,4 +485,29 @@ func compactJSON(v any) string {
 		return ""
 	}
 	return string(out)
+}
+
+// estimateTokens estimates input tokens with higher weight for non-ASCII
+// (CJK/emoji) runes and JSON punctuation than plain ASCII prose.
+func estimateTokens(text string, media []mediaAttachment) int {
+	quarter := 0
+	for _, r := range text {
+		switch {
+		case r >= 0x80:
+			quarter += 6 // ~1.5 tokens per CJK/non-ASCII rune
+		case r == '{' || r == '}' || r == '[' || r == ']' || r == ':' || r == ',' || r == '"' || r == '\\':
+			quarter += 2 // ~0.5 tokens per JSON delimiter
+		default:
+			quarter++ // ~0.25 tokens per plain ASCII char
+		}
+	}
+	est := max(1, (quarter+3)/4)
+	for _, m := range media {
+		if m.kind == "image" {
+			est += 1600
+		} else {
+			est += max(256, len(m.payload)/16)
+		}
+	}
+	return est
 }
