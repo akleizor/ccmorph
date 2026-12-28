@@ -1,10 +1,8 @@
 package cli
 
 import (
-	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -14,40 +12,6 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 )
-
-// launchCurl puts a curl on PATH that runs body for every request, and names
-// the stub so a test whose answer must come at once can pay its first exec
-// with warmCurl before the probe's bounds start.
-func launchCurl(t *testing.T, body string) string {
-	t.Helper()
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	return dir
-}
-
-// warmCurl pays a stub's first exec outside the probe's bounds: macOS
-// validates a freshly written executable on first use, and a loaded machine
-// can hold that scan past a shortened progress bound, so a stub that answers
-// at once would still be announced as a wait. Only stubs whose bodies exit on
-// their own may be warmed: one that blocks would hold the test here.
-func warmCurl(t *testing.T, dir string) {
-	t.Helper()
-	cmd := exec.Command(filepath.Join(dir, "curl"))
-	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
-	cmd.Stdin = strings.NewReader("")
-	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
-	if err := cmd.Run(); err != nil {
-		// The warmed stubs exit 6, 7 and so on by design; only a start
-		// failure is the test's.
-		var exit *exec.ExitError
-		if !errors.As(err, &exit) {
-			t.Fatalf("warm %s: %v", filepath.Join(dir, "curl"), err)
-		}
-	}
-}
 
 // gatewayProfile writes one gateway profile with no saved model.
 func gatewayProfile(t *testing.T, name, conf string) (state, profiles string) {
@@ -96,15 +60,16 @@ func launchAs(t *testing.T, terminal bool, state, profiles, libexec, name string
 // private-network advice, and the route check, before any adapter starts.
 func TestRunGivesUpOnASilentGatewayWithAProgressLine(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	launchCurl(t, "exec sleep 30")
+	host, port := silentLoopback(t)
+	base := "http://" + host + ":" + port
 	t.Setenv("CCMORPH_REACH_PROGRESS", "0.2")
 	t.Setenv("CCMORPH_REACH_BOUND", "0.8")
-	want := "ccmorph: could not reach 'http://10.255.255.1:8080' — no answer from 10.255.255.1 port 8080 after 1 second " +
+	want := "ccmorph: could not reach '" + base + "' — no answer from " + host + " port " + port + " after 1 second " +
 		"(if it is an internal endpoint, connect your private network and try again)\n" +
 		"  Check the route: ccmorph doctor hole\n"
 	outs := map[bool]string{}
 	for _, terminal := range []bool{false, true} {
-		state, profiles := gatewayProfile(t, "hole", "type=apikey\nbase_url=http://10.255.255.1:8080\napi_key=k")
+		state, profiles := gatewayProfile(t, "hole", "type=apikey\nbase_url="+base+"\napi_key=k")
 		libexec, calls := coreCalls(t)
 		start := time.Now()
 		rc, out := launchAs(t, terminal, state, profiles, libexec, "hole", nil)
@@ -141,11 +106,12 @@ func TestRunGivesUpOnASilentGatewayWithAProgressLine(t *testing.T) {
 // on the same words, and neither blames a network.
 func TestRunNamesARefusedGatewayTheSameWithAndWithoutATerminal(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	warmCurl(t, launchCurl(t, "printf '%s\\n' 'curl: (7) Failed to connect to 127.0.0.1 port 9: Connection refused' >&2; exit 7"))
-	cause := "could not reach 'http://127.0.0.1:9' — connection refused: 127.0.0.1 port 9"
+	base := closedLoopback(t)
+	host, port, _ := strings.Cut(strings.TrimPrefix(base, "http://"), ":")
+	cause := "could not reach '" + base + "' — connection refused: " + host + " port " + port
 	outs, rcs := map[bool]string{}, map[bool]int{}
 	for _, terminal := range []bool{false, true} {
-		state, profiles := gatewayProfile(t, "gw260", "type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k")
+		state, profiles := gatewayProfile(t, "gw260", "type=apikey\nbase_url="+base+"\napi_key=k")
 		libexec := t.TempDir()
 		log := filepath.Join(libexec, "calls.log")
 		os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(
@@ -184,12 +150,13 @@ func TestRunNamesARefusedGatewayTheSameWithAndWithoutATerminal(t *testing.T) {
 // the saved model -i was asked to replace.
 func TestRunInteractiveOnAnUnreachableGatewayEndsOnTheRouteCheck(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	warmCurl(t, launchCurl(t, "printf '%s\\n' 'curl: (7) Failed to connect to 127.0.0.1 port 9: Connection refused' >&2; exit 7"))
-	want := "ccmorph: could not reach 'http://127.0.0.1:9' — connection refused: 127.0.0.1 port 9\n" +
+	base := closedLoopback(t)
+	host, port, _ := strings.Cut(strings.TrimPrefix(base, "http://"), ":")
+	want := "ccmorph: could not reach '" + base + "' — connection refused: " + host + " port " + port + "\n" +
 		"  Check the route: ccmorph doctor gwi\n"
 	for _, conf := range []string{
-		"type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k",
-		"type=apikey\nmodel=saved-model\nbase_url=http://127.0.0.1:9\napi_key=k",
+		"type=apikey\nbase_url=" + base + "\napi_key=k",
+		"type=apikey\nmodel=saved-model\nbase_url=" + base + "\napi_key=k",
 	} {
 		for _, terminal := range []bool{false, true} {
 			state, profiles := gatewayProfile(t, "gwi", conf)
@@ -205,14 +172,15 @@ func TestRunInteractiveOnAnUnreachableGatewayEndsOnTheRouteCheck(t *testing.T) {
 	}
 
 	// A gateway that never answers ends -i where it ends every other launch.
-	launchCurl(t, "exec sleep 30")
+	shost, sport := silentLoopback(t)
+	sbase := "http://" + shost + ":" + sport
 	t.Setenv("CCMORPH_REACH_PROGRESS", "0.2")
 	t.Setenv("CCMORPH_REACH_BOUND", "0.8")
-	state, profiles := gatewayProfile(t, "gwi", "type=apikey\nbase_url=http://10.255.255.1:8080\napi_key=k")
+	state, profiles := gatewayProfile(t, "gwi", "type=apikey\nbase_url="+sbase+"\napi_key=k")
 	libexec, calls := coreCalls(t)
 	rc, out := launchAs(t, true, state, profiles, libexec, "gwi", []string{"-i"})
 	silent := "\rccmorph: connecting to 'gwi' (up to 1s, Ctrl-C to cancel)…\r\033[2K" +
-		"ccmorph: could not reach 'http://10.255.255.1:8080' — no answer from 10.255.255.1 port 8080 after 1 second " +
+		"ccmorph: could not reach '" + sbase + "' — no answer from " + shost + " port " + sport + " after 1 second " +
 		"(if it is an internal endpoint, connect your private network and try again)\n" +
 		"  Check the route: ccmorph doctor gwi\n"
 	if rc != util.RCGatewayDown || out != silent || adapterStarted(calls()) {
@@ -273,7 +241,6 @@ func TestRunProbeSkipsALaunchThatOpensNoSessionAndHidesTheURLsCredential(t *test
 	// t.TempDir() home and redden the pass on its own evidence (GH-1084, CI of
 	// 3aedaa51 on macOS). Letters put the whole password out of that reach,
 	// so a real leak still fails.
-	launchCurl(t, "printf '%s\\n' 'curl: (7) Failed to connect to 127.0.0.1 port 9: Connection refused' >&2; exit 7")
 	state, profiles = gatewayProfile(t, "gwpw", "type=apikey\nbase_url=http://alice:pw2024k/ss@127.0.0.1:9\napi_key=k")
 	libexec, _ = coreCalls(t)
 	_, out := launchAs(t, false, state, profiles, libexec, "gwpw", []string{"--model", "m", "-p", "hi"})
@@ -333,35 +300,40 @@ func TestIssue260ProfileProxyReachProbe(t *testing.T) {
 	for _, name := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
 		t.Setenv(name, "")
 	}
-	dir := t.TempDir()
-	log := filepath.Join(dir, "requests")
-	launchCurl(t, "case \" $* \" in *' -f '*) { printf 'ARGS %s\\n' \"$*\"; cat; printf '.\\n'; } >> '"+log+"';; esac\nexit 0")
-	for _, c := range []struct{ name, conf, shell, noProxy, want string }{
-		{"the profile's proxy", "type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=k\nenv.CCMORPH_UPSTREAM_PROXY=http://127.0.0.1:3128",
-			"", "", `proxy = "http://127.0.0.1:3128"`},
+	proxy := newStubProxy(t, nil)
+	key := "{{SECRET_" + "rpp22z33jbzh}}"
+	viaLine := "\nenv.CCMORPH_UPSTREAM_PROXY=" + proxy.URL
+	for _, c := range []struct {
+		name, conf, shell, noProxy string
+		want                       bool
+	}{
+		{"the profile's proxy", "type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=" + key + viaLine,
+			"", "", true},
 		{"a shell's knob is not the profile's", "type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=k",
-			"http://127.0.0.1:3999", "", ""},
-		{"the profile's proxy over inherited NO_PROXY", "type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=k\nenv.CCMORPH_UPSTREAM_PROXY=http://127.0.0.1:3128",
-			"", "10.0.0.0/8", "proxy = \"http://127.0.0.1:3128\"\nnoproxy = \"\""},
+			"http://127.0.0.1:3999", "", false},
+		{"the profile's proxy over inherited NO_PROXY", "type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=" + key + viaLine,
+			"", "10.0.0.0/8", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			os.Remove(log)
+			proxy.reset()
 			t.Setenv("CCMORPH_UPSTREAM_PROXY", c.shell)
 			t.Setenv("NO_PROXY", c.noProxy)
 			t.Setenv("no_proxy", "")
 			state, profiles := gatewayProfile(t, "gwvia", c.conf)
 			libexec, _ := coreCalls(t)
 			launchAs(t, false, state, profiles, libexec, "gwvia", []string{"--model", "m", "-p", "hi"})
-			b, _ := os.ReadFile(log)
-			got := string(b)
-			if !strings.Contains(got, "ARGS ") {
-				t.Fatalf("the launch asked the gateway nothing:\n%s", got)
+			reqs := proxy.Requests()
+			if !c.want {
+				if len(reqs) != 0 {
+					t.Fatalf("the shell's knob became the probe's route: %d request(s) met the profile's proxy", len(reqs))
+				}
+				return
 			}
-			if c.want != "" && !strings.Contains(got, c.want+"\n") {
-				t.Fatalf("launch reachability curl did not use the profile's proxy route:\n%s", got)
+			if len(reqs) == 0 {
+				t.Fatalf("the launch asked the gateway nothing through the profile's proxy")
 			}
-			if c.want == "" && strings.Contains(got, "proxy") {
-				t.Fatalf("the shell's knob became the probe's route:\n%s", got)
+			if got := reqs[0].URL.String(); got != "http://10.0.0.5:8080/v1/models?limit=1000" {
+				t.Fatalf("the profile's proxy received %q, want the listing URL", got)
 			}
 		})
 	}

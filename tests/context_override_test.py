@@ -6,16 +6,17 @@ import subprocess
 import tempfile
 import unittest
 
-from support import CORE, HANG_TIMEOUT, write_discovered, anthropic_accepts_the_key
+from support import CORE, HANG_TIMEOUT, write_discovered, anthropic_accepts_the_key, stub_env
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _offline_curl(bindir):
-    bindir.mkdir(exist_ok=True)
-    curl = bindir / 'curl'
-    curl.write_text('#!/bin/sh\nexit 7\n')
-    curl.chmod(0o755)
+def _offline_stub(test):
+    """A loopback stub that refuses every request, so nothing leaves the machine."""
+    from httpstub import StubServer
+    stub = StubServer(rules={'default': {'status': 502, 'body': ''}, 'connect_status': 502})
+    test.addCleanup(stub.stop)
+    return stub
 
 
 class ContextOverride(unittest.TestCase):
@@ -28,10 +29,12 @@ class ContextOverride(unittest.TestCase):
             conf.write_text('type=apikey\napi_key=secret-context_window.a.b=keep\ncontext_window.axb=654321\n')
             write_discovered(state, 'gw', {'a.b': 200000, 'other': 300000})
             stub = home / 'bin'
-            _offline_curl(stub)
+            stub.mkdir(exist_ok=True)
+            offline = _offline_stub(self)
             env = {k: v for k, v in os.environ.items() if not k.startswith(('CCMORPH', '_CCMORPH', 'CLAUDE_', 'MODEL_WINDOW'))}
             env.update(HOME=tmp, XDG_CONFIG_HOME=str(home / '.config'), CCMORPH_STATE_DIR=str(state),
                        CCMORPH_LIB_DIR=str(ROOT / "lib"), PATH=str(stub) + os.pathsep + env['PATH'])
+            stub_env(offline, env)
             def cli(*args):
                 return subprocess.run([str(ROOT / "bin/ccmorph"), *args], env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
             def resolve(*args):
@@ -82,10 +85,12 @@ class ContextOverride(unittest.TestCase):
             conf.write_text('type=apikey\napi_key=secret-context_window.a.b=keep\ncontext_window.axb=654321\n')
             write_discovered(state, 'gw', {'a.b': 200000})
             stub = home / 'bin'
-            _offline_curl(stub)
+            stub.mkdir(exist_ok=True)
+            offline = _offline_stub(self)
             env = {k: v for k, v in os.environ.items() if not k.startswith(('CCMORPH', '_CCMORPH', 'CLAUDE_', 'MODEL_WINDOW'))}
             env.update(HOME=tmp, XDG_CONFIG_HOME=str(home / '.config'), CCMORPH_STATE_DIR=str(state),
                        CCMORPH_LIB_DIR=str(ROOT / "lib"), PATH=str(stub) + os.pathsep + env['PATH'])
+            stub_env(offline, env)
             def cli(*args):
                 return subprocess.run([str(ROOT / "bin/ccmorph"), *args], env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
             for value, digits in (('100k', '100000'), ('1m', '1000000')):
@@ -110,8 +115,8 @@ class ContextOverride(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertTrue(result.stderr.startswith('ccmorph: '), result.stderr)
             # The warning fires on every unlisted save, not just the first (GH-370):
-            # a stub curl answers api.anthropic.com with a readable empty listing.
-            anthropic_accepts_the_key(stub)
+            # a loopback stub answers api.anthropic.com with a readable empty listing.
+            stub_env(anthropic_accepts_the_key(stub), env)
             for value, digits in (('100k', '100000'), ('150000', '150000')):
                 result = cli('models', 'context', 'gw', 'nosuch-model', value)
                 self.assertEqual(result.returncode, 0, result.stderr)

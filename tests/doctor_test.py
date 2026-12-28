@@ -1,8 +1,8 @@
+import atexit
 import hashlib
 import json
 import os
 import re
-import shlex
 import signal
 import subprocess
 import sys
@@ -22,8 +22,33 @@ ROOT = Path(__file__).resolve().parents[1]
 RC_HOSTS_SCRIPT = ROOT / "addons" / "remote-control" / "ccmorph-rc-hosts"
 
 
+# The stub the last run_doctor call used, so a test can read the request log.
+LAST_STUB = None
+
+
+def _gw_rules(status=200, body='{"data":[{"id":"m-1"}]}'):
+    return {"default": {"status": status, "body": body, "content_type": "application/json"}}
+
+
+OK_STUB = _gw_rules()
+GW_LISTING_STUB = _gw_rules(200, '{"data":[{"id":"glm-4.6"},{"id":"glm-4.5-air"}]}')
+MALFORMED_STUB = _gw_rules(200, '{"data":"not-a-list"}')
+
+
+def status_stub(code):
+    return _gw_rules(code, "{}")
+
+
 def run_doctor(tmp_path, conf, curl=None, args=(), claude=None, home=True, env_extra=None, profile="demo",
-               setup=None):
+               setup=None, proxy=True):
+    """Run the real `ccmorph doctor` against an isolated HOME.
+
+    curl is None (a stub that accepts the key and answers an empty listing),
+    a rules dict for a loopback StubServer, or a StubServer. proxy=False dials
+    the target directly instead of through the stub, so a test can meet a
+    closed port, a refused DNS name or an untrusted certificate."""
+    global LAST_STUB
+    from httpstub import StubServer
     state = tmp_path / "state"
     home_dir = tmp_path / "home"
     bindir = tmp_path / "bin"
@@ -38,11 +63,8 @@ def run_doctor(tmp_path, conf, curl=None, args=(), claude=None, home=True, env_e
     (state / "local.sh").chmod(0o700)
     path = f"{bindir}:{os.environ['PATH']}"
     if claude is False:
-        # No claude anywhere: a PATH the host's own claude cannot reach, and a
-        # curl that answers nothing so no request leaves the machine.
+        # No claude anywhere: a PATH the host's own claude cannot reach.
         path = f"{bindir}:/usr/bin:/bin"
-        if curl is None:
-            curl = "#!/bin/sh\nprintf '%s\\n' '__CCMORPH_STATUS__000'\n"
     elif claude is None:
         # A healthy account profile is signed in, and doctor now asks claude
         # for that state the way add does — so the default stub must answer.
@@ -54,10 +76,12 @@ def run_doctor(tmp_path, conf, curl=None, args=(), claude=None, home=True, env_e
     if claude is not False:
         (bindir / "claude").write_text(claude)
         (bindir / "claude").chmod(0o755)
-    if curl is not None:
-        c = bindir / "curl"
-        c.write_text(curl)
-        c.chmod(0o755)
+    if isinstance(curl, StubServer):
+        stub = curl
+    else:
+        stub = StubServer(rules=curl if curl is not None else _gw_rules())
+        atexit.register(stub.stop)
+    LAST_STUB = stub
     # The child is bin/ccmorph, a zsh script: zsh reads its startup files —
     # $ZDOTDIR/.zshenv, else $HOME/.zshenv — before the CLI runs, and an
     # operator's file can put a tool back on a PATH a test meant to hide it
@@ -67,8 +91,16 @@ def run_doctor(tmp_path, conf, curl=None, args=(), claude=None, home=True, env_e
     env = {k: v for k, v in os.environ.items() if k not in ("ZDOTDIR", "FPATH")}
     env.update({"HOME": str(home_dir), "PATH": path,
                 "CCMORPH_STATE_DIR": str(state), "CCMORPH_LIB_DIR": str(ROOT / "lib"),
-                "CURL_ARGS": str(bindir / "curl.args"), "CURL_CALLED": str(bindir / "called"),
                 "DOCTOR_MARKER": str(bindir / "doctor.marker")})
+    if proxy:
+        stub.apply(env)
+    else:
+        for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+                     "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+            env.pop(name, None)
+        if stub.ca_file:
+            env["SSL_CERT_FILE"] = stub.ca_file
+            env["NODE_EXTRA_CA_CERTS"] = stub.ca_file
     if env_extra:
         env.update(env_extra)
     if setup:
@@ -78,36 +110,26 @@ def run_doctor(tmp_path, conf, curl=None, args=(), claude=None, home=True, env_e
     return result, state / f"{profile}.conf", bindir
 
 
-def recording_curl(code, body='{"data":[]}'):
-    script = """#!/bin/sh
-printf '%s\\n' "$@" > "$CURL_ARGS"
-[ "$1" = -K ] && cat >> "$CURL_ARGS"
-"""
-    if code is None:
-        return script + "exit 1\n"
-    return script + f"printf '%s\\n' {shlex.quote(body)} '__CCMORPH_STATUS__{code}'\n"
-
-
 def test_doctor_auth_redaction_and_no_mutation(tmp_path):
-    curl = recording_curl(200, '{"data":[{"id":"m-1"}]}')
     conf = "type=apikey\nbase_url=https://user:secret@example.test/api\napi_key=secret-key\n"
-    result, path, bindir = run_doctor(tmp_path, conf, curl)
+    result, path, bindir = run_doctor(tmp_path, conf, OK_STUB)
     assert result.returncode == 0, result.stderr
     assert "HTTP 200" in result.stdout
     assert "secret" not in result.stdout
     assert "secret-key" not in result.stderr
-    args = (bindir / "curl.args").read_text().splitlines()
-    assert any("secret-key" in arg for arg in args)
-    assert "--max-time" in args and "5" in args
-    assert any("x-api-key:" in arg for arg in args)
-    assert any("Authorization: Bearer" in arg for arg in args)
+    reqs = LAST_STUB.requests()
+    assert len(reqs) == 1, reqs
+    req = reqs[0]
+    assert req["url"] == "https://example.test/api/v1/models?limit=1000", req["url"]
+    headers = {name.lower(): value for name, value in req["headers"]}
+    assert headers["x-api-key"] == "secret-key"
+    assert headers["authorization"] == "Bearer secret-key"
     assert hashlib.sha256(path.read_bytes()).hexdigest() == hashlib.sha256(conf.encode()).hexdigest()
     assert not (bindir / "doctor.marker").exists()
     assert (path.parent / "local.sh").stat().st_mode & 0o777 == 0o700
     # Doctor's metadata request must match the launch route, which means going
     # through the caller's own HTTPS_PROXY rather than refusing every proxy.
-    assert "--noproxy" not in args
-    assert any("/v1/models?limit=1000" in arg for arg in args)
+    assert req["proxy"] != "<unset>"
 
 
 @pytest.mark.parametrize("case", ["name-not-found-issue-260", "refused-issue-260",
@@ -116,29 +138,48 @@ def test_doctor_auth_redaction_and_no_mutation(tmp_path):
 def test_doctor_names_the_one_cause_of_an_unreachable_gateway(tmp_path, case):
     """GH-260: doctor answered four transport failures with one timeout
     sentence that sent everyone to a private network. Each cause is named with
-    its host and port, the advice rides only on the no-answer case, and curl's
-    own words are read, never printed."""
-    shapes = {
-        "name-not-found-issue-260": ("https://gw.example.internal", 6,
-            "curl: (6) Could not resolve host: gw.example.internal",
-            "WARN gateway: name not found: gw.example.internal port 443", False),
-        "refused-issue-260": ("http://127.0.0.1:9443", 7,
-            "curl: (7) Failed to connect to 127.0.0.1 port 9443: Connection refused",
-            "WARN gateway: connection refused: 127.0.0.1 port 9443", False),
-        "secure-issue-260": ("https://127.0.0.1:18080", 35,
-            "curl: (35) OpenSSL/3.0.13: error:0A00010B:SSL routines::wrong version number",
-            "WARN gateway: secure connection failed: 127.0.0.1 port 18080", False),
-        "secure-name-mismatch-issue-260": ("https://gw.example", 51,
-            "curl: (51) SSL: no alternative certificate subject name matches target hostname 'gw.example'",
-            "WARN gateway: secure connection failed: gw.example port 443", False),
-        "no-answer-issue-260": ("http://10.255.255.1:8080", 28,
-            "curl: (28) Failed to connect to 10.255.255.1 port 8080 after 2003 ms: Timeout was reached",
-            "WARN gateway: no answer from 10.255.255.1 port 8080 after 2 seconds "
-            "(if it is an internal endpoint, connect your private network and try again)", True),
-    }
-    base, code, complaint, want, advice = shapes[case]
-    curl = f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(complaint)} >&2\nexit {code}\n"
-    result, _, _ = run_doctor(tmp_path, f"type=apikey\nbase_url={base}\napi_key=k\n", curl)
+    its host and port, the advice rides only on the no-answer case, and the
+    transport's own words are never printed."""
+    from support import port_outside_the_ephemeral_pool
+    if case == "name-not-found-issue-260":
+        # No proxy: the resolver meets a name that does not exist.
+        base = "https://gw.example.internal"
+        want = "WARN gateway: name not found: gw.example.internal port 443"
+        advice, proxy, stub = False, False, _gw_rules()
+    elif case == "refused-issue-260":
+        # A loopback port nothing owns: the dial is refused at once.
+        port = port_outside_the_ephemeral_pool()
+        base = f"http://127.0.0.1:{port}"
+        want = f"WARN gateway: connection refused: 127.0.0.1 port {port}"
+        advice, proxy, stub = False, True, _gw_rules()
+    elif case == "secure-issue-260":
+        # A plain HTTP listener spoken to over HTTPS: the TLS handshake fails.
+        from httpstub import StubServer
+        plain = StubServer(tls=False)
+        atexit.register(plain.stop)
+        base = f"https://127.0.0.1:{plain.port}"
+        want = f"WARN gateway: secure connection failed: 127.0.0.1 port {plain.port}"
+        advice, proxy, stub = False, False, _gw_rules()
+    elif case == "secure-name-mismatch-issue-260":
+        # The stub's certificate names every fake host but gw.example.
+        from httpstub import StubServer
+        other = StubServer(sans=["DNS:other.example"])
+        atexit.register(other.stop)
+        base = "https://gw.example"
+        want = "WARN gateway: secure connection failed: gw.example port 443"
+        advice, proxy, stub = False, True, other
+    else:
+        # A listener that accepts the request and never answers: the bounded
+        # five-second window runs out.
+        from httpstub import StubServer
+        hang = StubServer(rules={"hang": True})
+        atexit.register(hang.stop)
+        base = f"http://127.0.0.1:{hang.port}"
+        want = (f"WARN gateway: no answer from 127.0.0.1 port {hang.port} after 5 seconds "
+                "(if it is an internal endpoint, connect your private network and try again)")
+        advice, proxy, stub = True, False, hang
+    result, _, _ = run_doctor(tmp_path, f"type=apikey\nbase_url={base}\napi_key=k\n",
+                              stub, proxy=proxy)
     out = result.stdout + result.stderr
     assert want in result.stdout, out
     assert ("private network" in result.stdout) == advice, out
@@ -161,16 +202,15 @@ def test_doctor_exit_status_is_its_verdict_gh_970(tmp_path, case):
     report is word for word what the same fixture printed before."""
     if case == "ready":
         conf = "type=apikey\nbase_url=https://example.test\napi_key=k\n"
-        result, _, _ = run_doctor(tmp_path, conf, OK_CURL)
+        result, _, _ = run_doctor(tmp_path, conf, OK_STUB)
         assert result.stdout.splitlines()[-1] == (
             "OK ready: start it with ccmorph run demo"), result.stdout
     else:
-        curl = ("#!/bin/sh\n"
-                "printf 'curl: (7) Failed to connect to 127.0.0.1 port 18787: "
-                "Connection refused\\n' >&2\nexit 7\n")
-        conf = "type=apikey\nbase_url=http://127.0.0.1:18787\napi_key=k\n"
-        result, _, _ = run_doctor(tmp_path, conf, curl)
-        assert "WARN gateway: connection refused: 127.0.0.1 port 18787" in result.stdout, result.stdout
+        from support import port_outside_the_ephemeral_pool
+        port = port_outside_the_ephemeral_pool()
+        conf = f"type=apikey\nbase_url=http://127.0.0.1:{port}\napi_key=k\n"
+        result, _, _ = run_doctor(tmp_path, conf, OK_STUB)
+        assert f"WARN gateway: connection refused: 127.0.0.1 port {port}" in result.stdout, result.stdout
         assert result.stdout.splitlines()[-1].startswith("WARN may not start"), result.stdout
     assert (result.returncode != 0) == (case == "may-not-start"), result.stdout
 
@@ -186,7 +226,7 @@ def test_doctor_reports_a_refused_api_key(tmp_path):
     body = json.dumps({"customApiKeyResponses": {"approved": [], "rejected": [key[-20:]]}})
     doc.write_text(body)
     # The key probe on Anthropic's endpoint is stubbed: no test reaches the network.
-    result, _, _ = run_doctor(tmp_path, f"type=apikey\napi_key={key}\n", OK_CURL)
+    result, _, _ = run_doctor(tmp_path, f"type=apikey\napi_key={key}\n", OK_STUB)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "FAIL" in result.stdout
     assert "ccmorph login demo" in result.stdout
@@ -194,11 +234,7 @@ def test_doctor_reports_a_refused_api_key(tmp_path):
 
 
 def test_doctor_rejects_malformed_listing(tmp_path):
-    curl = """#!/bin/sh
-printf '%s\n' '{"data":"not-a-list"}'
-printf '%s\n' '__CCMORPH_STATUS__200'
-"""
-    result, _, _ = run_doctor(tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\n", curl)
+    result, _, _ = run_doctor(tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\n", MALFORMED_STUB)
     assert result.returncode != 0
     assert "malformed model listing" in result.stdout
 
@@ -212,11 +248,6 @@ def test_doctor_never_echoes_userinfo_of_an_invalid_endpoint(tmp_path, base):
     assert "endpoint:" in result.stdout
     assert "secret" not in result.stdout + result.stderr
 
-
-OK_CURL = """#!/bin/sh
-printf '%s\n' '{"data":[{"id":"m-1"}]}'
-printf '%s\n' '__CCMORPH_STATUS__200'
-"""
 
 # GH-1085: a credential in the conf is a choice with a consequence, reported as
 # INFO — never an OK that reads as "plaintext is fine", and never a WARN that
@@ -233,7 +264,7 @@ def test_doctor_names_the_history_a_private_profile_deletes_gh_292(tmp_path, con
     # GH-292: private=1 deletes the session's conversation when it ends, and
     # doctor read every other promise the conf makes without saying so.
     conf = "type=apikey\nbase_url=https://example.test\napi_key=k\n" + conf_line
-    result, _, _ = run_doctor(tmp_path, conf, OK_CURL)
+    result, _, _ = run_doctor(tmp_path, conf, OK_STUB)
     assert result.returncode == 0, result.stderr
     assert ("history: deleted when the session ends (private=1)" in result.stdout) == marked
 @pytest.mark.parametrize("account", [None, "demo.api_key", "login.fixture.demo.api_key"],
@@ -261,7 +292,7 @@ def test_doctor_names_where_the_credential_is_stored_issue_262(tmp_path, account
     script += "exit 1\n"
     (bindir / "security").write_text(script)
     (bindir / "security").chmod(0o755)
-    result, path, _ = run_doctor(tmp_path, conf, OK_CURL,
+    result, path, _ = run_doctor(tmp_path, conf, OK_STUB,
                                  env_extra={"SECURITY_CALLS": str(calls)})
     assert result.returncode == 0, result.stdout + result.stderr
     expected = ("OK credentials: present in the login keychain (value hidden)" if login else
@@ -290,7 +321,7 @@ def test_doctor_reports_the_profile_default_model_whatever_its_origin(tmp_path):
     # The listing serves every id this test saves, so the label is all that varies.
     served = ",".join('{"id":"%s"}' % m for m in (
         "saved", "global", "shared-pin", "profile-model", "conf-model", "native-model"))
-    listing = OK_CURL.replace('{"data":[{"id":"m-1"}]}', '{"data":[%s]}' % served)
+    listing = _gw_rules(200, '{"data":[%s]}' % served)
 
     def effective(conf_text, profile_json, row="model"):
         profile_settings.write_text(profile_json)
@@ -332,27 +363,11 @@ def test_doctor_reports_the_profile_default_model_whatever_its_origin(tmp_path):
         == "Claude Code's own default (no saved effort)"
 
 
-MALFORMED_CURL = """#!/bin/sh
-printf '%s\n' '{"data":"not-a-list"}'
-printf '%s\n' '__CCMORPH_STATUS__200'
-"""
-
-
-def status_curl(code):
-    return f"#!/bin/sh\nprintf '%s\\n' '{{}}'\nprintf '%s\\n' '__CCMORPH_STATUS__{code}'\n"
-
-
-GW_LISTING = """#!/bin/sh
-printf '%s\\n' '{"data":[{"id":"glm-4.6"},{"id":"glm-4.5-air"}]}'
-printf '%s\\n' '__CCMORPH_STATUS__200'
-"""
-
-
 def test_doctor_fails_while_the_saved_model_is_not_served_issue_267(tmp_path):
     # GH-267: a reachable listing that names models adjudicates the saved default.
     # Printing ready anyway promised a launch that fails at its first message.
     conf = "type=apikey\nbase_url=https://example.test\napi_key=k\nmodel=glm-4.6-air\n"
-    result, path, _ = run_doctor(tmp_path, conf, GW_LISTING)
+    result, path, _ = run_doctor(tmp_path, conf, GW_LISTING_STUB)
     assert result.returncode != 0, result.stdout
     assert "model: 'glm-4.6-air' is not served by this gateway" in result.stdout
     assert "closest: glm-4.5-air, glm-4.6" in result.stdout
@@ -367,10 +382,7 @@ def test_doctor_fails_while_the_saved_model_is_not_served_issue_267(tmp_path):
 ], ids=["empty-catalogue", "only-chat-denied"])
 def test_doctor_fails_when_the_gateway_serves_no_chat_model_issue_267(tmp_path, rows):
     # A complete listing that serves nothing proves the saved model absent.
-    listing = """#!/bin/sh
-printf '%s\\n' '{"data":[ROWS]}'
-printf '%s\\n' '__CCMORPH_STATUS__200'
-""".replace("ROWS", rows)
+    listing = _gw_rules(200, '{"data":[%s]}' % rows)
     conf = "type=apikey\nbase_url=https://example.test\n" + "api_key=k\n" + "model=glm-4.6-air\n"
     result, _, _ = run_doctor(tmp_path, conf, listing)
     assert result.returncode != 0, result.stdout
@@ -387,7 +399,7 @@ def test_doctor_stays_ready_when_the_saved_model_is_served(tmp_path):
     # listing declines to adjudicate (covered elsewhere); a listing that names
     # the model is a clean bill of health.
     conf = "type=apikey\nbase_url=https://example.test\napi_key=k\nmodel=glm-4.6\n"
-    result, _, _ = run_doctor(tmp_path, conf, GW_LISTING)
+    result, _, _ = run_doctor(tmp_path, conf, GW_LISTING_STUB)
     assert result.returncode == 0, result.stdout
     assert "ready: start it with ccmorph run demo" in result.stdout
     assert "is not served" not in result.stdout
@@ -397,7 +409,7 @@ def test_doctor_says_no_message_was_sent_issue_375(tmp_path):
     # #375: the gateway row vouches reachability from a model list alone — it
     # must say so, or "OK ready" reads as a passed message test on a gateway
     # that would refuse the first one.
-    result, _, _ = run_doctor(tmp_path, GW, GW_LISTING)
+    result, _, _ = run_doctor(tmp_path, GW, GW_LISTING_STUB)
     assert result.returncode == 0, result.stdout
     assert "gateway: reachable (HTTP 200); models: 2; no message was sent (the model list only)" in result.stdout
     assert "ready: start it with ccmorph run demo" in result.stdout
@@ -412,7 +424,7 @@ def test_doctor_says_no_message_was_sent_issue_375(tmp_path):
 def test_doctor_reports_a_listless_gateway_as_reachable(tmp_path, model, code, verdict, absent):
     # #357: a 404 is not a dial failure. The profile can still start if
     # classification has a saved model to probe directly.
-    result, _, _ = run_doctor(tmp_path, GW + model, status_curl(404))
+    result, _, _ = run_doctor(tmp_path, GW + model, status_stub(404))
     assert result.returncode == code, result.stdout + result.stderr
     assert "gateway: reachable (HTTP 404), but offers no model list" in result.stdout
     assert verdict in result.stdout
@@ -629,10 +641,7 @@ def _doctor_until_table_read(tmp_path, conf, curl, profile, tries=3):
                               "lsof-over-deadline-issue-467"])
 @pytest.mark.parametrize("shape", ["translator-route", "native-route"])
 def test_doctor_reports_existing_adapter_without_starting_it(tmp_path, shape, slow):
-    curl = """#!/bin/sh
-printf '%s\n' '{"data":[{"id":"m-1"}]}'
-printf '%s\n' '__CCMORPH_STATUS__200'
-"""
+    curl = OK_STUB
     conf = "type=apikey\nbase_url=https://example.test\napi_key=k\nadapter=true\n"
     # A profile of this test's own, so the machine's real sessions never match.
     profile = "demo" + str(os.getpid())
@@ -692,7 +701,7 @@ def test_doctor_adapter_line_names_a_running_translator_issue_272(tmp_path, shap
     try:
         _seed_adapter_cache(tmp_path, "https://example.test", [("m-openai", "responses")])
         verbose, adapters, lost, _ = _doctor_until_table_read(
-            tmp_path, conf, OK_CURL, profile)
+            tmp_path, conf, OK_STUB, profile)
         assert verbose.returncode == 0, verbose.stdout + verbose.stderr
         need = "OK adapter: this endpoint needs a translator; built-in translator available"
         # Only a run whose table read was lost may leave the session out.
@@ -739,7 +748,7 @@ def test_doctor_never_calls_a_rejected_key_fine_issue_272(tmp_path, route):
     home.mkdir(parents=True)
     (home / ".claude.json").write_text(json.dumps(
         {"customApiKeyResponses": {"approved": [key[-20:]], "rejected": []}}))
-    curl = '#!/bin/sh\nprintf \'%s\\n\' \'{"data":[]}\'\nprintf \'%s\\n\' \'__CCMORPH_STATUS__401\'\n'
+    curl = status_stub(401)
     conf = f"type=apikey\napi_key={key}\n"
     if route == "gateway":
         conf += "base_url=https://example.test\n"
@@ -784,7 +793,7 @@ def test_doctor_lines_stay_plain_words_issue_272(tmp_path):
     decoy, listeners, ports, stop = _adapter_tree(tmp_path, session, "translator-route")
     _adapter_stubs(tmp_path / "bin", "ps", ports)
     try:
-        result, _, _ = run_doctor(tmp_path, conf, GW_LISTING, args=("--verbose",),
+        result, _, _ = run_doctor(tmp_path, conf, GW_LISTING_STUB, args=("--verbose",),
                                   profile=session)
         assert result.returncode == 0, result.stdout + result.stderr
         for banned in ("layered JSON", "canonical settings", "process inspection"):
@@ -796,7 +805,7 @@ def test_doctor_lines_stay_plain_words_issue_272(tmp_path):
             assert_adapter_report(result.stdout, decoy, listeners)
         # A broken settings file is told how to be dealt with, not just that it is broken.
         (settings / "settings.json").write_text("{ invalid")
-        broken, _, _ = run_doctor(tmp_path, conf, GW_LISTING, profile=session)
+        broken, _, _ = run_doctor(tmp_path, conf, GW_LISTING_STUB, profile=session)
         assert "invalid JSON" in broken.stdout
         assert f"({settings / 'settings.json'}); fix that file" in broken.stdout, broken.stdout
     finally:
@@ -814,7 +823,7 @@ def test_doctor_names_the_settings_file_that_is_actually_broken_issue_272(tmp_pa
     shared = tmp_path / "home" / ".claude" / "settings.json"
     shared.parent.mkdir(parents=True)
     shared.write_text("{ invalid")
-    result, _, _ = run_doctor(tmp_path, conf, GW_LISTING)
+    result, _, _ = run_doctor(tmp_path, conf, GW_LISTING_STUB)
     assert result.returncode == 1, result.stdout + result.stderr
     assert f"({shared}); fix that file" in result.stdout, result.stdout
     assert str(profile / "settings.json") not in result.stdout, result.stdout
@@ -824,7 +833,7 @@ def test_doctor_names_the_command_not_the_script_path_issue_272(tmp_path):
     """GH-272: the ccmorph line printed the internal wrapper script's path;
     it names the command the person types instead."""
     result, _, _ = run_doctor(
-        tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\n", OK_CURL)
+        tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\n", OK_STUB)
     assert result.returncode == 0, result.stdout + result.stderr
     lines = result.stdout.splitlines()
     assert any(l.startswith("OK ccmorph: ") and l.endswith(" (command: ccmorph)")
@@ -847,7 +856,7 @@ def test_doctor_adapter_line_states_the_need_issue_272(tmp_path, cache_rows, exp
     conf = "type=apikey\nbase_url=https://example.test\napi_key=k\n"
     if cache_rows is not None:
         _seed_adapter_cache(tmp_path, "https://example.test", cache_rows)
-    result, _, _ = run_doctor(tmp_path, conf, OK_CURL)
+    result, _, _ = run_doctor(tmp_path, conf, OK_STUB)
     assert result.returncode == 0, result.stdout + result.stderr
     adapters = [l for l in result.stdout.splitlines() if "adapter:" in l]
     assert len(adapters) == 1, result.stdout
@@ -866,9 +875,7 @@ def test_doctor_adapter_line_reads_declared_protocols_issue_272(tmp_path, path, 
     """GH-272: with nothing cached, a model the gateway's own listing declares
     speaks a protocol a launch reads without any request, so doctor says
     whether the translator is needed from that declaration."""
-    curl = ("#!/bin/sh\nprintf '%s\\n' '"
-            + json.dumps({"data": [{"id": "m-1", "supported_endpoints": [path]}]})
-            + "'\nprintf '%s\\n' '__CCMORPH_STATUS__200'\n")
+    curl = _gw_rules(200, json.dumps({"data": [{"id": "m-1", "supported_endpoints": [path]}]}))
     result, _, _ = run_doctor(
         tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\n", curl)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -892,7 +899,7 @@ def test_doctor_omits_the_adapter_line_for_an_unclassified_saved_model_issue_272
         _, _, ports, stop = _adapter_tree(tmp_path, session, "translator-route")
         _adapter_stubs(tmp_path / "bin", "", ports)
     try:
-        result, _, _ = run_doctor(tmp_path, conf, GW_LISTING, profile=session)
+        result, _, _ = run_doctor(tmp_path, conf, GW_LISTING_STUB, profile=session)
         assert result.returncode == 0, result.stdout + result.stderr
         adapters = [l for l in result.stdout.splitlines() if "adapter:" in l]
         if expected is None:
@@ -908,7 +915,7 @@ def test_doctor_omits_the_adapter_line_for_an_unclassified_saved_model_issue_272
 def test_doctor_tolerates_a_conf_that_still_declares_removed_keys(tmp_path):
     """Removed keys (transport, forward_ip, subagent_model, lean) were removed,
     not reserved: an old conf carrying any or all of them must still be checkable."""
-    curl = "#!/bin/sh\nprintf '%s\\n' '{\"data\":[{\"id\":\"m-1\"}]}'\nprintf '%s\\n' '__CCMORPH_STATUS__200'\n"
+    curl = OK_STUB
     result, _, _ = run_doctor(
         tmp_path / "legacy",
         "type=apikey\nbase_url=https://example.test\napi_key=k\ntransport=tunnel\n"
@@ -922,15 +929,11 @@ def test_doctor_tolerates_a_conf_that_still_declares_removed_keys(tmp_path):
 
 
 def test_doctor_invalid_url_skips_request(tmp_path):
-    curl = """#!/bin/sh
-printf '%s\n' called >> "$CURL_CALLED"
-printf '%s\n' '{"data":[]}'
-printf '%s\n' '__CCMORPH_STATUS__200'
-"""
-    result, _, bindir = run_doctor(tmp_path, "type=apikey\nbase_url=https://example.test/path?token=secret\napi_key=k\n", curl)
+    result, _, _ = run_doctor(
+        tmp_path, "type=apikey\nbase_url=https://example.test/path?token=secret\napi_key=k\n", OK_STUB)
     assert result.returncode != 0
     assert "no request sent" in result.stdout
-    assert not (bindir / "called").exists()
+    assert LAST_STUB.requests() == []
 
 
 @pytest.mark.parametrize("typ", ["apikey", "token"])
@@ -957,7 +960,7 @@ def test_doctor_native_profile_without_base_url_is_clear(tmp_path):
     home.mkdir(parents=True)
     (home / ".credentials.json").write_text(
         json.dumps({"claudeAiOauth": {"accessToken": SUB_SIGNIN}}))
-    result, _, _ = run_doctor(tmp_path, "type=sub\nemail=test@example.test\n", OK_CURL)
+    result, _, _ = run_doctor(tmp_path, "type=sub\nemail=test@example.test\n", OK_STUB)
     assert result.returncode == 0, result.stdout
     assert "OK credentials: Anthropic accepted the stored sign-in (HTTP 200)" in result.stdout
     assert "adapter:" not in result.stdout
@@ -1001,20 +1004,17 @@ def test_doctor_reports_a_rejected_native_key(tmp_path, base, code):
     """An apikey profile on Anthropic's own endpoint gets the same key check a
     gateway profile gets: a rejected key is a FAIL naming the command that
     replaces it, so the most common reason a profile fails is caught here."""
-    curl = f"""#!/bin/sh
-printf '%s\\n' "$@" > "$CURL_ARGS"
-[ "$1" = -K ] && cat >> "$CURL_ARGS"
-printf '%s\\n' '{{"data":[]}}'
-printf '%s\\n' '__CCMORPH_STATUS__{code}'
-"""
+    curl = status_stub(code) if code == "401" else OK_STUB
     conf = "type=apikey\napi_key=k\n"
     if base:
         conf += f"base_url={base}\n"
     result, _, bindir = run_doctor(tmp_path, conf, curl)
     assert "adapter:" not in result.stdout
-    args = (bindir / "curl.args").read_text()
-    assert "https://api.anthropic.com/v1/models?limit=1000" in args
-    assert "anthropic-version: 2023-06-01" in args
+    reqs = LAST_STUB.requests()
+    assert len(reqs) == 1, reqs
+    assert reqs[0]["url"] == "https://api.anthropic.com/v1/models?limit=1000", reqs[0]["url"]
+    headers = {name.lower(): value for name, value in reqs[0]["headers"]}
+    assert headers.get("anthropic-version") == "2023-06-01", headers
     if code == "401":
         assert result.returncode == 1, result.stdout
         assert ("FAIL credentials: Anthropic rejected the API key (HTTP 401); "
@@ -1037,7 +1037,7 @@ def test_doctor_on_a_token_profile_probes_the_token(tmp_path, code):
     for the token, Bearer-only like the launch that will spend it, and says
     so when it could not check."""
     token = "sk-ant-oat01-example-token-0123456789abcdef"
-    curl = recording_curl(code)
+    curl = {"connect_status": 502} if code is None else _gw_rules(int(code), '{"data":[]}')
     result, _, bindir = run_doctor(tmp_path, f"type=token\ntoken={token}\n", curl)
     if code == "401":
         assert result.returncode == 1, result.stdout
@@ -1057,14 +1057,19 @@ def test_doctor_on_a_token_profile_probes_the_token(tmp_path, code):
     # However it answered, the request itself is the one a launch sends: the
     # token as a Bearer against Anthropic's listing, never an x-api-key, never
     # on a command line.
-    args = (bindir / "curl.args").read_text()
-    assert "https://api.anthropic.com/v1/models?limit=1000" in args
-    assert "anthropic-version: 2023-06-01" in args
-    bearer = f'header = "Authorization: Bearer {token}"'
-    lines = args.splitlines()
-    assert bearer in lines
-    assert not any(token in line for line in lines if line != bearer)
-    assert not any("x-api-key" in line for line in lines)
+    reqs = LAST_STUB.requests()
+    assert len(reqs) == 1, reqs
+    if code is None:
+        # The proxy refused CONNECT, so nothing inside the tunnel was sent.
+        assert reqs[0]["method"] == "CONNECT", reqs[0]
+        assert reqs[0]["url"] == "https://api.anthropic.com", reqs[0]["url"]
+    else:
+        assert reqs[0]["url"] == "https://api.anthropic.com/v1/models?limit=1000", reqs[0]["url"]
+        headers = {name.lower(): value for name, value in reqs[0]["headers"]}
+        assert headers.get("anthropic-version") == "2023-06-01", headers
+        assert headers.get("authorization") == f"Bearer {token}", headers
+        assert "x-api-key" not in headers, headers
+    assert token not in result.stdout + result.stderr
 
 
 # The sign-in a sub profile's home can hold: Claude Code's own file layout for
@@ -1089,7 +1094,7 @@ def test_doctor_on_a_sub_profile_probes_the_stored_sign_in(tmp_path, code):
     (home / ".credentials.json").write_text(
         json.dumps({"claudeAiOauth": {"accessToken": SUB_SIGNIN,
                                       "refreshToken": "r", "expiresAt": "e"}}))
-    curl = recording_curl(code)
+    curl = {"connect_status": 502} if code is None else _gw_rules(int(code), '{"data":[]}')
     result, _, bindir = run_doctor(tmp_path, "type=sub\nemail=test@example.test\n", curl)
     if code == "401":
         assert ("WARN credentials: Anthropic rejected the stored sign-in (HTTP 401); "
@@ -1104,13 +1109,18 @@ def test_doctor_on_a_sub_profile_probes_the_stored_sign_in(tmp_path, code):
     # However it answered, the request itself is the one a launch sends: the
     # sign-in as a Bearer against Anthropic's listing, never an x-api-key,
     # never on a command line.
-    args = (bindir / "curl.args").read_text().splitlines()
-    assert "https://api.anthropic.com/v1/models?limit=1000" in args
-    assert "anthropic-version: 2023-06-01" in args
-    bearer = f'header = "Authorization: Bearer {SUB_SIGNIN}"'
-    assert bearer in args
-    assert not any(SUB_SIGNIN in line for line in args if line != bearer)
-    assert not any("x-api-key" in line for line in args)
+    reqs = LAST_STUB.requests()
+    assert len(reqs) == 1, reqs
+    if code is None:
+        assert reqs[0]["method"] == "CONNECT", reqs[0]
+        assert reqs[0]["url"] == "https://api.anthropic.com", reqs[0]["url"]
+    else:
+        assert reqs[0]["url"] == "https://api.anthropic.com/v1/models?limit=1000", reqs[0]["url"]
+        headers = {name.lower(): value for name, value in reqs[0]["headers"]}
+        assert headers.get("anthropic-version") == "2023-06-01", headers
+        assert headers.get("authorization") == f"Bearer {SUB_SIGNIN}", headers
+        assert "x-api-key" not in headers, headers
+    assert SUB_SIGNIN not in result.stdout + result.stderr
 
 
 def test_doctor_on_a_sub_profile_without_a_readable_sign_in_does_not_vouch(tmp_path):
@@ -1121,8 +1131,7 @@ def test_doctor_on_a_sub_profile_without_a_readable_sign_in_does_not_vouch(tmp_p
     keeps its shape with no sign-in to read: no adapter is started on
     Anthropic's own endpoint, no SKIP line appears, and every line carries its
     status word."""
-    curl = recording_curl(None)
-    result, _, bindir = run_doctor(tmp_path, "type=sub\nemail=test@example.test\n", curl)
+    result, _, bindir = run_doctor(tmp_path, "type=sub\nemail=test@example.test\n", OK_STUB)
     assert ("WARN credentials: the sign-in was not checked (no stored sign-in could be read; "
             "the next session refreshes it if it can)") in result.stdout
     assert result.stdout.splitlines()[-1].startswith("WARN may not start"), result.stdout
@@ -1138,7 +1147,7 @@ def test_doctor_on_a_sub_profile_without_a_readable_sign_in_does_not_vouch(tmp_p
         assert line.split(" ", 1)[0] in {"OK", "FAIL", "WARN", "INFO", "SKIP"}, repr(line)
         assert not line.startswith("SKIP"), result.stdout
     # With no sign-in to read, nothing was asked: no request leaves the machine.
-    assert not (bindir / "curl.args").exists()
+    assert LAST_STUB.requests() == []
 
 
 @pytest.mark.parametrize("conf", [
@@ -1159,7 +1168,7 @@ def test_doctor_warns_when_masking_is_on_for_a_route_that_cannot_mask(tmp_path, 
         (bindir / "cliproxyapi").write_text("#!/bin/sh\nexit 0\n")
         (bindir / "cliproxyapi").chmod(0o755)
         (tmp_path / "state" / "auth" / "demo").mkdir(parents=True)
-    result, _, _ = run_doctor(tmp_path, conf, OK_CURL)
+    result, _, _ = run_doctor(tmp_path, conf, OK_STUB)
     assert result.returncode == 0, result.stdout
     warns = [l for l in result.stdout.splitlines() if l.startswith("WARN")]
     assert any("masking" in l for l in warns), result.stdout
@@ -1171,7 +1180,7 @@ def test_doctor_stays_quiet_when_masking_covers_the_route(tmp_path):
     """A gateway route is fronted by the shim, so masking on there is the
     promise kept (GH-293): no warning line, and the verdict stays ready."""
     conf = "type=apikey\nbase_url=https://example.test\napi_key=k\nenv.CCMORPH_MASK=1\n"
-    result, _, _ = run_doctor(tmp_path, conf, OK_CURL)
+    result, _, _ = run_doctor(tmp_path, conf, OK_STUB)
     assert result.returncode == 0, result.stdout
     assert "masking" not in result.stdout
     assert result.stdout.splitlines()[-1] == "OK ready: start it with ccmorph run demo"
@@ -1184,7 +1193,7 @@ def test_doctor_fails_a_mask_value_the_shim_refuses_issue_411(tmp_path):
     conf = ("type=apikey\nbase_url=https://example.test\n"
             "api_key=k\n"
             "env.CCMORPH_MASK=yes\n")
-    result, _, _ = run_doctor(tmp_path, conf, OK_CURL)
+    result, _, _ = run_doctor(tmp_path, conf, OK_STUB)
     assert result.returncode == 1, result.stdout
     assert "FAIL masking: env.CCMORPH_MASK=yes is refused" in result.stdout, result.stdout
     assert result.stdout.splitlines()[-1].startswith("FAIL not ready"), result.stdout
@@ -1313,7 +1322,7 @@ def test_doctor_names_the_tiers_a_hosted_edge_pins_wrong_gh_881(tmp_path, hosts,
     """A hosted edge whose pins drift from the profile is named alias by alias,
     with the one repair that repins; the profile itself still starts, so the
     row warns without weighing on the verdict (the masking rule of GH-293)."""
-    result, _, _ = run_doctor(tmp_path, RC_GATEWAY_CONF, OK_CURL, setup=rc_state(hosts=hosts, tiers=tiers))
+    result, _, _ = run_doctor(tmp_path, RC_GATEWAY_CONF, OK_STUB, setup=rc_state(hosts=hosts, tiers=tiers))
     assert result.returncode == 0, result.stdout
     assert named in result.stdout, result.stdout
     assert "launchctl kickstart -k gui/$(id -u)/com.ccmorph.rc-hosts" in result.stdout, result.stdout
@@ -1414,7 +1423,7 @@ def test_doctor_reports_a_hosted_edge_only_when_its_pins_are_the_question_gh_881
                          supervisor={"pid": os.getpid(), "started": "stale:0"})
     elif case == "no-stamp":
         setup = without_the_stamp(rc_state(hosts=hosts, tiers=tiers))
-    result, _, _ = run_doctor(tmp_path, conf, OK_CURL, setup=setup)
+    result, _, _ = run_doctor(tmp_path, conf, OK_STUB, setup=setup)
     assert result.returncode == 0, result.stdout
     rows = [line for line in result.stdout.splitlines() if "remote control:" in line]
     if case == "matching-pins":
@@ -1498,7 +1507,7 @@ def test_doctor_answers_whether_the_edge_served_what_sessions_picked_gh_977(tmp_
                 p.unlink()
                 os.mkfifo(p)
 
-        result, _, _ = run_doctor(tmp_path, RC_GATEWAY_CONF, OK_CURL, setup=make)
+        result, _, _ = run_doctor(tmp_path, RC_GATEWAY_CONF, OK_STUB, setup=make)
     finally:
         if edge.poll() is None:
             edge.terminate()
@@ -1524,7 +1533,7 @@ def test_doctor_ends_with_a_verdict(tmp_path, case):
     ready to run, or what must be fixed first."""
     if case == "gateway-ok":
         result, _, _ = run_doctor(
-            tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\n", OK_CURL)
+            tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\n", OK_STUB)
     elif case == "missing-credential":
         result, _, _ = run_doctor(tmp_path, "type=apikey\nbase_url=https://example.test\n")
     elif case == "nothing-to-pick-gh-862":
@@ -1532,14 +1541,10 @@ def test_doctor_ends_with_a_verdict(tmp_path, case):
         # saved model nothing to start; the verdict names run's repair.
         result, _, _ = run_doctor(
             tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\n",
-            OK_CURL.replace('{"data":[{"id":"m-1"}]}', '{"data":[]}'))
+            _gw_rules(200, '{"data":[]}'))
     else:
-        malformed = """#!/bin/sh
-printf '%s\n' '{"data":"not-a-list"}'
-printf '%s\n' '__CCMORPH_STATUS__200'
-"""
         result, _, _ = run_doctor(
-            tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\n", malformed)
+            tmp_path, "type=apikey\nbase_url=https://example.test\napi_key=k\n", MALFORMED_STUB)
     last = result.stdout.splitlines()[-1]
     if case == "gateway-ok":
         assert result.returncode == 0, result.stdout
@@ -1568,29 +1573,29 @@ SIGNED_OUT = ('#!/bin/sh\n[ "$1 $2" = "auth status" ] && '
 @pytest.mark.parametrize("case,conf,curl,expected", [
     ("no-credential", "type=apikey\nbase_url=https://example.test\n", None,
      "set the API key: ccmorph config demo"),
-    ("bad-endpoint", "type=apikey\nbase_url=https://example.test/v1?x=1\napi_key=k\n", OK_CURL,
+    ("bad-endpoint", "type=apikey\nbase_url=https://example.test/v1?x=1\napi_key=k\n", OK_STUB,
      "set an http(s) endpoint: ccmorph config demo"),
-    ("gateway-rejects-key", GW, status_curl(401), "replace the API key: ccmorph config demo"),
-    ("gateway-down", GW, status_curl(500), "check the endpoint, or change it: ccmorph config demo"),
-    ("malformed-listing", GW, MALFORMED_CURL,
+    ("gateway-rejects-key", GW, status_stub(401), "replace the API key: ccmorph config demo"),
+    ("gateway-down", GW, status_stub(500), "check the endpoint, or change it: ccmorph config demo"),
+    ("malformed-listing", GW, MALFORMED_STUB,
      "check the endpoint (it must list models at /v1/models): ccmorph config demo"),
-    ("model-not-served", GW + "model=glm-4.6-air\n", GW_LISTING,
+    ("model-not-served", GW + "model=glm-4.6-air\n", GW_LISTING_STUB,
      "choose a served model: ccmorph set demo model <model-id>"),
-    ("native-key-rejected", NATIVE, status_curl(401), "replace the API key: ccmorph config demo"),
-    ("token-rejected", "type=token\ntoken=sk-ant-oat01-issue-282\n", status_curl(401),
+    ("native-key-rejected", NATIVE, status_stub(401), "replace the API key: ccmorph config demo"),
+    ("token-rejected", "type=token\ntoken=sk-ant-oat01-issue-282\n", status_stub(401),
      "replace the token: ccmorph config demo"),
-    ("signed-out", "type=sub\nemail=demo@example.test\n", OK_CURL, "sign in again: ccmorph login demo"),
+    ("signed-out", "type=sub\nemail=demo@example.test\n", OK_STUB, "sign in again: ccmorph login demo"),
     # #649: a sign-in interrupted before its email line is half-made, and the
     # repair named here must be the one `add`, `run` and `login` already name.
     ("half-made-sub", "type=sub\n", None, "sign in again: ccmorph login demo"),
-    ("key-refused-by-claude", f"type=apikey\napi_key={REFUSED_KEY}\n", OK_CURL,
+    ("key-refused-by-claude", f"type=apikey\napi_key={REFUSED_KEY}\n", OK_STUB,
      "let Claude Code use the key again: ccmorph login demo"),
-    ("settings-invalid", GW, OK_CURL, "fix the JSON in {settings}"),
+    ("settings-invalid", GW, OK_STUB, "fix the JSON in {settings}"),
     ("schema-invalid", "type=token\nbase_url=https://example.test\n", None,
      "edit {conf} to fix it, or re-create the profile: ccmorph rm demo && ccmorph add demo"),
     ("missing-type", "api_key=k\n", None,
      "edit {conf} to fix it, or re-create the profile: ccmorph rm demo && ccmorph add demo"),
-    ("claude-missing", NATIVE, OK_CURL, CLAUDE_MISSING),
+    ("claude-missing", NATIVE, OK_STUB, CLAUDE_MISSING),
 ])
 def test_doctor_verdict_names_the_fix_for_every_failed_check_issue_282(tmp_path, case, conf, curl, expected):
     """#282: the last line names the command or step that repairs the first
@@ -1644,7 +1649,7 @@ def test_doctor_tells_absence_from_a_blocked_home_issue_291(tmp_path, case, rc, 
     elif case == "unreadable":
         profiles.mkdir()
         profiles.chmod(0o000)
-    result, _, _ = run_doctor(tmp_path, NATIVE, OK_CURL, home=False)
+    result, _, _ = run_doctor(tmp_path, NATIVE, OK_STUB, home=False)
     if case == "unreadable":
         profiles.chmod(0o700)  # let pytest's tmp cleanup back in
     assert result.returncode == rc, result.stdout
@@ -1658,11 +1663,11 @@ def test_doctor_healthy_profile_has_no_skip_lines(tmp_path, case):
     """A working profile must not print a SKIP line a first-time user cannot act
     on, and every line must carry its status word."""
     if case == "gateway":
-        conf, curl = "type=apikey\nbase_url=https://example.test\napi_key=k\n", OK_CURL
+        conf, curl = "type=apikey\nbase_url=https://example.test\napi_key=k\n", OK_STUB
     elif case == "native":
-        conf, curl = "type=apikey\napi_key=k\n", OK_CURL
+        conf, curl = "type=apikey\napi_key=k\n", OK_STUB
     else:
-        conf, curl = "type=sub\nemail=test@example.test\n", OK_CURL
+        conf, curl = "type=sub\nemail=test@example.test\n", OK_STUB
         home = tmp_path / "state" / "profiles" / "demo"
         home.mkdir(parents=True)
         (home / ".credentials.json").write_text(

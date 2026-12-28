@@ -178,9 +178,19 @@ func Exempt(u *url.URL) bool { return exempt(u, envAny("NO_PROXY", "no_proxy")) 
 // Loopback reports whether u addresses this machine's loopback: the one
 // exemption that stays under an explicit profile route, because a proxy
 // cannot reach this machine's 127.0.0.1. Its rule is net/http's own, with no
-// NO_PROXY list: the exact lowercase "localhost" or a loopback IPv4/IPv6
-// address, a scoped ::1 included.
-func Loopback(u *url.URL) bool { return exempt(u, "") }
+// NO_PROXY list: "localhost" (a trailing dot and any letter case included, as
+// IsLoopbackURL reads it) or a loopback IPv4/IPv6 address, a scoped ::1
+// included.
+func Loopback(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "localhost" {
+		return true
+	}
+	return exempt(u, "")
+}
 
 // exempt asks httpproxy about u with noProxy as the environment's NO_PROXY:
 // either scheme's configured proxy comes back when the call would be proxied,
@@ -225,4 +235,57 @@ func HTTPSProxy(getenv func(string) string) *url.URL {
 		return Parse(v)
 	}
 	return Parse(getenv("https_proxy"))
+}
+
+// getenvProxy resolves u from a caller-supplied environment getter, honouring
+// NO_PROXY and the loopback exemption net/http gives, and consulting ALL_PROXY
+// when no scheme-specific proxy applies.
+func getenvProxy(u *url.URL, getenv func(string) string) (*url.URL, error) {
+	if u == nil || Loopback(u) {
+		return nil, nil
+	}
+	any := func(names ...string) string {
+		for _, n := range names {
+			if v := getenv(n); v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	cfg := &httpproxy.Config{
+		HTTPProxy:  any("HTTP_PROXY", "http_proxy"),
+		HTTPSProxy: any("HTTPS_PROXY", "https_proxy"),
+		NoProxy:    any("NO_PROXY", "no_proxy"),
+	}
+	proxy, err := cfg.ProxyFunc()(u)
+	if err != nil || proxy != nil {
+		return proxy, err
+	}
+	if all := any("ALL_PROXY", "all_proxy"); all != "" {
+		allCfg := &httpproxy.Config{HTTPProxy: all, HTTPSProxy: all, NoProxy: cfg.NoProxy}
+		return allCfg.ProxyFunc()(u)
+	}
+	return nil, nil
+}
+
+// Resolve is the route a call to u takes under the environment getenv reads:
+// an explicit profile route (via) wins over an inherited NO_PROXY exemption
+// except for loopback, which always dials direct; otherwise the environment
+// resolves the call, loopback exemption included.
+func Resolve(via *url.URL, getenv func(string) string, u *url.URL) (*url.URL, error) {
+	if u == nil {
+		return nil, nil
+	}
+	if via != nil && !Loopback(u) {
+		return via, nil
+	}
+	return getenvProxy(u, getenv)
+}
+
+// ExemptURL is Exempt for a URL string: the environment's own resolution
+// would dial it directly (loopback or NO_PROXY), false when the string does
+// not parse as an http(s) URL.
+func ExemptURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && Exempt(u)
 }

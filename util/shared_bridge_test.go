@@ -514,7 +514,6 @@ func TestMain(m *testing.M) {
 	}
 	os.Setenv("CCMORPH_LIB_DIR", lib)
 	code := m.Run()
-	cleanupCurlStub()
 	os.Exit(code)
 }
 

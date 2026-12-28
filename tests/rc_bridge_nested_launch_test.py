@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 import fake_adapter
-from support import HANG_TIMEOUT, anthropic_accepts_the_key
+from support import HANG_TIMEOUT, anthropic_accepts_the_key, stub_env
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / "libexec" / "ccmorph-core"
@@ -67,7 +67,7 @@ class Box:
             '  echo "CUSTOM_HEADERS=${ANTHROPIC_CUSTOM_HEADERS-<unset>}"\n'
             '} >> "$HOME/claude.log"\n')
         claude.chmod(claude.stat().st_mode | stat.S_IXUSR)
-        anthropic_accepts_the_key(home / 'bin')
+        self.key_stub = anthropic_accepts_the_key(home / 'bin')
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(('CCMORPH', '_CCMORPH', 'CLAUDE_', 'ANTHROPIC_'))
                     and k not in ('HTTPS_PROXY', 'https_proxy', 'NO_PROXY')}
@@ -75,6 +75,7 @@ class Box:
                         CCMORPH_STATE_DIR=str(self.state), CCMORPH_LIB_DIR=str(ROOT / "lib"),
                         PATH=f'{home}/bin:{os.environ["PATH"]}', LANG='C.UTF-8', LC_ALL='C.UTF-8',
                         NO_COLOR='1')
+        stub_env(self.key_stub, self.env)
         (self.state / 'demo.conf').write_text('type=sub\nemail=me@example.invalid\n')
         # The route: a conforming gateway profile, no env.* lines at all.
         (self.state / 'gateway.conf').write_text(

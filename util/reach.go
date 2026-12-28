@@ -1,21 +1,19 @@
 package util
 
 import (
-	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
-	"regexp"
-	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
 )
@@ -25,67 +23,30 @@ import (
 // explains (#260).
 const PrivateNetworkAdvice = "(if it is an internal endpoint, connect your private network and try again)"
 
-var (
-	afterMillis = regexp.MustCompile(`after ([0-9]+) ?(?:ms|milliseconds)`)
-	saysNoRoute = regexp.MustCompile(`(?i)no route to host|network is unreachable`)
-	saysRefused = regexp.MustCompile(`(?i)connection refused`)
-	// curl's timeout count of what arrived before it gave up.
-	bytesReceived = regexp.MustCompile(`with ([0-9]+) (?:out of [0-9]+ )?bytes received`)
-	// curl's one wording for a refused port and an unreachable network alike:
-	// "Couldn't" up to curl 8.8, "Could not" from 8.9.
-	saysNoConnect = regexp.MustCompile(`(?i)(?:couldn't|could not) connect to server`)
-	// the door curl's own complaint says it knocked on: the host, the port ("H
-	// port P" up to curl 8.20, "H:P" from 8.21) and, from 8.16, whether it went
-	// through a proxy (" via NAME", then " over proxy NAME"). An older curl names
-	// the proxy's own host and port instead.
-	failedConnect = regexp.MustCompile(`Failed to connect to (\S+)(?: port |:)([0-9]+)( via | over |[ :]|$)`)
-)
+// WhyUnreachable names why a request to endpoint got no HTTP answer, from the
+// typed error the transport returned and how long the request ran: name not
+// found, connection refused, secure connection failed, or no answer. It
+// returns "" for any error it cannot name, so the caller keeps its own words.
+// The host and port come from the redacted URL, never the raw one, so a
+// credential in the URL cannot reach the sentence (#260).
+func WhyUnreachable(endpoint string, err error, waited time.Duration) string {
+	return whyUnreachableWithin(endpoint, err, waited, false, 0)
+}
 
-// secureFailures are curl's exit statuses for a TLS connection that could not
-// be made or trusted: 35 the handshake, 51 an older curl's certificate check
-// (a name mismatch among them), 53, 54 and 66 a crypto engine, 58 the client
-// certificate, 59 the cipher, 60 certificate verification, 77 the CA bundle,
-// 82 the CRL file, 83 the issuer check, 90 the pinned key, 91 the certificate
-// status, 98 a client certificate the server refused. 80 (the TLS shutdown) is
-// not among them: it comes after an answer (#260).
-var secureFailures = []int{35, 51, 53, 54, 58, 59, 60, 66, 77, 82, 83, 90, 91, 98}
-
-// connectProbe is a direct TCP connect to host:port, bounded by a second: the
-// one question curl 8 no longer answers in words, since it says "Couldn't
-// connect to server" for a refused port and an unreachable network alike. A
-// package var so a test can answer it without a network.
-var connectProbe = func(host, port string) error {
-	c, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), time.Second)
+// whyUnreachableWithin is whyUnreachable with viaProxy (the caller sent the
+// request through a proxy of its own choosing) and claim, the longest wait the
+// caller's own progress line promised and its grace allow: 0 when the caller
+// promised none. waited counts from the call, so scheduler delay can carry it
+// past that promise; the sentence then states no more than claim, never a number
+// the launch never advertised (#891).
+func whyUnreachableWithin(endpoint string, err error, waited time.Duration, viaProxy bool, claim time.Duration) string {
 	if err == nil {
-		c.Close()
+		return ""
 	}
-	return err
-}
-
-// WhyUnreachable names why a request to endpoint got no HTTP answer, from
-// curl's exit status, its stderr complaint and how long the request ran: name
-// not found, connection refused, secure connection failed, or no answer. It
-// returns "" for any other exit status, so the caller keeps its own words for
-// what it cannot name. The host and port come from the redacted URL, never the
-// raw one, so a credential in the URL cannot reach the sentence; curl's own
-// words are read, never quoted (#260).
-func WhyUnreachable(endpoint string, exit int, complaint string, waited time.Duration) string {
-	return whyUnreachable(endpoint, exit, complaint, waited, false)
-}
-
-// whyUnreachable is WhyUnreachable for a request the caller sent through a
-// proxy of its own choosing (viaProxy): a direct connect would then test a door
-// curl never used.
-func whyUnreachable(endpoint string, exit int, complaint string, waited time.Duration, viaProxy bool) string {
-	return whyUnreachableWithin(endpoint, exit, complaint, waited, viaProxy, 0)
-}
-
-// whyUnreachableWithin is whyUnreachable with claim, the longest wait the
-// caller's own progress line promised and its reaping grace allow: 0 when the
-// caller promised none. waited counts from the call, so scheduler delay can
-// carry it past that promise; the sentence then states no more than claim,
-// never a number the launch never advertised (#891).
-func whyUnreachableWithin(endpoint string, exit int, complaint string, waited time.Duration, viaProxy bool, claim time.Duration) string {
+	var re *redactedError
+	if errors.As(err, &re) && re.viaProxy {
+		viaProxy = true
+	}
 	host, port := hostPort(endpoint)
 	where := ""
 	if host != "" {
@@ -104,22 +65,33 @@ func whyUnreachableWithin(endpoint string, exit int, complaint string, waited ti
 		}
 		return s + detail + " " + PrivateNetworkAdvice
 	}
+	var dns *net.DNSError
+	var certErr *tls.CertificateVerificationError
+	var hostErr x509.HostnameError
+	var authErr x509.UnknownAuthorityError
+	var recErr tls.RecordHeaderError
+	var tunnel *tunnelRefused
 	switch {
-	case exit == 6:
+	case errors.As(err, &tunnel):
+		// The proxy spoke, never the destination: nothing to say about the route.
+		return ""
+	case errors.As(err, &dns):
 		return at("name not found")
-	case exit == 7:
-		switch connectCause(complaint, host, port, viaProxy) {
-		case causeRefused:
-			return at("connection refused")
-		case causeNoRoute:
-			return noAnswer(": there is no network route to it")
+	case errors.Is(err, syscall.ECONNREFUSED):
+		if viaProxy {
+			return noAnswer("")
 		}
-		// Nothing is known to have answered, and nothing says how long.
-		return noAnswer("")
-	case slices.Contains(secureFailures, exit):
+		return at("connection refused")
+	case errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH):
+		if viaProxy {
+			return noAnswer("")
+		}
+		return noAnswer(": there is no network route to it")
+	case errors.As(err, &certErr), errors.As(err, &hostErr), errors.As(err, &authErr), errors.As(err, &recErr),
+		errors.Is(err, http.ErrSchemeMismatch), isTLSError(err):
 		return at("secure connection failed")
-	case exit == 28 || exit == -1:
-		n := secondsWaited(complaint, waited)
+	case isTimeout(err):
+		n := max(int((waited+time.Second/2)/time.Second), 1)
 		if claim > 0 {
 			n = min(n, max(int((claim+time.Second/2)/time.Second), 1))
 		}
@@ -128,68 +100,38 @@ func whyUnreachableWithin(endpoint string, exit int, complaint string, waited ti
 			unit = "second"
 		}
 		return noAnswer(fmt.Sprintf(" after %d %s", n, unit))
+	case viaProxy:
+		// The proxy was the only door: nothing it met says the gateway refused.
+		return noAnswer("")
 	}
 	return ""
 }
 
-type connectFailure int
-
-const (
-	causeUnknown connectFailure = iota
-	causeRefused
-	causeNoRoute
-)
-
-// connectCause tells a refused port from a network with no route to the host
-// for curl's exit 7. curl names the door it failed to connect to ("Failed to
-// connect to H port P", "H:P" from 8.21): when that is another host or port, or
-// curl says it went via or over a proxy (8.16 and later name the gateway even
-// then), curl knocked on a proxy's door, and nothing it says is about the
-// gateway. curl's own words decide where an older curl still gives them. curl 8
-// says only "Couldn't connect to server" ("Could not" from 8.9) for both, so
-// then one direct connect to the same host and port decides, and only when curl
-// named the gateway's own door: curl dials a proxy whenever its environment
-// names one that NO_PROXY does not exempt, a loopback gateway included, and its
-// complaint then names the proxy. A complaint with neither (a stub's bare exit
-// 7) is unknown.
-func connectCause(complaint, host, port string, viaProxy bool) connectFailure {
-	named := failedConnect.FindStringSubmatch(complaint)
-	if named != nil {
-		own := strings.EqualFold(strings.Trim(named[1], "[]"), host) && named[2] == port
-		if !own || named[3] == " via " || named[3] == " over " {
-			return causeUnknown
-		}
-	}
-	switch {
-	case saysNoRoute.MatchString(complaint):
-		return causeNoRoute
-	case saysRefused.MatchString(complaint):
-		return causeRefused
-	case host == "" || viaProxy || named == nil || !saysNoConnect.MatchString(complaint):
-		return causeUnknown
-	}
-	err := connectProbe(host, port)
-	switch {
-	case err == nil:
-		return causeUnknown
-	case errors.Is(err, syscall.ECONNREFUSED):
-		return causeRefused
-	case errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH):
-		return causeNoRoute
-	}
-	return causeUnknown
+// isTimeout reports whether err is a timeout of any layer, staying inside the
+// net.Error contract rather than matching strings.
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
+		(errors.As(err, &ne) && ne.Timeout())
 }
 
-// secondsWaited is how long nothing answered, in whole seconds and never less
-// than one: curl's own count where it gives one ("after 2003 ms"), else the
-// time the request ran.
-func secondsWaited(complaint string, waited time.Duration) int {
-	if m := afterMillis.FindStringSubmatch(complaint); m != nil {
-		if ms, err := strconv.Atoi(m[1]); err == nil {
-			return max((ms+500)/1000, 1)
+// isTLSError reports whether any layer of err is a TLS handshake or alert
+// failure, so an untrusted or incompatible secure connection is named as one.
+func isTLSError(err error) bool {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if _, ok := e.(tls.AlertError); ok {
+			return true
 		}
 	}
-	return max(int((waited+time.Second/2)/time.Second), 1)
+	var alert tls.AlertError
+	if errors.As(err, &alert) {
+		return true
+	}
+	msg := err.Error()
+	// Go's transport wraps handshake failures in *tls.CertificateVerificationError
+	// or returns opaque record errors; a crypto/x509 failure surfaces through
+	// those. Any remaining tls: error prefix is a handshake complaint.
+	return strings.HasPrefix(msg, "tls: ") || strings.Contains(msg, ": tls: ")
 }
 
 // hostPort is the host and port a URL dials, read from profile.RedactURL's
@@ -210,16 +152,6 @@ func hostPort(endpoint string) (host, port string) {
 		}
 	}
 	return u.Hostname(), port
-}
-
-// exitOf is curl's exit status from the error cmd.Run or cmd.Wait returned: -1
-// when a signal ended it, 0 when there is no exit status to read.
-func exitOf(err error) int {
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		return exit.ExitCode()
-	}
-	return 0
 }
 
 // reachProgressAfter and reachBound are the launch probe's patience: a
@@ -252,11 +184,9 @@ func reachRetryWindow(left, bound time.Duration) time.Duration {
 	return left
 }
 
-// reachWaitDelay is the grace the probe gives curl to be reaped after it
-// stops it at the bound (cmd.WaitDelay). A loaded scheduler can also delay
-// Start, so the verdict may claim the bound plus this grace, never the
-// scheduler's own delay (#891).
-const reachWaitDelay = time.Second
+// reachGrace is the grace the verdict may claim beyond the promised bound for
+// scheduler delay around the stop (#891).
+const reachGrace = time.Second
 
 func envDuration(name string, def float64) time.Duration {
 	if d, err := EnvSeconds(os.Getenv, name, def); err == nil {
@@ -271,31 +201,33 @@ func ReachBoundSeconds() int {
 	return max(int((reachBound()+time.Second-1)/time.Second), 1)
 }
 
-// reachStart starts curl. A package var, like reachStop and connectProbe, so a
-// test can hold the start the way a saturated scheduler does and prove the probe
-// does not blame the gateway for it (#935).
-var reachStart = func(cmd *exec.Cmd) error { return cmd.Start() }
-
 // reachStop is the probe's stop: a timer that fires after d, what is left of
-// the bound counted from the call. A package var, like connectProbe, so a test
-// about what the probe reads from a curl it stopped can stop curl once its stub
-// has answered, not when a loaded scheduler lets the timer win (#891).
+// the bound counted from the call. A package var so a test can own when the
+// stop fires instead of racing a loaded scheduler.
 var reachStop = func(d time.Duration) (<-chan time.Time, func() bool) {
 	t := time.NewTimer(d)
 	return t.C, t.Stop
 }
 
 // reachProgressTick is the channel the probe's progress line waits on: the
-// progress timer's own. A package var, like reachStop, so a test about what the
-// probe says of an instant failure can hold the line back instead of racing a
-// loaded scheduler; the bound tests keep the real timer and own when it fires
-// (#891).
+// progress timer's own. A package var so a test about what the probe says of an
+// instant failure can hold the line back instead of racing a loaded scheduler.
 var reachProgressTick = func(t *time.Timer) <-chan time.Time { return t.C }
+
+// reachStart is the dial seam: it launches one exchange and returns the
+// channel its answer arrives on. A test may script how long the launch takes
+// and what answer arrives, so a loaded scheduler cannot move the sentence a
+// test pins.
+var reachStart = func(ctx context.Context, nr nativeRequest) <-chan nativeResponse {
+	ch := make(chan nativeResponse, 1)
+	go func() { ch <- nr.do(ctx) }()
+	return ch
+}
 
 // Reach is what the launch's reachability probe met.
 type Reach struct {
 	Why    string // the cause in plain words, "" when the gateway answered or failed in a way WhyUnreachable cannot name
-	Waited bool   // nothing answered within the bound: curl timed out, or was stopped at the bound
+	Waited bool   // nothing answered within the bound
 }
 
 // GatewayVerdict is what a pre-cutover question to a destination gateway met.
@@ -310,17 +242,15 @@ type GatewayVerdict struct {
 }
 
 // ReachGatewayStatus is the strict sibling of ReachListing for a caller that is
-// about to end something it cannot un-end: the same request, route,
-// timers, retry, progress and redaction as the launch's own question. HTTP
-// proxies must establish a tunnel before any response can count. The
-// answer must be something the endpoint actually sent — a completed HTTP header
-// block whose final status line is read. The body is discarded, so a stalled
-// transfer cannot hide a status that arrived, and a status that arrived is kept
-// even when curl then timed out: it is the endpoint's own word, and it wins over
-// a retry and over silence. Anything else — curl exiting 0 on nothing, an error
-// status curl -f failed without a header block in hand, stray bytes, a probe the
-// scheduler never started — leaves Code 0: an unconfirmed route, which a launch
-// may go on beside and a hop must not switch onto.
+// about to end something it cannot un-end: the same request, route, timers,
+// retry, progress and redaction as the launch's own question. A forward proxy
+// must establish a tunnel before any response can count. The answer must be
+// something the endpoint actually sent — a completed HTTP header block whose
+// final status is read. The body is discarded, so a stalled transfer cannot
+// hide a status that arrived, and a status that arrived is kept even when the
+// call is then cut at the bound. Anything else — a proxy's own refusal, a
+// failed handshake, silence — leaves Code 0: an unconfirmed route, which a
+// launch may go on beside and a hop must not switch onto.
 func ReachGatewayStatus(base, key, via string, strip []string, progress func()) GatewayVerdict {
 	return reachGatewayStatus(base, key, via, strip, progress, time.Now)
 }
@@ -335,12 +265,13 @@ func reachGatewayStatus(base, key, via string, strip []string, progress func(), 
 // and never outlast its deadline.
 type reachProbe struct {
 	listing string // the listing request's URL, the launch's own shape
-	config  string // curl's stdin config: the key, the profile's proxy route
+	key     string // the credential sent in-process, never on a command line
 	base    string // the gateway endpoint, for the sentence's host and port
-	via     bool   // the request goes through the profile's own proxy
-	tunnel  bool   // strict dial may use a proxy: emit --proxytunnel
-	strict  bool   // only a completed header block is an answer (ReachGatewayStatus)
-	env     []string
+	via     *url.URL
+	proxy   bool // the request goes through the profile's own proxy
+	tunnel  bool // strict dial must tunnel through any forward proxy
+	strict  bool // only a completed header block is an answer (ReachGatewayStatus)
+	strip   []string
 	start   time.Time     // when the probe began
 	stopAt  time.Time     // the deadline every dial shares
 	bound   time.Duration // the promise the progress line advertises
@@ -379,40 +310,18 @@ func reachListing(base, key, via string, strip []string, progress func(), now fu
 }
 
 // reachRoute asks the gateway the launch's question once, or twice when one
-// dial's own connect timeout spent its bound inside a window still open
+// dial's own connect timeout spent its budget inside a window still open
 // and returns what the probe met plus the final HTTP status a strict
 // dial read. strict keeps only a completed header block as an answer: see
 // ReachGatewayStatus.
 func reachRoute(base, key, via string, strip []string, progress func(), now func() time.Time, strict bool) (Reach, int) {
 	start := now()
 	bound := reachBound()
-	listing := ctxwindow.APIURL(base, "/v1/models?limit=1000")
-	config, viaProxy := keyedConfig(key), false
-	u, uErr := url.Parse(listing)
-	exempt := uErr == nil && netroute.Exempt(u)
+	listing := listingURL(base)
 	proxy := netroute.Parse(via)
-	switch {
-	case proxy != nil && (uErr != nil || !netroute.Loopback(u)):
-		// The profile's explicit route wins over an inherited NO_PROXY
-		// exemption for ordinary clients; curl would otherwise bypass the
-		// named proxy, so clear its exemption list for this request. Loopback
-		// still dials direct: a proxy cannot reach this machine's 127.0.0.1.
-		// On curl's stdin, never its argv: the proxy URL may carry a password.
-		config += "proxy = \"" + escCred(proxy.String()) + "\"\n"
-		config += "noproxy = \"\"\n"
-		viaProxy = true
-	case exempt:
-		// No explicit profile route: the environment's own exemption stands.
-		// Bypass any ambient proxy (curl does not exempt numeric loopback from
-		// all_proxy/http_proxy) whether or not the profile names a via proxy (#1290).
-		config += "noproxy = \"*\"\n"
-	}
-	var env []string
-	if len(strip) > 0 {
-		env = slices.DeleteFunc(os.Environ(), func(e string) bool {
-			k, _, _ := strings.Cut(e, "=")
-			return slices.Contains(strip, k)
-		})
+	viaProxy := proxy != nil && !IsLoopbackURL(listing)
+	if !viaProxy {
+		proxy = nil
 	}
 	// progress is the probe's promise, not one dial's: one line after one
 	// second of the whole question, even when the probe asks it twice.
@@ -425,11 +334,11 @@ func reachRoute(base, key, via string, strip []string, progress func(), now func
 			}
 		}
 	}
-	// curl is stopped with a twentieth of the bound to spare, so the probe has
-	// returned, curl reaped, within the bound: never later than doctor's own
-	// request, in one dial or two.
-	tunnel := strict && (viaProxy || (!exempt && hasEnvProxy(env)))
-	p := reachProbe{listing: listing, config: config, base: base, via: viaProxy, tunnel: tunnel, env: env, strict: strict,
+	// The dial is stopped with a twentieth of the bound to spare, so the probe
+	// has returned, sockets closed, within the bound: never later than doctor's
+	// own request, in one dial or two.
+	tunnel := strict && (viaProxy || (!netroute.ExemptURL(listing) && hasEnvProxy(strip)))
+	p := reachProbe{listing: listing, key: key, base: base, via: proxy, proxy: viaProxy || tunnel, tunnel: tunnel, strip: strip, strict: strict,
 		start: start, stopAt: start.Add(bound - bound/20), bound: bound, now: now}
 	r, code, again := reachDial(p, min(bound, 2*time.Second), bound, false, progress)
 	if again <= 0 {
@@ -439,95 +348,52 @@ func reachRoute(base, key, via string, strip []string, progress func(), now func
 	return r, code
 }
 
-// hasEnvProxy reports whether any curl proxy variable is non-empty in env
-// (or the current process environment when env is nil).
-func hasEnvProxy(env []string) bool {
-	if env == nil {
-		for _, k := range profile.ProxyEnv {
-			if os.Getenv(k) != "" {
-				return true
-			}
-		}
-		return false
-	}
-	for _, kv := range env {
-		k, v, ok := strings.Cut(kv, "=")
-		if ok && v != "" && slices.Contains(profile.ProxyEnv, k) {
+// hasEnvProxy reports whether any proxy variable is non-empty in the current
+// environment apart from the stripped names.
+func hasEnvProxy(strip []string) bool {
+	getenv := envGetenv(strip)
+	for _, k := range profile.ProxyEnv {
+		if getenv(k) != "" {
 			return true
 		}
 	}
 	return false
 }
 
-// reachDial asks the gateway once, curl's connect bound and total window as
-// given, inside the probe p's shared deadline, and says what the probe would
-// report if this dial ended it. again is the window of a second dial, 0 for
-// none: it is set only when the dial's own connect timeout ended it — curl's
-// 28, not the probe's stop, which has no time left to ask with — and the
-// shared deadline still holds time (reachRetryWindow, #1021). retryAfter says
-// this dial is that second dial: its silence is the whole probe's, so the
-// sentence counts the probe's wait, never curl's count of one dial.
+// reachDial asks the gateway once, the connect bound and total window as given,
+// inside the probe p's shared deadline, and says what the probe would report if
+// this dial ended it. again is the window of a second dial, 0 for none: it is
+// set only when the dial's own connect timeout ended it and the shared deadline
+// still holds time (reachRetryWindow, #1021). retryAfter says this dial is that
+// second dial: its silence is the whole probe's, so the sentence counts the
+// probe's wait, never one dial's.
 func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, progress func()) (r Reach, code int, again time.Duration) {
-	// -D - writes the response headers to stdout the moment they arrive and
-	// -N keeps curl from holding them back, so a gateway that has begun to
-	// answer is seen before the probe stops curl; real curl holds a short body
-	// until the transfer ends. A proxy's own CONNECT reply is not the gateway's
-	// answer and stays out (--suppress-connect-headers). A strict probe sends
-	// the body away (-o): what the endpoint sent is in the headers, and a body
-	// that never finishes must not bury a status that did.
-	args := []string{"-sS", "-f", "-N", "-D", "-", "--suppress-connect-headers",
-		"--connect-timeout", seconds(connect), "--max-time", seconds(window)}
-	config := p.config
-	if p.strict {
-		// Forwarded HTTP responses do not identify their sender. Require a
-		// tunnel when a proxy may be in play so a proxy's refusal cannot look
-		// like a destination response; a direct dial drops --proxytunnel (#1290).
-		if p.tunnel {
-			args = append(args, "--proxytunnel")
-		}
-		args = append(args, "-o", os.DevNull)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	nr := nativeRequest{
+		URL:     p.listing,
+		Headers: listingHeaders(p.key, "anthropic-version: 2023-06-01"),
+		via:     p.via,
+		strip:   p.strip,
+		connect: connect,
+		window:  window,
+		tunnel:  p.tunnel,
 	}
-	if p.strict && strings.Contains(p.listing, "@") {
-		// The endpoint URL itself can carry credentials. Keep it off argv
-		// even if a malformed URL prevents identifying its userinfo.
-		config += "url = \"" + escCred(p.listing) + "\"\n"
-	} else {
-		args = append(args, p.listing)
-	}
-	args = append(args, "-H", "anthropic-version: 2023-06-01")
-	cmd := curlCmd(config, args)
-	var complaint strings.Builder
-	got := httpBlocks{keep: p.strict}
-	cmd.Stdout, cmd.Stderr = &got, &complaint
-	cmd.WaitDelay = reachWaitDelay
-	if p.env != nil {
-		cmd.Env = p.env
-	}
-	dialStart := p.now()
-	if err := reachStart(cmd); err != nil {
-		return Reach{}, 0, 0
-	}
-	// The stop is the call's deadline, as it always was; requestStart is when
-	// the request could first run. cmd.Start blocks through the scheduler's
-	// fork/exec, and a starved host can hold it past the whole bound, leaving
-	// the request none of its window — the loaded gate's red: a 136 ms start
-	// against a 142 ms window left 38 ms of curl's own run and no answer
-	// (#935). That is the scheduler's time, not the gateway's silence, so the
-	// stop below withholds its verdict when less than half the window was left.
+	// A strict probe keeps only the status: the body is discarded, so a stalled
+	// transfer cannot hide a status that arrived. Both probes read any response
+	// headers as an answer.
+	answered := reachStart(ctx, nr)
 	requestStart := p.now()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	// Both timers count from the call, not from curl's start.
-	tick := time.NewTimer(reachProgressAfter() - p.now().Sub(p.start))
+	tick := time.NewTimer(reachProgressAfter() - requestStart.Sub(p.start))
 	defer tick.Stop()
 	ticked := reachProgressTick(tick)
-	stop, stopTimer := reachStop(p.stopAt.Sub(p.now()))
+	stop, stopTimer := reachStop(p.stopAt.Sub(requestStart))
 	defer stopTimer()
 	killed, told := false, false
-	var err error
+	var res nativeResponse
 	for waiting := true; waiting; {
 		select {
-		case err = <-done:
+		case res = <-answered:
 			waiting = false
 		case <-ticked:
 			if !told && progress != nil {
@@ -536,143 +402,45 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 			told = true
 		case <-stop:
 			killed = true
-			cmd.Process.Kill()
+			cancel()
+			res = <-answered
+			waiting = false
 		}
 	}
-	// curl's own exit, never the stop's assumption: a probe the scheduler held
-	// across its stop wakes after curl has answered, and rewriting that answer
-	// as the stop's signal ended a healthy launch on the gateway-down class
-	// (#947). ProcessState carries the exit even when Wait returned
-	// ErrWaitDelay over a pipe a surviving child held.
-	exit := exitOf(err)
-	if state := cmd.ProcessState; state != nil {
-		exit = state.ExitCode()
-	}
-	// A strict dial's only proof is the endpoint's own word: the status line of
-	// a completed header block, kept however the transfer ended — it wins over
-	// the retry below and over silence. Nothing else answers it: not curl
-	// leaving 0, not the status curl -f complained about with no block in
-	// hand, not a byte of body.
+	// An answer is the endpoint's own word, whatever ended the transfer.
 	if p.strict {
-		if code = got.code; code != 0 {
-			return Reach{}, code, 0
+		if res.answered && res.status > 0 {
+			return Reach{}, res.status, 0
 		}
-	} else {
-		if err == nil {
-			return Reach{}, 0, 0
-		}
-		if exit == 22 || refused.MatchString(complaint.String()) {
-			return Reach{}, 0, 0 // an HTTP status is an answer
-		}
-		if m := bytesReceived.FindStringSubmatch(complaint.String()); m != nil && m[1] != "0" {
-			return Reach{}, 0, 0 // a slow answer is still an answer: the listing's own wait judges it
-		}
-		if got.count > 0 {
-			// the gateway had begun to answer — its headers are in hand — no matter
-			// whose timeout ended curl: ours, or its own with a count of zero body
-			// bytes (low speed, --max-time just beating the stop).
-			return Reach{}, 0, 0
-		}
-	}
-	// A stop that left the request less than half its window never gave it a
-	// fair hearing: the scheduler spent the rest before curl could run, so
-	// there is no evidence of silence to name. The launch goes on and the
-	// adapter's and listing's own bounds judge the route; naming the gateway
-	// dead here was the false timeout of a healthy endpoint under load — a
-	// loaded run measured a 136 ms start against a 142 ms window, the stop
-	// firing with 38 ms run and no answer (#935). The window is this dial's:
-	// a retry held by the same scheduler owes the probe no verdict either.
-	if killed && p.stopAt.Sub(requestStart) < p.stopAt.Sub(dialStart)/2 {
+	} else if res.answered {
 		return Reach{}, 0, 0
 	}
-	words := complaint.String()
-	if retryAfter && (exit == 28 || exit == -1) {
-		words = "" // the whole probe's wait counts, not one dial's curl count (#1021)
+	// A stop that left the request less than half its window never gave it a
+	// fair hearing: the scheduler spent the rest before the request could run,
+	// so there is no evidence of silence to name (#935).
+	if killed && p.stopAt.Sub(requestStart) < p.stopAt.Sub(p.start)/2 {
+		return Reach{}, 0, 0
 	}
-	why := whyUnreachableWithin(p.base, exit, words, p.now().Sub(p.start), p.via, p.bound+reachWaitDelay)
+	err := res.err
+	if killed && (err == nil || errors.Is(err, context.Canceled)) {
+		err = context.DeadlineExceeded
+	}
+	waited := p.now().Sub(p.start)
+	why := whyUnreachableWithin(p.base, err, waited, p.proxy, p.bound+reachGrace)
+	if why == "" {
+		return Reach{}, 0, 0
+	}
 	// A dial's own connect timeout spent the connect bound, not the promise:
 	// the second dial gets what the shared deadline still holds (#1021).
-	if !retryAfter && exit == 28 {
+	if !retryAfter && res.connectTimed && !killed {
 		again = reachRetryWindow(p.stopAt.Sub(p.now()), p.bound)
 	}
-	return Reach{Why: why, Waited: why != "" && (exit == 28 || exit == -1)}, 0, again
-}
-
-// httpBlocks counts stdout for the launch probe. For a strict probe it
-// also tracks complete header blocks without buffering header values.
-type httpBlocks struct {
-	keep  bool
-	count int64
-	code  int // last completed non-informational status
-
-	status     int // pending status; zero until the first line ends
-	inHeaders  bool
-	linePrefix [32]byte // enough for the HTTP version, status, and separator
-	prefixLen  int
-	lineLen    int
-}
-
-func (h *httpBlocks) Write(p []byte) (int, error) {
-	n := len(p)
-	h.count += int64(n)
-	if !h.keep {
-		return n, nil
-	}
-	for len(p) > 0 {
-		line, rest, ended := bytes.Cut(p, []byte("\n"))
-		// Beyond the prefix, only the distinction between an empty line
-		// and a header value matters, even across writes.
-		h.prefixLen += copy(h.linePrefix[h.prefixLen:], line)
-		h.lineLen = min(2, h.lineLen+len(line))
-		if !ended {
-			break
-		}
-		switch {
-		case !h.inHeaders:
-			h.status = statusLine(h.linePrefix[:h.prefixLen])
-			h.inHeaders = true
-		case h.lineLen == 0 || (h.lineLen == 1 && h.linePrefix[0] == '\r'):
-			if h.status >= 200 {
-				h.code = h.status
-			}
-			h.inHeaders = false
-		}
-		h.prefixLen, h.lineLen = 0, 0
-		p = rest
-	}
-	return n, nil
-}
-
-func statusLine(line []byte) int {
-	fields := bytes.Fields(line)
-	if len(fields) < 2 || len(fields[1]) != 3 {
-		return 0
-	}
-	switch string(fields[0]) {
-	case "HTTP/1.0", "HTTP/1.1", "HTTP/2", "HTTP/3":
-	default:
-		return 0
-	}
-	for _, digit := range fields[1] {
-		if digit < '0' || digit > '9' {
-			return 0
-		}
-	}
-	n, _ := strconv.Atoi(string(fields[1]))
-	if n < 100 || n > 599 {
-		return 0
-	}
-	return n
-}
-
-// seconds is a duration as curl's timeout flags spell it: "2", or "0.5".
-func seconds(d time.Duration) string {
-	return strconv.FormatFloat(d.Seconds(), 'f', -1, 64)
+	return Reach{Why: why, Waited: isTimeout(err)}, 0, again
 }
 
 // ProbeListing is the never-failing probe behind doctor's route checks and the
-// launch's native key check (#255): the body and the HTTP status, 000 when
-// nothing answered. Each header is sent as a curl -H argument, so a native
+// launch's native key check (#255): the body and the HTTP status, "000" when
+// nothing answered. Each header is sent as a request header, so a native
 // Anthropic check can ask for a version the way the launch route does.
 func ProbeListing(base, key string, headers ...string) (body, code string) {
 	body, code, _ = probeListing(base, key, false, headers)
@@ -687,34 +455,20 @@ func ProbeListingWhy(base, key string, headers ...string) (body, code, why strin
 }
 
 func probeListing(base, key string, name bool, headers []string) (body, code, why string) {
-	args := []string{"-sS", "--connect-timeout", "2", "--max-time", "5", "-w", `\n` + statusMarker + `%{http_code}`}
-	for _, h := range headers {
-		args = append(args, "-H", h)
-	}
-	var complaint strings.Builder
 	start := time.Now()
-	raw, err := curlKeyed(key, append(args, ctxwindow.APIURL(base, "/v1/models?limit=1000")), &complaint)
-	body, code = splitProbeAnswer(raw, err)
-	if name && ProbeVerdict(code) == ProbeSilent {
-		why = WhyUnreachable(base, exitOf(err), complaint.String(), time.Since(start))
+	res := nativeRequest{
+		URL:     listingURL(base),
+		Headers: listingHeaders(key, headers...),
+		connect: 2 * time.Second,
+		window:  5 * time.Second,
+	}.do(context.Background())
+	if res.answered && res.status > 0 {
+		return undisguise(string(res.body)), fmt.Sprintf("%03d", res.status), ""
 	}
-	return undisguise(body), code, why
-}
-
-// statusMarker is the sentinel the never-failing probes ask curl to append to
-// an answer: everything before it is the body, after it the HTTP status.
-const statusMarker = "__CCMORPH_STATUS__"
-
-// splitProbeAnswer splits a probe's raw answer at the status marker: the body
-// before it with its trailing newline trimmed, the HTTP status after it, "000"
-// when nothing answered or no marker came back. The verdict on that status is
-// ProbeVerdict's; the third answer this splitter once carried was read nowhere
-// (#516).
-func splitProbeAnswer(body string, err error) (payload, code string) {
-	if i := strings.LastIndex(body, statusMarker); err == nil && i >= 0 {
-		return strings.TrimSuffix(body[:i], "\n"), strings.TrimRight(body[i+len(statusMarker):], "\n")
+	if name {
+		why = WhyUnreachable(base, res.err, time.Since(start))
 	}
-	return "", "000"
+	return "", "000", why
 }
 
 // ProbeStatus is what a probe's HTTP status says about the credential it
@@ -748,4 +502,21 @@ func ProbeVerdict(code string) ProbeStatus {
 	default:
 		return ProbeOther
 	}
+}
+
+// probeStatusToken is the never-failing check of a Claude OAuth token: the
+// HTTP status of a Bearer-only listing request to Anthropic, "000" when nothing
+// answered. An x-api-key header is never sent, because the launch that spends
+// this token sends none.
+func probeStatusToken(token string) (code string) {
+	res := nativeRequest{
+		URL:     listingURL("https://api.anthropic.com"),
+		Headers: [][2]string{{"Authorization", "Bearer " + token}, {"anthropic-version", "2023-06-01"}},
+		connect: 2 * time.Second,
+		window:  5 * time.Second,
+	}.do(context.Background())
+	if res.answered && res.status > 0 {
+		return fmt.Sprintf("%03d", res.status)
+	}
+	return "000"
 }

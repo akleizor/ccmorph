@@ -3,11 +3,14 @@ package util
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/netroute"
 )
 
 // #563: the join this pin exercised is the one home now — these rows are
@@ -108,21 +111,14 @@ func TestEffectiveACWFollowsTheEnginesOrder(t *testing.T) {
 }
 
 // TestFetchLoopbackNoproxyArgs pins #1243: loopback targets (127/8, ::1,
-// localhost) always carry --noproxy * so curl never routes a local bridge (and
-// its key) through an ambient proxy, while non-loopback gateways keep their
-// proxy route.
+// localhost) always dial direct under an ambient proxy, while non-loopback
+// gateways keep their proxy route.
 func TestFetchLoopbackNoproxyArgs(t *testing.T) {
 	for _, k := range []string{"all_proxy", "ALL_PROXY", "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"} {
 		t.Setenv(k, "http://127.0.0.1:1")
 	}
-	hasNoproxy := func(args []string) bool {
-		for i := 0; i+1 < len(args); i++ {
-			if args[i] == "--noproxy" && args[i+1] == "*" {
-				return true
-			}
-		}
-		return false
-	}
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
 	for _, base := range []string{
 		"http://127.0.0.1:4100",
 		"http://127.42.0.1:4100",
@@ -130,18 +126,24 @@ func TestFetchLoopbackNoproxyArgs(t *testing.T) {
 		"http://localhost:4100",
 		"https://localhost.:4100",
 	} {
-		got := curlArgsFor(listingArgs(base, "--max-time", "20"))
-		if !hasNoproxy(got) {
-			t.Errorf("loopback base %q: curl args %q missing --noproxy *", base, got)
+		u, err := url.Parse(listingURL(base))
+		if err != nil {
+			t.Fatalf("loopback base %q: %v", base, err)
+		}
+		if proxy, err := netroute.Resolve(nil, os.Getenv, &url.URL{Scheme: u.Scheme, Host: u.Host}); err != nil || proxy != nil {
+			t.Errorf("loopback base %q: proxy %v err %v, want a direct dial", base, proxy, err)
 		}
 	}
 	for _, base := range []string{
 		"https://gateway.example.invalid",
 		"http://10.0.0.5:8080",
 	} {
-		got := curlArgsFor(listingArgs(base, "--max-time", "20"))
-		if hasNoproxy(got) {
-			t.Errorf("non-loopback base %q: curl args %q must not bypass ambient proxy", base, got)
+		u, err := url.Parse(listingURL(base))
+		if err != nil {
+			t.Fatalf("non-loopback base %q: %v", base, err)
+		}
+		if proxy, err := netroute.Resolve(nil, os.Getenv, &url.URL{Scheme: u.Scheme, Host: u.Host}); err != nil || proxy == nil {
+			t.Errorf("non-loopback base %q: proxy %v err %v, want the ambient proxy", base, proxy, err)
 		}
 	}
 }

@@ -22,6 +22,7 @@ import tempfile
 import unittest
 
 from support import HANG_TIMEOUT
+from httpstub import StubServer
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -490,17 +491,16 @@ class ConfigurationSaveTest(unittest.TestCase):
                                   'case "$1" in --help) exit 0 ;; esac\n'
                                   'touch "$HOME/claude-started"\n')
                 claude.chmod(0o755)
-                curl = home / 'bin/curl'
-                curl.write_text('#!/bin/sh\nfor a do case "$a" in *http_code*) '
-                                'echo 200; exit 0;; esac; done\nexit 1\n')
-                curl.chmod(0o755)
+                stub = StubServer()
+                self.addCleanup(stub.stop)
+                env = stub.apply({'HOME': str(home), 'PATH': f'{home}/bin:/usr/bin:/bin',
+                                  'LANG': 'C.UTF-8', 'XDG_CONFIG_HOME': str(home / '.config'),
+                                  'CCMORPH_STATE_DIR': launch['CCMORPH_STATE_DIR'],
+                                  'CCMORPH_LIB_DIR': str(ROOT / "lib"),
+                                  'PYTHONDONTWRITEBYTECODE': '1'})
                 run = subprocess.run(
                     [str(ROOT / "bin/ccmorph"), 'run', 'demo'],
-                    env={'HOME': str(home), 'PATH': f'{home}/bin:/usr/bin:/bin',
-                         'LANG': 'C.UTF-8', 'XDG_CONFIG_HOME': str(home / '.config'),
-                         'CCMORPH_STATE_DIR': launch['CCMORPH_STATE_DIR'],
-                         'CCMORPH_LIB_DIR': str(ROOT / "lib"),
-                         'PYTHONDONTWRITEBYTECODE': '1'},
+                    env=env,
                     stdin=subprocess.DEVNULL, text=True, capture_output=True,
                     timeout=HANG_TIMEOUT)
                 self.assertEqual(run.returncode, 1, run.stdout + run.stderr)

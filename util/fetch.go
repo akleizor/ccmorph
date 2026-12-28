@@ -1,13 +1,11 @@
 package util
 
 import (
-	"errors"
+	"context"
 	"io"
 	"net"
 	"net/url"
-	"os/exec"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -15,53 +13,58 @@ import (
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
+// listingURL is the one listing endpoint every reader asks: the largest page
+// at <base>/v1/models, so a route answers every reader of its listing with the
+// same body.
+func listingURL(base string) string {
+	return ctxwindow.APIURL(base, "/v1/models?limit=1000")
+}
+
 // LaunchListing is the per-launch /v1/models listing: GET <base>/v1/models?limit=1000
 // with x-api-key and Bearer headers, sending anthropic-version, the body
 // undisguised. ok is false on a non-2xx answer or nothing. The ambient HTTPS_PROXY
 // is honoured: it is how a bridge reaches a private endpoint.
 func LaunchListing(base, key string, maxSeconds int) (body string, ok bool) {
-	return fetchModels(key, io.Discard, "-sS", "-f", "--connect-timeout", "2", "--max-time", strconv.Itoa(maxSeconds),
-		ctxwindow.APIURL(base, "/v1/models?limit=1000"), "-H", "anthropic-version: 2023-06-01")
-}
-
-// listingArgs is the one curl line every listing fetch asks with: silent, failing
-// an HTTP error, the largest page, no anthropic-version (proxies disguise
-// non-Claude ids when they see it) — the shape `ccmorph models` reads, so a
-// route answers every reader of its listing with the same body. bounds are the
-// caller's own and sit before the URL.
-func listingArgs(base string, bounds ...string) []string {
-	args := append([]string{"-sS", "-f"}, bounds...)
-	return append(args, ctxwindow.APIURL(base, "/v1/models?limit=1000"))
+	raw, ok := listingBody(base, key, nil, 2*time.Second, time.Duration(maxSeconds)*time.Second, "anthropic-version: 2023-06-01")
+	if !ok || raw == "" {
+		return "", false
+	}
+	return undisguise(raw), true
 }
 
 // modelsListing is the listing `ccmorph models` and model-known read: no
-// anthropic-version (proxies disguise non-Claude ids when they see it). curl's
-// complaint goes to errw.
-func modelsListing(base, key string, errw io.Writer) (body string, ok bool) {
-	return fetchModels(key, errw, listingArgs(base, "--max-time", "20")...)
+// anthropic-version (proxies disguise non-Claude ids when they see it).
+func modelsListing(base, key string, _ io.Writer) (body string, ok bool) {
+	raw, ok := listingBody(base, key, nil, 2*time.Second, 20*time.Second)
+	if !ok || raw == "" {
+		return "", false
+	}
+	return undisguise(raw), true
 }
 
-// ModelsAnswerWhy is modelsListing for a person: curl's complaint is read,
-// never printed; status is the HTTP status the endpoint refused the request
-// with, 0 when nothing answered; and why, when nothing answered, is the cause
-// in plain words, "" when WhyUnreachable cannot name it (#260).
+// ModelsAnswerWhy is modelsListing for a person: status is the HTTP status the
+// endpoint refused the request with, 0 when nothing answered; and why, when
+// nothing answered, is the cause in plain words, "" when WhyUnreachable cannot
+// name it (#260).
 func ModelsAnswerWhy(base, key string) (body string, status int, why string, ok bool) {
 	return modelsAnswer(base, key, true)
 }
 
 func modelsAnswer(base, key string, name bool) (body string, status int, why string, ok bool) {
-	var complaint strings.Builder
 	start := time.Now()
-	raw, err := curlKeyed(key, listingArgs(base, "--max-time", "20"), &complaint)
-	if err == nil && raw != "" {
-		return undisguise(raw), 0, "", true
+	res := nativeRequest{URL: listingURL(base), Headers: keyedHeaders(key), connect: 2 * time.Second, window: 20 * time.Second}.
+		do(context.Background())
+	if res.err == nil && res.answered && res.status >= 200 && res.status < 400 && len(res.body) > 0 {
+		return undisguise(string(res.body)), 0, "", true
 	}
-	if m := refused.FindStringSubmatch(complaint.String()); m != nil {
-		status, _ = strconv.Atoi(m[1])
-		return "", status, "", false
+	if res.answered && res.status >= 400 {
+		return "", res.status, "", false
+	}
+	if res.answered && res.err == nil {
+		return "", 0, "", false
 	}
 	if name {
-		why = WhyUnreachable(base, exitOf(err), complaint.String(), time.Since(start))
+		why = WhyUnreachable(base, res.err, time.Since(start))
 	}
 	return "", 0, why, false
 }
@@ -70,57 +73,27 @@ func modelsAnswer(base, key string, name bool) (body string, status int, why str
 // with what that request met kept instead of asked again: body is the
 // undisguised listing, empty when none came back; status is the HTTP status
 // the endpoint refused the request with, 0 when the answer was not a refusal;
-// answered is whether any HTTP answer arrived. The status curl writes out is
-// the response's own word and is kept even when the transfer breaks after the
-// status line (exit 18, 56) or curl -f fails an HTTP error (exit 22), so a
-// body that did not arrive never turns an answer into silence. The flag is
-// the long --write-out with %{response_code}, not -w with %{http_code}: the
-// test stubs answer that shape as a status probe, and this is a listing.
+// answered is whether any HTTP answer arrived. A status the endpoint sent is
+// kept even when the transfer broke after the status line, so a body that did
+// not arrive never turns an answer into silence.
 func ListingReply(base, key string) (body string, status int, answered bool) {
-	var complaint strings.Builder
-	args := append(listingArgs(base, "--max-time", "20"), "--write-out", "\n"+statusMarker+"%{response_code}")
-	raw, err := curlKeyed(key, args, &complaint)
-	payload, code := splitListingReply(raw)
-	if err == nil {
-		return undisguise(payload), 0, true
+	res := nativeRequest{URL: listingURL(base), Headers: keyedHeaders(key), connect: 2 * time.Second, window: 20 * time.Second}.
+		do(context.Background())
+	if !res.answered {
+		return "", 0, false
 	}
-	if n, conv := strconv.Atoi(code); conv == nil && n != 0 {
-		// Something answered before curl gave up: a refused status is named,
-		// anything else is an answer whose listing did not arrive.
-		if n >= 400 {
-			status = n
-		}
-		return "", status, true
+	if res.err == nil && res.status >= 200 && res.status < 400 {
+		return undisguise(string(res.body)), 0, true
 	}
-	if m := refused.FindStringSubmatch(complaint.String()); m != nil {
-		status, _ = strconv.Atoi(m[1])
+	if res.status >= 400 {
+		status = res.status
 	}
-	var exit *exec.ExitError
-	return "", status, status != 0 || (errors.As(err, &exit) && exit.ExitCode() == 22)
-}
-
-// splitListingReply splits the listing answer at the status marker curl writes
-// out: the body before it, the HTTP status after it, "" when no marker came
-// back — a stub that never answered that shape, or a curl too old for it.
-func splitListingReply(raw string) (payload, code string) {
-	if i := strings.LastIndex(raw, statusMarker); i >= 0 {
-		return strings.TrimSuffix(raw[:i], "\n"), strings.TrimRight(raw[i+len(statusMarker):], "\n")
-	}
-	return raw, ""
-}
-
-func fetchModels(key string, errw io.Writer, curlArgs ...string) (string, bool) {
-	body, err := curlKeyed(key, curlArgs, errw)
-	if err != nil || body == "" {
-		return "", false
-	}
-	return undisguise(body), true
+	return "", status, true
 }
 
 // IsLoopbackURL reports whether raw parses as an http/https URL targeting this
-// machine's loopback (127.0.0.0/8, ::1, or localhost). curl does not exempt
-// numeric loopback from all_proxy/http_proxy, so curlFed bypasses ambient
-// proxies for these targets only (#1243).
+// machine's loopback (127.0.0.0/8, ::1, or localhost). Native calls bypass
+// ambient proxies for these targets only (#1243).
 func IsLoopbackURL(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -141,68 +114,7 @@ func IsLoopbackURL(raw string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func isLoopbackURL(raw string) bool { return IsLoopbackURL(raw) }
-
-// curlArgsFor prefixes args with `--noproxy *` when any URL argument targets
-// this machine's loopback, leaving non-loopback requests untouched so proxied
-// gateways keep using the ambient proxy (#1243).
-func curlArgsFor(args []string) []string {
-	for _, a := range args {
-		if isLoopbackURL(a) {
-			out := make([]string, 0, len(args)+2)
-			out = append(out, "--noproxy", "*")
-			return append(out, args...)
-		}
-	}
-	return args
-}
-
-// curlCmd is the one exec.Command("curl", ...) builder in the codebase:
-// credentials and proxy directives ride stdin (-K -), and any loopback target
-// in args carries --noproxy * so neither curlFed nor reachDial can route a
-// local bridge key through an ambient proxy (#1243, #1290).
-func curlCmd(config string, args []string) *exec.Cmd {
-	cmd := exec.Command("curl", append([]string{"-K", "-"}, curlArgsFor(args)...)...)
-	cmd.Stdin = strings.NewReader(config)
-	return cmd
-}
-
-// curlFed runs curl with a credential fed through its stdin config (-K -), so
-// a credential never appears on a command line.
-// shortcut: curl is the transport so the gateway test stubs keep answering; move to
-// net/http when those fixtures become a loopback server.
-func curlFed(config string, args []string, errw io.Writer) (string, error) {
-	cmd := curlCmd(config, args)
-	cmd.Stderr = errw
-	b, err := cmd.Output()
-	return string(b), err
-}
-
-// escCred escapes a credential for one line of curl's stdin config.
-func escCred(s string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`)
-}
-
-// curlKeyed sends both credential headers, because a gateway may take either.
-func curlKeyed(key string, args []string, errw io.Writer) (string, error) {
-	return curlFed(keyedConfig(key), args, errw)
-}
-
-// keyedConfig is the curl stdin config carrying both credential headers.
-func keyedConfig(key string) string {
-	esc := escCred(key)
-	return "header = \"x-api-key: " + esc + "\"\nheader = \"Authorization: Bearer " + esc + "\"\n"
-}
-
-// curlBearer sends only the Bearer header an OAuth token travels as.
-func curlBearer(token string, args []string, errw io.Writer) (string, error) {
-	return curlFed("header = \"Authorization: Bearer "+escCred(token)+"\"\n", args, errw)
-}
-
-var (
-	quotedDisguise = regexp.MustCompile(`"(claude-[^"]*-dd-[^"]+)"`)
-	refused        = regexp.MustCompile(`returned error: ([0-9]{3})`)
-)
+var quotedDisguise = regexp.MustCompile(`"(claude-[^"]*-dd-[^"]+)"`)
 
 // undisguise restores every quoted claude-<cover>-dd-<reversed> id to its real id.
 func undisguise(body string) string {
@@ -259,9 +171,9 @@ func ServedByListing(listing, want, mapJSON string) Served {
 }
 
 // listingFetch asks a route for the model listing a served judgement reads. ok
-// is false when no body came back — nothing answered, or an HTTP error curl -f
-// failed — which the judgement answers as ServedUnknown; a body that did come
-// back is the listing reader's to judge.
+// is false when no body came back — nothing answered, or an HTTP error — which
+// the judgement answers as ServedUnknown; a body that did come back is the
+// listing reader's to judge.
 type listingFetch func(base, key string) (body string, ok bool)
 
 // modelsListingFetch is the full listing `ccmorph models` reads, with its 20 s
@@ -270,15 +182,15 @@ func modelsListingFetch(base, key string) (string, bool) {
 	return modelsListing(base, key, io.Discard)
 }
 
-// boundedListingFetch asks the listing the models verb reads — the one curl
-// line listingArgs builds, so a route answers it with the body `ccmorph models`
-// prints — under the never-failing probe's bounds: 2 s to connect, 5 s whole,
-// so a route that will not answer cannot hold a caller past them (#449). curl
-// -f fails an HTTP error and passes anything else through for the listing's
-// reader to judge; the probe's own marker shape is not used here: it asks for a
-// status, and a status-only answer is not a listing.
+// boundedListingFetch asks the listing the models verb reads under the
+// never-failing probe's bounds: 2 s to connect, 5 s whole, so a route that
+// will not answer cannot hold a caller past them (#449).
 func boundedListingFetch(base, key string) (string, bool) {
-	return fetchModels(key, io.Discard, listingArgs(base, "--connect-timeout", "2", "--max-time", "5")...)
+	raw, ok := listingBody(base, key, nil, 2*time.Second, 5*time.Second)
+	if !ok || raw == "" {
+		return "", false
+	}
+	return undisguise(raw), true
 }
 
 // servedProbe is the shared prologue of the two served judgements: the

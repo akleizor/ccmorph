@@ -13,18 +13,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
+from httpstub import StubServer
 from support import HANG_TIMEOUT, LOOPBACK_SKIP, can_bind_loopback, stdin_a_terminal, wait_until
 
 ROOT = Path(__file__).resolve().parents[1]
 FZF = '#!/usr/bin/env python3\nimport sys\nsys.stdout.write(sys.stdin.read())\n'
 
-
-# The launch fetches /v1/models through curl; this one serves $LISTING.
-FAKE_CURL = r'''mkdir -p "$HOME/fakebin"
-printf '%s\n' '#!/bin/sh' 'printf "%s" "$LISTING"' > "$HOME/fakebin/curl"
-chmod +x "$HOME/fakebin/curl"
-export PATH="$HOME/fakebin:$PATH"
-'''
 
 def copied_lib(tmp_path):
     """A throwaway install root, so a test can stub one libexec program in place.
@@ -124,11 +118,33 @@ def ensure_compiled_core(root=ROOT, build_timeout=BUILD_TIMEOUT):
 ensure_compiled_core()
 
 
+_STUBS = []
+
+
+@pytest.fixture(autouse=True)
+def _stop_stubs():
+    yield
+    while _STUBS:
+        _STUBS.pop().stop()
+
+
 def setup(tmp_path, excluded):
+    stub = StubServer(rules={
+        'default': {
+            'status': 200,
+            'body': json.dumps({'data': [{'id': m} for m in IDS]}),
+            'content_type': 'application/json'},
+        # The catalogue is not this suite's subject: answer it with a refusal
+        # so a discovery pass ends at once.
+        'hosts': {'models.dev': {'status': 404, 'body': '{}'}},
+    })
+    _STUBS.append(stub)
     state = tmp_path / 'state'
     (state / 'profiles/demo').mkdir(parents=True)
     (state / 'demo.conf').write_text(
-        'type=apikey\napi_key=synthetic\nbase_url=https://api.anthropic.com\n'
+        'type=apikey\n'
+        'api_key=synthetic\n'
+        'base_url=https://api.anthropic.com\n'
         f'excluded_models={excluded}\n')
     bindir = tmp_path / 'bin'
     bindir.mkdir()
@@ -137,9 +153,9 @@ def setup(tmp_path, excluded):
                                   f'env > "{tmp_path}/claude.env"\n')
     for f in bindir.iterdir():
         f.chmod(0o755)
-    return state, {**os.environ, 'HOME': str(tmp_path), 'CCMORPH_STATE_DIR': str(state),
-                   'CCMORPH_LIB_DIR': str(ROOT / "lib"), 'PATH': f'{bindir}:{os.environ["PATH"]}',
-                   'LISTING': json.dumps({'data': [{'id': m} for m in IDS]})}
+    env = {**os.environ, 'HOME': str(tmp_path), 'CCMORPH_STATE_DIR': str(state),
+           'CCMORPH_LIB_DIR': str(ROOT / "lib"), 'PATH': f'{bindir}:{os.environ["PATH"]}'}
+    return state, stub.apply(env), stub
 
 
 IDS = ['blocked', 'allowed', 'future-model']
@@ -157,11 +173,11 @@ def zsh(script, env, stdin=subprocess.DEVNULL):
 
 
 def set_model_i(tmp_path, excluded):
-    state, env = setup(tmp_path, excluded)
+    state, env, _ = setup(tmp_path, excluded)
     # fzf stub echoes every row; the picker returns the first (sorted) one it was offered.
     # A pick needs a terminal (#725): stdin is a pty, stdout/stderr stay pipes.
     with stdin_a_terminal() as tty:
-        r = zsh(FAKE_CURL + 'ccmorph set demo model -i', env, stdin=tty)
+        r = zsh('ccmorph set demo model -i', env, stdin=tty)
     assert r.returncode == 0, r.stderr
     return (state / 'demo.conf').read_text()
 
@@ -175,8 +191,8 @@ def test_set_model_interactive_offers_everything_not_excluded(tmp_path):
 
 
 def test_launch_stops_when_exclusions_leave_no_rows(tmp_path):
-    state, env = setup(tmp_path, 'blocked,allowed,future-model')
-    r = zsh(FAKE_CURL + 'ccmorph run demo -p hi', env)
+    state, env, _ = setup(tmp_path, 'blocked,allowed,future-model')
+    r = zsh('ccmorph run demo -p hi', env)
     assert r.returncode != 0
     assert 'no cached or served picker models remain' in r.stderr
     assert '-p hi' not in claude_calls(tmp_path)
@@ -191,15 +207,11 @@ def test_run_on_a_silent_gateway_waits_then_exits_the_gateway_class(tmp_path):
     # crash — exit 1 with the "revise the list" message. A caller must be able
     # to tell the outage from a build crash: the run waits on the listing, and
     # if the gateway never answers, exits the retry-later class naming the route.
-    state, env = setup(tmp_path, 'blocked')
+    state, env, stub = setup(tmp_path, 'blocked')
     (state / 'profiles/demo/.claude.json').write_text(
         json.dumps({'additionalModelOptionsCache': []}))
-    dead = r'''mkdir -p "$HOME/fakebin"
-printf '%s\n' '#!/bin/sh' 'exit 7' > "$HOME/fakebin/curl"
-chmod +x "$HOME/fakebin/curl"
-export PATH="$HOME/fakebin:$PATH"
-'''
-    r = zsh(dead + 'ccmorph run demo -p hi', env)
+    stub.set_rules({'default': {'status': 200, 'body': ''}})
+    r = zsh('ccmorph run demo -p hi', env)
     assert 'no cached or served picker models remain' not in r.stderr
     assert "waiting for 'demo'" in r.stderr
     assert 'could not reach' in r.stderr
@@ -214,15 +226,14 @@ def test_run_on_a_200_error_body_exits_the_gateway_class(tmp_path):
     # missing data as an authoritative empty one, skipped the cache and died
     # with the "revise the list" config message. It must take the silence
     # route: the cache is judged, then the run exits 75 naming the route.
-    state, env = setup(tmp_path, 'blocked')
+    state, env, stub = setup(tmp_path, 'blocked')
     (state / 'profiles/demo/.claude.json').write_text(
         json.dumps({'additionalModelOptionsCache': []}))
-    erroring = r'''mkdir -p "$HOME/fakebin"
-printf '%s\n' '#!/bin/sh' 'printf "%s" "{\"error\":{\"message\":\"upstream is unwell\"}}"' > "$HOME/fakebin/curl"
-chmod +x "$HOME/fakebin/curl"
-export PATH="$HOME/fakebin:$PATH"
-'''
-    r = zsh(erroring + 'ccmorph run demo -p hi', env)
+    stub.set_rules({'default': {
+        'status': 200,
+        'body': json.dumps({'error': {'message': 'upstream is unwell'}}),
+        'content_type': 'application/json'}})
+    r = zsh('ccmorph run demo -p hi', env)
     assert 'no cached or served picker models remain' not in r.stderr
     assert 'could not reach' in r.stderr
     assert 'ccmorph doctor demo' in r.stderr
@@ -231,9 +242,8 @@ export PATH="$HOME/fakebin:$PATH"
 
 
 def test_launch_projects_filtered_rows_and_keeps_discovery_off(tmp_path):
-    state, env = setup(tmp_path, 'blocked')
-    env['HTTPS_PROXY'] = 'http://127.0.0.1:9'  # models.dev fails fast if reached
-    r = zsh(FAKE_CURL + 'ccmorph run demo -p hi', env)
+    state, env, _ = setup(tmp_path, 'blocked')
+    r = zsh('ccmorph run demo -p hi', env)
     assert r.returncode == 0, r.stderr
     assert '-p hi' in claude_calls(tmp_path)
     assert 'GATEWAY_MODEL_DISCOVERY' not in (tmp_path / 'claude.env').read_text()
@@ -265,14 +275,14 @@ def test_probe_model_interactive_honours_exclusions(tmp_path):
     server = HTTPServer(('127.0.0.1', 0), Gateway)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        state, env = setup(tmp_path, 'allowed')
+        state, env, _ = setup(tmp_path, 'allowed')
         conf = state / 'demo.conf'
         conf.write_text(''.join(
             f'base_url=http://127.0.0.1:{server.server_port}\n' if line.startswith('base_url=') else line
             for line in conf.read_text().splitlines(keepends=True)))
         env['HTTPS_PROXY'] = 'http://127.0.0.1:9'
         with stdin_a_terminal() as tty:
-            r = zsh(FAKE_CURL + 'ccmorph models probe demo --model -i', env, stdin=tty)
+            r = zsh('ccmorph models probe demo --model -i', env, stdin=tty)
         assert r.returncode == 0, r.stderr
         stored = json.loads((state / 'profiles/demo/models.json').read_text())
         assert stored['models'] == {'blocked': 128000}
