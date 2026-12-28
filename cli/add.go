@@ -59,6 +59,20 @@ func (l *launcher) add(args []string) int {
 		l.err("leftover private state for '" + name + "'; run ccmorph rm " + name + " to review and remove it, or choose another name")
 		return 1
 	}
+	rc := addWithSignIn(l, name)
+	if rc != 0 {
+		return rc
+	}
+	if active := filepath.Join(l.dir, "active"); !paths.Lexists(active) {
+		if atomicWrite(active, name+"\n") == nil {
+			fmt.Println(l.dim + "Default profile: " + name + " (first profile)" + l.reset)
+		}
+	}
+	fmt.Println("Next: ccmorph run " + name)
+	return 0
+}
+
+func addWithSignIn(l *launcher, name string) int {
 	providers, haveBridge := addProvidersIn(l.dir)
 	rows := "sub\tClaude account\tBrowser sign-in to your Claude account\n" +
 		"token\tClaude token\tPaste an sk-ant-oat01- token for scripts/CI\n" +
@@ -87,31 +101,20 @@ func (l *launcher) add(args []string) int {
 		return 1
 	}
 	kind, provider, _ := methodAction(choice, providers, haveBridge) // the menu guaranteed an answer
-	var rc int
 	switch kind {
 	case "sub":
-		rc = l.addSub(name)
+		return l.addSub(name)
 	case "token":
-		rc = l.addToken(name)
+		return l.addToken(name)
 	case "apikey":
-		rc = l.addAPIKey(name)
+		return l.addAPIKey(name)
 	case "more":
 		fmt.Println("Browser or device sign-in to " + browserLogins + " needs cliproxyapi.")
 		fmt.Println("Install it: " + adapter.ClipInstallStep() + ", then run: ccmorph add " + name)
 		return 1
 	default:
-		rc = l.addProvider(name, provider)
+		return l.addProvider(name, provider)
 	}
-	if rc != 0 {
-		return rc
-	}
-	if active := filepath.Join(l.dir, "active"); !paths.Lexists(active) {
-		if atomicWrite(active, name+"\n") == nil {
-			fmt.Println(l.dim + "Default profile: " + name + " (first profile)" + l.reset)
-		}
-	}
-	fmt.Println("Next: ccmorph run " + name)
-	return 0
 }
 
 // menuTryLimit is how many wrong answers a piped menu re-asks for before it

@@ -1,4 +1,4 @@
-package cli
+package gatewayd
 
 import (
 	"bufio"
@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -26,11 +27,31 @@ import (
 
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/agentproxy"
-	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
 )
+
+const testCoreVersion = "0.6.72-test"
+
+var testStateRoot string
+
+func TestMain(m *testing.M) {
+	bridge.SetCoreVersion(testCoreVersion)
+	bridge.SetGatewayHooks(adapter.GatewayHooks())
+	if lib, err := filepath.Abs("../../lib"); err == nil {
+		os.Setenv("CCMORPH_LIB_DIR", lib)
+	}
+	root, err := os.MkdirTemp("", "ccmorph-gatewayd-state-")
+	if err != nil {
+		panic(err)
+	}
+	testStateRoot = root
+	os.Setenv("XDG_STATE_HOME", root)
+	rc := m.Run()
+	_ = os.RemoveAll(root)
+	os.Exit(rc)
+}
 
 func writeGatewayConf(t *testing.T, state, name, body string) string {
 	t.Helper()
@@ -48,12 +69,12 @@ func TestDaemonSharesInstanceAcrossLeasesAndTracksOnlySessions(t *testing.T) {
 	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k\n")
 
 	var starts atomic.Int32
-	ds := newDaemonServer(state, profiles, true, nil)
+	ds := NewServer(state, profiles, true, nil)
 	ds.idleProfile = 50 * time.Millisecond
-	ds.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+	ds.SetStartInst(func(o adapter.InstanceOptions) (*adapter.Instance, error) {
 		starts.Add(1)
 		return &adapter.Instance{Profile: o.Profile, Port: 41234}, nil
-	}
+	})
 	if err := ds.StartControl(); err != nil {
 		t.Fatalf("StartControl: %v", err)
 	}
@@ -109,11 +130,11 @@ func TestDaemonConfChangeStartsFreshInstanceAndDrainsOld(t *testing.T) {
 
 	var nextPort atomic.Int32
 	nextPort.Store(42000)
-	ds := newDaemonServer(state, profiles, true, nil)
-	ds.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+	ds := NewServer(state, profiles, true, nil)
+	ds.SetStartInst(func(o adapter.InstanceOptions) (*adapter.Instance, error) {
 		p := int(nextPort.Add(1))
 		return &adapter.Instance{Profile: o.Profile, Port: p}, nil
-	}
+	})
 	if err := ds.StartControl(); err != nil {
 		t.Fatal(err)
 	}
@@ -143,11 +164,11 @@ func TestDaemonDrainHandsOverSocketWhileKeepingActiveLease(t *testing.T) {
 	_ = os.MkdirAll(profiles, 0o700)
 	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k\n")
 
-	ds1 := newDaemonServer(state, profiles, false, nil)
+	ds1 := NewServer(state, profiles, false, nil)
 	ds1.idleDaemon = 0
-	ds1.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+	ds1.SetStartInst(func(o adapter.InstanceOptions) (*adapter.Instance, error) {
 		return &adapter.Instance{Profile: o.Profile, Port: 43001}, nil
-	}
+	})
 	if err := ds1.StartControl(); err != nil {
 		t.Fatal(err)
 	}
@@ -159,21 +180,19 @@ func TestDaemonDrainHandsOverSocketWhileKeepingActiveLease(t *testing.T) {
 	}
 
 	if err := daemonclient.SendDaemonDrain(ds1.sockPath); err != nil {
-		t.Fatalf("sendDaemonDrain: %v", err)
+		t.Fatalf("SendDaemonDrain: %v", err)
 	}
-	// ds1 must still be alive because l1 is open, yet its socket is unlinked.
 	select {
 	case <-ds1.Done():
 		t.Fatal("ds1 exited while l1 was still active")
 	case <-time.After(60 * time.Millisecond):
 	}
 
-	// A replacement daemon binds the same socket path immediately.
-	ds2 := newDaemonServer(state, profiles, false, nil)
+	ds2 := NewServer(state, profiles, false, nil)
 	ds2.idleDaemon = 0
-	ds2.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+	ds2.SetStartInst(func(o adapter.InstanceOptions) (*adapter.Instance, error) {
 		return &adapter.Instance{Profile: o.Profile, Port: 43002}, nil
-	}
+	})
 	if err := ds2.StartControl(); err != nil {
 		t.Fatalf("ds2 StartControl: %v", err)
 	}
@@ -185,7 +204,6 @@ func TestDaemonDrainHandsOverSocketWhileKeepingActiveLease(t *testing.T) {
 	}
 	defer l2.Close()
 
-	// Closing l1 lets ds1 finish draining without removing ds2's socket.
 	l1.Close()
 	select {
 	case <-ds1.Done():
@@ -207,11 +225,11 @@ func TestDaemonHandoverDoesNotUnlinkReplacementSocket(t *testing.T) {
 			}
 			writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k\n")
 
-			ds1 := newDaemonServer(state, profiles, false, nil)
+			ds1 := NewServer(state, profiles, false, nil)
 			ds1.idleDaemon = 0
-			ds1.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+			ds1.SetStartInst(func(o adapter.InstanceOptions) (*adapter.Instance, error) {
 				return &adapter.Instance{Profile: o.Profile, Port: 43001}, nil
-			}
+			})
 			if err := ds1.StartControl(); err != nil {
 				t.Fatal(err)
 			}
@@ -227,18 +245,15 @@ func TestDaemonHandoverDoesNotUnlinkReplacementSocket(t *testing.T) {
 				defer l1.Close()
 			}
 
-			// Drain unlinks ds1's socket before closing its listener. Arrange the
-			// same handover window deterministically: ds1's old path is gone while
-			// its listener is still open, and ds2 binds the path in between.
 			if err := os.Remove(ds1.sockPath); err != nil {
 				t.Fatal(err)
 			}
 
-			ds2 := newDaemonServer(state, profiles, false, nil)
+			ds2 := NewServer(state, profiles, false, nil)
 			ds2.idleDaemon = 0
-			ds2.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+			ds2.SetStartInst(func(o adapter.InstanceOptions) (*adapter.Instance, error) {
 				return &adapter.Instance{Profile: o.Profile, Port: 43002}, nil
-			}
+			})
 			if err := ds2.StartControl(); err != nil {
 				t.Fatalf("ds2 StartControl: %v", err)
 			}
@@ -283,11 +298,11 @@ func TestDaemonAutoIdleExitsWhenZeroLeases(t *testing.T) {
 	_ = os.MkdirAll(profiles, 0o700)
 	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k\n")
 
-	ds := newDaemonServer(state, profiles, false, nil)
+	ds := NewServer(state, profiles, false, nil)
 	ds.idleDaemon = 200 * time.Millisecond
-	ds.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+	ds.SetStartInst(func(o adapter.InstanceOptions) (*adapter.Instance, error) {
 		return &adapter.Instance{Profile: o.Profile, Port: 44001}, nil
-	}
+	})
 	if err := ds.StartControl(); err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +310,7 @@ func TestDaemonAutoIdleExitsWhenZeroLeases(t *testing.T) {
 
 	lease, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 401, io.Discard)
 	if !ok {
-		t.Fatal("acquireDaemonLease failed")
+		t.Fatal("AcquireDaemonLease failed")
 	}
 	lease.Close()
 
@@ -329,13 +344,12 @@ func TestServeGatewayRoutesTranslatedProfileInProcessAndExposesDaemonSocket(t *t
 	tokFile := filepath.Join(t.TempDir(), "serve.token")
 	_ = os.WriteFile(tokFile, []byte("gw-secret\n"), 0o600)
 
-	l := &launcher{dir: state, profileDirs: profiles, libexec: t.TempDir()}
 	pr, pw := io.Pipe()
 	var stderr bytes.Buffer
 	stopCh := make(chan struct{})
 	done := make(chan int, 1)
 	go func() {
-		done <- l.serveIO([]string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
+		done <- ServeIO(state, profiles, filepath.Join(t.TempDir(), "ccmorph-core"), []string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
 		pw.Close()
 	}()
 	defer func() {
@@ -349,7 +363,6 @@ func TestServeGatewayRoutesTranslatedProfileInProcessAndExposesDaemonSocket(t *t
 	}
 	_, addr, _ := strings.Cut(strings.TrimSpace(readyLine), "addr=")
 
-	// 1. External gateway HTTP client hits /p/gw/v1/messages (in-process shim + translator).
 	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/p/gw/v1/messages",
 		strings.NewReader(`{"model":"demo-chat","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`))
 	req.Header.Set("Authorization", "Bearer gw-secret")
@@ -364,10 +377,9 @@ func TestServeGatewayRoutesTranslatedProfileInProcessAndExposesDaemonSocket(t *t
 		t.Fatalf("gateway status=%d body=%s stderr=%s", resp.StatusCode, string(body), stderr.String())
 	}
 
-	// 2. Local daemon control socket is owned by the exact same `ccmorph serve` process.
 	h, err := daemonclient.ProbeDaemonHealth(daemonclient.DaemonSocketPath(state))
 	if err != nil {
-		t.Fatalf("probeDaemonHealth: %v", err)
+		t.Fatalf("ProbeDaemonHealth: %v", err)
 	}
 	if !h.Supervised || h.PID != os.Getpid() {
 		t.Fatalf("unexpected daemon health: %+v", h)
@@ -380,16 +392,14 @@ func TestGatewayResolverCachesConfMetaPerStamp(t *testing.T) {
 	_ = os.MkdirAll(profiles, 0o700)
 	confPath := writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://api.anthropic.com\n"+"api_"+"key=k1\nmodel=claude-sonnet-5-5\n")
 
-	ds := newDaemonServer(state, profiles, true, nil)
+	ds := NewServer(state, profiles, true, nil)
 	defer ds.Close()
-	l := &launcher{dir: state, profileDirs: profiles, libexec: state}
-	resolve := ds.gatewayResolver(l)
+	resolve := ds.gatewayResolver(filepath.Join(state, "ccmorph-core"), os.DevNull, nil)
 
 	t1, err := resolve(agentproxy.Pick{Word: "gw"})
 	if err != nil || t1.Key != "k1" || t1.DefaultModel != "claude-sonnet-5-5" {
 		t.Fatalf("first resolve = (%+v, %v)", t1, err)
 	}
-	// Cached entry must be populated and reused when conf stamp is unchanged.
 	ds.mu.Lock()
 	firstMeta := ds.confMeta["gw"]
 	ds.mu.Unlock()
@@ -408,7 +418,6 @@ func TestGatewayResolverCachesConfMetaPerStamp(t *testing.T) {
 		t.Fatal("expected identical cached confMeta pointer when conf stamp is unchanged")
 	}
 
-	// Modifying conf updates stamp and refreshes cached metadata.
 	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://api.anthropic.com\n"+"api_"+"key=k2-longer\nmodel=claude-opus-5-5\n")
 	future := time.Now().Add(2 * time.Second)
 	_ = os.Chtimes(confPath, future, future)
@@ -431,409 +440,25 @@ func TestDaemonAcquireProfileRetriesDifferentModelAfterFailure(t *testing.T) {
 	_ = os.MkdirAll(profiles, 0o700)
 	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.example\n"+"api_"+"key=k1\n")
 
-	ds := newDaemonServer(state, profiles, true, nil)
+	ds := NewServer(state, profiles, true, nil)
 	defer ds.Close()
-	ds.startInst = func(opts adapter.InstanceOptions) (*adapter.Instance, error) {
+	ds.SetStartInst(func(opts adapter.InstanceOptions) (*adapter.Instance, error) {
 		if opts.Model == "bad-model" {
 			return nil, errors.New("model 'bad-model' is unusable")
 		}
 		return &adapter.Instance{Port: 43210}, nil
-	}
+	})
 
-	if _, _, err := ds.acquireProfile("gw", "bad-model", "session", 1); err == nil {
+	if _, _, err := ds.AcquireProfile("gw", "bad-model", "session", 1); err == nil {
 		t.Fatal("expected bad-model acquire to fail")
 	}
-	id, port, err := ds.acquireProfile("gw", "good-model", "session", 2)
+	id, port, err := ds.AcquireProfile("gw", "good-model", "session", 2)
 	if err != nil || port != "43210" {
 		t.Fatalf("good-model retry = (%d, %q, %v), want port 43210", id, port, err)
 	}
-	ds.releaseLease(id)
+	ds.ReleaseLease(id)
 }
 
-func TestDaemonAmbientProxyFingerprintTracksNoProxy(t *testing.T) {
-	t.Setenv("HTTP_PROXY", "http://user:secret@proxy.invalid:3128")
-	t.Setenv("NO_PROXY", "gateway.invalid")
-	fp1 := daemonclient.AmbientProxyFingerprint()
-	if strings.Contains(fp1, "secret") || strings.Contains(fp1, "gateway.invalid") {
-		t.Fatalf("fingerprint leaked raw env: %q", fp1)
-	}
-	t.Setenv("NO_PROXY", "")
-	fp2 := daemonclient.AmbientProxyFingerprint()
-	if fp1 == fp2 {
-		t.Fatalf("expected NO_PROXY change to change fingerprint, both = %q", fp1)
-	}
-}
-
-func TestAgentProxySurvivesServeRestartAndPortMove(t *testing.T) {
-	state := t.TempDir()
-	profiles := filepath.Join(state, "profiles")
-	if err := os.MkdirAll(profiles, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("CCMORPH_STATE_DIR", state)
-	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "")
-	t.Setenv("HTTPS_PROXY", "")
-	t.Setenv("https_proxy", "")
-	t.Setenv("HTTP_PROXY", "")
-	t.Setenv("http_proxy", "")
-	t.Setenv("NO_PROXY", "")
-	t.Setenv("no_proxy", "")
-	t.Setenv("NODE_EXTRA_CA_CERTS", "")
-	t.Setenv("ANTHROPIC_BASE_URL", "")
-	if err := router.SetEnabled(true); err != nil {
-		t.Fatal(err)
-	}
-
-	var reqCount atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/models"):
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"demo-chat","object":"model","supported_endpoints":["/v1/chat/completions"]}]}`))
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chat/completions"):
-			body, _ := io.ReadAll(r.Body)
-			if !strings.Contains(string(body), "hello-after-restart") && !strings.Contains(string(body), "hello-before-restart") {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = w.Write([]byte(`{"error":"missing prompt"}`))
-				return
-			}
-			reqCount.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","model":"demo-chat","choices":[{"index":0,"message":{"role":"assistant","content":"ok-turn"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":3}}`))
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer upstream.Close()
-
-	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url="+upstream.URL+"\napi_"+"key=k\nmodel=demo-chat\n")
-
-	// Start serve #1 owning daemon.sock.
-	ds1 := newDaemonServer(state, profiles, true, nil)
-	if err := ds1.StartControl(); err != nil {
-		t.Fatalf("ds1 StartControl: %v", err)
-	}
-	defer ds1.Close()
-
-	// Stand-in executable libexec/ccmorph-core path (not a #! script so acquireAdapterLease uses daemon.sock).
-	libexec := t.TempDir()
-	coreBin := filepath.Join(libexec, "ccmorph-core")
-	if err := os.WriteFile(coreBin, []byte("\x7fELF"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	l := &launcher{
-		dir:         state,
-		profileDirs: profiles,
-		libexec:     libexec,
-		launcherPID: 54321,
-	}
-	defer l.stopHelpers()
-
-	if !l.adapterStart("gw", "demo-chat") {
-		t.Fatal("adapterStart failed")
-	}
-	port1 := l.adapterPort
-	if port1 == "" {
-		t.Fatal("expected non-empty initial adapter port")
-	}
-
-	env := l.agentProxyEnv("gw", []string{
-		"ANTHROPIC_BASE_URL=http://127.0.0.1:" + port1,
-		"ANTHROPIC_API_KEY=k",
-	})
-	proxyBase, _ := envGet(env, "ANTHROPIC_BASE_URL")
-	if !strings.HasPrefix(proxyBase, "http://127.0.0.1:") || proxyBase == "http://127.0.0.1:"+port1 {
-		t.Fatalf("expected agent proxy base URL distinct from adapter port %s, got %q", port1, proxyBase)
-	}
-	bashEnvPath, _ := envGet(env, "CLAUDE_ENV_FILE")
-	if raw, err := os.ReadFile(bashEnvPath); err != nil || !strings.Contains(string(raw), "127.0.0.1:"+port1) {
-		t.Fatalf("initial bash-env.sh missing port1 %s: err=%v body=%q", port1, err, string(raw))
-	}
-
-	postTurn := func(prompt string) (int, string) {
-		t.Helper()
-		req, err := http.NewRequest(http.MethodPost, proxyBase+"/v1/messages",
-			strings.NewReader(`{"model":"demo-chat","max_tokens":32,"messages":[{"role":"user","content":"`+prompt+`"}]}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("x-api-key", "k")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("POST /v1/messages: %v", err)
-		}
-		defer resp.Body.Close()
-		b, _ := io.ReadAll(resp.Body)
-		return resp.StatusCode, string(b)
-	}
-
-	if status, body := postTurn("hello-before-restart"); status != http.StatusOK || !strings.Contains(body, "ok-turn") {
-		t.Fatalf("turn before restart: status=%d body=%s", status, body)
-	}
-
-	// Simulate ccmorph-serve restart (e.g. brew upgrade): ds1 shuts down, closing port1,
-	// and ds2 binds daemon.sock with zero pre-warmed profile instances. If the OS
-	// ever recycles port1 for ds2's first :0 listener, keep it open while allocating a
-	// distinct ephemeral port so port2 != port1 without binding a non-:0 port in tests.
-	ds1.Close()
-
-	ds2 := newDaemonServer(state, profiles, true, nil)
-	ds2.startInst = func(opts adapter.InstanceOptions) (*adapter.Instance, error) {
-		inst, err := adapter.StartInstance(opts)
-		if err == nil && strconv.Itoa(inst.Port) == port1 {
-			defer inst.Close()
-			return adapter.StartInstance(opts)
-		}
-		return inst, err
-	}
-	if err := ds2.StartControl(); err != nil {
-		t.Fatalf("ds2 StartControl: %v", err)
-	}
-	// Close ds2 via t.Cleanup (after defer l.stopHelpers()) so tearing down
-	// the server does not fire lease.lost into an active originWatch loop.
-	t.Cleanup(ds2.Close)
-
-	// Concurrent turns immediately after serve restart must all succeed without 502.
-	const workers = 4
-	errs := make(chan string, workers)
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			req, _ := http.NewRequest(http.MethodPost, proxyBase+"/v1/messages",
-				strings.NewReader(`{"model":"demo-chat","max_tokens":32,"messages":[{"role":"user","content":"hello-after-restart"}]}`))
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("x-api-key", "k")
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				errs <- err.Error()
-				return
-			}
-			b, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode != http.StatusOK || !strings.Contains(string(b), "ok-turn") {
-				errs <- resp.Status + ": " + string(b)
-			}
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	for msg := range errs {
-		t.Fatalf("turn after serve restart failed: %s", msg)
-	}
-
-	l.mu.Lock()
-	port2 := l.adapterPort
-	l.mu.Unlock()
-	if port2 == "" || port2 == port1 {
-		t.Fatalf("expected adapter port to move off %s, got %q", port1, port2)
-	}
-	if prof := daemonclient.DaemonSessionProfile(state, 54321); prof != "gw" {
-		t.Fatalf("restarted daemon missing re-acquired session lease for 54321: got %q, want gw", prof)
-	}
-	if h, err := daemonclient.ProbeDaemonHealth(ds2.sockPath); err != nil || h.Leases != 1 {
-		t.Fatalf("expected exactly 1 coalesced session lease on ds2, got health=%+v err=%v", h, err)
-	}
-	if raw, err := os.ReadFile(bashEnvPath); err != nil || !strings.Contains(string(raw), "127.0.0.1:"+port2) {
-		t.Fatalf("bash-env.sh not updated to port2 %s: err=%v body=%q", port2, err, string(raw))
-	}
-}
-
-func TestSubagentTargetEvictsWhenDaemonClosesInProcess(t *testing.T) {
-	state := t.TempDir()
-	profiles := filepath.Join(state, "profiles")
-	if err := os.MkdirAll(profiles, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("CCMORPH_STATE_DIR", state)
-	t.Setenv("HTTPS_PROXY", "")
-	t.Setenv("https_proxy", "")
-	t.Setenv("NO_PROXY", "")
-	t.Setenv("no_proxy", "")
-	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n")
-
-	libexec := t.TempDir()
-	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("\x7fELF"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	ds1 := newDaemonServer(state, profiles, true, nil)
-	ds1.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
-		return &adapter.Instance{Profile: o.Profile, Port: 45101}, nil
-	}
-	if err := ds1.StartControl(); err != nil {
-		t.Fatal(err)
-	}
-	defer ds1.Close()
-
-	l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launcherPID: 65432}
-	h := &agentHop{targets: map[string]*target{}}
-	defer h.stop()
-	resolve := h.resolver(l)
-
-	t1, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1"})
-	if err != nil || t1.Base.Host != "127.0.0.1:45101" {
-		t.Fatalf("first resolve = (%+v, %v), want 127.0.0.1:45101", t1, err)
-	}
-	t1.Release()
-
-	// Closing ds1 in-process keeps os.Getpid() alive; lease.Dead() must still
-	// notice the /lease stream EOF and re-resolve against ds2.
-	ds1.Close()
-	ds2 := newDaemonServer(state, profiles, true, nil)
-	ds2.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
-		return &adapter.Instance{Profile: o.Profile, Port: 45102}, nil
-	}
-	if err := ds2.StartControl(); err != nil {
-		t.Fatal(err)
-	}
-	defer ds2.Close()
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		t2, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1"})
-		if err == nil && t2.Base.Host == "127.0.0.1:45102" {
-			t2.Release()
-			return
-		}
-		if t2.Release != nil {
-			t2.Release()
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("cached subagent target did not evict after in-process daemon restart")
-}
-
-func TestDaemonCorePrefersStableBrewOptPath(t *testing.T) {
-	prefix := t.TempDir()
-	cellarLibexec := filepath.Join(prefix, "Cellar", "ccmorph", "0.6.67", "libexec", "libexec")
-	optLibexec := filepath.Join(prefix, "opt", "ccmorph", "libexec", "libexec")
-	if err := os.MkdirAll(cellarLibexec, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(optLibexec, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	optCore := filepath.Join(optLibexec, "ccmorph-core")
-	if err := os.WriteFile(optCore, []byte("\x7fELF"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if got := daemonCore(cellarLibexec); got != optCore {
-		t.Fatalf("daemonCore(cellar) = %q, want %q", got, optCore)
-	}
-	plain := t.TempDir()
-	wantPlain := filepath.Join(plain, "ccmorph-core")
-	if got := daemonCore(plain); got != wantPlain {
-		t.Fatalf("daemonCore(plain) = %q, want %q", got, wantPlain)
-	}
-}
-
-func TestProactiveOriginWatchUpdatesBashEnvWhileIdleAndRouterOff(t *testing.T) {
-	state := t.TempDir()
-	profiles := filepath.Join(state, "profiles")
-	if err := os.MkdirAll(profiles, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("CCMORPH_STATE_DIR", state)
-	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "")
-	t.Setenv("HTTPS_PROXY", "")
-	t.Setenv("https_proxy", "")
-	t.Setenv("NO_PROXY", "")
-	t.Setenv("no_proxy", "")
-
-	// Router explicitly OFF and no monthly_budget_usd: daemon-backed gateway
-	// sessions must still sit behind the lightweight session-local agent proxy.
-	if err := router.SetEnabled(false); err != nil {
-		t.Fatal(err)
-	}
-
-	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n")
-
-	libexec := t.TempDir()
-	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("\x7fELF"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	ds1 := newDaemonServer(state, profiles, true, nil)
-	ds1.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
-		return &adapter.Instance{Profile: o.Profile, Port: 46101}, nil
-	}
-	if err := ds1.StartControl(); err != nil {
-		t.Fatalf("ds1 StartControl: %v", err)
-	}
-	defer ds1.Close()
-
-	l := &launcher{
-		dir:         state,
-		profileDirs: profiles,
-		libexec:     libexec,
-		launcherPID: 61234,
-	}
-	defer l.stopHelpers()
-
-	if !l.adapterStart("gw", "demo-chat") {
-		t.Fatal("adapterStart failed")
-	}
-	env := l.agentProxyEnv("gw", []string{
-		"ANTHROPIC_BASE_URL=http://127.0.0.1:46101",
-		"ANTHROPIC_API_KEY=k",
-	})
-	proxyBase, _ := envGet(env, "ANTHROPIC_BASE_URL")
-	if !strings.HasPrefix(proxyBase, "http://127.0.0.1:") || proxyBase == "http://127.0.0.1:46101" {
-		t.Fatalf("router-off daemon gateway session bypassed agent proxy: base=%q", proxyBase)
-	}
-	bashEnvPath, _ := envGet(env, "CLAUDE_ENV_FILE")
-	if raw, err := os.ReadFile(bashEnvPath); err != nil || !strings.Contains(string(raw), "127.0.0.1:46101") {
-		t.Fatalf("initial bash-env.sh missing 46101: err=%v body=%q", err, string(raw))
-	}
-
-	// Simulate real launchd restart gap: ds1 shuts down, and ds2 starts 250ms later.
-	// Note libexec/ccmorph-core is a non-executable dummy ELF so if ensureDaemonRunning
-	// tried to spawn an orphan daemon instead of waiting for ds2, refresh would fail.
-	ds1.Close()
-	ds2 := newDaemonServer(state, profiles, true, nil)
-	ds2.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
-		return &adapter.Instance{Profile: o.Profile, Port: 46102}, nil
-	}
-	ds2Started := make(chan struct{})
-	go func() {
-		defer close(ds2Started)
-		time.Sleep(250 * time.Millisecond)
-		_ = ds2.StartControl()
-	}()
-	// Close ds2 after defer l.stopHelpers() and after StartControl finishes so
-	// neither originWatch nor the delayed StartControl races t.TempDir cleanup.
-	t.Cleanup(func() {
-		<-ds2Started
-		ds2.Close()
-	})
-
-	// Without sending ANY HTTP request (session completely idle), the proactive
-	// lease watcher must detect EOF, wait for ds2, re-acquire the lease, and
-	// update bash-env.sh to 46102 automatically.
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		if raw, err := os.ReadFile(bashEnvPath); err == nil && strings.Contains(string(raw), "127.0.0.1:46102") {
-			l.mu.Lock()
-			gotPort := l.adapterPort
-			l.mu.Unlock()
-			if gotPort == "46102" {
-				return
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	raw, _ := os.ReadFile(bashEnvPath)
-	t.Fatalf("idle bash-env.sh was not proactively updated to 46102: body=%q", string(raw))
-}
-
-// usageRowPath finds a usage row under the pinned state root whose content
-// contains needle. The needle is a response id no other test uses, so only a
-// row this test's own turn wrote can satisfy it — a row another test left in
-// the shared root answers no.
 func usageRowPath(root, needle string) (string, bool) {
 	usage := filepath.Join(root, "usage")
 	found := ""
@@ -849,19 +474,9 @@ func usageRowPath(root, needle string) (string, bool) {
 	return found, found != ""
 }
 
-// GH-2181: the in-process shim writes usage rows at paths.StateDir() —
-// $XDG_STATE_HOME/ccmorph, else ~/.local/state/ccmorph — which CCMORPH_STATE_DIR
-// never redirected. The daemon tests that served a turn appended their fixtures
-// to the operator's real usage ledger. The binary's TestMain pins the root;
-// this is that promise, served through the same gateway path that leaked: HOME
-// points at a temp dir so the fallback root this test would pollute is its own,
-// observable, and must stay empty.
 func TestDaemonTurnKeepsUsageRowsOutOfHomeState(t *testing.T) {
-	// The reviewed hole: a nonblank inherited XDG_STATE_HOME was kept as if it
-	// were a harness pin, but a live ledger and a scratch override look the
-	// same from here. The binary must own its root outright.
 	if got, want := paths.StateDir(), filepath.Join(testStateRoot, "ccmorph"); got != want {
-		t.Fatalf("GH-2181: this binary does not own its usage root: StateDir()=%s, TestMain pinned %s. An inherited XDG_STATE_HOME cannot be told apart from the operator's live ledger, so TestMain must pin a throwaway root unconditionally", got, want)
+		t.Fatalf("GH-2181: StateDir()=%s, TestMain pinned %s", got, want)
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -888,13 +503,12 @@ func TestDaemonTurnKeepsUsageRowsOutOfHomeState(t *testing.T) {
 	tokFile := filepath.Join(t.TempDir(), "serve.token")
 	_ = os.WriteFile(tokFile, []byte("gw-secret\n"), 0o600)
 
-	l := &launcher{dir: state, profileDirs: profiles, libexec: t.TempDir()}
 	pr, pw := io.Pipe()
 	var stderr bytes.Buffer
 	stopCh := make(chan struct{})
 	done := make(chan int, 1)
 	go func() {
-		done <- l.serveIO([]string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
+		done <- ServeIO(state, profiles, filepath.Join(t.TempDir(), "ccmorph-core"), []string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
 		pw.Close()
 	}()
 	defer func() {
@@ -922,8 +536,6 @@ func TestDaemonTurnKeepsUsageRowsOutOfHomeState(t *testing.T) {
 		t.Fatalf("gateway status=%d body=%s stderr=%s", resp.StatusCode, string(body), stderr.String())
 	}
 
-	// The row lands after the client has its bytes (server.go: the response is
-	// the product, the row is bookkeeping), so wait for the write.
 	root := paths.StateDir()
 	deadline := time.Now().Add(5 * time.Second)
 	rowPath := ""
@@ -946,25 +558,12 @@ func TestDaemonTurnKeepsUsageRowsOutOfHomeState(t *testing.T) {
 	}
 }
 
-// staleIdentity re-stamps a core identity with an mtime one hour in the past:
-// the same version and hash, strictly older than anything on disk now. It
-// makes a freshly started daemon look like one that survived an in-place
-// upgrade without inventing a second binary.
-func staleIdentity(t *testing.T, id string) string {
-	t.Helper()
-	parts := strings.Split(id, "|")
-	if len(parts) != 3 {
-		t.Fatalf("unexpected core identity %q", id)
-	}
-	return parts[0] + "|" + strconv.FormatInt(time.Now().Add(-time.Hour).UnixNano(), 10) + "|" + parts[2]
-}
-
 func TestDaemonHealthReportsBinaryIdentityAndOutdated(t *testing.T) {
 	state := t.TempDir()
 	profiles := filepath.Join(state, "profiles")
 	_ = os.MkdirAll(profiles, 0o700)
 
-	ds := newDaemonServer(state, profiles, false, nil)
+	ds := NewServer(state, profiles, false, nil)
 	defer ds.Close()
 
 	health := func() map[string]any {
@@ -982,18 +581,13 @@ func TestDaemonHealthReportsBinaryIdentityAndOutdated(t *testing.T) {
 	if got, _ := body["binary"].(string); got != bridge.CurrentCoreIdentity() {
 		t.Fatalf("health binary = %q, want current core identity %q", got, bridge.CurrentCoreIdentity())
 	}
-	if got, _ := body["version"].(string); got != Version {
-		t.Fatalf("health version = %q, want %q", got, Version)
+	if got, _ := body["version"].(string); got != testCoreVersion {
+		t.Fatalf("health version = %q, want %q", got, testCoreVersion)
 	}
 	if got, ok := body["outdated"].(bool); !ok || got {
 		t.Fatalf("an unreplaced daemon binary must answer outdated false, got %v", body["outdated"])
 	}
 
-	// A release upgrade landed at the daemon's own path: the file answers
-	// `--version` with a newer release than the daemon's captured identity.
-	// The file's mtime equals the identity's (it is the same file on disk —
-	// a stamp that only knows the running version would see a tie); only the
-	// release read off the binary can order these (GH-2209 refusal).
 	olderStart := strconv.FormatInt(time.Now().Add(-time.Hour).UnixNano(), 10)
 	setDaemon := func(id string, diskRelease string) {
 		t.Helper()
@@ -1003,34 +597,25 @@ func TestDaemonHealthReportsBinaryIdentityAndOutdated(t *testing.T) {
 		ds.mu.Unlock()
 	}
 
-	// Daemon at 0.6.73 started an hour ago; disk reports 0.6.74.
 	setDaemon("0.6.73|"+olderStart+"|cafe2468", "0.6.74")
 	body = health()
 	if got, ok := body["outdated"].(bool); !ok || !got {
-		t.Fatalf("a daemon whose path now holds a newer release must answer outdated true, got %v", body["outdated"])
+		t.Fatalf("newer release on disk must answer outdated true, got %v", body["outdated"])
 	}
 
-	// Disk reports an OLDER release written after start (a downgrade): the
-	// release order wins over the newer mtime, the daemon is current.
 	setDaemon("0.6.73|"+olderStart+"|cafe2468", "0.6.72")
 	body = health()
 	if got, ok := body["outdated"].(bool); !ok || got {
-		t.Fatalf("an older release on disk is not an upgrade, outdated must be false, got %v", body["outdated"])
+		t.Fatalf("older release on disk must answer outdated false, got %v", body["outdated"])
 	}
 
-	// Same release on disk, but the file was written after the daemon
-	// started (the test binary's mtime is newer than olderStart): within one
-	// release the order falls to mtime, so this rebuild is strictly newer.
 	setDaemon("0.6.73|"+olderStart+"|cafe2468", "0.6.73")
 	body = health()
 	if got, ok := body["outdated"].(bool); !ok || !got {
-		t.Fatalf("a same-release rebuild written after start orders newer by mtime, got %v", body["outdated"])
+		t.Fatalf("same-release rebuild written after start must answer outdated true, got %v", body["outdated"])
 	}
 }
 
-// TestDaemonHelperProcess acts as a stand-in `ccmorph-core daemon` child when
-// invoked by tests that exercise daemonclient.EnsureDaemonRunning -> StartControl across
-// a real process boundary (including CCMORPH_DAEMON_LOCK_FD inheritance).
 func TestDaemonHelperProcess(t *testing.T) {
 	if os.Getenv("CCMORPH_TEST_DAEMON_HELPER") != "1" {
 		return
@@ -1050,14 +635,14 @@ func TestDaemonHelperProcess(t *testing.T) {
 	profileDirs := fs.String("profile-dirs", "", "")
 	_ = fs.Parse(args[1:])
 
-	ds := newDaemonServer(*stateDir, *profileDirs, false, nil)
+	ds := NewServer(*stateDir, *profileDirs, false, nil)
 	if id := os.Getenv("CCMORPH_TEST_DAEMON_BIN_ID"); id != "" {
 		ds.binID = id
 	}
 	ds.idleDaemon = 5 * time.Second
-	ds.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+	ds.SetStartInst(func(o adapter.InstanceOptions) (*adapter.Instance, error) {
 		return &adapter.Instance{Profile: o.Profile, Port: 44302}, nil
-	}
+	})
 	if err := ds.StartControl(); err != nil {
 		fmt.Fprintf(os.Stderr, "helper StartControl: %v\n", err)
 		os.Exit(1)
@@ -1083,14 +668,13 @@ func TestAutoDaemonWithNoLeaseExits(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		ds := newDaemonServer(state, profiles, false, nil)
+		ds := NewServer(state, profiles, false, nil)
 		ds.idleDaemon = 100 * time.Millisecond
 		if err := ds.StartControl(); err != nil {
 			t.Fatalf("StartControl: %v", err)
 		}
 		defer ds.Close()
 
-		// Request a missing profile so no lease is ever granted.
 		lease, ok := daemonclient.AcquireDaemonLease("", state, profiles, "missing-prof", "m1", "session", 701, io.Discard)
 		if ok {
 			lease.Close()
@@ -1111,7 +695,7 @@ func TestAutoDaemonWithNoLeaseExits(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		ds := newDaemonServer(state, profiles, false, nil)
+		ds := NewServer(state, profiles, false, nil)
 		ds.idleDaemon = 100 * time.Millisecond
 		if err := ds.StartControl(); err != nil {
 			t.Fatalf("StartControl: %v", err)
@@ -1136,12 +720,12 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 			}
 			writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n")
 
-			ds := newDaemonServer(state, profiles, false, nil)
+			ds := NewServer(state, profiles, false, nil)
 			ds.idleDaemon = 15 * time.Millisecond
-			ds.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+			ds.SetStartInst(func(o adapter.InstanceOptions) (*adapter.Instance, error) {
 				time.Sleep(5 * time.Millisecond)
 				return &adapter.Instance{Profile: o.Profile, Port: 44301}, nil
-			}
+			})
 			if err := ds.StartControl(); err != nil {
 				t.Fatalf("round %d StartControl: %v", round, err)
 			}
@@ -1171,7 +755,6 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 					req.Header.Set("Content-Type", "application/json")
 					resp, err := (&http.Client{Transport: tr}).Do(req)
 					if err != nil {
-						// Socket already unlinked/closed by idle expire is valid.
 						return
 					}
 					defer resp.Body.Close()
@@ -1203,7 +786,6 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 						errCh <- fmt.Sprintf("round %d worker %d: unexpected 200 line %q err=%v", round, idx, string(line), err)
 						return
 					}
-					// Granted lease must NOT be killed mid-grant by expireIdleDaemon.
 					streamDone := make(chan struct{})
 					go func() {
 						_, _ = io.Copy(io.Discard, br)
@@ -1243,8 +825,6 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 		}
 		writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n")
 
-		// Tiny wrapper invoking this test binary's TestDaemonHelperProcess so
-		// EnsureDaemonRunning spawns a real replacement daemon inheriting fd 3.
 		helperCore := filepath.Join(t.TempDir(), "ccmorph-core-helper")
 		wrapper := "#!/bin/sh\nexec '" + os.Args[0] + "' -test.run=^TestDaemonHelperProcess$ -- \"$@\"\n"
 		if err := os.WriteFile(helperCore, []byte(wrapper), 0o700); err != nil {
@@ -1257,12 +837,12 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 			_ = daemonclient.SendDaemonDrain(daemonclient.DaemonSocketPath(state))
 		})
 
-		ds1 := newDaemonServer(state, profiles, false, nil)
+		ds1 := NewServer(state, profiles, false, nil)
 		ds1.binID = binID
 		ds1.idleDaemon = 25 * time.Millisecond
-		ds1.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+		ds1.SetStartInst(func(o adapter.InstanceOptions) (*adapter.Instance, error) {
 			return &adapter.Instance{Profile: o.Profile, Port: 44301}, nil
-		}
+		})
 		if err := ds1.StartControl(); err != nil {
 			t.Fatalf("ds1 StartControl: %v", err)
 		}
@@ -1319,14 +899,13 @@ func TestDaemonControlLockInheritsWithoutDeadlockAndSerializes(t *testing.T) {
 		}
 		defer syscall.Flock(int(parentLF.Fd()), syscall.LOCK_UN)
 
-		// Duplicate parent's flocked fd to simulate child inheritance via ExtraFiles.
 		dupFD, err := syscall.Dup(int(parentLF.Fd()))
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv(daemonclient.DaemonLockFDEnv, strconv.Itoa(dupFD))
 
-		ds := newDaemonServer(state, profiles, false, nil)
+		ds := NewServer(state, profiles, false, nil)
 		ds.idleDaemon = 0
 		if err := ds.StartControl(); err != nil {
 			_ = syscall.Close(dupFD)
@@ -1334,7 +913,6 @@ func TestDaemonControlLockInheritsWithoutDeadlockAndSerializes(t *testing.T) {
 		}
 		defer ds.Close()
 
-		// Env var must be cleared and child's dup fd must be closed.
 		if got := os.Getenv(daemonclient.DaemonLockFDEnv); got != "" {
 			t.Fatalf("%s not cleared after StartControl: %q", daemonclient.DaemonLockFDEnv, got)
 		}
@@ -1343,7 +921,6 @@ func TestDaemonControlLockInheritsWithoutDeadlockAndSerializes(t *testing.T) {
 			t.Fatalf("inherited lock fd %d was not closed by StartControl", dupFD)
 		}
 
-		// Parent must STILL hold LOCK_EX (child closed dupFD without LOCK_UN).
 		probeLF, err := os.OpenFile(lockPath, os.O_RDWR, 0o600)
 		if err != nil {
 			t.Fatal(err)
@@ -1371,7 +948,7 @@ func TestDaemonControlLockInheritsWithoutDeadlockAndSerializes(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		ds := newDaemonServer(state, profiles, true, nil)
+		ds := NewServer(state, profiles, true, nil)
 		started := make(chan error, 1)
 		go func() {
 			started <- ds.StartControl()
@@ -1413,7 +990,7 @@ func TestDaemonServeErrorLogsAndMarksClosed(t *testing.T) {
 
 	var logMu sync.Mutex
 	var logs bytes.Buffer
-	ds := newDaemonServer(state, profiles, true, func(format string, args ...any) {
+	ds := NewServer(state, profiles, true, func(format string, args ...any) {
 		logMu.Lock()
 		fmt.Fprintf(&logs, format+"\n", args...)
 		logMu.Unlock()
@@ -1423,7 +1000,6 @@ func TestDaemonServeErrorLogsAndMarksClosed(t *testing.T) {
 	}
 	defer ds.Close()
 
-	// Simulate an unexpected listener failure while neither draining nor closed.
 	ds.mu.Lock()
 	ln := ds.ln
 	ds.mu.Unlock()
@@ -1456,13 +1032,13 @@ func TestDaemonCloseGracefulShutdownAndTimeoutFallback(t *testing.T) {
 
 		entered := make(chan struct{})
 		release := make(chan struct{})
-		ds := newDaemonServer(state, profiles, true, nil)
+		ds := NewServer(state, profiles, true, nil)
 		ds.shutdownTimeout = 2 * time.Second
-		ds.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+		ds.SetStartInst(func(o adapter.InstanceOptions) (*adapter.Instance, error) {
 			close(entered)
 			<-release
 			return &adapter.Instance{Profile: o.Profile, Port: 44401}, nil
-		}
+		})
 		if err := ds.StartControl(); err != nil {
 			t.Fatal(err)
 		}
@@ -1497,7 +1073,6 @@ func TestDaemonCloseGracefulShutdownAndTimeoutFallback(t *testing.T) {
 			close(closed)
 		}()
 
-		// Close must wait for the in-flight handler instead of force-closing immediately.
 		select {
 		case <-closed:
 			t.Fatal("Close returned before in-flight handler finished graceful shutdown")
@@ -1536,13 +1111,13 @@ func TestDaemonCloseGracefulShutdownAndTimeoutFallback(t *testing.T) {
 		unblock := make(chan struct{})
 		defer close(unblock)
 
-		ds := newDaemonServer(state, profiles, true, nil)
+		ds := NewServer(state, profiles, true, nil)
 		ds.shutdownTimeout = 80 * time.Millisecond
-		ds.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+		ds.SetStartInst(func(o adapter.InstanceOptions) (*adapter.Instance, error) {
 			close(entered)
 			<-unblock
 			return &adapter.Instance{Profile: o.Profile, Port: 44402}, nil
-		}
+		})
 		if err := ds.StartControl(); err != nil {
 			t.Fatal(err)
 		}
@@ -1577,4 +1152,217 @@ func TestDaemonCloseGracefulShutdownAndTimeoutFallback(t *testing.T) {
 		}
 		<-clientDone
 	})
+}
+
+func TestDaemonHandlersValidationAndEvict(t *testing.T) {
+	state := t.TempDir()
+	profiles := filepath.Join(state, "profiles")
+	_ = os.MkdirAll(profiles, 0o700)
+	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k\n")
+
+	ds := NewServer(state, "", true, nil)
+	ds.SetStartInst(func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+		return &adapter.Instance{Profile: o.Profile, Port: 41111}, nil
+	})
+	if err := ds.StartControl(); err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Close()
+
+	// Duplicate supervised StartControl with same binary returns nil cleanly.
+	dsDup := NewServer(state, profiles, true, nil)
+	if err := dsDup.StartControl(); err != nil {
+		t.Fatalf("coexisting supervised StartControl: %v", err)
+	}
+	dsDup.Close()
+
+	// Method checks & bad requests on handlers.
+	rec := httptest.NewRecorder()
+	ds.handleEvict(rec, httptest.NewRequest(http.MethodGet, "/evict", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /evict status=%d, want 405", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	ds.handleEvict(rec, httptest.NewRequest(http.MethodPost, "/evict", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty POST /evict status=%d, want 400", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	ds.handleDrain(rec, httptest.NewRequest(http.MethodGet, "/drain", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /drain status=%d, want 405", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	ds.handleLease(rec, httptest.NewRequest(http.MethodGet, "/lease", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /lease status=%d, want 405", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	ds.handleLease(rec, httptest.NewRequest(http.MethodPost, "/lease", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty POST /lease status=%d, want 400", rec.Code)
+	}
+
+	// Acquire + evict via client endpoint.
+	id, port, err := ds.AcquireProfile("gw", "m1", "session", 1234)
+	if err != nil || port != "41111" {
+		t.Fatalf("AcquireProfile: (%d, %q, %v)", id, port, err)
+	}
+	daemonclient.EvictDaemonProfile(state, "gw")
+	ds.ReleaseLease(id)
+	ds.ReleaseLease(99999) // releasing unknown id is a no-op
+
+	// Invalid profile name rejected.
+	if _, _, err := ds.AcquireProfile("../bad", "m", "session", 1); err == nil {
+		t.Fatal("expected invalid profile name error")
+	}
+	// Refusal error surfaces refused=true in /lease NDJSON.
+	ds.SetStartInst(func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+		return nil, &adapter.RefusalError{Refused: true, Message: "refused by test"}
+	})
+	lease, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 555, io.Discard)
+	if ok || !lease.Refused {
+		t.Fatalf("expected refused lease, got ok=%v refused=%v", ok, lease.Refused)
+	}
+	// Zero port from startInst returns error.
+	ds.SetStartInst(func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+		return &adapter.Instance{Profile: o.Profile, Port: 0}, nil
+	})
+	if _, _, err := ds.AcquireProfile("gw", "m2", "session", 556); err == nil || !strings.Contains(err.Error(), "named no port") {
+		t.Fatalf("expected named no port error, got %v", err)
+	}
+}
+
+func TestRunDaemonFlagErrorAndIdleExit(t *testing.T) {
+	if rc := RunDaemon([]string{"--no-such-flag"}); rc != 2 {
+		t.Fatalf("RunDaemon bad flag rc=%d, want 2", rc)
+	}
+	state := t.TempDir()
+	done := make(chan int, 1)
+	go func() {
+		done <- RunDaemon([]string{"--state-dir", state, "--idle-seconds", "1"})
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	sockPath := daemonclient.DaemonSocketPath(state)
+	for time.Now().Before(deadline) {
+		if _, err := daemonclient.ProbeDaemonHealth(sockPath); err == nil {
+			_ = daemonclient.SendDaemonDrain(sockPath)
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	select {
+	case rc := <-done:
+		if rc != 0 {
+			t.Fatalf("RunDaemon rc=%d, want 0", rc)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunDaemon did not exit after drain")
+	}
+}
+
+func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
+	// servesProfileType & env helpers & nativeBase
+	for typ, want := range map[string]bool{"token": true, "apikey": true, "proxy": true, "provider": true, "sub": true, "bogus": false} {
+		if got := servesProfileType(typ); got != want {
+			t.Fatalf("servesProfileType(%q)=%v, want %v", typ, got, want)
+		}
+	}
+	if _, err := targetFromMeta(&cachedConfMeta{typ: "bogus"}); !errors.Is(err, errNotServed) {
+		t.Fatalf("targetFromMeta(bogus) err=%v, want errNotServed", err)
+	}
+	env := []string{"A=1", "B=2", "A=3"}
+	if v, ok := envGet(env, "A"); !ok || v != "3" {
+		t.Fatalf("envGet(A)=(%q,%v)", v, ok)
+	}
+	dropped := envDrop(append([]string(nil), env...), "A")
+	if len(dropped) != 1 || dropped[0] != "B=2" {
+		t.Fatalf("envDrop=%v", dropped)
+	}
+	if b, nat := nativeBase(""); !nat || b != "https://api.anthropic.com" {
+		t.Fatalf("nativeBase('')=(%q,%v)", b, nat)
+	}
+	if _, _, err := prepareGatewayTarget([]string{"ANTHROPIC_BASE_URL=://bad"}, agentproxy.Target{}, "p"); err == nil {
+		t.Fatal("expected invalid base URL error")
+	}
+	if got := adapterModelHint(agentproxy.Target{Base: anthropicURL, Tiers: map[string]string{"opus": "real-opus"}}, agentproxy.Pick{Word: "p", Model: "opus"}); got != "real-opus" {
+		t.Fatalf("adapterModelHint(opus)=%q, want real-opus", got)
+	}
+	if got := adapterModelHint(agentproxy.Target{Base: anthropicURL}, agentproxy.Pick{Word: "p", Model: "opus"}); got != "" {
+		t.Fatalf("adapterModelHint(unmapped tier)=%q, want empty", got)
+	}
+
+	// bridgeGone
+	if bridgeGone(nil) {
+		t.Fatal("bridgeGone(nil) must be false")
+	}
+	if bridgeGone(&bridge.SharedBridge{PID: strconv.Itoa(os.Getpid())}) {
+		t.Fatal("bridgeGone(self) must be false")
+	}
+
+	// subToken refresh path
+	reads := 0
+	authRan := false
+	tok, err := subToken(t.TempDir(), func(string) (string, string, error) {
+		reads++
+		if reads == 1 {
+			return "", "", errors.New("token expired")
+		}
+		return "fresh-tok", "", nil
+	}, func(ctx context.Context, dir string, args ...string) *exec.Cmd {
+		authRan = true
+		return exec.CommandContext(ctx, "true")
+	})
+	if err != nil || tok != "fresh-tok" || !authRan {
+		t.Fatalf("subToken refresh=(%q,%v) authRan=%v", tok, err, authRan)
+	}
+
+	// defaultClaudeAuthCtx builds command with CLAUDE_CONFIG_DIR
+	cmd := defaultClaudeAuthCtx(context.Background(), "/tmp/cfg", "status")
+	if !strings.Contains(strings.Join(cmd.Env, "\n"), "CLAUDE_CONFIG_DIR=/tmp/cfg") {
+		t.Fatalf("defaultClaudeAuthCtx missing CLAUDE_CONFIG_DIR: %v", cmd.Env)
+	}
+
+	// resolveNonGatewayTarget error cases & provider bridge path
+	if _, _, _, err := resolveNonGatewayTarget("token", nil, agentproxy.Target{}, "", "", "", "", "p", nil); err == nil {
+		t.Fatal("expected missing OAuth token error")
+	}
+	if _, _, _, err := resolveNonGatewayTarget("unknown", nil, agentproxy.Target{}, "", "", "", "", "p", nil); err == nil {
+		t.Fatal("expected unsupported type error")
+	}
+
+	// Provider bridge resolution with fake core & cliproxyapi
+	dir, libexec, bin := t.TempDir(), t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "auth", "prov"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeGatewayConf(t, dir, "prov", "type=provider\nprovider=antigravity\n")
+	sleeper := exec.Command("sleep", "60")
+	if err := sleeper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = sleeper.Process.Kill()
+		_ = sleeper.Wait()
+	})
+	core := filepath.Join(libexec, "ccmorph-core")
+	coreScript := "#!/bin/sh\n[ \"$2\" = bridge-start ] || exit 1\n" +
+		"printf 'PID=%s\\nPORT=4242\\nKEY=k-bridge\\nTMPDIR=%s\\n' '" + strconv.Itoa(sleeper.Process.Pid) + "' '" + libexec + "/ccmorph-bridge-x'\n"
+	if err := os.WriteFile(core, []byte(coreScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "cliproxyapi"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+	ds := NewServer(dir, filepath.Join(dir, "profiles"), true, nil)
+	defer ds.Close()
+	resolve := ds.gatewayResolver(core, os.DevNull, nil)
+	pt, err := resolve(agentproxy.Pick{Word: "prov"})
+	if err != nil || pt.Key != "k-bridge" || pt.Base.Host != "127.0.0.1:4242" {
+		t.Fatalf("provider resolve = (%+v, %v)", pt, err)
+	}
+	// Evicting nonGW marks entry evicted cleanly.
+	ds.Evict("prov")
 }

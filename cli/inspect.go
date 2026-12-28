@@ -37,9 +37,17 @@ func (l *launcher) inspect(args []string) int {
 	if !ok {
 		return 1
 	}
-	typ, base, tag := f["type"], f["base_url"], f["tag"]
-	pctConf := f["env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"]
+	printInspectHeader(l, name, active, f)
+	model, ok := printInspectDefaults(l, name, f)
+	if !ok || !printInspectWindow(l, name, model, f) {
+		return 1
+	}
+	printInspectLaunch(l, model, f)
+	return 0
+}
 
+func printInspectHeader(l *launcher, name, active string, f map[string]string) {
+	typ, base, tag := f["type"], f["base_url"], f["tag"]
 	head := l.bold + name + l.reset + "  " + l.dim + profile.KindLabel(typ, f["provider"])
 	if tag != "" {
 		head += " · " + tag
@@ -57,7 +65,10 @@ func (l *launcher) inspect(args []string) int {
 	if typ == "provider" {
 		grid(10, "bridge", bridge.BridgeDriverForIn(l.dir, f["provider"]).DisplayBinary())
 	}
+}
 
+func printInspectDefaults(l *launcher, name string, f map[string]string) (string, bool) {
+	typ, base := f["type"], f["base_url"]
 	// The conf's own model= line, already read above, is the row's value. The
 	// store is asked only when the conf is silent, because its get reads a
 	// genuinely different value: the merged default, which the shared settings
@@ -66,7 +77,7 @@ func (l *launcher) inspect(args []string) int {
 	if model == "" {
 		merged, rc := l.configStore("get", name, "model")
 		if rc != 0 {
-			return 1
+			return "", false
 		}
 		model = merged
 	}
@@ -86,7 +97,7 @@ func (l *launcher) inspect(args []string) int {
 
 	effort, rc := l.configStore("get", name, "effort")
 	if rc != 0 {
-		return 1
+		return "", false
 	}
 	if effort != "" {
 		grid(10, "effort", effort+"  "+l.dim+"profile default"+l.reset)
@@ -103,33 +114,41 @@ func (l *launcher) inspect(args []string) int {
 	if ex := f["excluded_models"]; ex != "" {
 		grid(10, "excluded", strings.ReplaceAll(ex, ",", ", ")+"  "+l.dim+"excluded_models — left out of every model picker"+l.reset)
 	}
+	return model, true
+}
 
+func printInspectWindow(l *launcher, name, model string, f map[string]string) bool {
 	// Window only when it is a probed fact about a routed model: an unprobed
 	// default is not reported as though it were measured.
-	if model != "" && (typ == "apikey" || typ == "provider") {
-		n, manual := envCeiling(f)
-		source := "manual (env.CLAUDE_CODE_MAX_CONTEXT_TOKENS)"
-		// A ceiling set by hand in the profile's env is the cap every model
-		// launches under — launch keeps it instead of deriving the window — so it
-		// is the window this line shows, named by its key: the count `ccmorph
-		// context` answers (#372).
-		if !manual {
-			rec := l.modelWindow(name, model)
-			if !rec.Unprobed {
-				n, source = rec.Window, windowLabel(rec)
-			}
-		}
-		if n > 0 {
-			pct, ok := l.effectivePct(name, pctConf)
-			if !ok {
-				return 1
-			}
-			grid(10, "window", ctxwindow.Commas(n)+"  "+l.dim+source+" · compaction target "+pct+"%"+l.reset)
-		} else {
-			grid(10, "window", l.dim+"unknown · compacts early to stay safe"+l.reset)
+	if model == "" || (f["type"] != "apikey" && f["type"] != "provider") {
+		return true
+	}
+	n, manual := envCeiling(f)
+	source := "manual (env.CLAUDE_CODE_MAX_CONTEXT_TOKENS)"
+	// A ceiling set by hand in the profile's env is the cap every model
+	// launches under — launch keeps it instead of deriving the window — so it
+	// is the window this line shows, named by its key: the count `ccmorph
+	// context` answers (#372).
+	if !manual {
+		rec := l.modelWindow(name, model)
+		if !rec.Unprobed {
+			n, source = rec.Window, windowLabel(rec)
 		}
 	}
+	if n > 0 {
+		pct, ok := l.effectivePct(name, f["env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"])
+		if !ok {
+			return false
+		}
+		grid(10, "window", ctxwindow.Commas(n)+"  "+l.dim+source+" · compaction target "+pct+"%"+l.reset)
+	} else {
+		grid(10, "window", l.dim+"unknown · compacts early to stay safe"+l.reset)
+	}
+	return true
+}
 
+func printInspectLaunch(l *launcher, model string, f map[string]string) {
+	typ, base := f["type"], f["base_url"]
 	if _, native := nativeBase(base); native {
 		grid(10, "protocol", "native Anthropic")
 	} else {
@@ -174,7 +193,6 @@ func (l *launcher) inspect(args []string) int {
 		// this profile does with no model saved.
 		fmt.Println("  " + l.dim + "launches as" + l.reset + "  claude " + l.dim + "(" + unsavedModelWords(typ, base) + ")" + l.reset)
 	}
-	return 0
 }
 
 // effectivePct is _ccm_effective_compaction_percent.

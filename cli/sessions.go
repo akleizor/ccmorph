@@ -207,64 +207,81 @@ func (l *launcher) discoverSessions() SessionsReport {
 	table := util.ProcessTable()
 	seenClaude := map[int]bool{}
 
-	// 1. Authoritative registry files written by this build's launchers.
-	if entries, err := os.ReadDir(l.sessionsDir()); err == nil {
-		for _, e := range entries {
-			if !strings.HasSuffix(e.Name(), ".json") {
-				continue
-			}
-			path := filepath.Join(l.sessionsDir(), e.Name())
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				continue
-			}
-			var rec sessionRecord
-			if json.Unmarshal(raw, &rec) != nil || rec.RelayPID <= 0 || rec.ClaudePID <= 0 {
-				continue
-			}
-			if !util.IsRelayChild(table, rec.RelayPID, rec.ClaudePID) {
-				continue
-			}
-			seenClaude[rec.ClaudePID] = true
-			sess := LiveSession{
-				SessionID: rec.SessionID,
-				RelayID:   rec.RelayID,
-				RelayPID:  rec.RelayPID,
-				ClaudePID: rec.ClaudePID,
-				Profile:   rec.Profile,
-				Version:   rec.Version,
-				Binary:    rec.Binary,
-				CanReload: true,
-				Private:   rec.Private,
-				CWD:       rec.CWD,
-				Flags:     rec.Flags,
-				StartedAt: rec.StartedAt,
-			}
-			cfgDir := rec.ConfigDir
-			if cfgDir == "" && rec.Profile != "" {
-				cfgDir = filepath.Join(l.profileDirs, rec.Profile)
-			}
-			if cs, ok := readClaudeSessionFile(cfgDir, rec.ClaudePID); ok {
-				if cs.SessionID != "" {
-					sess.SessionID = cs.SessionID
-				}
-				if cs.CWD != "" {
-					sess.CWD = cs.CWD
-				}
-				sess.Name = cs.Name
-				sess.Status = cs.Status
-				sess.StatusUpdatedAt = cs.StatusUpdatedAt
-				sess.ClaudeVersion = cs.Version
-				if sess.StartedAt == 0 && cs.StartedAt > 0 {
-					sess.StartedAt = cs.StartedAt / 1000
-				}
-			}
-			sess.Outdated = isSessionOutdated(sess.Version, sess.Binary, l.version, curBin, sess.CanReload)
-			report.Sessions = append(report.Sessions, sess)
-		}
-	}
+	// Registry records take precedence over legacy session files.
+	report.Sessions = appendRegisteredSessions(l, report.Sessions, table, seenClaude, curBin)
+	report.Sessions = appendLegacySessions(l, report.Sessions, table, seenClaude)
 
-	// 2. Legacy sessions launched by older ccmorph builds without a registry file.
+	sort.Slice(report.Sessions, func(i, j int) bool {
+		if report.Sessions[i].StartedAt != report.Sessions[j].StartedAt {
+			return report.Sessions[i].StartedAt < report.Sessions[j].StartedAt
+		}
+		return report.Sessions[i].ClaudePID < report.Sessions[j].ClaudePID
+	})
+	return report
+}
+
+func appendRegisteredSessions(l *launcher, sessions []LiveSession, table util.ProcTable, seenClaude map[int]bool, curBin string) []LiveSession {
+	entries, err := os.ReadDir(l.sessionsDir())
+	if err != nil {
+		return sessions
+	}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(l.sessionsDir(), e.Name())
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var rec sessionRecord
+		if json.Unmarshal(raw, &rec) != nil || rec.RelayPID <= 0 || rec.ClaudePID <= 0 {
+			continue
+		}
+		if !util.IsRelayChild(table, rec.RelayPID, rec.ClaudePID) {
+			continue
+		}
+		seenClaude[rec.ClaudePID] = true
+		sess := LiveSession{
+			SessionID: rec.SessionID,
+			RelayID:   rec.RelayID,
+			RelayPID:  rec.RelayPID,
+			ClaudePID: rec.ClaudePID,
+			Profile:   rec.Profile,
+			Version:   rec.Version,
+			Binary:    rec.Binary,
+			CanReload: true,
+			Private:   rec.Private,
+			CWD:       rec.CWD,
+			Flags:     rec.Flags,
+			StartedAt: rec.StartedAt,
+		}
+		cfgDir := rec.ConfigDir
+		if cfgDir == "" && rec.Profile != "" {
+			cfgDir = filepath.Join(l.profileDirs, rec.Profile)
+		}
+		if cs, ok := readClaudeSessionFile(cfgDir, rec.ClaudePID); ok {
+			if cs.SessionID != "" {
+				sess.SessionID = cs.SessionID
+			}
+			if cs.CWD != "" {
+				sess.CWD = cs.CWD
+			}
+			sess.Name = cs.Name
+			sess.Status = cs.Status
+			sess.StatusUpdatedAt = cs.StatusUpdatedAt
+			sess.ClaudeVersion = cs.Version
+			if sess.StartedAt == 0 && cs.StartedAt > 0 {
+				sess.StartedAt = cs.StartedAt / 1000
+			}
+		}
+		sess.Outdated = isSessionOutdated(sess.Version, sess.Binary, l.version, curBin, sess.CanReload)
+		sessions = append(sessions, sess)
+	}
+	return sessions
+}
+
+func appendLegacySessions(l *launcher, sessions []LiveSession, table util.ProcTable, seenClaude map[int]bool) []LiveSession {
 	type cfgRoot struct {
 		profile string
 		dir     string
@@ -326,17 +343,10 @@ func (l *launcher) discoverSessions() SessionsReport {
 				ClaudeVersion:   cs.Version,
 				StartedAt:       cs.StartedAt / 1000,
 			}
-			report.Sessions = append(report.Sessions, sess)
+			sessions = append(sessions, sess)
 		}
 	}
-
-	sort.Slice(report.Sessions, func(i, j int) bool {
-		if report.Sessions[i].StartedAt != report.Sessions[j].StartedAt {
-			return report.Sessions[i].StartedAt < report.Sessions[j].StartedAt
-		}
-		return report.Sessions[i].ClaudePID < report.Sessions[j].ClaudePID
-	})
-	return report
+	return sessions
 }
 
 func isSessionOutdated(ver, bin, curVer, curBin string, canReload bool) bool {
@@ -445,51 +455,9 @@ func (l *launcher) reload(args []string) int {
 		return 2
 	}
 
-	report := l.discoverSessions()
-	var match *LiveSession
-	for i := range report.Sessions {
-		s := &report.Sessions[i]
-		if (s.SessionID != "" && s.SessionID == target) || (s.RelayID != "" && s.RelayID == target) {
-			match = s
-			break
-		}
-	}
+	match := reloadTarget(l, target, ifIdle)
 	if match == nil {
-		l.err("no live ccmorph session matching '" + target + "'")
 		return 1
-	}
-	if match.Private {
-		l.err("cannot reload private session '" + target + "' (conversation is deleted on exit)")
-		return 1
-	}
-	if !match.CanReload || match.RelayID == "" {
-		l.err("session '" + target + "' was launched by an older ccmorph binary without in-place reload support; relaunch it manually")
-		return 1
-	}
-	if match.SessionID == "" {
-		l.err("session '" + target + "' has no Claude Code session id yet")
-		return 1
-	}
-	if ifIdle && match.Status != "idle" {
-		st := match.Status
-		if st == "" {
-			st = "unknown"
-		}
-		l.err("session '" + target + "' is not idle (status: " + st + ")")
-		return 1
-	}
-	if match.Profile != "" {
-		if !profile.ValidName(match.Profile) || !l.exists(match.Profile) {
-			l.err("profile '" + match.Profile + "' no longer exists")
-			return 1
-		}
-		f, ok := l.read(match.Profile)
-		if !ok {
-			return 1
-		}
-		if !l.hopCheck(match.Profile, f) {
-			return 1
-		}
 	}
 
 	signal := "profile=" + match.Profile + "\nsession=" + match.SessionID
@@ -532,6 +500,56 @@ func (l *launcher) reload(args []string) int {
 	}
 	fmt.Printf("%sReloading%s %s%s%s (%s)\n", l.accent, l.reset, l.bold, match.Profile, l.reset, match.SessionID)
 	return 0
+}
+
+func reloadTarget(l *launcher, target string, ifIdle bool) *LiveSession {
+	report := l.discoverSessions()
+	var match *LiveSession
+	for i := range report.Sessions {
+		s := &report.Sessions[i]
+		if (s.SessionID != "" && s.SessionID == target) || (s.RelayID != "" && s.RelayID == target) {
+			match = s
+			break
+		}
+	}
+	if match == nil {
+		l.err("no live ccmorph session matching '" + target + "'")
+		return nil
+	}
+	if match.Private {
+		l.err("cannot reload private session '" + target + "' (conversation is deleted on exit)")
+		return nil
+	}
+	if !match.CanReload || match.RelayID == "" {
+		l.err("session '" + target + "' was launched by an older ccmorph binary without in-place reload support; relaunch it manually")
+		return nil
+	}
+	if match.SessionID == "" {
+		l.err("session '" + target + "' has no Claude Code session id yet")
+		return nil
+	}
+	if ifIdle && match.Status != "idle" {
+		st := match.Status
+		if st == "" {
+			st = "unknown"
+		}
+		l.err("session '" + target + "' is not idle (status: " + st + ")")
+		return nil
+	}
+	if match.Profile != "" {
+		if !profile.ValidName(match.Profile) || !l.exists(match.Profile) {
+			l.err("profile '" + match.Profile + "' no longer exists")
+			return nil
+		}
+		f, ok := l.read(match.Profile)
+		if !ok {
+			return nil
+		}
+		if !l.hopCheck(match.Profile, f) {
+			return nil
+		}
+	}
+	return match
 }
 
 // execInstalled replaces this launcher process in-place with the currently

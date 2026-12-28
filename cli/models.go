@@ -50,6 +50,10 @@ func (l *launcher) models(args []string) int {
 	if l.noModelList(name) {
 		return 1
 	}
+	return listModels(l, name, mode)
+}
+
+func listModels(l *launcher, name, mode string) int {
 	// A provider profile has no key of its own: its listing is the bridge's,
 	// joined if one is up and started for this command alone otherwise, the
 	// same lifetime check gives a route.

@@ -116,8 +116,33 @@ def main() -> int:
     proxy_fp = ambient_proxy_fingerprint()
 
     lock = threading.Lock()
-    state = {"leases": 0, "sessions": {}, "draining": False, "idle_timer": None}
+    state = {"leases": 0, "sessions": {}, "draining": False, "idle_timer": None, "procs": set()}
     stop_event = threading.Event()
+
+    def stop_proc(p):
+        if p is None or p.poll() is not None:
+            return
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+        try:
+            p.wait(timeout=1.5)
+        except Exception:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+            try:
+                p.wait(timeout=1.0)
+            except Exception:
+                pass
 
     def schedule_idle_locked():
         t = state["idle_timer"]
@@ -230,7 +255,10 @@ def main() -> int:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     text=True,
+                    start_new_session=True,
                 )
+                with lock:
+                    state["procs"].add(proc)
                 port = ""
                 native = False
                 refused = False
@@ -289,16 +317,10 @@ def main() -> int:
                     except OSError:
                         break
             finally:
-                if proc is not None and proc.poll() is None:
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=2)
-                    except Exception:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
+                stop_proc(proc)
                 with lock:
+                    if proc is not None:
+                        state["procs"].discard(proc)
                     if session_key:
                         state["sessions"].pop(session_key, None)
                     state["leases"] = max(0, state["leases"] - 1)
@@ -327,6 +349,10 @@ def main() -> int:
     stop_event.wait()
     srv.shutdown()
     srv.server_close()
+    with lock:
+        live = list(state["procs"])
+    for p in live:
+        stop_proc(p)
     try:
         os.unlink(sock_path)
     except OSError:

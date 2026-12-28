@@ -89,58 +89,17 @@ func claudeSession(args []string, _ io.Reader, out, errw io.Writer) int {
 	} else {
 		entries = args[4:sep] // #137: a v0.4.4-or-earlier launcher sends them inline
 	}
-	tuning, profileKeys := strings.Fields(args[0]), strings.Fields(args[1])
-	clear := append(append([]string{"CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CONFIG_DIR",
-		"CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_SUBAGENT_MODEL"}, maskedKeys...),
-		append(strings.Fields(args[2]), strings.Fields(args[3])...)...)
-	for _, k := range strings.Fields(os.Getenv("CCMORPH_SET_ENV")) {
-		if slices.Contains(tuning, k) {
-			clear = append(clear, k)
-		}
-	}
-	for _, k := range profileKeys {
-		if !slices.Contains(tuning, k) {
-			clear = append(clear, k)
-		}
-	}
-	clear = append(clear, "CCMORPH_SET_ENV", "CCMORPH_AGENT_PROXY") // an outer session's agent proxy is not this one's
-	// `claude --bare` sets CLAUDE_CODE_SIMPLE in its own children; a nested launch
-	// must not inherit that session's value.
-	if os.Getenv("CLAUDE_CODE_CHILD_SESSION") == "1" {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		tbl := processTableWithin(ctx)
-		cancel()
-		clear = append(clear, childSessionEnvClear(tbl, os.Getpid()))
-	}
-	for _, k := range clear {
-		os.Unsetenv(k)
-	}
+	tuning := strings.Fields(args[0])
+	clearSessionEnv(tuning, args[1], args[2], args[3])
 	notice := os.Getenv("CCMORPH_NOTICE")
 	os.Unsetenv("CCMORPH_NOTICE")
 	runDir := os.Getenv("_CCMORPH_RUN_DIR")
 	os.Unsetenv("_CCMORPH_RUN_DIR")
 
-	rest, private := args[sep+1:], false
-	var setEnv []string
-	for _, kv := range entries {
-		k, v, ok := strings.Cut(kv, "=")
-		switch {
-		case slices.Contains(maskedKeys, k), budget.IsTicketBudgetEnv(k):
-		case kv == "CCMORPH_PRIVATE=1":
-			private = true
-		case k == "CCMORPH_SET_ENV":
-			setEnv = append(setEnv, strings.Fields(v)...)
-		case !ok || k == "" || strings.ContainsAny(k, "= \t\n"):
-			return 1
-		default:
-			os.Setenv(k, v)
-			if slices.Contains(tuning, k) {
-				setEnv = append(setEnv, k)
-			}
-		}
-	}
-	if len(setEnv) > 0 {
-		os.Setenv("CCMORPH_SET_ENV", strings.Join(setEnv, " "))
+	rest := args[sep+1:]
+	private, ok := applySessionEnv(entries, tuning)
+	if !ok {
+		return 1
 	}
 	bin, err := exec.LookPath("claude")
 	if err != nil {
@@ -164,6 +123,59 @@ func claudeSession(args []string, _ io.Reader, out, errw io.Writer) int {
 		return execErr(syscall.Exec(bin, append([]string{"claude"}, rest...), os.Environ()), errw)
 	}
 	return privateSession(bin, rest, runDir, say, errw)
+}
+
+func clearSessionEnv(tuning []string, profileKeys, launchKeys, backendKeys string) {
+	clear := append(append([]string{"CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CONFIG_DIR",
+		"CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_SUBAGENT_MODEL"}, maskedKeys...),
+		append(strings.Fields(launchKeys), strings.Fields(backendKeys)...)...)
+	for _, k := range strings.Fields(os.Getenv("CCMORPH_SET_ENV")) {
+		if slices.Contains(tuning, k) {
+			clear = append(clear, k)
+		}
+	}
+	for _, k := range strings.Fields(profileKeys) {
+		if !slices.Contains(tuning, k) {
+			clear = append(clear, k)
+		}
+	}
+	clear = append(clear, "CCMORPH_SET_ENV", "CCMORPH_AGENT_PROXY") // an outer session's agent proxy is not this one's
+	// `claude --bare` sets CLAUDE_CODE_SIMPLE in its own children; a nested launch
+	// must not inherit that session's value.
+	if os.Getenv("CLAUDE_CODE_CHILD_SESSION") == "1" {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		tbl := processTableWithin(ctx)
+		cancel()
+		clear = append(clear, childSessionEnvClear(tbl, os.Getpid()))
+	}
+	for _, k := range clear {
+		os.Unsetenv(k)
+	}
+}
+
+func applySessionEnv(entries, tuning []string) (private, ok bool) {
+	var setEnv []string
+	for _, kv := range entries {
+		k, v, ok := strings.Cut(kv, "=")
+		switch {
+		case slices.Contains(maskedKeys, k), budget.IsTicketBudgetEnv(k):
+		case kv == "CCMORPH_PRIVATE=1":
+			private = true
+		case k == "CCMORPH_SET_ENV":
+			setEnv = append(setEnv, strings.Fields(v)...)
+		case !ok || k == "" || strings.ContainsAny(k, "= \t\n"):
+			return false, false
+		default:
+			os.Setenv(k, v)
+			if slices.Contains(tuning, k) {
+				setEnv = append(setEnv, k)
+			}
+		}
+	}
+	if len(setEnv) > 0 {
+		os.Setenv("CCMORPH_SET_ENV", strings.Join(setEnv, " "))
+	}
+	return private, true
 }
 
 // envName is the shape of an environment variable name, the only key an inline
@@ -225,22 +237,10 @@ func privateSession(bin string, args []string, runDir string, say func(), errw i
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT)
 	real := os.Getenv("CLAUDE_CONFIG_DIR")
-	tmp, err := os.MkdirTemp(os.Getenv("TMPDIR"), "ccmorph-private.")
+	tmp, err := makePrivateSessionRoot(runDir)
 	if err != nil {
-		// runDir is the root the launch env file already fell back to (#112);
-		// without it a private session cannot start (#140).
-		run := runDir
-		if run == "" {
-			run = filepath.Join(ctxwindow.StateDir(), "run")
-		}
-		if mkErr := os.MkdirAll(run, 0o700); mkErr != nil {
-			fmt.Fprintln(errw, "ccmorph: private view:", err)
-			return 1
-		}
-		if tmp, err = os.MkdirTemp(run, "ccmorph-private."); err != nil {
-			fmt.Fprintln(errw, "ccmorph: private view:", err)
-			return 1
-		}
+		fmt.Fprintln(errw, "ccmorph: private view:", err)
+		return 1
 	}
 	defer os.RemoveAll(tmp)
 	view := filepath.Join(tmp, filepath.Base(real))
@@ -277,6 +277,27 @@ func privateSession(bin string, args []string, runDir string, say func(), errw i
 	if err := cmd.Start(); err != nil {
 		return execErr(err, errw)
 	}
+	writePrivateSessionOwner(tmp, cmd.Process.Pid)
+	return waitPrivateSession(cmd, sigs, errw)
+}
+
+func makePrivateSessionRoot(runDir string) (string, error) {
+	tmp, err := os.MkdirTemp(os.Getenv("TMPDIR"), "ccmorph-private.")
+	if err == nil {
+		return tmp, nil
+	}
+	// runDir is the root the launch env file already fell back to (#112);
+	// without it a private session cannot start (#140).
+	if runDir == "" {
+		runDir = filepath.Join(ctxwindow.StateDir(), "run")
+	}
+	if mkErr := os.MkdirAll(runDir, 0o700); mkErr != nil {
+		return "", err
+	}
+	return os.MkdirTemp(runDir, "ccmorph-private.")
+}
+
+func writePrivateSessionOwner(tmp string, pid int) {
 	// The sweep follows claude's pid, never this helper's: a SIGKILL can take
 	// this process while claude lives on, and the view must follow claude. A
 	// record that never lands — the write failed, or this process died in the
@@ -296,10 +317,13 @@ func privateSession(bin string, args []string, runDir string, say func(), errw i
 			Mode: 0o600,
 		})
 	}
-	if mark, ok := ProcStartToken(cmd.Process.Pid); ok {
+	if mark, ok := ProcStartToken(pid); ok {
 		writeRecord(privateOwnerStart, mark)
 	}
-	writeRecord(privateOwner, strconv.Itoa(cmd.Process.Pid))
+	writeRecord(privateOwner, strconv.Itoa(pid))
+}
+
+func waitPrivateSession(cmd *exec.Cmd, sigs <-chan os.Signal, errw io.Writer) int {
 	done := make(chan struct{})
 	go func() {
 		for {
@@ -313,7 +337,7 @@ func privateSession(bin string, args []string, runDir string, say func(), errw i
 			}
 		}
 	}()
-	err = cmd.Wait()
+	err := cmd.Wait()
 	close(done)
 	// Claude Code's exit line offers to resume; the view this return is about to
 	// remove is where that conversation lived, so the end must say so and leave

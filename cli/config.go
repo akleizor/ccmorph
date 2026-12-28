@@ -22,20 +22,28 @@ func (l *launcher) getSet(verb string, args []string) int {
 	if verb == "set" && len(args) > 3 {
 		return l.extraArg(verb, args[3])
 	}
-	at := func(i int) string {
-		if i < len(args) {
-			return args[i]
-		}
-		return ""
+	name, args, ok := resolveSettingProfile(l, verb, args)
+	if !ok {
+		return 1
 	}
+	return chooseSetting(l, verb, name, args)
+}
+
+func resolveSettingProfile(l *launcher, verb string, args []string) (string, []string, bool) {
 	// --json is a flag wherever it stands, so a leading one moves behind the
 	// profile slot before any word is read as a profile (#788).
 	jsonFirst := false
 	if verb == "get" {
 		args, jsonFirst = jsonLast(args)
 	}
-	name := at(0)
-	shorthand := settingWord(name) && !explicitKey(verb, at(1))
+	var name, key string
+	if len(args) > 0 {
+		name = args[0]
+	}
+	if len(args) > 1 {
+		key = args[1]
+	}
+	shorthand := settingWord(name) && !explicitKey(verb, key)
 	if shorthand {
 		// The documented shorthand: the usage line marks the profile optional
 		// (`set [profile] [model|effort] [value]`), so a leading model or effort
@@ -53,19 +61,26 @@ func (l *launcher) getSet(verb string, args []string) int {
 		}
 	}
 	if !l.requireProfile(&name, verb) {
-		return 1
+		return "", nil, false
 	}
 	// The chooser's pick takes args[0]'s place whether the menu ran or not —
 	// name is args[0] when it did not.
 	args = append([]string{name}, args[min(1, len(args)):]...)
-	key := at(1)
+	return name, args, true
+}
+
+func chooseSetting(l *launcher, verb, name string, args []string) int {
+	key := ""
+	if len(args) > 1 {
+		key = args[1]
+	}
 	pick := func(key string) (string, bool) {
 		if key == "model" {
 			return l.pickModelDefault(name)
 		}
 		return l.pickValue(key, name)
 	}
-	if verb == "set" && (key == "model" || key == "effort") && (len(args) == 2 || interactive(at(2))) {
+	if verb == "set" && (key == "model" || key == "effort") && (len(args) == 2 || (len(args) > 2 && interactive(args[2]))) {
 		v, ok := pick(key)
 		if !ok {
 			return 1
@@ -96,66 +111,17 @@ func (l *launcher) getSet(verb string, args []string) int {
 			args = append(args, v)
 		}
 	}
+	return applySetting(l, verb, name, key, args)
+}
+
+func applySetting(l *launcher, verb, name, key string, args []string) int {
 	// get is the one public read of a profile, so scripts never parse its .conf;
 	// --json adds the tier map ({alias: model}) a launch resolves.
 	if verb == "get" && key == "api_key" {
 		return l.revealCredential("get", name)
 	}
 	if verb == "get" && (key == "base_url" || key == "--json") {
-		f, ok := l.readRaw(name)
-		if !ok {
-			return 1
-		}
-		if key == "--json" {
-			// The object carries the profile's configuration, never its
-			// credential: a key or token here is one paste away from an issue,
-			// a CI log or shell history (#1281). Deliberate reveal is
-			// `get <profile> api_key`, warned on stderr.
-			out := map[string]any{"profile": name, "type": f["type"], "base_url": f["base_url"]}
-			if f["type"] == "provider" {
-				out["provider"] = f["provider"]
-				out["bridge"] = bridge.BridgeDriverForIn(l.dir, f["provider"]).DisplayBinary()
-			}
-			out["model"], _ = l.configStoreQ("get", name, "model")
-			out["effort"], _ = l.configStoreQ("get", name, "effort")
-			if b := strings.TrimSpace(f["monthly_budget_usd"]); b != "" {
-				out["monthly_budget_usd"] = b
-			}
-			// The tier map a launch serves, through resolveTier, so a caller that
-			// pins tiers (the Remote Control supervisor) reads them here rather
-			// than keeping a second copy that drifts. tiers_route carries only the
-			// profile's own conf-declared tier env values (no settings.json
-			// fallback), matching _route_env for provider edges.
-			tiers := map[string]string{}
-			tiersRoute := map[string]string{}
-			for _, tier := range modelid.TierWords {
-				if m, ok := resolveTier(tier,
-					func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
-					func(tier string) (string, bool) { return l.tierAlias(name, tier) }); ok {
-					tiers[tier] = m
-				}
-				if m := strings.TrimSpace(f["env."+modelid.TierEnvKey(tier)]); m != "" {
-					tiersRoute[tier] = m
-				}
-			}
-			out["tiers"] = tiers
-			out["tiers_route"] = tiersRoute
-			if raw := strings.TrimSpace(f["model_map"]); raw != "" {
-				var mm map[string]string
-				if json.Unmarshal([]byte(raw), &mm) == nil && len(mm) > 0 {
-					out["model_map"] = mm
-				}
-			}
-			b, _ := json.Marshal(out)
-			fmt.Println(string(b))
-			return 0
-		}
-		if f["base_url"] == "" {
-			say(name + ": no base_url — it connects to the provider directly")
-			return 0
-		}
-		fmt.Println(f["base_url"])
-		return 0
+		return getProfileDetails(l, name, key)
 	}
 	if key != "model" && key != "effort" && key != "monthly_budget_usd" {
 		if strings.EqualFold(key, "reasoning") {
@@ -167,41 +133,110 @@ func (l *launcher) getSet(verb string, args []string) int {
 		return 2
 	}
 	if verb == "get" {
-		if len(args) != 2 {
-			l.err("usage: " + usageLine("get"))
-			return 2
-		}
-		// The one conf validator every reader shares: a profile `list` would
-		// skip must not answer confidently here (GH-839).
-		if _, ok := l.readRaw(name); !ok {
-			return 1
-		}
-		out, rc := l.configStore("get", name, key)
-		if rc != 0 {
-			return rc
-		}
-		if out == "" {
-			// Unset is a real state, not a broken one (#268): say so on stderr
-			// and keep stdout empty — not even a newline — for scripts. The
-			// words after the dash are the shared unsaved-state words (#381):
-			// what a launch of this profile does with nothing saved.
-			switch key {
-			case "model":
-				typ, base := "", ""
-				if f, ok := l.readQuiet(name); ok {
-					typ, base = f["type"], f["base_url"]
-				}
-				say(name + ": no model saved — " + unsavedModelWords(typ, base))
-			case "monthly_budget_usd":
-				say(name + ": no monthly_budget_usd saved — spend is uncapped")
-			default:
-				say(name + ": no effort saved — " + unsavedEffortWords)
-			}
-			return 0
-		}
-		fmt.Println(out)
+		return getProfileSetting(l, name, key, args)
+	}
+	return setProfileSetting(l, name, key, args)
+}
+
+func getProfileDetails(l *launcher, name, key string) int {
+	f, ok := l.readRaw(name)
+	if !ok {
+		return 1
+	}
+	if key == "--json" {
+		printProfileJSON(l, name, f)
 		return 0
 	}
+	if f["base_url"] == "" {
+		say(name + ": no base_url — it connects to the provider directly")
+		return 0
+	}
+	fmt.Println(f["base_url"])
+	return 0
+}
+
+func printProfileJSON(l *launcher, name string, f map[string]string) {
+	// The object carries the profile's configuration, never its
+	// credential: a key or token here is one paste away from an issue,
+	// a CI log or shell history (#1281). Deliberate reveal is
+	// `get <profile> api_key`, warned on stderr.
+	out := map[string]any{"profile": name, "type": f["type"], "base_url": f["base_url"]}
+	if f["type"] == "provider" {
+		out["provider"] = f["provider"]
+		out["bridge"] = bridge.BridgeDriverForIn(l.dir, f["provider"]).DisplayBinary()
+	}
+	out["model"], _ = l.configStoreQ("get", name, "model")
+	out["effort"], _ = l.configStoreQ("get", name, "effort")
+	if b := strings.TrimSpace(f["monthly_budget_usd"]); b != "" {
+		out["monthly_budget_usd"] = b
+	}
+	// The tier map a launch serves, through resolveTier, so a caller that
+	// pins tiers (the Remote Control supervisor) reads them here rather
+	// than keeping a second copy that drifts. tiers_route carries only the
+	// profile's own conf-declared tier env values (no settings.json
+	// fallback), matching _route_env for provider edges.
+	tiers := map[string]string{}
+	tiersRoute := map[string]string{}
+	for _, tier := range modelid.TierWords {
+		if m, ok := resolveTier(tier,
+			func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
+			func(tier string) (string, bool) { return l.tierAlias(name, tier) }); ok {
+			tiers[tier] = m
+		}
+		if m := strings.TrimSpace(f["env."+modelid.TierEnvKey(tier)]); m != "" {
+			tiersRoute[tier] = m
+		}
+	}
+	out["tiers"] = tiers
+	out["tiers_route"] = tiersRoute
+	if raw := strings.TrimSpace(f["model_map"]); raw != "" {
+		var mm map[string]string
+		if json.Unmarshal([]byte(raw), &mm) == nil && len(mm) > 0 {
+			out["model_map"] = mm
+		}
+	}
+	b, _ := json.Marshal(out)
+	fmt.Println(string(b))
+}
+
+func getProfileSetting(l *launcher, name, key string, args []string) int {
+	if len(args) != 2 {
+		l.err("usage: " + usageLine("get"))
+		return 2
+	}
+	// The one conf validator every reader shares: a profile `list` would
+	// skip must not answer confidently here (GH-839).
+	if _, ok := l.readRaw(name); !ok {
+		return 1
+	}
+	out, rc := l.configStore("get", name, key)
+	if rc != 0 {
+		return rc
+	}
+	if out == "" {
+		// Unset is a real state, not a broken one (#268): say so on stderr
+		// and keep stdout empty — not even a newline — for scripts. The
+		// words after the dash are the shared unsaved-state words (#381):
+		// what a launch of this profile does with nothing saved.
+		switch key {
+		case "model":
+			typ, base := "", ""
+			if f, ok := l.readQuiet(name); ok {
+				typ, base = f["type"], f["base_url"]
+			}
+			say(name + ": no model saved — " + unsavedModelWords(typ, base))
+		case "monthly_budget_usd":
+			say(name + ": no monthly_budget_usd saved — spend is uncapped")
+		default:
+			say(name + ": no effort saved — " + unsavedEffortWords)
+		}
+		return 0
+	}
+	fmt.Println(out)
+	return 0
+}
+
+func setProfileSetting(l *launcher, name, key string, args []string) int {
 	if len(args) != 3 || args[2] == "" {
 		l.err("usage: " + usageLine("set"))
 		return 2
@@ -213,56 +248,17 @@ func (l *launcher) getSet(verb string, args []string) int {
 	defer release()
 	value := args[2]
 	clearBudget := key == "monthly_budget_usd" && (value == "0" || strings.EqualFold(value, "none") || strings.EqualFold(value, "off"))
-	// A set is judged on the conf it will leave behind: overwriting the one
-	// value the file refuses is the repair, and every other refusal still
-	// stands (GH-839).
-	if _, err := l.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) }); err != nil {
-		repairable := (key == "effort" && slices.Contains(profile.Efforts, value)) || key == "monthly_budget_usd"
-		if !repairable {
-			l.err(err.Error())
-			return 1
-		}
-		replacement := value
-		if clearBudget {
-			replacement = ""
-		}
-		if _, rerr := profile.ReadForSave(l.dir, name, true, profile.Defaults(), func(string) {}, map[string]string{key: replacement}); rerr != nil {
-			l.err(rerr.Error())
-			return 1
-		}
+	if !validateSettingSave(l, name, key, value, clearBudget) {
+		return 1
 	}
 	// unchecked is a save no listing vouched for, in the sentence that says so
 	// after the save stands; empty when the save was checked or none was asked
 	// for (the saved model kept, a native route, no key to ask with).
 	unchecked := ""
 	if key == "model" {
-		// A gateway that answers its listing knows what it serves: an id it does
-		// not serve is saved only when the person confirms it, because the
-		// alternative is a session that fails at its first message (#267). A
-		// listing that cannot be read adjudicates nothing, so the save proceeds —
-		// but says it went unchecked, the way the add says a key it could not ask
-		// about was not checked (gh728). The model already saved is not judged
-		// again: keeping it changes nothing (#279).
-		if f, ok := l.read(name); ok && value != l.accountModel(name) && f["type"] == "apikey" && !util.NativeBase(f["base_url"]) && strings.TrimSpace(f["api_key"]) != "" {
-			listing, status, answered := util.ListingReply(f["base_url"], f["api_key"])
-			shown := profile.RedactURL(f["base_url"])
-			switch {
-			case !answered:
-				unchecked = shown + " did not answer, so the model was not checked"
-			case status != 0:
-				unchecked = fmt.Sprintf("%s answered HTTP %d, so the model was not checked", shown, status)
-			default:
-				// An answer that is no listing (an empty 204, {}, a page, a
-				// malformed body) judged nothing: the save proceeds and says so (gh728).
-				if msg, refuse := util.ServedRefusal(listing, value, f["model_map"], name); refuse {
-					l.err(msg)
-					if uiConfirm("save '"+value+"' anyway?") != 0 {
-						return 1
-					}
-				} else if util.ServedByListing(listing, value, f["model_map"]) == util.ServedUnknown {
-					unchecked = shown + " answered without a usable model listing, so the model was not checked"
-				}
-			}
+		unchecked, ok = checkSettingModel(l, name, value)
+		if !ok {
+			return 1
 		}
 	}
 	set := l.storeArgs("set", name, "")
@@ -281,6 +277,65 @@ func (l *launcher) getSet(verb string, args []string) int {
 	if _, rc := l.runStore(set, os.Stderr); rc != 0 {
 		return 1
 	}
+	printSettingSaved(l, name, key, value, unchecked, clearBudget)
+	return 0
+}
+
+func validateSettingSave(l *launcher, name, key, value string, clearBudget bool) bool {
+	// A set is judged on the conf it will leave behind: overwriting the one
+	// value the file refuses is the repair, and every other refusal still
+	// stands (GH-839).
+	if _, err := l.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) }); err != nil {
+		repairable := (key == "effort" && slices.Contains(profile.Efforts, value)) || key == "monthly_budget_usd"
+		if !repairable {
+			l.err(err.Error())
+			return false
+		}
+		replacement := value
+		if clearBudget {
+			replacement = ""
+		}
+		if _, rerr := profile.ReadForSave(l.dir, name, true, profile.Defaults(), func(string) {}, map[string]string{key: replacement}); rerr != nil {
+			l.err(rerr.Error())
+			return false
+		}
+	}
+	return true
+}
+
+func checkSettingModel(l *launcher, name, value string) (unchecked string, ok bool) {
+	// A gateway that answers its listing knows what it serves: an id it does
+	// not serve is saved only when the person confirms it, because the
+	// alternative is a session that fails at its first message (#267). A
+	// listing that cannot be read adjudicates nothing, so the save proceeds —
+	// but says it went unchecked, the way the add says a key it could not ask
+	// about was not checked (gh728). The model already saved is not judged
+	// again: keeping it changes nothing (#279).
+	if f, ok := l.read(name); ok && value != l.accountModel(name) && f["type"] == "apikey" && !util.NativeBase(f["base_url"]) && strings.TrimSpace(f["api_key"]) != "" {
+		listing, status, answered := util.ListingReply(f["base_url"], f["api_key"])
+		shown := profile.RedactURL(f["base_url"])
+		switch {
+		case !answered:
+			unchecked = shown + " did not answer, so the model was not checked"
+		case status != 0:
+			unchecked = fmt.Sprintf("%s answered HTTP %d, so the model was not checked", shown, status)
+		default:
+			// An answer that is no listing (an empty 204, {}, a page, a
+			// malformed body) judged nothing: the save proceeds and says so (gh728).
+			if msg, refuse := util.ServedRefusal(listing, value, f["model_map"], name); refuse {
+				l.err(msg)
+				if uiConfirm("save '"+value+"' anyway?") != 0 {
+					return "", false
+				}
+			} else if util.ServedByListing(listing, value, f["model_map"]) == util.ServedUnknown {
+				unchecked = shown + " answered without a usable model listing, so the model was not checked"
+			}
+		}
+	}
+	return unchecked, true
+}
+
+func printSettingSaved(l *launcher, name, key, value, unchecked string, clearBudget bool) {
 	// stdout carries the value alone on its own line, for a script to capture.
 	// On the terminal the Saved sentence goes to, that line is an echo: a full
 	// terminal folds it into the sentence, as every picker folds its answer
@@ -290,7 +345,7 @@ func (l *launcher) getSet(verb string, args []string) int {
 			fmt.Fprintf(os.Stderr, "%sCleared%s %s %s %s(live)%s\n",
 				l.accent, l.reset, name, key, l.dim, l.reset)
 		}
-		return 0
+		return
 	}
 	shared := sameTerminal(os.Stdout, os.Stderr)
 	fold := shared && os.Getenv("TERM") != "dumb"
@@ -315,7 +370,6 @@ func (l *launcher) getSet(verb string, args []string) int {
 		// value alone, for the script that captured it (gh728).
 		say(name + ": saved unchecked — " + unchecked)
 	}
-	return 0
 }
 
 // config is `ccmorph config [profile]`: endpoint, credential and defaults in one
@@ -346,10 +400,10 @@ func (l *launcher) config(args []string) int {
 	if rc != 0 {
 		return 1
 	}
-	typ, endpoint := f["type"], f["base_url"]
-	credential := f["api_key"]
-	if credential == "" {
-		credential = f["token"]
+	typ := f["type"]
+	connection := configConnection{endpoint: f["base_url"], credential: f["api_key"]}
+	if connection.credential == "" {
+		connection.credential = f["token"]
 	}
 	model, rc := l.configStore("get", name, "model")
 	if rc != 0 {
@@ -359,78 +413,19 @@ func (l *launcher) config(args []string) int {
 	if rc != 0 {
 		return 1
 	}
-	section := "all"
-	if isTTY(0) {
-		section = "defaults"
-		if typ == "apikey" || typ == "token" {
-			rows := "defaults\tModel and effort\tDefaults for new sessions"
-			if typ == "apikey" {
-				rows += "\nconnection\tConnection\tEndpoint or API key"
-			} else {
-				rows += "\nconnection\tSign-in token\tReplace the stored token"
-			}
-			s, rc := uiSelect("native", "Settings — "+name, rows, "")
-			if rc != 0 {
-				return 1
-			}
-			section = s
-		}
-	}
-	if section != "defaults" && typ == "apikey" {
-		shown, _ := nativeBase(endpoint)
-		// The keep-current echo is a rendering, not the stored value: the
-		// masked line is shown and the answered line folds to a masked
-		// receipt, while an empty answer keeps the saved value verbatim
-		// (GH-1038).
-		answer, ok := l.configAskShown("Endpoint ["+shownEndpoint(shown)+"]: ", shownEndpoint)
-		if !ok {
-			return 1
-		}
-		if answer != "" {
-			endpoint = answer
-		}
-		f["base_url"] = endpoint
-		if endpoint != "" {
-			if err := profile.ValidateBaseURL("profile '"+name+"'", endpoint); err != nil {
-				l.err(err.Error())
-				return 1
-			}
-		}
-	}
-	credentialChanged := false
-	if section != "defaults" && (typ == "apikey" || typ == "token") {
-		replace := section == "connection"
-		if !replace {
-			yes, ok := l.configConfirm("Replace stored credential?")
-			if !ok {
-				return 1
-			}
-			replace = yes
-		}
-		if replace {
-			answer, ok := l.configAsk("Credential (hidden; Enter keeps current): ", true)
-			if !ok {
-				return 1
-			}
-			if answer != "" && answer != credential {
-				credential = answer
-				credentialChanged = true
-			}
-		}
-		if strings.ContainsAny(credential, "\r\n") {
-			l.err("credential contains CR/LF")
-			return 1
-		}
-		if typ == "apikey" {
-			f["api_key"] = credential
-		} else {
-			f["token"] = credential
-		}
+	if !editConfigConnection(l, name, typ, f, &connection) {
+		return 1
 	}
 	if err := profile.Validate(name, f); err != nil {
 		l.err(err.Error())
 		return 1
 	}
+	return saveProfileConfig(l, name, typ, model, effort, snapshot, connection)
+}
+
+func saveProfileConfig(l *launcher, name, typ, model, effort, snapshot string, connection configConnection) int {
+	section, endpoint, credential := connection.section, connection.endpoint, connection.credential
+	var ok bool
 	// Only a model the person answered, even the same id, is saved as theirs:
 	// keeping it (Enter, the Keep row, or a connection-only edit) leaves an
 	// imported model's model_source marker in place (#862).
@@ -456,7 +451,7 @@ func (l *launcher) config(args []string) int {
 	}
 	say("Model: " + valueOrUnsaved(model, "model", typ, endpoint) + " · Effort: " + valueOrUnsaved(effort, "effort", typ, endpoint))
 	save := l.storeArgs("configure", name, "")
-	change := util.StoreChange{Effort: effort, Snapshot: snapshot, Type: typ, Endpoint: endpoint, Credential: credential, KeepCredential: !credentialChanged}
+	change := util.StoreChange{Effort: effort, Snapshot: snapshot, Type: typ, Endpoint: endpoint, Credential: credential, KeepCredential: !connection.credentialChanged}
 	if !modelKept {
 		change.Model = model
 	}
@@ -466,4 +461,99 @@ func (l *launcher) config(args []string) int {
 	}
 	fmt.Println("Saved " + name + " (new sessions)")
 	return 0
+}
+
+type configConnection struct {
+	section, endpoint, credential string
+	credentialChanged             bool
+}
+
+func editConfigConnection(l *launcher, name, typ string, f map[string]string, connection *configConnection) bool {
+	section := "all"
+	if isTTY(0) {
+		section = "defaults"
+		if typ == "apikey" || typ == "token" {
+			rows := "defaults\tModel and effort\tDefaults for new sessions"
+			if typ == "apikey" {
+				rows += "\nconnection\tConnection\tEndpoint or API key"
+			} else {
+				rows += "\nconnection\tSign-in token\tReplace the stored token"
+			}
+			s, rc := uiSelect("native", "Settings — "+name, rows, "")
+			if rc != 0 {
+				return false
+			}
+			section = s
+		}
+	}
+	connection.section = section
+	var ok bool
+	if section != "defaults" && typ == "apikey" {
+		connection.endpoint, ok = configureEndpoint(l, name, connection.endpoint, f)
+		if !ok {
+			return false
+		}
+	}
+	if section != "defaults" && (typ == "apikey" || typ == "token") {
+		connection.credential, connection.credentialChanged, ok = configureCredential(l, section, typ, connection.credential, f)
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func configureEndpoint(l *launcher, name, endpoint string, f map[string]string) (string, bool) {
+	shown, _ := nativeBase(endpoint)
+	// The keep-current echo is a rendering, not the stored value: the
+	// masked line is shown and the answered line folds to a masked
+	// receipt, while an empty answer keeps the saved value verbatim
+	// (GH-1038).
+	answer, ok := l.configAskShown("Endpoint ["+shownEndpoint(shown)+"]: ", shownEndpoint)
+	if !ok {
+		return "", false
+	}
+	if answer != "" {
+		endpoint = answer
+	}
+	f["base_url"] = endpoint
+	if endpoint != "" {
+		if err := profile.ValidateBaseURL("profile '"+name+"'", endpoint); err != nil {
+			l.err(err.Error())
+			return "", false
+		}
+	}
+	return endpoint, true
+}
+
+func configureCredential(l *launcher, section, typ, credential string, f map[string]string) (string, bool, bool) {
+	credentialChanged := false
+	replace := section == "connection"
+	if !replace {
+		yes, ok := l.configConfirm("Replace stored credential?")
+		if !ok {
+			return "", false, false
+		}
+		replace = yes
+	}
+	if replace {
+		answer, ok := l.configAsk("Credential (hidden; Enter keeps current): ", true)
+		if !ok {
+			return "", false, false
+		}
+		if answer != "" && answer != credential {
+			credential = answer
+			credentialChanged = true
+		}
+	}
+	if strings.ContainsAny(credential, "\r\n") {
+		l.err("credential contains CR/LF")
+		return "", false, false
+	}
+	if typ == "apikey" {
+		f["api_key"] = credential
+	} else {
+		f["token"] = credential
+	}
+	return credential, credentialChanged, true
 }

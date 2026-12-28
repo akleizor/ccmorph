@@ -78,57 +78,11 @@ func (l *launcher) rm(args []string) int {
 	pdir, auth := filepath.Join(l.profileDirs, name), filepath.Join(l.dir, "auth", name)
 	live := paths.LiveLockPath(l.profileDirs, name)
 	if !l.exists(name) {
-		var leftover []string
-		for _, p := range []string{pdir, auth, live} {
-			if paths.Lexists(p) {
-				leftover = append(leftover, p)
-			}
-		}
-		if len(leftover) == 0 {
-			l.noProfile(name)
+		if !confirmProfileLeftovers(l, name, pdir, auth, live) {
 			return 1
 		}
-		fmt.Fprintf(os.Stderr, "Profile '%s' has no .conf. Remove leftover private state?\n  %s\nShared conversation history will be kept.\n", name, strings.Join(leftover, "\n  "))
-		if rc := uiConfirm("Remove these leftovers?"); rc != 0 {
-			// Esc at a terminal is already answered by the picker's own Cancelled
-			// line (rc 2), and a second line would make rm the one command that
-			// answers a leave twice. Answering No, or having no terminal to show
-			// the prompt on, still needs this line to say nothing was removed.
-			if rc != 2 || !isTTY(0) {
-				l.err("cancelled; nothing removed")
-			}
-			return 1
-		}
-	} else {
-		// The removal the help page caps with "This cannot be undone" must ask
-		// whoever runs rm, not only a terminal (#652): the same question the
-		// leftover branch above asks, answered off a terminal by one line of
-		// stdin exactly as every other [y/N] prompt is, defaulting to No like
-		// the guide says (docs/guide.md). Deleting on an unanswered prompt is
-		// not reachable (#724): a piped "n" is an answer of No, and a stdin
-		// that closes without one names the ways through instead of removing.
-		detail := "  " + l.conf(name)
-		if paths.Lexists(pdir) {
-			detail += "\n  " + pdir
-		}
-		if paths.Lexists(auth) {
-			detail += "\n  " + auth
-		}
-		fmt.Fprintf(os.Stderr, "Remove profile '%s', its saved credential and private sign-in state?\n%s\nShared conversation history will be kept. This cannot be undone.\n", name, detail)
-		if rc := uiConfirm("Remove this profile?"); rc != 0 {
-			switch {
-			case rc == 2 && !isTTY(0):
-				// The stdin closed without an answer and no terminal was
-				// there to show the prompt on: name both ways through (#724).
-				l.err("no answer to confirm; nothing removed — confirm in a terminal, or pipe the answer: printf 'y' | ccmorph rm " + name)
-			case rc != 2:
-				// A leave (rc 2) is already answered by the picker's own
-				// Cancelled line, as in the leftover branch; there is no
-				// second way to reach here with rc 2 on a terminal.
-				l.err("cancelled; nothing removed")
-			}
-			return 1
-		}
+	} else if !confirmProfileRemoval(l, name, pdir, auth) {
+		return 1
 	}
 	if !l.removeProfileDir(name) {
 		l.err("could not remove credential directory for '" + name + "'")
@@ -155,6 +109,10 @@ func (l *launcher) rm(args []string) int {
 	for _, p := range append(bridge.BridgeFiles(filepath.Join(l.dir, "auth"), name), util.AdapterFiles(filepath.Join(l.dir, "auth"), name)...) {
 		os.Remove(p)
 	}
+	return finishProfileRemoval(l, name)
+}
+
+func finishProfileRemoval(l *launcher, name string) int {
 	// The clear reads the active file's own content, not l.active(): that read
 	// refuses the legacy-length name a pre-#373 default can spell, and a refused
 	// read is an active file left naming a profile that no longer exists (#551).
@@ -180,6 +138,64 @@ func (l *launcher) rm(args []string) int {
 		l.err("default profile removed — set one: ccmorph use <profile>")
 	}
 	return 0
+}
+
+func confirmProfileLeftovers(l *launcher, name string, candidates ...string) bool {
+	var leftover []string
+	for _, p := range candidates {
+		if paths.Lexists(p) {
+			leftover = append(leftover, p)
+		}
+	}
+	if len(leftover) == 0 {
+		l.noProfile(name)
+		return false
+	}
+	fmt.Fprintf(os.Stderr, "Profile '%s' has no .conf. Remove leftover private state?\n  %s\nShared conversation history will be kept.\n", name, strings.Join(leftover, "\n  "))
+	if rc := uiConfirm("Remove these leftovers?"); rc != 0 {
+		// Esc at a terminal is already answered by the picker's own Cancelled
+		// line (rc 2), and a second line would make rm the one command that
+		// answers a leave twice. Answering No, or having no terminal to show
+		// the prompt on, still needs this line to say nothing was removed.
+		if rc != 2 || !isTTY(0) {
+			l.err("cancelled; nothing removed")
+		}
+		return false
+	}
+	return true
+}
+
+func confirmProfileRemoval(l *launcher, name, pdir, auth string) bool {
+	// The removal the help page caps with "This cannot be undone" must ask
+	// whoever runs rm, not only a terminal (#652): the same question the
+	// leftover branch above asks, answered off a terminal by one line of
+	// stdin exactly as every other [y/N] prompt is, defaulting to No like
+	// the guide says (docs/guide.md). Deleting on an unanswered prompt is
+	// not reachable (#724): a piped "n" is an answer of No, and a stdin
+	// that closes without one names the ways through instead of removing.
+	detail := "  " + l.conf(name)
+	if paths.Lexists(pdir) {
+		detail += "\n  " + pdir
+	}
+	if paths.Lexists(auth) {
+		detail += "\n  " + auth
+	}
+	fmt.Fprintf(os.Stderr, "Remove profile '%s', its saved credential and private sign-in state?\n%s\nShared conversation history will be kept. This cannot be undone.\n", name, detail)
+	if rc := uiConfirm("Remove this profile?"); rc != 0 {
+		switch {
+		case rc == 2 && !isTTY(0):
+			// The stdin closed without an answer and no terminal was
+			// there to show the prompt on: name both ways through (#724).
+			l.err("no answer to confirm; nothing removed — confirm in a terminal, or pipe the answer: printf 'y' | ccmorph rm " + name)
+		case rc != 2:
+			// A leave (rc 2) is already answered by the picker's own
+			// Cancelled line, as in the leftover branch; there is no
+			// second way to reach here with rc 2 on a terminal.
+			l.err("cancelled; nothing removed")
+		}
+		return false
+	}
+	return true
 }
 
 // removeProfileDir is _ccm_remove_profile_dir: history moves to native first.
@@ -272,16 +288,31 @@ func (l *launcher) mv(args []string) int {
 		l.err(caseClashMsg(to, twin))
 		return 1
 	}
+	if !moveProfileState(l, from, to) {
+		return 1
+	}
+	if util.KeychainRename(l.dir, from, to) != nil {
+		l.err("renamed, but '" + to + "' still reads its credential from the keychain item of '" + from + "'")
+	}
+	// The rename moved the conf and the keychain move may have rewritten it:
+	// a read of either name must see what mv left (GH-561).
+	delete(l.confReads, from)
+	delete(l.confReads, to)
+	fmt.Println(l.accent + "Renamed" + l.reset + " " + l.bold + from + l.reset + " → " + l.bold + to + l.reset)
+	return 0
+}
+
+func moveProfileState(l *launcher, from, to string) bool {
 	oldP, newP := filepath.Join(l.profileDirs, from), filepath.Join(l.profileDirs, to)
 	if paths.Lexists(newP) {
 		l.err("profile directory '" + to + "' already exists — remove it first")
-		return 1
+		return false
 	}
 	movedP := false
 	if paths.Lexists(oldP) {
 		if os.Rename(oldP, newP) != nil {
 			l.err("could not rename profile directory")
-			return 1
+			return false
 		}
 		movedP = true
 	}
@@ -320,15 +351,7 @@ func (l *launcher) mv(args []string) int {
 			os.Rename(newP, oldP)
 		}
 		l.err("could not rename profile")
-		return 1
+		return false
 	}
-	if util.KeychainRename(l.dir, from, to) != nil {
-		l.err("renamed, but '" + to + "' still reads its credential from the keychain item of '" + from + "'")
-	}
-	// The rename moved the conf and the keychain move may have rewritten it:
-	// a read of either name must see what mv left (GH-561).
-	delete(l.confReads, from)
-	delete(l.confReads, to)
-	fmt.Println(l.accent + "Renamed" + l.reset + " " + l.bold + from + l.reset + " → " + l.bold + to + l.reset)
-	return 0
+	return true
 }

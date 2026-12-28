@@ -22,6 +22,7 @@ import (
 	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -286,7 +287,7 @@ func (l *launcher) adapterStart(name, model string) bool {
 	if pid <= 0 {
 		pid = os.Getpid()
 	}
-	lease, ok := acquireAdapterLease(bin, l.dir, l.profileDirs, name, model, "session", pid, os.Stderr)
+	lease, ok := daemonclient.AcquireDaemonLease(bin, l.dir, l.profileDirs, name, model, "session", pid, os.Stderr)
 	if !ok {
 		if !lease.Refused {
 			if why := l.routeRefusal(name); why != "" {

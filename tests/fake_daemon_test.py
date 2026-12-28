@@ -90,7 +90,18 @@ def test_fake_daemon_serves_health_lease_and_drain(tmp_path):
         sess = json.loads(c.getresponse().read())
         c.close()
         assert sess["sessions"].get(str(os.getpid())) == "gw"
+        lease_resp.close()
         lease_conn.close()
+        # Closing the lease stream must reap the adapter child process promptly.
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(lr["pid"], 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(f"adapter child {lr['pid']} outlived closed lease")
 
         # 3. Native lease
         c = UnixHTTPConnection(str(sock_path))

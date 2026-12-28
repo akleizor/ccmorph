@@ -83,6 +83,10 @@ func (l *launcher) check(args []string) int {
 		l.err("profile '" + name + "' has type '" + typ + "', which check cannot ask")
 		return 2
 	}
+	return printCheckResult(l, name, model, asJSON, r)
+}
+
+func printCheckResult(l *launcher, name, model string, asJSON bool, r adapter.CheckResult) int {
 	if asJSON {
 		if err := json.NewEncoder(os.Stdout).Encode(r); err != nil {
 			l.err(err.Error())

@@ -38,7 +38,6 @@ const hopSlashFlag = "--slash"
 // profile it names the choices instead of restarting where it already is.
 func (l *launcher) hop(args []string) int {
 	session, relay := os.Getenv("CLAUDE_CODE_SESSION_ID"), os.Getenv("CCMORPH_RELAY_ID")
-	relayPID, _, _ := strings.Cut(relay, ".")
 	slash := len(args) > 0 && args[0] == hopSlashFlag
 	if slash {
 		args = args[1:]
@@ -94,6 +93,10 @@ func (l *launcher) hop(args []string) int {
 	if !ok {
 		return 1
 	}
+	return switchHopSession(l, name, current, session, relay, f, table)
+}
+
+func switchHopSession(l *launcher, name, current, session, relay string, f map[string]string, table util.ProcTable) int {
 	if session == "" {
 		l.err("not inside a Claude Code session")
 		return 1
@@ -117,6 +120,7 @@ func (l *launcher) hop(args []string) int {
 			" runs with private=1), so it cannot follow a switch")
 		return 1
 	}
+	relayPID, _, _ := strings.Cut(relay, ".")
 	relayN, err := strconv.Atoi(relayPID)
 	pid := 0
 	if err == nil {

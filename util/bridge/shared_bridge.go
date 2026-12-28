@@ -112,53 +112,15 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 		return nil, false, err
 	}
 	b.Users = users
-	var replacePID, replaceTmp string
 	stateDir := filepath.Dir(root)
-	confPath := filepath.Join(stateDir, name+".conf")
-	if raw, err := b.ReadRecord(); err == nil {
-		pid, port, key, tmp, ok := parseHandle(raw)
-		if ok {
-			if alive, argv, argvOK, coreID, hasCoreID := probeLiveBridge(stateDir, pid, port, key, tmp, held); alive {
-				// If the profile was reconfigured to a different bridge daemon
-				// (for example cliproxyapi <-> agy-serve), never silently join
-				// the old daemon: stop it when idle, or refuse while held.
-				if argvOK {
-					if wantProvider := ProviderOf(confPath); wantProvider != "" {
-						liveDriver := driverForArgvIn(stateDir, argv)
-						wantDriver := BridgeDriverForIn(stateDir, wantProvider)
-						if (liveDriver.Binary != wantDriver.Binary || liveDriver.provider != wantDriver.provider) && liveDriver.ownsArgv(argv, tmp) {
-							if held {
-								users.Close()
-								return nil, false, fmt.Errorf("profile '%s' now uses %s, while another session still holds its running %s bridge; quit that session first", name, wantDriver.DisplayBinary(), liveDriver.DisplayBinary())
-							}
-							stopIfOurs(stateDir, pid, tmp)
-							goto startFresh
-						}
-					}
-				}
-				driver, stale := staleDriver(argv, argvOK, port, tmp, confPath, coreID, hasCoreID, held)
-				// Exclusive refreshers must never overlap (#250). A supersedable
-				// daemon instead stays up until publication succeeds, then drains
-				// in-flight holders and self-retires even if the launcher dies.
-				if !stale {
-					b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
-					b.instanceUsers = util.LockInstanceUsers(tmp, BridgeHoldersPath(tmp))
-					return b, true, nil
-				}
-				if driver.replaceBeforeStart {
-					stopIfOurs(stateDir, pid, tmp)
-				} else if !held {
-					replacePID, replaceTmp = pid, tmp
-				}
-			} else {
-				stopIfOurs(stateDir, pid, tmp) // a stuck bridge would still refresh the token
-			}
-		} else if held {
-			users.Close()
-			return nil, false, fmt.Errorf("the bridge record %s cannot be read while another session of '%s' uses it; quit that session, or remove the file once none runs", base, name)
-		}
+	reused, replacePID, replaceTmp, err := b.reuseRecordedBridge(stateDir, name, held)
+	if err != nil {
+		users.Close()
+		return nil, false, err
 	}
-startFresh:
+	if reused {
+		return b, true, nil
+	}
 	pid, port, key, tmp, ok := start()
 	if !ok {
 		users.Close()
@@ -186,6 +148,57 @@ startFresh:
 		stopIfOurs(stateDir, replacePID, replaceTmp)
 	}
 	return b, true, nil
+}
+
+func (b *SharedBridge) reuseRecordedBridge(stateDir, name string, held bool) (reused bool, replacePID, replaceTmp string, err error) {
+	confPath := filepath.Join(stateDir, name+".conf")
+	raw, err := b.ReadRecord()
+	if err != nil {
+		return false, "", "", nil
+	}
+	pid, port, key, tmp, ok := parseHandle(raw)
+	if !ok {
+		if held {
+			return false, "", "", fmt.Errorf("the bridge record %s cannot be read while another session of '%s' uses it; quit that session, or remove the file once none runs", b.State, name)
+		}
+		return false, "", "", nil
+	}
+	alive, argv, argvOK, coreID, hasCoreID := probeLiveBridge(stateDir, pid, port, key, tmp, held)
+	if !alive {
+		stopIfOurs(stateDir, pid, tmp) // a stuck bridge would still refresh the token
+		return false, "", "", nil
+	}
+	// If the profile was reconfigured to a different bridge daemon
+	// (for example cliproxyapi <-> agy-serve), never silently join
+	// the old daemon: stop it when idle, or refuse while held.
+	if argvOK {
+		if wantProvider := ProviderOf(confPath); wantProvider != "" {
+			liveDriver := driverForArgvIn(stateDir, argv)
+			wantDriver := BridgeDriverForIn(stateDir, wantProvider)
+			if (liveDriver.Binary != wantDriver.Binary || liveDriver.provider != wantDriver.provider) && liveDriver.ownsArgv(argv, tmp) {
+				if held {
+					return false, "", "", fmt.Errorf("profile '%s' now uses %s, while another session still holds its running %s bridge; quit that session first", name, wantDriver.DisplayBinary(), liveDriver.DisplayBinary())
+				}
+				stopIfOurs(stateDir, pid, tmp)
+				return false, "", "", nil
+			}
+		}
+	}
+	driver, stale := staleDriver(argv, argvOK, port, tmp, confPath, coreID, hasCoreID, held)
+	// Exclusive refreshers must never overlap (#250). A supersedable
+	// daemon instead stays up until publication succeeds, then drains
+	// in-flight holders and self-retires even if the launcher dies.
+	if !stale {
+		b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
+		b.instanceUsers = util.LockInstanceUsers(tmp, BridgeHoldersPath(tmp))
+		return true, "", "", nil
+	}
+	if driver.replaceBeforeStart {
+		stopIfOurs(stateDir, pid, tmp)
+	} else if !held {
+		return false, pid, tmp, nil
+	}
+	return false, "", "", nil
 }
 
 // owns is whether pid still runs the bridge whose scratch dir is tmp, read from

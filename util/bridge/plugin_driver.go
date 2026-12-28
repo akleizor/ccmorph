@@ -127,14 +127,10 @@ func (s ExternalDriverSpec) valid(provider string) bool {
 	if s.SchemaVersion != 1 || s.Provider != provider || strings.TrimSpace(s.Name) == "" || strings.IndexFunc(s.Name, unicode.IsControl) >= 0 {
 		return false
 	}
-	if (s.RequiresBinary != "" && !executableName(s.RequiresBinary)) || (s.QuotaCommand != "" && !executableName(s.QuotaCommand)) {
+	if !s.validExecutables() {
 		return false
 	}
-	if !executableName(s.Binary) && (!filepath.IsAbs(s.Binary) || strings.IndexFunc(s.Binary, unicode.IsSpace) >= 0 || strings.ContainsRune(s.Binary, 0)) {
-		return false
-	}
-	if !keyName.MatchString(s.KeyEnv) || s.KeyEnv == "PATH" || s.KeyEnv == "HOME" ||
-		strings.HasPrefix(s.KeyEnv, "LD_") || strings.HasPrefix(s.KeyEnv, "DYLD_") || profile.ReservedChildKey(s.KeyEnv) {
+	if !validDriverKeyEnv(s.KeyEnv) {
 		return false
 	}
 	if !strings.HasPrefix(s.HealthPath, "/") || strings.Contains(s.HealthPath, "..") || strings.ContainsAny(s.HealthPath, "?#\x00\r\n") {
@@ -143,7 +139,29 @@ func (s ExternalDriverSpec) valid(provider string) bool {
 	if s.ReadyTimeoutSec < 1 || s.ReadyTimeoutSec > 600 || s.CheckTimeoutSec < 1 || s.CheckTimeoutSec > 600 {
 		return false
 	}
-	for _, p := range s.EnvPrefixes {
+	return validDriverEnvPrefixes(s.EnvPrefixes) && validDriverStartArgs(s.StartArgs)
+}
+
+func (s ExternalDriverSpec) validExecutables() bool {
+	if (s.RequiresBinary != "" && !executableName(s.RequiresBinary)) || (s.QuotaCommand != "" && !executableName(s.QuotaCommand)) {
+		return false
+	}
+	if !executableName(s.Binary) && (!filepath.IsAbs(s.Binary) || strings.IndexFunc(s.Binary, unicode.IsSpace) >= 0 || strings.ContainsRune(s.Binary, 0)) {
+		return false
+	}
+	return true
+}
+
+func validDriverKeyEnv(key string) bool {
+	if !keyName.MatchString(key) || key == "PATH" || key == "HOME" ||
+		strings.HasPrefix(key, "LD_") || strings.HasPrefix(key, "DYLD_") || profile.ReservedChildKey(key) {
+		return false
+	}
+	return true
+}
+
+func validDriverEnvPrefixes(prefixes []string) bool {
+	for _, p := range prefixes {
 		if !prefixName.MatchString(p) {
 			return false
 		}
@@ -153,8 +171,12 @@ func (s ExternalDriverSpec) valid(provider string) bool {
 			}
 		}
 	}
+	return true
+}
+
+func validDriverStartArgs(args []string) bool {
 	hasTmp := false
-	for _, arg := range s.StartArgs {
+	for _, arg := range args {
 		if strings.ContainsRune(arg, 0) || strings.Contains(placeholders.ReplaceAllString(arg, ""), "{{") {
 			return false
 		}

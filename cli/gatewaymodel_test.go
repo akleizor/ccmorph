@@ -667,9 +667,11 @@ func TestDoctorAndRunStopOnAListingWithNoModelToPickIssue862(t *testing.T) {
 }
 
 // adapterStarted is whether a stub core's call log shows a launch starting the
-// adapter: a call whose first argument is `adapter`.
+// single daemon or a private adapter: a call whose first argument is `daemon`
+// or `adapter`.
 func adapterStarted(calls string) bool {
-	return strings.HasPrefix(calls, "adapter\n") || strings.Contains(calls, ".\nadapter\n")
+	return strings.HasPrefix(calls, "daemon\n") || strings.Contains(calls, ".\ndaemon\n") ||
+		strings.HasPrefix(calls, "adapter\n") || strings.Contains(calls, ".\nadapter\n")
 }
 
 // confBaseURL reads one profile's base_url from the state dir's conf.

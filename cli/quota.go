@@ -50,31 +50,7 @@ func (l *launcher) context(args []string) int {
 		return 1
 	}
 	if len(rest) > 0 {
-		err, ok := windowCall(l, "set context", name, func() error { return ctxwindow.SetContext(name, model, rest[0]) })
-		if !ok {
-			return 1
-		}
-		if err != nil {
-			l.err(err.Error())
-			return 1
-		}
-		delete(l.confReads, name)
-		delete(l.storeReads, name)
-		pinned, numeric := ctxwindow.ParseTokens(rest[0])
-		what := "set to automatic"
-		if numeric {
-			what = "set to " + strconv.FormatInt(pinned, 10) + " tokens"
-		}
-		fmt.Fprintf(os.Stdout, "%s: %s context %s (new sessions)\n", name, model, what)
-		if numeric && !(pinned >= 100000 && pinned <= 1_000_000) {
-			fmt.Fprintln(os.Stderr, "Limit saved. New sessions use it: the model's auto-compact window is sized from it, clamped into the 100,000–1,000,000 tokens Claude Code supports, and the session's context cap is the route's largest window, this limit included — set a value in that range, or auto, for a limit that is applied without clamping.")
-		}
-		// Only a successful listing can say the saved model is absent.
-		_, cols := termSize()
-		for _, line := range warnLines(l.unlistedWarning(name, model, rest[0]), cols) {
-			fmt.Fprintln(os.Stderr, line)
-		}
-		return 0
+		return setModelContext(l, name, model, rest[0])
 	}
 	_, fields, err := ctxwindow.ReadConf(l.conf(name))
 	if err != nil {
@@ -103,6 +79,34 @@ func (l *launcher) context(args []string) int {
 		return 1
 	}
 	fmt.Println(contextAnswer(name, model, n, label, unprobed))
+	return 0
+}
+
+func setModelContext(l *launcher, name, model, value string) int {
+	err, ok := windowCall(l, "set context", name, func() error { return ctxwindow.SetContext(name, model, value) })
+	if !ok {
+		return 1
+	}
+	if err != nil {
+		l.err(err.Error())
+		return 1
+	}
+	delete(l.confReads, name)
+	delete(l.storeReads, name)
+	pinned, numeric := ctxwindow.ParseTokens(value)
+	what := "set to automatic"
+	if numeric {
+		what = "set to " + strconv.FormatInt(pinned, 10) + " tokens"
+	}
+	fmt.Fprintf(os.Stdout, "%s: %s context %s (new sessions)\n", name, model, what)
+	if numeric && !(pinned >= 100000 && pinned <= 1_000_000) {
+		fmt.Fprintln(os.Stderr, "Limit saved. New sessions use it: the model's auto-compact window is sized from it, clamped into the 100,000–1,000,000 tokens Claude Code supports, and the session's context cap is the route's largest window, this limit included — set a value in that range, or auto, for a limit that is applied without clamping.")
+	}
+	// Only a successful listing can say the saved model is absent.
+	_, cols := termSize()
+	for _, line := range warnLines(l.unlistedWarning(name, model, value), cols) {
+		fmt.Fprintln(os.Stderr, line)
+	}
 	return 0
 }
 
@@ -163,24 +167,7 @@ func (l *launcher) contextUnlisted(name, want string, f map[string]string) bool 
 // stdin, never in argv.
 func (l *launcher) quota(args []string) int {
 	if len(args) >= 2 && args[0] == "spend" && args[1] == "--task" {
-		if len(args) < 3 || len(args) > 4 || !wire.ValidTaskTag(args[2]) || strings.HasPrefix(args[2], "--") || (len(args) == 4 && args[3] != "--json") {
-			l.err("usage: ccmorph quota spend --task ID [--json]")
-			return 2
-		}
-		usd, err := quota.TaskSpendUSD(args[2])
-		if err != nil {
-			l.err(err.Error())
-			return 1
-		}
-		if len(args) == 4 {
-			if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"task": args[2], "spend_usd": usd}); err != nil {
-				l.err(err.Error())
-				return 1
-			}
-		} else {
-			fmt.Println(strconv.FormatFloat(usd, 'f', -1, 64))
-		}
-		return 0
+		return quotaTaskSpend(l, args)
 	}
 	asJSON, only := false, ""
 	for _, a := range args {
@@ -225,6 +212,31 @@ func (l *launcher) quota(args []string) int {
 		return 0
 	}
 	input := l.quotaInputWith(names, loaded)
+	return runQuotaReport(l, input, asJSON)
+}
+
+func quotaTaskSpend(l *launcher, args []string) int {
+	if len(args) < 3 || len(args) > 4 || !wire.ValidTaskTag(args[2]) || strings.HasPrefix(args[2], "--") || (len(args) == 4 && args[3] != "--json") {
+		l.err("usage: ccmorph quota spend --task ID [--json]")
+		return 2
+	}
+	usd, err := quota.TaskSpendUSD(args[2])
+	if err != nil {
+		l.err(err.Error())
+		return 1
+	}
+	if len(args) == 4 {
+		if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"task": args[2], "spend_usd": usd}); err != nil {
+			l.err(err.Error())
+			return 1
+		}
+	} else {
+		fmt.Println(strconv.FormatFloat(usd, 'f', -1, 64))
+	}
+	return 0
+}
+
+func runQuotaReport(l *launcher, input string, asJSON bool) int {
 	flags := []string{}
 	if asJSON {
 		flags = append(flags, "--json")

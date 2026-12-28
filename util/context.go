@@ -128,7 +128,18 @@ func LaunchWindow(profile, model string, sources []string, withModelWindows bool
 	if pathErr == nil {
 		values = inputs.Windows()
 	}
-	wantModelWindows := withModelWindows && pathErr == nil
+	models, _ := getKey(doc, "availableModels").([]any)
+	best, modelWindows := offeredLaunchWindows(inputs, values, model, launchedRec, models, withModelWindows && pathErr == nil)
+	if best > 0 {
+		fields[4] = fmt.Sprint(best)
+	}
+	if v, has := doc.Get("autoCompactWindow"); has && settingscompose.ACWValid(v) {
+		fields[5] = acwString(v)
+	}
+	return fields, modelWindows
+}
+
+func offeredLaunchWindows(inputs *ctxwindow.Inputs, values map[string]int64, model string, launchedRec ctxwindow.Record, models []any, wantModelWindows bool) (int64, map[string]int64) {
 	var modelWindows map[string]int64
 	recordModelWindow := func(m string, rec ctxwindow.Record) {
 		if !rec.Unprobed && rec.Window >= 100_000 {
@@ -148,7 +159,6 @@ func LaunchWindow(profile, model string, sources []string, withModelWindows bool
 		}
 	}
 	var best int64
-	models, _ := getKey(doc, "availableModels").([]any)
 	for _, mv := range models {
 		raw, ok := mv.(string)
 		if !ok {
@@ -167,11 +177,5 @@ func LaunchWindow(profile, model string, sources []string, withModelWindows bool
 			best = w
 		}
 	}
-	if best > 0 {
-		fields[4] = fmt.Sprint(best)
-	}
-	if v, has := doc.Get("autoCompactWindow"); has && settingscompose.ACWValid(v) {
-		fields[5] = acwString(v)
-	}
-	return fields, modelWindows
+	return best, modelWindows
 }

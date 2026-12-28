@@ -85,40 +85,6 @@ func stopChild(child *os.Process, died <-chan struct{}) {
 	}
 }
 
-// PrivateAdapter runs `<core> adapter <profile> --auto [--model m] --parent-pid <pid>`
-// for a single launch (used when a test replaces ccmorph-core with a script double).
-func PrivateAdapter(core, profile, model string, parentPID int, logPath string, errw io.Writer) (pid int, port string, native, refused bool, stop func(), ok bool) {
-	if parentPID <= 0 {
-		parentPID = os.Getpid()
-	}
-	var out strings.Builder
-	var child *os.Process
-	var died <-chan struct{}
-	code := spawnAdapterProcess(core, profile, model, []string{"--parent-pid", strconv.Itoa(parentPID)},
-		false, logPath, &out, errw, nil, &child, &died)
-	for _, line := range strings.Split(out.String(), "\n") {
-		k, v, _ := strings.Cut(line, "=")
-		switch {
-		case line == Refused:
-			refused = true
-		case k == "PID":
-			pid, _ = strconv.Atoi(v)
-		case k == "PORT":
-			port = v
-		case line == "NATIVE=1":
-			native = true
-		}
-	}
-	if code != 0 {
-		return pid, "", false, refused, nil, false
-	}
-	if native {
-		stopChild(child, died)
-		return pid, "", true, false, nil, true
-	}
-	return pid, port, false, false, func() { stopChild(child, died) }, true
-}
-
 // AdapterFiles returns any leftover shared-adapter state files under root for
 // name (from pre-daemon installs), so `rm` and `mv` remove or rename them too.
 func AdapterFiles(root, name string) []string {
@@ -126,59 +92,68 @@ func AdapterFiles(root, name string) []string {
 	return files
 }
 
-func spawnAdapterProcess(core, profile, model string, lifetime []string, detach bool, logPath string, out, errw io.Writer,
-	tb *budget.TicketBudget, process **os.Process, exited *<-chan struct{}) int {
-	// The bare id is the one the adapter is asked for and the one the
-	// progress line names: a trailing [1m] is ccmorph's own context-window
-	// marker, an internal that a person saw in "Starting adapter for
-	// 'work (claude-sonnet-5-5[1m])'" and in no other screen (#971).
-	bare := modelid.TrimWindowMarker(model)
+func openAdapterLog(logPath string) *os.File {
+	logf, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		logf, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	}
+	return logf
+}
+
+func startAdapterCmd(core, profile, bare string, lifetime []string, detach bool, ready, logf *os.File, tb *budget.TicketBudget) (*exec.Cmd, error) {
 	argv := []string{"adapter", profile, "--auto"}
 	if bare != "" {
 		argv = append(argv, "--model", bare)
 	}
 	argv = append(argv, lifetime...)
-	logf, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
-	if err != nil {
-		logf, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	}
-	if logf == nil {
-		return 1
-	}
-	defer logf.Close()
-	ready, err := os.CreateTemp(os.Getenv("TMPDIR"), "ccmorph-adapter-ready.")
-	if err != nil {
-		return 1
-	}
-	defer os.Remove(ready.Name())
-	defer ready.Close()
 	cmd := exec.Command(core, argv...)
 	if tb != nil {
 		cmd.Env = append(budget.WithoutTicketBudget(os.Environ()), tb.AdapterEnv()...)
 	}
 	devnull, _ := os.Open(os.DevNull)
-	defer devnull.Close()
+	if devnull != nil {
+		defer devnull.Close()
+	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, ready, logf
 	if detach {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	}
-	if cmd.Start() != nil {
-		fmt.Fprintf(errw, "ccmorph: '%s': adapter exited before readiness; session not started.\n", profile)
-		return 1
+	if err := cmd.Start(); err != nil {
+		return nil, err
 	}
-	if process != nil {
-		*process = cmd.Process
+	return cmd, nil
+}
+
+func readFirstLine(path string) string {
+	b, _ := os.ReadFile(path)
+	line, _, _ := strings.Cut(string(b), "\n")
+	return line
+}
+
+func handleReadyLine(line string, pid int, out io.Writer, refuse func(string) int) (int, bool) {
+	switch {
+	case strings.HasPrefix(line, "PORT=") || line == "NATIVE=1":
+		fmt.Fprintf(out, "PID=%d\n%s\n", pid, line)
+		return 0, true
+	case strings.HasPrefix(line, "EXIT="):
+		return refuse(strings.TrimPrefix(line, "EXIT=")), true
+	default:
+		return 0, false
 	}
-	died := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(died) }()
-	if exited != nil {
-		*exited = died
+}
+
+func emitAdapterProgress(errw io.Writer, profile, label string, waited, said int) {
+	if waited <= said {
+		return
 	}
-	firstLine := func() string {
-		b, _ := os.ReadFile(ready.Name())
-		line, _, _ := strings.Cut(string(b), "\n")
-		return line
+	if waited == 1 {
+		fmt.Fprintf(errw, "ccmorph: Starting adapter for '%s'…\n", label)
+	} else if waited%5 == 0 {
+		fmt.Fprintf(errw, "ccmorph: Waiting for '%s' adapter (%ds); Ctrl-C to cancel.\n", profile, waited)
 	}
+}
+
+func waitAdapterReady(cmd *exec.Cmd, died <-chan struct{}, readyPath, profile, bare string, out, errw io.Writer) int {
 	limit := adapterReadyLimit()
 	label := profile
 	if bare != "" {
@@ -198,22 +173,14 @@ func spawnAdapterProcess(core, profile, model string, lifetime []string, detach 
 	}
 	said := 0
 	for {
-		line := firstLine()
-		switch {
-		case strings.HasPrefix(line, "PORT=") || line == "NATIVE=1":
-			fmt.Fprintf(out, "PID=%d\n%s\n", cmd.Process.Pid, line)
-			return 0
-		case strings.HasPrefix(line, "EXIT="):
-			return refuse(strings.TrimPrefix(line, "EXIT="))
+		if rc, done := handleReadyLine(readFirstLine(readyPath), cmd.Process.Pid, out, refuse); done {
+			return rc
 		}
 		select {
 		case <-died:
 			// The last line may have landed between the read above and the exit.
-			if line = firstLine(); strings.HasPrefix(line, "EXIT=") {
-				return refuse(strings.TrimPrefix(line, "EXIT="))
-			} else if strings.HasPrefix(line, "PORT=") || line == "NATIVE=1" {
-				fmt.Fprintf(out, "PID=%d\n%s\n", cmd.Process.Pid, line)
-				return 0
+			if rc, done := handleReadyLine(readFirstLine(readyPath), cmd.Process.Pid, out, refuse); done {
+				return rc
 			}
 			return fail(fmt.Sprintf("'%s': adapter exited before readiness; session not started.", profile))
 		case <-tick:
@@ -223,11 +190,41 @@ func spawnAdapterProcess(core, profile, model string, lifetime []string, detach 
 		if elapsed >= limit {
 			return fail(fmt.Sprintf("'%s': adapter timed out after %ds; session not started.", profile, waited))
 		}
-		if waited > said && waited == 1 {
-			fmt.Fprintf(errw, "ccmorph: Starting adapter for '%s'…\n", label)
-		} else if waited > said && waited%5 == 0 {
-			fmt.Fprintf(errw, "ccmorph: Waiting for '%s' adapter (%ds); Ctrl-C to cancel.\n", profile, waited)
-		}
+		emitAdapterProgress(errw, profile, label, waited, said)
 		said = waited
 	}
+}
+
+func spawnAdapterProcess(core, profile, model string, lifetime []string, detach bool, logPath string, out, errw io.Writer,
+	tb *budget.TicketBudget, process **os.Process, exited *<-chan struct{}) int {
+	// The bare id is the one the adapter is asked for and the one the
+	// progress line names: a trailing [1m] is ccmorph's own context-window
+	// marker, an internal that a person saw in "Starting adapter for
+	// 'work (claude-sonnet-5-5[1m])'" and in no other screen (#971).
+	bare := modelid.TrimWindowMarker(model)
+	logf := openAdapterLog(logPath)
+	if logf == nil {
+		return 1
+	}
+	defer logf.Close()
+	ready, err := os.CreateTemp(os.Getenv("TMPDIR"), "ccmorph-adapter-ready.")
+	if err != nil {
+		return 1
+	}
+	defer os.Remove(ready.Name())
+	defer ready.Close()
+	cmd, err := startAdapterCmd(core, profile, bare, lifetime, detach, ready, logf, tb)
+	if err != nil {
+		fmt.Fprintf(errw, "ccmorph: '%s': adapter exited before readiness; session not started.\n", profile)
+		return 1
+	}
+	if process != nil {
+		*process = cmd.Process
+	}
+	died := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(died) }()
+	if exited != nil {
+		*exited = died
+	}
+	return waitAdapterReady(cmd, died, ready.Name(), profile, bare, out, errw)
 }

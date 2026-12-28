@@ -14,6 +14,7 @@ import (
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/cli"
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/quirks"
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/rc"
@@ -48,7 +49,7 @@ func extraUtilVerbs() map[string]util.Verb {
 var commands = map[string]func(args []string){
 	"translator": func(a []string) { os.Exit(translator.Main(a, adapter.WatchChild)) },
 	"adapter":    func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(adapter.Main(a)) },
-	"daemon":     func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(cli.RunDaemon(a)) },
+	"daemon":     func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(gatewayd.RunDaemon(a)) },
 	// The native RC commands share the same entrypoints with their symlink names.
 	"rc":       func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(rc.Main(a, os.Stdout, os.Stderr)) },
 	"rc-hosts": func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(rc.HostsMain(a, os.Stdout, os.Stderr)) },

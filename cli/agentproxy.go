@@ -78,6 +78,14 @@ type confStamp struct {
 	size  int64
 }
 
+type cachedConfMeta struct {
+	stamp        confStamp
+	typ          string
+	env          []string
+	tiers        map[string]string
+	defaultModel string
+}
+
 // target is one profile's resolution, made once: requests for it wait on the
 // first, and a failure is kept a while so a broken profile is not retried by
 // every request of a busy agent.
@@ -166,7 +174,7 @@ func (l *launcher) agentProxyEnv(name string, env []string) []string {
 		l.log("agent proxy not started: " + err.Error())
 		return env
 	}
-	daemonOrigin := l.hasDaemonSessionLease(name)
+	daemonOrigin := l.hasDaemonSessionLease(name, true)
 	if !nativeTicket && (inEdge() || (!daemonOrigin && (!router.Enabled() || metered) && !l.hasMonthlyBudget(name))) {
 		return env
 	}
@@ -266,7 +274,7 @@ func (l *launcher) startAgentHop(o agentproxy.Options, extra string) (*agentHop,
 	}
 	o.Dir = filepath.Join(h.run, "agents")
 	o.Resolve = h.resolver(l)
-	if o.Origin != nil && l.hasDaemonSessionLease(o.Profile) {
+	if o.Origin != nil && l.hasDaemonSessionLease(o.Profile, false) {
 		o.OriginFunc = h.originRefresher(l, o.Profile, o.Origin)
 		h.originRefresh = o.OriginFunc
 	}
@@ -330,10 +338,13 @@ func (h *agentHop) isStopped() bool {
 	return h.stopped
 }
 
-func (l *launcher) hasDaemonSessionLease(name string) bool {
+func (l *launcher) hasDaemonSessionLease(name string, supervisedOnly bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.guardedAdapterStop == nil && l.daemonLease != nil && l.daemonLease.Daemon && l.adapterProfile == name
+	if l.guardedAdapterStop != nil || l.daemonLease == nil || !l.daemonLease.Daemon || l.adapterProfile != name {
+		return false
+	}
+	return !supervisedOnly || l.daemonLease.Supervised
 }
 
 // originRefresher keeps a daemon-backed gateway session's origin URL pointing
@@ -590,127 +601,176 @@ func agentProxyServes(typ string) bool {
 	return typ == "token" || typ == "apikey" || typ == "proxy" || typ == "provider" || typ == "sub"
 }
 
+type hopResolveEnv struct {
+	dir         string
+	profiles    string
+	core        string
+	logPath     string
+	launcherPID int
+	authCmd     func(context.Context, string, ...string) *exec.Cmd
+}
+
+func (h *agentHop) resolvePickOnce(env hopResolveEnv, pick agentproxy.Pick) (agentproxy.Target, resolvedHolds, error) {
+	var holds resolvedHolds
+	meta, err := loadProfileTargetMeta(env.dir, env.profiles, pick.Word, confStamp{})
+	if err != nil {
+		return agentproxy.Target{}, holds, err
+	}
+	t, err := targetFromMeta(meta)
+	if err != nil {
+		return agentproxy.Target{}, holds, err
+	}
+	if meta.typ != "apikey" && meta.typ != "proxy" {
+		res, sb, sbAuth, err := resolveNonGatewayTarget(meta.typ, meta.env, t, env.dir, env.profiles, env.core, env.logPath, pick.Word, env.authCmd)
+		if err != nil {
+			return agentproxy.Target{}, holds, err
+		}
+		if sb != nil {
+			h.mu.Lock()
+			h.bridges = append(h.bridges, heldBridge{b: sb, auth: sbAuth})
+			h.mu.Unlock()
+			holds.sb, holds.sbAuth = sb, sbAuth
+		}
+		return res, holds, nil
+	}
+	t, native, err := prepareGatewayTarget(meta.env, t, pick.Word)
+	if err != nil || native {
+		return t, holds, err
+	}
+	lease, ok := daemonclient.AcquireDaemonLease(env.core, env.dir, env.profiles, pick.Word, adapterModelHint(t, pick), "subagent", env.launcherPID, io.Discard)
+	if !ok {
+		return agentproxy.Target{}, holds, fmt.Errorf("adapter for %s did not start", pick.Word)
+	}
+	port := lease.Port
+	if lease.Native {
+		port = ""
+	} else if port == "" {
+		lease.Close()
+		return agentproxy.Target{}, holds, fmt.Errorf("adapter for %s named no port", pick.Word)
+	} else {
+		h.mu.Lock()
+		h.adapters = append(h.adapters, lease)
+		h.mu.Unlock()
+		holds.lease = lease
+	}
+	if port != "" { // else the endpoint serves this model as it is
+		t.Base = &url.URL{Scheme: "http", Host: "127.0.0.1:" + port}
+	}
+	holds.gateway = true
+	return t, holds, nil
+}
+
+func (h *agentHop) evictTargetLocked(e *target) (*daemonclient.DaemonLease, heldBridge) {
+	if e == nil {
+		return nil, heldBridge{}
+	}
+	e.evicted = true
+	e.cancelIdleLocked()
+	if e.inFlight == 0 {
+		return h.detachHoldsLocked(e)
+	}
+	return nil, heldBridge{}
+}
+
+func (h *agentHop) evictMissingTarget(id string) {
+	var (
+		dead       *daemonclient.DaemonLease
+		deadBridge heldBridge
+	)
+	h.mu.Lock()
+	if e := h.targets[id]; e != nil {
+		dead, deadBridge = h.evictTargetLocked(e)
+		delete(h.targets, id)
+	}
+	h.mu.Unlock()
+	releaseTargetHolds(dead, deadBridge)
+}
+
+func targetNeedsRefresh(e *target, stamp confStamp, refreshHost string) bool {
+	if e == nil || e.stamp != stamp {
+		return true
+	}
+	if e.err != nil && time.Since(e.at) > failureKept {
+		return true
+	}
+	if e.sub && time.Since(e.at) > subTokenKept {
+		return true
+	}
+	if adapterGone(e.lease) || bridgeGone(e.sb) {
+		return true
+	}
+	return refreshHost != "" && e.t.Base != nil && e.t.Base.Host == refreshHost
+}
+
+func (h *agentHop) checkoutTarget(id string, stamp confStamp, refreshHost string) *target {
+	var (
+		dead       *daemonclient.DaemonLease
+		deadBridge heldBridge
+	)
+	h.mu.Lock()
+	e := h.targets[id]
+	if targetNeedsRefresh(e, stamp, refreshHost) {
+		dead, deadBridge = h.evictTargetLocked(e)
+		e = &target{stamp: stamp}
+		h.targets[id] = e
+	}
+	e.inFlight++
+	h.mu.Unlock()
+	releaseTargetHolds(dead, deadBridge) // outside h.mu
+	return e
+}
+
+func (h *agentHop) makeReleaseUse(id string, e *target) func() {
+	var releaseOnce sync.Once
+	return func() {
+		releaseOnce.Do(func() {
+			var (
+				lease *daemonclient.DaemonLease
+				hb    heldBridge
+			)
+			h.mu.Lock()
+			e.inFlight--
+			e.lastUse = h.idleNowTime()
+			if e.evicted && e.inFlight == 0 {
+				lease, hb = h.detachHoldsLocked(e)
+			} else if e.inFlight == 0 {
+				h.armIdleLocked(id, e, h.idleHoldFor())
+			}
+			h.mu.Unlock()
+			releaseTargetHolds(lease, hb)
+		})
+	}
+}
+
 // resolver is where a pick's profile is served. Only the launcher's state is
 // read, never a method that changes it: this runs on the proxy's goroutines.
 func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Target, error) {
-	dir, profiles, core, logPath := l.dir, l.profileDirs, daemonCore(l.libexec), l.logOrNull()
-	resolve := func(pick agentproxy.Pick) (agentproxy.Target, resolvedHolds, error) {
-		var holds resolvedHolds
-		meta, err := loadProfileTargetMeta(dir, profiles, pick.Word, confStamp{})
-		if err != nil {
-			return agentproxy.Target{}, holds, err
-		}
-		t, err := targetFromMeta(meta)
-		if err != nil {
-			return agentproxy.Target{}, holds, err
-		}
-		if meta.typ != "apikey" && meta.typ != "proxy" {
-			res, sb, sbAuth, err := resolveNonGatewayTarget(meta.typ, meta.env, t, dir, profiles, core, logPath, pick.Word, l.claudeAuthCtx)
-			if err != nil {
-				return agentproxy.Target{}, holds, err
-			}
-			if sb != nil {
-				h.mu.Lock()
-				h.bridges = append(h.bridges, heldBridge{b: sb, auth: sbAuth})
-				h.mu.Unlock()
-				holds.sb, holds.sbAuth = sb, sbAuth
-			}
-			return res, holds, nil
-		}
-		t, native, err := prepareGatewayTarget(meta.env, t, pick.Word)
-		if err != nil || native {
-			return t, holds, err
-		}
-		lease, ok := acquireAdapterLease(core, dir, profiles, pick.Word, adapterModelHint(t, pick), "subagent", l.launcherPID, io.Discard)
-		if !ok {
-			return agentproxy.Target{}, holds, fmt.Errorf("adapter for %s did not start", pick.Word)
-		}
-		port := lease.Port
-		if lease.Native {
-			port = ""
-		} else if port == "" {
-			lease.Close()
-			return agentproxy.Target{}, holds, fmt.Errorf("adapter for %s named no port", pick.Word)
-		} else {
-			h.mu.Lock()
-			h.adapters = append(h.adapters, lease)
-			h.mu.Unlock()
-			holds.lease = lease
-		}
-		if port != "" { // else the endpoint serves this model as it is
-			t.Base = &url.URL{Scheme: "http", Host: "127.0.0.1:" + port}
-		}
-		holds.gateway = true
-		return t, holds, nil
+	env := hopResolveEnv{
+		dir:         l.dir,
+		profiles:    l.profileDirs,
+		core:        daemonCore(l.libexec),
+		logPath:     l.logOrNull(),
+		launcherPID: l.launcherPID,
+		authCmd:     l.claudeAuthCtx,
 	}
 	return func(pick agentproxy.Pick) (agentproxy.Target, error) {
 		// One daemon route serves every model on a profile (its shim prepares
 		// newly requested models on demand), so a target is one profile.
 		id := pick.Word
-		confPath := filepath.Join(dir, pick.Word+".conf")
-		st, statErr := os.Stat(confPath)
-		var (
-			dead       *daemonclient.DaemonLease
-			deadBridge heldBridge
-		)
-		evictLocked := func(e *target) {
-			if e == nil {
-				return
-			}
-			e.evicted = true
-			e.cancelIdleLocked()
-			if e.inFlight == 0 {
-				dead, deadBridge = h.detachHoldsLocked(e)
-			}
-		}
+		st, statErr := os.Stat(filepath.Join(env.dir, pick.Word+".conf"))
 		if statErr != nil {
-			h.mu.Lock()
-			if e := h.targets[id]; e != nil {
-				evictLocked(e)
-				delete(h.targets, id)
-			}
-			h.mu.Unlock()
-			releaseTargetHolds(dead, deadBridge)
+			h.evictMissingTarget(id)
 			if errors.Is(statErr, os.ErrNotExist) {
 				return agentproxy.Target{}, fmt.Errorf("profile %q: %w", pick.Word, os.ErrNotExist)
 			}
 			return agentproxy.Target{}, statErr
 		}
 		stamp := confStamp{mtime: st.ModTime().UnixNano(), size: st.Size()}
-		h.mu.Lock()
-		e := h.targets[id]
-		staleHost := pick.RefreshHost != "" && e != nil && e.t.Base != nil && e.t.Base.Host == pick.RefreshHost
-		if e == nil || e.stamp != stamp || (e.err != nil && time.Since(e.at) > failureKept) || (e.sub && time.Since(e.at) > subTokenKept) || adapterGone(e.lease) || bridgeGone(e.sb) || staleHost {
-			evictLocked(e)
-			e = &target{stamp: stamp}
-			h.targets[id] = e
-		}
-		e.inFlight++
-		h.mu.Unlock()
-		releaseTargetHolds(dead, deadBridge) // outside h.mu
-
-		var releaseOnce sync.Once
-		releaseUse := func() {
-			releaseOnce.Do(func() {
-				var (
-					lease *daemonclient.DaemonLease
-					hb    heldBridge
-				)
-				h.mu.Lock()
-				e.inFlight--
-				e.lastUse = h.idleNowTime()
-				if e.evicted && e.inFlight == 0 {
-					lease, hb = h.detachHoldsLocked(e)
-				} else if e.inFlight == 0 {
-					h.armIdleLocked(id, e, h.idleHoldFor())
-				}
-				h.mu.Unlock()
-				releaseTargetHolds(lease, hb)
-			})
-		}
+		e := h.checkoutTarget(id, stamp, pick.RefreshHost)
+		releaseUse := h.makeReleaseUse(id, e)
 
 		e.once.Do(func() {
-			t, holds, err := resolve(pick)
+			t, holds, err := h.resolvePickOnce(env, pick)
 			h.mu.Lock()
 			e.t, e.err, e.at, e.sub, e.gateway, e.lease, e.sb, e.sbAuth = t, err, time.Now(), t.OAuth != "", holds.gateway, holds.lease, holds.sb, holds.sbAuth
 			h.mu.Unlock()

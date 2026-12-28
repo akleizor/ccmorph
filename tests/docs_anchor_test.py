@@ -29,7 +29,7 @@ DOC = ROOT / "docs/ARCHITECTURE.md"
 # files match: the doc also writes "in `model-window`" and "in `anthropic-beta`",
 # which name a helper executable and an HTTP header, not a library. A Go file is
 # named by its path from the repo root (`launch/run.go`).
-CITATION = re.compile(r"`([^`]+)`(?:\s+\w+)?\s+in\s+`(ccmorph(?:-[\w.-]+)?\.zsh|ccmorph\.sh|\w+/[\w.-]+\.go)`")
+CITATION = re.compile(r"`([^`]+)`(?:\s+\w+)?\s+in\s+`(ccmorph(?:-[\w.-]+)?\.zsh|ccmorph\.sh|[\w/]+/[\w.-]+\.go)`")
 
 
 def _slug(h):

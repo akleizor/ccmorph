@@ -94,6 +94,36 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	}
 	conf := filepath.Join(l.dir, name+".conf")
 	recreate := "edit " + conf + " to fix it, or re-create the profile: ccmorph rm " + name + " && ccmorph add " + name
+	f, ok := readDoctorProfile(l, name, conf, recreate)
+	if !ok {
+		return 1
+	}
+	typ, base := f["type"], f["base_url"]
+	key, keyField := f["api_key"], "api_key"
+	if key == "" {
+		key, keyField = f["token"], "token"
+	}
+	if typ == "" {
+		l.status("FAIL", "config: missing type")
+		l.status("FAIL", "not ready: "+recreate)
+		return 1
+	}
+	d := doctorRunner{l: l, name: name, conf: conf, f: f, typ: typ, base: base, key: key, keyField: keyField}
+	d.reportProfile(recreate)
+	d.home = filepath.Join(l.profileDirs, name)
+	d.reportHome()
+	if f["private"] == "1" {
+		d.report("INFO", "history: deleted when the session ends (private=1)")
+	}
+	d.reportSettings()
+	d.reportRoute(verbose)
+	l.doctorCompinit(l.doctorCompletion())
+	d.reportMasking()
+	l.doctorRemoteControl(name, f)
+	return d.verdict()
+}
+
+func readDoctorProfile(l *launcher, name, conf, recreate string) (map[string]string, bool) {
 	// GH-259: on a volume that ignores letter case present(conf) is true for a
 	// name typed with the wrong case, and doctor read tok.conf as TOK and
 	// recommended `ccmorph run TOK`. Only a directory entry spelled as typed is
@@ -104,7 +134,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		} else {
 			l.status("FAIL", "profile: "+l.noProfileMsg(name))
 		}
-		return 1
+		return nil, false
 	}
 	f, readErr := l.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
 	if readErr != nil {
@@ -123,145 +153,163 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		} else {
 			l.status("FAIL", "not ready: "+recreate)
 		}
-		return 1
+		return nil, false
 	}
-	typ, base := f["type"], f["base_url"]
-	key, keyField := f["api_key"], "api_key"
-	if key == "" {
-		key, keyField = f["token"], "token"
-	}
-	if typ == "" {
-		l.status("FAIL", "config: missing type")
-		l.status("FAIL", "not ready: "+recreate)
-		return 1
-	}
-	var warns []string
+	return f, true
+}
+
+type doctorRunner struct {
+	l                        *launcher
+	name, conf, home         string
+	f                        map[string]string
+	typ, base, key, keyField string
+	savedModel, model        string
+	warns                    []string
 	// firstFix is the command or step that repairs the first failed check: the
 	// verdict names it instead of pointing at the rows above (#282). It is also
 	// the exit status's only other judge besides warns: the verdict below, not a
 	// parallel counter, decides the code a script reads (#970).
-	firstFix := ""
+	firstFix string
 	// warnFix is the step the first warning that names one carries: a WARN
 	// verdict names it instead of the launch that warning would fail (#841).
-	warnFix := ""
-	// report prints one line and remembers its subject (the text before the
-	// first colon) so a warning can be named in the verdict without repeating it.
-	report := func(kind, msg string, fix ...string) {
-		subject, _, _ := strings.Cut(msg, ":")
-		switch kind {
-		case "FAIL":
-			step := "fix " + subject
-			if len(fix) > 0 && fix[0] != "" {
-				step = fix[0]
-			}
-			if firstFix == "" {
-				firstFix = step
-			}
-		case "WARN":
-			if !slices.Contains(warns, subject) {
-				warns = append(warns, subject)
-			}
-			if warnFix == "" && len(fix) > 0 {
-				warnFix = fix[0]
-			}
+	warnFix string
+}
+
+// report prints one line and remembers its subject (the text before the
+// first colon) so a warning can be named in the verdict without repeating it.
+func (d *doctorRunner) report(kind, msg string, fix ...string) {
+	subject, _, _ := strings.Cut(msg, ":")
+	switch kind {
+	case "FAIL":
+		step := "fix " + subject
+		if len(fix) > 0 && fix[0] != "" {
+			step = fix[0]
 		}
-		l.status(kind, msg)
+		if d.firstFix == "" {
+			d.firstFix = step
+		}
+	case "WARN":
+		if !slices.Contains(d.warns, subject) {
+			d.warns = append(d.warns, subject)
+		}
+		if d.warnFix == "" && len(fix) > 0 {
+			d.warnFix = fix[0]
+		}
 	}
+	d.l.status(kind, msg)
+}
+
+func (d *doctorRunner) reportProfile(recreate string) {
+	l, name, typ, key, f := d.l, d.name, d.typ, d.key, d.f
 	switch typ {
 	case "apikey", "sub", "token", "provider":
 	default:
-		report("FAIL", "config: unsupported profile type '"+typ+"'", recreate)
+		d.report("FAIL", "config: unsupported profile type '"+typ+"'", recreate)
 	}
 	if typ == "apikey" && key == "" {
-		report("FAIL", "config: API key profile has no credential (value not displayed)",
+		d.report("FAIL", "config: API key profile has no credential (value not displayed)",
 			"set the API key: ccmorph config "+name)
 	}
-	report("OK", "profile: "+name+" ("+profile.KindLabel(typ, f["provider"])+")")
-	report("OK", "ccmorph: "+l.version+" (command: ccmorph)")
+	d.report("OK", "profile: "+name+" ("+profile.KindLabel(typ, f["provider"])+")")
+	d.report("OK", "ccmorph: "+l.version+" (command: ccmorph)")
 	l.doctorDaemonBinary()
-	if !l.doctorClaude() && firstFix == "" {
-		firstFix = util.ClaudeMissing
+	if !l.doctorClaude() && d.firstFix == "" {
+		d.firstFix = util.ClaudeMissing
 	}
 	if typ == "provider" {
 		// The launch's own refusal, in its words (providerStartRefusal, which
 		// hop asks too): a bridge that cannot start is a profile that is not
 		// ready (#787).
 		if why := l.providerStartRefusal(name); why != "" {
-			report("FAIL", "provider bridge: "+why, why)
+			d.report("FAIL", "provider bridge: "+why, why)
 		} else {
 			driver := bridge.BridgeDriverForIn(l.dir, f["provider"])
 			status := "provider bridge: " + driver.DisplayBinary() + " installed"
 			if driver.UsesAuthDir {
 				status += ", auth directory present"
 			}
-			report("OK", status)
+			d.report("OK", status)
 		}
 	}
-	home := filepath.Join(l.profileDirs, name)
-	// homeBlocker names the path that stops a launch from making the profile
-	// home, with what to do about it; both empty when nothing does. The launch's
-	// own MkdirAll (util.SetupProfile) walks these two paths, so doctor reads
-	// them the same way: a path that is simply missing is ordinary absence — the
-	// launch makes it — while anything else that is not a folder (Lstat under a
-	// file answers ENOTDIR, which a bare exists-check misreads as absence), or
-	// cannot be read, is the blocker the verdict must name.
-	homeBlocker := func() (blocker, fix string) {
-		for _, p := range []string{l.profileDirs, home} {
-			fi, err := os.Lstat(p)
-			switch {
-			case errors.Is(err, fs.ErrNotExist):
-				// Not there yet: the first launch makes it.
-			case err != nil:
-				return err.Error(), "check the permissions on " + p
-			case fi.IsDir():
-			case fi.Mode()&os.ModeSymlink != 0:
-				// A symlink to a folder is transparent to the launch; a
-				// dangling one, or one to a file, is what blocks it.
-				if !paths.IsDir(p) {
-					return p + " is a symlink, not a folder",
-						"remove " + p + " so the first launch can create the profile home: ccmorph run " + name
-				}
-			default:
-				return p + " is not a directory",
+}
+
+// homeBlocker names the path that stops a launch from making the profile
+// home, with what to do about it; both empty when nothing does. The launch's
+// own MkdirAll (util.SetupProfile) walks these two paths, so doctor reads
+// them the same way: a path that is simply missing is ordinary absence — the
+// launch makes it — while anything else that is not a folder (Lstat under a
+// file answers ENOTDIR, which a bare exists-check misreads as absence), or
+// cannot be read, is the blocker the verdict must name.
+func doctorHomeBlocker(l *launcher, name, home string) (blocker, fix string) {
+	for _, p := range []string{l.profileDirs, home} {
+		fi, err := os.Lstat(p)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			// Not there yet: the first launch makes it.
+		case err != nil:
+			return err.Error(), "check the permissions on " + p
+		case fi.IsDir():
+		case fi.Mode()&os.ModeSymlink != 0:
+			// A symlink to a folder is transparent to the launch; a
+			// dangling one, or one to a file, is what blocks it.
+			if !paths.IsDir(p) {
+				return p + " is a symlink, not a folder",
 					"remove " + p + " so the first launch can create the profile home: ccmorph run " + name
 			}
+		default:
+			return p + " is not a directory",
+				"remove " + p + " so the first launch can create the profile home: ccmorph run " + name
 		}
-		return "", ""
 	}
-	blocker, fix := homeBlocker()
+	return "", ""
+}
+
+func (d *doctorRunner) reportHome() {
+	name, home := d.name, d.home
+	blocker, fix := doctorHomeBlocker(d.l, name, home)
 	switch {
 	case paths.IsDir(home):
-		report("OK", "profile home: "+home)
+		d.report("OK", "profile home: "+home)
 	case blocker != "":
 		// GH-291: a launch genuinely cannot make the home — something other
 		// than a folder sits at the home or where the state keeps its
 		// profiles, or a path cannot be read — so this is a real failed
 		// check, and its fix names the blocker and what clears it.
-		report("FAIL", "profile home: cannot be created — "+blocker, fix)
+		d.report("FAIL", "profile home: cannot be created — "+blocker, fix)
 	default:
 		// GH-291: the home is the launch's own artefact — run makes it, and so
 		// does the login a refused key or a signed-out account needs — so a
 		// profile copied in or hand-written, never yet launched, is ready: the
 		// missing folder is a note, not a failed check.
-		report("INFO", "profile home: not created yet ("+home+"); the first launch makes it: ccmorph run "+name)
+		d.report("INFO", "profile home: not created yet ("+home+"); the first launch makes it: ccmorph run "+name)
 	}
-	// The conf's one silent promise, said aloud where the profile's other
-	// behaviour is reported (#292).
-	if f["private"] == "1" {
-		report("INFO", "history: deleted when the session ends (private=1)")
-	}
+}
+
+func (d *doctorRunner) reportSettings() {
+	l, name := d.l, d.name
 	settings := l.profileLayer(name)
 	// The effective model is named below and adjudicated by DoctorRoute when the
 	// listing answers (#267); read it once, read-only.
-	savedModel := l.accountModel(name)
-	model := savedModel
+	d.savedModel = l.accountModel(name)
+	model, tierMissing := doctorResolveModel(l, name, d.savedModel, d.typ, d.base, d.f)
+	d.model = model
+	broken := d.reportSettingsFiles(settings)
+	d.reportEffectiveDefaults(broken)
+	if tierMissing != "" {
+		// Launch's own refusal (adapterModel), in its words: the alias, where it
+		// came from, and the one command that picks a served model (#475, #862).
+		d.report("FAIL", "model: "+util.UnservedTier(name, tierMissing, l.modelOrigin(name), nil), util.UnservedTierFix(name))
+	}
+}
+
+func doctorResolveModel(l *launcher, name, savedModel, typ, base string, f map[string]string) (model, tierMissing string) {
+	model = savedModel
 	// A tier word is a valid saved model (#475), and a launch resolves it to a
 	// gateway id before it classifies one — resolveTier, the one spelling of
 	// that rule, which this mirrored by hand until #517. The rows below ask
 	// about that id, the one launch classifies; asking about the tier word left
 	// a chat-dialect gateway behind an alias with no adapter row and a ready
 	// verdict (#412, one branch over).
-	tierMissing := ""
 	if bare := modelid.TierWord(savedModel); modelid.IsTier(bare) && typ == "apikey" && !util.NativeBase(base) {
 		if resolved, ok := resolveTier(savedModel,
 			func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
@@ -271,6 +319,10 @@ func (l *launcher) doctor(name string, verbose bool) int {
 			tierMissing = bare
 		}
 	}
+	return model, tierMissing
+}
+
+func (d *doctorRunner) reportSettingsFiles(settings string) string {
 	broken := ""
 	if paths.IsFile(settings) {
 		// Each file is judged on its own, so the line names the one that is
@@ -283,23 +335,29 @@ func (l *launcher) doctor(name string, verbose bool) int {
 			}
 		}
 		if broken == "" {
-			report("OK", "profile settings: valid JSON ("+settings+")")
+			d.report("OK", "profile settings: valid JSON ("+settings+")")
 		} else {
-			report("FAIL", "profile settings: invalid JSON or not an object ("+broken+"); fix that file",
+			d.report("FAIL", "profile settings: invalid JSON or not an object ("+broken+"); fix that file",
 				"fix the JSON in "+broken)
 		}
 	} else {
-		report("INFO", "profile settings: none yet (a launch writes them)")
+		d.report("INFO", "profile settings: none yet (a launch writes them)")
 	}
+	return broken
+}
+
+func (d *doctorRunner) reportEffectiveDefaults(broken string) {
+	l, name, typ, base := d.l, d.name, d.typ, d.base
+	model, savedModel := d.model, d.savedModel
 	// The effective rows answer what a plain launch of this profile runs with, in
 	// the words every screen shares for the unsaved state (#381). They stand with
 	// or without a settings file — a profile never launched is ready (#291) — and
 	// only a broken file above, or a store that cannot answer, leaves them out.
 	if top, rc := l.configStoreQ("get", name, "effort"); rc == 0 && broken == "" {
 		if model != "" {
-			report("INFO", "effective model: "+model+" (profile default)")
+			d.report("INFO", "effective model: "+model+" (profile default)")
 		} else {
-			report("INFO", "effective model: "+unsavedModelWords(typ, base)+" (no saved model)")
+			d.report("INFO", "effective model: "+unsavedModelWords(typ, base)+" (no saved model)")
 		}
 		// The level is the one a plain launch passes (#356): the override saved
 		// for the model it carries — a 1M claude model is sent under its [1m]
@@ -315,18 +373,17 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		}
 		switch effort := l.savedEffort(name, effortModel); effort {
 		case "":
-			report("INFO", "effective effort: "+unsavedEffortWords+" (no saved effort)")
+			d.report("INFO", "effective effort: "+unsavedEffortWords+" (no saved effort)")
 		case top:
-			report("INFO", "effective effort: "+effort+" (profile default)")
+			d.report("INFO", "effective effort: "+effort+" (profile default)")
 		default:
-			report("INFO", "effective effort: "+effort+" (profile override for "+effortModel+")")
+			d.report("INFO", "effective effort: "+effort+" (profile override for "+effortModel+")")
 		}
 	}
-	if tierMissing != "" {
-		// Launch's own refusal (adapterModel), in its words: the alias, where it
-		// came from, and the one command that picks a served model (#475, #862).
-		report("FAIL", "model: "+util.UnservedTier(name, tierMissing, l.modelOrigin(name), nil), util.UnservedTierFix(name))
-	}
+}
+
+func (d *doctorRunner) reportRoute(verbose bool) {
+	l, name, typ, base, model, key, home, f := d.l, d.name, d.typ, d.base, d.model, d.key, d.home, d.f
 	// The route rows are computed before the api-key lines print, because the
 	// endpoint's own verdict decides whether Claude Code's locally stored answer
 	// is worth a line: an approval says the key was accepted locally, which a
@@ -354,14 +411,23 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		return util.TranslatorNeed{Known: known, Needed: needed}
 	}
 	rows, _, keyRejected, listing := util.DoctorRoute(name, typ, base, model, f["model_map"], need, key, home, verbose)
+	d.reportCredentials(keyRejected)
+	d.reportPicker(listing, need)
+	for _, r := range rows {
+		d.report(r.Kind, r.Msg, r.Fix)
+	}
+}
+
+func (d *doctorRunner) reportCredentials(keyRejected bool) {
+	l, name, typ, key, home := d.l, d.name, d.typ, d.key, d.home
 	if key != "" {
 		// The endpoint refused it (a FAIL row below): "present" would call a
 		// rejected credential fine above its FAIL (GH-272). A conf-held
 		// credential is a choice with a consequence, not an OK line: plaintext
 		// is neither the healthy state nor a broken one (GH-1085).
 		if !keyRejected {
-			kind, msg := credentialStorageRow(conf, keyField)
-			report(kind, msg)
+			kind, msg := credentialStorageRow(d.conf, d.keyField)
+			d.report(kind, msg)
 		}
 	} else {
 		switch typ {
@@ -373,15 +439,15 @@ func (l *launcher) doctor(name string, verbose bool) int {
 			// from the output, not the exit code.
 			out, answered := l.signInStatus(name)
 			kind, msg, fix := subSignInVerdict(name, out, answered)
-			report(kind, msg, fix)
+			d.report(kind, msg, fix)
 		case "provider":
-			if driver := bridge.BridgeDriverForIn(l.dir, f["provider"]); driver.VerifyLogin != nil {
-				report("INFO", "credentials: "+driver.CLIName+" login (check or switch: ccmorph login "+name+")")
+			if driver := bridge.BridgeDriverForIn(l.dir, d.f["provider"]); driver.VerifyLogin != nil {
+				d.report("INFO", "credentials: "+driver.CLIName+" login (check or switch: ccmorph login "+name+")")
 			} else {
-				report("INFO", "credentials: provider login (renew it: ccmorph login "+name+")")
+				d.report("INFO", "credentials: provider login (renew it: ccmorph login "+name+")")
 			}
 		default:
-			report("SKIP", "credentials: none stored")
+			d.report("SKIP", "credentials: none stored")
 		}
 	}
 	if typ == "apikey" && key != "" && !keyRejected {
@@ -392,12 +458,16 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		// needs to know.
 		switch util.KeyResponse(home, key) {
 		case util.KeyRefused:
-			report("FAIL", "api key: Claude Code was told not to use it, so a launch would open its login menu — fix: ccmorph login "+name,
+			d.report("FAIL", "api key: Claude Code was told not to use it, so a launch would open its login menu — fix: ccmorph login "+name,
 				"let Claude Code use the key again: ccmorph login "+name)
 		default:
-			report("OK", "api key: Claude Code will use it without asking")
+			d.report("OK", "api key: Claude Code will use it without asking")
 		}
 	}
+}
+
+func (d *doctorRunner) reportPicker(listing string, need func(string) util.TranslatorNeed) {
+	name, conf, typ, base, savedModel := d.name, d.conf, d.typ, d.base, d.savedModel
 	// Run's model stops, asked of the listing above (#862). They come before
 	// the adapter row because a launch stops at the picker before any adapter
 	// starts: the model repair, not the adapter row, is the first stop the
@@ -410,17 +480,17 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		_, pickable := util.GwModels(conf, true, listing)
 		switch {
 		case util.ExclusionsLeaveNone(conf, listing):
-			report("FAIL", "model: "+util.ExclusionsRefusal(name, conf), util.ExclusionsFix(name, conf))
+			d.report("FAIL", "model: "+util.ExclusionsRefusal(name, conf), util.ExclusionsFix(name, conf))
 		case savedModel == "" && util.NoModelToPick(conf, listing):
-			report("FAIL", "model: "+util.NoUsableModel(name), util.NoUsableModelFix(name))
+			d.report("FAIL", "model: "+util.NoUsableModel(name), util.NoUsableModelFix(name))
 		case savedModel == "" && !need(listing).Known && pickable:
-			report("INFO", "model: none saved; in a terminal, ccmorph run asks which model first, and without one it stops: "+util.NoModelReason(name))
+			d.report("INFO", "model: none saved; in a terminal, ccmorph run asks which model first, and without one it stops: "+util.NoModelReason(name))
 		}
 	}
-	for _, r := range rows {
-		report(r.Kind, r.Msg, r.Fix)
-	}
-	l.doctorCompinit(l.doctorCompletion())
+}
+
+func (d *doctorRunner) reportMasking() {
+	l, name, typ, base, f := d.l, d.name, d.typ, d.base, d.f
 	// A masking mismatch is a privacy gap, not a start failure: the profile
 	// still runs, so the row warns without weighing on the verdict (#293).
 	// A value the shim refuses is different: the launch stops in the shim, so
@@ -429,14 +499,17 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	maskable := util.Maskable(typ, base)
 	switch {
 	case maskable && maskBad:
-		report("FAIL", "masking: env.CCMORPH_MASK="+f["env.CCMORPH_MASK"]+
+		d.report("FAIL", "masking: env.CCMORPH_MASK="+f["env.CCMORPH_MASK"]+
 			" is refused — a launch stops in the shim before a session starts (must be 1 or 0)",
 			"set env.CCMORPH_MASK=1 or 0: ccmorph config "+name)
 	case maskOn && !maskable:
 		l.status("WARN", "masking: env.CCMORPH_MASK="+f["env.CCMORPH_MASK"]+
 			" is set but nothing is masked — this route reaches its backend without ccmorph's shim; masking covers gateway (apikey) routes only")
 	}
-	l.doctorRemoteControl(name, f)
+}
+
+func (d *doctorRunner) verdict() int {
+	l, name := d.l, d.name
 	// The verdict is the report's last line and answers the only question a
 	// person has: is this profile ready to run, or what must be fixed first.
 	// Its severity is also doctor's exit status (#970): a headless reader (cron,
@@ -445,14 +518,14 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	// profile may not start, `&&` has to see the failure. Rows the verdict
 	// deliberately does not carry (#293, #881) weigh on neither, as before.
 	switch {
-	case firstFix != "":
-		l.status("FAIL", "not ready: "+firstFix)
-	case len(warns) > 0:
+	case d.firstFix != "":
+		l.status("FAIL", "not ready: "+d.firstFix)
+	case len(d.warns) > 0:
 		next := "then: ccmorph run " + name
-		if warnFix != "" {
-			next = warnFix
+		if d.warnFix != "" {
+			next = d.warnFix
 		}
-		l.status("WARN", "may not start: check "+strings.Join(warns, ", ")+" (see above); "+next)
+		l.status("WARN", "may not start: check "+strings.Join(d.warns, ", ")+" (see above); "+next)
 	default:
 		l.status("OK", "ready: start it with ccmorph run "+name)
 		return 0

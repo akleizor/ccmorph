@@ -84,27 +84,39 @@ func (l *launcher) hasClaudeSubcommand(args []string) bool {
 		case a == "-p" || a == "--print" || strings.HasPrefix(a, "--print="):
 			return false
 		case len(a) > 1 && a[0] == '-':
-			if arity == nil {
-				arity = l.claudeArity()
-			}
-			opt := a
-			if strings.HasPrefix(a, "--") {
-				opt, _, _ = strings.Cut(a, "=")
-			}
-			kind := arity[opt]
-			if kind == "" {
+			span := claudeOptionSpan(l, &arity, args[i:])
+			if span == 0 {
 				return false
 			}
-			if !strings.Contains(a, "=") && i+1 < len(args) {
-				if next := args[i+1]; kind == "value" || (kind == "optional" && next != "" && !strings.HasPrefix(next, "-")) {
-					i++
-				}
-			}
+			i += span - 1
 			continue
 		}
 		return l.isClaudeSubcommand(a)
 	}
 	return false
+}
+
+// claudeOptionSpan returns how many arguments the option consumes, or zero
+// for an unrecognized option. Read Claude's arity only when a flag needs it.
+func claudeOptionSpan(l *launcher, arity *map[string]string, args []string) int {
+	if *arity == nil {
+		*arity = l.claudeArity()
+	}
+	a := args[0]
+	opt := a
+	if strings.HasPrefix(a, "--") {
+		opt, _, _ = strings.Cut(a, "=")
+	}
+	kind := (*arity)[opt]
+	if kind == "" {
+		return 0
+	}
+	if !strings.Contains(a, "=") && len(args) > 1 {
+		if next := args[1]; kind == "value" || (kind == "optional" && next != "" && !strings.HasPrefix(next, "-")) {
+			return 2
+		}
+	}
+	return 1
 }
 
 // envVerb is `ccmorph _env <profile>`: provision the profile and print the

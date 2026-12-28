@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Enforce a per-package Go statement coverage floor across the module.
+
+Every non-testdata Go package must keep at least FLOOR% pure unit statement
+coverage under `go test -cover`. Exits non-zero naming every package below the
+floor, its measured percentage, and the fix.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+COV_RE = re.compile(r"^ok\s+(\S+)\s+\S+\s+coverage:\s+([0-9.]+)% of statements")
+NO_STMTS_RE = re.compile(r"^ok\s+(\S+)\s+\S+\s+coverage:\s+\[no statements\]")
+NO_TESTS_RE = re.compile(r"^\?\s+(\S+)\s+\[no test files\]")
+
+
+def _list_packages(root: str) -> list[str]:
+    proc = subprocess.run(
+        ["go", "list", "./..."],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout)
+        raise SystemExit(proc.returncode)
+    return [
+        p.strip()
+        for p in proc.stdout.splitlines()
+        if p.strip() and "/cmd/testdata/" not in p and not p.endswith("/cmd/testdata")
+    ]
+
+
+def evaluate_output(stdout: str, floor: float) -> tuple[int, list[str], list[tuple[str, float]]]:
+    """Parse `go test -cover` stdout into (measured_count, missing_test_pkgs, below_floor)."""
+    below: list[tuple[str, float]] = []
+    missing: list[str] = []
+    measured = 0
+    for line in stdout.splitlines():
+        m = COV_RE.match(line)
+        if m:
+            measured += 1
+            pkg, pct = m.group(1), float(m.group(2))
+            if pct < floor:
+                below.append((pkg, pct))
+            continue
+        m = NO_TESTS_RE.match(line)
+        if m:
+            missing.append(m.group(1))
+            continue
+        if NO_STMTS_RE.match(line):
+            measured += 1
+    return measured, missing, below
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Check per-package Go statement coverage floor.")
+    parser.add_argument("--floor", type=float, default=80.0, help="Minimum coverage percentage per package (default: 80.0)")
+    args = parser.parse_args(argv)
+
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    pkgs = _list_packages(root)
+    if not pkgs:
+        print("check-coverage: no Go packages found", file=sys.stderr)
+        return 1
+
+    proc = subprocess.run(
+        ["go", "test", "-p", "8", "-cover", *pkgs],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if proc.returncode != 0:
+        sys.stdout.write(proc.stdout)
+        return proc.returncode
+
+    measured, missing, below = evaluate_output(proc.stdout, args.floor)
+
+    if measured == 0:
+        print("check-coverage: parsed zero coverage lines from go test output", file=sys.stderr)
+        sys.stdout.write(proc.stdout)
+        return 1
+
+    if missing or below:
+        for pkg in sorted(missing):
+            print(f"check-coverage: {pkg}: 0.0% (no test files; floor is {args.floor:.1f}%)", file=sys.stderr)
+        for pkg, pct in sorted(below, key=lambda x: x[1]):
+            print(f"check-coverage: {pkg}: {pct:.1f}% < {args.floor:.1f}% floor", file=sys.stderr)
+        print(
+            f"  fix: add unit tests in the listed package(s) until each reaches >= {args.floor:.1f}% statement coverage",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"check-coverage: OK — all {measured} Go packages >= {args.floor:.1f}% statement coverage")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

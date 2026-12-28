@@ -125,7 +125,7 @@ test-go: test-go-vet
 # Race detector pass over concurrent packages (cli, util, adapter, agentproxy,
 # shim, translator, acpbridge, rc, agyadapter, quota, router). Runs in make gate
 # so concurrency bugs in daemon, proxy, bridge, and shim state fail before landing.
-RACE_PKGS := ./cli ./util ./util/... ./adapter ./agentproxy ./shim ./translator ./acpbridge ./rc ./agyadapter ./quota ./router
+RACE_PKGS := ./cli/... ./util/... ./adapter ./agentproxy ./shim ./translator ./acpbridge ./rc ./agyadapter ./quota ./router
 test-go-race:
 	@$(call GOTEST_RUN,go test -race -count=1 $(RACE_PKGS)); [ $$rc -eq 0 ] || exit $$rc
 
