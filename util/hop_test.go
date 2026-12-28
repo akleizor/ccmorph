@@ -133,3 +133,24 @@ func TestSessionAdapterFindsAReparentedProcessInTheRealTable(t *testing.T) {
 		t.Fatalf("a reparented adapter must be found by its --parent-pid, got %q (row %+v)", got, r)
 	}
 }
+
+func TestAdapterProfileReadsInterpreterHostArgv(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		argv []string
+		want string
+		ok   bool
+	}{
+		{"interpreter-hosted core", []string{"/usr/bin/python3.13", "/opt/bin/ccmorph-core", "adapter", "demo", "--auto"}, "demo", true},
+		{"interpreter-hosted legacy", []string{"/opt/python", "/opt/bin/ccmorph-adapter", "demo"}, "demo", true},
+		{"native core", []string{"/opt/bin/ccmorph-core", "adapter", "demo"}, "demo", true},
+		{"another program", []string{"/usr/bin/python3.13", "/opt/bin/other", "adapter", "demo"}, "", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, ok := adapterProfile(c.argv)
+			if got != c.want || ok != c.ok {
+				t.Fatalf("got %q %v, want %q %v", got, ok, c.want, c.ok)
+			}
+		})
+	}
+}
