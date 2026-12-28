@@ -135,13 +135,24 @@ func TestVisitUsageReceiptsUncachedStreamsDays(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(base, "flat.json"), []byte(`{}`), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			oldSettle, oldLoaded := paths.ArchiveSettle, paths.UsageArchiveLoaded
+			// Model a second-day publication interrupted between the index and
+			// data renames. Reading that day heals the orphaned index.
+			second := filepath.Join(base, "2026-11-15.jsonl")
+			if err := os.Remove(second); err != nil {
+				t.Fatal(err)
+			}
+			seedCompactRow(t, base, "2026-11-15", "a.json", `{"response_id":"second"}`, 10)
+			oldSettle := paths.ArchiveSettle
 			paths.ArchiveSettle = 0
+			t.Cleanup(func() { paths.ArchiveSettle = oldSettle })
 			var events []string
-			paths.UsageArchiveLoaded = func(p string) { events = append(events, "load "+filepath.Base(p)) }
-			t.Cleanup(func() { paths.ArchiveSettle, paths.UsageArchiveLoaded = oldSettle, oldLoaded })
 			stopped := errors.New("stop")
 			err := VisitUsageReceiptsUncached(base, "", "9999-12-31", ReceiptNotes{}, func(r UsageReceipt) error {
+				if len(events) == 0 {
+					if _, err := os.Stat(second + ".idx"); err != nil {
+						t.Fatalf("second day read before visiting the first: %v", err)
+					}
+				}
 				rel, _ := filepath.Rel(base, r.Path)
 				events = append(events, "visit "+rel)
 				if stop {
@@ -149,7 +160,7 @@ func TestVisitUsageReceiptsUncachedStreamsDays(t *testing.T) {
 				}
 				return nil
 			})
-			want := []string{"load 2026-11-14.jsonl", "visit 2026-11-14/a.json"}
+			want := []string{"visit 2026-11-14/a.json"}
 			if stop {
 				if err != stopped {
 					t.Fatalf("error = %v, want stop", err)
@@ -158,13 +169,17 @@ func TestVisitUsageReceiptsUncachedStreamsDays(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				want = append(want, "visit 2026-11-14/b.json", "load 2026-11-15.jsonl", "visit 2026-11-15/a.json", "visit flat.json")
+				want = append(want, "visit 2026-11-14/b.json", "visit 2026-11-15/a.json", "visit flat.json")
 			}
 			if !reflect.DeepEqual(events, want) {
 				t.Fatalf("events = %v, want %v", events, want)
 			}
+			if _, err := os.Stat(second + ".idx"); (stop && err != nil) || (!stop && !errors.Is(err, os.ErrNotExist)) {
+				t.Fatalf("second-day index after stop=%t: %v", stop, err)
+			}
 			events = nil
-			if rows, err := paths.ReadUsageArchive(filepath.Join(base, "2026-11-14.jsonl")); err != nil || len(rows) != 1 {
+			onLoad := func(p string) { events = append(events, "load "+filepath.Base(p)) }
+			if rows, err := paths.ReadUsageArchiveObserved(filepath.Join(base, "2026-11-14.jsonl"), onLoad); err != nil || len(rows) != 1 {
 				t.Fatalf("rows=%v err=%v", rows, err)
 			}
 			if !reflect.DeepEqual(events, []string{"load 2026-11-14.jsonl"}) {

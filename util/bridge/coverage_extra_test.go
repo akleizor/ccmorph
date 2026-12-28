@@ -9,37 +9,13 @@ import (
 	"testing"
 )
 
-func TestGatewayHooksAndCoreIdentity(t *testing.T) {
+func TestCoreIdentityVersion(t *testing.T) {
 	prevVer := currentCoreVersion()
-	prevHooks := gateway
-	defer func() {
-		SetCoreVersion(prevVer)
-		gateway = prevHooks
-	}()
+	defer SetCoreVersion(prevVer)
 
 	SetCoreVersion("1.2.3-test")
 	if got := CurrentCoreIdentity(); !strings.HasPrefix(got, "1.2.3-test|") {
 		t.Fatalf("CurrentCoreIdentity = %q, want prefix 1.2.3-test|", got)
-	}
-
-	SetGatewayHooks(GatewayHooks{})
-	if gatewayBanner("/x") != "" || gatewayBelow("1.0.0", 2, 0, 0) || gatewayInstallStep() != "" {
-		t.Fatal("unset GatewayHooks should return zero values")
-	}
-
-	SetGatewayHooks(GatewayHooks{
-		Banner:      func(p string) string { return "banner:" + p },
-		Below:       func(out string, maj, min, pat int) bool { return maj == 8 },
-		InstallStep: func() string { return "brew install cliproxyapi" },
-	})
-	if got := gatewayBanner("/bin/x"); got != "banner:/bin/x" {
-		t.Fatalf("gatewayBanner = %q", got)
-	}
-	if !gatewayBelow("7.0.0", 8, 0, 0) || gatewayBelow("9.0.0", 7, 0, 0) {
-		t.Fatal("gatewayBelow hook mismatch")
-	}
-	if got := gatewayInstallStep(); got != "brew install cliproxyapi" {
-		t.Fatalf("gatewayInstallStep = %q", got)
 	}
 }
 

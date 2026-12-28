@@ -116,8 +116,10 @@ func edgeFromEnv(caDir string) (*Edge, bool, error) {
 	daemonCore := os.Getenv("RC_DAEMON_CORE")
 	rawUpstream := os.Getenv("RC_UPSTREAM")
 	leaseRoute := os.Getenv("RC_DAEMON_LEASE") == "1"
+	var upstream *url.URL
 	if !leaseRoute {
-		upstream, err := url.Parse(rawUpstream)
+		var err error
+		upstream, err = url.Parse(rawUpstream)
 		if err != nil || upstream.Host == "" {
 			return nil, false, fmt.Errorf("RC_UPSTREAM is not a URL")
 		}
@@ -136,46 +138,66 @@ func edgeFromEnv(caDir string) (*Edge, bool, error) {
 		return nil, false, fmt.Errorf("--ca-dir is required")
 	}
 	parent, _ := strconv.Atoi(os.Getenv("RC_PARENT_PID"))
-	var tiers map[string]string
-	if t := os.Getenv("RC_TIERS"); t != "" {
-		if tiers = stringMap([]byte(t)); tiers == nil {
-			return nil, false, fmt.Errorf("RC_TIERS is not a JSON object")
+	tiers, err := edgeModelEnv("RC_TIERS")
+	if err != nil {
+		return nil, false, err
+	}
+	modelMap, err := edgeModelEnv("RC_MODEL_MAP")
+	if err != nil {
+		return nil, false, err
+	}
+	daemon, err := edgeDaemonEnv(daemonCore)
+	if err != nil {
+		return nil, false, err
+	}
+	e := NewEdge(&Edge{
+		Upstream: upstream, Key: strings.TrimSpace(string(key)), Tiers: tiers, ModelMap: modelMap,
+		Inference: os.Getenv("RC_INFERENCE"), Parent: parent, ParentStarted: os.Getenv("RC_PARENT_STARTED"),
+		Daemon: daemon,
+	})
+	if leaseRoute {
+		if err := e.bindRouteLease(); err != nil {
+			return nil, false, err
 		}
 	}
-	var modelMap map[string]string
-	if m := os.Getenv("RC_MODEL_MAP"); m != "" {
-		if modelMap = stringMap([]byte(m)); modelMap == nil {
-			return nil, false, fmt.Errorf("RC_MODEL_MAP is not a JSON object")
-		}
+	return e, leaseRoute, nil
+}
+
+func (e *Edge) bindRouteLease() error {
+	upstream, err := e.AcquireRouteLease()
+	if err != nil {
+		return err
 	}
+	u, err := url.Parse(upstream)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("daemon lease returned an invalid upstream %q", upstream)
+	}
+	e.Upstream = u
+	return nil
+}
+
+func edgeModelEnv(name string) (map[string]string, error) {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return nil, nil
+	}
+	models := stringMap([]byte(raw))
+	if models == nil {
+		return nil, fmt.Errorf("%s is not a JSON object", name)
+	}
+	return models, nil
+}
+
+func edgeDaemonEnv(daemonCore string) (*DaemonConfig, error) {
 	var daemon *DaemonConfig
 	if daemonCore != "" {
 		state := os.Getenv("RC_DAEMON_STATE")
 		profiles := os.Getenv("RC_DAEMON_PROFILES")
 		if state == "" || profiles == "" {
-			return nil, false, fmt.Errorf("RC_DAEMON_STATE and RC_DAEMON_PROFILES are required with RC_DAEMON_CORE")
+			return nil, fmt.Errorf("RC_DAEMON_STATE and RC_DAEMON_PROFILES are required with RC_DAEMON_CORE")
 		}
 		daemon = &DaemonConfig{Core: daemonCore, StateDir: state, Profiles: profiles,
 			RouteProfile: os.Getenv("RC_ROUTE_PROFILE"), Model: os.Getenv("RC_ROUTE_MODEL")}
 	}
-	e := NewEdge(&Edge{
-		Upstream: nil, Key: strings.TrimSpace(string(key)), Tiers: tiers, ModelMap: modelMap,
-		Inference: os.Getenv("RC_INFERENCE"), Parent: parent, ParentStarted: os.Getenv("RC_PARENT_STARTED"),
-		Daemon: daemon,
-	})
-	if leaseRoute {
-		leaseUpstream, err := e.AcquireRouteLease()
-		if err != nil {
-			return nil, false, err
-		}
-		u, err := url.Parse(leaseUpstream)
-		if err != nil || u.Host == "" {
-			return nil, false, fmt.Errorf("daemon lease returned an invalid upstream %q", leaseUpstream)
-		}
-		e.Upstream = u
-	} else {
-		upstream, _ := url.Parse(rawUpstream)
-		e.Upstream = upstream
-	}
-	return e, leaseRoute, nil
+	return daemon, nil
 }

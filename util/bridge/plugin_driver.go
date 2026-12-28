@@ -30,16 +30,21 @@ type ExternalDriverSpec struct {
 	RequiresBinary          string   `json:"requires_binary"`
 	QuotaCommand            string   `json:"quota_command"`
 	VersionStamped          bool     `json:"version_stamped"`
-	StartArgs               []string `json:"start_args"`
-	KeyEnv                  string   `json:"key_env"`
-	HealthPath              string   `json:"health_path"`
-	ReadyTimeoutSec         int      `json:"ready_timeout_sec"`
 	CheckTimeoutSec         int      `json:"check_timeout_sec"`
-	EnvPrefixes             []string `json:"env_prefixes"`
 	VerifyLoginArgs         []string `json:"verify_login_args"`
 	UsesAuthDir             bool     `json:"uses_auth_dir"`
 	UsesDiscoveredCatalog   bool     `json:"uses_discovered_catalog"`
 	OwnsPlaceholderThinking bool     `json:"owns_placeholder_thinking"`
+	externalLaunchSpec
+}
+
+// Embedded to keep the version 1 JSON contract flat.
+type externalLaunchSpec struct {
+	StartArgs       []string `json:"start_args"`
+	KeyEnv          string   `json:"key_env"`
+	HealthPath      string   `json:"health_path"`
+	ReadyTimeoutSec int      `json:"ready_timeout_sec"`
+	EnvPrefixes     []string `json:"env_prefixes"`
 }
 
 // Search the installation before the selected state directory, never the ambient home.
@@ -102,8 +107,8 @@ func readDriver(dir, provider string) (BridgeDriver, bool) {
 		return BridgeDriver{}, false
 	}
 	spec := ExternalDriverSpec{
-		KeyEnv: "CCMORPH_BRIDGE_KEY", HealthPath: "/health",
-		ReadyTimeoutSec: 60, CheckTimeoutSec: 60, UsesDiscoveredCatalog: true,
+		externalLaunchSpec: externalLaunchSpec{KeyEnv: "CCMORPH_BRIDGE_KEY", HealthPath: "/health", ReadyTimeoutSec: 60},
+		CheckTimeoutSec:    60, UsesDiscoveredCatalog: true,
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -187,11 +192,11 @@ func validDriverStartArgs(args []string) bool {
 
 func (s *ExternalDriverSpec) driver() BridgeDriver {
 	d := BridgeDriver{
-		provider: s.Provider, Binary: s.Binary, CLIName: s.Name, DisplayName: s.Name, external: s, Start: startExternalBridge,
-		UsesAuthDir: s.UsesAuthDir, UsesDiscoveredCatalog: s.UsesDiscoveredCatalog, OwnsPlaceholderThinking: s.OwnsPlaceholderThinking,
+		provider: s.Provider, Binary: s.Binary, CLIName: s.Name, DisplayName: s.Name, external: s,
+		bridgeLifecycle: bridgeLifecycle{Start: startExternalBridge},
+		UsesAuthDir:     s.UsesAuthDir, UsesDiscoveredCatalog: s.UsesDiscoveredCatalog, OwnsPlaceholderThinking: s.OwnsPlaceholderThinking,
 		QuotaCommand: s.QuotaCommand, CoreStamped: s.VersionStamped,
-		CheckTimeout:  time.Duration(s.CheckTimeoutSec) * time.Second,
-		missingBinary: func() string { return s.Binary + " not found — install " + s.Name },
+		CheckTimeout: time.Duration(s.CheckTimeoutSec) * time.Second,
 	}
 	if s.VersionStamped {
 		d.stale = func(argv []string, port, tmp, _, id string, hasID, held bool) bool {
@@ -208,57 +213,10 @@ func (s *ExternalDriverSpec) driver() BridgeDriver {
 			return staleIdentity(argv[len(argv)-len(s.StartArgs)-1], tmp, id, BinaryIdentity(bin), held)
 		}
 	}
-	d.VerifyLogin = func(ctx context.Context, bin string) bool {
-		if len(s.VerifyLoginArgs) == 0 {
-			_, err := exec.LookPath(bin)
-			return err == nil
-		}
-		ctx, cancel := context.WithTimeout(ctx, time.Duration(s.CheckTimeoutSec)*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, bin, s.VerifyLoginArgs...)
-		// Give the driver a chance to reap helpers in separate process groups.
-		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-		cmd.WaitDelay = 5 * time.Second
-		cmd.Env = profile.ChildEnv(os.Environ(), nil, s.EnvPrefixes)
-		return cmd.Run() == nil
-	}
-	// Match the executable and static argv before using the scratch operand as
-	// proof of ownership. Interpreted executables may have a shebang prefix.
+	d.VerifyLogin = s.verifyLogin
+	d.matchesArgv = s.matchesArgv
+	d.ownsArgv = s.ownsArgv
 	base := filepath.Base(s.Binary)
-	d.matchesArgv = func(argv []string) bool {
-		i := len(argv) - len(s.StartArgs) - 1
-		if i < 0 || filepath.Base(argv[i]) != base {
-			return false
-		}
-		for j, pattern := range s.StartArgs {
-			value := argv[i+1+j]
-			if at := placeholders.FindStringIndex(pattern); at != nil {
-				if !strings.HasPrefix(value, pattern[:at[0]]) {
-					return false
-				}
-			} else if value != pattern {
-				return false
-			}
-		}
-		return true
-	}
-	d.ownsArgv = func(argv []string, tmp string) bool {
-		if tmp == "" || !d.matchesArgv(argv) {
-			return false
-		}
-		for i, arg := range s.StartArgs {
-			if !strings.Contains(arg, "{{tmp}}") {
-				continue
-			}
-			value := argv[len(argv)-len(s.StartArgs)+i]
-			pattern := strings.ReplaceAll(arg, "{{tmp}}", tmp)
-			if !placeholders.MatchString(pattern) {
-				return value == pattern
-			}
-			return strings.Contains(value, tmp)
-		}
-		return false
-	}
 	d.namesDir = func(line, tmp string) bool {
 		if !strings.Contains(line, tmp) {
 			return false
@@ -266,6 +224,59 @@ func (s *ExternalDriverSpec) driver() BridgeDriver {
 		return slices.ContainsFunc(strings.Fields(line), func(word string) bool { return filepath.Base(word) == base })
 	}
 	return d
+}
+
+func (s *ExternalDriverSpec) verifyLogin(ctx context.Context, bin string) bool {
+	if len(s.VerifyLoginArgs) == 0 {
+		_, err := exec.LookPath(bin)
+		return err == nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(s.CheckTimeoutSec)*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, s.VerifyLoginArgs...)
+	// Give the driver a chance to reap helpers in separate process groups.
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Env = profile.ChildEnv(os.Environ(), nil, s.EnvPrefixes)
+	return cmd.Run() == nil
+}
+
+// Match the executable and static argv before using the scratch operand as
+// proof of ownership. Interpreted executables may have a shebang prefix.
+func (s *ExternalDriverSpec) matchesArgv(argv []string) bool {
+	i := len(argv) - len(s.StartArgs) - 1
+	if i < 0 || filepath.Base(argv[i]) != filepath.Base(s.Binary) {
+		return false
+	}
+	for j, pattern := range s.StartArgs {
+		value := argv[i+1+j]
+		if at := placeholders.FindStringIndex(pattern); at != nil {
+			if !strings.HasPrefix(value, pattern[:at[0]]) {
+				return false
+			}
+		} else if value != pattern {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *ExternalDriverSpec) ownsArgv(argv []string, tmp string) bool {
+	if tmp == "" || !s.matchesArgv(argv) {
+		return false
+	}
+	for i, arg := range s.StartArgs {
+		if !strings.Contains(arg, "{{tmp}}") {
+			continue
+		}
+		value := argv[len(argv)-len(s.StartArgs)+i]
+		pattern := strings.ReplaceAll(arg, "{{tmp}}", tmp)
+		if !placeholders.MatchString(pattern) {
+			return value == pattern
+		}
+		return strings.Contains(value, tmp)
+	}
+	return false
 }
 
 func startExternalBridge(d BridgeDriver, l bridgeLaunch) int {

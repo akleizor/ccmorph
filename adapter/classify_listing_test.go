@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -243,4 +244,13 @@ func TestClassifyDeduplicatesDuplicateListingModels(t *testing.T) {
 	if probes["m-dup"] == 0 || probes["m-dup"] != probes["m-one"] {
 		t.Fatalf("probe counts = %v, want m-dup probed once like m-one", probes)
 	}
+}
+
+// classify returns every model's row, probing the ones never seen on this
+// endpoint. A selected-model launch takes the cached fast path before touching
+// inventory or the lock. The whole load-probe-write is serialized on a per-cache
+// lock, which is an optimisation and never a precondition: if it cannot be
+// opened the work is done unlocked, because losing the launch costs the session.
+func classify(base, key, cache, required string, auto bool) ([]Row, error) {
+	return classifyWith(context.Background(), base, key, cache, required, auto, nil, &classifyFallback)
 }

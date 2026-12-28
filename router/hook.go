@@ -80,12 +80,20 @@ func directive(r *Request) error {
 		*ptr = v
 		seen[k] = true
 	}
-	if (r.profile != "") == (r.domain != "") || r.profile != "" && r.tier != "" || r.domain != "" && (r.model != "" || metrics[r.domain] == "") {
+	if !validDirectiveTarget(*r) {
 		return bad
 	}
 	r.fullPin = seen["profile"] && seen["model"]
 	return nil
 }
+
+func validDirectiveTarget(r Request) bool {
+	if r.profile != "" {
+		return r.domain == "" && r.tier == ""
+	}
+	return r.domain != "" && r.model == "" && metrics[r.domain] != ""
+}
+
 func frontmatter(cwd, name string) string {
 	if name == "" || filepath.Base(name) != name {
 		return ""
@@ -196,9 +204,9 @@ func applyPrePick(r Request, ev event, in object, o *Option, model, account, bri
 	}
 }
 
-func pre(c Config, ev event) (object, error) {
+func (rt routerRuntime) pre(c Config, ev event) (object, error) {
 	in := ev.Input
-	r := Request{prompt: str(in, "prompt"), effort: str(in, "effort"), native: true}
+	r := Request{prompt: str(in, "prompt"), effort: str(in, "effort"), requestMode: requestMode{native: true}}
 	if err := directive(&r); err != nil {
 		return nil, err
 	}
@@ -226,7 +234,7 @@ func pre(c Config, ev event) (object, error) {
 	if err != nil {
 		return nil, err
 	}
-	d, err := Resolve(context.Background(), c, &r)
+	d, err := rt.resolve(context.Background(), c, &r)
 	if err != nil {
 		return nil, err
 	}
@@ -251,12 +259,12 @@ type hookResp struct {
 	Usage           usage
 }
 
-func runPreHook(decodeErr error, ev event, out io.Writer) error {
+func (rt routerRuntime) runPreHook(decodeErr error, ev event, out io.Writer) error {
 	c, e := LoadConfig()
 	var msg object
 	err := cmp.Or(decodeErr, e)
 	if err == nil {
-		msg, err = pre(c, ev)
+		msg, err = rt.pre(c, ev)
 	}
 	if err != nil {
 		msg = object{"permissionDecision": "deny", "permissionDecisionReason": "ccmorph: " + err.Error()}
@@ -335,14 +343,14 @@ func settleStopFailureHooks(verb string, ev event, resp hookResp, now int64, m m
 	return nil
 }
 
-func hook(verb string, in io.Reader, out io.Writer) error {
+func (rt routerRuntime) hook(verb string, in io.Reader, out io.Writer) error {
 	var ev event
 	err := json.NewDecoder(in).Decode(&ev)
 	if err == nil && verb != "stop" && verb != "stopfailure" && ev.Tool != "Agent" && ev.Tool != "Task" {
 		return nil
 	}
 	if verb == "pre" {
-		return runPreHook(err, ev, out)
+		return rt.runPreHook(err, ev, out)
 	}
 	if err != nil {
 		return err

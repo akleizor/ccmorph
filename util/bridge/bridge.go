@@ -32,11 +32,17 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
-// bridgeStart is `util bridge-start <profile> <cliproxyapi> <auth dir> <log>`:
+// NewBridgeStartVerb builds `util bridge-start <profile> <cliproxyapi> <auth dir> <log>`:
 // run a provider profile's bridge on a loopback port with a fresh inbound key
 // and print PID=, PORT=, KEY= and TMPDIR= once it serves. The bridge is left
 // running; bridge-stop retires it.
-func BridgeStartVerb(args []string, _ io.Reader, out, errw io.Writer) int {
+func NewBridgeStartVerb(hooks GatewayHooks) util.Verb {
+	return func(args []string, _ io.Reader, out, errw io.Writer) int {
+		return bridgeStart(args, out, errw, hooks)
+	}
+}
+
+func bridgeStart(args []string, out, errw io.Writer, hooks GatewayHooks) int {
 	if len(args) != 4 {
 		return 2
 	}
@@ -62,7 +68,7 @@ func BridgeStartVerb(args []string, _ io.Reader, out, errw io.Writer) int {
 	d := BridgeDriverForConf(confPath)
 	return d.Start(d, bridgeLaunch{
 		profile: profile, bin: bin, authDir: authDir, confPath: confPath, logPath: logPath,
-		port: port, key: key, tmp: tmp, out: out, errw: errw,
+		port: port, key: key, tmp: tmp, out: out, errw: errw, hooks: hooks,
 	})
 }
 
@@ -72,7 +78,11 @@ func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
 	fail := func(msg string) int { fmt.Fprintln(errw, "ccmorph: "+msg); return 1 }
 	// The Antigravity rewrite is gated on the bridge that understands it. Read
 	// the version once, from the binary about to start, before rendering.
-	banner := gatewayBanner(bin)
+	banner := ""
+	if l.hooks.Banner != nil {
+		banner = l.hooks.Banner(bin)
+	}
+	older := l.hooks.Below != nil && l.hooks.Below(banner, 8, 0, 70)
 	conf := filepath.Join(tmp, "config.yaml")
 	// 8.0.76-akleizor.7's own embedded catalogue carries 14 Antigravity models
 	// while its translator routes 22, and its remote refresh registers only the
@@ -99,7 +109,7 @@ func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
 		os.RemoveAll(tmp)
 		return fail(err.Error())
 	}
-	yaml, notice := bridgeConfig(profile, internal, authDir, key, banner, catalog, ProviderProxy(confPath))
+	yaml, notice := bridgeConfig(profile, internal, authDir, key, catalog, ProviderProxy(confPath), older)
 	if notice != "" {
 		fmt.Fprintln(errw, notice)
 	}
@@ -658,7 +668,7 @@ func parseConfigProxy(yaml string) string {
 // bridge is older; it depends on the version alone, so a codex or qwen bridge
 // prints it too, and it scopes the 429 to Antigravity requests to stay true
 // there. An unparseable banner counts as new.
-func bridgeConfig(profile string, port int, authDir, key, banner, catalog, proxy string) (conf, notice string) {
+func bridgeConfig(profile string, port int, authDir, key, catalog, proxy string, older bool) (conf, notice string) {
 	// The profile is pinned to one model: a silent quota-time substitution would make
 	// every window ccmorph computed describe another model, and antigravity-credits
 	// would spend paid credits. Keep it pinned and fail loud instead.
@@ -679,7 +689,7 @@ antigravity-credits: false
 	if catalog != "" {
 		conf += "models:\n  catalog: " + strconv.Quote(catalog) + "\n"
 	}
-	if !gatewayBelow(banner, 8, 0, 70) {
+	if !older {
 		return conf + antigravityRules(), ""
 	}
 	return conf, fmt.Sprintf("ccmorph: bridge for '%s': this cliproxyapi is older than 8.0.70 and cannot rewrite the Claude Code lines Antigravity refuses, so an Antigravity request that carries them answers 429 RESOURCE_EXHAUSTED — upgrade cliproxyapi", profile)

@@ -55,17 +55,7 @@ func readUsageDayNotesWith(dir string, memoize bool, unreadable func(path string
 		path := filepath.Join(dir, entry.Name())
 		data, file, err := readRowFile(path)
 		if err != nil {
-			// One row this pass cannot read — gone between listing and open, or
-			// owned by someone else — never stops the day: a hook pass is a
-			// reading of what can be read. A row still there is told to the
-			// caller, which decides whether a total can stand without it.
-			if errors.Is(err, os.ErrNotExist) {
-				if moved != nil {
-					moved(path)
-				}
-			} else if unreadable != nil {
-				unreadable(path, err)
-			}
+			noteRowReadErr(path, err, unreadable, moved)
 			continue
 		}
 		rows[entry.Name()] = storedUsageRow{UsageArchiveRow: paths.UsageArchiveRow{Name: entry.Name(), MTimeNS: file.mtimeNS, Data: data}, file: file}
@@ -78,6 +68,36 @@ func readUsageDayNotesWith(dir string, memoize bool, unreadable func(path string
 		}
 		archived = nil // the folder holds the day whole; the damaged name is left as it is
 	}
+	mergeArchivedRows(rows, archived, archivePath)
+	keys := make([]string, 0, len(rows))
+	for key := range rows {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	out := make([]storedUsageRow, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, rows[key])
+	}
+	return out, nil
+}
+
+// One row this pass cannot read — gone between listing and open, or owned by
+// someone else — never stops the day: a hook pass is a reading of what can be
+// read. A row still there is told to the caller, which decides whether a total
+// can stand without it.
+func noteRowReadErr(path string, err error, unreadable func(path string, err error), moved func(path string)) {
+	if errors.Is(err, os.ErrNotExist) {
+		if moved != nil {
+			moved(path)
+		}
+		return
+	}
+	if unreadable != nil {
+		unreadable(path, err)
+	}
+}
+
+func mergeArchivedRows(rows map[string]storedUsageRow, archived []paths.UsageArchiveRow, archivePath string) {
 	for i, row := range archived {
 		key := row.Name
 		if live, ok := rows[key]; ok {
@@ -91,16 +111,6 @@ func readUsageDayNotesWith(dir string, memoize bool, unreadable func(path string
 		}
 		rows[key] = storedUsageRow{UsageArchiveRow: row, file: fileID{archive: archivePath, line: i + 1}}
 	}
-	keys := make([]string, 0, len(rows))
-	for key := range rows {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	out := make([]storedUsageRow, 0, len(keys))
-	for _, key := range keys {
-		out = append(out, rows[key])
-	}
-	return out, nil
 }
 
 // indexOverNoContent is a day whose index is there as something a reader cannot
@@ -211,66 +221,35 @@ func namesResponse(data []byte, responseID string) bool {
 			return false
 		}
 		if key == "response_id" {
-			if data[vs] == '"' && data[ve-1] == '"' {
-				id, found = Unquote(data[vs:ve]), true
-			} else {
-				id, found = "", false
-			}
+			id, found = memberString(data, vs, ve)
 		}
-		i = next
-		if i < len(data) && data[i] == ',' {
-			i = skipWS(data, i+1)
-			if i >= len(data) || data[i] == '}' {
-				return false
-			}
-		} else if i >= len(data) || data[i] != '}' {
+		if i, ok = nextObjectMember(data, next); !ok {
 			return false
 		}
 	}
 	return found && id == responseID
 }
 
+func memberString(data []byte, vs, ve int) (string, bool) {
+	if data[vs] == '"' && data[ve-1] == '"' {
+		return Unquote(data[vs:ve]), true
+	}
+	return "", false
+}
+
+func nextObjectMember(data []byte, i int) (int, bool) {
+	if i < len(data) && data[i] == ',' {
+		i = skipWS(data, i+1)
+		return i, i < len(data) && data[i] != '}'
+	}
+	return i, i < len(data) && data[i] == '}'
+}
+
 // usageRowsFor reads only the names one response can own, plus relay spills.
 // Live days keep their one-file lookup; only a day with an archive pays its scan.
 func usageRowsFor(dir, responseID, turnID string, allSpills bool) ([]storedUsageRow, error) {
-	if paths.IsDayName(filepath.Base(dir)) {
-		_, dataErr := os.Stat(dir + ".jsonl")
-		_, metaErr := os.Stat(dir + ".jsonl.idx")
-		if !errors.Is(dataErr, os.ErrNotExist) || !errors.Is(metaErr, os.ErrNotExist) {
-			primary, spills := rowNames(dir, responseID, turnID)
-			if !allSpills {
-				names := []string{filepath.Base(primary)}
-				for _, spill := range spills {
-					names = append(names, filepath.Base(spill))
-				}
-				return usageRowsNamed(dir, names)
-			}
-			rows, err := readUsageDay(dir)
-			if err != nil {
-				return nil, err
-			}
-			prefix := strings.TrimSuffix(filepath.Base(primary), ".json") + "."
-			var out []storedUsageRow
-			for _, row := range rows {
-				match := row.Name == filepath.Base(primary)
-				if allSpills {
-					// A spill a build before #633 wrote is still under the
-					// joined key's hash inside the archive, and the relay's
-					// turn is not the reader's to name. The day is read whole
-					// either way, so the row is found by the response id it
-					// carries (sameResponse decides).
-					match = match || strings.HasPrefix(row.Name, prefix) || namesResponse(row.Data, responseID)
-				} else {
-					for _, spill := range spills {
-						match = match || row.Name == filepath.Base(spill)
-					}
-				}
-				if match {
-					out = append(out, row)
-				}
-			}
-			return out, nil
-		}
+	if hasUsageArchive(dir) {
+		return usageRowsArchived(dir, responseID, turnID, allSpills)
 	}
 	primary, spills := rowNames(dir, responseID, turnID)
 	if allSpills {
@@ -289,6 +268,43 @@ func usageRowsFor(dir, responseID, turnID string, allSpills bool) ([]storedUsage
 		rows = append(rows, storedUsageRow{UsageArchiveRow: paths.UsageArchiveRow{Name: filepath.Base(path), Data: data}})
 	}
 	return rows, nil
+}
+
+func hasUsageArchive(dir string) bool {
+	if !paths.IsDayName(filepath.Base(dir)) {
+		return false
+	}
+	_, dataErr := os.Stat(dir + ".jsonl")
+	_, metaErr := os.Stat(dir + ".jsonl.idx")
+	return !errors.Is(dataErr, os.ErrNotExist) || !errors.Is(metaErr, os.ErrNotExist)
+}
+
+func usageRowsArchived(dir, responseID, turnID string, allSpills bool) ([]storedUsageRow, error) {
+	primary, spills := rowNames(dir, responseID, turnID)
+	primaryBase := filepath.Base(primary)
+	if !allSpills {
+		names := []string{primaryBase}
+		for _, spill := range spills {
+			names = append(names, filepath.Base(spill))
+		}
+		return usageRowsNamed(dir, names)
+	}
+	rows, err := readUsageDay(dir)
+	if err != nil {
+		return nil, err
+	}
+	// A spill a build before #633 wrote is still under the joined key's hash
+	// inside the archive, and the relay's turn is not the reader's to name. The
+	// day is read whole either way, so the row is found by the response id it
+	// carries (sameResponse decides).
+	prefix := strings.TrimSuffix(primaryBase, ".json") + "."
+	var out []storedUsageRow
+	for _, row := range rows {
+		if row.Name == primaryBase || strings.HasPrefix(row.Name, prefix) || namesResponse(row.Data, responseID) {
+			out = append(out, row)
+		}
+	}
+	return out, nil
 }
 
 // historicalSpillRows reads receipts in an unarchived folder under names no
@@ -414,45 +430,52 @@ func visitUsageReceipts(base, first, last string, notes ReceiptNotes, memoize bo
 		}
 		return err
 	}
-	var flat []UsageReceipt
-	for _, path := range flatRowFiles(base) {
-		data, _, err := readRowFile(path)
-		if err == nil {
-			flat = append(flat, UsageReceipt{path, data})
-		} else if errors.Is(err, os.ErrNotExist) {
-			if notes.Moved != nil {
-				notes.Moved(path)
-			}
-		} else {
-			unreadable(path, err)
-		}
-	}
+	flat := readFlatReceipts(base, notes.Moved, unreadable)
 	for _, name := range paths.DayNames(base, first, last) {
-		dir := filepath.Join(base, name)
-		if err := searchable(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
-			archived, aerr := readUsageArchiveWith(dir+".jsonl", memoize)
-			if aerr != nil || archived == nil {
-				return fmt.Errorf("%s: %w", dir, err)
-			}
-			for _, row := range archived {
-				if err := visit(UsageReceipt{filepath.Join(dir, row.Name), row.Data}); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		rows, err := readUsageDayNotesWith(dir, memoize, unreadable, notes.Moved)
-		if err != nil {
+		if err := visitDayReceipts(filepath.Join(base, name), memoize, unreadable, notes.Moved, visit); err != nil {
 			return err
-		}
-		for _, row := range rows {
-			if err := visit(UsageReceipt{filepath.Join(dir, row.Name), row.Data}); err != nil {
-				return err
-			}
 		}
 	}
 	for _, row := range flat {
 		if err := visit(row); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readFlatReceipts(base string, moved func(string), unreadable func(string, error)) []UsageReceipt {
+	var flat []UsageReceipt
+	for _, path := range flatRowFiles(base) {
+		data, _, err := readRowFile(path)
+		if err != nil {
+			noteRowReadErr(path, err, unreadable, moved)
+			continue
+		}
+		flat = append(flat, UsageReceipt{path, data})
+	}
+	return flat
+}
+
+func visitDayReceipts(dir string, memoize bool, unreadable func(string, error), moved func(string), visit func(UsageReceipt) error) error {
+	if err := searchable(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		archived, aerr := readUsageArchiveWith(dir+".jsonl", memoize)
+		if aerr != nil || archived == nil {
+			return fmt.Errorf("%s: %w", dir, err)
+		}
+		for _, row := range archived {
+			if err := visit(UsageReceipt{filepath.Join(dir, row.Name), row.Data}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	rows, err := readUsageDayNotesWith(dir, memoize, unreadable, moved)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if err := visit(UsageReceipt{filepath.Join(dir, row.Name), row.Data}); err != nil {
 			return err
 		}
 	}

@@ -35,7 +35,7 @@ func zshQuote(s string) string {
 		switch {
 		case c < 0x20 || c == 0x7f:
 			return shellWord(s)
-		case c >= 0x80 || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("!%+,-./:@_", c) >= 0:
+		case zshBareByte(c):
 		case (c == '=' || c == '~') && i > 0:
 		default:
 			b.WriteByte('\\')
@@ -43,6 +43,11 @@ func zshQuote(s string) string {
 		b.WriteByte(c)
 	}
 	return b.String()
+}
+
+func zshBareByte(c byte) bool {
+	return c >= 0x80 || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9' || strings.IndexByte("!%+,-./:@_", c) >= 0
 }
 
 // shellWord spells s as one shell word: bare when it is plain, else in single quotes.
@@ -82,7 +87,7 @@ var completionProbeAnswer func(zdot string) (bound, answered bool)
 // rc, a timeout); bound is true only when the shell named a completion. The
 // shell may write a zcompdump or touch nothing else a terminal's shells do
 // not; nothing of the person's is edited.
-func (flow *doctorFlow) completionBound(zdot string) (bound, answered bool) {
+func (flow *doctorRunner) completionBound(zdot string) (bound, answered bool) {
 	if completionProbeAnswer != nil {
 		return completionProbeAnswer(zdot)
 	}
@@ -175,8 +180,8 @@ func completionSpelling(dir string) string {
 // together the two methods stay quiet only when a new zsh answers that it
 // completes the ccmorph command. The whole hint fits in two short lines at an
 // 80-column terminal. Like the PATH row it reports and never edits.
-func (flow *doctorFlow) doctorCompletion() zshCompletion {
-	dir := filepath.Join(filepath.Dir(flow.l.libDir), "share", "zsh", "site-functions")
+func (flow *doctorRunner) doctorCompletion() zshCompletion {
+	dir := filepath.Join(filepath.Dir(flow.env.libDir), "share", "zsh", "site-functions")
 	c := zshCompletion{dir: dir, shown: completionSpelling(dir)}
 	if !paths.IsFile(filepath.Join(c.dir, "_ccmorph")) {
 		return c
@@ -203,16 +208,16 @@ func (flow *doctorFlow) doctorCompletion() zshCompletion {
 		return c
 	}
 	// Every line is its own row: doctor's report keeps one status word a line.
-	flow.status("INFO", "  fpath=("+c.fpathWord()+" $fpath)")
+	printStatus("INFO", "  fpath=("+c.fpathWord()+" $fpath)")
 	return c
 }
 
 // doctorCompinit prints the compinit half of the completion hint: nothing when
 // a new zsh completes ccmorph, or the compinit line carrying the lead as a
 // comment, so the two lines read as one self-contained hint.
-func (flow *doctorFlow) doctorCompinit(c zshCompletion) {
+func (flow *doctorRunner) doctorCompinit(c zshCompletion) {
 	if !c.ask || c.bound {
 		return
 	}
-	flow.status("INFO", "  autoload -Uz compinit && compinit # add both lines to "+c.rcName)
+	printStatus("INFO", "  autoload -Uz compinit && compinit # add both lines to "+c.rcName)
 }

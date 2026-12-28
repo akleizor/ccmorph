@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -61,8 +62,8 @@ func TestEveryHelpPageFitsEightyColumnsWithoutCuttingAWord(t *testing.T) {
 			if topic == "router" && i == len(lines)-1 {
 				continue
 			}
-			if cells(line) > 80 {
-				t.Errorf("help %q at 80 columns: line of %d cells: %q", topic, cells(line), line)
+			if ui.Cells(line) > 80 {
+				t.Errorf("help %q at 80 columns: line of %d cells: %q", topic, ui.Cells(line), line)
 			}
 		}
 		if got, want := strings.Join(strings.Fields(wide), " "), strings.Join(strings.Fields(piped), " "); got != want {

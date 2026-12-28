@@ -249,33 +249,44 @@ func serverToolBodyNeedsDrop(b []byte, d *doc) bool {
 			}
 		}
 	}
+	return messagesHaveServerTool(b, d)
+}
+
+func messagesHaveServerTool(b []byte, d *doc) bool {
 	msp, ok := lastMember(d.ms, "messages")
 	if !ok || b[msp.Start] != '[' {
 		return false
 	}
 	msgs, _ := Array(b, msp.Start)
 	for _, msg := range msgs {
-		if b[msg.Start] != '{' {
+		if msgHasServerToolBlock(b, msg) {
+			return true
+		}
+	}
+	return false
+}
+
+func msgHasServerToolBlock(b []byte, msg Span) bool {
+	if b[msg.Start] != '{' {
+		return false
+	}
+	ms, _ := Object(b, msg.Start)
+	csp, ok := lastMember(ms, "content")
+	if !ok || b[csp.Start] != '[' {
+		return false
+	}
+	blocks, _ := Array(b, csp.Start)
+	for _, blk := range blocks {
+		if b[blk.Start] != '{' {
 			continue
 		}
-		ms, _ := Object(b, msg.Start)
-		csp, ok := lastMember(ms, "content")
-		if !ok || b[csp.Start] != '[' {
+		bms, _ := Object(b, blk.Start)
+		bsp, ok := lastMember(bms, "type")
+		if !ok {
 			continue
 		}
-		blocks, _ := Array(b, csp.Start)
-		for _, blk := range blocks {
-			if b[blk.Start] != '{' {
-				continue
-			}
-			bms, _ := Object(b, blk.Start)
-			bsp, ok := lastMember(bms, "type")
-			if !ok {
-				continue
-			}
-			if typ, ok := str(b, bsp); ok && serverToolBlockType(typ) {
-				return true
-			}
+		if typ, ok := str(b, bsp); ok && serverToolBlockType(typ) {
+			return true
 		}
 	}
 	return false

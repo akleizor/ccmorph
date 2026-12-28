@@ -1,9 +1,9 @@
-package cli
+package ui
 
 import "strings"
 
 // cutIDs prefers a balanced head/tail cut, then cuts around distinguishing
-// characters. Widen only when no distinct forms fit (#385).
+// characters. Widen only when no distinct forms Fit (#385).
 func cutIDs(ids []string, width int) ([]string, int) {
 	out := make([]string, len(ids))
 	runes := make([][]rune, len(ids))
@@ -13,7 +13,7 @@ func cutIDs(ids []string, width int) ([]string, int) {
 	for i, id := range ids {
 		out[i] = noCntrl(id)
 		runes[i] = []rune(out[i])
-		if c := cells(out[i]); c > width {
+		if c := Cells(out[i]); c > width {
 			cut = append(cut, i)
 			widest = max(widest, c)
 		} else {
@@ -24,23 +24,7 @@ func cutIDs(ids []string, width int) ([]string, int) {
 		return out, width
 	}
 	parts := func(forms []string, w int) bool {
-		seen := map[string]string{}
-		for k, i := range cut {
-			if cells(forms[k]) > w || whole[forms[k]] {
-				return false
-			}
-			if id, ok := seen[forms[k]]; ok && id != out[i] {
-				return false
-			}
-			seen[forms[k]] = out[i]
-		}
-		return true
-	}
-	set := func(forms []string, w int) ([]string, int) {
-		for k, i := range cut {
-			out[i] = forms[k]
-		}
-		return out, w
+		return idFormsFit(out, cut, whole, forms, w)
 	}
 	// Include whole IDs when locating each ID's distinguishing characters.
 	own := ownPlaces(runes)
@@ -49,29 +33,50 @@ func cutIDs(ids []string, width int) ([]string, int) {
 		cutRunes[k], cutOwn[k] = runes[i], own[i]
 	}
 	if forms := balancedIDForms(out, runes, cut, own, width, parts); forms != nil {
-		return set(forms, width)
+		return applyIDForms(out, cut, forms, width)
 	}
 	diffs, diffsW := cutAtDifferences(cutRunes, cutOwn, width)
 	if diffsW <= width && parts(diffs, diffsW) {
-		return set(diffs, diffsW)
+		return applyIDForms(out, cut, diffs, diffsW)
 	}
 	if forms := cutOneEach(cutRunes, cutOwn, width); forms != nil && parts(forms, width) {
-		return set(forms, width)
+		return applyIDForms(out, cut, forms, width)
 	}
 	if parts(diffs, diffsW) {
-		return set(diffs, diffsW)
+		return applyIDForms(out, cut, diffs, diffsW)
 	}
 	return out, widest
 }
 
+func idFormsFit(out []string, cut []int, whole map[string]bool, forms []string, w int) bool {
+	seen := map[string]string{}
+	for k, i := range cut {
+		if Cells(forms[k]) > w || whole[forms[k]] {
+			return false
+		}
+		if id, ok := seen[forms[k]]; ok && id != out[i] {
+			return false
+		}
+		seen[forms[k]] = out[i]
+	}
+	return true
+}
+
+func applyIDForms(out []string, cut []int, forms []string, w int) ([]string, int) {
+	for k, i := range cut {
+		out[i] = forms[k]
+	}
+	return out, w
+}
+
 func balancedIDForms(ids []string, runes [][]rune, cut []int, own [][]int, width int, fits func([]string, int) bool) []string {
-	keep := width - 1 // cells the head and the tail take beside the "…"
+	keep := width - 1 // Cells the head and the tail take beside the "…"
 	if keep < 2 {
 		return nil
 	}
 	half := keep - keep/2
 	// The head that reaches past the first difference comes first, then
-	// the heads nearest an even split, in cells.
+	// the heads nearest an even split, in Cells.
 	var heads []int
 	first := firstDistinctHead(ids, runes, cut)
 	if first > 0 && first < keep {
@@ -107,7 +112,7 @@ func firstDistinctHead(ids []string, runes [][]rune, cut []int) int {
 				reach = max(reach, min(len(runes[i]), commonPrefix(runes[i], runes[j])+1))
 			}
 		}
-		first = max(first, cells(string(runes[i][:reach])))
+		first = max(first, Cells(string(runes[i][:reach])))
 	}
 	return first
 }
@@ -155,7 +160,7 @@ func cutOneEachShowing(ids [][]rune, own [][]int, reach, width int) []string {
 		for total := min(width-1, len(r)-1); total >= 2 && forms[k] == ""; total-- {
 			for h := range balancedHeads(total) {
 				f := markedID(r, func(i int) bool { return window[i] || i < h || i >= len(r)-(total-h) })
-				if cells(f) <= width && !used[f] {
+				if Cells(f) <= width && !used[f] {
 					used[f], forms[k] = true, f
 					break
 				}
@@ -293,7 +298,7 @@ type idDifferencePair struct{ a, b, p, s int }
 
 // cutAtDifferences keeps the first differing place from one edge for each
 // pair, treating the end of an ID as a place. First find the cheapest split
-// between front and back differences, then spend remaining cells on context.
+// between front and back differences, then spend remaining Cells on context.
 func cutAtDifferences(ids [][]rune, own [][]int, width int) ([]string, int) {
 	// edge is the place before an id's first character and after its last;
 	// no character is a negative rune.
@@ -337,7 +342,7 @@ func cutAtDifferences(ids [][]rune, own [][]int, width int) ([]string, int) {
 // drawIDDifferences renders the IDs with their first h places, their last t, c places at
 // each place where they differ, one before it and the rest after it (from
 // the start) or before it (from the end), and each of their own places
-// with one rune on each side where they fit.
+// with one rune on each side where they Fit.
 func drawIDDifferences(ids [][]rune, own [][]int, pairs []idDifferencePair, front, back []int, h, c, t int) []string {
 	forms := make([]string, len(ids))
 	lead := min(c, 1)
@@ -376,7 +381,7 @@ func drawIDDifferences(ids [][]rune, own [][]int, pairs []idDifferencePair, fron
 func widestIDForm(forms []string) int {
 	w := 0
 	for _, f := range forms {
-		w = max(w, cells(f))
+		w = max(w, Cells(f))
 	}
 	return w
 }
@@ -433,11 +438,11 @@ func commonSuffix(a, b []rune) int {
 }
 
 // idColumn is each row's visible part with its label cut by cutIDs to width
-// cells (#385) and its description beside it unchanged.
+// Cells (#385) and its description beside it unchanged.
 func idColumn(rows []string, display string, width int) ([]string, int) {
 	var ids []string
 	for _, r := range rows {
-		ids = append(ids, rowID(visible(r, display)))
+		ids = append(ids, RowID(visible(r, display)))
 	}
 	out, width := cutIDs(ids, width)
 	for i, r := range rows {

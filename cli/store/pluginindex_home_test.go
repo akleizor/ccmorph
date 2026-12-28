@@ -5,8 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // plantIndex plants a marketplace index under home whose one installLocation is
@@ -40,11 +38,7 @@ func TestNormalizePluginIndexHomeIsNeverTheCwd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("HOME", "")
-	os.Unsetenv("HOME")
-	old := paths.AccountHome
-	paths.AccountHome = func() string { return acct }
-	t.Cleanup(func() { paths.AccountHome = old })
+	t.Setenv("HOME", acct)
 	t.Chdir(cwd)
 
 	for _, tc := range []struct{ name, home string }{
@@ -54,7 +48,7 @@ func TestNormalizePluginIndexHomeIsNeverTheCwd(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			index, planted := plantIndex(t, filepath.Join(cwd, tc.home), profiles)
 			if !NormalizePluginIndex(tc.home, profiles) {
-				t.Fatal("repair failed even though there is no index under the account home")
+				t.Fatal("repair failed even though there is no index under HOME")
 			}
 			if got, err := os.ReadFile(index); err != nil || string(got) != planted {
 				t.Fatalf("the cwd's plugin index was rewritten:\n got %q (%v)\nwant %q", got, err, planted)

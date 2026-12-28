@@ -87,7 +87,7 @@ func TestTheRunDirIsRegisteredBeforeTheProxyStarts(t *testing.T) {
 // cache without a data race (run under -race).
 func TestConcurrentResolvesShareTheCacheWithoutARace(t *testing.T) {
 	l, h, _ := proxyFixture(t, map[string]string{"gw": "type=provider\nprovider=codex\nmodel=m1\n"})
-	resolve := h.resolver(l)
+	resolve := h.resolver(l.runtimeEnv())
 	for range 20 {
 		var wg sync.WaitGroup
 		for range 8 {
@@ -118,7 +118,7 @@ func TestATargetWhoseAdapterDiedIsResolvedAgain(t *testing.T) {
 	stale := &target{t: agentproxy.Target{Base: &url.URL{Scheme: "http", Host: "127.0.0.1:1"}}, lease: &daemonclient.DaemonLease{PID: dead.Process.Pid}}
 	stale.once.Do(func() {})
 	h.targets[id] = stale
-	tg, err := h.resolver(l)(agentproxy.Pick{Word: "gw", Model: "m1"})
+	tg, err := h.resolver(l.runtimeEnv())(agentproxy.Pick{Word: "gw", Model: "m1"})
 	if err == nil || tg.Base != nil {
 		t.Fatalf("the dead adapter's target was served: %+v %v", tg, err)
 	}
@@ -145,7 +145,7 @@ func TestGatewayPicksShareOneTargetPerProfile(t *testing.T) {
 	l := &launcher{dir: state, profileDirs: profiles, libexec: bin}
 	h := &agentHop{targets: map[string]*target{}}
 	defer h.stop()
-	resolve := h.resolver(l)
+	resolve := h.resolver(l.runtimeEnv())
 
 	// Strict unconfigured tier fails without poisoning subsequent valid picks.
 	if _, err := resolve(agentproxy.Pick{Word: "gw", Model: "opus", Strict: true}); err == nil || !strings.Contains(err.Error(), "no concrete model") {

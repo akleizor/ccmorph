@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -369,6 +370,8 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 		"gatewayd":       "cli/gatewayd",
 		"store":          "cli/store",
 		"ops":            "cli/ops",
+		"ui":             "cli/ui",
+		"install":        "cli/install",
 		"cli":            "cli",
 		"cmd":            "cmd/ccmorph-core",
 		"cmd-testdata":   "cmd/testdata/**",
@@ -395,7 +398,8 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 		"gatewayd":       {"leaf", "domain", "util", "bridge", "daemonclient", "quota", "agentproxy", "adapter"},
 		"store":          {"leaf", "domain", "util"},
 		"ops":            {"leaf", "domain", "util", "store"},
-		"cli":            {"leaf", "domain", "util", "bridge", "daemonclient", "shim", "quota", "agentproxy", "router", "adapter", "gatewayd", "store", "ops"},
+		"install":        {"leaf", "util", "store", "ops", "adapter"},
+		"cli":            {"leaf", "domain", "util", "bridge", "daemonclient", "shim", "quota", "agentproxy", "router", "adapter", "gatewayd", "store", "ops", "ui", "install"},
 		"cmd":            {"leaf", "domain", "util", "bridge", "shim", "quota", "agentproxy", "quirks", "adapter", "translator", "gatewayd", "ops", "cli", "rc"},
 		"acpbridge":      {"leaf", "domain", "bridge"},
 		"agyadapter":     {"leaf", "agymodel", "bridge", "acpbridge"},
@@ -430,19 +434,91 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 }
 
 func TestRuntimeArchitectureDocsRecordRC(t *testing.T) {
+	config, err := os.ReadFile(filepath.Join("..", ".go-arch-lint.yml"))
+	if err != nil {
+		t.Fatalf("read .go-arch-lint.yml: %v", err)
+	}
+	components, deps := parseArchLint(t, string(config))
+	if !slices.Contains(deps["cmd"], "rc") {
+		t.Error("deps.cmd.mayDependOn is missing rc")
+	}
+	for name, allowed := range deps {
+		if name != "cmd" && slices.Contains(allowed, "rc") {
+			t.Errorf("deps.%s.mayDependOn allows rc; only cmd may depend on rc", name)
+		}
+	}
+
 	raw, err := os.ReadFile(filepath.Join("..", "docs", "ARCHITECTURE.md"))
 	if err != nil {
 		t.Fatalf("read docs/ARCHITECTURE.md: %v", err)
 	}
 	doc := string(raw)
-	for _, want := range []string{
-		"| rc extension | `rc` | leaf, domain, util, `agentproxy` |",
-		"| cmd | `cmd/ccmorph-core` | leaf, domain, util, core engine, `agentproxy`, gateway, `cli`, `rc` |",
-		"only `cmd` may import it",
-		"never import `rc`",
-	} {
-		if !strings.Contains(doc, want) {
-			t.Errorf("docs/ARCHITECTURE.md does not record %q", want)
+	_, boundaries, ok := strings.Cut(doc, "\n### Import boundaries\n")
+	if !ok {
+		t.Fatal("docs/ARCHITECTURE.md is missing the Import boundaries section")
+	}
+	boundaries, _, _ = strings.Cut(boundaries, "\n## ")
+	boundaries, _, _ = strings.Cut(boundaries, "\n### ")
+	rows := make(map[string][]string)
+	for _, line := range strings.Split(boundaries, "\n") {
+		if !strings.HasPrefix(line, "|") || !strings.HasSuffix(line, "|") {
+			continue
+		}
+		cells := strings.Split(line[1:len(line)-1], "|")
+		if len(cells) != 3 {
+			continue
+		}
+		tier := strings.TrimSpace(cells[0])
+		if _, found := rows[tier]; found {
+			t.Fatalf("Import boundaries table repeats the %q row", tier)
+		}
+		rows[tier] = cells[1:]
+	}
+	for tier, component := range map[string]string{"rc extension": "rc", "cmd": "cmd"} {
+		row, found := rows[tier]
+		if !found {
+			t.Errorf("Import boundaries table is missing the %q row", tier)
+			continue
+		}
+		if pkg := strings.Trim(strings.TrimSpace(row[0]), "`"); pkg != components[component] {
+			t.Errorf("%s Packages = %q, want %q", tier, pkg, components[component])
+		}
+		var documented []string
+		for _, entry := range strings.Split(row[1], ",") {
+			name := strings.Trim(strings.TrimSpace(entry), "`")
+			if name == "core engine" || name == "gateway" {
+				// These cells name a tier; its Packages column lists its members.
+				group, found := rows[name]
+				if !found {
+					t.Fatalf("Import boundaries table references missing tier %q", name)
+				}
+				for _, pkg := range strings.Split(group[0], ",") {
+					documented = append(documented, archComponentName(components, pkg))
+				}
+				continue
+			}
+			documented = append(documented, archComponentName(components, entry))
+		}
+		if want := deps[component]; !slices.Equal(slices.Sorted(slices.Values(documented)), slices.Sorted(slices.Values(want))) {
+			t.Errorf("%s May import = %v, want deps.%s.mayDependOn = %v", tier, documented, component, want)
 		}
 	}
+	for _, claim := range []string{"only `cmd` may import it", "never import `rc`"} {
+		if !strings.Contains(boundaries, claim) {
+			t.Errorf("Import boundaries does not record %q", claim)
+		}
+	}
+}
+
+func archComponentName(components map[string]string, entry string) string {
+	name := strings.Trim(strings.TrimSpace(entry), "`")
+	if _, found := components[name]; found {
+		return name
+	}
+	for component, path := range components {
+		if strings.Trim(path, "[]") == name {
+			return component
+		}
+	}
+	return name
 }

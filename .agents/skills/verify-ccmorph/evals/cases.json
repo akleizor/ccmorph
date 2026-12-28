@@ -28,7 +28,7 @@
    "id": "use-marks-no-default",
    "feature": "default",
    "file": "cli/verbs.go",
-   "old": "marker, nameFmt = flow.l.colors.accent+\"*\"+flow.l.colors.reset, flow.l.colors.bold+d.name+flow.l.colors.reset",
+   "old": "marker, nameFmt = flow.env.colors.accent+\"*\"+flow.env.colors.reset, flow.env.colors.bold+d.name+flow.env.colors.reset",
    "new": "marker, nameFmt = \" \", d.name",
    "red": [
     "one_profile_marked_default"
@@ -58,8 +58,8 @@
    "id": "doctor-drops-claude-row",
    "feature": "doctor",
    "file": "cli/doctor_env.go",
-   "old": "l.status(\"OK\", \"claude executable: \"+p)",
-   "new": "l.status(\"OK\", \"claude binary: \"+p)",
+   "old": "printStatus(\"OK\", \"claude executable: \"+p)",
+   "new": "printStatus(\"OK\", \"claude binary: \"+p)",
    "red": [
     "names_the_claude_executable"
    ]

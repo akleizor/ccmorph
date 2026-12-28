@@ -54,7 +54,7 @@ func verbsExtraContains(t *testing.T, got string, want ...string) {
 func TestProbeOptionSelection(t *testing.T) {
 	l := verbsExtraLauncher(t)
 	var selection probeSelection
-	done, code := parseProbeOptions(l, []string{"--prof=first", "--profile", "second", "--model=m", "--declared-only", "--check", "--deadline", "1.5", "--probe-t=0.5", "--model"}, &selection)
+	done, code := parseProbeOptions(l.runtimeEnv(), []string{"--prof=first", "--profile", "second", "--model=m", "--declared-only", "--check", "--deadline", "1.5", "--probe-t=0.5", "--model"}, &selection)
 	if done || code != 0 || !selection.checkOnly || selection.opts.Deadline != 1.5 || selection.opts.ProbeTimeout != 0.5 ||
 		!slices.Equal(selection.profiles, []string{"first", "second"}) || !slices.Equal(selection.models, []string{"m", "-i"}) {
 		t.Fatalf("parse = (%v, %d, %+v)", done, code, selection)
@@ -331,7 +331,7 @@ func TestDispatchExtraHelpArityAndUnknown(t *testing.T) {
 			verbsExtraContains(t, stderr, tc.stderr)
 		})
 	}
-	if code, handled := dispatchHelpAndArity(l, "router", []string{"dispatch", "--", "--help"}); handled || code != 0 {
+	if code, handled := dispatchHelpAndArity(l.runtimeEnv(), "router", []string{"dispatch", "--", "--help"}); handled || code != 0 {
 		t.Fatalf("worker help was intercepted: (%d, %v)", code, handled)
 	}
 }
@@ -388,7 +388,7 @@ func TestDispatchExtraRunArguments(t *testing.T) {
 			var rest []string
 			_, stderr, code := capturePrepareOutput(t, func() int {
 				var rc int
-				account, picker, rest, rc = parseRunVerbArgs(l, tc.args)
+				account, picker, rest, rc = parseRunVerbArgs(l.runtimeEnv(), tc.args)
 				return rc
 			})
 			if code != tc.code || account != tc.account || picker != tc.picker || !slices.Equal(prepareRunVerbClaudeArgs(rest), tc.want) {
@@ -550,7 +550,7 @@ func TestStagesDispatchFixtures(t *testing.T) {
 	t.Cleanup(srv.Close)
 	base := srv.URL
 	const key = "fixture-key"
-	l.cache.memo[listingKey(base, key)] = listing
+	l.runner().rememberListing(base, key, listing)
 	l.logPath = filepath.Join(l.dir, "scratch.log")
 	verbsExtraWrite(t, l.conf("work"), "type=sub\nemail=fixture\x40example.test\ncontext_window.fixture-model=131072\n")
 	verbsExtraWrite(t, l.conf("gateway"), "type=apikey\nbase_url="+base+"\n"+"api_key="+key+"\nmonthly_budget_usd=20\n")
@@ -596,7 +596,7 @@ func TestStagesDispatchFixtures(t *testing.T) {
 			if usage, short := stageShort(tc.args); short {
 				t.Fatalf("invalid fixture: %s", usage)
 			}
-			out, stderr, code := capturePrepareOutput(t, func() int { return stages[tc.args[0]](l, tc.args) })
+			out, stderr, code := capturePrepareOutput(t, func() int { return stages[tc.args[0]](l.controller(), tc.args) })
 			if code != tc.code {
 				t.Fatalf("exit=%d want=%d stdout=%q stderr=%q", code, tc.code, out, stderr)
 			}

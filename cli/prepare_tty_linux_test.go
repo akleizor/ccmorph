@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/akleizor/ccmorph/cli/ui"
 )
 
 const (
@@ -166,7 +168,7 @@ func TestPrepareCmdTerminalInputChild(t *testing.T) {
 		}
 		defer func() { _ = other.Process.Kill(); _ = other.Wait() }()
 		setForegroundQuietly(0, int32(other.Process.Pid))
-		if fg, _ := foregroundPgrp(0); int(fg) == syscall.Getpgrp() {
+		if fg, _ := ui.ForegroundPgrp(0); int(fg) == syscall.Getpgrp() {
 			t.Fatal("helper did not move to the background")
 		}
 		go func() {
@@ -188,7 +190,7 @@ func TestPrepareCmdTerminalInputChild(t *testing.T) {
 	if rc := l.verbs().use([]string{"tty"}); rc != 0 {
 		t.Fatalf("use returned %d", rc)
 	}
-	fg, err := foregroundPgrp(0)
+	fg, err := ui.ForegroundPgrp(0)
 	if err != nil || int(fg) != syscall.Getpgrp() {
 		t.Fatalf("foreground pgrp after prepare = %d (%v), want restored %d", fg, err, syscall.Getpgrp())
 	}

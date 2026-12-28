@@ -84,18 +84,22 @@ type Edge struct {
 	// from the single ccmorph daemon (apikey/proxy gateway routes). Nil keeps
 	// the provider/direct-endpoint path.
 	Daemon *DaemonConfig
-	// leaseFn is the lease capability fixed at construction: NewEdge wires it
-	// from Daemon when present, and a nil value means this edge cannot lease.
-	leaseFn func(profile, model string) (string, lease, error)
 	// Log, when set, gets one line per request: method and path only.
 	Log io.Writer
 	// Now returns the current time for cooldown and loop-pin checks; defaults to time.Now when nil.
 	Now func() time.Time
 
+	logMu sync.Mutex
+	edgeHandoff
+	backoff map[backoffKey]time.Time // (switched profile, resolved upstream model) -> quota cooldown deadline (protected by mu)
+	pins    loopPins                 // each conversation's route for the loop it is in (edgeloop.go)
+	served  servedOutcome            // the asked-vs-served count of this edge run (edgeserved.go)
+}
+
+type edgeHandoff struct {
 	testHook func(stage string) // a test seam: called between a take's steps
-	logMu    sync.Mutex
-	mu       sync.Mutex // switched and held
-	takeMu   sync.Mutex // one take at a time, so held.<pid>.json never loses one
+	mu       sync.Mutex         // switched and held
+	takeMu   sync.Mutex         // one take at a time, so held.<pid>.json never loses one
 	// heldMu makes each publication of held.<pid>.json one step, its snapshot
 	// and its write together, so an older snapshot never lands over a newer.
 	// stopped (set under takeMu and heldMu both) ends takes and publications
@@ -106,13 +110,13 @@ type Edge struct {
 	ownTag  string
 	handoff map[string]endpoint
 	held    map[string]any
+	// leaseFn is the lease capability fixed at construction: NewEdge wires it
+	// from Daemon when present, and a nil value means this edge cannot lease.
+	leaseFn func(profile, model string) (string, lease, error)
 	// leases are the daemon leases held for the route ("" key) and each
 	// switched profile; closed on replacement and in Stop.
 	leases     map[string]lease
 	routeLease lease
-	backoff    map[backoffKey]time.Time // (switched profile, resolved upstream model) -> quota cooldown deadline (protected by mu)
-	pins       loopPins                 // each conversation's route for the loop it is in (edgeloop.go)
-	served     servedOutcome            // the asked-vs-served count of this edge run (edgeserved.go)
 }
 
 // backoffKey scopes a 429 quota cooldown to one resolved upstream model on a
@@ -604,6 +608,10 @@ type edgeState struct {
 	pick       Pick
 	pinKey     string
 	release    func()
+	edgeBody
+}
+
+type edgeBody struct {
 	// The body as its sender meant it, decoded once (coding.go), and the coding
 	// it came in, so a changed body goes on encoded the same way.
 	plain     []byte
@@ -706,19 +714,7 @@ func (e *Edge) route(r *http.Request, d *decision, pick Pick, via string) error 
 	es := d.edge
 	es.pick = pick
 	word, model, strict := pick.Word, pick.Model, pick.Strict
-	chain, source := switchChain(e.Inference, es.session)
-	if word == "" {
-		es.chain, word, via = chain, chain[0], source
-	} else if !strict && isSwitchedProfile(word) {
-		es.chain = []string{word, "route"}
-		if chain[0] == "account" {
-			// A missing agent pick can rejoin its explicitly selected account.
-			// A quota retry still cannot fall back to first-party billing.
-			es.chain = []string{word, "account", "route"}
-		}
-	} else {
-		es.chain = []string{word}
-	}
+	word, via, es.chain = e.routeChain(es.session, word, via, strict)
 	now := e.now()
 	p, err := e.inferenceBody(r, d)
 	if err != nil {
@@ -741,6 +737,22 @@ func (e *Edge) route(r *http.Request, d *decision, pick Pick, via string) error 
 		return err
 	}
 	return e.applyRoute(r.Method, d, p, asked, candidate)
+}
+
+func (e *Edge) routeChain(session, word, via string, strict bool) (string, string, []string) {
+	chain, source := switchChain(e.Inference, session)
+	if word == "" {
+		return chain[0], source, chain
+	}
+	if !strict && isSwitchedProfile(word) {
+		if chain[0] == "account" {
+			// A missing agent pick can rejoin its explicitly selected account.
+			// A quota retry still cannot fall back to first-party billing.
+			return word, via, []string{word, "account", "route"}
+		}
+		return word, via, []string{word, "route"}
+	}
+	return word, via, []string{word}
 }
 
 // resolveRoute takes one endpoint snapshot and applies the same model rule for
@@ -801,13 +813,7 @@ func (e *Edge) resolveProducer(es *edgeState, target, via, pick string) (loopPin
 		p.base, p.key = ep.upstream, ep.key
 		rule.tiers, rule.modelMap = ep.tiers, ep.modelMap
 	}
-	firstParty := target == "account"
-	if !firstParty && p.base != "" {
-		if u, err := url.Parse(p.base); err == nil {
-			firstParty = isFirst(u)
-		}
-	}
-	spec := TargetSpec{FirstParty: firstParty, Tiers: rule.tiers, ModelMap: rule.modelMap}
+	spec := TargetSpec{FirstParty: target == "account" || isFirstPartyBase(p.base), Tiers: rule.tiers, ModelMap: rule.modelMap}
 	var err error
 	p.model, err = spec.resolveExplicit(Pick{Word: target, Model: pick, Strict: es.pick.Strict}, es.reqModel, true)
 	if err != nil {
@@ -831,6 +837,11 @@ func (e *Edge) resolveProducer(es *edgeState, target, via, pick string) (loopPin
 		}
 	}
 	return p, true, nil
+}
+
+func isFirstPartyBase(base string) bool {
+	u, err := url.Parse(base)
+	return err == nil && isFirst(u)
 }
 
 func (e *Edge) applyRoute(method string, d *decision, p *ordjson.Obj, asked string, pin loopPin) error {

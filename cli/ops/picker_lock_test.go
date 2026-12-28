@@ -93,17 +93,16 @@ func TestProjectPickerKeepsAWriteMadeBetweenItsReadAndItsRename(t *testing.T) {
 		}
 		return true
 	}
-	old := store.ProfileJSONRead
-	t.Cleanup(func() { store.ProfileJSONRead = old })
 	var seen, pending []string
-	store.ProfileJSONRead = func(path string) {
+	save := func(path string, doc *ordjson.Obj) error {
 		seen = append(seen, path)
 		if !otherWriter(path) {
 			pending = append(pending, path)
 		}
+		return savePickerJSON(path, doc)
 	}
 	var errw bytes.Buffer
-	if got := ProjectPicker(in, &errw); got != PickerDone {
+	if got := projectPicker(in, &errw, save); got != PickerDone {
 		t.Fatalf("picker %d: %s", got, errw.String())
 	}
 	if len(seen) != 2 || seen[0] != state || seen[1] != layer {
@@ -131,10 +130,8 @@ func TestProjectPickerKeepsAWriteMadeBetweenItsReadAndItsRename(t *testing.T) {
 
 func TestProjectPickerHoldsTheLiveLockAloneWhileItRewrites(t *testing.T) {
 	in, profiles, _, _ := pickerLockFixture(t)
-	old := store.ProfileJSONRead
-	t.Cleanup(func() { store.ProfileJSONRead = old })
 	calls := 0
-	store.ProfileJSONRead = func(path string) {
+	save := func(path string, doc *ordjson.Obj) error {
 		calls++
 		if takeLive(t, profiles, "gw", syscall.LOCK_SH) {
 			t.Errorf("%s: the live lock could be taken shared under the rewrite", path)
@@ -142,9 +139,10 @@ func TestProjectPickerHoldsTheLiveLockAloneWhileItRewrites(t *testing.T) {
 		if takeLive(t, profiles, "gw", syscall.LOCK_EX) {
 			t.Errorf("%s: the live lock could be taken exclusively under the rewrite", path)
 		}
+		return savePickerJSON(path, doc)
 	}
 	var errw bytes.Buffer
-	if got := ProjectPicker(in, &errw); got != PickerDone {
+	if got := projectPicker(in, &errw, save); got != PickerDone {
 		t.Fatalf("picker %d: %s", got, errw.String())
 	}
 	if calls != 2 {
@@ -204,18 +202,17 @@ func TestRewriteWhileOpenKeepsAWriteMadeBetweenItsReadAndItsRename(t *testing.T)
 	if err := os.WriteFile(path, []byte(`{"model":"a"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	old := store.ProfileJSONRead
-	t.Cleanup(func() { store.ProfileJSONRead = old })
 	reads := 0
-	store.ProfileJSONRead = func(string) {
+	if err := store.RewriteWhileOpen(path, func(doc *ordjson.Obj) bool {
 		reads++
 		if reads == 1 {
 			if err := os.WriteFile(path, []byte(`{"model":"b","theme":"dark"}`), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}
-	}
-	if err := store.RewriteWhileOpen(path, func(doc *ordjson.Obj) bool { doc.Set("modelPicker", "rows"); return true }); err != nil {
+		doc.Set("modelPicker", "rows")
+		return true
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.RewriteWhileOpen(filepath.Join(t.TempDir(), "absent.json"), func(*ordjson.Obj) bool { return true }); err != nil {

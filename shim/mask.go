@@ -721,43 +721,7 @@ func (m *masker) restoreBody(b []byte, spaced bool) []byte {
 		return b
 	}
 	var edits []Edit
-	var walk func(i, depth int, input bool)
-	walk = func(i, depth int, input bool) {
-		if depth > maxDepth {
-			return
-		}
-		switch b[i] {
-		case '"':
-			end := scanString(b, i)
-			if s, _ := str(b, Span{i, end}); strings.Contains(s, "{{") {
-				if ns := m.restore(s, false); ns != s {
-					edits = append(edits, Edit{Start: i, End: end, IsText: true, Text: []byte(ns)})
-				}
-			}
-		case '{':
-			ms, _ := Object(b, i)
-			typ := ""
-			if v, ok := lastMember(ms, "type"); ok {
-				typ, _ = str(b, v)
-			}
-			// Outside tool input a thinking block keeps its placeholders, so
-			// a replayed block still matches its signature. Inside tool input
-			// the masking side reaches every leaf, so the restorer does too.
-			if !input && (typ == "thinking" || typ == "redacted_thinking") {
-				return
-			}
-			tool := typ == "tool_use" || typ == "server_tool_use"
-			for _, mb := range ms {
-				walk(mb.Value.Start, depth+1, input || (tool && mb.Key == "input"))
-			}
-		case '[':
-			es, _ := Array(b, i)
-			for _, e := range es {
-				walk(e.Start, depth+1, input)
-			}
-		}
-	}
-	walk(skipWS(b, 0), 0, false)
+	m.collectRestoreEdits(b, skipWS(b, 0), 0, false, &edits)
 	if len(edits) == 0 {
 		return b
 	}
@@ -766,6 +730,46 @@ func (m *masker) restoreBody(b []byte, spaced bool) []byte {
 		return b
 	}
 	return out
+}
+
+func (m *masker) collectRestoreEdits(b []byte, i, depth int, input bool, edits *[]Edit) {
+	if depth > maxDepth {
+		return
+	}
+	switch b[i] {
+	case '"':
+		end := scanString(b, i)
+		if s, _ := str(b, Span{i, end}); strings.Contains(s, "{{") {
+			if ns := m.restore(s, false); ns != s {
+				*edits = append(*edits, Edit{Start: i, End: end, IsText: true, Text: []byte(ns)})
+			}
+		}
+	case '{':
+		m.collectRestoreObjectEdits(b, i, depth, input, edits)
+	case '[':
+		es, _ := Array(b, i)
+		for _, e := range es {
+			m.collectRestoreEdits(b, e.Start, depth+1, input, edits)
+		}
+	}
+}
+
+func (m *masker) collectRestoreObjectEdits(b []byte, i, depth int, input bool, edits *[]Edit) {
+	ms, _ := Object(b, i)
+	typ := ""
+	if v, ok := lastMember(ms, "type"); ok {
+		typ, _ = str(b, v)
+	}
+	// Outside tool input a thinking block keeps its placeholders, so a replayed
+	// block still matches its signature. Inside tool input the masking side
+	// reaches every leaf, so the restorer does too.
+	if !input && (typ == "thinking" || typ == "redacted_thinking") {
+		return
+	}
+	tool := typ == "tool_use" || typ == "server_tool_use"
+	for _, mb := range ms {
+		m.collectRestoreEdits(b, mb.Value.Start, depth+1, input || (tool && mb.Key == "input"), edits)
+	}
 }
 
 // maskedJSON is the usage row's "masked" member: distinct values by kind.

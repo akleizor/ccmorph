@@ -145,6 +145,31 @@ func UsageStoreLockWithin(base string, exclusive bool, wait time.Duration) (*os.
 
 func usageStoreLock(base string, exclusive, nonblocking bool) (*os.File, error) {
 	lockPath := filepath.Join(base, ".move.lock")
+	f, err := openUsageLock(lockPath, exclusive)
+	if err != nil || f == nil {
+		return f, err
+	}
+	op := syscall.LOCK_SH
+	if exclusive {
+		op = syscall.LOCK_EX
+	}
+	if nonblocking {
+		op |= syscall.LOCK_NB
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), op)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func openUsageLock(lockPath string, exclusive bool) (*os.File, error) {
 	var f *os.File
 	var err error
 	if !exclusive {
@@ -173,23 +198,6 @@ func usageStoreLock(base string, exclusive, nonblocking bool) (*os.File, error) 
 			}
 			return nil, err
 		}
-	}
-	op := syscall.LOCK_SH
-	if exclusive {
-		op = syscall.LOCK_EX
-	}
-	if nonblocking {
-		op |= syscall.LOCK_NB
-	}
-	for {
-		err = syscall.Flock(int(f.Fd()), op)
-		if !errors.Is(err, syscall.EINTR) {
-			break
-		}
-	}
-	if err != nil {
-		f.Close()
-		return nil, err
 	}
 	return f, nil
 }
@@ -268,11 +276,6 @@ func archiveFileStamp(path string) (FileStamp, bool) {
 // production keeps the constant.
 var ArchiveSettle = 2 * time.Second
 
-// UsageArchiveLoaded, when set, is called with the day path on every read of an
-// archive generation from disk — never on a memo hit. A test arms it to bound
-// what a pass loads; it is nil in production.
-var UsageArchiveLoaded func(dayPath string)
-
 type archiveMemo struct {
 	stamp ArchiveStamp
 	rows  []UsageArchiveRow
@@ -326,7 +329,13 @@ func callerRows(rows []UsageArchiveRow) []UsageArchiveRow {
 // Neither file present returns nil, nil; incomplete or mismatched generations
 // return no rows and an error.
 func ReadUsageArchive(dayPath string) ([]UsageArchiveRow, error) {
-	return readUsageArchive(dayPath, true)
+	return ReadUsageArchiveObserved(dayPath, nil)
+}
+
+// ReadUsageArchiveObserved reads like ReadUsageArchive and calls onLoad with
+// the day path when at least one archive file is loaded, not on memo hits.
+func ReadUsageArchiveObserved(dayPath string, onLoad func(string)) ([]UsageArchiveRow, error) {
+	return readUsageArchive(dayPath, true, onLoad)
 }
 
 // ReadUsageArchiveUncached reads and verifies usage/<day>.jsonl without
@@ -334,7 +343,7 @@ func ReadUsageArchive(dayPath string) ([]UsageArchiveRow, error) {
 // (migration and background compaction) uses this so scanning historical days
 // does not pin hundreds of megabytes in a long-lived daemon's heap.
 func ReadUsageArchiveUncached(dayPath string) ([]UsageArchiveRow, error) {
-	return readUsageArchive(dayPath, false)
+	return readUsageArchive(dayPath, false, nil)
 }
 
 type archiveFileEntry struct {
@@ -347,12 +356,12 @@ type archiveGeneration struct {
 	Files  []archiveFileEntry `json:"files"`
 }
 
-func loadArchivePair(dayPath string) (data, meta []byte, absent bool, err error) {
+func loadArchivePair(dayPath string, onLoad func(string)) (data, meta []byte, absent bool, err error) {
 	// Never waits on a FIFO left under an archive's name (#654).
 	data, dataErr := ReadRegularFile(dayPath)
 	meta, metaErr := ReadRegularFile(dayPath + ".idx")
-	if UsageArchiveLoaded != nil && (dataErr == nil || metaErr == nil) {
-		UsageArchiveLoaded(dayPath)
+	if onLoad != nil && (dataErr == nil || metaErr == nil) {
+		onLoad(dayPath)
 	}
 	if errors.Is(dataErr, os.ErrNotExist) && errors.Is(metaErr, os.ErrNotExist) {
 		return nil, nil, true, nil
@@ -425,14 +434,14 @@ func buildArchiveRows(dayPath string, data []byte, files []archiveFileEntry) ([]
 	return rows, nil
 }
 
-func readUsageArchive(dayPath string, memoize bool) ([]UsageArchiveRow, error) {
+func readUsageArchive(dayPath string, memoize bool, onLoad func(string)) ([]UsageArchiveRow, error) {
 	stamp, haveStamp := UsageArchiveStamp(dayPath)
 	if memoize && haveStamp {
 		if rows, ok := archiveMemoGet(dayPath, stamp); ok {
 			return rows, nil
 		}
 	}
-	data, meta, absent, err := loadArchivePair(dayPath)
+	data, meta, absent, err := loadArchivePair(dayPath, onLoad)
 	if err != nil || absent {
 		return nil, err
 	}

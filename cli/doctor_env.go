@@ -14,10 +14,10 @@ import (
 // config dir. answered is false when claude did not finish in time — a hang is
 // "cannot tell", never a guess. The answer is read from the output: a real
 // signed-out status still prints its JSON and exits 1.
-func (l *doctorFlow) signInStatus(name string) (out []byte, answered bool) {
+func (l *doctorRunner) signInStatus(name string) (out []byte, answered bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), authStatusDeadline)
 	defer cancel()
-	cmd := l.l.adder().claudeAuthCtx(ctx, filepath.Join(l.l.profileDirs, name), "status")
+	cmd := (&addWizard{env: l.env}).claudeAuthCtx(ctx, filepath.Join(l.env.profileDirs, name), "status")
 	// A wedged claude's helpers can outlive it holding the output pipe; after
 	// the kill, wait at most this long for the pipe before reading what came.
 	cmd.WaitDelay = time.Second
@@ -49,22 +49,22 @@ func subSignInVerdict(name string, out []byte, answered bool) (kind, msg, fix st
 	}
 }
 
-func (l *doctorFlow) status(kind, msg string) { l.l.status(kind, msg) }
+func (l *doctorRunner) status(kind, msg string) { printStatus(kind, msg) }
 
 // doctorClaude is the claude row; false only when it printed a FAIL.
-func (l *doctorFlow) doctorClaude() bool {
+func (l *doctorRunner) doctorClaude() bool {
 	if p, err := exec.LookPath("claude"); err == nil {
-		l.status("OK", "claude executable: "+p)
+		printStatus("OK", "claude executable: "+p)
 		return true
 	}
-	l.status("FAIL", "claude executable: "+ops.ClaudeMissing)
+	printStatus("FAIL", "claude executable: "+ops.ClaudeMissing)
 	return false
 }
 
 // doctorEnvironment is what a fresh install can say before any profile exists.
-func (l *doctorFlow) doctorEnvironment() int {
+func (l *doctorRunner) doctorEnvironment() int {
 	failed := 0
-	l.status("OK", "ccmorph: "+l.l.version)
+	printStatus("OK", "ccmorph: "+l.env.version)
 	// GH-2209: `ccmorph serve` starts the single daemon without requiring any
 	// profile, so the environment report — what a no-profile install runs —
 	// carries the daemon row too; staleness must not live only in the
@@ -75,20 +75,20 @@ func (l *doctorFlow) doctorEnvironment() int {
 	}
 	tool := func(name, missing string) {
 		if p, err := exec.LookPath(name); err == nil {
-			l.status("INFO", name+": "+p)
+			printStatus("INFO", name+": "+p)
 		} else {
-			l.status("INFO", name+": not found ("+missing+")")
+			printStatus("INFO", name+": not found ("+missing+")")
 		}
 	}
 	tool("fzf", "numbered menus")
 	tool("cliproxyapi", "provider OAuth profiles")
 	if p, err := exec.LookPath("ccmorph"); err == nil {
-		l.status("OK", "PATH: ccmorph is on PATH ("+filepath.Dir(p)+")")
+		printStatus("OK", "PATH: ccmorph is on PATH ("+filepath.Dir(p)+")")
 	} else {
-		l.status("INFO", "PATH: ccmorph is not on PATH (add the directory it was installed to)")
+		printStatus("INFO", "PATH: ccmorph is not on PATH (add the directory it was installed to)")
 	}
 	l.doctorCompinit(l.doctorCompletion())
-	l.status("INFO", "state: "+l.l.dir+" (no profiles yet) — next: ccmorph add <name>")
+	printStatus("INFO", "state: "+l.env.dir+" (no profiles yet) — next: ccmorph add <name>")
 	return failed
 }
 

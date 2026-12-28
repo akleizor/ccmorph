@@ -105,11 +105,43 @@ func (h *Handler) Close() {
 	}
 }
 
+func buildRoutes(models []ModelRoute) (map[string]ModelRoute, bool) {
+	routes := make(map[string]ModelRoute, len(models))
+	hasNative := false
+	for _, route := range models {
+		routes[route.Name] = route
+		if route.Dialect == "anthropic" {
+			hasNative = true
+		}
+	}
+	return routes, hasNative
+}
+
+func sameSidecarScope(old, c *snapshot) bool {
+	return old != nil && old.APIKey == c.APIKey && old.Upstream == c.Upstream && old.OpenAIBase == c.OpenAIBase
+}
+
+func snapshotClient(old *snapshot, proxyURL string) *http.Client {
+	if old != nil && old.ProxyURL == proxyURL {
+		return old.client
+	}
+	via := netroute.Parse(proxyURL)
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConnsPerHost = tr.MaxIdleConns
+	tr.Proxy = func(r *http.Request) (*url.URL, error) { return netroute.Proxy(via, r) }
+	tr.TLSClientConfig = netroute.ExtraCAs()
+	client := &http.Client{Transport: tr, CheckRedirect: shim.RedirectPolicy(false)}
+	if old != nil && old.client != nil {
+		old.client.CloseIdleConnections()
+	}
+	return client
+}
+
 func buildSnapshot(old *snapshot, cfg Config, requireLoopback bool) (*snapshot, error) {
 	if cfg.APIKey == "" || (requireLoopback && cfg.Host != "127.0.0.1") {
 		return nil, fmt.Errorf("expected loopback host and a nonempty key")
 	}
-	c := &snapshot{Config: cfg, routes: make(map[string]ModelRoute, len(cfg.Models))}
+	c := &snapshot{Config: cfg}
 	if c.RequestRetry == 0 {
 		c.RequestRetry = 3
 	}
@@ -119,30 +151,13 @@ func buildSnapshot(old *snapshot, cfg Config, requireLoopback bool) (*snapshot, 
 	if c.OpenAIBase == "" {
 		c.OpenAIBase = ctxwindow.APIURL(c.Upstream, "/v1")
 	}
-	for _, route := range c.Models {
-		c.routes[route.Name] = route
-		if route.Dialect == "anthropic" {
-			c.hasNative = true
-		}
-	}
-	if old != nil && old.APIKey == c.APIKey && old.Upstream == c.Upstream && old.OpenAIBase == c.OpenAIBase {
+	c.routes, c.hasNative = buildRoutes(c.Models)
+	if sameSidecarScope(old, c) {
 		c.cache = old.cache
 	} else {
 		c.cache = &sidecar{}
 	}
-	if old != nil && old.ProxyURL == c.ProxyURL {
-		c.client = old.client
-	} else {
-		via := netroute.Parse(c.ProxyURL)
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.MaxIdleConnsPerHost = tr.MaxIdleConns
-		tr.Proxy = func(r *http.Request) (*url.URL, error) { return netroute.Proxy(via, r) }
-		tr.TLSClientConfig = netroute.ExtraCAs()
-		c.client = &http.Client{Transport: tr, CheckRedirect: shim.RedirectPolicy(false)}
-		if old != nil && old.client != nil {
-			old.client.CloseIdleConnections()
-		}
-	}
+	c.client = snapshotClient(old, c.ProxyURL)
 	return c, nil
 }
 
@@ -590,51 +605,65 @@ func (c *snapshot) newUpstreamRequest(r *http.Request, target, dialect string, p
 	return req, nil
 }
 
+func peekSuccessBody(resp *http.Response) (bool, error) {
+	if isSSE(resp) {
+		reader := bufio.NewReader(resp.Body)
+		if _, err := reader.Peek(1); err == nil {
+			resp.Body = readCloser{reader, resp.Body}
+			return true, nil
+		} else {
+			resp.Body.Close()
+			return false, err
+		}
+	}
+	// A truncated JSON body is still retryable: nothing has been sent yet.
+	data, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err == nil {
+		resp.Body = io.NopCloser(bytes.NewReader(data))
+		return true, nil
+	}
+	return false, err
+}
+
+func (c *snapshot) checkRateLimitResponse(resp *http.Response, httpAttempts int) (bool, http.Header) {
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	nonRetryable := shim.IsNonRetryableError(resp.StatusCode, errBody)
+	ra, hasRA := parseRetryAfterHeader(resp.Header)
+	longLockout := hasRA && ra > forwardRetryCap
+	if nonRetryable || longLockout || httpAttempts >= c.RequestRetry {
+		if nonRetryable {
+			resp.Header.Set(shim.ShouldRetryHeader, "false")
+		}
+		resp.Body = readCloser{io.MultiReader(bytes.NewReader(errBody), resp.Body), resp.Body}
+		return true, nil
+	}
+	resp.Body.Close()
+	return false, resp.Header
+}
+
+func isRetryableStatus(code int) bool {
+	return code == 408 || code == 429 || code >= 500
+}
+
 func (c *snapshot) checkUpstreamResponse(resp *http.Response, httpAttempts int) (bool, http.Header, error) {
-	var retryHdr http.Header
-	var err error
 	code := resp.StatusCode
 	if code/100 == 2 {
-		if isSSE(resp) {
-			reader := bufio.NewReader(resp.Body)
-			if _, err = reader.Peek(1); err == nil {
-				resp.Body = readCloser{reader, resp.Body}
-				return true, nil, nil
-			}
-			resp.Body.Close()
-		} else {
-			// A truncated JSON body is still retryable: nothing has been sent yet.
-			var data []byte
-			data, err = io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if err == nil {
-				resp.Body = io.NopCloser(bytes.NewReader(data))
-				return true, nil, nil
-			}
-		}
-	} else if code == http.StatusPaymentRequired {
+		ok, err := peekSuccessBody(resp)
+		return ok, nil, err
+	}
+	if code == http.StatusPaymentRequired {
 		resp.Header.Set(shim.ShouldRetryHeader, "false")
 		return true, nil, nil
-	} else if code == http.StatusTooManyRequests && !shim.RetryForbidden(resp.Header) {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		nonRetryable := shim.IsNonRetryableError(code, errBody)
-		ra, hasRA := parseRetryAfterHeader(resp.Header)
-		longLockout := hasRA && ra > forwardRetryCap
-		if nonRetryable || longLockout || httpAttempts >= c.RequestRetry {
-			if nonRetryable {
-				resp.Header.Set(shim.ShouldRetryHeader, "false")
-			}
-			resp.Body = readCloser{io.MultiReader(bytes.NewReader(errBody), resp.Body), resp.Body}
-			return true, nil, nil
-		}
-		retryHdr = resp.Header
-		resp.Body.Close()
-	} else if httpAttempts >= c.RequestRetry || shim.RetryForbidden(resp.Header) || (code != 408 && code != 429 && code < 500) {
-		return true, nil, nil
-	} else {
-		retryHdr = resp.Header
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		resp.Body.Close()
 	}
-	return false, retryHdr, err
+	if code == http.StatusTooManyRequests && !shim.RetryForbidden(resp.Header) {
+		done, retryHdr := c.checkRateLimitResponse(resp, httpAttempts)
+		return done, retryHdr, nil
+	}
+	if httpAttempts >= c.RequestRetry || shim.RetryForbidden(resp.Header) || !isRetryableStatus(code) {
+		return true, nil, nil
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+	return false, resp.Header, nil
 }

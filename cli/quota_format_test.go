@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/akleizor/ccmorph/cli/ui"
 )
 
 // TestEnvCeilingAnswersOnlyForAKeyTheEngineAccepts pins envCeiling at its own
@@ -156,8 +158,8 @@ func TestWarnLinesPrefixesAndNeverCutsAWord(t *testing.T) {
 		t.Errorf("the prefix appears exactly once, seen %d times: %q", got, lines)
 	}
 	for _, line := range lines {
-		if cells(line) > 25 {
-			t.Errorf("line of %d cells exceeds the 25-column width: %q", cells(line), line)
+		if ui.Cells(line) > 25 {
+			t.Errorf("line of %d cells exceeds the 25-column width: %q", ui.Cells(line), line)
 		}
 	}
 	if got, want := strings.Join(strings.Fields(strings.Join(lines, " ")), " "),

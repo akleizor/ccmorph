@@ -38,30 +38,16 @@ func afterDashDash(args []string) []string {
 // native link to the same file (or a dangling one) gives way, and a linked
 // parent dir becomes a real one first (#466). False while any file stayed.
 func keepHistory(from, to string) bool {
-	var dirs, files []string
-	filepath.WalkDir(from, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || p == from {
-			return nil
-		}
-		if d.IsDir() {
-			dirs = append(dirs, p)
-		} else if d.Type().IsRegular() {
-			files = append(files, p)
-		}
-		return nil
-	})
-	gives := func(dest, f string) bool {
-		return paths.IsSymlink(dest) && (paths.SameFile(dest, f) || !paths.Exists(dest))
-	}
+	dirs, files := listHistoryEntries(from)
 	for _, f := range dirs {
 		dest := filepath.Join(to, strings.TrimPrefix(f, from+"/"))
-		if gives(dest, f) && os.Remove(dest) == nil {
+		if givesWay(dest, f) && os.Remove(dest) == nil {
 			os.MkdirAll(dest, 0o755)
 		}
 	}
 	for _, f := range files {
 		dest := filepath.Join(to, strings.TrimPrefix(f, from+"/"))
-		if gives(dest, f) {
+		if givesWay(dest, f) {
 			os.Remove(dest)
 		}
 		if paths.Lexists(dest) {
@@ -73,6 +59,29 @@ func keepHistory(from, to string) bool {
 			}
 		}
 	}
+	return !historyRemaining(from)
+}
+
+func listHistoryEntries(from string) (dirs, files []string) {
+	filepath.WalkDir(from, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == from {
+			return nil
+		}
+		if d.IsDir() {
+			dirs = append(dirs, p)
+		} else if d.Type().IsRegular() {
+			files = append(files, p)
+		}
+		return nil
+	})
+	return dirs, files
+}
+
+func givesWay(dest, f string) bool {
+	return paths.IsSymlink(dest) && (paths.SameFile(dest, f) || !paths.Exists(dest))
+}
+
+func historyRemaining(from string) bool {
 	left := false
 	filepath.WalkDir(from, func(p string, d fs.DirEntry, err error) error {
 		if err == nil && d.Type().IsRegular() {
@@ -81,7 +90,7 @@ func keepHistory(from, to string) bool {
 		}
 		return nil
 	})
-	return !left
+	return left
 }
 
 // moveBridgeFiles moves a profile's bridge state with the auth directory; a

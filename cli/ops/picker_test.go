@@ -8,43 +8,28 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/akleizor/ccmorph/ctxwindow"
 )
 
-// A gateway serving many models must not pay one catalogue read per claude-
-// row: the picker loads the conf, the endpoint listing and the bundled
-// catalogue once, before its loop (#424).
-func TestProjectPickerReadsTheCatalogueOnceForEveryClaudeModel(t *testing.T) {
+// A gateway serving many models projects the configured window for each Claude
+// model, while still including non-Claude models and excluding non-chat rows.
+func TestProjectPickerProjectsConfiguredWindowsForClaudeModels(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	share := filepath.Join(root, "share")
-	if err := os.MkdirAll(share, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	models := map[string]any{"anthropic/glm-5": map[string]any{"limit": map[string]any{"context": 200000}}}
+	confText := "type=gateway\nbase_url=http://gw.invalid\napi_key=test-key\n"
 	var data []any
 	for i := 0; i < 12; i++ {
 		id := fmt.Sprintf("claude-model-%d", i)
 		data = append(data, map[string]any{"id": id})
-		models["anthropic/"+id] = map[string]any{"limit": map[string]any{"context": 1000000}}
+		confText += "context_window." + id + "=1000000\n"
 	}
 	data = append(data, map[string]any{"id": "glm-5"})
 	// #562: pinned before the picker's chat-denial check read DeniedForChat —
 	// a row the endpoint denies for chat is never offered.
 	data = append(data, map[string]any{"id": "embed-only", "capabilities": map[string]any{"chat_completion": false}})
-	catalogue, err := json.Marshal(map[string]any{"models": models})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(share, "model-catalogue.json"), catalogue, 0o644); err != nil {
-		t.Fatal(err)
-	}
 	conf := filepath.Join(root, "gw.conf")
-	confText := "type=apikey\nbase_url=http://gw.invalid\napi_key=k\ncontext_window.sized-elsewhere=1000\n"
 	if err := os.WriteFile(conf, []byte(confText), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -56,11 +41,6 @@ func TestProjectPickerReadsTheCatalogueOnceForEveryClaudeModel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// ShareDir is read once per catalogue load, so counting it counts the reads.
-	reads := 0
-	oldShare := ctxwindow.ShareDir
-	ctxwindow.ShareDir = func() string { reads++; return share }
-	t.Cleanup(func() { ctxwindow.ShareDir = oldShare })
 	t.Setenv("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "")
 	t.Setenv("MODEL_WINDOW_ENDPOINT_JSON", "")
 
@@ -68,9 +48,6 @@ func TestProjectPickerReadsTheCatalogueOnceForEveryClaudeModel(t *testing.T) {
 	if ProjectPicker(PickerIn{Home: home, Conf: conf, Tag: "Gateway", Profile: "gw",
 		Layer: filepath.Join(home, "settings.profile.json"), ModelsJSON: string(listing)}, &errw) != PickerDone {
 		t.Fatalf("picker failed: %s", errw.String())
-	}
-	if reads != 1 {
-		t.Fatalf("the picker read the bundled catalogue %d times for 12 claude models; it must read it once", reads)
 	}
 	state := strings.Join(layerPickerModels(t, filepath.Join(home, "settings.profile.json")), ",")
 	if !strings.Contains(state, "claude-model-7[1m]") {

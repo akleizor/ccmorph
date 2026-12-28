@@ -140,7 +140,7 @@ func ServeIO(stateDir, profileDirs, core string, args []string, stdout, stderr i
 	logf := func(format string, a ...any) {
 		fmt.Fprintf(stderr, format+"\n", a...)
 	}
-	ds := NewServer(stateDir, profileDirs, true, logf)
+	ds := NewServer(ServerConfig{StateDir: stateDir, ProfileDirs: profileDirs, Supervised: true, Logf: logf})
 	defer ds.Close()
 
 	gw, err := agentproxy.StartGateway(agentproxy.GatewayOptions{

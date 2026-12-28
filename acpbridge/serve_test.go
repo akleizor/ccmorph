@@ -20,7 +20,7 @@ func TestServeHelperProcess(t *testing.T) {
 		return
 	}
 	args := strings.Split(os.Getenv("ACP_SERVE_ARGS"), "\n")
-	os.Exit(Serve(testBackend(), args))
+	os.Exit((&Server{Backend: testBackend()}).Serve(args))
 }
 
 func TestServeShutdownKillsTermIgnoringTurnGroup(t *testing.T) {

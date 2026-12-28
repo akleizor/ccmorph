@@ -24,8 +24,15 @@ import (
 
 func runCLI(t *testing.T, want int, args ...string) string {
 	t.Helper()
+	return runRouterCLI(t, func(args []string, in io.Reader, out, errw io.Writer) int {
+		return Main(args, in, out, errw, nil)
+	}, want, args...)
+}
+
+func runRouterCLI(t *testing.T, main func([]string, io.Reader, io.Writer, io.Writer) int, want int, args ...string) string {
+	t.Helper()
 	var out, stderr bytes.Buffer
-	if got := Main(args, strings.NewReader(""), &out, &stderr); got != want {
+	if got := main(args, strings.NewReader(""), &out, &stderr); got != want {
 		t.Fatalf("%v returned %d, want %d: %s %s", args, got, want, out.String(), stderr.String())
 	}
 	return out.String()
@@ -50,8 +57,26 @@ func TestCommands(t *testing.T) {
 		Enabled bool
 		Pick    Option
 	}
-	if json.Unmarshal([]byte(runCLI(t, 0, "status", "--refresh", "--json")), &status) != nil || status.Enabled || status.Pick.Profile != "free" {
+	var quotaProfiles [][]string
+	statusArgs := []string{"status", "--refresh", "--json"}
+	out := runRouterCLI(t, func(args []string, in io.Reader, out, errw io.Writer) int {
+		return Main(args, in, out, errw, func(names []string) string {
+			quotaProfiles = append(quotaProfiles, slices.Clone(names))
+			return ""
+		})
+	}, 0, statusArgs...)
+	if json.Unmarshal([]byte(out), &status) != nil || status.Enabled || status.Pick.Profile != "free" {
 		t.Fatalf("status: %+v", status)
+	}
+	if cached := runCLI(t, 0, statusArgs...); cached != out {
+		t.Fatalf("status without quota input changed output: %s", cached)
+	}
+	if len(quotaProfiles) != 1 {
+		t.Fatalf("quota input leaked into another invocation or was not called: %v", quotaProfiles)
+	}
+	slices.Sort(quotaProfiles[0])
+	if !slices.Equal(quotaProfiles[0], []string{"acct", "free", "freetop", "other"}) {
+		t.Fatalf("quota input received profiles %v", quotaProfiles[0])
 	}
 	if !strings.Contains(runCLI(t, 0, "task", "--explain", "@ccmorph code/mid\nwork"), "dropped: acct: disabled") {
 		t.Fatal("missing exclusion")
@@ -60,6 +85,32 @@ func TestCommands(t *testing.T) {
 		t.Fatal("preview wrote history")
 	}
 }
+func TestRouterFlatJSON(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		wire string
+		dst  any
+	}{
+		{"config", `{"enabled":true,"timeout":1,"benchmarks_file":"bench.json","benchmarks_url":"https://example.test/bench","rulers":{"writing":"model"}}`, &Config{}},
+		{"empty config", `{"enabled":false}`, &Config{}},
+		{"option", `{"profile":"route","model":"model","class":"free","effort":"low","family":"demo","tier":"mid","vision":false,"image_gen":true,"lambda":0,"runway":2,"runway_window":"month","expected_cost":0,"benchmark_score":42,"warm":false,"observations":1}`, &Option{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := json.Unmarshal([]byte(tc.wire), tc.dst); err != nil {
+				t.Fatal(err)
+			}
+			got, err := json.Marshal(tc.dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.wire {
+				t.Fatalf("round-tripped JSON:\n got %s\nwant %s", got, tc.wire)
+			}
+		})
+	}
+}
+
 func TestClassDefaults(t *testing.T) {
 	for _, kind := range []string{"apikey", "proxy", "unknown", ""} {
 		for _, class := range []string{"", "unrecognized", "api"} {
@@ -96,7 +147,7 @@ func TestLabelOverrideAndSevenDayRefresh(t *testing.T) {
 			if err := save(data("state.json"), map[string]record{key: {Label: &old, Until: now + tc.expiry}}); err != nil {
 				t.Fatal(err)
 			}
-			d, err := Resolve(context.Background(), c, &Request{domain: "vision"})
+			d, err := newRouterRuntime(nil).resolve(context.Background(), c, &Request{domain: "vision"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -437,8 +488,8 @@ func TestResolveBindsDeciderRequestToContext(t *testing.T) {
 		req  Request
 	}{
 		{"task", Config{Enabled: true}, Request{prompt: "work"}},
-		{"model", Config{Enabled: true}, Request{prompt: "fix bug", domain: "code", tier: "mid", preview: true}},
-		{"benchmark", Config{Enabled: true}, Request{prompt: "fix bug", domain: "code", tier: "mid", preview: true, noJudge: true}},
+		{"model", Config{Enabled: true}, Request{prompt: "fix bug", domain: "code", tier: "mid", requestMode: requestMode{preview: true}}},
+		{"benchmark", Config{Enabled: true}, Request{prompt: "fix bug", domain: "code", tier: "mid", requestMode: requestMode{preview: true, noJudge: true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := make(chan struct{}, 1)
@@ -480,7 +531,7 @@ func TestResolveBindsDeciderRequestToContext(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
-				_, err := Resolve(ctx, cfg, &tc.req)
+				_, err := newRouterRuntime(nil).resolve(ctx, cfg, &tc.req)
 				done <- err
 			}()
 			select {
@@ -606,12 +657,11 @@ func (a *dispatchDeadlineArm) since() (time.Duration, bool) {
 // therefore take arbitrarily long on a loaded runner without the deadline
 // firing before the probe exists, while the probe still gets the full timeout
 // and is canceled when it stalls (#2071).
-func withDispatchDeadlineAfterStart(t *testing.T, started <-chan struct{}) *dispatchDeadlineArm {
+func withDispatchDeadlineAfterStart(t *testing.T, rt *routerRuntime, started <-chan struct{}) *dispatchDeadlineArm {
 	t.Helper()
-	orig := dispatchContext
 	arm := &dispatchDeadlineArm{}
 	stop := make(chan struct{})
-	dispatchContext = func(deadline time.Time) (context.Context, context.CancelFunc) {
+	rt.dispatchContext = func(deadline time.Time) (context.Context, context.CancelFunc) {
 		timeout := time.Until(deadline)
 		ctx, cancel := context.WithCancel(context.Background())
 		go func() {
@@ -636,22 +686,17 @@ func withDispatchDeadlineAfterStart(t *testing.T, started <-chan struct{}) *disp
 		}()
 		return ctx, cancel
 	}
-	t.Cleanup(func() {
-		dispatchContext = orig
-		close(stop)
-	})
+	t.Cleanup(func() { close(stop) })
 	return arm
 }
 
 func TestDispatchDeadlineCancelsStalledQuotaRefresh(t *testing.T) {
 	url, started, canceled := quotaProbeServer(t)
 	e := worker(t, Config{Timeout: 0.5}, `printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
-	prevQuota := QuotaInput
-	QuotaInput = func([]string) string { return "alpha\tgateway\t" + url + "\t\tkey\n" }
-	t.Cleanup(func() { QuotaInput = prevQuota })
-	arm := withDispatchDeadlineAfterStart(t, started)
+	rt := newRouterRuntime(func([]string) string { return "alpha\tgateway\t" + url + "\t\tkey\n" })
+	arm := withDispatchDeadlineAfterStart(t, &rt, started)
 	start := time.Now()
-	runCLI(t, 124, "dispatch", "--refresh", "--domain", "code", "--tier", "mid", "work")
+	runRouterCLI(t, rt.main, 124, "dispatch", "--refresh", "--domain", "code", "--tier", "mid", "work")
 	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 		t.Fatalf("dispatch took %v; quota refresh ignored the 500ms deadline", elapsed)
 	}
@@ -686,15 +731,13 @@ func TestDispatchDeadlineStartsAfterQuotaProbeStarted(t *testing.T) {
 	)
 	url, started, canceled := quotaProbeServer(t)
 	e := worker(t, Config{Timeout: timeout.Seconds()}, `printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
-	prevQuota := QuotaInput
-	QuotaInput = func([]string) string {
+	rt := newRouterRuntime(func([]string) string {
 		time.Sleep(prepDelay)
 		return "alpha\tgateway\t" + url + "\t\tkey\n"
-	}
-	t.Cleanup(func() { QuotaInput = prevQuota })
-	arm := withDispatchDeadlineAfterStart(t, started)
+	})
+	arm := withDispatchDeadlineAfterStart(t, &rt, started)
 	start := time.Now()
-	runCLI(t, 124, "dispatch", "--refresh", "--domain", "code", "--tier", "mid", "work")
+	runRouterCLI(t, rt.main, 124, "dispatch", "--refresh", "--domain", "code", "--tier", "mid", "work")
 	total := time.Since(start)
 	elapsed, armed := arm.since()
 	if !armed {
@@ -1050,8 +1093,8 @@ func TestResolveSkipsDeciderForKnownTierModels(t *testing.T) {
 		Profiles: map[string]Policy{"alpha": {Class: "free"}},
 	}
 	hookSetup(t, cfg, map[string]string{"alpha": "type=apikey\napi_key=k\nmodel=claude-sonnet-4-6\n"})
-	req := Request{prompt: "fix bug", domain: "code", tier: "mid", preview: true}
-	if _, err := Resolve(context.Background(), cfg, &req); err != nil {
+	req := Request{prompt: "fix bug", domain: "code", tier: "mid", requestMode: requestMode{preview: true}}
+	if _, err := newRouterRuntime(nil).resolve(context.Background(), cfg, &req); err != nil {
 		t.Fatalf("Resolve failed: %v", err)
 	}
 	if modelCalls != 0 {
@@ -1065,9 +1108,9 @@ func TestAdvisorOnlyMatchesModelNameNotTierAlias(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{
-		Enabled:        true,
-		AdvisorOnly:    []string{"fable"},
-		BenchmarksFile: benchPath,
+		Enabled:          true,
+		AdvisorOnly:      []string{"fable"},
+		benchmarkSources: benchmarkSources{BenchmarksFile: benchPath},
 		Profiles: map[string]Policy{
 			"gateway": {Class: "free"},
 			"first":   {Class: "free"},
@@ -1081,7 +1124,7 @@ func TestAdvisorOnlyMatchesModelNameNotTierAlias(t *testing.T) {
 			"env.ANTHROPIC_DEFAULT_HAIKU_MODEL=vendor/workhorse-1\n",
 		"first": "type=apikey\napi_key=test-key\n",
 	})
-	d, err := Resolve(context.Background(), cfg, &Request{prompt: "fix bug", domain: "code", tier: "mid", preview: true, noJudge: true})
+	d, err := newRouterRuntime(nil).resolve(context.Background(), cfg, &Request{prompt: "fix bug", domain: "code", tier: "mid", requestMode: requestMode{preview: true, noJudge: true}})
 	if err != nil {
 		t.Fatalf("Resolve failed: %v", err)
 	}
@@ -1135,11 +1178,11 @@ func TestResolveSkipsDeciderForIneligibleAndBelowFloorModels(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{
-		Enabled:        true,
-		Decider:        &judge{URL: srv.URL},
-		BenchmarksFile: benchPath,
-		DisabledModels: []string{"banned-model"},
-		AdvisorOnly:    []string{"astra"},
+		Enabled:          true,
+		Decider:          &judge{URL: srv.URL},
+		benchmarkSources: benchmarkSources{BenchmarksFile: benchPath},
+		DisabledModels:   []string{"banned-model"},
+		AdvisorOnly:      []string{"astra"},
 		Profiles: map[string]Policy{
 			"live": {Class: "free"},
 			"off":  {Class: "free", Disabled: true},
@@ -1150,8 +1193,8 @@ func TestResolveSkipsDeciderForIneligibleAndBelowFloorModels(t *testing.T) {
 			"discovered_models=eligible-model:128000,weak-model:128000,banned-model:128000,astra-advisor:128000\n",
 		"off": "type=proxy\nbase_url=https://off.test\nmodel=disabled-prof-model\n",
 	})
-	req := Request{prompt: "fix bug", domain: "code", tier: "mid", preview: true}
-	d, err := Resolve(context.Background(), cfg, &req)
+	req := Request{prompt: "fix bug", domain: "code", tier: "mid", requestMode: requestMode{preview: true}}
+	d, err := newRouterRuntime(nil).resolve(context.Background(), cfg, &req)
 	if err != nil {
 		t.Fatalf("Resolve failed: %v", err)
 	}
@@ -1187,12 +1230,11 @@ func TestInventoryFallbackMonthSpendSinglePass(t *testing.T) {
 		}
 	}
 	calls := 0
-	orig := readMonthSpends
-	readMonthSpends = func() (map[string]float64, error) {
+	rt := newRouterRuntime(nil)
+	rt.monthSpends = func() (map[string]float64, error) {
 		calls++
-		return orig()
+		return quota.MonthSpends()
 	}
-	t.Cleanup(func() { readMonthSpends = orig })
 
 	// Profile "c" already has cached Spend in quota.json; "a" and "b" fall back to local receipts in one pass.
 	bud := 20.0
@@ -1202,7 +1244,7 @@ func TestInventoryFallbackMonthSpendSinglePass(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s, err := inventory(cfg, Request{preview: true}, now)
+	s, err := rt.inventoryContext(context.Background(), cfg, Request{requestMode: requestMode{preview: true}}, now)
 	if err != nil {
 		t.Fatalf("inventory failed: %v", err)
 	}
@@ -1228,7 +1270,7 @@ func TestInventoryFallbackMonthSpendSinglePass(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s2, err := inventory(cfg, Request{preview: true}, now)
+	s2, err := rt.inventoryContext(context.Background(), cfg, Request{requestMode: requestMode{preview: true}}, now)
 	if err != nil {
 		t.Fatalf("inventory with cached spend/error failed: %v", err)
 	}

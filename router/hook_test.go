@@ -64,9 +64,6 @@ func hookSetup(t *testing.T, cfg Config, confs map[string]string) hookEnv {
 	for _, w := range modelid.TierWords {
 		t.Setenv(modelid.TierEnvKey(w), "")
 	}
-	prevQuota := QuotaInput
-	QuotaInput = nil
-	t.Cleanup(func() { QuotaInput = prevQuota })
 
 	benchPath := filepath.Join(root, "benchmarks.json")
 	if err := os.WriteFile(benchPath, []byte(`{"models":[]}`), 0o600); err != nil {
@@ -101,7 +98,7 @@ func hookCall(verb string, ev map[string]any) (int, map[string]any, string, erro
 		return 0, nil, "", err
 	}
 	var out, errBuf bytes.Buffer
-	code := Main([]string{"hook", verb}, bytes.NewReader(b), &out, &errBuf)
+	code := Main([]string{"hook", verb}, bytes.NewReader(b), &out, &errBuf, nil)
 	if strings.TrimSpace(out.String()) == "" {
 		return code, nil, errBuf.String(), nil
 	}

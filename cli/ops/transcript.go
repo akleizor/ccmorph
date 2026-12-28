@@ -24,21 +24,7 @@ func scanTranscript(path string, candidate func([]byte) bool, visit func(*ordjso
 	r := bufio.NewReaderSize(f, 64<<10)
 	var longLine []byte
 	for {
-		line, err := r.ReadSlice('\n')
-		invalidJSON := err == bufio.ErrBufferFull && bytes.IndexByte(line, 0) >= 0
-		if invalidJSON {
-			for err == bufio.ErrBufferFull && utf8.Valid(line) {
-				line, err = r.ReadSlice('\n')
-			}
-		}
-		if err == bufio.ErrBufferFull {
-			longLine = append(longLine[:0], line...)
-			for err == bufio.ErrBufferFull {
-				line, err = r.ReadSlice('\n')
-				longLine = append(longLine, line...)
-			}
-			line = longLine
-		}
+		line, invalidJSON, err := readTranscriptLine(r, &longLine)
 		if !utf8.Valid(line) {
 			return false
 		}
@@ -56,6 +42,25 @@ func scanTranscript(path string, candidate func([]byte) bool, visit func(*ordjso
 			return err == io.EOF
 		}
 	}
+}
+
+func readTranscriptLine(r *bufio.Reader, scratch *[]byte) ([]byte, bool, error) {
+	line, err := r.ReadSlice('\n')
+	invalidJSON := err == bufio.ErrBufferFull && bytes.IndexByte(line, 0) >= 0
+	if invalidJSON {
+		for err == bufio.ErrBufferFull && utf8.Valid(line) {
+			line, err = r.ReadSlice('\n')
+		}
+	}
+	if err == bufio.ErrBufferFull {
+		*scratch = append((*scratch)[:0], line...)
+		for err == bufio.ErrBufferFull {
+			line, err = r.ReadSlice('\n')
+			*scratch = append(*scratch, line...)
+		}
+		line = *scratch
+	}
+	return line, invalidJSON, err
 }
 
 func scanTranscriptTail(b []byte, match func(*ordjson.Obj) (string, bool)) (string, bool) {

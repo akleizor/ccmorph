@@ -56,3 +56,5 @@ func ptyIoctl(fd int, req uintptr, arg unsafe.Pointer) error {
 	}
 	return nil
 }
+
+func dupTestFD(src, dst int) error { return syscall.Dup2(src, dst) }

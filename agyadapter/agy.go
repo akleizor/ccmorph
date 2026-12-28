@@ -59,7 +59,7 @@ func NewServer(agy string) *acpbridge.Server {
 }
 
 // Serve runs `ccmorph-driver-agy serve --port N --tmp <dir> [--agy path] [--bridge-state path]`.
-func Serve(args []string) int { return acpbridge.Serve(Backend(), args) }
+func Serve(args []string) int { return NewServer("").Serve(args) }
 
 func prepareAgyCommand(binary, _ string) (*exec.Cmd, error) {
 	geminiDir, err := prepareStrictACPDir()

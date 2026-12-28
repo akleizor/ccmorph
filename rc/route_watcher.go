@@ -78,55 +78,7 @@ func (w *RouteWatcher) Retire(ownerPID int, handle string) error {
 	if bash == "" {
 		bash = routeWatcherBash
 	}
-	poll := w.PollInterval
-	if poll <= 0 {
-		poll = RouteWatcherPollInterval
-	}
-
-	expectedStart := w.OwnerStarted
-	skipWait := false
-	if expectedStart == "" {
-		lookup := w.ProcStarted
-		if lookup == nil {
-			lookup = agentproxy.ProcStarted
-		}
-		if started, ok := lookup(ownerPID); ok && started != "" {
-			expectedStart = started
-		} else if proc.Probe(ownerPID) == proc.Gone {
-			skipWait = true
-		}
-	}
-
-	var scriptArgs []string
-	switch {
-	case skipWait:
-		scriptArgs = []string{
-			"-c", routeWatcherStopNowScript,
-			"ccmorph-rc",
-			w.CorePath,
-			handle,
-		}
-	case expectedStart != "":
-		scriptArgs = []string{
-			"-c", routeWatcherIdentityScript,
-			"ccmorph-rc",
-			w.CorePath,
-			handle,
-			strconv.Itoa(ownerPID),
-			strconv.FormatFloat(poll.Seconds(), 'f', -1, 64),
-			expectedStart,
-		}
-	default:
-		scriptArgs = []string{
-			"-c", routeWatcherPIDScript,
-			"ccmorph-rc",
-			w.CorePath,
-			handle,
-			strconv.Itoa(ownerPID),
-			strconv.FormatFloat(poll.Seconds(), 'f', -1, 64),
-		}
-	}
-	cmd := exec.Command(bash, scriptArgs...)
+	cmd := exec.Command(bash, w.scriptArgs(ownerPID, handle)...)
 	if w.Env != nil {
 		cmd.Env = w.Env
 	}
@@ -146,6 +98,56 @@ func (w *RouteWatcher) Retire(ownerPID int, handle string) error {
 		_ = cmd.Wait()
 	}()
 	return nil
+}
+
+func (w *RouteWatcher) scriptArgs(ownerPID int, handle string) []string {
+	poll := w.PollInterval
+	if poll <= 0 {
+		poll = RouteWatcherPollInterval
+	}
+
+	expectedStart := w.OwnerStarted
+	skipWait := false
+	if expectedStart == "" {
+		lookup := w.ProcStarted
+		if lookup == nil {
+			lookup = agentproxy.ProcStarted
+		}
+		if started, ok := lookup(ownerPID); ok && started != "" {
+			expectedStart = started
+		} else if proc.Probe(ownerPID) == proc.Gone {
+			skipWait = true
+		}
+	}
+
+	switch {
+	case skipWait:
+		return []string{
+			"-c", routeWatcherStopNowScript,
+			"ccmorph-rc",
+			w.CorePath,
+			handle,
+		}
+	case expectedStart != "":
+		return []string{
+			"-c", routeWatcherIdentityScript,
+			"ccmorph-rc",
+			w.CorePath,
+			handle,
+			strconv.Itoa(ownerPID),
+			strconv.FormatFloat(poll.Seconds(), 'f', -1, 64),
+			expectedStart,
+		}
+	default:
+		return []string{
+			"-c", routeWatcherPIDScript,
+			"ccmorph-rc",
+			w.CorePath,
+			handle,
+			strconv.Itoa(ownerPID),
+			strconv.FormatFloat(poll.Seconds(), 'f', -1, 64),
+		}
+	}
 }
 
 // RetireRouteWithStart starts a detached route-lifetime watcher bound to a

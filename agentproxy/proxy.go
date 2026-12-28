@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -75,6 +76,7 @@ type Options struct {
 type Proxy struct {
 	Options
 
+	serveLog func(string, ...any)
 	ca       *CA
 	leafMu   sync.Mutex
 	leaf     *tls.Certificate
@@ -138,18 +140,17 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 	if o.Ticket != nil && o.Edge != nil {
 		return nil, fmt.Errorf("a shared edge cannot enforce a per-launch ticket")
 	}
-	if o.Logf == nil {
+	serveLog := o.Logf
+	if serveLog == nil {
+		serveLog = log.Printf
 		o.Logf = func(string, ...any) {}
 	}
-	dir := o.Dir
 	leaf, err := ca.Leaf(anthropicHost)
 	if err != nil {
 		return nil, err
 	}
-	if dir != "" {
-		if err := os.MkdirAll(filepath.Join(dir, "pending"), 0o700); err != nil {
-			return nil, err
-		}
+	if err := preparePickDir(o.Dir); err != nil {
+		return nil, err
 	}
 	listen := o.Listen
 	if listen == "" {
@@ -163,14 +164,37 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 	if budget == nil && (o.Profile != "" || o.ConfDir != "" || o.Edge != nil) {
 		budget = NewBudgetGate(o.ConfDir)
 	}
-	p := &Proxy{Options: o, ca: ca, leaf: leaf, ln: ln, budget: budget}
+	p := &Proxy{Options: o, serveLog: serveLog, ca: ca, leaf: leaf, ln: ln, budget: budget}
 	p.rp = p.reverseProxy()
 	p.srv = &http.Server{Handler: p, ReadHeaderTimeout: 30 * time.Second}
-	go p.srv.Serve(ln)
+	go serveProxyHTTP(p.srv, ln, serveLog)
 	if o.Budget == nil && p.budget != nil && o.Profile != "" {
 		p.warmDone = p.budget.Warm(o.Profile)
 	}
 	return p, nil
+}
+
+func preparePickDir(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	return os.MkdirAll(filepath.Join(dir, "pending"), 0o700)
+}
+
+func serveProxyHTTP(srv *http.Server, ln net.Listener, logf func(string, ...any)) {
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logf("agent proxy: serve failed: %v", err)
+	}
+}
+
+const proxyShutdownTimeout = 2 * time.Second
+
+func shutdownProxyHTTP(srv *http.Server) {
+	ctx, cancel := context.WithTimeout(context.Background(), proxyShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		_ = srv.Close()
+	}
 }
 
 func (p *Proxy) reverseProxy() *httputil.ReverseProxy {
@@ -281,10 +305,8 @@ func (p *Proxy) Port() int { return p.ln.Addr().(*net.TCPAddr).Port }
 
 // Close stops the proxy and removes its pick dir.
 func (p *Proxy) Close() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	p.srv.Shutdown(ctx)
-	p.srv.Close()
+	shutdownProxyHTTP(p.srv)
+	_ = p.ln.Close()
 	if p.warmDone != nil {
 		<-p.warmDone
 	}
@@ -330,15 +352,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // its switch words instead (edge.go).
 func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u, origin, reqURL *url.URL) {
 	d := &decision{url: u, origin: origin, reqURL: reqURL}
-	billable := false
-	if p.Ticket != nil {
-		path := strings.TrimPrefix(u.Path, originPath(d.origin))
-		var allowed bool
-		billable, allowed = shim.GuardedOperation(r.Method, path)
-		if !allowed || r.Header.Get("Upgrade") != "" {
-			p.Ticket.Deny(w)
-			return
-		}
+	billable, allowed := p.allowTicketOperation(w, r, d)
+	if !allowed {
+		return
 	}
 	defer func() {
 		if d.target != nil && d.target.Release != nil {
@@ -357,13 +373,8 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u, origin, reqUR
 				d.edge.release()
 			}
 		}()
-		if err := p.Edge.decide(r, u, d); err != nil {
-			p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
-			writeAPIError(w, http.StatusBadGateway, err.Error())
+		if !p.decideEdgeRequest(w, r, d) {
 			return
-		}
-		if d.edge != nil && d.edge.inference {
-			d.billedProfile = billingProfile(d.edge.via, p.Profile)
 		}
 	} else if isInference(strings.TrimPrefix(u.Path, originPath(d.origin))) {
 		if !p.routeInference(w, r, u, d) {
@@ -384,6 +395,32 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u, origin, reqUR
 		}
 	}
 	p.forwardDecision(w, r, d)
+}
+
+func (p *Proxy) allowTicketOperation(w http.ResponseWriter, r *http.Request, d *decision) (billable, allowed bool) {
+	if p.Ticket == nil {
+		return false, true
+	}
+	path := strings.TrimPrefix(d.url.Path, originPath(d.origin))
+	billable, allowed = shim.GuardedOperation(r.Method, path)
+	if !allowed || r.Header.Get("Upgrade") != "" {
+		p.Ticket.Deny(w)
+		return false, false
+	}
+	return billable, true
+}
+
+func (p *Proxy) decideEdgeRequest(w http.ResponseWriter, r *http.Request, d *decision) bool {
+	u := d.url
+	if err := p.Edge.decide(r, u, d); err != nil {
+		p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
+		writeAPIError(w, http.StatusBadGateway, err.Error())
+		return false
+	}
+	if d.edge != nil && d.edge.inference {
+		d.billedProfile = billingProfile(d.edge.via, p.Profile)
+	}
+	return true
 }
 
 func (p *Proxy) forwardDecision(w http.ResponseWriter, r *http.Request, d *decision) {
@@ -566,14 +603,14 @@ func (o originRetry) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	if drb != nil {
+		defer drb.disarm()
+	}
 	const maxRefreshes = 2
 	var resp *http.Response
 	for refresh := 0; ; refresh++ {
 		resp, err = o.next.RoundTrip(attempt)
 		if err == nil {
-			if drb != nil {
-				drb.disarm()
-			}
 			return resp, nil
 		}
 		canRetry := false
@@ -583,9 +620,6 @@ func (o originRetry) RoundTrip(r *http.Request) (*http.Response, error) {
 			canRetry = isOriginConnError(err)
 		}
 		if !canRetry || refresh >= maxRefreshes {
-			if drb != nil {
-				drb.disarm()
-			}
 			return nil, err
 		}
 		retryReq := r.Clone(r.Context())
@@ -596,9 +630,6 @@ func (o originRetry) RoundTrip(r *http.Request) (*http.Response, error) {
 			refreshed = o.refreshRoutedOrigin(retryReq, d, drb)
 		}
 		if !refreshed {
-			if drb != nil {
-				drb.disarm()
-			}
 			return nil, err
 		}
 		attempt = retryReq
@@ -767,6 +798,10 @@ func (q quotaFallback) RoundTrip(r *http.Request) (resp *http.Response, err erro
 	if d == nil || d.edge == nil || !d.edge.inference {
 		return resp, nil
 	}
+	return q.retryQuotaFallback(r, d, resp)
+}
+
+func (q quotaFallback) retryQuotaFallback(r *http.Request, d *decision, resp *http.Response) (*http.Response, error) {
 	tried := map[string]bool{}
 	for {
 		failed := d.edge.via
@@ -787,6 +822,7 @@ func (q quotaFallback) RoundTrip(r *http.Request) (resp *http.Response, err erro
 		if retryReq == nil {
 			return finalResp, prepErr
 		}
+		var err error
 		resp, err = q.next.RoundTrip(retryReq)
 		if err != nil || resp == nil || !isFallbackStatus(resp.StatusCode) {
 			return resp, err
@@ -1019,7 +1055,8 @@ func (p *Proxy) serveTLS(raw net.Conn) {
 		}),
 		ReadHeaderTimeout: 5 * time.Minute,
 	}
-	srv.Serve(&oneConn{conn: conn})
+	defer shutdownProxyHTTP(srv)
+	serveProxyHTTP(srv, &oneConn{conn: conn}, p.serveLog)
 }
 
 // oneConn is a listener that hands out one connection and then ends when that
@@ -1044,7 +1081,7 @@ func (l *oneConn) Accept() (net.Conn, error) {
 		return c, nil
 	}
 	<-done
-	return nil, net.ErrClosed
+	return nil, http.ErrServerClosed
 }
 func (l *oneConn) Close() error   { return nil }
 func (l *oneConn) Addr() net.Addr { return l.conn.LocalAddr() }

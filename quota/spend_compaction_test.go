@@ -751,22 +751,23 @@ func TestQuotaSpendReadsEachArchiveOncePerPass(t *testing.T) {
 			"a.json": spendArchiveReceipt("a"+day, "turn"+day, day+"T09:00:00Z", 1, 10),
 		})
 	}
-	var loads int32
-	archiveReads = func() { atomic.AddInt32(&loads, 1) }
-	t.Cleanup(func() { archiveReads = nil })
+	loads := map[string]int{}
+	read := archiveObserver(func(path string) { loads[filepath.Base(path)]++ })
 	tallyMemo.key = ""
-	if e := spendEntry("gw", ""); e.Error != "" || e.Spend == nil || e.Spend.MonthUSD != 2 {
-		t.Fatalf("cold read: %+v", e)
+	if by, err := read.monthTallies(usage, now()); err != nil || by["gw"].MonthUSD != 2 {
+		t.Fatalf("cold read: %v, %v", by, err)
 	}
-	if got := atomic.LoadInt32(&loads); got > 2 {
-		t.Fatalf("a cold pass loaded %d archive generations for two days, want at most one per day", got)
+	for _, day := range []string{"2026-10-17.jsonl", "2026-10-18.jsonl"} {
+		if loads[day] != 1 {
+			t.Fatalf("cold reads of %s: %d, want 1", day, loads[day])
+		}
 	}
-	atomic.StoreInt32(&loads, 0)
-	if e := spendEntry("gw", ""); e.Error != "" || e.Spend == nil || e.Spend.MonthUSD != 2 {
-		t.Fatalf("unchanged read: %+v", e)
+	clear(loads)
+	if by, err := read.monthTallies(usage, now()); err != nil || by["gw"].MonthUSD != 2 {
+		t.Fatalf("unchanged read: %v, %v", by, err)
 	}
-	if got := atomic.LoadInt32(&loads); got != 0 {
-		t.Fatalf("an unchanged pass loaded %d archive generations, want none", got)
+	if len(loads) != 0 {
+		t.Fatalf("an unchanged pass loaded archives %v, want none", loads)
 	}
 }
 

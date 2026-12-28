@@ -49,7 +49,7 @@ func skipJSONWhitespace(r *bufio.Reader) error {
 // expands `! ccmorph hop` sees it. The answer is the same string the CLI
 // prints, chosen without destination validation, picking, route probing,
 // signalling or writing anything a switch would.
-func (flow *sessionRunner) slashPrompt() int {
+func (flow *sessionState) slashPrompt() int {
 	var input struct {
 		HookEventName string `json:"hook_event_name"`
 		Prompt        string `json:"prompt"`
@@ -98,8 +98,8 @@ func (flow *sessionRunner) slashPrompt() int {
 
 // localProfileAnswer is `ccmorph profile`'s one answer in hook words: the
 // running profile's name, or the same refusal the verb gives with no name.
-func (flow *sessionRunner) localProfileAnswer() string {
-	if name := flow.l.verbs().sessionProfile(); name != "" {
+func (flow *sessionState) localProfileAnswer() string {
+	if name := (&verbCLI{env: flow.env}).sessionProfile(); name != "" {
 		return name
 	}
 	return "not inside a ccmorph session"
@@ -110,7 +110,7 @@ func (flow *sessionRunner) localProfileAnswer() string {
 // hop's own words — a hook with no session id and a session the relay never
 // launched both hear exactly what the terminal hears, and nothing here ever
 // falls through into a prompt instead.
-func (flow *sessionRunner) localHopAnswer(session string) string {
+func (flow *sessionState) localHopAnswer(session string) string {
 	if session == "" {
 		return "usage: " + usageLine("hop")
 	}

@@ -45,24 +45,11 @@ func whyUnreachableWithin(endpoint string, err error, waited time.Duration, viaP
 	if host != "" {
 		where = host + " port " + port
 	}
-	at := func(cause string) string {
-		if where == "" {
-			return cause
-		}
-		return cause + ": " + where
-	}
+	at := func(cause string) string { return appendReachLocation(cause, ": ", where) }
 	noAnswer := func(detail string) string {
-		s := "no answer"
-		if where != "" {
-			s += " from " + where
-		}
-		return s + detail + " " + PrivateNetworkAdvice
+		return appendReachLocation("no answer", " from ", where) + detail + " " + PrivateNetworkAdvice
 	}
 	var dns *net.DNSError
-	var certErr *tls.CertificateVerificationError
-	var hostErr x509.HostnameError
-	var authErr x509.UnknownAuthorityError
-	var recErr tls.RecordHeaderError
 	var tunnel interface{ TunnelRefused() bool }
 	switch {
 	case errors.As(err, &tunnel) && tunnel.TunnelRefused():
@@ -79,29 +66,49 @@ func whyUnreachableWithin(endpoint string, err error, waited time.Duration, viaP
 			return noAnswer("")
 		}
 		return noAnswer(": there is no network route to it")
-	case errors.As(err, &certErr), errors.As(err, &hostErr), errors.As(err, &authErr), errors.As(err, &recErr),
-		errors.Is(err, http.ErrSchemeMismatch), isTLSError(err):
+	case isTLSFailure(err):
 		return at("secure connection failed")
 	case isTimeout(err):
-		n := max(int((waited+time.Second/2)/time.Second), 1)
-		if claim > 0 {
-			n = min(n, max(int((claim+time.Second/2)/time.Second), 1))
-		}
-		unit := "seconds"
-		if n == 1 {
-			unit = "second"
-		}
-		return noAnswer(fmt.Sprintf(" after %d %s", n, unit))
+		return noAnswer(reachTimeoutDetail(waited, claim))
 	case viaProxy:
 		return noAnswer("")
 	}
 	return ""
 }
 
+func appendReachLocation(cause, sep, where string) string {
+	if where == "" {
+		return cause
+	}
+	return cause + sep + where
+}
+
+func reachTimeoutDetail(waited, claim time.Duration) string {
+	n := max(int((waited+time.Second/2)/time.Second), 1)
+	if claim > 0 {
+		n = min(n, max(int((claim+time.Second/2)/time.Second), 1))
+	}
+	unit := "seconds"
+	if n == 1 {
+		unit = "second"
+	}
+	return fmt.Sprintf(" after %d %s", n, unit)
+}
+
 func isTimeout(err error) bool {
 	var ne net.Error
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
 		(errors.As(err, &ne) && ne.Timeout())
+}
+
+func isTLSFailure(err error) bool {
+	var certErr *tls.CertificateVerificationError
+	var hostErr x509.HostnameError
+	var authErr x509.UnknownAuthorityError
+	var recErr tls.RecordHeaderError
+	return errors.As(err, &certErr) || errors.As(err, &hostErr) ||
+		errors.As(err, &authErr) || errors.As(err, &recErr) ||
+		errors.Is(err, http.ErrSchemeMismatch) || isTLSError(err)
 }
 
 func isTLSError(err error) bool {
@@ -286,24 +293,7 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 	ticked := reachProgressTick(tick)
 	stop, stopTimer := reachStop(p.stopAt.Sub(requestStart))
 	defer stopTimer()
-	killed, told := false, false
-	var res store.NativeResp
-	for waiting := true; waiting; {
-		select {
-		case res = <-answered:
-			waiting = false
-		case <-ticked:
-			if !told && progress != nil {
-				progress()
-			}
-			told = true
-		case <-stop:
-			killed = true
-			cancel()
-			res = <-answered
-			waiting = false
-		}
-	}
+	res, killed := awaitReach(answered, ticked, stop, cancel, progress)
 	if p.strict {
 		if res.Answered && res.Status > 0 {
 			return Reach{}, res.Status, 0
@@ -327,6 +317,28 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 		again = reachRetryWindow(p.stopAt.Sub(p.now()), p.bound)
 	}
 	return Reach{Why: why, Waited: isTimeout(err)}, 0, again
+}
+
+func awaitReach(answered <-chan store.NativeResp, ticked, stop <-chan time.Time, cancel context.CancelFunc, progress func()) (store.NativeResp, bool) {
+	killed, told := false, false
+	var res store.NativeResp
+	for waiting := true; waiting; {
+		select {
+		case res = <-answered:
+			waiting = false
+		case <-ticked:
+			if !told && progress != nil {
+				progress()
+			}
+			told = true
+		case <-stop:
+			killed = true
+			cancel()
+			res = <-answered
+			waiting = false
+		}
+	}
+	return res, killed
 }
 
 // ProbeListing is the never-failing probe behind doctor's route checks and the

@@ -9,14 +9,14 @@ import (
 
 // profileVerb is `ccmorph profile`: name the profile this session runs on
 // (#275).
-func (flow *verbFlow) profileVerb(args []string) int {
+func (flow *verbCLI) profileVerb(args []string) int {
 	if len(args) > 0 {
-		flow.l.err("usage: ccmorph profile")
+		flow.env.err("usage: ccmorph profile")
 		return 2
 	}
 	name := flow.sessionProfile()
 	if name == "" {
-		flow.l.err("not inside a ccmorph session")
+		flow.env.err("not inside a ccmorph session")
 		return 1
 	}
 	fmt.Println(name)
@@ -28,10 +28,10 @@ func (flow *verbFlow) profileVerb(args []string) int {
 // ccmorph launched still points CLAUDE_CONFIG_DIR at its profile dir, so both
 // spell the name. The CLI and the /ccmorph:profile hook answer from here, so
 // neither can guess a name the other would refuse (#1118).
-func (flow *verbFlow) sessionProfile() string {
+func (flow *verbCLI) sessionProfile() string {
 	name := os.Getenv("CCMORPH_PROFILE")
 	if name == "" {
-		name = flow.l.runner().configDirProfile()
+		name = configDirProfile(flow.env)
 	}
 	if !profile.ValidName(name) {
 		return ""

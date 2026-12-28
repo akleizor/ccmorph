@@ -399,10 +399,10 @@ func TestSeedPersonAnswersKeepsAKeyApprovalMadeAtItsSeam(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(paths.LiveLockPath(profiles, "p")), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	old := ProfileJSONRead
-	t.Cleanup(func() { ProfileJSONRead = old })
+	old := profileJSONRead
+	t.Cleanup(func() { profileJSONRead = old })
 	var during string
-	ProfileJSONRead = func(string) { during = approveKeyChild(t, profiles, key) }
+	profileJSONRead = func(string) { during = approveKeyChild(t, profiles, key) }
 
 	gaps, err := SeedPersonAnswers(profiles, "p", folder)
 

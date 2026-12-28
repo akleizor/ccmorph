@@ -53,6 +53,19 @@ func invariantRecords(settings, profile, maxOut, budgetRaw string, no1m bool, pc
 	if root == nil {
 		return records
 	}
+	entries := invariantModelEntries(root)
+	if len(entries) > 0 {
+		sz := modelSizing{profile: profile, walls: getWalls(),
+			budget: digitsInt(strings.TrimSpace(budgetRaw)), pct: pctPtr(pct),
+			pinned: digitsInt(maxOut), no1m: no1m}
+		if lines := invariantUnsafeModels(sz, entries); len(lines) > 0 {
+			records = append(records, record{"unsafe", strings.TrimRight(strings.Join(lines, "\n"), "\n")})
+		}
+	}
+	return records
+}
+
+func invariantModelEntries(root *ordjson.Obj) []any {
 	allowed := getKey(root, "availableModels")
 	var entries []any
 	if ordjson.Truthy(allowed) {
@@ -65,18 +78,10 @@ func invariantRecords(settings, profile, maxOut, budgetRaw string, no1m bool, pc
 			}
 		case string:
 		default:
-			return records
+			return nil
 		}
 	}
-	if len(entries) > 0 {
-		sz := modelSizing{profile: profile, walls: getWalls(),
-			budget: digitsInt(strings.TrimSpace(budgetRaw)), pct: pctPtr(pct),
-			pinned: digitsInt(maxOut), no1m: no1m}
-		if lines := invariantUnsafeModels(sz, entries); len(lines) > 0 {
-			records = append(records, record{"unsafe", strings.TrimRight(strings.Join(lines, "\n"), "\n")})
-		}
-	}
-	return records
+	return entries
 }
 
 func invariantUnsafeModels(sz modelSizing, entries []any) []string {
@@ -104,9 +109,14 @@ func invariantUnsafeModels(sz modelSizing, entries []any) []string {
 type Record struct{ Kind, Text string }
 
 // DiagIn is the launch's readings; Keys are the env keys to report as chosen.
+type DiagSource struct {
+	Paths                          []string
+	Settings, ProfileConf, Profile string
+}
+
 type DiagIn struct {
-	Keys, Paths                                       []string
-	Settings, ProfileConf, Profile                    string
+	Source                                            DiagSource
+	Keys                                              []string
 	EnvPct, MaxOut, Budget, Policy, PolicyPct, HdrKey string
 	Ceiling                                           string
 	PctInEnv, No1m, Hazard, Withheld                  bool
@@ -115,7 +125,7 @@ type DiagIn struct {
 // LaunchDiagnostics answers every read-only question a launch asks of the merged
 // settings layers and the profile's own files.
 func LaunchDiagnostics(in DiagIn) (recs []Record) {
-	layerPaths := in.Paths
+	layerPaths := in.Source.Paths
 	emit := func(fields ...string) {
 		for _, f := range fields {
 			if strings.ContainsRune(f, 0) {
@@ -147,7 +157,7 @@ func LaunchDiagnostics(in DiagIn) (recs []Record) {
 	}
 
 	pct := in.EnvPct
-	runInvariant := in.Settings != ""
+	runInvariant := in.Source.Settings != ""
 	if !in.PctInEnv {
 		if pctSet {
 			pct = pctRaw
@@ -168,13 +178,13 @@ func LaunchDiagnostics(in DiagIn) (recs []Record) {
 	getWalls := func() map[string]int64 {
 		if !haveWalls {
 			haveWalls = true
-			cachedWalls = walls(in.Profile, in.ProfileConf)
+			cachedWalls = walls(in.Source.Profile, in.Source.ProfileConf)
 		}
 		return cachedWalls
 	}
 
 	if runInvariant {
-		for _, r := range invariantRecords(in.Settings, in.Profile,
+		for _, r := range invariantRecords(in.Source.Settings, in.Source.Profile,
 			strings.TrimSpace(in.MaxOut), in.Budget, in.No1m, pct, getWalls) {
 			emit(r.kind, r.text)
 		}
@@ -203,9 +213,9 @@ func emitLaunchEnv(in DiagIn, merged *ordjson.Obj, emit func(...string)) {
 }
 
 func emitLaunchHazard(in DiagIn, view *ordjson.Obj, pct string, pctSet bool, getWalls func() map[string]int64, emit func(...string)) {
-	conf := in.ProfileConf
+	conf := in.Source.ProfileConf
 	anyFile := false
-	for _, p := range in.Paths {
+	for _, p := range in.Source.Paths {
 		if strings.TrimSpace(p) != "" {
 			anyFile = anyFile || paths.IsFile(p)
 		}
@@ -214,7 +224,7 @@ func emitLaunchHazard(in DiagIn, view *ordjson.Obj, pct string, pctSet bool, get
 		return
 	}
 	rows, err := hazardRowsWith(HazardIn{
-		Profile: in.Profile, Budget: in.Budget, Ceiling: in.Ceiling,
+		Profile: in.Source.Profile, Budget: in.Budget, Ceiling: in.Ceiling,
 		PctRaw: pct, RawOut: strings.TrimSpace(in.MaxOut),
 		No1m: in.No1m, Conf: conf,
 		PctInEnv: in.PctInEnv || (!pctSet && pct != ""),

@@ -20,6 +20,7 @@ type bridgeLaunch struct {
 	port                                     int
 	key, tmp                                 string
 	out, errw                                io.Writer
+	hooks                                    GatewayHooks
 }
 
 // BridgeDriver describes a managed daemon, not an HTTP dialect. A blank provider
@@ -27,16 +28,9 @@ type bridgeLaunch struct {
 type BridgeDriver struct {
 	external                *ExternalDriverSpec
 	provider                string
-	missingBinary           func() string
 	Binary                  string
 	CLIName                 string
 	DisplayName             string
-	Start                   func(BridgeDriver, bridgeLaunch) int
-	matchesArgv             func([]string) bool
-	ownsArgv                func([]string, string) bool
-	namesDir                func(string, string) bool
-	stale                   func(argv []string, port, tmp, confPath, coreID string, hasCoreID, held bool) bool
-	replaceBeforeStart      bool
 	UsesAuthDir             bool
 	CoreStamped             bool
 	OwnsPlaceholderThinking bool
@@ -44,6 +38,16 @@ type BridgeDriver struct {
 	VerifyLogin             func(context.Context, string) bool
 	QuotaCommand            string
 	UsesDiscoveredCatalog   bool
+	bridgeLifecycle
+}
+
+type bridgeLifecycle struct {
+	Start              func(BridgeDriver, bridgeLaunch) int
+	matchesArgv        func([]string) bool
+	ownsArgv           func([]string, string) bool
+	namesDir           func(string, string) bool
+	stale              func(argv []string, port, tmp, confPath, coreID string, hasCoreID, held bool) bool
+	replaceBeforeStart bool
 }
 
 // BridgeScratchPrefix is the shared base prefix for managed bridge scratch dirs.
@@ -55,11 +59,13 @@ const agyServe = "agy-serve"
 
 var bridgeDrivers = []BridgeDriver{
 	{
-		Binary: "cliproxyapi", Start: startClipBridge,
-		missingBinary: func() string { return "cliproxyapi not found — install it: " + gatewayInstallStep() },
-		ownsArgv:      func(argv []string, tmp string) bool { return slices.Contains(argv, filepath.Join(tmp, "config.yaml")) },
-		namesDir:      func(line, tmp string) bool { return strings.Contains(line, filepath.Join(tmp, "config.yaml")) },
-		stale:         staleProxy, replaceBeforeStart: true, UsesAuthDir: true,
+		Binary: "cliproxyapi", UsesAuthDir: true,
+		bridgeLifecycle: bridgeLifecycle{
+			Start:    startClipBridge,
+			ownsArgv: func(argv []string, tmp string) bool { return slices.Contains(argv, filepath.Join(tmp, "config.yaml")) },
+			namesDir: func(line, tmp string) bool { return strings.Contains(line, filepath.Join(tmp, "config.yaml")) },
+			stale:    staleProxy, replaceBeforeStart: true,
+		},
 	},
 }
 
@@ -122,6 +128,11 @@ func (d BridgeDriver) DisplayBinary() string {
 }
 
 func (d BridgeDriver) LookupBinary() (path, refusal string) {
+	return d.LookupBinaryWith(nil)
+}
+
+// LookupBinaryWith uses the supplied install advice for the built-in gateway.
+func (d BridgeDriver) LookupBinaryWith(installStep func() string) (path, refusal string) {
 	if d.external != nil && d.external.RequiresBinary != "" {
 		if _, err := exec.LookPath(d.external.RequiresBinary); err != nil {
 			return "", d.external.RequiresBinary + " not found on PATH — install the " + d.CLIName
@@ -135,11 +146,30 @@ func (d BridgeDriver) LookupBinary() (path, refusal string) {
 	if bin, err := exec.LookPath(d.Binary); err == nil {
 		return bin, ""
 	}
-	return "", d.missingBinary()
+	if d.external != nil {
+		return "", d.Binary + " not found — install " + d.CLIName
+	}
+	if installStep == nil {
+		installStep = defaultClipInstallStep
+	}
+	return "", "cliproxyapi not found — install it: " + installStep()
+}
+
+// Keep the default hint consistent with add, doctor, and the installer.
+func defaultClipInstallStep() string {
+	if _, err := exec.LookPath("brew"); err == nil {
+		return "brew install cliproxyapi"
+	}
+	return "brew install cliproxyapi (or see https://github.com/router-for-me/CLIProxyAPI)"
 }
 
 func (d BridgeDriver) CheckPrereq(dir, name string) (path, refusal string) {
-	bin, why := d.LookupBinary()
+	return d.CheckPrereqWith(dir, name, nil)
+}
+
+// CheckPrereqWith checks the binary and profile auth with explicit install advice.
+func (d BridgeDriver) CheckPrereqWith(dir, name string, installStep func() string) (path, refusal string) {
+	bin, why := d.LookupBinaryWith(installStep)
 	if why != "" || !d.UsesAuthDir {
 		return bin, why
 	}

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -31,6 +32,31 @@ func gatewayProfileIn(t *testing.T, parent, name, conf string) (state, profiles 
 		t.Fatal(err)
 	}
 	return state, profiles
+}
+
+// attachLaunchTTY gives the picker a real terminal on fd 0. The CLI-only
+// isTTY seam controls progress and stderr; cli/ui probes stdin itself.
+func attachLaunchTTY(t *testing.T) {
+	t.Helper()
+	master, slave, err := openTestPTY()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { master.Close(); slave.Close() })
+	saved, err := syscall.Dup(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syscall.CloseOnExec(saved)
+	t.Cleanup(func() {
+		if err := dupTestFD(saved, 0); err != nil {
+			t.Error(err)
+		}
+		syscall.Close(saved)
+	})
+	if err := dupTestFD(int(slave.Fd()), 0); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // launchAs runs one launch pass with isTTY answering terminal, and returns its

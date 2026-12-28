@@ -3,35 +3,36 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/akleizor/ccmorph/cli/ops"
-	"github.com/akleizor/ccmorph/cli/store"
-	"github.com/akleizor/ccmorph/util"
-	"github.com/akleizor/ccmorph/util/bridge"
-	"github.com/akleizor/ccmorph/util/modelid"
 	"os"
 	"slices"
 	"strings"
 
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
+	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/modelid"
 )
 
 // getSet is `ccmorph get [profile] [model|effort|base_url|api_key|--json]` and `ccmorph set [profile]
 // [model|effort] [value]`. A missing profile, key or value opens its chooser.
-func (flow *verbFlow) getSet(verb string, args []string) int {
+func (flow *configFlow) getSet(verb string, args []string) int {
 	if verb == "get" && len(args) > 2 {
-		return flow.l.extraArg(verb, args[2])
+		return extraArg(flow.env, verb, args[2])
 	}
 	if verb == "set" && len(args) > 3 {
-		return flow.l.extraArg(verb, args[3])
+		return extraArg(flow.env, verb, args[3])
 	}
-	name, args, ok := resolveSettingProfile(flow.l, verb, args)
+	name, args, ok := resolveSettingProfile(flow.env, verb, args)
 	if !ok {
 		return 1
 	}
-	return chooseSetting(flow.l, verb, name, args)
+	return chooseSetting(flow.env, verb, name, args)
 }
 
-func resolveSettingProfile(l *launcher, verb string, args []string) (string, []string, bool) {
+func resolveSettingProfile(l *runtimeEnv, verb string, args []string) (string, []string, bool) {
 	// --json is a flag wherever it stands, so a leading one moves behind the
 	// profile slot before any word is read as a profile (#788).
 	jsonFirst := false
@@ -58,11 +59,11 @@ func resolveSettingProfile(l *launcher, verb string, args []string) (string, []s
 	}
 	if (shorthand || jsonFirst) && name == "" {
 		// One saved profile is the choice the picker would make; more ask it.
-		if names := l.verbs().confNames(); len(names) == 1 {
+		if names := l.confNames(); len(names) == 1 {
 			name = names[0]
 		}
 	}
-	if !l.verbs().requireProfile(&name, verb) {
+	if !(&configFlow{env: l}).requireProfile(&name, verb) {
 		return "", nil, false
 	}
 	// The chooser's pick takes args[0]'s place whether the menu ran or not —
@@ -71,44 +72,30 @@ func resolveSettingProfile(l *launcher, verb string, args []string) (string, []s
 	return name, args, true
 }
 
-func chooseSetting(l *launcher, verb, name string, args []string) int {
+func chooseSetting(l *runtimeEnv, verb, name string, args []string) int {
 	key := ""
 	if len(args) > 1 {
 		key = args[1]
 	}
-	pick := func(key string) (string, bool) {
-		if key == "model" {
-			return l.verbs().pickModelDefault(name)
-		}
-		return l.verbs().pickValue(key, name)
-	}
-	if verb == "set" && (key == "model" || key == "effort") && (len(args) == 2 || (len(args) > 2 && interactive(args[2]))) {
-		v, ok := pick(key)
-		if !ok {
-			return 1
-		}
-		if v == "" {
-			// The picker kept a default that was never set: nothing to store.
-			return 0
+	if needsSettingValue(verb, key, args) {
+		v, done, rc := pickSettingValue(l, name, key)
+		if done {
+			return rc
 		}
 		args = []string{name, key, v}
 	}
 	if (key == "" || interactive(key)) && len(args) <= 2 {
-		k, rc := uiSelect("native", "Setting — "+name,
-			"model\tModel\tDefault model for new sessions\neffort\tEffort\tDefault effort level", "")
+		k, rc := ui.Select("native", "Setting — "+name,
+			"model\tModel\tDefault model for new sessions\neffort\tEffort\tDefault effort level", "", ops.FzfInstallStep)
 		if rc != 0 {
 			return 1
 		}
 		key = k
 		args = []string{name, key}
 		if verb == "set" {
-			v, ok := pick(key)
-			if !ok {
-				return 1
-			}
-			if v == "" {
-				// The picker kept a default that was never set: nothing to store.
-				return 0
+			v, done, rc := pickSettingValue(l, name, key)
+			if done {
+				return rc
 			}
 			args = append(args, v)
 		}
@@ -116,11 +103,32 @@ func chooseSetting(l *launcher, verb, name string, args []string) int {
 	return applySetting(l, verb, name, key, args)
 }
 
-func applySetting(l *launcher, verb, name, key string, args []string) int {
+func needsSettingValue(verb, key string, args []string) bool {
+	return verb == "set" && (key == "model" || key == "effort") && (len(args) == 2 || (len(args) > 2 && interactive(args[2])))
+}
+
+func pickSettingValue(l *runtimeEnv, name, key string) (value string, done bool, rc int) {
+	var ok bool
+	if key == "model" {
+		value, ok = (&configFlow{env: l}).pickModelDefault(name)
+	} else {
+		value, ok = (&configFlow{env: l}).pickValue(key, name)
+	}
+	if !ok {
+		return "", true, 1
+	}
+	if value == "" {
+		// The picker kept a default that was never set: nothing to store.
+		return "", true, 0
+	}
+	return value, false, 0
+}
+
+func applySetting(l *runtimeEnv, verb, name, key string, args []string) int {
 	// get is the one public read of a profile, so scripts never parse its .conf;
 	// --json adds the tier map ({alias: model}) a launch resolves.
 	if verb == "get" && key == "api_key" {
-		return l.verbs().revealCredential("get", name)
+		return (&verbCLI{env: l}).revealCredential("get", name)
 	}
 	if verb == "get" && (key == "base_url" || key == "--json") {
 		return getProfileDetails(l, name, key)
@@ -140,7 +148,7 @@ func applySetting(l *launcher, verb, name, key string, args []string) int {
 	return setProfileSetting(l, name, key, args)
 }
 
-func getProfileDetails(l *launcher, name, key string) int {
+func getProfileDetails(l *runtimeEnv, name, key string) int {
 	f, ok := l.readRaw(name)
 	if !ok {
 		return 1
@@ -157,7 +165,7 @@ func getProfileDetails(l *launcher, name, key string) int {
 	return 0
 }
 
-func printProfileJSON(l *launcher, name string, f map[string]string) {
+func printProfileJSON(l *runtimeEnv, name string, f map[string]string) {
 	// The object carries the profile's configuration, never its
 	// credential: a key or token here is one paste away from an issue,
 	// a CI log or shell history (#1281). Deliberate reveal is
@@ -182,7 +190,7 @@ func printProfileJSON(l *launcher, name string, f map[string]string) {
 	for _, tier := range modelid.TierWords {
 		if m, ok := resolveTier(tier,
 			func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
-			func(tier string) (string, bool) { return l.runner().tierAlias(name, tier) }); ok {
+			func(tier string) (string, bool) { return l.tierAlias(name, tier) }); ok {
 			tiers[tier] = m
 		}
 		if m := strings.TrimSpace(f["env."+modelid.TierEnvKey(tier)]); m != "" {
@@ -201,7 +209,7 @@ func printProfileJSON(l *launcher, name string, f map[string]string) {
 	fmt.Println(string(b))
 }
 
-func getProfileSetting(l *launcher, name, key string, args []string) int {
+func getProfileSetting(l *runtimeEnv, name, key string, args []string) int {
 	if len(args) != 2 {
 		l.err("usage: " + usageLine("get"))
 		return 2
@@ -226,11 +234,11 @@ func getProfileSetting(l *launcher, name, key string, args []string) int {
 			if f, ok := l.readQuiet(name); ok {
 				typ, base = f["type"], f["base_url"]
 			}
-			say(name + ": no model saved — " + unsavedModelWords(typ, base))
+			say(name + ": no model saved — " + ui.UnsavedModelWords(ops.Maskable(typ, base)))
 		case "monthly_budget_usd":
 			say(name + ": no monthly_budget_usd saved — spend is uncapped")
 		default:
-			say(name + ": no effort saved — " + unsavedEffortWords)
+			say(name + ": no effort saved — " + ui.UnsavedEffortWords)
 		}
 		return 0
 	}
@@ -238,12 +246,12 @@ func getProfileSetting(l *launcher, name, key string, args []string) int {
 	return 0
 }
 
-func setProfileSetting(l *launcher, name, key string, args []string) int {
+func setProfileSetting(l *runtimeEnv, name, key string, args []string) int {
 	if len(args) != 3 || args[2] == "" {
 		l.err("usage: " + usageLine("set"))
 		return 2
 	}
-	release, ok := l.verbs().acquireLock(name)
+	release, ok := acquireLock(l, name)
 	if !ok {
 		return 1
 	}
@@ -283,7 +291,7 @@ func setProfileSetting(l *launcher, name, key string, args []string) int {
 	return 0
 }
 
-func validateSettingSave(l *launcher, name, key, value string, clearBudget bool) bool {
+func validateSettingSave(l *runtimeEnv, name, key, value string, clearBudget bool) bool {
 	// A set is judged on the conf it will leave behind: overwriting the one
 	// value the file refuses is the repair, and every other refusal still
 	// stands (GH-839).
@@ -305,7 +313,7 @@ func validateSettingSave(l *launcher, name, key, value string, clearBudget bool)
 	return true
 }
 
-func checkSettingModel(l *launcher, name, value string) (unchecked string, ok bool) {
+func checkSettingModel(l *runtimeEnv, name, value string) (unchecked string, ok bool) {
 	// A gateway that answers its listing knows what it serves: an id it does
 	// not serve is saved only when the person confirms it, because the
 	// alternative is a session that fails at its first message (#267). A
@@ -313,7 +321,7 @@ func checkSettingModel(l *launcher, name, value string) (unchecked string, ok bo
 	// but says it went unchecked, the way the add says a key it could not ask
 	// about was not checked (gh728). The model already saved is not judged
 	// again: keeping it changes nothing (#279).
-	if f, ok := l.read(name); ok && value != l.verbs().accountModel(name) && f["type"] == "apikey" && !util.NativeBase(f["base_url"]) && strings.TrimSpace(f["api_key"]) != "" {
+	if f, ok := l.read(name); ok && value != l.accountModel(name) && f["type"] == "apikey" && !util.NativeBase(f["base_url"]) && strings.TrimSpace(f["api_key"]) != "" {
 		listing, status, answered := ops.ListingReply(f["base_url"], f["api_key"])
 		shown := profile.RedactURL(f["base_url"])
 		switch {
@@ -326,7 +334,7 @@ func checkSettingModel(l *launcher, name, value string) (unchecked string, ok bo
 			// malformed body) judged nothing: the save proceeds and says so (gh728).
 			if msg, refuse := ops.ServedRefusal(listing, value, f["model_map"], name); refuse {
 				l.err(msg)
-				if uiConfirm("save '"+value+"' anyway?") != 0 {
+				if ui.Confirm("save '"+value+"' anyway?") != 0 {
 					return "", false
 				}
 			} else if ops.ServedByListing(listing, value, f["model_map"]) == ops.ServedUnknown {
@@ -337,7 +345,7 @@ func checkSettingModel(l *launcher, name, value string) (unchecked string, ok bo
 	return unchecked, true
 }
 
-func printSettingSaved(l *launcher, name, key, value, unchecked string, clearBudget bool) {
+func printSettingSaved(l *runtimeEnv, name, key, value, unchecked string, clearBudget bool) {
 	// stdout carries the value alone on its own line, for a script to capture.
 	// On the terminal the Saved sentence goes to, that line is an echo: a full
 	// terminal folds it into the sentence, as every picker folds its answer
@@ -355,8 +363,8 @@ func printSettingSaved(l *launcher, name, key, value, unchecked string, clearBud
 		fmt.Println(value)
 	}
 	if fold {
-		_, columns := termSize()
-		eraseLines(valueRows(value, columns))
+		_, columns := ui.TermSize()
+		ui.EraseLines(valueRows(value, columns))
 	}
 	if isTTY(2) {
 		when := "(new sessions)"
@@ -376,9 +384,9 @@ func printSettingSaved(l *launcher, name, key, value, unchecked string, clearBud
 
 // config is `ccmorph config [profile]`: endpoint, credential and defaults in one
 // save. A terminal chooses a section; piped input keeps the full sequence.
-func (flow *verbFlow) config(args []string) int {
+func (flow *configFlow) config(args []string) int {
 	if len(args) > 1 {
-		return flow.l.extraArg("config", args[1])
+		return extraArg(flow.env, "config", args[1])
 	}
 	name := ""
 	if len(args) == 1 {
@@ -387,18 +395,18 @@ func (flow *verbFlow) config(args []string) int {
 	if !flow.requireProfile(&name, "config") {
 		return 1
 	}
-	release, ok := flow.acquireLock(name)
+	release, ok := acquireLock(flow.env, name)
 	if !ok {
 		return 1
 	}
 	defer release()
 	// The conf's one validator runs before any store read: a profile `list`
 	// would skip must not answer from the store with a different fault (GH-839).
-	f, ok := flow.l.readRaw(name)
+	f, ok := flow.env.readRaw(name)
 	if !ok {
 		return 1
 	}
-	snapshot, rc := flow.l.configStore("snapshot", name, "")
+	snapshot, rc := flow.env.configStore("snapshot", name, "")
 	if rc != 0 {
 		return 1
 	}
@@ -407,25 +415,25 @@ func (flow *verbFlow) config(args []string) int {
 	if connection.credential == "" {
 		connection.credential = f["token"]
 	}
-	model, rc := flow.l.configStore("get", name, "model")
+	model, rc := flow.env.configStore("get", name, "model")
 	if rc != 0 {
 		return 1
 	}
-	effort, rc := flow.l.configStore("get", name, "effort")
+	effort, rc := flow.env.configStore("get", name, "effort")
 	if rc != 0 {
 		return 1
 	}
-	if !editConfigConnection(flow.l, name, typ, f, &connection) {
+	if !editConfigConnection(flow.env, name, typ, f, &connection) {
 		return 1
 	}
 	if err := profile.Validate(name, f); err != nil {
-		flow.l.err(err.Error())
+		flow.env.err(err.Error())
 		return 1
 	}
-	return saveProfileConfig(flow.l, name, typ, model, effort, snapshot, connection)
+	return saveProfileConfig(flow.env, name, typ, model, effort, snapshot, connection)
 }
 
-func saveProfileConfig(l *launcher, name, typ, model, effort, snapshot string, connection configConnection) int {
+func saveProfileConfig(l *runtimeEnv, name, typ, model, effort, snapshot string, connection configConnection) int {
 	section, endpoint, credential := connection.section, connection.endpoint, connection.credential
 	var ok bool
 	// Only a model the person answered, even the same id, is saved as theirs:
@@ -434,12 +442,12 @@ func saveProfileConfig(l *launcher, name, typ, model, effort, snapshot string, c
 	modelKept := true
 	if section != "connection" {
 		preview := []string{endpoint, credential}
-		if model, modelKept, ok = l.verbs().promptDefault("model", name, model, typ, endpoint, preview); !ok {
-			l.verbs().configInputEnded()
+		if model, modelKept, ok = (&configFlow{env: l}).promptDefault("model", name, model, typ, endpoint, preview); !ok {
+			(&configFlow{env: l}).configInputEnded()
 			return 1
 		}
-		if effort, _, ok = l.verbs().promptDefault("effort", name, effort, typ, endpoint, preview); !ok {
-			l.verbs().configInputEnded()
+		if effort, _, ok = (&configFlow{env: l}).promptDefault("effort", name, effort, typ, endpoint, preview); !ok {
+			(&configFlow{env: l}).configInputEnded()
 			return 1
 		}
 	}
@@ -451,7 +459,7 @@ func saveProfileConfig(l *launcher, name, typ, model, effort, snapshot string, c
 		}
 		say("Credential: hidden")
 	}
-	say("Model: " + valueOrUnsaved(model, "model", typ, endpoint) + " · Effort: " + valueOrUnsaved(effort, "effort", typ, endpoint))
+	say("Model: " + ui.ValueOrUnsaved(model, "model", ops.Maskable(typ, endpoint)) + " · Effort: " + ui.ValueOrUnsaved(effort, "effort", ops.Maskable(typ, endpoint)))
 	save := l.storeArgs("configure", name, "")
 	change := store.StoreChange{Effort: effort, Snapshot: snapshot, Type: typ, Endpoint: endpoint, Credential: credential, KeepCredential: !connection.credentialChanged}
 	if !modelKept {
@@ -470,7 +478,7 @@ type configConnection struct {
 	credentialChanged             bool
 }
 
-func editConfigConnection(l *launcher, name, typ string, f map[string]string, connection *configConnection) bool {
+func editConfigConnection(l *runtimeEnv, name, typ string, f map[string]string, connection *configConnection) bool {
 	section := "all"
 	if isTTY(0) {
 		section = "defaults"
@@ -481,7 +489,7 @@ func editConfigConnection(l *launcher, name, typ string, f map[string]string, co
 			} else {
 				rows += "\nconnection\tSign-in token\tReplace the stored token"
 			}
-			s, rc := uiSelect("native", "Settings — "+name, rows, "")
+			s, rc := ui.Select("native", "Settings — "+name, rows, "", ops.FzfInstallStep)
 			if rc != 0 {
 				return false
 			}
@@ -505,13 +513,13 @@ func editConfigConnection(l *launcher, name, typ string, f map[string]string, co
 	return true
 }
 
-func configureEndpoint(l *launcher, name, endpoint string, f map[string]string) (string, bool) {
+func configureEndpoint(l *runtimeEnv, name, endpoint string, f map[string]string) (string, bool) {
 	shown, _ := nativeBase(endpoint)
 	// The keep-current echo is a rendering, not the stored value: the
 	// masked line is shown and the answered line folds to a masked
 	// receipt, while an empty answer keeps the saved value verbatim
 	// (GH-1038).
-	answer, ok := l.verbs().configAskShown("Endpoint ["+shownEndpoint(shown)+"]: ", shownEndpoint)
+	answer, ok := (&configFlow{env: l}).configAskShown("Endpoint ["+shownEndpoint(shown)+"]: ", shownEndpoint)
 	if !ok {
 		return "", false
 	}
@@ -528,18 +536,18 @@ func configureEndpoint(l *launcher, name, endpoint string, f map[string]string) 
 	return endpoint, true
 }
 
-func configureCredential(l *launcher, section, typ, credential string, f map[string]string) (string, bool, bool) {
+func configureCredential(l *runtimeEnv, section, typ, credential string, f map[string]string) (string, bool, bool) {
 	credentialChanged := false
 	replace := section == "connection"
 	if !replace {
-		yes, ok := l.verbs().configConfirm("Replace stored credential?")
+		yes, ok := (&configFlow{env: l}).configConfirm("Replace stored credential?")
 		if !ok {
 			return "", false, false
 		}
 		replace = yes
 	}
 	if replace {
-		answer, ok := l.verbs().configAsk("Credential (hidden; Enter keeps current): ", true)
+		answer, ok := (&configFlow{env: l}).configAsk("Credential (hidden; Enter keeps current): ", true)
 		if !ok {
 			return "", false, false
 		}

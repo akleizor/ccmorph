@@ -351,47 +351,59 @@ func Clone(v any) any {
 func Equal(a, b any) bool {
 	switch x := a.(type) {
 	case *Obj:
-		y, ok := b.(*Obj)
-		if !ok || len(x.keys) != len(y.keys) {
-			return false
-		}
-		for k, v := range x.m {
-			w, ok := y.m[k]
-			if !ok || !Equal(v, w) {
-				return false
-			}
-		}
-		return true
+		return equalObj(x, b)
 	case []any:
-		y, ok := b.([]any)
-		if !ok || len(x) != len(y) {
-			return false
-		}
-		for i := range x {
-			if !Equal(x[i], y[i]) {
-				return false
-			}
-		}
-		return true
+		return equalSlice(x, b)
 	case json.Number:
-		y, ok := b.(json.Number)
-		if !ok {
-			return false
-		}
-		if x == y {
-			return true
-		}
-		// A plain decimal compares exactly, so two integer literals above
-		// 2^53 stay distinct. A literal with an exponent keeps the float
-		// comparison: big.Rat would allocate by the exponent's size.
-		if !strings.ContainsAny(string(x)+string(y), "eE") {
-			xr, ok1 := new(big.Rat).SetString(string(x))
-			yr, ok2 := new(big.Rat).SetString(string(y))
-			return ok1 && ok2 && xr.Cmp(yr) == 0
-		}
-		f, err1 := x.Float64()
-		g, err2 := y.Float64()
-		return err1 == nil && err2 == nil && f == g
+		return equalNumber(x, b)
 	}
 	return a == b
+}
+
+func equalObj(x *Obj, b any) bool {
+	y, ok := b.(*Obj)
+	if !ok || len(x.keys) != len(y.keys) {
+		return false
+	}
+	for k, v := range x.m {
+		w, ok := y.m[k]
+		if !ok || !Equal(v, w) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalSlice(x []any, b any) bool {
+	y, ok := b.([]any)
+	if !ok || len(x) != len(y) {
+		return false
+	}
+	for i := range x {
+		if !Equal(x[i], y[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalNumber(x json.Number, b any) bool {
+	y, ok := b.(json.Number)
+	if !ok {
+		return false
+	}
+	if x == y {
+		return true
+	}
+	// A plain decimal compares exactly, so two integer literals above
+	// 2^53 stay distinct. A literal with an exponent keeps the float
+	// comparison: big.Rat would allocate by the exponent's size.
+	if !strings.ContainsAny(string(x)+string(y), "eE") {
+		xr, ok1 := new(big.Rat).SetString(string(x))
+		yr, ok2 := new(big.Rat).SetString(string(y))
+		return ok1 && ok2 && xr.Cmp(yr) == 0
+	}
+	f, err1 := x.Float64()
+	g, err2 := y.Float64()
+	return err1 == nil && err2 == nil && f == g
 }

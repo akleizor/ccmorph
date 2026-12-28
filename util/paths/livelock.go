@@ -80,8 +80,6 @@ func flockRetry(fd, how int) error {
 // the taker holding an inode no other process can see, and the next taker
 // would make and lock a second file at the same path (#837). The path is not
 // followed: a link put there since the open is not the file the lock is on.
-// SameInode compares two paths; this compares the descriptor, whose inode a
-// path lookup can no longer reach.
 func LockNamesPath(f *os.File, path string) bool {
 	fi, err := f.Stat()
 	if err != nil {

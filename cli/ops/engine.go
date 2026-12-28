@@ -44,20 +44,25 @@ func groupedInt(v string) (string, bool) {
 	if i < len(r) && (r[i] == '+' || r[i] == '-') {
 		i++
 	}
-	isD := func(c rune) bool { return c >= '0' && c <= '9' }
 	start := i
-	for i < len(r) && isD(r[i]) {
+	for i < len(r) && isASCIIDigit(r[i]) {
 		i++
 	}
 	if n := i - start; n < 1 || n > 3 || i >= len(r) || !strings.ContainsRune("_,\u00a0\u202f ", r[i]) {
 		return "", false
 	}
+	return groupedDigits(r, start, i)
+}
+
+func isASCIIDigit(c rune) bool { return c >= '0' && c <= '9' }
+
+func groupedDigits(r []rune, start, i int) (string, bool) {
 	sep, digits := r[i], string(r[start:i])
 	if (len(r)-i)%4 != 0 {
 		return "", false
 	}
 	for ; i < len(r); i += 4 {
-		if r[i] != sep || !isD(r[i+1]) || !isD(r[i+2]) || !isD(r[i+3]) {
+		if r[i] != sep || !isASCIIDigit(r[i+1]) || !isASCIIDigit(r[i+2]) || !isASCIIDigit(r[i+3]) {
 			return "", false
 		}
 		digits += string(r[i+1 : i+4])

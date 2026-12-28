@@ -23,7 +23,6 @@ var routerExportAllowlist = map[string]bool{
 	"Enabled":    true,
 	"SetEnabled": true,
 	"ConfigPath": true,
-	"QuotaInput": true,
 	"Config":     true,
 	"LoadConfig": true,
 	"Decision":   true,
@@ -33,8 +32,6 @@ var routerExportAllowlist = map[string]bool{
 	"Option":     true,
 	"Request":    true,
 	"Decide":     true,
-	"Dispatch":   true,
-	"Resolve":    true,
 	"Authorize":  true,
 	"TimeValue":  true,
 }
@@ -132,6 +129,61 @@ func TestRouterExportedSurfaceIsFrozen(t *testing.T) {
 		if !slices.Contains(got, name) {
 			t.Errorf("routerExportAllowlist names %s but router/ no longer exports it", name)
 		}
+	}
+}
+
+func TestRouterArchitectureLimits(t *testing.T) {
+	t.Parallel()
+	const maxFields, maxComplexity, maxLines = 15, 15, 100
+	fset, files := productionRouterFiles(t)
+	for _, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch v := n.(type) {
+			case *ast.StructType:
+				if fields := v.Fields.NumFields(); fields > maxFields {
+					t.Errorf("%s: struct has %d fields (max %d)", fset.Position(v.Pos()), fields, maxFields)
+				}
+			case *ast.FuncDecl:
+				if v.Body != nil {
+					checkRouterFunction(t, fset, v, v.Body, maxComplexity, maxLines)
+				}
+			case *ast.FuncLit:
+				checkRouterFunction(t, fset, v, v.Body, maxComplexity, maxLines)
+			}
+			return true
+		})
+	}
+}
+
+func checkRouterFunction(t *testing.T, fset *token.FileSet, fn ast.Node, body *ast.BlockStmt, maxComplexity, maxLines int) {
+	t.Helper()
+	start, end := fset.Position(fn.Pos()), fset.Position(fn.End())
+	if lines := end.Line - start.Line + 1; lines > maxLines {
+		t.Errorf("%s: function spans %d lines (max %d)", start, lines, maxLines)
+	}
+	// Count decisions using gocyclo's convention, including nested literals.
+	complexity := 1
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch v := n.(type) {
+		case *ast.IfStmt, *ast.ForStmt, *ast.RangeStmt:
+			complexity++
+		case *ast.CaseClause:
+			if v.List != nil {
+				complexity++
+			}
+		case *ast.CommClause:
+			if v.Comm != nil {
+				complexity++
+			}
+		case *ast.BinaryExpr:
+			if v.Op == token.LAND || v.Op == token.LOR {
+				complexity++
+			}
+		}
+		return true
+	})
+	if complexity > maxComplexity {
+		t.Errorf("%s: function has cyclomatic complexity %d (max %d)", start, complexity, maxComplexity)
 	}
 }
 

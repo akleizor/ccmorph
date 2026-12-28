@@ -222,57 +222,76 @@ func appendHook(hooks *obj, event string, entries []any, command string) {
 	hooks.Set(event, append(entries, entry))
 }
 
+type foldWalker struct {
+	layer     *obj
+	canonical *obj
+	mapping   map[string]bool
+	unset     [][]string
+}
+
+func mergedKeys(b, c *obj) []string {
+	keys := b.Keys()
+	for _, k := range c.Keys() {
+		if !b.Has(k) {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+func (fw *foldWalker) applyDiff(here []string, rule pathRule, before, after value) {
+	bo, bok := before.(*obj)
+	ao, aok := after.(*obj)
+	switch {
+	// A generated status line has no inherited type; save the whole edit.
+	case bok && aok && !(rule&projectedStatus != 0 && isProjectedLine(before)):
+		fw.walk(bo, ao, here)
+	case after == missing:
+		editPath(fw.layer, here, missing)
+		if getPath(fw.canonical, here) != missing || rule&projectedStatus != 0 {
+			fw.unset = append(fw.unset, slices.Clone(here))
+		}
+	default:
+		if rules, ok := after.([]any); ok && rule&unionList != 0 {
+			after = ownListItems(getPath(fw.canonical, here), rules)
+		}
+		editPath(fw.layer, here, after)
+		fw.unset = slices.DeleteFunc(fw.unset, func(p []string) bool { return hasPrefix(p, here) })
+	}
+}
+
+func ownListItems(canonVal value, rules []any) []any {
+	canon, _ := canonVal.([]any)
+	own := []any{}
+	for _, r := range rules {
+		if !containsValue(canon, r) {
+			own = append(own, r)
+		}
+	}
+	return own
+}
+
+func (fw *foldWalker) walk(b, c *obj, path []string) {
+	for _, key := range mergedKeys(b, c) {
+		here := append(path, key)
+		rule := ruleFor(here, fw.mapping, nil)
+		if rule&noFold != 0 {
+			continue
+		}
+		before, after := orDefault(b, key, missing), orDefault(c, key, missing)
+		if ordjson.Equal(before, after) {
+			continue
+		}
+		fw.applyDiff(here, rule, before, after)
+	}
+}
+
 // fold walks the old keys first, then new keys in their on-disk order.
 func fold(base, current, layerIn, canonical *obj, mapping map[string]bool) *obj {
 	layer := clone(layerIn)
-	unset := tombstones(layer)
-	var walk func(b, c *obj, path []string)
-	walk = func(b, c *obj, path []string) {
-		keys := b.Keys()
-		for _, k := range c.Keys() {
-			if !b.Has(k) {
-				keys = append(keys, k)
-			}
-		}
-		for _, key := range keys {
-			here := append(path, key)
-			rule := ruleFor(here, mapping, nil)
-			if rule&noFold != 0 {
-				continue
-			}
-			before, after := orDefault(b, key, missing), orDefault(c, key, missing)
-			if ordjson.Equal(before, after) {
-				continue
-			}
-			bo, bok := before.(*obj)
-			ao, aok := after.(*obj)
-			switch {
-			// A generated status line has no inherited type; save the whole edit.
-			case bok && aok && !(rule&projectedStatus != 0 && isProjectedLine(before)):
-				walk(bo, ao, here)
-			case after == missing:
-				editPath(layer, here, missing)
-				if getPath(canonical, here) != missing || rule&projectedStatus != 0 {
-					unset = append(unset, slices.Clone(here))
-				}
-			default:
-				if rules, ok := after.([]any); ok && rule&unionList != 0 {
-					canon, _ := getPath(canonical, here).([]any)
-					own := []any{}
-					for _, r := range rules {
-						if !containsValue(canon, r) {
-							own = append(own, r)
-						}
-					}
-					after = own
-				}
-				editPath(layer, here, after)
-				unset = slices.DeleteFunc(unset, func(p []string) bool { return hasPrefix(p, here) })
-			}
-		}
-	}
-	walk(base, current, nil) // the entire hooks subtree is excluded by ruleFor
-	setTombstones(layer, unset)
+	fw := foldWalker{layer: layer, canonical: canonical, mapping: mapping, unset: tombstones(layer)}
+	fw.walk(base, current, nil) // the entire hooks subtree is excluded by ruleFor
+	setTombstones(layer, fw.unset)
 	return layer
 }
 

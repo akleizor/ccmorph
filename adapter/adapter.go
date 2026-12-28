@@ -320,17 +320,6 @@ func parseArgs(argv []string) (*cliArgs, int) {
 			i++
 			return argv[i], true
 		}
-		number := func() (int, string) {
-			v, ok := value()
-			if !ok {
-				return 0, fmt.Sprintf("argument %s: expected one argument", name)
-			}
-			n, err := strconv.Atoi(v)
-			if err != nil {
-				return 0, fmt.Sprintf("argument %s: invalid int value", name)
-			}
-			return n, ""
-		}
 		switch name {
 		case "--print-config":
 			a.printConfig = true
@@ -342,25 +331,45 @@ func parseArgs(argv []string) (*cliArgs, int) {
 			fmt.Print(usage)
 			return nil, 0
 		default:
-			if msg := a.parseValueOption(arg, name, value, number); msg != "" {
+			if msg := a.parseValueOption(arg, name, value); msg != "" {
 				return fail(msg)
 			}
 		}
 	}
-	if len(positional) != 1 {
-		if len(positional) == 0 {
-			return fail("the following arguments are required: profile")
-		}
-		return fail("unrecognized arguments: " + strings.Join(positional[1:], " "))
-	}
-	if a.inboundToken && a.tokenFile != nil {
-		return fail("argument --inbound-token-file: not allowed with argument --inbound-token")
+	if msg := a.validateArgs(positional); msg != "" {
+		return fail(msg)
 	}
 	a.profile = positional[0]
 	return a, 0
 }
 
-func (a *cliArgs) parseValueOption(arg, name string, value func() (string, bool), number func() (int, string)) string {
+func (a *cliArgs) validateArgs(positional []string) string {
+	if len(positional) != 1 {
+		if len(positional) == 0 {
+			return "the following arguments are required: profile"
+		}
+		return "unrecognized arguments: " + strings.Join(positional[1:], " ")
+	}
+	if a.inboundToken && a.tokenFile != nil {
+		return "argument --inbound-token-file: not allowed with argument --inbound-token"
+	}
+	return ""
+}
+
+func parseIntOption(name string, value func() (string, bool)) (int, string) {
+	v, ok := value()
+	if !ok {
+		return 0, fmt.Sprintf("argument %s: expected one argument", name)
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Sprintf("argument %s: invalid int value", name)
+	}
+	return n, ""
+}
+
+func (a *cliArgs) parseValueOption(arg, name string, value func() (string, bool)) string {
+	number := func() (int, string) { return parseIntOption(name, value) }
 	switch name {
 	case "--parent-pid":
 		n, errMsg := number()
@@ -783,6 +792,30 @@ func runMain(argv []string) int {
 		return 1
 	}
 
+	a.prepareEndpoint()
+	detachAdapterStdin()
+
+	env := profileEnvFn(a.profile)
+	spec, err := prepareRouteSpec(a.profile, a.model, env, activeProfileDirs(), a.budget, a.ensureConfig == "")
+	if err != nil {
+		var ref *RefusalError
+		if errors.As(err, &ref) {
+			fmt.Printf("EXIT=%s\n", ref.Message)
+			return 1
+		}
+		die("%v", err)
+	}
+	required := spec.required
+	// An unparsable proxy leaves probes on the environment's proxy, as before;
+	// never echo it here, it may carry a password.
+	setProbeVia(netroute.Parse(spec.upstreamProxy))
+	if a.ensureConfig != "" {
+		return ensureConfig(a, required, spec.upstream, spec.key, spec.routeIdentity, spec.cacheFile, spec.upstreamProxy, spec.extras)
+	}
+	return classifyAndServe(a, spec, env)
+}
+
+func (a *cliArgs) prepareEndpoint() {
 	// The long-lived endpoint form (--port with --inbound-token-file, for a
 	// non-Claude client such as Hermes) validates everything up front, before the
 	// stdin detach, the profile lookup or any serving: a launch caller aborts on
@@ -804,11 +837,9 @@ func runMain(argv []string) int {
 		}
 		a.reserved = fd
 	}
+}
 
-	// ccmorph's own [1m] marker (a context-window variant, not a distinct model id
-	// on the gateway) is the shell layer's concern; strip only that exact suffix.
-	required := modelid.TrimWindowMarker(strings.TrimSpace(a.model))
-
+func detachAdapterStdin() {
 	// Detach stdin from whatever the launcher handed us: it is inherited straight
 	// from Claude Code's tty, and a foreground process that merely holds the tty
 	// open races Claude Code's raw-mode reader for every keystroke (observed
@@ -822,25 +853,6 @@ func runMain(argv []string) int {
 			}
 		}
 	}
-
-	env := profileEnvFn(a.profile)
-	spec, err := prepareRouteSpec(a.profile, a.model, env, activeProfileDirs(), a.budget, a.ensureConfig == "")
-	if err != nil {
-		var ref *RefusalError
-		if errors.As(err, &ref) {
-			fmt.Printf("EXIT=%s\n", ref.Message)
-			return 1
-		}
-		die("%v", err)
-	}
-	required = spec.required
-	// An unparsable proxy leaves probes on the environment's proxy, as before;
-	// never echo it here, it may carry a password.
-	setProbeVia(netroute.Parse(spec.upstreamProxy))
-	if a.ensureConfig != "" {
-		return ensureConfig(a, required, spec.upstream, spec.key, spec.routeIdentity, spec.cacheFile, spec.upstreamProxy, spec.extras)
-	}
-	return classifyAndServe(a, spec, env)
 }
 
 func classifyAndServe(a *cliArgs, spec routeSpec, env map[string]string) int {
@@ -960,24 +972,28 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 	if err := writeActiveRows(conf, rows); err != nil {
 		die("cannot write the translator's active row list: %v", err)
 	}
+	waitActiveTranslatorModel(a.ensurePort, key, required)
+	exitMu.Lock()
+	cleanups = cleanups[:len(cleanups)-1] // success: keep the new config
+	exitMu.Unlock()
+	return 0
+}
+
+func waitActiveTranslatorModel(port int, key, required string) {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		_, ids, err := inventoryListing(context.Background(), "http://127.0.0.1:"+strconv.Itoa(a.ensurePort), key, loopback)
+		_, ids, err := inventoryListing(context.Background(), "http://127.0.0.1:"+strconv.Itoa(port), key, loopback)
 		if err != nil {
 			die("%v", err)
 		}
 		if slices.Contains(ids, required) {
-			break
+			return
 		}
 		if !time.Now().Before(deadline) {
 			die("translator has not activated the selected model")
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	exitMu.Lock()
-	cleanups = cleanups[:len(cleanups)-1] // success: keep the new config
-	exitMu.Unlock()
-	return 0
 }
 
 func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstreamProxy string,
@@ -1041,17 +1057,7 @@ func serveExternalTranslator(a *cliArgs, spec inProcessSpec) int {
 	upstream, key, routeIdentity := spec.upstream, spec.key, spec.routeIdentity
 	upstreamProxy, extras, env, modelMap := spec.upstreamProxy, spec.extras, spec.env, spec.modelMap
 	randomDeviceID := spec.randomDeviceID
-	tmpRoot := os.Getenv("TMPDIR")
-	if tmpRoot == "" {
-		tmpRoot = "/tmp"
-	}
-	state, err := os.MkdirTemp(tmpRoot, fmt.Sprintf("ccmorph-adapter-%d-", os.Getuid()))
-	if err != nil {
-		die("cannot create state directory: %v", err)
-	}
-	os.Chmod(state, 0o700)
-	atExit(func() { os.RemoveAll(state) })
-
+	state := externalTranslatorState()
 	port, err := freePortFn()
 	if err != nil {
 		die("no free port: %v", err)
@@ -1098,30 +1104,7 @@ func serveExternalTranslator(a *cliArgs, spec inProcessSpec) int {
 		exit(status)
 	}
 
-	// failFor words this route's readiness failures — the exit code, the log
-	// file — where the direct route has neither to name; exited tells a child
-	// that died from a deadline that passed.
-	failFor := func(what string, port int) func(p *proc, exited bool) {
-		return func(p *proc, exited bool) {
-			if exited {
-				logf("%s exited %d; see %s", what, p.code(), logPath)
-			} else {
-				logf("%s did not serve on :%d within %ds; see %s", what, port, int(readyTimeout.Seconds()), logPath)
-			}
-		}
-	}
-	// probeFor asks an endpoint with the credential it will serve: the
-	// translator the profile's key, the shim the token the client holds (the key
-	// when none was minted).
-	probeFor := func(port int, auth string) func() bool {
-		if auth == "" {
-			auth = key
-		}
-		return func() bool { return servingFn(port, auth) }
-	}
-	waitEndpoint := func(p *proc, port int, what, auth string) {
-		waitReady(a, shutdown, p, probeFor(port, auth), func(exited bool) { failFor(what, port)(p, exited) })
-	}
+	ready := translatorReadiness{key: key, logPath: logPath}
 
 	// The stable request shim prepares newly selected models before forwarding;
 	// response-id recycling is gated in the shim's own env, not in flags.
@@ -1143,18 +1126,63 @@ func serveExternalTranslator(a *cliArgs, spec inProcessSpec) int {
 			"profile": a.profile, "config": conf, "port": port, "identity": routeIdentity, "upstream": upstream,
 			"models": modelNames(usable), "model_map": modelMap, "timeout": int(selectTimeout.Seconds()),
 			"key_sha256": hashHex(key)},
-		extras:     extras,
-		key:        key,
-		shutdown:   shutdown,
-		shim:       &shimProc,
-		before:     func() { waitEndpoint(child, port, "translator", "") },
-		probe:      probeFor(shimPort, a.token),
-		fail:       failFor("shim", shimPort),
+		extras:   extras,
+		key:      key,
+		shutdown: shutdown,
+		shim:     &shimProc,
+		before: func() {
+			waitReady(a, shutdown, child, ready.probe(port, ""), func(exited bool) {
+				ready.failure("translator", port)(child, exited)
+			})
+		},
+		probe:      ready.probe(shimPort, a.token),
+		fail:       ready.failure("shim", shimPort),
 		interposed: "shim interposed (" + strings.Join(why, "; ") + ")",
 		serving:    fmt.Sprintf("serving %d model(s) for profile %s on :%d (translator :%d)", len(usable), a.profile, shimPort, port),
 		watched:    []supervised{{child, "translator"}},
 	})
 	return 0 // launchShim never returns: the loop ends only through shutdown
+}
+
+type translatorReadiness struct {
+	key, logPath string
+}
+
+// failure words this route's readiness failures — the exit code, the log
+// file — where the direct route has neither to name; exited tells a child
+// that died from a deadline that passed.
+func (ready translatorReadiness) failure(what string, port int) func(p *proc, exited bool) {
+	return func(p *proc, exited bool) {
+		if exited {
+			logf("%s exited %d; see %s", what, p.code(), ready.logPath)
+		} else {
+			logf("%s did not serve on :%d within %ds; see %s", what, port, int(readyTimeout.Seconds()), ready.logPath)
+		}
+	}
+}
+
+// probe asks an endpoint with the credential it will serve: the
+// translator the profile's key, the shim the token the client holds (the key
+// when none was minted).
+func (ready translatorReadiness) probe(port int, auth string) func() bool {
+	if auth == "" {
+		auth = ready.key
+	}
+	return func() bool { return servingFn(port, auth) }
+}
+
+func externalTranslatorState() string {
+	tmpRoot := os.Getenv("TMPDIR")
+	if tmpRoot == "" {
+		tmpRoot = "/tmp"
+	}
+	state, err := os.MkdirTemp(tmpRoot, fmt.Sprintf("ccmorph-adapter-%d-", os.Getuid()))
+	if err != nil {
+		die("cannot create state directory: %v", err)
+	}
+	os.Chmod(state, 0o700)
+	atExit(func() { os.RemoveAll(state) })
+	return state
 }
 
 func startExternalTranslator(conf, state string, guarded bool) (*proc, string) {

@@ -1,4 +1,4 @@
-package cli
+package install
 
 import (
 	"bytes"
@@ -44,7 +44,7 @@ func (f *uninstallFixture) addCore(t *testing.T) {
 func uninstallRunMain(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	code := InstallMain(args, strings.NewReader(""), &out, &errOut)
+	code := Main(args, "0.0.0-test", strings.NewReader(""), &out, &errOut)
 	return code, out.String(), errOut.String()
 }
 
@@ -523,7 +523,7 @@ func TestInstallMainUninstallRouting(t *testing.T) {
 		for _, args := range [][]string{{"--uninstall", "--bogus"}, {"--uninstall", "positional"}} {
 			code, out, errOut := uninstallRunMain(t, args...)
 			if code != 2 || out != "" || !strings.HasPrefix(errOut, "ccmorph install: ") {
-				t.Fatalf("InstallMain(%v) = %d, out %q, err %q", args, code, out, errOut)
+				t.Fatalf("Main(%v) = %d, out %q, err %q", args, code, out, errOut)
 			}
 		}
 		if readInstallFile(t, command) != "#!/bin/sh\nexit 0\n" {

@@ -43,12 +43,14 @@ func iterItems(v any) ([]any, bool) {
 // rewrite every writer of those files shares (#861). Any failure, and a holder
 // of the profile's live lock that outlasts the bounded wait, leaves the file as
 // it was: the rows the file already hold stand until a launch can write them.
-func rewriteJSON(profiles, name, path string, mutate func(doc *ordjson.Obj) bool) error {
+func rewriteJSON(profiles, name, path string, mutate func(doc *ordjson.Obj) bool, save func(string, *ordjson.Obj) error) error {
 	return store.RewriteProfileJSON(profiles, name, path, func(doc *ordjson.Obj) (bool, error) {
 		return mutate(doc), nil
-	}, func(path string, doc *ordjson.Obj) error {
-		return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".proj.*", Data: ordjson.Marshal(doc, true), Mode: 0o600})
-	})
+	}, save)
+}
+
+func savePickerJSON(path string, doc *ordjson.Obj) error {
+	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".proj.*", Data: ordjson.Marshal(doc, true), Mode: 0o600})
 }
 
 // PickerIn is what the project picker needs: the profile's home dir, conf, its own
@@ -76,6 +78,10 @@ const (
 // gateway's silence made undecidable returns PickerUnreached worded by no one,
 // because the route — not this profile — is what failed (#723).
 func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
+	return projectPicker(in, errw, savePickerJSON)
+}
+
+func projectPicker(in PickerIn, errw io.Writer, save func(string, *ordjson.Obj) error) PickerResult {
 	contextConf := in.Conf
 	tagText := strings.TrimSpace(in.Tag)
 	if tagText == "" {
@@ -129,7 +135,7 @@ func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
 		}
 		return PickerDone
 	}
-	writePickerRows(in, rows, values, fresh, isExcl, modelMap, errw)
+	writePickerRows(in, rows, values, fresh, isExcl, modelMap, errw, save)
 	return PickerDone
 }
 
@@ -230,7 +236,7 @@ func projectPickerRows(served []any, tagText string, isExcl func(string) bool, d
 	return rows, values
 }
 
-func writePickerRows(in PickerIn, rows []any, values []string, fresh bool, isExcl func(string) bool, modelMap *ordjson.Obj, errw io.Writer) {
+func writePickerRows(in PickerIn, rows []any, values []string, fresh bool, isExcl func(string) bool, modelMap *ordjson.Obj, errw io.Writer, save func(string, *ordjson.Obj) error) {
 	home, layer := in.Home, in.Layer
 	// The profile is the home itself, so the lock is the one ApproveKey and a
 	// session of this profile take for the same files (#861).
@@ -240,11 +246,11 @@ func writePickerRows(in PickerIn, rows []any, values []string, fresh bool, isExc
 	// picker now carries would show twice.
 	rewriteJSON(profiles, name, filepath.Join(home, ".claude.json"), func(doc *ordjson.Obj) bool {
 		return trimPickerCache(doc, values)
-	})
+	}, save)
 	layerEdit := func(doc *ordjson.Obj) bool {
 		return editPickerLayer(doc, in, rows, values, fresh, isExcl, modelMap)
 	}
-	if err := rewriteJSON(profiles, name, layer, layerEdit); errors.Is(err, store.ErrProfileInUse) {
+	if err := rewriteJSON(profiles, name, layer, layerEdit, save); errors.Is(err, store.ErrProfileInUse) {
 		// A profile with a session open never frees its live lock, so the rows
 		// would never land. The edit touches only the keys ccmorph owns
 		// (modelPicker, availableModels, a disguised model), so it goes in
@@ -362,24 +368,16 @@ func currentPickerAllowlist(doc *ordjson.Obj, isExcl func(string) bool) ([]any, 
 
 func freshPickerAllowlist(current []any, values []string, keepModels []any, launch string, keepLaunch bool, isExcl func(string) bool) []any {
 	fam := pickerTiers(current)
-	covered := func(model string) bool {
-		for _, f := range fam {
-			if strings.HasPrefix(model, "claude-"+f+"-") {
-				return true
-			}
-		}
-		return false
-	}
 	var kept []any
 	for _, mv := range current {
 		m := mv.(string)
 		isFam := slices.Contains(fam, m)
-		if (isFam || (strings.HasPrefix(m, "claude-") && !covered(m))) && !disguised.MatchString(m) {
+		if (isFam || (strings.HasPrefix(m, "claude-") && !pickerTierCovers(fam, m))) && !disguised.MatchString(m) {
 			kept = append(kept, m)
 		}
 	}
 	for _, keepV := range keepModels {
-		if k, ok := keepV.(string); ok && k != "" && !slices.Contains(values, k) && !isExcl(k) && !covered(k) {
+		if k, ok := keepV.(string); ok && k != "" && !slices.Contains(values, k) && !isExcl(k) && !pickerTierCovers(fam, k) {
 			kept = append(kept, k)
 		}
 	}
@@ -387,6 +385,15 @@ func freshPickerAllowlist(current []any, values []string, keepModels []any, laun
 		kept = append(kept, launch)
 	}
 	return uniquePickerModels(append(kept, toAny(values)...))
+}
+
+func pickerTierCovers(fam []string, model string) bool {
+	for _, f := range fam {
+		if strings.HasPrefix(model, "claude-"+f+"-") {
+			return true
+		}
+	}
+	return false
 }
 
 func pickerTiers(current []any) []string {

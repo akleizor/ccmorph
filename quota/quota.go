@@ -95,19 +95,7 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 // balance check, and sign-in refresh stops when ctx ends.
 func ReadEntriesContext(ctx context.Context, stdin io.Reader) ([]Entry, bool) {
 	client := httpClient()
-	sc := bufio.NewScanner(stdin)
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
-	var lines [][]string
-	for sc.Scan() {
-		f := strings.Split(sc.Text(), "\t")
-		if len(f) < 3 || f[0] == "" {
-			continue
-		}
-		for len(f) < 5 {
-			f = append(f, "")
-		}
-		lines = append(lines, f)
-	}
+	lines := readQuotaInput(stdin)
 	// Each profile's read waits on its own endpoint or on the receipts, never on
 	// another's, so they run at once and the call takes as long as the slowest.
 	type indexedEntry struct {
@@ -159,6 +147,23 @@ func ReadEntriesContext(ctx context.Context, stdin io.Reader) ([]Entry, bool) {
 		}
 	}
 	return entries, unread
+}
+
+func readQuotaInput(stdin io.Reader) [][]string {
+	sc := bufio.NewScanner(stdin)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	var lines [][]string
+	for sc.Scan() {
+		f := strings.Split(sc.Text(), "\t")
+		if len(f) < 3 || f[0] == "" {
+			continue
+		}
+		for len(f) < 5 {
+			f = append(f, "")
+		}
+		lines = append(lines, f)
+	}
+	return lines
 }
 
 // read dispatches one stdin line. A gateway line's spend is read from the

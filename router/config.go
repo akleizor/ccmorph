@@ -24,8 +24,16 @@ import (
 
 const WorkerEnv = "CCMORPH_ROUTER_WORKER"
 
-var QuotaInput func([]string) string
-var readMonthSpends = quota.MonthSpends
+// routerRuntime holds dependencies for one invocation, including its retries.
+type routerRuntime struct {
+	quotaInput      func([]string) string
+	monthSpends     func() (map[string]float64, error)
+	dispatchContext func(time.Time) (context.Context, context.CancelFunc)
+}
+
+func newRouterRuntime(quotaInput func([]string) string) routerRuntime {
+	return routerRuntime{quotaInput: quotaInput, monthSpends: quota.MonthSpends, dispatchContext: dispatchContext}
+}
 
 type Label struct {
 	Family   string `json:"family,omitempty"`
@@ -51,11 +59,15 @@ type Config struct {
 	AdvisorOnly    []string            `json:"advisor_only,omitempty"`
 	TimeValue      float64             `json:"time_value,omitempty"`
 	Timeout        float64             `json:"timeout,omitempty"`
-	BenchmarksFile string              `json:"benchmarks_file,omitempty"`
-	BenchmarksURL  string              `json:"benchmarks_url,omitempty"`
-	Rulers         map[string]string   `json:"rulers,omitempty"`
-	Decider        *judge              `json:"decider,omitempty"`
-	Classifier     *judge              `json:"classifier,omitempty"`
+	benchmarkSources
+	Rulers     map[string]string `json:"rulers,omitempty"`
+	Decider    *judge            `json:"decider,omitempty"`
+	Classifier *judge            `json:"classifier,omitempty"`
+}
+
+type benchmarkSources struct {
+	BenchmarksFile string `json:"benchmarks_file,omitempty"`
+	BenchmarksURL  string `json:"benchmarks_url,omitempty"`
 }
 
 func ConfigPath() string      { return filepath.Join(paths.ProfileRoot(), "router.json") }
@@ -91,15 +103,15 @@ type snapshot struct {
 	notes   []string
 }
 
-func readings(ctx context.Context, names []string, now time.Time, refresh, preview bool) map[string]quota.Entry {
+func (rt routerRuntime) readings(ctx context.Context, names []string, now time.Time, refresh, preview bool) map[string]quota.Entry {
 	var cache struct {
 		At      float64       `json:"read_at"`
 		Entries []quota.Entry `json:"entries"`
 	}
 	path := data("quota.json")
 	_ = read(path, &cache)
-	if QuotaInput != nil && ctx.Err() == nil && (refresh || !preview && float64(now.Unix())-cache.At >= 300) {
-		entries, _ := quota.ReadEntriesContext(ctx, strings.NewReader(QuotaInput(names)))
+	if rt.quotaInput != nil && ctx.Err() == nil && (refresh || !preview && float64(now.Unix())-cache.At >= 300) {
+		entries, _ := quota.ReadEntriesContext(ctx, strings.NewReader(rt.quotaInput(names)))
 		if ctx.Err() != nil {
 			return map[string]quota.Entry{}
 		}
@@ -114,16 +126,11 @@ func readings(ctx context.Context, names []string, now time.Time, refresh, previ
 	return out
 }
 
-// Inventory is the serveability boundary. Never synthesize a model from a request.
-func inventory(c Config, r Request, now time.Time) (snapshot, error) {
-	return inventoryContext(context.Background(), c, r, now)
-}
-
-func enrichBudgetEntry(name string, f map[string]string, e *quota.Entry, now time.Time, monthSpends *map[string]float64, loaded *bool) {
+func (rt routerRuntime) enrichBudgetEntry(name string, f map[string]string, e *quota.Entry, now time.Time, monthSpends *map[string]float64, loaded *bool) {
 	if e.Spend == nil && e.Error == "" {
 		if lim, err := strconv.ParseFloat(f["monthly_budget_usd"], 64); err == nil && lim > 0 {
 			if !*loaded {
-				*monthSpends, _ = readMonthSpends()
+				*monthSpends, _ = rt.monthSpends()
 				*loaded = true
 			}
 			if spent := (*monthSpends)[name]; spent > 0 {
@@ -139,7 +146,8 @@ func enrichBudgetEntry(name string, f map[string]string, e *quota.Entry, now tim
 	}
 }
 
-func inventoryContext(ctx context.Context, c Config, r Request, now time.Time) (snapshot, error) {
+// inventoryContext is the serveability boundary. Never synthesize a model from a request.
+func (rt routerRuntime) inventoryContext(ctx context.Context, c Config, r Request, now time.Time) (snapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return snapshot{}, err
 	}
@@ -154,7 +162,7 @@ func inventoryContext(ctx context.Context, c Config, r Request, now time.Time) (
 	for _, path := range util.ValidConfs(paths.ProfileRoot()) {
 		names = append(names, strings.TrimSuffix(filepath.Base(path), ".conf"))
 	}
-	s.entries = readings(ctx, names, now, r.refresh, r.preview || r.native)
+	s.entries = rt.readings(ctx, names, now, r.refresh, r.preview || r.native)
 	if err := ctx.Err(); err != nil {
 		return s, err
 	}
@@ -173,7 +181,7 @@ func inventoryContext(ctx context.Context, c Config, r Request, now time.Time) (
 			continue
 		}
 		e := s.entries[name]
-		enrichBudgetEntry(name, f, &e, now, &monthSpends, &monthSpendsLoaded)
+		rt.enrichBudgetEntry(name, f, &e, now, &monthSpends, &monthSpendsLoaded)
 		s.entries[name] = e
 		for _, o := range served(name, f, r, e) {
 			o.Class = servedClass(c.Profiles[name].Class, f)
@@ -257,7 +265,7 @@ func served(name string, f map[string]string, r Request, e quota.Entry) []Option
 		if target := mapping[m]; target != "" && target != m {
 			continue
 		}
-		opts = append(opts, Option{Profile: name, Model: m, aliases: models[m], kind: f["type"]})
+		opts = append(opts, Option{Profile: name, Model: m, routeDetails: routeDetails{aliases: models[m], kind: f["type"]}})
 	}
 	return opts
 }

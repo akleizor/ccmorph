@@ -29,19 +29,19 @@ func keyRefusedMsg(name string) string {
 // use, or the file refuses a safe rewrite — stays saved whatever the file
 // holds for the key, and the launch stops rather than ask the person the
 // question ccmorph already holds the answer to.
-func (flow *sessionRunner) keyApproval(name, key string) bool {
-	home := filepath.Join(flow.l.profileDirs, name)
-	saved := store.ApprovalSaved(flow.l.profileDirs, name, key)
+func keyApproval(flow *runtimeEnv, name, key string) bool {
+	home := filepath.Join(flow.profileDirs, name)
+	saved := store.ApprovalSaved(flow.profileDirs, name, key)
 	state := store.KeyResponse(home, key)
 	if state == store.KeyRefused && !saved {
-		flow.l.err(keyRefusedMsg(name))
+		flow.err(keyRefusedMsg(name))
 		return false
 	}
 	if state == store.KeyApproved {
-		store.DropApproval(flow.l.profileDirs, name, key)
+		store.DropApproval(flow.profileDirs, name, key)
 		return true
 	}
-	err := store.ApproveKey(flow.l.profileDirs, name, key)
+	err := store.ApproveKey(flow.profileDirs, name, key)
 	if err != nil && saved {
 		// The saved approval could not be recorded, whether the file holds a
 		// refusal or no answer yet. It stays saved for the launch that follows,
@@ -51,17 +51,17 @@ func (flow *sessionRunner) keyApproval(name, key string) bool {
 			if state == store.KeyUnanswered {
 				would = "ask \"Do you want to use this API key?\" — the highlighted No turns the key off"
 			}
-			flow.l.err("the approval `ccmorph login " + name + "` saved for the API key of '" + name + "' waits for the open session or launch of '" + name + "' to end; until it is recorded Claude Code would " + would + ", so nothing started. Close that session, then: ccmorph run " + name)
+			flow.err("the approval `ccmorph login " + name + "` saved for the API key of '" + name + "' waits for the open session or launch of '" + name + "' to end; until it is recorded Claude Code would " + would + ", so nothing started. Close that session, then: ccmorph run " + name)
 		} else {
-			flow.l.err("could not record the approval `ccmorph login " + name + "` saved for the API key of '" + name + "': " + err.Error() + "; nothing started.")
+			flow.err("could not record the approval `ccmorph login " + name + "` saved for the API key of '" + name + "': " + err.Error() + "; nothing started.")
 		}
 		return false
 	}
 	// Recorded, or Claude Code will ask and the person's own answer is final;
 	// either way nothing is left waiting (#299).
-	store.DropApproval(flow.l.profileDirs, name, key)
+	store.DropApproval(flow.profileDirs, name, key)
 	if err != nil {
-		flow.l.err(keyQuestionHint)
+		flow.err(keyQuestionHint)
 	}
 	return true
 }

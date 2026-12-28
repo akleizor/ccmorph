@@ -166,15 +166,27 @@ func routeHoldUsers(pid int) (users string, role holdRole, ok bool) {
 		!isLauncherComm(filepath.Base(argv[0])) {
 		return "", holdNone, false
 	}
-	switch {
-	case len(argv) == 4 && argv[1] == "util" && argv[2] == "route-hold":
-		return argv[3], holdRoute, true
-	case len(argv) == 5 && argv[1] == "util" && argv[2] == "route-hold" && argv[4] == routeHoldExitStdin:
-		return argv[3], holdSession, true
-	case len(argv) == 6 && argv[1] == "util" && argv[2] == "route-hold" && argv[4] == routeHoldExitStdin && argv[5] == routeHoldSubagent:
-		return argv[3], holdSubagent, true
+	if len(argv) < 4 || argv[1] != "util" || argv[2] != "route-hold" {
+		return "", holdNone, false
+	}
+	role = routeHoldRole(argv[4:])
+	if role != holdNone {
+		return argv[3], role, true
 	}
 	return "", holdNone, false
+}
+
+func routeHoldRole(flags []string) holdRole {
+	switch {
+	case len(flags) == 0:
+		return holdRoute
+	case len(flags) == 1 && flags[0] == routeHoldExitStdin:
+		return holdSession
+	case len(flags) == 2 && flags[0] == routeHoldExitStdin && flags[1] == routeHoldSubagent:
+		return holdSubagent
+	default:
+		return holdNone
+	}
 }
 
 func holdsRoute(pid int, users string) bool {
@@ -188,17 +200,11 @@ func holdsRoute(pid int, users string) bool {
 // routeHold takes the same shared lock as a session and acks it with "1".
 // Routes hold until signaled; --exit-on-stdin-eof also exits when stdin closes.
 func routeHold(args []string, in io.Reader, out, errw io.Writer) int {
-	watch := false
-	switch {
-	case len(args) == 2 && args[1] == routeHoldExitStdin:
-		watch = true
-	case len(args) == 3 && args[1] == routeHoldExitStdin && args[2] == routeHoldSubagent:
-		watch = true
-	case len(args) == 1:
-	default:
+	if len(args) == 0 || routeHoldRole(args[1:]) == holdNone {
 		fmt.Fprintln(errw, "usage: ccmorph-core util route-hold <users-file> ["+routeHoldExitStdin+" ["+routeHoldSubagent+"]]")
 		return 2
 	}
+	watch := len(args) > 1
 	f, err := LockFile(args[0], syscall.LOCK_SH)
 	if err != nil {
 		return 1

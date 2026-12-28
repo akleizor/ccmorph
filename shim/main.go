@@ -50,16 +50,9 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 		return nil, nil, fmt.Errorf("shim: %w", err)
 	}
 	s.Upstream = netroute.Parse(getenv("CCMORPH_UPSTREAM_PROXY"))
-	b := o.Budget
-	if b == nil && !o.Guarded {
-		if b, err = budget.ParseTicketBudgetFromGetenv(getenv); err != nil {
-			return nil, nil, fmt.Errorf("shim: %w", err)
-		}
+	if err := configureListenBudget(s, o, getenv); err != nil {
+		return nil, nil, err
 	}
-	if b != nil {
-		s.Budget = NewLaunchAllowance(b)
-	}
-	s.Guarded = o.Guarded || b != nil
 	s.setClients()
 	if spec := getenv("CCMORPH_MODEL_ROUTE"); spec != "" {
 		if s.Routes, err = newModelRoutes(spec, s.remote); err != nil {
@@ -76,18 +69,8 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 		}
 		s.Inbound = in
 	}
-	switch v := strings.TrimSpace(getenv("CCMORPH_MASK")); v {
-	case "", "0", "off":
-	case "1", "on":
-		key, err := maskKey()
-		if err != nil {
-			return nil, nil, fmt.Errorf("gateway-shim: masking key: %w", err)
-		}
-		if s.mask, err = newMasker(key, getenv("CCMORPH_MASK_COMMANDS")); err != nil {
-			return nil, nil, fmt.Errorf("gateway-shim: %w", err)
-		}
-	default:
-		return nil, nil, fmt.Errorf("gateway-shim: CCMORPH_MASK must be 1 or 0, got %q", v)
+	if err := configureListenMask(s, getenv); err != nil {
+		return nil, nil, err
 	}
 	s.PreserveIDs, s.RandomDeviceID, s.RetryTransport = o.PreserveIDs, o.RandomDeviceID, o.RetryTransport
 	s.KeepAdvisor = wire.EngineBool(getenv("CCMORPH_KEEP_ADVISOR"))
@@ -102,6 +85,39 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 	srv := &http.Server{Handler: s, ErrorLog: nil, ReadHeaderTimeout: 10 * time.Second}
 	srv.RegisterOnShutdown(s.CloseIdleConnections)
 	return srv, ln, nil
+}
+
+func configureListenBudget(s *Server, o Options, getenv func(string) string) error {
+	b := o.Budget
+	if b == nil && !o.Guarded {
+		var err error
+		if b, err = budget.ParseTicketBudgetFromGetenv(getenv); err != nil {
+			return fmt.Errorf("shim: %w", err)
+		}
+	}
+	if b != nil {
+		s.Budget = NewLaunchAllowance(b)
+	}
+	s.Guarded = o.Guarded || b != nil
+	return nil
+}
+
+func configureListenMask(s *Server, getenv func(string) string) error {
+	switch v := strings.TrimSpace(getenv("CCMORPH_MASK")); v {
+	case "", "0", "off":
+		return nil
+	case "1", "on":
+		key, err := maskKey()
+		if err != nil {
+			return fmt.Errorf("gateway-shim: masking key: %w", err)
+		}
+		if s.mask, err = newMasker(key, getenv("CCMORPH_MASK_COMMANDS")); err != nil {
+			return fmt.Errorf("gateway-shim: %w", err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("gateway-shim: CCMORPH_MASK must be 1 or 0, got %q", v)
+	}
 }
 
 var pidRE = regexp.MustCompile(`^[0-9]+$`)

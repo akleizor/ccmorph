@@ -65,7 +65,7 @@ func TestExternalDriverProfile(t *testing.T) {
 	}
 	h := &agentHop{targets: map[string]*target{}}
 	defer h.stop()
-	resolve := h.resolver(l)
+	resolve := h.resolver(l.runtimeEnv())
 	endpoint, err := resolve(agentproxy.Pick{Word: "demo"})
 	if err != nil {
 		log, _ := os.ReadFile(l.logPath)

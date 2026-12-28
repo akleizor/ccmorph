@@ -1,4 +1,4 @@
-package cli
+package ui
 
 import (
 	"bytes"
@@ -46,7 +46,7 @@ func fzfArgs(version string, n, lines int, prompt string, theme []string) []stri
 		room := max(1, lines-1)
 		height = strconv.Itoa(min(n+fzfChrome, room))
 		if n+fzfChrome > room {
-			header = "More rows than fit here: ↑/↓ scroll · Type to filter · Enter Select · Esc Cancel"
+			header = "More rows than Fit here: ↑/↓ scroll · Type to filter · Enter Select · Esc Cancel"
 		}
 	}
 	args := append([]string{"--height", height, "--reverse", "--border=rounded", "--pointer=❯", "--marker=✓",
@@ -122,10 +122,10 @@ func (t uiTheme) searchRows(rows []string, columns int) []string {
 	var rendered []string
 	for i, r := range labels {
 		line := t.label(r, width, false, 0)
-		if id := noCntrl(rowID(visible(rows[i], "labels"))); rowID(r) != id {
-			line += strings.Repeat(" ", max(uiGap, columns-cells((uiTheme{}).label(r, width, false, 0)))) + id
+		if id := noCntrl(RowID(visible(rows[i], "labels"))); RowID(r) != id {
+			line += strings.Repeat(" ", max(uiGap, columns-Cells((uiTheme{}).label(r, width, false, 0)))) + id
 		}
-		rendered = append(rendered, rowID(rows[i])+"\t"+line)
+		rendered = append(rendered, RowID(rows[i])+"\t"+line)
 	}
 	return rendered
 }
@@ -157,7 +157,7 @@ func (t uiTheme) searchFZF(fzf, prompt string, rows []string) (string, int) {
 	// enough fzf adds the scrollbar and the Home/End jump. Its window also
 	// grows to the list itself, so a list that fits the terminal is never
 	// cut at all (#278).
-	lines, columns := termSize()
+	lines, columns := TermSize()
 	rendered := t.searchRows(rows, columns)
 	theme := []string{"--color", fzfTheme}
 	if os.Getenv("NO_COLOR") != "" {
@@ -189,7 +189,7 @@ func (t uiTheme) searchFZF(fzf, prompt string, rows []string) (string, int) {
 	if err := cmd.Start(); err != nil {
 		t.cancelled()
 		if ttyGone(os.Stdin) {
-			return "", uiInputEnded
+			return "", InputEnded
 		}
 		return "", 1
 	}
@@ -202,20 +202,20 @@ func (t uiTheme) searchFZF(fzf, prompt string, rows []string) (string, int) {
 	if ended || err != nil || choice == "" {
 		t.cancelled()
 		if ended || ttyGone(os.Stdin) {
-			return "", uiInputEnded
+			return "", InputEnded
 		}
 		return "", 1
 	}
 	if i := strings.IndexByte(choice, '\n'); i >= 0 {
 		choice = choice[:i]
 	}
-	value := rowID(choice)
+	value := RowID(choice)
 	for _, r := range rows {
-		if rowID(r) == value {
+		if RowID(r) == value {
 			// The receipt names the row's own label, not the line fzf
 			// printed back — that one carries the description again, and
 			// it is the picker's job to have shown it (#361).
-			t.receipt(prompt, rowID(visible(r, "labels")))
+			t.receipt(prompt, RowID(visible(r, "labels")))
 			return value, 0
 		}
 	}
@@ -264,7 +264,7 @@ waitFZF:
 func publicRows(rows []string) []string {
 	var out []string
 	for _, r := range rows {
-		if id := rowID(r); !strings.HasPrefix(id, "@") {
+		if id := RowID(r); !strings.HasPrefix(id, "@") {
 			out = append(out, id)
 		}
 	}
@@ -289,20 +289,20 @@ func (t uiTheme) refuseNoTerminal(rows []string, fzfNamed bool) {
 	}
 }
 
-// uiInput is ccm_ui_input: one line, hidden when secret. rc 0 answered, rc 1
-// cancelled, uiInputEnded when a terminal's input ended, 128+n signal; a pipe
+// Input is ccm_ui_input: one line, hidden when secret. rc 0 answered, rc 1
+// cancelled, InputEnded when a terminal's input ended, 128+n signal; a pipe
 // that runs out answers rc 1, the cancel every piped prompt reports.
-func uiInput(prompt string, secret bool) (string, int) {
-	return uiInputShown(prompt, secret, nil)
+func Input(prompt string, secret bool) (string, int) {
+	return InputShown(prompt, secret, nil)
 }
 
-// uiInputShown asks one question and returns exactly what was typed; shown,
+// InputShown asks one question and returns exactly what was typed; shown,
 // when set, is how the answered question names that answer on the line it
 // leaves behind. The endpoint questions pass the masking rule every endpoint
 // line already uses: the erased typing took the password off the screen, so
 // the receipt must not put it back (GH-1038). A secret echoes nothing and
 // leaves no answer line, so shown belongs to visible answers only.
-func uiInputShown(prompt string, secret bool, shown func(string) string) (string, int) {
+func InputShown(prompt string, secret bool, shown func(string) string) (string, int) {
 	t := themeFor(2)
 	w := os.Stderr
 	if !isTTY(0) {
@@ -330,7 +330,7 @@ func uiInputShown(prompt string, secret bool, shown func(string) string) (string
 	if err != nil {
 		return "", 1
 	}
-	_, columns := termSize()
+	_, columns := TermSize()
 	fold := isTTY(2) && os.Getenv("TERM") != "dumb"
 	t.paintPrompt(prompt, "Enter Submit · Esc Cancel", columns, fold, nil)
 	value, rc := readKeyLine(readKeys(), sigs, secret, w)
@@ -345,7 +345,7 @@ func uiInputShown(prompt string, secret bool, shown func(string) string) (string
 		if !secret {
 			echoed = value
 		}
-		eraseLines(2 + typedLines(cells(echoed), columns))
+		EraseLines(2 + typedLines(Cells(echoed), columns))
 	}
 	if rc != 0 {
 		t.cancelled()
@@ -391,7 +391,7 @@ func readKeyLine(k *keys, sigs <-chan os.Signal, secret bool, w *os.File) (strin
 		case s != nil:
 			return string(value), sigRC(s)
 		case !ok:
-			return string(value), uiInputEnded
+			return string(value), InputEnded
 		}
 		switch c {
 		case '\r', '\n':
@@ -401,20 +401,8 @@ func readKeyLine(k *keys, sigs <-chan os.Signal, secret bool, w *os.File) (strin
 		case 4:
 			return string(value), 1
 		case 27:
-			if rc := k.escape(sigs); rc != 0 {
+			if rc := drainEscapeSeq(k, sigs); rc != 0 {
 				return string(value), rc
-			}
-			for {
-				tail, done, sig := k.seqTail(sigs)
-				if sig != nil {
-					return string(value), sigRC(sig)
-				}
-				if done || len(tail) < 16 {
-					if !done && k.gone() {
-						return string(value), uiInputEnded
-					}
-					break
-				}
 			}
 		default:
 			before := value
@@ -422,6 +410,24 @@ func readKeyLine(k *keys, sigs <-chan os.Signal, secret bool, w *os.File) (strin
 			if !secret {
 				echoEdit(w, before, value)
 			}
+		}
+	}
+}
+
+func drainEscapeSeq(k *keys, sigs <-chan os.Signal) int {
+	if rc := k.escape(sigs); rc != 0 {
+		return rc
+	}
+	for {
+		tail, done, sig := k.seqTail(sigs)
+		if sig != nil {
+			return sigRC(sig)
+		}
+		if done || len(tail) < 16 {
+			if !done && k.gone() {
+				return InputEnded
+			}
+			return 0
 		}
 	}
 }
@@ -436,10 +442,10 @@ func (t uiTheme) paintPrompt(prompt, hint string, columns int, fold bool, input 
 	if !fold {
 		line := prompt + " (" + hint + ") "
 		fmt.Fprint(os.Stderr, line)
-		return cells(line)/columns + 1
+		return Cells(line)/columns + 1
 	}
 	fmt.Fprint(os.Stderr, t.heading(prompt, columns)+"\n"+t.hintLine(hint, columns)+"\n"+t.focus+"❯"+t.reset+" "+string(input))
-	return 2 + typedLines(cells(string(input)), columns)
+	return 2 + typedLines(Cells(string(input)), columns)
 }
 
 func editKeyLine(value []byte, key int) []byte {
@@ -462,21 +468,21 @@ func echoEdit(w *os.File, before, after []byte) {
 	if len(after) > len(before) {
 		w.Write(after[len(before):])
 	} else if len(after) < len(before) {
-		fmt.Fprint(w, strings.Repeat("\b \b", cells(string(before[len(after):]))))
+		fmt.Fprint(w, strings.Repeat("\b \b", Cells(string(before[len(after):]))))
 	}
 }
 
-// uiConfirm is ccm_ui_confirm: 0 yes, 1 no, 2 cancelled; defaults to No.
-func uiConfirm(prompt string) int {
+// Confirm is ccm_ui_confirm: 0 yes, 1 no, 2 cancelled; defaults to No.
+func Confirm(prompt string) int {
 	var answer string
 	if isTTY(0) && isTTY(2) && os.Getenv("TERM") != "dumb" {
-		a, rc := uiSelect("native", prompt, "n\tNo\ny\tYes", "")
+		a, rc := Select("native", prompt, "n\tNo\ny\tYes", "", nil)
 		if rc != 0 {
 			return 2
 		}
 		answer = a
 	} else {
-		a, rc := uiInput(prompt+" [y/N] ", false)
+		a, rc := Input(prompt+" [y/N] ", false)
 		if rc != 0 {
 			return 2
 		}

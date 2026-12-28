@@ -31,6 +31,16 @@ const (
 	maxRequestBytes  = 32 << 20
 )
 
+type modelCache struct {
+	mu       sync.Mutex
+	rows     []Model
+	known    map[string]bool
+	variants map[string]string
+	at       time.Time
+	inflight chan struct{}
+	windows  map[string]int
+}
+
 type Server struct {
 	Backend            Backend
 	Binary             string
@@ -39,14 +49,7 @@ type Server struct {
 	ModelsTTL          time.Duration
 	AppendClientSystem bool
 
-	mu             sync.Mutex
-	cachedModels   []Model
-	knownModels    map[string]bool
-	effortVariants map[string]string
-	modelsAt       time.Time
-	modelsInflight chan struct{}
-	modelWindows   map[string]int
-
+	cache      modelCache
 	runner     acpRunner
 	inFlight   atomic.Int64
 	lastActive atomic.Int64
@@ -66,16 +69,16 @@ func (s *Server) Activity() (inFlight int64, lastActive time.Time) {
 }
 
 func (s *Server) effortVariantBaseLocked(model string) (string, bool) {
-	if len(s.knownModels) > 0 {
-		base, ok := s.effortVariants[model]
+	if len(s.cache.known) > 0 {
+		base, ok := s.cache.variants[model]
 		return base, ok
 	}
 	return s.Backend.fallbackEffortBase(model)
 }
 
 func (s *Server) isFixedEffortModel(model string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.cache.mu.Lock()
+	defer s.cache.mu.Unlock()
 	_, ok := s.effortVariantBaseLocked(model)
 	return ok
 }
@@ -84,25 +87,25 @@ func (s *Server) recordContextWindow(model string, size int) {
 	if size <= 0 || model == "" {
 		return
 	}
-	s.mu.Lock()
-	if s.modelWindows == nil {
-		s.modelWindows = make(map[string]int)
+	s.cache.mu.Lock()
+	if s.cache.windows == nil {
+		s.cache.windows = make(map[string]int)
 	}
-	s.modelWindows[model] = size
-	if base, ok := s.effortVariantBaseLocked(model); ok && s.modelWindows[base] == 0 {
-		s.modelWindows[base] = size
+	s.cache.windows[model] = size
+	if base, ok := s.effortVariantBaseLocked(model); ok && s.cache.windows[base] == 0 {
+		s.cache.windows[base] = size
 	}
-	s.mu.Unlock()
+	s.cache.mu.Unlock()
 }
 
 func (s *Server) applyContextWindowsLocked(rows []Model) []Model {
 	out := make([]Model, len(rows))
 	copy(out, rows)
 	for i := range out {
-		if w := s.modelWindows[out[i].ID]; w > 0 {
+		if w := s.cache.windows[out[i].ID]; w > 0 {
 			out[i].ContextWindow = w
-		} else if base, ok := s.effortVariantBaseLocked(out[i].ID); ok && s.modelWindows[base] > 0 {
-			out[i].ContextWindow = s.modelWindows[base]
+		} else if base, ok := s.effortVariantBaseLocked(out[i].ID); ok && s.cache.windows[base] > 0 {
+			out[i].ContextWindow = s.cache.windows[base]
 		}
 	}
 	return out
@@ -172,14 +175,14 @@ func (s *Server) loadModels(ctx context.Context) ([]Model, error) {
 		ttl = s.ModelsTTL
 	}
 	for {
-		s.mu.Lock()
-		if len(s.cachedModels) > 0 && time.Since(s.modelsAt) < ttl {
-			rows := s.applyContextWindowsLocked(s.cachedModels)
-			s.mu.Unlock()
+		s.cache.mu.Lock()
+		if len(s.cache.rows) > 0 && time.Since(s.cache.at) < ttl {
+			rows := s.applyContextWindowsLocked(s.cache.rows)
+			s.cache.mu.Unlock()
 			return rows, nil
 		}
-		if wait := s.modelsInflight; wait != nil {
-			s.mu.Unlock()
+		if wait := s.cache.inflight; wait != nil {
+			s.cache.mu.Unlock()
 			select {
 			case <-wait:
 				continue
@@ -188,8 +191,8 @@ func (s *Server) loadModels(ctx context.Context) ([]Model, error) {
 			}
 		}
 		done := make(chan struct{})
-		s.modelsInflight = done
-		s.mu.Unlock()
+		s.cache.inflight = done
+		s.cache.mu.Unlock()
 
 		cat, err := s.Backend.ListModels(ctx, s.Binary)
 		var rows []Model
@@ -208,14 +211,14 @@ func (s *Server) loadModels(ctx context.Context) ([]Model, error) {
 		}
 
 		var out []Model
-		s.mu.Lock()
+		s.cache.mu.Lock()
 		if err == nil {
-			s.cachedModels, s.knownModels, s.effortVariants, s.modelsAt = rows, known, variants, time.Now()
+			s.cache.rows, s.cache.known, s.cache.variants, s.cache.at = rows, known, variants, time.Now()
 			out = s.applyContextWindowsLocked(rows)
 		}
-		s.modelsInflight = nil
+		s.cache.inflight = nil
 		close(done)
-		s.mu.Unlock()
+		s.cache.mu.Unlock()
 		if err != nil {
 			return nil, err
 		}

@@ -1,4 +1,4 @@
-package cli
+package install
 
 import (
 	"bytes"
@@ -127,7 +127,7 @@ func (f *installFixture) args() []string {
 func (f *installFixture) install(t *testing.T) (int, string, string) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	code := InstallMain(f.args(), strings.NewReader(""), &out, &errOut)
+	code := Main(f.args(), "0.0.0-test", strings.NewReader(""), &out, &errOut)
 	return code, out.String(), errOut.String()
 }
 
@@ -201,15 +201,15 @@ func TestInstallMainArgumentParsing(t *testing.T) {
 			{"--arch="},
 		} {
 			var out, errOut bytes.Buffer
-			code := InstallMain(args, strings.NewReader(""), &out, &errOut)
+			code := Main(args, "0.0.0-test", strings.NewReader(""), &out, &errOut)
 			if code != 2 {
-				t.Errorf("InstallMain(%v) = %d, want 2", args, code)
+				t.Errorf("Main(%v) = %d, want 2", args, code)
 			}
 			if out.Len() != 0 {
-				t.Errorf("InstallMain(%v) stdout = %q, want empty", args, out.String())
+				t.Errorf("Main(%v) stdout = %q, want empty", args, out.String())
 			}
 			if !strings.HasPrefix(errOut.String(), "ccmorph install: ") {
-				t.Errorf("InstallMain(%v) stderr = %q", args, errOut.String())
+				t.Errorf("Main(%v) stderr = %q", args, errOut.String())
 			}
 		}
 		assertNoFile(t, filepath.Join(home, ".config"))
@@ -224,7 +224,7 @@ func TestInstallMainArgumentParsing(t *testing.T) {
 		const want = "ccmorph runs on macOS and Linux, including WSL. On Windows, open a WSL shell and run this again there.\n"
 		for _, osName := range []string{"windows", "Windows", "MINGW64_NT-10.0", "msys2", "CYGWIN_NT-10.0"} {
 			var out, errOut bytes.Buffer
-			code := InstallMain([]string{"--source-root", filepath.Join(base, "src"), "--os", osName, "--arch", "amd64"},
+			code := Main([]string{"--source-root", filepath.Join(base, "src"), "--os", osName, "--arch", "amd64"}, "0.0.0-test",
 				strings.NewReader(""), &out, &errOut)
 			if code != 1 {
 				t.Errorf("os %q: code = %d, want 1", osName, code)
@@ -276,15 +276,15 @@ func TestInstallMainSupportsInstallProbe(t *testing.T) {
 		}
 		for _, args := range cases {
 			var out, errOut bytes.Buffer
-			code := InstallMain(args, strings.NewReader(""), &out, &errOut)
+			code := Main(args, "0.0.0-test", strings.NewReader(""), &out, &errOut)
 			if code != 0 {
-				t.Errorf("InstallMain(%v) = %d, want 0", args, code)
+				t.Errorf("Main(%v) = %d, want 0", args, code)
 			}
 			if out.Len() != 0 || errOut.Len() != 0 {
-				t.Errorf("InstallMain(%v) output = stdout %q stderr %q, want both empty", args, out.String(), errOut.String())
+				t.Errorf("Main(%v) output = stdout %q stderr %q, want both empty", args, out.String(), errOut.String())
 			}
 			if _, err := os.Lstat(home); !os.IsNotExist(err) {
-				t.Errorf("InstallMain(%v) touched HOME: %v", args, err)
+				t.Errorf("Main(%v) touched HOME: %v", args, err)
 			}
 		}
 	})
@@ -294,7 +294,7 @@ func TestInstallMainSupportsInstallProbe(t *testing.T) {
 		t.Setenv("HOME", home)
 		t.Setenv("XDG_CONFIG_HOME", "")
 		var out, errOut bytes.Buffer
-		code := InstallMain([]string{"--supports-install", "--bogus"}, strings.NewReader(""), &out, &errOut)
+		code := Main([]string{"--supports-install", "--bogus"}, "0.0.0-test", strings.NewReader(""), &out, &errOut)
 		if code != 2 {
 			t.Fatalf("code = %d, want 2", code)
 		}
@@ -563,7 +563,7 @@ func TestInstallMainMissingCoreChangesNothing(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("InstallMain = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, out, errOut)
 	}
-	wantErr := (&InstallMissingCoreError{OS: "linux", Arch: "amd64"}).Error() + "\n"
+	wantErr := (&installMissingCoreError{OS: "linux", Arch: "amd64"}).Error() + "\n"
 	if out != wantErr {
 		t.Errorf("stdout = %q, want exact refusal %q", out, wantErr)
 	}
@@ -738,7 +738,7 @@ func TestInstallMainFailuresStopBeforeSuccess(t *testing.T) {
 		var out, errOut bytes.Buffer
 		r := &installRun{
 			args:                installArgs{sourceRoot: installResolvePhysical(f.src), osName: f.osName, arch: f.arch},
-			layout:              InstallLayout{SourceRoot: installResolvePhysical(f.src), ConfigRoot: f.config, BinRoot: f.bin},
+			layout:              installLayout{SourceRoot: installResolvePhysical(f.src), ConfigRoot: f.config, BinRoot: f.bin},
 			stdin:               strings.NewReader(""),
 			stdout:              &out,
 			stderr:              &errOut,
@@ -812,25 +812,6 @@ func TestInstallMainMissingClaudeWritesNothing(t *testing.T) {
 	assertNoFile(t, f.config)
 	assertNoFile(t, f.bin)
 	assertNoFile(t, f.marker)
-}
-
-func TestInstallMainDoesNotExposePublicInstallVerb(t *testing.T) {
-	if ownVerbs["install"] {
-		t.Error("ownVerbs exposes install; it is internal to ccmorph-core only")
-	}
-	if _, ok := verbArity["install"]; ok {
-		t.Error("verbArity exposes install; it is internal to ccmorph-core only")
-	}
-	for _, verb := range unboundedVerbs {
-		if verb == "install" {
-			t.Error("unboundedVerbs exposes install; it is internal to ccmorph-core only")
-		}
-	}
-	for _, verb := range realVerbs {
-		if verb == "install" {
-			t.Error("realVerbs exposes install; it is internal to ccmorph-core only")
-		}
-	}
 }
 
 func TestInstallAddExecutableRespectsUmask(t *testing.T) {

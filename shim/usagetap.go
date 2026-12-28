@@ -173,22 +173,8 @@ func (u *usageTapReader) finish() {
 	if u.invalid || u.done {
 		return
 	}
-	if u.gz {
-		gr, err := gzip.NewReader(bytes.NewReader(u.buf))
-		if err != nil {
-			return
-		}
-		raw, err := io.ReadAll(io.LimitReader(gr, maxJSONCapture+1))
-		gr.Close()
-		if err != nil || len(raw) > maxJSONCapture {
-			return
-		}
-		u.buf = nil
-		if u.sse {
-			u.scan(raw)
-		} else {
-			u.buf = raw
-		}
+	if u.gz && !u.unpackGzip() {
+		return
 	}
 	if u.sse {
 		// A final data line need not end in a newline, but must be terminal.
@@ -210,6 +196,25 @@ func (u *usageTapReader) finish() {
 	} // Any reported usage makes an error potentially billable.
 	u.observe(m)
 	u.report(true)
+}
+
+func (u *usageTapReader) unpackGzip() bool {
+	gr, err := gzip.NewReader(bytes.NewReader(u.buf))
+	if err != nil {
+		return false
+	}
+	raw, err := io.ReadAll(io.LimitReader(gr, maxJSONCapture+1))
+	gr.Close()
+	if err != nil || len(raw) > maxJSONCapture {
+		return false
+	}
+	u.buf = nil
+	if u.sse {
+		u.scan(raw)
+	} else {
+		u.buf = raw
+	}
+	return true
 }
 
 func (u *usageTapReader) settleUsage(w wireUsage, in, out int64, badCached bool) {

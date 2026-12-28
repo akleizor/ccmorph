@@ -32,7 +32,6 @@ import (
 // rather than via package init() side effects.
 func wireRuntime() {
 	bridge.SetCoreVersion(cli.Version)
-	bridge.SetGatewayHooks(adapter.GatewayHooks())
 }
 
 // extraUtilVerbs returns the `util <verb>` handlers owned by layers above util
@@ -40,7 +39,7 @@ func wireRuntime() {
 // util.MainWithVerbs keeps util generic and avoids global verb mutation.
 func extraUtilVerbs() map[string]util.Verb {
 	extra := make(map[string]util.Verb, len(agentproxy.RCVerbs)+2)
-	extra["bridge-start"] = bridge.BridgeStartVerb
+	extra["bridge-start"] = bridge.NewBridgeStartVerb(adapter.GatewayHooks())
 	extra["claude-session"] = ops.ClaudeSessionVerb
 	maps.Copy(extra, agentproxy.RCVerbs)
 	return extra

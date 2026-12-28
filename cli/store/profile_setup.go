@@ -30,6 +30,21 @@ func ProfileOK(profiles, name string) bool {
 			return false
 		}
 	}
+	if !sharedFileLinksOK(dir, canonical) {
+		return false
+	}
+	// Prompt history shares like the dirs, but a real profile-local file is
+	// content to merge, not a deliberate override, so only a link at the
+	// shared file passes (#177, #185: a missing shared file is not provisioned
+	// either — setup creates it, and skipping the check left the history
+	// per-profile forever on a home claude only ever runs through ccmorph).
+	if h := canonical + "/history.jsonl"; !paths.Exists(h) || !linkResolvesTo(dir+"/history.jsonl", h) {
+		return false
+	}
+	return true
+}
+
+func sharedFileLinksOK(dir, canonical string) bool {
 	for _, item := range sharedFiles {
 		link, src := dir+"/"+item, canonical+"/"+item
 		if !paths.Exists(src) {
@@ -42,14 +57,6 @@ func ProfileOK(profiles, name string) bool {
 		} else if !paths.Lexists(link) {
 			return false
 		}
-	}
-	// Prompt history shares like the dirs, but a real profile-local file is
-	// content to merge, not a deliberate override, so only a link at the
-	// shared file passes (#177, #185: a missing shared file is not provisioned
-	// either — setup creates it, and skipping the check left the history
-	// per-profile forever on a home claude only ever runs through ccmorph).
-	if h := canonical + "/history.jsonl"; !paths.Exists(h) || !linkResolvesTo(dir+"/history.jsonl", h) {
-		return false
 	}
 	return true
 }
@@ -230,20 +237,7 @@ func setupProvisionProfile(dir, name, kind string, withoutLive bool, log func(st
 
 func setupSharedItem(src, link, item, name string, unreachable, busy bool, log, errf func(string), fail func(string) bool) bool {
 	if unreachable {
-		// #185: the store cannot be reached, so the profile keeps a real
-		// dir of its own; a link into the missing store is replaced.
-		if paths.IsSymlink(link) && linkTargetIs(link, src) {
-			if busy {
-				return true
-			}
-			if os.Remove(link) != nil {
-				return fail("could not unlink '" + item + "' for '" + name + "'")
-			}
-		}
-		if !paths.Lexists(link) && os.MkdirAll(link, 0o777) != nil {
-			return fail("cannot create profile '" + name + "'")
-		}
-		return true
+		return setupUnreachableShare(src, link, item, name, busy, fail)
 	}
 	if !paths.Lexists(src) {
 		return true
@@ -272,6 +266,23 @@ func setupSharedItem(src, link, item, name string, unreachable, busy bool, log, 
 		if !ensureSymlink(src, link) {
 			return fail("could not link '" + item + "' for '" + name + "'")
 		}
+	}
+	return true
+}
+
+func setupUnreachableShare(src, link, item, name string, busy bool, fail func(string) bool) bool {
+	// #185: the store cannot be reached, so the profile keeps a real
+	// dir of its own; a link into the missing store is replaced.
+	if paths.IsSymlink(link) && linkTargetIs(link, src) {
+		if busy {
+			return true
+		}
+		if os.Remove(link) != nil {
+			return fail("could not unlink '" + item + "' for '" + name + "'")
+		}
+	}
+	if !paths.Lexists(link) && os.MkdirAll(link, 0o777) != nil {
+		return fail("cannot create profile '" + name + "'")
 	}
 	return true
 }

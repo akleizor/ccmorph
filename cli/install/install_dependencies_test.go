@@ -1,4 +1,4 @@
-package cli
+package install
 
 import (
 	"bytes"
@@ -79,7 +79,7 @@ func TestInstallDependenciesNonInteractiveOffers(t *testing.T) {
 		}
 		writeInstallStub(t, filepath.Join(f.helperBin, "brew"))
 		var out, errOut bytes.Buffer
-		code := InstallMain(f.args(), strings.NewReader("y\n"), &out, &errOut)
+		code := Main(f.args(), "0.0.0-test", strings.NewReader("y\n"), &out, &errOut)
 		if code != 0 {
 			t.Fatalf("InstallMain = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out.String(), errOut.String())
 		}
@@ -292,7 +292,7 @@ func TestInstallDependenciesOfferFailureIsNonFatal(t *testing.T) {
 		writeInstallFile(t, filepath.Join(f.helperBin, "brew"),
 			"#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CCMORPH_TEST_BREW_LOG\"\nexit 7\n", 0o755)
 		var installOut, installErr bytes.Buffer
-		code := installMainWith(f.args(), strings.NewReader("y\ny\n"), &installOut, &installErr, installBool(true))
+		code := installMainWith(f.args(), "0.0.0-test", strings.NewReader("y\ny\n"), &installOut, &installErr, installBool(true))
 		if code != 0 {
 			t.Fatalf("installMainWith = %d, want 0\nstdout:\n%s\nstderr:\n%s",
 				code, installOut.String(), installErr.String())

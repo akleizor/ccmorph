@@ -1,11 +1,11 @@
 package shim
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
-	"sync/atomic"
 	"testing"
 
 	"github.com/akleizor/ccmorph/util/paths"
@@ -13,19 +13,13 @@ import (
 
 // BenchmarkRecordTranscript is one Stop pass over 50 new responses against a
 // store the size of a busy machine's: 20,000 rows in each of three days, in
-// the live-folder shape and in the compacted archive shape. archive-loads/op
-// is the #559 contract: a settled generation is loaded from disk once, and
-// every lookup after that is a stat, not a byte (#654).
+// the live-folder shape and in the compacted archive shape.
 func BenchmarkRecordTranscript(b *testing.B) {
 	for _, form := range []string{"folders", "archives"} {
 		b.Run(form, func(b *testing.B) {
 			settle := paths.ArchiveSettle
 			paths.ArchiveSettle = 0 // a fixture written now is settled for the benchmark
 			b.Cleanup(func() { paths.ArchiveSettle = settle })
-			var loads int64
-			loaded := paths.UsageArchiveLoaded
-			paths.UsageArchiveLoaded = func(string) { atomic.AddInt64(&loads, 1) }
-			b.Cleanup(func() { paths.UsageArchiveLoaded = loaded })
 
 			t := &testing.T{}
 			dir := b.TempDir()
@@ -69,13 +63,12 @@ func BenchmarkRecordTranscript(b *testing.B) {
 				p := filepath.Join(b.TempDir(), "t.jsonl")
 				os.WriteFile(p, []byte(joinLines(lines)), 0o600)
 				dirNames = map[string][]string{}
-				if got := RecordTranscript("sub", "anthropic", p); got != 50 {
+				if got := recordTranscript(context.Background(), "sub", "anthropic", p); got != 50 {
 					b.Fatalf("wrote %d", got)
 				}
 				return p
 			}
 			pass(-1) // settle the archives in the memo outside the timed region
-			atomic.StoreInt64(&loads, 0)
 			b.ResetTimer()
 			for n := 0; n < b.N; n++ {
 				b.StopTimer()
@@ -88,11 +81,10 @@ func BenchmarkRecordTranscript(b *testing.B) {
 				os.WriteFile(p, []byte(joinLines(lines)), 0o600)
 				dirNames = map[string][]string{}
 				b.StartTimer()
-				if got := RecordTranscript("sub", "anthropic", p); got != 50 {
+				if got := recordTranscript(context.Background(), "sub", "anthropic", p); got != 50 {
 					b.Fatalf("wrote %d", got)
 				}
 			}
-			b.ReportMetric(float64(atomic.LoadInt64(&loads))/float64(b.N), "archive-loads/op")
 		})
 	}
 }

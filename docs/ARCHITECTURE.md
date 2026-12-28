@@ -148,9 +148,11 @@ older release spells, kept empty by the installer.
 |---|---|
 | `cli/entry.go` | The `ccmorph` command: install lookup, `local.sh`, verb dispatch. |
 | `cli/version.go` | The version (`cli.Version`), the one place it is written. |
-| `cli/` | The command: dispatch, help, every verb, doctor, the menus (`ui.go`, `menus.go`) and the launch (profile and model resolution, bridge and adapter, settings projection, the claude child, the relay loop). |
+| `cli/` | The command: dispatch, help, every verb, doctor, profile-aware menus (`menus.go`) and the launch (profile and model resolution, bridge and adapter, settings projection, the claude child, the relay loop). |
 | `cli/gatewayd/` | Single gateway daemon lifecycle (`ccmorph serve` / auto-daemon), Unix-socket `/lease` & `/drain` control plane, and `/p/<profile>/...` reverse proxy. |
 | `cli/store/` | Profile and config store persistence, symlinked shared-harness setup and migration, live locks, history merge, keychain and key approval. |
+| `cli/ui/` | Terminal menus, input, display layout, and TTY handling (standard library only). |
+| `cli/install/` | Installer and uninstaller: artifact placement, dependency checks, and preservation of user state. |
 | `cli/ops/` | CLI launch and verb helpers: adapter process start, model listing and interactive picker, doctor diagnostics, session transcript and hop helpers. |
 | `profile/` | Reading and validating a profile's conf, and the environment-name lists (`envkeys.go`). |
 | `util/` | Shared runtime helpers imported across layers: `util` subcommand dispatch, bounded `ps` reader (`psOutput`), native HTTP client, transcript/stale-GC utilities, and sign-in file manifest. |
@@ -161,21 +163,36 @@ older release spells, kept empty by the installer.
 
 `.go-arch-lint.yml` (go-arch-lint, `make boundaries`, a `make gate` step and a CI step) holds the Go import graph to
 these tiers, and `TestArchLintGrantsAreMinimal` rejects any unused dependency grant. Test files are out of scope.
+One row per component: the May import column lists exactly the components the `.go-arch-lint.yml` `deps` grant, and
+`test_import_boundaries_table_matches_arch_lint` fails on any name it does not know or any grant either side misses.
 
 | Tier | Packages | May import |
 |---|---|---|
-| leaf | `netroute`, `ordjson`, `util/{paths,modelid,modelsdev,proc,argparse,wire,budget}` | leaf |
-| domain | `profile`, `ctxwindow`, `settingscompose` | leaf, domain |
-| util & narrow helpers | `util`, `util/agymodel`, `util/bridge`, `util/daemonclient` | leaf, domain (`bridge` also imports `util`; `daemonclient` imports `bridge`, never `util`) |
-| core engine | `shim`, `quota` | leaf, domain (`shim` imports neither `util` nor `quota`; `quota` adds `util`, `agymodel`, `bridge`, `shim`) |
-| extensions | `agentproxy`, `router` | leaf, domain, `util`, `shim`, `quota` (`agentproxy` adds `daemonclient`; `router` adds `agymodel`, `agentproxy`) |
-| gateway | `quirks`, `translator`, `adapter` | `shim` (`translator` adds leaf, domain; `adapter` adds leaf, domain, `util`, `bridge`, `quirks`, `translator`) |
-| rc extension | `rc` | leaf, domain, util, `bridge`, `daemonclient`, `agentproxy` |
-| cli & subpackages | `cli/store`, `cli/ops`, `cli/gatewayd`, `cli` | `store`: leaf, domain, `util`; `ops`: adds `store`; `gatewayd`: leaf, domain, `util`, `bridge`, `daemonclient`, `quota`, `agentproxy`, `adapter`; `cli`: all of the above plus `shim`, `router` |
-| cmd | `cmd/ccmorph-core` | leaf, domain, util, `bridge`, core engine, `agentproxy`, gateway, `cli/gatewayd`, `cli/ops`, `cli`, `rc` |
-| external bridge base | `acpbridge` | leaf, domain, `util/bridge` |
-| external adapter | `agyadapter` | leaf, `util/agymodel`, `util/bridge`, `acpbridge` |
-| external command | `cmd/ccmorph-driver-agy` | `util/agymodel`, `util/bridge`, `agyadapter` |
+| leaf | `netroute`, `ordjson`, `util/{paths,modelid,modelsdev,proc,argparse,wire,budget}` | `leaf` |
+| domain | `profile`, `ctxwindow`, `settingscompose` | `leaf`, `domain` |
+| util | `util` | `leaf`, `domain` |
+| agymodel | `util/agymodel` | `leaf`, `domain` |
+| bridge | `util/bridge` | `leaf`, `domain`, `util` |
+| daemonclient | `util/daemonclient` | `leaf`, `domain`, `bridge` |
+| shim | `shim` | `leaf`, `domain` |
+| quota | `quota` | `leaf`, `domain`, `util`, `agymodel`, `bridge`, `shim` |
+| agentproxy | `agentproxy` | `leaf`, `domain`, `util`, `daemonclient`, `shim`, `quota` |
+| router | `router` | `leaf`, `domain`, `util`, `agymodel`, `shim`, `quota`, `agentproxy` |
+| quirks | `quirks` | `shim` |
+| translator | `translator` | `leaf`, `domain`, `shim` |
+| adapter | `adapter` | `leaf`, `domain`, `util`, `bridge`, `shim`, `quirks`, `translator` |
+| rc extension | `rc` | `leaf`, `domain`, `util`, `bridge`, `daemonclient`, `agentproxy` |
+| store | `cli/store` | `leaf`, `domain`, `util` |
+| ops | `cli/ops` | `leaf`, `domain`, `util`, `store` |
+| gatewayd | `cli/gatewayd` | `leaf`, `domain`, `util`, `bridge`, `daemonclient`, `quota`, `agentproxy`, `adapter` |
+| ui | `cli/ui` | none |
+| install | `cli/install` | `leaf`, `util`, `store`, `ops`, `adapter` |
+| cli | `cli` | `leaf`, `domain`, `util`, `bridge`, `daemonclient`, `shim`, `quota`, `agentproxy`, `router`, `adapter`, `gatewayd`, `store`, `ops`, `ui`, `install` |
+| cmd | `cmd/ccmorph-core` | `leaf`, `domain`, `util`, `bridge`, `shim`, `quota`, `agentproxy`, `quirks`, `adapter`, `translator`, `gatewayd`, `ops`, `cli`, `rc` |
+| external bridge base | `acpbridge` | `leaf`, `domain`, `bridge` |
+| external adapter | `agyadapter` | `leaf`, `agymodel`, `bridge`, `acpbridge` |
+| external command | `cmd/ccmorph-driver-agy` | `agymodel`, `bridge`, `agyadapter` |
+| test fixture | `cmd/testdata/fakedriver` | none |
 
 The core stays generic: nothing below the gateway tier imports `quirks`, `translator` or `adapter`, and `shim` takes the quirks as hooks
 that `cmd` hands it (`cmd` also wires runtime hooks explicitly with zero package `init()` registrations, enforced by `TestNoNonTestInit`). Optional extensions (`agentproxy`, `router`) sit strictly above the core engine (`shim`, `quota`) and gateway packages cannot import them.
@@ -414,7 +431,7 @@ semantics stay unchanged when the flag is absent; an omitted model/effort value
 opens its picker. `set` and `get` also offer their setting names when omitted.
 `rm` and `mv` remain explicit-target operations, never inferred from a menu.
 
-All ccmorph-owned prompts use the Go UI in `cli/ui.go`: a native ↑/↓ menu or fzf search
+All ccmorph-owned prompts use the Go UI in `cli/ui/`: a native ↑/↓ menu or fzf search
 over tab-separated ID/label/description rows, line input with hidden credential entry,
 and a confirm whose default is No. It holds no profile or persistence logic.
 
@@ -861,7 +878,7 @@ The built-in translator emits thinking blocks only for real reasoning text. Tool
 retained in a bounded in-process sidecar (`sidecar`, capped at 4096 entries)
 keyed by `(model, tool_id)` inside `translator/sidecar.go` and reattached on
 subsequent turns. On outbound Chat requests to Gemini models (`isGeminiModel`),
-`normalizeSignatures` fills any missing `extra_content.google.thought_signature`
+`normalizeGeminiSignatures` fills any missing `extra_content.google.thought_signature`
 with `"skip_thought_signature_validator"` when no `reasoning_details` tool
 signature is present.
 
@@ -977,9 +994,9 @@ Two consequences:
 
 - **`gpt-5.6-sol` through `:<translator-port>` holds ~371k, refusing by ~392k.** The declared
   350,000 was already honest — the window was never the bug.
-- **The window is the only lever on the trigger.** `aY` takes
-  `min(context window, CLAUDE_CODE_AUTO_COMPACT_WINDOW)`, so raising one without the
-  other changes nothing. `launcher.runLaunch` sets both together or neither.
+- **The window is the only lever on the trigger.** Claude Code uses the smaller of the
+  context window and `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, so raising the larger one does
+  not move the trigger. `sessionRunner.runLaunch` sets both together or neither.
 
 ### The invariant: compaction must fire before the endpoint refuses
 
@@ -1177,8 +1194,8 @@ auto-loaded into Claude Code sessions. Every enabled route goes through `Authori
   `updatedInput`.
 - **Domain/tier hint.** `@ccmorph <domain>[/<tier>] [effort=<level>]` (or
   `domain=... tier=... effort=...`) steers automatic selection and skips the
-  classifier when supplied. `DomainSpec` divides tasks into tiered domains
-  (`code`, `mechanical`) and flat domains (`writing`, `vision`, `design`,
+  task classifier when the hint is complete. The router's `tiered()` rule separates
+  tiered domains (`code`, `mechanical`) from flat domains (`writing`, `vision`, `design`,
   `search`).
 - **Fail closed.** There is no implicit fallback to the parent session or its
   native aliases. Missing eligible candidates or a configured

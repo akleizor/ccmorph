@@ -1,4 +1,4 @@
-package cli
+package ui
 
 // pollFd mirrors struct pollfd (int fd; short events; short revents): the
 // same layout and event bits on Darwin, FreeBSD and Linux.

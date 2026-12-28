@@ -28,12 +28,12 @@ func owned(fi os.FileInfo) bool {
 	return ok && int(st.Uid) == os.Getuid()
 }
 
-func (l *launcher) conf(name string) string { return filepath.Join(l.dir, name+".conf") }
+func (l *runtimeEnv) conf(name string) string { return filepath.Join(l.dir, name+".conf") }
 
 // exists reports whether name is a profile spelled exactly as stored. On a
 // volume that ignores letter case com/Tok.conf opens tok.conf, so the conf is
 // only this profile's when a directory entry names it as typed.
-func (l *launcher) exists(name string) bool {
+func (l *runtimeEnv) exists(name string) bool {
 	fi, err := os.Lstat(l.conf(name))
 	if err != nil || !fi.Mode().IsRegular() {
 		return false
@@ -54,7 +54,7 @@ func (l *launcher) exists(name string) bool {
 // "" when there is none. An exact match always wins. A candidate may carry the
 // legacy length too — a conf that long can still be on disk, and rm still
 // addresses it (#449, #551).
-func (l *launcher) caseTwin(name string) string {
+func (l *runtimeEnv) caseTwin(name string) string {
 	entries, err := os.ReadDir(l.dir)
 	if err != nil {
 		return ""
@@ -79,7 +79,7 @@ func (l *launcher) caseTwin(name string) string {
 // each reader's own judgment: readActive refuses the invalid spellings and
 // re-tightens the file to 0600; doctor reads an empty default as no profile
 // selected and never writes.
-func (l *launcher) resolveActiveName(name string) (string, bool) {
+func (l *runtimeEnv) resolveActiveName(name string) (string, bool) {
 	// An older ccmorph wrote the spelling the person typed; read it as the
 	// profile that is really there. The file is only rewritten by use or mv.
 	// Only a spelling that is itself a name is rescued: case folding maps
@@ -97,7 +97,7 @@ func (l *launcher) resolveActiveName(name string) (string, bool) {
 	return name, false
 }
 
-func (l *launcher) readActiveFile() (string, bool) {
+func (l *runtimeEnv) readActiveFile() (string, bool) {
 	f := filepath.Join(l.dir, "active")
 	if !paths.IsRegular(f) {
 		return "", false
@@ -117,7 +117,7 @@ func (l *launcher) readActiveFile() (string, bool) {
 // invalid, never absent, so no caller launches bare on evidence it could not
 // gather. The name is the spelling alone: resolveDefault is the reader that
 // requires a live profile to answer to it.
-func (l *launcher) readActiveSpelling() (string, bool, error) {
+func (l *runtimeEnv) readActiveSpelling() (string, bool, error) {
 	f := filepath.Join(l.dir, "active")
 	fi, err := os.Lstat(f)
 	if err != nil {
@@ -147,7 +147,7 @@ func (l *launcher) readActiveSpelling() (string, bool, error) {
 // It validates the stored spelling only — a name that is valid but matches no
 // conf is still the stored default, as rm and mv need while they clear or move
 // it — and takes no existence requirement, as its diagnostic callers need.
-func (l *launcher) readActive() (string, bool) {
+func (l *runtimeEnv) readActive() (string, bool) {
 	name, _, err := l.readActiveSpelling()
 	if err != nil {
 		l.err(err.Error())
@@ -161,20 +161,20 @@ func (l *launcher) readActive() (string, bool) {
 // the refusal the pointer earns — an invalid spelling, an unreadable file, or
 // a name no profile in this state root answers to. Callers pass the returned
 // name on, so a launch that crosses an exec never reads the pointer again.
-func (l *launcher) resolveDefault() (string, error) {
+func (l *runtimeEnv) resolveDefault() (string, error) {
 	name, found, err := l.readActiveSpelling()
 	if err != nil || name == "" {
 		return "", err
 	}
 	if !found {
-		return "", errors.New(l.verbs().noProfileMsg(name))
+		return "", errors.New(l.noProfileMsg(name))
 	}
 	return name, nil
 }
 
 // readRaw is _ccm_read: the profile's fields, or false after the refusal has
 // been printed.
-func (l *launcher) readRaw(name string) (map[string]string, bool) {
+func (l *runtimeEnv) readRaw(name string) (map[string]string, bool) {
 	f, err := l.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
 	if err != nil {
 		l.err(err.Error())
@@ -184,7 +184,7 @@ func (l *launcher) readRaw(name string) (map[string]string, bool) {
 }
 
 // readQuiet is `_ccm_read 2>/dev/null`.
-func (l *launcher) readQuiet(name string) (map[string]string, bool) {
+func (l *runtimeEnv) readQuiet(name string) (map[string]string, bool) {
 	f, err := l.readProfile(name, func(string) {})
 	return f, err == nil
 }
@@ -206,7 +206,7 @@ type confMemo struct {
 // on every replayed read, worded as profile.Read words them, and the fields are
 // returned as a copy — the fresh map profile.Read hands each caller, which some
 // of them then edit.
-func (l *launcher) readProfile(name string, warn func(string)) (map[string]string, error) {
+func (l *runtimeEnv) readProfile(name string, warn func(string)) (map[string]string, error) {
 	m := l.cache.confReads[name]
 	if m == nil {
 		m = l.loadProfile(name)
@@ -218,7 +218,7 @@ func (l *launcher) readProfile(name string, warn func(string)) (map[string]strin
 	return maps.Clone(m.fields), m.err
 }
 
-func (l *launcher) loadProfile(name string) *confMemo {
+func (l *runtimeEnv) loadProfile(name string) *confMemo {
 	m := &confMemo{}
 	m.fields, m.err = profile.Read(l.dir, name, true, profile.Defaults(), func(line string) {
 		m.notices = append(m.notices, line)
@@ -226,7 +226,7 @@ func (l *launcher) loadProfile(name string) *confMemo {
 	return m
 }
 
-func (l *launcher) memoProfile(name string, m *confMemo) {
+func (l *runtimeEnv) memoProfile(name string, m *confMemo) {
 	if l.cache.confReads == nil {
 		l.cache.confReads = map[string]*confMemo{}
 	}
@@ -236,14 +236,14 @@ func (l *launcher) memoProfile(name string, m *confMemo) {
 // writeConf is one profile's conf written the way every verb writes it, and the
 // one place the read memo for that name drops: what a verb writes, its own next
 // read must see (GH-561).
-func (l *launcher) writeConf(name, content string) error {
+func (l *runtimeEnv) writeConf(name, content string) error {
 	err := atomicWrite(l.conf(name), content)
 	delete(l.cache.confReads, name)
 	return err
 }
 
 // read is _ccm_read + _ccm_validate_loaded.
-func (l *launcher) read(name string) (map[string]string, bool) {
+func (l *runtimeEnv) read(name string) (map[string]string, bool) {
 	fields, ok := l.readRaw(name)
 	if !ok {
 		return nil, false
@@ -255,16 +255,16 @@ func (l *launcher) read(name string) (map[string]string, bool) {
 	return fields, true
 }
 
-func (l *launcher) profileLayer(name string) string {
+func (l *runtimeEnv) profileLayer(name string) string {
 	return settingscompose.ProfileLayer(filepath.Join(l.profileDirs, name))
 }
 
-func (l *launcher) canonical() string {
+func (l *runtimeEnv) canonical() string {
 	return filepath.Join(paths.ClaudeHome(), settingscompose.GeneratedFile)
 }
 
 // settingsSources is _ccm_settings_sources: canon, policy when present, profile layer.
-func (l *launcher) settingsSources(name string) []string {
+func (l *runtimeEnv) settingsSources(name string) []string {
 	s := []string{l.canonical()}
 	if p := filepath.Join(l.profileDirs, name, settingscompose.PolicyFile); paths.Exists(p) {
 		s = append(s, p)
@@ -314,7 +314,7 @@ func holdEnv(set, drop []string) func() {
 	}
 }
 
-func (l *launcher) storeArgs(verb, name, key string) store.StoreArgs {
+func (l *runtimeEnv) storeArgs(verb, name, key string) store.StoreArgs {
 	return store.StoreArgs{Op: verb, Conf: l.conf(name), Settings: l.profileLayer(name), Key: key, Shared: l.canonical(),
 		Mapping: l.env.mapping, Live: store.LiveFile(l.profileDirs, name)}
 }

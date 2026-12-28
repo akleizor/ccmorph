@@ -156,10 +156,10 @@ func TestApproveKeyKeepsAWriteMadeBetweenItsReadAndItsRename(t *testing.T) {
 		return true
 	}
 
-	old := ProfileJSONRead
-	t.Cleanup(func() { ProfileJSONRead = old })
+	old := profileJSONRead
+	t.Cleanup(func() { profileJSONRead = old })
 	pending := false
-	ProfileJSONRead = func(string) { pending = !otherWriter() }
+	profileJSONRead = func(string) { pending = !otherWriter() }
 
 	if err := ApproveKey(profiles, "p", key); err != nil {
 		t.Fatal(err)
@@ -192,9 +192,9 @@ func TestApproveKeyHoldsTheLiveLockAloneBetweenItsReadAndItsRename(t *testing.T)
 		defer f.Close()
 		return syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB) == nil
 	}
-	old := ProfileJSONRead
-	t.Cleanup(func() { ProfileJSONRead = old })
-	ProfileJSONRead = func(string) {
+	old := profileJSONRead
+	t.Cleanup(func() { profileJSONRead = old })
+	profileJSONRead = func(string) {
 		if take(syscall.LOCK_SH) {
 			t.Error("the live lock could be taken shared under the rewrite: a session could start under it")
 		}
@@ -316,10 +316,10 @@ func TestTwoApprovalsAtOnceBothLand(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(paths.LiveLockPath(profiles, "p")), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	old := ProfileJSONRead
-	t.Cleanup(func() { ProfileJSONRead = old })
+	old := profileJSONRead
+	t.Cleanup(func() { profileJSONRead = old })
 	var during string
-	ProfileJSONRead = func(string) { during = approveKeyChild(t, profiles, other) }
+	profileJSONRead = func(string) { during = approveKeyChild(t, profiles, other) }
 	if err := ApproveKey(profiles, "p", key); err != nil {
 		t.Fatal(err)
 	}

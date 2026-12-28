@@ -141,19 +141,8 @@ func envProxyConfig() *httpproxy.Config {
 	}
 }
 
-// Env resolves u through the environment's proxy settings alone, honouring
-// NO_PROXY and the loopback exemption the way net/http does, but reading the
-// settings on every call: a caller that decides one request's hop differently
-// from the next cannot share ProxyFromEnvironment's process-wide answer.
-func Env(u *url.URL) (*url.URL, error) {
-	if u == nil {
-		return nil, nil
-	}
-	return envProxyConfig().ProxyFunc()(u)
-}
-
-// EnvProxy calls Env for a request, for a transport whose Proxy field is a
-// func.
+// EnvProxy resolves a request through the current environment, honoring NO_PROXY
+// and loopback without net/http's process-wide proxy settings cache.
 func EnvProxy(req *http.Request) (*url.URL, error) {
 	if req == nil || req.URL == nil {
 		return nil, nil

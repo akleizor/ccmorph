@@ -40,17 +40,13 @@ import (
 // The cost is the same models.dev list price the shim uses, marked
 // estimated_cost because a subscription bills nothing per token.
 
-// UsageRowMain is `ccmorph-core usage-row --profile NAME --pricing ID`: the Stop
-// hook. It reads Claude Code's hook JSON on stdin and never fails the session:
-// anything unreadable is no rows and exit 0.
-func UsageRowMain(args []string, stdin io.Reader) int {
-	profile, pricing := "", ""
+func parseUsageRowArgs(args []string) (profile, pricing string, ok bool) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--profile" || a == "--pricing":
 			if i+1 >= len(args) {
-				return 2
+				return "", "", false
 			}
 			i++
 			if a == "--profile" {
@@ -63,10 +59,18 @@ func UsageRowMain(args []string, stdin io.Reader) int {
 		case strings.HasPrefix(a, "--pricing="):
 			pricing = strings.TrimPrefix(a, "--pricing=")
 		default:
-			return 2
+			return "", "", false
 		}
 	}
-	if profile == "" {
+	return profile, pricing, profile != ""
+}
+
+// UsageRowMain is `ccmorph-core usage-row --profile NAME --pricing ID`: the Stop
+// hook. It reads Claude Code's hook JSON on stdin and never fails the session:
+// anything unreadable is no rows and exit 0.
+func UsageRowMain(args []string, stdin io.Reader) int {
+	profile, pricing, ok := parseUsageRowArgs(args)
+	if !ok {
 		return 2
 	}
 	// Inside a Remote Control edge the edge's adapter records every response under
@@ -114,13 +118,6 @@ func UsageRowMain(args []string, stdin io.Reader) int {
 		}
 		return 1
 	}
-}
-
-// RecordTranscript writes a row for every response after the stored cursor, and
-// returns how many rows it wrote. Every failure is swallowed: a hook that cannot
-// read its transcript must not be a failed turn.
-func RecordTranscript(profile, pricing, path string) int {
-	return recordTranscript(context.Background(), profile, pricing, path)
 }
 
 type transcriptResponse struct {
@@ -662,44 +659,52 @@ func mergeExisting(s *UsageSidecar, responseID, turnID, timestamp string, usage 
 			continue
 		}
 		for _, row := range rows {
-			d := parseDoc(row.Data)
-			if d == nil {
-				continue
-			}
-			if rid, ok := d.str("route_id"); !ok || rid != s.routeID {
-				continue
-			}
-			if tid, ok := d.str("turn_id"); !ok || tid != turnID {
-				continue
-			}
-			if prevTask, ok := d.str("task"); ok && wire.ValidTaskTag(prevTask) {
-				s.tags.task = &prevTask
-			}
-			if prevParent, ok := d.str("parent"); ok && wire.ValidTaskTag(prevParent) {
-				s.tags.parent = &prevParent
-			}
-			if asp, ok := d.last("attempt"); ok {
-				if n, err := strconv.Atoi(strings.TrimSpace(string(d.b[asp.Start:asp.End]))); err == nil && n > 0 && n < 1000 {
-					s.tags.attempt = n
-				}
-			}
-			sp, ok := d.last("usage")
-			if !ok {
-				continue
-			}
-			// bucketsOf drops the row's own estimated_cost (it is no bucket), and the
-			// billed cost is dropped with it: this pass's lines, not the old row, carry
-			// the numbers, and the estimate is recomputed from them.
-			var old usageRow
-			for _, n := range bucketsOf(d.b, sp, true) {
-				if n.key != "cost" {
-					old = append(old, n)
-				}
-			}
-			usage = maxUsage(old, usage)
+			usage = mergeExistingRow(s, row, turnID, usage)
 		}
 	}
 	return usage
+}
+
+func mergeExistingRow(s *UsageSidecar, row storedUsageRow, turnID string, usage usageRow) usageRow {
+	d := parseDoc(row.Data)
+	if d == nil {
+		return usage
+	}
+	if rid, ok := d.str("route_id"); !ok || rid != s.routeID {
+		return usage
+	}
+	if tid, ok := d.str("turn_id"); !ok || tid != turnID {
+		return usage
+	}
+	restoreSidecarTags(s, d)
+	sp, ok := d.last("usage")
+	if !ok {
+		return usage
+	}
+	// bucketsOf drops the row's own estimated_cost (it is no bucket), and the
+	// billed cost is dropped with it: this pass's lines, not the old row, carry
+	// the numbers, and the estimate is recomputed from them.
+	var old usageRow
+	for _, n := range bucketsOf(d.b, sp, true) {
+		if n.key != "cost" {
+			old = append(old, n)
+		}
+	}
+	return maxUsage(old, usage)
+}
+
+func restoreSidecarTags(s *UsageSidecar, d *doc) {
+	if prevTask, ok := d.str("task"); ok && wire.ValidTaskTag(prevTask) {
+		s.tags.task = &prevTask
+	}
+	if prevParent, ok := d.str("parent"); ok && wire.ValidTaskTag(prevParent) {
+		s.tags.parent = &prevParent
+	}
+	if asp, ok := d.last("attempt"); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(string(d.b[asp.Start:asp.End]))); err == nil && n > 0 && n < 1000 {
+			s.tags.attempt = n
+		}
+	}
 }
 
 // maxUsage is the per-key maximum of two usage rows: the counts a response

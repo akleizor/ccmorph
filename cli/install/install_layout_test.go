@@ -1,4 +1,4 @@
-package cli
+package install
 
 import (
 	"errors"
@@ -61,15 +61,15 @@ func TestInstallLayoutRoots(t *testing.T) {
 	}
 
 	t.Setenv("XDG_CONFIG_HOME", xdg+"/")
-	if got, want := InstallConfigRoot(), xdg+"//ccmorph"; got != want {
+	if got, want := installConfigRoot(), xdg+"//ccmorph"; got != want {
 		t.Fatalf("trailing-slash ConfigRoot = %q, want literal %q", got, want)
 	}
 
 	t.Setenv("XDG_CONFIG_HOME", "")
-	if got, want := InstallConfigRoot(), home+"/.config/ccmorph"; got != want {
+	if got, want := installConfigRoot(), home+"/.config/ccmorph"; got != want {
 		t.Fatalf("fallback ConfigRoot = %q, want %q", got, want)
 	}
-	if got, want := InstallBinRoot(), home+"/.local/bin"; got != want {
+	if got, want := installBinRoot(), home+"/.local/bin"; got != want {
 		t.Fatalf("fallback BinRoot = %q, want %q (spaces stay intact)", got, want)
 	}
 
@@ -89,11 +89,11 @@ func TestInstallLayoutRoots(t *testing.T) {
 	if _, ok := os.LookupEnv("HOME"); ok {
 		t.Fatal("installDestinationRoots resolved HOME from the account home and re-exported it")
 	}
-	if got := InstallBinRoot(); got != "" {
-		t.Fatalf("InstallBinRoot with HOME unset = %q, want empty", got)
+	if got := installBinRoot(); got != "" {
+		t.Fatalf("installBinRoot with HOME unset = %q, want empty", got)
 	}
 	if _, ok := os.LookupEnv("HOME"); ok {
-		t.Fatal("InstallBinRoot re-exported HOME")
+		t.Fatal("installBinRoot re-exported HOME")
 	}
 }
 
@@ -104,19 +104,19 @@ func TestInstallPlatformArtifact(t *testing.T) {
 		plain := filepath.Join(libexec, "ccmorph-core")
 		specific := filepath.Join(libexec, "ccmorph-core-linux-amd64")
 		installTestWrite(t, plain, "plain\n", 0o755)
-		if got, err := InstallCoreArtifact(src, "Linux", "x86_64"); err != nil || got != plain {
+		if got, err := installCoreArtifact(src, "Linux", "x86_64"); err != nil || got != plain {
 			t.Fatalf("plain selection = %q, %v; want %q", got, err, plain)
 		}
 		installTestWrite(t, specific, "specific\n", 0o755)
-		if got, err := InstallCoreArtifact(src, "Linux", "x86_64"); err != nil || got != specific {
+		if got, err := installCoreArtifact(src, "Linux", "x86_64"); err != nil || got != specific {
 			t.Fatalf("platform selection = %q, %v; want %q", got, err, specific)
 		}
-		if got := InstallPlatformArtifact(src, "ccmorph-core", "linux", "aarch64"); got != plain {
+		if got := installPlatformArtifact(src, "ccmorph-core", "linux", "aarch64"); got != plain {
 			t.Fatalf("aarch64 fallback = %q, want plain %q", got, plain)
 		}
 		arm := filepath.Join(libexec, "ccmorph-core-linux-arm64")
 		installTestWrite(t, arm, "arm\n", 0o755)
-		if got := InstallPlatformArtifact(src, "ccmorph-core", "linux", "aarch64"); got != arm {
+		if got := installPlatformArtifact(src, "ccmorph-core", "linux", "aarch64"); got != arm {
 			t.Fatalf("aarch64 mapping = %q, want %q", got, arm)
 		}
 	})
@@ -128,7 +128,7 @@ func TestInstallPlatformArtifact(t *testing.T) {
 		platform := filepath.Join(libexec, "ccmorph-core-linux-amd64")
 		installTestWrite(t, plain, "plain\n", 0o755)
 		installTestWrite(t, platform, "not exec\n", 0o644)
-		if got, err := InstallCoreArtifact(src, "linux", "amd64"); err != nil || got != plain {
+		if got, err := installCoreArtifact(src, "linux", "amd64"); err != nil || got != plain {
 			t.Fatalf("non-exec platform selection = %q, %v; want %q", got, err, plain)
 		}
 		if os.Geteuid() != 0 {
@@ -137,7 +137,7 @@ func TestInstallPlatformArtifact(t *testing.T) {
 			if err := os.Chmod(platform, 0o011); err != nil {
 				t.Fatal(err)
 			}
-			if got, err := InstallCoreArtifact(src, "linux", "amd64"); err != nil || got != plain {
+			if got, err := installCoreArtifact(src, "linux", "amd64"); err != nil || got != plain {
 				t.Fatalf("owner-non-exec platform selection = %q, %v; want %q", got, err, plain)
 			}
 		}
@@ -156,7 +156,7 @@ func TestInstallPlatformArtifact(t *testing.T) {
 				"#!/bin/sh\nprintf '%s\\n' \"$0\" >> "+marker+"\nexit 0\n", 0o755)
 		}
 		t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-		core, err := InstallCoreArtifact(src, "Linux", "x86_64")
+		core, err := installCoreArtifact(src, "Linux", "x86_64")
 		if err == nil || core != "" {
 			t.Fatalf("missing core = %q, %v; want refusal", core, err)
 		}
@@ -167,7 +167,7 @@ func TestInstallPlatformArtifact(t *testing.T) {
 		if err.Error() != want {
 			t.Fatalf("missing core error = %q, want %q", err.Error(), want)
 		}
-		var missing *InstallMissingCoreError
+		var missing *installMissingCoreError
 		if !errors.As(err, &missing) || missing.OS != "linux" || missing.Arch != "amd64" {
 			t.Fatalf("missing core error type = %#v, want normalized linux/amd64", err)
 		}
@@ -187,17 +187,17 @@ func TestInstallPlatformArtifact(t *testing.T) {
 		libexec := filepath.Join(src, "libexec")
 		hostCore := filepath.Join(libexec, "ccmorph-core-"+runtime.GOOS+"-"+runtime.GOARCH)
 		installTestWrite(t, hostCore, "core\n", 0o755)
-		if got, err := InstallCoreArtifact(src, runtime.GOOS, runtime.GOARCH); err != nil || got != hostCore {
+		if got, err := installCoreArtifact(src, runtime.GOOS, runtime.GOARCH); err != nil || got != hostCore {
 			t.Fatalf("host core = %q, %v; want %q", got, err, hostCore)
 		}
 		plainDriver := filepath.Join(libexec, "ccmorph-driver-agy")
 		installTestWrite(t, plainDriver, "driver\n", 0o755)
-		if got := InstallDriverArtifact(src, runtime.GOOS, runtime.GOARCH); got != plainDriver {
+		if got := installDriverArtifact(src, runtime.GOOS, runtime.GOARCH); got != plainDriver {
 			t.Fatalf("host plain driver = %q, want %q", got, plainDriver)
 		}
 		hostDriver := filepath.Join(libexec, "ccmorph-driver-agy-"+runtime.GOOS+"-"+runtime.GOARCH)
 		installTestWrite(t, hostDriver, "driver platform\n", 0o755)
-		if got := InstallDriverArtifact(src, runtime.GOOS, runtime.GOARCH); got != hostDriver {
+		if got := installDriverArtifact(src, runtime.GOOS, runtime.GOARCH); got != hostDriver {
 			t.Fatalf("host platform driver = %q, want %q", got, hostDriver)
 		}
 		if err := os.Remove(hostDriver); err != nil {
@@ -206,7 +206,7 @@ func TestInstallPlatformArtifact(t *testing.T) {
 		if err := os.Remove(plainDriver); err != nil {
 			t.Fatal(err)
 		}
-		if got := InstallDriverArtifact(src, runtime.GOOS, runtime.GOARCH); got != "" {
+		if got := installDriverArtifact(src, runtime.GOOS, runtime.GOARCH); got != "" {
 			t.Fatalf("missing driver = %q, want empty", got)
 		}
 	})
@@ -214,7 +214,7 @@ func TestInstallPlatformArtifact(t *testing.T) {
 
 func TestInstallManifestAndPriorSnapshot(t *testing.T) {
 	t.Run("manifest is the explicit install allowlist", func(t *testing.T) {
-		want := []InstallManifestEntry{
+		want := []installManifestEntry{
 			{Rel: "install.sh", Executable: true},
 			{Rel: "share/usage-export", Executable: true},
 			{Rel: "share/model-catalogue.json"},
@@ -237,7 +237,7 @@ func TestInstallManifestAndPriorSnapshot(t *testing.T) {
 		if !ok {
 			t.Fatal("cannot locate test source")
 		}
-		repo := filepath.Dir(filepath.Dir(file))
+		repo := filepath.Join(filepath.Dir(file), "..", "..")
 		script, err := os.ReadFile(filepath.Join(repo, "install.sh"))
 		if err != nil {
 			t.Fatalf("read install.sh: %v", err)
@@ -267,34 +267,34 @@ func TestInstallManifestAndPriorSnapshot(t *testing.T) {
 
 	t.Run("prior version", func(t *testing.T) {
 		cfg := t.TempDir()
-		if got := InstallPriorVersion(cfg); got != "" {
+		if got := installPriorVersion(cfg); got != "" {
 			t.Fatalf("empty config version = %q, want empty", got)
 		}
 		core := filepath.Join(cfg, "libexec", "ccmorph-core")
 		installTestWrite(t, core, "#!/bin/sh\nprintf 'ccmorph 1.2.3\\n\\n'\n", 0o755)
-		if got := InstallPriorVersion(cfg); got != "1.2.3" {
+		if got := installPriorVersion(cfg); got != "1.2.3" {
 			t.Fatalf("core version = %q, want 1.2.3", got)
 		}
 		installTestWrite(t, core, "#!/bin/sh\nprintf 'ccmorph 9.9.9\\n'\nexit 1\n", 0o755)
-		if got := InstallPriorVersion(cfg); got != "" {
+		if got := installPriorVersion(cfg); got != "" {
 			t.Fatalf("failed core version = %q, want empty", got)
 		}
 		installTestWrite(t, core, "#!/bin/sh\nprintf 'ccmorph \\n'\n", 0o755)
-		if got := InstallPriorVersion(cfg); got != "" {
+		if got := installPriorVersion(cfg); got != "" {
 			t.Fatalf("empty core version = %q, want empty", got)
 		}
 		installTestWrite(t, core, "#!/bin/sh\nprintf 'ccmorph 8.8.8\\n'\n", 0o755)
 		if err := os.Chmod(core, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if got := InstallPriorVersion(cfg); got != "" {
+		if got := installPriorVersion(cfg); got != "" {
 			t.Fatalf("non-executable core version = %q, want empty", got)
 		}
 	})
 
 	t.Run("prior profiles and snapshot", func(t *testing.T) {
 		cfg := t.TempDir()
-		if snap := ReadInstallSnapshot(cfg); snap.PriorVersion != "" || snap.PriorProfiles != 0 || snap.IsUpdate {
+		if snap := readInstallSnapshot(cfg); snap.PriorVersion != "" || snap.PriorProfiles != 0 || snap.IsUpdate {
 			t.Fatalf("empty snapshot = %#v, want zero", snap)
 		}
 		installTestWrite(t, filepath.Join(cfg, "one.conf"), "model=opus\n", 0o600)
@@ -311,15 +311,15 @@ func TestInstallManifestAndPriorSnapshot(t *testing.T) {
 			t.Fatal(err)
 		}
 		installTestWrite(t, filepath.Join(cfg, "ignored.conf.bak"), "x\n", 0o600)
-		if got := InstallPriorProfiles(cfg); got != 3 {
-			t.Fatalf("InstallPriorProfiles = %d, want 3 (one, symlink target, directory; hidden/broken ignored)", got)
+		if got := installPriorProfiles(cfg); got != 3 {
+			t.Fatalf("installPriorProfiles = %d, want 3 (one, symlink target, directory; hidden/broken ignored)", got)
 		}
-		snap := ReadInstallSnapshot(cfg)
+		snap := readInstallSnapshot(cfg)
 		if snap.PriorVersion != "" || snap.PriorProfiles != 3 || !snap.IsUpdate {
 			t.Fatalf("profile-only snapshot = %#v", snap)
 		}
 		installTestWrite(t, filepath.Join(cfg, "libexec", "ccmorph-core"), "#!/bin/sh\nprintf 'ccmorph 2.0.0\\n'\n", 0o755)
-		snap = ReadInstallSnapshot(cfg)
+		snap = readInstallSnapshot(cfg)
 		if snap.PriorVersion != "2.0.0" || snap.PriorProfiles != 3 || !snap.IsUpdate {
 			t.Fatalf("version snapshot = %#v", snap)
 		}
@@ -328,7 +328,7 @@ func TestInstallManifestAndPriorSnapshot(t *testing.T) {
 	t.Run("snapshot update flag with version only", func(t *testing.T) {
 		cfg := t.TempDir()
 		installTestWrite(t, filepath.Join(cfg, "libexec", "ccmorph-core"), "#!/bin/sh\nprintf 'ccmorph 3.1.0\\n'\n", 0o755)
-		snap := ReadInstallSnapshot(cfg)
+		snap := readInstallSnapshot(cfg)
 		if snap.PriorVersion != "3.1.0" || snap.PriorProfiles != 0 || !snap.IsUpdate {
 			t.Fatalf("version-only snapshot = %#v", snap)
 		}

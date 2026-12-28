@@ -23,14 +23,11 @@ func win(id string, used float64, resetDelta int64, dur float64, models ...strin
 
 func route(profile, model, class, tier, family string, in, out float64, aliases ...string) Option {
 	return Option{
-		Profile: profile,
-		Model:   model,
-		Class:   class,
-		Label:   Label{Tier: tier, Family: family},
-		kind:    "apikey",
-		in:      in,
-		out:     out,
-		aliases: aliases,
+		Profile:      profile,
+		Model:        model,
+		Class:        class,
+		Label:        Label{Tier: tier, Family: family},
+		routeDetails: routeDetails{kind: "apikey", in: in, out: out, aliases: aliases},
 	}
 }
 
@@ -881,7 +878,7 @@ func loadBenchmarkFixture(t *testing.T, body string) map[string]benchmark {
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return benchmarks(context.Background(), Config{BenchmarksFile: path}, false)
+	return benchmarks(context.Background(), Config{benchmarkSources: benchmarkSources{BenchmarksFile: path}}, false)
 }
 
 // GH-2145: quantization, routing and dated snapshot spellings resolve to the

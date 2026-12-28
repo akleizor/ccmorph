@@ -145,13 +145,28 @@ func (f *launchFlags) applyLaunchOption(s launchStep, routed bool) {
 	case "--autocompact":
 		f.UserAutoCompact = true
 	case "--fallback-model":
-		for _, part := range strings.Split(s.value, ",") {
-			if m := strings.TrimSpace(part); m != "" {
-				f.model.Fallbacks = append(f.model.Fallbacks, m)
-			}
+		f.model.Fallbacks = appendFallbackModels(f.model.Fallbacks, s.value)
+	case "-r", "--resume", "-c", "--continue", "--from-pr":
+		applyResumeOption(f, s, routed)
+	case "--bg", "--background":
+		f.model.AskMissing, f.Background = false, true
+	case "-p", "--print", "-h", "--help", "-v", "--version":
+		f.model.AskMissing = false
+	}
+}
+
+func appendFallbackModels(dst []string, raw string) []string {
+	for _, part := range strings.Split(raw, ",") {
+		if m := strings.TrimSpace(part); m != "" {
+			dst = append(dst, m)
 		}
-	case "-r", "--resume":
-		f.model.AskMissing, f.Resuming = false, true
+	}
+	return dst
+}
+
+func applyResumeOption(f *launchFlags, s launchStep, routed bool) {
+	f.model.AskMissing, f.Resuming = false, true
+	if s.opt == "-r" || s.opt == "--resume" {
 		// The = spelling carries its value inside the token, empty or not:
 		// the last selector wins, so a final --resume= clears the session
 		// named before it (a routed launch reads Resume to pick its model).
@@ -161,17 +176,12 @@ func (f *launchFlags) applyLaunchOption(s launchStep, routed bool) {
 		// Claude Code cannot restore a routed model on resume, so a routed
 		// profile keeps forcing it.
 		f.model.Skip = f.model.Skip || !routed
-	case "-c", "--continue", "--from-pr":
-		f.model.AskMissing, f.Resuming = false, true
-		// The = spelling of --from-pr marks the launch resuming without
-		// forcing the model (pinned by TestLaunchFlags).
-		if !s.inside {
-			f.model.Skip = f.model.Skip || !routed
-		}
-	case "--bg", "--background":
-		f.model.AskMissing, f.Background = false, true
-	case "-p", "--print", "-h", "--help", "-v", "--version":
-		f.model.AskMissing = false
+		return
+	}
+	// The = spelling of --from-pr marks the launch resuming without
+	// forcing the model (pinned by TestLaunchFlags).
+	if !s.inside {
+		f.model.Skip = f.model.Skip || !routed
 	}
 }
 

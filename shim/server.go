@@ -227,20 +227,13 @@ func randHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// Server is one shim: the relay in front of Target.
-type Server struct {
-	Target         string
-	Routes         *ModelRoutes
-	Inbound        *inbound
+type serverPolicy struct {
 	PreserveIDs    bool
 	RandomDeviceID bool
 	RetryTransport bool
 	KeepAdvisor    bool // CCMORPH_KEEP_ADVISOR: preserve advisor_* server tool on opted-in non-first-party gateways
 	Hooks          Hooks
 	Breaker        *Breaker
-	Stall          time.Duration
-	RetryBase      time.Duration
-	Sleep          func(time.Duration) // injected in tests: the retry waits must not cost real time
 	// Budget is a guarded launch's remaining-ticket allowance (#1285): nil on
 	// an ordinary launch, an allowance on one the caller opted in. When set,
 	// every potentially billable upstream attempt reserves the launch's
@@ -248,15 +241,29 @@ type Server struct {
 	// ends the exchange before transport retries, the breaker and any receipt.
 	Budget  *TicketAllowance
 	Guarded bool
-	mask    *masker // CCMORPH_MASK: secrets go upstream as placeholders
+}
+
+type serverTransport struct {
+	Stall     time.Duration
+	RetryBase time.Duration
+	Sleep     func(time.Duration) // injected in tests: the retry waits must not cost real time
 	// Upstream is the profile's CCMORPH_UPSTREAM_PROXY, parsed once at Listen:
 	// the remote client dials through it, so a native gateway the process
 	// cannot reach still serves. nil: the environment resolves each call.
-	Upstream *url.URL
-
+	Upstream         *url.URL
 	loopback, remote *http.Client
-	devicesMu        sync.Mutex
-	devices          map[string]string
+}
+
+// Server is one shim: the relay in front of Target.
+type Server struct {
+	Target  string
+	Routes  *ModelRoutes
+	Inbound *inbound
+	serverPolicy
+	serverTransport
+	mask      *masker // CCMORPH_MASK: secrets go upstream as placeholders
+	devicesMu sync.Mutex
+	devices   map[string]string
 }
 
 type inbound struct{ sha256, key string }
@@ -275,8 +282,11 @@ func ConnectTimeout(stall time.Duration) time.Duration {
 // NewServer builds a Server with its HTTP clients. Stall defaults to 0 (no
 // read/stall timeout; upstream requests stay bound to the client connection).
 func NewServer(target string) *Server {
-	s := &Server{Target: target, RetryBase: 500 * time.Millisecond,
-		Sleep: time.Sleep, devices: map[string]string{}}
+	s := &Server{
+		Target:          target,
+		serverTransport: serverTransport{RetryBase: 500 * time.Millisecond, Sleep: time.Sleep},
+		devices:         map[string]string{},
+	}
 	s.setClients()
 	return s
 }
@@ -883,18 +893,11 @@ func (a *relayAttempts) retryResponse(s *Server, rq *request) bool {
 
 func (s *Server) respondRelay(rq *request, p *relayRequest, a *relayAttempts) {
 	up := a.up
-	data := a.data
-	sidecar := p.sidecar
-	status := up.resp.StatusCode
-	ctype := up.resp.Header.Get("Content-Type")
-	restored := !a.isStream && a.first != nil && status >= 400 && status < 500 && !retryStatus(status) &&
-		!(s.Guarded && status == http.StatusPaymentRequired)
-	if restored {
-		data, ctype, status = a.first.data, a.first.ctype, 400 // only a 400 is resent
-	}
+	data, ctype, status, restored := s.selectRelayOutcome(a)
 	if a.breaker != nil {
 		a.breaker.record(!retryStatus(status))
 	}
+	sidecar := p.sidecar
 	if sidecar != nil {
 		sidecar.retries = a.retries
 		// The lineage is of the bytes that produced the recorded response: the
@@ -902,19 +905,7 @@ func (s *Server) respondRelay(rq *request, p *relayRequest, a *relayAttempts) {
 		sidecar.lineageHead, sidecar.lineage = lineageOf(p.body, p.d)
 	}
 	defer up.close()
-	h := s.relayHeaders(rq, up)
-	if !restored && (a.nonRetryable || (a.isStream && status == http.StatusPaymentRequired)) {
-		h.Set(ShouldRetryHeader, "false")
-	}
-	if s.Guarded || s.Budget != nil {
-		if status == http.StatusPaymentRequired {
-			sidecar = nil
-		}
-		guardRedirect(status, h)
-	}
-	if restored {
-		h.Set("Content-Type", ctype)
-	}
+	h, sidecar := s.applyRelayHeaders(rq, up, a, sidecar, status, ctype, restored)
 	if a.isStream {
 		h.Set("Connection", "close") // EOF is the client's only completion signal
 		rq.w.WriteHeader(status)
@@ -931,6 +922,35 @@ func (s *Server) respondRelay(rq *request, p *relayRequest, a *relayAttempts) {
 	if sidecar != nil {
 		sidecar.response(data, p.requested)
 	}
+}
+
+func (s *Server) selectRelayOutcome(a *relayAttempts) (data []byte, ctype string, status int, restored bool) {
+	data = a.data
+	status = a.up.resp.StatusCode
+	ctype = a.up.resp.Header.Get("Content-Type")
+	restored = !a.isStream && a.first != nil && status >= 400 && status < 500 && !retryStatus(status) &&
+		!(s.Guarded && status == http.StatusPaymentRequired)
+	if restored {
+		return a.first.data, a.first.ctype, 400, true // only a 400 is resent
+	}
+	return data, ctype, status, false
+}
+
+func (s *Server) applyRelayHeaders(rq *request, up *upstream, a *relayAttempts, sidecar *UsageSidecar, status int, ctype string, restored bool) (http.Header, *UsageSidecar) {
+	h := s.relayHeaders(rq, up)
+	if !restored && (a.nonRetryable || (a.isStream && status == http.StatusPaymentRequired)) {
+		h.Set(ShouldRetryHeader, "false")
+	}
+	if s.Guarded || s.Budget != nil {
+		if status == http.StatusPaymentRequired {
+			sidecar = nil
+		}
+		guardRedirect(status, h)
+	}
+	if restored {
+		h.Set("Content-Type", ctype)
+	}
+	return h, sidecar
 }
 
 func (s *Server) relayHeaders(rq *request, up *upstream) http.Header {
@@ -1070,15 +1090,7 @@ func (s *Server) outboundHeaders(rq *request) http.Header {
 // a stall once the request was written).
 func (s *Server) open(rq *request, body []byte) (*upstream, error) {
 	ctx, cancel := context.WithCancelCause(rq.r.Context())
-	var timer *time.Timer
-	var wrote atomic.Bool
-	if s.Stall > 0 {
-		timer = time.AfterFunc(s.Stall, func() { cancel(errStall) })
-		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-			WroteRequest:         func(httptrace.WroteRequestInfo) { wrote.Store(true); timer.Reset(s.Stall) },
-			GotFirstResponseByte: func() { timer.Reset(s.Stall) },
-		})
-	}
+	ctx, timer, wrote := s.watchStall(ctx, cancel)
 	stopTimer := func() {
 		if timer != nil {
 			timer.Stop()
@@ -1098,13 +1110,6 @@ func (s *Server) open(rq *request, body []byte) (*upstream, error) {
 	if _, ok := req.Header["User-Agent"]; !ok {
 		req.Header["User-Agent"] = []string{""} // no Go default: send what the client sent
 	}
-	client := s.remote
-	if u, err := url.Parse(s.Target); err == nil {
-		switch u.Hostname() {
-		case "127.0.0.1", "localhost", "::1":
-			client = s.loopback
-		}
-	}
 	// A guarded launch takes the attempt's declared maximum off the allowance
 	// immediately before the wire send — after authentication and the final
 	// body repair have settled, so what is reserved is what goes out. Every
@@ -1123,26 +1128,53 @@ func (s *Server) open(rq *request, body []byte) (*upstream, error) {
 			return nil, errTicketBudget
 		}
 	}
-	resp, err := client.Do(req)
+	resp, err := s.clientForTarget().Do(req)
 	if err != nil {
 		stopTimer()
-		stalled := errors.Is(context.Cause(ctx), errStall)
+		err = classifyOpenErr(ctx, err, wrote.Load())
 		cancel(nil)
-		var ne net.Error
-		switch {
-		case stalled && wrote.Load():
-			return nil, errStall
-		case stalled || (errors.As(err, &ne) && ne.Timeout()):
-			return nil, fmt.Errorf("%w: %v", errConnectStall, err)
-		}
 		return nil, err
 	}
 	stopTimer()
 	if lease != nil {
 		TapUsage(resp, lease, nil)
 	}
-	up := &upstream{resp: resp, timer: timer, ctx: ctx, cancel: cancel, stall: s.Stall}
-	return up, nil
+	return &upstream{resp: resp, timer: timer, ctx: ctx, cancel: cancel, stall: s.Stall}, nil
+}
+
+func (s *Server) watchStall(ctx context.Context, cancel context.CancelCauseFunc) (context.Context, *time.Timer, *atomic.Bool) {
+	var wrote atomic.Bool
+	if s.Stall <= 0 {
+		return ctx, nil, &wrote
+	}
+	timer := time.AfterFunc(s.Stall, func() { cancel(errStall) })
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest:         func(httptrace.WroteRequestInfo) { wrote.Store(true); timer.Reset(s.Stall) },
+		GotFirstResponseByte: func() { timer.Reset(s.Stall) },
+	})
+	return ctx, timer, &wrote
+}
+
+func (s *Server) clientForTarget() *http.Client {
+	if u, err := url.Parse(s.Target); err == nil {
+		switch u.Hostname() {
+		case "127.0.0.1", "localhost", "::1":
+			return s.loopback
+		}
+	}
+	return s.remote
+}
+
+func classifyOpenErr(ctx context.Context, err error, wrote bool) error {
+	stalled := errors.Is(context.Cause(ctx), errStall)
+	var ne net.Error
+	switch {
+	case stalled && wrote:
+		return errStall
+	case stalled || (errors.As(err, &ne) && ne.Timeout()):
+		return fmt.Errorf("%w: %v", errConnectStall, err)
+	}
+	return err
 }
 
 // alreadyMapped returns the pre-map model_map key when an upstream edge proxy

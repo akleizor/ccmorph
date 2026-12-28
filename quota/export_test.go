@@ -307,11 +307,9 @@ func TestFullHistoryConsumersDoNotMemoizeArchives(t *testing.T) {
 			writeSpendFixture(t, filepath.Join(store, "2026-10-16", "c.json"), row("c", "2026-10-16", "0.3"))
 			writeSpendFixture(t, filepath.Join(store, "flat.json"), row("d", "2026-10-17", "0.4"))
 			writeSpendFixture(t, filepath.Join(store, "duplicate.json"), a)
-			oldSettle, oldLoaded := paths.ArchiveSettle, paths.UsageArchiveLoaded
+			oldSettle := paths.ArchiveSettle
 			paths.ArchiveSettle = 0
-			loads := map[string]int{}
-			paths.UsageArchiveLoaded = func(p string) { loads[p]++ }
-			t.Cleanup(func() { paths.ArchiveSettle, paths.UsageArchiveLoaded = oldSettle, oldLoaded })
+			t.Cleanup(func() { paths.ArchiveSettle = oldSettle })
 			if consumer == "task spend" {
 				got, err := TaskSpendUSD("build")
 				if err != nil || got != 1 {
@@ -351,14 +349,12 @@ func TestFullHistoryConsumersDoNotMemoizeArchives(t *testing.T) {
 				}
 			}
 			for _, archive := range archives {
-				if loads[archive] != 1 {
-					t.Fatalf("initial loads[%s] = %d", archive, loads[archive])
-				}
-				if rows, err := paths.ReadUsageArchive(archive); err != nil || len(rows) != 1 {
+				loads := 0
+				if rows, err := paths.ReadUsageArchiveObserved(archive, func(string) { loads++ }); err != nil || len(rows) != 1 {
 					t.Fatalf("rows=%v err=%v", rows, err)
 				}
-				if loads[archive] != 2 {
-					t.Fatalf("cached read reused scan's memo for %s: loads=%d", archive, loads[archive])
+				if loads != 1 {
+					t.Fatalf("cached read reused scan's memo for %s: loads=%d", archive, loads)
 				}
 			}
 		})

@@ -69,21 +69,7 @@ func ParseTicketBudget(lookup func(string) (string, bool)) (*TicketBudget, error
 		if !metered {
 			return nil, fmt.Errorf("%s requires %s", MeteredReserveEnv, MeteredBudgetEnv)
 		}
-		remaining, err := parseMicroUSD(MeteredBudgetEnv, rawBudget)
-		if err != nil {
-			return nil, err
-		}
-		reserve := DefaultMeteredReserve
-		if override {
-			reserve, err = parseMicroUSD(MeteredReserveEnv, rawReserve)
-			if err != nil {
-				return nil, err
-			}
-			if reserve == 0 {
-				return nil, fmt.Errorf("%s must be greater than zero", MeteredReserveEnv)
-			}
-		}
-		return &TicketBudget{Remaining: remaining, Reserve: reserve}, nil
+		return parseMeteredBudget(rawBudget, rawReserve, override)
 	}
 	switch {
 	case !hasRemaining && !hasMax:
@@ -107,6 +93,24 @@ func ParseTicketBudget(lookup func(string) (string, bool)) (*TicketBudget, error
 		return nil, fmt.Errorf("%s must be greater than zero: a launch whose guaranteed per-attempt charge is zero admits no attempt at all", MaxAttemptBudgetEnv)
 	}
 	return &TicketBudget{Remaining: remaining, MaxAttempt: maxAttempt}, nil
+}
+
+func parseMeteredBudget(rawBudget, rawReserve string, override bool) (*TicketBudget, error) {
+	remaining, err := parseMicroUSD(MeteredBudgetEnv, rawBudget)
+	if err != nil {
+		return nil, err
+	}
+	reserve := DefaultMeteredReserve
+	if override {
+		reserve, err = parseMicroUSD(MeteredReserveEnv, rawReserve)
+		if err != nil {
+			return nil, err
+		}
+		if reserve == 0 {
+			return nil, fmt.Errorf("%s must be greater than zero", MeteredReserveEnv)
+		}
+	}
+	return &TicketBudget{Remaining: remaining, Reserve: reserve}, nil
 }
 
 // ParseTicketBudgetFromGetenv adapts a plain getenv reader (the shim's

@@ -30,6 +30,10 @@ type TranslatorNeed struct {
 // the given type, base_url and credential; home is the profile home, where a
 // sub profile's sign-in is read when Claude Code keeps it there.
 func DoctorRoute(name, typ, base, model, modelMap string, need func(listing string) TranslatorNeed, key, home string, verbose bool) (rows []DoctorRow, failed, keyRejected bool, listed string) {
+	return doctorRoute(name, typ, base, model, modelMap, need, key, home, verbose, store.StoredSignin)
+}
+
+func doctorRoute(name, typ, base, model, modelMap string, need func(listing string) TranslatorNeed, key, home string, verbose bool, readSignin func(string) (string, string, bool)) (rows []DoctorRow, failed, keyRejected bool, listed string) {
 	row := func(kind, msg string, fix ...string) {
 		if kind == "FAIL" {
 			failed = true
@@ -42,7 +46,7 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 	}
 
 	if util.NativeBase(base) {
-		keyRejected = doctorNativeRoute(row, name, typ, key, home)
+		keyRejected = doctorNativeRoute(row, name, typ, key, home, readSignin)
 		return rows, failed, keyRejected, ""
 	}
 
@@ -58,7 +62,7 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 	return rows, failed, keyRejected, listing
 }
 
-func doctorNativeRoute(row func(string, string, ...string), name, typ, key, home string) (keyRejected bool) {
+func doctorNativeRoute(row func(string, string, ...string), name, typ, key, home string, readSignin func(string) (string, string, bool)) (keyRejected bool) {
 	switch {
 	case typ == "provider":
 		row("INFO", "endpoint: provider bridge, started by ccmorph run")
@@ -93,15 +97,15 @@ func doctorNativeRoute(row func(string, string, ...string), name, typ, key, home
 			row("WARN", "endpoint: Anthropic answered HTTP "+code+", so the token was not checked")
 		}
 	case typ == "sub":
-		doctorStoredSignin(row, name, home)
+		doctorStoredSignin(row, name, home, readSignin)
 	default:
 		row("SKIP", "endpoint: Anthropic; no credential to check")
 	}
 	return keyRejected
 }
 
-func doctorStoredSignin(row func(string, string, ...string), name, home string) {
-	token, refresh, known := store.StoredSignin(home)
+func doctorStoredSignin(row func(string, string, ...string), name, home string, readSignin func(string) (string, string, bool)) {
+	token, refresh, known := readSignin(home)
 	switch {
 	case known && token == "" && refresh == "":
 		row("FAIL", "credentials: signed out of Claude; sign in again: ccmorph login "+name,

@@ -186,10 +186,15 @@ type LauncherArgs struct {
 	Rehand      bool
 	Session     string
 	SessionSet  bool
-	Unswitch    string
-	UnswitchSet bool
+	launcherUnswitch
 	Probe       bool
 	Passthrough []string
+}
+
+// launcherUnswitch records the session to detach and whether --unswitch was supplied.
+type launcherUnswitch struct {
+	Unswitch    string
+	UnswitchSet bool
 }
 
 // HostsArgs is the parsed ccmorph-rc-hosts command line.

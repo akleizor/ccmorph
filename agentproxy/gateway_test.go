@@ -704,9 +704,9 @@ func TestGatewayServeErrorLoggedAndDoneCloses(t *testing.T) {
 		t.Fatalf("ln.Close: %v", err)
 	}
 	select {
-	case <-gw.Done():
+	case <-gw.done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("Gateway.Done() did not close after listener failure")
+		t.Fatal("Gateway did not stop serving after listener failure")
 	}
 	mu.Lock()
 	joined := strings.Join(logs, "\n")

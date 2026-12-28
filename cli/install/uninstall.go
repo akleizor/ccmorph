@@ -1,4 +1,4 @@
-package cli
+package install
 
 import (
 	"errors"
@@ -63,11 +63,11 @@ func runUninstall(opts installArgs, stdout, stderr io.Writer, guard uninstallPla
 }
 
 func resolveUninstallContext(opts installArgs) (*uninstallContext, error) {
-	configRoot := InstallConfigRoot()
+	configRoot := installConfigRoot()
 	if configRoot == "" {
 		return nil, fmt.Errorf("ccmorph install: cannot resolve the config directory: XDG_CONFIG_HOME and HOME are unset")
 	}
-	binRoot := InstallBinRoot()
+	binRoot := installBinRoot()
 	if binRoot == "" {
 		return nil, fmt.Errorf("ccmorph install: cannot resolve the bin directory: HOME is unset")
 	}
@@ -496,6 +496,15 @@ func renderUninstallReport(w io.Writer, plan *uninstallPlan) {
 	if len(plan.preserve.CredentialRefs) > 0 {
 		fmt.Fprintf(w, "  macOS keychains  (%d ccmorph item(s))\n", len(plan.preserve.CredentialRefs))
 	}
+	renderUninstallRemoval(w, plan)
+	for _, note := range plan.preserve.Links {
+		fmt.Fprintln(w, note)
+	}
+	fmt.Fprintf(w, "Plugins installed from a profile live in %s and keep working in claude.\n", installJoin(plan.ClaudeRoot, "plugins"))
+	fmt.Fprintln(w, "Open a new shell to finish.")
+}
+
+func renderUninstallRemoval(w io.Writer, plan *uninstallPlan) {
 	if len(plan.Rm) > 0 || len(plan.preserve.CredentialRefs) > 0 {
 		fmt.Fprintln(w, "To remove those too:")
 	}
@@ -520,11 +529,6 @@ func renderUninstallReport(w io.Writer, plan *uninstallPlan) {
 			fmt.Fprintf(w, "  In Keychain Access, remove service ccmorph, account %s, from the login keychain.\n", ref)
 		}
 	}
-	for _, note := range plan.preserve.Links {
-		fmt.Fprintln(w, note)
-	}
-	fmt.Fprintf(w, "Plugins installed from a profile live in %s and keep working in claude.\n", installJoin(plan.ClaudeRoot, "plugins"))
-	fmt.Fprintln(w, "Open a new shell to finish.")
 }
 
 func uninstallHasLoginRef(refs []string) bool {

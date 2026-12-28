@@ -1,4 +1,4 @@
-package cli
+package ui
 
 import (
 	"strings"
@@ -46,16 +46,16 @@ func TestIDColCommonSuffix(t *testing.T) {
 }
 
 // cutIDs holds its promises at the edges of its inputs: an empty list is an
-// empty column of the given width, ids that fit are shown whole, and at a
-// narrow width — one or two cells, and beside a column-wide id — the cut ids
-// still read apart, keep their own characters in order, and fit the column (#385).
+// empty column of the given width, ids that Fit are shown whole, and at a
+// narrow width — one or two Cells, and beside a column-wide id — the cut ids
+// still read apart, keep their own characters in order, and Fit the column (#385).
 func TestIDColCutIDs(t *testing.T) {
 	t.Parallel()
 	if out, width := cutIDs(nil, 5); len(out) != 0 || width != 5 {
 		t.Errorf("cutIDs(nil, 5) = %q at %d, want no ids at 5", out, width)
 	}
 	if out, width := cutIDs([]string{"ab", "cd"}, 2); width != 2 || out[0] != "ab" || out[1] != "cd" {
-		t.Errorf("cutIDs two ids that fit = %q at %d, want them whole", out, width)
+		t.Errorf("cutIDs two ids that Fit = %q at %d, want them whole", out, width)
 	}
 	lists := [][]string{
 		{"aaaa1", "aaaa2", "aaaa3", "aa"},
@@ -71,14 +71,14 @@ func TestIDColCutIDs(t *testing.T) {
 			}
 			reads := map[string]string{}
 			for i, id := range ids {
-				if cells(out[i]) > w {
-					t.Errorf("%q at %d: %q is %d cells, the column %d", ids, width, out[i], cells(out[i]), w)
+				if Cells(out[i]) > w {
+					t.Errorf("%q at %d: %q is %d Cells, the column %d", ids, width, out[i], Cells(out[i]), w)
 				}
 				if other, ok := reads[out[i]]; ok && other != id {
 					t.Errorf("%q at %d: %q and %q both read %q", ids, width, other, id, out[i])
 				}
 				reads[out[i]] = id
-				if cells(id) <= width && out[i] != id {
+				if Cells(id) <= width && out[i] != id {
 					t.Errorf("%q at %d: %q fits and is cut to %q", ids, width, id, out[i])
 				}
 				rest := id
@@ -97,8 +97,8 @@ func TestIDColCutIDs(t *testing.T) {
 	}
 	// A long id in a narrow column keeps a head, an ellipsis and a tail.
 	out, w := cutIDs([]string{"abcdefghijkl"}, 4)
-	if w != 4 || cells(out[0]) > 4 || !strings.HasPrefix(out[0], "a") || !strings.HasSuffix(out[0], "l") || !strings.Contains(out[0], "…") {
-		t.Errorf("cutIDs one long id at 4 = %q at %d, want a head, an ellipsis and a tail in 4 cells", out[0], w)
+	if w != 4 || Cells(out[0]) > 4 || !strings.HasPrefix(out[0], "a") || !strings.HasSuffix(out[0], "l") || !strings.Contains(out[0], "…") {
+		t.Errorf("cutIDs one long id at 4 = %q at %d, want a head, an ellipsis and a tail in 4 Cells", out[0], w)
 	}
 }
 
@@ -117,12 +117,12 @@ func TestIDColIDColumn(t *testing.T) {
 	rows = []string{"id1\tLabelOneXtra\tsame owner"}
 	out, width := idColumn(rows, "labels", 8)
 	label, detail, has := strings.Cut(out[0], "\t")
-	if !has || detail != "same owner" || label == "LabelOneXtra" || !strings.Contains(label, "…") || cells(label) > width {
+	if !has || detail != "same owner" || label == "LabelOneXtra" || !strings.Contains(label, "…") || Cells(label) > width {
 		t.Errorf("idColumn a long label at 8 = %q at %d, want the label cut and the detail kept", out[0], width)
 	}
 	rows = []string{"abcdefghijkl"}
 	out, width = idColumn(rows, "all", 4)
-	if width < 4 || out[0] == "abcdefghijkl" || !strings.Contains(out[0], "…") || cells(out[0]) > width {
+	if width < 4 || out[0] == "abcdefghijkl" || !strings.Contains(out[0], "…") || Cells(out[0]) > width {
 		t.Errorf("idColumn a long id in all display at 4 = %q at %d, want it cut into the column", out[0], width)
 	}
 }

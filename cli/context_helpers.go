@@ -48,11 +48,11 @@ func (flow *contextProjector) reportInvariant(name string, records []ops.Record)
 		kind, text := rec.Kind, rec.Text
 		switch kind {
 		case "disguised":
-			flow.l.warn("'" + name + "' uses a disguised model id (capped at 200k) — select " + text)
+			flow.env.warn("'" + name + "' uses a disguised model id (capped at 200k) — select " + text)
 		case "unsafe":
 			for _, line := range strings.Split(text, "\n") {
 				if line != "" {
-					flow.l.warn("'" + name + "': " + line)
+					flow.env.warn("'" + name + "': " + line)
 				}
 			}
 		}

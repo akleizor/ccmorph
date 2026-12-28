@@ -430,7 +430,7 @@ func TestFallbackModelParityAndValidation(t *testing.T) {
 	l := &launcher{
 		dir:         dir,
 		profileDirs: profiles,
-		cache:       cacheState{memo: map[string]string{base + "\x1f" + key: `{"data":[{"id":"model-a"},{"id":"model-b"}]}`}},
+		run:         sessionRunState{listings: map[string]string{listingKey(base, key): `{"data":[{"id":"model-a"},{"id":"model-b"}]}`}},
 	}
 	penv := []string{
 		"ANTHROPIC_BASE_URL=" + base,

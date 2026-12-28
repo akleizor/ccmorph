@@ -196,9 +196,9 @@ func underAny(p string, roots []string) bool {
 // A record that names no transcript says nothing against the session, so it
 // keeps its line. The relay applies the same check before it hands an id to
 // --resume (#288).
-func (flow *sessionRunner) resumeHint(name string) {
-	sid, transcript := flow.l.run.ended, flow.l.run.endedTranscript
-	flow.l.run.ended, flow.l.run.endedTranscript = "", ""
+func (flow *sessionState) resumeHint(name string) {
+	sid, transcript := flow.run.ended, flow.run.endedTranscript
+	flow.run.ended, flow.run.endedTranscript = "", ""
 	if sid == "" || name == "" {
 		return
 	}
@@ -206,14 +206,14 @@ func (flow *sessionRunner) resumeHint(name string) {
 		return
 	}
 	fmt.Printf("\n%sccmorph:%s resume: %sccmorph run %s --resume %s%s\n",
-		flow.l.colors.accent, flow.l.colors.reset, flow.l.colors.bold, name, sid, flow.l.colors.reset)
+		flow.env.colors.accent, flow.env.colors.reset, flow.env.colors.bold, name, sid, flow.env.colors.reset)
 }
 
 // sessionStores keeps the first spelling of each physical projects store in
 // search order, so profiles linked to the native store don't repeat its scan.
-func (flow *sessionRunner) sessionStores() []string {
+func (flow *sessionState) sessionStores() []string {
 	stores := []string{filepath.Join(paths.ClaudeHome(), "projects")}
-	more, _ := filepath.Glob(filepath.Join(paths.GlobQuote(flow.l.profileDirs), "*", "projects"))
+	more, _ := filepath.Glob(filepath.Join(paths.GlobQuote(flow.env.profileDirs), "*", "projects"))
 	stores = append(stores, more...)
 	seen := make(map[string]bool, len(stores))
 	unique := stores[:0]
@@ -234,7 +234,7 @@ func (flow *sessionRunner) sessionStores() []string {
 
 // sessionFile is _ccm_session_file: the physical transcript of a session, from
 // native Claude Code's history or any profile's.
-func (flow *sessionRunner) sessionFile(id string) (string, bool) {
+func (flow *sessionState) sessionFile(id string) (string, bool) {
 	if !sessionID.MatchString(id) {
 		return "", false
 	}
@@ -252,7 +252,7 @@ func (flow *sessionRunner) sessionFile(id string) (string, bool) {
 	return "", false
 }
 
-func (flow *sessionRunner) resumeModel(id string) (string, bool) {
+func (flow *sessionState) resumeModel(id string) (string, bool) {
 	if strings.ContainsAny(id, "\n\r") {
 		return "", false
 	}
@@ -268,7 +268,7 @@ func (flow *sessionRunner) resumeModel(id string) (string, bool) {
 	return m, true
 }
 
-func (flow *sessionRunner) resumePermissionMode(id string) (string, bool) {
+func (flow *sessionState) resumePermissionMode(id string) (string, bool) {
 	if strings.ContainsAny(id, "\n\r") {
 		return "", false
 	}
@@ -281,15 +281,15 @@ func (flow *sessionRunner) resumePermissionMode(id string) (string, bool) {
 
 // carrySession links session <id> into dst so Claude Code can resume it there;
 // false when the id is not a session id or no profile holds it.
-func (flow *sessionRunner) carrySession(id, dst string) bool {
+func (flow *sessionState) carrySession(id, dst string) bool {
 	return flow.carrySessionFor(id, dst, true)
 }
 
 // sanitizeForeignThinkingFor reports whether resuming a transcript onto profile
 // name should strip synthetic "agy-thought" thinking signatures: true for every
 // target except provider=agy itself (including other type=provider profiles).
-func (flow *sessionRunner) sanitizeForeignThinkingFor(name string, isProvider bool) bool {
-	return !isProvider || !bridge.BridgeDriverForConf(flow.l.conf(name)).OwnsPlaceholderThinking
+func (flow *sessionState) sanitizeForeignThinkingFor(name string, isProvider bool) bool {
+	return !isProvider || !bridge.BridgeDriverForConf(flow.env.conf(name)).OwnsPlaceholderThinking
 }
 
 // carrySessionFor carries session <id> into dst. When sanitizeForeignThinking
@@ -297,7 +297,7 @@ func (flow *sessionRunner) sanitizeForeignThinkingFor(name string, isProvider bo
 // contains foreign placeholder thinking signatures ("agy-thought"), it writes a
 // sanitized copy instead of symlinking so the target does not reject the resumed
 // conversation with HTTP 400. Clean transcripts keep a direct symlink.
-func (flow *sessionRunner) carrySessionFor(id, dst string, sanitizeForeignThinking bool) bool {
+func (flow *sessionState) carrySessionFor(id, dst string, sanitizeForeignThinking bool) bool {
 	if !sessionID.MatchString(id) {
 		return false
 	}
@@ -472,6 +472,15 @@ func stripForeignThinkingLine(line []byte) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
+	kept, changed := stripForeignThinkingBlocks(content)
+	if !changed {
+		return nil, false
+	}
+	msg.Set("content", kept)
+	return ordjson.Marshal(root, false), true
+}
+
+func stripForeignThinkingBlocks(content []any) ([]any, bool) {
 	var kept []any
 	for i, item := range content {
 		blk, ok := item.(*ordjson.Obj)
@@ -499,6 +508,5 @@ func stripForeignThinkingLine(line []byte) ([]byte, bool) {
 		ph.Set("text", ".")
 		kept = []any{ph}
 	}
-	msg.Set("content", kept)
-	return ordjson.Marshal(root, false), true
+	return kept, true
 }

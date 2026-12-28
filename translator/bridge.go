@@ -155,9 +155,39 @@ func newBridge(base, key, provider string) *server {
 	return s
 }
 
-func runBridge(port, internal int, provider string, args []string, watch func(int) error) error {
+func validateBridgeArgs(port, internal int, args []string) error {
 	if len(args) == 0 || port <= 0 || port > 65535 || internal <= 0 || internal > 65535 || internal == port {
 		return fmt.Errorf("invalid bridge arguments")
+	}
+	return nil
+}
+
+func stopBridgeProcess(cmd *exec.Cmd, died <-chan struct{}) {
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-died:
+	case <-time.After(3 * time.Second):
+		_ = cmd.Process.Kill()
+		<-died
+	}
+}
+
+func serveBridge(ctx context.Context, s *server, srv *http.Server, result chan<- error) {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for !s.bridge.list(ctx, s.active.Load(), nil, "") {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+	result <- srv.ListenAndServe()
+}
+
+func runBridge(port, internal int, provider string, args []string, watch func(int) error) error {
+	if err := validateBridgeArgs(port, internal, args); err != nil {
+		return err
 	}
 	key, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
 	if err != nil || len(key) == 0 {
@@ -173,15 +203,7 @@ func runBridge(port, internal int, provider string, args []string, watch func(in
 	}
 	died := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(died) }()
-	defer func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		select {
-		case <-died:
-		case <-time.After(3 * time.Second):
-			_ = cmd.Process.Kill()
-			<-died
-		}
-	}()
+	defer stopBridgeProcess(cmd, died)
 	if err := watch(cmd.Process.Pid); err != nil {
 		return err
 	}
@@ -189,18 +211,7 @@ func runBridge(port, internal int, provider string, args []string, watch func(in
 	srv := &http.Server{Addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Handler: s, ReadHeaderTimeout: 10 * time.Second}
 	defer srv.Close()
 	result := make(chan error, 1)
-	go func() {
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
-		for !s.bridge.list(ctx, s.active.Load(), nil, "") {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-		result <- srv.ListenAndServe()
-	}()
+	go serveBridge(ctx, s, srv, result)
 	select {
 	case <-ctx.Done():
 		return nil

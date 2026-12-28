@@ -186,20 +186,9 @@ func modelInListingDoc(payload any, want, mapJSON string) int {
 	if asObj(payload) == nil {
 		return 2
 	}
-	if mapJSON == "" {
-		mapJSON = "{}"
-	}
-	mv, err := ordjson.Parse([]byte(mapJSON))
-	modelMap := asObj(mv)
-	if err != nil || modelMap == nil {
+	want, ok := mappedListingID(want, mapJSON)
+	if !ok {
 		return 1
-	}
-	if mapped, has := modelMap.Get(want); has && mapped != nil {
-		s, ok := mapped.(string)
-		if !ok {
-			return 1
-		}
-		want = modelid.TrimWindowMarker(s)
 	}
 	uncertain := false
 	// A listing that does not list cannot prove a model absent: keep the carried
@@ -235,6 +224,25 @@ func modelInListingDoc(payload any, want, mapJSON string) int {
 		return 2
 	}
 	return 1
+}
+
+func mappedListingID(want, mapJSON string) (string, bool) {
+	if mapJSON == "" {
+		mapJSON = "{}"
+	}
+	mv, err := ordjson.Parse([]byte(mapJSON))
+	modelMap := asObj(mv)
+	if err != nil || modelMap == nil {
+		return "", false
+	}
+	if mapped, has := modelMap.Get(want); has && mapped != nil {
+		s, ok := mapped.(string)
+		if !ok {
+			return "", false
+		}
+		want = modelid.TrimWindowMarker(s)
+	}
+	return want, true
 }
 
 // ServedRefusal is the one message set, run and doctor print when a requested

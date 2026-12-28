@@ -68,6 +68,10 @@ func CanonicalCatalogueWindow(catalogue obj, modelID, ownedBy string) *Limit {
 		}
 		// An exact match with no usable window falls through to the family tier.
 	}
+	return familyCatalogueWindow(catalogue, modelID, ownedBy)
+}
+
+func familyCatalogueWindow(catalogue obj, modelID, ownedBy string) *Limit {
 	var bestKey string
 	var best *Limit
 	for k, v := range catalogue {
@@ -105,8 +109,8 @@ func ExecDir() string {
 	return filepath.Dir(exe)
 }
 
-// ShareDir holds the bundled catalogue; a var so tests can point it elsewhere.
-var ShareDir = func() string { return filepath.Join(ExecDir(), "..", "share") }
+// shareDir holds the bundled catalogue; a var so tests can point it elsewhere.
+var shareDir = func() string { return filepath.Join(ExecDir(), "..", "share") }
 
 // Inputs caches the profile and endpoint metadata for a walk over many models.
 type Inputs struct {
@@ -237,7 +241,7 @@ func readCatalogueModels(path string) obj {
 
 func (in *Inputs) catalogueModels() obj {
 	return in.catalogue.get(func() obj {
-		return readCatalogueModels(filepath.Join(ShareDir(), "model-catalogue.json"))
+		return readCatalogueModels(filepath.Join(shareDir(), "model-catalogue.json"))
 	})
 }
 

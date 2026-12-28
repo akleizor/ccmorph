@@ -72,7 +72,7 @@ func TestCoverageFlowsMeteredLaunchChecks(t *testing.T) {
 	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "")
 	l.adapter.ticket = &budget.TicketBudget{Reserve: 1}
 	act := func(args []string) int {
-		return validateLaunchTicket(l, launchPlan{name: "p", opensSession: true, args: args})
+		return validateLaunchTicket(l.runner(), launchPlan{name: "p", opensSession: true, args: args})
 	}
 	checkFlowCases(t, act, []flowCase{
 		{"background", []string{"--background"}, 1, "", "run in the foreground"},
@@ -102,7 +102,7 @@ func TestCoverageFlowsRelayConversation(t *testing.T) {
 			if tc.transcript != "" {
 				verbsExtraWrite(t, filepath.Join(home, ".claude", "projects", "fixture", id+".jsonl"), tc.transcript)
 			}
-			next := relayConversation(l, &relayNext{args: []string{"--permission-mode", "default"}}, ops.Relay{Session: id, Model: "m", Effort: "high"}, map[string]string{"--permission-mode": "value"})
+			next := relayConversation(l.runner(), &relayNext{args: []string{"--permission-mode", "default"}}, ops.Relay{Session: id, Model: "m", Effort: "high"}, map[string]string{"--permission-mode": "value"})
 			if next.fresh != tc.fresh || !slices.Equal(next.args, tc.want) {
 				t.Fatalf("relay = %+v, want args %q fresh=%t", next, tc.want, tc.fresh)
 			}

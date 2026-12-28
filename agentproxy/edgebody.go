@@ -273,16 +273,8 @@ func filled(v any) bool {
 func slimPayload(payload *ordjson.Obj, shrink shrinker) bool {
 	changed := false
 	kind, _ := str(payload, "type")
-	if resp := child(payload, "response"); kind == "control_response" && resp != nil {
-		if listing := child(resp, "response"); listing != nil {
-			for _, key := range []string{"commands", "agents"} {
-				for _, item := range list(listing, key) {
-					if m, ok := item.(*ordjson.Obj); ok && del(m, "description") {
-						changed = true
-					}
-				}
-			}
-		}
+	if kind == "control_response" {
+		changed = slimControlResponse(payload)
 	}
 	var content []any
 	if msg := child(payload, "message"); msg != nil {
@@ -301,6 +293,26 @@ func slimPayload(payload *ordjson.Obj, shrink shrinker) bool {
 	}
 	if kind == "user" {
 		return slimUserPayload(payload, content, shrink) || changed
+	}
+	return changed
+}
+
+func slimControlResponse(payload *ordjson.Obj) bool {
+	resp := child(payload, "response")
+	if resp == nil {
+		return false
+	}
+	listing := child(resp, "response")
+	if listing == nil {
+		return false
+	}
+	changed := false
+	for _, key := range []string{"commands", "agents"} {
+		for _, item := range list(listing, key) {
+			if m, ok := item.(*ordjson.Obj); ok && del(m, "description") {
+				changed = true
+			}
+		}
 	}
 	return changed
 }

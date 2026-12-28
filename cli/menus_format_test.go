@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -40,7 +41,7 @@ func TestModelRowsJoinsOneTabbedLinePerGatewayModel(t *testing.T) {
 // spelled out for the words the store carries today.
 func TestNativeAliasesOffersExactlyTheTierWords(t *testing.T) {
 	t.Parallel()
-	rows := splitRows(nativeAliases())
+	rows := ui.SplitRows(nativeAliases())
 	if len(rows) != len(modelid.TierWords) {
 		t.Fatalf("the picker offers %d aliases, the store resolves %d", len(rows), len(modelid.TierWords))
 	}

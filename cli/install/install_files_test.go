@@ -1,4 +1,4 @@
-package cli
+package install
 
 import (
 	"errors"
@@ -57,9 +57,9 @@ func TestInstallReplaceFile(t *testing.T) {
 		if err := os.Symlink(third, fourth); err != nil {
 			t.Fatal(err)
 		}
-		warning, err := InstallReplaceFile(src, fourth)
+		warning, err := installReplaceFile(src, fourth)
 		if err != nil || warning != "" {
-			t.Fatalf("InstallReplaceFile chain = warning %q, err %v", warning, err)
+			t.Fatalf("installReplaceFile chain = warning %q, err %v", warning, err)
 		}
 		data, err := os.ReadFile(final)
 		if err != nil || string(data) != "#!/bin/sh\necho fresh\n" {
@@ -111,9 +111,9 @@ func TestInstallReplaceFile(t *testing.T) {
 		if err := os.Symlink("../final/missing.json", next); err != nil {
 			t.Fatal(err)
 		}
-		warning, err := InstallReplaceFile(src, entry)
+		warning, err := installReplaceFile(src, entry)
 		if err != nil || warning != "" {
-			t.Fatalf("InstallReplaceFile dangling = warning %q, err %v", warning, err)
+			t.Fatalf("installReplaceFile dangling = warning %q, err %v", warning, err)
 		}
 		final := filepath.Join(finalDir, "missing.json")
 		data, err := os.ReadFile(final)
@@ -139,9 +139,9 @@ func TestInstallReplaceFile(t *testing.T) {
 		src := filepath.Join(base, "source.sh")
 		installTestWrite(t, src, "payload\n", 0o777)
 		dst := filepath.Join(base, "placed.sh")
-		warning, err := InstallReplaceFile(src, dst)
+		warning, err := installReplaceFile(src, dst)
 		if err != nil || warning != "" {
-			t.Fatalf("InstallReplaceFile new target = warning %q, err %v", warning, err)
+			t.Fatalf("installReplaceFile new target = warning %q, err %v", warning, err)
 		}
 		info, err := os.Stat(dst)
 		if err != nil {
@@ -191,7 +191,7 @@ func TestInstallReplaceFile(t *testing.T) {
 		installTestWrite(t, dst, "old\n", 0o640)
 
 		missing := filepath.Join(base, "missing-source")
-		if _, err := InstallReplaceFile(missing, dst); err == nil || err.Error() != "ccmorph install: could not place "+dst {
+		if _, err := installReplaceFile(missing, dst); err == nil || err.Error() != "ccmorph install: could not place "+dst {
 			t.Fatalf("missing source error = %v, want exact placement refusal", err)
 		}
 		if data, err := os.ReadFile(dst); err != nil || string(data) != "old\n" {
@@ -199,7 +199,7 @@ func TestInstallReplaceFile(t *testing.T) {
 		}
 
 		noDirTarget := filepath.Join(base, "no-such-dir", "file")
-		if _, err := InstallReplaceFile(src, noDirTarget); err == nil || err.Error() != "ccmorph install: could not place "+noDirTarget {
+		if _, err := installReplaceFile(src, noDirTarget); err == nil || err.Error() != "ccmorph install: could not place "+noDirTarget {
 			t.Fatalf("missing target dir error = %v", err)
 		}
 		if _, err := os.Stat(filepath.Dir(noDirTarget)); !os.IsNotExist(err) {
@@ -210,7 +210,7 @@ func TestInstallReplaceFile(t *testing.T) {
 		if err := os.Mkdir(dirTarget, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := InstallReplaceFile(src, dirTarget); err == nil || err.Error() != "ccmorph install: could not place "+dirTarget {
+		if _, err := installReplaceFile(src, dirTarget); err == nil || err.Error() != "ccmorph install: could not place "+dirTarget {
 			t.Fatalf("directory target error = %v", err)
 		}
 		if info, err := os.Stat(dirTarget); err != nil || !info.IsDir() {
@@ -221,7 +221,7 @@ func TestInstallReplaceFile(t *testing.T) {
 		if err := os.Mkdir(dirSource, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := InstallReplaceFile(dirSource, dst); err == nil || err.Error() != "ccmorph install: could not place "+dst {
+		if _, err := installReplaceFile(dirSource, dst); err == nil || err.Error() != "ccmorph install: could not place "+dst {
 			t.Fatalf("directory source error = %v", err)
 		}
 		if data, err := os.ReadFile(dst); err != nil || string(data) != "old\n" {
@@ -248,7 +248,7 @@ func TestInstallReplaceFile(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := InstallReplaceFile(src, names[0]); err != nil {
+		if _, err := installReplaceFile(src, names[0]); err != nil {
 			t.Fatalf("deep chain err = %v", err)
 		}
 		for i := 0; i < 40; i++ {
@@ -301,7 +301,7 @@ func TestInstallReplaceFile(t *testing.T) {
 			t.Fatal(err)
 		}
 		dst := base + "/link/../../dirB/target"
-		warning, err := InstallReplaceFile(src, dst)
+		warning, err := installReplaceFile(src, dst)
 		if err != nil || warning != "" {
 			t.Fatalf("lexical traversal replace = warning %q, err %v", warning, err)
 		}
@@ -332,8 +332,8 @@ func TestInstallSymlinkReplacesWithoutFollowing(t *testing.T) {
 			t.Fatal(err)
 		}
 		target := filepath.Join(base, "next-command")
-		if err := InstallSymlink(target, dst); err != nil {
-			t.Fatalf("InstallSymlink: %v", err)
+		if err := installSymlink(target, dst); err != nil {
+			t.Fatalf("installSymlink: %v", err)
 		}
 		info, err := os.Lstat(dst)
 		if err != nil || info.Mode()&os.ModeSymlink == 0 {
@@ -359,8 +359,8 @@ func TestInstallSymlinkReplacesWithoutFollowing(t *testing.T) {
 		if err := os.Symlink(missingTarget, dst); err != nil {
 			t.Fatal(err)
 		}
-		if err := InstallSymlink("../new-target", dst); err != nil {
-			t.Fatalf("InstallSymlink dangling: %v", err)
+		if err := installSymlink("../new-target", dst); err != nil {
+			t.Fatalf("installSymlink dangling: %v", err)
 		}
 		if got, err := os.Readlink(dst); err != nil || got != "../new-target" {
 			t.Fatalf("dangling destination target = %q, %v", got, err)
@@ -377,14 +377,14 @@ func TestInstallSymlinkReplacesWithoutFollowing(t *testing.T) {
 		if err := os.Mkdir(dirTarget, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := InstallSymlink("target", dirTarget); err == nil || err.Error() != "ccmorph install: could not place "+dirTarget {
+		if err := installSymlink("target", dirTarget); err == nil || err.Error() != "ccmorph install: could not place "+dirTarget {
 			t.Fatalf("directory destination error = %v", err)
 		}
 		if info, err := os.Stat(dirTarget); err != nil || !info.IsDir() {
 			t.Fatalf("directory destination changed: %v", err)
 		}
 		missingParent := filepath.Join(base, "missing", "link")
-		if err := InstallSymlink("target", missingParent); err == nil || err.Error() != "ccmorph install: could not place "+missingParent {
+		if err := installSymlink("target", missingParent); err == nil || err.Error() != "ccmorph install: could not place "+missingParent {
 			t.Fatalf("missing parent error = %v", err)
 		}
 		if _, err := os.Stat(filepath.Dir(missingParent)); !os.IsNotExist(err) {
@@ -405,8 +405,8 @@ func TestInstallHardlinkAndFallback(t *testing.T) {
 		if err := os.Symlink(oldTarget, dst); err != nil {
 			t.Fatal(err)
 		}
-		if err := InstallHardlink(src, dst); err != nil {
-			t.Fatalf("InstallHardlink: %v", err)
+		if err := installHardlink(src, dst); err != nil {
+			t.Fatalf("installHardlink: %v", err)
 		}
 		info, err := os.Lstat(dst)
 		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
@@ -543,7 +543,7 @@ func TestInstallHardlinkAndFallback(t *testing.T) {
 		base := t.TempDir()
 		dst := filepath.Join(base, "ccmorph")
 		src := filepath.Join(base, "missing-core")
-		if err := InstallHardlink(src, dst); err == nil || err.Error() != "ccmorph install: could not place "+dst {
+		if err := installHardlink(src, dst); err == nil || err.Error() != "ccmorph install: could not place "+dst {
 			t.Fatalf("missing source hardlink error = %v", err)
 		}
 		if _, err := os.Lstat(dst); !os.IsNotExist(err) {
@@ -560,7 +560,7 @@ func TestInstallHardlinkAndFallback(t *testing.T) {
 		if err := os.Mkdir(dst, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := InstallHardlink(src, dst); err == nil || err.Error() != "ccmorph install: could not place "+dst {
+		if err := installHardlink(src, dst); err == nil || err.Error() != "ccmorph install: could not place "+dst {
 			t.Fatalf("directory destination hardlink error = %v", err)
 		}
 		if info, err := os.Stat(dst); err != nil || !info.IsDir() {
@@ -582,13 +582,13 @@ func TestInstallSameDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	aliasCfg := filepath.Join(homeLink, ".config", "ccmorph")
-	if !InstallSameDirectory(realCfg, aliasCfg) {
+	if !installSameDirectory(realCfg, aliasCfg) {
 		t.Fatal("symlinked HOME alias not recognized as the same directory")
 	}
-	if !InstallSameDirectory(aliasCfg, realCfg) {
+	if !installSameDirectory(aliasCfg, realCfg) {
 		t.Fatal("reverse symlinked HOME alias not recognized as the same directory")
 	}
-	if !InstallSameDirectory(realCfg, realCfg) {
+	if !installSameDirectory(realCfg, realCfg) {
 		t.Fatal("same direct directory not recognized")
 	}
 	realSource := filepath.Join(base, "real-source")
@@ -599,33 +599,33 @@ func TestInstallSameDirectory(t *testing.T) {
 	if err := os.Symlink(realSource, sourceLink); err != nil {
 		t.Fatal(err)
 	}
-	if !InstallSameDirectory(sourceLink, realSource) {
+	if !installSameDirectory(sourceLink, realSource) {
 		t.Fatal("symlinked source not recognized as the same directory")
 	}
 	other := filepath.Join(base, "other")
 	if err := os.Mkdir(other, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if InstallSameDirectory(realCfg, other) {
+	if installSameDirectory(realCfg, other) {
 		t.Fatal("distinct directories reported as the same")
 	}
 	file := filepath.Join(base, "plain-file")
 	installTestWrite(t, file, "not a directory\n", 0o644)
-	if InstallSameDirectory(file, file) {
+	if installSameDirectory(file, file) {
 		t.Fatal("regular file reported as a directory")
 	}
-	if InstallSameDirectory(realCfg, filepath.Join(base, "missing")) {
+	if installSameDirectory(realCfg, filepath.Join(base, "missing")) {
 		t.Fatal("missing directory reported as the same directory")
 	}
 	missing := filepath.Join(base, "missing")
-	if InstallSameDirectory(missing, missing) {
+	if installSameDirectory(missing, missing) {
 		t.Fatal("equal unresolved operands reported as the same directory")
 	}
 	dangling := filepath.Join(base, "dangling")
 	if err := os.Symlink(filepath.Join(base, "nowhere"), dangling); err != nil {
 		t.Fatal(err)
 	}
-	if InstallSameDirectory(dangling, dangling) {
+	if installSameDirectory(dangling, dangling) {
 		t.Fatal("equal dangling symlink operands reported as the same directory")
 	}
 }

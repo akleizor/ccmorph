@@ -16,11 +16,6 @@ var verbs = map[string]Verb{
 	"route-hold": routeHold,
 }
 
-// Main runs `util <verb> args...` over the built-in util verbs.
-func Main(args []string, in io.Reader, out, errw io.Writer) int {
-	return MainWithVerbs(args, in, out, errw, nil)
-}
-
 // MainWithVerbs runs `util <verb> args...` over the built-in util verbs plus
 // caller-supplied extra verbs (such as bridge-start, claude-session, and
 // agentproxy RC verbs). Higher layers pass their verbs explicitly instead of

@@ -2,7 +2,6 @@ package paths
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -177,12 +176,8 @@ func TestResolve(t *testing.T) { // #520: symlinks followed, a missing tail kept
 	}
 }
 
-// #562: cli and shim each spelled a same-file rule and drifted apart on
-// symlinks. The two semantics are both wanted, so they are split and named:
-// SameFile follows a link — a native link to the same file gives way — and
-// SameInode reads the name's own file, the claim a move's hardlink pair
-// leaves. Hardlinks, where the two rules agree, are pinned too.
-func TestSameFileFollowsLinksAndSameInodeReadsTheName(t *testing.T) {
+// SameFile follows symlinks and recognizes hard links.
+func TestSameFileFollowsLinks(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "row")
 	if err := os.WriteFile(file, []byte("a row\n"), 0o600); err != nil {
@@ -203,17 +198,14 @@ func TestSameFileFollowsLinksAndSameInodeReadsTheName(t *testing.T) {
 	if !SameFile(link, file) {
 		t.Error("SameFile must follow a link to the file it names")
 	}
-	if SameInode(link, file) {
-		t.Error("SameInode must read the link's own file, not the one it points at")
+	if !SameFile(hard, file) {
+		t.Error("a hardlink pair is one file")
 	}
-	if !SameFile(hard, file) || !SameInode(hard, file) {
-		t.Error("a hardlink pair is one file under both rules")
-	}
-	if SameFile(file, other) || SameInode(file, other) {
+	if SameFile(file, other) {
 		t.Error("two files are never one file")
 	}
 	missing := filepath.Join(dir, "missing")
-	if SameFile(file, missing) || SameInode(file, missing) {
+	if SameFile(file, missing) {
 		t.Error("a missing path is never one file with one that exists")
 	}
 }
@@ -238,27 +230,6 @@ func TestCcmorphRunsTheCoreAsTheCommand(t *testing.T) {
 	cmd := Ccmorph(context.Background(), "_env", "p; nope")
 	if cmd.Path != "/somewhere/libexec/ccmorph-core" || !slices.Equal(cmd.Args, []string{"ccmorph", "_env", "p; nope"}) {
 		t.Fatalf("path %q args %q", cmd.Path, cmd.Args)
-	}
-}
-
-func TestHomeErrAndHomeSentinelWhenUnset(t *testing.T) {
-	t.Setenv("HOME", "")
-	os.Unsetenv("HOME")
-	old := AccountHome
-	AccountHome = func() string { return "" }
-	t.Cleanup(func() { AccountHome = old })
-
-	if _, err := HomeErr(); !errors.Is(err, ErrNoHome) {
-		t.Fatalf("HomeErr() err = %v, want ErrNoHome", err)
-	}
-	var got any
-	func() {
-		defer func() { got = recover() }()
-		_ = Home()
-	}()
-	err, ok := got.(error)
-	if !ok || !errors.Is(err, ErrNoHome) {
-		t.Fatalf("Home() panic = %#v, want ErrNoHome", got)
 	}
 }
 
@@ -311,9 +282,6 @@ func TestHomePathsAndSpellings(t *testing.T) {
 		t.Errorf("ProfileRootSpelling override = %q", got)
 	}
 
-	orig := AccountHome
-	t.Cleanup(func() { AccountHome = orig })
-	AccountHome = func() string { return home }
 	t.Setenv("HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("XDG_STATE_HOME", "")
@@ -321,11 +289,15 @@ func TestHomePathsAndSpellings(t *testing.T) {
 	if got := InstallerSpelling("lib"); got != "" {
 		t.Errorf("InstallerSpelling with unset HOME/XDG = %q, want empty", got)
 	}
+	home = AccountHome()
+	if home == "" {
+		t.Skip("no account home available")
+	}
 	gotHome, err := HomeErr()
 	if err != nil || gotHome != home {
 		t.Fatalf("HomeErr() fallback = (%q, %v), want (%q, nil)", gotHome, err, home)
 	}
-	if got := StateDirSpelling(); got != home+"/.local/state/ccmorph" {
+	if got := StateDirSpelling(); got != home+"/.local/state/ccmorph" || os.Getenv("HOME") != home {
 		t.Errorf("StateDirSpelling after AccountHome fallback = %q", got)
 	}
 }

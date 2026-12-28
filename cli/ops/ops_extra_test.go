@@ -85,7 +85,7 @@ func TestPickerRewriteKeepsTheUsersKeyOrder(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"zeta": 1.0, "alpha": {"y": 1, "b": 2}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rewriteJSON(profiles, "p", path, func(doc *ordjson.Obj) bool { doc.Set("mid", true); return true })
+	rewriteJSON(profiles, "p", path, func(doc *ordjson.Obj) bool { doc.Set("mid", true); return true }, savePickerJSON)
 	got, _ := os.ReadFile(path)
 	if want := "{\n  \"zeta\": 1.0,\n  \"alpha\": {\n    \"y\": 1,\n    \"b\": 2\n  },\n  \"mid\": true\n}"; string(got) != want {
 		t.Fatalf("got %q want %q", got, want)
@@ -102,7 +102,7 @@ func TestLaunchDiagnosticsKeepsTheWarningsWhenALayerCannotBeMerged(t *testing.T)
 	if err := os.WriteFile(layer, []byte(`{"$ccmorphUnset": null}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got := LaunchDiagnostics(DiagIn{Paths: []string{layer}, Settings: settings, PctInEnv: true})
+	got := LaunchDiagnostics(DiagIn{Source: DiagSource{Paths: []string{layer}, Settings: settings}, PctInEnv: true})
 	if len(got) != 1 || got[0] != (Record{"disguised", "dev"}) {
 		t.Fatalf("records = %q", got)
 	}
@@ -115,7 +115,7 @@ func TestPickerRewriteKeepsALoneSurrogateByteForByte(t *testing.T) {
 	if err := os.WriteFile(path, []byte(want), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rewriteJSON(profiles, "p", path, func(*ordjson.Obj) bool { return true })
+	rewriteJSON(profiles, "p", path, func(*ordjson.Obj) bool { return true }, savePickerJSON)
 	got, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -132,7 +132,7 @@ func TestPickerRewriteLeavesInvalidUTF8Alone(t *testing.T) {
 	if err := os.WriteFile(path, []byte(want), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rewriteJSON(profiles, "p", path, func(doc *ordjson.Obj) bool { doc.Set("x", true); return true })
+	rewriteJSON(profiles, "p", path, func(doc *ordjson.Obj) bool { doc.Set("x", true); return true }, savePickerJSON)
 	got, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

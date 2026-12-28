@@ -37,8 +37,8 @@ func setup(t *testing.T) env {
 		t.Fatal(err)
 	}
 	write(t, e.b, "type=apikey\nbase_url=https://b.invalid\napi_key=canary-b\n")
-	ShareDir = func() string { return filepath.Join(root, "share") }
-	t.Cleanup(func() { ShareDir = func() string { return filepath.Join(ExecDir(), "..", "share") } })
+	shareDir = func() string { return filepath.Join(root, "share") }
+	t.Cleanup(func() { shareDir = func() string { return filepath.Join(ExecDir(), "..", "share") } })
 	return e
 }
 

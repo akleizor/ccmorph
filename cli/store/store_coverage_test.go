@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -132,12 +131,8 @@ func TestNormalizePluginIndexRewritesInstalledAndMarketplaces(t *testing.T) {
 func TestStoredSigninFileFallbackAndKeychain(t *testing.T) {
 	home := t.TempDir()
 	// Empty dir -> not known.
-	if runtime.GOOS == "darwin" {
-		old := ReadSigninKeychain
-		t.Cleanup(func() { ReadSigninKeychain = old })
-		ReadSigninKeychain = func(string, string) ([]byte, error) { return nil, os.ErrNotExist }
-	}
-	if _, _, known := StoredSignin(home); known {
+	readKeychain := func(string, string) ([]byte, error) { return nil, os.ErrNotExist }
+	if _, _, known := StoredSigninWith(home, readKeychain); known {
 		t.Fatal("absent credentials should not be known")
 	}
 	// File fallback works when keychain fails or on non-darwin.
@@ -145,7 +140,7 @@ func TestStoredSigninFileFallbackAndKeychain(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, ".credentials.json"), []byte(cred), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	a, r, known := StoredSignin(home)
+	a, r, known := StoredSigninWith(home, readKeychain)
 	if !known || a != "tok-a" || r != "tok-r" {
 		t.Fatalf("StoredSignin file = %q %q %v", a, r, known)
 	}

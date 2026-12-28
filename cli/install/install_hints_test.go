@@ -1,4 +1,4 @@
-package cli
+package install
 
 import (
 	"bytes"
@@ -434,7 +434,7 @@ func TestInstallHintsClosingReport(t *testing.T) {
 	t.Run("fresh on PATH", func(t *testing.T) {
 		ctx := newInstallHintContext(t)
 		var out bytes.Buffer
-		installClosingReport(&out, ctx, InstallSnapshot{}, "2.0.0", "ccmorph")
+		installClosingReport(&out, ctx, installSnapshot{}, "2.0.0", "ccmorph")
 		want := "\n" +
 			"Done. ccmorph is installed (no profiles — fresh install).\n" +
 			"Check:  ccmorph doctor\n" +
@@ -451,7 +451,7 @@ func TestInstallHintsClosingReport(t *testing.T) {
 		ctx := newInstallHintContext(t)
 		cmd := ctx.binRoot + "/ccmorph"
 		var out bytes.Buffer
-		installClosingReport(&out, ctx, InstallSnapshot{}, "2.0.0", cmd)
+		installClosingReport(&out, ctx, installSnapshot{}, "2.0.0", cmd)
 		want := "\n" +
 			"Done. ccmorph is installed (no profiles — fresh install).\n" +
 			"Check:  " + cmd + " doctor\n" +
@@ -467,7 +467,7 @@ func TestInstallHintsClosingReport(t *testing.T) {
 		writeInstallFile(t, filepath.Join(ctx.configRoot, "local.sh"), "export FOO=1\n", 0o644)
 		cmd := ctx.binRoot + "/ccmorph"
 		var out bytes.Buffer
-		installClosingReport(&out, ctx, InstallSnapshot{IsUpdate: true, PriorVersion: "1.0.0", PriorProfiles: 2}, "2.0.0", cmd)
+		installClosingReport(&out, ctx, installSnapshot{IsUpdate: true, PriorVersion: "1.0.0", PriorProfiles: 2}, "2.0.0", cmd)
 		want := "\n" +
 			"Done. Updated ccmorph 1.0.0 -> 2.0.0.\n" +
 			"Preserved: 2 profile(s), local.sh overrides\n" +
@@ -505,7 +505,7 @@ func TestInstallHintsClosingReport(t *testing.T) {
 					writeInstallFile(t, filepath.Join(ctx.configRoot, "local.sh"), "x\n", 0o644)
 				}
 				var out bytes.Buffer
-				installClosingReport(&out, ctx, InstallSnapshot{IsUpdate: true, PriorVersion: "1.0.0", PriorProfiles: tc.profiles}, "2.0.0", "ccmorph")
+				installClosingReport(&out, ctx, installSnapshot{IsUpdate: true, PriorVersion: "1.0.0", PriorProfiles: tc.profiles}, "2.0.0", "ccmorph")
 				want := "\n" +
 					"Done. Updated ccmorph 1.0.0 -> 2.0.0.\n" +
 					tc.preserve +
@@ -524,10 +524,10 @@ func TestInstallHintsClosingReport(t *testing.T) {
 	t.Run("same version and profile-only prior state reinstall in place", func(t *testing.T) {
 		cases := []struct {
 			name     string
-			snapshot InstallSnapshot
+			snapshot installSnapshot
 		}{
-			{"same version", InstallSnapshot{IsUpdate: true, PriorVersion: "2.0.0", PriorProfiles: 1}},
-			{"profiles with empty version", InstallSnapshot{IsUpdate: true, PriorVersion: "", PriorProfiles: 1}},
+			{"same version", installSnapshot{IsUpdate: true, PriorVersion: "2.0.0", PriorProfiles: 1}},
+			{"profiles with empty version", installSnapshot{IsUpdate: true, PriorVersion: "", PriorProfiles: 1}},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

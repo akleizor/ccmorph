@@ -69,7 +69,7 @@ func TestUnsafeWarningSizesTheTriggerLikeTheEngine(t *testing.T) {
 		{"below the engine trigger is named", "claude-small=100000", `["claude-small"]`, "80", "", "", false, "claude-small limit 100k", ""},
 	} {
 		conf, set := hazardWorld(t, c.windows, `{"availableModels":`+c.models+`}`)
-		got := unsafeText(DiagIn{Profile: "gw", ProfileConf: conf, Settings: set, PctInEnv: true, EnvPct: c.pct, MaxOut: c.maxOut, Budget: c.budget, No1m: c.no1m})
+		got := unsafeText(DiagIn{Source: DiagSource{Profile: "gw", ProfileConf: conf, Settings: set}, PctInEnv: true, EnvPct: c.pct, MaxOut: c.maxOut, Budget: c.budget, No1m: c.no1m})
 		if c.want != "" && !strings.Contains(got, c.want) {
 			t.Errorf("%s: want %q in %q", c.name, c.want, got)
 		}
@@ -86,7 +86,7 @@ func TestUnsafeWarningReadsALayerOnlyPercentage(t *testing.T) {
 		conf, set := hazardWorld(t, windows, `{"availableModels":["claude-small"]}`)
 		layer := filepath.Join(t.TempDir(), "canon.json")
 		os.WriteFile(layer, []byte(`{"env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"70"}}`), 0o600)
-		got := strings.Contains(unsafeText(DiagIn{Profile: "gw", ProfileConf: conf, Settings: set, Paths: []string{layer, set}}), "claude-small limit")
+		got := strings.Contains(unsafeText(DiagIn{Source: DiagSource{Profile: "gw", ProfileConf: conf, Settings: set, Paths: []string{layer, set}}}), "claude-small limit")
 		if got != want {
 			t.Errorf("%s: named=%v, want %v", windows, got, want)
 		}

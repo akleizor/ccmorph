@@ -210,17 +210,9 @@ func convertReceipt(row map[string]any) (stamp time.Time, rec *exportRecord, cou
 	if err != nil {
 		return stamp, nil, false, err
 	}
-	if p := row["profile"]; p != nil {
-		if _, ok := p.(string); !ok {
-			return stamp, nil, false, errors.New("receipt profile is not a name")
-		}
-	}
-	var usage map[string]any
-	if ordjson.Truthy(row["usage"]) {
-		var isMap bool
-		if usage, isMap = row["usage"].(map[string]any); !isMap {
-			return stamp, nil, false, errors.New("receipt usage is not an object")
-		}
+	usage, err := exportReceiptUsage(row)
+	if err != nil {
+		return stamp, nil, false, err
 	}
 	buckets, err := parseReceiptBuckets(usage)
 	if err != nil {
@@ -257,6 +249,22 @@ func convertReceipt(row map[string]any) (stamp time.Time, rec *exportRecord, cou
 		rec.CostUSD = &value
 	}
 	return stamp, rec, true, nil
+}
+
+func exportReceiptUsage(row map[string]any) (map[string]any, error) {
+	if p := row["profile"]; p != nil {
+		if _, ok := p.(string); !ok {
+			return nil, errors.New("receipt profile is not a name")
+		}
+	}
+	var usage map[string]any
+	if ordjson.Truthy(row["usage"]) {
+		var isMap bool
+		if usage, isMap = row["usage"].(map[string]any); !isMap {
+			return nil, errors.New("receipt usage is not an object")
+		}
+	}
+	return usage, nil
 }
 
 // exportPlain is an error as a person reads it: the path and what is wrong

@@ -340,6 +340,7 @@ func TestRunInATerminalOffersThePickerForAnUnservedAliasIssue862(t *testing.T) {
 		sharedPath := filepath.Join(os.Getenv("HOME"), ".claude", "settings.json")
 		sharedBefore := readBack(t, sharedPath)
 		argsFile, sawFile := fakeFzf862(t)
+		attachLaunchTTY(t)
 		rc, out := launchAs(t, true, state, profiles, libexec, "gw862", nil)
 		if rc != 1 {
 			t.Fatalf("rc %d, want 1:\n%s", rc, out)
@@ -459,6 +460,7 @@ func TestRunWithExclusionsThatLeaveAModelOrMeetAnEmptyListingIssue862(t *testing
 		}
 		t.Setenv("TERM", "xterm-256color")
 		_, sawFile := fakeFzf862(t)
+		attachLaunchTTY(t)
 		_, out = launchAs(t, true, state, profiles, libexec, "gw862", nil)
 		if strings.Contains(out, "no cached or served picker models remain") {
 			t.Fatalf("terminal: one model left was refused:\n%s", out)

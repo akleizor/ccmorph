@@ -155,16 +155,9 @@ func (nr NativeReq) Do(ctx context.Context) NativeResp {
 		ctx, cancel = context.WithTimeout(ctx, nr.Window)
 		defer cancel()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	req, err := nr.request(ctx, u)
 	if err != nil {
 		return NativeResp{Err: err}
-	}
-	for _, h := range nr.Headers {
-		req.Header[h[0]] = []string{h[1]}
-	}
-	if u.User != nil && req.Header.Get("Authorization") == "" {
-		pass, _ := u.User.Password()
-		req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(u.User.Username()+":"+pass)))
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -183,6 +176,21 @@ func (nr NativeReq) Do(ctx context.Context) NativeResp {
 	}
 	out.Body = body
 	return out
+}
+
+func (nr NativeReq) request(ctx context.Context, u *url.URL) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range nr.Headers {
+		req.Header[h[0]] = []string{h[1]}
+	}
+	if u.User != nil && req.Header.Get("Authorization") == "" {
+		pass, _ := u.User.Password()
+		req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(u.User.Username()+":"+pass)))
+	}
+	return req, nil
 }
 
 func (nr NativeReq) transport(viaProxy *url.URL, connectTimed *atomic.Bool) *http.Transport {

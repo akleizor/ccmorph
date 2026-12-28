@@ -1,4 +1,4 @@
-package cli
+package install
 
 import (
 	"errors"
@@ -138,16 +138,16 @@ func installReplaceFileWith(src, dst string, chmod func(string, os.FileMode) err
 	return warning, nil
 }
 
-// InstallReplaceFile places src at dst by staging a copy beside the ultimate
+// installReplaceFile places src at dst by staging a copy beside the ultimate
 // target and renaming it into place. Destination symlink chains stay links;
 // an existing target keeps its mode; a new target takes the source mode.
-func InstallReplaceFile(src, dst string) (string, error) {
+func installReplaceFile(src, dst string) (string, error) {
 	return installReplaceFileWith(src, dst, os.Chmod)
 }
 
-// InstallSymlink replaces dst itself with a symlink to target by renaming a
+// installSymlink replaces dst itself with a symlink to target by renaming a
 // staged link into place, never following a symlink already at dst.
-func InstallSymlink(target, dst string) error {
+func installSymlink(target, dst string) error {
 	if !installStageLink(target, dst, os.Symlink) {
 		return installPlaceError(dst)
 	}
@@ -206,9 +206,9 @@ func installRelativeTarget(src, dst string) (string, error) {
 	return filepath.Rel(canonicalDstDir, canonicalSrc)
 }
 
-// InstallHardlink places dst as a hard link to src by atomic rename. When
+// installHardlink places dst as a hard link to src by atomic rename. When
 // hard-linking fails, it falls back to a relative symlink to src.
-func InstallHardlink(src, dst string) error {
+func installHardlink(src, dst string) error {
 	return installHardlinkVia(src, dst, os.Link)
 }
 
@@ -223,12 +223,12 @@ func installHardlinkVia(src, dst string, link func(string, string) error) error 
 	if err != nil {
 		return installPlaceError(dst)
 	}
-	return InstallSymlink(rel, dst)
+	return installSymlink(rel, dst)
 }
 
-// InstallSameDirectory reports whether a and b name one directory, following
+// installSameDirectory reports whether a and b name one directory, following
 // symlinks on both sides so a self-copy is refused even through an alias.
-func InstallSameDirectory(a, b string) bool {
+func installSameDirectory(a, b string) bool {
 	fa, errA := os.Stat(a)
 	fb, errB := os.Stat(b)
 	return errA == nil && errB == nil && fa.IsDir() && fb.IsDir() && os.SameFile(fa, fb)

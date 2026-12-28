@@ -2,6 +2,7 @@ package shim
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -516,10 +517,10 @@ func TestTranscriptRecordIgnoresForeignArchiveDamage(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(archive, 0o600) })
 	path := writeTranscript(t, transcriptLine("u1", "resp_new", "claude-opus-5-5", stamp,
 		`{"input_tokens":10,"output_tokens":25}`))
-	if n := RecordTranscript("sub", "", path); n != 1 {
+	if n := recordTranscript(context.Background(), "sub", "", path); n != 1 {
 		t.Fatalf("a foreign unreadable archive pinned the transcript cursor: %d rows", n)
 	}
-	if n := RecordTranscript("sub", "", path); n != 0 {
+	if n := recordTranscript(context.Background(), "sub", "", path); n != 0 {
 		t.Fatalf("second pass reread a passed response: %d rows", n)
 	}
 }
@@ -988,11 +989,7 @@ func TestCompactUsageDoesNotPinArchiveInGlobalMemo(t *testing.T) {
 	// A subsequent cached read must still hit disk (1 load), proving
 	// CompactUsage did not leave 2026-11-14 pinned in archiveMemos.
 	var loads int
-	oldLoaded := paths.UsageArchiveLoaded
-	paths.UsageArchiveLoaded = func(string) { loads++ }
-	t.Cleanup(func() { paths.UsageArchiveLoaded = oldLoaded })
-
-	rows, err := paths.ReadUsageArchive(filepath.Join(base, "2026-11-14.jsonl"))
+	rows, err := paths.ReadUsageArchiveObserved(filepath.Join(base, "2026-11-14.jsonl"), func(string) { loads++ })
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("ReadUsageArchive: rows=%d err=%v", len(rows), err)
 	}

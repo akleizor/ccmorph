@@ -170,10 +170,10 @@ func TestProvisionProfileHoldsTheLiveLockAcrossReadAndRename(t *testing.T) {
 	if err := os.WriteFile(claudeJSON, []byte(`{"oauthAccount":{"emailAddress":"someone@example"},"numStartups":3}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	old := ProfileJSONRead
-	defer func() { ProfileJSONRead = old }()
+	old := profileJSONRead
+	defer func() { profileJSONRead = old }()
 	var seen []string
-	ProfileJSONRead = func(path string) {
+	profileJSONRead = func(path string) {
 		seen = append(seen, filepath.Base(path))
 		probe, err := os.OpenFile(paths.LiveLockPath(profiles, "probe"), os.O_RDWR, 0)
 		if err != nil {

@@ -440,10 +440,7 @@ type record struct {
 	masked             map[string]int
 	head               string
 	lineage            string
-	task               *string
-	session            *string
-	parent             *string
-	attempt            int
+	tags               taskTags
 	responseModel      *string
 	timestamp          string
 	usage              usageRow
@@ -493,7 +490,7 @@ func (u *UsageSidecar) start(id string, requested *string, model *string, usage 
 	return &record{
 		responseID: id, turnID: randHex(16), requested: requested, servedModel: u.served,
 		retries: u.retries, masked: u.masked, head: u.lineageHead, lineage: u.lineage,
-		task: u.tags.task, session: u.tags.session, parent: u.tags.parent, attempt: u.tags.attempt, responseModel: model,
+		tags: u.tags, responseModel: model,
 		timestamp: utcStamp(time.Now().UTC()), usage: usage,
 	}
 }
@@ -535,16 +532,16 @@ func (u *UsageSidecar) row(r *record) []byte {
 		out = append(out, jsonStr(r.lineage)...)
 	}
 	out = append(out, `,"task":`...)
-	out = append(out, optStr(r.task)...)
-	if r.session != nil {
+	out = append(out, optStr(r.tags.task)...)
+	if r.tags.session != nil {
 		out = append(out, `,"session":`...)
-		out = append(out, optStr(r.session)...)
+		out = append(out, optStr(r.tags.session)...)
 	}
-	if r.parent != nil {
+	if r.tags.parent != nil {
 		out = append(out, `,"parent":`...)
-		out = append(out, optStr(r.parent)...)
+		out = append(out, optStr(r.tags.parent)...)
 	}
-	out = append(out, `,"attempt":`+strconv.Itoa(r.attempt)+`,"response_model":`...)
+	out = append(out, `,"attempt":`+strconv.Itoa(r.tags.attempt)+`,"response_model":`...)
 	out = append(out, optStr(r.responseModel)...)
 	out = append(out, `,"timestamp":"`+r.timestamp+`","usage":`...)
 	out = append(out, u.withCost(r).json()...)
@@ -698,26 +695,7 @@ func (u *UsageSidecar) writeLocked(r *record) error {
 		return err
 	}
 	primary, spills := rowNames(dir, r.responseID, r.turnID)
-	archived, err := paths.ReadUsageArchive(dir + ".jsonl")
-	if err != nil {
-		// A damaged archive this run cannot read no longer holds every write
-		// of the day: recorded once, the claim proceeds on the folder alone.
-		// Readers merge the original filename once, so no row is double-counted.
-		logScanOnce(err)
-		archived = nil
-	}
-	// The claim asks the archive about this response's own names only: a map of
-	// the whole day per written row made every row of a long transcript pay for
-	// the day's size under the store's exclusive lock (#654). The archive's
-	// names are strictly ordered (ReadUsageArchive verifies it).
-	archivedRow := func(path string) ([]byte, bool) {
-		name := filepath.Base(path)
-		i := sort.Search(len(archived), func(i int) bool { return archived[i].Name >= name })
-		if i < len(archived) && archived[i].Name == name {
-			return archived[i].Data, true
-		}
-		return nil, false
-	}
+	archived := loadArchivedRows(dir + ".jsonl")
 	f, err := os.CreateTemp(dir, "tmp*.tmp")
 	if err != nil {
 		return err
@@ -727,27 +705,60 @@ func (u *UsageSidecar) writeLocked(r *record) error {
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
 	}
-	fail := func(err error) error { remove(tmp); return err }
 	if werr != nil {
-		return fail(werr)
+		remove(tmp)
+		return werr
 	}
+	if err := claimRow(tmp, primary, spills, r, archived); err != nil {
+		remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func loadArchivedRows(path string) []paths.UsageArchiveRow {
+	archived, err := paths.ReadUsageArchive(path)
+	if err != nil {
+		// A damaged archive this run cannot read no longer holds every write
+		// of the day: recorded once, the claim proceeds on the folder alone.
+		// Readers merge the original filename once, so no row is double-counted.
+		logScanOnce(err)
+		return nil
+	}
+	return archived
+}
+
+// lookupArchivedRow asks the archive about this response's own names only: a
+// map of the whole day per written row made every row of a long transcript pay
+// for the day's size under the store's exclusive lock (#654). The archive's
+// names are strictly ordered (ReadUsageArchive verifies it).
+func lookupArchivedRow(archived []paths.UsageArchiveRow, path string) ([]byte, bool) {
+	name := filepath.Base(path)
+	i := sort.Search(len(archived), func(i int) bool { return archived[i].Name >= name })
+	if i < len(archived) && archived[i].Name == name {
+		return archived[i].Data, true
+	}
+	return nil, false
+}
+
+func claimRow(tmp, primary string, spills []string, r *record, archived []paths.UsageArchiveRow) error {
 	// A spill this turn already owns stays its file even if the primary (or an
 	// earlier spill) was removed; ownership comes from the disk row.
 	var candidates []string
 	for _, s := range spills {
-		if data, _ := archivedRow(s); owns(s, r.turnID) || usageOwned(data, r.responseID, r.turnID) {
+		if data, _ := lookupArchivedRow(archived, s); owns(s, r.turnID) || usageOwned(data, r.responseID, r.turnID) {
 			candidates = append(candidates, s)
 			break
 		}
 	}
 	candidates = append(append(candidates, primary), spills...)
 	for _, c := range candidates {
-		if data, ok := archivedRow(c); ok && !usageOwned(data, r.responseID, r.turnID) {
+		if data, ok := lookupArchivedRow(archived, c); ok && !usageOwned(data, r.responseID, r.turnID) {
 			continue
 		}
 		ok, err := claim(tmp, c, r.turnID)
 		if err != nil {
-			return fail(err)
+			return err
 		}
 		if ok {
 			return nil
@@ -757,7 +768,7 @@ func (u *UsageSidecar) writeLocked(r *record) error {
 	// sentinel is distinct because a directory failure can also wrap fs.ErrExist
 	// (a file where the usage dir belongs), and a transcript reader must retry
 	// that one while this one is permanent.
-	return fail(errRowNameTaken)
+	return errRowNameTaken
 }
 
 // retireEarlierCopies removes this turn's own row from every directory but the

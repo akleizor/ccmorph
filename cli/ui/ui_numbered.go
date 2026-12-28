@@ -1,4 +1,4 @@
-package cli
+package ui
 
 import (
 	"fmt"
@@ -6,17 +6,15 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-
-	"github.com/akleizor/ccmorph/cli/ops"
 )
 
-// inputEndedStatus reports the picker statuses that mean the input itself
+// InputClosed reports the picker statuses that mean the input itself
 // ended: the closed-terminal result and SIGHUP, the hangup a terminal sends
 // when it closes while output still reaches a reader. Every picker path hands
 // these back unchanged so a caller that names the cause can read them apart
 // from a deliberate leave.
-func inputEndedStatus(rc int) bool {
-	return rc == uiInputEnded || rc == sigRC(syscall.SIGHUP)
+func InputClosed(rc int) bool {
+	return rc == InputEnded || rc == sigRC(syscall.SIGHUP)
 }
 
 // receiptHeight is the rows an answered question leaves: the one receipt line,
@@ -69,7 +67,7 @@ const (
 // and the title stays in view. It returns the lines it printed, the count the
 // answer's fold erases.
 func (t uiTheme) numberList(prompt string, rows []string, display string, mode numberMode, note string) int {
-	_, columns := termSize()
+	_, columns := TermSize()
 	end := len(rows)
 	if mode != numberPipe {
 		v := t.measureMenu(parseMenuRows(rows, display), true, note != "")
@@ -99,7 +97,10 @@ func (t uiTheme) numberChrome(columns, above, below int, cut bool, mode numberMo
 		}
 		lines++
 		if note == "" {
-			note = "fzf adds search: " + ops.FzfInstallStep()
+			note = "fzf adds search"
+			if t.fzfStep != nil {
+				note += ": " + t.fzfStep()
+			}
 		}
 	}
 	if note != "" {
@@ -168,27 +169,27 @@ func (t uiTheme) numberedLines(prompt string, rows []string, display string, mod
 	state := menuState{rows: parseMenuRows(rows, display), sel: -1, numbered: true}
 	lines := t.numberList(prompt, rows, display, mode, "")
 	for {
-		choice, rc := uiInput(numberPrompt(len(state.rows)), false)
+		choice, rc := Input(numberPrompt(len(state.rows)), false)
 		if mode == numberFold {
-			_, columns := termSize()
+			_, columns := TermSize()
 			questionLines := 1
 			if rc == 0 {
 				questionLines = t.receiptHeight(prompt, choice, columns)
 			}
-			eraseLines(lines + questionLines)
+			EraseLines(lines + questionLines)
 		}
 		if rc != 0 || choice == "q" || choice == "Q" {
 			if mode == numberFold || rc == 0 {
 				t.cancelled()
 			}
-			if inputEndedStatus(rc) {
+			if InputClosed(rc) {
 				return "", rc
 			}
 			return "", 1
 		}
 		if picked, ok := state.submit(choice); ok {
 			if mode == numberFold {
-				t.receipt(prompt, rowID(picked.text))
+				t.receipt(prompt, RowID(picked.text))
 			}
 			return picked.id, 0
 		}

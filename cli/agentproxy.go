@@ -152,8 +152,8 @@ var anthropicURL = &url.URL{Scheme: "https", Host: "api.anthropic.com"}
 var sessionKeys = []string{"HTTPS_PROXY", "https_proxy", "NODE_EXTRA_CA_CERTS", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_TETHER_LIVE", agentproxy.DirEnv}
 
 // hasMonthlyBudget reports whether profile declares a positive monthly_budget_usd.
-func (flow *sessionRunner) hasMonthlyBudget(name string) bool {
-	f, ok := flow.l.readQuiet(name)
+func hasMonthlyBudget(flow *runtimeEnv, name string) bool {
+	f, ok := flow.readQuiet(name)
 	if !ok {
 		return false
 	}
@@ -168,22 +168,21 @@ func (flow *sessionRunner) hasMonthlyBudget(name string) bool {
 // proxy as its base URL, which sends it on to that endpoint. Inside a Remote
 // Control edge the edge's own proxy routes agents and enforces budgets instead.
 // The run before it, if any, has already ended: its proxy is stopped here.
-func (flow *sessionRunner) agentProxyEnv(name string, env []string) []string {
-	flow.l.swapAgents(nil).stop()
-	metered := flow.l.adapter.ticket.Metered()
+func (flow *sessionState) agentProxyEnv(name string, env []string) []string {
+	flow.swapAgents(nil).stop()
+	metered := flow.adapter.ticket.Metered()
 	// A private adapter already meters at the provider connection. Only the
 	// monthly gate, when configured, belongs in front of that adapter.
-	nativeTicket := metered && flow.l.adapter.guardedStop == nil
+	nativeTicket := metered && flow.adapter.guardedStop == nil
 	fail := func(err error) []string {
 		if metered {
-			flow.l.err("cannot start the required budget proxy: " + err.Error())
+			flow.env.err("cannot start the required budget proxy: " + err.Error())
 			return nil
 		}
-		flow.l.log("agent proxy not started: " + err.Error())
+		flow.env.log("agent proxy not started: " + err.Error())
 		return env
 	}
-	daemonOrigin := flow.hasDaemonSessionLease(name, true)
-	if !nativeTicket && (inEdge() || (!daemonOrigin && (!router.Enabled() || metered) && !flow.hasMonthlyBudget(name))) {
+	if !agentProxyNeeded(flow, name, nativeTicket, metered) {
 		return env
 	}
 	get := func(k string) string {
@@ -192,19 +191,15 @@ func (flow *sessionRunner) agentProxyEnv(name string, env []string) []string {
 		}
 		return os.Getenv(k)
 	}
-	o := agentproxy.Options{Profile: name, ConfDir: flow.l.dir, DisableRouting: metered || !router.Enabled()}
-	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
-	b, native := nativeBase(base)
+	o := agentproxy.Options{Profile: name, ConfDir: flow.env.dir, DisableRouting: metered || !router.Enabled()}
 	if nativeTicket {
-		o.Ticket = shim.NewLaunchAllowance(flow.l.adapter.ticket)
+		o.Ticket = shim.NewLaunchAllowance(flow.adapter.ticket)
 	}
-	if !native {
-		u, err := url.Parse(b)
-		if err != nil || u.Host == "" {
-			return fail(errors.New("invalid proxy origin"))
-		}
-		o.Origin = u
+	origin, native, err := agentProxyOrigin(env)
+	if err != nil {
+		return fail(err)
 	}
+	o.Origin = origin
 	o.Upstream = netroute.HTTPSProxy(get)
 	extra := get("NODE_EXTRA_CA_CERTS")
 	h, bundle, err := flow.startAgentHop(o, extra)
@@ -213,11 +208,45 @@ func (flow *sessionRunner) agentProxyEnv(name string, env []string) []string {
 	}
 	restore, err := h.bashEnv(env, get("CLAUDE_ENV_FILE"))
 	if err != nil {
-		flow.l.swapAgents(nil).stop()
+		flow.swapAgents(nil).stop()
 		return fail(err)
 	}
-	h.startOriginWatch(flow.l)
+	h.startOriginWatch(flow)
 	addr := "http://127.0.0.1:" + strconv.Itoa(h.p.Port())
+	return applyAgentProxyEnv(env, native, nativeTicket, addr, bundle, restore, h.p.Dir)
+}
+
+func agentProxyNeeded(flow *sessionState, name string, nativeTicket, metered bool) bool {
+	daemonOrigin := flow.hasDaemonSessionLease(name, true)
+	if nativeTicket {
+		return true
+	}
+	if inEdge() {
+		return false
+	}
+	if daemonOrigin {
+		return true
+	}
+	if router.Enabled() && !metered {
+		return true
+	}
+	return hasMonthlyBudget(flow.env, name)
+}
+
+func agentProxyOrigin(env []string) (*url.URL, bool, error) {
+	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
+	b, native := nativeBase(base)
+	if native {
+		return nil, true, nil
+	}
+	u, err := url.Parse(b)
+	if err != nil || u.Host == "" {
+		return nil, false, errors.New("invalid proxy origin")
+	}
+	return u, false, nil
+}
+
+func applyAgentProxyEnv(env []string, native, nativeTicket bool, addr, bundle, restore, dir string) []string {
 	if native {
 		if nativeTicket {
 			// Ambient proxy exemptions must not route inference around the guard.
@@ -235,7 +264,7 @@ func (flow *sessionRunner) agentProxyEnv(name string, env []string) []string {
 	// so the session turns it off as the edge path does (edgeEnv).
 	env = setEnv(env, "CLAUDE_CODE_TETHER_LIVE", "0")
 	env = setEnv(env, "CLAUDE_ENV_FILE", restore)
-	return setEnv(env, agentproxy.DirEnv, h.p.Dir)
+	return setEnv(env, agentproxy.DirEnv, dir)
 }
 
 func setEnv(env []string, key, val string) []string {
@@ -250,13 +279,13 @@ func setEnv(env []string, key, val string) []string {
 
 // startAgentHop starts the proxy with o and writes the trust bundle the
 // session gets: ccmorph's CA and the one the session already trusted.
-func (flow *sessionRunner) startAgentHop(o agentproxy.Options, extra string) (*agentHop, string, error) {
-	ca, err := agentproxy.LoadCA(filepath.Join(flow.l.dir, "agent-proxy"))
+func (flow *sessionState) startAgentHop(o agentproxy.Options, extra string) (*agentHop, string, error) {
+	ca, err := agentproxy.LoadCA(filepath.Join(flow.env.dir, "agent-proxy"))
 	if err != nil {
 		return nil, "", err
 	}
 	h := &agentHop{
-		run:     filepath.Join(flow.l.dir, "run", "agent-proxy."+strconv.Itoa(flow.l.launcherPID)),
+		run:     filepath.Join(flow.env.dir, "run", "agent-proxy."+strconv.Itoa(flow.env.launcherPID)),
 		stopCh:  make(chan struct{}),
 		targets: map[string]*target{},
 	}
@@ -264,7 +293,7 @@ func (flow *sessionRunner) startAgentHop(o agentproxy.Options, extra string) (*a
 		return nil, "", err
 	}
 	// Registered before the proxy starts, so a TERM mid-start still removes the run dir.
-	flow.l.swapAgents(h)
+	flow.swapAgents(h)
 	bundle := append([]byte{}, ca.PEM...)
 	if extra != "" {
 		if b, err := os.ReadFile(extra); err == nil {
@@ -276,24 +305,24 @@ func (flow *sessionRunner) startAgentHop(o agentproxy.Options, extra string) (*a
 	}
 	bundlePath := filepath.Join(h.run, "ca-bundle.pem")
 	if err := os.WriteFile(bundlePath, bundle, 0o600); err != nil {
-		flow.l.swapAgents(nil)
+		flow.swapAgents(nil)
 		os.RemoveAll(h.run)
 		return nil, "", err
 	}
 	o.Dir = filepath.Join(h.run, "agents")
-	o.Resolve = h.resolver(flow.l)
+	o.Resolve = h.resolver(flow.env)
 	if o.Origin != nil && flow.hasDaemonSessionLease(o.Profile, false) {
-		o.OriginFunc = h.originRefresher(flow.l, o.Profile, o.Origin)
+		o.OriginFunc = h.originRefresher(flow, o.Profile, o.Origin)
 		h.origin.refresh = o.OriginFunc
 	}
 	o.Logf = func(format string, args ...any) {
 		h.logMu.Lock()
 		defer h.logMu.Unlock()
-		flow.l.log(fmt.Sprintf(format, args...))
+		flow.env.log(fmt.Sprintf(format, args...))
 	}
 	p, err := agentproxy.Start(ca, o)
 	if err != nil {
-		flow.l.swapAgents(nil)
+		flow.swapAgents(nil)
 		os.RemoveAll(h.run)
 		return nil, "", err
 	}
@@ -346,13 +375,13 @@ func (h *agentHop) isStopped() bool {
 	return h.stopped
 }
 
-func (flow *sessionRunner) hasDaemonSessionLease(name string, supervisedOnly bool) bool {
-	flow.l.mu.Lock()
-	defer flow.l.mu.Unlock()
-	if flow.l.adapter.guardedStop != nil || flow.l.adapter.lease == nil || !flow.l.adapter.lease.Daemon || flow.l.adapter.profile != name {
+func (flow *sessionState) hasDaemonSessionLease(name string, supervisedOnly bool) bool {
+	flow.mu.Lock()
+	defer flow.mu.Unlock()
+	if flow.adapter.guardedStop != nil || flow.adapter.lease == nil || !flow.adapter.lease.Daemon || flow.adapter.profile != name {
 		return false
 	}
-	return !supervisedOnly || flow.l.adapter.lease.Supervised
+	return !supervisedOnly || flow.adapter.lease.Supervised
 }
 
 // originRefresher keeps a daemon-backed gateway session's origin URL pointing
@@ -360,7 +389,7 @@ func (flow *sessionRunner) hasDaemonSessionLease(name string, supervisedOnly boo
 // On the fast path (lease alive and no stale dial), it returns the current URL
 // with zero I/O; when the lease died or a dial was refused, concurrent callers
 // coalesce under originMu to re-acquire one session lease and update bash-env.sh.
-func (h *agentHop) originRefresher(l *launcher, name string, initial *url.URL) func(*url.URL) (*url.URL, error) {
+func (h *agentHop) originRefresher(l *sessionState, name string, initial *url.URL) func(*url.URL) (*url.URL, error) {
 	cur := initial
 	return func(stale *url.URL) (*url.URL, error) {
 		h.origin.mu.Lock()
@@ -371,7 +400,7 @@ func (h *agentHop) originRefresher(l *launcher, name string, initial *url.URL) f
 		l.mu.Lock()
 		lease := l.adapter.lease
 		model := l.adapter.modelHint
-		pid := l.launcherPID
+		pid := l.env.launcherPID
 		l.mu.Unlock()
 		if pid <= 0 {
 			pid = os.Getpid()
@@ -379,7 +408,7 @@ func (h *agentHop) originRefresher(l *launcher, name string, initial *url.URL) f
 		if lease != nil && !lease.Dead() && (stale == nil || cur.Host != stale.Host) {
 			return cur, nil
 		}
-		newLease, ok := daemonclient.AcquireDaemonLease(daemonCore(l.libexec), l.dir, l.profileDirs, name, model, "session", pid, io.Discard)
+		newLease, ok := daemonclient.AcquireDaemonLease(daemonCore(l.env.libexec), l.env.dir, l.env.profileDirs, name, model, "session", pid, io.Discard)
 		if !ok || newLease.Port == "" {
 			newLease.Close()
 			return nil, fmt.Errorf("adapter for %s did not restart", name)
@@ -401,12 +430,12 @@ func (h *agentHop) originRefresher(l *launcher, name string, initial *url.URL) f
 			h.origin.bashEnvBase = setEnv(h.origin.bashEnvBase, "ANTHROPIC_BASE_URL", next.String())
 			if _, err := h.writeBashEnvLocked(); err != nil {
 				h.logMu.Lock()
-				l.log("agent proxy: failed to update bash-env.sh: " + err.Error())
+				l.env.log("agent proxy: failed to update bash-env.sh: " + err.Error())
 				h.logMu.Unlock()
 			}
 		}
 		h.logMu.Lock()
-		l.log("agent proxy: refreshed origin for " + name + " -> " + next.Host)
+		l.env.log("agent proxy: refreshed origin for " + name + " -> " + next.Host)
 		h.logMu.Unlock()
 		return cur, nil
 	}
@@ -415,7 +444,7 @@ func (h *agentHop) originRefresher(l *launcher, name string, initial *url.URL) f
 // startOriginWatch monitors the session's daemon lease EOF channel so a
 // ccmorph-serve restart while the session is idle proactively re-acquires the
 // lease and updates bash-env.sh immediately instead of waiting for the next turn.
-func (h *agentHop) startOriginWatch(l *launcher) {
+func (h *agentHop) startOriginWatch(l *sessionState) {
 	if h.origin.refresh == nil || h.stopCh == nil {
 		return
 	}
@@ -752,14 +781,14 @@ func (h *agentHop) makeReleaseUse(id string, e *target) func() {
 
 // resolver is where a pick's profile is served. Only the launcher's state is
 // read, never a method that changes it: this runs on the proxy's goroutines.
-func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Target, error) {
+func (h *agentHop) resolver(l *runtimeEnv) func(agentproxy.Pick) (agentproxy.Target, error) {
 	env := hopResolveEnv{
 		dir:         l.dir,
 		profiles:    l.profileDirs,
 		core:        daemonCore(l.libexec),
-		logPath:     l.runner().logOrNull(),
+		logPath:     logOrNull(l),
 		launcherPID: l.launcherPID,
-		authCmd:     l.adder().claudeAuthCtx,
+		authCmd:     (&addWizard{env: l}).claudeAuthCtx,
 	}
 	return func(pick agentproxy.Pick) (agentproxy.Target, error) {
 		// One daemon route serves every model on a profile (its shim prepares

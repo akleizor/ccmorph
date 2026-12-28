@@ -9,6 +9,8 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/akleizor/ccmorph/cli/ui"
 )
 
 var (
@@ -35,7 +37,7 @@ func openTerminal() (*os.File, bool) {
 	if err != nil {
 		return nil, false
 	}
-	fg, err := foregroundPgrp(int(tty.Fd()))
+	fg, err := ui.ForegroundPgrp(int(tty.Fd()))
 	return tty, err == nil && int(fg) == syscall.Getpgrp()
 }
 
@@ -47,7 +49,7 @@ func setForegroundQuietly(fd int, pgid int32) {
 	if reset {
 		signal.Ignore(syscall.SIGTTOU)
 	}
-	if err := setForegroundPgrp(fd, pgid); err == nil && reset {
+	if err := ui.SetForegroundPgrp(fd, pgid); err == nil && reset {
 		signal.Reset(syscall.SIGTTOU)
 	}
 }
@@ -64,7 +66,7 @@ func handOffTerminal(fd int, hook int32, done <-chan struct{}) {
 		case <-done:
 			return
 		case <-t.C:
-			if fg, err := foregroundPgrp(fd); err == nil && int(fg) == syscall.Getpgrp() {
+			if fg, err := ui.ForegroundPgrp(fd); err == nil && int(fg) == syscall.Getpgrp() {
 				setForegroundQuietly(fd, hook)
 				syscall.Kill(-int(hook), syscall.SIGCONT)
 				return
@@ -83,7 +85,7 @@ func handOffTerminal(fd int, hook int32, done <-chan struct{}) {
 // reading ccmorph's stdout (`use`, `-p`) never sees hook noise. Refusals name
 // the profile and repair file without echoing the hook body, which may hold
 // credentials.
-func (flow *sessionRunner) prepare(name, cmd string) bool {
+func prepare(flow *runtimeEnv, name, cmd string) bool {
 	if cmd == "" {
 		return true
 	}
@@ -127,7 +129,7 @@ func (flow *sessionRunner) prepare(name, cmd string) bool {
 				close(done)
 				<-handed
 				// Give the terminal back if the hook's group still holds it.
-				if fg, e := foregroundPgrp(fd); e == nil && fg == hook {
+				if fg, e := ui.ForegroundPgrp(fd); e == nil && fg == hook {
 					setForegroundQuietly(fd, int32(syscall.Getpgrp()))
 				}
 				tty.Close()
@@ -139,11 +141,11 @@ func (flow *sessionRunner) prepare(name, cmd string) bool {
 	}
 	if err != nil {
 		if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
-			flow.l.err("prepare_cmd for '" + name + "' timed out after " + prepareTimeout.String())
-			fmt.Fprintf(os.Stderr, "  Fix or remove prepare_cmd in %s, then retry.\n", flow.l.conf(name))
+			flow.err("prepare_cmd for '" + name + "' timed out after " + prepareTimeout.String())
+			fmt.Fprintf(os.Stderr, "  Fix or remove prepare_cmd in %s, then retry.\n", flow.conf(name))
 			return false
 		}
-		flow.l.err("prepare_cmd for '" + name + "' failed: " + err.Error())
+		flow.err("prepare_cmd for '" + name + "' failed: " + err.Error())
 		return false
 	}
 	return true

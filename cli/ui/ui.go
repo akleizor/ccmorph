@@ -1,4 +1,4 @@
-package cli
+package ui
 
 import (
 	"errors"
@@ -24,15 +24,16 @@ type uiTheme struct {
 	// footer is the one non-row line this invocation's picker prints under its
 	// rows, when the caller asked for one. It lives on the invocation's theme,
 	// never in a global renderer, so no other picker inherits it.
-	footer string
+	footer  string
+	fzfStep func() string
 }
 
-// uiInputEnded is the status uiSelect and uiInput answer when the input itself
+// InputEnded is the status Select and Input answer when the input itself
 // ended — the terminal closed or its read failed — not when a person left with
 // Esc, q or ^C. Every other status is unchanged, so a caller that only asks
 // "was there an answer" treats it as the cancel it used to be; a wizard that
 // names the cause reads it apart from a deliberate leave (#1030).
-const uiInputEnded = 3
+const InputEnded = 3
 
 // ttyGone distinguishes a hung-up terminal from an idle terminal or a stream
 // that was never a terminal. Linux reports EIO after a PTY master closes;
@@ -60,21 +61,22 @@ func ttyGone(r io.Reader) bool {
 // gone is ttyGone for this key reader's own stream.
 func (k *keys) gone() bool { return ttyGone(k.in) }
 
-// uiSelect is ccm_ui_select: the chosen ID, or rc 1 cancelled, 2 invalid or no
-// terminal to pick with, uiInputEnded when the terminal's input ended, 128+n
+// Select is ccm_ui_select: the chosen ID, or rc 1 cancelled, 2 invalid or no
+// terminal to pick with, InputEnded when the terminal's input ended, 128+n
 // signal. An optional footer is the one non-row line a menu prints under its
 // rows; existing callers omit it and get none.
-func uiSelect(mode, title, rows, display string, footer ...string) (string, int) {
+func Select(mode, title, rows, display string, fzfStep func() string, footer ...string) (string, int) {
 	if display == "" {
 		display = "labels"
 	}
 	t := themeFor(2)
+	t.fzfStep = fzfStep
 	if len(footer) > 0 {
 		t.footer = footer[0]
 	}
-	list := splitRows(rows)
+	list := SplitRows(rows)
 	for _, r := range list {
-		id := rowID(r)
+		id := RowID(r)
 		if id == "" || strings.IndexFunc(id, unicode.IsControl) >= 0 {
 			uiErr(t, "invalid choice ID")
 			return "", 2
@@ -86,7 +88,7 @@ func uiSelect(mode, title, rows, display string, footer ...string) (string, int)
 	case "search":
 		if display == "all" {
 			for i, r := range list {
-				list[i] = rowID(r) + "\t" + r
+				list[i] = RowID(r) + "\t" + r
 			}
 		}
 		return t.search(title, list)
@@ -98,7 +100,7 @@ func uiSelect(mode, title, rows, display string, footer ...string) (string, int)
 // list is ccm_ui_list: the numbered rows, painted on stderr. It returns the
 // lines it printed, the count a fold over it erases.
 func (t uiTheme) list(prompt string, rows []string, display string) int {
-	_, columns := termSize()
+	_, columns := TermSize()
 	return t.paintRows(os.Stderr, prompt, parseMenuRows(rows, display), columns, 0, -1, 0, 0, true, true, nil)
 }
 
@@ -239,7 +241,7 @@ type menuRow struct{ raw, id, text string }
 func parseMenuRows(rows []string, display string) []menuRow {
 	out := make([]menuRow, len(rows))
 	for i, r := range rows {
-		out[i] = menuRow{r, rowID(r), visible(r, display)}
+		out[i] = menuRow{r, RowID(r), visible(r, display)}
 	}
 	return out
 }
@@ -330,7 +332,7 @@ func (k *keys) escape(stop <-chan os.Signal) int {
 	case s != nil:
 		return sigRC(s)
 	case !ok && k.gone():
-		return uiInputEnded
+		return InputEnded
 	case !ok || n != '[' && n != 'O':
 		return 1
 	}
@@ -343,7 +345,7 @@ func (k *keys) menuKey(stop, winch <-chan os.Signal) (int, int) {
 		return 0, sigRC(s)
 	}
 	if !ok {
-		return 0, uiInputEnded
+		return 0, InputEnded
 	}
 	if key != 27 {
 		return key, 0
@@ -360,7 +362,7 @@ func (k *keys) menuKey(stop, winch <-chan os.Signal) (int, int) {
 	}
 	if !done && tail == "" {
 		if k.gone() {
-			return 0, uiInputEnded
+			return 0, InputEnded
 		}
 		return 27, 0
 	}
@@ -403,22 +405,22 @@ func (t uiTheme) pickKeys(prompt string, rows []menuRow, numbered, dumb bool) (s
 	if !numbered {
 		restore()
 		restore = nil
-		eraseLines(lines)
+		EraseLines(lines)
 		fmt.Fprint(os.Stderr, t.reset+"\033[?7h\033[?25h")
 	} else {
 		fmt.Fprintln(os.Stderr)
 		if !dumb {
-			eraseLines(lines + promptLines)
+			EraseLines(lines + promptLines)
 		}
 	}
 	if rc != 0 {
-		if rc == 1 || rc == uiInputEnded {
+		if rc == 1 || rc == InputEnded {
 			t.cancelled()
 		}
 		return "", rc, true
 	}
 	if !dumb {
-		t.receipt(prompt, rowID(picked.text))
+		t.receipt(prompt, RowID(picked.text))
 	}
 	return picked.id, 0, true
 }
@@ -447,8 +449,8 @@ func (t uiTheme) runKeyMenu(prompt string, m *menuState, k *keys, sigs, winch <-
 		if m.numbered && key != '\r' && key != '\n' && (!repaint || len(m.input) < len(before)) {
 			echoEdit(os.Stderr, before, m.input)
 			if !dumb {
-				_, columns := termSize()
-				promptLines = 2 + typedLines(cells(string(m.input)), columns)
+				_, columns := TermSize()
+				promptLines = 2 + typedLines(Cells(string(m.input)), columns)
 			}
 		}
 	}
@@ -464,7 +466,7 @@ func (t uiTheme) prepareMenuRepaint(m *menuState, v menuLayout, dumb bool, lines
 	}
 	fmt.Fprintln(os.Stderr)
 	if !dumb {
-		eraseLines(lines + promptLines)
+		EraseLines(lines + promptLines)
 	}
 	return t.measureMenu(m.rows, true, m.note != "")
 }
@@ -475,8 +477,8 @@ func keyMenuStatus(status int, numbered bool) int {
 	}
 	switch status {
 	case sigRC(syscall.SIGHUP):
-		return uiInputEnded
-	case uiInputEnded:
+		return InputEnded
+	case InputEnded:
 		return status
 	default:
 		return 1
@@ -495,7 +497,7 @@ func (t uiTheme) moreLine(arrow string, cut int) string {
 
 // receipt is _ccm_ui_receipt: Title › choice.
 func (t uiTheme) receipt(title, choice string) {
-	_, columns := termSize()
+	_, columns := TermSize()
 	fmt.Fprintln(os.Stderr, t.receiptLine(title, choice, columns))
 }
 
@@ -515,9 +517,9 @@ const receiptTitleFloor = 12
 func (t uiTheme) receiptLine(title, choice string, columns int) string {
 	choice = noCntrl(choice)
 	title = strings.TrimRight(title, " ")
-	w := columns - cells(choice) - 3
+	w := columns - Cells(choice) - 3
 	if w-len(uiMargin) < receiptTitleFloor {
-		if len(uiMargin)+cells(choice) <= columns {
+		if len(uiMargin)+Cells(choice) <= columns {
 			// The choice fits a line of its own: the line breaks before it, so
 			// no line outgrows the terminal and the choice is still whole.
 			return t.heading(title, columns-2) + " " + t.focus + "›" + t.reset + "\n" + uiMargin + t.gray + choice + t.reset
@@ -527,39 +529,27 @@ func (t uiTheme) receiptLine(title, choice string, columns int) string {
 	return t.heading(title, w) + " " + t.focus + "›" + t.reset + " " + t.gray + choice + t.reset
 }
 
-// uiVerb exposes the menus to the tests: select MODE TITLE ROWS [DISPLAY],
+// Verb exposes the menus to the tests: select MODE TITLE ROWS [DISPLAY],
 // numbered|list TITLE ROWS [DISPLAY], input PROMPT [secret], confirm PROMPT,
-// rows|pick SLOT PROFILE, default SLOT PROFILE CURRENT. The answer goes to
+// The answer goes to
 // stdout, so it is never wired to a real credential prompt.
-func (flow *verbFlow) uiVerb(args []string) int {
+func Verb(args []string, fzfStep func() string) int {
 	a := append(args, "", "", "", "", "")
 	answer, rc := "", 0
 	switch a[0] {
 	case "select":
-		answer, rc = uiSelect(a[1], a[2], a[3], a[4])
+		answer, rc = Select(a[1], a[2], a[3], a[4], fzfStep)
 	case "numbered":
-		answer, rc = themeFor(2).numbered(a[1], splitRows(a[2]), a[3])
+		t := themeFor(2)
+		t.fzfStep = fzfStep
+		answer, rc = t.numbered(a[1], SplitRows(a[2]), a[3])
 	case "list":
-		themeFor(2).list(a[1], splitRows(a[2]), a[3])
+		themeFor(2).list(a[1], SplitRows(a[2]), a[3])
 		return 0
 	case "input":
-		answer, rc = uiInput(a[1], a[2] == "secret")
+		answer, rc = Input(a[1], a[2] == "secret")
 	case "confirm":
-		return uiConfirm(a[1])
-	case "rows", "pick", "default":
-		var ok bool
-		switch a[0] {
-		case "rows":
-			answer, ok = flow.valueRows(a[1], a[2])
-		case "pick":
-			answer, ok = flow.pickValue(a[1], a[2])
-		default:
-			f, _ := flow.l.readRaw(a[2])
-			answer, _, ok = flow.promptDefault(a[1], a[2], a[3], f["type"], f["base_url"], nil)
-		}
-		if !ok {
-			rc = 1
-		}
+		return Confirm(a[1])
 	default:
 		return 2
 	}
@@ -568,3 +558,23 @@ func (flow *verbFlow) uiVerb(args []string) int {
 	}
 	return rc
 }
+
+// isTTY is the terminal probe used by the picker.
+var isTTY = func(fd int) bool {
+	_, err := ioctlTermios(fd)
+	return err == nil
+}
+
+// List prints numbered choices and an optional footer without reading input.
+func List(title, rows, display, footer string) {
+	t := themeFor(2)
+	t.footer = footer
+	t.list(title, SplitRows(rows), display)
+	if footer != "" {
+		_, columns := TermSize()
+		fmt.Fprintln(os.Stderr, t.footLine(columns))
+	}
+}
+
+// Error prints a terminal-themed ccmorph diagnostic.
+func Error(msg string) { uiErr(themeFor(2), msg) }

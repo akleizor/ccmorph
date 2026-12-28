@@ -21,47 +21,69 @@ var probeOptions = []string{"--profile", "--model", "--check", "--deadline", "--
 // reads only gateway metadata and the catalogue; launch validation is separate.
 func (flow *contextProjector) probeVerb(args []string) int {
 	selection := probeSelection{opts: ctxwindow.DefaultOptions()}
-	if len(args) > 0 && interactive(args[0]) {
-		p, ok := flow.l.verbs().menuProfile()
-		if !ok {
-			return 1
-		}
-		selection.profiles, args = append(selection.profiles, p), args[1:]
-	} else if len(args) > 0 && !strings.HasPrefix(args[0], "--") {
-		if strings.HasPrefix(args[0], "-") {
-			return flow.l.verbs().badName("models probe", args[0])
-		}
-		selection.profiles, args = append(selection.profiles, args[0]), args[1:]
+	profiles, args, code, ok := probeInitialProfile(flow.env, args)
+	if !ok {
+		return code
 	}
-	if done, code := parseProbeOptions(flow.l, args, &selection); done {
+	selection.profiles = profiles
+	if done, code := parseProbeOptions(flow.env, args, &selection); done {
 		return code
 	}
 	profiles, models, opts := selection.profiles, selection.models, selection.opts
 	for _, p := range profiles {
-		if !flow.l.verbs().judgeProfile(p, "models probe") || flow.noModelList(p) {
+		if !flow.env.judgeProfile(p, "models probe") || flow.noModelList(p) {
 			return 1
 		}
 	}
-	opts.Only = make(map[string]bool, len(models))
-	for _, model := range models {
-		if model == "" || interactive(model) {
-			if len(profiles) == 0 {
-				return probeUsageError(flow.l, "--model -i needs a profile: ccmorph models probe <profile> --model -i")
-			}
-			picked, ok := flow.l.verbs().pickValue("model", profiles[len(profiles)-1])
-			if !ok {
-				return 1
-			}
-			model = picked
-		}
-		opts.Only[model] = true
+	only, code, ok := resolveProbeModels(flow.env, profiles, models)
+	if !ok {
+		return code
 	}
+	opts.Only = only
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
-	restore := holdEnv(append(flow.l.handoff(), "CCMORPH_STATE_DIR="+flow.l.dir), []string{"MODEL_WINDOW_PROFILE_CONF"})
+	restore := holdEnv(append(flow.env.handoff(), "CCMORPH_STATE_DIR="+flow.env.dir), []string{"MODEL_WINDOW_PROFILE_CONF"})
 	defer restore()
 	result := ctxwindow.ProbeAll(ctx, profiles, opts)
 	return result.Finish(ctx, selection.checkOnly, os.Stdout, os.Stderr)
+}
+
+func probeInitialProfile(l *runtimeEnv, args []string) ([]string, []string, int, bool) {
+	if len(args) == 0 {
+		return nil, args, 0, true
+	}
+	if interactive(args[0]) {
+		p, ok := (&configFlow{env: l}).menuProfile()
+		if !ok {
+			return nil, nil, 1, false
+		}
+		return []string{p}, args[1:], 0, true
+	}
+	if !strings.HasPrefix(args[0], "--") {
+		if strings.HasPrefix(args[0], "-") {
+			return nil, nil, l.badName("models probe", args[0]), false
+		}
+		return []string{args[0]}, args[1:], 0, true
+	}
+	return nil, args, 0, true
+}
+
+func resolveProbeModels(l *runtimeEnv, profiles, models []string) (map[string]bool, int, bool) {
+	only := make(map[string]bool, len(models))
+	for _, model := range models {
+		if model == "" || interactive(model) {
+			if len(profiles) == 0 {
+				return nil, probeUsageError(l, "--model -i needs a profile: ccmorph models probe <profile> --model -i"), false
+			}
+			picked, ok := (&configFlow{env: l}).pickValue("model", profiles[len(profiles)-1])
+			if !ok {
+				return nil, 1, false
+			}
+			model = picked
+		}
+		only[model] = true
+	}
+	return only, 0, true
 }
 
 type probeSelection struct {
@@ -70,7 +92,7 @@ type probeSelection struct {
 	checkOnly        bool
 }
 
-func probeUsageError(l *launcher, msg string) int {
+func probeUsageError(l *runtimeEnv, msg string) int {
 	fmt.Fprintln(os.Stderr, "usage: "+usageLine("models probe"))
 	fmt.Fprintln(os.Stderr, "Options and what they do: ccmorph models probe --help")
 	l.err("models probe: error: " + msg)
@@ -79,7 +101,7 @@ func probeUsageError(l *launcher, msg string) int {
 
 // parseProbeOptions stops at help or the first invalid argument, before any
 // profile or model validation.
-func parseProbeOptions(l *launcher, args []string, selection *probeSelection) (done bool, code int) {
+func parseProbeOptions(l *runtimeEnv, args []string, selection *probeSelection) (done bool, code int) {
 	for len(args) > 0 {
 		arg := args[0]
 		args = args[1:]
@@ -101,7 +123,7 @@ func parseProbeOptions(l *launcher, args []string, selection *probeSelection) (d
 				selection.checkOnly = true
 			}
 			if name == "--help" {
-				return true, l.verbs().usage("models probe")
+				return true, (&verbCLI{env: l}).usage("models probe")
 			}
 			continue
 		}
@@ -118,14 +140,14 @@ func parseProbeOptions(l *launcher, args []string, selection *probeSelection) (d
 	return false, 0
 }
 
-func probeOptionValue(l *launcher, name string, args []string) (string, []string, int) {
+func probeOptionValue(l *runtimeEnv, name string, args []string) (string, []string, int) {
 	if name == "--model" && len(args) == 0 {
 		return "-i", args, 0
 	}
 	// A single-dash profile spelling gets the same name error as
 	// the positional form. A following long option is not a value.
 	if name == "--profile" && len(args) > 0 && strings.HasPrefix(args[0], "-") && !strings.HasPrefix(args[0], "--") {
-		return "", nil, l.verbs().badName("models probe", args[0])
+		return "", nil, l.badName("models probe", args[0])
 	}
 	if len(args) == 0 || argparse.OptionLike(args[0]) && !(name == "--model" && interactive(args[0])) {
 		return "", nil, probeUsageError(l, "argument "+name+": expected one argument")
@@ -133,7 +155,7 @@ func probeOptionValue(l *launcher, name string, args []string) (string, []string
 	return args[0], args[1:], 0
 }
 
-func setProbeOption(l *launcher, selection *probeSelection, name, value string) int {
+func setProbeOption(l *runtimeEnv, selection *probeSelection, name, value string) int {
 	switch name {
 	case "--profile":
 		selection.profiles = append(selection.profiles, value)

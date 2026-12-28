@@ -426,9 +426,9 @@ func TestEnsureDaemonRunningSupervisedRestartAndStaleDrain(t *testing.T) {
 			}
 		})
 
-		sock, err := EnsureDaemonRunning("/nonexistent/core", state, filepath.Join(state, "profiles"))
+		sock, err := ensureDaemonRunning("/nonexistent/core", state, filepath.Join(state, "profiles"), desiredCoreIdentity("/nonexistent/core"), AmbientProxyFingerprint())
 		if err != nil || sock != DaemonSocketPath(state) {
-			t.Fatalf("EnsureDaemonRunning during supervised restart = (%q, %v)", sock, err)
+			t.Fatalf("ensureDaemonRunning during supervised restart = (%q, %v)", sock, err)
 		}
 	})
 
@@ -458,8 +458,8 @@ func TestEnsureDaemonRunningSupervisedRestartAndStaleDrain(t *testing.T) {
 		if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := EnsureDaemonRunning(script, state, filepath.Join(state, "profiles")); err == nil {
-			t.Fatal("expected EnsureDaemonRunning to fail after draining stale daemon and spawning exit-1 script")
+		if _, err := ensureDaemonRunning(script, state, filepath.Join(state, "profiles"), desiredCoreIdentity(script), AmbientProxyFingerprint()); err == nil {
+			t.Fatal("expected ensureDaemonRunning to fail after draining stale daemon and spawning exit-1 script")
 		}
 		if !drained.Load() {
 			t.Fatal("expected stale unsupervised daemon to be drained")
@@ -566,13 +566,13 @@ func TestDaemonEnsureRunningPassesLockFDToChild(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := EnsureDaemonRunning(script, state, profiles)
+	_, err := ensureDaemonRunning(script, state, profiles, desiredCoreIdentity(script), AmbientProxyFingerprint())
 	if err == nil {
-		t.Fatal("expected EnsureDaemonRunning to fail because fake-core exits 1")
+		t.Fatal("expected ensureDaemonRunning to fail because fake-core exits 1")
 	}
 	raw, readErr := os.ReadFile(outFile)
 	if readErr != nil {
-		t.Fatalf("fake-core did not write output: %v (EnsureDaemonRunning err=%v)", readErr, err)
+		t.Fatalf("fake-core did not write output: %v (ensureDaemonRunning err=%v)", readErr, err)
 	}
 	if got := strings.TrimSpace(string(raw)); got != "3:yes" {
 		t.Fatalf("child observed %q, want 3:yes", got)

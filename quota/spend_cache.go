@@ -40,6 +40,8 @@ func autoCompact(base string, at time.Time, limit int) (int, error) {
 // Tests of the live-folder cache disable maintenance; archive tests use the real compactor.
 var compactUsage = autoCompact
 
+type archiveObserver func(string)
+
 var logf = func(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "ccmorph quota: "+format+"\n", args...)
 }
@@ -65,7 +67,6 @@ var (
 	receiptsMarked func(dir string) // after the marks, before any receipt read
 	rowsDecoded    func(n int)      // counts raw and cached receipt rows
 	daysSwept      func()           // counts closed-day readability passes
-	archiveReads   func()           // counts archive generations loaded from disk
 )
 
 func countRows(n int) {
@@ -254,7 +255,7 @@ func dayCacheDirty(closed *dayMark, changed, partial bool, c dayFile, files map[
 
 // readIndexed is the one incremental read for flat, open and closed folders.
 // A closed hit needs the independently checked day mark, not just file marks.
-func readIndexed(dir, name string, closed *dayMark) (files map[string]seenFile, marks []fileMark, complete bool) {
+func (read archiveObserver) readIndexed(dir, name string, closed *dayMark) (files map[string]seenFile, marks []fileMark, complete bool) {
 	day := name != "flat"
 	state := indexedDayMark(dir, day, closed)
 	c := loadIndexedCache(name, day)
@@ -262,7 +263,7 @@ func readIndexed(dir, name string, closed *dayMark) (files map[string]seenFile, 
 		return c.Files, nil, true
 	}
 	old := c.Files
-	scan := scanSource(dir, day)
+	scan := read.scanSource(dir, day)
 	if !scan.ok {
 		return nil, nil, false
 	}
@@ -308,7 +309,7 @@ func (m *monthMemo) matches(dir string, month, today int64, days []dayMark, open
 
 // A base can answer without reading day indexes, but may only be written
 // after all three surfaces (closed, open and flat) were read whole (#545).
-func closedBase(dir string, days []dayMark, listed, readOK bool, month, today int64) (monthBase, bool) {
+func (read archiveObserver) closedBase(dir string, days []dayMark, listed, readOK bool, month, today int64) (monthBase, bool) {
 	if listed {
 		if c := loadCache[monthBase](monthBasePath()); c.By != nil && c.matches(dir, month, days) {
 			return c, readOK
@@ -325,7 +326,7 @@ func closedBase(dir string, days []dayMark, listed, readOK bool, month, today in
 			complete = false
 			continue
 		}
-		files, _, ok := readIndexed(day, d.Name, &mark)
+		files, _, ok := read.readIndexed(day, d.Name, &mark)
 		complete = complete && ok
 		mergeRows(rowsOf(files), month, today, nil, seen, c.By)
 	}
@@ -354,8 +355,12 @@ func sweepSpendCache(first, last string) {
 	}
 }
 
-// Share one read per store and local accounting window across concurrent profiles.
 func monthTallies(usageDir string, today time.Time) (map[string]tally, error) {
+	return archiveObserver(nil).monthTallies(usageDir, today)
+}
+
+// Share one read per store and local accounting window across concurrent profiles.
+func (read archiveObserver) monthTallies(usageDir string, today time.Time) (map[string]tally, error) {
 	monthStart := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, time.Local)
 	todayStart := time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, time.Local)
 	key := usageDir + "\x00" + monthStart.String() + "\x00" + todayStart.String()
@@ -372,7 +377,7 @@ func monthTallies(usageDir string, today time.Time) (map[string]tally, error) {
 	tallyMemo.inflight[key] = f
 	maintain := tallyMemo.key != key
 	tallyMemo.Unlock()
-	by, err := monthRead(key, maintain, usageDir, today, monthStart, todayStart)
+	by, err := read.monthRead(key, maintain, usageDir, today, monthStart, todayStart)
 	tallyMemo.Lock()
 	f.by, f.err = by, err
 	delete(tallyMemo.inflight, key)
@@ -383,10 +388,10 @@ func monthTallies(usageDir string, today time.Time) (map[string]tally, error) {
 
 // probeMonthMemo checks in-memory and on-disk month memos without decoding rows;
 // closed-day permissions are swept only on a hit.
-func probeMonthMemo(key, usageDir, first, last, openFrom string, monthUnix, todayUnix int64) (map[string]tally, bool) {
-	flat := scanSource(usageDir, false)
+func (read archiveObserver) probeMonthMemo(key, usageDir, first, last, openFrom string, monthUnix, todayUnix int64) (map[string]tally, bool) {
+	flat := read.scanSource(usageDir, false)
 	days, openNames, daysOK := dayMarks(usageDir, first, last, openFrom)
-	openState, openOK := openMarks(usageDir, openNames)
+	openState, openOK := read.openMarks(usageDir, openNames)
 	if !flat.ok || flat.partial || flat.marks == nil || !openOK || !daysOK {
 		return nil, false
 	}
@@ -407,12 +412,12 @@ func probeMonthMemo(key, usageDir, first, last, openFrom string, monthUnix, toda
 	return nil, false
 }
 
-func readOpenDays(usageDir string, openNames []string) ([]*spendRow, map[string][]fileMark, bool) {
+func (read archiveObserver) readOpenDays(usageDir string, openNames []string) ([]*spendRow, map[string][]fileMark, bool) {
 	var openRows []*spendRow
 	openState := make(map[string][]fileMark, len(openNames))
 	openRead := true
 	for _, name := range openNames {
-		files, marks, ok := readIndexed(filepath.Join(usageDir, name), name, nil)
+		files, marks, ok := read.readIndexed(filepath.Join(usageDir, name), name, nil)
 		openRows = append(openRows, rowsOf(files)...)
 		openState[name] = marks
 		openRead = openRead && ok
@@ -430,12 +435,7 @@ func finishIncompleteMonth(usageDir, first, last string, monthUnix, todayUnix in
 	return fallback, errUsageStoreUnreadable
 }
 
-func monthRead(key string, maintain bool, usageDir string, today, monthStart, todayStart time.Time) (map[string]tally, error) {
-	if archiveReads != nil {
-		loaded := paths.UsageArchiveLoaded
-		paths.UsageArchiveLoaded = func(string) { archiveReads() }
-		defer func() { paths.UsageArchiveLoaded = loaded }()
-	}
+func (read archiveObserver) monthRead(key string, maintain bool, usageDir string, today, monthStart, todayStart time.Time) (map[string]tally, error) {
 	if maintain {
 		_, cerr := compactUsage(usageDir, today, 1)
 		for _, e := range shim.CompactFailures(cerr) {
@@ -458,7 +458,7 @@ func monthRead(key string, maintain bool, usageDir string, today, monthStart, to
 	openFrom := paths.UsageOpenFrom(today)
 	monthUnix, todayUnix := monthStart.Unix(), todayStart.Unix()
 
-	if hit, ok := probeMonthMemo(key, usageDir, first, last, openFrom, monthUnix, todayUnix); ok {
+	if hit, ok := read.probeMonthMemo(key, usageDir, first, last, openFrom, monthUnix, todayUnix); ok {
 		return hit, nil
 	}
 
@@ -467,11 +467,11 @@ func monthRead(key string, maintain bool, usageDir string, today, monthStart, to
 	if beforeFlat != nil {
 		beforeFlat()
 	}
-	flatFiles, flatState, flatOK := readIndexed(usageDir, "flat", nil)
+	flatFiles, flatState, flatOK := read.readIndexed(usageDir, "flat", nil)
 	days, openNames, daysOK := dayMarks(usageDir, first, last, openFrom)
 	daysOK = daysReadable(usageDir, days) && daysOK
-	openRows, openState, openRead := readOpenDays(usageDir, openNames)
-	closed, complete := closedBase(usageDir, days, daysOK, flatOK && openRead, monthUnix, todayUnix)
+	openRows, openState, openRead := read.readOpenDays(usageDir, openNames)
+	closed, complete := read.closedBase(usageDir, days, daysOK, flatOK && openRead, monthUnix, todayUnix)
 	out := maps.Clone(closed.By)
 	seen := map[keyID]struct{}{}
 	base := decodeKeyIndex(closed.Keys)

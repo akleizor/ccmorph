@@ -39,7 +39,7 @@ func TestLegacyProfileVerbsAnswerUsage(t *testing.T) {
 			{verb, dir, "gone"},
 		} {
 			var out, errw bytes.Buffer
-			if got := Main(args, nil, &out, &errw); got != 2 {
+			if got := MainWithVerbs(args, nil, &out, &errw, nil); got != 2 {
 				t.Errorf("%v = %d, want 2", args, got)
 			}
 			if !strings.HasPrefix(errw.String(), "usage: ccmorph-core util") {
@@ -58,8 +58,8 @@ func TestLegacyProfileVerbsAnswerUsage(t *testing.T) {
 func TestRetiredInstallerUtilVerbsAreRejected(t *testing.T) {
 	t.Parallel()
 	for _, verb := range []string{"normalize-plugin-index", "compinit-runs", "fpath-bound"} {
-		if got := Main([]string{verb}, nil, io.Discard, io.Discard); got != 2 {
-			t.Errorf("Main(%q) = %d, want 2 (retired verb)", verb, got)
+		if got := MainWithVerbs([]string{verb}, nil, io.Discard, io.Discard, nil); got != 2 {
+			t.Errorf("MainWithVerbs(%q) = %d, want 2 (retired verb)", verb, got)
 		}
 	}
 }

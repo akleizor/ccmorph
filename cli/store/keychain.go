@@ -183,22 +183,15 @@ func keychainMoveFields(conf, name, path, old, text string, before map[string]st
 		}
 	}()
 	for i, line := range lines {
-		key, value, ok := strings.Cut(line, "=")
-		if !ok || (key != "api_key" && key != "token") || value == "" {
+		key, material, err := keychainMoveValue(name, old, line)
+		if err != nil {
+			return err
+		}
+		if key == "" {
 			continue
 		}
-		secret := value
-		var err error
 		if old != "" {
-			if value != keychainRef(old, key) {
-				continue
-			}
-			if secret, err = profile.KeychainGet(value); err != nil {
-				return fmt.Errorf("ccmorph: %s: %s is missing from the keychain", name, value)
-			}
-			replaced = append(replaced, value)
-		} else if strings.HasPrefix(value, "keychain:") {
-			continue
+			replaced = append(replaced, keychainRef(old, key))
 		}
 		if path == "" {
 			if path, err = profile.LoginKeychainPath(); err != nil {
@@ -206,7 +199,7 @@ func keychainMoveFields(conf, name, path, old, text string, before map[string]st
 			}
 		}
 		ref := "keychain:" + profile.LoginKeychainAccountPrefix + rand.Text() + "." + name + "." + key
-		if err := keychainPut(ref, secret, path); err != nil {
+		if err := keychainPut(ref, material, path); err != nil {
 			return fmt.Errorf("ccmorph: %s keeps its existing %s: %v", name, key, err)
 		}
 		created = append(created, ref)
@@ -231,4 +224,26 @@ func keychainMoveFields(conf, name, path, old, text string, before map[string]st
 		deleteKeychainItem(ref, "")
 	}
 	return nil
+}
+
+// keychainMoveValue identifies a credential to move and resolves an existing reference.
+func keychainMoveValue(name, old, line string) (string, string, error) {
+	key, value, ok := strings.Cut(line, "=")
+	if !ok || (key != "api_key" && key != "token") || value == "" {
+		return "", "", nil
+	}
+	if old == "" {
+		if strings.HasPrefix(value, "keychain:") {
+			return "", "", nil
+		}
+		return key, value, nil
+	}
+	if value != keychainRef(old, key) {
+		return "", "", nil
+	}
+	material, err := profile.KeychainGet(value)
+	if err != nil {
+		return "", "", fmt.Errorf("ccmorph: %s: %s is missing from the keychain", name, value)
+	}
+	return key, material, nil
 }

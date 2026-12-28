@@ -111,22 +111,8 @@ func edgeServes(record, route string) map[string]any {
 	if json.Unmarshal(b, &edge) != nil || edge == nil {
 		return nil
 	}
-	if r, ok := edge["route"]; ok {
-		if r != route {
-			return nil
-		}
-	} else {
-		names, err := os.ReadDir(filepath.Dir(record))
-		if err != nil {
-			return nil
-		}
-		found := false
-		for _, n := range names {
-			found = found || n.Name() == filepath.Base(record)
-		}
-		if !found {
-			return nil
-		}
+	if !edgeRecordMatches(edge, record, route) {
+		return nil
 	}
 	pid, ok1 := edge["pid"].(float64)
 	port, ok2 := edge["port"].(float64)
@@ -143,6 +129,22 @@ func edgeServes(record, route string) map[string]any {
 		return nil
 	}
 	return edge
+}
+
+func edgeRecordMatches(edge map[string]any, record, route string) bool {
+	if r, ok := edge["route"]; ok {
+		return r == route
+	}
+	names, err := os.ReadDir(filepath.Dir(record))
+	if err != nil {
+		return false
+	}
+	for _, n := range names {
+		if n.Name() == filepath.Base(record) {
+			return true
+		}
+	}
+	return false
 }
 
 // RouteEdge is route's shared edge under edges if it can serve now.

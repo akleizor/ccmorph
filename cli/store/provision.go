@@ -238,7 +238,7 @@ func provisionConfigJSON(profiles, name, cfg, kind, appCfg string, write, chmod 
 			if err != nil {
 				return err
 			}
-			ProfileJSONRead(cfg)
+			profileJSONRead(cfg)
 			data, write, chmod, err := configEdit(kind, appCfg, existing)
 			if err != nil {
 				return err
@@ -269,7 +269,7 @@ func provisionClaudeJSON(profiles, name, claudeJSON, kind string, seeds []string
 		if err != nil {
 			return err
 		}
-		ProfileJSONRead(claudeJSON)
+		profileJSONRead(claudeJSON)
 		data, write, err := claudeJSONEdit(kind, seeds, existing)
 		if err != nil {
 			return err

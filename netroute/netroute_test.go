@@ -177,14 +177,11 @@ func TestGenericClientExemptionsStillRouteDirect(t *testing.T) {
 	t.Setenv("NO_PROXY", "gateway.lan")
 	t.Setenv("no_proxy", "")
 
-	if got, err := Env(urlOf(t, "https://gateway.lan/v1/models")); err != nil || got != nil {
-		t.Fatalf("Env(NO_PROXY-listed host) = (%v, %v), want a direct dial", got, err)
+	if got, err := EnvProxy(reqOf(t, "http://127.0.0.1:4000/v1/models")); err != nil || got != nil {
+		t.Fatalf("EnvProxy(loopback) = (%v, %v), want a direct dial", got, err)
 	}
-	if got, err := Env(urlOf(t, "http://127.0.0.1:4000/v1/models")); err != nil || got != nil {
-		t.Fatalf("Env(loopback) = (%v, %v), want a direct dial", got, err)
-	}
-	if got, err := Env(urlOf(t, "https://other.lan/v1/models")); err != nil || got == nil || got.String() != "http://ambient.test:3128" {
-		t.Fatalf("Env(other host) = (%v, %v), want the ambient proxy", got, err)
+	if got, err := EnvProxy(reqOf(t, "https://other.lan/v1/models")); err != nil || got == nil || got.String() != "http://ambient.test:3128" {
+		t.Fatalf("EnvProxy(other host) = (%v, %v), want the ambient proxy", got, err)
 	}
 	if got, err := EnvProxy(reqOf(t, "https://gateway.lan/v1/models")); err != nil || got != nil {
 		t.Fatalf("EnvProxy(NO_PROXY-listed host) = (%v, %v), want a direct dial", got, err)
@@ -433,9 +430,6 @@ func TestNilAndSchemeEdgeCases(t *testing.T) {
 	}
 	if got, err := Proxy(via, &http.Request{}); got != nil || err != nil {
 		t.Errorf("Proxy(via, empty req) = (%v, %v), want (nil, nil)", got, err)
-	}
-	if got, err := Env(nil); got != nil || err != nil {
-		t.Errorf("Env(nil) = (%v, %v), want (nil, nil)", got, err)
 	}
 	if got, err := EnvProxy(nil); got != nil || err != nil {
 		t.Errorf("EnvProxy(nil) = (%v, %v), want (nil, nil)", got, err)

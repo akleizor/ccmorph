@@ -45,14 +45,17 @@ type daemonServer struct {
 }
 
 func newDaemonServer(stateDir, profileDirs string, supervised bool, logf func(string, ...any)) *daemonServer {
-	return &daemonServer{Server: gatewayd.NewServer(stateDir, profileDirs, supervised, logf)}
-}
-
-func (d *daemonServer) StartControl() error {
-	if d.startInst != nil {
-		d.Server.SetStartInst(d.startInst)
-	}
-	return d.Server.StartControl()
+	d := &daemonServer{}
+	d.Server = gatewayd.NewServer(gatewayd.ServerConfig{
+		StateDir: stateDir, ProfileDirs: profileDirs, Supervised: supervised, Logf: logf,
+		StartInst: func(opts adapter.InstanceOptions) (*adapter.Instance, error) {
+			if d.startInst != nil {
+				return d.startInst(opts)
+			}
+			return adapter.StartInstance(opts)
+		},
+	})
+	return d
 }
 
 func (d *daemonServer) acquireProfile(name, model, role string, launcherPID int) (uint64, string, error) {

@@ -17,7 +17,7 @@ func TestHazardRecordAndTheFallbackAgree(t *testing.T) {
 	os.WriteFile(conf, []byte("type=proxy\ncontext_window.roomy=1000000\ncontext_window.kimi-k3=40000"), 0o600)
 	os.WriteFile(layer, []byte(`{"availableModels":["roomy","kimi-k3"]}`), 0o600)
 	var fromRecord string
-	for _, r := range LaunchDiagnostics(DiagIn{Paths: []string{layer}, ProfileConf: conf, Profile: "gw", PolicyPct: "75", Budget: "1000000", Hazard: true, Withheld: true}) {
+	for _, r := range LaunchDiagnostics(DiagIn{Source: DiagSource{Paths: []string{layer}, ProfileConf: conf, Profile: "gw"}, PolicyPct: "75", Budget: "1000000", Hazard: true, Withheld: true}) {
 		if r.Kind == "hazard" {
 			fromRecord = r.Text
 		}
@@ -47,7 +47,7 @@ func TestHazardRecordAndTheFallbackAgree(t *testing.T) {
 func TestTheWarningAndTheSetAgreeAModelWalledAtItsTriggerIsSafe(t *testing.T) {
 	conf, set := hazardWorld(t, "claude-edge=28999 claude-under=28998", `{"availableModels":["claude-edge","claude-under"]}`)
 	surfaces := []struct{ name, text string }{
-		{"the unsafe warning", unsafeText(DiagIn{Profile: "gw", ProfileConf: conf, Settings: set, PctInEnv: true, EnvPct: "29", Budget: "120000"})},
+		{"the unsafe warning", unsafeText(DiagIn{Source: DiagSource{Profile: "gw", ProfileConf: conf, Settings: set}, PctInEnv: true, EnvPct: "29", Budget: "120000"})},
 		{"the hazard set", hazardNames(t, HazardIn{Profile: "gw", Budget: "120000", Sources: []string{set}, PctRaw: "29", Conf: conf, PctInEnv: true})},
 	}
 	for _, s := range surfaces {

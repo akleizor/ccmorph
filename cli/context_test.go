@@ -7,6 +7,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/profile"
 )
 
@@ -141,8 +142,8 @@ func TestTheUnlistedModelWarningNeverCutsAWordAtEightyColumns(t *testing.T) {
 		t.Fatalf("a 140-cell warning must wrap at 80 columns: %q", wrapped)
 	}
 	for _, line := range wrapped {
-		if cells(line) > 80 {
-			t.Errorf("line of %d cells: %q", cells(line), line)
+		if ui.Cells(line) > 80 {
+			t.Errorf("line of %d cells: %q", ui.Cells(line), line)
 		}
 	}
 	if got, want := strings.Join(strings.Fields(strings.Join(wrapped, "\n")), " "),
@@ -261,11 +262,12 @@ func TestProbeNudgeStartsOnlyAnExecutableCore(t *testing.T) {
 			t.Fatal(err)
 		}
 		l := &launcher{libexec: dir, logPath: filepath.Join(dir, "launch.log"), launcherPID: os.Getpid()}
-		l.ctx().probeNudge("p")
+		session := l.runner()
+		session.startProbe("p")
 		l.mu.Lock()
-		n := len(l.cache.probes)
+		n := len(l.run.probes)
 		l.mu.Unlock()
-		l.ctx().awaitProbes()
+		session.awaitProbes()
 		return n
 	}
 	if n := probesWith(t, 0o644); n != 0 {

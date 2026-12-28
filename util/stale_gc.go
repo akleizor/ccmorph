@@ -261,15 +261,7 @@ func (g *gcSweep) reapLaunchArtifacts(overlays, bridges []string, bridgeLive fun
 		}
 	}
 	if bridgeLive == nil {
-		bridgeLive = func(lines []string, d string) bool {
-			needle := filepath.Join(d, "config.yaml")
-			for _, line := range lines {
-				if strings.Contains(line, needle) {
-					return true
-				}
-			}
-			return false
-		}
+		bridgeLive = bridgeCommandLive
 	}
 	for _, d := range bridges {
 		// Each driver must recognize its live scratch directory (#1550).
@@ -277,6 +269,16 @@ func (g *gcSweep) reapLaunchArtifacts(overlays, bridges []string, bridgeLive fun
 			_ = os.RemoveAll(d)
 		}
 	}
+}
+
+func bridgeCommandLive(lines []string, d string) bool {
+	needle := filepath.Join(d, "config.yaml")
+	for _, line := range lines {
+		if strings.Contains(line, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func scanGCCommands() (rawCommands string, lines []string, known bool) {

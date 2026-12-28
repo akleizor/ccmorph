@@ -37,13 +37,17 @@ type Option struct {
 	Class   string `json:"class"`
 	Effort  string `json:"effort"`
 	Label
-	Lambda         float64 `json:"lambda"`
-	Runway         float64 `json:"runway"`
-	Window         string  `json:"runway_window,omitempty"`
-	Cost           float64 `json:"expected_cost"`
-	Score          float64 `json:"benchmark_score,omitempty"`
-	Warm           bool    `json:"warm"`
-	Samples        int     `json:"observations"`
+	Lambda  float64 `json:"lambda"`
+	Runway  float64 `json:"runway"`
+	Window  string  `json:"runway_window,omitempty"`
+	Cost    float64 `json:"expected_cost"`
+	Score   float64 `json:"benchmark_score,omitempty"`
+	Warm    bool    `json:"warm"`
+	Samples int     `json:"observations"`
+	routeDetails
+}
+
+type routeDetails struct {
 	aliases        []string
 	kind           string
 	spent          bool
@@ -395,17 +399,24 @@ func (o *Option) price(c Config, r Request, cost float64) {
 		wait += .25
 		cost += 1.25 * o.in * task[2].estimate(all[2], 50000) / 1e6
 	}
-	q := .5
-	if gap := level(r.tier) - level(o.Tier); o.Tier != "" && gap > 0 {
-		q = 1 / float64(2+gap)
-	} else if o.rank == 0 {
-		q = .75
-	} else if o.rank == 1 {
-		q = 2.0 / 3
-	}
-	o.Cost = (o.Lambda*cost + cmp.Or(c.TimeValue, TimeValue)*wait) / q
+	o.Cost = (o.Lambda*cost + cmp.Or(c.TimeValue, TimeValue)*wait) / o.quality(r.tier)
 	o.bonus = math.Sqrt(2 * math.Log(float64(len(r.history)+2)) / float64(o.Samples+1))
 }
+
+func (o Option) quality(taskTier string) float64 {
+	if gap := level(taskTier) - level(o.Tier); o.Tier != "" && gap > 0 {
+		return 1 / float64(2+gap)
+	}
+	switch o.rank {
+	case 0:
+		return .75
+	case 1:
+		return 2.0 / 3
+	default:
+		return .5
+	}
+}
+
 func position(order []string, v string) int {
 	if i := slices.Index(order, v); i >= 0 {
 		return i

@@ -37,12 +37,16 @@ func servedClass(override string, f map[string]string) string {
 }
 
 type Request struct {
-	prompt, domain, tier, lang, effort, ruler        string
-	profile, model, family, home, homeModel          string
-	fullPin, edge, native, preview, refresh, noJudge bool
-	maxTier                                          string
-	exclude                                          map[string]bool
+	prompt, domain, tier, lang, effort, ruler string
+	profile, model, family, home, homeModel   string
+	requestMode
+	maxTier string
+	exclude map[string]bool
 	snapshot
+}
+
+type requestMode struct {
+	fullPin, edge, native, preview, refresh, noJudge bool
 }
 
 func (o Option) key() string { return o.Profile + "/" + o.Model }
@@ -80,10 +84,9 @@ func staticDrop(c Config, r Request, o *Option) string {
 	switch {
 	case !slices.Contains([]string{"sub", "token", "proxy", "apikey", "provider"}, o.kind):
 		return "unsupported profile"
-	case r.exclude[o.key()] || e.GatewayProbeError != nil && e.GatewayProbeError.Status == 401,
-		strings.Contains(e.Error, "401") || strings.Contains(e.Error, "not signed in") || quota.BalanceDepleted(e.Balance):
+	case r.exclude[o.key()] || quotaUnavailable(e):
 		return "unavailable"
-	case r.state[o.Profile].Until > r.now || r.state[o.key()].Until > r.now || r.state[o.key()+"/"+o.Effort].Until > r.now:
+	case r.backingOff(*o):
 		return "backoff"
 	case o.spent:
 		return "spent"
@@ -99,6 +102,16 @@ func staticDrop(c Config, r Request, o *Option) string {
 		return "advisor only"
 	}
 	return ""
+}
+
+func (r Request) backingOff(o Option) bool {
+	key := o.key()
+	return r.state[o.Profile].Until > r.now || r.state[key].Until > r.now || r.state[key+"/"+o.Effort].Until > r.now
+}
+
+func quotaUnavailable(e quota.Entry) bool {
+	return e.GatewayProbeError != nil && e.GatewayProbeError.Status == 401 ||
+		strings.Contains(e.Error, "401") || strings.Contains(e.Error, "not signed in") || quota.BalanceDepleted(e.Balance)
 }
 
 func eligibleForLabel(c Config, r Request, o Option) bool {

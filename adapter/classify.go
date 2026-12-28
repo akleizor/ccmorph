@@ -272,15 +272,6 @@ func classifyWith(ctx context.Context, base, key, cache, required string, auto b
 	return classifyContext(ctx, base, key, cache, required, auto, listing, fallback)
 }
 
-// classify returns every model's row, probing the ones never seen on this
-// endpoint. A selected-model launch takes the cached fast path before touching
-// inventory or the lock. The whole load-probe-write is serialized on a per-cache
-// lock, which is an optimisation and never a precondition: if it cannot be
-// opened the work is done unlocked, because losing the launch costs the session.
-func classify(base, key, cache, required string, auto bool) ([]Row, error) {
-	return classifyWith(context.Background(), base, key, cache, required, auto, nil, &classifyFallback)
-}
-
 func classifyContext(ctx context.Context, base, key, cache, required string, auto bool, listing []any, fallback *error) ([]Row, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -304,27 +295,7 @@ func classifyContext(ctx context.Context, base, key, cache, required string, aut
 	announced := false
 	for syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 		if !time.Now().Before(deadline) {
-			cached := cachedRows(base, cache)
-			// A selected model waits for ITS OWN row, not merely for any cache --
-			// and a row the gateway refused is not one worth waiting for (#375).
-			if required != "" {
-				found := false
-				for _, r := range cached {
-					found = found || (r.Model == required && !unsettled(r))
-				}
-				if !found {
-					return nil, classifyFatalError{msg: fmt.Sprintf("another classification of %s has held the lock for %ds and %s is still not cached; retry after the active check finishes",
-						profile.RedactURL(base), int(lockWait.Seconds()), shim.PyRepr(required))}
-				}
-			}
-			if len(cached) > 0 {
-				logf("another classification of %s still running after %ds; using %d cached row(s)",
-					profile.RedactURL(base), int(lockWait.Seconds()), len(cached))
-				sortRows(cached)
-				return cached, nil
-			}
-			return nil, classifyFatalError{msg: fmt.Sprintf("another classification of %s has held the lock for %ds and nothing is cached yet; retry after the active check finishes",
-				profile.RedactURL(base), int(lockWait.Seconds()))}
+			return classificationLockTimeout(base, cache, required)
 		}
 		if !announced {
 			logf("waiting for an in-flight classification of %s (up to %ds)", profile.RedactURL(base), int(lockWait.Seconds()))
@@ -337,6 +308,30 @@ func classifyContext(ctx context.Context, base, key, cache, required string, aut
 		}
 	}
 	return classifyLockedContext(ctx, base, key, cache, required, auto, listing, fallback)
+}
+
+func classificationLockTimeout(base, cache, required string) ([]Row, error) {
+	cached := cachedRows(base, cache)
+	// A selected model waits for ITS OWN row, not merely for any cache --
+	// and a row the gateway refused is not one worth waiting for (#375).
+	if required != "" {
+		found := false
+		for _, r := range cached {
+			found = found || (r.Model == required && !unsettled(r))
+		}
+		if !found {
+			return nil, classifyFatalError{msg: fmt.Sprintf("another classification of %s has held the lock for %ds and %s is still not cached; retry after the active check finishes",
+				profile.RedactURL(base), int(lockWait.Seconds()), shim.PyRepr(required))}
+		}
+	}
+	if len(cached) > 0 {
+		logf("another classification of %s still running after %ds; using %d cached row(s)",
+			profile.RedactURL(base), int(lockWait.Seconds()), len(cached))
+		sortRows(cached)
+		return cached, nil
+	}
+	return nil, classifyFatalError{msg: fmt.Sprintf("another classification of %s has held the lock for %ds and nothing is cached yet; retry after the active check finishes",
+		profile.RedactURL(base), int(lockWait.Seconds()))}
 }
 
 // autoVerdictContext answers one fresh model's protocol for the auto sweep from
@@ -389,28 +384,12 @@ func classifyLockedContext(ctx context.Context, base, key, cache, required strin
 		applyProbeResult := func(r Row) { known[r.Model] = mergeProbeRow(known[r.Model], r, auto) }
 		if required != "" {
 			row := one(required)
-			// A key the endpoint rejected is not a verdict about the model: the
-			// refusal reaches the ready-file reader as its true cause, never a
-			// model-unusable death that names no repair (#374).
-			if auto && row.Dialect == "unusable" && (row.Status == 401 || row.Status == 403) {
-				return nil, refusingStatus{row.Status}
+			if err := classificationAuthError(row, auto); err != nil {
+				return nil, err
 			}
 			applyProbeResult(row)
 		} else {
-			results := make([]Row, len(fresh))
-			sem := make(chan struct{}, jobs)
-			var wg sync.WaitGroup
-			for i, m := range fresh {
-				wg.Add(1)
-				sem <- struct{}{}
-				go func() {
-					defer wg.Done()
-					defer func() { <-sem }()
-					results[i] = one(m)
-				}()
-			}
-			wg.Wait()
-			for _, r := range results {
+			for _, r := range probeClassificationBatch(fresh, one) {
 				applyProbeResult(r)
 			}
 		}
@@ -433,6 +412,33 @@ func classifyLockedContext(ctx context.Context, base, key, cache, required strin
 		return nil, err
 	}
 	return rows, nil
+}
+
+func classificationAuthError(row Row, auto bool) error {
+	// A key the endpoint rejected is not a verdict about the model: the
+	// refusal reaches the ready-file reader as its true cause, never a
+	// model-unusable death that names no repair (#374).
+	if auto && row.Dialect == "unusable" && (row.Status == 401 || row.Status == 403) {
+		return refusingStatus{row.Status}
+	}
+	return nil
+}
+
+func probeClassificationBatch(fresh []string, one func(string) Row) []Row {
+	results := make([]Row, len(fresh))
+	sem := make(chan struct{}, jobs)
+	var wg sync.WaitGroup
+	for i, m := range fresh {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			results[i] = one(m)
+		}()
+	}
+	wg.Wait()
+	return results
 }
 
 func settledClassificationRows(cached []Row) map[string]Row {

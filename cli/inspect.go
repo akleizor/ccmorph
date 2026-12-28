@@ -2,13 +2,14 @@ package cli
 
 import (
 	"fmt"
-	"github.com/akleizor/ccmorph/cli/ops"
-	"github.com/akleizor/ccmorph/cli/store"
-	"github.com/akleizor/ccmorph/ctxwindow"
-	"github.com/akleizor/ccmorph/util/bridge"
 	"strings"
 
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
+	"github.com/akleizor/ccmorph/cli/ui"
+	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 // grid is _ccm_grid: a label column of width w, wrapping a long label onto its own line.
@@ -22,32 +23,32 @@ func grid(w int, label, value string) {
 
 // inspect is `ccmorph inspect [profile|-i]`: what a profile launches as, each
 // value named with its source.
-func (flow *verbFlow) inspect(args []string) int {
-	active := flow.active()
+func (flow *verbCLI) inspect(args []string) int {
+	active := flow.env.active()
 	name := active
 	if len(args) > 0 {
 		name = args[0]
 	}
-	if !flow.requireProfile(&name, "inspect") {
+	if !(&configFlow{env: flow.env}).requireProfile(&name, "inspect") {
 		return 1
 	}
 	// The zsh read the conf alone and validated nothing: inspect is the
 	// read-only view a broken profile is diagnosed from, so it must show the
 	// conf `list` shows. Validation stays at launch and hop.
-	f, ok := flow.l.readRaw(name)
+	f, ok := flow.env.readRaw(name)
 	if !ok {
 		return 1
 	}
-	printInspectHeader(flow.l, name, active, f)
-	model, ok := printInspectDefaults(flow.l, name, f)
-	if !ok || !printInspectWindow(flow.l, name, model, f) {
+	printInspectHeader(flow.env, name, active, f)
+	model, ok := printInspectDefaults(flow.env, name, f)
+	if !ok || !printInspectWindow(flow.env, name, model, f) {
 		return 1
 	}
-	printInspectLaunch(flow.l, model, f)
+	printInspectLaunch(flow.env, model, f)
 	return 0
 }
 
-func printInspectHeader(l *launcher, name, active string, f map[string]string) {
+func printInspectHeader(l *runtimeEnv, name, active string, f map[string]string) {
 	typ, base, tag := f["type"], f["base_url"], f["tag"]
 	head := l.colors.bold + name + l.colors.reset + "  " + l.colors.dim + profile.KindLabel(typ, f["provider"])
 	if tag != "" {
@@ -68,7 +69,7 @@ func printInspectHeader(l *launcher, name, active string, f map[string]string) {
 	}
 }
 
-func printInspectDefaults(l *launcher, name string, f map[string]string) (string, bool) {
+func printInspectDefaults(l *runtimeEnv, name string, f map[string]string) (string, bool) {
 	typ, base := f["type"], f["base_url"]
 	// The conf's own model= line, already read above, is the row's value. The
 	// store is asked only when the conf is silent, because its get reads a
@@ -84,16 +85,16 @@ func printInspectDefaults(l *launcher, name string, f map[string]string) (string
 	}
 	from := ""
 	if model != "" {
-		from = l.verbs().modelOrigin(name) // #862: this profile's, or ~/.claude/settings.json's
+		from = l.modelOrigin(name) // #862: this profile's, or ~/.claude/settings.json's
 	}
 	if model != "" {
 		grid(10, "model", model+"  "+l.colors.dim+from+l.colors.reset)
 	} else if ops.Maskable(typ, base) {
 		// A gateway with no saved model is asked which one at every launch —
 		// the picker opens on a plain run too, so Claude Code never chooses (#360).
-		grid(10, "model", l.colors.dim+"— none saved; "+unsavedModelWords(typ, base)+l.colors.reset)
+		grid(10, "model", l.colors.dim+"— none saved; "+ui.UnsavedModelWords(ops.Maskable(typ, base))+l.colors.reset)
 	} else {
-		grid(10, "model", l.colors.dim+"— "+unsavedModelWords(typ, base)+l.colors.reset)
+		grid(10, "model", l.colors.dim+"— "+ui.UnsavedModelWords(ops.Maskable(typ, base))+l.colors.reset)
 	}
 
 	effort, rc := l.configStore("get", name, "effort")
@@ -103,7 +104,7 @@ func printInspectDefaults(l *launcher, name string, f map[string]string) (string
 	if effort != "" {
 		grid(10, "effort", effort+"  "+l.colors.dim+"profile default"+l.colors.reset)
 	} else {
-		grid(10, "effort", l.colors.dim+"— "+unsavedEffortWords+l.colors.reset)
+		grid(10, "effort", l.colors.dim+"— "+ui.UnsavedEffortWords+l.colors.reset)
 	}
 	if ms, rc := l.configStore("model-settings", name, ""); rc == 0 {
 		for _, r := range store.EffortRows(ms) {
@@ -118,7 +119,7 @@ func printInspectDefaults(l *launcher, name string, f map[string]string) (string
 	return model, true
 }
 
-func printInspectWindow(l *launcher, name, model string, f map[string]string) bool {
+func printInspectWindow(l *runtimeEnv, name, model string, f map[string]string) bool {
 	// Window only when it is a probed fact about a routed model: an unprobed
 	// default is not reported as though it were measured.
 	if model == "" || (f["type"] != "apikey" && f["type"] != "provider") {
@@ -131,13 +132,13 @@ func printInspectWindow(l *launcher, name, model string, f map[string]string) bo
 	// is the window this line shows, named by its key: the count `ccmorph
 	// context` answers (#372).
 	if !manual {
-		rec := l.runner().modelWindow(name, model)
+		rec := modelWindow(l, name, model)
 		if !rec.Unprobed {
 			n, source = rec.Window, windowLabel(rec)
 		}
 	}
 	if n > 0 {
-		pct, ok := l.verbs().effectivePct(name, f["env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"])
+		pct, ok := (&verbCLI{env: l}).effectivePct(name, f["env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"])
 		if !ok {
 			return false
 		}
@@ -148,7 +149,7 @@ func printInspectWindow(l *launcher, name, model string, f map[string]string) bo
 	return true
 }
 
-func printInspectLaunch(l *launcher, model string, f map[string]string) {
+func printInspectLaunch(l *runtimeEnv, model string, f map[string]string) {
 	typ, base := f["type"], f["base_url"]
 	if _, native := nativeBase(base); native {
 		grid(10, "protocol", "native Anthropic")
@@ -192,14 +193,14 @@ func printInspectLaunch(l *launcher, model string, f map[string]string) {
 	} else {
 		// The same words the model row above reads (#381): what a launch of
 		// this profile does with no model saved.
-		fmt.Println("  " + l.colors.dim + "launches as" + l.colors.reset + "  claude " + l.colors.dim + "(" + unsavedModelWords(typ, base) + ")" + l.colors.reset)
+		fmt.Println("  " + l.colors.dim + "launches as" + l.colors.reset + "  claude " + l.colors.dim + "(" + ui.UnsavedModelWords(ops.Maskable(typ, base)) + ")" + l.colors.reset)
 	}
 }
 
 // effectivePct is _ccm_effective_compaction_percent.
-func (flow *verbFlow) effectivePct(name, conf string) (string, bool) {
-	if v, ok := ops.EffectivePct(conf, flow.l.settingsSources(name)); ok {
+func (flow *verbCLI) effectivePct(name, conf string) (string, bool) {
+	if v, ok := ops.EffectivePct(conf, flow.env.settingsSources(name)); ok {
 		return v, true
 	}
-	return flow.l.ctx().compactionPercent()
+	return (&contextProjector{env: flow.env}).compactionPercent()
 }

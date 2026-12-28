@@ -196,14 +196,10 @@ func classifyRoutes(ctx context.Context, c Config, r *Request) error {
 		if hit.Until > r.now || hit.Label == nil && r.routes[i].Tier != "" {
 			continue
 		}
-		var l Label
-		if err := ask(ctx, c, "model", o.Model, &l); err != nil {
-			return cmp.Or(ctx.Err(), invalid)
+		rec, err := classifyRoute(ctx, c, o.Model, r.now)
+		if err != nil {
+			return err
 		}
-		if level(l.Tier) < 0 {
-			return cmp.Or(ctx.Err(), invalid)
-		}
-		rec := record{Until: r.now + week, Label: &l}
 		r.state[key] = rec
 		dirty[key] = rec
 		r.routes[i].Label = labels(c, o, r.state)
@@ -215,6 +211,14 @@ func classifyRoutes(ctx context.Context, c Config, r *Request) error {
 		})
 	}
 	return nil
+}
+
+func classifyRoute(ctx context.Context, c Config, model string, now int64) (record, error) {
+	var l Label
+	if err := ask(ctx, c, "model", model, &l); err != nil || level(l.Tier) < 0 {
+		return record{}, cmp.Or(ctx.Err(), invalid)
+	}
+	return record{Until: now + week, Label: &l}, nil
 }
 
 func classifyTask(ctx context.Context, c Config, r *Request) error {
@@ -275,9 +279,9 @@ func decideWithFallback(ctx context.Context, c Config, r *Request, judgeOn bool)
 	return d, err
 }
 
-// Resolve freezes all external inputs before ranking. Explicit hints do not
+// resolve freezes all external inputs before ranking. Explicit hints do not
 // need a task classifier. Stored judgments never replace operator labels.
-func Resolve(ctx context.Context, c Config, r *Request) (Decision, error) {
+func (rt routerRuntime) resolve(ctx context.Context, c Config, r *Request) (Decision, error) {
 	if err := ctx.Err(); err != nil {
 		return Decision{}, err
 	}
@@ -291,7 +295,7 @@ func Resolve(ctx context.Context, c Config, r *Request) (Decision, error) {
 	if err := normalizeRequest(r); err != nil {
 		return Decision{}, err
 	}
-	s, err := inventoryContext(ctx, c, *r, now)
+	s, err := rt.inventoryContext(ctx, c, *r, now)
 	if err != nil {
 		return Decision{}, err
 	}

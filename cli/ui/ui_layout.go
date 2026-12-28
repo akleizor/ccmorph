@@ -1,4 +1,4 @@
-package cli
+package ui
 
 import (
 	"bytes"
@@ -11,7 +11,7 @@ import (
 	"unicode/utf8"
 )
 
-func rgb(hex string) string {
+func RGB(hex string) string {
 	r, _ := strconv.ParseUint(hex[0:2], 16, 8)
 	g, _ := strconv.ParseUint(hex[2:4], 16, 8)
 	b, _ := strconv.ParseUint(hex[4:6], 16, 8)
@@ -23,14 +23,14 @@ func themeFor(fd int) uiTheme {
 	if !isTTY(fd) || os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
 		return uiTheme{}
 	}
-	return uiTheme{bold: "\033[1m", dim: "\033[2m", reset: "\033[0m", accent: rgb("d77757"),
-		focus: rgb("b1b9f9"), gray: rgb("999999"), red: rgb("ff6b80")}
+	return uiTheme{bold: "\033[1m", dim: "\033[2m", reset: "\033[0m", accent: RGB("d77757"),
+		focus: RGB("b1b9f9"), gray: RGB("999999"), red: RGB("ff6b80")}
 }
 
 func uiErr(t uiTheme, msg string) { fmt.Fprintf(os.Stderr, "%sccmorph:%s %s\n", t.red, t.reset, msg) }
 
-// cells counts terminal columns, including wide CJK and zero-width marks.
-func cells(s string) int {
+// Cells counts terminal columns, including wide CJK and zero-width marks.
+func Cells(s string) int {
 	n := 0
 	for _, r := range s {
 		n += runeCells(r)
@@ -59,16 +59,16 @@ func noCntrl(s string) string {
 	}, s)
 }
 
-// fit is _ccm_ui_fit: cut to width cells with an ellipsis. The cut lands on a
+// Fit is _ccm_ui_fit: cut to width Cells with an ellipsis. The cut lands on a
 // whole word when one fits before the width (#369), so a row never ends in
 // half a word; a single long word still hard-cuts, and the space before the
 // ellipsis stays.
-func fit(s string, width int) string {
+func Fit(s string, width int) string {
 	s = noCntrl(s)
 	if width < 1 {
 		return ""
 	}
-	n := cells(s)
+	n := Cells(s)
 	if n <= width {
 		return s
 	}
@@ -92,7 +92,7 @@ func visible(row, display string) string {
 	return row
 }
 
-func rowID(row string) string {
+func RowID(row string) string {
 	if i := strings.IndexByte(row, '\t'); i >= 0 {
 		return row[:i]
 	}
@@ -102,34 +102,34 @@ func rowID(row string) string {
 func labelWidth(rows []string, display string) int {
 	w := 0
 	for _, r := range rows {
-		if c := cells(noCntrl(rowID(visible(r, display)))); c > w {
+		if c := Cells(noCntrl(RowID(visible(r, display)))); c > w {
 			w = c
 		}
 	}
 	return w
 }
 
-// columnWidth is a label column's width in a row of room cells: the widest
+// columnWidth is a label column's width in a row of room Cells: the widest
 // label, unless one outlier would take more than the row's half — the
-// description beside it must still fit, so only the outlier is cut (#385).
+// description beside it must still Fit, so only the outlier is cut (#385).
 func columnWidth(widest, room int) int {
 	return min(widest, max(1, (room-uiGap)/2))
 }
 
 // typedLines is how many terminal lines an answered prompt's last line
-// occupies: "❯ " plus ECHOED cells, wrapping at COLUMNS. Reaching the last
+// occupies: "❯ " plus ECHOED Cells, wrapping at COLUMNS. Reaching the last
 // column is not a wrap — the next character is — so folding the question
 // away erases every line the answer touched (#361).
 func typedLines(echoed, columns int) int {
 	return (1+echoed)/columns + 1
 }
 
-// termSize is _ccm_ui_size: rows, columns of stderr's terminal.
-func termSize() (int, int) {
+// TermSize is _ccm_ui_size: rows, columns of stderr's terminal.
+func TermSize() (int, int) {
 	if !isTTY(2) {
 		return 24, 32767
 	}
-	r, c := winsize(2)
+	r, c := WindowSize(2)
 	if r < 1 {
 		r = 24
 	}
@@ -140,10 +140,10 @@ func termSize() (int, int) {
 }
 
 func (t uiTheme) heading(title string, columns int) string {
-	return uiMargin + t.accent + t.bold + fit(title, columns-len(uiMargin)) + t.reset
+	return uiMargin + t.accent + t.bold + Fit(title, columns-len(uiMargin)) + t.reset
 }
 
-// wrapDetail breaks a row's detail into lines of at most width cells, at a
+// wrapDetail breaks a row's detail into lines of at most width Cells, at a
 // word boundary when one fits, so a narrow menu can show every word instead of
 // cutting the method, the side effect or the account away.
 func wrapDetail(s string, width int) []string {
@@ -153,7 +153,7 @@ func wrapDetail(s string, width int) []string {
 	}
 	width = max(1, width)
 	var out []string
-	for cells(s) > width {
+	for Cells(s) > width {
 		end, space, used := 0, -1, 0
 		for i, r := range s {
 			w := runeCells(r)
@@ -211,7 +211,7 @@ func visibleWindow(heights []int, selected, budget int) (start, end, used int) {
 }
 
 // rowHeight is rowLines' line count without the styling, read by the window
-// fit before anything is painted.
+// Fit before anything is painted.
 func rowHeight(row string, labelWidth, rowWidth int) int {
 	_, detail, has := strings.Cut(row, "\t")
 	if !has || detail == "" {
@@ -228,7 +228,7 @@ func rowHeight(row string, labelWidth, rowWidth int) int {
 // spaces in front of the rest.
 func (t uiTheme) rowLines(row string, labelWidth int, focused bool, rowWidth int, unwrapped ...bool) []string {
 	lab, detail, _ := strings.Cut(row, "\t")
-	lab = fit(lab, labelWidth)
+	lab = Fit(lab, labelWidth)
 	first := lab
 	if focused {
 		first = t.focus + lab + t.reset
@@ -245,7 +245,7 @@ func (t uiTheme) rowLines(row string, labelWidth int, focused bool, rowWidth int
 	if len(chunks) == 0 {
 		return []string{first}
 	}
-	pad := strings.Repeat(" ", max(0, labelWidth-cells(lab)+uiGap))
+	pad := strings.Repeat(" ", max(0, labelWidth-Cells(lab)+uiGap))
 	indent := strings.Repeat(" ", labelWidth+uiGap)
 	out := []string{first + pad + t.gray + chunks[0] + t.reset}
 	for _, chunk := range chunks[1:] {
@@ -255,7 +255,7 @@ func (t uiTheme) rowLines(row string, labelWidth int, focused bool, rowWidth int
 }
 
 func (t uiTheme) hintLine(text string, columns int) string {
-	return uiMargin + t.gray + fit(text, columns-len(uiMargin)) + t.reset
+	return uiMargin + t.gray + Fit(text, columns-len(uiMargin)) + t.reset
 }
 
 func menuWidths(rows []menuRow, columns, end int, numbered bool) (index, room, width int) {
@@ -265,7 +265,7 @@ func menuWidths(rows []menuRow, columns, end int, numbered bool) (index, room, w
 		room -= index + 2
 	}
 	for _, r := range rows {
-		width = max(width, cells(noCntrl(rowID(r.text))))
+		width = max(width, Cells(noCntrl(RowID(r.text))))
 	}
 	width = columnWidth(width, room)
 	if !numbered {
@@ -283,7 +283,7 @@ type menuLayout struct {
 }
 
 func (t uiTheme) measureMenu(rows []menuRow, numbered, noted bool) menuLayout {
-	height, columns := termSize()
+	height, columns := TermSize()
 	if t.footer != "" {
 		height--
 	}
@@ -413,7 +413,7 @@ func (t uiTheme) paintMenu(title string, m *menuState, v menuLayout, dumb bool) 
 	return lines + 2, 0
 }
 
-func splitRows(rows string) []string {
+func SplitRows(rows string) []string {
 	var out []string
 	for _, r := range strings.Split(rows, "\n") {
 		if r != "" {
@@ -429,10 +429,10 @@ func (t uiTheme) cancelled() {
 	fmt.Fprintln(os.Stderr, uiMargin+t.gray+"Cancelled"+t.reset)
 }
 
-// eraseLines folds away the last n printed lines: cursor up n, column 0, erase
+// EraseLines folds away the last n printed lines: cursor up n, column 0, erase
 // to the end of the screen. A screen that scrolled past its top erases from
 // the top, so the fold still ends one line.
-func eraseLines(n int) {
+func EraseLines(n int) {
 	if n > 0 {
 		fmt.Fprintf(os.Stderr, "\033[%dA\r\033[J", n)
 	}
@@ -445,5 +445,5 @@ func (t uiTheme) footLine(columns int) string {
 	if t.footer == "" {
 		return ""
 	}
-	return uiMargin + t.gray + fit(t.footer, columns-len(uiMargin)) + t.reset
+	return uiMargin + t.gray + Fit(t.footer, columns-len(uiMargin)) + t.reset
 }

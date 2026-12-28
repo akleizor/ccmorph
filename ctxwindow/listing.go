@@ -39,7 +39,7 @@ const (
 // Unresolved is the reason for a completed metadata-only lookup with no size.
 const Unresolved = "no size published by the gateway, and no catalogue entry for this model id"
 
-// probeShareDir follows CCMORPH_LIB_DIR, unlike the resolver's executable-relative ShareDir.
+// probeShareDir follows CCMORPH_LIB_DIR, unlike the resolver's executable-relative shareDir.
 var probeShareDir = func() string { return filepath.Join(paths.LibDir(), "..", "share") }
 
 func asObj(v val) obj { o, _ := v.(map[string]any); return o }
@@ -273,14 +273,14 @@ var fetchJSONDict = func(ctx context.Context, url string, timeout time.Duration)
 	return dictOrEmpty(openURL(ctx, url, [][2]string{{"User-Agent", modelsdev.UserAgent}}, timeout))
 }
 
-// FetchCatalogue reads the live models.dev provider catalogue, or {} on failure.
-var FetchCatalogue = func(ctx context.Context, timeout time.Duration) obj {
+// fetchCatalogue reads the live models.dev provider catalogue, or {} on failure.
+var fetchCatalogue = func(ctx context.Context, timeout time.Duration) obj {
 	return dictOrEmpty(modelsdev.Get(ctx, timeout, openURL))
 }
 
-// FetchCanonicalCatalogue is the flat canonical-id catalogue; offline it falls
+// fetchCanonicalCatalogue is the flat canonical-id catalogue; offline it falls
 // back to the bundled snapshot and says so.
-var FetchCanonicalCatalogue = func(ctx context.Context, timeout time.Duration, log io.Writer) obj {
+var fetchCanonicalCatalogue = func(ctx context.Context, timeout time.Duration, log io.Writer) obj {
 	if live := fetchJSONDict(ctx, canonicalCatalogueURL, timeout); len(live) > 0 {
 		return live
 	}
@@ -370,7 +370,7 @@ func CatalogueLookup(ctx context.Context, model, ownedBy string, cache *Cache, t
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if cache.api == nil {
-		cache.api = FetchCatalogue(ctx, timeout)
+		cache.api = fetchCatalogue(ctx, timeout)
 		cache.apiFetches++
 	}
 	found := CatalogueWindow(cache.api, model, ownedBy)
@@ -378,7 +378,7 @@ func CatalogueLookup(ctx context.Context, model, ownedBy string, cache *Cache, t
 		// api.json's per-provider nesting was ambiguous or empty (a common shape
 		// for reselling gateways); try the flat, provider-independent catalogue.
 		if cache.flat == nil {
-			cache.flat = FetchCanonicalCatalogue(ctx, timeout, cache.log)
+			cache.flat = fetchCanonicalCatalogue(ctx, timeout, cache.log)
 			cache.flatFetches++
 		}
 		found = CanonicalCatalogueWindow(cache.flat, model, ownedBy)
@@ -422,24 +422,7 @@ func (c *Cache) sourceTable(ctx context.Context, source obj, timeout time.Durati
 		}
 	}
 	if hasURL {
-		rowsKey, _ := source["rows"].(string)
-		idKey, _ := source["id"].(string)
-		windowKey, _ := source["window"].(string)
-		defaultKey, _ := source["default"].(string)
-		rows, _ := fetchJSONDict(ctx, u, timeout)[rowsKey].([]any)
-		for _, raw := range rows {
-			row := asObj(raw)
-			model, hasModel := row[idKey].(string)
-			window, hasWindow := asPosInt(row[windowKey])
-			if !hasModel || !hasWindow {
-				continue
-			}
-			def := int64(-1)
-			if n, ok := anyInt(row[defaultKey]); defaultKey != "" && ok {
-				def = n
-			}
-			table[model] = [2]int64{def, window}
-		}
+		loadSourceRows(table, source, ctx, u, timeout)
 	}
 	if len(table) > 0 {
 		os.Remove(down)
@@ -451,6 +434,27 @@ func (c *Cache) sourceTable(ctx context.Context, source obj, timeout time.Durati
 		}
 	}
 	return table
+}
+
+func loadSourceRows(table map[string][2]int64, source obj, ctx context.Context, u string, timeout time.Duration) {
+	rowsKey, _ := source["rows"].(string)
+	idKey, _ := source["id"].(string)
+	windowKey, _ := source["window"].(string)
+	defaultKey, _ := source["default"].(string)
+	rows, _ := fetchJSONDict(ctx, u, timeout)[rowsKey].([]any)
+	for _, raw := range rows {
+		row := asObj(raw)
+		model, hasModel := row[idKey].(string)
+		window, hasWindow := asPosInt(row[windowKey])
+		if !hasModel || !hasWindow {
+			continue
+		}
+		def := int64(-1)
+		if n, ok := anyInt(row[defaultKey]); defaultKey != "" && ok {
+			def = n
+		}
+		table[model] = [2]int64{def, window}
+	}
 }
 
 func sourceOwnedModels(rows []obj, out map[string]int64, ownedBy []any) map[string]bool {

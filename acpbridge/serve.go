@@ -23,8 +23,41 @@ var (
 	supersededIdleGrace     = 30 * time.Second
 )
 
+func ensureServeWorkDir(tmp string) string {
+	if tmp == "" {
+		return ""
+	}
+	w := filepath.Join(tmp, "work")
+	if os.MkdirAll(w, 0o700) != nil {
+		return ""
+	}
+	return w
+}
+
+func takeBridgeKey(b Backend) string {
+	key := os.Getenv("CCMORPH_BRIDGE_KEY")
+	if key == "" && b.LegacyKeyEnv != "" {
+		key = os.Getenv(b.LegacyKeyEnv)
+	}
+	_ = os.Unsetenv("CCMORPH_BRIDGE_KEY")
+	if b.LegacyKeyEnv != "" {
+		_ = os.Unsetenv(b.LegacyKeyEnv)
+	}
+	return key
+}
+
+func wantsSystemPromptAppend(b Backend) bool {
+	for _, env := range b.SystemPromptEnv {
+		if v, ok := os.LookupEnv(env); ok {
+			return strings.EqualFold(strings.TrimSpace(v), "append")
+		}
+	}
+	return false
+}
+
 // Serve runs `<driver> serve --port N --tmp <dir> [--<flag> path] [--bridge-state path]`.
-func Serve(b Backend, args []string) int {
+func (s *Server) Serve(args []string) int {
+	b := s.Backend
 	name := b.name() + "-serve"
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	port := fs.Int("port", 0, "loopback port (0 picks a free one)")
@@ -34,12 +67,7 @@ func Serve(b Backend, args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	workDir := ""
-	if *tmp != "" {
-		if w := filepath.Join(*tmp, "work"); os.MkdirAll(w, 0o700) == nil {
-			workDir = w
-		}
-	}
+	workDir := ensureServeWorkDir(*tmp)
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, name+":", err)
@@ -47,35 +75,18 @@ func Serve(b Backend, args []string) int {
 	}
 	fmt.Printf("PORT=%d\n", ln.Addr().(*net.TCPAddr).Port)
 
-	key := os.Getenv("CCMORPH_BRIDGE_KEY")
-	if key == "" && b.LegacyKeyEnv != "" {
-		key = os.Getenv(b.LegacyKeyEnv)
-	}
-	_ = os.Unsetenv("CCMORPH_BRIDGE_KEY")
-	if b.LegacyKeyEnv != "" {
-		_ = os.Unsetenv(b.LegacyKeyEnv)
-	}
+	key := takeBridgeKey(b)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	baseCtx, cancelAll := context.WithCancel(sigCtx)
 	defer cancelAll()
 
-	var prompt string
-	for _, env := range b.SystemPromptEnv {
-		if v, ok := os.LookupEnv(env); ok {
-			prompt = v
-			break
-		}
-	}
-	s := &Server{
-		Backend:            b,
-		Binary:             *bin,
-		Key:                key,
-		WorkDir:            workDir,
-		BinaryID:           bridge.CurrentCoreIdentity(),
-		AppendClientSystem: strings.EqualFold(strings.TrimSpace(prompt), "append"),
-	}
+	s.Binary = *bin
+	s.Key = key
+	s.WorkDir = workDir
+	s.BinaryID = bridge.CurrentCoreIdentity()
+	s.AppendClientSystem = wantsSystemPromptAppend(b)
 	s.touchActivity()
 
 	var (

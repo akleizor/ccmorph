@@ -170,9 +170,7 @@ func dispatchDeadline(c Config) time.Time {
 	return deadline
 }
 
-// dispatchContext bounds Dispatch; tests replace it to arm the deadline only
-// after the quota gateway probe starts, so setup cannot race the timeout.
-var dispatchContext = func(deadline time.Time) (context.Context, context.CancelFunc) {
+func dispatchContext(deadline time.Time) (context.Context, context.CancelFunc) {
 	return context.WithDeadline(context.Background(), deadline)
 }
 
@@ -230,31 +228,62 @@ func shouldRetryDispatch(v outcome, attempt int, fullPin bool) bool {
 		slices.Contains([]string{"quota", "auth", "balance", "model", "effort", "transient"}, v.Failure)
 }
 
-func emitDispatchResult(out, stderr io.Writer, format string, raw, final, logBytes []byte, result streamEvent, v outcome, cmd *exec.Cmd, runErr error) int {
-	stderr.Write(logBytes)
+type dispatchAttempt struct {
+	raw, final, log []byte
+	result          streamEvent
+	outcome         outcome
+	cmd             *exec.Cmd
+	err             error
+}
+
+func runDispatchAttempt(ctx context.Context, d Decision, id string, attempt int, cwd, prompt string, args, env []string, stderr io.Writer) dispatchAttempt {
+	o := d.Pick
+	settings := `{"disableAllHooks":true,"env":{"CLAUDE_CODE_PROMPT_CACHE_TTL":"5m","CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL":"5m"}}`
+	argv := []string{"run", o.Profile, "--model", o.Model, "--", "--effort", o.Effort, "--strict-mcp-config", "--settings", settings, "--output-format", "stream-json", "--verbose"}
+	cmd := exec.CommandContext(ctx, "ccmorph", append(append(argv, args...), "-p")...)
+	var log bytes.Buffer
+	cmd.Env, cmd.Dir, cmd.Stdin, cmd.Stderr = env, cwd, strings.NewReader(prompt), &log
+	v := d.start(id, attempt)
+	raw, runErr := cmd.Output()
+	result, final, active := parseStreamOutput(raw)
+	if result.Usage != nil {
+		v.usage = *result.Usage
+	}
+	v.End = time.Now().Unix()
+	if runErr != nil || result.IsError {
+		recordDispatchFailure(ctx, &v, cmd, raw, log.String(), result, active)
+	}
+	if err := changeState(v.End, v.settle); err != nil {
+		fmt.Fprintln(stderr, err)
+	}
+	return dispatchAttempt{raw: raw, final: final, log: log.Bytes(), result: result, outcome: v, cmd: cmd, err: runErr}
+}
+
+func (a dispatchAttempt) emit(out, stderr io.Writer, format string) int {
+	stderr.Write(a.log)
 	switch {
-	case format == "stream-json" || final == nil:
-		out.Write(raw)
+	case format == "stream-json" || a.final == nil:
+		out.Write(a.raw)
 	case format == "json":
-		out.Write(final)
+		out.Write(a.final)
 	default:
-		fmt.Fprintln(out, result.Result)
+		fmt.Fprintln(out, a.result.Result)
 	}
 	switch {
-	case v.Failure == "budget_exceeded":
+	case a.outcome.Failure == "budget_exceeded":
 		return 20
-	case v.Failure == "refused":
+	case a.outcome.Failure == "refused":
 		return 21
-	case runErr != nil && cmd.ProcessState != nil:
-		return cmd.ProcessState.ExitCode()
-	case runErr != nil || result.IsError:
+	case a.err != nil && a.cmd.ProcessState != nil:
+		return a.cmd.ProcessState.ExitCode()
+	case a.err != nil || a.result.IsError:
 		return 1
 	default:
 		return 0
 	}
 }
 
-func Dispatch(c Config, j job, out, stderr io.Writer) int {
+func (rt routerRuntime) dispatch(c Config, j job, out, stderr io.Writer) int {
 	cwd, args, format, task, budget, err := prepareJob(j)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -265,7 +294,7 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 	ctx := context.Background()
 	if !deadline.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = dispatchContext(deadline)
+		ctx, cancel = rt.dispatchContext(deadline)
 		defer cancel()
 	}
 	j.exclude = make(map[string]bool)
@@ -273,7 +302,7 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 		if ctx.Err() != nil {
 			return 124
 		}
-		d, err := Resolve(ctx, c, &j.Request)
+		d, err := rt.resolve(ctx, c, &j.Request)
 		if err != nil {
 			if ctx.Err() != nil {
 				return 124
@@ -292,28 +321,11 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 		if ctx.Err() != nil {
 			return 124
 		}
-		settings := `{"disableAllHooks":true,"env":{"CLAUDE_CODE_PROMPT_CACHE_TTL":"5m","CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL":"5m"}}`
-		argv := []string{"run", o.Profile, "--model", o.Model, "--", "--effort", o.Effort, "--strict-mcp-config", "--settings", settings, "--output-format", "stream-json", "--verbose"}
-		cmd := exec.CommandContext(ctx, "ccmorph", append(append(argv, args...), "-p")...)
-		var log bytes.Buffer
-		cmd.Env, cmd.Dir, cmd.Stdin, cmd.Stderr = env, cwd, strings.NewReader(j.prompt), &log
-		v := d.start(id, attempt)
-		raw, runErr := cmd.Output()
-		result, final, active := parseStreamOutput(raw)
-		if result.Usage != nil {
-			v.usage = *result.Usage
-		}
-		v.End = time.Now().Unix()
-		if runErr != nil || result.IsError {
-			recordDispatchFailure(ctx, &v, cmd, raw, log.String(), result, active)
-		}
-		if err := changeState(v.End, v.settle); err != nil {
-			fmt.Fprintln(stderr, err)
-		}
+		run := runDispatchAttempt(ctx, d, id, attempt, cwd, j.prompt, args, env, stderr)
 		if ctx.Err() != nil {
 			return 124
 		}
-		if shouldRetryDispatch(v, attempt, j.fullPin) {
+		if shouldRetryDispatch(run.outcome, attempt, j.fullPin) {
 			j.exclude[o.key()] = true
 			j.maxTier = cmp.Or(o.Tier, j.tier, "top")
 			if level(j.tier) > level(j.maxTier) {
@@ -322,6 +334,6 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 			}
 			continue
 		}
-		return emitDispatchResult(out, stderr, format, raw, final, log.Bytes(), result, v, cmd, runErr)
+		return run.emit(out, stderr, format)
 	}
 }

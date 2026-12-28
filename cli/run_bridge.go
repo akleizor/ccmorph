@@ -29,14 +29,14 @@ import (
 // providerStartRefusal is why a profile's bridge cannot start at all, in the
 // words its own launch would say; "" when the prerequisites are there. hop asks
 // before it ends the session it runs in (#286).
-func (flow *sessionRunner) providerStartRefusal(name string) string {
-	if flow.l.adapter.ticket != nil && !flow.l.adapter.ticket.Metered() {
+func (flow *sessionState) providerStartRefusal(name string) string {
+	if flow.adapter.ticket != nil && !flow.adapter.ticket.Metered() {
 		// The bridge is shared by every session of the profile and is not
 		// guarded by this launch's knobs; joining it would silently drop the
 		// opt-in, so a guarded launch refuses instead (#1285).
 		return "a guarded launch (CCMORPH_REMAINING_BUDGET_MICRO_USD) cannot run on a shared provider bridge: the bridge is not guarded; start this session without the budget knobs"
 	}
-	return bridgeRefusal(flow.l.dir, name)
+	return bridgeRefusal(flow.env.dir, name)
 }
 
 func validateMeteredSettings(raw string) error {
@@ -144,30 +144,30 @@ func acquireBridge(dir, libexec, logPath, name string, errw io.Writer) (*bridge.
 // providerStart starts or joins the profile's shared bridge, recording the
 // handle every session of the profile shares. A route env joins it too, and a
 // holder process keeps the route's use of it until the route retires (#300).
-func (flow *sessionRunner) providerStart(name string) bool {
+func (flow *sessionState) providerStart(name string) bool {
 	if why := flow.providerStartRefusal(name); why != "" {
-		flow.l.err(why)
+		flow.env.err(why)
 		return false
 	}
-	flow.l.logInit()
-	b, err := acquireBridge(flow.l.dir, flow.l.libexec, flow.logOrNull(), name, os.Stderr)
+	flow.env.logInit()
+	b, err := acquireBridge(flow.env.dir, flow.env.libexec, logOrNull(flow.env), name, os.Stderr)
 	if err != nil && !errors.Is(err, bridge.ErrBridgeNotStarted) {
-		flow.l.err(err.Error())
+		flow.env.err(err.Error())
 	}
 	if err != nil {
 		return false
 	}
-	flow.l.provider.bridge = b
-	flow.l.provider.pid, flow.l.provider.port, flow.l.provider.key, flow.l.provider.td = b.PID, b.Port, b.Key, b.TmpDir
-	flow.l.provider.auth, flow.l.provider.active = filepath.Join(flow.l.dir, "auth", name), name
+	flow.provider.bridge = b
+	flow.provider.pid, flow.provider.port, flow.provider.key, flow.provider.td = b.PID, b.Port, b.Key, b.TmpDir
+	flow.provider.auth, flow.provider.active = filepath.Join(flow.env.dir, "auth", name), name
 	return true
 }
 
 // stopForeignBridge is the zsh driver's EXIT teardown, once per pass: a pass
 // keeps the bridge only for the provider it is about to run, so a hop from a
 // provider to any other profile starts its session with the bridge gone.
-func (flow *sessionRunner) stopForeignBridge(name string, isProvider bool) {
-	if !isProvider || flow.l.provider.active != name {
+func (flow *sessionState) stopForeignBridge(name string, isProvider bool) {
+	if !isProvider || flow.provider.active != name {
 		flow.providerStop()
 	}
 }
@@ -178,15 +178,15 @@ func (flow *sessionRunner) stopForeignBridge(name string, isProvider bool) {
 // nothing owns the route's use — the last session out, or a sibling route's
 // retirement, would stop the bridge under a live route (#300). Ok is false
 // when the hold never lands: the route must then refuse, not run unprotected.
-func (flow *sessionRunner) routeHold(root, name string) (string, bool) {
+func (flow *sessionState) routeHold(root, name string) (string, bool) {
 	users := bridge.BridgeFiles(root, name)[2]
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return "", false
 	}
 	defer pr.Close()
-	cmd := exec.Command(filepath.Join(flow.l.libexec, "ccmorph-core"), "util", "route-hold", users)
-	if hp := bridge.BridgeHoldersPath(flow.l.provider.td); hp != "" {
+	cmd := exec.Command(filepath.Join(flow.env.libexec, "ccmorph-core"), "util", "route-hold", users)
+	if hp := bridge.BridgeHoldersPath(flow.provider.td); hp != "" {
 		cmd.Env = append(os.Environ(), "CCMORPH_BRIDGE_HOLDERS="+hp)
 	}
 	// The holder outlives this process by design, so it keeps none of the
@@ -212,32 +212,32 @@ func (flow *sessionRunner) routeHold(root, name string) (string, bool) {
 	return strconv.Itoa(cmd.Process.Pid), true
 }
 
-func (flow *sessionRunner) providerStop() {
-	if flow.l.provider.bridge != nil {
-		flow.l.provider.bridge.Release(flow.l.provider.auth)
-		flow.l.provider.bridge = nil
-	} else if flow.l.provider.pid+flow.l.provider.td+flow.l.provider.auth != "" {
+func (flow *sessionState) providerStop() {
+	if flow.provider.bridge != nil {
+		flow.provider.bridge.Release(flow.provider.auth)
+		flow.provider.bridge = nil
+	} else if flow.provider.pid+flow.provider.td+flow.provider.auth != "" {
 		// No SharedBridge: the handle came from a route (_route_stop). Retire
 		// it — ending the route's hold first — without stopping a bridge a
 		// session of the profile still uses (#300).
-		bridge.RetireRoute(flow.l.provider.auth, flow.l.provider.pid, flow.l.provider.td, flow.l.provider.holder)
+		bridge.RetireRoute(flow.provider.auth, flow.provider.pid, flow.provider.td, flow.provider.holder)
 	}
-	flow.l.provider.pid, flow.l.provider.active, flow.l.provider.port, flow.l.provider.key, flow.l.provider.td, flow.l.provider.auth, flow.l.provider.holder = "", "", "", "", "", "", ""
+	flow.provider.pid, flow.provider.active, flow.provider.port, flow.provider.key, flow.provider.td, flow.provider.auth, flow.provider.holder = "", "", "", "", "", "", ""
 }
 
-func (flow *sessionRunner) logOrNull() string {
-	if flow.l.logPath == "" {
+func logOrNull(flow *runtimeEnv) string {
+	if flow.logPath == "" {
 		return "/dev/null"
 	}
-	return flow.l.logPath
+	return flow.logPath
 }
 
 // routeRefusal is a definite reason the profile's endpoint cannot serve a
 // session, in doctor's words; "" when the route answered or has nothing to
 // probe. Only sure causes refuse — nothing answered, or the key was rejected —
 // because a hop must not strand a session over a guess (#286).
-func (flow *sessionRunner) routeRefusal(name string) string {
-	typ, env, err := util.ProfileEnv(flow.l.dir, flow.l.profileDirs, name, func(string) {})
+func (flow *sessionState) routeRefusal(name string) string {
+	typ, env, err := util.ProfileEnv(flow.env.dir, flow.env.profileDirs, name, func(string) {})
 	if err != nil || typ != "apikey" {
 		return ""
 	}
@@ -277,22 +277,22 @@ func (flow *sessionRunner) routeRefusal(name string) string {
 // down is true when nothing answered within the bound: then the route check is
 // named too, and the caller ends the launch, because every later wait (the
 // picker's, the adapter's) would sit on the same silence.
-func (flow *sessionRunner) reachGateway(name, base, key, via string) (why string, down bool) {
+func (flow *sessionState) reachGateway(name, base, key, via string) (why string, down bool) {
 	if base == "" || key == "" {
 		return "", false
 	}
 	// A key Claude Code was told to refuse stops the launch before any
 	// request (#236): keyApproval says so, and the probe must not ask first.
-	if store.KeyResponse(filepath.Join(flow.l.profileDirs, name), key) == store.KeyRefused {
+	if store.KeyResponse(filepath.Join(flow.env.profileDirs, name), key) == store.KeyRefused {
 		return "", false
 	}
 	onProgress, clear := gatewayProgress(name)
-	r := reachListing(base, key, via, flow.gatewayStrip(), onProgress)
+	r := reachListing(base, key, via, gatewayStrip(), onProgress)
 	clear()
 	if r.Why == "" {
 		return "", false
 	}
-	flow.l.err(listingFailureWhy(name, profile.RedactURL(base), 0, r.Why))
+	flow.env.err(listingFailureWhy(name, profile.RedactURL(base), 0, r.Why))
 	if r.Waited {
 		fmt.Fprintf(os.Stderr, "  Check the route: ccmorph doctor %s\n", name)
 	}

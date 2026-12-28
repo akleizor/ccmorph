@@ -151,6 +151,11 @@ func psProcessTable(ctx context.Context, needStart bool) map[int]psRow {
 	if !needStart {
 		return rows
 	}
+	readPSStartTimes(ctx, rows)
+	return rows
+}
+
+func readPSStartTimes(ctx context.Context, rows map[int]psRow) {
 	// lstart is "Mon Jan _2 15:04:05 2006" in the locale's words, so the read
 	// pins LC_ALL and the fields are joined back for the one layout parsed. A
 	// ps that lacks lstart prints an error and exits non-zero: no times.
@@ -174,7 +179,6 @@ func psProcessTable(ctx context.Context, needStart bool) map[int]psRow {
 			}
 		}
 	}
-	return rows
 }
 
 // launcherComm is the core binary's name in libexec/; isLauncherComm matches

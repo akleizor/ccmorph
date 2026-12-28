@@ -1,6 +1,6 @@
 //go:build darwin || freebsd
 
-package cli
+package ui
 
 import (
 	"syscall"
@@ -25,7 +25,7 @@ func setTermios(fd int, t *syscall.Termios) error {
 }
 
 // winsize is the terminal's rows and columns, 0 0 when unknown.
-func winsize(fd int) (int, int) {
+func WindowSize(fd int) (int, int) {
 	var ws struct{ Row, Col, X, Y uint16 }
 	_, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.TIOCGWINSZ, uintptr(unsafe.Pointer(&ws)))
 	if e != 0 {
@@ -34,8 +34,8 @@ func winsize(fd int) (int, int) {
 	return int(ws.Row), int(ws.Col)
 }
 
-// foregroundPgrp is the terminal's foreground process group.
-func foregroundPgrp(fd int) (int32, error) {
+// ForegroundPgrp is the terminal's foreground process group.
+func ForegroundPgrp(fd int) (int32, error) {
 	var pgrp int32
 	_, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.TIOCGPGRP, uintptr(unsafe.Pointer(&pgrp)))
 	if e != 0 {
@@ -44,8 +44,8 @@ func foregroundPgrp(fd int) (int32, error) {
 	return pgrp, nil
 }
 
-// setForegroundPgrp gives the terminal's foreground to pgid.
-func setForegroundPgrp(fd int, pgid int32) error {
+// SetForegroundPgrp gives the terminal's foreground to pgid.
+func SetForegroundPgrp(fd int, pgid int32) error {
 	_, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.TIOCSPGRP, uintptr(unsafe.Pointer(&pgid)))
 	if e != 0 {
 		return e

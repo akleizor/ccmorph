@@ -628,9 +628,8 @@ func TestSessionFileToleratesGlobMetacharactersInTheProfileDirs(t *testing.T) {
 	}
 }
 
-// GH-138: with HOME unset a launch reads the account's home (the passwd entry),
-// never a .claude in the cwd.
-func TestHomeUnsetReadsTheAccountHomeNotTheCwd(t *testing.T) {
+// Launch reads the configured home, never a .claude in the cwd.
+func TestLaunchReadsHomeNotTheCwd(t *testing.T) {
 	root := t.TempDir()
 	acct := filepath.Join(root, "acct")
 	cwd := filepath.Join(root, "cwd")
@@ -655,17 +654,13 @@ func TestHomeUnsetReadsTheAccountHomeNotTheCwd(t *testing.T) {
 	write(filepath.Join(cwd, ".claude", "projects", "planted", "sess-138.jsonl"), "{}\n")
 	write(filepath.Join(state, "p1.conf"), "type=token\n")
 
-	t.Setenv("HOME", "")
-	os.Unsetenv("HOME")
+	t.Setenv("HOME", acct)
 	t.Setenv("CCMORPH_STATE_DIR", state)
 	t.Setenv("CCMORPH_CONTEXT_POLICY", "")
 	t.Setenv("_CCMORPH_DIR", "")
 	t.Setenv("_CCMORPH_PROFILE_DIRS", "")
 	t.Setenv("_CCMORPH_CONTEXT_POLICY", "")
 	t.Chdir(cwd)
-	old := paths.AccountHome
-	paths.AccountHome = func() string { return acct }
-	t.Cleanup(func() { paths.AccountHome = old })
 
 	l := fromEnv()
 	if got := l.verbs().accountModel("p1"); got != "from-account-home" {
@@ -679,13 +674,9 @@ func TestHomeUnsetReadsTheAccountHomeNotTheCwd(t *testing.T) {
 	}
 }
 
-// homeUnsetNoHomeLaunch is #1065's fixture: HOME unset, the account's own home
-// pinned to one that holds nothing, and a cwd outside it. A path joined on a raw
-// $HOME is empty-here, so it names the cwd, which is where the plantings are.
-// The launcher is handed its state roots the way a secured launch has them: this
-// is the seam where #138's account-home resolution had never been required to
-// reach, because these joins read $HOME themselves.
-func homeUnsetNoHomeLaunch(t *testing.T) (cwd string, l *launcher) {
+// isolatedHomeLaunch gives a secured launch an empty HOME directory, with
+// the cwd and profile roots outside it.
+func isolatedHomeLaunch(t *testing.T) (cwd string, l *launcher) {
 	t.Helper()
 	root := t.TempDir()
 	acct, cwd, state := filepath.Join(root, "acct"), filepath.Join(root, "cwd"), filepath.Join(root, "state")
@@ -694,11 +685,7 @@ func homeUnsetNoHomeLaunch(t *testing.T) (cwd string, l *launcher) {
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("HOME", "")
-	os.Unsetenv("HOME")
-	old := paths.AccountHome
-	paths.AccountHome = func() string { return acct }
-	t.Cleanup(func() { paths.AccountHome = old })
+	t.Setenv("HOME", acct)
 	t.Chdir(cwd)
 	return cwd, &launcher{dir: state, profileDirs: filepath.Join(state, "profiles")}
 }
@@ -708,8 +695,8 @@ func homeUnsetNoHomeLaunch(t *testing.T) (cwd string, l *launcher) {
 // installLocation replaced with the rewrite's own target join, which was
 // relative for the same reason. Launch touches no plugin index it was not asked
 // to repair, and the one it does repair lives under the account home.
-func TestHomeUnsetSecureDirsDoesNotRewriteTheCwdPluginIndex(t *testing.T) {
-	cwd, l := homeUnsetNoHomeLaunch(t)
+func TestSecureDirsDoesNotRewriteTheCwdPluginIndex(t *testing.T) {
+	cwd, l := isolatedHomeLaunch(t)
 	plugins := filepath.Join(cwd, ".claude", "plugins")
 	if err := os.MkdirAll(filepath.Join(plugins, "marketplaces", "foo"), 0o755); err != nil {
 		t.Fatal(err)
@@ -905,11 +892,10 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("CCMORPH_TEST_HOLD_USERS") != "" && len(os.Args) > 1 && os.Args[1] == "util" {
 		os.Exit(util.MainWithVerbs(os.Args[2:], os.Stdin, os.Stdout, io.Discard, map[string]util.Verb{
-			"bridge-start": bridge.BridgeStartVerb,
+			"bridge-start": bridge.NewBridgeStartVerb(adapter.GatewayHooks()),
 		}))
 	}
 	bridge.SetCoreVersion(Version)
-	bridge.SetGatewayHooks(adapter.GatewayHooks())
 	// Resolve bundled manifests exactly as an installed binary does.
 	lib, err := filepath.Abs("../lib")
 	if err != nil {

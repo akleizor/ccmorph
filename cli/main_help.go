@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -45,7 +46,7 @@ func helpWidth() int {
 	if !isTTY(1) {
 		return 0
 	}
-	_, cols := winsize(1)
+	_, cols := ui.WindowSize(1)
 	if cols < 1 {
 		return 80
 	}
@@ -64,7 +65,7 @@ func wrapWords(text string, width int) []string {
 	}
 	lines, line := []string{}, words[0]
 	for _, word := range words[1:] {
-		if cells(line)+1+cells(word) <= width {
+		if ui.Cells(line)+1+ui.Cells(word) <= width {
 			line += " " + word
 			continue
 		}
@@ -84,11 +85,11 @@ func wrapBody(body string, width int) string {
 	for _, line := range strings.Split(body, "\n") {
 		text := strings.TrimLeft(line, " ")
 		indent := line[:len(line)-len(text)]
-		if cells(line) <= width {
+		if ui.Cells(line) <= width {
 			out = append(out, line)
 			continue
 		}
-		for _, wrapped := range wrapWords(text, width-cells(indent)) {
+		for _, wrapped := range wrapWords(text, width-ui.Cells(indent)) {
 			out = append(out, indent+wrapped)
 		}
 	}
@@ -116,7 +117,7 @@ func helpGrid(w int, label, desc string, width int) {
 	}
 }
 
-func (flow *verbFlow) usage(topic string) int {
+func (flow *verbCLI) usage(topic string) int {
 	return flow.usageAt(topic, helpWidth())
 }
 
@@ -124,8 +125,8 @@ func (flow *verbFlow) usage(topic string) int {
 // directory: the root this launcher resolved, cleaned, spelled ~/… under the
 // home directory — so the default root spells itself ~/.config/ccmorph and
 // only a redirected one changes a page.
-func (flow *verbFlow) confDirSpelling() string {
-	return paths.SpelledFromHome(flow.l.dir)
+func (flow *verbCLI) confDirSpelling() string {
+	return paths.SpelledFromHome(flow.env.dir)
 }
 
 // profileTemplate is the profile.conf.example this install holds, spelled for a
@@ -133,11 +134,11 @@ func (flow *verbFlow) confDirSpelling() string {
 // install.sh copies the template to that root on a clone or one-line install;
 // a Homebrew package and a source checkout keep the repository's tree, so it
 // is in share/ there.
-func (flow *verbFlow) profileTemplate() string {
-	if flow.l.libDir == "" {
+func (flow *verbCLI) profileTemplate() string {
+	if flow.env.libDir == "" {
 		return ""
 	}
-	root := filepath.Dir(filepath.Clean(flow.l.libDir))
+	root := filepath.Dir(filepath.Clean(flow.env.libDir))
 	for _, p := range []string{
 		filepath.Join(root, "profile.conf.example"),
 		filepath.Join(root, "share", "profile.conf.example"),
@@ -151,7 +152,7 @@ func (flow *verbFlow) profileTemplate() string {
 
 // templateNote ends the config page: where this install keeps the template that
 // lists every key a conf file may carry (#392).
-func (flow *verbFlow) templateNote() string {
+func (flow *verbCLI) templateNote() string {
 	const lead = "Every key a profile's conf file may carry, including ones no menu offers, is\nlisted with what it does in "
 	if p := flow.profileTemplate(); p != "" {
 		return lead + "this install's template:\n  " + p
@@ -161,14 +162,14 @@ func (flow *verbFlow) templateNote() string {
 
 // usageAt prints a help page wrapped to width columns (helpWidth). width 0 is
 // what a pipe receives: the authored lines, unwrapped.
-func (flow *verbFlow) usageAt(topic string, width int) int {
+func (flow *verbCLI) usageAt(topic string, width int) int {
 	if topic == "" || topic == "all" {
 		flow.printHelpIndex(topic == "all", width)
 		return 0
 	}
 	t, ok := usageTopics[topic]
 	if !ok {
-		flow.l.err("unknown help topic '" + topic + "'. Run: ccmorph help all")
+		flow.env.err("unknown help topic '" + topic + "'. Run: ccmorph help all")
 		return 2
 	}
 	if u := usageLine(topic); width > 0 && len("Usage: "+u) > width {
@@ -188,8 +189,8 @@ func (flow *verbFlow) usageAt(topic string, width int) int {
 			"  More sign-ins: browser and device-code sign-ins use cliproxyapi.",
 			"  Install it: " + adapter.ClipInstallStep() + ", then run: ccmorph add <profile>.",
 		}
-		if list, _ := addProvidersIn(flow.l.dir); len(list) > 0 {
-			for _, group := range providerSignInHelpGroups(flow.l.dir, list) {
+		if list, _ := addProvidersIn(flow.env.dir); len(list) > 0 {
+			for _, group := range providerSignInHelpGroups(flow.env.dir, list) {
 				lines = append(lines, "  "+group)
 			}
 		}
@@ -203,7 +204,7 @@ func (flow *verbFlow) usageAt(topic string, width int) int {
 	// printed after the wrap below, so no terminal width can break it across
 	// lines or collapse the spaces inside it (GH-730).
 	settings := ""
-	if flow.l.dir != "" {
+	if flow.env.dir != "" {
 		if topic == "router" {
 			// The router page names the settings file "router status" names,
 			// joined exactly as the router joins it — filepath.Join over the
@@ -212,7 +213,7 @@ func (flow *verbFlow) usageAt(topic string, width int) int {
 			// the root, "." among them (GH-730).
 			if before, _, found := strings.Cut(body, "\n  ~/.config/ccmorph/router.json"); found {
 				body = before
-				settings = "  " + filepath.Join(filepath.Clean(flow.l.dir), "router.json")
+				settings = "  " + filepath.Join(filepath.Clean(flow.env.dir), "router.json")
 			}
 		} else {
 			// Every other page keeps spelling a root under home ~/… (GH-384).
@@ -234,9 +235,9 @@ func (flow *verbFlow) usageAt(topic string, width int) int {
 	return 0
 }
 
-func (flow *verbFlow) printHelpIndex(all bool, width int) {
+func (flow *verbCLI) printHelpIndex(all bool, width int) {
 	help := func(k, t string) { helpGrid(32, k, t, width) }
-	head := func(s string) { fmt.Println("\n" + flow.l.colors.bold + s + flow.l.colors.reset) }
+	head := func(s string) { fmt.Println("\n" + flow.env.colors.bold + s + flow.env.colors.reset) }
 	// `all` is the same page with the rest of the vocabulary below the
 	// everyday groups, not the short page printed again inside it (#365).
 	// Every row prints the command's own page synopsis (usageLine), so the
@@ -282,7 +283,7 @@ func (flow *verbFlow) printHelpIndex(all bool, width int) {
 	// for a reader with no profile yet: one who has any is past it, and the
 	// example name might be a profile they already have (#365).
 	fmt.Println()
-	if len(flow.confNames()) == 0 {
+	if len(flow.env.confNames()) == 0 {
 		fmt.Println("Start here: ccmorph add work")
 	}
 	if !all {

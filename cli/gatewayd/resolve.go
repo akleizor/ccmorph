@@ -245,7 +245,7 @@ func resolveNonGatewayTarget(typ string, env []string, t agentproxy.Target, dir,
 
 func (d *Server) loadCachedConfMeta(word string, stamp confStamp) (*cachedConfMeta, error) {
 	d.mu.Lock()
-	meta := d.confMeta[word]
+	meta := d.routes.confMeta[word]
 	d.mu.Unlock()
 	if meta != nil && meta.stamp == stamp {
 		return meta, nil
@@ -255,7 +255,7 @@ func (d *Server) loadCachedConfMeta(word string, stamp confStamp) (*cachedConfMe
 		return nil, err
 	}
 	d.mu.Lock()
-	d.confMeta[word] = meta
+	d.routes.confMeta[word] = meta
 	d.mu.Unlock()
 	return meta, nil
 }
@@ -295,14 +295,14 @@ func nonGWNeedsRefresh(e *nonGWTarget, stamp confStamp) bool {
 func (d *Server) resolveNonGatewayPick(word string, stamp confStamp, meta *cachedConfMeta, t agentproxy.Target, core, logPath string, authCmd func(context.Context, string, ...string) *exec.Cmd) (agentproxy.Target, error) {
 	var deadBridge heldBridge
 	d.mu.Lock()
-	e := d.nonGW[word]
+	e := d.routes.nonGW[word]
 	if nonGWNeedsRefresh(e, stamp) {
 		if e != nil && e.sb != nil {
 			deadBridge = heldBridge{b: e.sb, auth: e.sbAuth}
-			d.bridges = slices.DeleteFunc(d.bridges, func(hb heldBridge) bool { return hb.b == e.sb })
+			d.routes.bridges = slices.DeleteFunc(d.routes.bridges, func(hb heldBridge) bool { return hb.b == e.sb })
 		}
 		e = &nonGWTarget{stamp: stamp}
-		d.nonGW[word] = e
+		d.routes.nonGW[word] = e
 	}
 	d.mu.Unlock()
 	if deadBridge.b != nil {
@@ -313,7 +313,7 @@ func (d *Server) resolveNonGatewayPick(word string, stamp confStamp, meta *cache
 		res, sb, sbAuth, rerr := resolveNonGatewayTarget(meta.typ, meta.env, t, d.stateDir, d.profileDirs, core, logPath, word, authCmd)
 		d.mu.Lock()
 		if sb != nil {
-			d.bridges = append(d.bridges, heldBridge{b: sb, auth: sbAuth})
+			d.routes.bridges = append(d.routes.bridges, heldBridge{b: sb, auth: sbAuth})
 		}
 		e.t, e.err, e.at, e.sb, e.sbAuth = res, rerr, time.Now(), sb, sbAuth
 		d.mu.Unlock()

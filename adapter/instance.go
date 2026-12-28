@@ -63,18 +63,22 @@ type Instance struct {
 	upstream      string
 	key           string
 	upstreamProxy string
-	renderBase    string
-	renderProxy   string
 	cacheFile     string
 	extras        map[string]string
 	logf          func(format string, args ...any)
 
-	tr       *translator.Handler
-	trSrv    *http.Server
-	trLn     net.Listener
-	trPort   int
 	shimProc *proc
-	paidStop func()
+	instanceTranslator
+}
+
+type instanceTranslator struct {
+	renderBase  string
+	renderProxy string
+	tr          *translator.Handler
+	trSrv       *http.Server
+	trLn        net.Listener
+	trPort      int
+	paidStop    func()
 }
 
 func newRouteMap(profileName, routeIdentity, upstream, key string, usable []Row, modelMap map[string]any, native, guarded bool) map[string]any {
@@ -300,30 +304,20 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 
 	usable, native, recyclesIDs := usableNative(rows)
 	if len(usable) == 0 {
-		if opts.Budget != nil {
-			return nil, &RefusalError{
-				Message: "no model has a known dialect; choose a model with declared endpoints or relaunch without the budget knobs",
-				Refused: true,
-			}
-		}
-		if required == "" {
-			return nil, &RefusalError{Message: util.NoModelReason(opts.Profile), Refused: true}
-		}
-		return nil, errors.New("no usable models on this endpoint; refusing to start")
+		return nil, noUsableModels(opts.Profile, required, opts.Budget != nil)
 	}
 
 	randomDeviceID := env["CCMORPH_RANDOM_DEVICE_ID"] == "1"
 	inst := &Instance{
-		Profile:       opts.Profile,
-		rows:          rows,
-		upstream:      upstream,
-		key:           key,
-		upstreamProxy: upstreamProxy,
-		renderBase:    upstream,
-		renderProxy:   upstreamProxy,
-		cacheFile:     cacheFile,
-		extras:        extras,
-		logf:          opts.Logf,
+		Profile:            opts.Profile,
+		rows:               rows,
+		upstream:           upstream,
+		key:                key,
+		upstreamProxy:      upstreamProxy,
+		instanceTranslator: instanceTranslator{renderBase: upstream, renderProxy: upstreamProxy},
+		cacheFile:          cacheFile,
+		extras:             extras,
+		logf:               opts.Logf,
 	}
 
 	var shimOpts shim.Options
@@ -370,6 +364,19 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 		opts.Logf("serving %d model(s) for profile %s on :%d (in-process translator :%d)", len(usable), opts.Profile, inst.Port, inst.trPort)
 	}
 	return inst, nil
+}
+
+func noUsableModels(profileName, required string, guarded bool) error {
+	if guarded {
+		return &RefusalError{
+			Message: "no model has a known dialect; choose a model with declared endpoints or relaunch without the budget knobs",
+			Refused: true,
+		}
+	}
+	if required == "" {
+		return &RefusalError{Message: util.NoModelReason(profileName), Refused: true}
+	}
+	return errors.New("no usable models on this endpoint; refusing to start")
 }
 
 func (inst *Instance) startInstanceShim(shimOpts shim.Options, senv map[string]string) error {
@@ -524,16 +531,15 @@ type inProcessSpec struct {
 // zero tether, and zero config file on disk.
 func serveInProcess(a *cliArgs, spec inProcessSpec) int {
 	inst := &Instance{
-		Profile:       a.profile,
-		rows:          spec.rows,
-		upstream:      spec.upstream,
-		key:           spec.key,
-		upstreamProxy: spec.upstreamProxy,
-		renderBase:    spec.upstream,
-		renderProxy:   spec.upstreamProxy,
-		cacheFile:     cachePath(activeProfileDirs(), spec.upstream),
-		extras:        spec.extras,
-		logf:          logf,
+		Profile:            a.profile,
+		rows:               spec.rows,
+		upstream:           spec.upstream,
+		key:                spec.key,
+		upstreamProxy:      spec.upstreamProxy,
+		instanceTranslator: instanceTranslator{renderBase: spec.upstream, renderProxy: spec.upstreamProxy},
+		cacheFile:          cachePath(activeProfileDirs(), spec.upstream),
+		extras:             spec.extras,
+		logf:               logf,
 	}
 	if err := inst.bringUpTranslator(spec.env, a.budget); err != nil {
 		var refusal *RefusalError

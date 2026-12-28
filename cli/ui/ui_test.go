@@ -1,4 +1,4 @@
-package cli
+package ui
 
 import (
 	"fmt"
@@ -15,37 +15,37 @@ import (
 	"time"
 )
 
-// fit cuts on whole characters (valid UTF-8) and marks the cut with an ellipsis.
+// Fit cuts on whole characters (valid UTF-8) and marks the cut with an ellipsis.
 func TestFitCutsWholeCharacters(t *testing.T) {
 	t.Parallel()
-	if got := fit("Sign-in method — demo", 18); got != "Sign-in method — …" {
-		t.Fatalf("fit = %q", got)
+	if got := Fit("Sign-in method — demo", 18); got != "Sign-in method — …" {
+		t.Fatalf("Fit = %q", got)
 	}
-	if got := fit("short", 18); got != "short" {
-		t.Fatalf("fit = %q", got)
+	if got := Fit("short", 18); got != "short" {
+		t.Fatalf("Fit = %q", got)
 	}
 }
 
-// fit ends on a whole word when one fits before the width, so a cut row never
+// Fit ends on a whole word when one fits before the width, so a cut row never
 // ends in half a word (#369); the space before the ellipsis stays, and a single
 // long word still hard-cuts, because a narrower lie would be worse.
 func TestFitEndsOnAWholeWord(t *testing.T) {
 	t.Parallel()
-	if got := fit("install cliproxyapi", 12); got != "install …" {
-		t.Fatalf("fit = %q", got)
+	if got := Fit("install cliproxyapi", 12); got != "install …" {
+		t.Fatalf("Fit = %q", got)
 	}
 	// The More sign-ins row's detail — the real one, whose names #366 made
 	// too long for any 80-column budget — at the native menu's 60-cell detail
 	// budget and the numbered list's 57: each cut lands after a whole name,
 	// never inside one.
-	if got := fit(browserLogins+" (cliproxyapi)", 60); got != "Antigravity, Codex, Devin, Kimi For Coding (global), Kimi …" {
-		t.Fatalf("fit = %q", got)
+	if got := Fit(browserLoginsFixture+" (cliproxyapi)", 60); got != "Antigravity, Codex, Devin, Kimi For Coding (global), Kimi …" {
+		t.Fatalf("Fit = %q", got)
 	}
-	if got := fit(browserLogins+" (cliproxyapi)", 57); got != "Antigravity, Codex, Devin, Kimi For Coding (global), …" {
-		t.Fatalf("fit = %q", got)
+	if got := Fit(browserLoginsFixture+" (cliproxyapi)", 57); got != "Antigravity, Codex, Devin, Kimi For Coding (global), …" {
+		t.Fatalf("Fit = %q", got)
 	}
-	if got := fit("cliproxyapi", 6); got != "clipr…" {
-		t.Fatalf("fit = %q", got)
+	if got := Fit("cliproxyapi", 6); got != "clipr…" {
+		t.Fatalf("Fit = %q", got)
 	}
 }
 
@@ -104,7 +104,7 @@ func flagValue(args []string, flag string) string {
 // jump (#278).
 func TestFzfArgsNeverHideRowsSilently(t *testing.T) {
 	t.Parallel()
-	cut := "More rows than fit here:"
+	cut := "More rows than Fit here:"
 	old := fzfArgs("0.35.1 (homebrew)\n", 19, 45, "Provider", nil)
 	if flagValue(old, "--height") != "24" || !strings.HasPrefix(flagValue(old, "--header"), "↑/↓ Move") {
 		t.Errorf("a list that fits gets a window of rows+5: %v", old)
@@ -180,8 +180,8 @@ func TestReceiptNeverCutsTheChoiceIssue361(t *testing.T) {
 		t.Fatalf("narrow receiptLine = %q, want %q", got, want)
 	}
 	for _, line := range strings.Split(got, "\n") {
-		if cells(line) > 30 {
-			t.Fatalf("line %q is %d cells, want at most 30", line, cells(line))
+		if Cells(line) > 30 {
+			t.Fatalf("line %q is %d Cells, want at most 30", line, Cells(line))
 		}
 	}
 	// A typed question ends in ": ": its space does not double the receipt's.
@@ -213,13 +213,13 @@ func TestSearchReceiptNamesTheLabelNotTheDescriptionIssue361(t *testing.T) {
 	}
 	old := os.Stderr
 	os.Stderr = w
-	v, rc := uiSelect("search", "Provider — eps", "custom\tCustom endpoint\tAnthropic or any gateway URL", "")
+	v, rc := Select("search", "Provider — eps", "custom\tCustom endpoint\tAnthropic or any gateway URL", "", nil)
 	os.Stderr = old
 	w.Close()
 	b, _ := io.ReadAll(r)
 	r.Close()
 	if rc != 0 || v != "custom" {
-		t.Fatalf("uiSelect = (%q, %d), want (\"custom\", 0)", v, rc)
+		t.Fatalf("Select = (%q, %d), want (\"custom\", 0)", v, rc)
 	}
 	if n := strings.Count(string(b), "\n"); n != 1 {
 		t.Fatalf("the answer is %d lines, want the one receipt line: %q", n, b)
@@ -239,7 +239,7 @@ func TestSearchReceiptNamesTheLabelNotTheDescriptionIssue361(t *testing.T) {
 func TestSearchRowsKeepNamesBesideOneLongIDIssue385(t *testing.T) {
 	t.Parallel()
 	plain := uiTheme{}
-	// The gateway of #385: many models whose ids are ~30 cells, one 92.
+	// The gateway of #385: many models whose ids are ~30 Cells, one 92.
 	long := "anthropic/model-040-instruct-preview-" + strings.Repeat("x", 55)
 	rows := []string{
 		"@custom\tEnter a custom model ID…",
@@ -256,7 +256,7 @@ func TestSearchRowsKeepNamesBesideOneLongIDIssue385(t *testing.T) {
 			id, display, _ := strings.Cut(row, "\t")
 			// fzf draws a row inside its window's borders, behind the pointer
 			// and the scrollbar, and with --no-hscroll never scrolls it: a
-			// person sees the first columns-6 cells, one a rune here (#385).
+			// person sees the first columns-6 Cells, one a rune here (#385).
 			seen := string([]rune(display)[:min(columns-6, len([]rune(display)))])
 			switch id {
 			case "anthropic/model-008-instruct", "openai/model-137-instruct":
@@ -342,18 +342,18 @@ func TestCutIDKeepsWhatTellsIDsApartIssue385(t *testing.T) {
 			given := columnWidth(labelWidth(rows, "labels"), max(1, columns-fzfRowChrome))
 			labels, width := idColumn(rows, "labels", given)
 			if width != given {
-				t.Errorf("%s, %d columns: the column grew from %d to %d cells", c.name, columns, given, width)
+				t.Errorf("%s, %d columns: the column grew from %d to %d Cells", c.name, columns, given, width)
 			}
 			reads := map[string]string{}
 			for i, r := range labels {
-				id, shown := rowID(rows[i]), rowID(r)
-				if cells(shown) > width {
-					t.Errorf("%s, %d columns: %q is %d cells, the column %d", c.name, columns, shown, cells(shown), width)
+				id, shown := RowID(rows[i]), RowID(r)
+				if Cells(shown) > width {
+					t.Errorf("%s, %d columns: %q is %d Cells, the column %d", c.name, columns, shown, Cells(shown), width)
 				}
-				if cells(id) <= width && shown != id {
+				if Cells(id) <= width && shown != id {
 					t.Errorf("%s, %d columns: an id that fits is cut: %q", c.name, columns, shown)
 				}
-				if cells(id) > width && !strings.Contains(shown, "…") {
+				if Cells(id) > width && !strings.Contains(shown, "…") {
 					t.Errorf("%s, %d columns: a cut id must show …: %q", c.name, columns, shown)
 				}
 				if other, ok := reads[shown]; ok {
@@ -369,7 +369,7 @@ func TestCutIDKeepsWhatTellsIDsApartIssue385(t *testing.T) {
 // (#385). At 80 columns, beside a 33-cell "v1" sibling of the same name, a
 // 92-cell CJK id lost the "v2" that tells the two apart: the cut was a head
 // and a tail in runes, and the marker sat between them. One CJK rune is two
-// cells, so the head and tail are taken in cells, and the places a cut id
+// Cells, so the head and tail are taken in Cells, and the places a cut id
 // differs from every other id — the one shown whole too — stay in sight.
 func TestCutIDKeepsWhatTellsItFromAnUncutSiblingIssue385(t *testing.T) {
 	t.Parallel()
@@ -390,12 +390,12 @@ func TestCutIDKeepsWhatTellsItFromAnUncutSiblingIssue385(t *testing.T) {
 		for _, columns := range []int{80, 110} {
 			given := columnWidth(labelWidth(rows, "labels"), max(1, columns-fzfRowChrome))
 			if _, width := idColumn(rows, "labels", given); width != given {
-				t.Errorf("%s, %d columns: the column grew from %d to %d cells", c.name, columns, given, width)
+				t.Errorf("%s, %d columns: the column grew from %d to %d Cells", c.name, columns, given, width)
 			}
 			seen := map[string]string{}
 			for i, row := range (uiTheme{}).searchRows(rows, columns) {
 				_, display, _ := strings.Cut(row, "\t")
-				// A person sees the first columns-6 cells, one a rune here.
+				// A person sees the first columns-6 Cells, one a rune here.
 				shown := string([]rune(display)[:min(columns-6, len([]rune(display)))])
 				if other, ok := seen[shown]; ok && other != ids[i] {
 					t.Errorf("%s, %d columns: %q and %q both show %q", c.name, columns, other, ids[i], shown)
@@ -453,7 +453,7 @@ func TestSearchFindsWhatTheWindowCutsIssue385(t *testing.T) {
 			t.Errorf("fzf finds no row for %q: %v", query, err)
 			continue
 		}
-		if lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n"); len(lines) != 1 || rowID(lines[0]) != want {
+		if lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n"); len(lines) != 1 || RowID(lines[0]) != want {
 			t.Errorf("fzf for %q gave %q, want the one row of %s", query, out, want)
 		}
 	}
@@ -489,13 +489,13 @@ func TestSearchReceiptNamesTheIDOnALongPaddedRowIssue385(t *testing.T) {
 	}
 	old := os.Stderr
 	os.Stderr = w
-	v, rc := uiSelect("search", "Default model — many", rows, "")
+	v, rc := Select("search", "Default model — many", rows, "", nil)
 	os.Stderr = old
 	w.Close()
 	b, _ := io.ReadAll(r)
 	r.Close()
 	if rc != 0 || v != long {
-		t.Fatalf("uiSelect = (%q, %d), want (%q, 0)", v, rc, long)
+		t.Fatalf("Select = (%q, %d), want (%q, 0)", v, rc, long)
 	}
 	if n := strings.Count(string(b), "\n"); n != 1 {
 		t.Fatalf("the answer is %d lines, want the one receipt line: %q", n, b)
@@ -515,7 +515,7 @@ func TestSearchReceiptNamesTheIDOnALongPaddedRowIssue385(t *testing.T) {
 }
 
 // typedLines is the height of an answered prompt's last line: "❯ " plus the
-// echoed cells, wrapped at the terminal's width. Reaching the last column is
+// echoed Cells, wrapped at the terminal's width. Reaching the last column is
 // not a wrap — the next character is — so the erase that folds the question
 // counts every line the answer touched (#361).
 func TestTypedLinesCountsTheWrap(t *testing.T) {
@@ -532,7 +532,7 @@ func TestTypedLinesCountsTheWrap(t *testing.T) {
 
 // The no-terminal picker path (GH-725): a `go test` process often has no
 // terminal, but a developer's machine would let a real fzf find the terminal
-// the test process lacks. So each case runs uiSelect in a child that has no
+// the test process lacks. So each case runs Select in a child that has no
 // controlling terminal at all (a session of its own), with a fixture fzf at
 // the front of its PATH. In that state the picker must not be launched and an
 // answer it could have printed is not a person's choice: every body below
@@ -562,7 +562,7 @@ func TestSearchPickerWithoutTerminalIssue725(t *testing.T) {
 			out, stderr, code := runPickerChild(t, dir, marker)
 			elapsed := time.Since(start)
 			if code != 2 {
-				t.Fatalf("uiSelect rc = %d, want 2 (the no-terminal refusal)\nstdout: %s\nstderr: %s", code, out, stderr)
+				t.Fatalf("Select rc = %d, want 2 (the no-terminal refusal)\nstdout: %s\nstderr: %s", code, out, stderr)
 			}
 			if _, err := os.Stat(marker); err == nil {
 				t.Fatalf("the picker ran with no terminal to answer it; it must not be launched")
@@ -583,10 +583,10 @@ func TestSearchPickerWithoutTerminalIssue725(t *testing.T) {
 	}
 }
 
-// runPickerChild drives one uiSelect("search") in a child that has no
+// runPickerChild drives one Select("search") in a child that has no
 // controlling terminal (Setsid: the state the issue's scripts, pipes and CI
 // jobs are in) and only the fixture fzf on PATH, and returns the child's
-// stdout, stderr and exit code — the code uiSelect returned.
+// stdout, stderr and exit code — the code Select returned.
 func runPickerChild(t *testing.T, pathDir, marker string) (string, string, int) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=TestSearchPickerWithoutTerminalChildHelper", "-test.v=false")
@@ -615,18 +615,18 @@ func runPickerChild(t *testing.T, pathDir, marker string) (string, string, int) 
 }
 
 // TestSearchPickerWithoutTerminalChildHelper is the helper above's child: one
-// uiSelect, its answer on stdout, its exit status the picker's rc.
+// Select, its answer on stdout, its exit status the picker's rc.
 func TestSearchPickerWithoutTerminalChildHelper(t *testing.T) {
 	t.Parallel()
 	if os.Getenv("_CCM725_CHILD") != "1" {
 		t.Skip("helper child: run by TestSearchPickerWithoutTerminalIssue725")
 	}
-	v, rc := uiSelect("search", "Profile", "demo\tDemo profile", "labels")
+	v, rc := Select("search", "Profile", "demo\tDemo profile", "labels", nil)
 	fmt.Printf("choice=%s rc=%d\n", v, rc)
 	os.Exit(rc)
 }
 
-// A numbered round is left as the receipt uiInput folded it to: one row, or
+// A numbered round is left as the receipt Input folded it to: one row, or
 // two when the question and the answer cannot share a line. The erase before
 // the next draw counts those rows, so a two-row receipt must not be taken for
 // one — the list's heading would survive above the redrawn block (#449).
@@ -676,13 +676,13 @@ func TestSearchCancelPrintsTheOneCancelledLineIssue280(t *testing.T) {
 	}
 	old := os.Stderr
 	os.Stderr = w
-	v, rc := uiSelect("search", "Profile", "demo\tDemo profile", "labels")
+	v, rc := Select("search", "Profile", "demo\tDemo profile", "labels", nil)
 	os.Stderr = old
 	w.Close()
 	b, _ := io.ReadAll(r)
 	r.Close()
 	if rc != 1 || v != "" {
-		t.Fatalf("uiSelect = (%q, %d), want (\"\", 1)", v, rc)
+		t.Fatalf("Select = (%q, %d), want (\"\", 1)", v, rc)
 	}
 	if n := strings.Count(string(b), "Cancelled"); n != 1 {
 		t.Fatalf("stderr printed Cancelled %d times, want 1: %q", n, b)
@@ -693,12 +693,12 @@ func TestSearchCancelPrintsTheOneCancelledLineIssue280(t *testing.T) {
 }
 
 // numberWindow is how the numbered menu fits the screen (#387): the whole
-// list while heading, blank, rows and the three prompt lines fit; else the
+// list while heading, blank, rows and the three prompt lines Fit; else the
 // first rows that leave room for the "N more" line and the fzf hint beside
 // that chrome, so the title and the first rows stay in view. One row shows
 // even where the screen is too short for all the chrome. Once a failed answer
 // has left its message standing under the list, that line counts against the
-// fit too: a list that filled the screen cuts rather than push the title off.
+// Fit too: a list that filled the screen cuts rather than push the title off.
 func TestNumberWindowFitsTheScreenIssue387(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -710,9 +710,9 @@ func TestNumberWindowFitsTheScreenIssue387(t *testing.T) {
 		{260, 24, false, 17, true}, // the issue's gateway: 17 rows, 245 more
 		{260, 24, true, 17, true},  // the message takes the hint's line, not a row
 		{20, 24, false, 17, true},  // one row past fitting cuts, not the whole list
-		{19, 24, false, 19, false}, // 19 rows + 5 chrome lines fit a 24-line screen
+		{19, 24, false, 19, false}, // 19 rows + 5 chrome lines Fit a 24-line screen
 		{19, 24, true, 17, true},   // beside the standing message they do not
-		{18, 24, true, 18, false},  // 18 rows still fit with the message
+		{18, 24, true, 18, false},  // 18 rows still Fit with the message
 		{2, 24, false, 2, false},
 		{2, 24, true, 2, false},
 		{1, 24, false, 1, false},
@@ -733,13 +733,8 @@ func TestNumberWindowFitsTheScreenIssue387(t *testing.T) {
 // this machine's own step to get it (#387). A dumb terminal gets the same cut
 // and hint as plain text, and a failed answer's message takes the hint's line,
 // so the retry keeps the block's height. A piped stderr still reports 24 rows
-// to termSize, so the cut renders headless too.
+// to TermSize, so the cut renders headless too.
 func TestNumberListCutsToTheScreenAndNamesTheFzfStepIssue387(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "brew"), []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir)
 	rows := []string{"@keep\tKeep native-model"}
 	for n := 1; n <= 260; n++ {
 		rows = append(rows, fmt.Sprintf("openai/model-%d-instruct\topenai/model-%d-instruct\tfake", n, n))
@@ -753,7 +748,7 @@ func TestNumberListCutsToTheScreenAndNamesTheFzfStepIssue387(t *testing.T) {
 		}
 		old := os.Stderr
 		os.Stderr = w
-		lines := uiTheme{}.numberList("Default model — many", rs, "labels", mode, note)
+		lines := (uiTheme{fzfStep: func() string { return "brew install fzf" }}).numberList("Default model — many", rs, "labels", mode, note)
 		os.Stderr = old
 		w.Close()
 		b, _ := io.ReadAll(r)
@@ -817,11 +812,11 @@ func TestNumberListCutsToTheScreenAndNamesTheFzfStepIssue387(t *testing.T) {
 	if strings.Contains(out, "fzf adds search") {
 		t.Fatalf("retry render must give the message the hint's line:\n%s", out)
 	}
-	// A list that fit the screen whole cuts rather than overflow beside the
-	// message: 19 rows fit alone, not with the standing line.
+	// A list that Fit the screen whole cuts rather than overflow beside the
+	// message: 19 rows Fit alone, not with the standing line.
 	out, lines := render(rows[:19], numberFold, "")
 	if lines != 21 || strings.Contains(out, "more\n") || strings.Contains(out, "fzf adds search") {
-		t.Fatalf("19 rows fit alone: %d lines\n%s", lines, out)
+		t.Fatalf("19 rows Fit alone: %d lines\n%s", lines, out)
 	}
 	out, _ = cutRender(rows[:19], numberFold, numberMiss)
 	if !strings.Contains(out, "  ↓ 2 more\n") {
@@ -1094,7 +1089,7 @@ func TestAnEscWindowStillEndsAfterIdleReads(t *testing.T) {
 // up after a budget cut four ids alike; every cut now parts the ids by
 // construction, the column grows only past what no cut fits, and an id that
 // fits stays whole. Each cut id shows its own characters, in order, with "…"
-// for what it hides. A column of 17 cells or more, half what an 80-column
+// for what it hides. A column of 17 Cells or more, half what an 80-column
 // terminal gives, never grows for these few ids: a grown column pushes every
 // name, and the end of a long id, out of sight.
 func TestCutIDsNeverReadAlikeIssue385(t *testing.T) {
@@ -1141,10 +1136,10 @@ func TestCutIDsNeverReadAlikeIssue385(t *testing.T) {
 				t.Fatalf("%q at %d: %q and %q both read %q", ids, given, other, id, shown)
 			}
 			reads[shown] = id
-			if cells(shown) > width {
-				t.Fatalf("%q at %d: %q is %d cells, the column %d", ids, given, shown, cells(shown), width)
+			if Cells(shown) > width {
+				t.Fatalf("%q at %d: %q is %d Cells, the column %d", ids, given, shown, Cells(shown), width)
 			}
-			if cells(id) <= given {
+			if Cells(id) <= given {
 				if shown != id {
 					t.Fatalf("%q at %d: %q fits and is cut to %q", ids, given, id, shown)
 				}
@@ -1191,7 +1186,7 @@ func TestSearchRowsShowEveryRowApartIssue385(t *testing.T) {
 			seen := map[string]string{}
 			for i, row := range (uiTheme{}).searchRows(rows, columns) {
 				_, display, _ := strings.Cut(row, "\t")
-				// A person sees the first columns-6 cells, one a rune here.
+				// A person sees the first columns-6 Cells, one a rune here.
 				shown := string([]rune(display)[:min(columns-6, len([]rune(display)))])
 				if other, ok := seen[shown]; ok {
 					t.Errorf("%d columns: %q and %q both show %q", columns, other, ids[i], shown)
@@ -1211,7 +1206,7 @@ func TestSearchRowsShowEveryRowApartIssue385(t *testing.T) {
 // Many ids that only a length tells apart keep the column and read apart in
 // what fzf shows (#385): "model-" repeated n times for n from 20 to 55, or to
 // 74, beside a short id, all named alike. Parting them where the shorter ends
-// took marks wider than any viewport, so the column grew to 71 and 109 cells
+// took marks wider than any viewport, so the column grew to 71 and 109 Cells
 // and every name left the window. Each is cut to a head and a tail of its own.
 // Beside them a copy of the 20-repeat id with one character changed to "X"
 // keeps that X in sight: a head and a tail of its own alone hid it, so the
@@ -1241,7 +1236,7 @@ func TestSearchRowsShowManyRepeatedIDsApartIssue385(t *testing.T) {
 		for _, columns := range []int{80, 110} {
 			given := columnWidth(labelWidth(rows, "labels"), max(1, columns-fzfRowChrome))
 			if _, width := idColumn(rows, "labels", given); width != given {
-				t.Errorf("%d ids, %d columns: the column grew from %d to %d cells", len(ids), columns, given, width)
+				t.Errorf("%d ids, %d columns: the column grew from %d to %d Cells", len(ids), columns, given, width)
 			}
 			seen := map[string]string{}
 			for i, row := range (uiTheme{}).searchRows(rows, columns) {
@@ -1295,7 +1290,7 @@ func TestSearchRowsCountOneIDOnManyRowsOnceIssue385(t *testing.T) {
 	forms := map[string][]string{}
 	for i, row := range (uiTheme{}).searchRows(rows, columns) {
 		_, display, _ := strings.Cut(row, "\t")
-		// A person sees the first columns-6 cells, one a rune here.
+		// A person sees the first columns-6 Cells, one a rune here.
 		shown := string([]rune(display)[:min(columns-6, len([]rune(display)))])
 		forms[ids[i]] = append(forms[ids[i]], shown)
 		if ids[i] == short {
@@ -1335,7 +1330,7 @@ func TestSearchRowsCountOneIDOnManyRowsOnceIssue385(t *testing.T) {
 // width, so the name beside a short id stays in sight, and no two rows read
 // alike (#385). Beside them an id that differs from a at one character was
 // cut on its own, one repeated id was then cut like it, and the column grew
-// to 126 cells.
+// to 126 Cells.
 func TestCutIDsPartIdsOnlyALengthTellsApartIssue385(t *testing.T) {
 	a, b := strings.Repeat("model-", 20), strings.Repeat("model-", 21)
 	once := []rune(a)
@@ -1350,7 +1345,7 @@ func TestCutIDsPartIdsOnlyALengthTellsApartIssue385(t *testing.T) {
 		for _, given := range []int{34, 49, 20, 8} {
 			out, width := cutIDs(c, given)
 			if width != given {
-				t.Errorf("%q at %d: the column grew to %d cells", c, given, width)
+				t.Errorf("%q at %d: the column grew to %d Cells", c, given, width)
 			}
 			reads := map[string]string{}
 			for i, id := range c {
@@ -1358,24 +1353,24 @@ func TestCutIDsPartIdsOnlyALengthTellsApartIssue385(t *testing.T) {
 					t.Errorf("%q at %d: %q and %q both read %q", c, given, other, id, out[i])
 				}
 				reads[out[i]] = id
-				if cells(out[i]) > width || (cells(id) <= given) != (out[i] == id) {
-					t.Errorf("%q at %d: %q shows as %q (%d cells)", c, given, id, out[i], cells(out[i]))
+				if Cells(out[i]) > width || (Cells(id) <= given) != (out[i] == id) {
+					t.Errorf("%q at %d: %q shows as %q (%d Cells)", c, given, id, out[i], Cells(out[i]))
 				}
 			}
 		}
 	}
-	// Four such ids in a column of 3 cells: no cut that parts them fits, so
+	// Four such ids in a column of 3 Cells: no cut that parts them fits, so
 	// the column grows, only to the fewest marks that part them: "…", "…a…",
 	// "…a…a…" and "…a…a…ab".
 	many := []string{strings.Repeat("ab", 30), strings.Repeat("ab", 31), strings.Repeat("ab", 32), strings.Repeat("ab", 33)}
 	out, width := cutIDs(many, 3)
 	if width != 7 {
-		t.Errorf("four repeats at 3 cells: the column is %d cells, want 7", width)
+		t.Errorf("four repeats at 3 Cells: the column is %d Cells, want 7", width)
 	}
 	reads := map[string]bool{}
 	for _, f := range out {
-		if reads[f] || cells(f) > width {
-			t.Errorf("four repeats at 3 cells: %q reads like another or overflows: %q", f, out)
+		if reads[f] || Cells(f) > width {
+			t.Errorf("four repeats at 3 Cells: %q reads like another or overflows: %q", f, out)
 		}
 		reads[f] = true
 	}
@@ -1530,5 +1525,25 @@ func TestTTYGoneClosedPTYAndDevNull(t *testing.T) {
 
 	if ttyGone(strings.NewReader("")) {
 		t.Fatalf("ttyGone(non-file reader) = true, want false")
+	}
+}
+
+const browserLoginsFixture = "Antigravity, Codex, Devin, Kimi For Coding (global), Kimi For Coding (China)"
+
+// Issue #1210 review: a row too wide for its detail column wraps under that
+// column instead of cutting the disclosure away. The half-row case leaves 37
+// detail cells, where the fitter used to hide the bridge and the account.
+func TestProviderRowLinesKeepTheWholeDisclosure(t *testing.T) {
+	t.Parallel()
+	row := "Kimi For Coding (global)\tMay open a browser: device code via cliproxyapi: kimi.ai account"
+	const labelCells = 24
+	for _, detailCells := range []int{50, 37} {
+		lines := (uiTheme{}).rowLines(row, labelCells, false, detailCells+labelCells+uiGap)
+		joined := strings.Join(lines, " ")
+		for _, want := range []string{"May open a browser", "device code", "cliproxyapi", "kimi.ai account"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("detail fitted to %d cells = %q, loses %q", detailCells, joined, want)
+			}
+		}
 	}
 }

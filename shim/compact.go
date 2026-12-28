@@ -375,9 +375,21 @@ func removeCompactedRows(dir string, budget CompactBudget, folder, rows, dropped
 		}
 		unlinked++
 	}
-	// A row no reader counts — zero bytes from a crash inside the writer's
-	// claim, a truncated write, anything that is not one JSON object — leaves
-	// the folder so the day can close, and its bytes are the record of it.
+	unlinked += dropUnreadableRows(dir, budget, dropped)
+	if err := syncUsageDir(dir); err != nil {
+		return true, err
+	}
+	if err := removeDayDir(dir); err != nil {
+		return true, err
+	}
+	return publish || unlinked > 0, syncUsageDir(filepath.Dir(dir))
+}
+
+// A row no reader counts — zero bytes from a crash inside the writer's claim,
+// a truncated write, anything that is not one JSON object — leaves the folder
+// so the day can close, and its bytes are the record of it.
+func dropUnreadableRows(dir string, budget CompactBudget, dropped []paths.UsageArchiveRow) int {
+	unlinked := 0
 	for _, row := range dropped {
 		if budget.spent() {
 			break
@@ -393,13 +405,7 @@ func removeCompactedRows(dir string, budget CompactBudget, folder, rows, dropped
 		fmt.Fprintf(os.Stderr, "usage-compact: dropped %s, a row no reader counts (%d bytes); kept at %s\n", filepath.Join(dir, row.Name), len(row.Data), kept)
 		unlinked++
 	}
-	if err := syncUsageDir(dir); err != nil {
-		return true, err
-	}
-	if err := removeDayDir(dir); err != nil {
-		return true, err
-	}
-	return publish || unlinked > 0, syncUsageDir(filepath.Dir(dir))
+	return unlinked
 }
 
 func removeDayDir(dir string) error {
@@ -587,39 +593,47 @@ func readUsageFolder(dir string, budget CompactBudget) ([]paths.UsageArchiveRow,
 		if budget.spent() {
 			return nil, errOverBudget
 		}
-		// OpenRegular never waits on the open: a FIFO under a receipt's name
-		// would otherwise hold this pass, and the store's exclusive lock, until
-		// a writer appeared (INTENT 8, #654). Not a regular file fails the day,
-		// which the walk names and passes over.
-		f, info, err := paths.OpenRegular(filepath.Join(dir, entry.Name()))
+		row, err := readUsageFolderRow(dir, entry.Name(), budget, total)
 		if err != nil {
-			return nil, fmt.Errorf("%s: invalid receipt file %s: %w", dir, entry.Name(), err)
+			return nil, err
 		}
-		if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Nlink > 1 {
-			f.Close()
-			return nil, errUsageHardlinks
-		}
-		var r io.Reader = f
-		if budget.MaxBytes > 0 {
-			left := budget.MaxBytes - total
-			if info.Size() > left {
-				f.Close()
-				return nil, errOverBudget
-			}
-			r = io.LimitReader(f, left+1)
-		}
-		data, err := io.ReadAll(r)
-		cerr := f.Close()
-		if err != nil || cerr != nil {
-			return nil, errors.Join(err, cerr)
-		}
-		total += int64(len(data))
-		if budget.MaxBytes > 0 && total > budget.MaxBytes {
-			return nil, errOverBudget
-		}
-		rows = append(rows, paths.UsageArchiveRow{Name: entry.Name(), MTimeNS: info.ModTime().UnixNano(), Data: data})
+		total += int64(len(row.Data))
+		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+func readUsageFolderRow(dir, name string, budget CompactBudget, total int64) (paths.UsageArchiveRow, error) {
+	// OpenRegular never waits on the open: a FIFO under a receipt's name would
+	// otherwise hold this pass, and the store's exclusive lock, until a writer
+	// appeared (INTENT 8, #654). Not a regular file fails the day, which the
+	// walk names and passes over.
+	f, info, err := paths.OpenRegular(filepath.Join(dir, name))
+	if err != nil {
+		return paths.UsageArchiveRow{}, fmt.Errorf("%s: invalid receipt file %s: %w", dir, name, err)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Nlink > 1 {
+		f.Close()
+		return paths.UsageArchiveRow{}, errUsageHardlinks
+	}
+	var r io.Reader = f
+	if budget.MaxBytes > 0 {
+		left := budget.MaxBytes - total
+		if info.Size() > left {
+			f.Close()
+			return paths.UsageArchiveRow{}, errOverBudget
+		}
+		r = io.LimitReader(f, left+1)
+	}
+	data, err := io.ReadAll(r)
+	cerr := f.Close()
+	if err != nil || cerr != nil {
+		return paths.UsageArchiveRow{}, errors.Join(err, cerr)
+	}
+	if budget.MaxBytes > 0 && total+int64(len(data)) > budget.MaxBytes {
+		return paths.UsageArchiveRow{}, errOverBudget
+	}
+	return paths.UsageArchiveRow{Name: name, MTimeNS: info.ModTime().UnixNano(), Data: data}, nil
 }
 
 // A killed first publication can rebuild only from a complete, unchanged source

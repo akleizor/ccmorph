@@ -82,8 +82,8 @@ func hostedSupervisorRuns(s *hostedSupervisor) bool {
 // row that claims hosted: the claim is exactly what the stamp disproves. A
 // record written before the stamp existed keeps the behavior it had: nobody's
 // doctor goes quiet merely because their supervisor has not restarted yet.
-func (flow *doctorFlow) doctorRemoteControl(name string, f map[string]string) {
-	raw, err := paths.ReadRegularFile(filepath.Join(flow.l.dir, "profiles", ".rc-bridge", "hosted.json"))
+func (flow *doctorRunner) doctorRemoteControl(name string, f map[string]string) {
+	raw, err := paths.ReadRegularFile(filepath.Join(flow.env.dir, "profiles", ".rc-bridge", "hosted.json"))
 	if err != nil {
 		return // nothing published (no supervisor ran, or it stopped cleanly), or no regular file: no row, no waiting
 	}
@@ -96,13 +96,30 @@ func (flow *doctorFlow) doctorRemoteControl(name string, f map[string]string) {
 		return
 	}
 	if !hostedSupervisorRuns(hosted.Supervisor) {
-		flow.status("INFO", "remote control: not hosted; the record was left by supervisor "+
+		printStatus("INFO", "remote control: not hosted; the record was left by supervisor "+
 			strconv.Itoa(hosted.Supervisor.Pid)+", which is not running — start it with "+
 			"launchctl kickstart -k gui/$(id -u)/com.ccmorph.rc-hosts")
 		return
 	}
-	served, edgePID, published := readHostedEdge(flow.l, name)
-	want := remoteControlRequestedTiers(flow.l, name, f, hosted.Overrides)
+	served, edgePID, published := readHostedEdge(flow.env, name)
+	want := remoteControlRequestedTiers(flow.env, name, f, hosted.Overrides)
+	if !published {
+		// Nothing to compare: no edge has published for this route (or only a
+		// twin's record, which is no one's live edge), and a fresh edge starts
+		// on the current map — nothing is stale yet.
+		printStatus("INFO", "remote control: hosted; no edge record to compare (a running edge publishes one)")
+		return
+	}
+	reportRemoteControlTurns(flow.env, edgePID)
+	if reportHostedTierDrift(flow, want, served) {
+		printStatus("WARN", "remote control: restart the supervisor to repin every host: "+
+			"launchctl kickstart -k gui/$(id -u)/com.ccmorph.rc-hosts")
+		return
+	}
+	printStatus("OK", "remote control: hosted; the edge pins the tiers this profile maps")
+}
+
+func reportHostedTierDrift(flow *doctorRunner, want, served map[string]string) bool {
 	aliases := make([]string, 0, len(want)+len(served))
 	for alias := range want {
 		aliases = append(aliases, alias)
@@ -113,15 +130,7 @@ func (flow *doctorFlow) doctorRemoteControl(name string, f map[string]string) {
 		}
 	}
 	slices.Sort(aliases)
-	if !published {
-		// Nothing to compare: no edge has published for this route (or only a
-		// twin's record, which is no one's live edge), and a fresh edge starts
-		// on the current map — nothing is stale yet.
-		flow.status("INFO", "remote control: hosted; no edge record to compare (a running edge publishes one)")
-		return
-	}
-	reportRemoteControlTurns(flow.l, edgePID)
-	drifted := 0
+	drifted := false
 	for _, alias := range aliases {
 		w, wanted := want[alias]
 		s, pinned := served[alias]
@@ -130,26 +139,21 @@ func (flow *doctorFlow) doctorRemoteControl(name string, f map[string]string) {
 		case wanted && pinned && w != s:
 			flow.status("WARN", "remote control: the hosted edge pins "+alias+"="+s+
 				"; this profile maps "+alias+"="+w+" — phone sessions start on the old map")
-			drifted++
+			drifted = true
 		case wanted && !pinned:
 			flow.status("WARN", "remote control: the hosted edge pins no "+alias+" model; this profile maps "+
 				alias+"="+w+" — phone sessions send the native id instead")
-			drifted++
+			drifted = true
 		case pinned && !wanted:
 			flow.status("WARN", "remote control: the hosted edge pins "+alias+"="+s+
 				"; this profile maps no "+alias+" model — phone sessions get a model the profile does not name")
-			drifted++
+			drifted = true
 		}
 	}
-	if drifted > 0 {
-		flow.status("WARN", "remote control: restart the supervisor to repin every host: "+
-			"launchctl kickstart -k gui/$(id -u)/com.ccmorph.rc-hosts")
-		return
-	}
-	flow.status("OK", "remote control: hosted; the edge pins the tiers this profile maps")
+	return drifted
 }
 
-func readHostedEdge(l *launcher, name string) (served map[string]string, edgePID int, published bool) {
+func readHostedEdge(l *runtimeEnv, name string) (served map[string]string, edgePID int, published bool) {
 	// The served side is what the launcher published about its own edge; a
 	// record naming another route is that route's, never this one's (#846).
 	// Read through the store's nonblocking regular-file reader: a FIFO left
@@ -176,12 +180,12 @@ func readHostedEdge(l *launcher, name string) (served map[string]string, edgePID
 	return served, edgePID, published
 }
 
-func remoteControlRequestedTiers(l *launcher, name string, f, overrides map[string]string) map[string]string {
+func remoteControlRequestedTiers(l *runtimeEnv, name string, f, overrides map[string]string) map[string]string {
 	want := map[string]string{}
 	for _, tier := range modelid.TierWords {
 		if m, ok := resolveTier(tier,
 			func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
-			func(t string) (string, bool) { return l.runner().tierAlias(name, t) }); ok &&
+			func(t string) (string, bool) { return l.tierAlias(name, t) }); ok &&
 			!strings.HasPrefix(strings.ToLower(m), "claude-"+tier) {
 			want[tier] = m
 		}
@@ -194,7 +198,7 @@ func remoteControlRequestedTiers(l *launcher, name string, f, overrides map[stri
 	return want
 }
 
-func reportRemoteControlTurns(l *launcher, edgePID int) {
+func reportRemoteControlTurns(l *runtimeEnv, edgePID int) {
 	// GH-977: every session turn's reply answers asked-vs-served (the #920 audit),
 	// and the proxy keeps this edge run's outcome in served.<edge pid>.json beside
 	// its held record, so the profile picked in Stark either served or said so
@@ -226,10 +230,10 @@ func reportRemoteControlTurns(l *launcher, edgePID int) {
 			}
 			if json.Unmarshal(b, &out) == nil && out.EdgeStarted == edgeRun && out.Turns > 0 {
 				if out.Misses > 0 {
-					l.status("WARN", fmt.Sprintf("remote control: %d of %d session turns since this edge started were served by another endpoint than the pick chose; last: %s",
+					printStatus("WARN", fmt.Sprintf("remote control: %d of %d session turns since this edge started were served by another endpoint than the pick chose; last: %s",
 						out.Misses, out.Turns, out.LastMiss.Line))
 				} else {
-					l.status("INFO", fmt.Sprintf("remote control: all %d session turns since this edge started were served by the endpoint their pick chose", out.Turns))
+					printStatus("INFO", fmt.Sprintf("remote control: all %d session turns since this edge started were served by the endpoint their pick chose", out.Turns))
 				}
 			}
 		}

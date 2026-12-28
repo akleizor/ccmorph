@@ -73,9 +73,13 @@ func copyVerified(f, dest string) error {
 		os.Remove(name)
 		return err
 	}
+	return publishVerifiedCopy(name, dest)
+}
+
+func publishVerifiedCopy(name, dest string) error {
 	// Publish without overwrite: link(2) refuses an existing dest, so a file
 	// another writer created meanwhile is never clobbered.
-	err = linkFile(name, dest)
+	err := linkFile(name, dest)
 	if err == nil || errors.Is(err, fs.ErrExist) {
 		os.Remove(name)
 		return err

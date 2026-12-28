@@ -28,8 +28,8 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-func (flow *sessionRunner) route(penv []string, port, key string, adapter bool) ([]string, bool) {
-	return ops.LaunchEnv(penv, port, key, adapter, flow.l.adapter.port, os.Getenv("CCMORPH_TASK"), os.Getenv("CCMORPH_ATTEMPT"), os.Getenv("CLAUDE_CODE_SESSION_ID")), true
+func (flow *sessionState) route(penv []string, port, key string, adapter bool) ([]string, bool) {
+	return ops.LaunchEnv(penv, port, key, adapter, flow.adapter.port, os.Getenv("CCMORPH_TASK"), os.Getenv("CCMORPH_ATTEMPT"), os.Getenv("CLAUDE_CODE_SESSION_ID")), true
 }
 
 // usageHookFor is the Stop hook a launch installs to record its own usage. A
@@ -48,19 +48,19 @@ func (flow *sessionRunner) route(penv []string, port, key string, adapter bool) 
 // launch from an installed build writes the hook. The command is built by
 // settingscompose's one builder, which also matches it, so the spelling and
 // the recognition cannot drift (#638).
-func (flow *sessionRunner) usageHookFor(name, typ, usageRoute string) string {
+func usageHookFor(flow *runtimeEnv, name, typ, usageRoute string) string {
 	pricing := usagePricing(typ, usageRoute)
 	if pricing == "" {
 		return ""
 	}
-	core := stableCore(flow.l.libexec)
+	core := stableCore(flow.libexec)
 	if core == "" {
 		// No install on the machine and no core of its own to name: a build
 		// outside the install never freezes its location into a live profile
 		// (#987). A profile that already carries a hook keeps that command —
 		// the fold re-lays the same line — and one that carries none gets
 		// none. The next launch from an installed build writes the hook.
-		return flow.currentUsageHook(name)
+		return currentUsageHook(flow, name)
 	}
 	return settingscompose.UsageHookCommand(core, name, pricing)
 }
@@ -70,8 +70,8 @@ func (flow *sessionRunner) usageHookFor(name, typ, usageRoute string) string {
 // leaves it exactly where it is: settingscompose drops the old entry and re-
 // adds this command unchanged. A settings file that cannot be read or parsed
 // carries no hook to keep.
-func (flow *sessionRunner) currentUsageHook(name string) string {
-	b, err := os.ReadFile(filepath.Join(flow.l.profileDirs, name, settingscompose.GeneratedFile))
+func currentUsageHook(flow *runtimeEnv, name string) string {
+	b, err := os.ReadFile(filepath.Join(flow.profileDirs, name, settingscompose.GeneratedFile))
 	if err != nil {
 		return ""
 	}
@@ -175,7 +175,7 @@ func inEdge() bool {
 
 // nestedEdgeEnv is _ccm_nested_edge_env: inside the Remote Control edge, the
 // route keys it named for a native launch.
-func (flow *sessionRunner) nestedEdgeEnv(keys ...string) []string {
+func nestedEdgeEnv(keys ...string) []string {
 	if !loopbackHTTPSProxy() {
 		return nil
 	}
@@ -195,21 +195,21 @@ func (flow *sessionRunner) nestedEdgeEnv(keys ...string) []string {
 
 // adapterModel is the gateway id the adapter serves: the explicit or default
 // model, a tier word resolved by resolveTier — the one spelling of that rule.
-func (flow *sessionRunner) adapterModel(name string, penv []string, explicit, defaultModel string) (string, bool) {
+func (flow *sessionState) adapterModel(name string, penv []string, explicit, defaultModel string) (string, bool) {
 	model := explicit
 	if model == "" {
 		model = defaultModel
 	}
 	resolved, ok := resolveTier(model,
 		func(key string) (string, bool) { return envGet(penv, key) },
-		func(tier string) (string, bool) { return flow.tierAlias(name, tier) })
+		func(tier string) (string, bool) { return flow.env.tierAlias(name, tier) })
 	if !ok {
-		origin := flow.l.verbs().modelOrigin(name)
+		origin := flow.env.modelOrigin(name)
 		if explicit != "" {
 			origin = "given with --model"
 		}
 		base, _ := envGet(penv, "ANTHROPIC_BASE_URL")
-		flow.l.err(ops.UnservedTier(name, modelid.TierWord(model), origin, ops.ServedSample(flow.l.conf(name), flow.listed(base, authKey(penv)))))
+		flow.env.err(ops.UnservedTier(name, modelid.TierWord(model), origin, ops.ServedSample(flow.env.conf(name), flow.listed(base, authKey(penv)))))
 		return "", false
 	}
 	return resolved, true
@@ -219,8 +219,8 @@ func (flow *sessionRunner) adapterModel(name string, penv []string, explicit, de
 // gateway or provider profile using the same tier resolution (resolveTier) and
 // served-listing refusal (ops.ServedRefusal) that --model uses, while leaving
 // the caller's --fallback-model flag untouched on claude's argv.
-func (flow *sessionRunner) validateFallbackModels(name string, penv, fallbacks []string, base, key string) bool {
-	cf, hasConf := flow.l.readQuiet(name)
+func (flow *sessionState) validateFallbackModels(name string, penv, fallbacks []string, base, key string) bool {
+	cf, hasConf := flow.env.readQuiet(name)
 	listing, hasListing := flow.listing(base, key)
 	var modelMap string
 	if hasConf {
@@ -229,14 +229,14 @@ func (flow *sessionRunner) validateFallbackModels(name string, penv, fallbacks [
 	for _, fb := range fallbacks {
 		resolved, ok := resolveTier(fb,
 			func(k string) (string, bool) { return envGet(penv, k) },
-			func(tier string) (string, bool) { return flow.tierAlias(name, tier) })
+			func(tier string) (string, bool) { return flow.env.tierAlias(name, tier) })
 		if !ok {
-			flow.l.err(ops.UnservedTier(name, modelid.TierWord(fb), "given with --fallback-model", ops.ServedSample(flow.l.conf(name), flow.listed(base, key))))
+			flow.env.err(ops.UnservedTier(name, modelid.TierWord(fb), "given with --fallback-model", ops.ServedSample(flow.env.conf(name), flow.listed(base, key))))
 			return false
 		}
 		if hasListing {
 			if msg, refuse := ops.ServedRefusal(listing, resolved, modelMap, name); refuse {
-				flow.l.err(msg)
+				flow.env.err(msg)
 				return false
 			}
 		}
@@ -263,32 +263,32 @@ func daemonCore(libexec string) string {
 	return core
 }
 
-func (flow *sessionRunner) adapterStart(name, model string) bool {
-	bin := daemonCore(flow.l.libexec)
+func (flow *sessionState) adapterStart(name, model string) bool {
+	bin := daemonCore(flow.env.libexec)
 	if !paths.IsExecutable(bin) {
-		flow.l.err("profile '" + name + "' needs an adapter but " + bin + " is not executable")
+		flow.env.err("profile '" + name + "' needs an adapter but " + bin + " is not executable")
 		return false
 	}
-	if flow.l.adapter.ticket != nil {
+	if flow.adapter.ticket != nil {
 		// A guarded launch (issue #1285) gets its own adapter, tailed to this
 		// process and registered nowhere: a shared listener serves its profile
 		// without a guard, and two guarded launches of one profile cannot
 		// share one allowance or one listener. The knobs travel to it in the
 		// inherited environment, where its shim parses them.
-		pid, port, stop, ok := ops.GuardedAdapter(bin, name, model, flow.logOrNull(), flow.l.adapter.ticket, os.Stderr)
+		pid, port, stop, ok := ops.GuardedAdapter(bin, name, model, logOrNull(flow.env), flow.adapter.ticket, os.Stderr)
 		if !ok {
 			return false
 		}
-		flow.l.mu.Lock()
-		flow.l.adapter.pid, flow.l.adapter.port, flow.l.adapter.profile, flow.l.adapter.modelHint, flow.l.adapter.guardedStop = pid, port, name, model, stop
-		flow.l.mu.Unlock()
+		flow.mu.Lock()
+		flow.adapter.pid, flow.adapter.port, flow.adapter.profile, flow.adapter.modelHint, flow.adapter.guardedStop = pid, port, name, model, stop
+		flow.mu.Unlock()
 		return true
 	}
-	pid := flow.l.launcherPID
+	pid := flow.env.launcherPID
 	if pid <= 0 {
 		pid = os.Getpid()
 	}
-	lease, ok := daemonclient.AcquireDaemonLease(bin, flow.l.dir, flow.l.profileDirs, name, model, "session", pid, os.Stderr)
+	lease, ok := daemonclient.AcquireDaemonLease(bin, flow.env.dir, flow.env.profileDirs, name, model, "session", pid, os.Stderr)
 	if !ok {
 		if !lease.Refused {
 			if why := flow.routeRefusal(name); why != "" {
@@ -301,28 +301,28 @@ func (flow *sessionRunner) adapterStart(name, model string) bool {
 		}
 		return false
 	}
-	flow.l.mu.Lock()
-	flow.l.adapter.profile = name
-	flow.l.adapter.modelHint = model
+	flow.mu.Lock()
+	flow.adapter.profile = name
+	flow.adapter.modelHint = model
 	if lease.Native {
-		flow.l.adapter.port = ""
-		flow.l.mu.Unlock()
+		flow.adapter.port = ""
+		flow.mu.Unlock()
 		return true
 	}
-	flow.l.adapter.lease, flow.l.adapter.pid, flow.l.adapter.port = lease, lease.PID, lease.Port
-	flow.l.mu.Unlock()
+	flow.adapter.lease, flow.adapter.pid, flow.adapter.port = lease, lease.PID, lease.Port
+	flow.mu.Unlock()
 	return true
 }
 
 // adapterStop lets go of this launch's daemon lease (or private guarded adapter).
-func (flow *sessionRunner) adapterStop() {
-	flow.l.mu.Lock()
-	guarded := flow.l.adapter.guardedStop
-	lease := flow.l.adapter.lease
-	flow.l.adapter.guardedStop = nil
-	flow.l.adapter.lease = nil
-	flow.l.adapter.pid, flow.l.adapter.profile, flow.l.adapter.port, flow.l.adapter.modelHint = 0, "", "", ""
-	flow.l.mu.Unlock()
+func (flow *sessionState) adapterStop() {
+	flow.mu.Lock()
+	guarded := flow.adapter.guardedStop
+	lease := flow.adapter.lease
+	flow.adapter.guardedStop = nil
+	flow.adapter.lease = nil
+	flow.adapter.pid, flow.adapter.profile, flow.adapter.port, flow.adapter.modelHint = 0, "", "", ""
+	flow.mu.Unlock()
 	if guarded != nil {
 		guarded()
 	}
@@ -331,42 +331,42 @@ func (flow *sessionRunner) adapterStop() {
 
 // runClaude is _ccm_run_claude: Claude Code as this launcher's child, through the
 // core's session setup, its status as a shell would report it.
-func (flow *sessionRunner) runClaude(env, args []string) int {
+func (flow *sessionState) runClaude(env, args []string) int {
 	envFile, err := flow.writeSessionEnv(env)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ccmorph: "+err.Error())
 		return 1
 	}
 	defer os.Remove(envFile) // the helper removes it on read; this is the backstop
-	argv := append([]string{"util", "claude-session", strings.Join(flow.l.env.tuning, " "), strings.Join(flow.l.env.profileEnv, " "),
-		strings.Join(flow.l.env.launchEnv, " "), strings.Join(flow.l.env.backend, " "), envFile}, "--")
+	argv := append([]string{"util", "claude-session", strings.Join(flow.env.env.tuning, " "), strings.Join(flow.env.env.profileEnv, " "),
+		strings.Join(flow.env.env.launchEnv, " "), strings.Join(flow.env.env.backend, " "), envFile}, "--")
 	argv = append(argv, args...)
-	cmd := exec.Command(filepath.Join(flow.l.libexec, "ccmorph-core"), argv...)
+	cmd := exec.Command(filepath.Join(flow.env.libexec, "ccmorph-core"), argv...)
 	// The helper's own key names the run/ root the env file above already used; the
 	// private view falls back there when TMPDIR cannot be written (#140). The helper
 	// unsets it, so neither claude nor its children ever see it.
-	cmd.Env = append(os.Environ(), "CCMORPH_NOTICE="+flow.l.run.notice, "_CCMORPH_RUN_DIR="+filepath.Join(flow.l.dir, "run"))
+	cmd.Env = append(os.Environ(), "CCMORPH_NOTICE="+flow.run.notice, "_CCMORPH_RUN_DIR="+filepath.Join(flow.env.dir, "run"))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	flow.l.mu.Lock()
-	flow.l.run.forwarded = 0
+	flow.mu.Lock()
+	flow.run.forwarded = 0
 	if err := cmd.Start(); err != nil {
-		flow.l.mu.Unlock()
+		flow.mu.Unlock()
 		fmt.Fprintln(os.Stderr, "ccmorph: "+err.Error())
 		return 127
 	}
-	flow.l.run.ranClaude = true
-	flow.l.run.child = cmd.Process
-	flow.l.mu.Unlock()
+	flow.run.ranClaude = true
+	flow.run.child = cmd.Process
+	flow.mu.Unlock()
 	configDir, _ := envGet(env, "CLAUDE_CONFIG_DIR")
-	if relayID, ok := envGet(env, "CCMORPH_RELAY_ID"); ok && relayID != "" && flow.l.run.activeSession != nil {
-		rec := *flow.l.run.activeSession
+	if relayID, ok := envGet(env, "CCMORPH_RELAY_ID"); ok && relayID != "" && flow.run.activeSession != nil {
+		rec := *flow.run.activeSession
 		rec.RelayID = relayID
-		rec.RelayPID = flow.l.launcherPID
+		rec.RelayPID = flow.env.launcherPID
 		if rec.RelayPID <= 0 {
 			rec.RelayPID = os.Getpid()
 		}
 		rec.ClaudePID = cmd.Process.Pid
-		rec.Version = flow.l.version
+		rec.Version = flow.env.version
 		rec.Binary = currentExecPath()
 		rec.ConfigDir = configDir
 		if rec.ConfigDir == "" {
@@ -379,18 +379,18 @@ func (flow *sessionRunner) runClaude(env, args []string) int {
 			rec.Private = true
 		}
 		rec.StartedAt = currentTimestamp()
-		if recPath := flow.l.verbs().writeSessionRecord(rec); recPath != "" {
+		if recPath := (&verbCLI{env: flow.env}).writeSessionRecord(rec); recPath != "" {
 			defer os.Remove(recPath)
 		}
 	}
 	err = cmd.Wait()
-	flow.l.mu.Lock()
-	flow.l.run.child = nil
-	flow.l.mu.Unlock()
-	flow.l.run.ended = readEndedSession(cmd.Process.Pid)
+	flow.mu.Lock()
+	flow.run.child = nil
+	flow.mu.Unlock()
+	flow.run.ended = readEndedSession(cmd.Process.Pid)
 	// The child runs in this process's working directory (cmd.Dir is unset), so a
 	// relative CLAUDE_CONFIG_DIR names the store transcriptStore resolves against it.
-	flow.l.run.endedTranscript = readEndedTranscript(cmd.Process.Pid, flow.l.profileDirs, configDir)
+	flow.run.endedTranscript = readEndedTranscript(cmd.Process.Pid, flow.env.profileDirs, configDir)
 	if err == nil {
 		return 0
 	}
@@ -428,34 +428,34 @@ func writeEnvFile(dir string, env []string) (string, error) {
 // writeSessionEnv writes the launch env to a 0600 file in TMPDIR, or under the
 // state dir's run/ (0700) when TMPDIR cannot be written: a launch must still
 // start, and the env must still stay off the argument vector (#112).
-func (flow *sessionRunner) writeSessionEnv(env []string) (string, error) {
+func (flow *sessionState) writeSessionEnv(env []string) (string, error) {
 	path, err := writeEnvFile("", env)
-	if err == nil || flow.l.dir == "" {
+	if err == nil || flow.env.dir == "" {
 		return path, err
 	}
-	run := filepath.Join(flow.l.dir, "run")
+	run := filepath.Join(flow.env.dir, "run")
 	if mkErr := os.MkdirAll(run, 0o700); mkErr != nil {
 		return "", err
 	}
 	return writeEnvFile(run, env)
 }
 
-func (flow *sessionRunner) forwardedSig() int {
-	flow.l.mu.Lock()
-	defer flow.l.mu.Unlock()
-	return flow.l.run.forwarded
+func (flow *sessionState) forwardedSig() int {
+	flow.mu.Lock()
+	defer flow.mu.Unlock()
+	return flow.run.forwarded
 }
 
 // modelKnown is _ccm_model_known: 0 served, 1 not served, 2 cannot tell.
-func (flow *sessionRunner) modelKnown(name, want string) int {
+func modelKnown(flow *runtimeEnv, name, want string) int {
 	if name == "" || want == "" {
 		return 2
 	}
-	f, ok := flow.l.readQuiet(name)
+	f, ok := flow.readQuiet(name)
 	if !ok || profile.Validate(name, f) != nil {
 		return 2
 	}
-	if f["type"] == "provider" && bridge.BridgeDriverForIn(flow.l.dir, f["provider"]).UsesDiscoveredCatalog {
+	if f["type"] == "provider" && bridge.BridgeDriverForIn(flow.dir, f["provider"]).UsesDiscoveredCatalog {
 		d := ctxwindow.ParseDiscovered(f)
 		if d.RouteKnown(f, want) {
 			return int(ops.ServedYes)
@@ -469,11 +469,11 @@ func (flow *sessionRunner) modelKnown(name, want string) int {
 // context`): a key with no Base URL talks to api.anthropic.com, so it asks that
 // listing — the one `ccmorph models` reads — instead of the launch check that
 // calls every claude-* id served there. 0 served, 1 not served, 2 cannot tell.
-func (flow *sessionRunner) listingKnown(name, want string) int {
-	f, ok := flow.l.readQuiet(name)
+func listingKnown(flow *runtimeEnv, name, want string) int {
+	f, ok := flow.readQuiet(name)
 	if ok && f["type"] == "apikey" && f["base_url"] == "" && profile.Validate(name, f) == nil {
 		base, _ := nativeBase(f["base_url"])
 		return int(ops.ModelServed(want, "apikey", base, "", f["api_key"]))
 	}
-	return flow.modelKnown(name, want)
+	return modelKnown(flow, name, want)
 }

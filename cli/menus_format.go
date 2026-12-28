@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -51,12 +52,12 @@ func menuRows(slot, current, typ, base, rows string, keep, custom bool) []string
 	if keep {
 		shown := current
 		if shown == "" {
-			shown = unsavedLabel(slot, typ, base)
+			shown = ui.UnsavedLabel(slot, ops.Maskable(typ, base))
 		}
 		menu = append(menu, "@keep\tKeep "+shown)
 	}
-	for _, row := range splitRows(rows) {
-		value := rowID(row)
+	for _, row := range ui.SplitRows(rows) {
+		value := ui.RowID(row)
 		if value == current {
 			continue
 		}

@@ -16,16 +16,20 @@ import (
 	"github.com/akleizor/ccmorph/cli/store"
 )
 
+func signinFromKeychain(read func(string, string) ([]byte, error)) func(string) (string, string, bool) {
+	return func(home string) (string, string, bool) {
+		return store.StoredSigninWith(home, read)
+	}
+}
+
 func TestDoctorEmptySubscriptionFromKeychain(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("keychain storage is macOS only")
 	}
-	old := store.ReadSigninKeychain
-	t.Cleanup(func() { store.ReadSigninKeychain = old })
-	store.ReadSigninKeychain = func(string, string) ([]byte, error) {
+	readKeychain := func(string, string) ([]byte, error) {
 		return []byte(`{"claudeAiOauth":{"accessToken":"","refreshToken":""}}`), nil
 	}
-	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", nil, "", t.TempDir(), false)
+	rows, failed, _, _ := doctorRoute("test", "sub", "", "", "", nil, "", t.TempDir(), false, signinFromKeychain(readKeychain))
 	if !failed || len(rows) != 1 || rows[0].Kind != "FAIL" || rows[0].Msg != "credentials: signed out of Claude; sign in again: ccmorph login test" || rows[0].Fix != "sign in again: ccmorph login test" {
 		t.Fatalf("unexpected doctor result: failed=%v rows=%+v", failed, rows)
 	}
@@ -35,12 +39,10 @@ func TestDoctorRefreshOnlySubscriptionFromKeychain(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("keychain storage is macOS only")
 	}
-	old := store.ReadSigninKeychain
-	t.Cleanup(func() { store.ReadSigninKeychain = old })
-	store.ReadSigninKeychain = func(string, string) ([]byte, error) {
+	readKeychain := func(string, string) ([]byte, error) {
 		return []byte(`{"claudeAiOauth":{"accessToken":"","refreshToken":"refresh"}}`), nil
 	}
-	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", nil, "", t.TempDir(), false)
+	rows, failed, _, _ := doctorRoute("test", "sub", "", "", "", nil, "", t.TempDir(), false, signinFromKeychain(readKeychain))
 	if failed || len(rows) != 1 || rows[0].Kind != "WARN" || !strings.Contains(rows[0].Msg, "not checked") {
 		t.Fatalf("unexpected doctor result: failed=%v rows=%+v", failed, rows)
 	}
@@ -52,9 +54,7 @@ func TestDoctorReadsSubscriptionFromKeychain(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Setenv("LOGNAME", "doctor-test")
-	old := store.ReadSigninKeychain
-	t.Cleanup(func() { store.ReadSigninKeychain = old })
-	store.ReadSigninKeychain = func(service, account string) ([]byte, error) {
+	readKeychain := func(service, account string) ([]byte, error) {
 		if account != "doctor-test" || service != "Claude Code-credentials-"+fmt.Sprintf("%x", sha256.Sum256([]byte(home)))[:8] {
 			return nil, errors.New("wrong keychain item")
 		}
@@ -68,7 +68,7 @@ func TestDoctorReadsSubscriptionFromKeychain(t *testing.T) {
 		return stubReply{status: 401}
 	})
 	useProxyEnv(t, proxy.URL)
-	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", nil, "", home, false)
+	rows, failed, _, _ := doctorRoute("test", "sub", "", "", "", nil, "", home, false, signinFromKeychain(readKeychain))
 	if failed || len(rows) != 1 || rows[0].Kind != "OK" || !strings.Contains(rows[0].Msg, "accepted the stored sign-in") {
 		t.Fatalf("unexpected doctor result: failed=%v rows=%+v", failed, rows)
 	}

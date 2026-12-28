@@ -48,22 +48,7 @@ func mergeHistory(from, to string) bool {
 	if historyReadHook != nil {
 		historyReadHook()
 	}
-	// #185: the file may grow between the read and the removal — a session of
-	// this profile appends to it by pathname. Only a file still exactly as it
-	// was read is consumed; a changed one stays for the next launch, and the
-	// records already appended to the shared file dedup away then.
-	remove := func() bool {
-		if !paths.IsSymlink(from) {
-			if before == nil {
-				return false
-			}
-			now, err := os.Stat(src)
-			if err != nil || now.Size() != before.Size() || !now.ModTime().Equal(before.ModTime()) {
-				return false
-			}
-		}
-		return os.Remove(from) == nil
-	}
+	remove := func() bool { return removeMergedHistory(from, src, before) }
 	if len(own) == 0 {
 		// Nothing to merge: the profile's file or link simply goes.
 		return remove()
@@ -88,6 +73,23 @@ func mergeHistory(from, to string) bool {
 		return false
 	}
 	return remove()
+}
+
+// #185: the file may grow between the read and the removal — a session of
+// this profile appends to it by pathname. Only a file still exactly as it
+// was read is consumed; a changed one stays for the next launch, and the
+// records already appended to the shared file dedup away then.
+func removeMergedHistory(from, src string, before os.FileInfo) bool {
+	if !paths.IsSymlink(from) {
+		if before == nil {
+			return false
+		}
+		now, err := os.Stat(src)
+		if err != nil || now.Size() != before.Size() || !now.ModTime().Equal(before.ModTime()) {
+			return false
+		}
+	}
+	return os.Remove(from) == nil
 }
 
 type historyLine struct {

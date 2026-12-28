@@ -125,7 +125,7 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	clk := &idleClock{now: time.Unix(1000, 0)}
 	const idleFor = 10 * time.Minute
 	clk.install(h, idleFor)
-	resolve := h.resolver(l)
+	resolve := h.resolver(l.runtimeEnv())
 	pick := agentproxy.Pick{Word: "gw", Model: "m1", Strict: true}
 
 	t1, err := resolve(pick)
@@ -206,7 +206,7 @@ func TestAnActiveSubagentAdapterIsNotReleasedWhileInFlight(t *testing.T) {
 	clk := &idleClock{now: time.Unix(2000, 0)}
 	const idleFor = time.Minute
 	clk.install(h, idleFor)
-	resolve := h.resolver(l)
+	resolve := h.resolver(l.runtimeEnv())
 	pick := agentproxy.Pick{Word: "gw", Model: "m1", Strict: true}
 
 	t1, err := resolve(pick)
@@ -267,7 +267,7 @@ func TestSessionExitReleasesAdapterWithPendingIdleTimer(t *testing.T) {
 	clk := &idleClock{now: time.Unix(3000, 0)}
 	const idleFor = time.Minute
 	clk.install(h, idleFor)
-	resolve := h.resolver(l)
+	resolve := h.resolver(l.runtimeEnv())
 
 	tg, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1", Strict: true})
 	if err != nil {
@@ -328,7 +328,7 @@ func TestAgentHopStopWaitsForOriginWatch(t *testing.T) {
 			return nil, nil
 		}},
 	}
-	h.startOriginWatch(l)
+	h.startOriginWatch(l.runner())
 	close(lost)
 	<-inRefresh
 

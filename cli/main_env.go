@@ -36,7 +36,7 @@ var documentedShorts = []string{"-c", "-d", "-h", "-n", "-p", "-r", "-v", "-w"}
 // or the documented list: Claude reads the rest as that option's value (-nTitle)
 // or as more of its flags (-pc). Any other short word, -x among them, can only be
 // a name typed with a leading hyphen (#373).
-func (l *launcher) runFlag(word string) bool {
+func (l *runtimeEnv) runFlag(word string) bool {
 	if len(word) < 2 || word[0] != '-' || word[1] == '-' {
 		return true
 	}
@@ -63,7 +63,7 @@ func runSeparator(args []string) int {
 	return -1
 }
 
-func (l *launcher) isClaudeSubcommand(word string) bool {
+func (l *runtimeEnv) isClaudeSubcommand(word string) bool {
 	if word == "" || ownVerbs[word] {
 		return false
 	}
@@ -72,7 +72,7 @@ func (l *launcher) isClaudeSubcommand(word string) bool {
 
 // hasClaudeSubcommand is _ccm_launch_has_claude_subcommand: does the first
 // positional, after stepping over each option's value, name a Claude Code command.
-func (l *launcher) hasClaudeSubcommand(args []string) bool {
+func (l *runtimeEnv) hasClaudeSubcommand(args []string) bool {
 	var arity map[string]string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -98,7 +98,7 @@ func (l *launcher) hasClaudeSubcommand(args []string) bool {
 
 // claudeOptionSpan returns how many arguments the option consumes, or zero
 // for an unrecognized option. Read Claude's arity only when a flag needs it.
-func claudeOptionSpan(l *launcher, arity *map[string]string, args []string) int {
+func claudeOptionSpan(l *runtimeEnv, arity *map[string]string, args []string) int {
 	if *arity == nil {
 		*arity = l.claudeArity()
 	}
@@ -123,7 +123,7 @@ func claudeOptionSpan(l *launcher, arity *map[string]string, args []string) int 
 // launch env profileEnvironment builds — the removed-key notices it raises
 // are dropped here, the env is the answer a script reads; the launch prints
 // them where a person sees them.
-func (l *launcher) envVerb(args []string) int {
+func (l *launchController) envVerb(args []string) int {
 	name := ""
 	if len(args) > 0 {
 		name = args[0]
@@ -131,11 +131,11 @@ func (l *launcher) envVerb(args []string) int {
 	if !profile.ValidName(name) {
 		return 1
 	}
-	if !l.exists(name) {
+	if !l.env.exists(name) {
 		fmt.Fprintln(os.Stderr, "ccmorph: unknown profile '"+name+"'")
 		return 1
 	}
-	env, ok := l.runner().profileEnvironment(name, func(string) {})
+	env, ok := l.session.profileEnvironment(name, func(string) {})
 	if !ok {
 		return 1
 	}
@@ -154,7 +154,7 @@ func (l *launcher) envVerb(args []string) int {
 // without it, the last session out or a sibling route's retirement would stop
 // the bridge under a live route. A hold that never lands refuses the route
 // outright rather than leave it unprotected.
-func (l *launcher) routeEnv(args []string) int {
+func (l *launchController) routeEnv(args []string) int {
 	name := ""
 	if len(args) > 0 {
 		name = args[0]
@@ -162,34 +162,34 @@ func (l *launcher) routeEnv(args []string) int {
 	if !profile.ValidName(name) {
 		return 1
 	}
-	if !l.exists(name) {
+	if !l.env.exists(name) {
 		fmt.Fprintln(os.Stderr, "ccmorph: unknown profile '"+name+"'")
 		return 1
 	}
-	f, ok := l.read(name)
+	f, ok := l.env.read(name)
 	if !ok {
 		return 1
 	}
 	if f["type"] != "provider" {
 		return l.envVerb(args)
 	}
-	if !l.runner().providerStart(name) {
+	if !l.session.providerStart(name) {
 		return 1
 	}
-	holder, held := l.runner().routeHold(filepath.Join(l.dir, "auth"), name)
+	holder, held := l.session.routeHold(filepath.Join(l.env.dir, "auth"), name)
 	if !held {
-		l.runner().providerStop()
-		l.err("could not keep a hold on the bridge for '" + name + "'; the route was not started — try again")
+		l.session.providerStop()
+		l.env.err("could not keep a hold on the bridge for '" + name + "'; the route was not started — try again")
 		return 1
 	}
 	if l.envVerb(args) != 0 {
-		util.EndRouteHold(holder, bridge.BridgeFiles(filepath.Join(l.dir, "auth"), name)[2])
-		l.runner().providerStop()
+		util.EndRouteHold(holder, bridge.BridgeFiles(filepath.Join(l.env.dir, "auth"), name)[2])
+		l.session.providerStop()
 		return 1
 	}
-	fmt.Println("ANTHROPIC_BASE_URL=http://127.0.0.1:" + l.provider.port)
-	fmt.Println("ANTHROPIC_API_KEY=" + l.provider.key)
-	fmt.Println("CCMORPH_ROUTE_HANDLE=provider|" + l.provider.pid + "|" + l.provider.td + "|" + l.provider.auth + "|" + holder)
+	fmt.Println("ANTHROPIC_BASE_URL=http://127.0.0.1:" + l.session.provider.port)
+	fmt.Println("ANTHROPIC_API_KEY=" + l.session.provider.key)
+	fmt.Println("CCMORPH_ROUTE_HANDLE=provider|" + l.session.provider.pid + "|" + l.session.provider.td + "|" + l.session.provider.auth + "|" + holder)
 	return 0
 }
 
@@ -197,7 +197,7 @@ func (l *launcher) routeEnv(args []string) int {
 // The handle names the profile's shared bridge and the holder that owns the
 // route's use of it, so retiring it leaves a bridge a session or another route
 // still uses running (#300).
-func (l *launcher) routeStop(args []string) int {
+func (l *launchController) routeStop(args []string) int {
 	if len(args) == 0 || !strings.HasPrefix(args[0], "provider|") {
 		return 0
 	}
@@ -208,35 +208,35 @@ func (l *launcher) routeStop(args []string) int {
 	if !ordjson.IsDigits(parts[1]) {
 		return 1
 	}
-	l.provider.pid, l.provider.td, l.provider.auth, l.provider.holder = parts[1], parts[2], parts[3], parts[4]
-	l.runner().providerStop()
+	l.session.provider.pid, l.session.provider.td, l.session.provider.auth, l.session.provider.holder = parts[1], parts[2], parts[3], parts[4]
+	l.session.providerStop()
 	return 0
 }
 
 // runInstaller hands `update [ref]` and `uninstall` to the install.sh beside lib/.
-func (l *launcher) runInstaller(verb string, rest []string) int {
-	root := filepath.Dir(l.libDir)
+func (l *launchController) runInstaller(verb string, rest []string) int {
+	root := filepath.Dir(l.env.libDir)
 	installer := filepath.Join(root, "install.sh")
 	if verb == "update" {
 		if len(rest) == 1 {
 			ref := rest[0]
 			if !refName.MatchString(ref) || strings.Contains(ref, "..") {
-				l.err("invalid ref '" + ref + "' — use a branch or tag name such as main")
+				l.env.err("invalid ref '" + ref + "' — use a branch or tag name such as main")
 				return 2
 			}
 		}
 		if paths.Lexists(filepath.Join(root, ".git")) {
-			l.err(root + " is a git checkout; update it with git (git -C " + shQuote(root) + " pull), not with ccmorph update")
+			l.env.err(root + " is a git checkout; update it with git (git -C " + shQuote(root) + " pull), not with ccmorph update")
 			return 1
 		}
 	}
 	if strings.Contains(paths.Resolve(root), "/Cellar/ccmorph/") {
 		brew := map[string]string{"update": "upgrade", "uninstall": "uninstall"}[verb]
-		l.err("ccmorph was installed with Homebrew; run: brew " + brew + " ccmorph")
+		l.env.err("ccmorph was installed with Homebrew; run: brew " + brew + " ccmorph")
 		return 1
 	}
 	if !paths.IsFile(installer) {
-		l.err("no installer at " + installer + ", so ccmorph cannot " + verb + " itself. Run the one-line install once:")
+		l.env.err("no installer at " + installer + ", so ccmorph cannot " + verb + " itself. Run the one-line install once:")
 		fmt.Fprintln(os.Stderr, `  sh -c "$(curl -fsSL https://github.com/akleizor/ccmorph/releases/latest/download/install.sh)"`)
 		return 1
 	}
@@ -276,7 +276,7 @@ func exitCode(err error) int {
 	return 1
 }
 
-func (l *launcher) status(kind, msg string) {
+func printStatus(kind, msg string) {
 	symbols := map[string][2]string{"OK": {"✓", "d77757"}, "FAIL": {"✗", "ff6b80"},
 		"WARN": {"!", "ffc107"}, "INFO": {"ℹ", "b1b9f9"}, "SKIP": {"–", "999999"}}
 	s, ok := symbols[kind]

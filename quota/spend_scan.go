@@ -65,30 +65,30 @@ const (
 // so a replacement preserving size and mtime still invalidates it (#635).
 func scanReceipts(dir string, mode scanMode) (marks []fileMark, fingerprint string, partial, ok bool) {
 	entries, ok := dirEntries(dir)
-	if !ok || entries == nil {
-		if ok && mode == fingerprintOverlay {
+	if !ok {
+		return nil, "", false, false
+	}
+	if entries == nil {
+		if mode == fingerprintOverlay {
 			fingerprint = hashKey("null")
 		}
-		return nil, fingerprint, false, ok
+		return nil, fingerprint, false, true
 	}
 	var stamps []string
-	if mode == markReceipts {
+	switch mode {
+	case checkReadability:
+		return nil, "", !allReceiptsReadable(dir, entries), true
+	case markReceipts:
 		if receiptsListed != nil {
 			receiptsListed(dir)
 		}
 		marks = make([]fileMark, 0, len(entries))
-	} else if mode == fingerprintOverlay {
+	case fingerprintOverlay:
 		stamps = make([]string, 0, len(entries))
 	}
 	for _, e := range entries {
 		n := e.Name()
-		if e.IsDir() || !paths.IsReceiptName(n) {
-			continue
-		}
-		if mode == checkReadability {
-			if !receiptReadable(dir, n) {
-				return nil, "", true, true
-			}
+		if !isReceiptEntry(e) {
 			continue
 		}
 		info, err := e.Info()
@@ -113,6 +113,19 @@ func scanReceipts(dir string, mode scanMode) (marks []fileMark, fingerprint stri
 	return marks, fingerprint, partial, true
 }
 
+func isReceiptEntry(e os.DirEntry) bool {
+	return !e.IsDir() && paths.IsReceiptName(e.Name())
+}
+
+func allReceiptsReadable(dir string, entries []os.DirEntry) bool {
+	for _, e := range entries {
+		if isReceiptEntry(e) && !receiptReadable(dir, e.Name()) {
+			return false
+		}
+	}
+	return true
+}
+
 func receiptMarks(dir string) ([]fileMark, bool, bool) {
 	marks, _, partial, ok := scanReceipts(dir, markReceipts)
 	return marks, partial, ok
@@ -127,11 +140,11 @@ type receiptScan struct {
 	partial, ok bool
 }
 
-func scanSource(dir string, day bool) receiptScan {
+func (read archiveObserver) scanSource(dir string, day bool) receiptScan {
 	var archived []paths.UsageArchiveRow
 	if day {
 		var err error
-		archived, err = paths.ReadUsageArchive(dir + ".jsonl")
+		archived, err = paths.ReadUsageArchiveObserved(dir+".jsonl", read)
 		if err != nil {
 			return receiptScan{}
 		}
@@ -261,10 +274,10 @@ func daysReadable(dir string, days []dayMark) bool {
 	return true
 }
 
-func openMarks(usageDir string, names []string) (map[string][]fileMark, bool) {
+func (read archiveObserver) openMarks(usageDir string, names []string) (map[string][]fileMark, bool) {
 	out := make(map[string][]fileMark, len(names))
 	for _, name := range names {
-		scan := scanSource(filepath.Join(usageDir, name), true)
+		scan := read.scanSource(filepath.Join(usageDir, name), true)
 		if !scan.ok || scan.partial || scan.marks == nil {
 			return nil, false
 		}

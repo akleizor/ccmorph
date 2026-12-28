@@ -45,8 +45,8 @@ func SpelledFromHome(path string) string {
 }
 
 // AccountHome is the passwd entry's home, for a process started with HOME
-// unset. A variable so a test can pin the account the way a real one cannot.
-var AccountHome = func() string {
+// unset.
+func AccountHome() string {
 	if u, err := user.Current(); err == nil {
 		return u.HomeDir
 	}
@@ -243,20 +243,6 @@ func SameFile(a, b string) bool {
 	fa, err1 := os.Stat(a)
 	fb, err2 := os.Stat(b)
 	return err1 == nil && err2 == nil && os.SameFile(fa, fb)
-}
-
-// SameInode is whether both paths each hold one file: the same inode under
-// both names, the claim a move's hardlink pair leaves. A symlink is its own
-// file here — it does not count as the file it points at, where SameFile
-// follows it — so a link sitting at a taken name is another row's, never the
-// claim (#562).
-func SameInode(a, b string) bool {
-	ia, err := os.Lstat(a)
-	if err != nil {
-		return false
-	}
-	ib, err := os.Lstat(b)
-	return err == nil && os.SameFile(ia, ib)
 }
 
 // Resolve is p with every symlink along it evaluated — Path.resolve() with a

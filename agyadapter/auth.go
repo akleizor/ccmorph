@@ -106,24 +106,8 @@ func syncAuthSymlink(src, dst string) (bool, error) {
 	if linked {
 		return false, nil
 	}
-	if dstInfo, err := os.Lstat(dst); err == nil && dstInfo.Mode().IsRegular() && dstInfo.ModTime().After(srcInfo.ModTime()) {
-		data, rerr := os.ReadFile(dst)
-		if rerr != nil {
-			return false, rerr
-		}
-		if len(bytes.TrimSpace(data)) > 0 && (!strings.HasSuffix(src, ".json") || json.Valid(data)) {
-			if fresh, serr := os.Stat(src); serr == nil && !fresh.ModTime().After(srcInfo.ModTime()) && os.SameFile(srcInfo, fresh) {
-				if werr := paths.AtomicWrite(paths.WriteIn{
-					Path:  src,
-					Temp:  ".auth-*.tmp",
-					Data:  data,
-					Mode:  0o600,
-					Mkdir: 0o700,
-				}); werr != nil {
-					return false, werr
-				}
-			}
-		}
+	if err := mirrorNewerAuthFile(src, srcInfo, dst); err != nil {
+		return false, err
 	}
 	tmpLink := fmt.Sprintf("%s.link.%d.%d", dst, os.Getpid(), time.Now().UnixNano())
 	if err := os.Symlink(src, tmpLink); err != nil {
@@ -134,4 +118,29 @@ func syncAuthSymlink(src, dst string) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+func mirrorNewerAuthFile(src string, srcInfo os.FileInfo, dst string) error {
+	dstInfo, err := os.Lstat(dst)
+	if err != nil || !dstInfo.Mode().IsRegular() || !dstInfo.ModTime().After(srcInfo.ModTime()) {
+		return nil
+	}
+	data, err := os.ReadFile(dst)
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(data)) == 0 || (strings.HasSuffix(src, ".json") && !json.Valid(data)) {
+		return nil
+	}
+	fresh, err := os.Stat(src)
+	if err != nil || fresh.ModTime().After(srcInfo.ModTime()) || !os.SameFile(srcInfo, fresh) {
+		return nil
+	}
+	return paths.AtomicWrite(paths.WriteIn{
+		Path:  src,
+		Temp:  ".auth-*.tmp",
+		Data:  data,
+		Mode:  0o600,
+		Mkdir: 0o700,
+	})
 }

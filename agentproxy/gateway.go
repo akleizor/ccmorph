@@ -129,9 +129,6 @@ func StartGateway(o GatewayOptions) (*Gateway, error) {
 // Addr is the bound host:port the gateway is listening on.
 func (g *Gateway) Addr() string { return g.ln.Addr().String() }
 
-// Done returns a channel that closes when the gateway's HTTP server stops serving.
-func (g *Gateway) Done() <-chan struct{} { return g.done }
-
 // Close gracefully stops the gateway server.
 func (g *Gateway) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -147,15 +144,7 @@ func (g *Gateway) Close() error {
 func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	origRawPath, cleanedPath := canonicalGatewayPath(r.URL)
 	if r.URL.Path == "/healthz" {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			writeGatewayError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		if r.Method == http.MethodGet {
-			_, _ = w.Write([]byte("{\"status\":\"ok\"}\n"))
-		}
+		serveGatewayHealth(w, r)
 		return
 	}
 	prof, restPath, ok := parseGatewayPath(r.URL.Path)
@@ -163,16 +152,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGatewayError(w, http.StatusNotFound, "not_found_error", "expected /p/<profile>/<path>")
 		return
 	}
-	if g.opts.Token != "" && !authorizedGatewayRequest(r, g.opts.Token) {
-		writeGatewayError(w, http.StatusUnauthorized, "authentication_error", "invalid or missing gateway token")
-		return
-	}
-	if !profile.ValidName(prof) {
-		writeGatewayError(w, http.StatusBadRequest, "invalid_request_error", "invalid profile name")
-		return
-	}
-	if len(g.opts.AllowedProfiles) > 0 && !g.opts.AllowedProfiles[prof] {
-		writeGatewayError(w, http.StatusForbidden, "permission_error", fmt.Sprintf("profile %q is not exposed by this gateway", prof))
+	if !g.allowGatewayProfile(w, r, prof) {
 		return
 	}
 	routeStatus, inference := gatewayRoute(r.Method, restPath)
@@ -224,6 +204,34 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		trackBudget: trackBudget,
 	}
 	g.rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), gatewayCtxKey{}, d)))
+}
+
+func serveGatewayHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeGatewayError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write([]byte("{\"status\":\"ok\"}\n"))
+	}
+}
+
+func (g *Gateway) allowGatewayProfile(w http.ResponseWriter, r *http.Request, prof string) bool {
+	if g.opts.Token != "" && !authorizedGatewayRequest(r, g.opts.Token) {
+		writeGatewayError(w, http.StatusUnauthorized, "authentication_error", "invalid or missing gateway token")
+		return false
+	}
+	if !profile.ValidName(prof) {
+		writeGatewayError(w, http.StatusBadRequest, "invalid_request_error", "invalid profile name")
+		return false
+	}
+	if len(g.opts.AllowedProfiles) > 0 && !g.opts.AllowedProfiles[prof] {
+		writeGatewayError(w, http.StatusForbidden, "permission_error", fmt.Sprintf("profile %q is not exposed by this gateway", prof))
+		return false
+	}
+	return true
 }
 
 func canonicalGatewayPath(u *url.URL) (string, bool) {

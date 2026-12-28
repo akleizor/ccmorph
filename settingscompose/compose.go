@@ -224,6 +224,20 @@ func saveLayer(profileDir string, layer *obj) {
 // without writing or backing up settings.json.
 type project func(canonical, layer, current *obj, loadBase func() *obj) *obj
 
+func commitProjection(profileDir, target string, raw, baseBytes []byte, current, next *obj) {
+	if raw != nil && ordjson.Equal(next, current) {
+		saveBase(profileDir, raw, baseBytes)
+		return
+	}
+	if raw != nil {
+		backup(profileDir, raw)
+	}
+	data := encode(next)
+	writeBytes(join(profileDir, pendingFile), data)
+	writeBytes(target, data)
+	promote(profileDir)
+}
+
 func compose(profileDir, canonicalPath string, mapping map[string]bool, live *os.File, afterRead func(), project project) {
 	refuseSymlinks(profileDir)
 	release, err := takeLiveLock(profileDir, live)
@@ -265,20 +279,10 @@ func compose(profileDir, canonicalPath string, mapping map[string]bool, live *os
 			if release != nil {
 				saveLayer(profileDir, layer)
 			}
-			if project == nil {
-				if raw != nil && paths.Exists(basePath) {
-					saveBase(profileDir, raw, nil)
-				}
-			} else if raw != nil && ordjson.Equal(next, current) {
-				saveBase(profileDir, raw, baseBytes)
-			} else {
-				if raw != nil {
-					backup(profileDir, raw)
-				}
-				data := encode(next)
-				writeBytes(join(profileDir, pendingFile), data)
-				writeBytes(target, data)
-				promote(profileDir)
+			if project != nil {
+				commitProjection(profileDir, target, raw, baseBytes, current, next)
+			} else if raw != nil && paths.Exists(basePath) {
+				saveBase(profileDir, raw, nil)
 			}
 			return
 		}
@@ -341,6 +345,28 @@ func (o *options) setFlag(name, val string) {
 	}
 }
 
+func parseLongFlag(rest []string, i int, flags []string, o *options) (int, string) {
+	a := rest[i]
+	name, val, hasVal := strings.Cut(a, "=")
+	match := argparse.Matches(name, flags)
+	if len(match) != 1 {
+		if name == "--help" {
+			return i, "help"
+		}
+		return i, fmt.Sprintf("unrecognized arguments: %s", a)
+	}
+	name = match[0]
+	if !hasVal {
+		if i+1 >= len(rest) || argparse.OptionLike(rest[i+1]) {
+			return i, fmt.Sprintf("argument %s: expected one argument", name)
+		}
+		i++
+		val = rest[i]
+	}
+	o.setFlag(name, val)
+	return i, ""
+}
+
 // parseArgs is a small argparse: --opt value, --opt=value, unique prefixes.
 func parseArgs(args []string) (*options, string) {
 	if len(args) == 0 {
@@ -371,23 +397,10 @@ func parseArgs(args []string) (*options, string) {
 			positionals = append(positionals, a)
 			continue
 		}
-		name, val, hasVal := strings.Cut(a, "=")
-		match := argparse.Matches(name, flags)
-		if len(match) != 1 {
-			if name == "--help" {
-				return nil, "help"
-			}
-			return nil, fmt.Sprintf("unrecognized arguments: %s", a)
+		var bad string
+		if i, bad = parseLongFlag(rest, i, flags, o); bad != "" {
+			return nil, bad
 		}
-		name = match[0]
-		if !hasVal {
-			if i+1 >= len(rest) || argparse.OptionLike(rest[i+1]) {
-				return nil, fmt.Sprintf("argument %s: expected one argument", name)
-			}
-			i++
-			val = rest[i]
-		}
-		o.setFlag(name, val)
 	}
 	if len(positionals) < 1 {
 		return nil, "the following arguments are required: profile_dir"

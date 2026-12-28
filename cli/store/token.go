@@ -32,14 +32,16 @@ func TokenShaped(s string) bool {
 	return true
 }
 
-// ReadSigninKeychain is the keychain reader StoredSignin uses; tests swap it.
-var ReadSigninKeychain = util.ReadSigninKeychain
-
 // StoredSignin reads the Claude-account sign-in without changing it.
 func StoredSignin(home string) (access, refresh string, known bool) {
+	return StoredSigninWith(home, util.ReadSigninKeychain)
+}
+
+// StoredSigninWith reads the sign-in using the supplied macOS keychain reader.
+func StoredSigninWith(home string, readKeychain func(string, string) ([]byte, error)) (access, refresh string, known bool) {
 	raw, err := []byte(nil), error(nil)
 	if runtime.GOOS == "darwin" {
-		raw, err = util.ReadSigninCredentials(home, ReadSigninKeychain)
+		raw, err = util.ReadSigninCredentials(home, readKeychain)
 	}
 	if runtime.GOOS != "darwin" || err != nil {
 		// Claude Code falls back to the profile home's file where it has no keychain;

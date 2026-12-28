@@ -47,15 +47,7 @@ func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
 		}
 	}
 	if err != nil {
-		if a.Wrote != nil {
-			*a.Wrote = true
-		}
-		var r *refusal
-		if errors.As(err, &r) {
-			fmt.Fprintf(errw, "ccmorph: %v\n", err)
-		} else {
-			fmt.Fprintf(errw, "ccmorph: could not save/read configuration: %v\n", err)
-		}
+		reportStoreError(a.Wrote, err, errw)
 		return out.String(), 1
 	}
 	if exit != 0 || len(materialize) == 0 || op != "prepare-launch" {
@@ -71,6 +63,18 @@ func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
 		return out.String(), 10 + rc
 	}
 	return out.String(), 0
+}
+
+func reportStoreError(wrote *bool, err error, errw io.Writer) {
+	if wrote != nil {
+		*wrote = true
+	}
+	var r *refusal
+	if errors.As(err, &r) {
+		fmt.Fprintf(errw, "ccmorph: %v\n", err)
+	} else {
+		fmt.Fprintf(errw, "ccmorph: could not save/read configuration: %v\n", err)
+	}
 }
 
 func configStoreAttempt(a StoreArgs, out, errw io.Writer) (int, string, error) {

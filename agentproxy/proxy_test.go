@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -86,6 +87,32 @@ func harness(t *testing.T) (*Proxy, *http.Client, chan seen, chan seen, *httptes
 	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
 		Proxy: http.ProxyURL(proxyURL), TLSClientConfig: &tls.Config{RootCAs: pool}}}
 	return p, client, firstGot, gwGot, first
+}
+
+func TestProxyLogsListenerFailure(t *testing.T) {
+	ca, err := LoadCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := make(chan string, 1)
+	p, err := Start(ca, Options{Logf: func(format string, args ...any) {
+		logs <- fmt.Sprintf(format, args...)
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	if err := p.ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case line := <-logs:
+		if !strings.Contains(line, "agent proxy: serve failed:") {
+			t.Fatalf("unexpected log: %q", line)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("proxy did not report the listener failure")
+	}
 }
 
 func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }

@@ -35,7 +35,7 @@ const (
 	maxUnixSockPathLen = 95 // macOS sun_path is 104 bytes incl. NUL
 
 	// DaemonLockFDEnv carries the inherited DaemonLockPath file descriptor from
-	// EnsureDaemonRunning to an auto-spawned daemon child so StartControl does
+	// the daemon client to an auto-spawned daemon child so StartControl does
 	// not deadlock re-acquiring the parent's flock.
 	DaemonLockFDEnv = "CCMORPH_DAEMON_LOCK_FD"
 
@@ -44,7 +44,7 @@ const (
 	RoleSubagent = "subagent"
 )
 
-// supervisedRestartGrace is how long EnsureDaemonRunning polls for a supervised
+// supervisedRestartGrace is how long the daemon client polls for a supervised
 // `ccmorph serve` replacement to rebind daemon.sock after an expected restart
 // before falling back to auto-spawning an unsupervised daemon.
 var (
@@ -481,12 +481,6 @@ func desiredCoreIdentity(core string) string {
 	return bridge.CurrentCoreIdentity()
 }
 
-// EnsureDaemonRunning returns the daemon socket path, reusing a healthy daemon
-// with the same binary and ambient proxy fingerprint or spawning one.
-func EnsureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
-	return ensureDaemonRunning(core, stateDir, profileDirs, desiredCoreIdentity(core), AmbientProxyFingerprint())
-}
-
 func ensureDaemonRunning(core, stateDir, profileDirs, wantBin, wantProxy string) (string, error) {
 	sockPath := DaemonSocketPath(stateDir)
 	reusable := func(h DaemonHealth) bool {
@@ -650,21 +644,13 @@ func readLeaseResponse(resp *http.Response, tr *http.Transport, cancel context.C
 		}()
 		_, _ = io.Copy(io.Discard, br)
 	}()
-	return leaseAttempt{
-		lease: &DaemonLease{
-			PID:        lr.PID,
-			Port:       lr.Port,
-			Supervised: lr.Supervised,
-			Log:        logPath,
-			Daemon:     true,
-			lost:       lost,
-			closeFn: func() {
-				cancel()
-				<-lost
-			},
-		},
-		ok: true,
-	}
+	lease := NewDaemonLease(lr.PID, lr.Port, lost, func() {
+		cancel()
+		<-lost
+	})
+	lease.Supervised = lr.Supervised
+	lease.Log = logPath
+	return leaseAttempt{lease: lease, ok: true}
 }
 
 // AcquireDaemonLease acquires a gateway route lease from the single daemon,

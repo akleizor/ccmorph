@@ -381,16 +381,17 @@ func mergeParkEntry(park, store, f string, d fs.DirEntry, err error, report func
 	if os.MkdirAll(zshH(dest), 0o777) != nil {
 		return kept("the shared store could not take it")
 	}
-	if d.Type()&fs.ModeSymlink != 0 {
-		if t, err := os.Readlink(f); err != nil || os.Symlink(t, dest) != nil {
-			return kept("the shared store could not take it")
-		}
-		_ = os.Remove(f)
-		return nil
-	}
-	if !d.Type().IsRegular() || copyVerified(f, dest) != nil {
+	if !copyParkEntry(f, dest, d.Type()) {
 		return kept("the shared store could not take it")
 	}
 	_ = os.Remove(f)
 	return nil
+}
+
+func copyParkEntry(from, to string, mode fs.FileMode) bool {
+	if mode&fs.ModeSymlink != 0 {
+		target, err := os.Readlink(from)
+		return err == nil && os.Symlink(target, to) == nil
+	}
+	return mode.IsRegular() && copyVerified(from, to) == nil
 }

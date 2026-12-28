@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quota"
@@ -19,54 +20,29 @@ import (
 )
 
 // context is `ccmorph models context <profile> <model> [tokens|auto]`.
-func (flow *verbFlow) context(args []string) int {
-	name, model := "", ""
-	if len(args) > 0 {
-		name = args[0]
+func (flow *contextProjector) context(args []string) int {
+	name, model, value, hasValue, rc := parseContextArgs(flow, args)
+	if rc != 0 {
+		return rc
 	}
-	if len(args) > 1 {
-		model = args[1]
+	if hasValue {
+		return setModelContext(flow.env, name, model, value)
 	}
-	if !flow.requireProfile(&name, "models context") {
-		return 1
-	}
-	if model == "" || model == "-i" || model == "--interactive" {
-		picked, ok := flow.pickValue("model", name)
-		if !ok {
-			return 1
-		}
-		model = picked
-	}
-	rest := []string{}
-	if len(args) > 2 {
-		rest = args[2:]
-	}
-	if len(rest) > 1 {
-		flow.l.err("usage: " + usageLine("models context"))
-		return 2
-	}
-	if !ctxwindow.ValidModel(model) {
-		flow.l.err("context model id is invalid")
-		return 1
-	}
-	if len(rest) > 0 {
-		return setModelContext(flow.l, name, model, rest[0])
-	}
-	_, fields, err := ctxwindow.ReadConf(flow.l.conf(name))
+	_, fields, err := ctxwindow.ReadConf(flow.env.conf(name))
 	if err != nil {
-		flow.l.err(err.Error())
+		flow.env.err(err.Error())
 		return 1
 	}
 	rec := ctxwindow.NewInputs(fields).Resolve(model)
 	n, label, unprobed := rec.Window, windowLabel(rec), rec.Unprobed
 	if n <= 0 {
-		flow.l.err("no context window could be read for " + model)
+		flow.env.err("no context window could be read for " + model)
 		return 1
 	}
 	// A ceiling set by hand in the profile's env is the cap every model
 	// launches under: launch keeps it instead of deriving the model window, so
 	// it is the count this read answers, whatever the resolver found.
-	f, _ := flow.l.readQuiet(name)
+	f, _ := flow.env.readQuiet(name)
 	if v, ok := envCeiling(f); ok {
 		n, label, unprobed = v, "manual", false
 	}
@@ -74,15 +50,50 @@ func (flow *verbFlow) context(args []string) int {
 	// is all it could ever answer: it is named instead (#268). A pin set by
 	// hand still reads back, and a route whose listing cannot be read keeps
 	// answering.
-	if label != "manual" && flow.l.runner().listingKnown(name, model) == 1 {
-		flow.l.err(notServedAdvice(model, name, f["type"]))
+	if label != "manual" && listingKnown(flow.env, name, model) == 1 {
+		flow.env.err(notServedAdvice(model, name, f["type"]))
 		return 1
 	}
 	fmt.Println(contextAnswer(name, model, n, label, unprobed))
 	return 0
 }
 
-func setModelContext(l *launcher, name, model, value string) int {
+func parseContextArgs(flow *contextProjector, args []string) (name, model, value string, hasValue bool, rc int) {
+	if len(args) > 0 {
+		name = args[0]
+	}
+	if len(args) > 1 {
+		model = args[1]
+	}
+	if !(&configFlow{env: flow.env}).requireProfile(&name, "models context") {
+		return "", "", "", false, 1
+	}
+	if model == "" || model == "-i" || model == "--interactive" {
+		picked, ok := (&configFlow{env: flow.env}).pickValue("model", name)
+		if !ok {
+			return "", "", "", false, 1
+		}
+		model = picked
+	}
+	var rest []string
+	if len(args) > 2 {
+		rest = args[2:]
+	}
+	if len(rest) > 1 {
+		flow.env.err("usage: " + usageLine("models context"))
+		return "", "", "", false, 2
+	}
+	if !ctxwindow.ValidModel(model) {
+		flow.env.err("context model id is invalid")
+		return "", "", "", false, 1
+	}
+	if len(rest) > 0 {
+		return name, model, rest[0], true, 0
+	}
+	return name, model, "", false, 0
+}
+
+func setModelContext(l *runtimeEnv, name, model, value string) int {
 	err, ok := windowCall(l, "set context", name, func() error { return ctxwindow.SetContext(name, model, value) })
 	if !ok {
 		return 1
@@ -103,8 +114,8 @@ func setModelContext(l *launcher, name, model, value string) int {
 		fmt.Fprintln(os.Stderr, "Limit saved. New sessions use it: the model's auto-compact window is sized from it, clamped into the 100,000–1,000,000 tokens Claude Code supports, and the session's context cap is the route's largest window, this limit included — set a value in that range, or auto, for a limit that is applied without clamping.")
 	}
 	// Only a successful listing can say the saved model is absent.
-	_, cols := termSize()
-	for _, line := range warnLines(l.verbs().unlistedWarning(name, model, value), cols) {
+	_, cols := ui.TermSize()
+	for _, line := range warnLines((&contextProjector{env: l}).unlistedWarning(name, model, value), cols) {
 		fmt.Fprintln(os.Stderr, line)
 	}
 	return 0
@@ -120,18 +131,18 @@ func setModelContext(l *launcher, name, model, value string) int {
 // the skip line every reader shares (GH-1138): the save kept the pin, so the
 // set path says why the listing question goes unanswered — on main the drops
 // below left a refused conf pinning its model in silence (INTENT 8).
-func (flow *verbFlow) unlistedWarning(name, model, value string) string {
+func (flow *contextProjector) unlistedWarning(name, model, value string) string {
 	if _, numeric := ctxwindow.ParseTokens(value); !numeric {
 		return ""
 	}
-	f, err := flow.l.readProfile(name, func(string) {})
+	f, err := flow.env.readProfile(name, func(string) {})
 	if err != nil {
-		return ops.SkipNotice(name, flow.repair(name, err))
+		return ops.SkipNotice(name, (&configFlow{env: flow.env}).repair(name, err))
 	}
 	if f["type"] == "provider" {
-		_, merged, err := ctxwindow.ReadConf(flow.l.conf(name)) // carries the probe's record
+		_, merged, err := ctxwindow.ReadConf(flow.env.conf(name)) // carries the probe's record
 		if err != nil {
-			return ops.SkipNotice(name, flow.repair(name, err))
+			return ops.SkipNotice(name, (&configFlow{env: flow.env}).repair(name, err))
 		}
 		if ctxwindow.RouteKnown(merged, model) {
 			return ""
@@ -150,7 +161,7 @@ func (flow *verbFlow) unlistedWarning(name, model, value string) string {
 // keeps judging the target, because that is what a session runs. A key with no
 // Base URL talks to api.anthropic.com, the listing `ccmorph models` reads
 // there — not the launch check that calls every claude-* id served.
-func (flow *verbFlow) contextUnlisted(name, want string, f map[string]string) bool {
+func (flow *contextProjector) contextUnlisted(name, want string, f map[string]string) bool {
 	if f == nil || profile.Validate(name, f) != nil {
 		return false
 	}
@@ -165,9 +176,9 @@ func (flow *verbFlow) contextUnlisted(name, want string, f map[string]string) bo
 
 // quota is `ccmorph quota [profile] [--json]`. Each secret reaches the core on
 // stdin, never in argv.
-func (flow *verbFlow) quota(args []string) int {
+func (flow *contextProjector) quota(args []string) int {
 	if len(args) >= 2 && args[0] == "spend" && args[1] == "--task" {
-		return quotaTaskSpend(flow.l, args)
+		return quotaTaskSpend(flow.env, args)
 	}
 	asJSON, only := false, ""
 	for _, a := range args {
@@ -175,22 +186,22 @@ func (flow *verbFlow) quota(args []string) int {
 		case a == "--json":
 			asJSON = true
 		case only != "":
-			return flow.l.extraArg("quota", a)
+			return extraArg(flow.env, "quota", a)
 		default:
 			only = a
 		}
 	}
-	names := flow.confNames()
+	names := flow.env.confNames()
 	if only != "" {
 		// A word the validator refuses that is exactly a conf on disk is the
 		// skipped profile a listing names: it takes the same skip notice and
 		// empty report as the unfiltered run (GH-915). Any other refused word
 		// keeps the one refusal.
-		if !profile.ValidName(only) && !flow.hasConfName(only) {
-			return flow.badName("quota", only)
+		if !profile.ValidName(only) && !flow.env.hasConfName(only) {
+			return flow.env.badName("quota", only)
 		}
-		if !flow.l.exists(only) {
-			flow.noProfile(only)
+		if !flow.env.exists(only) {
+			flow.env.noProfile(only)
 			return 1
 		}
 		names = []string{only}
@@ -199,10 +210,10 @@ func (flow *verbFlow) quota(args []string) int {
 	// same skip line a listing gives (GH-915), on stderr in both modes, so
 	// `--json` stdout stays JSON and the exit stays 0. Without it a configured
 	// profile vanished from the machine-readable report in silence.
-	loaded := flow.readProfilesParallel(names, false)
+	loaded := (&configFlow{env: flow.env}).readProfilesParallel(names, false)
 	for i, m := range loaded {
 		if m.err != nil {
-			say(flow.skipNotice(names[i], m.err))
+			say((&configFlow{env: flow.env}).skipNotice(names[i], m.err))
 		}
 	}
 	// The core's stdin contract has no next step in it; the sentence is the
@@ -212,10 +223,10 @@ func (flow *verbFlow) quota(args []string) int {
 		return 0
 	}
 	input := flow.quotaInputWith(names, loaded)
-	return runQuotaReport(flow.l, input, asJSON)
+	return runQuotaReport(flow.env, input, asJSON)
 }
 
-func quotaTaskSpend(l *launcher, args []string) int {
+func quotaTaskSpend(l *runtimeEnv, args []string) int {
 	if len(args) < 3 || len(args) > 4 || !wire.ValidTaskTag(args[2]) || strings.HasPrefix(args[2], "--") || (len(args) == 4 && args[3] != "--json") {
 		l.err("usage: ccmorph quota spend --task ID [--json]")
 		return 2
@@ -236,7 +247,7 @@ func quotaTaskSpend(l *launcher, args []string) int {
 	return 0
 }
 
-func runQuotaReport(l *launcher, input string, asJSON bool) int {
+func runQuotaReport(l *runtimeEnv, input string, asJSON bool) int {
 	flags := []string{}
 	if asJSON {
 		flags = append(flags, "--json")
@@ -255,11 +266,11 @@ func runQuotaReport(l *launcher, input string, asJSON bool) int {
 
 // quotaInput is the quota core's stdin for these profiles: one line each, the
 // secret a read needs on stdin, never in argv.
-func (flow *verbFlow) quotaInput(names []string) string {
-	return flow.quotaInputWith(names, flow.readProfilesParallel(names, false))
+func (flow *contextProjector) quotaInput(names []string) string {
+	return flow.quotaInputWith(names, (&configFlow{env: flow.env}).readProfilesParallel(names, false))
 }
 
-func (flow *verbFlow) quotaInputWith(names []string, loaded []confMemo) string {
+func (flow *contextProjector) quotaInputWith(names []string, loaded []confMemo) string {
 	var in strings.Builder
 	row := func(f ...string) { in.WriteString(strings.Join(f, "\t") + "\n") }
 	for i, m := range loaded {
@@ -267,7 +278,7 @@ func (flow *verbFlow) quotaInputWith(names []string, loaded []confMemo) string {
 			continue
 		}
 		n, f := names[i], m.fields
-		dir := filepath.Join(flow.l.profileDirs, n)
+		dir := filepath.Join(flow.env.profileDirs, n)
 		budget := f["monthly_budget_usd"]
 		switch f["type"] {
 		case "sub":
@@ -276,7 +287,7 @@ func (flow *verbFlow) quotaInputWith(names []string, loaded []confMemo) string {
 			row(n, "token", dir, f["token"])
 		case "provider":
 			provider := f["provider"]
-			driver := bridge.BridgeDriverForIn(flow.l.dir, provider)
+			driver := bridge.BridgeDriverForIn(flow.env.dir, provider)
 			switch {
 			case driver.QuotaCommand != "":
 				row(n, provider, driver.QuotaCommand, "")
@@ -299,8 +310,8 @@ func (flow *verbFlow) quotaInputWith(names []string, loaded []confMemo) string {
 }
 
 // authDirQuiet is `_ccm_provider_auth_dir 2>/dev/null`: no symlinked root or dir.
-func (flow *verbFlow) authDirQuiet(name string) (string, bool) {
-	root := filepath.Join(flow.l.dir, "auth")
+func (flow *contextProjector) authDirQuiet(name string) (string, bool) {
+	root := filepath.Join(flow.env.dir, "auth")
 	dir := filepath.Join(root, name)
 	for _, p := range []string{root, dir} {
 		if paths.IsSymlink(p) {

@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -35,7 +36,11 @@ func startPaidForwarderOwned(base, proxy, key string, env map[string]string, tb 
 		return "", nil, err
 	}
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: shim.ConnectTimeout(stall)}
-	go server.Serve(ln)
+	go func() {
+		if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logf("paid forwarder serve failed: %v", err)
+		}
+	}()
 	target, _ := url.Parse(base)
-	return "http://" + ln.Addr().String() + target.EscapedPath(), func() { server.Close(); ln.Close() }, nil
+	return "http://" + ln.Addr().String() + target.EscapedPath(), func() { shutdownServer(server); _ = ln.Close() }, nil
 }

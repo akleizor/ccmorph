@@ -111,20 +111,37 @@ func (s *sseWriter) pingIfDue(forceOpen bool) {
 	}
 }
 
+type turnOutputConfig struct {
+	id, model, thoughtSig                         string
+	classify                                      func(error) (int, string)
+	emitThinking, disableParallel, stripJSONFence bool
+}
+
+type blockState struct {
+	open, idx, tools int
+	thought, text    strings.Builder
+}
+
+type jsonFenceState struct {
+	held, done bool
+	buf        strings.Builder
+}
+
 // turnOutput is the single output pipeline for both streaming SSE and batch
 // Anthropic /v1/messages turns.
 type turnOutput struct {
-	id, model, thoughtSig                           string
-	classify                                        func(error) (int, string)
-	emitThinking, disableParallel, stripJSONFence   bool
-	parser                                          *responseParser
-	sse                                             *sseWriter
-	openBlock, blockIdx, toolCount                  int
-	sawThought, sawDelta, droppedExtraTool, stopped bool
-	jsonFenceHeld, jsonFenceDone                    bool
-	matchedStop                                     string
-	postToolWS, jsonFenceBuf, curThought, curText   strings.Builder
-	blocks                                          []map[string]any
+	cfg              turnOutputConfig
+	parser           *responseParser
+	sse              *sseWriter
+	block            blockState
+	fence            jsonFenceState
+	sawThought       bool
+	sawDelta         bool
+	droppedExtraTool bool
+	stopped          bool
+	matchedStop      string
+	postToolWS       strings.Builder
+	blocks           []map[string]any
 }
 
 func newTurnOutput(w http.ResponseWriter, stream bool, id, model, tag, thoughtSig string, classify func(error) (int, string), allowed map[string]bool, stops []string, emitThinking, disableParallel, stripJSONFence bool) *turnOutput {
@@ -135,9 +152,12 @@ func newTurnOutput(w http.ResponseWriter, stream bool, id, model, tag, thoughtSi
 		classify = ClassifyError
 	}
 	o := &turnOutput{
-		id: id, model: model, thoughtSig: thoughtSig, classify: classify,
-		emitThinking: emitThinking, disableParallel: disableParallel,
-		stripJSONFence: stripJSONFence, parser: newResponseParser(tag, allowed, stops),
+		cfg: turnOutputConfig{
+			id: id, model: model, thoughtSig: thoughtSig, classify: classify,
+			emitThinking: emitThinking, disableParallel: disableParallel,
+			stripJSONFence: stripJSONFence,
+		},
+		parser: newResponseParser(tag, allowed, stops),
 	}
 	if stream {
 		o.sse = newSSEWriter(w, id, model)
@@ -148,53 +168,53 @@ func newTurnOutput(w http.ResponseWriter, stream bool, id, model, tag, thoughtSi
 func (o *turnOutput) isStopped() bool { return o.stopped }
 
 func (o *turnOutput) closeBlock() {
-	switch o.openBlock {
+	switch o.block.open {
 	case blockNone:
 		return
 	case blockThinking:
-		if o.curThought.Len() > 0 {
-			o.blocks = append(o.blocks, map[string]any{"type": "thinking", "thinking": o.curThought.String(), "signature": o.thoughtSig})
-			o.curThought.Reset()
+		if o.block.thought.Len() > 0 {
+			o.blocks = append(o.blocks, map[string]any{"type": "thinking", "thinking": o.block.thought.String(), "signature": o.cfg.thoughtSig})
+			o.block.thought.Reset()
 		}
 		if o.sse != nil {
-			o.sse.blockDelta(o.blockIdx, "signature_delta", "signature", o.thoughtSig)
+			o.sse.blockDelta(o.block.idx, "signature_delta", "signature", o.cfg.thoughtSig)
 		}
 	case blockText:
-		if o.curText.Len() > 0 || o.blockIdx == 0 {
-			o.blocks = append(o.blocks, map[string]any{"type": "text", "text": o.curText.String()})
-			o.curText.Reset()
+		if o.block.text.Len() > 0 || o.block.idx == 0 {
+			o.blocks = append(o.blocks, map[string]any{"type": "text", "text": o.block.text.String()})
+			o.block.text.Reset()
 		}
 	}
 	if o.sse != nil {
-		o.sse.blockStop(o.blockIdx)
+		o.sse.blockStop(o.block.idx)
 	}
-	o.openBlock = blockNone
-	o.blockIdx++
+	o.block.open = blockNone
+	o.block.idx++
 }
 
 func (o *turnOutput) openKind(kind int, block map[string]any) {
 	if o.sse != nil {
 		o.sse.begin()
 	}
-	if o.openBlock == kind {
+	if o.block.open == kind {
 		return
 	}
 	o.closeBlock()
-	o.openBlock = kind
+	o.block.open = kind
 	if o.sse != nil {
-		o.sse.blockStart(o.blockIdx, block)
+		o.sse.blockStart(o.block.idx, block)
 	}
 }
 
 func (o *turnOutput) thought(chunk string) {
-	if !o.emitThinking || chunk == "" || o.stopped {
+	if !o.cfg.emitThinking || chunk == "" || o.stopped {
 		return
 	}
 	o.sawThought = true
 	o.openKind(blockThinking, map[string]any{"type": "thinking", "thinking": ""})
-	o.curThought.WriteString(chunk)
+	o.block.thought.WriteString(chunk)
 	if o.sse != nil {
-		o.sse.blockDelta(o.blockIdx, "thinking_delta", "thinking", chunk)
+		o.sse.blockDelta(o.block.idx, "thinking_delta", "thinking", chunk)
 	}
 }
 
@@ -203,18 +223,18 @@ func (o *turnOutput) writeText(text string) {
 		return
 	}
 	o.openKind(blockText, map[string]any{"type": "text", "text": ""})
-	o.curText.WriteString(text)
+	o.block.text.WriteString(text)
 	if o.sse != nil {
-		o.sse.blockDelta(o.blockIdx, "text_delta", "text", text)
+		o.sse.blockDelta(o.block.idx, "text_delta", "text", text)
 	}
 }
 
 func (o *turnOutput) flushJSONFence(strip bool) {
-	if o.jsonFenceBuf.Len() == 0 {
+	if o.fence.buf.Len() == 0 {
 		return
 	}
-	text := o.jsonFenceBuf.String()
-	o.jsonFenceBuf.Reset()
+	text := o.fence.buf.String()
+	o.fence.buf.Reset()
 	if strip {
 		text = stripJSONCodeFence(text)
 	}
@@ -225,7 +245,7 @@ func (o *turnOutput) emitText(text string) {
 	if text == "" {
 		return
 	}
-	if o.toolCount > 0 && o.openBlock != blockText {
+	if o.block.tools > 0 && o.block.open != blockText {
 		if strings.TrimSpace(text) == "" {
 			o.postToolWS.WriteString(text)
 			return
@@ -235,20 +255,20 @@ func (o *turnOutput) emitText(text string) {
 			o.postToolWS.Reset()
 		}
 	}
-	if o.stripJSONFence && !o.jsonFenceDone && o.toolCount == 0 {
-		o.jsonFenceBuf.WriteString(text)
-		if o.jsonFenceHeld {
+	if o.cfg.stripJSONFence && !o.fence.done && o.block.tools == 0 {
+		o.fence.buf.WriteString(text)
+		if o.fence.held {
 			return
 		}
-		trimmed := strings.TrimSpace(o.jsonFenceBuf.String())
+		trimmed := strings.TrimSpace(o.fence.buf.String())
 		if trimmed == "" {
 			return
 		}
 		if trimmed[0] == '`' {
-			o.jsonFenceHeld = true
+			o.fence.held = true
 			return
 		}
-		o.jsonFenceDone = true
+		o.fence.done = true
 		o.flushJSONFence(false)
 		return
 	}
@@ -256,12 +276,12 @@ func (o *turnOutput) emitText(text string) {
 }
 
 func (o *turnOutput) emitToolCall(c toolCall) {
-	if o.disableParallel && o.toolCount > 0 {
+	if o.cfg.disableParallel && o.block.tools > 0 {
 		o.droppedExtraTool = true
 		return
 	}
-	if o.jsonFenceBuf.Len() > 0 {
-		o.jsonFenceDone = true
+	if o.fence.buf.Len() > 0 {
+		o.fence.done = true
 		o.flushJSONFence(false)
 	}
 	if o.sse != nil {
@@ -269,13 +289,13 @@ func (o *turnOutput) emitToolCall(c toolCall) {
 	}
 	o.closeBlock()
 	o.postToolWS.Reset()
-	o.toolCount++
+	o.block.tools++
 	if o.sse != nil {
-		o.sse.blockStart(o.blockIdx, map[string]any{"type": "tool_use", "id": c.ID, "name": c.Name, "input": map[string]any{}})
-		o.sse.blockDelta(o.blockIdx, "input_json_delta", "partial_json", string(c.Input))
-		o.sse.blockStop(o.blockIdx)
+		o.sse.blockStart(o.block.idx, map[string]any{"type": "tool_use", "id": c.ID, "name": c.Name, "input": map[string]any{}})
+		o.sse.blockDelta(o.block.idx, "input_json_delta", "partial_json", string(c.Input))
+		o.sse.blockStop(o.block.idx)
 	}
-	o.blockIdx++
+	o.block.idx++
 	o.blocks = append(o.blocks, map[string]any{"type": "tool_use", "id": c.ID, "name": c.Name, "input": c.Input})
 }
 
@@ -308,16 +328,16 @@ func (o *turnOutput) delta(text string) {
 }
 
 func (o *turnOutput) finishBlocks(res Result) (string, any) {
-	if !o.sawThought && o.emitThinking && res.Thought != "" {
+	if !o.sawThought && o.cfg.emitThinking && res.Thought != "" {
 		o.thought(res.Thought)
 	}
 	if !o.sawDelta && res.Response != "" {
 		o.parser.feed(res.Response, o.handleEvent)
 	}
 	o.parser.finish(o.handleEvent, res.StopReason == "max_tokens")
-	o.flushJSONFence(o.stripJSONFence && o.toolCount == 0)
-	stopReason, stopSeq := resolveStopReason(res.StopReason, o.toolCount, o.matchedStop)
-	if o.blockIdx == 0 && o.openBlock == blockNone {
+	o.flushJSONFence(o.cfg.stripJSONFence && o.block.tools == 0)
+	stopReason, stopSeq := resolveStopReason(res.StopReason, o.block.tools, o.matchedStop)
+	if o.block.idx == 0 && o.block.open == blockNone {
 		o.openKind(blockText, map[string]any{"type": "text", "text": ""})
 	}
 	o.closeBlock()
@@ -334,7 +354,7 @@ func (o *turnOutput) digest() ([32]byte, bool) {
 
 func (o *turnOutput) message(res Result, stopReason string, stopSeq any) map[string]any {
 	return map[string]any{
-		"id": o.id, "type": "message", "role": "assistant", "model": o.model,
+		"id": o.cfg.id, "type": "message", "role": "assistant", "model": o.cfg.model,
 		"content": o.blocks, "stop_reason": stopReason, "stop_sequence": stopSeq, "usage": usagePayload(res),
 	}
 }
@@ -349,7 +369,7 @@ func (o *turnOutput) finishStream(res Result, stopReason string, stopSeq any) {
 }
 
 func (o *turnOutput) fail(w http.ResponseWriter, err error) {
-	status, kind := o.classify(err)
+	status, kind := o.cfg.classify(err)
 	if o.sse == nil || !o.sse.open {
 		writeError(w, status, kind, err.Error())
 		return

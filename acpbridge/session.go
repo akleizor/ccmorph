@@ -172,7 +172,7 @@ func (r *acpRunner) acquire(ctx context.Context, backend Backend, binary, workDi
 	r.mu.Lock()
 	if r.client != nil && r.client.alive() {
 		c := r.client
-		c.active.Add(1)
+		c.life.active.Add(1)
 		r.mu.Unlock()
 		return c, nil
 	}
@@ -189,7 +189,7 @@ func (r *acpRunner) acquire(ctx context.Context, backend Backend, binary, workDi
 	if err != nil {
 		return nil, err
 	}
-	c.shuttingDown = &r.shuttingDown
+	c.life.shuttingDown = &r.shuttingDown
 
 	r.mu.Lock()
 	if r.shuttingDown.Load() {
@@ -199,13 +199,13 @@ func (r *acpRunner) acquire(ctx context.Context, backend Backend, binary, workDi
 	}
 	if r.client != nil && r.client.alive() {
 		existing := r.client
-		existing.active.Add(1)
+		existing.life.active.Add(1)
 		r.mu.Unlock()
 		c.close(false)
 		return existing, nil
 	}
 	r.client, r.sessions = c, make(map[string]*cachedSession)
-	c.active.Add(1)
+	c.life.active.Add(1)
 	r.mu.Unlock()
 	return c, nil
 }
@@ -224,7 +224,7 @@ func (r *acpRunner) prewarm(ctx context.Context, backend Backend, binary, workDi
 		return
 	}
 	if c, err := r.acquire(ctx, backend, binary, workDir); err == nil {
-		c.active.Add(-1)
+		c.life.active.Add(-1)
 	}
 }
 
@@ -256,7 +256,7 @@ func (r *acpRunner) run(ctx context.Context, backend Backend, binary string, in 
 			h.onDelta = func(s string) { streamed.Store(true); orig(s) }
 		}
 		res, updated, err := r.runOnClient(ctx, c, in, h, finalize)
-		c.active.Add(-1)
+		c.life.active.Add(-1)
 		if err == nil {
 			r.putSession(c, updated)
 			return res, nil
@@ -286,7 +286,19 @@ func (r *acpRunner) openSessionLease(ctx context.Context, c *acpClient, in acpTu
 		c.closeSession(context.Background(), prev.sessionID)
 	}
 
-	sysAppend, prompt, media := in.sys, in.fullPrompt, in.fullMedia
+	sysAppend, prompt, media, err := prepareNewSessionPrompt(c, in)
+	if err != nil {
+		return sessionLease{}, err
+	}
+	sid, err := c.newSession(ctx, in.workDir, sysAppend)
+	if err != nil {
+		return sessionLease{}, err
+	}
+	return sessionLease{id: sid, prompt: prompt, media: media, needModel: true, needEffort: true}, nil
+}
+
+func prepareNewSessionPrompt(c *acpClient, in acpTurnInput) (sysAppend, prompt string, media []mediaAttachment, err error) {
+	sysAppend, prompt, media = in.sys, in.fullPrompt, in.fullMedia
 	if c.canSysAppend && in.sys != "" {
 		prompt = in.messagesPrompt
 	}
@@ -305,15 +317,11 @@ func (r *acpRunner) openSessionLease(ctx context.Context, c *acpClient, in acpTu
 	}
 	if len(prompt) > acpMaxPromptBytes {
 		if !seeded && len(in.messages) > 1 {
-			return sessionLease{}, fmt.Errorf("prompt is too long: %d tokens > %d maximum", (len(prompt)+3)/4, acpMaxPromptBytes/4)
+			return "", "", nil, fmt.Errorf("prompt is too long: %d tokens > %d maximum", (len(prompt)+3)/4, acpMaxPromptBytes/4)
 		}
-		return sessionLease{}, fmt.Errorf("single turn or tool definitions exceed %s prompt limit (%d bytes > %d bytes)", c.backend.name(), len(prompt), acpMaxPromptBytes)
+		return "", "", nil, fmt.Errorf("single turn or tool definitions exceed %s prompt limit (%d bytes > %d bytes)", c.backend.name(), len(prompt), acpMaxPromptBytes)
 	}
-	sid, err := c.newSession(ctx, in.workDir, sysAppend)
-	if err != nil {
-		return sessionLease{}, err
-	}
-	return sessionLease{id: sid, prompt: prompt, media: media, needModel: true, needEffort: true}, nil
+	return sysAppend, prompt, media, nil
 }
 
 func resumeSessionLease(prev *cachedSession, in acpTurnInput) (sessionLease, bool) {

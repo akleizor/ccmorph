@@ -78,6 +78,10 @@ components:
     in: cli/store
   ops:
     in: cli/ops
+  ui:
+    in: cli/ui
+  install:
+    in: cli/install
   cli:
     in: cli
   cmd:
@@ -119,8 +123,10 @@ deps:
     mayDependOn: [leaf, domain, util]
   ops:
     mayDependOn: [leaf, domain, util, store]
+  install:
+    mayDependOn: [leaf, util, store, ops, adapter]
   cli:
-    mayDependOn: [leaf, domain, util, bridge, daemonclient, shim, quota, agentproxy, router, adapter, gatewayd, store, ops]
+    mayDependOn: [leaf, domain, util, bridge, daemonclient, shim, quota, agentproxy, router, adapter, gatewayd, store, ops, ui, install]
   cmd:
     mayDependOn: [leaf, domain, util, bridge, shim, quota, agentproxy, quirks, adapter, translator, gatewayd, ops, cli, rc]
   acpbridge:

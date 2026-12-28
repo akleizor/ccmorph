@@ -526,10 +526,10 @@ func TestRetireRouteNeverSignalsAPidNotRunningTheBridge(t *testing.T) {
 
 func TestMain(m *testing.M) {
 	if users := os.Getenv("CCMORPH_TEST_HOLD_USERS"); users != "" {
-		os.Exit(util.Main([]string{"route-hold", users}, nil, os.Stdout, io.Discard))
+		os.Exit(util.MainWithVerbs([]string{"route-hold", users}, nil, os.Stdout, io.Discard, nil))
 	}
 	if len(os.Args) > 2 && os.Args[1] == "util" && os.Args[2] == "route-hold" {
-		os.Exit(util.Main(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+		os.Exit(util.MainWithVerbs(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, nil))
 	}
 	lib, err := filepath.Abs("../../lib")
 	if err != nil {

@@ -318,32 +318,14 @@ func (t *thinkingStream) feedData(line []byte, bareData bool) {
 	if !bareData {
 		_, payload, _, _ = dataPayload(line)
 	}
-	if len(payload) == 0 && !t.hadData {
-		// Possibly an empty event: the blank line decides, so buffer this
-		// line with the header lines instead of relaying it. If a data line
-		// with a payload follows before the blank, the event is not empty —
-		// SSE joins data lines with newlines, so this line only adds JSON
-		// whitespace around the payload — and everything releases in order.
-		t.pending = append(t.pending, line)
-		t.emptyData = true
-		return
-	}
-	if len(payload) == 0 && t.hadData && t.heldTail != nil {
-		t.heldTail.lines = append(t.heldTail.lines, heldLine{line: line})
+	if len(payload) == 0 && t.bufferEmptyData(line) {
 		return
 	}
 	// A payload line makes the event real; an empty line after one is just a
 	// continuation of it (valid trailing whitespace) and relays as any data
 	// line below — swallowing either would merge the event into the next.
 	t.hadData, t.emptyData = true, false
-	var obj *doc
-	if t.needsParse(payload) {
-		obj = parseDoc(payload)
-	}
-	kind := ""
-	if obj != nil {
-		kind, _ = obj.str("type")
-	}
+	obj, kind := t.parseEventType(payload)
 	if len(t.held) > 0 {
 		t.heldTail = nil
 		if t.handleHeld(kind, line, obj) {
@@ -359,6 +341,36 @@ func (t *thinkingStream) feedData(line []byte, bareData bool) {
 	t.out = append(t.out, t.pending...)
 	t.pending = nil
 	t.out = append(t.out, t.reindex(line, obj))
+}
+
+func (t *thinkingStream) bufferEmptyData(line []byte) bool {
+	if !t.hadData {
+		// Possibly an empty event: the blank line decides, so buffer this line
+		// with the header lines instead of relaying it. If a data line with a
+		// payload follows before the blank, the event is not empty — SSE joins
+		// data lines with newlines, so this line only adds JSON whitespace
+		// around the payload — and everything releases in order.
+		t.pending = append(t.pending, line)
+		t.emptyData = true
+		return true
+	}
+	if t.heldTail != nil {
+		t.heldTail.lines = append(t.heldTail.lines, heldLine{line: line})
+		return true
+	}
+	return false
+}
+
+func (t *thinkingStream) parseEventType(payload []byte) (*doc, string) {
+	if !t.needsParse(payload) {
+		return nil, ""
+	}
+	obj := parseDoc(payload)
+	if obj == nil {
+		return nil, ""
+	}
+	kind, _ := obj.str("type")
+	return obj, kind
 }
 
 // handleHeld decides the fate of held empty thinking block(s): unsigned empty

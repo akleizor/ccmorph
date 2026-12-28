@@ -132,14 +132,18 @@ func TestWireRuntime(t *testing.T) {
 	isolateCoreEnvironment(t)
 	t.Setenv("PATH", t.TempDir())
 	bridge.SetCoreVersion("sentinel")
-	bridge.SetGatewayHooks(bridge.GatewayHooks{InstallStep: func() string { return "sentinel" }})
 	wireRuntime()
 	if got, _, _ := strings.Cut(bridge.BinaryIdentity(filepath.Join(t.TempDir(), "not-a-binary")), "|"); got != cli.Version {
 		t.Errorf("bridge identity version = %q, want %q", got, cli.Version)
 	}
-	_, refusal := bridge.BridgeDriverFor("cliproxyapi").LookupBinary()
+	driver := bridge.BridgeDriverFor("cliproxyapi")
+	_, refusal := driver.LookupBinary()
 	if want := "cliproxyapi not found — install it: " + adapter.ClipInstallStep(); refusal != want {
 		t.Errorf("bridge lookup refusal = %q, want %q", refusal, want)
+	}
+	_, refusal = driver.CheckPrereqWith(t.TempDir(), "test", func() string { return "install sentinel" })
+	if want := "cliproxyapi not found — install it: install sentinel"; refusal != want {
+		t.Errorf("bridge prereq refusal = %q, want %q", refusal, want)
 	}
 }
 

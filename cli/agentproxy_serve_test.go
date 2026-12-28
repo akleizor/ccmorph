@@ -73,7 +73,7 @@ func TestAProviderPickJoinsItsBridgeOnceAndLetsGoWithTheSession(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(l.dir, "auth", "gw"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	resolve := h.resolver(l)
+	resolve := h.resolver(l.runtimeEnv())
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Add(1)
@@ -109,7 +109,7 @@ func TestAProviderPickJoinsItsBridgeOnceAndLetsGoWithTheSession(t *testing.T) {
 
 func TestAProviderPickWithoutASignInIsRefusedInTheLaunchsWords(t *testing.T) {
 	l, h, _ := proxyFixture(t, map[string]string{"gw": "type=provider\nprovider=codex\nmodel=m1\n"})
-	_, err := h.resolver(l)(agentproxy.Pick{Word: "gw", Model: "m1"})
+	_, err := h.resolver(l.runtimeEnv())(agentproxy.Pick{Word: "gw", Model: "m1"})
 	if err == nil || !strings.Contains(err.Error(), "ccmorph login gw") {
 		t.Fatalf("no auth dir: %v", err)
 	}

@@ -150,26 +150,34 @@ func parseLocal(path string, errw io.Writer) ([]localSet, bool) {
 		if s == "" || s[0] == '#' {
 			continue
 		}
-		export := false
-		if rest, ok := strings.CutPrefix(s, "export"); ok && rest != "" && (rest[0] == ' ' || rest[0] == '\t') {
-			s, export = strings.TrimSpace(rest), true
-		}
-		name, raw, ok := strings.Cut(s, "=")
-		val, valid := localValue(raw, lookup)
-		if !ok || !ops.IsEnvName(name) || !valid || name == "CCMORPH_STATE_DIR" || name == "CCMORPH_LIB_DIR" {
+		set, ok := parseLocalAssignment(s, lookup)
+		if !ok {
 			fmt.Fprintf(errw, "ccmorph: %s:%d is not a NAME=value line ccmorph can apply\n", path, i+1)
 			bad = true
 			continue
 		}
-		_, inEnv := os.LookupEnv(name)
-		local[name] = val
-		sets = append(sets, localSet{name, val, export || inEnv || strings.HasPrefix(name, "CCMORPH_")})
+		local[set.name] = set.val
+		sets = append(sets, set)
 	}
 	if bad {
 		fmt.Fprintf(errw, "ccmorph: %s not applied (it is read, not run); fix the lines above\n", path)
 		return nil, false
 	}
 	return sets, true
+}
+
+func parseLocalAssignment(s string, lookup func(string) (string, bool)) (localSet, bool) {
+	export := false
+	if rest, ok := strings.CutPrefix(s, "export"); ok && rest != "" && (rest[0] == ' ' || rest[0] == '\t') {
+		s, export = strings.TrimSpace(rest), true
+	}
+	name, raw, ok := strings.Cut(s, "=")
+	val, valid := localValue(raw, lookup)
+	if !ok || !ops.IsEnvName(name) || !valid || name == "CCMORPH_STATE_DIR" || name == "CCMORPH_LIB_DIR" {
+		return localSet{}, false
+	}
+	_, inEnv := os.LookupEnv(name)
+	return localSet{name, val, export || inEnv || strings.HasPrefix(name, "CCMORPH_")}, true
 }
 
 // loadLocal applies the host's local.sh. Inside a live Remote Control edge

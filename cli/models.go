@@ -11,18 +11,40 @@ import (
 // models is `ccmorph models [profile] [--filtered|--filtered-json]` plus its
 // model-metadata subcommands: `price`, `context`, and `probe`.
 func (flow *contextProjector) models(args []string) int {
-	if len(args) > 0 {
-		switch args[0] {
-		case "price":
-			return flow.l.verbs().price(args[1:])
-		case "context":
-			return flow.l.verbs().context(args[1:])
-		case "probe":
-			return flow.probeVerb(args[1:])
-		}
+	if code, handled := modelsSubcommand(flow, args); handled {
+		return code
 	}
+	name, mode, code, ok := resolveModelsArgs(flow.env, args)
+	if !ok {
+		return code
+	}
+	if !flow.env.judgeProfile(name, "models") {
+		return 1
+	}
+	if flow.noModelList(name) {
+		return 1
+	}
+	return listModels(flow.env, name, mode)
+}
+
+func modelsSubcommand(flow *contextProjector, args []string) (int, bool) {
+	if len(args) == 0 {
+		return 0, false
+	}
+	switch args[0] {
+	case "price":
+		return (&verbCLI{env: flow.env}).price(args[1:]), true
+	case "context":
+		return flow.context(args[1:]), true
+	case "probe":
+		return flow.probeVerb(args[1:]), true
+	}
+	return 0, false
+}
+
+func resolveModelsArgs(l *runtimeEnv, args []string) (name, mode string, code int, ok bool) {
 	if len(args) > 2 {
-		return flow.l.extraArg("models", args[2])
+		return "", "", extraArg(l, "models", args[2]), false
 	}
 	// A mode flag with no profile leaves the profile out, not wrong: the
 	// picker still chooses one, as it does when the word is absent.
@@ -30,43 +52,36 @@ func (flow *contextProjector) models(args []string) int {
 		args = []string{"-i", args[0]}
 	}
 	if len(args) == 0 || args[0] == "-i" || args[0] == "--interactive" {
-		picked, ok := flow.l.verbs().menuProfile("apikey", "provider")
+		picked, ok := (&configFlow{env: l}).menuProfile("apikey", "provider")
 		if !ok {
-			return 1
+			return "", "", 1, false
 		}
 		args = append([]string{picked}, args[min(1, len(args)):]...)
 	}
-	mode := ""
 	if len(args) > 1 {
 		mode = args[1]
 	}
 	if mode != "" && mode != "--filtered" && mode != "--filtered-json" {
-		return flow.l.extraArg("models", mode)
+		return "", "", extraArg(l, "models", mode), false
 	}
-	name := args[0]
-	if !flow.l.verbs().judgeProfile(name, "models") {
-		return 1
-	}
-	if flow.noModelList(name) {
-		return 1
-	}
-	return listModels(flow.l, name, mode)
+	return args[0], mode, 0, true
 }
 
-func listModels(l *launcher, name, mode string) int {
+func listModels(l *runtimeEnv, name, mode string) int {
 	// A provider profile has no key of its own: its listing is the bridge's,
 	// joined if one is up and started for this command alone otherwise, the
 	// same lifetime check gives a route.
 	var listing string
 	var ok bool
 	if f, read := l.readQuiet(name); read && f["type"] == "provider" {
-		if !l.runner().providerStart(name) {
+		session := newSessionState(l)
+		if !session.providerStart(name) {
 			return 1
 		}
-		defer l.runner().providerStop()
-		listing, ok = l.ctx().modelsBridge(l.provider.port, l.provider.key)
+		defer session.providerStop()
+		listing, ok = (&contextProjector{env: l}).modelsBridge(session.provider.port, session.provider.key)
 	} else {
-		listing, ok = l.ctx().modelsJSON(name)
+		listing, ok = (&contextProjector{env: l}).modelsJSON(name)
 	}
 	if !ok {
 		return 1
@@ -105,19 +120,19 @@ func printNonEmpty(s string) {
 // The command its advice names is listingAdvice's — the one policy for which
 // command answers what a route carries (#562).
 func (flow *contextProjector) noModelList(name string) bool {
-	f, ok := flow.l.readQuiet(name)
+	f, ok := flow.env.readQuiet(name)
 	if !ok || (f["type"] != "sub" && f["type"] != "token") {
 		return false
 	}
-	flow.l.err("'" + name + "' is " + profile.KindPhrase(f["type"], f["provider"]) + " profile and has no model list from an endpoint")
-	flow.l.err("choose its model: " + listingAdvice(name, f["type"]))
+	flow.env.err("'" + name + "' is " + profile.KindPhrase(f["type"], f["provider"]) + " profile and has no model list from an endpoint")
+	flow.env.err("choose its model: " + listingAdvice(name, f["type"]))
 	return true
 }
 
 // modelsJSON is _ccm_gw_models_json. preview is an unsaved base and key that
 // configure is trying: never the old endpoint with the new credential.
 func (flow *contextProjector) modelsJSON(name string, preview ...string) (string, bool) {
-	f, ok := flow.l.read(name)
+	f, ok := flow.env.read(name)
 	if !ok {
 		return "", false
 	}
@@ -129,13 +144,13 @@ func (flow *contextProjector) modelsJSON(name string, preview ...string) (string
 	}
 	base, _ := nativeBase(f["base_url"])
 	if f["api_key"] == "" {
-		flow.l.err("'" + name + "' has no api_key — model discovery needs one")
+		flow.env.err("'" + name + "' has no api_key — model discovery needs one")
 		return "", false
 	}
 	out, status, why, ok := ops.ModelsAnswerWhy(base, f["api_key"])
 	out = strings.TrimRight(out, "\n")
 	if !ok {
-		flow.l.err(listingFailureWhy(name, profile.RedactURL(base), status, why))
+		flow.env.err(listingFailureWhy(name, profile.RedactURL(base), status, why))
 		return "", false
 	}
 	return out, true
@@ -148,7 +163,7 @@ func (flow *contextProjector) modelsBridge(port, key string) (string, bool) {
 	out, status, why, ok := ops.ModelsAnswerWhy(base, key)
 	out = strings.TrimRight(out, "\n")
 	if !ok {
-		flow.l.err(listingFailureWhy("bridge", base, status, why))
+		flow.env.err(listingFailureWhy("bridge", base, status, why))
 		return "", false
 	}
 	return out, true

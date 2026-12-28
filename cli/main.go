@@ -46,7 +46,7 @@ var verbArity = map[string]int{"list": 0, "use": 1, "inspect": 1,
 	"profile": 0, "sessions": 1, "reload": 3}
 
 // extraArg refuses a word beyond what the command takes, naming it.
-func (l *launcher) extraArg(verb, word string) int {
+func extraArg(l *runtimeEnv, verb, word string) int {
 	l.err("unexpected argument '" + word + "'")
 	l.err("usage: " + usageLine(verb))
 	return 2
@@ -81,23 +81,23 @@ var guessedVerbs = map[string]string{
 }
 
 // dispatch is the `ccmorph` command: every verb, help and the launch's own argv.
-func (l *launcher) dispatch(args []string) int {
+func (l *launchController) dispatch(args []string) int {
 	first := ""
 	if len(args) > 0 {
 		first = args[0]
 	}
 	switch first {
 	case "", "-h", "--help", "help":
-		return dispatchHelp(l, first, args)
+		return dispatchHelp(l.env, first, args)
 	case "-v", "-V", "--version", "version":
-		return dispatchVersion(l, args)
+		return dispatchVersion(l.env, args)
 	case "_backend_env":
-		fmt.Println(strings.Join(l.env.backend, "\n"))
+		fmt.Println(strings.Join(l.env.env.backend, "\n"))
 		return 0
 	case "_env_keys": // tests: one of the Go env-key lists, a key per line
-		return dispatchEnvKeys(l, args[1:])
+		return dispatchEnvKeys(l.env, args[1:])
 	}
-	if rc, done := dispatchHelpAndArity(l, first, args[1:]); done {
+	if rc, done := dispatchHelpAndArity(l.env, first, args[1:]); done {
 		return rc
 	}
 	switch first {
@@ -106,41 +106,50 @@ func (l *launcher) dispatch(args []string) int {
 	case "uninstall":
 		return l.runInstaller("uninstall", nil)
 	case "doctor":
-		return l.doctor().doctorVerb(args[1:])
+		return (&doctorRunner{env: l.env}).doctorVerb(args[1:])
 	}
 	// These verbs can diagnose or bypass an invalid pointer, or replace it with use.
-	if !l.secureDirs(allowsInvalidActive(first)) {
-		l.err("cannot secure ccmorph directories")
+	if !secureDirs(l.env, allowsInvalidActive(first)) {
+		l.env.err("cannot secure ccmorph directories")
 		return 1
 	}
 	switch first {
-	case "_secure": // install.sh: the state dirs secured and migrated, nothing else
-		return 0
 	case "run":
 		return l.runVerb(args[1:])
 	case "start", "default", "show", "cred", "creds", "secret", "price", "context", "probe", retiredVerb, "check":
 		return dispatchRetired(l, first, args)
+	case "list", "use", "inspect", "models", "_models", "rm", "mv", "get", "set",
+		"_menu", "_ui", "config", "add", "login", "hop", "profile", "sessions", "reload", "quota", "router", "serve":
+		return l.verb(args)
+	}
+	// Keep public verb cases here: TestDispatchAnswersExactlyTheListedVerbs
+	// checks this function against the public command lists.
+	return dispatchInternal(l, first, args)
+}
+
+func dispatchInternal(l *launchController, first string, args []string) int {
+	switch first {
+	case "_secure": // install.sh: the state dirs secured and migrated, nothing else
+		return 0
 	case "_route_env":
 		return l.routeEnv(args[1:])
 	case "_route_stop":
 		return l.routeStop(args[1:])
 	case "_env":
 		return l.envVerb(args[1:])
-	case "list", "use", "inspect", "models", "_models", "rm", "mv", "get", "set",
-		"_menu", "_ui", "config", "add", "login", "hop", "profile", "sessions", "reload", "quota", "router", "serve":
-		return l.verbs().verb(args)
+	default:
+		return l.unknown(first, args)
 	}
-	return l.unknown(first, args)
 }
 
 func allowsInvalidActive(verb string) bool {
 	return verb == "list" || verb == "use" || verb == "run"
 }
 
-func dispatchHelp(l *launcher, first string, args []string) int {
+func dispatchHelp(l *runtimeEnv, first string, args []string) int {
 	rest := args[min(1, len(args)):]
 	if first == "help" && helpAsked(rest) {
-		return l.verbs().usage("help")
+		return (&verbCLI{env: l}).usage("help")
 	}
 	rest = slices.DeleteFunc(slices.Clone(rest), func(a string) bool { return a == "-h" || a == "--help" })
 	topic := ""
@@ -149,28 +158,28 @@ func dispatchHelp(l *launcher, first string, args []string) int {
 		if pair := rest[0] + " " + rest[1]; usageTopics[pair][0] != "" {
 			topic = pair
 		} else {
-			return l.extraArg("help", rest[1])
+			return extraArg(l, "help", rest[1])
 		}
 	case len(rest) > 2:
-		return l.extraArg("help", rest[1])
+		return extraArg(l, "help", rest[1])
 	case len(rest) == 1:
 		topic = rest[0]
 	}
-	return l.verbs().usage(topic)
+	return (&verbCLI{env: l}).usage(topic)
 }
 
-func dispatchVersion(l *launcher, args []string) int {
+func dispatchVersion(l *runtimeEnv, args []string) int {
 	if helpAsked(args[1:]) {
-		return l.verbs().usage("version")
+		return (&verbCLI{env: l}).usage("version")
 	}
 	if len(args) > 1 {
-		return l.extraArg("version", args[1])
+		return extraArg(l, "version", args[1])
 	}
 	fmt.Println("ccmorph " + l.version)
 	return 0
 }
 
-func dispatchEnvKeys(l *launcher, rest []string) int {
+func dispatchEnvKeys(l *runtimeEnv, rest []string) int {
 	lists := map[string][]string{"tuning": l.env.tuning, "profile": l.env.profileEnv, "launch": l.env.launchEnv,
 		"backend": l.env.backend, "mapping": l.env.mapping}
 	v, ok := lists[strings.Join(rest, "")]
@@ -181,13 +190,13 @@ func dispatchEnvKeys(l *launcher, rest []string) int {
 	return 0
 }
 
-func dispatchHelpAndArity(l *launcher, first string, rest []string) (int, bool) {
+func dispatchHelpAndArity(l *runtimeEnv, first string, rest []string) (int, bool) {
 	switch first {
 	case "run":
 		// After a run profile the words are Claude Code's (INTENT promise 6), so
 		// only a leading -h/--help is ccmorph's.
 		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help") {
-			return l.verbs().usage("run"), true
+			return (&verbCLI{env: l}).usage("run"), true
 		}
 		return 0, false
 	case "models", "doctor", "serve":
@@ -199,17 +208,17 @@ func dispatchHelpAndArity(l *launcher, first string, rest []string) (int, bool) 
 		}
 		if len(rest) > 0 {
 			if topic := first + " " + rest[0]; usageTopics[topic][0] != "" {
-				return l.verbs().usage(topic), true
+				return (&verbCLI{env: l}).usage(topic), true
 			}
 		}
-		return l.verbs().usage(first), true
+		return (&verbCLI{env: l}).usage(first), true
 	case "router":
 		return dispatchRouterHelp(l, rest)
 	}
 	return dispatchArityHelp(l, first, rest)
 }
 
-func dispatchRouterHelp(l *launcher, rest []string) (int, bool) {
+func dispatchRouterHelp(l *runtimeEnv, rest []string) (int, bool) {
 	// Help wins before any router action, so router on --help never turns
 	// the router on (#784). Words after dispatch's -- are the worker's
 	// claude flags, as words after a run profile are Claude Code's.
@@ -226,10 +235,10 @@ func dispatchRouterHelp(l *launcher, rest []string) (int, bool) {
 			return 0, true
 		}
 	}
-	return l.verbs().usage("router"), true
+	return (&verbCLI{env: l}).usage("router"), true
 }
 
-func dispatchArityHelp(l *launcher, first string, rest []string) (int, bool) {
+func dispatchArityHelp(l *runtimeEnv, first string, rest []string) (int, bool) {
 	n, public := verbArity[first]
 	if !public {
 		return 0, false
@@ -245,7 +254,7 @@ func dispatchArityHelp(l *launcher, first string, rest []string) (int, bool) {
 		own, words = nil, rest[1:]
 	}
 	if helpAsked(own) {
-		return l.verbs().usage(first), true
+		return (&verbCLI{env: l}).usage(first), true
 	}
 	if first == "quota" && len(rest) > 1 && rest[0] == "spend" && rest[1] == "--task" {
 		n = 4
@@ -254,7 +263,7 @@ func dispatchArityHelp(l *launcher, first string, rest []string) (int, bool) {
 		n++ // the slash command's marker is not a word the user typed
 	}
 	if len(words) > n {
-		return l.extraArg(first, words[n]), true
+		return extraArg(l, first, words[n]), true
 	}
 	return 0, false
 }
@@ -270,7 +279,7 @@ var retiredReplacement = map[string]string{
 	"check":     "doctor check",
 }
 
-func dispatchRetired(l *launcher, first string, args []string) int {
+func dispatchRetired(l *launchController, first string, args []string) int {
 	if first == "cred" || first == "creds" || first == "secret" {
 		target := "<profile>"
 		if len(args) > 1 {
@@ -285,12 +294,12 @@ func dispatchRetired(l *launcher, first string, args []string) int {
 // common guess, or one typo away from a real verb — is told which one; the
 // profile list waits for a word that could itself be a profile, so it never
 // runs under a command guess or a flag.
-func (l *launcher) unknown(first string, args []string) int {
+func (l *launchController) unknown(first string, args []string) int {
 	if strings.HasPrefix(first, "-") {
 		if now := oneEditFrom(first, topFlags); now != "" {
-			l.err("unknown option '" + first + "'. Run: ccmorph " + now)
+			l.env.err("unknown option '" + first + "'. Run: ccmorph " + now)
 		} else {
-			l.err("unknown option '" + first + "'. Launch flags go after the verb: ccmorph run " + first)
+			l.env.err("unknown option '" + first + "'. Launch flags go after the verb: ccmorph run " + first)
 		}
 		return 1 // a flag is never a profile name
 	}
@@ -299,30 +308,30 @@ func (l *launcher) unknown(first string, args []string) int {
 	if now := guessedVerbs[first]; now != "" {
 		return l.retired(first, now, args)
 	}
-	if l.exists(first) {
-		l.err("unknown command '" + first + "'. Run: ccmorph --help")
+	if l.env.exists(first) {
+		l.env.err("unknown command '" + first + "'. Run: ccmorph --help")
 		fmt.Fprintln(os.Stderr, "  To launch that profile: ccmorph run "+first)
-		l.verbs().accountsHint()
+		l.env.accountsHint()
 		return 1
 	}
 	if now := oneEditFrom(first, realVerbs); now != "" {
 		return l.retired(first, now, args)
 	}
-	l.err("unknown command '" + first + "'. Run: ccmorph --help")
+	l.env.err("unknown command '" + first + "'. Run: ccmorph --help")
 	if profile.ValidName(first) {
-		l.verbs().accountsHint()
+		l.env.accountsHint()
 	}
 	return 1
 }
 
 // retired answers a word ccmorph does not run — a retired verb, a common
 // guess, or a typo — by naming the command that does what it says.
-func (l *launcher) retired(verb, now string, args []string) int {
+func (l *launchController) retired(verb, now string, args []string) int {
 	msg := "unknown command '" + verb + "'. Run: ccmorph " + now
 	if len(args) > 1 {
 		msg += " " + strings.Join(args[1:], " ")
 	}
-	l.err(msg)
+	l.env.err(msg)
 	return 1
 }
 
@@ -368,7 +377,7 @@ func oneEdit(a, b string) bool {
 
 // secureDirs is _ccm_secure_dirs: refuse symlinked roots, create and
 // tighten the state dirs (chmod is best effort), then migrate stored state.
-func (l *launcher) secureDirs(allowInvalidActive bool) bool {
+func secureDirs(l *runtimeEnv, allowInvalidActive bool) bool {
 	for _, root := range []string{l.dir, l.profileDirs} {
 		if paths.IsSymlink(root) {
 			l.err("refusing symlinked state root '" + root + "'")
@@ -378,7 +387,7 @@ func (l *launcher) secureDirs(allowInvalidActive bool) bool {
 	if os.MkdirAll(l.dir, 0o700) != nil || os.MkdirAll(l.profileDirs, 0o700) != nil {
 		return false
 	}
-	l.normalizePluginIndex()
+	normalizePluginIndex(l)
 	os.Chmod(l.dir, 0o700)
 	os.Chmod(l.profileDirs, 0o700)
 	active := filepath.Join(l.dir, "active")
@@ -396,11 +405,11 @@ func (l *launcher) secureDirs(allowInvalidActive bool) bool {
 		}
 		os.Chmod(c, 0o600)
 	}
-	l.runner().migrateCredentials(confs)
+	migrateCredentials(l, confs)
 	return true
 }
 
-func (l *launcher) normalizePluginIndex() {
+func normalizePluginIndex(l *runtimeEnv) {
 	home := paths.Home()
 	for _, name := range []string{"known_marketplaces.json", "installed_plugins.json"} {
 		b, err := os.ReadFile(filepath.Join(paths.ClaudeHome(), "plugins", name))
@@ -417,8 +426,8 @@ func (l *launcher) normalizePluginIndex() {
 
 // runVerb is `ccmorph run [profile] [-i] [-- args]`: pick the profile, strip run's
 // own separator and launch.
-func (l *launcher) runVerb(args []string) int {
-	account, interactive, rest, rc := parseRunVerbArgs(l, args)
+func (l *launchController) runVerb(args []string) int {
+	account, interactive, rest, rc := parseRunVerbArgs(l.env, args)
 	if rc != 0 {
 		return rc
 	}
@@ -426,7 +435,7 @@ func (l *launcher) runVerb(args []string) int {
 	return execRunLaunch(l, account, interactive, rest)
 }
 
-func parseRunVerbArgs(l *launcher, args []string) (account string, interactive bool, rest []string, rc int) {
+func parseRunVerbArgs(l *runtimeEnv, args []string) (account string, interactive bool, rest []string, rc int) {
 	if len(args) > 0 && (args[0] == "-a" || args[0] == "--profile" || strings.HasPrefix(args[0], "--profile=")) {
 		l.err("launch profile is positional: ccmorph run <profile>")
 		return "", false, nil, 2
@@ -438,7 +447,7 @@ func parseRunVerbArgs(l *launcher, args []string) (account string, interactive b
 	// A short word that is not one of Claude Code's options is a profile name
 	// typed with a leading hyphen, not a launch flag (#373).
 	if len(args) > 0 && !l.runFlag(args[0]) {
-		return "", false, nil, l.verbs().badName("run", args[0])
+		return "", false, nil, l.badName("run", args[0])
 	}
 	account, interactive, args, rc = consumeRunProfile(l, args, interactive)
 	if rc != 0 {
@@ -453,7 +462,7 @@ func parseRunVerbArgs(l *launcher, args []string) (account string, interactive b
 	return account, interactive, args, 0
 }
 
-func consumeRunProfile(l *launcher, args []string, interactive bool) (string, bool, []string, int) {
+func consumeRunProfile(l *runtimeEnv, args []string, interactive bool) (string, bool, []string, int) {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		return "", interactive, args, 0
 	}
@@ -468,9 +477,9 @@ func consumeRunProfile(l *launcher, args []string, interactive bool) (string, bo
 		return "", interactive, args, 0
 	}
 	if !profile.ValidName(args[0]) {
-		return "", false, nil, l.verbs().badName("run", args[0])
+		return "", false, nil, l.badName("run", args[0])
 	}
-	l.verbs().noProfile(args[0])
+	l.noProfile(args[0])
 	return "", false, nil, 1
 }
 
@@ -478,11 +487,11 @@ func consumeRunProfile(l *launcher, args []string, interactive bool) (string, bo
 // the core, so the exec'd launch never reads the pointer again (#1208). An
 // invalid pointer is refused here with its cause; only a genuinely absent one
 // keeps the no-default summary.
-func resolveRunDefaultProfile(l *launcher) (string, int) {
+func resolveRunDefaultProfile(l *runtimeEnv) (string, int) {
 	name, err := l.resolveDefault()
 	if err != nil {
 		l.err(err.Error())
-		if len(l.verbs().confNames()) == 0 {
+		if len(l.confNames()) == 0 {
 			l.err(noProfilesMsg)
 		} else {
 			l.err("set a default with ccmorph use <profile>, or start through the picker: ccmorph run -i")
@@ -490,12 +499,12 @@ func resolveRunDefaultProfile(l *launcher) (string, int) {
 		return "", 1
 	}
 	if name == "" {
-		if len(l.verbs().confNames()) == 0 {
+		if len(l.confNames()) == 0 {
 			l.err(noProfilesMsg)
 			return "", 1
 		}
 		l.err("no default profile set — run: ccmorph use <profile> or ccmorph run -i")
-		l.verbs().accountsHint()
+		l.accountsHint()
 		return "", 1
 	}
 	return name, 0
@@ -522,17 +531,17 @@ func prepareRunVerbClaudeArgs(args []string) []string {
 	return args
 }
 
-func execRunLaunch(l *launcher, account string, interactive bool, args []string) int {
+func execRunLaunch(l *launchController, account string, interactive bool, args []string) int {
 	sub := "0"
-	if l.hasClaudeSubcommand(args) {
+	if l.env.hasClaudeSubcommand(args) {
 		sub = "1"
 	}
 	// The launch replaces this process, so the PID the caller holds is the launcher.
-	env := append(l.handoff(), "_CCMORPH_LAUNCHER_PID="+strconv.Itoa(l.launcherPID),
-		"_CCMORPH_NOTICE="+l.run.notice, "_CCMORPH_LAUNCH_PROFILE="+account, "_CCMORPH_NATIVE_ARGS=1",
+	env := append(l.env.handoff(), "_CCMORPH_LAUNCHER_PID="+strconv.Itoa(l.env.launcherPID),
+		"_CCMORPH_NOTICE="+l.session.run.notice, "_CCMORPH_LAUNCH_PROFILE="+account, "_CCMORPH_NATIVE_ARGS=1",
 		"_CCMORPH_INTERACTIVE="+map[bool]string{true: "1", false: "0"}[interactive],
 		"CCMORPH_SUBCOMMAND_LAUNCH="+sub)
-	core := filepath.Join(l.libexec, "ccmorph-core")
+	core := filepath.Join(l.env.libexec, "ccmorph-core")
 	// When the configured core is this same executable (the normal case for
 	// `ccmorph run`), stay in-process: same PID, no extra execve, and the
 	// process keeps its `ccmorph` name (so tmux/ps never see `ccmorph-core`).
@@ -552,6 +561,6 @@ func execRunLaunch(l *launcher, account string, interactive bool, args []string)
 		base = envDrop(base, k) // getenv takes the first copy, so ours must be the only one
 	}
 	err := syscall.Exec(core, append([]string{core, "launch"}, args...), append(base, env...))
-	l.err("cannot start the launch: " + err.Error())
+	l.env.err("cannot start the launch: " + err.Error())
 	return 1
 }

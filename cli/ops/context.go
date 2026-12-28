@@ -151,7 +151,7 @@ func offeredLaunchWindows(inputs *ctxwindow.Inputs, values map[string]int64, mod
 		}
 	}
 	if wantModelWindows && model != "" {
-		if m := modelid.CutWindowMarker(strings.TrimSpace(model)); m != "" && !strings.HasPrefix(m, "claude-") && !modelid.IsTier(m) {
+		if m := offeredWindowID(model); m != "" {
 			rec := launchedRec
 			if m != model {
 				rec = inputs.Resolve(m)
@@ -165,8 +165,8 @@ func offeredLaunchWindows(inputs *ctxwindow.Inputs, values map[string]int64, mod
 		if !ok {
 			continue
 		}
-		m := modelid.CutWindowMarker(strings.TrimSpace(raw))
-		if m == "" || strings.HasPrefix(m, "claude-") || modelid.IsTier(m) {
+		m := offeredWindowID(raw)
+		if m == "" {
 			continue
 		}
 		if wantModelWindows {
@@ -179,4 +179,12 @@ func offeredLaunchWindows(inputs *ctxwindow.Inputs, values map[string]int64, mod
 		}
 	}
 	return best, modelWindows
+}
+
+func offeredWindowID(raw string) string {
+	id := modelid.CutWindowMarker(strings.TrimSpace(raw))
+	if strings.HasPrefix(id, "claude-") || modelid.IsTier(id) {
+		return ""
+	}
+	return id
 }

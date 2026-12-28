@@ -42,12 +42,12 @@ func TestAntigravityCatalogueIsTheRoutableFamily(t *testing.T) {
 func TestBridgeConfigWritesTheCatalogueOnlyWhenGiven(t *testing.T) {
 	t.Parallel()
 	const banner = "CLIProxyAPI Version: 8.0.76-akleizor.7"
-	plain, _ := bridgeConfig("p", 1234, "/auth/p", "k", banner, "", "")
+	plain, _ := bridgeConfig("p", 1234, "/auth/p", "k", "", "", false)
 	if strings.Contains(plain, "catalog:") {
 		t.Fatalf("a bridge with no catalogue rendered one:\n%s", plain)
 	}
 	catalog := "/tmp/b/antigravity-models.json"
-	with, _ := bridgeConfig("p", 1234, "/auth/p", "k", banner, catalog, "")
+	with, _ := bridgeConfig("p", 1234, "/auth/p", "k", catalog, "", false)
 	if !strings.Contains(with, "models:\n  catalog: \""+catalog+"\"\n") {
 		t.Fatalf("bridge config does not point at the catalogue %q:\n%s", catalog, with)
 	}

@@ -84,88 +84,108 @@ type activeLease struct {
 // (no route-hold children or flock files), and powers both `ccmorph serve` and
 // local `ccmorph run` / subagent launches.
 type Server struct {
-	stateDir        string
-	profileDirs     string
-	sockPath        string
-	binID           string
-	binPath         string
-	proxyEnv        string
-	supervised      bool
-	idleProfile     time.Duration
-	idleDaemon      time.Duration
-	shutdownTimeout time.Duration
-	logf            func(format string, args ...any)
+	stateDir    string
+	profileDirs string
+	supervised  bool
+	logf        func(format string, args ...any)
+	startInst   func(adapter.InstanceOptions) (*adapter.Instance, error)
 
-	mu        sync.Mutex
-	profiles  map[string]*daemonProfile
-	leases    map[uint64]*activeLease
-	nextLease uint64
-	draining  bool
-	closed    bool
-	evict     evictGate
-
-	// For profiles resolved by `ccmorph serve` (stamp-cached conf metadata + non-gateway targets).
-	confMeta  map[string]*cachedConfMeta
-	nonGW     map[string]*nonGWTarget
-	bridges   []heldBridge
-	sockBound bool
-	sockInfo  os.FileInfo
-	ln        net.Listener
-	srv       *http.Server
-	done      chan struct{}
-	closeOnce sync.Once
-	startInst func(adapter.InstanceOptions) (*adapter.Instance, error)
-	// versionProbe asks the executable at a path which release it is
-	// (bridge.BinaryFileVersion); tests inject a fake to vary the installed
-	// release without building two binaries (GH-2209).
-	versionProbe func(string) string
+	mu      sync.Mutex
+	control controlState
+	pool    profilePool
+	routes  routeCache
 }
 
-// NewServer constructs a daemon Server for stateDir.
-func NewServer(stateDir, profileDirs string, supervised bool, logf func(string, ...any)) *Server {
-	if logf == nil {
-		logf = func(string, ...any) {}
+type controlState struct {
+	sockPath string
+	binID    string
+	binPath  string
+	proxyEnv string
+	// versionProbe asks the executable at a path which release it is.
+	// Tests vary the installed release without building two binaries (GH-2209).
+	versionProbe    func(string) string
+	idleDaemon      time.Duration
+	shutdownTimeout time.Duration
+	draining        bool
+	closed          bool
+	evict           evictGate
+	sockInfo        os.FileInfo
+	ln              net.Listener
+	srv             *http.Server
+	done            chan struct{}
+	closeOnce       sync.Once
+}
+
+type profilePool struct {
+	idleProfile time.Duration
+	profiles    map[string]*daemonProfile
+	leases      map[uint64]*activeLease
+	nextLease   uint64
+}
+
+// routeCache holds stamp-cached metadata and non-gateway targets for ccmorph serve.
+type routeCache struct {
+	confMeta map[string]*cachedConfMeta
+	nonGW    map[string]*nonGWTarget
+	bridges  []heldBridge
+}
+
+// ServerConfig configures a gateway daemon. StartInst defaults to adapter.StartInstance.
+type ServerConfig struct {
+	StateDir    string
+	ProfileDirs string
+	Supervised  bool
+	Logf        func(string, ...any)
+	StartInst   func(adapter.InstanceOptions) (*adapter.Instance, error)
+}
+
+// NewServer constructs a daemon Server for cfg.StateDir.
+func NewServer(cfg ServerConfig) *Server {
+	if cfg.Logf == nil {
+		cfg.Logf = func(string, ...any) {}
 	}
-	if profileDirs == "" {
-		profileDirs = filepath.Join(stateDir, "profiles")
+	if cfg.StartInst == nil {
+		cfg.StartInst = adapter.StartInstance
+	}
+	if cfg.ProfileDirs == "" {
+		cfg.ProfileDirs = filepath.Join(cfg.StateDir, "profiles")
 	}
 	profIdle := defaultAutoProfileIdle
 	daemonIdle := defaultAutoDaemonIdle
-	if supervised {
+	if cfg.Supervised {
 		profIdle = defaultSupervisedProfileIdle
 		daemonIdle = 0
 	}
 	binPath, _ := os.Executable()
 	return &Server{
-		stateDir:     stateDir,
-		profileDirs:  profileDirs,
-		sockPath:     daemonclient.DaemonSocketPath(stateDir),
-		binID:        daemonCoreID(),
-		binPath:      binPath,
-		versionProbe: bridge.BinaryFileVersion,
-		proxyEnv:     daemonclient.AmbientProxyFingerprint(),
-		supervised:   supervised,
-		idleProfile:  profIdle,
-		idleDaemon:   daemonIdle,
-		logf:         logf,
-		profiles:     map[string]*daemonProfile{},
-		leases:       map[uint64]*activeLease{},
-		confMeta:     map[string]*cachedConfMeta{},
-		nonGW:        map[string]*nonGWTarget{},
-		done:         make(chan struct{}),
-		startInst:    adapter.StartInstance,
+		stateDir:    cfg.StateDir,
+		profileDirs: cfg.ProfileDirs,
+		supervised:  cfg.Supervised,
+		logf:        cfg.Logf,
+		startInst:   cfg.StartInst,
+		control: controlState{
+			sockPath:     daemonclient.DaemonSocketPath(cfg.StateDir),
+			binID:        daemonCoreID(),
+			binPath:      binPath,
+			versionProbe: bridge.BinaryFileVersion,
+			proxyEnv:     daemonclient.AmbientProxyFingerprint(),
+			idleDaemon:   daemonIdle,
+			done:         make(chan struct{}),
+		},
+		pool: profilePool{
+			idleProfile: profIdle,
+			profiles:    map[string]*daemonProfile{},
+			leases:      map[uint64]*activeLease{},
+		},
+		routes: routeCache{
+			confMeta: map[string]*cachedConfMeta{},
+			nonGW:    map[string]*nonGWTarget{},
+		},
 	}
 }
 
-// SetStartInst overrides adapter instance creation (used by tests).
-func (d *Server) SetStartInst(fn func(adapter.InstanceOptions) (*adapter.Instance, error)) {
-	d.mu.Lock()
-	d.startInst = fn
-	d.mu.Unlock()
-}
-
 // acquireControlLock serializes socket probe/drain/unlink/bind across processes
-// via DaemonLockPath. When EnsureDaemonRunning spawns an auto-daemon child, it
+// via DaemonLockPath. When the daemon client spawns an auto-daemon child, it
 // passes its already-flocked open file description via CCMORPH_DAEMON_LOCK_FD;
 // the child recognizes the matching file and closes only its own duplicated fd
 // on return (without LOCK_UN) so the parent retains lock ownership through its
@@ -190,19 +210,19 @@ func (d *Server) acquireControlLock() (func(), error) {
 }
 
 func (d *Server) armIdleDaemonLocked() {
-	if d.closed || d.draining || d.supervised || d.idleDaemon <= 0 || len(d.leases) != 0 {
+	if d.control.closed || d.control.draining || d.supervised || d.control.idleDaemon <= 0 || len(d.pool.leases) != 0 {
 		return
 	}
-	d.evict.cancel()
-	gen := d.evict.gen
-	d.evict.timer = time.AfterFunc(d.idleDaemon, func() {
+	d.control.evict.cancel()
+	gen := d.control.evict.gen
+	d.control.evict.timer = time.AfterFunc(d.control.idleDaemon, func() {
 		d.expireIdleDaemon(gen)
 	})
 }
 
 func (d *Server) ensureIdleDaemonArmed() {
 	d.mu.Lock()
-	if d.evict.timer == nil {
+	if d.control.evict.timer == nil {
 		d.armIdleDaemonLocked()
 	}
 	d.mu.Unlock()
@@ -216,7 +236,7 @@ func (d *Server) StartControl() error {
 	if err := os.MkdirAll(daemonclient.DaemonRunDir(d.stateDir), 0o700); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(d.sockPath), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(d.control.sockPath), 0o700); err != nil {
 		return err
 	}
 	unlock, err := d.acquireControlLock()
@@ -225,28 +245,80 @@ func (d *Server) StartControl() error {
 	}
 	defer unlock()
 
-	if h, err := daemonclient.ProbeDaemonHealth(d.sockPath); err == nil {
-		if d.supervised && h.Supervised && h.Binary == d.binID {
-			return nil
+	bind, err := d.prepareControlSocket()
+	if err != nil || !bind {
+		return err
+	}
+	return d.listenControl()
+}
+
+// prepareControlSocket runs under the startup flock. A failed health request
+// is not proof that its listener is gone: only a refused Unix dial can leave a
+// stale socket to remove. A live daemon must unlink its own socket on drain.
+func (d *Server) prepareControlSocket() (bool, error) {
+	sock := d.control.sockPath
+	info, err := os.Lstat(sock)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return false, fmt.Errorf("control path %s is not a socket", sock)
+	}
+	h, err := daemonclient.ProbeDaemonHealth(sock)
+	if err != nil {
+		return true, removeStaleControlSocket(sock, err)
+	}
+	if h.Supervised {
+		if !d.supervised {
+			return false, fmt.Errorf("control socket %s is owned by a supervised daemon", sock)
 		}
-		if !h.Supervised || h.Binary != d.binID {
-			_ = daemonclient.SendDaemonDrain(d.sockPath)
-			daemonclient.WaitSocketGone(d.sockPath, 2*time.Second)
+		if h.Binary == d.control.binID {
+			return false, nil
 		}
 	}
-	_ = os.Remove(d.sockPath)
-	ln, err := net.Listen("unix", d.sockPath)
+	if err := daemonclient.SendDaemonDrain(sock); err != nil {
+		return false, fmt.Errorf("drain control socket %s: %w", sock, err)
+	}
+	daemonclient.WaitSocketGone(sock, 2*time.Second)
+	if _, err := os.Lstat(sock); !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("control socket %s did not go away after drain", sock)
+	}
+	return true, nil
+}
+
+func removeStaleControlSocket(sock string, healthErr error) error {
+	var op *net.OpError
+	if !errors.As(healthErr, &op) || op.Op != "dial" {
+		return fmt.Errorf("probe control socket %s: %w", sock, healthErr)
+	}
+	if errors.Is(op, os.ErrNotExist) {
+		return nil // The owner unlinked it between Lstat and the health probe.
+	}
+	if !errors.Is(op, syscall.ECONNREFUSED) {
+		return fmt.Errorf("probe control socket %s: %w", sock, healthErr)
+	}
+	if err := os.Remove(sock); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove stale control socket %s: %w", sock, err)
+	}
+	return nil
+}
+
+func (d *Server) listenControl() error {
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: d.control.sockPath, Net: "unix"})
 	if err != nil {
 		return err
 	}
-	// A replacement daemon may bind d.sockPath before this listener closes
-	// (Drain unlinks first, then closes). Let unlinkOwnedSocketLocked remove
-	// only the socket this daemon bound instead of net's path unlink on close.
-	if ul, ok := ln.(*net.UnixListener); ok {
-		ul.SetUnlinkOnClose(false)
+	// Drain unlinks first, then closes. Don't let net unlink a replacement.
+	ln.SetUnlinkOnClose(false)
+	_ = os.Chmod(d.control.sockPath, 0o600)
+	info, err := os.Lstat(d.control.sockPath)
+	if err != nil {
+		_ = ln.Close()
+		return err
 	}
-	_ = os.Chmod(d.sockPath, 0o600)
-	info, _ := os.Stat(d.sockPath)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", d.handleHealth)
@@ -257,10 +329,9 @@ func (d *Server) StartControl() error {
 
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	d.mu.Lock()
-	d.ln = ln
-	d.sockInfo = info
-	d.sockBound = true
-	d.srv = srv
+	d.control.ln = ln
+	d.control.sockInfo = info
+	d.control.srv = srv
 	d.mu.Unlock()
 
 	d.writeControlRecords()
@@ -268,7 +339,7 @@ func (d *Server) StartControl() error {
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			d.mu.Lock()
-			intentional := d.draining || d.closed
+			intentional := d.control.draining || d.control.closed
 			d.mu.Unlock()
 			if !intentional {
 				d.logf("control socket serve failed: %v", err)
@@ -286,8 +357,8 @@ func (d *Server) StartControl() error {
 func (d *Server) writeControlRecords() {
 	rec, _ := json.Marshal(daemonclient.DaemonRecord{
 		PID:        os.Getpid(),
-		Socket:     d.sockPath,
-		Binary:     d.binID,
+		Socket:     d.control.sockPath,
+		Binary:     d.control.binID,
 		Version:    currentVersion(),
 		Supervised: d.supervised,
 	})
@@ -310,17 +381,16 @@ func (d *Server) writeControlRecords() {
 }
 
 // Done is closed when the daemon shuts down (idle exit, drain completion, or Close).
-func (d *Server) Done() <-chan struct{} { return d.done }
+func (d *Server) Done() <-chan struct{} { return d.control.done }
 
 func (d *Server) unlinkOwnedSocketLocked() {
-	if !d.sockBound {
+	if d.control.sockInfo == nil {
 		return
 	}
-	d.sockBound = false
-	if d.sockInfo != nil {
-		if cur, err := os.Stat(d.sockPath); err == nil && os.SameFile(d.sockInfo, cur) {
-			_ = os.Remove(d.sockPath)
-		}
+	info := d.control.sockInfo
+	d.control.sockInfo = nil
+	if cur, err := os.Lstat(d.control.sockPath); err == nil && os.SameFile(info, cur) {
+		_ = os.Remove(d.control.sockPath)
 	}
 	if raw, err := os.ReadFile(daemonclient.DaemonRecordPath(d.stateDir)); err == nil {
 		var rec daemonclient.DaemonRecord
@@ -333,34 +403,34 @@ func (d *Server) unlinkOwnedSocketLocked() {
 // Close shuts down the control socket, all in-process profile instances, and
 // any provider bridges held by this daemon.
 func (d *Server) Close() {
-	d.closeOnce.Do(func() {
+	d.control.closeOnce.Do(func() {
 		d.mu.Lock()
-		wasDraining := d.draining
-		zeroLeases := len(d.leases) == 0
-		shutdownTimeout := d.shutdownTimeout
-		d.closed = true
-		d.draining = true
-		d.evict.cancel()
+		wasDraining := d.control.draining
+		zeroLeases := len(d.pool.leases) == 0
+		shutdownTimeout := d.control.shutdownTimeout
+		d.control.closed = true
+		d.control.draining = true
+		d.control.evict.cancel()
 		d.unlinkOwnedSocketLocked()
-		srv := d.srv
-		ln := d.ln
-		d.ln = nil
+		srv := d.control.srv
+		ln := d.control.ln
+		d.control.ln = nil
 		var insts []*adapter.Instance
-		for _, dp := range d.profiles {
+		for _, dp := range d.pool.profiles {
 			dp.evict.cancel()
 			if dp.inst != nil {
 				insts = append(insts, dp.inst)
 				dp.inst = nil
 			}
 		}
-		d.profiles = map[string]*daemonProfile{}
-		d.confMeta = map[string]*cachedConfMeta{}
-		bridges := d.bridges
-		d.bridges = nil
-		d.nonGW = map[string]*nonGWTarget{}
+		d.pool.profiles = map[string]*daemonProfile{}
+		d.routes.confMeta = map[string]*cachedConfMeta{}
+		bridges := d.routes.bridges
+		d.routes.bridges = nil
+		d.routes.nonGW = map[string]*nonGWTarget{}
 		d.mu.Unlock()
 
-		close(d.done)
+		close(d.control.done)
 		if srv != nil {
 			if shutdownTimeout <= 0 {
 				if wasDraining && zeroLeases {
@@ -415,12 +485,12 @@ func profileNeedsRestart(dp *daemonProfile, model string, stamp confStamp) bool 
 }
 
 func (d *Server) checkoutProfileLocked(name, model, role string, launcherPID int, stamp confStamp) (*daemonProfile, uint64, *adapter.Instance, error) {
-	if d.closed || d.draining {
+	if d.control.closed || d.control.draining {
 		return nil, 0, nil, errDaemonDraining
 	}
-	d.evict.cancel()
+	d.control.evict.cancel()
 	var closeOld *adapter.Instance
-	dp := d.profiles[name]
+	dp := d.pool.profiles[name]
 	if profileNeedsRestart(dp, model, stamp) {
 		if dp != nil {
 			dp.evicted = true
@@ -431,13 +501,13 @@ func (d *Server) checkoutProfileLocked(name, model, role string, launcherPID int
 			}
 		}
 		dp = &daemonProfile{name: name, model: model, stamp: stamp}
-		d.profiles[name] = dp
+		d.pool.profiles[name] = dp
 	}
 	dp.evict.cancel()
 	dp.leases++
-	d.nextLease++
-	id := d.nextLease
-	d.leases[id] = &activeLease{
+	d.pool.nextLease++
+	id := d.pool.nextLease
+	d.pool.leases[id] = &activeLease{
 		dp:          dp,
 		profile:     name,
 		role:        role,
@@ -448,10 +518,7 @@ func (d *Server) checkoutProfileLocked(name, model, role string, launcherPID int
 
 func (d *Server) ensureProfileStarted(dp *daemonProfile, name, model string) {
 	dp.once.Do(func() {
-		d.mu.Lock()
-		start := d.startInst
-		d.mu.Unlock()
-		inst, startErr := start(adapter.InstanceOptions{
+		inst, startErr := d.startInst(adapter.InstanceOptions{
 			Profile:     name,
 			Model:       model,
 			StateDir:    d.stateDir,
@@ -459,7 +526,7 @@ func (d *Server) ensureProfileStarted(dp *daemonProfile, name, model string) {
 			Logf:        d.logf,
 		})
 		d.mu.Lock()
-		if d.closed {
+		if d.control.closed {
 			d.mu.Unlock()
 			if inst != nil {
 				inst.Close()
@@ -492,7 +559,7 @@ func (d *Server) AcquireProfile(name, model, role string, launcherPID int) (uint
 	d.ensureProfileStarted(dp, name, model)
 
 	d.mu.Lock()
-	closed := d.closed
+	closed := d.control.closed
 	inst, startErr := dp.inst, dp.err
 	d.mu.Unlock()
 	if closed {
@@ -517,12 +584,12 @@ func (d *Server) ReleaseLease(id uint64) {
 		shouldClose bool
 	)
 	d.mu.Lock()
-	lease, ok := d.leases[id]
+	lease, ok := d.pool.leases[id]
 	if !ok {
 		d.mu.Unlock()
 		return
 	}
-	delete(d.leases, id)
+	delete(d.pool.leases, id)
 	dp := lease.dp
 	if dp != nil {
 		dp.leases--
@@ -531,21 +598,21 @@ func (d *Server) ReleaseLease(id uint64) {
 			if dp.evicted {
 				toClose = dp.inst
 				dp.inst = nil
-			} else if d.idleProfile > 0 {
+			} else if d.pool.idleProfile > 0 {
 				dp.evict.cancel()
 				gen := dp.evict.gen
 				name := dp.name
-				dp.evict.timer = time.AfterFunc(d.idleProfile, func() {
+				dp.evict.timer = time.AfterFunc(d.pool.idleProfile, func() {
 					d.expireIdleProfile(name, dp, gen)
 				})
 			}
 		}
 	}
-	if len(d.leases) == 0 && !d.closed {
-		if d.draining {
-			d.closed = true
+	if len(d.pool.leases) == 0 && !d.control.closed {
+		if d.control.draining {
+			d.control.closed = true
 			shouldClose = true
-		} else if !d.supervised && d.idleDaemon > 0 {
+		} else if !d.supervised && d.control.idleDaemon > 0 {
 			d.armIdleDaemonLocked()
 		}
 	}
@@ -562,8 +629,8 @@ func (d *Server) ReleaseLease(id uint64) {
 func (d *Server) expireIdleProfile(name string, dp *daemonProfile, gen uint64) {
 	var toClose *adapter.Instance
 	d.mu.Lock()
-	if !d.closed && d.profiles[name] == dp && dp.leases == 0 && dp.evict.gen == gen {
-		delete(d.profiles, name)
+	if !d.control.closed && d.pool.profiles[name] == dp && dp.leases == 0 && dp.evict.gen == gen {
+		delete(d.pool.profiles, name)
 		dp.evicted = true
 		dp.evict.timer = nil
 		toClose = dp.inst
@@ -577,12 +644,12 @@ func (d *Server) expireIdleProfile(name string, dp *daemonProfile, gen uint64) {
 
 func (d *Server) expireIdleDaemon(gen uint64) {
 	d.mu.Lock()
-	if d.closed || d.supervised || len(d.leases) != 0 || d.evict.gen != gen {
+	if d.control.closed || d.supervised || len(d.pool.leases) != 0 || d.control.evict.gen != gen {
 		d.mu.Unlock()
 		return
 	}
-	d.closed = true
-	d.draining = true
+	d.control.closed = true
+	d.control.draining = true
 	d.mu.Unlock()
 	d.Close()
 }
@@ -592,19 +659,19 @@ func (d *Server) expireIdleDaemon(gen uint64) {
 func (d *Server) Evict(name string) {
 	var toClose *adapter.Instance
 	d.mu.Lock()
-	delete(d.confMeta, name)
-	if dp := d.profiles[name]; dp != nil {
+	delete(d.routes.confMeta, name)
+	if dp := d.pool.profiles[name]; dp != nil {
 		dp.evicted = true
 		dp.evict.cancel()
-		delete(d.profiles, name)
+		delete(d.pool.profiles, name)
 		if dp.leases == 0 && dp.inst != nil {
 			toClose = dp.inst
 			dp.inst = nil
 		}
 	}
-	if e := d.nonGW[name]; e != nil {
+	if e := d.routes.nonGW[name]; e != nil {
 		e.evicted = true
-		delete(d.nonGW, name)
+		delete(d.routes.nonGW, name)
 	}
 	d.mu.Unlock()
 	if toClose != nil {
@@ -616,13 +683,13 @@ func (d *Server) Evict(name string) {
 // keeping existing leases alive until they close, then exiting.
 func (d *Server) Drain() {
 	d.mu.Lock()
-	d.draining = true
+	d.control.draining = true
 	d.unlinkOwnedSocketLocked()
-	ln := d.ln
-	d.ln = nil
-	empty := len(d.leases) == 0
+	ln := d.control.ln
+	d.control.ln = nil
+	empty := len(d.pool.leases) == 0
 	if empty {
-		d.closed = true
+		d.control.closed = true
 	}
 	d.mu.Unlock()
 	if ln != nil {
@@ -635,28 +702,28 @@ func (d *Server) Drain() {
 
 func (d *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	d.mu.Lock()
-	names := make([]string, 0, len(d.profiles))
-	for k := range d.profiles {
+	names := make([]string, 0, len(d.pool.profiles))
+	for k := range d.pool.profiles {
 		names = append(names, k)
 	}
 	slices.Sort(names)
 	h := daemonclient.DaemonHealth{
 		PID:        os.Getpid(),
-		Binary:     d.binID,
-		ProxyEnv:   d.proxyEnv,
+		Binary:     d.control.binID,
+		ProxyEnv:   d.control.proxyEnv,
 		Version:    currentVersion(),
 		Supervised: d.supervised,
-		Draining:   d.draining,
-		Leases:     len(d.leases),
+		Draining:   d.control.draining,
+		Leases:     len(d.pool.leases),
 		Profiles:   names,
 	}
-	probe := d.versionProbe
+	probe := d.control.versionProbe
 	d.mu.Unlock()
 	// GH-2209: the file at my own path may carry a newer release than the code
 	// running (upgrade in place, supervised daemon never restarted). The
 	// release is asked of the binary itself — my identity only ever stamps my
 	// own version, which would tie every release comparison to mtime.
-	h.Outdated = bridge.OnDiskBinaryOutdated(h.Binary, d.binPath, probe)
+	h.Outdated = bridge.OnDiskBinaryOutdated(h.Binary, d.control.binPath, probe)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(h)
 }
@@ -664,7 +731,7 @@ func (d *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (d *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	d.mu.Lock()
 	sessions := map[string]string{}
-	for _, l := range d.leases {
+	for _, l := range d.pool.leases {
 		if l.role == "session" && l.launcherPID > 0 {
 			sessions[strconv.Itoa(l.launcherPID)] = l.profile
 		}
@@ -715,7 +782,7 @@ func (d *Server) handleLease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.mu.Lock()
-	draining := d.closed || d.draining
+	draining := d.control.closed || d.control.draining
 	d.mu.Unlock()
 	if draining {
 		writeDrainingResponse(w)
@@ -757,7 +824,7 @@ func (d *Server) handleLease(w http.ResponseWriter, r *http.Request) {
 	}
 	select {
 	case <-r.Context().Done():
-	case <-d.done:
+	case <-d.control.done:
 	}
 }
 
@@ -771,16 +838,12 @@ func RunDaemon(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	pdirs := *profileDirs
-	if pdirs == "" {
-		pdirs = filepath.Join(*stateDir, "profiles")
-	}
 	logf := func(format string, a ...any) {
 		fmt.Fprintf(os.Stderr, "[ccmorph-daemon] "+format+"\n", a...)
 	}
-	ds := NewServer(*stateDir, pdirs, false, logf)
+	ds := NewServer(ServerConfig{StateDir: *stateDir, ProfileDirs: *profileDirs, Logf: logf})
 	if *idleSec > 0 {
-		ds.idleDaemon = time.Duration(*idleSec) * time.Second
+		ds.control.idleDaemon = time.Duration(*idleSec) * time.Second
 	}
 	if err := ds.StartControl(); err != nil {
 		fmt.Fprintf(os.Stderr, "ccmorph-daemon: %v\n", err)

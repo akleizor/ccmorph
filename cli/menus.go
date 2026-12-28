@@ -11,6 +11,7 @@ import (
 
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/cli/store"
+	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/bridge"
 )
@@ -28,11 +29,11 @@ type profileDesc struct {
 
 // Workers load uncached profiles without touching the launcher memo or emitting
 // diagnostics. Callers replay diagnostics from the results in input order.
-func (flow *verbFlow) readProfilesParallel(names []string, keepWarnings bool) []confMemo {
+func (flow *configFlow) readProfilesParallel(names []string, keepWarnings bool) []confMemo {
 	loaded := make([]*confMemo, len(names))
 	var misses []int
 	for i, name := range names {
-		loaded[i] = flow.l.cache.confReads[name]
+		loaded[i] = flow.env.cache.confReads[name]
 		if loaded[i] == nil {
 			misses = append(misses, i)
 		}
@@ -44,7 +45,7 @@ func (flow *verbFlow) readProfilesParallel(names []string, keepWarnings bool) []
 		for range min(len(misses), maxProfileReaders) {
 			workers.Go(func() {
 				for i := range jobs {
-					loaded[i] = flow.l.loadProfile(names[i])
+					loaded[i] = flow.env.loadProfile(names[i])
 				}
 			})
 		}
@@ -54,7 +55,7 @@ func (flow *verbFlow) readProfilesParallel(names []string, keepWarnings bool) []
 		close(jobs)
 		workers.Wait()
 		for _, i := range misses {
-			flow.l.memoProfile(names[i], loaded[i])
+			flow.env.memoProfile(names[i], loaded[i])
 		}
 	}
 	results := make([]confMemo, len(names))
@@ -77,10 +78,10 @@ func (flow *verbFlow) readProfilesParallel(names []string, keepWarnings bool) []
 // command can answer with, not how they are described (GH-790). The count is
 // the profiles skipped as invalid, so the caller can keep "No profiles yet" for
 // a home that really holds none (GH-839).
-func (flow *verbFlow) describeProfiles(active string, types []string, accept func(map[string]string) bool) ([]profileDesc, int) {
+func (flow *configFlow) describeProfiles(active string, types []string, accept func(map[string]string) bool) ([]profileDesc, int) {
 	var descs []profileDesc
 	skipped := 0
-	names := flow.confNames()
+	names := flow.env.confNames()
 	for i, m := range flow.readProfilesParallel(names, true) {
 		n, f, err := names[i], m.fields, m.err
 		for _, line := range m.notices {
@@ -92,7 +93,7 @@ func (flow *verbFlow) describeProfiles(active string, types []string, accept fun
 			// told by the skip line, and the bare refusal under it was a
 			// second, redundant answer (GH-915).
 			if profile.ValidName(n) {
-				flow.l.err(err.Error())
+				flow.env.err(err.Error())
 			}
 			say(flow.skipNotice(n, err))
 			skipped++
@@ -106,42 +107,46 @@ func (flow *verbFlow) describeProfiles(active string, types []string, accept fun
 			continue
 		}
 		d := profileDesc{name: n, typ: typ, kind: profile.KindLabel(typ, f["provider"])}
-		switch typ {
-		case "sub":
-			d.detail = f["email"]
-		case "provider":
-			// Name the bridge binary generically via BridgeDriver so any provider
-			// with multiple bridge options (or any future CLI driver) reads clearly
-			// in `list` and every profile picker.
-			driver := bridge.BridgeDriverForIn(flow.l.dir, f["provider"])
-			if driver.DisplayName != "" {
-				d.kind = driver.DisplayName
-			}
-			d.detail = flow.accountModel(n)
-			if d.detail == "" {
-				if driver.VerifyLogin == nil {
-					d.detail = "Browser login"
-				} else {
-					d.detail = "CLI login"
-				}
-			} else {
-				d.detail += ", " + flow.modelOrigin(n) // #862
-			}
-			d.detail += " · via " + driver.DisplayBinary()
-		case "apikey":
-			// Shown through the one masking rule (GH-1038): a password in
-			// the URL never rides the detail every surface prints, and a
-			// blank endpoint reads as the default it means.
-			d.detail = shownEndpoint(f["base_url"])
-			if m := flow.accountModel(n); m != "" {
-				d.detail += " → " + m + ", " + flow.modelOrigin(n)
-			}
-		}
+		flow.fillProfileDetail(&d, f)
 		d.private = f["private"] == "1"
 		d.active = n == active
 		descs = append(descs, d)
 	}
 	return descs, skipped
+}
+
+func (flow *configFlow) fillProfileDetail(d *profileDesc, f map[string]string) {
+	switch d.typ {
+	case "sub":
+		d.detail = f["email"]
+	case "provider":
+		// Name the bridge binary generically via BridgeDriver so any provider
+		// with multiple bridge options (or any future CLI driver) reads clearly
+		// in `list` and every profile picker.
+		driver := bridge.BridgeDriverForIn(flow.env.dir, f["provider"])
+		if driver.DisplayName != "" {
+			d.kind = driver.DisplayName
+		}
+		d.detail = flow.env.accountModel(d.name)
+		if d.detail == "" {
+			if driver.VerifyLogin == nil {
+				d.detail = "Browser login"
+			} else {
+				d.detail = "CLI login"
+			}
+		} else {
+			d.detail += ", " + flow.env.modelOrigin(d.name) // #862
+		}
+		d.detail += " · via " + driver.DisplayBinary()
+	case "apikey":
+		// Shown through the one masking rule (GH-1038): a password in
+		// the URL never rides the detail every surface prints, and a
+		// blank endpoint reads as the default it means.
+		d.detail = shownEndpoint(f["base_url"])
+		if m := flow.env.accountModel(d.name); m != "" {
+			d.detail += " → " + m + ", " + flow.env.modelOrigin(d.name)
+		}
+	}
 }
 
 // skipNotice is the one line a listing says for a conf it cannot read: the
@@ -150,7 +155,7 @@ func (flow *verbFlow) describeProfiles(active string, types []string, accept fun
 // silence (GH-915). The sentence is ops.SkipNotice's, spelled once for every
 // reader that names a refused conf — cli listings, quota, the router's notes
 // and its hook's stderr (GH-1138); the "ccmorph: " prefix stays this surface's.
-func (flow *verbFlow) skipNotice(n string, err error) string {
+func (flow *configFlow) skipNotice(n string, err error) string {
 	return "ccmorph: " + ops.SkipNotice(n, flow.repair(n, err))
 }
 
@@ -160,17 +165,17 @@ func (flow *verbFlow) skipNotice(n string, err error) string {
 // the one conf file, spelled for the shell with its path and after `--`, so a
 // relative state root that starts with `-` is read as the file it names, not
 // as an option (GH-915).
-func (flow *verbFlow) repair(n string, err error) string {
+func (flow *configFlow) repair(n string, err error) string {
 	if profile.OwnStateName(n) {
 		return profile.Repair(err, n)
 	}
-	return "fix " + n + ".conf, or delete that file: rm -- " + profile.ShellWord(filepath.Join(flow.l.dir, n+".conf"))
+	return "fix " + n + ".conf, or delete that file: rm -- " + profile.ShellWord(filepath.Join(flow.env.dir, n+".conf"))
 }
 
 // profileRows is _ccm_profile_rows: ID<TAB>kind<TAB>detail<TAB>marker per
 // profile, rendered from the one description walk (#489). accept, when set,
 // is the chooser's filter over the profile's fields (GH-790).
-func (flow *verbFlow) profileRows(active string, types []string, accept func(map[string]string) bool) []string {
+func (flow *configFlow) profileRows(active string, types []string, accept func(map[string]string) bool) []string {
 	var rows []string
 	descs, _ := flow.describeProfiles(active, types, accept)
 	for _, d := range descs {
@@ -195,20 +200,20 @@ func (flow *verbFlow) profileRows(active string, types []string, accept func(map
 }
 
 // menuProfile is _ccm_menu_profile: the profile chooser, limited to types when given.
-func (flow *verbFlow) menuProfile(types ...string) (string, bool) {
-	rows := flow.profileRows(flow.active(), types, nil)
+func (flow *configFlow) menuProfile(types ...string) (string, bool) {
+	rows := flow.profileRows(flow.env.active(), types, nil)
 	if len(rows) == 0 {
 		switch {
-		case len(flow.confNames()) == 0:
-			flow.l.err(noProfilesMsg)
+		case len(flow.env.confNames()) == 0:
+			flow.env.err(noProfilesMsg)
 		case len(types) > 0:
-			flow.l.err("no compatible profiles for this command. Run: ccmorph add <profile>")
+			flow.env.err("no compatible profiles for this command. Run: ccmorph add <profile>")
 		default:
-			flow.l.err("no saved profiles. Run: ccmorph add <profile>")
+			flow.env.err("no saved profiles. Run: ccmorph add <profile>")
 		}
 		return "", false
 	}
-	v, rc := uiSelect("search", "Profile", strings.Join(rows, "\n"), "all")
+	v, rc := ui.Select("search", "Profile", strings.Join(rows, "\n"), "all", ops.FzfInstallStep)
 	return v, rc == 0 && v != ""
 }
 
@@ -217,27 +222,27 @@ func (flow *verbFlow) menuProfile(types ...string) (string, bool) {
 const effortRows = "low\tFastest, least thorough\nmedium\tBalanced\nhigh\tMore reasoning\nxhigh\tEven more reasoning\nmax\tMost reasoning, slowest"
 
 // valueRows is _ccm_value_rows. base and key, when set, preview an unsaved endpoint.
-func (flow *verbFlow) valueRows(slot, name string, preview ...string) (string, bool) {
+func (flow *configFlow) valueRows(slot, name string, preview ...string) (string, bool) {
 	switch slot {
 	case "model":
-		f, ok := flow.l.readRaw(name)
+		f, ok := flow.env.readRaw(name)
 		if !ok {
 			return "", false
 		}
 		switch f["type"] {
 		case "apikey":
-			listing, ok := flow.l.ctx().modelsJSON(name, preview...)
+			listing, ok := (&contextProjector{env: flow.env}).modelsJSON(name, preview...)
 			if !ok {
 				return "", false
 			}
-			rows, ok := ops.GwModels(flow.l.conf(name), true, listing)
+			rows, ok := ops.GwModels(flow.env.conf(name), true, listing)
 			if !ok {
 				// The exclusions, not the endpoint, are what removed every model;
 				// say so and name the list to shorten (#862).
-				if ops.ExclusionsLeaveNone(flow.l.conf(name), listing) {
-					flow.l.err(ops.ExclusionsRefusal(name, flow.l.conf(name)))
+				if ops.ExclusionsLeaveNone(flow.env.conf(name), listing) {
+					flow.env.err(ops.ExclusionsRefusal(name, flow.env.conf(name)))
 				} else {
-					flow.l.err(ops.NoUsableModel(name))
+					flow.env.err(ops.NoUsableModel(name))
 				}
 				return "", false
 			}
@@ -246,7 +251,7 @@ func (flow *verbFlow) valueRows(slot, name string, preview ...string) (string, b
 			return nativeAliases(), true
 		case "provider":
 			var rows []string
-			for _, v := range store.SavedProviderModels(filepath.Join(flow.l.profileDirs, name, ".claude.json")) {
+			for _, v := range store.SavedProviderModels(filepath.Join(flow.env.profileDirs, name, ".claude.json")) {
 				rows = append(rows, v+"\tSaved provider model")
 			}
 			return strings.Join(rows, "\n"), true
@@ -255,18 +260,18 @@ func (flow *verbFlow) valueRows(slot, name string, preview ...string) (string, b
 	case "effort":
 		return effortRows, true
 	}
-	flow.l.err("no picker for '" + slot + "'")
+	flow.env.err("no picker for '" + slot + "'")
 	return "", false
 }
 
 // chooseValue is _ccm_choose_value: effort is a fixed menu, models are searchable.
 func chooseValue(slot, prompt, rows, display string) (string, int) {
 	if slot != "effort" {
-		return uiSelect("search", prompt, rows, display)
+		return ui.Select("search", prompt, rows, display, ops.FzfInstallStep)
 	}
 	var labeled []string
-	for _, row := range splitRows(rows) {
-		value := rowID(row)
+	for _, row := range ui.SplitRows(rows) {
+		value := ui.RowID(row)
 		if !strings.HasPrefix(value, "@") {
 			detail := strings.TrimPrefix(row, value+"\t")
 			if display == "labels" {
@@ -278,11 +283,11 @@ func chooseValue(slot, prompt, rows, display string) (string, int) {
 		}
 		labeled = append(labeled, row)
 	}
-	return uiSelect("native", prompt, strings.Join(labeled, "\n"), "labels")
+	return ui.Select("native", prompt, strings.Join(labeled, "\n"), "labels", ops.FzfInstallStep)
 }
 
 // pickValue is _ccm_pick_value: choose a model or effort for a saved profile.
-func (flow *verbFlow) pickValue(slot, name string) (string, bool) {
+func (flow *configFlow) pickValue(slot, name string) (string, bool) {
 	return flow.pickRows(slot, name, "", "all", func(rows string) (string, string) {
 		return title(slot) + " — " + name, rows
 	})
@@ -293,7 +298,7 @@ func (flow *verbFlow) pickValue(slot, name string) (string, bool) {
 // (#377). The custom-ID escape stays with the commands that can save one; a
 // profile with nothing saved opens the plain catalogue, titled so.
 // unserved, when set, is a saved model the gateway cannot serve: the heading names it.
-func (flow *verbFlow) pickLaunchModel(name, saved, unserved string) (string, bool) {
+func (flow *configFlow) pickLaunchModel(name, saved, unserved string) (string, bool) {
 	heading := "Model — " + name
 	switch {
 	case unserved != "":
@@ -311,13 +316,13 @@ func (flow *verbFlow) pickLaunchModel(name, saved, unserved string) (string, boo
 // builds from those rows, and answer a leave once. keep is what the menu's
 // @keep row stands for; an empty keep means no such row was offered, so a
 // catalogue value literally spelled @keep stays the answer.
-func (flow *verbFlow) pickRows(slot, name, keep, display string, menu func(rows string) (string, string)) (string, bool) {
+func (flow *configFlow) pickRows(slot, name, keep, display string, menu func(rows string) (string, string)) (string, bool) {
 	rows, ok := flow.valueRows(slot, name)
 	if !ok {
 		return "", false
 	}
 	if rows == "" {
-		flow.l.err("No saved model list. Use: ccmorph config " + name + " to enter a custom ID.")
+		flow.env.err("No saved model list. Use: ccmorph config " + name + " to enter a custom ID.")
 		return "", false
 	}
 	heading, list := menu(rows)
@@ -339,7 +344,7 @@ func (flow *verbFlow) pickRows(slot, name, keep, display string, menu func(rows 
 
 // defaultRows is the catalogue a default picker opens on, saying so when a
 // model list cannot be read. base and key, when set, preview an unsaved endpoint.
-func (flow *verbFlow) defaultRows(slot, name, typ string, preview ...string) string {
+func (flow *configFlow) defaultRows(slot, name, typ string, preview ...string) string {
 	if slot == "model" && typ == "apikey" {
 		say("Loading models from the selected endpoint…")
 	}
@@ -356,7 +361,7 @@ func (flow *verbFlow) defaultRows(slot, name, typ string, preview ...string) str
 // worded as what keeping it means at launch (#381).
 // kept is true when the answer keeps current — the Keep row, or Enter at the
 // custom-ID prompt — rather than naming a value (#862).
-func (flow *verbFlow) valueMenu(slot, name, current, typ, base, rows string, keep bool) (value string, kept, ok bool) {
+func (flow *configFlow) valueMenu(slot, name, current, typ, base, rows string, keep bool) (value string, kept, ok bool) {
 	menu := menuRows(slot, current, typ, base, rows, keep, true)
 	choice, rc := chooseValue(slot, "Default "+slot+" — "+name, strings.Join(menu, "\n"), "labels")
 	if rc != 0 {
@@ -366,7 +371,7 @@ func (flow *verbFlow) valueMenu(slot, name, current, typ, base, rows string, kee
 	case "@keep":
 		return current, true, true
 	case "@custom":
-		answer, rc := uiInput("Custom model ID (Enter keeps current): ", false)
+		answer, rc := ui.Input("Custom model ID (Enter keeps current): ", false)
 		if rc != 0 {
 			return "", false, false
 		}
@@ -381,15 +386,28 @@ func (flow *verbFlow) valueMenu(slot, name, current, typ, base, rows string, kee
 // pickModelDefault is the picker of `set <profile> model`: the same list, opened
 // the same way, as the model step of config, with the saved model marked as the
 // row to keep (#279).
-func (flow *verbFlow) pickModelDefault(name string) (string, bool) {
-	f, ok := flow.l.readRaw(name)
+func (flow *configFlow) pickModelDefault(name string) (string, bool) {
+	f, ok := flow.env.readRaw(name)
 	if !ok {
 		return "", false
 	}
-	current := flow.accountModel(name)
+	current := flow.env.accountModel(name)
 	// A leave is answered by the picker's own Cancelled line (#280): no usage line here.
 	v, _, ok := flow.valueMenu("model", name, current, f["type"], f["base_url"], flow.defaultRows("model", name, f["type"]), current != "")
 	return v, ok
 }
 
 func say(msg string) { fmt.Fprintln(os.Stderr, msg) }
+
+// requireProfile is the verb preamble: the profile chooser a left-out or -i
+// slot opens, limited to types when given, then judgeProfile's refusals.
+func (flow *configFlow) requireProfile(name *string, verb string, types ...string) bool {
+	if *name == "" || interactive(*name) {
+		picked, ok := flow.menuProfile(types...)
+		if !ok {
+			return false
+		}
+		*name = picked
+	}
+	return flow.env.judgeProfile(*name, verb)
+}

@@ -128,49 +128,52 @@ func ApproveKey(profiles, name, key string) error {
 		return errors.New(path + ": not a regular file")
 	}
 	return RewriteProfileJSON(profiles, name, path, func(doc *ordjson.Obj) (bool, error) {
-		responses := keyResponses(doc)
-		created := false
-		if responses == nil {
-			if _, ok := doc.Get("customApiKeyResponses"); ok {
-				if v, _ := doc.Get("customApiKeyResponses"); v != nil {
-					return false, errors.New(path + ": customApiKeyResponses is not a JSON object")
-				}
-			}
-			responses = ordjson.New()
-			doc.Set("customApiKeyResponses", responses)
-			created = true
-		}
-		tail := keyTail(key)
-		approved, okA := stringList(responses, "approved")
-		if !okA {
-			return false, errors.New(path + ": customApiKeyResponses.approved is not a JSON array")
-		}
-		rejected, okR := stringList(responses, "rejected")
-		if !okR {
-			return false, errors.New(path + ": customApiKeyResponses.rejected is not a JSON array")
-		}
-		changed := created
-		if !hasString(approved, tail) {
-			responses.Set("approved", append(append([]any{}, approved...), tail))
-			changed = true
-		}
-		if hasString(rejected, tail) {
-			kept := make([]any, 0, len(rejected))
-			for _, e := range rejected {
-				if v, ok := e.(string); ok && v == tail {
-					continue
-				}
-				kept = append(kept, e)
-			}
-			responses.Set("rejected", kept)
-			changed = true
-		}
-		if !responses.Has("rejected") {
-			responses.Set("rejected", []any{})
-			changed = true
-		}
-		return changed, nil
+		return updateKeyApproval(doc, path, keyTail(key))
 	}, atomicJSON)
+}
+
+func updateKeyApproval(doc *ordjson.Obj, path, tail string) (bool, error) {
+	responses := keyResponses(doc)
+	created := false
+	if responses == nil {
+		if _, ok := doc.Get("customApiKeyResponses"); ok {
+			if v, _ := doc.Get("customApiKeyResponses"); v != nil {
+				return false, errors.New(path + ": customApiKeyResponses is not a JSON object")
+			}
+		}
+		responses = ordjson.New()
+		doc.Set("customApiKeyResponses", responses)
+		created = true
+	}
+	approved, okA := stringList(responses, "approved")
+	if !okA {
+		return false, errors.New(path + ": customApiKeyResponses.approved is not a JSON array")
+	}
+	rejected, okR := stringList(responses, "rejected")
+	if !okR {
+		return false, errors.New(path + ": customApiKeyResponses.rejected is not a JSON array")
+	}
+	changed := created
+	if !hasString(approved, tail) {
+		responses.Set("approved", append(append([]any{}, approved...), tail))
+		changed = true
+	}
+	if hasString(rejected, tail) {
+		kept := make([]any, 0, len(rejected))
+		for _, e := range rejected {
+			if v, ok := e.(string); ok && v == tail {
+				continue
+			}
+			kept = append(kept, e)
+		}
+		responses.Set("rejected", kept)
+		changed = true
+	}
+	if !responses.Has("rejected") {
+		responses.Set("rejected", []any{})
+		changed = true
+	}
+	return changed, nil
 }
 
 // approvalMarker names the file an approval waiting for an open session lives

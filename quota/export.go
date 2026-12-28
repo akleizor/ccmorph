@@ -453,14 +453,7 @@ func parseExportArgs(argv []string) (o exportOptions, help bool, usageMsg string
 			i++
 			value = argv[i]
 		}
-		switch match[0] {
-		case "--output":
-			o.output, o.haveOutput = value, true
-		case "--source":
-			o.source, o.haveSource = value, true
-		case "--since":
-			o.since, o.haveSince = value, true
-		}
+		o.set(match[0], value)
 	}
 	if len(extra) > 0 {
 		return o, false, "unrecognized arguments: " + strings.Join(extra, " ")
@@ -469,6 +462,17 @@ func parseExportArgs(argv []string) (o exportOptions, help bool, usageMsg string
 		return o, false, "the following arguments are required: --output"
 	}
 	return o, false, ""
+}
+
+func (o *exportOptions) set(name, value string) {
+	switch name {
+	case "--output":
+		o.output, o.haveOutput = value, true
+	case "--source":
+		o.source, o.haveSource = value, true
+	case "--since":
+		o.since, o.haveSince = value, true
+	}
 }
 
 func resolveExportSource(o exportOptions, defaultSource string) (source string, firstSession bool, errMsg string) {

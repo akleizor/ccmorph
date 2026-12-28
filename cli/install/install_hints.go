@@ -1,4 +1,4 @@
-package cli
+package install
 
 import (
 	"fmt"
@@ -132,7 +132,7 @@ func installCompletionHint(w io.Writer, ctx installHintContext) bool {
 
 // installClosingReport prints the final block: what survived an update, the
 // Check line and, only on a fresh install, the Next step.
-func installClosingReport(w io.Writer, ctx installHintContext, snapshot InstallSnapshot, newVersion, ccmorphCmd string) {
+func installClosingReport(w io.Writer, ctx installHintContext, snapshot installSnapshot, newVersion, ccmorphCmd string) {
 	fmt.Fprintln(w)
 	if snapshot.IsUpdate {
 		if snapshot.versionChanges(newVersion) {

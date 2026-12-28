@@ -26,9 +26,9 @@ Read the brief from words or stdin. task and --dry-run never run a worker.
   --cwd DIR --id ID --budget USD    worker directory, task tag and spend cap
   -- --mcp-config FILE              attach servers to the isolated worker`
 
-func status(c Config, refresh, jsonOut bool, out io.Writer) error {
-	r := Request{domain: "writing", preview: true, refresh: refresh, noJudge: true, effort: "medium"}
-	s, err := inventory(c, r, time.Now())
+func (rt routerRuntime) status(c Config, refresh, jsonOut bool, out io.Writer) error {
+	r := Request{domain: "writing", effort: "medium", requestMode: requestMode{preview: true, refresh: refresh, noJudge: true}}
+	s, err := rt.inventoryContext(context.Background(), c, r, time.Now())
 	if err != nil {
 		return err
 	}
@@ -111,39 +111,47 @@ func configure(verb, name string, flags map[string]string) error {
 			return fmt.Errorf("set needs an option")
 		}
 		for k, v := range flags {
-			switch k {
-			case "--reserved", "--no-reserved", "--class":
-				if p == nil {
-					return fmt.Errorf("%s needs a profile", k)
-				}
-				if k != "--class" {
-					p["reserved"] = k == "--reserved"
-				} else if v == "auto" {
-					delete(p, "class")
-				} else if slices.Contains([]string{"api", "free", "subscription", "budget"}, v) {
-					p["class"] = v
-				} else {
-					return fmt.Errorf("invalid class %s", v)
-				}
-			case "--classifier":
-				if v == "off" {
-					delete(m, "classifier")
-					continue
-				}
-				n, model, _ := strings.Cut(v, ":")
-				if f, err := fields(n); err != nil || f["type"] != "apikey" {
-					return fmt.Errorf("expected API-key classifier profile")
-				}
-				m["classifier"] = judge{Profile: n, Model: model}
-			case "--benchmarks-file", "--benchmarks-url":
-				m[strings.ReplaceAll(k[2:], "-", "_")] = v
-			default:
-				section(m, "rulers")[k[8:]] = v
+			if err := applyConfigFlag(m, p, k, v); err != nil {
+				return err
 			}
 		}
 		return nil
 	})
 }
+
+func applyConfigFlag(m, p object, k, v string) error {
+	switch k {
+	case "--reserved", "--no-reserved", "--class":
+		if p == nil {
+			return fmt.Errorf("%s needs a profile", k)
+		}
+		if k != "--class" {
+			p["reserved"] = k == "--reserved"
+		} else if v == "auto" {
+			delete(p, "class")
+		} else if slices.Contains([]string{"api", "free", "subscription", "budget"}, v) {
+			p["class"] = v
+		} else {
+			return fmt.Errorf("invalid class %s", v)
+		}
+	case "--classifier":
+		if v == "off" {
+			delete(m, "classifier")
+			return nil
+		}
+		n, model, _ := strings.Cut(v, ":")
+		if f, err := fields(n); err != nil || f["type"] != "apikey" {
+			return fmt.Errorf("expected API-key classifier profile")
+		}
+		m["classifier"] = judge{Profile: n, Model: model}
+	case "--benchmarks-file", "--benchmarks-url":
+		m[strings.ReplaceAll(k[2:], "-", "_")] = v
+	default:
+		section(m, "rulers")[k[8:]] = v
+	}
+	return nil
+}
+
 func unexpectedArg(v string) string {
 	if strings.HasPrefix(v, "-") {
 		return "unknown option '" + v + "'"
@@ -168,8 +176,11 @@ func parseMainArgs(verb string, args []string) (job, map[string]string, string) 
 	j.preview = verb == "task"
 	flags := map[string]string{}
 	var words []string
-	vals := map[string]*string{"--domain": &j.domain, "--tier": &j.tier, "--lang": &j.lang, "--effort": &j.effort, "--ruler": &j.ruler,
-		"--profile": &j.profile, "--model": &j.model, "--family": &j.family, "--cwd": &j.cwd, "--id": &j.id, "--budget": &j.budget}
+	var vals map[string]*string
+	if task {
+		vals = map[string]*string{"--domain": &j.domain, "--tier": &j.tier, "--lang": &j.lang, "--effort": &j.effort, "--ruler": &j.ruler,
+			"--profile": &j.profile, "--model": &j.model, "--family": &j.family, "--cwd": &j.cwd, "--id": &j.id, "--budget": &j.budget}
+	}
 	for len(args) > 0 {
 		k := args[0]
 		args = args[1:]
@@ -191,16 +202,8 @@ func parseMainArgs(verb string, args []string) (job, map[string]string, string) 
 			if args = args[1:]; strings.HasPrefix(v, "-") {
 				return j, flags, k + " needs a value, not the option '" + v + "'"
 			}
-			if task {
-				*vals[k] = v
-			} else if k == "--ruler" {
-				id, m, ok := strings.Cut(v, "=")
-				if !ok {
-					return j, flags, "expected KEY=MODEL"
-				}
-				flags["--ruler="+id] = m
-			} else {
-				flags[k] = v
+			if msg := assignRouterValue(vals[k], flags, k, v); msg != "" {
+				return j, flags, msg
 			}
 		default:
 			return j, flags, unexpectedArg(k)
@@ -209,6 +212,23 @@ func parseMainArgs(verb string, args []string) (job, map[string]string, string) 
 	j.prompt = strings.Join(words, " ")
 	j.refresh, j.noJudge = flags["--refresh"] != "", flags["--no-decider"] != ""
 	return j, flags, ""
+}
+
+func assignRouterValue(dst *string, flags map[string]string, k, v string) string {
+	if dst != nil {
+		*dst = v
+		return ""
+	}
+	if k == "--ruler" {
+		id, model, ok := strings.Cut(v, "=")
+		if !ok {
+			return "expected KEY=MODEL"
+		}
+		flags["--ruler="+id] = model
+		return ""
+	}
+	flags[k] = v
+	return ""
 }
 
 func readStdinPrompt(stdin io.Reader) (string, error) {
@@ -222,14 +242,14 @@ func readStdinPrompt(stdin io.Reader) (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
-func runPreview(verb string, c Config, j job, jsonOut, explain bool, stdout, stderr io.Writer) int {
+func (rt routerRuntime) runPreview(verb string, c Config, j job, jsonOut, explain bool, stdout, stderr io.Writer) int {
 	if verb == "dispatch" {
 		if _, _, _, _, _, err := prepareJob(j); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 2
 		}
 	}
-	d, err := Resolve(context.Background(), c, &j.Request)
+	d, err := rt.resolve(context.Background(), c, &j.Request)
 	if jsonOut {
 		_ = json.NewEncoder(stdout).Encode(d)
 	}
@@ -252,7 +272,7 @@ func runPreview(verb string, c Config, j job, jsonOut, explain bool, stdout, std
 	return 0
 }
 
-func runTaskVerb(verb string, c Config, j job, flags map[string]string, stdin io.Reader, stdout, stderr io.Writer, bad func(string) int, fail func(error) int) int {
+func (rt routerRuntime) runTaskVerb(verb string, c Config, j job, flags map[string]string, stdin io.Reader, stdout, stderr io.Writer, bad func(string) int, fail func(error) int) int {
 	if j.prompt == "" {
 		p, err := readStdinPrompt(stdin)
 		if err != nil {
@@ -268,12 +288,17 @@ func runTaskVerb(verb string, c Config, j job, flags map[string]string, stdin io
 	}
 	j.preview = j.preview || flags["--dry-run"] != ""
 	if !j.preview {
-		return Dispatch(c, j, stdout, stderr)
+		return rt.dispatch(c, j, stdout, stderr)
 	}
-	return runPreview(verb, c, j, flags["--json"] != "", flags["--explain"] != "", stdout, stderr)
+	return rt.runPreview(verb, c, j, flags["--json"] != "", flags["--explain"] != "", stdout, stderr)
 }
 
-func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+// Main runs a router command. A nil quotaInput restricts quota reads to the cache.
+func Main(args []string, stdin io.Reader, stdout, stderr io.Writer, quotaInput func([]string) string) int {
+	return newRouterRuntime(quotaInput).main(args, stdin, stdout, stderr)
+}
+
+func (rt routerRuntime) main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	bad := func(msg string) int {
 		fmt.Fprintf(stderr, "ccmorph: router: %s\nusage: %s\n", msg, Usage)
 		return 2
@@ -290,7 +315,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		verb, args = args[0], args[1:]
 	}
 	if verb == "hook" && len(args) == 1 && slices.Contains([]string{"pre", "post", "fail", "stop", "stopfailure"}, args[0]) {
-		return fail(hook(args[0], stdin, stdout))
+		return fail(rt.hook(args[0], stdin, stdout))
 	}
 	j, flags, badMsg := parseMainArgs(verb, args)
 	if badMsg != "" {
@@ -308,10 +333,10 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return fail(err)
 	}
 	if verb == "status" {
-		return fail(status(c, j.refresh, flags["--json"] != "", stdout))
+		return fail(rt.status(c, j.refresh, flags["--json"] != "", stdout))
 	}
 	if verb != "task" && verb != "dispatch" {
 		return bad(unexpectedArg(verb))
 	}
-	return runTaskVerb(verb, c, j, flags, stdin, stdout, stderr, bad, fail)
+	return rt.runTaskVerb(verb, c, j, flags, stdin, stdout, stderr, bad, fail)
 }

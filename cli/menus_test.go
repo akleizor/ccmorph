@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/profile"
 )
 
@@ -15,12 +16,12 @@ import (
 // order: #264 had both stop at xhigh while effort=max loaded fine.
 func TestTheEffortPickerAndHelpNameTheConfLevels(t *testing.T) {
 	t.Parallel()
-	rows := splitRows(effortRows)
+	rows := ui.SplitRows(effortRows)
 	if len(rows) != len(profile.Efforts) {
 		t.Fatalf("the picker offers %d levels, the conf accepts %d", len(rows), len(profile.Efforts))
 	}
 	for i, lvl := range profile.Efforts {
-		if id := rowID(rows[i]); id != lvl {
+		if id := ui.RowID(rows[i]); id != lvl {
 			t.Errorf("picker row %d is %q, want %q", i, id, lvl)
 		}
 	}

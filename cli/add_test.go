@@ -13,6 +13,7 @@ import (
 
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/cli/store"
+	"github.com/akleizor/ccmorph/cli/ui"
 )
 
 // Issue #1210: every provider-login row says which method it uses before the
@@ -64,9 +65,9 @@ func TestProviderDetailDisclosesModeAndProduct(t *testing.T) {
 // anything the fitter can cut, or a device row loses the warning before choice.
 func TestProviderDetailSurvivesTheEightyColumnRow(t *testing.T) {
 	t.Parallel()
-	const detailAt80 = 80 - len(uiMargin) - 24 - uiGap // widest label: Kimi
+	const detailAt80 = 50 // widest label: Kimi
 	for _, provider := range []string{"kimi-ai", "kimi", "meta", "xai", "future-provider"} {
-		got := fit(providerDetail("", provider), detailAt80)
+		got := ui.Fit(providerDetail("", provider), detailAt80)
 		for _, want := range []string{"may open a browser", "cliproxyapi"} {
 			if !strings.Contains(strings.ToLower(got), want) {
 				t.Errorf("providerDetail(%q) fitted at 80 columns = %q, loses %q", provider, got, want)
@@ -74,26 +75,8 @@ func TestProviderDetailSurvivesTheEightyColumnRow(t *testing.T) {
 		}
 	}
 	for _, provider := range []string{"antigravity", "codex", "devin"} {
-		if got := fit(providerDetail("", provider), detailAt80); !strings.Contains(got, "Browser via cliproxyapi") {
+		if got := ui.Fit(providerDetail("", provider), detailAt80); !strings.Contains(got, "Browser via cliproxyapi") {
 			t.Errorf("providerDetail(%q) fitted at 80 columns = %q, loses the browser method", provider, got)
-		}
-	}
-}
-
-// Issue #1210 review: a row too wide for its detail column wraps under that
-// column instead of cutting the disclosure away. The half-row case leaves 37
-// detail cells, where the fitter used to hide the bridge and the account.
-func TestProviderRowLinesKeepTheWholeDisclosure(t *testing.T) {
-	t.Parallel()
-	row := "Kimi For Coding (global)\tMay open a browser: device code via cliproxyapi: kimi.ai account"
-	const labelCells = 24
-	for _, detailCells := range []int{50, 37} {
-		lines := (uiTheme{}).rowLines(row, labelCells, false, detailCells+labelCells+uiGap)
-		joined := strings.Join(lines, " ")
-		for _, want := range []string{"May open a browser", "device code", "cliproxyapi", "kimi.ai account"} {
-			if !strings.Contains(joined, want) {
-				t.Errorf("detail fitted to %d cells = %q, loses %q", detailCells, joined, want)
-			}
 		}
 	}
 }
@@ -482,7 +465,7 @@ func pipeAddAnswers(t *testing.T, answers ...string) {
 }
 
 // GH-1612: add names the ended input on the statuses the input layer uses for
-// it — a closed terminal (uiInputEnded) and SIGHUP — while Esc, q, a piped EOF
+// it — a closed terminal (ui.InputEnded) and SIGHUP — while Esc, q, a piped EOF
 // and the other signals keep their existing cancel handling.
 func TestAddInputEnded(t *testing.T) {
 	for _, c := range []struct {
@@ -493,10 +476,10 @@ func TestAddInputEnded(t *testing.T) {
 		{"answered", 0, false},
 		{"esc or pipe EOF", 1, false},
 		{"no terminal or invalid", 2, false},
-		{"closed terminal", uiInputEnded, true},
-		{"SIGHUP", sigRC(syscall.SIGHUP), true},
-		{"SIGINT", sigRC(syscall.SIGINT), false},
-		{"SIGTERM", sigRC(syscall.SIGTERM), false},
+		{"closed terminal", ui.InputEnded, true},
+		{"SIGHUP", 128 + int(syscall.SIGHUP), true},
+		{"SIGINT", 128 + int(syscall.SIGINT), false},
+		{"SIGTERM", 128 + int(syscall.SIGTERM), false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if got := addInputEnded(c.rc); got != c.want {
