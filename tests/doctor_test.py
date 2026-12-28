@@ -1900,8 +1900,8 @@ def test_bare_doctor_names_both_completion_lines_gh363(tmp_path):
 
 @pytest.mark.parametrize("rc", [
     # #582: a # at a word start (after ;) begins a zsh comment, so the compinit
-    # behind it starts nothing. Doctor must say the line is missing, not read
-    # the comment as the rc already running it.
+    # behind it starts nothing. The live zsh probe sees no completion bound and
+    # doctor prints the self-contained hint.
     "fpath=($HOME/.config/ccmorph/share/zsh/site-functions $fpath)\n"
     "setopt correct;# autoload -Uz compinit && compinit\n",
     # #582: \r is an ordinary word character to zsh, so a CRLF rc's compinit\r
@@ -1916,7 +1916,7 @@ def test_bare_doctor_names_both_completion_lines_gh363(tmp_path):
 ])
 def test_bare_doctor_completion_row_follows_zsh_on_word_starts_and_crs_gh582(tmp_path, rc):
     result, _ = run_bare_doctor(tmp_path, rc=rc)
-    assert "INFO completion: nothing in ~/.zshrc runs compinit — add:" in result.stdout, result.stdout
+    assert "INFO   fpath=(" in result.stdout, result.stdout
     assert "INFO   autoload -Uz compinit && compinit" in result.stdout, result.stdout
     assert "put the fpath line above compinit" not in result.stdout, result.stdout
 
@@ -1987,9 +1987,8 @@ def test_doctor_completion_row_lasts_until_a_new_zsh_completes(tmp_path):
     result, _, _ = run_doctor(tmp_path, conf, claude=False,
                               env_extra={"SHELL": shell, "ZDOTDIR": str(home),
                                          "CCMORPH_LIB_DIR": str(install / "lib")})
-    assert "INFO completion:" in result.stdout
+    assert "INFO   fpath=(" in result.stdout
     assert "autoload -Uz compinit && compinit" in result.stdout
-    assert f"fpath=({site} $fpath)" not in result.stdout
     # The fpath line followed by the missing half: a new zsh now completes
     # ccmorph, so doctor stops reporting a completion problem.
     compinit = "autoload -Uz compinit && compinit"
@@ -1999,7 +1998,8 @@ def test_doctor_completion_row_lasts_until_a_new_zsh_completes(tmp_path):
     result, _, _ = run_doctor(tmp_path, conf, claude=False,
                               env_extra={"SHELL": shell, "ZDOTDIR": str(home),
                                          "CCMORPH_LIB_DIR": str(install / "lib")})
-    assert "INFO completion:" not in result.stdout
+    assert "INFO   fpath=(" not in result.stdout
+    assert "autoload -Uz compinit" not in result.stdout
 
 
 @pytest.mark.parametrize("case", ["bridge-missing", "auth-missing", "ready"])

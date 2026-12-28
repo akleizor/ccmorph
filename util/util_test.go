@@ -3,6 +3,7 @@ package util
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -322,6 +323,18 @@ func TestLegacyProfileVerbsAnswerUsage(t *testing.T) {
 			if out.Len() != 0 {
 				t.Errorf("%v wrote %q to stdout, want nothing", args, out.String())
 			}
+		}
+	}
+}
+
+// TestRetiredInstallerUtilVerbsAreRejected ensures the shell-era installer
+// verbs removed in SLIM-13 stay off the `util` dispatch table now that the
+// installer calls Go helpers in-process.
+func TestRetiredInstallerUtilVerbsAreRejected(t *testing.T) {
+	t.Parallel()
+	for _, verb := range []string{"normalize-plugin-index", "compinit-runs", "fpath-bound"} {
+		if got := Main([]string{verb}, nil, io.Discard, io.Discard); got != 2 {
+			t.Errorf("Main(%q) = %d, want 2 (retired verb)", verb, got)
 		}
 	}
 }

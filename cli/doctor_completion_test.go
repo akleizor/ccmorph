@@ -180,10 +180,10 @@ func TestDoctorCompletionSaysOnlyWhatANewZshStillMisses(t *testing.T) {
 	// fpath there and a plain compinit aborts in a shell with no terminal — no new
 	// zsh on that host completes anything, and the row rightly stays.
 	compinitAnyHost := compinitLine + " -u"
-	// addCompinit is the whole row for a home whose fpath already holds the
-	// directory: the line that starts completions and nothing about fpath.
-	addCompinit := "INFO completion: nothing in ~/.zshrc runs compinit — add:\n" +
-		"INFO   autoload -Uz compinit && compinit\n"
+	// Every unbound home gets the same self-contained two-line hint; the live
+	// probe is the only verdict, so doctor never guesses which half is missing
+	// from a static reading of the person's startup files.
+	unboundHint := []string{fpathLine, compinitLine}
 
 	brew := t.TempDir() // Homebrew's own site-functions, where brew links the file
 	if err := os.WriteFile(filepath.Join(brew, "_ccmorph"), []byte("#compdef ccmorph\n"), 0o644); err != nil {
@@ -208,16 +208,15 @@ func TestDoctorCompletionSaysOnlyWhatANewZshStillMisses(t *testing.T) {
 		{
 			// A brand-new home: zsh runs neither an fpath line nor compinit.
 			id:   "empty-home-gh363",
-			want: []string{fpathLine, compinitLine},
+			want: unboundHint,
 		},
 		{
 			// The issue's report: the row used to vanish once the fpath line
-			// was added, though Tab still completed nothing.
-			id:      "fpath-line-only-gh363",
-			rc:      fpathLine + "\n",
-			want:    []string{compinitLine},
-			notWant: []string{fpathLine},
-			exact:   addCompinit,
+			// was added, though Tab still completed nothing. The live probe
+			// says completion is not bound, so the self-contained hint stays.
+			id:   "fpath-line-only-gh363",
+			rc:   fpathLine + "\n",
+			want: unboundHint,
 		},
 		{
 			id:    "fpath-and-compinit",
@@ -228,37 +227,28 @@ func TestDoctorCompletionSaysOnlyWhatANewZshStillMisses(t *testing.T) {
 			// compinit alone: the directory is still not on fpath.
 			id:   "compinit-only",
 			rc:   compinitLine + "\n",
-			want: []string{fpathLine},
+			want: unboundHint,
 		},
 		{
 			// The fpath line runs after compinit, so compinit scans an fpath
-			// without the directory; the row says where the line belongs.
-			id:      "fpath-below-compinit-gh363",
-			rc:      compinitLine + "\n" + fpathLine + "\n",
-			want:    []string{fpathLine, "above compinit"},
-			notWant: []string{compinitLine},
+			// without the directory; the live shell does not complete ccmorph.
+			id:   "fpath-below-compinit-gh363",
+			rc:   compinitLine + "\n" + fpathLine + "\n",
+			want: unboundHint,
 		},
 		{
 			// FPATH in this process's environment completes nothing in a new
-			// terminal; the missing half is the line that starts completions.
-			// The value keeps the colon-separated shape main exercised: the
-			// install directory is the second entry, so a scan that stops at
-			// one element finds nothing.
-			id:      "fpath-from-env-only-gh363",
-			env:     [][2]string{{"FPATH", "/usr/share/zsh:" + dir}},
-			want:    []string{compinitLine},
-			notWant: []string{fpathLine},
-			exact:   addCompinit,
+			// terminal; the row carries the self-contained hint.
+			id:   "fpath-from-env-only-gh363",
+			env:  [][2]string{{"FPATH", "/usr/share/zsh:" + dir}},
+			want: unboundHint,
 		},
 		{
 			// Homebrew: the file is linked into brew's site-functions, which
-			// brew shellenv puts on fpath; nothing runs compinit. The brew
-			// directory is the second entry of a colon-separated FPATH.
-			id:      "brew-fpath-no-compinit-gh363",
-			env:     [][2]string{{"FPATH", "/usr/local/share/zsh/site-functions:" + brew}},
-			want:    []string{compinitLine},
-			notWant: []string{fpathLine},
-			exact:   addCompinit,
+			// brew shellenv puts on fpath; nothing runs compinit.
+			id:   "brew-fpath-no-compinit-gh363",
+			env:  [][2]string{{"FPATH", "/usr/local/share/zsh/site-functions:" + brew}},
+			want: unboundHint,
 		},
 		{
 			// The Homebrew person whose rc runs compinit: a new zsh completes.
@@ -274,23 +264,20 @@ func TestDoctorCompletionSaysOnlyWhatANewZshStillMisses(t *testing.T) {
 		},
 		{
 			// No shell to ask ($SHELL runs nothing): a probe that cannot
-			// answer is never a working verdict, so the row still says what
-			// the startup files miss — here, where the fpath line belongs.
-			id:      "no-shell-both-halves",
-			env:     [][2]string{{"SHELL", "/no/such/shell"}},
-			rc:      fpathLine + "\n" + compinitLine + "\n",
-			want:    []string{fpathLine, "above compinit"},
-			notWant: []string{compinitLine},
+			// answer is never a working verdict, so the row still carries the
+			// self-contained hint.
+			id:   "no-shell-both-halves",
+			env:  [][2]string{{"SHELL", "/no/such/shell"}},
+			rc:   fpathLine + "\n" + compinitLine + "\n",
+			want: unboundHint,
 		},
 		{
 			// The same fallback must not repeat the issue's bug: an fpath
 			// line alone is not a working completion.
-			id:      "no-shell-fpath-only-gh363",
-			env:     [][2]string{{"SHELL", "/no/such/shell"}},
-			rc:      fpathLine + "\n",
-			want:    []string{compinitLine},
-			notWant: []string{fpathLine},
-			exact:   addCompinit,
+			id:   "no-shell-fpath-only-gh363",
+			env:  [][2]string{{"SHELL", "/no/such/shell"}},
+			rc:   fpathLine + "\n",
+			want: unboundHint,
 		},
 	}
 
@@ -469,31 +456,22 @@ func TestDoctorCompletionPrintsTheLineForAnInstallZshDoesNotSearch(t *testing.T)
 func TestDoctorCompletionStaysSilentWhenZshAlreadyFindsIt(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "libexec")
 	l := completionInstall(t, root)
-	dir := filepath.Join(root, "share", "zsh", "site-functions")
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("ZDOTDIR", "")
 	t.Setenv("SHELL", "/bin/zsh")
-
-	t.Setenv("FPATH", "/usr/share/zsh:"+dir)
-	if got := completionRow(t, l); got != "" {
-		t.Errorf("dir on FPATH: want no row, got %q", got)
-	}
-
-	// Homebrew's own site-functions, where brew links the file.
-	brew := t.TempDir()
-	os.WriteFile(filepath.Join(brew, "_ccmorph"), []byte("#compdef ccmorph\n"), 0o644)
-	t.Setenv("FPATH", brew)
-	if got := completionRow(t, l); got != "" {
-		t.Errorf("_ccmorph elsewhere on FPATH: want no row, got %q", got)
-	}
-
 	t.Setenv("FPATH", "")
-	os.WriteFile(filepath.Join(home, ".zshrc"), []byte("fpath=("+dir+" $fpath)\n"), 0o644)
+
+	answer := completionProbeAnswer
+	completionProbeAnswer = func(string) (bool, bool) { return true, true }
+	t.Cleanup(func() { completionProbeAnswer = answer })
 	if got := completionRow(t, l); got != "" {
-		t.Errorf(".zshrc names the dir: want no row, got %q", got)
+		t.Errorf("probe says completion is bound: want no row, got %q", got)
 	}
-	os.Remove(filepath.Join(home, ".zshrc"))
+	completionProbeAnswer = func(string) (bool, bool) { return false, true }
+	if got := completionRow(t, l); !strings.Contains(got, "fpath=(") {
+		t.Errorf("probe says completion is unbound: want the hint row, got %q", got)
+	}
+	completionProbeAnswer = answer
 
 	t.Setenv("SHELL", "/usr/bin/fish")
 	if got := completionRow(t, l); got != "" {
@@ -694,13 +672,12 @@ func TestDoctorCompletionNamesTheDirectoryAsTheInstallerDoes(t *testing.T) {
 			want bool // the fpath line prints at all
 		}{
 			// The probe answers "no completion bound" in every case, so the
-			// row names what the startup files miss: the fpath line when the
-			// file does not hold it (or holds it under compinit), nothing
-			// when it already has it and only compinit is missing.
+			// self-contained hint always names the fpath line in the
+			// installer's spelling.
 			{"neither half", "", true},
 			{"compinit only", "autoload -Uz compinit && compinit\n", true},
 			{"fpath below compinit", "autoload -Uz compinit && compinit\n" + line + "\n", true},
-			{"fpath only", line + "\n", false},
+			{"fpath only", line + "\n", true},
 		} {
 			t.Run(tc.id, func(t *testing.T) {
 				t.Setenv("HOME", home)

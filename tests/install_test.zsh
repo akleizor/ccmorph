@@ -2431,181 +2431,22 @@ got=$(zsh -fc 'fpath=(/sentinel); eval "$1"; print -r -- "${#fpath}|${fpath[1]}|
   && ok "path: the completion line keeps a home with spaces as one fpath element" \
   || { fail "path: completion line splits a home with spaces: $got"; cat "$d/out"; }
 
-# A .zshrc that already puts the installed directory on fpath AND runs
-# compinit needs no hint: the lines would be noise, and reading the file must
-# leave it byte-identical.
-d=$(fresh_env path_comp_done)
+# The installer never reads or rewrites .zshrc: it prints the same
+# self-contained two-line completion hint for zsh whatever the file holds.
+d=$(fresh_env path_comp_rc_untouched)
 print 'fpath=($HOME/.config/ccmorph/share/zsh/site-functions $fpath)' > "$d/home/.zshrc"
 print 'autoload -Uz compinit; compinit' >> "$d/home/.zshrc"
+print 'setopt extendedglob' >> "$d/home/.zshrc"
 comp_rc=$(<"$d/home/.zshrc")
-d=$(path_run path_comp_done /bin/zsh Linux)
-grep -qF 'fpath=' "$d/out" \
-  && fail "path: completion hint repeats a line the rc already has" \
-  || ok "path: no completion hint when .zshrc already names the directory"
+d=$(path_run path_comp_rc_untouched /bin/zsh Linux)
+grep -qxF "  fpath=($d/home/.config/ccmorph/share/zsh/site-functions \$fpath)" "$d/out" \
+  && ok "path: zsh gets the completion fpath line even when .zshrc has it" \
+  || { fail "path: zsh completion fpath line missing"; cat "$d/out"; }
+grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
+  && ok "path: zsh gets the completion compinit line even when .zshrc has it" \
+  || { fail "path: zsh completion compinit line missing"; cat "$d/out"; }
 [[ "$(<"$d/home/.zshrc")" == "$comp_rc" ]] \
-  && ok "path: an already-configured .zshrc stays byte-identical" || fail "path: installer edited .zshrc"
-
-# A commented-out compinit, and an oh-my-zsh directory named but not loaded,
-# start nothing (#449): the installer must still say the missing compinit line.
-d=$(fresh_env path_comp_commented)
-print 'fpath=($HOME/.config/ccmorph/share/zsh/site-functions $fpath)' > "$d/home/.zshrc"
-print '# autoload -Uz compinit; compinit' >> "$d/home/.zshrc"
-print 'export ZSH="$HOME/.oh-my-zsh"' >> "$d/home/.zshrc"
-d=$(path_run path_comp_commented /bin/zsh Linux)
-grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
-  && ok "path: a commented-out compinit is still told the compinit line" \
-  || { fail "path: commented-out compinit got no compinit advice"; cat "$d/out"; }
-
-# Oh My Zsh's loader runs compinit, so only the fpath half is missing.
-d=$(fresh_env path_comp_omz)
-print '. "$HOME/.oh-my-zsh/oh-my-zsh.sh"' > "$d/home/.zshrc"
-d=$(path_run path_comp_omz /bin/zsh Linux)
-grep -qxF "  fpath=($d/home/.config/ccmorph/share/zsh/site-functions \$fpath)" "$d/out" \
-  && ok "path: the Oh My Zsh loader counts as compinit" \
-  || { fail "path: the Oh My Zsh loader got no fpath advice"; cat "$d/out"; }
-grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
-  && fail "path: the Oh My Zsh loader is told the compinit line again" \
-  || ok "path: the Oh My Zsh loader is not told the compinit line"
-
-# A .zshrc with only the fpath line — the old advice, followed (#363): zsh
-# runs no completion system by itself, so Tab still completes nothing. The
-# installer must say the missing half, not fall silent, and never write it.
-d=$(fresh_env path_comp_half)
-print 'fpath=($HOME/.config/ccmorph/share/zsh/site-functions $fpath)' > "$d/home/.zshrc"
-half_rc=$(<"$d/home/.zshrc")
-d=$(path_run path_comp_half /bin/zsh Linux)
-grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
-  && ok "path: a half-followed rc is told the compinit line" \
-  || { fail "path: half-followed rc got no compinit advice"; cat "$d/out"; }
-grep -qF 'fpath=' "$d/out" \
-  && fail "path: the fpath line the rc already has is repeated" \
-  || ok "path: a half-followed rc is not told the fpath line again"
-[[ "$(<"$d/home/.zshrc")" == "$half_rc" ]] \
-  && ok "path: the half-followed .zshrc stays byte-identical" || fail "path: installer edited .zshrc"
-
-# A .zshrc that runs compinit but does not name the directory: only the fpath
-# line is missing, and that is all the installer says.
-d=$(fresh_env path_comp_fpath)
-print 'autoload -Uz compinit; compinit' > "$d/home/.zshrc"
-d=$(path_run path_comp_fpath /bin/zsh Linux)
-grep -qxF "  fpath=($d/home/.config/ccmorph/share/zsh/site-functions \$fpath)" "$d/out" \
-  && ok "path: a rc with compinit alone is told the fpath line" \
-  || { fail "path: rc with compinit only got no fpath advice"; cat "$d/out"; }
-grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
-  && fail "path: the compinit line is repeated" \
-  || ok "path: a rc with compinit alone is not told the compinit line again"
-
-# The rc-shape table (#555): the installer's verdict must be doctor's verdict,
-# asked of the one parser that owns the rule — a zsh re-spelling of the scan
-# here once disagreed with cli/doctor.go on these shapes. A last line with no
-# trailing newline still runs: `read` answers nonzero there, so the old
-# while-read loop never ran its body and a .zshrc ending in compinit was
-# scanned as running nothing.
-d=$(fresh_env path_comp_last_line)
-print -rn -- 'autoload -Uz compinit && compinit' > "$d/home/.zshrc"
-d=$(path_run path_comp_last_line /bin/zsh Linux)
-grep -qxF "  fpath=($d/home/.config/ccmorph/share/zsh/site-functions \$fpath)" "$d/out" \
-  && ok "path: an unterminated last compinit line still counts" \
-  || { fail "path: unterminated last compinit line got no fpath advice"; cat "$d/out"; }
-grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
-  && fail "path: the unterminated last compinit line is told the compinit line again" \
-  || ok "path: the unterminated last compinit line is not told the compinit line again"
-
-d=$(fresh_env path_comp_omz_last_line)
-print -rn -- 'source $ZSH/oh-my-zsh.sh' > "$d/home/.zshrc"
-d=$(path_run path_comp_omz_last_line /bin/zsh Linux)
-grep -qxF "  fpath=($d/home/.config/ccmorph/share/zsh/site-functions \$fpath)" "$d/out" \
-  && ok "path: an unterminated last Oh My Zsh line still counts" \
-  || { fail "path: unterminated last Oh My Zsh line got no fpath advice"; cat "$d/out"; }
-grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
-  && fail "path: the unterminated last Oh My Zsh line is told the compinit line again" \
-  || ok "path: the unterminated last Oh My Zsh line is not told the compinit line again"
-
-# The installer runs under zsh, so the user's .zshenv applies to it: with
-# extendedglob set there, the old comment-cut's [[:space:]]# meant zero-or-more
-# whitespace and emptied every line, whatever the rc ran. A home with both
-# halves set up must hear nothing.
-d=$(fresh_env path_comp_extendedglob)
-print 'setopt extendedglob' > "$d/home/.zshenv"
-print 'fpath=($HOME/.config/ccmorph/share/zsh/site-functions $fpath)' > "$d/home/.zshrc"
-print 'autoload -Uz compinit && compinit' >> "$d/home/.zshrc"
-d=$(path_run path_comp_extendedglob /bin/zsh Linux)
-grep -qF 'fpath=' "$d/out" \
-  && fail "path: extendedglob from .zshenv still printed a completion hint" \
-  || ok "path: extendedglob from .zshenv prints no completion hint"
-grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
-  && fail "path: extendedglob from .zshenv is told the compinit line again" \
-  || ok "path: extendedglob from .zshenv is not told the compinit line again"
-
-# compinit inside a quoted string: doctor's parser keeps a quoted string as
-# code, so the word still counts as what the rc runs — the installer must
-# answer the same, not disagree through its own substring reading.
-d=$(fresh_env path_comp_quoted)
-print 'print -r -- "run compinit yourself"' > "$d/home/.zshrc"
-d=$(path_run path_comp_quoted /bin/zsh Linux)
-grep -qxF "  fpath=($d/home/.config/ccmorph/share/zsh/site-functions \$fpath)" "$d/out" \
-  && ok "path: compinit inside a quoted string counts, as doctor reads it" \
-  || { fail "path: compinit inside a quoted string got no fpath advice"; cat "$d/out"; }
-grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
-  && fail "path: the quoted compinit string is told the compinit line again" \
-  || ok "path: the quoted compinit string is not told the compinit line again"
-
-# A # inside quotes is not a comment: doctor's parser keeps the line whole, so
-# the compinit the quoted string carries still runs — the old cut here stopped
-# at the quoted # it could not see through and answered neither.
-d=$(fresh_env path_comp_quoted_hash)
-print 'print -r -- "run # compinit yourself"' > "$d/home/.zshrc"
-d=$(path_run path_comp_quoted_hash /bin/zsh Linux)
-grep -qxF "  fpath=($d/home/.config/ccmorph/share/zsh/site-functions \$fpath)" "$d/out" \
-  && ok "path: a quoted # is not a comment, so the compinit behind it counts" \
-  || { fail "path: a quoted # hid the compinit from the verdict"; cat "$d/out"; }
-grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
-  && fail "path: the compinit behind a quoted # is told the compinit line again" \
-  || ok "path: the compinit behind a quoted # is not told the compinit line again"
-
-# The fpath half is doctor's rule, asked of the core (#638): an FPATH naming
-# the installed directory — what a zsh parent exports for a .zshenv that sets
-# it — puts it on fpath without the .zshrc naming the literal. The installer is
-# POSIX sh and never reads .zshenv itself (that file is zsh's); the value is
-# inherited from the shell that starts it, which is what the env line models.
-d=$(fresh_env path_comp_live_fpath)
-print 'autoload -Uz compinit; compinit' > "$d/home/.zshrc"
-print "export FPATH=$d/home/.config/ccmorph/share/zsh/site-functions" > "$d/home/.zshenv"
-printf '#!/bin/sh\necho Linux\n' > "$d/bin/uname"; chmod +x "$d/bin/uname"
-env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" SHELL=/bin/zsh \
-  FPATH="$d/home/.config/ccmorph/share/zsh/site-functions" \
-  sh "$REPO/install.sh" >"$d/out" 2>&1 </dev/null
-grep -qF 'fpath=(' "$d/out" \
-  && fail "path: a live FPATH from .zshenv is told the fpath line again" \
-  || ok "path: a live FPATH from .zshenv needs no fpath hint"
-grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
-  && fail "path: a live FPATH from .zshenv is told the compinit line again" \
-  || ok "path: a live FPATH from .zshenv is not told the compinit line again"
-
-# The verb's exit status is a verdict at 0 (runs) and 1 (does not); anything
-# above 1 is a scan that could not run, not a third answer (#582). Read as
-# "yes", it would suppress the line that makes Tab work; read as "no", it
-# would at least print that line but claim a verdict the scan never reached.
-# So a failed scan stays additive: the compinit advice prints, and the rc is
-# accused of nothing.
-d=$(fresh_env path_comp_scan_failed)
-# A .zshrc with fpath already set and no compinit still tells the user to add
-# compinit without editing .zshrc (unknown-scan fallback when the scanner itself
-# errors is pinned in-process in Go by TestInstallHintsCompletionDetectionAndUnknownScan).
-print 'fpath=($HOME/.config/ccmorph/share/zsh/site-functions $fpath)' > "$d/home/.zshrc"
-failed_rc=$(<"$d/home/.zshrc")
-env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin:/opt/homebrew/bin" \
-  SHELL=/bin/zsh sh "$REPO/install.sh" > "$d/out" 2>&1 </dev/null; rc=$?
-(( rc == 0 )) && ok "path: an install with fpath-only .zshrc succeeds" \
-  || { fail "path: fpath-only install failed (rc=$rc)"; cat "$d/out"; }
-grep -qxF "  autoload -Uz compinit && compinit" "$d/out" \
-  && ok "path: fpath-only .zshrc is told the compinit line" \
-  || { fail "path: fpath-only .zshrc suppressed the compinit line"; cat "$d/out"; }
-grep -qF 'fpath=' "$d/out" \
-  && fail "path: fpath-only .zshrc is told the fpath line the rc already has" \
-  || ok "path: fpath-only .zshrc is not told the fpath line again"
-[[ "$(<"$d/home/.zshrc")" == "$failed_rc" ]] \
-  && ok "path: fpath-only .zshrc stays byte-identical" || fail "path: installer edited .zshrc"
+  && ok "path: an existing .zshrc stays byte-identical" || fail "path: installer edited .zshrc"
 
 # ZDOTDIR moves the zsh file; an unknown or unset SHELL gets the zsh advice, which
 # is what a bare `env -i` run (every test above this section) always printed.
