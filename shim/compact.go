@@ -108,8 +108,8 @@ func CompactUsageWithin(base string, now time.Time, limit int, budget CompactBud
 		if budget.spent() {
 			break
 		}
-		lock, ok := moveLock(base)
-		if !ok {
+		lock, lerr := tryLockFile(filepath.Join(base, ".move.lock"), true)
+		if lerr != nil {
 			break
 		}
 		changed, err := compactDay(filepath.Join(base, entry.Name()), budget)
@@ -257,7 +257,7 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 	archivePath := dir + ".jsonl"
 	folder, err := readUsageFolder(dir, budget)
 	if errors.Is(err, errUsageHardlinks) {
-		return false, nil // Preserve inode identity until the interrupted move is resolved.
+		return false, nil // Preserve inode identity of multiply-linked legacy receipts.
 	}
 	if errors.Is(err, errOverBudget) {
 		return false, nil // Nothing is written yet: usage-compact or a later pass takes the day.

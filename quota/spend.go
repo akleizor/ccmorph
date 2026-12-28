@@ -549,7 +549,6 @@ type monthBase struct {
 
 func spendCacheDir() string           { return filepath.Join(cacheDir(), "spend") }
 func dayCachePath(name string) string { return filepath.Join(spendCacheDir(), name+".json") }
-func oldOpenPath(name string) string  { return filepath.Join(spendCacheDir(), name+".open.json") }
 func flatCachePath() string           { return dayCachePath("flat") }
 func monthMemoPath() string           { return dayCachePath("month") }
 func monthBasePath() string           { return dayCachePath("base") }
@@ -608,62 +607,6 @@ func loadDayFile(name string) dayFile {
 
 func loadFlat() map[string]seenFile {
 	return loadCache[dayFile](flatCachePath()).Files
-}
-
-// Pre-#538 .open.json rows stored raw timestamps and identities.
-type legacyRow struct {
-	Profile   string  `json:"p"`
-	Stamp     string  `json:"t"`
-	Key       string  `json:"k,omitempty"`
-	Tokens    int64   `json:"n,omitempty"`
-	Cost      float64 `json:"c,omitempty"`
-	Priced    bool    `json:"pr,omitempty"`
-	Estimated bool    `json:"e,omitempty"`
-}
-
-func (r *legacyRow) row() *spendRow {
-	if r == nil {
-		return nil
-	}
-	ts, err := time.Parse(time.RFC3339, r.Stamp)
-	if err != nil {
-		return nil
-	}
-	out := &spendRow{Profile: r.Profile, When: ts.Unix(), Tokens: r.Tokens,
-		Cost: r.Cost, Priced: r.Priced, Estimated: r.Estimated}
-	if r.Key != "" {
-		out.Key = hashKey(r.Key)
-	}
-	return out
-}
-
-const legacyCacheV = 1 // Older entries can be trusted only if they have an ID key.
-
-type legacyFile struct {
-	V     int        `json:"v"`
-	Size  int64      `json:"s"`
-	MTime int64      `json:"m"`
-	Row   *legacyRow `json:"r"`
-}
-
-func legacyDayFiles(name string) map[string]seenFile {
-	b, err := os.ReadFile(oldOpenPath(name))
-	if err != nil {
-		return nil
-	}
-	var old map[string]legacyFile
-	if json.Unmarshal(b, &old) != nil {
-		return nil
-	}
-	countRows(len(old))
-	out := make(map[string]seenFile, len(old))
-	for n, f := range old {
-		if f.Row == nil || (f.V != legacyCacheV && (f.V != 0 || f.Row.Key == "")) {
-			continue // missing row or identity may need to be reread
-		}
-		out[n] = seenFile{Size: f.Size, MTime: f.MTime, Row: f.Row.row()}
-	}
-	return out
 }
 
 // accessRead and accessSearch are access(2)'s R_OK and X_OK, the same on darwin
@@ -884,9 +827,6 @@ func readIndexed(dir, name string, closed *dayMark) (files map[string]seenFile, 
 	}
 
 	old := c.Files
-	if day && old == nil {
-		old = legacyDayFiles(name)
-	}
 	scan := scanSource(dir, day)
 	if !scan.ok {
 		return nil, nil, false
@@ -922,9 +862,6 @@ func readIndexed(dir, name string, closed *dayMark) (files map[string]seenFile, 
 	if closed != nil || changed || scan.partial || c.Files == nil || len(files) != len(old) || c.MTime != state.MTime || c.Valid {
 		writeAtomic(dayCachePath(name), dayFile{cacheHeader: spendCacheHead, MTime: state.MTime,
 			Archive: state.Archive, Valid: closed != nil && !scan.partial, Files: files})
-	}
-	if day {
-		os.Remove(oldOpenPath(name))
 	}
 	return files, marks, !scan.partial
 }

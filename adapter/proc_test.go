@@ -12,25 +12,24 @@ import (
 
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // GH-513: the stock adapter serves the shim in-process, so shim.Main — where
-// the pre-shard move used to start — never runs. Starting the shim the default
-// way (no hooks binary) must still move a settled flat row into its mtime's
-// day folder.
-func TestStartShimMovesSettledFlatRowsGH513(t *testing.T) {
+// closed-day compaction used to start — never runs. Starting the shim the
+// default way (no hooks binary) must still compact a closed day in the
+// background.
+func TestStartShimCompactsClosedDaysGH513(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
 	dir := filepath.Join(state, "ccmorph", "usage")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	day := time.Now().UTC().AddDate(0, 0, -3).Format("2006-01-02")
+	folder := filepath.Join(dir, day)
+	if err := os.MkdirAll(folder, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	day := time.Now().UTC().AddDate(0, 0, -1)
-	flat := filepath.Join(dir, "row.json")
-	if err := os.WriteFile(flat, []byte(`{"response_id":"row"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(flat, day, day); err != nil {
+	row := `{"timestamp":"` + day + `T10:00:00Z","usage":{"cost":1}}`
+	if err := os.WriteFile(filepath.Join(folder, "row.json"), []byte(row), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -41,21 +40,22 @@ func TestStartShimMovesSettledFlatRowsGH513(t *testing.T) {
 	}
 	t.Cleanup(func() { stopProcesses(p) })
 
-	moved := filepath.Join(dir, day.Format("2006-01-02"), "row.json")
+	archive := filepath.Join(dir, day+".jsonl")
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		_, movedErr := os.Stat(moved)
-		_, flatErr := os.Stat(flat)
-		if movedErr == nil && os.IsNotExist(flatErr) {
+		_, archiveErr := os.Stat(archive)
+		_, folderErr := os.Stat(folder)
+		if archiveErr == nil && os.IsNotExist(folderErr) {
 			break
 		}
 		if !time.Now().Before(deadline) {
-			t.Fatalf("the in-process shim did not move the settled flat row to %s", moved)
+			t.Fatalf("the in-process shim did not compact the closed day into %s", archive)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if data, err := os.ReadFile(moved); err != nil || string(data) != `{"response_id":"row"}` {
-		t.Fatalf("the moved row: %v %s", err, data)
+	rows, err := paths.ReadUsageArchive(archive)
+	if err != nil || len(rows) != 1 || string(rows[0].Data) != row {
+		t.Fatalf("the compacted row: %v %v", rows, err)
 	}
 }
 

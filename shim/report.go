@@ -1,18 +1,15 @@
 package shim
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -89,9 +86,8 @@ var rowsListed = func() {}
 var flatRowsRead = func() {}
 
 // report is the spend window and verdict cohort; accepted costs span the whole
-// task. Its read writes nothing, and after it the flat rows of a pre-shard
-// store are moved into their day folders — a relocation, never a change to a
-// row's numbers.
+// task. Its read writes nothing; after reading its rows it runs closed-day
+// compaction, which moves rows into their archive, never changes one.
 func report(days float64) {
 	base := paths.StateDir()
 	now := time.Now().UTC()
@@ -311,7 +307,7 @@ func report(days float64) {
 		readRow(row.data, row.file)
 	}
 	if lock != nil {
-		lock.Close() // moveFlatRows takes the exclusive lock itself.
+		lock.Close() // CompactUsageBackground takes the store lock itself.
 	}
 	// A receipt still there that this run cannot read is skipped and the
 	// report goes on, the reading every build before #537 gave (#654): each
@@ -323,11 +319,10 @@ func report(days float64) {
 		fmt.Fprintln(os.Stderr, "usage report: skipped", u)
 	}
 
-	// The window is read and the totals are in: put the flat rows this
-	// pre-shard store still holds into their day folders, so the next read
-	// pays only its window. This run's numbers came from the rows as they
-	// were; the move relocates them, it never changes one.
-	moveFlatRows()
+	// The window is read and the totals are in: compact any closed day folders
+	// so the next read pays only its window. This run's numbers came from the
+	// rows as they were; compaction relocates them, it never changes one.
+	CompactUsageBackground()
 
 	pct := func(part, whole int) string {
 		if whole == 0 {
@@ -395,181 +390,18 @@ func report(days float64) {
 		len(accepted), perTask, pct(len(first), len(tasks)), pct(len(esc), len(tasks)))
 }
 
-// moveSettle is how new a flat row may be and still be skipped by the move. A
-// writer of the build before the shards rewrites a row inside its live stream,
-// under the flat name this move would free, and no stream outlives the stall
-// timeout; an hour is past every one, and a skipped row stays flat for a later
-// report, which readers read.
-const moveSettle = time.Hour
-
-// MoveFlatRowsAsync starts the pre-shard move and closed-day compaction in the
-// background. Every adapter start finishes both, so a stock install never waits
-// on a manual report or usage-compact: 776k flat rows or uncompacted high-volume
-// day folders left in place made each quota read open every file and saturated
-// the SSD (2026-11-12). Both starts — the shim run as its own executable and the
-// adapter serving it in-process — call it, and moveLock / .compact.lock
-// serialize their runs (#513).
+// MoveFlatRowsAsync starts closed-day compaction in the background. Every
+// adapter start finishes it, so a stock install never waits on a manual report
+// or usage-compact: uncompacted high-volume day folders left in place made each
+// quota read open every file and saturated the SSD (2026-11-12). Both starts —
+// the shim run as its own executable and the adapter serving it in-process —
+// call it, and .compact.lock serializes their runs (#513).
 func MoveFlatRowsAsync() {
-	go func() {
-		moveFlatRows()
-		CompactUsageBackground()
-	}()
+	go CompactUsageBackground()
 }
 
-// moveNoopMemo retains only identities, never archive receipt bytes. Missing or
-// unsettled archives cannot prove a no-op and are never remembered.
-type moveNoopMemo struct {
-	flatDigest [32]byte
-	dayStamps  map[string]paths.ArchiveStamp
-}
-
-var moveNoopMemos = struct {
-	sync.Mutex
-	byBase map[string]moveNoopMemo
-}{byBase: map[string]moveNoopMemo{}}
-
-// moveFlatRows is the one-time move of a pre-shard store: each flat row goes
-// into the day folder of its mtime, so a windowed read stops opening it. The
-// mtime, not the row's own stamp, picks the folder — the move reads no
-// receipt — and no row's writer lets its file sit before its stamp's day, so
-// the folder stays a safe lower bound for a windowed read. A name already
-// taken in that folder (a recycled id whose other row was sharded first) is
-// another row's: the flat one stays, a reader always reads the top level too,
-// and never a row is destroyed. The claim is the sidecar's own — a hardlink
-// under a free name — so a filesystem without hardlinks keeps its rows flat
-// and still read. One report moves the store at a time: a run that finds the
-// move lock held leaves the move to its holder, so a run finishing an earlier
-// claim never meets the one rolling that claim back. Safe to run again, and it
-// finishes what an earlier run left:
-// a day-folder name that is a second name for the flat file is that run's
-// claim, so the flat name goes, and a remove that fails takes the claim back,
-// so no row is read from both stores (#298).
-func moveFlatRows() {
-	base := filepath.Clean(usageBase())
-	lock, ok := moveLock(base)
-	if !ok {
-		return // another report is moving this store; it leaves every row in one place
-	}
-	defer lock.Close()
-	// A failed or changed pass must not leave an earlier proof reusable.
-	moveNoopMemos.Lock()
-	memo, memoOK := moveNoopMemos.byBase[base]
-	delete(moveNoopMemos.byBase, base)
-	moveNoopMemos.Unlock()
-	now := time.Now()
-	entries, err := os.ReadDir(base)
-	if err != nil {
-		return
-	}
-	type flatEntry struct{ name, dir string }
-	var flats []flatEntry
-	digest := sha256.New()
-	dayStamps := map[string]paths.ArchiveStamp{}
-	hadErr, movedAny, allColliding, settled := false, false, true, true
-	for _, e := range entries { // ReadDir supplies the digest's sorted name order.
-		if e.IsDir() || !paths.IsReceiptName(e.Name()) {
-			continue // a day folder, AppleDouble sidecar, or the atomic writer's in-flight tmp
-		}
-		info, err := e.Info()
-		if err != nil {
-			hadErr = true
-			continue
-		}
-		if now.Sub(info.ModTime()) < moveSettle {
-			continue // a writer before the shards may still rewrite it
-		}
-		stamp, ok := paths.UsageFileStamp(info)
-		if !ok {
-			settled = false // no trustworthy inode/ctime identity for memo reuse
-		}
-		fmt.Fprintf(digest, "%q:%d:%d:%d:%d\n", e.Name(), info.Size(), info.ModTime().UnixNano(), stamp.Ino, stamp.CTime)
-		dir := filepath.Join(base, info.ModTime().UTC().Format(paths.DayLayout))
-		flats = append(flats, flatEntry{e.Name(), dir})
-		dayStamps[dir] = paths.ArchiveStamp{}
-	}
-	if len(flats) == 0 {
-		return
-	}
-	var flatDigest [32]byte
-	copy(flatDigest[:], digest.Sum(nil))
-	unchanged := memoOK && !hadErr && settled && memo.flatDigest == flatDigest && len(memo.dayStamps) == len(dayStamps)
-	for dir := range dayStamps {
-		stamp, ok := paths.UsageArchiveStamp(dir + ".jsonl")
-		dayStamps[dir] = stamp
-		if !ok || time.Since(time.Unix(0, max(stamp.Data.CTime, stamp.Meta.CTime))) < paths.ArchiveSettle {
-			settled = false
-		}
-		previous, recorded := memo.dayStamps[dir]
-		unchanged = unchanged && ok && recorded && previous == stamp
-	}
-	if unchanged && settled {
-		moveNoopMemos.Lock()
-		moveNoopMemos.byBase[base] = memo
-		moveNoopMemos.Unlock()
-		return
-	}
-	archiveNames := map[string]map[string]bool{}
-	for _, e := range flats {
-		dir := e.dir
-		names, checked := archiveNames[dir]
-		if !checked {
-			rows, err := paths.ReadUsageArchiveUncached(dir + ".jsonl")
-			if err != nil {
-				hadErr = true
-				continue
-			}
-			if after, ok := paths.UsageArchiveStamp(dir + ".jsonl"); !ok || after != dayStamps[dir] {
-				settled = false
-			}
-			names = map[string]bool{}
-			for _, row := range rows {
-				names[row.Name] = true
-			}
-			archiveNames[dir] = names
-		}
-		if names[e.name] {
-			continue
-		} // Archived filenames remain occupied, even by equal no-id bytes.
-		allColliding = false
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			hadErr = true
-			continue
-		}
-		from := filepath.Join(base, e.name)
-		to := filepath.Join(dir, e.name)
-		if err := link(from, to); err != nil {
-			// A taken name is this very row only when it is a second name for
-			// the flat file: an earlier move linked it and stopped before its
-			// remove. Any other file there is another row's; the flat one stays.
-			if !errors.Is(err, fs.ErrExist) || !paths.SameInode(from, to) {
-				hadErr = true
-				continue
-			}
-		}
-		movedAny = true
-		if err := remove(from); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			hadErr = true
-			// The flat name would not go: take the day name back, so the row is
-			// read from one place until a later run can finish the move — only
-			// while the flat name still holds this very file, never a row's
-			// last name.
-			if paths.SameInode(from, to) {
-				remove(to)
-			}
-		}
-	}
-	if !movedAny && !hadErr && allColliding && settled {
-		moveNoopMemos.Lock()
-		moveNoopMemos.byBase[base] = moveNoopMemo{flatDigest: flatDigest, dayStamps: dayStamps}
-		moveNoopMemos.Unlock()
-	}
-}
-
-// moveLock is the exclusive lock the move holds for its whole run. Two reports
-// can run at once, and a rollback that ran beside another run's remove could
-// take a row's last name; serialized, the move's steps are the only writer of
-// these names. The kernel drops the lock when its process exits, so a report
-// killed mid-move leaves no lock behind (#298).
+// tryLockFile takes an exclusive, non-blocking flock on path. The kernel drops
+// the lock when its process exits, so a crashed holder leaves no lock behind.
 func tryLockFile(path string, create bool) (*os.File, error) {
 	flags := os.O_RDWR
 	if create {
@@ -592,19 +424,11 @@ func tryLockFile(path string, create bool) (*os.File, error) {
 	return f, nil
 }
 
-func moveLock(base string) (*os.File, bool) {
-	f, err := tryLockFile(filepath.Join(base, ".move.lock"), true)
-	return f, err == nil
-}
-
-// flatRowFiles is the rows a pre-shard build (or a move that could not
-// rename) left at the top level of the store: the move leaves a flat row in
-// place when its mtime day's folder already holds another row under its
-// name, and a filesystem without hardlinks keeps every row flat, so a reader
-// always reads the top level too. Anything else at the top level — a day
-// folder, the atomic writer's in-flight tmp — is not a row. The rows come
-// back in name order: ReadDir's order is name order, and this listing passes
-// it on as it found it (#546).
+// flatRowFiles is the rows a pre-shard build left at the top level of the
+// store, so a reader always reads the top level too. Anything else at the top
+// level — a day folder, the atomic writer's in-flight tmp — is not a row. The
+// rows come back in name order: ReadDir's order is name order, and this
+// listing passes it on as it found it (#546).
 func flatRowFiles(base string) []string {
 	entries, _ := os.ReadDir(base)
 	var out []string

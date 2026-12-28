@@ -457,16 +457,17 @@ func TestCompactUsageKeepsHardlinkedLegacyRowCount(t *testing.T) {
 	if out := reportOutput(t, 7); !strings.Contains(out, "total spend $7.00") {
 		t.Fatalf("one legacy receipt counted twice: %s", out)
 	}
-	// The report finishes the interrupted move before a later compaction.
-	if n, err := CompactUsage(base, time.Now(), 1); err != nil || n != 1 {
-		t.Fatalf("settled move did not compact: %d %v", n, err)
+	// No report move resolves the legacy alias: the linked day stays live and
+	// every reader keeps counting it once.
+	if n, err := CompactUsage(base, time.Now(), 1); err != nil || n != 0 {
+		t.Fatalf("linked day compacted after report: %d %v", n, err)
 	}
 	if out := reportOutput(t, 7); !strings.Contains(out, "total spend $7.00") {
-		t.Fatalf("compaction changed the settled receipt count: %s", out)
+		t.Fatalf("compaction changed the legacy receipt count: %s", out)
 	}
 }
 
-func TestMoveFlatRowsKeepsDistinctTwinBesideArchive(t *testing.T) {
+func TestArchiveAndFlatDistinctNoIDReceiptsStayDistinct(t *testing.T) {
 	base := stateHome(t)
 	stamp := time.Now().UTC().AddDate(0, 0, -3)
 	day := stamp.Format(paths.DayLayout)
@@ -482,7 +483,6 @@ func TestMoveFlatRowsKeepsDistinctTwinBesideArchive(t *testing.T) {
 	if err := os.Chtimes(flat, stamp, stamp); err != nil {
 		t.Fatal(err)
 	}
-	moveFlatRows()
 	if data, err := os.ReadFile(flat); err != nil || string(data) != raw {
 		t.Fatalf("distinct flat receipt removed: %s %v", data, err)
 	}

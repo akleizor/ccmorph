@@ -826,10 +826,10 @@ reader counts (zero bytes, truncated, not one JSON object) is moved to
 `ccmorph/usage-dropped/<day>/<mtime_ns>-<name>` with one stderr line, so the
 day can close and its bytes stay as the record. A failed verification leaves
 the source files untouched.
-Compaction uses the existing store move lock, writes atomically, and re-reads
+Compaction uses the existing store lock, writes atomically, and re-reads
 and verifies the full content, row count and response/turn identities before
-removing any source file. Multiply-linked receipts remain in their folder until
-the legacy move resolves their aliases. A quota call compacts at most one closed
+removing any source file. Multiply-linked receipts remain in their folder,
+preserving inode identity. A quota call compacts at most one closed
 day, held to a statusline's budget: a day folder over 2000 entries or 2 MiB of
 receipts, or an archive and index over 2 MiB, is left whole after reading at
 most that much, and no step starts after half a second.
@@ -851,7 +851,7 @@ Code transcript joins to what that turn
 cost by computing that filename directly. The day folders are an index a
 time-window read uses: it opens only the folders its window touches — a row
 never sits in a folder before its stamp's day — plus any rows a pre-shard
-build (or a move that could not rename) still holds flat at the top level.
+build still holds flat at the top level.
 If a gateway recycles an id, the
 earlier row is never overwritten: when that file already holds a row with a
 different `turn_id` (or one that cannot be parsed), the later turn is written
@@ -1038,7 +1038,7 @@ usable receipt supports any more is removed, earlier days and every file the exp
 not own stay — a `ccmorph-<profile>` folder an export before #383 wrote is still ours,
 so a full rerun clears its days — two overlapping runs never undo each other's days, and
 the receipts themselves are never touched **[test]**. A receipt the listing named and the store
-moved before its read — the pre-shard move or compaction relocating it — is skipped and
+moved before its read — compaction relocating it — is skipped and
 counted in the summary, never fatal, while one still there that cannot be read fails the
 run **[test]**. The run ends with a summary for the person who
 ran it, not a machine's JSON line: where the files went, every count by a name — the
@@ -1057,12 +1057,8 @@ any rows still flat at the top level — a row never sits in a folder before its
 UTC day — and each row's own `timestamp` still decides the window **[test]**. A report
 with no task verdict in its window opens only its window's day folders; one with a
 verdict reads every folder, because a task's earlier usage has no bound. After its rows
-are read and its totals printed it moves the flat rows into the day folders of their
-mtimes, once: the move reads no receipt, takes a name only the sidecar's own claim would
-(a taken name leaves the flat row be), leaves a row younger than an hour flat (a writer
-of the build before the shards may still rewrite it inside its live stream), and is safe
-to run again; before and after it the report
-prints the same totals **[test]**. It prints the total spend (the gateway's billed costs
+are read it compacts any closed day folders, which moves rows into their archive and
+never changes the totals **[test]**. It prints the total spend (the gateway's billed costs
 only), unknown spend rows
 (no cost, not estimated), estimated spend (a models.dev list price, never billed), and
 spend by served model, where the model is `served_model` else `response_model` with one

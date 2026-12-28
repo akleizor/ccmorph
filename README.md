@@ -167,8 +167,8 @@ cost the gateway billed when it reports one — otherwise an estimated cost at
 the provider's models.dev list price, marked as an estimate in the receipt and
 the export. The day folders are an index, so a reader with a time window opens
 only the folders its window touches rather than every receipt ever written;
-the report also moves any rows a pre-shard store still holds flat into their
-day folders, once. No prompt, header or credential is stored. Export the
+rows a pre-shard store still holds flat at the top level are read beside them,
+never rewritten. No prompt, header or credential is stored. Export the
 receipts and read them with ccusage — where `ccmorph quota` shows each
 profile's live plan usage and spend, the export turns the whole receipt
 history into a ccusage report under the `--output` directory:
