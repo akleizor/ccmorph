@@ -53,9 +53,13 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 	} else if budget != nil {
 		return fail("a shared edge cannot enforce a per-launch ticket; use ccmorph run <profile>")
 	}
-	upstream, err := url.Parse(os.Getenv("RC_UPSTREAM"))
-	if err != nil || upstream.Host == "" {
-		return fail("RC_UPSTREAM is not a URL")
+	daemonCore := os.Getenv("RC_DAEMON_CORE")
+	rawUpstream := os.Getenv("RC_UPSTREAM")
+	if daemonCore == "" {
+		upstream, err := url.Parse(rawUpstream)
+		if err != nil || upstream.Host == "" {
+			return fail("RC_UPSTREAM is not a URL")
+		}
 	}
 	keyFile := os.Getenv("RC_KEY_FILE")
 	os.Unsetenv("RC_KEY_FILE")
@@ -80,10 +84,35 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 			return fail("RC_MODEL_MAP is not a JSON object")
 		}
 	}
+	var daemon *DaemonConfig
+	if daemonCore != "" {
+		state := os.Getenv("RC_DAEMON_STATE")
+		profiles := os.Getenv("RC_DAEMON_PROFILES")
+		if state == "" || profiles == "" {
+			return fail("RC_DAEMON_STATE and RC_DAEMON_PROFILES are required with RC_DAEMON_CORE")
+		}
+		daemon = &DaemonConfig{Core: daemonCore, StateDir: state, Profiles: profiles,
+			RouteProfile: os.Getenv("RC_ROUTE_PROFILE"), Model: os.Getenv("RC_ROUTE_MODEL")}
+	}
 	e := NewEdge(&Edge{
-		Upstream: upstream, Key: strings.TrimSpace(string(key)), Tiers: tiers, ModelMap: modelMap,
+		Upstream: nil, Key: strings.TrimSpace(string(key)), Tiers: tiers, ModelMap: modelMap,
 		Inference: os.Getenv("RC_INFERENCE"), Parent: parent, ParentStarted: os.Getenv("RC_PARENT_STARTED"),
+		Daemon: daemon,
 	})
+	if daemon == nil {
+		upstream, _ := url.Parse(rawUpstream)
+		e.Upstream = upstream
+	} else {
+		leaseUpstream, err := e.AcquireRouteLease()
+		if err != nil {
+			return fail("%v", err)
+		}
+		u, err := url.Parse(leaseUpstream)
+		if err != nil || u.Host == "" {
+			return fail("daemon lease returned an invalid upstream %q", leaseUpstream)
+		}
+		e.Upstream = u
+	}
 	if path := os.Getenv("RC_LOG"); path != "" {
 		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 		if err != nil {
@@ -119,8 +148,12 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	e.Run(done, func() { sig <- syscall.SIGTERM })
 	// The launcher waits for this line, not for the port: an old proxy still
-	// on a fixed port answers there while this one could not bind it.
+	// on a fixed port answers there while this one could not bind it. A
+	// daemon-backed proxy also reports the upstream it leased.
 	fmt.Fprintf(stdout, "READY pid=%d port=%d\n", os.Getpid(), p.Port())
+	if daemon != nil {
+		fmt.Fprintf(stdout, "UPSTREAM %s\n", e.Upstream.String())
+	}
 	<-sig
 	close(done)
 	p.Close()

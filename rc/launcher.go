@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -391,14 +393,32 @@ func (s *launcherSession) ownEdge(ctx context.Context, args LauncherArgs, overri
 	if err != nil {
 		return EdgeRecord{}, nil, err
 	}
+	p, err := ReadProfile(s.rt.StateRoot(), args.Route)
+	if err != nil {
+		return EdgeRecord{}, nil, err
+	}
 	base := envMap(s.env.baseEnvSlice())
 	proxyEnv, err := s.env.AdapterEnv(ctx, base)
 	if err != nil {
 		return EdgeRecord{}, nil, err
 	}
-	out, err := NewAdapterSession(s.rt).Upstream(args.Route, routeEnv, os.Getpid(), proxyEnv)
+	upstream, direct, err := NewAdapterSession(s.rt).ProviderEndpoint(args.Route, routeEnv)
 	if err != nil {
 		return EdgeRecord{}, nil, err
+	}
+	if !direct {
+		// Gateway routes lease the adapter from the single ccmorph daemon.
+		// Prewarm the lease so the detached edge-proxy acquires it quickly;
+		// the edge process itself holds the lease while it runs.
+		lease, ok := util.AcquireDaemonLease(s.rt.CorePath, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), args.Route, p.Model, "subagent", os.Getpid(), s.rt.Stderr)
+		if !ok {
+			return EdgeRecord{}, nil, fmt.Errorf("route profile %q: adapter did not start (see %s)", args.Route, util.DaemonLogPath(s.rt.StateRoot()))
+		}
+		defer lease.Close()
+		proxyEnv["RC_DAEMON_CORE"] = s.rt.CorePath
+		proxyEnv["RC_DAEMON_STATE"] = s.rt.StateRoot()
+		proxyEnv["RC_DAEMON_PROFILES"] = filepath.Join(s.rt.StateRoot(), "profiles")
+		proxyEnv["RC_ROUTE_MODEL"] = p.Model
 	}
 	tiers, models := EdgeTiers(base, routeEnv, args.RouteModels, overrides), PinnedModelMap(routeEnv)
 	if err := os.MkdirAll(s.bridge, PrivateDirMode); err != nil {
@@ -408,7 +428,7 @@ func (s *launcherSession) ownEdge(ctx context.Context, args LauncherArgs, overri
 		return EdgeRecord{}, nil, err
 	}
 	started, _ := agentproxy.ProcStarted(os.Getpid())
-	rec, proxy, err := s.startProxy(ctx, args, port, out.URL, key, started, proxyEnv, tiers, models)
+	rec, proxy, err := s.startProxy(ctx, args, port, upstream, key, started, proxyEnv, tiers, models)
 	if err != nil {
 		return EdgeRecord{}, nil, err
 	}
@@ -472,7 +492,13 @@ func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, por
 	ca := caDir.join("ca.pem").String()
 	t, _ := json.Marshal(tiers)
 	m, _ := json.Marshal(models)
-	env["RC_UPSTREAM"], env["RC_KEY_FILE"] = upstream, keyFile.Name()
+	daemonMode := env["RC_DAEMON_CORE"] != ""
+	if daemonMode {
+		delete(env, "RC_UPSTREAM")
+	} else {
+		env["RC_UPSTREAM"] = upstream
+	}
+	env["RC_KEY_FILE"] = keyFile.Name()
 	env["RC_PARENT_PID"], env["RC_PARENT_STARTED"] = strconv.Itoa(pid), started
 	env["RC_TIERS"], env["RC_MODEL_MAP"] = string(t), string(m)
 	env["RC_INFERENCE"], env["RC_ROUTE_PROFILE"] = InferencePath(s.bridge), args.Route
@@ -496,9 +522,10 @@ func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, por
 	}()
 	wait, cancel := context.WithTimeout(ctx, edgeReadyTimeout)
 	defer cancel()
+	resolvedUpstream := upstream
 	err = pollUntil(wait, child.done, func() (bool, error) {
 		b, _ := ReadRecordBytes(ready.Name(), MaxRecordBytes)
-		line, _, ok := strings.Cut(string(b), "\n")
+		line, rest, ok := strings.Cut(string(b), "\n")
 		if !ok {
 			return false, nil
 		}
@@ -506,6 +533,18 @@ func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, por
 		if n, _ := fmt.Sscanf(line, "READY pid=%d port=%d", &childPID, &actualPort); n != 2 ||
 			childPID != cmd.Process.Pid || actualPort < 1 || actualPort > 65535 || (port != 0 && port != actualPort) {
 			return false, errors.New("proxy gave an invalid readiness line")
+		}
+		if daemonMode {
+			upLine, _, ok := strings.Cut(rest, "\n")
+			if !ok {
+				return false, nil
+			}
+			got, isUp := strings.CutPrefix(upLine, "UPSTREAM ")
+			u, err := url.Parse(got)
+			if !isUp || err != nil || u.Host == "" {
+				return false, errors.New("proxy gave an invalid upstream line")
+			}
+			resolvedUpstream = got
 		}
 		if !tcpAnswers(wait, loopback(actualPort), time.Second) {
 			return false, nil
@@ -522,7 +561,7 @@ func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, por
 	if err != nil {
 		return rec, nil, fmt.Errorf("proxy startup: %w (see %s)", err, log.Name())
 	}
-	return EdgeRecord{PID: Some(pid), Port: Some(port), CA: Some(ca), Upstream: Some(upstream),
+	return EdgeRecord{PID: Some(pid), Port: Some(port), CA: Some(ca), Upstream: Some(resolvedUpstream),
 		Route: Some(args.Route), Tiers: Some(TierMap(tiers)), ModelMap: Some(ModelMap(models))}, child, nil
 }
 
@@ -776,35 +815,47 @@ func (s *launcherSession) prepareHandoff(ctx context.Context, target, account st
 	if err != nil {
 		return nil, err
 	}
-	sidecar := NewSidecar(s.rt)
-	upstream, direct, err := sidecar.Session.ProviderEndpoint(target, routeEnv)
+	upstream, direct, err := NewAdapterSession(s.rt).ProviderEndpoint(target, routeEnv)
 	if err != nil {
 		return nil, err
 	}
-	if !direct {
-		sidecar.Env, err = s.env.AdapterEnv(ctx, envMap(s.env.baseEnvSlice()))
-		if err != nil {
-			return nil, err
+	hand := HandoffRecord{Key: Some(key), Tiers: Some(PinnedTiers(routeEnv)),
+		ModelMap: Some(PinnedModelMap(routeEnv)), Edge: Some(owner), EdgeStarted: Some(started)}
+	var prewarm *util.DaemonLease
+	if direct {
+		hand.Upstream = Some(upstream)
+	} else {
+		// Gateway routes lease the adapter from the single ccmorph daemon. The
+		// lease is prewarmed here so the edge's Take is fast; the edge process
+		// acquires and holds its own lease when it takes the handoff.
+		lease, ok := util.AcquireDaemonLease(s.rt.CorePath, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), target, p.Model, "subagent", owner, s.rt.Stderr)
+		if !ok {
+			return nil, fmt.Errorf("route profile %q: adapter did not start (see %s)", target, util.DaemonLogPath(s.rt.StateRoot()))
 		}
-		adapter, err := sidecar.Ensure(target, owner, started)
-		if err != nil {
-			return nil, err
-		}
-		upstream = adapter.URL
+		prewarm = lease
+		upstream = "http://127.0.0.1:" + lease.Port
+		hand.Upstream = Some(upstream)
+		hand.Daemon = Some(true)
+		hand.Model = Some(p.Model)
 	}
 	var token [8]byte
 	if _, err := rand.Read(token[:]); err != nil {
+		if prewarm != nil {
+			prewarm.Close()
+		}
 		return nil, err
 	}
 	id := hex.EncodeToString(token[:])
-	hand := HandoffRecord{Upstream: Some(upstream), Key: Some(key), Tiers: Some(PinnedTiers(routeEnv)),
-		ModelMap: Some(PinnedModelMap(routeEnv)), Edge: Some(owner), EdgeStarted: Some(started), ID: Some(id)}
+	hand.ID = Some(id)
 	up = UpRecord{Edge: Some(owner), EdgeStarted: Some(started), Upstream: Some(upstream),
 		Tiers: Some(TierMap(tiers)), ModelMap: Some(ModelMap(models)), Hand: Some(id)}
 	if core != "" {
 		up.Core = Some(core)
 	}
 	return func() error {
+		if prewarm != nil {
+			defer prewarm.Close()
+		}
 		if now, ok := agentproxy.ProcStarted(owner); !ok || now != started {
 			return errors.New("shared edge was replaced while this switch ran")
 		}

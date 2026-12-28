@@ -106,7 +106,7 @@ func moveBridgeFiles(root, from, to string) bool {
 	// ends.
 	stateDir := filepath.Dir(root)
 	for _, name := range []string{from, to} {
-		daemonEvictProfile(stateDir, name)
+		util.EvictDaemonProfile(stateDir, name)
 		for _, f := range util.AdapterFiles(root, name) {
 			os.Remove(f)
 		}

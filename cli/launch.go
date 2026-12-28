@@ -41,7 +41,7 @@ type launcher struct {
 	version    string
 
 	adapterPID         int
-	daemonLease        *daemonLease
+	daemonLease        *util.DaemonLease
 	guardedAdapterStop func()
 	adapterProfile     string
 	adapterPort        string

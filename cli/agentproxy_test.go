@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"github.com/akleizor/ccmorph/util"
 	"net/url"
 	"os"
 	"os/exec"
@@ -315,7 +316,7 @@ func TestAgentHopStopWaitsForOriginWatch(t *testing.T) {
 	releaseRefresh := make(chan struct{})
 	refreshWriteErr := make(chan error, 1)
 
-	l := &launcher{daemonLease: &daemonLease{daemon: true, lost: lost}}
+	l := &launcher{daemonLease: util.NewDaemonLease(0, "", lost, nil)}
 	h := &agentHop{
 		run:    runDir,
 		stopCh: make(chan struct{}),
