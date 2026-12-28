@@ -859,6 +859,96 @@ func TestAReplyTheAdapterSpilledIsNotWrittenAgain(t *testing.T) {
 	}
 }
 
+// A build before #633 named a spill by the hash of the joined <response
+// id>.<turn id> key, a name no reader of the new shape can derive. A re-read of
+// that response must still find the row the old build spilled, or the hook
+// writes its own and every report and quota sums the response twice (2026-11-17).
+func TestAReplySpilledBeforeTheRenameIsStillFound(t *testing.T) {
+	dir := stateHome(t)
+	seedOwnedPrices(t, dir, "anthropic", map[string]price{"claude-opus-5-5": {Input: 4, Output: 20}})
+	model := "claude-opus-5-5"
+	// Another turn holds the primary name in the day folder the reply falls in.
+	held := newSidecar("gw", "adapter")
+	held.prices = CachedOwnedPriceBook("anthropic")
+	primary := held.start("resp_1", nil, &model, usageRow{{"input_tokens", []byte("7")}})
+	primary.timestamp = "2026-11-05T08:00:00+00:00"
+	primary.complete = true
+	if err := held.write(primary); err != nil {
+		t.Fatal(err)
+	}
+	// The relaying adapter spilled this session's reply, as the old build did.
+	relay := newSidecar("gw", "adapter")
+	relay.prices = CachedOwnedPriceBook("anthropic")
+	rec := relay.start("resp_1", nil, &model, usageRow{{"input_tokens", []byte("10")}})
+	rec.timestamp = "2026-11-05T09:50:00+00:00"
+	rec.complete = true
+	old := filepath.Join(dir, "2026-11-05", rowFileName("resp_1."+rec.turnID))
+	if err := os.WriteFile(old, relay.row(rec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := writeTranscript(t, transcriptLine("u1", "resp_1", model, "2026-11-05T10:00:00Z",
+		`{"input_tokens":10,"output_tokens":25}`))
+	if n := RecordTranscript("codex", "anthropic", path); n != 0 {
+		t.Fatalf("cause: the hook read only the #633 spill names and missed the row a build before #633 spilled under the joined-key hash, so it wrote the response again. fix: read the writer's primary, current and legacy spill names with request identity, archived rows included, instead of deriving only the current name. observed rows written %d; want 0", n)
+	}
+	if got := len(rows(t, dir)); got != 2 {
+		t.Fatalf("cause: a reply spilled under the pre-#633 name was not found, so the hook wrote a second row beside it. fix: read the writer's primary, current and legacy spill names and merge by request identity, archived rows included. observed rows: %v; want 2", rows(t, dir))
+	}
+	if out := reportOutput(t, 3650); !strings.Contains(out, "over 2 rows") {
+		t.Fatalf("cause: the same response is stored under an old and a new spill name, so the report sums both rows. fix: have the reader find the pre-#633 spill by request identity and merge by bucket. report output: %s", out)
+	}
+}
+
+// The lowest-layer collision check recognizes a historical receipt by the
+// response identity its content carries, not only by the name the current
+// writer generates, while a current-shaped receipt is still found by its name
+// and a genuinely different turn is never coalesced into this response.
+func TestCollisionIdentityFindsHistoricalReceiptByContent(t *testing.T) {
+	hook := newSidecar("codex", "anthropic")
+	relayRoute := newSidecar("gw", "adapter").routeID
+	const timestamp = "2026-11-05T10:00:00+00:00"
+	historicalName := strings.Repeat("a", 64) + ".json"
+	currentName := spillFileName("resp_1", "resp_1.turn_relay")
+	cases := []struct {
+		name, spillName, spillInput string
+		want                        bool
+	}{
+		{"a historical receipt is found by its response identity", historicalName, "10", true},
+		{"a current-shape receipt is still found by its name", currentName, "10", true},
+		{"a current-shape receipt of a different turn is not coalesced", currentName, "11", false},
+		{"a historical receipt of a different turn is not coalesced", historicalName, "11", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			day := filepath.Join(t.TempDir(), "2026-11-05")
+			if err := os.MkdirAll(day, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			row := func(id, turn, route, ts, input string) []byte {
+				return []byte(fmt.Sprintf(`{"schema":1,"response_id":%q,"turn_id":%q,"route_id":%q,"timestamp":%q,"usage":{"input_tokens":%s},"complete":true}`,
+					id, turn, route, ts, input))
+			}
+			// Another turn holds the primary name.
+			if err := os.WriteFile(filepath.Join(day, rowFileName("resp_1")),
+				row("resp_1", "turn_held", relayRoute, "2026-11-05T08:00:00+00:00", "7"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(day, c.spillName),
+				row("resp_1", "turn_relay", relayRoute, "2026-11-05T09:50:00+00:00", c.spillInput), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := spillHolds(day, "resp_1", hook.routeID, "turn_hook", timestamp,
+				usageRow{{"input_tokens", []byte("10")}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != c.want {
+				t.Fatalf("cause: the collision scan trusted only the currently generated spill name or coalesced a distinct turn by response id alone. fix: on a held-primary miss, find a historical receipt by its content/response identity and let sameResponse decide the turn. observed spillHolds = %v; want %v", got, c.want)
+			}
+		})
+	}
+}
+
 // #642's compaction copies a row's name into the day's archive, and a spill a
 // build before #633 wrote is still spelled under the joined key's hash there,
 // and the relay's turn is not the reader's to name. The held+miss scan must

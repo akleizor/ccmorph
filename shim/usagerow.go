@@ -477,19 +477,31 @@ func spillHolds(dir, responseID, routeID, turnID, timestamp string, usage usageR
 			return true, nil
 		}
 	}
-	if !cached {
-		// The listing behind these names was taken for this very scan: a miss
-		// against it is a miss as of now.
-		return false, nil
+	if cached {
+		// The listing behind these names was cached before this scan: a miss
+		// against it cannot answer no. Re-list before deciding.
+		if _, ok := refreshNames(dir); !ok {
+			return false, nil
+		}
+		rows, err = usageRowsFor(dir, responseID, turnID, true)
+		if err != nil {
+			return false, err
+		}
+		for _, row := range rows {
+			if sameResponse(row.Data, responseID, routeID, timestamp, usage) {
+				return true, nil
+			}
+		}
 	}
-	if _, ok := refreshNames(dir); !ok {
-		return false, nil
-	}
-	rows, err = usageRowsFor(dir, responseID, turnID, true)
-	if err != nil {
-		return false, err
-	}
+	// The names above are the ones the current writer generates. A receipt a
+	// build before #633 spilled under the joined key's hash is still in a live
+	// folder, and no current name derives it: on a held-primary miss, find it
+	// by the response id its bytes carry and let sameResponse decide the turn.
+	seen := make(map[string]bool, len(rows))
 	for _, row := range rows {
+		seen[row.Name] = true
+	}
+	for _, row := range historicalSpillRows(dir, responseID, seen) {
 		if sameResponse(row.Data, responseID, routeID, timestamp, usage) {
 			return true, nil
 		}

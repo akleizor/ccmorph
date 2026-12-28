@@ -236,6 +236,40 @@ func usageRowsFor(dir, responseID, turnID string, allSpills bool) ([]storedUsage
 	return rows, nil
 }
 
+// historicalSpillRows reads receipts in an unarchived folder under names no
+// current writer derives — a build before #633 spilled under the joined key's
+// hash — keeping those whose bytes carry responseID. An archived day was
+// already read whole and matched by content in usageRowsFor. seen skips the
+// names that scan already read; sameResponse still decides whether a row is
+// this response.
+func historicalSpillRows(dir, responseID string, seen map[string]bool) []storedUsageRow {
+	if paths.IsDayName(filepath.Base(dir)) {
+		_, dataErr := os.Stat(dir + ".jsonl")
+		_, metaErr := os.Stat(dir + ".jsonl.idx")
+		if !errors.Is(dataErr, os.ErrNotExist) || !errors.Is(metaErr, os.ErrNotExist) {
+			return nil
+		}
+	}
+	names, ok := dirNames[dir]
+	if !ok {
+		if names, ok = refreshNames(dir); !ok {
+			return nil
+		}
+	}
+	var rows []storedUsageRow
+	for _, name := range names {
+		if !paths.IsReceiptName(name) || seen[name] {
+			continue
+		}
+		data, err := paths.ReadRegularFile(filepath.Join(dir, name))
+		if err != nil || !namesResponse(data, responseID) {
+			continue
+		}
+		rows = append(rows, storedUsageRow{UsageArchiveRow: paths.UsageArchiveRow{Name: name, Data: data}})
+	}
+	return rows
+}
+
 // UsageReceipt is one stored receipt: the path it was read from and its bytes.
 type UsageReceipt struct {
 	Path string
