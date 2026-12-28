@@ -2,13 +2,10 @@ package adapter
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"os/exec"
 	"strings"
-	"time"
 	"unicode/utf16"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -66,29 +63,17 @@ func shimEnvLookup(shimEnv []string) func(string) string {
 }
 
 // shimUserAgent is the passthrough User-Agent the shim states for this profile,
-// or "". The shim the adapter will run (the stock one, or a profile's own build)
-// prints it for `translator-user-agent`, from the profile's CCMORPH_* env.
-// Failing soft is deliberate: the shim dies loudly at spawn when it is broken.
-func shimUserAgent(shimPath string, shimEnv []string) string {
-	if shimPath == "" { // the stock shim runs in this process: ask its hooks
-		h, err := quirks.FromGetenv(shimEnvLookup(shimEnv))
-		if err != nil || h.TranslatorUserAgent == nil {
-			return ""
-		}
-		return strings.TrimSpace(h.TranslatorUserAgent())
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, shimPath, "translator-user-agent")
-	cmd.Env = shimEnv
-	out, err := cmd.Output()
-	if err != nil {
+// or "". The shim runs in this process: ask its hooks, built from the profile's
+// CCMORPH_* env. A broken env reads as none here; the shim dies loudly at start.
+func shimUserAgent(shimEnv []string) string {
+	h, err := quirks.FromGetenv(shimEnvLookup(shimEnv))
+	if err != nil || h.TranslatorUserAgent == nil {
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(h.TranslatorUserAgent())
 }
 
-func renderConfig(rows []Row, key string, port int, upstream, proxy, shimPath string, shimEnv []string) translator.Config {
+func renderConfig(rows []Row, key string, port int, upstream, proxy string, shimEnv []string) translator.Config {
 	models := make([]translator.ModelRoute, 0, len(rows))
 	hasPassthrough := false
 	for _, r := range rows {
@@ -119,7 +104,7 @@ func renderConfig(rows []Row, key string, port int, upstream, proxy, shimPath st
 
 	ua := ""
 	if hasPassthrough {
-		ua = shimUserAgent(shimPath, shimEnv)
+		ua = shimUserAgent(shimEnv)
 	}
 
 	// env.CCMORPH_UPSTREAM_PROXY sends the translator's upstream calls through an
@@ -170,6 +155,6 @@ func marshalConfig(cfg translator.Config) string {
 	return buf.String()
 }
 
-func render(rows []Row, key string, port int, upstream, proxy, shimPath string, shimEnv []string) string {
-	return marshalConfig(renderConfig(rows, key, port, upstream, proxy, shimPath, shimEnv))
+func render(rows []Row, key string, port int, upstream, proxy string, shimEnv []string) string {
+	return marshalConfig(renderConfig(rows, key, port, upstream, proxy, shimEnv))
 }

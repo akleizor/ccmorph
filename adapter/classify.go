@@ -261,13 +261,24 @@ func cachedSelection(base, cache string, cached []Row, required string) ([]Row, 
 	return out, nil
 }
 
+// classifyFn is the classification entry point tests can swap. A nil variable
+// runs classifyContext with no listing and classifyFallback.
+var classifyFn func(ctx context.Context, base, key, cache, required string, auto bool) ([]Row, error)
+
+func classifyWith(ctx context.Context, base, key, cache, required string, auto bool, listing []any, fallback *error) ([]Row, error) {
+	if classifyFn != nil {
+		return classifyFn(ctx, base, key, cache, required, auto)
+	}
+	return classifyContext(ctx, base, key, cache, required, auto, listing, fallback)
+}
+
 // classify returns every model's row, probing the ones never seen on this
 // endpoint. A selected-model launch takes the cached fast path before touching
 // inventory or the lock. The whole load-probe-write is serialized on a per-cache
 // lock, which is an optimisation and never a precondition: if it cannot be
 // opened the work is done unlocked, because losing the launch costs the session.
 func classify(base, key, cache, required string, auto bool) ([]Row, error) {
-	return classifyContext(context.Background(), base, key, cache, required, auto, nil, &classifyFallback)
+	return classifyWith(context.Background(), base, key, cache, required, auto, nil, &classifyFallback)
 }
 
 func classifyContext(ctx context.Context, base, key, cache, required string, auto bool, listing []any, fallback *error) ([]Row, error) {
@@ -334,8 +345,8 @@ func classifyContext(ctx context.Context, base, key, cache, required string, aut
 // falls back to dialectAuto's own GET; re-fetching the same document once per
 // model is what shoved a large gateway's launch past selectTimeout (#598).
 func autoVerdictContext(ctx context.Context, listing []any, dialects map[string]string, base, key, model string) (string, string, int) {
-	if listing == nil || !sameProbeFunc(dialectAutoFn, dialectAuto) {
-		return dialectAutoContext(ctx, base, key, model)
+	if listing == nil || dialectAutoFn != nil {
+		return dialectAuto(ctx, base, key, model)
 	}
 	return verdictForDeclared(dialects[model])
 }
@@ -384,7 +395,7 @@ func classifyLockedContext(ctx context.Context, base, key, cache, required strin
 		// Inventory only discovers models NEW since the last launch; if it fails,
 		// fall back to the cache rather than dying.
 		var err error
-		listing, models, err = inventoryListingContext(ctx, base, key, nil)
+		listing, models, err = inventoryListing(ctx, base, key, nil)
 		if err != nil {
 			listing = nil
 			// A refusal the endpoint answered is not a discovery failure: with no
@@ -469,18 +480,18 @@ func classifyLockedContext(ctx context.Context, base, key, cache, required strin
 						return Row{Model: model, Dialect: dialect, Note: noInference + ": guarded launch needs declared endpoints or a cached dialect"}
 					}
 					logf("Checking compatibility for %s: up to four small inference requests (8/16 output tokens each); charges may apply.", shim.PyRepr(model))
-					dialect, note, status = dialectOfContext(ctx, base, key, model, true)
+					dialect, note, status = dialectOf(ctx, base, key, model, true)
 				}
 				r = Row{Model: model, Dialect: dialect, Note: note, Status: status}
 				if fromMeta {
 					r.origin = declaredRow
 				}
 			} else {
-				dialect, note, status := dialectOfContext(ctx, base, key, model, false)
-				r = Row{Model: model, Dialect: dialect, Note: note, Status: status, Cap: outputCapContext(ctx, base, key, model, dialect)}
+				dialect, note, status := dialectOf(ctx, base, key, model, false)
+				r = Row{Model: model, Dialect: dialect, Note: note, Status: status, Cap: outputCap(ctx, base, key, model, dialect)}
 				if dialect == "anthropic" {
-					r.Nothink = reasonsByDefaultContext(ctx, base, key, model)
-					r.IDRecycle = recyclesToolIDsContext(ctx, base, key, model)
+					r.Nothink = reasonsByDefault(ctx, base, key, model)
+					r.IDRecycle = recyclesToolIDs(ctx, base, key, model)
 				}
 			}
 			r.ProbedAt = nowFn().Unix()

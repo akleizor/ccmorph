@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -48,10 +47,10 @@ type InstanceOptions struct {
 	Logf        func(format string, args ...any)
 }
 
-// Instance is one running in-process gateway route: an in-process shim (or
-// configured CCMORPH_SHIM_HOOKS executable) fronting either the native upstream
-// or an in-process translator.Handler, with zero child translator/tether
-// processes and zero temp config files on disk.
+// Instance is one running in-process gateway route: an in-process shim
+// fronting either the native upstream or an in-process translator.Handler,
+// with zero child translator/tether processes and zero temp config files on
+// disk.
 type Instance struct {
 	Profile string
 	Port    int
@@ -66,7 +65,6 @@ type Instance struct {
 	renderBase    string
 	renderProxy   string
 	cacheFile     string
-	shimBinary    string
 	extras        map[string]string
 	logf          func(format string, args ...any)
 
@@ -114,7 +112,7 @@ func (inst *Instance) bringUpTranslator(env map[string]string, budget *util.Tick
 	}
 	inst.trLn = trLn
 	inst.trPort = trLn.Addr().(*net.TCPAddr).Port
-	cfg := renderConfig(inst.rows, inst.key, inst.trPort, inst.renderBase, inst.renderProxy, inst.shimBinary, environWith(inst.extras))
+	cfg := renderConfig(inst.rows, inst.key, inst.trPort, inst.renderBase, inst.renderProxy, environWith(inst.extras))
 	tr, err := translator.NewHandler(cfg)
 	if err != nil {
 		inst.Close()
@@ -137,24 +135,11 @@ func classifyInProcessContext(ctx context.Context, upstream, key, cacheFile, req
 		return nil, err
 	}
 	ctx = withProbeVia(ctx, netroute.Parse(proxy))
-	if sameProbeFunc(classifyFn, classify) {
+	if classifyFn == nil {
 		var fallback error
 		return classifyContext(ctx, upstream, key, cacheFile, required, true, listing, &fallback)
 	}
-	// Legacy injected classifiers have no context argument. Production classification
-	// is synchronous and its HTTP calls and cache lock waits obey ctx.
-	type result struct {
-		rows []Row
-		err  error
-	}
-	ch := make(chan result, 1)
-	go func() { rows, err := classifyFn(upstream, key, cacheFile, required, true); ch <- result{rows, err} }()
-	select {
-	case r := <-ch:
-		return r.rows, r.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	return classifyFn(ctx, upstream, key, cacheFile, required, true)
 }
 
 func classifyRefusal(profileName, required string, budget *util.TicketBudget, err error) error {
@@ -221,7 +206,6 @@ type routeSpec struct {
 	upstream      string
 	upstreamProxy string
 	extras        map[string]string
-	hooksPath     string
 	routeIdentity string
 	cacheFile     string
 }
@@ -247,18 +231,6 @@ func prepareRouteSpec(profileName, model string, env map[string]string, pdirs st
 	}
 	upstreamProxy := strings.TrimSpace(env["CCMORPH_UPSTREAM_PROXY"])
 	extras := adapterExtras(env)
-	hooksPath := strings.TrimSpace(extras["CCMORPH_SHIM_HOOKS"])
-	if hooksPath != "" {
-		if budget != nil {
-			return routeSpec{}, &RefusalError{
-				Message: "a guarded launch cannot use a custom shim; remove CCMORPH_SHIM_HOOKS or relaunch without the budget knobs",
-				Refused: true,
-			}
-		}
-		if st, err := os.Stat(hooksPath); err != nil || !st.Mode().IsRegular() || !executable(hooksPath) {
-			return routeSpec{}, fmt.Errorf("profile %s points CCMORPH_SHIM_HOOKS at a missing or non-executable file: %s", profileName, hooksPath)
-		}
-	}
 	return routeSpec{
 		modelMap:      modelMap,
 		required:      required,
@@ -266,7 +238,6 @@ func prepareRouteSpec(profileName, model string, env map[string]string, pdirs st
 		upstream:      upstream,
 		upstreamProxy: upstreamProxy,
 		extras:        extras,
-		hooksPath:     hooksPath,
 		routeIdentity: hashHex("[" + q(upstream) + ", " + q(key) + "]"),
 		cacheFile:     cachePath(pdirs, upstream),
 	}, nil
@@ -298,7 +269,7 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 		return nil, err
 	}
 	modelMap, required, key, upstream, upstreamProxy := spec.modelMap, spec.required, spec.key, spec.upstream, spec.upstreamProxy
-	extras, hooksPath, routeIdentity, cacheFile := spec.extras, spec.hooksPath, spec.routeIdentity, spec.cacheFile
+	extras, routeIdentity, cacheFile := spec.extras, spec.routeIdentity, spec.cacheFile
 
 	rows, err := classifyInProcess(upstream, key, cacheFile, required, upstreamProxy, selectTimeout)
 	if err != nil {
@@ -329,7 +300,6 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 		renderBase:    upstream,
 		renderProxy:   upstreamProxy,
 		cacheFile:     cacheFile,
-		shimBinary:    hooksPath,
 		extras:        extras,
 		logf:          opts.Logf,
 	}
@@ -367,63 +337,28 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 		senv["CCMORPH_INBOUND"] = mustJSON(map[string]any{"sha256": hashHex(opts.Token), "key": key})
 	}
 
-	if hooksPath == "" {
-		getenv := shimGetenv(senv)
-		h, err := quirks.FromGetenv(getenv)
-		if err != nil {
-			inst.Close()
-			return nil, err
-		}
-		srv, ln, err := shim.Listen(h, shimOpts, getenv)
-		if err != nil {
-			inst.Close()
-			return nil, err
-		}
-		shim.MoveFlatRowsAsync()
-		inst.Port = ln.Addr().(*net.TCPAddr).Port
-		p := &proc{done: make(chan struct{}), stop: func() {
-			srv.Close()
-			ln.Close()
-			if c, ok := srv.Handler.(interface{ CloseIdleConnections() }); ok {
-				c.CloseIdleConnections()
-			}
-		}}
-		go func() { srv.Serve(ln); close(p.done) }()
-		inst.shimProc = p
-	} else {
-		if shimOpts.Port == 0 {
-			port, err := freePortFn()
-			if err != nil {
-				inst.Close()
-				return nil, fmt.Errorf("no free port: %w", err)
-			}
-			shimOpts.Port = port
-		}
-		p, err := startShim(hooksPath, shimOpts, senv, nil, os.Stderr)
-		if err != nil {
-			inst.Close()
-			return nil, err
-		}
-		inst.Port = shimOpts.Port
-		inst.shimProc = p
-		deadline := time.Now().Add(readyTimeout)
-		ready := false
-		for time.Now().Before(deadline) {
-			if p.exited() {
-				inst.Close()
-				return nil, fmt.Errorf("custom shim exited %d", p.code())
-			}
-			if answeredFn(inst.Port) {
-				ready = true
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		if !ready {
-			inst.Close()
-			return nil, fmt.Errorf("custom shim did not serve on :%d", inst.Port)
-		}
+	getenv := shimGetenv(senv)
+	h, err := quirks.FromGetenv(getenv)
+	if err != nil {
+		inst.Close()
+		return nil, err
 	}
+	srv, ln, err := shim.Listen(h, shimOpts, getenv)
+	if err != nil {
+		inst.Close()
+		return nil, err
+	}
+	shim.MoveFlatRowsAsync()
+	inst.Port = ln.Addr().(*net.TCPAddr).Port
+	p := &proc{done: make(chan struct{}), stop: func() {
+		srv.Close()
+		ln.Close()
+		if c, ok := srv.Handler.(interface{ CloseIdleConnections() }); ok {
+			c.CloseIdleConnections()
+		}
+	}}
+	go func() { srv.Serve(ln); close(p.done) }()
+	inst.shimProc = p
 
 	if native {
 		opts.Logf("serving profile %s on :%d -> %s (in-process, no translator)", opts.Profile, inst.Port, upstream)
@@ -462,7 +397,7 @@ func (inst *Instance) ensureModel(ctx context.Context, model string) error {
 	}
 
 	ctx = withProbeVia(ctx, netroute.Parse(proxy))
-	listing, advertised, err := inventoryListingContext(ctx, upstream, key, nil)
+	listing, advertised, err := inventoryListing(ctx, upstream, key, nil)
 	if err != nil {
 		return err
 	}
@@ -481,7 +416,7 @@ func (inst *Instance) ensureModel(ctx context.Context, model string) error {
 		return errors.New("adapter instance closed")
 	}
 	merged := mergeActiveRows(rows, inst.rows, model)
-	cfg := renderConfig(merged, inst.key, inst.trPort, inst.renderBase, inst.renderProxy, inst.shimBinary, environWith(inst.extras))
+	cfg := renderConfig(merged, inst.key, inst.trPort, inst.renderBase, inst.renderProxy, environWith(inst.extras))
 	if err := inst.tr.Update(cfg); err != nil {
 		return err
 	}
@@ -592,7 +527,6 @@ func serveInProcess(a *cliArgs, spec inProcessSpec) int {
 		probeAuth = spec.key
 	}
 	launchShim(a, shimLaunch{
-		bin: "",
 		opts: shim.Options{
 			Port:           shimPort,
 			Target:         "http://127.0.0.1:" + strconv.Itoa(inst.trPort),
@@ -604,7 +538,6 @@ func serveInProcess(a *cliArgs, spec inProcessSpec) int {
 		route:      newRouteMap(a.profile, spec.routeIdentity, spec.upstream, spec.key, spec.usable, spec.modelMap, false, a.budget != nil),
 		extras:     spec.extras,
 		key:        spec.key,
-		stderr:     os.Stderr,
 		shutdown:   shutdown,
 		shim:       &shimProc,
 		probe:      func() bool { return servingFn(shimPort, probeAuth) },

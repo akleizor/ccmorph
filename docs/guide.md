@@ -561,8 +561,7 @@ Three optional profile keys, relaunch to apply:
 
 Anything else a gateway needs is a custom build: a small Go `main` that calls
 `quirks.FromEnv()`, wraps the hooks it returns (the contract is `shim.Hooks`) and
-passes them to `shim.Main`; `env.CCMORPH_SHIM_HOOKS=<binary>` runs it in place of the
-stock shim.
+passes them to `shim.Main`.
 
 ### Identifier handling
 

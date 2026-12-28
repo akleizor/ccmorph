@@ -74,14 +74,13 @@ func timeoutEnv(name string, def float64) time.Duration {
 // Seams for the unit tests.
 var (
 	profileEnvFn    = profileEnv
-	classifyFn      = classify
 	frontDirectlyFn = frontDirectly
 	servingFn       = serving
 	answeredFn      = answered
 	freePortFn      = freePort
 	detachStdin     = true
 	profileDirs     = defaultProfileDirs()
-	spawnShim       = start
+	startShimFn     = startShim
 )
 
 func selfPath() string {
@@ -494,20 +493,17 @@ func supervise(a *cliArgs, shutdown func(int), watched ...supervised) {
 }
 
 // shimLaunch is the one ritual's inputs: a route's answer per field. The two
-// paths out of Main differ only here — the binary and streams the shim starts
-// with, its options, the model route its env carries (and any entry only that
-// route sets), the readiness wait for a process that must answer first (the
-// translator), the probe and failure wording of the shim's own wait, the two
-// log lines an operator reads, and the extra processes the supervisor keeps.
-// The order they run in belongs to launchShim alone.
+// paths out of Main differ only here — its options, the model route its env
+// carries (and any entry only that route sets), the readiness wait for a
+// process that must answer first (the translator), the probe and failure
+// wording of the shim's own wait, the two log lines an operator reads, and the
+// extra processes the supervisor keeps. The order they run in belongs to
+// launchShim alone.
 type shimLaunch struct {
-	bin        string
 	opts       shim.Options
 	route      map[string]any
 	extras     map[string]string
 	key        string
-	stdout     *os.File
-	stderr     *os.File
 	shutdown   func(int)
 	shim       *atomic.Pointer[proc]
 	before     func()
@@ -531,7 +527,7 @@ func launchShim(a *cliArgs, l shimLaunch) {
 		l.before()
 	}
 	a.releasePort()
-	p, err := startShim(l.bin, l.opts, shimEnv(l.route, l.extras, a, l.key), l.stdout, l.stderr)
+	p, err := startShimFn(l.opts, shimEnv(l.route, l.extras, a, l.key))
 	if err != nil {
 		logf("cannot start the gateway shim: %v", err)
 		l.shutdown(1)
@@ -560,7 +556,6 @@ func frontDirectly(a *cliArgs, upstream, key, routeIdentity string, usable []Row
 	}
 	// No translator here, so the shim owns transport retries; behind the
 	// translator its request_retry does, and a second layer would multiply attempts.
-	hooksBin := strings.TrimSpace(extras["CCMORPH_SHIM_HOOKS"])
 	if modelMap == nil {
 		modelMap = map[string]any{}
 	}
@@ -569,12 +564,7 @@ func frontDirectly(a *cliArgs, upstream, key, routeIdentity string, usable []Row
 		stopProcesses(shimProc.Load())
 		exit(status)
 	}
-	hooks := ""
-	if extras["CCMORPH_SHIM_HOOKS"] != "" {
-		hooks = "; profile request hooks"
-	}
 	launchShim(a, shimLaunch{
-		bin: hooksBin,
 		opts: shim.Options{Port: port, Target: upstream, PreserveIDs: true, RetryTransport: true,
 			RandomDeviceID: randomDeviceID, Budget: a.budget},
 		route: map[string]any{
@@ -584,14 +574,13 @@ func frontDirectly(a *cliArgs, upstream, key, routeIdentity string, usable []Row
 			"key_sha256": hashHex(key)},
 		extras:   extras,
 		key:      key,
-		stderr:   os.Stderr,
 		shutdown: shutdown,
 		shim:     &shimProc,
 		// The probe is bodiless and carries no credential, and asks only whether
 		// our shim answers — a gateway with no model list is ready too.
 		probe:      func() bool { return answeredFn(port) },
 		fail:       func(*proc, bool) { logf("shim did not serve on :%d", port) },
-		interposed: "shim interposed (Anthropic model ids; readable gateway errors" + hooks + ")",
+		interposed: "shim interposed (Anthropic model ids; readable gateway errors)",
 		serving:    fmt.Sprintf("serving profile %s on :%d -> %s (no translator)", a.profile, port, upstream),
 	})
 	return 0 // launchShim never returns: the loop ends only through shutdown
@@ -751,13 +740,13 @@ func Main(argv []string) int {
 		die("%v", err)
 	}
 	modelMap, required, key, upstream, upstreamProxy := spec.modelMap, spec.required, spec.key, spec.upstream, spec.upstreamProxy
-	extras, shimBinary, routeIdentity, cacheFile := spec.extras, spec.hooksPath, spec.routeIdentity, spec.cacheFile
+	extras, routeIdentity, cacheFile := spec.extras, spec.routeIdentity, spec.cacheFile
 	// An unparsable proxy leaves probes on the environment's proxy, as before;
 	// never echo it here, it may carry a password.
 	setProbeVia(netroute.Parse(upstreamProxy))
 
 	if a.ensureConfig != "" {
-		return ensureConfig(a, required, upstream, key, routeIdentity, cacheFile, upstreamProxy, shimBinary, extras)
+		return ensureConfig(a, required, upstream, key, routeIdentity, cacheFile, upstreamProxy, extras)
 	}
 
 	// A launch is bounded end to end: it must fail fast rather than sit through a
@@ -770,7 +759,7 @@ func Main(argv []string) int {
 			shim.PyRepr(required), profile.RedactURL(upstream), int(selectTimeout.Seconds())))
 	}
 	classifyFallback = nil // a stale fallback from an earlier pass never reaches this print
-	rows, err := classifyFn(upstream, key, cacheFile, required, a.auto)
+	rows, err := classifyWith(context.Background(), upstream, key, cacheFile, required, a.auto, nil, &classifyFallback)
 	stop()
 	var fatal classifyFatalError
 	if errors.As(err, &fatal) {
@@ -818,10 +807,10 @@ func Main(argv []string) int {
 		}
 		die("%v", err)
 	}
-	return serve(a, rows, required, upstream, key, routeIdentity, upstreamProxy, shimBinary, extras, env, modelMap)
+	return serve(a, rows, required, upstream, key, routeIdentity, upstreamProxy, extras, env, modelMap)
 }
 
-func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile, upstreamProxy, shimBinary string,
+func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile, upstreamProxy string,
 	extras map[string]string) int {
 	if a.ensureIdentity != routeIdentity {
 		die("profile endpoint or credentials changed; resume the session to use the new route")
@@ -833,14 +822,14 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 	conf := a.ensureConfig
 	stop := abortAfter(selectTimeout, "selected model routing timed out")
 	defer stop()
-	_, advertised, err := inventoryFn(upstream, key, nil)
+	_, advertised, err := inventoryListing(context.Background(), upstream, key, nil)
 	if err != nil {
 		die("%v", err)
 	}
 	if !slices.Contains(advertised, required) {
 		die("model %s is not advertised by this gateway", shim.PyRepr(required))
 	}
-	rows, err := classifyFn(upstream, key, cacheFile, required, true)
+	rows, err := classifyWith(context.Background(), upstream, key, cacheFile, required, true, nil, &classifyFallback)
 	if err != nil {
 		die("%v", err)
 	}
@@ -850,7 +839,7 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 	}
 	prevActive, activeErr := os.ReadFile(activeRowsFile(conf))
 	rows = mergeActiveRows(rows, parseActiveRows(prevActive), required)
-	rendered := render(rows, key, a.ensurePort, upstream, upstreamProxy, shimBinary, environWith(extras))
+	rendered := render(rows, key, a.ensurePort, upstream, upstreamProxy, environWith(extras))
 	replace := func(data []byte) error {
 		return paths.AtomicWrite(paths.WriteIn{Path: conf, Temp: ".route-", Data: data, Mode: 0o600})
 	}
@@ -876,7 +865,7 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		_, ids, err := inventoryFn("http://127.0.0.1:"+strconv.Itoa(a.ensurePort), key, loopback)
+		_, ids, err := inventoryListing(context.Background(), "http://127.0.0.1:"+strconv.Itoa(a.ensurePort), key, loopback)
 		if err != nil {
 			die("%v", err)
 		}
@@ -894,7 +883,7 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 	return 0
 }
 
-func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstreamProxy, shimBinary string,
+func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstreamProxy string,
 	extras map[string]string, env map[string]string, modelMap map[string]any) int {
 	usable, native, recyclesIDs := usableNative(rows)
 	// A degraded --print-config (Main's GH-592 branch: the probe failed and
@@ -927,7 +916,7 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 	if a.auto && native && !a.printConfig {
 		return frontDirectlyFn(a, upstream, key, routeIdentity, usable, extras, randomDeviceID, modelMap)
 	}
-	if !a.printConfig && shimBinary == "" && strings.TrimSpace(os.Getenv("CCMORPH_TRANSLATOR")) == "" {
+	if !a.printConfig && strings.TrimSpace(os.Getenv("CCMORPH_TRANSLATOR")) == "" {
 		return serveInProcess(a, inProcessSpec{
 			rows:           rows,
 			usable:         usable,
@@ -971,7 +960,7 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 		}
 		renderProxy = ""
 	}
-	cfg := renderConfig(rows, key, port, renderBase, renderProxy, shimBinary, environWith(extras))
+	cfg := renderConfig(rows, key, port, renderBase, renderProxy, environWith(extras))
 	if a.printConfig {
 		fmt.Print(marshalConfig(redactConfig(cfg)))
 		return 0
@@ -1050,8 +1039,7 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 	}
 
 	// The stable request shim prepares newly selected models before forwarding;
-	// response-id recycling and the profile's request hooks are gated in the
-	// shim's own env, not in flags.
+	// response-id recycling is gated in the shim's own env, not in flags.
 	shimPort := 0
 	if a.port != nil {
 		shimPort = *a.port
@@ -1062,11 +1050,7 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 	if recyclesIDs {
 		why = append(why, "upstream recycles tool_use ids")
 	}
-	if extras["CCMORPH_SHIM_HOOKS"] != "" {
-		why = append(why, "profile request hooks")
-	}
 	launchShim(a, shimLaunch{
-		bin: shimBinary,
 		opts: shim.Options{Port: shimPort, Target: "http://127.0.0.1:" + strconv.Itoa(port),
 			PreserveIDs: !recyclesIDs, RandomDeviceID: randomDeviceID, Guarded: a.budget != nil},
 		route: map[string]any{
@@ -1076,8 +1060,6 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 			"key_sha256": hashHex(key)},
 		extras:     extras,
 		key:        key,
-		stdout:     logfile,
-		stderr:     logfile,
 		shutdown:   shutdown,
 		shim:       &shimProc,
 		before:     func() { waitEndpoint(child, port, "translator", "") },

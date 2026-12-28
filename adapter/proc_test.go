@@ -33,8 +33,8 @@ func TestStartShimCompactsClosedDaysGH513(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	p, err := startShim("", shim.Options{Port: 0, Target: "http://127.0.0.1:1"},
-		map[string]string{"CCMORPH_MASK": "0", "CCMORPH_QUIRKS": "off"}, nil, nil)
+	p, err := startShim(shim.Options{Port: 0, Target: "http://127.0.0.1:1"},
+		map[string]string{"CCMORPH_MASK": "0", "CCMORPH_QUIRKS": "off"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -135,11 +134,6 @@ func probeViaFromContext(ctx context.Context) (*url.URL, bool) {
 	return u, ok
 }
 
-// Legacy function variables stay swappable without carrying request state globally.
-func sameProbeFunc(a, b any) bool {
-	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
-}
-
 func probeProxy(r *http.Request) (*url.URL, error) {
 	if u, ok := probeViaFromContext(r.Context()); ok {
 		return netroute.Proxy(u, r)
@@ -150,15 +144,17 @@ func probeProxy(r *http.Request) (*url.URL, error) {
 	return netroute.Proxy(u, r)
 }
 
-// Swappable in unit tests, as the Python tests patched the module.
+// Swappable in unit tests, as the Python tests patched the module. A nil
+// variable runs the package's own implementation; a test stub takes the
+// context every probe already threads through.
 var (
-	post          = postImpl
-	dialectAutoFn = dialectAuto
-	dialectOfFn   = dialectOf
-	inventoryFn   = inventoryListing
-	outputCapFn   = outputCap
-	reasonsFn     = reasonsByDefault
-	recyclesFn    = recyclesToolIDs
+	postFn        func(ctx context.Context, u string, body map[string]any, headers map[string]string) (int, string)
+	dialectAutoFn func(ctx context.Context, base, key, model string) (string, string, int)
+	dialectOfFn   func(ctx context.Context, base, key, model string, bounded bool) (string, string, int)
+	inventoryFn   func(ctx context.Context, base, key string, c *http.Client) ([]any, []string, error)
+	outputCapFn   func(ctx context.Context, base, key, model, dialect string) *int
+	reasonsFn     func(ctx context.Context, base, key, model string) bool
+	recyclesFn    func(ctx context.Context, base, key, model string) bool
 )
 
 func do(c *http.Client, method, u string, body any, headers map[string]string, timeout time.Duration) (*http.Response, error) {
@@ -222,18 +218,10 @@ func refusedMessage(status int) bool {
 	return status == 402 || status == 429 || (status >= 500 && status < 600 && status != 501)
 }
 
-func postImpl(u string, body map[string]any, headers map[string]string) (int, string) {
-	return postImplContextImpl(context.Background(), u, body, headers)
-}
-
-func postImplContext(ctx context.Context, u string, body map[string]any, headers map[string]string) (int, string) {
-	if !sameProbeFunc(post, postImpl) {
-		return post(u, body, headers)
+func postImpl(ctx context.Context, u string, body map[string]any, headers map[string]string) (int, string) {
+	if postFn != nil {
+		return postFn(ctx, u, body, headers)
 	}
-	return postImplContextImpl(ctx, u, body, headers)
-}
-
-func postImplContextImpl(ctx context.Context, u string, body map[string]any, headers map[string]string) (int, string) {
 	resp, err := doContext(ctx, probeClient(), "POST", u, body, headers, probeTimeout)
 	if err != nil {
 		return 0, err.Error()
@@ -327,18 +315,16 @@ func (e messageRefusal) Error() string {
 // fresh models from this listing pays for the GET once (#598). No
 // anthropic-version header: proxies rewrite non-claude ids into
 // claude-<junk>-<reversed-id> when they see it.
-func inventoryListing(base, key string, c *http.Client) ([]any, []string, error) {
-	return inventoryListingContextImpl(context.Background(), base, key, c)
-}
-
-func inventoryListingContext(ctx context.Context, base, key string, c *http.Client) ([]any, []string, error) {
-	if !sameProbeFunc(inventoryFn, inventoryListing) {
-		return inventoryFn(base, key, c)
+func inventoryListing(ctx context.Context, base, key string, c *http.Client) ([]any, []string, error) {
+	if inventoryFn != nil {
+		return inventoryFn(ctx, base, key, c)
 	}
-	return inventoryListingContextImpl(ctx, base, key, c)
+	return inventoryDirect(ctx, base, key, c)
 }
 
-func inventoryListingContextImpl(ctx context.Context, base, key string, c *http.Client) ([]any, []string, error) {
+// inventoryDirect is the real listing fetch; a test stub may call it to wrap
+// the real reader without re-entering itself.
+func inventoryDirect(ctx context.Context, base, key string, c *http.Client) ([]any, []string, error) {
 	if c == nil {
 		c = probeClient()
 	}
@@ -494,18 +480,10 @@ const noInference = "cannot determine protocol without inference"
 // error guesses. The status is the refusal's own when the endpoint answered —
 // a rejected key's 401, so the caller can refuse without inference — and 0
 // only when nothing answered (#374).
-func dialectAuto(base, key, model string) (string, string, int) {
-	return dialectAutoContextImpl(context.Background(), base, key, model)
-}
-
-func dialectAutoContext(ctx context.Context, base, key, model string) (string, string, int) {
-	if !sameProbeFunc(dialectAutoFn, dialectAuto) {
-		return dialectAutoFn(base, key, model)
+func dialectAuto(ctx context.Context, base, key, model string) (string, string, int) {
+	if dialectAutoFn != nil {
+		return dialectAutoFn(ctx, base, key, model)
 	}
-	return dialectAutoContextImpl(ctx, base, key, model)
-}
-
-func dialectAutoContextImpl(ctx context.Context, base, key, model string) (string, string, int) {
 	data, err := fetchListingContext(ctx, base, key, probeClient(), probeTimeout)
 	if err != nil {
 		status := 0
@@ -618,18 +596,10 @@ func hi() []any { return []any{map[string]any{"role": "user", "content": "hi"}} 
 // stops at the first such answer and its note becomes the verdict's (#375). No
 // thinking field on the Anthropic probe: dialect and thinking support are
 // separate axes.
-func dialectOf(base, key, model string, bounded bool) (string, string, int) {
-	return dialectOfContextImpl(context.Background(), base, key, model, bounded)
-}
-
-func dialectOfContext(ctx context.Context, base, key, model string, bounded bool) (string, string, int) {
-	if !sameProbeFunc(dialectOfFn, dialectOf) {
-		return dialectOfFn(base, key, model, bounded)
+func dialectOf(ctx context.Context, base, key, model string, bounded bool) (string, string, int) {
+	if dialectOfFn != nil {
+		return dialectOfFn(ctx, base, key, model, bounded)
 	}
-	return dialectOfContextImpl(ctx, base, key, model, bounded)
-}
-
-func dialectOfContextImpl(ctx context.Context, base, key, model string, bounded bool) (string, string, int) {
 	var seen []int
 	var notes []string
 	// When any higher-priority dialect had a transport failure (status 0, no
@@ -643,7 +613,7 @@ func dialectOfContextImpl(ctx context.Context, base, key, model string, bounded 
 		return 200
 	}
 
-	status, first := postImplContext(ctx, ctxwindow.APIURL(base, "/v1/messages"),
+	status, first := postImpl(ctx, ctxwindow.APIURL(base, "/v1/messages"),
 		map[string]any{"model": model, "max_tokens": 8, "tools": toolAnthropic, "messages": hi()},
 		anthropicHeaders(key))
 	if status == 200 {
@@ -659,7 +629,7 @@ func dialectOfContextImpl(ctx context.Context, base, key, model string, bounded 
 	if bounded {
 		resp["max_output_tokens"] = 16
 	}
-	status, note := postImplContext(ctx, ctxwindow.APIURL(base, "/v1/responses"), resp, bearer(key))
+	status, note := postImpl(ctx, ctxwindow.APIURL(base, "/v1/responses"), resp, bearer(key))
 	if status == 200 {
 		return "responses", "", fallbackStatus()
 	}
@@ -668,7 +638,7 @@ func dialectOfContextImpl(ctx context.Context, base, key, model string, bounded 
 		return "unusable", ordjson.TruncRunes(note, 150), status
 	}
 
-	status, note = postImplContext(ctx, ctxwindow.APIURL(base, "/v1/chat/completions"),
+	status, note = postImpl(ctx, ctxwindow.APIURL(base, "/v1/chat/completions"),
 		map[string]any{"model": model, "max_tokens": 8, "tools": toolChat,
 			"reasoning_effort": "low", "messages": hi()}, bearer(key))
 	if status == 200 {
@@ -681,7 +651,7 @@ func dialectOfContextImpl(ctx context.Context, base, key, model string, bounded 
 
 	// Rejecting reasoning_effort is not a reason to drop a model: the translator
 	// can strip it.
-	status, noteNR := postImplContext(ctx, ctxwindow.APIURL(base, "/v1/chat/completions"),
+	status, noteNR := postImpl(ctx, ctxwindow.APIURL(base, "/v1/chat/completions"),
 		map[string]any{"model": model, "max_tokens": 8, "tools": toolChat, "messages": hi()}, bearer(key))
 	if status == 200 {
 		return "chat-noreason", "", fallbackStatus()
@@ -727,18 +697,10 @@ func dialectOfContextImpl(ctx context.Context, base, key, model string, bounded 
 // own error. max_tokens MUST stay ccMaxTokens (the question is whether the model
 // rejects what Claude Code will really send); a stop sequence bounds the
 // generation of a model that accepts it, since a metered gateway bills those tokens.
-func outputCap(base, key, model, dialect string) *int {
-	return outputCapContextImpl(context.Background(), base, key, model, dialect)
-}
-
-func outputCapContext(ctx context.Context, base, key, model, dialect string) *int {
-	if !sameProbeFunc(outputCapFn, outputCap) {
-		return outputCapFn(base, key, model, dialect)
+func outputCap(ctx context.Context, base, key, model, dialect string) *int {
+	if outputCapFn != nil {
+		return outputCapFn(ctx, base, key, model, dialect)
 	}
-	return outputCapContextImpl(ctx, base, key, model, dialect)
-}
-
-func outputCapContextImpl(ctx context.Context, base, key, model, dialect string) *int {
 	if dialect == "responses" || dialect == "unusable" {
 		return nil // /responses uses max_output_tokens, which gateways reject
 	}
@@ -748,7 +710,7 @@ func outputCapContextImpl(ctx context.Context, base, key, model, dialect string)
 	}
 	body := map[string]any{"model": model, "max_tokens": ccMaxTokens, "messages": hi(),
 		stopKey: []any{"\n\n"}}
-	status, note := postImplContext(ctx, ctxwindow.APIURL(base, path), body, hdr)
+	status, note := postImpl(ctx, ctxwindow.APIURL(base, path), body, hdr)
 	if status == 200 {
 		return nil
 	}
@@ -763,18 +725,10 @@ func outputCapContextImpl(ctx context.Context, base, key, model, dialect string)
 // reasonsByDefault is true only when unrequested thinking can also be disabled
 // safely (kimi-k3 pathology, 2026-08-16): always-thinking models reject the
 // control and must retain native behavior. Any probe failure answers false.
-func reasonsByDefault(base, key, model string) bool {
-	return reasonsByDefaultContextImpl(context.Background(), base, key, model)
-}
-
-func reasonsByDefaultContext(ctx context.Context, base, key, model string) bool {
-	if !sameProbeFunc(reasonsFn, reasonsByDefault) {
-		return reasonsFn(base, key, model)
+func reasonsByDefault(ctx context.Context, base, key, model string) bool {
+	if reasonsFn != nil {
+		return reasonsFn(ctx, base, key, model)
 	}
-	return reasonsByDefaultContextImpl(ctx, base, key, model)
-}
-
-func reasonsByDefaultContextImpl(ctx context.Context, base, key, model string) bool {
 	headers := anthropicHeaders(key)
 	request := map[string]any{"model": model, "max_tokens": 512, "messages": hi()}
 	body := postJSONContext(ctx, ctxwindow.APIURL(base, "/v1/messages"), request, headers)
@@ -800,18 +754,10 @@ func reasonsByDefaultContextImpl(ctx context.Context, base, key, model string) b
 // (the same id on two independent responses). Any probe failure answers false,
 // and an id that is not a string is a shaky reading too: comparing two decoded
 // JSON objects with == panics.
-func recyclesToolIDs(base, key, model string) bool {
-	return recyclesToolIDsContextImpl(context.Background(), base, key, model)
-}
-
-func recyclesToolIDsContext(ctx context.Context, base, key, model string) bool {
-	if !sameProbeFunc(recyclesFn, recyclesToolIDs) {
-		return recyclesFn(base, key, model)
+func recyclesToolIDs(ctx context.Context, base, key, model string) bool {
+	if recyclesFn != nil {
+		return recyclesFn(ctx, base, key, model)
 	}
-	return recyclesToolIDsContextImpl(ctx, base, key, model)
-}
-
-func recyclesToolIDsContextImpl(ctx context.Context, base, key, model string) bool {
 	var seen [2]string
 	for i := range seen {
 		body := postJSONContext(ctx, ctxwindow.APIURL(base, "/v1/messages"),

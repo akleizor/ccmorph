@@ -96,7 +96,7 @@ func TestProbesDialTheGatewayThroughTheProfileProxy(t *testing.T) {
 	dials := recordDials(t, fixedProbeClient(t).Transport.(*http.Transport))
 	swap(t, &probeVia, &url.URL{Scheme: "http", Host: "bridge.invalid:3128"})
 
-	inventoryListing("http://gateway.lan:8443", "k", nil)
+	inventoryListing(context.Background(), "http://gateway.lan:8443", "k", nil)
 	onlyDial(t, dials, "bridge.invalid:3128")
 }
 
@@ -107,7 +107,7 @@ func TestProbesNeverSendALoopbackBaseThroughTheProfileProxy(t *testing.T) {
 	dials := recordDials(t, fixedProbeClient(t).Transport.(*http.Transport))
 	swap(t, &probeVia, &url.URL{Scheme: "http", Host: "bridge.invalid:3128"})
 
-	inventoryListing("http://127.0.0.1:4000", "k", nil)
+	inventoryListing(context.Background(), "http://127.0.0.1:4000", "k", nil)
 	onlyDial(t, dials, "127.0.0.1:4000")
 }
 
@@ -126,7 +126,7 @@ func TestProbesTakeTheProfileProxyOverInheritedNoProxy(t *testing.T) {
 			dials := recordDials(t, fixedProbeClient(t).Transport.(*http.Transport))
 			swap(t, &probeVia, &url.URL{Scheme: "http", Host: "bridge.invalid:3128"})
 
-			inventoryListing(c.target, "k", nil)
+			inventoryListing(context.Background(), c.target, "k", nil)
 			onlyDial(t, dials, "bridge.invalid:3128")
 		})
 	}

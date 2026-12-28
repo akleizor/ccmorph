@@ -252,7 +252,7 @@ def test_ticket_budget_launch_refuses_invalid_pair(tmp_path, gateway, remaining,
 
 @pytest.mark.parametrize("route,reason", [("router", "agent router"), ("edge", "Remote Control"),
                                            ("native", "shim-fronted"), ("cold", "no known dialect"),
-                                           ("provider", "shim-fronted"), ("custom", "custom shim")])
+                                           ("provider", "shim-fronted")])
 def test_ticket_budget_launch_refuses_unguarded_path(tmp_path, gateway, route, reason):
     server, hits = gateway
     box = setup_box(tmp_path, server)
@@ -265,9 +265,6 @@ def test_ticket_budget_launch_refuses_unguarded_path(tmp_path, gateway, route, r
         box.conf("gw", f"type=apikey\napi_key={KEY}\n")
     elif route == "provider":
         box.conf("gw", "type=provider\nprovider=agy\n")
-    elif route == "custom":
-        with (box.state / "gw.conf").open("a") as conf:
-            conf.write("env.CCMORPH_SHIM_HOOKS=/bin/false\n")
     else:
         server.models = [{"id": "m-wire"}]
     result = box.run("run", "gw")
