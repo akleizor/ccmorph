@@ -952,7 +952,8 @@ func TestMain(m *testing.M) {
 	// guards refuse to run unless paths.StateDir() is exactly that root. A
 	// test that wants another root still sets its own, because its t.Setenv
 	// runs after this.
-	root, err := os.MkdirTemp("", "ccmorph-test-state-")
+	incomingHome, _ := os.UserHomeDir()
+	root, err := privateTempDir(incomingHome, "ccmorph-test-state-")
 	if err != nil {
 		panic(err)
 	}
@@ -969,6 +970,7 @@ func TestMain(m *testing.M) {
 	// (harnessHomeVouched), never from an environment pair or a file under
 	// the incoming home; helpers hand a home down with vouchHome.
 	pinnedHome := ""
+	pinnedTmp := ""
 	if !harnessHomeVouched() {
 		os.Unsetenv("CCMORPH_TEST_HOME")
 		os.Unsetenv("CCMORPH_TEST_HOME_NONCE")
@@ -982,15 +984,26 @@ func TestMain(m *testing.M) {
 			name, value, _ := strings.Cut(kv, "=")
 			os.Setenv(name, value)
 		}
-		pinnedHome, err = os.MkdirTemp("", "ccmorph-home.")
+		pinnedHome, err = privateTempDir(incomingHome, "ccmorph-home.")
 		if err != nil {
 			panic(err)
 		}
 		os.Setenv("HOME", pinnedHome)
+		// Pin TMPDIR outside the incoming home too: t.TempDir and child
+		// helpers derive scratch from it, and a runner's TMPDIR can sit
+		// inside the home this harness shields fixtures from.
+		pinnedTmp, err = privateTempDir(incomingHome, "ccmorph-tmp.")
+		if err != nil {
+			panic(err)
+		}
+		os.Setenv("TMPDIR", pinnedTmp)
 	}
 	rc := m.Run()
 	if pinnedHome != "" {
 		os.RemoveAll(pinnedHome)
+	}
+	if pinnedTmp != "" {
+		os.RemoveAll(pinnedTmp)
 	}
 	os.Exit(rc)
 }
