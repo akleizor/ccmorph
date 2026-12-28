@@ -66,10 +66,10 @@ func appendTurnSuffix(prompt, footer, choiceNote, jsonSchema string) string {
 	return prompt
 }
 
-func (r *acpRunner) bestSessionLocked(fp [32]byte, msgHashes [][32]byte, needTag bool) *cachedSession {
+func (r *acpRunner) bestSessionLocked(fp [32]byte, msgHashes [][32]byte, needTag bool, wantTag string) *cachedSession {
 	var best *cachedSession
 	for _, s := range r.sessions {
-		if s.fp != fp || (needTag && s.toolTag == "") || len(s.msgHashes) == 0 || len(s.msgHashes) >= len(msgHashes) {
+		if s.fp != fp || (needTag && s.toolTag == "") || (wantTag != "" && s.toolTag != wantTag) || len(s.msgHashes) == 0 || len(s.msgHashes) >= len(msgHashes) {
 			continue
 		}
 		if !slices.Equal(s.msgHashes, msgHashes[:len(s.msgHashes)]) {
@@ -85,16 +85,16 @@ func (r *acpRunner) bestSessionLocked(fp [32]byte, msgHashes [][32]byte, needTag
 func (r *acpRunner) preferredToolTag(fp [32]byte, msgHashes [][32]byte) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if best := r.bestSessionLocked(fp, msgHashes, true); best != nil {
+	if best := r.bestSessionLocked(fp, msgHashes, true, ""); best != nil {
 		return best.toolTag
 	}
 	return ""
 }
 
-func (r *acpRunner) claimSession(fp [32]byte, msgHashes [][32]byte) *cachedSession {
+func (r *acpRunner) claimSession(fp [32]byte, msgHashes [][32]byte, wantTag string) *cachedSession {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if best := r.bestSessionLocked(fp, msgHashes, false); best != nil {
+	if best := r.bestSessionLocked(fp, msgHashes, false, wantTag); best != nil {
 		delete(r.sessions, best.sessionID)
 		return best
 	}
@@ -236,13 +236,22 @@ func (r *acpRunner) run(ctx context.Context, agy string, in acpTurnInput, hooks 
 	return Result{}, errACPWorkerGone
 }
 
-func (r *acpRunner) prepareSession(ctx context.Context, c *acpClient, in acpTurnInput) (sid, prompt string, media []mediaAttachment, continued, needModel, needEffort bool, err error) {
-	if prev := r.claimSession(in.fp, in.msgHashes); prev != nil {
-		var dm []mediaAttachment
-		dp, _, _ := flattenMessageSlice(in.messages[len(prev.msgHashes):], &dm, toolNamesByUseID(in.messages[:len(prev.msgHashes)]), true, true)
-		dp = appendTurnSuffix(dp, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
-		if (dp != "" || len(dm) > 0) && len(dp) <= acpMaxPromptBytes {
-			return prev.sessionID, dp, dm, true, false, prev.effort != in.effort, nil
+type sessionLease struct {
+	id, prompt            string
+	media                 []mediaAttachment
+	needModel, needEffort bool
+}
+
+func (r *acpRunner) openSessionLease(ctx context.Context, c *acpClient, in acpTurnInput) (sessionLease, error) {
+	if prev := r.claimSession(in.fp, in.msgHashes, in.toolTag); prev != nil {
+		// Cannot clear a previously set effort back to default on an existing session.
+		if !(prev.effort != "" && in.effort == "") {
+			var dm []mediaAttachment
+			dp, _, _ := flattenMessageSlice(in.messages[len(prev.msgHashes):], &dm, toolNamesByUseID(in.messages[:len(prev.msgHashes)]), true, true)
+			dp = appendTurnSuffix(dp, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
+			if (dp != "" || len(dm) > 0) && len(dp) <= acpMaxPromptBytes {
+				return sessionLease{id: prev.sessionID, prompt: dp, media: dm, needEffort: prev.effort != in.effort}, nil
+			}
 		}
 		c.closeSession(context.Background(), prev.sessionID)
 	}
@@ -265,41 +274,46 @@ func (r *acpRunner) prepareSession(ctx context.Context, c *acpClient, in acpTurn
 	}
 	if len(prompt) > acpMaxPromptBytes {
 		if !seeded && len(in.messages) > 1 {
-			return "", "", nil, false, false, false, fmt.Errorf("prompt is too long: %d tokens > %d maximum", (len(prompt)+3)/4, acpMaxPromptBytes/4)
+			return sessionLease{}, fmt.Errorf("prompt is too long: %d tokens > %d maximum", (len(prompt)+3)/4, acpMaxPromptBytes/4)
 		}
-		return "", "", nil, false, false, false, fmt.Errorf("single turn or tool definitions exceed agy limit (%d bytes > %d bytes)", len(prompt), acpMaxPromptBytes)
+		return sessionLease{}, fmt.Errorf("single turn or tool definitions exceed agy limit (%d bytes > %d bytes)", len(prompt), acpMaxPromptBytes)
 	}
-	sid, err = c.newSession(ctx, in.workDir, sysAppend)
-	return sid, prompt, media, false, true, true, err
+	sid, err := c.newSession(ctx, in.workDir, sysAppend)
+	if err != nil {
+		return sessionLease{}, err
+	}
+	return sessionLease{id: sid, prompt: prompt, media: media, needModel: true, needEffort: true}, nil
 }
 
 func (r *acpRunner) runOnClient(ctx context.Context, c *acpClient, in acpTurnInput, hooks turnHooks, finalize func(Result) ([32]byte, bool)) (Result, *cachedSession, error) {
-	sessionID, prompt, media, continued, needModel, needEffort, err := r.prepareSession(ctx, c, in)
+	lease, err := r.openSessionLease(ctx, c, in)
 	if err != nil {
 		return Result{}, nil, err
 	}
-	if needModel {
-		if err := c.setModel(ctx, sessionID, in.model); err != nil {
-			c.closeSession(context.Background(), sessionID)
+	committed := false
+	defer func() {
+		if !committed {
+			c.closeSession(context.Background(), lease.id)
+		}
+	}()
+
+	if lease.needModel {
+		if err := c.setModel(ctx, lease.id, in.model); err != nil {
 			return Result{}, nil, err
 		}
 	}
-	if needEffort {
-		if err := c.setEffort(ctx, sessionID, in.model, in.effort); err != nil {
-			c.closeSession(context.Background(), sessionID)
+	if lease.needEffort {
+		if err := c.setEffort(ctx, lease.id, in.model, in.effort); err != nil {
 			return Result{}, nil, err
 		}
 	}
 
 	q := newEventQueue()
-	hooks.onStop = func() { c.cancelSession(sessionID) }
+	hooks.onStop = func() { c.cancelSession(lease.id) }
 	raw, err := c.roundTrip(ctx, "session/prompt", map[string]any{
-		"sessionId": sessionID, "prompt": acpPromptBlocks(prompt, media),
-	}, sessionID, q, hooks)
+		"sessionId": lease.id, "prompt": acpPromptBlocks(lease.prompt, lease.media),
+	}, lease.id, q, hooks)
 	if err != nil {
-		if continued {
-			c.closeSession(context.Background(), sessionID)
-		}
 		return Result{}, nil, err
 	}
 
@@ -310,7 +324,7 @@ func (r *acpRunner) runOnClient(ctx context.Context, c *acpClient, in acpTurnInp
 	_ = json.Unmarshal(raw, &pr)
 	inTok, outTok, cacheRead, cacheCreate, thoughtTok := normalizeACPUsage(pr.Usage, q.used)
 	res := Result{
-		ConversationID: sessionID, Status: "SUCCESS", StopReason: pr.StopReason,
+		ConversationID: lease.id, Status: "SUCCESS", StopReason: pr.StopReason,
 		Thought: q.thought.String(), Response: q.response.String(), ContextWindow: q.size,
 	}
 	res.Usage.InputTokens, res.Usage.OutputTokens = inTok, outTok
@@ -318,10 +332,10 @@ func (r *acpRunner) runOnClient(ctx context.Context, c *acpClient, in acpTurnInp
 
 	if finalize != nil {
 		if digest, ok := finalize(res); ok && res.StopReason != "max_tokens" && res.StopReason != "cancelled" {
+			committed = true
 			hashes := append(slices.Clone(in.msgHashes), digest)
-			return res, &cachedSession{sessionID: sessionID, fp: in.fp, effort: in.effort, toolTag: in.toolTag, msgHashes: hashes}, nil
+			return res, &cachedSession{sessionID: lease.id, fp: in.fp, effort: in.effort, toolTag: in.toolTag, msgHashes: hashes}, nil
 		}
 	}
-	c.closeSession(context.Background(), sessionID)
 	return res, nil, nil
 }

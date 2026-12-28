@@ -9,6 +9,7 @@ import (
 )
 
 func TestACPChildDoesNotInheritCallerCredentialsOrClaudeState(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("ANTHROPIC_API_KEY", "sk-caller-leak")
 	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "oauth-caller-leak")
 	t.Setenv("AWS_BEARER_TOKEN_BEDROCK", "aws-caller-leak")

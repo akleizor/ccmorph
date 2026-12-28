@@ -439,7 +439,7 @@ func (c *acpClient) handleStdoutLine(line []byte) {
 		return
 	}
 	if msg.Method != "" && rawJSONSet(msg.ID) {
-		idCopy, paramsCopy, method := bytes.Clone(msg.ID), bytes.Clone(msg.Params), msg.Method
+		idCopy, paramsCopy, method := json.RawMessage(bytes.Clone(msg.ID)), json.RawMessage(bytes.Clone(msg.Params)), msg.Method
 		c.sendWG.Add(1)
 		go func() {
 			defer c.sendWG.Done()
@@ -620,21 +620,20 @@ func (c *acpClient) roundTrip(ctx context.Context, method string, params any, se
 		case <-ctx.Done():
 			unregister()
 			if method == "session/prompt" && sessionID != "" {
-				keepPending = c.cancelPrompt(ctx, sessionID, id, ch)
-			}
-			if !keepPending && c.dead && errors.Is(c.termErr, errACPCancelHung) {
-				return nil, c.termErr
+				var cancelErr error
+				keepPending, cancelErr = c.cancelPrompt(ctx, sessionID, id, ch)
+				return nil, cancelErr
 			}
 			return nil, ctx.Err()
 		}
 	}
 }
 
-func (c *acpClient) cancelPrompt(ctx context.Context, sessionID string, id int, ch <-chan acpRPCResult) bool {
+func (c *acpClient) cancelPrompt(ctx context.Context, sessionID string, id int, ch <-chan acpRPCResult) (bool, error) {
 	c.cancelSession(sessionID)
 	select {
 	case <-ch:
-		return false
+		return false, ctx.Err()
 	case <-time.After(acpCancelGrace):
 		if c.active.Load() > 1 {
 			c.sendWG.Add(1)
@@ -648,10 +647,11 @@ func (c *acpClient) cancelPrompt(ctx context.Context, sessionID string, id int, 
 				<-ch
 				c.closeSession(context.Background(), sessionID)
 			}()
-			return true
+			return true, ctx.Err()
 		}
-		c.markDead(fmt.Errorf("%w: %w", errACPCancelHung, ctx.Err()))
-		return false
+		hungErr := fmt.Errorf("%w: %w", errACPCancelHung, ctx.Err())
+		c.markDead(hungErr)
+		return false, hungErr
 	}
 }
 

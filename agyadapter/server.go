@@ -83,10 +83,11 @@ func (s *Server) BeginShutdown()              { s.runner.shuttingDown.Store(true
 func (s *Server) Close()                      { s.runner.closeAll() }
 
 func (s *Server) Activity() (inFlight int64, lastActive time.Time) {
+	inFlight = s.inFlight.Load()
 	if ns := s.lastActive.Load(); ns > 0 {
 		lastActive = time.Unix(0, ns)
 	}
-	return s.inFlight.Load(), lastActive
+	return inFlight, lastActive
 }
 
 func (s *Server) effortVariantBaseLocked(model string) (string, bool) {
@@ -120,7 +121,8 @@ func (s *Server) recordContextWindow(model string, size int) {
 }
 
 func (s *Server) applyContextWindowsLocked(rows []Model) []Model {
-	out := append([]Model(nil), rows...)
+	out := make([]Model, len(rows))
+	copy(out, rows)
 	for i := range out {
 		if w := s.modelWindows[out[i].ID]; w > 0 {
 			out[i].ContextWindow = w

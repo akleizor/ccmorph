@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 type toolDef struct {
@@ -237,10 +238,10 @@ type responseParser struct {
 	maxHold                            int
 	inTag, stopped, droppedUnclosedTag bool
 
-	buf                string
-	tagBuf             []byte
-	pos, depth         int
-	inStr, esc, jsonOK bool
+	buf                             string
+	tagBuf                          []byte
+	pos, depth                      int
+	inStr, esc, jsonChecked, jsonOK bool
 }
 
 func newResponseParser(tag string, allowed map[string]bool, stops []string) *responseParser {
@@ -258,18 +259,19 @@ func newResponseParser(tag string, allowed map[string]bool, stops []string) *res
 }
 
 func (p *responseParser) resetTag() {
-	p.inTag, p.tagBuf, p.pos, p.depth, p.inStr, p.esc, p.jsonOK = false, p.tagBuf[:0], 0, 0, false, false, false
+	p.inTag, p.tagBuf, p.pos, p.depth, p.inStr, p.esc, p.jsonChecked, p.jsonOK = false, p.tagBuf[:0], 0, 0, false, false, false, false
 }
 
 func (p *responseParser) scanCloseTag() int {
 	b, closeB := p.tagBuf, []byte(p.closeTag)
-	if p.pos == 0 {
+	if !p.jsonChecked {
 		for p.pos < len(b) && strings.IndexByte(" \t\n\r", b[p.pos]) >= 0 {
 			p.pos++
 		}
 		if p.pos == len(b) {
 			return -1
 		}
+		p.jsonChecked = true
 		p.jsonOK = b[p.pos] == '{'
 	}
 	for p.jsonOK && p.pos < len(b) {
@@ -384,6 +386,12 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 			return
 		}
 		safe := len(p.buf) - p.maxHold
+		for safe > 0 && !utf8.RuneStart(p.buf[safe]) {
+			safe--
+		}
+		if safe == 0 {
+			return
+		}
 		p.emitLiteral(p.buf[:safe], emit)
 		p.buf = p.buf[safe:]
 		return

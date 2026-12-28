@@ -43,8 +43,8 @@ func TestACPInMemorySessionContinuationAndPermissionDenial(t *testing.T) {
 	if got := strings.Count(rpcLog, `"method":"session/new"`); got != 1 {
 		t.Fatalf("expected 1 session/new across continued turns, got %d:\n%s", got, rpcLog)
 	}
-	if !strings.Contains(rpcLog, `"optionId":"deny"`) {
-		t.Fatalf("expected permission denial reply in RPC log:\n%s", rpcLog)
+	if !strings.Contains(rpcLog, `"id":99`) || !strings.Contains(rpcLog, `"optionId":"deny"`) {
+		t.Fatalf("expected permission denial reply with numeric id 99 in RPC log:\n%s", rpcLog)
 	}
 }
 

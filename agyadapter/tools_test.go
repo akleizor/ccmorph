@@ -148,3 +148,42 @@ func TestStripJSONCodeFence(t *testing.T) {
 		t.Fatalf("non-json fence modified: %q", stripJSONCodeFence(raw))
 	}
 }
+
+func TestResponseParserPreservesUTF8AndNewlineAfterOpenTag(t *testing.T) {
+	t.Parallel()
+	// 1. Multi-byte UTF-8 with stop sequence must never emit split rune fragments.
+	p := newResponseParser("", nil, []string{"END"})
+	var chunks []string
+	emit := func(ev parsedEvent) {
+		if ev.kind == parsedEventText {
+			chunks = append(chunks, ev.text)
+		}
+	}
+	p.feed("你好世界", emit)
+	p.finish(emit, false)
+	for _, c := range chunks {
+		if strings.ContainsRune(c, '\uFFFD') || c != strings.ToValidUTF8(c, "") {
+			t.Fatalf("emitted split UTF-8 chunk: %q", c)
+		}
+	}
+	if strings.Join(chunks, "") != "你好世界" {
+		t.Fatalf("joined UTF-8 = %q", strings.Join(chunks, ""))
+	}
+
+	// 2. Chunk ending right after "<tag>\n" must stay in JSON-string-aware mode.
+	tag := "ccmorph_tool_call_cafe1234"
+	open, closeT := "<"+tag+">", "</"+tag+">"
+	p2 := newResponseParser(tag, map[string]bool{"Write": true}, nil)
+	var calls []toolCall
+	emit2 := func(ev parsedEvent) {
+		if ev.kind == parsedEventTool {
+			calls = append(calls, ev.call)
+		}
+	}
+	p2.feed(open+"\n", emit2)
+	p2.feed(`{"name":"Write","input":{"body":"inner `+closeT+` text"}}`+closeT, emit2)
+	p2.finish(emit2, false)
+	if len(calls) != 1 || !strings.Contains(string(calls[0].Input), closeT) {
+		t.Fatalf("newline-split tag call = %+v", calls)
+	}
+}

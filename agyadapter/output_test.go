@@ -31,7 +31,7 @@ func TestTurnOutputBatchAndStreamParity(t *testing.T) {
 	// 1. Batch with disableParallel=true drops second tool call & post-tool whitespace.
 	batch := newTurnOutput(nil, false, "msg_1", "claude-sonnet-5-5", tag, allowed, nil, true, true, false)
 	bStop, bSeq := batch.finishBlocks(res)
-	bDigest, bRec := batch.digest()
+	_, bRec := batch.digest()
 	if bStop != "tool_use" || bSeq != nil || bRec {
 		t.Fatalf("batch stop=(%q,%v) recordable=%v", bStop, bSeq, bRec)
 	}
@@ -49,18 +49,35 @@ func TestTurnOutputBatchAndStreamParity(t *testing.T) {
 	}
 	sStop, sSeq := stream.finishBlocks(res)
 	stream.finishStream(res, sStop, sSeq)
-	sDigest, sRec := stream.digest()
+	_, sRec := stream.digest()
 	if sStop != bStop || sSeq != bSeq || sRec != bRec || len(stream.blocks) != len(batch.blocks) {
 		t.Fatalf("stream mismatch: stop=(%q,%v) rec=%v blocks=%d", sStop, sSeq, sRec, len(stream.blocks))
 	}
-	if sDigest != bDigest {
-		// Tool IDs are random per call, so verify types & names match instead of raw digest when tool_use present.
-		if stream.blocks[0]["type"] != "thinking" || stream.blocks[1]["type"] != "text" || stream.blocks[2]["name"] != "Read" {
-			t.Fatalf("stream block shape mismatch: %+v", stream.blocks)
-		}
+	if stream.blocks[0]["thinking"] != batch.blocks[0]["thinking"] ||
+		stream.blocks[1]["text"] != batch.blocks[1]["text"] ||
+		stream.blocks[2]["name"] != batch.blocks[2]["name"] ||
+		string(stream.blocks[2]["input"].(json.RawMessage)) != string(batch.blocks[2]["input"].(json.RawMessage)) {
+		t.Fatalf("stream vs batch content mismatch:\nstream=%+v\nbatch=%+v", stream.blocks, batch.blocks)
 	}
 	sse := rec.Body.String()
-	for _, want := range []string{"thinking_delta", "signature_delta", "input_json_delta", `"stop_reason":"tool_use"`, "event: message_stop"} {
+	var sseText strings.Builder
+	for _, line := range strings.Split(sse, "\n") {
+		if raw, ok := strings.CutPrefix(line, "data: "); ok {
+			var ev struct {
+				Delta struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"delta"`
+			}
+			if json.Unmarshal([]byte(raw), &ev) == nil && ev.Delta.Type == "text_delta" {
+				sseText.WriteString(ev.Delta.Text)
+			}
+		}
+	}
+	if sseText.String() != "Checking files.\n" {
+		t.Fatalf("reconstructed SSE text = %q, want %q", sseText.String(), "Checking files.\n")
+	}
+	for _, want := range []string{"thinking_delta", "signature_delta", "input_json_delta", `{\"path\":\"a.go\"}`, `"stop_reason":"tool_use"`, "event: message_stop"} {
 		if !strings.Contains(sse, want) {
 			t.Fatalf("SSE missing %q:\n%s", want, sse)
 		}
