@@ -7,6 +7,13 @@
 
 ## Unreleased
 
+## v0.6.74 — 2026-12-28
+
+- **Native Go HTTP probes & fetches**: replace all external `curl` subprocess calls in `util/{reach,fetch,token}.go` with in-process Go `net/http` (`util/nativehttp.go`) backed by `netroute.Resolve` and `netroute.ExtraCAs` (supporting corporate extra CAs for HTTPS proxies), and migrate Go, Python, and Zsh suites to loopback HTTP/TLS stubs (#2206).
+- **Single daemon lease client for Remote Control**: extract shared `util/daemonclient.go` from `cli/daemon.go`, cut `rc/` over to single-daemon leases, and remove per-profile RC sidecar lifecycle code (`rc/sidecar*.go`) (#2204).
+- **Layered `agyadapter` formalization & review fixes**: split monolithic `acp.go` and `agyadapter.go` into focused files (`auth.go`, `transport.go`, `session.go`, `prompt.go`, `tools.go`, `output.go`, `server.go`, `serve.go`), unify streaming SSE and batch output into one `turnOutput` state machine, formalize `sessionLease` with deferred cleanup, preserve JSON-RPC reply IDs and empty `data:[]` listings, fix cancellation/activity races, and keep `responseParser` UTF-8 and chunk-boundary safe (#2215, #2216).
+- **Dead-code & adapter cleanup, daemon staleness & doctor fixes**: drop dead code, legacy migrations, old `~/.mitmproxy` CA import, layout-lock guards, and `CCMORPH_SHIM_HOOKS` subprocess shims (#2197, #2201); recognize interpreter-hosted adapters in `doctor` (#2202); and surface daemon binary staleness in `doctor` and `sessions` (#2209).
+
 ## v0.6.73 — 2026-12-28
 
 - **Preserve 1h cache TTL for Claude models on gateways**: skip `portableCacheMarkers` rewriting when the resolved wire model is a Claude model (`claude-*` or bare Anthropic tier alias), restoring explicit `1h` prompt-cache writes on multi-model gateways while keeping portable markers for non-Claude models and Claude→non-Claude `model_map` targets (#2193, #2196).
