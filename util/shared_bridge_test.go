@@ -16,47 +16,66 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
-// bridgeProc starts a stand-in for a bridge: a sleeper whose argv carries the
-// rendered config path, as cliproxyapi's -config argument does, so the
-// ownership check reads it as ours.
+// bridgeProc starts a stand-in for a bridge: a shell blocked on a pipe whose
+// argv carries the rendered config path, as cliproxyapi's -config argument
+// does, so the ownership check reads it as ours. It returns only after the
+// child writes to a pipe from its new image, so exec has published the argv
+// without polling or a wall-clock deadline.
 func bridgeProc(t *testing.T, tmp string) *exec.Cmd {
 	t.Helper()
 	if err := os.MkdirAll(tmp, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("sleep", "60")
-	cmd.Args[0] = filepath.Join(tmp, "config.yaml")
-	if err := cmd.Start(); err != nil {
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
 		t.Fatal(err)
 	}
-	go cmd.Wait()
-	t.Cleanup(func() { cmd.Process.Kill() })
-	// The kernel read can answer two transient ways for the pid just started,
-	// and production treats both as alive and retries: doubt — the read could
-	// not answer at all, which answers() reads as alive (#409) — and the
-	// fork/exec publish window, where the pid exists and has not exec'd the
-	// bridge yet, so the read answers with the argv the child still carries
-	// from its parent, certainly not ours for the microseconds before exec
-	// publishes it. Production never reads a bridge it just started inside
-	// that window; the fake bridge reads it immediately, so it waits through
-	// both under a small deadline. It fails only on an answer that outlasts
-	// them: owns() still says certainly-not-ours at the deadline — the one
-	// answer that means this fake bridge really is not ours (#867).
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		yours, known := owns("", cmd.Process.Pid, tmp)
-		if yours {
-			break
-		}
-		if time.Now().After(deadline) {
-			if known {
-				t.Fatalf("the fake bridge (pid %d, tmp %s) must read as ours", cmd.Process.Pid, tmp)
-			}
-			break // doubt throughout: a read that never answered is not fatal here either
-		}
-		time.Sleep(10 * time.Millisecond)
+	holdR, holdW, err := os.Pipe()
+	if err != nil {
+		readyR.Close()
+		readyW.Close()
+		t.Fatal(err)
 	}
-	return cmd
+	cmd := exec.Command("sh", "-c", `printf r >&3; read x`)
+	cmd.Args[0] = filepath.Join(tmp, "config.yaml")
+	cmd.Stdin = holdR
+	cmd.ExtraFiles = []*os.File{readyW}
+	if err := cmd.Start(); err != nil {
+		readyR.Close()
+		readyW.Close()
+		holdR.Close()
+		holdW.Close()
+		t.Fatal(err)
+	}
+	readyW.Close()
+	go cmd.Wait()
+	t.Cleanup(func() {
+		cmd.Process.Kill()
+		holdR.Close()
+		holdW.Close()
+		readyR.Close()
+	})
+	var ready [1]byte
+	if _, err := io.ReadFull(readyR, ready[:]); err != nil {
+		t.Fatalf("the fake bridge (pid %d, tmp %s) exited before it exec'd: %v", cmd.Process.Pid, tmp, err)
+	}
+	readyR.Close()
+	// The kernel read can still answer transiently — doubt, or an injected
+	// parent argv before exec — and production treats both as alive and
+	// retries (#409, #867). Retry the ownership check without sleeping; the
+	// pipe already closed the real exec window, so only an injected transient
+	// remains, and a persistent certainly-not-ours answer is a broken fixture.
+	var yours, known bool
+	for i := 0; i < 20; i++ {
+		yours, known = owns("", cmd.Process.Pid, tmp)
+		if yours {
+			return cmd
+		}
+	}
+	if known {
+		t.Fatalf("the fake bridge (pid %d, tmp %s) must read as ours", cmd.Process.Pid, tmp)
+	}
+	return cmd // doubt throughout: a read that never answered is not fatal here either
 }
 
 // The fake bridge must not demand a certainty production never asks for.
@@ -183,16 +202,21 @@ func TestTwoSessionsShareOneBridge(t *testing.T) {
 func TestAnswersDoesNotWalkTheWholeProcessTable(t *testing.T) {
 	root := t.TempDir()
 	tmp := filepath.Join(root, "ccmorph-bridge-1")
-	if err := os.MkdirAll(tmp, 0o700); err != nil {
-		t.Fatal(err)
+	// Hold the fork/exec publish window open for the first reads after the
+	// bridge starts: the child still carries the parent's argv, certainly not
+	// ours, until exec publishes config.yaml. The fixture must wait that window
+	// out before probing; reading on the parent's argv stops the retry at one.
+	origArgv := argvOfPID
+	reads := 0
+	argvOfPID = func(pid int) ([]string, bool) {
+		reads++
+		if reads <= 2 {
+			return os.Args, true
+		}
+		return origArgv(pid)
 	}
-	cmd := exec.Command("sleep", "60")
-	cmd.Args[0] = filepath.Join(tmp, "config.yaml")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	go cmd.Wait()
-	t.Cleanup(func() { cmd.Process.Kill() })
+	t.Cleanup(func() { argvOfPID = origArgv })
+	cmd := bridgeProc(t, tmp)
 
 	probes := 0
 	stubProbe(t, func(port, key string) bool { probes++; return false })
