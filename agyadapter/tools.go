@@ -44,12 +44,10 @@ func isUnsupportedServerTool(t toolDef) bool {
 func toolsDigest(tools []toolDef) [32]byte {
 	h := sha256.New()
 	for _, t := range tools {
-		h.Write([]byte(t.Type))
-		h.Write([]byte{0})
-		h.Write([]byte(t.Name))
-		h.Write([]byte{0})
-		h.Write([]byte(t.Description))
-		h.Write([]byte{0})
+		for _, s := range []string{t.Type, t.Name, t.Description} {
+			h.Write([]byte(s))
+			h.Write([]byte{0})
+		}
 		var compact bytes.Buffer
 		if len(t.InputSchema) > 0 && json.Compact(&compact, t.InputSchema) == nil {
 			h.Write(compact.Bytes())
@@ -78,15 +76,12 @@ func resolveActiveTools(tools []toolDef, choice *toolChoice) ([]toolDef, map[str
 		}
 	}
 	named := make([]toolDef, 0, len(tools))
-	var droppedServer map[string]bool
+	droppedServer := map[string]bool{}
 	for _, t := range tools {
 		if t.Name == "" {
 			continue
 		}
 		if isUnsupportedServerTool(t) {
-			if droppedServer == nil {
-				droppedServer = make(map[string]bool)
-			}
 			droppedServer[t.Name] = true
 			continue
 		}
@@ -102,21 +97,16 @@ func resolveActiveTools(tools []toolDef, choice *toolChoice) ([]toolDef, map[str
 				return named, map[string]bool{t.Name: true}, choice, nil
 			}
 		}
-		if droppedServer[choice.Name] {
-			if choice.DisableParallelToolUse {
-				effective = &toolChoice{Type: "auto", DisableParallelToolUse: true}
-			} else {
-				effective = nil
-			}
-		} else {
+		if !droppedServer[choice.Name] {
 			return nil, nil, nil, fmt.Errorf("tool_choice names unknown tool %q", choice.Name)
+		}
+		effective = nil
+		if choice.DisableParallelToolUse {
+			effective = &toolChoice{Type: "auto", DisableParallelToolUse: true}
 		}
 	}
 	if len(named) == 0 {
-		if effective != nil && effective.Type == "any" {
-			if len(droppedServer) > 0 {
-				return nil, nil, nil, nil
-			}
+		if effective != nil && effective.Type == "any" && len(droppedServer) == 0 {
 			return nil, nil, nil, fmt.Errorf("tool_choice of type \"any\" requires at least one declared client tool")
 		}
 		return nil, nil, nil, nil
@@ -133,13 +123,10 @@ func toolChoiceRule(choice *toolChoice) string {
 		return ""
 	}
 	var parts []string
-	switch choice.Type {
-	case "any":
+	if choice.Type == "any" {
 		parts = append(parts, "REQUIRED: You MUST invoke at least one of the available client tools in this turn.")
-	case "tool":
-		if choice.Name != "" {
-			parts = append(parts, "REQUIRED: You MUST invoke the client tool named "+choice.Name+" in this turn.")
-		}
+	} else if choice.Type == "tool" && choice.Name != "" {
+		parts = append(parts, "REQUIRED: You MUST invoke the client tool named "+choice.Name+" in this turn.")
 	}
 	if choice.DisableParallelToolUse {
 		parts = append(parts, "REQUIRED: Invoke at most ONE client tool in this turn; do not emit parallel tool calls.")
@@ -184,31 +171,27 @@ func formatToolFooter(tag string, tools []toolDef) string {
 
 func decodeToolCall(payload string, allowed map[string]bool) (toolCall, bool) {
 	var raw struct {
-		Name      string          `json:"name"`
-		Input     json.RawMessage `json:"input"`
-		Arguments json.RawMessage `json:"arguments"`
+		Name             string `json:"name"`
+		Input, Arguments json.RawMessage
 	}
-	if err := json.Unmarshal([]byte(payload), &raw); err != nil || raw.Name == "" || !allowed[raw.Name] {
+	if json.Unmarshal([]byte(payload), &raw) != nil || raw.Name == "" || !allowed[raw.Name] {
 		return toolCall{}, false
 	}
-	in := raw.Input
-	if len(bytes.TrimSpace(in)) == 0 && len(bytes.TrimSpace(raw.Arguments)) > 0 {
-		in = raw.Arguments
+	in := bytes.TrimSpace(raw.Input)
+	if len(in) == 0 {
+		in = bytes.TrimSpace(raw.Arguments)
 	}
-	trimmed := bytes.TrimSpace(in)
-	switch {
-	case len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")):
-		in = json.RawMessage("{}")
-	case trimmed[0] == '{':
-		var compact bytes.Buffer
-		if err := json.Compact(&compact, trimmed); err != nil {
-			return toolCall{}, false
-		}
-		in = json.RawMessage(compact.Bytes())
-	default:
+	if len(in) == 0 || bytes.Equal(in, []byte("null")) {
+		return toolCall{ID: newToolUseID(), Name: raw.Name, Input: json.RawMessage("{}")}, true
+	}
+	if in[0] != '{' {
 		return toolCall{}, false
 	}
-	return toolCall{ID: newToolUseID(), Name: raw.Name, Input: in}, true
+	var compact bytes.Buffer
+	if json.Compact(&compact, in) != nil {
+		return toolCall{}, false
+	}
+	return toolCall{ID: newToolUseID(), Name: raw.Name, Input: json.RawMessage(compact.Bytes())}, true
 }
 
 func stripJSONCodeFence(s string) string {
@@ -216,17 +199,15 @@ func stripJSONCodeFence(s string) string {
 	if !strings.HasPrefix(trimmed, "```") {
 		return s
 	}
-	nl := strings.IndexByte(trimmed, '\n')
-	if nl < 0 {
+	_, rest, ok := strings.Cut(trimmed, "\n")
+	if !ok {
 		return s
 	}
-	inner := strings.TrimSpace(trimmed[nl+1:])
-	if !strings.HasSuffix(inner, "```") {
-		return s
-	}
-	body := strings.TrimSpace(strings.TrimSuffix(inner, "```"))
-	if json.Valid([]byte(body)) {
-		return body
+	inner := strings.TrimSpace(rest)
+	if body, ok := strings.CutSuffix(inner, "```"); ok {
+		if body = strings.TrimSpace(body); json.Valid([]byte(body)) {
+			return body
+		}
 	}
 	return s
 }
@@ -247,58 +228,43 @@ type parsedEvent struct {
 }
 
 // responseParser incrementally splits streamed model output into prose,
-// <tag>{...}</tag> client tool calls, and stop sequences. Inside <tag>, a
-// JSON-string-aware cursor ensures literal closing tags inside JSON string
-// arguments (e.g. Write tool file contents) never prematurely close the call.
+// <tag>{...}</tag> client tool calls, and stop sequences, tracking JSON string
+// state inside <tag> so literal closing tags in tool arguments never split early.
 type responseParser struct {
-	openTag            string
-	closeTag           string
-	allowed            map[string]bool
-	stops              []string
-	maxHold            int
-	inTag              bool
-	stopped            bool
-	droppedUnclosedTag bool
+	openTag, closeTag                  string
+	allowed                            map[string]bool
+	stops                              []string
+	maxHold                            int
+	inTag, stopped, droppedUnclosedTag bool
 
-	buf    string
-	tagBuf []byte
-	pos    int
-	depth  int
-	inStr  bool
-	esc    bool
-	jsonOK bool
+	buf                string
+	tagBuf             []byte
+	pos, depth         int
+	inStr, esc, jsonOK bool
 }
 
 func newResponseParser(tag string, allowed map[string]bool, stops []string) *responseParser {
 	p := &responseParser{allowed: allowed}
 	if tag != "" && len(allowed) > 0 {
-		p.openTag = "<" + tag + ">"
-		p.closeTag = "</" + tag + ">"
-		p.maxHold = len(p.openTag) - 1
+		p.openTag, p.closeTag, p.maxHold = "<"+tag+">", "</"+tag+">", len(tag)+1
 	}
 	for _, st := range stops {
-		if st == "" {
-			continue
-		}
-		p.stops = append(p.stops, st)
-		if len(st)-1 > p.maxHold {
-			p.maxHold = len(st) - 1
+		if st != "" {
+			p.stops = append(p.stops, st)
+			p.maxHold = max(p.maxHold, len(st)-1)
 		}
 	}
 	return p
 }
 
 func (p *responseParser) resetTag() {
-	p.inTag = false
-	p.tagBuf = p.tagBuf[:0]
-	p.pos, p.depth = 0, 0
-	p.inStr, p.esc, p.jsonOK = false, false, false
+	p.inTag, p.tagBuf, p.pos, p.depth, p.inStr, p.esc, p.jsonOK = false, p.tagBuf[:0], 0, 0, false, false, false
 }
 
 func (p *responseParser) scanCloseTag() int {
-	b := p.tagBuf
+	b, closeB := p.tagBuf, []byte(p.closeTag)
 	if p.pos == 0 {
-		for p.pos < len(b) && (b[p.pos] == ' ' || b[p.pos] == '\t' || b[p.pos] == '\n' || b[p.pos] == '\r') {
+		for p.pos < len(b) && strings.IndexByte(" \t\n\r", b[p.pos]) >= 0 {
 			p.pos++
 		}
 		if p.pos == len(b) {
@@ -306,68 +272,57 @@ func (p *responseParser) scanCloseTag() int {
 		}
 		p.jsonOK = b[p.pos] == '{'
 	}
-	if p.jsonOK {
-		for p.pos < len(b) {
-			c := b[p.pos]
-			if p.inStr {
-				if p.esc {
-					p.esc = false
-				} else if c == '\\' {
-					p.esc = true
-				} else if c == '"' {
-					p.inStr = false
-				} else if c == '\n' {
-					p.jsonOK = false
-					break
-				}
-				p.pos++
-				continue
+	for p.jsonOK && p.pos < len(b) {
+		c := b[p.pos]
+		if p.inStr {
+			if p.esc {
+				p.esc = false
+			} else if c == '\\' {
+				p.esc = true
+			} else if c == '"' {
+				p.inStr = false
+			} else if c == '\n' {
+				p.jsonOK = false
+				break
 			}
-			switch c {
-			case '"':
-				p.inStr = true
-				p.pos++
-			case '{':
-				p.depth++
-				p.pos++
-			case '}':
-				p.depth--
-				p.pos++
-				if p.depth == 0 {
-					p.jsonOK = false
-					goto scanTail
-				}
-			case '<':
-				if bytes.HasPrefix(b[p.pos:], []byte(p.closeTag)) {
-					return p.pos
-				}
-				if len(b)-p.pos < len(p.closeTag) && bytes.HasPrefix([]byte(p.closeTag), b[p.pos:]) {
-					return -1
-				}
-				p.pos++
-			default:
-				p.pos++
+			p.pos++
+			continue
+		}
+		switch c {
+		case '"':
+			p.inStr = true
+		case '{':
+			p.depth++
+		case '}':
+			if p.depth--; p.depth == 0 {
+				p.jsonOK = false
+			}
+		case '<':
+			if bytes.HasPrefix(b[p.pos:], closeB) {
+				return p.pos
+			}
+			if len(b)-p.pos < len(closeB) && bytes.HasPrefix(closeB, b[p.pos:]) {
+				return -1
 			}
 		}
-		if p.jsonOK {
-			return -1
-		}
+		p.pos++
 	}
-scanTail:
-	if idx := bytes.Index(b[p.pos:], []byte(p.closeTag)); idx >= 0 {
+	if p.jsonOK {
+		return -1
+	}
+	if idx := bytes.Index(b[p.pos:], closeB); idx >= 0 {
 		return p.pos + idx
 	}
-	if keep := len(p.closeTag) - 1; len(b)-p.pos > keep {
+	if keep := len(closeB) - 1; len(b)-p.pos > keep {
 		p.pos = len(b) - keep
 	}
 	return -1
 }
 
 func (p *responseParser) emitLiteral(s string, emit func(parsedEvent)) {
-	if s == "" || p.stopped {
-		return
+	if s != "" && !p.stopped {
+		emit(parsedEvent{kind: parsedEventText, text: s})
 	}
-	emit(parsedEvent{kind: parsedEventText, text: s})
 }
 
 func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
@@ -389,8 +344,7 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 			if closeIdx < 0 {
 				return
 			}
-			payload := string(p.tagBuf[:closeIdx])
-			rest := string(p.tagBuf[closeIdx+len(p.closeTag):])
+			payload, rest := string(p.tagBuf[:closeIdx]), string(p.tagBuf[closeIdx+len(p.closeTag):])
 			p.resetTag()
 			if call, ok := decodeToolCall(payload, p.allowed); ok {
 				emit(parsedEvent{kind: parsedEventTool, call: call})
@@ -400,10 +354,7 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 			p.buf = rest
 			continue
 		}
-		// Find earliest match among openTag and stop sequences.
-		bestIdx := -1
-		bestStop := ""
-		isOpen := false
+		bestIdx, bestStop, isOpen := -1, "", false
 		if p.openTag != "" {
 			if idx := strings.Index(p.buf, p.openTag); idx >= 0 {
 				bestIdx, isOpen = idx, true
@@ -425,8 +376,7 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 				p.buf = ""
 				continue
 			}
-			p.buf = ""
-			p.stopped = true
+			p.buf, p.stopped = "", true
 			emit(parsedEvent{kind: parsedEventStop, stop: bestStop})
 			return
 		}

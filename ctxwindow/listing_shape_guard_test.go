@@ -19,8 +19,8 @@ import (
 var dataKeyOwners = map[string]string{
 	"ctxwindow/listing.go ListingShape":          "the shared verdict itself",
 	"agentproxy/edgebody.go slimResult":          "an image block's base64 data in a Remote Control event upload, not a /v1/models listing",
-	"agyadapter/agyadapter.go flattenContent":    "a document content block's text source.data in an Anthropic /v1/messages request, not a /v1/models listing",
-	"agyadapter/agyadapter.go attachBase64Media": "an image or document content block's base64 source.data in an Anthropic /v1/messages request, not a /v1/models listing",
+	"agyadapter/prompt.go flattenContent":       "a document content block's text source.data in an Anthropic /v1/messages request, not a /v1/models listing",
+	"agyadapter/prompt.go attachBase64Media":    "an image or document content block's base64 source.data in an Anthropic /v1/messages request, not a /v1/models listing",
 	"translator/gemini.go geminiImage":           "base64 source.data of a Messages image block, not a model listing",
 	"translator/codec.go imageURL":               "base64 source.data of a Messages image block, not a model listing",
 	"translator/codec.go toolResultParts":        "validates base64 source.data inside a Messages tool_result image block, not a model listing",
