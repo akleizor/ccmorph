@@ -1,4 +1,4 @@
-package agyadapter
+package acpbridge
 
 import (
 	"encoding/json"
@@ -7,8 +7,6 @@ import (
 	"strings"
 	"time"
 )
-
-const agyThoughtSignature = "agy-thought"
 
 var ssePingInterval = 5 * time.Second
 
@@ -116,7 +114,8 @@ func (s *sseWriter) pingIfDue(forceOpen bool) {
 // turnOutput is the single output pipeline for both streaming SSE and batch
 // Anthropic /v1/messages turns.
 type turnOutput struct {
-	id, model                                       string
+	id, model, thoughtSig                           string
+	classify                                        func(error) (int, string)
 	emitThinking, disableParallel, stripJSONFence   bool
 	parser                                          *responseParser
 	sse                                             *sseWriter
@@ -128,9 +127,16 @@ type turnOutput struct {
 	blocks                                          []map[string]any
 }
 
-func newTurnOutput(w http.ResponseWriter, stream bool, id, model, tag string, allowed map[string]bool, stops []string, emitThinking, disableParallel, stripJSONFence bool) *turnOutput {
+func newTurnOutput(w http.ResponseWriter, stream bool, id, model, tag, thoughtSig string, classify func(error) (int, string), allowed map[string]bool, stops []string, emitThinking, disableParallel, stripJSONFence bool) *turnOutput {
+	if thoughtSig == "" {
+		thoughtSig = "acp-thought"
+	}
+	if classify == nil {
+		classify = ClassifyError
+	}
 	o := &turnOutput{
-		id: id, model: model, emitThinking: emitThinking, disableParallel: disableParallel,
+		id: id, model: model, thoughtSig: thoughtSig, classify: classify,
+		emitThinking: emitThinking, disableParallel: disableParallel,
 		stripJSONFence: stripJSONFence, parser: newResponseParser(tag, allowed, stops),
 	}
 	if stream {
@@ -147,11 +153,11 @@ func (o *turnOutput) closeBlock() {
 		return
 	case blockThinking:
 		if o.curThought.Len() > 0 {
-			o.blocks = append(o.blocks, map[string]any{"type": "thinking", "thinking": o.curThought.String(), "signature": agyThoughtSignature})
+			o.blocks = append(o.blocks, map[string]any{"type": "thinking", "thinking": o.curThought.String(), "signature": o.thoughtSig})
 			o.curThought.Reset()
 		}
 		if o.sse != nil {
-			o.sse.blockDelta(o.blockIdx, "signature_delta", "signature", agyThoughtSignature)
+			o.sse.blockDelta(o.blockIdx, "signature_delta", "signature", o.thoughtSig)
 		}
 	case blockText:
 		if o.curText.Len() > 0 || o.blockIdx == 0 {
@@ -343,7 +349,7 @@ func (o *turnOutput) finishStream(res Result, stopReason string, stopSeq any) {
 }
 
 func (o *turnOutput) fail(w http.ResponseWriter, err error) {
-	status, kind := classifyAgyError(err)
+	status, kind := o.classify(err)
 	if o.sse == nil || !o.sse.open {
 		writeError(w, status, kind, err.Error())
 		return

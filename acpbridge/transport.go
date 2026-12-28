@@ -1,4 +1,4 @@
-package agyadapter
+package acpbridge
 
 import (
 	"bufio"
@@ -18,13 +18,12 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
 var (
-	errACPWorkerGone = errors.New("agy acp worker closed")
-	errACPCancelHung = errors.New("agy acp ignored session/cancel")
+	errACPWorkerGone = errors.New("acp worker closed")
+	errACPCancelHung = errors.New("acp ignored session/cancel")
 
 	acpBootTimeout = 60 * time.Second
 	termGrace      = 2 * time.Second
@@ -201,6 +200,7 @@ type acpClient struct {
 
 	effortClamp  map[string]string
 	modelEfforts map[string][]string
+	backend      Backend
 
 	shuttingDown *atomic.Bool
 	active       atomic.Int64
@@ -211,36 +211,36 @@ type acpClient struct {
 	sendWG       sync.WaitGroup
 }
 
-func startACPClient(ctx context.Context, agy, workDir string) (*acpClient, error) {
+func startACPClient(ctx context.Context, backend Backend, binary, workDir string) (*acpClient, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	name := backend.name()
 	if workDir != "" {
 		if err := os.MkdirAll(workDir, 0o700); err != nil {
-			return nil, fmt.Errorf("prepare agy workDir %s: %w", workDir, err)
+			return nil, fmt.Errorf("prepare %s workDir %s: %w", name, workDir, err)
 		}
 	}
-	geminiDir, err := prepareStrictACPDir()
+	cmd, err := backend.prepareCommand(binary, workDir)
 	if err != nil {
-		return nil, fmt.Errorf("prepare agy acp settings: %w", err)
+		return nil, err
 	}
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
-		return nil, fmt.Errorf("open agy acp stdin: %w", err)
+		return nil, fmt.Errorf("open %s acp stdin: %w", name, err)
 	}
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		_, _ = stdinR.Close(), stdinW.Close()
-		return nil, fmt.Errorf("open agy acp stdout: %w", err)
+		return nil, fmt.Errorf("open %s acp stdout: %w", name, err)
 	}
 
 	stderr := &tailBuffer{}
-	cmd := exec.Command(agy, "acp", "--stdio", "--gemini-dir", geminiDir, "--cli_dir_name", acpStrictCLIDirName, "--include-default-customizations=false")
-	cmd.Env, cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = util.AgyChildEnv(os.Environ()), workDir, stdinR, stdoutW, stderr
+	cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = workDir, stdinR, stdoutW, stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		_, _, _, _ = stdinR.Close(), stdinW.Close(), stdoutR.Close(), stdoutW.Close()
-		return nil, fmt.Errorf("start agy acp: %w", err)
+		return nil, fmt.Errorf("start %s acp: %w", name, err)
 	}
 	_, _ = stdinR.Close(), stdoutW.Close()
 
@@ -248,6 +248,7 @@ func startACPClient(ctx context.Context, agy, workDir string) (*acpClient, error
 		cmd: cmd, pgid: cmd.Process.Pid, stdin: stdinW, stdout: stdoutR, stderr: stderr,
 		nextID: 1, pending: make(map[int]chan acpRPCResult), queues: make(map[string]*eventQueue),
 		effortClamp: make(map[string]string), modelEfforts: make(map[string][]string),
+		backend:  backend,
 		waitDone: make(chan struct{}), readDone: make(chan struct{}),
 	}
 	go func() { _ = cmd.Wait(); close(c.waitDone) }()
@@ -263,19 +264,12 @@ func startACPClient(ctx context.Context, agy, workDir string) (*acpClient, error
 			SessionCapabilities struct {
 				Close json.RawMessage `json:"close"`
 			} `json:"sessionCapabilities"`
-			Meta struct {
-				Antigravity struct {
-					SystemPrompt struct {
-						Append bool `json:"append"`
-					} `json:"systemPrompt"`
-				} `json:"antigravity"`
-			} `json:"_meta"`
 		} `json:"agentCapabilities"`
 	}
 	if json.Unmarshal(initRaw, &initRes) == nil {
 		c.canClose = rawJSONSet(initRes.AgentCapabilities.SessionCapabilities.Close)
-		c.canSysAppend = initRes.AgentCapabilities.Meta.Antigravity.SystemPrompt.Append
 	}
+	c.canSysAppend = backend.canSysAppend(initRaw)
 	return c, nil
 }
 
@@ -682,10 +676,7 @@ func (c *acpClient) newSession(ctx context.Context, cwd, sysAppend string) (stri
 	if cwd == "" {
 		cwd = "."
 	}
-	meta := map[string]any{"disableBuiltInTools": true}
-	if c.canSysAppend && sysAppend != "" {
-		meta["antigravity"] = map[string]any{"systemPrompt": map[string]any{"append": sysAppend}}
-	}
+	meta := c.backend.sessionNewMeta(sysAppend, c.canSysAppend)
 	raw, err := c.call(ctx, "session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}, "_meta": meta})
 	if err != nil {
 		return "", err
@@ -698,7 +689,7 @@ func (c *acpClient) newSession(ctx context.Context, cwd, sysAppend string) (stri
 		} `json:"models"`
 	}
 	if json.Unmarshal(raw, &res) != nil || res.SessionID == "" {
-		return "", errors.New("agy acp session/new returned no sessionId")
+		return "", fmt.Errorf("%s acp session/new returned no sessionId", c.backend.name())
 	}
 	c.cacheConfigOptions(res.Models.CurrentModelID, res.ConfigOptions)
 	return res.SessionID, nil

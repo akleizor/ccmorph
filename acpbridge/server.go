@@ -1,7 +1,4 @@
-// Package agyadapter serves the Anthropic Messages API over `agy acp --stdio`,
-// keeping all traffic on the official Antigravity CLI with tool calling,
-// streaming, multimodal attachments, effort mapping, and in-memory session reuse.
-package agyadapter
+package acpbridge
 
 import (
 	"bytes"
@@ -34,35 +31,13 @@ const (
 	maxRequestBytes  = 32 << 20
 )
 
-type Model struct {
-	ID                 string   `json:"id"`
-	Object             string   `json:"object"`
-	DisplayName        string   `json:"display_name,omitempty"`
-	SupportedEndpoints []string `json:"supported_endpoints"`
-	ContextWindow      int      `json:"context_window,omitempty"`
-}
-
-type Result struct {
-	ConversationID string `json:"conversation_id"`
-	Status         string `json:"status"`
-	StopReason     string `json:"stop_reason,omitempty"`
-	Thought        string `json:"thought,omitempty"`
-	Response       string `json:"response"`
-	Error          string `json:"error,omitempty"`
-	ContextWindow  int    `json:"context_window,omitempty"`
-	Usage          struct {
-		InputTokens         int `json:"input_tokens"`
-		OutputTokens        int `json:"output_tokens"`
-		CacheReadTokens     int `json:"cache_read_tokens"`
-		CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
-		ThinkingTokens      int `json:"thinking_tokens"`
-	} `json:"usage"`
-}
-
 type Server struct {
-	Agy, Key, WorkDir, BinaryID string
-	ModelsTTL                   time.Duration
-	AppendClientSystem          bool
+	Backend            Backend
+	Binary             string
+	Key, WorkDir       string
+	BinaryID           string
+	ModelsTTL          time.Duration
+	AppendClientSystem bool
 
 	mu             sync.Mutex
 	cachedModels   []Model
@@ -78,7 +53,7 @@ type Server struct {
 }
 
 func (s *Server) touchActivity()              { s.lastActive.Store(time.Now().UnixNano()) }
-func (s *Server) Prewarm(ctx context.Context) { s.runner.prewarm(ctx, s.Agy, s.WorkDir) }
+func (s *Server) Prewarm(ctx context.Context) { s.runner.prewarm(ctx, s.Backend, s.Binary, s.WorkDir) }
 func (s *Server) BeginShutdown()              { s.runner.shuttingDown.Store(true) }
 func (s *Server) Close()                      { s.runner.closeAll() }
 
@@ -95,7 +70,7 @@ func (s *Server) effortVariantBaseLocked(model string) (string, bool) {
 		base, ok := s.effortVariants[model]
 		return base, ok
 	}
-	return util.StripAgyEffortSuffix(model)
+	return s.Backend.fallbackEffortBase(model)
 }
 
 func (s *Server) isFixedEffortModel(model string) bool {
@@ -188,11 +163,10 @@ func (s *Server) authorized(r *http.Request) bool {
 	return ok && subtle.ConstantTimeCompare([]byte(tok), want) == 1
 }
 
-func newAgyModelRow(id, name string) Model {
-	return Model{ID: id, Object: "model", DisplayName: name, SupportedEndpoints: []string{"/v1/messages"}}
-}
-
 func (s *Server) loadModels(ctx context.Context) ([]Model, error) {
+	if s.Backend.ListModels == nil {
+		return []Model{}, nil
+	}
 	ttl := defaultModelsTTL
 	if s.ModelsTTL > 0 {
 		ttl = s.ModelsTTL
@@ -217,26 +191,19 @@ func (s *Server) loadModels(ctx context.Context) ([]Model, error) {
 		s.modelsInflight = done
 		s.mu.Unlock()
 
-		syncExistingStrictAuthSymlinks()
-		list, err := util.AgyModels(ctx, s.Agy)
+		cat, err := s.Backend.ListModels(ctx, s.Binary)
 		var rows []Model
 		var known map[string]bool
 		var variants map[string]string
 		if err == nil {
-			rows, known, variants = make([]Model, 0, len(list)), make(map[string]bool, len(list)), make(map[string]string)
-			counts := util.AgyEffortBaseCounts(list)
-			for _, m := range list {
+			rows = cat.Models
+			known = make(map[string]bool, len(rows))
+			for _, m := range rows {
 				known[m.ID] = true
-				rows = append(rows, newAgyModelRow(m.ID, m.Name))
 			}
-			for _, m := range list {
-				if base, ok := util.AgyEffortVariantBase(m, counts); ok {
-					variants[m.ID] = base
-					if !known[base] {
-						known[base] = true
-						rows = append(rows, newAgyModelRow(base, util.StripAgyEffortLabel(m.Name)))
-					}
-				}
+			variants = cat.EffortVariants
+			if variants == nil {
+				variants = make(map[string]string)
 			}
 		}
 
@@ -261,7 +228,7 @@ func (s *Server) fetchModels(w http.ResponseWriter, r *http.Request) ([]Model, b
 	defer cancel()
 	rows, err := s.loadModels(ctx)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "api_error", "agy models failed: "+err.Error())
+		writeError(w, http.StatusBadGateway, "api_error", s.Backend.name()+" models failed: "+err.Error())
 		return nil, false
 	}
 	return rows, true
@@ -346,7 +313,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	emitThinking := req.Thinking != nil && req.Thinking.Type != "disabled" && req.Thinking.Display != "omitted"
-	out := newTurnOutput(w, req.Stream, "msg_"+randHex(12), req.Model, pt.turnIn.toolTag, pt.allowed, req.StopSequences, emitThinking, pt.disableParallel, pt.hasJSONSchema)
+	out := newTurnOutput(w, req.Stream, "msg_"+randHex(12), req.Model, pt.turnIn.toolTag, s.Backend.thoughtSignature(), s.Backend.classifyError, pt.allowed, req.StopSequences, emitThinking, pt.disableParallel, pt.hasJSONSchema)
 
 	var hooks turnHooks
 	var stopReason string
@@ -354,7 +321,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request) {
 	if req.Stream {
 		hooks = turnHooks{onThought: out.thought, onDelta: out.delta, isStopped: out.isStopped, onPing: out.ping}
 	}
-	res, err := s.runner.run(ctx, s.Agy, pt.turnIn, hooks, func(res Result) ([32]byte, bool) {
+	res, err := s.runner.run(ctx, s.Backend, s.Binary, pt.turnIn, hooks, func(res Result) ([32]byte, bool) {
 		if res.ContextWindow > 0 {
 			s.recordContextWindow(pt.turnIn.model, res.ContextWindow)
 		}
@@ -432,45 +399,27 @@ type errorClass struct {
 }
 
 var (
-	rateLimit429Re    = regexp.MustCompile(`\b(?:http|status|code|error|returned|got)\s*[:=]?\s*429\b|\(429\)|\b429\s*[:,-]?\s*(?:too many|rate|quota|resource)`)
-	shortErrorClasses = map[string]errorClass{
-		"RESOURCE_EXHAUSTED": {http.StatusTooManyRequests, "rate_limit_error"},
-		"UNAUTHENTICATED":    {http.StatusUnauthorized, "authentication_error"},
-		"PERMISSION_DENIED":  {http.StatusForbidden, "permission_error"},
-		"NOT_FOUND":          {http.StatusNotFound, "not_found_error"},
-		"INVALID_ARGUMENT":   {http.StatusBadRequest, "invalid_request_error"},
-		"UNAVAILABLE":        {529, "overloaded_error"},
-	}
+	rateLimit429Re   = regexp.MustCompile(`\b(?:http|status|code|error|returned|got)\s*[:=]?\s*429\b|\(429\)|\b429\s*[:,-]?\s*(?:too many|rate|quota|resource)`)
 	errorPhraseRules = []struct {
 		phrases []string
 		class   errorClass
 	}{
 		{[]string{"unauthenticated", "not logged in"}, errorClass{http.StatusUnauthorized, "authentication_error"}},
 		{[]string{"permission_denied", "permission denied"}, errorClass{http.StatusForbidden, "permission_error"}},
-		{[]string{"invalid_argument", "unknown model", "invalid model", "is not available", "is not offered for", "prompt is too long", "exceed agy limit", "context length"}, errorClass{http.StatusBadRequest, "invalid_request_error"}},
+		{[]string{"invalid_argument", "unknown model", "invalid model", "is not available", "is not offered for", "prompt is too long", "prompt limit", "context length"}, errorClass{http.StatusBadRequest, "invalid_request_error"}},
 		{[]string{"unavailable", "overloaded"}, errorClass{529, "overloaded_error"}},
 	}
 )
 
-func classifyAgyError(err error) (int, string) {
+// ClassifyError maps generic ACP, HTTP, and CLI errors into Anthropic status codes and error types.
+func ClassifyError(err error) (int, string) {
 	if errors.Is(err, exec.ErrNotFound) {
 		return http.StatusBadGateway, "api_error"
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return http.StatusGatewayTimeout, "api_error"
 	}
-	msg := err.Error()
-	if _, raw, ok := strings.Cut(msg, "AGY_ERROR:"); ok {
-		var ae struct {
-			ShortError string `json:"short_error"`
-		}
-		if json.NewDecoder(strings.NewReader(strings.TrimSpace(raw))).Decode(&ae) == nil {
-			if c, ok := shortErrorClasses[strings.ToUpper(ae.ShortError)]; ok {
-				return c.status, c.kind
-			}
-		}
-	}
-	low := strings.ToLower(msg)
+	low := strings.ToLower(err.Error())
 	for _, p := range []string{"resource_exhausted", "quota", "rate limit", "too many requests"} {
 		if strings.Contains(low, p) {
 			return http.StatusTooManyRequests, "rate_limit_error"

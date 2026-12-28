@@ -168,7 +168,8 @@ these tiers. A package imports its own tier and the tiers below it; test files a
 | rc extension | `rc` | leaf, domain, util, `agentproxy` |
 | cli | `cli` | leaf, domain, util, core engine, extensions, `adapter` |
 | cmd | `cmd/ccmorph-core` | leaf, domain, util, core engine, `agentproxy`, gateway, `cli`, `rc` |
-| external adapter | `agyadapter` | leaf, domain, util |
+| external bridge base | `acpbridge` | leaf, domain, util |
+| external adapter | `agyadapter` | leaf, domain, util, `acpbridge` |
 | external command | `cmd/ccmorph-driver-agy` | util, agyadapter |
 
 The core stays generic: nothing below the gateway tier imports `quirks`, `translator` or `adapter`, and `shim` takes the quirks as hooks

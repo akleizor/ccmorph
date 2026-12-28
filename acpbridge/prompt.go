@@ -1,4 +1,4 @@
-package agyadapter
+package acpbridge
 
 import (
 	"bytes"
@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -58,7 +57,7 @@ type preparedTurn struct {
 	hasJSONSchema   bool
 }
 
-func resolveEffort(req messagesRequest, fixedEffortModel bool) string {
+func resolveEffort(req messagesRequest, fixedEffortModel bool, isEffort func(string) bool) string {
 	if fixedEffortModel {
 		return ""
 	}
@@ -66,7 +65,7 @@ func resolveEffort(req messagesRequest, fixedEffortModel bool) string {
 		return "none"
 	}
 	if req.OutputConfig != nil {
-		if e := strings.ToLower(strings.TrimSpace(req.OutputConfig.Effort)); util.IsAgyEffort(e) {
+		if e := strings.ToLower(strings.TrimSpace(req.OutputConfig.Effort)); isEffort(e) {
 			return e
 		}
 	}
@@ -121,9 +120,9 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 		return preparedTurn{}, err
 	}
 	model := modelid.TrimWindowMarker(req.Model)
-	effort := resolveEffort(req, s.isFixedEffortModel(model))
+	effort := resolveEffort(req, s.isFixedEffortModel(model), s.Backend.isEffort)
 	schema := resolveJSONSchema(req)
-	baseSys := extractSystemText(req.System, s.AppendClientSystem)
+	baseSys := extractSystemText(req.System, s.AppendClientSystem, s.Backend.sanitizeSystemText)
 	var media []mediaAttachment
 	bare, msgHashes, singleUser := flattenMessageSlice(req.Messages, &media, nil, true, true)
 
@@ -148,7 +147,7 @@ func (s *Server) buildMessagesPrompt(req messagesRequest) (preparedTurn, error) 
 			in.toolTag = newToolTag()
 		}
 		in.sys = appendPromptBlock(formatToolInstructions(in.toolTag, tools), baseSys)
-		in.toolFooter = formatToolFooter(in.toolTag, tools)
+		in.toolFooter = formatToolFooter(in.toolTag, tools, s.Backend.displayName())
 		in.toolChoiceNote = toolChoiceRule(effectiveChoice)
 	} else {
 		in.jsonSchema = schema
@@ -248,9 +247,9 @@ func flattenMessageSlice(msgs []message, media *[]mediaAttachment, toolNames map
 }
 
 // extractSystemText flattens req.System, strips per-turn billing headers, and
-// omits Claude Code's built-in identity/harness blocks by default so agy's
+// omits Claude Code's built-in identity/harness blocks by default so the CLI's
 // native system prompt governs the session (unless AppendClientSystem is set).
-func extractSystemText(v any, appendClientSystem bool) string {
+func extractSystemText(v any, appendClientSystem bool, sanitize func(string) string) string {
 	blocks, isSlice := v.([]any)
 	if !isSlice {
 		return stripBillingHeaderLines(flattenContent(v, nil, nil))
@@ -273,8 +272,8 @@ func extractSystemText(v any, appendClientSystem bool) string {
 		if !appendClientSystem && hasBilling && (isClaudeCodeIdentityBlock(cleaned) || isClaudeCodeHarnessBlock(cleaned)) {
 			continue
 		}
-		if appendClientSystem && hasBilling {
-			cleaned = util.SanitizeAntigravityText(cleaned)
+		if appendClientSystem && hasBilling && sanitize != nil {
+			cleaned = sanitize(cleaned)
 		}
 		kept = append(kept, cleaned)
 	}

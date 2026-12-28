@@ -1,4 +1,4 @@
-package agyadapter
+package acpbridge
 
 import (
 	"context"
@@ -23,12 +23,13 @@ var (
 	supersededIdleGrace     = 30 * time.Second
 )
 
-// Serve runs `ccmorph-driver-agy serve --port N --tmp <dir> [--agy path] [--bridge-state path]`.
-func Serve(args []string) int {
-	fs := flag.NewFlagSet("agy-serve", flag.ContinueOnError)
+// Serve runs `<driver> serve --port N --tmp <dir> [--<flag> path] [--bridge-state path]`.
+func Serve(b Backend, args []string) int {
+	name := b.name() + "-serve"
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	port := fs.Int("port", 0, "loopback port (0 picks a free one)")
 	tmp := fs.String("tmp", "", "scratch dir for ownership and isolated workdir")
-	agy := fs.String("agy", "agy", "agy executable")
+	bin := fs.String(b.binaryFlag(), b.defaultBinary(), b.name()+" executable")
 	bridgeState := fs.String("bridge-state", "", "bridge handle file to watch for supersession self-retirement")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -41,29 +42,35 @@ func Serve(args []string) int {
 	}
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "agy-serve:", err)
+		fmt.Fprintln(os.Stderr, name+":", err)
 		return 1
 	}
 	fmt.Printf("PORT=%d\n", ln.Addr().(*net.TCPAddr).Port)
 
 	key := os.Getenv("CCMORPH_BRIDGE_KEY")
-	if key == "" {
-		key = os.Getenv("CCMORPH_AGY_KEY")
+	if key == "" && b.LegacyKeyEnv != "" {
+		key = os.Getenv(b.LegacyKeyEnv)
 	}
 	_ = os.Unsetenv("CCMORPH_BRIDGE_KEY")
-	_ = os.Unsetenv("CCMORPH_AGY_KEY")
+	if b.LegacyKeyEnv != "" {
+		_ = os.Unsetenv(b.LegacyKeyEnv)
+	}
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	baseCtx, cancelAll := context.WithCancel(sigCtx)
 	defer cancelAll()
 
-	prompt, ok := os.LookupEnv("AGY_SYSTEM_PROMPT")
-	if !ok {
-		prompt = os.Getenv("CCMORPH_AGY_SYSTEM_PROMPT")
+	var prompt string
+	for _, env := range b.SystemPromptEnv {
+		if v, ok := os.LookupEnv(env); ok {
+			prompt = v
+			break
+		}
 	}
 	s := &Server{
-		Agy:                *agy,
+		Backend:            b,
+		Binary:             *bin,
 		Key:                key,
 		WorkDir:            workDir,
 		BinaryID:           util.CurrentCoreIdentity(),
@@ -124,7 +131,7 @@ func Serve(args []string) int {
 	conns.Wait()
 	bg.Wait()
 	if failed {
-		fmt.Fprintln(os.Stderr, "agy-serve:", err)
+		fmt.Fprintln(os.Stderr, name+":", err)
 		return 1
 	}
 	return 0
