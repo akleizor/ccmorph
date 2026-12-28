@@ -2,6 +2,7 @@ package cli
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -246,19 +247,36 @@ func TestProbeNudgeStartsOnlyAnExecutableCore(t *testing.T) {
 	t.Parallel()
 	probesWith := func(t *testing.T, mode os.FileMode) int {
 		dir := t.TempDir()
+		release := filepath.Join(dir, "release")
 		core := filepath.Join(dir, "ccmorph-core")
-		if err := os.WriteFile(core, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
+		// The stub blocks until the test has counted l.probes, so a fast child
+		// exit cannot finish the probe before it is observed.
+		body := "#!/bin/sh\nwhile [ ! -e '" + release + "' ]; do sleep 0.01; done\nexit 0\n"
+		if err := os.WriteFile(core, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Chmod(core, mode); err != nil { // pin the mode: WriteFile filters it through the host umask
 			t.Fatal(err)
 		}
 		l := &launcher{libexec: dir, logPath: filepath.Join(dir, "launch.log"), launcherPID: os.Getpid()}
+		t.Cleanup(func() {
+			_ = os.WriteFile(release, []byte("release\n"), 0o600)
+			l.awaitProbes()
+		})
 		l.probeNudge("p")
 		l.mu.Lock()
 		n := len(l.probes)
+		probes := append([]*exec.Cmd(nil), l.probes...)
 		l.mu.Unlock()
+		if err := os.WriteFile(release, []byte("release\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		l.awaitProbes()
+		for _, cmd := range probes {
+			if cmd.ProcessState == nil || !cmd.ProcessState.Exited() {
+				t.Fatalf("the probe %v outlived awaitProbes", cmd.Args)
+			}
+		}
 		return n
 	}
 	if n := probesWith(t, 0o644); n != 0 {
