@@ -234,7 +234,7 @@ func (o *turnOutput) emitText(text string) {
 		if o.jsonFenceHeld {
 			return
 		}
-		trimmed := strings.TrimLeft(text, " \t\r\n")
+		trimmed := strings.TrimSpace(o.jsonFenceBuf.String())
 		if trimmed == "" {
 			return
 		}

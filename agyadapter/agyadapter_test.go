@@ -221,3 +221,14 @@ func TestClassifyAgyError(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyModelsReturnsJSONArrayNotNull(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	s := &Server{Agy: fakeAgy(t, `exit 0`)}
+	defer s.Close()
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"data":[]`) {
+		t.Fatalf("empty /v1/models = %d %s, want data:[]", rec.Code, rec.Body.String())
+	}
+}
