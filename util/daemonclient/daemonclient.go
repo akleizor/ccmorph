@@ -1,4 +1,6 @@
-package util
+// Package daemonclient owns the Unix-socket client, health/lease wire types,
+// and auto-spawn/lease lifecycle for the single ccmorph daemon.
+package daemonclient
 
 import (
 	"bufio"
@@ -21,9 +23,11 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 const (
@@ -340,9 +344,9 @@ func waitSocketGone(sockPath string, timeout time.Duration) {
 // with the same binary and ambient proxy fingerprint or spawning one.
 func EnsureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
 	sockPath := DaemonSocketPath(stateDir)
-	wantBin := CurrentCoreIdentity()
+	wantBin := bridge.CurrentCoreIdentity()
 	if core != "" {
-		wantBin = BinaryIdentity(core)
+		wantBin = bridge.BinaryIdentity(core)
 	}
 	wantProxy := AmbientProxyFingerprint()
 	reusable := func(h DaemonHealth) bool {
@@ -491,7 +495,7 @@ func AcquireDaemonLease(core, stateDir, profileDirs, profileName, model, role st
 				return d.DialContext(ctx, "unix", sockPath)
 			},
 			DisableKeepAlives:     true,
-			ResponseHeaderTimeout: AdapterReadyLimit(),
+			ResponseHeaderTimeout: wire.AdapterReadyLimit(),
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://daemon/lease", bytes.NewReader(payload))

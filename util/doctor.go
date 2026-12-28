@@ -56,79 +56,103 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 	}
 
 	if NativeBase(base) {
-		// Launch sends no request here, so this is the only place a key on
-		// Anthropic's own endpoint can be checked before a session fails.
-		switch {
-		case typ == "provider":
-			row("INFO", "endpoint: provider bridge, started by ccmorph run")
-		case typ == "apikey" && key != "":
-			_, code := ProbeListing("https://api.anthropic.com", key, "anthropic-version: 2023-06-01")
-			switch ProbeVerdict(code) {
-			case ProbeAccepted:
-				row("OK", "endpoint: Anthropic accepted the API key (HTTP "+code+")")
-			case ProbeRejected:
-				row("FAIL", "credentials: Anthropic rejected the API key (HTTP "+code+"); replace it: ccmorph config "+name,
-					"replace the API key: ccmorph config "+name)
-				keyRejected = true
-			case ProbeSilent:
-				row("WARN", "endpoint: Anthropic did not answer, so the key was not checked (check your network)")
-			default:
-				row("WARN", "endpoint: Anthropic answered HTTP "+code+", so the key was not checked")
-			}
-		case typ == "apikey":
-			row("SKIP", "endpoint: Anthropic; key not checked (no API key stored)")
-		case typ == "token" && key != "":
-			// A token is spent as a Bearer on Anthropic's own endpoint, and
-			// launch sends no request first: this is the only place a token can
-			// be checked before a session fails.
-			code := ProbeToken(key)
-			switch ProbeVerdict(code) {
-			case ProbeAccepted:
-				row("OK", "credentials: Anthropic accepted the token (HTTP "+code+")")
-			case ProbeRejected:
-				row("FAIL", "credentials: Anthropic rejected the token (HTTP "+code+"); replace it: ccmorph config "+name,
-					"replace the token: ccmorph config "+name)
-				keyRejected = true
-			case ProbeSilent:
-				row("WARN", "endpoint: Anthropic did not answer, so the token was not checked (check your network)")
-			default:
-				row("WARN", "endpoint: Anthropic answered HTTP "+code+", so the token was not checked")
-			}
-		case typ == "sub":
-			// The sign-in is a sub profile's whole credential, and launch sends
-			// no request first: this is the only place it can be asked about.
-			// Read and probe Claude Code's stored sign-in without changing it.
-			// A rejection is a warning, not a failure: a sign-in is refreshable
-			// by design, and the next session refreshes it if it can.
-			token, refresh, known := storedSignin(home)
-			switch {
-			case known && token == "" && refresh == "":
-				row("FAIL", "credentials: signed out of Claude; sign in again: ccmorph login "+name,
-					"sign in again: ccmorph login "+name)
-			case token == "":
-				row("WARN", "credentials: the sign-in was not checked (no stored sign-in could be read; the next session refreshes it if it can)")
-			default:
-				code := ProbeToken(token)
-				switch ProbeVerdict(code) {
-				case ProbeAccepted:
-					row("OK", "credentials: Anthropic accepted the stored sign-in (HTTP "+code+")")
-				case ProbeRejected:
-					row("WARN", "credentials: Anthropic rejected the stored sign-in (HTTP "+code+"); the next session refreshes it if it can, else sign in again: ccmorph login "+name)
-				case ProbeSilent:
-					row("WARN", "endpoint: Anthropic did not answer, so the sign-in was not checked (check your network)")
-				default:
-					row("WARN", "endpoint: Anthropic answered HTTP "+code+", so the sign-in was not checked")
-				}
-			}
-		default:
-			row("SKIP", "endpoint: Anthropic; no credential to check")
-		}
+		keyRejected = doctorNativeRoute(row, name, typ, key, home)
 		// Launch starts no adapter on a native endpoint, so there is no
 		// adapter row to print.
 		return rows, failed, keyRejected, ""
 	}
 
-	listing := ""
+	listing, keyRejected := doctorGatewayRoute(row, name, typ, base, model, modelMap, key)
+
+	// One adapter line answers the reader's question — does this profile need a
+	// translator now — or is left out when only a billed check could answer.
+	// Pids, listeners and a failed ps are internal detail: --verbose only.
+	running := runningAdapter(name)
+	if kind, msg := adapterLine(name, model, listing, running, need(listing)); kind != "" {
+		row(kind, msg)
+	}
+	if verbose {
+		doctorAdapterListeners(row, running)
+	}
+	return rows, failed, keyRejected, listing
+}
+
+func doctorNativeRoute(row func(string, string, ...string), name, typ, key, home string) (keyRejected bool) {
+	// Launch sends no request here, so this is the only place a key on
+	// Anthropic's own endpoint can be checked before a session fails.
+	switch {
+	case typ == "provider":
+		row("INFO", "endpoint: provider bridge, started by ccmorph run")
+	case typ == "apikey" && key != "":
+		_, code := ProbeListing("https://api.anthropic.com", key, "anthropic-version: 2023-06-01")
+		switch ProbeVerdict(code) {
+		case ProbeAccepted:
+			row("OK", "endpoint: Anthropic accepted the API key (HTTP "+code+")")
+		case ProbeRejected:
+			row("FAIL", "credentials: Anthropic rejected the API key (HTTP "+code+"); replace it: ccmorph config "+name,
+				"replace the API key: ccmorph config "+name)
+			keyRejected = true
+		case ProbeSilent:
+			row("WARN", "endpoint: Anthropic did not answer, so the key was not checked (check your network)")
+		default:
+			row("WARN", "endpoint: Anthropic answered HTTP "+code+", so the key was not checked")
+		}
+	case typ == "apikey":
+		row("SKIP", "endpoint: Anthropic; key not checked (no API key stored)")
+	case typ == "token" && key != "":
+		// A token is spent as a Bearer on Anthropic's own endpoint, and
+		// launch sends no request first: this is the only place a token can
+		// be checked before a session fails.
+		code := ProbeToken(key)
+		switch ProbeVerdict(code) {
+		case ProbeAccepted:
+			row("OK", "credentials: Anthropic accepted the token (HTTP "+code+")")
+		case ProbeRejected:
+			row("FAIL", "credentials: Anthropic rejected the token (HTTP "+code+"); replace it: ccmorph config "+name,
+				"replace the token: ccmorph config "+name)
+			keyRejected = true
+		case ProbeSilent:
+			row("WARN", "endpoint: Anthropic did not answer, so the token was not checked (check your network)")
+		default:
+			row("WARN", "endpoint: Anthropic answered HTTP "+code+", so the token was not checked")
+		}
+	case typ == "sub":
+		doctorStoredSignin(row, name, home)
+	default:
+		row("SKIP", "endpoint: Anthropic; no credential to check")
+	}
+	return keyRejected
+}
+
+func doctorStoredSignin(row func(string, string, ...string), name, home string) {
+	// The sign-in is a sub profile's whole credential, and launch sends
+	// no request first: this is the only place it can be asked about.
+	// Read and probe Claude Code's stored sign-in without changing it.
+	// A rejection is a warning, not a failure: a sign-in is refreshable
+	// by design, and the next session refreshes it if it can.
+	token, refresh, known := storedSignin(home)
+	switch {
+	case known && token == "" && refresh == "":
+		row("FAIL", "credentials: signed out of Claude; sign in again: ccmorph login "+name,
+			"sign in again: ccmorph login "+name)
+	case token == "":
+		row("WARN", "credentials: the sign-in was not checked (no stored sign-in could be read; the next session refreshes it if it can)")
+	default:
+		code := ProbeToken(token)
+		switch ProbeVerdict(code) {
+		case ProbeAccepted:
+			row("OK", "credentials: Anthropic accepted the stored sign-in (HTTP "+code+")")
+		case ProbeRejected:
+			row("WARN", "credentials: Anthropic rejected the stored sign-in (HTTP "+code+"); the next session refreshes it if it can, else sign in again: ccmorph login "+name)
+		case ProbeSilent:
+			row("WARN", "endpoint: Anthropic did not answer, so the sign-in was not checked (check your network)")
+		default:
+			row("WARN", "endpoint: Anthropic answered HTTP "+code+", so the sign-in was not checked")
+		}
+	}
+}
+
+func doctorGatewayRoute(row func(string, string, ...string), name, typ, base, model, modelMap, key string) (listing string, keyRejected bool) {
 	valid := httpURL.MatchString(base)
 	if !valid {
 		row("FAIL", "config: endpoint must be an http(s) URL without query or fragment", "set an http(s) endpoint: ccmorph config "+name)
@@ -143,34 +167,7 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 		body, code, why := ProbeListingWhy(base, key)
 		switch ProbeVerdict(code) {
 		case ProbeAccepted:
-			payload, perr := ordjson.Parse([]byte(body))
-			n, ok := 0, false
-			if perr == nil {
-				n, ok = modelsCountDoc(payload)
-			}
-			if ok {
-				listing = body
-				// The listing is all doctor asked: say so, so an OK here never
-				// reads as a passed message test (#375).
-				row("OK", fmt.Sprintf("gateway: reachable (HTTP %s); models: %d; no message was sent (the model list only)", code, n))
-				// A listing that answers and names models adjudicates the saved
-				// default: ready would promise a launch that fails at its first
-				// message (#267).
-				if typ == "apikey" {
-					if msg, refuse := servedRefusalDoc(payload, model, modelMap, "this gateway"); refuse {
-						// With nothing served there is no model to choose: the fix is on the
-						// gateway, or in the endpoint (#282).
-						fix := "choose a served model: ccmorph set " + name + " model <model-id>"
-						if strings.HasSuffix(msg, "; served: (none)") {
-							fix = "make a chat model available on this gateway, or change the endpoint: ccmorph config " + name
-						}
-						row("FAIL", "model: "+msg, fix)
-					}
-				}
-			} else {
-				row("FAIL", fmt.Sprintf("gateway: malformed model listing (HTTP %s)", code),
-					"check the endpoint (it must list models at /v1/models): ccmorph config "+name)
-			}
+			listing = doctorGatewayListing(row, name, typ, model, modelMap, body, code)
 		case ProbeRejected:
 			row("FAIL", "gateway: rejected the API key (HTTP "+code+"); replace it: ccmorph config "+name,
 				"replace the API key: ccmorph config "+name)
@@ -202,39 +199,63 @@ func DoctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 			}
 		}
 	}
+	return listing, keyRejected
+}
 
-	// One adapter line answers the reader's question — does this profile need a
-	// translator now — or is left out when only a billed check could answer.
-	// Pids, listeners and a failed ps are internal detail: --verbose only.
-	running := runningAdapter(name)
-	if kind, msg := adapterLine(name, model, listing, running, need(listing)); kind != "" {
-		row(kind, msg)
+func doctorGatewayListing(row func(string, string, ...string), name, typ, model, modelMap, body, code string) string {
+	payload, perr := ordjson.Parse([]byte(body))
+	n, ok := 0, false
+	if perr == nil {
+		n, ok = modelsCountDoc(payload)
 	}
-	if verbose {
-		switch {
-		case running == "__UNKNOWN__":
-			row("SKIP", "adapter: could not tell whether a translator is running")
-		case running != "":
-			pid, children, _ := strings.Cut(running, "\t")
-			for _, spec := range strings.Split(children, ",") {
-				cpid, cname, _ := strings.Cut(spec, ":")
-				what := cname + " child"
-				if cpid == pid {
-					what = "in-process shim"
-				}
-				listener := listenerOf(cpid)
-				switch {
-				case listener == "__UNKNOWN__":
-					row("SKIP", fmt.Sprintf("adapter: %s listener status unknown (pid %s)", what, cpid))
-				case listener != "":
-					row("OK", fmt.Sprintf("adapter: %s listener %s (pid %s; read-only check)", what, listener, cpid))
-				default:
-					row("WARN", fmt.Sprintf("adapter: %s running without TCP listener (pid %s)", what, cpid))
-				}
+	if !ok {
+		row("FAIL", fmt.Sprintf("gateway: malformed model listing (HTTP %s)", code),
+			"check the endpoint (it must list models at /v1/models): ccmorph config "+name)
+		return ""
+	}
+	// The listing is all doctor asked: say so, so an OK here never
+	// reads as a passed message test (#375).
+	row("OK", fmt.Sprintf("gateway: reachable (HTTP %s); models: %d; no message was sent (the model list only)", code, n))
+	// A listing that answers and names models adjudicates the saved
+	// default: ready would promise a launch that fails at its first
+	// message (#267).
+	if typ == "apikey" {
+		if msg, refuse := servedRefusalDoc(payload, model, modelMap, "this gateway"); refuse {
+			// With nothing served there is no model to choose: the fix is on the
+			// gateway, or in the endpoint (#282).
+			fix := "choose a served model: ccmorph set " + name + " model <model-id>"
+			if strings.HasSuffix(msg, "; served: (none)") {
+				fix = "make a chat model available on this gateway, or change the endpoint: ccmorph config " + name
+			}
+			row("FAIL", "model: "+msg, fix)
+		}
+	}
+	return body
+}
+
+func doctorAdapterListeners(row func(string, string, ...string), running string) {
+	switch {
+	case running == "__UNKNOWN__":
+		row("SKIP", "adapter: could not tell whether a translator is running")
+	case running != "":
+		pid, children, _ := strings.Cut(running, "\t")
+		for _, spec := range strings.Split(children, ",") {
+			cpid, cname, _ := strings.Cut(spec, ":")
+			what := cname + " child"
+			if cpid == pid {
+				what = "in-process shim"
+			}
+			listener := listenerOf(cpid)
+			switch {
+			case listener == "__UNKNOWN__":
+				row("SKIP", fmt.Sprintf("adapter: %s listener status unknown (pid %s)", what, cpid))
+			case listener != "":
+				row("OK", fmt.Sprintf("adapter: %s listener %s (pid %s; read-only check)", what, listener, cpid))
+			default:
+				row("WARN", fmt.Sprintf("adapter: %s running without TCP listener (pid %s)", what, cpid))
 			}
 		}
 	}
-	return rows, failed, keyRejected, listing
 }
 
 // adapterLine is the one adapter row, or none (kind ""). running is

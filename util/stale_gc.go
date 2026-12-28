@@ -51,7 +51,7 @@ const gcScanLimit = time.Second
 // cannot keep a candidate the test is not about (#1414).
 var gcProcessScan = psOutput
 
-func GCStale(state, profiles, tmp string) {
+func GCStale(state, profiles, tmp string, bridgeLive func(lines []string, dir string) bool) {
 	now := time.Now()
 	old := func(p string, age time.Duration) bool {
 		fi, err := os.Lstat(p)
@@ -138,7 +138,7 @@ func GCStale(state, profiles, tmp string) {
 	overlays, _ := filepath.Glob(filepath.Join(paths.GlobQuote(profiles), "*", "cache", "launch-settings.*"))
 	var bridges, envs, ends, views, agentRuns []string
 	ents, _ := os.ReadDir(tmp)
-	bridgePrefix := bridgeScratchPrefix()
+	bridgePrefix := "ccmorph-bridge-" + strconv.Itoa(os.Getuid()) + "-"
 	for _, e := range ents {
 		switch n := e.Name(); {
 		case strings.HasPrefix(n, "ccmorph-launch-settings."):
@@ -271,75 +271,21 @@ func GCStale(state, profiles, tmp string) {
 			_ = os.Remove(f)
 		}
 	}
-	drivers := AllBridgeDriversIn(state)
+	if bridgeLive == nil {
+		bridgeLive = func(lines []string, d string) bool {
+			needle := filepath.Join(d, "config.yaml")
+			for _, line := range lines {
+				if strings.Contains(line, needle) {
+					return true
+				}
+			}
+			return false
+		}
+	}
 	for _, d := range bridges {
 		// Each driver must recognize its live scratch directory (#1550).
-		if paths.IsDir(d) && old(d, 12*time.Hour) && scanOnce() && !linesNameBridge(drivers, liveLines, d) {
+		if paths.IsDir(d) && old(d, 12*time.Hour) && scanOnce() && !bridgeLive(liveLines, d) {
 			_ = os.RemoveAll(d)
 		}
 	}
 }
-
-func linesNameBridge(drivers []BridgeDriver, lines []string, d string) bool {
-	for _, line := range lines {
-		if cmdlineNamesBridge(drivers, line, d) {
-			return true
-		}
-	}
-	return false
-}
-
-func cmdlineNamesBridge(drivers []BridgeDriver, line, d string) bool {
-	if d == "" {
-		return false
-	}
-	// Protect the scratch space of a legacy core daemon across upgrades.
-	if hasDirArg(line, "--tmp", d) || hasDirArg(line, "-tmp", d) {
-		words := strings.Fields(line)
-		if len(words) >= 2 && isLauncherComm(filepath.Base(words[0])) && words[1] == agyServe {
-			return true
-		}
-	}
-	for _, driver := range drivers {
-		if driver.namesDir(line, d) {
-			return true
-		}
-	}
-	return false
-}
-
-// hasDirArg reports whether line names dir as flag's value, either as the next
-// argument (`flag dir`) or joined with `=`, at whole-argument boundaries.
-func hasDirArg(line, flag, dir string) bool {
-	for off := 0; off < len(line); {
-		i := strings.Index(line[off:], flag)
-		if i < 0 {
-			return false
-		}
-		i += off
-		off = i + len(flag)
-		if i > 0 && !cmdSpace(line[i-1]) {
-			continue
-		}
-		j := i + len(flag)
-		if j < len(line) && !cmdSpace(line[j]) && line[j] != '=' {
-			continue
-		}
-		if j < len(line) && line[j] == '=' {
-			j++
-		} else {
-			for j < len(line) && cmdSpace(line[j]) {
-				j++
-			}
-		}
-		if strings.HasPrefix(line[j:], dir) {
-			end := j + len(dir)
-			if end == len(line) || cmdSpace(line[end]) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func cmdSpace(c byte) bool { return c == ' ' || c == '\t' || c == '\r' }

@@ -19,7 +19,7 @@ import (
 
 	"github.com/akleizor/ccmorph/quirks"
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 	pidstate "github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -356,7 +356,7 @@ func watchChild(exe string, pid int, state string) error {
 // it -- the split GH-580 ended, mirrored.
 func shimGetenv(env map[string]string) func(string) string {
 	return func(k string) string {
-		if util.IsTicketBudgetEnv(k) {
+		if budget.IsTicketBudgetEnv(k) {
 			return ""
 		}
 		if v, ok := env[k]; ok {

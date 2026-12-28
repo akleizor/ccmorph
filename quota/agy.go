@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/agymodel"
 )
 
 // readAgy reads a provider=agy profile's plan windows from the CLI's own
@@ -29,7 +29,7 @@ func readAgy(parent context.Context, name, agyPath string) Entry {
 	defer cancel()
 	var (
 		usage  []byte
-		models []util.AgyModel
+		models []agymodel.AgyModel
 		uerr   error
 		merr   error
 	)
@@ -37,11 +37,11 @@ func readAgy(parent context.Context, name, agyPath string) Entry {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		usage, uerr = util.AgyOutput(ctx, agyPath, "usage", "--json")
+		usage, uerr = agymodel.AgyOutput(ctx, agyPath, "usage", "--json")
 	}()
 	go func() {
 		defer wg.Done()
-		models, merr = util.AgyModels(ctx, agyPath)
+		models, merr = agymodel.AgyModels(ctx, agyPath)
 	}()
 	wg.Wait()
 	if uerr != nil {
@@ -113,7 +113,7 @@ type agyGroup struct {
 // windows, each named after the pool the provider reports. A pool whose models
 // do not resolve keeps its measured windows as display-only: the view shows
 // them, and the router never paces a model on them.
-func agyReading(out []byte, models []util.AgyModel) ([]Window, error) {
+func agyReading(out []byte, models []agymodel.AgyModel) ([]Window, error) {
 	var r struct {
 		Status  string `json:"status"`
 		Error   string `json:"error"`
@@ -246,7 +246,7 @@ var (
 // take "Gemini 4 Carbon Mini". The answer is never an empty list — an empty
 // list means every model to the router, and that would pace one pool on
 // another's quota.
-func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, error) {
+func agyGroupModels(g agyGroup, models []agymodel.AgyModel) ([]string, error) {
 	_, list, ok := strings.Cut(g.Description, modelMarker)
 	if !ok {
 		return nil, errPoolNamesNoModel
@@ -259,7 +259,7 @@ func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, error) {
 	}
 	var ids []string
 	seen := make(map[string]bool)
-	counts := util.AgyEffortBaseCounts(models)
+	counts := agymodel.AgyEffortBaseCounts(models)
 	for _, m := range models {
 		for _, n := range names {
 			if m.Name == n || strings.HasPrefix(m.Name, n+" (") {
@@ -270,7 +270,7 @@ func agyGroupModels(g agyGroup, models []util.AgyModel) ([]string, error) {
 				// Mirror agyadapter's bare base ID synthesis so bare IDs are
 				// attributed to the same quota pool and split-pool router profiles
 				// without inventing bogus base IDs for standalone "-max" models.
-				if base, ok := util.AgyEffortVariantBase(m, counts); ok && !seen[base] {
+				if base, ok := agymodel.AgyEffortVariantBase(m, counts); ok && !seen[base] {
 					seen[base] = true
 					ids = append(ids, base)
 				}

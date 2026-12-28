@@ -21,6 +21,7 @@ import (
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -170,7 +171,7 @@ func (l *launcher) routeEnv(args []string) int {
 		return 1
 	}
 	if l.envVerb(args) != 0 {
-		util.EndRouteHold(holder, util.BridgeFiles(filepath.Join(l.dir, "auth"), name)[2])
+		util.EndRouteHold(holder, bridge.BridgeFiles(filepath.Join(l.dir, "auth"), name)[2])
 		l.providerStop()
 		return 1
 	}

@@ -88,106 +88,17 @@ func (l *launcher) dispatch(args []string) int {
 	}
 	switch first {
 	case "", "-h", "--help", "help":
-		rest := args[min(1, len(args)):]
-		if first == "help" && helpAsked(rest) {
-			return l.usage("help")
-		}
-		rest = slices.DeleteFunc(slices.Clone(rest), func(a string) bool { return a == "-h" || a == "--help" })
-		topic := ""
-		if len(rest) == 2 {
-			if pair := rest[0] + " " + rest[1]; usageTopics[pair][0] != "" {
-				topic = pair
-			} else {
-				return l.extraArg("help", rest[1])
-			}
-		} else if len(rest) > 2 {
-			return l.extraArg("help", rest[1])
-		} else if len(rest) == 1 {
-			topic = rest[0]
-		}
-		return l.usage(topic)
+		return dispatchHelp(l, first, args)
 	case "-v", "-V", "--version", "version":
-		if helpAsked(args[1:]) {
-			return l.usage("version")
-		}
-		if len(args) > 1 {
-			return l.extraArg("version", args[1])
-		}
-		fmt.Println("ccmorph " + l.version)
-		return 0
+		return dispatchVersion(l, args)
 	case "_backend_env":
 		fmt.Println(strings.Join(l.backend, "\n"))
 		return 0
 	case "_env_keys": // tests: one of the Go env-key lists, a key per line
-		lists := map[string][]string{"tuning": l.tuning, "profile": l.profileEnv, "launch": l.launchEnv,
-			"backend": l.backend, "mapping": l.mapping}
-		v, ok := lists[strings.Join(args[1:], "")]
-		if !ok {
-			return 2
-		}
-		fmt.Println(strings.Join(v, "\n"))
-		return 0
+		return dispatchEnvKeys(l, args[1:])
 	}
-	if rest := args[1:]; first == "run" {
-		// After a run profile the words are Claude Code's (INTENT promise 6), so
-		// only a leading -h/--help is ccmorph's.
-		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help") {
-			return l.usage("run")
-		}
-	} else if first == "models" || first == "doctor" || first == "serve" {
-		// Answer help before secureDirs, so no picker opens and no state is
-		// provisioned. Subcommands (models price|context|probe, doctor check)
-		// carry their own help page in usageTopics.
-		if helpAsked(rest) {
-			if len(rest) > 0 {
-				if topic := first + " " + rest[0]; usageTopics[topic][0] != "" {
-					return l.usage(topic)
-				}
-			}
-			return l.usage(first)
-		}
-	} else if first == "router" {
-		// Help wins before any router action, so router on --help never turns
-		// the router on (#784). Words after dispatch's -- are the worker's
-		// claude flags, as words after a run profile are Claude Code's.
-		own := rest
-		if i := slices.Index(rest, "--"); i >= 0 {
-			own = rest[:i]
-		}
-		if helpAsked(own) {
-			if len(rest) > 0 {
-				if page, ok := routerSubHelp[rest[0]]; ok {
-					fmt.Print(page)
-					return 0
-				}
-			}
-			return l.usage("router")
-		}
-	} else if n, public := verbArity[first]; public {
-		// rm and mv take a leading `--` separator, so a skipped conf whose
-		// stem is a flag or a help word is named as what it is —
-		// `ccmorph rm -- --help` removes that conf instead of opening help
-		// (GH-915). Only that leading separator is discounted, because rm and
-		// mv consume only that one: a `--` anywhere else is an extra word,
-		// exactly as on main.
-		own, words := rest, rest
-		if first == "rm" || first == "mv" {
-			if len(rest) > 0 && rest[0] == "--" {
-				own, words = nil, rest[1:]
-			}
-		}
-		if helpAsked(own) {
-			return l.usage(first)
-		}
-		if first == "quota" && len(rest) > 1 && rest[0] == "spend" && rest[1] == "--task" {
-			n = 4
-		}
-		if first == "hop" && len(rest) > 0 && rest[0] == hopSlashFlag {
-			n++ // the slash command's marker is not a word the user typed
-		}
-		if len(words) > n {
-			return l.extraArg(first, words[n])
-		}
+	if rc, done := dispatchHelpAndArity(l, first, args[1:]); done {
+		return rc
 	}
 	switch first {
 	case "update":
@@ -198,7 +109,7 @@ func (l *launcher) dispatch(args []string) int {
 		return l.doctorVerb(args[1:])
 	}
 	// These verbs can diagnose or bypass an invalid pointer, or replace it with use.
-	if !l.secureDirs(first == "list" || first == "use" || first == "run") {
+	if !l.secureDirs(allowsInvalidActive(first)) {
 		l.err("cannot secure ccmorph directories")
 		return 1
 	}
@@ -207,26 +118,8 @@ func (l *launcher) dispatch(args []string) int {
 		return 0
 	case "run":
 		return l.runVerb(args[1:])
-	case "start":
-		return l.retired("start", "run", args)
-	case "default":
-		return l.retired("default", "use", args)
-	case "show":
-		return l.retired("show", "inspect", args)
-	case "cred", "creds", "secret":
-		target := "<profile>"
-		if len(args) > 1 {
-			target = strings.Join(args[1:], " ")
-		}
-		return l.retired(first, "get "+target+" api_key", nil)
-	case "price":
-		return l.retired("price", "models price", args)
-	case "context":
-		return l.retired("context", "models context", args)
-	case "probe", retiredVerb:
-		return l.retired(first, "models probe", args)
-	case "check":
-		return l.retired("check", "doctor check", args)
+	case "start", "default", "show", "cred", "creds", "secret", "price", "context", "probe", retiredVerb, "check":
+		return dispatchRetired(l, first, args)
 	case "_route_env":
 		return l.routeEnv(args[1:])
 	case "_route_stop":
@@ -238,6 +131,154 @@ func (l *launcher) dispatch(args []string) int {
 		return l.verb(args)
 	}
 	return l.unknown(first, args)
+}
+
+func allowsInvalidActive(verb string) bool {
+	return verb == "list" || verb == "use" || verb == "run"
+}
+
+func dispatchHelp(l *launcher, first string, args []string) int {
+	rest := args[min(1, len(args)):]
+	if first == "help" && helpAsked(rest) {
+		return l.usage("help")
+	}
+	rest = slices.DeleteFunc(slices.Clone(rest), func(a string) bool { return a == "-h" || a == "--help" })
+	topic := ""
+	switch {
+	case len(rest) == 2:
+		if pair := rest[0] + " " + rest[1]; usageTopics[pair][0] != "" {
+			topic = pair
+		} else {
+			return l.extraArg("help", rest[1])
+		}
+	case len(rest) > 2:
+		return l.extraArg("help", rest[1])
+	case len(rest) == 1:
+		topic = rest[0]
+	}
+	return l.usage(topic)
+}
+
+func dispatchVersion(l *launcher, args []string) int {
+	if helpAsked(args[1:]) {
+		return l.usage("version")
+	}
+	if len(args) > 1 {
+		return l.extraArg("version", args[1])
+	}
+	fmt.Println("ccmorph " + l.version)
+	return 0
+}
+
+func dispatchEnvKeys(l *launcher, rest []string) int {
+	lists := map[string][]string{"tuning": l.tuning, "profile": l.profileEnv, "launch": l.launchEnv,
+		"backend": l.backend, "mapping": l.mapping}
+	v, ok := lists[strings.Join(rest, "")]
+	if !ok {
+		return 2
+	}
+	fmt.Println(strings.Join(v, "\n"))
+	return 0
+}
+
+func dispatchHelpAndArity(l *launcher, first string, rest []string) (int, bool) {
+	switch first {
+	case "run":
+		// After a run profile the words are Claude Code's (INTENT promise 6), so
+		// only a leading -h/--help is ccmorph's.
+		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help") {
+			return l.usage("run"), true
+		}
+		return 0, false
+	case "models", "doctor", "serve":
+		// Answer help before secureDirs, so no picker opens and no state is
+		// provisioned. Subcommands (models price|context|probe, doctor check)
+		// carry their own help page in usageTopics.
+		if !helpAsked(rest) {
+			return 0, false
+		}
+		if len(rest) > 0 {
+			if topic := first + " " + rest[0]; usageTopics[topic][0] != "" {
+				return l.usage(topic), true
+			}
+		}
+		return l.usage(first), true
+	case "router":
+		return dispatchRouterHelp(l, rest)
+	}
+	return dispatchArityHelp(l, first, rest)
+}
+
+func dispatchRouterHelp(l *launcher, rest []string) (int, bool) {
+	// Help wins before any router action, so router on --help never turns
+	// the router on (#784). Words after dispatch's -- are the worker's
+	// claude flags, as words after a run profile are Claude Code's.
+	own := rest
+	if i := slices.Index(rest, "--"); i >= 0 {
+		own = rest[:i]
+	}
+	if !helpAsked(own) {
+		return 0, false
+	}
+	if len(rest) > 0 {
+		if page, ok := routerSubHelp[rest[0]]; ok {
+			fmt.Print(page)
+			return 0, true
+		}
+	}
+	return l.usage("router"), true
+}
+
+func dispatchArityHelp(l *launcher, first string, rest []string) (int, bool) {
+	n, public := verbArity[first]
+	if !public {
+		return 0, false
+	}
+	// rm and mv take a leading `--` separator, so a skipped conf whose
+	// stem is a flag or a help word is named as what it is —
+	// `ccmorph rm -- --help` removes that conf instead of opening help
+	// (GH-915). Only that leading separator is discounted, because rm and
+	// mv consume only that one: a `--` anywhere else is an extra word,
+	// exactly as on main.
+	own, words := rest, rest
+	if (first == "rm" || first == "mv") && len(rest) > 0 && rest[0] == "--" {
+		own, words = nil, rest[1:]
+	}
+	if helpAsked(own) {
+		return l.usage(first), true
+	}
+	if first == "quota" && len(rest) > 1 && rest[0] == "spend" && rest[1] == "--task" {
+		n = 4
+	}
+	if first == "hop" && len(rest) > 0 && rest[0] == hopSlashFlag {
+		n++ // the slash command's marker is not a word the user typed
+	}
+	if len(words) > n {
+		return l.extraArg(first, words[n]), true
+	}
+	return 0, false
+}
+
+var retiredReplacement = map[string]string{
+	"start":     "run",
+	"default":   "use",
+	"show":      "inspect",
+	"price":     "models price",
+	"context":   "models context",
+	"probe":     "models probe",
+	retiredVerb: "models probe",
+	"check":     "doctor check",
+}
+
+func dispatchRetired(l *launcher, first string, args []string) int {
+	if first == "cred" || first == "creds" || first == "secret" {
+		target := "<profile>"
+		if len(args) > 1 {
+			target = strings.Join(args[1:], " ")
+		}
+		return l.retired(first, "get "+target+" api_key", nil)
+	}
+	return l.retired(first, retiredReplacement[first], args)
 }
 
 // unknown answers a word no verb matched. A word that names a command — a
@@ -377,60 +418,90 @@ func (l *launcher) normalizePluginIndex() {
 // runVerb is `ccmorph run [profile] [-i] [-- args]`: pick the profile, strip run's
 // own separator and launch.
 func (l *launcher) runVerb(args []string) int {
+	account, interactive, rest, rc := parseRunVerbArgs(l, args)
+	if rc != 0 {
+		return rc
+	}
+	rest = prepareRunVerbClaudeArgs(rest)
+	return execRunLaunch(l, account, interactive, rest)
+}
+
+func parseRunVerbArgs(l *launcher, args []string) (account string, interactive bool, rest []string, rc int) {
 	if len(args) > 0 && (args[0] == "-a" || args[0] == "--profile" || strings.HasPrefix(args[0], "--profile=")) {
 		l.err("launch profile is positional: ccmorph run <profile>")
-		return 2
+		return "", false, nil, 2
 	}
-	hasI, interactive := false, false
+	hasI := false
 	if len(args) > 0 && (args[0] == "-i" || args[0] == "--interactive") {
 		hasI, interactive, args = true, true, args[1:]
 	}
 	// A short word that is not one of Claude Code's options is a profile name
 	// typed with a leading hyphen, not a launch flag (#373).
 	if len(args) > 0 && !l.runFlag(args[0]) {
-		return l.badName("run", args[0])
+		return "", false, nil, l.badName("run", args[0])
 	}
-	account := ""
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		if l.exists(args[0]) {
-			account, args = args[0], args[1:]
-			if len(args) > 0 && (args[0] == "-i" || args[0] == "--interactive") {
-				interactive, args = true, args[1:]
-			}
-		} else if !l.isClaudeSubcommand(args[0]) {
-			if !profile.ValidName(args[0]) {
-				return l.badName("run", args[0])
-			}
-			l.noProfile(args[0])
-			return 1
-		}
+	account, interactive, args, rc = consumeRunProfile(l, args, interactive)
+	if rc != 0 {
+		return "", false, nil, rc
 	}
-	// The public verb resolves the default once and hands the live name to the
-	// core, so the exec'd launch never reads the pointer again (#1208). An
-	// invalid pointer is refused here with its cause; only a genuinely absent
-	// one keeps the no-default summary.
 	if account == "" && !hasI {
-		name, err := l.resolveDefault()
-		if err != nil {
-			l.err(err.Error())
-			if len(l.confNames()) == 0 {
-				l.err(noProfilesMsg)
-			} else {
-				l.err("set a default with ccmorph use <profile>, or start through the picker: ccmorph run -i")
-			}
-			return 1
+		account, rc = resolveRunDefaultProfile(l)
+		if rc != 0 {
+			return "", false, nil, rc
 		}
-		if name == "" {
-			if len(l.confNames()) == 0 {
-				l.err(noProfilesMsg)
-				return 1
-			}
-			l.err("no default profile set — run: ccmorph use <profile> or ccmorph run -i")
-			l.accountsHint()
-			return 1
-		}
-		account = name
 	}
+	return account, interactive, args, 0
+}
+
+func consumeRunProfile(l *launcher, args []string, interactive bool) (string, bool, []string, int) {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return "", interactive, args, 0
+	}
+	if l.exists(args[0]) {
+		account, rest := args[0], args[1:]
+		if len(rest) > 0 && (rest[0] == "-i" || rest[0] == "--interactive") {
+			interactive, rest = true, rest[1:]
+		}
+		return account, interactive, rest, 0
+	}
+	if l.isClaudeSubcommand(args[0]) {
+		return "", interactive, args, 0
+	}
+	if !profile.ValidName(args[0]) {
+		return "", false, nil, l.badName("run", args[0])
+	}
+	l.noProfile(args[0])
+	return "", false, nil, 1
+}
+
+// resolveRunDefaultProfile resolves the default once and hands the live name to
+// the core, so the exec'd launch never reads the pointer again (#1208). An
+// invalid pointer is refused here with its cause; only a genuinely absent one
+// keeps the no-default summary.
+func resolveRunDefaultProfile(l *launcher) (string, int) {
+	name, err := l.resolveDefault()
+	if err != nil {
+		l.err(err.Error())
+		if len(l.confNames()) == 0 {
+			l.err(noProfilesMsg)
+		} else {
+			l.err("set a default with ccmorph use <profile>, or start through the picker: ccmorph run -i")
+		}
+		return "", 1
+	}
+	if name == "" {
+		if len(l.confNames()) == 0 {
+			l.err(noProfilesMsg)
+			return "", 1
+		}
+		l.err("no default profile set — run: ccmorph use <profile> or ccmorph run -i")
+		l.accountsHint()
+		return "", 1
+	}
+	return name, 0
+}
+
+func prepareRunVerbClaudeArgs(args []string) []string {
 	// `--` is run's own separator only in prefix position; later ones are Claude Code's.
 	sep := runSeparator(args)
 	hadSeparator := sep >= 0
@@ -446,8 +517,12 @@ func (l *launcher) runVerb(args []string) int {
 	// the BARE lone word: a word behind run's `--` is on the user's side of
 	// that promise, so it stays the prompt it is (#751).
 	if !hadSeparator && len(args) == 1 && args[0] == "version" {
-		args = []string{"--version"}
+		return []string{"--version"}
 	}
+	return args
+}
+
+func execRunLaunch(l *launcher, account string, interactive bool, args []string) int {
 	sub := "0"
 	if l.hasClaudeSubcommand(args) {
 		sub = "1"

@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 func writeFakeBin(t *testing.T, dir, name, body string) {
@@ -281,10 +281,10 @@ func TestBridgeGoneDetectsDeadSharedBridgePID(t *testing.T) {
 	if bridgeGone(nil) {
 		t.Fatal("nil bridge must not report gone")
 	}
-	if bridgeGone(&util.SharedBridge{PID: ""}) {
+	if bridgeGone(&bridge.SharedBridge{PID: ""}) {
 		t.Fatal("empty PID bridge must not report gone")
 	}
-	if !bridgeGone(&util.SharedBridge{PID: "9999999"}) {
+	if !bridgeGone(&bridge.SharedBridge{PID: "9999999"}) {
 		t.Fatal("dead PID must report bridgeGone == true")
 	}
 }

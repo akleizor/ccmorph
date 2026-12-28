@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/ordjson"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 func TestCanonMatchesPythonDumps(t *testing.T) {
@@ -315,7 +315,7 @@ func TestTaskTags(t *testing.T) {
 	if g := tagsOf(h); g.session != nil {
 		t.Errorf("the request's own key must never become a session: %v", *g.session)
 	}
-	if util.ValidTaskTag("x\n") {
+	if wire.ValidTaskTag("x\n") {
 		t.Fatal("$ must not match before a trailing newline")
 	}
 }
@@ -1529,7 +1529,7 @@ func parseTimeRow(line string) bool {
 	}
 	task, _ := d.str("task")
 	outcome, _ := d.str("outcome")
-	return util.ValidTaskTag(task) && (outcome == "accepted")
+	return wire.ValidTaskTag(task) && (outcome == "accepted")
 }
 
 func TestParseTime(t *testing.T) {

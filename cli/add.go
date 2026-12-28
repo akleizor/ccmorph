@@ -14,6 +14,7 @@ import (
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -215,7 +216,7 @@ func (l *launcher) addProvider(name, provider string) int {
 		l.rollback(name)
 		return 1
 	}
-	fmt.Println(l.accent + "Added" + l.reset + " " + name + " (" + providerLabel(l.dir, provider) + " · via " + util.BridgeDriverForIn(l.dir, provider).DisplayBinary() + ")")
+	fmt.Println(l.accent + "Added" + l.reset + " " + name + " (" + providerLabel(l.dir, provider) + " · via " + bridge.BridgeDriverForIn(l.dir, provider).DisplayBinary() + ")")
 	fmt.Println(l.dim + "Set a default model:  ccmorph set " + name + " model <model-id>" + l.reset)
 	fmt.Println(l.dim + "Configure defaults: ccmorph config " + name + l.reset)
 	return 0
@@ -229,7 +230,7 @@ const browserLogins = "Antigravity, Codex, Devin, Kimi For Coding (global), " +
 
 // providerLogin checks CLI-owned sign-in or runs cliproxyapi's login into auth/<name>.
 func (l *launcher) providerLogin(name, provider string) bool {
-	driver := util.BridgeDriverForIn(l.dir, provider)
+	driver := bridge.BridgeDriverForIn(l.dir, provider)
 	bin, why := driver.LookupBinary()
 	if why != "" {
 		l.err(why)
@@ -281,7 +282,7 @@ func (l *launcher) providerLogin(name, provider string) bool {
 	conf := filepath.Join(tmp, "config.yaml")
 	confPath := filepath.Join(l.dir, name+".conf")
 	yaml := "host: \"127.0.0.1\"\nport: 0\nauth-dir: \"" + auth + "\"\napi-keys:\n  - \"unused\"\n" +
-		util.ClipProxyLine(util.ProviderProxy(confPath))
+		bridge.ClipProxyLine(bridge.ProviderProxy(confPath))
 	if atomicWrite(conf, yaml) != nil {
 		return false
 	}
@@ -378,7 +379,7 @@ func (l *launcher) login(args []string) int {
 	if !l.providerLogin(name, f["provider"]) {
 		return 1
 	}
-	if driver := util.BridgeDriverForIn(l.dir, f["provider"]); driver.VerifyLogin != nil {
+	if driver := bridge.BridgeDriverForIn(l.dir, f["provider"]); driver.VerifyLogin != nil {
 		fmt.Println(driver.CLIName + " (" + driver.DisplayBinary() + ") is signed in (to switch accounts, run: " + driver.DisplayBinary() + ")")
 	}
 	return 0

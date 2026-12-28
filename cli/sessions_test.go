@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 )
 
 func startTestSleepChild(t *testing.T) int {
@@ -324,7 +326,7 @@ func TestGCStaleSweepsDeadSessionRecords(t *testing.T) {
 	}
 	_ = os.Chtimes(live, oldTime, oldTime)
 
-	util.GCStale(state, profiles, tmp)
+	util.GCStale(state, profiles, tmp, nil)
 	if _, err := os.Stat(dead); !os.IsNotExist(err) {
 		t.Errorf("dead session record was not reaped")
 	}
@@ -338,10 +340,10 @@ func TestGCStaleSweepsDeadSessionRecords(t *testing.T) {
 // probe, not a previous test's fake — a test may call this more than once.
 var realProbeDaemon = probeDaemon
 
-func withProbeDaemon(t *testing.T, h util.DaemonHealth, err error) {
+func withProbeDaemon(t *testing.T, h daemonclient.DaemonHealth, err error) {
 	t.Helper()
 	t.Cleanup(func() { probeDaemon = realProbeDaemon })
-	probeDaemon = func(string) (util.DaemonHealth, error) { return h, err }
+	probeDaemon = func(string) (daemonclient.DaemonHealth, error) { return h, err }
 }
 
 func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
@@ -363,8 +365,8 @@ func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
 	}
 
 	// A current daemon: version and binary shown, no outdated marker.
-	withProbeDaemon(t, util.DaemonHealth{
-		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(),
+	withProbeDaemon(t, daemonclient.DaemonHealth{
+		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(),
 	}, nil)
 	report := read()
 	if !report.Daemon.Running {
@@ -373,8 +375,8 @@ func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
 	if report.Daemon.Version != Version {
 		t.Errorf("daemon version = %q, want %q", report.Daemon.Version, Version)
 	}
-	if report.Daemon.Binary != util.CurrentCoreIdentity() {
-		t.Errorf("daemon binary = %q, want %q", report.Daemon.Binary, util.CurrentCoreIdentity())
+	if report.Daemon.Binary != bridge.CurrentCoreIdentity() {
+		t.Errorf("daemon binary = %q, want %q", report.Daemon.Binary, bridge.CurrentCoreIdentity())
 	}
 	if report.Daemon.Outdated {
 		t.Errorf("an up-to-date daemon must not be marked outdated: %+v", report.Daemon)
@@ -392,8 +394,8 @@ func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
 
 	// The daemon says its own on-disk binary replaced it: outdated in both
 	// views.
-	withProbeDaemon(t, util.DaemonHealth{
-		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(), Outdated: true,
+	withProbeDaemon(t, daemonclient.DaemonHealth{
+		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(), Outdated: true,
 	}, nil)
 	if report = read(); !report.Daemon.Outdated {
 		t.Errorf("stale daemon must be outdated in --json: %+v", report.Daemon)
@@ -405,8 +407,8 @@ func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
 
 	// An identity strictly older than this command (Cellar-style upgrade at a
 	// new path) is outdated too, even without the daemon's own flag.
-	withProbeDaemon(t, util.DaemonHealth{
-		PID: 4242, Version: Version, Binary: staleIdentity(t, util.CurrentCoreIdentity()),
+	withProbeDaemon(t, daemonclient.DaemonHealth{
+		PID: 4242, Version: Version, Binary: staleIdentity(t, bridge.CurrentCoreIdentity()),
 	}, nil)
 	if report = read(); !report.Daemon.Outdated {
 		t.Errorf("daemon older than this command must be outdated in --json: %+v", report.Daemon)
@@ -419,7 +421,7 @@ func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
 
 func TestSessionsWithoutDaemonReportsNone(t *testing.T) {
 	dir := t.TempDir()
-	withProbeDaemon(t, util.DaemonHealth{}, errors.New("connect: no such file or directory"))
+	withProbeDaemon(t, daemonclient.DaemonHealth{}, errors.New("connect: no such file or directory"))
 	l := &launcher{dir: dir, profileDirs: t.TempDir(), version: "0.6.64"}
 	out, rc := captureStdout(t, func() int { return l.sessions([]string{"--json"}) })
 	if rc != 0 {

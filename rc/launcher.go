@@ -24,7 +24,7 @@ import (
 
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -430,9 +430,9 @@ func (s *launcherSession) ownEdge(ctx context.Context, args LauncherArgs, overri
 		// Gateway routes lease the adapter from the single ccmorph daemon.
 		// Prewarm the lease so the detached edge-proxy acquires it quickly;
 		// the edge process itself holds the lease while it runs.
-		lease, ok := util.AcquireDaemonLease(s.rt.CorePath, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), args.Route, p.Model, "subagent", os.Getpid(), s.rt.Stderr)
+		lease, ok := daemonclient.AcquireDaemonLease(s.rt.CorePath, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), args.Route, p.Model, "subagent", os.Getpid(), s.rt.Stderr)
 		if !ok {
-			return EdgeRecord{}, nil, fmt.Errorf("route profile %q: adapter did not start (see %s)", args.Route, util.DaemonLogPath(s.rt.StateRoot()))
+			return EdgeRecord{}, nil, fmt.Errorf("route profile %q: adapter did not start (see %s)", args.Route, daemonclient.DaemonLogPath(s.rt.StateRoot()))
 		}
 		defer lease.Close()
 	}
@@ -949,7 +949,7 @@ func (s *launcherSession) handoffCurrent(upPath, target string, owner int, start
 	return UpstreamListening(up.Upstream.Value)
 }
 
-func (s *launcherSession) buildHandoffRecord(ctx context.Context, target, model string, owner int, started string) (HandoffRecord, *util.DaemonLease, error) {
+func (s *launcherSession) buildHandoffRecord(ctx context.Context, target, model string, owner int, started string) (HandoffRecord, *daemonclient.DaemonLease, error) {
 	routeEnv, key, err := s.resolveEndpoint(ctx, target, owner, started)
 	if err != nil {
 		return HandoffRecord{}, nil, err
@@ -965,16 +965,16 @@ func (s *launcherSession) buildHandoffRecord(ctx context.Context, target, model 
 		Edge:        Some(owner),
 		EdgeStarted: Some(started),
 	}
-	var prewarm *util.DaemonLease
+	var prewarm *daemonclient.DaemonLease
 	if direct {
 		hand.Upstream = Some(upstream)
 	} else {
 		// Gateway routes lease the adapter from the single ccmorph daemon. The
 		// lease is prewarmed here so the edge's Take is fast; the edge process
 		// acquires and holds its own lease when it takes the handoff.
-		lease, ok := util.AcquireDaemonLease(s.rt.CorePath, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), target, model, "subagent", owner, s.rt.Stderr)
+		lease, ok := daemonclient.AcquireDaemonLease(s.rt.CorePath, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), target, model, "subagent", owner, s.rt.Stderr)
 		if !ok {
-			return HandoffRecord{}, nil, fmt.Errorf("route profile %q: adapter did not start (see %s)", target, util.DaemonLogPath(s.rt.StateRoot()))
+			return HandoffRecord{}, nil, fmt.Errorf("route profile %q: adapter did not start (see %s)", target, daemonclient.DaemonLogPath(s.rt.StateRoot()))
 		}
 		prewarm = lease
 		hand.Upstream = Some("http://127.0.0.1:" + lease.Port)

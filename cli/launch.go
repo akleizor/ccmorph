@@ -23,6 +23,9 @@ import (
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/budget"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -41,7 +44,7 @@ type launcher struct {
 	version    string
 
 	adapterPID         int
-	daemonLease        *util.DaemonLease
+	daemonLease        *daemonclient.DaemonLease
 	guardedAdapterStop func()
 	adapterProfile     string
 	adapterPort        string
@@ -50,11 +53,11 @@ type launcher struct {
 	// nil marks an ordinary launch. A guarded launch gets a private adapter,
 	// never a shared one: the shared listener serves its profile unguarded,
 	// and its allowance belongs to whoever started it.
-	ticket                  *util.TicketBudget
+	ticket                  *budget.TicketBudget
 	providerPID, providerTD string
 	providerAuth            string
 	providerHolder          string
-	providerBridge          *util.SharedBridge
+	providerBridge          *bridge.SharedBridge
 	providerActive          string
 	providerPort            string
 	providerKey             string
@@ -106,7 +109,7 @@ func (l *launcher) launchMain(args []string) int {
 	// spend anything exists. The shim enforces the pair; the launcher only
 	// decides which paths a guarded launch may take (a private adapter, no
 	// shared bridge, no hop).
-	ticket, ticketErr := util.ParseTicketBudget(os.LookupEnv)
+	ticket, ticketErr := budget.ParseTicketBudget(os.LookupEnv)
 	if ticketErr != nil {
 		fmt.Fprintln(os.Stderr, "ccmorph: "+ticketErr.Error())
 		return 1
@@ -141,7 +144,7 @@ func (l *launcher) launchMain(args []string) int {
 	}
 }
 
-func (l *launcher) runLaunchMain(args []string, ticket *util.TicketBudget) int {
+func (l *launcher) runLaunchMain(args []string, ticket *budget.TicketBudget) int {
 
 	// One stage of the launch, for the zsh entry points and the tests.
 	if len(args) > 0 {
@@ -593,7 +596,7 @@ func (l *launcher) claudeHelp() string {
 		return v
 	}
 	cmd := exec.Command("claude", "--help")
-	cmd.Env = util.WithoutTicketBudget(cmd.Environ())
+	cmd.Env = budget.WithoutTicketBudget(cmd.Environ())
 	help, _ := cmd.Output()
 	l.memo["claude --help"] = string(help)
 	return string(help)

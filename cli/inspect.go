@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"strings"
 
 	"github.com/akleizor/ccmorph/profile"
@@ -54,7 +55,7 @@ func (l *launcher) inspect(args []string) int {
 		grid(10, "endpoint", strings.TrimPrefix(shownEndpoint(base), "https://"))
 	}
 	if typ == "provider" {
-		grid(10, "bridge", util.BridgeDriverForIn(l.dir, f["provider"]).DisplayBinary())
+		grid(10, "bridge", bridge.BridgeDriverForIn(l.dir, f["provider"]).DisplayBinary())
 	}
 
 	// The conf's own model= line, already read above, is the row's value. The

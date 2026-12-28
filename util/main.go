@@ -12,36 +12,41 @@ import (
 	"github.com/akleizor/ccmorph/ordjson"
 )
 
-type verb func(args []string, in io.Reader, out, errw io.Writer) int
+// Verb is one `ccmorph-core util <verb>` handler.
+type Verb = func(args []string, in io.Reader, out, errw io.Writer) int
 
-var verbs = map[string]verb{
-	"bridge-start":   bridgeStart,
+var verbs = map[string]Verb{
 	"route-hold":     routeHold,
 	"claude-session": claudeSession,
 }
 
-// Register adds verbs this package cannot reach itself. `util` sits above
-// `profile`, `ctxwindow` and `settingscompose` and below `agentproxy`, which
-// imports it, so a rule agentproxy owns cannot be spelled here without copying
-// it. cmd/ccmorph-core, which imports both, registers those words instead: the
-// rule keeps its one home and `util <verb>` keeps its one verb surface (ADR
-// 0001). A name already taken is a programming error and panics at start-up.
-func Register(more map[string]func(args []string, in io.Reader, out, errw io.Writer) int) {
-	for name, v := range more {
-		if verbs[name] != nil {
-			panic("util: verb " + name + " is registered twice")
-		}
-		verbs[name] = v
-	}
+// Main runs `util <verb> args...` over the built-in util verbs.
+func Main(args []string, in io.Reader, out, errw io.Writer) int {
+	return MainWithVerbs(args, in, out, errw, nil)
 }
 
-// Main runs `util <verb> args...` and returns its exit status.
-func Main(args []string, in io.Reader, out, errw io.Writer) int {
-	if len(args) == 0 || verbs[args[0]] == nil {
+// MainWithVerbs runs `util <verb> args...` over the built-in util verbs plus
+// caller-supplied extra verbs (such as bridge-start and agentproxy RC verbs).
+// Higher layers pass their verbs explicitly instead of mutating package state.
+func MainWithVerbs(args []string, in io.Reader, out, errw io.Writer, extra map[string]Verb) int {
+	if len(args) == 0 {
 		fmt.Fprintln(errw, "usage: ccmorph-core util <verb> ...")
 		return 2
 	}
-	return verbs[args[0]](args[1:], in, out, errw)
+	v := verbs[args[0]]
+	if extra != nil {
+		if ev, ok := extra[args[0]]; ok {
+			if v != nil {
+				panic("util: verb " + args[0] + " is registered twice")
+			}
+			v = ev
+		}
+	}
+	if v == nil {
+		fmt.Fprintln(errw, "usage: ccmorph-core util <verb> ...")
+		return 2
+	}
+	return v(args[1:], in, out, errw)
 }
 
 // jsonOut is the compact JSON a shell caller parses.

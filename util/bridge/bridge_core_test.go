@@ -1,4 +1,4 @@
-package util_test
+package bridge_test
 
 import (
 	"os"

@@ -19,9 +19,9 @@ import (
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // exportBuckets are the token counts a record carries, in the order written.
@@ -234,7 +234,7 @@ func convertReceipt(row map[string]any) (stamp time.Time, rec *exportRecord, cou
 	// The identity is util.ResponseKey's: id, stamp as written and, when it has
 	// one, the turn, so a response the store holds under two names counts once,
 	// the way quota counts it, while a recycled id's other turn stays its own.
-	sum := sha256.Sum256([]byte(util.ResponseKey(rid, rawStamp, turn)))
+	sum := sha256.Sum256([]byte(wire.ResponseKey(rid, rawStamp, turn)))
 	key := hex.EncodeToString(sum[:])
 	session := row["task"]
 	if !ordjson.Truthy(session) {

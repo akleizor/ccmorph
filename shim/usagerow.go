@@ -20,8 +20,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // --- usage rows from the client's own transcript --------------------------------
@@ -424,25 +424,25 @@ func archivedTimestamp(responseID, turnID, timestamp string) string {
 }
 
 func applyTranscriptTags(s *UsageSidecar, session string) {
-	if util.ValidTaskTag(session) {
+	if wire.ValidTaskTag(session) {
 		s.tags.session = &session
 	}
 	taskEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_TASK"))
 	if taskEnv == "" {
 		taskEnv = strings.TrimSpace(os.Getenv("CCMORPH_TASK"))
 	}
-	if util.ValidTaskTag(taskEnv) {
+	if wire.ValidTaskTag(taskEnv) {
 		s.tags.task = &taskEnv
 	}
 	parentEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_PARENT"))
-	if util.ValidTaskTag(parentEnv) && parentEnv != session {
+	if wire.ValidTaskTag(parentEnv) && parentEnv != session {
 		s.tags.parent = &parentEnv
 	}
 	attemptEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_ATTEMPT"))
 	if attemptEnv == "" {
 		attemptEnv = strings.TrimSpace(os.Getenv("CCMORPH_ATTEMPT"))
 	}
-	if util.ValidAttemptTag(attemptEnv) {
+	if wire.ValidAttemptTag(attemptEnv) {
 		if n, _ := strconv.Atoi(attemptEnv); n > 0 && n < 1000 {
 			s.tags.attempt = n
 		}
@@ -672,10 +672,10 @@ func mergeExisting(s *UsageSidecar, responseID, turnID, timestamp string, usage 
 			if tid, ok := d.str("turn_id"); !ok || tid != turnID {
 				continue
 			}
-			if prevTask, ok := d.str("task"); ok && util.ValidTaskTag(prevTask) {
+			if prevTask, ok := d.str("task"); ok && wire.ValidTaskTag(prevTask) {
 				s.tags.task = &prevTask
 			}
-			if prevParent, ok := d.str("parent"); ok && util.ValidTaskTag(prevParent) {
+			if prevParent, ok := d.str("parent"); ok && wire.ValidTaskTag(prevParent) {
 				s.tags.parent = &prevParent
 			}
 			if asp, ok := d.last("attempt"); ok {

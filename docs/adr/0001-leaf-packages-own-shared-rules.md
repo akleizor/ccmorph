@@ -4,32 +4,16 @@ Status: accepted (2026-11-29)
 
 ## Context
 
-The Go packages form one acyclic graph (Go refuses a cycle):
-
-```
-leaves:  netroute  ordjson  util/paths  util/modelid  util/modelsdev  util/proc
-         util/argparse -> ordjson
-         profile       -> ordjson, util/modelid
-         ctxwindow     -> profile, util/*
-         settingscompose -> profile, util/*
-         shim          -> ctxwindow, netroute
-         quirks        -> shim
-         quota         -> shim, ctxwindow
-         agentproxy    -> netroute, util
-         util          -> ctxwindow, profile, settingscompose
-         router        -> agentproxy, quota
-         adapter       -> shim, quirks, util
-         cli           -> all of the above
-         cmd/ccmorph-core -> cli and the verb owners
-```
-
-`util` sits high in that graph, so a helper defined there cannot be reached
-from `profile`, `ctxwindow`, `settingscompose` or `shim`. Each time a rule
-was needed below `util`, it was written out again. #423 moved five
-predicates to `ordjson`; #422 moved the file predicates to `util/paths`;
-#544 found the model-id window marker stripped by hand at 30 sites (15
-case-sensitive, 8 cutting at the first `[`), next to the one helper in
-`util/tier.go` that only the packages above `util` could call.
+The Go packages form one acyclic, tier-checked graph whose live authoritative
+specification is `.go-arch-lint.yml` (enforced on every build by
+`make boundaries`). Historically, `util` sat high in that graph, so a helper
+defined there could not be reached from `profile`, `ctxwindow`,
+`settingscompose`, or `shim`. Each time a rule was needed below `util`, it was
+written out again: #423 moved five predicates to `ordjson`; #422 moved the
+file predicates to `util/paths`; #544 found the model-id window marker
+stripped by hand at 30 sites (15 case-sensitive, 8 cutting at the first `[`),
+next to the one helper in the historical tier helper file that only packages
+above `util` could call.
 
 ## Decision
 
@@ -58,15 +42,25 @@ name the leaf; `util` does not re-export it.
   than reading half of it (maintainer decision 2026-11-29: strict).
 - `ordjson`: ordered JSON and the scalar predicates (#423).
 - `netroute`: proxy and CA routing for outbound HTTP.
+- `util/wire`: wire keys, tag validators, environment parsing helpers, and
+  placeholder/carrier signature constants shared across shim, proxies, and
+  drivers.
+- `util/budget`: metered ticket budget parsing and environment projection.
 
 A new leaf needs a rule with callers in at least two packages that cannot
 reach each other's copy. It must take those callers in the same change.
 
 ## Enforcement
 
-The leaf packages own these rules; `tests/duplicate_definitions_test.py` and
-`tests/repo_layout_test.py` guard the package layout, and callers import the
-leaf packages rather than copying their rules.
+- `.go-arch-lint.yml` (checked via `make boundaries` and
+  `TestArchLintGrantsAreMinimal`) enforces the exact import-tier graph and
+  fails if any component declares an unused dependency grant.
+- Go AST single-owner guards in `cmd/ccmorph-core/arch_guards_test.go`
+  (`TestLivenessProbeSingleOwner`, `TestClaudeHomeSingleOwner`,
+  `TestSettingsFileNamesSingleOwner`, `TestWindowMarkerSingleOwner`) and
+  `util/psgrace_guard_test.go` (`TestPsGraceIsDecidedOnlyInPsOutput`) prevent
+  copies of leaf rules from returning outside their owning package.
+- `tests/repo_layout_test.py` guards the top-level package layout.
 
 ## Consequences
 

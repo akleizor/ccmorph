@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -351,7 +351,7 @@ func TestInstanceClassificationFailureIsolation(t *testing.T) {
 				}
 				if operation != "ensure" {
 					if operation == "guarded-start" {
-						opts.Budget = &util.TicketBudget{}
+						opts.Budget = &budget.TicketBudget{}
 					}
 					opts.Model = required
 					failed, startErr := StartInstance(opts)

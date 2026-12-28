@@ -21,6 +21,7 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -452,7 +453,7 @@ func (l *launcher) modelKnown(name, want string) int {
 	if !ok || profile.Validate(name, f) != nil {
 		return 2
 	}
-	if f["type"] == "provider" && util.BridgeDriverForIn(l.dir, f["provider"]).UsesDiscoveredCatalog {
+	if f["type"] == "provider" && bridge.BridgeDriverForIn(l.dir, f["provider"]).UsesDiscoveredCatalog {
 		d := ctxwindow.ParseDiscovered(f)
 		if d.RouteKnown(f, want) {
 			return int(util.ServedYes)

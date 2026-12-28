@@ -27,7 +27,8 @@ import (
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/router"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -58,11 +59,11 @@ func TestDaemonSharesInstanceAcrossLeasesAndTracksOnlySessions(t *testing.T) {
 	}
 	defer ds.Close()
 
-	l1, ok := util.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 11111, io.Discard)
+	l1, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 11111, io.Discard)
 	if !ok || l1.Port != "41234" {
 		t.Fatalf("session lease failed: ok=%v port=%q", ok, l1.Port)
 	}
-	l2, ok := util.AcquireDaemonLease("", state, profiles, "gw", "m2", "subagent", 22222, io.Discard)
+	l2, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m2", "subagent", 22222, io.Discard)
 	if !ok || l2.Port != "41234" {
 		t.Fatalf("subagent lease failed: ok=%v port=%q", ok, l2.Port)
 	}
@@ -70,19 +71,19 @@ func TestDaemonSharesInstanceAcrossLeasesAndTracksOnlySessions(t *testing.T) {
 		t.Fatalf("startInst called %d times, want 1 shared instance", got)
 	}
 
-	if prof := util.DaemonSessionProfile(state, 11111); prof != "gw" {
+	if prof := daemonclient.DaemonSessionProfile(state, 11111); prof != "gw" {
 		t.Fatalf("session 11111 profile = %q, want gw", prof)
 	}
-	if prof := util.DaemonSessionProfile(state, 22222); prof != "" {
+	if prof := daemonclient.DaemonSessionProfile(state, 22222); prof != "" {
 		t.Fatalf("subagent 22222 must not appear in sessions map, got %q", prof)
 	}
 
 	l1.Close()
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && util.DaemonSessionProfile(state, 11111) != "" {
+	for time.Now().Before(deadline) && daemonclient.DaemonSessionProfile(state, 11111) != "" {
 		time.Sleep(15 * time.Millisecond)
 	}
-	if prof := util.DaemonSessionProfile(state, 11111); prof != "" {
+	if prof := daemonclient.DaemonSessionProfile(state, 11111); prof != "" {
 		t.Fatalf("closed session lease still reported: %q", prof)
 	}
 	l2.Close()
@@ -90,13 +91,13 @@ func TestDaemonSharesInstanceAcrossLeasesAndTracksOnlySessions(t *testing.T) {
 	// After idleProfile elapses with zero leases, the profile entry is evicted.
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		h, err := util.ProbeDaemonHealth(ds.sockPath)
+		h, err := daemonclient.ProbeDaemonHealth(ds.sockPath)
 		if err == nil && len(h.Profiles) == 0 && h.Leases == 0 {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	h, _ := util.ProbeDaemonHealth(ds.sockPath)
+	h, _ := daemonclient.ProbeDaemonHealth(ds.sockPath)
 	t.Fatalf("expected idle profile eviction, still have health=%+v", h)
 }
 
@@ -118,7 +119,7 @@ func TestDaemonConfChangeStartsFreshInstanceAndDrainsOld(t *testing.T) {
 	}
 	defer ds.Close()
 
-	l1, ok := util.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 101, io.Discard)
+	l1, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 101, io.Discard)
 	if !ok || l1.Port != "42001" {
 		t.Fatalf("l1 = ok:%v port:%q", ok, l1.Port)
 	}
@@ -129,7 +130,7 @@ func TestDaemonConfChangeStartsFreshInstanceAndDrainsOld(t *testing.T) {
 	future := time.Now().Add(2 * time.Second)
 	_ = os.Chtimes(conf, future, future)
 
-	l2, ok := util.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 102, io.Discard)
+	l2, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 102, io.Discard)
 	if !ok || l2.Port != "42002" {
 		t.Fatalf("l2 after conf change = ok:%v port:%q, want 42002", ok, l2.Port)
 	}
@@ -152,12 +153,12 @@ func TestDaemonDrainHandsOverSocketWhileKeepingActiveLease(t *testing.T) {
 	}
 	defer ds1.Close()
 
-	l1, ok := util.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 301, io.Discard)
+	l1, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 301, io.Discard)
 	if !ok || l1.Port != "43001" {
 		t.Fatalf("l1 = ok:%v port:%q", ok, l1.Port)
 	}
 
-	if err := util.SendDaemonDrain(ds1.sockPath); err != nil {
+	if err := daemonclient.SendDaemonDrain(ds1.sockPath); err != nil {
 		t.Fatalf("sendDaemonDrain: %v", err)
 	}
 	// ds1 must still be alive because l1 is open, yet its socket is unlinked.
@@ -178,7 +179,7 @@ func TestDaemonDrainHandsOverSocketWhileKeepingActiveLease(t *testing.T) {
 	}
 	defer ds2.Close()
 
-	l2, ok := util.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 302, io.Discard)
+	l2, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 302, io.Discard)
 	if !ok || l2.Port != "43002" {
 		t.Fatalf("l2 on ds2 = ok:%v port:%q, want 43002", ok, l2.Port)
 	}
@@ -191,7 +192,7 @@ func TestDaemonDrainHandsOverSocketWhileKeepingActiveLease(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("ds1 did not exit after its last lease closed")
 	}
-	if _, err := util.ProbeDaemonHealth(ds2.sockPath); err != nil {
+	if _, err := daemonclient.ProbeDaemonHealth(ds2.sockPath); err != nil {
 		t.Fatalf("ds1 shutdown broke ds2 socket: %v", err)
 	}
 }
@@ -216,10 +217,10 @@ func TestDaemonHandoverDoesNotUnlinkReplacementSocket(t *testing.T) {
 			}
 			defer ds1.Close()
 
-			var l1 *util.DaemonLease
+			var l1 *daemonclient.DaemonLease
 			if action == "drain" {
 				var ok bool
-				l1, ok = util.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 301, io.Discard)
+				l1, ok = daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 301, io.Discard)
 				if !ok || l1.Port != "43001" {
 					t.Fatalf("l1 = ok:%v port:%q", ok, l1.Port)
 				}
@@ -252,10 +253,10 @@ func TestDaemonHandoverDoesNotUnlinkReplacementSocket(t *testing.T) {
 			if _, err := os.Stat(ds2.sockPath); err != nil {
 				t.Fatalf("old daemon %s removed replacement socket: %v", action, err)
 			}
-			if _, err := util.ProbeDaemonHealth(ds2.sockPath); err != nil {
+			if _, err := daemonclient.ProbeDaemonHealth(ds2.sockPath); err != nil {
 				t.Fatalf("replacement daemon unhealthy after old %s: %v", action, err)
 			}
-			l2, ok := util.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 302, io.Discard)
+			l2, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 302, io.Discard)
 			if !ok || l2.Port != "43002" {
 				t.Fatalf("l2 on ds2 after old %s = ok:%v port:%q, want 43002", action, ok, l2.Port)
 			}
@@ -268,7 +269,7 @@ func TestDaemonHandoverDoesNotUnlinkReplacementSocket(t *testing.T) {
 				case <-time.After(2 * time.Second):
 					t.Fatal("ds1 did not exit after its last lease closed")
 				}
-				if _, err := util.ProbeDaemonHealth(ds2.sockPath); err != nil {
+				if _, err := daemonclient.ProbeDaemonHealth(ds2.sockPath); err != nil {
 					t.Fatalf("ds1 shutdown after handover broke ds2 socket: %v", err)
 				}
 			}
@@ -292,7 +293,7 @@ func TestDaemonAutoIdleExitsWhenZeroLeases(t *testing.T) {
 	}
 	defer ds.Close()
 
-	lease, ok := util.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 401, io.Discard)
+	lease, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 401, io.Discard)
 	if !ok {
 		t.Fatal("acquireDaemonLease failed")
 	}
@@ -364,7 +365,7 @@ func TestServeGatewayRoutesTranslatedProfileInProcessAndExposesDaemonSocket(t *t
 	}
 
 	// 2. Local daemon control socket is owned by the exact same `ccmorph serve` process.
-	h, err := util.ProbeDaemonHealth(util.DaemonSocketPath(state))
+	h, err := daemonclient.ProbeDaemonHealth(daemonclient.DaemonSocketPath(state))
 	if err != nil {
 		t.Fatalf("probeDaemonHealth: %v", err)
 	}
@@ -452,12 +453,12 @@ func TestDaemonAcquireProfileRetriesDifferentModelAfterFailure(t *testing.T) {
 func TestDaemonAmbientProxyFingerprintTracksNoProxy(t *testing.T) {
 	t.Setenv("HTTP_PROXY", "http://user:secret@proxy.invalid:3128")
 	t.Setenv("NO_PROXY", "gateway.invalid")
-	fp1 := util.AmbientProxyFingerprint()
+	fp1 := daemonclient.AmbientProxyFingerprint()
 	if strings.Contains(fp1, "secret") || strings.Contains(fp1, "gateway.invalid") {
 		t.Fatalf("fingerprint leaked raw env: %q", fp1)
 	}
 	t.Setenv("NO_PROXY", "")
-	fp2 := util.AmbientProxyFingerprint()
+	fp2 := daemonclient.AmbientProxyFingerprint()
 	if fp1 == fp2 {
 		t.Fatalf("expected NO_PROXY change to change fingerprint, both = %q", fp1)
 	}
@@ -630,10 +631,10 @@ func TestAgentProxySurvivesServeRestartAndPortMove(t *testing.T) {
 	if port2 == "" || port2 == port1 {
 		t.Fatalf("expected adapter port to move off %s, got %q", port1, port2)
 	}
-	if prof := util.DaemonSessionProfile(state, 54321); prof != "gw" {
+	if prof := daemonclient.DaemonSessionProfile(state, 54321); prof != "gw" {
 		t.Fatalf("restarted daemon missing re-acquired session lease for 54321: got %q, want gw", prof)
 	}
-	if h, err := util.ProbeDaemonHealth(ds2.sockPath); err != nil || h.Leases != 1 {
+	if h, err := daemonclient.ProbeDaemonHealth(ds2.sockPath); err != nil || h.Leases != 1 {
 		t.Fatalf("expected exactly 1 coalesced session lease on ds2, got health=%+v err=%v", h, err)
 	}
 	if raw, err := os.ReadFile(bashEnvPath); err != nil || !strings.Contains(string(raw), "127.0.0.1:"+port2) {
@@ -978,8 +979,8 @@ func TestDaemonHealthReportsBinaryIdentityAndOutdated(t *testing.T) {
 	}
 
 	body := health()
-	if got, _ := body["binary"].(string); got != util.CurrentCoreIdentity() {
-		t.Fatalf("health binary = %q, want current core identity %q", got, util.CurrentCoreIdentity())
+	if got, _ := body["binary"].(string); got != bridge.CurrentCoreIdentity() {
+		t.Fatalf("health binary = %q, want current core identity %q", got, bridge.CurrentCoreIdentity())
 	}
 	if got, _ := body["version"].(string); got != Version {
 		t.Fatalf("health version = %q, want %q", got, Version)
@@ -1028,7 +1029,7 @@ func TestDaemonHealthReportsBinaryIdentityAndOutdated(t *testing.T) {
 }
 
 // TestDaemonHelperProcess acts as a stand-in `ccmorph-core daemon` child when
-// invoked by tests that exercise util.EnsureDaemonRunning -> StartControl across
+// invoked by tests that exercise daemonclient.EnsureDaemonRunning -> StartControl across
 // a real process boundary (including CCMORPH_DAEMON_LOCK_FD inheritance).
 func TestDaemonHelperProcess(t *testing.T) {
 	if os.Getenv("CCMORPH_TEST_DAEMON_HELPER") != "1" {
@@ -1090,7 +1091,7 @@ func TestAutoDaemonWithNoLeaseExits(t *testing.T) {
 		defer ds.Close()
 
 		// Request a missing profile so no lease is ever granted.
-		lease, ok := util.AcquireDaemonLease("", state, profiles, "missing-prof", "m1", "session", 701, io.Discard)
+		lease, ok := daemonclient.AcquireDaemonLease("", state, profiles, "missing-prof", "m1", "session", 701, io.Discard)
 		if ok {
 			lease.Close()
 			t.Fatal("expected missing profile lease acquire to fail")
@@ -1146,7 +1147,7 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 			}
 
 			sockPath := ds.sockPath
-			payload, _ := json.Marshal(util.LeaseRequest{Profile: "gw", Model: "m1", Role: "session", LauncherPID: 800 + round})
+			payload, _ := json.Marshal(daemonclient.LeaseRequest{Profile: "gw", Model: "m1", Role: "session", LauncherPID: 800 + round})
 
 			const workers = 8
 			errCh := make(chan string, workers)
@@ -1197,7 +1198,7 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 					if err != nil {
 						return
 					}
-					var lr util.LeaseResponse
+					var lr daemonclient.LeaseResponse
 					if err := json.Unmarshal(line, &lr); err != nil || !lr.OK {
 						errCh <- fmt.Sprintf("round %d worker %d: unexpected 200 line %q err=%v", round, idx, string(line), err)
 						return
@@ -1249,11 +1250,11 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 		if err := os.WriteFile(helperCore, []byte(wrapper), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		binID := util.BinaryIdentity(helperCore)
+		binID := bridge.BinaryIdentity(helperCore)
 		t.Setenv("CCMORPH_TEST_DAEMON_HELPER", "1")
 		t.Setenv("CCMORPH_TEST_DAEMON_BIN_ID", binID)
 		t.Cleanup(func() {
-			_ = util.SendDaemonDrain(util.DaemonSocketPath(state))
+			_ = daemonclient.SendDaemonDrain(daemonclient.DaemonSocketPath(state))
 		})
 
 		ds1 := newDaemonServer(state, profiles, false, nil)
@@ -1276,7 +1277,7 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 				defer wg.Done()
 				time.Sleep(time.Duration(idx*8) * time.Millisecond)
 				var errBuf bytes.Buffer
-				lease, ok := util.AcquireDaemonLease(helperCore, state, profiles, "gw", "m1", "session", 900+idx, &errBuf)
+				lease, ok := daemonclient.AcquireDaemonLease(helperCore, state, profiles, "gw", "m1", "session", 900+idx, &errBuf)
 				if !ok {
 					errCh <- fmt.Sprintf("worker %d AcquireDaemonLease failed: %q", idx, errBuf.String())
 					return
@@ -1304,10 +1305,10 @@ func TestDaemonControlLockInheritsWithoutDeadlockAndSerializes(t *testing.T) {
 	t.Run("inherited_fd_no_deadlock", func(t *testing.T) {
 		state := t.TempDir()
 		profiles := filepath.Join(state, "profiles")
-		if err := os.MkdirAll(util.DaemonRunDir(state), 0o700); err != nil {
+		if err := os.MkdirAll(daemonclient.DaemonRunDir(state), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		lockPath := util.DaemonLockPath(state)
+		lockPath := daemonclient.DaemonLockPath(state)
 		parentLF, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
 			t.Fatal(err)
@@ -1323,7 +1324,7 @@ func TestDaemonControlLockInheritsWithoutDeadlockAndSerializes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv(util.DaemonLockFDEnv, strconv.Itoa(dupFD))
+		t.Setenv(daemonclient.DaemonLockFDEnv, strconv.Itoa(dupFD))
 
 		ds := newDaemonServer(state, profiles, false, nil)
 		ds.idleDaemon = 0
@@ -1334,8 +1335,8 @@ func TestDaemonControlLockInheritsWithoutDeadlockAndSerializes(t *testing.T) {
 		defer ds.Close()
 
 		// Env var must be cleared and child's dup fd must be closed.
-		if got := os.Getenv(util.DaemonLockFDEnv); got != "" {
-			t.Fatalf("%s not cleared after StartControl: %q", util.DaemonLockFDEnv, got)
+		if got := os.Getenv(daemonclient.DaemonLockFDEnv); got != "" {
+			t.Fatalf("%s not cleared after StartControl: %q", daemonclient.DaemonLockFDEnv, got)
 		}
 		var st syscall.Stat_t
 		if err := syscall.Fstat(dupFD, &st); err == nil {
@@ -1357,10 +1358,10 @@ func TestDaemonControlLockInheritsWithoutDeadlockAndSerializes(t *testing.T) {
 	t.Run("concurrent_start_control_serializes", func(t *testing.T) {
 		state := t.TempDir()
 		profiles := filepath.Join(state, "profiles")
-		if err := os.MkdirAll(util.DaemonRunDir(state), 0o700); err != nil {
+		if err := os.MkdirAll(daemonclient.DaemonRunDir(state), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		lockPath := util.DaemonLockPath(state)
+		lockPath := daemonclient.DaemonLockPath(state)
 		holder, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
 			t.Fatal(err)
@@ -1397,7 +1398,7 @@ func TestDaemonControlLockInheritsWithoutDeadlockAndSerializes(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("StartControl did not complete after DaemonLockPath was released")
 		}
-		if _, err := util.ProbeDaemonHealth(ds.sockPath); err != nil {
+		if _, err := daemonclient.ProbeDaemonHealth(ds.sockPath); err != nil {
 			t.Fatalf("daemon unhealthy after serialized StartControl: %v", err)
 		}
 	})
@@ -1478,7 +1479,7 @@ func TestDaemonCloseGracefulShutdownAndTimeoutFallback(t *testing.T) {
 				DisableKeepAlives: true,
 			}
 			defer tr.CloseIdleConnections()
-			payload, _ := json.Marshal(util.LeaseRequest{Profile: "gw", Model: "m1", Role: "session", LauncherPID: 951})
+			payload, _ := json.Marshal(daemonclient.LeaseRequest{Profile: "gw", Model: "m1", Role: "session", LauncherPID: 951})
 			req, _ := http.NewRequest(http.MethodPost, "http://daemon/lease", bytes.NewReader(payload))
 			req.Header.Set("Content-Type", "application/json")
 			resp, err := (&http.Client{Transport: tr}).Do(req)
@@ -1558,7 +1559,7 @@ func TestDaemonCloseGracefulShutdownAndTimeoutFallback(t *testing.T) {
 				DisableKeepAlives: true,
 			}
 			defer tr.CloseIdleConnections()
-			payload, _ := json.Marshal(util.LeaseRequest{Profile: "gw", Model: "m1", Role: "session", LauncherPID: 952})
+			payload, _ := json.Marshal(daemonclient.LeaseRequest{Profile: "gw", Model: "m1", Role: "session", LauncherPID: 952})
 			req, _ := http.NewRequest(http.MethodPost, "http://daemon/lease", bytes.NewReader(payload))
 			req.Header.Set("Content-Type", "application/json")
 			resp, err := (&http.Client{Transport: tr}).Do(req)

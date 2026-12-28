@@ -216,105 +216,17 @@ func endpointUsable(endpoint string) bool {
 
 func (l *launcher) addAPIKey(name string) int {
 	presets := l.presets()
-	// Anthropic's own API leads the list: the sign-in menu promises "Anthropic or
-	// a gateway", and a blank base_url is Claude Code's default endpoint, so the
-	// row needs no address and no tier mapping (#278).
-	rows := []string{"anthropic\tAnthropic\tapi.anthropic.com"}
-	for _, p := range presets {
-		if len(p) >= 3 {
-			rows = append(rows, p[0]+"\t"+p[1]+"\t"+strings.TrimPrefix(p[2], "https://"))
-		}
-	}
-	rows = append(rows, "custom\tCustom endpoint\tAnthropic or any gateway URL")
-	// "" for inputEnded: whoever reaches this second menu answered the first
-	// menu's numbers, so a stream ending now is a short pipe, not a terminal
-	// that was never there (#1246).
-	pick, ok := l.menu("search", "Provider — "+name, strings.Join(rows, "\n"), "", "", func(v string) (string, string, bool) {
-		p := v
-		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= len(rows) {
-			p = rowID(rows[n-1])
-		}
-		if p == "anthropic" || p == "custom" {
-			return p, "", true
-		}
-		for _, pr := range presets {
-			if pr[0] == p {
-				return p, "", true
-			}
-		}
-		hint := "not a provider — enter a number from the list or a provider id"
-		if looksLikeURL(v) {
-			// The question's own wording invites the URL; the row that takes
-			// one is pointed at by the number it is printed under (#727).
-			hint = fmt.Sprintf("unknown provider '%s' — for your own URL pick %d) Custom endpoint", v, len(rows))
-		}
-		return "", hint, false
-	})
+	pick, ok := pickAPIKeyProvider(l, name, presets)
 	if !ok {
 		return 1
 	}
-	service, url := "", ""
-	var tiers []string
-	switch pick {
-	case "anthropic":
-		service = "Anthropic"
-	case "custom":
-	default:
-		// Reached with an id the list carries: the terminal picker answers with
-		// row IDs, and the pipe's loop only returns a matched one (#727).
-		for _, p := range presets {
-			if p[0] == pick {
-				p = append(p, "", "", "", "", "")
-				service, url, tiers = p[1], p[2], p[3:6]
-			}
-		}
+	service, url, tiers, ok := selectAPIKeyEndpoint(l, pick, presets)
+	if !ok {
+		return 1
 	}
-	if service == "" {
-		// Custom endpoint names its address before the key, so the key prompt
-		// can name the service the key is for (#278).
-		// The answer's receipt and the header below both name the service
-		// through the same masking rule every endpoint line uses (GH-1038):
-		// what was just typed folds away with its login hidden, while the
-		// value saved stays exactly what was typed; a blank answer reads
-		// as the default. The question is asked again — itself, only itself —
-		// when the answer is neither blank nor an http(s) URL with a host, so
-		// no key is ever asked for or sent to an address that cannot be one.
-		for {
-			v, ok := l.addAsk(endpointQuestion, false, shownEndpoint)
-			if !ok {
-				return 1
-			}
-			url = cleanCredential(v)
-			if endpointUsable(url) {
-				break
-			}
-			l.err(endpointRefusal)
-		}
-		service = shownEndpoint(url)
-	}
-	// The expected format and the hidden state lead the one-line heading the
-	// input fits; the service follows, and the profile name is last, so a long
-	// name can be the only thing a narrow terminal cuts (#1210 review).
-	keyPrompt := "Paste the complete API key, hidden, for " + service + " (profile " + name + "): "
-	// The endpoint is asked the listing question doctor asks, in this step: a
-	// key it refuses is named here and asked for again, not saved as Added and
-	// discovered at launch. The endpoint was answered once, before the key; a
-	// re-entered key is checked against the same endpoint.
-	var key string
-	for {
-		var ok bool
-		key, ok = l.askCredential(keyPrompt, "api key")
-		if !ok {
-			return 1
-		}
-		if strings.ContainsAny(key+url, "\r\n") {
-			l.err("apikey values cannot contain CR/LF")
-			return 1
-		}
-		if !l.checkKey(url, key) {
-			continue
-		}
-		break
+	key, ok := askCheckedAPIKey(l, name, service, url)
+	if !ok {
+		return 1
 	}
 	conf := "type=apikey\napi_key=" + key + "\n"
 	if url != "" {
@@ -374,6 +286,108 @@ func (l *launcher) addAPIKey(name string) int {
 		}
 	}
 	return 0
+}
+
+func pickAPIKeyProvider(l *launcher, name string, presets [][]string) (string, bool) {
+	// Anthropic's own API leads the list: the sign-in menu promises "Anthropic or
+	// a gateway", and a blank base_url is Claude Code's default endpoint, so the
+	// row needs no address and no tier mapping (#278).
+	rows := []string{"anthropic\tAnthropic\tapi.anthropic.com"}
+	for _, p := range presets {
+		if len(p) >= 3 {
+			rows = append(rows, p[0]+"\t"+p[1]+"\t"+strings.TrimPrefix(p[2], "https://"))
+		}
+	}
+	rows = append(rows, "custom\tCustom endpoint\tAnthropic or any gateway URL")
+	// "" for inputEnded: whoever reaches this second menu answered the first
+	// menu's numbers, so a stream ending now is a short pipe, not a terminal
+	// that was never there (#1246).
+	return l.menu("search", "Provider — "+name, strings.Join(rows, "\n"), "", "", func(v string) (string, string, bool) {
+		p := v
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= len(rows) {
+			p = rowID(rows[n-1])
+		}
+		if p == "anthropic" || p == "custom" {
+			return p, "", true
+		}
+		for _, pr := range presets {
+			if pr[0] == p {
+				return p, "", true
+			}
+		}
+		hint := "not a provider — enter a number from the list or a provider id"
+		if looksLikeURL(v) {
+			// The question's own wording invites the URL; the row that takes
+			// one is pointed at by the number it is printed under (#727).
+			hint = fmt.Sprintf("unknown provider '%s' — for your own URL pick %d) Custom endpoint", v, len(rows))
+		}
+		return "", hint, false
+	})
+}
+
+func selectAPIKeyEndpoint(l *launcher, pick string, presets [][]string) (service, url string, tiers []string, ok bool) {
+	switch pick {
+	case "anthropic":
+		service = "Anthropic"
+	case "custom":
+	default:
+		// Reached with an id the list carries: the terminal picker answers with
+		// row IDs, and the pipe's loop only returns a matched one (#727).
+		for _, p := range presets {
+			if p[0] == pick {
+				p = append(p, "", "", "", "", "")
+				service, url, tiers = p[1], p[2], p[3:6]
+			}
+		}
+	}
+	if service == "" {
+		// Custom endpoint names its address before the key, so the key prompt
+		// can name the service the key is for (#278).
+		// The answer's receipt and the header below both name the service
+		// through the same masking rule every endpoint line uses (GH-1038):
+		// what was just typed folds away with its login hidden, while the
+		// value saved stays exactly what was typed; a blank answer reads
+		// as the default. The question is asked again — itself, only itself —
+		// when the answer is neither blank nor an http(s) URL with a host, so
+		// no key is ever asked for or sent to an address that cannot be one.
+		for {
+			v, ok := l.addAsk(endpointQuestion, false, shownEndpoint)
+			if !ok {
+				return "", "", nil, false
+			}
+			url = cleanCredential(v)
+			if endpointUsable(url) {
+				break
+			}
+			l.err(endpointRefusal)
+		}
+		service = shownEndpoint(url)
+	}
+	return service, url, tiers, true
+}
+
+func askCheckedAPIKey(l *launcher, name, service, url string) (string, bool) {
+	// The expected format and the hidden state lead the one-line heading the
+	// input fits; the service follows, and the profile name is last, so a long
+	// name can be the only thing a narrow terminal cuts (#1210 review).
+	keyPrompt := "Paste the complete API key, hidden, for " + service + " (profile " + name + "): "
+	// The endpoint is asked the listing question doctor asks, in this step: a
+	// key it refuses is named here and asked for again, not saved as Added and
+	// discovered at launch. The endpoint was answered once, before the key; a
+	// re-entered key is checked against the same endpoint.
+	for {
+		key, ok := l.askCredential(keyPrompt, "api key")
+		if !ok {
+			return "", false
+		}
+		if strings.ContainsAny(key+url, "\r\n") {
+			l.err("apikey values cannot contain CR/LF")
+			return "", false
+		}
+		if l.checkKey(url, key) {
+			return key, true
+		}
+	}
 }
 
 // shownEndpoint is an endpoint as every human-facing line prints it — add's

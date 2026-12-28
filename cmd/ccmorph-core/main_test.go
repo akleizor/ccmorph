@@ -69,8 +69,8 @@ func TestRetiredRCVerbsAreRejected(t *testing.T) {
 	} {
 		t.Run(tc.verb, func(t *testing.T) {
 			argv := append([]string{tc.verb}, tc.args...)
-			if got := util.Main(argv, strings.NewReader(tc.in), io.Discard, io.Discard); got != 2 {
-				t.Errorf("util.Main(%q) = %d, want 2 (retired verb)", argv, got)
+			if got := util.MainWithVerbs(argv, strings.NewReader(tc.in), io.Discard, io.Discard, extraUtilVerbs()); got != 2 {
+				t.Errorf("util.MainWithVerbs(%q) = %d, want 2 (retired verb)", argv, got)
 			}
 		})
 	}

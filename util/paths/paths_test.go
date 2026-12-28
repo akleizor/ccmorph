@@ -455,4 +455,3 @@ func TestUsageStoreHelpers(t *testing.T) {
 		t.Errorf("UsageArchiveStamp = (%+v, %v), want ok with non-empty String()", st, ok)
 	}
 }
-

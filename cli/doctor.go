@@ -15,6 +15,8 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -187,7 +189,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		if why := l.providerStartRefusal(name); why != "" {
 			report("FAIL", "provider bridge: "+why, why)
 		} else {
-			driver := util.BridgeDriverForIn(l.dir, f["provider"])
+			driver := bridge.BridgeDriverForIn(l.dir, f["provider"])
 			status := "provider bridge: " + driver.DisplayBinary() + " installed"
 			if driver.UsesAuthDir {
 				status += ", auth directory present"
@@ -373,7 +375,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 			kind, msg, fix := subSignInVerdict(name, out, answered)
 			report(kind, msg, fix)
 		case "provider":
-			if driver := util.BridgeDriverForIn(l.dir, f["provider"]); driver.VerifyLogin != nil {
+			if driver := bridge.BridgeDriverForIn(l.dir, f["provider"]); driver.VerifyLogin != nil {
 				report("INFO", "credentials: "+driver.CLIName+" login (check or switch: ccmorph login "+name+")")
 			} else {
 				report("INFO", "credentials: provider login (renew it: ccmorph login "+name+")")
@@ -469,7 +471,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 // runs and the profile starts — the fix is a daemon restart, not a profile
 // edit.
 func (l *launcher) doctorDaemonBinary() {
-	h, err := probeDaemon(util.DaemonSocketPath(l.dir))
+	h, err := probeDaemon(daemonclient.DaemonSocketPath(l.dir))
 	if err != nil {
 		return
 	}
@@ -480,7 +482,7 @@ func (l *launcher) doctorDaemonBinary() {
 	switch {
 	case h.Outdated:
 		l.status("WARN", "daemon: v"+ver+" runs a binary the on-disk ccmorph has since replaced — restart the daemon to pick up the upgrade")
-	case util.IsCoreIdentityOlder(h.Binary, util.CurrentCoreIdentity()):
+	case bridge.IsCoreIdentityOlder(h.Binary, bridge.CurrentCoreIdentity()):
 		l.status("WARN", "daemon: v"+ver+" is older than this ccmorph (v"+l.version+") — restart the daemon to pick up the upgrade")
 	}
 }

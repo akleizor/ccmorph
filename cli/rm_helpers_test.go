@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 // TestLockKeyEscapesAndJoinsProfileNames pins lockKey (GH-915): each name is
@@ -150,7 +150,7 @@ func TestMoveBridgeFilesMovesWithTheProfile(t *testing.T) {
 	}
 	t.Run("bridge state moves and adapter files of both names go", func(t *testing.T) {
 		root := t.TempDir()
-		src, dst := util.BridgeFiles(root, "old"), util.BridgeFiles(root, "new")
+		src, dst := bridge.BridgeFiles(root, "old"), bridge.BridgeFiles(root, "new")
 		for i, p := range src {
 			write(p, string(rune('a'+i)))
 		}
@@ -173,7 +173,7 @@ func TestMoveBridgeFilesMovesWithTheProfile(t *testing.T) {
 	})
 	t.Run("a leftover under the new name with no source is removed", func(t *testing.T) {
 		root := t.TempDir()
-		src, dst := util.BridgeFiles(root, "old"), util.BridgeFiles(root, "new")
+		src, dst := bridge.BridgeFiles(root, "old"), bridge.BridgeFiles(root, "new")
 		write(dst[1], "stale\n")
 		if !moveBridgeFiles(root, "old", "new") {
 			t.Fatal("moveBridgeFiles = false, want true when no source exists")
@@ -190,7 +190,7 @@ func TestMoveBridgeFilesMovesWithTheProfile(t *testing.T) {
 	})
 	t.Run("a blocked rename rolls the earlier moves back", func(t *testing.T) {
 		root := t.TempDir()
-		src, dst := util.BridgeFiles(root, "old"), util.BridgeFiles(root, "new")
+		src, dst := bridge.BridgeFiles(root, "old"), bridge.BridgeFiles(root, "new")
 		for i, p := range src {
 			write(p, string(rune('a'+i)))
 		}

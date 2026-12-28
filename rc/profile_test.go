@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 func TestProfileProjectionAndSecretNonExposure(t *testing.T) {
@@ -246,7 +246,7 @@ func TestProfileBridgeStampAndProviderRefusal(t *testing.T) {
 		t.Fatalf("ReadProfile(acct) = %+v, want %+v", got, want)
 	}
 
-	t.Run("auth directory refusal matches util.BridgeRefusal", func(t *testing.T) {
+	t.Run("auth directory refusal matches bridge.BridgeRefusal", func(t *testing.T) {
 		writeDriver("authdemo", `{"schema_version":1,"provider":"authdemo","name":"Auth Demo","binary":"authdriver","uses_auth_dir":true,"version_stamped":true,"start_args":["serve","--tmp={{tmp}}"]}`)
 		bin := t.TempDir()
 		writeTestFile(t, filepath.Join(bin, "authdriver"), "#!/bin/sh\nexit 0\n")
@@ -262,13 +262,13 @@ func TestProfileBridgeStampAndProviderRefusal(t *testing.T) {
 			t.Fatalf("ReadProfile(auth) = %+v, want %+v", got, want)
 		}
 		wantRefusal := "no auth directory for 'auth' — run: ccmorph login auth"
-		if got := util.BridgeRefusal(stateDir, "auth"); got != wantRefusal {
-			t.Fatalf("util.BridgeRefusal = %q, want %q", got, wantRefusal)
+		if got := bridge.BridgeRefusal(stateDir, "auth"); got != wantRefusal {
+			t.Fatalf("bridge.BridgeRefusal = %q, want %q", got, wantRefusal)
 		}
 		if err := os.MkdirAll(filepath.Join(stateDir, "auth", "auth"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if got := util.BridgeRefusal(stateDir, "auth"); got != "" {
+		if got := bridge.BridgeRefusal(stateDir, "auth"); got != "" {
 			t.Fatalf("after auth dir refusal = %q, want empty", got)
 		}
 	})

@@ -18,7 +18,9 @@ import (
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 var sessionID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
@@ -286,7 +288,7 @@ func (l *launcher) carrySession(id, dst string) bool {
 // name should strip synthetic "agy-thought" thinking signatures: true for every
 // target except provider=agy itself (including other type=provider profiles).
 func (l *launcher) sanitizeForeignThinkingFor(name string, isProvider bool) bool {
-	return !isProvider || !util.BridgeDriverForConf(l.conf(name)).OwnsPlaceholderThinking
+	return !isProvider || !bridge.BridgeDriverForConf(l.conf(name)).OwnsPlaceholderThinking
 }
 
 // carrySessionFor carries session <id> into dst. When sanitizeForeignThinking
@@ -341,7 +343,7 @@ func (l *launcher) carrySessionFor(id, dst string, sanitizeForeignThinking bool)
 	return true
 }
 
-const agyPlaceholderSignature = "agy-thought"
+const agyPlaceholderSignature = wire.AgyThoughtSignature
 
 var agyPlaceholderNeedle = []byte(`"` + agyPlaceholderSignature + `"`)
 

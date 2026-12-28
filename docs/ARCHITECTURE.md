@@ -7,17 +7,17 @@ Evidence tags used below: **[wire]** observed in a captured request or response,
 **[src]** read from vendor source, **[test]** pinned by this repo's suite.
 Anything unmarked is a design statement, not a probe.
 
-Most `[src]` citations for provider OAuth bridges (`util/bridge.go`) and
+Most `[src]` citations for provider OAuth bridges (`util/bridge/bridge.go`) and
 historical effort notes are against **cliproxyapi 7.2.110** (upgraded from
 7.2.70 on 2026-08-02) and **8.0.45**. Non-Anthropic `apikey` gateways no longer
 use `cliproxyapi`; they run the built-in `ccmorph-core translator`
 (`translator/`). Re-verify provider-bridge citations after upgrading
 `cliproxyapi`; do not carry them forward unchecked.
 
-The repo suite: `tests/ccmorph_test.zsh` (112 zsh tests),
+The repo suite: `tests/ccmorph_test.zsh`,
 `tests/install_test.zsh` (installer against a throwaway `$HOME`),
-`tests/adapter_test.py`, `tests/gateway_shim_test.py` (black-box, against the
-built binaries) and the Go unit tests in each package. Run them all with
+`tests/cli_configure_test.zsh`, the black-box Python suites in `tests/`,
+and the Go unit, AST-guard, and `-race` tests in each package. Run them all with
 `make test`: the suites work in disjoint scratch homes and mostly wait on
 process spawns, so it runs them at once — minutes one after another, about a
 minute on a quiet host (where the time goes: `docs/test-runtime.md`).
@@ -46,12 +46,13 @@ not transfer ownership of those tools.
   own shared-plugin topology; package intent, installation, wiring, cache contents,
   and marketplace source identity remain with apm and Claude.
   Permission bypass remains an explicit host opt-in.
-- **Intent note (2026-11-05).** Sharing session history across profiles (#177,
-  #185) knowingly departs from INTENT.md promise 3's "neither changes the
-  other's ... history": every profile links `projects/`, the paste cache and
-  `history.jsonl` into `~/.claude`, so one profile's sessions and prompt history
-  are visible to another. The promise is the maintainers' to restate or the
-  sharing to narrow; this record names the disagreement and does not settle it.
+- **Shared history vs. profile isolation.** Sharing session history across
+  profiles (`projects/`, `paste-cache`, and `history.jsonl` linked into
+  `~/.claude`) is an accepted design decision: credentials, `CLAUDE_CONFIG_DIR`,
+  and `settings.profile.json` remain strictly isolated per profile while
+  conversation history is shared so `/resume` and `ccmorph hop` work across
+  profiles. See [ADR 0005](adr/0005-shared-history-and-profile-isolation.md)
+  and `INTENT.md` promise 3.
 - A convenience feature must fit this boundary in every delivery path: source
   installer, launcher, recovery, tests, and documentation.
   Shorter typing never justifies taking over a neighboring tool.
@@ -216,7 +217,7 @@ carry is decided in `profile.Read` (`profile/profile.go`) by type — one shared
 per type, the `env.` allowlist, and the removed keys that report themselves and are
 ignored. Unknown keys and wrong-type keys refuse the profile. `profile.conf.example`
 is the same contract in human form: what it names must load, and every accepted key
-must appear in it, both pinned by `test_the_profile_template_is_a_valid_conf_naming_every_key`.
+must appear in it, both pinned by `TestTheProfileTemplateLoadsAndDocumentsEveryAcceptedKey`.
 `ctxwindow.CanonicalConf` owns key ordering. Every writer uses it, including
 `ctxwindow.SetContext` for `context_window.<model>` and `util config-store` for model, effort, mappings and
 a first configure — so a file rewritten by any of them comes out in the same five
@@ -306,12 +307,12 @@ MCP credentials (through capsules), settings, history, and tooling are **global 
 | Profile configuration and model credential injection | per profile | `~/.config/ccmorph/<name>.conf` + `~/.config/ccmorph/profiles/<name>/` |
 | claude.ai sign-in and native secure storage | per profile | no launch sets `CLAUDE_SECURESTORAGE_CONFIG_DIR` except a private launch, which sets it to the real profile dir so the key is unchanged; otherwise Claude Code keys the keychain entry by the profile's `CLAUDE_CONFIG_DIR`; an interactive login stays in its profile and no other profile can see it. |
 | MCP credentials | global | owned by MCP capsules (`~/.agents/mcp/<name>/state/`); every profile reaches the same local service, so one grant serves every profile and every agent. A remote OAuth MCP joins as a capsule, never through Claude Code's per-profile store. |
-| Session history | global, merged per profile | every profile links `projects/`, `paste-cache` and `history.jsonl` into `~/.claude`, so `/resume`, the prompt history and pasted text see every profile's sessions (#177). A profile's pre-existing history merges into the store first, by copy-and-verify — destination-local temp file, fsync, size and hash read back, a `link(2)` publish that never overwrites — so a store on another filesystem, reached through a link, takes every file; the originals go only where nothing touched them since the walk, and only the dirs left empty are removed — a file that arrives mid-merge, or a line appended to a copied file, keeps the profile on its own dir for the next launch. Prompt history shares by appending, under one machine-wide lock beside the shared file, the records the shared file lacks (deduplicated, in their own timestamp order): the file's inode never changes, so concurrent merges and concurrent claude appends lose nothing. A same-name entry the store already holds wins unless it is a carried link giving way or a byte-identical duplicate; a divergent one is kept side by side in `projects.premigration.<pid>.<n>` and reported. A profile with a live session (`sessions/<pid>.json`, checked under the profile's setup lock) is left unchanged at launch — no swap, no failure — and merges at the next idle launch, because Claude Code's sandbox quarantines a replaced `projects/` and its transcript appends reopen by pathname. A merge that cannot complete leaves the profile on its own copy, logged, and the launch still succeeds. A profile whose `projects` links at the user's own store on another disk merges the same way, its disk left intact. A hop, or `--resume <id>` naming a session from anywhere, links that one transcript and its sidecar dir into the target (`_ccm_carry_session`); Claude Code appends through the link, so the history stays one file. |
+| Session history | global, merged per profile | every profile links `projects/`, `paste-cache` and `history.jsonl` into `~/.claude`, so `/resume`, the prompt history and pasted text see every profile's sessions (#177). A profile's pre-existing history merges into the store first, by copy-and-verify — destination-local temp file, fsync, size and hash read back, a `link(2)` publish that never overwrites — so a store on another filesystem, reached through a link, takes every file; the originals go only where nothing touched them since the walk, and only the dirs left empty are removed — a file that arrives mid-merge, or a line appended to a copied file, keeps the profile on its own dir for the next launch. Prompt history shares by appending, under one machine-wide lock beside the shared file, the records the shared file lacks (deduplicated, in their own timestamp order): the file's inode never changes, so concurrent merges and concurrent claude appends lose nothing. A same-name entry the store already holds wins unless it is a carried link giving way or a byte-identical duplicate; a divergent one is kept side by side in `projects.premigration.<pid>.<n>` and reported. A profile with a live session (`sessions/<pid>.json`, checked under the profile's setup lock) is left unchanged at launch — no swap, no failure — and merges at the next idle launch, because Claude Code's sandbox quarantines a replaced `projects/` and its transcript appends reopen by pathname. A merge that cannot complete leaves the profile on its own copy, logged, and the launch still succeeds. A profile whose `projects` links at the user's own store on another disk merges the same way, its disk left intact. A hop, or `--resume <id>` naming a session from anywhere, links that one transcript and its sidecar dir into the target (`carrySession` (`cli/run_session.go`)); Claude Code appends through the link, so the history stays one file. |
 | Adapter probe cache | **per endpoint**, shared across profiles | `.adapter-cache/<sha256(base_url)[:16]>.json`, beside the profile dirs — keyed by endpoint so a second profile on an already-classified gateway starts instantly; the stored `endpoint` is re-checked on read, so a moved URL or hash collision re-probes instead of mis-serving |
 | Adapter runtime config and auth | per adapter | mode-0700 directory under `${TMPDIR:-/tmp}`; removed when the adapter exits |
 | Gateway adapter (record, mutex, users lock, log) | per (profile, conf, core binary) — shared by every session and model on that profile | `<state>/auth/.<profile>.adapter.<key>{,.lock,.users,.log}`; `rm` and `mv` of the profile take them. The log holds one adapter's lifetime, so a launch ending never takes it away |
 | `settings.json` | **generated** per profile | canonical `~/.claude/settings.json` + the profile's `settings.profile.json` layer + saved model defaults, written by `settings-compose` at launch; edits made to it are folded back into the layer — see [Launch contract](#launch-contract-arguments-pass-through) |
-| Shared harness layer — `skills`, `plugins`, `commands`, `hooks`, `output-styles`, `rules`, `agents`, `session-env`, `file-history`, `CLAUDE.md`, `keybindings.json`, `settings.local.json` | global | one manifest (`sharedDirs` and `sharedFiles = []string` in `util/profile_links.go`), symlinked into `~/.claude`. Dirs are created-and-linked even while empty, so content installed later reaches every profile; a file appearing in `~/.claude` after a profile existed is linked by the next launch's setup pass. A profile-local REAL dir is merged into the shared store and linked only for the mergeable stores — `rules`, `agents`, `session-env`, `file-history`, `paste-cache` — never overwriting an existing entry (a divergent same-name file is parked beside the profile dir and reported, and the originals go only after every file verified). Links move as links, not followed (a symlinked dir is one link): an absolute link as is, a relative one rewritten to an absolute path — into the shared store when its target is inside the migrated tree, else to the target's physical path — and its original is removed only once the new link exists; one that resolves nowhere, or cannot be created in the store, is parked with the divergent keeps in `<name>.premigration.<pid>.<n>` and reported, to be reconciled through its owning tool instead. A profile-local real file is a deliberate override, respected. Claude may persist the profile spelling used during installation in its plugin indexes; `_ccm_normalize_plugin_index_paths` maps only those stale `installLocation`/`installPath` prefixes back to an existing canonical `~/.claude/plugins` target. It never changes source URLs, package metadata, or missing targets. |
+| Shared harness layer — `skills`, `plugins`, `commands`, `hooks`, `output-styles`, `rules`, `agents`, `session-env`, `file-history`, `CLAUDE.md`, `keybindings.json`, `settings.local.json` | global | one manifest (`sharedDirs` and `sharedFiles = []string` in `util/profile_links.go`), symlinked into `~/.claude`. Dirs are created-and-linked even while empty, so content installed later reaches every profile; a file appearing in `~/.claude` after a profile existed is linked by the next launch's setup pass. A profile-local REAL dir is merged into the shared store and linked only for the mergeable stores — `rules`, `agents`, `session-env`, `file-history`, `paste-cache` — never overwriting an existing entry (a divergent same-name file is parked beside the profile dir and reported, and the originals go only after every file verified). Links move as links, not followed (a symlinked dir is one link): an absolute link as is, a relative one rewritten to an absolute path — into the shared store when its target is inside the migrated tree, else to the target's physical path — and its original is removed only once the new link exists; one that resolves nowhere, or cannot be created in the store, is parked with the divergent keeps in `<name>.premigration.<pid>.<n>` and reported, to be reconciled through its owning tool instead. A profile-local real file is a deliberate override, respected. Claude may persist the profile spelling used during installation in its plugin indexes; `NormalizePluginIndex` maps only those stale `installLocation`/`installPath` prefixes back to an existing canonical `~/.claude/plugins` target. It never changes source URLs, package metadata, or missing targets. |
 | Translator instance | per credential domain — one adapter per credential domain | one adapter (and its translator child) per key of profile, conf content and core binary, however many sessions or models use it: a hundred sessions across every model on one gateway run one adapter. Native endpoints use none |
 | MCP servers | per profile | each profile keeps the `mcpServers` it was seeded with at provision (or added via `claude mcp add`); nothing projects an external set onto it at launch. |
 
@@ -323,7 +324,7 @@ listed, hidden or released tomorrow — meets a flag ccmorph invented, and ccmor
 never needs Claude Code's command grammar. (The additions are a hop's resume,
 which is ccmorph's own relaunch. The one rewrite is `ccmorph run <profile>
 version`: Claude Code has no `version` command, so that lone word becomes its
-`--version` request (#650); `_ccm_launch -a` passes the word through as a
+`--version` request (#650); `ccmorph run -a` passes the word through as a
 prompt.) Launch state reaches Claude Code through the
 two channels it reads at
 every entry point — a session, any subcommand, the sessions Remote Control spawns:
@@ -441,7 +442,7 @@ arguments and the existing piped configuration sequence retain their behavior.
 
 `add` offers profile types and discovered providers, then only the corresponding
 sign-in fields. `config` separates model/effort from connection editing.
-Model rows come from `_ccm_value_rows`: API-key endpoints advertise their own
+Model rows come from `valueRows` (`cli/config.go`): API-key endpoints advertise their own
 models; subscription/token profiles use Claude aliases; provider profiles reuse
 saved rows. Model discovery failure still permits keeping the current default or
 entering a custom ID. No versioned model catalogue is embedded in the UI.
@@ -543,7 +544,7 @@ profile and nothing else. No change to `codex` or `gateway`, no new service.
 2. No adapter setting is needed. ollama answers `/v1/messages` itself **[wire]**;
    automatic launch classification keeps the native path. A future local server
    speaking OpenAI only is handled by the same automatic adapter path.
-3. Nothing. `_ccm_launch_window` reads `num_ctx` from the endpoint's own
+3. Nothing. `LaunchWindow` reads `num_ctx` from the endpoint's own
    `/api/show` at launch, so an authored copy could only drift from it.
 4. Nothing else required — an unprobed tag is clamped to Claude Code's 200,000
    default. Optionally, the context resolver records
@@ -586,7 +587,7 @@ is still dialed directly. Ordinary clients without that knob keep the ambient
 **Why the seam is gone.** Until 2026-10 a profile could declare `transport=<token>`
 and ccmorph called out to a host runner to open the crossing. Every consumer then
 had to be handed the resulting proxy explicitly — and each of those sites spelled
-the hand-off as `HTTPS_PROXY="${_ccm_route_https_proxy:-}"`, which **blanks** an
+the hand-off as `HTTPS_PROXY=""`, which **blanks** an
 ambient proxy when no runner ran. A user who had already bridged correctly got
 their proxy deleted by the tool that was supposed to use it. Removing the seam
 removes the override: there is one value, the caller's, and it is never rewritten.
@@ -619,6 +620,29 @@ Lifecycle, per adapter (shared by every session and model of one profile):
 6. Rewrite `ANTHROPIC_BASE_URL` to that port, then launch Claude Code.
 
 Steps 4 and 5 run once per profile and conf stamp (a rotated key or `base_url` evicts the cached instance once drained, and an upgraded binary drains an auto-spawned daemon smoothly by unlinking `daemon.sock` so new launches start on the new binary while active sessions finish). Each launch holds its `/lease` Unix socket connection open for the life of the session (`role="session"` for the launcher's own profile, `role="subagent"` for router subagent picks so `ccmorph hop` ignores subagent routes, #1022). Closing the lease or killing the launcher (`SIGKILL`) closes the socket immediately via the kernel, releasing the lease with zero `route-hold` child processes and zero `.adapter.*` flock files. `ccmorph hop` and `ccmorph sessions` query `GET /sessions` on `daemon.sock` (falling back to `util.SessionAdapter` for private guarded adapters). When supervised via `ccmorph serve --listen ...`, the same daemon serves external `/p/<profile>/...` HTTP clients and local `daemon.sock` leases from one process; an auto-spawned daemon exits cleanly after an idle grace with zero leases. Provider bridges (`cliproxyapi`) keep their shared bridge lock. `--parent-pid` stays for guarded ticket launches and tests; `--port` runs until signalled.
+
+```
+  [stopped]
+      |  EnsureDaemonRunning() acquires flock(DaemonLockPath), spawns daemon
+      v  with inherited CCMORPH_DAEMON_LOCK_FD (or `ccmorph serve` binds TCP first)
+  [starting]
+      |  StartControl() binds 0600 run/daemon.sock, arms idle timer (auto mode),
+      v  releases DaemonLockPath
+  [serving: leases >= 0] <--------------------------+
+      |  POST /lease (streaming HTTP over Unix sock) |  new /lease cancels
+      |  starts in-process adapter.StartInstance     |  idle timer
+      v                                              |
+  [leases == 0] ---> (idle grace expires OR /drain) -+
+      |  under d.mu: closed = true, draining = true, unlink daemon.sock
+      v
+  [draining]  (new /lease -> HTTP 503 + X-Ccmorph-Draining: 1; client retries)
+      |  bounded http.Server.Shutdown() + adapter instance Shutdown()
+      v
+  [stopped]
+```
+
+See [ADR 0002](adr/0002-single-daemon-leases-and-handover.md) for the full
+handover and lock-FD contract.
 
 ### The long-lived endpoint form
 
@@ -767,352 +791,9 @@ mid-stream neither counts as a failure nor keeps a failure history alive — the
 path is deliberately unchanged here. Counting failed requests rather than attempts is what
 keeps a blip from taking a single-provider route offline.
 
-### The usage sidecar: one metadata row per response id
+### Usage accounting (sidecar, export, and native hook)
 
-The adapter hands the selected route to the shim in
-`CCMORPH_MODEL_ROUTE` (it needs the spec anyway to prepare a newly picked
-model). A shim holding that spec writes one metadata-only row for every
-`/v1/messages` response it relays, at
-
-```
-${XDG_STATE_HOME:-~/.local/state}/ccmorph/usage/<YYYY-MM-DD>/<sha256(response_id)>.json
-${XDG_STATE_HOME:-~/.local/state}/ccmorph/usage/<YYYY-MM-DD>.jsonl
-${XDG_STATE_HOME:-~/.local/state}/ccmorph/usage/<YYYY-MM-DD>.jsonl.idx
-```
-
-Live rows use the day folder; a closed UTC day older than yesterday is compacted
-into JSONL, one byte-identical row per line in original filename order. Its
-hash-bound `.idx` keeps each original filename and modification time, so spill
-names and incremental spend cursors survive. During replacement it also keeps
-one `previous` index; a reader uses the generation matching the JSONL digest,
-so a process killed between the two renames still has a readable archive. Every reader merges the archive
-with any recreated day folder; a later file replaces its archived filename only
-when it carries the same response and turn. A conflicting identity keeps both
-rows, the archived one under a spill-style name. A multiline receipt, which
-readers count but one archive line cannot hold, stays in its folder. A row no
-reader counts (zero bytes, truncated, not one JSON object) is moved to
-`ccmorph/usage-dropped/<day>/<mtime_ns>-<name>` with one stderr line, so the
-day can close and its bytes stay as the record. A failed verification leaves
-the source files untouched.
-Compaction uses the existing store lock, writes atomically, and re-reads
-and verifies the full content, row count and response/turn identities before
-removing any source file. Multiply-linked receipts remain in their folder,
-preserving inode identity. A quota call compacts at most one closed
-day, held to a statusline's budget: a day folder over 2000 entries or 2 MiB of
-receipts, or an archive and index over 2 MiB, is left whole after reading at
-most that much, and no step starts after half a second.
-`ccmorph-core usage-compact` drains the backlog and those larger days. A report refuses a busy
-store with a plain error rather than printing a partial total. No daemon is added.
-Every store read opens a receipt or archive without waiting on the open and
-refuses anything but a regular file, so a FIFO or device left under a
-receipt's name is named, never waited on. A receipt still there that a run
-cannot read is skipped and named by quota, the report and the export alike,
-and each still totals every other receipt, so the three agree: the report
-goes on; quota carries that total beside its reason and fails the run; the
-export writes nothing over the export already there and fails the run. A
-receipt gone between listing and read is the store's own relocation, which
-all three skip. A response held under both a flat name and a day folder's
-counts once in every reader, by the day folder's copy.
-
-The row is initially written in the day folder of the row's own UTC stamp, so a response id quoted in a Claude
-Code transcript joins to what that turn
-cost by computing that filename directly. The day folders are an index a
-time-window read uses: it opens only the folders its window touches — a row
-never sits in a folder before its stamp's day — plus any rows a pre-shard
-build still holds flat at the top level.
-If a gateway recycles an id, the
-earlier row is never overwritten: when that file already holds a row with a
-different `turn_id` (or one that cannot be parsed), the later turn is written
-to `<sha256(response_id)>.<16-hex spill key>.json` instead, and a consumer that
-needs every turn for an id reads the day folders, archives and flat store,
-matching the `response_id` field. The spill key hashes `response_id.turn_id`.
-If that name too holds another turn's row, the later turn takes the first free
-spill keyed by `response_id.turn_id.N`, N = 1–3; a write only takes a name that
-is free or already holds its own turn's row — the claim is a hardlink where the
-filesystem has them and an exclusive create where it does not, atomic either
-way — so a turn whose every name is taken loses its own row rather than destroy
-one **[test]**.
-Rewrites of the same record (the usage updates and `message_stop`) share its
-`turn_id` and keep their file. `turn_id` is a random per-turn token, not the
-`timestamp`, because separate turns can carry the same microsecond timestamp
-and a timestamp was therefore not a usable ownership key. Rows written before
-`turn_id` existed carry no token and stay readable:
-
-```
-{schema: 1, response_id, turn_id, route_id, profile, requested_model, task, session?, parent?, attempt,
- served_model, retries, masked?, response_model, timestamp, usage, complete}
-```
-
-`masked` is present only when secret masking replaced something: the number of distinct
-values masked in that request, by kind (`{"API_KEY":1,"PASSWORD":2}`). Each request
-carries the whole history, so it counts what that request kept back, not new finds
-**[test]**.
-
-`task` and `attempt` are the task tags below (`null`, `1` when a launch set none).
-`session` is Claude Code's own session id, from the `x-claude-code-session-id` request
-header (the usage hook reads `sessionId` from the transcript line), written only when it
-matches the task tag's shape (`[A-Za-z0-9._-]{1,64}`) and is not the request's own
-key (`x-api-key` or bearer token), and absent otherwise **[test]**. It is an opaque
-grouping key, never a credential. `parent` is the launching session's id, subject to
-the same validation and key exclusion, and is absent when unavailable or invalid.
-`retries` is how many times the shim re-sent the request before the response this row
-describes: up to two transport retries under `--retry-transport`, otherwise the single
-unexpected-EOF replay, so `0` when it re-sent nothing **[test]**.
-
-`usage` carries whitelisted numeric buckets only — `input_tokens`,
-`output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, the nested
-`cache_creation` split, and the gateway's own billed `cost` when it reports one as a
-number `>= 0` below the shim's `COST_LIMIT` (the largest amount a float still holds to
-the cent, `2 ** 53 / 100`). `cost` is that billed amount and nothing else: no conversion
-and no list price ever enters it. When the upstream bills outside the response (a provider reached directly, such as
-DeepSeek's own API) the shim writes its computed amount as `estimated_cost` instead, in the
-same US dollars: the four token
-classes times the per-million price models.dev lists for the served model under the provider
-whose `api` host is the route's upstream host (a class with no listed price is charged at the
-input price; context tiers are not applied, so `estimated_cost` is a list price and an
-under-estimate on a prompt past a tier). An upstream models.dev does not know gets no
-`estimated_cost`. The shim never writes `estimated_cost` from an upstream's response and
-never writes `cost` itself, so a reader that sums billed spend never adds an estimate.
-The usage hook below writes rows in the same schema and with the same rule: its
-rows carry `estimated_cost` at a list price and never `cost`, because a
-subscription or long-lived token bills nothing per token.
-The host's slice of `api.json` is cached in `prices-<host>.json` beside the receipts and
-refreshed after a day. A billed cost is never replaced, and rows written before this existed
-are not recomputed; rows written by builds that carried #34 before `estimated_cost` existed
-hold that computed amount in `cost`, and nothing marks them as estimates. A string (`service_tier`), an unknown key or
-a bool never enters the file, and neither does a prompt, a header or a credential
-**[test]**; session identifiers are limited to `session` and `parent` above. `route_id` is a domain-separated digest
-of the profile and the adapter's route identity; that identity is itself a
-digest of `upstream + key`, so it, the key, its hash, the rendered config path
-and the token are never written anywhere in the row.
-
-**Task tags.** A launch through the adapter may carry `CCMORPH_TASK` (opaque
-id, `[A-Za-z0-9._-]{1,64}`) and `CCMORPH_ATTEMPT` (digits). The launcher's
-`CLAUDE_CODE_SESSION_ID` supplies `x-ccmorph-parent`; the child does not inherit it.
-The launcher turns the
-well-formed ones into Claude Code's `ANTHROPIC_CUSTOM_HEADERS` (`x-ccmorph-task`,
-`-attempt`) and clears the variables so the session's children never inherit
-them; a direct (no-adapter) launch carries none. Because the generated settings
-strip every key the launch sets itself (the process environment must win), the
-one diagnostics interpreter that answers the launch's other settings-layer
-questions also brings back the user's own `env.ANTHROPIC_CUSTOM_HEADERS`, and
-the launcher sends their lines in front of the tags, so a tagged launch no
-longer drops a header such as a tenant id. After verifying the key the shim tags
-the row and drops the internal headers before the upstream. **Task tags never
-change the requested model**: the caller picks the model once per task with `--model`,
-because a gateway rewrite would also override subagents.
-`requested_model` is the exact client ID, `served_model` is the ID sent upstream after
-resolution, and `response_model` is the ID reported to the client.
-
-**Explicit profile model map.** An apikey profile may declare a JSON object such as
-`model_map={"claude-sonnet-5-5":"gpt-6.1-sol"}` in its `.conf`. The adapter carries only
-that profile's map into its native or translator shim. `/v1/messages` and
-`/v1/messages/count_tokens` apply one exact lookup before preparing or sending the
-model, and its key is the **wire** model ID: the id with the `[1m]` window marker
-stripped, which is what the gateway is asked for — the shell strips that marker before
-it hands the adapter a model to prepare, and a native client's `claude-sonnet-5-5[1m]`
-picker row reaches the wire as `claude-sonnet-5-5` because Claude Code normalizes it,
-so the launch, preparation and the request all resolve one key. The marker is
-ccmorph's own tag, never part of a model id, so a key carrying it names nothing:
-reading the profile refuses one with a plain error — at launch, and in the
-`ccmorph _env` the adapter reads the map through — instead of running a map that
-decides nothing **[test]**. Mapped targets are final: no family substitution or
-recursive mapping. Responses keep the requested picker identity, while the usage row
-records the gateway target separately. Missing maps and unknown keys retain the
-existing resolution behaviour, including the no-downgrade rule for messages.
-Unmapped token-count requests keep the pre-map pass-through: no
-catalogue lookup, no compatibility preparation, and the next hop authenticates
-them, while the per-launch inbound token check remains unconditional. The
-opt-in device-id swap and tool-reference repair apply to them as to any count
-post; only the model work is skipped.
-The map applies to any matching request on that profile, including subagents; it
-does not install a default map. Existing RC `tier.*` pins
-run earlier in the proxy, so a map sees the pinned ID when a host has one.
-Outcomes are appended with `ccmorph-core shim outcome <task>
-accepted|rejected|escalated|parked` to `<state>/ccmorph/outcomes.jsonl`
-(`{task, outcome, timestamp}`), joined to rows by task.
-
-**Ownership.** The shim owns the write, ccmorph owns the format and retention.
-Compaction changes storage only; no retention pruning deletes rows or days.
-The consumer — Helm, or anything joining response ids — reads the live rows and
-closed-day archives, with their index metadata, and nothing else. Nothing reads them back into a launch, they never
-travel to a remote host, and they sit under the XDG *state* root rather than the
-profile root because they are derived state: deleting the directory loses no
-configuration, no profile and no credential, and the state root keeps containing
-only what a launch needs.
-
-**Lifecycle.** An SSE row is written at `message_start`, before the turn can
-finish, rewritten on each usage update (`message_delta`) and once more at
-`message_stop` — the only event that sets `complete: true`. Writes are atomic
-(tmp + rename) at `0600`, so a crash, a truncated stream or a client disconnect
-leaves the last known partial row rather than a half-written one, and a sidecar
-that cannot write leaves the relayed response byte-identical. A non-stream JSON
-message is one complete row.
-
-**Limits.** The response id is the join key; `session` is an optional extra, absent from
-rows written before it existed and whenever the client sent no usable session id. A response
-whose id never reaches the client cannot be attributed: the shim's own
-unexpected-EOF retry consumes an upstream 500 whose body carries no id, so that
-call produces no row at all. Capture is off unless the adapter passed the route
-spec, so a hand-launched shim writes nothing. Every session that runs through
-`ccmorph-core adapter` carries the shim — it is the stable request shim, served inside the adapter's own process (one helper per gateway session; only a translator route adds the `ccmorph-core translator` child, and one tether per adapter watches every child it spawns), interposed
-with `--preserve-tool-ids` where the upstream does not recycle ids. A profile
-with a `sub`, `token` or `provider` type writes them through its own usage hook
-instead (below); `usage_route=direct` and an `apikey` profile on Anthropic's own
-host are the paths with no row, and a Remote Control session's traffic is
-already recorded by the add-on adapter that relays it, so the hook leaves those
-rows alone. Coverage is per launched session, not per profile.
-
-### What the gateway billed: the export and the report
-
-A monitor reading transcripts cannot price gateway-routed traffic itself: the gateway serves
-a model the client did not ask for and bills its own price, so the model a transcript names
-is not the model that answered and a list price is not what was paid. The receipts above are
-the record of what each turn cost, and two readers in this repo answer from them: the export
-and the report. A third reader this section described from the first release — a private
-usage-summary over a sqlite index — never shipped; #69 took the description out, and the
-suite now fails if the document names a `scripts/` path the repo does not ship.
-
-**The export.** `ccmorph-core usage-export` (`quota/export.go`) turns the receipts into a ccusage config dir, so the
-ledger is ccusage and not a report tool of our own. It lives in `share/`, the one tree
-every delivery path copies, so a Homebrew or one-liner install has it too, not only a
-checkout (#261); `share/usage-export` is a short sh script that finds `libexec/ccmorph-core` beside it and execs the verb, and a checkout's `scripts/usage-export` only forwards to it. Run it as `share/usage-export --output ROOT [--since YYYYMMDD]`;
-`--source` defaults to the state root's `usage/`, every `*.json` in it is parsed — the day
-folders at or after the range's first day beside the flat rows, every folder when no range
-is given — and it writes one project per profile, named with the profile alone so a
-label cut to its head at a narrow terminal still names the profile (#383) — an unsafe
-character in a profile name is replaced, a row with no profile lands in `unknown`, and
-each folder carries a marker file that says whose it is, so a folder the exporter does
-not own is never reconciled and never written into — a destination such a folder
-already holds fails the whole export before anything is written, naming the folder,
-exactly like a malformed receipt **[test]** — one `YYYY-MM-DD.jsonl` per local-time day,
-and a `ccusage.json` that prices a billed or estimated cost as is and leaves every other
-turn to ccusage's own list prices. It runs no Python, starts no service, and reads no
-transcript and no credential. It reads the store through `shim.ReadUsageReceipts`, the reader the report and quota use, keys a response with `util.ResponseKey` and prices it with quota's `priceOf`, so a turn is one turn, and billed, estimated or unpriced the same way, in all three. The export is stricter than quota on one point: a complete receipt it cannot place fails the whole export, where quota skips it. Each receipt's own `timestamp` decides
-its day and its range, never the file's mtime **[test]**, and the exported stamp is UTC
-milliseconds with a `Z`, the one spelling ccusage reads **[test]**. A turn the gateway
-billed exports that billed `cost` (`costSource: gateway`); a turn the shim priced itself
-exports its `estimated_cost` (`costSource: estimate`); a turn with neither exports unpriced
-(`costSource: list`) and ccusage prices it **[test]**. A mapped row — the served id
-differing from the requested one past one trailing `[1m]` either side — groups under the
-served model, and every recorded identity stays in the row's `ccmorph` metadata **[test]**.
-A damaged price — in `cost` or `estimated_cost`, with no good one beside it (a good estimate beside a damaged `cost` is used, as quota uses it) — a number no writer could have stored
-(too large for a float, at or above the shim's own `COST_LIMIT`, negative, or not a
-number at all), counts `unpriced` and exports nothing — never a corrupt number, never
-fatal **[test]** — while a malformed receipt (another schema, an impossible
-token count, a profile that is not a name) fails the whole export before it replaces
-anything, naming the receipt **[test]**. Each run is a snapshot of its range: a day no
-usable receipt supports any more is removed, earlier days and every file the exporter does
-not own stay — a `ccmorph-<profile>` folder an export before #383 wrote is still ours,
-so a full rerun clears its days — two overlapping runs never undo each other's days, and
-the receipts themselves are never touched **[test]**. A receipt the listing named and the store
-moved before its read — compaction relocating it — is skipped and
-counted in the summary, never fatal, while one still there that cannot be read fails the
-run **[test]**. The run ends with a summary for the person who
-ran it, not a machine's JSON line: where the files went, every count by a name — the
-three priced kinds, gateway, estimate and list, add up to the whole — money at cents,
-and the exact ccusage command for that output folder, both paths shell-quoted so a
-folder with spaces in its name does not break it **[test]**. A `--since` that is not
-eight digits YYYYMMDD — dashes, an unpadded field, an empty value — is answered with
-that format and an example, never a parse error **[test]**, and the help page keeps its
-authored lines — the ccusage command on its own line, ready to copy — with every option
-described **[test]**.
-
-**The report.** `ccmorph-core shim report [--days N]` is the spend window over
-the same receipts plus the outcome log, one day by default and wider with `--days`
-**[test]**. It reads the outcome log first, then the day folders its rows need, beside
-any rows still flat at the top level — a row never sits in a folder before its stamp's
-UTC day — and each row's own `timestamp` still decides the window **[test]**. A report
-with no task verdict in its window opens only its window's day folders; one with a
-verdict reads every folder, because a task's earlier usage has no bound. After its rows
-are read it compacts any closed day folders, which moves rows into their archive and
-never changes the totals **[test]**. It prints the total spend (the gateway's billed costs
-only), unknown spend rows
-(no cost, not estimated), estimated spend (a models.dev list price, never billed), and
-spend by served model, where the model is `served_model` else `response_model` with one
-trailing `[1m]` stripped and a row carrying neither is `(unknown)` **[test]**. Under
-`tasks with outcomes` it prints the accepted count, the cost per accepted task —
-whole-task, so a task's usage before the window counts, and `n/a` the moment any accepted task's
-spend is unknown — and the first-pass and escalated shares **[test]**. A billed cost that
-is not a finite non-negative number under the shim's bound is unknown spend, never a total
-and never fatal **[test]**, and only `*.json` names are read, so the writer's own in-flight
-`tmp*` name is never a second copy of a row **[test]**. The report prints aggregates only —
-no task name, no path, no state directory **[test]** — a model label carrying a newline or
-an escape cannot forge a line of it **[test]**, and the daily publish runs exactly
-`report --days 1` and sends its stdout on **[test]**.
-
-### The usage hook: subscription, long-lived token and provider
-
-Pointing a `sub` or `token` launch at a loopback `ANTHROPIC_BASE_URL` loses two
-things the session is entitled to. Claude Code 2.1.318 refuses Remote Control
-outright under it ("ANTHROPIC_BASE_URL is set and does not point at
-api.anthropic.com"; `_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL` "does not apply
-to Remote Control"), and a non-Anthropic base URL stops the first-party
-defaults (the native 1M window, server-managed settings). A process-wide proxy
-would keep those but change what every other process in the session reaches: a
-Bash command, a hook or an MCP server using a TLS stack that does not trust a
-per-launch CA fails its handshake, a nested `ccmorph run` would inherit the proxy
-and attribute its rows to the outer profile, and a background job outlives
-the launcher holding a dead address.
-
-So the usage hook changes no network path. (With the router on, a native launch is separately put behind the per-run agent proxy; see [the subagent router](#6b-subagent-router).) Claude Code already records
-what each response spent in the session transcript, and its `Stop` hook is
-handed that transcript's path. The settings composed for the session carry one
-extra owned entry in `hooks.Stop`:
-
-```
-<libexec>/ccmorph-core usage-row --profile NAME --pricing anthropic|any
-```
-
-It runs at the end of every turn with the hook JSON (`transcript_path`,
-`session_id`) on stdin. The hook reads the assistant entries after its cursor —
-a per-transcript offset under `usage-cursors/` in the state root, so two
-sessions never share one — and writes one schema-1 row per response, keyed as
-any other row: `response_id` from `message.id`, `served_model` from
-`message.model`, `timestamp` from the entry, and `turn_id` the digest of
-`message.id` and `requestId`. That token makes the write idempotent: the same
-response always owns the same row, so reading a transcript again replaces the
-row instead of spilling a duplicate, and a line still being written waits for
-its newline. Claude Code writes one transcript line per content block of a
-response — a thinking block, a text block and a tool_use block are three lines
-with one `message.id`, one `requestId` and the same usage — so the hook folds a
-response's lines into its one row, keeping the per-key maximum of their usage
-objects, including lines a later pass reads; a response is never counted twice
-**[test]**. `requested_model` is null — the transcript names only the model
-that answered — and `complete` is true, because an entry exists only once its
-response finished.
-The line's content, headers and credential are not read and never stored
-**[test]**. If a row for that response id already exists from another ccmorph
-writer — a Remote Control session and a launch nested inside one run the
-traffic through an adapter that records it — the hook leaves that row alone, so
-one turn still writes one row **[test]**. Inside a Remote Control edge (`CCMORPH_EDGE_ROUTE_ENV` set) the hook writes
-nothing at all: the adapter translates usage, so the id check alone cannot see
-the twin **[test]**.
-
-Rows from these launches carry `estimated_cost`, never `cost`: a subscription or
-long-lived token bills nothing per token, so there is no billed amount to
-record. The price comes from models.dev by provider id (`anthropic` for sub and
-token, any provider for a bridge, its vendor's own entry first), because
-models.dev gives a first-party vendor no `api` host for the host-keyed book to
-find. The launcher refreshes that slice in the background at start; the hook
-prices from the cached slice and never waits on the network, so a model with no
-cached price keeps its tokens and carries no estimate. `route_id` is a digest of
-the profile and the `transcript` source, and the row holds no header, body,
-token or cookie **[test]**.
-
-Non-failures: the hook swallows every error and exits 0, so a missing or
-unreadable transcript can never fail a turn. The ways a launch declines are an
-`apikey` profile, no profile, and the profile's `usage_route=direct`; all three
-compose no hook, and `settings-compose` strips the owned Stop entry first, so a
-direct launch also removes one an earlier launch installed. A user's own Stop
-hooks are kept, and the owned entry is never folded into the profile layer
-**[test]**.
-
-What is not covered: rows appear when a turn ends, not while it streams; a
-session killed mid-turn records nothing for that turn; and an entry with no
-`message.id` or no usage object writes no row. Nothing else in the session —
-Remote Control, a nested launch, a Bash command, an MCP server, a background
-job — sees any difference from a plain `claude`.
+Gateway shims write one metadata-only JSONL row per response under `$XDG_STATE_HOME/ccmorph/usage` (default `~/.local/state/ccmorph/usage`), and native subscription/token/provider profiles record rows via the `ccmorph-core usage-row` hook without changing their network path. See [Usage sidecar, billing export, and native usage hook](architecture/usage-ledger.md) for the full schema, compaction lock protocol, receipt export, and hook contract.
 
 ## 4. Dialects
 
@@ -1159,8 +840,8 @@ The built-in translator replaces `cliproxyapi` for `apikey` gateways:
 | `request_retry: 3` | `translator/server.go` | retries 408, 429, 5xx and pre-stream transport EOF/errors |
 | `proxy_url` | `translator/server.go` | explicit upstream proxy (`CCMORPH_UPSTREAM_PROXY`), skipped for loopback upstreams |
 | `user_agent` | `adapter/render.go` | set for Anthropic passthrough entries from the shim's `translator-user-agent` subcommand |
-| `max_tokens` / `nothink` | `translator/request.go` | per-model cap clamp and Anthropic-only thinking disable |
-| `antigravity: sensitive-patterns-replace` | `util/bridge.go` (provider OAuth `cliproxyapi` only) | **version-gated, floor 8.0.70**. Rewrites the Claude Code system-prompt lines Antigravity answers with 429 RESOURCE_EXHAUSTED (identity, security and pasted-content lines). Below the floor the section is omitted and the bridge prints `upgrade cliproxyapi`. |
+| `max_tokens` / `nothink` | `translator/codec.go` | per-model cap clamp and Anthropic-only thinking disable |
+| `antigravity: sensitive-patterns-replace` | `util/bridge/bridge.go` (provider OAuth `cliproxyapi` only) | **version-gated, floor 8.0.70**. Rewrites the Claude Code system-prompt lines Antigravity answers with 429 RESOURCE_EXHAUSTED (identity, security and pasted-content lines). Below the floor the section is omitted and the bridge prints `upgrade cliproxyapi`. |
 | `display-name` on `oauth-model-alias` | provider OAuth `cliproxyapi` only | not written by the adapter |
 
 ### Gemini thought signatures on the chat path (#646)
@@ -1174,7 +855,7 @@ signature arrives in `choices[].delta.reasoning_details[]` or
 The built-in translator emits thinking blocks only for real reasoning text. Tool-call metadata
 (`extra_content`, `reasoning_details`, and Responses `reasoning` items) is
 retained in a bounded in-process sidecar (`sidecar`, capped at 4096 entries)
-keyed by `(model, tool_id)` inside `translator/request.go` and reattached on
+keyed by `(model, tool_id)` inside `translator/sidecar.go` and reattached on
 subsequent turns. On outbound Chat requests to Gemini models (`isGeminiModel`),
 `normalizeSignatures` fills any missing `extra_content.google.thought_signature`
 with `"skip_thought_signature_validator"` when no `reasoning_details` tool
@@ -1213,7 +894,7 @@ Two separate things, often confused:
 So on one profile a `claude-*` model and a routed model get different windows from
 the same config, and both are correct.
 
-For a routed id, the launcher reads only local data. `_ccm_launch_window`
+For a routed id, the launcher reads only local data. `LaunchWindow`
 uses the canonical `ctxwindow` resolver: an explicit `CLAUDE_CODE_MAX_CONTEXT_TOKENS`
 pin wins outright; otherwise the profile's exact manual override
 (`context_window.<model>`) wins over its `context_discovered` metadata, which is
@@ -1294,7 +975,7 @@ Two consequences:
   350,000 was already honest — the window was never the bug.
 - **The window is the only lever on the trigger.** `aY` takes
   `min(context window, CLAUDE_CODE_AUTO_COMPACT_WINDOW)`, so raising one without the
-  other changes nothing. `_ccm_launch` sets both together or neither.
+  other changes nothing. `launcher.runLaunch` sets both together or neither.
 
 ### The invariant: compaction must fire before the endpoint refuses
 
@@ -1355,8 +1036,8 @@ would have cut the window fivefold, so a `[1m]` profile keeps what Claude Code k
 **[test]**. A conf that pins a ceiling also still wins — an author may want a smaller
 budget on purpose, so derivation fills a gap rather than overruling one **[test]**.
 
-`_ccm_invariant_warn` is that check (a launch reaches the same two halves through the
-one interpreter it runs, `_ccm_launch_diagnostics`) and it names any offender, rather than
+`invariantRecords` is that check (a launch reaches the same two halves through the
+one interpreter it runs, `LaunchDiagnostics`) and it names any offender, rather than
 leaving it to arithmetic in this document that stops being done. It reads each
 profile's `availableModels`, undoes the translator disguise, and compares the ceiling
 in that profile's `context_discovered` data against the trigger the id will actually
@@ -1390,583 +1071,9 @@ The two that were exposed, and why each resisted the obvious fix:
   are excluded by id and the other **20 were restored**, having been removed as
   collateral in the first pass.
 
-### Two ceilings that were guesses
+### Context ceilings, model picker projection, and historical notes
 
-| Model | Ceiling | How it was established |
-|---|---|---|
-| `claude-sonnet-4-6` | **1,000,000** | the gateway states it: `prompt is too long: 1201388 tokens > 1000000 maximum` |
-| `glm-5.2` | **700,000 – 1,400,000** | 700,000 arrived intact, markers at both ends echoed; 1.4M, 2.1M and 3M all refused |
-
-`claude-sonnet-4-6[1m]` matters because Claude Code offers that row unconditionally and
-no allowlist can remove it: `[1m]` forces a 1M window and an 833,000 trigger, which the
-probed 1,000,000 clears.
-
-**glm-5.2 did not truncate, and did not error either.** In the 2026-08-02 check, an
-over-limit request answered **HTTP 200** with empty content,
-`stop_reason: "model_context_window_exceeded"`, and `usage` all zeroes. That is an
-observed result for that route, not a billing guarantee for future probes. Claude Code
-recognises that stop reason and reports "The model has reached its context window limit"
-**[src]**, so the failure is visible rather than silent. The registry's standing note
-that it "truncates silently" was inferred from acceptance alone; acceptance is neither
-truncation nor success.
-
-Hence the rule that makes the invariant maintainable rather than a coincidence:
-
-> **The ceiling is the route's largest non-claude window; per-model budgets travel in `modelSettings.<model>.autoCompactWindow`.**
-> `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is fixed at process start and is the only
-> ceiling a non-claude id has, so ccmorph sets it to the route's largest
-> non-claude window (clamped down to the launched model only when that model
-> sits under Claude Code's 100,000-token `autoCompactWindow` minimum). Beside
-> it, ccmorph projects `modelSettings.<model>.autoCompactWindow` for every
-> offered non-claude model with a known window of at least 100,000 tokens
-> (including values above 1,000,000, such as 1,048,576).
->
-> Verified live on Claude Code 2.1.349 **[wire]**: the engine re-evaluates
-> `modelSettings.<model>.autoCompactWindow` dynamically on mid-session model
-> switches (`set_model` / `/model`), replacing the top-level `autoCompactWindow`
-> for that model. Switching UP from a 200k model to a 1M model unlocks the full
-> 1M window instead of staying capped at the launched model; switching DOWN from
-> 1M to 262k tightens `effectiveWindow` immediately to 242k so compaction fires
-> before the smaller model's wall.
->
-> **Precedence stays native.** A user-set top-level `autoCompactWindow` caps
-> every model whose real limit is at or above it (no per-model entry overrides
-> the user's top-level cap upward), while smaller models still receive their
-> tighter `modelSettings.<model>.autoCompactWindow`. Any per-model choice the
-> user saves via `/autocompact` (numeric `>= 100,000` or `"auto"`) folds into
-> `settings.profile.json` and is never overwritten. Unknown/unprobed models have
-> no per-model entry and fall back to the conservative top-level
-> `autoCompactWindow`. Explicit `--model` launches omit
-> `CLAUDE_CODE_AUTO_COMPACT_WINDOW` from the environment whenever the launched
-> model is already covered by `modelSettings.<model>.autoCompactWindow`, because
-> the env variable shadows `modelSettings` across mid-session `/model` switches;
-> parallel sessions on different models on the same profile read their own key
-> without colliding.
->
-> **Remaining hazard surface.** Switching down *before* the conversation crosses
-> a smaller model's wall now compacts safely because its per-model
-> `autoCompactWindow` takes effect immediately. Switching down *after* the
-> launched session has already grown past a smaller sibling's physical wall
-> still cannot fit a `/compact` summarization request into that sibling. Normal
-> launches stay silent at `SessionStart` so startup feels native; opt-in
-> `CCMORPH_WITHHOLD_FATAL=1` removes sub-trigger siblings from `/model` and
-> emits a concise `SessionStart` notice naming what was hidden.
-> `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1` stays set because the
-> engine's own enforcement would clamp a routed model to its guessed default
-> rather than the probed one.
-
-`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` is removed from codex. It enters as
-`min(usable − usable×reserve, usable×pct/100, usable − 13000)` **[src]** — a ceiling,
-never a floor, so the 90 it carried could only ever compact *sooner*.
-
-ccmorph ships **no display machinery** for any of this. A v1.7.x statusline
-(display-only — it repainted a number the engine never used) was removed; a
-leftover `statusLine` entry it wired into a profile is cleaned up by
-`_ccm_unwire_statusline` at provisioning, and a statusLine the user set
-themselves is never touched. What the engine budgets, its own surfaces
-(`/context`, `/autocompact`, the built-in indicator, any statusLine the user
-runs) display natively.
-
-Why the settings key and not the env var: the binary consults
-`CLAUDE_CODE_AUTO_COMPACT_WINDOW` BEFORE the settings layer on every
-resolution, so an env pin permanently shadows the user's own `/autocompact`
-command. The derived budget therefore enters as the native `autoCompactWindow`
-setting in the generated settings — filled only where no valid value exists, so a
-value the user saved (canonical settings, or `/autocompact`, which lands in the
-generated file and is folded into the profile layer) always wins. A launch on a
-model other than the profile default carries its budget in the environment instead
-(see [Launch contract](#launch-contract-arguments-pass-through)). A conf that pins `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` keeps env
-semantics: an author override outranks everything, including `/autocompact`.
-
-Mid-session, the running engine re-reads nothing from disk — verified live
-(2.1.246): an external `settings.json` edit is invisible to the session, across
-`/model` switches and turn starts; only `/autocompact` itself (which patches the
-flag layer in-process) moves the trigger inside a session. So per-model
-exactness is delivered at launch, the ceiling covers every switch target, a
-model the session's budget cannot compact is named by the live advisory (and
-withheld only under the opt-in `CCMORPH_WITHHOLD_FATAL`) rather than hidden by
-default, and a switched-into model becomes exact again when explicitly
-selected for a future launch.
-
-Context limits are configuration or discovered data, never constants in the
-source. `ccmorph models context` sets or removes an exact manual override in
-the profile `.conf`. `ccmorph models probe` saves discovered sizes in
-`profiles/<name>/models.json`, keyed by the route fingerprint. A tier alias (`opus`, `fable`) resolves
-through the profile's own `ANTHROPIC_DEFAULT_<TIER>_MODEL` to the model that
-actually answers. No schema bound, budget or window lives in `ccmorph.sh`
-either — a value outside Claude Code's own bounds on the setting
-(`.int().min(1e5).max(1e6)`) is dropped silently, so a clamped constant would
-only pretend to guard it.
-`test_no_context_window_is_written_into_the_source` fails the build if a window
-literal reappears.
-
-`ccmorph models probe <account>` is metadata-only. It spends 0 inference
-tokens, runs under a 30s whole-run deadline with `min(1s, 10%)` reserved for
-cleanup, and records positive integer gateway fields even when their values are
-equal. A new declaration supersedes a catalogue estimate. If it conflicts
-with a saved gateway limit, the report names both and keeps the saved limit.
-A route
-change (endpoint or credential) invalidates the whole
-`context_discovered` blob for that profile, so stale data from a retired route
-can never masquerade as proof for the new one.
-
-## 5b. Choosing a model
-
-Claude Code can list what the endpoint serves. It is off by default:
-
-```
-env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
-```
-
-With it set, Claude Code GETs `/v1/models?limit=1000` at bootstrap and adds the
-results to the `/model` picker, labelled `From gateway`, with the active one shown
-as `Custom model`. Unset, it logs `[Bootstrap] Skipped gateway /v1/models
-(CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY not set)` and the picker shows only the
-built-in catalogue — which is why a routed profile appeared to offer Claude
-subscription models and none of its own.
-
-Verified on both routes **[wire]**: gateway lists its gateway models
-(`claude-opus-4-8 ✔ From gateway`, `… +30 models`), and codex lists `:<translator-port>`'s
-(`GPT 5.6 Sol`, `GPT 5.6 Terra`, `qwen3-coder`). Enabled in the conf for
-`gateway`, `codex` and `qwen`. Cost is one request per launch.
-
-`modelOverrides` does not help and should not be proposed again: it maps an Anthropic
-id to a provider-specific id, which would surface gateway models under Claude names —
-an alias namespace that drifts against the endpoint's real list **[src]**.
-
-### The picker rows are projected, not discovered
-
-Claude Code builds a row three ways and only one lets a description through **[src]**:
-
-| Source | Label | Description |
-|---|---|---|
-| built-in catalogue | its own | its own |
-| gateway discovery (`u5r`) | **ours**, from `display_name` | hardcoded `"From gateway"` |
-| `modelPicker.options` (user settings) | **ours** | **ours** |
-
-The third reads `{model, label, description}` verbatim from user settings, so the
-picker projection writes the rows into the profile's settings layer (`modelPicker` is
-profile-owned, like `availableModels`) at every launch, and discovery stays **off** for
-such a profile: discovery keeps only ids that name Claude, and its hardcoded string
-would win the dedupe. The rows once went to `additionalModelOptionsCache` in the
-profile's `.claude.json`; Claude Code owns that cache and rewrites it from its account
-bootstrap whenever the profile also holds a Claude sign-in (as Remote Control needs),
-which left the picker with the account's own rows and none of the gateway's
-**[src][wire]**. A projection removes from that cache only a row whose value it now
-carries, so a row an older launch left there does not show twice.
-A profile with a session open never frees its live lock, so the projection does not wait
-for one (#1113, maintainer decision 2026-11-30): when the locked rewrite is refused for
-an open session, it edits only the keys it owns (`modelPicker`, `availableModels`, a
-disguised `model`) in the layer and in the generated `settings.json`, and renames each
-file only if it is still the file it read; a write that lands in between starts that
-file's pass again. It holds the live lock shared on its own descriptor while it does,
-so it still waits out a fold or any other writer that holds the lock exclusively.
-`.claude.json` is left for a launch with no session open.
-Keeping discovery off also keeps it out of the launch/add critical path; the background
-helper may refresh the cached model inventory for the next launch.
-
-A row's description names the route it came from. A profile declares `tag=<name>` in its
-conf (for example, `Primary` or `Alternate`); the launcher passes it to `_ccm_project_picker`,
-which stamps it on every projected row. A profile that declares none falls back to the
-concise built-in `Gateway`, so an untagged route still reads honestly **[test]**. This is
-a bootstrap display value, not a capability claim — it says where the model comes from and
-infers nothing about what it can do.
-
-Everything else in a row is derived. Ids and names come from the endpoint as it answers
-now, and **every chat-capable model it serves is offered, probed or not**. A row used to
-require a ceiling — from the endpoint's declaration or from discovered data — and was
-dropped otherwise, so as never to promise headroom a model lacks. That reasoning was
-inverted: with no window, `ctxwindow` falls to its last rung and the session gets Claude
-Code's 200,000, the *smallest* budget available, so such a row under-promises and cannot
-overflow. What the gate cost was every model added since the last successful probe,
-and every model whose provider refuses the probe at all — a permanent condition, not a
-temporary gap. Probed on one gateway 2026-09-08: **43 served, 30 offered**; four models
-were invisible for having no discovered entry, and one for having an entry bound to a
-different
-route. Existence is the endpoint's fact, capacity is `ctxwindow`'s, and fusing the two
-questions into one `if` answered neither. A model whose window is genuinely too small to
-compact remains selectable and is handled downstream, where the real budget is known: the
-live launch advisory names it, and `CCMORPH_WITHHOLD_FATAL=1` removes it from that session
-only. Note the split precisely — both of those read a **probed** wall (`_ccm_hazard_set`
-skips any model without one), so they speak about known-and-small models; an *unprobed*
-model is covered instead by the unprobed advisory and conservative compaction fallback below. Projection is a full replacement, like the MCP projection,
-so a withdrawn model stops being offered instead of lingering — and an unreachable
-endpoint leaves both files untouched, because yesterday's rows are still true and a
-model list changes far less often than a network does **[test]**.
-
-A row's value is the model's **real id**, not the disguised one. The disguise exists so
-gateway discovery will list a non-Claude model at all — it filters ids on
-`^(claude|anthropic)` before adding them — and a projected row skips discovery entirely.
-Carrying the disguise there is actively harmful: a value starting with `claude-` makes
-Claude Code skip `CLAUDE_CODE_MAX_CONTEXT_TOKENS` and cap the session at **200,000**
-however the profile is configured, so a row that promised a 372k window delivered 200k,
-and the compaction trigger fell from 299,200 to 153,000 with it. Both endpoints route the
-real name **[wire]**.
-
-That mattered more than a wrong label. At a 200,000 window the gap between the trigger
-and the blocked threshold is 44,000 tokens, so any single injection larger than that —
-a big file read, or the 209k `claude-api` skill — clears both in one message and the
-session hits `Context limit reached` without ever compacting. Restoring the real window
-widens that gap to 69,800; it does not close it, and no window value can.
-
-The picker reads the real gateway catalogue before inference is redirected to the
-adapter. Projection finishes before the session budget and generated settings are read.
-An incomplete protocol cache therefore cannot truncate model visibility, including on
-first launch. Every valid model ID without an explicit `chat_completion: false` is
-shown; model-name guesses and missing context metadata do not exclude rows. Genuine
-Claude IDs remain visible too, with a derived `[1m]` suffix only when supported by the
-context resolver.
-
-`availableModels` remains the generated Claude-facing projection, not a protocol
-allowlist. A listed model may still fail inference if the gateway's capability claim
-is wrong or its protocol has not been classified. Classification remains separate;
-listing does not probe every model or promise every model accepts `/v1/messages`.
-
-A ceiling comes from local data at **launch**: `_ccm_launch_window` reads
-the profile's manual override first, then its `context_discovered` entry for
-that exact model, then a glob match within the same blob.
-This rule once also governed which rows the picker offered; it no longer does,
-since a row needs no ceiling. It still decides every window. When a metadata refresh conflicts with
-an existing discovered value for that model, ccmorph keeps the existing value, discloses the
-listing's different claim, and requires an explicit retest before replacing it.
-
-An unprobed launch gets the resolver's **conservative compaction fallback** through
-`autoCompactWindow`, while the process retains the route-wide context ceiling.
-Clamping that environment ceiling to the fallback also clamped every later `/model`
-choice, even when the switched-to model had a known larger limit. Both known and
-unknown launches now narrow compaction through the same native setting **[test]**.
-The ceiling is not a claim about the unknown model's upstream limit. Compaction
-remains session-wide after a switch: launch directly with the desired model for its
-exact budget, or explicitly adjust native `/autocompact` when appropriate.
-
-A model stored from before the rows carried real ids is **rewritten** to its real name,
-not merely tolerated. Otherwise the profile keeps the 200,000 window until the user
-happens to re-pick, which is not a thing anyone would think to do. Both ids address the
-same model, so nothing changes but the window.
-
-The conf's model **and whatever a live session has already chosen** are kept in the
-allowlist. Dropping either does not refuse it: Claude Code *remaps* an unlisted model
-onto its own catalogue, which a routed endpoint has never heard of — which is how a codex
-session came to ask `localhost:<translator-port>` for `claude-opus-5` and take a 502. Replacing the
-list under a running session is exactly when this bites.
-
-The profile's own model is kept in the allowlist whatever shape it has. codex's
-`model=gpt-5.6-sol` is an id the endpoint only ever lists in disguise, so writing the
-allowlist from the projection alone removed it — and a model outside the allowlist is
-not refused but *remapped*, onto Claude Code's own catalogue, which a routed endpoint
-has never heard of **[test]**.
-
-Both routed profiles are projected **[wire]**: codex renders 13 rows including all four
-effort variants (`GPT 5.6 Sol (xhigh)`), gateway its own set (`glm-5.2`), each tagged
-with the profile's route. The label is the bare model name — a `· 700k` suffix went
-stale the day a route was reprobed, and the session budgets the real window
-engine-side anyway. `availableModels` is written from the endpoint inventory, not the
-discovered-window data, so newly served chat-capable models are selectable even
-without a known limit. Known sub-trigger models are still named by that invariant check, and
-`CCMORPH_WITHHOLD_FATAL=1` can remove them from that launch's generated settings.
-
-### Hiding the models the profile cannot serve
-
-Discovery only ever **adds** rows, so a routed profile's picker still offered the
-whole Claude subscription catalogue. `availableModels` in the profile's
-`settings.json` removes them: Claude Code drops every picker row outside the list.
-The schema calls it admin-owned ("typically set in managed settings"), but the user
-tier is read — verified by a request that the allowlist refused **[test]**.
-
-| Profile | `availableModels` | Why |
-|---|---|---|
-| `codex` | three tier aliases plus five explicit `gpt-*` ids | eight entries; no longer uses the cloak prefix below |
-| `qwen` | `qwen2.5:32b` | exact tag; hand-curated, not projected |
-| `gateway` | tier aliases plus the projected served ids | mirrors the endpoint; 21 entries as projected |
-| `profile` | the projected served ids, plus `fable` | same shape, no bare `opus`/`sonnet` |
-
-A permitted bare family alias shadows the explicit `[1m]` row for that family, so a
-profile wanting a 1M Claude launch must not list both (§ what a tier mapping does).
-
-Entries match on a `-` boundary, so **one prefix can cover a whole cloaked namespace**:
-`claude-fable-5-dd` admits every disguised id the translator serves without naming any of
-them, and stops matching the moment its catalogue changes shape rather than silently
-going stale **[test]**. The cloaking itself is still live and pinned by the suite; the
-`codex` profile simply no longer relies on the prefix, listing explicit ids instead.
-
-Three sharp edges, each of which cost a wrong answer here:
-
-- **The list must contain the profile's own model or its pinned family alias.** A model
-  outside both is not refused, it is *remapped* — and the remap walks Claude Code's
-  built-in catalogue, not the endpoint's, so the session dies on `502 unknown provider
-  for model claude-opus-5` **[test]**. Both gateway profiles therefore list the
-  explicit `[1m]` ids their endpoint serves; `gateway` also still permits the bare
-  `opus`/`sonnet` aliases, which now resolve to those same served ids unmapped.
-- **The suffix is invisible to matching.** `[1m]` is stripped before comparison. A
-  permitted pinned family alias therefore owns the picker row and suppresses explicit
-  versions from the same family; otherwise the 200k plain row reappears beside it.
-- **Default always survives, and it is not the configured default.** The one row an
-  allowlist can never remove. It resolves through Claude Code's own unpinned default,
-  which need not be the id `model=` launches — `ANTHROPIC_MODEL` establishes launch
-  precedence, but the row stays selectable, so an unserved resolved id is a routing
-  failure waiting to be clicked, not merely misleading text. A tier mapping is the only
-  lever over it, so one is warranted when that id is unserved.
-
-### Pinning a row the endpoint cannot advertise
-
-```
-env.ANTHROPIC_CUSTOM_MODEL_OPTION=<id>
-env.ANTHROPIC_CUSTOM_MODEL_OPTION_NAME=<label>
-env.ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION=<subtitle>
-```
-
-Adds exactly one row, deduped against the built-in catalogue. Two jobs nothing else
-does. `qwen` gets a named row at all: ollama advertises `qwen3-coder:64k`, discovery
-filters ids on `^(claude|anthropic)`, so without this its picker held nothing but
-Default.
-
-### What a tier mapping does, and the window it does not buy
-
-`env.ANTHROPIC_DEFAULT_<TIER>_MODEL` names the model a tier alias resolves to on this
-route. Probed against client 2.1.274 through a local recording stub, the **unmapped**
-aliases send `opus` → `claude-opus-5`, `sonnet` → `claude-sonnet-5`,
-`fable` → `claude-fable-5-1`, `haiku` → `claude-haiku-4-5-20251001` **[wire]**.
-
-Two distinct reasons to set one:
-
-- **Servability.** The client's own target for that alias is not served by the route, so
-  the tier is dead without a mapping. Neither gateway serves `claude-fable-5-1`, which is
-  why `fable` carries one on both.
-- **Task scope.** The operator wants the tier to *mean* a model chosen on merit from the
-  whole catalogue. This is a deliberate choice, not a defect, and it is what both gateway
-  profiles do — a picker row's family name is then not the answering model's family. The
-  cost is exactly that mismatch: everything resolving the alias, including helper calls
-  and subagents, answers from the mapped model whatever the row is called.
-
-**A mapping does not buy the `[1m]` window, and it is important not to believe it does.**
-For a `claude-*` id the window is chosen by the id: `[1m]` reads 1M, a bare `claude-`
-prefix takes a hardcoded 200,000 and ignores the env ceiling. ccmorph derives the
-suffixed `send_id` only when the **launch target itself** starts with `claude-` — the gate
-`strings.HasPrefix(target, "claude-")` in `cli/run.go`; a bare alias never does, and the mapped
-target is read separately, for budget sizing alone, where `pmodel = resolved` in
-`cli/context.go` swaps the alias for the model behind it. So mapping `opus` → `claude-opus-5`
-leaves a `--model opus` launch on the 200,000 family ceiling — the mapping changes which
-model answers, not which window it gets. Two further limits: the tag is inert under
-`CLAUDE_CODE_DISABLE_1M_CONTEXT` **[src]**, and an explicit `claude-opus-5[1m]` row is
-suppressed in the picker whenever `availableModels` also permits the bare family alias,
-since the suffix is invisible to matching (§ sharp edges above). A 1M Claude launch
-therefore needs the explicit suffixed id *and* an allowlist that does not shadow it.
-
-Dropping a mapping costs one thing beyond the tier's meaning: a bare-alias launch
-(`--model opus`) is refused outright with nothing to resolve. That refusal covers
-non-Anthropic `apikey` routes, which take the adapter path regardless of how the
-endpoint is reached — but **not** `type=provider` profiles, which set `_is_provider`
-without `needs_adapter` and proceed to the bridge. Where a launch does proceed, an
-unresolvable alias leaves no exact model to size `autoCompactWindow` from; a saved budget
-or a computable route ceiling still applies, but a profile offering neither falls back to
-the unprobed 200,000 default. Explicit-id launches are unaffected throughout.
-
-Complements, still useful:
-
-| Need | Do this |
-|---|---|
-| Everything an account is set to | `ccmorph inspect <account>` |
-| Choose at launch | `ccmorph <account> -i` |
-| Save a default you cannot spell from memory | `ccmorph set <account> model -i` |
-| An id the picker cannot show, e.g. an effort suffix | `/model <exact-id>` |
-
-`/model <id>` accepts an id outside the catalogue. Verified: a session on
-`gpt-5.6-sol` switched via `/model gpt-5.6-terra`, and the next request carried the
-new id **[wire]**. The switched-into model runs under the route ceiling for the
-rest of the session. An explicit launch with that model gets its exact budget;
-inline selection does not change the next launch's configured default.
-
-The confirmation dialog names the real cost: the conversation is prompt-cached per
-model, so switching re-reads the full history on the next message. Cheap once,
-expensive if repeated.
-
-### Model defaults belong to ccmorph; inline choices belong to the session
-
-The profile `.conf` owns configured `model`, `effort`, `effort.<model>` and model
-tier/helper mappings. `ccmorph set <profile> model|effort` changes future defaults;
-advanced values are edited directly in the same file. Unused fields stay absent.
-Other native settings remain in profile `settings.json` over shared settings.
-
-Before the first interactive launch, the transactional configuration writer imports
-existing effective native model settings once, retaining explicit conf values.
-`model_defaults=1` marks the ownership transition, including intentionally absent
-defaults. Subsequent native writes are not re-imported. Explicit setters use the
-same transaction, and read-only inspection does not mutate a profile.
-`model_source=claude-settings` records that the seeded model came from the shared
-`~/.claude/settings.json`, and a saved model drops it; a `config` pass that keeps
-the model keeps it. Doctor applies run's four model stops, in run's words: an
-unmapped alias, exclusions that leave nothing, a model list that names no chat
-model to pick, and no saved model without a terminal.
-
-Claude Code's `/model` and `/effort` still write native preferences and may display
-“saved as default.” Those writes are not the ccmorph defaults. Launch preparation
-first seeds the conf if needed, then transactionally removes only native model,
-effort, per-model effort and model-mapping preferences from the profile's
-settings layer. Unrelated fields and shared settings stay untouched; concurrent
-writes detected during preparation abort rather than overwrite changed data.
-The generated `settings.json` supplies the configured model values.
-
-Native user discovery stays enabled: disabling the user settings source also
-hides shared skills, commands and output styles. Project/local sources and managed policy remain in force. The persistent
-config directory, authentication and shared transcripts are unchanged. Inline
-choices remain native session state; no exit-time restoration or continuous
-synchronization is required, and they never overwrite the conf defaults.
-
-The same default readers serve launch, listing, alias resolution and inspection.
-Defaults apply across credential types. Explicit native launch flags override them
-for one invocation. Configured per-model effort retains native precedence over a
-general effort default, without adopting per-model effort written by an earlier
-interactive session. Adapter-only controls stay outside Claude's settings.
-
-The guarantee applies to ccmorph-launched profiles, not an independently launched
-native `claude` executable. Installation does not take ownership of that command.
-The optional `tests/native_session_defaults_smoke.py` exercises actual native TUI
-changes, shared-skill discovery and effective settings across sequential and
-concurrent launches, using an isolated home and synthetic authentication without
-model inference.
-
-Two defects of the undeclared kind, found by a three-way adversarial audit at v1.15.2
-and fixed in v1.15.3:
-
-- **A default may fill a gap, never overrule a choice.** The compaction trigger comes
-  from the fleet manifest `~/.agents/runtime/policies/context.json`; ccmorph carries
-  that default into every Claude profile only when neither the profile conf nor either
-  settings layer declares an engine-valid `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`. Both layers
-  are consulted before injecting **[test]**. An absent manifest uses the built-in 75%; a
-  present invalid manifest stops an unoverridden launch. The general trap: proving "the user
-  did not set this" has to happen *before* the write, because merge order will not do it
-  for you.
-- **Ownership is proven by exact path, never by a suffix.** `_ccm_unwire_statusline`
-  matched `command.endswith("/ccmorph/statusline")` — a strictly broader class than
-  ccmorph ever wrote, so a personal bar at `~/bin/ccmorph/statusline` was deleted
-  while the function's own comment promised the opposite. The v1.7 wire function it
-  cleans up after wrote an exact path *and* refused to replace an existing command, so
-  an exact match cannot miss anything ccmorph installed; both the state-dir and
-  lib-dir spellings are checked, since a pre-1.8 profile may hold either **[test]**.
-
-One finding was deliberately **not** fixed, recorded so it is not rediscovered as new:
-`set_allowed` replaces `availableModels` wholesale, and for routed profiles that is
-declared — the table above gives gateway's list as tier aliases plus the projected
-served ids, withdrawal semantics are stated at `_ccm_project_picker`, and
-`test_projection_never_drops_the_profiles_own_model` pins what survives — and the
-launch's own `--model` survives with it when the shim serves it, because a hop
-relaunches on a `model_map` alias the endpoint never lists and dropping it silently
-remapped the session onto Claude Code's own catalogue: a map key is kept, and stays kept
-past the family-alias rule above, which would otherwise shadow the explicit row — an
-unmapped id is not, pinned by `test_relay_relaunch_keeps_a_mapped_alias_allowed`
-**[test]**. The real gap
-is that the *hand-curated* regime this document names is not enforced in code: `qwen`
-declares `base_url`+`api_key`, so it sits inside the destructive path, protected today
-only by coincidence (its endpoint serves no above-trigger probed model, and its one
-curated entry equals the stored model). Latent, not live — no profile loses data as of
-v1.15.3. The fix, when a second curated entry appears in a routed profile, is a conf
-declaration in the shape of `adapter=true`: projection-owned by default, hand-curated
-makes ccmorph read-and-warn.
-
-## 5c. Why the picker can show five identical rows
-
-Investigated because codex's `/model` listed "GPT 5.6 Sol" five times. The cause is
-none of the places first suspected, and the chain is worth recording whole.
-
-**Claude Code does no formatting.** A discovered row is
-`{value: id, label: display_name || id, description: "From gateway"}` — taken
-verbatim from the models list, with no registry lookup, regex, or family rule
-**[src]**. There is no setting, env var, or plugin hook that changes a label.
-
-**`/v1/models` is a split route.** An `anthropic-version` header or a `claude-cli`
-user agent returns the full model records **including `display_name`**; any other
-caller gets a response stripped to `id`/`object`/`owned_by`/`created` **[src]**. A
-plain `curl` therefore shows no display name and invites the wrong conclusion —
-Claude Code is on the rich branch and does receive one.
-
-**Non-Claude ids arrive disguised.** Discovery keeps only ids matching
-`^(claude|anthropic)`, so the translator rewrites others as
-`claude-fable-5-dd-<real-id-reversed>` — `claude-fable-5-dd-hgihx-los-6.5-tpg` is
-`gpt-5.6-sol-xhigh` **[wire]**. Two consequences: the id in the picker is not the id
-you type, and any row whose id contains `claude-fable-5` is relabelled
-"Fable (disabled)" while a credits gate is active **[src]**.
-
-**The collapse is one instance's defect.** `:<translator-port>` declares five
-`oauth-model-alias` entries with `fork: true`; the fork path clones the model record
-and rewrites only `ID`, never `DisplayName`, so all five inherit the registry's
-single `"GPT 5.6 Sol"` **[src]**. Fixing it at source needs both a root-owned config
-edit and cliproxyapi ≥ 7.2.113, since 7.2.70's alias struct has no `display-name`
-field.
-
-The ccmorph adapter is not affected: it emits `name == alias == real id` and no
-`display-name`, so labels fall back to real ids and are already distinct. Adding
-effort variants there would mean minting ids the endpoint does not serve, against a
-live-probed inventory — rejected.
-
-**The usable lever is `availableModels`**, in a profile's own
-`<state root>/profiles/<name>/settings.profile.json` layer, rendered into the generated
-`settings.json`. Verified **[wire]**: it is honoured (profile layer wins per key), it
-accepts non-Claude ids, it filters at exact-id granularity — five
-identical rows reduced to one — and it does not leak to sibling profiles.
-
-Two traps probed while confirming it:
-
-- The list must contain the profile's own configured model string. With only the
-  disguised picker id present, the launch model is dropped and the session silently
-  falls back to Default.
-- `Default (recommended)` is never filtered, even by an allowlist naming only
-  nonexistent ids.
-
-Related: a profile's layer (`settings.profile.json`) persists and shadows canonical
-keys for as long as it holds them; `settings.json` itself is generated.
-
-### How it was fixed, 2026-08-02
-
-Two defects, one change.
-
-**The dash aliases were already working — via a different mechanism than expected.**
-`:<translator-port>` declares four `oauth-model-alias` entries — `gpt-5.6-sol-low/-medium/-xhigh/
--max`, each `name: "gpt-5.6-sol"` with `fork: true`. `ParseSuffix` reads only a
-**parenthesised** suffix, so the dash names carry no level *by that route*; the
-effort comes from the same config's `payload.override` rules, which match
-`*-low`/`*-medium`/`*-xhigh`/`*-max` by glob and set `reasoning.effort` directly.
-`payload.default` sets the base `gpt-5.6-sol` to **high**.
-
-That distinction cost a wrong change: the aliases were briefly rewritten to the
-parenthesised form, which silently orphaned the override globs. Reverted. Read the
-whole `payload:` section before touching an alias name — the alias and the rule that
-gives it meaning are far apart in the file.
-
-**The labels collided** because the fork path cloned the model record and rewrote
-only `ID`, leaving every clone with the registry's single `"GPT 5.6 Sol"`.
-
-The fix required a version bump: `display-name` on `OAuthModelAlias` does not exist
-in 7.2.70 and lands in 7.2.100 **[src]**. Upgraded 7.2.70 → **7.2.110** via brew;
-the model list stayed identical at 14 and all request forms still answered 200.
-
-The whole change is therefore four added lines — one `display-name` per alias, with
-the dash names left exactly as they were so the override globs keep matching:
-
-```yaml
-    - name: "gpt-5.6-sol"          # matches the existing model id
-      alias: "gpt-5.6-sol-max"     # outward id — matched by the *-max override
-      display-name: "GPT 5.6 Sol (max)"
-      fork: true
-```
-
-Verified **[wire]**: the Anthropic branch of `/v1/models` returns six distinct sol
-entries with distinct `display_name`s; the obfuscated ids Claude Code actually sends
-(`claude-fable-5-dd-)xam(los-6.5-tpg` — reversed, parens included) round-trip 200 and
-resolve to `gpt-5.6-sol`; and the picker renders `GPT 5.6 Sol (xhigh)`.
-
-Scope limit: the suffix-to-`reasoning.effort` conversion was captured on the gateway
-upstream, not this one — `:<translator-port>`'s egress cannot be intercepted. Same binary and
-code path, but it is inference, not a second observation.
-
-Operational notes:
-
-- The edited file is `/opt/homebrew/etc/cliproxyapi.conf` — outside any repo, so it
-  is not version-controlled. Backup of the pre-change state:
-  `~/.config/ccmorph/backup-cliproxyapi.conf.20260802` (mode 600).
-- Rollback is the cached 7.2.70 bottle; the Cellar keeps only the current version.
-- `~/.config/ccmorph/profiles/<name>/cache/gateway-models.json` must be deleted after any
-  change to the advertised set, or the picker serves the stale list. It is keyed on
-  base URL only.
+Picker rows are projected from cached/discovered endpoint metadata and profile settings rather than hard-coded vendor lists; unserved models are filtered out, tier mappings rewrite wire IDs without inflating context ceilings, and saved profile defaults stay separate from inline `--model` choices. See [Context ceilings and model picker projection](architecture/context-and-picker.md) and [Historical incident: duplicate picker rows (2026-08-02)](architecture/picker-deduplication-history.md).
 
 ## 6. Effort
 
@@ -2256,7 +1363,7 @@ compatibility.
 | No launch preflight for a plain proxy | An adapter profile fails loudly (`adapter for 'gateway' did not become ready`). A plain `proxy` profile never checks its endpoint, so a down backend first appears as a mid-session API error. Low severity: the brew `:<translator-port>` plist carries `KeepAlive: true`, so launchd restarts it — the gap is the error message, not availability. |
 | Mid-session `408` | `stream disconnected before completion` appears intermittently on the gpt route. A fault-injection proxy exists; Claude Code's recovery behaviour is uncharacterised. |
 | Forced summarisation compact | Never observed. Context would not grow past 47k against the windows in use. |
-| The invariant check is only as current as the last probe | `_ccm_invariant_warn` — reached from a launch through `_ccm_launch_diagnostics` — compares each offered model against the profile's own `context_discovered` data at launch, so a widened allowlist is caught. What it cannot catch is a ceiling that changed since it was last discovered, or a model that was never discovered at all — an unknown id is passed over rather than flagged, on the grounds that a check which cries wolf gets ignored. Refresh metadata with `ccmorph models probe <account>`. |
+| The invariant check is only as current as the last probe | `invariantRecords` — reached from a launch through `LaunchDiagnostics` — compares each offered model against the profile's own `context_discovered` data at launch, so a widened allowlist is caught. What it cannot catch is a ceiling that changed since it was last discovered, or a model that was never discovered at all — an unknown id is passed over rather than flagged, on the grounds that a check which cries wolf gets ignored. Refresh metadata with `ccmorph models probe <account>`. |
 
 ## 8. Re-verifying any claim here
 

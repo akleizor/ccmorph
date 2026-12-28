@@ -101,14 +101,60 @@ func (l *launcher) doctorRemoteControl(name string, f map[string]string) {
 			"launchctl kickstart -k gui/$(id -u)/com.ccmorph.rc-hosts")
 		return
 	}
-	overrides := hosted.Overrides
+	served, edgePID, published := readHostedEdge(l, name)
+	want := remoteControlRequestedTiers(l, name, f, hosted.Overrides)
+	aliases := make([]string, 0, len(want)+len(served))
+	for alias := range want {
+		aliases = append(aliases, alias)
+	}
+	for alias := range served {
+		if _, held := want[alias]; !held {
+			aliases = append(aliases, alias)
+		}
+	}
+	slices.Sort(aliases)
+	if !published {
+		// Nothing to compare: no edge has published for this route (or only a
+		// twin's record, which is no one's live edge), and a fresh edge starts
+		// on the current map — nothing is stale yet.
+		l.status("INFO", "remote control: hosted; no edge record to compare (a running edge publishes one)")
+		return
+	}
+	reportRemoteControlTurns(l, edgePID)
+	drifted := 0
+	for _, alias := range aliases {
+		w, wanted := want[alias]
+		s, pinned := served[alias]
+		w, s = modelid.TrimWindowMarker(w), modelid.TrimWindowMarker(s)
+		switch {
+		case wanted && pinned && w != s:
+			l.status("WARN", "remote control: the hosted edge pins "+alias+"="+s+
+				"; this profile maps "+alias+"="+w+" — phone sessions start on the old map")
+			drifted++
+		case wanted && !pinned:
+			l.status("WARN", "remote control: the hosted edge pins no "+alias+" model; this profile maps "+
+				alias+"="+w+" — phone sessions send the native id instead")
+			drifted++
+		case pinned && !wanted:
+			l.status("WARN", "remote control: the hosted edge pins "+alias+"="+s+
+				"; this profile maps no "+alias+" model — phone sessions get a model the profile does not name")
+			drifted++
+		}
+	}
+	if drifted > 0 {
+		l.status("WARN", "remote control: restart the supervisor to repin every host: "+
+			"launchctl kickstart -k gui/$(id -u)/com.ccmorph.rc-hosts")
+		return
+	}
+	l.status("OK", "remote control: hosted; the edge pins the tiers this profile maps")
+}
+
+func readHostedEdge(l *launcher, name string) (served map[string]string, edgePID int, published bool) {
 	// The served side is what the launcher published about its own edge; a
 	// record naming another route is that route's, never this one's (#846).
 	// Read through the store's nonblocking regular-file reader: a FIFO left
 	// under either name must not hold doctor's verdict (the #654 rule).
-	published := false
-	served := map[string]string{}
-	edgePID := 0
+	served = map[string]string{}
 	if b, err := paths.ReadRegularFile(filepath.Join(l.dir, "profiles", ".rc-bridge", "edges", name+".json")); err == nil {
 		var rec map[string]any
 		if json.Unmarshal(b, &rec) == nil {
@@ -127,7 +173,10 @@ func (l *launcher) doctorRemoteControl(name string, f map[string]string) {
 			}
 		}
 	}
-	pin := func(m string) string { return modelid.TrimWindowMarker(m) }
+	return served, edgePID, published
+}
+
+func remoteControlRequestedTiers(l *launcher, name string, f, overrides map[string]string) map[string]string {
 	want := map[string]string{}
 	for _, tier := range modelid.TierWords {
 		if m, ok := resolveTier(tier,
@@ -142,23 +191,10 @@ func (l *launcher) doctorRemoteControl(name string, f map[string]string) {
 			want[alias] = model
 		}
 	}
-	aliases := make([]string, 0, len(want)+len(served))
-	for alias := range want {
-		aliases = append(aliases, alias)
-	}
-	for alias := range served {
-		if _, held := want[alias]; !held {
-			aliases = append(aliases, alias)
-		}
-	}
-	slices.Sort(aliases)
-	if !published {
-		// Nothing to compare: no edge has published for this route (or only a
-		// twin's record, which is no one's live edge), and a fresh edge starts
-		// on the current map — nothing is stale yet.
-		l.status("INFO", "remote control: hosted; no edge record to compare (a running edge publishes one)")
-		return
-	}
+	return want
+}
+
+func reportRemoteControlTurns(l *launcher, edgePID int) {
 	// GH-977: every session turn's reply answers asked-vs-served (the #920 audit),
 	// and the proxy keeps this edge run's outcome in served.<edge pid>.json beside
 	// its held record, so the profile picked in Stark either served or said so
@@ -198,30 +234,4 @@ func (l *launcher) doctorRemoteControl(name string, f map[string]string) {
 			}
 		}
 	}
-	drifted := 0
-	for _, alias := range aliases {
-		w, wanted := want[alias]
-		s, pinned := served[alias]
-		w, s = pin(w), pin(s)
-		switch {
-		case wanted && pinned && w != s:
-			l.status("WARN", "remote control: the hosted edge pins "+alias+"="+s+
-				"; this profile maps "+alias+"="+w+" — phone sessions start on the old map")
-			drifted++
-		case wanted && !pinned:
-			l.status("WARN", "remote control: the hosted edge pins no "+alias+" model; this profile maps "+
-				alias+"="+w+" — phone sessions send the native id instead")
-			drifted++
-		case pinned && !wanted:
-			l.status("WARN", "remote control: the hosted edge pins "+alias+"="+s+
-				"; this profile maps no "+alias+" model — phone sessions get a model the profile does not name")
-			drifted++
-		}
-	}
-	if drifted > 0 {
-		l.status("WARN", "remote control: restart the supervisor to repin every host: "+
-			"launchctl kickstart -k gui/$(id -u)/com.ccmorph.rc-hosts")
-		return
-	}
-	l.status("OK", "remote control: hosted; the edge pins the tiers this profile maps")
 }

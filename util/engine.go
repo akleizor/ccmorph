@@ -9,17 +9,13 @@ import (
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/wire"
 )
-
-// jsWS is the ECMAScript WhiteSpace + LineTerminator set, one rune each.
-var jsWS = string([]rune{9, 11, 12, 32, 0xa0, 0xfeff, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 10, 13})
-
-func trimJS(s string) string { return strings.Trim(s, jsWS) }
 
 var (
 	expForm = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)[eE][+-]?[0-9]+$`)
 	intHead = regexp.MustCompile(`^[+-]?[0-9]+`)
-	pctHead = regexp.MustCompile("^[" + jsWS + "]*([+-]?(?:[0-9]+\\.?[0-9]*|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?)")
+	pctHead = regexp.MustCompile("^[" + wire.JSWS + "]*([+-]?(?:[0-9]+\\.?[0-9]*|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?)")
 )
 
 const intCap = 1_000_000_000_000_000_000 // 10**18, what zsh arithmetic can hold
@@ -72,7 +68,7 @@ func groupedInt(v string) (string, bool) {
 // EngineInt is the integer the engine reads out of an env var (Jd/yN), or ok=false
 // when it rejects the value. Positive results are capped at 10**18.
 func EngineInt(raw string) (int64, bool) {
-	v := trimJS(raw)
+	v := wire.TrimJS(raw)
 	if len([]rune(v)) <= 32 {
 		if expForm.MatchString(v) {
 			n, err := strconv.ParseFloat(v, 64)
@@ -104,16 +100,6 @@ func EngineInt(raw string) (int64, bool) {
 	}
 	n := capDigits(strings.TrimPrefix(m, "+"))
 	return n, n > 0
-}
-
-// EngineBool is the engine's env boolean: "1", "true", "yes" or "on" after an
-// ECMAScript trim and lowercasing. Anything else (off, no, 0, 2) is false.
-func EngineBool(raw string) bool {
-	switch strings.ToLower(trimJS(raw)) {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
 }
 
 // enginePct is the percentage the engine honours (parseFloat prefix, in (0, 100]).

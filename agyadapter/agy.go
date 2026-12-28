@@ -13,7 +13,9 @@ import (
 	"strings"
 
 	"github.com/akleizor/ccmorph/acpbridge"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/agymodel"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 type agyErrorClass struct {
@@ -35,7 +37,7 @@ func Backend() acpbridge.Backend {
 	return acpbridge.Backend{
 		Name:               "agy",
 		DisplayName:        "Antigravity",
-		ThoughtSignature:   "agy-thought",
+		ThoughtSignature:   wire.AgyThoughtSignature,
 		DefaultBinary:      "agy",
 		BinaryFlag:         "agy",
 		LegacyKeyEnv:       "CCMORPH_AGY_KEY",
@@ -44,9 +46,9 @@ func Backend() acpbridge.Backend {
 		ListModels:         listAgyModels,
 		CanSysAppend:       agyCanSysAppend,
 		SessionNewMeta:     agySessionNewMeta,
-		IsEffort:           util.IsAgyEffort,
-		FallbackEffortBase: util.StripAgyEffortSuffix,
-		SanitizeSystemText: util.SanitizeAntigravityText,
+		IsEffort:           agymodel.IsAgyEffort,
+		FallbackEffortBase: agymodel.StripAgyEffortSuffix,
+		SanitizeSystemText: bridge.SanitizeAntigravityText,
 		ClassifyError:      classifyAgyStructuredError,
 	}
 }
@@ -65,30 +67,30 @@ func prepareAgyCommand(binary, _ string) (*exec.Cmd, error) {
 		return nil, fmt.Errorf("prepare agy acp settings: %w", err)
 	}
 	cmd := exec.Command(binary, "acp", "--stdio", "--gemini-dir", geminiDir, "--cli_dir_name", acpStrictCLIDirName, "--include-default-customizations=false")
-	cmd.Env = util.AgyChildEnv(os.Environ())
+	cmd.Env = agymodel.AgyChildEnv(os.Environ())
 	return cmd, nil
 }
 
 func listAgyModels(ctx context.Context, binary string) (acpbridge.Catalog, error) {
 	syncExistingStrictAuthSymlinks()
-	list, err := util.AgyModels(ctx, binary)
+	list, err := agymodel.AgyModels(ctx, binary)
 	if err != nil {
 		return acpbridge.Catalog{}, err
 	}
 	rows := make([]acpbridge.Model, 0, len(list))
 	known := make(map[string]bool, len(list))
 	variants := make(map[string]string)
-	counts := util.AgyEffortBaseCounts(list)
+	counts := agymodel.AgyEffortBaseCounts(list)
 	for _, m := range list {
 		known[m.ID] = true
 		rows = append(rows, acpbridge.NewModel(m.ID, m.Name))
 	}
 	for _, m := range list {
-		if base, ok := util.AgyEffortVariantBase(m, counts); ok {
+		if base, ok := agymodel.AgyEffortVariantBase(m, counts); ok {
 			variants[m.ID] = base
 			if !known[base] {
 				known[base] = true
-				rows = append(rows, acpbridge.NewModel(base, util.StripAgyEffortLabel(m.Name)))
+				rows = append(rows, acpbridge.NewModel(base, agymodel.StripAgyEffortLabel(m.Name)))
 			}
 		}
 	}

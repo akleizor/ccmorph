@@ -22,6 +22,7 @@ import (
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 type job struct {
@@ -150,7 +151,7 @@ func prepareJob(j job) (cwd string, args []string, format, task string, budget f
 	}
 	task = cmp.Or(os.Getenv("CCMORPH_TASK"), j.id)
 	budget, err = strconv.ParseFloat(cmp.Or(j.budget, os.Getenv("CCMORPH_BUDGET_USD"), "0"), 64)
-	if err != nil || budget < 0 || math.IsNaN(budget) || math.IsInf(budget, 0) || budget > 0 && !util.ValidTaskTag(task) {
+	if err != nil || budget < 0 || math.IsNaN(budget) || math.IsInf(budget, 0) || budget > 0 && !wire.ValidTaskTag(task) {
 		return "", nil, "", "", 0, fmt.Errorf("invalid task budget or task tag")
 	}
 	return cwd, args, format, task, budget, nil

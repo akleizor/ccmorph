@@ -15,6 +15,7 @@ import (
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // What the Remote Control edge does to a request body: which model it names
@@ -136,18 +137,10 @@ func (r modelRule) served(model string) string {
 	return ""
 }
 
-// Known foreign reasoning markers: a signature that names its producer (an
-// adapter's fixed placeholder, a legacy translator's carrier for another backend's
-// thought state) and that no endpoint but that producer can verify.
-const (
-	placeholderSignature = "agy-thought"
-	carrierSignature     = "cliproxy-reasoning-details:"
-)
-
-// foreignThinking is whether a thinking block's signature is one of those
-// markers.
+// foreignThinking is whether a thinking block's signature is a known foreign
+// reasoning marker (placeholder or legacy carrier).
 func foreignThinking(signature string) bool {
-	return signature == placeholderSignature || strings.HasPrefix(signature, carrierSignature)
+	return signature == wire.AgyThoughtSignature || strings.HasPrefix(signature, wire.CliproxyReasoningPrefix)
 }
 
 // placeholderBlock is a turn's content when every block was removed: neither

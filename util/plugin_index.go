@@ -20,34 +20,10 @@ func NormalizePluginIndex(homeDir, profileDir string) bool {
 		home = filepath.Clean(paths.Home())
 	}
 	plugins := filepath.Join(paths.ClaudeHomeFor(home), "plugins")
-	canonical := func(v any, kind string) (string, bool) {
-		s, ok := v.(string)
-		if !ok || !filepath.IsAbs(s) {
-			return "", false
-		}
-		p := filepath.Clean(s)
-		for _, root := range []string{profileRoot} {
-			rest, ok := strings.CutPrefix(p, strings.TrimRight(root, "/")+"/")
-			if !ok {
-				continue
-			}
-			parts := strings.Split(rest, "/")
-			if len(parts) < 3 || parts[1] != "plugins" || parts[2] != kind {
-				return "", false
-			}
-			target := filepath.Join(append([]string{plugins}, parts[2:]...)...)
-			return target, paths.Exists(target)
-		}
-		return "", false
-	}
-	write := func(path string, data any) error {
-		fi, err := os.Stat(path)
-		if err != nil {
-			return err
-		}
-		return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: "." + filepath.Base(path) + ".*",
-			Data: []byte(string(ordjson.Marshal(data, true)) + "\n"), Mode: fi.Mode().Perm(), Sync: true})
-	}
+	return normalizeKnownMarketplaces(plugins, profileRoot) && normalizeInstalledPlugins(plugins, profileRoot)
+}
+
+func normalizeKnownMarketplaces(plugins, profileRoot string) bool {
 	known := filepath.Join(plugins, "known_marketplaces.json")
 	if v, err := loadJSON(known); err == nil {
 		if o := asObj(v); o != nil {
@@ -59,18 +35,22 @@ func NormalizePluginIndex(homeDir, profileDir string) bool {
 					continue
 				}
 				loc, _ := rec.Get("installLocation")
-				if t, ok := canonical(loc, "marketplaces"); ok && loc != t {
+				if t, ok := canonicalPluginPath(loc, "marketplaces", plugins, profileRoot); ok && loc != t {
 					rec.Set("installLocation", t)
 					changed = true
 				}
 			}
 			if changed {
-				if err := write(known, o); err != nil {
+				if err := writePluginIndex(known, o); err != nil {
 					return false
 				}
 			}
 		}
 	}
+	return true
+}
+
+func normalizeInstalledPlugins(plugins, profileRoot string) bool {
 	installed := filepath.Join(plugins, "installed_plugins.json")
 	if v, err := loadJSON(installed); err == nil {
 		if root := asObj(v); root != nil {
@@ -85,14 +65,14 @@ func NormalizePluginIndex(homeDir, profileDir string) bool {
 							continue
 						}
 						loc, _ := rec.Get("installPath")
-						if t, ok := canonical(loc, "cache"); ok && loc != t {
+						if t, ok := canonicalPluginPath(loc, "cache", plugins, profileRoot); ok && loc != t {
 							rec.Set("installPath", t)
 							changed = true
 						}
 					}
 				}
 				if changed {
-					if err := write(installed, root); err != nil {
+					if err := writePluginIndex(installed, root); err != nil {
 						return false
 					}
 				}
@@ -100,4 +80,31 @@ func NormalizePluginIndex(homeDir, profileDir string) bool {
 		}
 	}
 	return true
+}
+
+func canonicalPluginPath(v any, kind, plugins, profileRoot string) (string, bool) {
+	s, ok := v.(string)
+	if !ok || !filepath.IsAbs(s) {
+		return "", false
+	}
+	p := filepath.Clean(s)
+	rest, ok := strings.CutPrefix(p, strings.TrimRight(profileRoot, "/")+"/")
+	if !ok {
+		return "", false
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) < 3 || parts[1] != "plugins" || parts[2] != kind {
+		return "", false
+	}
+	target := filepath.Join(append([]string{plugins}, parts[2:]...)...)
+	return target, paths.Exists(target)
+}
+
+func writePluginIndex(path string, data any) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: "." + filepath.Base(path) + ".*",
+		Data: []byte(string(ordjson.Marshal(data, true)) + "\n"), Mode: fi.Mode().Perm(), Sync: true})
 }

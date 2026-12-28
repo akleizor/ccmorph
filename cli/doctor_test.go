@@ -12,7 +12,8 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/adapter"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 )
 
 // doctorOutput runs doctor for one profile and returns what it printed with its
@@ -499,8 +500,8 @@ func TestDoctorWarnsWhenDaemonBinaryIsStale(t *testing.T) {
 	}
 
 	// A daemon on the current identity passes clean.
-	withProbeDaemon(t, util.DaemonHealth{
-		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(),
+	withProbeDaemon(t, daemonclient.DaemonHealth{
+		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(),
 	}, nil)
 	cur, curRC := doctorOutput(t, l, "prov")
 	if strings.Contains(cur, "daemon:") {
@@ -511,8 +512,8 @@ func TestDoctorWarnsWhenDaemonBinaryIsStale(t *testing.T) {
 	}
 
 	// The daemon's own flag: its binary was replaced on disk.
-	withProbeDaemon(t, util.DaemonHealth{
-		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(), Outdated: true,
+	withProbeDaemon(t, daemonclient.DaemonHealth{
+		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(), Outdated: true,
 	}, nil)
 	stale, staleRC := doctorOutput(t, l, "prov")
 	if !strings.Contains(stale, "WARN daemon:") {
@@ -526,8 +527,8 @@ func TestDoctorWarnsWhenDaemonBinaryIsStale(t *testing.T) {
 	}
 
 	// A daemon whose identity is strictly older than this command warns too.
-	withProbeDaemon(t, util.DaemonHealth{
-		PID: 4242, Version: Version, Binary: staleIdentity(t, util.CurrentCoreIdentity()),
+	withProbeDaemon(t, daemonclient.DaemonHealth{
+		PID: 4242, Version: Version, Binary: staleIdentity(t, bridge.CurrentCoreIdentity()),
 	}, nil)
 	stale, staleRC = doctorOutput(t, l, "prov")
 	if !strings.Contains(stale, "WARN daemon:") {
@@ -547,14 +548,14 @@ func TestDoctorReportsDaemonStalenessWithoutAnyProfile(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	env := &launcher{dir: t.TempDir(), profileDirs: t.TempDir(), version: Version}
 
-	withProbeDaemon(t, util.DaemonHealth{}, errors.New("connect: no such file or directory"))
+	withProbeDaemon(t, daemonclient.DaemonHealth{}, errors.New("connect: no such file or directory"))
 	base, baseRC := doctorOutput(t, env, "")
 	if strings.Contains(base, "daemon:") {
 		t.Fatalf("doctor must not mention a daemon that is not running:\n%s", base)
 	}
 
-	withProbeDaemon(t, util.DaemonHealth{
-		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(), Outdated: true,
+	withProbeDaemon(t, daemonclient.DaemonHealth{
+		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(), Outdated: true,
 	}, nil)
 	warn, warnRC := doctorOutput(t, env, "")
 	if !strings.Contains(warn, "WARN daemon:") {

@@ -337,13 +337,17 @@ func ReadUsageArchiveUncached(dayPath string) ([]UsageArchiveRow, error) {
 	return readUsageArchive(dayPath, false)
 }
 
-func readUsageArchive(dayPath string, memoize bool) ([]UsageArchiveRow, error) {
-	stamp, haveStamp := UsageArchiveStamp(dayPath)
-	if memoize && haveStamp {
-		if rows, ok := archiveMemoGet(dayPath, stamp); ok {
-			return rows, nil
-		}
-	}
+type archiveFileEntry struct {
+	Name    string `json:"name"`
+	MTimeNS *int64 `json:"mtime_ns"`
+}
+
+type archiveGeneration struct {
+	SHA256 string             `json:"sha256"`
+	Files  []archiveFileEntry `json:"files"`
+}
+
+func loadArchivePair(dayPath string) (data, meta []byte, absent bool, err error) {
 	// Never waits on a FIFO left under an archive's name (#654).
 	data, dataErr := ReadRegularFile(dayPath)
 	meta, metaErr := ReadRegularFile(dayPath + ".idx")
@@ -351,37 +355,31 @@ func readUsageArchive(dayPath string, memoize bool) ([]UsageArchiveRow, error) {
 		UsageArchiveLoaded(dayPath)
 	}
 	if errors.Is(dataErr, os.ErrNotExist) && errors.Is(metaErr, os.ErrNotExist) {
-		return nil, nil
+		return nil, nil, true, nil
 	}
 	if errors.Is(dataErr, os.ErrNotExist) && metaErr == nil {
 		// A first publication killed between its index and its content leaves an
-		// index over no content: the day's rows are still whole in the folder (a
-		// publication unlinks them only after both files land), so the index is
-		// garbage, not a promise. Every first sight of it — reader or compactor,
-		// under the store's locks — heals the day by clearing the garbage. A
-		// folder that is not there is a different damage and stays an error.
+		// index over no content: the day's rows are still whole in the folder, so
+		// the index is garbage and healed here.
 		if IsDir(strings.TrimSuffix(dayPath, ".jsonl")) {
 			_ = os.Remove(dayPath + ".idx")
-			return nil, nil
+			return nil, nil, true, nil
 		}
 	}
 	if dataErr != nil {
-		return nil, dataErr
+		return nil, nil, false, dataErr
 	}
 	if metaErr != nil {
-		return nil, metaErr
+		return nil, nil, false, metaErr
 	}
-	type generation struct {
-		SHA256 string `json:"sha256"`
-		Files  []struct {
-			Name    string `json:"name"`
-			MTimeNS *int64 `json:"mtime_ns"`
-		} `json:"files"`
-	}
+	return data, meta, false, nil
+}
+
+func parseArchiveGeneration(dayPath string, data, meta []byte) ([]archiveFileEntry, error) {
 	var idx struct {
 		V int `json:"v"`
-		generation
-		Previous *generation `json:"previous,omitempty"`
+		archiveGeneration
+		Previous *archiveGeneration `json:"previous,omitempty"`
 	}
 	if err := json.Unmarshal(meta, &idx); err != nil {
 		return nil, fmt.Errorf("%s: invalid archive index: %w", dayPath, err)
@@ -389,11 +387,22 @@ func readUsageArchive(dayPath string, memoize bool) ([]UsageArchiveRow, error) {
 	sum := sha256.Sum256(data)
 	digest := hex.EncodeToString(sum[:])
 	if idx.SHA256 != digest && idx.Previous != nil && idx.Previous.SHA256 == digest {
-		idx.generation = *idx.Previous // A crash between index and JSONL renames still has its old metadata.
+		idx.archiveGeneration = *idx.Previous // A crash between index and JSONL renames still has its old metadata.
 	}
 	if idx.V != 1 || idx.Files == nil || idx.SHA256 != digest {
 		return nil, fmt.Errorf("%s: archive index version or hash mismatch", dayPath)
 	}
+	return idx.Files, nil
+}
+
+func validArchiveFileName(name string) bool {
+	return name != "" &&
+		filepath.Base(name) == name &&
+		!strings.ContainsAny(name, "/\\\x00") &&
+		strings.HasSuffix(name, ".json")
+}
+
+func buildArchiveRows(dayPath string, data []byte, files []archiveFileEntry) ([]UsageArchiveRow, error) {
 	var lines [][]byte
 	if len(data) > 0 {
 		if data[len(data)-1] != '\n' {
@@ -401,18 +410,39 @@ func readUsageArchive(dayPath string, memoize bool) ([]UsageArchiveRow, error) {
 		}
 		lines = bytes.Split(data[:len(data)-1], []byte{'\n'})
 	}
-	if len(lines) != len(idx.Files) {
+	if len(lines) != len(files) {
 		return nil, fmt.Errorf("%s: archive row count mismatch", dayPath)
 	}
 	rows := make([]UsageArchiveRow, len(lines))
 	for i, line := range lines {
-		f := idx.Files[i]
-		if f.Name == "" || filepath.Base(f.Name) != f.Name || strings.ContainsAny(f.Name, "/\\\x00") ||
-			!strings.HasSuffix(f.Name, ".json") || f.MTimeNS == nil || len(bytes.TrimSpace(line)) == 0 ||
-			(i > 0 && idx.Files[i-1].Name >= f.Name) {
+		f := files[i]
+		if !validArchiveFileName(f.Name) || f.MTimeNS == nil || len(bytes.TrimSpace(line)) == 0 ||
+			(i > 0 && files[i-1].Name >= f.Name) {
 			return nil, fmt.Errorf("%s: invalid archive row metadata at line %d", dayPath, i+1)
 		}
 		rows[i] = UsageArchiveRow{Name: f.Name, MTimeNS: *f.MTimeNS, Data: line}
+	}
+	return rows, nil
+}
+
+func readUsageArchive(dayPath string, memoize bool) ([]UsageArchiveRow, error) {
+	stamp, haveStamp := UsageArchiveStamp(dayPath)
+	if memoize && haveStamp {
+		if rows, ok := archiveMemoGet(dayPath, stamp); ok {
+			return rows, nil
+		}
+	}
+	data, meta, absent, err := loadArchivePair(dayPath)
+	if err != nil || absent {
+		return nil, err
+	}
+	files, err := parseArchiveGeneration(dayPath, data, meta)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := buildArchiveRows(dayPath, data, files)
+	if err != nil {
+		return nil, err
 	}
 	// Remember the generation only if it did not move under this read: the
 	// bytes just read belong to the stamp taken before them, and a pair that

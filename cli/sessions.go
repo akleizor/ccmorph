@@ -16,6 +16,8 @@ import (
 
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -193,13 +195,13 @@ func (l *launcher) discoverSessions() SessionsReport {
 		CurrentBinary:  curBin,
 		Sessions:       []LiveSession{},
 	}
-	if h, err := probeDaemon(util.DaemonSocketPath(l.dir)); err == nil {
+	if h, err := probeDaemon(daemonclient.DaemonSocketPath(l.dir)); err == nil {
 		report.Daemon = DaemonStatus{
 			Running:  true,
 			PID:      h.PID,
 			Version:  h.Version,
 			Binary:   h.Binary,
-			Outdated: daemonBinaryOutdated(h, util.CurrentCoreIdentity()),
+			Outdated: daemonBinaryOutdated(h, bridge.CurrentCoreIdentity()),
 		}
 	}
 	table := util.ProcessTable()
@@ -302,7 +304,7 @@ func (l *launcher) discoverSessions() SessionsReport {
 			seenClaude[pid] = true
 			prof := root.profile
 			if prof == "" {
-				prof = util.DaemonSessionProfile(l.dir, relayPID)
+				prof = daemonclient.DaemonSessionProfile(l.dir, relayPID)
 			}
 			if prof == "" {
 				prof = util.SessionAdapter(table, relayPID)

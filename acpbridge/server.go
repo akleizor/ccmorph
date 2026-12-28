@@ -21,7 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -146,8 +146,8 @@ func (s *Server) endpoint(method string, next http.HandlerFunc) http.HandlerFunc
 
 func (s *Server) setIdentityHeaders(w http.ResponseWriter) {
 	if s.BinaryID != "" {
-		w.Header().Set(util.CoreIdentityHeader, s.BinaryID)
-		w.Header().Set(util.DriverIdentityHeader, s.BinaryID)
+		w.Header().Set(bridge.CoreIdentityHeader, s.BinaryID)
+		w.Header().Set(bridge.DriverIdentityHeader, s.BinaryID)
 	}
 }
 

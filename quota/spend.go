@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // costLimit matches shim/sidecar.go: a price at or past it is damage, not a
@@ -99,7 +99,7 @@ func priceOf(cost, estimate *float64) (float64, priceKind) {
 // TaskSpendUSD sums complete, priced receipts across profiles and all retained
 // days. Read under the same shared lock as export, without refreshing prices.
 func TaskSpendUSD(task string) (float64, error) {
-	if !util.ValidTaskTag(task) {
+	if !wire.ValidTaskTag(task) {
 		return 0, errors.New("invalid task tag: use 1-64 letters, digits, dots, underscores or hyphens")
 	}
 	var unreadable bool
@@ -325,7 +325,7 @@ func (r *receipt) spendRow() *spendRow {
 	// Deduplicate copies across store surfaces, even without a response ID.
 	if id, ok := r.ResponseID.(string); ok && id != "" {
 		turn, _ := r.TurnID.(string)
-		out.Key = hashKey(util.ResponseKey(id, r.Timestamp, turn))
+		out.Key = hashKey(wire.ResponseKey(id, r.Timestamp, turn))
 	} else {
 		out.Key = hashKey(r.contentKey())
 	}

@@ -68,32 +68,36 @@ func invariantRecords(settings, profile, maxOut, budgetRaw string, no1m bool, pc
 			return records
 		}
 	}
-	var lines []string
 	if len(entries) > 0 {
 		sz := modelSizing{profile: profile, walls: getWalls(),
 			budget: digitsInt(strings.TrimSpace(budgetRaw)), pct: pctPtr(pct),
 			pinned: digitsInt(maxOut), no1m: no1m}
-		for _, ev := range entries {
-			entry, ok := ev.(string)
-			if !ok {
-				continue
-			}
-			bare, ceiling, trigger, considered := engineModel(sz, entry)
-			// Only the family-sized ids: the rest take the session window, which
-			// the launch's own derivation bounds and this warning has no reading
-			// of; the hazard set, which knows the window, sizes them at it.
-			if !considered || ceiling == 0 {
-				continue
-			}
-			if ceiling < trigger {
-				lines = append(lines, fmt.Sprintf("%s limit %s is below its %s compaction threshold", bare, kTokens(ceiling), kTokens(trigger)))
-			}
+		if lines := invariantUnsafeModels(sz, entries); len(lines) > 0 {
+			records = append(records, record{"unsafe", strings.TrimRight(strings.Join(lines, "\n"), "\n")})
 		}
 	}
-	if len(lines) > 0 {
-		records = append(records, record{"unsafe", strings.TrimRight(strings.Join(lines, "\n"), "\n")})
-	}
 	return records
+}
+
+func invariantUnsafeModels(sz modelSizing, entries []any) []string {
+	var lines []string
+	for _, ev := range entries {
+		entry, ok := ev.(string)
+		if !ok {
+			continue
+		}
+		bare, ceiling, trigger, considered := engineModel(sz, entry)
+		// Only the family-sized ids: the rest take the session window, which
+		// the launch's own derivation bounds and this warning has no reading
+		// of; the hazard set, which knows the window, sizes them at it.
+		if !considered || ceiling == 0 {
+			continue
+		}
+		if ceiling < trigger {
+			lines = append(lines, fmt.Sprintf("%s limit %s is below its %s compaction threshold", bare, kTokens(ceiling), kTokens(trigger)))
+		}
+	}
+	return lines
 }
 
 // Record is one answer of LaunchDiagnostics: a kind and its text.
@@ -157,19 +161,7 @@ func LaunchDiagnostics(in DiagIn) (recs []Record) {
 		}
 	}
 
-	for _, k := range in.Keys {
-		if s, ok := getKey(merged, k).(string); ok && s != "" {
-			emit("chosen", k)
-		}
-	}
-
-	if hk := in.HdrKey; hk != "" {
-		if s, ok := getKey(merged, hk).(string); ok {
-			if s = strings.TrimRight(s, "\n"); s != "" {
-				emit("userset", s)
-			}
-		}
-	}
+	emitLaunchEnv(in, merged, emit)
 
 	var cachedWalls map[string]int64
 	haveWalls := false
@@ -189,29 +181,47 @@ func LaunchDiagnostics(in DiagIn) (recs []Record) {
 	}
 
 	if in.Hazard {
-		func() {
-			conf := in.ProfileConf
-			anyFile := false
-			for _, p := range layerPaths {
-				if strings.TrimSpace(p) != "" {
-					anyFile = anyFile || paths.IsFile(p)
-				}
-			}
-			if !anyFile || !paths.IsFile(conf) {
-				return
-			}
-			rows, err := hazardRowsWith(HazardIn{
-				Profile: in.Profile, Budget: in.Budget, Ceiling: in.Ceiling,
-				PctRaw: pct, RawOut: strings.TrimSpace(in.MaxOut),
-				No1m: in.No1m, Conf: conf,
-				PctInEnv: in.PctInEnv || (!pctSet && pct != ""),
-			}, view, getWalls)
-			if err == nil {
-				emit("hazard", HazardMessage(rows, in.Withheld))
-			}
-		}()
+		emitLaunchHazard(in, view, pct, pctSet, getWalls, emit)
 	}
 	return recs
+}
+
+func emitLaunchEnv(in DiagIn, merged *ordjson.Obj, emit func(...string)) {
+	for _, k := range in.Keys {
+		if s, ok := getKey(merged, k).(string); ok && s != "" {
+			emit("chosen", k)
+		}
+	}
+
+	if hk := in.HdrKey; hk != "" {
+		if s, ok := getKey(merged, hk).(string); ok {
+			if s = strings.TrimRight(s, "\n"); s != "" {
+				emit("userset", s)
+			}
+		}
+	}
+}
+
+func emitLaunchHazard(in DiagIn, view *ordjson.Obj, pct string, pctSet bool, getWalls func() map[string]int64, emit func(...string)) {
+	conf := in.ProfileConf
+	anyFile := false
+	for _, p := range in.Paths {
+		if strings.TrimSpace(p) != "" {
+			anyFile = anyFile || paths.IsFile(p)
+		}
+	}
+	if !anyFile || !paths.IsFile(conf) {
+		return
+	}
+	rows, err := hazardRowsWith(HazardIn{
+		Profile: in.Profile, Budget: in.Budget, Ceiling: in.Ceiling,
+		PctRaw: pct, RawOut: strings.TrimSpace(in.MaxOut),
+		No1m: in.No1m, Conf: conf,
+		PctInEnv: in.PctInEnv || (!pctSet && pct != ""),
+	}, view, getWalls)
+	if err == nil {
+		emit("hazard", HazardMessage(rows, in.Withheld))
+	}
 }
 
 type HazardIn struct {
@@ -281,6 +291,10 @@ func hazardRowsWith(in HazardIn, doc *ordjson.Obj, getWalls func() map[string]in
 		w = walls(in.Profile, in.Conf)
 	}
 	sz := modelSizing{profile: in.Profile, walls: w, budget: budget, window: window, pct: pct, pinned: rawOut, no1m: in.No1m}
+	return formatHazardRows(sz, offered, trigger), nil
+}
+
+func formatHazardRows(sz modelSizing, offered []any, trigger int64) []string {
 	// Deduped on (bare, trigger) rather than the ceiling it came from: the wall
 	// is a function of the bare id and the verdict of (wall, trigger), so two
 	// offered variants that agree on both — a bare/[1m] pair whose floors
@@ -320,7 +334,7 @@ func hazardRowsWith(in HazardIn, doc *ordjson.Obj, getWalls func() map[string]in
 		}
 	}
 	if len(rows) == 0 {
-		return nil, nil
+		return nil
 	}
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].wall != rows[j].wall {
@@ -332,7 +346,7 @@ func hazardRowsWith(in HazardIn, doc *ordjson.Obj, getWalls func() map[string]in
 	for _, r := range rows {
 		out = append(out, fmt.Sprintf("%d\t%s", r.wall, r.name))
 	}
-	return out, nil
+	return out
 }
 
 func kTokens(n int64) string { return fmt.Sprintf("%dk", int64(math.RoundToEven(float64(n)/1000))) }

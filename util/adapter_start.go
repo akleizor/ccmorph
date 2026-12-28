@@ -11,7 +11,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // Refused is the line adapter-start prints on its stdout when the adapter
@@ -27,16 +29,7 @@ const Refused = "REFUSED"
 // CCMORPH_ADAPTER_START_TIMEOUT to a positive number of seconds that fits a
 // duration; anything else keeps the default. Parsing and the range check are
 // EnvSeconds' (#770).
-// AdapterReadyLimit returns the adapter readiness wait bound, honouring
-// CCMORPH_ADAPTER_START_TIMEOUT (default 600s, #766/#770).
-func AdapterReadyLimit() time.Duration {
-	if limit, err := EnvSeconds(os.Getenv, "CCMORPH_ADAPTER_START_TIMEOUT", 600); err == nil {
-		return limit
-	}
-	return 600 * time.Second
-}
-
-func adapterReadyLimit() time.Duration { return AdapterReadyLimit() }
+func adapterReadyLimit() time.Duration { return wire.AdapterReadyLimit() }
 
 // adapterNow and adapterTicker are the readiness loop's clock and poll, package
 // vars so a test can drive the bound in virtual time: a starved host stretches
@@ -53,12 +46,12 @@ var (
 
 // GuardedAdapter uses the usual readiness protocol but sends a validated pair
 // only to a private adapter. The stop handle belongs to that exact child.
-func GuardedAdapter(core, profile, model, logPath string, budget *TicketBudget, errw io.Writer) (pid int, port string, stop func(), ok bool) {
+func GuardedAdapter(core, profile, model, logPath string, tb *budget.TicketBudget, errw io.Writer) (pid int, port string, stop func(), ok bool) {
 	var out strings.Builder
 	var child *os.Process
 	var died <-chan struct{}
 	code := spawnAdapterProcess(core, profile, model, []string{"--parent-pid", strconv.Itoa(os.Getpid())},
-		false, logPath, &out, errw, budget, &child, &died)
+		false, logPath, &out, errw, tb, &child, &died)
 	if code != 0 {
 		return 0, "", nil, false
 	}
@@ -134,7 +127,7 @@ func AdapterFiles(root, name string) []string {
 }
 
 func spawnAdapterProcess(core, profile, model string, lifetime []string, detach bool, logPath string, out, errw io.Writer,
-	budget *TicketBudget, process **os.Process, exited *<-chan struct{}) int {
+	tb *budget.TicketBudget, process **os.Process, exited *<-chan struct{}) int {
 	// The bare id is the one the adapter is asked for and the one the
 	// progress line names: a trailing [1m] is ccmorph's own context-window
 	// marker, an internal that a person saw in "Starting adapter for
@@ -160,8 +153,8 @@ func spawnAdapterProcess(core, profile, model string, lifetime []string, detach 
 	defer os.Remove(ready.Name())
 	defer ready.Close()
 	cmd := exec.Command(core, argv...)
-	if budget != nil {
-		cmd.Env = append(WithoutTicketBudget(os.Environ()), budget.adapterEnv()...)
+	if tb != nil {
+		cmd.Env = append(budget.WithoutTicketBudget(os.Environ()), tb.AdapterEnv()...)
 	}
 	devnull, _ := os.Open(os.DevNull)
 	defer devnull.Close()

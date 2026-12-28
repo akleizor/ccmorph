@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 func exportReceiptJSON(id, stamp string, usage string) string {
@@ -48,7 +48,7 @@ func TestExportCountsAResponseTheWayQuotaDoes(t *testing.T) {
 	}
 	// quota's key for the row is the first half of the export's requestId.
 	q := decodeRow([]byte(row))
-	sum := sha256.Sum256([]byte(util.ResponseKey("r1", "2026-10-16T01:00:00Z", "")))
+	sum := sha256.Sum256([]byte(wire.ResponseKey("r1", "2026-10-16T01:00:00Z", "")))
 	if q == nil || q.Key != hex.EncodeToString(sum[:16]) || q.Cost != 1.5 || q.Estimated {
 		t.Fatalf("quota row = %+v", q)
 	}

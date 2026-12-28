@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -124,7 +125,7 @@ func claudeSession(args []string, _ io.Reader, out, errw io.Writer) int {
 	for _, kv := range entries {
 		k, v, ok := strings.Cut(kv, "=")
 		switch {
-		case slices.Contains(maskedKeys, k), IsTicketBudgetEnv(k):
+		case slices.Contains(maskedKeys, k), budget.IsTicketBudgetEnv(k):
 		case kv == "CCMORPH_PRIVATE=1":
 			private = true
 		case k == "CCMORPH_SET_ENV":

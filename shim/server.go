@@ -56,8 +56,8 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/netroute"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 func parseInbound(raw string) (*inbound, error) {
@@ -135,16 +135,16 @@ var noTags = taskTags{attempt: 1}
 // request headers; the session id is held to the task tag's shape and is dropped if it equals the request's own key.
 func tagsOf(h http.Header) taskTags {
 	t := noTags
-	if task := strings.TrimSpace(h.Get("x-ccmorph-task")); util.ValidTaskTag(task) {
+	if task := strings.TrimSpace(h.Get("x-ccmorph-task")); wire.ValidTaskTag(task) {
 		t.task = &task
 	}
-	if sess := strings.TrimSpace(h.Get("x-claude-code-session-id")); util.ValidTaskTag(sess) && sess != bearerKey(h) {
+	if sess := strings.TrimSpace(h.Get("x-claude-code-session-id")); wire.ValidTaskTag(sess) && sess != bearerKey(h) {
 		t.session = &sess
 	}
-	if parent := strings.TrimSpace(h.Get("x-ccmorph-parent")); util.ValidTaskTag(parent) && parent != bearerKey(h) {
+	if parent := strings.TrimSpace(h.Get("x-ccmorph-parent")); wire.ValidTaskTag(parent) && parent != bearerKey(h) {
 		t.parent = &parent
 	}
-	if a := strings.TrimSpace(h.Get("x-ccmorph-attempt")); util.ValidAttemptTag(a) {
+	if a := strings.TrimSpace(h.Get("x-ccmorph-attempt")); wire.ValidAttemptTag(a) {
 		if n, _ := strconv.Atoi(a); n > 0 && n < 1000 {
 			t.attempt = n
 		}

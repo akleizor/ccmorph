@@ -1,4 +1,4 @@
-package util
+package bridge
 
 import (
 	"errors"
@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
@@ -24,7 +25,7 @@ var ErrBridgeNotStarted = errors.New("bridge did not start")
 // refresh_token_reused, which signs the profile out (#250).
 type SharedBridge struct {
 	PID, Port, Key, TmpDir string
-	sharedDaemon
+	util.SharedDaemon
 	instanceUsers *os.File // per-bridge shared lock (<TmpDir>/.holders) for safe superseded retirement
 }
 
@@ -46,7 +47,7 @@ func BridgeHoldersFree(tmp string) bool {
 	if p == "" {
 		return true
 	}
-	f, err := openLockedFile(p, os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
+	f, err := util.OpenLockedFile(p, os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
 	if err != nil {
 		return os.IsNotExist(err)
 	}
@@ -67,11 +68,11 @@ const bridgeProbeTries = 3
 // with the profile.
 func BridgeFiles(root, name string) []string {
 	d := bridgeDaemon(root, name)
-	return []string{d.state, d.mutexPath(), d.usersPath()}
+	return []string{d.State, d.MutexPath(), d.UsersPath()}
 }
 
-func bridgeDaemon(root, name string) sharedDaemon {
-	return sharedDaemon{state: filepath.Join(root, "."+name+".bridge")}
+func bridgeDaemon(root, name string) util.SharedDaemon {
+	return util.SharedDaemon{State: filepath.Join(root, "."+name+".bridge")}
 }
 
 // parseHandle reads a recorded handle: PID PORT KEY TMPDIR, split at the first
@@ -101,20 +102,20 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, false, fmt.Errorf("could not create bridge dir %s: %w", root, err)
 	}
-	b := &SharedBridge{sharedDaemon: bridgeDaemon(root, name)}
-	base := b.state
-	mu, users, held, err := b.acquire(true)
+	b := &SharedBridge{SharedDaemon: bridgeDaemon(root, name)}
+	base := b.State
+	mu, users, held, err := b.Acquire(true)
 	if mu != nil {
 		defer mu.Close()
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	b.users = users
+	b.Users = users
 	var replacePID, replaceTmp string
 	stateDir := filepath.Dir(root)
 	confPath := filepath.Join(stateDir, name+".conf")
-	if raw, err := b.readRecord(); err == nil {
+	if raw, err := b.ReadRecord(); err == nil {
 		pid, port, key, tmp, ok := parseHandle(raw)
 		if ok {
 			if alive, argv, argvOK, coreID, hasCoreID := probeLiveBridge(stateDir, pid, port, key, tmp, held); alive {
@@ -141,7 +142,7 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 				// in-flight holders and self-retires even if the launcher dies.
 				if !stale {
 					b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
-					b.instanceUsers = lockInstanceUsers(tmp, BridgeHoldersPath(tmp))
+					b.instanceUsers = util.LockInstanceUsers(tmp, BridgeHoldersPath(tmp))
 					return b, true, nil
 				}
 				if driver.replaceBeforeStart {
@@ -164,8 +165,8 @@ startFresh:
 		return nil, false, ErrBridgeNotStarted
 	}
 	b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
-	b.instanceUsers = lockInstanceUsers(tmp, BridgeHoldersPath(tmp))
-	if werr := b.writeRecord(pid, port, key, tmp); werr != nil {
+	b.instanceUsers = util.LockInstanceUsers(tmp, BridgeHoldersPath(tmp))
+	if werr := b.WriteRecord(pid, port, key, tmp); werr != nil {
 		// A bridge nobody recorded must not outlive the launch: the next launch
 		// would find no handle and start a second on the same auth dir.
 		if b.instanceUsers != nil {
@@ -285,31 +286,31 @@ func recordNames(path, tmp string) bool {
 
 // Release ends this session's use; the last user stops the bridge.
 func (b *SharedBridge) Release(authDir string) {
-	if b == nil || b.users == nil {
+	if b == nil || b.Users == nil {
 		return
 	}
 	if b.instanceUsers != nil {
 		b.instanceUsers.Close()
 		b.instanceUsers = nil
 	}
-	b.release(nil, func() { b.releaseLast(authDir) })
+	b.SharedDaemon.Release(nil, func() { b.releaseLast(authDir) })
 }
 
 func (b *SharedBridge) releaseLast(authDir string) {
-	stateDir := filepath.Dir(filepath.Dir(b.state))
+	stateDir := filepath.Dir(filepath.Dir(b.State))
 	if !stopReleasedBridge(stateDir, b.PID, b.TmpDir, authDir) {
 		return
 	}
 	// rm may have taken this bridge's files and a fresh launch may already
 	// have made new ones. Only remove a record we own or whose users inode we
 	// hold exclusively; the latter may name a superseding bridge (#250, #837).
-	if recordNames(b.state, b.TmpDir) {
-		os.Remove(b.state)
-	} else if sameFile(b.users, b.usersPath()) {
-		if raw, err := b.readRecord(); err == nil {
+	if recordNames(b.State, b.TmpDir) {
+		os.Remove(b.State)
+	} else if util.SameFile(b.Users, b.UsersPath()) {
+		if raw, err := b.ReadRecord(); err == nil {
 			if pid, _, _, tmp, ok := parseHandle(raw); ok && tmp != b.TmpDir && BridgeHoldersFree(tmp) &&
 				stopReleasedBridge(stateDir, pid, tmp, authDir) {
-				os.Remove(b.state)
+				os.Remove(b.State)
 			}
 		}
 	}
@@ -340,7 +341,7 @@ func stopReleasedBridge(stateDir, pid, tmp, authDir string) bool {
 // own, so a PID the system reused is never stopped (#408).
 func RetireRoute(authDir, pid, tmp, holder string) {
 	if authDir == "" { // a handle without an auth directory names no bridge files
-		EndRouteHold(holder, "")
+		util.EndRouteHold(holder, "")
 		if n, ok := retirable("", pid, tmp); ok {
 			bridgeStop(n, tmp, "")
 		}
@@ -349,11 +350,11 @@ func RetireRoute(authDir, pid, tmp, holder string) {
 	root, name := filepath.Dir(authDir), filepath.Base(authDir)
 	stateDir := filepath.Dir(root)
 	d := bridgeDaemon(root, name)
-	EndRouteHold(holder, d.usersPath())
-	if mu, err := lockFile(d.mutexPath(), syscall.LOCK_EX); err == nil {
+	util.EndRouteHold(holder, d.UsersPath())
+	if mu, err := util.LockFile(d.MutexPath(), syscall.LOCK_EX); err == nil {
 		defer mu.Close()
 	}
-	if othersHold(d.usersPath()) {
+	if util.OthersHold(d.UsersPath()) {
 		return
 	}
 	// A record naming another bridge means the handle's died and something
@@ -361,7 +362,7 @@ func RetireRoute(authDir, pid, tmp, holder string) {
 	// names could hit a reused PID, and removing the record would leave the
 	// replacement running beside the next acquire's bridge on one auth
 	// directory (#300). The handle's own leftovers are still its to take.
-	if raw, err := d.readRecord(); err == nil {
+	if raw, err := d.ReadRecord(); err == nil {
 		if rpid, _, _, rtmp, ok := parseHandle(raw); ok && (rpid != pid || rtmp != tmp) {
 			stopIfOurs(stateDir, pid, tmp)
 			return
@@ -372,5 +373,22 @@ func RetireRoute(authDir, pid, tmp, holder string) {
 		return
 	}
 	bridgeStop(n, tmp, authDir)
-	os.Remove(d.state)
+	os.Remove(d.State)
+}
+
+// argvOfPID reads the argv the ownership checks use; a test swaps in a reader
+// that cannot answer for a pid, as an unreadable table or a row without argv
+// does.
+var argvOfPID = util.ArgvOf
+
+// ownedDaemon distinguishes a non-owner or dead PID from an unreadable PID
+// that might still own the daemon.
+func ownedDaemon(pid int, match func([]string) bool) (yours, known bool) {
+	if pid <= 0 {
+		return false, true
+	}
+	if argv, ok := argvOfPID(pid); ok {
+		return match(argv), true
+	}
+	return false, proc.Probe(pid) == proc.Gone
 }

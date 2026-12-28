@@ -1,4 +1,4 @@
-package util
+package agymodel
 
 import (
 	"context"
@@ -30,7 +30,7 @@ func TestParseAgyModelsReadsTabRows(t *testing.T) {
 	}
 }
 
-func TestStripAgyEffortSuffixAndProviderModelServedBare(t *testing.T) {
+func TestStripAgyEffortSuffix(t *testing.T) {
 	t.Parallel()
 	if base, ok := StripAgyEffortSuffix("gemini-4-neon-xhigh"); !ok || base != "gemini-4-neon" {
 		t.Fatalf("StripAgyEffortSuffix(gemini-4-neon-xhigh) = %q, %v", base, ok)
@@ -40,17 +40,6 @@ func TestStripAgyEffortSuffixAndProviderModelServedBare(t *testing.T) {
 	}
 	if got := StripAgyEffortLabel("Gemini 4 Neon (XHigh)"); got != "Gemini 4 Neon" {
 		t.Fatalf("StripAgyEffortLabel = %q, want Gemini 4 Neon", got)
-	}
-
-	discovered := map[string]int64{"gemini-4-neon-high": 1000000}
-	misses := map[string]string{"claude-sonnet-5-5-low": "no size"}
-	for _, want := range []string{"gemini-4-neon", "claude-sonnet-5-5", "gemini-4-neon-high"} {
-		if got := ProviderModelServed(want, discovered, misses); got != ServedYes {
-			t.Fatalf("ProviderModelServed(%q) = %v, want ServedYes", want, got)
-		}
-	}
-	if got := ProviderModelServed("unknown-model", discovered, misses); got != ServedNo {
-		t.Fatalf("ProviderModelServed(unknown-model) = %v, want ServedNo", got)
 	}
 }
 
@@ -208,5 +197,42 @@ func TestAgyChildEnvFilterCredentialsAndClaudeState(t *testing.T) {
 		if strings.Contains(got, leaked) {
 			t.Errorf("AgyOutput subprocess inherited %q", leaked)
 		}
+	}
+}
+
+func TestAgyModelsAndIsAgyEffort(t *testing.T) {
+	t.Parallel()
+	if !IsAgyEffort("none") || !IsAgyEffort("high") {
+		t.Fatal("IsAgyEffort rejected valid effort levels")
+	}
+	if IsAgyEffort("turbo") || IsAgyEffort("") {
+		t.Fatal("IsAgyEffort accepted unknown level")
+	}
+	if got := StripAgyEffortLabel("Gemini 4 Neon"); got != "Gemini 4 Neon" {
+		t.Fatalf("StripAgyEffortLabel plain = %q", got)
+	}
+	if _, ok := AgyEffortVariantBase(AgyModel{ID: "plain-model", Name: "Plain"}, nil); ok {
+		t.Fatal("AgyEffortVariantBase matched model with no effort suffix")
+	}
+
+	dir := t.TempDir()
+	okBin := filepath.Join(dir, "agy-ok")
+	if err := os.WriteFile(okBin, []byte("#!/bin/sh\necho 'Header'\necho 'm-1\tModel One'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	models, err := AgyModels(context.Background(), okBin)
+	if err != nil || len(models) != 1 || models[0].ID != "m-1" {
+		t.Fatalf("AgyModels ok = (%+v, %v)", models, err)
+	}
+
+	failBin := filepath.Join(dir, "agy-fail")
+	if err := os.WriteFile(failBin, []byte("#!/bin/sh\nexit 2\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AgyModels(context.Background(), failBin); err == nil {
+		t.Fatal("AgyModels should return error on failing binary")
+	}
+	if _, err := AgyOutput(context.Background(), filepath.Join(dir, "missing-bin")); err == nil {
+		t.Fatal("AgyOutput should return error on missing binary")
 	}
 }

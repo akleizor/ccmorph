@@ -18,6 +18,7 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -410,7 +411,7 @@ func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []s
 	now := time.Now()
 	relayID := fmt.Sprintf("%d.%d_%06d.%d", l.launcherPID, now.Unix(), now.Nanosecond()/1000, rand.IntN(32768))
 	relayFile := filepath.Join(l.dir, ".reswitch."+relayID)
-	util.GCStale(l.dir, l.profileDirs, tmpDir())
+	util.GCStale(l.dir, l.profileDirs, tmpDir(), bridge.LinesNameBridge(l.dir))
 	if err := os.Remove(relayFile); err != nil && !os.IsNotExist(err) {
 		return nil, 1
 	}

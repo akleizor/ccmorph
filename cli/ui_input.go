@@ -138,104 +138,7 @@ func (t uiTheme) search(prompt string, rows []string) (string, int) {
 	}
 	fzf, ferr := exec.LookPath("fzf")
 	if os.Getenv("TERM") != "dumb" && ferr == nil {
-		// A list longer than its window must be reachable end to end and say
-		// that rows are hidden: --cycle wraps the ends together, and a new
-		// enough fzf adds the scrollbar and the Home/End jump. Its window also
-		// grows to the list itself, so a list that fits the terminal is never
-		// cut at all (#278).
-		lines, columns := termSize()
-		rendered := t.searchRows(rows, columns)
-		theme := []string{"--color", fzfTheme}
-		if os.Getenv("NO_COLOR") != "" {
-			theme = []string{"--no-color"}
-		}
-		args := fzfArgs(fzfVersion(fzf), len(rows), lines, prompt, theme)
-		cmd := exec.Command(fzf, args...)
-		cmd.Env = append(os.Environ(), "FZF_DEFAULT_OPTS=", "FZF_DEFAULT_OPTS_FILE=")
-		cmd.Stdin = strings.NewReader(strings.Join(rendered, "\n") + "\n")
-		if !pickerHasTerminal() {
-			// No terminal answers this call (GH-725): a script, a pipe or a CI
-			// job. Real fzf would draw nowhere and wait for keys no script can
-			// send, so it is not launched at all, and an answer produced
-			// without a terminal is not a person's choice — none is taken.
-			// The missing terminal is named instead, with the rows and the
-			// direct command; "Cancelled" must never stand in for a hang.
-			t.refuseNoTerminal(rows, true)
-			return "", 2
-		}
-		// A terminal answers this call — stdin's own or the controlling one —
-		// so the person's picker runs exactly as ever, bound by no clock: a
-		// key may take as long as the hand reading the list.
-		cmd.Stderr = os.Stderr
-		var outBuf bytes.Buffer
-		cmd.Stdout = &outBuf
-		sigs := make(chan os.Signal, 1)
-		signal.Notify(sigs, syscall.SIGHUP)
-		defer signal.Stop(sigs)
-		if err := cmd.Start(); err != nil {
-			t.cancelled()
-			if ttyGone(os.Stdin) {
-				return "", uiInputEnded
-			}
-			return "", 1
-		}
-		done := make(chan error, 1)
-		go func() { done <- cmd.Wait() }()
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
-		var err error
-		ended := false
-	waitFZF:
-		for {
-			select {
-			case err = <-done:
-				break waitFZF
-			case <-sigs:
-			case <-ticker.C:
-				if !ttyGone(os.Stdin) {
-					continue
-				}
-			}
-			ended = true
-			_ = cmd.Process.Kill()
-			<-done
-			break
-		}
-		// The child may report SIGHUP before the parent sees it.
-		select {
-		case <-sigs:
-			ended = true
-		default:
-		}
-		var ee *exec.ExitError
-		if !ended && errors.As(err, &ee) {
-			if ws, ok := ee.Sys().(syscall.WaitStatus); ok {
-				ended = ws.Signaled() && ws.Signal() == syscall.SIGHUP
-			}
-		}
-		choice := strings.TrimRight(outBuf.String(), "\n")
-		if ended || err != nil || choice == "" {
-			t.cancelled()
-			if ended || ttyGone(os.Stdin) {
-				return "", uiInputEnded
-			}
-			return "", 1
-		}
-		if i := strings.IndexByte(choice, '\n'); i >= 0 {
-			choice = choice[:i]
-		}
-		value := rowID(choice)
-		for _, r := range rows {
-			if rowID(r) == value {
-				// The receipt names the row's own label, not the line fzf
-				// printed back — that one carries the description again, and
-				// it is the picker's job to have shown it (#361).
-				t.receipt(prompt, rowID(visible(r, "labels")))
-				return value, 0
-			}
-		}
-		uiErr(t, "invalid selection")
-		return "", 1
+		return t.searchFZF(fzf, prompt, rows)
 	}
 	if isTTY(0) {
 		return t.numbered(prompt, rows, "labels")
@@ -246,6 +149,110 @@ func (t uiTheme) search(prompt string, rows []string) (string, int) {
 	// rc 2, not a cancel: no picker ran, so the caller needs the direct
 	// command, not a Cancelled line.
 	return "", 2
+}
+
+func (t uiTheme) searchFZF(fzf, prompt string, rows []string) (string, int) {
+	// A list longer than its window must be reachable end to end and say
+	// that rows are hidden: --cycle wraps the ends together, and a new
+	// enough fzf adds the scrollbar and the Home/End jump. Its window also
+	// grows to the list itself, so a list that fits the terminal is never
+	// cut at all (#278).
+	lines, columns := termSize()
+	rendered := t.searchRows(rows, columns)
+	theme := []string{"--color", fzfTheme}
+	if os.Getenv("NO_COLOR") != "" {
+		theme = []string{"--no-color"}
+	}
+	args := fzfArgs(fzfVersion(fzf), len(rows), lines, prompt, theme)
+	cmd := exec.Command(fzf, args...)
+	cmd.Env = append(os.Environ(), "FZF_DEFAULT_OPTS=", "FZF_DEFAULT_OPTS_FILE=")
+	cmd.Stdin = strings.NewReader(strings.Join(rendered, "\n") + "\n")
+	if !pickerHasTerminal() {
+		// No terminal answers this call (GH-725): a script, a pipe or a CI
+		// job. Real fzf would draw nowhere and wait for keys no script can
+		// send, so it is not launched at all, and an answer produced
+		// without a terminal is not a person's choice — none is taken.
+		// The missing terminal is named instead, with the rows and the
+		// direct command; "Cancelled" must never stand in for a hang.
+		t.refuseNoTerminal(rows, true)
+		return "", 2
+	}
+	// A terminal answers this call — stdin's own or the controlling one —
+	// so the person's picker runs exactly as ever, bound by no clock: a
+	// key may take as long as the hand reading the list.
+	cmd.Stderr = os.Stderr
+	var outBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGHUP)
+	defer signal.Stop(sigs)
+	if err := cmd.Start(); err != nil {
+		t.cancelled()
+		if ttyGone(os.Stdin) {
+			return "", uiInputEnded
+		}
+		return "", 1
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	err, ended := waitForFZF(cmd, done, sigs, ticker.C)
+	choice := strings.TrimRight(outBuf.String(), "\n")
+	if ended || err != nil || choice == "" {
+		t.cancelled()
+		if ended || ttyGone(os.Stdin) {
+			return "", uiInputEnded
+		}
+		return "", 1
+	}
+	if i := strings.IndexByte(choice, '\n'); i >= 0 {
+		choice = choice[:i]
+	}
+	value := rowID(choice)
+	for _, r := range rows {
+		if rowID(r) == value {
+			// The receipt names the row's own label, not the line fzf
+			// printed back — that one carries the description again, and
+			// it is the picker's job to have shown it (#361).
+			t.receipt(prompt, rowID(visible(r, "labels")))
+			return value, 0
+		}
+	}
+	uiErr(t, "invalid selection")
+	return "", 1
+}
+
+func waitForFZF(cmd *exec.Cmd, done <-chan error, sigs <-chan os.Signal, tick <-chan time.Time) (err error, ended bool) {
+waitFZF:
+	for {
+		select {
+		case err = <-done:
+			break waitFZF
+		case <-sigs:
+		case <-tick:
+			if !ttyGone(os.Stdin) {
+				continue
+			}
+		}
+		ended = true
+		_ = cmd.Process.Kill()
+		<-done
+		break
+	}
+	// The child may report SIGHUP before the parent sees it.
+	select {
+	case <-sigs:
+		ended = true
+	default:
+	}
+	var ee *exec.ExitError
+	if !ended && errors.As(err, &ee) {
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok {
+			ended = ws.Signaled() && ws.Signal() == syscall.SIGHUP
+		}
+	}
+	return err, ended
 }
 
 // publicRows is what a list becomes when it is printed for someone who cannot

@@ -1,4 +1,4 @@
-package util
+package budget
 
 import (
 	"math"
@@ -118,7 +118,7 @@ func TestMeteredBudget(t *testing.T) {
 		if err != nil || !b.Metered() || b.Remaining != tc.want || b.Reserve != tc.hold || b.MaxAttempt != 0 {
 			t.Fatalf("%+v %v", b, err)
 		}
-		if left := WithoutTicketBudget(append(b.adapterEnv(), "X=1")); len(left) != 1 || left[0] != "X=1" {
+		if left := WithoutTicketBudget(append(b.AdapterEnv(), "X=1")); len(left) != 1 || left[0] != "X=1" {
 			t.Fatal(left)
 		}
 	}

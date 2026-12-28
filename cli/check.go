@@ -10,6 +10,7 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 // check is `ccmorph doctor check <profile> <model> [--json]`: does this model of this
@@ -73,7 +74,7 @@ func (l *launcher) check(args []string) int {
 			r = adapter.CheckResult{Route: "anthropic", Note: "the provider bridge did not start"}
 		} else {
 			defer l.providerStop()
-			if timeout := util.BridgeDriverForConf(l.conf(name)).CheckTimeout; timeout > 0 {
+			if timeout := bridge.BridgeDriverForConf(l.conf(name)).CheckTimeout; timeout > 0 {
 				adapter.SetProbeTimeout(timeout)
 			}
 			r = adapter.Check("http://127.0.0.1:"+l.providerPort, l.providerKey, wire, "", false, anthropic)

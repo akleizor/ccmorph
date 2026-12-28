@@ -13,7 +13,7 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/agentproxy"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 func TestAgentProxyServesProvidersAndAccounts(t *testing.T) {
@@ -89,7 +89,7 @@ func TestAProviderPickJoinsItsBridgeOnceAndLetsGoWithTheSession(t *testing.T) {
 	if b, _ := os.ReadFile(count); strings.Count(string(b), "x") != 1 {
 		t.Fatalf("the bridge starts once for concurrent requests: %q", b)
 	}
-	users := util.BridgeFiles(filepath.Join(l.dir, "auth"), "gw")[2]
+	users := bridge.BridgeFiles(filepath.Join(l.dir, "auth"), "gw")[2]
 	if !usersHeld(users) {
 		t.Fatal("the session holds a use of the bridge while it runs")
 	}

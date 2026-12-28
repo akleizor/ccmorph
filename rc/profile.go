@@ -4,7 +4,7 @@ import (
 	"fmt"
 
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 // Profile is the non-secret projection of one ccmorph profile conf that
@@ -37,7 +37,7 @@ func (e *ProfileError) Error() string {
 // ReadProfile reads stateDir/<name>.conf through the launch's own reader
 // (profile.Read) without securing or writing it, and projects only its
 // non-secret fields. BridgeCoreStamped is derived from the validated provider
-// through util.BridgeDriverForIn, matching the provider driver's core-stamp
+// through bridge.BridgeDriverForIn, matching the provider driver's core-stamp
 // capability; it is false for every non-provider profile. A refusal is always
 // a *ProfileError, never the reader's own message.
 func ReadProfile(stateDir, name string) (Profile, error) {
@@ -51,7 +51,7 @@ func ReadProfile(stateDir, name string) (Profile, error) {
 		Provider: conf["provider"],
 	}
 	if p.Type == "provider" {
-		p.BridgeCoreStamped = util.BridgeDriverForIn(stateDir, p.Provider).CoreStamped
+		p.BridgeCoreStamped = bridge.BridgeDriverForIn(stateDir, p.Provider).CoreStamped
 	}
 	return p, nil
 }

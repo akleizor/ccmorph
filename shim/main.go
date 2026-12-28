@@ -12,8 +12,9 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/netroute"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 func fail(msg string) int {
@@ -29,7 +30,7 @@ var listenFn = net.Listen
 type Options struct {
 	Port                                        int
 	Target                                      string
-	Budget                                      *util.TicketBudget // direct paid boundary
+	Budget                                      *budget.TicketBudget // direct paid boundary
 	Guarded                                     bool               // translated front; allowance lives downstream
 	PreserveIDs, RandomDeviceID, RetryTransport bool
 	EnsureModel                                 func(ctx context.Context, model string) error // in-process model preparation
@@ -42,16 +43,16 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 	var err error
 	s := NewServer(o.Target)
 	s.Hooks = h
-	if s.Stall, err = util.EnvSeconds(getenv, "CCMORPH_STALL_TIMEOUT", 0); err != nil {
+	if s.Stall, err = wire.EnvSeconds(getenv, "CCMORPH_STALL_TIMEOUT", 0); err != nil {
 		return nil, nil, fmt.Errorf("shim: %w", err)
 	}
-	if s.RetryBase, err = util.EnvSeconds(getenv, "CCMORPH_RETRY_BASE", 0.5); err != nil {
+	if s.RetryBase, err = wire.EnvSeconds(getenv, "CCMORPH_RETRY_BASE", 0.5); err != nil {
 		return nil, nil, fmt.Errorf("shim: %w", err)
 	}
 	s.Upstream = netroute.Parse(getenv("CCMORPH_UPSTREAM_PROXY"))
 	b := o.Budget
 	if b == nil && !o.Guarded {
-		if b, err = util.ParseTicketBudgetFromGetenv(getenv); err != nil {
+		if b, err = budget.ParseTicketBudgetFromGetenv(getenv); err != nil {
 			return nil, nil, fmt.Errorf("shim: %w", err)
 		}
 	}
@@ -89,7 +90,7 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 		return nil, nil, fmt.Errorf("gateway-shim: CCMORPH_MASK must be 1 or 0, got %q", v)
 	}
 	s.PreserveIDs, s.RandomDeviceID, s.RetryTransport = o.PreserveIDs, o.RandomDeviceID, o.RetryTransport
-	s.KeepAdvisor = util.EngineBool(getenv("CCMORPH_KEEP_ADVISOR"))
+	s.KeepAdvisor = wire.EngineBool(getenv("CCMORPH_KEEP_ADVISOR"))
 	if s.RetryTransport {
 		s.Breaker = NewBreaker()
 	}
@@ -200,11 +201,11 @@ func runShim(h Hooks, argv []string) int {
 	if msg != "" {
 		return fail(msg)
 	}
-	budget, err := util.ParseTicketBudget(os.LookupEnv)
+	tb, err := budget.ParseTicketBudget(os.LookupEnv)
 	if err != nil {
 		return fail(err.Error())
 	}
-	args.options.Budget = budget
+	args.options.Budget = tb
 	srv, ln, err := Listen(h, args.options, os.Getenv)
 	if err != nil {
 		return fail(err.Error())

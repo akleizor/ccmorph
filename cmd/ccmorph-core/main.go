@@ -21,11 +21,25 @@ import (
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/translator"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-func init() {
-	util.SetCoreVersion(cli.Version)
+// wireRuntime installs cross-layer runtime hooks explicitly at process startup
+// rather than via package init() side effects.
+func wireRuntime() {
+	bridge.SetCoreVersion(cli.Version)
+	bridge.SetGatewayHooks(adapter.GatewayHooks())
+}
+
+// extraUtilVerbs returns the `util <verb>` handlers owned by layers above util
+// (bridge-start and the Remote Control edge verbs). Passing them explicitly to
+// util.MainWithVerbs keeps util generic and avoids global verb mutation.
+func extraUtilVerbs() map[string]util.Verb {
+	extra := make(map[string]util.Verb, len(agentproxy.RCVerbs)+1)
+	extra["bridge-start"] = bridge.BridgeStartVerb
+	maps.Copy(extra, agentproxy.RCVerbs)
+	return extra
 }
 
 // commands is every first word the core answers to; the usage line is built
@@ -52,7 +66,7 @@ var commands = map[string]func(args []string){
 	"cli": func(a []string) { os.Exit(cli.Verb(a)) },
 	// internal: install.sh's local path hands the installer source root and platform here
 	"install": func(a []string) { os.Exit(cli.InstallMain(a, os.Stdin, os.Stdout, os.Stderr)) },
-	"util":    func(a []string) { os.Exit(util.Main(a, os.Stdin, os.Stdout, os.Stderr)) },
+	"util":    func(a []string) { os.Exit(util.MainWithVerbs(a, os.Stdin, os.Stdout, os.Stderr, extraUtilVerbs())) },
 	// the Stop hook: rows from the client's own transcript
 	"usage-row":     func(a []string) { os.Exit(shim.UsageRowMain(a, os.Stdin)) },
 	"usage-compact": func(a []string) { os.Exit(shim.UsageCompactMain(a, os.Stdout, os.Stderr)) },
@@ -71,18 +85,12 @@ var commands = map[string]func(args []string){
 	"usage-export": func(a []string) { os.Exit(quota.ExportMain(a, os.Stdout, os.Stderr)) },
 }
 
-// The Remote Control edge rules the add-on asks for by word. They live in
-// agentproxy, which imports util, so util cannot reach them; this binary
-// imports both and is where the two meet (ADR 0001).
-func init() {
-	util.Register(agentproxy.RCVerbs)
-}
-
 func usage() string {
 	return "usage: ccmorph-core " + strings.Join(slices.Sorted(maps.Keys(commands)), "|") + " ..."
 }
 
 func main() {
+	wireRuntime()
 	defer func() {
 		if r := recover(); r != nil {
 			if err, ok := r.(error); ok && errors.Is(err, paths.ErrNoHome) {

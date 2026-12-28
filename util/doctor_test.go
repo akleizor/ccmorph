@@ -142,7 +142,7 @@ func TestDoctorRouteAdapterLine(t *testing.T) {
 func TestRunningAdapterMatchesArgvAcrossSpaces(t *testing.T) {
 	t.Parallel()
 	profile := "ra" + strconv.Itoa(os.Getpid())
-	cmd := holdProc(t, os.Args[0], BridgeFiles(t.TempDir(), "p")[2],
+	cmd := holdProc(t, os.Args[0], filepath.Join(t.TempDir(), ".p.bridge.users"),
 		"/x/my adapter/ccmorph-core", "adapter", profile)
 	want := fmt.Sprintf("%d\t%d:shim", cmd.Process.Pid, cmd.Process.Pid)
 	// The table without runningAdapter's one-second bound: the match is under
@@ -172,7 +172,7 @@ func TestRunningAdapterReadsPastACallerWidthLimit(t *testing.T) {
 	t.Cleanup(func() { sysctlTable = orig })
 	profile := "rw" + strconv.Itoa(os.Getpid())
 	long := filepath.Join(t.TempDir(), strings.Repeat("d", 70), "ccmorph-core")
-	cmd := holdProc(t, os.Args[0], BridgeFiles(t.TempDir(), "p")[2], long, "adapter", profile)
+	cmd := holdProc(t, os.Args[0], filepath.Join(t.TempDir(), ".p.bridge.users"), long, "adapter", profile)
 	want := fmt.Sprintf("%d\t%d:shim", cmd.Process.Pid, cmd.Process.Pid)
 	// The table without runningAdapter's one-second bound: the unlimited width
 	// is under test, not how fast a loaded machine reads its process list; the

@@ -16,6 +16,7 @@ import (
 
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // PrivateNetworkAdvice rides only on the no-answer sentence: a gateway that
@@ -189,7 +190,7 @@ func reachRetryWindow(left, bound time.Duration) time.Duration {
 const reachGrace = time.Second
 
 func envDuration(name string, def float64) time.Duration {
-	if d, err := EnvSeconds(os.Getenv, name, def); err == nil {
+	if d, err := wire.EnvSeconds(os.Getenv, name, def); err == nil {
 		return d
 	}
 	return time.Duration(def * float64(time.Second))

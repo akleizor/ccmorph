@@ -22,7 +22,8 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
@@ -33,13 +34,13 @@ import (
 // router picked on another profile goes to that profile, as Claude Code's own
 // subagent.
 type heldBridge struct {
-	b    *util.SharedBridge
+	b    *bridge.SharedBridge
 	auth string
 }
 
 type resolvedHolds struct {
-	lease   *util.DaemonLease
-	sb      *util.SharedBridge
+	lease   *daemonclient.DaemonLease
+	sb      *bridge.SharedBridge
 	sbAuth  string
 	gateway bool
 }
@@ -53,8 +54,8 @@ type agentHop struct {
 	stopCh   chan struct{}
 	watchWG  sync.WaitGroup
 	targets  map[string]*target
-	bridges  []heldBridge        // provider bridges this session holds a use of
-	adapters []*util.DaemonLease // daemon leases this session holds a use of
+	bridges  []heldBridge                // provider bridges this session holds a use of
+	adapters []*daemonclient.DaemonLease // daemon leases this session holds a use of
 	logMu    sync.Mutex
 
 	// originMu serializes session-origin lease refreshes across daemon restarts
@@ -85,18 +86,18 @@ type target struct {
 	t         agentproxy.Target
 	err       error
 	at        time.Time
-	stamp     confStamp          // <profile>.conf mtime+size: edits evict the cached target
-	sub       bool               // a subscription token, which its own sessions refresh in place
-	gateway   bool               // a non-native gateway profile: validate per-pick AdapterModel
-	lease     *util.DaemonLease  // its daemon lease: a dead daemon evicts the cached target
-	sb        *util.SharedBridge // its provider bridge: a dead one evicts the cached target
-	sbAuth    string             // the provider bridge's auth dir, for Release on eviction
-	inFlight  int                // active requests using this target; holds release once drained
-	evicted   bool               // removed from h.targets; holds release once inFlight == 0
-	released  bool               // holds already detached for Release
-	lastUse   time.Time          // when the last request for this target finished
-	idleTimer *time.Timer        // pending idle-release timer
-	idleGen   uint64             // identifies the timer this target last armed
+	stamp     confStamp                 // <profile>.conf mtime+size: edits evict the cached target
+	sub       bool                      // a subscription token, which its own sessions refresh in place
+	gateway   bool                      // a non-native gateway profile: validate per-pick AdapterModel
+	lease     *daemonclient.DaemonLease // its daemon lease: a dead daemon evicts the cached target
+	sb        *bridge.SharedBridge      // its provider bridge: a dead one evicts the cached target
+	sbAuth    string                    // the provider bridge's auth dir, for Release on eviction
+	inFlight  int                       // active requests using this target; holds release once drained
+	evicted   bool                      // removed from h.targets; holds release once inFlight == 0
+	released  bool                      // holds already detached for Release
+	lastUse   time.Time                 // when the last request for this target finished
+	idleTimer *time.Timer               // pending idle-release timer
+	idleGen   uint64                    // identifies the timer this target last armed
 }
 
 // idleSubagentHold is how long a subagent gateway target may go unused before
@@ -106,13 +107,13 @@ const idleSubagentHold = 10 * time.Minute
 
 // adapterGone: the daemon/adapter a cached target names has exited, so the target is
 // resolved again instead of failing every later request.
-func adapterGone(lease *util.DaemonLease) bool {
+func adapterGone(lease *daemonclient.DaemonLease) bool {
 	return lease != nil && lease.Dead()
 }
 
 // bridgeGone: the provider bridge a cached target names has exited, so the
 // target is resolved again instead of returning 502 on every later subagent turn.
-func bridgeGone(sb *util.SharedBridge) bool {
+func bridgeGone(sb *bridge.SharedBridge) bool {
 	if sb == nil {
 		return false
 	}
@@ -359,7 +360,7 @@ func (h *agentHop) originRefresher(l *launcher, name string, initial *url.URL) f
 		if lease != nil && !lease.Dead() && (stale == nil || cur.Host != stale.Host) {
 			return cur, nil
 		}
-		newLease, ok := util.AcquireDaemonLease(daemonCore(l.libexec), l.dir, l.profileDirs, name, model, "session", pid, io.Discard)
+		newLease, ok := daemonclient.AcquireDaemonLease(daemonCore(l.libexec), l.dir, l.profileDirs, name, model, "session", pid, io.Discard)
 		if !ok || newLease.Port == "" {
 			newLease.Close()
 			return nil, fmt.Errorf("adapter for %s did not restart", name)
@@ -482,18 +483,18 @@ func (h *agentHop) stop() {
 	}
 }
 
-func (h *agentHop) detachHoldsLocked(e *target) (*util.DaemonLease, heldBridge) {
+func (h *agentHop) detachHoldsLocked(e *target) (*daemonclient.DaemonLease, heldBridge) {
 	if e == nil || e.released {
 		return nil, heldBridge{}
 	}
 	e.released = true
 	var (
-		dead       *util.DaemonLease
+		dead       *daemonclient.DaemonLease
 		deadBridge heldBridge
 	)
 	if e.lease != nil {
 		dead = e.lease
-		h.adapters = slices.DeleteFunc(h.adapters, func(a *util.DaemonLease) bool { return a == dead })
+		h.adapters = slices.DeleteFunc(h.adapters, func(a *daemonclient.DaemonLease) bool { return a == dead })
 	}
 	if e.sb != nil {
 		deadBridge = heldBridge{b: e.sb, auth: e.sbAuth}
@@ -502,7 +503,7 @@ func (h *agentHop) detachHoldsLocked(e *target) (*util.DaemonLease, heldBridge) 
 	return dead, deadBridge
 }
 
-func releaseTargetHolds(dead *util.DaemonLease, deadBridge heldBridge) {
+func releaseTargetHolds(dead *daemonclient.DaemonLease, deadBridge heldBridge) {
 	dead.Close()
 	if deadBridge.b != nil {
 		deadBridge.b.Release(deadBridge.auth)
@@ -649,7 +650,7 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		confPath := filepath.Join(dir, pick.Word+".conf")
 		st, statErr := os.Stat(confPath)
 		var (
-			dead       *util.DaemonLease
+			dead       *daemonclient.DaemonLease
 			deadBridge heldBridge
 		)
 		evictLocked := func(e *target) {
@@ -692,7 +693,7 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		releaseUse := func() {
 			releaseOnce.Do(func() {
 				var (
-					lease *util.DaemonLease
+					lease *daemonclient.DaemonLease
 					hb    heldBridge
 				)
 				h.mu.Lock()

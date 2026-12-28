@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 )
 
 func TestServeHelpAnswersWithoutProvisioningState(t *testing.T) {
@@ -254,8 +254,8 @@ func TestServePortTakenLeavesExistingDaemonAlive(t *testing.T) {
 		t.Fatalf("missing addr in READY line: %q", readyLine)
 	}
 
-	sockPath := util.DaemonSocketPath(state)
-	h1, err := util.ProbeDaemonHealth(sockPath)
+	sockPath := daemonclient.DaemonSocketPath(state)
+	h1, err := daemonclient.ProbeDaemonHealth(sockPath)
 	if err != nil {
 		t.Fatalf("first daemon health before conflict: %v", err)
 	}
@@ -275,7 +275,7 @@ func TestServePortTakenLeavesExistingDaemonAlive(t *testing.T) {
 	}
 
 	// First daemon's control socket must remain healthy and un-drained.
-	hAfter, err := util.ProbeDaemonHealth(sockPath)
+	hAfter, err := daemonclient.ProbeDaemonHealth(sockPath)
 	if err != nil {
 		t.Fatalf("first daemon control socket broken after port conflict: %v", err)
 	}
@@ -327,7 +327,7 @@ func TestServeExitsWhenDaemonDone(t *testing.T) {
 
 	// Draining the zero-lease daemon closes ds.Done(), which must cause serveIO
 	// to close gw and return non-zero promptly without closing stopCh.
-	if err := util.SendDaemonDrain(util.DaemonSocketPath(state)); err != nil {
+	if err := daemonclient.SendDaemonDrain(daemonclient.DaemonSocketPath(state)); err != nil {
 		close(stopCh)
 		t.Fatalf("SendDaemonDrain: %v", err)
 	}

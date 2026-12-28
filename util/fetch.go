@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -272,8 +273,17 @@ func servedBeforeListing(want, typ, base string) (spelled string, answer Served,
 
 func hasBaseVariant[V any](m map[string]V, base string) bool {
 	for k := range m {
-		if b, ok := StripAgyEffortSuffix(k); ok && b == base {
+		if len(k) <= len(base)+1 || !strings.HasPrefix(k, base+"-") {
+			continue
+		}
+		suffix := strings.ToLower(k[len(base)+1:])
+		if suffix == "none" {
 			return true
+		}
+		for _, lvl := range profile.Efforts {
+			if suffix == lvl {
+				return true
+			}
 		}
 	}
 	return false

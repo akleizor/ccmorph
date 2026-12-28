@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 var (
@@ -73,7 +73,7 @@ func Serve(b Backend, args []string) int {
 		Binary:             *bin,
 		Key:                key,
 		WorkDir:            workDir,
-		BinaryID:           util.CurrentCoreIdentity(),
+		BinaryID:           bridge.CurrentCoreIdentity(),
 		AppendClientSystem: strings.EqualFold(strings.TrimSpace(prompt), "append"),
 	}
 	s.touchActivity()
@@ -84,7 +84,7 @@ func Serve(b Backend, args []string) int {
 		supersededShutdown atomic.Bool
 	)
 	defer func() {
-		if supersededShutdown.Load() && *tmp != "" && strings.Contains(filepath.Base(*tmp), util.BridgeScratchPrefix) {
+		if supersededShutdown.Load() && *tmp != "" && strings.Contains(filepath.Base(*tmp), bridge.BridgeScratchPrefix) {
 			_ = os.RemoveAll(*tmp)
 		}
 	}()
@@ -148,13 +148,13 @@ func watchSuperseded(ctx context.Context, bridgeState, tmp string, s *Server, sr
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			recorded, ok := util.BridgeRecordedTmp(bridgeState)
+			recorded, ok := bridge.BridgeRecordedTmp(bridgeState)
 			if ok && recorded == tmp {
 				seenOwn = true
 				supersededAt = time.Time{}
 				continue
 			}
-			if !seenOwn || !ok || !util.BridgeHoldersFree(tmp) {
+			if !seenOwn || !ok || !bridge.BridgeHoldersFree(tmp) {
 				supersededAt = time.Time{}
 				continue
 			}

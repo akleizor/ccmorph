@@ -162,64 +162,8 @@ func (l *launcher) templateNote() string {
 // usageAt prints a help page wrapped to width columns (helpWidth). width 0 is
 // what a pipe receives: the authored lines, unwrapped.
 func (l *launcher) usageAt(topic string, width int) int {
-	help := func(k, t string) { helpGrid(32, k, t, width) }
-	head := func(s string) { fmt.Println("\n" + l.bold + s + l.reset) }
-	switch topic {
-	case "", "all":
-		// `all` is the same page with the rest of the vocabulary below the
-		// everyday groups, not the short page printed again inside it (#365).
-		all := topic == "all"
-		// Every row prints the command's own page synopsis (usageLine), so the
-		// list and the pages cannot drift apart again: GH-730 closed that gap
-		// for the router row, GH-1034 for the rest of the list, whose hand-
-		// copied spellings taught optional profiles as required. run is the one
-		// command shown per use instead: each row is one whole invocation whose
-		// brackets are true for that use, and the three together name every use
-		// a scanner of the list reads.
-		fmt.Println("ccmorph — Claude Code profile switcher")
-		fmt.Println("\nUsage: ccmorph <command> [arguments]")
-		head("Launch:")
-		help("ccmorph run", "Launch the default profile")
-		help("ccmorph run <profile>", "Use a profile for this session")
-		help("ccmorph run -i", "Choose a profile interactively")
-		help(usageLine("hop"), "Switch a running session, from inside Claude; without a profile it names the choices")
-		head("Profiles:")
-		help(usageLine("add"), "Add a profile: sign in with an account or token, or add an API key")
-		help(usageLine("list"), "See profiles and the default")
-		help(usageLine("quota"), "Plan usage and spend of every profile")
-		help(usageLine("use"), "Set the default without launching; no argument shows the current default")
-		help(usageLine("config"), "Change model, effort, or connection")
-		head("Troubleshooting:")
-		help(usageLine("inspect"), "Show effective settings and masking; no secrets")
-		help(usageLine("doctor"), "Check why a profile is not working; doctor check tests one model")
-		if all {
-			head("More commands:")
-			help(usageLine("models"), "List models; subcommands: price, context, probe")
-			help(usageLine("router"), "Spread subagents across profiles; off by default")
-			help(usageLine("serve"), "Serve local profiles over one Anthropic HTTP gateway")
-			help(usageLine("get"), "Read one profile field, or JSON without the stored key or token")
-			help(usageLine("set"), "Save a default; omit value to choose")
-			help(usageLine("login"), "Sign in again: a Claude account in its browser, a provider account in its own, or re-allow a refused API key")
-			help(usageLine("mv"), "Rename a profile")
-			help(usageLine("rm"), "Delete a profile and its private sign-in state")
-			help(usageLine("profile"), "Name the profile a session runs on")
-			help(usageLine("sessions"), "List live ccmorph sessions and their binary versions")
-			help(usageLine("reload"), "Reload one running session in place onto the installed binary")
-			help(usageLine("update"), "Update to the latest version, or to a branch or tag")
-			help(usageLine("uninstall"), "Remove the command; profiles stay")
-		}
-		// The footer ends whichever page this is, once. Where to start is advice
-		// for a reader with no profile yet: one who has any is past it, and the
-		// example name might be a profile they already have (#365).
-		fmt.Println()
-		if len(l.confNames()) == 0 {
-			fmt.Println("Start here: ccmorph add work")
-		}
-		if !all {
-			fmt.Println("More commands: ccmorph help all")
-		}
-		fmt.Println("Command details: ccmorph help <command>")
-		fmt.Println("Version: ccmorph --version")
+	if topic == "" || topic == "all" {
+		l.printHelpIndex(topic == "all", width)
 		return 0
 	}
 	t, ok := usageTopics[topic]
@@ -288,6 +232,64 @@ func (l *launcher) usageAt(topic string, width int) int {
 		fmt.Println("\n" + wrapBody(pickerNote, width))
 	}
 	return 0
+}
+
+func (l *launcher) printHelpIndex(all bool, width int) {
+	help := func(k, t string) { helpGrid(32, k, t, width) }
+	head := func(s string) { fmt.Println("\n" + l.bold + s + l.reset) }
+	// `all` is the same page with the rest of the vocabulary below the
+	// everyday groups, not the short page printed again inside it (#365).
+	// Every row prints the command's own page synopsis (usageLine), so the
+	// list and the pages cannot drift apart again: GH-730 closed that gap
+	// for the router row, GH-1034 for the rest of the list, whose hand-
+	// copied spellings taught optional profiles as required. run is the one
+	// command shown per use instead: each row is one whole invocation whose
+	// brackets are true for that use, and the three together name every use
+	// a scanner of the list reads.
+	fmt.Println("ccmorph — Claude Code profile switcher")
+	fmt.Println("\nUsage: ccmorph <command> [arguments]")
+	head("Launch:")
+	help("ccmorph run", "Launch the default profile")
+	help("ccmorph run <profile>", "Use a profile for this session")
+	help("ccmorph run -i", "Choose a profile interactively")
+	help(usageLine("hop"), "Switch a running session, from inside Claude; without a profile it names the choices")
+	head("Profiles:")
+	help(usageLine("add"), "Add a profile: sign in with an account or token, or add an API key")
+	help(usageLine("list"), "See profiles and the default")
+	help(usageLine("quota"), "Plan usage and spend of every profile")
+	help(usageLine("use"), "Set the default without launching; no argument shows the current default")
+	help(usageLine("config"), "Change model, effort, or connection")
+	head("Troubleshooting:")
+	help(usageLine("inspect"), "Show effective settings and masking; no secrets")
+	help(usageLine("doctor"), "Check why a profile is not working; doctor check tests one model")
+	if all {
+		head("More commands:")
+		help(usageLine("models"), "List models; subcommands: price, context, probe")
+		help(usageLine("router"), "Spread subagents across profiles; off by default")
+		help(usageLine("serve"), "Serve local profiles over one Anthropic HTTP gateway")
+		help(usageLine("get"), "Read one profile field, or JSON without the stored key or token")
+		help(usageLine("set"), "Save a default; omit value to choose")
+		help(usageLine("login"), "Sign in again: a Claude account in its browser, a provider account in its own, or re-allow a refused API key")
+		help(usageLine("mv"), "Rename a profile")
+		help(usageLine("rm"), "Delete a profile and its private sign-in state")
+		help(usageLine("profile"), "Name the profile a session runs on")
+		help(usageLine("sessions"), "List live ccmorph sessions and their binary versions")
+		help(usageLine("reload"), "Reload one running session in place onto the installed binary")
+		help(usageLine("update"), "Update to the latest version, or to a branch or tag")
+		help(usageLine("uninstall"), "Remove the command; profiles stay")
+	}
+	// The footer ends whichever page this is, once. Where to start is advice
+	// for a reader with no profile yet: one who has any is past it, and the
+	// example name might be a profile they already have (#365).
+	fmt.Println()
+	if len(l.confNames()) == 0 {
+		fmt.Println("Start here: ccmorph add work")
+	}
+	if !all {
+		fmt.Println("More commands: ccmorph help all")
+	}
+	fmt.Println("Command details: ccmorph help <command>")
+	fmt.Println("Version: ccmorph --version")
 }
 
 // pickerNote teaches a picker's keys. It ends only the pages whose command can

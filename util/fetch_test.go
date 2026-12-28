@@ -88,6 +88,18 @@ func TestProviderModelServedCoversTiersDiscoveredAndUnprobed(t *testing.T) {
 			t.Errorf("ProviderModelServed(%q, %v, %v) = %d, want %d", c.want, c.discovered, c.misses, got, c.rc)
 		}
 	}
+
+	// Bare base id matches both discovered and miss effort-suffixed entries.
+	discovered := map[string]int64{"gemini-4-neon-high": 1000000}
+	missVariants := map[string]string{"claude-sonnet-5-5-low": "no size"}
+	for _, want := range []string{"gemini-4-neon", "claude-sonnet-5-5", "gemini-4-neon-high"} {
+		if got := ProviderModelServed(want, discovered, missVariants); got != ServedYes {
+			t.Fatalf("ProviderModelServed(%q) = %v, want ServedYes", want, got)
+		}
+	}
+	if got := ProviderModelServed("unknown-model", discovered, missVariants); got != ServedNo {
+		t.Fatalf("ProviderModelServed(unknown-model) = %v, want ServedNo", got)
+	}
 }
 
 func TestEffectiveACWFollowsTheEnginesOrder(t *testing.T) {

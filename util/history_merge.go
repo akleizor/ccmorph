@@ -79,26 +79,35 @@ func mergeHistory(from, to string) bool {
 	if !ok {
 		return false
 	}
+	missing := missingHistory(own, shared)
+	if len(missing) == 0 {
+		// The shared file already holds every record; the profile's file goes.
+		return remove()
+	}
+	if !appendMissingHistory(to, missing) {
+		return false
+	}
+	return remove()
+}
+
+type historyLine struct {
+	text    string
+	ts      int64
+	ordered bool
+}
+
+func missingHistory(own, shared []string) []historyLine {
 	have := make(map[string]bool, len(shared))
 	for _, l := range shared {
 		have[l] = true
 	}
-	type hline struct {
-		text    string
-		ts      int64
-		ordered bool
-	}
-	var missing []hline
+	var missing []historyLine
 	for _, l := range own {
 		if l == "" || have[l] {
 			continue
 		}
 		ts, ordered := historyTime(l)
-		missing = append(missing, hline{l, ts, ordered})
-	}
-	if len(missing) == 0 {
-		// The shared file already holds every record; the profile's file goes.
-		return remove()
+		missing = append(missing, historyLine{l, ts, ordered})
 	}
 	sort.SliceStable(missing, func(i, j int) bool {
 		if missing[i].ordered != missing[j].ordered {
@@ -106,6 +115,10 @@ func mergeHistory(from, to string) bool {
 		}
 		return missing[i].ts < missing[j].ts
 	})
+	return missing
+}
+
+func appendMissingHistory(to string, missing []historyLine) bool {
 	var out strings.Builder
 	// A shared file with no final newline must not glue its last record to ours.
 	if b, err := os.ReadFile(to); err == nil && len(b) > 0 && b[len(b)-1] != '\n' {
@@ -144,5 +157,5 @@ func mergeHistory(from, to string) bool {
 			return false
 		}
 	}
-	return remove()
+	return true
 }

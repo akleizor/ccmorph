@@ -67,7 +67,7 @@ func TestOpenLockedFileRetriesInterruptedFlock(t *testing.T) {
 
 	t.Run("one interruption then the lock lands", func(t *testing.T) {
 		injected := interruptFlock(t, func(_, _, attempt int) bool { return attempt == 1 })
-		f, err := openLockedFile(path, os.O_CREATE|os.O_RDWR, how)
+		f, err := OpenLockedFile(path, os.O_CREATE|os.O_RDWR, how)
 		if err != nil {
 			t.Fatalf("one EINTR (injected=%d): %v", *injected, err)
 		}
@@ -83,7 +83,7 @@ func TestOpenLockedFileRetriesInterruptedFlock(t *testing.T) {
 	t.Run("a burst of interruptions still lands", func(t *testing.T) {
 		const burst = 100
 		injected := interruptFlock(t, func(_, _, attempt int) bool { return attempt <= burst })
-		f, err := openLockedFile(path, os.O_CREATE|os.O_RDWR, how)
+		f, err := OpenLockedFile(path, os.O_CREATE|os.O_RDWR, how)
 		if err != nil {
 			t.Fatalf("%d EINTRs then a lock (injected=%d): %v", burst, *injected, err)
 		}
@@ -104,7 +104,7 @@ func TestOpenLockedFileRetriesInterruptedFlock(t *testing.T) {
 			return syscall.Flock(fd, how)
 		}
 		t.Cleanup(func() { flockSyscall = old })
-		f, err := openLockedFile(path, os.O_CREATE|os.O_RDWR, how)
+		f, err := OpenLockedFile(path, os.O_CREATE|os.O_RDWR, how)
 		if f != nil {
 			f.Close()
 			t.Fatal("openLockedFile returned a file after flock failed")
@@ -272,11 +272,11 @@ func TestUtilFlockCallSitesRetryInterruptedFlock(t *testing.T) {
 			users.Close()
 			t.Fatal(err)
 		}
-		d := sharedDaemon{state: base, users: users}
+		d := SharedDaemon{State: base, Users: users}
 		injected := interruptFlock(t, func(_, _, attempt int) bool { return attempt == 1 })
 		var marked, lasted bool
 		var markerErr, lastMutexErr, lastUsersErr error
-		d.release(func() {
+		d.Release(func() {
 			marked = true
 			markerErr = probeFlock(usersPath, syscall.LOCK_EX)
 		}, func() {

@@ -221,9 +221,16 @@ func provisionProfile(pdir, kind string) error {
 	if err != nil {
 		return err
 	}
+	if err := provisionConfigJSON(profiles, name, cfg, kind, appCfg, write, chmod); err != nil {
+		return err
+	}
+	return provisionClaudeJSON(profiles, name, claudeJSON, kind, seeds, claudeWrite)
+}
+
+func provisionConfigJSON(profiles, name, cfg, kind, appCfg string, write, chmod bool) error {
 	switch {
 	case write:
-		err = provisionJSON(profiles, name, cfg, func() error {
+		return provisionJSON(profiles, name, cfg, func() error {
 			if paths.IsSymlink(cfg) {
 				return errors.New(cfg + ": symbolic links are not allowed")
 			}
@@ -245,12 +252,12 @@ func provisionProfile(pdir, kind string) error {
 			return atomicJSON(cfg, data)
 		})
 	case chmod:
-		err = os.Chmod(cfg, 0o600)
+		return os.Chmod(cfg, 0o600)
 	}
-	if err != nil {
-		return err
-	}
+	return nil
+}
 
+func provisionClaudeJSON(profiles, name, claudeJSON, kind string, seeds []string, claudeWrite bool) error {
 	if !claudeWrite {
 		return os.Chmod(claudeJSON, 0o600)
 	}

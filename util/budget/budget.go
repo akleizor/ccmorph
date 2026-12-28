@@ -1,4 +1,7 @@
-package util
+// Package budget owns the caller ticket-budget environment controls and
+// validation rules (issue #1285). It is a leaf package importing only the
+// standard library.
+package budget
 
 import (
 	"fmt"
@@ -6,8 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/akleizor/ccmorph/profile"
 )
 
 // The caller's ticket-budget knobs (issue #1285). A guarded launch is one the
@@ -24,12 +25,15 @@ import (
 // client sees usage, and cancelling it does not undo a charge. Where no hard
 // bound is guaranteed, the honest answer is to refuse the opt-in, not to guess.
 const (
-	RemainingBudgetEnv          = profile.RemainingBudgetEnv
-	MaxAttemptBudgetEnv         = profile.MaxAttemptBudgetEnv
-	MeteredBudgetEnv            = profile.MeteredBudgetEnv
-	MeteredReserveEnv           = profile.MeteredReserveEnv
+	RemainingBudgetEnv          = "CCMORPH_REMAINING_BUDGET_MICRO_USD"
+	MaxAttemptBudgetEnv         = "CCMORPH_MAX_ATTEMPT_MICRO_USD"
+	MeteredBudgetEnv            = "CCMORPH_METERED_BUDGET_MICRO_USD"
+	MeteredReserveEnv           = "CCMORPH_METERED_RESERVE_MICRO_USD"
 	DefaultMeteredReserve int64 = 250000
 )
+
+// TicketBudgetEnv is every ticket-budget control variable.
+var TicketBudgetEnv = []string{RemainingBudgetEnv, MaxAttemptBudgetEnv, MeteredBudgetEnv, MeteredReserveEnv}
 
 // TicketBudget selects exactly one admission policy: a non-refundable maximum
 // or a positive hold reconciled against each completed response.
@@ -41,7 +45,8 @@ type TicketBudget struct {
 
 func (b *TicketBudget) Metered() bool { return b != nil && b.Reserve > 0 }
 
-func (b *TicketBudget) adapterEnv() []string {
+// AdapterEnv renders the validated budget as environment entries for a private adapter.
+func (b *TicketBudget) AdapterEnv() []string {
 	key, bound, amount := RemainingBudgetEnv, MaxAttemptBudgetEnv, b.MaxAttempt
 	if b.Metered() {
 		key, bound, amount = MeteredBudgetEnv, MeteredReserveEnv, b.Reserve
@@ -149,7 +154,7 @@ func parseMicroUSD(name, raw string) (int64, error) {
 // IsTicketBudgetEnv reports whether an environ entry holds a budget control.
 func IsTicketBudgetEnv(entry string) bool {
 	k, _, _ := strings.Cut(entry, "=")
-	return slices.Contains(profile.TicketBudgetEnv, k)
+	return slices.Contains(TicketBudgetEnv, k)
 }
 
 // WithoutTicketBudget copies an environment without the caller's controls.

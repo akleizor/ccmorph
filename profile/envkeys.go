@@ -1,6 +1,9 @@
 package profile
 
-import "github.com/akleizor/ccmorph/util/modelid"
+import (
+	"github.com/akleizor/ccmorph/util/budget"
+	"github.com/akleizor/ccmorph/util/modelid"
+)
 
 // The env-key lists every launch, read and sweep uses. One copy, here.
 
@@ -88,13 +91,13 @@ var ProxyExemptionEnv = []string{
 var SessionProxyEnv = append(append([]string{}, ProxyEnv...), ProxyExemptionEnv...)
 
 const (
-	RemainingBudgetEnv  = "CCMORPH_REMAINING_BUDGET_MICRO_USD"
-	MaxAttemptBudgetEnv = "CCMORPH_MAX_ATTEMPT_MICRO_USD"
-	MeteredBudgetEnv    = "CCMORPH_METERED_BUDGET_MICRO_USD"
-	MeteredReserveEnv   = "CCMORPH_METERED_RESERVE_MICRO_USD"
+	RemainingBudgetEnv  = budget.RemainingBudgetEnv
+	MaxAttemptBudgetEnv = budget.MaxAttemptBudgetEnv
+	MeteredBudgetEnv    = budget.MeteredBudgetEnv
+	MeteredReserveEnv   = budget.MeteredReserveEnv
 )
 
-var TicketBudgetEnv = []string{RemainingBudgetEnv, MaxAttemptBudgetEnv, MeteredBudgetEnv, MeteredReserveEnv}
+var TicketBudgetEnv = budget.TicketBudgetEnv
 
 var LaunchEnv = append([]string{
 	"ANTHROPIC_MODEL",

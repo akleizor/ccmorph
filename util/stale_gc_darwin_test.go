@@ -63,7 +63,7 @@ func TestGCSweepValidatesTheKinfoLayoutOnce(t *testing.T) {
 	}
 
 	selfReads = 0
-	GCStale(state, filepath.Join(root, "profiles"), tmp)
+	GCStale(state, filepath.Join(root, "profiles"), tmp, nil)
 
 	for _, d := range views {
 		if _, err := os.Stat(d); err == nil {

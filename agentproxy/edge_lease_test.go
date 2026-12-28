@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 )
 
 type stubDaemonLease struct {
@@ -48,7 +48,7 @@ func cleanEdgeEnv(base []string, extra ...string) []string {
 		"ALL_PROXY": true, "all_proxy": true, "NO_PROXY": true, "no_proxy": true,
 	}
 	out := make([]string, 0, len(base)+len(extra))
-	for _, kv := range util.WithoutTicketBudget(base) {
+	for _, kv := range budget.WithoutTicketBudget(base) {
 		k, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(k, "RC_") || skip[k] {
 			continue

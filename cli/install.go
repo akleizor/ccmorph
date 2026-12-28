@@ -364,6 +364,28 @@ func (r *installRun) run() int {
 	}
 
 	same := InstallSameDirectory(sourceRoot, configRoot)
+	if code := r.placeManifest(same); code != 0 {
+		return code
+	}
+	if code := r.linkInstall(coreSrc, same); code != 0 {
+		return code
+	}
+	if code := r.secureInstall(); code != 0 {
+		return code
+	}
+
+	fmt.Fprintf(r.stdout, "Installed infrastructure to %s and the ccmorph command to %s\n", configRoot, binRoot)
+
+	ctx := r.hintContext()
+	installLegacyBlockHint(r.stdout, ctx)
+	ccmorphCmd := installPathHint(r.stdout, ctx)
+	installCompletionHint(r.stdout, ctx)
+	installClosingReport(r.stdout, ctx, r.snapshot, r.newVer, ccmorphCmd)
+	return 0
+}
+
+func (r *installRun) placeManifest(same bool) int {
+	sourceRoot, configRoot := r.layout.SourceRoot, r.layout.ConfigRoot
 	if !same {
 		for _, dir := range installLayoutDirs {
 			if code := r.makeDirs(installJoin(configRoot, dir)); code != 0 {
@@ -386,7 +408,11 @@ func (r *installRun) run() int {
 			return 1
 		}
 	}
+	return 0
+}
 
+func (r *installRun) linkInstall(coreSrc string, same bool) int {
+	sourceRoot, configRoot, binRoot := r.layout.SourceRoot, r.layout.ConfigRoot, r.layout.BinRoot
 	if driver := InstallDriverArtifact(sourceRoot, r.args.osName, r.args.arch); driver != "" {
 		if code := r.placeBinary(driver, "libexec/ccmorph-driver-agy"); code != 0 {
 			return code
@@ -408,6 +434,11 @@ func (r *installRun) run() int {
 		return 1
 	}
 
+	return 0
+}
+
+func (r *installRun) secureInstall() int {
+	sourceRoot, configRoot, binRoot := r.layout.SourceRoot, r.layout.ConfigRoot, r.layout.BinRoot
 	for _, dead := range []string{binRoot + "/.ccmorph-libdir", configRoot + "/share/claude-plugin-router/.mcp.json"} {
 		if err := installRemoveFile(dead); err != nil {
 			fmt.Fprintln(r.stderr, err.Error())
@@ -437,14 +468,6 @@ func (r *installRun) run() int {
 			return 1
 		}
 	}
-
-	fmt.Fprintf(r.stdout, "Installed infrastructure to %s and the ccmorph command to %s\n", configRoot, binRoot)
-
-	ctx := r.hintContext()
-	installLegacyBlockHint(r.stdout, ctx)
-	ccmorphCmd := installPathHint(r.stdout, ctx)
-	installCompletionHint(r.stdout, ctx)
-	installClosingReport(r.stdout, ctx, r.snapshot, r.newVer, ccmorphCmd)
 	return 0
 }
 

@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 )
 
 // TicketAllowance is a guarded launch's remaining budget: a mutex-protected
@@ -74,7 +74,7 @@ var errTicketBudget = errors.New("ticket budget: remaining allowance cannot cove
 // a retry the session could make (INTENT 8).
 func budgetDeniedBody(a *TicketAllowance) []byte {
 	if a.hold > 0 {
-		return errorJSON("billing_error", "No metered ticket allowance is available. Nothing was sent to the provider. Reconcile spend before relaunching with "+util.MeteredBudgetEnv+".")
+		return errorJSON("billing_error", "No metered ticket allowance is available. Nothing was sent to the provider. Reconcile spend before relaunching with "+budget.MeteredBudgetEnv+".")
 	}
 	return errorJSON("billing_error",
 		"ccmorph refused this request locally: the ticket's remaining budget ("+
@@ -98,7 +98,7 @@ func guardPathRefusedBody(method, path string) []byte {
 
 // NewLaunchAllowance keeps the static maximum and the metered hold mutually
 // exclusive. The latter is an admission limit, not a provider-side price cap.
-func NewLaunchAllowance(b *util.TicketBudget) *TicketAllowance {
+func NewLaunchAllowance(b *budget.TicketBudget) *TicketAllowance {
 	if !b.Metered() {
 		return NewTicketAllowance(b.Remaining, b.MaxAttempt)
 	}

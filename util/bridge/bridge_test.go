@@ -1,4 +1,4 @@
-package util
+package bridge
 
 import (
 	"bytes"
@@ -90,7 +90,7 @@ func TestBridgeStartsServesAndStops(t *testing.T) {
 			os.WriteFile(cred, []byte("{}"), 0o644)
 
 			var out, errw bytes.Buffer
-			if rc := bridgeStart([]string{"p", bin, auth, filepath.Join(dir, "log")}, nil, &out, &errw); rc != 0 {
+			if rc := BridgeStartVerb([]string{"p", bin, auth, filepath.Join(dir, "log")}, nil, &out, &errw); rc != 0 {
 				t.Fatalf("rc=%d err=%s", rc, errw.String())
 			}
 			got := map[string]string{}
@@ -168,7 +168,7 @@ func TestBridgeThatDiesIsReported(t *testing.T) {
 	bin := filepath.Join(dir, "cliproxyapi")
 	os.WriteFile(bin, []byte("#!/bin/sh\nexit 1\n"), 0o755)
 	var out, errw bytes.Buffer
-	if rc := bridgeStart([]string{"p", bin, dir, os.DevNull}, nil, &out, &errw); rc != 1 ||
+	if rc := BridgeStartVerb([]string{"p", bin, dir, os.DevNull}, nil, &out, &errw); rc != 1 ||
 		!strings.Contains(errw.String(), "exited before becoming ready") {
 		t.Fatalf("rc=%d err=%q", rc, errw.String())
 	}

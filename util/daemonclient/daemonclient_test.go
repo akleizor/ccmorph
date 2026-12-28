@@ -1,4 +1,4 @@
-package util
+package daemonclient
 
 import (
 	"bytes"
@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 func startFakeDaemonUnixServer(t *testing.T, state string, leaseHandler http.HandlerFunc) func() {
@@ -29,7 +31,7 @@ func startFakeDaemonUnixServer(t *testing.T, state string, leaseHandler http.Han
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(DaemonHealth{
 			PID:        os.Getpid(),
-			Binary:     CurrentCoreIdentity(),
+			Binary:     bridge.CurrentCoreIdentity(),
 			ProxyEnv:   AmbientProxyFingerprint(),
 			Supervised: true,
 		})

@@ -13,6 +13,7 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -87,7 +88,7 @@ func prepareGatewayTarget(env []string, t agentproxy.Target, word string) (agent
 
 // resolveNonGatewayTarget resolves sub, token, and provider profiles. When a
 // shared provider bridge is acquired, the caller owns tracking and releasing it.
-func resolveNonGatewayTarget(typ string, env []string, t agentproxy.Target, dir, profiles, core, logPath, word string, authCmd func(context.Context, string, ...string) *exec.Cmd) (agentproxy.Target, *util.SharedBridge, string, error) {
+func resolveNonGatewayTarget(typ string, env []string, t agentproxy.Target, dir, profiles, core, logPath, word string, authCmd func(context.Context, string, ...string) *exec.Cmd) (agentproxy.Target, *bridge.SharedBridge, string, error) {
 	switch typ {
 	case "sub":
 		tok, err := subToken(filepath.Join(profiles, word), quota.SubscriptionToken, authCmd)

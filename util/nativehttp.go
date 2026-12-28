@@ -140,50 +140,8 @@ func (nr nativeRequest) do(ctx context.Context) nativeResponse {
 	if perr != nil {
 		return nativeResponse{err: perr}
 	}
-	if nr.tunnel && viaProxy == nil {
-		nr.tunnel = false
-	}
-	dialer := &net.Dialer{Timeout: nr.connect, KeepAlive: 30 * time.Second}
 	var connectTimed atomic.Bool
-	markTimeout := func(err error) {
-		if err == nil {
-			return
-		}
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			connectTimed.Store(true)
-		}
-	}
-	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		c, err := dialer.DialContext(ctx, network, addr)
-		markTimeout(err)
-		return c, err
-	}
-	tr := &http.Transport{
-		DialContext:       dial,
-		TLSClientConfig:   netroute.ExtraCAs(),
-		DisableKeepAlives: true,
-		TLSNextProto:      map[string]func(string, *tls.Conn) http.RoundTripper{},
-	}
-	// viaProxy is the resolved route: an explicit profile route (nr.via) wins
-	// even over an inherited NO_PROXY exemption, except for loopback. Let the
-	// transport take that resolved proxy directly.
-	proxyOn := false
-	switch {
-	case nr.tunnel && viaProxy != nil:
-		tunnel := connectDialer(viaProxy, nr.connect)
-		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			c, err := tunnel(ctx, network, addr)
-			markTimeout(err)
-			return c, err
-		}
-		proxyOn = true
-	case viaProxy != nil:
-		// http.Transport dials the proxy itself and tunnels HTTPS with
-		// CONNECT; the DialContext above only bounds that dial.
-		tr.Proxy = http.ProxyURL(viaProxy)
-		proxyOn = true
-	}
+	tr := nr.transport(viaProxy, &connectTimed)
 	defer tr.CloseIdleConnections()
 	client := &http.Client{
 		Transport: tr,
@@ -213,7 +171,7 @@ func (nr nativeRequest) do(ctx context.Context) nativeResponse {
 		if errors.As(err, &ne) && ne.Timeout() && ctx.Err() == nil {
 			connectTimed.Store(true)
 		}
-		return nativeResponse{err: redactURLError(err, u, proxyOn), connectTimed: connectTimed.Load()}
+		return nativeResponse{err: redactURLError(err, u, viaProxy != nil), connectTimed: connectTimed.Load()}
 	}
 	defer resp.Body.Close()
 	out := nativeResponse{status: resp.StatusCode, answered: true}
@@ -224,6 +182,47 @@ func (nr nativeRequest) do(ctx context.Context) nativeResponse {
 	}
 	out.body = body
 	return out
+}
+
+func (nr nativeRequest) transport(viaProxy *url.URL, connectTimed *atomic.Bool) *http.Transport {
+	dialer := &net.Dialer{Timeout: nr.connect, KeepAlive: 30 * time.Second}
+	markTimeout := func(err error) {
+		if err == nil {
+			return
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			connectTimed.Store(true)
+		}
+	}
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dialer.DialContext(ctx, network, addr)
+		markTimeout(err)
+		return c, err
+	}
+	tr := &http.Transport{
+		DialContext:       dial,
+		TLSClientConfig:   netroute.ExtraCAs(),
+		DisableKeepAlives: true,
+		TLSNextProto:      map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
+	// viaProxy is the resolved route: an explicit profile route (nr.via) wins
+	// even over an inherited NO_PROXY exemption, except for loopback. Let the
+	// transport take that resolved proxy directly.
+	switch {
+	case nr.tunnel && viaProxy != nil:
+		tunnel := connectDialer(viaProxy, nr.connect)
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := tunnel(ctx, network, addr)
+			markTimeout(err)
+			return c, err
+		}
+	case viaProxy != nil:
+		// http.Transport dials the proxy itself and tunnels HTTPS with
+		// CONNECT; the DialContext above only bounds that dial.
+		tr.Proxy = http.ProxyURL(viaProxy)
+	}
+	return tr
 }
 
 // redactURLError strips the request URL from a transport error so a URL's

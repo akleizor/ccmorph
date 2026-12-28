@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 	"net/url"
 	"os"
 	"os/exec"
@@ -115,7 +115,7 @@ func TestATargetWhoseAdapterDiedIsResolvedAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := "gw"
-	stale := &target{t: agentproxy.Target{Base: &url.URL{Scheme: "http", Host: "127.0.0.1:1"}}, lease: &util.DaemonLease{PID: dead.Process.Pid}}
+	stale := &target{t: agentproxy.Target{Base: &url.URL{Scheme: "http", Host: "127.0.0.1:1"}}, lease: &daemonclient.DaemonLease{PID: dead.Process.Pid}}
 	stale.once.Do(func() {})
 	h.targets[id] = stale
 	tg, err := h.resolver(l)(agentproxy.Pick{Word: "gw", Model: "m1"})

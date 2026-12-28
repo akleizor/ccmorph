@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -86,7 +88,7 @@ func keepHistory(from, to string) bool {
 // leftover under the new name is removed rather than joined. False, with every
 // move undone, when a rename fails.
 func moveBridgeFiles(root, from, to string) bool {
-	src, dst := util.BridgeFiles(root, from), util.BridgeFiles(root, to)
+	src, dst := bridge.BridgeFiles(root, from), bridge.BridgeFiles(root, to)
 	for i := range src {
 		if !paths.Lexists(src[i]) {
 			os.Remove(dst[i])
@@ -106,7 +108,7 @@ func moveBridgeFiles(root, from, to string) bool {
 	// ends.
 	stateDir := filepath.Dir(root)
 	for _, name := range []string{from, to} {
-		util.EvictDaemonProfile(stateDir, name)
+		daemonclient.EvictDaemonProfile(stateDir, name)
 		for _, f := range util.AdapterFiles(root, name) {
 			os.Remove(f)
 		}

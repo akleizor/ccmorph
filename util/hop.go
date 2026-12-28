@@ -187,6 +187,9 @@ func isLauncherComm(base string) bool {
 	return base == launcherComm || base == "ccmorph"
 }
 
+// IsLauncherComm reports whether base names the core launcher binary.
+func IsLauncherComm(base string) bool { return isLauncherComm(base) }
+
 // ProcTable is one read of the process table, for a command that asks more
 // than one question of the same machine: a hop asks which profile this session
 // runs on and which Claude Code process to end, moments apart, and one read

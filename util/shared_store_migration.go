@@ -45,154 +45,198 @@ func migrateProjects(from, to string, report func(string)) bool {
 	if r, err := filepath.EvalSymlinks(walk); err == nil {
 		root = r
 	}
-	var remove []walked
-	var diverge []walked
-	ok := true
-	_ = filepath.WalkDir(walk, func(f string, d fs.DirEntry, err error) error {
-		if err != nil {
-			ok = false // an unreadable entry is never moved blindly
-			return nil
-		}
-		if d.IsDir() {
-			if f == walk {
-				return nil
-			}
-			// #185: a carried sidecar dir arrives as a link at the store path.
-			// It must give way before its children are walked: resolving through
-			// the link would make every file look like a duplicate of itself.
-			dest := to + "/" + strings.TrimPrefix(f, walk+"/")
-			if paths.IsSymlink(dest) && linkGivesWay(dest, f) {
-				if os.Remove(dest) != nil {
-					ok = false
-					return fs.SkipDir
-				}
-			}
-			return nil
-		}
-		if n := d.Name(); n == ".DS_Store" || n == ".localized" {
-			// Finder junk must not hold the tree open; on the user's own disk
-			// it stays (#177: the target is left intact).
-			if !ownStore {
-				_ = os.Remove(f)
-			}
-			return nil
-		}
-		fi, err := d.Info()
-		if err != nil {
-			ok = false // no stat means nothing can be verified as unchanged later
-			return nil
-		}
-		rel := strings.TrimPrefix(f, walk+"/")
-		dest := to + "/" + rel
-		// A dangling link where the store needs a directory names nothing, so it
-		// gives way like a dangling leaf does; left there it stops every later launch.
-		clearDanglingParents(to, rel)
-		if paths.Lexists(dest) {
-			switch {
-			case d.Type()&fs.ModeSymlink != 0 && paths.SameFile(f, dest):
-				// The profile's link already reaches this very entry in the store:
-				// only the link goes. Writing it at dest would loop onto itself.
-				tgt, _ := os.Readlink(f)
-				remove = append(remove, walked{f, fi, tgt})
-				return nil
-			case linkGivesWay(dest, f):
-				// A carried session link gives way to the transcript it points
-				// at (or to anything, once it dangles), so the real file never
-				// stays behind (#173).
-				if os.Remove(dest) != nil {
-					ok = false
-					return nil
-				}
-			case d.Type()&fs.ModeSymlink != 0:
-				// A link never overwrites a settled entry.
-				diverge = append(diverge, atWalk(f, fi))
-				return nil
-			case resolved(dest) == resolved(f):
-				// #185: the store path reaches this very file through a link on a
-				// parent dir, so it is never a removable duplicate.
-				ok = false
-				return nil
-			case sameContent(dest, f):
-				// The store already holds this very content; the profile's
-				// copy is a duplicate that can go once everything verifies.
-				remove = append(remove, walked{f, fi, ""})
-				return nil
-			default:
-				diverge = append(diverge, atWalk(f, fi))
-				return nil
-			}
-		}
-		if os.MkdirAll(zshH(dest), 0o777) != nil {
-			ok = false
-			return nil
-		}
-		tgt := ""
-		if d.Type()&fs.ModeSymlink != 0 {
-			tgt, _ = os.Readlink(f)
-		}
-		if tgt == "" || strings.HasPrefix(tgt, "/") {
-			// A regular file is copied and verified; an absolute link moves as
-			// a link with the target it already spells.
-			if tgt == "" {
-				if !d.Type().IsRegular() {
-					ok = false // a socket or device is never moved blindly
-					return nil
-				}
-				if copyVerified(f, dest) != nil {
-					ok = false
-					return nil
-				}
-			} else if resolved(tgt) == resolved(dest) {
-				// #185: the target was pruned from the store; writing it here
-				// would make a link to itself. Park it beside the profile.
-				diverge = append(diverge, atWalk(f, fi))
-				return nil
-			} else if os.Symlink(tgt, dest) != nil {
-				diverge = append(diverge, atWalk(f, fi)) // parked as a link, the merge goes on
-				return nil
-			}
-			remove = append(remove, walked{f, fi, tgt})
-			return nil
-		}
-		// The parent resolves physically (a link's `..` leaves the link target); the
-		// leaf stays unresolved so a link to a sibling link follows that sibling.
-		phys, leaf := root+"/"+zshH(rel)+"/"+tgt, ""
-		if !(tgt == "." || tgt == ".." || strings.HasSuffix(tgt, "/.") || strings.HasSuffix(tgt, "/..")) {
-			leaf, phys = "/"+zshT(phys), zshH(phys)
-		}
-		// A link dir moved earlier is retried in the store; a parent that resolves
-		// nowhere keeps its unresolvable tail as spelled, so the link dangles where it
-		// pointed rather than collapsing onto another file.
-		pdir, found := physDir(phys)
-		if !found {
-			pdir, found = physDir(to + "/" + strings.TrimPrefix(phys, root+"/"))
-		}
-		if !found {
-			pdir, found = physPrefix(phys)
-		}
-		if !found {
-			diverge = append(diverge, atWalk(f, fi))
-			return nil
-		}
-		phys = strings.TrimSuffix(pdir, "/") + leaf
-		if strings.HasPrefix(phys, root+"/") {
-			phys = to + "/" + strings.TrimPrefix(phys, root+"/")
-		}
-		if os.Symlink(phys, dest) == nil {
-			remove = append(remove, walked{f, fi, tgt})
-		} else {
-			diverge = append(diverge, atWalk(f, fi)) // parked as a link, the merge goes on
-		}
-		return nil
-	})
-	if !ok {
+	m := projectMigration{walk: walk, root: root, to: to, ownStore: ownStore, ok: true}
+	_ = filepath.WalkDir(walk, m.visitProjectEntry)
+	if !m.ok || !m.parkDivergentProjects(from, report) {
 		return false
 	}
-	if len(diverge) > 0 {
+	// The originals go only now that every file has verified, and only where
+	// nothing touched them since: a file a live session appended to, or a link
+	// that was replaced, stays for the next launch rather than losing what
+	// arrived after the copy (#177). The user's own store on another disk
+	// keeps every file.
+	for _, w := range m.remove {
+		if !ownStore && stillUnchanged(w) {
+			_ = os.Remove(w.f) // a refusal keeps the dir, and prune reports it
+		}
+	}
+	if ownStore {
+		return os.Remove(from) == nil
+	}
+	// Only dirs that are now empty go: anything left — a file that landed
+	// after the walk — keeps its dir, and the caller keeps the profile on
+	// that dir until a later launch migrates what arrived (#177).
+	return pruneEmpty(from)
+}
+
+type projectMigration struct {
+	walk, root, to  string
+	ownStore, ok    bool
+	remove, diverge []walked
+}
+
+func (m *projectMigration) visitProjectEntry(f string, d fs.DirEntry, err error) error {
+	if err != nil {
+		m.ok = false // an unreadable entry is never moved blindly
+		return nil
+	}
+	if d.IsDir() {
+		if f == m.walk {
+			return nil
+		}
+		// #185: a carried sidecar dir arrives as a link at the store path.
+		// It must give way before its children are walked: resolving through
+		// the link would make every file look like a duplicate of itself.
+		dest := m.to + "/" + strings.TrimPrefix(f, m.walk+"/")
+		if paths.IsSymlink(dest) && linkGivesWay(dest, f) {
+			if os.Remove(dest) != nil {
+				m.ok = false
+				return fs.SkipDir
+			}
+		}
+		return nil
+	}
+	if n := d.Name(); n == ".DS_Store" || n == ".localized" {
+		// Finder junk must not hold the tree open; on the user's own disk
+		// it stays (#177: the target is left intact).
+		if !m.ownStore {
+			_ = os.Remove(f)
+		}
+		return nil
+	}
+	fi, err := d.Info()
+	if err != nil {
+		m.ok = false // no stat means nothing can be verified as unchanged later
+		return nil
+	}
+	rel := strings.TrimPrefix(f, m.walk+"/")
+	dest := m.to + "/" + rel
+	// A dangling link where the store needs a directory names nothing, so it
+	// gives way like a dangling leaf does; left there it stops every later launch.
+	clearDanglingParents(m.to, rel)
+	if paths.Lexists(dest) && !m.clearProjectDestination(f, dest, d, fi) {
+		return nil
+	}
+	if os.MkdirAll(zshH(dest), 0o777) != nil {
+		m.ok = false
+		return nil
+	}
+	tgt := ""
+	if d.Type()&fs.ModeSymlink != 0 {
+		tgt, _ = os.Readlink(f)
+	}
+	m.installProjectEntry(f, dest, rel, tgt, d, fi)
+	return nil
+}
+
+// clearProjectDestination reports whether the source can be installed at dest.
+func (m *projectMigration) clearProjectDestination(f, dest string, d fs.DirEntry, fi fs.FileInfo) bool {
+	switch {
+	case d.Type()&fs.ModeSymlink != 0 && paths.SameFile(f, dest):
+		// The profile's link already reaches this very entry in the store:
+		// only the link goes. Writing it at dest would loop onto itself.
+		tgt, _ := os.Readlink(f)
+		m.remove = append(m.remove, walked{f, fi, tgt})
+		return false
+	case linkGivesWay(dest, f):
+		// A carried session link gives way to the transcript it points
+		// at (or to anything, once it dangles), so the real file never
+		// stays behind (#173).
+		if os.Remove(dest) != nil {
+			m.ok = false
+			return false
+		}
+	case d.Type()&fs.ModeSymlink != 0:
+		// A link never overwrites a settled entry.
+		m.diverge = append(m.diverge, atWalk(f, fi))
+		return false
+	case resolved(dest) == resolved(f):
+		// #185: the store path reaches this very file through a link on a
+		// parent dir, so it is never a removable duplicate.
+		m.ok = false
+		return false
+	case sameContent(dest, f):
+		// The store already holds this very content; the profile's
+		// copy is a duplicate that can go once everything verifies.
+		m.remove = append(m.remove, walked{f, fi, ""})
+		return false
+	default:
+		m.diverge = append(m.diverge, atWalk(f, fi))
+		return false
+	}
+	return true
+}
+
+func (m *projectMigration) installProjectEntry(f, dest, rel, tgt string, d fs.DirEntry, fi fs.FileInfo) {
+	if tgt == "" || strings.HasPrefix(tgt, "/") {
+		// A regular file is copied and verified; an absolute link moves as
+		// a link with the target it already spells.
+		if tgt == "" {
+			if !d.Type().IsRegular() {
+				m.ok = false // a socket or device is never moved blindly
+				return
+			}
+			if copyVerified(f, dest) != nil {
+				m.ok = false
+				return
+			}
+		} else if resolved(tgt) == resolved(dest) {
+			// #185: the target was pruned from the store; writing it here
+			// would make a link to itself. Park it beside the profile.
+			m.diverge = append(m.diverge, atWalk(f, fi))
+			return
+		} else if os.Symlink(tgt, dest) != nil {
+			m.diverge = append(m.diverge, atWalk(f, fi)) // parked as a link, the merge goes on
+			return
+		}
+		m.remove = append(m.remove, walked{f, fi, tgt})
+		return
+	}
+	phys, found := m.projectLinkTarget(rel, tgt)
+	if !found {
+		m.diverge = append(m.diverge, atWalk(f, fi))
+		return
+	}
+	if os.Symlink(phys, dest) == nil {
+		m.remove = append(m.remove, walked{f, fi, tgt})
+	} else {
+		m.diverge = append(m.diverge, atWalk(f, fi)) // parked as a link, the merge goes on
+	}
+}
+
+func (m *projectMigration) projectLinkTarget(rel, tgt string) (string, bool) {
+	// The parent resolves physically (a link's `..` leaves the link target); the
+	// leaf stays unresolved so a link to a sibling link follows that sibling.
+	phys, leaf := m.root+"/"+zshH(rel)+"/"+tgt, ""
+	if !(tgt == "." || tgt == ".." || strings.HasSuffix(tgt, "/.") || strings.HasSuffix(tgt, "/..")) {
+		leaf, phys = "/"+zshT(phys), zshH(phys)
+	}
+	// A link dir moved earlier is retried in the store; a parent that resolves
+	// nowhere keeps its unresolvable tail as spelled, so the link dangles where it
+	// pointed rather than collapsing onto another file.
+	pdir, found := physDir(phys)
+	if !found {
+		pdir, found = physDir(m.to + "/" + strings.TrimPrefix(phys, m.root+"/"))
+	}
+	if !found {
+		pdir, found = physPrefix(phys)
+	}
+	if !found {
+		return "", false
+	}
+	phys = strings.TrimSuffix(pdir, "/") + leaf
+	if strings.HasPrefix(phys, m.root+"/") {
+		phys = m.to + "/" + strings.TrimPrefix(phys, m.root+"/")
+	}
+	return phys, true
+}
+
+func (m *projectMigration) parkDivergentProjects(from string, report func(string)) bool {
+	if len(m.diverge) > 0 {
 		bak := from + ".premigration." + strconv.Itoa(os.Getpid()) + "." + strconv.Itoa(rand.Intn(32768))
-		for _, w := range diverge {
+		for _, w := range m.diverge {
 			f := w.f
-			rel := strings.TrimPrefix(f, walk+"/")
+			rel := strings.TrimPrefix(f, m.walk+"/")
 			if paths.IsSymlink(f) {
 				// A link is parked as the link it is, its literal target kept;
 				// copyVerified would follow it.
@@ -207,26 +251,10 @@ func migrateProjects(from, to string, report func(string)) bool {
 			// The parked copy is verified; the original can go with the rest —
 			// but only as the walk saw it: a line that arrived while the park
 			// copy ran keeps the original for the next launch (#177, #185).
-			remove = append(remove, w)
+			m.remove = append(m.remove, w)
 		}
 	}
-	// The originals go only now that every file has verified, and only where
-	// nothing touched them since: a file a live session appended to, or a link
-	// that was replaced, stays for the next launch rather than losing what
-	// arrived after the copy (#177). The user's own store on another disk
-	// keeps every file.
-	for _, w := range remove {
-		if !ownStore && stillUnchanged(w) {
-			_ = os.Remove(w.f) // a refusal keeps the dir, and prune reports it
-		}
-	}
-	if ownStore {
-		return os.Remove(from) == nil
-	}
-	// Only dirs that are now empty go: anything left — a file that landed
-	// after the walk — keeps its dir, and the caller keeps the profile on
-	// that dir until a later launch migrates what arrived (#177).
-	return pruneEmpty(from)
+	return true
 }
 
 // atWalk is a divergent entry with the identity it had when the walk saw it:
@@ -306,59 +334,63 @@ func mergeParks(dir, store string, report func(string)) {
 		}
 		park := filepath.Join(dir, e.Name())
 		_ = filepath.WalkDir(park, func(f string, d fs.DirEntry, err error) error {
-			if err != nil {
-				report("could not read '" + f + "': it stays in its park")
-				return nil
-			}
-			if d.IsDir() {
-				return nil
-			}
-			rel := strings.TrimPrefix(f, park+"/")
-			dest := store + "/" + rel
-			kept := func(why string) error {
-				report("kept '" + rel + "' in '" + park + "': " + why)
-				return nil
-			}
-			clearDanglingParents(store, rel)
-			if paths.Lexists(dest) {
-				switch {
-				case d.Type()&fs.ModeSymlink != 0 && paths.SameFile(f, dest):
-					// The parked link already reaches this store entry: only it goes.
-					_ = os.Remove(f)
-					return nil
-				case linkGivesWay(dest, f):
-					if os.Remove(dest) != nil {
-						return kept("the shared store could not take it")
-					}
-				case resolved(dest) == resolved(f):
-					return kept("the shared store reaches this very file through a link")
-				case sameContent(dest, f):
-					_ = os.Remove(f)
-					return nil
-				default:
-					if _, err := statTarget(dest); err != nil {
-						return kept("the shared store could not be read")
-					}
-					return kept("the shared store already holds a different copy")
-				}
-			}
-			if os.MkdirAll(zshH(dest), 0o777) != nil {
-				return kept("the shared store could not take it")
-			}
-			if d.Type()&fs.ModeSymlink != 0 {
-				if t, err := os.Readlink(f); err != nil || os.Symlink(t, dest) != nil {
-					return kept("the shared store could not take it")
-				}
-				_ = os.Remove(f)
-				return nil
-			}
-			if !d.Type().IsRegular() || copyVerified(f, dest) != nil {
-				return kept("the shared store could not take it")
-			}
-			_ = os.Remove(f)
-			return nil
+			return mergeParkEntry(park, store, f, d, err, report)
 		})
 		// Only dirs left empty go: a sweep never deletes what its walk did not see.
 		pruneEmpty(park)
 	}
+}
+
+func mergeParkEntry(park, store, f string, d fs.DirEntry, err error, report func(string)) error {
+	if err != nil {
+		report("could not read '" + f + "': it stays in its park")
+		return nil
+	}
+	if d.IsDir() {
+		return nil
+	}
+	rel := strings.TrimPrefix(f, park+"/")
+	dest := store + "/" + rel
+	kept := func(why string) error {
+		report("kept '" + rel + "' in '" + park + "': " + why)
+		return nil
+	}
+	clearDanglingParents(store, rel)
+	if paths.Lexists(dest) {
+		switch {
+		case d.Type()&fs.ModeSymlink != 0 && paths.SameFile(f, dest):
+			// The parked link already reaches this store entry: only it goes.
+			_ = os.Remove(f)
+			return nil
+		case linkGivesWay(dest, f):
+			if os.Remove(dest) != nil {
+				return kept("the shared store could not take it")
+			}
+		case resolved(dest) == resolved(f):
+			return kept("the shared store reaches this very file through a link")
+		case sameContent(dest, f):
+			_ = os.Remove(f)
+			return nil
+		default:
+			if _, err := statTarget(dest); err != nil {
+				return kept("the shared store could not be read")
+			}
+			return kept("the shared store already holds a different copy")
+		}
+	}
+	if os.MkdirAll(zshH(dest), 0o777) != nil {
+		return kept("the shared store could not take it")
+	}
+	if d.Type()&fs.ModeSymlink != 0 {
+		if t, err := os.Readlink(f); err != nil || os.Symlink(t, dest) != nil {
+			return kept("the shared store could not take it")
+		}
+		_ = os.Remove(f)
+		return nil
+	}
+	if !d.Type().IsRegular() || copyVerified(f, dest) != nil {
+		return kept("the shared store could not take it")
+	}
+	_ = os.Remove(f)
+	return nil
 }

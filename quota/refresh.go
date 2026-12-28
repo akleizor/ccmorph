@@ -11,13 +11,14 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func refreshConfig(dir string) string {
 	confPath := filepath.Join(filepath.Dir(filepath.Dir(dir)), filepath.Base(dir)+".conf")
 	return fmt.Sprintf("host: \"127.0.0.1\"\nport: 0\nauth-dir: %q\napi-keys:\n  - \"unused\"\n", dir) +
-		util.ClipProxyLine(util.ProviderProxy(confPath))
+		bridge.ClipProxyLine(bridge.ProviderProxy(confPath))
 }
 
 // refreshAuthDir runs cliproxyapi's one-shot refresh on a profile's auth dir:

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
 	"os"
 	"path/filepath"
@@ -149,8 +151,8 @@ func (l *launcher) rm(args []string) int {
 	} else if err != nil {
 		l.err("kept " + live + ": " + err.Error())
 	}
-	util.EvictDaemonProfile(l.dir, name)
-	for _, p := range append(util.BridgeFiles(filepath.Join(l.dir, "auth"), name), util.AdapterFiles(filepath.Join(l.dir, "auth"), name)...) {
+	daemonclient.EvictDaemonProfile(l.dir, name)
+	for _, p := range append(bridge.BridgeFiles(filepath.Join(l.dir, "auth"), name), util.AdapterFiles(filepath.Join(l.dir, "auth"), name)...) {
 		os.Remove(p)
 	}
 	// The clear reads the active file's own content, not l.active(): that read

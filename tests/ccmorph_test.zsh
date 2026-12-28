@@ -12058,6 +12058,7 @@ install_model_window() {
   # anything unstubbed runs in the real compiled core.
   printf '%s\n' '#!/bin/sh' \
     'sub=$1; shift; here=$(dirname "$0"); stub=$sub' \
+    '[ "$sub" = daemon ] && exec python3 "'"$REPO_ROOT"'/tests/fake_daemon.py" "$0" "'"$REPO_ROOT"'/libexec/ccmorph-core" "$@"' \
     '[ "$sub" = adapter ] && stub=ccmorph-adapter' \
     '[ -x "$here/$stub" ] && exec "$here/$stub" "$@"' \
     "exec '$REPO_ROOT/libexec/ccmorph-core' \"\$sub\" \"\$@\"" \

@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
 	"os"
 	"path/filepath"
@@ -286,7 +287,7 @@ func (l *launcher) sessionCurrent(relay string) (string, util.ProcTable) {
 	var table util.ProcTable // one read, when the first question needs it
 	current := ""
 	if n, err := strconv.Atoi(relayPID); err == nil {
-		current = util.DaemonSessionProfile(l.dir, n)
+		current = daemonclient.DaemonSessionProfile(l.dir, n)
 		if current == "" {
 			table = util.ProcessTable()
 			current = util.SessionAdapter(table, n)

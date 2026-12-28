@@ -11,19 +11,19 @@ import (
 	"syscall"
 
 	"github.com/akleizor/ccmorph/agyadapter"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/agymodel"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 // make shim and make dist inject the release from cli/version.go without linking cli.
-var version = util.DevelopmentVersion
-
-func init() { util.SetCoreVersion(version) }
+var version = bridge.DevelopmentVersion
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	bridge.SetCoreVersion(version)
 	if len(args) > 0 {
 		switch args[0] {
 		case "serve":
@@ -39,7 +39,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 				return 2
 			}
 			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-			models, err := util.AgyModels(ctx, *bin)
+			models, err := agymodel.AgyModels(ctx, *bin)
 			stop()
 			if err != nil || len(models) == 0 {
 				return 1

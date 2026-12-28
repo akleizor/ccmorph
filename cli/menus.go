@@ -11,6 +11,7 @@ import (
 
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 // profileDesc is one profile as every surface that describes it shows it: the
@@ -111,7 +112,7 @@ func (l *launcher) describeProfiles(active string, types []string, accept func(m
 			// Name the bridge binary generically via BridgeDriver so any provider
 			// with multiple bridge options (or any future CLI driver) reads clearly
 			// in `list` and every profile picker.
-			driver := util.BridgeDriverForIn(l.dir, f["provider"])
+			driver := bridge.BridgeDriverForIn(l.dir, f["provider"])
 			if driver.DisplayName != "" {
 				d.kind = driver.DisplayName
 			}

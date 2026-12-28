@@ -81,6 +81,12 @@ func (l *launcher) verb(args []string) int {
 		return l.sessions(args[1:])
 	case "reload":
 		return l.reload(args[1:])
+	}
+	return auxiliaryVerb(l, args)
+}
+
+func auxiliaryVerb(l *launcher, args []string) int {
+	switch args[0] {
 	case "_slash_prompt":
 		// The plugin's UserPromptSubmit hook (#1118). Hidden, like hop's
 		// --slash flag: never in help, usage or a public manifest.

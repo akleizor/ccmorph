@@ -161,7 +161,7 @@ func TestGCReapsWhatAKilledLaunchLeaves(t *testing.T) {
 	os.Chtimes(claudeView, ancient, ancient)
 	os.Chtimes(scriptView, ancient, ancient)
 	os.Chtimes(noOwner, ancient, ancient)
-	GCStale(state, filepath.Join(root, "profiles"), tmp)
+	GCStale(state, filepath.Join(root, "profiles"), tmp, nil)
 	for _, f := range []string{mine, young, fresh, claudeView, scriptView,
 		youngView, noOwner, skewedView, legacyView} {
 		if _, err := os.Stat(f); err != nil {
@@ -213,7 +213,7 @@ func TestGCReapsAStaleSessionEndRecord(t *testing.T) {
 		os.WriteFile(f, []byte("sid-285"), 0o600)
 	}
 	os.Chtimes(stale, past, past)
-	GCStale(state, filepath.Join(root, "profiles"), tmp)
+	GCStale(state, filepath.Join(root, "profiles"), tmp, nil)
 	if _, err := os.Stat(fresh); err != nil {
 		t.Fatalf("%s must stay: its launcher has yet to read it", fresh)
 	}
@@ -261,7 +261,7 @@ func TestGCStaleSweepsUnderABracketedRoot(t *testing.T) {
 	if err := os.Chtimes(staleOverlay, longAgo, longAgo); err != nil {
 		t.Fatal(err)
 	}
-	GCStale(state, profiles, tmp)
+	GCStale(state, profiles, tmp, nil)
 	if _, err := os.Stat(deadRelay); err == nil {
 		t.Error("the dead launcher's relay survived under a root holding `[`")
 	}

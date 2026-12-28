@@ -15,51 +15,51 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
-// sharedDaemon is the record basename and the users lock for one acquisition.
+// SharedDaemon is the record basename and the users lock for one acquisition.
 // The bridge and adapter supply their own record fields and stop policy.
-type sharedDaemon struct {
-	state string
-	users *os.File
+type SharedDaemon struct {
+	State string
+	Users *os.File
 }
 
-func (d sharedDaemon) mutexPath() string { return d.state + ".lock" }
-func (d sharedDaemon) usersPath() string { return d.state + ".users" }
+func (d SharedDaemon) MutexPath() string { return d.State + ".lock" }
+func (d SharedDaemon) UsersPath() string { return d.State + ".users" }
 
-// acquire takes the mutex first, then the users lock. The caller closes any
+// Acquire takes the mutex first, then the users lock. The caller closes any
 // returned mutex, even if the users lock fails. A bridge samples existing
 // holders before taking its own shared lock.
-func (d sharedDaemon) acquire(checkHolders bool) (mu, users *os.File, held bool, err error) {
-	mu, err = lockFile(d.mutexPath(), syscall.LOCK_EX)
+func (d SharedDaemon) Acquire(checkHolders bool) (mu, users *os.File, held bool, err error) {
+	mu, err = LockFile(d.MutexPath(), syscall.LOCK_EX)
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("could not lock %s: %w", d.mutexPath(), err)
+		return nil, nil, false, fmt.Errorf("could not lock %s: %w", d.MutexPath(), err)
 	}
-	held = checkHolders && othersHold(d.usersPath())
-	users, err = lockFile(d.usersPath(), syscall.LOCK_SH)
+	held = checkHolders && OthersHold(d.UsersPath())
+	users, err = LockFile(d.UsersPath(), syscall.LOCK_SH)
 	if err != nil {
-		return mu, nil, false, fmt.Errorf("could not lock %s: %w", d.usersPath(), err)
+		return mu, nil, false, fmt.Errorf("could not lock %s: %w", d.UsersPath(), err)
 	}
 	return mu, users, held, nil
 }
 
-func (d sharedDaemon) readRecord() (string, error) {
-	raw, err := os.ReadFile(d.state)
+func (d SharedDaemon) ReadRecord() (string, error) {
+	raw, err := os.ReadFile(d.State)
 	return string(raw), err
 }
 
-// writeRecord publishes the caller's fields under the start/stop mutex.
-func (d sharedDaemon) writeRecord(fields ...string) error {
-	return os.WriteFile(d.state, []byte(strings.Join(fields, " ")), 0o600)
+// WriteRecord publishes the caller's fields under the start/stop mutex.
+func (d SharedDaemon) WriteRecord(fields ...string) error {
+	return os.WriteFile(d.State, []byte(strings.Join(fields, " ")), 0o600)
 }
 
-// release ends the users lock, drops any session marker, then runs last only
+// Release ends the users lock, drops any session marker, then runs last only
 // with exclusive access to the same users inode. A deleted profile's mutex
 // must not be recreated, but its old daemon can still be stopped.
-func (d *sharedDaemon) release(endMarker, last func()) {
-	if f, err := os.OpenFile(d.mutexPath(), os.O_RDWR, 0); err == nil {
+func (d *SharedDaemon) Release(endMarker, last func()) {
+	if f, err := os.OpenFile(d.MutexPath(), os.O_RDWR, 0); err == nil {
 		flockFile(int(f.Fd()), syscall.LOCK_EX)
 		defer f.Close()
 	}
-	fd := int(d.users.Fd())
+	fd := int(d.Users.Fd())
 	flockFile(fd, syscall.LOCK_UN)
 	if endMarker != nil {
 		endMarker()
@@ -67,27 +67,18 @@ func (d *sharedDaemon) release(endMarker, last func()) {
 	if flockFile(fd, syscall.LOCK_EX|syscall.LOCK_NB) == nil {
 		last()
 	}
-	d.users.Close()
-	d.users = nil
+	d.Users.Close()
+	d.Users = nil
 }
 
-// ownedDaemon distinguishes a non-owner or dead PID from an unreadable PID
-// that might still own the daemon.
-func ownedDaemon(pid int, match func([]string) bool) (yours, known bool) {
-	if pid <= 0 {
-		return false, true
-	}
-	if argv, ok := argvOfPID(pid); ok {
-		return match(argv), true
-	}
-	return false, proc.Probe(pid) == proc.Gone
+// ArgvOf reads pid's argv with its argument boundaries from the kernel.
+func ArgvOf(pid int) ([]string, bool) { return argvOf(pid) }
+
+func LockFile(path string, how int) (*os.File, error) {
+	return OpenLockedFile(path, os.O_CREATE|os.O_RDWR, how)
 }
 
-func lockFile(path string, how int) (*os.File, error) {
-	return openLockedFile(path, os.O_CREATE|os.O_RDWR, how)
-}
-
-func openLockedFile(path string, flags, how int) (*os.File, error) {
+func OpenLockedFile(path string, flags, how int) (*os.File, error) {
 	f, err := os.OpenFile(path, flags, 0o600)
 	if err != nil {
 		return nil, err
@@ -114,12 +105,12 @@ func flockFile(fd, how int) error {
 	}
 }
 
-// othersHold is whether a session other than this one still holds the users
+// OthersHold is whether a session other than this one still holds the users
 // lock. Call it under the mutex and before taking this session's own shared
 // lock: flock is per open file, so our lock would answer yes. A lock file that
 // cannot be read is held: doubt cannot justify stopping or replacing a daemon.
-func othersHold(path string) bool {
-	f, err := lockFile(path, syscall.LOCK_EX|syscall.LOCK_NB)
+func OthersHold(path string) bool {
+	f, err := LockFile(path, syscall.LOCK_EX|syscall.LOCK_NB)
 	if err != nil {
 		return true
 	}
@@ -127,7 +118,7 @@ func othersHold(path string) bool {
 	return false
 }
 
-func sameFile(f *os.File, path string) bool {
+func SameFile(f *os.File, path string) bool {
 	if f == nil || path == "" {
 		return false
 	}
@@ -136,12 +127,7 @@ func sameFile(f *os.File, path string) bool {
 	return err1 == nil && err2 == nil && os.SameFile(fi1, fi2)
 }
 
-// argvOfPID reads the argv the ownership checks use; a test swaps in a reader
-// that cannot answer for a pid, as an unreadable table or a row without argv
-// does.
-var argvOfPID = argvOf
-
-func lockInstanceUsers(dir, path string) *os.File {
+func LockInstanceUsers(dir, path string) *os.File {
 	if path == "" {
 		return nil
 	}
@@ -149,7 +135,7 @@ func lockInstanceUsers(dir, path string) *os.File {
 	if err != nil || !fi.IsDir() {
 		return nil
 	}
-	f, _ := lockFile(path, syscall.LOCK_SH)
+	f, _ := LockFile(path, syscall.LOCK_SH)
 	return f
 }
 
@@ -213,7 +199,7 @@ func routeHold(args []string, in io.Reader, out, errw io.Writer) int {
 		fmt.Fprintln(errw, "usage: ccmorph-core util route-hold <users-file> ["+routeHoldExitStdin+" ["+routeHoldSubagent+"]]")
 		return 2
 	}
-	f, err := lockFile(args[0], syscall.LOCK_SH)
+	f, err := LockFile(args[0], syscall.LOCK_SH)
 	if err != nil {
 		return 1
 	}
@@ -221,7 +207,7 @@ func routeHold(args []string, in io.Reader, out, errw io.Writer) int {
 	// Optional per-bridge holder lock (passed via env so argv stays identical
 	// for #408/#1022 ownership checks).
 	path := os.Getenv("CCMORPH_BRIDGE_HOLDERS")
-	if ih := lockInstanceUsers(filepath.Dir(path), path); ih != nil {
+	if ih := LockInstanceUsers(filepath.Dir(path), path); ih != nil {
 		defer ih.Close()
 	}
 	fmt.Fprint(out, "1") // the hold has landed
@@ -262,7 +248,7 @@ func endHolder(pid int, users string, waitForUnlock bool) {
 	}
 	syscall.Kill(pid, syscall.SIGTERM)
 	for range 200 { // ~2s
-		if proc.Probe(pid) != proc.Alive || (waitForUnlock && !othersHold(users)) {
+		if proc.Probe(pid) != proc.Alive || (waitForUnlock && !OthersHold(users)) {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)

@@ -10,6 +10,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,7 +38,7 @@ func (l *launcher) triggerEnv(penv []string) (pct, maxout string, no1m bool) {
 		case "CLAUDE_CODE_MAX_OUTPUT_TOKENS":
 			maxout = engineInt(v)
 		case "CLAUDE_CODE_DISABLE_1M_CONTEXT":
-			no1m = util.EngineBool(v)
+			no1m = wire.EngineBool(v)
 		}
 	}
 	return
@@ -301,13 +302,13 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 	if len(advisories) > 0 {
 		launchEnv = append(launchEnv, [2]string{"CCMORPH_ADVISE", util.Advise("ccmorph: " + strings.Join(advisories, "; "))})
 	}
-	if task := strings.TrimSpace(os.Getenv("CCMORPH_TASK")); util.ValidTaskTag(task) {
+	if task := strings.TrimSpace(os.Getenv("CCMORPH_TASK")); wire.ValidTaskTag(task) {
 		launchEnv = append(launchEnv, [2]string{"_CCMORPH_USAGE_TASK", task})
 	}
-	if attempt := strings.TrimSpace(os.Getenv("CCMORPH_ATTEMPT")); util.ValidAttemptTag(attempt) {
+	if attempt := strings.TrimSpace(os.Getenv("CCMORPH_ATTEMPT")); wire.ValidAttemptTag(attempt) {
 		launchEnv = append(launchEnv, [2]string{"_CCMORPH_USAGE_ATTEMPT", attempt})
 	}
-	if parent := strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID")); util.ValidTaskTag(parent) {
+	if parent := strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID")); wire.ValidTaskTag(parent) {
 		launchEnv = append(launchEnv, [2]string{"_CCMORPH_USAGE_PARENT", parent})
 	}
 	for _, kv := range launchEnv {

@@ -16,7 +16,7 @@ import (
 
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quota"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/agymodel"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -136,14 +136,14 @@ var routing = regexp.MustCompile(`:[^:/\\]+$`)
 var dateSuffix = regexp.MustCompile(`[-_.](\d{8}|\d{4})$`)
 
 func base(m string) string {
-	v, _ := util.StripAgyEffortSuffix(modelid.TrimWindowMarker(m))
+	v, _ := agymodel.StripAgyEffortSuffix(modelid.TrimWindowMarker(m))
 	return strings.ToLower(v)
 }
 func lookupBase(m string) string {
 	v := modelid.TrimWindowMarker(m)
 	for {
 		prev := v
-		v, _ = util.StripAgyEffortSuffix(v)
+		v, _ = agymodel.StripAgyEffortSuffix(v)
 		v = precision.ReplaceAllString(v, "")
 		v = routing.ReplaceAllString(v, "")
 		if v == prev {
@@ -413,7 +413,7 @@ func position(order []string, v string) int {
 	return len(order) + 2
 }
 func effortRank(m, want string) int {
-	_, e, ok := util.SplitAgyEffortSuffix(m)
+	_, e, ok := agymodel.SplitAgyEffortSuffix(m)
 	if !ok {
 		return 1
 	}

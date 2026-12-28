@@ -1,4 +1,4 @@
-package util
+package bridge
 
 import (
 	"bytes"
@@ -134,7 +134,7 @@ func (s ExternalDriverSpec) valid(provider string) bool {
 		return false
 	}
 	if !keyName.MatchString(s.KeyEnv) || s.KeyEnv == "PATH" || s.KeyEnv == "HOME" ||
-		strings.HasPrefix(s.KeyEnv, "LD_") || strings.HasPrefix(s.KeyEnv, "DYLD_") || reservedChildKey(s.KeyEnv) {
+		strings.HasPrefix(s.KeyEnv, "LD_") || strings.HasPrefix(s.KeyEnv, "DYLD_") || profile.ReservedChildKey(s.KeyEnv) {
 		return false
 	}
 	if !strings.HasPrefix(s.HealthPath, "/") || strings.Contains(s.HealthPath, "..") || strings.ContainsAny(s.HealthPath, "?#\x00\r\n") {
@@ -197,7 +197,7 @@ func (s *ExternalDriverSpec) driver() BridgeDriver {
 		// Give the driver a chance to reap helpers in separate process groups.
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 		cmd.WaitDelay = 5 * time.Second
-		cmd.Env = ChildEnv(os.Environ(), nil, s.EnvPrefixes)
+		cmd.Env = profile.ChildEnv(os.Environ(), nil, s.EnvPrefixes)
 		return cmd.Run() == nil
 	}
 	// Match the executable and static argv before using the scratch operand as
@@ -268,7 +268,7 @@ func startExternalBridge(d BridgeDriver, l bridgeLaunch) int {
 		args[i] = replace.Replace(arg)
 	}
 	cmd := exec.Command(bin, args...)
-	cmd.Env = ChildEnv(os.Environ(), nil, s.EnvPrefixes)
+	cmd.Env = profile.ChildEnv(os.Environ(), nil, s.EnvPrefixes)
 	// A legacy system-prompt opt-in maps only into a declared driver namespace.
 	for _, prefix := range s.EnvPrefixes {
 		name := prefix + "SYSTEM_PROMPT"

@@ -7,11 +7,12 @@ import (
 
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
-func startPaidForwarder(base, proxy, key string, env map[string]string, budget *util.TicketBudget) (string, error) {
-	addr, stop, err := startPaidForwarderOwned(base, proxy, key, env, budget)
+func startPaidForwarder(base, proxy, key string, env map[string]string, tb *budget.TicketBudget) (string, error) {
+	addr, stop, err := startPaidForwarderOwned(base, proxy, key, env, tb)
 	if err != nil {
 		return "", err
 	}
@@ -19,13 +20,13 @@ func startPaidForwarder(base, proxy, key string, env map[string]string, budget *
 	return addr, nil
 }
 
-func startPaidForwarderOwned(base, proxy, key string, env map[string]string, budget *util.TicketBudget) (string, func(), error) {
-	stall, err := util.EnvSeconds(shimGetenv(env), "CCMORPH_STALL_TIMEOUT", 0)
+func startPaidForwarderOwned(base, proxy, key string, env map[string]string, tb *budget.TicketBudget) (string, func(), error) {
+	stall, err := wire.EnvSeconds(shimGetenv(env), "CCMORPH_STALL_TIMEOUT", 0)
 	if err != nil {
 		return "", nil, err
 	}
 	handler, err := shim.PaidForwarder(base, key, netroute.Parse(proxy), stall,
-		shim.NewLaunchAllowance(budget))
+		shim.NewLaunchAllowance(tb))
 	if err != nil {
 		return "", nil, err
 	}

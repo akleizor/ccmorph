@@ -3,11 +3,11 @@ package cli
 import (
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 func providerLabel(dir, p string) string {
-	if driver := util.BridgeDriverForIn(dir, p); driver.DisplayName != "" {
+	if driver := bridge.BridgeDriverForIn(dir, p); driver.DisplayName != "" {
 		return driver.DisplayName
 	}
 	return profile.ProviderName(p)

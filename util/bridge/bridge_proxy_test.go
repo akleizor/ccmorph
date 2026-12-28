@@ -1,4 +1,4 @@
-package util
+package bridge
 
 import (
 	"os"
@@ -136,7 +136,7 @@ func TestAcquireBridgeReplacesIdleBridgeWhenProxyChanges(t *testing.T) {
 		t.Fatalf("first acquire: ok=%v err=%v starts=%d", ok, err, starts)
 	}
 	// Release the shared users lock without stopping the bridge so it stays idle.
-	b1.users.Close()
+	b1.Users.Close()
 	if b1.instanceUsers != nil {
 		b1.instanceUsers.Close()
 	}

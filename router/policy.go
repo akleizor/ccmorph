@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/akleizor/ccmorph/quota"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/agymodel"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -54,7 +54,7 @@ func (o Option) matches(m string) bool {
 	return o.Model == m
 }
 func (o Option) blocked(list []string, fragment bool) bool {
-	base, _ := util.StripAgyEffortSuffix(o.Model)
+	base, _ := agymodel.StripAgyEffortSuffix(o.Model)
 	for _, v := range list {
 		if v == "" {
 			continue

@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 // requireBridgeLoopback skips a test whose subject must bind a loopback port,
@@ -83,9 +83,10 @@ func TestBridgeRenderVersionGate(t *testing.T) {
 			}
 			auth := filepath.Join(dir, "auth")
 			os.MkdirAll(auth, 0o700)
+			bridge.SetGatewayHooks(GatewayHooks())
 			var out, errw bytes.Buffer
 			// The stub exits once it holds its config, so bridge-start reports a death.
-			rc := util.Main([]string{"bridge-start", "p", bin, auth, filepath.Join(dir, "log")}, nil, &out, &errw)
+			rc := bridge.BridgeStartVerb([]string{"p", bin, auth, filepath.Join(dir, "log")}, nil, &out, &errw)
 			if rc != 1 || !strings.Contains(errw.String(), "exited before becoming ready") {
 				t.Fatalf("rc=%d err=%q, want the stub's exit reported", rc, errw.String())
 			}
@@ -196,8 +197,9 @@ func TestBridgeStartRendersProxyURL(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			bridge.SetGatewayHooks(GatewayHooks())
 			var out, errw bytes.Buffer
-			rc := util.Main([]string{"bridge-start", "codex", bin, auth, filepath.Join(root, "log")}, nil, &out, &errw)
+			rc := bridge.BridgeStartVerb([]string{"codex", bin, auth, filepath.Join(root, "log")}, nil, &out, &errw)
 			if rc != 1 {
 				t.Fatalf("rc=%d err=%q", rc, errw.String())
 			}

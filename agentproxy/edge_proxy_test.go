@@ -24,7 +24,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/ordjson"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 )
 
 type syncBuf struct {
@@ -768,8 +768,8 @@ func TestARequestNeverTakesAnotherEdgesHandoff(t *testing.T) {
 // fixture expects, and an inherited RC_DAEMON_CORE moves a plain-edge
 // fixture onto the daemon branch entirely.
 var everyEdgeMainEnv = append([]string{
-	util.RemainingBudgetEnv, util.MaxAttemptBudgetEnv,
-	util.MeteredBudgetEnv, util.MeteredReserveEnv,
+	budget.RemainingBudgetEnv, budget.MaxAttemptBudgetEnv,
+	budget.MeteredBudgetEnv, budget.MeteredReserveEnv,
 },
 	"RC_DAEMON_CORE", "RC_DAEMON_STATE", "RC_DAEMON_PROFILES", "RC_DAEMON_LEASE",
 	"RC_UPSTREAM", "RC_KEY_FILE", "RC_PARENT_PID", "RC_PARENT_STARTED",
@@ -818,7 +818,7 @@ func TestEdgeMainFixtureEnvCoversEveryEdgeMainRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(src)
-	if !strings.Contains(text, "util.ParseTicketBudget(") {
+	if !strings.Contains(text, "budget.ParseTicketBudget(") {
 		t.Fatal("edgemain.go no longer parses the ticket budget the way everyEdgeMainEnv assumes — update the list and this test together")
 	}
 	owned := map[string]bool{}
@@ -942,8 +942,8 @@ func TestEdgeProxyConsumesTheKeyEvenWhenItCannotStart(t *testing.T) {
 // configuration this fixture leaves incomplete on purpose). The pollution is
 // embedded, so a clean CI proves the isolation too.
 func TestEdgeMainLeaseValidationIgnoresTheCallersTicketBudget(t *testing.T) {
-	t.Setenv(util.RemainingBudgetEnv, "1000000")
-	t.Setenv(util.MaxAttemptBudgetEnv, "500000")
+	t.Setenv(budget.RemainingBudgetEnv, "1000000")
+	t.Setenv(budget.MaxAttemptBudgetEnv, "500000")
 	t.Setenv("RC_TIERS", "not-json")
 	t.Setenv("RC_MODEL_MAP", "not-json")
 	t.Setenv("RC_PARENT_PID", "not-a-pid")

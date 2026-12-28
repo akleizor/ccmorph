@@ -1,4 +1,4 @@
-package util
+package bridge
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -160,7 +161,7 @@ func (d BridgeDriver) CheckPrereq(dir, name string) (path, refusal string) {
 // from its own argv; never use the current profile to authorize retirement.
 func driverForArgvIn(stateDir string, argv []string) BridgeDriver {
 	// A pre-extraction daemon can still have active holders after an upgrade.
-	if len(argv) >= 2 && argv[1] == agyServe && isLauncherComm(filepath.Base(argv[0])) {
+	if len(argv) >= 2 && argv[1] == agyServe && util.IsLauncherComm(filepath.Base(argv[0])) {
 		d := BridgeDriverFor(strings.TrimSuffix(agyServe, "-serve"))
 		d.external = nil
 		d.CoreStamped = true

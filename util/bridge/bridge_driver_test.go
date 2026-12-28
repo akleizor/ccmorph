@@ -1,4 +1,4 @@
-package util
+package bridge
 
 import (
 	"os"
@@ -8,6 +8,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/akleizor/ccmorph/util"
 )
 
 func TestBridgeDriverCapabilities(t *testing.T) {
@@ -86,7 +88,7 @@ func TestAcquireBridgeKeepsHeldAgyBridgeWithMissingScratch(t *testing.T) {
 	probeAgyCore = func(string) (string, bool) { return "0.6.37|1|abc", true }
 
 	// Session A holds .users: Session B must join oldPID, NOT supersede it.
-	holder, err := lockFile(files[2], syscall.LOCK_SH)
+	holder, err := util.LockFile(files[2], syscall.LOCK_SH)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +121,7 @@ func TestAcquireBridgeKeepsHeldAgyBridgeWithMissingScratch(t *testing.T) {
 	if started != 1 || b2.PID != "99998" {
 		t.Fatalf("idle acquire did not replace vanished-scratch bridge: started=%d pid=%s", started, b2.PID)
 	}
-	b2.users.Close()
+	b2.Users.Close()
 }
 
 func TestAcquireBridgeHandlesProviderDriverChange(t *testing.T) {
@@ -144,7 +146,7 @@ func TestAcquireBridgeHandlesProviderDriverChange(t *testing.T) {
 	probeBridge = func(string, string) bool { return true }
 
 	// While held by another session, refuse cleanly instead of joining the wrong daemon.
-	holder, err := lockFile(files[2], syscall.LOCK_SH)
+	holder, err := util.LockFile(files[2], syscall.LOCK_SH)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,18 +172,18 @@ func TestAcquireBridgeHandlesProviderDriverChange(t *testing.T) {
 	if err != nil || !ok || started != 1 || b.PID != "99997" {
 		t.Fatalf("idle driver-change acquire: ok=%t err=%v started=%d pid=%v", ok, err, started, b)
 	}
-	b.users.Close()
+	b.Users.Close()
 }
 
 func TestBridgeDriverBoundary(t *testing.T) {
 	literal := regexp.MustCompile("[\"'`]agy(-serve)?[\"'`]")
 	for _, path := range []string{
 		"shared_bridge.go",
-		"stale_gc.go",
-		"../cli/run.go",
-		"../cli/check.go",
-		"../cli/doctor.go",
-		"../addons/remote-control/ccmorph-rc",
+		"../stale_gc.go",
+		"../../cli/run.go",
+		"../../cli/check.go",
+		"../../cli/doctor.go",
+		"../../addons/remote-control/ccmorph-rc",
 	} {
 		src, err := os.ReadFile(path)
 		if err != nil {

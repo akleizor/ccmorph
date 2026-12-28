@@ -48,9 +48,11 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 	pidstate "github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // Timings, overridable for tests (the Python tests rewrote the constants in a
@@ -65,7 +67,7 @@ var (
 // unusable timeout keeps the documented default rather than stopping a launch.
 // Parsing and the range check belong to that owner (#770).
 func timeoutEnv(name string, def float64) time.Duration {
-	if d, err := util.EnvSeconds(os.Getenv, name, def); err == nil {
+	if d, err := wire.EnvSeconds(os.Getenv, name, def); err == nil {
 		return d
 	}
 	return time.Duration(def * float64(time.Second))
@@ -210,7 +212,7 @@ var runCommand = func(timeout time.Duration, cmd *exec.Cmd) (string, string, int
 // else: the `ccmorph _env` command, the profile name one argument of it.
 func profileEnv(profile string) map[string]string {
 	cmd := paths.Ccmorph(context.Background(), "_env", profile)
-	cmd.Env = util.WithoutTicketBudget(cmd.Environ())
+	cmd.Env = budget.WithoutTicketBudget(cmd.Environ())
 	out, errText, code := runCommand(90*time.Second, cmd)
 	if code != 0 {
 		die("ccmorph _env %s failed: %s", profile, strings.TrimSpace(errText))
@@ -246,7 +248,7 @@ func environWith(extra map[string]string) []string {
 	env := os.Environ()
 	out := make([]string, 0, len(env)+len(extra))
 	for _, kv := range env {
-		if strings.HasPrefix(kv, "CCMORPH_UPSTREAM_PROXY=") || util.IsTicketBudgetEnv(kv) {
+		if strings.HasPrefix(kv, "CCMORPH_UPSTREAM_PROXY=") || budget.IsTicketBudgetEnv(kv) {
 			continue
 		}
 		out = append(out, kv)
@@ -278,7 +280,7 @@ type cliArgs struct {
 	// resolved during startup
 	token       string
 	reserved    int // fd of the held --port, or -1
-	budget      *util.TicketBudget
+	budget      *budget.TicketBudget
 	probeFailed bool // --print-config only: classify failed, rows are the cache's (GH-592)
 }
 
@@ -457,12 +459,12 @@ func modelNames(usable []Row) []string {
 func adapterExtras(env map[string]string) map[string]string {
 	extras := map[string]string{}
 	for k, v := range env {
-		if strings.HasPrefix(k, "CCMORPH_") && !util.IsTicketBudgetEnv(k) {
+		if strings.HasPrefix(k, "CCMORPH_") && !budget.IsTicketBudgetEnv(k) {
 			extras[k] = v
 		}
 	}
 	if _, explicit := extras["CCMORPH_KEEP_ADVISOR"]; !explicit {
-		if v, ok := env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"]; ok && strings.TrimSpace(v) != "" && !util.EngineBool(v) {
+		if v, ok := env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"]; ok && strings.TrimSpace(v) != "" && !wire.EngineBool(v) {
 			extras["CCMORPH_KEEP_ADVISOR"] = "1"
 		}
 	}
@@ -714,8 +716,8 @@ func LaunchModel(model string, modelMap map[string]any) string {
 	return modelid.TrimWindowMarker(required)
 }
 
-func processBudget() (*util.TicketBudget, error) {
-	return util.ParseTicketBudget(os.LookupEnv)
+func processBudget() (*budget.TicketBudget, error) {
+	return budget.ParseTicketBudget(os.LookupEnv)
 }
 
 func guardedLaunch() bool {
@@ -1173,7 +1175,7 @@ func startExternalTranslator(conf, state string, guarded bool) (*proc, string) {
 	// terminal, which would steal keystrokes from Claude Code's TUI.
 	cmd := exec.Command(translator, translatorArgs...)
 	if guarded {
-		cmd.Env = util.WithoutTicketBudget(os.Environ())
+		cmd.Env = budget.WithoutTicketBudget(os.Environ())
 	}
 	cmd.Stdout, cmd.Stderr = logfile, logfile
 	child, err := start(cmd)

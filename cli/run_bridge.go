@@ -21,6 +21,7 @@ import (
 
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 // providerStartRefusal is why a profile's bridge cannot start at all, in the
@@ -92,15 +93,15 @@ func meteredSettingsForbidsEnv(k string) bool {
 }
 
 func bridgeRefusal(dir, name string) string {
-	return util.BridgeRefusal(dir, name)
+	return bridge.BridgeRefusal(dir, name)
 }
 
 // acquireBridge starts or joins the profile's shared bridge and holds this
 // caller's use of it until the returned bridge is released. It reads no
 // launcher state, so the agent proxy's goroutines may call it; the bridge's own
 // notices go to errw.
-func acquireBridge(dir, libexec, logPath, name string, errw io.Writer) (*util.SharedBridge, error) {
-	bin, why := util.BridgeDriverForConf(filepath.Join(dir, name+".conf")).CheckPrereq(dir, name)
+func acquireBridge(dir, libexec, logPath, name string, errw io.Writer) (*bridge.SharedBridge, error) {
+	bin, why := bridge.BridgeDriverForConf(filepath.Join(dir, name+".conf")).CheckPrereq(dir, name)
 	if why != "" {
 		return nil, errors.New(why)
 	}
@@ -128,12 +129,12 @@ func acquireBridge(dir, libexec, logPath, name string, errw io.Writer) (*util.Sh
 		}
 		return pid, port, key, tmp, true
 	}
-	b, ok, err := util.AcquireBridge(root, name, start)
+	b, ok, err := bridge.AcquireBridge(root, name, start)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		return nil, util.ErrBridgeNotStarted
+		return nil, bridge.ErrBridgeNotStarted
 	}
 	return b, nil
 }
@@ -148,7 +149,7 @@ func (l *launcher) providerStart(name string) bool {
 	}
 	l.logInit()
 	b, err := acquireBridge(l.dir, l.libexec, l.logOrNull(), name, os.Stderr)
-	if err != nil && !errors.Is(err, util.ErrBridgeNotStarted) {
+	if err != nil && !errors.Is(err, bridge.ErrBridgeNotStarted) {
 		l.err(err.Error())
 	}
 	if err != nil {
@@ -176,14 +177,14 @@ func (l *launcher) stopForeignBridge(name string, isProvider bool) {
 // retirement, would stop the bridge under a live route (#300). Ok is false
 // when the hold never lands: the route must then refuse, not run unprotected.
 func (l *launcher) routeHold(root, name string) (string, bool) {
-	users := util.BridgeFiles(root, name)[2]
+	users := bridge.BridgeFiles(root, name)[2]
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return "", false
 	}
 	defer pr.Close()
 	cmd := exec.Command(filepath.Join(l.libexec, "ccmorph-core"), "util", "route-hold", users)
-	if hp := util.BridgeHoldersPath(l.providerTD); hp != "" {
+	if hp := bridge.BridgeHoldersPath(l.providerTD); hp != "" {
 		cmd.Env = append(os.Environ(), "CCMORPH_BRIDGE_HOLDERS="+hp)
 	}
 	// The holder outlives this process by design, so it keeps none of the
@@ -217,7 +218,7 @@ func (l *launcher) providerStop() {
 		// No SharedBridge: the handle came from a route (_route_stop). Retire
 		// it — ending the route's hold first — without stopping a bridge a
 		// session of the profile still uses (#300).
-		util.RetireRoute(l.providerAuth, l.providerPID, l.providerTD, l.providerHolder)
+		bridge.RetireRoute(l.providerAuth, l.providerPID, l.providerTD, l.providerHolder)
 	}
 	l.providerPID, l.providerActive, l.providerPort, l.providerKey, l.providerTD, l.providerAuth, l.providerHolder = "", "", "", "", "", "", ""
 }

@@ -287,31 +287,39 @@ func (m *menuState) step(key int) (row menuRow, done, repaint bool, rc int) {
 				}
 			}
 		}
-		switch key {
-		case keyUp:
-			m.sel = max(m.sel-1, 0)
-		case keyDown:
-			m.sel = min(m.sel+1, len(m.rows)-1)
-		case keyHome:
-			m.sel = 0
-		case keyEnd:
-			m.sel = len(m.rows) - 1
-		}
-		if key <= keyUp && key >= keyEnd {
+		if m.move(key) {
 			return row, false, true, 0
 		}
 	}
 	if !m.numbered {
 		return row, false, true, 0
 	}
+	return row, false, m.edit(key, run), 0
+}
+
+func (m *menuState) move(key int) bool {
+	switch key {
+	case keyUp:
+		m.sel = max(m.sel-1, 0)
+	case keyDown:
+		m.sel = min(m.sel+1, len(m.rows)-1)
+	case keyHome:
+		m.sel = 0
+	case keyEnd:
+		m.sel = len(m.rows) - 1
+	}
+	return key <= keyUp && key >= keyEnd
+}
+
+func (m *menuState) edit(key int, run []byte) bool {
 	before := len(m.input)
 	if key >= 32 && key != 127 && before == 0 && len(run) > 0 {
 		m.input = append(run, byte(key))
-		return row, false, true, 0
+		return true
 	}
 	m.input = editKeyLine(m.input, key)
-	repaint = (before == 0) != (len(m.input) == 0) || key == 21 || key == 23
-	return row, false, m.sel >= 0 && repaint, 0
+	repaint := (before == 0) != (len(m.input) == 0) || key == 21 || key == 23
+	return m.sel >= 0 && repaint
 }
 
 // escape consumes the introducer shared by menus and the line editor. A
@@ -391,58 +399,7 @@ func (t uiTheme) pickKeys(prompt string, rows []menuRow, numbered, dumb bool) (s
 	} else {
 		fmt.Fprint(os.Stderr, "\033[?25l\033[?7l")
 	}
-	var picked menuRow
-	lines, promptLines, rc, repaint := 0, 0, 0, true
-	v := t.measureMenu(rows, numbered, false)
-	for {
-		if repaint {
-			if lines > 0 {
-				if numbered {
-					fmt.Fprintln(os.Stderr)
-					if !dumb {
-						eraseLines(lines + promptLines)
-					}
-				} else {
-					fmt.Fprintf(os.Stderr, "\033[%dA\r", lines)
-				}
-			}
-			if numbered && lines > 0 {
-				v = t.measureMenu(m.rows, true, m.note != "")
-			}
-			lines, promptLines = t.paintMenu(prompt, &m, v, dumb)
-		}
-		before := m.input
-		key, status := k.menuKey(sigs, winch)
-		if status != 0 {
-			rc = status
-			if numbered {
-				switch status {
-				case sigRC(syscall.SIGHUP):
-					rc = uiInputEnded
-				case uiInputEnded:
-				default:
-					rc = 1
-				}
-			}
-			break
-		}
-		if key == keyResize && !numbered {
-			v = t.measureMenu(m.rows, false, false)
-		}
-		var done bool
-		picked, done, repaint, rc = m.step(key)
-		if done {
-			break
-		}
-		if numbered && key != '\r' && key != '\n' && (!repaint || len(m.input) < len(before)) {
-			echoEdit(os.Stderr, before, m.input)
-			if !dumb {
-				_, columns := termSize()
-				promptLines = 2 + typedLines(cells(string(m.input)), columns)
-			}
-		}
-
-	}
+	picked, rc, lines, promptLines := t.runKeyMenu(prompt, &m, k, sigs, winch, dumb)
 	if !numbered {
 		restore()
 		restore = nil
@@ -464,6 +421,66 @@ func (t uiTheme) pickKeys(prompt string, rows []menuRow, numbered, dumb bool) (s
 		t.receipt(prompt, rowID(picked.text))
 	}
 	return picked.id, 0, true
+}
+
+func (t uiTheme) runKeyMenu(prompt string, m *menuState, k *keys, sigs, winch <-chan os.Signal, dumb bool) (picked menuRow, rc, lines, promptLines int) {
+	v := t.measureMenu(m.rows, m.numbered, false)
+	repaint := true
+	for {
+		if repaint {
+			v = t.prepareMenuRepaint(m, v, dumb, lines, promptLines)
+			lines, promptLines = t.paintMenu(prompt, m, v, dumb)
+		}
+		before := m.input
+		key, status := k.menuKey(sigs, winch)
+		if status != 0 {
+			return menuRow{}, keyMenuStatus(status, m.numbered), lines, promptLines
+		}
+		if key == keyResize && !m.numbered {
+			v = t.measureMenu(m.rows, false, false)
+		}
+		var done bool
+		picked, done, repaint, rc = m.step(key)
+		if done {
+			return picked, rc, lines, promptLines
+		}
+		if m.numbered && key != '\r' && key != '\n' && (!repaint || len(m.input) < len(before)) {
+			echoEdit(os.Stderr, before, m.input)
+			if !dumb {
+				_, columns := termSize()
+				promptLines = 2 + typedLines(cells(string(m.input)), columns)
+			}
+		}
+	}
+}
+
+func (t uiTheme) prepareMenuRepaint(m *menuState, v menuLayout, dumb bool, lines, promptLines int) menuLayout {
+	if lines <= 0 {
+		return v
+	}
+	if !m.numbered {
+		fmt.Fprintf(os.Stderr, "\033[%dA\r", lines)
+		return v
+	}
+	fmt.Fprintln(os.Stderr)
+	if !dumb {
+		eraseLines(lines + promptLines)
+	}
+	return t.measureMenu(m.rows, true, m.note != "")
+}
+
+func keyMenuStatus(status int, numbered bool) int {
+	if !numbered {
+		return status
+	}
+	switch status {
+	case sigRC(syscall.SIGHUP):
+		return uiInputEnded
+	case uiInputEnded:
+		return status
+	default:
+		return 1
+	}
 }
 
 // moreLine is one edge of a native menu's window: how many rows sit beyond it.

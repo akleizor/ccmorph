@@ -13,7 +13,9 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // context is `ccmorph models context <profile> <model> [tokens|auto]`.
@@ -161,7 +163,7 @@ func (l *launcher) contextUnlisted(name, want string, f map[string]string) bool 
 // stdin, never in argv.
 func (l *launcher) quota(args []string) int {
 	if len(args) >= 2 && args[0] == "spend" && args[1] == "--task" {
-		if len(args) < 3 || len(args) > 4 || !util.ValidTaskTag(args[2]) || strings.HasPrefix(args[2], "--") || (len(args) == 4 && args[3] != "--json") {
+		if len(args) < 3 || len(args) > 4 || !wire.ValidTaskTag(args[2]) || strings.HasPrefix(args[2], "--") || (len(args) == 4 && args[3] != "--json") {
 			l.err("usage: ccmorph quota spend --task ID [--json]")
 			return 2
 		}
@@ -262,7 +264,7 @@ func (l *launcher) quotaInputWith(names []string, loaded []confMemo) string {
 			row(n, "token", dir, f["token"])
 		case "provider":
 			provider := f["provider"]
-			driver := util.BridgeDriverForIn(l.dir, provider)
+			driver := bridge.BridgeDriverForIn(l.dir, provider)
 			switch {
 			case driver.QuotaCommand != "":
 				row(n, provider, driver.QuotaCommand, "")

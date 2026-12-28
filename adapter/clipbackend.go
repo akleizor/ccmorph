@@ -1,15 +1,15 @@
 package adapter
 
-import "github.com/akleizor/ccmorph/util"
+import "github.com/akleizor/ccmorph/util/bridge"
 
-// init hands util's generic bridge lifecycle the cliproxyapi backend facts this
-// tier owns: the version banner reader and the install step. util is imported by
-// every engine package and must not import adapter (.go-arch-lint.yml,
-// docs/ARCHITECTURE.md "Import boundaries"), so the dependency is inverted here.
-func init() {
-	util.RegisterGateway(util.GatewayHooks{
+// GatewayHooks returns the cliproxyapi backend facts this tier owns: the
+// version banner reader and the install step. Callers install them explicitly
+// via bridge.SetGatewayHooks at process startup so util/bridge never imports
+// adapter (.go-arch-lint.yml, docs/ARCHITECTURE.md "Import boundaries").
+func GatewayHooks() bridge.GatewayHooks {
+	return bridge.GatewayHooks{
 		Banner:      ClipBanner,
 		Below:       BannerBelow,
 		InstallStep: ClipInstallStep,
-	})
+	}
 }

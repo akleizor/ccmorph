@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
@@ -35,7 +35,7 @@ type DaemonConfig struct {
 	Model        string
 }
 
-// lease is the subset of util.DaemonLease the edge needs; a nil lease means
+// lease is the subset of daemonclient.DaemonLease the edge needs; a nil lease means
 // no daemon is in use.
 type lease interface {
 	Dead() bool
@@ -202,9 +202,9 @@ func (e *Edge) daemonLease(profile, model string) (string, lease, error) {
 	if name == "" {
 		return "", nil, errors.New("daemon route profile is empty")
 	}
-	l, ok := util.AcquireDaemonLease(e.Daemon.Core, e.Daemon.StateDir, e.Daemon.Profiles, name, model, "subagent", e.Parent, e.Log)
+	l, ok := daemonclient.AcquireDaemonLease(e.Daemon.Core, e.Daemon.StateDir, e.Daemon.Profiles, name, model, "subagent", e.Parent, e.Log)
 	if !ok {
-		return "", nil, fmt.Errorf("daemon lease for %q failed (see %s)", name, util.DaemonLogPath(e.Daemon.StateDir))
+		return "", nil, fmt.Errorf("daemon lease for %q failed (see %s)", name, daemonclient.DaemonLogPath(e.Daemon.StateDir))
 	}
 	return "http://127.0.0.1:" + l.Port, l, nil
 }

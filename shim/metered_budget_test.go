@@ -11,11 +11,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 )
 
 func meter(balance, hold int64) *TicketAllowance {
-	return NewLaunchAllowance(&util.TicketBudget{Remaining: balance, Reserve: hold})
+	return NewLaunchAllowance(&budget.TicketBudget{Remaining: balance, Reserve: hold})
 }
 
 func TestMeteredGateway(t *testing.T) {

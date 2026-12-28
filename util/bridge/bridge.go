@@ -1,4 +1,6 @@
-package util
+// Package bridge owns managed provider bridge lifecycle, driver resolution, and
+// binary identity checks.
+package bridge
 
 import (
 	"context"
@@ -26,6 +28,7 @@ import (
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/netroute"
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -33,7 +36,7 @@ import (
 // run a provider profile's bridge on a loopback port with a fresh inbound key
 // and print PID=, PORT=, KEY= and TMPDIR= once it serves. The bridge is left
 // running; bridge-stop retires it.
-func bridgeStart(args []string, _ io.Reader, out, errw io.Writer) int {
+func BridgeStartVerb(args []string, _ io.Reader, out, errw io.Writer) int {
 	if len(args) != 4 {
 		return 2
 	}
@@ -415,7 +418,7 @@ func BridgeRecordedTmp(statePath string) (string, bool) {
 
 // ProviderOf returns the selected provider or the empty string for unreadable configs.
 func ProviderOf(confPath string) string {
-	fields, err := readConf(confPath)
+	_, fields, err := ctxwindow.ReadConf(confPath)
 	if err != nil {
 		return ""
 	}
@@ -440,7 +443,7 @@ var antigravityCatalogJSON []byte
 // JSON, so no pattern reads it.
 func antigravityOnly(authDir string) bool {
 	found := false
-	for _, p := range SignInFiles(authDir) {
+	for _, p := range util.SignInFiles(authDir) {
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			continue
@@ -595,7 +598,7 @@ func ProviderProxy(confPath string) string {
 		return ""
 	}
 	if confPath != "" {
-		if fields, err := readConf(confPath); err == nil {
+		if _, fields, err := ctxwindow.ReadConf(confPath); err == nil {
 			if raw := strings.TrimSpace(fields["env.CCMORPH_UPSTREAM_PROXY"]); raw != "" {
 				if strings.EqualFold(raw, "direct") || strings.EqualFold(raw, "none") {
 					return ""

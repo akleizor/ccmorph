@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"os"
 	"slices"
@@ -113,7 +114,7 @@ func (l *launcher) getSet(verb string, args []string) int {
 			out := map[string]any{"profile": name, "type": f["type"], "base_url": f["base_url"]}
 			if f["type"] == "provider" {
 				out["provider"] = f["provider"]
-				out["bridge"] = util.BridgeDriverForIn(l.dir, f["provider"]).DisplayBinary()
+				out["bridge"] = bridge.BridgeDriverForIn(l.dir, f["provider"]).DisplayBinary()
 			}
 			out["model"], _ = l.configStoreQ("get", name, "model")
 			out["effort"], _ = l.configStoreQ("get", name, "effort")

@@ -21,6 +21,7 @@ import (
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/translator"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -43,7 +44,7 @@ type InstanceOptions struct {
 	ProfileDirs string
 	Port        int
 	Token       string
-	Budget      *util.TicketBudget
+	Budget      *budget.TicketBudget
 	Logf        func(format string, args ...any)
 }
 
@@ -107,7 +108,7 @@ func shutdownServer(srv *http.Server) {
 	}
 }
 
-func (inst *Instance) bringUpTranslator(env map[string]string, budget *util.TicketBudget) error {
+func (inst *Instance) bringUpTranslator(env map[string]string, budget *budget.TicketBudget) error {
 	if budget != nil {
 		base, stop, err := startPaidForwarderOwned(inst.upstream, inst.upstreamProxy, inst.key, env, budget)
 		if err != nil {
@@ -163,7 +164,7 @@ func classifyInProcessContext(ctx context.Context, upstream, key, cacheFile, req
 	return classifyFn(ctx, upstream, key, cacheFile, required, true)
 }
 
-func classifyRefusal(profileName, required string, budget *util.TicketBudget, err error) error {
+func classifyRefusal(profileName, required string, budget *budget.TicketBudget, err error) error {
 	var refused refusingStatus
 	if errors.As(err, &refused) {
 		if refused.code == 401 || refused.code == 403 {
@@ -231,7 +232,7 @@ type routeSpec struct {
 	cacheFile     string
 }
 
-func prepareRouteSpec(profileName, model string, env map[string]string, pdirs string, budget *util.TicketBudget, mapModel bool) (routeSpec, error) {
+func prepareRouteSpec(profileName, model string, env map[string]string, pdirs string, budget *budget.TicketBudget, mapModel bool) (routeSpec, error) {
 	modelMap := map[string]any{}
 	if raw := env["CCMORPH_MODEL_MAP"]; raw != "" {
 		if err := json.Unmarshal([]byte(raw), &modelMap); err != nil {

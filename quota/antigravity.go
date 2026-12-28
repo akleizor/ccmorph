@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/agymodel"
 )
 
 // antigravityModelsURL is Antigravity's own model list, the one its IDE and
@@ -123,11 +123,11 @@ func antigravityModels(body []byte) (map[string]antigravityModel, error) {
 
 // antigravityCatalogue is the model list as the shared pool mapping reads it:
 // ids with the display names a pool's description spells out.
-func antigravityCatalogue(models map[string]antigravityModel) []util.AgyModel {
-	out := make([]util.AgyModel, 0, len(models))
+func antigravityCatalogue(models map[string]antigravityModel) []agymodel.AgyModel {
+	out := make([]agymodel.AgyModel, 0, len(models))
 	for id, m := range models {
 		if m.DisplayName != "" {
-			out = append(out, util.AgyModel{ID: id, Name: m.DisplayName})
+			out = append(out, agymodel.AgyModel{ID: id, Name: m.DisplayName})
 		}
 	}
 	return out
@@ -140,7 +140,7 @@ func antigravityCatalogue(models map[string]antigravityModel) []util.AgyModel {
 // served list does not have, fails the read with the shared judgement's own
 // reason rather than becoming a window over every model: an empty list means
 // the router paces the whole profile on one pool.
-func antigravitySummaryReading(body []byte, models []util.AgyModel) ([]Window, error) {
+func antigravitySummaryReading(body []byte, models []agymodel.AgyModel) ([]Window, error) {
 	var s struct {
 		Groups []struct {
 			DisplayName string `json:"displayName"`

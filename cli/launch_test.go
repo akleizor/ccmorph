@@ -21,9 +21,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -900,8 +903,12 @@ func TestMain(m *testing.M) {
 		}
 	}
 	if os.Getenv("CCMORPH_TEST_HOLD_USERS") != "" && len(os.Args) > 1 && os.Args[1] == "util" {
-		os.Exit(util.Main(os.Args[2:], os.Stdin, os.Stdout, io.Discard))
+		os.Exit(util.MainWithVerbs(os.Args[2:], os.Stdin, os.Stdout, io.Discard, map[string]util.Verb{
+			"bridge-start": bridge.BridgeStartVerb,
+		}))
 	}
+	bridge.SetCoreVersion(Version)
+	bridge.SetGatewayHooks(adapter.GatewayHooks())
 	// Resolve bundled manifests exactly as an installed binary does.
 	lib, err := filepath.Abs("../lib")
 	if err != nil {
@@ -3288,7 +3295,7 @@ func TestMeteredLaunchRequiresPrivateGateway(t *testing.T) {
 	var hits atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
 	defer up.Close()
-	l := &launcher{dir: t.TempDir(), launcherPID: os.Getpid(), ticket: &util.TicketBudget{Reserve: 1}}
+	l := &launcher{dir: t.TempDir(), launcherPID: os.Getpid(), ticket: &budget.TicketBudget{Reserve: 1}}
 	defer l.stopHelpers()
 	env := l.agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=" + up.URL})
 	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
@@ -3365,7 +3372,7 @@ func TestMeteredLaunchSuppressesRouterAndAllowsProviderBridge(t *testing.T) {
 	l := &launcher{
 		dir:                state,
 		launcherPID:        os.Getpid(),
-		ticket:             &util.TicketBudget{Remaining: 1000, Reserve: 1},
+		ticket:             &budget.TicketBudget{Remaining: 1000, Reserve: 1},
 		guardedAdapterStop: func() {},
 	}
 	env := l.agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:19999"})
@@ -3379,7 +3386,7 @@ func TestMeteredLaunchSuppressesRouterAndAllowsProviderBridge(t *testing.T) {
 	if why := l.providerStartRefusal("agy"); strings.Contains(why, "CCMORPH_REMAINING_BUDGET_MICRO_USD") {
 		t.Fatalf("metered launch should not hit static provider refusal: %q", why)
 	}
-	lStatic := &launcher{dir: state, ticket: &util.TicketBudget{Remaining: 1000, MaxAttempt: 100}}
+	lStatic := &launcher{dir: state, ticket: &budget.TicketBudget{Remaining: 1000, MaxAttempt: 100}}
 	if why := lStatic.providerStartRefusal("agy"); !strings.Contains(why, "CCMORPH_REMAINING_BUDGET_MICRO_USD") {
 		t.Fatalf("static launch must still refuse shared provider bridge, got %q", why)
 	}

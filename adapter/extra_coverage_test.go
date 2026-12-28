@@ -1,0 +1,67 @@
+package adapter
+
+import (
+	"errors"
+	"net"
+	"os"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestPortReservationAndTokenHelpers(t *testing.T) {
+	t.Parallel()
+
+	p, err := freePort()
+	if err != nil || p <= 0 {
+		t.Fatalf("freePort() = (%d, %v)", p, err)
+	}
+	fd, err := reservePort(p)
+	if err != nil {
+		t.Fatalf("reservePort(%d): %v", p, err)
+	}
+	_ = syscall.Close(fd)
+
+	// A port already actively listening must be refused by reservePort.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	busyPort := ln.Addr().(*net.TCPAddr).Port
+	if fd2, err := reservePort(busyPort); err == nil {
+		syscall.Close(fd2)
+		t.Fatalf("reservePort(%d) succeeded on an active listener", busyPort)
+	}
+
+	tok1 := newToken()
+	tok2 := newToken()
+	if len(tok1) < 32 || tok1 == tok2 {
+		t.Fatalf("newToken produced weak/duplicate tokens: %q %q", tok1, tok2)
+	}
+
+	if got := pyOSError(&os.PathError{Op: "open", Path: "/no/such", Err: syscall.ENOENT}); got == "" {
+		t.Fatal("pyOSError returned empty string")
+	}
+	if got := pyOSError(errors.New("plain")); got != "plain" {
+		t.Fatalf("pyOSError(plain) = %q", got)
+	}
+}
+
+func TestProbeTimeoutAndErrorHelpers(t *testing.T) {
+	// Not parallel: mutates package probe timeout.
+	prev := probeTimeout
+	defer func() { probeTimeout = prev }()
+
+	SetProbeTimeout(2 * time.Second)
+	if probeTimeout != 2*time.Second {
+		t.Fatalf("probeTimeout = %v, want 2s", probeTimeout)
+	}
+
+	if !truthy(true) || !truthy("1") || !truthy(float64(1)) || !truthy([]any{"x"}) || !truthy(map[string]any{"a": 1}) {
+		t.Fatal("truthy expected true")
+	}
+	if truthy(nil) || truthy(false) || truthy("") || truthy(float64(0)) || truthy([]any{}) || truthy(map[string]any{}) {
+		t.Fatal("truthy expected false")
+	}
+}

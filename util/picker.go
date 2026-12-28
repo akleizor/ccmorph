@@ -77,8 +77,8 @@ const RCGatewayDown = 75
 // gateway's silence made undecidable returns PickerUnreached worded by no one,
 // because the route — not this profile — is what failed (#723).
 func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
-	home, contextConf, own, tag, layer, launch := in.Home, in.Conf, in.Own, in.Tag, in.Layer, in.Launch
-	tagText := strings.TrimSpace(tag)
+	contextConf := in.Conf
+	tagText := strings.TrimSpace(in.Tag)
 	if tagText == "" {
 		tagText = "Gateway"
 	}
@@ -92,57 +92,85 @@ func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
 			return PickerRefused
 		}
 	}
-	excluded := map[string]bool{}
-	for _, m := range strings.Split(fields["excluded_models"], ",") {
-		if m != "" {
-			excluded[m] = true
+	excluded := pickerHasExclusions(fields)
+	modelMap := pickerModelMap(fields)
+	// A reply body that is not a listing — a 200 error object, data absent,
+	// null or not a list, a body that does not parse — is no listing arrived,
+	// exactly as silence is: the cache is judged and the caller words the
+	// route. Only a real data list, empty or not, is the endpoint's own answer
+	// (#747, the shared shape rule of #558 and #695).
+	served, verdict := ctxwindow.ListingShapeBody(in.ModelsJSON)
+	fresh := verdict != ctxwindow.ListingNotAListing
+	if !fresh {
+		if !excluded {
+			return PickerDone
+		}
+		var err error
+		served, err = cachedPickerListing(in.Layer)
+		if err != nil {
+			fmt.Fprintln(errw, err.Error())
+			return PickerRefused
 		}
 	}
+	isExcl := func(id string) bool { return ctxwindow.IsExcluded(fields, id) }
+	derivedSendID := pickerSendID(contextConf, confText, fields, confExists)
+	rows, values := projectPickerRows(served, tagText, isExcl, derivedSendID)
+	if len(rows) == 0 {
+		if excluded {
+			if !fresh {
+				// The listing never arrived usable and the cache holds nothing to
+				// fall back on: whether the route would answer past the exclusions
+				// is unknowable until it answers (#723). This is the gateway's
+				// state, not the profile's config — errw stays silent here so the
+				// caller can word the route it could not reach.
+				return PickerUnreached
+			}
+			fmt.Fprintln(errw, "ccmorph: "+ExclusionsRefusal(in.Profile, contextConf))
+			return PickerRefused
+		}
+		return PickerDone
+	}
+	writePickerRows(in, rows, values, fresh, isExcl, modelMap, errw)
+	return PickerDone
+}
+
+func pickerHasExclusions(fields map[string]string) bool {
+	for _, m := range strings.Split(fields["excluded_models"], ",") {
+		if m != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func pickerModelMap(fields map[string]string) *ordjson.Obj {
 	modelMap := ordjson.New()
 	if mv, err := ordjson.Parse([]byte(orDefault(fields["model_map"], "{}"))); err == nil {
 		if o := asObj(mv); o != nil {
 			modelMap = o
 		}
 	}
+	return modelMap
+}
 
-	// A reply body that is not a listing — a 200 error object, data absent,
-	// null or not a list, a body that does not parse — is no listing arrived,
-	// exactly as silence is: the cache is judged and the caller words the
-	// route. Only a real data list, empty or not, is the endpoint's own answer
-	// (#747, the shared shape rule of #558 and #695).
+func cachedPickerListing(layer string) ([]any, error) {
+	// The rows a launch projected last are the profile's own record of what
+	// the route served; Claude Code's .claude.json cache is not, since
+	// Claude Code rewrites it from its own account bootstrap.
+	v, err := loadJSON(layer)
+	if err != nil && paths.Exists(layer) {
+		return nil, err
+	}
 	var served []any
-	fresh := false
-	if rows, verdict := ctxwindow.ListingShapeBody(in.ModelsJSON); verdict != ctxwindow.ListingNotAListing {
-		served, fresh = rows, true
+	for _, model := range pickerModels(asObj(v)) {
+		row := ordjson.New()
+		row.Set("id", model)
+		served = append(served, row)
 	}
-	if !fresh {
-		if len(excluded) == 0 {
-			return PickerDone
-		}
-		// The rows a launch projected last are the profile's own record of what
-		// the route served; Claude Code's .claude.json cache is not, since
-		// Claude Code rewrites it from its own account bootstrap.
-		v, lerr := loadJSON(layer)
-		if lerr != nil && paths.Exists(layer) {
-			fmt.Fprintln(errw, lerr.Error())
-			return PickerRefused
-		}
-		for _, model := range pickerModels(asObj(v)) {
-			row := ordjson.New()
-			row.Set("id", model)
-			served = append(served, row)
-		}
-	}
+	return served, nil
+}
 
-	isExcl := func(id string) bool { return ctxwindow.IsExcluded(fields, id) }
-	mappedAlias := func(id string) bool {
-		if id == "" {
-			return false
-		}
-		bare := modelid.TrimWindowMarker(id)
-		target, ok := getKey(modelMap, bare).(string)
-		return ok && target != "" && !isExcl(target)
-	}
+func pickerSendID(contextConf, confText string, fields map[string]string, confExists bool) func(string) string {
 	// The conf is written before the picker runs, so everything the derived
 	// send-id check reads is constant: read and parse it once, before the loop.
 	known := false
@@ -157,7 +185,7 @@ func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
 	}
 	windowInputs := ctxwindow.NewInputs(fields)
 	windowInputs.Preload()
-	derivedSendID := func(id string) string {
+	return func(id string) string {
 		if !known {
 			return ""
 		}
@@ -170,7 +198,9 @@ func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
 		}
 		return ""
 	}
+}
 
+func projectPickerRows(served []any, tagText string, isExcl func(string) bool, derivedSendID func(string) string) ([]any, []string) {
 	var rows []any
 	var values []string
 	for _, m := range served {
@@ -198,22 +228,11 @@ func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
 		rows = append(rows, row)
 		values = append(values, real)
 	}
-	if len(rows) == 0 {
-		if len(excluded) > 0 {
-			if !fresh {
-				// The listing never arrived usable and the cache holds nothing to
-				// fall back on: whether the route would answer past the exclusions
-				// is unknowable until it answers (#723). This is the gateway's
-				// state, not the profile's config — errw stays silent here so the
-				// caller can word the route it could not reach.
-				return PickerUnreached
-			}
-			fmt.Fprintln(errw, "ccmorph: "+ExclusionsRefusal(in.Profile, contextConf))
-			return PickerRefused
-		}
-		return PickerDone
-	}
+	return rows, values
+}
 
+func writePickerRows(in PickerIn, rows []any, values []string, fresh bool, isExcl func(string) bool, modelMap *ordjson.Obj, errw io.Writer) {
+	home, layer := in.Home, in.Layer
 	// The profile is the home itself, so the lock is the one ApproveKey and a
 	// session of this profile take for the same files (#861).
 	profiles, name := filepath.Dir(home), filepath.Base(home)
@@ -221,123 +240,10 @@ func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
 	// account bootstrap; a row an older launch left there for a value the
 	// picker now carries would show twice.
 	rewriteJSON(profiles, name, filepath.Join(home, ".claude.json"), func(doc *ordjson.Obj) bool {
-		cur, has := doc.Get("additionalModelOptionsCache")
-		items, ok := cur.([]any)
-		if !has || !ok {
-			return false
-		}
-		kept := []any{}
-		for _, r := range items {
-			if v, _ := getKey(asObj(r), "value").(string); !slices.Contains(values, v) {
-				kept = append(kept, r)
-			}
-		}
-		if len(kept) == len(items) {
-			return false
-		}
-		doc.Set("additionalModelOptionsCache", kept)
-		return true
+		return trimPickerCache(doc, values)
 	})
-
 	layerEdit := func(doc *ordjson.Obj) bool {
-		beforeModels, _ := doc.Get("availableModels")
-		beforeModel, _ := doc.Get("model")
-		beforePicker, _ := doc.Get("modelPicker")
-		picker := ordjson.New()
-		picker.Set("options", rows)
-		doc.Set("modelPicker", picker)
-		changed := func() bool {
-			am, _ := doc.Get("availableModels")
-			md, _ := doc.Get("model")
-			return !ordjson.Equal(am, beforeModels) || !ordjson.Equal(md, beforeModel) ||
-				!ordjson.Equal(picker, beforePicker)
-		}
-		stored, _ := doc.Get("model")
-		if s, ok := stored.(string); ok && disguised.MatchString(s) {
-			undisguised := ctxwindow.RealID(s)
-			for _, v := range values {
-				if v == undisguised {
-					stored = undisguised
-					doc.Set("model", undisguised)
-					break
-				}
-			}
-		}
-		var current []any
-		src, _ := doc.Get("availableModels")
-		if ordjson.Truthy(src) {
-			items, ok := iterItems(src)
-			if !ok {
-				return false // an allowlist that is not a list is left as it is
-			}
-			for _, m := range items {
-				if s, ok := m.(string); ok && !isExcl(s) {
-					current = append(current, s)
-				}
-			}
-		}
-		keepLaunch := mappedAlias(launch) && !isExcl(launch)
-		if !fresh {
-			if keepLaunch && !hasString(current, launch) {
-				current = append(current, launch)
-			}
-			if current == nil {
-				current = []any{}
-			}
-			doc.Set("availableModels", current)
-			return changed()
-		}
-		var fam []string
-		for _, mv := range current {
-			if m, ok := mv.(string); ok && modelid.IsTier(m) {
-				fam = append(fam, m)
-			}
-		}
-		covered := func(model string) bool {
-			for _, f := range fam {
-				if strings.HasPrefix(model, "claude-"+f+"-") {
-					return true
-				}
-			}
-			return false
-		}
-		var kept []any
-		for _, mv := range current {
-			m := mv.(string)
-			isFam := false
-			for _, f := range fam {
-				isFam = isFam || m == f
-			}
-			if (isFam || (strings.HasPrefix(m, "claude-") && !covered(m))) && !disguised.MatchString(m) {
-				kept = append(kept, m)
-			}
-		}
-		inProjected := func(s string) bool {
-			for _, v := range values {
-				if v == s {
-					return true
-				}
-			}
-			return false
-		}
-		for _, keepV := range []any{own, stored} {
-			if k, ok := keepV.(string); ok && k != "" && !inProjected(k) && !isExcl(k) && !covered(k) {
-				kept = append(kept, k)
-			}
-		}
-		if keepLaunch && !inProjected(launch) {
-			kept = append(kept, launch)
-		}
-		seen := map[string]bool{}
-		merged := []any{}
-		for _, s := range append(kept, toAny(values)...) {
-			if !seen[s.(string)] {
-				seen[s.(string)] = true
-				merged = append(merged, s)
-			}
-		}
-		doc.Set("availableModels", merged)
-		return changed()
+		return editPickerLayer(doc, in, rows, values, fresh, isExcl, modelMap)
 	}
 	if err := rewriteJSON(profiles, name, layer, layerEdit); errors.Is(err, ErrProfileInUse) {
 		// A profile with a session open never frees its live lock, so the rows
@@ -350,7 +256,7 @@ func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
 		lock, err := paths.TakeLive(paths.LiveLockPath(profiles, name), syscall.LOCK_SH, nil, nil)
 		if err != nil {
 			fmt.Fprintln(errw, "ccmorph: the /model rows were not written: "+err.Error())
-			return PickerDone
+			return
 		}
 		defer lock.Close()
 		for _, path := range []string{layer, filepath.Join(home, settingscompose.GeneratedFile)} {
@@ -359,7 +265,151 @@ func ProjectPicker(in PickerIn, errw io.Writer) PickerResult {
 			}
 		}
 	}
-	return PickerDone
+}
+
+func trimPickerCache(doc *ordjson.Obj, values []string) bool {
+	cur, has := doc.Get("additionalModelOptionsCache")
+	items, ok := cur.([]any)
+	if !has || !ok {
+		return false
+	}
+	kept := []any{}
+	for _, r := range items {
+		if v, _ := getKey(asObj(r), "value").(string); !slices.Contains(values, v) {
+			kept = append(kept, r)
+		}
+	}
+	if len(kept) == len(items) {
+		return false
+	}
+	doc.Set("additionalModelOptionsCache", kept)
+	return true
+}
+
+func editPickerLayer(doc *ordjson.Obj, in PickerIn, rows []any, values []string, fresh bool, isExcl func(string) bool, modelMap *ordjson.Obj) bool {
+	beforeModels, _ := doc.Get("availableModels")
+	beforeModel, _ := doc.Get("model")
+	beforePicker, _ := doc.Get("modelPicker")
+	picker := ordjson.New()
+	picker.Set("options", rows)
+	doc.Set("modelPicker", picker)
+	changed := func() bool {
+		am, _ := doc.Get("availableModels")
+		md, _ := doc.Get("model")
+		return !ordjson.Equal(am, beforeModels) || !ordjson.Equal(md, beforeModel) ||
+			!ordjson.Equal(picker, beforePicker)
+	}
+	stored := undisguisePickerModel(doc, values)
+	current, ok := currentPickerAllowlist(doc, isExcl)
+	if !ok {
+		return false // an allowlist that is not a list is left as it is
+	}
+	launch := in.Launch
+	keepLaunch := pickerMappedAlias(launch, modelMap, isExcl) && !isExcl(launch)
+	if !fresh {
+		if keepLaunch && !hasString(current, launch) {
+			current = append(current, launch)
+		}
+		if current == nil {
+			current = []any{}
+		}
+		doc.Set("availableModels", current)
+		return changed()
+	}
+	doc.Set("availableModels", freshPickerAllowlist(current, values, []any{in.Own, stored}, launch, keepLaunch, isExcl))
+	return changed()
+}
+
+func pickerMappedAlias(id string, modelMap *ordjson.Obj, isExcl func(string) bool) bool {
+	if id == "" {
+		return false
+	}
+	bare := modelid.TrimWindowMarker(id)
+	target, ok := getKey(modelMap, bare).(string)
+	return ok && target != "" && !isExcl(target)
+}
+
+func undisguisePickerModel(doc *ordjson.Obj, values []string) any {
+	stored, _ := doc.Get("model")
+	if s, ok := stored.(string); ok && disguised.MatchString(s) {
+		undisguised := ctxwindow.RealID(s)
+		for _, v := range values {
+			if v == undisguised {
+				stored = undisguised
+				doc.Set("model", undisguised)
+				break
+			}
+		}
+	}
+	return stored
+}
+
+func currentPickerAllowlist(doc *ordjson.Obj, isExcl func(string) bool) ([]any, bool) {
+	var current []any
+	src, _ := doc.Get("availableModels")
+	if ordjson.Truthy(src) {
+		items, ok := iterItems(src)
+		if !ok {
+			return nil, false
+		}
+		for _, m := range items {
+			if s, ok := m.(string); ok && !isExcl(s) {
+				current = append(current, s)
+			}
+		}
+	}
+	return current, true
+}
+
+func freshPickerAllowlist(current []any, values []string, keepModels []any, launch string, keepLaunch bool, isExcl func(string) bool) []any {
+	fam := pickerTiers(current)
+	covered := func(model string) bool {
+		for _, f := range fam {
+			if strings.HasPrefix(model, "claude-"+f+"-") {
+				return true
+			}
+		}
+		return false
+	}
+	var kept []any
+	for _, mv := range current {
+		m := mv.(string)
+		isFam := slices.Contains(fam, m)
+		if (isFam || (strings.HasPrefix(m, "claude-") && !covered(m))) && !disguised.MatchString(m) {
+			kept = append(kept, m)
+		}
+	}
+	for _, keepV := range keepModels {
+		if k, ok := keepV.(string); ok && k != "" && !slices.Contains(values, k) && !isExcl(k) && !covered(k) {
+			kept = append(kept, k)
+		}
+	}
+	if keepLaunch && !slices.Contains(values, launch) {
+		kept = append(kept, launch)
+	}
+	return uniquePickerModels(append(kept, toAny(values)...))
+}
+
+func pickerTiers(current []any) []string {
+	var fam []string
+	for _, mv := range current {
+		if m, ok := mv.(string); ok && modelid.IsTier(m) {
+			fam = append(fam, m)
+		}
+	}
+	return fam
+}
+
+func uniquePickerModels(models []any) []any {
+	seen := map[string]bool{}
+	merged := []any{}
+	for _, s := range models {
+		if !seen[s.(string)] {
+			seen[s.(string)] = true
+			merged = append(merged, s)
+		}
+	}
+	return merged
 }
 
 // pickerModels are the model ids of a settings document's modelPicker rows.

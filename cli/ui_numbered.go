@@ -161,6 +161,10 @@ func (t uiTheme) numbered(prompt string, rows []string, display string) (string,
 		// raw mode refused this terminal before anything was printed: the
 		// line loop answers it exactly as it always did.
 	}
+	return t.numberedLines(prompt, rows, display, mode)
+}
+
+func (t uiTheme) numberedLines(prompt string, rows []string, display string, mode numberMode) (string, int) {
 	state := menuState{rows: parseMenuRows(rows, display), sel: -1, numbered: true}
 	lines := t.numberList(prompt, rows, display, mode, "")
 	for {

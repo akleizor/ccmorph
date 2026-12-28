@@ -13,7 +13,7 @@ import (
 	"syscall"
 
 	"github.com/akleizor/ccmorph/netroute"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 )
 
 // EdgeMain is `ccmorph-core edge-proxy`: the Remote Control edge's proxy,
@@ -54,9 +54,9 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "edge-proxy: "+format+"\n", a...)
 		return 1
 	}
-	if budget, err := util.ParseTicketBudget(os.LookupEnv); err != nil {
+	if tb, err := budget.ParseTicketBudget(os.LookupEnv); err != nil {
 		return fail("%v", err)
-	} else if budget != nil {
+	} else if tb != nil {
 		return fail("a shared edge cannot enforce a per-launch ticket; use ccmorph run <profile>")
 	}
 	e, leaseRoute, err := edgeFromEnv(*caDir)

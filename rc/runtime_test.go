@@ -350,9 +350,12 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 	components, deps := parseArchLint(t, src)
 
 	wantComponents := map[string]string{
-		"leaf":           "netroute ordjson util/paths util/modelid util/modelsdev util/proc util/argparse",
+		"leaf":           "netroute ordjson util/paths util/modelid util/modelsdev util/proc util/argparse util/wire util/budget",
 		"domain":         "profile ctxwindow settingscompose",
 		"util":           "util",
+		"agymodel":       "util/agymodel",
+		"bridge":         "util/bridge",
+		"daemonclient":   "util/daemonclient",
 		"shim":           "shim",
 		"quota":          "quota",
 		"agentproxy":     "agentproxy",
@@ -364,7 +367,8 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 		"agyadapter":     "agyadapter",
 		"rc":             "rc",
 		"cli":            "cli",
-		"cmd":            "cmd/ccmorph-core cmd/testdata/**",
+		"cmd":            "cmd/ccmorph-core",
+		"cmd-testdata":   "cmd/testdata/**",
 		"cmd-driver-agy": "cmd/ccmorph-driver-agy",
 	}
 	if !reflect.DeepEqual(components, wantComponents) {
@@ -375,25 +379,28 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 		"leaf":           {"leaf"},
 		"domain":         {"leaf", "domain"},
 		"util":           {"leaf", "domain"},
-		"shim":           {"leaf", "domain", "util"},
-		"quota":          {"leaf", "domain", "util", "shim"},
-		"agentproxy":     {"leaf", "domain", "util", "shim", "quota"},
-		"router":         {"leaf", "domain", "util", "shim", "quota", "agentproxy"},
+		"agymodel":       {"leaf", "domain"},
+		"bridge":         {"leaf", "domain", "util"},
+		"daemonclient":   {"leaf", "domain", "bridge"},
+		"shim":           {"leaf", "domain"},
+		"quota":          {"leaf", "domain", "util", "agymodel", "bridge", "shim"},
+		"agentproxy":     {"leaf", "domain", "util", "daemonclient", "shim", "quota"},
+		"router":         {"leaf", "domain", "util", "agymodel", "shim", "quota", "agentproxy"},
 		"quirks":         {"shim"},
 		"translator":     {"leaf", "domain", "shim"},
-		"adapter":        {"leaf", "domain", "util", "shim", "quirks", "translator"},
-		"cli":            {"leaf", "domain", "util", "shim", "quota", "agentproxy", "router", "adapter"},
-		"cmd":            {"leaf", "domain", "util", "shim", "quota", "agentproxy", "quirks", "adapter", "translator", "cli", "rc"},
-		"acpbridge":      {"leaf", "domain", "util"},
-		"agyadapter":     {"leaf", "domain", "util", "acpbridge"},
-		"rc":             {"leaf", "domain", "util", "agentproxy"},
-		"cmd-driver-agy": {"util", "agyadapter"},
+		"adapter":        {"leaf", "domain", "util", "bridge", "shim", "quirks", "translator"},
+		"cli":            {"leaf", "domain", "util", "bridge", "daemonclient", "shim", "quota", "agentproxy", "router", "adapter"},
+		"cmd":            {"leaf", "domain", "util", "bridge", "shim", "quota", "agentproxy", "quirks", "adapter", "translator", "cli", "rc"},
+		"acpbridge":      {"leaf", "domain", "bridge"},
+		"agyadapter":     {"leaf", "agymodel", "bridge", "acpbridge"},
+		"rc":             {"leaf", "domain", "util", "bridge", "daemonclient", "agentproxy"},
+		"cmd-driver-agy": {"agymodel", "bridge", "agyadapter"},
 	}
 	if !reflect.DeepEqual(deps, wantDeps) {
 		t.Errorf("deps = %#v\nwant %#v", deps, wantDeps)
 	}
-	if got := deps["rc"]; !reflect.DeepEqual(got, []string{"leaf", "domain", "util", "agentproxy"}) {
-		t.Errorf("rc deps = %v, want [leaf domain util agentproxy]", got)
+	if got := deps["rc"]; !reflect.DeepEqual(got, []string{"leaf", "domain", "util", "bridge", "daemonclient", "agentproxy"}) {
+		t.Errorf("rc deps = %v, want [leaf domain util bridge daemonclient agentproxy]", got)
 	}
 	for name, list := range deps {
 		if name == "cmd" {

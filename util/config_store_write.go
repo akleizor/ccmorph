@@ -41,28 +41,7 @@ func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
 	)
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		out.Reset()
-		// A prepare-launch reads the profile layer and may remove model and
-		// effortLevel from it. That whole-file write holds the profile's live lock
-		// exclusively from the read to the rename; under a live session the lock is
-		// busy, so the layer is left as it was and only the conf saves (#939).
-		layerWrite := true
-		var release func()
-		if op == "prepare-launch" {
-			if dir := layerProfileDir(a.Settings); dir != "" {
-				var why error
-				release, why = liveExclusiveLock(filepath.Dir(dir), filepath.Base(dir), "")
-				layerWrite = release != nil
-				if release == nil && why != nil && !errors.Is(why, ErrProfileInUse) {
-					fmt.Fprintf(errw, "ccmorph: %v; the settings layer was left as it was\n", why)
-				}
-			}
-		}
-		exit, projectedJSON, err = func() (int, string, error) {
-			if release != nil {
-				defer release()
-			}
-			return configStoreRun(a, layerWrite, &out, errw)
-		}()
+		exit, projectedJSON, err = configStoreAttempt(a, &out, errw)
 		if err == nil || !errors.Is(err, errConcurrentStoreWrite) {
 			break
 		}
@@ -94,56 +73,107 @@ func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
 	return out.String(), 0
 }
 
+func configStoreAttempt(a StoreArgs, out, errw io.Writer) (int, string, error) {
+	// A prepare-launch reads the profile layer and may remove model and
+	// effortLevel from it. That whole-file write holds the profile's live lock
+	// exclusively from the read to the rename; under a live session the lock is
+	// busy, so the layer is left as it was and only the conf saves (#939).
+	layerWrite := true
+	if a.Op == "prepare-launch" {
+		if dir := layerProfileDir(a.Settings); dir != "" {
+			release, why := liveExclusiveLock(filepath.Dir(dir), filepath.Base(dir), "")
+			layerWrite = release != nil
+			if release != nil {
+				defer release()
+			} else if why != nil && !errors.Is(why, ErrProfileInUse) {
+				fmt.Fprintf(errw, "ccmorph: %v; the settings layer was left as it was\n", why)
+			}
+		}
+	}
+	return configStoreRun(a, layerWrite, out, errw)
+}
+
 func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, string, error) {
-	op, key, materialize, mappingKeys := a.Op, a.Key, a.Materialize, a.Mapping
-	conf, settings := a.Conf, a.Settings
-	if op == "snapshot" {
+	if a.Op == "snapshot" {
 		// The snapshot answers before any parse: broken settings still snapshot,
 		// the way a save still compares the bytes it started from.
-		confBytes, err := content(conf)
+		originals, err := readStoreOriginals(a.Conf, a.Settings)
 		if err != nil {
 			return 0, "", err
 		}
-		settingsBytes, err := content(settings)
-		if err != nil {
-			return 0, "", err
-		}
-		if confBytes == nil {
-			return 0, "", fmt.Errorf("profile no longer exists")
-		}
-		fmt.Fprintln(out, fingerprint(confBytes, settingsBytes))
+		fmt.Fprintln(out, fingerprint(originals[0], originals[1]))
 		return 0, "", nil
 	}
 	s, err := readStoreState(a)
 	if err != nil {
 		return 0, "", err
 	}
-	doc, defaults, projected, originals, lines := s.doc, s.defaults, s.projected, s.originals, s.lines
-	if op == "get" {
-		if err := checkSavedEfforts(conf, defaults); err != nil {
+	switch a.Op {
+	case "get", "model-settings":
+		if err := checkSavedEfforts(a.Conf, s.defaults); err != nil {
 			return 0, "", err
 		}
-		var v any
-		if key == "monthly_budget_usd" {
-			v, _ = s.fields.Get(key)
+		if a.Op == "get" {
+			fields := s.defaults
+			if a.Key == "monthly_budget_usd" {
+				fields = s.fields
+			}
+			printStoreValue(out, fields, a.Key)
 		} else {
-			v, _ = defaults.Get(key)
+			fmt.Fprintln(out, jsonOut(s.projected))
 		}
-		if v == nil {
-			v = ""
-		}
-		fmt.Fprintln(out, v)
 		return 0, "", nil
 	}
-	if op == "model-settings" {
-		if err := checkSavedEfforts(conf, defaults); err != nil {
-			return 0, "", err
-		}
-		fmt.Fprintln(out, jsonOut(projected))
-		return 0, "", nil
+	if err := saveStoreState(a, s, layerWrite, errw); err != nil {
+		return 0, "", err
 	}
+	switch {
+	case a.Op == "prepare-launch":
+		if len(a.Materialize) == 0 {
+			fmt.Fprintln(out, jsonOut(s.projected))
+		}
+	case a.Op == "seed-model-defaults" && a.Key == "model":
+		printStoreValue(out, s.defaults, "model")
+	}
+	return 0, jsonOut(s.projected), nil
+}
+
+func printStoreValue(out io.Writer, fields *ordjson.Obj, key string) {
+	v, _ := fields.Get(key)
+	if v == nil {
+		v = ""
+	}
+	fmt.Fprintln(out, v)
+}
+
+func saveStoreState(a StoreArgs, s *storeState, layerWrite bool, errw io.Writer) error {
+	if err := validateStoreSave(a, s); err != nil {
+		return err
+	}
+	changes, credentialField, err := buildStoreChanges(a, s.defaults)
+	if err != nil {
+		return err
+	}
+	targets, err := storeSaveTargets(a, s, changes, layerWrite)
+	if err != nil {
+		return err
+	}
+	wrote, err := commitStoreTargets(a, s.originals, targets, layerWrite, errw)
+	if err != nil {
+		return err
+	}
+	if a.Wrote != nil && wrote {
+		*a.Wrote = true
+	}
+	removeReplacedStoreCredential(a, s.lines, credentialField)
+	return nil
+}
+
+func validateStoreSave(a StoreArgs, s *storeState) error {
+	conf, settings := a.Conf, a.Settings
+	defaults, originals := s.defaults, s.originals
 	if expected := a.Change.Snapshot; expected != "" && expected != fingerprint(originals[0], originals[1]) {
-		return 0, "", fmt.Errorf("profile changed while configuring; nothing saved")
+		return fmt.Errorf("profile changed while configuring; nothing saved")
 	}
 	for _, name := range []string{"model", "effort"} {
 		value := map[string]string{"model": a.Change.Model, "effort": a.Change.Effort}[name]
@@ -151,30 +181,34 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 			continue
 		}
 		if name == "model" && !modelIDShape(value) {
-			return 0, "", refuse("model must be a nonempty model id, not a flag or picker token")
+			return refuse("model must be a nonempty model id, not a flag or picker token")
 		}
 		if name == "effort" && !slices.Contains(profile.Efforts, value) {
-			return 0, "", refuse("effort must be %s", profile.EffortList())
+			return refuse("effort must be %s", profile.EffortList())
 		}
 		defaults.Set(name, value)
 		if name == "model" {
 			defaults.Set("model_source", "") // a saved model is the person's own choice; the imported marker goes
 		}
 	}
-	switch op {
+	switch a.Op {
 	case "set", "configure", "seed-model-defaults", "prepare-launch", "migrate-native":
 	default:
-		return 0, "", fmt.Errorf("unsupported configuration operation")
+		return fmt.Errorf("unsupported configuration operation")
 	}
 	// The save is judged on the defaults it will leave behind: the change above
 	// has already replaced the value it overwrites, so a set that repairs an
 	// invalid saved effort passes, while one that leaves it in place names it.
 	if err := checkSavedEfforts(conf, defaults); err != nil {
-		return 0, "", err
+		return err
 	}
 	if paths.IsSymlink(conf) || paths.IsSymlink(settings) {
-		return 0, "", fmt.Errorf("model defaults require profile-local files")
+		return fmt.Errorf("model defaults require profile-local files")
 	}
+	return nil
+}
+
+func buildStoreChanges(a StoreArgs, defaults *ordjson.Obj) (*ordjson.Obj, string, error) {
 	changes := ordjson.Clone(defaults).(*ordjson.Obj)
 	changes.Set("model_defaults", "1")
 	if a.Change.MonthlyBudget != nil {
@@ -182,13 +216,13 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 		if v != "" {
 			n, err := strconv.ParseFloat(v, 64)
 			if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
-				return 0, "", refuse("monthly_budget_usd must be a positive number")
+				return nil, "", refuse("monthly_budget_usd must be a positive number")
 			}
 		}
 		changes.Set("monthly_budget_usd", v)
 	}
 	credentialField := ""
-	if op == "configure" {
+	if a.Op == "configure" {
 		switch a.Change.Type {
 		case "apikey":
 			changes.Set("base_url", a.Change.Endpoint)
@@ -202,9 +236,13 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 	}
 	for _, name := range changes.Keys() {
 		if v, _ := changes.Get(name); strings.ContainsAny(fmt.Sprint(v), "\r\n") {
-			return 0, "", fmt.Errorf("configuration values cannot contain CR/LF")
+			return nil, "", fmt.Errorf("configuration values cannot contain CR/LF")
 		}
 	}
+	return changes, credentialField, nil
+}
+
+func renderStoreConf(lines []string, changes *ordjson.Obj) []byte {
 	var kept []string
 	for _, line := range lines {
 		k, _, _ := strings.Cut(line, "=")
@@ -217,72 +255,71 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 			kept = append(kept, fmt.Sprintf("%s=%v", name, v))
 		}
 	}
-	proposed := []byte(ctxwindow.CanonicalConf(strings.Join(kept, "\n")))
+	return []byte(ctxwindow.CanonicalConf(strings.Join(kept, "\n")))
+}
 
-	type target struct {
-		path          string
-		before, after []byte
-	}
-	var targets []target
-	if !sameBytes(proposed, originals[0]) {
-		targets = append(targets, target{conf, originals[0], proposed})
-	}
-	if op == "prepare-launch" {
-		doc.Delete("model")
-		doc.Delete("effortLevel")
-		rows, err := objField(doc, "modelSettings", "modelSettings must be an object")
-		if err != nil {
-			return 0, "", err
-		}
-		for _, k := range rows.Keys() {
-			rv, _ := rows.Get(k)
-			if row := asObj(rv); row != nil {
-				row.Delete("effortLevel")
-			}
-		}
-		if env := asObj(getKey(doc, "env")); env != nil {
-			for _, name := range append([]string{"ANTHROPIC_MODEL", "CLAUDE_CODE_EFFORT_LEVEL"}, mappingKeys...) {
-				env.Delete(name)
-			}
-		}
-		if layerWrite && originals[1] != nil {
-			orig, _ := ordjson.Parse(ordjson.StripBOM(originals[1]))
-			if !ordjson.Equal(doc, orig) {
-				targets = append(targets, target{settings, originals[1], []byte(string(ordjson.Marshal(doc, true)) + "\n")})
-			}
-		}
-	}
+type storeTarget struct {
+	path          string
+	before, after []byte
+}
 
+func storeSaveTargets(a StoreArgs, s *storeState, changes *ordjson.Obj, layerWrite bool) ([]storeTarget, error) {
+	var targets []storeTarget
+	proposed := renderStoreConf(s.lines, changes)
+	if !sameBytes(proposed, s.originals[0]) {
+		targets = append(targets, storeTarget{a.Conf, s.originals[0], proposed})
+	}
+	if a.Op == "prepare-launch" {
+		if err := clearLaunchStoreLayer(s.doc, a.Mapping); err != nil {
+			return nil, err
+		}
+		if layerWrite && s.originals[1] != nil {
+			orig, _ := ordjson.Parse(ordjson.StripBOM(s.originals[1]))
+			if !ordjson.Equal(s.doc, orig) {
+				targets = append(targets, storeTarget{a.Settings, s.originals[1], []byte(string(ordjson.Marshal(s.doc, true)) + "\n")})
+			}
+		}
+	}
+	return targets, nil
+}
+
+func clearLaunchStoreLayer(doc *ordjson.Obj, mappingKeys []string) error {
+	doc.Delete("model")
+	doc.Delete("effortLevel")
+	rows, err := objField(doc, "modelSettings", "modelSettings must be an object")
+	if err != nil {
+		return err
+	}
+	for _, k := range rows.Keys() {
+		rv, _ := rows.Get(k)
+		if row := asObj(rv); row != nil {
+			row.Delete("effortLevel")
+		}
+	}
+	if env := asObj(getKey(doc, "env")); env != nil {
+		for _, name := range append([]string{"ANTHROPIC_MODEL", "CLAUDE_CODE_EFFORT_LEVEL"}, mappingKeys...) {
+			env.Delete(name)
+		}
+	}
+	return nil
+}
+
+func commitStoreTargets(a StoreArgs, originals [2][]byte, targets []storeTarget, layerWrite bool, errw io.Writer) (bool, error) {
+	conf, settings := a.Conf, a.Settings
 	type staged struct {
-		target
+		storeTarget
 		temp string
 	}
 	var pending []staged
-	var applied []target
-	stage := func(path string, data []byte) (string, error) {
-		if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
-			return "", err
-		}
-		f, err := os.CreateTemp(filepath.Dir(path), ".configure.*")
-		if err != nil {
-			return "", err
-		}
-		_, werr := f.Write(data)
-		f.Close()
-		if werr != nil {
-			os.Remove(f.Name())
-			return "", werr
-		}
-		return f.Name(), nil
-	}
-	cleanup := func() {
+	var applied []storeTarget
+	defer func() {
 		for _, p := range pending {
 			os.Remove(p.temp)
 		}
-	}
+	}()
 	commit := func() error {
 		for _, t := range targets {
-			temp, err := stage(t.path, t.after)
+			temp, err := stageStoreTarget(t.path, t.after)
 			if err != nil {
 				return err
 			}
@@ -303,38 +340,60 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 			if err := replaceFile(p.temp, p.path); err != nil {
 				return err
 			}
-			applied = append(applied, p.target)
+			applied = append(applied, p.storeTarget)
 		}
 		return nil
 	}
-	if cerr := commit(); cerr != nil {
-		for i := len(applied) - 1; i >= 0; i-- {
-			a := applied[i]
-			if c, err := content(a.path); err != nil || !sameBytes(c, a.after) {
-				fmt.Fprintf(errw, "ccmorph: %s changed externally; left untouched during rollback\n", filepath.Base(a.path))
-				continue
-			}
-			if a.before == nil {
-				os.Remove(a.path)
-				continue
-			}
-			tmp, err := stage(a.path, a.before)
-			if err == nil {
-				err = os.Rename(tmp, a.path)
-				os.Remove(tmp)
-			}
-			if err != nil {
-				cleanup()
-				return 0, "", err
-			}
+	if err := commit(); err != nil {
+		if rollbackErr := rollbackStoreTargets(applied, errw); rollbackErr != nil {
+			return false, rollbackErr
 		}
-		cleanup()
-		return 0, "", cerr
+		return false, err
 	}
-	cleanup()
-	if a.Wrote != nil && len(applied) > 0 {
-		*a.Wrote = true
+	return len(applied) > 0, nil
+}
+
+func stageStoreTarget(path string, data []byte) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
+		return "", err
 	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".configure.*")
+	if err != nil {
+		return "", err
+	}
+	_, werr := f.Write(data)
+	f.Close()
+	if werr != nil {
+		os.Remove(f.Name())
+		return "", werr
+	}
+	return f.Name(), nil
+}
+
+func rollbackStoreTargets(applied []storeTarget, errw io.Writer) error {
+	for i := len(applied) - 1; i >= 0; i-- {
+		a := applied[i]
+		if c, err := content(a.path); err != nil || !sameBytes(c, a.after) {
+			fmt.Fprintf(errw, "ccmorph: %s changed externally; left untouched during rollback\n", filepath.Base(a.path))
+			continue
+		}
+		if a.before == nil {
+			os.Remove(a.path)
+			continue
+		}
+		tmp, err := stageStoreTarget(a.path, a.before)
+		if err == nil {
+			err = os.Rename(tmp, a.path)
+			os.Remove(tmp)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func removeReplacedStoreCredential(a StoreArgs, lines []string, credentialField string) {
 	// A replacement stops referencing the old login item. Remove it only
 	// after the new conf is committed; a failed save still needs the old item.
 	if runtime.GOOS == "darwin" && !a.Change.KeepCredential && credentialField != "" {
@@ -345,17 +404,4 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 			}
 		}
 	}
-	switch {
-	case op == "prepare-launch":
-		if len(materialize) == 0 {
-			fmt.Fprintln(out, jsonOut(projected))
-		}
-	case op == "seed-model-defaults" && key == "model":
-		v, _ := defaults.Get("model")
-		if v == nil {
-			v = ""
-		}
-		fmt.Fprintln(out, v)
-	}
-	return 0, jsonOut(projected), nil
 }

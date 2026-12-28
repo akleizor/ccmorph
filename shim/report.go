@@ -13,15 +13,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // recordOutcome appends one task outcome beside the usage rows; the join key is
 // the task id.
 func recordOutcome(task, result string) error {
-	if !util.ValidTaskTag(task) || !slices.Contains(outcomes, result) {
+	if !wire.ValidTaskTag(task) || !slices.Contains(outcomes, result) {
 		return fmt.Errorf("usage: %s outcome <task> %s", os.Args[0], strings.Join(outcomes, "|"))
 	}
 	dir := paths.StateDir()
@@ -196,7 +196,7 @@ func parseOutcomeLine(line string, now time.Time) (string, string, time.Time, bo
 	outcome, ok2 := d.str("outcome")
 	ts, ok3 := d.str("timestamp")
 	when, ok4 := parseTime(ts)
-	if !ok1 || !ok2 || !ok3 || !ok4 || !util.ValidTaskTag(task) || !slices.Contains(outcomes, outcome) || when.After(now) {
+	if !ok1 || !ok2 || !ok3 || !ok4 || !wire.ValidTaskTag(task) || !slices.Contains(outcomes, outcome) || when.After(now) {
 		return "", "", time.Time{}, false
 	}
 	return task, outcome, when, true
@@ -277,7 +277,7 @@ func extractRowCost(d *doc, us Span) (*float64, *float64) {
 
 func (rt *reportTotals) recordTaskCost(d *doc, attempt int, when time.Time, cost *float64) {
 	t, ok := d.str("task")
-	if !ok || !util.ValidTaskTag(t) {
+	if !ok || !wire.ValidTaskTag(t) {
 		return
 	}
 	// Whole-task accounting is independent of the spend window. Equal
@@ -402,7 +402,7 @@ func formatPct(part, whole int) string {
 }
 
 func printSpendSummary(days float64, rt *reportTotals, unreadableCount int) {
-	fmt.Printf("ccmorph routing report, last %s day(s)\n", util.FormatG(days))
+	fmt.Printf("ccmorph routing report, last %s day(s)\n", wire.FormatG(days))
 	fmt.Printf("total spend $%.2f\n", rt.total)
 	fmt.Printf("unknown spend %d rows (no cost reported, not estimated)\n", rt.unknown)
 	if unreadableCount > 0 {
@@ -573,7 +573,7 @@ func readRowFile(path string) ([]byte, fileID, error) {
 func rowIdentity(d *doc, ts string, file fileID) string {
 	if id, ok := d.str("response_id"); ok && id != "" {
 		turn, _ := d.str("turn_id")
-		return util.ResponseKey(id, ts, turn)
+		return wire.ResponseKey(id, ts, turn)
 	}
 	// The prefix keeps the name out of the id keys' namespace.
 	if file.archive != "" {

@@ -7,6 +7,9 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"path"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -356,5 +359,276 @@ const msg = "no key may carry the [1m] suffix"
 	}
 	if len(got) != 1 || got[0].Filename != "pkg/bad.go" {
 		t.Fatalf("self-test findings = %v, want [pkg/bad.go]", got)
+	}
+}
+
+// scanNonTestInit flags any package-level `func init()` in non-test Go files.
+// Cross-layer hooks and verbs must be wired explicitly at process entrypoints
+// (e.g. wireRuntime in cmd/ccmorph-core/main.go), never via hidden init side effects.
+func scanNonTestInit(tree fs.FS) ([]token.Position, error) {
+	var findings []token.Position
+	files, err := walkNonTestGo(tree, func(_ string, f *ast.File, fset *token.FileSet) {
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if ok && fn.Recv == nil && fn.Name.Name == "init" {
+				findings = append(findings, fset.PositionFor(fn.Pos(), false))
+			}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	if files == 0 {
+		return nil, fmt.Errorf("non-test init guard scanned zero Go files")
+	}
+	return findings, nil
+}
+
+func TestNoNonTestInit(t *testing.T) {
+	t.Parallel()
+	findings, err := scanNonTestInit(os.DirFS(repoRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pos := range findings {
+		t.Errorf("%s: package-level func init() in non-test Go file; wire runtime hooks explicitly instead", pos)
+	}
+
+	synthetic := fstest.MapFS{
+		"pkg/bad.go": {Data: []byte(`package pkg
+func init() {}
+`)},
+		"pkg/ok_method.go": {Data: []byte(`package pkg
+type S struct{}
+func (S) init() {}
+`)},
+		"pkg/ok_test.go": {Data: []byte(`package pkg
+func init() {}
+`)},
+	}
+	got, err := scanNonTestInit(synthetic)
+	if err != nil {
+		t.Fatalf("self-test failed: %v", err)
+	}
+	if len(got) != 1 || got[0].Filename != "pkg/bad.go" {
+		t.Fatalf("self-test findings = %v, want [pkg/bad.go]", got)
+	}
+}
+
+type archLintSpec struct {
+	components map[string][]string
+	deps       map[string][]string
+}
+
+func parseArchLintSpec(src string) (archLintSpec, error) {
+	spec := archLintSpec{
+		components: map[string][]string{},
+		deps:       map[string][]string{},
+	}
+	section, cur := "", ""
+	for _, raw := range strings.Split(src, "\n") {
+		line := strings.TrimRight(raw, " \t\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if !strings.HasPrefix(line, " ") {
+			switch {
+			case strings.HasPrefix(line, "components:"):
+				section, cur = "components", ""
+			case strings.HasPrefix(line, "deps:"):
+				section, cur = "deps", ""
+			default:
+				section, cur = "", ""
+			}
+			continue
+		}
+		if section == "components" {
+			switch {
+			case strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "    ") && strings.HasSuffix(trimmed, ":"):
+				cur = strings.TrimSuffix(trimmed, ":")
+				if _, ok := spec.components[cur]; !ok {
+					spec.components[cur] = nil
+				}
+			case strings.HasPrefix(line, "    ") && strings.HasPrefix(trimmed, "in:"):
+				val := strings.TrimSpace(strings.TrimPrefix(trimmed, "in:"))
+				if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
+					for _, part := range strings.Split(val[1:len(val)-1], ",") {
+						if p := strings.TrimSpace(part); p != "" {
+							spec.components[cur] = append(spec.components[cur], p)
+						}
+					}
+				} else if val != "" {
+					spec.components[cur] = append(spec.components[cur], val)
+				}
+			case strings.HasPrefix(line, "      - "):
+				val := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
+				if val != "" {
+					spec.components[cur] = append(spec.components[cur], val)
+				}
+			}
+			continue
+		}
+		if section == "deps" {
+			switch {
+			case strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "    ") && strings.HasSuffix(trimmed, ":"):
+				cur = strings.TrimSuffix(trimmed, ":")
+			case strings.HasPrefix(line, "    ") && strings.HasPrefix(trimmed, "mayDependOn:"):
+				val := strings.TrimSpace(strings.TrimPrefix(trimmed, "mayDependOn:"))
+				if !strings.HasPrefix(val, "[") || !strings.HasSuffix(val, "]") {
+					return spec, fmt.Errorf("deps.%s.mayDependOn is not a flow list: %q", cur, val)
+				}
+				inner := strings.TrimSpace(val[1 : len(val)-1])
+				if inner == "" {
+					spec.deps[cur] = []string{}
+					continue
+				}
+				for _, part := range strings.Split(inner, ",") {
+					if p := strings.TrimSpace(part); p != "" {
+						spec.deps[cur] = append(spec.deps[cur], p)
+					}
+				}
+			}
+		}
+	}
+	return spec, nil
+}
+
+func matchArchComponent(pkgDir string, components map[string][]string) (string, bool) {
+	for comp, patterns := range components {
+		for _, pat := range patterns {
+			if prefix, ok := strings.CutSuffix(pat, "/**"); ok {
+				if pkgDir == prefix || strings.HasPrefix(pkgDir, prefix+"/") {
+					return comp, true
+				}
+			} else if pkgDir == pat {
+				return comp, true
+			}
+		}
+	}
+	return "", false
+}
+
+// scanUnusedArchLintGrants checks that every mayDependOn grant in
+// .go-arch-lint.yml is backed by at least one real non-test Go import in tree.
+func scanUnusedArchLintGrants(tree fs.FS, modulePrefix, archLintSrc string) ([]string, error) {
+	spec, err := parseArchLintSpec(archLintSrc)
+	if err != nil {
+		return nil, err
+	}
+	used := map[string]map[string]bool{}
+	fset := token.NewFileSet()
+	files := 0
+	err = fs.WalkDir(tree, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && p != "." && strings.HasPrefix(d.Name(), ".") {
+			return fs.SkipDir
+		}
+		if d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+			return nil
+		}
+		src, err := fs.ReadFile(tree, p)
+		if err != nil {
+			return err
+		}
+		f, err := parser.ParseFile(fset, p, src, parser.ImportsOnly)
+		if err != nil {
+			return err
+		}
+		files++
+		srcDir := path.Dir(p)
+		srcComp, ok := matchArchComponent(srcDir, spec.components)
+		if !ok {
+			return fmt.Errorf("%s: package %q is not covered by any .go-arch-lint.yml component", p, srcDir)
+		}
+		for _, imp := range f.Imports {
+			impPath, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || !strings.HasPrefix(impPath, modulePrefix) {
+				continue
+			}
+			dstDir := strings.TrimPrefix(impPath, modulePrefix)
+			dstComp, ok := matchArchComponent(dstDir, spec.components)
+			if !ok {
+				return fmt.Errorf("%s: imported package %q is not covered by any .go-arch-lint.yml component", p, dstDir)
+			}
+			if used[srcComp] == nil {
+				used[srcComp] = map[string]bool{}
+			}
+			used[srcComp][dstComp] = true
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if files == 0 {
+		return nil, fmt.Errorf("arch-lint minimality guard scanned zero Go files")
+	}
+
+	var unused []string
+	compNames := make([]string, 0, len(spec.deps))
+	for comp := range spec.deps {
+		compNames = append(compNames, comp)
+	}
+	slices.Sort(compNames)
+	for _, comp := range compNames {
+		for _, dep := range spec.deps[comp] {
+			if !used[comp][dep] {
+				unused = append(unused, fmt.Sprintf("%s -> %s", comp, dep))
+			}
+		}
+	}
+	return unused, nil
+}
+
+func TestArchLintGrantsAreMinimal(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, ".go-arch-lint.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unused, err := scanUnusedArchLintGrants(os.DirFS(root), "github.com/akleizor/ccmorph/", string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, edge := range unused {
+		t.Errorf("unused .go-arch-lint.yml grant %s; remove it to keep dependency rules minimal", edge)
+	}
+
+	// Self-test: a minimal spec passes, and adding one unused grant is caught.
+	synthetic := fstest.MapFS{
+		"leaf/a.go": {Data: []byte("package leaf\n")},
+		"util/u.go": {Data: []byte("package util\nimport _ \"example.com/m/leaf\"\n")},
+		"shim/s.go": {Data: []byte("package shim\nimport _ \"example.com/m/leaf\"\n")},
+	}
+	minimalSpec := `version: 3
+components:
+  leaf:
+    in: leaf
+  util:
+    in: util
+  shim:
+    in: shim
+deps:
+  leaf:
+    mayDependOn: []
+  util:
+    mayDependOn: [leaf]
+  shim:
+    mayDependOn: [leaf]
+`
+	if got, err := scanUnusedArchLintGrants(synthetic, "example.com/m/", minimalSpec); err != nil || len(got) != 0 {
+		t.Fatalf("minimal self-test = (%v, %v), want empty", got, err)
+	}
+	bloatedSpec := strings.Replace(minimalSpec, "  shim:\n    mayDependOn: [leaf]", "  shim:\n    mayDependOn: [leaf, util]", 1)
+	got, err := scanUnusedArchLintGrants(synthetic, "example.com/m/", bloatedSpec)
+	if err != nil {
+		t.Fatalf("bloated self-test err: %v", err)
+	}
+	if !slices.Equal(got, []string{"shim -> util"}) {
+		t.Fatalf("bloated self-test = %v, want [shim -> util]", got)
 	}
 }
