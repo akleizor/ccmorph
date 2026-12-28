@@ -37,7 +37,7 @@ var faults = []struct {
 	match *regexp.Regexp
 }{
 	{"budget_exceeded", regexp.MustCompile(`(?i)ccmorph refused this request locally|nothing was sent to the provider`)},
-	{"refused", regexp.MustCompile(`(?i)policy_violation|content_filter|model_refusal|policy_refusal`)},
+	{"refused", regexp.MustCompile(`(?i)policy_violation|content_filter|model_refusal|policy_refusal|\bfrontier_llm\b|can['’]t help with this`)},
 	{"effort", regexp.MustCompile(`(?i)(unsupported|invalid|not support).*effort|effort.*(unsupported|not supported)`)},
 	{"model", regexp.MustCompile(`(?i)model_not_found|unknown model|model.*(not found|not available|does not exist|unsupported)`)},
 	{"auth", regexp.MustCompile(`(?i)\b401\b|authentication_error|invalid api key|not signed in`)},

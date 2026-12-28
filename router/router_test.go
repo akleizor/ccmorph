@@ -1332,3 +1332,142 @@ func TestDispatchDryRunBenchmarkLookup(t *testing.T) {
 		})
 	}
 }
+
+const frontierLLMError = "API Error: deepseek-v4.1-flash can't help with this. Start a new session to continue.\nDetails: `[frontier_llm]`\nMessage ID: msg_bdrk_... (error type invalid_request)"
+
+func TestFailureClassifiesFrontierLLMRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		parts []string
+		want  string
+	}{
+		{"exact issue payload", []string{frontierLLMError}, "refused"},
+		{"marker only", []string{"Details: [frontier_llm]"}, "refused"},
+		{"phrase only", []string{"API Error: deepseek-v4.1-flash can't help with this. Start a new session to continue."}, "refused"},
+		{"uppercase phrase", []string{"API Error: MODEL CAN'T HELP WITH THIS."}, "refused"},
+		{"curly apostrophe phrase", []string{"API Error: model can’t help with this."}, "refused"},
+		{"split fields with invalid_request", []string{"invalid_request", frontierLLMError}, "refused"},
+		{"content_filter control", []string{"API Error: content_filter (error type invalid_request)"}, "refused"},
+		{"model_refusal control", []string{"API Error: model_refusal (error type invalid_request)"}, "refused"},
+		{"plain invalid_request", []string{"API Error: invalid_request"}, "request"},
+		{"invalid_request without safeguard text", []string{"API Error: model returned 400 (error type invalid_request)"}, "request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := failure(tc.parts...); got != tc.want {
+				t.Fatalf("failure(%q) = %q, want %q", tc.parts, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDispatchFrontierLLMRefusalMatchesRefusalHandling(t *testing.T) {
+	for _, tc := range []struct {
+		name, result string
+		wantExit     int
+		wantFailure  string
+	}{
+		{"frontier_llm invalid_request", frontierLLMError, 21, "refused"},
+		{"can't help phrase", "API Error: deepseek-v4.1-flash can't help with this. Start a new session to continue.", 21, "refused"},
+		{"content_filter control", "API Error: content_filter (error type invalid_request)", 21, "refused"},
+		{"model_refusal control", "API Error: model_refusal (error type invalid_request)", 21, "refused"},
+		{"plain invalid_request", "API Error: invalid_request", 1, "request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			encoded, err := json.Marshal(tc.result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := fmt.Sprintf("{\"type\":\"assistant\",\"message\":{\"model\":\"alpha\"}}\n{\"type\":\"result\",\"is_error\":true,\"result\":%s}\n", encoded)
+			e := worker(t, Config{}, "cat <<'CCMORPH_RESULT'\n"+lines+"CCMORPH_RESULT\nexit 1")
+			runCLI(t, tc.wantExit, "dispatch", "--id", "job-refusal", "work")
+			rows := hookOutcomes(t, e)
+			if len(rows) != 1 || rows[0].ID != "job-refusal" || rows[0].Failure != tc.wantFailure || rows[0].End == 0 {
+				t.Fatalf("outcomes = %+v, want single %s outcome", rows, tc.wantFailure)
+			}
+			var state map[string]record
+			if err := read(data("state.json"), &state); err != nil {
+				t.Fatal(err)
+			}
+			if rec := state["alpha/alpha"]; rec.Warm != 0 || rec.Until != 0 || rec.Failures != 0 {
+				t.Fatalf("state[alpha/alpha] = %+v, want no model warm or backoff", rec)
+			}
+			if rec := state["alpha"]; rec.Warm != 0 || rec.Until != 0 || rec.Failures != 0 {
+				t.Fatalf("state[alpha] = %+v, want no provider warm or backoff", rec)
+			}
+		})
+	}
+}
+
+func TestHookFrontierLLMRefusalMatchesRefusalHandling(t *testing.T) {
+	for _, tc := range []struct {
+		name, eventError, message string
+		async                     bool
+		wantFailure               string
+	}{
+		{"sync frontier_llm invalid_request", "invalid_request", frontierLLMError, false, "refused"},
+		{"async frontier_llm invalid_request", "invalid_request", frontierLLMError, true, "refused"},
+		{"sync marker only", "invalid_request", "Details: [frontier_llm]", false, "refused"},
+		{"sync can't help phrase", "invalid_request", "API Error: deepseek-v4.1-flash can't help with this. Start a new session to continue.", false, "refused"},
+		{"sync content_filter control", "invalid_request", "API Error: content_filter (error type invalid_request)", false, "refused"},
+		{"sync model_refusal control", "invalid_request", "API Error: model_refusal (error type invalid_request)", false, "refused"},
+		{"sync plain invalid_request", "invalid_request", "API Error: model returned 400 (error type invalid_request)", false, "request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{Enabled: true, Profiles: map[string]Policy{"free": {Disabled: true}, "freetop": {Disabled: true}, "other": {Disabled: true}}}
+			env := hookSetup(t, cfg, hookDefaultConfs())
+			id := "tu-refusal"
+			code, out, stderr := hookRun(t, "pre", map[string]any{
+				"session_id":  "s1",
+				"tool_name":   "Agent",
+				"tool_use_id": id,
+				"tool_input":  map[string]any{"prompt": "@ccmorph code/mid\nfix bug"},
+			})
+			if code != 0 {
+				t.Fatalf("pre exit %d (stderr=%q)", code, stderr)
+			}
+			hookAssertAllowed(t, out)
+			pending := "pending:" + id
+			event := map[string]any{
+				"session_id":             "s1",
+				"hook_event_name":        "StopFailure",
+				"error":                  tc.eventError,
+				"last_assistant_message": tc.message,
+			}
+			if tc.async {
+				code, _, stderr = hookRun(t, "post", map[string]any{
+					"session_id":  "s1",
+					"tool_name":   "Agent",
+					"tool_use_id": id,
+					"tool_response": map[string]any{
+						"status":  "async_launched",
+						"agentId": "ag-refusal",
+					},
+				})
+				if code != 0 {
+					t.Fatalf("async post exit %d (stderr=%q)", code, stderr)
+				}
+				pending = "pending:ag-refusal"
+				event["agent_id"] = "ag-refusal"
+			}
+			code, _, stderr = hookRun(t, "stopfailure", event)
+			if code != 0 {
+				t.Fatalf("stopfailure exit %d (stderr=%q)", code, stderr)
+			}
+			st := hookState(t, env)
+			if st[pending].Pending != nil {
+				t.Fatalf("%s not cleared by stopfailure", pending)
+			}
+			key := "acct/claude-sonnet-4-6"
+			if rec := st[key]; rec.Warm != 0 || rec.Until != 0 || rec.Failures != 0 {
+				t.Fatalf("state[%s] = %+v, want no model warm or backoff", key, rec)
+			}
+			if rec := st["acct"]; rec.Warm != 0 || rec.Until != 0 || rec.Failures != 0 {
+				t.Fatalf("state[acct] = %+v, want no provider warm or backoff", rec)
+			}
+			rows := hookOutcomes(t, env)
+			if len(rows) != 1 || rows[0].ID != id || rows[0].Failure != tc.wantFailure || rows[0].End == 0 {
+				t.Fatalf("outcomes = %+v, want single %s outcome", rows, tc.wantFailure)
+			}
+		})
+	}
+}
