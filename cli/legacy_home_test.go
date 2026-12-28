@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -188,33 +189,146 @@ func noHarnessHome() []string {
 // the pin.
 var goEnvKeysUnderHome = []string{"GOMODCACHE", "GOCACHE", "GOPATH", "GOPROXY", "GOFLAGS", "GOENV"}
 
-// goEnvForPin asks the Go toolchain, under the home this process started in,
-// where it keeps and finds things — so the harness pin below shields fixtures
-// from the operator's home without silently moving the compiler's caches and
-// settings out from under a test that compiles. The probe must not change the
-// incoming home either, so it runs with telemetry redirected to a private
-// config dir and GOTOOLCHAIN=local, while GOENV still names the config file
-// the incoming home selects: go env then reads the same settings and writes
-// nothing into the home it is inspecting. A toolchain that will not answer is
-// not the harness's to fix: tests that need `go` fail as they already would.
-func goEnvForPin() []string {
-	config, err := os.UserConfigDir()
+// pathInside reports whether child names parent or a path beneath it. Both
+// sides are resolved through symlinks when they exist, so an alias spelling
+// cannot make a directory inside HOME look like a sibling, and components are
+// compared case-insensitively: on a case-insensitive volume (macOS's default,
+// where EvalSymlinks keeps the caller's spelling) HOME/tmp and home/TMP are
+// one directory, and a case-only difference must not pass for a sibling.
+func pathInside(parent, child string) bool {
+	if parent == "" || child == "" {
+		return false
+	}
+	resolve := func(p string) string {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			abs = filepath.Clean(p)
+		}
+		if real, err := filepath.EvalSymlinks(abs); err == nil {
+			return real
+		}
+		return abs
+	}
+	parentParts := pathParts(resolve(parent))
+	childParts := pathParts(resolve(child))
+	if len(childParts) < len(parentParts) {
+		return false
+	}
+	for i := range parentParts {
+		if !strings.EqualFold(parentParts[i], childParts[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// pathParts splits a cleaned absolute path into its volume and components, so
+// two spellings can be compared component by component.
+func pathParts(p string) []string {
+	vol := filepath.VolumeName(p)
+	rest := strings.TrimPrefix(p, vol)
+	rest = strings.Trim(rest, string(filepath.Separator))
+	if rest == "" {
+		return []string{vol}
+	}
+	return append([]string{vol}, strings.Split(rest, string(filepath.Separator))...)
+}
+
+// privateTempDir creates a temporary directory guaranteed to sit outside home.
+// os.MkdirTemp("", ...) derives its parent from TMPDIR, which a runner can
+// point inside the home being inspected; a caller redirecting child writes
+// into a "private" scratch directory must not then write into that home even
+// transiently. Bases inside home are skipped before creating anything, and
+// conventional temp roots outside it are tried as fallbacks.
+func privateTempDir(home, pattern string) (string, error) {
+	bases := []string{os.TempDir()}
+	if home != "" {
+		// A disposable test home usually has a writable parent, which keeps
+		// this working even where global temp roots are sealed off.
+		bases = append(bases, filepath.Dir(home))
+	}
+	bases = append(bases, "/tmp", "/var/tmp")
+	seen := make(map[string]bool, len(bases))
+	var failures []string
+	for _, base := range bases {
+		if base == "" {
+			continue
+		}
+		base = filepath.Clean(base)
+		if seen[base] {
+			continue
+		}
+		seen[base] = true
+		if pathInside(home, base) {
+			failures = append(failures, base+" (inside home)")
+			continue
+		}
+		dir, err := os.MkdirTemp(base, pattern)
+		if err != nil {
+			failures = append(failures, base+" ("+err.Error()+")")
+			continue
+		}
+		if pathInside(home, dir) {
+			_ = os.RemoveAll(dir)
+			failures = append(failures, base+" (result inside home)")
+			continue
+		}
+		return dir, nil
+	}
+	return "", fmt.Errorf("no temporary directory outside home %q: %s", home, strings.Join(failures, "; "))
+}
+
+// goEnvProbeDir selects the probe's private scratch directory outside the
+// incoming home, so TEST_TELEMETRY_DIR and XDG_CONFIG_HOME cannot point back
+// into the home the probe is inspecting when TMPDIR does.
+func goEnvProbeDir(home string) (string, error) {
+	dir, err := privateTempDir(home, "ccmorph-goenv.")
 	if err != nil {
-		return nil
+		return "", err
 	}
-	goenv := os.Getenv("GOENV")
-	if goenv == "" {
-		goenv = filepath.Join(config, "go", "env")
+	// Go's telemetry parent forks a sidecar upload child whenever the local
+	// upload token is absent; that child outlives `go env` and keeps writing
+	// under TEST_TELEMETRY_DIR, racing whoever removes the private directory.
+	// Pre-seeding the token the toolchain itself uses for the same throttle
+	// keeps the counter file write (done by the go process itself) while
+	// spawning no sidecar.
+	local := filepath.Join(dir, "telemetry", "local")
+	if err := os.MkdirAll(local, 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
 	}
-	private, err := os.MkdirTemp("", "ccmorph-goenv.")
-	if err != nil {
-		return nil
+	if err := os.WriteFile(filepath.Join(local, "upload.token"), nil, 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
 	}
-	defer os.RemoveAll(private)
+	return dir, nil
+}
+
+// removePrivateDir removes a probe scratch directory. Go's telemetry child
+// can still be writing inside it just after the go command exits, so a first
+// RemoveAll can fail with a non-empty directory; retry briefly instead of
+// leaving the dir behind or failing the test's TempDir cleanup.
+func removePrivateDir(dir string) error {
+	var err error
+	for range 20 {
+		if err = os.RemoveAll(dir); err == nil {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return err
+}
+
+// goEnvProbeEnv builds the environment for the go env probe: GOENV names the
+// config file the incoming home selects, GOTOOLCHAIN=local keeps the probe off
+// the network, and the remaining overrides keep the probe from writing into
+// the home it is inspecting.
+func goEnvProbeEnv(goenv, private string) []string {
 	overrides := map[string]string{
-		"GOENV":           goenv,
-		"GOTOOLCHAIN":     "local",
-		"XDG_CONFIG_HOME": private,
+		"GOENV":              goenv,
+		"GOTOOLCHAIN":        "local",
+		"XDG_CONFIG_HOME":    private,
+		"TEST_TELEMETRY_DIR": filepath.Join(private, "telemetry"),
 	}
 	env := make([]string, 0, len(os.Environ())+len(overrides))
 	for _, kv := range os.Environ() {
@@ -226,9 +340,39 @@ func goEnvForPin() []string {
 	for name, value := range overrides {
 		env = append(env, name+"="+value)
 	}
+	return env
+}
+
+// goEnvForPin asks the Go toolchain, under the home this process started in,
+// where it keeps and finds things — so the harness pin below shields fixtures
+// from the operator's home without silently moving the compiler's caches and
+// settings out from under a test that compiles. The probe must not change the
+// incoming home either, so it runs with GOTOOLCHAIN=local and telemetry
+// redirected to a private directory on every platform: XDG_CONFIG_HOME covers
+// Unix, but os.UserConfigDir ignores it on macOS and resolves telemetry under
+// $HOME/Library/Application Support, which TEST_TELEMETRY_DIR overrides. GOENV
+// still names the config file the incoming home selects: go env then reads the
+// same settings and writes nothing into the home it is inspecting. A toolchain
+// that will not answer is not the harness's to fix: tests that need `go` fail
+// as they already would.
+func goEnvForPin() []string {
+	config, err := os.UserConfigDir()
+	if err != nil {
+		return nil
+	}
+	home, _ := os.UserHomeDir()
+	goenv := os.Getenv("GOENV")
+	if goenv == "" {
+		goenv = filepath.Join(config, "go", "env")
+	}
+	private, err := goEnvProbeDir(home)
+	if err != nil {
+		return nil
+	}
+	defer removePrivateDir(private)
 	args := append([]string{"env"}, goEnvKeysUnderHome...)
 	cmd := exec.Command("go", args...)
-	cmd.Env = env
+	cmd.Env = goEnvProbeEnv(goenv, private)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil
@@ -242,6 +386,142 @@ func goEnvForPin() []string {
 		parsed[i] = goEnvKeysUnderHome[i] + "=" + strings.TrimSuffix(line, "\r")
 	}
 	return parsed
+}
+
+// TestGoEnvProbeRedirectsTelemetryOutOfTheIncomingHome pins the probe's
+// ability to inspect the incoming home without writing to it. Go telemetry
+// follows os.UserConfigDir, which ignores XDG_CONFIG_HOME on macOS, so the
+// probe must redirect the toolchain's telemetry directory itself, and its
+// private directory must stay outside the incoming home even when TMPDIR
+// points inside it. The test uses the probe's own directory selection, removes
+// XDG_CONFIG_HOME to stand in for a platform that does not honor it, checks
+// that the toolchain's answers still come from the incoming home's GOENV
+// file, and requires the incoming home tree and that file to stay unchanged
+// while telemetry lands in the probe's private directory.
+func TestGoEnvProbeRedirectsTelemetryOutOfTheIncomingHome(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		inherited string
+		tmpdir    string
+	}{
+		{"xdg-ignored", "", ""},
+		{"inherited-telemetry-dir-in-home", "inherited-telemetry", ""},
+		{"tmpdir-under-home", "", "under-home"},
+		{"tmpdir-is-home", "", "home"},
+		{"tmpdir-case-variant-under-home", "", "case-under-home"},
+		{"tmpdir-case-variant-is-home", "", "case-home"},
+		{"inherited-telemetry-dir-and-tmpdir-under-home", "inherited-telemetry", "under-home"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := legacyLinkHome(t)
+			goenv := filepath.Join(home, "go-env")
+			if err := os.WriteFile(goenv, []byte("GOFLAGS=-mod=readonly\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", home)
+			switch tc.tmpdir {
+			case "under-home":
+				tmp := filepath.Join(home, "tmp")
+				if err := os.MkdirAll(tmp, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TMPDIR", tmp)
+			case "home":
+				t.Setenv("TMPDIR", home)
+			case "case-under-home":
+				// A case-insensitive volume treats this as home/tmp.
+				t.Setenv("TMPDIR", filepath.Join(strings.ToUpper(home), "TMP"))
+			case "case-home":
+				t.Setenv("TMPDIR", strings.ToUpper(home))
+			}
+			if tc.inherited != "" {
+				t.Setenv("TEST_TELEMETRY_DIR", filepath.Join(home, tc.inherited))
+			} else {
+				t.Setenv("TEST_TELEMETRY_DIR", "")
+			}
+			before := homeTree(t, home)
+			private, err := goEnvProbeDir(home)
+			if err != nil {
+				t.Fatalf("the probe could not choose a private directory outside the incoming home: %v", err)
+			}
+			defer removePrivateDir(private)
+			if pathInside(home, private) {
+				t.Fatalf("the probe chose a private directory inside the incoming home: %q", private)
+			}
+			raw := goEnvProbeEnv(goenv, private)
+			env := make([]string, 0, len(raw))
+			for _, kv := range raw {
+				name, _, _ := strings.Cut(kv, "=")
+				// Also drop an inherited GOFLAGS so the answer must come from
+				// the incoming home's GOENV file.
+				if name == "XDG_CONFIG_HOME" || name == "GOFLAGS" {
+					continue
+				}
+				env = append(env, kv)
+			}
+			args := append([]string{"env"}, goEnvKeysUnderHome...)
+			cmd := exec.Command("go", args...)
+			cmd.Env = env
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("go env under the probe environment failed: %v", err)
+			}
+			lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+			if len(lines) != len(goEnvKeysUnderHome) {
+				t.Fatalf("go env answered %d lines, want %d: %q", len(lines), len(goEnvKeysUnderHome), out)
+			}
+			values := map[string]string{}
+			for i, line := range lines {
+				values[goEnvKeysUnderHome[i]] = strings.TrimSuffix(line, "\r")
+			}
+			if values["GOENV"] != goenv {
+				t.Errorf("GOENV = %q, want %q", values["GOENV"], goenv)
+			}
+			if values["GOFLAGS"] != "-mod=readonly" {
+				t.Errorf("GOFLAGS = %q, want %q", values["GOFLAGS"], "-mod=readonly")
+			}
+			if after := homeTree(t, home); !slices.Equal(before, after) {
+				t.Fatalf("the probe changed the incoming home:\nbefore: %v\nafter:  %v", before, after)
+			}
+			if got, err := os.ReadFile(goenv); err != nil || string(got) != "GOFLAGS=-mod=readonly\n" {
+				t.Fatalf("the probe changed the incoming GOENV file: err=%v content=%q", err, got)
+			}
+			entries, err := os.ReadDir(filepath.Join(private, "telemetry", "local"))
+			if err != nil {
+				t.Fatalf("the probe wrote no telemetry to its private directory: err=%v", err)
+			}
+			wroteCounter := false
+			for _, e := range entries {
+				if e.Name() != "upload.token" {
+					wroteCounter = true
+				}
+			}
+			if !wroteCounter {
+				t.Fatalf("the probe wrote no telemetry counter to its private directory: entries=%v", entries)
+			}
+		})
+	}
+}
+
+// pathInside must see a case-only spelling difference as the same directory:
+// on macOS's default case-insensitive volume EvalSymlinks keeps the caller's
+// spelling and filepath.Rel compares case-sensitively, so a TMPDIR spelled
+// with different case from HOME would otherwise pass as outside it.
+func TestPathInsideComparesComponentsCaseInsensitively(t *testing.T) {
+	home := "/Users/someone/Home"
+	for _, in := range []struct {
+		child string
+		want  bool
+	}{
+		{"/users/someone/home/tmp", true},
+		{"/USERS/SOMEONE/HOME", true},
+		{"/users/someone/homework/tmp", false},
+		{"/Users/someone/tmp", false},
+	} {
+		if got := pathInside(home, in.child); got != in.want {
+			t.Errorf("pathInside(%q, %q) = %v, want %v", home, in.child, got, in.want)
+		}
+	}
 }
 
 // GH-2138: dispatch's secureDirs reads paths.Home() before any fixture's own
@@ -265,6 +545,43 @@ func TestTheHarnessHomeShieldsFixturesFromALegacyLinkOutside(t *testing.T) {
 	}
 	if after := homeTree(t, home); !slices.Equal(before, after) {
 		t.Fatalf("the child changed its incoming home:\nbefore: %v\nafter:  %v", before, after)
+	}
+}
+
+// A fresh harness process must keep all of its private scratch directories
+// out of the incoming home even when TMPDIR points inside it: TestMain's state
+// root, pinned home and TMPDIR and the go env probe's private directory all
+// derive from temporary directories that would otherwise land under the home
+// the guard asserts is untouched.
+func TestHarnessScratchStaysOutOfTheIncomingHomeWhenTmpdirPointsInside(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		tmpdir string
+	}{
+		{"tmpdir-under-home", "under-home"},
+		{"tmpdir-is-home", "home"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := legacyLinkHome(t)
+			tmp := home
+			if tc.tmpdir == "under-home" {
+				tmp = filepath.Join(home, "tmp")
+				if err := os.MkdirAll(tmp, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := homeTree(t, home)
+			out, err := legacyLinkChild(t, home, false, append(noHarnessHome(), "TMPDIR="+tmp)...)
+			if err != nil {
+				t.Fatalf("a fresh harness process with TMPDIR inside its incoming home failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(out, "--- PASS: TestRetiredTopLevelVerbsPointToReplacements") {
+				t.Fatalf("the child never ran the fixture:\n%s", out)
+			}
+			if after := homeTree(t, home); !slices.Equal(before, after) {
+				t.Fatalf("the child changed its incoming home:\nbefore: %v\nafter:  %v", before, after)
+			}
+		})
 	}
 }
 
