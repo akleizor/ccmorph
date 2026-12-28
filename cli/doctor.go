@@ -80,6 +80,10 @@ func (l *launcher) doctor(name string, verbose bool) int {
 			return l.doctorEnvironment()
 		}
 		l.status("FAIL", "profile: no profile selected (use: ccmorph doctor <profile>)")
+		// GH-2209: the daemon runs without needing any profile (serve starts
+		// it for the whole state dir), so a report that resolves no profile
+		// still has a daemon to answer for.
+		l.doctorDaemonBinary()
 		l.accountsHint()
 		return 1
 	}
@@ -172,6 +176,7 @@ func (l *launcher) doctor(name string, verbose bool) int {
 	}
 	report("OK", "profile: "+name+" ("+profile.KindLabel(typ, f["provider"])+")")
 	report("OK", "ccmorph: "+l.version+" (command: ccmorph)")
+	l.doctorDaemonBinary()
 	if !l.doctorClaude() && firstFix == "" {
 		firstFix = util.ClaudeMissing
 	}
@@ -451,4 +456,31 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		return 0
 	}
 	return 1
+}
+
+// doctorDaemonBinary reports the single daemon's binary staleness (GH-2209):
+// a daemon never restarted after an upgrade keeps serving sessions on the old
+// code, which is how #2205 lost a supervised daemon silently. It is called
+// from every doctor report — the profile report, the environment report and
+// the no-profile-selected refusal — because `ccmorph serve` runs the daemon
+// without needing any profile, so a profile-free invocation still has one to
+// answer for. When no daemon answers there is nothing to say. Like the
+// masking row (#293) this warns without weighing on the verdict: the daemon
+// runs and the profile starts — the fix is a daemon restart, not a profile
+// edit.
+func (l *launcher) doctorDaemonBinary() {
+	h, err := probeDaemon(util.DaemonSocketPath(l.dir))
+	if err != nil {
+		return
+	}
+	ver := h.Version
+	if ver == "" {
+		ver = "unknown"
+	}
+	switch {
+	case h.Outdated:
+		l.status("WARN", "daemon: v"+ver+" runs a binary the on-disk ccmorph has since replaced — restart the daemon to pick up the upgrade")
+	case util.IsCoreIdentityOlder(h.Binary, util.CurrentCoreIdentity()):
+		l.status("WARN", "daemon: v"+ver+" is older than this ccmorph (v"+l.version+") — restart the daemon to pick up the upgrade")
+	}
 }

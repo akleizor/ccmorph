@@ -83,6 +83,11 @@ func (l *launcher) doctorClaude() bool {
 func (l *launcher) doctorEnvironment() int {
 	failed := 0
 	l.status("OK", "ccmorph: "+l.version)
+	// GH-2209: `ccmorph serve` starts the single daemon without requiring any
+	// profile, so the environment report — what a no-profile install runs —
+	// carries the daemon row too; staleness must not live only in the
+	// profile-specific report.
+	l.doctorDaemonBinary()
 	if !l.doctorClaude() {
 		failed = 1
 	}

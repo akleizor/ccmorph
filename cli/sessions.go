@@ -71,10 +71,22 @@ type LiveSession struct {
 	StartedAt       int64    `json:"started_at,omitempty"`
 }
 
+// DaemonStatus is the single ccmorph daemon's identity as `ccmorph sessions`
+// sees it (GH-2209): version and binary identity, and whether it runs older
+// code than the on-disk ccmorph (Outdated).
+type DaemonStatus struct {
+	Running  bool   `json:"running"`
+	PID      int    `json:"pid,omitempty"`
+	Version  string `json:"version,omitempty"`
+	Binary   string `json:"binary,omitempty"`
+	Outdated bool   `json:"outdated"`
+}
+
 // SessionsReport is the structured payload printed by `ccmorph sessions --json`.
 type SessionsReport struct {
 	CurrentVersion string        `json:"current_version"`
 	CurrentBinary  string        `json:"current_binary,omitempty"`
+	Daemon         DaemonStatus  `json:"daemon"`
 	Sessions       []LiveSession `json:"sessions"`
 }
 
@@ -180,6 +192,15 @@ func (l *launcher) discoverSessions() SessionsReport {
 		CurrentVersion: l.version,
 		CurrentBinary:  curBin,
 		Sessions:       []LiveSession{},
+	}
+	if h, err := probeDaemon(util.DaemonSocketPath(l.dir)); err == nil {
+		report.Daemon = DaemonStatus{
+			Running:  true,
+			PID:      h.PID,
+			Version:  h.Version,
+			Binary:   h.Binary,
+			Outdated: daemonBinaryOutdated(h, util.CurrentCoreIdentity()),
+		}
 	}
 	table := util.ProcessTable()
 	seenClaude := map[int]bool{}
@@ -348,6 +369,17 @@ func (l *launcher) sessions(args []string) int {
 		enc.SetEscapeHTML(false)
 		_ = enc.Encode(report)
 		return 0
+	}
+	if report.Daemon.Running {
+		ver := report.Daemon.Version
+		if ver == "" {
+			ver = "?"
+		}
+		line := "daemon: v" + ver + " (pid " + strconv.Itoa(report.Daemon.PID) + ")"
+		if report.Daemon.Outdated {
+			line += " — outdated: the on-disk ccmorph binary is newer"
+		}
+		fmt.Println(line)
 	}
 	if len(report.Sessions) == 0 {
 		fmt.Println(l.dim + "No running ccmorph sessions." + l.reset)

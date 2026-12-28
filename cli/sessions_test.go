@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -329,5 +330,110 @@ func TestGCStaleSweepsDeadSessionRecords(t *testing.T) {
 	}
 	if _, err := os.Stat(live); err != nil {
 		t.Errorf("live session record was reaped: %v", err)
+	}
+}
+
+// withProbeDaemon answers sessions' and doctor's daemon probe with a fixed
+// /health payload for the duration of one test. The cleanup restores the real
+// probe, not a previous test's fake — a test may call this more than once.
+var realProbeDaemon = probeDaemon
+
+func withProbeDaemon(t *testing.T, h util.DaemonHealth, err error) {
+	t.Helper()
+	t.Cleanup(func() { probeDaemon = realProbeDaemon })
+	probeDaemon = func(string) (util.DaemonHealth, error) { return h, err }
+}
+
+func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
+	dir := t.TempDir()
+	profiles := t.TempDir()
+	l := &launcher{dir: dir, profileDirs: profiles, version: "0.6.64"}
+
+	read := func() SessionsReport {
+		t.Helper()
+		out, rc := captureStdout(t, func() int { return l.sessions([]string{"--json"}) })
+		if rc != 0 {
+			t.Fatalf("sessions --json rc = %d", rc)
+		}
+		var report SessionsReport
+		if err := json.Unmarshal([]byte(out), &report); err != nil {
+			t.Fatalf("decode json: %v\nraw: %s", err, out)
+		}
+		return report
+	}
+
+	// A current daemon: version and binary shown, no outdated marker.
+	withProbeDaemon(t, util.DaemonHealth{
+		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(),
+	}, nil)
+	report := read()
+	if !report.Daemon.Running {
+		t.Fatal("a live daemon must be reported")
+	}
+	if report.Daemon.Version != Version {
+		t.Errorf("daemon version = %q, want %q", report.Daemon.Version, Version)
+	}
+	if report.Daemon.Binary != util.CurrentCoreIdentity() {
+		t.Errorf("daemon binary = %q, want %q", report.Daemon.Binary, util.CurrentCoreIdentity())
+	}
+	if report.Daemon.Outdated {
+		t.Errorf("an up-to-date daemon must not be marked outdated: %+v", report.Daemon)
+	}
+	human, rc := captureStdout(t, func() int { return l.sessions(nil) })
+	if rc != 0 {
+		t.Fatalf("sessions rc = %d", rc)
+	}
+	if !strings.Contains(human, "daemon: v"+Version) {
+		t.Errorf("human output must show the daemon version: %q", human)
+	}
+	if strings.Contains(human, "outdated") {
+		t.Errorf("an up-to-date daemon must carry no outdated marker: %q", human)
+	}
+
+	// The daemon says its own on-disk binary replaced it: outdated in both
+	// views.
+	withProbeDaemon(t, util.DaemonHealth{
+		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(), Outdated: true,
+	}, nil)
+	if report = read(); !report.Daemon.Outdated {
+		t.Errorf("stale daemon must be outdated in --json: %+v", report.Daemon)
+	}
+	human, rc = captureStdout(t, func() int { return l.sessions(nil) })
+	if rc != 0 || !strings.Contains(human, "outdated") {
+		t.Errorf("stale daemon must carry the outdated marker, rc=%d out=%q", rc, human)
+	}
+
+	// An identity strictly older than this command (Cellar-style upgrade at a
+	// new path) is outdated too, even without the daemon's own flag.
+	withProbeDaemon(t, util.DaemonHealth{
+		PID: 4242, Version: Version, Binary: staleIdentity(t, util.CurrentCoreIdentity()),
+	}, nil)
+	if report = read(); !report.Daemon.Outdated {
+		t.Errorf("daemon older than this command must be outdated in --json: %+v", report.Daemon)
+	}
+	human, rc = captureStdout(t, func() int { return l.sessions(nil) })
+	if rc != 0 || !strings.Contains(human, "outdated") {
+		t.Errorf("daemon older than this command must carry the marker, rc=%d out=%q", rc, human)
+	}
+}
+
+func TestSessionsWithoutDaemonReportsNone(t *testing.T) {
+	dir := t.TempDir()
+	withProbeDaemon(t, util.DaemonHealth{}, errors.New("connect: no such file or directory"))
+	l := &launcher{dir: dir, profileDirs: t.TempDir(), version: "0.6.64"}
+	out, rc := captureStdout(t, func() int { return l.sessions([]string{"--json"}) })
+	if rc != 0 {
+		t.Fatalf("sessions --json rc = %d", rc)
+	}
+	var report SessionsReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("decode json: %v\nraw: %s", err, out)
+	}
+	if report.Daemon.Running {
+		t.Errorf("no daemon may be reported without a live socket: %+v", report.Daemon)
+	}
+	human, rc := captureStdout(t, func() int { return l.sessions(nil) })
+	if rc != 0 || strings.Contains(human, "daemon:") {
+		t.Errorf("no daemon line without a daemon, rc=%d out=%q", rc, human)
 	}
 }

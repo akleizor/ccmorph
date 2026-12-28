@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/util"
 )
 
 // doctorOutput runs doctor for one profile and returns what it printed with its
@@ -476,5 +477,111 @@ func TestDoctorRefusesAnInvalidDefaultBeforeAnyCaseRescue(t *testing.T) {
 	out, rc := doctorOutput(t, l, "")
 	if rc != 1 || out != "" {
 		t.Fatalf("an invalid default must be refused before any check row, rc=%d:\n%s", rc, out)
+	}
+}
+
+// GH-2209: a supervised daemon that was never restarted after an upgrade kept
+// serving sessions on old code unnoticed. Doctor compares the daemon's binary
+// identity against this command's and the file on disk, and warns — the daemon
+// still runs, so the row must not turn the verdict.
+func TestDoctorWarnsWhenDaemonBinaryIsStale(t *testing.T) {
+	state := t.TempDir()
+	profiles := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "prov.conf"), []byte("type=provider\nprovider=antigravity\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", t.TempDir())
+	l := &launcher{dir: state, profileDirs: profiles, version: Version}
+
+	base, baseRC := doctorOutput(t, l, "prov")
+	if strings.Contains(base, "daemon:") {
+		t.Fatalf("doctor must not mention a daemon that is not running:\n%s", base)
+	}
+
+	// A daemon on the current identity passes clean.
+	withProbeDaemon(t, util.DaemonHealth{
+		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(),
+	}, nil)
+	cur, curRC := doctorOutput(t, l, "prov")
+	if strings.Contains(cur, "daemon:") {
+		t.Fatalf("an up-to-date daemon must pass doctor clean:\n%s", cur)
+	}
+	if curRC != baseRC {
+		t.Fatalf("an up-to-date daemon changed the verdict: rc=%d vs %d", curRC, baseRC)
+	}
+
+	// The daemon's own flag: its binary was replaced on disk.
+	withProbeDaemon(t, util.DaemonHealth{
+		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(), Outdated: true,
+	}, nil)
+	stale, staleRC := doctorOutput(t, l, "prov")
+	if !strings.Contains(stale, "WARN daemon:") {
+		t.Fatalf("a stale daemon must warn:\n%s", stale)
+	}
+	if strings.Contains(stale, "FAIL daemon:") {
+		t.Fatalf("a stale daemon is a warning, not an error:\n%s", stale)
+	}
+	if staleRC != baseRC {
+		t.Fatalf("a stale-daemon warning must not change the exit status: rc=%d vs %d", staleRC, baseRC)
+	}
+
+	// A daemon whose identity is strictly older than this command warns too.
+	withProbeDaemon(t, util.DaemonHealth{
+		PID: 4242, Version: Version, Binary: staleIdentity(t, util.CurrentCoreIdentity()),
+	}, nil)
+	stale, staleRC = doctorOutput(t, l, "prov")
+	if !strings.Contains(stale, "WARN daemon:") {
+		t.Fatalf("a daemon older than this command must warn:\n%s", stale)
+	}
+	if strings.Contains(stale, "FAIL daemon:") || staleRC != baseRC {
+		t.Fatalf("staleness must stay a warning: rc=%d vs %d\n%s", staleRC, baseRC, stale)
+	}
+}
+
+// GH-2209 refusal: `ccmorph serve` starts the single daemon without needing
+// any profile, so the reports doctor gives when no profile resolves — the
+// environment report of a fresh install and the no-default refusal — must
+// carry the daemon row too. The staleness check may not live only in the
+// profile-specific report.
+func TestDoctorReportsDaemonStalenessWithoutAnyProfile(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	env := &launcher{dir: t.TempDir(), profileDirs: t.TempDir(), version: Version}
+
+	withProbeDaemon(t, util.DaemonHealth{}, errors.New("connect: no such file or directory"))
+	base, baseRC := doctorOutput(t, env, "")
+	if strings.Contains(base, "daemon:") {
+		t.Fatalf("doctor must not mention a daemon that is not running:\n%s", base)
+	}
+
+	withProbeDaemon(t, util.DaemonHealth{
+		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(), Outdated: true,
+	}, nil)
+	warn, warnRC := doctorOutput(t, env, "")
+	if !strings.Contains(warn, "WARN daemon:") {
+		t.Fatalf("a stale daemon must warn from the environment report:\n%s", warn)
+	}
+	if strings.Contains(warn, "FAIL daemon:") {
+		t.Fatalf("a stale daemon is a warning, not an error:\n%s", warn)
+	}
+	if warnRC != baseRC {
+		t.Fatalf("the daemon row must not weigh on the environment verdict: rc=%d vs %d", warnRC, baseRC)
+	}
+
+	// Profiles configured but no default selected: the refusal still has the
+	// daemon to answer for.
+	state := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "prov.conf"), []byte("type=provider\nprovider=antigravity\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l := &launcher{dir: state, profileDirs: t.TempDir(), version: Version}
+	out, rc := doctorOutput(t, l, "")
+	if !strings.Contains(out, "FAIL profile: no profile selected") {
+		t.Fatalf("with no default the report is the no-selection refusal:\n%s", out)
+	}
+	if !strings.Contains(out, "WARN daemon:") {
+		t.Fatalf("the no-selection refusal must still warn about a stale daemon:\n%s", out)
+	}
+	if rc != 1 {
+		t.Fatalf("the refusal's verdict must stay its own (1), got %d", rc)
 	}
 }

@@ -1,6 +1,7 @@
 package util
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
@@ -291,6 +292,77 @@ func IsCoreIdentityOlder(got, want string) bool {
 		}
 	}
 	return gmt < wmt
+}
+
+// BinaryFileVersion asks the executable at path which release it is by
+// running `<path> --version` — the one entry every ccmorph release answers
+// before reading config or the network (cli/main.go). It returns "" when the
+// file cannot be run, does not answer in time, or names no release: a caller
+// must not guess a release from a timestamp. BinaryIdentity stamps the
+// RUNNING process's version (currentCoreVersion) onto whatever path it is
+// handed, so it can name this process's release but never another file's —
+// asking the binary is the only way to learn the release installed on disk.
+func BinaryFileVersion(path string) string {
+	if path == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--version")
+	// A wedged binary's helpers can outlive it holding the output pipe (the
+	// same guard claude's auth status carries in doctor).
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	fields := strings.Fields(string(out))
+	for i := len(fields) - 1; i >= 0; i-- {
+		if v, ok := parseSemver3(fields[i]); ok {
+			return fmt.Sprintf("%d.%d.%d", v[0], v[1], v[2])
+		}
+	}
+	return ""
+}
+
+// OnDiskBinaryOutdated reports whether the binary file currently at path is
+// strictly newer, in the same core-identity order IsCoreIdentityOlder uses —
+// release version first, mtime only to separate builds of one release — than
+// the identity a running process captured when it started (runningID, from
+// CurrentCoreIdentity). It answers the daemon's staleness question: my own
+// path now holds a newer release than the code I am running, so I survived an
+// upgrade without being restarted. versionOf names the release the file at
+// path carries; production passes BinaryFileVersion, which asks the binary
+// itself, because BinaryIdentity stamps the running process's version and so
+// cannot see a release upgrade sitting on disk (the comparison would be
+// semver-tied and decided by mtime alone). When versionOf cannot name a
+// release — the file cannot run, or predates the answer — mtime is the only
+// witness left and the stamped identity decides. An empty or unparsable
+// identity, an empty path, or a missing file is never "outdated".
+func OnDiskBinaryOutdated(runningID, path string, versionOf func(string) string) bool {
+	if runningID == "" || path == "" {
+		return false
+	}
+	if _, _, _, ok := parseCoreIdentity(runningID); !ok {
+		return false
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil && real != "" {
+		path = real
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	if versionOf != nil {
+		if v, ok := parseSemver3(versionOf(path)); ok {
+			// The hash slot holds a fixed token: the order IsCoreIdentityOlder
+			// compares release and mtime and never the hash, and a /health
+			// answer must not pay for hashing a whole binary.
+			fileID := fmt.Sprintf("%d.%d.%d|%d|ondisk", v[0], v[1], v[2], fi.ModTime().UnixNano())
+			return IsCoreIdentityOlder(runningID, fileID)
+		}
+	}
+	return IsCoreIdentityOlder(runningID, BinaryIdentity(path))
 }
 
 func probeHealth(port string) (coreID string, ok bool) {

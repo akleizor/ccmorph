@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"github.com/akleizor/ccmorph/util"
 	"io"
@@ -855,5 +856,87 @@ func TestDaemonTurnKeepsUsageRowsOutOfHomeState(t *testing.T) {
 	fallback := filepath.Join(home, ".local", "state", "ccmorph")
 	if _, err := os.Stat(fallback); !os.IsNotExist(err) {
 		t.Fatalf("GH-2181: the turn wrote into the $HOME fallback ledger %s (err=%v)", fallback, err)
+	}
+}
+
+// staleIdentity re-stamps a core identity with an mtime one hour in the past:
+// the same version and hash, strictly older than anything on disk now. It
+// makes a freshly started daemon look like one that survived an in-place
+// upgrade without inventing a second binary.
+func staleIdentity(t *testing.T, id string) string {
+	t.Helper()
+	parts := strings.Split(id, "|")
+	if len(parts) != 3 {
+		t.Fatalf("unexpected core identity %q", id)
+	}
+	return parts[0] + "|" + strconv.FormatInt(time.Now().Add(-time.Hour).UnixNano(), 10) + "|" + parts[2]
+}
+
+func TestDaemonHealthReportsBinaryIdentityAndOutdated(t *testing.T) {
+	state := t.TempDir()
+	profiles := filepath.Join(state, "profiles")
+	_ = os.MkdirAll(profiles, 0o700)
+
+	ds := newDaemonServer(state, profiles, false, nil)
+	defer ds.Close()
+
+	health := func() map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		ds.handleHealth(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("health body is not json: %v (%s)", err, rec.Body.String())
+		}
+		return body
+	}
+
+	body := health()
+	if got, _ := body["binary"].(string); got != util.CurrentCoreIdentity() {
+		t.Fatalf("health binary = %q, want current core identity %q", got, util.CurrentCoreIdentity())
+	}
+	if got, _ := body["version"].(string); got != Version {
+		t.Fatalf("health version = %q, want %q", got, Version)
+	}
+	if got, ok := body["outdated"].(bool); !ok || got {
+		t.Fatalf("an unreplaced daemon binary must answer outdated false, got %v", body["outdated"])
+	}
+
+	// A release upgrade landed at the daemon's own path: the file answers
+	// `--version` with a newer release than the daemon's captured identity.
+	// The file's mtime equals the identity's (it is the same file on disk —
+	// a stamp that only knows the running version would see a tie); only the
+	// release read off the binary can order these (GH-2209 refusal).
+	olderStart := strconv.FormatInt(time.Now().Add(-time.Hour).UnixNano(), 10)
+	setDaemon := func(id string, diskRelease string) {
+		t.Helper()
+		ds.mu.Lock()
+		ds.binID = id
+		ds.versionProbe = func(string) string { return diskRelease }
+		ds.mu.Unlock()
+	}
+
+	// Daemon at 0.6.73 started an hour ago; disk reports 0.6.74.
+	setDaemon("0.6.73|"+olderStart+"|cafe2468", "0.6.74")
+	body = health()
+	if got, ok := body["outdated"].(bool); !ok || !got {
+		t.Fatalf("a daemon whose path now holds a newer release must answer outdated true, got %v", body["outdated"])
+	}
+
+	// Disk reports an OLDER release written after start (a downgrade): the
+	// release order wins over the newer mtime, the daemon is current.
+	setDaemon("0.6.73|"+olderStart+"|cafe2468", "0.6.72")
+	body = health()
+	if got, ok := body["outdated"].(bool); !ok || got {
+		t.Fatalf("an older release on disk is not an upgrade, outdated must be false, got %v", body["outdated"])
+	}
+
+	// Same release on disk, but the file was written after the daemon
+	// started (the test binary's mtime is newer than olderStart): within one
+	// release the order falls to mtime, so this rebuild is strictly newer.
+	setDaemon("0.6.73|"+olderStart+"|cafe2468", "0.6.73")
+	body = health()
+	if got, ok := body["outdated"].(bool); !ok || !got {
+		t.Fatalf("a same-release rebuild written after start orders newer by mtime, got %v", body["outdated"])
 	}
 }

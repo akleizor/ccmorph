@@ -1747,6 +1747,161 @@ func TestBinaryIdentityChangesOnSymlinkSwapRebuildAndSameMtimeContentChange(t *t
 	}
 }
 
+// TestBinaryFileVersionReadsInstalledRelease: the release installed on disk
+// is read from the binary itself, not stamped by the reading process (GH-2209
+// — BinaryIdentity can only ever stamp the running process's version).
+func TestBinaryFileVersionReadsInstalledRelease(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "ccmorph")
+	write := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(bin, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// ccmorph answers `--version` as "ccmorph <version>" (cli/main.go).
+	write("#!/bin/sh\necho \"ccmorph 1.2.3\"\n")
+	if got := BinaryFileVersion(bin); got != "1.2.3" {
+		t.Fatalf("BinaryFileVersion of a 1.2.3 binary = %q, want 1.2.3", got)
+	}
+	write("#!/bin/sh\necho \"ccmorph v2.10.4-beta.1\"\n")
+	if got := BinaryFileVersion(bin); got != "2.10.4" {
+		t.Fatalf("BinaryFileVersion of a prerelease binary = %q, want 2.10.4", got)
+	}
+	write("#!/bin/sh\necho \"not a version\"\n")
+	if got := BinaryFileVersion(bin); got != "" {
+		t.Fatalf("an answer naming no release must read as unknown, got %q", got)
+	}
+	write("this is not an executable")
+	if got := BinaryFileVersion(bin); got != "" {
+		t.Fatalf("a file that cannot answer --version must read as unknown, got %q", got)
+	}
+	if got := BinaryFileVersion(""); got != "" {
+		t.Fatalf("empty path must read as unknown, got %q", got)
+	}
+}
+
+// TestOnDiskBinaryOutdated orders the on-disk binary against the running
+// daemon's captured identity by the release the on-disk binary REPORTS (read
+// via its own `--version` answer, so the comparison sees a real release
+// upgrade instead of only mtimes), then mtime within one release — the order
+// IsCoreIdentityOlder prescribes. The running identity is "0.6.73" captured
+// at atStart; each case installs a different release at a different mtime.
+func TestOnDiskBinaryOutdated(t *testing.T) {
+	dir := t.TempDir()
+	atStart := time.Now().Add(-time.Hour)
+	runningID := fmt.Sprintf("0.6.73|%d|cafe2468", atStart.UnixNano())
+	// install writes an executable answering `--version` with ver, stamped at
+	// fileMtime, and returns its path — the on-disk binary under test.
+	install := func(t *testing.T, ver string, fileMtime time.Time) string {
+		t.Helper()
+		bin := filepath.Join(t.TempDir(), "ccmorph")
+		script := "#!/bin/sh\necho \"ccmorph " + ver + "\"\n"
+		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(bin, fileMtime, fileMtime); err != nil {
+			t.Fatal(err)
+		}
+		return bin
+	}
+	stale := func(t *testing.T, bin string) bool {
+		t.Helper()
+		return OnDiskBinaryOutdated(runningID, bin, BinaryFileVersion)
+	}
+
+	t.Run("same release on disk", func(t *testing.T) {
+		if stale(t, install(t, "0.6.73", atStart)) {
+			t.Error("an unreplaced binary must not be outdated")
+		}
+	})
+	t.Run("newer release, mtime preserved", func(t *testing.T) {
+		// The upgrade tarball/rsync kept the mtime: a stamp that only knows
+		// the RUNNING version sees "same version, same mtime" and says no —
+		// reading the release off the file says yes (GH-2209 refusal).
+		if !stale(t, install(t, "0.6.74", atStart)) {
+			t.Error("a release upgrade must be outdated even when its mtime did not move")
+		}
+	})
+	t.Run("newer release, older mtime", func(t *testing.T) {
+		if !stale(t, install(t, "0.7.0", atStart.Add(-time.Hour))) {
+			t.Error("release order takes priority: a newer release is outdated regardless of mtime")
+		}
+	})
+	t.Run("older release, newer mtime", func(t *testing.T) {
+		// A downgrade written after start: mtime alone would call this newer;
+		// the order gives the release priority (GH-2209 refusal).
+		if stale(t, install(t, "0.6.72", atStart.Add(time.Hour))) {
+			t.Error("an older release on disk is not outdated, whatever its mtime says")
+		}
+	})
+	t.Run("same release rebuilt newer", func(t *testing.T) {
+		if !stale(t, install(t, "0.6.73", atStart.Add(time.Hour))) {
+			t.Error("a same-release rebuild written after start orders newer by mtime")
+		}
+	})
+
+	// When the file cannot name its release the only witness left is mtime,
+	// and the fallback stamps the file with THIS process's version — so these
+	// cases run the daemon's identity at this process's own stamp.
+	stamp := BinaryIdentity(filepath.Join(dir, "absent-so-far"))
+	sv, _, _, ok := parseCoreIdentity(stamp)
+	if !ok {
+		t.Fatalf("BinaryIdentity stamp %q is unparsable", stamp)
+	}
+	stampID := fmt.Sprintf("%d.%d.%d|%d|cafe2468", sv[0], sv[1], sv[2], atStart.UnixNano())
+
+	t.Run("release unreadable, file written after start", func(t *testing.T) {
+		bin := filepath.Join(t.TempDir(), "ccmorph")
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(bin, atStart.Add(time.Hour), atStart.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if !OnDiskBinaryOutdated(stampID, bin, BinaryFileVersion) {
+			t.Error("with no release readable, a file rewritten after start is the only evidence and reads newer")
+		}
+	})
+	t.Run("release unreadable, mtime preserved", func(t *testing.T) {
+		bin := filepath.Join(t.TempDir(), "ccmorph")
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(bin, atStart, atStart); err != nil {
+			t.Fatal(err)
+		}
+		// The strict order never calls same-version same-mtime newer (see
+		// TestIsCoreIdentityOlderStrictOrdering), so staleness follows it.
+		if OnDiskBinaryOutdated(stampID, bin, BinaryFileVersion) {
+			t.Error("a preserved-mtime swap with no readable release does not order strictly newer")
+		}
+	})
+	t.Run("missing path", func(t *testing.T) {
+		if OnDiskBinaryOutdated(runningID, filepath.Join(dir, "gone"), BinaryFileVersion) {
+			t.Error("a missing file is not a newer binary")
+		}
+	})
+	t.Run("empty or unparsable identity", func(t *testing.T) {
+		bin := install(t, "0.6.74", atStart)
+		if OnDiskBinaryOutdated("", bin, BinaryFileVersion) || OnDiskBinaryOutdated(runningID, "", BinaryFileVersion) {
+			t.Error("empty inputs must not be outdated")
+		}
+		if OnDiskBinaryOutdated("legacy-identity", bin, BinaryFileVersion) {
+			t.Error("an unparsable identity must not be outdated")
+		}
+	})
+	t.Run("nil version reader falls back to mtime only", func(t *testing.T) {
+		// Without a release reader the stamped comparison cannot see the
+		// 0.6.74 script (the stamp carries this process's version) — it sees
+		// this process's version at the file's mtime, equal here.
+		bin := install(t, "0.6.74", atStart)
+		if OnDiskBinaryOutdated(stampID, bin, nil) {
+			t.Error("with no release reader and an unmoved mtime the file must not read newer")
+		}
+	})
+}
+
 func TestIsCoreIdentityOlderStrictOrdering(t *testing.T) {
 	cases := []struct {
 		name      string
