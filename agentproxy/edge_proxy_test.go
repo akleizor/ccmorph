@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/util"
 )
 
 type syncBuf struct {
@@ -755,12 +756,40 @@ func TestARequestNeverTakesAnotherEdgesHandoff(t *testing.T) {
 	}
 }
 
+// The caller's ticket-budget knobs are the one part of the operator's
+// environment EdgeMain reads before anything a fixture sets: its first act is
+// util.ParseTicketBudget over os.LookupEnv, and a machine running the suite
+// with a real ticket budget configured would refuse every EdgeMain launch
+// here ("a shared edge cannot enforce a per-launch ticket") before the
+// fixture's own setup is read. An empty value would not isolate — LookupEnv
+// counts "" as set — so the knobs are removed outright and restored at
+// cleanup, keeping a polluted shell from deciding a fixture's outcome and a
+// cleared environment from leaking into the next test.
+func withoutTicketBudget(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		util.RemainingBudgetEnv, util.MaxAttemptBudgetEnv,
+		util.MeteredBudgetEnv, util.MeteredReserveEnv,
+	} {
+		v, had := os.LookupEnv(k)
+		t.Cleanup(func() {
+			if had {
+				os.Setenv(k, v)
+			} else {
+				os.Unsetenv(k)
+			}
+		})
+		os.Unsetenv(k)
+	}
+}
+
 // edge-proxy as a process: reads its key and deletes the file, serves, follows
 // its edge, says what it holds and takes it back when it ends.
 func TestEdgeProxyAsAProcess(t *testing.T) {
 	if os.Getenv("EDGE_PROXY_HELPER") == "1" {
 		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_PROXY_ARGS"), " "), os.Stdout, os.Stderr))
 	}
+	withoutTicketBudget(t) // the child copies this environment: it must not carry the caller's ticket
 	state := t.TempDir()
 	keyFile := filepath.Join(state, "route-key.1.abc")
 	write(t, keyFile, []byte("sk-route-key"))
@@ -840,6 +869,7 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 // The failed starts of test_no_failed_start_ever_leaves_the_route_key_behind,
 // from the proxy's side: whatever it refuses, the key file is gone.
 func TestEdgeProxyConsumesTheKeyEvenWhenItCannotStart(t *testing.T) {
+	withoutTicketBudget(t) // a caller ticket budget would refuse before the key is even read
 	state := t.TempDir()
 	keyFile := filepath.Join(state, "route-key.1.abc")
 	write(t, keyFile, []byte("sk"))
@@ -854,11 +884,41 @@ func TestEdgeProxyConsumesTheKeyEvenWhenItCannotStart(t *testing.T) {
 	}
 }
 
+// A lease-configured EdgeMain start reaches lease validation no matter what
+// ticket budget the caller's environment holds: the fixture is hermetic from
+// the operator's shell, so the refusal below is the lease configuration's
+// even when the caller runs the suite with a real ticket budget configured.
+func TestEdgeMainLeaseValidationIgnoresTheCallersTicketBudget(t *testing.T) {
+	// A polluted shell first: this is what a machine with a real ticket
+	// budget configured looks like to a test process.
+	t.Setenv(util.RemainingBudgetEnv, "1000000")
+	t.Setenv(util.MaxAttemptBudgetEnv, "500000")
+	withoutTicketBudget(t)
+	state := t.TempDir()
+	keyFile := filepath.Join(state, "route-key.1.abc")
+	write(t, keyFile, []byte("sk"))
+	t.Setenv("RC_DAEMON_CORE", filepath.Join(state, "ccmorph-core-daemon"))
+	t.Setenv("RC_DAEMON_STATE", "")
+	t.Setenv("RC_DAEMON_PROFILES", "")
+	t.Setenv("RC_KEY_FILE", keyFile) // read and consumed before lease validation, so it must be a real file
+	var errs bytes.Buffer
+	if code := EdgeMain([]string{"--listen", "127.0.0.1:0", "--ca-dir", filepath.Join(state, "ca")}, io.Discard, &errs); code == 0 {
+		t.Fatal("a daemon edge without its lease configuration started")
+	}
+	if strings.Contains(errs.String(), "ticket") {
+		t.Fatalf("the caller's ticket budget decided before lease validation: %s", errs.String())
+	}
+	if !strings.Contains(errs.String(), "RC_DAEMON_STATE") {
+		t.Fatalf("lease validation was not reached: %s", errs.String())
+	}
+}
+
 // EdgeMain reads HTTPS_PROXY and forwards non-exempt CONNECT tunnels through it.
 func TestEdgeProxyHonorsHTTPSProxy(t *testing.T) {
 	if os.Getenv("EDGE_PROXY_UPSTREAM_HELPER") == "1" {
 		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_PROXY_ARGS"), " "), os.Stdout, os.Stderr))
 	}
+	withoutTicketBudget(t) // the child copies this environment: it must not carry the caller's ticket
 	var mu sync.Mutex
 	var seenConnects []string
 	upProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
