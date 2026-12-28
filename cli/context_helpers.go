@@ -12,11 +12,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/ops"
 )
 
 func engineInt(v string) string {
-	if n, ok := util.EngineInt(v); ok {
+	if n, ok := ops.EngineInt(v); ok {
 		return strconv.FormatInt(n, 10)
 	}
 	return ""
@@ -43,7 +43,7 @@ func projectionArgs(opts, penv []string) []string {
 
 // reportInvariant prints the disguised-id and refuse-before-compaction warnings,
 // in the order the diagnostics produced them. A warning, never a refusal.
-func (l *launcher) reportInvariant(name string, records []util.Record) {
+func (l *launcher) reportInvariant(name string, records []ops.Record) {
 	for _, rec := range records {
 		kind, text := rec.Kind, rec.Text
 		switch kind {

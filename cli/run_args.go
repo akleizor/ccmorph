@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/util"
 )
@@ -31,10 +32,10 @@ func gatewayProgress(name string) (onProgress func(), clear func()) {
 	onProgress = func() {
 		shown = true
 		if tty {
-			fmt.Fprintf(os.Stderr, "\rccmorph: connecting to '%s' (up to %ds, Ctrl-C to cancel)…", name, util.ReachBoundSeconds())
+			fmt.Fprintf(os.Stderr, "\rccmorph: connecting to '%s' (up to %ds, Ctrl-C to cancel)…", name, ops.ReachBoundSeconds())
 			return
 		}
-		fmt.Fprintf(os.Stderr, "ccmorph: connecting to '%s' (up to %ds, Ctrl-C to cancel)\n", name, util.ReachBoundSeconds())
+		fmt.Fprintf(os.Stderr, "ccmorph: connecting to '%s' (up to %ds, Ctrl-C to cancel)\n", name, ops.ReachBoundSeconds())
 	}
 	clear = func() {
 		if shown && tty {
@@ -54,7 +55,7 @@ func (l *launcher) gatewayStrip() []string {
 	return nil
 }
 
-func probeVerdict(code string) probeStatus { return util.ProbeVerdict(code) }
+func probeVerdict(code string) probeStatus { return ops.ProbeVerdict(code) }
 
 // nativeBase is the one rule for Anthropic's own endpoint: the URL an empty
 // base_url means, and the spellings that count as that endpoint — the bare URL

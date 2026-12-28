@@ -9,8 +9,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -156,7 +156,7 @@ func parseLocal(path string, errw io.Writer) ([]localSet, bool) {
 		}
 		name, raw, ok := strings.Cut(s, "=")
 		val, valid := localValue(raw, lookup)
-		if !ok || !util.IsEnvName(name) || !valid || name == "CCMORPH_STATE_DIR" || name == "CCMORPH_LIB_DIR" {
+		if !ok || !ops.IsEnvName(name) || !valid || name == "CCMORPH_STATE_DIR" || name == "CCMORPH_LIB_DIR" {
 			fmt.Fprintf(errw, "ccmorph: %s:%d is not a NAME=value line ccmorph can apply\n", path, i+1)
 			bad = true
 			continue
@@ -278,12 +278,12 @@ func expandLocal(s string, lookup func(string) (string, bool)) (string, bool) {
 			name, s = s[1:end], s[end+1:]
 		} else {
 			n := 0
-			for n < len(s) && util.IsEnvName(s[:n+1]) {
+			for n < len(s) && ops.IsEnvName(s[:n+1]) {
 				n++
 			}
 			name, s = s[:n], s[n:]
 		}
-		if !util.IsEnvName(name) {
+		if !ops.IsEnvName(name) {
 			return "", false
 		}
 		v, _ := lookup(name)

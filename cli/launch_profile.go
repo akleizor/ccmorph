@@ -17,9 +17,9 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/settingscompose"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -314,7 +314,7 @@ func holdEnv(set, drop []string) func() {
 	}
 }
 
-func (l *launcher) storeArgs(verb, name, key string) util.StoreArgs {
-	return util.StoreArgs{Op: verb, Conf: l.conf(name), Settings: l.profileLayer(name), Key: key, Shared: l.canonical(),
-		Mapping: l.mapping, Live: util.LiveFile(l.profileDirs, name)}
+func (l *launcher) storeArgs(verb, name, key string) store.StoreArgs {
+	return store.StoreArgs{Op: verb, Conf: l.conf(name), Settings: l.profileLayer(name), Key: key, Shared: l.canonical(),
+		Mapping: l.mapping, Live: store.LiveFile(l.profileDirs, name)}
 }

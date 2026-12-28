@@ -1,13 +1,10 @@
-// Package util holds the small shell-facing helpers behind `ccmorph-core util <verb>`:
-// the JSON, context-window and process readers the zsh library used to run through
-// python3. Each verb keeps the stdout, stderr and exit status its python program had.
+// Package util holds the small shared runtime helpers behind `ccmorph-core util <verb>`,
+// process tables, daemon locks, transcript tail reads, and native HTTP probes.
 package util
 
 import (
 	"fmt"
-	"github.com/akleizor/ccmorph/ctxwindow"
 	"io"
-	"os"
 
 	"github.com/akleizor/ccmorph/ordjson"
 )
@@ -16,8 +13,7 @@ import (
 type Verb = func(args []string, in io.Reader, out, errw io.Writer) int
 
 var verbs = map[string]Verb{
-	"route-hold":     routeHold,
-	"claude-session": claudeSession,
+	"route-hold": routeHold,
 }
 
 // Main runs `util <verb> args...` over the built-in util verbs.
@@ -26,8 +22,9 @@ func Main(args []string, in io.Reader, out, errw io.Writer) int {
 }
 
 // MainWithVerbs runs `util <verb> args...` over the built-in util verbs plus
-// caller-supplied extra verbs (such as bridge-start and agentproxy RC verbs).
-// Higher layers pass their verbs explicitly instead of mutating package state.
+// caller-supplied extra verbs (such as bridge-start, claude-session, and
+// agentproxy RC verbs). Higher layers pass their verbs explicitly instead of
+// mutating package state.
 func MainWithVerbs(args []string, in io.Reader, out, errw io.Writer, extra map[string]Verb) int {
 	if len(args) == 0 {
 		fmt.Fprintln(errw, "usage: ccmorph-core util <verb> ...")
@@ -49,9 +46,6 @@ func MainWithVerbs(args []string, in io.Reader, out, errw io.Writer, extra map[s
 	return v(args[1:], in, out, errw)
 }
 
-// jsonOut is the compact JSON a shell caller parses.
-func jsonOut(v any) string { return string(ordjson.Marshal(v, false)) }
-
 func asObj(v any) *ordjson.Obj { o, _ := v.(*ordjson.Obj); return o }
 
 func getKey(o *ordjson.Obj, k string) any {
@@ -60,19 +54,4 @@ func getKey(o *ordjson.Obj, k string) any {
 	}
 	v, _ := o.Get(k)
 	return v
-}
-
-// loadJSON reads and decodes a file like json.load(open(path)).
-func loadJSON(path string) (any, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return ordjson.Parse(b)
-}
-
-// readConf is a profile conf's fields, read the one way ctxwindow does.
-func readConf(path string) (map[string]string, error) {
-	_, fields, err := ctxwindow.ReadConf(path)
-	return fields, err
 }

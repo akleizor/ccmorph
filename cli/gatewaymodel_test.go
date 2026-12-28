@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -53,6 +54,7 @@ func gw862(t *testing.T, extraConf, shared string) (state, profiles, libexec str
 	log := filepath.Join(libexec, "calls.log")
 	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(
 		"#!/bin/sh\n{ for a do printf '%s\\n' \"$a\"; done; printf '.\\n'; } >> '"+log+"'\n"+
+			fakeDaemonExec(t, state)+
 			"if [ \"$1\" = adapter ]; then\n"+
 			"  echo \"ccmorph: 'gw862': adapter exited before readiness; session not started.\" >&2\n"+
 			"  exit 1\nfi\nexit 0\n"), 0o755); err != nil {
@@ -71,7 +73,7 @@ func gw862(t *testing.T, extraConf, shared string) (state, profiles, libexec str
 func TestRunNamesExcludedModelsThatLeaveNothingIssue862(t *testing.T) {
 	state, profiles, libexec, calls := gw862(t, "\nexcluded_models=model-a,model-b\n", "")
 	conf := filepath.Join(state, "gw862.conf")
-	want := "ccmorph: " + util.ExclusionsRefusal("gw862", conf)
+	want := "ccmorph: " + ops.ExclusionsRefusal("gw862", conf)
 	for _, terminal := range []bool{false, true} {
 		if terminal {
 			t.Setenv("TERM", "xterm-256color")
@@ -129,11 +131,11 @@ func TestDoctorNamesWhereAnUnservedAliasCameFromIssue862(t *testing.T) {
 			}
 			confBefore, sharedBefore := readBack(t, conf), readBack(t, sharedPath)
 			out, rc := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
-			want := "FAIL model: " + util.UnservedTier("gw862", "opus", c.origin, nil)
+			want := "FAIL model: " + ops.UnservedTier("gw862", "opus", c.origin, nil)
 			if !strings.Contains(out, want+"\n") {
 				t.Fatalf("doctor did not print the row\nwant: %s\ngot:\n%s", want, out)
 			}
-			if end := "FAIL not ready: " + util.UnservedTierFix("gw862"); !strings.HasSuffix(strings.TrimSpace(out), end) {
+			if end := "FAIL not ready: " + ops.UnservedTierFix("gw862"); !strings.HasSuffix(strings.TrimSpace(out), end) {
 				t.Fatalf("doctor's verdict\ngot: %s\nwant ending: %s", out, end)
 			}
 			if rc != 1 {
@@ -167,11 +169,11 @@ func TestDoctorFailsWhenExcludedModelsLeaveNoModelIssue862(t *testing.T) {
 		state, profiles, _, _ := gw862(t, "\nexcluded_models=model-a,model-b\n", "")
 		conf := filepath.Join(state, "gw862.conf")
 		out, rc := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
-		want := "FAIL model: " + util.ExclusionsRefusal("gw862", conf)
+		want := "FAIL model: " + ops.ExclusionsRefusal("gw862", conf)
 		if !strings.Contains(out, want+"\n") {
 			t.Fatalf("doctor did not print the row\nwant: %s\ngot:\n%s", want, out)
 		}
-		end := "FAIL not ready: " + util.ExclusionsFix("gw862", conf)
+		end := "FAIL not ready: " + ops.ExclusionsFix("gw862", conf)
 		if !strings.HasSuffix(strings.TrimSpace(out), end) || rc != 1 {
 			t.Fatalf("want rc 1 ending %q, got rc %d:\n%s", end, rc, out)
 		}
@@ -205,7 +207,7 @@ func TestDoctorFailsWhenExcludedModelsLeaveNoModelIssue862(t *testing.T) {
 }
 
 func exclusionsRefusal(state string) string {
-	return util.ExclusionsRefusal("gw862", filepath.Join(state, "gw862.conf"))
+	return ops.ExclusionsRefusal("gw862", filepath.Join(state, "gw862.conf"))
 }
 
 // GH-862: a gateway profile with no saved model and no known protocol stays
@@ -283,7 +285,7 @@ func TestRunWithoutATerminalNamesAnUnservedAliasIssue862(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			state, profiles, libexec, calls := gw862(t, tc.extra, tc.shared)
 			rc, out := launchAs(t, false, state, profiles, libexec, "gw862", tc.argv)
-			want := "ccmorph: " + util.UnservedTier("gw862", "opus", tc.origin, []string{"model-a", "model-b"})
+			want := "ccmorph: " + ops.UnservedTier("gw862", "opus", tc.origin, []string{"model-a", "model-b"})
 			if !strings.Contains(out, want) {
 				t.Fatalf("stderr does not name the alias, its source, the fix and the served ids\nwant: %s\ngot:\n%s", want, out)
 			}
@@ -342,7 +344,7 @@ func TestRunInATerminalOffersThePickerForAnUnservedAliasIssue862(t *testing.T) {
 		if rc != 1 {
 			t.Fatalf("rc %d, want 1:\n%s", rc, out)
 		}
-		want := "ccmorph: " + util.UnservedTier("gw862", "opus", "from ~/.claude/settings.json", nil)
+		want := "ccmorph: " + ops.UnservedTier("gw862", "opus", "from ~/.claude/settings.json", nil)
 		if !strings.Contains(out, want) {
 			t.Fatalf("stderr does not say why before the picker\nwant: %s\ngot:\n%s", want, out)
 		}
@@ -426,7 +428,7 @@ func TestTheAliasRefusalSendsNoRequestOfItsOwnIssue862(t *testing.T) {
 			t.Setenv("LISTING", listing)
 			count := countingCurl(t)
 			rc, out := launchAs(t, false, state, profiles, libexec, "gw862", nil)
-			want := "ccmorph: " + util.UnservedTier("gw862", "opus", "from ~/.claude/settings.json", nil)
+			want := "ccmorph: " + ops.UnservedTier("gw862", "opus", "from ~/.claude/settings.json", nil)
 			if rc != 1 || !strings.Contains(out, want) {
 				t.Fatalf("rc %d, want 1 with %q:\n%s", rc, want, out)
 			}
@@ -492,10 +494,10 @@ func TestDoctorAndRunNameTheSameCauseAndFixIssue862(t *testing.T) {
 	}{
 		{"alias", "", `{"model":"opus"}`,
 			"opus, from ~/.claude/settings.json, is a Claude model alias this gateway does not serve",
-			func(string) string { return util.UnservedTierFix("gw862") }},
+			func(string) string { return ops.UnservedTierFix("gw862") }},
 		{"exclusions", "\nexcluded_models=model-a,model-b\n", "",
 			"no cached or served picker models remain after excluded_models, which removes every model this gateway serves",
-			func(conf string) string { return util.ExclusionsFix("gw862", conf) }},
+			func(conf string) string { return ops.ExclusionsFix("gw862", conf) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state, profiles, libexec, calls := gw862(t, tc.extra, tc.shared)
@@ -579,7 +581,7 @@ func TestDoctorExclusionsOutrankTheAdapterRowIssue862(t *testing.T) {
 	t.Setenv("LISTING", `{"data":[{"id":"model-a","supported_endpoints":["/v1/chat/completions"]},{"id":"model-b","supported_endpoints":["/v1/chat/completions"]}]}`)
 	conf := filepath.Join(state, "gw862.conf")
 	out, rc := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
-	exRow := "FAIL model: " + util.ExclusionsRefusal("gw862", conf)
+	exRow := "FAIL model: " + ops.ExclusionsRefusal("gw862", conf)
 	adRow := "OK adapter: this endpoint needs a translator; built-in translator available"
 	if !strings.Contains(out, exRow+"\n") || !strings.Contains(out, adRow+"\n") {
 		t.Fatalf("doctor lost a row\nwant model row: %s\nwant adapter row: %s\ngot:\n%s", exRow, adRow, out)
@@ -587,7 +589,7 @@ func TestDoctorExclusionsOutrankTheAdapterRowIssue862(t *testing.T) {
 	if strings.Index(out, exRow) > strings.Index(out, adRow) {
 		t.Fatalf("the adapter row came before the launch's first stop:\n%s", out)
 	}
-	if rc != 1 || !strings.HasSuffix(strings.TrimSpace(out), "FAIL not ready: "+util.ExclusionsFix("gw862", conf)) {
+	if rc != 1 || !strings.HasSuffix(strings.TrimSpace(out), "FAIL not ready: "+ops.ExclusionsFix("gw862", conf)) {
 		t.Fatalf("doctor rc %d, want 1 ending with the exclusions repair:\n%s", rc, out)
 	}
 }
@@ -607,11 +609,11 @@ func TestDoctorAndRunStopOnAListingWithNoModelToPickIssue862(t *testing.T) {
 			conf := filepath.Join(state, "gw862.conf")
 			before := readBack(t, conf)
 			out, rc := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
-			if !strings.Contains(out, "FAIL model: "+util.NoUsableModel("gw862")+"\n") || strings.Contains(out, "INFO model:") {
+			if !strings.Contains(out, "FAIL model: "+ops.NoUsableModel("gw862")+"\n") || strings.Contains(out, "INFO model:") {
 				t.Fatalf("doctor does not name the empty choice in run's words:\n%s", out)
 			}
-			if rc != 1 || !strings.HasSuffix(strings.TrimSpace(out), "\nFAIL not ready: "+util.NoUsableModelFix("gw862")) {
-				t.Fatalf("doctor rc %d, want 1 ending %q:\n%s", rc, "FAIL not ready: "+util.NoUsableModelFix("gw862"), out)
+			if rc != 1 || !strings.HasSuffix(strings.TrimSpace(out), "\nFAIL not ready: "+ops.NoUsableModelFix("gw862")) {
+				t.Fatalf("doctor rc %d, want 1 ending %q:\n%s", rc, "FAIL not ready: "+ops.NoUsableModelFix("gw862"), out)
 			}
 			if got := readBack(t, conf); got != before {
 				t.Fatalf("doctor changed the conf:\n%s\n->\n%s", before, got)
@@ -622,8 +624,8 @@ func TestDoctorAndRunStopOnAListingWithNoModelToPickIssue862(t *testing.T) {
 				}
 				_, sawFile := fakeFzf862(t)
 				runRC, stderr := launchAs(t, terminal, state, profiles, libexec, "gw862", nil)
-				if runRC != 1 || !strings.Contains(stderr, "ccmorph: "+util.NoUsableModel("gw862")) {
-					t.Fatalf("terminal=%v: run rc %d, want 1 with %q:\n%s", terminal, runRC, util.NoUsableModel("gw862"), stderr)
+				if runRC != 1 || !strings.Contains(stderr, "ccmorph: "+ops.NoUsableModel("gw862")) {
+					t.Fatalf("terminal=%v: run rc %d, want 1 with %q:\n%s", terminal, runRC, ops.NoUsableModel("gw862"), stderr)
 				}
 				if paths.Exists(sawFile) {
 					t.Fatalf("terminal=%v: a picker opened without a row to pick", terminal)
@@ -649,19 +651,19 @@ func TestDoctorAndRunStopOnAListingWithNoModelToPickIssue862(t *testing.T) {
 			t.Fatal(err)
 		}
 		out, rc := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
-		if rc != 1 || !strings.Contains(out, "FAIL model: "+util.NoUsableModel("gw862")+"\n") ||
-			!strings.HasSuffix(strings.TrimSpace(out), "\nFAIL not ready: "+util.NoUsableModelFix("gw862")) {
+		if rc != 1 || !strings.Contains(out, "FAIL model: "+ops.NoUsableModel("gw862")+"\n") ||
+			!strings.HasSuffix(strings.TrimSpace(out), "\nFAIL not ready: "+ops.NoUsableModelFix("gw862")) {
 			t.Fatalf("doctor rc %d; a terminal launch stops at the empty picker:\n%s", rc, out)
 		}
 		_, stderr := launchAs(t, false, state, profiles, libexec, "gw862", nil)
-		if strings.Contains(stderr, util.NoUsableModel("gw862")) || !adapterStarted(calls()) {
+		if strings.Contains(stderr, ops.NoUsableModel("gw862")) || !adapterStarted(calls()) {
 			t.Fatalf("no terminal: a cached model was refused before the adapter:\n%s\n%s", stderr, calls())
 		}
 		t.Setenv("TERM", "xterm-256color")
 		_, sawFile := fakeFzf862(t)
 		runRC, stderr := launchAs(t, true, state, profiles, libexec, "gw862", nil)
-		if runRC != 1 || !strings.Contains(stderr, "ccmorph: "+util.NoUsableModel("gw862")) || paths.Exists(sawFile) {
-			t.Fatalf("terminal: run rc %d, want 1 with %q and no picker:\n%s", runRC, util.NoUsableModel("gw862"), stderr)
+		if runRC != 1 || !strings.Contains(stderr, "ccmorph: "+ops.NoUsableModel("gw862")) || paths.Exists(sawFile) {
+			t.Fatalf("terminal: run rc %d, want 1 with %q and no picker:\n%s", runRC, ops.NoUsableModel("gw862"), stderr)
 		}
 	})
 }

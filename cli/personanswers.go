@@ -3,7 +3,7 @@ package cli
 import (
 	"os"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/store"
 )
 
 // trustQuestionHint is what a person is told when this folder still has to be
@@ -34,7 +34,7 @@ func (l *launcher) personAnswers(name string, warn bool) bool {
 	if err != nil {
 		folder = ""
 	}
-	gaps, err := util.SeedPersonAnswers(l.profileDirs, name, folder)
+	gaps, err := store.SeedPersonAnswers(l.profileDirs, name, folder)
 	if err != nil {
 		l.log("person answers: " + err.Error())
 	}

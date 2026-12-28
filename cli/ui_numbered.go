@@ -7,7 +7,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/ops"
 )
 
 // inputEndedStatus reports the picker statuses that mean the input itself
@@ -99,7 +99,7 @@ func (t uiTheme) numberChrome(columns, above, below int, cut bool, mode numberMo
 		}
 		lines++
 		if note == "" {
-			note = "fzf adds search: " + util.FzfInstallStep()
+			note = "fzf adds search: " + ops.FzfInstallStep()
 		}
 	}
 	if note != "" {

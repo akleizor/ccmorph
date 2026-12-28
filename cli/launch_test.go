@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
@@ -2066,7 +2067,7 @@ func TestSetupDirLeavesTheAuthFilesToALaunchWhenTheLiveLockCannotBeMade(t *testi
 			}
 			blocker := cliBlockLiveLockDir(t, profiles)
 			t.Cleanup(setLockWait(0))
-			t.Cleanup(func() { util.ReleaseLive(profiles, "p") })
+			t.Cleanup(func() { store.ReleaseLive(profiles, "p") })
 
 			ok, note := setupDirStderr(t, &launcher{profileDirs: profiles}, "p", "proxy", tc.policy)
 			if !ok {
@@ -2132,7 +2133,7 @@ func TestSetupDirStillRefusesAnInvalidAuthFileWhenTheLiveLockCannotBeMade(t *tes
 			}
 			cliBlockLiveLockDir(t, profiles)
 			t.Cleanup(setLockWait(0))
-			t.Cleanup(func() { util.ReleaseLive(profiles, "p") })
+			t.Cleanup(func() { store.ReleaseLive(profiles, "p") })
 
 			ok, note := setupDirStderr(t, &launcher{profileDirs: profiles}, "p", "proxy", tc.policy)
 			if ok {
@@ -2169,8 +2170,8 @@ func TestSetupDirReleasesTheLiveLockOfTheProfileAHopLeaves(t *testing.T) {
 	t.Setenv("HOME", home)
 	profiles := filepath.Join(home, ".config/ccmorph/profiles")
 	t.Cleanup(func() {
-		util.ReleaseLive(profiles, "a")
-		util.ReleaseLive(profiles, "b")
+		store.ReleaseLive(profiles, "a")
+		store.ReleaseLive(profiles, "b")
 	})
 	l := &launcher{profileDirs: profiles}
 	if !l.setupDir("a", "proxy", liveRefuse) {
@@ -2209,7 +2210,8 @@ func TestLaunchPassWaitsForEveryProcessItStarts(t *testing.T) {
 	pidfile := filepath.Join(libexec, "probe.pid")
 	// Only the sizing probe blocks: it stands in for metadata work that takes
 	// longer than the session — exactly the case a pass must not leave behind.
-	body := "#!/bin/sh\nif [ \"$1\" = adapter ]; then echo NATIVE=1; fi\nif [ \"$1 $2 $3\" = \"cli models probe\" ]; then echo $$ > '" + pidfile +
+	body := "#!/bin/sh\n" + fakeDaemonExec(t, state) +
+		"if [ \"$1\" = adapter ]; then echo NATIVE=1; fi\nif [ \"$1 $2 $3\" = \"cli models probe\" ]; then echo $$ > '" + pidfile +
 		"'; read x < '" + release + "'; fi\nexit 0\n"
 	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(body), 0o755); err != nil {
 		t.Fatal(err)
@@ -2364,7 +2366,7 @@ func TestAnAdapterRefusalStandsAlone(t *testing.T) {
 			os.MkdirAll(filepath.Join(profiles, "gw374b"), 0o755)
 			os.WriteFile(filepath.Join(state, "gw374b.conf"), []byte(
 				"type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k"), 0o600)
-			os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("#!/bin/sh\n"+tc.body+"\n"), 0o755)
+			os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("#!/bin/sh\n"+fakeDaemonExec(t, state)+tc.body+"\n"), 0o755)
 
 			r, w, err := os.Pipe()
 			if err != nil {
@@ -2428,6 +2430,7 @@ func TestALaunchThatOpensNoSessionPassesThroughADeadGateway(t *testing.T) {
 			log := filepath.Join(libexec, "calls.log")
 			os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(
 				"#!/bin/sh\n{ for a do printf '%s\\n' \"$a\"; done; printf '.\\n'; } >> '"+log+"'\n"+
+					fakeDaemonExec(t, state)+
 					"if [ \"$1\" = adapter ]; then\n"+
 					"  echo \"ccmorph: 'gw650': adapter exited before readiness; session not started.\" >&2\n"+
 					"  exit 1\nfi\nexit 0\n"), 0o755)
@@ -2495,6 +2498,7 @@ func TestALoneVersionStaysAPromptOffTheRunVerb(t *testing.T) {
 			log := filepath.Join(libexec, "calls.log")
 			os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(
 				"#!/bin/sh\n{ for a do printf '%s\\n' \"$a\"; done; printf '.\\n'; } >> '"+log+"'\n"+
+					fakeDaemonExec(t, state)+
 					"if [ \"$1\" = adapter ]; then\n"+
 					"  echo \"ccmorph: 'gw650': adapter exited before readiness; session not started.\" >&2\n"+
 					"  exit 1\nfi\nexit 0\n"), 0o755)
@@ -2635,7 +2639,7 @@ func TestAReadAfterTheSameCommandsWriteSeesTheNewValue(t *testing.T) {
 		t.Fatalf("get before the save: %q, rc %d", got, rc)
 	}
 	set := l.storeArgs("set", name, "")
-	set.Change = util.StoreChange{Model: "m-second"}
+	set.Change = store.StoreChange{Model: "m-second"}
 	if _, rc := l.runStore(set, io.Discard); rc != 0 {
 		t.Fatalf("set: rc %d", rc)
 	}
@@ -2761,7 +2765,7 @@ func TestAReadAfterTheSameCommandsConfWriteSeesTheNewValueIssue561(t *testing.T)
 				t.Fatalf("read before the save: %v, ok %v", f, ok)
 			}
 			set := l.storeArgs("set", name, "")
-			set.Change = util.StoreChange{Model: "m-second"}
+			set.Change = store.StoreChange{Model: "m-second"}
 			if _, rc := l.runStore(set, io.Discard); rc != 0 {
 				t.Fatalf("set: rc %d", rc)
 			}

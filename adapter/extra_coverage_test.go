@@ -65,3 +65,39 @@ func TestProbeTimeoutAndErrorHelpers(t *testing.T) {
 		t.Fatal("truthy expected false")
 	}
 }
+
+func TestParseArgsValueOptionsAndErrors(t *testing.T) {
+	t.Parallel()
+
+	a, rc := parseArgs([]string{
+		"gw",
+		"--parent-pid", "123",
+		"--model", "claude-sonnet-5",
+		"--inbound-token-file", "/tmp/tok",
+		"--ensure-config", "/tmp/cfg",
+		"--ensure-port", "18080",
+		"--ensure-identity", "id-1",
+		"--port", "19090",
+	})
+	if rc != 0 || a.profile != "gw" || a.parentPID != 123 || a.model != "claude-sonnet-5" ||
+		a.tokenFile == nil || *a.tokenFile != "/tmp/tok" || a.ensureConfig != "/tmp/cfg" ||
+		a.ensurePort != 18080 || a.ensureIdentity != "id-1" || a.port == nil || *a.port != 19090 {
+		t.Fatalf("parseArgs valid = (%+v, %d)", a, rc)
+	}
+
+	for _, bad := range [][]string{
+		{"gw", "--parent-pid", "notanint"},
+		{"gw", "--model"},
+		{"gw", "--inbound-token-file"},
+		{"gw", "--ensure-config"},
+		{"gw", "--ensure-port", "bad"},
+		{"gw", "--ensure-identity"},
+		{"gw", "--port", "bad"},
+		{"gw", "--unknown-flag"},
+		{"gw", "--inbound-token", "--inbound-token-file", "/tmp/tok"},
+	} {
+		if _, rc := parseArgs(bad); rc == 0 {
+			t.Errorf("parseArgs(%v) succeeded, want non-zero", bad)
+		}
+	}
+}

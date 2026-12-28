@@ -2,7 +2,7 @@ package cli
 
 import (
 	"fmt"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/ops"
 	"strings"
 
 	"github.com/akleizor/ccmorph/profile"
@@ -72,7 +72,7 @@ func listModels(l *launcher, name, mode string) int {
 		return 1
 	}
 	if mode == "--filtered-json" {
-		out, ok := util.ModelsFilteredJSON(l.conf(name), listing)
+		out, ok := ops.ModelsFilteredJSON(l.conf(name), listing)
 		if !ok {
 			return 1
 		}
@@ -83,7 +83,7 @@ func listModels(l *launcher, name, mode string) int {
 	if mode == "--filtered" {
 		style = "picker"
 	}
-	rows, ok := util.GwModels(l.conf(name), style == "picker", listing)
+	rows, ok := ops.GwModels(l.conf(name), style == "picker", listing)
 	if !ok {
 		l.err("'" + name + "' endpoint returned no usable model list")
 		return 1
@@ -132,7 +132,7 @@ func (l *launcher) modelsJSON(name string, preview ...string) (string, bool) {
 		l.err("'" + name + "' has no api_key — model discovery needs one")
 		return "", false
 	}
-	out, status, why, ok := util.ModelsAnswerWhy(base, f["api_key"])
+	out, status, why, ok := ops.ModelsAnswerWhy(base, f["api_key"])
 	out = strings.TrimRight(out, "\n")
 	if !ok {
 		l.err(listingFailureWhy(name, profile.RedactURL(base), status, why))
@@ -145,7 +145,7 @@ func (l *launcher) modelsJSON(name string, preview ...string) (string, bool) {
 // launch itself would use: the caller starts it and stops it after.
 func (l *launcher) modelsBridge(port, key string) (string, bool) {
 	base := "http://127.0.0.1:" + port
-	out, status, why, ok := util.ModelsAnswerWhy(base, key)
+	out, status, why, ok := ops.ModelsAnswerWhy(base, key)
 	out = strings.TrimRight(out, "\n")
 	if !ok {
 		l.err(listingFailureWhy("bridge", base, status, why))
@@ -160,7 +160,7 @@ func listingFailure(name, endpoint string, status int) string {
 	return listingFailureWhy(name, endpoint, status, "")
 }
 
-// listingFailureWhy is listingFailure with why, util.WhyUnreachable's cause for
+// listingFailureWhy is listingFailure with why, ops.WhyUnreachable's cause for
 // a request nothing answered (status 0): which of the four causes it was, with
 // the host and port, and the private-network advice only when nothing answered
 // at all. With no cause to name, the sentence says only that no list came back

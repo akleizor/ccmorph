@@ -21,9 +21,11 @@ deduplicate and reap gateway processes. That design had three structural flaws:
 
 ## Decision
 
-A single per-state-dir daemon (`ccmorph-core daemon`, or supervised via
-`ccmorph serve`) owns every active gateway adapter pool, exposed over a Unix
-domain socket (`<state-dir>/run/daemon.sock`) with mode `0600`.
+A single per-state-dir daemon (`ccmorph-core daemon`, implemented in `cli/gatewayd`,
+or supervised via `ccmorph serve`) owns every active gateway adapter pool, exposed
+over a Unix domain socket (`<state-dir>/run/daemon.sock`) with mode `0600`.
+Production code carries no script-file or test-double bypass; black-box test
+suites exercise the real `daemon.sock` protocol via `tests/fake_daemon.py`.
 
 ### Lease lifecycle
 

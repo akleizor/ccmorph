@@ -9,8 +9,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
 )
 
@@ -146,11 +147,11 @@ func (l *launcher) describeProfiles(active string, types []string, accept func(m
 // skipNotice is the one line a listing says for a conf it cannot read: the
 // name it skipped and the repair that would load it again (GH-839). quota
 // says it too, so no verb drops a configured profile from its report in
-// silence (GH-915). The sentence is util.SkipNotice's, spelled once for every
+// silence (GH-915). The sentence is ops.SkipNotice's, spelled once for every
 // reader that names a refused conf — cli listings, quota, the router's notes
 // and its hook's stderr (GH-1138); the "ccmorph: " prefix stays this surface's.
 func (l *launcher) skipNotice(n string, err error) string {
-	return "ccmorph: " + util.SkipNotice(n, l.repair(n, err))
+	return "ccmorph: " + ops.SkipNotice(n, l.repair(n, err))
 }
 
 // repair is profile.Repair, except for a stem with no private state of its
@@ -229,14 +230,14 @@ func (l *launcher) valueRows(slot, name string, preview ...string) (string, bool
 			if !ok {
 				return "", false
 			}
-			rows, ok := util.GwModels(l.conf(name), true, listing)
+			rows, ok := ops.GwModels(l.conf(name), true, listing)
 			if !ok {
 				// The exclusions, not the endpoint, are what removed every model;
 				// say so and name the list to shorten (#862).
-				if util.ExclusionsLeaveNone(l.conf(name), listing) {
-					l.err(util.ExclusionsRefusal(name, l.conf(name)))
+				if ops.ExclusionsLeaveNone(l.conf(name), listing) {
+					l.err(ops.ExclusionsRefusal(name, l.conf(name)))
 				} else {
-					l.err(util.NoUsableModel(name))
+					l.err(ops.NoUsableModel(name))
 				}
 				return "", false
 			}
@@ -245,7 +246,7 @@ func (l *launcher) valueRows(slot, name string, preview ...string) (string, bool
 			return nativeAliases(), true
 		case "provider":
 			var rows []string
-			for _, v := range util.SavedProviderModels(filepath.Join(l.profileDirs, name, ".claude.json")) {
+			for _, v := range store.SavedProviderModels(filepath.Join(l.profileDirs, name, ".claude.json")) {
 				rows = append(rows, v+"\tSaved provider model")
 			}
 			return strings.Join(rows, "\n"), true

@@ -5,8 +5,9 @@ import (
 	"os"
 	"strings"
 
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ctxwindow"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -23,7 +24,7 @@ func (l *launcher) migrateCredentials(confs []string) {
 		for _, line := range strings.Split(string(b), "\n") {
 			key, value, _ := strings.Cut(line, "=")
 			if (key == "api_key" || key == "token") && value != "" && !strings.HasPrefix(value, "keychain:") {
-				if err := util.KeychainMigrate(l.dir); err != nil {
+				if err := store.KeychainMigrate(l.dir); err != nil {
 					fmt.Fprintln(os.Stderr, err)
 				}
 				l.storeReads = nil
@@ -72,7 +73,7 @@ type launchWindowResult struct {
 
 func (l *launcher) launchWindow(name, model string, withModelWindows bool) ([]string, map[string]int64) {
 	res, ok := windowCall(l, "launch-window", name, func() launchWindowResult {
-		fields, mw := util.LaunchWindow(name, model, l.settingsSources(name), withModelWindows)
+		fields, mw := ops.LaunchWindow(name, model, l.settingsSources(name), withModelWindows)
 		return launchWindowResult{fields: fields, modelWindows: mw}
 	})
 	if !ok {

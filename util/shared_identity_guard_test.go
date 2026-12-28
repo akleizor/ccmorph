@@ -52,7 +52,7 @@ import (
 // pin every detector on the old shapes, the bypasses and the compliant shapes
 // so the guard cannot rot.
 
-const trustedStubFile = "util/keychain_test.go"
+const trustedStubFile = "cli/store/keychain_test.go"
 
 // trustedDrawerFile and trustedDrawerFunc name the one helper allowed to bind
 // a port it computed: the fixed-port rule is an allowlist, because a denylist
@@ -67,7 +67,7 @@ const (
 
 // identityFix is the half of every message that names the cause and the fix,
 // so a reader of any finding learns both without opening this file.
-const identityFix = " Since Go 1.24 the base of a t.TempDir() path is the constant \"001\" — the per-run randomness is its parent — so whatever is built from it is the same identity for every run, checkout and worktree, and concurrent runs collide in it: the keychain answered add-generic-password: returned -25299, \"The specified item already exists\". Fix: derive the identity from the random parent (filepath.Base(filepath.Dir(t.TempDir()))); keep files and sockets under t.TempDir(); bind :0 or draw a port the way portOutsideTheEphemeralPool in adapter/adapter_test.go does; reach the keychain only through stubSecurity(t) in util/keychain_test.go (#830)."
+const identityFix = " Since Go 1.24 the base of a t.TempDir() path is the constant \"001\" — the per-run randomness is its parent — so whatever is built from it is the same identity for every run, checkout and worktree, and concurrent runs collide in it: the keychain answered add-generic-password: returned -25299, \"The specified item already exists\". Fix: derive the identity from the random parent (filepath.Base(filepath.Dir(t.TempDir()))); keep files and sockets under t.TempDir(); bind :0 or draw a port the way portOutsideTheEphemeralPool in adapter/adapter_test.go does; reach the keychain only through stubSecurity(t) in cli/store/keychain_test.go (#830)."
 
 const (
 	tempDirBaseMsg = "this derives a value from the base of a t.TempDir() path." + identityFix
@@ -75,7 +75,7 @@ const (
 	unseenPortMsg  = "this binds a port the guard cannot see is 0: bind a constant :0 (for a server, net.Listen(\"tcp\", \"127.0.0.1:0\") and Serve(l)), or take the number from portOutsideTheEphemeralPool, the one helper that may bind a port it computed." + identityFix
 	fixedPathMsg   = "this creates a file or socket at a constant path from a test." + identityFix
 	unstubbedMsg   = "this reaches the real login keychain: this file declares no security stub, or the function does not call stubSecurity(t) before the reach, or it writes PATH after the stub." + identityFix
-	strayStubMsg   = "this declares stubSecurity somewhere other than the one plain func in util/keychain_test.go; the guard trusts only that one, because a second declaration could stand in for the stub without installing it." + identityFix
+	strayStubMsg   = "this declares stubSecurity somewhere other than the one plain func in cli/store/keychain_test.go; the guard trusts only that one, because a second declaration could stand in for the stub without installing it." + identityFix
 )
 
 // TestNoTestDerivesAnIdentityFromTheTempDirBase refuses every *_test.go that

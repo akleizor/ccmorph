@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
@@ -244,7 +245,7 @@ func TestReloadAtomicGuardsAndSignal(t *testing.T) {
 	if killedPID != childPID || killedSig != syscall.SIGTERM {
 		t.Errorf("kill = (%d, %v), want (%d, SIGTERM)", killedPID, killedSig, childPID)
 	}
-	rs, err := util.ReadRelay(relayFile)
+	rs, err := ops.ReadRelay(relayFile)
 	if err != nil {
 		t.Fatalf("ReadRelay: %v", err)
 	}

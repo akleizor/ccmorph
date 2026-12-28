@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/ops"
 )
 
 func testLauncher(t *testing.T) *launcher {
@@ -289,9 +289,9 @@ func TestPrepareCmdTimeoutRefusesActivationAndLaunch(t *testing.T) {
 
 		asked := 0
 		savedReach := reachListing
-		reachListing = func(base, key, via string, strip []string, progress func()) util.Reach {
+		reachListing = func(base, key, via string, strip []string, progress func()) ops.Reach {
 			asked++
-			return util.Reach{Why: "no answer", Waited: true}
+			return ops.Reach{Why: "no answer", Waited: true}
 		}
 		t.Cleanup(func() { reachListing = savedReach })
 

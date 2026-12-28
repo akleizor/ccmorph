@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/util"
 )
 
@@ -18,7 +19,7 @@ func installCheckClaude(stdout io.Writer) bool {
 	}
 	fmt.Fprintln(stdout, "Missing required dependencies:")
 	fmt.Fprintln(stdout, "  - claude (Claude Code CLI)")
-	fmt.Fprintln(stdout, util.ClaudeMissing)
+	fmt.Fprintln(stdout, ops.ClaudeMissing)
 	fmt.Fprintln(stdout, "Install those first, then re-run.")
 	return true
 }
@@ -51,7 +52,7 @@ func (r *installRun) checkDependencies() int {
 	if _, err := exec.LookPath("fzf"); err != nil {
 		fmt.Fprintln(r.stdout, "note: fzf not found — interactive pickers will use numbered menus.")
 		fmt.Fprintln(r.stdout, "  Install fzf for searchable lists; explicit command-line values also work.")
-		r.offerPackageStep(util.FzfInstallStep())
+		r.offerPackageStep(ops.FzfInstallStep())
 	}
 	return 0
 }

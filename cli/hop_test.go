@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
 )
 
 // hopFixture is the state a joined gateway session shows `ccmorph hop`: gw is
@@ -231,25 +231,25 @@ func TestHopGatewayWaitsForTheDestinationsOwnAnswer(t *testing.T) {
 	const progress = "ccmorph: connecting to 'gwto' (up to 1s, Ctrl-C to cancel)\n"
 	for _, c := range []struct {
 		name    string
-		answer  util.GatewayVerdict
+		answer  ops.GatewayVerdict
 		want    bool
 		says    []string
 		silent  bool // the wait said nothing: the answer came at once
 		ordered bool // the progress line came before the refusal
 	}{
-		{"an endpoint that answers", util.GatewayVerdict{Code: 200}, true, nil, true, false},
-		{"an endpoint that answers with an error page", util.GatewayVerdict{Code: 404}, true, nil, true, false},
-		{"a key the endpoint rejects", util.GatewayVerdict{Code: 401}, false,
+		{"an endpoint that answers", ops.GatewayVerdict{Code: 200}, true, nil, true, false},
+		{"an endpoint that answers with an error page", ops.GatewayVerdict{Code: 404}, true, nil, true, false},
+		{"a key the endpoint rejects", ops.GatewayVerdict{Code: 401}, false,
 			[]string{"not switching to 'gwto': the endpoint rejected the API key (HTTP 401)"}, true, false},
-		{"a key the endpoint forbids", util.GatewayVerdict{Code: 403}, false,
+		{"a key the endpoint forbids", ops.GatewayVerdict{Code: 403}, false,
 			[]string{"not switching to 'gwto': the endpoint rejected the API key (HTTP 403)"}, true, false},
-		{"a proxy that refuses", util.GatewayVerdict{Code: 407}, false,
+		{"a proxy that refuses", ops.GatewayVerdict{Code: 407}, false,
 			[]string{"not switching to 'gwto': the proxy in front of the endpoint refused the request (HTTP 407)"}, true, false},
-		{"an endpoint that never answers", util.GatewayVerdict{Why: "no answer from 10.0.0.5 port 8080 after 1 second " +
-			util.PrivateNetworkAdvice, Waited: true}, false,
+		{"an endpoint that never answers", ops.GatewayVerdict{Why: "no answer from 10.0.0.5 port 8080 after 1 second " +
+			ops.PrivateNetworkAdvice, Waited: true}, false,
 			[]string{"not switching to 'gwto': could not reach 'http://10.0.0.5:8080' — no answer from 10.0.0.5 port 8080",
 				"  This session keeps running.", "  Check the route: ccmorph doctor gwto"}, false, true},
-		{"an answer that never started", util.GatewayVerdict{}, false,
+		{"an answer that never started", ops.GatewayVerdict{}, false,
 			[]string{"not switching to 'gwto': could not confirm reachability: the endpoint http://10.0.0.5:8080 did not answer the probe",
 				"  This session keeps running.", "  Check the route: ccmorph doctor gwto"}, true, false},
 	} {
@@ -258,7 +258,7 @@ func TestHopGatewayWaitsForTheDestinationsOwnAnswer(t *testing.T) {
 			l := &launcher{dir: state, profileDirs: profiles}
 			saved := reachGatewayStatus
 			asked := 0
-			reachGatewayStatus = func(base, key, via string, strip []string, prog func()) util.GatewayVerdict {
+			reachGatewayStatus = func(base, key, via string, strip []string, prog func()) ops.GatewayVerdict {
 				asked++
 				if c.answer.Waited {
 					prog() // the way a route still thinking does, once, inside the bound
@@ -343,9 +343,9 @@ func TestHopGatewayAsksTheTargetsOwnRoute(t *testing.T) {
 			t.Setenv("HTTPS_PROXY", c.proxy)
 			saved := reachGatewayStatus
 			var got []string
-			reachGatewayStatus = func(base, key, via string, strip []string, prog func()) util.GatewayVerdict {
+			reachGatewayStatus = func(base, key, via string, strip []string, prog func()) ops.GatewayVerdict {
 				got = append(got, base+" "+key+" "+via+" ["+strings.Join(strip, ",")+"]")
-				return util.GatewayVerdict{Code: 200}
+				return ops.GatewayVerdict{Code: 200}
 			}
 			t.Cleanup(func() { reachGatewayStatus = saved })
 			passed, out := hopGateRun(t, l, "gwroute")
@@ -373,9 +373,9 @@ func TestHopGatewayAsksNothingWithARefusedKey(t *testing.T) {
 	l := &launcher{dir: state, profileDirs: profiles}
 	saved := reachGatewayStatus
 	asked := 0
-	reachGatewayStatus = func(base, key, via string, strip []string, prog func()) util.GatewayVerdict {
+	reachGatewayStatus = func(base, key, via string, strip []string, prog func()) ops.GatewayVerdict {
 		asked++
-		return util.GatewayVerdict{Code: 200}
+		return ops.GatewayVerdict{Code: 200}
 	}
 	t.Cleanup(func() { reachGatewayStatus = saved })
 	passed, out := hopGateRun(t, l, "gwrefused")

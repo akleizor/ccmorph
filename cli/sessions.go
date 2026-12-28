@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -204,7 +204,7 @@ func (l *launcher) discoverSessions() SessionsReport {
 			Outdated: daemonBinaryOutdated(h, bridge.CurrentCoreIdentity()),
 		}
 	}
-	table := util.ProcessTable()
+	table := ops.ProcessTable()
 	seenClaude := map[int]bool{}
 
 	// Registry records take precedence over legacy session files.
@@ -220,7 +220,7 @@ func (l *launcher) discoverSessions() SessionsReport {
 	return report
 }
 
-func appendRegisteredSessions(l *launcher, sessions []LiveSession, table util.ProcTable, seenClaude map[int]bool, curBin string) []LiveSession {
+func appendRegisteredSessions(l *launcher, sessions []LiveSession, table ops.ProcTable, seenClaude map[int]bool, curBin string) []LiveSession {
 	entries, err := os.ReadDir(l.sessionsDir())
 	if err != nil {
 		return sessions
@@ -238,7 +238,7 @@ func appendRegisteredSessions(l *launcher, sessions []LiveSession, table util.Pr
 		if json.Unmarshal(raw, &rec) != nil || rec.RelayPID <= 0 || rec.ClaudePID <= 0 {
 			continue
 		}
-		if !util.IsRelayChild(table, rec.RelayPID, rec.ClaudePID) {
+		if !ops.IsRelayChild(table, rec.RelayPID, rec.ClaudePID) {
 			continue
 		}
 		seenClaude[rec.ClaudePID] = true
@@ -281,7 +281,7 @@ func appendRegisteredSessions(l *launcher, sessions []LiveSession, table util.Pr
 	return sessions
 }
 
-func appendLegacySessions(l *launcher, sessions []LiveSession, table util.ProcTable, seenClaude map[int]bool) []LiveSession {
+func appendLegacySessions(l *launcher, sessions []LiveSession, table ops.ProcTable, seenClaude map[int]bool) []LiveSession {
 	type cfgRoot struct {
 		profile string
 		dir     string
@@ -310,7 +310,7 @@ func appendLegacySessions(l *launcher, sessions []LiveSession, table util.ProcTa
 			if err != nil || pid <= 0 || seenClaude[pid] {
 				continue
 			}
-			relayPID, relayArgs := util.RelayAncestor(table, pid)
+			relayPID, relayArgs := ops.RelayAncestor(table, pid)
 			if relayPID <= 0 {
 				continue
 			}
@@ -324,7 +324,7 @@ func appendLegacySessions(l *launcher, sessions []LiveSession, table util.ProcTa
 				prof = daemonclient.DaemonSessionProfile(l.dir, relayPID)
 			}
 			if prof == "" {
-				prof = util.SessionAdapter(table, relayPID)
+				prof = ops.SessionAdapter(table, relayPID)
 			}
 			ver := versionFromCommand(relayArgs)
 			sess := LiveSession{
@@ -470,7 +470,7 @@ func (l *launcher) reload(args []string) int {
 	signal += "\nreload=1"
 
 	// Re-verify process ancestry right before writing the relay file and signalling.
-	if !util.IsRelayChild(util.ProcessTable(), match.RelayPID, match.ClaudePID) {
+	if !ops.IsRelayChild(ops.ProcessTable(), match.RelayPID, match.ClaudePID) {
 		l.err("session '" + target + "' ended before reload started")
 		return 1
 	}

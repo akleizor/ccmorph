@@ -74,6 +74,10 @@ components:
     in: rc
   gatewayd:
     in: cli/gatewayd
+  store:
+    in: cli/store
+  ops:
+    in: cli/ops
   cli:
     in: cli
   cmd:
@@ -111,10 +115,14 @@ deps:
     mayDependOn: [leaf, domain, util, bridge, shim, quirks, translator]
   gatewayd:
     mayDependOn: [leaf, domain, util, bridge, daemonclient, quota, agentproxy, adapter]
+  store:
+    mayDependOn: [leaf, domain, util]
+  ops:
+    mayDependOn: [leaf, domain, util, store]
   cli:
-    mayDependOn: [leaf, domain, util, bridge, daemonclient, shim, quota, agentproxy, router, adapter, gatewayd]
+    mayDependOn: [leaf, domain, util, bridge, daemonclient, shim, quota, agentproxy, router, adapter, gatewayd, store, ops]
   cmd:
-    mayDependOn: [leaf, domain, util, bridge, shim, quota, agentproxy, quirks, adapter, translator, gatewayd, cli, rc]
+    mayDependOn: [leaf, domain, util, bridge, shim, quota, agentproxy, quirks, adapter, translator, gatewayd, ops, cli, rc]
   acpbridge:
     mayDependOn: [leaf, domain, bridge]
   agyadapter:

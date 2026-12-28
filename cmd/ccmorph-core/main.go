@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/cli"
 	"github.com/akleizor/ccmorph/cli/gatewayd"
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/quirks"
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/rc"
@@ -37,93 +39,107 @@ func wireRuntime() {
 // (bridge-start and the Remote Control edge verbs). Passing them explicitly to
 // util.MainWithVerbs keeps util generic and avoids global verb mutation.
 func extraUtilVerbs() map[string]util.Verb {
-	extra := make(map[string]util.Verb, len(agentproxy.RCVerbs)+1)
+	extra := make(map[string]util.Verb, len(agentproxy.RCVerbs)+2)
 	extra["bridge-start"] = bridge.BridgeStartVerb
+	extra["claude-session"] = ops.ClaudeSessionVerb
 	maps.Copy(extra, agentproxy.RCVerbs)
 	return extra
 }
 
 // commands is every first word the core answers to; the usage line is built
 // from it, so a new command is listed once. Each runs on the words after its
-// name and does not return.
-var commands = map[string]func(args []string){
-	"translator": func(a []string) { os.Exit(translator.Main(a, adapter.WatchChild)) },
-	"adapter":    func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(adapter.Main(a)) },
-	"daemon":     func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(gatewayd.RunDaemon(a)) },
+// name and returns its exit status.
+var commands = map[string]func(args []string) int{
+	"translator": func(a []string) int { return translator.Main(a, adapter.WatchChild) },
+	"adapter":    func(a []string) int { cli.ApplyLocal(os.Stderr); return adapter.Main(a) },
+	"daemon":     func(a []string) int { cli.ApplyLocal(os.Stderr); return gatewayd.RunDaemon(a) },
 	// The native RC commands share the same entrypoints with their symlink names.
-	"rc":       func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(rc.Main(a, os.Stdout, os.Stderr)) },
-	"rc-hosts": func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(rc.HostsMain(a, os.Stdout, os.Stderr)) },
+	"rc":       func(a []string) int { cli.ApplyLocal(os.Stderr); return rc.Main(a, os.Stdout, os.Stderr) },
+	"rc-hosts": func(a []string) int { cli.ApplyLocal(os.Stderr); return rc.HostsMain(a, os.Stdout, os.Stderr) },
 	// The Remote Control edge's proxy.
-	"edge-proxy": func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(agentproxy.EdgeMain(a, os.Stdout, os.Stderr)) },
+	"edge-proxy": func(a []string) int { cli.ApplyLocal(os.Stderr); return agentproxy.EdgeMain(a, os.Stdout, os.Stderr) },
 	// internal: outlives a SIGKILLed adapter to stop its children
-	"tether":           func(a []string) { os.Exit(adapter.Tether(a)) },
-	"settings-compose": func(a []string) { os.Exit(settingscompose.Main(a, os.Stderr)) },
+	"tether":           func(a []string) int { return adapter.Tether(a) },
+	"settings-compose": func(a []string) int { return settingscompose.Main(a, os.Stderr) },
 	// `ccmorph run`: the launch and relaunch loop
-	"launch": func(a []string) { os.Exit(cli.Main(a)) },
+	"launch": func(a []string) int { return cli.Main(a) },
 	// the command itself, for a caller that reaches the core by path: bin/ccmorph
 	// is the same program, and the first word is what it would be under that name
-	"ccmorph": func(a []string) { os.Exit(cli.Entry(a, os.Stderr)) },
+	"ccmorph": func(a []string) int { return cli.Entry(a, os.Stderr) },
 	// the `ccmorph` verbs that run in the core
-	"cli": func(a []string) { os.Exit(cli.Verb(a)) },
+	"cli": func(a []string) int { return cli.Verb(a) },
 	// internal: install.sh's local path hands the installer source root and platform here
-	"install": func(a []string) { os.Exit(cli.InstallMain(a, os.Stdin, os.Stdout, os.Stderr)) },
-	"util":    func(a []string) { os.Exit(util.MainWithVerbs(a, os.Stdin, os.Stdout, os.Stderr, extraUtilVerbs())) },
+	"install": func(a []string) int { return cli.InstallMain(a, os.Stdin, os.Stdout, os.Stderr) },
+	"util":    func(a []string) int { return util.MainWithVerbs(a, os.Stdin, os.Stdout, os.Stderr, extraUtilVerbs()) },
 	// the Stop hook: rows from the client's own transcript
-	"usage-row":     func(a []string) { os.Exit(shim.UsageRowMain(a, os.Stdin)) },
-	"usage-compact": func(a []string) { os.Exit(shim.UsageCompactMain(a, os.Stdout, os.Stderr)) },
+	"usage-row":     func(a []string) int { return shim.UsageRowMain(a, os.Stdin) },
+	"usage-compact": func(a []string) int { return shim.UsageCompactMain(a, os.Stdout, os.Stderr) },
 	// the stock shim; argv shifts so shim.Main sees `<port> <target>` or report|outcome
-	"shim": func(a []string) {
-		os.Args = append([]string{os.Args[0] + " shim"}, a...)
-		h, err := quirks.FromEnv()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "shim:", err)
-			os.Exit(1)
-		}
-		os.Exit(shim.Main(h))
-	},
-	"quota": func(a []string) { os.Exit(quota.Main(a, os.Stdin, os.Stdout, os.Stderr)) },
+	"shim":  func(a []string) int { return shimRun(a, os.Stderr) },
+	"quota": func(a []string) int { return quota.Main(a, os.Stdin, os.Stdout, os.Stderr) },
 	// the ccusage export of the receipt store; share/usage-export execs it
-	"usage-export": func(a []string) { os.Exit(quota.ExportMain(a, os.Stdout, os.Stderr)) },
+	"usage-export": func(a []string) int { return quota.ExportMain(a, os.Stdout, os.Stderr) },
 }
 
-func usage() string {
-	return "usage: ccmorph-core " + strings.Join(slices.Sorted(maps.Keys(commands)), "|") + " ..."
+func shimRun(args []string, errw io.Writer) int {
+	h, err := quirks.FromEnv()
+	if err != nil {
+		fmt.Fprintln(errw, "shim:", err)
+		return 1
+	}
+	argv := os.Args
+	defer func() { os.Args = argv }()
+	os.Args = append([]string{argv[0] + " shim"}, args...)
+	return shim.Main(h)
+}
+
+func usage(cmds map[string]func([]string) int) string {
+	return "usage: ccmorph-core " + strings.Join(slices.Sorted(maps.Keys(cmds)), "|") + " ..."
 }
 
 func main() {
-	wireRuntime()
+	os.Exit(dispatchMain(os.Args, os.Stdout, os.Stderr, commands, cli.Entry))
+}
+
+func dispatchMain(argv []string, out, errw io.Writer, cmds map[string]func([]string) int, entry func([]string, io.Writer) int) (code int) {
 	defer func() {
 		if r := recover(); r != nil {
 			if err, ok := r.(error); ok && errors.Is(err, paths.ErrNoHome) {
-				fmt.Fprintln(os.Stderr, err.Error())
-				os.Exit(1)
+				fmt.Fprintln(errw, err.Error())
+				code = 1
+				return
 			}
 			panic(r)
 		}
 	}()
-	// bin/ccmorph is a link to this binary: under that name it is the command.
-	switch filepath.Base(os.Args[0]) {
-	case "ccmorph":
-		os.Exit(cli.Entry(os.Args[1:], os.Stderr))
-	case "ccmorph-rc":
-		commands["rc"](os.Args[1:])
-	case "ccmorph-rc-hosts":
-		commands["rc-hosts"](os.Args[1:])
+	wireRuntime()
+	// The public commands are links to this binary.
+	if len(argv) > 0 {
+		switch filepath.Base(argv[0]) {
+		case "ccmorph":
+			return entry(argv[1:], errw)
+		case "ccmorph-rc":
+			return cmds["rc"](argv[1:])
+		case "ccmorph-rc-hosts":
+			return cmds["rc-hosts"](argv[1:])
+		}
 	}
-	// The core answers its own version, whatever name it was run under: the
-	// installer reads it from this path, with no lib/ or command in place yet.
-	if len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "-v" || os.Args[1] == "-V" || os.Args[1] == "version") {
-		fmt.Println("ccmorph " + cli.Version)
-		os.Exit(0)
+	// The installer queries the core directly, before the public links exist.
+	if len(argv) == 2 {
+		switch argv[1] {
+		case "--version", "-v", "-V", "version":
+			fmt.Fprintln(out, "ccmorph "+cli.Version)
+			return 0
+		}
 	}
-	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, usage())
-		os.Exit(2)
+	if len(argv) < 2 {
+		fmt.Fprintln(errw, usage(cmds))
+		return 2
 	}
-	run, ok := commands[os.Args[1]]
+	run, ok := cmds[argv[1]]
 	if !ok {
-		fmt.Fprintf(os.Stderr, "ccmorph-core: unknown command %q\n", os.Args[1])
-		os.Exit(2)
+		fmt.Fprintf(errw, "ccmorph-core: unknown command %q\n", argv[1])
+		return 2
 	}
-	run(os.Args[2:])
+	return run(argv[2:])
 }

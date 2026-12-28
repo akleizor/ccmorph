@@ -36,9 +36,6 @@ func waitGone(pid int, d time.Duration) bool {
 // "security" (GH-830): that dispatch needs both variables, so an operator's env
 // alone runs no test differently.
 func TestMain(m *testing.M) {
-	if state := os.Getenv(fakeSecurityEnv); state != "" && filepath.Base(os.Args[0]) == "security" {
-		os.Exit(fakeSecurity(state, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
-	}
 	if users := os.Getenv("CCMORPH_TEST_HOLD_USERS"); users != "" {
 		os.Exit(routeHold([]string{users}, nil, os.Stdout, io.Discard))
 	}

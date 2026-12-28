@@ -5,9 +5,6 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -24,14 +21,6 @@ type psRow struct {
 // fallback on darwin, where the kernel's read never fails and no PATH double
 // reaches it.
 var sysctlTable = sysctlProcessTable
-
-// processTable is one read of the process table: pid -> parent, executable,
-// and argv; sysctl on darwin, ps elsewhere or when that read fails its
-// self-check. Its ps fallback skips start times (only GCStale reads them) and
-// runs without a deadline: a caller that needs a deadline uses
-// processTableWithin, and a caller that needs start times uses
-// processTableWithStart.
-func processTable() map[int]psRow { return processTableWithin(context.Background()) }
 
 // processTableWithStart is processTable including process start times on the ps
 // fallback path, for callers (GCStale) that verify PID reuse against start time.
@@ -50,6 +39,20 @@ func processTableOpts(ctx context.Context, needStart bool) map[int]psRow {
 		return t
 	}
 	return psProcessTable(ctx, needStart)
+}
+
+// WalkProcessTable reads the process table once under ctx (sysctl on darwin,
+// psOutput fallback elsewhere) and invokes fn for each entry. Returns false
+// when the process table could not be read.
+func WalkProcessTable(ctx context.Context, fn func(pid, ppid int, comm, args string)) bool {
+	t := processTableWithin(ctx)
+	if t == nil {
+		return false
+	}
+	for pid, r := range t {
+		fn(pid, r.ppid, r.comm, r.args)
+	}
+	return true
 }
 
 // psPipeGrace is how long a ps pass may keep its output pipe after the pass
@@ -174,13 +177,8 @@ func psProcessTable(ctx context.Context, needStart bool) map[int]psRow {
 	return rows
 }
 
-var shellComm = regexp.MustCompile(`^-?(zsh|bash|sh|dash)$`)
-
 // launcherComm is the core binary's name in libexec/; isLauncherComm matches
-// both the public `ccmorph` command name and `ccmorph-core`. claude runs as its
-// child (the core's claude-session execs into it), so it stands between the
-// relay and Claude Code and must never be the hop's target: TERM to it is read
-// as a signal this launch forwarded, which discards the queued switch.
+// both the public `ccmorph` command name and `ccmorph-core`.
 const launcherComm = "ccmorph-core"
 
 func isLauncherComm(base string) bool {
@@ -189,158 +187,3 @@ func isLauncherComm(base string) bool {
 
 // IsLauncherComm reports whether base names the core launcher binary.
 func IsLauncherComm(base string) bool { return isLauncherComm(base) }
-
-// ProcTable is one read of the process table, for a command that asks more
-// than one question of the same machine: a hop asks which profile this session
-// runs on and which Claude Code process to end, moments apart, and one read
-// answers both. The zero value is an empty table.
-type ProcTable map[int]psRow
-
-// ProcessTable is one read of the process table.
-func ProcessTable() ProcTable { return processTable() }
-
-// HopTarget is the Claude Code process to end for a hop: the first process below
-// the relay in pid's ancestry that is neither a shell nor the core launcher (the
-// shells between are the relay's forwarding subshells and the one Claude Code runs
-// the command in). 0 when there is none. t is the read the command already made
-// for its first question.
-func HopTarget(t ProcTable, relay, pid int) int {
-	var chain []int
-	for n := 0; pid > 1 && n < 32; n++ {
-		r, ok := t[pid]
-		if !ok {
-			return 0
-		}
-		chain = append(chain, pid)
-		if r.ppid == relay {
-			// Nearest the relay first.
-			for i := len(chain) - 1; i >= 0; i-- {
-				base := filepath.Base(t[chain[i]].comm)
-				if !shellComm.MatchString(base) && !isLauncherComm(base) {
-					return chain[i]
-				}
-			}
-			return 0
-		}
-		pid = r.ppid
-	}
-	return 0
-}
-
-// IsRelayChild reports whether claudePID is a live Claude Code child of relayPID
-// in the process table snapshot t (matching HopTarget's ancestry rule).
-func IsRelayChild(t ProcTable, relayPID, claudePID int) bool {
-	if relayPID <= 0 || claudePID <= 0 {
-		return false
-	}
-	if _, ok := t[relayPID]; !ok {
-		return false
-	}
-	return HopTarget(t, relayPID, claudePID) == claudePID
-}
-
-// RelayAncestor finds the nearest ccmorph launcher process above claudePID in t,
-// returning its PID and command line (or 0, "" when none exists).
-func RelayAncestor(t ProcTable, claudePID int) (int, string) {
-	r, ok := t[claudePID]
-	if !ok {
-		return 0, ""
-	}
-	pid := r.ppid
-	for n := 0; pid > 1 && n < 8; n++ {
-		p, ok := t[pid]
-		if !ok {
-			return 0, ""
-		}
-		if isLauncherComm(filepath.Base(p.comm)) {
-			return pid, p.args
-		}
-		pid = p.ppid
-	}
-	return 0, ""
-}
-
-// underClaude says whether a Claude Code process is an ancestor of pid.
-func underClaude(t map[int]psRow, pid int) bool {
-	for n := 0; pid > 1 && n < 64; n++ {
-		r, ok := t[pid]
-		if !ok {
-			return false
-		}
-		argv := append(strings.Fields(r.args), "", "")
-		// native binary, a versioned install, an interpreted script, or npm's cli.js
-		if filepath.Base(r.comm) == "claude" || filepath.Base(argv[0]) == "claude" || filepath.Base(argv[1]) == "claude" ||
-			strings.Contains(r.args, "/claude/versions/") || strings.Contains(r.args, "@anthropic-ai/claude-code/") {
-			return true
-		}
-		pid = r.ppid
-	}
-	return false
-}
-
-var adapterArgv = regexp.MustCompile(`ccmorph-(?:core )?adapter\s+(\S+)`)
-
-// SessionAdapter is the profile of the private/guarded adapter <launcher>
-// started, read from its argv in t; "" when there is none.
-func SessionAdapter(t ProcTable, launcher int) string {
-	parent := regexp.MustCompile(`(?:^|\s)--parent-pid[= ]` + strconv.Itoa(launcher) + `(?:\s|$)`)
-	for _, pid := range sortedPids(t) {
-		r := t[pid]
-		if r.ppid == launcher || parent.MatchString(r.args) {
-			if m := adapterArgv.FindStringSubmatch(r.args); m != nil {
-				return m[1]
-			}
-		}
-	}
-	return ""
-}
-
-// adapterProfile is the profile an adapter's argv names: the core runs
-// `ccmorph-core adapter <profile>`, the older build `ccmorph-adapter <profile>`,
-// either possibly behind the interpreter a shebang script runs through.
-func adapterProfile(a []string) (string, bool) {
-	i := execIndex(a)
-	if i < 0 || i+1 >= len(a) {
-		return "", false
-	}
-	if filepath.Base(a[i]) == "ccmorph-core" && a[i+1] == "adapter" {
-		if i+2 < len(a) {
-			return a[i+2], true
-		}
-		return "", false
-	}
-	if filepath.Base(a[i]) == "ccmorph-adapter" {
-		return a[i+1], true
-	}
-	return "", false
-}
-
-// findAdapter is the pid of the adapter serving profile, 0 when there is none.
-// The table's command lines are joined text — they cannot say where one
-// argument ends — so the match is the kernel's argv, read per pid: the joined
-// line only cuts the walk to the pids that can match. Pids ascend, the order
-// ps itself prints, so the earliest match is the one the table's own order
-// always gave.
-func findAdapter(t map[int]psRow, profile string) int {
-	for _, pid := range sortedPids(t) {
-		if adapterArgv.FindString(t[pid].args) == "" {
-			continue
-		}
-		if argv, ok := argvOf(pid); ok {
-			if name, ok := adapterProfile(argv); ok && name == profile {
-				return pid
-			}
-		}
-	}
-	return 0
-}
-
-// sortedPids is the table's pids ascending, the order ps itself prints them.
-func sortedPids(t map[int]psRow) []int {
-	pids := make([]int, 0, len(t))
-	for pid := range t {
-		pids = append(pids, pid)
-	}
-	sort.Ints(pids)
-	return pids
-}

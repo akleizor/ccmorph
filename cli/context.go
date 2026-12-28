@@ -5,9 +5,10 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/settingscompose"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/wire"
@@ -48,7 +49,7 @@ func (l *launcher) compactionPercent() (string, bool) {
 	if !paths.Exists(l.policy) {
 		return "75", true
 	}
-	n, ok := util.PolicyPct(l.policy)
+	n, ok := ops.PolicyPct(l.policy)
 	if !ok {
 		l.err("invalid fleet context policy: " + l.policy)
 		return "", false
@@ -69,7 +70,7 @@ func (l *launcher) hazardSet(name, budget, ceiling, settings string, penv []stri
 		return nil
 	}
 	pct, maxout, no1m := l.triggerEnv(penv)
-	rows, err := util.HazardSet(util.HazardIn{Profile: name, Budget: budget, Ceiling: ceiling, Sources: sources,
+	rows, err := ops.HazardSet(ops.HazardIn{Profile: name, Budget: budget, Ceiling: ceiling, Sources: sources,
 		PctRaw: pct, RawOut: strings.TrimSpace(maxout), No1m: no1m, Conf: l.conf(name),
 		PctInEnv: envHas(penv, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")})
 	if err != nil {
@@ -105,7 +106,7 @@ func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel
 		gen := filepath.Join(l.profileDirs, name, settingscompose.GeneratedFile)
 		if paths.IsFile(gen) {
 			if rows := l.hazardSet(name, pacw, window.ceiling, gen, penv); len(rows) > 1 {
-				util.WithholdFatal(gen, rows[1:], window.model)
+				ops.WithholdFatal(gen, rows[1:], window.model)
 			}
 		}
 	}
@@ -217,7 +218,7 @@ func contextCeiling(plw []string, modelACW map[string]int64, pwin, pmodel string
 func deriveContextWindow(l *launcher, name string, penv, plw []string, pwin, pmodel, pbase string, needsAdapter, isProvider bool) (derived string, refresh bool) {
 	if _, ok := posInt(pwin); ok {
 		if !envHas(penv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW") {
-			derived = util.ClampACW(pwin)
+			derived = ops.ClampACW(pwin)
 		}
 		l.log("window derived profile=" + name + " model=" + pmodel + " tokens=" + pwin)
 	} else if (needsAdapter || isProvider) && pmodel != "" {
@@ -229,7 +230,7 @@ func deriveContextWindow(l *launcher, name string, penv, plw []string, pwin, pmo
 			pdef = field(plw, 3)
 		}
 		if pdef != "" && !envHas(penv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW") {
-			derived = util.ClampACW(pdef)
+			derived = ops.ClampACW(pdef)
 			l.log("window fallback profile=" + name + " model=" + pmodel + " tokens=" + pdef + " (unprobed)")
 		}
 		fb := pdef
@@ -243,7 +244,7 @@ func deriveContextWindow(l *launcher, name string, penv, plw []string, pwin, pmo
 
 func effectiveContextACW(penv []string, window contextWindow) (userACW, pacw string) {
 	envACW, _ := envGet(penv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
-	userACW = util.EffectiveACW(envACW, window.saved, "")
+	userACW = ops.EffectiveACW(envACW, window.saved, "")
 	pacw = userACW
 	if pacw == "" {
 		pacw = window.derived
@@ -255,7 +256,7 @@ type contextDiagnostics struct {
 	policyPct, hazardMsg, userHdrs string
 	pctInEnv, pctSet, withhold     bool
 	hazardDone                     bool
-	invariant                      []util.Record
+	invariant                      []ops.Record
 }
 
 func readContextDiagnostics(l *launcher, name string, penv []string, pacw, pceil string, routeKeys []string) contextDiagnostics {
@@ -339,7 +340,7 @@ func contextHazardAdvisories(l *launcher, name, pacw, pceil string, penv []strin
 				advisories = append(advisories, diag.hazardMsg)
 			}
 		} else if rows := l.hazardSet(name, pacw, pceil, "", penv); len(rows) > 0 {
-			if msg := util.HazardMessage(rows, true); msg != "" {
+			if msg := ops.HazardMessage(rows, true); msg != "" {
 				advisories = append(advisories, msg)
 			}
 		}
@@ -379,7 +380,7 @@ func contextLaunchSettings(window contextWindow, launchModel, userACW string, mo
 		}
 	}
 	if len(advisories) > 0 {
-		launchEnv = append(launchEnv, [2]string{"CCMORPH_ADVISE", util.Advise("ccmorph: " + strings.Join(advisories, "; "))})
+		launchEnv = append(launchEnv, [2]string{"CCMORPH_ADVISE", ops.Advise("ccmorph: " + strings.Join(advisories, "; "))})
 	}
 	if task := strings.TrimSpace(os.Getenv("CCMORPH_TASK")); wire.ValidTaskTag(task) {
 		launchEnv = append(launchEnv, [2]string{"_CCMORPH_USAGE_TASK", task})
@@ -445,7 +446,7 @@ func (l *launcher) projectSettings(name, saved string, acwArg, penv []string) in
 	// The projection writes the profile layer, so it takes the profile's live
 	// lock — the launch's own descriptor when it holds one — rather than a
 	// second process's wait on it (#939).
-	rc := settingscompose.MainWithLive(argv, os.Stderr, util.LiveFile(l.profileDirs, name))
+	rc := settingscompose.MainWithLive(argv, os.Stderr, store.LiveFile(l.profileDirs, name))
 	// The projection writes the settings the store reads — for a profile
 	// never launched, the generated settings are its layer — so the memoized
 	// reads read them again (#478).
@@ -503,12 +504,12 @@ func (l *launcher) awaitProbes() {
 // settings layers and the profile's files in one core call: NUL-framed
 // `<kind>\t<text>` records. The invariant half reads only a regular
 // settings.json beside an existing conf.
-func (l *launcher) diagnostics(name string, pctInEnv bool, pct, maxout string, no1m bool, budget, policyPct, hdrKey string, hazard bool, ceiling string, routeKeys []string) []util.Record {
+func (l *launcher) diagnostics(name string, pctInEnv bool, pct, maxout string, no1m bool, budget, policyPct, hdrKey string, hazard bool, ceiling string, routeKeys []string) []ops.Record {
 	settings := filepath.Join(l.profileDirs, name, settingscompose.GeneratedFile)
 	if !paths.IsRegular(settings) || !paths.IsFile(l.conf(name)) {
 		settings = ""
 	}
-	return util.LaunchDiagnostics(util.DiagIn{
+	return ops.LaunchDiagnostics(ops.DiagIn{
 		Keys: append(append([]string{}, routeKeys...), l.tuning...), Paths: l.settingsSources(name),
 		Settings: settings, ProfileConf: l.conf(name), Profile: name, EnvPct: pct, MaxOut: maxout, Budget: budget,
 		Policy: l.policy, PolicyPct: policyPct, HdrKey: hdrKey, Ceiling: ceiling,

@@ -3,6 +3,8 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/modelid"
@@ -264,15 +266,15 @@ func setProfileSetting(l *launcher, name, key string, args []string) int {
 	set := l.storeArgs("set", name, "")
 	switch key {
 	case "model":
-		set.Change = util.StoreChange{Model: value}
+		set.Change = store.StoreChange{Model: value}
 	case "effort":
-		set.Change = util.StoreChange{Effort: value}
+		set.Change = store.StoreChange{Effort: value}
 	case "monthly_budget_usd":
 		b := value
 		if clearBudget {
 			b = ""
 		}
-		set.Change = util.StoreChange{MonthlyBudget: &b}
+		set.Change = store.StoreChange{MonthlyBudget: &b}
 	}
 	if _, rc := l.runStore(set, os.Stderr); rc != 0 {
 		return 1
@@ -312,7 +314,7 @@ func checkSettingModel(l *launcher, name, value string) (unchecked string, ok bo
 	// about was not checked (gh728). The model already saved is not judged
 	// again: keeping it changes nothing (#279).
 	if f, ok := l.read(name); ok && value != l.accountModel(name) && f["type"] == "apikey" && !util.NativeBase(f["base_url"]) && strings.TrimSpace(f["api_key"]) != "" {
-		listing, status, answered := util.ListingReply(f["base_url"], f["api_key"])
+		listing, status, answered := ops.ListingReply(f["base_url"], f["api_key"])
 		shown := profile.RedactURL(f["base_url"])
 		switch {
 		case !answered:
@@ -322,12 +324,12 @@ func checkSettingModel(l *launcher, name, value string) (unchecked string, ok bo
 		default:
 			// An answer that is no listing (an empty 204, {}, a page, a
 			// malformed body) judged nothing: the save proceeds and says so (gh728).
-			if msg, refuse := util.ServedRefusal(listing, value, f["model_map"], name); refuse {
+			if msg, refuse := ops.ServedRefusal(listing, value, f["model_map"], name); refuse {
 				l.err(msg)
 				if uiConfirm("save '"+value+"' anyway?") != 0 {
 					return "", false
 				}
-			} else if util.ServedByListing(listing, value, f["model_map"]) == util.ServedUnknown {
+			} else if ops.ServedByListing(listing, value, f["model_map"]) == ops.ServedUnknown {
 				unchecked = shown + " answered without a usable model listing, so the model was not checked"
 			}
 		}
@@ -451,7 +453,7 @@ func saveProfileConfig(l *launcher, name, typ, model, effort, snapshot string, c
 	}
 	say("Model: " + valueOrUnsaved(model, "model", typ, endpoint) + " · Effort: " + valueOrUnsaved(effort, "effort", typ, endpoint))
 	save := l.storeArgs("configure", name, "")
-	change := util.StoreChange{Effort: effort, Snapshot: snapshot, Type: typ, Endpoint: endpoint, Credential: credential, KeepCredential: !connection.credentialChanged}
+	change := store.StoreChange{Effort: effort, Snapshot: snapshot, Type: typ, Endpoint: endpoint, Credential: credential, KeepCredential: !connection.credentialChanged}
 	if !modelKept {
 		change.Model = model
 	}

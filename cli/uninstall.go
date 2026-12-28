@@ -11,7 +11,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -128,7 +128,7 @@ func uninstallRepairPlugins(ctx *uninstallContext) {
 		home := installJoin(root, "profiles")
 		if !seen[home] {
 			seen[home] = true
-			util.NormalizePluginIndex(ctx.home, home)
+			store.NormalizePluginIndex(ctx.home, home)
 		}
 	}
 }

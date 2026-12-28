@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 )
@@ -116,6 +117,7 @@ func TestRunNamesARefusedGatewayTheSameWithAndWithoutATerminal(t *testing.T) {
 		log := filepath.Join(libexec, "calls.log")
 		os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(
 			"#!/bin/sh\n{ for a do printf '%s\\n' \"$a\"; done; printf '.\\n'; } >> '"+log+"'\n"+
+				fakeDaemonExec(t, state)+
 				"if [ \"$1\" = adapter ]; then\n"+
 				"  echo \"ccmorph: 'gw260': adapter exited before readiness; session not started.\" >&2\n"+
 				"  exit 1\nfi\nexit 0\n"), 0o755)
@@ -202,9 +204,9 @@ func TestRunProbeAsksTheRouteTheLaunchUses(t *testing.T) {
 	} {
 		var asked []string
 		saved := reachListing
-		reachListing = func(base, key, via string, strip []string, progress func()) util.Reach {
+		reachListing = func(base, key, via string, strip []string, progress func()) ops.Reach {
 			asked = append(asked, base+" "+key)
-			return util.Reach{}
+			return ops.Reach{}
 		}
 		state, profiles := gatewayProfile(t, "gwroute", conf)
 		libexec, _ := coreCalls(t)
@@ -223,9 +225,9 @@ func TestRunProbeSkipsALaunchThatOpensNoSessionAndHidesTheURLsCredential(t *test
 	t.Setenv("CCMORPH_SUBCOMMAND_LAUNCH", "0")
 	asked := 0
 	saved := reachListing
-	reachListing = func(base, key, via string, strip []string, progress func()) util.Reach {
+	reachListing = func(base, key, via string, strip []string, progress func()) ops.Reach {
 		asked++
-		return util.Reach{}
+		return ops.Reach{}
 	}
 	state, profiles := gatewayProfile(t, "gw650r", "type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k")
 	libexec, _ := coreCalls(t)
@@ -275,9 +277,9 @@ func TestRunProbeAsksNothingWithARefusedKey(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	asked := 0
 	saved := reachListing
-	reachListing = func(base, key, via string, strip []string, progress func()) util.Reach {
+	reachListing = func(base, key, via string, strip []string, progress func()) ops.Reach {
 		asked++
-		return util.Reach{}
+		return ops.Reach{}
 	}
 	t.Cleanup(func() { reachListing = saved })
 	key := "sk-refused-260-fixture-key"

@@ -10,7 +10,8 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 )
 
 func (l *launcher) claudeAuth(dir string, args ...string) *exec.Cmd {
@@ -33,7 +34,7 @@ const claudeInstallStep = "Install Claude Code with: curl -fsSL https://claude.a
 // untouched: it guards the account flow, which is all it can fail.
 func (l *launcher) requireClaude(recovery string) bool {
 	if _, err := exec.LookPath("claude"); err != nil {
-		l.err(util.ClaudeMissing)
+		l.err(ops.ClaudeMissing)
 		l.err(recovery)
 		return false
 	}
@@ -208,11 +209,11 @@ func (l *launcher) addToken(name string) int {
 		if !ok {
 			return 1
 		}
-		if !util.TokenShaped(token) {
+		if !store.TokenShaped(token) {
 			l.err("that is not a Claude token's shape — copy the whole token again")
 			continue
 		}
-		switch code := util.ProbeToken(token); probeVerdict(code) {
+		switch code := store.ProbeToken(token); probeVerdict(code) {
 		case probeAccepted:
 			fmt.Println(l.dim + "Anthropic accepted the token (HTTP " + code + ")" + l.reset)
 		case probeRejected:

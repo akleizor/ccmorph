@@ -7,7 +7,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -55,7 +55,7 @@ func TestKeyApprovalWithoutASavedApprovalStillRefuses(t *testing.T) {
 func TestKeyApprovalRecordsASavedApprovalOverARefusal(t *testing.T) {
 	t.Parallel()
 	l, path := keyApprovalLauncher(t, gh299RefusedBody())
-	if err := util.SaveApproval(l.profileDirs, "gw", gh299Key); err != nil {
+	if err := store.SaveApproval(l.profileDirs, "gw", gh299Key); err != nil {
 		t.Fatal(err)
 	}
 	if !l.keyApproval("gw", gh299Key) {
@@ -70,10 +70,10 @@ func TestKeyApprovalRecordsASavedApprovalOverARefusal(t *testing.T) {
 			t.Fatalf("missing %s in %s", want, got)
 		}
 	}
-	if util.KeyResponse(filepath.Join(l.profileDirs, "gw"), gh299Key) != util.KeyApproved {
+	if store.KeyResponse(filepath.Join(l.profileDirs, "gw"), gh299Key) != store.KeyApproved {
 		t.Fatalf("the key does not read back as approved: %s", got)
 	}
-	if util.ApprovalSaved(l.profileDirs, "gw", gh299Key) {
+	if store.ApprovalSaved(l.profileDirs, "gw", gh299Key) {
 		t.Fatal("the saved approval stayed after it was recorded")
 	}
 }
@@ -84,13 +84,13 @@ func TestKeyApprovalDropsASavedApprovalOnceAnswered(t *testing.T) {
 	t.Parallel()
 	body := `{"customApiKeyResponses":{"approved":["` + gh299Key[len(gh299Key)-20:] + `"],"rejected":[]}}`
 	l, _ := keyApprovalLauncher(t, body)
-	if err := util.SaveApproval(l.profileDirs, "gw", gh299Key); err != nil {
+	if err := store.SaveApproval(l.profileDirs, "gw", gh299Key); err != nil {
 		t.Fatal(err)
 	}
 	if !l.keyApproval("gw", gh299Key) {
 		t.Fatal("an approved key must let the launch through")
 	}
-	if util.ApprovalSaved(l.profileDirs, "gw", gh299Key) {
+	if store.ApprovalSaved(l.profileDirs, "gw", gh299Key) {
 		t.Fatal("the saved approval stayed after the key was already approved")
 	}
 }
@@ -113,7 +113,7 @@ func TestKeyApprovalKeepsASavedApprovalWhileTheProfileIsInUse(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			l, path := keyApprovalLauncher(t, body)
 			before, _ := os.ReadFile(path)
-			if err := util.SaveApproval(l.profileDirs, "gw", gh299Key); err != nil {
+			if err := store.SaveApproval(l.profileDirs, "gw", gh299Key); err != nil {
 				t.Fatal(err)
 			}
 			lock := paths.LiveLockPath(l.profileDirs, "gw")
@@ -139,7 +139,7 @@ func TestKeyApprovalKeepsASavedApprovalWhileTheProfileIsInUse(t *testing.T) {
 			if string(after) != string(before) {
 				t.Fatalf("the file was rewritten under the session: %s", after)
 			}
-			if !util.ApprovalSaved(l.profileDirs, "gw", gh299Key) {
+			if !store.ApprovalSaved(l.profileDirs, "gw", gh299Key) {
 				t.Fatal("the saved approval was dropped while it still waits")
 			}
 		})
@@ -152,7 +152,7 @@ func TestKeyApprovalKeepsASavedApprovalWhileTheProfileIsInUse(t *testing.T) {
 func TestKeyApprovalKeepsASavedApprovalTheFileRefuses(t *testing.T) {
 	l, path := keyApprovalLauncher(t, `{"customApiKeyResponses":`)
 	before, _ := os.ReadFile(path)
-	if err := util.SaveApproval(l.profileDirs, "gw", gh299Key); err != nil {
+	if err := store.SaveApproval(l.profileDirs, "gw", gh299Key); err != nil {
 		t.Fatal(err)
 	}
 	restore := setLockWait(0)
@@ -165,7 +165,7 @@ func TestKeyApprovalKeepsASavedApprovalTheFileRefuses(t *testing.T) {
 	if string(after) != string(before) {
 		t.Fatalf("the file was rewritten although it could not be read: %s", after)
 	}
-	if !util.ApprovalSaved(l.profileDirs, "gw", gh299Key) {
+	if !store.ApprovalSaved(l.profileDirs, "gw", gh299Key) {
 		t.Fatal("the saved approval was dropped although it was never recorded")
 	}
 }

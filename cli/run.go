@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
@@ -24,30 +26,30 @@ import (
 
 // probeListing is the launch's key pre-flight probe, a package var so a test can
 // answer a listing without a network.
-var probeListing = util.ProbeListing
+var probeListing = ops.ProbeListing
 
 // reachListing is the launch's reachability probe (#260), a package var so a
 // test can answer it without a network.
-var reachListing = util.ReachListing
+var reachListing = ops.ReachListing
 
 // reachGatewayStatus is the strict sibling of reachListing, asked by a
 // hop before it ends a live session: the same route and bounds, but only an
 // HTTP status the endpoint actually sent is an answer. A package var for the
 // same reason.
-var reachGatewayStatus = util.ReachGatewayStatus
+var reachGatewayStatus = ops.ReachGatewayStatus
 
-// probeStatus is util.ProbeStatus, and probeVerdict is util.ProbeVerdict: the
+// probeStatus is ops.ProbeStatus, and probeVerdict is ops.ProbeVerdict: the
 // one status switch every probe of a credential reads (#488 spelled it once in
 // cli; #516 moved it down so doctor's four route checks read the same one).
 // These names keep this package's six call sites — and the table test that
 // pins the verdict — on that one definition.
-type probeStatus = util.ProbeStatus
+type probeStatus = ops.ProbeStatus
 
 const (
-	probeAccepted = util.ProbeAccepted
-	probeRejected = util.ProbeRejected
-	probeSilent   = util.ProbeSilent
-	probeOther    = util.ProbeOther
+	probeAccepted = ops.ProbeAccepted
+	probeRejected = ops.ProbeRejected
+	probeSilent   = ops.ProbeSilent
+	probeOther    = ops.ProbeOther
 )
 
 // launch is one pass of _ccm_launch: nil when the run is over (rc is its status),
@@ -265,7 +267,7 @@ func warnLaunchMask(l *launcher, name, v string, needsAdapter bool) {
 	// Healthy masking stays silent on stderr (logged to ccmorph.log and
 	// reported by ccmorph doctor). Warn only when CCMORPH_MASK is invalid
 	// or inactive on a route without a shim (#293, #411).
-	if on, bad := util.MaskOn(v); on || bad {
+	if on, bad := ops.MaskOn(v); on || bad {
 		switch {
 		case bad && needsAdapter:
 			l.warn("invalid env.CCMORPH_MASK=" + v + " (expected 1 or 0); shim will refuse launch")
@@ -407,7 +409,7 @@ func checkLaunchModelChoice(l *launcher, p launchPlan, routeKey string) launchMo
 	// A key Claude Code was told to refuse stops the launch at keyApproval; no
 	// picker may fetch with that key first and bury the login repair (#862).
 	keyRefused := name != "" && routeKey != "" &&
-		util.KeyResponse(filepath.Join(l.profileDirs, name), routeKey) == util.KeyRefused
+		store.KeyResponse(filepath.Join(l.profileDirs, name), routeKey) == store.KeyRefused
 	// A saved alias this gateway maps to no model stops at adapterModel; in a
 	// terminal the picker opens instead, saying why, and saves nothing (#862).
 	unserved := ""
@@ -424,7 +426,7 @@ func chooseLaunchModel(l *launcher, p launchPlan, route launchRoute, interactive
 	unserved := choice.unserved
 	if choice.prompt {
 		if unserved != "" {
-			l.err(util.UnservedTier(name, modelid.TierWord(unserved), l.modelOrigin(name), nil))
+			l.err(ops.UnservedTier(name, modelid.TierWord(unserved), l.modelOrigin(name), nil))
 		}
 		interactive = true
 	}
@@ -716,7 +718,7 @@ func validateRuntimeModels(l *launcher, p launchPlan, penv []string, base, key s
 	if askedModel != "" && judgesModels {
 		if cf, ok := l.readQuiet(name); ok {
 			if listing, ok := l.listing(base, key); ok {
-				if msg, refuse := util.ServedRefusal(listing, askedModel, cf["model_map"], name); refuse {
+				if msg, refuse := ops.ServedRefusal(listing, askedModel, cf["model_map"], name); refuse {
 					l.err(msg)
 					return false
 				}
@@ -738,7 +740,7 @@ func projectLaunchPicker(l *launcher, p launchPlan, base, key string) int {
 	// so a dead endpoint cannot stall or refuse it (#650).
 	if listing, ok := l.listing(base, key); ok {
 		l.noteUnservedMappings(name, listing)
-		if unsized, ok := try(l, "listing-has-unsized", func() bool { return l.ticket == nil && util.ListingHasUnsized(l.conf(name), listing) }); l.ticket == nil && (!ok || unsized) {
+		if unsized, ok := try(l, "listing-has-unsized", func() bool { return l.ticket == nil && store.ListingHasUnsized(l.conf(name), listing) }); l.ticket == nil && (!ok || unsized) {
 			l.logInit()
 			// Bound the requests and the profile lock together (#757). Failure
 			// leaves sizing to a later launch; it cannot block the session.
@@ -782,9 +784,9 @@ func prepareLaunchAdapter(l *launcher, p launchPlan, penv []string, base, key st
 			// no cached protocol: the adapter has nothing to start. Say so in
 			// the picker's and doctor's words before it is asked (#862).
 			if explicit == "" && defaultModel == "" {
-				if listed := l.listed(base, key); util.NoModelToPick(l.conf(name), listed) {
+				if listed := l.listed(base, key); ops.NoModelToPick(l.conf(name), listed) {
 					if _, known := adapter.TranslatorVerdict(base, l.profileDirs, "", listed); !known {
-						l.err(util.NoUsableModel(name))
+						l.err(ops.NoUsableModel(name))
 						return nil, 1
 					}
 				}
@@ -937,8 +939,8 @@ func prepareBarePass(l *launcher, p launchPlan) claudePass {
 
 func handleRelayExit(l *launcher, p launchPlan, table map[string]string, rcClaude int) (*relayNext, int) {
 	name, relayFile := p.name, p.relayFile
-	rs, err := util.ReadRelay(relayFile)
-	if err == util.ErrNoRelay {
+	rs, err := ops.ReadRelay(relayFile)
+	if err == ops.ErrNoRelay {
 		l.log("normal exit (no relay)")
 		if name != "" {
 			l.resumeHint(name)
@@ -968,17 +970,17 @@ func handleRelayExit(l *launcher, p launchPlan, table map[string]string, rcClaud
 	return next, 0
 }
 
-func relayConversation(l *launcher, next *relayNext, rs util.Relay, table map[string]string) *relayNext {
+func relayConversation(l *launcher, next *relayNext, rs ops.Relay, table map[string]string) *relayNext {
 	// Claude Code cannot resume a session whose transcript holds no conversation
 	// yet: a hop before the first message would hand it an empty id and end at
 	// Claude Code's own "No conversation found" (#288). Start the target on a
 	// new conversation instead.
-	if transcript, ok := l.sessionFile(rs.Session); ok && util.HasConversation(transcript) {
+	if transcript, ok := l.sessionFile(rs.Session); ok && ops.HasConversation(transcript) {
 		// When the session recorded a live permission mode in its transcript
 		// (e.g. after a mid-session Shift+Tab toggle), let the resumed pass
 		// inherit that live mode instead of replaying stale launch-time flags —
 		// provided the installed claude supports the mode flag needed to restore it.
-		if mode, hasMode := util.ResumePermissionMode(transcript); hasMode && len(next.args) > 0 {
+		if mode, hasMode := ops.ResumePermissionMode(transcript); hasMode && len(next.args) > 0 {
 			if table == nil {
 				table = l.claudeArity()
 			}

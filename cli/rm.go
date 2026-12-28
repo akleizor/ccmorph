@@ -3,7 +3,8 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -94,19 +95,19 @@ func (l *launcher) rm(args []string) int {
 		return 1
 	}
 	delete(l.confReads, name) // what was removed must not be read back (GH-561)
-	util.KeychainDelete(name, rawConf)
+	store.KeychainDelete(name, rawConf)
 	os.Remove(filepath.Join(l.profileDirs, "..", ".locks", name+".lock"))
 	// A saved approval waits for a session that may never end now (#299).
-	util.DropApprovals(l.profileDirs, name)
+	store.DropApprovals(l.profileDirs, name)
 	// The live lock goes with the profile (GH-837), unless a launch still holds
 	// it: that lock is its #185 cover, so it stays and rm says so.
-	if err := util.RemoveLive(l.profileDirs, name); errors.Is(err, paths.ErrLiveHeld) {
+	if err := store.RemoveLive(l.profileDirs, name); errors.Is(err, paths.ErrLiveHeld) {
 		l.err("kept " + live + ": another launch of '" + name + "' still holds it — `lsof " + live + "` names the holder")
 	} else if err != nil {
 		l.err("kept " + live + ": " + err.Error())
 	}
 	daemonclient.EvictDaemonProfile(l.dir, name)
-	for _, p := range append(bridge.BridgeFiles(filepath.Join(l.dir, "auth"), name), util.AdapterFiles(filepath.Join(l.dir, "auth"), name)...) {
+	for _, p := range append(bridge.BridgeFiles(filepath.Join(l.dir, "auth"), name), ops.AdapterFiles(filepath.Join(l.dir, "auth"), name)...) {
 		os.Remove(p)
 	}
 	return finishProfileRemoval(l, name)
@@ -291,7 +292,7 @@ func (l *launcher) mv(args []string) int {
 	if !moveProfileState(l, from, to) {
 		return 1
 	}
-	if util.KeychainRename(l.dir, from, to) != nil {
+	if store.KeychainRename(l.dir, from, to) != nil {
 		l.err("renamed, but '" + to + "' still reads its credential from the keychain item of '" + from + "'")
 	}
 	// The rename moved the conf and the keychain move may have rewritten it:

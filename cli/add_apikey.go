@@ -19,9 +19,10 @@ import (
 	"syscall"
 	"unicode"
 
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -256,7 +257,7 @@ func (l *launcher) addAPIKey(name string) int {
 	// error is not printed (it can carry the key), the add does not fail, and
 	// the classification below reads what the conf actually holds.
 	if isDarwin() {
-		_ = util.KeychainMigrateProfile(l.conf(name), name)
+		_ = store.KeychainMigrateProfile(l.conf(name), name)
 	}
 	delete(l.confReads, name)
 	delete(l.storeReads, name)
@@ -271,15 +272,15 @@ func (l *launcher) addAPIKey(name string) int {
 	// still reading (#360). Custom can also name Anthropic's own endpoint,
 	// which launches native — nothing asks there — so the line is gated on the
 	// same predicate inspect's model row uses, not on a non-empty URL alone.
-	if util.Maskable("apikey", url) {
+	if ops.Maskable("apikey", url) {
 		fmt.Println(l.dim + "Each launch asks which model until one is saved:  ccmorph set " + name + " model <model-id>" + l.reset)
 	}
 	// Claude Code asks whether to use a profile's key on its first launch, and
 	// highlights No. The answer it would store is recorded here instead, so the
 	// question never appears. A file ccmorph cannot safely rewrite leaves the
 	// question in place, and the person is told which answer to give.
-	if err := util.ApproveKey(l.profileDirs, name, key); err != nil {
-		if errors.Is(err, util.ErrProfileInUse) && util.SaveApproval(l.profileDirs, name, key) == nil {
+	if err := store.ApproveKey(l.profileDirs, name, key); err != nil {
+		if errors.Is(err, store.ErrProfileInUse) && store.SaveApproval(l.profileDirs, name, key) == nil {
 			fmt.Println(l.dim + "A session or launch of '" + name + "' is still open, so your answer to Claude Code's API key question is saved; the next launch records it." + l.reset)
 		} else {
 			fmt.Println(l.dim + keyQuestionHint + l.reset)
@@ -430,7 +431,7 @@ func (l *launcher) checkKey(url, key string) bool {
 	if native {
 		headers = []string{"anthropic-version: 2023-06-01"}
 	}
-	_, code := util.ProbeListing(base, key, headers...)
+	_, code := ops.ProbeListing(base, key, headers...)
 	switch code {
 	case "403", "404", "405":
 		// The listing itself was refused, by rule or by absence: no word

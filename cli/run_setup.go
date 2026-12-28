@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/settingscompose"
@@ -47,7 +49,7 @@ func (l *launcher) listing(base, key string) (string, bool) {
 	if v, ok := l.memo[mk]; ok && v != "" {
 		return v, true
 	}
-	v, ok := util.LaunchListing(base, key, 8)
+	v, ok := ops.LaunchListing(base, key, 8)
 	v = strings.TrimRight(v, "\n")
 	if !ok {
 		return "", false
@@ -134,11 +136,11 @@ func (l *launcher) projectPicker(name, base, key, own, tag, launch string) picke
 		tag = "Gateway"
 	}
 	out, ok := try(l, "project-picker", func() pickerOutcome {
-		switch util.ProjectPicker(util.PickerIn{Home: home, Conf: l.conf(name), Own: own, Tag: tag, Profile: name,
+		switch ops.ProjectPicker(ops.PickerIn{Home: home, Conf: l.conf(name), Own: own, Tag: tag, Profile: name,
 			Layer: l.profileLayer(name), Launch: launch, ModelsJSON: body}, os.Stderr) {
-		case util.PickerDone:
+		case ops.PickerDone:
 			return pickerDone
-		case util.PickerUnreached:
+		case ops.PickerUnreached:
 			return pickerUnreached
 		}
 		return pickerRefused
@@ -201,7 +203,7 @@ func (l *launcher) setupDir(name, typ string, policy livePolicy) bool {
 	// profile's live lock is released here, or another launch of it reads a
 	// live session — and defers its merges — for the rest of this one's life.
 	if l.liveProfile != "" && l.liveProfile != name {
-		util.ReleaseLive(l.profileDirs, l.liveProfile)
+		store.ReleaseLive(l.profileDirs, l.liveProfile)
 	}
 	l.liveProfile = name
 	// #185: the live lock covers the session from here until claude exits, so
@@ -213,16 +215,16 @@ func (l *launcher) setupDir(name, typ string, policy livePolicy) bool {
 	if !held {
 		return false
 	}
-	if util.ProfileOK(l.profileDirs, name) && util.ProvisionOK(l.profileDirs, name, typ) {
+	if store.ProfileOK(l.profileDirs, name) && store.ProvisionOK(l.profileDirs, name, typ) {
 		return true
 	}
-	setup := util.SetupProfile
+	setup := store.SetupProfile
 	if why != nil && !errors.Is(why, paths.ErrLiveHeld) {
 		// #217: `add` and `use` go on when the live lock cannot be made. The
 		// auth files' rewrite needs that lock (GH-938), so their setup skips it
 		// and logs why; a launch refuses until the lock can be made, and then
 		// ProvisionOK sends it through SetupProfile before claude starts.
-		setup = util.SetupProfileWithoutLive
+		setup = store.SetupProfileWithoutLive
 	}
 	if !setup(l.profileDirs, name, typ, l.log, l.err) {
 		return false
@@ -239,8 +241,8 @@ func (l *launcher) setupDir(name, typ string, policy livePolicy) bool {
 			// The unwire rewrites the layer whole, so it holds the profile's
 			// live lock exclusively across its read and rename; a live session
 			// of the profile leaves the old status line in place (#939).
-			if ok, why := util.LiveExclusive(l.profileDirs, name, func() {
-				util.UnwireStatusline(file, filepath.Join(l.dir, "statusline"), filepath.Join(l.libDir, "statusline"))
+			if ok, why := store.LiveExclusive(l.profileDirs, name, func() {
+				store.UnwireStatusline(file, filepath.Join(l.dir, "statusline"), filepath.Join(l.libDir, "statusline"))
 			}); !ok {
 				l.log("settings status line for '" + name + "' left in place: " + why.Error())
 			}
@@ -266,7 +268,7 @@ func (l *launcher) holdLive(name string, policy livePolicy) bool {
 // nil when it holds it, paths.ErrLiveHeld for another holder, any other error
 // for a lock file that could not be made (#217). setupDir reads it (GH-938).
 func (l *launcher) takeLive(name string, policy livePolicy) (bool, error) {
-	f, why := util.HoldLive(l.profileDirs, name, l.log)
+	f, why := store.HoldLive(l.profileDirs, name, l.log)
 	if f != nil {
 		return true, nil
 	}
@@ -342,7 +344,7 @@ func (l *launcher) foldSettings(name string) bool {
 	// The fold writes the profile layer the store reads, so the memoized reads
 	// read it again (#478).
 	l.storeReads = nil
-	err = settingscompose.Fold(dir, l.canonical(), profile.SetOf(l.mapping), util.LiveFile(l.profileDirs, name), nil)
+	err = settingscompose.Fold(dir, l.canonical(), profile.SetOf(l.mapping), store.LiveFile(l.profileDirs, name), nil)
 	if err != nil {
 		// A fold that cannot take the profile's live lock is skipped, never a
 		// failed launch: another session of the profile keeps the settings it

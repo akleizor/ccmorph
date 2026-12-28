@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util"
@@ -214,7 +216,7 @@ func (d *doctorRunner) reportProfile(recreate string) {
 	d.report("OK", "ccmorph: "+l.version+" (command: ccmorph)")
 	l.doctorDaemonBinary()
 	if !l.doctorClaude() && d.firstFix == "" {
-		d.firstFix = util.ClaudeMissing
+		d.firstFix = ops.ClaudeMissing
 	}
 	if typ == "provider" {
 		// The launch's own refusal, in its words (providerStartRefusal, which
@@ -235,7 +237,7 @@ func (d *doctorRunner) reportProfile(recreate string) {
 
 // homeBlocker names the path that stops a launch from making the profile
 // home, with what to do about it; both empty when nothing does. The launch's
-// own MkdirAll (util.SetupProfile) walks these two paths, so doctor reads
+// own MkdirAll (store.SetupProfile) walks these two paths, so doctor reads
 // them the same way: a path that is simply missing is ordinary absence — the
 // launch makes it — while anything else that is not a folder (Lstat under a
 // file answers ENOTDIR, which a bare exists-check misreads as absence), or
@@ -298,7 +300,7 @@ func (d *doctorRunner) reportSettings() {
 	if tierMissing != "" {
 		// Launch's own refusal (adapterModel), in its words: the alias, where it
 		// came from, and the one command that picks a served model (#475, #862).
-		d.report("FAIL", "model: "+util.UnservedTier(name, tierMissing, l.modelOrigin(name), nil), util.UnservedTierFix(name))
+		d.report("FAIL", "model: "+ops.UnservedTier(name, tierMissing, l.modelOrigin(name), nil), ops.UnservedTierFix(name))
 	}
 }
 
@@ -329,7 +331,7 @@ func (d *doctorRunner) reportSettingsFiles(settings string) string {
 		// actually broken: the shared canonical file and the profile's file are
 		// fixed in different places.
 		for _, p := range []string{filepath.Join(paths.ClaudeHome(), settingscompose.GeneratedFile), settings} {
-			if !util.SettingsValid(p) {
+			if !store.SettingsValid(p) {
 				broken = p
 				break
 			}
@@ -406,11 +408,11 @@ func (d *doctorRunner) reportRoute(verbose bool) {
 		}
 	}
 	classified := adapter.LaunchModel(wire, modelMap)
-	need := func(listing string) util.TranslatorNeed {
+	need := func(listing string) ops.TranslatorNeed {
 		needed, known := adapter.TranslatorVerdict(base, l.profileDirs, classified, listing)
-		return util.TranslatorNeed{Known: known, Needed: needed}
+		return ops.TranslatorNeed{Known: known, Needed: needed}
 	}
-	rows, _, keyRejected, listing := util.DoctorRoute(name, typ, base, model, f["model_map"], need, key, home, verbose)
+	rows, _, keyRejected, listing := ops.DoctorRoute(name, typ, base, model, f["model_map"], need, key, home, verbose)
 	d.reportCredentials(keyRejected)
 	d.reportPicker(listing, need)
 	for _, r := range rows {
@@ -456,8 +458,8 @@ func (d *doctorRunner) reportCredentials(keyRejected bool) {
 		// login menu instead of using it. Any other stored answer — or none yet
 		// — means a launch uses the key without asking, which is all a reader
 		// needs to know.
-		switch util.KeyResponse(home, key) {
-		case util.KeyRefused:
+		switch store.KeyResponse(home, key) {
+		case store.KeyRefused:
 			d.report("FAIL", "api key: Claude Code was told not to use it, so a launch would open its login menu — fix: ccmorph login "+name,
 				"let Claude Code use the key again: ccmorph login "+name)
 		default:
@@ -466,7 +468,7 @@ func (d *doctorRunner) reportCredentials(keyRejected bool) {
 	}
 }
 
-func (d *doctorRunner) reportPicker(listing string, need func(string) util.TranslatorNeed) {
+func (d *doctorRunner) reportPicker(listing string, need func(string) ops.TranslatorNeed) {
 	name, conf, typ, base, savedModel := d.name, d.conf, d.typ, d.base, d.savedModel
 	// Run's model stops, asked of the listing above (#862). They come before
 	// the adapter row because a launch stops at the picker before any adapter
@@ -477,12 +479,12 @@ func (d *doctorRunner) reportPicker(listing string, need func(string) util.Trans
 	// one without a terminal too unless a model is cached: doctor's verdict is
 	// for the person who types ccmorph run, so it fails either way (#862).
 	if typ == "apikey" && !util.NativeBase(base) && listing != "" {
-		_, pickable := util.GwModels(conf, true, listing)
+		_, pickable := ops.GwModels(conf, true, listing)
 		switch {
-		case util.ExclusionsLeaveNone(conf, listing):
-			d.report("FAIL", "model: "+util.ExclusionsRefusal(name, conf), util.ExclusionsFix(name, conf))
-		case savedModel == "" && util.NoModelToPick(conf, listing):
-			d.report("FAIL", "model: "+util.NoUsableModel(name), util.NoUsableModelFix(name))
+		case ops.ExclusionsLeaveNone(conf, listing):
+			d.report("FAIL", "model: "+ops.ExclusionsRefusal(name, conf), ops.ExclusionsFix(name, conf))
+		case savedModel == "" && ops.NoModelToPick(conf, listing):
+			d.report("FAIL", "model: "+ops.NoUsableModel(name), ops.NoUsableModelFix(name))
 		case savedModel == "" && !need(listing).Known && pickable:
 			d.report("INFO", "model: none saved; in a terminal, ccmorph run asks which model first, and without one it stops: "+util.NoModelReason(name))
 		}
@@ -495,8 +497,8 @@ func (d *doctorRunner) reportMasking() {
 	// still runs, so the row warns without weighing on the verdict (#293).
 	// A value the shim refuses is different: the launch stops in the shim, so
 	// the row fails and the verdict names the value to replace (#411).
-	maskOn, maskBad := util.MaskOn(f["env.CCMORPH_MASK"])
-	maskable := util.Maskable(typ, base)
+	maskOn, maskBad := ops.MaskOn(f["env.CCMORPH_MASK"])
+	maskable := ops.Maskable(typ, base)
 	switch {
 	case maskable && maskBad:
 		d.report("FAIL", "masking: env.CCMORPH_MASK="+f["env.CCMORPH_MASK"]+

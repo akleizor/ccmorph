@@ -208,7 +208,7 @@ func (g *gcSweep) reapPrivateViews(views []string) {
 		if !paths.IsDir(d) {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(d, privateOwner))
+		b, err := os.ReadFile(filepath.Join(d, paths.PrivateOwner))
 		if err != nil {
 			continue
 		}
@@ -220,7 +220,7 @@ func (g *gcSweep) reapPrivateViews(views []string) {
 		case proc.Unknown:
 			continue // a pid that cannot be signalled may be the live owner: never on a guess
 		case proc.Alive:
-			want, merr := os.ReadFile(filepath.Join(d, privateOwnerStart))
+			want, merr := os.ReadFile(filepath.Join(d, paths.PrivateOwnerStart))
 			cur, ok := ProcStartToken(pid)
 			if merr != nil || strings.TrimSpace(string(want)) == "" || !ok || cur == strings.TrimSpace(string(want)) {
 				continue // the claude that runs from it lives, or cannot-tell

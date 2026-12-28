@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/store"
 )
 
 func extraLauncher(t *testing.T) *launcher {
@@ -27,7 +27,7 @@ func extraLauncher(t *testing.T) *launcher {
 	t.Setenv("PATH", t.TempDir())
 	t.Cleanup(func() {
 		if l.liveProfile != "" {
-			util.ReleaseLive(l.profileDirs, l.liveProfile)
+			store.ReleaseLive(l.profileDirs, l.liveProfile)
 		}
 	})
 	return l

@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/adapter"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/ops"
 )
 
 func dependencyBin(t *testing.T) (string, string) {
@@ -49,7 +49,7 @@ func TestInstallDependenciesMissingClaude(t *testing.T) {
 	}
 	want := "Missing required dependencies:\n" +
 		"  - claude (Claude Code CLI)\n" +
-		util.ClaudeMissing + "\n" +
+		ops.ClaudeMissing + "\n" +
 		"Install those first, then re-run.\n"
 	if out.String() != want {
 		t.Errorf("stdout = %q, want exact %q", out.String(), want)
@@ -396,8 +396,8 @@ func TestInstallDependenciesFzfPackageManagerOffers(t *testing.T) {
 			if code := r.checkDependencies(); code != 0 {
 				t.Fatalf("checkDependencies = %d, want 0", code)
 			}
-			if got := util.FzfInstallStep(); got != tc.want {
-				t.Fatalf("util.FzfInstallStep() = %q, want %q", got, tc.want)
+			if got := ops.FzfInstallStep(); got != tc.want {
+				t.Fatalf("ops.FzfInstallStep() = %q, want %q", got, tc.want)
 			}
 			want := notes + "  non-interactive — skipped. Run yourself: " + tc.want + "\n"
 			if out.String() != want {
@@ -419,8 +419,8 @@ func TestInstallDependenciesFzfPackageManagerOffers(t *testing.T) {
 		if code := r.checkDependencies(); code != 0 {
 			t.Fatalf("checkDependencies = %d, want 0", code)
 		}
-		if got := util.FzfInstallStep(); got != "https://github.com/junegunn/fzf" {
-			t.Fatalf("util.FzfInstallStep() = %q, want project page", got)
+		if got := ops.FzfInstallStep(); got != "https://github.com/junegunn/fzf" {
+			t.Fatalf("ops.FzfInstallStep() = %q, want project page", got)
 		}
 		if out.String() != notes {
 			t.Errorf("stdout = %q, want only the two fzf notes %q", out.String(), notes)

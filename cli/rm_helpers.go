@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -109,7 +109,7 @@ func moveBridgeFiles(root, from, to string) bool {
 	stateDir := filepath.Dir(root)
 	for _, name := range []string{from, to} {
 		daemonclient.EvictDaemonProfile(stateDir, name)
-		for _, f := range util.AdapterFiles(root, name) {
+		for _, f := range ops.AdapterFiles(root, name) {
 			os.Remove(f)
 		}
 	}

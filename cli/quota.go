@@ -9,10 +9,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quota"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/wire"
@@ -126,12 +126,12 @@ func (l *launcher) unlistedWarning(name, model, value string) string {
 	}
 	f, err := l.readProfile(name, func(string) {})
 	if err != nil {
-		return util.SkipNotice(name, l.repair(name, err))
+		return ops.SkipNotice(name, l.repair(name, err))
 	}
 	if f["type"] == "provider" {
 		_, merged, err := ctxwindow.ReadConf(l.conf(name)) // carries the probe's record
 		if err != nil {
-			return util.SkipNotice(name, l.repair(name, err))
+			return ops.SkipNotice(name, l.repair(name, err))
 		}
 		if ctxwindow.RouteKnown(merged, model) {
 			return ""
@@ -146,7 +146,7 @@ func (l *launcher) unlistedWarning(name, model, value string) string {
 
 // contextUnlisted is whether the route's own listing — the one `ccmorph models`
 // prints — does not carry want (#370). It asks with the id as spelled, so a
-// model the map rewrites still counts through its target; util.ModelServed
+// model the map rewrites still counts through its target; ops.ModelServed
 // keeps judging the target, because that is what a session runs. A key with no
 // Base URL talks to api.anthropic.com, the listing `ccmorph models` reads
 // there — not the launch check that calls every claude-* id served.
@@ -160,7 +160,7 @@ func (l *launcher) contextUnlisted(name, want string, f map[string]string) bool 
 		// profile carries no base to default.
 		base, _ = nativeBase(base)
 	}
-	return util.ContextServed(want, f["type"], base, f["model_map"], f["api_key"]) == util.ServedNo
+	return ops.ContextServed(want, f["type"], base, f["model_map"], f["api_key"]) == ops.ServedNo
 }
 
 // quota is `ccmorph quota [profile] [--json]`. Each secret reaches the core on

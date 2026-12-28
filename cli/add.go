@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
@@ -194,7 +195,7 @@ func (l *launcher) menu(mode, title, rows, footer, inputEnded string, match func
 // (GH-837). A lock another launch holds survives the rollback.
 func (l *launcher) rollback(name string) {
 	l.removeProfileDir(name)
-	_ = util.RemoveLive(l.profileDirs, name)
+	_ = store.RemoveLive(l.profileDirs, name)
 	os.Remove(l.conf(name))
 	delete(l.confReads, name) // what was half-made must not be read back (GH-561)
 }
@@ -354,12 +355,12 @@ func (l *launcher) login(args []string) int {
 		if !l.setupDir(name, "apikey", liveSilent) {
 			return 1
 		}
-		if err := util.ApproveKey(l.profileDirs, name, f["api_key"]); err != nil {
-			if errors.Is(err, util.ErrProfileInUse) {
+		if err := store.ApproveKey(l.profileDirs, name, f["api_key"]); err != nil {
+			if errors.Is(err, store.ErrProfileInUse) {
 				// A session or launch of the profile is open and rewrites the
 				// file itself; the answer is kept for the next launch to record
 				// (#299) instead of racing it.
-				if serr := util.SaveApproval(l.profileDirs, name, f["api_key"]); serr != nil {
+				if serr := store.SaveApproval(l.profileDirs, name, f["api_key"]); serr != nil {
 					l.err("could not save the key approval for '" + name + "' while it is in use: " + serr.Error())
 					return 1
 				}
@@ -369,7 +370,7 @@ func (l *launcher) login(args []string) int {
 			l.err("could not record the key approval for '" + name + "': " + err.Error())
 			return 1
 		}
-		util.DropApproval(l.profileDirs, name, f["api_key"])
+		store.DropApproval(l.profileDirs, name, f["api_key"])
 		fmt.Println("Claude Code will use the API key of '" + name + "' again. Start it: ccmorph run " + name)
 		return 0
 	}

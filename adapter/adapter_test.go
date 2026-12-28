@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/shim"
@@ -551,7 +552,7 @@ func TestTheListingWalkAndDeniedForChatDenyTheSameRowsIssue617(t *testing.T) {
 		if !ok {
 			t.Fatalf("capabilities %s: the row parsed as %T, not an object", c.caps, parsed)
 		}
-		if denied := util.DeniedForChat(obj); denied != !c.chat {
+		if denied := ops.DeniedForChat(obj); denied != !c.chat {
 			t.Errorf("capabilities %s: DeniedForChat = %v, want chat=%v", c.caps, denied, c.chat)
 		}
 		rows := walkListing([]any{decoded}, false)

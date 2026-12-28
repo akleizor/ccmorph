@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // gc-stale reaps what a killed launch left behind: the relay of a launcher
@@ -110,10 +112,10 @@ func TestGCReapsWhatAKilledLaunchLeaves(t *testing.T) {
 		d := filepath.Join(dir, name)
 		os.MkdirAll(d, 0o700)
 		if owner != "" {
-			os.WriteFile(filepath.Join(d, privateOwner), []byte(owner), 0o600)
+			os.WriteFile(filepath.Join(d, paths.PrivateOwner), []byte(owner), 0o600)
 		}
 		if start != "" {
-			os.WriteFile(filepath.Join(d, privateOwnerStart), []byte(start), 0o600)
+			os.WriteFile(filepath.Join(d, paths.PrivateOwnerStart), []byte(start), 0o600)
 		}
 		return d
 	}
@@ -153,11 +155,11 @@ func TestGCReapsWhatAKilledLaunchLeaves(t *testing.T) {
 	// The recycled view's record predates the process that now holds the
 	// number, as every record does for a pid the OS recycled: it was written
 	// the moment the dead claude started.
-	os.Chtimes(filepath.Join(recycledView, privateOwner), ancient, ancient)
+	os.Chtimes(filepath.Join(recycledView, paths.PrivateOwner), ancient, ancient)
 	// The live claude's records read two minutes behind its start, the shape
 	// a lagging filesystem gives them.
-	os.Chtimes(filepath.Join(skewedView, privateOwner), past, past)
-	os.Chtimes(filepath.Join(legacyView, privateOwner), past, past)
+	os.Chtimes(filepath.Join(skewedView, paths.PrivateOwner), past, past)
+	os.Chtimes(filepath.Join(legacyView, paths.PrivateOwner), past, past)
 	os.Chtimes(claudeView, ancient, ancient)
 	os.Chtimes(scriptView, ancient, ancient)
 	os.Chtimes(noOwner, ancient, ancient)

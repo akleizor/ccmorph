@@ -1,6 +1,8 @@
 package cli
 
-import "github.com/akleizor/ccmorph/util"
+import (
+	"github.com/akleizor/ccmorph/cli/ops"
+)
 
 // The words for a profile with nothing saved, shared by every screen that
 // names the state (#381): config, inspect, get and doctor once each worded it
@@ -13,7 +15,7 @@ import "github.com/akleizor/ccmorph/util"
 // plain run too (#360); everywhere else no --model is passed, so Claude Code
 // picks the model itself.
 func unsavedModelWords(typ, base string) string {
-	if util.Maskable(typ, base) {
+	if ops.Maskable(typ, base) {
 		return "ccmorph asks which model at each launch"
 	}
 	return "Claude Code picks the model"

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/settingscompose"
@@ -28,7 +29,7 @@ import (
 )
 
 func (l *launcher) route(penv []string, port, key string, adapter bool) ([]string, bool) {
-	return util.LaunchEnv(penv, port, key, adapter, l.adapterPort, os.Getenv("CCMORPH_TASK"), os.Getenv("CCMORPH_ATTEMPT"), os.Getenv("CLAUDE_CODE_SESSION_ID")), true
+	return ops.LaunchEnv(penv, port, key, adapter, l.adapterPort, os.Getenv("CCMORPH_TASK"), os.Getenv("CCMORPH_ATTEMPT"), os.Getenv("CLAUDE_CODE_SESSION_ID")), true
 }
 
 // usageHookFor is the Stop hook a launch installs to record its own usage. A
@@ -208,7 +209,7 @@ func (l *launcher) adapterModel(name string, penv []string, explicit, defaultMod
 			origin = "given with --model"
 		}
 		base, _ := envGet(penv, "ANTHROPIC_BASE_URL")
-		l.err(util.UnservedTier(name, modelid.TierWord(model), origin, util.ServedSample(l.conf(name), l.listed(base, authKey(penv)))))
+		l.err(ops.UnservedTier(name, modelid.TierWord(model), origin, ops.ServedSample(l.conf(name), l.listed(base, authKey(penv)))))
 		return "", false
 	}
 	return resolved, true
@@ -216,7 +217,7 @@ func (l *launcher) adapterModel(name string, penv []string, explicit, defaultMod
 
 // validateFallbackModels checks every --fallback-model entry on a routed
 // gateway or provider profile using the same tier resolution (resolveTier) and
-// served-listing refusal (util.ServedRefusal) that --model uses, while leaving
+// served-listing refusal (ops.ServedRefusal) that --model uses, while leaving
 // the caller's --fallback-model flag untouched on claude's argv.
 func (l *launcher) validateFallbackModels(name string, penv, fallbacks []string, base, key string) bool {
 	cf, hasConf := l.readQuiet(name)
@@ -230,11 +231,11 @@ func (l *launcher) validateFallbackModels(name string, penv, fallbacks []string,
 			func(k string) (string, bool) { return envGet(penv, k) },
 			func(tier string) (string, bool) { return l.tierAlias(name, tier) })
 		if !ok {
-			l.err(util.UnservedTier(name, modelid.TierWord(fb), "given with --fallback-model", util.ServedSample(l.conf(name), l.listed(base, key))))
+			l.err(ops.UnservedTier(name, modelid.TierWord(fb), "given with --fallback-model", ops.ServedSample(l.conf(name), l.listed(base, key))))
 			return false
 		}
 		if hasListing {
-			if msg, refuse := util.ServedRefusal(listing, resolved, modelMap, name); refuse {
+			if msg, refuse := ops.ServedRefusal(listing, resolved, modelMap, name); refuse {
 				l.err(msg)
 				return false
 			}
@@ -274,7 +275,7 @@ func (l *launcher) adapterStart(name, model string) bool {
 		// without a guard, and two guarded launches of one profile cannot
 		// share one allowance or one listener. The knobs travel to it in the
 		// inherited environment, where its shim parses them.
-		pid, port, stop, ok := util.GuardedAdapter(bin, name, model, l.logOrNull(), l.ticket, os.Stderr)
+		pid, port, stop, ok := ops.GuardedAdapter(bin, name, model, l.logOrNull(), l.ticket, os.Stderr)
 		if !ok {
 			return false
 		}
@@ -457,11 +458,11 @@ func (l *launcher) modelKnown(name, want string) int {
 	if f["type"] == "provider" && bridge.BridgeDriverForIn(l.dir, f["provider"]).UsesDiscoveredCatalog {
 		d := ctxwindow.ParseDiscovered(f)
 		if d.RouteKnown(f, want) {
-			return int(util.ServedYes)
+			return int(ops.ServedYes)
 		}
-		return int(util.ProviderModelServed(want, d.Values, d.Misses))
+		return int(ops.ProviderModelServed(want, d.Values, d.Misses))
 	}
-	return int(util.ModelServed(want, f["type"], f["base_url"], f["model_map"], f["api_key"]))
+	return int(ops.ModelServed(want, f["type"], f["base_url"], f["model_map"], f["api_key"]))
 }
 
 // listingKnown is modelKnown for a read that promises discovery (`ccmorph
@@ -472,7 +473,7 @@ func (l *launcher) listingKnown(name, want string) int {
 	f, ok := l.readQuiet(name)
 	if ok && f["type"] == "apikey" && f["base_url"] == "" && profile.Validate(name, f) == nil {
 		base, _ := nativeBase(f["base_url"])
-		return int(util.ModelServed(want, "apikey", base, "", f["api_key"]))
+		return int(ops.ModelServed(want, "apikey", base, "", f["api_key"]))
 	}
 	return l.modelKnown(name, want)
 }

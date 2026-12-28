@@ -276,3 +276,13 @@ func Resolve(p string) string {
 	}
 	return abs
 }
+
+// PrivateOwner is the file inside a private view's root naming the claude pid
+// that runs from the view: the stale sweep reaps the view only once that
+// process is gone, however long the session ran (#166).
+const PrivateOwner = "ccmorph-owner"
+
+// PrivateOwnerStart sits beside PrivateOwner: the kernel's mark of when that
+// claude started (ProcStartToken), so the sweep knows the claude from a later
+// process that took its number without reading any clock (#218).
+const PrivateOwnerStart = "ccmorph-owner-start"

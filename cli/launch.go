@@ -20,6 +20,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
@@ -405,11 +407,11 @@ func (l *launcher) warn(msg string) {
 // tier/helper mapping the route's live listing does not carry. A stale mapping
 // is no reason to refuse the session — its other tiers still work — but every
 // subagent or /model that uses that alias would answer the gateway's 400, so
-// the line is said before it does (util.UnservedMappings is the reader).
+// the line is said before it does (ops.UnservedMappings is the reader).
 func (l *launcher) noteUnservedMappings(name, listing string) {
 	conf := l.conf(name)
-	for _, m := range util.UnservedMappings(conf, listing) {
-		l.warn(util.UnservedMappingNote(name, conf, m))
+	for _, m := range ops.UnservedMappings(conf, listing) {
+		l.warn(ops.UnservedMappingNote(name, conf, m))
 	}
 }
 
@@ -466,14 +468,14 @@ func (l *launcher) logInit() {
 // reasons go to errw. A crash is status 2, as a crashed helper process gave. A save
 // drops every memoized read — what it wrote is not what they saw; the store's own
 // reads (#478) and the conf's (GH-561), since the save ops rewrite the conf.
-func (l *launcher) runStore(a util.StoreArgs, errw io.Writer) (string, int) {
+func (l *launcher) runStore(a store.StoreArgs, errw io.Writer) (string, int) {
 	var wrote bool
 	a.Wrote = &wrote
 	type res struct {
 		out string
 		rc  int
 	}
-	r, ok := try(l, "config-store "+a.Op, func() res { out, rc := util.ConfigStore(a, errw); return res{out, rc} })
+	r, ok := try(l, "config-store "+a.Op, func() res { out, rc := store.ConfigStore(a, errw); return res{out, rc} })
 	if storeSaves(a.Op) && (!ok || wrote) {
 		l.storeReads = nil
 		l.confReads = nil
@@ -494,8 +496,8 @@ func storeSaves(op string) bool {
 // or the refusal a broken profile gave, held until a write drops it. The verbs
 // stack three to six reads of one profile; all but the first are answered here (#478).
 type storeMemo struct {
-	read *util.StoreRead // nil when the read was refused
-	why  string          // the refusal, as the store words it
+	read *store.StoreRead // nil when the read was refused
+	why  string           // the refusal, as the store words it
 }
 
 // storeRead is the read half of the store, memoized per profile: one read and
@@ -503,21 +505,21 @@ type storeMemo struct {
 // command asks for. A refusal is kept too — a broken profile refuses every read
 // the same way — and replayed worded as the store words it. A panic is not
 // kept; the next read tries again, as each store call once did.
-func (l *launcher) storeRead(name string, errw io.Writer) (util.StoreRead, int) {
+func (l *launcher) storeRead(name string, errw io.Writer) (store.StoreRead, int) {
 	if m, ok := l.storeReads[name]; ok {
 		if m.read == nil {
 			fmt.Fprint(errw, m.why)
-			return util.StoreRead{}, 1
+			return store.StoreRead{}, 1
 		}
 		return *m.read, 0
 	}
 	type answer struct {
-		r   util.StoreRead
+		r   store.StoreRead
 		err error
 	}
-	a, ok := try(l, "config-store read", func() answer { r, err := util.ConfigStoreRead(l.storeArgs("", name, "")); return answer{r, err} })
+	a, ok := try(l, "config-store read", func() answer { r, err := store.ConfigStoreRead(l.storeArgs("", name, "")); return answer{r, err} })
 	if !ok {
-		return util.StoreRead{}, 2
+		return store.StoreRead{}, 2
 	}
 	m := &storeMemo{}
 	if a.err != nil {
@@ -531,7 +533,7 @@ func (l *launcher) storeRead(name string, errw io.Writer) (util.StoreRead, int) 
 	l.storeReads[name] = m
 	if m.read == nil {
 		fmt.Fprint(errw, m.why)
-		return util.StoreRead{}, 1
+		return store.StoreRead{}, 1
 	}
 	return a.r, 0
 }

@@ -2,8 +2,9 @@ package cli
 
 import (
 	"fmt"
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ctxwindow"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"strings"
 
@@ -87,7 +88,7 @@ func printInspectDefaults(l *launcher, name string, f map[string]string) (string
 	}
 	if model != "" {
 		grid(10, "model", model+"  "+l.dim+from+l.reset)
-	} else if util.Maskable(typ, base) {
+	} else if ops.Maskable(typ, base) {
 		// A gateway with no saved model is asked which one at every launch —
 		// the picker opens on a plain run too, so Claude Code never chooses (#360).
 		grid(10, "model", l.dim+"— none saved; "+unsavedModelWords(typ, base)+l.reset)
@@ -105,7 +106,7 @@ func printInspectDefaults(l *launcher, name string, f map[string]string) (string
 		grid(10, "effort", l.dim+"— "+unsavedEffortWords+l.reset)
 	}
 	if ms, rc := l.configStore("model-settings", name, ""); rc == 0 {
-		for _, r := range util.EffortRows(ms) {
+		for _, r := range store.EffortRows(ms) {
 			fmt.Printf("  effort:%s %s  (profile override)\n", r.Model, r.Effort)
 		}
 	}
@@ -168,8 +169,8 @@ func printInspectLaunch(l *launcher, model string, f map[string]string) {
 	// plain word when the setting is on where nothing is masked (#293). The
 	// off state says what that means and names the switch, so the row can be
 	// read without already knowing the setting (#384).
-	maskVal, maskable := f["env.CCMORPH_MASK"], util.Maskable(typ, base)
-	maskOn, maskBad := util.MaskOn(maskVal)
+	maskVal, maskable := f["env.CCMORPH_MASK"], ops.Maskable(typ, base)
+	maskOn, maskBad := ops.MaskOn(maskVal)
 	switch {
 	case maskable && maskOn:
 		grid(10, "masking", "on  "+l.dim+"— secrets reach the endpoint as placeholders"+l.reset)
@@ -197,7 +198,7 @@ func printInspectLaunch(l *launcher, model string, f map[string]string) {
 
 // effectivePct is _ccm_effective_compaction_percent.
 func (l *launcher) effectivePct(name, conf string) (string, bool) {
-	if v, ok := util.EffectivePct(conf, l.settingsSources(name)); ok {
+	if v, ok := ops.EffectivePct(conf, l.settingsSources(name)); ok {
 		return v, true
 	}
 	return l.compactionPercent()

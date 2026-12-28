@@ -2,8 +2,8 @@ package cli
 
 import (
 	"fmt"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/router"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 	"maps"
 	"os"
@@ -409,7 +409,7 @@ func (l *launcher) normalizePluginIndex() {
 		}
 		s := string(b)
 		if strings.Contains(s, l.profileDirs+"/") {
-			util.NormalizePluginIndex(home, l.profileDirs)
+			store.NormalizePluginIndex(home, l.profileDirs)
 			return
 		}
 	}

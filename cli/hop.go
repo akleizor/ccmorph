@@ -2,6 +2,8 @@ package cli
 
 import (
 	"fmt"
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -96,7 +98,7 @@ func (l *launcher) hop(args []string) int {
 	return switchHopSession(l, name, current, session, relay, f, table)
 }
 
-func switchHopSession(l *launcher, name, current, session, relay string, f map[string]string, table util.ProcTable) int {
+func switchHopSession(l *launcher, name, current, session, relay string, f map[string]string, table ops.ProcTable) int {
 	if session == "" {
 		l.err("not inside a Claude Code session")
 		return 1
@@ -124,7 +126,7 @@ func switchHopSession(l *launcher, name, current, session, relay string, f map[s
 	relayN, err := strconv.Atoi(relayPID)
 	pid := 0
 	if err == nil {
-		pid = util.HopTarget(table, relayN, os.Getppid())
+		pid = ops.HopTarget(table, relayN, os.Getppid())
 	}
 	if pid <= 0 {
 		l.err("cannot find the Claude Code process to end. Run hop from the Claude Code prompt (/ccmorph:hop or ! ccmorph hop)")
@@ -145,7 +147,7 @@ func switchHopSession(l *launcher, name, current, session, relay string, f map[s
 	}
 	// The gateway and model checks can wait seconds. Re-read the ancestry just
 	// before publishing the switch; the original Claude must still own the hop.
-	if util.HopTarget(util.ProcessTable(), relayN, os.Getppid()) != pid {
+	if ops.HopTarget(ops.ProcessTable(), relayN, os.Getppid()) != pid {
 		l.err("the Claude Code this hop ran from is gone, so nothing was switched")
 		return 1
 	}
@@ -216,7 +218,7 @@ func (l *launcher) hopCheck(name string, f map[string]string) bool {
 			return false
 		}
 	} else if k, ok := envGet(env, "ANTHROPIC_API_KEY"); ok && k != "" {
-		if util.KeyResponse(filepath.Join(l.profileDirs, name), k) == util.KeyRefused {
+		if store.KeyResponse(filepath.Join(l.profileDirs, name), k) == store.KeyRefused {
 			// The refusal is the launch's own words; the session survives, and
 			// `ccmorph login <name>` is the fix, not doctor.
 			l.err(keyRefusedMsg(name))
@@ -283,18 +285,18 @@ func (l *launcher) refuseHop(name, why string) {
 // then config dir). With no relay there is no session to ask. It hands back
 // the process table it read on the way, so a caller makes one read and not
 // two, and it never picks a destination.
-func (l *launcher) sessionCurrent(relay string) (string, util.ProcTable) {
+func (l *launcher) sessionCurrent(relay string) (string, ops.ProcTable) {
 	if relay == "" {
 		return "", nil
 	}
 	relayPID, _, _ := strings.Cut(relay, ".")
-	var table util.ProcTable // one read, when the first question needs it
+	var table ops.ProcTable // one read, when the first question needs it
 	current := ""
 	if n, err := strconv.Atoi(relayPID); err == nil {
 		current = daemonclient.DaemonSessionProfile(l.dir, n)
 		if current == "" {
-			table = util.ProcessTable()
-			current = util.SessionAdapter(table, n)
+			table = ops.ProcessTable()
+			current = ops.SessionAdapter(table, n)
 		}
 	}
 	if current == "" {
@@ -341,7 +343,7 @@ func (l *launcher) sessionState(id string) (string, string, bool) {
 	if !ok {
 		return "", "", false
 	}
-	return util.SessionState(transcript)
+	return ops.SessionState(transcript)
 }
 
 // configDirProfile is the profile a CLAUDE_CONFIG_DIR inside the profile store

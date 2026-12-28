@@ -107,12 +107,16 @@ func harnessHomeVouched() bool {
 	if home == "" || nonce == "" || os.Getenv("CCMORPH_TEST_HOME") != home {
 		return false
 	}
-	f := os.NewFile(harnessVouchFD, "ccmorph-harness-home-vouch")
-	if f == nil {
+	// Stat the raw fd BEFORE wrapping it in os.NewFile: on macOS, fd 3 may
+	// already be Go's runtime kqueue fd when no voucher pipe was inherited, and
+	// letting an *os.File wrap a non-pipe fd causes its GC finalizer to close
+	// the runtime's kqueue fd ("runtime: kevent on fd 3 failed with 9").
+	var st syscall.Stat_t
+	if err := syscall.Fstat(harnessVouchFD, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFIFO {
 		return false
 	}
-	fi, err := f.Stat()
-	if err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+	f := os.NewFile(harnessVouchFD, "ccmorph-harness-home-vouch")
+	if f == nil {
 		return false
 	}
 	if err := syscall.SetNonblock(harnessVouchFD, true); err != nil {

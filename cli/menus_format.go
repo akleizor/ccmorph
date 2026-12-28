@@ -3,13 +3,13 @@ package cli
 import (
 	"strings"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
 // modelRows is the picker's text for gateway models: one
 // "<id>\t<owner or display name>" per line.
-func modelRows(rows []util.ModelRow) string {
+func modelRows(rows []ops.ModelRow) string {
 	lines := make([]string, len(rows))
 	for i, r := range rows {
 		lines[i] = r.ID + "\t" + r.Label

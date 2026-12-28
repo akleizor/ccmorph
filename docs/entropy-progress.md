@@ -19,6 +19,9 @@ in [docs/adr/README.md](adr/README.md).
     `TestLivenessProbeSingleOwner`, `TestClaudeHomeSingleOwner`,
     `TestSettingsFileNamesSingleOwner`, `TestWindowMarkerSingleOwner`,
     `TestNoNonTestInit`, `TestArchLintGrantsAreMinimal`
+  - `cmd/ccmorph-core/complexity_guard_test.go`:
+    `TestNoFunctionExceedsComplexityOrLength`, `TestUtilPackageScopeBudget`
+  - `scripts/ci/check-coverage`: enforces ≥ 80% pure Go unit coverage per package
   - `util/psgrace_guard_test.go`: `TestPsGraceIsDecidedOnlyInPsOutput`
   - `tests/repo_layout_test.py`, `tests/auth_glob_parity_test.py`,
     `tests/docs_anchor_test.py`, `tests/docs_claims_test.py`,
@@ -36,7 +39,7 @@ in [docs/adr/README.md](adr/README.md).
 | 6 | Single source of truth for CLI verb arity and retired verbs in `cli/verbs.go`. | `TestDispatchAnswersExactlyTheListedVerbs` | done |
 | 7 | `cmd/ccmorph-core` usage line derived directly from the `commands` map. | Derived by construction | done |
 | 8 | Single spelling of Claude settings filenames (`GeneratedFile`, `LocalFile`, `LayerFile`, `BaseFile`, `PolicyFile`) in `settingscompose`. | `TestSettingsFileNamesSingleOwner`, `TestProfileLayerFollowsTheComposedState` | done |
-| 9 | CLI-only helpers moved out of `util/` into `cli/` and dedicated packages (`util/wire`, `util/budget`, `util/agymodel`, `util/daemonclient`, `util/bridge`, `cli/gatewayd`). | `.go-arch-lint.yml`, `TestArchLintGrantsAreMinimal`, complexity ratchet | done |
+| 9 | CLI-only helpers moved out of `util/` into dedicated packages (`util/wire`, `util/budget`, `util/agymodel`, `util/daemonclient`, `util/bridge`, `cli/gatewayd`, `cli/store`, `cli/ops`); `util/` shrunk from 10,041 to < 2,000 prod LOC with ≤ 5 CLI-only exports. | `.go-arch-lint.yml`, `TestArchLintGrantsAreMinimal`, `TestUtilPackageScopeBudget`, `TestNoFunctionExceedsComplexityOrLength` | done |
 | 10 | Single process liveness probe (`util/proc.Probe` returning `Alive`, `Gone`, or `Unknown`). | `TestLivenessProbeSingleOwner`, `TestProbeTellsTheThreeAnswersApart` | done |
 | 11 | Strict profile conf syntax owned by `profile.ParseConf` and shared by `profile`, `ctxwindow`, and `rc`. | `TestReadConfUsesTheLaunchSyntax`, `TestSnapshotRefusesWhatTheLaunchRefuses`, `TestARemovedKeyMayRepeatButALiveKeyMayNot` | done |
 | 12 | Remote Control launcher and edge routing consolidated into native Go (`rc/`, `agentproxy/edgeroute.go`); Python launcher retired ([ADR 0004](adr/0004-native-go-rc-boundary.md)). | `TestEdgeNameMakesEveryRouteAUniqueFileNamePart`, `TestSafePartCleansEveryTokenToOneFileNamePart`, `TestStartTagNamesAnUnreadableStartUnknown`, `TestRouteEdgeAnswersOnlyForTheRouteThatWroteIt`, `TestSwitchEdgeCountsOnlyEdgesThatServe`, `TestRCProcStartedSaysWhetherItKnows`, `TestRuntimeBoundariesConfig` | done |

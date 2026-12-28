@@ -16,8 +16,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ordjson"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/wire"
@@ -48,7 +49,7 @@ var recordOwner = os.Geteuid
 // a file another account wrote or group and others can write (#410).
 func readEndedSession(pid int) string {
 	f := filepath.Join(tmpDir(), "ccmorph-session-end."+strconv.Itoa(pid))
-	b, ok := util.ReadPrivateRegular(f, endedRecordMax, recordOwner())
+	b, ok := store.ReadPrivateRegular(f, endedRecordMax, recordOwner())
 	if !ok {
 		return ""
 	}
@@ -75,7 +76,7 @@ func readEndedSession(pid int) string {
 // override the store Claude Code writes to).
 func readEndedTranscript(pid int, profileDirs string, configDirs ...string) string {
 	f := filepath.Join(tmpDir(), "ccmorph-session-end."+strconv.Itoa(pid)+".json")
-	b, ok := util.ReadPrivateRegular(f, endedRecordMax, recordOwner())
+	b, ok := store.ReadPrivateRegular(f, endedRecordMax, recordOwner())
 	if !ok {
 		return ""
 	}
@@ -201,7 +202,7 @@ func (l *launcher) resumeHint(name string) {
 	if sid == "" || name == "" {
 		return
 	}
-	if transcript != "" && !util.HasConversation(transcript) {
+	if transcript != "" && !ops.HasConversation(transcript) {
 		return
 	}
 	fmt.Printf("\n%sccmorph:%s resume: %sccmorph run %s --resume %s%s\n",
@@ -259,7 +260,7 @@ func (l *launcher) resumeModel(id string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	m, ok := util.ResumeModel(transcript)
+	m, ok := ops.ResumeModel(transcript)
 	if !ok || m == "" || strings.ContainsAny(m, "\n\r") || strings.ContainsAny(m, " \t\f\v") ||
 		strings.HasPrefix(m, "-") || strings.HasPrefix(m, "@") || m == "?" {
 		return "", false
@@ -275,7 +276,7 @@ func (l *launcher) resumePermissionMode(id string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return util.ResumePermissionMode(transcript)
+	return ops.ResumePermissionMode(transcript)
 }
 
 // carrySession links session <id> into dst so Claude Code can resume it there;

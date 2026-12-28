@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
@@ -246,12 +248,12 @@ func (l *launcher) routeRefusal(name string) string {
 		// the same header, before it ends one (#286). Only a rejection refuses:
 		// silence keeps out of the way, exactly as at launch.
 		base, _ = nativeBase(base)
-		if _, code := util.ProbeListing(base, authKey(env), "anthropic-version: 2023-06-01"); probeVerdict(code) == probeRejected {
+		if _, code := ops.ProbeListing(base, authKey(env), "anthropic-version: 2023-06-01"); probeVerdict(code) == probeRejected {
 			return "Anthropic rejected the API key (HTTP " + code + ")"
 		}
 		return ""
 	}
-	_, code, why := util.ProbeListingWhy(base, authKey(env))
+	_, code, why := ops.ProbeListingWhy(base, authKey(env))
 	switch probeVerdict(code) {
 	case probeSilent:
 		if why != "" {
@@ -281,7 +283,7 @@ func (l *launcher) reachGateway(name, base, key, via string) (why string, down b
 	}
 	// A key Claude Code was told to refuse stops the launch before any
 	// request (#236): keyApproval says so, and the probe must not ask first.
-	if util.KeyResponse(filepath.Join(l.profileDirs, name), key) == util.KeyRefused {
+	if store.KeyResponse(filepath.Join(l.profileDirs, name), key) == store.KeyRefused {
 		return "", false
 	}
 	onProgress, clear := gatewayProgress(name)

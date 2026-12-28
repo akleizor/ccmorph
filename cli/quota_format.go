@@ -1,8 +1,8 @@
 package cli
 
 import (
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/ctxwindow"
-	"github.com/akleizor/ccmorph/util"
 )
 
 // envCeiling is the profile's hand-set env.CLAUDE_CODE_MAX_CONTEXT_TOKENS read
@@ -14,7 +14,7 @@ func envCeiling(f map[string]string) (int64, bool) {
 	if !ok {
 		return 0, false
 	}
-	return util.EngineInt(v)
+	return ops.EngineInt(v)
 }
 
 // contextAnswer is the read form's one line (#372): the count the session will

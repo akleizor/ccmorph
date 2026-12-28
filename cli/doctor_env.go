@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
 )
 
 // signInStatus asks Claude Code whether it holds a sign-in for the profile's
@@ -75,7 +75,7 @@ func (l *launcher) doctorClaude() bool {
 		l.status("OK", "claude executable: "+p)
 		return true
 	}
-	l.status("FAIL", "claude executable: "+util.ClaudeMissing)
+	l.status("FAIL", "claude executable: "+ops.ClaudeMissing)
 	return false
 }
 

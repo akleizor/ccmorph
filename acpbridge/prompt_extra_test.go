@@ -188,4 +188,48 @@ func TestBackendDefaultsAndServerActivity(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "event: ping") {
 		t.Fatalf("ping output = %q", rec.Body.String())
 	}
+
+	if got := (&acpRPCError{Message: "fail", Data: json.RawMessage(`{"k": 1}`)}).Error(); got != `fail: {"k":1}` {
+		t.Fatalf("acpRPCError with data = %q", got)
+	}
+	if got := (&acpRPCError{Message: "plain"}).Error(); got != "plain" {
+		t.Fatalf("acpRPCError plain = %q", got)
+	}
+	var tb tailBuffer
+	big := strings.Repeat("a", acpStderrTailCap+64) + "END"
+	if _, err := tb.Write([]byte(big)); err != nil {
+		t.Fatal(err)
+	}
+	if got := tb.String(); len(got) != acpStderrTailCap || !strings.HasSuffix(got, "END") {
+		t.Fatalf("tailBuffer len=%d suffix ok=%v", len(got), strings.HasSuffix(got, "END"))
+	}
+	names := toolNamesByUseID([]message{
+		{Role: "assistant", Content: "plain"},
+		{Role: "assistant", Content: []any{
+			"skip",
+			map[string]any{"type": "text", "text": "x"},
+			map[string]any{"type": "tool_use", "id": "tu_1", "name": "Read"},
+			map[string]any{"type": "server_tool_use", "id": "tu_2", "name": "WebSearch"},
+		}},
+	})
+	if names["tu_1"] != "Read" || names["tu_2"] != "WebSearch" {
+		t.Fatalf("toolNamesByUseID = %v", names)
+	}
+	var media []mediaAttachment
+	flat := flattenContent([]any{
+		123,
+		map[string]any{"type": "text", "text": "hello"},
+		map[string]any{"type": "tool_use", "name": "Bash", "input": map[string]any{"cmd": "ls"}},
+		map[string]any{"type": "image", "source": map[string]any{"url": "https://example.com/a.png"}},
+		map[string]any{"type": "image", "source": map[string]any{}},
+		map[string]any{"type": "document", "source": map[string]any{"type": "text", "data": "doc"}},
+	}, &media, names)
+	for _, want := range []string{"[unknown content block omitted]", "hello", "[tool call Bash", "[image url: https://example.com/a.png]", "[image omitted: base64 source required]"} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("flattenContent missing %q in %q", want, flat)
+		}
+	}
+	if flattenContent(nil, nil, nil) != "" || flattenContent("raw", nil, nil) != "raw" {
+		t.Fatal("flattenContent nil/string mismatch")
+	}
 }

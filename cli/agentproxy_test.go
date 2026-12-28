@@ -69,7 +69,8 @@ func gatewayHopFixture(t *testing.T) (*launcher, *agentHop, string) {
 	}
 	bin := t.TempDir()
 	core := filepath.Join(bin, "ccmorph-core")
-	script := "#!/bin/sh\nif [ \"$1\" = util ]; then export CCMORPH_TEST_HOLD_USERS=1; exec " + shellQuote(coreCopy(t)) + " \"$@\"; fi\n" +
+	script := "#!/bin/sh\n" + fakeDaemonExec(t, state) +
+		"if [ \"$1\" = util ]; then export CCMORPH_TEST_HOLD_USERS=1; exec " + shellQuote(coreCopy(t)) + " \"$@\"; fi\n" +
 		"trap 'kill $!; exit 0' TERM; echo PORT=$$; sleep 60 & wait\n"
 	if err := os.WriteFile(core, []byte(script), 0o700); err != nil {
 		t.Fatal(err)

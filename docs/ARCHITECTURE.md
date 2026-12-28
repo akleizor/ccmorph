@@ -102,7 +102,7 @@ how a backend sends a request.
    does not disable an explicit profile map: preparation and the shim still
    resolve the wire ID as described under **Explicit profile model map** below.
 3. **Backend drivers.** A route uses direct Anthropic HTTP, an HTTP dialect
-   translator in `translator/` supervised by `adapter/`, or a managed local bridge. `util.BridgeDriver`
+   translator in `translator/` supervised by `adapter/`, or a managed local bridge. `bridge.BridgeDriver` (`util/bridge`)
    uses the built-in `ccmorph-core translator` in front of `cliproxyapi` as the fallback.
    The translator owns the published port and supervises the private loopback
    OAuth bridge. It passes model listings through and chooses the provider endpoint
@@ -118,7 +118,7 @@ how a backend sends a request.
 
 Remote Control reads the derived `bridge_core_stamped` field
 (`Profile.BridgeCoreStamped`) through `rc.ReadProfile`, backed by
-`util.BridgeDriverForIn`, to check whether a core upgrade invalidates a cached
+`bridge.BridgeDriverForIn` (`util/bridge`), to check whether a core upgrade invalidates a cached
 route. Only route resolution starts a bridge, never this check.
 
 ## Code layout
@@ -149,33 +149,37 @@ older release spells, kept empty by the installer.
 | `cli/entry.go` | The `ccmorph` command: install lookup, `local.sh`, verb dispatch. |
 | `cli/version.go` | The version (`cli.Version`), the one place it is written. |
 | `cli/` | The command: dispatch, help, every verb, doctor, the menus (`ui.go`, `menus.go`) and the launch (profile and model resolution, bridge and adapter, settings projection, the claude child, the relay loop). |
+| `cli/gatewayd/` | Single gateway daemon lifecycle (`ccmorph serve` / auto-daemon), Unix-socket `/lease` & `/drain` control plane, and `/p/<profile>/...` reverse proxy. |
+| `cli/store/` | Profile and config store persistence, symlinked shared-harness setup and migration, live locks, history merge, keychain and key approval. |
+| `cli/ops/` | CLI launch and verb helpers: adapter process start, model listing and interactive picker, doctor diagnostics, session transcript and hop helpers. |
 | `profile/` | Reading and validating a profile's conf, and the environment-name lists (`envkeys.go`). |
-| `util/` | The small verbs the CLI and launch share: config store, profile setup, migrations, listings, process readers. |
-| `util/paths`, `util/modelid`, `util/proc` | Leaf packages every layer imports: the file layout and its locks; the model-id spellings (tier words, the `[1m]` window marker, the tier env key); whether a recorded pid is alive, gone or cannot be told (EPERM). See [ADR 0001](adr/0001-leaf-packages-own-shared-rules.md). |
+| `util/` | Shared runtime helpers imported across layers: `util` subcommand dispatch, bounded `ps` reader (`psOutput`), native HTTP client, transcript/stale-GC utilities, and sign-in file manifest. |
+| `util/paths`, `util/modelid`, `util/modelsdev`, `util/proc`, `util/argparse`, `util/wire`, `util/budget` | Leaf packages: file layout and live locks; model-id spellings and `[1m]` window marker; bundled models.dev catalogue; process liveness probe; argv parsing; shared wire helpers; guarded ticket budgets. See [ADR 0001](adr/0001-leaf-packages-own-shared-rules.md). |
+| `util/agymodel`, `util/bridge`, `util/daemonclient` | Narrow shared helper packages above leaves: Antigravity catalogue/effort rules; managed provider bridge lifecycle and binary identity; single-daemon Unix-socket client and lease wire types. |
 
 ### Import boundaries
 
 `.go-arch-lint.yml` (go-arch-lint, `make boundaries`, a `make gate` step and a CI step) holds the Go import graph to
-these tiers. A package imports its own tier and the tiers below it; test files are not judged.
+these tiers, and `TestArchLintGrantsAreMinimal` rejects any unused dependency grant. Test files are out of scope.
 
 | Tier | Packages | May import |
 |---|---|---|
-| leaf | `netroute`, `ordjson`, `util/*` leaves | leaves |
+| leaf | `netroute`, `ordjson`, `util/{paths,modelid,modelsdev,proc,argparse,wire,budget}` | leaf |
 | domain | `profile`, `ctxwindow`, `settingscompose` | leaf, domain |
-| util | `util` | leaf, domain |
-| core engine | `shim`, `quota` | leaf, domain, util (`quota` also imports `shim`) |
-| extensions | `agentproxy`, `router` | leaf, domain, util, `shim`, `quota` (`router` also imports `agentproxy`) |
-| gateway | `quirks`, `translator`, `adapter` | leaf, domain, util, `shim` (`adapter` also imports `quirks` and `translator`) |
+| util & narrow helpers | `util`, `util/agymodel`, `util/bridge`, `util/daemonclient` | leaf, domain (`bridge` also imports `util`; `daemonclient` imports `bridge`, never `util`) |
+| core engine | `shim`, `quota` | leaf, domain (`shim` imports neither `util` nor `quota`; `quota` adds `util`, `agymodel`, `bridge`, `shim`) |
+| extensions | `agentproxy`, `router` | leaf, domain, `util`, `shim`, `quota` (`agentproxy` adds `daemonclient`; `router` adds `agymodel`, `agentproxy`) |
+| gateway | `quirks`, `translator`, `adapter` | `shim` (`translator` adds leaf, domain; `adapter` adds leaf, domain, `util`, `bridge`, `quirks`, `translator`) |
 | rc extension | `rc` | leaf, domain, util, `agentproxy` |
-| cli | `cli` | leaf, domain, util, core engine, extensions, `adapter` |
+| cli & subpackages | `cli/store`, `cli/ops`, `cli/gatewayd`, `cli` | `store`: leaf, domain, `util`; `ops`: adds `store`; `gatewayd`: leaf, domain, `util`, `bridge`, `daemonclient`, `quota`, `agentproxy`, `adapter`; `cli`: all of the above plus `shim`, `router` |
 | cmd | `cmd/ccmorph-core` | leaf, domain, util, core engine, `agentproxy`, gateway, `cli`, `rc` |
-| external bridge base | `acpbridge` | leaf, domain, util |
-| external adapter | `agyadapter` | leaf, domain, util, `acpbridge` |
-| external command | `cmd/ccmorph-driver-agy` | util, agyadapter |
+| external bridge base | `acpbridge` | leaf, domain, `util/bridge` |
+| external adapter | `agyadapter` | leaf, `util/agymodel`, `util/bridge`, `acpbridge` |
+| external command | `cmd/ccmorph-driver-agy` | `util/agymodel`, `util/bridge`, `agyadapter` |
 
 The core stays generic: nothing below the gateway tier imports `quirks`, `translator` or `adapter`, and `shim` takes the quirks as hooks
-that `cmd` hands it. Optional extensions (`agentproxy`, `router`) sit strictly above the core engine (`shim`, `quota`) and gateway packages cannot import them.
-The optional `rc` extension sits above the core engine and gateway too and imports only leaf, domain, util and `agentproxy`; only `cmd` may import it,
+that `cmd` hands it (`cmd` also wires runtime hooks explicitly with zero package `init()` registrations, enforced by `TestNoNonTestInit`). Optional extensions (`agentproxy`, `router`) sit strictly above the core engine (`shim`, `quota`) and gateway packages cannot import them.
+The optional `rc` extension sits above the core engine and gateway too and imports only leaf, domain, util, `bridge`, `daemonclient` and `agentproxy`; only `cmd` may import it,
 so the core, `cli` and every lower layer never import `rc`. A new package joins a tier in `.go-arch-lint.yml` in the commit that adds it.
 
 ## 1. Profile model
@@ -312,7 +316,7 @@ MCP credentials (through capsules), settings, history, and tooling are **global 
 | Adapter runtime config and auth | per adapter | mode-0700 directory under `${TMPDIR:-/tmp}`; removed when the adapter exits |
 | Gateway adapter (record, mutex, users lock, log) | per (profile, conf, core binary) — shared by every session and model on that profile | `<state>/auth/.<profile>.adapter.<key>{,.lock,.users,.log}`; `rm` and `mv` of the profile take them. The log holds one adapter's lifetime, so a launch ending never takes it away |
 | `settings.json` | **generated** per profile | canonical `~/.claude/settings.json` + the profile's `settings.profile.json` layer + saved model defaults, written by `settings-compose` at launch; edits made to it are folded back into the layer — see [Launch contract](#launch-contract-arguments-pass-through) |
-| Shared harness layer — `skills`, `plugins`, `commands`, `hooks`, `output-styles`, `rules`, `agents`, `session-env`, `file-history`, `CLAUDE.md`, `keybindings.json`, `settings.local.json` | global | one manifest (`sharedDirs` and `sharedFiles = []string` in `util/profile_links.go`), symlinked into `~/.claude`. Dirs are created-and-linked even while empty, so content installed later reaches every profile; a file appearing in `~/.claude` after a profile existed is linked by the next launch's setup pass. A profile-local REAL dir is merged into the shared store and linked only for the mergeable stores — `rules`, `agents`, `session-env`, `file-history`, `paste-cache` — never overwriting an existing entry (a divergent same-name file is parked beside the profile dir and reported, and the originals go only after every file verified). Links move as links, not followed (a symlinked dir is one link): an absolute link as is, a relative one rewritten to an absolute path — into the shared store when its target is inside the migrated tree, else to the target's physical path — and its original is removed only once the new link exists; one that resolves nowhere, or cannot be created in the store, is parked with the divergent keeps in `<name>.premigration.<pid>.<n>` and reported, to be reconciled through its owning tool instead. A profile-local real file is a deliberate override, respected. Claude may persist the profile spelling used during installation in its plugin indexes; `NormalizePluginIndex` maps only those stale `installLocation`/`installPath` prefixes back to an existing canonical `~/.claude/plugins` target. It never changes source URLs, package metadata, or missing targets. |
+| Shared harness layer — `skills`, `plugins`, `commands`, `hooks`, `output-styles`, `rules`, `agents`, `session-env`, `file-history`, `CLAUDE.md`, `keybindings.json`, `settings.local.json` | global | one manifest (`sharedDirs` and `sharedFiles = []string` in `cli/store/profile_links.go`), symlinked into `~/.claude`. Dirs are created-and-linked even while empty, so content installed later reaches every profile; a file appearing in `~/.claude` after a profile existed is linked by the next launch's setup pass. A profile-local REAL dir is merged into the shared store and linked only for the mergeable stores — `rules`, `agents`, `session-env`, `file-history`, `paste-cache` — never overwriting an existing entry (a divergent same-name file is parked beside the profile dir and reported, and the originals go only after every file verified). Links move as links, not followed (a symlinked dir is one link): an absolute link as is, a relative one rewritten to an absolute path — into the shared store when its target is inside the migrated tree, else to the target's physical path — and its original is removed only once the new link exists; one that resolves nowhere, or cannot be created in the store, is parked with the divergent keeps in `<name>.premigration.<pid>.<n>` and reported, to be reconciled through its owning tool instead. A profile-local real file is a deliberate override, respected. Claude may persist the profile spelling used during installation in its plugin indexes; `NormalizePluginIndex` maps only those stale `installLocation`/`installPath` prefixes back to an existing canonical `~/.claude/plugins` target. It never changes source URLs, package metadata, or missing targets. |
 | Translator instance | per credential domain — one adapter per credential domain | one adapter (and its translator child) per key of profile, conf content and core binary, however many sessions or models use it: a hundred sessions across every model on one gateway run one adapter. Native endpoints use none |
 | MCP servers | per profile | each profile keeps the `mcpServers` it was seeded with at provision (or added via `claude mcp add`); nothing projects an external set onto it at launch. |
 
@@ -619,7 +623,7 @@ Lifecycle, per adapter (shared by every session and model of one profile):
 5. Hand the profile's loopback port back over the owner-only Unix control socket (`run/daemon.sock`) on a streaming `/lease` connection.
 6. Rewrite `ANTHROPIC_BASE_URL` to that port, then launch Claude Code.
 
-Steps 4 and 5 run once per profile and conf stamp (a rotated key or `base_url` evicts the cached instance once drained, and an upgraded binary drains an auto-spawned daemon smoothly by unlinking `daemon.sock` so new launches start on the new binary while active sessions finish). Each launch holds its `/lease` Unix socket connection open for the life of the session (`role="session"` for the launcher's own profile, `role="subagent"` for router subagent picks so `ccmorph hop` ignores subagent routes, #1022). Closing the lease or killing the launcher (`SIGKILL`) closes the socket immediately via the kernel, releasing the lease with zero `route-hold` child processes and zero `.adapter.*` flock files. `ccmorph hop` and `ccmorph sessions` query `GET /sessions` on `daemon.sock` (falling back to `util.SessionAdapter` for private guarded adapters). When supervised via `ccmorph serve --listen ...`, the same daemon serves external `/p/<profile>/...` HTTP clients and local `daemon.sock` leases from one process; an auto-spawned daemon exits cleanly after an idle grace with zero leases. Provider bridges (`cliproxyapi`) keep their shared bridge lock. `--parent-pid` stays for guarded ticket launches and tests; `--port` runs until signalled.
+Steps 4 and 5 run once per profile and conf stamp (a rotated key or `base_url` evicts the cached instance once drained, and an upgraded binary drains an auto-spawned daemon smoothly by unlinking `daemon.sock` so new launches start on the new binary while active sessions finish). Each launch holds its `/lease` Unix socket connection open for the life of the session (`role="session"` for the launcher's own profile, `role="subagent"` for router subagent picks so `ccmorph hop` ignores subagent routes, #1022). Closing the lease or killing the launcher (`SIGKILL`) closes the socket immediately via the kernel, releasing the lease with zero `route-hold` child processes and zero `.adapter.*` flock files. `ccmorph hop` and `ccmorph sessions` query `GET /sessions` on `daemon.sock` (falling back to `ops.SessionAdapter` in `cli/ops` for private guarded adapters). When supervised via `ccmorph serve --listen ...`, the same daemon serves external `/p/<profile>/...` HTTP clients and local `daemon.sock` leases from one process; an auto-spawned daemon exits cleanly after an idle grace with zero leases. Provider bridges (`cliproxyapi`) keep their shared bridge lock. `--parent-pid` stays for guarded ticket launches and tests; `--port` runs until signalled.
 
 ```
   [stopped]
@@ -1359,7 +1363,7 @@ compatibility.
 
 | Gap | Detail |
 |---|---|
-| ~~Entry points live outside the repo~~ | **Closed, then removed entirely.** There is now ONE tracked entry point: the `ccmorph` executable at the repo root, which sources the library in its own process. No shell function, no startup-file block, no shadow of the native CLI, and no second command for the mid-session hop — that is `ccmorph hop`. The permission bypass that used to ride along outside review as a silent env-var opt-in is gone; `--dangerously-skip-permissions` only ever reaches a launch as an explicit flag the caller typed **[test]**. |
+| ~~Entry points live outside the repo~~ | **Closed, then removed entirely.** There is now ONE tracked entry point: `bin/ccmorph`, a symlink to the compiled `libexec/ccmorph-core` Go binary (no shell library ships). No shell function, no startup-file block, no shadow of the native CLI, and no second command for the mid-session hop — that is `ccmorph hop`. The permission bypass that used to ride along outside review as a silent env-var opt-in is gone; `--dangerously-skip-permissions` only ever reaches a launch as an explicit flag the caller typed **[test]**. |
 | No launch preflight for a plain proxy | An adapter profile fails loudly (`adapter for 'gateway' did not become ready`). A plain `proxy` profile never checks its endpoint, so a down backend first appears as a mid-session API error. Low severity: the brew `:<translator-port>` plist carries `KeepAlive: true`, so launchd restarts it — the gap is the error message, not availability. |
 | Mid-session `408` | `stream disconnected before completion` appears intermittently on the gpt route. A fault-injection proxy exists; Claude Code's recovery behaviour is uncharacterised. |
 | Forced summarisation compact | Never observed. Context would not grow past 47k against the windows in use. |

@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/store"
 )
 
 // Issue #1210: every provider-login row says which method it uses before the
@@ -610,7 +610,7 @@ func TestAddAPIKeyReportsTheSavedCredentialLocation(t *testing.T) {
 			}
 			t.Cleanup(func() { goos = oldGOOS })
 			f := newAddReceiptFixture(t, tc.security)
-			t.Cleanup(func() { util.ReleaseLive(f.l.profileDirs, name) })
+			t.Cleanup(func() { store.ReleaseLive(f.l.profileDirs, name) })
 			if err := os.WriteFile(f.l.conf("sibling"), []byte(sibling), 0o600); err != nil {
 				t.Fatal(err)
 			}

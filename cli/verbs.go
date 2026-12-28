@@ -3,9 +3,9 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util"
 	"os"
 	"path/filepath"
 	"strings"
@@ -220,7 +220,7 @@ func (l *launcher) modelSource(name string) string {
 }
 
 // modelOrigin is where the profile's shown model came from, in every screen's words (#862).
-func (l *launcher) modelOrigin(name string) string { return util.ModelOrigin(l.modelSource(name)) }
+func (l *launcher) modelOrigin(name string) string { return ops.ModelOrigin(l.modelSource(name)) }
 
 func (l *launcher) accountsHint() {
 	if names := l.confNames(); len(names) > 0 {
