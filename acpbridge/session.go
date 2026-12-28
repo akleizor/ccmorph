@@ -17,22 +17,23 @@ var acpMaxPromptBytes = 160 * 1024
 const maxCachedSessions = 32
 
 type cachedSession struct {
-	sessionID string
-	fp        [32]byte // sha256(model, jsonSchema, baseSys, toolsDigest)
-	effort    string
-	toolTag   string
-	msgHashes [][32]byte
-	lastUsed  time.Time
+	sessionID  string
+	fp         [32]byte // sha256(model, jsonSchema, baseSys, toolsDigest)
+	effort     string
+	toolTag    string
+	msgHashes  [][32]byte
+	usedTokens int
+	lastUsed   time.Time
 }
 
 type acpTurnInput struct {
-	model, effort, jsonSchema, workDir  string
-	fp                                  [32]byte
-	sys, messagesPrompt, fullPrompt     string
-	fullMedia                           []mediaAttachment
-	messages                            []message
-	msgHashes                           [][32]byte
-	toolTag, toolFooter, toolChoiceNote string
+	model, effort, jsonSchema, workDir          string
+	fp                                          [32]byte
+	sys, barePrompt, messagesPrompt, fullPrompt string
+	fullMedia                                   []mediaAttachment
+	messages                                    []message
+	msgHashes                                   [][32]byte
+	toolTag, toolFooter, toolChoiceNote         string
 }
 
 // acpRunner owns one shared multiplexed ACP client and a bounded in-memory
@@ -89,6 +90,41 @@ func (r *acpRunner) preferredToolTag(fp [32]byte, msgHashes [][32]byte) string {
 		return best.toolTag
 	}
 	return ""
+}
+
+// estimateCalibrated anchors count_tokens on the longest matching cached
+// session's real upstream usedTokens plus an estimate of only the new delta.
+func (r *acpRunner) estimateCalibrated(in acpTurnInput) (int, bool) {
+	r.mu.Lock()
+	var best *cachedSession
+	for _, s := range r.sessions {
+		if s.fp != in.fp || s.usedTokens <= 0 || len(s.msgHashes) == 0 || len(s.msgHashes) > len(in.msgHashes) {
+			continue
+		}
+		if !slices.Equal(s.msgHashes, in.msgHashes[:len(s.msgHashes)]) {
+			continue
+		}
+		if best == nil || len(s.msgHashes) > len(best.msgHashes) || (len(s.msgHashes) == len(best.msgHashes) && s.lastUsed.After(best.lastUsed)) {
+			best = s
+		}
+	}
+	if best == nil {
+		r.mu.Unlock()
+		return 0, false
+	}
+	baseTokens, prefixLen := best.usedTokens, len(best.msgHashes)
+	r.mu.Unlock()
+
+	if prefixLen == len(in.msgHashes) {
+		return baseTokens, true
+	}
+	var dm []mediaAttachment
+	dp, _, _ := flattenMessageSlice(in.messages[prefixLen:], &dm, toolNamesByUseID(in.messages[:prefixLen]), true, true)
+	dp = appendTurnSuffix(dp, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
+	if dp == "" && len(dm) == 0 {
+		return baseTokens, true
+	}
+	return baseTokens + estimateTokens(dp, dm), true
 }
 
 func (r *acpRunner) claimSession(fp [32]byte, msgHashes [][32]byte, wantTag string) *cachedSession {
@@ -247,8 +283,11 @@ func (r *acpRunner) openSessionLease(ctx context.Context, c *acpClient, in acpTu
 		// Cannot clear a previously set effort back to default on an existing session.
 		if !(prev.effort != "" && in.effort == "") {
 			var dm []mediaAttachment
-			dp, _, _ := flattenMessageSlice(in.messages[len(prev.msgHashes):], &dm, toolNamesByUseID(in.messages[:len(prev.msgHashes)]), true, true)
-			dp = appendTurnSuffix(dp, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
+			deltaBare, _, _ := flattenMessageSlice(in.messages[len(prev.msgHashes):], &dm, toolNamesByUseID(in.messages[:len(prev.msgHashes)]), true, true)
+			dp := appendTurnSuffix(deltaBare, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
+			if len(dp) > acpMaxPromptBytes && in.toolFooter != "" {
+				dp = appendTurnSuffix(deltaBare, "", in.toolChoiceNote, in.jsonSchema)
+			}
 			if (dp != "" || len(dm) > 0) && len(dp) <= acpMaxPromptBytes {
 				return sessionLease{id: prev.sessionID, prompt: dp, media: dm, needEffort: prev.effort != in.effort}, nil
 			}
@@ -262,13 +301,28 @@ func (r *acpRunner) openSessionLease(ctx context.Context, c *acpClient, in acpTu
 	}
 	prompt = appendTurnSuffix(prompt, "", "", in.jsonSchema)
 	seeded := false
+	if len(prompt) > acpMaxPromptBytes && c.canSysAppend && in.toolFooter != "" {
+		if noFooter := appendTurnSuffix(in.barePrompt, "", in.toolChoiceNote, in.jsonSchema); len(noFooter) <= acpMaxPromptBytes {
+			sysAppend = appendPromptBlock(sysAppend, in.toolFooter)
+			prompt = noFooter
+		}
+	}
 	if len(prompt) > acpMaxPromptBytes && c.canSysAppend && len(in.messages) > 1 {
 		prior, _, _ := flattenMessageSlice(in.messages[:len(in.messages)-1], nil, nil, false, false)
 		var lastMedia []mediaAttachment
-		last, _, _ := flattenMessageSlice(in.messages[len(in.messages)-1:], &lastMedia, toolNamesByUseID(in.messages[:len(in.messages)-1]), true, true)
-		last = appendTurnSuffix(last, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
+		lastBare, _, _ := flattenMessageSlice(in.messages[len(in.messages)-1:], &lastMedia, toolNamesByUseID(in.messages[:len(in.messages)-1]), true, true)
+		last := appendTurnSuffix(lastBare, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
+		spilledFooter := false
+		if len(last) > acpMaxPromptBytes && in.toolFooter != "" {
+			if noFooter := appendTurnSuffix(lastBare, "", in.toolChoiceNote, in.jsonSchema); len(noFooter) <= acpMaxPromptBytes {
+				last, spilledFooter = noFooter, true
+			}
+		}
 		if len(last) <= acpMaxPromptBytes {
 			sysAppend = appendPromptBlock(sysAppend, "[Prior conversation history (reference only; do not re-execute past tool calls):]\n"+prior)
+			if spilledFooter {
+				sysAppend = appendPromptBlock(sysAppend, in.toolFooter)
+			}
 			prompt, media, seeded = last, lastMedia, true
 		}
 	}
@@ -333,8 +387,12 @@ func (r *acpRunner) runOnClient(ctx context.Context, c *acpClient, in acpTurnInp
 	if finalize != nil {
 		if digest, ok := finalize(res); ok && res.StopReason != "max_tokens" && res.StopReason != "cancelled" {
 			committed = true
+			used := q.used
+			if used <= 0 {
+				used = inTok + cacheRead + cacheCreate + outTok
+			}
 			hashes := append(slices.Clone(in.msgHashes), digest)
-			return res, &cachedSession{sessionID: lease.id, fp: in.fp, effort: in.effort, toolTag: in.toolTag, msgHashes: hashes}, nil
+			return res, &cachedSession{sessionID: lease.id, fp: in.fp, effort: in.effort, toolTag: in.toolTag, msgHashes: hashes, usedTokens: used}, nil
 		}
 	}
 	return res, nil, nil

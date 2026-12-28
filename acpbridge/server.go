@@ -283,13 +283,9 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	est := max(1, (len(pt.turnIn.fullPrompt)+3)/4)
-	for _, m := range pt.turnIn.fullMedia {
-		if m.kind == "image" {
-			est += 1600
-		} else {
-			est += max(256, len(m.payload)/16)
-		}
+	est, ok := s.runner.estimateCalibrated(pt.turnIn)
+	if !ok {
+		est = estimateTokens(pt.turnIn.fullPrompt, pt.turnIn.fullMedia)
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"input_tokens": est})
 }
