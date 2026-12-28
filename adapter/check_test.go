@@ -73,7 +73,7 @@ func TestCheckAsksEachRouteAtMostOnceAndStopsAtTheAnswer(t *testing.T) {
 func TestCheckDeclaredGemini(t *testing.T) {
 	const path = "/v1beta/models/m:generateContent"
 	srv, _, bodies := fakeUpstream(t, map[string][2]string{path: {"200", `{}`}})
-	cfg := renderConfig([]Row{{Model: "m", Dialect: "gemini"}}, "k", 0, srv.URL, "", "", nil)
+	cfg := renderConfig([]Row{{Model: "m", Dialect: "gemini"}}, "k", 0, srv.URL, "", nil)
 	if len(cfg.Models) != 1 {
 		t.Fatal("missing Gemini route")
 	}

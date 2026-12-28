@@ -40,7 +40,7 @@ func TestTranslatorRefusalOnMissingOverride(t *testing.T) {
 	stdout := captureStdio(t)
 	code, did := exits(t, func() {
 		serve(&cliArgs{profile: "demo", reserved: -1}, []Row{row("chat")}, "", "https://gateway", "k", "id", "",
-			"/stable/hooks.py", map[string]string{}, map[string]string{}, nil)
+			map[string]string{}, map[string]string{}, nil)
 	})
 	if code != 1 || !did {
 		t.Fatalf("missing translator: code=%d didExit=%v", code, did)

@@ -11,10 +11,9 @@ import (
 
 // runningAdapter is "<pid>\t<holder>:<name>,..." for the profile's running adapter,
 // "" when there is none, and __UNKNOWN__ when the process table cannot be read.
-// The holders are the spawned children worth checking (`ccmorph-core translator`;
-// a CCMORPH_SHIM_HOOKS build, any other child) and, when no hooks child exists,
-// the adapter process itself as "shim": the stock shim is served in-process, so
-// its listener is the adapter's own.
+// The holders are the spawned children worth checking (`ccmorph-core translator`,
+// any other child) and, when no other child exists, the adapter process itself
+// as "shim": the shim is served in-process, so its listener is the adapter's own.
 func runningAdapter(profile string) string {
 	// Bounded at a second (GH-467): the sysctl read is the kernel's own cost,
 	// but the ps it falls back to makes three passes — an answer past the bound
@@ -71,10 +70,9 @@ func adapterChildren(t map[int]psRow, pid int, readArgv func(int) ([]string, boo
 		children = append(children, fmt.Sprintf("%d:%s", cpid, base))
 		shimChild = true
 	}
-	// The stock shim is served inside the adapter process, not spawned (only
-	// a CCMORPH_SHIM_HOOKS build runs as a child): with no such
-	// child, the adapter's own pid is the listener doctor must be told to
-	// check — the port a live session's base_url points at.
+	// The shim is served inside the adapter process, not spawned: with no
+	// other child, the adapter's own pid is the listener doctor must be told
+	// to check — the port a live session's base_url points at.
 	if !shimChild {
 		children = append(children, fmt.Sprintf("%d:shim", pid))
 	}

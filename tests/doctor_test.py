@@ -431,13 +431,11 @@ def test_doctor_rejects_invalid_profile_settings_json(tmp_path):
 
 # The process shapes of a live session on today's architecture: the shim is
 # served inside the adapter process (GH-49, PR #40), so the supervisor has no
-# shim child. A translator route adds a `ccmorph-core translator` child, and
-# only a profile's own CCMORPH_SHIM_HOOKS build still gets a spawned hooks shim.
+# shim child. A translator route adds a `ccmorph-core translator` child.
 # The decoy process is the one a substring match would mistake for the adapter.
 _ADAPTER_SHAPE_CHILDREN = {
     "translator-route": ("translator",),
     "native-route": (),
-    "hooks-build": ("translator", "hooks-shim"),
 }
 
 
@@ -480,11 +478,9 @@ def _adapter_tree(tmp_path, profile, shape):
     (fake / "adapter").write_text(host)
     (fake / "translator").write_text(sleeper)
     sh_sleeper = 'printf "" > "$FAKE_READY_DIR/$$"; sleep 600 & wait'
-    (fake / "hooks-shim").symlink_to("/bin/sh")
     (fake / "decoy").symlink_to("/bin/sh")
     children = {
         "translator": [str(fake / "ccmorph-core"), "translator", "-config", "/tmp/config.json"],
-        "hooks-shim": [str(fake / "hooks-shim"), "-c", sh_sleeper],
     }
     wanted = list(_ADAPTER_SHAPE_CHILDREN[shape])
     pids_path = tmp_path / "adapter-pids.json"
@@ -539,11 +535,6 @@ def _adapter_tree(tmp_path, profile, shape):
     if shape == "native-route":
         listeners = (("in-process shim", adapter.pid),)
         ports = {str(adapter.pid): ("ccmorph-core", "127.0.0.1:4568")}
-    elif shape == "hooks-build":
-        listeners = (("translator child", kids["translator"]),
-                     ("hooks-shim child", kids["hooks-shim"]))
-        ports = {str(kids["translator"]): ("ccmorph-core", "127.0.0.1:4567"),
-                 str(kids["hooks-shim"]): ("hooks-shim", "127.0.0.1:4568")}
     else:
         listeners = (("translator child", kids["translator"]),
                      ("in-process shim", adapter.pid))
@@ -636,7 +627,7 @@ def _doctor_until_table_read(tmp_path, conf, curl, profile, tries=3):
 @pytest.mark.parametrize("slow", ["", "ps", "lsof"],
                          ids=["prompt", "ps-over-deadline-issue-467",
                               "lsof-over-deadline-issue-467"])
-@pytest.mark.parametrize("shape", ["translator-route", "native-route", "hooks-build"])
+@pytest.mark.parametrize("shape", ["translator-route", "native-route"])
 def test_doctor_reports_existing_adapter_without_starting_it(tmp_path, shape, slow):
     curl = """#!/bin/sh
 printf '%s\n' '{"data":[{"id":"m-1"}]}'

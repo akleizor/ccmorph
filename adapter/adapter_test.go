@@ -217,7 +217,7 @@ func TestAPIURLVersionedBaseGetsNoSecondV1(t *testing.T) { // test_versioned_bas
 func TestDetectionUsesAnthropicClientsPath(t *testing.T) { // test_detection_uses_the_anthropic_clients_path_not_the_openai_path
 	base := "https://provider.example/api/v4"
 	var calls []string
-	swap(t, &post, func(u string, _ map[string]any, _ map[string]string) (int, string) {
+	swap(t, &postFn, func(_ context.Context, u string, _ map[string]any, _ map[string]string) (int, string) {
 		calls = append(calls, u)
 		// A messages-shaped endpoint is not proof that the native client, which
 		// appends /v1/messages, can reach it.
@@ -226,11 +226,11 @@ func TestDetectionUsesAnthropicClientsPath(t *testing.T) { // test_detection_use
 		}
 		return 404, ""
 	})
-	dialect, _, _ := dialectOf(base, "test-key", "m", true)
+	dialect, _, _ := dialectOf(context.Background(), base, "test-key", "m", true)
 	if dialect != "chat" || calls[0] != base+"/v1/messages" {
 		t.Fatalf("dialect %q, first call %q", dialect, calls[0])
 	}
-	cfg := decodeRenderedConfig(t, render([]Row{row("anthropic")}, "test-key", 1234, base, "", "", nil))
+	cfg := decodeRenderedConfig(t, render([]Row{row("anthropic")}, "test-key", 1234, base, "", nil))
 	if cfg.Upstream != base {
 		t.Fatalf("passthrough upstream %q, want %q", cfg.Upstream, base)
 	}
@@ -268,24 +268,24 @@ func TestRenderUpstreamProxyOnlyWhenSet(t *testing.T) { // test_upstream_proxy_i
 	// depend on whichever one this machine carries.
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")
-	raw := render([]Row{row("anthropic")}, "k", 1234, "https://gw", "http://127.0.0.1:18480", "", nil)
+	raw := render([]Row{row("anthropic")}, "k", 1234, "https://gw", "http://127.0.0.1:18480", nil)
 	if cfg := decodeRenderedConfig(t, raw); cfg.ProxyURL != "http://127.0.0.1:18480" {
 		t.Fatalf("proxy_url = %q, want http://127.0.0.1:18480", cfg.ProxyURL)
 	}
-	if noProxy := render([]Row{row("anthropic")}, "k", 1234, "https://gw", "", "", nil); strings.Contains(noProxy, "proxy_url") {
+	if noProxy := render([]Row{row("anthropic")}, "k", 1234, "https://gw", "", nil); strings.Contains(noProxy, "proxy_url") {
 		t.Fatalf("proxy_url rendered without a proxy: %s", noProxy)
 	}
 	// An unusable knob names no route: the translator keeps the environment's
 	// resolution, the same decision the probes and the shim take (GH-580).
 	for _, knob := range []string{"http://proxy:bad-port", "not a url", "http://[::1"} {
-		if got := render([]Row{row("anthropic")}, "k", 1234, "https://gw", knob, "", nil); strings.Contains(got, "proxy_url") {
+		if got := render([]Row{row("anthropic")}, "k", 1234, "https://gw", knob, nil); strings.Contains(got, "proxy_url") {
 			t.Fatalf("%q rendered proxy_url; the resolver leaves that call to the environment: %s", knob, got)
 		}
 	}
 	// A pasted userinfo inside the authority still names the proxy: the
 	// translator is rendered the resolver's canonical spelling.
 	pasted := "http://alice:p^ss@proxy:3128?token=qq"
-	raw = render([]Row{row("anthropic")}, "k", 1234, "https://gw", pasted, "", nil)
+	raw = render([]Row{row("anthropic")}, "k", 1234, "https://gw", pasted, nil)
 	cfg := decodeRenderedConfig(t, raw)
 	if cfg.ProxyURL == "" {
 		t.Fatal("proxy_url missing; a pasted userinfo inside the authority still names the proxy")
@@ -298,7 +298,7 @@ func TestRenderUpstreamProxyOnlyWhenSet(t *testing.T) { // test_upstream_proxy_i
 	}
 	// An '@' after a path or query is ambiguous -- the resolver leaves it to the environment.
 	queryAt := "http://proxy.invalid:bad-port/?tag=" + "someone" + "@" + "other.invalid:3128"
-	if got := render([]Row{row("anthropic")}, "k", 1234, "https://gw", queryAt, "", nil); strings.Contains(got, "proxy_url") {
+	if got := render([]Row{row("anthropic")}, "k", 1234, "https://gw", queryAt, nil); strings.Contains(got, "proxy_url") {
 		t.Fatalf("%q rendered proxy_url; the resolver leaves an ambiguous '@' to the environment: %s", queryAt, got)
 	}
 }
@@ -311,13 +311,13 @@ func TestRenderNeverProxiesAnExemptUpstream(t *testing.T) {
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")
 	for _, upstream := range []string{"http://127.0.0.1:4000", "http://localhost:4000", "http://[::1]:4000"} {
-		if raw := render([]Row{row("anthropic")}, "k", 1234, upstream, "http://bridge.invalid:3128", "", nil); strings.Contains(raw, "proxy_url") {
+		if raw := render([]Row{row("anthropic")}, "k", 1234, upstream, "http://bridge.invalid:3128", nil); strings.Contains(raw, "proxy_url") {
 			t.Fatalf("%s rendered proxy_url; a loopback upstream is dialed directly: %s", upstream, raw)
 		}
 	}
 	for _, noProxy := range []string{"gateway.invalid", "192.0.2.0/24", "*"} {
 		t.Setenv("NO_PROXY", noProxy)
-		cfg := decodeRenderedConfig(t, render([]Row{row("anthropic")}, "k", 1234, "http://192.0.2.1", "http://bridge.invalid:3128", "", nil))
+		cfg := decodeRenderedConfig(t, render([]Row{row("anthropic")}, "k", 1234, "http://192.0.2.1", "http://bridge.invalid:3128", nil))
 		if cfg.ProxyURL != "http://bridge.invalid:3128" {
 			t.Fatalf("NO_PROXY=%q bypassed the profile's proxy in the translator config: %+v", noProxy, cfg)
 		}
@@ -325,13 +325,15 @@ func TestRenderNeverProxiesAnExemptUpstream(t *testing.T) {
 }
 
 func TestRenderUserAgentFromTheShimItRuns(t *testing.T) { // test_passthrough_user_agent_comes_from_the_shim_the_adapter_runs
-	shimPath := filepath.Join(t.TempDir(), "shim")
-	writeFile(t, shimPath, "#!/bin/sh\n[ \"$1\" = translator-user-agent ] || exit 2\n"+
-		"[ -n \"$CCMORPH_USER_AGENT\" ] && echo \"$CCMORPH_USER_AGENT 9.9.9\"\nexit 0\n", 0o755)
-	env := append(os.Environ(), "CCMORPH_USER_AGENT=hook-ua/")
-	cfg := decodeRenderedConfig(t, render([]Row{row("anthropic")}, "k", 1234, "https://gw", "", shimPath, env))
-	if cfg.UserAgent != "hook-ua/ 9.9.9" {
-		t.Fatalf("user_agent = %q, want %q", cfg.UserAgent, "hook-ua/ 9.9.9")
+	// The shim runs in this process, so its hooks are built from the profile's
+	// CCMORPH_* env and the version comes from `claude --version` on PATH.
+	bin := t.TempDir()
+	writeFile(t, filepath.Join(bin, "claude"), "#!/bin/sh\necho 9.9.9\n", 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	env := append(os.Environ(), "CCMORPH_USER_AGENT=hook-ua/{version}")
+	cfg := decodeRenderedConfig(t, render([]Row{row("anthropic")}, "k", 1234, "https://gw", "", env))
+	if cfg.UserAgent != "hook-ua/9.9.9" {
+		t.Fatalf("user_agent = %q, want %q", cfg.UserAgent, "hook-ua/9.9.9")
 	}
 	var unset []string
 	for _, e := range env {
@@ -339,13 +341,13 @@ func TestRenderUserAgentFromTheShimItRuns(t *testing.T) { // test_passthrough_us
 			unset = append(unset, e)
 		}
 	}
-	if raw := render([]Row{row("anthropic")}, "k", 1234, "https://gw", "", shimPath, unset); strings.Contains(raw, "user_agent") {
+	if raw := render([]Row{row("anthropic")}, "k", 1234, "https://gw", "", unset); strings.Contains(raw, "user_agent") {
 		t.Fatalf("user_agent rendered without a profile User-Agent: %s", raw)
 	}
-	if raw := render([]Row{row("anthropic")}, "k", 1234, "https://gw", "", "", nil); strings.Contains(raw, "user_agent") {
-		t.Fatalf("user_agent rendered without a shim: %s", raw)
+	if raw := render([]Row{row("anthropic")}, "k", 1234, "https://gw", "", nil); strings.Contains(raw, "user_agent") {
+		t.Fatalf("user_agent rendered without shim env: %s", raw)
 	}
-	if raw := render([]Row{row("chat")}, "k", 1234, "https://gw", "", shimPath, env); strings.Contains(raw, "user_agent") {
+	if raw := render([]Row{row("chat")}, "k", 1234, "https://gw", "", env); strings.Contains(raw, "user_agent") {
 		t.Fatalf("user_agent rendered without an anthropic passthrough row: %s", raw)
 	}
 }
@@ -353,7 +355,7 @@ func TestRenderUserAgentFromTheShimItRuns(t *testing.T) { // test_passthrough_us
 func TestRenderAffinityHeaderFromShimEnv(t *testing.T) {
 	env := []string{"CCMORPH_AFFINITY_HEADER=X-Session-ID"}
 	for _, dialect := range []string{"anthropic", "chat"} {
-		cfg := decodeRenderedConfig(t, render([]Row{row(dialect)}, "k", 1234, "https://gw", "", "", env))
+		cfg := decodeRenderedConfig(t, render([]Row{row(dialect)}, "k", 1234, "https://gw", "", env))
 		if cfg.AffinityHeader != "X-Session-ID" {
 			t.Fatalf("dialect %s: affinity_header = %q, want X-Session-ID", dialect, cfg.AffinityHeader)
 		}
@@ -363,7 +365,7 @@ func TestRenderAffinityHeaderFromShimEnv(t *testing.T) {
 		{"CCMORPH_AFFINITY_HEADER=X-Session-ID", "CCMORPH_QUIRKS=off"},
 		{"CCMORPH_AFFINITY_HEADER=bad header!"},
 	} {
-		if raw := render([]Row{row("chat")}, "k", 1234, "https://gw", "", "", off); strings.Contains(raw, "affinity_header") {
+		if raw := render([]Row{row("chat")}, "k", 1234, "https://gw", "", off); strings.Contains(raw, "affinity_header") {
 			t.Fatalf("affinity_header rendered unexpectedly for %v: %s", off, raw)
 		}
 	}
@@ -371,11 +373,11 @@ func TestRenderAffinityHeaderFromShimEnv(t *testing.T) {
 
 func TestOutputCapUsesVersionedBase(t *testing.T) { // test_output_cap_uses_versioned_base_without_duplicate_v1
 	var calls []string
-	swap(t, &post, func(u string, _ map[string]any, _ map[string]string) (int, string) {
+	swap(t, &postFn, func(_ context.Context, u string, _ map[string]any, _ map[string]string) (int, string) {
 		calls = append(calls, u)
 		return 400, "supports at most 8192 completion tokens"
 	})
-	got := outputCap("https://gateway/api/v4", "k", "m", "chat")
+	got := outputCap(context.Background(), "https://gateway/api/v4", "k", "m", "chat")
 	if got == nil || *got != 8192 || !reflect.DeepEqual(calls, []string{"https://gateway/api/v4/chat/completions"}) {
 		t.Fatalf("cap %v, calls %v", got, calls)
 	}
@@ -403,7 +405,7 @@ func TestDialectAutoFollowsMetadata(t *testing.T) { // test_protocol_uses_metada
 		base, methods := modelsServer(t, func() any {
 			return []any{map[string]any{"id": "m", "supported_endpoints": c.endpoints}}
 		})
-		if got, _, _ := dialectAuto(base, "k", "m"); got != c.want {
+		if got, _, _ := dialectAuto(context.Background(), base, "k", "m"); got != c.want {
 			t.Errorf("%v: got %q, want %q", c.endpoints, got, c.want)
 		}
 		for _, m := range *methods {
@@ -430,13 +432,13 @@ func (b bodyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 func TestDialectAutoRefusesANonListingReply(t *testing.T) {
 	for _, body := range []string{`{"error":"upstream down"}`, `{"data":{"id":"m"}}`} {
 		swap(t, &probeClient, func() *http.Client { return &http.Client{Transport: bodyTransport(body)} })
-		dialect, note, status := dialectAuto("https://gw.invalid", "k", "m")
+		dialect, note, status := dialectAuto(context.Background(), "https://gw.invalid", "k", "m")
 		if dialect != "unusable" || !strings.Contains(note, "not a listing") || status != 0 {
 			t.Errorf("%s: got (%q, %q, %d), want cannot-tell naming the reply", body, dialect, note, status)
 		}
 	}
 	swap(t, &probeClient, func() *http.Client { return &http.Client{Transport: bodyTransport(`{"data":[]}`)} })
-	if dialect, note, _ := dialectAuto("https://gw.invalid", "k", "m"); dialect != "unusable" || strings.Contains(note, "not a listing") {
+	if dialect, note, _ := dialectAuto(context.Background(), "https://gw.invalid", "k", "m"); dialect != "unusable" || strings.Contains(note, "not a listing") {
 		t.Errorf("an empty data list: got (%q, %q), want the declaration note", dialect, note)
 	}
 }
@@ -457,7 +459,7 @@ func TestDialectAutoDuplicateRowsUseFirstMatch(t *testing.T) { // test_duplicate
 			return []any{map[string]any{"id": "m", "supported_endpoints": c.first},
 				map[string]any{"id": "m", "supported_endpoints": c.second}}
 		})
-		if got, _, _ := dialectAuto(base, "k", "m"); got != c.want {
+		if got, _, _ := dialectAuto(context.Background(), base, "k", "m"); got != c.want {
 			t.Errorf("%v / %v: got %q, want %q", c.first, c.second, got, c.want)
 		}
 	}
@@ -604,16 +606,18 @@ func TestUsableNativeFoldsEveryRowTermOnceIssue479(t *testing.T) {
 
 func TestClassifyProbesOnlySelectedModelOnce(t *testing.T) { // test_missing_declaration_probes_only_selected_model_once
 	cache := filepath.Join(t.TempDir(), "cache.json")
-	swap(t, &dialectAutoFn, func(_, _, _ string) (string, string, int) { return "unusable", noInference, 0 })
+	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", noInference, 0 })
 	calls := 0
-	swap(t, &dialectOfFn, func(_, _, _ string, bounded bool) (string, string, int) {
+	swap(t, &dialectOfFn, func(_ context.Context, _, _, _ string, bounded bool) (string, string, int) {
 		if !bounded {
 			t.Error("selected-model probe is not bounded")
 		}
 		calls++
 		return "chat", "", 200
 	})
-	swap(t, &inventoryFn, func(string, string, *http.Client) ([]any, []string, error) { panic("unrelated model scan") })
+	swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) {
+		panic("unrelated model scan")
+	})
 	for range 2 {
 		if _, err := classify("https://gateway", "k", cache, "m", true); err != nil {
 			t.Fatal(err)
@@ -637,11 +641,11 @@ func seededCache(t *testing.T, endpoint string, withPath bool, rows ...map[strin
 
 func TestClassifyLockedSkipsInventoryWhenSelectedModelCached(t *testing.T) { // test_selected_model_cached_while_waiting_on_lock_skips_inventory
 	cache := seededCache(t, "https://gateway", true, rowJSON(row("anthropic")))
-	swap(t, &inventoryFn, func(string, string, *http.Client) ([]any, []string, error) {
+	swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) {
 		return nil, []string{"m", "uncached"}, nil
 	})
-	swap(t, &dialectAutoFn, func(_, _, _ string) (string, string, int) { panic("probe") })
-	swap(t, &dialectOfFn, func(_, _, _ string, _ bool) (string, string, int) { panic("probe") })
+	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { panic("probe") })
+	swap(t, &dialectOfFn, func(_ context.Context, _, _, _ string, _ bool) (string, string, int) { panic("probe") })
 	rows, err := classifyLockedContext(context.Background(), "https://gateway", "k", cache, "m", true, nil, &classifyFallback)
 	if err != nil || len(rows) != 1 || rows[0].Model != "m" {
 		t.Fatalf("rows %v err %v", rows, err)
@@ -650,11 +654,11 @@ func TestClassifyLockedSkipsInventoryWhenSelectedModelCached(t *testing.T) { // 
 
 func TestBoundedCompatibilityRequestsHaveOutputBounds(t *testing.T) { // test_compatibility_requests_have_output_bounds
 	var bodies []map[string]any
-	swap(t, &post, func(_ string, b map[string]any, _ map[string]string) (int, string) {
+	swap(t, &postFn, func(_ context.Context, _ string, b map[string]any, _ map[string]string) (int, string) {
 		bodies = append(bodies, b)
 		return 400, "unsupported"
 	})
-	dialectOf("https://gateway", "k", "m", true)
+	dialectOf(context.Background(), "https://gateway", "k", "m", true)
 	if len(bodies) != 4 {
 		t.Fatalf("%d requests, want 4", len(bodies))
 	}
@@ -671,8 +675,8 @@ func TestBoundedCompatibilityRequestsHaveOutputBounds(t *testing.T) { // test_co
 
 func TestTransientCompatibilityFailureIsNotCached(t *testing.T) { // test_failed_compatibility_does_not_cache_transient_result
 	cache := filepath.Join(t.TempDir(), "cache.json")
-	swap(t, &dialectAutoFn, func(_, _, _ string) (string, string, int) { return "unusable", "no metadata", 0 })
-	swap(t, &dialectOfFn, func(_, _, _ string, _ bool) (string, string, int) { return "unusable", "timeout", 0 })
+	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", "no metadata", 0 })
+	swap(t, &dialectOfFn, func(_ context.Context, _, _, _ string, _ bool) (string, string, int) { return "unusable", "timeout", 0 })
 	_, err := classify("https://gateway", "k", cache, "m", true)
 	var fatal classifyFatalError
 	if !errors.As(err, &fatal) || fatal.msg != "model 'm' is unusable on https://gateway (timeout)" {
@@ -684,10 +688,10 @@ func TestTransientCompatibilityFailureIsNotCached(t *testing.T) { // test_failed
 }
 
 func TestDeclaredRowsSkipPaidFollowUpProbes(t *testing.T) { // test_declared_rows_skip_paid_follow_up_probes
-	swap(t, &dialectAutoFn, func(_, _, _ string) (string, string, int) { return "chat", "declared", 200 })
-	swap(t, &outputCapFn, func(_, _, _, _ string) *int { panic("paid probe") })
-	swap(t, &reasonsFn, func(_, _, _ string) bool { panic("paid probe") })
-	swap(t, &recyclesFn, func(_, _, _ string) bool { panic("paid probe") })
+	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { return "chat", "declared", 200 })
+	swap(t, &outputCapFn, func(_ context.Context, _, _, _, _ string) *int { panic("paid probe") })
+	swap(t, &reasonsFn, func(_ context.Context, _, _, _ string) bool { panic("paid probe") })
+	swap(t, &recyclesFn, func(_ context.Context, _, _, _ string) bool { panic("paid probe") })
 	rows, err := classify("https://gateway", "k", filepath.Join(t.TempDir(), "cache.json"), "m", true)
 	if err != nil || rows[0].Dialect != "chat" {
 		t.Fatalf("rows %v err %v", rows, err)
@@ -698,10 +702,10 @@ func TestOldDefaultChatCacheRowIsReclassified(t *testing.T) { // test_old_defaul
 	chat := rowJSON(row("chat"))
 	chat["note"] = "default OpenAI-compatible protocol"
 	cache := seededCache(t, "https://gateway", false, chat)
-	swap(t, &inventoryFn, func(string, string, *http.Client) ([]any, []string, error) { panic("inventory") })
-	swap(t, &dialectAutoFn, func(_, _, _ string) (string, string, int) { return "unusable", "no metadata", 0 })
+	swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) { panic("inventory") })
+	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", "no metadata", 0 })
 	calls := 0
-	swap(t, &dialectOfFn, func(_, _, _ string, bounded bool) (string, string, int) {
+	swap(t, &dialectOfFn, func(_ context.Context, _, _, _ string, bounded bool) (string, string, int) {
 		calls++
 		return "anthropic", "", 200
 	})
@@ -745,7 +749,10 @@ func TestSelectedModelMapIsClassifiedAndForwarded(t *testing.T) { // test_select
 		raw, _ := json.Marshal(c.mapping)
 		stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway", "CCMORPH_MODEL_MAP": string(raw)})
 		var required string
-		swap(t, &classifyFn, func(_, _, _, req string, _ bool) ([]Row, error) { required = req; return []Row{row("anthropic")}, nil })
+		swap(t, &classifyFn, func(_ context.Context, _, _, _, req string, _ bool) ([]Row, error) {
+			required = req
+			return []Row{row("anthropic")}, nil
+		})
 		var gotMap map[string]any
 		swap(t, &frontDirectlyFn, func(_ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, m map[string]any) int {
 			gotMap = m
@@ -799,7 +806,10 @@ func TestNativeLaunchRejectsMappedChatBeforeUpstreamPost(t *testing.T) { // test
 			stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": upstream, "CCMORPH_MODEL_MAP": string(raw)})
 			swap(t, &profileDirs, dir)
 			var required string
-			swap(t, &classifyFn, func(_, _, _, req string, _ bool) ([]Row, error) { required = req; return []Row{row("anthropic")}, nil })
+			swap(t, &classifyFn, func(_ context.Context, _, _, _, req string, _ bool) ([]Row, error) {
+				required = req
+				return []Row{row("anthropic")}, nil
+			})
 			edge := portOutsideTheEphemeralPool(t)
 			swap(t, &freePortFn, func() (int, error) { return edge, nil })
 			swap(t, &exitFn, func(int) { runtime.Goexit() })
@@ -823,7 +833,7 @@ func TestNativeLaunchRejectsMappedChatBeforeUpstreamPost(t *testing.T) { // test
 			if !ready {
 				t.Fatal("the native edge never served")
 			}
-			if d, _, _ := dialectAuto(upstream, "k", "m"); d != "anthropic" {
+			if d, _, _ := dialectAuto(context.Background(), upstream, "k", "m"); d != "anthropic" {
 				t.Fatalf("dialect %q", d)
 			}
 			send := func(model, path string) (int, map[string]any) {
@@ -880,8 +890,8 @@ func TestCachedNativeMainNeedsNoTranslator(t *testing.T) { // test_cached_native
 		"thinking_probe": thinkingProbeVersion, "rows": []any{rowJSON(row("anthropic"))}})
 	swap(t, &profileDirs, dir)
 	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway"})
-	swap(t, &inventoryFn, func(string, string, *http.Client) ([]any, []string, error) { panic("network") })
-	swap(t, &dialectAutoFn, func(_, _, _ string) (string, string, int) { panic("probe") })
+	swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) { panic("network") })
+	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { panic("probe") })
 	swap(t, &freePortFn, func() (int, error) { panic("translator state") })
 	upstream := ""
 	swap(t, &frontDirectlyFn, func(_ *cliArgs, up, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
@@ -901,10 +911,10 @@ func TestAModelMustBeNamedWhenTheGatewayOffersNoList(t *testing.T) { // issue #3
 	os.MkdirAll(filepath.Join(dir, ".adapter-cache"), 0o755)
 	swap(t, &profileDirs, dir)
 	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway"})
-	swap(t, &inventoryFn, func(string, string, *http.Client) ([]any, []string, error) {
+	swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) {
 		return nil, nil, refusingStatus{404}
 	})
-	swap(t, &dialectAutoFn, func(_, _, _ string) (string, string, int) { panic("no probe can name a model") })
+	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { panic("no probe can name a model") })
 	swap(t, &frontDirectlyFn, func(_ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
 		panic("nothing is served")
 	})
@@ -930,7 +940,7 @@ func TestAutoLaunchWithNoModelAndNoKnownProtocolNamesTheFixIssue862(t *testing.T
 	os.MkdirAll(filepath.Join(dir, ".adapter-cache"), 0o755)
 	swap(t, &profileDirs, dir)
 	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway"})
-	swap(t, &classifyFn, func(_, _, _, _ string, _ bool) ([]Row, error) { return nil, nil })
+	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) { return nil, nil })
 	swap(t, &frontDirectlyFn, func(_ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
 		panic("nothing is served")
 	})
@@ -962,17 +972,17 @@ func TestARefusedListingNamesItsTrueCause(t *testing.T) { // issues #357, #374
 		setup func(t *testing.T) func() int
 	}{
 		{"no model named", []string{"demo", "--auto"}, func(t *testing.T) func() int {
-			swap(t, &inventoryFn, func(string, string, *http.Client) ([]any, []string, error) {
+			swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) {
 				return nil, nil, refusingStatus{401}
 			})
 			return func() int { return 0 }
 		}},
 		{"a model is named", []string{"demo", "--auto", "--model", "m"}, func(t *testing.T) func() int {
-			swap(t, &dialectAutoFn, func(_, _, _ string) (string, string, int) {
+			swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) {
 				return "unusable", noInference + ": HTTP Error 401", 401
 			})
 			calls := 0
-			swap(t, &dialectOfFn, func(_, _, _ string, _ bool) (string, string, int) {
+			swap(t, &dialectOfFn, func(_ context.Context, _, _, _ string, _ bool) (string, string, int) {
 				calls++
 				return "unusable", "HTTP Error 401", 401
 			})
@@ -1024,7 +1034,7 @@ func TestAWarmCacheIsNotAModelChoice(t *testing.T) { // issue #357
 	cache := filepath.Join(dir, ".adapter-cache", hashHex("https://gateway")[:16]+".json")
 	os.WriteFile(cache, []byte(`{"endpoint":"https://gateway","anthropic_path":"/v1/messages","thinking_probe":2,`+
 		`"rows":[{"model":"delta-1","dialect":"anthropic","note":"","cap":null,"nothink":false,"id_recycle":false,"status":200}]}`), 0o600)
-	swap(t, &inventoryFn, func(string, string, *http.Client) ([]any, []string, error) {
+	swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) {
 		return nil, nil, refusingStatus{404}
 	})
 	served := false
@@ -1258,38 +1268,30 @@ func TestAnUnimplementedPathIsNotARefusalOfEveryDialect(t *testing.T) { // issue
 }
 
 func TestOnlyTheDirectRouteRetriesInTheShim(t *testing.T) { // test_only_the_direct_route_retries_in_the_shim
-	// The in-process shim takes the same Options; the spawned hooks build shows the argv.
-	cmd := spawnedDirect(t, map[string]string{"CCMORPH_SHIM_HOOKS": "/stable/hooks.py"}, false)
-	if !slices.Contains(cmd.Args, "--retry-transport") {
-		t.Fatalf("argv %v", cmd.Args)
+	// The in-process shim takes the same Options: the direct route retries transport.
+	opts, _ := spawnedDirect(t, map[string]string{"CCMORPH_USER_AGENT": "ua/{version}"}, false)
+	if !opts.RetryTransport {
+		t.Fatalf("direct route shim options lack RetryTransport: %+v", opts)
 	}
 }
 
 func TestDirectRouteHandsProfileKeysToTheShimEnv(t *testing.T) { // test_the_direct_route_hands_profile_keys_to_the_shim_env
-	extras := map[string]string{"CCMORPH_SHIM_HOOKS": "/stable/hooks.py", "CCMORPH_USER_AGENT": "ua/{version}"}
+	extras := map[string]string{"CCMORPH_USER_AGENT": "ua/{version}"}
 	// The identifier opt-in is a plain bool on the direct route (#480): on,
 	// the shim re-identifies the device; off, it forwards the client's
 	// metadata as sent. Every assertion runs for both values: a regression
-	// that dropped the extras or the hooks binary only while the opt-in is
-	// off must fail here too, not just for the last invocation.
+	// that dropped the extras only while the opt-in is off must fail here
+	// too, not just for the last invocation.
 	for _, randomDeviceID := range []bool{false, true} {
-		cmd := spawnedDirect(t, extras, randomDeviceID)
-		if slices.Contains(cmd.Args, "--random-device-id") != randomDeviceID {
-			t.Errorf("opt-in %v: --random-device-id in argv = %v", randomDeviceID, !randomDeviceID)
+		opts, env := spawnedDirect(t, extras, randomDeviceID)
+		if opts.RandomDeviceID != randomDeviceID {
+			t.Errorf("opt-in %v: shim RandomDeviceID = %v", randomDeviceID, opts.RandomDeviceID)
 		}
-		env := strings.Join(cmd.Env, "\n")
-		for _, want := range []string{"CCMORPH_SHIM_HOOKS=/stable/hooks.py", "CCMORPH_USER_AGENT=ua/{version}"} {
-			if !strings.Contains(env, want) {
-				t.Errorf("opt-in %v: shim env lacks %s", randomDeviceID, want)
-			}
+		if env["CCMORPH_USER_AGENT"] != "ua/{version}" {
+			t.Errorf("opt-in %v: shim env lacks CCMORPH_USER_AGENT=ua/{version}: %v", randomDeviceID, env)
 		}
-		for _, flag := range []string{"--repair-tool-references", "--affinity-header"} {
-			if slices.Contains(cmd.Args, flag) {
-				t.Errorf("opt-in %v: new shim flag %s", randomDeviceID, flag)
-			}
-		}
-		if cmd.Path != "/stable/hooks.py" {
-			t.Errorf("opt-in %v: ran %s, not the profile's hooks build", randomDeviceID, cmd.Path)
+		if !strings.Contains(env["CCMORPH_MODEL_ROUTE"], `"models_url":"https://gateway/v1/models"`) {
+			t.Errorf("opt-in %v: route lacks the gateway's model list: %v", randomDeviceID, env["CCMORPH_MODEL_ROUTE"])
 		}
 	}
 }
@@ -1303,7 +1305,7 @@ func TestDirectRouteReadinessNeedsNoModelList(t *testing.T) { // issue #357
 	var once sync.Once
 	shut := func() { once.Do(func() { close(done) }) }
 	swap(t, &freePortFn, func() (int, error) { return 45999, nil })
-	swap(t, &spawnShim, func(c *exec.Cmd) (*proc, error) {
+	swap(t, &startShimFn, func(o shim.Options, env map[string]string) (*proc, error) {
 		return &proc{done: done, stop: shut}, nil // a shim that stays up until told
 	})
 	swap(t, &servingFn, func(port int, key string) bool {
@@ -1315,7 +1317,7 @@ func TestDirectRouteReadinessNeedsNoModelList(t *testing.T) { // issue #357
 	stdio := captureStdio(t)
 	code, did := exits(t, func() {
 		frontDirectly(&cliArgs{profile: "demo", reserved: -1}, "https://gateway", "k", "id",
-			[]Row{row("anthropic")}, map[string]string{"CCMORPH_SHIM_HOOKS": "/stable/hooks.py"}, false, nil)
+			[]Row{row("anthropic")}, map[string]string{"CCMORPH_USER_AGENT": "ua/{version}"}, false, nil)
 	})
 	if !did || code != 1 { // the fake shim's exit must be what stops the loop
 		t.Fatalf("frontDirectly = (%d, exited=%v); the fake shim's exit must end it", code, did)
@@ -1328,19 +1330,24 @@ func TestDirectRouteReadinessNeedsNoModelList(t *testing.T) { // issue #357
 	}
 }
 
-// spawnedDirect records the command frontDirectly would run, then abandons it.
-func spawnedDirect(t *testing.T, extras map[string]string, randomDeviceID bool) *exec.Cmd {
+// spawnedDirect records the options and env frontDirectly would start the shim
+// with, then abandons it.
+func spawnedDirect(t *testing.T, extras map[string]string, randomDeviceID bool) (shim.Options, map[string]string) {
 	t.Helper()
-	var got *exec.Cmd
-	swap(t, &spawnShim, func(c *exec.Cmd) (*proc, error) { got = c; return nil, fmt.Errorf("abandoned") })
+	var gotOpts shim.Options
+	var gotEnv map[string]string
+	swap(t, &startShimFn, func(o shim.Options, env map[string]string) (*proc, error) {
+		gotOpts, gotEnv = o, env
+		return nil, fmt.Errorf("abandoned")
+	})
 	swap(t, &freePortFn, func() (int, error) { return 45999, nil })
 	exits(t, func() {
 		frontDirectly(&cliArgs{profile: "demo", reserved: -1}, "https://gateway", "k", "id", []Row{row("anthropic")}, extras, randomDeviceID, nil)
 	})
-	if got == nil {
-		t.Fatal("the shim was never spawned")
+	if gotEnv == nil {
+		t.Fatal("the shim was never started")
 	}
-	return got
+	return gotOpts, gotEnv
 }
 
 // --- #480: the shim launch ritual, spelled once for both paths -------------------
@@ -1436,17 +1443,17 @@ func TestLaunchShimOwnsTheOrderAndTheEnv(t *testing.T) {
 	a := &cliArgs{profile: "demo", reserved: -1, port: &port, token: "tok", inboundToken: true}
 	done := make(chan struct{})
 	shimProc := &proc{done: done}
-	var spawned *exec.Cmd
-	swap(t, &spawnShim, func(c *exec.Cmd) (*proc, error) {
+	var startedOpts shim.Options
+	var startedEnv map[string]string
+	swap(t, &startShimFn, func(o shim.Options, env map[string]string) (*proc, error) {
 		steps = append(steps, "start")
-		spawned = c
+		startedOpts, startedEnv = o, env
 		return shimProc, nil
 	})
 	stdio := captureStdio(t)
 	var shimSlot atomic.Pointer[proc]
 	code, did := exits(t, func() {
 		launchShim(a, shimLaunch{
-			bin:    "/stable/hooks.py",
 			opts:   shim.Options{Port: port},
 			route:  map[string]any{"profile": "demo"},
 			extras: map[string]string{"CCMORPH_USER_AGENT": "ua"},
@@ -1473,18 +1480,22 @@ func TestLaunchShimOwnsTheOrderAndTheEnv(t *testing.T) {
 	if want := []string{"before", "start", "probe", "shutdown"}; !slices.Equal(steps, want) {
 		t.Fatalf("ritual order = %v, want %v", steps, want)
 	}
-	if spawned == nil {
-		t.Fatal("the shim was never spawned")
+	if startedEnv == nil {
+		t.Fatal("the shim was never started")
 	}
-	env := strings.Join(spawned.Env, "\n")
-	for _, want := range []string{
-		`CCMORPH_MODEL_ROUTE={"profile":"demo"}`,
-		"CCMORPH_USER_AGENT=ua",
-		"CCMORPH_INBOUND=",
+	if startedOpts.Port != port {
+		t.Errorf("shim started with port %d, want %d", startedOpts.Port, port)
+	}
+	for k, want := range map[string]string{
+		"CCMORPH_MODEL_ROUTE": `{"profile":"demo"}`,
+		"CCMORPH_USER_AGENT":  "ua",
 	} {
-		if !strings.Contains(env, want) {
-			t.Errorf("the shim env lacks %q", want)
+		if startedEnv[k] != want {
+			t.Errorf("the shim env %s = %q, want %q", k, startedEnv[k], want)
 		}
+	}
+	if _, ok := startedEnv["CCMORPH_INBOUND"]; !ok {
+		t.Error("the shim env lacks CCMORPH_INBOUND")
 	}
 	if shimSlot.Load() != shimProc {
 		t.Error("the started shim was not handed to the caller's shutdown")
@@ -1515,11 +1526,11 @@ func TestCredentialIsNeverForwardedAcrossARedirect(t *testing.T) { // test_crede
 	}))
 	defer bounce.Close()
 
-	if _, _, err := inventoryListing(bounce.URL, "SECRET-KEY", nil); err == nil {
+	if _, _, err := inventoryListing(context.Background(), bounce.URL, "SECRET-KEY", nil); err == nil {
 		t.Error("a cross-origin redirect was followed")
 	}
 	// A refused redirect reads as a transport error: indeterminate, never cached.
-	status, _ := postImpl(bounce.URL+"/v1/messages", map[string]any{}, map[string]string{"x-api-key": "SECRET-KEY"})
+	status, _ := postImpl(context.Background(), bounce.URL+"/v1/messages", map[string]any{}, map[string]string{"x-api-key": "SECRET-KEY"})
 	if status != 0 || !indeterminate(status) {
 		t.Errorf("status %d", status)
 	}
@@ -1541,7 +1552,7 @@ func TestCredentialIsNeverForwardedAcrossARedirect(t *testing.T) { // test_crede
 		jsonReply(w, map[string]any{"data": []any{map[string]any{"id": "same-origin-ok"}}})
 	}))
 	defer same.Close()
-	if _, ids, err := inventoryListing(same.URL, "k", nil); err != nil || !reflect.DeepEqual(ids, []string{"same-origin-ok"}) {
+	if _, ids, err := inventoryListing(context.Background(), same.URL, "k", nil); err != nil || !reflect.DeepEqual(ids, []string{"same-origin-ok"}) {
 		t.Fatalf("same-origin redirect: %v %v", ids, err)
 	}
 }
@@ -1893,7 +1904,7 @@ func TestInventoryListingRejectsRepliesThatAreNotListings(t *testing.T) {
 				io.WriteString(w, tc.body)
 			}))
 			defer srv.Close()
-			data, ids, err := inventoryListing(srv.URL, "k", nil)
+			data, ids, err := inventoryListing(context.Background(), srv.URL, "k", nil)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("reply %s read as a listing: data %v, ids %v, want an error", tc.body, data, ids)
@@ -1926,7 +1937,7 @@ func TestLoopbackInventoryBypassesAmbientProxy(t *testing.T) { // InventoryLoopb
 	proxy, hits := decoy(t)
 	t.Setenv("http_proxy", proxy)
 	t.Setenv("HTTP_PROXY", proxy)
-	_, ids, err := inventoryListing(inventoryFixture(t), "k", loopback)
+	_, ids, err := inventoryListing(context.Background(), inventoryFixture(t), "k", loopback)
 	if err != nil || !reflect.DeepEqual(ids, []string{"m1"}) || hits() != 0 {
 		t.Fatalf("ids %v err %v proxy hits %d", ids, err, hits())
 	}
@@ -1940,17 +1951,17 @@ func TestEnsureConfigPollBypassesAmbientProxy(t *testing.T) { // InventoryLoopba
 	conf := filepath.Join(t.TempDir(), "config.json")
 	writeFile(t, conf, "old", 0o600)
 	up, key := "http://gateway.invalid", "k"
-	swap(t, &inventoryFn, func(b, k string, c *http.Client) ([]any, []string, error) {
+	swap(t, &inventoryFn, func(ctx context.Context, b, k string, c *http.Client) ([]any, []string, error) {
 		if b == up {
 			return nil, []string{"m1"}, nil
 		}
-		return inventoryListing(b, k, c)
+		return inventoryDirect(ctx, b, k, c)
 	})
-	swap(t, &classifyFn, func(_, _, _, _ string, _ bool) ([]Row, error) { return nil, nil })
+	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) { return nil, nil })
 	port, _ := strconv.Atoi(translator[strings.LastIndex(translator, ":")+1:])
 	identity := hashHex("[" + q(up) + ", " + q(key) + "]")
 	a := &cliArgs{profile: "p", ensureConfig: conf, ensurePort: port, ensureIdentity: identity}
-	if got := ensureConfig(a, "m1", up, key, identity, "", "", "", map[string]string{}); got != 0 {
+	if got := ensureConfig(a, "m1", up, key, identity, "", "", map[string]string{}); got != 0 {
 		t.Fatalf("ensureConfig = %d", got)
 	}
 	b, _ := os.ReadFile(conf)
@@ -1979,7 +1990,7 @@ func TestLoopbackInventoryRefusesCrossOriginRedirect(t *testing.T) { // Inventor
 		http.Redirect(w, r, other.URL+"/v1/models", http.StatusFound)
 	}))
 	defer redir.Close()
-	if _, _, err := inventoryListing(redir.URL, "k", loopback); err == nil {
+	if _, _, err := inventoryListing(context.Background(), redir.URL, "k", loopback); err == nil {
 		t.Error("LOOPBACK followed a cross-origin redirect")
 	}
 	mu.Lock()
@@ -2026,13 +2037,13 @@ func TestTranslatorOverrideStartsStubWithConfigJSON(t *testing.T) {
 	ports := 45980
 	swap(t, &freePortFn, func() (int, error) { ports++; return ports, nil })
 	var (
-		gotEnv  []string
+		gotEnv  map[string]string
 		rawArgs []byte
 		rawConf []byte
 		readErr error
 	)
-	swap(t, &spawnShim, func(c *exec.Cmd) (*proc, error) {
-		gotEnv = c.Env
+	swap(t, &startShimFn, func(o shim.Options, env map[string]string) (*proc, error) {
+		gotEnv = env
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
 			if _, err := os.Stat(seenDone); err == nil {
@@ -2051,7 +2062,7 @@ func TestTranslatorOverrideStartsStubWithConfigJSON(t *testing.T) {
 	captureStdio(t)
 	exits(t, func() {
 		serve(&cliArgs{profile: "demo", reserved: -1}, rows, "", "https://gateway", "k", "id", "",
-			"/stable/hooks.py", map[string]string{"CCMORPH_SHIM_HOOKS": "/stable/hooks.py"}, map[string]string{}, nil)
+			map[string]string{"CCMORPH_USER_AGENT": "ua/{version}"}, map[string]string{}, nil)
 	})
 	var argv []string
 	if s := strings.TrimSpace(string(rawArgs)); s != "" {
@@ -2067,7 +2078,7 @@ func TestTranslatorOverrideStartsStubWithConfigJSON(t *testing.T) {
 	if cfg.APIKey != "k" || cfg.Upstream != "https://gateway" || len(cfg.Models) != 2 {
 		t.Fatalf("unexpected captured config: %+v", cfg)
 	}
-	if envText := strings.Join(gotEnv, "\n"); strings.Contains(envText, "CCMORPH_TRANSLATOR_CHAT_MODELS") {
+	if envText := strings.Join(kvs(gotEnv), "\n"); strings.Contains(envText, "CCMORPH_TRANSLATOR_CHAT_MODELS") {
 		t.Fatalf("shim env still carries chat models file wiring: %s", envText)
 	}
 }
@@ -2076,19 +2087,19 @@ func TestEnsureConfigRollbackOnFailure(t *testing.T) {
 	conf := filepath.Join(t.TempDir(), "config.json")
 	writeFile(t, conf, `{"port":1}`+"\n", 0o600)
 	writeFile(t, activeRowsFile(conf), `[{"model":"prev","dialect":"chat","status":200}]`, 0o600)
-	swap(t, &inventoryFn, func(base, _ string, _ *http.Client) ([]any, []string, error) {
+	swap(t, &inventoryFn, func(_ context.Context, base, _ string, _ *http.Client) ([]any, []string, error) {
 		if base != "https://gw" {
 			return nil, nil, fmt.Errorf("translator unreachable")
 		}
 		return nil, []string{"m-chat"}, nil
 	})
-	swap(t, &classifyFn, func(_, _, _, req string, _ bool) ([]Row, error) {
+	swap(t, &classifyFn, func(_ context.Context, _, _, _, req string, _ bool) ([]Row, error) {
 		return []Row{{Model: req, Dialect: "chat", Status: 200}}, nil
 	})
 	captureStdio(t)
 	if code, did := exits(t, func() {
 		ensureConfig(&cliArgs{ensureConfig: conf, ensurePort: 45999, ensureIdentity: "id"},
-			"m-chat", "https://gw", "k", "id", "", "", "", nil)
+			"m-chat", "https://gw", "k", "id", "", "", nil)
 	}); !did || code != 1 {
 		t.Fatalf("ensureConfig exited %d (exited %v), want 1", code, did)
 	}
@@ -2158,7 +2169,7 @@ func TestAutoLaunchWithoutModelIsBoundedBySelectDeadline(t *testing.T) {
 	swap(t, &selectTimeout, 50*time.Millisecond)
 	stalled := make(chan struct{})
 	done := make(chan struct{})
-	swap(t, &classifyFn, func(_, _, _, _ string, _ bool) ([]Row, error) {
+	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) {
 		<-stalled
 		runtime.Goexit() // a real deadline exits the entire process
 		return nil, nil
@@ -2219,7 +2230,7 @@ func TestPrintConfigNeverPrintsTheProxyPassword(t *testing.T) {
 			}
 			t.Cleanup(func() { os.RemoveAll(state) })
 			t.Setenv("TMPDIR", state)
-			swap(t, &classifyFn, func(_, _, _, _ string, _ bool) ([]Row, error) { return []Row{row("anthropic")}, nil })
+			swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) { return []Row{row("anthropic")}, nil })
 			swap(t, &freePortFn, func() (int, error) { return 1234, nil })
 			output := captureStdio(t)
 			if got := Main([]string{"demo", "--auto", "--print-config"}); got != 0 {
@@ -2262,7 +2273,7 @@ func TestRecyclesToolIDsNonStringIDsAnswerFalse(t *testing.T) {
 				}})
 			}))
 			t.Cleanup(srv.Close)
-			if recyclesToolIDs(srv.URL, "k", "m") {
+			if recyclesToolIDs(context.Background(), srv.URL, "k", "m") {
 				t.Fatal("a non-string tool id must answer false")
 			}
 		})
@@ -2288,7 +2299,7 @@ func TestPrintConfigPrintsDespiteAProbeFailure(t *testing.T) { // test_print_con
 	cache := filepath.Join(dir, ".adapter-cache", hashHex("https://gateway")[:16]+".json")
 	swap(t, &profileDirs, dir)
 	t.Setenv("TMPDIR", t.TempDir())
-	swap(t, &classifyFn, func(_, _, _, _ string, _ bool) ([]Row, error) {
+	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) {
 		return nil, fmt.Errorf("Get %q: proxyconnect tcp: dial tcp 127.0.0.1:8118: connect: connection refused", "https://gateway/v1/models")
 	})
 	swap(t, &freePortFn, func() (int, error) { return 1234, nil })
@@ -2417,7 +2428,7 @@ func TestPrintConfigStillRefusesAnEndpointWithNothingUsable(t *testing.T) { // G
 	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "abc123", "ANTHROPIC_BASE_URL": "https://gateway"})
 	swap(t, &profileDirs, t.TempDir())
 	t.Setenv("TMPDIR", t.TempDir())
-	swap(t, &classifyFn, func(_, _, _, _ string, _ bool) ([]Row, error) { return []Row{row("unusable")}, nil })
+	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) { return []Row{row("unusable")}, nil })
 	swap(t, &freePortFn, func() (int, error) { return 1234, nil })
 	output := captureStdio(t)
 	code, died := exits(t, func() { Main([]string{"demo", "--print-config"}) })
