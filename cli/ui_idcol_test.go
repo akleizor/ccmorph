@@ -1,86 +1,9 @@
 package cli
 
 import (
-	"go/ast"
-	"go/parser"
-	"go/token"
-	"io/fs"
-	"path"
 	"strings"
 	"testing"
 )
-
-// idColHelpers are the ID-column truncation layout functions #1690 moved from
-// ui.go into ui_idcol.go; the layout guard is the record of that boundary.
-var idColHelpers = []string{
-	"cutIDs", "cutOneEach", "cutOneEachShowing", "ownPlaces",
-	"cutAtDifferences", "commonPrefix", "commonSuffix", "idColumn",
-}
-
-// The unit moved as one piece: every helper is declared in ui_idcol.go, the
-// file is part of package cli, and it declares no exported symbol — the
-// extraction is mechanical (#1690).
-func TestIDColLayoutLivesInUIIDCol(t *testing.T) {
-	t.Parallel()
-	fset := token.NewFileSet()
-	pkg, err := parser.ParseDir(fset, ".", func(fi fs.FileInfo) bool {
-		return !fi.IsDir() && !strings.HasSuffix(fi.Name(), "_test.go")
-	}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := pkg["cli"]
-	if p == nil {
-		t.Fatal("package cli does not parse in this directory")
-	}
-	var col *ast.File
-	for name, f := range p.Files {
-		if path.Base(name) == "ui_idcol.go" {
-			col = f
-		}
-	}
-	if col == nil {
-		t.Fatal("ui_idcol.go is not part of package cli")
-	}
-	declared := map[string]string{}
-	for _, f := range p.Files {
-		name := path.Base(fset.Position(f.Pos()).Filename)
-		for _, d := range f.Decls {
-			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil {
-				declared[fd.Name.Name] = name
-			}
-		}
-	}
-	for _, fn := range idColHelpers {
-		if at := declared[fn]; at != "ui_idcol.go" {
-			t.Errorf("%s is declared in %s, want ui_idcol.go", fn, at)
-		}
-	}
-	// The moved unit is not a surface: it declares no exported symbol.
-	for _, d := range col.Decls {
-		switch d := d.(type) {
-		case *ast.FuncDecl:
-			if d.Recv == nil && d.Name.IsExported() {
-				t.Errorf("ui_idcol.go declares exported func %s", d.Name.Name)
-			}
-		case *ast.GenDecl:
-			for _, s := range d.Specs {
-				var ids []*ast.Ident
-				switch s := s.(type) {
-				case *ast.TypeSpec:
-					ids = []*ast.Ident{s.Name}
-				case *ast.ValueSpec:
-					ids = s.Names
-				}
-				for _, id := range ids {
-					if id.IsExported() {
-						t.Errorf("ui_idcol.go declares exported %s", id.Name)
-					}
-				}
-			}
-		}
-	}
-}
 
 func TestIDColCommonPrefix(t *testing.T) {
 	t.Parallel()

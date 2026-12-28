@@ -138,7 +138,7 @@ is the one binary every launch, install and zsh caller runs;
 the CLI calls `ctxwindow/` directly for context discovery and resolution;
 `ccmorph-core shim` is the standalone stock shim, for a script that runs it directly.
 The install is recognized by its `libexec/`: the command finds it beside itself.
-No Python runs in the core or the usage export: `python3` is needed only by the Remote Control launcher in `addons/remote-control/`. `share/` holds data (
+No Python runs in the core or the usage export; the Remote Control launcher and supervisor are the compiled `ccmorph-core` (`rc`, `rc-hosts`). `share/` holds data (
 `model-catalogue.json`, `window-sources.json`) and `usage-export`, a POSIX sh script that execs `ccmorph-core usage-export`.
 `CCMORPH_LIB_DIR` still names the `lib/` beside it: the anchor every caller and
 older release spells, kept empty by the installer.
@@ -230,40 +230,10 @@ The state root is `$CCMORPH_STATE_DIR`, else `$XDG_CONFIG_HOME/ccmorph`, else
 root**, not a sibling of `~/.claude`. Both overrides therefore mean what they
 say: every reader — launcher, adapter, and context resolver — derives the
 profile directory from the same root. Overrides select a location; changing one
-after migration does not move an existing state tree. A hardcoded
-`~/.claude-profiles` silently ignored both, which is
-the same class of bug the state/code split in `ccmorph.sh`'s header exists to
-prevent: a host that set `XDG_CONFIG_HOME` got its confs in one place and its
-profile homes in another, and the two disagreed about which machine they were on.
+later does not move an existing state tree.
 
-**The rename runs itself, once, and is conservative in every direction.**
-`_ccm_migrate_profile_home` runs inside `_ccm_secure_dirs`, so it is on both the
-install path and the ordinary CLI path — a host that never reinstalls migrates on
-next use. It holds an exclusive `flock` on a lock file in the state root, so two
-concurrent launches cannot both move the same directory. Its rules:
-
-- **Rename, never copy.** `os.rename` moves the inode, so credentials are not
-  duplicated on disk, modes survive without a chmod pass, and inner symlinks
-  (each profile's links into the shared harness) are preserved rather
-  than dereferenced. A cross-device rename fails loudly instead of degrading into
-  a copy.
-- **The legacy path becomes a compatibility symlink** to the new location. A
-  Claude Code session already running holds `CLAUDE_CONFIG_DIR` as an absolute
-  path; without the link, a live session's writes would land in a directory that
-  no longer exists. External tools reading the old path keep working too. If the
-  symlink cannot be created, the rename is rolled back — a moved directory with
-  no way back to its old name is worse than not moving.
-- **Collisions refuse.** Two real directories, a non-directory at either end, or
-  a legacy symlink pointing somewhere other than the target: nothing is moved,
-  merged, or overwritten. Merging two profile homes would silently mix identities.
-- **Already-migrated and fresh installs are no-ops**, checked before spawning an
-  interpreter or taking the lock: a legacy symlink already resolving to the target
-  returns immediately, and a host with no legacy path never gains one.
-- **`ccmorph doctor` stays read-only**, so it does not migrate. It falls back to
-  reading the legacy path when the new one does not yet exist, so diagnostics on a
-  pre-migration host still describe the profiles that are actually there.
-
-Unaffected: native `~/.claude` and the shared harness layer symlinked into it.
+Fresh installs create only the profile root, with no legacy compatibility link.
+Native `~/.claude` and the shared harness layer symlinked into it are untouched.
 Each profile's secure storage follows its own `CLAUDE_CONFIG_DIR` (§2).
 Uninstall retains profile state, as before.
 
@@ -1020,7 +990,7 @@ already holds fails the whole export before anything is written, naming the fold
 exactly like a malformed receipt **[test]** — one `YYYY-MM-DD.jsonl` per local-time day,
 and a `ccusage.json` that prices a billed or estimated cost as is and leaves every other
 turn to ccusage's own list prices. It runs no Python, starts no service, and reads no
-transcript and no credential. It reads the store through `shim.ReadUsageReceipts`, the reader the report and quota use, keys a response with `util.ResponseKey` and prices it with quota's `priceOf`, so a turn is one turn, and billed, estimated or unpriced the same way, in all three; `tests/go_helper_dedup_test.py` fails if the export or quota stops calling them. The export is stricter than quota on one point: a complete receipt it cannot place fails the whole export, where quota skips it. Each receipt's own `timestamp` decides
+transcript and no credential. It reads the store through `shim.ReadUsageReceipts`, the reader the report and quota use, keys a response with `util.ResponseKey` and prices it with quota's `priceOf`, so a turn is one turn, and billed, estimated or unpriced the same way, in all three. The export is stricter than quota on one point: a complete receipt it cannot place fails the whole export, where quota skips it. Each receipt's own `timestamp` decides
 its day and its range, never the file's mtime **[test]**, and the exported stamp is UTC
 milliseconds with a `Z`, the one spelling ccusage reads **[test]**. A turn the gateway
 billed exports that billed `cost` (`costSource: gateway`); a turn the shim priced itself
@@ -2197,8 +2167,8 @@ for life, so neither has the exposure. Each inference turn logs `asked=` and
 inference never dials: a decision error is a 502, and the transport refuses
 `api.anthropic.com/v1/messages` unless the account word applies. Event uploads
 (`/v1/code/sessions/<cse>/worker/events`) are slimmed for the phone, and
-rerouted bodies are made portable. On first start the edge adopts the CA the
-mitmproxy it replaced kept, so running sessions keep trusting it.
+rerouted bodies are made portable. On first start the edge makes its own CA
+under the bridge, kept across restarts so running sessions keep trusting it.
 
 One route, in order:
 

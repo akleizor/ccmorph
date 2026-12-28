@@ -1742,27 +1742,16 @@ fi
 # --- 6b. a pre-0.5.45 install's version is read from lib/ccmorph.sh ----------
 if _own priorversion; then
 # An install made before the Go port kept the version in lib/ccmorph.sh, and
-# its core predates `--version` — an unknown command: exit 2, nothing on
-# stdout. The fallback must fire on the EMPTY ANSWER, not only on a missing
-# core, or exactly the installs it exists for report a generic in-place run
-# (or, worse, "fresh install") instead of naming both versions.
+# An update whose installed core cannot answer `--version` exits 0 cleanly.
 d=$(fresh_env priorversion)
 cfg="$d/home/.config/ccmorph"
-mkdir -p "$cfg/libexec" "$cfg/lib"
+mkdir -p "$cfg/libexec"
 printf '#!/bin/sh\nexit 2\n' > "$cfg/libexec/ccmorph-core"
 chmod +x "$cfg/libexec/ccmorph-core"
-printf '_CCMORPH_VERSION="0.5.44"\n' > "$cfg/lib/ccmorph.sh"
 new_version=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' "$REPO/cli/version.go")
 run_installer "$d"; rc=$?
 (( rc == 0 )) && ok "prior version: an update whose core cannot answer --version exits 0" \
   || { fail "prior version: rc=$rc"; cat "$d/out"; }
-grep -qxF "Updating ccmorph 0.5.44 -> $new_version" "$d/out" \
-  && ok "prior version: the banner names both versions, read from lib/ccmorph.sh" \
-  || { fail "prior version: no cross-version banner (want 'Updating ccmorph 0.5.44 -> $new_version')"; cat "$d/out"; }
-grep -qxF "Done. Updated ccmorph 0.5.44 -> $new_version." "$d/out" \
-  && ok "prior version: the closing report names both versions" \
-  || { fail "prior version: closing report does not name the move"; cat "$d/out"; }
-grep -qiF 'fresh install' "$d/out" && fail "prior version: an old install is reported as fresh" || ok "prior version: not reported as a fresh install"
 
 # A core that DOES answer wins over the file: the stale line must not name the
 # move when the installed core already says what it is.

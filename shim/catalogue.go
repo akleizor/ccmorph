@@ -357,7 +357,7 @@ func newModelRoutes(raw string, client *http.Client) (*ModelRoutes, error) {
 		case string:
 			port = p
 		}
-		r.command = append(adapterCommand(spec.Adapter), spec.AdapterArgs...)
+		r.command = append([]string{spec.Adapter}, spec.AdapterArgs...)
 		r.command = append(r.command, spec.Profile, "--ensure-config", spec.Config,
 			"--ensure-port", port, "--ensure-identity", spec.Identity)
 		r.adapter = spec.Adapter
@@ -375,15 +375,6 @@ func newModelRoutes(raw string, client *http.Client) (*ModelRoutes, error) {
 		}
 	}
 	return r, nil
-}
-
-// adapterCommand runs the adapter the way its shebang would; an adapter that is
-// not executable is a script for python3.
-func adapterCommand(adapter string) []string {
-	if paths.IsExecutable(adapter) {
-		return []string{adapter}
-	}
-	return []string{"python3", adapter}
 }
 
 // adapterIdentity records which file an adapter path resolves to: the

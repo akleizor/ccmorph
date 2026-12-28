@@ -132,10 +132,8 @@ func TestMainThreadPassesThroughUntouched(t *testing.T) {
 
 func TestPickedAgentGoesToItsProfile(t *testing.T) {
 	p, c, first, gw, _ := harness(t)
-	if err := LeavePick(p.Dir, "s1", "  write the report \n", Pick{Word: "ds", Model: "deepseek-v5"}); err != nil {
-		t.Fatal(err)
-	}
-	send(t, c, "agent1", "write the report")
+	marked := stagePick(t, p.Dir, "s1", "write the report", Pick{Word: "ds", Model: "deepseek-v5"})
+	send(t, c, "agent1", marked)
 	got := <-gw
 	if got.path != "/gw/v1/messages" {
 		t.Fatalf("the target's base path is lost: %q", got.path)
@@ -169,28 +167,29 @@ func TestPickedAgentGoesToItsProfile(t *testing.T) {
 // request that names no session claims nothing.
 func TestAPickIsClaimedOnlyByItsSessionsAgent(t *testing.T) {
 	dir := t.TempDir()
-	body := []byte(`{"messages":[{"content":"Fix parse()"}]}`)
+	marked := map[string]string{}
 	for session, word := range map[string]string{"s1": "gw1", "s2": "gw2"} {
-		if err := LeavePick(dir, session, "Fix parse()", Pick{Word: word, Model: "m-" + word}); err != nil {
-			t.Fatal(err)
-		}
+		marked[session] = stagePick(t, dir, session, "Fix parse()", Pick{Word: word, Model: "m-" + word})
 	}
-	if p, ok := Claim(dir, "", "x", body, time.Now()); ok {
+	body := func(session string) []byte {
+		return []byte(`{"messages":[{"content":` + quote(marked[session]) + `}]}`)
+	}
+	if p, ok := Claim(dir, "", "x", body("s1"), time.Now()); ok {
 		t.Fatalf("a claim with no session bound %+v", p)
 	}
 	if HasPending(dir, "") {
 		t.Fatal("a pick with no session to name parked a request")
 	}
-	if p, ok := Claim(dir, "s3", "a3", body, time.Now()); ok {
+	if p, ok := Claim(dir, "s3", "a3", body("s1"), time.Now()); ok {
 		t.Fatalf("a foreign session's agent bound %+v", p)
 	}
-	if p, ok := Claim(dir, "s1", "a1", body, time.Now()); !ok || p.Word != "gw1" {
+	if p, ok := Claim(dir, "s1", "a1", body("s1"), time.Now()); !ok || p.Word != "gw1" {
 		t.Fatalf("session 1's agent bound %+v %v", p, ok)
 	}
-	if p, ok := Claim(dir, "s2", "a2", body, time.Now()); !ok || p.Word != "gw2" {
+	if p, ok := Claim(dir, "s2", "a2", body("s2"), time.Now()); !ok || p.Word != "gw2" {
 		t.Fatalf("session 2's agent bound %+v %v", p, ok)
 	}
-	if err := LeavePick(dir, "", "Fix parse()", Pick{Word: "gw"}); err == nil {
+	if err := LeaveMarkedPick(dir, "", NewPinMarker(), Pick{Word: "gw"}); err == nil {
 		t.Fatal("a pick with no session to name was left")
 	}
 }
@@ -231,14 +230,12 @@ func TestALoopbackTargetIsDialedDirectly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Close()
-	if err := LeavePick(p.Dir, "s1", "  write the report \n", Pick{Word: "ds", Model: "deepseek-v5"}); err != nil {
-		t.Fatal(err)
-	}
+	marked := stagePick(t, p.Dir, "s1", "write the report", Pick{Word: "ds", Model: "deepseek-v5"})
 
 	proxyURL, _ := url.Parse("http://127.0.0.1:" + itoa(p.Port()))
 	c := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
 	req, _ := http.NewRequest("POST", "http://api.anthropic.com/v1/messages?beta=true",
-		strings.NewReader(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"write the report"}]}`))
+		strings.NewReader(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":`+quote(marked)+`}]}`))
 	req.Header.Set(AgentHeader, "agent1")
 	req.Header.Set(SessionHeader, "s1")
 	resp, err := c.Do(req)
@@ -457,11 +454,8 @@ func TestACompressedAgentTurnInASessionIsClaimedAndStaysCompressed(t *testing.T)
 		t.Fatal(err)
 	}
 	defer p.Close()
-	const prompt = "Reply with ALPHA."
-	plain := `{"model":"claude-haiku-5-5","messages":[{"role":"user","content":"` + prompt + `"}]}`
-	if err := LeavePick(dir, "s1", prompt, Pick{Word: "gw", Model: "picked-model"}); err != nil {
-		t.Fatal(err)
-	}
+	marked := stagePick(t, dir, "s1", "Reply with ALPHA.", Pick{Word: "gw", Model: "picked-model"})
+	plain := `{"model":"claude-haiku-5-5","messages":[{"role":"user","content":` + quote(marked) + `}]}`
 	req, _ := http.NewRequest("POST", "http://127.0.0.1:"+itoa(p.Port())+"/v1/messages", bytes.NewReader(encodeBody([]byte(plain), gzipCoding)))
 	req.Header.Set("Content-Encoding", "gzip")
 	req.Header.Set(AgentHeader, "agent-1")
@@ -508,11 +502,8 @@ func TestStrictPickFailsClosedInsteadOfFallingBackToOrigin(t *testing.T) {
 	}
 	defer p.Close()
 
-	const prompt = "Strict review task"
-	if err := LeavePick(dir, "s1", prompt, Pick{Word: "gw", Model: "gemini-4-carbon", Strict: true}); err != nil {
-		t.Fatal(err)
-	}
-	plain := `{"model":"claude-opus-5-5","messages":[{"role":"user","content":"` + prompt + `"}]}`
+	marked := stagePick(t, dir, "s1", "Strict review task", Pick{Word: "gw", Model: "gemini-4-carbon", Strict: true})
+	plain := `{"model":"claude-opus-5-5","messages":[{"role":"user","content":` + quote(marked) + `}]}`
 	req, _ := http.NewRequest("POST", "http://127.0.0.1:"+itoa(p.Port())+"/v1/messages", strings.NewReader(plain))
 	req.Header.Set(AgentHeader, "strict-1")
 	req.Header.Set(SessionHeader, "s1")
@@ -565,9 +556,7 @@ func TestProxyForkStripsInheritedParentThinkingAcrossTurnsAndKeepsOwn(t *testing
 	}
 	defer p.Close()
 
-	if err := LeavePick(dir, "s1", "Review auth.go", Pick{Word: "kathy", Model: "claude-fable-5-2", Strict: true}); err != nil {
-		t.Fatal(err)
-	}
+	marked := stagePick(t, dir, "s1", "Review auth.go", Pick{Word: "kathy", Model: "claude-fable-5-2", Strict: true})
 	post := func(body string, want int) {
 		req, _ := http.NewRequest("POST", "http://127.0.0.1:"+itoa(p.Port())+"/v1/messages", strings.NewReader(body))
 		req.Header.Set(AgentHeader, "fork-a1")
@@ -579,9 +568,9 @@ func TestProxyForkStripsInheritedParentThinkingAcrossTurnsAndKeepsOwn(t *testing
 		resp.Body.Close()
 	}
 
-	turn1 := `{"model":"gemini-4-carbon","messages":[{"role":"user","content":"parent u0"},{"role":"assistant","content":[{"type":"thinking","thinking":"p","signature":"foreign-sig"},{"type":"redacted_thinking","data":"abc"},{"type":"text","text":"spawning"}]},{"role":"user","content":"STOP.\nDirective: Review auth.go"}]}`
+	turn1 := `{"model":"gemini-4-carbon","messages":[{"role":"user","content":"parent u0"},{"role":"assistant","content":[{"type":"thinking","thinking":"p","signature":"foreign-sig"},{"type":"redacted_thinking","data":"abc"},{"type":"text","text":"spawning"}]},{"role":"user","content":"STOP.\nDirective: ` + jsonEscapedContent(marked) + `"}]}`
 	post(turn1, http.StatusOK)
-	turn2 := `{"model":"gemini-4-carbon","messages":[{"role":"user","content":"parent u0"},{"role":"assistant","content":[{"type":"thinking","thinking":"p","signature":"foreign-sig"},{"type":"text","text":"spawning"}]},{"role":"user","content":"STOP.\nDirective: Review auth.go"},{"role":"assistant","content":[{"type":"thinking","thinking":"fork thought","signature":"own-fork-sig"},{"type":"text","text":"checking"}]},{"role":"user","content":"tool result"}]}`
+	turn2 := `{"model":"gemini-4-carbon","messages":[{"role":"user","content":"parent u0"},{"role":"assistant","content":[{"type":"thinking","thinking":"p","signature":"foreign-sig"},{"type":"text","text":"spawning"}]},{"role":"user","content":"STOP.\nDirective: ` + jsonEscapedContent(marked) + `"},{"role":"assistant","content":[{"type":"thinking","thinking":"fork thought","signature":"own-fork-sig"},{"type":"text","text":"checking"}]},{"role":"user","content":"tool result"}]}`
 	post(turn2, http.StatusOK)
 	post("not-json", http.StatusBadGateway)
 

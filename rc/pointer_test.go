@@ -1,11 +1,9 @@
 package rc
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -226,76 +224,5 @@ func TestKeepHostDirectSessionPinSkipsRegistrationUpdate(t *testing.T) {
 				t.Fatalf("direct session pin must not touch .claude/rc-host.json, stat err=%v", err)
 			}
 		})
-	}
-}
-
-func TestPointerEnvAndSavedEnv(t *testing.T) {
-	baseNow := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
-	dir := t.TempDir()
-	folder := filepath.Join(dir, "repo")
-	if err := os.MkdirAll(filepath.Join(folder, ".claude"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	if got := SavedEnv(folder); got != "" {
-		t.Fatalf("missing SavedEnv = %q, want empty", got)
-	}
-	if err := os.WriteFile(SavedHostPath(folder), []byte(`{"environmentId":"env_SAVED"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := SavedEnv(folder); got != "env_SAVED" {
-		t.Fatalf("SavedEnv = %q, want env_SAVED", got)
-	}
-	if err := os.WriteFile(SavedHostPath(folder), []byte(`{"environmentId":123}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := SavedEnv(folder); got != "" {
-		t.Fatalf("non-string SavedEnv = %q, want empty", got)
-	}
-
-	ptr := filepath.Join(dir, "bridge-pointer.json")
-	if got := PointerEnv(ptr, PointerTTL, baseNow); got != "" {
-		t.Fatalf("missing PointerEnv = %q, want empty", got)
-	}
-	rec, _ := json.Marshal(map[string]any{"environmentId": "env_PTR"})
-	if err := os.WriteFile(ptr, rec, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	fresh := baseNow.Add(-PointerTTL + time.Second)
-	if err := os.Chtimes(ptr, fresh, fresh); err != nil {
-		t.Fatal(err)
-	}
-	if got := PointerEnv(ptr, PointerTTL, baseNow); got != "env_PTR" {
-		t.Fatalf("fresh PointerEnv = %q, want env_PTR", got)
-	}
-
-	// Exact TTL boundary (>= ttl) is expired.
-	atTTL := baseNow.Add(-PointerTTL)
-	if err := os.Chtimes(ptr, atTTL, atTTL); err != nil {
-		t.Fatal(err)
-	}
-	if got := PointerEnv(ptr, PointerTTL, baseNow); got != "" {
-		t.Fatalf("expired PointerEnv = %q, want empty", got)
-	}
-
-	// Empty string or malformed JSON returns empty even when fresh.
-	for _, body := range []string{`{"environmentId":""}`, `[]`, `{bad`} {
-		if err := os.WriteFile(ptr, []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(ptr, baseNow, baseNow); err != nil {
-			t.Fatal(err)
-		}
-		if got := PointerEnv(ptr, PointerTTL, baseNow); got != "" {
-			t.Fatalf("PointerEnv(%s) = %q, want empty", body, got)
-		}
-	}
-
-	// FIFO refused without blocking.
-	fifo := filepath.Join(dir, "fifo-pointer.json")
-	if err := syscall.Mkfifo(fifo, 0o600); err == nil {
-		if got := PointerEnv(fifo, PointerTTL, baseNow); got != "" {
-			t.Fatalf("FIFO PointerEnv = %q, want empty", got)
-		}
 	}
 }

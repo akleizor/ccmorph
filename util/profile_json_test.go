@@ -28,7 +28,7 @@ func TestRewriteProfileJSONWithNothingToChangeTakesNoLock(t *testing.T) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	restore := paths.SetLockWait(0)
+	restore := setLockWait(0)
 	defer restore()
 	saved := 0
 	save := func(string, *ordjson.Obj) error { saved++; return nil }

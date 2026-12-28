@@ -64,10 +64,9 @@ reach each other's copy. It must take those callers in the same change.
 
 ## Enforcement
 
-`tests/go_helper_dedup_test.py` fails when a banned copy comes back:
-`test_the_tier_words_are_spelled_once` and
-`test_the_window_marker_is_spelled_once_issue_544`. These two tests cover
-`modelid`. The older guards in the same file cover `paths` and `ordjson`.
+The leaf packages own these rules; `tests/duplicate_definitions_test.py` and
+`tests/repo_layout_test.py` guard the package layout, and callers import the
+leaf packages rather than copying their rules.
 
 ## Consequences
 

@@ -20,14 +20,13 @@ func NormalizePluginIndex(homeDir, profileDir string) bool {
 		home = filepath.Clean(paths.Home())
 	}
 	plugins := filepath.Join(home, ".claude", "plugins")
-	legacyRoot := filepath.Join(home, ".claude-profiles")
 	canonical := func(v any, kind string) (string, bool) {
 		s, ok := v.(string)
 		if !ok || !filepath.IsAbs(s) {
 			return "", false
 		}
 		p := filepath.Clean(s)
-		for _, root := range []string{legacyRoot, profileRoot} {
+		for _, root := range []string{profileRoot} {
 			rest, ok := strings.CutPrefix(p, strings.TrimRight(root, "/")+"/")
 			if !ok {
 				continue

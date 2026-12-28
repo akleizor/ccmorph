@@ -445,7 +445,7 @@ def _adapter_tree(tmp_path, profile, shape):
     """A live session on profile, as real processes with the argv a launch
     itself runs: `ccmorph-core adapter <profile> --auto --parent-pid 400` —
     the parent a session keeps naming once adapter-start has exited — the
-    children behind the python host a wrapped install uses, and a decoy whose
+    children behind the adapter, and a decoy whose
     joined command line names an adapter it is not. A process table's rows are
     joined text and cannot say where an argument ends; the kernel's argv can,
     so the session is the real thing, read through the real table. Returns the
@@ -456,40 +456,40 @@ def _adapter_tree(tmp_path, profile, shape):
     ready = tmp_path / "ready"
     fake.mkdir(parents=True, exist_ok=True)
     ready.mkdir(parents=True, exist_ok=True)
-    # Each process is an executable script of ours under the real interpreter,
-    # so the kernel's argv is [<python>, <script>, args...]: the python-host
-    # shape a wrapped install runs. The interpreter is never run under a
-    # spoofed argv[0], which CPython uses to find its own library. A sleeper
-    # reports itself ready by naming its pid; the adapter's own host spawns the
-    # children and records their pids, so no caller races the kernel's argv.
+    # The kernel's argv is what the process table reads. A symlink named
+    # ccmorph-core to the interpreter, with an `adapter` script in its cwd, runs
+    # as `[ccmorph-core, adapter, ...]` without a shebang rewriting argv. A
+    # sleeper reports itself ready by naming its pid; the adapter's own host
+    # spawns the children and records their pids, so no caller races the
+    # kernel's argv.
     sleeper = ("import os, time\n"
                "open(os.path.join(os.environ['FAKE_READY_DIR'], str(os.getpid())), 'w').close()\n"
                "time.sleep(600)\n")
-    host = ("import json, os, subprocess, sys, time\n"
-            "if len(sys.argv) > 1 and sys.argv[1] == 'translator':\n"
-            "    open(os.path.join(os.environ['FAKE_READY_DIR'], str(os.getpid())), 'w').close()\n"
-            "    time.sleep(600)\n"
+    host = ("import json, os, subprocess, time\n"
             "kids = {}\n"
             "for name, argv in json.loads(os.environ['FAKE_CHILDREN']):\n"
             "    kids[name] = subprocess.Popen(\n"
-            "        argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid\n"
+            "        argv, cwd=os.environ['FAKE_BIN'],\n"
+            "        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid\n"
             "tmp = os.environ['FAKE_PIDS'] + '.tmp'\n"
             "with open(tmp, 'w') as f:\n"
             "    json.dump(kids, f)\n"
             "os.replace(tmp, os.environ['FAKE_PIDS'])\n"
             "time.sleep(600)\n")
-    for name, body in (("ccmorph-core", host),
-                       ("hooks-shim", sleeper), ("decoy", sleeper)):
-        (fake / name).write_text(f"#!{sys.executable}\n" + body)
-        (fake / name).chmod(0o755)
+    (fake / "ccmorph-core").symlink_to(sys.executable)
+    (fake / "adapter").write_text(host)
+    (fake / "translator").write_text(sleeper)
+    sh_sleeper = 'printf "" > "$FAKE_READY_DIR/$$"; sleep 600 & wait'
+    (fake / "hooks-shim").symlink_to("/bin/sh")
+    (fake / "decoy").symlink_to("/bin/sh")
     children = {
         "translator": [str(fake / "ccmorph-core"), "translator", "-config", "/tmp/config.json"],
-        "hooks-shim": [str(fake / "hooks-shim"), "4568", "http://127.0.0.1:4567"],
+        "hooks-shim": [str(fake / "hooks-shim"), "-c", sh_sleeper],
     }
     wanted = list(_ADAPTER_SHAPE_CHILDREN[shape])
     pids_path = tmp_path / "adapter-pids.json"
     env = dict(os.environ, FAKE_CHILDREN=json.dumps([[n, children[n]] for n in wanted]),
-               FAKE_READY_DIR=str(ready), FAKE_PIDS=str(pids_path))
+               FAKE_READY_DIR=str(ready), FAKE_PIDS=str(pids_path), FAKE_BIN=str(fake))
     started = {}
 
     def stop():
@@ -504,17 +504,20 @@ def _adapter_tree(tmp_path, profile, shape):
             adapter.wait()
         decoy = started.get("decoy")
         if decoy is not None:
-            decoy.kill()
+            try:
+                os.killpg(decoy.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                decoy.kill()
             decoy.wait()
 
     try:
         started["adapter"] = subprocess.Popen(
             [str(fake / "ccmorph-core"), "adapter", profile, "--auto", "--parent-pid", "400"],
-            start_new_session=True,
+            cwd=fake, start_new_session=True,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         started["decoy"] = subprocess.Popen(
-            [str(fake / "decoy"), "ccmorph-core", "adapter", profile],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+            [str(fake / "decoy"), "-c", sh_sleeper, "ccmorph-core", "adapter", profile],
+            start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         adapter, decoy = started["adapter"], started["decoy"]
         kids = {}
 
@@ -1845,7 +1848,7 @@ def test_doctor_terminal_statuses(tmp_path):
             os.close(master)
 
 
-def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False, rc=None):
+def run_bare_doctor(tmp_path, confs=(), claude=True, rc_hosts=False, rc=None):
     """`ccmorph doctor` with no profile argument, on a PATH holding only what it names."""
     state = tmp_path / "state"
     bindir = tmp_path / "bin"
@@ -1860,9 +1863,6 @@ def run_bare_doctor(tmp_path, confs=(), claude=True, python=None, rc_hosts=False
         found = shutil.which(tool)
         assert found, tool
         (bindir / tool).symlink_to(found)
-    if python is not None:
-        (bindir / "python3").write_text(python)
-        (bindir / "python3").chmod(0o755)
     if rc_hosts:
         (state / "rc-hosts").write_text("1:/tmp\n")
     if claude:
@@ -1937,18 +1937,14 @@ def test_doctor_with_profiles_but_no_default_names_them(tmp_path):
     assert "no profiles yet" not in out
 
 
-def test_doctor_checks_python_only_where_remote_control_is_in_use(tmp_path):
-    # Remote Control is the one add-on that still runs on an interpreter.
-    for name in ("old", "absent", "ok"):
-        (tmp_path / name).mkdir()
-    old, state = run_bare_doctor(tmp_path / "old", python="#!/bin/sh\necho 3.7.9\nexit 1\n", rc_hosts=True)
-    assert old.returncode == 1, old.stdout + old.stderr
-    assert "FAIL remote control interpreter: 3.7.9 (need 3.8 or newer)" in old.stdout
-    absent, _ = run_bare_doctor(tmp_path / "absent", rc_hosts=True)
-    assert absent.returncode == 1, absent.stdout + absent.stderr
-    assert "FAIL remote control interpreter: not found (need 3.8 or newer)" in absent.stdout
-    ok, _ = run_bare_doctor(tmp_path / "ok", python="#!/bin/sh\necho 3.12.1\nexit 0\n", rc_hosts=True)
-    assert "OK remote control interpreter: 3.12.1" in ok.stdout, ok.stdout
+def test_doctor_does_not_require_python_for_remote_control(tmp_path):
+    # Remote Control is the compiled ccmorph-core now, so a configured
+    # rc-hosts file must not fail doctor when no interpreter is on PATH.
+    result, state = run_bare_doctor(tmp_path, rc_hosts=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "python" not in result.stdout.lower(), result.stdout
+    assert "remote control interpreter" not in result.stdout, result.stdout
+    assert not (state / "profiles").exists()
 
 
 def zsh_fpath_fails_compaudit(shell):

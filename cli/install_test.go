@@ -56,7 +56,7 @@ exit 0
 
 func populateInstallSource(t *testing.T, src, coreVersion string, failSecure bool) {
 	t.Helper()
-	for _, entry := range InstallManifest() {
+	for _, entry := range installManifest {
 		body := "# " + entry.Rel + "\n"
 		mode := os.FileMode(0o644)
 		if entry.Executable {
@@ -65,7 +65,6 @@ func populateInstallSource(t *testing.T, src, coreVersion string, failSecure boo
 		}
 		writeInstallFile(t, filepath.Join(src, entry.Rel), body, mode)
 	}
-	writeInstallFile(t, filepath.Join(src, "lib", "ccmorph.sh"), "_CCMORPH_VERSION=\"0.0.0\"\n", 0o644)
 	writeInstallFile(t, filepath.Join(src, "libexec", "ccmorph-core"), installCoreScript(coreVersion, failSecure), 0o755)
 }
 
@@ -331,7 +330,7 @@ func TestInstallMainFreshInstallFlow(t *testing.T) {
 	if errOut != "" {
 		t.Fatalf("stderr = %q, want empty", errOut)
 	}
-	for _, entry := range InstallManifest() {
+	for _, entry := range installManifest {
 		dst := filepath.Join(f.config, filepath.FromSlash(entry.Dest()))
 		src := filepath.Join(f.src, filepath.FromSlash(entry.Rel))
 		if got, want := readInstallFile(t, dst), readInstallFile(t, src); got != want {
@@ -433,7 +432,7 @@ printf 'argv: <%s>\nSTATE=%s\nLIB=%s\n' "$1" "$CCMORPH_STATE_DIR" "$CCMORPH_LIB_
 	writeInstallFile(t, filepath.Join(src, "libexec", "model-window"), "old\n", 0o755)
 
 	before := map[string]os.FileInfo{}
-	for _, entry := range InstallManifest() {
+	for _, entry := range installManifest {
 		path := filepath.Join(src, filepath.FromSlash(entry.Rel))
 		info, err := os.Stat(path)
 		if err != nil {
@@ -446,7 +445,7 @@ printf 'argv: <%s>\nSTATE=%s\nLIB=%s\n' "$1" "$CCMORPH_STATE_DIR" "$CCMORPH_LIB_
 	if code != 0 {
 		t.Fatalf("InstallMain = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out, errOut)
 	}
-	for _, entry := range InstallManifest() {
+	for _, entry := range installManifest {
 		path := filepath.Join(src, filepath.FromSlash(entry.Rel))
 		after, err := os.Stat(path)
 		if err != nil {
@@ -499,7 +498,7 @@ func TestInstallMainReleaseShapeUsesVersionFileAndPlacedCommand(t *testing.T) {
 	}
 	f.config = filepath.Join(f.home, ".config", "ccmorph")
 	f.bin = filepath.Join(f.home, ".local", "bin")
-	for _, entry := range InstallManifest() {
+	for _, entry := range installManifest {
 		body := "# " + entry.Rel + "\n"
 		mode := os.FileMode(0o644)
 		if entry.Executable {
@@ -509,7 +508,6 @@ func TestInstallMainReleaseShapeUsesVersionFileAndPlacedCommand(t *testing.T) {
 		writeInstallFile(t, filepath.Join(f.src, filepath.FromSlash(entry.Rel)), body, mode)
 	}
 	writeInstallFile(t, filepath.Join(f.src, "cli", "version.go"), "package cli\n\nconst Version = \"3.4.5\"\n", 0o644)
-	writeInstallFile(t, filepath.Join(f.src, "lib", "ccmorph.sh"), "_CCMORPH_VERSION=\"0.0.0\"\n", 0o644)
 	writeInstallFile(t, filepath.Join(f.src, "libexec", "ccmorph-core-linux-amd64"), installCoreScript("3.4.5", false), 0o755)
 	assertNoFile(t, filepath.Join(f.src, "libexec", "ccmorph-core"))
 	for _, tool := range []string{"claude", "cliproxyapi", "fzf"} {
@@ -584,9 +582,7 @@ func TestInstallMainMissingCoreChangesNothing(t *testing.T) {
 
 func TestInstallMainUpdatePreservesStateModesAndHelpers(t *testing.T) {
 	f := newInstallFixture(t)
-	// Prior installed core outranks the older lib/ccmorph.sh line.
 	writeInstallFile(t, filepath.Join(f.config, "libexec", "ccmorph-core"), "#!/bin/sh\nprintf 'ccmorph 1.0.0\\n'\n", 0o755)
-	writeInstallFile(t, filepath.Join(f.config, "lib", "ccmorph.sh"), "_CCMORPH_VERSION=\"0.9.9\"\n", 0o644)
 	writeInstallFile(t, filepath.Join(f.config, "work.conf"), "model=opus\n", 0o600)
 	writeInstallFile(t, filepath.Join(f.config, "personal.conf"), "model=sonnet\n", 0o600)
 	writeInstallFile(t, filepath.Join(f.config, "local.sh"), "export KEEP=1\n", 0o644)
@@ -644,22 +640,6 @@ func TestInstallMainUpdatePreservesStateModesAndHelpers(t *testing.T) {
 	if got := readInstallFile(t, filepath.Join(f.config, "libexec", "ccmorph-adapter")); !strings.Contains(got, "ccmorph-adapter") {
 		t.Errorf("adapter not preserved: %q", got)
 	}
-
-	t.Run("lib/ccmorph.sh fallback", func(t *testing.T) {
-		f2 := newInstallFixture(t)
-		writeInstallFile(t, filepath.Join(f2.config, "libexec", "ccmorph-core"), "#!/bin/sh\nexit 2\n", 0o755)
-		writeInstallFile(t, filepath.Join(f2.config, "lib", "ccmorph.sh"), "_CCMORPH_VERSION=\"0.5.44\"\n", 0o644)
-		code, out, errOut := f2.install(t)
-		if code != 0 {
-			t.Fatalf("InstallMain = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out, errOut)
-		}
-		if !strings.Contains(out, "Updating ccmorph 0.5.44 -> 2.0.0\n") {
-			t.Errorf("stdout missing fallback banner:\n%s", out)
-		}
-		if !strings.Contains(out, "Done. Updated ccmorph 0.5.44 -> 2.0.0.\n") {
-			t.Errorf("stdout missing fallback closing line:\n%s", out)
-		}
-	})
 }
 
 func TestInstallMainCopyModeWarningDoesNotAbort(t *testing.T) {

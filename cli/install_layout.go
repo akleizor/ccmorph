@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -19,15 +18,6 @@ type InstallLayout struct {
 	SourceRoot string
 	ConfigRoot string
 	BinRoot    string
-}
-
-// InstallSourceRoot is the directory holding the installer script after its
-// own path and every symlink along it have been resolved.
-func InstallSourceRoot(scriptPath string) string {
-	if scriptPath == "" {
-		return ""
-	}
-	return installPathDir(installResolvePhysical(scriptPath))
 }
 
 // InstallConfigRoot is the config directory as install.sh builds it:
@@ -46,19 +36,6 @@ func InstallBinRoot() string {
 		return ""
 	}
 	return home + "/.local/bin"
-}
-
-// ResolveInstallLayout computes the source, config and bin roots for an
-// installer run from scriptPath.
-func ResolveInstallLayout(scriptPath string) (InstallLayout, error) {
-	if scriptPath == "" {
-		return InstallLayout{}, fmt.Errorf("ccmorph install: cannot resolve the source root: no installer path")
-	}
-	layout, err := installDestinationRoots()
-	if err == nil {
-		layout.SourceRoot = InstallSourceRoot(scriptPath)
-	}
-	return layout, err
 }
 
 func installDestinationRoots() (InstallLayout, error) {
@@ -134,21 +111,10 @@ func InstallCoreArtifact(sourceRoot, osName, arch string) (string, error) {
 	return "", &InstallMissingCoreError{OS: osName, Arch: arch}
 }
 
-// InstallCoreArtifactHost selects ccmorph-core for the running platform.
-func InstallCoreArtifactHost(sourceRoot string) (string, error) {
-	return InstallCoreArtifact(sourceRoot, runtime.GOOS, runtime.GOARCH)
-}
-
 // InstallDriverArtifact selects the optional agy driver binary for a platform,
 // returning "" when neither candidate is present and executable.
 func InstallDriverArtifact(sourceRoot, osName, arch string) string {
 	return InstallPlatformArtifact(sourceRoot, "ccmorph-driver-agy", osName, arch)
-}
-
-// InstallDriverArtifactHost selects the optional agy driver for the running
-// platform.
-func InstallDriverArtifactHost(sourceRoot string) string {
-	return InstallDriverArtifact(sourceRoot, runtime.GOOS, runtime.GOARCH)
 }
 
 // InstallManifestEntry is one source-root file the installer copies into the
@@ -188,37 +154,10 @@ var installManifest = []InstallManifestEntry{
 	{Rel: "share/profile.conf.example", DestRel: "profile.conf.example"},
 }
 
-// InstallManifest returns the explicit allowlist of files copied from the
-// source root, in order: executables, data files, then examples. It is the
-// sole manifest; install.sh is a thin bootstrapper and carries no list.
-func InstallManifest() []InstallManifestEntry {
-	out := make([]InstallManifestEntry, len(installManifest))
-	copy(out, installManifest)
-	return out
-}
-
 // InstallPriorVersion is the installed version read before anything is
-// written: the core's own --version answer, else the first version line in
-// lib/ccmorph.sh left by an older release.
+// written: the core's own --version answer.
 func InstallPriorVersion(configRoot string) string {
-	if version := installCoreVersion(configRoot + "/libexec/ccmorph-core"); version != "" {
-		return version
-	}
-	script := configRoot + "/lib/ccmorph.sh"
-	if !paths.IsFile(script) {
-		return ""
-	}
-	data, err := os.ReadFile(script)
-	if err != nil {
-		return ""
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "_CCMORPH_VERSION=") {
-			value := strings.TrimPrefix(line, "_CCMORPH_VERSION=")
-			return strings.ReplaceAll(value, "\"", "")
-		}
-	}
-	return ""
+	return installCoreVersion(configRoot + "/libexec/ccmorph-core")
 }
 
 func installCoreVersion(core string) string {

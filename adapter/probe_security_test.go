@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -34,7 +35,7 @@ func TestProbeBoundsOversizedResponses(t *testing.T) {
 	if status, note := postImpl(srv.URL+"/v1/messages", map[string]any{"model": "m"}, nil); status != 0 || !strings.Contains(note, "exceeded 64 bytes") {
 		t.Fatalf("postImpl oversized = (%d, %q), want (0, exceeded 64 bytes)", status, note)
 	}
-	if got := postJSON(srv.URL+"/v1/messages", map[string]any{"model": "m"}, nil); got != nil {
+	if got := postJSONContext(context.Background(), srv.URL+"/v1/messages", map[string]any{"model": "m"}, nil); got != nil {
 		t.Fatalf("postJSON oversized = %v, want nil", got)
 	}
 	if _, _, err := inventoryListing(srv.URL, "k", srv.Client()); err == nil || !strings.Contains(err.Error(), "exceeded 64 bytes") {
@@ -84,7 +85,7 @@ func TestClassifyAndProbeRedactBaseURLUserinfo(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.Stderr = w
-	_, clsErr := classifyLocked(rawBase, "k", cache, "", true)
+	_, clsErr := classifyLockedContext(context.Background(), rawBase, "k", cache, "", true, nil, &classifyFallback)
 	w.Close()
 	os.Stderr = oldOut
 	_, _ = stderr.ReadFrom(r)

@@ -62,31 +62,31 @@ func TestRecordPythonFixturesRoundTrip(t *testing.T) {
 	for _, name := range []string{"edge_python.json", "edge_absent_route.json"} {
 		name := name
 		t.Run(name, func(t *testing.T) {
-			checkFixtureRoundTrip(t, name, DecodeEdgeRecord, EncodeEdgeRecord)
+			checkFixtureRoundTrip(t, name, DecodeRecord[EdgeRecord], EncodeRecord)
 		})
 	}
 	for _, name := range []string{"sidecar_python.json", "sidecar_null_pid.json"} {
 		name := name
 		t.Run(name, func(t *testing.T) {
-			checkFixtureRoundTrip(t, name, DecodeSidecarRecord, EncodeSidecarRecord)
+			checkFixtureRoundTrip(t, name, DecodeRecord[SidecarRecord], EncodeRecord)
 		})
 	}
 	for _, name := range []string{"up_python.json", "up_null_tiers.json"} {
 		name := name
 		t.Run(name, func(t *testing.T) {
-			checkFixtureRoundTrip(t, name, DecodeUpRecord, EncodeUpRecord)
+			checkFixtureRoundTrip(t, name, DecodeRecord[UpRecord], EncodeRecord)
 		})
 	}
 	for _, name := range []string{"held_python.json", "held_null_start.json", "held_absent_profiles.json"} {
 		name := name
 		t.Run(name, func(t *testing.T) {
-			checkFixtureRoundTrip(t, name, DecodeHeldRecord, EncodeHeldRecord)
+			checkFixtureRoundTrip(t, name, DecodeRecord[HeldRecord], EncodeRecord)
 		})
 	}
 	for _, name := range []string{"hosted_python.json", "hosted_legacy_absent_supervisor.json", "hosted_null_start.json"} {
 		name := name
 		t.Run(name, func(t *testing.T) {
-			checkFixtureRoundTrip(t, name, DecodeHostedRecord, EncodeHostedRecord)
+			checkFixtureRoundTrip(t, name, DecodeRecord[HostedRecord], EncodeRecord)
 		})
 	}
 	for _, name := range []string{"switch_python.json", "switch_empty_fields.json"} {
@@ -160,18 +160,18 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 	})
 
 	t.Run("edge route", func(t *testing.T) {
-		r := checkRecordJSON(t, `{}`, DecodeEdgeRecord, EncodeEdgeRecord)
+		r := checkRecordJSON(t, `{}`, DecodeRecord[EdgeRecord], EncodeRecord)
 		if r.Route.Set || r.Route.IsNull() || !r.Route.IsZero() {
 			t.Errorf("absent route = %+v", r.Route)
 		}
-		r = checkRecordJSON(t, `{"route":null}`, DecodeEdgeRecord, EncodeEdgeRecord)
+		r = checkRecordJSON(t, `{"route":null}`, DecodeRecord[EdgeRecord], EncodeRecord)
 		if !r.Route.Set || !r.Route.IsNull() || r.Route.IsZero() {
 			t.Errorf("null route = %+v", r.Route)
 		}
 		if _, ok := r.Route.Get(); ok {
 			t.Error("null route Get returned ok")
 		}
-		r = checkRecordJSON(t, `{"route":""}`, DecodeEdgeRecord, EncodeEdgeRecord)
+		r = checkRecordJSON(t, `{"route":""}`, DecodeRecord[EdgeRecord], EncodeRecord)
 		if !r.Route.Set || r.Route.IsNull() || r.Route.IsZero() {
 			t.Errorf("empty route = %+v", r.Route)
 		}
@@ -181,54 +181,54 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 	})
 
 	t.Run("sidecar pid", func(t *testing.T) {
-		r := checkRecordJSON(t, `{}`, DecodeSidecarRecord, EncodeSidecarRecord)
+		r := checkRecordJSON(t, `{}`, DecodeRecord[SidecarRecord], EncodeRecord)
 		if r.PID.Set {
 			t.Errorf("absent pid = %+v", r.PID)
 		}
-		r = checkRecordJSON(t, `{"pid":null}`, DecodeSidecarRecord, EncodeSidecarRecord)
+		r = checkRecordJSON(t, `{"pid":null}`, DecodeRecord[SidecarRecord], EncodeRecord)
 		if !r.PID.IsNull() {
 			t.Errorf("null pid = %+v", r.PID)
 		}
-		r = checkRecordJSON(t, `{"pid":0}`, DecodeSidecarRecord, EncodeSidecarRecord)
+		r = checkRecordJSON(t, `{"pid":0}`, DecodeRecord[SidecarRecord], EncodeRecord)
 		if v, ok := r.PID.Get(); !ok || v != 0 {
 			t.Errorf("zero pid Get = %d, %v; want 0, true", v, ok)
 		}
 	})
 
 	t.Run("up tiers", func(t *testing.T) {
-		r := checkRecordJSON(t, `{}`, DecodeUpRecord, EncodeUpRecord)
+		r := checkRecordJSON(t, `{}`, DecodeRecord[UpRecord], EncodeRecord)
 		if r.Tiers.Set {
 			t.Errorf("absent tiers = %+v", r.Tiers)
 		}
-		r = checkRecordJSON(t, `{"tiers":null}`, DecodeUpRecord, EncodeUpRecord)
+		r = checkRecordJSON(t, `{"tiers":null}`, DecodeRecord[UpRecord], EncodeRecord)
 		if !r.Tiers.IsNull() {
 			t.Errorf("null tiers = %+v", r.Tiers)
 		}
-		r = checkRecordJSON(t, `{"tiers":{}}`, DecodeUpRecord, EncodeUpRecord)
+		r = checkRecordJSON(t, `{"tiers":{}}`, DecodeRecord[UpRecord], EncodeRecord)
 		got, ok := r.Tiers.Get()
 		if !ok || got == nil || len(got) != 0 {
 			t.Errorf("empty tiers Get = %#v, %v; want non-nil empty map, true", got, ok)
 		}
-		r = checkRecordJSON(t, `{"core":null}`, DecodeUpRecord, EncodeUpRecord)
+		r = checkRecordJSON(t, `{"core":null}`, DecodeRecord[UpRecord], EncodeRecord)
 		if !r.Core.IsNull() {
 			t.Errorf("null core = %+v", r.Core)
 		}
-		r = checkRecordJSON(t, `{"core":""}`, DecodeUpRecord, EncodeUpRecord)
+		r = checkRecordJSON(t, `{"core":""}`, DecodeRecord[UpRecord], EncodeRecord)
 		if v, ok := r.Core.Get(); !ok || v != "" {
 			t.Errorf("empty core Get = %q, %v; want empty, true", v, ok)
 		}
 	})
 
 	t.Run("hosted routes and supervisor", func(t *testing.T) {
-		r := checkRecordJSON(t, `{}`, DecodeHostedRecord, EncodeHostedRecord)
+		r := checkRecordJSON(t, `{}`, DecodeRecord[HostedRecord], EncodeRecord)
 		if r.Routes.Set || r.Supervisor.Set {
 			t.Errorf("absent hosted fields = %+v", r)
 		}
-		r = checkRecordJSON(t, `{"routes":null,"supervisor":null}`, DecodeHostedRecord, EncodeHostedRecord)
+		r = checkRecordJSON(t, `{"routes":null,"supervisor":null}`, DecodeRecord[HostedRecord], EncodeRecord)
 		if !r.Routes.IsNull() || !r.Supervisor.IsNull() {
 			t.Errorf("null hosted fields = %+v", r)
 		}
-		r = checkRecordJSON(t, `{"routes":[],"overrides":{}}`, DecodeHostedRecord, EncodeHostedRecord)
+		r = checkRecordJSON(t, `{"routes":[],"overrides":{}}`, DecodeRecord[HostedRecord], EncodeRecord)
 		routes, ok := r.Routes.Get()
 		if !ok || routes == nil || len(routes) != 0 {
 			t.Errorf("empty routes Get = %#v, %v; want non-nil empty slice, true", routes, ok)
@@ -237,12 +237,12 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 		if !ok || overrides == nil || len(overrides) != 0 {
 			t.Errorf("empty overrides Get = %#v, %v; want non-nil empty map, true", overrides, ok)
 		}
-		r = checkRecordJSON(t, `{"supervisor":{}}`, DecodeHostedRecord, EncodeHostedRecord)
+		r = checkRecordJSON(t, `{"supervisor":{}}`, DecodeRecord[HostedRecord], EncodeRecord)
 		sup, ok := r.Supervisor.Get()
 		if !ok || sup.PID.Set || sup.Started.Set {
 			t.Errorf("empty supervisor = %+v, %v", sup, ok)
 		}
-		r = checkRecordJSON(t, `{"supervisor":{"pid":0,"started":null}}`, DecodeHostedRecord, EncodeHostedRecord)
+		r = checkRecordJSON(t, `{"supervisor":{"pid":0,"started":null}}`, DecodeRecord[HostedRecord], EncodeRecord)
 		sup, ok = r.Supervisor.Get()
 		if !ok || !sup.Started.IsNull() {
 			t.Errorf("null supervisor started = %+v, %v", sup, ok)
@@ -250,7 +250,7 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 		if pid, ok := sup.PID.Get(); !ok || pid != 0 {
 			t.Errorf("zero supervisor pid = %d, %v", pid, ok)
 		}
-		r = checkRecordJSON(t, `{"supervisor":{"started":""}}`, DecodeHostedRecord, EncodeHostedRecord)
+		r = checkRecordJSON(t, `{"supervisor":{"started":""}}`, DecodeRecord[HostedRecord], EncodeRecord)
 		sup, ok = r.Supervisor.Get()
 		if !ok {
 			t.Fatal("empty started supervisor missing")
@@ -261,20 +261,20 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 	})
 
 	t.Run("held profiles", func(t *testing.T) {
-		r := checkRecordJSON(t, `{}`, DecodeHeldRecord, EncodeHeldRecord)
+		r := checkRecordJSON(t, `{}`, DecodeRecord[HeldRecord], EncodeRecord)
 		if r.Profiles.Set {
 			t.Errorf("absent profiles = %+v", r.Profiles)
 		}
-		r = checkRecordJSON(t, `{"profiles":null}`, DecodeHeldRecord, EncodeHeldRecord)
+		r = checkRecordJSON(t, `{"profiles":null}`, DecodeRecord[HeldRecord], EncodeRecord)
 		if !r.Profiles.IsNull() {
 			t.Errorf("null profiles = %+v", r.Profiles)
 		}
-		r = checkRecordJSON(t, `{"profiles":{}}`, DecodeHeldRecord, EncodeHeldRecord)
+		r = checkRecordJSON(t, `{"profiles":{}}`, DecodeRecord[HeldRecord], EncodeRecord)
 		profiles, ok := r.Profiles.Get()
 		if !ok || profiles == nil || len(profiles) != 0 {
 			t.Errorf("empty profiles Get = %#v, %v; want non-nil empty map, true", profiles, ok)
 		}
-		r = checkRecordJSON(t, `{"edge_started":null,"profiles":{"gw":"","oli":null,"x":"id"}}`, DecodeHeldRecord, EncodeHeldRecord)
+		r = checkRecordJSON(t, `{"edge_started":null,"profiles":{"gw":"","oli":null,"x":"id"}}`, DecodeRecord[HeldRecord], EncodeRecord)
 		if !r.EdgeStarted.IsNull() {
 			t.Errorf("held null edge_started = %+v", r.EdgeStarted)
 		}
@@ -334,9 +334,9 @@ func TestRecordRejectsCredentialFieldsInStateRecords(t *testing.T) {
 					key:                            secret,
 				}),
 			}
-			data, err := EncodeEdgeRecord(rec)
+			data, err := EncodeRecord(rec)
 			if err == nil {
-				t.Errorf("EncodeEdgeRecord accepted disallowed route_env key %q", key)
+				t.Errorf("EncodeRecord accepted disallowed route_env key %q", key)
 			}
 			if strings.Contains(string(data), secret) {
 				t.Errorf("encoded edge record leaked synthetic secret %q", secret)
@@ -353,9 +353,9 @@ func TestRecordRejectsCredentialFieldsInStateRecords(t *testing.T) {
 			}
 
 			wire := `{"route_env":{"` + key + `":"` + secret + `"}}`
-			decoded, err := DecodeEdgeRecord([]byte(wire))
+			decoded, err := DecodeRecord[EdgeRecord]([]byte(wire))
 			if err == nil {
-				t.Errorf("DecodeEdgeRecord accepted disallowed route_env key %q: %+v", key, decoded)
+				t.Errorf("DecodeRecord[EdgeRecord] accepted disallowed route_env key %q: %+v", key, decoded)
 			}
 			if err != nil && strings.Contains(err.Error(), secret) {
 				t.Errorf("decode error leaked synthetic secret %q: %v", secret, err)
@@ -386,13 +386,13 @@ func TestRecordRejectsCredentialFieldsInStateRecords(t *testing.T) {
 			"CLAUDE_CODE_ALWAYS_ENABLE_EFFORT": "1",
 		}
 		rec := EdgeRecord{PID: Some(4242), RouteEnv: Some(allowed)}
-		data, err := EncodeEdgeRecord(rec)
+		data, err := EncodeRecord(rec)
 		if err != nil {
-			t.Fatalf("EncodeEdgeRecord rejected allowlisted route_env: %v", err)
+			t.Fatalf("EncodeRecord rejected allowlisted route_env: %v", err)
 		}
-		decoded, err := DecodeEdgeRecord(data)
+		decoded, err := DecodeRecord[EdgeRecord](data)
 		if err != nil {
-			t.Fatalf("DecodeEdgeRecord rejected allowlisted route_env: %v", err)
+			t.Fatalf("DecodeRecord[EdgeRecord] rejected allowlisted route_env: %v", err)
 		}
 		if !reflect.DeepEqual(decoded, rec) {
 			t.Errorf("allowlisted route_env round-trip mismatch:\n got %#v\nwant %#v", decoded, rec)
@@ -411,13 +411,13 @@ func TestRecordRejectsCredentialFieldsInStateRecords(t *testing.T) {
 				name:  "edge tiers",
 				field: "tiers",
 				encode: func() ([]byte, error) {
-					return EncodeEdgeRecord(EdgeRecord{Tiers: Some(TierMap{"ANTHROPIC_API_KEY": secret})})
+					return EncodeRecord(EdgeRecord{Tiers: Some(TierMap{"ANTHROPIC_API_KEY": secret})})
 				},
 				marshal: func() ([]byte, error) {
 					return json.Marshal(EdgeRecord{Tiers: Some(TierMap{"ANTHROPIC_API_KEY": secret})})
 				},
 				decode: func(data []byte) error {
-					_, err := DecodeEdgeRecord(data)
+					_, err := DecodeRecord[EdgeRecord](data)
 					return err
 				},
 			},
@@ -425,13 +425,13 @@ func TestRecordRejectsCredentialFieldsInStateRecords(t *testing.T) {
 				name:  "edge model_map",
 				field: "model_map",
 				encode: func() ([]byte, error) {
-					return EncodeEdgeRecord(EdgeRecord{ModelMap: Some(ModelMap{"CLAUDE_CODE_OAUTH_TOKEN": secret})})
+					return EncodeRecord(EdgeRecord{ModelMap: Some(ModelMap{"CLAUDE_CODE_OAUTH_TOKEN": secret})})
 				},
 				marshal: func() ([]byte, error) {
 					return json.Marshal(EdgeRecord{ModelMap: Some(ModelMap{"CLAUDE_CODE_OAUTH_TOKEN": secret})})
 				},
 				decode: func(data []byte) error {
-					_, err := DecodeEdgeRecord(data)
+					_, err := DecodeRecord[EdgeRecord](data)
 					return err
 				},
 			},
@@ -439,13 +439,13 @@ func TestRecordRejectsCredentialFieldsInStateRecords(t *testing.T) {
 				name:  "up tiers",
 				field: "tiers",
 				encode: func() ([]byte, error) {
-					return EncodeUpRecord(UpRecord{Tiers: Some(TierMap{"ANTHROPIC_AUTH_TOKEN": secret})})
+					return EncodeRecord(UpRecord{Tiers: Some(TierMap{"ANTHROPIC_AUTH_TOKEN": secret})})
 				},
 				marshal: func() ([]byte, error) {
 					return json.Marshal(UpRecord{Tiers: Some(TierMap{"ANTHROPIC_AUTH_TOKEN": secret})})
 				},
 				decode: func(data []byte) error {
-					_, err := DecodeUpRecord(data)
+					_, err := DecodeRecord[UpRecord](data)
 					return err
 				},
 			},
@@ -453,13 +453,13 @@ func TestRecordRejectsCredentialFieldsInStateRecords(t *testing.T) {
 				name:  "up model_map",
 				field: "model_map",
 				encode: func() ([]byte, error) {
-					return EncodeUpRecord(UpRecord{ModelMap: Some(ModelMap{"AWS_BEARER_TOKEN_BEDROCK": secret})})
+					return EncodeRecord(UpRecord{ModelMap: Some(ModelMap{"AWS_BEARER_TOKEN_BEDROCK": secret})})
 				},
 				marshal: func() ([]byte, error) {
 					return json.Marshal(UpRecord{ModelMap: Some(ModelMap{"AWS_BEARER_TOKEN_BEDROCK": secret})})
 				},
 				decode: func(data []byte) error {
-					_, err := DecodeUpRecord(data)
+					_, err := DecodeRecord[UpRecord](data)
 					return err
 				},
 			},
@@ -467,7 +467,7 @@ func TestRecordRejectsCredentialFieldsInStateRecords(t *testing.T) {
 				name:  "held profiles",
 				field: "profiles",
 				encode: func() ([]byte, error) {
-					return EncodeHeldRecord(HeldRecord{Profiles: Some(ProfileIDs{
+					return EncodeRecord(HeldRecord{Profiles: Some(ProfileIDs{
 						"ANTHROPIC_API_KEY": Some(secret),
 					})})
 				},
@@ -477,7 +477,7 @@ func TestRecordRejectsCredentialFieldsInStateRecords(t *testing.T) {
 					})})
 				},
 				decode: func(data []byte) error {
-					_, err := DecodeHeldRecord(data)
+					_, err := DecodeRecord[HeldRecord](data)
 					return err
 				},
 			},
@@ -485,13 +485,13 @@ func TestRecordRejectsCredentialFieldsInStateRecords(t *testing.T) {
 				name:  "hosted overrides",
 				field: "overrides",
 				encode: func() ([]byte, error) {
-					return EncodeHostedRecord(HostedRecord{Overrides: Some(OverrideMap{"ANTHROPIC_API_KEY": secret})})
+					return EncodeRecord(HostedRecord{Overrides: Some(OverrideMap{"ANTHROPIC_API_KEY": secret})})
 				},
 				marshal: func() ([]byte, error) {
 					return json.Marshal(HostedRecord{Overrides: Some(OverrideMap{"ANTHROPIC_API_KEY": secret})})
 				},
 				decode: func(data []byte) error {
-					_, err := DecodeHostedRecord(data)
+					_, err := DecodeRecord[HostedRecord](data)
 					return err
 				},
 			},
@@ -690,9 +690,13 @@ func TestRecordWriteReadRoundTrip(t *testing.T) {
 	if err := WriteHandoffRecord(handoffPath, handoff, AtomicWriteOptions{}); err != nil {
 		t.Fatalf("WriteHandoffRecord: %v", err)
 	}
-	gotHandoff, err := ReadHandoffRecord(handoffPath)
+	handoffData, err := ReadRecordBytes(handoffPath, MaxRecordBytes)
 	if err != nil {
-		t.Fatalf("ReadHandoffRecord: %v", err)
+		t.Fatalf("ReadRecordBytes: %v", err)
+	}
+	gotHandoff, err := DecodeHandoffRecord(handoffData)
+	if err != nil {
+		t.Fatalf("DecodeHandoffRecord: %v", err)
 	}
 	if !reflect.DeepEqual(gotHandoff, handoff) {
 		t.Errorf("handoff record changed:\n got  %#v\n want %#v", gotHandoff, handoff)
@@ -716,8 +720,8 @@ func TestRecordWriteReadRoundTrip(t *testing.T) {
 
 	t.Run("malformed records fail to decode", func(t *testing.T) {
 		for _, raw := range []string{"", "null", "[]", `"str"`, "{", `{"routes":}`} {
-			if _, err := DecodeHostedRecord([]byte(raw)); err == nil {
-				t.Errorf("DecodeHostedRecord accepted malformed input %q", raw)
+			if _, err := DecodeRecord[HostedRecord]([]byte(raw)); err == nil {
+				t.Errorf("DecodeRecord[HostedRecord] accepted malformed input %q", raw)
 			}
 		}
 	})

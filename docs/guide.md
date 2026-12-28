@@ -143,10 +143,9 @@ plugins. It first repairs the plugin
 index paths a profile session left in `~/.claude/plugins`, so a plugin installed
 from a profile keeps loading in native `claude` after the state root is gone.
 
-Profile runtime state moved from `~/.claude-profiles` to
-`~/.config/ccmorph/profiles`, so everything ccmorph stores now sits under one
-root that honours `CCMORPH_STATE_DIR` and `XDG_CONFIG_HOME`. The move happens
-once, by itself, on the next install or command — see *Where state lives* below.
+Profile runtime state lives under `~/.config/ccmorph/profiles` by default, so
+everything ccmorph stores sits under one root that honours `CCMORPH_STATE_DIR`
+and `XDG_CONFIG_HOME` — see *Where state lives* below.
 
 Confirm it:
 
@@ -300,8 +299,7 @@ ccmorph get <profile> api_key # print its credential to stdout; warns on stderr
 command list and `ccmorph help <command>` for details. `-h` or `--help` anywhere
 after a command shows that command's page, and a word beyond the arguments a
 command takes is refused. `ccmorph run <profile> --help` still opens Claude's
-native help. Help and version requests do not load host overrides, migrate
-state, or launch.
+native help. Help and version requests do not load host overrides or launch.
 
 In a terminal, `config` asks what you want to change: **model and effort** or
 **connection/sign-in details**, where applicable. Changing a model does not ask
@@ -1000,7 +998,7 @@ it, and profile runtime state sits in `profiles/<name>` beneath it, with the
 registry and router settings beside them. The root is
 `$CCMORPH_STATE_DIR` if you set it, otherwise `$XDG_CONFIG_HOME/ccmorph`,
 otherwise `~/.config/ccmorph`. The launcher and adapter derive the profile directory from
-that root. These variables select a location; changing them after migration does
+that root. These variables select a location; changing them later does
 not automatically move an existing state tree.
 
 Derived state lives under a second root, and a different variable moves it:
@@ -1013,20 +1011,7 @@ receipts and the spend cache are derived: deleting that tree loses no
 configuration, no profile and no credential, and the spend cache rebuilds from
 whatever receipts remain.
 
-Profile state used to live in `~/.claude-profiles`. Upgrading moves it for you,
-once:
-
-- The old directory is **renamed**, not copied, so no credential is ever
-  duplicated on disk and file modes and inner symlinks are carried as-is.
-- `~/.claude-profiles` is left behind as a symlink to the new location, so a
-  Claude Code session that is already running — or an external tool holding the
-  old absolute path — keeps working without a relaunch.
-- If both locations already hold a real directory, the move **refuses** and
-  changes nothing rather than merging two profile homes. Same for a rename that
-  would cross filesystems: it is reported and nothing is copied. Resolve it by
-  hand, then run any ccmorph command again.
-- An already-migrated host keeps the existing compatibility link unchanged.
-  Fresh installs create only the nested directory, with no legacy link.
+Fresh installs create only the nested directory, with no legacy link.
 
 Untouched by all of this: native `~/.claude` and the shared harness layer inside
 it. Each profile keeps its own secure storage, so a Claude account login made in one

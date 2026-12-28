@@ -63,9 +63,6 @@ func TestProfileProjectionAndSecretNonExposure(t *testing.T) {
 				strings.Contains(rendered, apiSecret) || strings.Contains(rendered, tokenSecret) {
 				t.Fatalf("projection leaked a credential: %s", rendered)
 			}
-			if refusal := ProviderStartRefusal(stateDir, tc.conf); refusal != "" {
-				t.Fatalf("non-provider %q produced bridge refusal %q", tc.conf, refusal)
-			}
 		})
 	}
 
@@ -111,9 +108,6 @@ func TestProfileProjectionAndSecretNonExposure(t *testing.T) {
 		if got := LookupProfile(stateDir, "damaged", nil); got != (Profile{}) {
 			t.Fatalf("LookupProfile with nil report = %+v, want zero", got)
 		}
-		if refusal := ProviderStartRefusal(stateDir, "damaged"); refusal != "" {
-			t.Fatalf("damaged provider refusal = %q, want empty", refusal)
-		}
 
 		after, err := os.ReadFile(path)
 		if err != nil {
@@ -146,9 +140,6 @@ func TestProfileProjectionAndSecretNonExposure(t *testing.T) {
 		}
 		if got := LookupProfile(stateDir, "missing", nil); got != (Profile{}) {
 			t.Fatalf("LookupProfile missing nil report = %+v, want zero", got)
-		}
-		if refusal := ProviderStartRefusal(stateDir, "missing"); refusal != "" {
-			t.Fatalf("missing profile refusal = %q, want empty", refusal)
 		}
 	})
 
@@ -255,28 +246,6 @@ func TestProfileBridgeStampAndProviderRefusal(t *testing.T) {
 		t.Fatalf("ReadProfile(acct) = %+v, want %+v", got, want)
 	}
 
-	// ProviderStartRefusal qualifies the profile before delegating the words
-	// to util.BridgeRefusal.
-	for _, name := range []string{"prov", "plain"} {
-		got := ProviderStartRefusal(stateDir, name)
-		want := util.BridgeRefusal(stateDir, name)
-		if got != want {
-			t.Fatalf("ProviderStartRefusal(%q) = %q, util.BridgeRefusal = %q", name, got, want)
-		}
-		if got == "" {
-			t.Fatalf("ProviderStartRefusal(%q) = empty, want missing-binary refusal", name)
-		}
-	}
-	if got, want := ProviderStartRefusal(stateDir, "prov"), "missing-stamp-driver not found — install Stamp Demo"; got != want {
-		t.Fatalf("ProviderStartRefusal(prov) = %q, want %q", got, want)
-	}
-	if got := ProviderStartRefusal(stateDir, "acct"); got != "" {
-		t.Fatalf("ProviderStartRefusal(non-provider) = %q, want empty", got)
-	}
-	if got := ProviderStartRefusal(stateDir, "missing"); got != "" {
-		t.Fatalf("ProviderStartRefusal(missing) = %q, want empty", got)
-	}
-
 	t.Run("auth directory refusal matches util.BridgeRefusal", func(t *testing.T) {
 		writeDriver("authdemo", `{"schema_version":1,"provider":"authdemo","name":"Auth Demo","binary":"authdriver","uses_auth_dir":true,"version_stamped":true,"start_args":["serve","--tmp={{tmp}}"]}`)
 		bin := t.TempDir()
@@ -293,16 +262,13 @@ func TestProfileBridgeStampAndProviderRefusal(t *testing.T) {
 			t.Fatalf("ReadProfile(auth) = %+v, want %+v", got, want)
 		}
 		wantRefusal := "no auth directory for 'auth' — run: ccmorph login auth"
-		if got := ProviderStartRefusal(stateDir, "auth"); got != wantRefusal {
-			t.Fatalf("refusal = %q, want %q", got, wantRefusal)
-		}
 		if got := util.BridgeRefusal(stateDir, "auth"); got != wantRefusal {
 			t.Fatalf("util.BridgeRefusal = %q, want %q", got, wantRefusal)
 		}
 		if err := os.MkdirAll(filepath.Join(stateDir, "auth", "auth"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if got := ProviderStartRefusal(stateDir, "auth"); got != "" {
+		if got := util.BridgeRefusal(stateDir, "auth"); got != "" {
 			t.Fatalf("after auth dir refusal = %q, want empty", got)
 		}
 	})

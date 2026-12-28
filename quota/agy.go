@@ -140,22 +140,6 @@ func agyReading(out []byte, models []util.AgyModel) ([]Window, error) {
 	return planWindows(ws)
 }
 
-// groupWindows maps a plan's pools through the shared model resolver and
-// leaves out every pool it cannot attribute: the omission shape a reader that
-// refuses to show an unattributed pool pins. The CLI's own read keeps such a
-// pool visible as display-only instead (agyReading), never paced.
-func groupWindows(groups []agyGroup, models []util.AgyModel) ([]Window, error) {
-	var ws []Window
-	for _, g := range groups {
-		covered, err := agyGroupModels(g, models)
-		if err != nil {
-			continue
-		}
-		ws = append(ws, agyGroupWindows(g, covered)...)
-	}
-	return planWindows(ws)
-}
-
 // agyGroupWindows turns one resolved pool's buckets into windows by the
 // summary's own label: the pool's first model's family ("7d claude"). Ids are
 // the router's lengths — "7d" for the weekly window, "5h" for the five-hour

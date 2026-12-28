@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -641,7 +642,7 @@ func TestClassifyLockedSkipsInventoryWhenSelectedModelCached(t *testing.T) { // 
 	})
 	swap(t, &dialectAutoFn, func(_, _, _ string) (string, string, int) { panic("probe") })
 	swap(t, &dialectOfFn, func(_, _, _ string, _ bool) (string, string, int) { panic("probe") })
-	rows, err := classifyLocked("https://gateway", "k", cache, "m", true)
+	rows, err := classifyLockedContext(context.Background(), "https://gateway", "k", cache, "m", true, nil, &classifyFallback)
 	if err != nil || len(rows) != 1 || rows[0].Model != "m" {
 		t.Fatalf("rows %v err %v", rows, err)
 	}
@@ -1522,7 +1523,7 @@ func TestCredentialIsNeverForwardedAcrossARedirect(t *testing.T) { // test_crede
 	if status != 0 || !indeterminate(status) {
 		t.Errorf("status %d", status)
 	}
-	if postJSON(bounce.URL+"/v1/messages", map[string]any{}, map[string]string{"x-api-key": "SECRET-KEY"}) != nil {
+	if postJSONContext(context.Background(), bounce.URL+"/v1/messages", map[string]any{}, map[string]string{"x-api-key": "SECRET-KEY"}) != nil {
 		t.Error("postJSON followed the redirect")
 	}
 	mu.Lock()

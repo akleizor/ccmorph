@@ -650,7 +650,7 @@ func TestHoldLiveGivesUpOnAStuckHolder(t *testing.T) {
 	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(paths.SetLockWait(0))
+	t.Cleanup(setLockWait(0))
 	// #217: the nil says the lock was not taken, and the error says why — a
 	// stuck holder, not a lock file that could not be made.
 	if f, why := HoldLive(profiles, "p", nil); f != nil || !errors.Is(why, paths.ErrLiveHeld) {

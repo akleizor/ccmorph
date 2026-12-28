@@ -115,7 +115,7 @@ def test_the_page_opens_with_requirements_and_reach_before_the_first_command():
     clone, and one-line installer caveat) with runnable install commands."""
     text = README.read_text(encoding="utf-8")
     opening = text.split("ccmorph-rc <route-profile>", 1)[0]
-    for word in ("macOS", "Python", "Homebrew", "one-line", "clone"):
+    for word in ("macOS", "Homebrew", "one-line", "clone"):
         assert word in opening, f"the opening no longer names {word}"
     assert '"$(brew --prefix ccmorph)/libexec/addons/remote-control/install.sh"' in opening
     assert "git clone" in opening and "addons/remote-control/install.sh" in opening

@@ -489,16 +489,6 @@ func snapshotOf(path string) (*Snapshot, error) {
 	return &Snapshot{ID: id, Text: text, Fields: fields}, err
 }
 
-// ProfileIdentity is nil for a symlink or an unreadable conf. It also pins the
-// profile's models.json, so a writer sees a discovery saved since it read.
-func ProfileIdentity(profile string) *Identity {
-	snap, _ := profileSnapshot(profile)
-	if snap == nil {
-		return nil
-	}
-	return snap.ID
-}
-
 // ManualValues are the user's context_window.<model> pins.
 func ManualValues(fields map[string]string) map[string]int64 {
 	const prefix = "context_window."
@@ -513,15 +503,6 @@ func ManualValues(fields map[string]string) map[string]int64 {
 		}
 	}
 	return out
-}
-
-// ProfileWindows is the profile's discovered and manual windows, manual winning.
-func ProfileWindows(profile string) (map[string]int64, error) {
-	path, err := ProfilePath(profile)
-	if err != nil {
-		return nil, err
-	}
-	return LoadInputs(path).Windows(), nil
 }
 
 // SetContext pins model's window, or clears the pin with "auto".

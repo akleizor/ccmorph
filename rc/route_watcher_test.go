@@ -456,8 +456,8 @@ func TestRouteLifetimeOwnerBindingArgv0(t *testing.T) {
 	if err := owner.Run(); err != nil {
 		t.Fatalf("run short-lived owner: %v", err)
 	}
-	if err := RetireRouteWith(core, owner.Process.Pid, handle); err != nil {
-		t.Fatalf("RetireRouteWith: %v", err)
+	if err := (&RouteWatcher{CorePath: core}).Retire(owner.Process.Pid, handle); err != nil {
+		t.Fatalf("Retire: %v", err)
 	}
 	content := string(routeWaitFile(t, handle, 5*time.Second))
 	want := fmt.Sprintf("argv0=ccmorph\narg1=_route_stop\narg2=%s\n", handle)
@@ -472,8 +472,8 @@ func TestRouteLifetimeEmptyHandle(t *testing.T) {
 	if err := watcher.Retire(1234, ""); err != nil {
 		t.Fatalf("Retire with empty handle = %v, want nil no-op", err)
 	}
-	if err := RetireRouteWith("core", 1234, ""); err != nil {
-		t.Fatalf("RetireRouteWith with empty handle = %v, want nil no-op", err)
+	if err := (&RouteWatcher{CorePath: "core"}).Retire(1234, ""); err != nil {
+		t.Fatalf("Retire with empty handle = %v, want nil no-op", err)
 	}
 	for _, pid := range []int{0, -7} {
 		err := watcher.Retire(pid, "handle")

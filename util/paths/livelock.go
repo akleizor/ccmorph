@@ -24,16 +24,8 @@ func LiveLockPath(profiles, name string) string {
 
 // LockWait bounds every lock the launch path takes: a holder stuck on a
 // stalled volume defers the work to the next launch instead of hanging the
-// session, which INTENT promise 8 forbids (#185). Tests shorten it through
-// SetLockWait.
+// session, which INTENT promise 8 forbids (#185). Tests shorten it directly.
 var LockWait = 2 * time.Second
-
-// SetLockWait replaces LockWait, for tests; the returned func restores it.
-func SetLockWait(d time.Duration) (restore func()) {
-	old := LockWait
-	LockWait = d
-	return func() { LockWait = old }
-}
 
 // FlockWithin takes how on f, retrying without blocking until LockWait
 // expires; false means someone else holds the lock past the wait and the

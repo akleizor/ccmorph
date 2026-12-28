@@ -116,7 +116,7 @@ func TestOpenLockedFileRetriesInterruptedFlock(t *testing.T) {
 }
 
 func TestLiveExclusiveLockSkipsASecondSharedHolder(t *testing.T) {
-	t.Cleanup(paths.SetLockWait(time.Second))
+	t.Cleanup(setLockWait(time.Second))
 	profiles := filepath.Join(t.TempDir(), "profiles")
 	if _, err := HoldLive(profiles, "p", nil); err != nil {
 		t.Fatal(err)
@@ -203,21 +203,6 @@ func TestUtilFlockCallSitesRetryInterruptedFlock(t *testing.T) {
 			t.Fatalf("guard probe during hold = %v, want EWOULDBLOCK", err)
 		}
 		release()
-	})
-
-	t.Run("MigrateProfileHome", func(t *testing.T) {
-		root := t.TempDir()
-		injected := interruptFlock(t, func(_, _, attempt int) bool { return attempt == 1 })
-		moved, err := MigrateProfileHome(filepath.Join(root, "legacy"), filepath.Join(root, "target"))
-		if err != nil {
-			t.Fatalf("MigrateProfileHome failed after injected EINTR (injected=%d): %v", *injected, err)
-		}
-		if moved {
-			t.Fatal("a missing legacy home must not report a move")
-		}
-		if *injected != 1 {
-			t.Errorf("injected EINTRs = %d, want 1", *injected)
-		}
 	})
 
 	t.Run("RemoveLive", func(t *testing.T) {
@@ -325,7 +310,7 @@ func TestUtilFlockCallSitesRetryInterruptedFlock(t *testing.T) {
 			t.Fatalf("HoldLive: %v", why)
 		}
 		t.Cleanup(func() { ReleaseLive(profiles, "p") })
-		restore := paths.SetLockWait(0)
+		restore := setLockWait(0)
 		defer restore()
 		injected := interruptFlock(t, func(fd, how, attempt int) bool {
 			return fd == int(live.Fd()) && how == syscall.LOCK_SH && attempt == 1

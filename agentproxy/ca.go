@@ -20,13 +20,10 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"github.com/akleizor/ccmorph/util/paths"
-	"io/fs"
 	"math/big"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
@@ -54,39 +51,18 @@ func LoadCA(dir string) (*CA, error) { return loadCA(dir, renewBefore, makeCA) }
 // costs nothing; the edge's is trusted by running sessions and is kept.
 const renewBefore = 30 * 24 * time.Hour
 
-// LoadEdgeCA is LoadCA for the Remote Control edge, whose first CA is the one
-// its proxy already had: legacy is that proxy's combined PEM (key and
-// certificate). Importing it keeps every session that trusts that certificate
-// trusting the edge across the change of proxy. Only when no legacy file
-// exists does the edge make its own: a legacy CA that cannot be adopted is an
-// error, never a silent new root that running sessions would reject. A CA
-// still valid but near its end is kept, and logf says so.
-func LoadEdgeCA(dir, legacy string, logf func(string, ...any)) (*CA, error) {
-	ca, err := loadCA(dir, 0, func(tmp string) error {
-		if legacy == "" {
-			return makeCA(tmp)
-		}
-		if _, err := os.Lstat(legacy); errors.Is(err, fs.ErrNotExist) {
-			return makeCA(tmp)
-		}
-		if err := importCA(tmp, legacy); err != nil {
-			return fmt.Errorf("the CA of the proxy this one replaces (%s) cannot be adopted: %w; "+
-				"running Remote Control sessions trust only that CA, so no new one is made in its place. "+
-				"To start on a new CA, remove %s and restart every Remote Control session", legacy, err, legacy)
-		}
-		return nil
-	})
+// LoadEdgeCA is LoadCA for the Remote Control edge: a CA it already keeps is
+// kept, and otherwise it makes its own. A CA still valid but near its end is
+// kept, and logf says so, since running sessions trust it.
+func LoadEdgeCA(dir string, logf func(string, ...any)) (*CA, error) {
+	ca, err := loadCA(dir, 0, makeCA)
 	if err != nil {
 		return nil, err
 	}
 	if left := time.Until(ca.cert.NotAfter); left < renewBefore && logf != nil {
-		remove := dir
-		if _, err := os.Lstat(legacy); legacy != "" && err == nil {
-			remove += " and " + legacy
-		}
 		logf("the CA in %s expires %s (in %d days); it is kept, since running sessions trust it. "+
 			"Before then, remove %s and restart every Remote Control session",
-			dir, ca.cert.NotAfter.Format(time.DateOnly), int(left.Hours()/24), remove)
+			dir, ca.cert.NotAfter.Format(time.DateOnly), int(left.Hours()/24), dir)
 	}
 	return ca, nil
 }
@@ -204,36 +180,6 @@ func parseKey(der []byte) (crypto.Signer, error) {
 		return k, nil
 	}
 	return x509.ParseECPrivateKey(der)
-}
-
-// importCA writes the CA kept in legacy (one PEM holding a private key and its
-// certificate) into dir as this package keeps one.
-func importCA(dir, legacy string) error {
-	b, err := os.ReadFile(legacy)
-	if err != nil {
-		return err
-	}
-	var certPEM, keyPEM []byte
-	for rest := b; ; {
-		var blk *pem.Block
-		blk, rest = pem.Decode(rest)
-		if blk == nil {
-			break
-		}
-		switch {
-		case blk.Type == "CERTIFICATE" && certPEM == nil:
-			certPEM = pem.EncodeToMemory(blk)
-		case strings.HasSuffix(blk.Type, "PRIVATE KEY") && keyPEM == nil:
-			keyPEM = pem.EncodeToMemory(blk)
-		}
-	}
-	if _, err := parseCA(certPEM, keyPEM, 0); err != nil {
-		return err
-	}
-	if err := writeFile(filepath.Join(dir, caKeyFile), keyPEM); err != nil {
-		return err
-	}
-	return writeFile(filepath.Join(dir, caCertFile), certPEM)
 }
 
 // Leaf is a server certificate for host, signed by the CA, held in memory only.

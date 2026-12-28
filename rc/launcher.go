@@ -480,8 +480,7 @@ func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, por
 	if args.Debug {
 		env["RC_LOG"] = newLogicalPath(s.bridge).join("debug.log").String()
 	}
-	cmd := exec.Command(s.rt.CorePath, "edge-proxy", "--listen", loopback(port), "--ca-dir", caDir.String(),
-		"--legacy-ca", newLogicalPath(s.bridge).join("mitm", "mitmproxy-ca.pem").String())
+	cmd := exec.Command(s.rt.CorePath, "edge-proxy", "--listen", loopback(port), "--ca-dir", caDir.String())
 	cmd.Env, cmd.Stdout, cmd.Stderr = envMapToSlice(env), ready, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {

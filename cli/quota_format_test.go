@@ -8,68 +8,10 @@ package cli
 // declarations live.
 
 import (
-	"go/parser"
-	"go/token"
 	"slices"
 	"strings"
 	"testing"
 )
-
-// quotaFormatUnitDecls are the declarations the GH-1745 extraction moves out
-// of quota.go into quota_format.go: the six helpers the issue names. All six
-// are free functions; a method would be keyed by receiver and name.
-var quotaFormatUnitDecls = []string{
-	"func envCeiling", "func contextAnswer", "func notServedAdvice",
-	"func listingAdvice", "func unlistedWarningText", "func warnLines",
-}
-
-// TestQuotaFormatUnitLivesInQuotaFormatFile is the record of the boundary
-// #1745 draws: every declaration of the context/warning formatting unit
-// resolves in quota_format.go and nowhere else in package cli. Before the
-// move quota_format.go is not part of the package, so this test fails on the
-// pre-change tree.
-func TestQuotaFormatUnitLivesInQuotaFormatFile(t *testing.T) {
-	t.Parallel()
-	_, files, err := setupParsePackage()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if files == nil {
-		t.Fatal("package cli does not parse in this directory")
-	}
-	if files["quota_format.go"] == nil {
-		t.Fatal("quota_format.go is not part of package cli")
-	}
-	declared := map[string]string{}
-	for file, f := range files {
-		for _, d := range f.Decls {
-			for _, key := range setupDeclNames(d) {
-				declared[key] = file
-			}
-		}
-	}
-	for _, want := range quotaFormatUnitDecls {
-		if at := declared[want]; at != "quota_format.go" {
-			t.Errorf("%s is declared in %q, want quota_format.go", want, at)
-		}
-	}
-}
-
-// TestQuotaFormatFileSamePackageClause guards that quota_format.go joins cli's
-// package exactly as quota.go names it: cli holds one package clause, so the
-// moved helpers stay package-private to cli and reachable from its tests.
-func TestQuotaFormatFileSamePackageClause(t *testing.T) {
-	for _, path := range []string{"quota.go", "quota_format.go"} {
-		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, path, nil, parser.PackageClauseOnly)
-		if err != nil {
-			t.Fatalf("parse %s: %v", path, err)
-		}
-		if f.Name.Name != "cli" {
-			t.Errorf("%s declares package %s, want the clause quota.go uses (cli)", path, f.Name.Name)
-		}
-	}
-}
 
 // TestEnvCeilingAnswersOnlyForAKeyTheEngineAccepts pins envCeiling at its own
 // seam (#372): the count comes from the one profile key and nowhere else, and

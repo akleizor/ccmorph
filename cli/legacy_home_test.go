@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // legacyLinkHome is GH-2138's outer home: a directory that already carries a
@@ -29,7 +31,11 @@ func legacyLinkHome(t *testing.T) string {
 	if err := os.MkdirAll(foreign, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("foreign", filepath.Join(home, ".claude-profiles")); err != nil {
+	cfgDir := filepath.Join(home, ".config")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(foreign, filepath.Join(cfgDir, "ccmorph")); err != nil {
 		t.Fatal(err)
 	}
 	return home
@@ -592,13 +598,28 @@ func TestHarnessScratchStaysOutOfTheIncomingHomeWhenTmpdirPointsInside(t *testin
 // over the same link: this is the suite's own witness that a legacy link does
 // reach secureDirs, that the vouch reaches across the exec, and that the
 // shield above has a failure to shield itself from.
+func TestHarnessHomeDefaultRootProbe(t *testing.T) {
+	root := paths.ProfileRoot()
+	l := &launcher{dir: root, profileDirs: filepath.Join(root, "profiles")}
+	_, errText, rc := dispatchOutput(t, l, "list")
+	if rc != 0 {
+		t.Fatalf("dispatch(list) failed (rc=%d): %s", rc, errText)
+	}
+}
+
 func TestAHarnessChildKeepsTheHomeItWasGiven(t *testing.T) {
 	home := legacyLinkHome(t)
-	out, err := legacyLinkChild(t, home, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHarnessHomeDefaultRootProbe$", "-test.v")
+	cmd.Env = append(os.Environ(), "HOME="+home, "XDG_CONFIG_HOME=")
+	vouchHome(t, cmd, home)
+	outB, err := cmd.CombinedOutput()
+	out := string(outB)
 	if err == nil {
-		t.Fatalf("a vouched child passed with a legacy link in its HOME — TestMain re-pinned the child's home\n%s", out)
+		t.Fatalf("a vouched child passed with a symlinked state root in its HOME — TestMain re-pinned the child's home\n%s", out)
 	}
-	if !strings.Contains(out, "legacy profile link points elsewhere") {
+	if !strings.Contains(out, "refusing symlinked state root") {
 		t.Fatalf("the child failed for another reason:\n%s", out)
 	}
 }

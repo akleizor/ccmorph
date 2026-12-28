@@ -32,7 +32,7 @@ Run every Check from the repository root after `make shim`. The suites use isola
 
    **Check:** Run `zsh tests/install_test.zsh`, `zsh tests/cli_configure_test.zsh`, and `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/doctor_test.py tests/cli_installed_test.py tests/profile_directory_test.py -q`. Require zero failures, fixture profiles and credentials unchanged after install, update and uninstall, no `claude` shim on `PATH`, and no edit to shell startup files. The boundary is written down in `docs/ARCHITECTURE.md#scope-and-ownership`.
 
-7. A session starts without a pile of helper processes: the core is one compiled binary and needs no Python except for the optional Remote Control add-on.
+7. A session starts without a pile of helper processes: the core is one compiled binary and needs no Python, including for the optional Remote Control add-on.
 
    **Check:** Run `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/no_python_test.py tests/launch_latency_test.py -q` and `go test ./cli/...`. Require zero failures. **Measurement gap:** no test counts the processes one session spawns or sets a start-up time limit, so a slow launch passes these tests.
 

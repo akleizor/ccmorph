@@ -67,8 +67,18 @@ func one(m string, v int64) map[string]int64 {
 	return o
 }
 
+// profileIdentityForTest pins the profile's conf and models.json, as a writer
+// sees them. It is nil for a symlink or an unreadable conf.
+func profileIdentityForTest(profile string) *Identity {
+	snap, _ := profileSnapshot(profile)
+	if snap == nil {
+		return nil
+	}
+	return snap.ID
+}
+
 func save(profile string, values map[string]int64) bool {
-	saved, err := SaveDiscovered(profile, values, ProfileIdentity(profile), true, nil, nil)
+	saved, err := SaveDiscoveredCtx(context.Background(), profile, values, profileIdentityForTest(profile), true, nil, nil)
 	if err != nil {
 		panic(err)
 	}
@@ -76,14 +86,20 @@ func save(profile string, values map[string]int64) bool {
 }
 
 func windowsOf(profile string) map[string]int64 {
-	w, err := ProfileWindows(profile)
+	path, err := ProfilePath(profile)
 	if err != nil {
 		panic(err)
 	}
-	return w
+	return LoadInputs(path).Windows()
 }
 
-func window(profile, model string) Record { return Resolve(profile, model) }
+func window(profile, model string) Record {
+	path, err := ProfilePath(profile)
+	if err != nil {
+		return NewInputs(nil).Resolve(model)
+	}
+	return LoadInputs(path).Resolve(model)
+}
 
 // Python: test_discovery_and_manual_values_share_conf_and_stay_profile_scoped.
 func TestDiscoveryAndManualValuesShareConfAndStayProfileScoped(t *testing.T) {
@@ -150,7 +166,7 @@ func TestDeletedRecreatedRenamedOrEditedProfileRejectsStaleCommit(t *testing.T) 
 		t.Run(mutation, func(t *testing.T) {
 			e := setup(t)
 			write(t, e.a, "type=apikey\napi_key=canary\n")
-			identity := ProfileIdentity("a")
+			identity := profileIdentityForTest("a")
 			switch mutation {
 			case "manual":
 				SetContext("a", "m", "400000")
@@ -162,7 +178,7 @@ func TestDeletedRecreatedRenamedOrEditedProfileRejectsStaleCommit(t *testing.T) 
 					write(t, e.a, "type=apikey\napi_key=canary\n")
 				}
 			}
-			if ok, _ := SaveDiscovered("a", one("m", 900000), identity, true, nil, nil); ok {
+			if ok, _ := SaveDiscoveredCtx(context.Background(), "a", one("m", 900000), identity, true, nil, nil); ok {
 				t.Fatal("stale commit accepted")
 			}
 			if b, err := os.ReadFile(e.a); err == nil && strings.Contains(string(b), "900000") {
@@ -462,14 +478,13 @@ func TestBundledCatalogueSizesAnUnknownRoutedModelByFamily(t *testing.T) {
 	e := setup(t)
 	write(t, filepath.Join(e.root, "share/model-catalogue.json"),
 		`{"models":{"x/fam-1":{"family":"fam","limit":{"context":300000}},"y/fam-2":{"family":"fam","limit":{"context":300000,"input":250000}}}}`)
-	_ = e
 	// Two family members with different values are ambiguous; equal values resolve.
-	if got := Resolve("a", "fam"); !got.Unprobed {
+	if got := window("a", "fam"); !got.Unprobed {
 		t.Fatalf("ambiguous family resolved: %+v", got)
 	}
 	write(t, filepath.Join(e.root, "share/model-catalogue.json"),
 		`{"models":{"x/fam-1":{"family":"fam","limit":{"context":300000}},"y/fam-2":{"family":"fam","limit":{"context":300000}}}}`)
-	if got := Resolve("a", "fam"); got.Window != 300000 || got.Source != "catalogue-bundled" {
+	if got := window("a", "fam"); got.Window != 300000 || got.Source != "catalogue-bundled" {
 		t.Fatalf("got %+v", got)
 	}
 }
@@ -484,7 +499,7 @@ func TestContextPinAndClear(t *testing.T) {
 		if err := SetContext("a", "known.model", tc.value); err != nil {
 			t.Fatal(err)
 		}
-		if r := Resolve("a", "known.model"); r.Window != tc.want {
+		if r := window("a", "known.model"); r.Window != tc.want {
 			t.Fatalf("%s: %+v", tc.value, r)
 		}
 	}
@@ -602,23 +617,5 @@ func TestResolveStripsEitherMarkerCaseOnceIssue544(t *testing.T) {
 	}
 	if got := in.Resolve("vendor[beta]"); got.SendID != "vendor[beta]" {
 		t.Fatalf("vendor[beta] cut: %+v", got)
-	}
-}
-
-// The raw resolver honors the session ceiling before mapping or manual pins.
-// Launch and inspect deliberately use Inputs to exclude a parent session's cap.
-func TestResolverSessionCeiling(t *testing.T) {
-	e := setup(t)
-	write(t, e.a, `type=apikey
-model_map={"claude-opus-5":"small-target"}
-context_window.small-target=128000
-context_window.m=400000
-`)
-	t.Setenv("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "150000")
-	for _, model := range []string{"m", "claude-opus-5"} {
-		want := Record{Window: 150000, SendID: model, Source: "conf"}
-		if got := Resolve("a", model); got != want {
-			t.Errorf("%s: got %+v, want %+v", model, got, want)
-		}
 	}
 }

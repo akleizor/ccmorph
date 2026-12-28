@@ -398,7 +398,7 @@ func TestCompactUsageLockAndLateWriter(t *testing.T) {
 	if err := u.write(r); err != nil {
 		t.Fatal(err)
 	}
-	lock, err := paths.UsageStoreLock(base, false)
+	lock, err := paths.UsageStoreLockWithin(base, false, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -624,7 +624,7 @@ func TestUsageStoreReadLockRefusesExclusiveHolder(t *testing.T) {
 	if err := os.MkdirAll(base, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	held, err := paths.UsageStoreLock(base, true)
+	held, err := paths.UsageStoreLockWithin(base, true, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

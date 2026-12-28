@@ -72,16 +72,3 @@ func LookupProfile(stateDir, name string, report func(string)) Profile {
 	}
 	return p
 }
-
-// ProviderStartRefusal returns why the bridge for profile cannot start in the
-// words its own launch would say, "" when it may start, and "" when the
-// profile is not a readable provider profile. Only a readable provider conf
-// produces a bridge refusal; another type, a missing conf or a conf the launch
-// refuses is not a bridge refusal.
-func ProviderStartRefusal(stateDir, name string) string {
-	p, err := ReadProfile(stateDir, name)
-	if err != nil || p.Type != "provider" {
-		return ""
-	}
-	return util.BridgeRefusal(stateDir, name)
-}

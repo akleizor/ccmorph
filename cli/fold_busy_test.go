@@ -19,7 +19,7 @@ func TestABusyFoldIsLoggedAndTheLaunchGoesOn(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("CCMORPH_SUBCOMMAND_LAUNCH", "0")
 	t.Setenv("CCMORPH_PRELAUNCH", "")
-	t.Cleanup(paths.SetLockWait(0))
+	t.Cleanup(setLockWait(0))
 
 	state, profiles := t.TempDir(), filepath.Join(t.TempDir(), "profiles")
 	name := "busy939"

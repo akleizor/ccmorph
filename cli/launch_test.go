@@ -699,38 +699,6 @@ func homeUnsetNoHomeLaunch(t *testing.T) (cwd string, l *launcher) {
 	return cwd, &launcher{dir: state, profileDirs: filepath.Join(state, "profiles")}
 }
 
-// GH-1065: secureDirs built the legacy profile home from a raw $HOME, so with
-// HOME unset it Lstat'ed ".claude-profiles" — the cwd's. A directory planted
-// there was migrated into the real profile storage and a compatibility symlink
-// left in its place: launch moving a directory out of whatever directory it
-// happened to start in. It reads the account home like every other home path.
-func TestHomeUnsetSecureDirsDoesNotMigrateTheCwdProfileHome(t *testing.T) {
-	cwd, l := homeUnsetNoHomeLaunch(t)
-	legacy := filepath.Join(cwd, ".claude-profiles")
-	if err := os.MkdirAll(filepath.Join(legacy, "p1"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(legacy, "p1.conf"), []byte("type=token\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if !l.secureDirs(false) {
-		t.Fatal("secureDirs failed")
-	}
-	st, err := os.Lstat(legacy)
-	if err != nil {
-		t.Fatalf("the cwd's .claude-profiles is gone: %v", err)
-	}
-	if !st.IsDir() {
-		t.Fatalf("the cwd's .claude-profiles is %v, not the directory launch was handed nothing about", st.Mode())
-	}
-	if b, _ := os.ReadFile(filepath.Join(legacy, "p1.conf")); string(b) != "type=token\n" {
-		t.Error("the planted profile home's contents must stay where they were")
-	}
-	if _, err := os.Lstat(filepath.Join(l.profileDirs, "p1.conf")); err == nil {
-		t.Error("the planted profile home was migrated into the profile storage")
-	}
-}
-
 // GH-1065: the same raw-$HOME join aimed the plugin index at the cwd, and a
 // planted known_marketplaces.json there was rewritten in place — its absolute
 // installLocation replaced with the rewrite's own target join, which was
@@ -1926,7 +1894,7 @@ func TestSetupDirRefusesALaunchWithoutItsLiveLock(t *testing.T) {
 	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(paths.SetLockWait(0))
+	t.Cleanup(setLockWait(0))
 	l := &launcher{profileDirs: profiles}
 	if l.setupDir("p", "proxy", liveRefuse) {
 		t.Fatal("a launch that could not take its live lock must not start claude")
@@ -1957,7 +1925,7 @@ func TestPersonAnswersRequiresTheLiveLockBeforeClaudeStarts(t *testing.T) {
 	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(paths.SetLockWait(0))
+	t.Cleanup(setLockWait(0))
 	l := &launcher{profileDirs: profiles}
 	saved := os.Stderr
 	r, w, err := os.Pipe()
@@ -2005,7 +1973,7 @@ func TestSetupDirProceedsForVerbsThatStartNoSession(t *testing.T) {
 		if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(paths.SetLockWait(0))
+		t.Cleanup(setLockWait(0))
 		l := &launcher{profileDirs: profiles}
 		saved := os.Stderr
 		r, w, err := os.Pipe()
@@ -2090,7 +2058,7 @@ func TestSetupDirLeavesTheAuthFilesToALaunchWhenTheLiveLockCannotBeMade(t *testi
 				t.Fatal(err)
 			}
 			blocker := cliBlockLiveLockDir(t, profiles)
-			t.Cleanup(paths.SetLockWait(0))
+			t.Cleanup(setLockWait(0))
 			t.Cleanup(func() { util.ReleaseLive(profiles, "p") })
 
 			ok, note := setupDirStderr(t, &launcher{profileDirs: profiles}, "p", "proxy", tc.policy)
@@ -2156,7 +2124,7 @@ func TestSetupDirStillRefusesAnInvalidAuthFileWhenTheLiveLockCannotBeMade(t *tes
 				t.Fatal(err)
 			}
 			cliBlockLiveLockDir(t, profiles)
-			t.Cleanup(paths.SetLockWait(0))
+			t.Cleanup(setLockWait(0))
 			t.Cleanup(func() { util.ReleaseLive(profiles, "p") })
 
 			ok, note := setupDirStderr(t, &launcher{profileDirs: profiles}, "p", "proxy", tc.policy)

@@ -13,8 +13,9 @@ removes the feature (see [Boundary](#boundary)).
 
 - macOS: the supervisor is a launchd LaunchAgent (`com.ccmorph.rc-hosts`).
 - The `claude` CLI and `zsh`, as ccmorph itself.
-- Python 3.8 or newer for the launcher and the supervisor. The proxy is ccmorph's own
-  (`ccmorph-core edge-proxy`); there is nothing else to install.
+- The launcher and supervisor are the compiled `ccmorph-core` (`rc`, `rc-hosts`).
+  The proxy is ccmorph's own (`ccmorph-core edge-proxy`); there is nothing else to
+  install.
 - Two ccmorph profiles: a Claude account profile (the account the phone
   signs in with) and an endpoint profile (the route that serves inference).
   `ccmorph add` creates both — see [First use](#first-use).

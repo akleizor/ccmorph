@@ -148,13 +148,6 @@ func (w *RouteWatcher) Retire(ownerPID int, handle string) error {
 	return nil
 }
 
-// RetireRouteWith starts the default detached route-lifetime watcher for
-// ownerPID and handle, matching the add-on's retire_route_with helper while
-// binding cleanup to the owner's kernel start identity.
-func RetireRouteWith(corePath string, ownerPID int, handle string) error {
-	return (&RouteWatcher{CorePath: corePath}).Retire(ownerPID, handle)
-}
-
 // RetireRouteWithStart starts a detached route-lifetime watcher bound to a
 // caller-supplied owner start token (for example a live edge record's started
 // field).

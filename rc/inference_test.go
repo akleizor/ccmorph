@@ -96,7 +96,7 @@ func TestInferenceWordUsesAgentproxyRouteEdge(t *testing.T) {
 		t.Fatalf("write ca: %v", err)
 	}
 	edgeFile := filepath.Join(edges, agentproxy.EdgeName("gw")+".json")
-	rawRec, err := EncodeEdgeRecord(EdgeRecord{
+	rawRec, err := EncodeRecord(EdgeRecord{
 		Route: Some("gw"),
 		PID:   Some(os.Getpid()),
 		Port:  Some(port),

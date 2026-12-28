@@ -325,28 +325,13 @@ func oneEdit(a, b string) bool {
 	return false
 }
 
-// secureDirs is _ccm_secure_dirs: refuse symlinked roots, migrate, create and
+// secureDirs is _ccm_secure_dirs: refuse symlinked roots, create and
 // tighten the state dirs (chmod is best effort), then migrate stored state.
 func (l *launcher) secureDirs(allowInvalidActive bool) bool {
 	for _, root := range []string{l.dir, l.profileDirs} {
 		if paths.IsSymlink(root) {
 			l.err("refusing symlinked state root '" + root + "'")
 			return false
-		}
-	}
-	legacyHome := filepath.Join(paths.Home(), ".claude-profiles")
-	if paths.Lexists(legacyHome) {
-		same := paths.IsSymlink(legacyHome) && paths.IsDir(l.profileDirs) && !paths.IsSymlink(l.profileDirs) &&
-			paths.Resolve(legacyHome) == paths.Resolve(l.profileDirs)
-		if !same {
-			moved, err := util.MigrateProfileHome(legacyHome, l.profileDirs)
-			if moved {
-				fmt.Fprintf(os.Stderr, "ccmorph: profile storage moved to %s; legacy path retained as a compatibility link\n", l.profileDirs)
-			}
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				return false
-			}
 		}
 	}
 	if os.MkdirAll(l.dir, 0o700) != nil || os.MkdirAll(l.profileDirs, 0o700) != nil {
@@ -382,7 +367,7 @@ func (l *launcher) normalizePluginIndex() {
 			continue
 		}
 		s := string(b)
-		if strings.Contains(s, filepath.Join(home, ".claude-profiles")+"/") || strings.Contains(s, l.profileDirs+"/") {
+		if strings.Contains(s, l.profileDirs+"/") {
 			util.NormalizePluginIndex(home, l.profileDirs)
 			return
 		}

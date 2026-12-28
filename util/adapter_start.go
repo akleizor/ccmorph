@@ -133,12 +133,6 @@ func AdapterFiles(root, name string) []string {
 	return files
 }
 
-// spawnAdapter starts `<core> adapter <profile> --auto [--model m] <lifetime>`
-// and waits for its first readiness line, as adapterStart's doc says.
-func spawnAdapter(core, profile, model string, lifetime []string, detach bool, logPath string, out, errw io.Writer) int {
-	return spawnAdapterProcess(core, profile, model, lifetime, detach, logPath, out, errw, nil, nil, nil)
-}
-
 func spawnAdapterProcess(core, profile, model string, lifetime []string, detach bool, logPath string, out, errw io.Writer,
 	budget *TicketBudget, process **os.Process, exited *<-chan struct{}) int {
 	// The bare id is the one the adapter is asked for and the one the

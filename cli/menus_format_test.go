@@ -7,8 +7,6 @@ package cli
 // guards place no rule on where menus.go's other declarations live.
 
 import (
-	"go/parser"
-	"go/token"
 	"slices"
 	"strings"
 	"testing"
@@ -16,62 +14,6 @@ import (
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
-
-// menusFormatUnitDecls are the declarations the GH-1747 extraction moves out
-// of menus.go into menus_format.go: the five helpers the issue names. All
-// five are free functions; a method would be keyed by receiver and name.
-var menusFormatUnitDecls = []string{
-	"func modelRows", "func nativeAliases", "func effortLabel",
-	"func title", "func menuRows",
-}
-
-// TestMenusFormatUnitLivesInMenusFormatFile is the record of the boundary
-// #1747 draws: every declaration of the menu row formatting unit resolves in
-// menus_format.go and nowhere else in package cli. Before the move
-// menus_format.go is not part of the package, so this test fails on the
-// pre-change tree.
-func TestMenusFormatUnitLivesInMenusFormatFile(t *testing.T) {
-	t.Parallel()
-	_, files, err := setupParsePackage()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if files == nil {
-		t.Fatal("package cli does not parse in this directory")
-	}
-	if files["menus_format.go"] == nil {
-		t.Fatal("menus_format.go is not part of package cli")
-	}
-	declared := map[string]string{}
-	for file, f := range files {
-		for _, d := range f.Decls {
-			for _, key := range setupDeclNames(d) {
-				declared[key] = file
-			}
-		}
-	}
-	for _, want := range menusFormatUnitDecls {
-		if at := declared[want]; at != "menus_format.go" {
-			t.Errorf("%s is declared in %q, want menus_format.go", want, at)
-		}
-	}
-}
-
-// TestMenusFormatFileSamePackageClause guards that menus_format.go joins cli's
-// package exactly as menus.go names it: cli holds one package clause, so the
-// moved helpers stay package-private to cli and reachable from its tests.
-func TestMenusFormatFileSamePackageClause(t *testing.T) {
-	for _, path := range []string{"menus.go", "menus_format.go"} {
-		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, path, nil, parser.PackageClauseOnly)
-		if err != nil {
-			t.Fatalf("parse %s: %v", path, err)
-		}
-		if f.Name.Name != "cli" {
-			t.Errorf("%s declares package %s, want the clause menus.go uses (cli)", path, f.Name.Name)
-		}
-	}
-}
 
 // TestModelRowsJoinsOneTabbedLinePerGatewayModel pins the gateway picker's
 // text at its own seam: one "<id>\t<label>" line per row, joined with

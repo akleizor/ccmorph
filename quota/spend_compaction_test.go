@@ -255,7 +255,7 @@ func TestQuotaSpendArchiveBusyCompactorDoesNotFailRead(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", state)
 	usage := filepath.Join(state, "ccmorph", "usage")
 	writeSpendFixture(t, filepath.Join(usage, "2026-10-18", "a.json"), spendArchiveReceipt("a", "turn", "2026-10-18T09:00:00Z", 1, 10))
-	lock, err := paths.UsageStoreLock(usage, true)
+	lock, err := paths.UsageStoreLockWithin(usage, true, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -669,7 +669,7 @@ func TestQuotaSpendBusyStoreRefusesWithinTheBound(t *testing.T) {
 	writeSpendFixture(t, filepath.Join(usage, "2026-10-18", "a.json"),
 		spendArchiveReceipt("a", "turn", "2026-10-18T09:00:00Z", 1, 10))
 	tallyMemo.key = ""
-	held, err := paths.UsageStoreLock(usage, true)
+	held, err := paths.UsageStoreLockWithin(usage, true, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -219,10 +219,8 @@ func TestRecoveredPickWaitsForFallbackLoopToFinish(t *testing.T) {
 				hold()
 				r.e.noteBackoff("picked", "pick-model", "60", http.StatusTooManyRequests)
 			}
-			if err := LeavePick(r.e.AgentsDir(), "session", "do work", Pick{Word: "picked", Model: "pick-model"}); err != nil {
-				t.Fatal(err)
-			}
-			r.post(t, msgs, "session", "worker", "fallback-model", "do work")
+			marked := stagePick(t, r.e.AgentsDir(), "session", "do work", Pick{Word: "picked", Model: "pick-model"})
+			r.post(t, msgs, "session", "worker", "fallback-model", marked)
 			g := r.expect(t, fallback, "fallback producer")
 			if g.body["model"] != "fallback-model" || (name == "account rejoin" && g.auth != "Bearer ACCOUNT-SECRET") {
 				t.Fatalf("wrong fallback producer: %+v", g)

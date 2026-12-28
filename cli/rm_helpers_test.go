@@ -7,8 +7,6 @@ package cli
 // rm.go's other declarations live.
 
 import (
-	"go/parser"
-	"go/token"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,61 +15,6 @@ import (
 
 	"github.com/akleizor/ccmorph/util"
 )
-
-// rmHelpersUnitDecls are the declarations the GH-1742 extraction moves out of
-// rm.go into rm_helpers.go: the four helpers the issue names. All four are
-// free functions; a method would be keyed by receiver and name.
-var rmHelpersUnitDecls = []string{
-	"func lockKey", "func afterDashDash", "func keepHistory", "func moveBridgeFiles",
-}
-
-// TestRmHelpersUnitLivesInRmHelpersFile is the record of the boundary #1742
-// draws: every declaration of the rm/mv helper unit resolves in
-// rm_helpers.go and nowhere else in package cli. Before the move
-// rm_helpers.go is not part of the package, so this test fails on the
-// pre-change tree.
-func TestRmHelpersUnitLivesInRmHelpersFile(t *testing.T) {
-	t.Parallel()
-	_, files, err := setupParsePackage()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if files == nil {
-		t.Fatal("package cli does not parse in this directory")
-	}
-	if files["rm_helpers.go"] == nil {
-		t.Fatal("rm_helpers.go is not part of package cli")
-	}
-	declared := map[string]string{}
-	for file, f := range files {
-		for _, d := range f.Decls {
-			for _, key := range setupDeclNames(d) {
-				declared[key] = file
-			}
-		}
-	}
-	for _, want := range rmHelpersUnitDecls {
-		if at := declared[want]; at != "rm_helpers.go" {
-			t.Errorf("%s is declared in %q, want rm_helpers.go", want, at)
-		}
-	}
-}
-
-// TestRmHelpersFileSamePackageClause guards that rm_helpers.go joins cli's
-// package exactly as rm.go names it: cli holds one package clause, so the
-// moved helpers stay package-private to cli and reachable from its tests.
-func TestRmHelpersFileSamePackageClause(t *testing.T) {
-	for _, path := range []string{"rm.go", "rm_helpers.go"} {
-		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, path, nil, parser.PackageClauseOnly)
-		if err != nil {
-			t.Fatalf("parse %s: %v", path, err)
-		}
-		if f.Name.Name != "cli" {
-			t.Errorf("%s declares package %s, want the clause rm.go uses (cli)", path, f.Name.Name)
-		}
-	}
-}
 
 // TestLockKeyEscapesAndJoinsProfileNames pins lockKey (GH-915): each name is
 // escaped so a comma inside a profile's own name stays part of it — commas

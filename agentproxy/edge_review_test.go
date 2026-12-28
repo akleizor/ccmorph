@@ -65,10 +65,8 @@ func turnBody(model, prompt string) []byte {
 func TestACompressedSubagentTurnIsClaimedByItsPick(t *testing.T) {
 	r := newEdgeRig(t, nil)
 	r.word(t, "account")
-	if err := LeavePick(r.e.AgentsDir(), "s1", "Fix parse()", Pick{Word: "route", Model: "kimi-k3"}); err != nil {
-		t.Fatal(err)
-	}
-	z := gz(t, turnBody("claude-opus-5-5", "Fix parse()"))
+	marked := stagePick(t, r.e.AgentsDir(), "s1", "Fix parse()", Pick{Word: "route", Model: "kimi-k3"})
+	z := gz(t, turnBody("claude-opus-5-5", marked))
 	if code, _ := r.send(t, msgs, "s1", "a1", z, map[string]string{"Content-Encoding": "gzip"}); code != 200 {
 		t.Fatalf("answered %d", code)
 	}
@@ -101,9 +99,7 @@ func TestAnUnchangedCompressedBodyGoesOnAsItCame(t *testing.T) {
 func TestAnUnreadableBodyWhileAPickWaitsGoesNowhere(t *testing.T) {
 	r := newEdgeRig(t, nil)
 	r.word(t, "account")
-	if err := LeavePick(r.e.AgentsDir(), "s1", "Fix parse()", Pick{Word: "route", Model: "kimi-k3"}); err != nil {
-		t.Fatal(err)
-	}
+	stagePick(t, r.e.AgentsDir(), "s1", "Fix parse()", Pick{Word: "route", Model: "kimi-k3"})
 	for name, enc := range map[string]string{"corrupt gzip": "gzip", "a coding the edge does not read": "br"} {
 		if code, _ := r.send(t, msgs, "s1", "a1", []byte("\x1f\x8b not really"), map[string]string{"Content-Encoding": enc}); code != http.StatusBadGateway {
 			t.Errorf("%s: answered %d", name, code)
@@ -131,10 +127,8 @@ func TestAnInferenceBodyOverTheCapKeepsItsRoutingDecision(t *testing.T) {
 		t.Fatalf("%+v", g)
 	}
 	r.word(t, "account")
-	if err := LeavePick(r.e.AgentsDir(), "s1", "Fix parse()", Pick{Word: "route", Model: "kimi-k3"}); err != nil {
-		t.Fatal(err)
-	}
-	if code, _ := r.send(t, msgs, "s1", "a1", turnBody("claude-opus-5-5", "Fix parse()"+strings.Repeat(" ", 1000)), nil); code != http.StatusBadGateway {
+	marked := stagePick(t, r.e.AgentsDir(), "s1", "Fix parse()", Pick{Word: "route", Model: "kimi-k3"})
+	if code, _ := r.send(t, msgs, "s1", "a1", turnBody("claude-opus-5-5", marked+strings.Repeat(" ", 1000)), nil); code != http.StatusBadGateway {
 		t.Fatalf("a turn a pick may claim answered %d", code)
 	}
 	r.quiet(t, r.first, "the account")
@@ -161,20 +155,23 @@ func TestAPrefixedFirstPartyBaseIsStillAnthropic(t *testing.T) {
 
 // --- the CA a restarted edge serves with (review finding 3) -------------------
 
-// legacyCA writes the combined PEM a replaced proxy kept, valid until notAfter.
-func legacyCA(t *testing.T, notAfter time.Time) (path string, certPEM []byte) {
+// writeExpiringCA writes a CA pair into dir that ends at notAfter.
+func writeExpiringCA(t *testing.T, dir string, notAfter time.Time) []byte {
 	t.Helper()
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), Subject: pkix.Name{CommonName: "mitmproxy"},
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), Subject: pkix.Name{CommonName: "edge test CA"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: notAfter,
 		KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true}
 	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	pk8, _ := x509.MarshalPKCS8PrivateKey(key)
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk8})
-	path = filepath.Join(t.TempDir(), "mitmproxy-ca.pem")
-	write(t, path, append(keyPEM, certPEM...))
-	return path, certPEM
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, caCertFile), certPEM)
+	write(t, filepath.Join(dir, caKeyFile), keyPEM)
+	return certPEM
 }
 
 type logLines struct {
@@ -194,55 +191,32 @@ func (l *logLines) String() string {
 	return strings.Join(l.lines, "\n")
 }
 
-// A legacy CA that exists but cannot be adopted stops the edge with the reason
-// and the fix; it is never replaced by a new root running sessions reject.
-func TestALegacyCAThatCannotBeAdoptedIsAnError(t *testing.T) {
-	expired, _ := legacyCA(t, time.Now().Add(-time.Minute))
-	garbage := filepath.Join(t.TempDir(), "mitmproxy-ca.pem")
-	write(t, garbage, []byte("not a PEM"))
-	unreadable := t.TempDir() // a directory where the file should be
-	for name, legacy := range map[string]string{"garbage": garbage, "unreadable": unreadable, "expired": expired} {
-		dir := filepath.Join(t.TempDir(), "edge-ca")
-		ca, err := LoadEdgeCA(dir, legacy, t.Logf)
-		if err == nil {
-			t.Errorf("%s: a new CA was made in its place", name)
-			continue
-		}
-		if ca != nil || !strings.Contains(err.Error(), legacy) || !strings.Contains(err.Error(), "remove") {
-			t.Errorf("%s: %v", name, err)
-		}
-		if _, err := os.Stat(filepath.Join(dir, caCertFile)); err == nil {
-			t.Errorf("%s: a CA was left in %s", name, dir)
-		}
-	}
-}
-
-// A legacy CA still valid but near its end is adopted and kept, and the log
-// says when it ends and what to do before then.
-func TestALegacyCANearItsEndIsKeptAndSaidSo(t *testing.T) {
-	legacy, certPEM := legacyCA(t, time.Now().AddDate(0, 0, 10))
+// A kept CA still valid but near its end is kept, and the log says when it
+// ends and what to do before then.
+func TestAnEdgeCANearItsEndIsKeptAndSaidSo(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "edge-ca")
-	for i := 0; i < 2; i++ { // the first start adopts it, the next one keeps it
+	certPEM := writeExpiringCA(t, dir, time.Now().AddDate(0, 0, 10))
+	for i := 0; i < 2; i++ {
 		var log logLines
-		ca, err := LoadEdgeCA(dir, legacy, log.logf)
+		ca, err := LoadEdgeCA(dir, log.logf)
 		if err != nil || !bytes.Equal(ca.PEM, certPEM) {
-			t.Fatalf("start %d: the legacy CA was not kept: %v", i, err)
+			t.Fatalf("start %d: the kept CA was not kept: %v", i, err)
 		}
-		if !strings.Contains(log.String(), "expires") || !strings.Contains(log.String(), legacy) {
+		if !strings.Contains(log.String(), "expires") || !strings.Contains(log.String(), dir) {
 			t.Fatalf("start %d: the log does not say so: %q", i, log.String())
 		}
 	}
 }
 
-// With no legacy CA at all the edge makes its own, silently.
-func TestNoLegacyCAMakesTheEdgesOwn(t *testing.T) {
+// With no CA yet the edge makes its own, silently, and keeps it.
+func TestTheEdgeMakesItsOwnCA(t *testing.T) {
 	var log logLines
 	dir := filepath.Join(t.TempDir(), "edge-ca")
-	ca, err := LoadEdgeCA(dir, filepath.Join(t.TempDir(), "absent.pem"), log.logf)
+	ca, err := LoadEdgeCA(dir, log.logf)
 	if err != nil || ca == nil || log.String() != "" {
 		t.Fatalf("%v %q", err, log.String())
 	}
-	if again, err := LoadEdgeCA(dir, "", log.logf); err != nil || !bytes.Equal(again.PEM, ca.PEM) {
+	if again, err := LoadEdgeCA(dir, log.logf); err != nil || !bytes.Equal(again.PEM, ca.PEM) {
 		t.Fatalf("the edge's own CA was not kept: %v", err)
 	}
 }

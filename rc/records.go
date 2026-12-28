@@ -413,37 +413,8 @@ func DecodeRecord[T any](data []byte) (T, error) {
 	return rec, nil
 }
 
-// EncodeEdgeRecord encodes an EdgeRecord.
-func EncodeEdgeRecord(rec EdgeRecord) ([]byte, error) { return EncodeRecord(rec) }
-
 // DecodeEdgeRecord decodes an EdgeRecord.
 func DecodeEdgeRecord(data []byte) (EdgeRecord, error) { return DecodeRecord[EdgeRecord](data) }
-
-// EncodeSidecarRecord encodes a SidecarRecord.
-func EncodeSidecarRecord(rec SidecarRecord) ([]byte, error) { return EncodeRecord(rec) }
-
-// DecodeSidecarRecord decodes a SidecarRecord.
-func DecodeSidecarRecord(data []byte) (SidecarRecord, error) {
-	return DecodeRecord[SidecarRecord](data)
-}
-
-// EncodeUpRecord encodes an UpRecord.
-func EncodeUpRecord(rec UpRecord) ([]byte, error) { return EncodeRecord(rec) }
-
-// DecodeUpRecord decodes an UpRecord.
-func DecodeUpRecord(data []byte) (UpRecord, error) { return DecodeRecord[UpRecord](data) }
-
-// EncodeHeldRecord encodes a HeldRecord.
-func EncodeHeldRecord(rec HeldRecord) ([]byte, error) { return EncodeRecord(rec) }
-
-// DecodeHeldRecord decodes a HeldRecord.
-func DecodeHeldRecord(data []byte) (HeldRecord, error) { return DecodeRecord[HeldRecord](data) }
-
-// EncodeHostedRecord encodes a HostedRecord.
-func EncodeHostedRecord(rec HostedRecord) ([]byte, error) { return EncodeRecord(rec) }
-
-// DecodeHostedRecord decodes a HostedRecord.
-func DecodeHostedRecord(data []byte) (HostedRecord, error) { return DecodeRecord[HostedRecord](data) }
 
 // EncodeHandoffRecord encodes the secret-bearing switch payload.
 func EncodeHandoffRecord(rec HandoffRecord) ([]byte, error) { return EncodeRecord(rec) }
@@ -488,13 +459,4 @@ func WriteHandoffRecord(path string, rec HandoffRecord, opts AtomicWriteOptions)
 		opts.MkdirMode = PrivateDirMode
 	}
 	return AtomicWrite(path, data, opts)
-}
-
-// ReadHandoffRecord reads and decodes a bounded switch-<profile>.json record.
-func ReadHandoffRecord(path string) (HandoffRecord, error) {
-	data, err := ReadRecordBytes(path, MaxRecordBytes)
-	if err != nil {
-		return HandoffRecord{}, err
-	}
-	return DecodeHandoffRecord(data)
 }

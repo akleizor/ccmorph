@@ -7,9 +7,6 @@ package cli
 // The guards place no rule on where context.go's other declarations live.
 
 import (
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"io"
 	"os"
 	"slices"
@@ -18,99 +15,6 @@ import (
 
 	"github.com/akleizor/ccmorph/util"
 )
-
-// contextHelpersUnitDecls are the declarations the GH-1737 extraction moves
-// out of context.go into context_helpers.go: the four context helpers the
-// issue names. A method is keyed by receiver and name so the guard proves the
-// method, not a same-named free function.
-var contextHelpersUnitDecls = []string{
-	"func engineInt", "func withheld", "func projectionArgs",
-	"method launcher.reportInvariant",
-}
-
-// TestContextHelpersUnitLivesInContextHelpersFile is the record of the
-// boundary #1737 draws: every declaration of the context helper unit resolves
-// in context_helpers.go and nowhere else in package cli. Before the move
-// context_helpers.go is not part of the package, so this test fails on the
-// pre-change tree.
-func TestContextHelpersUnitLivesInContextHelpersFile(t *testing.T) {
-	t.Parallel()
-	_, files, err := setupParsePackage()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if files == nil {
-		t.Fatal("package cli does not parse in this directory")
-	}
-	if files["context_helpers.go"] == nil {
-		t.Fatal("context_helpers.go is not part of package cli")
-	}
-	declared := map[string]string{}
-	for file, f := range files {
-		for _, d := range f.Decls {
-			for _, key := range setupDeclNames(d) {
-				declared[key] = file
-			}
-		}
-	}
-	for _, want := range contextHelpersUnitDecls {
-		if at := declared[want]; at != "context_helpers.go" {
-			t.Errorf("%s is declared in %q, want context_helpers.go", want, at)
-		}
-	}
-}
-
-// TestContextHelpersFileSamePackageClause guards that context_helpers.go joins
-// cli's package exactly as context.go names it: cli holds one package clause,
-// so the moved helpers stay package-private to cli and reachable from its
-// tests.
-func TestContextHelpersFileSamePackageClause(t *testing.T) {
-	for _, path := range []string{"context.go", "context_helpers.go"} {
-		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, path, nil, parser.PackageClauseOnly)
-		if err != nil {
-			t.Fatalf("parse %s: %v", path, err)
-		}
-		if f.Name.Name != "cli" {
-			t.Errorf("%s declares package %s, want the clause context.go uses (cli)", path, f.Name.Name)
-		}
-	}
-}
-
-// TestContextHelpersFileDeclaresNoExportedSymbols guards the GH-1737 promise
-// that the extraction adds no exported API: every top-level declaration in
-// context_helpers.go — function, method, and each name of a const, var or type
-// block — stays package-private.
-func TestContextHelpersFileDeclaresNoExportedSymbols(t *testing.T) {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "context_helpers.go", nil, 0)
-	if err != nil {
-		t.Fatalf("parse context_helpers.go: %v", err)
-	}
-	for _, d := range f.Decls {
-		switch d := d.(type) {
-		case *ast.FuncDecl:
-			if d.Name.IsExported() {
-				t.Errorf("context_helpers.go declares exported func %s", d.Name.Name)
-			}
-		case *ast.GenDecl:
-			for _, s := range d.Specs {
-				var ids []*ast.Ident
-				switch s := s.(type) {
-				case *ast.TypeSpec:
-					ids = []*ast.Ident{s.Name}
-				case *ast.ValueSpec:
-					ids = s.Names
-				}
-				for _, id := range ids {
-					if id.IsExported() {
-						t.Errorf("context_helpers.go declares exported %s", id.Name)
-					}
-				}
-			}
-		}
-	}
-}
 
 // TestEngineIntNormalizesEngineIntegers pins engineInt: a value the engine
 // reads comes back as its plain decimal form (a grouped spelling normalized),

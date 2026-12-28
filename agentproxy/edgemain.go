@@ -32,9 +32,7 @@ import (
 //	RC_INFERENCE       optional path of the switch file; the state is read beside it (edge.go)
 //
 // The flags: --listen <host:port> and --ca-dir <dir> (the CA kept there, made
-// on first use), and --legacy-ca <pem> (the combined key and certificate of the
-// proxy this one replaces, imported once so sessions that trust it keep
-// trusting; one that exists and cannot be imported fails the start).
+// on first use).
 //
 // Once it listens, with what it holds published, it prints one line on stdout,
 // `READY pid=<its pid> port=<port>`, which is what the launcher waits for.
@@ -43,7 +41,6 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	listen := fs.String("listen", "127.0.0.1:0", "address to serve on")
 	caDir := fs.String("ca-dir", "", "directory the proxy's CA is kept in")
-	legacy := fs.String("legacy-ca", "", "combined PEM of the CA to adopt when none is kept yet")
 	if fs.Parse(args) != nil {
 		return 2
 	}
@@ -98,7 +95,7 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 	if err := os.MkdirAll(*caDir, 0o700); err != nil {
 		return fail("%v", err)
 	}
-	ca, err := LoadEdgeCA(filepath.Clean(*caDir), *legacy, func(f string, a ...any) {
+	ca, err := LoadEdgeCA(filepath.Clean(*caDir), func(f string, a ...any) {
 		fmt.Fprintf(stderr, "edge-proxy: "+f+"\n", a...)
 	})
 	if err != nil {
