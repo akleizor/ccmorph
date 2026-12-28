@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.76 — 2026-12-29
+
+- **Unbiased `search` domain routing**: only enforce the `search` domain family allowlist in `router/policy.go:Authorize` when `domains.search` is non-empty, so omitting `domains` from `router.json` routes `search` tasks by `searchElo` and expected cost instead of rejecting all candidates (#2231).
+- **Spill receipt lookup on collision**: locate pre-#633 spill receipts by content when filenames collide (#2228).
+- **Test stability**: publish private view records atomically and wait for content in `util` session tests (#2222).
+
 ## v0.6.75 — 2026-12-28
 
 - **Generic ACP-to-Messages bridge (`acpbridge/`)**: extract the provider-agnostic stdio ACP JSON-RPC transport, session prefix cache, multimodal prompt builder, XML client-tool streaming parser, unified `turnOutput` SSE/batch pipeline, and HTTP/supersession server out of `agyadapter/` into `acpbridge/`, parameterized by `acpbridge.Backend`; slim `agyadapter/` to ~274 prod LOC (`auth.go` + `agy.go`) (#2221).
