@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/akleizor/ccmorph/profile"
@@ -247,7 +248,13 @@ func TestProbeNudgeStartsOnlyAnExecutableCore(t *testing.T) {
 	probesWith := func(t *testing.T, mode os.FileMode) int {
 		dir := t.TempDir()
 		core := filepath.Join(dir, "ccmorph-core")
-		if err := os.WriteFile(core, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
+		// Hold syscall.ForkLock across open+write+close so a concurrent t.Parallel() fork
+		// on Linux cannot inherit the write fd and trigger ETXTBSY (golang/go#22315);
+		// matches util/adapter_start_test.go:fakeCore.
+		syscall.ForkLock.Lock()
+		err := os.WriteFile(core, []byte("#!/bin/sh\nexit 0\n"), 0o600)
+		syscall.ForkLock.Unlock()
+		if err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Chmod(core, mode); err != nil { // pin the mode: WriteFile filters it through the host umask
