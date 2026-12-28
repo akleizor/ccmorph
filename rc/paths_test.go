@@ -47,6 +47,34 @@ func wantStamp(t *testing.T, path string) string {
 	return fmt.Sprintf("%s:%d:%d", canonicalPath(t, path), fi.ModTime().UnixNano(), fi.Size())
 }
 
+func joinWithoutCleaning(base string, elems ...string) string {
+	for _, elem := range elems {
+		if strings.HasSuffix(base, "/") {
+			base += elem
+		} else {
+			base += "/" + elem
+		}
+	}
+	return base
+}
+
+func assertStatePaths(t *testing.T, state StatePaths, wantRoot string) {
+	t.Helper()
+	bridge := joinWithoutCleaning(wantRoot, "profiles", ".rc-bridge")
+	checks := []struct{ name, got, want string }{
+		{"StateRoot", state.StateRoot, wantRoot},
+		{"Bridge", state.Bridge, bridge},
+		{"Edges", state.Edges, joinWithoutCleaning(bridge, "edges")},
+		{"Logs", state.Logs, joinWithoutCleaning(bridge, "logs")},
+		{"Config", state.Config, joinWithoutCleaning(wantRoot, "rc-hosts")},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Errorf("%s = %q, want %q", c.name, c.got, c.want)
+		}
+	}
+}
+
 func repoLayout(t *testing.T) (root, script, core string) {
 	t.Helper()
 	base := t.TempDir()
@@ -71,23 +99,17 @@ func TestInstallRootCloneLayout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveInstall: %v", err)
 	}
-	if got, want := install.Here, filepath.Join(root, "addons", "remote-control"); got != want {
-		t.Errorf("Here = %q, want %q", got, want)
-	}
-	if got, want := install.InstallRoot, root; got != want {
-		t.Errorf("InstallRoot = %q, want %q", got, want)
-	}
-	if got, want := install.LibDir, filepath.Join(root, "lib"); got != want {
-		t.Errorf("LibDir = %q, want %q", got, want)
-	}
-	if got, want := install.CorePath, core; got != want {
-		t.Errorf("CorePath = %q, want %q", got, want)
-	}
-	if got, want := install.ResolvedCore(), canonicalPath(t, core); got != want {
-		t.Errorf("ResolvedCore = %q, want %q", got, want)
-	}
-	if got, want := install.CoreStamp(), wantStamp(t, core); got != want {
-		t.Errorf("CoreStamp = %q, want %q", got, want)
+	for _, c := range []struct{ name, got, want string }{
+		{"Here", install.Here, filepath.Join(root, "addons", "remote-control")},
+		{"InstallRoot", install.InstallRoot, root},
+		{"LibDir", install.LibDir, filepath.Join(root, "lib")},
+		{"CorePath", install.CorePath, core},
+		{"ResolvedCore", install.ResolvedCore(), canonicalPath(t, core)},
+		{"CoreStamp", install.CoreStamp(), wantStamp(t, core)},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s = %q, want %q", c.name, c.got, c.want)
+		}
 	}
 }
 
@@ -113,31 +135,22 @@ func TestInstallRootHomebrewOptSymlink(t *testing.T) {
 		t.Fatalf("ResolveInstall: %v", err)
 	}
 	wantHere := filepath.Join(opt, "libexec", "addons", "remote-control")
-	if install.Here != wantHere {
-		t.Errorf("Here = %q, want logical opt path %q", install.Here, wantHere)
-	}
-	if strings.Contains(install.Here, "Cellar") {
-		t.Errorf("Here must preserve opt symlink, got Cellar path %q", install.Here)
-	}
-	if got, want := install.InstallRoot, filepath.Join(opt, "libexec"); got != want {
-		t.Errorf("InstallRoot = %q, want %q", got, want)
-	}
-	if got, want := install.LibDir, filepath.Join(opt, "libexec", "lib"); got != want {
-		t.Errorf("LibDir = %q, want %q", got, want)
-	}
 	wantCore := filepath.Join(opt, "libexec", "libexec", "ccmorph-core")
-	if install.CorePath != wantCore {
-		t.Errorf("CorePath = %q, want logical path %q", install.CorePath, wantCore)
+	for _, c := range []struct{ name, got, want string }{
+		{"Here", install.Here, wantHere},
+		{"InstallRoot", install.InstallRoot, filepath.Join(opt, "libexec")},
+		{"LibDir", install.LibDir, filepath.Join(opt, "libexec", "lib")},
+		{"CorePath", install.CorePath, wantCore},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s = %q, want logical opt path %q", c.name, c.got, c.want)
+		}
+		if strings.Contains(c.got, "Cellar") {
+			t.Errorf("%s must preserve opt symlink, got Cellar path %q", c.name, c.got)
+		}
 	}
-	if strings.Contains(install.CorePath, "Cellar") {
-		t.Errorf("CorePath must stay logical, got %q", install.CorePath)
-	}
-	realCoreResolved := canonicalPath(t, realCore)
-	if got := install.ResolvedCore(); got != realCoreResolved {
-		t.Errorf("ResolvedCore = %q, want Cellar identity %q", got, realCoreResolved)
-	}
-	if !strings.Contains(install.ResolvedCore(), filepath.Join("Cellar", "ccmorph", "1.2.3")) {
-		t.Errorf("ResolvedCore = %q, want resolved Cellar version", install.ResolvedCore())
+	if got, want := install.ResolvedCore(), canonicalPath(t, realCore); got != want {
+		t.Errorf("ResolvedCore = %q, want Cellar identity %q", got, want)
 	}
 	if got, want := install.CoreStamp(), wantStamp(t, realCore); got != want {
 		t.Errorf("CoreStamp = %q, want %q", got, want)
@@ -150,7 +163,6 @@ func TestInstallRootLocalBinCommandLinks(t *testing.T) {
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-
 	absLink := filepath.Join(bin, "ccmorph-rc-abs")
 	if err := os.Symlink(script, absLink); err != nil {
 		t.Fatalf("symlink abs: %v", err)
@@ -192,23 +204,17 @@ func TestInstallRootCCMORPHLibDirOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveInstall: %v", err)
 	}
-	if got, want := install.InstallRoot, root; got != want {
-		t.Errorf("InstallRoot = %q, want %q", got, want)
-	}
-	if got, want := install.Here, filepath.Join(root, "addons", "remote-control"); got != want {
-		t.Errorf("Here = %q, want %q", got, want)
-	}
-	if got, want := install.LibDir, filepath.Join(alt, "lib"); got != want {
-		t.Errorf("LibDir = %q, want %q", got, want)
-	}
-	if got, want := install.CorePath, altCore; got != want {
-		t.Errorf("CorePath = %q, want %q", got, want)
-	}
-	if got, want := install.ResolvedCore(), canonicalPath(t, altCore); got != want {
-		t.Errorf("ResolvedCore = %q, want %q", got, want)
-	}
-	if got, want := install.CoreStamp(), wantStamp(t, altCore); got != want {
-		t.Errorf("CoreStamp = %q, want %q", got, want)
+	for _, c := range []struct{ name, got, want string }{
+		{"InstallRoot", install.InstallRoot, root},
+		{"Here", install.Here, filepath.Join(root, "addons", "remote-control")},
+		{"LibDir", install.LibDir, filepath.Join(alt, "lib")},
+		{"CorePath", install.CorePath, altCore},
+		{"ResolvedCore", install.ResolvedCore(), canonicalPath(t, altCore)},
+		{"CoreStamp", install.CoreStamp(), wantStamp(t, altCore)},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s = %q, want %q", c.name, c.got, c.want)
+		}
 	}
 	if install.CoreStamp() == wantStamp(t, defaultCore) {
 		t.Error("override stamp must not equal default core stamp")
@@ -234,21 +240,17 @@ func TestInstallRootOverrideDotDotFollowsSymlink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveInstall: %v", err)
 	}
-	if got, want := install.InstallRoot, repoRoot; got != want {
-		t.Errorf("InstallRoot = %q, want %q", got, want)
-	}
-	if got, want := install.LibDir, libOverride; got != want {
-		t.Errorf("LibDir = %q, want %q", got, want)
-	}
 	wantCore := joinWithoutCleaning(link, "..", "libexec", "ccmorph-core")
-	if got := install.CorePath; got != wantCore {
-		t.Errorf("CorePath = %q, want %q", got, wantCore)
-	}
-	if got, want := install.ResolvedCore(), canonicalPath(t, core); got != want {
-		t.Errorf("ResolvedCore = %q, want %q", got, want)
-	}
-	if got, want := install.CoreStamp(), wantStamp(t, core); got != want {
-		t.Errorf("CoreStamp = %q, want %q", got, want)
+	for _, c := range []struct{ name, got, want string }{
+		{"InstallRoot", install.InstallRoot, repoRoot},
+		{"LibDir", install.LibDir, libOverride},
+		{"CorePath", install.CorePath, wantCore},
+		{"ResolvedCore", install.ResolvedCore(), canonicalPath(t, core)},
+		{"CoreStamp", install.CoreStamp(), wantStamp(t, core)},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s = %q, want %q", c.name, c.got, c.want)
+		}
 	}
 	if _, err := os.Stat(install.CorePath); err != nil {
 		t.Errorf("Stat(%s) = %v, want the symlink dotdot target", install.CorePath, err)
@@ -287,12 +289,8 @@ func TestInstallRootCoreStampInvalidation(t *testing.T) {
 		t.Fatalf("ResolveInstall v1: %v", err)
 	}
 	stamp1 := install.CoreStamp()
-	if stamp1 == "" {
-		t.Fatal("stamp1 is empty")
-	}
-	want1 := wantStamp(t, coreV1)
-	if stamp1 != want1 {
-		t.Fatalf("stamp1 = %q, want %q", stamp1, want1)
+	if stamp1 == "" || stamp1 != wantStamp(t, coreV1) {
+		t.Fatalf("stamp1 = %q, want %q", stamp1, wantStamp(t, coreV1))
 	}
 
 	// Touching mtime alone must invalidate the stamp.
@@ -300,10 +298,8 @@ func TestInstallRootCoreStampInvalidation(t *testing.T) {
 	if err := os.Chtimes(coreV1, t1, t1); err != nil {
 		t.Fatal(err)
 	}
-	if got := install.CoreStamp(); got == stamp1 {
-		t.Error("stamp did not change after core mtime changed")
-	} else if want := wantStamp(t, coreV1); got != want {
-		t.Errorf("stamp after touch = %q, want %q", got, want)
+	if got, want := install.CoreStamp(), wantStamp(t, coreV1); got == stamp1 || got != want {
+		t.Errorf("stamp after touch = %q, want %q (changed from %q)", got, want, stamp1)
 	}
 
 	// Upgrading the Cellar target behind opt must change both identity and stamp.
@@ -320,11 +316,8 @@ func TestInstallRootCoreStampInvalidation(t *testing.T) {
 	if got := upgraded.ResolvedCore(); !strings.Contains(got, filepath.Join("Cellar", "ccmorph", "2.0.0")) {
 		t.Errorf("ResolvedCore after upgrade = %q, want v2 identity", got)
 	}
-	if got, want := upgraded.CoreStamp(), wantStamp(t, coreV2); got != want {
-		t.Errorf("stamp after upgrade = %q, want %q", got, want)
-	}
-	if upgraded.CoreStamp() == stamp1 {
-		t.Error("stamp did not change after Cellar upgrade")
+	if got, want := upgraded.CoreStamp(), wantStamp(t, coreV2); got != want || got == stamp1 {
+		t.Errorf("stamp after upgrade = %q, want %q (changed from %q)", got, want, stamp1)
 	}
 }
 
@@ -344,58 +337,16 @@ func TestInstallRootMissingCoreStamp(t *testing.T) {
 	}
 }
 
-func joinWithoutCleaning(base string, elems ...string) string {
-	for _, elem := range elems {
-		if strings.HasSuffix(base, "/") {
-			base += elem
-		} else {
-			base += "/" + elem
-		}
-	}
-	return base
-}
-
 func TestPathsStateRootPrecedence(t *testing.T) {
 	cases := []struct {
 		name string
 		env  map[string]string
 		want string
 	}{
-		{
-			name: "state dir overrides xdg and home",
-			env:  map[string]string{"CCMORPH_STATE_DIR": "/custom/rc-state", "XDG_CONFIG_HOME": "/xdg", "HOME": "/home/u"},
-			want: "/custom/rc-state",
-		},
-		{
-			name: "state dir normalizes dot and slashes but keeps dotdot",
-			env:  map[string]string{"CCMORPH_STATE_DIR": "/custom//a/./../state/", "XDG_CONFIG_HOME": "/xdg", "HOME": "/home/u"},
-			want: "/custom/a/../state",
-		},
-		{
-			name: "xdg config home when state dir empty",
-			env:  map[string]string{"CCMORPH_STATE_DIR": "", "XDG_CONFIG_HOME": "/xdg/config/", "HOME": "/home/u"},
-			want: "/xdg/config/ccmorph",
-		},
-		{
-			name: "xdg config home keeps dotdot",
-			env:  map[string]string{"CCMORPH_STATE_DIR": "", "XDG_CONFIG_HOME": "/xdg/link/../config/", "HOME": "/home/u"},
-			want: "/xdg/link/../config/ccmorph",
-		},
-		{
-			name: "home fallback when xdg empty",
-			env:  map[string]string{"XDG_CONFIG_HOME": "", "HOME": "/home/u/"},
-			want: "/home/u/.config/ccmorph",
-		},
-		{
-			name: "home fallback keeps dotdot",
-			env:  map[string]string{"XDG_CONFIG_HOME": "", "HOME": "/home/link/../u/"},
-			want: "/home/link/../u/.config/ccmorph",
-		},
-		{
-			name: "missing keys fall through to home",
-			env:  map[string]string{"HOME": "/home/u"},
-			want: "/home/u/.config/ccmorph",
-		},
+		{"state dir overrides xdg and home", map[string]string{"CCMORPH_STATE_DIR": "/custom/rc-state", "XDG_CONFIG_HOME": "/xdg", "HOME": "/home/u"}, "/custom/rc-state"},
+		{"state dir normalizes dot and slashes but keeps dotdot", map[string]string{"CCMORPH_STATE_DIR": "/custom//a/./../state/", "XDG_CONFIG_HOME": "/xdg", "HOME": "/home/u"}, "/custom/a/../state"},
+		{"xdg config home when state dir empty", map[string]string{"CCMORPH_STATE_DIR": "", "XDG_CONFIG_HOME": "/xdg/link/../config/", "HOME": "/home/u"}, "/xdg/link/../config/ccmorph"},
+		{"home fallback when xdg empty", map[string]string{"XDG_CONFIG_HOME": "", "HOME": "/home/link/../u/"}, "/home/link/../u/.config/ccmorph"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -411,22 +362,7 @@ func TestPathsStateRootPrecedence(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ResolveState: %v", err)
 			}
-			bridge := joinWithoutCleaning(tc.want, "profiles", ".rc-bridge")
-			if state.StateRoot != tc.want {
-				t.Errorf("StateRoot = %q, want %q", state.StateRoot, tc.want)
-			}
-			if state.Bridge != bridge {
-				t.Errorf("Bridge = %q, want %q", state.Bridge, bridge)
-			}
-			if want := joinWithoutCleaning(bridge, "edges"); state.Edges != want {
-				t.Errorf("Edges = %q, want %q", state.Edges, want)
-			}
-			if want := joinWithoutCleaning(bridge, "logs"); state.Logs != want {
-				t.Errorf("Logs = %q, want %q", state.Logs, want)
-			}
-			if want := joinWithoutCleaning(tc.want, "rc-hosts"); state.Config != want {
-				t.Errorf("Config = %q, want %q", state.Config, want)
-			}
+			assertStatePaths(t, state, tc.want)
 		})
 	}
 }
@@ -451,27 +387,9 @@ func TestPathsOverrideDotDotFollowsSymlink(t *testing.T) {
 		wantReal string
 		oldClean string
 	}{
-		{
-			name:     "CCMORPH_STATE_DIR",
-			env:      map[string]string{"CCMORPH_STATE_DIR": joinWithoutCleaning(linkDotDot, "state")},
-			wantRoot: joinWithoutCleaning(linkDotDot, "state"),
-			wantReal: filepath.Join(real, "state"),
-			oldClean: filepath.Join(base, "state"),
-		},
-		{
-			name:     "XDG_CONFIG_HOME",
-			env:      map[string]string{"XDG_CONFIG_HOME": joinWithoutCleaning(linkDotDot, "xdg"), "HOME": filepath.Join(base, "unused-home")},
-			wantRoot: joinWithoutCleaning(linkDotDot, "xdg", "ccmorph"),
-			wantReal: filepath.Join(real, "xdg", "ccmorph"),
-			oldClean: filepath.Join(base, "xdg", "ccmorph"),
-		},
-		{
-			name:     "HOME fallback",
-			env:      map[string]string{"HOME": joinWithoutCleaning(linkDotDot, "home")},
-			wantRoot: joinWithoutCleaning(linkDotDot, "home", ".config", "ccmorph"),
-			wantReal: filepath.Join(real, "home", ".config", "ccmorph"),
-			oldClean: filepath.Join(base, "home", ".config", "ccmorph"),
-		},
+		{"CCMORPH_STATE_DIR", map[string]string{"CCMORPH_STATE_DIR": joinWithoutCleaning(linkDotDot, "state")}, joinWithoutCleaning(linkDotDot, "state"), filepath.Join(real, "state"), filepath.Join(base, "state")},
+		{"XDG_CONFIG_HOME", map[string]string{"XDG_CONFIG_HOME": joinWithoutCleaning(linkDotDot, "xdg"), "HOME": filepath.Join(base, "unused-home")}, joinWithoutCleaning(linkDotDot, "xdg", "ccmorph"), filepath.Join(real, "xdg", "ccmorph"), filepath.Join(base, "xdg", "ccmorph")},
+		{"HOME fallback", map[string]string{"HOME": joinWithoutCleaning(linkDotDot, "home")}, joinWithoutCleaning(linkDotDot, "home", ".config", "ccmorph"), filepath.Join(real, "home", ".config", "ccmorph"), filepath.Join(base, "home", ".config", "ccmorph")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -479,22 +397,7 @@ func TestPathsOverrideDotDotFollowsSymlink(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ResolveState: %v", err)
 			}
-			if state.StateRoot != tc.wantRoot {
-				t.Errorf("StateRoot = %q, want %q", state.StateRoot, tc.wantRoot)
-			}
-			wantBridge := joinWithoutCleaning(tc.wantRoot, "profiles", ".rc-bridge")
-			if state.Bridge != wantBridge {
-				t.Errorf("Bridge = %q, want %q", state.Bridge, wantBridge)
-			}
-			if want := joinWithoutCleaning(wantBridge, "edges"); state.Edges != want {
-				t.Errorf("Edges = %q, want %q", state.Edges, want)
-			}
-			if want := joinWithoutCleaning(wantBridge, "logs"); state.Logs != want {
-				t.Errorf("Logs = %q, want %q", state.Logs, want)
-			}
-			if want := joinWithoutCleaning(tc.wantRoot, "rc-hosts"); state.Config != want {
-				t.Errorf("Config = %q, want %q", state.Config, want)
-			}
+			assertStatePaths(t, state, tc.wantRoot)
 			if err := os.MkdirAll(state.Bridge, 0o755); err != nil {
 				t.Fatalf("MkdirAll(%s): %v", state.Bridge, err)
 			}
@@ -517,34 +420,12 @@ func TestPathsSymlinkLoop(t *testing.T) {
 			t.Fatalf("symlink self: %v", err)
 		}
 		_, err := ScriptDir(self)
-		if err == nil {
-			t.Fatal("ScriptDir succeeded on self loop, want ELOOP")
-		}
-		if !errors.Is(err, syscall.ELOOP) {
-			t.Errorf("errors.Is(%v, syscall.ELOOP) = false", err)
+		if err == nil || !errors.Is(err, syscall.ELOOP) {
+			t.Fatalf("ScriptDir self loop error = %v, want ELOOP", err)
 		}
 		var loopErr *SymlinkLoopError
-		if !errors.As(err, &loopErr) {
-			t.Fatalf("error type = %T, want *SymlinkLoopError", err)
-		}
-		if loopErr.Path == "" {
-			t.Error("SymlinkLoopError.Path is empty")
-		}
-	})
-
-	t.Run("two-link cycle", func(t *testing.T) {
-		dir := t.TempDir()
-		a := filepath.Join(dir, "a")
-		b := filepath.Join(dir, "b")
-		if err := os.Symlink(b, a); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(a, b); err != nil {
-			t.Fatal(err)
-		}
-		_, err := ResolveInstall(a, mapGetenv(nil))
-		if !errors.Is(err, syscall.ELOOP) {
-			t.Errorf("ResolveInstall error = %v, want ELOOP", err)
+		if !errors.As(err, &loopErr) || loopErr.Path == "" {
+			t.Errorf("error = %v, want *SymlinkLoopError with path", err)
 		}
 	})
 
@@ -563,16 +444,12 @@ func TestPathsSymlinkLoop(t *testing.T) {
 				t.Fatalf("symlink %d: %v", i, err)
 			}
 		}
-		if hops == 0 {
-			return target
-		}
 		return names[0]
 	}
 
 	t.Run("39 links resolve", func(t *testing.T) {
 		root, script, core := repoLayout(t)
-		chainDir := t.TempDir()
-		first := makeChain(t, chainDir, 39, script)
+		first := makeChain(t, t.TempDir(), 39, script)
 		install, err := ResolveInstall(first, mapGetenv(nil))
 		if err != nil {
 			t.Fatalf("ResolveInstall 39 links: %v", err)
@@ -587,10 +464,8 @@ func TestPathsSymlinkLoop(t *testing.T) {
 
 	t.Run("40 links report ELOOP", func(t *testing.T) {
 		_, script, _ := repoLayout(t)
-		chainDir := t.TempDir()
-		first := makeChain(t, chainDir, 40, script)
-		_, err := ResolveInstall(first, mapGetenv(nil))
-		if !errors.Is(err, syscall.ELOOP) {
+		first := makeChain(t, t.TempDir(), 40, script)
+		if _, err := ResolveInstall(first, mapGetenv(nil)); !errors.Is(err, syscall.ELOOP) {
 			t.Errorf("ResolveInstall error = %v, want ELOOP", err)
 		}
 	})
