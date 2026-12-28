@@ -33,6 +33,26 @@ func writeGatewayConf(t *testing.T, state, name, body string) string {
 	return p
 }
 
+// staleStandInCore writes the non-executable libexec/ccmorph-core stand-in.
+// Its mtime is backdated on purpose: since GH-2208 a client whose core is
+// strictly newer than a supervised daemon's binary drains the daemon to
+// rotate it onto the new binary, and a file written just now would read as
+// strictly newer than the in-process daemon (whose identity is the test
+// binary). These fixtures stand in for an already-current core, not an
+// upgrade, so their identity must not outrank the running daemon's.
+func staleStandInCore(t *testing.T, libexec string) string {
+	t.Helper()
+	p := filepath.Join(libexec, "ccmorph-core")
+	if err := os.WriteFile(p, []byte("\x7fELF"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestDaemonSharesInstanceAcrossLeasesAndTracksOnlySessions(t *testing.T) {
 	state := t.TempDir()
 	profiles := filepath.Join(state, "profiles")
@@ -429,10 +449,7 @@ func TestAgentProxySurvivesServeRestartAndPortMove(t *testing.T) {
 
 	// Stand-in executable libexec/ccmorph-core path (not a #! script so acquireAdapterLease uses daemon.sock).
 	libexec := t.TempDir()
-	coreBin := filepath.Join(libexec, "ccmorph-core")
-	if err := os.WriteFile(coreBin, []byte("\x7fELF"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	staleStandInCore(t, libexec)
 
 	l := &launcher{
 		dir:         state,
@@ -568,9 +585,7 @@ func TestSubagentTargetEvictsWhenDaemonClosesInProcess(t *testing.T) {
 	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n")
 
 	libexec := t.TempDir()
-	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("\x7fELF"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	staleStandInCore(t, libexec)
 
 	ds1 := newDaemonServer(state, profiles, true, nil)
 	ds1.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
@@ -665,9 +680,7 @@ func TestProactiveOriginWatchUpdatesBashEnvWhileIdleAndRouterOff(t *testing.T) {
 	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n")
 
 	libexec := t.TempDir()
-	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("\x7fELF"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	staleStandInCore(t, libexec)
 
 	ds1 := newDaemonServer(state, profiles, true, nil)
 	ds1.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {

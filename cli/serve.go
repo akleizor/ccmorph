@@ -133,6 +133,9 @@ func (l *launcher) serveIO(args []string, stdout, stderr io.Writer, stopCh <-cha
 	case <-sig:
 	case <-parentDone:
 	case <-stopCh:
+	case <-ds.Done():
+		// A drain completed (socket unlinked, leases finished): exit so the
+		// supervisor respawns serve on the upgraded binary.
 	}
 	return 0
 }

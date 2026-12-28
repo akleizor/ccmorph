@@ -3,18 +3,118 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/util"
 )
+
+// requireUnixSocket skips a test whose subject must bind a private Unix socket,
+// but only on the sandbox's permission refusal (same policy as util's
+// requireLoopback for #611): EPERM or EACCES at bind is a stable environment
+// fact and gets one loud skip; every other listen error stays a visible failure.
+func requireUnixSocket(t *testing.T) {
+	t.Helper()
+	// Probe in a fresh short directory: t.TempDir() names the test in the path,
+	// and a long name alone can outgrow macOS's 104-byte sun_path.
+	dir, err := os.MkdirTemp("", "sockprobe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	l, err := net.Listen("unix", filepath.Join(dir, "p.sock"))
+	if err != nil {
+		var errno syscall.Errno
+		if errors.As(err, &errno) && (errno == syscall.EPERM || errno == syscall.EACCES) {
+			t.Skip("SKIP: unix socket bind denied in this sandbox (runs in CI)")
+		}
+		t.Fatalf("unix socket probe failed: %v", err)
+	}
+	l.Close()
+}
+
+// GH-2208: after a client drains it, a supervised `ccmorph serve` must exit on
+// its own with code 0 once its leases finish, so the supervisor
+// (launchd/systemd KeepAlive) respawns it on the upgraded binary. Before this,
+// serve stayed parked in its select after the drain completed, and the client
+// fell through to spawning a competing unsupervised daemon.
+func TestServeExitsAfterDrainWhenIdle(t *testing.T) {
+	requireUnixSocket(t)
+	state := t.TempDir()
+	profiles := filepath.Join(state, "profiles")
+	if err := os.MkdirAll(profiles, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokFile := filepath.Join(t.TempDir(), "serve.token")
+	if err := os.WriteFile(tokFile, []byte("drain-token-2208\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	l := &launcher{dir: state, profileDirs: profiles, libexec: t.TempDir()}
+	pr, pw := io.Pipe()
+	var stderr bytes.Buffer
+	stopCh := make(chan struct{})
+	done := make(chan int, 1)
+	go func() {
+		done <- l.serveIO([]string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
+		pw.Close()
+	}()
+	exited := false
+	defer func() {
+		if !exited {
+			close(stopCh)
+			<-done
+		}
+	}()
+
+	readyLine, err := bufio.NewReader(pr).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read READY: %v stderr=%q", err, stderr.String())
+	}
+	if !strings.HasPrefix(readyLine, "READY pid=") {
+		t.Fatalf("unexpected READY line: %q", readyLine)
+	}
+
+	sock := util.DaemonSocketPath(state)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		h, err := util.ProbeDaemonHealth(sock)
+		if err == nil && h.Supervised && !h.Draining {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("supervised control socket never came up (last probe health=%+v err=%v) stderr=%q", h, err, stderr.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if err := util.SendDaemonDrain(sock); err != nil {
+		t.Fatalf("SendDaemonDrain: %v", err)
+	}
+	select {
+	case rc := <-done:
+		exited = true
+		if rc != 0 {
+			t.Fatalf("serve exited %d after drain, want 0; stderr=%q", rc, stderr.String())
+		}
+	case <-time.After(2 * time.Second): // strictly under supervisedRestartGrace (2.5s)
+		t.Fatal("supervised serve did not exit on its own after the drain completed")
+	}
+	if _, err := os.Stat(sock); !os.IsNotExist(err) {
+		t.Fatalf("drained serve left its socket %s behind", sock)
+	}
+}
 
 func TestServeHelpAnswersWithoutProvisioningState(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "missing-state")

@@ -314,7 +314,14 @@ func EnsureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
 	}
 	wantProxy := AmbientProxyFingerprint()
 	reusable := func(h DaemonHealth) bool {
-		return h.Supervised || (h.Binary == wantBin && h.ProxyEnv == wantProxy)
+		if h.Binary == wantBin && h.ProxyEnv == wantProxy {
+			return true
+		}
+		// A supervised daemon is reused even with a stale ambient proxy (the
+		// supervisor's environment survives a respawn), and an older client
+		// never downgrades it; only a strictly newer client replaces it, by
+		// draining so the supervisor respawns serve on the upgraded binary.
+		return h.Supervised && !IsCoreIdentityOlder(h.Binary, wantBin)
 	}
 	if h, err := ProbeDaemonHealth(sockPath); err == nil && !h.Draining {
 		if reusable(h) {
@@ -349,9 +356,10 @@ func EnsureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
 			if reusable(h) {
 				return sockPath, nil
 			}
-			// Auto-spawned daemon running an older binary or stale ambient proxy
-			// environment: drain it so existing sessions finish cleanly while our
-			// new daemon takes daemon.sock.
+			// Daemon we may not reuse — auto-spawned with an older binary or
+			// stale ambient proxy, or supervised with a strictly older binary:
+			// drain it so existing sessions finish cleanly while the daemon
+			// that takes daemon.sock (ours, or the supervisor's respawn) does.
 			_ = SendDaemonDrain(sockPath)
 			dl := time.Now().Add(2 * time.Second)
 			for time.Now().Before(dl) {
