@@ -122,10 +122,8 @@ GOTEST_RUN = out=$$(mktemp); ( $(1) ) >"$$out" 2>&1; rc=$$?; cat "$$out"; rm -f 
 test-go: test-go-vet
 	@$(MAKE) --no-print-directory -j6 test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome
 
-# Race detector pass over concurrent packages (cli, util, adapter, agentproxy,
-# shim, translator, acpbridge, rc, agyadapter, quota, router). Runs in make gate
-# so concurrency bugs in daemon, proxy, bridge, and shim state fail before landing.
-RACE_PKGS := ./cli/... ./util/... ./adapter ./agentproxy ./shim ./translator ./acpbridge ./rc ./agyadapter ./quota ./router
+# Run the race detector across all Go packages in the local gate and CI.
+RACE_PKGS := ./...
 test-go-race:
 	@$(call GOTEST_RUN,go test -race -count=1 $(RACE_PKGS)); [ $$rc -eq 0 ] || exit $$rc
 
@@ -199,17 +197,18 @@ GO_ARCH_LINT_CMD ?= go run $(GO_ARCH_LINT)
 boundaries:
 	@$(GO_ARCH_LINT_CMD) check || { echo "ERROR: an import crosses a boundary in .go-arch-lint.yml. Fix: import from the tier below, or move the code; see docs/ARCHITECTURE.md \"Import boundaries\"."; exit 1; }
 
-# Dead-code gate (#1351): unreachable functions in production or test packages
-# fail the gate. Pinned and run by version, matching GO_ARCH_LINT above, so
-# go.mod gains no tool dependency.
+# Dead-code gate (#1351): check test binaries and production entry points separately
+# so references from tests do not hide unused production functions. Pin the tool
+# by version, matching GO_ARCH_LINT, so go.mod gains no tool dependency.
 DEADCODE := golang.org/x/tools/cmd/deadcode@v0.54.0
 DEADCODE_CMD ?= go run $(DEADCODE)
 deadcode:
-	@out=$$($(DEADCODE_CMD) -test ./...); \
-	rc=$$?; \
-	if [ $$rc -ne 0 ] || [ -n "$$out" ]; then \
-		[ -n "$$out" ] && printf '%s\n' "$$out"; \
-		echo "ERROR: deadcode found unreachable func(s) — delete it or wire it."; \
+	@out=$$($(DEADCODE_CMD) -test ./...); rc=$$?; \
+	out2=$$($(DEADCODE_CMD) ./cmd/...); rc2=$$?; \
+	if [ $$rc -ne 0 ] || [ $$rc2 -ne 0 ] || [ -n "$$out" ] || [ -n "$$out2" ]; then \
+		[ -n "$$out" ] && printf 'With test entry points:\n%s\n' "$$out"; \
+		[ -n "$$out2" ] && printf 'With production entry points:\n%s\n' "$$out2"; \
+		echo "ERROR: deadcode reported findings or failed; see diagnostics above."; \
 		exit 1; \
 	fi
 

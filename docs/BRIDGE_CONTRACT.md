@@ -90,7 +90,7 @@ looks for bare names in the installation's `libexec/` first, then on `PATH`.
 
 Return `X-Ccmorph-Driver-Version` on the health endpoint (`X-Ccmorph-Core`
 is also accepted). Use the same release version as the core, in the format
-`version|mtime_ns|sha256_16` from `util.BinaryIdentity`: semantic version,
+`version|mtime_ns|sha256_16` from `bridge.BinaryIdentity`: semantic version,
 executable modification time in nanoseconds and the first 16 hex digits of
 its SHA-256. A newer release or a later rebuild supersedes the running
 instance. A removed executable with a different identity also qualifies, as

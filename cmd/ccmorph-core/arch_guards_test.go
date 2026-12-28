@@ -632,3 +632,215 @@ deps:
 		t.Fatalf("bloated self-test = %v, want [shim -> util]", got)
 	}
 }
+
+// scanExportedMutableHooks flags (a) any exported package-level var with a
+// func(...) type or initialized to a func literal, and (b) any exported
+// package-level func Set*Hooks(...) global hook mutator.
+func scanExportedMutableHooks(tree fs.FS) ([]string, error) {
+	var findings []string
+	files, err := walkNonTestGo(tree, func(_ string, f *ast.File, fset *token.FileSet) {
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.GenDecl:
+				if d.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					isFuncType := false
+					if vs.Type != nil {
+						_, isFuncType = ast.Unparen(vs.Type).(*ast.FuncType)
+					}
+					for i, name := range vs.Names {
+						if !name.IsExported() {
+							continue
+						}
+						if isFuncType {
+							findings = append(findings, fmt.Sprintf("%s: exported mutable hook var %s", fset.PositionFor(name.Pos(), false), name.Name))
+							continue
+						}
+						if i < len(vs.Values) {
+							if _, isFuncLit := ast.Unparen(vs.Values[i]).(*ast.FuncLit); isFuncLit {
+								findings = append(findings, fmt.Sprintf("%s: exported mutable hook var %s", fset.PositionFor(name.Pos(), false), name.Name))
+							}
+						}
+					}
+				}
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name.IsExported() && strings.HasPrefix(d.Name.Name, "Set") && strings.HasSuffix(d.Name.Name, "Hooks") {
+					findings = append(findings, fmt.Sprintf("%s: exported global hook mutator %s", fset.PositionFor(d.Pos(), false), d.Name.Name))
+				}
+			}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	if files == 0 {
+		return nil, fmt.Errorf("exported mutable hooks guard scanned zero Go files")
+	}
+	return findings, nil
+}
+
+func TestNoExportedMutableHooks(t *testing.T) {
+	t.Parallel()
+	findings, err := scanExportedMutableHooks(os.DirFS(repoRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range findings {
+		t.Error(msg)
+	}
+
+	synthetic := fstest.MapFS{
+		"pkg/bad.go": {Data: []byte(`package pkg
+var HookA func(int) error
+var HookB = func() {}
+func SetFooHooks() {}
+func SetHooks() {}
+`)},
+		"pkg/ok.go": {Data: []byte(`package pkg
+var internalA func()
+var internalB = func() {}
+var ExportedVal = "ok"
+type S struct{}
+func (*S) SetFooHooks() {}
+func setFooHooks() {}
+`)},
+		"pkg/ok_test.go": {Data: []byte(`package pkg
+var TestHook func()
+func SetTestHooks() {}
+`)},
+	}
+	got, err := scanExportedMutableHooks(synthetic)
+	if err != nil {
+		t.Fatalf("self-test failed: %v", err)
+	}
+	want := []string{
+		"pkg/bad.go:2:5: exported mutable hook var HookA",
+		"pkg/bad.go:3:5: exported mutable hook var HookB",
+		"pkg/bad.go:4:1: exported global hook mutator SetFooHooks",
+		"pkg/bad.go:5:1: exported global hook mutator SetHooks",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("self-test findings = %q, want %q", got, want)
+	}
+}
+
+func serveMethodCall(expr ast.Expr) (string, bool) {
+	call, ok := ast.Unparen(expr).(*ast.CallExpr)
+	if !ok {
+		return "", false
+	}
+	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return "", false
+	}
+	if sel.Sel.Name == "Serve" || sel.Sel.Name == "ListenAndServe" {
+		return sel.Sel.Name, true
+	}
+	return "", false
+}
+
+func isBlankIdent(expr ast.Expr) bool {
+	id, ok := ast.Unparen(expr).(*ast.Ident)
+	return ok && id.Name == "_"
+}
+
+// scanDiscardedServeErrors flags any discarded .Serve(...) or .ListenAndServe(...)
+// call: bare expression statement, go statement, or assignment to _.
+func scanDiscardedServeErrors(tree fs.FS) ([]string, error) {
+	var findings []string
+	files, err := walkNonTestGo(tree, func(_ string, f *ast.File, fset *token.FileSet) {
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch stmt := n.(type) {
+			case *ast.ExprStmt:
+				if name, ok := serveMethodCall(stmt.X); ok {
+					findings = append(findings, fmt.Sprintf("%s: discarded %s error (bare call)", fset.PositionFor(stmt.Pos(), false), name))
+				}
+			case *ast.GoStmt:
+				if name, ok := serveMethodCall(stmt.Call); ok {
+					findings = append(findings, fmt.Sprintf("%s: discarded %s error (bare go statement)", fset.PositionFor(stmt.Pos(), false), name))
+				}
+			case *ast.AssignStmt:
+				for i, rhs := range stmt.Rhs {
+					name, ok := serveMethodCall(rhs)
+					if !ok {
+						continue
+					}
+					if i < len(stmt.Lhs) && isBlankIdent(stmt.Lhs[i]) {
+						findings = append(findings, fmt.Sprintf("%s: discarded %s error (assigned to _)", fset.PositionFor(stmt.Pos(), false), name))
+					}
+				}
+			}
+			return true
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	if files == 0 {
+		return nil, fmt.Errorf("serve error guard scanned zero Go files")
+	}
+	return findings, nil
+}
+
+func TestHTTPServersHandleServeErrors(t *testing.T) {
+	t.Parallel()
+	findings, err := scanDiscardedServeErrors(os.DirFS(repoRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range findings {
+		t.Error(msg)
+	}
+
+	synthetic := fstest.MapFS{
+		"pkg/bad.go": {Data: []byte(`package pkg
+import "net/http"
+func bad(srv *http.Server) {
+	_ = srv.Serve(nil)
+	srv.Serve(nil)
+	go srv.Serve(nil)
+	_ = srv.ListenAndServe()
+	srv.ListenAndServe()
+	go srv.ListenAndServe()
+}
+`)},
+		"pkg/ok.go": {Data: []byte(`package pkg
+import "net/http"
+func ok(srv *http.Server, errCh chan error) error {
+	go func() { errCh <- srv.Serve(nil) }()
+	if err := srv.Serve(nil); err != nil {
+		return err
+	}
+	return srv.ListenAndServe()
+}
+`)},
+		"pkg/ok_test.go": {Data: []byte(`package pkg
+import "net/http"
+func testBad(srv *http.Server) {
+	go srv.Serve(nil)
+	_ = srv.ListenAndServe()
+}
+`)},
+	}
+	got, err := scanDiscardedServeErrors(synthetic)
+	if err != nil {
+		t.Fatalf("self-test failed: %v", err)
+	}
+	want := []string{
+		"pkg/bad.go:4:2: discarded Serve error (assigned to _)",
+		"pkg/bad.go:5:2: discarded Serve error (bare call)",
+		"pkg/bad.go:6:2: discarded Serve error (bare go statement)",
+		"pkg/bad.go:7:2: discarded ListenAndServe error (assigned to _)",
+		"pkg/bad.go:8:2: discarded ListenAndServe error (bare call)",
+		"pkg/bad.go:9:2: discarded ListenAndServe error (bare go statement)",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("self-test findings = %q, want %q", got, want)
+	}
+}

@@ -223,7 +223,7 @@ already holds fails the whole export before anything is written, naming the fold
 exactly like a malformed receipt **[test]** — one `YYYY-MM-DD.jsonl` per local-time day,
 and a `ccusage.json` that prices a billed or estimated cost as is and leaves every other
 turn to ccusage's own list prices. It runs no Python, starts no service, and reads no
-transcript and no credential. It reads the store through `shim.ReadUsageReceipts`, the reader the report and quota use, keys a response with `util.ResponseKey` and prices it with quota's `priceOf`, so a turn is one turn, and billed, estimated or unpriced the same way, in all three. The export is stricter than quota on one point: a complete receipt it cannot place fails the whole export, where quota skips it. Each receipt's own `timestamp` decides
+transcript and no credential. It reads the store through `shim.ReadUsageReceipts`, the reader the report and quota use, keys a response with `wire.ResponseKey` and prices it with quota's `priceOf`, so a turn is one turn, and billed, estimated or unpriced the same way, in all three. The export is stricter than quota on one point: a complete receipt it cannot place fails the whole export, where quota skips it. Each receipt's own `timestamp` decides
 its day and its range, never the file's mtime **[test]**, and the exported stamp is UTC
 milliseconds with a `Z`, the one spelling ccusage reads **[test]**. A turn the gateway
 billed exports that billed `cost` (`costSource: gateway`); a turn the shim priced itself

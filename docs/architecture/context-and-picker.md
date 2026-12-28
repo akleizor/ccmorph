@@ -74,7 +74,7 @@ never a floor, so the 90 it carried could only ever compact *sooner*.
 ccmorph ships **no display machinery** for any of this. A v1.7.x statusline
 (display-only — it repainted a number the engine never used) was removed; a
 leftover `statusLine` entry it wired into a profile is cleaned up by
-`unwireStatusLine` at provisioning, and a statusLine the user set
+`UnwireStatusline` at provisioning, and a statusLine the user set
 themselves is never touched. What the engine budgets, its own surfaces
 (`/context`, `/autocompact`, the built-in indicator, any statusLine the user
 runs) display natively.
@@ -448,7 +448,7 @@ and fixed in v1.15.3:
   present invalid manifest stops an unoverridden launch. The general trap: proving "the user
   did not set this" has to happen *before* the write, because merge order will not do it
   for you.
-- **Ownership is proven by exact path, never by a suffix.** `unwireStatusLine`
+- **Ownership is proven by exact path, never by a suffix.** `UnwireStatusline`
   matched `command.endswith("/ccmorph/statusline")` — a strictly broader class than
   ccmorph ever wrote, so a personal bar at `~/bin/ccmorph/statusline` was deleted
   while the function's own comment promised the opposite. The v1.7 wire function it

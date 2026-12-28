@@ -158,16 +158,20 @@ def main() -> int:
             state["idle_timer"] = timer
             timer.start()
 
+    def begin_drain_locked():
+        if not state["draining"]:
+            state["draining"] = True
+            try:
+                os.unlink(sock_path)
+            except FileNotFoundError:
+                pass
+
     def on_idle():
         with lock:
             if state["leases"] > 0 or state["draining"]:
                 return
-            state["draining"] = True
-        try:
-            os.unlink(sock_path)
-        except OSError:
-            pass
-        stop_event.set()
+            begin_drain_locked()
+            stop_event.set()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -175,12 +179,13 @@ def main() -> int:
         def log_message(self, format, *args):
             pass
 
-        def _send_json(self, code: int, payload: dict, extra_headers=None):
+        def _send_json(self, code: int, payload: dict, extra_headers=None, *, keep_alive=False):
             raw = json.dumps(payload).encode("utf-8") + b"\n"
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Connection", "close")
+            if not keep_alive:
+                self.send_header("Connection", "close")
             for k, v in (extra_headers or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -217,13 +222,12 @@ def main() -> int:
                 return
             if self.path == "/drain":
                 with lock:
-                    state["draining"] = True
-                try:
-                    os.unlink(sock_path)
-                except OSError:
-                    pass
-                self._send_json(200, {"ok": True})
-                stop_event.set()
+                    begin_drain_locked()
+                    try:
+                        self._send_json(200, {"ok": True}, keep_alive=True)
+                    finally:
+                        if state["leases"] == 0:
+                            stop_event.set()
                 return
             if self.path != "/lease":
                 self._send_json(404, {"error": "not found"})
@@ -239,20 +243,21 @@ def main() -> int:
                     state["idle_timer"] = None
                 state["leases"] += 1
 
-            req = json.loads(body.decode("utf-8") or "{}")
-            profile = req.get("profile", "")
-            model = req.get("model", "")
-            role = req.get("role", "session")
-            launcher_pid = int(req.get("launcher_pid") or 0)
-
-            cmd = [fake_core, "adapter", profile, "--auto"]
-            if model:
-                cmd.extend(["--model", model])
-            cmd.extend(["--parent-pid", str(os.getpid())])
-
             proc = None
-            session_key = str(launcher_pid) if (role == "session" and launcher_pid > 0) else ""
+            session_key = ""
             try:
+                req = json.loads(body.decode("utf-8") or "{}")
+                profile = req.get("profile", "")
+                model = req.get("model", "")
+                role = req.get("role", "session")
+                launcher_pid = int(req.get("launcher_pid") or 0)
+                session_key = str(launcher_pid) if (role == "session" and launcher_pid > 0) else ""
+
+                cmd = [fake_core, "adapter", profile, "--auto"]
+                if model:
+                    cmd.extend(["--model", model])
+                cmd.extend(["--parent-pid", str(os.getpid())])
+
                 proc = subprocess.Popen(
                     cmd,
                     stdin=subprocess.DEVNULL,
@@ -316,15 +321,17 @@ def main() -> int:
                     except OSError:
                         break
             finally:
-                with lock:
-                    if session_key:
-                        state["sessions"].pop(session_key, None)
-                    state["leases"] = max(0, state["leases"] - 1)
-                    schedule_idle_locked()
                 stop_proc(proc)
                 with lock:
                     if proc is not None:
                         state["procs"].discard(proc)
+                    if session_key:
+                        state["sessions"].pop(session_key, None)
+                    state["leases"] -= 1
+                    if state["draining"] and state["leases"] == 0:
+                        stop_event.set()
+                    else:
+                        schedule_idle_locked()
 
     srv = ThreadingUnixHTTPServer(sock_path, Handler)
     # Release inherited DaemonLockPath FD now that daemon.sock is listening.
@@ -353,10 +360,8 @@ def main() -> int:
         live = list(state["procs"])
     for p in live:
         stop_proc(p)
-    try:
-        os.unlink(sock_path)
-    except OSError:
-        pass
+    with lock:
+        begin_drain_locked()
     return 0
 
 

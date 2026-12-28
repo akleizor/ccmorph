@@ -324,7 +324,7 @@ The existing piped-input configuration sequence is unchanged for scripts.
 
 ### Reusable CLI UI
 
-[`cli/ui.go`](../cli/ui.go) owns every interactive renderer and theme. Commands supply
+[`cli/ui/ui.go`](../cli/ui/ui.go) owns every interactive renderer and theme. Commands supply
 rows and choose `native` (↑/↓ menu) or `search` (fzf); they do not implement key
 handling, cursor movement, or styling. `NO_COLOR` disables styling; `TERM=dumb` and
 missing `fzf` use the numbered fallback: row numbers or a typed name, never

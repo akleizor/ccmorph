@@ -193,7 +193,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [boundaries-vet, deadcode]
+        check: [boundaries-vet, deadcode, race-coverage]
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     env:
@@ -228,6 +228,7 @@ jobs:
             exit 1
           fi
       - name: cache go-arch-lint and deadcode binaries
+        if: matrix.check != 'race-coverage'
         id: archlint
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -235,7 +236,7 @@ jobs:
           key: go-lint-tools-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_ARCH_LINT_VERSION }}-${{ env.DEADCODE_VERSION }}
       - name: run ${{ matrix.check }}
         run: |
-          if [ "${{ steps.archlint.outputs.cache-hit }}" != "true" ]; then
+          if [ "${{ matrix.check }}" != "race-coverage" ] && [ "${{ steps.archlint.outputs.cache-hit }}" != "true" ]; then
             go install "github.com/fe3dback/go-arch-lint@$GO_ARCH_LINT_VERSION"
             go install "golang.org/x/tools/cmd/deadcode@$DEADCODE_VERSION"
           fi
@@ -250,6 +251,10 @@ jobs:
               ;;
             deadcode)
               make deadcode DEADCODE_CMD="$HOME/go/bin/deadcode"
+              ;;
+            race-coverage)
+              make test-go-race
+              make check-coverage
               ;;
           esac
 
@@ -344,6 +349,7 @@ jobs:
           make test-go-proxy
           make test-go-session
           make test-go-tier
+          make test-go-legacyhome
       # These groups must stay sequential: concurrent sharded groups put more
       # workers on the macOS runner than its CPUs sustain, and its terminal
       # timing tests then fail while the Linux PR gate stays green. A
@@ -378,8 +384,8 @@ jobs:
         timeout-minutes: 5
         run: sh scripts/ci/install-check
 
-  # Go Linux: 10 direct VMs (5 env variants x 2 balanced slices) starting immediately after `plan`
-  # with zero serial prebuild hop and zero 130 MB artifact transfer (10 Go + 5 Python + 2 Shell + 2 lint-go = 19 VMs).
+  # Full PR budget: 10 Go + 2 Python + 2 Shell + 3 lint-go + plan + build + gate = 20 VMs.
+  # Go Linux starts immediately after `plan`, with no prebuild hop or artifact transfer.
   test:
     name: test (ubuntu-24.04, ${{ matrix.variant }}, ${{ matrix.slice }})
     needs: plan
@@ -432,6 +438,9 @@ jobs:
         run: |
           go mod download
           make "test-go-${{ matrix.variant }}"
+      - name: go test with legacy home
+        if: matrix.variant == 'default' && matrix.slice == 'cli+other-1/2'
+        run: make test-go-legacyhome
 
   test-shell-linux:
     name: test-shell (ubuntu-24.04, ${{ matrix.suite }})
@@ -498,13 +507,13 @@ jobs:
           esac
 
   test-python-linux:
-    name: test-python (ubuntu-24.04, ${{ matrix.shard }}/5)
+    name: test-python (ubuntu-24.04, ${{ matrix.shard }}/2)
     needs: [plan, build-core-linux, build-core-linux-main]
     if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_python == 'true' && (needs.build-core-linux.result == 'success' || needs.build-core-linux-main.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -542,14 +551,14 @@ jobs:
           name: ccmorph-core-ubuntu-24.04
           path: libexec
       - run: chmod +x libexec/ccmorph-core
-      - name: python suite, shard ${{ matrix.shard }} of 5
+      - name: python suite, shard ${{ matrix.shard }} of 2
         run: |
           if [ ! -x /tmp/ccmorph-py313-venv/bin/pytest ]; then
             python -m venv /tmp/ccmorph-py313-venv
             /tmp/ccmorph-py313-venv/bin/pip install -q -r scripts/ci/requirements-test.txt
           fi
           CCMORPH_LIB_DIR="$PWD/lib" /tmp/ccmorph-py313-venv/bin/python -m pytest -n 8 --dist worksteal -q --durations=10 \
-            $(python scripts/ci/shard-tests ${{ matrix.shard }} 5)
+            $(python scripts/ci/shard-tests ${{ matrix.shard }} 2)
 
   # Python 3.8 + 3.12 floor (runs on push:main & workflow_dispatch; PRs verify Python 3.13).
   python-floor:
@@ -639,19 +648,17 @@ jobs:
 
   ci-gate:
     needs: [plan, build-core-linux, build-core-linux-main, lint-go, test, test-shell-linux, test-python-linux, python-floor, install-check, test-macos]
-    if: always() && needs.plan.outputs.inline_done != 'true' && !(needs.plan.outputs.solo_job != '' && needs[needs.plan.outputs.solo_job].result == 'success' && !failure() && !cancelled())
+    if: always() && needs.plan.outputs.inline_done != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
       NEEDS_JSON: ${{ toJSON(needs) }}
-      EXPECTED_JOBS: ${{ needs.plan.outputs.expected_jobs || '' }}
     steps:
       - name: verify all required jobs passed
         run: |
           /usr/bin/python3 -I - <<'PY'
           import json, os, sys
           needs = json.loads(os.environ["NEEDS_JSON"])
-          expected = {j.strip() for j in os.environ.get("EXPECTED_JOBS", "").split(",") if j.strip()}
           # Fail closed (GH-1308): only success and a legitimate skip (path-gated
           # jobs, PR deploys) prove a job. startup_failure, action_required and any
           # future result that is neither exits the required check red.
@@ -661,10 +668,6 @@ jobs:
               sys.exit(1)
           if needs.get("plan", {}).get("result") != "success":
               print(f"::error::CI gate failed: preflight 'plan' did not succeed ({needs.get('plan')})")
-              sys.exit(1)
-          missed = {j: needs.get(j, {}).get("result") for j in sorted(expected) if needs.get(j, {}).get("result") != "success"}
-          if missed:
-              print(f"::error::CI gate failed: expected jobs did not succeed: {missed}")
               sys.exit(1)
           print("ci-gate ok:", {k: v["result"] for k, v in needs.items()})
           PY

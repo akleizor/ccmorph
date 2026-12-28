@@ -21,8 +21,8 @@ extension package `rc/` (`cmd/ccmorph-core/main.go` dispatches `rc` / `rc-hosts`
 and symlink argv0 `ccmorph-rc` / `ccmorph-rc-hosts`), while preserving strict
 one-way isolation:
 
-- `rc` may import only leaf packages, domain packages, `util`, and `agentproxy`
-  (plus the shared daemon lease client).
+- `rc` may import only leaf packages, domain packages, `util`, `util/bridge`,
+  `util/daemonclient`, and `agentproxy` (the `rc` row of `.go-arch-lint.yml`).
 - `rc` never imports `cli`, `shim`, `quota`, `router`, `quirks`, `translator`,
   or `adapter`.
 - **Only `cmd/ccmorph-core` may import `rc`.** Neither `cli` nor any lower tier
@@ -36,7 +36,8 @@ one-way isolation:
 - `.go-arch-lint.yml` (`make boundaries`) enforces `rc`'s allowed imports and
   ensures only `cmd` lists `rc` in `mayDependOn`.
 - `rc/runtime_test.go` (`TestRuntimeBoundariesConfig`,
-  `TestProtocolRCImportBoundary`, `TestProtocolDispatchOnlyInCore`) verifies
+  `TestRuntimeArchitectureDocsRecordRC`) and `rc/records_test.go`
+  (`TestProtocolRCImportBoundary`, `TestProtocolDispatchOnlyInCore`) verify
   the boundary in Go tests.
 
 ## Consequences

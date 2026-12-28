@@ -13,8 +13,8 @@ make test
 
 `make test` runs `make gate`, which builds `ccmorph-core` and `ccmorph-driver-agy` once,
 checks `TestPsGraceIsDecidedOnlyInPsOutput`, and then runs the independent suites concurrently in disjoint
-scratch homes (`boundaries`, `deadcode`, `gate-launch`, `gate-install`, `gate-configure`,
-`gate-py`, `test-go`, `test-go-race`).
+scratch homes (`boundaries`, `deadcode`, `check-coverage`, `gate-launch`,
+`gate-install`, `gate-configure`, `gate-py`, `test-go`, `test-go-race`).
 
 Individual suites when iterating on one area:
 

@@ -47,7 +47,7 @@ suites exercise the real `daemon.sock` protocol via `tests/fake_daemon.py`.
 
 ### Startup serialization and atomic handover
 
-- **Startup lock:** `EnsureDaemonRunning` acquires an exclusive `flock` on
+- **Startup lock:** `ensureDaemonRunning` acquires an exclusive `flock` on
   `DaemonLockPath` before spawning a daemon and passes the open lock file
   descriptor to the child (`CCMORPH_DAEMON_LOCK_FD`). The daemon holds that
   lock through `StartControl` until `daemon.sock` is listening, then releases
@@ -57,12 +57,46 @@ suites exercise the real `daemon.sock` protocol via `tests/fake_daemon.py`.
   taking over the control socket, so a failed second `ccmorph serve` (for
   example on an already-bound port) exits cleanly without draining or breaking
   the running daemon.
-- **Atomic drain vs. lease race:** when the idle timer fires or a replacement
-  daemon requests `/drain`, the daemon sets `closed = true` and `draining =
-  true` atomically under `d.mu` before rejecting any subsequent `/lease` with
-  HTTP `503 Service Unavailable` (`X-Ccmorph-Draining: 1`, `{"draining":true}`).
-  `AcquireDaemonLease` retries with exponential backoff against a freshly
-  spawned or replacement daemon instead of failing the launch.
+- **Drain vs. lease race:** a replacement daemon sends `POST /drain`;
+  `Drain()` then sets `draining = true` under `d.mu`, unlinks and closes the
+  control socket, and keeps existing leases alive until they close. With
+  zero active leases `Drain()` marks `closed = true` immediately and shuts
+  the daemon down; with in-flight leases, `closed = true` is marked later,
+  under the same mutex, by `ReleaseLease` when the last lease finishes, and
+  the teardown follows then. The unsupervised idle exit is a separate path:
+  `expireIdleDaemon` only fires with zero leases and sets `closed = true`
+  and `draining = true` atomically under `d.mu` before closing. Either way,
+  while `closed || draining` holds any `/lease` is rejected with HTTP `503
+  Service Unavailable`, header `X-Ccmorph-Draining: 1`, and body
+  `{"error":"daemon draining","draining":true}`. A lease checking in while
+  its adapter is still starting is caught by `AcquireProfile`'s post-start
+  `closed` re-check, released, and answered with the same draining refusal.
+  `AcquireDaemonLease` retries the ensure-and-lease cycle with exponential
+  backoff (50 ms, doubling, five attempts) against a freshly spawned or
+  replacement daemon instead of failing the launch.
+- **Supervised ownership:** two supervised `ccmorph serve` daemons with the
+  same binary coexist on one state dir — `StartControl` returns without
+  touching the socket the first one owns — and `StartControl` drains an
+  existing healthy owner before binding only when that owner is unsupervised
+  or runs a different binary. An unsupervised auto-daemon refuses to take
+  `daemon.sock` from a healthy supervised owner
+  (`TestUnsupervisedDaemonCannotTakeSupervisedSocket`), and
+  `ensureDaemonRunning` treats a healthy supervised daemon as reusable and
+  waits a bounded restart grace before auto-spawning anything.
+
+## Enforcement
+
+- `cmd/ccmorph-core/runtime_guards_test.go` — `TestHTTPServersSetReadHeaderTimeout`
+  and `TestNoLibraryOsExit` pin the lifecycle rules every daemon and adapter
+  HTTP server obeys.
+- `tests/daemon_conformance_test.py` black-box checks the `daemon.sock`
+  protocol: the `/health` contract, NDJSON `/lease` and `/sessions` release,
+  and that a drain rejects a new `/lease` and exits after the last lease.
+- `-race` daemon tests in `cli/gatewayd/daemon_test.go` and
+  `util/daemonclient/daemonclient_test.go`, run in `make gate`
+  (`test-go-race`), pin zero-lease auto-daemon exit, concurrent
+  acquire-vs-idle-expiry handoff, failed second `serve` non-interference,
+  startup lock serialization, and supervised socket ownership.
 
 ## Consequences
 
@@ -71,6 +105,3 @@ suites exercise the real `daemon.sock` protocol via `tests/fake_daemon.py`.
 - Every HTTP server in the daemon and adapter stack sets an explicit
   `ReadHeaderTimeout`, logs non-`http.ErrServerClosed` errors from `Serve`,
   and shuts down via bounded `Shutdown`.
-- Daemon server and client tests run under `-race` in `make gate`, pinning
-  zero-lease auto-daemon exit, concurrent acquire-vs-idle-expiry handoff,
-  failed second `serve` non-interference, and startup lock serialization.

@@ -110,8 +110,60 @@ func TestNoFunctionExceedsComplexityOrLength(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, violation := range functionLimitViolations(sources, fset, 20, 120) {
+	for _, violation := range functionLimitViolations(sources, fset, 15, 100) {
 		t.Error(violation)
+	}
+}
+
+func structFieldLimitViolations(sources []guardSource, fset *token.FileSet, maxFields int) []string {
+	var violations []string
+	for _, src := range sources {
+		ast.Inspect(src.file, func(node ast.Node) bool {
+			decl, ok := node.(*ast.TypeSpec)
+			if !ok {
+				return true
+			}
+			if st, ok := decl.Type.(*ast.StructType); ok && st.Fields != nil {
+				if fields := st.Fields.NumFields(); fields > maxFields {
+					violations = append(violations, fmt.Sprintf("%s: %s has %d fields (limit %d)", fset.PositionFor(decl.Pos(), false), decl.Name, fields, maxFields))
+				}
+			}
+			return true
+		})
+	}
+	return violations
+}
+
+func TestNoStructExceedsFieldLimit(t *testing.T) {
+	t.Parallel()
+	sources, fset, err := readGuardSources(os.DirFS(repoRoot(t)), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, violation := range structFieldLimitViolations(sources, fset, 15) {
+		t.Error(violation)
+	}
+
+	var b15, b16 strings.Builder
+	b15.WriteString("package sample\ntype okStruct struct {\n")
+	b16.WriteString("package sample\ntype bigStruct struct {\n")
+	for i := 1; i <= 15; i++ {
+		fmt.Fprintf(&b15, "\tf%d int\n", i)
+		fmt.Fprintf(&b16, "\tf%d int\n", i)
+	}
+	b15.WriteString("}\n")
+	b16.WriteString("\tf16 int\n}\n")
+	synSources, synFset, err := readGuardSources(fstest.MapFS{
+		"ok.go":        {Data: []byte(b15.String())},
+		"big.go":       {Data: []byte(b16.String())},
+		"big_test.go":  {Data: []byte(b16.String())},
+	}, ".")
+	if err != nil {
+		t.Fatalf("self-test read failed: %v", err)
+	}
+	want := []string{"big.go:2:6: bigStruct has 16 fields (limit 15)"}
+	if got := structFieldLimitViolations(synSources, synFset, 15); !slices.Equal(got, want) {
+		t.Fatalf("self-test violations = %q, want %q", got, want)
 	}
 }
 
@@ -228,29 +280,46 @@ func TestUtilPackageScopeBudget(t *testing.T) {
 
 func TestCLIStructAndMethodLimits(t *testing.T) {
 	t.Parallel()
-	for _, violation := range checkCLIStructAndMethodLimits(repoRoot(t), 15, 60) {
+	for _, violation := range checkCLIStructAndMethodLimits(repoRoot(t), 15, 55) {
 		t.Error(violation)
 	}
 }
 
-func checkCLIStructAndMethodLimits(root string, maxStructFields, maxLauncherMethods int) []string {
-	return cliStructAndMethodViolations(os.DirFS(root), maxStructFields, maxLauncherMethods)
+func checkCLIStructAndMethodLimits(root string, maxStructFields, maxTypeMethods int) []string {
+	return cliStructAndMethodViolations(os.DirFS(root), maxStructFields, maxTypeMethods)
 }
 
-func cliStructAndMethodViolations(tree fs.FS, maxStructFields, maxLauncherMethods int) []string {
+func forbiddenCLIFieldType(expr ast.Expr) (string, bool) {
+	e := ast.Unparen(expr)
+	prefix := ""
+	if star, ok := e.(*ast.StarExpr); ok {
+		prefix = "*"
+		e = ast.Unparen(star.X)
+	}
+	id, ok := e.(*ast.Ident)
+	if !ok {
+		return "", false
+	}
+	if id.Name == "launcher" || id.Name == "launchController" {
+		return prefix + id.Name, true
+	}
+	return "", false
+}
+
+func cliStructAndMethodViolations(tree fs.FS, maxStructFields, maxTypeMethods int) []string {
 	sources, fset, err := readGuardSources(tree, "cli")
 	if err != nil {
 		return []string{err.Error()}
 	}
 	var violations []string
-	var launcherMethods int
+	methodCounts := make(map[string]int)
 	for _, src := range sources {
-		if path.Dir(src.name) != "cli" || src.file.Name.Name != "cli" {
-			continue
-		}
+		pkgPrefix := path.Dir(src.name)
 		for _, decl := range src.file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv != nil && receiverName(fn.Recv.List[0].Type) == "launcher" {
-				launcherMethods++
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv != nil && len(fn.Recv.List) > 0 {
+				if recv := receiverName(fn.Recv.List[0].Type); recv != "" {
+					methodCounts[pkgPrefix+"."+recv]++
+				}
 			}
 		}
 		ast.Inspect(src.file, func(node ast.Node) bool {
@@ -258,17 +327,30 @@ func cliStructAndMethodViolations(tree fs.FS, maxStructFields, maxLauncherMethod
 			if !ok {
 				return true
 			}
-			if st, ok := decl.Type.(*ast.StructType); ok {
-				fields := st.Fields.NumFields()
-				if fields > maxStructFields {
-					violations = append(violations, fmt.Sprintf("%s: %s has %d fields (limit %d)", fset.PositionFor(decl.Pos(), false), decl.Name, fields, maxStructFields))
+			st, ok := decl.Type.(*ast.StructType)
+			if !ok || st.Fields == nil {
+				return true
+			}
+			if fields := st.Fields.NumFields(); fields > maxStructFields {
+				violations = append(violations, fmt.Sprintf("%s: %s has %d fields (limit %d)", fset.PositionFor(decl.Pos(), false), decl.Name, fields, maxStructFields))
+			}
+			for _, field := range st.Fields.List {
+				if bad, ok := forbiddenCLIFieldType(field.Type); ok {
+					violations = append(violations, fmt.Sprintf("%s: %s holds forbidden field type %s", fset.PositionFor(field.Pos(), false), decl.Name, bad))
 				}
 			}
 			return true
 		})
 	}
-	if launcherMethods > maxLauncherMethods {
-		violations = append(violations, fmt.Sprintf("cli.launcher has %d methods (limit %d)", launcherMethods, maxLauncherMethods))
+	typeNames := make([]string, 0, len(methodCounts))
+	for name := range methodCounts {
+		typeNames = append(typeNames, name)
+	}
+	slices.Sort(typeNames)
+	for _, name := range typeNames {
+		if count := methodCounts[name]; count > maxTypeMethods {
+			violations = append(violations, fmt.Sprintf("%s has %d methods (limit %d)", name, count, maxTypeMethods))
+		}
 	}
 	return violations
 }
@@ -374,27 +456,65 @@ func branching(a, b bool, xs []int, ch chan int) {
 			}
 		})
 	}
+	t.Run("ratchet limits 15 CC and 100 lines", func(t *testing.T) {
+		var cc15, cc16 strings.Builder
+		cc15.WriteString("package sample\nfunc cc15(a bool) {\n")
+		cc16.WriteString("package sample\nfunc cc16(a bool) {\n")
+		for range 14 {
+			cc15.WriteString("\tif a {}\n")
+			cc16.WriteString("\tif a {}\n")
+		}
+		cc15.WriteString("}\n")
+		cc16.WriteString("\tif a {}\n}\n")
+
+		var lines100, lines101 strings.Builder
+		lines100.WriteString("package sample\nfunc lines100() {\n")
+		lines101.WriteString("package sample\nfunc lines101() {\n")
+		for range 98 {
+			lines100.WriteByte('\n')
+			lines101.WriteByte('\n')
+		}
+		lines100.WriteString("}\n")
+		lines101.WriteString("\n}\n")
+
+		rSources, rFset, err := readGuardSources(fstest.MapFS{
+			"cc15.go":     {Data: []byte(cc15.String())},
+			"cc16.go":     {Data: []byte(cc16.String())},
+			"lines100.go": {Data: []byte(lines100.String())},
+			"lines101.go": {Data: []byte(lines101.String())},
+		}, ".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{
+			"cc16.go:2:1: cc16 complexity 16 > 15",
+			"lines101.go:2:1: lines101 length 101 > 100 lines",
+		}
+		if got := functionLimitViolations(rSources, rFset, 15, 100); !slices.Equal(got, want) {
+			t.Errorf("violations = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestCLIStructAndMethodLimitsDetectsViolations(t *testing.T) {
 	tree := fstest.MapFS{
 		"cli/launch.go": {Data: []byte(`package cli
- type launcher struct { first, second int; embedded }
+ type runner struct { first, second int; embedded }
  type embedded struct{}
- func (launcher) start() {}
- func (*launcher) stop() {}
+ func (runner) start() {}
+ func (*runner) stop() {}
  func (embedded) ignore() {}
 `)},
-		"cli/more.go":        {Data: []byte("package cli; func (*launcher) reload() {}")},
-		"cli/launch_test.go": {Data: []byte("package cli; func (*launcher) testOnly() {}")},
-		"cli/ops/helper.go":  {Data: []byte("package ops; func (*launcher) otherPackage() {}")},
+		"cli/more.go":        {Data: []byte("package cli; func (*runner) reload() {}")},
+		"cli/launch_test.go": {Data: []byte("package cli; type testWrap struct { c *launchController }; func (*runner) testOnly() {}")},
+		"cli/ops/helper.go":  {Data: []byte("package ops; func (*runner) otherPackage() {}")},
 	}
 	for _, tc := range []struct {
 		name            string
 		fields, methods int
 		want            []string
 	}{
-		{"reject over budget", 2, 2, []string{"cli/launch.go:2:7: launcher has 3 fields (limit 2)", "cli.launcher has 3 methods (limit 2)"}},
+		{"reject over budget", 2, 2, []string{"cli/launch.go:2:7: runner has 3 fields (limit 2)", "cli.runner has 3 methods (limit 2)"}},
 		{"accept at limit", 3, 3, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -403,6 +523,29 @@ func TestCLIStructAndMethodLimitsDetectsViolations(t *testing.T) {
 			}
 		})
 	}
+	t.Run("rejects forbidden launcher and launchController fields", func(t *testing.T) {
+		badTree := fstest.MapFS{
+			"cli/wrap.go": {Data: []byte(`package cli
+type wrapA struct { l launcher }
+type wrapB struct { l *launcher }
+type wrapC struct { c launchController }
+type wrapD struct { *launchController }
+type okStruct struct { x int }
+`)},
+			"cli/wrap_test.go": {Data: []byte(`package cli
+type testWrap struct { l *launcher; c *launchController }
+`)},
+		}
+		want := []string{
+			"cli/wrap.go:2:21: wrapA holds forbidden field type launcher",
+			"cli/wrap.go:3:21: wrapB holds forbidden field type *launcher",
+			"cli/wrap.go:4:21: wrapC holds forbidden field type launchController",
+			"cli/wrap.go:5:21: wrapD holds forbidden field type *launchController",
+		}
+		if got := cliStructAndMethodViolations(badTree, 15, 55); !slices.Equal(got, want) {
+			t.Errorf("violations = %q, want %q", got, want)
+		}
+	})
 	t.Run("dir wrapper", func(t *testing.T) {
 		root := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(root, "cli"), 0o755); err != nil {
@@ -411,7 +554,7 @@ func TestCLIStructAndMethodLimitsDetectsViolations(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, "cli", "ok.go"), []byte("package cli\ntype small struct{ a int }\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := checkCLIStructAndMethodLimits(root, 15, 60); len(got) != 0 {
+		if got := checkCLIStructAndMethodLimits(root, 15, 55); len(got) != 0 {
 			t.Fatalf("unexpected violations: %v", got)
 		}
 	})

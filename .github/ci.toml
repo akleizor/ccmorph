@@ -6,10 +6,13 @@ tier1_budget_s = 12.0
 
 [checks]
 os = "linux"
-timeout_s = 30
+timeout_s = 120
 commands = [
   { name = "boundaries", cmd = "make boundaries" },
   { name = "check-psgrace", cmd = "make check-psgrace" },
+  { name = "check-coverage", cmd = "make check-coverage" },
+  { name = "test-go-race", cmd = "make test-go-race" },
+  { name = "test-go-legacyhome", cmd = "make test-go-legacyhome" },
 ]
 
 [[suite]]

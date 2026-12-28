@@ -37,7 +37,7 @@ in [docs/adr/README.md](adr/README.md).
 | 3 | Single `~/.claude` home construction in `util/paths` (`ClaudeHome`, `ClaudeHomeFor`). | `TestClaudeHomeSingleOwner` | done |
 | 4 | Bounded `ps` reads and pipe-grace handling owned solely by `psOutput` in `util/hop.go`. | `TestPsGraceIsDecidedOnlyInPsOutput` (`make check-psgrace`) | done |
 | 5 | Pass-through layers consolidated into leaf/domain packages (`paths.GlobQuote`, `ProcessTable`). | `make deadcode`, `make boundaries` | done |
-| 6 | Single source of truth for CLI verb arity and retired verbs in `cli/verbs.go`. | `TestDispatchAnswersExactlyTheListedVerbs` | done |
+| 6 | Single source of truth for CLI verb arity and retired verbs in `cli/main.go` (`verbArity`, `unboundedVerbs`, `retiredVerbs`). | `TestDispatchAnswersExactlyTheListedVerbs` | done |
 | 7 | `cmd/ccmorph-core` usage line derived directly from the `commands` map. | Derived by construction | done |
 | 8 | Single spelling of Claude settings filenames (`GeneratedFile`, `LocalFile`, `LayerFile`, `BaseFile`, `PolicyFile`) in `settingscompose`. | `TestSettingsFileNamesSingleOwner`, `TestProfileLayerFollowsTheComposedState` | done |
 | 9 | CLI-only helpers moved out of `util/` into dedicated packages (`util/wire`, `util/budget`, `util/agymodel`, `util/daemonclient`, `util/bridge`, `cli/gatewayd`, `cli/store`, `cli/ops`); `util/` shrunk from 10,041 to < 2,000 prod LOC with ≤ 5 CLI-only exports. | `.go-arch-lint.yml`, `TestArchLintGrantsAreMinimal`, `TestUtilPackageScopeBudget`, `TestNoFunctionExceedsComplexityOrLength` | done |
@@ -48,9 +48,10 @@ in [docs/adr/README.md](adr/README.md).
 
 ## Open task pool
 
-1. **Silent refusals:** the router (`readServed`, `profileTier`) and quota
-   warning still convert a malformed profile conf into a default without
-   printing a warning; only `launch` names the refusal explicitly (INTENT 8).
+None open. (The former "silent refusals" item named router helpers that no
+longer exist; the router now surfaces profile-conf errors through
+`router/config.go` / `router/cli.go`, and the quota verb prints the conf
+error it hit.)
 
 ## Pending a maintainer's decision
 
