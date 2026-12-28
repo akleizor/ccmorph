@@ -30,6 +30,12 @@ import (
 //	RC_TIERS           optional JSON {alias: model}: tiers the config pinned (rc-hosts)
 //	RC_MODEL_MAP       optional JSON {model: model}: exact-ID overrides (profile model_map)
 //	RC_INFERENCE       optional path of the switch file; the state is read beside it (edge.go)
+//	RC_DAEMON_CORE     optional ccmorph-core path: daemon lease capability for handoffs
+//	RC_DAEMON_STATE    daemon state directory (with RC_DAEMON_CORE)
+//	RC_DAEMON_PROFILES daemon profile directories (with RC_DAEMON_CORE)
+//	RC_ROUTE_PROFILE   route profile name for the daemon's initial lease
+//	RC_ROUTE_MODEL     route default model for the daemon's initial lease
+//	RC_DAEMON_LEASE    "1" leases the initial route from the daemon instead of RC_UPSTREAM
 //
 // The flags: --listen <host:port> and --ca-dir <dir> (the CA kept there, made
 // on first use).
@@ -55,7 +61,8 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 	}
 	daemonCore := os.Getenv("RC_DAEMON_CORE")
 	rawUpstream := os.Getenv("RC_UPSTREAM")
-	if daemonCore == "" {
+	leaseRoute := os.Getenv("RC_DAEMON_LEASE") == "1"
+	if !leaseRoute {
 		upstream, err := url.Parse(rawUpstream)
 		if err != nil || upstream.Host == "" {
 			return fail("RC_UPSTREAM is not a URL")
@@ -68,6 +75,9 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 		return fail("no route key file")
 	}
 	os.Remove(keyFile) // the key lives in memory only from here
+	if leaseRoute && daemonCore == "" {
+		return fail("RC_DAEMON_LEASE requires RC_DAEMON_CORE")
+	}
 	if *caDir == "" {
 		return fail("--ca-dir is required")
 	}
@@ -99,10 +109,7 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 		Inference: os.Getenv("RC_INFERENCE"), Parent: parent, ParentStarted: os.Getenv("RC_PARENT_STARTED"),
 		Daemon: daemon,
 	})
-	if daemon == nil {
-		upstream, _ := url.Parse(rawUpstream)
-		e.Upstream = upstream
-	} else {
+	if leaseRoute {
 		leaseUpstream, err := e.AcquireRouteLease()
 		if err != nil {
 			return fail("%v", err)
@@ -112,6 +119,9 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 			return fail("daemon lease returned an invalid upstream %q", leaseUpstream)
 		}
 		e.Upstream = u
+	} else {
+		upstream, _ := url.Parse(rawUpstream)
+		e.Upstream = upstream
 	}
 	if path := os.Getenv("RC_LOG"); path != "" {
 		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
@@ -148,10 +158,10 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	e.Run(done, func() { sig <- syscall.SIGTERM })
 	// The launcher waits for this line, not for the port: an old proxy still
-	// on a fixed port answers there while this one could not bind it. A
-	// daemon-backed proxy also reports the upstream it leased.
+	// on a fixed port answers there while this one could not bind it. A proxy
+	// leasing its initial route also reports the upstream it leased.
 	fmt.Fprintf(stdout, "READY pid=%d port=%d\n", os.Getpid(), p.Port())
-	if daemon != nil {
+	if leaseRoute {
 		fmt.Fprintf(stdout, "UPSTREAM %s\n", e.Upstream.String())
 	}
 	<-sig
