@@ -177,19 +177,12 @@ func namesResponse(data []byte, responseID string) bool {
 
 // usageRowsFor reads only the names one response can own, plus relay spills.
 // Live days keep their one-file lookup; only a day with an archive pays its scan.
-// legacy adds the spill names a build before #633 spelled under the joined
-// key's hash, which only a reader holding the row's own turn can name: a pass
-// that folds or retires its own earlier row asks for them, and the hook's
-// held-primary check — the one lookup every response pays for — does not.
-func usageRowsFor(dir, responseID, turnID string, allSpills, legacy bool) ([]storedUsageRow, error) {
+func usageRowsFor(dir, responseID, turnID string, allSpills bool) ([]storedUsageRow, error) {
 	if paths.IsDayName(filepath.Base(dir)) {
 		_, dataErr := os.Stat(dir + ".jsonl")
 		_, metaErr := os.Stat(dir + ".jsonl.idx")
 		if !errors.Is(dataErr, os.ErrNotExist) || !errors.Is(metaErr, os.ErrNotExist) {
 			primary, spills := rowNames(dir, responseID, turnID)
-			if legacy {
-				spills = append(spills, legacySpillNames(dir, responseID, turnID)...)
-			}
 			if !allSpills {
 				names := []string{filepath.Base(primary)}
 				for _, spill := range spills {
@@ -207,11 +200,10 @@ func usageRowsFor(dir, responseID, turnID string, allSpills, legacy bool) ([]sto
 				match := row.Name == filepath.Base(primary)
 				if allSpills {
 					// A spill a build before #633 wrote is still under the
-					// joined key's hash inside the archive: compaction copies
-					// the name and migrateOldSpills cannot re-file an archived
-					// row, and the relay's turn is not the reader's to name.
-					// The day is read whole either way, so the row is found by
-					// the response id it carries (sameResponse decides).
+					// joined key's hash inside the archive, and the relay's
+					// turn is not the reader's to name. The day is read whole
+					// either way, so the row is found by the response id it
+					// carries (sameResponse decides).
 					match = match || strings.HasPrefix(row.Name, prefix) || namesResponse(row.Data, responseID)
 				} else {
 					for _, spill := range spills {
@@ -229,9 +221,6 @@ func usageRowsFor(dir, responseID, turnID string, allSpills, legacy bool) ([]sto
 	if allSpills {
 		name := rowFileName(responseID)
 		spills = spillsIn(dir, strings.TrimSuffix(name, ".json")+".", name)
-	}
-	if legacy {
-		spills = append(spills, legacySpillNames(dir, responseID, turnID)...)
 	}
 	var rows []storedUsageRow
 	for _, path := range append([]string{primary}, spills...) {

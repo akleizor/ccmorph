@@ -2294,50 +2294,6 @@ func TestQuotaSpendColdAndSteadyReadsAgree(t *testing.T) {
 	}
 }
 
-// A folder that was open when an earlier build last read it left its per-file
-// index as <day>.open.json and no day cache: closing the day must not rescan
-// every receipt. The old index's rows are reused, and the old store retired
-// (#538).
-func TestQuotaSpendReusesTheOldOpenDayIndex(t *testing.T) {
-	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
-	state := t.TempDir()
-	t.Setenv("XDG_STATE_HOME", state)
-	usage := filepath.Join(state, "ccmorph", "usage")
-	receiptPath := filepath.Join(usage, "2026-10-19", "a.json")
-	writeReceipt(t, receiptPath, "resp_a", "turn_a", "2026-10-19T09:00:00Z", 9,
-		time.Date(2026, 10, 19, 9, 0, 0, 0, time.UTC))
-	info, err := os.Stat(receiptPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	spend := filepath.Join(state, "ccmorph", "quota", "spend")
-	if err := os.MkdirAll(spend, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	// The index #536 kept while the folder was open: the row it read then cost
-	// 1, and the file is unchanged since.
-	row, err := json.Marshal(legacyRow{Profile: "gw", Stamp: "2026-10-19T09:00:00Z",
-		Key: "resp_a\x002026-10-19T09:00:00Z\x00turn_a", Cost: 1, Priced: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := fmt.Sprintf(`{"a.json":{"v":1,"s":%d,"m":%d,"r":%s}}`,
-		info.Size(), info.ModTime().UnixNano(), row)
-	if err := os.WriteFile(filepath.Join(spend, "2026-10-19.open.json"), []byte(old), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s := spendEntry("gw", "").Spend
-	if s.MonthUSD != 1 || s.MonthTurns != 1 {
-		t.Fatalf("the old per-file index was not reused: %+v", s)
-	}
-	if _, err := os.Stat(filepath.Join(spend, "2026-10-19.open.json")); !os.IsNotExist(err) {
-		t.Fatalf("the redundant per-file index is still on disk: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(spend, "2026-10-19.json")); err != nil {
-		t.Fatalf("the one day cache was not written: %v", err)
-	}
-}
-
 // The spend read opens only the day folders its month window touches: a folder
 // for a day this month has not reached, and one from an earlier month, are not
 // read even when they hold a row whose stamp would count — the window is the

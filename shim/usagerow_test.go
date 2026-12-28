@@ -142,194 +142,6 @@ func TestRecordTranscriptWritesOneRowPerAssistantMessage(t *testing.T) {
 	}
 }
 
-// The one-time move puts each flat row into the day folder of its mtime, keeps
-// a row whose name is already taken in that folder flat, and is safe to run
-// again (#227).
-func TestTheMovePutsFlatRowsIntoTheirMtimeDayFolder(t *testing.T) {
-	dir := stateHome(t)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	write := func(name, body string, mtime time.Time) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(filepath.Join(dir, name), mtime, mtime); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// The mtime names the day: a row written yesterday belongs to yesterday.
-	yday := time.Now().UTC().AddDate(0, 0, -1)
-	write("a.json", `{"response_id":"a"}`, yday)
-	write("taken.json", `{"response_id":"first"}`, yday)
-	write("tmp9.tmp", `{"response_id":"in flight"}`, yday) // the atomic writer's, never a row
-	// A writer of the build before the shards may still rewrite a row inside
-	// its live stream, under the flat name the move would free: a row that
-	// young stays flat, or the old writer's next claim would be a second copy.
-	write("fresh.json", `{"response_id":"fresh"}`, time.Now())
-	folder := filepath.Join(dir, yday.Format("2006-01-02"))
-	if err := os.MkdirAll(folder, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	// A name already held in that day folder is another row's: the flat one
-	// stays; never a row is destroyed.
-	if err := os.WriteFile(filepath.Join(folder, "taken.json"), []byte(`{"response_id":"second"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	moveFlatRows()
-	moved := filepath.Join(folder, "a.json")
-	if data, err := os.ReadFile(moved); err != nil || string(data) != `{"response_id":"a"}` {
-		t.Fatalf("the row was not moved into its mtime's day folder: %v %s", err, data)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "a.json")); !os.IsNotExist(err) {
-		t.Fatalf("the moved row left a flat copy: %v", err)
-	}
-	if data, err := os.ReadFile(filepath.Join(dir, "taken.json")); err != nil || string(data) != `{"response_id":"first"}` {
-		t.Fatalf("a taken name must leave the flat row be: %v %s", err, data)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "tmp9.tmp")); err != nil {
-		t.Fatalf("an in-flight temp is not the move's to take: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "fresh.json")); err != nil {
-		t.Fatalf("a row a pre-shard writer may still rewrite must stay flat: %v", err)
-	}
-	if st, err := os.Stat(folder); err != nil || st.Mode().Perm() != 0o700 {
-		t.Fatalf("the day folder is not private: %v %v", err, st)
-	}
-	// Safe to run again: nothing movable is flat any more, and nothing changes.
-	before := rowFilesOf(dir)
-	moveFlatRows()
-	if after := rowFilesOf(dir); strings.Join(after, "\x00") != strings.Join(before, "\x00") {
-		t.Fatalf("a second move changed the store: %v -> %v", before, after)
-	}
-}
-
-// A filesystem without hardlinks keeps every row flat, as the move's contract
-// says: link(2) refuses and the flat name is the row's only name, so a move
-// that removed it would delete the response. The flat bytes and the absence of
-// a dated receipt are the contract (#514, shim/report.go).
-func TestTheMoveLeavesFlatRowsWhenHardlinksAreUnsupported(t *testing.T) {
-	withoutHardlinks(t)
-	dir := stateHome(t)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	yday := time.Now().UTC().AddDate(0, 0, -1)
-	body := []byte(`{"response_id":"flat"}`)
-	flat := filepath.Join(dir, "flat.json")
-	if err := os.WriteFile(flat, body, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(flat, yday, yday); err != nil {
-		t.Fatal(err)
-	}
-	moveFlatRows()
-	if got, err := os.ReadFile(flat); err != nil || string(got) != string(body) {
-		t.Fatalf("cause: the move treated a refused hardlink as a completed move, so it removed or rewrote the flat row a filesystem without hardlinks must keep. fix: leave the flat row in place when link(2) fails with any error other than EEXIST, and never remove a name the link did not create. observed flat=%q err=%v; want %q", got, err, body)
-	}
-	dated, _ := filepath.Glob(filepath.Join(dir, yday.Format("2006-01-02"), "*.json"))
-	if len(dated) != 0 {
-		t.Fatalf("cause: a refused hardlink still produced a dated receipt, so a no-hardlink filesystem holds a name the move cannot have made. fix: create no day receipt unless link(2) succeeds or the name is this very file's second name. observed dated receipts: %v", dated)
-	}
-}
-
-// A move stopped between its link and its remove (killed, or a remove that
-// failed) must leave each row in one place, and the next run finishes it: a
-// row read from the flat store and a day folder is counted twice (#298).
-func TestAnInterruptedMoveLeavesEveryRowInOnePlace(t *testing.T) {
-	dir := stateHome(t)
-	yday := time.Now().UTC().AddDate(0, 0, -1)
-	folder := filepath.Join(dir, yday.Format("2006-01-02"))
-	if err := os.MkdirAll(folder, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	flat := func(name string) string {
-		t.Helper()
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, []byte(`{"response_id":"`+name+`"}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(path, yday, yday); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
-	// A move killed after its link: the row sits under both names.
-	killed := flat("killed.json")
-	if err := os.Link(killed, filepath.Join(folder, "killed.json")); err != nil {
-		t.Fatal(err)
-	}
-	// A move whose remove fails: the flat name will not go.
-	stuck := flat("stuck.json")
-	old := remove
-	t.Cleanup(func() { remove = old })
-	remove = func(path string) error {
-		if path == stuck {
-			return &os.PathError{Op: "remove", Path: path, Err: os.ErrPermission}
-		}
-		return old(path)
-	}
-	moveFlatRows()
-	if got := append(flatRowFiles(dir), looseDayRows(t, dir, time.Time{}, time.Now())...); len(got) != 2 {
-		t.Fatalf("a row is read from two stores: %v", got)
-	}
-	if _, err := os.Stat(killed); !os.IsNotExist(err) {
-		t.Fatalf("the re-run kept the killed move's flat copy: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(folder, "killed.json")); err != nil {
-		t.Fatalf("the killed move's row is gone: %v", err)
-	}
-	if _, err := os.Stat(stuck); err != nil {
-		t.Fatalf("a row whose flat name would not go must stay flat: %v", err)
-	}
-	// Once the remove works, a re-run completes the move.
-	remove = old
-	moveFlatRows()
-	if _, err := os.Stat(stuck); !os.IsNotExist(err) {
-		t.Fatalf("the re-run did not complete the move: %v", err)
-	}
-	if got := append(flatRowFiles(dir), looseDayRows(t, dir, time.Time{}, time.Now())...); len(got) != 2 {
-		t.Fatalf("after the re-run: %v", got)
-	}
-}
-
-// Two reports can run at once, and a move that ran beside another run's
-// rollback could take a row's last name: one run finds the interrupted move's
-// claim and removes the flat name while the other takes the day name back.
-// The move holds one lock, so a run that finds it held leaves the move to its
-// holder — the kernel drops the lock when the holder exits (#298).
-func TestTheMoveRunsUnderOneLockAtATime(t *testing.T) {
-	dir := stateHome(t)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	yday := time.Now().UTC().AddDate(0, 0, -1)
-	path := filepath.Join(dir, "a.json")
-	if err := os.WriteFile(path, []byte(`{"response_id":"a"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(path, yday, yday); err != nil {
-		t.Fatal(err)
-	}
-	held, ok := moveLock(dir)
-	if !ok {
-		t.Fatal("the move lock was free")
-	}
-	moveFlatRows()
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("a move ran beside the lock's holder: %v", err)
-	}
-	held.Close()
-	moveFlatRows()
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("the move did not run once the lock was free: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, yday.Format("2006-01-02"), "a.json")); err != nil {
-		t.Fatalf("the row did not reach its day folder: %v", err)
-	}
-}
-
 // A response whose later lines land on the next UTC day: the next pass folds
 // the row's earlier lines and replaces it where the new stamp says, leaving no
 // copy in the old day folder — one response, one row, in the day folder of the
@@ -1047,52 +859,11 @@ func TestAReplyTheAdapterSpilledIsNotWrittenAgain(t *testing.T) {
 	}
 }
 
-// A build before #633 named a spill by the hash of the joined <response
-// id>.<turn id> key, a name no reader of the new shape can derive. A re-read of
-// that response must still find the row the old build spilled, or the hook
-// writes its own and every report and quota sums the response twice (2026-11-17).
-func TestAReplySpilledBeforeTheRenameIsStillFound(t *testing.T) {
-	dir := stateHome(t)
-	seedOwnedPrices(t, dir, "anthropic", map[string]price{"claude-opus-5-5": {Input: 4, Output: 20}})
-	model := "claude-opus-5-5"
-	// Another turn holds the primary name in the day folder the reply falls in.
-	held := newSidecar("gw", "adapter")
-	held.prices = CachedOwnedPriceBook("anthropic")
-	primary := held.start("resp_1", nil, &model, usageRow{{"input_tokens", []byte("7")}})
-	primary.timestamp = "2026-11-05T08:00:00+00:00"
-	primary.complete = true
-	if err := held.write(primary); err != nil {
-		t.Fatal(err)
-	}
-	// The relaying adapter spilled this session's reply, as the old build did.
-	relay := newSidecar("gw", "adapter")
-	relay.prices = CachedOwnedPriceBook("anthropic")
-	rec := relay.start("resp_1", nil, &model, usageRow{{"input_tokens", []byte("10")}})
-	rec.timestamp = "2026-11-05T09:50:00+00:00"
-	rec.complete = true
-	old := filepath.Join(dir, "2026-11-05", rowFileName("resp_1."+rec.turnID))
-	if err := os.WriteFile(old, relay.row(rec), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	path := writeTranscript(t, transcriptLine("u1", "resp_1", model, "2026-11-05T10:00:00Z",
-		`{"input_tokens":10,"output_tokens":25}`))
-	if n := RecordTranscript("codex", "anthropic", path); n != 0 {
-		t.Fatalf("cause: the hook read only the #633 spill names and missed the row a build before #633 spilled under the joined-key hash, so it wrote the response again. fix: read the writer's primary, current and legacy spill names with request identity, archived rows included, instead of deriving only the current name. observed rows written %d; want 0", n)
-	}
-	if got := len(rows(t, dir)); got != 2 {
-		t.Fatalf("cause: a reply spilled under the pre-#633 name was not found, so the hook wrote a second row beside it. fix: read the writer's primary, current and legacy spill names and merge by request identity, archived rows included. observed rows: %v; want 2", rows(t, dir))
-	}
-	if out := reportOutput(t, 3650); !strings.Contains(out, "over 2 rows") {
-		t.Fatalf("cause: the same response is stored under an old and a new spill name, so the report sums both rows. fix: have the reader find the pre-#633 spill by request identity and merge by bucket. report output: %s", out)
-	}
-}
-
-// #642's compaction copies a row's name into the day's archive, and an archived
-// row cannot be re-filed by migrateOldSpills: a spill a build before #633 wrote
-// is still spelled under the joined key's hash there, and the relay's turn is
-// not the reader's to name. The held+miss scan must still find it by the
-// response id the row carries, or a re-read writes a second row and every
-// report sums the response twice (2026-11-17).
+// #642's compaction copies a row's name into the day's archive, and a spill a
+// build before #633 wrote is still spelled under the joined key's hash there,
+// and the relay's turn is not the reader's to name. The held+miss scan must
+// still find it by the response id the row carries, or a re-read writes a
+// second row and every report sums the response twice (2026-11-17).
 func TestAnOldSpillInAnArchivedDayIsStillFound(t *testing.T) {
 	dir := stateHome(t)
 	seedOwnedPrices(t, dir, "anthropic", map[string]price{"claude-opus-5-5": {Input: 4, Output: 20}})
@@ -1139,151 +910,6 @@ func TestAnOldSpillInAnArchivedDayIsStillFound(t *testing.T) {
 	}
 	if out := reportOutput(t, 3650); !strings.Contains(out, "over 2 rows") {
 		t.Fatalf("cause: the same response is held in the archive and a second row, so the report sums both. fix: find the archived spill by request identity and merge by bucket. report output: %s", out)
-	}
-}
-
-// A hook pass folds what its own row already holds, whichever name a build
-// before #633 gave that spill: reading only the #633 names would replace the
-// row with this pass's lines and shrink it (2026-11-17).
-func TestAnOldSpillStillFoldsIntoTheHooksRow(t *testing.T) {
-	dir := stateHome(t)
-	s := newSidecar("sub", "transcript")
-	rec := s.start("resp_1", nil, nil, usageRow{
-		{"input_tokens", []byte("10")}, {"output_tokens", []byte("40")},
-	})
-	rec.turnID = "turn_1"
-	rec.timestamp = "2026-11-05T09:00:00+00:00"
-	rec.complete = true
-	folder := filepath.Join(dir, "2026-11-05")
-	if err := os.MkdirAll(folder, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	old := filepath.Join(folder, rowFileName("resp_1.turn_1"))
-	if err := os.WriteFile(old, s.row(rec), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got := mergeExisting(s, "resp_1", "turn_1", "2026-11-05T10:00:00Z", usageRow{
-		{"input_tokens", []byte("10")}, {"output_tokens", []byte("25")},
-	})
-	if v, _ := finiteNumber(valueOf(got, "output_tokens")); v != 40 {
-		t.Fatalf("an old-name spill was not folded: output_tokens = %v, want 40", v)
-	}
-}
-
-// The one-time rename finds a spill a build before #633 wrote by the content it
-// carries, re-files it under the #633 name in a day folder and in the flat
-// store, and leaves every row it cannot re-file where it is (2026-11-17).
-func TestPreUpdateSpillNamesAreRenamedByContent(t *testing.T) {
-	dir := stateHome(t)
-	day := filepath.Join(dir, "2026-11-05")
-	if err := os.MkdirAll(day, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	body := func(id, turn string) []byte {
-		return []byte(`{"schema":1,"response_id":"` + id + `","turn_id":"` + turn +
-			`","timestamp":"2026-11-05T09:00:00+00:00","usage":{"input_tokens":10},"complete":true}`)
-	}
-	write := func(path string, data []byte) {
-		t.Helper()
-		if err := os.WriteFile(path, data, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// A day folder's old-name spill is re-filed.
-	old := filepath.Join(day, rowFileName("resp_1.turn_1"))
-	write(old, body("resp_1", "turn_1"))
-	// A row that does not parse, and one whose new name another row holds, stay.
-	broken := filepath.Join(day, rowFileName("resp_2.turn_2"))
-	write(broken, []byte("{not json"))
-	taken := filepath.Join(day, rowFileName("resp_3.turn_3"))
-	write(taken, body("resp_3", "turn_3"))
-	target := filepath.Join(day, spillFileName("resp_3", "resp_3.turn_3"))
-	keptBytes := body("resp_3", "another_turn")
-	write(target, keptBytes)
-	// A primary and a #633 spill name are already where they belong.
-	primary := filepath.Join(day, rowFileName("resp_4"))
-	write(primary, body("resp_4", "turn_4"))
-	current := filepath.Join(day, spillFileName("resp_5", "resp_5.turn_5"))
-	write(current, body("resp_5", "turn_5"))
-	// The flat store holds an old-name spill too.
-	flat := filepath.Join(dir, rowFileName("resp_6.turn_6"))
-	write(flat, body("resp_6", "turn_6"))
-
-	migrateOldSpills(day)
-	migrateOldSpills(dir)
-
-	if _, err := os.Stat(old); !os.IsNotExist(err) {
-		t.Fatalf("the old-name spill is still there: %v", err)
-	}
-	if _, err := os.ReadFile(filepath.Join(day, spillFileName("resp_1", "resp_1.turn_1"))); err != nil {
-		t.Fatalf("the old-name spill was not re-filed under the #633 name: %v", err)
-	}
-	for _, kept := range []string{broken, taken, target, primary, current} {
-		if _, err := os.Stat(kept); err != nil {
-			t.Fatalf("a row the sweep must leave alone moved: %s: %v", filepath.Base(kept), err)
-		}
-	}
-	if got, err := os.ReadFile(target); err != nil || string(got) != string(keptBytes) {
-		t.Fatalf("the sweep replaced a row whose new name was taken: %v", err)
-	}
-	if _, err := os.Stat(flat); !os.IsNotExist(err) {
-		t.Fatalf("the flat store's old-name spill is still there: %v", err)
-	}
-	if _, err := os.ReadFile(filepath.Join(dir, spillFileName("resp_6", "resp_6.turn_6"))); err != nil {
-		t.Fatalf("the flat store's old-name spill was not re-filed: %v", err)
-	}
-	// The marker keeps the sweep to one scan per directory per store.
-	late := filepath.Join(day, rowFileName("resp_7.turn_7"))
-	write(late, body("resp_7", "turn_7"))
-	migrateOldSpills(day)
-	if _, err := os.Stat(late); err != nil {
-		t.Fatalf("the marker did not stop a second scan: %v", err)
-	}
-}
-
-// The held+miss scan re-files old-name spills, and that rename meets the
-// pre-shard move: the move links a flat row into its day folder and only then
-// removes the flat name, so a rename landing between the two leaves one row
-// under two names and every reader counts it twice. The sweep waits for the
-// store's one lock, as compaction and the move do (2026-11-17).
-func TestTheSpillRenameWaitsForTheMoveLock(t *testing.T) {
-	dir := stateHome(t)
-	seedOwnedPrices(t, dir, "anthropic", map[string]price{"claude-opus-5-5": {Input: 4, Output: 20}})
-	model := "claude-opus-5-5"
-	hook := newSidecar("codex", "transcript")
-	usage := usageRow{{"input_tokens", []byte("10")}}
-	timestamp := "2026-11-05T10:00:00+00:00"
-	// Another route holds the id's primary, so the spill scan runs.
-	other := newSidecar("gw", "adapter")
-	other.prices = CachedOwnedPriceBook("anthropic")
-	rec := other.start("resp_1", nil, &model, usageRow{{"input_tokens", []byte("7")}})
-	rec.timestamp = "2026-11-05T09:00:00+00:00"
-	rec.complete = true
-	if err := other.write(rec); err != nil {
-		t.Fatal(err)
-	}
-	held, ok := moveLock(dir)
-	if !ok {
-		t.Fatal("the move lock was free")
-	}
-	done := make(chan error, 1)
-	go func() {
-		_, err := recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage, false)
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		t.Fatalf("the scan ran beside the move lock's holder: %v", err)
-	case <-time.After(100 * time.Millisecond):
-	}
-	held.Close()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the scan did not resume once the move lock was free")
 	}
 }
 
@@ -1339,7 +965,7 @@ func TestASpillAddedBetweenTwoScansIsFound(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The first scan: the relay has not spilled this response yet.
-	if held, err := recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage, false); held || err != nil {
+	if held, err := recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage); held || err != nil {
 		t.Fatalf("first scan = %v, %v: want false, the spill has not landed", held, err)
 	}
 	// The relay spills this response mid-pass: its primary is held, so the
@@ -1355,7 +981,7 @@ func TestASpillAddedBetweenTwoScansIsFound(t *testing.T) {
 	// The second scan lists the same folder again. The first scan's listing
 	// predates the spill; if the pass answers from it, the hook writes a
 	// second row for this response and the cursor moves on.
-	if held, err := recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage, false); !held || err != nil {
+	if held, err := recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage); !held || err != nil {
 		t.Fatalf("kind 58: the spill the relay added between two scans was missed (observed held=%v err=%v, want true, nil): the first scan's cached listing predates the spill and the second scan answered no from it, so the hook writes its own row and advances the cursor past the response — a permanent duplicate; repair: a cached listing may answer yes but never no — re-list before returning a cached miss", held, err)
 	}
 }
@@ -1395,7 +1021,7 @@ func TestACachedSpillThatIsNotOursIsCheckedAgainstAFreshListing(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The first scan: the other request's spill is there, ours is not.
-	if held, err := recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage, false); held || err != nil {
+	if held, err := recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage); held || err != nil {
 		t.Fatalf("first scan = %v, %v: want false, only the other row is there", held, err)
 	}
 	// The relay spills this response mid-pass, beside the stale spill.
@@ -1409,7 +1035,7 @@ func TestACachedSpillThatIsNotOursIsCheckedAgainstAFreshListing(t *testing.T) {
 	}
 	// The second scan's cached listing predates this spill and holds only the
 	// non-matching one; answering from it leaves the hook writing a second row.
-	if held, err := recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage, false); !held || err != nil {
+	if held, err := recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage); !held || err != nil {
 		t.Fatalf("kind 58: the spill the relay added beside a cached nonmatching spill was missed (observed held=%v err=%v, want true, nil): the cached listing was not empty, so a scan that re-lists only an empty glob trusted it and answered no, and the hook writes a second row for the response and advances the cursor past it — a permanent duplicate; repair: a cached listing can prove a matching spill exists but cannot prove absence — re-list before returning a cached miss", held, err)
 	}
 }
@@ -1420,7 +1046,7 @@ func TestACachedSpillThatIsNotOursIsCheckedAgainstAFreshListing(t *testing.T) {
 // re-reads the primary once per scanned response.
 func TestTheSpillScanNeverReReadsThePrimary(t *testing.T) {
 	day, primaryName, spillName := seedSpillDay(t)
-	rows, err := usageRowsFor(day, "resp_1", "turn_hook", true, false)
+	rows, err := usageRowsFor(day, "resp_1", "turn_hook", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1730,37 +1356,6 @@ func TestRecordTranscriptCarriesAValidSessionIDOnly(t *testing.T) {
 		if (row["response_id"] == "msg_ok") != has || (has && sess != "sess-1") {
 			t.Fatalf("%v", row)
 		}
-	}
-}
-
-// #562, pinned before cli's sameFile and the shim's merged under util/paths:
-// the move's claim — a name already held in a day folder that is this very
-// row — is a hardlink pair, and a link sitting at that name is another row's
-// file, never the claim. Following it instead would remove the flat name and
-// leave the row readable only through a link that no longer resolves.
-func TestALinkAtTheDayNameIsNotTheClaimAMoveLeft(t *testing.T) {
-	dir := stateHome(t)
-	yday := time.Now().UTC().AddDate(0, 0, -1)
-	folder := filepath.Join(dir, yday.Format("2006-01-02"))
-	if err := os.MkdirAll(folder, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	flat := filepath.Join(dir, "a.json")
-	if err := os.WriteFile(flat, []byte(`{"response_id":"a"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(flat, yday, yday); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(flat, filepath.Join(folder, "a.json")); err != nil {
-		t.Fatal(err)
-	}
-	moveFlatRows()
-	if _, err := os.Stat(flat); err != nil {
-		t.Fatalf("the flat row must stay: a link is not the claim a move left: %v", err)
-	}
-	if !paths.Lexists(filepath.Join(folder, "a.json")) {
-		t.Fatal("the move took the day name a link held")
 	}
 }
 

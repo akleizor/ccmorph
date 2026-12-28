@@ -193,8 +193,8 @@ func Main(h Hooks) {
 			}
 		}()
 	}
-	// Every shim start finishes the pre-shard move, so it never waits on a
-	// manual report (#513).
+	// Every shim start runs closed-day compaction in the background, so it
+	// never waits on a manual report (#513).
 	MoveFlatRowsAsync()
 	fmt.Printf("shim :%d -> %s\n", ln.Addr().(*net.TCPAddr).Port, args[1])
 	die(srv.Serve(ln).Error())
