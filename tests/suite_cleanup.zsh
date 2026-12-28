@@ -26,6 +26,8 @@ typeset -gi _ccm_test_homes_mark=0
 typeset -gi _ccm_test_homes_exiting=0
 typeset -ga _ccm_test_leaked=()
 typeset -ga _ccm_test_kids=()
+typeset -g _ccm_test_stub_pid=""
+typeset -g _ccm_test_stub_dir=""
 # EPOCHREALTIME for the sweep's cap; the suite's header loads this too, and
 # the sweep is also run on its own from a source slice.
 zmodload zsh/datetime 2>/dev/null
@@ -230,6 +232,9 @@ _ccm_test_collect_leaks() {
   else
     raw=(${(f)"$(_ccm_test_children_of $$)"})
   fi
+  if [[ -n ${_ccm_test_stub_pid:-} ]]; then
+    raw=(${raw:#$_ccm_test_stub_pid})
+  fi
   # The $(...) subshell that listed them is dead and reaped by the time this
   # loop sees it; a zombie a test forgot to wait for holds nothing open
   # either. Neither is a leak.
@@ -327,6 +332,14 @@ _ccm_test_sweep_homes() {
 _ccm_test_sweep_on_exit() {
   local rc=$?
   (( _ccm_test_homes_exiting )) && return $rc
+  if [[ -n ${_ccm_test_stub_pid:-} ]]; then
+    kill -TERM "$_ccm_test_stub_pid" 2>/dev/null || true
+    _ccm_test_stub_pid=""
+  fi
+  if [[ -n ${_ccm_test_stub_dir:-} ]]; then
+    rm -rf -- "$_ccm_test_stub_dir" 2>/dev/null || true
+    _ccm_test_stub_dir=""
+  fi
   _ccm_test_sweep_homes $(( _ccm_test_homes_mark + 1 )) $_ccm_test_sweep_exit_grace
   _ccm_test_remove_homes
   return $rc
@@ -369,10 +382,12 @@ _ccm_test_sweep_on_signal() {
   (( _ccm_test_homes_exiting )) && return 0
   typeset -gi _ccm_test_homes_exiting=1
   trap '' HUP INT TERM
+  local -a _sweep_homes=("${_ccm_test_homes[@]}")
+  [[ -n ${_ccm_test_stub_dir:-} ]] && _sweep_homes+=("$_ccm_test_stub_dir")
   exec "$_ccm_test_zsh_path" -f "$_ccm_test_cleanup_script" \
     $(( 128 + $1 )) $(( _ccm_test_homes_mark + 1 )) \
     "$_ccm_test_sweep_exit_grace" "$_ccm_test_sweep_kill_grace" \
-    "$_ccm_test_toolblind_cached" "${TMPDIR:-/tmp}" "${_ccm_test_homes[@]}" \
+    "$_ccm_test_toolblind_cached" "${TMPDIR:-/tmp}" "${_sweep_homes[@]}" \
     </dev/null >/dev/null 2>/dev/null
 }
 _ccm_test_remove_homes() {

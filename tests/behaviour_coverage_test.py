@@ -934,7 +934,7 @@ def test_add_prompts_name_formats_and_reject_bad_endpoints_gh_1210(box):
     refusal = 'endpoint must be an http:// or https:// URL with a host (or leave blank for api.anthropic.com)'
     # The preset adds above spawned background sizing probes; let their
     # requests settle so none lands in the log this check reads.
-    quiet = time.time() + 10
+    quiet = time.time() + HANG_TIMEOUT
     seen = len(calls.requests())
     while time.time() < quiet:
         time.sleep(0.2)

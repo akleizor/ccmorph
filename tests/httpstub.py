@@ -9,8 +9,8 @@ the rules. Standard library only: cli_picker_test.py imports it under
 `python3 -S`.
 
 CLI:
-  python3 tests/httpstub.py serve --port-file P --rules R --log L [--pidfile F]
-      [--ca C --cert C --key C] [--port N] [--host 127.0.0.1]
+  python3 tests/httpstub.py serve --portfile P --rules R --log L [--pidfile F]
+      [--tls [--tls-dir D]] [--port N] [--host 127.0.0.1]
   python3 tests/httpstub.py tls --dir D   # writes ca.pem, leaf.pem, leaf.key
 
 Rules file (JSON, re-read on every request):
@@ -261,6 +261,11 @@ def _send_reply(conn, rule, log_body=None):
         # reaps it when the process exits.
         while True:
             time.sleep(3600)
+    wait_file = rule.get("wait_file")
+    if wait_file:
+        deadline = time.monotonic() + 60.0
+        while not os.path.exists(wait_file) and time.monotonic() < deadline:
+            time.sleep(0.02)
     delay = float(rule.get("delay", 0) or 0)
     if delay > 0:
         time.sleep(delay)
@@ -362,16 +367,24 @@ class _Server:
                     conn.close()
                     return
                 conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                scheme = "http"
                 if self.ssl_ctx is not None:
                     try:
-                        tls_conn = self.ssl_ctx.wrap_socket(conn, server_side=True)
-                    except (ssl.SSLError, OSError):
-                        try:
-                            conn.close()
-                        except OSError:
-                            pass
+                        first = conn.recv(1, socket.MSG_PEEK)
+                    except OSError:
+                        conn.close()
                         return
-                    conn = tls_conn
+                    if first == b"\x16":
+                        try:
+                            tls_conn = self.ssl_ctx.wrap_socket(conn, server_side=True)
+                        except (ssl.SSLError, OSError):
+                            try:
+                                conn.close()
+                            except OSError:
+                                pass
+                            return
+                        conn = tls_conn
+                        scheme = "https"
                 inner = _read_request(conn)
                 if inner is None:
                     conn.close()
@@ -379,8 +392,13 @@ class _Server:
                 method, target, version, headers, body = inner
                 authority = req[1]
                 path = target
-                shown = authority[:-4] if authority.endswith(":443") else authority
-                url = "https://" + shown + path
+                if scheme == "https" and authority.endswith(":443"):
+                    shown = authority[:-4]
+                elif scheme == "http" and authority.endswith(":80"):
+                    shown = authority[:-3]
+                else:
+                    shown = authority
+                url = scheme + "://" + shown + path
                 self._answer(conn, method, authority, path, url, headers, body)
                 return
             host, path, url = _split_host(target, "localhost")
