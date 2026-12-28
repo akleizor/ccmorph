@@ -193,7 +193,13 @@ def test_a_profile_with_its_own_endpoint_is_left_alone(box, tmp_path):
 @pytest.mark.parametrize('url', ['https://api.anthropic.com', 'https://api.anthropic.com/'])
 def test_a_profile_with_the_native_anthropic_url_skips_the_edge(box, url):
     (box.state / 'gw2.conf').write_text(f'type=apikey\nbase_url={url}\napi_key=k\n')
-    out = box.run(box.session(), 'run', 'gw2', '--', '-p', 'ok')
+    env = box.session()
+    # Keep the native key check hermetic once ccmorph strips the edge's
+    # HTTPS_PROXY and NODE_EXTRA_CA_CERTS; ALL_PROXY is outside edgeEnv so the
+    # probe answers against the loopback stub instead of dialing real Anthropic.
+    env['ALL_PROXY'] = box.key_stub.proxy_url
+    env['SSL_CERT_FILE'] = box.key_stub.ca_file
+    out = box.run(env, 'run', 'gw2', '--', '-p', 'ok')
     assert out.returncode == 0, out.stderr
     assert 'PROXY=<unset>' in box.log(), box.log()
 

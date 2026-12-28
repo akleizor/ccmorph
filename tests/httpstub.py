@@ -317,7 +317,9 @@ class _Server:
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind((host, port))
         self.sock.listen(128)
+        self.host = host
         self.port = self.sock.getsockname()[1]
+        self.proxy_url = f"http://{host}:{self.port}"
         self.ssl_ctx = None
         if tls:
             ca, cert, key = tls
@@ -361,7 +363,7 @@ class _Server:
                 if status != 200:
                     shown = target[:-4] if target.endswith(":443") else target
                     self.log({"method": "CONNECT", "url": "https://" + shown, "host": target,
-                              "path": "", "headers": [], "proxy": os.environ.get("HTTPS_PROXY", "<unset>"),
+                              "path": "", "headers": [], "proxy": self.proxy_url,
                               "body": ""})
                     conn.sendall(f"HTTP/1.1 {status} Refused\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".encode())
                     conn.close()
@@ -399,24 +401,25 @@ class _Server:
                 else:
                     shown = authority
                 url = scheme + "://" + shown + path
-                self._answer(conn, method, authority, path, url, headers, body)
+                self._answer(conn, method, authority, path, url, headers, body, via_proxy=True)
                 return
+            via_proxy = target.startswith(("http://", "https://"))
             host, path, url = _split_host(target, "localhost")
             if url.startswith("http://") and url.split("/", 3)[2].endswith(":80"):
                 url = url.replace(":80/", "/", 1)
-            self._answer(conn, method, host, path, url, headers, body)
+            self._answer(conn, method, host, path, url, headers, body, via_proxy=via_proxy)
         except Exception:
             try:
                 conn.close()
             except OSError:
                 pass
 
-    def _answer(self, conn, method, host, path, url, headers, body):
+    def _answer(self, conn, method, host, path, url, headers, body, via_proxy=False):
         rules = _load_rules(self.rules_path)
         rule = _reply_for(rules, host, path, headers, body)
         self.log({"method": method, "url": url, "host": host, "path": path,
                   "headers": [[n, v] for n, v in headers],
-                  "proxy": os.environ.get("HTTPS_PROXY", "<unset>"),
+                  "proxy": self.proxy_url if via_proxy else "<unset>",
                   "body": body.decode("utf-8", "replace")})
         _send_reply(conn, rule)
 
