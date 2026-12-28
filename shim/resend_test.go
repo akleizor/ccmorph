@@ -1,6 +1,9 @@
 package shim
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -44,7 +47,7 @@ const resendReplaced = `{"messages":[{"role":"user","content":"hi"},{"role":"ass
 // swapOnce resends with resendReplaced, but only a request that still carries
 // the original, and counts how often it is asked.
 func swapOnce(asked *int) Hooks {
-	return Hooks{ResendBody: func(req, _ []byte) []byte {
+	return Hooks{ResendBody: func(req, _, _ []byte, _ RequestInfo) []byte {
 		*asked++
 		if string(req) != resendOriginal {
 			return nil
@@ -92,6 +95,59 @@ func TestResendAfter400(t *testing.T) {
 	}
 }
 
+// The accepted callback fires once only when the resend itself gets a 2xx;
+// a refused resend or a non-JSON stream refusal never reaches it.
+func TestResendAcceptedRunsOnlyForAnAcceptedResend(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		script    []string
+		status    int
+		wantCalls int
+	}{
+		{"accepted", []string{"400", "200"}, 200, 1},
+		{"stream accepted", []string{"400 sse", "200"}, 200, 1},
+		{"refused twice", []string{"400", "400"}, 400, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &answering{script: tc.script}
+			srv := httptest.NewServer(up)
+			defer srv.Close()
+			s := NewServer(srv.URL)
+			calls := 0
+			s.Hooks = Hooks{
+				ResendBody: func(req, _, _ []byte, _ RequestInfo) []byte {
+					if string(req) == resendOriginal {
+						return []byte(resendReplaced)
+					}
+					return nil
+				},
+				ResendAccepted: func([]byte, RequestInfo) { calls++ },
+			}
+			resp := post(t, front(t, s), "/v1/messages", resendOriginal)
+			resp.Body.Close()
+			if resp.StatusCode != tc.status || calls != tc.wantCalls {
+				t.Fatalf("status %d calls %d, want status %d calls %d", resp.StatusCode, calls, tc.status, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestPanickingResendAcceptedHookStillAnswers(t *testing.T) {
+	up := &answering{script: []string{"400", "200"}}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	s := NewServer(srv.URL)
+	s.Hooks = Hooks{
+		ResendBody:     func(req, _, _ []byte, _ RequestInfo) []byte { return []byte(resendReplaced) },
+		ResendAccepted: func([]byte, RequestInfo) { panic("boom") },
+	}
+	resp := post(t, front(t, s), "/v1/messages", resendOriginal)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(up.bodies) != 2 {
+		t.Fatalf("status %d bodies %d", resp.StatusCode, len(up.bodies))
+	}
+}
+
 func TestResendIsNotATransportRetryAndNotCountedByTheBreaker(t *testing.T) {
 	up := &answering{script: []string{"400", "200"}}
 	srv := httptest.NewServer(up)
@@ -114,7 +170,7 @@ func TestPanickingResendHookSendsNothingMore(t *testing.T) {
 	srv := httptest.NewServer(up)
 	defer srv.Close()
 	s := NewServer(srv.URL)
-	s.Hooks = Hooks{ResendBody: func(_, _ []byte) []byte { panic("boom") }}
+	s.Hooks = Hooks{ResendBody: func(_, _, _ []byte, _ RequestInfo) []byte { panic("boom") }}
 	resp := post(t, front(t, s), "/v1/messages", resendOriginal)
 	resp.Body.Close()
 	if resp.StatusCode != 400 || len(up.bodies) != 1 {
@@ -141,7 +197,7 @@ func TestAResendRefusedWithA422KeepsTheFirstRefusal(t *testing.T) {
 	}))
 	defer up.Close()
 	s := NewServer(up.URL)
-	s.Hooks = Hooks{ResendBody: func(_, _ []byte) []byte { return []byte(`{"messages":[]}`) }}
+	s.Hooks = Hooks{ResendBody: func(_, _, _ []byte, _ RequestInfo) []byte { return []byte(`{"messages":[]}`) }}
 	resp := post(t, front(t, s), "/v1/messages", resendOriginal)
 	got, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -150,5 +206,108 @@ func TestAResendRefusedWithA422KeepsTheFirstRefusal(t *testing.T) {
 	}
 	if resp.StatusCode != 400 || string(got) != first {
 		t.Fatalf("the client got %d %s, want the first 400", resp.StatusCode, got)
+	}
+}
+
+func TestPrepareMessageRunsOnlyOnMessagesAndSeesResolvedModel(t *testing.T) {
+	stateHome(t)
+	var mu sync.Mutex
+	var bodies []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != "POST" {
+			w.Write([]byte(`{"data":[]}`))
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(b))
+		mu.Unlock()
+		w.Write([]byte(`{"id":"msg_ok","type":"message","content":[]}`))
+	}))
+	defer up.Close()
+	s := NewServer(up.URL)
+	routes := nativeRoutes(t, up.URL, []string{"mapped"}, map[string]string{"alias": "mapped"})
+	sum := sha256.Sum256([]byte("k"))
+	routes.keySHA256 = hex.EncodeToString(sum[:])
+	s.Routes = routes
+	var calls []RequestInfo
+	s.Hooks = Hooks{PrepareMessage: func(body []byte, req RequestInfo) ([]byte, bool) {
+		calls = append(calls, req)
+		if bytes.Contains(body, []byte(`"prepare":true`)) {
+			return []byte(`{"model":"mapped","prepare":"done"}`), true
+		}
+		return nil, false
+	}}
+	url := front(t, s)
+	body := `{"model":"alias","prepare":true,"messages":[]}`
+	resp := post(t, url, "/v1/messages", body, "x-api-key", "k")
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("messages status %d", resp.StatusCode)
+	}
+	resp = post(t, url, "/v1/messages/count_tokens", body, "x-api-key", "k")
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("count_tokens status %d", resp.StatusCode)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 1 || calls[0] != (RequestInfo{Path: "/v1/messages", Model: "mapped"}) {
+		t.Fatalf("PrepareMessage calls %+v, want only messages with resolved model mapped", calls)
+	}
+	if len(bodies) != 2 || bodies[0] != `{"model":"mapped","prepare":"done"}` {
+		t.Fatalf("upstream messages bodies %q", bodies)
+	}
+	if strings.Contains(bodies[1], `"prepare":"done"`) || !strings.Contains(bodies[1], `"prepare":true`) {
+		t.Fatalf("count_tokens was prepared: %s", bodies[1])
+	}
+}
+
+func TestPrepareMessageOriginalIsTheResendFallback(t *testing.T) {
+	up := &answering{script: []string{"400", "200"}}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	s := NewServer(srv.URL)
+	var accepted string
+	var acceptedReq RequestInfo
+	s.Hooks = Hooks{
+		PrepareMessage: func(body []byte, req RequestInfo) ([]byte, bool) {
+			if string(body) == resendOriginal {
+				return []byte(resendReplaced), true
+			}
+			return nil, false
+		},
+		ResendBody: func(request, response, original []byte, req RequestInfo) []byte {
+			if string(request) != resendReplaced || string(original) != resendOriginal {
+				return nil
+			}
+			return original
+		},
+		ResendAccepted: func(request []byte, req RequestInfo) {
+			accepted, acceptedReq = string(request), req
+		},
+	}
+	resp := post(t, front(t, s), "/v1/messages", resendOriginal)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(up.bodies) != 2 ||
+		up.bodies[0] != resendReplaced || up.bodies[1] != resendOriginal {
+		t.Fatalf("status %d bodies %q", resp.StatusCode, up.bodies)
+	}
+	if accepted != resendOriginal || acceptedReq.Path != "/v1/messages" {
+		t.Fatalf("accepted %q req %+v", accepted, acceptedReq)
+	}
+}
+
+func TestPanickingPrepareMessageLeavesTheRequestUnchanged(t *testing.T) {
+	up := &answering{script: []string{"200"}}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	s := NewServer(srv.URL)
+	s.Hooks = Hooks{PrepareMessage: func([]byte, RequestInfo) ([]byte, bool) { panic("boom") }}
+	resp := post(t, front(t, s), "/v1/messages", resendOriginal)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(up.bodies) != 1 || up.bodies[0] != resendOriginal {
+		t.Fatalf("status %d bodies %q", resp.StatusCode, up.bodies)
 	}
 }

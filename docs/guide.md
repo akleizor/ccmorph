@@ -543,9 +543,14 @@ old tool result whose tool is no longer declared in the request (the gateway's
 declared references and saved transcripts are untouched. A `400` on a message
 request that carries `thinking` blocks is retried once without them (one line on the
 shim's stderr each time); if the retry is refused with another 4xx, you get the first
-refusal. On
-a model the translator serves on its chat path, the retry keeps the block that
-carries Gemini's thought signatures.
+refusal. Once that resend is accepted for a resolved model, later message
+requests for that model to the same upstream omit `thinking` blocks before the
+first attempt, so the round-trip is paid once rather than on every turn. Other
+models keep their body, and `/v1/messages/count_tokens` is never rewritten by
+that learning. If a pre-stripped message request is refused, the one resend
+tries the original body with its thinking blocks again and the learned state is
+forgotten when that is accepted. On a model the translator serves on its chat
+path, the retry keeps the block that carries Gemini's thought signatures.
 
 Three optional profile keys, relaunch to apply:
 

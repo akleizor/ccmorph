@@ -74,6 +74,13 @@ func parseInbound(raw string) (*inbound, error) {
 	return &inbound{v.SHA256, v.Key}, nil
 }
 
+// RequestInfo identifies the request a hook runs for. Model is the wire model
+// after catalogue/model_map resolution, never the pre-map picker name.
+type RequestInfo struct {
+	Path  string // request target without query
+	Model string // resolved wire model, "" if the body has none
+}
+
 // Hooks are the per-profile request rewrites; every field is optional. A hook
 // replacing a header just sets it (http.Header canonicalises the name).
 type Hooks struct {
@@ -82,9 +89,17 @@ type Hooks struct {
 	// RepairRequest gets the request body (a valid JSON object it must not
 	// modify in place). Returning true with new bytes means those bytes are the
 	// body, re-serialised compactly with key order kept; it must not reorder keys
-	// itself (see Object, Array and Apply for splicing). A panic leaves the
-	// request unchanged.
+	// itself (see Object, Array and Apply for splicing). It runs on every POST
+	// body whatever the path. A panic leaves the request unchanged.
 	RepairRequest func(body []byte) ([]byte, bool)
+	// PrepareMessage gets a valid JSON object only for POST /v1/messages, after
+	// masking and model resolution, to try a proactive rewrite before the first
+	// upstream attempt. Returning true with new bytes sends those bytes first;
+	// the body before the change is kept as original for a 400 resend, while
+	// request info names the resolved model and path. Other paths, including
+	// /v1/messages/count_tokens, never call it. A panic leaves the request
+	// unchanged.
+	PrepareMessage func(body []byte, req RequestInfo) ([]byte, bool)
 	// OutboundHeaders mutates the outgoing headers; session is the Claude Code
 	// session id ("" when none was sent).
 	OutboundHeaders func(h http.Header, session string)
@@ -92,15 +107,22 @@ type Hooks struct {
 	// adapter's passthrough entries use it instead of the client's frozen UA.
 	TranslatorUserAgent func() string
 	// ResendBody is the bytes to send once more after a 400 on POST /v1/messages,
-	// or nil. request is the body that was sent; response is the 400's body (nil
-	// for a stream content type, which is never read). It runs only while nothing
-	// has gone downstream, at most once per request, and the resend does not count
-	// as a transport retry or toward the breaker. The second answer is final,
-	// except that when it is a non-retryable 4xx too and the first 400 was read
-	// (not a stream), the client gets the first 400: the repair must not replace
-	// the real error. A retryable status (429, 5xx) is passed through and counted
-	// by the breaker as the failure it is. A panic means no resend.
-	ResendBody func(request, response []byte) []byte
+	// or nil. request is the body that was sent; original is the body before
+	// PrepareMessage changed it (equal to request when it did not); response is
+	// the 400's body (nil for a stream content type, which is never read); req
+	// names the path and resolved model. It runs only while nothing has gone
+	// downstream, at most once per request, and the resend does not count as a
+	// transport retry or toward the breaker. The second answer is final, except
+	// that when it is a non-retryable 4xx too and the first 400 was read (not a
+	// stream), the client gets the first 400: the repair must not replace the
+	// real error. A retryable status (429, 5xx) is passed through and counted by
+	// the breaker as the failure it is. A panic means no resend.
+	ResendBody func(request, response, original []byte, req RequestInfo) []byte
+	// ResendAccepted runs once after a ResendBody resend was answered with a 2xx,
+	// so a hook can remember a repair this upstream accepts. request is the body
+	// that was accepted (the resend bytes, which may be original); req names the
+	// path and resolved model. A panic is ignored.
+	ResendAccepted func(request []byte, req RequestInfo)
 }
 
 var hopByHop = map[string]bool{
@@ -681,13 +703,16 @@ func (s *Server) relay(rq *request) {
 		body, d = s.portableCacheMarkers(body, docOf())
 	}
 	// Request hooks (if any) read every POST body, whatever the path; the
-	// device-id swap only the two metadata endpoints.
+	// device-id swap only the two metadata endpoints. Resend hooks also need
+	// the parsed doc so they see the resolved wire model.
 	swap := s.RandomDeviceID && isPost && (rq.path == pathMessages || rq.path == pathCount)
-	if len(body) > 0 && (swap || s.Hooks.RepairRequest != nil || s.Hooks.OutboundHeaders != nil) {
+	if len(body) > 0 && (swap || s.Hooks.RepairRequest != nil || s.Hooks.PrepareMessage != nil ||
+		s.Hooks.OutboundHeaders != nil || s.Hooks.ResendBody != nil || s.Hooks.ResendAccepted != nil) {
 		body, d = s.cleanRequest(body, docOf(), swap, &rq.session)
 	}
-	// Last, so hooks and routing read what the session wrote; the 400 resend
-	// starts from these bytes too.
+	// Mask before the message preflight so both the stripped request and the
+	// original kept for a 400 resend are masked. Hooks and routing already read
+	// what the session wrote.
 	if s.mask != nil && len(body) > 0 && isPost && (rq.path == pathMessages || rq.path == pathCount) {
 		out, masked, ok := s.mask.maskRequest(docOf())
 		if !ok {
@@ -697,6 +722,21 @@ func (s *Server) relay(rq *request) {
 		body = out
 		if sidecar != nil {
 			sidecar.masked = masked
+		}
+	}
+	reqInfo := RequestInfo{Path: rq.path}
+	if d != nil {
+		reqInfo.Model, _ = d.str("model")
+	}
+	// original is the post-mask body before PrepareMessage, so a 400 resend can
+	// fall back to the other variant without ever sending unmasked bytes.
+	original := body
+	if isMessagePost && len(body) > 0 && d != nil && s.Hooks.PrepareMessage != nil {
+		if nb, ok := s.callPrepareMessage(body, reqInfo); ok {
+			if nd := reparse(nb, d); nd != nil && !bytes.Equal(nb, body) {
+				original = body
+				body, d = nb, nd
+			}
 		}
 	}
 	retrying := s.RetryTransport && isMessagePost
@@ -781,7 +821,7 @@ func (s *Server) relay(rq *request) {
 				return
 			}
 			if !resent && isMessagePost && up.resp.StatusCode == 400 {
-				if nb := s.callResend(body, data); nb != nil {
+				if nb := s.callResend(body, data, original, reqInfo); nb != nil {
 					firstType, firstData, haveFirst = up.resp.Header.Get("Content-Type"), data, true
 					up.close()
 					body, resent = nb, true
@@ -808,7 +848,7 @@ func (s *Server) relay(rq *request) {
 		}
 		data, nonRetryable = nil, false
 		if !resent && isMessagePost && up.resp.StatusCode == 400 {
-			if nb := s.callResend(body, nil); nb != nil {
+			if nb := s.callResend(body, nil, original, reqInfo); nb != nil {
 				up.close()
 				body, resent = nb, true
 				continue
@@ -830,6 +870,9 @@ func (s *Server) relay(rq *request) {
 		!(s.Guarded && status == http.StatusPaymentRequired)
 	if restored {
 		data, ctype, status = firstData, firstType, 400 // only a 400 is resent
+	}
+	if resent && status >= 200 && status < 300 {
+		s.callResendAccepted(body, reqInfo)
 	}
 	if breaker != nil {
 		breaker.record(!retryStatus(status))
@@ -905,8 +948,19 @@ func (s *Server) behindTranslator() bool {
 	return s.Routes != nil && s.Routes.command != nil
 }
 
+// callPrepareMessage shields the request from a panicking message preflight:
+// the body is left unchanged.
+func (s *Server) callPrepareMessage(body []byte, req RequestInfo) (out []byte, ok bool) {
+	defer func() {
+		if recover() != nil {
+			out, ok = nil, false
+		}
+	}()
+	return s.Hooks.PrepareMessage(body, req)
+}
+
 // callResend shields the request from a panicking hook: no resend.
-func (s *Server) callResend(request, response []byte) (out []byte) {
+func (s *Server) callResend(request, response, original []byte, req RequestInfo) (out []byte) {
 	if s.Hooks.ResendBody == nil {
 		return nil
 	}
@@ -915,7 +969,17 @@ func (s *Server) callResend(request, response []byte) (out []byte) {
 			out = nil
 		}
 	}()
-	return s.Hooks.ResendBody(request, response)
+	return s.Hooks.ResendBody(request, response, original, req)
+}
+
+// callResendAccepted tells the hook the resend was accepted, shielding the
+// server from a panicking hook.
+func (s *Server) callResendAccepted(request []byte, req RequestInfo) {
+	if s.Hooks.ResendAccepted == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	s.Hooks.ResendAccepted(request, req)
 }
 
 // streamSSE relays the stream. Every exit closes the client connection (the

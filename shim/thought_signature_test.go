@@ -267,7 +267,7 @@ func TestAResendRefusedWith429KeepsThe429(t *testing.T) {
 	}))
 	defer up.Close()
 	r := newRetrying(t, up.URL)
-	r.s.Hooks = Hooks{ResendBody: func(_, _ []byte) []byte { return []byte(`{"messages":[]}`) }}
+	r.s.Hooks = Hooks{ResendBody: func(_, _, _ []byte, _ RequestInfo) []byte { return []byte(`{"messages":[]}`) }}
 	resp := post(t, r.url, "/v1/messages", resendOriginal)
 	resp.Body.Close()
 	if resp.StatusCode != 429 {

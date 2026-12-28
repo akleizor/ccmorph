@@ -340,7 +340,7 @@ func TestTicketBudgetEOFReplayAndRepairedResendBothReAdmit(t *testing.T) {
 		defer up.Close()
 		ts := newTicketServer(t, up.URL, NewTicketAllowance(317000, 317000))
 		defer ts.cleanup()
-		ts.s.Hooks.ResendBody = func(request, response []byte) []byte { return []byte(`{"model":"m"}`) }
+		ts.s.Hooks.ResendBody = func(request, response, _ []byte, _ RequestInfo) []byte { return []byte(`{"model":"m"}`) }
 		// The guard's denial on the resend is terminal: it does not restore
 		// the first 400, because the session must learn the local cause.
 		status, body := ts.post("/v1/messages", ticketBody)

@@ -12,7 +12,9 @@
 //
 // On by default: dangling tool_reference repair, malformed/mismatched base64
 // image repair, and one resend without thinking blocks after a 400 on
-// POST /v1/messages.
+// POST /v1/messages. Once an upstream accepts that resend for a resolved model,
+// later POST /v1/messages requests for that model omit thinking blocks before
+// the first attempt; other models and the token-count endpoint keep their body.
 package quirks
 
 import (
@@ -24,10 +26,19 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/akleizor/ccmorph/shim"
 )
+
+// thinkingKey scopes a learned thinking-block rejection to one endpoint and one
+// resolved wire model: acceptance on one model says nothing about another
+// model the same gateway serves, and token counting is not a message turn.
+type thinkingKey struct {
+	path  string
+	model string
+}
 
 var (
 	headerName = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
@@ -66,7 +77,31 @@ func build(affinity, uaTemplate string) (shim.Hooks, error) {
 	if affinity != "" && !headerName.MatchString(affinity) {
 		return shim.Hooks{}, fmt.Errorf("CCMORPH_AFFINITY_HEADER must be a header name of [A-Za-z0-9-], got %q", affinity)
 	}
-	h := shim.Hooks{RepairRequest: repairRequest, ResendBody: resendWithoutThinking}
+	thinkingRejected := &sync.Map{} // thinkingKey -> struct{}
+	h := shim.Hooks{
+		RepairRequest: repairRequest,
+		PrepareMessage: func(body []byte, req shim.RequestInfo) ([]byte, bool) {
+			if _, ok := thinkingRejected.Load(thinkingKey{path: req.Path, model: req.Model}); !ok {
+				return nil, false
+			}
+			stripped := stripThinking(body)
+			if stripped == nil {
+				return nil, false
+			}
+			return stripped, true
+		},
+		ResendBody: resendWithoutThinking,
+		ResendAccepted: func(request []byte, req shim.RequestInfo) {
+			key := thinkingKey{path: req.Path, model: req.Model}
+			if stripThinking(request) != nil {
+				// The resend still carried thinking blocks, so the original (not
+				// the stripped preflight) was accepted: stop pre-stripping it.
+				thinkingRejected.Delete(key)
+				return
+			}
+			thinkingRejected.Store(key, struct{}{})
+		},
+	}
 	if affinity != "" {
 		h.OutboundHeaders = func(hd http.Header, session string) {
 			if session != "" {
@@ -291,13 +326,29 @@ func repairToolResult(body []byte, top, ms []shim.Member, known *map[string]bool
 // resendWithoutThinking is the body to send once more after a 400: the request
 // without thinking and redacted_thinking blocks in assistant turns (a gateway
 // that spreads a conversation over backends cannot verify another's signatures).
-// nil when the request carries none. The status code alone triggers it, so the
-// response is not read: gateway 400 texts differ and some are opaque, and the
-// request's structure is the only portable signal. An unrelated 400 therefore
-// costs one speculative request at most; when the resend is refused too, the
-// shim gives the client the first 400 (shim/server.go), so the real error is
-// never replaced by the repair's own refusal.
-func resendWithoutThinking(request, _ []byte) []byte {
+// If PrepareMessage already stripped this request and the upstream refused the
+// stripped form, original is the other variant to try. nil when the request
+// carries neither. The status code alone triggers it, so the response is not
+// read: gateway 400 texts differ and some are opaque, and the request's
+// structure is the only portable signal. An unrelated 400 therefore costs one
+// speculative request at most; when the resend is refused too, the shim gives
+// the client the first 400 (shim/server.go), so the real error is never
+// replaced by the repair's own refusal.
+func resendWithoutThinking(request, _ []byte, original []byte, _ shim.RequestInfo) []byte {
+	if out := stripThinking(request); out != nil {
+		fmt.Fprintln(os.Stderr, "shim: upstream answered 400; resending once without thinking blocks")
+		return out
+	}
+	if original != nil && !bytes.Equal(original, request) && stripThinking(original) != nil {
+		fmt.Fprintln(os.Stderr, "shim: upstream answered 400 to the stripped request; retrying the original with thinking blocks")
+		return original
+	}
+	return nil
+}
+
+// stripThinking removes thinking and redacted_thinking blocks from assistant
+// turns, or returns nil when the request carries none.
+func stripThinking(request []byte) []byte {
 	top, ok := topObject(request)
 	if !ok {
 		return nil
@@ -340,6 +391,5 @@ func resendWithoutThinking(request, _ []byte) []byte {
 	if len(edits) == 0 {
 		return nil
 	}
-	fmt.Fprintln(os.Stderr, "shim: upstream answered 400; resending once without thinking blocks")
 	return shim.Apply(request, edits)
 }
