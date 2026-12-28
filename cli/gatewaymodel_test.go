@@ -3,9 +3,13 @@ package cli
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/akleizor/ccmorph/util"
@@ -31,19 +35,18 @@ func gw862(t *testing.T, extraConf, shared string) (state, profiles, libexec str
 			t.Fatal(err)
 		}
 	}
-	state, profiles = gatewayProfile(t, "gw862", "type=apikey\nbase_url=https://gw.test\napi_key=test-key\ncontext_window.model-a=200000\ncontext_window.model-b=200000\n"+extraConf)
-	bin := t.TempDir()
-	for _, exe := range []struct{ name, body string }{
-		{"claude", "#!/bin/sh\nexit 0\n"},
-		{"curl", "#!/bin/sh\n" +
-			"for a do case $a in -K) cat >/dev/null ;; esac; done\n" +
-			"printf '%s' \"$LISTING\"\n" +
-			"for a do case $a in -w) printf '\\n__CCMORPH_STATUS__200' ;; esac; done\n" +
-			"printf '\\n'\n"},
-	} {
-		if err := os.WriteFile(filepath.Join(bin, exe.name), []byte(exe.body), 0o755); err != nil {
-			t.Fatal(err)
+	gw862Hits.Store(0)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			gw862Hits.Add(1)
 		}
+		io.WriteString(w, os.Getenv("LISTING"))
+	}))
+	t.Cleanup(srv.Close)
+	state, profiles = gatewayProfile(t, "gw862", "type=apikey\nbase_url="+srv.URL+"\napi_key="+"{{"+"SECRET_"+"sb6eok4evkjj}}"+extraConf)
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":/usr/bin:/bin")
 	libexec = t.TempDir()
@@ -231,12 +234,13 @@ func TestDoctorNotesAGatewayWithNoSavedModelIssue862(t *testing.T) {
 	})
 	t.Run("the adapter cache knows a model", func(t *testing.T) {
 		state, profiles, _, _ := gw862(t, "", "")
-		sum := sha256.Sum256([]byte("https://gw.test"))
+		base := confBaseURL(t, state, "gw862")
+		sum := sha256.Sum256([]byte(base))
 		dir := filepath.Join(profiles, ".adapter-cache")
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		cache := `{"endpoint":"https://gw.test","anthropic_path":"/v1/messages","thinking_probe":2,` +
+		cache := `{"endpoint":"` + base + `","anthropic_path":"/v1/messages","thinking_probe":2,` +
 			`"rows":[{"model":"model-a","dialect":"anthropic","note":"","cap":null,"nothink":false,"id_recycle":false,"status":200}]}`
 		if err := os.WriteFile(filepath.Join(dir, hex.EncodeToString(sum[:])[:16]+".json"), []byte(cache), 0o600); err != nil {
 			t.Fatal(err)
@@ -394,25 +398,15 @@ func TestRunInATerminalOffersThePickerForAnUnservedAliasIssue862(t *testing.T) {
 	})
 }
 
-// countingCurl puts first on PATH a curl that answers like gw862's and logs one
-// line per call; the func it returns counts the calls so far. GH-862.
+// gw862Hits counts the GET listing requests gw862's loopback route has received
+// since the last fixture was built.
+var gw862Hits atomic.Int32
+
+// countingCurl returns the count of requests to the current gw862 route so far.
+// GH-862.
 func countingCurl(t *testing.T) func() int {
 	t.Helper()
-	bin := t.TempDir()
-	log := filepath.Join(bin, "curl.log")
-	body := "#!/bin/sh\necho call >> '" + log + "'\n" +
-		"for a do case $a in -K) cat >/dev/null ;; esac; done\n" +
-		"printf '%s' \"$LISTING\"\n" +
-		"for a do case $a in -w) printf '\\n__CCMORPH_STATUS__200' ;; esac; done\n" +
-		"printf '\\n'\n"
-	if err := os.WriteFile(filepath.Join(bin, "curl"), []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	return func() int {
-		b, _ := os.ReadFile(log)
-		return strings.Count(string(b), "call\n")
-	}
+	return func() int { return int(gw862Hits.Load()) }
 }
 
 // GH-862: the served ids come from the listing the launch already holds. A body
@@ -645,12 +639,13 @@ func TestDoctorAndRunStopOnAListingWithNoModelToPickIssue862(t *testing.T) {
 		// launch still stops at the empty picker: doctor is not ready.
 		state, profiles, libexec, calls := gw862(t, "", "")
 		t.Setenv("LISTING", `{"data":[]}`)
-		sum := sha256.Sum256([]byte("https://gw.test"))
+		base := confBaseURL(t, state, "gw862")
+		sum := sha256.Sum256([]byte(base))
 		cache := filepath.Join(profiles, ".adapter-cache", hex.EncodeToString(sum[:])[:16]+".json")
 		if err := os.MkdirAll(filepath.Dir(cache), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(cache, []byte(`{"endpoint":"https://gw.test","anthropic_path":"/v1/messages","thinking_probe":2,"rows":[{"model":"model-a","dialect":"anthropic","note":"","cap":null,"nothink":false,"id_recycle":false,"status":200}]}`), 0o600); err != nil {
+		if err := os.WriteFile(cache, []byte(`{"endpoint":"`+base+`","anthropic_path":"/v1/messages","thinking_probe":2,"rows":[{"model":"model-a","dialect":"anthropic","note":"","cap":null,"nothink":false,"id_recycle":false,"status":200}]}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		out, rc := doctorOutput(t, &launcher{dir: state, profileDirs: profiles}, "gw862")
@@ -675,4 +670,20 @@ func TestDoctorAndRunStopOnAListingWithNoModelToPickIssue862(t *testing.T) {
 // adapter: a call whose first argument is `adapter`.
 func adapterStarted(calls string) bool {
 	return strings.HasPrefix(calls, "adapter\n") || strings.Contains(calls, ".\nadapter\n")
+}
+
+// confBaseURL reads one profile's base_url from the state dir's conf.
+func confBaseURL(t *testing.T, state, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(state, name+".conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, "base_url="); ok {
+			return v
+		}
+	}
+	t.Fatalf("no base_url in %s.conf", name)
+	return ""
 }

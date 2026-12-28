@@ -2192,9 +2192,8 @@ func TestLaunchPassWaitsForEveryProcessItStarts(t *testing.T) {
 	for _, name := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
 		t.Setenv(name, "")
 	}
-	curlLog := filepath.Join(t.TempDir(), "requests")
-	launchCurl(t, "case \" $* \" in *' -f '*) { printf 'ARGS %s\\n' \"$*\"; cat; printf '.\\n'; } >> '"+curlLog+"';; esac\nexit 0")
-	state, profiles := gatewayProfile(t, "gw983", "type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=k")
+	proxy := newStubProxy(t, nil)
+	state, profiles := gatewayProfile(t, "gw983", "type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=k\nenv.CCMORPH_UPSTREAM_PROXY="+proxy.URL)
 	libexec := t.TempDir()
 	release := filepath.Join(libexec, "release")
 	if err := syscall.Mkfifo(release, 0o600); err != nil {
@@ -3069,25 +3068,20 @@ func TestARunOnAGatewayThatNeverAnswersExitsTheGatewayClass(t *testing.T) {
 // window exactly as silence that clears does; before this, both retries
 // reparsed the stored error body and the launch exited 75.
 func TestAWrongAnswerIsRetriedInsteadOfReadFromTheListingMemo(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		dir := t.TempDir()
-		asks := filepath.Join(dir, "asks")
-		script := "#!/bin/sh\n" +
-			"n=$(cat '" + asks + "' 2>/dev/null || echo 0)\n" +
-			"n=$((n+1))\n" +
-			"echo $n > '" + asks + "'\n" +
-			"if [ $n -le 2 ]; then\n" +
-			"  printf '%s' '{\"error\":{\"message\":\"upstream is unwell\"}}'\n" +
-			"else\n" +
-			"  printf '%s' '{\"data\":[{\"id\":\"wanted\"}]}'\n" +
-			"fi\n"
-		if err := os.WriteFile(filepath.Join(dir, "curl"), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
+	// The stub gateway runs outside the synctest bubble: a real socket read
+	// blocks durably instead of advancing the bubble's fake clock.
+	var asks atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if asks.Add(1) <= 2 {
+			io.WriteString(w, `{"error":{"message":"upstream is unwell"}}`)
+			return
 		}
-		t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-
+		io.WriteString(w, `{"data":[{"id":"wanted"}]}`)
+	}))
+	defer srv.Close()
+	synctest.Test(t, func(t *testing.T) {
 		l := &launcher{memo: map[string]string{}}
-		base, key := "http://gw.invalid", "k"
+		base, key := srv.URL, "k"
 		// The picker's ask, which the pass memoizes before it finds the body
 		// is not a listing.
 		if body, ok := l.listing(base, key); !ok || !strings.Contains(body, `"error"`) {
@@ -3096,8 +3090,8 @@ func TestAWrongAnswerIsRetriedInsteadOfReadFromTheListingMemo(t *testing.T) {
 		if !l.awaitListing("gw", base, key) {
 			t.Fatal("a listing that arrived on a retry must end the wait, not exit the gateway class")
 		}
-		if n, _ := os.ReadFile(asks); strings.TrimSpace(string(n)) != "3" {
-			t.Fatalf("the gateway was asked %s time(s), want 3 (the picker's ask and one per retry): a malformed answer must not be memoized across the wait", n)
+		if n := asks.Load(); n != 3 {
+			t.Fatalf("the gateway was asked %d time(s), want 3 (the picker's ask and one per retry): a malformed answer must not be memoized across the wait", n)
 		}
 		if body, ok := l.listing(base, key); !ok || !strings.Contains(body, "wanted") {
 			t.Fatalf("the recovered listing must be the memo's answer, got %q %v", body, ok)

@@ -9,7 +9,7 @@ import tempfile
 
 import pytest
 
-from support import CLAUDE_MISSING, HANG_TIMEOUT, anthropic_accepts_the_key, path_without
+from support import CLAUDE_MISSING, HANG_TIMEOUT, anthropic_accepts_the_key, path_without, stub_env
 from fake_adapter import CORE_DISPATCH
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -654,7 +654,7 @@ def test_add_claude_account_without_claude_names_the_missing_cli_gh_789(tmp_path
     assert (state / 'demo.conf').read_text() == 'type=sub\nemail=a@b.c\n'
     # A method that execs no claude still adds with it absent.
     (state / 'demo.conf').unlink()
-    anthropic_accepts_the_key(bindir)
+    stub_env(anthropic_accepts_the_key(bindir), env)
     result = subprocess.run([str(ROOT / 'bin/ccmorph'), 'add', 'demo'], env=env,
                             input='token\nsk-ant-oat01-abcdefghij0123456789ABCD\n',
                             capture_output=True, text=True, timeout=HANG_TIMEOUT)
@@ -683,13 +683,13 @@ def test_run_without_claude_names_the_problem_and_the_path_it_searched(tmp_path)
         d.mkdir()
     (state / 'demo.conf').write_text('type=apikey\napi_key=k\n')
     # The launch asks Anthropic about the key before it looks for claude (#255).
-    anthropic_accepts_the_key(bindir)
+    stub = anthropic_accepts_the_key(bindir)
     # A PATH with no claude on it: the host's own PATH may carry one, so the
     # system directories are taken with it filtered out (#414).
-    env = {**os.environ, 'HOME': str(home),
-           'PATH': f'{bindir}:{path_without("claude", path="/usr/bin:/bin")}',
-           'TMPDIR': str(tmp), 'CCMORPH_STATE_DIR': str(state),
-           'CCMORPH_LIB_DIR': str(ROOT / 'lib')}
+    env = stub_env(stub, {**os.environ, 'HOME': str(home),
+                          'PATH': f'{bindir}:{path_without("claude", path="/usr/bin:/bin")}',
+                          'TMPDIR': str(tmp), 'CCMORPH_STATE_DIR': str(state),
+                          'CCMORPH_LIB_DIR': str(ROOT / 'lib')})
     result = subprocess.run([str(ROOT / 'bin/ccmorph'), 'run', 'demo'], env=env,
                             capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert result.returncode != 0, result.stdout

@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from support import (FAKE_SERVER_NO_DNS, HANG_TIMEOUT, anthropic_accepts_the_key,
+from support import (FAKE_SERVER_NO_DNS, HANG_TIMEOUT, anthropic_accepts_the_key, stub_env,
                      needs_loopback, needs_shim, wait_until)
 
 pytestmark = needs_shim
@@ -150,7 +150,7 @@ class Box:
         (home / ".claude/projects").mkdir(parents=True)
         self.script(home / "bin/claude", CLAUDE)
         self.script(home / "bin/cliproxyapi", CLIPROXYAPI)
-        anthropic_accepts_the_key(home / "bin")
+        self.key_stub = anthropic_accepts_the_key(home / "bin")
         state_home = home / ".local/state/ccmorph"
         (state_home / "usage").mkdir(parents=True)
         self.usage = state_home / "usage"
@@ -188,6 +188,13 @@ class Box:
 
     def run(self, profile, env_extra=None, args=("-p", "hi"), cwd=None):
         env = self.env()
+        conf = self.state / f"{profile}.conf"
+        if conf.exists() and conf.read_text().startswith("type=apikey"):
+            # A native apikey launch asks Anthropic whether the key works
+            # before the session opens (#255): route that one probe through
+            # the loopback stub so no request leaves the machine. The child's
+            # own launch environment still clears every proxy key.
+            stub_env(self.key_stub, env)
         env.update(env_extra or {})
         return subprocess.run([str(ROOT / "bin/ccmorph"), "run", profile, "--", *args],
                               env=env, cwd=cwd, capture_output=True, text=True,

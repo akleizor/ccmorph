@@ -45,21 +45,11 @@ UI_SHIM = ('ccm_ui_select() { ccmorph _ui select "$@"; }\n'
 MODELS = json.dumps({'data': [{'id': m, 'owned_by': 'fake'} for m in
                               ('picker-alpha', 'picker-beta')]})
 
-# `-w` marks the reachability probe; it must answer or discovery never runs.
-# A numeric CURL_MODE is the HTTP status the endpoint refused with, in curl -f's
-# own words, so the listing path meets a refused key without a network.
-FAKE_CURL = '''#!/bin/sh
-printf '%s\\n' "$*" >> "$CURL_LOG"
-[ "${1-}" = -K ] && cat >> "$CURL_LOG"
-for arg in "$@"; do
-  if [ "$arg" = -w ]; then printf 200; exit 0; fi
-done
-case "$CURL_MODE" in
-  [0-9][0-9][0-9]) printf 'curl: (56) The requested URL returned error: %s\n' "$CURL_MODE" >&2; exit 56 ;;
-esac
-[ "$CURL_MODE" = ok ] || exit 22
-printf '%s\\n' "$MODELS"
-'''
+# The child's endpoint is a real loopback HTTP/TLS stub (tests/httpstub.py), so
+# the native Go client speaks real HTTP through a real forward proxy: `ok`
+# answers the model listing, `401`/`403` refuse it with that status, and `fail`
+# refuses the tunnel, so the listing path meets a refused key or an unreachable
+# endpoint without a network.
 
 # Selects by prompt argv: FZF_SPEC holds `prompt-substring=row-value` lines.
 # --version answers before anything is logged: the core probes it to decide
@@ -325,16 +315,16 @@ REACH_REFUSED = 'connection refused: old.example port 443'
 REACH_NO_ANSWER = re.compile(r'no answer from old\.example port 443 after ([0-9]+) seconds?')
 
 
-def reach_ending(text, claim_seconds):
+def reach_ending(text, claim_seconds, where='old.example port 443'):
     """('refused'|'silent'|None, seconds) for a launch's ending in `text`.
 
     'refused' names the refused port; 'silent' is the bounded no-answer class,
     with the seconds it claimed, which must not pass the caller's claim. Any
     other ending is (None, None), so a wrong class still reddens the twin.
     """
-    if REACH_REFUSED in text:
+    if f'connection refused: {where}' in text:
         return 'refused', None
-    m = REACH_NO_ANSWER.search(text)
+    m = re.search(r'no answer from ' + re.escape(where) + r' after ([0-9]+) seconds?', text)
     if m and 1 <= int(m.group(1)) <= claim_seconds:
         return 'silent', int(m.group(1))
     return None, None
@@ -379,6 +369,23 @@ class ReachEndingTest(unittest.TestCase):
                 self.assertEqual(reach_ending(text, claim), (None, None))
 
 
+class _StubEnv(dict):
+    """The child's environment with a live model-listing stub behind it: setting
+    MODELS (the tests' way of handing the endpoint a catalogue) rewrites the
+    stub's answer instead of an environment variable no process reads."""
+
+    def __init__(self, stub, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.stub = stub
+
+    def __setitem__(self, key, value):
+        if key == 'MODELS':
+            self.stub.set_rules({'default': {'status': 200, 'body': value,
+                                             'content_type': 'application/json'}})
+            return
+        super().__setitem__(key, value)
+
+
 class PickerTTYTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='ccmorph-picker-'))
@@ -389,7 +396,19 @@ class PickerTTYTest(unittest.TestCase):
             path.mkdir(parents=True, exist_ok=True)
 
     def env(self, *, fzf=False, curl='ok'):
-        for name, body in (('curl', FAKE_CURL), ('fzf', FAKE_FZF), ('security', FAKE_SECURITY)):
+        from httpstub import StubServer
+        if curl == 'ok':
+            rules = {'default': {'status': 200, 'body': MODELS,
+                                 'content_type': 'application/json'}}
+        elif curl in ('401', '403'):
+            rules = {'default': {'status': int(curl), 'body': '{}',
+                                 'content_type': 'application/json'}}
+        else:
+            rules = {'connect_status': 502}
+        stub = StubServer(rules=rules)
+        self.addCleanup(stub.stop)
+        self.stub = stub
+        for name, body in (('fzf', FAKE_FZF), ('security', FAKE_SECURITY)):
             if name == 'fzf' and not fzf:
                 continue
             path = self.tmp / 'bin' / name
@@ -405,12 +424,11 @@ class PickerTTYTest(unittest.TestCase):
         rest = path_without(*hidden)
         if rest:
             entries.extend(rest.split(os.pathsep))
-        (self.tmp / 'curl.log').touch()
-        return {'HOME': str(self.tmp / 'home'), 'CCMORPH_STATE_DIR': str(self.state),
-                'CCMORPH_LIB_DIR': str(ROOT / "lib"), 'PATH': os.pathsep.join(entries),
-                'TMPDIR': str(self.tmp / 'tmpdir'), 'TERM': 'xterm', 'LANG': 'C.UTF-8',
-                'CURL_LOG': str(self.tmp / 'curl.log'), 'CURL_MODE': curl, 'MODELS': MODELS,
-                'FZF_LOG': str(self.tmp / 'fzf.log'), 'FZF_SPEC': str(self.tmp / 'fzf.spec')}
+        env = _StubEnv(stub, {'HOME': str(self.tmp / 'home'), 'CCMORPH_STATE_DIR': str(self.state),
+                              'CCMORPH_LIB_DIR': str(ROOT / "lib"), 'PATH': os.pathsep.join(entries),
+                              'TMPDIR': str(self.tmp / 'tmpdir'), 'TERM': 'xterm', 'LANG': 'C.UTF-8',
+                              'FZF_LOG': str(self.tmp / 'fzf.log'), 'FZF_SPEC': str(self.tmp / 'fzf.spec')})
+        return stub.apply(env)
 
     def spec(self, *lines):
         (self.tmp / 'fzf.spec').write_text('\n'.join(lines) + '\n')
@@ -540,30 +558,33 @@ class PickerTTYTest(unittest.TestCase):
             # compare the sentence, not the number it was free to state.
             return [re.sub(r' after [0-9]+ seconds?', ' after the claim', line) for line in lines]
 
-        refused = ("printf '%s\\n' 'curl: (7) Failed to connect to old.example port 443: "
-                   "Connection refused' >&2; exit 7")
         # The refused probe keeps the full five-second promise the product makes
         # (#875, #901), so an instant refusal sits far inside it and both shapes
         # name the port. Silence keeps the same promise, so its progress line
         # (at 0.2 s) is far inside the stop (4.75 s); its claim then caps at six
         # seconds.
-        for case, curl, bound, rc_want in (
-                ('refused', refused, '5', None),
-                ('silent', 'exec sleep 30', '5', 75)):
+        for case, bound, rc_want in (
+                ('refused', '5', None),
+                ('silent', '5', 75)):
             with self.subTest(case=case):
                 claim = reach_claim_seconds(float(bound))
                 env = self.env(fzf=True)
                 env.update(CCMORPH_REACH_PROGRESS='0.2', CCMORPH_REACH_BOUND=bound)
-                stub = self.tmp / 'bin/curl'
-                stub.write_text('#!/bin/sh\n' + curl + '\n')
                 if case == 'refused':
-                    # Pay the stub's first exec outside the probe's bound: macOS
-                    # validates a fresh executable on first use, and a scheduler
-                    # that queues that scan past the bound is #875's load-only
-                    # "no answer" for a route that answered.
-                    subprocess.run([str(stub)], env=env, stdin=subprocess.DEVNULL,
-                                   capture_output=True, timeout=HANG_TIMEOUT)
-                self.profile()
+                    # A loopback port nothing owns: the dial is refused at once,
+                    # and the launch goes on to its adapter.
+                    from support import port_outside_the_ephemeral_pool
+                    port = port_outside_the_ephemeral_pool()
+                    endpoint = f'http://127.0.0.1:{port}'
+                    where = f'127.0.0.1 port {port}'
+                    self.profile(endpoint=endpoint)
+                else:
+                    # A listener that accepts the request and never answers:
+                    # the five-second window runs out.
+                    self.stub.set_rules({'hang': True})
+                    endpoint = f'http://127.0.0.1:{self.stub.port}'
+                    where = f'127.0.0.1 port {self.stub.port}'
+                    self.profile(endpoint=endpoint)
                 (self.state / 'profiles/demo/settings.json').write_text('{}')
                 (self.tmp / 'fzf.log').unlink(missing_ok=True)
                 command = ADAPTER_BOUNDARY + 'ccmorph run demo'
@@ -573,9 +594,9 @@ class PickerTTYTest(unittest.TestCase):
                     ['zsh', '-fc', 'source "$1"\n' + command, 'test', str(CCMORPH)],
                     env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                     timeout=HANG_TIMEOUT)
-                ending, seconds = reach_ending(out, claim)
+                ending, seconds = reach_ending(out, claim, where)
                 self.assertIsNotNone(ending, out)
-                self.assertEqual(ending, reach_ending(headless.stderr, claim)[0], headless.stderr)
+                self.assertEqual(ending, reach_ending(headless.stderr, claim, where)[0], headless.stderr)
                 if case == 'refused':
                     self.assertEqual(ending, 'refused', out)  # the port is named
                     self.assertIn('SELECTED=<>', out)  # the launch went on to its adapter
@@ -866,7 +887,7 @@ class PickerTTYTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertNotIn('Default model:', out)
         self.assertNotIn('new-secret', out)
-        self.assertEqual((self.tmp / 'curl.log').read_text(), '')
+        self.assertEqual(self.stub.requests(), [])
         self.assertFalse((self.tmp / 'fzf.log').exists())
         self.assertEqual(self.field('demo', 'model'), 'native-model')
         self.assertEqual(self.field('demo', 'effort'), 'low')
@@ -877,7 +898,7 @@ class PickerTTYTest(unittest.TestCase):
         rc, out, missed = run_pty('ccmorph config demo', env, [(b'Settings', b'\r'), (b'Default effort', b'\x1b[B' * 2 + b'\r')])
         self.assertIsNone(missed, out)
         self.assertEqual(rc, 0, out)
-        log = (self.tmp / 'curl.log').read_text()
+        log = self.stub.log_text()
         self.assertIn('https://new.example/v1/models?limit=1000', log)
         self.assertIn('x-api-key: new-secret', log)
         self.assertNotIn('old.example', log)
@@ -1234,8 +1255,9 @@ class PickerTTYTest(unittest.TestCase):
         paused 250 ms, then 2: the j moved the pointer, 2 took row 2 and beta
         was saved. A j/k run is kept, and a printable key after it — however
         late — makes it the first letters of the name."""
-        env = {**self.env(), 'NO_COLOR': '1',
-               'MODELS': json.dumps({'data': [{'id': m} for m in ('j2', 'k2', 'beta')]})}
+        env = self.env()
+        env['NO_COLOR'] = '1'
+        env['MODELS'] = json.dumps({'data': [{'id': m} for m in ('j2', 'k2', 'beta')]})
 
         def slow(first, rest):
             def reply(master, out):
@@ -1841,9 +1863,9 @@ class PickerTTYTest(unittest.TestCase):
         self.assertEqual(self.field('demo', 'api_key'), 'sk-ant-fixture')
         self.assertIsNone(self.field('demo', 'base_url'))
         self.assertNotIn('sk-ant-fixture', out)
-        log = (self.tmp / 'curl.log').read_text()
-        self.assertIn('https://api.anthropic.com', log)
-        self.assertEqual(log.count('https://'), log.count('https://api.anthropic.com'))
+        reqs = self.stub.requests()
+        self.assertTrue(reqs)
+        self.assertTrue(all(r['url'].startswith('https://api.anthropic.com') for r in reqs), reqs)
         self.assertIn('API key → api.anthropic.com', out)
         self.assertIn('Next: ccmorph run demo', out)
         # The answered steps agree on one summary shape (#361): the sign-in

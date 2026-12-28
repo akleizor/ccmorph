@@ -8,15 +8,22 @@ import (
 
 // ExtraCAs is the TLS config that also trusts the extra CA a Claude Code
 // session trusts (NODE_EXTRA_CA_CERTS): inside a Remote Control session the
-// route to Anthropic is a local proxy signing with that CA. nil when the
-// variable names no readable certificate, which keeps Go's own default.
+// route to Anthropic is a local proxy signing with that CA. A corporate
+// bundle named by SSL_CERT_FILE or CURL_CA_BUNDLE is trusted the same way.
+// nil when none names a readable certificate, which keeps Go's own default.
 func ExtraCAs() *tls.Config {
-	path := os.Getenv("NODE_EXTRA_CA_CERTS")
-	if path == "" {
-		return nil
+	var pem []byte
+	for _, name := range []string{"NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "CURL_CA_BUNDLE"} {
+		path := os.Getenv(name)
+		if path == "" {
+			continue
+		}
+		if b, err := os.ReadFile(path); err == nil && len(b) > 0 {
+			pem = b
+			break
+		}
 	}
-	pem, err := os.ReadFile(path)
-	if err != nil {
+	if len(pem) == 0 {
 		return nil
 	}
 	pool, err := x509.SystemCertPool()

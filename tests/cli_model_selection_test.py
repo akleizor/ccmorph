@@ -25,6 +25,7 @@ import tempfile
 import unittest
 
 import fake_adapter
+from httpstub import StubServer
 from support import CORE, HANG_TIMEOUT, write_discovered, stdin_a_terminal
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,16 +44,6 @@ if os.path.exists(path):
     doc = json.load(open(path))
 print(json.dumps({'argv': sys.argv[1:], 'env': {k: os.environ.get(k) for k in keys}, 'settings': doc}))
 PY
-'''
-CURL = '''#!/bin/sh
-for a do case "$a" in *http_code*) echo 200; exit 0 ;; esac; done
-exit 1
-'''
-# The picker's own curl: the reachability probe still answers, and the
-# /v1/models listing is served from a file the test wrote.
-CURL_LISTING = '''#!/bin/sh
-for a do case "$a" in *http_code*) echo 200; exit 0 ;; esac; done
-cat "$HOME/bin/models.json"
 '''
 # An fzf that selects rather than searches: the row whose id is FAKE_FZF_PICK,
 # else the first row. --version is probed before any selection runs.
@@ -76,9 +67,8 @@ class ModelSelection(unittest.TestCase):
         self.state = self.home / '.config/ccmorph'
         self.state.mkdir(parents=True)
         (self.home / 'bin').mkdir()
-        for name, body in (('claude', CLAUDE), ('curl', CURL)):
-            (self.home / 'bin' / name).write_text(body)
-            (self.home / 'bin' / name).chmod(0o755)
+        (self.home / 'bin' / 'claude').write_text(CLAUDE)
+        (self.home / 'bin' / 'claude').chmod(0o755)
         for name in LIB_FILES:
             (self.state / name).parent.mkdir(exist_ok=True)
             shutil.copy(ROOT / name, self.state / name)
@@ -94,6 +84,10 @@ class ModelSelection(unittest.TestCase):
                     'XDG_CONFIG_HOME': str(self.home / '.config'),
                     'TMPDIR': tempfile.gettempdir(),
                     'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
+        # The loopback proxy answers the reach probe and the model listing.
+        self.stub = StubServer(rules={'default': {'status': 200, 'body': ''}})
+        self.addCleanup(self.stub.stop)
+        self.stub.apply(self.env)
         # Native token profile (no routing) and a routed gateway with pinned windows.
         (self.state / 'tp.conf').write_text('type=token\ntoken=t\nmodel=sonnet\n')
         (self.state / 'gw.conf').write_text(
@@ -129,12 +123,11 @@ class ModelSelection(unittest.TestCase):
         a pick happens with no terminal to hand one to."""
         (self.state / 'cold.conf').write_text(
             'type=proxy\nbase_url=http://gw.invalid\napi_key=k\n')
-        (self.home / 'bin' / 'models.json').write_text(json.dumps(
-            {'data': [{'id': m, 'owned_by': 'fake'} for m in ids]}))
-        for name, body in (('curl', CURL_LISTING), ('fzf', FZF_PICK)):
-            stub = self.home / 'bin' / name
-            stub.write_text(body)
-            stub.chmod(0o755)
+        self.stub.set_rules({'default': {'status': 200, 'body': json.dumps(
+            {'data': [{'id': m, 'owned_by': 'fake'} for m in ids]})}})
+        stub = self.home / 'bin' / 'fzf'
+        stub.write_text(FZF_PICK)
+        stub.chmod(0o755)
         self.env.update(TERM='xterm', FAKE_FZF_PICK=pick)
 
     def test_model_flag_space_form_reaches_claude_verbatim(self):

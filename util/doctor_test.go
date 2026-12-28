@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -59,12 +60,14 @@ func TestDoctorReadsSubscriptionFromKeychain(t *testing.T) {
 		}
 		return []byte(`{"claudeAiOauth":{"accessToken":"test-token"}}`), nil
 	}
-	dir := t.TempDir()
-	curl := "#!/bin/sh\ncase \"$(/bin/cat)\" in *test-token*) printf '__CCMORPH_STATUS__200';; *) exit 1;; esac\n"
-	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte(curl), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir)
+	noProxy(t)
+	proxy := newStubProxy(t, func(r *http.Request) stubReply {
+		if r.Header.Get("Authorization") == "Bearer test-token" && r.Header.Get("x-api-key") == "" {
+			return stubReply{status: 200, body: `{"data":[]}`}
+		}
+		return stubReply{status: 401}
+	})
+	useProxyEnv(t, proxy.URL)
 	rows, failed, _, _ := DoctorRoute("test", "sub", "", "", "", nil, "", home, false)
 	if failed || len(rows) != 1 || rows[0].Kind != "OK" || !strings.Contains(rows[0].Msg, "accepted the stored sign-in") {
 		t.Fatalf("unexpected doctor result: failed=%v rows=%+v", failed, rows)

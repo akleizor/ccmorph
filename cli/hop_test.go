@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -386,8 +388,8 @@ func TestHopGatewayAsksNothingWithARefusedKey(t *testing.T) {
 }
 
 // TestHopGatewaySendsItsCredentialsOnCurlStdin runs the gate over the real
-// transport: the key and the profile's proxy, password included, travel on
-// curl's stdin configuration and never in its argument vector, and an
+// transport: the key and the profile's proxy, password included, travel in the
+// request headers and never in any argument vector or error sentence, and an
 // endpoint that answers nothing says so in words that carry neither.
 func TestHopGatewaySendsItsCredentialsOnCurlStdin(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
@@ -395,43 +397,43 @@ func TestHopGatewaySendsItsCredentialsOnCurlStdin(t *testing.T) {
 	key := "zzhopgate" + "key9k"
 	pw := "zzhopgate" + "pw4t"
 	urlUserinfo := "zzendpoint:" + "zzendpointpw7k"
-	log := filepath.Join(t.TempDir(), "requests")
+	proxy := newStubProxy(t, func(*http.Request) (int, string, bool) { return 200, "", false })
 	conf := "type=apikey\nbase_url=http://" + urlUserinfo + "@10.0.0.5:8080\napi_key=" + key +
-		"\nenv.CCMORPH_UPSTREAM_PROXY=http://zzuser:" + pw + "@127.0.0.1:3128"
+		"\nenv.CCMORPH_UPSTREAM_PROXY=" + strings.Replace(proxy.URL, "http://", "http://zzuser:"+pw+"@", 1)
 
-	launchCurl(t, "{ printf 'ARGS %s\\n' \"$*\"; cat; printf '.\\n'; } >> '"+log+"'\n"+
-		"printf 'HTTP/1.1 200 OK\\r\\n\\r\\n'\nexit 0")
 	state, profiles := gatewayProfile(t, "gwcurl", conf)
 	l := &launcher{dir: state, profileDirs: profiles}
 	passed, out := hopGateRun(t, l, "gwcurl")
 	if !passed {
 		t.Fatalf("an endpoint that answers a completed header block must let the hop through:\n%s", out)
 	}
-	b, err := os.ReadFile(log)
-	if err != nil {
+	reqs := proxy.Requests()
+	if len(reqs) == 0 {
 		t.Fatalf("the destination was asked nothing:\n%s", out)
 	}
-	got := string(b)
-	if !strings.Contains(got, "proxy = \"http://zzuser:"+pw+"@127.0.0.1:3128\"") ||
-		!strings.Contains(got, "x-api-key: "+key) ||
-		!strings.Contains(got, "url = \"http://"+urlUserinfo+"@10.0.0.5:8080/v1/models?limit=1000\"") {
-		t.Fatal("the key, proxy and credential-bearing URL must reach curl on its stdin")
+	got := reqs[0]
+	wantProxyAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("zzuser:"+pw))
+	if connects := proxy.Connects(); len(connects) == 0 || connects[0] != wantProxyAuth {
+		t.Fatal("the proxy credential must reach the proxy's CONNECT")
+	}
+	if got.Header.Get("x-api-key") != key || got.Header.Get("Authorization") != "Bearer "+key {
+		t.Fatalf("the key must reach the destination in its headers: %v", got.Header)
+	}
+	if got.URL.String() != "http://10.0.0.5:8080/v1/models?limit=1000" {
+		t.Fatalf("the destination received %q", got.URL.String())
 	}
 	canaries := []string{key, pw, "zzuser", "zzendpoint", "zzendpointpw7k"}
-	for _, line := range strings.Split(got, "\n") {
-		if !strings.HasPrefix(line, "ARGS ") {
-			continue
-		}
-		for _, canary := range canaries {
-			if strings.Contains(line, canary) {
-				t.Fatal("a credential reached curl's argv")
-			}
+	for _, leak := range canaries {
+		if strings.Contains(out, leak) {
+			t.Fatalf("the hop carried %q:\n%s", leak, out)
 		}
 	}
 
 	// The same route, silent: the refusal names the redacted host and carries
 	// neither the key nor the proxy's credential.
-	launchCurl(t, "exec sleep 30")
+	silent := newStubProxy(t, func(*http.Request) (int, string, bool) { return -1, "", false })
+	conf = "type=apikey\nbase_url=http://" + urlUserinfo + "@10.0.0.5:8080\napi_key=" + key +
+		"\nenv.CCMORPH_UPSTREAM_PROXY=" + strings.Replace(silent.URL, "http://", "http://zzuser:"+pw+"@", 1)
 	t.Setenv("CCMORPH_REACH_BOUND", "0.6")
 	t.Setenv("CCMORPH_REACH_PROGRESS", "0.2")
 	state, profiles = gatewayProfile(t, "gwcurl", conf)
@@ -452,15 +454,16 @@ func TestHopGatewaySendsItsCredentialsOnCurlStdin(t *testing.T) {
 		t.Fatalf("a silent destination queued a switch: %v", left)
 	}
 
-	// The stub is warmed before the probe: macOS validates a freshly written
-	// executable on first use, and a scan held past the 0.2 s progress bound
-	// would announce this instant failure as a wait.
-	warmCurl(t, launchCurl(t, "printf '%s\\n' 'curl: (6) Could not resolve host' >&2; exit 6"))
+	// A name that does not resolve fails at once, with no wait and no progress
+	// line, and carries no credential.
+	conf = "type=apikey\nbase_url=http://" + urlUserinfo + "@10.0.0.5.invalid:8080\napi_key=" + key
+	state, profiles = gatewayProfile(t, "gwcurl", conf)
+	l = &launcher{dir: state, profileDirs: profiles}
 	passed, out = hopGateRun(t, l, "gwcurl")
 	if passed || strings.Contains(out, "Checking") ||
-		!strings.Contains(out, "name not found: 10.0.0.5 port 8080") ||
+		!strings.Contains(out, "name not found: 10.0.0.5.invalid port 8080") ||
 		!strings.Contains(out, "This session keeps running.") || !strings.Contains(out, "ccmorph doctor gwcurl") {
-		t.Fatalf("instant DNS failure must refuse without progress (a progress line here means the stub's first exec outlasted the 0.2 s bound: warm it):\n%s", out)
+		t.Fatalf("instant DNS failure must refuse without progress:\n%s", out)
 	}
 	for _, leak := range canaries {
 		if strings.Contains(out, leak) {

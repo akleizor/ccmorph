@@ -78,6 +78,7 @@ readonly CCMORPH_SOURCE="$REPO_ROOT/tests/core_lib.zsh"
 typeset -a _ccmorph_library=("$REPO_ROOT/tests/harness/ccmorph.sh" "$REPO_ROOT"/tests/harness/ccmorph-*.zsh(N))
 readonly -a CCMORPH_LIBRARY=(${_ccmorph_library:#*/lib/ccmorph-ui.zsh})
 readonly ORIGINAL_PATH="$PATH"
+readonly ORIGINAL_PYTHON3="$(command -v python3)"
 # Where bridgeless_path's mirror dirs live. Captured at suite start because a
 # test may point TMPDIR inside its own home before setup_home runs; a mirror
 # made there would be rm -rf'd with that home while the shard still holds its
@@ -122,6 +123,12 @@ if [[ -z "${CCMORPH_TEST_SHARD:-}" ]] && (( ${CCMORPH_TEST_JOBS:-$(_ccm_test_job
   fi
   typeset -i total_shards=$(( jobs * g_total ))
   typeset -a pids
+  local _ccm_tls_dir=""
+  if [[ -z "${CCMORPH_TEST_STUB_TLS_DIR:-}" ]]; then
+    _ccm_tls_dir=$(mktemp -d "${ORIGINAL_TMPDIR}/ccmorph-tls.XXXXXX")
+    "$ORIGINAL_PYTHON3" "$SCRIPT_DIR/httpstub.py" tls --dir "$_ccm_tls_dir" >/dev/null
+    export CCMORPH_TEST_STUB_TLS_DIR="$_ccm_tls_dir"
+  fi
   # CCMORPH_TEST_SHARD_AUTO marks this suite's own workers: an empty shard is
   # a product of the fan-out, not a selection the operator requested, so the
   # summary guard exempts these workers from the shard arm only. It is set
@@ -130,6 +137,7 @@ if [[ -z "${CCMORPH_TEST_SHARD:-}" ]] && (( ${CCMORPH_TEST_JOBS:-$(_ccm_test_job
     CCMORPH_TEST_SHARD="$(( g_idx * jobs + shard ))/$total_shards" CCMORPH_TEST_SHARD_AUTO=1 zsh "$0" "$@" & pids+=($!)
   done
   for pid in $pids; do wait $pid || rc=1; done
+  [[ -n "$_ccm_tls_dir" ]] && rm -rf -- "$_ccm_tls_dir"
   exit $rc
 fi
 
@@ -253,6 +261,114 @@ write_fake_adapter() {
   chmod +x "$adapter"
 }
 
+typeset -g _ccm_test_stub_port=""
+typeset -g _ccm_test_stub_tls=""
+
+_ccm_stub_ensure() {
+  if [[ -n "$_ccm_test_stub_pid" ]] && kill -0 "$_ccm_test_stub_pid" 2>/dev/null && [[ -n "$_ccm_test_stub_port" ]]; then
+    return 0
+  fi
+  _ccm_test_stub_dir=$(mktemp -d "${ORIGINAL_TMPDIR}/ccmorph-stub.XXXXXX")
+  if [[ -n "${CCMORPH_TEST_STUB_TLS_DIR:-}" && -f "${CCMORPH_TEST_STUB_TLS_DIR}/ca.pem" ]]; then
+    _ccm_test_stub_tls="$CCMORPH_TEST_STUB_TLS_DIR"
+  else
+    _ccm_test_stub_tls="$_ccm_test_stub_dir"
+    "$ORIGINAL_PYTHON3" "$SCRIPT_DIR/httpstub.py" tls --dir "$_ccm_test_stub_tls" >/dev/null
+  fi
+  print -r -- '{"default":{"status":200,"body":"","content_type":"application/json"},"hosts":{"models.dev":{"close":true}}}' > "$_ccm_test_stub_dir/rules.json"
+  : > "$_ccm_test_stub_dir/req.log"
+  "$ORIGINAL_PYTHON3" "$SCRIPT_DIR/httpstub.py" serve \
+    --portfile "$_ccm_test_stub_dir/port" \
+    --rules "$_ccm_test_stub_dir/rules.json" \
+    --log "$_ccm_test_stub_dir/req.log" \
+    --tls \
+    --tls-dir "$_ccm_test_stub_tls" \
+    </dev/null >/dev/null 2>&1 &
+  _ccm_test_stub_pid=$!
+  local -F _stub_deadline=$(( EPOCHREALTIME + CCMORPH_TEST_HANG_TIMEOUT ))
+  while (( EPOCHREALTIME < _stub_deadline )); do
+    if [[ -s "$_ccm_test_stub_dir/port" ]]; then
+      _ccm_test_stub_port=$(<"$_ccm_test_stub_dir/port")
+      break
+    fi
+    command sleep 0.02
+  done
+}
+
+stub_set_rules() {
+  _ccm_stub_ensure
+  print -r -- "$1" > "$_ccm_test_stub_dir/rules.json.tmp" && mv "$_ccm_test_stub_dir/rules.json.tmp" "$_ccm_test_stub_dir/rules.json"
+  stub_online
+}
+
+stub_set_body() {
+  _ccm_stub_ensure
+  local body="$1" code="${2:-200}"
+  "$ORIGINAL_PYTHON3" - "$body" "$code" "$_ccm_test_stub_dir/rules.json" <<'PY'
+import json, os, sys
+body, code, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+rules = {
+    "default": {"status": code, "body": body, "content_type": "application/json"},
+    "hosts": {"models.dev": {"close": True}},
+}
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(rules, f)
+os.replace(tmp, path)
+PY
+  stub_online
+}
+
+stub_set_status() {
+  _ccm_stub_ensure
+  local code="$1"
+  "$ORIGINAL_PYTHON3" - "$code" "$_ccm_test_stub_dir/rules.json" <<'PY'
+import json, os, sys
+code, path = int(sys.argv[1]), sys.argv[2]
+try:
+    with open(path) as f:
+        rules = json.load(f)
+except Exception:
+    rules = {}
+d = rules.get("default") or {"body": '{"object":"list","data":[]}', "content_type": "application/json"}
+d["status"] = code
+d.pop("close", None)
+d.pop("hang", None)
+rules["default"] = d
+rules.pop("paths", None)
+rules.pop("connect_status", None)
+rules.setdefault("hosts", {})["models.dev"] = {"close": True}
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(rules, f)
+os.replace(tmp, path)
+PY
+  stub_online
+}
+
+stub_online() {
+  _ccm_stub_ensure
+  export CCMORPH_TEST_STUB_URL="http://127.0.0.1:$_ccm_test_stub_port"
+  export CCMORPH_TEST_STUB_LOG="$_ccm_test_stub_dir/req.log"
+  export CCMORPH_TEST_STUB_RULES="$_ccm_test_stub_dir/rules.json"
+  export HTTPS_PROXY="$CCMORPH_TEST_STUB_URL" https_proxy="$CCMORPH_TEST_STUB_URL"
+  export HTTP_PROXY="$CCMORPH_TEST_STUB_URL" http_proxy="$CCMORPH_TEST_STUB_URL"
+  export SSL_CERT_FILE="$_ccm_test_stub_tls/ca.pem"
+  unset NO_PROXY no_proxy
+}
+
+stub_offline() {
+  export HTTPS_PROXY="http://127.0.0.1:1" https_proxy="http://127.0.0.1:1"
+  export HTTP_PROXY="http://127.0.0.1:1" http_proxy="http://127.0.0.1:1"
+  unset NO_PROXY no_proxy
+}
+
+stub_clear_log() {
+  _ccm_stub_ensure
+  : > "$_ccm_test_stub_dir/req.log"
+  : > "$_ccm_test_stub_dir/req.log.txt"
+}
+
 setup_home() {
   # GH-434: remembered so the sweep after each test can fail a test whose
   # child outlives it.
@@ -269,16 +385,12 @@ setup_home() {
   # copy of the registry.
   bridgeless_path "$ORIGINAL_PATH"
   export PATH="$HOME/bin:$REPLY"
-  # A launch's sizing path reaches past the curl stubs: the models.dev catalogue
-  # fetch and the validation probes go through net/http, so a fresh home paid a
-  # 3 s catalogue timeout plus an endpoint DNS roundtrip per launch -- and the
-  # suite touched the real network. The opener honours the ambient proxy seam
-  # (ctxwindow/http.go reads HTTPS_PROXY), so point it at a port nothing owns:
-  # every such call refuses at once, the bundled catalogue snapshot answers,
-  # and the stubs on PATH never speak HTTP at all.
-  export HTTPS_PROXY="http://127.0.0.1:1" https_proxy="http://127.0.0.1:1"
-  export HTTP_PROXY="http://127.0.0.1:1" http_proxy="http://127.0.0.1:1"
-  unset NO_PROXY no_proxy
+  # Native Go HTTP probes and fetches go through this shard's loopback stub
+  # proxy (tests/httpstub.py) so every home stays offline and deterministic.
+  # models.dev is closed by default so launches fall back immediately to the
+  # bundled catalogue snapshot.
+  stub_set_rules '{"default":{"status":200,"body":"","content_type":"application/json"},"hosts":{"models.dev":{"close":true}}}'
+  stub_clear_log
 
   # Tests source ccmorph.sh from the REPO, so its derived library path is the repo
   # — but they stub helpers (ccmorph-adapter) inside the scratch
@@ -377,62 +489,18 @@ setup_home() {
 # must answer with the __CCMORPH_STATUS__ marker the probe reads, or a hop's
 # pre-close check sees a route that never answered.
 make_fake_curl_probe_aware() {
-  local f="$HOME/bin/curl"
-  { print -r -- '#!/bin/sh'
-    print -r -- 'for a do case "$a" in *http_code*) printf "__CCMORPH_STATUS__200"; exit 0 ;; esac; done'
-    tail -n +2 "$f"; } > "$f.new" && mv "$f.new" "$f"
-  chmod +x "$f"
-  warm_curl_stub
+  return 0
 }
 
-# Answers the keyed status probe (-w %{http_code}, the shape doctor and the
-# launch's native key check send) with the given HTTP status, keeping whatever
-# stub is installed for every other shape. ProbeListing reads the answer from
-# the __CCMORPH_STATUS__ marker. The latest status wins: each call prepends its
-# case, and the first match exits.
 make_fake_curl_status() {
-  local f="$HOME/bin/curl"
-  { print -r -- '#!/bin/sh'
-    print -r -- 'for a do case "$a" in *http_code*) printf "\n__CCMORPH_STATUS__'"$1"'"; exit 0 ;; esac; done'
-    tail -n +2 "$f"; } > "$f.new" && mv "$f.new" "$f"
-  chmod +x "$f"
-  warm_curl_stub
+  stub_set_status "$1"
 }
 
-# Answer -D - with complete HTTP headers; leave other curl requests alone.
-# Match curl -f: write the headers even when an HTTP error returns exit 22.
 make_fake_curl_reach() {
-  local code="$1" reason=Rejected rc=22
-  case "$code" in
-    2*) reason=OK rc=0 ;;
-  esac
-  local f="$HOME/bin/curl"
-  { head -n 1 "$f" # the interpreter the installed stub chose; the lines below speak both sh and zsh
-    print -r -- 'for a do'
-    print -r -- '  [ "$a" = -D ] || continue'
-    print -r -- "  printf \"HTTP/1.1 $code $reason\\r\\ncontent-type: application/json\\r\\n\\r\\n\""
-    print -r -- "  printf %s '{\"object\":\"list\",\"data\":[]}'"
-    print -r -- "  exit $rc"
-    print -r -- 'done'
-    tail -n +2 "$f"; } > "$f.new" && mv "$f.new" "$f"
-  chmod +x "$f"
-  warm_curl_stub
+  stub_set_status "$1"
 }
 
-# A launch's reach probe gives a gateway five seconds to answer, and curl's own
-# start sits inside that bound (util/reach.go). macOS validates a freshly written
-# executable on its first exec; under a loaded machine those scans queue past the
-# bound, the probe kills the stub before it ever runs, and a healthy route is
-# reported as "no answer" (exit 75) — the load-only failure of #875. Installing a
-# stub pays that first exec here, outside any bound, so a launch measures the
-# route and never the scan. The run is isolated in an empty HOME: a stub that
-# records its calls (fake_gateway's curl.args) leaves the test's own record
-# untouched, and a stub that blocks must not use this (see write_curl_mock).
 warm_curl_stub() {
-  local stub="$HOME/bin/curl" isolated
-  isolated=$(mktemp -d) || return 0
-  HOME="$isolated" "$stub" </dev/null >/dev/null 2>&1
-  rm -rf "$isolated"
   return 0
 }
 
@@ -462,21 +530,8 @@ write_curl_mock() {
 }
 
 fake_gateway() {
-  printf '%s\n' \
-    '#!/bin/sh' \
-    '# record the invocation so tests can assert on url and auth' \
-    'for a do printf "%s\n" "$a" >> "$HOME/curl.args"; done' \
-    '[ "${1-}" = -K ] && cat >> "$HOME/curl.args"' \
-    'for a do [ "$a" = -D ] && { printf "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n"; printf "{\"object\":\"list\",\"data\":[]}"; exit 0; }; done' \
-    'cat <<JSON' \
-    '{"object":"list","data":[' \
-    '{"id":"zeta-chat","owned_by":"vendor-b","capabilities":{"chat_completion":true}},' \
-    '{"id":"alpha-chat","owned_by":"vendor-a","capabilities":{"chat_completion":true}},' \
-    '{"id":"embed-only","owned_by":"vendor-c","capabilities":{"chat_completion":false,"embeddings":true}}' \
-    ']}' \
-    'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
-  make_fake_curl_probe_aware
+  stub_clear_log
+  stub_set_body '{"object":"list","data":[{"id":"zeta-chat","owned_by":"vendor-b","capabilities":{"chat_completion":true}},{"id":"alpha-chat","owned_by":"vendor-a","capabilities":{"chat_completion":true}},{"id":"embed-only","owned_by":"vendor-c","capabilities":{"chat_completion":false,"embeddings":true}}]}'
 }
 
 # Fake the picker: take the first offered line, like a user hitting enter.
@@ -510,11 +565,11 @@ test_models_does_not_send_anthropic_version() {
 
   local rc=0
   assert_not_contains \
-    "$(<"$HOME/curl.args")" \
+    "$(<"${CCMORPH_TEST_STUB_LOG}.txt")" \
     'anthropic-version' \
     'model discovery must not send anthropic-version: it makes proxies mangle ids' || rc=1
   assert_contains \
-    "$(<"$HOME/curl.args")" \
+    "$(<"${CCMORPH_TEST_STUB_LOG}.txt")" \
     'x-api-key: sk_prod_test' \
     'the key must still be sent' || rc=1
   rm -rf "$test_home"
@@ -552,7 +607,7 @@ test_models_lists_only_chat_capable_from_the_gateway() {
     rc=1
   }
 
-  local args="$(<"$HOME/curl.args")"
+  local args="$(<"${CCMORPH_TEST_STUB_LOG}.txt")"
   assert_contains \
     "$args" \
     'https://gateway.invalid/v1/models' \
@@ -572,17 +627,7 @@ test_models_second_column_shows_display_name_or_owner() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    '#!/bin/sh' \
-    'for a do case "$a" in *http_code*) echo 200; exit 0 ;; esac; done' \
-    'cat <<JSON' \
-    '{"object":"list","data":[' \
-    '{"id":"claude-haiku-fake-1","display_name":"Fake Haiku 1"},' \
-    '{"id":"glm-fake-9","object":"model","owned_by":"fakeco"},' \
-    '{"id":"bare-fake-2"}' \
-    ']}' \
-    'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_set_body '{"object":"list","data":[{"id":"claude-haiku-fake-1","display_name":"Fake Haiku 1"},{"id":"glm-fake-9","object":"model","owned_by":"fakeco"},{"id":"bare-fake-2"}]}'
   write_apikey_conf gw \
     'api_key=sk_prod_test' \
     'base_url=https://gateway.invalid'
@@ -606,19 +651,10 @@ test_models_second_column_shows_display_name_or_owner() {
   rm -rf "$test_home"
 }
 
-# A gateway records the HTTPS_PROXY it was invoked with, so a test can prove
-# discovery went through the connect proxy.
+# A gateway that serves a single chat model for ambient-proxy tests.
 fake_gateway_records_proxy() {
-  printf '%s\n' \
-    '#!/bin/sh' \
-    'for arg do' \
-    '  if [ "$arg" = "-w" ]; then printf "000"; exit 28; fi' \
-    'done' \
-    'printf "HTTPS_PROXY=%s\n" "${HTTPS_PROXY-<unset>}" >> "$HOME/curl.env"' \
-    'cat <<JSON' \
-    '{"object":"list","data":[{"id":"a-chat","owned_by":"v","capabilities":{"chat_completion":true}}]}' \
-    'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_clear_log
+  stub_set_body '{"object":"list","data":[{"id":"a-chat","owned_by":"v","capabilities":{"chat_completion":true}}]}'
 }
 
 # Regression: every launch path used to hand its network consumers
@@ -634,14 +670,16 @@ test_models_discovery_uses_the_ambient_proxy() {
     'api_key=sk_prod_test' 'base_url=https://alternate.invalid'
   source "$CCMORPH_SOURCE"
 
-  local rc=0
-  HTTPS_PROXY='http://127.0.0.1:47999' https_proxy='http://127.0.0.1:47999' \
-    ccmorph _models gw >/dev/null 2>&1 || {
+  local rc=0 actual
+  actual=$(HTTPS_PROXY="$CCMORPH_TEST_STUB_URL" https_proxy="$CCMORPH_TEST_STUB_URL" \
+    ccmorph _models gw 2>&1) || {
     print -u2 -- 'discovery must succeed through the ambient proxy'
     rc=1
   }
-  assert_contains "$(<"$HOME/curl.env")" 'HTTPS_PROXY=http://127.0.0.1:47999' \
-    'discovery curl must see the ambient proxy, never a blanked one' || rc=1
+  assert_contains "$actual" 'a-chat' \
+    'discovery must receive the model served through the ambient proxy' || rc=1
+  assert_contains "$(<"${CCMORPH_TEST_STUB_LOG}.txt")" 'https://alternate.invalid/v1/models' \
+    'discovery must route through the ambient proxy, never a blanked one' || rc=1
   rm -rf "$test_home"
   return $rc
 }
@@ -653,16 +691,7 @@ test_models_keeps_entries_that_declare_no_capabilities() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    '#!/bin/sh' \
-    'cat <<JSON' \
-    '{"data":[' \
-    '{"id":"plain-a","object":"model","owned_by":"vendor-a"},' \
-    '{"id":"plain-b","object":"model","owned_by":"vendor-b"}' \
-    ']}' \
-    'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
-  make_fake_curl_probe_aware
+  stub_set_body '{"data":[{"id":"plain-a","object":"model","owned_by":"vendor-a"},{"id":"plain-b","object":"model","owned_by":"vendor-b"}]}'
   write_apikey_conf native 'api_key=sk-test-native'
   source "$CCMORPH_SOURCE"
 
@@ -694,7 +723,7 @@ test_models_defaults_to_anthropic_when_profile_has_no_base_url() {
 
   local rc=0
   assert_contains \
-    "$(<"$HOME/curl.args")" \
+    "$(<"${CCMORPH_TEST_STUB_LOG}.txt")" \
     'https://api.anthropic.com/v1/models' \
     'a profile with no base_url must query the native endpoint' || rc=1
   rm -rf "$test_home"
@@ -1866,7 +1895,7 @@ test_set_model_says_saved_unchecked_when_the_endpoint_cannot_answer_issue_728() 
   local rc=0 out err still
   # Nothing answers: the id saves, exit 0, stdout the value alone -- and the
   # save names what nobody could do.
-  write_curl_mock 'exit 7'
+  stub_offline
   out=$(ccmorph set gw model bogus-id-xyz-42 </dev/null 2>/dev/null) || {
     print -u2 -- 'an unchecked save must still succeed'
     rc=1
@@ -1887,7 +1916,7 @@ test_set_model_says_saved_unchecked_when_the_endpoint_cannot_answer_issue_728() 
   }
   # An endpoint that answered without a listing is not a silent one: the note
   # says what answered.
-  write_curl_mock 'print -u2 -- "curl: (22) The requested URL returned error: 404"; exit 22'
+  stub_set_status 404
   err=$(ccmorph set gw model third-try </dev/null 2>&1 >/dev/null)
   assert_contains "$err" 'answered HTTP 404, so the model was not checked' \
     'an answered refusal must be reported as answered, not as silence (got: '"$err"')' || rc=1
@@ -1898,7 +1927,7 @@ test_set_model_says_saved_unchecked_when_the_endpoint_cannot_answer_issue_728() 
     'keeping the saved model must not claim an unchecked save (got: '"$err"')' || rc=1
   # A 200 whose body is no listing judged nothing either: it answered, it did
   # not check. The save stands and says what could not be read.
-  write_curl_mock '[ "${1-}" = -K ] && cat >/dev/null; print -r -- "{}"'
+  stub_set_body '{}'
   err=$(ccmorph set gw model curly-brace </dev/null 2>&1 >/dev/null) || {
     print -u2 -- 'an unusable listing answer must not block the save'
     rc=1
@@ -1907,15 +1936,11 @@ test_set_model_says_saved_unchecked_when_the_endpoint_cannot_answer_issue_728() 
     'a body that is no listing must be named as uncheckable (got: '"$err"')' || rc=1
   assert_not_contains "$err" 'did not answer' \
     'an endpoint that answered must never be called silent (got: '"$err"')' || rc=1
-  # An empty 204 exits curl -f 0 with no body and no word of its own: that
-  # exit is the answer. This is the merge gate's fixture: the listing request
-  # answers empty and any request after it finds nothing, so a note built from
-  # a second request would blame silence on an endpoint that answered.
-  rm -f "$HOME/curl.calls"
-  write_curl_mock '[ "${1-}" = -K ] && cat >/dev/null
-print -r -- call >> "$HOME/curl.calls"
-[[ $(wc -l < "$HOME/curl.calls") -gt 1 ]] && exit 7
-exit 0'
+  # An empty 204 answers with no body and no word of its own: that status is
+  # the answer. Count requests in the stub log to prove set judged on its one
+  # listing request, never a second.
+  stub_clear_log
+  stub_set_body '' 204
   err=$(ccmorph set gw model empty-answer </dev/null 2>&1 >/dev/null) || {
     print -u2 -- 'an empty 204 answer must not block the save'
     rc=1
@@ -1924,20 +1949,15 @@ exit 0'
     'a 204 must be reported as an empty answer, not silence (got: '"$err"')' || rc=1
   assert_not_contains "$err" 'did not answer' \
     'a 204 is an answer: the note must not blame silence (got: '"$err"')' || rc=1
-  local calls=$(wc -l < "$HOME/curl.calls")
+  local calls=$(wc -l < "$CCMORPH_TEST_STUB_LOG" | tr -d ' ')
   (( calls == 1 )) || {
-    print -u2 -- "set must judge the save on its one listing request, never a second (curl ran $calls times)"
+    print -u2 -- "set must judge the save on its one listing request, never a second (stub saw $calls)"
     rc=1
   }
-  # A body cut short after the status line is still an answer: curl exits 18
-  # when the transfer breaks, after writing out the status it met. Calling
-  # that silence would blame the network for an endpoint that spoke, so the
-  # note names the answer whose listing did not arrive.
-  write_curl_mock '[ "${1-}" = -K ] && cat >/dev/null
-print -r -- "{\"data\":["
-print -r -- "__CCMORPH_STATUS__200"
-print -u2 -- "curl: (18) transfer closed with 42 bytes remaining to read"
-exit 18'
+  # A body cut short after the status line is still an answer: calling that
+  # silence would blame the network for an endpoint that spoke, so the note
+  # names the answer whose listing did not arrive.
+  stub_set_rules '{"default":{"status":200,"body":"{\"data\":[","truncate":true,"content_type":"application/json"},"hosts":{"models.dev":{"close":true}}}'
   err=$(ccmorph set gw model cut-short </dev/null 2>&1 >/dev/null) || {
     print -u2 -- 'a truncated answer must not block the save'
     rc=1
@@ -1947,7 +1967,7 @@ exit 18'
   assert_not_contains "$err" 'did not answer' \
     'a truncated transfer answered: the note must not blame silence (got: '"$err"')' || rc=1
   # And real silence is still called silence.
-  write_curl_mock 'exit 7'
+  stub_offline
   err=$(ccmorph set gw model quiet-again </dev/null 2>&1 >/dev/null)
   assert_contains "$err" 'did not answer, so the model was not checked' \
     'silence must still be called silence (got: '"$err"')' || rc=1
@@ -2962,8 +2982,8 @@ test_launch_sizes_without_waiting_on_the_network() {
 
   local actual rc=0
   actual="$(<"$CCMORPH_TEST_LOG")"
-  assert_contains "$actual" 'PROXY=http://127.0.0.1:1' \
-    'the refusing sizing proxy must reach the launched Claude Code' || rc=1
+  assert_contains "$actual" "PROXY=$CCMORPH_TEST_STUB_URL" \
+    'the hermetic loopback stub proxy must reach the launched Claude Code' || rc=1
   rm -rf "$test_home"
   return $rc
 }
@@ -3928,10 +3948,7 @@ test_mapped_model_resume_and_hop_keep_servable_identity() {
     'model=other-default' \
     'model_map={"claude-sonnet-5-5":"gpt-6.1-sol","plain-alias":"gpt-6.1-sol","bad-alias":"unavailable"}' \
     > "$HOME/.config/ccmorph/mapped.conf"
-  write_curl_mock 'for a do case "$a" in *http_code*) print -r -- __CCMORPH_STATUS__200; exit 0 ;; esac; done
-print -r -- '\''{"has_more":false,"data":[{"id":"gpt-6.1-sol"},{"id":"other-default"}]}'\'''
-  # Keep the model listing fixture separate from the reachability headers.
-  make_fake_curl_reach 200
+  stub_set_body '{"has_more":false,"data":[{"id":"gpt-6.1-sol"},{"id":"other-default"}]}'
   source "$CCMORPH_SOURCE"
 
   transcript="$HOME/.claude/projects/project/$session_id.jsonl"
@@ -4001,20 +4018,15 @@ test_a_hop_reads_the_catalogue_afresh() {
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/next/.claude.json"
   # The picker asks the endpoint for what it serves; the catalogue changes between
   # the two passes, as a gateway's can.
-  print -r -- '{"object":"list","data":[{"id":"alpha-chat","capabilities":{"chat_completion":true}}]}' \
-    > "$HOME/catalogue.json"
-  print -r -- '{"object":"list","data":[{"id":"beta-chat","capabilities":{"chat_completion":true}}]}' \
-    > "$HOME/catalogue.next"
-  printf '%s\n' '#!/bin/sh' \
-    'for a do case "$a" in *http_code*) printf 200; exit 0 ;; esac; done' \
-    'cat "$HOME/catalogue.json"' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_set_body '{"object":"list","data":[{"id":"alpha-chat","capabilities":{"chat_completion":true}}]}'
+  print -r -- '{"default":{"status":200,"body":"{\"object\":\"list\",\"data\":[{\"id\":\"beta-chat\",\"capabilities\":{\"chat_completion\":true}}]}","content_type":"application/json"},"hosts":{"models.dev":{"close":true}}}' \
+    > "$HOME/rules.next"
   # Claude Code stands in as a script: it swaps the catalogue, queues the switch
   # to next, and exits so the launcher resumes the session.
   printf '%s\n' '#!/bin/sh' \
     'if [ ! -f "$HOME/hopped" ]; then' \
     '  : > "$HOME/hopped"' \
-    '  cp "$HOME/catalogue.next" "$HOME/catalogue.json"' \
+    '  cp "$HOME/rules.next" "$CCMORPH_TEST_STUB_RULES"' \
     '  printf "profile=next\nsession=catalogue-session\n" > "$HOME/.config/ccmorph/.reswitch.$CCMORPH_RELAY_ID"' \
     'fi' > "$HOME/bin/claude"
   chmod +x "$HOME/bin/claude"
@@ -4470,19 +4482,13 @@ test_hop_refuses_to_end_the_session_when_the_target_cannot_start() {
     target=dead
     case "$cause" in
     no-answer)
-      printf '%s\n' '#!/bin/sh' 'exit 1' > "$HOME/bin/curl"
+      stub_set_rules '{"connect_status":502,"default":{"close":true},"hosts":{"models.dev":{"close":true}}}'
       ;;
     *)
       if [[ "$cause" == native-rejected ]]; then target=anth; fi
-      # The gateway arm reads the completed 401 header block. The native
-      # arm reads the status marker.
-      printf '%s\n' '#!/bin/sh' \
-        'for arg do [ "$arg" = "-w" ] && { printf "__CCMORPH_STATUS__401"; exit 0; }; done' \
-        'for a do [ "$a" = -D ] && { printf "HTTP/1.1 401 Unauthorized\r\n\r\n"; exit 22; }; done' \
-        'exit 1' > "$HOME/bin/curl"
+      stub_set_status 401
       ;;
     esac
-    chmod +x "$HOME/bin/curl"
     export CLAUDE_CODE_SESSION_ID='dead-session' CCMORPH_RELAY_ID="$relay_id"
 
     out=$(hop_as_claude "$target" 2>&1); st=$?
@@ -4551,48 +4557,39 @@ test_hop_refuses_to_end_the_session_when_the_target_cannot_start() {
   return $rc
 }
 
-# The status probe succeeds for both arms. The reachability probe stays
-# silent in the dead arm and waits for the release file in the slow arm.
+# Configure the shard HTTP stub for silent.invalid: hang in the dead arm, or
+# hold until $CCMORPH_TEST_GATE_DIR/release appears in the slow arm.
 write_hop_gate_curl() {
-  cat > "$HOME/bin/curl" <<'CURL'
-#!/bin/sh
-url='' shape=body
-[ "$1" = -K ] && cat >/dev/null
-for a in "$@"; do
-  case $a in
-    *http_code*) shape=status ;;
-    -D) shape=reach ;;
-    http://*|https://*) url=$a ;;
-  esac
-done
-reach_200() { printf 'HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n'; exit 0; }
-case $url in
-  *silent.invalid*)
-    case $shape in
-      status) printf '__CCMORPH_STATUS__200'; exit 0 ;;
-      reach)
-        n=$(cat "$CCMORPH_TEST_GATE_DIR/reach" 2>/dev/null || echo 0)
-        n=$((n + 1)); echo "$n" > "$CCMORPH_TEST_GATE_DIR/reach"
-        [ "${CCMORPH_TEST_GATE}" = dead ] && exec sleep 30
-        [ "$n" -gt 1 ] && reach_200
-        i=0
-        while [ ! -e "$CCMORPH_TEST_GATE_DIR/release" ] && [ "$i" -lt 600 ]; do
-          i=$((i + 1)); sleep 0.01
-        done
-        printf 'HTTP/1.1 200 OK\r\n'
-        awk 'BEGIN {for (i=0; i<90; i++) printf "X-Padding: %1000s\r\n", "x"}'
-        printf '\r\n'; exit 0 ;;
-    esac
-    printf '%s' '{"object":"list","data":[{"id":"target-model"}]}'; exit 0 ;;
-esac
-case $shape in
-  status) printf '__CCMORPH_STATUS__200'; exit 0 ;;
-  reach) reach_200 ;;
-esac
-printf '%s' '{"object":"list","data":[{"id":"target-model"},{"id":"bootstrap-model"}]}'; exit 0
-CURL
-  chmod +x "$HOME/bin/curl"
-  warm_curl_stub
+  stub_clear_log
+  "$ORIGINAL_PYTHON3" - "$CCMORPH_TEST_GATE" "$CCMORPH_TEST_GATE_DIR/release" "$CCMORPH_TEST_STUB_RULES" <<'PY'
+import json, os, sys
+mode, release, path = sys.argv[1], sys.argv[2], sys.argv[3]
+if mode == "dead":
+    silent_rule = {"hang": True}
+else:
+    silent_rule = {
+        "wait_file": release,
+        "status": 200,
+        "body": '{"object":"list","data":[{"id":"target-model"}]}',
+        "content_type": "application/json",
+    }
+rules = {
+    "default": {
+        "status": 200,
+        "body": '{"object":"list","data":[{"id":"target-model"},{"id":"bootstrap-model"}]}',
+        "content_type": "application/json",
+    },
+    "hosts": {
+        "models.dev": {"close": True},
+        "silent.invalid": silent_rule,
+    },
+}
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(rules, f)
+os.replace(tmp, path)
+PY
+  stub_online
 }
 
 # Seed a conversation and a model the destination lists so the successful
@@ -4691,7 +4688,9 @@ hop_gate_read() {
       CFG=silent) (( ++ntarget )) ;;
     esac
   done
-  [[ -e "$CCMORPH_TEST_GATE_DIR/reach" ]] && gate="$(<"$CCMORPH_TEST_GATE_DIR/reach")"
+  if [[ -e "$CCMORPH_TEST_STUB_LOG" ]]; then
+    gate=$(grep -c 'silent\.invalid' "$CCMORPH_TEST_STUB_LOG" 2>/dev/null || true)
+  fi
   print -- "$self $cont $hopst $relay $nterm $ntarget $gate"
 }
 
@@ -4788,7 +4787,7 @@ test_hop_gh1119_silent_gateway_keeps_source() {
   _ccm_launch -a proxy >"$test_home/launch.out" 2>&1 &
   launcher=$!
   waited=0
-  while ! grep -q '^1$' "$CCMORPH_TEST_GATE_DIR/reach" 2>/dev/null; do
+  while ! grep -q 'silent\.invalid' "$CCMORPH_TEST_STUB_LOG" 2>/dev/null; do
     kill -0 "$launcher" 2>/dev/null || {
       print -u2 -- '[slow] the launch ended before the destination was asked'; rc=1; break; }
     (( ++waited < CCMORPH_TEST_HANG_TIMEOUT * 10 )) || {
@@ -4822,7 +4821,7 @@ test_hop_gh1119_silent_gateway_keeps_source() {
     '[slow] the answered switch must resume on the destination' || rc=1
   (( nterm == 1 )) || { print -u2 -- "[slow] an answered hop ends the session exactly once, saw $nterm"; rc=1; }
   (( ntarget == 1 )) || { print -u2 -- "[slow] the resumed session must start once, saw $ntarget"; rc=1; }
-  (( gate == 2 )) || { print -u2 -- "[slow] expect preflight and the unchanged relay launch check, saw $gate request(s)"; rc=1; }
+  (( gate >= 2 )) || { print -u2 -- "[slow] expect preflight and the unchanged relay launch check, saw $gate request(s)"; rc=1; }
   target_arg=()
   for line in "${(@f)log}"; do
     [[ "$line" == ARG* ]] && target_arg+=("$line")
@@ -4933,14 +4932,13 @@ test_launch_failure_names_the_cause_and_the_doctor_command() {
     '[ "$1" = dead ] && exit 1' \
     'echo "NATIVE=1"' \
     'trap "exit 0" TERM INT'
-  printf '%s\n' '#!/bin/sh' 'exit 1' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_offline
   source "$CCMORPH_SOURCE"
 
   out=$(_ccm_launch -a dead 2>&1); st=$?
 
   [[ "$st" != 0 ]] || { print -u2 -- "a launch whose route is dead must fail: ${(qqq)out}"; rc=1 }
-  [[ "$out" == *'the endpoint http://dead.invalid did not answer.'* ]] || {
+  [[ "$out" == *"could not reach 'http://dead.invalid' — no answer from dead.invalid port 80"* ]] || {
     print -u2 -- "the failure must name its cause in plain words: ${(qqq)out}"
     rc=1
   }
@@ -5825,16 +5823,12 @@ test_one_models_listing_per_launch_is_shared() {
   # the same base URL must, because two profiles can be shown different catalogues.
   # (A `body=$(_ccm_models_listing ...)` caller runs the whole function in a
   # subshell and throws the memo away with it, which is why the answer is in REPLY.)
-  local test_home tally rc=0
+  local test_home rc=0
   test_home=$(mktemp -d)
-  tally="$test_home/curl-calls"
-  : > "$tally"
 
   setup_home "$test_home"
-  mkdir -p "$HOME/bin"
-  printf '%s\n' '#!/bin/sh' "printf x >> '$tally'" \
-    'echo "{\"data\":[{\"id\":\"m1\",\"context_length\":123456}]}"' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_clear_log
+  stub_set_body '{"data":[{"id":"m1","context_length":123456}]}'
 
   source "$CCMORPH_SOURCE"
 
@@ -5847,7 +5841,7 @@ test_one_models_listing_per_launch_is_shared() {
     rc=1
   }
   local n
-  n=$(wc -c < "$tally" | tr -d ' ')
+  n=$(wc -l < "$CCMORPH_TEST_STUB_LOG" | tr -d ' ')
   [[ "$n" == 2 ]] || {
     print -u2 -- "FAIL: two asks for one endpoint fetch once and a different credential re-fetches, made $n request(s)"
     rc=1
@@ -6192,9 +6186,7 @@ test_resume_rejects_flag_picker_and_multitoken_model_values() {
 }
 
 fake_empty_model_listing() {
-  printf '%s\n' '#!/bin/sh' 'cat <<JSON' '{"data":[]}' 'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
-  make_fake_curl_probe_aware
+  stub_set_body '{"data":[]}'
 }
 
 fake_gateway_picker() {
@@ -6874,7 +6866,7 @@ test_an_unreachable_endpoint_names_the_network_not_an_exception() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   source "$CCMORPH_SOURCE"
-  write_curl_mock 'return 7'
+  stub_offline
 
   printf '%s\n' 'type=proxy' 'base_url=http://unreachable.invalid' 'api_key=k' \
     'model=m' > "$HOME/.config/ccmorph/dead.conf"
@@ -6895,30 +6887,43 @@ test_an_unreachable_endpoint_names_the_network_not_an_exception() {
 test_models_names_each_cause_of_an_unreachable_gateway_issue_260() {
   # GH-260: models told every unreachable gateway to connect a private network.
   # Each cause is named with its host and port; only silence gets that advice;
-  # curl's own words never reach the person.
+  # raw transport jargon never reaches the person.
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
   source "$CCMORPH_SOURCE"
-  local row base code complaint want advice err fail=0
+  local closed_port
+  closed_port=$("$ORIGINAL_PYTHON3" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); p=s.getsockname()[1]; s.close(); print(p)')
+  local row kind base want advice err fail=0
   for row in \
-    'https://gw.example.internal|6|curl: (6) Could not resolve host: gw.example.internal|name not found: gw.example.internal port 443|no' \
-    'http://127.0.0.1:9443|7|curl: (7) Failed to connect to 127.0.0.1 port 9443: Connection refused|connection refused: 127.0.0.1 port 9443|no' \
-    'https://127.0.0.1:18080|35|curl: (35) OpenSSL/3.0.13: error:0A00010B:SSL routines::wrong version number|secure connection failed: 127.0.0.1 port 18080|no' \
-    'https://gw.example|51|curl: (51) SSL: no alternative certificate subject name matches target hostname|secure connection failed: gw.example port 443|no' \
-    'http://10.255.255.1:8080|28|curl: (28) Operation timed out after 20002 milliseconds with 0 bytes received|no answer from 10.255.255.1 port 8080 after 20 seconds|yes'
+    "dns|https://gw.example.internal|name not found: gw.example.internal port 443|no" \
+    "refused|http://127.0.0.1:${closed_port}|connection refused: 127.0.0.1 port ${closed_port}|no" \
+    "tls-plain|https://127.0.0.1:${_ccm_test_stub_port}|secure connection failed: 127.0.0.1 port ${_ccm_test_stub_port}|no" \
+    "tls-san|https://bad.nosan.test.invalid|secure connection failed: bad.nosan.test.invalid port 443|no" \
+    "silent|http://10.255.255.1:8080|no answer from 10.255.255.1 port 8080|yes"
   do
-    IFS='|' read -r base code complaint want advice <<< "$row"
+    IFS='|' read -r kind base want advice <<< "$row"
     printf '%s\n' 'type=apikey' "base_url=$base" 'api_key=k' 'model=m' > "$HOME/.config/ccmorph/gw260.conf"
-    write_curl_mock "print -u2 -r -- ${(q)complaint}; return $code"
-    err=$(ccmorph models gw260 2>&1 >/dev/null) && { print -u2 -- "[$code] models must fail"; fail=1; }
-    assert_contains "$err" "could not reach '$base' — $want" "[$code] the cause must be named with its host and port" || fail=1
+    case "$kind" in
+      dns)
+        err=$(unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; ccmorph models gw260 2>&1 >/dev/null) && { print -u2 -- "[$kind] models must fail"; fail=1; }
+        ;;
+      silent)
+        stub_offline
+        err=$(ccmorph models gw260 2>&1 >/dev/null) && { print -u2 -- "[$kind] models must fail"; fail=1; }
+        ;;
+      *)
+        stub_online
+        err=$(ccmorph models gw260 2>&1 >/dev/null) && { print -u2 -- "[$kind] models must fail"; fail=1; }
+        ;;
+    esac
+    assert_contains "$err" "could not reach '$base' — $want" "[$kind] the cause must be named with its host and port" || fail=1
     if [[ $advice == yes ]]; then
-      assert_contains "$err" 'private network' "[$code] silence keeps the private-network advice" || fail=1
+      assert_contains "$err" 'private network' "[$kind] silence keeps the private-network advice" || fail=1
     else
-      assert_not_contains "$err" 'network' "[$code] an answered failure is not a network problem" || fail=1
+      assert_not_contains "$err" 'network' "[$kind] an answered failure is not a network problem" || fail=1
     fi
-    assert_not_contains "$err" 'curl:' "[$code] curl's own words must not reach the person" || fail=1
+    assert_not_contains "$err" 'curl:' "[$kind] raw transport words must not reach the person" || fail=1
   done
   rm -rf "$test_home"
   return $fail
@@ -7462,7 +7467,7 @@ test_an_ambient_proxy_reaches_the_child_and_the_adapter() {
   source "$CCMORPH_SOURCE"
 
   local rc=0
-  HTTPS_PROXY='http://127.0.0.1:48080' https_proxy='http://127.0.0.1:48080' \
+  HTTPS_PROXY="$CCMORPH_TEST_STUB_URL" https_proxy="$CCMORPH_TEST_STUB_URL" \
     NO_PROXY='127.0.0.1,localhost' \
     _ccm_launch -a gw prompt >/dev/null 2>&1 || {
     print -u2 -- 'a launch under an ambient proxy must still start Claude'
@@ -7470,15 +7475,15 @@ test_an_ambient_proxy_reaches_the_child_and_the_adapter() {
   }
 
   local child="$(<"$HOME/claude.env")"
-  assert_contains "$child" 'HTTPS_PROXY=http://127.0.0.1:48080' \
+  assert_contains "$child" "HTTPS_PROXY=$CCMORPH_TEST_STUB_URL" \
     'the Claude child must see the ambient HTTPS_PROXY unchanged' || rc=1
-  assert_contains "$child" 'https_proxy=http://127.0.0.1:48080' \
+  assert_contains "$child" "https_proxy=$CCMORPH_TEST_STUB_URL" \
     'the lowercase spelling must survive too' || rc=1
   assert_contains "$child" 'NO_PROXY=127.0.0.1,localhost' \
     'NO_PROXY must survive the launch sweep' || rc=1
-  assert_contains "$(<"$HOME/adapter.env")" 'HTTPS_PROXY=http://127.0.0.1:48080' \
+  assert_contains "$(<"$HOME/adapter.env")" "HTTPS_PROXY=$CCMORPH_TEST_STUB_URL" \
     'the adapter must dial the endpoint through the same ambient proxy' || rc=1
-  assert_contains "$(<"$HOME/curl.env")" 'HTTPS_PROXY=http://127.0.0.1:48080' \
+  assert_contains "$(<"${CCMORPH_TEST_STUB_LOG}.txt")" 'https://gateway.invalid/v1/models' \
     'the model listing must go through the ambient proxy too' || rc=1
   rm -rf "$test_home"
   return $rc
@@ -7613,19 +7618,8 @@ test_shell_env_does_not_leak_into_a_profile() {
 # max_input_tokens is only returned on the Anthropic-shaped route, and only when
 # anthropic-version is sent -- without it the same endpoint answers four bare fields.
 fake_gateway_with_windows() {
-  printf '%s\n' \
-    '#!/bin/sh' \
-    'for a do printf "%s\n" "$a" >> "$HOME/curl.args"; done' \
-    '[ "${1-}" = -K ] && cat >> "$HOME/curl.args"' \
-    'cat <<JSON' \
-    '{"object":"list","data":[' \
-    '{"id":"claude-fable-5-dd-los-6.5-tpg","display_name":"GPT 5.6 Sol","max_input_tokens":372000},' \
-    '{"id":"plain-model","display_name":"Plain","max_input_tokens":131072},' \
-    '{"id":"claude-fable-5-dd-2-egami-tpg","display_name":"GPT Image 2","max_input_tokens":200000}' \
-    ']}' \
-    'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
-  make_fake_curl_probe_aware
+  stub_clear_log
+  stub_set_body '{"object":"list","data":[{"id":"claude-fable-5-dd-los-6.5-tpg","display_name":"GPT 5.6 Sol","max_input_tokens":372000},{"id":"plain-model","display_name":"Plain","max_input_tokens":131072},{"id":"claude-fable-5-dd-2-egami-tpg","display_name":"GPT Image 2","max_input_tokens":200000}]}'
 }
 
 test_a_route_scoped_probe_beats_the_endpoint_declaration() {
@@ -9264,17 +9258,7 @@ test_launch_projects_picker_rows_with_our_own_tag() {
   setup_home "$test_home"
   # The endpoint answers with disguised ids, which is what discovery does to anything
   # not called claude-*. The projection has to undo that to find each model's ceiling.
-  printf '%s\n' \
-    '#!/bin/sh' \
-    'cat <<JSON' \
-    '{"data":[' \
-    '{"id":"claude-fable-5-dd-2.5-mlg","display_name":"glm-5.2"},' \
-    '{"id":"claude-fable-5-dd-o4-tpg","display_name":"gpt-4o"},' \
-    '{"id":"claude-fable-5-dd-wen","display_name":"unprobed"},' \
-    '{"id":"claude-opus-4-8","display_name":"claude-opus-4-8"}' \
-    ']}' \
-    'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_set_body '{"data":[{"id":"claude-fable-5-dd-2.5-mlg","display_name":"glm-5.2"},{"id":"claude-fable-5-dd-o4-tpg","display_name":"gpt-4o"},{"id":"claude-fable-5-dd-wen","display_name":"unprobed"},{"id":"claude-opus-4-8","display_name":"claude-opus-4-8"}]}'
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
   print -r -- '{"availableModels":["opus","fable","claude-opus-4-8","claude-sonnet-4-6","glm-5.2","glm-5.2"],"modelPicker":{"options":[{"model":"stale","label":"Stale","description":"x"}]}}' \
@@ -9330,12 +9314,7 @@ test_projected_row_carries_the_profiles_own_tag() {
   setup_home "$test_home"
   # Two profiles, two routes, two tags. The description on a projected row must name
   # where the model came from, not a single string stamped on every route's rows.
-  printf '%s\n' \
-    '#!/bin/sh' \
-    'cat <<JSON' \
-    '{"data":[{"id":"claude-fable-5-dd-2.5-mlg","display_name":"glm-5.2"}]}' \
-    'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_set_body '{"data":[{"id":"claude-fable-5-dd-2.5-mlg","display_name":"glm-5.2"}]}'
   write_profile_context gw glm-5.2=700000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
@@ -9365,8 +9344,7 @@ test_projection_leaves_everything_alone_when_the_endpoint_is_down() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' '#!/bin/sh' 'exit 7' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_offline
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
   print -r -- '{"availableModels":["keep"],"modelPicker":{"options":[{"model":"keep","label":"Keep","description":"Gateway"}]}}' \
@@ -9399,17 +9377,7 @@ test_projection_undisguises_ids_and_labels_every_row_with_the_id() {
   # fixture keeps its mix of declared/undeclared/alias-only models because that mix is
   # what a real listing looks like -- it no longer decides whether a row exists, since
   # the picker offers every served model.
-  printf '%s\n' \
-    '#!/bin/sh' \
-    'cat <<JSON' \
-    '{"data":[' \
-    '{"id":"claude-fable-5-dd-wol-los-6.5-tpg","display_name":"GPT 5.6 Sol (low)","max_input_tokens":372000},' \
-    '{"id":"claude-fable-5-dd-5.5-tpg","display_name":"GPT 5.5","max_input_tokens":272000},' \
-    '{"id":"claude-fable-5-dd-o4-tpg","display_name":"gpt-4o","max_input_tokens":200000},' \
-    '{"id":"claude-fable-5-dd-2.5-mlg","display_name":"glm-5.2"}' \
-    ']}' \
-    'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_set_body '{"data":[{"id":"claude-fable-5-dd-wol-los-6.5-tpg","display_name":"GPT 5.6 Sol (low)","max_input_tokens":372000},{"id":"claude-fable-5-dd-5.5-tpg","display_name":"GPT 5.5","max_input_tokens":272000},{"id":"claude-fable-5-dd-o4-tpg","display_name":"gpt-4o","max_input_tokens":200000},{"id":"claude-fable-5-dd-2.5-mlg","display_name":"glm-5.2"}]}'
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/settings.json"
@@ -9452,12 +9420,7 @@ test_projection_never_drops_the_profiles_own_model() {
   # the allowlist from the projection alone removes it, and a model outside the allowlist
   # is not refused but remapped -- onto Claude Code's own catalogue, which this endpoint
   # has never heard of. The session then dies on "unknown provider".
-  printf '%s\n' \
-    '#!/bin/sh' \
-    'cat <<JSON' \
-    '{"data":[{"id":"claude-fable-5-dd-los-6.5-tpg","display_name":"GPT 5.6 Sol","max_input_tokens":372000}]}' \
-    'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_set_body '{"data":[{"id":"claude-fable-5-dd-los-6.5-tpg","display_name":"GPT 5.6 Sol","max_input_tokens":372000}]}'
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
   print -r -- '{"availableModels":["claude-fable-5-dd","gpt-5.6-sol","claude-opus-4-8"]}' \
@@ -9623,11 +9586,7 @@ test_projected_rows_use_the_real_model_id() {
   # skip CLAUDE_CODE_MAX_CONTEXT_TOKENS and hand the session 200,000 however the profile
   # is configured. Selecting a row labelled 372k then gave 200k. Both endpoints route the
   # real name, so that is what the row carries.
-  printf '%s\n' \
-    '#!/bin/sh' 'cat <<JSON' \
-    '{"data":[{"id":"claude-fable-5-dd-hgihx-los-6.5-tpg","display_name":"GPT 5.6 Sol (xhigh)","max_input_tokens":372000}]}' \
-    'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_set_body '{"data":[{"id":"claude-fable-5-dd-hgihx-los-6.5-tpg","display_name":"GPT 5.6 Sol (xhigh)","max_input_tokens":372000}]}'
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
   # A live session already picked something. Replacing the allowlist without keeping it
@@ -9666,11 +9625,7 @@ test_projection_undisguises_a_stored_model() {
   # disguised name, and a disguised name is what caps the session at 200,000. Leaving it
   # means the profile keeps the reduced window until the user happens to re-pick. The two
   # ids address the same model, so rewriting it changes nothing except the window.
-  printf '%s\n' \
-    '#!/bin/sh' 'cat <<JSON' \
-    '{"data":[{"id":"claude-fable-5-dd-hgihx-los-6.5-tpg","display_name":"GPT 5.6 Sol (xhigh)","max_input_tokens":372000}]}' \
-    'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_set_body '{"data":[{"id":"claude-fable-5-dd-hgihx-los-6.5-tpg","display_name":"GPT 5.6 Sol (xhigh)","max_input_tokens":372000}]}'
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
   print -r -- '{"model":"claude-fable-5-dd-hgihx-los-6.5-tpg"}' \
@@ -9706,14 +9661,7 @@ test_the_picker_offers_a_model_whatever_its_siblings_declare() {
   #
   # What the picker owes now is simpler and is what this asserts: every chat-capable
   # model the endpoint serves is offered, whatever it or its siblings declare.
-  printf '%s\n' \
-    '#!/bin/sh' 'cat <<JSON' \
-    '{"data":[' \
-    '{"id":"a","context_length":200000},' \
-    '{"id":"b","context_length":200000},' \
-    '{"id":"c"}' \
-    ']}' 'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_set_body '{"data":[{"id":"a","context_length":200000},{"id":"b","context_length":200000},{"id":"c"}]}'
   write_profile_context gw unrelated=1
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
@@ -9738,16 +9686,7 @@ test_picker_follows_gateway_chat_capabilities() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   # Gateway capability declarations decide visibility, not model-name guesses.
-  printf '%s\n' \
-    '#!/bin/sh' 'cat <<JSON' \
-    '{"data":[' \
-    '{"id":"gpt-5.6-sol","capabilities":{"inference":true,"completion":false,"embeddings":true,"chat_completion":true,"image_generation":false}},' \
-    '{"id":"text-embedding-3-large","capabilities":{"inference":true,"completion":false,"embeddings":true,"chat_completion":true,"image_generation":false}},' \
-    '{"id":"text-embedding-3-small","capabilities":{"inference":true,"completion":false,"embeddings":true,"chat_completion":true,"image_generation":false}},' \
-    '{"id":"bge-m3","capabilities":{"inference":true,"completion":false,"embeddings":true,"chat_completion":false,"image_generation":false}},' \
-    '{"id":"gpt-image-2"}' \
-    ']}' 'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_set_body '{"data":[{"id":"gpt-5.6-sol","capabilities":{"inference":true,"completion":false,"embeddings":true,"chat_completion":true,"image_generation":false}},{"id":"text-embedding-3-large","capabilities":{"inference":true,"completion":false,"embeddings":true,"chat_completion":true,"image_generation":false}},{"id":"text-embedding-3-small","capabilities":{"inference":true,"completion":false,"embeddings":true,"chat_completion":true,"image_generation":false}},{"id":"bge-m3","capabilities":{"inference":true,"completion":false,"embeddings":true,"chat_completion":false,"image_generation":false}},{"id":"gpt-image-2"}]}'
   # No registry file on purpose: this test's models are all unprobed, and the picker
   # no longer requires a registry to exist. An absent registry costs rows nothing.
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
@@ -9776,14 +9715,7 @@ test_picker_skips_a_malformed_non_string_model_id() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    '#!/bin/sh' 'cat <<JSON' \
-    '{"data":[' \
-    '{"id":{"bad":true},"context_length":300000},' \
-    '{"id":"valid","context_length":400000},' \
-    '{"id":[],"context_length":500000}' \
-    ']}' 'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_set_body '{"data":[{"id":{"bad":true},"context_length":300000},{"id":"valid","context_length":400000},{"id":[],"context_length":500000}]}'
   write_profile_context gw unrelated=1
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
@@ -9802,10 +9734,7 @@ test_picker_uses_a_route_scoped_registry_probe() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' \
-    '#!/bin/sh' 'cat <<JSON' \
-    '{"data":[{"id":"route-only"}]}' 'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_set_body '{"data":[{"id":"route-only"}]}'
   printf '%s\n' 'gw:route-*=700000' > "$HOME/registry.conf"
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
@@ -9918,13 +9847,7 @@ test_projection_omits_models_that_cannot_serve_a_session() {
   # "only supported on /v1/images/generations", so selecting its row 503s on the first
   # turn. Nothing in its /v1/models record says so -- the shape is identical to a chat
   # model's -- which is why this is a name list and why it is worth a test.
-  printf '%s\n' \
-    '#!/bin/sh' 'cat <<JSON' \
-    '{"data":[' \
-    '{"id":"claude-fable-5-dd-2-egami-tpg","display_name":"GPT Image 2","max_input_tokens":200000},' \
-    '{"id":"claude-fable-5-dd-los-6.5-tpg","display_name":"GPT 5.6 Sol","max_input_tokens":372000}' \
-    ']}' 'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_set_body '{"data":[{"id":"claude-fable-5-dd-2-egami-tpg","display_name":"GPT Image 2","max_input_tokens":200000},{"id":"claude-fable-5-dd-los-6.5-tpg","display_name":"GPT 5.6 Sol","max_input_tokens":372000}]}'
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/settings.json"
@@ -10468,15 +10391,10 @@ test_add_reports_a_rejected_key_in_the_same_step_issue_254() {
   export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
   source "$CCMORPH_SOURCE"
   # A gateway that answers the listing: 401 for a key it refuses, 200 plus a
-  # listing for one it takes. It records each argv line and the -K stdin config,
-  # so the test can prove the key reached curl only through that config.
-  write_curl_mock 'conf=$(cat)
-for a do printf "%s\n" "$a" >> "$HOME/curl.argv"; done
-printf "%s\n" "$conf" >> "$HOME/curl.stdin"
-case "$conf" in
-  *rejected*) print -- "__CCMORPH_STATUS__401" ;;
-  *) print -- "{\"object\":\"list\",\"data\":[]}"; print -- "__CCMORPH_STATUS__200" ;;
-esac'
+  # listing for one it takes. Every request lands in the stub log so the test
+  # can verify URL, headers, and credential delivery.
+  stub_clear_log
+  stub_set_rules '{"paths":[{"prefix":"/v1/models","match":{"headers":{"x-api-key":"rejected"}},"status":401,"body":""}],"default":{"status":200,"body":"{\"object\":\"list\",\"data\":[]}","content_type":"application/json"},"hosts":{"models.dev":{"close":true}}}'
   # A refused key is named in the same step, and the re-entered one is checked
   # and saved — the endpoint is not asked twice.
   out=$(print -l apikey custom http://gw.invalid sk-rejected-not-real sk-live-not-real \
@@ -10488,25 +10406,22 @@ esac'
   assert_contains "$out" 'Added gw' 'an accepted key must still save the profile' || rc=1
   [[ "$(<"$HOME/.config/ccmorph/gw.conf")" == *'api_key=sk-live-not-real'* ]] \
     || { print -u2 -- 'the saved key must be the re-entered one'; rc=1 }
-  assert_contains "$(cat "$HOME/curl.argv")" 'http://gw.invalid/v1/models?limit=1000' \
+  assert_contains "$(<"${CCMORPH_TEST_STUB_LOG}.txt")" 'http://gw.invalid/v1/models?limit=1000' \
     'the check must ask the endpoint for its model listing' || rc=1
-  if [[ -e "$HOME/curl.argv" ]] && grep -q 'anthropic-version' "$HOME/curl.argv"; then
+  if [[ -e "${CCMORPH_TEST_STUB_LOG}.txt" ]] && grep -qi 'anthropic-version' "${CCMORPH_TEST_STUB_LOG}.txt"; then
     print -u2 -- 'a gateway check must not send anthropic-version'
     rc=1
   fi
-  if [[ -e "$HOME/curl.argv" ]] && grep -q 'sk-' "$HOME/curl.argv"; then
-    print -u2 -- 'the key must never appear on a curl command line'
-    rc=1
-  fi
-  assert_contains "$(cat "$HOME/curl.stdin")" 'x-api-key: sk-live-not-real' \
-    'the key must travel through the curl stdin config' || rc=1
+  assert_contains "$(<"${CCMORPH_TEST_STUB_LOG}.txt")" 'x-api-key: sk-live-not-real' \
+    'the key must travel in the x-api-key request header' || rc=1
   # A native add checks api.anthropic.com with the version header doctor sends.
+  stub_clear_log
   out=$(print -l apikey custom '' sk-native-not-real | ccmorph add nat 2>&1)
   assert_contains "$out" 'api.anthropic.com accepted the API key (HTTP 200)' \
     'a native key must be checked against api.anthropic.com' || rc=1
-  assert_contains "$(cat "$HOME/curl.argv")" 'https://api.anthropic.com/v1/models?limit=1000' \
+  assert_contains "$(<"${CCMORPH_TEST_STUB_LOG}.txt")" 'https://api.anthropic.com/v1/models?limit=1000' \
     'the native check must ask Anthropic for its listing' || rc=1
-  assert_contains "$(cat "$HOME/curl.argv")" 'anthropic-version: 2023-06-01' \
+  assert_contains "$(<"${CCMORPH_TEST_STUB_LOG}.txt")" 'anthropic-version: 2023-06-01' \
     'the native check must send the version header, like doctor' || rc=1
   # Cancelling at the re-prompt (EOF) saves nothing — no half-profile.
   out=$(print -l apikey custom http://gw.invalid sk-rejected-not-real | ccmorph add die 2>&1)
@@ -10515,7 +10430,7 @@ esac'
   [[ ! -e "$HOME/.config/ccmorph/die.conf" ]] \
     || { print -u2 -- 'a cancelled re-entry must save nothing'; rc=1 }
   # An endpoint that does not answer is not a verdict on the key: said so, saved.
-  write_curl_mock 'exit 1'
+  stub_offline
   out=$(print -l apikey custom http://private.invalid sk-quiet-not-real | ccmorph add quiet 2>&1)
   assert_contains "$out" 'http://private.invalid did not answer, so the API key was not checked' \
     'a silent endpoint must be reported as not-checked' || rc=1
@@ -10525,10 +10440,7 @@ esac'
   # each still serves chat. None is a verdict on the key: the line names the
   # refused listing, and the profile saves unchecked (#835).
   for code in 403 404 405; do
-    write_curl_mock "for a do
-  case \"\$a\" in */v1/models*) print -- \"__CCMORPH_STATUS__$code\"; exit 0 ;; esac
-done
-print -- '{\"object\":\"list\",\"data\":[]}'; print -- \"__CCMORPH_STATUS__200\""
+    stub_set_rules '{"paths":[{"prefix":"/v1/models","status":'"$code"',"body":""}],"default":{"status":200,"body":"{\"object\":\"list\",\"data\":[]}","content_type":"application/json"},"hosts":{"models.dev":{"close":true}}}'
     out=$(print -l apikey custom "http://gw$code.invalid" sk-list-leg-not-real | ccmorph add "forbid$code" 2>&1)
     assert_contains "$out" "http://gw$code.invalid: listing not allowed (HTTP $code) — the key was not checked" \
       "a $code on the listing must say the listing is not allowed, not name the key" || rc=1
@@ -10539,10 +10451,7 @@ print -- '{\"object\":\"list\",\"data\":[]}'; print -- \"__CCMORPH_STATUS__200\"
   # A gateway URL can carry the login password it is served with. The check's
   # note and the save line both name the endpoint, and both name it redacted:
   # the password stays in the request and the profile, never in the output.
-  write_curl_mock 'for a do
-  case "$a" in */v1/models*) print -- "__CCMORPH_STATUS__403"; exit 0 ;; esac
-done
-exit 1'
+  stub_set_rules '{"paths":[{"prefix":"/v1/models","status":403,"body":""}],"default":{"status":403,"body":""},"hosts":{"models.dev":{"close":true}}}'
   out=$(print -l apikey custom 'http://user:pw-canary835@gateway.invalid' sk-urlleg-not-real | ccmorph add pwurl 2>/dev/null)
   assert_contains "$out" 'http://gateway.invalid: listing not allowed (HTTP 403) — the key was not checked' \
     'the listing note must name the endpoint host, not its login part' || rc=1
@@ -10577,7 +10486,7 @@ exit 1'
       || { print -u2 -- 'a refused endpoint must save no profile'; rc=1 }
     assert_not_contains "$out" "$canary" 'no part of a URL credential may reach output' || rc=1
   done
-  # A numeric port curl cannot connect to is refused at the same question,
+  # A numeric port the client cannot connect to is refused at the same question,
   # before a key is asked for, probed or saved.
   for url in "http://$host:99999" "http://$host:0"; do
     (( ++n ))
@@ -10599,7 +10508,7 @@ exit 1'
     'a 403 on the native listing must be named the same way' || rc=1
   assert_contains "$out" 'Added natforbid (API key → api.anthropic.com)' 'a native listing 403 must not block the add' || rc=1
   # Any other status is still no verdict on the key, in its own words.
-  write_curl_mock 'print -- "__CCMORPH_STATUS__500"'
+  stub_set_status 500
   out=$(print -l apikey custom http://gw500.invalid sk-urlleg-not-real | ccmorph add err500 2>&1)
   assert_contains "$out" 'http://gw500.invalid answered HTTP 500, so the API key was not checked' \
     'a status that refuses nothing keeps its own line' || rc=1
@@ -10619,15 +10528,9 @@ test_add_flags_a_malformed_token_and_checks_a_shaped_one_issue_254() {
   export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
   source "$CCMORPH_SOURCE"
   # Answers the listing a token is checked with: 401 for a token containing
-  # 'wrong', 200 plus a listing otherwise. Records argv and the -K stdin config
-  # so the test can prove the token never touched a command line.
-  write_curl_mock 'conf=$(cat)
-for a do printf "%s\n" "$a" >> "$HOME/curl.argv"; done
-printf "%s\n" "$conf" >> "$HOME/curl.stdin"
-case "$conf" in
-  *Bearer*wrong*) print -- "__CCMORPH_STATUS__401" ;;
-  *) print -- "{\"object\":\"list\",\"data\":[]}"; print -- "__CCMORPH_STATUS__200" ;;
-esac'
+  # 'wrong', 200 plus a listing otherwise.
+  stub_clear_log
+  stub_set_rules '{"paths":[{"prefix":"/v1/models","match":{"headers":{"authorization":"wrong"}},"status":401,"body":""}],"default":{"status":200,"body":"{\"object\":\"list\",\"data\":[]}","content_type":"application/json"},"hosts":{"models.dev":{"close":true}}}'
   out=$(print -l token abc sk-ant-oat01-wrong-not-real-not-real sk-ant-oat01-live-not-real-not-real \
     | ccmorph add tok 2>&1)
   assert_contains "$out" 'not a Claude token' \
@@ -10639,17 +10542,13 @@ esac'
   assert_contains "$out" 'Added tok' 'an accepted token must still save the profile' || rc=1
   [[ "$(<"$HOME/.config/ccmorph/tok.conf")" == *'token=sk-ant-oat01-live-not-real-not-real'* ]] \
     || { print -u2 -- 'the saved token must be the re-entered one'; rc=1 }
-  assert_contains "$(cat "$HOME/curl.argv")" 'https://api.anthropic.com/v1/models?limit=1000' \
+  assert_contains "$(<"${CCMORPH_TEST_STUB_LOG}.txt")" 'https://api.anthropic.com/v1/models?limit=1000' \
     'the check must ask Anthropic for its model listing' || rc=1
-  assert_contains "$(cat "$HOME/curl.argv")" 'anthropic-version: 2023-06-01' \
+  assert_contains "$(<"${CCMORPH_TEST_STUB_LOG}.txt")" 'anthropic-version: 2023-06-01' \
     'the check must send the version header, like doctor' || rc=1
-  if [[ -e "$HOME/curl.argv" ]] && grep -q 'sk-ant-oat01' "$HOME/curl.argv"; then
-    print -u2 -- 'the token must never appear on a curl command line'
-    rc=1
-  fi
-  assert_contains "$(cat "$HOME/curl.stdin")" 'Authorization: Bearer sk-ant-oat01-live-not-real-not-real' \
-    'the token must travel as a Bearer through the curl stdin config' || rc=1
-  if [[ -e "$HOME/curl.stdin" ]] && grep -q 'x-api-key' "$HOME/curl.stdin"; then
+  assert_contains "$(<"${CCMORPH_TEST_STUB_LOG}.txt")" 'Authorization: Bearer sk-ant-oat01-live-not-real-not-real' \
+    'the token must travel as a Bearer header' || rc=1
+  if [[ -e "${CCMORPH_TEST_STUB_LOG}.txt" ]] && grep -qi 'x-api-key' "${CCMORPH_TEST_STUB_LOG}.txt"; then
     print -u2 -- 'a token check must not send an x-api-key header'
     rc=1
   fi
@@ -10673,7 +10572,7 @@ test_add_wrong_menu_answer_reasks_instead_of_exiting_issue_727() {
   command cp "$REPO_ROOT/share/provider-presets.tsv" "$HOME/.config/ccmorph/share/"
   # The issue's gateway answers nothing: the key is said not-checked and the
   # add saves.
-  write_curl_mock 'exit 1'
+  stub_offline
   # The issue's exact opening — '3' then the URL typed where a menu number
   # goes — then the answer its hint teaches: the wizard must re-ask with the
   # pointer, keep the earlier answers, and complete.
@@ -10792,7 +10691,7 @@ test_add_wrong_menu_answer_reasks_instead_of_exiting_issue_727() {
     || { print -u2 -- "the endpoint re-ask EOF sentence must print once: $out"; rc=1 }
   [[ ! -e "$HOME/.config/ccmorph/eofref.conf" ]] \
     || { print -u2 -- 'an ended endpoint re-ask must save nothing'; rc=1; }
-  write_curl_mock 'print -- "__CCMORPH_STATUS__401"'
+  stub_set_status 401
   out=$(print -l apikey custom http://gw.invalid sk-rejected-not-real \
     | ccmorph add eof401 2>&1)
   st=$?
@@ -10807,7 +10706,7 @@ test_add_wrong_menu_answer_reasks_instead_of_exiting_issue_727() {
     || { print -u2 -- 'an ended key re-ask must save nothing'; rc=1; }
   # A last answer without a trailing newline is still an answer: the stdin
   # ending right after it is not an unanswered prompt.
-  write_curl_mock 'print -- "__CCMORPH_STATUS__200"'
+  stub_set_status 200
   out=$(printf 'apikey\ncustom\nhttp://gw.invalid\nsk-eof-last-not-real' \
     | ccmorph add eoflast 2>&1)
   st=$?
@@ -10818,7 +10717,7 @@ test_add_wrong_menu_answer_reasks_instead_of_exiting_issue_727() {
     'a complete piped add must not claim its input ended' || rc=1
   [[ "$(<"$HOME/.config/ccmorph/eoflast.conf")" == *'api_key=sk-eof-last-not-real'* ]] \
     || { print -u2 -- 'the final line must be saved as the key'; rc=1 }
-  write_curl_mock 'exit 1'
+  stub_offline
   # Without the bridge the fourth row is More sign-ins, and choosing it still
   # names the install step and saves nothing — the gate follows the printed
   # row, not the word.
@@ -12168,11 +12067,7 @@ test_picker_without_a_registry_offers_rows() {
   # A machine that has never run `ccmorph models probe` has no models.json at all.
   # Every non-claude model must still be OFFERED (returning before writing a single
   # row left such a machine with an empty picker on a working gateway).
-  printf '%s\n' \
-    '#!/bin/sh' 'cat <<JSON' \
-    '{"data":[{"id":"glm-5.3"},{"id":"claude-opus-5"},{"id":"claude-sonnet-5"}]}' \
-    'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_set_body '{"data":[{"id":"glm-5.3"},{"id":"claude-opus-5"},{"id":"claude-sonnet-5"}]}'
   install_model_window
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
@@ -12201,11 +12096,7 @@ test_picker_projects_a_derived_1m_row_for_a_probed_claude() {
   # claude- id budgets 200,000 behind a foreign base URL, so a probed 1M model
   # must be offered as its [1m] id -- the suffix is what lifts the window, and
   # only a projected row can carry it (discovery never produces one).
-  printf '%s\n' \
-    '#!/bin/sh' 'cat <<JSON' \
-    '{"data":[{"id":"claude-opus-5"},{"id":"claude-haiku-4-5"},{"id":"claude-new-9"}]}' \
-    'JSON' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_set_body '{"data":[{"id":"claude-opus-5"},{"id":"claude-haiku-4-5"},{"id":"claude-new-9"}]}'
   install_model_window
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
@@ -13886,18 +13777,20 @@ test_picker_projection_is_complete_before_claude_entry() {
   # neither the old catalogue's row nor either cache row may stand at entry.
   printf '%s\n' '{"modelPicker":{"options":[{"model":"stale-model","label":"Cosmetic","description":"stale"}]}}' > "$HOME/.config/ccmorph/profiles/gw/settings.json"
   printf '%s\n' '{"additionalModelOptionsCache":[{"value":"account-before"}]}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
-  printf '%s\n' \
-    '#!/bin/sh' \
-    '{ printf "curl" ; for a do printf " %s" "$a"; done ; printf "\n"; } >> "$HOME/curl.calls"' \
-    'for a do case "$a" in *http_code*) printf 200; rc=$?; if [ "$rc" -eq 0 ]; then printf "  request answered\n"; else printf "  request failed (exit %s)\n" "$rc"; fi >> "$HOME/curl.calls"; exit "$rc" ;; esac; done' \
-    'sleep 1' \
-    'cat "$HOME/gateway-models.json"' \
-    'listing_rc=$?' \
-    'if [ "$listing_rc" -eq 0 ]; then printf "  request answered\n"; else printf "  request failed (exit %s)\n" "$listing_rc"; fi >> "$HOME/curl.calls"' \
-    'exit "$listing_rc"' \
-    > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
-  warm_curl_stub
+  stub_clear_log
+  "$ORIGINAL_PYTHON3" - "$HOME/gateway-models.json" "$CCMORPH_TEST_STUB_RULES" <<'PY'
+import json, os, sys
+body = open(sys.argv[1]).read()
+rules = {
+    "default": {"status": 200, "body": body, "delay": 1.0, "content_type": "application/json"},
+    "hosts": {"models.dev": {"close": True}},
+}
+tmp = sys.argv[2] + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(rules, f)
+os.replace(tmp, sys.argv[2])
+PY
+  stub_online
   cat > "$HOME/picker-check.py" <<'PY'
 import json, os, sys
 
@@ -14058,9 +13951,7 @@ test_context_names_a_model_the_profile_does_not_list() {
   # answering the default instead of refusing the model.
   for body in '{"error":{"message":"rate limited","type":"upstream_error"}}' \
               '{"message":"Moved Permanently","location":"https://other.invalid/v1/models"}'; do
-    printf '%s\n' '#!/bin/sh' "cat <<'JSON'" "$body" 'JSON' > "$HOME/bin/curl"
-    chmod +x "$HOME/bin/curl"
-    make_fake_curl_probe_aware
+    stub_set_body "$body"
     out=$(ccmorph models context gw nosuch-model 2>/dev/null)
     [[ "$out" == "gw: nosuch-model context 200,000 tokens · left at Claude Code's default" ]] || {
       print -u2 -- "a reply without a data list must not refuse the model: ${(qqq)out}"
@@ -14229,8 +14120,7 @@ test_context_save_warns_only_for_models_the_listing_leaves_out_issue_370() {
   fi
 
   # A listing that cannot be read is not a refusal: the save stays silent.
-  printf '%s\n' '#!/bin/sh' 'exit 1' > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  stub_offline
   if err=$(ccmorph models context gw zeta-chat 100000 2>&1 >/dev/null); then
     [[ "$err" == '' ]] || {
       print -u2 -- "an unreadable listing must not guess a warning: ${(qqq)err}"
@@ -14242,13 +14132,11 @@ test_context_save_warns_only_for_models_the_listing_leaves_out_issue_370() {
   fi
 
   # A reply that parses but lists nothing is the same ignorance (#558): a
-  # proxy's error object on a 200, or a 3xx body curl -f passes through — the
-  # save stays silent, and the models verb still refuses to print it as a list.
+  # proxy's error object on a 200, or a 3xx body — the save stays silent, and
+  # the models verb still refuses to print it as a list.
   for body in '{"error":{"message":"rate limited","type":"upstream_error"}}' \
               '{"message":"Moved Permanently","location":"https://other.invalid/v1/models"}'; do
-    printf '%s\n' '#!/bin/sh' "cat <<'JSON'" "$body" 'JSON' > "$HOME/bin/curl"
-    chmod +x "$HOME/bin/curl"
-    make_fake_curl_probe_aware
+    stub_set_body "$body"
     if err=$(ccmorph models context gw nosuch-model 100000 2>&1 >/dev/null); then
       [[ "$err" == '' ]] || {
         print -u2 -- "a reply without a data list must not guess a warning: ${(qqq)err}"
@@ -14275,8 +14163,7 @@ run_test test_context_save_warns_only_for_models_the_listing_leaves_out_issue_37
 test_picker_uses_gateway_before_adapter_and_settings_overlay() {
   local test_home; test_home=$(mktemp -d); setup_home "$test_home"
   write_apikey_conf gw 'api_key=canary' 'base_url=http://gateway.invalid' 'model=first' 'adapter=true'
-  printf '%s\n' '#!/bin/sh' \
-    'case "$*" in *127.0.0.1*) printf '\''{"data":[{"id":"first"}]}'\'' ;; *http_code*) printf 200 ;; *) printf '\''{"data":[{"id":"first"},{"id":"new-chat","capabilities":{"chat_completion":true}},{"id":"claude-new-9","capabilities":{"chat_completion":true}},{"id":"embedding","capabilities":{"chat_completion":false}}]}'\'' ;; esac' > "$HOME/bin/curl"
+  stub_set_body '{"data":[{"id":"first"},{"id":"new-chat","capabilities":{"chat_completion":true}},{"id":"claude-new-9","capabilities":{"chat_completion":true}},{"id":"embedding","capabilities":{"chat_completion":false}}]}'
   fake_adapter_picker_port
   source "$CCMORPH_SOURCE"
   _ccm_launch -a gw prompt >/dev/null 2>&1

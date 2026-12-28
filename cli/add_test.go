@@ -415,8 +415,8 @@ func TestAPIKeyStorageSuffix(t *testing.T) {
 
 // addReceiptFixture is one isolated add: a redirected state root carrying a
 // space and brackets, its own profiles dir, an empty libexec (so no sizing
-// probe follows the save), and a PATH whose first entry holds this test's curl
-// and security doubles — a scratch HOME alone does not isolate a macOS login
+// probe follows the save), and a PATH whose first entry holds this test's
+// security double — a scratch HOME alone does not isolate a macOS login
 // keychain.
 type addReceiptFixture struct {
 	l                *launcher
@@ -443,10 +443,6 @@ func newAddReceiptFixture(t *testing.T, securityBody string) *addReceiptFixture 
 	t.Setenv("TMPDIR", filepath.Join(root, "tmp"))
 	t.Setenv("SECURITY_CALLS", f.calls)
 	t.Setenv("SECURITY_STDIN", f.item)
-	curl := "#!/bin/sh\nprintf '%s\\n' '{\"data\":[]}' '__CCMORPH_STATUS__200'\n"
-	if err := os.WriteFile(filepath.Join(f.bin, "curl"), []byte(curl), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	if securityBody != "" {
 		if err := os.WriteFile(filepath.Join(f.bin, "security"), []byte(securityBody), 0o755); err != nil {
 			t.Fatal(err)

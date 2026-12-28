@@ -4,6 +4,8 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -198,8 +200,12 @@ func TestDoctorTranslatorVerdictUsesTheModelLaunchClassifies(t *testing.T) {
 		{"tier word whose env mapping is set but empty", "opus", "m-other", "", "", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, `{"data":[{"id":"`+tc.mapped+`","supported_endpoints":["/v1/chat/completions"]}]}`)
+			}))
+			t.Cleanup(srv.Close)
 			state := t.TempDir()
-			conf := "type=apikey\nbase_url=https://gw.test\napi_key=test-key\n" +
+			conf := "type=apikey\nbase_url=" + srv.URL + "\napi_key=test-key\n" +
 				"model=" + tc.saved + "\n"
 			if tc.mapping != "" {
 				conf += "model_map={" + tc.mapping + "}\n"
@@ -214,16 +220,8 @@ func TestDoctorTranslatorVerdictUsesTheModelLaunchClassifies(t *testing.T) {
 			// the chat dialect, which no native route serves: only the mapped id
 			// can decide that a translator is needed.
 			bin := t.TempDir()
-			curl := "#!/bin/sh\nprintf '%s\\n' '" +
-				`{"data":[{"id":"` + tc.mapped + `","supported_endpoints":["/v1/chat/completions"]}]}` +
-				"' '__CCMORPH_STATUS__200'\n"
-			for _, exe := range []struct{ name, body string }{
-				{"curl", curl},
-				{"claude", "#!/bin/sh\nexit 0\n"},
-			} {
-				if err := os.WriteFile(filepath.Join(bin, exe.name), []byte(exe.body), 0o755); err != nil {
-					t.Fatal(err)
-				}
+			if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
 			}
 			t.Setenv("PATH", bin+":/usr/bin:/bin")
 			t.Setenv("HOME", t.TempDir())
@@ -267,14 +265,33 @@ func TestDoctorTranslatorVerdictUsesTheModelLaunchClassifies(t *testing.T) {
 // must not apply there (#449).
 func TestDoctorShowsTheEffortSavedForTheModelsSendID(t *testing.T) {
 	for _, tc := range []struct {
-		name, base, want string
+		name, want string
+		native     bool
 	}{
-		{"gateway uses the send id", "https://gw.test", "effective effort: high (profile override for claude-sonnet-4-5[1m])"},
-		{"native route keeps the saved spelling", "https://api.anthropic.com", "effective effort: low (profile default)"},
+		{"gateway uses the send id", "effective effort: high (profile override for claude-sonnet-4-5[1m])", false},
+		{"native route keeps the saved spelling", "effective effort: low (profile default)", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			base := "https://api.anthropic.com"
+			if !tc.native {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					io.WriteString(w, `{"data":[]}`)
+				}))
+				t.Cleanup(srv.Close)
+				base = srv.URL
+			} else {
+				proxy := newStubProxy(t, nil)
+				t.Setenv("HTTPS_PROXY", proxy.URL)
+				t.Setenv("https_proxy", "")
+				t.Setenv("HTTP_PROXY", "")
+				t.Setenv("http_proxy", "")
+				t.Setenv("ALL_PROXY", "")
+				t.Setenv("all_proxy", "")
+				t.Setenv("NO_PROXY", "")
+				t.Setenv("no_proxy", "")
+			}
 			state := t.TempDir()
-			conf := "type=apikey\nbase_url=" + tc.base + "\napi_key=test-key\n" +
+			conf := "type=apikey\nbase_url=" + base + "\napi_key=test-key\n" +
 				"model=claude-sonnet-4-5\n" +
 				"context_window.claude-sonnet-4-5=1000000\n" +
 				"effort=low\n" +
@@ -283,13 +300,8 @@ func TestDoctorShowsTheEffortSavedForTheModelsSendID(t *testing.T) {
 				t.Fatal(err)
 			}
 			bin := t.TempDir()
-			for _, exe := range []struct{ name, body string }{
-				{"curl", "#!/bin/sh\nprintf '%s\\n' '{\"data\":[]}' '__CCMORPH_STATUS__200'\n"},
-				{"claude", "#!/bin/sh\nexit 0\n"},
-			} {
-				if err := os.WriteFile(filepath.Join(bin, exe.name), []byte(exe.body), 0o755); err != nil {
-					t.Fatal(err)
-				}
+			if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
 			}
 			t.Setenv("PATH", bin+":/usr/bin:/bin")
 			t.Setenv("HOME", t.TempDir())
@@ -304,9 +316,13 @@ func TestDoctorShowsTheEffortSavedForTheModelsSendID(t *testing.T) {
 
 // GH-556: doctor keys the effort override by the same send ID as launch.
 func TestDoctorEffortRowUsesResolvedWindowIssue556(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"data":[]}`)
+	}))
+	t.Cleanup(srv.Close)
 	state := t.TempDir()
 	profiles := filepath.Join(state, "profiles")
-	conf := "type=apikey\nbase_url=https://gw.test\napi_key=test-key\n" +
+	conf := "type=apikey\nbase_url=" + srv.URL + "\napi_key=test-key\n" +
 		"model=claude-sonnet-4-5\n" +
 		"context_window.claude-sonnet-4-5=1000000\n" +
 		"effort=low\n" +
@@ -317,7 +333,6 @@ func TestDoctorEffortRowUsesResolvedWindowIssue556(t *testing.T) {
 	bin := t.TempDir()
 	securityLog := filepath.Join(t.TempDir(), "security-calls")
 	for _, exe := range []struct{ name, body string }{
-		{"curl", "#!/bin/sh\nprintf '%s\\n' '{\"data\":[]}' '__CCMORPH_STATUS__200'\n"},
 		{"claude", "#!/bin/sh\nexit 0\n"},
 		// A working Keychain double: if doctor ran the credential migration, it
 		// would answer both calls and leave a trace here.

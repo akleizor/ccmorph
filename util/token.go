@@ -2,13 +2,11 @@ package util
 
 import (
 	"encoding/json"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 
-	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -62,13 +60,9 @@ func storedSignin(home string) (access, refresh string, known bool) {
 
 // ProbeToken is the never-failing check of a Claude OAuth token: the HTTP
 // status of a Bearer-only listing request to Anthropic, "000" when nothing
-// answered. The token reaches curl through its stdin config, never a command
-// line; an x-api-key header is never sent, because the launch that spends this
-// token sends none.
+// answered. The token travels in-process, never on a command line; an
+// x-api-key header is never sent, because the launch that spends this token
+// sends none.
 func ProbeToken(token string) (code string) {
-	body, err := curlBearer(token, []string{"-sS", "--connect-timeout", "2", "--max-time", "5",
-		"-w", `\n` + statusMarker + `%{http_code}`, "-H", "anthropic-version: 2023-06-01",
-		ctxwindow.APIURL("https://api.anthropic.com", "/v1/models?limit=1000")}, io.Discard)
-	_, code = splitProbeAnswer(body, err)
-	return code
+	return probeStatusToken(token)
 }

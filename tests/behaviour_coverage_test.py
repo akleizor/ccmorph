@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from httpstub import StubServer
 from support import HANG_TIMEOUT, path_without
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,13 +64,19 @@ class Box:
                         CCMORPH_BENCHMARKS_OFF="1", CCMORPH_STATE_DIR=str(self.state), CCMORPH_LIB_DIR=str(ROOT / "lib"),
                         PATH=hermetic, LANG='C.UTF-8', LC_ALL='C.UTF-8', NO_COLOR='1')
         # `add` offers a pasted credential to its endpoint before saving it, and
-        # a launch's sizing fetches the models.dev catalogue; point both at a
-        # port nothing owns so the box stays offline and every answer is the
-        # deterministic one (setup_home does the same for the zsh suite).
-        self.env.update(HTTP_PROXY='http://127.0.0.1:1', HTTPS_PROXY='http://127.0.0.1:1',
-                        http_proxy='http://127.0.0.1:1', https_proxy='http://127.0.0.1:1')
-        self.env.pop('NO_PROXY', None)
-        self.env.pop('no_proxy', None)
+        # a launch's sizing fetches the models.dev catalogue: a loopback stub
+        # answers both, so the box stays offline and every answer is the
+        # deterministic one.
+        self.stub = StubServer(connect_refused=True)
+        self.stub.apply(self.env)
+
+    def online(self, rules=None):
+        """Replace the offline stub with one that answers (an empty listing by default)."""
+        self.stub.stop()
+        self.stub = StubServer(rules=rules or {'default': {
+            'status': 200, 'body': '{"data":[]}', 'content_type': 'application/json'}})
+        self.stub.apply(self.env)
+        return self.stub
 
     def conf(self, name, text):
         (self.state / f'{name}.conf').write_text(text)
@@ -104,7 +111,9 @@ class Box:
 
 @pytest.fixture
 def box(tmp_path):
-    return Box(tmp_path)
+    made = Box(tmp_path)
+    yield made
+    made.stub.stop()
 
 
 def test_box_hides_the_hosts_picker_and_bridge(box):
@@ -501,9 +510,14 @@ def test_add_reports_the_actual_conf_path_gh_1085(tmp_path):
     the exact redirected conf path, in plaintext. The key reaches the file and
     nowhere else."""
     box = Box(tmp_path, 'state [redirected]')
-    curl = box.home / 'bin/curl'
-    curl.write_text("#!/bin/sh\nprintf '%s\\n' '{\"data\":[]}' '__CCMORPH_STATUS__200'\n")
-    curl.chmod(0o755)
+    box.online()
+    try:
+        _add_reports_the_actual_conf_path(box)
+    finally:
+        box.stub.stop()
+
+
+def _add_reports_the_actual_conf_path(box):
     key = 'add1085-canary-key'
     out = box.run('add', 'work', answer='3\nanthropic\n' + key + '\n')
     assert out.returncode == 0, out.stderr
@@ -521,21 +535,20 @@ def test_add_reports_the_actual_conf_path_gh_1085(tmp_path):
 # profile with only a dim note. The four answers below pin the actual contract:
 # a 2xx accepts and saves, 401 refuses and saves nothing, and 403 or silence
 # saves unchecked and says so.
-@pytest.mark.parametrize('body,row,rc,saved,accepted', [
-    ("printf '%s\\n' '{\"data\":[]}' '__CCMORPH_STATUS__200'\n",
+@pytest.mark.parametrize('rules,row,rc,saved,accepted', [
+    ({'default': {'status': 200, 'body': '{"data":[]}', 'content_type': 'application/json'}},
      'accepted the API key (HTTP 200)', 0, True, True),
-    ("printf '%s\\n' '' '__CCMORPH_STATUS__401'\n",
+    ({'default': {'status': 401, 'body': ''}},
      'rejected the API key (HTTP 401)', 1, False, False),
-    ("printf '%s\\n' '' '__CCMORPH_STATUS__403'\n",
+    ({'default': {'status': 403, 'body': ''}},
      'listing not allowed (HTTP 403) — the key was not checked', 0, True, False),
-    ('exit 28\n', 'did not answer, so the API key was not checked', 0, True, False),
+    ({'default': {'status': 200, 'body': ''}, 'connect_status': 502},
+     'did not answer, so the API key was not checked', 0, True, False),
 ], ids=['accepted', 'rejected', 'listing-not-allowed', 'no-answer'])
-def test_add_endpoint_verdict_controls_the_save_gh_1085(box, body, row, rc, saved, accepted):
+def test_add_endpoint_verdict_controls_the_save_gh_1085(box, rules, row, rc, saved, accepted):
     """The 401 case is followed by EOF at the re-ask, so the add ends without a
     profile: a refusal is never a save, and no answer is a save said aloud."""
-    curl = box.home / 'bin/curl'
-    curl.write_text('#!/bin/sh\n' + body)
-    curl.chmod(0o755)
+    box.online(rules)
     key = 'add1085-endpoint-key'
     out = box.run('add', 'demo', answer='3\nanthropic\n' + key + '\n')
     assert out.returncode == rc, out.stdout + out.stderr
@@ -886,14 +899,7 @@ def test_add_prompts_name_formats_and_reject_bad_endpoints_gh_1210(box):
     prompt names the complete key and its service, and a malformed nonblank
     Custom endpoint is refused at its own question, before a key is asked for,
     probed, or saved."""
-    calls = box.home / 'curl.calls'
-    curl = box.home / 'bin/curl'
-    curl.write_text(
-        '#!/bin/sh\n'
-        'printf "%s\\n" "$*" >> "$CURL_CALLS"\n'
-        "printf '%s\\n' '{\"data\":[]}' '__CCMORPH_STATUS__200'\n")
-    curl.chmod(0o755)
-    box.env['CURL_CALLS'] = str(calls)
+    calls = box.online()
 
     # A malformed token is refused at the prompt; both attempts carry the
     # expected prefix and neither echoes the value.
@@ -926,13 +932,23 @@ def test_add_prompts_name_formats_and_reject_bad_endpoints_gh_1210(box):
     # a probe, or a conf. The line after it is a credential-shaped canary the
     # wizard must never echo.
     refusal = 'endpoint must be an http:// or https:// URL with a host (or leave blank for api.anthropic.com)'
+    # The preset adds above spawned background sizing probes; let their
+    # requests settle so none lands in the log this check reads.
+    quiet = time.time() + HANG_TIMEOUT
+    seen = len(calls.requests())
+    while time.time() < quiet:
+        time.sleep(0.2)
+        now = len(calls.requests())
+        if now == seen:
+            break
+        seen = now
+    calls.clear()
     for i, endpoint in enumerate((
             'http://', 'https://', 'gateway.invalid', 'ftp://gateway.invalid',
             'http://gateway invalid.example', 'http://:8080',
             'https://gw.invalid:99999', 'http://gw.invalid:0')):
         name = f'bad{i}'
         canary = f'endpoint-canary-{i}'
-        calls.unlink(missing_ok=True)
         done = box.run('add', name, answer='3\ncustom\n' + endpoint + '\n' + canary + '\n')
         asked = done.stdout + done.stderr
         assert done.returncode != 0, asked
@@ -941,14 +957,14 @@ def test_add_prompts_name_formats_and_reject_bad_endpoints_gh_1210(box):
         assert 'Added' not in done.stdout, asked
         assert canary not in asked, asked
         assert not (box.state / f'{name}.conf').exists()
-        assert not calls.exists(), 'a refused endpoint was probed'
+        assert calls.requests() == [], 'a refused endpoint was probed'
 
     # A correction on the same add: one bad answer, then a valid credential-
     # bearing URL and a key. One probe, the URL saved exactly as typed, and
     # no login or query in the output.
     canary = 'endpoint-canary-1210'
     endpoint = f'https://user:{canary}@gw.example.invalid/v1?key={canary}'
-    calls.unlink(missing_ok=True)
+    calls.clear()
     fixed = box.run('add', 'fixed', answer='3\ncustom\nhttp://\n' + endpoint + '\nfix-key\n')
     assert fixed.returncode == 0, fixed.stdout + fixed.stderr
     assert fixed.stdout.count('Added fixed') == 1, fixed.stdout
@@ -956,7 +972,7 @@ def test_add_prompts_name_formats_and_reject_bad_endpoints_gh_1210(box):
     conf = (box.state / 'fixed.conf').read_text()
     assert f'base_url={endpoint}\n' in conf, conf
     assert 'fix-key' in conf
-    assert len(calls.read_text().splitlines()) == 1, calls.read_text()
+    assert len(calls.requests()) == 1, calls.requests()
     assert ('Paste the complete API key, hidden, for https://gw.example.invalid/v1 (profile fixed): '
             in fixed.stderr), fixed.stderr
 

@@ -26,6 +26,7 @@ import tempfile
 import fake_adapter
 import pytest
 
+from httpstub import StubServer
 from support import HANG_TIMEOUT, wait_until
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,7 +49,9 @@ GH433_SNAPSHOT = ROOT / 'tests/fixtures/gh433_launch_snapshot.json'
 # the caller's passwd entry, and the directory this host keeps its temporaries in.
 # Nothing else may move between two runs of the same tree, or the golden stops
 # pinning the launch and starts pinning the machine.
-GH433_VOLATILE = ('PWD', 'OLDPWD', 'SHLVL', '_', 'TMPDIR', 'LOGNAME')
+GH433_VOLATILE = ('PWD', 'OLDPWD', 'SHLVL', '_', 'TMPDIR', 'LOGNAME',
+                'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy',
+                'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS')
 # And the one value the launcher mints fresh on every launch. It cannot be
 # compared -- it is a new id each time -- so the golden pins that the launch sets
 # the key, and nothing about what it set it to.
@@ -113,9 +116,8 @@ class Launch:
         self.state.mkdir(parents=True)
         (home / 'bin').mkdir()
         (home / '.claude').mkdir()
-        for name, body in (('claude', CLAUDE), ('curl', CURL)):
-            (home / 'bin' / name).write_text(body)
-            (home / 'bin' / name).chmod(0o755)
+        (home / 'bin' / 'claude').write_text(CLAUDE)
+        (home / 'bin' / 'claude').chmod(0o755)
         for name in LIB_FILES:
             (self.state / name).parent.mkdir(exist_ok=True)
             shutil.copy(ROOT / name, self.state / name)
@@ -132,6 +134,15 @@ class Launch:
                     'LANG': 'C.UTF-8', 'XDG_CONFIG_HOME': str(home / '.config'),
                     'TMPDIR': tempfile.gettempdir(),
                     'CCMORPH_STATE_DIR': str(self.state), 'CCMORPH_LIB_DIR': str(self.state / 'lib')}
+        # A loopback proxy serves https://gw.invalid: the reach and listing
+        # probes are real HTTP through it, and the stub answers an empty listing.
+        # The stub answers the reach probe 200 and the listing 404: the gateway
+        # reports no models, as the old stub's empty answer did.
+        self.stub = StubServer(rules={
+            'default': {'status': 200, 'body': '{"data":[]}'},
+            'paths': [{'host': 'gw.invalid', 'prefix': '/v1/models', 'status': 404, 'body': '{}'}],
+        })
+        self.stub.apply(self.env)
         assert shutil.which('zsh', path=self.env['PATH']), f'no zsh on {self.env["PATH"]}'
         self.last = None
 
@@ -162,6 +173,7 @@ class Launch:
 def launch(tmp_path):
     made = Launch(tmp_path)
     yield made
+    made.stub.stop()
     # The launch leaves its adapter stub detached, and `--parent-pid` only
     # reaches it while the launcher's number stays dead (#347). The stub records
     # what it started as; this kills that exact pid.

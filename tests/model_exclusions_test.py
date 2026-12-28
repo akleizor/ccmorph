@@ -4,12 +4,25 @@ import os
 from pathlib import Path
 import subprocess
 
+from httpstub import StubServer
 from support import HANG_TIMEOUT, stdin_a_terminal
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def project(tmp_path, served, excluded='blocked', *, offline=False, cached=None, current=None):
+    rules = {'default': {'status': 200, 'body': json.dumps({'data': [{'id': m} for m in served]}),
+                         'content_type': 'application/json'}}
+    if offline:
+        rules = {'default': {'status': 500, 'body': ''}}
+    stub = StubServer(rules=rules)
+    try:
+        return _project(tmp_path, stub, excluded, cached=cached, current=current)
+    finally:
+        stub.stop()
+
+
+def _project(tmp_path, stub, excluded, *, cached=None, current=None):
     state = tmp_path / 'state'
     home = state / 'profiles/demo'
     home.mkdir(parents=True, exist_ok=True)
@@ -22,11 +35,9 @@ def project(tmp_path, served, excluded='blocked', *, offline=False, cached=None,
     settings = {'model': 'blocked', 'availableModels': current or ['blocked', 'allowed', 'opus'],
                 'permissions': {'deny': ['Bash(rm *)']}, 'modelPicker': {'options': rows}}
     (home / 'settings.json').write_text(json.dumps(settings))
-    env = {**os.environ, 'HOME': str(tmp_path), 'CCMORPH_STATE_DIR': str(state),
-           'CCMORPH_LIB_DIR': str(ROOT / "lib"), 'LISTING': json.dumps({'data': [{'id': m} for m in served]}),
-           'OFFLINE': '1' if offline else '0'}
+    env = stub.apply({**os.environ, 'HOME': str(tmp_path), 'CCMORPH_STATE_DIR': str(state),
+                      'CCMORPH_LIB_DIR': str(ROOT / "lib")})
     script = '''source "$1"
-mkdir -p "$HOME/fakebin" && printf '%s\\n' '#!/bin/sh' '[ "$OFFLINE" = 1 ] && exit 22' 'printf "%s" "$LISTING"' > "$HOME/fakebin/curl" && chmod +x "$HOME/fakebin/curl" && export PATH="$HOME/fakebin:$PATH"
 ccmorph _env demo >/dev/null || exit
 _ccm_project_picker demo https://example.invalid synthetic blocked Test
 '''
@@ -96,13 +107,24 @@ def test_cli_pickers_filter_but_catalogue_stays_unfiltered(tmp_path):
     fzf = bindir / 'fzf'
     fzf.write_text('#!/usr/bin/env python3\nimport sys\nsys.stdout.write(sys.stdin.read())\n')
     fzf.chmod(0o755)
-    # `ccmorph models` fetches in the core, which runs curl: serve the listing there.
-    curl = bindir / 'curl'
-    curl.write_text('#!/bin/sh\ncat >/dev/null\nprintf \'%s\\n\' "$LISTING"\n')
-    curl.chmod(0o755)
-    env = {**os.environ, 'HOME': str(tmp_path), 'CCMORPH_STATE_DIR': str(tmp_path / 'state'),
-           'CCMORPH_LIB_DIR': str(ROOT / "lib"), 'PATH': str(bindir) + ':' + os.environ['PATH'],
-           'LISTING': json.dumps({'data': [{'id': m, 'owned_by': 'test'} for m in ids]})}
+    # `ccmorph models` asks the profile's endpoint; a loopback stub serves it.
+    stub = StubServer(rules={'default': {
+        'status': 200,
+        'body': json.dumps({'data': [{'id': m, 'owned_by': 'test'} for m in ids]}),
+        'content_type': 'application/json'}})
+    try:
+        conf = tmp_path / 'state/demo.conf'
+        conf.write_text(conf.read_text().replace('https://example.invalid', stub.url))
+        env = stub.apply({**os.environ, 'HOME': str(tmp_path),
+                          'CCMORPH_STATE_DIR': str(tmp_path / 'state'),
+                          'CCMORPH_LIB_DIR': str(ROOT / "lib"),
+                          'PATH': str(bindir) + ':' + os.environ['PATH']})
+        _catalogue_checks(tmp_path, env, ids, settings)
+    finally:
+        stub.stop()
+
+
+def _catalogue_checks(tmp_path, env, ids, settings):
     script = '''source "$1"
 ccmorph _ui pick model demo
 ccmorph _menu demo
