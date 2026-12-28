@@ -22,41 +22,41 @@ func grid(w int, label, value string) {
 
 // inspect is `ccmorph inspect [profile|-i]`: what a profile launches as, each
 // value named with its source.
-func (l *launcher) inspect(args []string) int {
-	active := l.active()
+func (flow *verbFlow) inspect(args []string) int {
+	active := flow.active()
 	name := active
 	if len(args) > 0 {
 		name = args[0]
 	}
-	if !l.requireProfile(&name, "inspect") {
+	if !flow.requireProfile(&name, "inspect") {
 		return 1
 	}
 	// The zsh read the conf alone and validated nothing: inspect is the
 	// read-only view a broken profile is diagnosed from, so it must show the
 	// conf `list` shows. Validation stays at launch and hop.
-	f, ok := l.readRaw(name)
+	f, ok := flow.l.readRaw(name)
 	if !ok {
 		return 1
 	}
-	printInspectHeader(l, name, active, f)
-	model, ok := printInspectDefaults(l, name, f)
-	if !ok || !printInspectWindow(l, name, model, f) {
+	printInspectHeader(flow.l, name, active, f)
+	model, ok := printInspectDefaults(flow.l, name, f)
+	if !ok || !printInspectWindow(flow.l, name, model, f) {
 		return 1
 	}
-	printInspectLaunch(l, model, f)
+	printInspectLaunch(flow.l, model, f)
 	return 0
 }
 
 func printInspectHeader(l *launcher, name, active string, f map[string]string) {
 	typ, base, tag := f["type"], f["base_url"], f["tag"]
-	head := l.bold + name + l.reset + "  " + l.dim + profile.KindLabel(typ, f["provider"])
+	head := l.colors.bold + name + l.colors.reset + "  " + l.colors.dim + profile.KindLabel(typ, f["provider"])
 	if tag != "" {
 		head += " · " + tag
 	}
 	if name == active {
 		head += " · default profile"
 	}
-	fmt.Println(head + l.reset)
+	fmt.Println(head + l.colors.reset)
 	fmt.Println()
 	if base != "" {
 		// Masked like every other line that names the endpoint (GH-1038);
@@ -84,16 +84,16 @@ func printInspectDefaults(l *launcher, name string, f map[string]string) (string
 	}
 	from := ""
 	if model != "" {
-		from = l.modelOrigin(name) // #862: this profile's, or ~/.claude/settings.json's
+		from = l.verbs().modelOrigin(name) // #862: this profile's, or ~/.claude/settings.json's
 	}
 	if model != "" {
-		grid(10, "model", model+"  "+l.dim+from+l.reset)
+		grid(10, "model", model+"  "+l.colors.dim+from+l.colors.reset)
 	} else if ops.Maskable(typ, base) {
 		// A gateway with no saved model is asked which one at every launch —
 		// the picker opens on a plain run too, so Claude Code never chooses (#360).
-		grid(10, "model", l.dim+"— none saved; "+unsavedModelWords(typ, base)+l.reset)
+		grid(10, "model", l.colors.dim+"— none saved; "+unsavedModelWords(typ, base)+l.colors.reset)
 	} else {
-		grid(10, "model", l.dim+"— "+unsavedModelWords(typ, base)+l.reset)
+		grid(10, "model", l.colors.dim+"— "+unsavedModelWords(typ, base)+l.colors.reset)
 	}
 
 	effort, rc := l.configStore("get", name, "effort")
@@ -101,9 +101,9 @@ func printInspectDefaults(l *launcher, name string, f map[string]string) (string
 		return "", false
 	}
 	if effort != "" {
-		grid(10, "effort", effort+"  "+l.dim+"profile default"+l.reset)
+		grid(10, "effort", effort+"  "+l.colors.dim+"profile default"+l.colors.reset)
 	} else {
-		grid(10, "effort", l.dim+"— "+unsavedEffortWords+l.reset)
+		grid(10, "effort", l.colors.dim+"— "+unsavedEffortWords+l.colors.reset)
 	}
 	if ms, rc := l.configStore("model-settings", name, ""); rc == 0 {
 		for _, r := range store.EffortRows(ms) {
@@ -113,7 +113,7 @@ func printInspectDefaults(l *launcher, name string, f map[string]string) (string
 
 	// The picker's exclusions, read where a session that misbehaves is diagnosed (#862).
 	if ex := f["excluded_models"]; ex != "" {
-		grid(10, "excluded", strings.ReplaceAll(ex, ",", ", ")+"  "+l.dim+"excluded_models — left out of every model picker"+l.reset)
+		grid(10, "excluded", strings.ReplaceAll(ex, ",", ", ")+"  "+l.colors.dim+"excluded_models — left out of every model picker"+l.colors.reset)
 	}
 	return model, true
 }
@@ -131,19 +131,19 @@ func printInspectWindow(l *launcher, name, model string, f map[string]string) bo
 	// is the window this line shows, named by its key: the count `ccmorph
 	// context` answers (#372).
 	if !manual {
-		rec := l.modelWindow(name, model)
+		rec := l.runner().modelWindow(name, model)
 		if !rec.Unprobed {
 			n, source = rec.Window, windowLabel(rec)
 		}
 	}
 	if n > 0 {
-		pct, ok := l.effectivePct(name, f["env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"])
+		pct, ok := l.verbs().effectivePct(name, f["env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"])
 		if !ok {
 			return false
 		}
-		grid(10, "window", ctxwindow.Commas(n)+"  "+l.dim+source+" · compaction target "+pct+"%"+l.reset)
+		grid(10, "window", ctxwindow.Commas(n)+"  "+l.colors.dim+source+" · compaction target "+pct+"%"+l.colors.reset)
 	} else {
-		grid(10, "window", l.dim+"unknown · compacts early to stay safe"+l.reset)
+		grid(10, "window", l.colors.dim+"unknown · compacts early to stay safe"+l.colors.reset)
 	}
 	return true
 }
@@ -158,7 +158,7 @@ func printInspectLaunch(l *launcher, model string, f map[string]string) {
 	// The one promise only this option makes, and no other row names: the
 	// session's history does not outlive it (#292).
 	if f["private"] == "1" {
-		grid(10, "history", "deleted when the session ends  "+l.dim+"private=1"+l.reset)
+		grid(10, "history", "deleted when the session ends  "+l.colors.dim+"private=1"+l.colors.reset)
 	}
 	if prep := f["prepare_cmd"]; prep != "" {
 		grid(10, "prepare", prep)
@@ -173,13 +173,13 @@ func printInspectLaunch(l *launcher, model string, f map[string]string) {
 	maskOn, maskBad := ops.MaskOn(maskVal)
 	switch {
 	case maskable && maskOn:
-		grid(10, "masking", "on  "+l.dim+"— secrets reach the endpoint as placeholders"+l.reset)
+		grid(10, "masking", "on  "+l.colors.dim+"— secrets reach the endpoint as placeholders"+l.colors.reset)
 	case maskable && maskBad:
-		grid(10, "masking", "env.CCMORPH_MASK="+maskVal+"  "+l.dim+"— a launch refuses this value (must be 1 or 0)"+l.reset)
+		grid(10, "masking", "env.CCMORPH_MASK="+maskVal+"  "+l.colors.dim+"— a launch refuses this value (must be 1 or 0)"+l.colors.reset)
 	case maskable:
-		grid(10, "masking", "off  "+l.dim+"— secrets reach the endpoint as they are; env.CCMORPH_MASK=1 sends them as placeholders"+l.reset)
+		grid(10, "masking", "off  "+l.colors.dim+"— secrets reach the endpoint as they are; env.CCMORPH_MASK=1 sends them as placeholders"+l.colors.reset)
 	case maskOn:
-		grid(10, "masking", "env.CCMORPH_MASK="+maskVal+"  "+l.dim+"— not available on this route, nothing is masked"+l.reset)
+		grid(10, "masking", "env.CCMORPH_MASK="+maskVal+"  "+l.colors.dim+"— not available on this route, nothing is masked"+l.colors.reset)
 	default:
 		grid(10, "masking", "not available on this route")
 	}
@@ -188,18 +188,18 @@ func printInspectLaunch(l *launcher, model string, f map[string]string) {
 	// ANTHROPIC_MODEL), so the line names it whatever the type, as the model
 	// row above does (#389).
 	if model != "" {
-		fmt.Println("  " + l.dim + "launches as" + l.reset + "  claude --model " + model)
+		fmt.Println("  " + l.colors.dim + "launches as" + l.colors.reset + "  claude --model " + model)
 	} else {
 		// The same words the model row above reads (#381): what a launch of
 		// this profile does with no model saved.
-		fmt.Println("  " + l.dim + "launches as" + l.reset + "  claude " + l.dim + "(" + unsavedModelWords(typ, base) + ")" + l.reset)
+		fmt.Println("  " + l.colors.dim + "launches as" + l.colors.reset + "  claude " + l.colors.dim + "(" + unsavedModelWords(typ, base) + ")" + l.colors.reset)
 	}
 }
 
 // effectivePct is _ccm_effective_compaction_percent.
-func (l *launcher) effectivePct(name, conf string) (string, bool) {
-	if v, ok := ops.EffectivePct(conf, l.settingsSources(name)); ok {
+func (flow *verbFlow) effectivePct(name, conf string) (string, bool) {
+	if v, ok := ops.EffectivePct(conf, flow.l.settingsSources(name)); ok {
 		return v, true
 	}
-	return l.compactionPercent()
+	return flow.l.ctx().compactionPercent()
 }

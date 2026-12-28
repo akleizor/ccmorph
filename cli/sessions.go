@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -54,23 +55,52 @@ type claudeSessionFile struct {
 // LiveSession is one running interactive Claude Code session owned by a ccmorph
 // launcher, emitted by `ccmorph sessions --json`.
 type LiveSession struct {
-	SessionID       string   `json:"session_id"`
-	RelayID         string   `json:"relay_id,omitempty"`
-	RelayPID        int      `json:"relay_pid"`
-	ClaudePID       int      `json:"claude_pid"`
-	Profile         string   `json:"profile"`
-	Version         string   `json:"version,omitempty"`
-	Binary          string   `json:"binary,omitempty"`
-	Outdated        bool     `json:"outdated"`
-	CanReload       bool     `json:"can_reload"`
-	Private         bool     `json:"private"`
-	CWD             string   `json:"cwd,omitempty"`
-	Name            string   `json:"name,omitempty"`
-	Status          string   `json:"status,omitempty"`
-	StatusUpdatedAt int64    `json:"status_updated_at,omitempty"`
-	ClaudeVersion   string   `json:"claude_version,omitempty"`
-	Flags           []string `json:"flags,omitempty"`
-	StartedAt       int64    `json:"started_at,omitempty"`
+	SessionID string         `json:"session_id"`
+	RelayID   string         `json:"relay_id,omitempty"`
+	RelayPID  int            `json:"relay_pid"`
+	ClaudePID int            `json:"claude_pid"`
+	Profile   string         `json:"profile"`
+	Version   string         `json:"version,omitempty"`
+	Binary    string         `json:"binary,omitempty"`
+	Outdated  bool           `json:"outdated"`
+	CanReload bool           `json:"can_reload"`
+	Private   bool           `json:"private"`
+	CWD       string         `json:"cwd,omitempty"`
+	Flags     []string       `json:"flags,omitempty"`
+	StartedAt int64          `json:"started_at,omitempty"`
+	Details   SessionDetails `json:"-"`
+}
+
+// SessionDetails comes from Claude Code's live session metadata.
+type SessionDetails struct {
+	Name            string `json:"name,omitempty"`
+	Status          string `json:"status,omitempty"`
+	StatusUpdatedAt int64  `json:"status_updated_at,omitempty"`
+	ClaudeVersion   string `json:"claude_version,omitempty"`
+}
+
+// Keep the CLI JSON flat even though Claude's metadata is grouped in Go.
+type liveSessionFields LiveSession
+
+type liveSessionJSON struct {
+	*liveSessionFields
+	SessionDetails
+}
+
+func (s LiveSession) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	// Let the outer encoder decide whether to escape HTML.
+	enc.SetEscapeHTML(false)
+	err := enc.Encode(liveSessionJSON{liveSessionFields: (*liveSessionFields)(&s), SessionDetails: s.Details})
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), err
+}
+
+func (s *LiveSession) UnmarshalJSON(data []byte) error {
+	wire := liveSessionJSON{liveSessionFields: (*liveSessionFields)(s), SessionDetails: s.Details}
+	err := json.Unmarshal(data, &wire)
+	s.Details = wire.SessionDetails
+	return err
 }
 
 // DaemonStatus is the single ccmorph daemon's identity as `ccmorph sessions`
@@ -121,15 +151,15 @@ func defaultResolveExecBin() (string, error) {
 	return "", fmt.Errorf("cannot locate ccmorph executable")
 }
 
-func (l *launcher) sessionsDir() string {
-	return filepath.Join(l.dir, "sessions")
+func (flow *verbFlow) sessionsDir() string {
+	return filepath.Join(flow.l.dir, "sessions")
 }
 
-func (l *launcher) sessionRecordPath(relayID string) string {
-	return filepath.Join(l.sessionsDir(), relayID+".json")
+func (flow *verbFlow) sessionRecordPath(relayID string) string {
+	return filepath.Join(flow.sessionsDir(), relayID+".json")
 }
 
-func (l *launcher) writeSessionRecord(rec sessionRecord) string {
+func (flow *verbFlow) writeSessionRecord(rec sessionRecord) string {
 	if rec.RelayID == "" || rec.ClaudePID <= 0 {
 		return ""
 	}
@@ -137,7 +167,7 @@ func (l *launcher) writeSessionRecord(rec sessionRecord) string {
 	if err != nil {
 		return ""
 	}
-	path := l.sessionRecordPath(rec.RelayID)
+	path := flow.sessionRecordPath(rec.RelayID)
 	if err := paths.AtomicWrite(paths.WriteIn{
 		Path:  path,
 		Temp:  ".session-*.tmp",
@@ -175,9 +205,9 @@ func versionFromCommand(args string) string {
 	return ""
 }
 
-func (l *launcher) currentCorePath() string {
-	if l.libexec != "" {
-		core := filepath.Join(l.libexec, "ccmorph-core")
+func (flow *verbFlow) currentCorePath() string {
+	if flow.l.libexec != "" {
+		core := filepath.Join(flow.l.libexec, "ccmorph-core")
 		if _, err := os.Stat(core); err == nil {
 			if real, err := filepath.EvalSymlinks(core); err == nil {
 				return real
@@ -188,14 +218,14 @@ func (l *launcher) currentCorePath() string {
 	return currentExecPath()
 }
 
-func (l *launcher) discoverSessions() SessionsReport {
-	curBin := l.currentCorePath()
+func (flow *verbFlow) discoverSessions() SessionsReport {
+	curBin := flow.currentCorePath()
 	report := SessionsReport{
-		CurrentVersion: l.version,
+		CurrentVersion: flow.l.version,
 		CurrentBinary:  curBin,
 		Sessions:       []LiveSession{},
 	}
-	if h, err := probeDaemon(daemonclient.DaemonSocketPath(l.dir)); err == nil {
+	if h, err := probeDaemon(daemonclient.DaemonSocketPath(flow.l.dir)); err == nil {
 		report.Daemon = DaemonStatus{
 			Running:  true,
 			PID:      h.PID,
@@ -208,8 +238,8 @@ func (l *launcher) discoverSessions() SessionsReport {
 	seenClaude := map[int]bool{}
 
 	// Registry records take precedence over legacy session files.
-	report.Sessions = appendRegisteredSessions(l, report.Sessions, table, seenClaude, curBin)
-	report.Sessions = appendLegacySessions(l, report.Sessions, table, seenClaude)
+	report.Sessions = appendRegisteredSessions(flow.l, report.Sessions, table, seenClaude, curBin)
+	report.Sessions = appendLegacySessions(flow.l, report.Sessions, table, seenClaude)
 
 	sort.Slice(report.Sessions, func(i, j int) bool {
 		if report.Sessions[i].StartedAt != report.Sessions[j].StartedAt {
@@ -221,7 +251,7 @@ func (l *launcher) discoverSessions() SessionsReport {
 }
 
 func appendRegisteredSessions(l *launcher, sessions []LiveSession, table ops.ProcTable, seenClaude map[int]bool, curBin string) []LiveSession {
-	entries, err := os.ReadDir(l.sessionsDir())
+	entries, err := os.ReadDir(l.verbs().sessionsDir())
 	if err != nil {
 		return sessions
 	}
@@ -229,7 +259,7 @@ func appendRegisteredSessions(l *launcher, sessions []LiveSession, table ops.Pro
 		if !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		path := filepath.Join(l.sessionsDir(), e.Name())
+		path := filepath.Join(l.verbs().sessionsDir(), e.Name())
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			continue
@@ -267,10 +297,10 @@ func appendRegisteredSessions(l *launcher, sessions []LiveSession, table ops.Pro
 			if cs.CWD != "" {
 				sess.CWD = cs.CWD
 			}
-			sess.Name = cs.Name
-			sess.Status = cs.Status
-			sess.StatusUpdatedAt = cs.StatusUpdatedAt
-			sess.ClaudeVersion = cs.Version
+			sess.Details.Name = cs.Name
+			sess.Details.Status = cs.Status
+			sess.Details.StatusUpdatedAt = cs.StatusUpdatedAt
+			sess.Details.ClaudeVersion = cs.Version
 			if sess.StartedAt == 0 && cs.StartedAt > 0 {
 				sess.StartedAt = cs.StartedAt / 1000
 			}
@@ -328,20 +358,17 @@ func appendLegacySessions(l *launcher, sessions []LiveSession, table ops.ProcTab
 			}
 			ver := versionFromCommand(relayArgs)
 			sess := LiveSession{
-				SessionID:       cs.SessionID,
-				RelayPID:        relayPID,
-				ClaudePID:       pid,
-				Profile:         prof,
-				Version:         ver,
-				Outdated:        true,
-				CanReload:       false,
-				Private:         privateViewProfile(root.dir) != "",
-				CWD:             cs.CWD,
-				Name:            cs.Name,
-				Status:          cs.Status,
-				StatusUpdatedAt: cs.StatusUpdatedAt,
-				ClaudeVersion:   cs.Version,
-				StartedAt:       cs.StartedAt / 1000,
+				SessionID: cs.SessionID,
+				RelayPID:  relayPID,
+				ClaudePID: pid,
+				Profile:   prof,
+				Version:   ver,
+				Outdated:  true,
+				CanReload: false,
+				Private:   privateViewProfile(root.dir) != "",
+				CWD:       cs.CWD,
+				Details:   SessionDetails{Name: cs.Name, Status: cs.Status, StatusUpdatedAt: cs.StatusUpdatedAt, ClaudeVersion: cs.Version},
+				StartedAt: cs.StartedAt / 1000,
 			}
 			sessions = append(sessions, sess)
 		}
@@ -364,18 +391,18 @@ func isSessionOutdated(ver, bin, curVer, curBin string, canReload bool) bool {
 
 // sessions is `ccmorph sessions [--json]`: atomic read-only query of live
 // ccmorph-launched Claude Code sessions.
-func (l *launcher) sessions(args []string) int {
+func (flow *verbFlow) sessions(args []string) int {
 	asJSON := false
 	for _, a := range args {
 		if a == "--json" {
 			asJSON = true
 			continue
 		}
-		l.err("unknown option '" + a + "'")
-		l.err("usage: " + usageLine("sessions"))
+		flow.l.err("unknown option '" + a + "'")
+		flow.l.err("usage: " + usageLine("sessions"))
 		return 2
 	}
-	report := l.discoverSessions()
+	report := flow.discoverSessions()
 	if asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetEscapeHTML(false)
@@ -394,7 +421,7 @@ func (l *launcher) sessions(args []string) int {
 		fmt.Println(line)
 	}
 	if len(report.Sessions) == 0 {
-		fmt.Println(l.dim + "No running ccmorph sessions." + l.reset)
+		fmt.Println(flow.l.colors.dim + "No running ccmorph sessions." + flow.l.colors.reset)
 		return 0
 	}
 	for _, s := range report.Sessions {
@@ -409,11 +436,11 @@ func (l *launcher) sessions(args []string) int {
 		if s.Outdated {
 			ver += " (outdated)"
 		}
-		status := s.Status
+		status := s.Details.Status
 		if status == "" {
 			status = "unknown"
 		}
-		label := s.Name
+		label := s.Details.Name
 		if label == "" {
 			label = paths.SpelledFromHome(s.CWD)
 		}
@@ -428,7 +455,7 @@ func (l *launcher) sessions(args []string) int {
 
 // reload is `ccmorph reload <session-id|relay-id> [--if-idle] [--json]`:
 // atomic single-session reload. It never loops over multiple sessions.
-func (l *launcher) reload(args []string) int {
+func (flow *verbFlow) reload(args []string) int {
 	var target string
 	ifIdle := false
 	asJSON := false
@@ -440,29 +467,29 @@ func (l *launcher) reload(args []string) int {
 			asJSON = true
 		default:
 			if strings.HasPrefix(a, "-") {
-				l.err("unknown option '" + a + "'")
-				l.err("usage: " + usageLine("reload"))
+				flow.l.err("unknown option '" + a + "'")
+				flow.l.err("usage: " + usageLine("reload"))
 				return 2
 			}
 			if target != "" {
-				return l.extraArg("reload", a)
+				return flow.l.extraArg("reload", a)
 			}
 			target = a
 		}
 	}
 	if target == "" {
-		l.err("usage: " + usageLine("reload"))
+		flow.l.err("usage: " + usageLine("reload"))
 		return 2
 	}
 
-	match := reloadTarget(l, target, ifIdle)
+	match := reloadTarget(flow.l, target, ifIdle)
 	if match == nil {
 		return 1
 	}
 
 	signal := "profile=" + match.Profile + "\nsession=" + match.SessionID
-	if model, effort, ok := l.sessionState(match.SessionID); ok {
-		if match.Profile == "" || l.modelKnown(match.Profile, model) != 1 {
+	if model, effort, ok := flow.l.runner().sessionState(match.SessionID); ok {
+		if match.Profile == "" || flow.l.runner().modelKnown(match.Profile, model) != 1 {
 			signal += "\nmodel=" + model
 		}
 		signal += "\neffort=" + effort
@@ -471,19 +498,19 @@ func (l *launcher) reload(args []string) int {
 
 	// Re-verify process ancestry right before writing the relay file and signalling.
 	if !ops.IsRelayChild(ops.ProcessTable(), match.RelayPID, match.ClaudePID) {
-		l.err("session '" + target + "' ended before reload started")
+		flow.l.err("session '" + target + "' ended before reload started")
 		return 1
 	}
-	relayFile := filepath.Join(l.dir, ".reswitch."+match.RelayID)
+	relayFile := filepath.Join(flow.l.dir, ".reswitch."+match.RelayID)
 	if atomicWrite(relayFile, signal+"\n") != nil {
-		l.log("reload FAILED to write relay session=" + match.SessionID + " relay_id=" + match.RelayID)
-		l.err("could not queue reload")
+		flow.l.log("reload FAILED to write relay session=" + match.SessionID + " relay_id=" + match.RelayID)
+		flow.l.err("could not queue reload")
 		return 1
 	}
-	l.log("reload queued profile=" + match.Profile + " session=" + match.SessionID + " relay_id=" + match.RelayID)
+	flow.l.log("reload queued profile=" + match.Profile + " session=" + match.SessionID + " relay_id=" + match.RelayID)
 	if killProcess(match.ClaudePID, syscall.SIGTERM) != nil {
 		os.Remove(relayFile)
-		l.err("could not signal Claude Code (pid " + strconv.Itoa(match.ClaudePID) + ")")
+		flow.l.err("could not signal Claude Code (pid " + strconv.Itoa(match.ClaudePID) + ")")
 		return 1
 	}
 	if asJSON {
@@ -498,12 +525,12 @@ func (l *launcher) reload(args []string) int {
 		})
 		return 0
 	}
-	fmt.Printf("%sReloading%s %s%s%s (%s)\n", l.accent, l.reset, l.bold, match.Profile, l.reset, match.SessionID)
+	fmt.Printf("%sReloading%s %s%s%s (%s)\n", flow.l.colors.accent, flow.l.colors.reset, flow.l.colors.bold, match.Profile, flow.l.colors.reset, match.SessionID)
 	return 0
 }
 
 func reloadTarget(l *launcher, target string, ifIdle bool) *LiveSession {
-	report := l.discoverSessions()
+	report := l.verbs().discoverSessions()
 	var match *LiveSession
 	for i := range report.Sessions {
 		s := &report.Sessions[i]
@@ -528,8 +555,8 @@ func reloadTarget(l *launcher, target string, ifIdle bool) *LiveSession {
 		l.err("session '" + target + "' has no Claude Code session id yet")
 		return nil
 	}
-	if ifIdle && match.Status != "idle" {
-		st := match.Status
+	if ifIdle && match.Details.Status != "idle" {
+		st := match.Details.Status
 		if st == "" {
 			st = "unknown"
 		}
@@ -545,7 +572,7 @@ func reloadTarget(l *launcher, target string, ifIdle bool) *LiveSession {
 		if !ok {
 			return nil
 		}
-		if !l.hopCheck(match.Profile, f) {
+		if !l.runner().hopCheck(match.Profile, f) {
 			return nil
 		}
 	}
@@ -555,7 +582,7 @@ func reloadTarget(l *launcher, target string, ifIdle bool) *LiveSession {
 // execInstalled replaces this launcher process in-place with the currently
 // installed `ccmorph` binary so a reload picks up upgrades, plugins, and fresh
 // configuration without closing the terminal pane.
-func (l *launcher) execInstalled(next *relayNext) error {
+func (flow *verbFlow) execInstalled(next *relayNext) error {
 	bin, err := resolveExecBin()
 	if err != nil {
 		return err
@@ -567,7 +594,7 @@ func (l *launcher) execInstalled(next *relayNext) error {
 	argv = append(argv, "--")
 	argv = append(argv, next.args...)
 
-	env := buildReloadEnv(os.Environ(), l.libDir)
+	env := buildReloadEnv(os.Environ(), flow.l.libDir)
 	return execSyscall(bin, argv, env)
 }
 

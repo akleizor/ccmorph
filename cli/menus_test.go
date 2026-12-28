@@ -70,7 +70,7 @@ func TestTheProfileMenuRowsCarryTheListingsMarksIssue489(t *testing.T) {
 	}
 	l := &launcher{dir: state, profileDirs: profiles}
 	rows := map[string]string{}
-	for _, r := range l.profileRows("tok", nil, nil) {
+	for _, r := range l.verbs().profileRows("tok", nil, nil) {
 		name, _, _ := strings.Cut(r, "\t")
 		rows[name] = r
 	}
@@ -240,7 +240,7 @@ func TestProfileRowsSayWhereTheModelCameFromIssue862(t *testing.T) {
 			}
 			l := &launcher{dir: state, profileDirs: profiles}
 			rows := map[string]string{}
-			for _, r := range l.profileRows("", nil, nil) {
+			for _, r := range l.verbs().profileRows("", nil, nil) {
 				n, _, _ := strings.Cut(r, "\t")
 				rows[n] = r
 			}
@@ -281,7 +281,7 @@ func TestDescribeProfilesKeepsRowsAndDiagnosticsInProfileOrder(t *testing.T) {
 	}
 	var rows []string
 	_, stderr, _ := capturePrepareOutput(t, func() int {
-		rows = l.profileRows("", nil, nil)
+		rows = l.verbs().profileRows("", nil, nil)
 		return 0
 	})
 	if !slices.Equal(rows, wantRows) || stderr != wantErr.String() {

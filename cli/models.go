@@ -10,19 +10,19 @@ import (
 
 // models is `ccmorph models [profile] [--filtered|--filtered-json]` plus its
 // model-metadata subcommands: `price`, `context`, and `probe`.
-func (l *launcher) models(args []string) int {
+func (flow *contextProjector) models(args []string) int {
 	if len(args) > 0 {
 		switch args[0] {
 		case "price":
-			return l.price(args[1:])
+			return flow.l.verbs().price(args[1:])
 		case "context":
-			return l.context(args[1:])
+			return flow.l.verbs().context(args[1:])
 		case "probe":
-			return l.probeVerb(args[1:])
+			return flow.probeVerb(args[1:])
 		}
 	}
 	if len(args) > 2 {
-		return l.extraArg("models", args[2])
+		return flow.l.extraArg("models", args[2])
 	}
 	// A mode flag with no profile leaves the profile out, not wrong: the
 	// picker still chooses one, as it does when the word is absent.
@@ -30,7 +30,7 @@ func (l *launcher) models(args []string) int {
 		args = []string{"-i", args[0]}
 	}
 	if len(args) == 0 || args[0] == "-i" || args[0] == "--interactive" {
-		picked, ok := l.menuProfile("apikey", "provider")
+		picked, ok := flow.l.verbs().menuProfile("apikey", "provider")
 		if !ok {
 			return 1
 		}
@@ -41,16 +41,16 @@ func (l *launcher) models(args []string) int {
 		mode = args[1]
 	}
 	if mode != "" && mode != "--filtered" && mode != "--filtered-json" {
-		return l.extraArg("models", mode)
+		return flow.l.extraArg("models", mode)
 	}
 	name := args[0]
-	if !l.judgeProfile(name, "models") {
+	if !flow.l.verbs().judgeProfile(name, "models") {
 		return 1
 	}
-	if l.noModelList(name) {
+	if flow.noModelList(name) {
 		return 1
 	}
-	return listModels(l, name, mode)
+	return listModels(flow.l, name, mode)
 }
 
 func listModels(l *launcher, name, mode string) int {
@@ -60,13 +60,13 @@ func listModels(l *launcher, name, mode string) int {
 	var listing string
 	var ok bool
 	if f, read := l.readQuiet(name); read && f["type"] == "provider" {
-		if !l.providerStart(name) {
+		if !l.runner().providerStart(name) {
 			return 1
 		}
-		defer l.providerStop()
-		listing, ok = l.modelsBridge(l.providerPort, l.providerKey)
+		defer l.runner().providerStop()
+		listing, ok = l.ctx().modelsBridge(l.provider.port, l.provider.key)
 	} else {
-		listing, ok = l.modelsJSON(name)
+		listing, ok = l.ctx().modelsJSON(name)
 	}
 	if !ok {
 		return 1
@@ -104,20 +104,20 @@ func printNonEmpty(s string) {
 // conf that does not read, goes on to the command's own checks and refusal.
 // The command its advice names is listingAdvice's — the one policy for which
 // command answers what a route carries (#562).
-func (l *launcher) noModelList(name string) bool {
-	f, ok := l.readQuiet(name)
+func (flow *contextProjector) noModelList(name string) bool {
+	f, ok := flow.l.readQuiet(name)
 	if !ok || (f["type"] != "sub" && f["type"] != "token") {
 		return false
 	}
-	l.err("'" + name + "' is " + profile.KindPhrase(f["type"], f["provider"]) + " profile and has no model list from an endpoint")
-	l.err("choose its model: " + listingAdvice(name, f["type"]))
+	flow.l.err("'" + name + "' is " + profile.KindPhrase(f["type"], f["provider"]) + " profile and has no model list from an endpoint")
+	flow.l.err("choose its model: " + listingAdvice(name, f["type"]))
 	return true
 }
 
 // modelsJSON is _ccm_gw_models_json. preview is an unsaved base and key that
 // configure is trying: never the old endpoint with the new credential.
-func (l *launcher) modelsJSON(name string, preview ...string) (string, bool) {
-	f, ok := l.read(name)
+func (flow *contextProjector) modelsJSON(name string, preview ...string) (string, bool) {
+	f, ok := flow.l.read(name)
 	if !ok {
 		return "", false
 	}
@@ -129,13 +129,13 @@ func (l *launcher) modelsJSON(name string, preview ...string) (string, bool) {
 	}
 	base, _ := nativeBase(f["base_url"])
 	if f["api_key"] == "" {
-		l.err("'" + name + "' has no api_key — model discovery needs one")
+		flow.l.err("'" + name + "' has no api_key — model discovery needs one")
 		return "", false
 	}
 	out, status, why, ok := ops.ModelsAnswerWhy(base, f["api_key"])
 	out = strings.TrimRight(out, "\n")
 	if !ok {
-		l.err(listingFailureWhy(name, profile.RedactURL(base), status, why))
+		flow.l.err(listingFailureWhy(name, profile.RedactURL(base), status, why))
 		return "", false
 	}
 	return out, true
@@ -143,12 +143,12 @@ func (l *launcher) modelsJSON(name string, preview ...string) (string, bool) {
 
 // modelsBridge is a provider profile's /v1/models, read from the bridge the
 // launch itself would use: the caller starts it and stops it after.
-func (l *launcher) modelsBridge(port, key string) (string, bool) {
+func (flow *contextProjector) modelsBridge(port, key string) (string, bool) {
 	base := "http://127.0.0.1:" + port
 	out, status, why, ok := ops.ModelsAnswerWhy(base, key)
 	out = strings.TrimRight(out, "\n")
 	if !ok {
-		l.err(listingFailureWhy("bridge", base, status, why))
+		flow.l.err(listingFailureWhy("bridge", base, status, why))
 		return "", false
 	}
 	return out, true

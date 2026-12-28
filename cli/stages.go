@@ -32,11 +32,11 @@ var stages = map[string]func(l *launcher, args []string) int{
 		if i < 0 {
 			return 2
 		}
-		return l.runClaude(args[1:i], args[i+1:])
+		return l.runner().runClaude(args[1:i], args[i+1:])
 	},
 	"--project-picker": func(l *launcher, args []string) int { // <profile> <base> <key> [own] [tag] [launch]
 		a := pad(args[1:], 6)
-		switch l.projectPicker(a[0], a[1], a[2], a[3], a[4], a[5]) {
+		switch l.runner().projectPicker(a[0], a[1], a[2], a[3], a[4], a[5]) {
 		case pickerDone:
 			return 0
 		case pickerUnreached:
@@ -52,7 +52,7 @@ var stages = map[string]func(l *launcher, args []string) int{
 		name, opts, penv, op := args[2], args[3:i], args[i+1:], args[1]
 		switch op {
 		case "one":
-			return l.prepareAndProject(name, opts, penv)
+			return l.ctx().prepareAndProject(name, opts, penv)
 		case "pair": // the GH-433 reference: save, then project, as two steps
 			op = "prepare-launch"
 		}
@@ -60,28 +60,28 @@ var stages = map[string]func(l *launcher, args []string) int{
 		if code != 0 {
 			return 10
 		}
-		return l.projectSettings(name, saved, opts, penv)
+		return l.ctx().projectSettings(name, saved, opts, penv)
 	},
 	"--adapter-start": func(l *launcher, args []string) int { // <profile> [model]
 		a := pad(args[1:], 2)
-		return rc(l.adapterStart(a[0], a[1]))
+		return rc(l.runner().adapterStart(a[0], a[1]))
 	},
 	"--invariant": func(l *launcher, args []string) int { // <profile> [pct] [max-output] [no-1m] [budget] [pct-in-env]
 		a := pad(args[1:], 6)
 		if a[5] == "" {
 			a[5] = "1"
 		}
-		l.reportInvariant(a[0], l.diagnostics(a[0], a[5] == "1", a[1], a[2], a[3] != "", a[4], "", "", false, "", nil))
+		l.ctx().reportInvariant(a[0], l.ctx().diagnostics(a[0], a[5] == "1", a[1], a[2], a[3] != "", a[4], "", "", false, "", nil))
 		return 0
 	},
 	"--launch-window": func(l *launcher, args []string) int { // <profile> [model]
 		a := pad(args[1:], 2)
-		fields, _ := l.launchWindow(a[0], a[1], false)
+		fields, _ := l.runner().launchWindow(a[0], a[1], false)
 		fmt.Println(strings.Join(fields, "\t"))
 		return 0
 	},
 	"--fold": func(l *launcher, args []string) int { // <profile>: prints "fold" when one ran
-		if l.foldSettings(args[1]) {
+		if l.runner().foldSettings(args[1]) {
 			fmt.Println("fold")
 		}
 		return 0
@@ -91,33 +91,33 @@ var stages = map[string]func(l *launcher, args []string) int{
 		if i < 5 {
 			return 2
 		}
-		if rows := l.hazardSet(args[1], args[2], args[3], args[4], args[i+1:]); len(rows) > 0 {
+		if rows := l.ctx().hazardSet(args[1], args[2], args[3], args[4], args[i+1:]); len(rows) > 0 {
 			fmt.Println(strings.Join(rows, "\n"))
 		}
 		return 0
 	},
 	"--model-window": func(l *launcher, args []string) int { // <profile> <model>
 		a := pad(args[1:], 2)
-		rec := l.modelWindow(a[0], a[1])
+		rec := l.runner().modelWindow(a[0], a[1])
 		if rec.Window == 0 {
 			return 1
 		}
 		fmt.Println(rec.JSON())
 		return 0
 	},
-	"--prelaunch":      func(l *launcher, args []string) int { l.prelaunch(args[1]); return 0 },
-	"--remove-profile": func(l *launcher, args []string) int { return rc(l.removeProfileDir(args[1])) },
+	"--prelaunch":      func(l *launcher, args []string) int { l.runner().prelaunch(args[1]); return 0 },
+	"--remove-profile": func(l *launcher, args []string) int { return rc(l.verbs().removeProfileDir(args[1])) },
 	// <id> <dst>: rc 1 when nothing was carried
-	"--carry-session": func(l *launcher, args []string) int { return rc(l.carrySession(args[1], args[2])) },
+	"--carry-session": func(l *launcher, args []string) int { return rc(l.runner().carrySession(args[1], args[2])) },
 	"--models-json": func(l *launcher, args []string) int { // <profile> [base] [key]: the /v1/models listing
-		out, ok := l.modelsJSON(args[1], args[2:]...)
+		out, ok := l.ctx().modelsJSON(args[1], args[2:]...)
 		if ok {
 			fmt.Println(out)
 		}
 		return rc(ok)
 	},
 	// <word>: rc 0 when the installed claude names it
-	"--model-known": func(l *launcher, args []string) int { return l.modelKnown(args[1], args[2]) }, // <profile> <model>: 0 served, 1 not, 2 cannot tell
+	"--model-known": func(l *launcher, args []string) int { return l.runner().modelKnown(args[1], args[2]) }, // <profile> <model>: 0 served, 1 not, 2 cannot tell
 	"--profile-ok":  func(l *launcher, args []string) int { return rc(store.ProfileOK(l.profileDirs, args[1])) },
 	// <op> <profile> [key]: the store's text; the change and materialize argv come
 	// from _CCM_CONFIG_{MODEL,EFFORT,SNAPSHOT,TYPE,ENDPOINT,CREDENTIAL} and _CCM_MATERIALIZE
@@ -137,7 +137,7 @@ var stages = map[string]func(l *launcher, args []string) int{
 	"--claude-subcommand":   func(l *launcher, args []string) int { return rc(l.isClaudeSubcommand(args[1])) },
 	"--listing": func(l *launcher, args []string) int { // <base> <key> [<base> <key>...]: one launch's memo
 		for i := 1; i+1 < len(args); i += 2 {
-			body, ok := l.listing(args[i], args[i+1])
+			body, ok := l.runner().listing(args[i], args[i+1])
 			if !ok {
 				return 1
 			}
@@ -146,13 +146,13 @@ var stages = map[string]func(l *launcher, args []string) int{
 		return 0
 	},
 	"--resume-model": func(l *launcher, args []string) int { // <session id>: the model it last ran
-		m, ok := l.resumeModel(args[1])
+		m, ok := l.runner().resumeModel(args[1])
 		if ok {
 			fmt.Println(m)
 		}
 		return rc(ok)
 	},
-	"--probe-nudge": func(l *launcher, args []string) int { l.probeNudge(args[1]); return 0 },
+	"--probe-nudge": func(l *launcher, args []string) int { l.ctx().probeNudge(args[1]); return 0 },
 	"--log":         func(l *launcher, args []string) int { l.log(strings.Join(args[1:], " ")); return 0 },
 }
 

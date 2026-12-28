@@ -39,7 +39,7 @@ const escShown = "https://gw.example.invalid/team%2Fone"
 func TestNoRendererPrintsAPasswordInTheEndpoint(t *testing.T) {
 	l := storeTestLauncher(t, "pw", pwConf(), `{"env":{}}`)
 	t.Run("list", func(t *testing.T) {
-		out, rc := readerOutput(t, func() int { return l.list(nil) })
+		out, rc := readerOutput(t, func() int { return l.verbs().list(nil) })
 		if rc != 0 {
 			t.Fatalf("list refused the home: rc %d out %q", rc, out)
 		}
@@ -50,7 +50,7 @@ func TestNoRendererPrintsAPasswordInTheEndpoint(t *testing.T) {
 			t.Errorf("list did not name the endpoint it masks: %q", out)
 		}
 		esc := storeTestLauncher(t, "esc", escConf(), `{"env":{}}`)
-		eout, erc := readerOutput(t, func() int { return esc.list(nil) })
+		eout, erc := readerOutput(t, func() int { return esc.verbs().list(nil) })
 		if erc != 0 {
 			t.Fatalf("list refused the home: rc %d out %q", erc, eout)
 		}
@@ -59,7 +59,7 @@ func TestNoRendererPrintsAPasswordInTheEndpoint(t *testing.T) {
 		}
 	})
 	t.Run("profile menu", func(t *testing.T) {
-		rows := strings.Join(l.profileRows(l.active(), nil, nil), "\n")
+		rows := strings.Join(l.verbs().profileRows(l.verbs().active(), nil, nil), "\n")
 		if strings.Contains(rows, pwCanary) {
 			t.Errorf("the profile menu printed the endpoint password: %q", rows)
 		}
@@ -67,13 +67,13 @@ func TestNoRendererPrintsAPasswordInTheEndpoint(t *testing.T) {
 			t.Errorf("the profile menu did not name the endpoint it masks: %q", rows)
 		}
 		esc := storeTestLauncher(t, "esc", escConf(), `{"env":{}}`)
-		erows := strings.Join(esc.profileRows(esc.active(), nil, nil), "\n")
+		erows := strings.Join(esc.verbs().profileRows(esc.verbs().active(), nil, nil), "\n")
 		if strings.Contains(erows, pwCanary) || !strings.Contains(erows, escShown) {
 			t.Errorf("the profile menu leaked or rewrote the masked endpoint: %q", erows)
 		}
 	})
 	t.Run("inspect", func(t *testing.T) {
-		out, rc := readerOutput(t, func() int { return l.inspect([]string{"pw"}) })
+		out, rc := readerOutput(t, func() int { return l.verbs().inspect([]string{"pw"}) })
 		if rc != 0 {
 			t.Fatalf("inspect refused the profile: rc %d out %q", rc, out)
 		}
@@ -91,7 +91,7 @@ func TestNoRendererPrintsAPasswordInTheEndpoint(t *testing.T) {
 		// different one than /team/one, so the masked line keeps them
 		// verbatim while the login stays hidden (#1038).
 		esc := storeTestLauncher(t, "esc", escConf(), `{"env":{}}`)
-		out, rc := readerOutput(t, func() int { return esc.inspect([]string{"esc"}) })
+		out, rc := readerOutput(t, func() int { return esc.verbs().inspect([]string{"esc"}) })
 		if rc != 0 {
 			t.Fatalf("inspect refused the profile: rc %d out %q", rc, out)
 		}
@@ -122,7 +122,7 @@ func TestConfigNeverPrintsAPasswordInTheEndpoint(t *testing.T) {
 	oldIn := os.Stdin
 	os.Stdin = in
 	defer func() { os.Stdin = oldIn }()
-	out, rc := readerOutput(t, func() int { return l.config([]string{"pw"}) })
+	out, rc := readerOutput(t, func() int { return l.verbs().config([]string{"pw"}) })
 	if rc != 0 {
 		t.Fatalf("config refused the profile: rc %d out %q", rc, out)
 	}
@@ -162,7 +162,7 @@ func TestConfigPromptKeepsTheEscapedRoute(t *testing.T) {
 	oldIn := os.Stdin
 	os.Stdin = in
 	defer func() { os.Stdin = oldIn }()
-	out, rc := readerOutput(t, func() int { return l.config([]string{"esc1"}) })
+	out, rc := readerOutput(t, func() int { return l.verbs().config([]string{"esc1"}) })
 	if rc != 0 {
 		t.Fatalf("config refused the profile: rc %d out %q", rc, out)
 	}
@@ -196,15 +196,15 @@ func TestRenderersNameTheEndpointAsSpelled(t *testing.T) {
 	for _, c := range spelledEndpoints {
 		t.Run(c.name, func(t *testing.T) {
 			l := storeTestLauncher(t, "rt", spelledConf(c.stored), `{"env":{}}`)
-			out, rc := readerOutput(t, func() int { return l.list(nil) })
+			out, rc := readerOutput(t, func() int { return l.verbs().list(nil) })
 			if rc != 0 || strings.Contains(out, pwCanary) || !strings.Contains(out, c.shown) {
 				t.Errorf("list: rc %d, want %q and no password: %q", rc, c.shown, out)
 			}
-			rows := strings.Join(l.profileRows(l.active(), nil, nil), "\n")
+			rows := strings.Join(l.verbs().profileRows(l.verbs().active(), nil, nil), "\n")
 			if strings.Contains(rows, pwCanary) || !strings.Contains(rows, c.shown) {
 				t.Errorf("profile menu: want %q and no password: %q", c.shown, rows)
 			}
-			out, rc = readerOutput(t, func() int { return l.inspect([]string{"rt"}) })
+			out, rc = readerOutput(t, func() int { return l.verbs().inspect([]string{"rt"}) })
 			row := "  endpoint   " + strings.TrimPrefix(c.shown, "https://") + "\n"
 			if rc != 0 || strings.Contains(out, pwCanary) || !strings.Contains(out, row) {
 				t.Errorf("inspect: rc %d, want row %q and no password: %q", rc, row, out)
@@ -231,7 +231,7 @@ func TestConfigNamesTheEndpointAsSpelled(t *testing.T) {
 			oldIn := os.Stdin
 			os.Stdin = in
 			defer func() { os.Stdin = oldIn }()
-			out, rc := readerOutput(t, func() int { return l.config([]string{"rt"}) })
+			out, rc := readerOutput(t, func() int { return l.verbs().config([]string{"rt"}) })
 			if rc != 0 {
 				t.Fatalf("config refused the profile: rc %d out %q", rc, out)
 			}
@@ -255,15 +255,15 @@ func TestConfigNamesTheEndpointAsSpelled(t *testing.T) {
 func TestRenderersNameTheEndpointAsSpelledWithDefaults(t *testing.T) {
 	l := storeTestLauncher(t, "rt", spelledConf("")+"model=kept-model\n", `{"env":{}}`)
 	want := "api.anthropic.com → kept-model, saved in this profile"
-	out, rc := readerOutput(t, func() int { return l.list(nil) })
+	out, rc := readerOutput(t, func() int { return l.verbs().list(nil) })
 	if rc != 0 || !strings.Contains(out, want) {
 		t.Errorf("list: rc %d, want %q: %q", rc, want, out)
 	}
-	rows := strings.Join(l.profileRows(l.active(), nil, nil), "\n")
+	rows := strings.Join(l.verbs().profileRows(l.verbs().active(), nil, nil), "\n")
 	if !strings.Contains(rows, want) {
 		t.Errorf("profile menu: want %q: %q", want, rows)
 	}
-	out, rc = readerOutput(t, func() int { return l.inspect([]string{"rt"}) })
+	out, rc = readerOutput(t, func() int { return l.verbs().inspect([]string{"rt"}) })
 	if rc != 0 || strings.Contains(out, "\n  endpoint ") {
 		t.Errorf("inspect: rc %d, want no endpoint row: %q", rc, out)
 	}

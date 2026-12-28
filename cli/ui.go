@@ -531,7 +531,7 @@ func (t uiTheme) receiptLine(title, choice string, columns int) string {
 // numbered|list TITLE ROWS [DISPLAY], input PROMPT [secret], confirm PROMPT,
 // rows|pick SLOT PROFILE, default SLOT PROFILE CURRENT. The answer goes to
 // stdout, so it is never wired to a real credential prompt.
-func (l *launcher) uiVerb(args []string) int {
+func (flow *verbFlow) uiVerb(args []string) int {
 	a := append(args, "", "", "", "", "")
 	answer, rc := "", 0
 	switch a[0] {
@@ -550,12 +550,12 @@ func (l *launcher) uiVerb(args []string) int {
 		var ok bool
 		switch a[0] {
 		case "rows":
-			answer, ok = l.valueRows(a[1], a[2])
+			answer, ok = flow.valueRows(a[1], a[2])
 		case "pick":
-			answer, ok = l.pickValue(a[1], a[2])
+			answer, ok = flow.pickValue(a[1], a[2])
 		default:
-			f, _ := l.readRaw(a[2])
-			answer, _, ok = l.promptDefault(a[1], a[2], a[3], f["type"], f["base_url"], nil)
+			f, _ := flow.l.readRaw(a[2])
+			answer, _, ok = flow.promptDefault(a[1], a[2], a[3], f["type"], f["base_url"], nil)
 		}
 		if !ok {
 			rc = 1

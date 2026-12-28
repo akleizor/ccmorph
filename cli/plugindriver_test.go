@@ -51,16 +51,16 @@ func TestExternalDriverProfile(t *testing.T) {
 	if got, _ := addProvidersIn(dir); !slices.Equal(got, []string{"demo"}) {
 		t.Fatalf("providers: %v", got)
 	}
-	if mode, label := providerSignInModeIn(dir, "demo"); mode != signInCLI || label != "Example Harness" || !l.providerLogin("demo", "demo") {
+	if mode, label := providerSignInModeIn(dir, "demo"); mode != signInCLI || label != "Example Harness" || !l.adder().providerLogin("demo", "demo") {
 		t.Fatal("missing CLI sign-in")
 	}
 	if out, rc := doctorOutput(t, l, "demo"); rc != 0 || !strings.Contains(out, "OK provider bridge: fake-driver installed") {
 		t.Fatalf("doctor: %d %s", rc, out)
 	}
-	if out, rc := captureStdout(t, func() int { return l.inspect([]string{"demo"}) }); rc != 0 || !strings.Contains(out, "bridge     fake-driver") {
+	if out, rc := captureStdout(t, func() int { return l.verbs().inspect([]string{"demo"}) }); rc != 0 || !strings.Contains(out, "bridge     fake-driver") {
 		t.Fatalf("inspect: %d %s", rc, out)
 	}
-	if out, rc := captureStdout(t, func() int { return l.getSet("get", []string{"demo", "--json"}) }); rc != 0 || !strings.Contains(out, `"fake-driver"`) {
+	if out, rc := captureStdout(t, func() int { return l.verbs().getSet("get", []string{"demo", "--json"}) }); rc != 0 || !strings.Contains(out, `"fake-driver"`) {
 		t.Fatalf("config: %d %s", rc, out)
 	}
 	h := &agentHop{targets: map[string]*target{}}

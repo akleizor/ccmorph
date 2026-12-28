@@ -83,7 +83,7 @@ func handOffTerminal(fd int, hook int32, done <-chan struct{}) {
 // reading ccmorph's stdout (`use`, `-p`) never sees hook noise. Refusals name
 // the profile and repair file without echoing the hook body, which may hold
 // credentials.
-func (l *launcher) prepare(name, cmd string) bool {
+func (flow *sessionRunner) prepare(name, cmd string) bool {
 	if cmd == "" {
 		return true
 	}
@@ -139,11 +139,11 @@ func (l *launcher) prepare(name, cmd string) bool {
 	}
 	if err != nil {
 		if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
-			l.err("prepare_cmd for '" + name + "' timed out after " + prepareTimeout.String())
-			fmt.Fprintf(os.Stderr, "  Fix or remove prepare_cmd in %s, then retry.\n", l.conf(name))
+			flow.l.err("prepare_cmd for '" + name + "' timed out after " + prepareTimeout.String())
+			fmt.Fprintf(os.Stderr, "  Fix or remove prepare_cmd in %s, then retry.\n", flow.l.conf(name))
 			return false
 		}
-		l.err("prepare_cmd for '" + name + "' failed: " + err.Error())
+		flow.l.err("prepare_cmd for '" + name + "' failed: " + err.Error())
 		return false
 	}
 	return true

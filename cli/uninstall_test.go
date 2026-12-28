@@ -234,8 +234,8 @@ func TestUninstallRetainedInventory(t *testing.T) {
 		t.Fatalf("profiles = %d/%d prior %d/%d", plan.Profiles, len(plan.ProfileConfs), plan.PriorProfiles, len(plan.PriorProfileConfs))
 	}
 	wantKeychain := []string{"work.api_key", "team.token", "prior.token"}
-	if strings.Join(plan.CredentialRefs, ",") != strings.Join(wantKeychain, ",") {
-		t.Fatalf("credential refs = %v, want %v", plan.CredentialRefs, wantKeychain)
+	if strings.Join(plan.preserve.CredentialRefs, ",") != strings.Join(wantKeychain, ",") {
+		t.Fatalf("credential refs = %v, want %v", plan.preserve.CredentialRefs, wantKeychain)
 	}
 
 	out := uninstallRun(t, "--uninstall", "--os", "Darwin")
@@ -588,8 +588,8 @@ func TestUninstallOverridePreservesSymlinkDotDotAndTrailingSlashes(t *testing.T)
 			if plan.Profiles != 1 || plan.StateRootResolved != wantResolved {
 				t.Fatalf("Profiles=%d, StateRootResolved=%q, want 1 and %q", plan.Profiles, plan.StateRootResolved, wantResolved)
 			}
-			if len(plan.Links) != 0 {
-				t.Fatalf("Links = %v, want empty", plan.Links)
+			if len(plan.preserve.Links) != 0 {
+				t.Fatalf("Links = %v, want empty", plan.preserve.Links)
 			}
 			wantNamed := strings.TrimSuffix(override, "/.")
 			if plan.Named != wantNamed || len(plan.Rm) == 0 || plan.Rm[0] != wantNamed {
@@ -795,9 +795,9 @@ func TestUninstallGuardDirectRootsAndAncestors(t *testing.T) {
 
 	t.Run("state_root_is_filesystem_root", func(t *testing.T) {
 		c := newUninstallGuardCase(t)
-		plan := &uninstallPlan{Home: c.home, ClaudeRoot: c.claude, Rm: []string{"/"}, Links: []string{"unrelated note"}}
+		plan := &uninstallPlan{Home: c.home, ClaudeRoot: c.claude, Rm: []string{"/"}, preserve: uninstallPreservation{Links: []string{"unrelated note"}}}
 		guardUninstallPlan(plan)
-		joined := strings.Join(plan.Links, "\n")
+		joined := strings.Join(plan.preserve.Links, "\n")
 		if len(plan.Rm) != 0 || !strings.Contains(joined, "/ is left off the rm: rm -rf on it would delete /, which native claude reads") || !strings.Contains(joined, "unrelated note") {
 			t.Fatalf("Rm = %v, Links:\n%s", plan.Rm, joined)
 		}
@@ -1203,9 +1203,9 @@ func TestUninstallGuardFileIdentityAndStaleNotes(t *testing.T) {
 		agents := filepath.Join(c.claude, "agents")
 		uninstallGuardMkdir(t, agents)
 		stale := agents + " is a symlink to /somewhere and stays: it is yours to remove."
-		plan := &uninstallPlan{Home: c.home, ClaudeRoot: c.claude, Rm: []string{agents}, Links: []string{stale, "unrelated note"}}
+		plan := &uninstallPlan{Home: c.home, ClaudeRoot: c.claude, Rm: []string{agents}, preserve: uninstallPreservation{Links: []string{stale, "unrelated note"}}}
 		guardUninstallPlan(plan)
-		joined := strings.Join(plan.Links, "\n")
+		joined := strings.Join(plan.preserve.Links, "\n")
 		if len(plan.Rm) != 0 || strings.Contains(joined, stale) || !strings.Contains(joined, "unrelated note") ||
 			!strings.Contains(joined, agents+" is left off the rm: rm -rf on it "+uninstallGuardWouldDelete(t, agents)) {
 			t.Fatalf("Rm = %v, Links:\n%s", plan.Rm, joined)
@@ -1265,7 +1265,7 @@ func TestUninstallGuardSeamFiltersCandidates(t *testing.T) {
 		filter := func(plan *uninstallPlan) {
 			seen = plan.Named == f.config && len(plan.Rm) > 0
 			plan.Rm = []string{"/guard/kept"}
-			plan.Links = append(plan.Links, "guard note about /guard/kept")
+			plan.preserve.Links = append(plan.preserve.Links, "guard note about /guard/kept")
 		}
 		var out, errOut bytes.Buffer
 		if code := runUninstall(installArgs{osName: "Linux"}, &out, &errOut, filter); code != 0 {

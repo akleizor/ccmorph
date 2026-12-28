@@ -41,7 +41,7 @@ func TestKeyApprovalWithoutASavedApprovalStillRefuses(t *testing.T) {
 	t.Parallel()
 	l, path := keyApprovalLauncher(t, gh299RefusedBody())
 	before, _ := os.ReadFile(path)
-	if l.keyApproval("gw", gh299Key) {
+	if l.runner().keyApproval("gw", gh299Key) {
 		t.Fatal("a refused key with no saved approval must stop the launch")
 	}
 	after, _ := os.ReadFile(path)
@@ -58,7 +58,7 @@ func TestKeyApprovalRecordsASavedApprovalOverARefusal(t *testing.T) {
 	if err := store.SaveApproval(l.profileDirs, "gw", gh299Key); err != nil {
 		t.Fatal(err)
 	}
-	if !l.keyApproval("gw", gh299Key) {
+	if !l.runner().keyApproval("gw", gh299Key) {
 		t.Fatal("a saved approval must be recorded, not waited on")
 	}
 	got, err := os.ReadFile(path)
@@ -87,7 +87,7 @@ func TestKeyApprovalDropsASavedApprovalOnceAnswered(t *testing.T) {
 	if err := store.SaveApproval(l.profileDirs, "gw", gh299Key); err != nil {
 		t.Fatal(err)
 	}
-	if !l.keyApproval("gw", gh299Key) {
+	if !l.runner().keyApproval("gw", gh299Key) {
 		t.Fatal("an approved key must let the launch through")
 	}
 	if store.ApprovalSaved(l.profileDirs, "gw", gh299Key) {
@@ -132,7 +132,7 @@ func TestKeyApprovalKeepsASavedApprovalWhileTheProfileIsInUse(t *testing.T) {
 			restore := setLockWait(0)
 			defer restore()
 
-			if l.keyApproval("gw", gh299Key) {
+			if l.runner().keyApproval("gw", gh299Key) {
 				t.Fatal("a launch must not start while the saved approval cannot be recorded")
 			}
 			after, _ := os.ReadFile(path)
@@ -158,7 +158,7 @@ func TestKeyApprovalKeepsASavedApprovalTheFileRefuses(t *testing.T) {
 	restore := setLockWait(0)
 	defer restore()
 
-	if l.keyApproval("gw", gh299Key) {
+	if l.runner().keyApproval("gw", gh299Key) {
 		t.Fatal("a launch must not start while the saved approval cannot be recorded")
 	}
 	after, _ := os.ReadFile(path)

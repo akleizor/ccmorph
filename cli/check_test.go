@@ -20,7 +20,7 @@ func checkOutput(t *testing.T, l *launcher, args ...string) (string, string, int
 	}
 	old := os.Stderr
 	os.Stderr = w
-	out, rc := captureStdout(t, func() int { return l.doctorVerb(append([]string{"check"}, args...)) })
+	out, rc := captureStdout(t, func() int { return l.doctor().doctorVerb(append([]string{"check"}, args...)) })
 	os.Stderr = old
 	w.Close()
 	errText, _ := io.ReadAll(r)

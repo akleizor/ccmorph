@@ -22,8 +22,7 @@ func testLauncher(t *testing.T) *launcher {
 	return &launcher{
 		dir:         dir,
 		profileDirs: filepath.Join(dir, "profiles"),
-		confReads:   map[string]*confMemo{},
-		storeReads:  map[string]*storeMemo{},
+		cache:       cacheState{confReads: map[string]*confMemo{}, storeReads: map[string]*storeMemo{}},
 	}
 }
 
@@ -226,7 +225,7 @@ func TestPrepareCmdTimeoutRefusesActivationAndLaunch(t *testing.T) {
 
 		arm := withPrepareDeadlineAfterStart(t, started)
 		stdout, stderr, rc := capturePrepareOutput(t, func() int {
-			return l.use([]string{"stuck"})
+			return l.verbs().use([]string{"stuck"})
 		})
 		elapsed, armed := arm.since()
 		if !armed {
@@ -382,7 +381,7 @@ func TestPrepareTimeoutDeadlineStartsAfterHookStarted(t *testing.T) {
 
 	arm := withPrepareDeadlineAfterStart(t, started)
 	_, stderr, rc := capturePrepareOutput(t, func() int {
-		return l.use([]string{"stuck"})
+		return l.verbs().use([]string{"stuck"})
 	})
 	elapsed, armed := arm.since()
 	if !armed {
@@ -420,7 +419,7 @@ func TestPrepareCmdKeepsStdoutCleanAndSuccessStillWorks(t *testing.T) {
 	}
 
 	stdout, stderr, rc := capturePrepareOutput(t, func() int {
-		return l.use([]string{"local"})
+		return l.verbs().use([]string{"local"})
 	})
 	if rc != 0 {
 		t.Fatalf("use returned %d, want 0; stderr:\n%s", rc, stderr)
@@ -441,7 +440,7 @@ func TestPrepareCmdKeepsStdoutCleanAndSuccessStillWorks(t *testing.T) {
 	var plan *launchPlan
 	stdout, stderr, rc = capturePrepareOutput(t, func() int {
 		var gotRC int
-		plan, gotRC = l.resolveLaunch("local", false, false, nil)
+		plan, gotRC = l.runner().resolveLaunch("local", false, false, nil)
 		return gotRC
 	})
 	if rc != 0 || plan == nil {
@@ -470,7 +469,7 @@ func TestUseRunsPrepareCmdWithProfileEnvAndAbortsOnFailure(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(l.dir, "local.conf"), []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if rc := l.use([]string{"local"}); rc != 0 {
+	if rc := l.verbs().use([]string{"local"}); rc != 0 {
 		t.Fatalf("use returned %d, want 0", rc)
 	}
 	got, err := os.ReadFile(marker)
@@ -491,7 +490,7 @@ func TestUseRunsPrepareCmdWithProfileEnvAndAbortsOnFailure(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(l.dir, "broken.conf"), []byte(failConf), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if rc := l.use([]string{"broken"}); rc == 0 {
+	if rc := l.verbs().use([]string{"broken"}); rc == 0 {
 		t.Fatal("use succeeded despite failing prepare_cmd")
 	}
 	// Failing prepare_cmd must not overwrite the previously active profile.
@@ -513,13 +512,13 @@ func TestResolveLaunchSkipsPrepareCmdWhenNoSessionOpens(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(l.dir, "local.conf"), []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, rc := l.resolveLaunch("local", false, false, []string{"--version"}); rc != 0 {
+	if _, rc := l.runner().resolveLaunch("local", false, false, []string{"--version"}); rc != 0 {
 		t.Fatalf("resolveLaunch(--version) returned %d, want 0", rc)
 	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("prepare_cmd ran for --version (no session opened)")
 	}
-	if plan, rc := l.resolveLaunch("local", false, false, nil); plan == nil || rc != 0 {
+	if plan, rc := l.runner().resolveLaunch("local", false, false, nil); plan == nil || rc != 0 {
 		t.Fatalf("resolveLaunch(session) returned plan=%v rc=%d", plan, rc)
 	}
 	if _, err := os.Stat(marker); err != nil {

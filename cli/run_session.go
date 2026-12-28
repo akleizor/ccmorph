@@ -196,9 +196,9 @@ func underAny(p string, roots []string) bool {
 // A record that names no transcript says nothing against the session, so it
 // keeps its line. The relay applies the same check before it hands an id to
 // --resume (#288).
-func (l *launcher) resumeHint(name string) {
-	sid, transcript := l.ended, l.endedTranscript
-	l.ended, l.endedTranscript = "", ""
+func (flow *sessionRunner) resumeHint(name string) {
+	sid, transcript := flow.l.run.ended, flow.l.run.endedTranscript
+	flow.l.run.ended, flow.l.run.endedTranscript = "", ""
 	if sid == "" || name == "" {
 		return
 	}
@@ -206,14 +206,14 @@ func (l *launcher) resumeHint(name string) {
 		return
 	}
 	fmt.Printf("\n%sccmorph:%s resume: %sccmorph run %s --resume %s%s\n",
-		l.accent, l.reset, l.bold, name, sid, l.reset)
+		flow.l.colors.accent, flow.l.colors.reset, flow.l.colors.bold, name, sid, flow.l.colors.reset)
 }
 
 // sessionStores keeps the first spelling of each physical projects store in
 // search order, so profiles linked to the native store don't repeat its scan.
-func (l *launcher) sessionStores() []string {
+func (flow *sessionRunner) sessionStores() []string {
 	stores := []string{filepath.Join(paths.ClaudeHome(), "projects")}
-	more, _ := filepath.Glob(filepath.Join(paths.GlobQuote(l.profileDirs), "*", "projects"))
+	more, _ := filepath.Glob(filepath.Join(paths.GlobQuote(flow.l.profileDirs), "*", "projects"))
 	stores = append(stores, more...)
 	seen := make(map[string]bool, len(stores))
 	unique := stores[:0]
@@ -234,11 +234,11 @@ func (l *launcher) sessionStores() []string {
 
 // sessionFile is _ccm_session_file: the physical transcript of a session, from
 // native Claude Code's history or any profile's.
-func (l *launcher) sessionFile(id string) (string, bool) {
+func (flow *sessionRunner) sessionFile(id string) (string, bool) {
 	if !sessionID.MatchString(id) {
 		return "", false
 	}
-	for _, store := range l.sessionStores() {
+	for _, store := range flow.sessionStores() {
 		hits, _ := filepath.Glob(filepath.Join(paths.GlobQuote(store), "*", id+".jsonl"))
 		for _, h := range hits {
 			if paths.IsFile(h) {
@@ -252,11 +252,11 @@ func (l *launcher) sessionFile(id string) (string, bool) {
 	return "", false
 }
 
-func (l *launcher) resumeModel(id string) (string, bool) {
+func (flow *sessionRunner) resumeModel(id string) (string, bool) {
 	if strings.ContainsAny(id, "\n\r") {
 		return "", false
 	}
-	transcript, ok := l.sessionFile(id)
+	transcript, ok := flow.sessionFile(id)
 	if !ok {
 		return "", false
 	}
@@ -268,11 +268,11 @@ func (l *launcher) resumeModel(id string) (string, bool) {
 	return m, true
 }
 
-func (l *launcher) resumePermissionMode(id string) (string, bool) {
+func (flow *sessionRunner) resumePermissionMode(id string) (string, bool) {
 	if strings.ContainsAny(id, "\n\r") {
 		return "", false
 	}
-	transcript, ok := l.sessionFile(id)
+	transcript, ok := flow.sessionFile(id)
 	if !ok {
 		return "", false
 	}
@@ -281,15 +281,15 @@ func (l *launcher) resumePermissionMode(id string) (string, bool) {
 
 // carrySession links session <id> into dst so Claude Code can resume it there;
 // false when the id is not a session id or no profile holds it.
-func (l *launcher) carrySession(id, dst string) bool {
-	return l.carrySessionFor(id, dst, true)
+func (flow *sessionRunner) carrySession(id, dst string) bool {
+	return flow.carrySessionFor(id, dst, true)
 }
 
 // sanitizeForeignThinkingFor reports whether resuming a transcript onto profile
 // name should strip synthetic "agy-thought" thinking signatures: true for every
 // target except provider=agy itself (including other type=provider profiles).
-func (l *launcher) sanitizeForeignThinkingFor(name string, isProvider bool) bool {
-	return !isProvider || !bridge.BridgeDriverForConf(l.conf(name)).OwnsPlaceholderThinking
+func (flow *sessionRunner) sanitizeForeignThinkingFor(name string, isProvider bool) bool {
+	return !isProvider || !bridge.BridgeDriverForConf(flow.l.conf(name)).OwnsPlaceholderThinking
 }
 
 // carrySessionFor carries session <id> into dst. When sanitizeForeignThinking
@@ -297,7 +297,7 @@ func (l *launcher) sanitizeForeignThinkingFor(name string, isProvider bool) bool
 // contains foreign placeholder thinking signatures ("agy-thought"), it writes a
 // sanitized copy instead of symlinking so the target does not reject the resumed
 // conversation with HTTP 400. Clean transcripts keep a direct symlink.
-func (l *launcher) carrySessionFor(id, dst string, sanitizeForeignThinking bool) bool {
+func (flow *sessionRunner) carrySessionFor(id, dst string, sanitizeForeignThinking bool) bool {
 	if !sessionID.MatchString(id) {
 		return false
 	}
@@ -312,7 +312,7 @@ func (l *launcher) carrySessionFor(id, dst string, sanitizeForeignThinking bool)
 			return true
 		}
 	}
-	f, ok := l.sessionFile(id)
+	f, ok := flow.sessionFile(id)
 	if !ok {
 		return false
 	}

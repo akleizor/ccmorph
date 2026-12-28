@@ -218,7 +218,7 @@ func TestCarrySessionForP02(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if !l.carrySessionFor(id, dstProjects, true) {
+			if !l.runner().carrySessionFor(id, dstProjects, true) {
 				t.Fatal("transcript was not carried")
 			}
 			info, err := os.Lstat(dst)
@@ -263,13 +263,13 @@ func TestSessionFileDeduplicatesLinkedStoresP21(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got, want := l.sessionStores(), []string{native, private}; !slices.Equal(got, want) {
+	if got, want := l.runner().sessionStores(), []string{native, private}; !slices.Equal(got, want) {
 		t.Errorf("session stores = %q, want %q", got, want)
 	}
-	if got, ok := l.sessionFile("shared"); !ok || got != filepath.Join(native, "project", "shared.jsonl") {
+	if got, ok := l.runner().sessionFile("shared"); !ok || got != filepath.Join(native, "project", "shared.jsonl") {
 		t.Errorf("native transcript should take precedence: got %q, %v", got, ok)
 	}
-	if got, ok := l.sessionFile("missing"); ok || got != "" {
+	if got, ok := l.runner().sessionFile("missing"); ok || got != "" {
 		t.Errorf("missing transcript = %q, %v", got, ok)
 	}
 }

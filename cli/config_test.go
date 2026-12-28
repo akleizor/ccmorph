@@ -159,7 +159,7 @@ func TestConfigKeepingTheModelKeepsItsImportedSourceIssue862(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("CCMORPH_CONTEXT_LOCKED", "gw")
 	l := &launcher{dir: state, profileDirs: profiles}
-	if rc := l.config([]string{"gw"}); rc != 0 {
+	if rc := l.verbs().config([]string{"gw"}); rc != 0 {
 		t.Fatalf("config rc %d, want 0", rc)
 	}
 	after, err := os.ReadFile(conf)
@@ -213,7 +213,7 @@ func TestConfigAnExplicitModelAnswerDropsTheImportedSourceIssue862(t *testing.T)
 			t.Setenv("HOME", home)
 			t.Setenv("CCMORPH_CONTEXT_LOCKED", "gw")
 			l := &launcher{dir: state, profileDirs: profiles}
-			if rc := l.config([]string{"gw"}); rc != 0 {
+			if rc := l.verbs().config([]string{"gw"}); rc != 0 {
 				t.Fatalf("config rc %d, want 0", rc)
 			}
 			after := readBack(t, conf)
@@ -242,7 +242,7 @@ func TestConfigKeepsTheStoredKeychainReference(t *testing.T) {
 	}
 	t.Setenv("CCMORPH_CONTEXT_LOCKED", "demo")
 	pipeAddAnswers(t, "", "n", "", "")
-	if _, rc := readerOutput(t, func() int { return f.l.config([]string{"demo"}) }); rc != 0 {
+	if _, rc := readerOutput(t, func() int { return f.l.verbs().config([]string{"demo"}) }); rc != 0 {
 		t.Fatalf("config rc = %d", rc)
 	}
 	saved, err := os.ReadFile(f.l.conf("demo"))
@@ -271,11 +271,11 @@ func TestGetJSONIncludesModelMapWhenSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{dir: state, profileDirs: profiles}
-	out, rc := captureStdout(t, func() int { return l.getSet("get", []string{"gw", "--json"}) })
+	out, rc := captureStdout(t, func() int { return l.verbs().getSet("get", []string{"gw", "--json"}) })
 	if rc != 0 || !strings.Contains(out, `"model_map":{"claude-opus-4-8":"gpt-6-astra"}`) {
 		t.Fatalf("gw get --json rc=%d out=%s", rc, out)
 	}
-	out, rc = captureStdout(t, func() int { return l.getSet("get", []string{"plain", "--json"}) })
+	out, rc = captureStdout(t, func() int { return l.verbs().getSet("get", []string{"plain", "--json"}) })
 	if rc != 0 || strings.Contains(out, `"model_map"`) {
 		t.Fatalf("plain get --json rc=%d out=%s", rc, out)
 	}

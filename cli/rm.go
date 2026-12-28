@@ -20,16 +20,16 @@ import (
 // caller already holds that exact key (CCMORPH_CONTEXT_LOCKED), exporting
 // CCMORPH_PROFILE_LOCK_HELD so in-process writers and child commands do not
 // deadlock. The returned release restores the environment and closes the locks.
-func (l *launcher) acquireLock(names ...string) (release func(), ok bool) {
+func (flow *verbFlow) acquireLock(names ...string) (release func(), ok bool) {
 	key := lockKey(names...)
 	if os.Getenv("CCMORPH_CONTEXT_LOCKED") == key {
 		return func() {}, true
 	}
-	restoreEnv := holdEnv([]string{"CCMORPH_STATE_DIR=" + l.dir}, []string{"MODEL_WINDOW_PROFILE_CONF"})
+	restoreEnv := holdEnv([]string{"CCMORPH_STATE_DIR=" + flow.l.dir}, []string{"MODEL_WINDOW_PROFILE_CONF"})
 	heldEnv, unlock, err := ctxwindow.AcquireProfileLocks(names)
 	if err != nil {
 		restoreEnv()
-		l.err(err.Error())
+		flow.l.err(err.Error())
 		return nil, false
 	}
 	restoreLock := holdEnv([]string{
@@ -44,7 +44,7 @@ func (l *launcher) acquireLock(names ...string) (release func(), ok bool) {
 }
 
 // rm is `ccmorph rm <profile>`: conf, private state, keychain item and lock.
-func (l *launcher) rm(args []string) int {
+func (flow *verbFlow) rm(args []string) int {
 	args = afterDashDash(args)
 	name := ""
 	if len(args) > 0 {
@@ -59,16 +59,16 @@ func (l *launcher) rm(args []string) int {
 	// one refusal. A stem with no private state of its own ("" from .conf, "."
 	// from ..conf) is never one of them: rm must not reach the profiles
 	// directory, and an empty operand stays the usage fault it always was.
-	if !profile.RemovableName(name) && !(profile.OwnStateName(name) && l.hasConfName(name)) {
-		return l.rmBadName("rm", name)
+	if !profile.RemovableName(name) && !(profile.OwnStateName(name) && flow.hasConfName(name)) {
+		return flow.rmBadName("rm", name)
 	}
 	// A name that differs only by case is refused before the leftover branch:
 	// on a volume that ignores letter case, profiles/GW2 is the real gw2.
-	if !l.exists(name) && l.caseTwin(name) != "" {
-		l.noProfile(name)
+	if !flow.l.exists(name) && flow.l.caseTwin(name) != "" {
+		flow.noProfile(name)
 		return 1
 	}
-	release, ok := l.acquireLock(name)
+	release, ok := flow.acquireLock(name)
 	if !ok {
 		return 1
 	}
@@ -76,41 +76,41 @@ func (l *launcher) rm(args []string) int {
 	// What rm offers is what it will remove (GH-837): a leftover from a
 	// cancelled sign-in is the profile home and the live lock, never the auth
 	// directory the browser logins use, so the offer names only paths on disk.
-	pdir, auth := filepath.Join(l.profileDirs, name), filepath.Join(l.dir, "auth", name)
-	live := paths.LiveLockPath(l.profileDirs, name)
-	if !l.exists(name) {
-		if !confirmProfileLeftovers(l, name, pdir, auth, live) {
+	pdir, auth := filepath.Join(flow.l.profileDirs, name), filepath.Join(flow.l.dir, "auth", name)
+	live := paths.LiveLockPath(flow.l.profileDirs, name)
+	if !flow.l.exists(name) {
+		if !confirmProfileLeftovers(flow.l, name, pdir, auth, live) {
 			return 1
 		}
-	} else if !confirmProfileRemoval(l, name, pdir, auth) {
+	} else if !confirmProfileRemoval(flow.l, name, pdir, auth) {
 		return 1
 	}
-	if !l.removeProfileDir(name) {
-		l.err("could not remove credential directory for '" + name + "'")
+	if !flow.removeProfileDir(name) {
+		flow.l.err("could not remove credential directory for '" + name + "'")
 		return 1
 	}
-	_, rawConf, _ := ctxwindow.ReadConf(l.conf(name))
-	if err := os.Remove(l.conf(name)); err != nil && !os.IsNotExist(err) {
-		l.err("could not remove profile '" + name + "'")
+	_, rawConf, _ := ctxwindow.ReadConf(flow.l.conf(name))
+	if err := os.Remove(flow.l.conf(name)); err != nil && !os.IsNotExist(err) {
+		flow.l.err("could not remove profile '" + name + "'")
 		return 1
 	}
-	delete(l.confReads, name) // what was removed must not be read back (GH-561)
+	delete(flow.l.cache.confReads, name) // what was removed must not be read back (GH-561)
 	store.KeychainDelete(name, rawConf)
-	os.Remove(filepath.Join(l.profileDirs, "..", ".locks", name+".lock"))
+	os.Remove(filepath.Join(flow.l.profileDirs, "..", ".locks", name+".lock"))
 	// A saved approval waits for a session that may never end now (#299).
-	store.DropApprovals(l.profileDirs, name)
+	store.DropApprovals(flow.l.profileDirs, name)
 	// The live lock goes with the profile (GH-837), unless a launch still holds
 	// it: that lock is its #185 cover, so it stays and rm says so.
-	if err := store.RemoveLive(l.profileDirs, name); errors.Is(err, paths.ErrLiveHeld) {
-		l.err("kept " + live + ": another launch of '" + name + "' still holds it — `lsof " + live + "` names the holder")
+	if err := store.RemoveLive(flow.l.profileDirs, name); errors.Is(err, paths.ErrLiveHeld) {
+		flow.l.err("kept " + live + ": another launch of '" + name + "' still holds it — `lsof " + live + "` names the holder")
 	} else if err != nil {
-		l.err("kept " + live + ": " + err.Error())
+		flow.l.err("kept " + live + ": " + err.Error())
 	}
-	daemonclient.EvictDaemonProfile(l.dir, name)
-	for _, p := range append(bridge.BridgeFiles(filepath.Join(l.dir, "auth"), name), ops.AdapterFiles(filepath.Join(l.dir, "auth"), name)...) {
+	daemonclient.EvictDaemonProfile(flow.l.dir, name)
+	for _, p := range append(bridge.BridgeFiles(filepath.Join(flow.l.dir, "auth"), name), ops.AdapterFiles(filepath.Join(flow.l.dir, "auth"), name)...) {
 		os.Remove(p)
 	}
-	return finishProfileRemoval(l, name)
+	return finishProfileRemoval(flow.l, name)
 }
 
 func finishProfileRemoval(l *launcher, name string) int {
@@ -125,8 +125,8 @@ func finishProfileRemoval(l *launcher, name string) int {
 			return 1
 		}
 	}
-	fmt.Println(l.accent + "Removed" + l.reset + " " + name)
-	if len(l.confNames()) == 0 {
+	fmt.Println(l.colors.accent + "Removed" + l.colors.reset + " " + name)
+	if len(l.verbs().confNames()) == 0 {
 		// Nothing is left to be the default, so "set one: ccmorph use" would
 		// name a command with no profile to name — and the listing's own "No
 		// profiles yet" would answer it one line later. A home with no conf is
@@ -149,7 +149,7 @@ func confirmProfileLeftovers(l *launcher, name string, candidates ...string) boo
 		}
 	}
 	if len(leftover) == 0 {
-		l.noProfile(name)
+		l.verbs().noProfile(name)
 		return false
 	}
 	fmt.Fprintf(os.Stderr, "Profile '%s' has no .conf. Remove leftover private state?\n  %s\nShared conversation history will be kept.\n", name, strings.Join(leftover, "\n  "))
@@ -200,12 +200,12 @@ func confirmProfileRemoval(l *launcher, name, pdir, auth string) bool {
 }
 
 // removeProfileDir is _ccm_remove_profile_dir: history moves to native first.
-func (l *launcher) removeProfileDir(name string) bool {
-	p := filepath.Join(l.profileDirs, name)
+func (flow *verbFlow) removeProfileDir(name string) bool {
+	p := filepath.Join(flow.l.profileDirs, name)
 	projects := filepath.Join(p, "projects")
 	if fi, err := os.Lstat(projects); err == nil && fi.IsDir() && !paths.IsSymlink(p) {
 		if !keepHistory(projects, filepath.Join(paths.ClaudeHome(), "projects")) {
-			l.err("kept '" + name + "': a session in its history collides with native history")
+			flow.l.err("kept '" + name + "': a session in its history collides with native history")
 			return false
 		}
 	}
@@ -220,7 +220,7 @@ func (l *launcher) removeProfileDir(name string) bool {
 		// RemoveAll below deleted the parked transcripts.
 		hits, err := filepath.Glob(filepath.Join(paths.GlobQuote(p), pat))
 		if err != nil {
-			l.err("kept '" + name + "': could not look for its parked transcripts: " + err.Error())
+			flow.l.err("kept '" + name + "': could not look for its parked transcripts: " + err.Error())
 			return false
 		}
 		parked = append(parked, hits...)
@@ -228,7 +228,7 @@ func (l *launcher) removeProfileDir(name string) bool {
 	for _, d := range parked {
 		if fi, err := os.Lstat(d); err == nil && fi.IsDir() {
 			if !keepHistory(d, filepath.Join(paths.ClaudeHome(), "projects")) {
-				l.err("kept '" + name + "': a session in its history collides with native history")
+				flow.l.err("kept '" + name + "': a session in its history collides with native history")
 				return false
 			}
 		}
@@ -236,21 +236,21 @@ func (l *launcher) removeProfileDir(name string) bool {
 	if paths.Lexists(p) && os.RemoveAll(p) != nil {
 		return false
 	}
-	if auth, ok := l.authDirQuiet(name); ok {
+	if auth, ok := flow.authDirQuiet(name); ok {
 		if paths.IsDir(auth) {
 			os.RemoveAll(auth)
 		}
 	} else {
-		l.err("auth directory for '" + name + "' is a symlink, refusing: " + filepath.Join(l.dir, "auth", name))
+		flow.l.err("auth directory for '" + name + "' is a symlink, refusing: " + filepath.Join(flow.l.dir, "auth", name))
 	}
 	return !paths.Lexists(p)
 }
 
 // mv is `ccmorph mv <old> <new>`, rolled back whole on any failure.
-func (l *launcher) mv(args []string) int {
+func (flow *verbFlow) mv(args []string) int {
 	args = afterDashDash(args)
 	if len(args) < 2 {
-		l.err("usage: " + usageLine("mv"))
+		flow.l.err("usage: " + usageLine("mv"))
 		return 1
 	}
 	// A word the validator refuses can still name a conf on disk — the skipped
@@ -260,46 +260,46 @@ func (l *launcher) mv(args []string) int {
 	// name must always be one every reader can read back, so every other word
 	// keeps the one refusal.
 	for i, n := range args[:2] {
-		if profile.ValidName(n) || (i == 0 && profile.OwnStateName(n) && l.hasConfName(n)) {
+		if profile.ValidName(n) || (i == 0 && profile.OwnStateName(n) && flow.hasConfName(n)) {
 			continue
 		}
-		return l.badName("mv", n)
+		return flow.badName("mv", n)
 	}
 	from, to := args[0], args[1]
 	// A volume that ignores letter case cannot hold both names while the rename
 	// runs, so a case-only rename is refused before any lock or write.
 	if from != to && strings.EqualFold(from, to) {
-		l.err("'" + to + "' differs from '" + from + "' only by letter case; a rename cannot change only the case. Choose another name.")
+		flow.l.err("'" + to + "' differs from '" + from + "' only by letter case; a rename cannot change only the case. Choose another name.")
 		return 1
 	}
-	release, locked := l.acquireLock(from, to)
+	release, locked := flow.acquireLock(from, to)
 	if !locked {
 		return 1
 	}
 	defer release()
-	if !l.exists(from) {
-		l.noProfile(from)
+	if !flow.l.exists(from) {
+		flow.noProfile(from)
 		return 1
 	}
-	if l.exists(to) {
-		l.err("'" + to + "' already exists")
+	if flow.l.exists(to) {
+		flow.l.err("'" + to + "' already exists")
 		return 1
 	}
-	if twin := l.caseTwin(to); twin != "" {
-		l.err(caseClashMsg(to, twin))
+	if twin := flow.l.caseTwin(to); twin != "" {
+		flow.l.err(caseClashMsg(to, twin))
 		return 1
 	}
-	if !moveProfileState(l, from, to) {
+	if !moveProfileState(flow.l, from, to) {
 		return 1
 	}
-	if store.KeychainRename(l.dir, from, to) != nil {
-		l.err("renamed, but '" + to + "' still reads its credential from the keychain item of '" + from + "'")
+	if store.KeychainRename(flow.l.dir, from, to) != nil {
+		flow.l.err("renamed, but '" + to + "' still reads its credential from the keychain item of '" + from + "'")
 	}
 	// The rename moved the conf and the keychain move may have rewritten it:
 	// a read of either name must see what mv left (GH-561).
-	delete(l.confReads, from)
-	delete(l.confReads, to)
-	fmt.Println(l.accent + "Renamed" + l.reset + " " + l.bold + from + l.reset + " → " + l.bold + to + l.reset)
+	delete(flow.l.cache.confReads, from)
+	delete(flow.l.cache.confReads, to)
+	fmt.Println(flow.l.colors.accent + "Renamed" + flow.l.colors.reset + " " + flow.l.colors.bold + from + flow.l.colors.reset + " → " + flow.l.colors.bold + to + flow.l.colors.reset)
 	return 0
 }
 
@@ -335,7 +335,7 @@ func moveProfileState(l *launcher, from, to string) bool {
 			movedB = true
 		}
 	}
-	if ok && l.active() == from {
+	if ok && l.verbs().active() == from {
 		ok = atomicWrite(filepath.Join(l.dir, "active"), to+"\n") == nil
 	}
 	if !ok {

@@ -12,7 +12,7 @@ import (
 )
 
 // migrateCredentials avoids asking for Keychain access when no plain key remains.
-func (l *launcher) migrateCredentials(confs []string) {
+func (flow *sessionRunner) migrateCredentials(confs []string) {
 	if !isDarwin() || os.Getenv("CCMORPH_CONTEXT_LOCKED") != "" {
 		return
 	}
@@ -24,11 +24,11 @@ func (l *launcher) migrateCredentials(confs []string) {
 		for _, line := range strings.Split(string(b), "\n") {
 			key, value, _ := strings.Cut(line, "=")
 			if (key == "api_key" || key == "token") && value != "" && !strings.HasPrefix(value, "keychain:") {
-				if err := store.KeychainMigrate(l.dir); err != nil {
+				if err := store.KeychainMigrate(flow.l.dir); err != nil {
 					fmt.Fprintln(os.Stderr, err)
 				}
-				l.storeReads = nil
-				l.confReads = nil
+				flow.l.cache.storeReads = nil
+				flow.l.cache.confReads = nil
 				return
 			}
 		}
@@ -48,9 +48,9 @@ func windowCall[T any](l *launcher, what, name string, fn func() T) (T, bool) {
 	})
 }
 
-func (l *launcher) modelWindow(name, model string) ctxwindow.Record {
-	rec, _ := try(l, "resolve window", func() ctxwindow.Record {
-		return ctxwindow.LoadInputs(l.conf(name)).Resolve(model)
+func (flow *sessionRunner) modelWindow(name, model string) ctxwindow.Record {
+	rec, _ := try(flow.l, "resolve window", func() ctxwindow.Record {
+		return ctxwindow.LoadInputs(flow.l.conf(name)).Resolve(model)
 	})
 	return rec
 }
@@ -71,9 +71,9 @@ type launchWindowResult struct {
 	modelWindows map[string]int64
 }
 
-func (l *launcher) launchWindow(name, model string, withModelWindows bool) ([]string, map[string]int64) {
-	res, ok := windowCall(l, "launch-window", name, func() launchWindowResult {
-		fields, mw := ops.LaunchWindow(name, model, l.settingsSources(name), withModelWindows)
+func (flow *sessionRunner) launchWindow(name, model string, withModelWindows bool) ([]string, map[string]int64) {
+	res, ok := windowCall(flow.l, "launch-window", name, func() launchWindowResult {
+		fields, mw := ops.LaunchWindow(name, model, flow.l.settingsSources(name), withModelWindows)
 		return launchWindowResult{fields: fields, modelWindows: mw}
 	})
 	if !ok {
@@ -82,7 +82,7 @@ func (l *launcher) launchWindow(name, model string, withModelWindows bool) ([]st
 	return res.fields, res.modelWindows
 }
 
-func (l *launcher) tierAlias(name, tier string) (string, bool) {
-	v, rc := l.configStore("get", name, "env."+modelid.TierEnvKey(tier))
+func (flow *sessionRunner) tierAlias(name, tier string) (string, bool) {
+	v, rc := flow.l.configStore("get", name, "env."+modelid.TierEnvKey(tier))
 	return v, rc == 0 && v != ""
 }

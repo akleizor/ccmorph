@@ -26,7 +26,7 @@ func TestModelWindowResolvesInProcessWithoutCoreBinary(t *testing.T) {
 		libexec:     t.TempDir(), // no ccmorph-core binary present
 		profileDirs: t.TempDir(),
 	}
-	got := l.modelWindow("gw", "claude-sonnet-5-5")
+	got := l.runner().modelWindow("gw", "claude-sonnet-5-5")
 	if got.Window != 1000000 || got.SendID != "claude-sonnet-5-5[1m]" {
 		t.Fatalf("unexpected resolved window: %+v", got)
 	}
@@ -62,7 +62,7 @@ func TestLaunchWindowSinglePassResolvesFieldsAndModelWindows(t *testing.T) {
 		profileDirs: profileDirs,
 	}
 
-	fields, mw := l.launchWindow("gw", "model-a", true)
+	fields, mw := l.runner().launchWindow("gw", "model-a", true)
 	if w := field(fields, 1); w != "131072" {
 		t.Fatalf("launched window = %q (fields=%q), want 131072", w, fields)
 	}
@@ -81,7 +81,7 @@ func TestLaunchWindowSinglePassResolvesFieldsAndModelWindows(t *testing.T) {
 		}
 	}
 
-	fieldsOnly, mwOff := l.launchWindow("gw", "model-a", false)
+	fieldsOnly, mwOff := l.runner().launchWindow("gw", "model-a", false)
 	if mwOff != nil {
 		t.Fatalf("withModelWindows=false returned non-nil map: %v", mwOff)
 	}

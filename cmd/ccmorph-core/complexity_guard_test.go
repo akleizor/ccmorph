@@ -226,6 +226,13 @@ func TestUtilPackageScopeBudget(t *testing.T) {
 	t.Logf("util: %d production lines; %d exports used only by cli/ or cmd/", lines, len(exclusive))
 }
 
+func TestCLIStructAndMethodLimits(t *testing.T) {
+	t.Parallel()
+	for _, violation := range checkCLIStructAndMethodLimits(repoRoot(t), 15, 60) {
+		t.Error(violation)
+	}
+}
+
 func checkCLIStructAndMethodLimits(root string, maxStructFields, maxLauncherMethods int) []string {
 	return cliStructAndMethodViolations(os.DirFS(root), maxStructFields, maxLauncherMethods)
 }

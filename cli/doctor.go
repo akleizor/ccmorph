@@ -31,16 +31,16 @@ var authStatusDeadline = 10 * time.Second
 // doctorVerb is `ccmorph doctor [--verbose] [profile|-i]` and
 // `ccmorph doctor check <profile> <model> [--json]`. Plain doctor is read-only,
 // so it runs before the state dirs are secured.
-func (l *launcher) doctorVerb(args []string) int {
+func (flow *doctorFlow) doctorVerb(args []string) int {
 	if len(args) > 0 && args[0] == "check" {
-		if !l.secureDirs(false) {
-			l.err("cannot secure ccmorph directories")
+		if !flow.l.secureDirs(false) {
+			flow.l.err("cannot secure ccmorph directories")
 			return 1
 		}
-		return l.check(args[1:])
+		return flow.check(args[1:])
 	}
 	if len(args) > 2 {
-		return l.extraArg("doctor", args[2])
+		return flow.l.extraArg("doctor", args[2])
 	}
 	verbose := false
 	rest := make([]string, 0, len(args))
@@ -53,50 +53,50 @@ func (l *launcher) doctorVerb(args []string) int {
 	}
 	args = rest
 	if len(args) > 1 {
-		return l.extraArg("doctor", args[1])
+		return flow.l.extraArg("doctor", args[1])
 	}
 	name := ""
 	if len(args) == 1 {
 		name = args[0]
 	}
 	if interactive(name) {
-		picked, ok := l.menuProfile()
+		picked, ok := flow.l.verbs().menuProfile()
 		if !ok {
 			return 1
 		}
 		name = picked
 	}
-	return l.doctor(name, verbose)
+	return flow.diagnose(name, verbose)
 }
 
-func (l *launcher) doctor(name string, verbose bool) int {
+func (flow *doctorFlow) diagnose(name string, verbose bool) int {
 	if name == "" {
 		// readActiveFile, the read the launch's readActive stands on — not
 		// readActive itself: doctor keeps its own reading of the default. An
 		// empty or unreadable one is no profile selected, not a refusal, and
 		// doctor never writes, where readActive re-tightens the file to 0600.
-		if read, ok := l.readActiveFile(); ok {
+		if read, ok := flow.l.readActiveFile(); ok {
 			name = read
 		}
 	}
 	if name == "" {
-		if len(l.confNames()) == 0 {
-			return l.doctorEnvironment()
+		if len(flow.l.verbs().confNames()) == 0 {
+			return flow.doctorEnvironment()
 		}
-		l.status("FAIL", "profile: no profile selected (use: ccmorph doctor <profile>)")
+		flow.status("FAIL", "profile: no profile selected (use: ccmorph doctor <profile>)")
 		// GH-2209: the daemon runs without needing any profile (serve starts
 		// it for the whole state dir), so a report that resolves no profile
 		// still has a daemon to answer for.
-		l.doctorDaemonBinary()
-		l.accountsHint()
+		flow.doctorDaemonBinary()
+		flow.l.verbs().accountsHint()
 		return 1
 	}
 	if !profile.ValidName(name) {
-		return l.badName("doctor", name)
+		return flow.l.verbs().badName("doctor", name)
 	}
-	conf := filepath.Join(l.dir, name+".conf")
+	conf := filepath.Join(flow.l.dir, name+".conf")
 	recreate := "edit " + conf + " to fix it, or re-create the profile: ccmorph rm " + name + " && ccmorph add " + name
-	f, ok := readDoctorProfile(l, name, conf, recreate)
+	f, ok := readDoctorProfile(flow.l, name, conf, recreate)
 	if !ok {
 		return 1
 	}
@@ -106,22 +106,22 @@ func (l *launcher) doctor(name string, verbose bool) int {
 		key, keyField = f["token"], "token"
 	}
 	if typ == "" {
-		l.status("FAIL", "config: missing type")
-		l.status("FAIL", "not ready: "+recreate)
+		flow.status("FAIL", "config: missing type")
+		flow.status("FAIL", "not ready: "+recreate)
 		return 1
 	}
-	d := doctorRunner{l: l, name: name, conf: conf, f: f, typ: typ, base: base, key: key, keyField: keyField}
+	d := doctorRunner{l: flow.l, name: name, conf: conf, f: f, typ: typ, base: base, key: key, keyField: keyField}
 	d.reportProfile(recreate)
-	d.home = filepath.Join(l.profileDirs, name)
+	d.home = filepath.Join(flow.l.profileDirs, name)
 	d.reportHome()
 	if f["private"] == "1" {
 		d.report("INFO", "history: deleted when the session ends (private=1)")
 	}
 	d.reportSettings()
 	d.reportRoute(verbose)
-	l.doctorCompinit(l.doctorCompletion())
+	flow.doctorCompinit(flow.doctorCompletion())
 	d.reportMasking()
-	l.doctorRemoteControl(name, f)
+	flow.doctorRemoteControl(name, f)
 	return d.verdict()
 }
 
@@ -134,7 +134,7 @@ func readDoctorProfile(l *launcher, name, conf, recreate string) (map[string]str
 		if paths.IsSymlink(conf) {
 			l.status("FAIL", "profile: missing or symlinked config ("+conf+")")
 		} else {
-			l.status("FAIL", "profile: "+l.noProfileMsg(name))
+			l.status("FAIL", "profile: "+l.verbs().noProfileMsg(name))
 		}
 		return nil, false
 	}
@@ -214,15 +214,15 @@ func (d *doctorRunner) reportProfile(recreate string) {
 	}
 	d.report("OK", "profile: "+name+" ("+profile.KindLabel(typ, f["provider"])+")")
 	d.report("OK", "ccmorph: "+l.version+" (command: ccmorph)")
-	l.doctorDaemonBinary()
-	if !l.doctorClaude() && d.firstFix == "" {
+	l.doctor().doctorDaemonBinary()
+	if !l.doctor().doctorClaude() && d.firstFix == "" {
 		d.firstFix = ops.ClaudeMissing
 	}
 	if typ == "provider" {
 		// The launch's own refusal, in its words (providerStartRefusal, which
 		// hop asks too): a bridge that cannot start is a profile that is not
 		// ready (#787).
-		if why := l.providerStartRefusal(name); why != "" {
+		if why := l.runner().providerStartRefusal(name); why != "" {
 			d.report("FAIL", "provider bridge: "+why, why)
 		} else {
 			driver := bridge.BridgeDriverForIn(l.dir, f["provider"])
@@ -292,7 +292,7 @@ func (d *doctorRunner) reportSettings() {
 	settings := l.profileLayer(name)
 	// The effective model is named below and adjudicated by DoctorRoute when the
 	// listing answers (#267); read it once, read-only.
-	d.savedModel = l.accountModel(name)
+	d.savedModel = l.verbs().accountModel(name)
 	model, tierMissing := doctorResolveModel(l, name, d.savedModel, d.typ, d.base, d.f)
 	d.model = model
 	broken := d.reportSettingsFiles(settings)
@@ -300,7 +300,7 @@ func (d *doctorRunner) reportSettings() {
 	if tierMissing != "" {
 		// Launch's own refusal (adapterModel), in its words: the alias, where it
 		// came from, and the one command that picks a served model (#475, #862).
-		d.report("FAIL", "model: "+ops.UnservedTier(name, tierMissing, l.modelOrigin(name), nil), ops.UnservedTierFix(name))
+		d.report("FAIL", "model: "+ops.UnservedTier(name, tierMissing, l.verbs().modelOrigin(name), nil), ops.UnservedTierFix(name))
 	}
 }
 
@@ -315,7 +315,7 @@ func doctorResolveModel(l *launcher, name, savedModel, typ, base string, f map[s
 	if bare := modelid.TierWord(savedModel); modelid.IsTier(bare) && typ == "apikey" && !util.NativeBase(base) {
 		if resolved, ok := resolveTier(savedModel,
 			func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
-			func(tier string) (string, bool) { return l.tierAlias(name, tier) }); ok {
+			func(tier string) (string, bool) { return l.runner().tierAlias(name, tier) }); ok {
 			model = resolved
 		} else {
 			tierMissing = bare
@@ -369,11 +369,11 @@ func (d *doctorRunner) reportEffectiveDefaults(broken string) {
 		effortModel := savedModel
 		if strings.HasPrefix(effortModel, "claude-") &&
 			(typ == "provider" || (typ == "apikey" && !util.NativeBase(base))) {
-			if send := l.modelWindow(name, effortModel).SendID; send != "" {
+			if send := l.runner().modelWindow(name, effortModel).SendID; send != "" {
 				effortModel = send
 			}
 		}
-		switch effort := l.savedEffort(name, effortModel); effort {
+		switch effort := l.runner().savedEffort(name, effortModel); effort {
 		case "":
 			d.report("INFO", "effective effort: "+unsavedEffortWords+" (no saved effort)")
 		case top:
@@ -439,7 +439,7 @@ func (d *doctorRunner) reportCredentials(keyRejected bool) {
 			// never answers must not hold the verdict. A real signed-out
 			// status still prints its JSON and exits 1, so the answer is read
 			// from the output, not the exit code.
-			out, answered := l.signInStatus(name)
+			out, answered := l.doctor().signInStatus(name)
 			kind, msg, fix := subSignInVerdict(name, out, answered)
 			d.report(kind, msg, fix)
 		case "provider":
@@ -545,8 +545,8 @@ func (d *doctorRunner) verdict() int {
 // masking row (#293) this warns without weighing on the verdict: the daemon
 // runs and the profile starts — the fix is a daemon restart, not a profile
 // edit.
-func (l *launcher) doctorDaemonBinary() {
-	h, err := probeDaemon(daemonclient.DaemonSocketPath(l.dir))
+func (flow *doctorFlow) doctorDaemonBinary() {
+	h, err := probeDaemon(daemonclient.DaemonSocketPath(flow.l.dir))
 	if err != nil {
 		return
 	}
@@ -556,8 +556,8 @@ func (l *launcher) doctorDaemonBinary() {
 	}
 	switch {
 	case h.Outdated:
-		l.status("WARN", "daemon: v"+ver+" runs a binary the on-disk ccmorph has since replaced — restart the daemon to pick up the upgrade")
+		flow.status("WARN", "daemon: v"+ver+" runs a binary the on-disk ccmorph has since replaced — restart the daemon to pick up the upgrade")
 	case bridge.IsCoreIdentityOlder(h.Binary, bridge.CurrentCoreIdentity()):
-		l.status("WARN", "daemon: v"+ver+" is older than this ccmorph (v"+l.version+") — restart the daemon to pick up the upgrade")
+		flow.status("WARN", "daemon: v"+ver+" is older than this ccmorph (v"+flow.l.version+") — restart the daemon to pick up the upgrade")
 	}
 }

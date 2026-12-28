@@ -10,8 +10,8 @@ import (
 )
 
 // serve is `ccmorph serve`: delegates to gatewayd.ServeIO.
-func (l *launcher) serve(args []string) int {
-	return gatewayd.ServeIO(l.dir, l.profileDirs, filepath.Join(l.libexec, "ccmorph-core"), args, os.Stdout, os.Stderr, nil)
+func (flow *verbFlow) serve(args []string) int {
+	return gatewayd.ServeIO(flow.l.dir, flow.l.profileDirs, filepath.Join(flow.l.libexec, "ccmorph-core"), args, os.Stdout, os.Stderr, nil)
 }
 
 // probeDaemon is the daemon /health probe seam (daemonclient.ProbeDaemonHealth over

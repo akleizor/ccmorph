@@ -48,7 +48,7 @@ func gatewayProgress(name string) (onProgress func(), clear func()) {
 // gatewayStrip names the environment keys a gateway request must not carry:
 // inside the Remote Control edge, its proxy belongs to the edge's own route and
 // a named profile never dials through it (see resolveLaunch).
-func (l *launcher) gatewayStrip() []string {
+func (flow *sessionRunner) gatewayStrip() []string {
 	if inEdge() {
 		return edgeEnv
 	}
@@ -75,13 +75,13 @@ func nativeBase(base string) (b string, native bool) {
 // the per-model override for the model it runs at — Claude Code consults those
 // before the top-level default, so the launch does too — else the profile's
 // own default. Empty when neither is saved (#356).
-func (l *launcher) savedEffort(name, model string) string {
+func (flow *sessionRunner) savedEffort(name, model string) string {
 	if model != "" {
-		if v, rc := l.configStore("get", name, "effort."+model); rc == 0 && v != "" {
+		if v, rc := flow.l.configStore("get", name, "effort."+model); rc == 0 && v != "" {
 			return v
 		}
 	}
-	v, _ := l.configStore("get", name, "effort")
+	v, _ := flow.l.configStore("get", name, "effort")
 	return v
 }
 
@@ -137,16 +137,16 @@ func stripPermissionModeRelay(args []string) []string {
 // from its transcript when the caller did not explicitly pass a permission
 // flag on argv. Claude Code records permissionMode in the transcript but does
 // not restore it on --resume, falling back to settings.permissions.defaultMode.
-func (l *launcher) inheritResumePermission(args []string, resume string, flags launchFlags, opensSession bool, table map[string]string) ([]string, map[string]string) {
+func (flow *sessionRunner) inheritResumePermission(args []string, resume string, flags launchFlags, opensSession bool, table map[string]string) ([]string, map[string]string) {
 	if !opensSession || resume == "" || flags.UserPermission {
 		return args, table
 	}
-	mode, ok := l.resumePermissionMode(resume)
+	mode, ok := flow.resumePermissionMode(resume)
 	if !ok {
 		return args, table
 	}
 	if table == nil {
-		table = l.claudeArity()
+		table = flow.l.claudeArity()
 	}
 	if mode == "bypassPermissions" {
 		if table["--dangerously-skip-permissions"] == "flag" {

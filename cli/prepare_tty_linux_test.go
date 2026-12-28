@@ -183,10 +183,9 @@ func TestPrepareCmdTerminalInputChild(t *testing.T) {
 	l := &launcher{
 		dir:         dir,
 		profileDirs: filepath.Join(dir, "profiles"),
-		confReads:   map[string]*confMemo{},
-		storeReads:  map[string]*storeMemo{},
+		cache:       cacheState{confReads: map[string]*confMemo{}, storeReads: map[string]*storeMemo{}},
 	}
-	if rc := l.use([]string{"tty"}); rc != 0 {
+	if rc := l.verbs().use([]string{"tty"}); rc != 0 {
 		t.Fatalf("use returned %d", rc)
 	}
 	fg, err := foregroundPgrp(0)

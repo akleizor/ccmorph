@@ -116,16 +116,16 @@ func helpGrid(w int, label, desc string, width int) {
 	}
 }
 
-func (l *launcher) usage(topic string) int {
-	return l.usageAt(topic, helpWidth())
+func (flow *verbFlow) usage(topic string) int {
+	return flow.usageAt(topic, helpWidth())
 }
 
 // confDirSpelling is the state root as a help page spells a conf file's
 // directory: the root this launcher resolved, cleaned, spelled ~/… under the
 // home directory — so the default root spells itself ~/.config/ccmorph and
 // only a redirected one changes a page.
-func (l *launcher) confDirSpelling() string {
-	return paths.SpelledFromHome(l.dir)
+func (flow *verbFlow) confDirSpelling() string {
+	return paths.SpelledFromHome(flow.l.dir)
 }
 
 // profileTemplate is the profile.conf.example this install holds, spelled for a
@@ -133,11 +133,11 @@ func (l *launcher) confDirSpelling() string {
 // install.sh copies the template to that root on a clone or one-line install;
 // a Homebrew package and a source checkout keep the repository's tree, so it
 // is in share/ there.
-func (l *launcher) profileTemplate() string {
-	if l.libDir == "" {
+func (flow *verbFlow) profileTemplate() string {
+	if flow.l.libDir == "" {
 		return ""
 	}
-	root := filepath.Dir(filepath.Clean(l.libDir))
+	root := filepath.Dir(filepath.Clean(flow.l.libDir))
 	for _, p := range []string{
 		filepath.Join(root, "profile.conf.example"),
 		filepath.Join(root, "share", "profile.conf.example"),
@@ -151,9 +151,9 @@ func (l *launcher) profileTemplate() string {
 
 // templateNote ends the config page: where this install keeps the template that
 // lists every key a conf file may carry (#392).
-func (l *launcher) templateNote() string {
+func (flow *verbFlow) templateNote() string {
 	const lead = "Every key a profile's conf file may carry, including ones no menu offers, is\nlisted with what it does in "
-	if p := l.profileTemplate(); p != "" {
+	if p := flow.profileTemplate(); p != "" {
 		return lead + "this install's template:\n  " + p
 	}
 	return lead + "the template profile.conf.example, which this\ninstall is missing: reinstall ccmorph to restore it."
@@ -161,14 +161,14 @@ func (l *launcher) templateNote() string {
 
 // usageAt prints a help page wrapped to width columns (helpWidth). width 0 is
 // what a pipe receives: the authored lines, unwrapped.
-func (l *launcher) usageAt(topic string, width int) int {
+func (flow *verbFlow) usageAt(topic string, width int) int {
 	if topic == "" || topic == "all" {
-		l.printHelpIndex(topic == "all", width)
+		flow.printHelpIndex(topic == "all", width)
 		return 0
 	}
 	t, ok := usageTopics[topic]
 	if !ok {
-		l.err("unknown help topic '" + topic + "'. Run: ccmorph help all")
+		flow.l.err("unknown help topic '" + topic + "'. Run: ccmorph help all")
 		return 2
 	}
 	if u := usageLine(topic); width > 0 && len("Usage: "+u) > width {
@@ -188,8 +188,8 @@ func (l *launcher) usageAt(topic string, width int) int {
 			"  More sign-ins: browser and device-code sign-ins use cliproxyapi.",
 			"  Install it: " + adapter.ClipInstallStep() + ", then run: ccmorph add <profile>.",
 		}
-		if list, _ := addProvidersIn(l.dir); len(list) > 0 {
-			for _, group := range providerSignInHelpGroups(l.dir, list) {
+		if list, _ := addProvidersIn(flow.l.dir); len(list) > 0 {
+			for _, group := range providerSignInHelpGroups(flow.l.dir, list) {
 				lines = append(lines, "  "+group)
 			}
 		}
@@ -203,7 +203,7 @@ func (l *launcher) usageAt(topic string, width int) int {
 	// printed after the wrap below, so no terminal width can break it across
 	// lines or collapse the spaces inside it (GH-730).
 	settings := ""
-	if l.dir != "" {
+	if flow.l.dir != "" {
 		if topic == "router" {
 			// The router page names the settings file "router status" names,
 			// joined exactly as the router joins it — filepath.Join over the
@@ -212,17 +212,17 @@ func (l *launcher) usageAt(topic string, width int) int {
 			// the root, "." among them (GH-730).
 			if before, _, found := strings.Cut(body, "\n  ~/.config/ccmorph/router.json"); found {
 				body = before
-				settings = "  " + filepath.Join(filepath.Clean(l.dir), "router.json")
+				settings = "  " + filepath.Join(filepath.Clean(flow.l.dir), "router.json")
 			}
 		} else {
 			// Every other page keeps spelling a root under home ~/… (GH-384).
-			body = strings.ReplaceAll(body, "~/.config/ccmorph/", l.confDirSpelling()+"/")
+			body = strings.ReplaceAll(body, "~/.config/ccmorph/", flow.confDirSpelling()+"/")
 		}
 	}
 	// The template's path is the code's, not the state root's: added after the
 	// conf-dir rewrite, so a redirected root never rewrites it (#392).
 	if topic == "config" {
-		body += "\n\n" + l.templateNote()
+		body += "\n\n" + flow.templateNote()
 	}
 	fmt.Println(wrapBody(body, width))
 	if settings != "" {
@@ -234,9 +234,9 @@ func (l *launcher) usageAt(topic string, width int) int {
 	return 0
 }
 
-func (l *launcher) printHelpIndex(all bool, width int) {
+func (flow *verbFlow) printHelpIndex(all bool, width int) {
 	help := func(k, t string) { helpGrid(32, k, t, width) }
-	head := func(s string) { fmt.Println("\n" + l.bold + s + l.reset) }
+	head := func(s string) { fmt.Println("\n" + flow.l.colors.bold + s + flow.l.colors.reset) }
 	// `all` is the same page with the rest of the vocabulary below the
 	// everyday groups, not the short page printed again inside it (#365).
 	// Every row prints the command's own page synopsis (usageLine), so the
@@ -282,7 +282,7 @@ func (l *launcher) printHelpIndex(all bool, width int) {
 	// for a reader with no profile yet: one who has any is past it, and the
 	// example name might be a profile they already have (#365).
 	fmt.Println()
-	if len(l.confNames()) == 0 {
+	if len(flow.confNames()) == 0 {
 		fmt.Println("Start here: ccmorph add work")
 	}
 	if !all {

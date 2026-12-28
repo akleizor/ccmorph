@@ -24,7 +24,7 @@ func TestPrelaunchEscalatesPastIgnoredSIGALRM(t *testing.T) {
 		t.Setenv("CCMORPH_PRELAUNCH", exe)
 		t.Setenv("CCMORPH_TEST_PRELAUNCH_MODE", "ok")
 		t.Setenv("CCMORPH_TEST_PRELAUNCH_OUT", outFile)
-		l.prelaunch("demo")
+		l.runner().prelaunch("demo")
 		got, err := os.ReadFile(outFile)
 		if err != nil {
 			t.Fatalf("read hook output: %v", err)
@@ -45,7 +45,7 @@ func TestPrelaunchEscalatesPastIgnoredSIGALRM(t *testing.T) {
 		t.Setenv("CCMORPH_PRELAUNCH", exe)
 		t.Setenv("CCMORPH_TEST_PRELAUNCH_MODE", "ignore-alrm")
 		t.Setenv("CCMORPH_TEST_PRELAUNCH_OUT", pidFile)
-		l.prelaunch("demo")
+		l.runner().prelaunch("demo")
 
 		raw, err := os.ReadFile(pidFile)
 		if err != nil {

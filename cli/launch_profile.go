@@ -167,7 +167,7 @@ func (l *launcher) resolveDefault() (string, error) {
 		return "", err
 	}
 	if !found {
-		return "", errors.New(l.noProfileMsg(name))
+		return "", errors.New(l.verbs().noProfileMsg(name))
 	}
 	return name, nil
 }
@@ -207,7 +207,7 @@ type confMemo struct {
 // returned as a copy — the fresh map profile.Read hands each caller, which some
 // of them then edit.
 func (l *launcher) readProfile(name string, warn func(string)) (map[string]string, error) {
-	m := l.confReads[name]
+	m := l.cache.confReads[name]
 	if m == nil {
 		m = l.loadProfile(name)
 		l.memoProfile(name, m)
@@ -227,10 +227,10 @@ func (l *launcher) loadProfile(name string) *confMemo {
 }
 
 func (l *launcher) memoProfile(name string, m *confMemo) {
-	if l.confReads == nil {
-		l.confReads = map[string]*confMemo{}
+	if l.cache.confReads == nil {
+		l.cache.confReads = map[string]*confMemo{}
 	}
-	l.confReads[name] = m
+	l.cache.confReads[name] = m
 }
 
 // writeConf is one profile's conf written the way every verb writes it, and the
@@ -238,7 +238,7 @@ func (l *launcher) memoProfile(name string, m *confMemo) {
 // read must see (GH-561).
 func (l *launcher) writeConf(name, content string) error {
 	err := atomicWrite(l.conf(name), content)
-	delete(l.confReads, name)
+	delete(l.cache.confReads, name)
 	return err
 }
 
@@ -316,5 +316,5 @@ func holdEnv(set, drop []string) func() {
 
 func (l *launcher) storeArgs(verb, name, key string) store.StoreArgs {
 	return store.StoreArgs{Op: verb, Conf: l.conf(name), Settings: l.profileLayer(name), Key: key, Shared: l.canonical(),
-		Mapping: l.mapping, Live: store.LiveFile(l.profileDirs, name)}
+		Mapping: l.env.mapping, Live: store.LiveFile(l.profileDirs, name)}
 }

@@ -24,7 +24,7 @@ type uninstallGuard struct {
 func guardUninstallPlan(plan *uninstallPlan) {
 	g := newUninstallGuard(plan)
 	g.collect()
-	plan.Rm, plan.Links = g.judge(plan.Rm, plan.Links)
+	plan.Rm, plan.preserve.Links = g.judge(plan.Rm, plan.preserve.Links)
 }
 
 func newUninstallGuard(plan *uninstallPlan) *uninstallGuard {

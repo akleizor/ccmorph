@@ -16,39 +16,39 @@ func TestLaunchFlags(t *testing.T) {
 		argv   []string
 		want   launchFlags
 	}{
-		{false, nil, launchFlags{AskMissingModel: true}},
-		{false, []string{"--model", "m1"}, launchFlags{Model: "m1", UserModel: true, SkipModel: true, AskMissingModel: true}},
+		{false, nil, launchFlags{model: launchModelFlags{AskMissing: true}}},
+		{false, []string{"--model", "m1"}, launchFlags{model: launchModelFlags{ID: "m1", Explicit: true, Skip: true, AskMissing: true}}},
 		{true, []string{"--resume", "abc"}, launchFlags{Resume: "abc", Resuming: true}},
-		{false, []string{"--resume", "abc"}, launchFlags{Resume: "abc", Resuming: true, SkipModel: true}},
+		{false, []string{"--resume", "abc"}, launchFlags{Resume: "abc", Resuming: true, model: launchModelFlags{Skip: true}}},
 		// Every resume spelling marks the launch as resuming (#356): the saved
 		// effort is a default for new conversations only.
 		{true, []string{"--resume"}, launchFlags{Resuming: true}},
-		{false, []string{"--resume=abc"}, launchFlags{Resume: "abc", Resuming: true, SkipModel: true}},
+		{false, []string{"--resume=abc"}, launchFlags{Resume: "abc", Resuming: true, model: launchModelFlags{Skip: true}}},
 		// The = spelling carries its value inside the token, empty or not: the
 		// last selector wins, so a final --resume= clears the session named
 		// before it (a routed launch reads Resume to pick its model, run.go).
-		{false, []string{"--resume=abc", "--resume="}, launchFlags{Resuming: true, SkipModel: true}},
+		{false, []string{"--resume=abc", "--resume="}, launchFlags{Resuming: true, model: launchModelFlags{Skip: true}}},
 		{true, []string{"--resume", "abc", "--resume="}, launchFlags{Resuming: true}},
-		{false, []string{"-c"}, launchFlags{Resuming: true, SkipModel: true}},
-		{false, []string{"--continue"}, launchFlags{Resuming: true, SkipModel: true}},
-		{false, []string{"--from-pr", "12"}, launchFlags{Resuming: true, SkipModel: true}},
+		{false, []string{"-c"}, launchFlags{Resuming: true, model: launchModelFlags{Skip: true}}},
+		{false, []string{"--continue"}, launchFlags{Resuming: true, model: launchModelFlags{Skip: true}}},
+		{false, []string{"--from-pr", "12"}, launchFlags{Resuming: true, model: launchModelFlags{Skip: true}}},
 		{false, []string{"--from-pr=12"}, launchFlags{Resuming: true}},
 		// #356: a typed effort is the person's own decision; a bare --effort stays
 		// on the argv for Claude Code to judge, and a flag-shaped token is its
 		// value (#334), never an option.
-		{false, []string{"--effort", "xhigh"}, launchFlags{Effort: "xhigh", UserEffort: true, AskMissingModel: true}},
-		{false, []string{"--effort=low"}, launchFlags{Effort: "low", UserEffort: true, AskMissingModel: true}},
-		{false, []string{"--effort"}, launchFlags{UserEffort: true, AskMissingModel: true}},
-		{false, []string{"--effort="}, launchFlags{UserEffort: true, AskMissingModel: true}},
-		{false, []string{"--effort", "--continue"}, launchFlags{Effort: "--continue", UserEffort: true, AskMissingModel: true}},
+		{false, []string{"--effort", "xhigh"}, launchFlags{Effort: "xhigh", UserEffort: true, model: launchModelFlags{AskMissing: true}}},
+		{false, []string{"--effort=low"}, launchFlags{Effort: "low", UserEffort: true, model: launchModelFlags{AskMissing: true}}},
+		{false, []string{"--effort"}, launchFlags{UserEffort: true, model: launchModelFlags{AskMissing: true}}},
+		{false, []string{"--effort="}, launchFlags{UserEffort: true, model: launchModelFlags{AskMissing: true}}},
+		{false, []string{"--effort", "--continue"}, launchFlags{Effort: "--continue", UserEffort: true, model: launchModelFlags{AskMissing: true}}},
 		// #334: a value that looks like a flag is the option's value, not a resume.
-		{false, []string{"--system-prompt", "--continue"}, launchFlags{AskMissingModel: true}},
+		{false, []string{"--system-prompt", "--continue"}, launchFlags{model: launchModelFlags{AskMissing: true}}},
 		{false, []string{"-p", "hi", "--dangerously-skip-permissions"}, launchFlags{UserPermission: true, Relay: []string{"--dangerously-skip-permissions"}}},
-		{false, []string{"--permission-mode", "plan"}, launchFlags{AskMissingModel: true, UserPermission: true, Relay: []string{"--permission-mode", "plan"}}},
-		{false, []string{"--permission-mode=bypassPermissions"}, launchFlags{AskMissingModel: true, UserPermission: true, Relay: []string{"--permission-mode=bypassPermissions"}}},
-		{false, []string{"--allow-dangerously-skip-permissions"}, launchFlags{AskMissingModel: true, Relay: []string{"--allow-dangerously-skip-permissions"}}},
-		{false, []string{"--permission-mode", "--continue"}, launchFlags{AskMissingModel: true, UserPermission: true, Relay: []string{"--permission-mode", "--continue"}}},
-		{true, []string{"x", "--model", "-i"}, launchFlags{AskMissingModel: true, Interactive: true, Drop: []int{2}}},
+		{false, []string{"--permission-mode", "plan"}, launchFlags{model: launchModelFlags{AskMissing: true}, UserPermission: true, Relay: []string{"--permission-mode", "plan"}}},
+		{false, []string{"--permission-mode=bypassPermissions"}, launchFlags{model: launchModelFlags{AskMissing: true}, UserPermission: true, Relay: []string{"--permission-mode=bypassPermissions"}}},
+		{false, []string{"--allow-dangerously-skip-permissions"}, launchFlags{model: launchModelFlags{AskMissing: true}, Relay: []string{"--allow-dangerously-skip-permissions"}}},
+		{false, []string{"--permission-mode", "--continue"}, launchFlags{model: launchModelFlags{AskMissing: true}, UserPermission: true, Relay: []string{"--permission-mode", "--continue"}}},
+		{true, []string{"x", "--model", "-i"}, launchFlags{model: launchModelFlags{AskMissing: true, Drop: []int{2}}, Interactive: true}},
 		{false, []string{"--", "--model", "m"}, launchFlags{}},
 	} {
 		got, err := parseLaunchFlags(c.routed, c.argv, arity)
@@ -233,7 +233,7 @@ func TestInheritResumePermission(t *testing.T) {
 			want:         []string{"--resume", "s-bypass", "--version"},
 		},
 	} {
-		got, _ := l.inheritResumePermission(c.args, c.resume, c.flags, c.opensSession, c.arity)
+		got, _ := l.runner().inheritResumePermission(c.args, c.resume, c.flags, c.opensSession, c.arity)
 		if !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
 		}

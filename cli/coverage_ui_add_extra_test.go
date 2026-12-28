@@ -26,8 +26,8 @@ func extraLauncher(t *testing.T) *launcher {
 	t.Setenv("TMPDIR", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
 	t.Cleanup(func() {
-		if l.liveProfile != "" {
-			store.ReleaseLive(l.profileDirs, l.liveProfile)
+		if l.env.liveProfile != "" {
+			store.ReleaseLive(l.profileDirs, l.env.liveProfile)
 		}
 	})
 	return l
@@ -185,7 +185,7 @@ func TestAddSubExtraAccount(t *testing.T) {
 			t.Setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", filepath.Join(l.dir, "secure"))
 			t.Setenv("ANTHROPIC_BASE_URL", "ignored-by-account-sign-in")
 			t.Setenv("TEST_EXPECT_CONFIG", filepath.Join(l.profileDirs, "demo"))
-			l.backend = []string{"ANTHROPIC_BASE_URL"}
+			l.env.backend = []string{"ANTHROPIC_BASE_URL"}
 			if tc.logout != "" {
 				extraWrite(t, filepath.Join(os.Getenv("PATH"), "claude"), `#!/bin/sh
 [ "$1" = auth ] && [ "$CLAUDE_CONFIG_DIR" = "$TEST_EXPECT_CONFIG" ] &&
@@ -199,7 +199,7 @@ esac
 `, 0o700)
 			}
 			pipeAddAnswers(t, "1")
-			stdout, stderr, rc := capturePrepareOutput(t, func() int { return l.add([]string{"demo"}) })
+			stdout, stderr, rc := capturePrepareOutput(t, func() int { return l.adder().add([]string{"demo"}) })
 			if rc != tc.rc || !strings.Contains(stdout+stderr, tc.message) {
 				t.Fatalf("add = %d; stdout %q, stderr %q", rc, stdout, stderr)
 			}
@@ -225,7 +225,7 @@ func TestAddSubExtraSetEmail(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			l := testLauncher(t)
 			extraWrite(t, l.conf("demo"), prefix+tc.suffix, 0o600)
-			if err := l.setEmail("demo", email); err != nil {
+			if err := l.adder().setEmail("demo", email); err != nil {
 				t.Fatal(err)
 			}
 			extraFile(t, l.conf("demo"), prefix+"email="+email+"\n")
@@ -248,7 +248,7 @@ func TestAddSubExtraProvider(t *testing.T) {
 			extraWrite(t, filepath.Join(os.Getenv("PATH"), "cliproxyapi"), `#!/bin/sh
 [ "$1" = -codex-login ] && [ "$2" = -config ] && [ -f "$3" ] || exit 97
 `+tc.action+"\n", 0o700)
-			out, errOut, rc := capturePrepareOutput(t, func() int { return l.addProvider("demo", "codex") })
+			out, errOut, rc := capturePrepareOutput(t, func() int { return l.adder().addProvider("demo", "codex") })
 			if rc != tc.rc || !strings.Contains(out+errOut, tc.message) {
 				t.Fatalf("add provider = %d; stdout %q, stderr %q", rc, out, errOut)
 			}
@@ -289,7 +289,7 @@ func TestAddExtraRefusals(t *testing.T) {
 				extraWrite(t, l.conf("demo"), tc.conf, 0o600)
 			}
 			pipeAddAnswers(t, tc.answer)
-			out, errOut, rc := capturePrepareOutput(t, func() int { return l.add(tc.args) })
+			out, errOut, rc := capturePrepareOutput(t, func() int { return l.adder().add(tc.args) })
 			if rc != 1 || !strings.Contains(errOut, tc.message) {
 				t.Fatalf("add = %d; stdout %q, stderr %q", rc, out, errOut)
 			}
@@ -324,9 +324,9 @@ func TestRmMvExtraRefusals(t *testing.T) {
 			leftover := filepath.Join(l.profileDirs, "leftover", "marker")
 			extraWrite(t, leftover, "keep", 0o600)
 			pipeAddAnswers(t, "n")
-			verb := l.mv
+			verb := l.verbs().mv
 			if tc.verb == "rm" {
-				verb = l.rm
+				verb = l.verbs().rm
 			}
 			var rc int
 			out := captureStderr(t, func() { rc = verb(tc.args) })
@@ -348,7 +348,7 @@ func TestRmMvExtraRenameActive(t *testing.T) {
 	extraWrite(t, l.conf("old"), conf, 0o600)
 	extraWrite(t, filepath.Join(l.profileDirs, "old", "marker"), "profile state", 0o600)
 	extraWrite(t, filepath.Join(l.dir, "auth", "old", "marker"), "auth state", 0o600)
-	out, errOut, rc := capturePrepareOutput(t, func() int { return l.mv([]string{"--", "old", "new"}) })
+	out, errOut, rc := capturePrepareOutput(t, func() int { return l.verbs().mv([]string{"--", "old", "new"}) })
 	if rc != 0 || !strings.Contains(out, "old → new") || errOut != "" {
 		t.Fatalf("mv = %d; stdout %q, stderr %q", rc, out, errOut)
 	}
@@ -377,7 +377,7 @@ func TestProfileVerbExtraSession(t *testing.T) {
 			extraWrite(t, filepath.Join(l.profileDirs, "legacy", "marker"), "", 0o600)
 			t.Setenv("CCMORPH_PROFILE", tc.profile)
 			t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(l.profileDirs, "legacy"))
-			out, errOut, rc := capturePrepareOutput(t, func() int { return l.profileVerb(tc.args) })
+			out, errOut, rc := capturePrepareOutput(t, func() int { return l.verbs().profileVerb(tc.args) })
 			if rc != tc.rc || out != tc.stdout || strings.TrimSpace(strings.TrimPrefix(errOut, "ccmorph: ")) != tc.stderr {
 				t.Fatalf("profile = %d; stdout %q, stderr %q", rc, out, errOut)
 			}
@@ -411,7 +411,7 @@ func TestPrepareExtraHook(t *testing.T) {
 				}
 			}
 			out, errOut, rc := capturePrepareOutput(t, func() int {
-				if l.prepare("demo", tc.command) {
+				if l.runner().prepare("demo", tc.command) {
 					return 0
 				}
 				return 1

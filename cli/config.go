@@ -17,18 +17,18 @@ import (
 
 // getSet is `ccmorph get [profile] [model|effort|base_url|api_key|--json]` and `ccmorph set [profile]
 // [model|effort] [value]`. A missing profile, key or value opens its chooser.
-func (l *launcher) getSet(verb string, args []string) int {
+func (flow *verbFlow) getSet(verb string, args []string) int {
 	if verb == "get" && len(args) > 2 {
-		return l.extraArg(verb, args[2])
+		return flow.l.extraArg(verb, args[2])
 	}
 	if verb == "set" && len(args) > 3 {
-		return l.extraArg(verb, args[3])
+		return flow.l.extraArg(verb, args[3])
 	}
-	name, args, ok := resolveSettingProfile(l, verb, args)
+	name, args, ok := resolveSettingProfile(flow.l, verb, args)
 	if !ok {
 		return 1
 	}
-	return chooseSetting(l, verb, name, args)
+	return chooseSetting(flow.l, verb, name, args)
 }
 
 func resolveSettingProfile(l *launcher, verb string, args []string) (string, []string, bool) {
@@ -58,11 +58,11 @@ func resolveSettingProfile(l *launcher, verb string, args []string) (string, []s
 	}
 	if (shorthand || jsonFirst) && name == "" {
 		// One saved profile is the choice the picker would make; more ask it.
-		if names := l.confNames(); len(names) == 1 {
+		if names := l.verbs().confNames(); len(names) == 1 {
 			name = names[0]
 		}
 	}
-	if !l.requireProfile(&name, verb) {
+	if !l.verbs().requireProfile(&name, verb) {
 		return "", nil, false
 	}
 	// The chooser's pick takes args[0]'s place whether the menu ran or not —
@@ -78,9 +78,9 @@ func chooseSetting(l *launcher, verb, name string, args []string) int {
 	}
 	pick := func(key string) (string, bool) {
 		if key == "model" {
-			return l.pickModelDefault(name)
+			return l.verbs().pickModelDefault(name)
 		}
-		return l.pickValue(key, name)
+		return l.verbs().pickValue(key, name)
 	}
 	if verb == "set" && (key == "model" || key == "effort") && (len(args) == 2 || (len(args) > 2 && interactive(args[2]))) {
 		v, ok := pick(key)
@@ -120,7 +120,7 @@ func applySetting(l *launcher, verb, name, key string, args []string) int {
 	// get is the one public read of a profile, so scripts never parse its .conf;
 	// --json adds the tier map ({alias: model}) a launch resolves.
 	if verb == "get" && key == "api_key" {
-		return l.revealCredential("get", name)
+		return l.verbs().revealCredential("get", name)
 	}
 	if verb == "get" && (key == "base_url" || key == "--json") {
 		return getProfileDetails(l, name, key)
@@ -182,7 +182,7 @@ func printProfileJSON(l *launcher, name string, f map[string]string) {
 	for _, tier := range modelid.TierWords {
 		if m, ok := resolveTier(tier,
 			func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
-			func(tier string) (string, bool) { return l.tierAlias(name, tier) }); ok {
+			func(tier string) (string, bool) { return l.runner().tierAlias(name, tier) }); ok {
 			tiers[tier] = m
 		}
 		if m := strings.TrimSpace(f["env."+modelid.TierEnvKey(tier)]); m != "" {
@@ -243,7 +243,7 @@ func setProfileSetting(l *launcher, name, key string, args []string) int {
 		l.err("usage: " + usageLine("set"))
 		return 2
 	}
-	release, ok := l.acquireLock(name)
+	release, ok := l.verbs().acquireLock(name)
 	if !ok {
 		return 1
 	}
@@ -313,7 +313,7 @@ func checkSettingModel(l *launcher, name, value string) (unchecked string, ok bo
 	// but says it went unchecked, the way the add says a key it could not ask
 	// about was not checked (gh728). The model already saved is not judged
 	// again: keeping it changes nothing (#279).
-	if f, ok := l.read(name); ok && value != l.accountModel(name) && f["type"] == "apikey" && !util.NativeBase(f["base_url"]) && strings.TrimSpace(f["api_key"]) != "" {
+	if f, ok := l.read(name); ok && value != l.verbs().accountModel(name) && f["type"] == "apikey" && !util.NativeBase(f["base_url"]) && strings.TrimSpace(f["api_key"]) != "" {
 		listing, status, answered := ops.ListingReply(f["base_url"], f["api_key"])
 		shown := profile.RedactURL(f["base_url"])
 		switch {
@@ -345,7 +345,7 @@ func printSettingSaved(l *launcher, name, key, value, unchecked string, clearBud
 	if clearBudget {
 		if isTTY(2) {
 			fmt.Fprintf(os.Stderr, "%sCleared%s %s %s %s(live)%s\n",
-				l.accent, l.reset, name, key, l.dim, l.reset)
+				l.colors.accent, l.colors.reset, name, key, l.colors.dim, l.colors.reset)
 		}
 		return
 	}
@@ -364,7 +364,7 @@ func printSettingSaved(l *launcher, name, key, value, unchecked string, clearBud
 			when = "(live)"
 		}
 		fmt.Fprintf(os.Stderr, "%sSaved%s %s %s = %s%s%s %s%s%s\n",
-			l.accent, l.reset, name, key, l.bold, value, l.reset, l.dim, when, l.reset)
+			l.colors.accent, l.colors.reset, name, key, l.colors.bold, value, l.colors.reset, l.colors.dim, when, l.colors.reset)
 	}
 	if unchecked != "" {
 		// The save stands — custom ids stay allowed — but it says what nobody
@@ -376,29 +376,29 @@ func printSettingSaved(l *launcher, name, key, value, unchecked string, clearBud
 
 // config is `ccmorph config [profile]`: endpoint, credential and defaults in one
 // save. A terminal chooses a section; piped input keeps the full sequence.
-func (l *launcher) config(args []string) int {
+func (flow *verbFlow) config(args []string) int {
 	if len(args) > 1 {
-		return l.extraArg("config", args[1])
+		return flow.l.extraArg("config", args[1])
 	}
 	name := ""
 	if len(args) == 1 {
 		name = args[0]
 	}
-	if !l.requireProfile(&name, "config") {
+	if !flow.requireProfile(&name, "config") {
 		return 1
 	}
-	release, ok := l.acquireLock(name)
+	release, ok := flow.acquireLock(name)
 	if !ok {
 		return 1
 	}
 	defer release()
 	// The conf's one validator runs before any store read: a profile `list`
 	// would skip must not answer from the store with a different fault (GH-839).
-	f, ok := l.readRaw(name)
+	f, ok := flow.l.readRaw(name)
 	if !ok {
 		return 1
 	}
-	snapshot, rc := l.configStore("snapshot", name, "")
+	snapshot, rc := flow.l.configStore("snapshot", name, "")
 	if rc != 0 {
 		return 1
 	}
@@ -407,22 +407,22 @@ func (l *launcher) config(args []string) int {
 	if connection.credential == "" {
 		connection.credential = f["token"]
 	}
-	model, rc := l.configStore("get", name, "model")
+	model, rc := flow.l.configStore("get", name, "model")
 	if rc != 0 {
 		return 1
 	}
-	effort, rc := l.configStore("get", name, "effort")
+	effort, rc := flow.l.configStore("get", name, "effort")
 	if rc != 0 {
 		return 1
 	}
-	if !editConfigConnection(l, name, typ, f, &connection) {
+	if !editConfigConnection(flow.l, name, typ, f, &connection) {
 		return 1
 	}
 	if err := profile.Validate(name, f); err != nil {
-		l.err(err.Error())
+		flow.l.err(err.Error())
 		return 1
 	}
-	return saveProfileConfig(l, name, typ, model, effort, snapshot, connection)
+	return saveProfileConfig(flow.l, name, typ, model, effort, snapshot, connection)
 }
 
 func saveProfileConfig(l *launcher, name, typ, model, effort, snapshot string, connection configConnection) int {
@@ -434,12 +434,12 @@ func saveProfileConfig(l *launcher, name, typ, model, effort, snapshot string, c
 	modelKept := true
 	if section != "connection" {
 		preview := []string{endpoint, credential}
-		if model, modelKept, ok = l.promptDefault("model", name, model, typ, endpoint, preview); !ok {
-			l.configInputEnded()
+		if model, modelKept, ok = l.verbs().promptDefault("model", name, model, typ, endpoint, preview); !ok {
+			l.verbs().configInputEnded()
 			return 1
 		}
-		if effort, _, ok = l.promptDefault("effort", name, effort, typ, endpoint, preview); !ok {
-			l.configInputEnded()
+		if effort, _, ok = l.verbs().promptDefault("effort", name, effort, typ, endpoint, preview); !ok {
+			l.verbs().configInputEnded()
 			return 1
 		}
 	}
@@ -511,7 +511,7 @@ func configureEndpoint(l *launcher, name, endpoint string, f map[string]string) 
 	// masked line is shown and the answered line folds to a masked
 	// receipt, while an empty answer keeps the saved value verbatim
 	// (GH-1038).
-	answer, ok := l.configAskShown("Endpoint ["+shownEndpoint(shown)+"]: ", shownEndpoint)
+	answer, ok := l.verbs().configAskShown("Endpoint ["+shownEndpoint(shown)+"]: ", shownEndpoint)
 	if !ok {
 		return "", false
 	}
@@ -532,14 +532,14 @@ func configureCredential(l *launcher, section, typ, credential string, f map[str
 	credentialChanged := false
 	replace := section == "connection"
 	if !replace {
-		yes, ok := l.configConfirm("Replace stored credential?")
+		yes, ok := l.verbs().configConfirm("Replace stored credential?")
 		if !ok {
 			return "", false, false
 		}
 		replace = yes
 	}
 	if replace {
-		answer, ok := l.configAsk("Credential (hidden; Enter keeps current): ", true)
+		answer, ok := l.verbs().configAsk("Credential (hidden; Enter keeps current): ", true)
 		if !ok {
 			return "", false, false
 		}

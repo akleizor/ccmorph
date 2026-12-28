@@ -317,16 +317,16 @@ func TestAgentHopStopWaitsForOriginWatch(t *testing.T) {
 	releaseRefresh := make(chan struct{})
 	refreshWriteErr := make(chan error, 1)
 
-	l := &launcher{daemonLease: daemonclient.NewDaemonLease(0, "", lost, nil)}
+	l := &launcher{adapter: adapterState{lease: daemonclient.NewDaemonLease(0, "", lost, nil)}}
 	h := &agentHop{
 		run:    runDir,
 		stopCh: make(chan struct{}),
-		originRefresh: func(*url.URL) (*url.URL, error) {
+		origin: agentOrigin{refresh: func(*url.URL) (*url.URL, error) {
 			close(inRefresh)
 			<-releaseRefresh
 			refreshWriteErr <- os.WriteFile(filepath.Join(runDir, "bash-env.sh"), []byte("# ok\n"), 0o600)
 			return nil, nil
-		},
+		}},
 	}
 	h.startOriginWatch(l)
 	close(lost)

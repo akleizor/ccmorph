@@ -92,7 +92,7 @@ func (l *launcher) dispatch(args []string) int {
 	case "-v", "-V", "--version", "version":
 		return dispatchVersion(l, args)
 	case "_backend_env":
-		fmt.Println(strings.Join(l.backend, "\n"))
+		fmt.Println(strings.Join(l.env.backend, "\n"))
 		return 0
 	case "_env_keys": // tests: one of the Go env-key lists, a key per line
 		return dispatchEnvKeys(l, args[1:])
@@ -106,7 +106,7 @@ func (l *launcher) dispatch(args []string) int {
 	case "uninstall":
 		return l.runInstaller("uninstall", nil)
 	case "doctor":
-		return l.doctorVerb(args[1:])
+		return l.doctor().doctorVerb(args[1:])
 	}
 	// These verbs can diagnose or bypass an invalid pointer, or replace it with use.
 	if !l.secureDirs(allowsInvalidActive(first)) {
@@ -128,7 +128,7 @@ func (l *launcher) dispatch(args []string) int {
 		return l.envVerb(args[1:])
 	case "list", "use", "inspect", "models", "_models", "rm", "mv", "get", "set",
 		"_menu", "_ui", "config", "add", "login", "hop", "profile", "sessions", "reload", "quota", "router", "serve":
-		return l.verb(args)
+		return l.verbs().verb(args)
 	}
 	return l.unknown(first, args)
 }
@@ -140,7 +140,7 @@ func allowsInvalidActive(verb string) bool {
 func dispatchHelp(l *launcher, first string, args []string) int {
 	rest := args[min(1, len(args)):]
 	if first == "help" && helpAsked(rest) {
-		return l.usage("help")
+		return l.verbs().usage("help")
 	}
 	rest = slices.DeleteFunc(slices.Clone(rest), func(a string) bool { return a == "-h" || a == "--help" })
 	topic := ""
@@ -156,12 +156,12 @@ func dispatchHelp(l *launcher, first string, args []string) int {
 	case len(rest) == 1:
 		topic = rest[0]
 	}
-	return l.usage(topic)
+	return l.verbs().usage(topic)
 }
 
 func dispatchVersion(l *launcher, args []string) int {
 	if helpAsked(args[1:]) {
-		return l.usage("version")
+		return l.verbs().usage("version")
 	}
 	if len(args) > 1 {
 		return l.extraArg("version", args[1])
@@ -171,8 +171,8 @@ func dispatchVersion(l *launcher, args []string) int {
 }
 
 func dispatchEnvKeys(l *launcher, rest []string) int {
-	lists := map[string][]string{"tuning": l.tuning, "profile": l.profileEnv, "launch": l.launchEnv,
-		"backend": l.backend, "mapping": l.mapping}
+	lists := map[string][]string{"tuning": l.env.tuning, "profile": l.env.profileEnv, "launch": l.env.launchEnv,
+		"backend": l.env.backend, "mapping": l.env.mapping}
 	v, ok := lists[strings.Join(rest, "")]
 	if !ok {
 		return 2
@@ -187,7 +187,7 @@ func dispatchHelpAndArity(l *launcher, first string, rest []string) (int, bool) 
 		// After a run profile the words are Claude Code's (INTENT promise 6), so
 		// only a leading -h/--help is ccmorph's.
 		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help") {
-			return l.usage("run"), true
+			return l.verbs().usage("run"), true
 		}
 		return 0, false
 	case "models", "doctor", "serve":
@@ -199,10 +199,10 @@ func dispatchHelpAndArity(l *launcher, first string, rest []string) (int, bool) 
 		}
 		if len(rest) > 0 {
 			if topic := first + " " + rest[0]; usageTopics[topic][0] != "" {
-				return l.usage(topic), true
+				return l.verbs().usage(topic), true
 			}
 		}
-		return l.usage(first), true
+		return l.verbs().usage(first), true
 	case "router":
 		return dispatchRouterHelp(l, rest)
 	}
@@ -226,7 +226,7 @@ func dispatchRouterHelp(l *launcher, rest []string) (int, bool) {
 			return 0, true
 		}
 	}
-	return l.usage("router"), true
+	return l.verbs().usage("router"), true
 }
 
 func dispatchArityHelp(l *launcher, first string, rest []string) (int, bool) {
@@ -245,7 +245,7 @@ func dispatchArityHelp(l *launcher, first string, rest []string) (int, bool) {
 		own, words = nil, rest[1:]
 	}
 	if helpAsked(own) {
-		return l.usage(first), true
+		return l.verbs().usage(first), true
 	}
 	if first == "quota" && len(rest) > 1 && rest[0] == "spend" && rest[1] == "--task" {
 		n = 4
@@ -302,7 +302,7 @@ func (l *launcher) unknown(first string, args []string) int {
 	if l.exists(first) {
 		l.err("unknown command '" + first + "'. Run: ccmorph --help")
 		fmt.Fprintln(os.Stderr, "  To launch that profile: ccmorph run "+first)
-		l.accountsHint()
+		l.verbs().accountsHint()
 		return 1
 	}
 	if now := oneEditFrom(first, realVerbs); now != "" {
@@ -310,7 +310,7 @@ func (l *launcher) unknown(first string, args []string) int {
 	}
 	l.err("unknown command '" + first + "'. Run: ccmorph --help")
 	if profile.ValidName(first) {
-		l.accountsHint()
+		l.verbs().accountsHint()
 	}
 	return 1
 }
@@ -396,7 +396,7 @@ func (l *launcher) secureDirs(allowInvalidActive bool) bool {
 		}
 		os.Chmod(c, 0o600)
 	}
-	l.migrateCredentials(confs)
+	l.runner().migrateCredentials(confs)
 	return true
 }
 
@@ -438,7 +438,7 @@ func parseRunVerbArgs(l *launcher, args []string) (account string, interactive b
 	// A short word that is not one of Claude Code's options is a profile name
 	// typed with a leading hyphen, not a launch flag (#373).
 	if len(args) > 0 && !l.runFlag(args[0]) {
-		return "", false, nil, l.badName("run", args[0])
+		return "", false, nil, l.verbs().badName("run", args[0])
 	}
 	account, interactive, args, rc = consumeRunProfile(l, args, interactive)
 	if rc != 0 {
@@ -468,9 +468,9 @@ func consumeRunProfile(l *launcher, args []string, interactive bool) (string, bo
 		return "", interactive, args, 0
 	}
 	if !profile.ValidName(args[0]) {
-		return "", false, nil, l.badName("run", args[0])
+		return "", false, nil, l.verbs().badName("run", args[0])
 	}
-	l.noProfile(args[0])
+	l.verbs().noProfile(args[0])
 	return "", false, nil, 1
 }
 
@@ -482,7 +482,7 @@ func resolveRunDefaultProfile(l *launcher) (string, int) {
 	name, err := l.resolveDefault()
 	if err != nil {
 		l.err(err.Error())
-		if len(l.confNames()) == 0 {
+		if len(l.verbs().confNames()) == 0 {
 			l.err(noProfilesMsg)
 		} else {
 			l.err("set a default with ccmorph use <profile>, or start through the picker: ccmorph run -i")
@@ -490,12 +490,12 @@ func resolveRunDefaultProfile(l *launcher) (string, int) {
 		return "", 1
 	}
 	if name == "" {
-		if len(l.confNames()) == 0 {
+		if len(l.verbs().confNames()) == 0 {
 			l.err(noProfilesMsg)
 			return "", 1
 		}
 		l.err("no default profile set — run: ccmorph use <profile> or ccmorph run -i")
-		l.accountsHint()
+		l.verbs().accountsHint()
 		return "", 1
 	}
 	return name, 0
@@ -529,7 +529,7 @@ func execRunLaunch(l *launcher, account string, interactive bool, args []string)
 	}
 	// The launch replaces this process, so the PID the caller holds is the launcher.
 	env := append(l.handoff(), "_CCMORPH_LAUNCHER_PID="+strconv.Itoa(l.launcherPID),
-		"_CCMORPH_NOTICE="+l.notice, "_CCMORPH_LAUNCH_PROFILE="+account, "_CCMORPH_NATIVE_ARGS=1",
+		"_CCMORPH_NOTICE="+l.run.notice, "_CCMORPH_LAUNCH_PROFILE="+account, "_CCMORPH_NATIVE_ARGS=1",
 		"_CCMORPH_INTERACTIVE="+map[bool]string{true: "1", false: "0"}[interactive],
 		"CCMORPH_SUBCOMMAND_LAUNCH="+sub)
 	core := filepath.Join(l.libexec, "ccmorph-core")

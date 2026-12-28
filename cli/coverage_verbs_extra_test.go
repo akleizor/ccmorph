@@ -20,7 +20,7 @@ func verbsExtraLauncher(t *testing.T) *launcher {
 	l := testLauncher(t)
 	l.libDir = filepath.Join(l.dir, "lib")
 	l.libexec = filepath.Join(l.dir, "libexec")
-	l.memo = map[string]string{"claude --help": sampleHelp}
+	l.cache.memo = map[string]string{"claude --help": sampleHelp}
 	for k, v := range map[string]string{
 		"HOME": t.TempDir(), "CCMORPH_STATE_DIR": l.dir, "XDG_CONFIG_HOME": "",
 		"CLAUDE_CONFIG_DIR": "", "CCMORPH_PROFILE": "", "CCMORPH_RELAY_ID": "",
@@ -84,7 +84,7 @@ func TestProbeValidationAndEmptyDiscovery(t *testing.T) {
 		{"nothing routed", []string{"--check"}, 0, "Nothing to probe."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, stderr, code := capturePrepareOutput(t, func() int { return l.probeVerb(tc.args) })
+			out, stderr, code := capturePrepareOutput(t, func() int { return l.ctx().probeVerb(tc.args) })
 			if code != tc.code {
 				t.Fatalf("exit = %d, want %d; stdout=%q stderr=%q", code, tc.code, out, stderr)
 			}
@@ -125,7 +125,7 @@ func TestSlashPromptLocalAnswers(t *testing.T) {
 			old := os.Stdin
 			os.Stdin = in
 			defer func() { os.Stdin = old; in.Close() }()
-			out, stderr, code := capturePrepareOutput(t, l.slashPrompt)
+			out, stderr, code := capturePrepareOutput(t, l.runner().slashPrompt)
 			if code != 0 || stderr != "" {
 				t.Fatalf("exit = %d, stderr = %q", code, stderr)
 			}
@@ -175,7 +175,7 @@ func TestDoctorRCComparesPublishedTiersAndTurns(t *testing.T) {
 				verbsExtraWrite(t, filepath.Join(root, fmt.Sprintf("served.%d.json", pid)), fmt.Sprintf(`{"edge_started":%q,"turns":3,"misses":%d,"last_miss":{"line":"route mismatch"}}`, started, tc.misses))
 			}
 			out, stderr, _ := capturePrepareOutput(t, func() int {
-				l.doctorRemoteControl("work", map[string]string{
+				l.doctor().doctorRemoteControl("work", map[string]string{
 					"env.ANTHROPIC_DEFAULT_OPUS_MODEL": "current", "env.ANTHROPIC_DEFAULT_SONNET_MODEL": "right",
 					"env.ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-native",
 				})
@@ -213,7 +213,7 @@ func TestModelsListingModes(t *testing.T) {
 			if tc.mode != "" {
 				args = append(args, tc.mode)
 			}
-			out, stderr, code := capturePrepareOutput(t, func() int { return l.models(args) })
+			out, stderr, code := capturePrepareOutput(t, func() int { return l.ctx().models(args) })
 			if code != 0 || stderr != "" || strings.Contains(out, "hidden") != tc.wantHidden || strings.Contains(out, "embed-only") {
 				t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, stderr)
 			}
@@ -231,7 +231,7 @@ func TestModelsListingModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := l.modelsBridge(endpoint.Port(), "fixture-key"); !ok || got != body {
+	if got, ok := l.ctx().modelsBridge(endpoint.Port(), "fixture-key"); !ok || got != body {
 		t.Fatalf("bridge listing = %q, %v", got, ok)
 	}
 }
@@ -266,7 +266,7 @@ func TestModelsRefusalsAndSubcommands(t *testing.T) {
 		{[]string{"malformed", "--filtered-json"}, 1, ""},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
-			out, stderr, code := capturePrepareOutput(t, func() int { return l.models(tc.args) })
+			out, stderr, code := capturePrepareOutput(t, func() int { return l.ctx().models(tc.args) })
 			if code != tc.code || (tc.want == "" && out+stderr != "") {
 				t.Fatalf("exit=%d want=%d stdout=%q stderr=%q", code, tc.code, out, stderr)
 			}
@@ -274,7 +274,7 @@ func TestModelsRefusalsAndSubcommands(t *testing.T) {
 		})
 	}
 	empty := verbsExtraLauncher(t)
-	out, stderr, code := capturePrepareOutput(t, func() int { return empty.models([]string{"--filtered"}) })
+	out, stderr, code := capturePrepareOutput(t, func() int { return empty.ctx().models([]string{"--filtered"}) })
 	if code != 1 || out != "" || !strings.Contains(stderr, noProfilesMsg) {
 		t.Fatalf("picker without profiles: exit=%d stdout=%q stderr=%q", code, out, stderr)
 	}
@@ -283,7 +283,7 @@ func TestModelsRefusalsAndSubcommands(t *testing.T) {
 func TestDispatchExtraHelpArityAndUnknown(t *testing.T) {
 	l := verbsExtraLauncher(t)
 	l.version = "test-version"
-	l.backend = []string{"FIXTURE_BACKEND", "FIXTURE_SECOND"}
+	l.env.backend = []string{"FIXTURE_BACKEND", "FIXTURE_SECOND"}
 	verbsExtraWrite(t, l.conf("work"), "type=sub\nemail=fixture\x40example.test\n")
 	for _, tc := range []struct {
 		args        []string
@@ -550,7 +550,7 @@ func TestStagesDispatchFixtures(t *testing.T) {
 	t.Cleanup(srv.Close)
 	base := srv.URL
 	const key = "fixture-key"
-	l.memo[listingKey(base, key)] = listing
+	l.cache.memo[listingKey(base, key)] = listing
 	l.logPath = filepath.Join(l.dir, "scratch.log")
 	verbsExtraWrite(t, l.conf("work"), "type=sub\nemail=fixture\x40example.test\ncontext_window.fixture-model=131072\n")
 	verbsExtraWrite(t, l.conf("gateway"), "type=apikey\nbase_url="+base+"\n"+"api_key="+key+"\nmonthly_budget_usd=20\n")

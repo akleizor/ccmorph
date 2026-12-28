@@ -49,7 +49,7 @@ func skipJSONWhitespace(r *bufio.Reader) error {
 // expands `! ccmorph hop` sees it. The answer is the same string the CLI
 // prints, chosen without destination validation, picking, route probing,
 // signalling or writing anything a switch would.
-func (l *launcher) slashPrompt() int {
+func (flow *sessionRunner) slashPrompt() int {
 	var input struct {
 		HookEventName string `json:"hook_event_name"`
 		Prompt        string `json:"prompt"`
@@ -80,9 +80,9 @@ func (l *launcher) slashPrompt() int {
 	var answer string
 	switch strings.TrimSpace(input.Prompt) {
 	case slashProfileCommand:
-		answer = l.localProfileAnswer()
+		answer = flow.localProfileAnswer()
 	case slashHopCommand:
-		answer = l.localHopAnswer(input.SessionID)
+		answer = flow.localHopAnswer(input.SessionID)
 	default:
 		return 0
 	}
@@ -98,8 +98,8 @@ func (l *launcher) slashPrompt() int {
 
 // localProfileAnswer is `ccmorph profile`'s one answer in hook words: the
 // running profile's name, or the same refusal the verb gives with no name.
-func (l *launcher) localProfileAnswer() string {
-	if name := l.sessionProfile(); name != "" {
+func (flow *sessionRunner) localProfileAnswer() string {
+	if name := flow.l.verbs().sessionProfile(); name != "" {
 		return name
 	}
 	return "not inside a ccmorph session"
@@ -110,7 +110,7 @@ func (l *launcher) localProfileAnswer() string {
 // hop's own words — a hook with no session id and a session the relay never
 // launched both hear exactly what the terminal hears, and nothing here ever
 // falls through into a prompt instead.
-func (l *launcher) localHopAnswer(session string) string {
+func (flow *sessionRunner) localHopAnswer(session string) string {
 	if session == "" {
 		return "usage: " + usageLine("hop")
 	}
@@ -118,6 +118,6 @@ func (l *launcher) localHopAnswer(session string) string {
 	if !relayValid(relay) {
 		return "this session was not launched by the ccmorph relay"
 	}
-	current, _ := l.sessionCurrent(relay)
-	return l.hopChoicesText(current)
+	current, _ := flow.sessionCurrent(relay)
+	return flow.hopChoicesText(current)
 }

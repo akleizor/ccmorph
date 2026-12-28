@@ -18,7 +18,7 @@ func TestPriceJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, rc := captureStdout(t, func() int {
-		return (&launcher{}).verb([]string{"models", "price", "--json", "model-FP8", "missing"})
+		return (&launcher{}).verbs().verb([]string{"models", "price", "--json", "model-FP8", "missing"})
 	})
 	if rc != 0 || out != "{\"model-FP8\":{\"input\":0.15,\"output\":0.6}}\n" {
 		t.Fatalf("rc %d, output %q", rc, out)
@@ -37,7 +37,7 @@ func TestPriceJSONIncludesCacheRatesAndOneHourTier(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, rc := captureStdout(t, func() int {
-		return (&launcher{}).verb([]string{"models", "price", "--json", "cached", "read-only"})
+		return (&launcher{}).verbs().verb([]string{"models", "price", "--json", "cached", "read-only"})
 	})
 	want := "{\"cached\":{\"input\":8,\"output\":40,\"cache_read\":0.2,\"cache_write\":10,\"cache_write_1h\":16},\"read-only\":{\"input\":0.3,\"output\":1.2,\"cache_read\":0.03}}\n"
 	if rc != 0 || out != want {
@@ -108,7 +108,7 @@ func TestPriceEmptyCache(t *testing.T) {
 			if tc.json {
 				args = append(args, "--json")
 			}
-			out, rc := captureStdout(t, func() int { return (&launcher{}).verb(args) })
+			out, rc := captureStdout(t, func() int { return (&launcher{}).verbs().verb(args) })
 			if rc != 0 || out != tc.want {
 				t.Fatalf("rc %d, output %q; want %q", rc, out, tc.want)
 			}

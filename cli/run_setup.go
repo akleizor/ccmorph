@@ -38,15 +38,17 @@ func authKey(env []string) string {
 func listingKey(base, key string) string { return base + "\x1f" + key }
 
 // listed is the listing this pass already holds for (base, key); "" when none. It sends no request.
-func (l *launcher) listed(base, key string) string { return l.memo[listingKey(base, key)] }
+func (flow *sessionRunner) listed(base, key string) string {
+	return flow.l.cache.memo[listingKey(base, key)]
+}
 
 // listing is _ccm_models_listing: one /v1/models answer per (base, key) per run.
-func (l *launcher) listing(base, key string) (string, bool) {
+func (flow *sessionRunner) listing(base, key string) (string, bool) {
 	if base == "" || key == "" {
 		return "", false
 	}
 	mk := listingKey(base, key)
-	if v, ok := l.memo[mk]; ok && v != "" {
+	if v, ok := flow.l.cache.memo[mk]; ok && v != "" {
 		return v, true
 	}
 	v, ok := ops.LaunchListing(base, key, 8)
@@ -54,15 +56,15 @@ func (l *launcher) listing(base, key string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	l.memo[mk] = v
+	flow.l.cache.memo[mk] = v
 	return v, true
 }
 
 // forgetListing drops the memoized listing for (base, key). A 200 that is not a
 // listing is no answer, so a retry must reach the gateway again instead of
 // re-reading the malformed body the first ask stored (#747).
-func (l *launcher) forgetListing(base, key string) {
-	delete(l.memo, listingKey(base, key))
+func (flow *sessionRunner) forgetListing(base, key string) {
+	delete(flow.l.cache.memo, listingKey(base, key))
 }
 
 // pickerOutcome is one project-picker pass as the launch reads it: done, refused
@@ -94,7 +96,7 @@ const (
 // gateway again: a route that answered wrongly once and then serves a listing
 // recovers in the window, and one that never serves walks the same path as
 // silence to the gateway class (#747).
-func (l *launcher) awaitListing(name, base, key string) bool {
+func (flow *sessionRunner) awaitListing(name, base, key string) bool {
 	tty := isTTY(2)
 	shown := false
 	defer func() {
@@ -105,7 +107,7 @@ func (l *launcher) awaitListing(name, base, key string) bool {
 	for i := 1; i <= gatewayListingRetries; i++ {
 		// What the picker's ask memoized is the body that made the pass
 		// unreached; a retry's own malformed answer would be just as useless.
-		l.forgetListing(base, key)
+		flow.forgetListing(base, key)
 		shown = true
 		secs := int(time.Duration(i) * gatewayListingPause / time.Second)
 		if tty {
@@ -114,7 +116,7 @@ func (l *launcher) awaitListing(name, base, key string) bool {
 			fmt.Fprintf(os.Stderr, "ccmorph: waiting for '%s' (%ds)\n", name, secs)
 		}
 		time.Sleep(gatewayListingPause)
-		if body, ok := l.listing(base, key); ok {
+		if body, ok := flow.listing(base, key); ok {
 			if _, verdict := ctxwindow.ListingShapeBody(body); verdict != ctxwindow.ListingNotAListing {
 				return true
 			}
@@ -123,21 +125,21 @@ func (l *launcher) awaitListing(name, base, key string) bool {
 	return false
 }
 
-func (l *launcher) projectPicker(name, base, key, own, tag, launch string) pickerOutcome {
-	home := filepath.Join(l.profileDirs, name)
+func (flow *sessionRunner) projectPicker(name, base, key, own, tag, launch string) pickerOutcome {
+	home := filepath.Join(flow.l.profileDirs, name)
 	if !paths.IsRegular(filepath.Join(home, ".claude.json")) {
 		return pickerDone
 	}
 	if base == "" || key == "" {
 		return pickerDone
 	}
-	body, _ := l.listing(base, key)
+	body, _ := flow.listing(base, key)
 	if tag == "" {
 		tag = "Gateway"
 	}
-	out, ok := try(l, "project-picker", func() pickerOutcome {
-		switch ops.ProjectPicker(ops.PickerIn{Home: home, Conf: l.conf(name), Own: own, Tag: tag, Profile: name,
-			Layer: l.profileLayer(name), Launch: launch, ModelsJSON: body}, os.Stderr) {
+	out, ok := try(flow.l, "project-picker", func() pickerOutcome {
+		switch ops.ProjectPicker(ops.PickerIn{Home: home, Conf: flow.l.conf(name), Own: own, Tag: tag, Profile: name,
+			Layer: flow.l.profileLayer(name), Launch: launch, ModelsJSON: body}, os.Stderr) {
 		case ops.PickerDone:
 			return pickerDone
 		case ops.PickerUnreached:
@@ -156,21 +158,21 @@ func (l *launcher) projectPicker(name, base, key, own, tag, launch string) picke
 // receives the removed-key lines the read raises: the launch prints them
 // where a person sees them, _env drops them — its output is the answer a
 // script reads.
-func (l *launcher) profileEnvironment(name string, notice func(string)) ([]string, bool) {
-	typ, env, err := util.ProfileEnv(l.dir, l.profileDirs, name, notice)
+func (flow *sessionRunner) profileEnvironment(name string, notice func(string)) ([]string, bool) {
+	typ, env, err := util.ProfileEnv(flow.l.dir, flow.l.profileDirs, name, notice)
 	if err != nil {
 		msg := err.Error()
 		if msg == "" {
 			msg = "could not read profile '" + name + "'"
 		}
-		l.err(msg)
+		flow.l.err(msg)
 		return nil, false
 	}
-	if !l.setupDir(name, typ, liveRefuse) {
+	if !flow.setupDir(name, typ, liveRefuse) {
 		return nil, false
 	}
-	if l.ticket == nil {
-		l.prelaunch(name)
+	if flow.l.adapter.ticket == nil {
+		flow.prelaunch(name)
 	}
 	return env, true
 }
@@ -198,24 +200,24 @@ const (
 // "Is" means both layers are done: ProfileOK answers for the shared layer and
 // ProvisionOK for the auth files, so a provisioning skipped as busy is tried
 // again by the next launch from the files' state, never a marker (#938).
-func (l *launcher) setupDir(name, typ string, policy livePolicy) bool {
+func (flow *sessionRunner) setupDir(name, typ string, policy livePolicy) bool {
 	// #205: a hop runs the next profile in this same process. The hopped-away
 	// profile's live lock is released here, or another launch of it reads a
 	// live session — and defers its merges — for the rest of this one's life.
-	if l.liveProfile != "" && l.liveProfile != name {
-		store.ReleaseLive(l.profileDirs, l.liveProfile)
+	if flow.l.env.liveProfile != "" && flow.l.env.liveProfile != name {
+		store.ReleaseLive(flow.l.profileDirs, flow.l.env.liveProfile)
 	}
-	l.liveProfile = name
+	flow.l.env.liveProfile = name
 	// #185: the live lock covers the session from here until claude exits, so
 	// a concurrent setup never merges shared history under this launch. #205: a
 	// launch that cannot take it must not start claude through the window the
 	// lock covers. #217: a verb that starts no session takes it best effort
 	// instead — the merge defers to the next launch, as it did before.
-	held, why := l.takeLive(name, policy)
+	held, why := flow.takeLive(name, policy)
 	if !held {
 		return false
 	}
-	if store.ProfileOK(l.profileDirs, name) && store.ProvisionOK(l.profileDirs, name, typ) {
+	if store.ProfileOK(flow.l.profileDirs, name) && store.ProvisionOK(flow.l.profileDirs, name, typ) {
 		return true
 	}
 	setup := store.SetupProfile
@@ -226,25 +228,25 @@ func (l *launcher) setupDir(name, typ string, policy livePolicy) bool {
 		// ProvisionOK sends it through SetupProfile before claude starts.
 		setup = store.SetupProfileWithoutLive
 	}
-	if !setup(l.profileDirs, name, typ, l.log, l.err) {
+	if !setup(flow.l.profileDirs, name, typ, flow.l.log, flow.l.err) {
 		return false
 	}
 	// The merge releases the lock it could not take back when its upgrade
 	// failed (#205); the session must still be covered before claude starts.
 	// No session follows the other policies, so there is nothing to re-cover —
 	// and no second note either (#217).
-	if policy == liveRefuse && !l.holdLive(name, policy) {
+	if policy == liveRefuse && !flow.holdLive(name, policy) {
 		return false
 	}
-	if file := l.profileLayer(name); paths.IsFile(file) {
+	if file := flow.l.profileLayer(name); paths.IsFile(file) {
 		if paths.IsRegular(file) {
 			// The unwire rewrites the layer whole, so it holds the profile's
 			// live lock exclusively across its read and rename; a live session
 			// of the profile leaves the old status line in place (#939).
-			if ok, why := store.LiveExclusive(l.profileDirs, name, func() {
-				store.UnwireStatusline(file, filepath.Join(l.dir, "statusline"), filepath.Join(l.libDir, "statusline"))
+			if ok, why := store.LiveExclusive(flow.l.profileDirs, name, func() {
+				store.UnwireStatusline(file, filepath.Join(flow.l.dir, "statusline"), filepath.Join(flow.l.libDir, "statusline"))
 			}); !ok {
-				l.log("settings status line for '" + name + "' left in place: " + why.Error())
+				flow.l.log("settings status line for '" + name + "' left in place: " + why.Error())
 			}
 		}
 	}
@@ -259,35 +261,35 @@ func (l *launcher) setupDir(name, typ string, policy livePolicy) bool {
 // as what it is, where every failure used to be told a holder (#217). `use`
 // proceeds silently; `add` proceeds and names the real cause, so the profile it
 // just wrote is not rolled back over a lock that gates only its shared history.
-func (l *launcher) holdLive(name string, policy livePolicy) bool {
-	ok, _ := l.takeLive(name, policy)
+func (flow *sessionRunner) holdLive(name string, policy livePolicy) bool {
+	ok, _ := flow.takeLive(name, policy)
 	return ok
 }
 
 // takeLive is holdLive that also returns why this process holds no live lock:
 // nil when it holds it, paths.ErrLiveHeld for another holder, any other error
 // for a lock file that could not be made (#217). setupDir reads it (GH-938).
-func (l *launcher) takeLive(name string, policy livePolicy) (bool, error) {
-	f, why := store.HoldLive(l.profileDirs, name, l.log)
+func (flow *sessionRunner) takeLive(name string, policy livePolicy) (bool, error) {
+	f, why := store.HoldLive(flow.l.profileDirs, name, flow.l.log)
 	if f != nil {
 		return true, nil
 	}
 	if policy == liveSilent {
 		return true, why
 	}
-	path := paths.LiveLockPath(l.profileDirs, name)
+	path := paths.LiveLockPath(flow.l.profileDirs, name)
 	if policy == liveNote {
 		if errors.Is(why, paths.ErrLiveHeld) {
-			l.err("another launch of '" + name + "' is holding its live lock while it links shared history; the shared history links on a later launch")
+			flow.l.err("another launch of '" + name + "' is holding its live lock while it links shared history; the shared history links on a later launch")
 		} else {
-			l.err("the live lock for '" + name + "' could not be created at " + path + " (" + why.Error() + "); remove what blocks the path — the shared history links on a later launch that can make it")
+			flow.l.err("the live lock for '" + name + "' could not be created at " + path + " (" + why.Error() + "); remove what blocks the path — the shared history links on a later launch that can make it")
 		}
 		return true, why
 	}
 	if errors.Is(why, paths.ErrLiveHeld) {
-		l.err("another launch of '" + name + "' is holding its live lock (" + path + ") while it links shared history and has not let go; nothing started. Try again in a moment; if it stays stuck, `lsof " + path + "` names the holder.")
+		flow.l.err("another launch of '" + name + "' is holding its live lock (" + path + ") while it links shared history and has not let go; nothing started. Try again in a moment; if it stays stuck, `lsof " + path + "` names the holder.")
 	} else {
-		l.err("the live lock for '" + name + "' could not be created at " + path + " (" + why.Error() + "); nothing started. Remove what blocks the path and try again.")
+		flow.l.err("the live lock for '" + name + "' could not be created at " + path + " (" + why.Error() + "); nothing started. Remove what blocks the path and try again.")
 	}
 	return false, why
 }
@@ -298,7 +300,7 @@ var (
 )
 
 // prelaunch runs CCMORPH_PRELAUNCH as `<exe> prelaunch <cwd>`: silent, 10s, best effort.
-func (l *launcher) prelaunch(name string) {
+func (flow *sessionRunner) prelaunch(name string) {
 	exe := os.Getenv("CCMORPH_PRELAUNCH")
 	if exe == "" {
 		return
@@ -321,7 +323,7 @@ func (l *launcher) prelaunch(name string) {
 	ctx, cancel := context.WithTimeout(context.Background(), prelaunchTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, "prelaunch", cwd)
-	cmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+filepath.Join(l.profileDirs, name))
+	cmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+filepath.Join(flow.l.profileDirs, name))
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGALRM) }
 	cmd.WaitDelay = prelaunchGrace
 	_ = cmd.Run()
@@ -331,8 +333,8 @@ func (l *launcher) prelaunch(name string) {
 // generated settings back into the profile layer.
 // It reports whether a fold ran: only when settings.json differs from the bytes
 // the last projection saved (content, not timestamps; a missing copy folds).
-func (l *launcher) foldSettings(name string) bool {
-	dir := filepath.Join(l.profileDirs, name)
+func (flow *sessionRunner) foldSettings(name string) bool {
+	dir := filepath.Join(flow.l.profileDirs, name)
 	s, err := os.ReadFile(filepath.Join(dir, settingscompose.GeneratedFile))
 	if err != nil {
 		return false
@@ -343,25 +345,25 @@ func (l *launcher) foldSettings(name string) bool {
 	}
 	// The fold writes the profile layer the store reads, so the memoized reads
 	// read it again (#478).
-	l.storeReads = nil
-	err = settingscompose.Fold(dir, l.canonical(), profile.SetOf(l.mapping), store.LiveFile(l.profileDirs, name), nil)
+	flow.l.cache.storeReads = nil
+	err = settingscompose.Fold(dir, flow.l.canonical(), profile.SetOf(flow.l.env.mapping), store.LiveFile(flow.l.profileDirs, name), nil)
 	if err != nil {
 		// A fold that cannot take the profile's live lock is skipped, never a
 		// failed launch: another session of the profile keeps the settings it
 		// has and the next launch folds again (#939, promise 8).
-		l.log("settings fold for '" + name + "' skipped: " + err.Error())
+		flow.l.log("settings fold for '" + name + "' skipped: " + err.Error())
 		return false
 	}
 	return true
 }
 
-func (l *launcher) settingsArgv(verb, name string, rest ...string) []string {
-	argv := []string{verb, filepath.Join(l.profileDirs, name), "--canonical", l.canonical()}
-	for _, k := range l.mapping {
+func (flow *sessionRunner) settingsArgv(verb, name string, rest ...string) []string {
+	argv := []string{verb, filepath.Join(flow.l.profileDirs, name), "--canonical", flow.l.canonical()}
+	for _, k := range flow.l.env.mapping {
 		argv = append(argv, "--mapping="+k)
 	}
-	if l.usageHook != "" {
-		argv = append(argv, "--usage-hook="+l.usageHook)
+	if flow.l.provider.usageHook != "" {
+		argv = append(argv, "--usage-hook="+flow.l.provider.usageHook)
 	}
 	return append(argv, rest...)
 }

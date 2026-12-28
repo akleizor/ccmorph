@@ -335,7 +335,7 @@ func TestProviderLoginFindsTheCredentialUnderABracketedRoot(t *testing.T) {
 	// tools after, not the fake alone.
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	l := &launcher{dir: dir}
-	if !l.providerLogin("demo", "codex") {
+	if !l.adder().providerLogin("demo", "codex") {
 		t.Fatal("a finished sign-in under a root holding `[` was reported as no credential")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "auth", "demo", "cred.json")); err != nil {
@@ -521,7 +521,7 @@ func TestAddAskPipedEOFNamesConfigSentence(t *testing.T) {
 	shown := func(v string) string { return "shown:" + v }
 	var ok bool
 	out, _ := readerOutput(t, func() int {
-		_, ok = l.addAsk("Endpoint: ", false, shown)
+		_, ok = l.adder().addAsk("Endpoint: ", false, shown)
 		return 0
 	})
 	if ok {
@@ -624,7 +624,7 @@ func TestAddAPIKeyReportsTheSavedCredentialLocation(t *testing.T) {
 				f.l.dir = blocked
 			}
 			pipeAddAnswers(t, answers...)
-			out, rc := readerOutput(t, func() int { return f.l.addAPIKey(name) })
+			out, rc := readerOutput(t, func() int { return f.l.adder().addAPIKey(name) })
 			if rc != tc.wantRC {
 				t.Fatalf("add rc %d, want %d; output:\n%s", rc, tc.wantRC, out)
 			}
@@ -706,7 +706,7 @@ func TestAddMoreSignInsNamesTheTranslatorInstallStep(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
 	pipeAddAnswers(t, "4")
 	l := &launcher{dir: dir, profileDirs: filepath.Join(dir, "profiles")}
-	out, rc := readerOutput(t, func() int { return l.add([]string{"demo"}) })
+	out, rc := readerOutput(t, func() int { return l.adder().add([]string{"demo"}) })
 	if rc != 1 {
 		t.Fatalf("More sign-ins rc=%d, want 1\n%s", rc, out)
 	}

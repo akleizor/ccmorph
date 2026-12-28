@@ -67,7 +67,7 @@ func jsonLast(args []string) (out []string, moved bool) {
 // allow a custom model id when the catalogue is unavailable. Nothing saved
 // shows as the none it keeps with the words for what that means at launch.
 // kept is true when the answer keeps current (Enter, or the menu's keep) (#862).
-func (l *launcher) promptDefault(slot, name, current, typ, base string, preview []string) (value string, kept, ok bool) {
+func (flow *verbFlow) promptDefault(slot, name, current, typ, base string, preview []string) (value string, kept, ok bool) {
 	shown := current
 	if shown == "" {
 		shown = unsavedLabel(slot, typ, base)
@@ -82,7 +82,7 @@ func (l *launcher) promptDefault(slot, name, current, typ, base string, preview 
 		}
 		return answer, false, true
 	}
-	return l.valueMenu(slot, name, current, typ, base, l.defaultRows(slot, name, typ, preview...), true)
+	return flow.valueMenu(slot, name, current, typ, base, flow.defaultRows(slot, name, typ, preview...), true)
 }
 
 // configNeedsTerminal is the one sentence a config run ends with when its
@@ -95,19 +95,19 @@ const configNeedsTerminal = "config needs a terminal, or one answer per prompt o
 
 // configInputEnded names the cause when no terminal will answer and stdin ran
 // out. A terminal's own Esc is a cancel with its picker's line, never this.
-func (l *launcher) configInputEnded() {
+func (flow *verbFlow) configInputEnded() {
 	if !isTTY(0) {
-		l.err(configNeedsTerminal)
+		flow.l.err(configNeedsTerminal)
 	}
 }
 
 // configAsk is one config prompt whose answer a stdin that ended cannot give.
 // A hidden answer's prompt closes its own line; a visible one is closed by
 // uiInput's EOF, so the message always stands alone under the question.
-func (l *launcher) configAsk(prompt string, secret bool) (string, bool) {
+func (flow *verbFlow) configAsk(prompt string, secret bool) (string, bool) {
 	answer, rc := uiInput(prompt, secret)
 	if rc != 0 {
-		l.configInputEnded()
+		flow.configInputEnded()
 		return "", false
 	}
 	return answer, true
@@ -117,10 +117,10 @@ func (l *launcher) configAsk(prompt string, secret bool) (string, bool) {
 // receipt names the value through shown while the answer returned — and the
 // value saved when the person just presses Enter — stays exactly what was
 // typed (GH-1038).
-func (l *launcher) configAskShown(prompt string, shown func(string) string) (string, bool) {
+func (flow *verbFlow) configAskShown(prompt string, shown func(string) string) (string, bool) {
 	answer, rc := uiInputShown(prompt, false, shown)
 	if rc != 0 {
-		l.configInputEnded()
+		flow.configInputEnded()
 		return "", false
 	}
 	return answer, true
@@ -128,13 +128,13 @@ func (l *launcher) configAskShown(prompt string, shown func(string) string) (str
 
 // configConfirm asks a yes/no question the same way: an unanswered stdin is
 // named, a terminal's cancel is not.
-func (l *launcher) configConfirm(prompt string) (bool, bool) {
+func (flow *verbFlow) configConfirm(prompt string) (bool, bool) {
 	switch uiConfirm(prompt) {
 	case 0:
 		return true, true
 	case 1:
 		return false, true
 	}
-	l.configInputEnded()
+	flow.configInputEnded()
 	return false, false
 }

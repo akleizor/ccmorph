@@ -41,7 +41,7 @@ func rmStderr(t *testing.T, l *launcher, name string) (string, int) {
 		t.Fatal(err)
 	}
 	os.Stderr = w
-	rc := l.rm([]string{name})
+	rc := l.verbs().rm([]string{name})
 	w.Close()
 	os.Stderr = old
 	b, err := io.ReadAll(r)
@@ -87,7 +87,7 @@ func TestRmRemovesAProfileMadeBeforeTheNameLimit(t *testing.T) {
 		// child is what a test of the removal itself needs.
 		t.Setenv("CCMORPH_CONTEXT_LOCKED", name)
 		answerRmPrompt(t, "y\n")
-		if rc := l.rm([]string{name}); rc != 0 {
+		if rc := l.verbs().rm([]string{name}); rc != 0 {
 			t.Fatalf("rm refused a %d-byte legacy name: rc %d", length, rc)
 		}
 		if _, err := os.Stat(conf); !os.IsNotExist(err) {
@@ -240,7 +240,7 @@ func TestRmLeavesSharedDotStateAlone(t *testing.T) {
 		if _, err := os.Stat(shared); err != nil {
 			t.Fatalf("stem %q: rm removed shared state: %v", stem, err)
 		}
-		if rc := l.mv([]string{stem, "fixed"}); rc == 0 {
+		if rc := l.verbs().mv([]string{stem, "fixed"}); rc == 0 {
 			t.Fatalf("stem %q: mv must refuse", stem)
 		}
 		if _, err := os.Stat(shared); err != nil {
@@ -264,7 +264,7 @@ func TestFileOnlyRepairRunsUnderAnyStateRoot(t *testing.T) {
 			t.Fatal(err)
 		}
 		l := &launcher{dir: root, profileDirs: filepath.Join(root, "profiles")}
-		hint := l.repair("", errors.New("x"))
+		hint := l.verbs().repair("", errors.New("x"))
 		_, cmd, ok := strings.Cut(hint, "or delete that file: ")
 		if !ok || !strings.HasPrefix(cmd, "rm -- ") {
 			t.Fatalf("root %q: the hint must end option parsing before the path: %q", root, hint)
@@ -430,7 +430,7 @@ func rmOutput(t *testing.T, l *launcher, name, answer string) (string, string, i
 	}
 	old := os.Stderr
 	os.Stderr = w
-	out, rc := captureStdout(t, func() int { return l.rm([]string{name}) })
+	out, rc := captureStdout(t, func() int { return l.verbs().rm([]string{name}) })
 	os.Stderr = old
 	w.Close()
 	b, err := io.ReadAll(r)
@@ -527,10 +527,10 @@ func TestAcquireLockRunsSetMvRmInProcessWithoutSpawningCore(t *testing.T) {
 	t.Setenv("CCMORPH_CONTEXT_LOCKED", "")
 	t.Setenv("CCMORPH_PROFILE_LOCK_HELD", "")
 
-	if rc := l.getSet("set", []string{"alpha", "effort", "high"}); rc != 0 {
+	if rc := l.verbs().getSet("set", []string{"alpha", "effort", "high"}); rc != 0 {
 		t.Fatalf("set under in-process lock: rc %d", rc)
 	}
-	if rc := l.mv([]string{"alpha", "beta"}); rc != 0 {
+	if rc := l.verbs().mv([]string{"alpha", "beta"}); rc != 0 {
 		t.Fatalf("mv under in-process lock: rc %d", rc)
 	}
 	if _, stderr, rc := rmOutput(t, l, "beta", "y\n"); rc != 0 {

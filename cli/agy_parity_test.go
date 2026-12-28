@@ -36,16 +36,16 @@ func TestAgyModelKnown(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "agy.conf"), []byte(probedConf), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := l.modelKnown("agy", "claude-alpha-high"); got != 0 {
+	if got := l.runner().modelKnown("agy", "claude-alpha-high"); got != 0 {
 		t.Fatalf("modelKnown(probed claude-alpha-high) = %d, want 0", got)
 	}
-	if got := l.modelKnown("agy", "claude-unsizeable"); got != 0 {
+	if got := l.runner().modelKnown("agy", "claude-unsizeable"); got != 0 {
 		t.Fatalf("modelKnown(probed miss claude-unsizeable) = %d, want 0", got)
 	}
-	if got := l.modelKnown("agy", "claude-alpha"); got != 0 {
+	if got := l.runner().modelKnown("agy", "claude-alpha"); got != 0 {
 		t.Fatalf("modelKnown(bare claude-alpha of claude-alpha-high) = %d, want 0", got)
 	}
-	if got := l.modelKnown("agy", "claude-absent"); got != 1 {
+	if got := l.runner().modelKnown("agy", "claude-absent"); got != 1 {
 		t.Fatalf("modelKnown(absent claude-absent) = %d, want 1", got)
 	}
 
@@ -53,7 +53,7 @@ func TestAgyModelKnown(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "agy-fresh.conf"), []byte("type=provider\nprovider=agy\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := l.modelKnown("agy-fresh", "claude-alpha-high"); got != 2 {
+	if got := l.runner().modelKnown("agy-fresh", "claude-alpha-high"); got != 2 {
 		t.Fatalf("modelKnown(unprobed agy) = %d, want 2 (unknown)", got)
 	}
 }
@@ -111,7 +111,7 @@ func TestAgyAddProvidersAndLogin(t *testing.T) {
 
 	dir := t.TempDir()
 	l := &launcher{dir: dir, profileDirs: filepath.Join(dir, "profiles")}
-	if !l.providerLogin("myagy", "agy") {
+	if !l.adder().providerLogin("myagy", "agy") {
 		t.Fatal("providerLogin(agy) failed when agy models succeeded")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "auth", "myagy")); err == nil {
@@ -120,7 +120,7 @@ func TestAgyAddProvidersAndLogin(t *testing.T) {
 
 	// Signed-out agy must fail cleanly.
 	writeFakeBin(t, binDir, "agy", "exit 1")
-	if l.providerLogin("myagy", "agy") {
+	if l.adder().providerLogin("myagy", "agy") {
 		t.Fatal("providerLogin(agy) succeeded when agy models failed")
 	}
 }
@@ -143,7 +143,7 @@ func TestAgyGetJSONEmitsTiersRouteWithoutSettingsFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{dir: dir, profileDirs: filepath.Join(dir, "profiles")}
-	out, rc := captureStdout(t, func() int { return l.getSet("get", []string{"agy", "--json"}) })
+	out, rc := captureStdout(t, func() int { return l.verbs().getSet("get", []string{"agy", "--json"}) })
 	if rc != 0 {
 		t.Fatalf("get agy --json rc=%d out=%q", rc, out)
 	}
@@ -171,15 +171,15 @@ func TestAgyGetJSONEmitsTiersRouteWithoutSettingsFallback(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "antig.conf"), []byte("type=provider\nprovider=antigravity\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out2, rc := captureStdout(t, func() int { return l.getSet("get", []string{"antig", "--json"}) })
+	out2, rc := captureStdout(t, func() int { return l.verbs().getSet("get", []string{"antig", "--json"}) })
 	if rc != 0 || !strings.Contains(out2, `"provider":"antigravity"`) || !strings.Contains(out2, `"bridge":"cliproxyapi"`) {
 		t.Fatalf("get antig --json rc=%d out=%q", rc, out2)
 	}
-	inspAgy, rc := captureStdout(t, func() int { return l.inspect([]string{"agy"}) })
+	inspAgy, rc := captureStdout(t, func() int { return l.verbs().inspect([]string{"agy"}) })
 	if rc != 0 || !strings.Contains(inspAgy, "bridge     agy") {
 		t.Fatalf("inspect agy rc=%d out=%q", rc, inspAgy)
 	}
-	inspAntig, rc := captureStdout(t, func() int { return l.inspect([]string{"antig"}) })
+	inspAntig, rc := captureStdout(t, func() int { return l.verbs().inspect([]string{"antig"}) })
 	if rc != 0 || !strings.Contains(inspAntig, "bridge     cliproxyapi") {
 		t.Fatalf("inspect antig rc=%d out=%q", rc, inspAntig)
 	}
@@ -210,7 +210,7 @@ func TestCarrySessionSanitizesForeignThinkingOnAnthropicSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !l.carrySessionFor(dirtyID, dstProjects, true) {
+	if !l.runner().carrySessionFor(dirtyID, dstProjects, true) {
 		t.Fatal("dirty transcript was not carried")
 	}
 
@@ -241,7 +241,7 @@ func TestCarrySessionSanitizesForeignThinkingOnAnthropicSwitch(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(srcDir, cleanID+".jsonl"), []byte(cleanLine), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !l.carrySessionFor(cleanID, dstProjects, true) {
+	if !l.runner().carrySessionFor(cleanID, dstProjects, true) {
 		t.Fatal("clean transcript was not carried")
 	}
 	fiClean, err := os.Lstat(filepath.Join(dstDir, cleanID+".jsonl"))
@@ -266,13 +266,13 @@ func TestSanitizeForeignThinkingForProfileTargets(t *testing.T) {
 	writeConf("gw-prof", "type=api\n")
 
 	l := &launcher{dir: dir}
-	if l.sanitizeForeignThinkingFor("agy-prof", true) {
+	if l.runner().sanitizeForeignThinkingFor("agy-prof", true) {
 		t.Fatal("resuming onto provider=agy must not sanitize agy-thought")
 	}
-	if !l.sanitizeForeignThinkingFor("other-prov", true) {
+	if !l.runner().sanitizeForeignThinkingFor("other-prov", true) {
 		t.Fatal("resuming onto a non-agy provider profile must sanitize agy-thought")
 	}
-	if !l.sanitizeForeignThinkingFor("gw-prof", false) {
+	if !l.runner().sanitizeForeignThinkingFor("gw-prof", false) {
 		t.Fatal("resuming onto a non-provider profile must sanitize agy-thought")
 	}
 }

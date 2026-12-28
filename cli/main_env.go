@@ -135,7 +135,7 @@ func (l *launcher) envVerb(args []string) int {
 		fmt.Fprintln(os.Stderr, "ccmorph: unknown profile '"+name+"'")
 		return 1
 	}
-	env, ok := l.profileEnvironment(name, func(string) {})
+	env, ok := l.runner().profileEnvironment(name, func(string) {})
 	if !ok {
 		return 1
 	}
@@ -173,23 +173,23 @@ func (l *launcher) routeEnv(args []string) int {
 	if f["type"] != "provider" {
 		return l.envVerb(args)
 	}
-	if !l.providerStart(name) {
+	if !l.runner().providerStart(name) {
 		return 1
 	}
-	holder, held := l.routeHold(filepath.Join(l.dir, "auth"), name)
+	holder, held := l.runner().routeHold(filepath.Join(l.dir, "auth"), name)
 	if !held {
-		l.providerStop()
+		l.runner().providerStop()
 		l.err("could not keep a hold on the bridge for '" + name + "'; the route was not started — try again")
 		return 1
 	}
 	if l.envVerb(args) != 0 {
 		util.EndRouteHold(holder, bridge.BridgeFiles(filepath.Join(l.dir, "auth"), name)[2])
-		l.providerStop()
+		l.runner().providerStop()
 		return 1
 	}
-	fmt.Println("ANTHROPIC_BASE_URL=http://127.0.0.1:" + l.providerPort)
-	fmt.Println("ANTHROPIC_API_KEY=" + l.providerKey)
-	fmt.Println("CCMORPH_ROUTE_HANDLE=provider|" + l.providerPID + "|" + l.providerTD + "|" + l.providerAuth + "|" + holder)
+	fmt.Println("ANTHROPIC_BASE_URL=http://127.0.0.1:" + l.provider.port)
+	fmt.Println("ANTHROPIC_API_KEY=" + l.provider.key)
+	fmt.Println("CCMORPH_ROUTE_HANDLE=provider|" + l.provider.pid + "|" + l.provider.td + "|" + l.provider.auth + "|" + holder)
 	return 0
 }
 
@@ -208,8 +208,8 @@ func (l *launcher) routeStop(args []string) int {
 	if !ordjson.IsDigits(parts[1]) {
 		return 1
 	}
-	l.providerPID, l.providerTD, l.providerAuth, l.providerHolder = parts[1], parts[2], parts[3], parts[4]
-	l.providerStop()
+	l.provider.pid, l.provider.td, l.provider.auth, l.provider.holder = parts[1], parts[2], parts[3], parts[4]
+	l.runner().providerStop()
 	return 0
 }
 
@@ -274,4 +274,22 @@ func exitCode(err error) int {
 		return e.ExitCode()
 	}
 	return 1
+}
+
+func (l *launcher) status(kind, msg string) {
+	symbols := map[string][2]string{"OK": {"✓", "d77757"}, "FAIL": {"✗", "ff6b80"},
+		"WARN": {"!", "ffc107"}, "INFO": {"ℹ", "b1b9f9"}, "SKIP": {"–", "999999"}}
+	s, ok := symbols[kind]
+	switch {
+	case !ok:
+		fmt.Println(kind + " " + msg)
+	case isTTY(1) && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb":
+		var r, g, b int
+		fmt.Sscanf(s[1], "%02x%02x%02x", &r, &g, &b)
+		fmt.Printf("\033[38;2;%d;%d;%dm%s\033[0m %s\n", r, g, b, s[0], msg)
+	case isTTY(1):
+		fmt.Println(s[0] + " " + msg)
+	default:
+		fmt.Println(kind + " " + msg)
+	}
 }

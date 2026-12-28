@@ -43,16 +43,16 @@ func projectionArgs(opts, penv []string) []string {
 
 // reportInvariant prints the disguised-id and refuse-before-compaction warnings,
 // in the order the diagnostics produced them. A warning, never a refusal.
-func (l *launcher) reportInvariant(name string, records []ops.Record) {
+func (flow *contextProjector) reportInvariant(name string, records []ops.Record) {
 	for _, rec := range records {
 		kind, text := rec.Kind, rec.Text
 		switch kind {
 		case "disguised":
-			l.warn("'" + name + "' uses a disguised model id (capped at 200k) — select " + text)
+			flow.l.warn("'" + name + "' uses a disguised model id (capped at 200k) — select " + text)
 		case "unsafe":
 			for _, line := range strings.Split(text, "\n") {
 				if line != "" {
-					l.warn("'" + name + "': " + line)
+					flow.l.warn("'" + name + "': " + line)
 				}
 			}
 		}

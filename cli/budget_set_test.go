@@ -11,31 +11,31 @@ func TestGetSetMonthlyBudgetUSD(t *testing.T) {
 	l := storeTestLauncher(t, "p1", "type=token\ntoken=tok_test\nmodel=claude-opus-5-5\n", `{"env":{}}`)
 
 	// Initially unset: get exits 0 with empty stdout.
-	out, rc := captureStdout(t, func() int { return l.getSet("get", []string{"p1", "monthly_budget_usd"}) })
+	out, rc := captureStdout(t, func() int { return l.verbs().getSet("get", []string{"p1", "monthly_budget_usd"}) })
 	if rc != 0 || strings.TrimSpace(out) != "" {
 		t.Fatalf("initial get: rc=%d out=%q", rc, out)
 	}
 
 	// Invalid values are refused.
 	for _, bad := range []string{"-5", "abc", "NaN"} {
-		if rc := l.getSet("set", []string{"p1", "monthly_budget_usd", bad}); rc == 0 {
+		if rc := l.verbs().getSet("set", []string{"p1", "monthly_budget_usd", bad}); rc == 0 {
 			t.Fatalf("set %q unexpectedly succeeded", bad)
 		}
 	}
 
 	// Set a valid positive cap.
-	out, rc = captureStdout(t, func() int { return l.getSet("set", []string{"p1", "monthly_budget_usd", "500"}) })
+	out, rc = captureStdout(t, func() int { return l.verbs().getSet("set", []string{"p1", "monthly_budget_usd", "500"}) })
 	if rc != 0 || strings.TrimSpace(out) != "500" {
 		t.Fatalf("set 500: rc=%d out=%q", rc, out)
 	}
-	delete(l.confReads, "p1")
+	delete(l.cache.confReads, "p1")
 
 	// Read back via get and get --json.
-	out, rc = captureStdout(t, func() int { return l.getSet("get", []string{"p1", "monthly_budget_usd"}) })
+	out, rc = captureStdout(t, func() int { return l.verbs().getSet("get", []string{"p1", "monthly_budget_usd"}) })
 	if rc != 0 || strings.TrimSpace(out) != "500" {
 		t.Fatalf("get after set: rc=%d out=%q", rc, out)
 	}
-	out, rc = captureStdout(t, func() int { return l.getSet("get", []string{"p1", "--json"}) })
+	out, rc = captureStdout(t, func() int { return l.verbs().getSet("get", []string{"p1", "--json"}) })
 	if rc != 0 {
 		t.Fatalf("get --json: rc=%d", rc)
 	}
@@ -48,12 +48,12 @@ func TestGetSetMonthlyBudgetUSD(t *testing.T) {
 	}
 
 	// Clear via 0.
-	out, rc = captureStdout(t, func() int { return l.getSet("set", []string{"p1", "monthly_budget_usd", "0"}) })
+	out, rc = captureStdout(t, func() int { return l.verbs().getSet("set", []string{"p1", "monthly_budget_usd", "0"}) })
 	if rc != 0 || strings.TrimSpace(out) != "" {
 		t.Fatalf("clear with 0: rc=%d out=%q", rc, out)
 	}
-	delete(l.confReads, "p1")
-	out, rc = captureStdout(t, func() int { return l.getSet("get", []string{"p1", "monthly_budget_usd"}) })
+	delete(l.cache.confReads, "p1")
+	out, rc = captureStdout(t, func() int { return l.verbs().getSet("get", []string{"p1", "monthly_budget_usd"}) })
 	if rc != 0 || strings.TrimSpace(out) != "" {
 		t.Fatalf("get after clear: rc=%d out=%q", rc, out)
 	}

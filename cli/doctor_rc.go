@@ -82,8 +82,8 @@ func hostedSupervisorRuns(s *hostedSupervisor) bool {
 // row that claims hosted: the claim is exactly what the stamp disproves. A
 // record written before the stamp existed keeps the behavior it had: nobody's
 // doctor goes quiet merely because their supervisor has not restarted yet.
-func (l *launcher) doctorRemoteControl(name string, f map[string]string) {
-	raw, err := paths.ReadRegularFile(filepath.Join(l.dir, "profiles", ".rc-bridge", "hosted.json"))
+func (flow *doctorFlow) doctorRemoteControl(name string, f map[string]string) {
+	raw, err := paths.ReadRegularFile(filepath.Join(flow.l.dir, "profiles", ".rc-bridge", "hosted.json"))
 	if err != nil {
 		return // nothing published (no supervisor ran, or it stopped cleanly), or no regular file: no row, no waiting
 	}
@@ -96,13 +96,13 @@ func (l *launcher) doctorRemoteControl(name string, f map[string]string) {
 		return
 	}
 	if !hostedSupervisorRuns(hosted.Supervisor) {
-		l.status("INFO", "remote control: not hosted; the record was left by supervisor "+
+		flow.status("INFO", "remote control: not hosted; the record was left by supervisor "+
 			strconv.Itoa(hosted.Supervisor.Pid)+", which is not running — start it with "+
 			"launchctl kickstart -k gui/$(id -u)/com.ccmorph.rc-hosts")
 		return
 	}
-	served, edgePID, published := readHostedEdge(l, name)
-	want := remoteControlRequestedTiers(l, name, f, hosted.Overrides)
+	served, edgePID, published := readHostedEdge(flow.l, name)
+	want := remoteControlRequestedTiers(flow.l, name, f, hosted.Overrides)
 	aliases := make([]string, 0, len(want)+len(served))
 	for alias := range want {
 		aliases = append(aliases, alias)
@@ -117,10 +117,10 @@ func (l *launcher) doctorRemoteControl(name string, f map[string]string) {
 		// Nothing to compare: no edge has published for this route (or only a
 		// twin's record, which is no one's live edge), and a fresh edge starts
 		// on the current map — nothing is stale yet.
-		l.status("INFO", "remote control: hosted; no edge record to compare (a running edge publishes one)")
+		flow.status("INFO", "remote control: hosted; no edge record to compare (a running edge publishes one)")
 		return
 	}
-	reportRemoteControlTurns(l, edgePID)
+	reportRemoteControlTurns(flow.l, edgePID)
 	drifted := 0
 	for _, alias := range aliases {
 		w, wanted := want[alias]
@@ -128,25 +128,25 @@ func (l *launcher) doctorRemoteControl(name string, f map[string]string) {
 		w, s = modelid.TrimWindowMarker(w), modelid.TrimWindowMarker(s)
 		switch {
 		case wanted && pinned && w != s:
-			l.status("WARN", "remote control: the hosted edge pins "+alias+"="+s+
+			flow.status("WARN", "remote control: the hosted edge pins "+alias+"="+s+
 				"; this profile maps "+alias+"="+w+" — phone sessions start on the old map")
 			drifted++
 		case wanted && !pinned:
-			l.status("WARN", "remote control: the hosted edge pins no "+alias+" model; this profile maps "+
+			flow.status("WARN", "remote control: the hosted edge pins no "+alias+" model; this profile maps "+
 				alias+"="+w+" — phone sessions send the native id instead")
 			drifted++
 		case pinned && !wanted:
-			l.status("WARN", "remote control: the hosted edge pins "+alias+"="+s+
+			flow.status("WARN", "remote control: the hosted edge pins "+alias+"="+s+
 				"; this profile maps no "+alias+" model — phone sessions get a model the profile does not name")
 			drifted++
 		}
 	}
 	if drifted > 0 {
-		l.status("WARN", "remote control: restart the supervisor to repin every host: "+
+		flow.status("WARN", "remote control: restart the supervisor to repin every host: "+
 			"launchctl kickstart -k gui/$(id -u)/com.ccmorph.rc-hosts")
 		return
 	}
-	l.status("OK", "remote control: hosted; the edge pins the tiers this profile maps")
+	flow.status("OK", "remote control: hosted; the edge pins the tiers this profile maps")
 }
 
 func readHostedEdge(l *launcher, name string) (served map[string]string, edgePID int, published bool) {
@@ -181,7 +181,7 @@ func remoteControlRequestedTiers(l *launcher, name string, f, overrides map[stri
 	for _, tier := range modelid.TierWords {
 		if m, ok := resolveTier(tier,
 			func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
-			func(t string) (string, bool) { return l.tierAlias(name, t) }); ok &&
+			func(t string) (string, bool) { return l.runner().tierAlias(name, t) }); ok &&
 			!strings.HasPrefix(strings.ToLower(m), "claude-"+tier) {
 			want[tier] = m
 		}

@@ -56,13 +56,13 @@ func addInputEnded(rc int) bool {
 // (#1069, #1612). On a pipe every cancel is an ended stdin; at a terminal only
 // a closed input or SIGHUP is — Esc keeps the picker's own line and nothing
 // more, because configInputEnded only speaks when no terminal will answer.
-func (l *launcher) addAsk(prompt string, secret bool, shown func(string) string) (string, bool) {
+func (flow *addFlow) addAsk(prompt string, secret bool, shown func(string) string) (string, bool) {
 	answer, rc := uiInputShown(prompt, secret, shown)
 	if rc != 0 {
 		if addInputEnded(rc) {
-			l.err(configNeedsTerminal)
+			flow.l.err(configNeedsTerminal)
 		} else {
-			l.configInputEnded()
+			flow.l.verbs().configInputEnded()
 		}
 		return "", false
 	}
@@ -72,18 +72,18 @@ func (l *launcher) addAsk(prompt string, secret bool, shown func(string) string)
 // askCredential reads one credential at prompt, cleaning paste artifacts and
 // refusing what cannot be cleaned at the prompt itself — never after later
 // questions. An empty answer or EOF cancels the whole add.
-func (l *launcher) askCredential(prompt, what string) (string, bool) {
+func (flow *addFlow) askCredential(prompt, what string) (string, bool) {
 	for {
-		v, ok := l.addAsk(prompt, true, nil)
+		v, ok := flow.addAsk(prompt, true, nil)
 		if !ok {
 			return "", false
 		}
 		if v = cleanCredential(v); v == "" {
-			l.err("empty " + what)
+			flow.l.err("empty " + what)
 			return "", false
 		}
 		if credentialSpace(v) {
-			l.err(what + " contains whitespace — copy it again as one piece")
+			flow.l.err(what + " contains whitespace — copy it again as one piece")
 			continue
 		}
 		return v, true
@@ -91,8 +91,8 @@ func (l *launcher) askCredential(prompt, what string) (string, bool) {
 }
 
 // presets reads share/provider-presets.tsv: id, label, base URL, three tier models.
-func (l *launcher) presets() [][]string {
-	f, err := os.Open(filepath.Join(filepath.Dir(l.libDir), "share", "provider-presets.tsv"))
+func (flow *addFlow) presets() [][]string {
+	f, err := os.Open(filepath.Join(filepath.Dir(flow.l.libDir), "share", "provider-presets.tsv"))
 	if err != nil {
 		return nil
 	}
@@ -215,17 +215,17 @@ func endpointUsable(endpoint string) bool {
 	return true
 }
 
-func (l *launcher) addAPIKey(name string) int {
-	presets := l.presets()
-	pick, ok := pickAPIKeyProvider(l, name, presets)
+func (flow *addFlow) addAPIKey(name string) int {
+	presets := flow.presets()
+	pick, ok := pickAPIKeyProvider(flow.l, name, presets)
 	if !ok {
 		return 1
 	}
-	service, url, tiers, ok := selectAPIKeyEndpoint(l, pick, presets)
+	service, url, tiers, ok := selectAPIKeyEndpoint(flow.l, pick, presets)
 	if !ok {
 		return 1
 	}
-	key, ok := askCheckedAPIKey(l, name, service, url)
+	key, ok := askCheckedAPIKey(flow.l, name, service, url)
 	if !ok {
 		return 1
 	}
@@ -241,12 +241,12 @@ func (l *launcher) addAPIKey(name string) int {
 			conf += line + "\n"
 		}
 	}
-	if l.writeConf(name, conf) != nil {
-		l.err("could not save profile '" + name + "'")
+	if flow.l.writeConf(name, conf) != nil {
+		flow.l.err("could not save profile '" + name + "'")
 		return 1
 	}
-	if _, ok := l.read(name); !ok || !l.setupDir(name, "apikey", liveNote) {
-		l.rollback(name)
+	if _, ok := flow.l.read(name); !ok || !flow.l.runner().setupDir(name, "apikey", liveNote) {
+		flow.rollback(name)
 		return 1
 	}
 	// GH-1085: secureDirs ran its state-wide migration before this profile
@@ -257,15 +257,15 @@ func (l *launcher) addAPIKey(name string) int {
 	// error is not printed (it can carry the key), the add does not fail, and
 	// the classification below reads what the conf actually holds.
 	if isDarwin() {
-		_ = store.KeychainMigrateProfile(l.conf(name), name)
+		_ = store.KeychainMigrateProfile(flow.l.conf(name), name)
 	}
-	delete(l.confReads, name)
-	delete(l.storeReads, name)
-	receipt := l.accent + "Added" + l.reset + " " + name + " (API key → " + shownEndpoint(url) + ")"
-	receipt += apiKeyStorageSuffix(l.conf(name), "api_key")
+	delete(flow.l.cache.confReads, name)
+	delete(flow.l.cache.storeReads, name)
+	receipt := flow.l.colors.accent + "Added" + flow.l.colors.reset + " " + name + " (API key → " + shownEndpoint(url) + ")"
+	receipt += apiKeyStorageSuffix(flow.l.conf(name), "api_key")
 	fmt.Println(receipt)
 	if url != "" {
-		l.probeNudge(name)
+		flow.l.ctx().probeNudge(name)
 	}
 	// A gateway is asked which model at every launch until a default is saved;
 	// the command that ends the question is named here, while the person is
@@ -273,17 +273,17 @@ func (l *launcher) addAPIKey(name string) int {
 	// which launches native — nothing asks there — so the line is gated on the
 	// same predicate inspect's model row uses, not on a non-empty URL alone.
 	if ops.Maskable("apikey", url) {
-		fmt.Println(l.dim + "Each launch asks which model until one is saved:  ccmorph set " + name + " model <model-id>" + l.reset)
+		fmt.Println(flow.l.colors.dim + "Each launch asks which model until one is saved:  ccmorph set " + name + " model <model-id>" + flow.l.colors.reset)
 	}
 	// Claude Code asks whether to use a profile's key on its first launch, and
 	// highlights No. The answer it would store is recorded here instead, so the
 	// question never appears. A file ccmorph cannot safely rewrite leaves the
 	// question in place, and the person is told which answer to give.
-	if err := store.ApproveKey(l.profileDirs, name, key); err != nil {
-		if errors.Is(err, store.ErrProfileInUse) && store.SaveApproval(l.profileDirs, name, key) == nil {
-			fmt.Println(l.dim + "A session or launch of '" + name + "' is still open, so your answer to Claude Code's API key question is saved; the next launch records it." + l.reset)
+	if err := store.ApproveKey(flow.l.profileDirs, name, key); err != nil {
+		if errors.Is(err, store.ErrProfileInUse) && store.SaveApproval(flow.l.profileDirs, name, key) == nil {
+			fmt.Println(flow.l.colors.dim + "A session or launch of '" + name + "' is still open, so your answer to Claude Code's API key question is saved; the next launch records it." + flow.l.colors.reset)
 		} else {
-			fmt.Println(l.dim + keyQuestionHint + l.reset)
+			fmt.Println(flow.l.colors.dim + keyQuestionHint + flow.l.colors.reset)
 		}
 	}
 	return 0
@@ -303,7 +303,7 @@ func pickAPIKeyProvider(l *launcher, name string, presets [][]string) (string, b
 	// "" for inputEnded: whoever reaches this second menu answered the first
 	// menu's numbers, so a stream ending now is a short pipe, not a terminal
 	// that was never there (#1246).
-	return l.menu("search", "Provider — "+name, strings.Join(rows, "\n"), "", "", func(v string) (string, string, bool) {
+	return l.adder().menu("search", "Provider — "+name, strings.Join(rows, "\n"), "", "", func(v string) (string, string, bool) {
 		p := v
 		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= len(rows) {
 			p = rowID(rows[n-1])
@@ -352,7 +352,7 @@ func selectAPIKeyEndpoint(l *launcher, pick string, presets [][]string) (service
 		// when the answer is neither blank nor an http(s) URL with a host, so
 		// no key is ever asked for or sent to an address that cannot be one.
 		for {
-			v, ok := l.addAsk(endpointQuestion, false, shownEndpoint)
+			v, ok := l.adder().addAsk(endpointQuestion, false, shownEndpoint)
 			if !ok {
 				return "", "", nil, false
 			}
@@ -377,7 +377,7 @@ func askCheckedAPIKey(l *launcher, name, service, url string) (string, bool) {
 	// discovered at launch. The endpoint was answered once, before the key; a
 	// re-entered key is checked against the same endpoint.
 	for {
-		key, ok := l.askCredential(keyPrompt, "api key")
+		key, ok := l.adder().askCredential(keyPrompt, "api key")
 		if !ok {
 			return "", false
 		}
@@ -385,7 +385,7 @@ func askCheckedAPIKey(l *launcher, name, service, url string) (string, bool) {
 			l.err("apikey values cannot contain CR/LF")
 			return "", false
 		}
-		if l.checkKey(url, key) {
+		if l.adder().checkKey(url, key) {
 			return key, true
 		}
 	}
@@ -424,7 +424,7 @@ func shownEndpoint(url string) string {
 // URL can carry a login or a key in its query, and a note that echoes it back
 // is a credential in the output (INTENT promise 5). The key reaches curl
 // through its stdin config, never a command line.
-func (l *launcher) checkKey(url, key string) bool {
+func (flow *addFlow) checkKey(url, key string) bool {
 	base, native := nativeBase(url)
 	shown := shownEndpoint(url)
 	var headers []string
@@ -436,19 +436,19 @@ func (l *launcher) checkKey(url, key string) bool {
 	case "403", "404", "405":
 		// The listing itself was refused, by rule or by absence: no word
 		// here is a verdict on the key, so the save proceeds unchecked.
-		fmt.Println(l.dim + shown + ": listing not allowed (HTTP " + code + ") — the key was not checked" + l.reset)
+		fmt.Println(flow.l.colors.dim + shown + ": listing not allowed (HTTP " + code + ") — the key was not checked" + flow.l.colors.reset)
 		return true
 	}
 	switch probeVerdict(code) {
 	case probeAccepted:
-		fmt.Println(l.dim + shown + " accepted the API key (HTTP " + code + ")" + l.reset)
+		fmt.Println(flow.l.colors.dim + shown + " accepted the API key (HTTP " + code + ")" + flow.l.colors.reset)
 	case probeRejected:
-		l.err(shown + " rejected the API key (HTTP " + code + ") — paste it again")
+		flow.l.err(shown + " rejected the API key (HTTP " + code + ") — paste it again")
 		return false
 	case probeSilent:
-		fmt.Println(l.dim + shown + " did not answer, so the API key was not checked" + l.reset)
+		fmt.Println(flow.l.colors.dim + shown + " did not answer, so the API key was not checked" + flow.l.colors.reset)
 	default:
-		fmt.Println(l.dim + shown + " answered HTTP " + code + ", so the API key was not checked" + l.reset)
+		fmt.Println(flow.l.colors.dim + shown + " answered HTTP " + code + ", so the API key was not checked" + flow.l.colors.reset)
 	}
 	return true
 }

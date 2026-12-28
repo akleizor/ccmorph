@@ -20,7 +20,8 @@ in [docs/adr/README.md](adr/README.md).
     `TestSettingsFileNamesSingleOwner`, `TestWindowMarkerSingleOwner`,
     `TestNoNonTestInit`, `TestArchLintGrantsAreMinimal`
   - `cmd/ccmorph-core/complexity_guard_test.go`:
-    `TestNoFunctionExceedsComplexityOrLength`, `TestUtilPackageScopeBudget`
+    `TestNoFunctionExceedsComplexityOrLength`, `TestUtilPackageScopeBudget`,
+    `TestCLIStructAndMethodLimits`
   - `scripts/ci/check-coverage`: enforces ≥ 80% pure Go unit coverage per package
   - `util/psgrace_guard_test.go`: `TestPsGraceIsDecidedOnlyInPsOutput`
   - `tests/repo_layout_test.py`, `tests/auth_glob_parity_test.py`,

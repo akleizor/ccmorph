@@ -19,7 +19,7 @@ import (
 )
 
 // context is `ccmorph models context <profile> <model> [tokens|auto]`.
-func (l *launcher) context(args []string) int {
+func (flow *verbFlow) context(args []string) int {
 	name, model := "", ""
 	if len(args) > 0 {
 		name = args[0]
@@ -27,11 +27,11 @@ func (l *launcher) context(args []string) int {
 	if len(args) > 1 {
 		model = args[1]
 	}
-	if !l.requireProfile(&name, "models context") {
+	if !flow.requireProfile(&name, "models context") {
 		return 1
 	}
 	if model == "" || model == "-i" || model == "--interactive" {
-		picked, ok := l.pickValue("model", name)
+		picked, ok := flow.pickValue("model", name)
 		if !ok {
 			return 1
 		}
@@ -42,31 +42,31 @@ func (l *launcher) context(args []string) int {
 		rest = args[2:]
 	}
 	if len(rest) > 1 {
-		l.err("usage: " + usageLine("models context"))
+		flow.l.err("usage: " + usageLine("models context"))
 		return 2
 	}
 	if !ctxwindow.ValidModel(model) {
-		l.err("context model id is invalid")
+		flow.l.err("context model id is invalid")
 		return 1
 	}
 	if len(rest) > 0 {
-		return setModelContext(l, name, model, rest[0])
+		return setModelContext(flow.l, name, model, rest[0])
 	}
-	_, fields, err := ctxwindow.ReadConf(l.conf(name))
+	_, fields, err := ctxwindow.ReadConf(flow.l.conf(name))
 	if err != nil {
-		l.err(err.Error())
+		flow.l.err(err.Error())
 		return 1
 	}
 	rec := ctxwindow.NewInputs(fields).Resolve(model)
 	n, label, unprobed := rec.Window, windowLabel(rec), rec.Unprobed
 	if n <= 0 {
-		l.err("no context window could be read for " + model)
+		flow.l.err("no context window could be read for " + model)
 		return 1
 	}
 	// A ceiling set by hand in the profile's env is the cap every model
 	// launches under: launch keeps it instead of deriving the model window, so
 	// it is the count this read answers, whatever the resolver found.
-	f, _ := l.readQuiet(name)
+	f, _ := flow.l.readQuiet(name)
 	if v, ok := envCeiling(f); ok {
 		n, label, unprobed = v, "manual", false
 	}
@@ -74,8 +74,8 @@ func (l *launcher) context(args []string) int {
 	// is all it could ever answer: it is named instead (#268). A pin set by
 	// hand still reads back, and a route whose listing cannot be read keeps
 	// answering.
-	if label != "manual" && l.listingKnown(name, model) == 1 {
-		l.err(notServedAdvice(model, name, f["type"]))
+	if label != "manual" && flow.l.runner().listingKnown(name, model) == 1 {
+		flow.l.err(notServedAdvice(model, name, f["type"]))
 		return 1
 	}
 	fmt.Println(contextAnswer(name, model, n, label, unprobed))
@@ -91,8 +91,8 @@ func setModelContext(l *launcher, name, model, value string) int {
 		l.err(err.Error())
 		return 1
 	}
-	delete(l.confReads, name)
-	delete(l.storeReads, name)
+	delete(l.cache.confReads, name)
+	delete(l.cache.storeReads, name)
 	pinned, numeric := ctxwindow.ParseTokens(value)
 	what := "set to automatic"
 	if numeric {
@@ -104,7 +104,7 @@ func setModelContext(l *launcher, name, model, value string) int {
 	}
 	// Only a successful listing can say the saved model is absent.
 	_, cols := termSize()
-	for _, line := range warnLines(l.unlistedWarning(name, model, value), cols) {
+	for _, line := range warnLines(l.verbs().unlistedWarning(name, model, value), cols) {
 		fmt.Fprintln(os.Stderr, line)
 	}
 	return 0
@@ -120,25 +120,25 @@ func setModelContext(l *launcher, name, model, value string) int {
 // the skip line every reader shares (GH-1138): the save kept the pin, so the
 // set path says why the listing question goes unanswered — on main the drops
 // below left a refused conf pinning its model in silence (INTENT 8).
-func (l *launcher) unlistedWarning(name, model, value string) string {
+func (flow *verbFlow) unlistedWarning(name, model, value string) string {
 	if _, numeric := ctxwindow.ParseTokens(value); !numeric {
 		return ""
 	}
-	f, err := l.readProfile(name, func(string) {})
+	f, err := flow.l.readProfile(name, func(string) {})
 	if err != nil {
-		return ops.SkipNotice(name, l.repair(name, err))
+		return ops.SkipNotice(name, flow.repair(name, err))
 	}
 	if f["type"] == "provider" {
-		_, merged, err := ctxwindow.ReadConf(l.conf(name)) // carries the probe's record
+		_, merged, err := ctxwindow.ReadConf(flow.l.conf(name)) // carries the probe's record
 		if err != nil {
-			return ops.SkipNotice(name, l.repair(name, err))
+			return ops.SkipNotice(name, flow.repair(name, err))
 		}
 		if ctxwindow.RouteKnown(merged, model) {
 			return ""
 		}
 		return unlistedWarningText(model, name, "provider")
 	}
-	if !l.contextUnlisted(name, model, f) {
+	if !flow.contextUnlisted(name, model, f) {
 		return ""
 	}
 	return unlistedWarningText(model, name, f["type"])
@@ -150,7 +150,7 @@ func (l *launcher) unlistedWarning(name, model, value string) string {
 // keeps judging the target, because that is what a session runs. A key with no
 // Base URL talks to api.anthropic.com, the listing `ccmorph models` reads
 // there — not the launch check that calls every claude-* id served.
-func (l *launcher) contextUnlisted(name, want string, f map[string]string) bool {
+func (flow *verbFlow) contextUnlisted(name, want string, f map[string]string) bool {
 	if f == nil || profile.Validate(name, f) != nil {
 		return false
 	}
@@ -165,9 +165,9 @@ func (l *launcher) contextUnlisted(name, want string, f map[string]string) bool 
 
 // quota is `ccmorph quota [profile] [--json]`. Each secret reaches the core on
 // stdin, never in argv.
-func (l *launcher) quota(args []string) int {
+func (flow *verbFlow) quota(args []string) int {
 	if len(args) >= 2 && args[0] == "spend" && args[1] == "--task" {
-		return quotaTaskSpend(l, args)
+		return quotaTaskSpend(flow.l, args)
 	}
 	asJSON, only := false, ""
 	for _, a := range args {
@@ -175,22 +175,22 @@ func (l *launcher) quota(args []string) int {
 		case a == "--json":
 			asJSON = true
 		case only != "":
-			return l.extraArg("quota", a)
+			return flow.l.extraArg("quota", a)
 		default:
 			only = a
 		}
 	}
-	names := l.confNames()
+	names := flow.confNames()
 	if only != "" {
 		// A word the validator refuses that is exactly a conf on disk is the
 		// skipped profile a listing names: it takes the same skip notice and
 		// empty report as the unfiltered run (GH-915). Any other refused word
 		// keeps the one refusal.
-		if !profile.ValidName(only) && !l.hasConfName(only) {
-			return l.badName("quota", only)
+		if !profile.ValidName(only) && !flow.hasConfName(only) {
+			return flow.badName("quota", only)
 		}
-		if !l.exists(only) {
-			l.noProfile(only)
+		if !flow.l.exists(only) {
+			flow.noProfile(only)
 			return 1
 		}
 		names = []string{only}
@@ -199,10 +199,10 @@ func (l *launcher) quota(args []string) int {
 	// same skip line a listing gives (GH-915), on stderr in both modes, so
 	// `--json` stdout stays JSON and the exit stays 0. Without it a configured
 	// profile vanished from the machine-readable report in silence.
-	loaded := l.readProfilesParallel(names, false)
+	loaded := flow.readProfilesParallel(names, false)
 	for i, m := range loaded {
 		if m.err != nil {
-			say(l.skipNotice(names[i], m.err))
+			say(flow.skipNotice(names[i], m.err))
 		}
 	}
 	// The core's stdin contract has no next step in it; the sentence is the
@@ -211,8 +211,8 @@ func (l *launcher) quota(args []string) int {
 		fmt.Println(noProfilesMsg)
 		return 0
 	}
-	input := l.quotaInputWith(names, loaded)
-	return runQuotaReport(l, input, asJSON)
+	input := flow.quotaInputWith(names, loaded)
+	return runQuotaReport(flow.l, input, asJSON)
 }
 
 func quotaTaskSpend(l *launcher, args []string) int {
@@ -255,11 +255,11 @@ func runQuotaReport(l *launcher, input string, asJSON bool) int {
 
 // quotaInput is the quota core's stdin for these profiles: one line each, the
 // secret a read needs on stdin, never in argv.
-func (l *launcher) quotaInput(names []string) string {
-	return l.quotaInputWith(names, l.readProfilesParallel(names, false))
+func (flow *verbFlow) quotaInput(names []string) string {
+	return flow.quotaInputWith(names, flow.readProfilesParallel(names, false))
 }
 
-func (l *launcher) quotaInputWith(names []string, loaded []confMemo) string {
+func (flow *verbFlow) quotaInputWith(names []string, loaded []confMemo) string {
 	var in strings.Builder
 	row := func(f ...string) { in.WriteString(strings.Join(f, "\t") + "\n") }
 	for i, m := range loaded {
@@ -267,7 +267,7 @@ func (l *launcher) quotaInputWith(names []string, loaded []confMemo) string {
 			continue
 		}
 		n, f := names[i], m.fields
-		dir := filepath.Join(l.profileDirs, n)
+		dir := filepath.Join(flow.l.profileDirs, n)
 		budget := f["monthly_budget_usd"]
 		switch f["type"] {
 		case "sub":
@@ -276,12 +276,12 @@ func (l *launcher) quotaInputWith(names []string, loaded []confMemo) string {
 			row(n, "token", dir, f["token"])
 		case "provider":
 			provider := f["provider"]
-			driver := bridge.BridgeDriverForIn(l.dir, provider)
+			driver := bridge.BridgeDriverForIn(flow.l.dir, provider)
 			switch {
 			case driver.QuotaCommand != "":
 				row(n, provider, driver.QuotaCommand, "")
 			case provider == "codex" || provider == "antigravity":
-				if auth, ok := l.authDirQuiet(n); ok {
+				if auth, ok := flow.authDirQuiet(n); ok {
 					row(n, f["provider"], auth, "")
 				} else {
 					row(n, "gateway", "", budget)
@@ -299,8 +299,8 @@ func (l *launcher) quotaInputWith(names []string, loaded []confMemo) string {
 }
 
 // authDirQuiet is `_ccm_provider_auth_dir 2>/dev/null`: no symlinked root or dir.
-func (l *launcher) authDirQuiet(name string) (string, bool) {
-	root := filepath.Join(l.dir, "auth")
+func (flow *verbFlow) authDirQuiet(name string) (string, bool) {
+	root := filepath.Join(flow.l.dir, "auth")
 	dir := filepath.Join(root, name)
 	for _, p := range []string{root, dir} {
 		if paths.IsSymlink(p) {

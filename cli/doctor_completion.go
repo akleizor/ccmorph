@@ -82,7 +82,7 @@ var completionProbeAnswer func(zdot string) (bound, answered bool)
 // rc, a timeout); bound is true only when the shell named a completion. The
 // shell may write a zcompdump or touch nothing else a terminal's shells do
 // not; nothing of the person's is edited.
-func (l *launcher) completionBound(zdot string) (bound, answered bool) {
+func (flow *doctorFlow) completionBound(zdot string) (bound, answered bool) {
 	if completionProbeAnswer != nil {
 		return completionProbeAnswer(zdot)
 	}
@@ -175,8 +175,8 @@ func completionSpelling(dir string) string {
 // together the two methods stay quiet only when a new zsh answers that it
 // completes the ccmorph command. The whole hint fits in two short lines at an
 // 80-column terminal. Like the PATH row it reports and never edits.
-func (l *launcher) doctorCompletion() zshCompletion {
-	dir := filepath.Join(filepath.Dir(l.libDir), "share", "zsh", "site-functions")
+func (flow *doctorFlow) doctorCompletion() zshCompletion {
+	dir := filepath.Join(filepath.Dir(flow.l.libDir), "share", "zsh", "site-functions")
 	c := zshCompletion{dir: dir, shown: completionSpelling(dir)}
 	if !paths.IsFile(filepath.Join(c.dir, "_ccmorph")) {
 		return c
@@ -197,22 +197,22 @@ func (l *launcher) doctorCompletion() zshCompletion {
 			c.rcName = "~/" + rest
 		}
 	}
-	bound, answered := l.completionBound(zdot)
+	bound, answered := flow.completionBound(zdot)
 	c.bound = answered && bound
 	if c.bound {
 		return c
 	}
 	// Every line is its own row: doctor's report keeps one status word a line.
-	l.status("INFO", "  fpath=("+c.fpathWord()+" $fpath)")
+	flow.status("INFO", "  fpath=("+c.fpathWord()+" $fpath)")
 	return c
 }
 
 // doctorCompinit prints the compinit half of the completion hint: nothing when
 // a new zsh completes ccmorph, or the compinit line carrying the lead as a
 // comment, so the two lines read as one self-contained hint.
-func (l *launcher) doctorCompinit(c zshCompletion) {
+func (flow *doctorFlow) doctorCompinit(c zshCompletion) {
 	if !c.ask || c.bound {
 		return
 	}
-	l.status("INFO", "  autoload -Uz compinit && compinit # add both lines to "+c.rcName)
+	flow.status("INFO", "  autoload -Uz compinit && compinit # add both lines to "+c.rcName)
 }

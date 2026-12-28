@@ -28,7 +28,7 @@
    "id": "use-marks-no-default",
    "feature": "default",
    "file": "cli/verbs.go",
-   "old": "marker, nameFmt = l.accent+\"*\"+l.reset, l.bold+d.name+l.reset",
+   "old": "marker, nameFmt = flow.l.colors.accent+\"*\"+flow.l.colors.reset, flow.l.colors.bold+d.name+flow.l.colors.reset",
    "new": "marker, nameFmt = \" \", d.name",
    "red": [
     "one_profile_marked_default"

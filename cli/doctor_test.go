@@ -27,7 +27,7 @@ func doctorOutput(t *testing.T, l *launcher, name string) (string, int) {
 		t.Fatal(err)
 	}
 	os.Stdout = w
-	rc := l.doctor(name, false)
+	rc := l.doctor().diagnose(name, false)
 	w.Close()
 	os.Stdout = old
 	b, err := io.ReadAll(r)
@@ -361,7 +361,7 @@ func TestDoctorEffortRowUsesResolvedWindowIssue556(t *testing.T) {
 	if _, err := os.Stat(securityLog); !os.IsNotExist(err) {
 		t.Fatalf("doctor ran the credential migration: %v", err)
 	}
-	if r := l.modelWindow("gw556", "claude-sonnet-4-5"); r.SendID != "claude-sonnet-4-5[1m]" {
+	if r := l.runner().modelWindow("gw556", "claude-sonnet-4-5"); r.SendID != "claude-sonnet-4-5[1m]" {
 		t.Fatalf("doctor and launch disagree: %+v", r)
 	}
 }

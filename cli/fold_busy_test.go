@@ -59,9 +59,15 @@ func TestABusyFoldIsLoggedAndTheLaunchGoesOn(t *testing.T) {
 
 	libexec, _ := coreCalls(t)
 	logPath := filepath.Join(t.TempDir(), "launch.log")
-	l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, logPath: logPath,
-		launchEnv: profile.LaunchEnv, memo: map[string]string{}}
-	if _, rc := l.launch(name, false, false, nil); rc != 0 {
+	l := &launcher{
+		dir:         state,
+		profileDirs: profiles,
+		libexec:     libexec,
+		logPath:     logPath,
+		env:         envCfg{launchEnv: profile.LaunchEnv},
+		cache:       cacheState{memo: map[string]string{}},
+	}
+	if _, rc := l.runner().launch(name, false, false, nil); rc != 0 {
 		t.Fatalf("a busy fold failed the launch: rc %d", rc)
 	}
 	written, _ := os.ReadFile(logPath)

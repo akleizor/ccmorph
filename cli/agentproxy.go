@@ -28,11 +28,6 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
-// agentHop is one session's agent proxy (package agentproxy): started for one
-// Claude Code run and stopped when it exits, so what it knows (the session's
-// endpoint, the targets it resolved) never outlives that run. A subagent the
-// router picked on another profile goes to that profile, as Claude Code's own
-// subagent.
 type heldBridge struct {
 	b    *bridge.SharedBridge
 	auth string
@@ -45,6 +40,11 @@ type resolvedHolds struct {
 	gateway bool
 }
 
+// agentHop is one session's agent proxy (package agentproxy): started for one
+// Claude Code run and stopped when it exits, so what it knows (the session's
+// endpoint, the targets it resolved) never outlives that run. A subagent the
+// router picked on another profile goes to that profile, as Claude Code's own
+// subagent.
 type agentHop struct {
 	p   *agentproxy.Proxy
 	run string // its run dir: picks, the trust bundle, the Bash env file
@@ -58,12 +58,7 @@ type agentHop struct {
 	adapters []*daemonclient.DaemonLease // daemon leases this session holds a use of
 	logMu    sync.Mutex
 
-	// originMu serializes session-origin lease refreshes across daemon restarts
-	// and guards bashEnvBase/bashEnvTheirs so bash-env.sh stays in sync.
-	originMu      sync.Mutex
-	originRefresh func(*url.URL) (*url.URL, error)
-	bashEnvBase   []string
-	bashEnvTheirs string
+	origin agentOrigin
 
 	// idleAfter releases a subagent's daemon lease once no request has
 	// used its target for this long (zero means idleSubagentHold). idleNow and
@@ -71,6 +66,15 @@ type agentHop struct {
 	idleAfter     time.Duration
 	idleNow       func() time.Time
 	idleAfterFunc func(time.Duration, func()) *time.Timer
+}
+
+// agentOrigin serializes session-origin lease refreshes across daemon restarts
+// and keeps the shared bash-env.sh in sync.
+type agentOrigin struct {
+	mu            sync.Mutex
+	refresh       func(*url.URL) (*url.URL, error)
+	bashEnvBase   []string
+	bashEnvTheirs string
 }
 
 type confStamp struct {
@@ -90,22 +94,26 @@ type cachedConfMeta struct {
 // first, and a failure is kept a while so a broken profile is not retried by
 // every request of a busy agent.
 type target struct {
-	once      sync.Once
-	t         agentproxy.Target
-	err       error
-	at        time.Time
-	stamp     confStamp                 // <profile>.conf mtime+size: edits evict the cached target
-	sub       bool                      // a subscription token, which its own sessions refresh in place
-	gateway   bool                      // a non-native gateway profile: validate per-pick AdapterModel
-	lease     *daemonclient.DaemonLease // its daemon lease: a dead daemon evicts the cached target
-	sb        *bridge.SharedBridge      // its provider bridge: a dead one evicts the cached target
-	sbAuth    string                    // the provider bridge's auth dir, for Release on eviction
-	inFlight  int                       // active requests using this target; holds release once drained
-	evicted   bool                      // removed from h.targets; holds release once inFlight == 0
-	released  bool                      // holds already detached for Release
-	lastUse   time.Time                 // when the last request for this target finished
-	idleTimer *time.Timer               // pending idle-release timer
-	idleGen   uint64                    // identifies the timer this target last armed
+	once     sync.Once
+	t        agentproxy.Target
+	err      error
+	at       time.Time
+	stamp    confStamp                 // <profile>.conf mtime+size: edits evict the cached target
+	sub      bool                      // a subscription token, which its own sessions refresh in place
+	gateway  bool                      // a non-native gateway profile: validate per-pick AdapterModel
+	lease    *daemonclient.DaemonLease // its daemon lease: a dead daemon evicts the cached target
+	sb       *bridge.SharedBridge      // its provider bridge: a dead one evicts the cached target
+	sbAuth   string                    // the provider bridge's auth dir, for Release on eviction
+	inFlight int                       // active requests using this target; holds release once drained
+	evicted  bool                      // removed from h.targets; holds release once inFlight == 0
+	released bool                      // holds already detached for Release
+	idle     targetIdle
+}
+
+type targetIdle struct {
+	lastUse    time.Time   // when the last request for this target finished
+	timer      *time.Timer // pending idle-release timer
+	generation uint64      // identifies the timer this target last armed
 }
 
 // idleSubagentHold is how long a subagent gateway target may go unused before
@@ -144,8 +152,8 @@ var anthropicURL = &url.URL{Scheme: "https", Host: "api.anthropic.com"}
 var sessionKeys = []string{"HTTPS_PROXY", "https_proxy", "NODE_EXTRA_CA_CERTS", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_TETHER_LIVE", agentproxy.DirEnv}
 
 // hasMonthlyBudget reports whether profile declares a positive monthly_budget_usd.
-func (l *launcher) hasMonthlyBudget(name string) bool {
-	f, ok := l.readQuiet(name)
+func (flow *sessionRunner) hasMonthlyBudget(name string) bool {
+	f, ok := flow.l.readQuiet(name)
 	if !ok {
 		return false
 	}
@@ -160,22 +168,22 @@ func (l *launcher) hasMonthlyBudget(name string) bool {
 // proxy as its base URL, which sends it on to that endpoint. Inside a Remote
 // Control edge the edge's own proxy routes agents and enforces budgets instead.
 // The run before it, if any, has already ended: its proxy is stopped here.
-func (l *launcher) agentProxyEnv(name string, env []string) []string {
-	l.swapAgents(nil).stop()
-	metered := l.ticket.Metered()
+func (flow *sessionRunner) agentProxyEnv(name string, env []string) []string {
+	flow.l.swapAgents(nil).stop()
+	metered := flow.l.adapter.ticket.Metered()
 	// A private adapter already meters at the provider connection. Only the
 	// monthly gate, when configured, belongs in front of that adapter.
-	nativeTicket := metered && l.guardedAdapterStop == nil
+	nativeTicket := metered && flow.l.adapter.guardedStop == nil
 	fail := func(err error) []string {
 		if metered {
-			l.err("cannot start the required budget proxy: " + err.Error())
+			flow.l.err("cannot start the required budget proxy: " + err.Error())
 			return nil
 		}
-		l.log("agent proxy not started: " + err.Error())
+		flow.l.log("agent proxy not started: " + err.Error())
 		return env
 	}
-	daemonOrigin := l.hasDaemonSessionLease(name, true)
-	if !nativeTicket && (inEdge() || (!daemonOrigin && (!router.Enabled() || metered) && !l.hasMonthlyBudget(name))) {
+	daemonOrigin := flow.hasDaemonSessionLease(name, true)
+	if !nativeTicket && (inEdge() || (!daemonOrigin && (!router.Enabled() || metered) && !flow.hasMonthlyBudget(name))) {
 		return env
 	}
 	get := func(k string) string {
@@ -184,11 +192,11 @@ func (l *launcher) agentProxyEnv(name string, env []string) []string {
 		}
 		return os.Getenv(k)
 	}
-	o := agentproxy.Options{Profile: name, ConfDir: l.dir, DisableRouting: metered || !router.Enabled()}
+	o := agentproxy.Options{Profile: name, ConfDir: flow.l.dir, DisableRouting: metered || !router.Enabled()}
 	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
 	b, native := nativeBase(base)
 	if nativeTicket {
-		o.Ticket = shim.NewLaunchAllowance(l.ticket)
+		o.Ticket = shim.NewLaunchAllowance(flow.l.adapter.ticket)
 	}
 	if !native {
 		u, err := url.Parse(b)
@@ -199,16 +207,16 @@ func (l *launcher) agentProxyEnv(name string, env []string) []string {
 	}
 	o.Upstream = netroute.HTTPSProxy(get)
 	extra := get("NODE_EXTRA_CA_CERTS")
-	h, bundle, err := l.startAgentHop(o, extra)
+	h, bundle, err := flow.startAgentHop(o, extra)
 	if err != nil {
 		return fail(err)
 	}
 	restore, err := h.bashEnv(env, get("CLAUDE_ENV_FILE"))
 	if err != nil {
-		l.swapAgents(nil).stop()
+		flow.l.swapAgents(nil).stop()
 		return fail(err)
 	}
-	h.startOriginWatch(l)
+	h.startOriginWatch(flow.l)
 	addr := "http://127.0.0.1:" + strconv.Itoa(h.p.Port())
 	if native {
 		if nativeTicket {
@@ -242,13 +250,13 @@ func setEnv(env []string, key, val string) []string {
 
 // startAgentHop starts the proxy with o and writes the trust bundle the
 // session gets: ccmorph's CA and the one the session already trusted.
-func (l *launcher) startAgentHop(o agentproxy.Options, extra string) (*agentHop, string, error) {
-	ca, err := agentproxy.LoadCA(filepath.Join(l.dir, "agent-proxy"))
+func (flow *sessionRunner) startAgentHop(o agentproxy.Options, extra string) (*agentHop, string, error) {
+	ca, err := agentproxy.LoadCA(filepath.Join(flow.l.dir, "agent-proxy"))
 	if err != nil {
 		return nil, "", err
 	}
 	h := &agentHop{
-		run:     filepath.Join(l.dir, "run", "agent-proxy."+strconv.Itoa(l.launcherPID)),
+		run:     filepath.Join(flow.l.dir, "run", "agent-proxy."+strconv.Itoa(flow.l.launcherPID)),
 		stopCh:  make(chan struct{}),
 		targets: map[string]*target{},
 	}
@@ -256,7 +264,7 @@ func (l *launcher) startAgentHop(o agentproxy.Options, extra string) (*agentHop,
 		return nil, "", err
 	}
 	// Registered before the proxy starts, so a TERM mid-start still removes the run dir.
-	l.swapAgents(h)
+	flow.l.swapAgents(h)
 	bundle := append([]byte{}, ca.PEM...)
 	if extra != "" {
 		if b, err := os.ReadFile(extra); err == nil {
@@ -268,24 +276,24 @@ func (l *launcher) startAgentHop(o agentproxy.Options, extra string) (*agentHop,
 	}
 	bundlePath := filepath.Join(h.run, "ca-bundle.pem")
 	if err := os.WriteFile(bundlePath, bundle, 0o600); err != nil {
-		l.swapAgents(nil)
+		flow.l.swapAgents(nil)
 		os.RemoveAll(h.run)
 		return nil, "", err
 	}
 	o.Dir = filepath.Join(h.run, "agents")
-	o.Resolve = h.resolver(l)
-	if o.Origin != nil && l.hasDaemonSessionLease(o.Profile, false) {
-		o.OriginFunc = h.originRefresher(l, o.Profile, o.Origin)
-		h.originRefresh = o.OriginFunc
+	o.Resolve = h.resolver(flow.l)
+	if o.Origin != nil && flow.hasDaemonSessionLease(o.Profile, false) {
+		o.OriginFunc = h.originRefresher(flow.l, o.Profile, o.Origin)
+		h.origin.refresh = o.OriginFunc
 	}
 	o.Logf = func(format string, args ...any) {
 		h.logMu.Lock()
 		defer h.logMu.Unlock()
-		l.log(fmt.Sprintf(format, args...))
+		flow.l.log(fmt.Sprintf(format, args...))
 	}
 	p, err := agentproxy.Start(ca, o)
 	if err != nil {
-		l.swapAgents(nil)
+		flow.l.swapAgents(nil)
 		os.RemoveAll(h.run)
 		return nil, "", err
 	}
@@ -300,20 +308,20 @@ func (l *launcher) startAgentHop(o agentproxy.Options, extra string) (*agentHop,
 // session's own value of every key the proxy changed, after the person's own
 // CLAUDE_ENV_FILE, if any.
 func (h *agentHop) bashEnv(env []string, theirs string) (string, error) {
-	h.originMu.Lock()
-	defer h.originMu.Unlock()
-	h.bashEnvBase = slices.Clone(env)
-	h.bashEnvTheirs = theirs
+	h.origin.mu.Lock()
+	defer h.origin.mu.Unlock()
+	h.origin.bashEnvBase = slices.Clone(env)
+	h.origin.bashEnvTheirs = theirs
 	return h.writeBashEnvLocked()
 }
 
 func (h *agentHop) writeBashEnvLocked() (string, error) {
 	var b strings.Builder
-	if h.bashEnvTheirs != "" {
-		fmt.Fprintf(&b, "[ -r %s ] && . %s\n", shellQuote(h.bashEnvTheirs), shellQuote(h.bashEnvTheirs))
+	if h.origin.bashEnvTheirs != "" {
+		fmt.Fprintf(&b, "[ -r %s ] && . %s\n", shellQuote(h.origin.bashEnvTheirs), shellQuote(h.origin.bashEnvTheirs))
 	}
 	for _, k := range append(slices.Clone(sessionKeys), profile.ProxyExemptionEnv...) {
-		if v, ok := envGet(h.bashEnvBase, k); ok {
+		if v, ok := envGet(h.origin.bashEnvBase, k); ok {
 			fmt.Fprintf(&b, "export %s=%s\n", k, shellQuote(v))
 		} else if v, ok := os.LookupEnv(k); ok && k != agentproxy.DirEnv && !slices.Contains(profile.BackendEnv, k) {
 			// A backend key absent from the launch env is one `util claude-session`
@@ -338,13 +346,13 @@ func (h *agentHop) isStopped() bool {
 	return h.stopped
 }
 
-func (l *launcher) hasDaemonSessionLease(name string, supervisedOnly bool) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.guardedAdapterStop != nil || l.daemonLease == nil || !l.daemonLease.Daemon || l.adapterProfile != name {
+func (flow *sessionRunner) hasDaemonSessionLease(name string, supervisedOnly bool) bool {
+	flow.l.mu.Lock()
+	defer flow.l.mu.Unlock()
+	if flow.l.adapter.guardedStop != nil || flow.l.adapter.lease == nil || !flow.l.adapter.lease.Daemon || flow.l.adapter.profile != name {
 		return false
 	}
-	return !supervisedOnly || l.daemonLease.Supervised
+	return !supervisedOnly || flow.l.adapter.lease.Supervised
 }
 
 // originRefresher keeps a daemon-backed gateway session's origin URL pointing
@@ -355,14 +363,14 @@ func (l *launcher) hasDaemonSessionLease(name string, supervisedOnly bool) bool 
 func (h *agentHop) originRefresher(l *launcher, name string, initial *url.URL) func(*url.URL) (*url.URL, error) {
 	cur := initial
 	return func(stale *url.URL) (*url.URL, error) {
-		h.originMu.Lock()
-		defer h.originMu.Unlock()
+		h.origin.mu.Lock()
+		defer h.origin.mu.Unlock()
 		if h.isStopped() {
 			return nil, errors.New("agent proxy stopped")
 		}
 		l.mu.Lock()
-		lease := l.daemonLease
-		model := l.adapterModelHint
+		lease := l.adapter.lease
+		model := l.adapter.modelHint
 		pid := l.launcherPID
 		l.mu.Unlock()
 		if pid <= 0 {
@@ -384,13 +392,13 @@ func (h *agentHop) originRefresher(l *launcher, name string, initial *url.URL) f
 		next.Scheme = "http"
 		next.Host = "127.0.0.1:" + newLease.Port
 		l.mu.Lock()
-		oldLease := l.daemonLease
-		l.daemonLease, l.adapterPID, l.adapterPort = newLease, newLease.PID, newLease.Port
+		oldLease := l.adapter.lease
+		l.adapter.lease, l.adapter.pid, l.adapter.port = newLease, newLease.PID, newLease.Port
 		l.mu.Unlock()
 		oldLease.Close()
 		cur = &next
-		if len(h.bashEnvBase) > 0 {
-			h.bashEnvBase = setEnv(h.bashEnvBase, "ANTHROPIC_BASE_URL", next.String())
+		if len(h.origin.bashEnvBase) > 0 {
+			h.origin.bashEnvBase = setEnv(h.origin.bashEnvBase, "ANTHROPIC_BASE_URL", next.String())
 			if _, err := h.writeBashEnvLocked(); err != nil {
 				h.logMu.Lock()
 				l.log("agent proxy: failed to update bash-env.sh: " + err.Error())
@@ -408,7 +416,7 @@ func (h *agentHop) originRefresher(l *launcher, name string, initial *url.URL) f
 // ccmorph-serve restart while the session is idle proactively re-acquires the
 // lease and updates bash-env.sh immediately instead of waiting for the next turn.
 func (h *agentHop) startOriginWatch(l *launcher) {
-	if h.originRefresh == nil || h.stopCh == nil {
+	if h.origin.refresh == nil || h.stopCh == nil {
 		return
 	}
 	h.mu.Lock()
@@ -418,12 +426,12 @@ func (h *agentHop) startOriginWatch(l *launcher) {
 	}
 	h.watchWG.Add(1)
 	h.mu.Unlock()
-	refresh := h.originRefresh
+	refresh := h.origin.refresh
 	go func() {
 		defer h.watchWG.Done()
 		for {
 			l.mu.Lock()
-			lease := l.daemonLease
+			lease := l.adapter.lease
 			l.mu.Unlock()
 			if lease == nil || lease.Lost() == nil {
 				return
@@ -542,10 +550,10 @@ func (h *agentHop) idleNowTime() time.Time {
 // timer outlived its invalidation releases a hold a live request has taken
 // back. Callers hold h.mu (#1627).
 func (e *target) cancelIdleLocked() {
-	e.idleGen++
-	if e.idleTimer != nil {
-		e.idleTimer.Stop()
-		e.idleTimer = nil
+	e.idle.generation++
+	if e.idle.timer != nil {
+		e.idle.timer.Stop()
+		e.idle.timer = nil
 	}
 }
 
@@ -557,11 +565,11 @@ func (h *agentHop) armIdleLocked(id string, e *target, d time.Duration) {
 		return
 	}
 	e.cancelIdleLocked()
-	gen := e.idleGen
+	gen := e.idle.generation
 	if h.idleAfterFunc != nil {
-		e.idleTimer = h.idleAfterFunc(d, func() { h.releaseIdle(id, e, gen) })
+		e.idle.timer = h.idleAfterFunc(d, func() { h.releaseIdle(id, e, gen) })
 	} else {
-		e.idleTimer = time.AfterFunc(d, func() { h.releaseIdle(id, e, gen) })
+		e.idle.timer = time.AfterFunc(d, func() { h.releaseIdle(id, e, gen) })
 	}
 }
 
@@ -570,7 +578,7 @@ func (h *agentHop) armIdleLocked(id string, e *target, d time.Duration) {
 // flight, releasing the lease outside h.mu.
 func (h *agentHop) releaseIdle(id string, e *target, gen uint64) {
 	h.mu.Lock()
-	if h.targets[id] != e || e.idleGen != gen || e.lease == nil {
+	if h.targets[id] != e || e.idle.generation != gen || e.lease == nil {
 		h.mu.Unlock()
 		return
 	}
@@ -578,7 +586,7 @@ func (h *agentHop) releaseIdle(id string, e *target, gen uint64) {
 		h.mu.Unlock()
 		return
 	}
-	if rem := h.idleHoldFor() - h.idleNowTime().Sub(e.lastUse); rem > 0 {
+	if rem := h.idleHoldFor() - h.idleNowTime().Sub(e.idle.lastUse); rem > 0 {
 		h.armIdleLocked(id, e, rem)
 		h.mu.Unlock()
 		return
@@ -730,7 +738,7 @@ func (h *agentHop) makeReleaseUse(id string, e *target) func() {
 			)
 			h.mu.Lock()
 			e.inFlight--
-			e.lastUse = h.idleNowTime()
+			e.idle.lastUse = h.idleNowTime()
 			if e.evicted && e.inFlight == 0 {
 				lease, hb = h.detachHoldsLocked(e)
 			} else if e.inFlight == 0 {
@@ -749,9 +757,9 @@ func (h *agentHop) resolver(l *launcher) func(agentproxy.Pick) (agentproxy.Targe
 		dir:         l.dir,
 		profiles:    l.profileDirs,
 		core:        daemonCore(l.libexec),
-		logPath:     l.logOrNull(),
+		logPath:     l.runner().logOrNull(),
 		launcherPID: l.launcherPID,
-		authCmd:     l.claudeAuthCtx,
+		authCmd:     l.adder().claudeAuthCtx,
 	}
 	return func(pick agentproxy.Pick) (agentproxy.Target, error) {
 		// One daemon route serves every model on a profile (its shim prepares

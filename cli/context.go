@@ -30,7 +30,7 @@ var routeDefaults = []string{
 
 // triggerEnv is _ccm_trigger_env: the env's compaction percentage, output
 // reserve and 1M kill switch, read as the engine reads them.
-func (l *launcher) triggerEnv(penv []string) (pct, maxout string, no1m bool) {
+func (flow *contextProjector) triggerEnv(penv []string) (pct, maxout string, no1m bool) {
 	for _, e := range penv {
 		k, v, _ := strings.Cut(e, "=")
 		switch k {
@@ -45,33 +45,33 @@ func (l *launcher) triggerEnv(penv []string) (pct, maxout string, no1m bool) {
 	return
 }
 
-func (l *launcher) compactionPercent() (string, bool) {
-	if !paths.Exists(l.policy) {
+func (flow *contextProjector) compactionPercent() (string, bool) {
+	if !paths.Exists(flow.l.env.policy) {
 		return "75", true
 	}
-	n, ok := ops.PolicyPct(l.policy)
+	n, ok := ops.PolicyPct(flow.l.env.policy)
 	if !ok {
-		l.err("invalid fleet context policy: " + l.policy)
+		flow.l.err("invalid fleet context policy: " + flow.l.env.policy)
 		return "", false
 	}
 	return strconv.FormatInt(n, 10), true
 }
 
-func (l *launcher) hazardSet(name, budget, ceiling, settings string, penv []string) []string {
+func (flow *contextProjector) hazardSet(name, budget, ceiling, settings string, penv []string) []string {
 	sources := []string{settings}
 	if settings == "" {
-		sources = l.settingsSources(name)
+		sources = flow.l.settingsSources(name)
 	}
 	any := false
 	for _, s := range sources {
 		any = any || paths.IsFile(s)
 	}
-	if !any || !paths.IsFile(l.conf(name)) {
+	if !any || !paths.IsFile(flow.l.conf(name)) {
 		return nil
 	}
-	pct, maxout, no1m := l.triggerEnv(penv)
+	pct, maxout, no1m := flow.triggerEnv(penv)
 	rows, err := ops.HazardSet(ops.HazardIn{Profile: name, Budget: budget, Ceiling: ceiling, Sources: sources,
-		PctRaw: pct, RawOut: strings.TrimSpace(maxout), No1m: no1m, Conf: l.conf(name),
+		PctRaw: pct, RawOut: strings.TrimSpace(maxout), No1m: no1m, Conf: flow.l.conf(name),
 		PctInEnv: envHas(penv, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -82,36 +82,36 @@ func (l *launcher) hazardSet(name, budget, ceiling, settings string, penv []stri
 
 // contextEnv is the window, compaction and settings half of a launch: the env
 // it adds, the projection of the profile's settings, and its advisories.
-func (l *launcher) contextEnv(name string, penv []string, explicit, defaultModel, launchModel string,
+func (flow *contextProjector) contextEnv(name string, penv []string, explicit, defaultModel, launchModel string,
 	resumeCarried, needsAdapter, isProvider, subcommand, userAutoCompact bool) ([]string, bool) {
-	penv, window := planContextWindow(l, name, penv, explicit, defaultModel, needsAdapter, isProvider)
+	penv, window := planContextWindow(flow.l, name, penv, explicit, defaultModel, needsAdapter, isProvider)
 	userACW, pacw := effectiveContextACW(penv, window)
 
-	penv, advisories, withhold, ok := applyContextDiagnostics(l, name, penv, pacw, window.ceiling, needsAdapter || isProvider, userAutoCompact)
+	penv, advisories, withhold, ok := applyContextDiagnostics(flow.l, name, penv, pacw, window.ceiling, needsAdapter || isProvider, userAutoCompact)
 	if !ok {
 		return nil, false
 	}
 	launchEnv, acwArg := contextLaunchSettings(window, launchModel, userACW, explicit != "" || resumeCarried, userAutoCompact, advisories)
 	for _, kv := range launchEnv {
-		if !slices.Contains(l.launchEnv, kv[0]) {
-			l.err("undeclared launch key " + kv[0])
+		if !slices.Contains(flow.l.env.launchEnv, kv[0]) {
+			flow.l.err("undeclared launch key " + kv[0])
 			return nil, false
 		}
 		penv = append(envDrop(penv, kv[0]), kv[0]+"="+kv[1])
 	}
-	if !projectContextSettings(l, name, acwArg, penv, subcommand) {
+	if !projectContextSettings(flow.l, name, acwArg, penv, subcommand) {
 		return nil, false
 	}
 	if withhold {
-		gen := filepath.Join(l.profileDirs, name, settingscompose.GeneratedFile)
+		gen := filepath.Join(flow.l.profileDirs, name, settingscompose.GeneratedFile)
 		if paths.IsFile(gen) {
-			if rows := l.hazardSet(name, pacw, window.ceiling, gen, penv); len(rows) > 1 {
+			if rows := flow.hazardSet(name, pacw, window.ceiling, gen, penv); len(rows) > 1 {
 				ops.WithholdFatal(gen, rows[1:], window.model)
 			}
 		}
 	}
-	if window.refresh && !l.ticket.Metered() {
-		l.probeNudge(name)
+	if window.refresh && !flow.l.adapter.ticket.Metered() {
+		flow.probeNudge(name)
 	}
 	return penv, true
 }
@@ -128,7 +128,7 @@ func planContextWindow(l *launcher, name string, penv []string, explicit, defaul
 		if value, ok := envGet(penv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"); ok {
 			ceiling = engineInt(value)
 		}
-		plw, _ := l.launchWindow(name, "", false)
+		plw, _ := l.runner().launchWindow(name, "", false)
 		return penv, contextWindow{ceiling: ceiling, saved: field(plw, 6)}
 	}
 
@@ -136,7 +136,7 @@ func planContextWindow(l *launcher, name string, penv []string, explicit, defaul
 	pmodel := contextProbeModel(l, name, penv, explicit, defaultModel)
 	// The probe sizes the window the engine sizes, so it cuts the marker
 	// where the engine does (modelid.CutWindowMarker), anywhere in the id.
-	plw, modelACW := l.launchWindow(name, modelid.CutWindowMarker(pmodel), needsAdapter || isProvider)
+	plw, modelACW := l.runner().launchWindow(name, modelid.CutWindowMarker(pmodel), needsAdapter || isProvider)
 	pwin, refresh := contextProbedWindow(plw, pmodel, needsAdapter, isProvider)
 	pceil, setCeiling := contextCeiling(plw, modelACW, pwin, pmodel)
 	if setCeiling {
@@ -160,7 +160,7 @@ func contextProbeModel(l *launcher, name string, penv []string, explicit, defaul
 	// mapped keeps the word, and the probe answers for it as it did before.
 	if resolved, ok := resolveTier(pmodel,
 		func(key string) (string, bool) { return envGet(penv, key) },
-		func(tier string) (string, bool) { return l.tierAlias(name, tier) }); ok && resolved != pmodel {
+		func(tier string) (string, bool) { return l.runner().tierAlias(name, tier) }); ok && resolved != pmodel {
 		l.log("alias resolved profile=" + name + " alias=" + pmodel + " model=" + resolved)
 		pmodel = resolved
 	}
@@ -260,20 +260,20 @@ type contextDiagnostics struct {
 }
 
 func readContextDiagnostics(l *launcher, name string, penv []string, pacw, pceil string, routeKeys []string) contextDiagnostics {
-	pct, maxout, no1m := l.triggerEnv(penv)
+	pct, maxout, no1m := l.ctx().triggerEnv(penv)
 	pctInEnv := envHas(penv, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
 	hdrKey := ""
 	if envHas(penv, "ANTHROPIC_CUSTOM_HEADERS") {
 		hdrKey = "ANTHROPIC_CUSTOM_HEADERS"
 	}
 	policyPct := ""
-	if !paths.Exists(l.policy) {
+	if !paths.Exists(l.env.policy) {
 		policyPct = "75"
 	}
 	withhold := withheld() == "1"
-	diag := l.diagnostics(name, pctInEnv, pct, maxout, no1m, pacw, policyPct, hdrKey, withhold, pceil, routeKeys)
+	diag := l.ctx().diagnostics(name, pctInEnv, pct, maxout, no1m, pacw, policyPct, hdrKey, withhold, pceil, routeKeys)
 	result := contextDiagnostics{policyPct: policyPct, pctInEnv: pctInEnv, withhold: withhold}
-	l.chosen = map[string]bool{}
+	l.run.chosen = map[string]bool{}
 	for _, rec := range diag {
 		switch rec.Kind {
 		case "pct-set":
@@ -281,7 +281,7 @@ func readContextDiagnostics(l *launcher, name string, penv []string, pacw, pceil
 		case "policy":
 			result.policyPct = rec.Text
 		case "chosen":
-			l.chosen[rec.Text] = true
+			l.run.chosen[rec.Text] = true
 		case "userset":
 			result.userHdrs = rec.Text
 		case "hazard":
@@ -308,7 +308,7 @@ func applyContextDiagnostics(l *launcher, name string, penv []string, pacw, pcei
 	if !userAutoCompact && !diag.pctInEnv && !diag.pctSet {
 		if policyPct == "" {
 			var ok bool
-			if policyPct, ok = l.compactionPercent(); !ok {
+			if policyPct, ok = l.ctx().compactionPercent(); !ok {
 				return nil, nil, false, false
 			}
 		}
@@ -316,7 +316,7 @@ func applyContextDiagnostics(l *launcher, name string, penv []string, pacw, pcei
 	}
 	for _, d := range defaults {
 		k := strings.SplitN(d, "=", 2)[0]
-		if !envHas(penv, k) && !l.chosen[k] {
+		if !envHas(penv, k) && !l.run.chosen[k] {
 			penv = append(penv, d)
 		}
 	}
@@ -328,7 +328,7 @@ func applyContextDiagnostics(l *launcher, name string, penv []string, pacw, pcei
 		}
 	}
 	advisories := contextHazardAdvisories(l, name, pacw, pceil, penv, diag)
-	l.reportInvariant(name, diag.invariant)
+	l.ctx().reportInvariant(name, diag.invariant)
 	return penv, advisories, diag.withhold, true
 }
 
@@ -339,7 +339,7 @@ func contextHazardAdvisories(l *launcher, name, pacw, pceil string, penv []strin
 			if diag.hazardMsg != "" {
 				advisories = append(advisories, diag.hazardMsg)
 			}
-		} else if rows := l.hazardSet(name, pacw, pceil, "", penv); len(rows) > 0 {
+		} else if rows := l.ctx().hazardSet(name, pacw, pceil, "", penv); len(rows) > 0 {
 			if msg := ops.HazardMessage(rows, true); msg != "" {
 				advisories = append(advisories, msg)
 			}
@@ -397,7 +397,7 @@ func contextLaunchSettings(window contextWindow, launchModel, userACW string, mo
 func projectContextSettings(l *launcher, name string, acwArg, penv []string, subcommand bool) bool {
 	var rc int
 	if !subcommand {
-		rc = l.prepareAndProject(name, acwArg, penv)
+		rc = l.ctx().prepareAndProject(name, acwArg, penv)
 		if rc == 10 {
 			return false
 		}
@@ -406,10 +406,10 @@ func projectContextSettings(l *launcher, name string, acwArg, penv []string, sub
 		if src != 0 {
 			return false
 		}
-		rc = l.projectSettings(name, saved, acwArg, penv)
+		rc = l.ctx().projectSettings(name, saved, acwArg, penv)
 	}
 	if rc != 0 {
-		if l.ticket.Metered() {
+		if l.adapter.ticket.Metered() {
 			l.err("cannot verify settings for a metered launch; correct the settings and retry")
 			return false
 		}
@@ -422,37 +422,37 @@ func projectContextSettings(l *launcher, name string, acwArg, penv []string, sub
 	return true
 }
 
-func (l *launcher) prepareAndProject(name string, acwArg, penv []string) int {
-	if l.ticket.Metered() {
-		for _, key := range l.backend {
+func (flow *contextProjector) prepareAndProject(name string, acwArg, penv []string) int {
+	if flow.l.adapter.ticket.Metered() {
+		for _, key := range flow.l.env.backend {
 			acwArg = append(acwArg, "--strip", key)
 		}
 	}
-	prepare := l.storeArgs("prepare-launch", name, "")
-	prepare.Materialize = l.settingsArgv("materialize", name, projectionArgs(acwArg, penv)...)
-	_, rc := l.runStore(prepare, os.Stderr)
+	prepare := flow.l.storeArgs("prepare-launch", name, "")
+	prepare.Materialize = flow.l.runner().settingsArgv("materialize", name, projectionArgs(acwArg, penv)...)
+	_, rc := flow.l.runStore(prepare, os.Stderr)
 	switch rc {
 	case 0:
 		return 0
 	case 11, 12, 13:
-		l.err("could not generate settings for '" + name + "'")
+		flow.l.err("could not generate settings for '" + name + "'")
 		return rc - 10
 	}
 	return 10
 }
 
-func (l *launcher) projectSettings(name, saved string, acwArg, penv []string) int {
-	argv := l.settingsArgv("materialize", name, append([]string{"--saved", saved}, projectionArgs(acwArg, penv)...)...)
+func (flow *contextProjector) projectSettings(name, saved string, acwArg, penv []string) int {
+	argv := flow.l.runner().settingsArgv("materialize", name, append([]string{"--saved", saved}, projectionArgs(acwArg, penv)...)...)
 	// The projection writes the profile layer, so it takes the profile's live
 	// lock — the launch's own descriptor when it holds one — rather than a
 	// second process's wait on it (#939).
-	rc := settingscompose.MainWithLive(argv, os.Stderr, store.LiveFile(l.profileDirs, name))
+	rc := settingscompose.MainWithLive(argv, os.Stderr, store.LiveFile(flow.l.profileDirs, name))
 	// The projection writes the settings the store reads — for a profile
 	// never launched, the generated settings are its layer — so the memoized
 	// reads read them again (#478).
-	l.storeReads = nil
+	flow.l.cache.storeReads = nil
 	if rc != 0 {
-		l.err("could not generate settings for '" + name + "'")
+		flow.l.err("could not generate settings for '" + name + "'")
 		return rc
 	}
 	return 0
@@ -466,23 +466,23 @@ var waitProbe = func(cmd *exec.Cmd) { _ = cmd.Wait() }
 // never before it: the pass keeps the probe off its critical path and joins it
 // before returning (awaitProbes). Callers outside a pass — add and the
 // --probe-nudge stage — return without waiting, as they always have.
-func (l *launcher) probeNudge(name string) {
-	bin := filepath.Join(l.libexec, "ccmorph-core")
+func (flow *contextProjector) probeNudge(name string) {
+	bin := filepath.Join(flow.l.libexec, "ccmorph-core")
 	if !paths.IsExecutable(bin) {
 		return
 	}
-	l.logInit()
-	f, err := os.OpenFile(l.logOrNull(), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	flow.l.logInit()
+	f, err := os.OpenFile(flow.l.runner().logOrNull(), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		f, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	}
 	cmd := exec.Command(bin, "cli", "models", "probe", "--declared-only", "--profile", name, "--deadline", "30")
-	cmd.Env = append(os.Environ(), l.handoff()...)
+	cmd.Env = append(os.Environ(), flow.l.handoff()...)
 	cmd.Stdout, cmd.Stderr = f, f
 	if cmd.Start() == nil {
-		l.mu.Lock()
-		l.probes = append(l.probes, cmd)
-		l.mu.Unlock()
+		flow.l.mu.Lock()
+		flow.l.cache.probes = append(flow.l.cache.probes, cmd)
+		flow.l.mu.Unlock()
 	}
 	f.Close()
 }
@@ -490,11 +490,11 @@ func (l *launcher) probeNudge(name string) {
 // awaitProbes joins every sizing probe the pass started, so nothing it spawned
 // outlives it: a launch pass leaves no process of its own behind. The probe's
 // own --deadline bounds the wait.
-func (l *launcher) awaitProbes() {
-	l.mu.Lock()
-	probes := l.probes
-	l.probes = nil
-	l.mu.Unlock()
+func (flow *contextProjector) awaitProbes() {
+	flow.l.mu.Lock()
+	probes := flow.l.cache.probes
+	flow.l.cache.probes = nil
+	flow.l.mu.Unlock()
 	for _, cmd := range probes {
 		waitProbe(cmd)
 	}
@@ -504,14 +504,14 @@ func (l *launcher) awaitProbes() {
 // settings layers and the profile's files in one core call: NUL-framed
 // `<kind>\t<text>` records. The invariant half reads only a regular
 // settings.json beside an existing conf.
-func (l *launcher) diagnostics(name string, pctInEnv bool, pct, maxout string, no1m bool, budget, policyPct, hdrKey string, hazard bool, ceiling string, routeKeys []string) []ops.Record {
-	settings := filepath.Join(l.profileDirs, name, settingscompose.GeneratedFile)
-	if !paths.IsRegular(settings) || !paths.IsFile(l.conf(name)) {
+func (flow *contextProjector) diagnostics(name string, pctInEnv bool, pct, maxout string, no1m bool, budget, policyPct, hdrKey string, hazard bool, ceiling string, routeKeys []string) []ops.Record {
+	settings := filepath.Join(flow.l.profileDirs, name, settingscompose.GeneratedFile)
+	if !paths.IsRegular(settings) || !paths.IsFile(flow.l.conf(name)) {
 		settings = ""
 	}
 	return ops.LaunchDiagnostics(ops.DiagIn{
-		Keys: append(append([]string{}, routeKeys...), l.tuning...), Paths: l.settingsSources(name),
-		Settings: settings, ProfileConf: l.conf(name), Profile: name, EnvPct: pct, MaxOut: maxout, Budget: budget,
-		Policy: l.policy, PolicyPct: policyPct, HdrKey: hdrKey, Ceiling: ceiling,
+		Keys: append(append([]string{}, routeKeys...), flow.l.env.tuning...), Paths: flow.l.settingsSources(name),
+		Settings: settings, ProfileConf: flow.l.conf(name), Profile: name, EnvPct: pct, MaxOut: maxout, Budget: budget,
+		Policy: flow.l.env.policy, PolicyPct: policyPct, HdrKey: hdrKey, Ceiling: ceiling,
 		PctInEnv: pctInEnv, No1m: no1m, Hazard: hazard, Withheld: withheld() == "1"})
 }

@@ -2,8 +2,6 @@ package cli
 
 import (
 	"context"
-	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"time"
@@ -16,10 +14,10 @@ import (
 // config dir. answered is false when claude did not finish in time — a hang is
 // "cannot tell", never a guess. The answer is read from the output: a real
 // signed-out status still prints its JSON and exits 1.
-func (l *launcher) signInStatus(name string) (out []byte, answered bool) {
+func (l *doctorFlow) signInStatus(name string) (out []byte, answered bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), authStatusDeadline)
 	defer cancel()
-	cmd := l.claudeAuthCtx(ctx, filepath.Join(l.profileDirs, name), "status")
+	cmd := l.l.adder().claudeAuthCtx(ctx, filepath.Join(l.l.profileDirs, name), "status")
 	// A wedged claude's helpers can outlive it holding the output pipe; after
 	// the kill, wait at most this long for the pipe before reading what came.
 	cmd.WaitDelay = time.Second
@@ -51,26 +49,10 @@ func subSignInVerdict(name string, out []byte, answered bool) (kind, msg, fix st
 	}
 }
 
-func (l *launcher) status(kind, msg string) {
-	symbols := map[string][2]string{"OK": {"✓", "d77757"}, "FAIL": {"✗", "ff6b80"},
-		"WARN": {"!", "ffc107"}, "INFO": {"ℹ", "b1b9f9"}, "SKIP": {"–", "999999"}}
-	s, ok := symbols[kind]
-	switch {
-	case !ok:
-		fmt.Println(kind + " " + msg)
-	case isTTY(1) && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb":
-		var r, g, b int
-		fmt.Sscanf(s[1], "%02x%02x%02x", &r, &g, &b)
-		fmt.Printf("\033[38;2;%d;%d;%dm%s\033[0m %s\n", r, g, b, s[0], msg)
-	case isTTY(1):
-		fmt.Println(s[0] + " " + msg)
-	default:
-		fmt.Println(kind + " " + msg)
-	}
-}
+func (l *doctorFlow) status(kind, msg string) { l.l.status(kind, msg) }
 
 // doctorClaude is the claude row; false only when it printed a FAIL.
-func (l *launcher) doctorClaude() bool {
+func (l *doctorFlow) doctorClaude() bool {
 	if p, err := exec.LookPath("claude"); err == nil {
 		l.status("OK", "claude executable: "+p)
 		return true
@@ -80,9 +62,9 @@ func (l *launcher) doctorClaude() bool {
 }
 
 // doctorEnvironment is what a fresh install can say before any profile exists.
-func (l *launcher) doctorEnvironment() int {
+func (l *doctorFlow) doctorEnvironment() int {
 	failed := 0
-	l.status("OK", "ccmorph: "+l.version)
+	l.status("OK", "ccmorph: "+l.l.version)
 	// GH-2209: `ccmorph serve` starts the single daemon without requiring any
 	// profile, so the environment report — what a no-profile install runs —
 	// carries the daemon row too; staleness must not live only in the
@@ -106,7 +88,7 @@ func (l *launcher) doctorEnvironment() int {
 		l.status("INFO", "PATH: ccmorph is not on PATH (add the directory it was installed to)")
 	}
 	l.doctorCompinit(l.doctorCompletion())
-	l.status("INFO", "state: "+l.dir+" (no profiles yet) — next: ccmorph add <name>")
+	l.status("INFO", "state: "+l.l.dir+" (no profiles yet) — next: ccmorph add <name>")
 	return failed
 }
 

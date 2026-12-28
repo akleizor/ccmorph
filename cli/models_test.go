@@ -48,7 +48,7 @@ func TestNoModelListSendsSubAndTokenProfilesToTheSetPicker(t *testing.T) {
 			t.Fatal(err)
 		}
 		os.Stderr = w
-		answered := l.noModelList(name)
+		answered := l.ctx().noModelList(name)
 		w.Close()
 		os.Stderr = saved
 		note, _ := io.ReadAll(r)
@@ -66,7 +66,7 @@ func TestNoModelListSendsSubAndTokenProfilesToTheSetPicker(t *testing.T) {
 	defer devnull.Close()
 	saved := os.Stderr
 	os.Stderr = devnull
-	answered := l.noModelList("gw")
+	answered := l.ctx().noModelList("gw")
 	os.Stderr = saved
 	if answered {
 		t.Error("an apikey profile has a model list; noModelList must not answer for it")

@@ -30,7 +30,7 @@ func helpPageFrom(t *testing.T, l *launcher, topic string, width int) string {
 	old := os.Stdout
 	r, w, _ := os.Pipe()
 	os.Stdout = w
-	rc := l.usageAt(topic, width)
+	rc := l.verbs().usageAt(topic, width)
 	w.Close()
 	os.Stdout = old
 	b, _ := io.ReadAll(r)

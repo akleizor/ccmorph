@@ -70,7 +70,7 @@ func hopRun(t *testing.T, l *launcher, args ...string) (int, string) {
 	}
 	saved := os.Stdout
 	os.Stdout = w
-	rc := l.hop(args)
+	rc := l.runner().hop(args)
 	w.Close()
 	os.Stdout = saved
 	out, _ := io.ReadAll(r)
@@ -197,7 +197,7 @@ func hopGateRun(t *testing.T, l *launcher, name string) (bool, string) {
 	}
 	saved := os.Stderr
 	os.Stderr = w
-	passed := l.hopCheck(name, f)
+	passed := l.runner().hopCheck(name, f)
 	w.Close()
 	os.Stderr = saved
 	out, _ := io.ReadAll(r)
@@ -528,7 +528,7 @@ func TestHopCheckAsksClaudeAuthStatusForAnAccountTarget(t *testing.T) {
 				t.Cleanup(func() { authStatusDeadline = old })
 			}
 			state, profiles := gatewayProfile(t, "subacct", "type=sub\nemail=a@b.c")
-			l := &launcher{dir: state, profileDirs: profiles, backend: profile.BackendEnv}
+			l := &launcher{dir: state, profileDirs: profiles, env: envCfg{backend: profile.BackendEnv}}
 			passed, out := hopGateRun(t, l, "subacct")
 			if passed != c.wantPass {
 				t.Fatalf("hop check passed=%v, want %v:\n%s", passed, c.wantPass, out)
@@ -581,9 +581,9 @@ func TestHopChild(t *testing.T) {
 	l := &launcher{
 		dir:         os.Getenv("CCMORPH_TEST_HOP_STATE"),
 		profileDirs: os.Getenv("CCMORPH_TEST_HOP_PROFILES"),
-		backend:     profile.BackendEnv,
+		env:         envCfg{backend: profile.BackendEnv},
 	}
-	os.Exit(l.hop(strings.Fields(os.Getenv("CCMORPH_TEST_HOP_ARGS"))))
+	os.Exit(l.runner().hop(strings.Fields(os.Getenv("CCMORPH_TEST_HOP_ARGS"))))
 }
 
 // TestHopFakeClaude stands in for Claude Code in the full-hop tests: a

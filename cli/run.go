@@ -55,16 +55,16 @@ const (
 // launch is one pass of _ccm_launch: nil when the run is over (rc is its status),
 // or the relaunch a hop asked for. Resolving the pass and running it are different
 // jobs, so launch only joins them.
-func (l *launcher) launch(name string, interactive, native bool, argv []string) (*relayNext, int) {
+func (flow *sessionRunner) launch(name string, interactive, native bool, argv []string) (*relayNext, int) {
 	// Whatever the pass started, the pass joins before it returns: the sizing
 	// probe runs beside the session, but no launch leaves a process behind
 	// (#983).
-	defer l.awaitProbes()
-	plan, rc := l.resolveLaunch(name, interactive, native, argv)
+	defer flow.l.ctx().awaitProbes()
+	plan, rc := flow.resolveLaunch(name, interactive, native, argv)
 	if plan == nil {
 		return nil, rc
 	}
-	return l.runLaunch(plan)
+	return flow.runLaunch(plan)
 }
 
 // launchPlan is what resolveLaunch settles before any helper or claude starts: the
@@ -78,12 +78,7 @@ type launchPlan struct {
 	flags      launchFlags
 	subcommand bool
 
-	explicit      string // --model as the person typed it
-	resume        string // the session id --resume names
-	launchModel   string // the model this launch carries; "" when the argv names it
-	defaultModel  string // the profile's saved default
-	askedModel    string // what the person asked to run, before a send id replaced it
-	resumeCarried bool   // the resumed session's model became the default
+	model launchPlanModel
 
 	needsAdapter bool // the route is a gateway the adapter fronts
 	isProvider   bool // the profile's route is a provider bridge
@@ -98,48 +93,57 @@ type launchPlan struct {
 	penv      []string // the profile's launch env
 }
 
+type launchPlanModel struct {
+	explicit      string // --model as the person typed it
+	resume        string // the session ID named by --resume, whose model can carry forward
+	launchID      string // the model this launch carries; empty when the argv names it
+	defaultID     string // the profile's saved default
+	askedID       string // what the person asked to run, before a send ID replaced it
+	resumeCarried bool   // the resumed session's model became the default
+}
+
 // resolveLaunch is the pre-flight half of one pass: it walks argv, settles the
 // profile, model and effort, and probes the route's key. A nil plan ends the pass
 // with rc; otherwise runLaunch consumes it.
-func (l *launcher) resolveLaunch(name string, interactive, native bool, argv []string) (*launchPlan, int) {
+func (flow *sessionRunner) resolveLaunch(name string, interactive, native bool, argv []string) (*launchPlan, int) {
 	// One /v1/models answer per pass: the zsh driver re-sourced ccmorph.sh between
 	// hops, which reset _ccm_models_memo, so a catalogue that changed since the
 	// previous pass reaches the next pass's picker and model checks.
-	l.memo = map[string]string{}
+	flow.l.cache.memo = map[string]string{}
 	p := launchPlan{name: name, native: native}
-	p, interactive, rc := resolveTarget(l, p, interactive, argv)
+	p, interactive, rc := resolveTarget(flow.l, p, interactive, argv)
 	if rc != 0 {
 		return nil, rc
 	}
-	route, rc := readLaunchRoute(l, p.name)
+	route, rc := readLaunchRoute(flow.l, p.name)
 	if rc != 0 {
 		return nil, rc
 	}
-	p.defaultModel, p.tag = route.defaultModel, route.tag
+	p.model.defaultID, p.tag = route.defaultModel, route.tag
 	p.needsAdapter, p.isProvider = route.needsAdapter, route.isProvider
-	p, rc = readLaunchFlags(l, p, route.routed)
+	p, rc = readLaunchFlags(flow.l, p, route.routed)
 	if rc != 0 {
 		return nil, rc
 	}
-	if rc := validateLaunchTicket(l, p); rc != 0 {
+	if rc := validateLaunchTicket(flow.l, p); rc != 0 {
 		return nil, rc
 	}
-	p.reachWhy, rc = prepareLaunchRoute(l, p, route)
+	p.reachWhy, rc = prepareLaunchRoute(flow.l, p, route)
 	if rc != 0 {
 		return nil, rc
 	}
-	p, rc = chooseLaunchModel(l, p, route, interactive || p.flags.Interactive)
+	p, rc = chooseLaunchModel(flow.l, p, route, interactive || p.flags.Interactive)
 	if rc != 0 {
 		return nil, rc
 	}
-	p = resolveLaunchModel(l, p, route.routed)
-	p.relayFile, p.common, rc = allocateLaunchRelay(l, p.name, p.flags.Minimal)
+	p = resolveLaunchModel(flow.l, p, route.routed)
+	p.relayFile, p.common, rc = allocateLaunchRelay(flow.l, p.name, p.flags.Minimal)
 	if rc != 0 {
 		return nil, rc
 	}
 	if p.name != "" {
 		var ok bool
-		p.penv, ok = loadLaunchEnvironment(l, p)
+		p.penv, ok = loadLaunchEnvironment(flow.l, p)
 		if !ok {
 			os.Remove(p.relayFile)
 			return nil, 1
@@ -181,7 +185,7 @@ func resolveTarget(l *launcher, p launchPlan, interactive bool, argv []string) (
 	}
 
 	if interactive && name == "" {
-		picked, ok := l.menuProfile()
+		picked, ok := l.verbs().menuProfile()
 		if !ok {
 			return p, interactive, 1
 		}
@@ -193,7 +197,7 @@ func resolveTarget(l *launcher, p launchPlan, interactive bool, argv []string) (
 	}
 	if name != "" {
 		if !profile.ValidName(name) {
-			return p, interactive, l.badName("run", name)
+			return p, interactive, l.verbs().badName("run", name)
 		}
 	} else {
 		// The same validated resolve every other reader uses: a pointer naming
@@ -219,10 +223,10 @@ type launchRoute struct {
 
 func readLaunchRoute(l *launcher, name string) (launchRoute, int) {
 	var route launchRoute
-	l.usageHook = ""
+	l.provider.usageHook = ""
 	if name != "" {
 		if !l.exists(name) {
-			l.noProfile(name)
+			l.verbs().noProfile(name)
 			return route, 1
 		}
 		f, ok := l.read(name)
@@ -231,7 +235,7 @@ func readLaunchRoute(l *launcher, name string) (launchRoute, int) {
 		}
 		typ, usageRoute := f["type"], f["usage_route"]
 		route.prepareCmd = f["prepare_cmd"]
-		l.usageHook = l.usageHookFor(name, typ, usageRoute)
+		l.provider.usageHook = l.runner().usageHookFor(name, typ, usageRoute)
 		if pricing := usagePricing(typ, usageRoute); pricing != "" {
 			// A turn's row is priced from the models.dev slice on disk; keep it
 			// fresh in the background, never on the turn's own path.
@@ -293,7 +297,7 @@ func readLaunchFlags(l *launcher, p launchPlan, routed bool) (launchPlan, int) {
 		l.err(err.Error())
 		return p, 2
 	}
-	for _, d := range flags.Drop {
+	for _, d := range flags.model.Drop {
 		if d >= 1 && d <= len(args) {
 			end := min(d+1, len(args))
 			args = append(args[:d-1:d-1], args[end:]...)
@@ -307,14 +311,14 @@ func readLaunchFlags(l *launcher, p launchPlan, routed bool) (launchPlan, int) {
 	opensSession := !subcommand && !opensNoSession(args, table)
 	p.args, p.arity, p.flags = args, table, flags
 	p.subcommand, p.opensSession = subcommand, opensSession
-	p.explicit, p.resume = flags.Model, flags.Resume
+	p.model.explicit, p.model.resume = flags.model.ID, flags.Resume
 	return p, 0
 }
 
 func validateLaunchTicket(l *launcher, p launchPlan) int {
 	name, args, table := p.name, p.args, p.arity
 	opensSession, needsAdapter := p.opensSession, p.needsAdapter
-	if l.ticket.Metered() {
+	if l.adapter.ticket.Metered() {
 		if !opensSession || name == "" || os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "" {
 			l.err("a metered ticket needs a named session outside a Remote Control edge")
 			return 1
@@ -348,10 +352,10 @@ func validateLaunchTicket(l *launcher, p launchPlan) int {
 			}
 			i += step.wide
 		}
-		if l.ticket.Remaining > 0 {
+		if l.adapter.ticket.Remaining > 0 {
 			refreshOwnedPrices("any")
 		}
-	} else if l.ticket != nil && (!opensSession || !needsAdapter || router.Enabled() || os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "") {
+	} else if l.adapter.ticket != nil && (!opensSession || !needsAdapter || router.Enabled() || os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "") {
 		l.err("a guarded launch requires a shim-fronted gateway session without the agent router or Remote Control edge routing; select that route or relaunch without the budget knobs")
 		return 1
 	}
@@ -371,13 +375,13 @@ func prepareLaunchRoute(l *launcher, p launchPlan, route launchRoute) (string, i
 			l.err("cannot run '" + name + "' with --bg/--background: its local adapter or bridge stops when ccmorph exits; run in the foreground (for example inside tmux) or serve it with `ccmorph serve`")
 			return "", 1
 		}
-		if l.hasMonthlyBudget(name) {
+		if l.runner().hasMonthlyBudget(name) {
 			l.err("cannot run '" + name + "' with --bg/--background: its monthly_budget_usd proxy stops when ccmorph exits; run in the foreground")
 			return "", 1
 		}
 	}
 
-	if opensSession && !l.prepare(name, route.prepareCmd) {
+	if opensSession && !l.runner().prepare(name, route.prepareCmd) {
 		return "", 1
 	}
 
@@ -385,9 +389,9 @@ func prepareLaunchRoute(l *launcher, p launchPlan, route launchRoute) (string, i
 	// nothing after it can wait on a gateway in silence (#260). Silence ends
 	// the launch here; a cause named at once lets it go on as it always has.
 	reachWhy := ""
-	if needsAdapter && opensSession && l.adapterProfile != name {
+	if needsAdapter && opensSession && l.adapter.profile != name {
 		var down bool
-		if reachWhy, down = l.reachGateway(name, route.base, route.key, route.via); down {
+		if reachWhy, down = l.runner().reachGateway(name, route.base, route.key, route.via); down {
 			return "", util.RCGatewayDown
 		}
 	}
@@ -401,8 +405,8 @@ type launchModelChoice struct {
 }
 
 func checkLaunchModelChoice(l *launcher, p launchPlan, routeKey string) launchModelChoice {
-	name, explicit, defaultModel := p.name, p.explicit, p.defaultModel
-	needsAdapter, askMissing, subcommand, reachWhy := p.needsAdapter, p.flags.AskMissingModel, p.subcommand, p.reachWhy
+	name, explicit, defaultModel := p.name, p.model.explicit, p.model.defaultID
+	needsAdapter, askMissing, subcommand, reachWhy := p.needsAdapter, p.flags.model.AskMissing, p.subcommand, p.reachWhy
 	// The picker could only fail on a gateway just named unreachable, and only
 	// a terminal opens it: skipping it keeps the terminal launch on the path
 	// the no-terminal one takes, so both end on the same words (#260).
@@ -413,7 +417,7 @@ func checkLaunchModelChoice(l *launcher, p launchPlan, routeKey string) launchMo
 	// A saved alias this gateway maps to no model stops at adapterModel; in a
 	// terminal the picker opens instead, saying why, and saves nothing (#862).
 	unserved := ""
-	if needsAdapter && explicit == "" && defaultModel != "" && l.unmappedTier(name, defaultModel) != "" {
+	if needsAdapter && explicit == "" && defaultModel != "" && l.verbs().unmappedTier(name, defaultModel) != "" {
 		unserved = defaultModel
 	}
 	prompt := needsAdapter && askMissing && !subcommand && explicit == "" && (defaultModel == "" || unserved != "") && reachWhy == "" && !keyRefused && isTTY(0) && isTTY(2)
@@ -421,16 +425,16 @@ func checkLaunchModelChoice(l *launcher, p launchPlan, routeKey string) launchMo
 }
 
 func chooseLaunchModel(l *launcher, p launchPlan, route launchRoute, interactive bool) (launchPlan, int) {
-	name, defaultModel := p.name, p.defaultModel
+	name, defaultModel := p.name, p.model.defaultID
 	choice := checkLaunchModelChoice(l, p, route.key)
 	unserved := choice.unserved
 	if choice.prompt {
 		if unserved != "" {
-			l.err(ops.UnservedTier(name, modelid.TierWord(unserved), l.modelOrigin(name), nil))
+			l.err(ops.UnservedTier(name, modelid.TierWord(unserved), l.verbs().modelOrigin(name), nil))
 		}
 		interactive = true
 	}
-	if interactive && p.explicit == "" && route.routed && !choice.keyRefused {
+	if interactive && p.model.explicit == "" && route.routed && !choice.keyRefused {
 		if name == "" {
 			l.err("-i needs a profile: name one, or set a default with ccmorph use <profile>")
 			return p, 2
@@ -446,7 +450,7 @@ func chooseLaunchModel(l *launcher, p launchPlan, route launchRoute, interactive
 		if unserved != "" {
 			keep = "" // a Keep row would offer the alias that cannot start (#862)
 		}
-		picked, ok := l.pickLaunchModel(name, keep, unserved)
+		picked, ok := l.verbs().pickLaunchModel(name, keep, unserved)
 		if !ok {
 			return p, 1
 		}
@@ -454,7 +458,7 @@ func chooseLaunchModel(l *launcher, p launchPlan, route launchRoute, interactive
 			l.err("no model chosen")
 			return p, 1
 		}
-		p.explicit, p.launchModel = picked, picked
+		p.model.explicit, p.model.launchID = picked, picked
 		// The pick answers this launch only; without the keep command the next
 		// one asks again, and a person cannot guess why (#360). The id is quoted
 		// as a shell would need it: a listing can serve ids like vendor[beta],
@@ -463,23 +467,23 @@ func chooseLaunchModel(l *launcher, p launchPlan, route launchRoute, interactive
 		// is already saved (#377).
 		if picked != defaultModel {
 			fmt.Fprintf(os.Stderr, "%sccmorph: using %s for this session (save: ccmorph set %s model %s)%s\n",
-				l.dim, picked, name, shQuote(picked), l.reset)
+				l.colors.dim, picked, name, shQuote(picked), l.colors.reset)
 		}
 	}
 	return p, 0
 }
 
 func resolveLaunchModel(l *launcher, p launchPlan, routed bool) launchPlan {
-	name, resume := p.name, p.resume
-	explicit, defaultModel, launchModel := p.explicit, p.defaultModel, p.launchModel
-	needsAdapter, isProvider, userModel := p.needsAdapter, p.isProvider, p.flags.UserModel
-	skipModel := p.flags.SkipModel || p.launchModel != ""
+	name, resume := p.name, p.model.resume
+	explicit, defaultModel, launchModel := p.model.explicit, p.model.defaultID, p.model.launchID
+	needsAdapter, isProvider, userModel := p.needsAdapter, p.isProvider, p.flags.model.Explicit
+	skipModel := p.flags.model.Skip || p.model.launchID != ""
 	resumeCarried := false
 	if routed && explicit == "" && resume != "" {
-		if m, ok := l.resumeModel(resume); ok {
-			if l.modelKnown(name, m) == 1 {
+		if m, ok := l.runner().resumeModel(resume); ok {
+			if l.runner().modelKnown(name, m) == 1 {
 				fmt.Printf("%sccmorph:%s %s%s%s is not served by %s%s%s; using its default model.\n",
-					l.yellow, l.reset, l.bold, m, l.reset, l.bold, name, l.reset)
+					l.colors.yellow, l.colors.reset, l.colors.bold, m, l.colors.reset, l.colors.bold, name, l.colors.reset)
 			} else {
 				defaultModel, resumeCarried = m, true
 			}
@@ -493,11 +497,11 @@ func resolveLaunchModel(l *launcher, p launchPlan, routed bool) launchPlan {
 		target = explicit
 	}
 	if strings.HasPrefix(target, "claude-") && (needsAdapter || isProvider) {
-		if send := l.modelWindow(name, target).SendID; send != "" && send != target {
+		if send := l.runner().modelWindow(name, target).SendID; send != "" && send != target {
 			l.log("send_id derived profile=" + name + " from=" + target + " to=" + send)
 			switch {
 			case userModel:
-				fmt.Fprintf(os.Stderr, "%sccmorph: --model %s uses default window — pass --model %s for full window%s\n", l.dim, explicit, send, l.reset)
+				fmt.Fprintf(os.Stderr, "%sccmorph: --model %s uses default window — pass --model %s for full window%s\n", l.colors.dim, explicit, send, l.colors.reset)
 			case explicit != "":
 				explicit, launchModel = send, send
 			default:
@@ -508,8 +512,8 @@ func resolveLaunchModel(l *launcher, p launchPlan, routed bool) launchPlan {
 	if !skipModel && defaultModel != "" {
 		launchModel = defaultModel
 	}
-	p.explicit, p.defaultModel, p.launchModel = explicit, defaultModel, launchModel
-	p.askedModel, p.resumeCarried = askedModel, resumeCarried
+	p.model.explicit, p.model.defaultID, p.model.launchID = explicit, defaultModel, launchModel
+	p.model.askedID, p.model.resumeCarried = askedModel, resumeCarried
 	return p
 }
 
@@ -521,14 +525,14 @@ func allocateLaunchRelay(l *launcher, name string, minimal bool) (string, []stri
 	if err := os.Remove(relayFile); err != nil && !os.IsNotExist(err) {
 		return "", nil, 1
 	}
-	l.launched = name
+	l.run.launched = name
 	if name != "" {
 		l.log("launch profile=" + name + " relay_id=" + relayID)
 	} else {
 		l.log("launch profile=<none> relay_id=" + relayID)
 	}
 	plugins := pluginDirs(l.libDir)
-	if l.ticket != nil {
+	if l.adapter.ticket != nil {
 		relayID = ""
 		plugins = sessionPluginDirs(l.libDir, false)
 	}
@@ -569,7 +573,7 @@ func loadLaunchEnvironment(l *launcher, p launchPlan) ([]string, bool) {
 			os.Unsetenv("NODE_EXTRA_CA_CERTS")
 		}
 	}
-	penv, ok := l.profileEnvironment(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
+	penv, ok := l.runner().profileEnvironment(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
 	if !ok {
 		return nil, false
 	}
@@ -589,7 +593,7 @@ func approveLaunchKey(l *launcher, p launchPlan, penv []string, k string) bool {
 	// launch and highlights No; ccmorph records the answer before it starts
 	// (#236). A key that was refused earlier stops the launch here, before
 	// any request, with the one command that records a new answer.
-	if !l.keyApproval(name, k) {
+	if !l.runner().keyApproval(name, k) {
 		return false
 	}
 	// A native endpoint has no model picker, so nothing asked Anthropic
@@ -628,7 +632,7 @@ func approveLaunchKey(l *launcher, p launchPlan, penv []string, k string) bool {
 				// The listing this pass was about to fetch anyway is
 				// already in hand, so the happy path still asks the
 				// route once.
-				l.memo[listingKey(base, k)] = strings.TrimRight(body, "\n")
+				l.cache.memo[listingKey(base, k)] = strings.TrimRight(body, "\n")
 			}
 		}
 	}
@@ -638,25 +642,25 @@ func approveLaunchKey(l *launcher, p launchPlan, penv []string, k string) bool {
 // runLaunch is the process half of one pass: it folds the profile's settings,
 // starts or stops the adapters and bridges the plan names, runs claude, and reads
 // the relay file a hop left behind.
-func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
-	pass, rc := prepareClaudePass(l, *p)
+func (flow *sessionRunner) runLaunch(p *launchPlan) (*relayNext, int) {
+	pass, rc := prepareClaudePass(flow.l, *p)
 	if rc != 0 {
 		return nil, rc
 	}
-	rcClaude := l.runClaude(pass.env, pass.args)
-	l.activeSession = nil
+	rcClaude := flow.runClaude(pass.env, pass.args)
+	flow.l.run.activeSession = nil
 	relayFile := p.relayFile
-	if l.forwardedSig() != 0 {
+	if flow.forwardedSig() != 0 {
 		os.Remove(relayFile)
-		l.log(fmt.Sprintf("signal %d forwarded to claude; no relay", l.forwardedSig()))
+		flow.l.log(fmt.Sprintf("signal %d forwarded to claude; no relay", flow.forwardedSig()))
 		return nil, rcClaude
 	}
 	if p.name != "" {
-		l.log(fmt.Sprintf("exit rc=%d profile=%s relay_file_exists=%s", rcClaude, p.name, yesNo(paths.IsFile(relayFile))))
+		flow.l.log(fmt.Sprintf("exit rc=%d profile=%s relay_file_exists=%s", rcClaude, p.name, yesNo(paths.IsFile(relayFile))))
 	} else {
-		l.log(fmt.Sprintf("exit rc=%d profile=<none> relay_file_exists=%s", rcClaude, yesNo(paths.IsFile(relayFile))))
+		flow.l.log(fmt.Sprintf("exit rc=%d profile=<none> relay_file_exists=%s", rcClaude, yesNo(paths.IsFile(relayFile))))
 	}
-	return handleRelayExit(l, *p, pass.arity, rcClaude)
+	return handleRelayExit(flow.l, *p, pass.arity, rcClaude)
 }
 
 func discardLaunchRelay(p launchPlan) int {
@@ -668,18 +672,18 @@ func prepareNamedRuntime(l *launcher, p launchPlan) ([]string, int) {
 	name, isProvider, opensSession := p.name, p.isProvider, p.opensSession
 	penv := p.penv
 	var ok bool
-	l.foldSettings(name)
-	l.stopForeignBridge(name, isProvider)
+	l.runner().foldSettings(name)
+	l.runner().stopForeignBridge(name, isProvider)
 	// A launch that opens no session starts no route process: the bridge and
 	// the adapter exist to serve the session, and there is none (#650). Its
 	// arguments reach claude on the profile's own environment.
 	if isProvider && opensSession {
-		if l.providerActive != name {
-			if !l.providerStart(name) {
+		if l.provider.active != name {
+			if !l.runner().providerStart(name) {
 				return nil, discardLaunchRelay(p)
 			}
 		}
-		if penv, ok = l.route(penv, l.providerPort, l.providerKey, false); !ok {
+		if penv, ok = l.runner().route(penv, l.provider.port, l.provider.key, false); !ok {
 			return nil, discardLaunchRelay(p)
 		}
 	}
@@ -701,8 +705,8 @@ func prepareNamedRuntime(l *launcher, p launchPlan) ([]string, int) {
 }
 
 func validateRuntimeModels(l *launcher, p launchPlan, penv []string, base, key string) bool {
-	name, askedModel := p.name, p.askedModel
-	judgesModels := (p.needsAdapter || p.isProvider) && p.opensSession && (p.resume == "" || p.native)
+	name, askedModel := p.name, p.model.askedID
+	judgesModels := (p.needsAdapter || p.isProvider) && p.opensSession && (p.model.resume == "" || p.native)
 	// A gateway that answers its listing knows what it serves. Refusing the
 	// request here keeps the failure before Claude opens, where the first
 	// message would otherwise fail with the gateway's own confusing words
@@ -717,7 +721,7 @@ func validateRuntimeModels(l *launcher, p launchPlan, penv []string, base, key s
 	// verb, as does a printout's (#650).
 	if askedModel != "" && judgesModels {
 		if cf, ok := l.readQuiet(name); ok {
-			if listing, ok := l.listing(base, key); ok {
+			if listing, ok := l.runner().listing(base, key); ok {
 				if msg, refuse := ops.ServedRefusal(listing, askedModel, cf["model_map"], name); refuse {
 					l.err(msg)
 					return false
@@ -725,8 +729,8 @@ func validateRuntimeModels(l *launcher, p launchPlan, penv []string, base, key s
 			}
 		}
 	}
-	if len(p.flags.FallbackModels) > 0 && judgesModels {
-		if !l.validateFallbackModels(name, penv, p.flags.FallbackModels, base, key) {
+	if len(p.flags.model.Fallbacks) > 0 && judgesModels {
+		if !l.runner().validateFallbackModels(name, penv, p.flags.model.Fallbacks, base, key) {
 			return false
 		}
 	}
@@ -734,13 +738,13 @@ func validateRuntimeModels(l *launcher, p launchPlan, penv []string, base, key s
 }
 
 func projectLaunchPicker(l *launcher, p launchPlan, base, key string) int {
-	name, defaultModel, tag, explicit := p.name, p.defaultModel, p.tag, p.explicit
+	name, defaultModel, tag, explicit := p.name, p.model.defaultID, p.tag, p.model.explicit
 	// The listing fetch, its unsized probe and the picker all speak to the
 	// session about to open: a launch that opens none asks the route nothing,
 	// so a dead endpoint cannot stall or refuse it (#650).
-	if listing, ok := l.listing(base, key); ok {
+	if listing, ok := l.runner().listing(base, key); ok {
 		l.noteUnservedMappings(name, listing)
-		if unsized, ok := try(l, "listing-has-unsized", func() bool { return l.ticket == nil && store.ListingHasUnsized(l.conf(name), listing) }); l.ticket == nil && (!ok || unsized) {
+		if unsized, ok := try(l, "listing-has-unsized", func() bool { return l.adapter.ticket == nil && store.ListingHasUnsized(l.conf(name), listing) }); l.adapter.ticket == nil && (!ok || unsized) {
 			l.logInit()
 			// Bound the requests and the profile lock together (#757). Failure
 			// leaves sizing to a later launch; it cannot block the session.
@@ -749,22 +753,22 @@ func projectLaunchPicker(l *launcher, p launchPlan, base, key string) int {
 				defer cancel()
 				return ctxwindow.SizeListing(ctx, io.Discard, name, listing, base, key, nil)
 			})
-			delete(l.storeReads, name)
-			delete(l.confReads, name)
+			delete(l.cache.storeReads, name)
+			delete(l.cache.confReads, name)
 		}
 	}
-	switch l.projectPicker(name, base, key, defaultModel, tag, explicit) {
+	switch l.runner().projectPicker(name, base, key, defaultModel, tag, explicit) {
 	case pickerUnreached:
 		// A gateway that answers nothing empties the picker only for the
 		// length of its silence (#723): the listing is waited on, and if the
 		// route never speaks the pass ends naming it, in the class a caller
 		// can tell from a crash — never with the picker's config message.
-		if !l.awaitListing(name, base, key) {
+		if !l.runner().awaitListing(name, base, key) {
 			l.err(listingFailureWhy(name, profile.RedactURL(base), 0, p.reachWhy))
 			fmt.Fprintf(os.Stderr, "  Check the route: ccmorph doctor %s\n", name)
 			return util.RCGatewayDown
 		}
-		if l.projectPicker(name, base, key, defaultModel, tag, explicit) != pickerDone {
+		if l.runner().projectPicker(name, base, key, defaultModel, tag, explicit) != pickerDone {
 			return 1
 		}
 	case pickerRefused:
@@ -774,42 +778,42 @@ func projectLaunchPicker(l *launcher, p launchPlan, base, key string) int {
 }
 
 func prepareLaunchAdapter(l *launcher, p launchPlan, penv []string, base, key string) ([]string, int) {
-	name, explicit, defaultModel := p.name, p.explicit, p.defaultModel
+	name, explicit, defaultModel := p.name, p.model.explicit, p.model.defaultID
 	needsAdapter, opensSession := p.needsAdapter, p.opensSession
 	var ok bool
 	if needsAdapter && opensSession {
-		if l.adapterProfile != name || l.daemonLease.Dead() {
-			l.adapterStop()
+		if l.adapter.profile != name || l.adapter.lease.Dead() {
+			l.runner().adapterStop()
 			// No model given or saved, a listing that names no chat model, and
 			// no cached protocol: the adapter has nothing to start. Say so in
 			// the picker's and doctor's words before it is asked (#862).
 			if explicit == "" && defaultModel == "" {
-				if listed := l.listed(base, key); ops.NoModelToPick(l.conf(name), listed) {
+				if listed := l.runner().listed(base, key); ops.NoModelToPick(l.conf(name), listed) {
 					if _, known := adapter.TranslatorVerdict(base, l.profileDirs, "", listed); !known {
 						l.err(ops.NoUsableModel(name))
 						return nil, 1
 					}
 				}
 			}
-			model, ok := l.adapterModel(name, penv, explicit, defaultModel)
+			model, ok := l.runner().adapterModel(name, penv, explicit, defaultModel)
 			if !ok {
 				return nil, 1
 			}
-			if !l.adapterStart(name, model) {
+			if !l.runner().adapterStart(name, model) {
 				return nil, discardLaunchRelay(p)
 			}
 		}
-		if penv, ok = l.route(penv, "", "", true); !ok {
+		if penv, ok = l.runner().route(penv, "", "", true); !ok {
 			return nil, discardLaunchRelay(p)
 		}
-		if l.ticket.Metered() {
-			if addr, _ := envGet(penv, "ANTHROPIC_BASE_URL"); l.guardedAdapterStop == nil || l.adapterPort == "" || addr != "http://127.0.0.1:"+l.adapterPort {
+		if l.adapter.ticket.Metered() {
+			if addr, _ := envGet(penv, "ANTHROPIC_BASE_URL"); l.adapter.guardedStop == nil || l.adapter.port == "" || addr != "http://127.0.0.1:"+l.adapter.port {
 				l.err("metered gateway did not select its private listener; session not started")
 				return nil, discardLaunchRelay(p)
 			}
 		}
 	} else if !needsAdapter {
-		l.adapterStop()
+		l.runner().adapterStop()
 	}
 	return penv, 0
 }
@@ -822,7 +826,7 @@ func finishNamedRuntime(l *launcher, p launchPlan, penv []string) ([]string, int
 		return nil, discardLaunchRelay(p)
 	}
 	var ok bool
-	if penv, ok = l.contextEnv(name, penv, p.explicit, p.defaultModel, p.launchModel, p.resumeCarried, needsAdapter, isProvider, p.subcommand, flags.UserAutoCompact); !ok {
+	if penv, ok = l.ctx().contextEnv(name, penv, p.model.explicit, p.model.defaultID, p.model.launchID, p.model.resumeCarried, needsAdapter, isProvider, p.subcommand, flags.UserAutoCompact); !ok {
 		return nil, 1
 	}
 	// The route stands up beside the session, so only a launch that opens one
@@ -830,17 +834,17 @@ func finishNamedRuntime(l *launcher, p launchPlan, penv []string) ([]string, int
 	if opensSession && (needsAdapter || isProvider) && isTTY(2) {
 		os.Stderr.WriteString("ccmorph: Gateway ready; starting Claude Code…\n")
 	}
-	if p.resume != "" {
-		l.carrySessionFor(p.resume, filepath.Join(l.profileDirs, name, "projects"), l.sanitizeForeignThinkingFor(name, isProvider))
+	if p.model.resume != "" {
+		l.runner().carrySessionFor(p.model.resume, filepath.Join(l.profileDirs, name, "projects"), l.runner().sanitizeForeignThinkingFor(name, isProvider))
 	}
 	setLayers := []string{}
-	for _, k := range l.tuning {
-		if l.chosen[k] {
+	for _, k := range l.env.tuning {
+		if l.run.chosen[k] {
 			setLayers = append(setLayers, k)
 		}
 	}
-	if opensSession && !flags.Background && (l.ticket == nil || l.ticket.Metered()) && (!flags.Minimal || l.ticket.Metered() || l.hasMonthlyBudget(name)) {
-		penv = l.agentProxyEnv(name, penv)
+	if opensSession && !flags.Background && (l.adapter.ticket == nil || l.adapter.ticket.Metered()) && (!flags.Minimal || l.adapter.ticket.Metered() || l.runner().hasMonthlyBudget(name)) {
+		penv = l.runner().agentProxyEnv(name, penv)
 		if penv == nil {
 			return nil, discardLaunchRelay(p)
 		}
@@ -851,7 +855,7 @@ func finishNamedRuntime(l *launcher, p launchPlan, penv []string) ([]string, int
 	// what could not be carried names the safe answer to the question that
 	// still meets the resumed session. Seeding can lose the live lock, so the
 	// re-check inside personAnswers gates the start (#185, #205).
-	if !l.personAnswers(name, l.relayCrossed) {
+	if !l.runner().personAnswers(name, l.run.relayCrossed) {
 		return nil, discardLaunchRelay(p)
 	}
 	return env, 0
@@ -871,15 +875,15 @@ func prepareClaudePass(l *launcher, p launchPlan) (claudePass, int) {
 		return claudePass{}, rc
 	}
 	args, table := launchEffort(l, p)
-	args, table = l.inheritResumePermission(args, p.resume, p.flags, p.opensSession, table)
+	args, table = l.runner().inheritResumePermission(args, p.model.resume, p.flags, p.opensSession, table)
 	if p.opensSession {
 		isPriv := false
 		if cf, ok := l.readQuiet(p.name); ok {
 			isPriv = cf["private"] == "1"
 		}
-		l.activeSession = &sessionRecord{
+		l.run.activeSession = &sessionRecord{
 			Profile:   p.name,
-			SessionID: p.resume,
+			SessionID: p.model.resume,
 			Flags:     append([]string{}, p.flags.Relay...),
 			Private:   isPriv,
 		}
@@ -903,12 +907,12 @@ func launchEffort(l *launcher, p launchPlan) ([]string, map[string]string) {
 	// must document the flag: a key it ignores is still better than an argv
 	// it rejects — so its help is consulted only once a level is actually
 	// there to pass.
-	effortModel := p.explicit
+	effortModel := p.model.explicit
 	if effortModel == "" {
-		effortModel = p.launchModel
+		effortModel = p.model.launchID
 	}
 	if !flags.UserEffort && !flags.Resuming && p.opensSession {
-		if lvl := l.savedEffort(name, effortModel); lvl != "" {
+		if lvl := l.runner().savedEffort(name, effortModel); lvl != "" {
 			if table == nil {
 				table = l.claudeArity()
 			}
@@ -921,15 +925,15 @@ func launchEffort(l *launcher, p launchPlan) ([]string, map[string]string) {
 }
 
 func prepareBarePass(l *launcher, p launchPlan) claudePass {
-	resume, flags, opensSession := p.resume, p.flags, p.opensSession
-	edge := l.nestedEdgeEnv("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_MODEL_CAPABILITIES", "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT")
-	l.stopForeignBridge("", false)
+	resume, flags, opensSession := p.model.resume, p.flags, p.opensSession
+	edge := l.runner().nestedEdgeEnv("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_MODEL_CAPABILITIES", "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT")
+	l.runner().stopForeignBridge("", false)
 	if resume != "" {
-		l.carrySessionFor(resume, filepath.Join(paths.ClaudeHome(), "projects"), true)
+		l.runner().carrySessionFor(resume, filepath.Join(paths.ClaudeHome(), "projects"), true)
 	}
-	args, table := l.inheritResumePermission(p.args, resume, flags, opensSession, p.arity)
+	args, table := l.runner().inheritResumePermission(p.args, resume, flags, opensSession, p.arity)
 	if opensSession {
-		l.activeSession = &sessionRecord{
+		l.run.activeSession = &sessionRecord{
 			SessionID: resume,
 			Flags:     append([]string{}, flags.Relay...),
 		}
@@ -943,7 +947,7 @@ func handleRelayExit(l *launcher, p launchPlan, table map[string]string, rcClaud
 	if err == ops.ErrNoRelay {
 		l.log("normal exit (no relay)")
 		if name != "" {
-			l.resumeHint(name)
+			l.runner().resumeHint(name)
 		}
 		return nil, rcClaude
 	} else if err != nil {
@@ -960,7 +964,7 @@ func handleRelayExit(l *launcher, p launchPlan, table map[string]string, rcClaud
 		if !ok {
 			return nil, 1
 		}
-		if !l.setupDir(to, f["type"], liveRefuse) {
+		if !l.runner().setupDir(to, f["type"], liveRefuse) {
 			return nil, 1
 		}
 	}
@@ -975,7 +979,7 @@ func relayConversation(l *launcher, next *relayNext, rs ops.Relay, table map[str
 	// yet: a hop before the first message would hand it an empty id and end at
 	// Claude Code's own "No conversation found" (#288). Start the target on a
 	// new conversation instead.
-	if transcript, ok := l.sessionFile(rs.Session); ok && ops.HasConversation(transcript) {
+	if transcript, ok := l.runner().sessionFile(rs.Session); ok && ops.HasConversation(transcript) {
 		// When the session recorded a live permission mode in its transcript
 		// (e.g. after a mid-session Shift+Tab toggle), let the resumed pass
 		// inherit that live mode instead of replaying stale launch-time flags —

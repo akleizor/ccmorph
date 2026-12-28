@@ -46,8 +46,8 @@ func launchAs(t *testing.T, terminal bool, state, profiles, libexec, name string
 	}
 	savedErr := os.Stderr
 	os.Stderr = w
-	l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launchEnv: profile.LaunchEnv, memo: map[string]string{}}
-	_, rc := l.launch(name, false, false, argv)
+	l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv}, cache: cacheState{memo: map[string]string{}}}
+	_, rc := l.runner().launch(name, false, false, argv)
 	w.Close()
 	os.Stderr = savedErr
 	out, _ := io.ReadAll(r)

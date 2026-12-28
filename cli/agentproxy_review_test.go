@@ -28,7 +28,7 @@ func TestAProxiedSessionTurnsTetherLiveOffAndItsRunDirGoesWithIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{dir: state, launcherPID: os.Getpid()}
-	env := l.agentProxyEnv("p", []string{"CLAUDE_CODE_OAUTH_TOKEN=x"})
+	env := l.runner().agentProxyEnv("p", []string{"CLAUDE_CODE_OAUTH_TOKEN=x"})
 	h := l.swapAgents(nil)
 	if h == nil {
 		t.Fatalf("the proxy did not start: %v", env)
@@ -47,14 +47,14 @@ func TestAProxiedSessionTurnsTetherLiveOffAndItsRunDirGoesWithIt(t *testing.T) {
 	if err := router.SetEnabled(false); err != nil {
 		t.Fatal(err)
 	}
-	if got := l.agentProxyEnv("p", []string{"A=b"}); len(got) != 1 {
+	if got := l.runner().agentProxyEnv("p", []string{"A=b"}); len(got) != 1 {
 		t.Fatalf("router off changes env: %v", got)
 	}
 	// With router off, a profile carrying monthly_budget_usd still routes behind the proxy.
 	if err := os.WriteFile(state+"/capped.conf", []byte("type=token\ntoken=t\nmonthly_budget_usd=500\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	benv := l.agentProxyEnv("capped", []string{"CLAUDE_CODE_OAUTH_TOKEN=x"})
+	benv := l.runner().agentProxyEnv("capped", []string{"CLAUDE_CODE_OAUTH_TOKEN=x"})
 	bh := l.swapAgents(nil)
 	if bh == nil {
 		t.Fatalf("budgeted profile with router off did not start proxy: %v", benv)
@@ -68,7 +68,7 @@ func TestTheRunDirIsRegisteredBeforeTheProxyStarts(t *testing.T) {
 	t.Parallel()
 	state := t.TempDir()
 	l := &launcher{dir: state, launcherPID: 4242}
-	h, _, err := l.startAgentHop(agentproxy.Options{}, "")
+	h, _, err := l.runner().startAgentHop(agentproxy.Options{}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

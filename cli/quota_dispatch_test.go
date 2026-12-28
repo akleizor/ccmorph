@@ -23,7 +23,7 @@ func TestQuotaDispatchSameExecutable(t *testing.T) {
 		t.Fatal(err)
 	}
 	stdout, stderr, rc := capturePrepareOutput(t, func() int {
-		return l.quota([]string{"--json"})
+		return l.verbs().quota([]string{"--json"})
 	})
 	if rc != 0 || stdout != "{\"profiles\":[]}\n" || stderr != "" {
 		t.Fatalf("quota = (%q, %q, %d), want empty JSON report and exit 0", stdout, stderr, rc)
@@ -75,7 +75,7 @@ esac
 		t.Fatal(err)
 	}
 	stdout, stderr, rc := capturePrepareOutput(t, func() int {
-		return l.quota([]string{"--json"})
+		return l.verbs().quota([]string{"--json"})
 	})
 	if rc != 7 || stdout != wantOut.String() || stderr != wantErr.String() {
 		t.Fatalf("quota = (%q, %q, %d), want (%q, %q, 7)", stdout, stderr, rc, wantOut.String(), wantErr.String())

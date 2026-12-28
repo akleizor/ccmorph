@@ -32,7 +32,12 @@ type uninstallPlan struct {
 	ProfileConfs, PriorProfileConfs                 []string
 	Named, CodeDir, StateNamed                      string
 	HasState                                        bool
-	Rm, Links, Unread, History, CredentialRefs      []string
+	Rm                                              []string
+	preserve                                        uninstallPreservation
+}
+
+type uninstallPreservation struct {
+	Links, Unread, History, CredentialRefs []string
 }
 
 func runUninstall(opts installArgs, stdout, stderr io.Writer, guard uninstallPlanFilter) int {
@@ -166,12 +171,12 @@ func discoverUninstall(ctx *uninstallContext) *uninstallPlan {
 			continue
 		}
 		named := collector.historyNamed(name, store)
-		plan.History = append(plan.History, named)
+		plan.preserve.History = append(plan.preserve.History, named)
 		plan.Rm = append(plan.Rm, named)
 	}
-	plan.Links, plan.Unread = collector.links, collector.unread
+	plan.preserve.Links, plan.preserve.Unread = collector.links, collector.unread
 	if installOSIsDarwin(ctx.opts.osName) {
-		plan.CredentialRefs = uninstallKeychainRefs(plan)
+		plan.preserve.CredentialRefs = uninstallKeychainRefs(plan)
 	}
 	return plan
 }
@@ -470,7 +475,7 @@ func renderUninstallReport(w io.Writer, plan *uninstallPlan) {
 	if !plan.Redirected && paths.IsDir(installJoin(plan.ConfigRoot, "libexec")) {
 		rootLabel += ", and ccmorph's own program files: bin, libexec, share, install.sh"
 	}
-	if slices.Contains(plan.Unread, plan.Named) {
+	if slices.Contains(plan.preserve.Unread, plan.Named) {
 		rootLabel = "not read, so its profiles, credentials and session history are not counted"
 	}
 	fmt.Fprintln(w, "Kept, because they are yours:")
@@ -482,16 +487,16 @@ func renderUninstallReport(w io.Writer, plan *uninstallPlan) {
 		}
 		fmt.Fprintf(w, "  %s  (%s)\n", plan.CodeDir, codeLabel)
 	}
-	if len(plan.History) > 0 {
-		fmt.Fprintf(w, "  %s  (shared session history, shared with claude)\n", strings.Join(plan.History, ", "))
+	if len(plan.preserve.History) > 0 {
+		fmt.Fprintf(w, "  %s  (shared session history, shared with claude)\n", strings.Join(plan.preserve.History, ", "))
 	}
 	if plan.HasState {
 		fmt.Fprintf(w, "  %s  (usage receipts)\n", plan.StateNamed)
 	}
-	if len(plan.CredentialRefs) > 0 {
-		fmt.Fprintf(w, "  macOS keychains  (%d ccmorph item(s))\n", len(plan.CredentialRefs))
+	if len(plan.preserve.CredentialRefs) > 0 {
+		fmt.Fprintf(w, "  macOS keychains  (%d ccmorph item(s))\n", len(plan.preserve.CredentialRefs))
 	}
-	if len(plan.Rm) > 0 || len(plan.CredentialRefs) > 0 {
+	if len(plan.Rm) > 0 || len(plan.preserve.CredentialRefs) > 0 {
 		fmt.Fprintln(w, "To remove those too:")
 	}
 	if len(plan.Rm) > 0 {
@@ -502,10 +507,10 @@ func renderUninstallReport(w io.Writer, plan *uninstallPlan) {
 		fmt.Fprintf(w, "  rm -rf %s\n", strings.Join(quoted, " "))
 	}
 	loginKeychain := ""
-	if uninstallHasLoginRef(plan.CredentialRefs) {
+	if uninstallHasLoginRef(plan.preserve.CredentialRefs) {
 		loginKeychain = uninstallLoginKeychain()
 	}
-	for _, ref := range plan.CredentialRefs {
+	for _, ref := range plan.preserve.CredentialRefs {
 		switch {
 		case !strings.HasPrefix(ref, "login."):
 			fmt.Fprintf(w, "  security delete-generic-password -s ccmorph -a %s\n", installShellQuote(ref))
@@ -515,7 +520,7 @@ func renderUninstallReport(w io.Writer, plan *uninstallPlan) {
 			fmt.Fprintf(w, "  In Keychain Access, remove service ccmorph, account %s, from the login keychain.\n", ref)
 		}
 	}
-	for _, note := range plan.Links {
+	for _, note := range plan.preserve.Links {
 		fmt.Fprintln(w, note)
 	}
 	fmt.Fprintf(w, "Plugins installed from a profile live in %s and keep working in claude.\n", installJoin(plan.ClaudeRoot, "plugins"))

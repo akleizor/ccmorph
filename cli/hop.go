@@ -38,7 +38,7 @@ const hopSlashFlag = "--slash"
 // hop is `ccmorph hop [profile]`: queue a relaunch of this Claude Code session
 // on another profile, then end the session so the relay picks it up. Without a
 // profile it names the choices instead of restarting where it already is.
-func (l *launcher) hop(args []string) int {
+func (flow *sessionRunner) hop(args []string) int {
 	session, relay := os.Getenv("CLAUDE_CODE_SESSION_ID"), os.Getenv("CCMORPH_RELAY_ID")
 	slash := len(args) > 0 && args[0] == hopSlashFlag
 	if slash {
@@ -50,10 +50,10 @@ func (l *launcher) hop(args []string) int {
 	}
 	if interactive(name) {
 		if session == "" || !relayValid(relay) {
-			l.err("profile switching requires a running ccmorph session")
+			flow.l.err("profile switching requires a running ccmorph session")
 			return 1
 		}
-		picked, ok := l.menuProfile()
+		picked, ok := flow.l.verbs().menuProfile()
 		if !ok {
 			return 1
 		}
@@ -63,39 +63,39 @@ func (l *launcher) hop(args []string) int {
 	// the choices and to notice a hop that would change nothing. It never picks
 	// the destination — GH-257: a hop without a profile used to fill this in and
 	// restart the session on the profile it was already on.
-	current, table := l.sessionCurrent(relay)
+	current, table := flow.sessionCurrent(relay)
 	if name == "" {
 		if session == "" {
-			l.err("usage: " + usageLine("hop"))
+			flow.l.err("usage: " + usageLine("hop"))
 			return 1
 		}
 		if !relayValid(relay) {
-			l.err("this session was not launched by the ccmorph relay")
+			flow.l.err("this session was not launched by the ccmorph relay")
 			return 1
 		}
-		l.hopChoices(current)
+		flow.hopChoices(current)
 		return 0
 	}
 	if !profile.ValidName(name) {
 		if slash {
-			fmt.Println(l.yellow + "ccmorph:" + l.reset + " " + l.badNameMsg(name))
+			fmt.Println(flow.l.colors.yellow + "ccmorph:" + flow.l.colors.reset + " " + flow.l.verbs().badNameMsg(name))
 			return 0
 		}
-		return l.badName("hop", name)
+		return flow.l.verbs().badName("hop", name)
 	}
-	if !l.exists(name) {
+	if !flow.l.exists(name) {
 		if slash {
-			fmt.Println(l.yellow + "ccmorph:" + l.reset + " " + l.noProfileMsg(name))
+			fmt.Println(flow.l.colors.yellow + "ccmorph:" + flow.l.colors.reset + " " + flow.l.verbs().noProfileMsg(name))
 			return 0
 		}
-		l.noProfile(name)
+		flow.l.verbs().noProfile(name)
 		return 1
 	}
-	f, ok := l.read(name)
+	f, ok := flow.l.read(name)
 	if !ok {
 		return 1
 	}
-	return switchHopSession(l, name, current, session, relay, f, table)
+	return switchHopSession(flow.l, name, current, session, relay, f, table)
 }
 
 func switchHopSession(l *launcher, name, current, session, relay string, f map[string]string, table ops.ProcTable) int {
@@ -110,7 +110,7 @@ func switchHopSession(l *launcher, name, current, session, relay string, f map[s
 	if name == current {
 		// A hop to the profile this session already runs on changes nothing, so
 		// the session keeps running instead of ending and relaunching (#257).
-		fmt.Println("Already on " + l.bold + name + l.reset + " — nothing changed")
+		fmt.Println("Already on " + l.colors.bold + name + l.colors.reset + " — nothing changed")
 		return 0
 	}
 	if prof := privateViewProfile(os.Getenv("CLAUDE_CONFIG_DIR")); prof != "" {
@@ -118,7 +118,7 @@ func switchHopSession(l *launcher, name, current, session, relay string, f map[s
 		// (#292): it cannot follow a hop, and copying it out would break the
 		// promise the option makes, so the switch is refused before anything
 		// closes.
-		l.refuseHop(name, "the conversation is deleted when the session ends ("+prof+
+		l.runner().refuseHop(name, "the conversation is deleted when the session ends ("+prof+
 			" runs with private=1), so it cannot follow a switch")
 		return 1
 	}
@@ -132,16 +132,16 @@ func switchHopSession(l *launcher, name, current, session, relay string, f map[s
 		l.err("cannot find the Claude Code process to end. Run hop from the Claude Code prompt (/ccmorph:hop or ! ccmorph hop)")
 		return 1
 	}
-	if !l.hopCheck(name, f) {
+	if !l.runner().hopCheck(name, f) {
 		return 1
 	}
 	signal := "profile=" + name + "\nsession=" + session
-	if model, effort, ok := l.sessionState(session); ok {
-		if l.modelKnown(name, model) != 1 {
+	if model, effort, ok := l.runner().sessionState(session); ok {
+		if l.runner().modelKnown(name, model) != 1 {
 			signal += "\nmodel=" + model
 		} else {
 			fmt.Printf("%sccmorph:%s %s%s%s is not served by %s%s%s; using its default model.\n",
-				l.yellow, l.reset, l.bold, model, l.reset, l.bold, name, l.reset)
+				l.colors.yellow, l.colors.reset, l.colors.bold, model, l.colors.reset, l.colors.bold, name, l.colors.reset)
 		}
 		signal += "\neffort=" + effort
 	}
@@ -158,7 +158,7 @@ func switchHopSession(l *launcher, name, current, session, relay string, f map[s
 		return 1
 	}
 	l.log("hop queued target=" + name + " session=" + session + " relay_id=" + relay)
-	fmt.Println(l.accent + "Switching" + l.reset + " → " + l.bold + name + l.reset)
+	fmt.Println(l.colors.accent + "Switching" + l.colors.reset + " → " + l.colors.bold + name + l.colors.reset)
 	l.log("hop ends claude pid=" + strconv.Itoa(pid))
 	if syscall.Kill(pid, syscall.SIGTERM) != nil {
 		os.Remove(file)
@@ -197,14 +197,14 @@ func privateViewProfile(cfg string) string {
 // endpoint's HTTP answer rather than trusting a quicker question the launch
 // never asks. f is the target's own conf, read by hop for the same fields
 // resolveLaunch routes on.
-func (l *launcher) hopCheck(name string, f map[string]string) bool {
-	typ, env, err := util.ProfileEnv(l.dir, l.profileDirs, name, func(string) {})
+func (flow *sessionRunner) hopCheck(name string, f map[string]string) bool {
+	typ, env, err := util.ProfileEnv(flow.l.dir, flow.l.profileDirs, name, func(string) {})
 	if err != nil {
 		return true // the target's own launch reports this in its own words
 	}
 	if typ == "provider" {
-		if why := l.providerStartRefusal(name); why != "" {
-			l.refuseHop(name, why)
+		if why := flow.providerStartRefusal(name); why != "" {
+			flow.refuseHop(name, why)
 			return false
 		}
 	} else if typ == "sub" {
@@ -212,27 +212,27 @@ func (l *launcher) hopCheck(name string, f map[string]string) bool {
 		// bounded question doctor does and refuse in the same words. A target
 		// whose sign-in is gone would relaunch into the login screen; one whose
 		// state cannot be told is not trusted with the session either.
-		out, answered := l.signInStatus(name)
+		out, answered := flow.l.doctor().signInStatus(name)
 		if kind, why, _ := subSignInVerdict(name, out, answered); kind != "OK" {
-			l.refuseHop(name, why)
+			flow.refuseHop(name, why)
 			return false
 		}
 	} else if k, ok := envGet(env, "ANTHROPIC_API_KEY"); ok && k != "" {
-		if store.KeyResponse(filepath.Join(l.profileDirs, name), k) == store.KeyRefused {
+		if store.KeyResponse(filepath.Join(flow.l.profileDirs, name), k) == store.KeyRefused {
 			// The refusal is the launch's own words; the session survives, and
 			// `ccmorph login <name>` is the fix, not doctor.
-			l.err(keyRefusedMsg(name))
+			flow.l.err(keyRefusedMsg(name))
 			fmt.Fprintln(os.Stderr, "  This session keeps running.")
 			return false
 		}
 	}
 	if typ == "apikey" && f["api_key"] != "" && f["base_url"] != "" {
 		if _, native := nativeBase(f["base_url"]); !native {
-			return l.hopGateway(name, f["base_url"], f["api_key"], f["env.CCMORPH_UPSTREAM_PROXY"])
+			return flow.hopGateway(name, f["base_url"], f["api_key"], f["env.CCMORPH_UPSTREAM_PROXY"])
 		}
 	}
-	if why := l.routeRefusal(name); why != "" {
-		l.refuseHop(name, why)
+	if why := flow.routeRefusal(name); why != "" {
+		flow.refuseHop(name, why)
 		fmt.Fprintln(os.Stderr, "  Check the route: ccmorph doctor "+name)
 		return false
 	}
@@ -250,22 +250,22 @@ func (l *launcher) hopCheck(name string, f map[string]string) bool {
 // resolveLaunch builds its route from; this process's environment belongs to
 // the profile the session runs on, and its knob is not the destination's route
 // instead. Check the stored key refusal before asking the gateway.
-func (l *launcher) hopGateway(name, base, key, via string) bool {
+func (flow *sessionRunner) hopGateway(name, base, key, via string) bool {
 	onProgress, clear := gatewayProgress(name)
-	v := reachGatewayStatus(base, key, via, l.gatewayStrip(), onProgress)
+	v := reachGatewayStatus(base, key, via, flow.gatewayStrip(), onProgress)
 	clear()
 	code := strconv.Itoa(v.Code)
 	switch {
 	case v.Code == 0:
 		if v.Why == "" {
-			l.refuseHop(name, "could not confirm reachability: the endpoint "+profile.RedactURL(base)+" did not answer the probe")
+			flow.refuseHop(name, "could not confirm reachability: the endpoint "+profile.RedactURL(base)+" did not answer the probe")
 		} else {
-			l.refuseHop(name, "could not reach '"+profile.RedactURL(base)+"' — "+v.Why)
+			flow.refuseHop(name, "could not reach '"+profile.RedactURL(base)+"' — "+v.Why)
 		}
 	case probeVerdict(code) == probeRejected:
-		l.refuseHop(name, "the endpoint rejected the API key (HTTP "+code+")")
+		flow.refuseHop(name, "the endpoint rejected the API key (HTTP "+code+")")
 	case v.Code == 407:
-		l.refuseHop(name, "the proxy in front of the endpoint refused the request (HTTP 407)")
+		flow.refuseHop(name, "the proxy in front of the endpoint refused the request (HTTP 407)")
 	default:
 		return true // reachability, not which models are served
 	}
@@ -274,8 +274,8 @@ func (l *launcher) hopGateway(name, base, key, via string) bool {
 }
 
 // refuseHop is a hop refused before the session it runs in was ended.
-func (l *launcher) refuseHop(name, why string) {
-	l.err("not switching to '" + name + "': " + why)
+func (flow *sessionRunner) refuseHop(name, why string) {
+	flow.l.err("not switching to '" + name + "': " + why)
 	fmt.Fprintln(os.Stderr, "  This session keeps running.")
 }
 
@@ -285,7 +285,7 @@ func (l *launcher) refuseHop(name, why string) {
 // then config dir). With no relay there is no session to ask. It hands back
 // the process table it read on the way, so a caller makes one read and not
 // two, and it never picks a destination.
-func (l *launcher) sessionCurrent(relay string) (string, ops.ProcTable) {
+func (flow *sessionRunner) sessionCurrent(relay string) (string, ops.ProcTable) {
 	if relay == "" {
 		return "", nil
 	}
@@ -293,29 +293,29 @@ func (l *launcher) sessionCurrent(relay string) (string, ops.ProcTable) {
 	var table ops.ProcTable // one read, when the first question needs it
 	current := ""
 	if n, err := strconv.Atoi(relayPID); err == nil {
-		current = daemonclient.DaemonSessionProfile(l.dir, n)
+		current = daemonclient.DaemonSessionProfile(flow.l.dir, n)
 		if current == "" {
 			table = ops.ProcessTable()
 			current = ops.SessionAdapter(table, n)
 		}
 	}
 	if current == "" {
-		current = l.sessionProfile()
+		current = flow.l.verbs().sessionProfile()
 	}
 	return current, table
 }
 
 // hopChoices is the answer to a hop that named no profile: the profiles worth
 // hopping to, with the one this session runs on marked.
-func (l *launcher) hopChoices(current string) {
-	fmt.Println(l.hopChoicesText(current))
+func (flow *sessionRunner) hopChoices(current string) {
+	fmt.Println(flow.hopChoicesText(current))
 }
 
 // hopChoicesText is that answer as one string, for `ccmorph hop` to print and
 // for the bare /ccmorph:hop hook to block with (#1118). Colours come from the
 // caller's theme: a hook's stdout is a pipe, so its reason arrives plain.
-func (l *launcher) hopChoicesText(current string) string {
-	names := l.confNames()
+func (flow *sessionRunner) hopChoicesText(current string) string {
+	names := flow.l.verbs().confNames()
 	if current == "" {
 		if len(names) == 0 {
 			return "No profiles yet — run: ccmorph add <name>"
@@ -331,15 +331,15 @@ func (l *launcher) hopChoicesText(current string) string {
 	if len(others) == 0 {
 		return current + " is the only profile — add another with: ccmorph add <name>"
 	}
-	return "Name a profile to hop to (now on " + l.bold + current + l.reset + "): " + strings.Join(others, " ")
+	return "Name a profile to hop to (now on " + flow.l.colors.bold + current + flow.l.colors.reset + "): " + strings.Join(others, " ")
 }
 
 // sessionState is _ccm_session_state: the transcript's last model and effort.
-func (l *launcher) sessionState(id string) (string, string, bool) {
+func (flow *sessionRunner) sessionState(id string) (string, string, bool) {
 	if id == "" || strings.ContainsAny(id, "\r\n") {
 		return "", "", false
 	}
-	transcript, ok := l.sessionFile(id)
+	transcript, ok := flow.sessionFile(id)
 	if !ok {
 		return "", "", false
 	}
@@ -348,12 +348,12 @@ func (l *launcher) sessionState(id string) (string, string, bool) {
 
 // configDirProfile is the profile a CLAUDE_CONFIG_DIR inside the profile store
 // spells: the dir's base name, "" when it points anywhere else or is unset.
-func (l *launcher) configDirProfile() string {
+func (flow *sessionRunner) configDirProfile() string {
 	cfg := os.Getenv("CLAUDE_CONFIG_DIR")
 	if cfg == "" {
 		return ""
 	}
-	parent, dirs := paths.Resolve(filepath.Dir(cfg)), paths.Resolve(l.profileDirs)
+	parent, dirs := paths.Resolve(filepath.Dir(cfg)), paths.Resolve(flow.l.profileDirs)
 	if parent != "" && parent == dirs {
 		return filepath.Base(cfg)
 	}

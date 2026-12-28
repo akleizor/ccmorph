@@ -19,7 +19,7 @@ func completionRow(t *testing.T, l *launcher) string {
 	old := os.Stdout
 	r, w, _ := os.Pipe()
 	os.Stdout = w
-	l.doctorCompletion()
+	l.doctor().doctorCompletion()
 	w.Close()
 	os.Stdout = old
 	b, _ := io.ReadAll(r)
@@ -34,7 +34,7 @@ func completionHint(t *testing.T, l *launcher) string {
 	old := os.Stdout
 	r, w, _ := os.Pipe()
 	os.Stdout = w
-	l.doctorCompinit(l.doctorCompletion())
+	l.doctor().doctorCompinit(l.doctor().doctorCompletion())
 	w.Close()
 	os.Stdout = old
 	b, _ := io.ReadAll(r)
