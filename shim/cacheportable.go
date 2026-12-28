@@ -1,20 +1,42 @@
 package shim
 
+import (
+	"strings"
+
+	"github.com/akleizor/ccmorph/util/modelid"
+)
+
+// isAnthropicCacheTierModel reports whether model is a Claude model that honors
+// Anthropic's explicit 5m-vs-1h cache_control write tiers even when forwarded
+// through a multi-model gateway. Non-Claude models on gateways (Gemini, OpenAI,
+// DeepSeek, Qwen, ...) have no 5m-vs-1h write tier and must receive portable
+// markers so 5m forks and 1h main turns do not split the cache prefix (#1961).
+func isAnthropicCacheTierModel(model string) bool {
+	base := strings.ToLower(modelid.TrimWindowMarker(strings.TrimSpace(model)))
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	}
+	return strings.HasPrefix(base, "claude-") || modelid.IsTier(base)
+}
+
 // portableCacheMarkers rewrites the cache_control markers of body into the
-// form any upstream can honor, for the non-first-party targets the pipeline
-// already rewrites for. ttl and scope are honored only by Anthropic's own
-// endpoint; a gateway with no 5m-versus-1h write tier keeps one cache entry
-// per session prefix, and a 5m fork interleaved with the session's 1h main
-// turn presents that prefix in two shapes which evict each other. Whether a
-// body carries a marker is decided by the decoded member walk below and never
-// by a scan of the raw bytes: a member name written with an escape spelling
-// decodes to cache_control just the same, and only the walk can see it. The
-// portable marker keeps every other member, in order, with its original
-// bytes. A body with no markers, or markers with nothing to drop, keeps its
-// exact bytes and its parse count, as the server-tool rewrite does: the walk
-// reads only the parse the caller already holds.
+// form any upstream can honor, for non-Claude models on non-first-party
+// targets. A gateway forwarding a Claude model still honors Anthropic's 5m/1h
+// cache write tiers, so its markers pass through unchanged; a non-Claude model
+// on a gateway has no 5m-versus-1h write tier and keeps one cache entry per
+// session prefix, where a 5m fork interleaved with a 1h main turn would split
+// the prefix. Whether a body carries a marker is decided by the decoded member
+// walk below and never by a scan of the raw bytes: a member name written with
+// an escape spelling decodes to cache_control just the same, and only the walk
+// can see it. The portable marker keeps every other member, in order, with its
+// original bytes. A body with no markers, or markers with nothing to drop,
+// keeps its exact bytes and its parse count, as the server-tool rewrite does:
+// the walk reads only the parse the caller already holds.
 func (s *Server) portableCacheMarkers(body []byte, d *doc) ([]byte, *doc) {
 	if d == nil {
+		return body, d
+	}
+	if m, ok := requestedModel(d); ok && isAnthropicCacheTierModel(m) {
 		return body, d
 	}
 	ed := cacheMarkerEdits(d)

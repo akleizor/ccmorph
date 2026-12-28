@@ -174,3 +174,57 @@ func TestFirstPartyTargetsForwardCacheMarkersUnchanged(t *testing.T) {
 		})
 	}
 }
+
+func TestGatewayClaudeModelsKeepCacheMarkersUnchanged(t *testing.T) {
+	for _, model := range []string{
+		"claude-opus-5-5",
+		"claude-sonnet-5-5[1m]",
+		"anthropic/claude-haiku-5-5",
+		"claude-3-5-sonnet-20241022",
+		"opus",
+	} {
+		t.Run(model, func(t *testing.T) {
+			body := strings.Replace(mainTurnBody, `"model":"m"`, `"model":"`+model+`"`, 1)
+			for _, path := range []string{"/v1/messages", "/v1/messages/count_tokens"} {
+				s := NewServer("https://gateway.example")
+				if got := forwardedThrough(t, s, path, body); got != body {
+					t.Fatalf("%s changed Claude model %q cache markers on gateway:\n got %s\nwant %s", path, model, got, body)
+				}
+			}
+		})
+	}
+
+	t.Run("gateway Claude usage row records 1h lineage", func(t *testing.T) {
+		body := `{"model":"claude-opus-5-5","tools":[{"name":"t1","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral","ttl":"1h"}}],` +
+			`"messages":[{"role":"user","content":[{"type":"text","text":"probe","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}`
+		got := relayRows(t, body)
+		if len(got) != 1 {
+			t.Fatalf("got %d usage rows, want 1: %v", len(got), got)
+		}
+		var row string
+		for _, r := range got {
+			row = r
+		}
+		if _, names := lineageEntries(t, row); strings.Join(names, ",") != "t0:1h,m0.0:1h" {
+			t.Fatalf("Claude model on gateway recorded lineage %v, want [t0:1h m0.0:1h]", names)
+		}
+	})
+
+	t.Run("Claude request mapped to a non-Claude target still normalizes", func(t *testing.T) {
+		body := strings.Replace(mainTurnBody, `"model":"m"`, `"model":"claude-opus-5-5"`, 1)
+		s := NewServer("https://gateway.example")
+		routeTo(t, s, "https://gateway.example")
+		target := "gemini-4-neon"
+		s.Routes.modelMap = map[string]*string{"claude-opus-5-5": &target}
+		got := forwardedThrough(t, s, "/v1/messages", body)
+		if !strings.Contains(got, `"model":"gemini-4-neon"`) {
+			t.Fatalf("mapping did not rewrite model: %s", got)
+		}
+		if strings.Contains(got, `"ttl"`) || strings.Contains(got, `"scope"`) {
+			t.Fatalf("mapped non-Claude model kept Anthropic-only marker fields: %s", got)
+		}
+		if n := strings.Count(got, portableMarker); n != 3 {
+			t.Fatalf("%d markers portable, want 3: %s", n, got)
+		}
+	})
+}
