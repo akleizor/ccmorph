@@ -1,11 +1,9 @@
 package rc
 
 import (
-	"errors"
 	"math"
 	"os"
 	"os/user"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -226,121 +224,20 @@ func expandUserPath(p string) string {
 	if !strings.HasPrefix(p, "~") {
 		return p
 	}
-	sep := strings.IndexByte(p, '/')
-	var userPart, rest string
-	if sep < 0 {
-		userPart = p[1:]
-	} else {
-		userPart = p[1:sep]
-		rest = p[sep:]
+	userPart, rest, _ := strings.Cut(p[1:], "/")
+	if rest != "" {
+		rest = "/" + rest
 	}
 	var home string
 	if userPart == "" {
-		if env := os.Getenv("HOME"); env != "" {
-			home = env
-		} else if h, err := os.UserHomeDir(); err == nil {
-			home = h
-		}
+		home, _ = os.UserHomeDir()
 	} else if u, err := user.Lookup(userPart); err == nil {
 		home = u.HomeDir
 	}
 	if home == "" {
 		return p
 	}
-	if rest == "" {
-		return home
-	}
-	return strings.TrimRight(home, "/") + rest
-}
-
-// resolveStrictFalse mirrors Python's Path(path).resolve(strict=False):
-// resolves every symlink encountered along existing prefixes (rejecting cycles
-// past maxSymlinkHops), while normalizing remaining missing components.
-func resolveStrictFalse(path string) (string, error) {
-	if strings.ContainsRune(path, 0) {
-		return "", errors.New("embedded null byte")
-	}
-	if path == "" {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return "", err
-		}
-		path = cwd
-	}
-	var cur string
-	var rest string
-	if strings.HasPrefix(path, "/") {
-		cur = "/"
-		rest = strings.TrimLeft(path, "/")
-	} else {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return "", err
-		}
-		resolvedCwd, err := resolveStrictFalse(cwd)
-		if err != nil {
-			return "", err
-		}
-		cur = resolvedCwd
-		rest = path
-	}
-	hops := 0
-	for rest != "" {
-		var comp string
-		if i := strings.IndexByte(rest, '/'); i >= 0 {
-			comp = rest[:i]
-			rest = rest[i+1:]
-		} else {
-			comp = rest
-			rest = ""
-		}
-		switch comp {
-		case "", ".":
-			continue
-		case "..":
-			cur = filepath.Dir(cur)
-			continue
-		}
-		var next string
-		if cur == "/" {
-			next = "/" + comp
-		} else {
-			next = cur + "/" + comp
-		}
-		fi, err := os.Lstat(next)
-		if err != nil {
-			if os.IsNotExist(err) {
-				cur = next
-				continue
-			}
-			// Non-ENOENT stat errors (e.g. ENOTDIR when a non-dir parent is traversed):
-			// continue lexically unless an OS error prevents symlink inspection.
-			cur = next
-			continue
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			hops++
-			if hops > maxSymlinkHops {
-				return "", &SymlinkLoopError{Path: next}
-			}
-			target, err := os.Readlink(next)
-			if err != nil {
-				return "", err
-			}
-			if strings.HasPrefix(target, "/") {
-				cur = "/"
-				target = strings.TrimLeft(target, "/")
-			}
-			if rest == "" {
-				rest = target
-			} else if target != "" {
-				rest = target + "/" + rest
-			}
-			continue
-		}
-		cur = next
-	}
-	return cur, nil
+	return home + rest
 }
 
 // ResolveConfigPath canonicalizes a config path like Python's
@@ -351,8 +248,7 @@ func ResolveConfigPath(path string, logf func(string, ...any)) (string, bool) {
 		emitConfigLog(logf, "config: cannot resolve %q (embedded null byte)", path)
 		return "", false
 	}
-	expanded := expandUserPath(path)
-	resolved, err := resolveStrictFalse(expanded)
+	resolved, err := resolveLogicalPath(expandUserPath(path))
 	if err != nil {
 		emitConfigLog(logf, "config: cannot resolve %q (%v)", path, err)
 		return "", false
