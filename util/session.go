@@ -285,10 +285,20 @@ func privateSession(bin string, args []string, runDir string, say func(), errw i
 	// The mark lands before the record, so any record a sweep sees from this
 	// build has its mark; a mark that cannot be read leaves the record alone,
 	// which the sweep keeps while the pid lives (#218).
-	if mark, ok := ProcStartToken(cmd.Process.Pid); ok {
-		_ = os.WriteFile(filepath.Join(tmp, privateOwnerStart), []byte(mark), 0o600)
+	// Both records are published by rename: a reader either misses a record or
+	// sees its whole value, never a name that exists before the content.
+	writeRecord := func(name, value string) {
+		_ = paths.AtomicWrite(paths.WriteIn{
+			Path: filepath.Join(tmp, name),
+			Temp: "." + name + ".*",
+			Data: []byte(value),
+			Mode: 0o600,
+		})
 	}
-	_ = os.WriteFile(filepath.Join(tmp, privateOwner), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
+	if mark, ok := ProcStartToken(cmd.Process.Pid); ok {
+		writeRecord(privateOwnerStart, mark)
+	}
+	writeRecord(privateOwner, strconv.Itoa(cmd.Process.Pid))
 	done := make(chan struct{})
 	go func() {
 		for {

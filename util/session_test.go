@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/akleizor/ccmorph/profile"
@@ -101,6 +102,13 @@ func TestPrivateViewStartsUnderTheStateRunDirWhenTmpdirCannotBeWritten(t *testin
 	}
 }
 
+// waitForPrivateOwner is the stub's bounded wait for a non-empty owner record:
+// bounded so a missing owner reaches the assertion, and waiting only on the
+// owner lets a missing start mark reach the assertion that checks it.
+func waitForPrivateOwner() string {
+	return "i=0\nwhile [ ! -s \"$d/" + privateOwner + "\" ] && [ $i -lt 5000 ]; do i=$((i+1)); done\n"
+}
+
 // A live private session's view names the claude that runs from it, so the
 // stale sweep can tell it from an orphaned one however long the session runs
 // (#166): the record holds the child claude's pid, not this helper's — a
@@ -119,7 +127,7 @@ func TestPrivateViewNamesTheClaudeThatRunsFromIt(t *testing.T) {
 	// claude, then reports its own pid beside it: the two must be one process.
 	os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\n' \"$$\" > '"+out+"'\n"+
 		"d=$(dirname \"$CLAUDE_CONFIG_DIR\")\n"+
-		"i=0\nwhile [ ! -f \"$d/"+privateOwner+"\" ] && [ $i -lt 5000 ]; do i=$((i+1)); done\n"+
+		waitForPrivateOwner()+
 		"cat \"$d/"+privateOwner+"\" 2>/dev/null >> '"+out+"'\nprintf '\\n' >> '"+out+"'\n"+
 		"cat \"$d/"+privateOwnerStart+"\" 2>/dev/null >> '"+out+"'\nexit 7\n"), 0o755)
 	if rc := privateSession(script, nil, "", func() {}, &strings.Builder{}); rc != 7 {
@@ -127,6 +135,53 @@ func TestPrivateViewNamesTheClaudeThatRunsFromIt(t *testing.T) {
 	}
 	b, _ := os.ReadFile(out)
 	f := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(f) != 3 || f[0] == "" || f[0] != f[1] || f[2] == "" {
+		t.Fatalf("owner record %q, want the pid of the claude that ran and its start mark", string(b))
+	}
+}
+
+// The owner record and its start mark must stay readable to the session and
+// the stale sweep whatever umask the helper inherits: a restrictive mask must
+// not hide the record or leave a file that exists with no content.
+func TestPrivateViewOwnerRecordsSurviveMaskingUmask(t *testing.T) {
+	real := filepath.Join(t.TempDir(), "demo")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tmpRoot := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", real)
+	t.Setenv("TMPDIR", tmpRoot)
+	out := filepath.Join(t.TempDir(), "seen")
+	script := filepath.Join(t.TempDir(), "claude")
+	body := "#!/bin/sh\nprintf '%s\\n' \"$$\" > '" + out + "'\n" +
+		"d=$(dirname \"$CLAUDE_CONFIG_DIR\")\n" +
+		waitForPrivateOwner() +
+		"cat \"$d/" + privateOwner + "\" 2>/dev/null >> '" + out + "'\nprintf '\\n' >> '" + out + "'\n" +
+		"cat \"$d/" + privateOwnerStart + "\" 2>/dev/null >> '" + out + "'\nprintf '\\n' >> '" + out + "'\n" +
+		"exit 7\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := syscall.Umask(0o477)
+	defer syscall.Umask(old)
+	rc := privateSession(script, nil, "", func() {}, &strings.Builder{})
+	syscall.Umask(old)
+	if ents, err := os.ReadDir(tmpRoot); err == nil {
+		for _, e := range ents {
+			d := filepath.Join(tmpRoot, e.Name())
+			_ = os.Chmod(filepath.Join(d, filepath.Base(real)), 0o700)
+			_ = os.Chmod(d, 0o700)
+			_ = os.RemoveAll(d)
+		}
+	}
+	if err := os.Chmod(out, 0o600); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(out)
+	f := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if rc != 7 {
+		t.Fatalf("rc %d, want claude's own 7", rc)
+	}
 	if len(f) != 3 || f[0] == "" || f[0] != f[1] || f[2] == "" {
 		t.Fatalf("owner record %q, want the pid of the claude that ran and its start mark", string(b))
 	}
