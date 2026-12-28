@@ -72,7 +72,7 @@ func TestUsageStoreLockWithinRefusesABusyStore(t *testing.T) {
 	if err := os.MkdirAll(base, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	held, err := UsageStoreLock(base, true)
+	held, err := UsageStoreLockWithin(base, true, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestUsageStoreLockWithinTakesAReleasedLock(t *testing.T) {
 	if err := os.MkdirAll(base, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	held, err := UsageStoreLock(base, true)
+	held, err := UsageStoreLockWithin(base, true, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

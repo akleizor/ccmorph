@@ -42,8 +42,8 @@ ccmorph run  ------+--> personal   API key             -->  Anthropic API
 - The `claude` CLI. `ccmorph` itself is one Go binary, and `install.sh` is plain
   POSIX sh: no zsh is needed to install or run ccmorph (zsh is only what
   completes the command, see below). The installer names the command to install
-  a missing `claude` for your package manager, and stops. `python3` 3.8 or newer
-  is needed only by the optional Remote Control add-on.
+  a missing `claude` for your package manager, and stops. No Python is needed,
+  including for the optional Remote Control add-on.
 - A release ships `ccmorph-core` prebuilt for macOS and Linux (arm64, amd64).
   Installing from a clone needs Go to build it (`make shim`).
 - Optional: `cliproxyapi` for `provider` profiles
@@ -232,7 +232,7 @@ Common keys: `type`, `base_url`, `api_key`, `model`, `effort`,
 export `HTTPS_PROXY` for the command; ccmorph passes it through unchanged.
 
 The [user guide](docs/guide.md) covers every setting, gateway behavior, context
-windows and probing, switching, and state migration.
+windows and probing, switching, and profile state.
 
 ## Documentation
 

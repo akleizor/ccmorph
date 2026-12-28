@@ -109,12 +109,6 @@ func DayNames(base, first, last string) []string {
 	return days
 }
 
-// UsageStoreLock blocks on usage/.move.lock; closing the file releases it.
-// Readers share the lock, while relocation, compaction and closed-day writers exclude them.
-func UsageStoreLock(base string, exclusive bool) (*os.File, error) {
-	return usageStoreLock(base, exclusive, false)
-}
-
 // TryUsageStoreReadLock refuses a busy store instead of waiting to print a report.
 func TryUsageStoreReadLock(base string) (*os.File, error) {
 	return usageStoreLock(base, false, true)

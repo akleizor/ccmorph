@@ -153,14 +153,6 @@ func RouteKnown(fields map[string]string, model string) bool {
 	return Discovered{Values: DiscoveredValues(fields)}.RouteKnown(fields, model)
 }
 
-// SaveDiscovered merges route-bound sizes, provenance and misses, or returns
-// false if the profile no longer matches expected. An unsourced overwrite
-// retires the saved catalogue tag.
-func SaveDiscovered(profile string, values map[string]int64, expected *Identity, overwrite bool,
-	sources map[string]obj, misses map[string]string) (bool, error) {
-	return SaveDiscoveredCtx(context.Background(), profile, values, expected, overwrite, sources, misses)
-}
-
 // SaveDiscoveredCtx also bounds lock acquisition and skips writes on cancellation.
 func SaveDiscoveredCtx(ctx context.Context, profile string, values map[string]int64, expected *Identity, overwrite bool,
 	sources map[string]obj, misses map[string]string) (saved bool, err error) {

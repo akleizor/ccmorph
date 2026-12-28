@@ -1,7 +1,6 @@
 package rc
 
 import (
-	"fmt"
 	"os"
 	"sort"
 	"strings"
@@ -66,58 +65,4 @@ func DefaultAccount(stateDir string, report func(string)) (string, error) {
 		}
 	}
 	return subs[0], nil
-}
-
-// AccountResolver is a supervisor's nonfatal Claude account resolution with
-// its once-per-episode ambiguity state (GH-807, #596). The state lives on this
-// value, never in package globals, and one resolver is shared by every path
-// that resolves the account (config reload and login checks), so a given
-// candidate set produces one operator-facing Log line.
-type AccountResolver struct {
-	StateDir string
-	// Report receives damaged-profile diagnostics ("ccmorph-rc: ...", stderr
-	// in the supervisor). Nil discards them.
-	Report func(string)
-	// Log receives the once-per-episode ambiguity notice (the supervisor's
-	// log() line, stdout). Nil discards it.
-	Log func(string)
-	// QuietLogin suppresses ambiguity notices while a host-start login probe
-	// is running, without consuming the episode.
-	QuietLogin bool
-
-	ambiguous    bool
-	ambiguousKey string
-}
-
-// Name returns the one Claude account profile this run resolves against, or
-// "" when no single account can be named. One candidate is the account; zero
-// is a silent no-op; several are no account, logged once per candidate-set
-// episode (a new set is a new episode; returning to zero or one clears it).
-// It never exits the process.
-func (r *AccountResolver) Name() string {
-	accounts := AccountCandidates(r.StateDir, r.Report)
-	if len(accounts) == 1 {
-		r.ambiguous = false
-		r.ambiguousKey = ""
-		return accounts[0]
-	}
-	if len(accounts) == 0 {
-		r.ambiguous = false
-		r.ambiguousKey = ""
-		return ""
-	}
-	if r.QuietLogin {
-		return ""
-	}
-	key := strings.Join(accounts, "\x00")
-	if !r.ambiguous || key != r.ambiguousKey {
-		if r.Log != nil {
-			r.Log(fmt.Sprintf("no unique Claude account profile (%s); "+
-				"account login checks, the login refresh and inference= need exactly one",
-				strings.Join(accounts, ", ")))
-		}
-		r.ambiguous = true
-		r.ambiguousKey = key
-	}
-	return ""
 }

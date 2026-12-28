@@ -159,7 +159,6 @@ func TestAgyKeepsAnUnattributedPoolDisplayOnly(t *testing.T) {
 type agyMarkerShape struct {
 	name         string
 	descriptions []string   // one pool per entry, each with a weekly bucket
-	want         [][]string // groupWindows: models per surviving window, or nil if no pool resolves
 	display      [][]string // agyReading: models per pool's window; a nil entry is display-only
 }
 
@@ -167,18 +166,15 @@ func agyMarkerShapes() []agyMarkerShape {
 	return []agyMarkerShape{
 		{"marker-maps",
 			[]string{"Models within this group: Claude Opus 5.5"},
-			[][]string{{"claude-opus-5-5", "claude-opus-5-5-high"}},
 			[][]string{{"claude-opus-5-5", "claude-opus-5-5-high"}}},
 		{"marker-absent",
 			[]string{"Shared across the plan, whatever it serves"},
-			nil,
 			[][]string{nil}},
-		{"marker-blank-list", []string{"Models within this group: , "}, nil,
+		{"marker-blank-list", []string{"Models within this group: , "},
 			[][]string{nil}},
 		{"markerless-beside-marker",
 			[]string{"Shared across the plan, whatever it serves",
 				"Models within this group: Gemini 4 Neon, Gemini 4 Carbon"},
-			[][]string{{"gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon", "gemini-4-neon-high"}},
 			[][]string{nil, {"gemini-4-carbon", "gemini-4-carbon-high", "gemini-4-carbon-low", "gemini-4-neon", "gemini-4-neon-high"}}},
 	}
 }
@@ -228,45 +224,6 @@ func assertAgyDisplayWindows(t *testing.T, ws []Window, err error, want [][]stri
 		if !slices.Equal(w.Models, want[i]) {
 			t.Fatalf("window %d models = %v, want %v", i, w.Models, want[i])
 		}
-	}
-}
-
-func assertAgyMarkerWindows(t *testing.T, ws []Window, err error, want [][]string) {
-	t.Helper()
-	if want == nil {
-		if err == nil || err.Error() != "the plan carried no window" || len(ws) != 0 {
-			t.Fatalf("a pool that names no model must carry no window: ws=%+v err=%v", ws, err)
-		}
-		return
-	}
-	if err != nil {
-		t.Fatalf("read: %v", err)
-	}
-	if len(ws) != len(want) {
-		t.Fatalf("windows = %+v, want %d", ws, len(want))
-	}
-	for i, w := range ws {
-		if len(w.Models) == 0 {
-			t.Fatalf("window %d carries no model, which the router reads as every model: %+v", i, w)
-		}
-		if !slices.Equal(w.Models, want[i]) {
-			t.Fatalf("window %d models = %v, want %v", i, w.Models, want[i])
-		}
-	}
-}
-
-func TestGroupWindowsMarkerShapes(t *testing.T) {
-	models := util.ParseAgyModels([]byte(agyModelsReply))
-	for _, c := range agyMarkerShapes() {
-		t.Run(c.name, func(t *testing.T) {
-			remaining := 0.5
-			var groups []agyGroup
-			for _, d := range c.descriptions {
-				groups = append(groups, agyGroup{Description: d, Buckets: []agyBucket{{Window: "weekly", RemainingFraction: &remaining}}})
-			}
-			ws, err := groupWindows(groups, models)
-			assertAgyMarkerWindows(t, ws, err, c.want)
-		})
 	}
 }
 

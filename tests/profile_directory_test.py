@@ -1,4 +1,4 @@
-"""Profile-home migration moves inodes, preserves legacy access, refuses collisions."""
+"""Profile setup keeps state under the configured root and repairs plugin indexes."""
 import json
 import os
 from pathlib import Path
@@ -20,34 +20,6 @@ def run(home, state, script='ccmorph _secure', extra=None):
                           capture_output=True, timeout=HANG_TIMEOUT)
 
 
-def test_migration_preserves_inodes_symlinks_and_old_session_access(tmp_path):
-    home = tmp_path
-    state = home / '.config/ccmorph'
-    old = home / '.claude-profiles'
-    profile = old / 'demo'
-    profile.mkdir(parents=True, mode=0o700)
-    fixture = profile / 'config.json'
-    fixture.write_text('{"fixture":"synthetic-auth-state"}')
-    fixture.chmod(0o600)
-    inode = fixture.stat().st_ino
-    shared = home / '.claude/projects'
-    shared.mkdir(parents=True)
-    (profile / 'projects').symlink_to(shared, target_is_directory=True)
-    result = run(home, state)
-    assert result.returncode == 0, result.stderr
-    target = state / 'profiles'
-    assert old.is_symlink() and old.resolve() == target
-    assert (target / 'demo/config.json').stat().st_ino == inode
-    assert (target / 'demo/config.json').stat().st_mode & 0o777 == 0o600
-    assert Path(os.readlink(target / 'demo/projects')) == shared
-    # Simulate an already-running session retaining the old absolute pathname.
-    (old / 'demo/session-state').write_text('live')
-    assert (target / 'demo/session-state').read_text() == 'live'
-    before = target.stat().st_mtime_ns
-    assert run(home, state).returncode == 0
-    assert target.stat().st_mtime_ns == before
-
-
 def plugin_indexes(home, state):
     plugins = home / '.claude/plugins'
     market = plugins / 'marketplaces/example'
@@ -57,7 +29,7 @@ def plugin_indexes(home, state):
     known = {
         'example': {
             'source': {'source': 'git', 'url': 'git@example.invalid:owner/repo.git'},
-            'installLocation': str(home / '.claude-profiles/demo/plugins/marketplaces/example'),
+            'installLocation': str(state / 'profiles/demo/plugins/marketplaces/example'),
             'unknown': {'keep': True},
         },
         'external': {
@@ -81,7 +53,7 @@ def plugin_indexes(home, state):
             }],
             'missing@example': [{
                 'scope': 'user',
-                'installPath': str(home / '.claude-profiles/demo/plugins/cache/example/missing/9'),
+                'installPath': str(state / 'profiles/demo/plugins/cache/example/missing/9'),
                 'version': '9',
             }],
         },
@@ -149,62 +121,3 @@ def test_fresh_install_uses_state_profiles_without_legacy_alias(tmp_path):
     assert result.stdout.strip() == str(state / 'profiles')
     assert (state / 'profiles').is_dir()
     assert not (tmp_path / '.claude-profiles').exists()
-
-
-def test_doctor_observes_legacy_home_without_migrating(tmp_path):
-    state = tmp_path / '.config/ccmorph'
-    state.mkdir(parents=True)
-    (state / 'demo.conf').write_text('type=token\ntoken=synthetic\n')
-    old = tmp_path / '.claude-profiles'
-    profile = old / 'demo'
-    profile.mkdir(parents=True)
-    (profile / 'settings.json').write_text('{}')
-    result = run(tmp_path, state, 'ccmorph doctor demo')
-    assert str(profile) in result.stdout
-    assert old.is_dir() and not old.is_symlink()
-    assert not (state / 'profiles').exists()
-    assert not (state / '.profile-home-migration.lock').exists()
-
-
-def test_collision_refuses_without_merging_or_overwriting(tmp_path):
-    state = tmp_path / '.config/ccmorph'
-    old = tmp_path / '.claude-profiles'
-    target = state / 'profiles'
-    old.mkdir()
-    target.mkdir(parents=True)
-    (old / 'old').write_text('old')
-    (target / 'new').write_text('new')
-    result = run(tmp_path, state)
-    assert result.returncode != 0
-    assert 'nothing moved' in result.stderr
-    assert not old.is_symlink()
-    assert (old / 'old').read_text() == 'old'
-    assert (target / 'new').read_text() == 'new'
-
-
-def test_concurrent_migration_converges_on_one_directory(tmp_path):
-    from concurrent.futures import ThreadPoolExecutor
-    state = tmp_path / '.config/ccmorph'
-    old = tmp_path / '.claude-profiles'
-    old.mkdir()
-    (old / 'fixture').write_text('one')
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        results = list(pool.map(lambda _: run(tmp_path, state), range(3)))
-    assert all(r.returncode == 0 for r in results), [r.stderr for r in results]
-    assert old.is_symlink() and (state / 'profiles/fixture').read_text() == 'one'
-
-
-def test_unrelated_legacy_symlink_refused(tmp_path):
-    state = tmp_path / '.config/ccmorph'
-    other = tmp_path / 'unrelated'
-    other.mkdir()
-    old = tmp_path / '.claude-profiles'
-    old.symlink_to(other, target_is_directory=True)
-    result = run(tmp_path, state)
-    assert result.returncode != 0
-    assert Path(os.readlink(old)) == other
-    assert not (state / 'profiles').exists()
-
-
-# The two failures that need an injected syscall (a cross-device rename, a refused
-# alias) are util/util_test.go's TestMigrate*.

@@ -87,17 +87,12 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// ReadEntries reads one profile per line from stdin in the same TSV format Main
-// accepts ("name<TAB>kind<TAB>arg<TAB>extra", optional fifth field for a
-// gateway API key) and returns each Entry in input order. unread is true when a
-// gateway or budget entry carries an error without a whole spend read (nil
-// spend or unreadable receipts).
-func ReadEntries(stdin io.Reader) ([]Entry, bool) {
-	return ReadEntriesContext(context.Background(), stdin)
-}
-
-// ReadEntriesContext is ReadEntries bounded by ctx: every endpoint read,
-// gateway probe, balance check, and sign-in refresh stops when ctx ends.
+// ReadEntriesContext reads one profile per line from stdin in the same TSV
+// format Main accepts ("name<TAB>kind<TAB>arg<TAB>extra", optional fifth field
+// for a gateway API key) and returns each Entry in input order. unread is true
+// when a gateway or budget entry carries an error without a whole spend read
+// (nil spend or unreadable receipts). Every endpoint read, gateway probe,
+// balance check, and sign-in refresh stops when ctx ends.
 func ReadEntriesContext(ctx context.Context, stdin io.Reader) ([]Entry, bool) {
 	client := httpClient()
 	sc := bufio.NewScanner(stdin)

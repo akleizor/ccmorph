@@ -7,59 +7,9 @@ package cli
 // asks (#1755 acceptance criterion 3).
 
 import (
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"strings"
 	"testing"
 )
-
-// addMenuMovedDecls are the declarations the GH-1755 extraction moved from
-// add.go to add_menu.go.
-var addMenuMovedDecls = []string{"signInInputEnded", "methodAction"}
-
-// addMenuTopLevelFuncs returns the names of every top-level function declared
-// in the named source file of this package, or an error when the file cannot
-// be parsed — before the move, that is add_menu.go not existing.
-func addMenuTopLevelFuncs(path string) (map[string]bool, error) {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, path, nil, 0)
-	if err != nil {
-		return nil, err
-	}
-	names := map[string]bool{}
-	for _, d := range f.Decls {
-		if fn, ok := d.(*ast.FuncDecl); ok && fn.Recv == nil {
-			names[fn.Name.Name] = true
-		}
-	}
-	return names, nil
-}
-
-// TestAddMenuMovedDeclsLiveInAddMenu guards the placement the extraction asked
-// for: each moved helper is declared in add_menu.go and no longer in add.go.
-// The one package clause is not asserted: files with differing package clauses
-// in one directory fail to build, so this test binary compiling is the tool
-// that holds it. Before the move add_menu.go does not exist, so this test
-// fails on the pre-change tree.
-func TestAddMenuMovedDeclsLiveInAddMenu(t *testing.T) {
-	add, err := addMenuTopLevelFuncs("add.go")
-	if err != nil {
-		t.Fatalf("parse add.go: %v", err)
-	}
-	menu, err := addMenuTopLevelFuncs("add_menu.go")
-	if err != nil {
-		t.Fatalf("parse add_menu.go: %v", err)
-	}
-	for _, name := range addMenuMovedDecls {
-		if !menu[name] {
-			t.Errorf("%s is not declared in add_menu.go", name)
-		}
-		if add[name] {
-			t.Errorf("%s is still declared in add.go", name)
-		}
-	}
-}
 
 // TestMethodActionAnswers pins every sign-in menu answer methodAction accepts:
 // the three fixed rows first by number and by each spelling, provider numbers,

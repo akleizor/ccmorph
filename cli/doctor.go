@@ -26,8 +26,7 @@ var authStatusDeadline = 10 * time.Second
 
 // doctorVerb is `ccmorph doctor [--verbose] [profile|-i]` and
 // `ccmorph doctor check <profile> <model> [--json]`. Plain doctor is read-only,
-// so it runs before the state dirs are secured and falls back to a
-// not-yet-migrated ~/.claude-profiles.
+// so it runs before the state dirs are secured.
 func (l *launcher) doctorVerb(args []string) int {
 	if len(args) > 0 && args[0] == "check" {
 		if !l.secureDirs(false) {
@@ -51,10 +50,6 @@ func (l *launcher) doctorVerb(args []string) int {
 	args = rest
 	if len(args) > 1 {
 		return l.extraArg("doctor", args[1])
-	}
-	legacy := filepath.Join(paths.Home(), ".claude-profiles")
-	if !paths.Lexists(l.profileDirs) && paths.IsDir(legacy) && !paths.IsSymlink(legacy) {
-		l.profileDirs = legacy
 	}
 	name := ""
 	if len(args) == 1 {

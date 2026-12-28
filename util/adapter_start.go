@@ -92,51 +92,11 @@ func stopChild(child *os.Process, died <-chan struct{}) {
 	}
 }
 
-// PrivateAdapter runs `<core> adapter <profile> --auto [--model m] --parent-pid <pid>`
-// for a single launch (used when a test replaces ccmorph-core with a script double).
-func PrivateAdapter(core, profile, model string, parentPID int, logPath string, errw io.Writer) (pid int, port string, native, refused bool, stop func(), ok bool) {
-	if parentPID <= 0 {
-		parentPID = os.Getpid()
-	}
-	var out strings.Builder
-	var child *os.Process
-	var died <-chan struct{}
-	code := spawnAdapterProcess(core, profile, model, []string{"--parent-pid", strconv.Itoa(parentPID)},
-		false, logPath, &out, errw, nil, &child, &died)
-	for _, line := range strings.Split(out.String(), "\n") {
-		k, v, _ := strings.Cut(line, "=")
-		switch {
-		case line == Refused:
-			refused = true
-		case k == "PID":
-			pid, _ = strconv.Atoi(v)
-		case k == "PORT":
-			port = v
-		case line == "NATIVE=1":
-			native = true
-		}
-	}
-	if code != 0 {
-		return pid, "", false, refused, nil, false
-	}
-	if native {
-		stopChild(child, died)
-		return pid, "", true, false, nil, true
-	}
-	return pid, port, false, false, func() { stopChild(child, died) }, true
-}
-
 // AdapterFiles returns any leftover shared-adapter state files under root for
 // name (from pre-daemon installs), so `rm` and `mv` remove or rename them too.
 func AdapterFiles(root, name string) []string {
 	files, _ := filepath.Glob(filepath.Join(root, "."+name+".adapter.*"))
 	return files
-}
-
-// spawnAdapter starts `<core> adapter <profile> --auto [--model m] <lifetime>`
-// and waits for its first readiness line, as adapterStart's doc says.
-func spawnAdapter(core, profile, model string, lifetime []string, detach bool, logPath string, out, errw io.Writer) int {
-	return spawnAdapterProcess(core, profile, model, lifetime, detach, logPath, out, errw, nil, nil, nil)
 }
 
 func spawnAdapterProcess(core, profile, model string, lifetime []string, detach bool, logPath string, out, errw io.Writer,

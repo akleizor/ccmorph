@@ -142,19 +142,6 @@ func daemonSocketPath(stateDir string) string {
 	return filepath.Join("/tmp", "ccmd-"+tag+".sock")
 }
 
-// isScriptFile reports whether path begins with a #! shebang (used to honour
-// shell-script test doubles installed in place of libexec/ccmorph-core).
-func isScriptFile(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	var hdr [2]byte
-	n, _ := f.Read(hdr[:])
-	return n == 2 && hdr[0] == '#' && hdr[1] == '!'
-}
-
 type evictGate struct {
 	timer *time.Timer
 	gen   uint64
@@ -1066,16 +1053,8 @@ func ensureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
 	return "", fmt.Errorf("daemon did not become ready within %ds (see %s)", int(daemonStartTimeout.Seconds()), logPath)
 }
 
-// acquireAdapterLease acquires a gateway route lease from the single daemon,
-// falling back to a private per-launch adapter only when core is a `#!` script
-// test double.
+// acquireAdapterLease acquires a gateway route lease from the single daemon.
 func acquireAdapterLease(core, stateDir, profileDirs, profileName, model, role string, launcherPID int, errw io.Writer) (*daemonLease, bool) {
-	if isScriptFile(core) {
-		_ = os.MkdirAll(daemonRunDir(stateDir), 0o700)
-		logPath := daemonLogPath(stateDir)
-		pid, port, native, refused, stop, ok := util.PrivateAdapter(core, profileName, model, launcherPID, logPath, errw)
-		return &daemonLease{PID: pid, Port: port, Native: native, Refused: refused, Log: logPath, closeFn: stop}, ok
-	}
 	return acquireDaemonLease(core, stateDir, profileDirs, profileName, model, role, launcherPID, errw)
 }
 

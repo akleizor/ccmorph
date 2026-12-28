@@ -1,6 +1,7 @@
 package ctxwindow
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -60,7 +61,7 @@ func TestSnapshotRefusesWhatTheLaunchRefuses(t *testing.T) {
 	if snap == nil || snap.ID == nil || len(snap.Fields) != 0 {
 		t.Fatalf("snapshot = %+v, want a pinned identity and no fields", snap)
 	}
-	if _, err := SaveDiscovered("a", one("m", 300000), ProfileIdentity("a"), false, nil, nil); err == nil {
+	if _, err := SaveDiscoveredCtx(context.Background(), "a", one("m", 300000), profileIdentityForTest("a"), false, nil, nil); err == nil {
 		t.Fatal("a discovery write went ahead on a refused conf")
 	}
 	if read(t, e.a) != text {

@@ -271,11 +271,6 @@ func refusalText(raw []byte) string {
 	return detail
 }
 
-// postJSON returns the parsed response object, or nil on any failure.
-func postJSON(u string, body map[string]any, headers map[string]string) map[string]any {
-	return postJSONContext(context.Background(), u, body, headers)
-}
-
 func postJSONContext(ctx context.Context, u string, body map[string]any, headers map[string]string) map[string]any {
 	resp, err := doContext(ctx, probeClient(), "POST", u, body, headers, probeTimeout)
 	if err != nil {

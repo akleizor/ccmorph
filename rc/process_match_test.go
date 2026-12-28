@@ -219,7 +219,7 @@ func TestAdapterOwnershipMatchesExecutableAndArgv(t *testing.T) {
 		{
 			name: "all value flags accepted",
 			exe:  core,
-			argv: []string{core, "adapter", profile, "--shared", "base", "--model", "m",
+			argv: []string{core, "adapter", profile, "--model", "m",
 				"--inbound-token-file", "tok", "--ensure-config", "cfg", "--ensure-port", "80",
 				"--ensure-identity", "id", "--port", "1234", "--print-config", "--auto",
 				"--parent-pid", edgeArg},
@@ -238,7 +238,7 @@ func TestAdapterOwnershipMatchesExecutableAndArgv(t *testing.T) {
 		{
 			name:    "equals spellings for value and boolean flags",
 			exe:     core,
-			argv:    []string{core, "adapter", "--shared=base", "--model=m", "--ensure-port=80", "--port=1234", "--auto=true", profile, "--parent-pid=" + edgeArg},
+			argv:    []string{core, "adapter", "--model=m", "--ensure-port=80", "--port=1234", "--auto=true", profile, "--parent-pid=" + edgeArg},
 			profile: profile,
 			edge:    edge,
 			want:    true,

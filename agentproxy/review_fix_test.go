@@ -58,10 +58,8 @@ func TestNoProxyExemptsATargetAndAFailureIsAnAPIError(t *testing.T) {
 	upURL, _ := url.Parse(up.URL)
 	t.Setenv("NO_PROXY", "gw.invalid")
 	p, c := proxyWithPick(t, "http://gw.invalid:1/gw", upURL)
-	if err := LeavePick(p.Dir, "s1", "do it", Pick{Word: "ds"}); err != nil {
-		t.Fatal(err)
-	}
-	resp, err := c.Do(inferenceReq(t, "a1", "s1", `{"model":"m","messages":[{"role":"user","content":"do it"}]}`))
+	marked := stagePick(t, p.Dir, "s1", "do it", Pick{Word: "ds"})
+	resp, err := c.Do(inferenceReq(t, "a1", "s1", `{"model":"m","messages":[{"role":"user","content":`+quote(marked)+`}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,10 +89,8 @@ func TestAnUnreadableBodyOnAPickedAgentAnswers502(t *testing.T) {
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits <- r.URL.Path }))
 	t.Cleanup(gw.Close)
 	p, c := proxyWithPick(t, gw.URL, nil)
-	if err := LeavePick(p.Dir, "s1", "do it", Pick{Word: "ds"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Claim(p.Dir, "s1", "a1", []byte(`{"messages":[{"role":"user","content":"do it"}]}`), time.Now()); !err {
+	marked := stagePick(t, p.Dir, "s1", "do it", Pick{Word: "ds"})
+	if _, err := Claim(p.Dir, "s1", "a1", []byte(`{"messages":[{"role":"user","content":`+quote(marked)+`}]}`), time.Now()); !err {
 		t.Fatal("claim failed")
 	}
 	req := inferenceReq(t, "a1", "s1", "not gzip at all")
@@ -281,9 +277,7 @@ func TestTheLeafIsReissuedNearExpiry(t *testing.T) {
 
 func TestPicksInADirWithGlobMetacharacters(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "a[b]*c")
-	if err := LeavePick(dir, "s1", "p", Pick{Word: "ds"}); err != nil {
-		t.Fatal(err)
-	}
+	stagePick(t, dir, "s1", "p", Pick{Word: "ds"})
 	if !HasPending(dir, "s1") {
 		t.Fatal("HasPending missed a pick in a dir holding glob metacharacters")
 	}
@@ -298,16 +292,14 @@ func TestParallelFirstRequestsOfOneAgentAllTakeItsPick(t *testing.T) {
 	p, c := proxyWithPick(t, gw.URL, nil)
 	for i := 0; i < 15; i++ {
 		agent := "a" + itoa(i)
-		if err := LeavePick(p.Dir, "s1", "do "+agent, Pick{Word: "ds"}); err != nil {
-			t.Fatal(err)
-		}
+		marked := stagePick(t, p.Dir, "s1", "do "+agent, Pick{Word: "ds"})
 		var wg sync.WaitGroup
 		missed := make(chan string, 2)
 		for j := 0; j < 2; j++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				resp, err := c.Do(inferenceReq(t, agent, "s1", `{"messages":[{"role":"user","content":"do `+agent+`"}]}`))
+				resp, err := c.Do(inferenceReq(t, agent, "s1", `{"messages":[{"role":"user","content":`+quote(marked)+`}]}`))
 				if err != nil {
 					missed <- err.Error()
 					return
@@ -342,10 +334,8 @@ func TestPickModelIsResolvedThroughTiers(t *testing.T) {
 // the pick's model is not forced onto the route.
 func TestALostEndpointPickDoesNotForceItsModelOnTheRoute(t *testing.T) {
 	r := newEdgeRig(t, nil)
-	if err := LeavePick(r.e.AgentsDir(), "s1", "Fix parse()", Pick{Word: "ghost", Model: "kimi-k3"}); err != nil {
-		t.Fatal(err)
-	}
-	r.post(t, msgs, "s1", "a1", "claude-opus-5-5", "Fix parse()")
+	marked := stagePick(t, r.e.AgentsDir(), "s1", "Fix parse()", Pick{Word: "ghost", Model: "kimi-k3"})
+	r.post(t, msgs, "s1", "a1", "claude-opus-5-5", marked)
 	g := r.expect(t, r.route, "the route")
 	if g.body["model"] == "kimi-k3" {
 		t.Fatalf("the lost endpoint's model was forced: %v", g.body["model"])

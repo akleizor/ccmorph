@@ -1,9 +1,6 @@
 package cli
 
 import (
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"net/url"
 	"os"
 	"os/exec"
@@ -14,7 +11,6 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
-	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // A Bash command in the session runs with the env the session had before the
@@ -76,6 +72,7 @@ func gatewayHopFixture(t *testing.T) (*launcher, *agentHop, string) {
 	if err := os.WriteFile(core, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	startScriptDaemon(t, state, profiles, bin)
 	l := &launcher{dir: state, profileDirs: profiles, libexec: bin}
 	h := &agentHop{targets: map[string]*target{}}
 	t.Cleanup(h.stop)
@@ -110,17 +107,6 @@ func (c *idleClock) last(t *testing.T) idleArm {
 	return c.arms[len(c.arms)-1]
 }
 
-func waitGone(pid int) bool {
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if proc.Probe(pid) == proc.Gone {
-			return true
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	return proc.Probe(pid) == proc.Gone
-}
-
 func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	l, h, _ := gatewayHopFixture(t)
 	clk := &idleClock{now: time.Unix(1000, 0)}
@@ -138,10 +124,10 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 		h.mu.Unlock()
 		t.Fatalf("first resolve: adapters=%d targets=%d", len(h.adapters), len(h.targets))
 	}
-	firstPID := h.adapters[0].PID
+	firstLease := h.adapters[0]
 	h.mu.Unlock()
-	if proc.Probe(firstPID) != proc.Alive {
-		t.Fatal("the subagent adapter is not alive while the request is active")
+	if firstLease.Dead() {
+		t.Fatal("the subagent adapter lease is dead while the request is active")
 	}
 	t1.Release()
 	if got := clk.last(t); got.d != idleFor {
@@ -167,7 +153,7 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	cached := h.targets["gw"] != nil
 	nHold := len(h.adapters)
 	h.mu.Unlock()
-	if !cached || nHold != 1 || proc.Probe(firstPID) != proc.Alive {
+	if !cached || nHold != 1 || firstLease.Dead() {
 		t.Fatalf("released before the idle period elapsed: cached=%v adapters=%d", cached, nHold)
 	}
 
@@ -180,8 +166,8 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	if cached || nHold != 0 {
 		t.Fatalf("idle release left state: cached=%v adapters=%d", cached, nHold)
 	}
-	if !waitGone(firstPID) {
-		t.Fatalf("released adapter %d still runs", firstPID)
+	if !firstLease.Dead() {
+		t.Fatal("released adapter lease is still alive")
 	}
 
 	// The next request transparently resolves again and acquires a fresh adapter.
@@ -191,13 +177,13 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	}
 	h.mu.Lock()
 	reacquired := len(h.adapters) == 1 && h.targets["gw"] != nil
-	newPID := 0
+	var newLease *daemonLease
 	if len(h.adapters) == 1 {
-		newPID = h.adapters[0].PID
+		newLease = h.adapters[0]
 	}
 	h.mu.Unlock()
-	if !reacquired || newPID == firstPID || proc.Probe(newPID) != proc.Alive {
-		t.Fatalf("re-acquisition did not start a fresh adapter: reacquired=%v pid=%d old=%d", reacquired, newPID, firstPID)
+	if !reacquired || newLease == firstLease || newLease.Dead() {
+		t.Fatalf("re-acquisition did not hold a fresh lease: reacquired=%v port=%q old=%q", reacquired, newLease.Port, firstLease.Port)
 	}
 	t3.Release()
 }
@@ -215,7 +201,7 @@ func TestAnActiveSubagentAdapterIsNotReleasedWhileInFlight(t *testing.T) {
 		t.Fatalf("first resolve: %v", err)
 	}
 	h.mu.Lock()
-	pid := h.adapters[0].PID
+	lease := h.adapters[0]
 	h.mu.Unlock()
 	t1.Release()
 
@@ -242,7 +228,7 @@ func TestAnActiveSubagentAdapterIsNotReleasedWhileInFlight(t *testing.T) {
 	stillCached := h.targets["gw"] == target
 	stillHeld := !target.released && len(h.adapters) == 1
 	h.mu.Unlock()
-	if !stillCached || !stillHeld || proc.Probe(pid) != proc.Alive {
+	if !stillCached || !stillHeld || lease.Dead() {
 		t.Fatalf("idle timer released an in-flight target: cached=%v held=%v", stillCached, stillHeld)
 	}
 
@@ -258,7 +244,7 @@ func TestAnActiveSubagentAdapterIsNotReleasedWhileInFlight(t *testing.T) {
 	stillCached = h.targets["gw"] != nil
 	nHold = len(h.adapters)
 	h.mu.Unlock()
-	if stillCached || nHold != 0 || !waitGone(pid) {
+	if stillCached || nHold != 0 || !lease.Dead() {
 		t.Fatalf("after drain and idle window: cached=%v adapters=%d", stillCached, nHold)
 	}
 }
@@ -275,7 +261,7 @@ func TestSessionExitReleasesAdapterWithPendingIdleTimer(t *testing.T) {
 		t.Fatalf("resolve: %v", err)
 	}
 	h.mu.Lock()
-	pid := h.adapters[0].PID
+	lease := h.adapters[0]
 	h.mu.Unlock()
 	tg.Release()
 	pending := clk.last(t)
@@ -290,8 +276,8 @@ func TestSessionExitReleasesAdapterWithPendingIdleTimer(t *testing.T) {
 	if nAdapters != 0 || nBridges != 0 || !released {
 		t.Fatalf("stop left holds: adapters=%d bridges=%d released=%v", nAdapters, nBridges, released)
 	}
-	if !waitGone(pid) {
-		t.Fatalf("adapter %d still runs after stop", pid)
+	if !lease.Dead() {
+		t.Fatal("adapter lease is still alive after stop")
 	}
 	// A timer that fired after stop must not touch the stopped hop.
 	clk.now = clk.now.Add(idleFor)
@@ -302,86 +288,6 @@ func TestSessionExitReleasesAdapterWithPendingIdleTimer(t *testing.T) {
 	h.mu.Unlock()
 	if len(clk.arms) != before || afterE != e || afterAdapters != 0 {
 		t.Fatalf("stale idle callback changed stopped hop: arms %d->%d target=%v adapters=%d", before, len(clk.arms), afterE == e, afterAdapters)
-	}
-}
-
-// Ending a target's idle hold is one step: idleGen++ reads an already-fired
-// callback stale, and the pending timer is stopped and forgotten. A lifecycle
-// path (stop, rearm, idle release, eviction) that stops the timer without
-// bumping the generation — or bumps it while leaving the timer armed — lets a
-// stale callback release a live target's hold. All four paths repeated the
-// idiom by hand, so one drifting copy was enough; the idiom now lives only in
-// cancelIdleLocked, and this gate reads the package's sources so the four
-// copies cannot return (#1627).
-func TestIdleHoldEndsOnlyThroughItsLifecycleHelper(t *testing.T) {
-	t.Parallel()
-	fset := token.NewFileSet()
-	paths, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var helper *ast.FuncDecl
-	var files []*ast.File
-	for _, path := range paths {
-		if strings.HasSuffix(path, "_test.go") {
-			continue
-		}
-		file, err := parser.ParseFile(fset, path, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		files = append(files, file)
-		for _, d := range file.Decls {
-			if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == "cancelIdleLocked" {
-				helper = fn
-			}
-		}
-	}
-	if helper == nil {
-		t.Fatal("no cancelIdleLocked in package cli: ending the idle hold is duplicated across the lifecycle paths, where one drifted copy releases a live target's hold; fix: move idleGen++ and the timer stop/clear into cancelIdleLocked and call it from every path (#1627)")
-	}
-	// token.Pos runs across every file in the FileSet, so this window names
-	// the helper itself and no same-numbered line of another file.
-	lo, hi := helper.Pos(), helper.End()
-	stops, bumps := 0, 0
-	for _, file := range files {
-		ast.Inspect(file, func(n ast.Node) bool {
-			if n == nil {
-				return true
-			}
-			inside := n.Pos() >= lo && n.Pos() < hi
-			switch x := n.(type) {
-			case *ast.CallExpr:
-				sel, ok := x.Fun.(*ast.SelectorExpr)
-				if !ok || sel.Sel.Name != "Stop" {
-					return true
-				}
-				if recv, ok := sel.X.(*ast.SelectorExpr); !ok || recv.Sel.Name != "idleTimer" {
-					return true
-				}
-				stops++
-				if !inside {
-					t.Errorf("%s stops an idle timer outside cancelIdleLocked; end the idle hold by calling cancelIdleLocked instead (#1627)", fset.Position(x.Pos()))
-				}
-			case *ast.IncDecStmt:
-				if sel, ok := x.X.(*ast.SelectorExpr); !ok || sel.Sel.Name != "idleGen" {
-					return true
-				}
-				bumps++
-				if !inside {
-					t.Errorf("%s bumps idleGen outside cancelIdleLocked; invalidating a fired callback without stopping its timer (or the reverse) leaves a stale callback that releases a live target — end the hold with cancelIdleLocked instead (#1627)", fset.Position(x.Pos()))
-				}
-			}
-			return true
-		})
-	}
-	// The scan passes vacuously if the helper's own halves go missing: both
-	// must still be inside it, or nothing ends the hold at all.
-	if stops == 0 {
-		t.Fatal("cancelIdleLocked stops no timer: ending the idle hold must stop and clear the pending timer (#1627)")
-	}
-	if bumps == 0 {
-		t.Fatal("cancelIdleLocked bumps no idleGen: ending the idle hold must read an already-fired callback stale (#1627)")
 	}
 }
 

@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/akleizor/ccmorph/ordjson"
@@ -101,17 +100,6 @@ func TestUnwireStatuslineKeepsOthers(t *testing.T) {
 	}
 }
 
-func migrateFixture(t *testing.T) (legacy, target string) {
-	root := t.TempDir()
-	legacy = filepath.Join(root, ".claude-profiles")
-	target = filepath.Join(root, ".config", "ccmorph", "profiles")
-	if err := os.Mkdir(legacy, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(filepath.Join(legacy, "fixture"), []byte("untouched"), 0o600)
-	return
-}
-
 // pickerFile is a .claude.json in profile p's home under a fresh profiles dir:
 // the picker's rewrite takes the profile's live lock beside that dir (#861).
 func pickerFile(t *testing.T) (profiles, path string) {
@@ -134,42 +122,6 @@ func TestPickerRewriteKeepsTheUsersKeyOrder(t *testing.T) {
 	got, _ := os.ReadFile(path)
 	if want := "{\n  \"zeta\": 1.0,\n  \"alpha\": {\n    \"y\": 1,\n    \"b\": 2\n  },\n  \"mid\": true\n}"; string(got) != want {
 		t.Fatalf("got %q want %q", got, want)
-	}
-}
-
-func TestMigrateRefusesACrossDeviceMoveWithoutCopying(t *testing.T) {
-	legacy, target := migrateFixture(t)
-	old := rename
-	rename = func(string, string) error { return &os.LinkError{Op: "rename", Err: syscall.EXDEV} }
-	defer func() { rename = old }()
-	if _, err := MigrateProfileHome(legacy, target); err == nil {
-		t.Fatal("a cross-device move must fail")
-	}
-	if b, _ := os.ReadFile(filepath.Join(legacy, "fixture")); string(b) != "untouched" {
-		t.Fatal("legacy home must stay")
-	}
-	if _, err := os.Stat(target); err == nil {
-		t.Fatal("nothing may be copied")
-	}
-}
-
-func TestMigrateRestoresTheOriginalWhenTheAliasFails(t *testing.T) {
-	legacy, target := migrateFixture(t)
-	old := symlink
-	symlink = func(string, string) error { return errors.New("simulated alias failure") }
-	defer func() { symlink = old }()
-	if _, err := MigrateProfileHome(legacy, target); err == nil {
-		t.Fatal("a failed alias must fail the migration")
-	}
-	fi, err := os.Lstat(legacy)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
-		t.Fatal("the original directory must be back, not a link")
-	}
-	if b, _ := os.ReadFile(filepath.Join(legacy, "fixture")); string(b) != "untouched" {
-		t.Fatal("content lost")
-	}
-	if _, err := os.Stat(target); err == nil {
-		t.Fatal("the moved copy must be gone")
 	}
 }
 

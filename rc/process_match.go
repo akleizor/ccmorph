@@ -172,7 +172,7 @@ func parseAdapterArgs(args []string) (profile string, parentPID int, ok bool) {
 				return "", 0, false
 			}
 			parentPID = n
-		case "--shared", "--model", "--ensure-config", "--ensure-identity":
+		case "--model", "--ensure-config", "--ensure-identity":
 			if _, vok := value(); !vok {
 				return "", 0, false
 			}

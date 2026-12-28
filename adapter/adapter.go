@@ -20,8 +20,7 @@
 // passes, then stays in the foreground supervising the translator. Anything else
 // goes to stderr. It exits non-zero without printing PORT if it cannot serve. It
 // terminates the translator and removes the rendered config when signalled or
-// when --parent-pid disappears, or, with --shared <base>, when no session holds
-// the users file <base>.users any more (one adapter per key, util.AcquireAdapter).
+// when --parent-pid disappears.
 package adapter
 
 import (
@@ -260,7 +259,6 @@ func mustJSON(v any) string {
 type cliArgs struct {
 	profile        string
 	parentPID      int
-	shared         string // the shared-adapter base: lives while any session holds its users file
 	printConfig    bool
 	auto           bool
 	model          string
@@ -278,7 +276,7 @@ type cliArgs struct {
 	probeFailed bool // --print-config only: classify failed, rows are the cache's (GH-592)
 }
 
-const usage = "usage: ccmorph-adapter [-h] [--parent-pid PARENT_PID] [--shared BASE] [--print-config] [--auto]\n" +
+const usage = "usage: ccmorph-adapter [-h] [--parent-pid PARENT_PID] [--print-config] [--auto]\n" +
 	"                       [--model MODEL] [--inbound-token | --inbound-token-file FILE]\n" +
 	"                       [--port PORT] profile\n"
 
@@ -323,8 +321,6 @@ func parseArgs(argv []string) *cliArgs {
 		switch name {
 		case "--parent-pid":
 			a.parentPID = number()
-		case "--shared":
-			a.shared = value()
 		case "--print-config":
 			a.printConfig = true
 		case "--auto":
@@ -699,7 +695,7 @@ func Main(argv []string) int {
 		return 1
 	}
 	a.budget = budget
-	if budget != nil && (!a.auto || a.printConfig || a.shared != "" || a.ensureConfig != "") {
+	if budget != nil && (!a.auto || a.printConfig || a.ensureConfig != "") {
 		fmt.Println("EXIT=a guarded adapter requires a private automatic launch; reconcile the allowance and resume to change models or routes")
 		return 1
 	}

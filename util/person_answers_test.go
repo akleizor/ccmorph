@@ -321,7 +321,7 @@ func TestSeedPersonAnswersDefersWhileALiveSessionHoldsTheLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	restore := paths.SetLockWait(0)
+	restore := setLockWait(0)
 	defer restore()
 
 	gaps, err := SeedPersonAnswers(profiles, "target", folder)
@@ -365,7 +365,7 @@ func TestSeedPersonAnswersWithoutTheLiveLockLeavesTheAnswersForLater(t *testing.
 		t.Fatal(err)
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	restore := paths.SetLockWait(0)
+	restore := setLockWait(0)
 	defer restore()
 
 	gaps, err := SeedPersonAnswers(profiles, "target", folder)

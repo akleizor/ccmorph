@@ -3,7 +3,6 @@ package agentproxy
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -253,24 +251,6 @@ type pickRecord struct {
 	Len int `json:"len,omitempty"`
 }
 
-func marshalPick(prompt string, p Pick) []byte {
-	if p.Strict || p.ForkPrefix > 0 {
-		b, _ := json.Marshal(pickRecord{
-			Pick: p,
-			Len:  len(strings.TrimSpace(prompt)),
-		})
-		return b
-	}
-	b, _ := json.Marshal(map[string]string{"word": p.Word, "model": p.Model})
-	return b
-}
-
-// PromptKey names a pending pick: sha256 of the stripped prompt.
-func PromptKey(prompt string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(prompt)))
-	return hex.EncodeToString(sum[:])
-}
-
 // pendingDir is where session's unanswered picks wait; false when session cannot
 // be one file-name part.
 func pendingDir(dir, session string) (string, bool) {
@@ -278,21 +258,6 @@ func pendingDir(dir, session string) (string, bool) {
 		return "", false
 	}
 	return filepath.Join(dir, "pending", session), true
-}
-
-// LeavePick leaves pick in dir for the agent whose prompt this is, in its
-// session's folder: two sessions sending one prompt leave two picks, and no pick
-// can overwrite another session's.
-func LeavePick(dir, session, prompt string, p Pick) error {
-	folder, ok := pendingDir(dir, session)
-	if !ok {
-		return errors.New("no session id for the pick")
-	}
-	if err := os.MkdirAll(folder, 0o700); err != nil {
-		return err
-	}
-	b := marshalPick(prompt, p)
-	return paths.AtomicWrite(paths.WriteIn{Path: filepath.Join(folder, PromptKey(prompt)+".json"), Temp: ".pick.*.tmp", Data: b, NoChmod: true})
 }
 
 func readPickRecord(path string) (pickRecord, bool) {
@@ -384,106 +349,10 @@ func messageTexts(raw json.RawMessage) []string {
 	return nil
 }
 
-type wrappedCandidate struct {
-	text       string
-	boundaries []int // candidate prompt start offsets: 0, after '\n', after ": "
-}
-
-func newWrappedCandidate(raw string) wrappedCandidate {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return wrappedCandidate{}
-	}
-	b := []int{0}
-	add := func(pos int) {
-		if pos > b[len(b)-1] && pos < len(s) {
-			b = append(b, pos)
-		}
-	}
-	for i := 1; i < len(s); i++ {
-		if s[i-1] == '\n' || (i >= 2 && s[i-2] == ':' && s[i-1] == ' ') {
-			j := i
-			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
-				j++
-			}
-			add(j)
-		}
-	}
-	return wrappedCandidate{text: s, boundaries: b}
-}
-
-// matches reports whether c contains a prompt of byte length pickLen whose
-// SHA-256 equals stem at either the suffix or a precomputed prompt boundary.
-func (c wrappedCandidate) matches(pickLen int, stem string) bool {
-	if pickLen <= 0 || len(c.text) <= pickLen {
-		return false
-	}
-	limit := len(c.text) - pickLen
-	if PromptKey(c.text[limit:]) == stem {
-		return true
-	}
-	for _, i := range c.boundaries {
-		if i >= limit {
-			break
-		}
-		if PromptKey(c.text[i:i+pickLen]) == stem {
-			if strings.HasPrefix(c.text[i+pickLen:], "\n\n[ccmorph-pin:") {
-				continue
-			}
-			return true
-		}
-	}
-	return false
-}
-
-func claimWrapped(folder string, lastTexts []string, claim func(string) (Pick, bool)) (Pick, bool) {
-	entries, err := os.ReadDir(folder)
-	if err != nil || len(entries) == 0 {
-		return Pick{}, false
-	}
-	var cands []wrappedCandidate
-	for _, t := range lastTexts {
-		if c := newWrappedCandidate(t); c.text != "" {
-			cands = append(cands, c)
-		}
-	}
-	type pendingItem struct {
-		path string
-		stem string
-		rec  pickRecord
-	}
-	var items []pendingItem
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasSuffix(name, ".json") || strings.HasPrefix(name, "pin-") {
-			continue
-		}
-		path := filepath.Join(folder, name)
-		rec, ok := readPickRecord(path)
-		if !ok || !rec.Strict || rec.Len <= 0 {
-			continue
-		}
-		items = append(items, pendingItem{path: path, stem: strings.TrimSuffix(name, ".json"), rec: rec})
-	}
-	sort.Slice(items, func(i, j int) bool { return items[i].rec.Len > items[j].rec.Len })
-	for _, item := range items {
-		for _, c := range cands {
-			if c.matches(item.rec.Len, item.stem) {
-				if pick, ok := claim(item.path); ok {
-					return pick, true
-				}
-				break
-			}
-		}
-	}
-	return Pick{}, false
-}
-
 // Claim binds agent to the pick its prompt names in ITS session's folder, read
 // from the first message of a fresh subagent or the last message of a forked
-// subagent (whose earlier messages carry the parent's history). Marker-keyed
-// strict picks (`[ccmorph-pin:<16-hex>]`) are matched exclusively by marker ID
-// and never fall through to prompt-hash or wrapped matching.
+// subagent (whose earlier messages carry the parent's history). Picks are
+// matched exclusively by their strict marker ID (`[ccmorph-pin:<16-hex>]`).
 func Claim(dir, session, agent string, body []byte, now time.Time) (Pick, bool) {
 	folder, ok := pendingDir(dir, session)
 	if !ok || !agentID.MatchString(agent) {
@@ -532,21 +401,6 @@ func Claim(dir, session, agent string, body []byte, now time.Time) (Pick, bool) 
 	// Marker-keyed strict picks are matched exclusively by their unique marker ID.
 	if markerID, hasMarker := findMarkerInTexts(texts); hasMarker {
 		return claimPath(filepath.Join(folder, "pin-"+markerID+".json"))
-	}
-
-	for _, t := range texts {
-		if strings.TrimSpace(t) == "" {
-			continue
-		}
-		if pick, ok := claimPath(filepath.Join(folder, PromptKey(t)+".json")); ok {
-			return pick, true
-		}
-	}
-	// A fork subagent may wrap the caller's prompt in boilerplate inside a
-	// single text block of the last message. Scan legacy strict prompt-hash picks
-	// longest-first so a shorter prefix cannot shadow a longer prompt.
-	if forkPrefix > 0 {
-		return claimWrapped(folder, texts, claimPath)
 	}
 	return Pick{}, false
 }

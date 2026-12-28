@@ -10,7 +10,6 @@ import (
 
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
-	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // signInStatus asks Claude Code whether it holds a sign-in for the profile's
@@ -84,19 +83,6 @@ func (l *launcher) doctorClaude() bool {
 func (l *launcher) doctorEnvironment() int {
 	failed := 0
 	l.status("OK", "ccmorph: "+l.version)
-	if paths.Lexists(filepath.Join(l.dir, "rc-hosts")) {
-		v, ok := util.RCInterpreter()
-		switch {
-		case ok:
-			l.status("OK", "remote control interpreter: "+v)
-		case v != "":
-			l.status("FAIL", "remote control interpreter: "+v+" (need 3.8 or newer)")
-			failed = 1
-		default:
-			l.status("FAIL", "remote control interpreter: not found (need 3.8 or newer)")
-			failed = 1
-		}
-	}
 	if !l.doctorClaude() {
 		failed = 1
 	}

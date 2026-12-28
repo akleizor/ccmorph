@@ -299,12 +299,20 @@ def run_pty(command, env, exchanges=(), size=(24, 100), library=CCMORPH):
 
 # Stop a launch at the adapter boundary: a core whose `adapter` reports the model
 # it was asked for as its refusal (the launch prints it on stderr) and fails, all
-# else the real core.
-ADAPTER_BOUNDARY = r'''mkdir -p "$HOME/core"
+# else the real core. Launches ask the daemon for a lease, so `daemon` routes to
+# the fake daemon with that adapter double.
+ADAPTER_BOUNDARY = f'''mkdir -p "$HOME/core"
 real="$_CCMORPH_LIBEXEC_DIR/ccmorph-core"
+printf '%s\n' '#!/bin/sh' \
+  'm=; p=; for a in "$@"; do [ "$p" = --model ] && m=$a; p=$a; done; printf "EXIT=SELECTED=<%s>\n" "$m"; exit 1' \
+  > "$HOME/core/adapter-double"
+chmod +x "$HOME/core/adapter-double"
 printf '%s\n' '#!/bin/sh' "real='$real'" \
-  'if [ "$1" = adapter ]; then m=; p=; for a in "$@"; do [ "$p" = --model ] && m=$a; p=$a; done; printf "EXIT=SELECTED=<%s>\n" "$m"; exit 1; fi' \
-  'exec "$real" "$@"' > "$HOME/core/ccmorph-core"
+  'case "$1" in' \
+  '  adapter) shift; exec "$HOME/core/adapter-double" "$@" ;;' \
+  '  daemon) shift; CCMORPH_FAKE_ADAPTER="$HOME/core/adapter-double" exec "{sys.executable}" "{ROOT / 'tests/fake_daemon.py'}" "$@" ;;' \
+  '  *) exec "$real" "$@" ;;' \
+  'esac' > "$HOME/core/ccmorph-core"
 chmod +x "$HOME/core/ccmorph-core"
 mkdir -p "$HOME/bin"
 # The command is bin/ccmorph beside libexec, as every install has it: under

@@ -155,10 +155,7 @@ func IsOurEdge(argv []string, route string) bool {
 		argv = argv[1:]
 	case "ccmorph-rc":
 	default:
-		if !strings.HasPrefix(filepath.Base(argv[0]), "python") || filepath.Base(argv[1]) != "ccmorph-rc" {
-			return false
-		}
-		argv = argv[1:]
+		return false
 	}
 	a, err := ParseLauncherArgs(argv[1:])
 	return err == nil && a.Edge && !a.Switch && a.Unswitch == "" && a.Route == route

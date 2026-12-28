@@ -129,7 +129,7 @@ func TestKeyApprovalKeepsASavedApprovalWhileTheProfileIsInUse(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-			restore := paths.SetLockWait(0)
+			restore := setLockWait(0)
 			defer restore()
 
 			if l.keyApproval("gw", gh299Key) {
@@ -155,7 +155,7 @@ func TestKeyApprovalKeepsASavedApprovalTheFileRefuses(t *testing.T) {
 	if err := util.SaveApproval(l.profileDirs, "gw", gh299Key); err != nil {
 		t.Fatal(err)
 	}
-	restore := paths.SetLockWait(0)
+	restore := setLockWait(0)
 	defer restore()
 
 	if l.keyApproval("gw", gh299Key) {

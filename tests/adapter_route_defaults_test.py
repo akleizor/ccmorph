@@ -347,7 +347,9 @@ def _gh433_record(launch, row, case):
     home = str(launch.home)
 
     def scrub(text):
-        return text.replace(home, '$HOME')
+        text = text.replace(home, '$HOME')
+        text = re.sub(r'agent-proxy\.\d+', 'agent-proxy.<pid>', text)
+        return re.sub(r'127\.0\.0\.1:\d+', '127.0.0.1:<port>', text)
 
     env = {}
     for line in (launch.home / 'launch_env.txt').read_text().splitlines():
@@ -425,7 +427,7 @@ def test_a_killed_launch_leaves_no_adapter_stub_behind(launch):
 
     The launcher's EXIT trap is the only thing that stops the stub, and a
     SIGKILL skips it (issues #385/#386); like the real adapter, the stub must
-    die once no session holds the adapter it was started as (--shared).
+    die once no session holds the adapter it was started as.
     """
     # Hold the launch open so the stub is up when the launcher is killed.
     (launch.home / 'bin' / 'claude').write_text('#!/bin/sh\nsleep 5\n')

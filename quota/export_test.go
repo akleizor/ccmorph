@@ -122,7 +122,7 @@ func TestTaskSpendUSDPreservesUsageStoreBusySentinel(t *testing.T) {
 	if err := os.MkdirAll(store, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	lock, err := paths.UsageStoreLock(store, true)
+	lock, err := paths.UsageStoreLockWithin(store, true, 10*time.Second)
 	if err != nil {
 		t.Fatalf("acquire exclusive store lock: %v", err)
 	}

@@ -35,7 +35,7 @@ func TestMaterializeUnderTheLiveLockKeepsThePolicyAndTheLayer(t *testing.T) {
 	if err := syscall.Flock(int(held.Fd()), syscall.LOCK_SH); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(paths.SetLockWait(0))
+	t.Cleanup(setLockWait(0))
 	code, stderr := f.run("materialize")
 	if code != 0 {
 		t.Fatalf("materialize under a live session: %d %s", code, stderr)
@@ -49,7 +49,7 @@ func TestMaterializeUnderTheLiveLockKeepsThePolicyAndTheLayer(t *testing.T) {
 }
 
 func TestTakeLiveLockSkipsASecondSharedHolder(t *testing.T) {
-	t.Cleanup(paths.SetLockWait(time.Second))
+	t.Cleanup(setLockWait(time.Second))
 	profile := filepath.Join(t.TempDir(), "profiles", "p")
 	lock := liveLockFor(profile)
 	held := openSharedLive(t, lock)
@@ -81,7 +81,7 @@ func TestTakeLiveLockSkipsASecondSharedHolder(t *testing.T) {
 }
 
 func TestTakeLiveLockWithoutAHolderWaits(t *testing.T) {
-	t.Cleanup(paths.SetLockWait(time.Second))
+	t.Cleanup(setLockWait(time.Second))
 	profile := filepath.Join(t.TempDir(), "profiles", "p")
 	other := openSharedLive(t, liveLockFor(profile))
 	fd := int(other.Fd())

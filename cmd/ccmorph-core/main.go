@@ -4,7 +4,6 @@ package main
 
 import (
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -75,9 +74,6 @@ var commands = map[string]func(args []string){
 // imports both and is where the two meet (ADR 0001).
 func init() {
 	util.Register(agentproxy.RCVerbs)
-	util.Register(map[string]func([]string, io.Reader, io.Writer, io.Writer) int{
-		"local-proxy": cli.LocalProxyVerb,
-	})
 }
 
 func usage() string {

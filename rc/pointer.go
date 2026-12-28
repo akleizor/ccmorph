@@ -1,7 +1,6 @@
 package rc
 
 import (
-	"encoding/json"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -104,55 +103,6 @@ func KeepHost(accountDir, folder string, rcArgs []string, now func() time.Time) 
 	return AtomicWrite(dst, ordjson.Marshal(obj, false), AtomicWriteOptions{
 		MkdirMode: PrivateDirMode,
 	})
-}
-
-// SavedEnv returns the non-empty string environmentId from folder's saved
-// .claude/rc-host.json, or "" when missing, unreadable, non-string, or
-// malformed.
-func SavedEnv(folder string) string {
-	if folder == "" {
-		return ""
-	}
-	raw, err := ReadRecordBytes(SavedHostPath(folder), 0)
-	if err != nil {
-		return ""
-	}
-	return extractEnvironmentID(raw)
-}
-
-// PointerEnv returns the non-empty environmentId named by a readable bridge
-// pointer younger than ttl, or "" for every reason to prefer the saved row:
-// absent, expired (>= ttl), non-regular, unreadable, or malformed (#1202).
-func PointerEnv(pointerPath string, ttl time.Duration, now time.Time) string {
-	if pointerPath == "" {
-		return ""
-	}
-	if now.IsZero() {
-		now = time.Now()
-	}
-	f, info, err := paths.OpenRegular(pointerPath)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	if now.Sub(info.ModTime()) >= ttl {
-		return ""
-	}
-	raw, err := readBounded(f, info, pointerPath, 0)
-	if err != nil {
-		return ""
-	}
-	return extractEnvironmentID(raw)
-}
-
-func extractEnvironmentID(raw []byte) string {
-	var doc struct {
-		EnvironmentID string `json:"environmentId"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return ""
-	}
-	return doc.EnvironmentID
 }
 
 func sanitizePointerSlug(resolved string) string {

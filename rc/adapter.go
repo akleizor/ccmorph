@@ -70,8 +70,6 @@ type AdapterURL struct {
 	PID int
 }
 
-func (u AdapterURL) String() string { return u.URL }
-
 // AdapterUpstream is the upstream selected for a route: either a provider's
 // direct endpoint (Direct true, PID zero) or a freshly started adapter.
 type AdapterUpstream struct {

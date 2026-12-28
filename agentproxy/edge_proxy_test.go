@@ -4,16 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -516,16 +512,14 @@ func TestAnAccountTurnReadsARoutePinnedTierBackToTheAccountsModel(t *testing.T) 
 func TestAPickedSubagentIsServedByItsPick(t *testing.T) {
 	r := newEdgeRig(t, nil)
 	r.word(t, "account")
-	if err := LeavePick(r.e.AgentsDir(), "s1", "Fix parse()", Pick{Word: "route", Model: "kimi-k3"}); err != nil {
-		t.Fatal(err)
-	}
+	marked := stagePick(t, r.e.AgentsDir(), "s1", "Fix parse()", Pick{Word: "route", Model: "kimi-k3"})
 	r.post(t, msgs, "s1", "", "claude-opus-5-5", "Fix parse()") // the main thread: its word, never the pick
 	if g := r.expect(t, r.first, "the account"); g.body["model"] != "claude-opus-5-5" {
 		t.Fatal(g.body)
 	}
 	r.post(t, msgs, "s2", "b1", "claude-opus-5-5", "Fix parse()") // another session's agent: never the pick
 	r.expect(t, r.first, "the account")
-	r.post(t, msgs, "s1", "a1", "claude-opus-5-5", "Fix parse()") // the subagent: claimed, routed
+	r.post(t, msgs, "s1", "a1", "claude-opus-5-5", marked) // the subagent: claimed, routed
 	g := r.expect(t, r.route, "the route")
 	if g.key != "route-key" || g.body["model"] != "kimi-k3" || strings.Contains(g.auth, "ACCOUNT") {
 		t.Fatalf("%+v", g)
@@ -548,10 +542,8 @@ func TestAPickedSubagentIsServedByItsPick(t *testing.T) {
 func TestStrictEdgePickNeverFallsBackToBaseRoute(t *testing.T) {
 	r := newEdgeRig(t, nil)
 	r.word(t, "route")
-	if err := LeavePick(r.e.AgentsDir(), "s1", "Strict task", Pick{Word: "missing-gw", Model: "gemini-4-carbon", Strict: true}); err != nil {
-		t.Fatal(err)
-	}
-	code, _ := r.post(t, msgs, "s1", "strict-edge-1", "claude-opus-5-5", "Strict task")
+	marked := stagePick(t, r.e.AgentsDir(), "s1", "Strict task", Pick{Word: "missing-gw", Model: "gemini-4-carbon", Strict: true})
+	code, _ := r.post(t, msgs, "s1", "strict-edge-1", "claude-opus-5-5", marked)
 	if code != http.StatusBadGateway {
 		t.Fatalf("strict pick with missing endpoint answered %d, want 502", code)
 	}
@@ -763,48 +755,6 @@ func TestARequestNeverTakesAnotherEdgesHandoff(t *testing.T) {
 	}
 }
 
-// The CA of the proxy this one replaces is adopted, so sessions that trust its
-// certificate keep trusting the edge across the change.
-func TestTheEdgeAdoptsTheCAOfTheProxyItReplaces(t *testing.T) {
-	key, _ := rsa.GenerateKey(rand.Reader, 2048)
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), Subject: pkix.Name{CommonName: "mitmproxy"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().AddDate(10, 0, 0),
-		KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true}
-	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	pk8, err := x509.MarshalPKCS8PrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk8})
-	legacy := filepath.Join(t.TempDir(), "mitmproxy-ca.pem")
-	write(t, legacy, append(append([]byte{}, keyPEM...), certPEM...))
-	dir := filepath.Join(t.TempDir(), "edge-ca")
-	ca, err := LoadEdgeCA(dir, legacy, t.Logf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(ca.PEM, certPEM) {
-		t.Fatal("the legacy certificate was not adopted")
-	}
-	leaf, err := ca.Leaf("api.anthropic.com")
-	if err != nil {
-		t.Fatal(err)
-	}
-	c, _ := x509.ParseCertificate(leaf.Certificate[0])
-	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM(certPEM)
-	if _, err := c.Verify(x509.VerifyOptions{DNSName: "api.anthropic.com", Roots: pool}); err != nil {
-		t.Fatalf("a session trusting the old certificate rejects the new proxy: %v", err)
-	}
-	if again, err := LoadEdgeCA(dir, "", t.Logf); err != nil || !bytes.Equal(again.PEM, certPEM) {
-		t.Fatalf("the adopted CA was not kept: %v", err)
-	}
-	if ca2, err := LoadEdgeCA(filepath.Join(t.TempDir(), "fresh"), filepath.Join(t.TempDir(), "none"), t.Logf); err != nil || ca2 == nil {
-		t.Fatalf("no legacy CA: %v", err) // makes its own
-	}
-}
-
 // edge-proxy as a process: reads its key and deletes the file, serves, follows
 // its edge, says what it holds and takes it back when it ends.
 func TestEdgeProxyAsAProcess(t *testing.T) {
@@ -994,10 +944,8 @@ func TestEdgeCrossProducerForkStripsParentThinkingAndRejectsUnresolvedBareTier(t
 	<-rig.route
 
 	// Fork pinned to first-party account with explicit concrete model.
-	if err := LeavePick(rig.e.AgentsDir(), "s1", "Review diff", Pick{Word: "account", Model: "claude-fable-5-2", Strict: true}); err != nil {
-		t.Fatal(err)
-	}
-	turn1 := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"parent prompt"},{"role":"assistant","content":[{"type":"thinking","thinking":"gw","signature":"opaque-foreign-sig"},{"type":"redacted_thinking","data":"xyz"},{"type":"text","text":"ok"}]},{"role":"user","content":"STOP.\nDirective: Review diff"}]}`)
+	reviewMarked := stagePick(t, rig.e.AgentsDir(), "s1", "Review diff", Pick{Word: "account", Model: "claude-fable-5-2", Strict: true})
+	turn1 := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"parent prompt"},{"role":"assistant","content":[{"type":"thinking","thinking":"gw","signature":"opaque-foreign-sig"},{"type":"redacted_thinking","data":"xyz"},{"type":"text","text":"ok"}]},{"role":"user","content":"STOP.\nDirective: ` + jsonEscapedContent(reviewMarked) + `"}]}`)
 	if status, _ := rig.send(t, "/v1/messages", "s1", "fork-edge-1", turn1, nil); status != http.StatusOK {
 		t.Fatalf("fork turn 1 status = %d", status)
 	}
@@ -1006,7 +954,7 @@ func TestEdgeCrossProducerForkStripsParentThinkingAndRejectsUnresolvedBareTier(t
 		t.Fatalf("edge fork turn 1 leaked foreign thinking to first party: %s", got1.raw)
 	}
 
-	turn2 := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"parent prompt"},{"role":"assistant","content":[{"type":"thinking","thinking":"gw","signature":"opaque-foreign-sig"},{"type":"text","text":"ok"}]},{"role":"user","content":"STOP.\nDirective: Review diff"},{"role":"assistant","content":[{"type":"thinking","thinking":"fable","signature":"fable-own-sig"},{"type":"text","text":"done"}]},{"role":"user","content":"tool result"}]}`)
+	turn2 := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"parent prompt"},{"role":"assistant","content":[{"type":"thinking","thinking":"gw","signature":"opaque-foreign-sig"},{"type":"text","text":"ok"}]},{"role":"user","content":"STOP.\nDirective: ` + jsonEscapedContent(reviewMarked) + `"},{"role":"assistant","content":[{"type":"thinking","thinking":"fable","signature":"fable-own-sig"},{"type":"text","text":"done"}]},{"role":"user","content":"tool result"}]}`)
 	if status, _ := rig.send(t, "/v1/messages", "s1", "fork-edge-1", turn2, nil); status != http.StatusOK {
 		t.Fatalf("fork turn 2 status = %d", status)
 	}
@@ -1019,10 +967,8 @@ func TestEdgeCrossProducerForkStripsParentThinkingAndRejectsUnresolvedBareTier(t
 	}
 
 	// Bare tier alias on account without account-tiers.json: matching family passes, mismatching fails 502.
-	if err := LeavePick(rig.e.AgentsDir(), "s1", "Sonnet match", Pick{Word: "account", Model: "sonnet", Strict: true}); err != nil {
-		t.Fatal(err)
-	}
-	if status, _ := rig.post(t, "/v1/messages", "s1", "tier-ok", "claude-sonnet-5-5", "Sonnet match"); status != http.StatusOK {
+	matchMarked := stagePick(t, rig.e.AgentsDir(), "s1", "Sonnet match", Pick{Word: "account", Model: "sonnet", Strict: true})
+	if status, _ := rig.post(t, "/v1/messages", "s1", "tier-ok", "claude-sonnet-5-5", matchMarked); status != http.StatusOK {
 		t.Fatalf("matching family bare tier should succeed, got %d", status)
 	}
 	gotTier := <-rig.first
@@ -1030,10 +976,8 @@ func TestEdgeCrossProducerForkStripsParentThinkingAndRejectsUnresolvedBareTier(t
 		t.Fatalf("bare tier rewrote matching claude-sonnet-5-5: %s", gotTier.raw)
 	}
 
-	if err := LeavePick(rig.e.AgentsDir(), "s1", "Sonnet mismatch", Pick{Word: "account", Model: "sonnet", Strict: true}); err != nil {
-		t.Fatal(err)
-	}
-	if status, _ := rig.post(t, "/v1/messages", "s1", "tier-bad", "claude-opus-5-5", "Sonnet mismatch"); status != http.StatusBadGateway {
+	mismatchMarked := stagePick(t, rig.e.AgentsDir(), "s1", "Sonnet mismatch", Pick{Word: "account", Model: "sonnet", Strict: true})
+	if status, _ := rig.post(t, "/v1/messages", "s1", "tier-bad", "claude-opus-5-5", mismatchMarked); status != http.StatusBadGateway {
 		t.Fatalf("unresolvable bare tier on strict pick should 502, got %d", status)
 	}
 

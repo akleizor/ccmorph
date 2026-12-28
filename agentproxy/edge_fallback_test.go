@@ -602,10 +602,8 @@ func TestStrictEdgePick429DoesNotFallBackToRoute(t *testing.T) {
 	})
 	rig.word(t, "route")
 
-	if err := LeavePick(rig.e.AgentsDir(), "s1", "Explicit carbon check", Pick{Word: "agy", Model: "gemini-4-carbon", Strict: true}); err != nil {
-		t.Fatal(err)
-	}
-	code, hdr := rig.post(t, "/v1/messages", "s1", "strict-429-1", "claude-opus-5-5", "Explicit carbon check")
+	marked := stagePick(t, rig.e.AgentsDir(), "s1", "Explicit carbon check", Pick{Word: "agy", Model: "gemini-4-carbon", Strict: true})
+	code, hdr := rig.post(t, "/v1/messages", "s1", "strict-429-1", "claude-opus-5-5", marked)
 	if code != http.StatusTooManyRequests {
 		t.Fatalf("strict pick 429: got %d, want 429", code)
 	}
@@ -718,10 +716,8 @@ func TestEdgeSwitchedProfileBalanceExhaustedFallsBackProfileWide(t *testing.T) {
 			// Turn 4: strict pick on balance error never falls back, keeps full body,
 			// and stamps X-Should-Retry: false so the SDK does not retry loops.
 			fail.Store(true)
-			if err := LeavePick(rig.e.AgentsDir(), "cse_strict", "strict balance", Pick{Word: "gw", Model: "gw-opus", Strict: true}); err != nil {
-				t.Fatal(err)
-			}
-			code, hdr := rig.post(t, "/v1/messages", "cse_strict", "strict-bal-1", "claude-opus-5-5", "strict balance")
+			marked := stagePick(t, rig.e.AgentsDir(), "cse_strict", "strict balance", Pick{Word: "gw", Model: "gw-opus", Strict: true})
+			code, hdr := rig.post(t, "/v1/messages", "cse_strict", "strict-bal-1", "claude-opus-5-5", marked)
 			if code != tc.status {
 				t.Fatalf("strict pick: got %d, want %d", code, tc.status)
 			}

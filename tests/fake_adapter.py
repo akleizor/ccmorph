@@ -32,6 +32,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 
 # The tail every long-lived fake ends with: read the --parent-pid it was started
 # with, then serve until that pid is gone, the way `check_parent` does.
@@ -46,9 +47,17 @@ CLAIM = Path(__file__).with_name('fake_adapter_claim.sh').read_text()
 LOOP = 'while :; do'
 
 
-# When the fake stands in for ccmorph-core, every subcommand but `adapter` is the
-# real one: the launcher also runs model-window and settings-compose through it.
-CORE_DISPATCH = ('case "$1" in adapter) shift ;; *) exec "' + str(Path(__file__).resolve().parents[1] / 'libexec/ccmorph-core') + '" "$@" ;; esac\n')
+# When the fake stands in for ccmorph-core, `adapter` runs this script as an
+# adapter, `daemon` is the fake daemon that hands out leases, and every other
+# subcommand is the real one: the launcher also runs model-window and
+# settings-compose through it.
+_FAKE_DAEMON = Path(__file__).with_name('fake_daemon.py')
+_REAL_CORE = Path(__file__).resolve().parents[1] / 'libexec/ccmorph-core'
+CORE_DISPATCH = ('case "$1" in\n'
+                 '  adapter) shift ;;\n'
+                 f'  daemon) shift; CCMORPH_FAKE_ADAPTER="$0" exec "{sys.executable}" "{_FAKE_DAEMON}" "$@" ;;\n'
+                 f'  *) exec "{_REAL_CORE}" "$@" ;;\n'
+                 'esac\n')
 
 
 def script(ready_line: str, core: bool = False) -> str:

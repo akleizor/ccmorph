@@ -5,25 +5,9 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 )
-
-var pythonName = regexp.MustCompile(`(?i)^python(?:\d+(?:\.\d+)*)?$`)
-
-func execIndex(args []string) int {
-	if len(args) == 0 {
-		return -1
-	}
-	if pythonName.MatchString(filepath.Base(args[0])) {
-		if len(args) > 1 {
-			return 1
-		}
-		return -1
-	}
-	return 0
-}
 
 // runningAdapter is "<pid>\t<holder>:<name>,..." for the profile's running adapter,
 // "" when there is none, and __UNKNOWN__ when the process table cannot be read.
@@ -74,17 +58,18 @@ func adapterChildren(t map[int]psRow, pid int, readArgv func(int) ([]string, boo
 		if !ok {
 			continue
 		}
-		if ci := execIndex(argv); ci >= 0 {
-			base := filepath.Base(argv[ci])
-			if isLauncherComm(base) {
-				if ci+1 < len(argv) && argv[ci+1] == "translator" {
-					children = append(children, fmt.Sprintf("%d:translator", cpid))
-				}
-				continue
-			}
-			children = append(children, fmt.Sprintf("%d:%s", cpid, base))
-			shimChild = true
+		if len(argv) == 0 {
+			continue
 		}
+		base := filepath.Base(argv[0])
+		if isLauncherComm(base) {
+			if len(argv) > 1 && argv[1] == "translator" {
+				children = append(children, fmt.Sprintf("%d:translator", cpid))
+			}
+			continue
+		}
+		children = append(children, fmt.Sprintf("%d:%s", cpid, base))
+		shimChild = true
 	}
 	// The stock shim is served inside the adapter process, not spawned (only
 	// a CCMORPH_SHIM_HOOKS build runs as a child): with no such

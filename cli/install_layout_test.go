@@ -43,34 +43,15 @@ func installTestFiles(t *testing.T, dir string) []string {
 
 func TestInstallLayoutRoots(t *testing.T) {
 	base := t.TempDir()
-	realSource := filepath.Join(base, "real-source")
-	installTestWrite(t, filepath.Join(realSource, "install.sh"), "#!/bin/sh\n", 0o755)
-	if err := os.Symlink(realSource, filepath.Join(base, "source-alias")); err != nil {
-		t.Fatal(err)
-	}
-	scriptAlias := filepath.Join(base, "source-alias", "install.sh")
-	if err := os.Symlink(scriptAlias, filepath.Join(base, "install-link")); err != nil {
-		t.Fatal(err)
-	}
-	t.Chdir(base)
 	home := filepath.Join(base, "home with space")
 	xdg := filepath.Join(base, "xdg-root")
 
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", xdg)
 	t.Setenv("CCMORPH_STATE_DIR", filepath.Join(base, "state-only"))
-	layout, err := ResolveInstallLayout(filepath.Join(base, "install-link"))
+	layout, err := installDestinationRoots()
 	if err != nil {
-		t.Fatalf("ResolveInstallLayout: %v", err)
-	}
-	if want := paths.Resolve(realSource); layout.SourceRoot != want {
-		t.Fatalf("SourceRoot = %q, want %q", layout.SourceRoot, want)
-	}
-	if got, want := InstallSourceRoot("./source-alias/install.sh"), paths.Resolve(realSource); got != want {
-		t.Fatalf("relative script SourceRoot = %q, want %q", got, want)
-	}
-	if got, want := InstallSourceRoot(scriptAlias), paths.Resolve(realSource); got != want {
-		t.Fatalf("symlinked script SourceRoot = %q, want %q", got, want)
+		t.Fatalf("installDestinationRoots: %v", err)
 	}
 	if want := xdg + "/ccmorph"; layout.ConfigRoot != want {
 		t.Fatalf("ConfigRoot = %q, want %q", layout.ConfigRoot, want)
@@ -93,11 +74,8 @@ func TestInstallLayoutRoots(t *testing.T) {
 	}
 
 	t.Setenv("HOME", "")
-	if _, err := ResolveInstallLayout(filepath.Join(base, "install-link")); err == nil || !strings.Contains(err.Error(), "cannot resolve the config directory") {
+	if _, err := installDestinationRoots(); err == nil || !strings.Contains(err.Error(), "cannot resolve the config directory") {
 		t.Fatalf("unset HOME/XDG_CONFIG_HOME error = %v, want refusal", err)
-	}
-	if _, err := ResolveInstallLayout(""); err == nil || !strings.Contains(err.Error(), "no installer path") {
-		t.Fatalf("empty installer path error = %v, want refusal", err)
 	}
 
 	t.Setenv("XDG_CONFIG_HOME", xdg)
@@ -105,11 +83,11 @@ func TestInstallLayoutRoots(t *testing.T) {
 	if err := os.Unsetenv("HOME"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ResolveInstallLayout(filepath.Join(base, "install-link")); err == nil || !strings.Contains(err.Error(), "cannot resolve the bin directory") {
+	if _, err := installDestinationRoots(); err == nil || !strings.Contains(err.Error(), "cannot resolve the bin directory") {
 		t.Fatalf("XDG set with unset HOME error = %v, want bin refusal", err)
 	}
 	if _, ok := os.LookupEnv("HOME"); ok {
-		t.Fatal("ResolveInstallLayout resolved HOME from the account home and re-exported it")
+		t.Fatal("installDestinationRoots resolved HOME from the account home and re-exported it")
 	}
 	if got := InstallBinRoot(); got != "" {
 		t.Fatalf("InstallBinRoot with HOME unset = %q, want empty", got)
@@ -209,17 +187,17 @@ func TestInstallPlatformArtifact(t *testing.T) {
 		libexec := filepath.Join(src, "libexec")
 		hostCore := filepath.Join(libexec, "ccmorph-core-"+runtime.GOOS+"-"+runtime.GOARCH)
 		installTestWrite(t, hostCore, "core\n", 0o755)
-		if got, err := InstallCoreArtifactHost(src); err != nil || got != hostCore {
+		if got, err := InstallCoreArtifact(src, runtime.GOOS, runtime.GOARCH); err != nil || got != hostCore {
 			t.Fatalf("host core = %q, %v; want %q", got, err, hostCore)
 		}
 		plainDriver := filepath.Join(libexec, "ccmorph-driver-agy")
 		installTestWrite(t, plainDriver, "driver\n", 0o755)
-		if got := InstallDriverArtifactHost(src); got != plainDriver {
+		if got := InstallDriverArtifact(src, runtime.GOOS, runtime.GOARCH); got != plainDriver {
 			t.Fatalf("host plain driver = %q, want %q", got, plainDriver)
 		}
 		hostDriver := filepath.Join(libexec, "ccmorph-driver-agy-"+runtime.GOOS+"-"+runtime.GOARCH)
 		installTestWrite(t, hostDriver, "driver platform\n", 0o755)
-		if got := InstallDriverArtifactHost(src); got != hostDriver {
+		if got := InstallDriverArtifact(src, runtime.GOOS, runtime.GOARCH); got != hostDriver {
 			t.Fatalf("host platform driver = %q, want %q", got, hostDriver)
 		}
 		if err := os.Remove(hostDriver); err != nil {
@@ -228,7 +206,7 @@ func TestInstallPlatformArtifact(t *testing.T) {
 		if err := os.Remove(plainDriver); err != nil {
 			t.Fatal(err)
 		}
-		if got := InstallDriverArtifactHost(src); got != "" {
+		if got := InstallDriverArtifact(src, runtime.GOOS, runtime.GOARCH); got != "" {
 			t.Fatalf("missing driver = %q, want empty", got)
 		}
 	})
@@ -268,9 +246,9 @@ func TestInstallManifestAndPriorSnapshot(t *testing.T) {
 		if strings.Contains(text, "EXECUTABLES=") || strings.Contains(text, "DATA_FILES=") {
 			t.Fatal("install.sh still carries a shell manifest list; Go owns the allowlist")
 		}
-		got := InstallManifest()
+		got := installManifest
 		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("InstallManifest() = %#v, want %#v", got, want)
+			t.Fatalf("installManifest = %#v, want %#v", got, want)
 		}
 		seen := make(map[string]bool)
 		for _, entry := range got {
@@ -285,13 +263,9 @@ func TestInstallManifestAndPriorSnapshot(t *testing.T) {
 		if seen["bin/ccmorph"] || seen["libexec/ccmorph-core"] {
 			t.Fatalf("manifest includes a linked or artifact binary: %#v", got)
 		}
-		got[0].Rel = "mutated"
-		if InstallManifest()[0].Rel != "install.sh" {
-			t.Fatal("InstallManifest returned shared storage")
-		}
 	})
 
-	t.Run("prior version and fallback", func(t *testing.T) {
+	t.Run("prior version", func(t *testing.T) {
 		cfg := t.TempDir()
 		if got := InstallPriorVersion(cfg); got != "" {
 			t.Fatalf("empty config version = %q, want empty", got)
@@ -301,26 +275,20 @@ func TestInstallManifestAndPriorSnapshot(t *testing.T) {
 		if got := InstallPriorVersion(cfg); got != "1.2.3" {
 			t.Fatalf("core version = %q, want 1.2.3", got)
 		}
-		script := filepath.Join(cfg, "lib", "ccmorph.sh")
-		installTestWrite(t, script, "#!/bin/sh\n# header\n_CCMORPH_VERSION=\"0.5.0\"\n_CCMORPH_VERSION=\"0.4.0\"\n", 0o644)
 		installTestWrite(t, core, "#!/bin/sh\nprintf 'ccmorph 9.9.9\\n'\nexit 1\n", 0o755)
-		if got := InstallPriorVersion(cfg); got != "0.5.0" {
-			t.Fatalf("failed core fallback = %q, want 0.5.0", got)
+		if got := InstallPriorVersion(cfg); got != "" {
+			t.Fatalf("failed core version = %q, want empty", got)
 		}
 		installTestWrite(t, core, "#!/bin/sh\nprintf 'ccmorph \\n'\n", 0o755)
-		if got := InstallPriorVersion(cfg); got != "0.5.0" {
-			t.Fatalf("empty version fallback = %q, want 0.5.0", got)
+		if got := InstallPriorVersion(cfg); got != "" {
+			t.Fatalf("empty core version = %q, want empty", got)
 		}
 		installTestWrite(t, core, "#!/bin/sh\nprintf 'ccmorph 8.8.8\\n'\n", 0o755)
 		if err := os.Chmod(core, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if got := InstallPriorVersion(cfg); got != "0.5.0" {
-			t.Fatalf("non-executable core fallback = %q, want 0.5.0", got)
-		}
-		installTestWrite(t, script, "_CCMORPH_VERSION_OTHER=1\n", 0o644)
 		if got := InstallPriorVersion(cfg); got != "" {
-			t.Fatalf("script without version = %q, want empty", got)
+			t.Fatalf("non-executable core version = %q, want empty", got)
 		}
 	})
 

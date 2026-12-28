@@ -135,11 +135,9 @@ SLIM_19_PROC_RENAMES = {
     "proctable_other.go": "proc_table_other.go",
     "proctable_other_test.go": "proc_table_other_test.go",
     "proctable_test.go": "proc_table_test.go",
-    "proctable_complete_test.go": "proc_table_complete_test.go",
 }
 
 SLIM_19_CITATION_FILES = (
-    "tests/go_helper_dedup_test.py",
     "docs/ARCHITECTURE.md",
     "docs/entropy-progress.md",
     "rc/profile.go",

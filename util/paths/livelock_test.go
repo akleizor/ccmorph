@@ -66,7 +66,7 @@ func TestTakeLiveNeverLocksThroughALink(t *testing.T) {
 
 // A holder past the wait is ErrLiveHeld, and the waiting callback ran once.
 func TestTakeLiveReportsAHolderPastTheWait(t *testing.T) {
-	t.Cleanup(SetLockWait(0))
+	t.Cleanup(setLockWait(0))
 	path := liveFixture(t)
 	holder, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -83,7 +83,7 @@ func TestTakeLiveReportsAHolderPastTheWait(t *testing.T) {
 }
 
 func TestFlockWithinRetriesInterruptedFlock(t *testing.T) {
-	t.Cleanup(SetLockWait(0))
+	t.Cleanup(setLockWait(0))
 	path := liveFixture(t)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {

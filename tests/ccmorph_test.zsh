@@ -12159,6 +12159,10 @@ install_model_window() {
     "exec '$REPO_ROOT/libexec/ccmorph-core' \"\$sub\" \"\$@\"" \
     > "$HOME/.config/ccmorph/libexec/ccmorph-core"
   chmod +x "$HOME/.config/ccmorph/libexec/ccmorph-core"
+  printf '%s\n' '#!/bin/sh' \
+    'CCMORPH_FAKE_ADAPTER="$(dirname "$0")/ccmorph-core" exec python3 "'"$SCRIPT_DIR"'/fake_daemon.py" "$@"' \
+    > "$HOME/.config/ccmorph/libexec/daemon"
+  chmod +x "$HOME/.config/ccmorph/libexec/daemon"
 }
 
 test_picker_without_a_registry_offers_rows() {

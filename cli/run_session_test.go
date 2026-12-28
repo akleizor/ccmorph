@@ -8,109 +8,12 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
-
-// movedDecls are the declarations the GH-1691 extraction moved from run.go to
-// run_session.go. Methods carry their receiver type as a prefix because
-// run.go keeps many other launcher methods.
-var movedDecls = []string{
-	"readEndedSession", "readEndedTranscript", "transcriptStore", "resolveExisting",
-	"underAny", "launcher.resumeHint", "launcher.sessionFile", "launcher.resumeModel",
-	"launcher.resumePermissionMode", "launcher.carrySession",
-	"launcher.sanitizeForeignThinkingFor", "launcher.carrySessionFor",
-	"sanitizeForeignThinkingJSONL", "stripForeignThinkingLine",
-}
-
-// fileTopLevel parses one source file of this package and returns its top-level
-// function/method names (methods keyed as "Recv.name"), or an error when the
-// file cannot be parsed — before the move that is run_session.go not existing.
-func fileTopLevel(path string) (funcs map[string]bool, exported []string, err error) {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, path, nil, 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	funcs = map[string]bool{}
-	for _, d := range f.Decls {
-		switch d := d.(type) {
-		case *ast.FuncDecl:
-			name := d.Name.Name
-			if d.Recv != nil && len(d.Recv.List) == 1 {
-				rt := d.Recv.List[0].Type
-				if star, ok := rt.(*ast.StarExpr); ok {
-					rt = star.X
-				}
-				if id, ok := rt.(*ast.Ident); ok {
-					name = id.Name + "." + name
-				}
-			}
-			funcs[name] = true
-			if d.Name.IsExported() {
-				exported = append(exported, name)
-			}
-		case *ast.GenDecl:
-			for _, spec := range d.Specs {
-				var names []*ast.Ident
-				switch s := spec.(type) {
-				case *ast.ValueSpec:
-					names = s.Names
-				case *ast.TypeSpec:
-					names = []*ast.Ident{s.Name}
-				}
-				for _, n := range names {
-					if n.IsExported() {
-						exported = append(exported, n.Name)
-					}
-				}
-			}
-		}
-	}
-	return funcs, exported, nil
-}
-
-// TestTranscriptHelpersLiveInRunSessionFile guards the GH-1691 move: every
-// declaration of the session-transcript and foreign-thinking sanitization unit
-// is declared in run_session.go and no longer in run.go. Before the move the
-// parse of run_session.go fails, so this test fails on the pre-change tree.
-func TestTranscriptHelpersLiveInRunSessionFile(t *testing.T) {
-	run, _, err := fileTopLevel("run.go")
-	if err != nil {
-		t.Fatalf("parse run.go: %v", err)
-	}
-	sess, _, err := fileTopLevel("run_session.go")
-	if err != nil {
-		t.Fatalf("parse run_session.go: %v", err)
-	}
-	for _, name := range movedDecls {
-		if !sess[name] {
-			t.Errorf("%s is not declared in run_session.go", name)
-		}
-		if run[name] {
-			t.Errorf("%s is still declared in run.go", name)
-		}
-	}
-}
-
-// TestRunSessionFileDeclaresNoExportedSymbols guards the GH-1691 promise that
-// the extraction adds no exported API: every top-level declaration in
-// run_session.go stays package-private.
-func TestRunSessionFileDeclaresNoExportedSymbols(t *testing.T) {
-	_, exported, err := fileTopLevel("run_session.go")
-	if err != nil {
-		t.Fatalf("parse run_session.go: %v", err)
-	}
-	for _, name := range exported {
-		t.Errorf("run_session.go declares exported symbol %s", name)
-	}
-}
 
 func TestUnderAny(t *testing.T) {
 	roots := []string{"/home/u/.claude/projects", "/home/u/profiles/work/projects"}

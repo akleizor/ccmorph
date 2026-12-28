@@ -73,13 +73,6 @@ credential has ever been tracked in this repository.
   credential, because the translator's inbound key list is instance-wide.
 - **A non-subscription profile does not inherit your subscription.** When seeding
   a new profile, OAuth caches and subscription markers are stripped.
-- **The one-time profile-directory move renames, never copies.** Relocating
-  profile state from `~/.claude-profiles` into the state root is an `os.rename`
-  under an exclusive lock, so no credential is duplicated on disk and no mode is
-  re-derived. It refuses to merge or overwrite when both locations hold real
-  directories, refuses a cross-device move rather than falling back to a copy, and
-  rolls back if it cannot leave the legacy path behind as a compatibility symlink.
-  Native `~/.claude` is not touched.
 
 ## What does not protect them
 

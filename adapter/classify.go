@@ -340,10 +340,6 @@ func autoVerdictContext(ctx context.Context, listing []any, dialects map[string]
 	return verdictForDeclared(dialects[model])
 }
 
-func classifyLocked(base, key, cache, required string, auto bool) ([]Row, error) {
-	return classifyLockedContext(context.Background(), base, key, cache, required, auto, nil, &classifyFallback)
-}
-
 func classifyLockedContext(ctx context.Context, base, key, cache, required string, auto bool, listing []any, fallback *error) ([]Row, error) {
 	// Load the cache FIRST so an inventory failure can fall back to it.
 	cached := cachedRows(base, cache)

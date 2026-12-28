@@ -15,8 +15,8 @@ effect are recorded as ADRs in `docs/adr/`.
   pickers, store, fetch, reach, relay, compinit. `util` imports
   `settingscompose`, `ctxwindow` and `profile`, so packages below it copy
   its helpers.
-- **Existing guards:** `tests/go_helper_dedup_test.py` (banned copies),
-  `tests/duplicate_definitions_test.py`, `tests/repo_layout_test.py`, and
+- **Existing guards:** `tests/duplicate_definitions_test.py`,
+  `tests/repo_layout_test.py`, and
   the env-list rule in `profile/envkeys.go`.
 
 ## Rounds

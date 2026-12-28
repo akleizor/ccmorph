@@ -289,19 +289,8 @@ func routed(fields map[string]string) bool {
 	return false
 }
 
-// Resolve sizes a profile model, honoring the launch environment pin first.
-func Resolve(profile, model string) Record {
-	if pin, ok := Positive(os.Getenv("CLAUDE_CODE_MAX_CONTEXT_TOKENS")); ok {
-		return Record{Window: pin, SendID: model, Source: "conf"}
-	}
-	if path, err := ProfilePath(profile); err == nil {
-		return LoadInputs(path).Resolve(model)
-	}
-	return NewInputs(nil).Resolve(model)
-}
-
 // Resolve applies manual, discovered, endpoint and bundled limits in order.
-// It does not consult the launch environment pin; the package Resolve does.
+// It does not consult the launch environment pin.
 func (in *Inputs) Resolve(model string) Record {
 	bare := modelid.TrimWindowMarker(model)
 	target := mappedTarget(in.fields, in.modelMap(), bare)

@@ -1409,7 +1409,7 @@ func TestAClockRewindRedirectWaitsForTheTargetDaysLock(t *testing.T) {
 	}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	held, err := paths.UsageStoreLock(base, true)
+	held, err := paths.UsageStoreLockWithin(base, true, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1489,7 +1489,7 @@ func TestTranscriptRecordHoldsTheCursorWhileTheStoreIsBusy(t *testing.T) {
 	if err := os.MkdirAll(base, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	held, err := paths.UsageStoreLock(base, true)
+	held, err := paths.UsageStoreLockWithin(base, true, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

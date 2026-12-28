@@ -439,7 +439,7 @@ func TestCatalogueTagLifecycle(t *testing.T) {
 	}
 
 	// Commit stores the value and its tag.
-	identities := map[string]*Identity{"gw": ProfileIdentity("gw")}
+	identities := map[string]*Identity{"gw": profileIdentityForTest("gw")}
 	if code, _ := Commit(context.Background(), r.Values, nil, identities, r.Sources); code != 0 {
 		t.Fatal("commit failed")
 	}
@@ -689,7 +689,7 @@ func TestStaleResultIsRejectedAndOtherProfileSurvives(t *testing.T) {
 	for _, n := range []string{"a", "b"} {
 		put(t, filepath.Join(dir, n+".conf"), "type=apikey\napi_key=canary\n")
 	}
-	ids := map[string]*Identity{"a": ProfileIdentity("a"), "b": ProfileIdentity("b")}
+	ids := map[string]*Identity{"a": profileIdentityForTest("a"), "b": profileIdentityForTest("b")}
 	captureStderr(t)
 	v := map[string]int64{}
 	v["a:m"] = 500000
@@ -717,7 +717,7 @@ func TestNewModelWritePreservesExistingValuesAndManualPin(t *testing.T) {
 	}{{"one", 200000}, {"two", 300000}} {
 		v := map[string]int64{}
 		v["a:"+c.m] = c.v
-		ids := map[string]*Identity{"a": ProfileIdentity("a")}
+		ids := map[string]*Identity{"a": profileIdentityForTest("a")}
 		if code, _ := Commit(context.Background(), v, nil, ids, nil); code != 0 {
 			t.Fatal(code)
 		}
@@ -1259,7 +1259,7 @@ func TestLaunchSizesOnlyNewModelsAndRemembersMisses(t *testing.T) {
 	// A later value retires the miss.
 	v := map[string]int64{}
 	v["mystery-new"] = 64000
-	SaveDiscovered("gw", v, ProfileIdentity("gw"), true, nil, nil)
+	SaveDiscoveredCtx(context.Background(), "gw", v, profileIdentityForTest("gw"), true, nil, nil)
 	_, fields, _ = ReadConf(conf)
 	if len(ParseDiscovered(fields).Misses) != 0 {
 		t.Fatal("miss survived")
@@ -1268,7 +1268,7 @@ func TestLaunchSizesOnlyNewModelsAndRemembersMisses(t *testing.T) {
 
 // GH-522: the launch's sizing read opens the conf once. It used to read the
 // fields with ReadConf and then re-open the conf, re-read the sidecar and
-// re-parse the text through ProfileIdentity, only to take the identity — the
+// re-parse the text through the identity helper, only to take the identity — the
 // two-read path #485 closed for discovery. One read of a
 // profile with nothing to size is all a launch may spend.
 func TestSizeListingReadsTheConfOnceIssue522(t *testing.T) {
@@ -1553,7 +1553,7 @@ func TestOpenRouterShapedListingNeedsNoManualNumber(t *testing.T) {
 		}
 	}
 	for model, want := range map[string]int64{"anthropic/claude-sonnet-4": 1000000, "openai/gpt-5": 400000, "meta-llama/llama-4-maverick": 900000} {
-		if r := Resolve("or", model); r.Window != want || r.Unprobed {
+		if r := window("or", model); r.Window != want || r.Unprobed {
 			t.Errorf("%s: %+v", model, r)
 		}
 	}
@@ -1746,7 +1746,7 @@ func TestSaveAfterTheDeadlineWritesNothingIssue775(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	saved, err := SaveDiscoveredCtx(ctx, "gw", map[string]int64{"sized-model": 65536}, ProfileIdentity("gw"), true,
+	saved, err := SaveDiscoveredCtx(ctx, "gw", map[string]int64{"sized-model": 65536}, profileIdentityForTest("gw"), true,
 		nil, map[string]string{"timed-out-model": "2026-11-22"})
 	if err != nil {
 		t.Fatal(err)
@@ -1793,7 +1793,7 @@ func TestSaveStopsWhenTheDeadlineLandsAtLockAcquisitionIssue775(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	saved, err := SaveDiscoveredCtx(cancelOnDone{ctx, cancel}, "gw", map[string]int64{"sized-model": 65536},
-		ProfileIdentity("gw"), true, nil, map[string]string{"timed-out-model": "2026-11-22"})
+		profileIdentityForTest("gw"), true, nil, map[string]string{"timed-out-model": "2026-11-22"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2021,7 +2021,7 @@ func TestTheSaveParsesTheSidecarOnceIssue561(t *testing.T) {
 		return od(fields)
 	}
 	v := map[string]int64{"fresh-model": 200000}
-	SaveDiscovered("gw", v, ProfileIdentity("gw"), true, nil, map[string]string{"missed-model": "2026-01-02"})
+	SaveDiscoveredCtx(context.Background(), "gw", v, profileIdentityForTest("gw"), true, nil, map[string]string{"missed-model": "2026-01-02"})
 	if parses != 1 {
 		t.Fatalf("the save parsed the sidecar %d time(s)", parses)
 	}

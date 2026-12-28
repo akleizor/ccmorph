@@ -10,50 +10,6 @@ import (
 	"testing"
 )
 
-// windowMovedDecls are the declarations the GH-1696 extraction moved from
-// run.go to run_window.go. Methods carry their receiver type as a prefix
-// because run.go keeps many other launcher methods.
-var windowMovedDecls = []string{
-	"launcher.migrateCredentials", "isDarwin", "launcher.modelWindow",
-	"launcher.launchWindow", "launcher.tierAlias",
-}
-
-// TestWindowHelpersLiveInRunWindowFile guards the GH-1696 move: every
-// declaration of the model window unit is declared in
-// run_window.go and no longer in run.go. Before the move run_window.go does
-// not exist, so this test fails on the pre-change tree.
-func TestWindowHelpersLiveInRunWindowFile(t *testing.T) {
-	run, _, err := fileTopLevel("run.go")
-	if err != nil {
-		t.Fatalf("parse run.go: %v", err)
-	}
-	win, _, err := fileTopLevel("run_window.go")
-	if err != nil {
-		t.Fatalf("parse run_window.go: %v", err)
-	}
-	for _, name := range windowMovedDecls {
-		if !win[name] {
-			t.Errorf("%s is not declared in run_window.go", name)
-		}
-		if run[name] {
-			t.Errorf("%s is still declared in run.go", name)
-		}
-	}
-}
-
-// TestRunWindowFileDeclaresNoExportedSymbols guards the GH-1696 promise that
-// the extraction adds no exported API: every top-level declaration in
-// run_window.go stays package-private.
-func TestRunWindowFileDeclaresNoExportedSymbols(t *testing.T) {
-	_, exported, err := fileTopLevel("run_window.go")
-	if err != nil {
-		t.Fatalf("parse run_window.go: %v", err)
-	}
-	for _, name := range exported {
-		t.Errorf("run_window.go declares exported symbol %s", name)
-	}
-}
-
 // TestModelWindowResolvesInProcessWithoutCoreBinary proves modelWindow
 // resolves model context windows in-process without spawning ccmorph-core and
 // drops any ambient CLAUDE_CODE_MAX_CONTEXT_TOKENS pin.

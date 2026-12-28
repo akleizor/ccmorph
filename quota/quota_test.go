@@ -281,7 +281,7 @@ func TestQuota(t *testing.T) {
 			t.Fatalf("token entry %+v", p)
 		}
 	}
-	entries, unread := ReadEntries(strings.NewReader(in))
+	entries, unread := ReadEntriesContext(context.Background(), strings.NewReader(in))
 	if unread {
 		t.Fatal("ReadEntries reported unread for clean Claude profiles")
 	}

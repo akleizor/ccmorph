@@ -158,7 +158,6 @@ func TestIsOurEdge(t *testing.T) {
 		want bool
 	}{
 		{[]string{"/tmp/ccmorph-core", "rc", "a", "--edge", "--tier", "sonnet=test"}, true},
-		{[]string{"/tmp/python3", "/tmp/ccmorph-rc", "a", "--edge"}, true},
 		{[]string{"/tmp/ccmorph-core", "rc", "b", "--edge"}, false},
 		{[]string{"/tmp/ccmorph-core", "rc", "a", "--", "--edge"}, false},
 		{[]string{"/tmp/other", "rc", "a", "--edge"}, false},
