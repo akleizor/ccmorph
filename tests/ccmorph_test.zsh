@@ -7467,7 +7467,7 @@ test_an_ambient_proxy_reaches_the_child_and_the_adapter() {
   source "$CCMORPH_SOURCE"
 
   local rc=0
-  HTTPS_PROXY='http://127.0.0.1:48080' https_proxy='http://127.0.0.1:48080' \
+  HTTPS_PROXY="$CCMORPH_TEST_STUB_URL" https_proxy="$CCMORPH_TEST_STUB_URL" \
     NO_PROXY='127.0.0.1,localhost' \
     _ccm_launch -a gw prompt >/dev/null 2>&1 || {
     print -u2 -- 'a launch under an ambient proxy must still start Claude'
@@ -7475,15 +7475,15 @@ test_an_ambient_proxy_reaches_the_child_and_the_adapter() {
   }
 
   local child="$(<"$HOME/claude.env")"
-  assert_contains "$child" 'HTTPS_PROXY=http://127.0.0.1:48080' \
+  assert_contains "$child" "HTTPS_PROXY=$CCMORPH_TEST_STUB_URL" \
     'the Claude child must see the ambient HTTPS_PROXY unchanged' || rc=1
-  assert_contains "$child" 'https_proxy=http://127.0.0.1:48080' \
+  assert_contains "$child" "https_proxy=$CCMORPH_TEST_STUB_URL" \
     'the lowercase spelling must survive too' || rc=1
   assert_contains "$child" 'NO_PROXY=127.0.0.1,localhost' \
     'NO_PROXY must survive the launch sweep' || rc=1
-  assert_contains "$(<"$HOME/adapter.env")" 'HTTPS_PROXY=http://127.0.0.1:48080' \
+  assert_contains "$(<"$HOME/adapter.env")" "HTTPS_PROXY=$CCMORPH_TEST_STUB_URL" \
     'the adapter must dial the endpoint through the same ambient proxy' || rc=1
-  assert_contains "$(<"$HOME/curl.env")" 'HTTPS_PROXY=http://127.0.0.1:48080' \
+  assert_contains "$(<"${CCMORPH_TEST_STUB_LOG}.txt")" 'https://gateway.invalid/v1/models' \
     'the model listing must go through the ambient proxy too' || rc=1
   rm -rf "$test_home"
   return $rc
