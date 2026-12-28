@@ -183,16 +183,21 @@ func TestTwoSessionsShareOneBridge(t *testing.T) {
 func TestAnswersDoesNotWalkTheWholeProcessTable(t *testing.T) {
 	root := t.TempDir()
 	tmp := filepath.Join(root, "ccmorph-bridge-1")
-	if err := os.MkdirAll(tmp, 0o700); err != nil {
-		t.Fatal(err)
+	// Hold the fork/exec publish window open for the first reads after the
+	// bridge starts: the child still carries the parent's argv, certainly not
+	// ours, until exec publishes config.yaml. The fixture must wait that window
+	// out before probing; reading on the parent's argv stops the retry at one.
+	origArgv := argvOfPID
+	reads := 0
+	argvOfPID = func(pid int) ([]string, bool) {
+		reads++
+		if reads <= 2 {
+			return os.Args, true
+		}
+		return origArgv(pid)
 	}
-	cmd := exec.Command("sleep", "60")
-	cmd.Args[0] = filepath.Join(tmp, "config.yaml")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	go cmd.Wait()
-	t.Cleanup(func() { cmd.Process.Kill() })
+	t.Cleanup(func() { argvOfPID = origArgv })
+	cmd := bridgeProc(t, tmp)
 
 	probes := 0
 	stubProbe(t, func(port, key string) bool { probes++; return false })
