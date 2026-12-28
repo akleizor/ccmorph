@@ -859,44 +859,54 @@ func (e *Edge) applyRoute(method string, d *decision, p *ordjson.Obj, asked stri
 	}
 	es.served = loopPin{}
 	if p != nil {
-		changed := setPick(p, pin.model)
-		switched := es.prior.target != "" && es.prior.producer != pin.producer &&
-			!(es.account && es.prior.target == "account")
-		msgs := list(p, "messages")
-		forkCross := es.prior.forkCross
-		if es.prior.target == "" && es.agent != "" && len(msgs) > 1 {
-			parentPin, hasParent := e.pins.get(pinKey(es.session, ""), e.now())
-			if hasParent {
-				forkCross = parentPin.mixedHistory || (parentPin.producer != pin.producer && !(es.account && parentPin.target == "account"))
-			} else if es.pick.Word != "" {
-				forkCross = true
-			}
-			// Only set switched = true when no ForkPrefix bounds the inherited
-			// history; bounded forks use stripThinkingPrefix below so Turn 2+
-			// keeps the fork's own signatures even if es.prior expired.
-			if !switched && forkCross && es.pick.ForkPrefix == 0 {
-				switched = true
-			}
-		}
-		pin.forkCross = forkCross
-		pin.mixedHistory = es.prior.mixedHistory || switched
-		if switched {
-			changed = stripThinking(p, true) || changed
-		}
-		var filter func(*ordjson.Obj) bool
-		if es.account && !switched {
-			filter = stripForeignThinking
-		}
-		changed = applyForkPortability(p, e.AgentsDir(), es.agent, &es.pick, !switched && forkCross, filter) || changed
-		if !es.account {
-			changed = makePortable(p, false) || changed
-		}
-		if changed {
-			d.body = encodeBody(ordjson.Marshal(p, false), es.coding)
-		}
-		es.served = pin
+		e.applyRouteBody(d, p, pin)
 	}
 	return nil
+}
+
+func (e *Edge) applyRouteBody(d *decision, p *ordjson.Obj, pin loopPin) {
+	es := d.edge
+	changed := setPick(p, pin.model)
+	switched := es.prior.target != "" && es.prior.producer != pin.producer &&
+		!(es.account && es.prior.target == "account")
+	msgs := list(p, "messages")
+	forkCross, switched := e.routeHistory(es, pin, len(msgs), switched)
+	pin.forkCross = forkCross
+	pin.mixedHistory = es.prior.mixedHistory || switched
+	if switched {
+		changed = stripThinking(p, true) || changed
+	}
+	var filter func(*ordjson.Obj) bool
+	if es.account && !switched {
+		filter = stripForeignThinking
+	}
+	changed = applyForkPortability(p, e.AgentsDir(), es.agent, &es.pick, !switched && forkCross, filter) || changed
+	if !es.account {
+		changed = makePortable(p, false) || changed
+	}
+	if changed {
+		d.body = encodeBody(ordjson.Marshal(p, false), es.coding)
+	}
+	es.served = pin
+}
+
+func (e *Edge) routeHistory(es *edgeState, pin loopPin, messageCount int, switched bool) (bool, bool) {
+	forkCross := es.prior.forkCross
+	if es.prior.target == "" && es.agent != "" && messageCount > 1 {
+		parentPin, hasParent := e.pins.get(pinKey(es.session, ""), e.now())
+		if hasParent {
+			forkCross = parentPin.mixedHistory || (parentPin.producer != pin.producer && !(es.account && parentPin.target == "account"))
+		} else if es.pick.Word != "" {
+			forkCross = true
+		}
+		// Only set switched = true when no ForkPrefix bounds the inherited
+		// history; bounded forks use stripThinkingPrefix below so Turn 2+
+		// keeps the fork's own signatures even if es.prior expired.
+		if !switched && forkCross && es.pick.ForkPrefix == 0 {
+			switched = true
+		}
+	}
+	return forkCross, switched
 }
 
 func isSwitchedProfile(word string) bool {

@@ -121,3 +121,80 @@ def test_fresh_install_uses_state_profiles_without_legacy_alias(tmp_path):
     assert result.stdout.strip() == str(state / 'profiles')
     assert (state / 'profiles').is_dir()
     assert not (tmp_path / '.claude-profiles').exists()
+
+
+def test_two_simultaneous_launches_keep_credentials_and_settings_isolated(tmp_path):
+    """INTENT.md promise 3: two terminals running two different profiles at the
+    same time must not alter each other's credentials, config dir, or profile settings."""
+    import time
+
+    home = tmp_path / 'home'
+    state = tmp_path / 'state'
+    fake_bin = tmp_path / 'bin'
+    out_dir = tmp_path / 'out'
+    for d in (home / '.claude', state / 'profiles/alpha', state / 'profiles/beta', fake_bin, out_dir):
+        d.mkdir(parents=True)
+
+    (state / 'alpha.conf').write_text('type=token\ntoken=sk-ant-oat01-alpha-canary\nmodel=claude-sonnet-5-5\n')
+    (state / 'beta.conf').write_text('type=token\ntoken=sk-ant-oat01-beta-canary\nmodel=claude-opus-5-5\n')
+    (state / 'profiles/alpha/settings.profile.json').write_text(json.dumps({'theme': 'dark', 'alphaOnly': True}))
+    (state / 'profiles/beta/settings.profile.json').write_text(json.dumps({'theme': 'light', 'betaOnly': True}))
+
+    # Stub claude records its env and holds open briefly so both launches genuinely overlap.
+    claude = fake_bin / 'claude'
+    claude.write_text(
+        '#!/bin/sh\n'
+        'tag="${CLAUDE_CONFIG_DIR##*/}"\n'
+        'touch "$OUT_DIR/$tag.started"\n'
+        'printf "DIR=%s\\nTOKEN=%s\\nMODEL=%s\\n" "$CLAUDE_CONFIG_DIR" "$CLAUDE_CODE_OAUTH_TOKEN" "$ANTHROPIC_MODEL" > "$OUT_DIR/$tag.env"\n'
+        'i=0\n'
+        'while [ $i -lt 40 ]; do\n'
+        '  [ -f "$OUT_DIR/alpha.started" ] && [ -f "$OUT_DIR/beta.started" ] && break\n'
+        '  sleep 0.05\n'
+        '  i=$((i + 1))\n'
+        'done\n'
+        'exit 0\n'
+    )
+    claude.chmod(0o755)
+
+    base_env = {k: v for k, v in os.environ.items()
+                if not k.startswith(('CCMORPH_', '_CCMORPH_', 'CLAUDE_', 'ANTHROPIC_'))}
+    base_env.update(
+        HOME=str(home),
+        CCMORPH_STATE_DIR=str(state),
+        CCMORPH_LIB_DIR=str(ROOT / 'lib'),
+        PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+        OUT_DIR=str(out_dir),
+    )
+
+    core = str(ROOT / 'libexec/ccmorph-core')
+    p_alpha = subprocess.Popen(
+        [core, 'ccmorph', 'run', 'alpha', '-p', 'hi'],
+        env=base_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p_beta = subprocess.Popen(
+        [core, 'ccmorph', 'run', 'beta', '-p', 'hi'],
+        env=base_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    a_out, a_err = p_alpha.communicate(timeout=HANG_TIMEOUT)
+    b_out, b_err = p_beta.communicate(timeout=HANG_TIMEOUT)
+    assert p_alpha.returncode == 0, f'alpha failed: {a_out}\n{a_err}'
+    assert p_beta.returncode == 0, f'beta failed: {b_out}\n{b_err}'
+
+    alpha_env = (out_dir / 'alpha.env').read_text()
+    beta_env = (out_dir / 'beta.env').read_text()
+    assert f'DIR={state}/profiles/alpha' in alpha_env
+    assert 'TOKEN=sk-ant-oat01-alpha-canary' in alpha_env
+    assert 'beta-canary' not in alpha_env
+    assert f'DIR={state}/profiles/beta' in beta_env
+    assert 'TOKEN=sk-ant-oat01-beta-canary' in beta_env
+    assert 'alpha-canary' not in beta_env
+
+    alpha_settings = json.loads((state / 'profiles/alpha/settings.json').read_text())
+    beta_settings = json.loads((state / 'profiles/beta/settings.json').read_text())
+    assert alpha_settings.get('theme') == 'dark' and alpha_settings.get('alphaOnly') is True
+    assert 'betaOnly' not in alpha_settings
+    assert beta_settings.get('theme') == 'light' and beta_settings.get('betaOnly') is True
+    assert 'alphaOnly' not in beta_settings
+    assert 'alpha-canary' in (state / 'alpha.conf').read_text()
+    assert 'beta-canary' in (state / 'beta.conf').read_text()
+

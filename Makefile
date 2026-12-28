@@ -122,6 +122,13 @@ GOTEST_RUN = out=$$(mktemp); ( $(1) ) >"$$out" 2>&1; rc=$$?; cat "$$out"; rm -f 
 test-go: test-go-vet
 	@$(MAKE) --no-print-directory -j6 test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome
 
+# Race detector pass over concurrent packages (cli, util, adapter, agentproxy,
+# shim, translator, acpbridge, rc, agyadapter, quota, router). Runs in make gate
+# so concurrency bugs in daemon, proxy, bridge, and shim state fail before landing.
+RACE_PKGS := ./cli ./util ./util/... ./adapter ./agentproxy ./shim ./translator ./acpbridge ./rc ./agyadapter ./quota ./router
+test-go-race:
+	@$(call GOTEST_RUN,go test -race -count=1 $(RACE_PKGS)); [ $$rc -eq 0 ] || exit $$rc
+
 test-go-vet:
 	go vet ./...
 	go build ./...
@@ -161,7 +168,7 @@ test-go-legacyhome:
 # its own scratch homes and mostly waits on process spawns, so they overlap: 185 s
 # one after another, about a minute at once on a quiet host. Never chain them.
 gate: shim check-psgrace
-	@$(MAKE) -j7 boundaries deadcode gate-launch gate-install gate-configure gate-py test-go
+	@$(MAKE) -j8 boundaries deadcode gate-launch gate-install gate-configure gate-py test-go test-go-race
 
 gate-launch:
 	@zsh tests/ccmorph_test.zsh

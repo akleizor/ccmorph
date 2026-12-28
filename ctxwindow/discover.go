@@ -177,23 +177,194 @@ func DefaultOptions() Options {
 
 func pinnedValue(s string) bool { return ordjson.IsDigits(s) && strings.Trim(s, "0") != "" }
 
+type probeState struct {
+	values     map[string]int64
+	sources    map[string]obj
+	notes      []Note
+	baseline   map[string]int64
+	identities map[string]*Identity
+	cache      *Cache
+	handle     string
+	opts       Options
+}
+
+func (s *probeState) stopRoute(ctx context.Context) {
+	closing := s.handle
+	s.handle = ""
+	routeStop(ctx, closing)
+}
+
+func (s *probeState) addNote(profile, subject, reason string, failed bool) {
+	s.notes = append(s.notes, Note{Reason: reason, Subject: subject, Profile: profile, Failed: failed})
+}
+
+func (s *probeState) loadSnapshot(profile string, snaps map[string]*Snapshot) (map[string]string, map[string]obj) {
+	// Reuse the selection snapshot for sweeps. An explicit profile also
+	// contributes its identity, values and source tags from just one read.
+	snap := snaps[profile]
+	if snap == nil {
+		snap, _ = profileSnapshot(profile)
+	}
+	if snap == nil {
+		return nil, nil
+	}
+	s.identities[profile] = snap.ID
+	stored := ParseDiscovered(snap.Fields)
+	for m, v := range stored.Values {
+		s.baseline[profile+":"+m] = v
+	}
+	return snap.Fields, stored.Sources
+}
+
+func (s *probeState) listProfileModels(ctx context.Context, profile, base, key string, listTO time.Duration) ([]string, map[string]int64, []obj, bool) {
+	models, declared, listingRows, err := listModelsFn(ctx, base, key, listTO, BuildOpener())
+	check(ctx)
+	if err == nil {
+		return models, declared, listingRows, true
+	}
+	s.addNote(profile, profile, WhyUnreachable(err, base), true)
+	if len(s.opts.Only) == 0 {
+		return nil, nil, nil, false
+	}
+	// Explicit model selection is enough for a catalogue lookup; an
+	// unavailable gateway is not evidence of model absence.
+	fmt.Fprintf(stderr, "[%s] gateway metadata unavailable; trying catalogue for requested models\n", profile)
+	return slices.Sorted(maps.Keys(s.opts.Only)), map[string]int64{}, nil, true
+}
+
+func (s *probeState) selectModels(profile string, models []string, fields map[string]string) []string {
+	if len(s.opts.Only) > 0 {
+		for _, wanted := range slices.Sorted(maps.Keys(s.opts.Only)) {
+			if !slices.Contains(models, wanted) {
+				s.addNote(profile, profile, missingModel(wanted, models), true)
+			}
+		}
+	}
+	excluded := excludedIDs(fields)
+	return slices.DeleteFunc(slices.Clone(models), func(model string) bool {
+		if len(s.opts.Only) > 0 {
+			return !s.opts.Only[model]
+		}
+		return excluded[model]
+	})
+}
+
+func rowOwners(listingRows []obj) map[string]string {
+	ownedBy := map[string]string{}
+	for _, row := range listingRows {
+		if ob, ok := asStr(row["owned_by"]); ok {
+			id, _ := asStr(row["id"])
+			ownedBy[id] = ob
+		}
+	}
+	return ownedBy
+}
+
+func (s *probeState) probeModel(ctx context.Context, profile, model string, fields map[string]string, tags map[string]obj, declared map[string]int64, ownedBy map[string]string, pending map[string]bool) {
+	check(ctx)
+	if pending[model] {
+		s.addNote(profile, model, "provider catalogue unreachable; size left for the next run", true)
+		return
+	}
+	if pinnedValue(fields["context_window."+model]) {
+		s.addNote(profile, model, "manual context override configured; not probed", false)
+		return
+	}
+	scoped := profile + ":" + model
+	known, haveKnown := s.baseline[scoped]
+	priorTag := tags[model]
+	// A prior catalogue guess is not verified: a fresh declared value this
+	// run always supersedes it, unlike a saved declared value, which
+	// stays pinned.
+	if haveKnown && known != 0 && !(priorTag != nil && declared[model] != 0) {
+		s.values[scoped] = known
+		if priorTag != nil {
+			// Repeating the same value must not look like a fresh unsourced
+			// (therefore "verified") write: carry the tag forward exactly.
+			s.sources[scoped] = priorTag
+		}
+		if d, ok := declared[model]; ok && d != known {
+			reason := fmt.Sprintf("kept saved limit %s; gateway now declares %s", Commas(known), Commas(d))
+			s.addNote(profile, model, reason, false)
+		}
+		return
+	}
+	fresh := metadataSize(ctx, model, ownedBy[model], declared, s.cache, catalogueTimeout*time.Second)
+	if _, ok := declared[model]; !ok {
+		check(ctx) // discard a catalogue lookup cut short by the deadline
+	}
+	if fresh.value > 0 {
+		s.values[scoped] = fresh.value
+		if fresh.source != nil {
+			s.sources[scoped] = fresh.source
+		}
+		return
+	}
+	s.addNote(profile, model, Unresolved, false)
+}
+
+func (s *probeState) probeProfile(ctx context.Context, profile string, snaps map[string]*Snapshot) {
+	fields, tags := s.loadSnapshot(profile, snaps)
+	env, err := ccmorphEnv(ctx, profile)
+	check(ctx)
+	if err != nil {
+		var ru *RouteUnavailable
+		if errors.As(err, &ru) {
+			s.addNote(profile, profile, strings.TrimSpace(strings.ReplaceAll(ru.Msg, "ccmorph:", "")), true)
+			return
+		}
+		panic(err)
+	}
+	s.handle = env["CCMORPH_ROUTE_HANDLE"]
+	key := env["ANTHROPIC_API_KEY"]
+	if key == "" {
+		s.addNote(profile, profile, "profile has no api key, skipped", true)
+		s.stopRoute(ctx)
+		return
+	}
+	base, ok := env["ANTHROPIC_BASE_URL"]
+	if !ok {
+		base = "https://api.anthropic.com"
+	}
+	lt := s.opts.ProbeTimeout
+	if s.handle == "" && lt > listTimeout {
+		lt = listTimeout
+	}
+	listTO := time.Duration(lt * float64(time.Second))
+	models, declared, listingRows, ok := s.listProfileModels(ctx, profile, base, key, listTO)
+	if !ok {
+		s.stopRoute(ctx)
+		return
+	}
+	models = s.selectModels(profile, models, fields)
+	sized := make(map[string]int64)
+	for _, model := range models {
+		if v, ok := declared[model]; ok && !pinnedValue(fields["context_window."+model]) {
+			sized[model] = v
+		}
+	}
+	raised, pending := ProviderWindows(ctx, sized, listingRows, fields, listTO, s.cache)
+	check(ctx)
+	maps.Copy(declared, raised)
+	ownedBy := rowOwners(listingRows)
+	for _, model := range models {
+		s.probeModel(ctx, profile, model, fields, tags, declared, ownedBy, pending)
+	}
+	s.stopRoute(ctx)
+}
+
 // ProbeAll discovers windows for profiles (all routed ones when nil).
 func ProbeAll(parent context.Context, profiles []string, o Options) Run {
-	values := map[string]int64{}
-	sources := map[string]obj{}
-	var notes []Note
-	baseline := map[string]int64{}
 	started := time.Now()
-	identities := make(map[string]*Identity)
-	cache := NewCache(false)
-	handle := ""
-	cleanupBudget := min(o.Deadline/10, 1)
-
-	stopRoute := func(ctx context.Context) {
-		closing := handle
-		handle = ""
-		routeStop(ctx, closing)
+	s := &probeState{
+		values:     map[string]int64{},
+		sources:    map[string]obj{},
+		baseline:   map[string]int64{},
+		identities: make(map[string]*Identity),
+		cache:      NewCache(false),
+		opts:       o,
 	}
+	cleanupBudget := min(o.Deadline/10, 1)
 
 	expired := runWithDeadline(parent, o.Deadline-cleanupBudget, func(ctx context.Context) {
 		var snaps map[string]*Snapshot
@@ -201,142 +372,7 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 			profiles, snaps = routedProfiles()
 		}
 		for _, profile := range profiles {
-			// Reuse the selection snapshot for sweeps. An explicit profile also
-			// contributes its identity, values and source tags from just one read.
-			snap := snaps[profile]
-			if snap == nil {
-				snap, _ = profileSnapshot(profile)
-			}
-			var fields map[string]string
-			var tags map[string]obj
-			if snap != nil {
-				identities[profile] = snap.ID
-				fields = snap.Fields
-				stored := ParseDiscovered(fields)
-				tags = stored.Sources
-				for m, v := range stored.Values {
-					baseline[profile+":"+m] = v
-				}
-			}
-			env, err := ccmorphEnv(ctx, profile)
-			check(ctx)
-			if err != nil {
-				var ru *RouteUnavailable
-				if errors.As(err, &ru) {
-					notes = append(notes, Note{Reason: strings.TrimSpace(strings.ReplaceAll(ru.Msg, "ccmorph:", "")), Subject: profile, Profile: profile, Failed: true})
-					continue
-				}
-				panic(err)
-			}
-			handle = env["CCMORPH_ROUTE_HANDLE"]
-			key := env["ANTHROPIC_API_KEY"]
-			if key == "" {
-				notes = append(notes, Note{Reason: "profile has no api key, skipped", Subject: profile, Profile: profile, Failed: true})
-				stopRoute(ctx)
-				continue
-			}
-			base, ok := env["ANTHROPIC_BASE_URL"]
-			if !ok {
-				base = "https://api.anthropic.com"
-			}
-			op := BuildOpener()
-			lt := o.ProbeTimeout
-			if handle == "" && lt > listTimeout {
-				lt = listTimeout
-			}
-			listTO := time.Duration(lt * float64(time.Second))
-			models, declared, listingRows, err := listModelsFn(ctx, base, key, listTO, op)
-			check(ctx)
-			if err != nil {
-				notes = append(notes, Note{Reason: WhyUnreachable(err, base), Subject: profile, Profile: profile, Failed: true})
-				if len(o.Only) > 0 {
-					// Explicit model selection is enough for a catalogue lookup; an
-					// unavailable gateway is not evidence of model absence.
-					models = slices.Sorted(maps.Keys(o.Only))
-					declared, listingRows = map[string]int64{}, nil
-					fmt.Fprintf(stderr, "[%s] gateway metadata unavailable; trying catalogue for requested models\n", profile)
-				} else {
-					stopRoute(ctx)
-					continue
-				}
-			}
-			if len(o.Only) > 0 {
-				for _, wanted := range slices.Sorted(maps.Keys(o.Only)) {
-					if !slices.Contains(models, wanted) {
-						notes = append(notes, Note{Reason: missingModel(wanted, models), Subject: profile, Profile: profile, Failed: true})
-					}
-				}
-			}
-			excluded := excludedIDs(fields)
-			models = slices.DeleteFunc(slices.Clone(models), func(model string) bool {
-				if len(o.Only) > 0 {
-					return !o.Only[model]
-				}
-				return excluded[model]
-			})
-			sized := make(map[string]int64)
-			for _, model := range models {
-				if v, ok := declared[model]; ok && !pinnedValue(fields["context_window."+model]) {
-					sized[model] = v
-				}
-			}
-			raised, pending := ProviderWindows(ctx, sized, listingRows, fields, listTO, cache)
-			check(ctx)
-			maps.Copy(declared, raised)
-			ownedBy := map[string]string{}
-			for _, row := range listingRows {
-				if ob, ok := asStr(row["owned_by"]); ok {
-					id, _ := asStr(row["id"])
-					ownedBy[id] = ob
-				}
-			}
-			for _, model := range models {
-				check(ctx)
-				note := func(reason string, failed bool) {
-					notes = append(notes, Note{Reason: reason, Subject: model, Profile: profile, Failed: failed})
-				}
-				if pending[model] {
-					note("provider catalogue unreachable; size left for the next run", true)
-					continue
-				}
-				pin := fields["context_window."+model]
-				if pinnedValue(pin) {
-					note("manual context override configured; not probed", false)
-					continue
-				}
-				scoped := profile + ":" + model
-				known, haveKnown := baseline[scoped]
-				priorTag := tags[model]
-				// A prior catalogue guess is not verified: a fresh declared value this
-				// run always supersedes it, unlike a saved declared value, which
-				// stays pinned.
-				if haveKnown && known != 0 && !(priorTag != nil && declared[model] != 0) {
-					values[scoped] = known
-					if priorTag != nil {
-						// Repeating the same value must not look like a fresh unsourced
-						// (therefore "verified") write: carry the tag forward exactly.
-						sources[scoped] = priorTag
-					}
-					if d, ok := declared[model]; ok && d != known {
-						reason := fmt.Sprintf("kept saved limit %s; gateway now declares %s", Commas(known), Commas(d))
-						note(reason, false)
-					}
-					continue
-				}
-				fresh := metadataSize(ctx, model, ownedBy[model], declared, cache, catalogueTimeout*time.Second)
-				if _, declared := declared[model]; !declared {
-					check(ctx) // discard a catalogue lookup cut short by the deadline
-				}
-				if fresh.value > 0 {
-					values[scoped] = fresh.value
-					if fresh.source != nil {
-						sources[scoped] = fresh.source
-					}
-				} else {
-					note(Unresolved, false)
-				}
-			}
-			stopRoute(ctx)
+			s.probeProfile(ctx, profile, snaps)
 		}
 	})
 	if expired {
@@ -344,15 +380,15 @@ func ProbeAll(parent context.Context, profiles []string, o Options) Run {
 		if parent.Err() != nil {
 			reason = "interrupted; existing values are preserved"
 		}
-		notes = append(notes, Note{Reason: reason, Subject: "discovery", Failed: true})
-		fmt.Fprintln(stderr, notes[len(notes)-1].Reason)
+		s.notes = append(s.notes, Note{Reason: reason, Subject: "discovery", Failed: true})
+		fmt.Fprintln(stderr, s.notes[len(s.notes)-1].Reason)
 	}
-	if handle != "" {
-		if runWithDeadline(context.Background(), cleanupBudget, func(ctx context.Context) { stopRoute(ctx) }) {
+	if s.handle != "" {
+		if runWithDeadline(context.Background(), cleanupBudget, func(ctx context.Context) { s.stopRoute(ctx) }) {
 			fmt.Fprintln(stderr, "route cleanup timed out; a provider bridge may still be running")
 		}
 	}
-	return Run{Values: values, Notes: notes, Sources: sources, Baseline: baseline, Identities: identities, Profiles: profiles, started: started, deadline: o.Deadline}
+	return Run{Values: s.values, Notes: s.notes, Sources: s.sources, Baseline: s.baseline, Identities: s.identities, Profiles: profiles, started: started, deadline: o.Deadline}
 }
 
 func missingModel(wanted string, models []string) string {

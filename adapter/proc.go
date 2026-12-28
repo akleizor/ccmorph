@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,10 +33,12 @@ func logf(format string, a ...any) {
 // first caller exits; a concurrent one (a signal racing the supervisor) waits
 // for the process to end.
 var (
-	exitMu   sync.Mutex
-	cleanups []func()
-	exiting  atomic.Bool
-	exitFn   = os.Exit // swapped by unit tests
+	exitMu       sync.Mutex
+	cleanupRunMu sync.Mutex
+	cleanups     []func()
+	exiting      atomic.Bool
+	exitCh       atomic.Pointer[chan int]
+	exitFn       func(int) // swapped by unit tests
 )
 
 func atExit(fn func()) {
@@ -44,10 +47,9 @@ func atExit(fn func()) {
 	cleanups = append(cleanups, fn)
 }
 
-func exit(code int) {
-	if !exiting.CompareAndSwap(false, true) {
-		select {}
-	}
+func runCleanups() {
+	cleanupRunMu.Lock()
+	defer cleanupRunMu.Unlock()
 	exitMu.Lock()
 	fns := cleanups
 	cleanups = nil
@@ -55,7 +57,25 @@ func exit(code int) {
 	for i := len(fns) - 1; i >= 0; i-- {
 		fns[i]()
 	}
-	exitFn(code)
+}
+
+func exit(code int) {
+	if !exiting.CompareAndSwap(false, true) {
+		select {}
+	}
+	runCleanups()
+	if fn := exitFn; fn != nil {
+		fn(code)
+		return
+	}
+	if ch := exitCh.Load(); ch != nil {
+		select {
+		case *ch <- code:
+		default:
+		}
+		runtime.Goexit()
+	}
+	panic(fmt.Sprintf("adapter: exit(%d) called outside Main", code))
 }
 
 func die(format string, a ...any) {
@@ -364,20 +384,17 @@ func startShim(o shim.Options, env map[string]string) (*proc, error) {
 	// The stock adapter never enters shim.Main, so closed-day compaction starts
 	// here too; its lock serializes this start against a report's (#513).
 	shim.MoveFlatRowsAsync()
-	p := &proc{done: make(chan struct{}), stop: func() { srv.Close() }}
+	p := &proc{done: make(chan struct{}), stop: func() { shutdownServer(srv) }}
 	go func() { srv.Serve(ln); close(p.done) }()
 	return p, nil
 }
 
-// Exit runs the registered cleanups, then exits with code.
-func Exit(code int) { exit(code) }
-
 // Tether is the `ccmorph-core tether <adapter-pid> <state-dir>` body. Its stdin
 // carries the pid of every child to watch, one per line, as the adapter starts
 // them.
-func Tether(args []string) {
+func Tether(args []string) int {
 	if len(args) != 2 {
-		os.Exit(2)
+		return 2
 	}
 	adapter, _ := strconv.Atoi(args[0])
 	state := args[1]
@@ -436,4 +453,5 @@ func Tether(args []string) {
 	if state != "" {
 		os.RemoveAll(state)
 	}
+	return 0
 }

@@ -212,6 +212,22 @@ func (u *usageTapReader) finish() {
 	u.report(true)
 }
 
+func (u *usageTapReader) settleUsage(w wireUsage, in, out int64, badCached bool) {
+	if len(w.Cost) > 0 {
+		u.lease.settle(explicitMicro(w.Cost))
+		return
+	}
+	if w.Input == nil || w.Output == nil || u.model == "" || badCached {
+		return
+	}
+	// A background refresh can populate the cache between turns.
+	p, ok := CachedOwnedPriceBook("").lookup(u.model)
+	if !ok {
+		return
+	}
+	u.lease.settle(p.micro(in, w.Read, w.Write, w.Creation.Hour, out))
+}
+
 func (u *usageTapReader) report(complete bool) {
 	u.once.Do(func() {
 		u.done = true
@@ -239,19 +255,7 @@ func (u *usageTapReader) report(complete bool) {
 		if u.lease == nil || !complete || u.invalid {
 			return
 		}
-		if len(w.Cost) > 0 {
-			u.lease.settle(explicitMicro(w.Cost))
-			return
-		}
-		if w.Input == nil || w.Output == nil || u.model == "" || badCached {
-			return
-		}
-		// A background refresh can populate the cache between turns.
-		p, ok := CachedOwnedPriceBook("").lookup(u.model)
-		if !ok {
-			return
-		}
-		u.lease.settle(p.micro(in, w.Read, w.Write, w.Creation.Hour, out))
+		u.settleUsage(w, in, out, badCached)
 	})
 }
 

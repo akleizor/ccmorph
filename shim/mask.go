@@ -600,6 +600,53 @@ func (m *masker) fetches(command string) bool {
 	return fetchRE.MatchString(command) || (m.commands != nil && m.commands.MatchString(command))
 }
 
+func (t *requestTargets) collectFetches(turns []Span) {
+	body := t.b
+	for _, turn := range turns {
+		if body[turn.Start] != '{' {
+			continue
+		}
+		tms, _ := Object(body, turn.Start)
+		c, ok := lastMember(tms, "content")
+		if !ok || body[c.Start] != '[' {
+			continue
+		}
+		blocks, _ := Array(body, c.Start)
+		for _, bl := range blocks {
+			if body[bl.Start] != '{' {
+				continue
+			}
+			if id, cmd := commandOf(body, bl); id != "" && cmd != "" && t.m.fetches(cmd) {
+				t.fetches[id] = true
+			}
+		}
+	}
+}
+
+func (m *masker) maskEdits(targets []target) ([]Edit, map[string]int) {
+	p := m.pass()
+	var edits []Edit
+	seen := map[string]string{}
+	for _, tg := range targets {
+		ns := p.replace(tg.s)
+		if ns == tg.s {
+			continue
+		}
+		edits = append(edits, Edit{Start: tg.sp.Start, End: tg.sp.End, IsText: true, Text: []byte(ns)})
+		for _, g := range placeholderRE.FindAllStringSubmatch(ns, -1) {
+			seen[g[0]] = g[1]
+		}
+	}
+	if len(edits) == 0 {
+		return nil, nil
+	}
+	masked := map[string]int{}
+	for _, kind := range seen {
+		masked[kind]++
+	}
+	return edits, masked
+}
+
 // maskRequest is body with every secret in it replaced by its placeholder, and
 // how many distinct values of each kind it masked. ok is false when the body
 // cannot be read: the caller then sends nothing. d is the caller's parse of
@@ -610,28 +657,11 @@ func (m *masker) maskRequest(d *doc) (out []byte, masked map[string]int, ok bool
 	}
 	body := d.b
 	t := &requestTargets{b: body, m: m, fetches: map[string]bool{}}
-	msgs, hasMsgs := d.last("messages")
 	var turns []Span
-	if hasMsgs && body[msgs.Start] == '[' {
+	if msgs, hasMsgs := d.last("messages"); hasMsgs && body[msgs.Start] == '[' {
 		turns, _ = Array(body, msgs.Start)
 	}
-	for _, turn := range turns {
-		if body[turn.Start] != '{' {
-			continue
-		}
-		tms, _ := Object(body, turn.Start)
-		if c, ok := lastMember(tms, "content"); ok && body[c.Start] == '[' {
-			blocks, _ := Array(body, c.Start)
-			for _, bl := range blocks {
-				if body[bl.Start] != '{' {
-					continue
-				}
-				if id, cmd := commandOf(body, bl); id != "" && cmd != "" && m.fetches(cmd) {
-					t.fetches[id] = true
-				}
-			}
-		}
-	}
+	t.collectFetches(turns)
 	if sys, ok := d.last("system"); ok {
 		t.content(sys, false, 1)
 	}
@@ -652,19 +682,7 @@ func (m *masker) maskRequest(d *doc) (out []byte, masked map[string]int, ok bool
 		}
 		m.find(tg.s)
 	}
-	p := m.pass()
-	var edits []Edit
-	seen := map[string]string{}
-	for _, tg := range t.out {
-		ns := p.replace(tg.s)
-		if ns == tg.s {
-			continue
-		}
-		edits = append(edits, Edit{Start: tg.sp.Start, End: tg.sp.End, IsText: true, Text: []byte(ns)})
-		for _, g := range placeholderRE.FindAllStringSubmatch(ns, -1) {
-			seen[g[0]] = g[1]
-		}
-	}
+	edits, masked := m.maskEdits(t.out)
 	if len(edits) == 0 {
 		return body, nil, true
 	}
@@ -672,10 +690,6 @@ func (m *masker) maskRequest(d *doc) (out []byte, masked map[string]int, ok bool
 	out, ok = encodeBody(body, edits, false)
 	if !ok {
 		return nil, nil, false
-	}
-	masked = map[string]int{}
-	for _, kind := range seen {
-		masked[kind]++
 	}
 	return out, masked, true
 }

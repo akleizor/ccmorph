@@ -13,7 +13,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestStartGatewayAuthGuards(t *testing.T) {
@@ -676,5 +678,40 @@ func BenchmarkGatewayModelRewrite(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestGatewayServeErrorLoggedAndDoneCloses(t *testing.T) {
+	var mu sync.Mutex
+	var logs []string
+	gw, err := StartGateway(GatewayOptions{
+		Listen:               "127.0.0.1:0",
+		AllowUnauthenticated: true,
+		Resolve:              func(Pick) (Target, error) { return Target{}, nil },
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartGateway: %v", err)
+	}
+	defer gw.Close()
+
+	// Closing the underlying listener directly produces a non-ErrServerClosed error from Serve.
+	if err := gw.ln.Close(); err != nil {
+		t.Fatalf("ln.Close: %v", err)
+	}
+	select {
+	case <-gw.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Gateway.Done() did not close after listener failure")
+	}
+	mu.Lock()
+	joined := strings.Join(logs, "\n")
+	mu.Unlock()
+	if !strings.Contains(joined, "gateway: serve failed:") {
+		t.Fatalf("expected serve failure log, got %q", joined)
 	}
 }

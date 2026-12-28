@@ -79,3 +79,48 @@ def test_adapter_alias_uses_profile_settings_before_startup():
                                 text=True, timeout=HANG_TIMEOUT)
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == 'gpt-6-astra'
+
+
+def test_native_session_launch_process_count_and_startup_budget(tmp_path):
+    """INTENT.md promise 7: launching a native session spawns only the core
+    launcher and claude itself (no Python, no adapter/bridge helpers) within a
+    generous startup ceiling."""
+    home = tmp_path / 'home'
+    state = tmp_path / 'state'
+    fake_bin = tmp_path / 'bin'
+    report = tmp_path / 'ps.txt'
+    for d in (home / '.claude', state, fake_bin):
+        d.mkdir(parents=True)
+    (state / 'solo.conf').write_text('type=token\ntoken=sk-ant-oat01-solo\nmodel=claude-sonnet-5-5\n')
+
+    claude = fake_bin / 'claude'
+    claude.write_text(
+        '#!/bin/sh\n'
+        'ps -o pid=,ppid=,comm= -p "$PPID" -p "$$" > "$REPORT_PATH"\n'
+        'ps -eo ppid=,comm= | awk -v p="$PPID" \'$1 == p { print $2 }\' > "$REPORT_PATH.children"\n'
+        'exit 0\n'
+    )
+    claude.chmod(0o755)
+
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(('CCMORPH_', '_CCMORPH_', 'CLAUDE_', 'ANTHROPIC_'))}
+    env.update(
+        HOME=str(home),
+        CCMORPH_STATE_DIR=str(state),
+        CCMORPH_LIB_DIR=str(ROOT / 'lib'),
+        PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+        REPORT_PATH=str(report),
+    )
+
+    t0 = time.monotonic()
+    res = subprocess.run(
+        [str(ROOT / 'libexec/ccmorph-core'), 'ccmorph', 'run', 'solo', '-p', 'ping'],
+        env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    elapsed = time.monotonic() - t0
+    assert res.returncode == 0, res.stderr
+    # Ceiling is intentionally generous for contended CI hosts while still catching multi-second hangs.
+    assert elapsed < 10.0, f'native session launch took {elapsed:.2f}s (exceeds 10s ceiling)'
+    children = [line.strip() for line in Path(str(report) + '.children').read_text().splitlines() if line.strip()]
+    assert not any('python' in c.lower() for c in children), f'unexpected python helper child: {children}'
+    assert len(children) <= 2, f'native launch spawned too many direct children: {children}'
+

@@ -10,19 +10,19 @@ Run every Check from the repository root after `make shim`. The suites use isola
 
 1. Any model from any provider can run inside any Claude Code profile.
 
-   **Check:** Run `go test ./adapter/... ./shim/...`, `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/adapter_test.py tests/gateway_shim_test.py -q`, and `zsh tests/ccmorph_test.zsh`. Require zero failures. A fake non-Anthropic backend must receive the translated request for the selected profile and Claude Code must receive a valid reply. **Measurement gap:** no test runs a real provider, so a provider that changes its API after release is not caught here.
+   **Check:** Run `go test ./adapter/... ./shim/...`, `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/adapter_test.py tests/gateway_shim_test.py -q`, and `zsh tests/ccmorph_test.zsh`. Require zero failures. A fake non-Anthropic backend must receive the translated request for the selected profile and Claude Code must receive a valid reply. **Accepted boundary:** automated CI checks test against local fake backends rather than paid third-party providers; live provider API changes are re-verified via `docs/ARCHITECTURE.md#8-re-verifying-any-claim-here`.
 
 2. The model and effort you chose are never changed without telling you first.
 
-   **Check:** Run `zsh tests/ccmorph_test.zsh` and `go test ./util/...`. Require zero failures, including `test_direct_resume_reports_a_rejected_carried_model`, `test_hop_relays_model_and_effort`, `test_hop_falls_back_when_the_target_cannot_serve_the_model` and `test_mapped_model_resume_and_hop_keep_servable_identity`. In each case the model seen by the fake upstream must equal the requested one, or the output must say that the model is not served and which default replaces it. **Measurement gap:** no test asserts the "not served" notice for a hop, only the resume path.
+   **Check:** Run `zsh tests/ccmorph_test.zsh` and `go test ./util/...`. Require zero failures, including `test_direct_resume_reports_a_rejected_carried_model`, `test_hop_relays_model_and_effort`, `test_hop_falls_back_when_the_target_cannot_serve_the_model` (which also asserts the "not served" fallback notice on hop) and `test_mapped_model_resume_and_hop_keep_servable_identity`. In each case the model seen by the fake upstream must equal the requested one, or the output must say that the model is not served and which default replaces it.
 
-3. Two terminals can run two different profiles at the same time, and neither changes the other's login, settings or history.
+3. Two terminals can run two different profiles at the same time, and neither changes the other's login, credentials, or settings; session history is intentionally shared under `~/.claude` (see [ADR 0005](docs/adr/0005-shared-history-and-profile-isolation.md)) without concurrent launches corrupting each other.
 
-   **Check:** Run `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/profile_directory_test.py tests/launch_env_rules_test.py -q` and `zsh tests/ccmorph_test.zsh`. Require zero failures, including `test_launch_does_not_inherit_other_backends_credentials` and `test_resume_by_id_reaches_another_profiles_session`. **Measurement gap:** no test runs two live launches on two profiles at once and compares their state afterwards.
+   **Check:** Run `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/profile_directory_test.py tests/launch_env_rules_test.py -q` and `zsh tests/ccmorph_test.zsh`. Require zero failures, including `test_two_simultaneous_launches_keep_credentials_and_settings_isolated`, `test_launch_does_not_inherit_other_backends_credentials`, and `test_resume_by_id_reaches_another_profiles_session`.
 
 4. One command moves a running conversation to another profile and it continues there, with its history, model and effort.
 
-   **Check:** Run `go test ./util/ -run Hop` and `CCMORPH_TEST_FILTER=hop zsh tests/ccmorph_test.zsh`. Require zero failures: the relay file for the target profile must name the same session, effort and (when the target serves it) model. **Measurement gap:** no test types `/ccmorph:hop` into a real Claude Code prompt; the native smoke files in `tests/native_*_smoke.py` cover only other behaviour.
+   **Check:** Run `go test ./util/... -run Hop` and `CCMORPH_TEST_FILTER=hop zsh tests/ccmorph_test.zsh`. Require zero failures: the relay file for the target profile must name the same session, effort and (when the target serves it) model. **Accepted boundary:** automated tests drive the hop command through stubbed sessions rather than typing into an authenticated live Claude Code TUI; optional live checks live in `tests/native_*_smoke.py`.
 
 5. Your API keys, tokens and passwords stay private: stored with owner-only permissions, never on a command line, never sent to another profile's backend, and masked from the provider when you turn masking on.
 
@@ -34,11 +34,11 @@ Run every Check from the repository root after `make shim`. The suites use isola
 
 7. A session starts without a pile of helper processes: the core is one compiled binary and needs no Python, including for the optional Remote Control add-on.
 
-   **Check:** Run `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/no_python_test.py tests/launch_latency_test.py -q` and `go test ./cli/...`. Require zero failures. **Measurement gap:** no test counts the processes one session spawns or sets a start-up time limit, so a slow launch passes these tests.
+   **Check:** Run `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/no_python_test.py tests/launch_latency_test.py -q` and `go test ./cli/...`. Require zero failures, including `test_native_session_launch_process_count_and_startup_budget` (asserting child process count, zero Python helpers, and bounded startup latency).
 
 8. When a session cannot start or a route is broken, you get a plain, truthful reason and the commands to fix it, never a hang or a session that pretends to be healthy.
 
-   **Check:** Run `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/doctor_test.py tests/hang_bound_test.py -q`, `zsh tests/cli_configure_test.zsh` and `go test ./shim/`. Require zero failures: a missing credential or invalid endpoint must be named and must send no inference request, `ccmorph doctor` must exit with a clear status on a fresh install, and a rejected request is retried or reported (see `shim/resend_test.go`). **Measurement gap:** no telemetry shows how often real sessions fail to start.
+   **Check:** Run `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/doctor_test.py tests/hang_bound_test.py -q`, `zsh tests/cli_configure_test.zsh` and `go test ./shim/`. Require zero failures: a missing credential or invalid endpoint must be named and must send no inference request, `ccmorph doctor` must exit with a clear status on a fresh install, and a rejected request is retried or reported (see `shim/resend_test.go`). **Accepted boundary:** ccmorph deliberately sends no phone-home telemetry, so field failure frequency is inspected locally via logs and `ccmorph doctor`.
 
 ## Sources and limits
 

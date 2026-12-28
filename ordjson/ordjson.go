@@ -284,25 +284,26 @@ func Unescape(s []byte) string {
 		case 't':
 			b = append(b, '\t')
 		case 'u':
-			r := hex4(s[i+1:])
-			i += 4
-			if r >= 0xD800 && r <= 0xDBFF && i+6 < len(s) && s[i+1] == '\\' && s[i+2] == 'u' {
-				if r2 := hex4(s[i+3:]); r2 >= 0xDC00 && r2 <= 0xDFFF {
-					b = utf8.AppendRune(b, utf16.DecodeRune(r, r2))
-					i += 6
-					continue
-				}
-			}
-			if r >= 0xD800 && r <= 0xDFFF {
-				b = append(b, byte(0xE0|(r>>12)), byte(0x80|((r>>6)&0x3F)), byte(0x80|(r&0x3F)))
-			} else {
-				b = utf8.AppendRune(b, r)
-			}
+			b, i = appendUnicodeEscape(b, s, i)
 		default:
 			b = append(b, s[i])
 		}
 	}
 	return string(b)
+}
+
+func appendUnicodeEscape(b, s []byte, i int) ([]byte, int) {
+	r := hex4(s[i+1:])
+	i += 4
+	if r >= 0xD800 && r <= 0xDBFF && i+6 < len(s) && s[i+1] == '\\' && s[i+2] == 'u' {
+		if r2 := hex4(s[i+3:]); r2 >= 0xDC00 && r2 <= 0xDFFF {
+			return utf8.AppendRune(b, utf16.DecodeRune(r, r2)), i + 6
+		}
+	}
+	if r >= 0xD800 && r <= 0xDFFF {
+		return append(b, byte(0xE0|(r>>12)), byte(0x80|((r>>6)&0x3F)), byte(0x80|(r&0x3F))), i
+	}
+	return utf8.AppendRune(b, r), i
 }
 
 // unquote turns a string literal the decoder accepted back into a Go string,

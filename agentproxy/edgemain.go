@@ -59,69 +59,9 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 	} else if budget != nil {
 		return fail("a shared edge cannot enforce a per-launch ticket; use ccmorph run <profile>")
 	}
-	daemonCore := os.Getenv("RC_DAEMON_CORE")
-	rawUpstream := os.Getenv("RC_UPSTREAM")
-	leaseRoute := os.Getenv("RC_DAEMON_LEASE") == "1"
-	if !leaseRoute {
-		upstream, err := url.Parse(rawUpstream)
-		if err != nil || upstream.Host == "" {
-			return fail("RC_UPSTREAM is not a URL")
-		}
-	}
-	keyFile := os.Getenv("RC_KEY_FILE")
-	os.Unsetenv("RC_KEY_FILE")
-	key, err := os.ReadFile(keyFile)
-	if keyFile == "" || err != nil {
-		return fail("no route key file")
-	}
-	os.Remove(keyFile) // the key lives in memory only from here
-	if leaseRoute && daemonCore == "" {
-		return fail("RC_DAEMON_LEASE requires RC_DAEMON_CORE")
-	}
-	if *caDir == "" {
-		return fail("--ca-dir is required")
-	}
-	parent, _ := strconv.Atoi(os.Getenv("RC_PARENT_PID"))
-	var tiers map[string]string
-	if t := os.Getenv("RC_TIERS"); t != "" {
-		if tiers = stringMap([]byte(t)); tiers == nil {
-			return fail("RC_TIERS is not a JSON object")
-		}
-	}
-	var modelMap map[string]string
-	if m := os.Getenv("RC_MODEL_MAP"); m != "" {
-		if modelMap = stringMap([]byte(m)); modelMap == nil {
-			return fail("RC_MODEL_MAP is not a JSON object")
-		}
-	}
-	var daemon *DaemonConfig
-	if daemonCore != "" {
-		state := os.Getenv("RC_DAEMON_STATE")
-		profiles := os.Getenv("RC_DAEMON_PROFILES")
-		if state == "" || profiles == "" {
-			return fail("RC_DAEMON_STATE and RC_DAEMON_PROFILES are required with RC_DAEMON_CORE")
-		}
-		daemon = &DaemonConfig{Core: daemonCore, StateDir: state, Profiles: profiles,
-			RouteProfile: os.Getenv("RC_ROUTE_PROFILE"), Model: os.Getenv("RC_ROUTE_MODEL")}
-	}
-	e := NewEdge(&Edge{
-		Upstream: nil, Key: strings.TrimSpace(string(key)), Tiers: tiers, ModelMap: modelMap,
-		Inference: os.Getenv("RC_INFERENCE"), Parent: parent, ParentStarted: os.Getenv("RC_PARENT_STARTED"),
-		Daemon: daemon,
-	})
-	if leaseRoute {
-		leaseUpstream, err := e.AcquireRouteLease()
-		if err != nil {
-			return fail("%v", err)
-		}
-		u, err := url.Parse(leaseUpstream)
-		if err != nil || u.Host == "" {
-			return fail("daemon lease returned an invalid upstream %q", leaseUpstream)
-		}
-		e.Upstream = u
-	} else {
-		upstream, _ := url.Parse(rawUpstream)
-		e.Upstream = upstream
+	e, leaseRoute, err := edgeFromEnv(*caDir)
+	if err != nil {
+		return fail("%v", err)
 	}
 	if path := os.Getenv("RC_LOG"); path != "" {
 		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
@@ -170,4 +110,72 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 	e.Stop()
 	e.ForgetHeld()
 	return 0
+}
+
+func edgeFromEnv(caDir string) (*Edge, bool, error) {
+	daemonCore := os.Getenv("RC_DAEMON_CORE")
+	rawUpstream := os.Getenv("RC_UPSTREAM")
+	leaseRoute := os.Getenv("RC_DAEMON_LEASE") == "1"
+	if !leaseRoute {
+		upstream, err := url.Parse(rawUpstream)
+		if err != nil || upstream.Host == "" {
+			return nil, false, fmt.Errorf("RC_UPSTREAM is not a URL")
+		}
+	}
+	keyFile := os.Getenv("RC_KEY_FILE")
+	os.Unsetenv("RC_KEY_FILE")
+	key, err := os.ReadFile(keyFile)
+	if keyFile == "" || err != nil {
+		return nil, false, fmt.Errorf("no route key file")
+	}
+	os.Remove(keyFile) // the key lives in memory only from here
+	if leaseRoute && daemonCore == "" {
+		return nil, false, fmt.Errorf("RC_DAEMON_LEASE requires RC_DAEMON_CORE")
+	}
+	if caDir == "" {
+		return nil, false, fmt.Errorf("--ca-dir is required")
+	}
+	parent, _ := strconv.Atoi(os.Getenv("RC_PARENT_PID"))
+	var tiers map[string]string
+	if t := os.Getenv("RC_TIERS"); t != "" {
+		if tiers = stringMap([]byte(t)); tiers == nil {
+			return nil, false, fmt.Errorf("RC_TIERS is not a JSON object")
+		}
+	}
+	var modelMap map[string]string
+	if m := os.Getenv("RC_MODEL_MAP"); m != "" {
+		if modelMap = stringMap([]byte(m)); modelMap == nil {
+			return nil, false, fmt.Errorf("RC_MODEL_MAP is not a JSON object")
+		}
+	}
+	var daemon *DaemonConfig
+	if daemonCore != "" {
+		state := os.Getenv("RC_DAEMON_STATE")
+		profiles := os.Getenv("RC_DAEMON_PROFILES")
+		if state == "" || profiles == "" {
+			return nil, false, fmt.Errorf("RC_DAEMON_STATE and RC_DAEMON_PROFILES are required with RC_DAEMON_CORE")
+		}
+		daemon = &DaemonConfig{Core: daemonCore, StateDir: state, Profiles: profiles,
+			RouteProfile: os.Getenv("RC_ROUTE_PROFILE"), Model: os.Getenv("RC_ROUTE_MODEL")}
+	}
+	e := NewEdge(&Edge{
+		Upstream: nil, Key: strings.TrimSpace(string(key)), Tiers: tiers, ModelMap: modelMap,
+		Inference: os.Getenv("RC_INFERENCE"), Parent: parent, ParentStarted: os.Getenv("RC_PARENT_STARTED"),
+		Daemon: daemon,
+	})
+	if leaseRoute {
+		leaseUpstream, err := e.AcquireRouteLease()
+		if err != nil {
+			return nil, false, err
+		}
+		u, err := url.Parse(leaseUpstream)
+		if err != nil || u.Host == "" {
+			return nil, false, fmt.Errorf("daemon lease returned an invalid upstream %q", leaseUpstream)
+		}
+		e.Upstream = u
+	} else {
+		upstream, _ := url.Parse(rawUpstream)
+		e.Upstream = upstream
+	}
+	return e, leaseRoute, nil
 }

@@ -9,7 +9,7 @@ package paths
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"os"
 	"os/exec"
 	"os/user"
@@ -53,32 +53,51 @@ var AccountHome = func() string {
 	return ""
 }
 
+// ErrNoHome is returned by HomeErr (and panicked by Home) when neither HOME nor
+// an account home directory is known. Command entrypoints in cmd/ recover it,
+// print its message to stderr, and exit 1.
+var ErrNoHome = errors.New("ccmorph: HOME is unset and no home directory is known; set HOME")
+
+// HomeErr resolves the home directory without panicking: $HOME, else the
+// account's own from the password database (re-exported as HOME for every later
+// reader), else ErrNoHome.
+func HomeErr() (string, error) {
+	if home, err := os.UserHomeDir(); err == nil {
+		return home, nil
+	}
+	home := AccountHome()
+	if home == "" {
+		return "", ErrNoHome
+	}
+	os.Setenv("HOME", home)
+	return home, nil
+}
+
 // Home is the home directory the profile root is built on: $HOME, else the
 // account's own from the password database — and when it had to look, the
 // answer is re-exported as HOME for every later reader (#138: canonical
 // settings, the projects stores, doctor, rm, setup-profile, settings-compose
 // and Claude Code itself all read HOME), never a path relative to the cwd.
 // With neither HOME nor an account home nothing absolute can be built on, so
-// the process stops there with the one reason and the fix, as the launcher
-// always has.
+// Home panics with ErrNoHome for the command entrypoint to report and exit 1.
 func Home() string {
-	if home, err := os.UserHomeDir(); err == nil {
-		return home
+	home, err := HomeErr()
+	if err != nil {
+		panic(err)
 	}
-	home := AccountHome()
-	if home == "" {
-		fmt.Fprintln(os.Stderr, "ccmorph: HOME is unset and no home directory is known; set HOME")
-		os.Exit(1)
-	}
-	os.Setenv("HOME", home)
 	return home
 }
+
+// ClaudeHomeFor returns Claude Code's own directory (~/.claude) under home.
+// Every caller that constructs a user's .claude root over an explicit home
+// directory goes through this single owner instead of spelling ".claude" again.
+func ClaudeHomeFor(home string) string { return filepath.Join(home, ".claude") }
 
 // ClaudeHome is Claude Code's own directory over Home, ~/.claude: the
 // canonical settings, the shared projects store and the profile links all
 // hang off it. Built on Home, never on a raw $HOME, so an unset HOME never
 // makes it relative to the cwd (#138).
-func ClaudeHome() string { return filepath.Join(Home(), ".claude") }
+func ClaudeHome() string { return ClaudeHomeFor(Home()) }
 
 // ProfileRoot is where profiles and the registry live, the ladder every
 // builder of that root answers: $CCMORPH_STATE_DIR, else

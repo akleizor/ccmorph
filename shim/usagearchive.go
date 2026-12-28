@@ -166,6 +166,30 @@ func usageRowsNamed(dir string, names []string) ([]storedUsageRow, error) {
 	return out, nil
 }
 
+func scanTopMember(data []byte, i int) (key string, vs, ve, next int, ok bool) {
+	if data[i] != '"' {
+		return "", 0, 0, 0, false
+	}
+	ke := scanString(data, i)
+	if ke >= len(data) || data[ke-1] != '"' {
+		return "", 0, 0, 0, false
+	}
+	key = Unquote(data[i:ke])
+	i = skipWS(data, ke)
+	if i >= len(data) || data[i] != ':' {
+		return "", 0, 0, 0, false
+	}
+	vs = skipWS(data, i+1)
+	if vs >= len(data) {
+		return "", 0, 0, 0, false
+	}
+	ve = scanValue(data, vs)
+	if ve <= vs || ve >= len(data) {
+		return "", 0, 0, 0, false
+	}
+	return key, vs, ve, skipWS(data, ve), true
+}
+
 // namesResponse is the archive scan's cheap filter: the row's top-level
 // response_id member decodes to this id. The writer JSON-escapes non-ASCII
 // ids, so raw bytes cannot carry the decoded identity; scan the top-level
@@ -182,34 +206,18 @@ func namesResponse(data []byte, responseID string) bool {
 	id := ""
 	found := false
 	for i < len(data) && data[i] != '}' {
-		if data[i] != '"' {
-			return false
-		}
-		ke := scanString(data, i)
-		if ke >= len(data) || data[ke-1] != '"' {
-			return false
-		}
-		key := Unquote(data[i:ke])
-		i = skipWS(data, ke)
-		if i >= len(data) || data[i] != ':' {
-			return false
-		}
-		i = skipWS(data, i+1)
-		if i >= len(data) {
-			return false
-		}
-		ve := scanValue(data, i)
-		if ve <= i || ve >= len(data) {
+		key, vs, ve, next, ok := scanTopMember(data, i)
+		if !ok {
 			return false
 		}
 		if key == "response_id" {
-			if data[i] == '"' && data[ve-1] == '"' {
-				id, found = Unquote(data[i:ve]), true
+			if data[vs] == '"' && data[ve-1] == '"' {
+				id, found = Unquote(data[vs:ve]), true
 			} else {
 				id, found = "", false
 			}
 		}
-		i = skipWS(data, ve)
+		i = next
 		if i < len(data) && data[i] == ',' {
 			i = skipWS(data, i+1)
 			if i >= len(data) || data[i] == '}' {

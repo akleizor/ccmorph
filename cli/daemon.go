@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -29,6 +30,13 @@ const (
 	defaultSupervisedProfileIdle = 10 * time.Minute
 	defaultAutoProfileIdle       = 60 * time.Second
 	defaultAutoDaemonIdle        = 30 * time.Second
+	daemonShutdownTimeout        = 5 * time.Second
+	daemonDrainShutdownTimeout   = 1 * time.Second
+)
+
+var (
+	errDaemonDraining = errors.New("daemon draining")
+	daemonCoreID      = util.CurrentCoreIdentity
 )
 
 // isScriptFile reports whether path begins with a #! shebang (used to honour
@@ -97,10 +105,11 @@ type daemonServer struct {
 	binID       string
 	binPath     string
 	proxyEnv    string
-	supervised  bool
-	idleProfile time.Duration
-	idleDaemon  time.Duration
-	logf        func(format string, args ...any)
+	supervised      bool
+	idleProfile     time.Duration
+	idleDaemon      time.Duration
+	shutdownTimeout time.Duration
+	logf            func(format string, args ...any)
 
 	mu        sync.Mutex
 	profiles  map[string]*daemonProfile
@@ -145,7 +154,7 @@ func newDaemonServer(stateDir, profileDirs string, supervised bool, logf func(st
 		stateDir:     stateDir,
 		profileDirs:  profileDirs,
 		sockPath:     util.DaemonSocketPath(stateDir),
-		binID:        util.CurrentCoreIdentity(),
+		binID:        daemonCoreID(),
 		binPath:      binPath,
 		versionProbe: util.BinaryFileVersion,
 		proxyEnv:     util.AmbientProxyFingerprint(),
@@ -162,6 +171,66 @@ func newDaemonServer(stateDir, profileDirs string, supervised bool, logf func(st
 	}
 }
 
+// acquireControlLock serializes socket probe/drain/unlink/bind across processes
+// via DaemonLockPath. When EnsureDaemonRunning spawns an auto-daemon child, it
+// passes its already-flocked open file description via CCMORPH_DAEMON_LOCK_FD;
+// the child recognizes the matching file and closes only its own duplicated fd
+// on return (without LOCK_UN) so the parent retains lock ownership through its
+// readiness probe and neither side deadlocks.
+func (d *daemonServer) acquireControlLock() (func(), error) {
+	lockPath := util.DaemonLockPath(d.stateDir)
+	if raw := os.Getenv(util.DaemonLockFDEnv); raw != "" {
+		_ = os.Unsetenv(util.DaemonLockFDEnv)
+		if fd, err := strconv.Atoi(raw); err == nil && fd >= 3 {
+			var fdSt syscall.Stat_t
+			if err := syscall.Fstat(fd, &fdSt); err == nil {
+				if fi, err := os.Stat(lockPath); err == nil {
+					if lockSt, ok := fi.Sys().(*syscall.Stat_t); ok && fdSt.Dev == lockSt.Dev && fdSt.Ino == lockSt.Ino {
+						return func() { _ = syscall.Close(fd) }, nil
+					}
+				}
+			}
+		}
+	}
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			_ = lf.Close()
+			return nil, err
+		}
+		break
+	}
+	return func() {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
+	}, nil
+}
+
+func (d *daemonServer) armIdleDaemonLocked() {
+	if d.closed || d.draining || d.supervised || d.idleDaemon <= 0 || len(d.leases) != 0 {
+		return
+	}
+	d.evict.cancel()
+	gen := d.evict.gen
+	d.evict.timer = time.AfterFunc(d.idleDaemon, func() {
+		d.expireIdleDaemon(gen)
+	})
+}
+
+func (d *daemonServer) ensureIdleDaemonArmed() {
+	d.mu.Lock()
+	if d.evict.timer == nil {
+		d.armIdleDaemonLocked()
+	}
+	d.mu.Unlock()
+}
+
 // StartControl binds the daemon's private Unix control socket. When supervised
 // (`ccmorph serve`) and another healthy supervised daemon with the same binary
 // already owns the socket, StartControl returns nil without clobbering it so
@@ -173,6 +242,12 @@ func (d *daemonServer) StartControl() error {
 	if err := os.MkdirAll(filepath.Dir(d.sockPath), 0o700); err != nil {
 		return err
 	}
+	unlock, err := d.acquireControlLock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	if h, err := util.ProbeDaemonHealth(d.sockPath); err == nil {
 		if d.supervised && h.Supervised && h.Binary == d.binID {
 			return nil
@@ -209,11 +284,12 @@ func (d *daemonServer) StartControl() error {
 	mux.HandleFunc("/evict", d.handleEvict)
 	mux.HandleFunc("/drain", d.handleDrain)
 
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	d.mu.Lock()
 	d.ln = ln
 	d.sockInfo = info
 	d.sockBound = true
-	d.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	d.srv = srv
 	d.mu.Unlock()
 
 	rec, _ := json.Marshal(util.DaemonRecord{
@@ -241,8 +317,20 @@ func (d *daemonServer) StartControl() error {
 	}
 
 	go func() {
-		_ = d.srv.Serve(ln)
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			d.mu.Lock()
+			intentional := d.draining || d.closed
+			d.mu.Unlock()
+			if !intentional {
+				d.logf("control socket serve failed: %v", err)
+				d.Close()
+			}
+		}
 	}()
+
+	d.mu.Lock()
+	d.armIdleDaemonLocked()
+	d.mu.Unlock()
 	return nil
 }
 
@@ -272,11 +360,16 @@ func (d *daemonServer) unlinkOwnedSocketLocked() {
 func (d *daemonServer) Close() {
 	d.closeOnce.Do(func() {
 		d.mu.Lock()
+		wasDraining := d.draining
+		zeroLeases := len(d.leases) == 0
+		shutdownTimeout := d.shutdownTimeout
 		d.closed = true
+		d.draining = true
 		d.evict.cancel()
 		d.unlinkOwnedSocketLocked()
 		srv := d.srv
 		ln := d.ln
+		d.ln = nil
 		var insts []*adapter.Instance
 		for _, dp := range d.profiles {
 			dp.evict.cancel()
@@ -294,7 +387,19 @@ func (d *daemonServer) Close() {
 
 		close(d.done)
 		if srv != nil {
-			_ = srv.Close()
+			if shutdownTimeout <= 0 {
+				if wasDraining && zeroLeases {
+					shutdownTimeout = daemonDrainShutdownTimeout
+				} else {
+					shutdownTimeout = daemonShutdownTimeout
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+			err := srv.Shutdown(ctx)
+			cancel()
+			if err != nil {
+				_ = srv.Close()
+			}
 		}
 		if ln != nil {
 			_ = ln.Close()
@@ -325,9 +430,9 @@ func (d *daemonServer) acquireProfile(name, model, role string, launcherPID int)
 
 	var closeOld *adapter.Instance
 	d.mu.Lock()
-	if d.closed {
+	if d.closed || d.draining {
 		d.mu.Unlock()
-		return 0, "", errors.New("daemon closed")
+		return 0, "", errDaemonDraining
 	}
 	d.evict.cancel()
 	dp := d.profiles[name]
@@ -368,13 +473,25 @@ func (d *daemonServer) acquireProfile(name, model, role string, launcherPID int)
 			Logf:        d.logf,
 		})
 		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			if inst != nil {
+				inst.Close()
+			}
+			return
+		}
 		dp.inst, dp.err, dp.at = inst, startErr, time.Now()
 		d.mu.Unlock()
 	})
 
 	d.mu.Lock()
+	closed := d.closed
 	inst, startErr := dp.inst, dp.err
 	d.mu.Unlock()
+	if closed {
+		d.releaseLease(id)
+		return 0, "", errDaemonDraining
+	}
 	if startErr != nil {
 		d.releaseLease(id)
 		return 0, "", startErr
@@ -418,13 +535,10 @@ func (d *daemonServer) releaseLease(id uint64) {
 	}
 	if len(d.leases) == 0 && !d.closed {
 		if d.draining {
+			d.closed = true
 			shouldClose = true
 		} else if !d.supervised && d.idleDaemon > 0 {
-			d.evict.cancel()
-			gen := d.evict.gen
-			d.evict.timer = time.AfterFunc(d.idleDaemon, func() {
-				d.expireIdleDaemon(gen)
-			})
+			d.armIdleDaemonLocked()
 		}
 	}
 	d.mu.Unlock()
@@ -455,11 +569,14 @@ func (d *daemonServer) expireIdleProfile(name string, dp *daemonProfile, gen uin
 
 func (d *daemonServer) expireIdleDaemon(gen uint64) {
 	d.mu.Lock()
-	shouldClose := !d.closed && !d.supervised && len(d.leases) == 0 && d.evict.gen == gen
-	d.mu.Unlock()
-	if shouldClose {
-		d.Close()
+	if d.closed || d.supervised || len(d.leases) != 0 || d.evict.gen != gen {
+		d.mu.Unlock()
+		return
 	}
+	d.closed = true
+	d.draining = true
+	d.mu.Unlock()
+	d.Close()
 }
 
 // Evict removes name from the active profile pool, closing its instance immediately
@@ -496,6 +613,9 @@ func (d *daemonServer) Drain() {
 	ln := d.ln
 	d.ln = nil
 	empty := len(d.leases) == 0
+	if empty {
+		d.closed = true
+	}
 	d.mu.Unlock()
 	if ln != nil {
 		_ = ln.Close()
@@ -587,13 +707,28 @@ func (d *daemonServer) handleDrain(w http.ResponseWriter, r *http.Request) {
 	d.Drain()
 }
 
+func writeDrainingResponse(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Ccmorph-Draining", "1")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_, _ = w.Write([]byte("{\"error\":\"daemon draining\",\"draining\":true}\n"))
+}
+
 func (d *daemonServer) handleLease(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	d.mu.Lock()
+	draining := d.closed || d.draining
+	d.mu.Unlock()
+	if draining {
+		writeDrainingResponse(w)
+		return
+	}
 	var req util.LeaseRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Profile == "" {
+		d.ensureIdleDaemonArmed()
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
@@ -602,13 +737,19 @@ func (d *daemonServer) handleLease(w http.ResponseWriter, r *http.Request) {
 		role = "subagent"
 	}
 	id, port, err := d.acquireProfile(req.Profile, req.Model, role, req.LauncherPID)
-	w.Header().Set("Content-Type", "application/x-ndjson")
 	if err != nil {
+		if errors.Is(err, errDaemonDraining) {
+			writeDrainingResponse(w)
+			return
+		}
+		d.ensureIdleDaemonArmed()
+		w.Header().Set("Content-Type", "application/x-ndjson")
 		var refusal *adapter.RefusalError
 		refused := errors.As(err, &refusal) && refusal.Refused
 		_ = json.NewEncoder(w).Encode(util.LeaseResponse{OK: false, Refused: refused, Error: err.Error()})
 		return
 	}
+	w.Header().Set("Content-Type", "application/x-ndjson")
 	defer d.releaseLease(id)
 	_ = json.NewEncoder(w).Encode(util.LeaseResponse{OK: true, PID: os.Getpid(), Port: port})
 	if fl, ok := w.(http.Flusher); ok {

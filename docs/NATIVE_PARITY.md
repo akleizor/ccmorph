@@ -120,7 +120,7 @@ Architectural north star: `ccmorph` is a **thin, low-friction layer over native 
 1. **Completed Thin-Core Simplifications (Track 2 & 3 — zero `over-engineered` rows remaining)**:
    - `#1800`–`#1904`: thin-core `.go-arch-lint.yml` boundary isolation, in-process window/lock calls, zero-alloc scans, single-pass diagnostics, and gateway/translator/agentproxy cleanups.
    - `#2053` & `#2151`: full `ctxwindow/` consolidation (-5,352 net LOC).
-   - `#2037` (`#2068`, `#2127`, `#2128`, `#2129`, `#2141`, `#2157`): dissolved `util/misc.go`, split `util/{setup,migrate,history,fetch}.go`, retired installer-only `util` verbs, and cut `install.sh` from 1,628 -> 156 LOC delegating to `cli/install.go` (-1,412 net LOC).
+   - `#2037` (`#2068`, `#2127`, `#2128`, `#2129`, `#2141`, `#2157`): dissolved the old misc helper file, split `util/{setup,migrate,history,fetch}.go`, retired installer-only `util` verbs, and cut `install.sh` from 1,628 -> 156 LOC delegating to `cli/install.go` (-1,412 net LOC).
    - `#1991` (`#1962`–`#1964`, `#2150`, `#2158`, `#2160`): ported Remote Control launcher and `rc-hosts` supervisor from Python to native Go (`rc/launcher.go`, `rc/hosts.go`) and cut `addons/remote-control/` over to <1 KB thin wrappers (-14,344 net LOC).
    - Next: `SLIM-18`/`SLIM-19` final `util/` filename tidy-up and post-`#1991` cleanup.
 2. **Router v2 rewrite & benchmark hardening (Track 1 — `v0.6.61+`)**:

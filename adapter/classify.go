@@ -354,13 +354,7 @@ func autoVerdictContext(ctx context.Context, listing []any, dialects map[string]
 func classifyLockedContext(ctx context.Context, base, key, cache, required string, auto bool, listing []any, fallback *error) ([]Row, error) {
 	// Load the cache FIRST so an inventory failure can fall back to it.
 	cached := cachedRows(base, cache)
-	known := map[string]Row{}
-	for _, r := range cached {
-		if unsettled(r) {
-			continue
-		}
-		known[r.Model] = r
-	}
+	known := settledClassificationRows(cached)
 	// The launch we waited on may have just cached the selected model.
 	if required != "" {
 		if rows, err := cachedSelection(base, cache, cached, required); rows != nil || err != nil {
@@ -368,59 +362,10 @@ func classifyLockedContext(ctx context.Context, base, key, cache, required strin
 		}
 	}
 
-	knownNames := func() []string {
-		names := make([]string, 0, len(known))
-		for m := range known {
-			names = append(names, m)
-		}
-		sort.Strings(names)
-		return names
-	}
-	// A selected model absent from the cache is classified ALONE: a full
-	// inventory sweep buys nothing this launch needs. Every cached row is kept.
-	// listing is the model listing this pass fetched, nil when none was fetched
-	// (the selected-model path skips inventory, or inventory failed); the auto
-	// sweep answers its fresh models from it rather than GET it once per model.
-	var models []string
-	fellBackToCache := false
 	shownBase := profile.RedactURL(base)
-	if cur, have := known[required]; required != "" && (!have || (cur.origin == expiredFallback && !guardedLaunch())) {
-		logf("classifying only the requested model %s on %s (%d cached row(s) kept, no inventory scan)",
-			shim.PyRepr(required), shownBase, len(known))
-		models = knownNames()
-		if !have {
-			models = append(models, required)
-		}
-	} else {
-		// Inventory only discovers models NEW since the last launch; if it fails,
-		// fall back to the cache rather than dying.
-		var err error
-		listing, models, err = inventoryListing(ctx, base, key, nil)
-		if err != nil {
-			listing = nil
-			// A refusal the endpoint answered is not a discovery failure: with no
-			// model named, cached rows are endpoint knowledge, not a model choice,
-			// and a launch must not front a session that never picked one (#357).
-			var refused refusingStatus
-			if required == "" && errors.As(err, &refused) {
-				return nil, err
-			}
-			if len(known) == 0 {
-				return nil, err // no cache to fall back on
-			}
-			// The cache answers with no error from here on, so record why: a
-			// --print-config pass must still know its probes failed (GH-592).
-			*fallback = err
-			fellBackToCache = true
-			logf("inventory failed (%v); falling back to %d cached model(s) for %s", redactURLErr(err), len(known), shownBase)
-			models = knownNames()
-		} else {
-			// A gateway listing may name the same model id more than once;
-			// deduplicate before probing so each id is probed and returned once.
-			models = slices.Clone(models)
-			sort.Strings(models)
-			models = slices.Compact(models)
-		}
+	listing, models, fellBackToCache, err := classificationInventory(ctx, base, key, required, shownBase, listing, known, fallback)
+	if err != nil {
+		return nil, err
 	}
 
 	var dialects map[string]string
@@ -428,32 +373,7 @@ func classifyLockedContext(ctx context.Context, base, key, cache, required strin
 		dialects = declaredDialects(listing)
 	}
 
-	var fresh []string
-	for _, m := range models {
-		cur, ok := known[m]
-		if !ok {
-			fresh = append(fresh, m)
-			continue
-		}
-		if fellBackToCache || cur.origin != expiredFallback {
-			continue
-		}
-		if required != "" {
-			if m == required && !guardedLaunch() {
-				fresh = append(fresh, m)
-			}
-			continue
-		}
-		// In a no-model auto sweep, only re-probe a stale fallback row when the
-		// listing declares a strictly higher-precedence dialect (anthropic or
-		// responses); never overwrite chat-noreason / Cap with metadata-only chat.
-		if auto {
-			if _, upgrade := upgradeDeclaredRow(cur, dialects[m]); !upgrade {
-				continue
-			}
-		}
-		fresh = append(fresh, m)
-	}
+	fresh := freshClassificationModels(models, known, dialects, required, fellBackToCache, auto)
 	if len(fresh) > 0 {
 		logf("probing %d new model(s) of %d on %s", len(fresh), len(models), shownBase)
 		if auto {
@@ -464,41 +384,7 @@ func classifyLockedContext(ctx context.Context, base, key, cache, required strin
 		logf("Cache: %s", cache)
 
 		one := func(model string) Row {
-			var r Row
-			if auto {
-				dialect, note, status := autoVerdictContext(ctx, listing, dialects, base, key, model)
-				fromMeta := dialect != "unusable"
-				if dialect == "unusable" && model == required && status != 401 && status != 403 {
-					// A key the endpoint rejected answers every inference request
-					// the same way; the listing already said so (#374).
-					if guardedLaunch() {
-						// A guarded launch (#1285) sends nothing it has not
-						// admitted, and a probe is a billed message like any
-						// other: the metadata verdict stands, and a launch that
-						// needs more than metadata refuses rather than buying
-						// the answer with the caller's allowance.
-						return Row{Model: model, Dialect: dialect, Note: noInference + ": guarded launch needs declared endpoints or a cached dialect"}
-					}
-					logf("Checking compatibility for %s: up to four small inference requests (8/16 output tokens each); charges may apply.", shim.PyRepr(model))
-					dialect, note, status = dialectOf(ctx, base, key, model, true)
-				}
-				r = Row{Model: model, Dialect: dialect, Note: note, Status: status}
-				if fromMeta {
-					r.origin = declaredRow
-				}
-			} else {
-				dialect, note, status := dialectOf(ctx, base, key, model, false)
-				r = Row{Model: model, Dialect: dialect, Note: note, Status: status, Cap: outputCap(ctx, base, key, model, dialect)}
-				if dialect == "anthropic" {
-					r.Nothink = reasonsByDefault(ctx, base, key, model)
-					r.IDRecycle = recyclesToolIDs(ctx, base, key, model)
-				}
-			}
-			r.ProbedAt = nowFn().Unix()
-			if r.Dialect != "unusable" && r.Status == 0 {
-				r.origin = provisionalProbe
-			}
-			return r
+			return probeClassificationRow(ctx, listing, dialects, base, key, required, model, auto)
 		}
 		applyProbeResult := func(r Row) { known[r.Model] = mergeProbeRow(known[r.Model], r, auto) }
 		if required != "" {
@@ -541,6 +427,151 @@ func classifyLockedContext(ctx context.Context, base, key, cache, required strin
 	}
 	sortRows(rows)
 
+	cacheClassificationRows(base, cache, rows, known, auto)
+
+	if err := classifySelectionError(rows, required, shownBase); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func settledClassificationRows(cached []Row) map[string]Row {
+	known := map[string]Row{}
+	for _, r := range cached {
+		if unsettled(r) {
+			continue
+		}
+		known[r.Model] = r
+	}
+	return known
+}
+
+func classificationInventory(ctx context.Context, base, key, required, shownBase string, listing []any, known map[string]Row, fallback *error) ([]any, []string, bool, error) {
+	knownNames := func() []string {
+		names := make([]string, 0, len(known))
+		for m := range known {
+			names = append(names, m)
+		}
+		sort.Strings(names)
+		return names
+	}
+	// A selected model absent from the cache is classified ALONE: a full
+	// inventory sweep buys nothing this launch needs. Every cached row is kept.
+	// listing is the model listing this pass fetched, nil when none was fetched
+	// (the selected-model path skips inventory, or inventory failed); the auto
+	// sweep answers its fresh models from it rather than GET it once per model.
+	var models []string
+	fellBackToCache := false
+	if cur, have := known[required]; required != "" && (!have || (cur.origin == expiredFallback && !guardedLaunch())) {
+		logf("classifying only the requested model %s on %s (%d cached row(s) kept, no inventory scan)",
+			shim.PyRepr(required), shownBase, len(known))
+		models = knownNames()
+		if !have {
+			models = append(models, required)
+		}
+	} else {
+		// Inventory only discovers models NEW since the last launch; if it fails,
+		// fall back to the cache rather than dying.
+		var err error
+		listing, models, err = inventoryListing(ctx, base, key, nil)
+		if err != nil {
+			listing = nil
+			// A refusal the endpoint answered is not a discovery failure: with no
+			// model named, cached rows are endpoint knowledge, not a model choice,
+			// and a launch must not front a session that never picked one (#357).
+			var refused refusingStatus
+			if required == "" && errors.As(err, &refused) {
+				return nil, nil, false, err
+			}
+			if len(known) == 0 {
+				return nil, nil, false, err // no cache to fall back on
+			}
+			// The cache answers with no error from here on, so record why: a
+			// --print-config pass must still know its probes failed (GH-592).
+			*fallback = err
+			fellBackToCache = true
+			logf("inventory failed (%v); falling back to %d cached model(s) for %s", redactURLErr(err), len(known), shownBase)
+			models = knownNames()
+		} else {
+			// A gateway listing may name the same model id more than once;
+			// deduplicate before probing so each id is probed and returned once.
+			models = slices.Clone(models)
+			sort.Strings(models)
+			models = slices.Compact(models)
+		}
+	}
+	return listing, models, fellBackToCache, nil
+}
+
+func freshClassificationModels(models []string, known map[string]Row, dialects map[string]string, required string, fellBackToCache, auto bool) []string {
+	var fresh []string
+	for _, m := range models {
+		cur, ok := known[m]
+		if !ok {
+			fresh = append(fresh, m)
+			continue
+		}
+		if fellBackToCache || cur.origin != expiredFallback {
+			continue
+		}
+		if required != "" {
+			if m == required && !guardedLaunch() {
+				fresh = append(fresh, m)
+			}
+			continue
+		}
+		// In a no-model auto sweep, only re-probe a stale fallback row when the
+		// listing declares a strictly higher-precedence dialect (anthropic or
+		// responses); never overwrite chat-noreason / Cap with metadata-only chat.
+		if auto {
+			if _, upgrade := upgradeDeclaredRow(cur, dialects[m]); !upgrade {
+				continue
+			}
+		}
+		fresh = append(fresh, m)
+	}
+	return fresh
+}
+
+func probeClassificationRow(ctx context.Context, listing []any, dialects map[string]string, base, key, required, model string, auto bool) Row {
+	var r Row
+	if auto {
+		dialect, note, status := autoVerdictContext(ctx, listing, dialects, base, key, model)
+		fromMeta := dialect != "unusable"
+		if dialect == "unusable" && model == required && status != 401 && status != 403 {
+			// A key the endpoint rejected answers every inference request
+			// the same way; the listing already said so (#374).
+			if guardedLaunch() {
+				// A guarded launch (#1285) sends nothing it has not
+				// admitted, and a probe is a billed message like any
+				// other: the metadata verdict stands, and a launch that
+				// needs more than metadata refuses rather than buying
+				// the answer with the caller's allowance.
+				return Row{Model: model, Dialect: dialect, Note: noInference + ": guarded launch needs declared endpoints or a cached dialect"}
+			}
+			logf("Checking compatibility for %s: up to four small inference requests (8/16 output tokens each); charges may apply.", shim.PyRepr(model))
+			dialect, note, status = dialectOf(ctx, base, key, model, true)
+		}
+		r = Row{Model: model, Dialect: dialect, Note: note, Status: status}
+		if fromMeta {
+			r.origin = declaredRow
+		}
+	} else {
+		dialect, note, status := dialectOf(ctx, base, key, model, false)
+		r = Row{Model: model, Dialect: dialect, Note: note, Status: status, Cap: outputCap(ctx, base, key, model, dialect)}
+		if dialect == "anthropic" {
+			r.Nothink = reasonsByDefault(ctx, base, key, model)
+			r.IDRecycle = recyclesToolIDs(ctx, base, key, model)
+		}
+	}
+	r.ProbedAt = nowFn().Unix()
+	if r.Dialect != "unusable" && r.Status == 0 {
+		r.origin = provisionalProbe
+	}
+	return r
+}
+
+func cacheClassificationRows(base, cache string, rows []Row, known map[string]Row, auto bool) {
 	// An unsettled verdict (the gateway's own refusal, or no answer) says nothing
 	// about the model, so it is not cached -- but it must not suppress the
 	// verdicts of the models that answered cleanly either: omitting a shaky model
@@ -576,29 +607,32 @@ func classifyLockedContext(ctx context.Context, base, key, cache, required strin
 		}
 	}
 
+}
+
+func classifySelectionError(rows []Row, required, shownBase string) error {
 	// A requested model that just probed unusable is a named failure, not a
 	// silent fall-through to whatever else is cached.
 	if required != "" {
 		for _, r := range rows {
 			if r.Model == required && r.Dialect == "unusable" {
 				if guardedLaunch() && strings.HasPrefix(r.Note, noInference) {
-					return nil, fmt.Errorf("model %s has no known dialect; use a gateway that declares its endpoints or relaunch without the budget knobs", shim.PyRepr(required))
+					return fmt.Errorf("model %s has no known dialect; use a gateway that declares its endpoints or relaunch without the budget knobs", shim.PyRepr(required))
 				}
 				// A refusal the gateway answered is the launch's true cause: it
 				// must reach the ready-file reader with the gateway's own words,
 				// never end as an adapter death (#375).
 				if unsettled(r) && r.Status != 0 {
-					return nil, messageRefusal{model: required, status: r.Status, text: r.Note}
+					return messageRefusal{model: required, status: r.Status, text: r.Note}
 				}
 				note := r.Note
 				if note == "" {
 					note = "no usable dialect answered"
 				}
-				return nil, classifyFatalError{msg: fmt.Sprintf("model %s is unusable on %s (%s)", shim.PyRepr(required), shownBase, note)}
+				return classifyFatalError{msg: fmt.Sprintf("model %s is unusable on %s (%s)", shim.PyRepr(required), shownBase, note)}
 			}
 		}
 	}
-	return rows, nil
+	return nil
 }
 
 func writeCache(cache, base string, rows []Row) error {

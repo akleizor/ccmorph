@@ -38,6 +38,24 @@ type event struct {
 }
 
 func str(m object, k string) string { v, _ := m[k].(string); return v }
+func parseDirectiveHead(r *Request, w string, seen map[string]bool, bad error) error {
+	name, value, slash := strings.Cut(w, "/")
+	if name == "" || slash && value == "" {
+		return bad
+	}
+	if metrics[name] != "" {
+		if _, err := fields(name); err == nil {
+			return bad
+		}
+		r.domain, r.tier = name, value
+		seen["domain"], seen["tier"] = true, slash
+		return nil
+	}
+	r.profile, r.model = name, value
+	seen["profile"], seen["model"] = true, slash
+	return nil
+}
+
 func directive(r *Request) error {
 	line, body, _ := strings.Cut(r.prompt, "\n")
 	parts := strings.Fields(line)
@@ -50,19 +68,8 @@ func directive(r *Request) error {
 	for i, w := range parts[1:] {
 		k, v, kv := strings.Cut(w, "=")
 		if !kv && i == 0 {
-			name, value, slash := strings.Cut(w, "/")
-			if name == "" || slash && value == "" {
-				return bad
-			}
-			if metrics[name] != "" {
-				if _, err := fields(name); err == nil {
-					return bad
-				}
-				r.domain, r.tier = name, value
-				seen["domain"], seen["tier"] = true, slash
-			} else {
-				r.profile, r.model = name, value
-				seen["profile"], seen["model"] = true, slash
+			if err := parseDirectiveHead(r, w, seen, bad); err != nil {
+				return err
 			}
 			continue
 		}
@@ -108,6 +115,87 @@ func frontmatter(cwd, name string) string {
 	}
 	return ""
 }
+func resolvePreModel(ev event, in object, r *Request) (model string, fork bool, err error) {
+	name := str(in, "subagent_type")
+	model = str(in, "model")
+	if model == "" || model == "inherit" {
+		model = frontmatter(ev.Cwd, name)
+	}
+	fork = name == "fork"
+	if fork && r.profile == "" {
+		if r.homeModel == "" || model != "" && model != "inherit" {
+			return "", false, errors.New("unknown fork model or conflicting model override")
+		}
+		model = r.homeModel
+	}
+	if !r.fullPin && model != "" && model != "inherit" {
+		r.model = model
+		r.profile = cmp.Or(r.profile, r.home)
+	}
+	return model, fork, nil
+}
+
+func resolveEdgeTarget(word, account, bridge string, port int) (string, error) {
+	switch word {
+	case account:
+		return "account", nil
+	case agentproxy.EdgeRoute(bridge, port):
+		return "route", nil
+	default:
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := exec.CommandContext(ctx, "ccmorph-rc", word, "--as", account, "--switch", "--rehand").Run(); err != nil {
+			return "", fmt.Errorf("edge cannot hold %s: %w", word, err)
+		}
+		return word, nil
+	}
+}
+
+func applyProxyPin(r Request, ev event, in object, o *Option, account, bridge string, port int, fork bool) error {
+	dir, word := os.Getenv(agentproxy.DirEnv), o.Profile
+	if r.edge {
+		dir = filepath.Join(bridge, "agents")
+		var err error
+		word, err = resolveEdgeTarget(word, account, bridge, port)
+		if err != nil {
+			return err
+		}
+	}
+	if dir == "" {
+		return errors.New("no agent proxy or edge")
+	}
+	delete(in, "model")
+	if modelid.IsTier(o.Model) {
+		if fork || os.Getenv(modelid.TierEnvKey(o.Model)) != "" {
+			return errors.New("need a concrete model")
+		}
+		in["model"] = o.Model
+	}
+	marker := agentproxy.NewPinMarker()
+	if err := agentproxy.LeaveMarkedPick(dir, ev.Session, marker, agentproxy.Pick{Word: word, Model: o.Model, Strict: true}); err != nil {
+		return err
+	}
+	in["prompt"] = agentproxy.AppendPinMarker(r.prompt, marker)
+	return nil
+}
+
+func applyPrePick(r Request, ev event, in object, o *Option, model, account, bridge string, port int, fork bool) error {
+	in["prompt"], in["effort"] = r.prompt, o.Effort
+	direct := !r.edge && r.home == o.Profile
+	switch {
+	case direct && !r.fullPin && model != "" && o.matches(model): // authorized native passthrough
+		return nil
+	case direct && !fork && len(o.aliases) > 0:
+		in["model"] = o.aliases[0]
+		if slices.Contains(o.aliases, r.model) {
+			in["model"] = r.model
+		}
+		return nil
+	default:
+		return applyProxyPin(r, ev, in, o, account, bridge, port, fork)
+	}
+}
+
 func pre(c Config, ev event) (object, error) {
 	in := ev.Input
 	r := Request{prompt: str(in, "prompt"), effort: str(in, "effort"), native: true}
@@ -120,10 +208,10 @@ func pre(c Config, ev event) (object, error) {
 	if in == nil {
 		return nil, errors.New("missing agent input")
 	}
-	if str(in, "resume") != "" && (r.profile != "" || r.domain != "") {
-		return nil, errors.New("cannot reroute a resumed agent")
-	}
 	if str(in, "resume") != "" {
+		if r.profile != "" || r.domain != "" {
+			return nil, errors.New("cannot reroute a resumed agent")
+		}
 		return nil, nil
 	}
 	account := filepath.Base(os.Getenv("CLAUDE_CONFIG_DIR"))
@@ -134,67 +222,17 @@ func pre(c Config, ev event) (object, error) {
 	if r.edge {
 		r.home = agentproxy.EdgeSessionProfile(bridge, ev.Session, account, port)
 	}
-	name, model := str(in, "subagent_type"), str(in, "model")
-	if model == "" || model == "inherit" {
-		model = frontmatter(ev.Cwd, name)
-	}
-	fork := name == "fork"
-	if fork && r.profile == "" {
-		if r.homeModel == "" || model != "" && model != "inherit" {
-			return nil, errors.New("unknown fork model or conflicting model override")
-		}
-		model = r.homeModel
-	}
-	if !r.fullPin && model != "" && model != "inherit" {
-		r.model = model
-		r.profile = cmp.Or(r.profile, r.home)
+	model, fork, err := resolvePreModel(ev, in, &r)
+	if err != nil {
+		return nil, err
 	}
 	d, err := Resolve(context.Background(), c, &r)
 	if err != nil {
 		return nil, err
 	}
 	o := d.Pick
-	in["prompt"], in["effort"] = r.prompt, o.Effort
-	direct := !r.edge && r.home == o.Profile
-	switch {
-	case direct && !r.fullPin && model != "" && o.matches(model): // authorized native passthrough
-	case direct && !fork && len(o.aliases) > 0:
-		in["model"] = o.aliases[0]
-		if slices.Contains(o.aliases, r.model) {
-			in["model"] = r.model
-		}
-	default:
-		dir, word := os.Getenv(agentproxy.DirEnv), o.Profile
-		if r.edge {
-			dir = filepath.Join(bridge, "agents")
-			switch word {
-			case account:
-				word = "account"
-			case agentproxy.EdgeRoute(bridge, port):
-				word = "route"
-			default:
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				if err := exec.CommandContext(ctx, "ccmorph-rc", word, "--as", account, "--switch", "--rehand").Run(); err != nil {
-					return nil, fmt.Errorf("edge cannot hold %s: %w", word, err)
-				}
-			}
-		}
-		if dir == "" {
-			return nil, errors.New("no agent proxy or edge")
-		}
-		delete(in, "model")
-		if modelid.IsTier(o.Model) {
-			if fork || os.Getenv(modelid.TierEnvKey(o.Model)) != "" {
-				return nil, errors.New("need a concrete model")
-			}
-			in["model"] = o.Model
-		}
-		marker := agentproxy.NewPinMarker()
-		if err := agentproxy.LeaveMarkedPick(dir, ev.Session, marker, agentproxy.Pick{Word: word, Model: o.Model, Strict: true}); err != nil {
-			return nil, err
-		}
-		in["prompt"] = agentproxy.AppendPinMarker(r.prompt, marker)
+	if err := applyPrePick(r, ev, in, o, model, account, bridge, port, fork); err != nil {
+		return nil, err
 	}
 	if ev.ID != "" {
 		v := d.start(ev.ID, 1)
@@ -205,6 +243,98 @@ func pre(c Config, ev event) (object, error) {
 	}
 	return object{"updatedInput": in, "additionalContext": "router: " + o.key() + " · effort " + o.Effort}, err
 }
+
+type hookResp struct {
+	Status, AgentID string
+	Error           any
+	IsError         bool `json:"is_error"`
+	Usage           usage
+}
+
+func runPreHook(decodeErr error, ev event, out io.Writer) error {
+	c, e := LoadConfig()
+	var msg object
+	err := cmp.Or(decodeErr, e)
+	if err == nil {
+		msg, err = pre(c, ev)
+	}
+	if err != nil {
+		msg = object{"permissionDecision": "deny", "permissionDecisionReason": "ccmorph: " + err.Error()}
+	}
+	if msg == nil {
+		return nil
+	}
+	msg["hookEventName"] = "PreToolUse"
+	return json.NewEncoder(out).Encode(object{"hookSpecificOutput": msg})
+}
+
+func accumulateTranscriptUsage(path string, dst *usage) {
+	f, ok := util.OpenTranscript(path)
+	if !ok {
+		return
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(nil, 16<<20)
+	turns := map[string]usage{}
+	for sc.Scan() {
+		var row struct {
+			Message struct {
+				ID    string
+				Usage usage
+			}
+		}
+		if json.Unmarshal(sc.Bytes(), &row) == nil && row.Message.ID != "" {
+			turns[row.Message.ID] = row.Message.Usage
+		}
+	}
+	for _, u := range turns {
+		dst.In, dst.Out = dst.In+u.In, dst.Out+u.Out
+		dst.Read, dst.Write = dst.Read+u.Read, dst.Write+u.Write
+	}
+}
+
+func settleHookPending(verb string, ev event, resp hookResp, now int64, m map[string]record, key string) error {
+	rec := m[key]
+	v := rec.Pending
+	if v == nil {
+		return nil
+	}
+	delete(m, key)
+	if resp.Status == "async_launched" && resp.AgentID != "" {
+		m["pending:"+resp.AgentID] = rec
+		return nil
+	}
+	v.End, v.usage = now, resp.Usage
+	switch {
+	case verb == "stopfailure":
+		v.Failure = failure(fmt.Sprint(ev.Error), ev.Message, string(ev.Response))
+	case ev.Interrupt:
+		v.Failure = "aborted"
+	case verb == "fail" || ev.Error != nil || resp.Error != nil || resp.IsError || slices.Contains([]string{"failed", "error"}, cmp.Or(resp.Status, ev.Status)):
+		v.Failure = failure(fmt.Sprint(ev.Error), ev.Message, string(ev.Response))
+	}
+	return v.settle(m)
+}
+
+func settleStopFailureHooks(verb string, ev event, resp hookResp, now int64, m map[string]record) error {
+	if ev.Agent != "" {
+		return settleHookPending(verb, ev, resp, now, m, "pending:"+ev.Agent)
+	}
+	var keys []string
+	for k, rec := range m {
+		if ev.Session != "" && rec.Pending != nil && rec.Session == ev.Session && k == "pending:"+rec.Pending.ID {
+			keys = append(keys, k)
+		}
+	}
+	for _, k := range keys {
+		if err := settleHookPending(verb, ev, resp, now, m, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func hook(verb string, in io.Reader, out io.Writer) error {
 	var ev event
 	err := json.NewDecoder(in).Decode(&ev)
@@ -212,97 +342,23 @@ func hook(verb string, in io.Reader, out io.Writer) error {
 		return nil
 	}
 	if verb == "pre" {
-		c, e := LoadConfig()
-		var msg object
-		err = cmp.Or(err, e)
-		if err == nil {
-			msg, err = pre(c, ev)
-		}
-		if err != nil {
-			msg = object{"permissionDecision": "deny", "permissionDecisionReason": "ccmorph: " + err.Error()}
-		}
-		if msg == nil {
-			return nil
-		}
-		msg["hookEventName"] = "PreToolUse"
-		return json.NewEncoder(out).Encode(object{"hookSpecificOutput": msg})
+		return runPreHook(err, ev, out)
 	}
 	if err != nil {
 		return err
 	}
-	var resp struct {
-		Status, AgentID string
-		Error           any
-		IsError         bool `json:"is_error"`
-		Usage           usage
-	}
+	var resp hookResp
 	_ = json.Unmarshal(ev.Response, &resp)
-	if f, ok := util.OpenTranscript(ev.AgentPath); ok {
-		defer f.Close()
-		sc := bufio.NewScanner(f)
-		sc.Buffer(nil, 16<<20)
-		turns := map[string]usage{}
-		for sc.Scan() {
-			var row struct {
-				Message struct {
-					ID    string
-					Usage usage
-				}
-			}
-			if json.Unmarshal(sc.Bytes(), &row) == nil && row.Message.ID != "" {
-				turns[row.Message.ID] = row.Message.Usage
-			}
-		}
-		for _, u := range turns {
-			resp.Usage.In, resp.Usage.Out = resp.Usage.In+u.In, resp.Usage.Out+u.Out
-			resp.Usage.Read, resp.Usage.Write = resp.Usage.Read+u.Read, resp.Usage.Write+u.Write
-		}
-	}
+	accumulateTranscriptUsage(ev.AgentPath, &resp.Usage)
 	now := time.Now().Unix()
 	return changeState(now, func(m map[string]record) error {
-		settle := func(key string) error {
-			rec := m[key]
-			v := rec.Pending
-			if v == nil {
-				return nil
-			}
-			delete(m, key)
-			if resp.Status == "async_launched" && resp.AgentID != "" {
-				m["pending:"+resp.AgentID] = rec
-				return nil
-			}
-			v.End, v.usage = now, resp.Usage
-			switch {
-			case verb == "stopfailure":
-				v.Failure = failure(fmt.Sprint(ev.Error), ev.Message, string(ev.Response))
-			case ev.Interrupt:
-				v.Failure = "aborted"
-			case verb == "fail" || ev.Error != nil || resp.Error != nil || resp.IsError || slices.Contains([]string{"failed", "error"}, cmp.Or(resp.Status, ev.Status)):
-				v.Failure = failure(fmt.Sprint(ev.Error), ev.Message, string(ev.Response))
-			}
-			return v.settle(m)
-		}
 		if verb == "stopfailure" {
-			if ev.Agent != "" {
-				return settle("pending:" + ev.Agent)
-			}
-			var keys []string
-			for k, rec := range m {
-				if ev.Session != "" && rec.Pending != nil && rec.Session == ev.Session && k == "pending:"+rec.Pending.ID {
-					keys = append(keys, k)
-				}
-			}
-			for _, k := range keys {
-				if err := settle(k); err != nil {
-					return err
-				}
-			}
-			return nil
+			return settleStopFailureHooks(verb, ev, resp, now, m)
 		}
 		key := "pending:" + ev.ID
 		if ev.Agent != "" && m["pending:"+ev.Agent].Pending != nil {
 			key = "pending:" + ev.Agent
 		}
-		return settle(key)
+		return settleHookPending(verb, ev, resp, now, m, key)
 	})
 }

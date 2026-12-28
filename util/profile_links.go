@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -16,7 +17,7 @@ import (
 // prompt history and pasted text see every profile's sessions.
 var (
 	sharedDirs  = []string{"skills", "hooks", "plugins", "commands", "output-styles", "rules", "agents", "session-env", "file-history", "projects", "paste-cache"}
-	sharedFiles = []string{"settings.local.json", "keybindings.json", "CLAUDE.md", ".i-have-adhd-always"}
+	sharedFiles = []string{settingscompose.LocalFile, "keybindings.json", "CLAUDE.md", ".i-have-adhd-always"}
 )
 
 // mergeable stores hold content the profile owns, so a profile-local copy merges

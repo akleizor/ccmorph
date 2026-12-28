@@ -47,14 +47,27 @@ func (w *walker) walk(i, depth int, noDrop bool, mode int, filter bool) int {
 	return scanValue(w.b, i)
 }
 
-func (w *walker) object(i, depth int, noDrop bool, mode int, _ bool) int {
-	ms, end := Object(w.b, i)
+func (w *walker) modelEditIndex(ms []Member, apply bool, typ string) int {
+	if !apply || w.answerAs == "" || typ != "message" {
+		return -1
+	}
+	k := lastIndex(ms, "model")
+	if k < 0 {
+		return -1
+	}
+	if m, ok := str(w.b, ms[k].Value); ok && m != w.answerAs {
+		return k
+	}
+	return -1
+}
+
+func (w *walker) planObject(ms []Member, noDrop bool, mode int) (toolUse bool, idIdx, contentIdx, msgIdx, modelIdx int) {
 	typ := ""
 	if sp, ok := lastMember(ms, "type"); ok {
 		typ, _ = str(w.b, sp)
 	}
-	toolUse := typ == "tool_use"
-	idIdx, contentIdx, msgIdx, modelIdx := -1, -1, -1, -1
+	toolUse = typ == "tool_use"
+	idIdx, contentIdx, msgIdx = -1, -1, -1
 	if toolUse && !w.keepIDs && !noDrop {
 		if k := lastIndex(ms, "id"); k >= 0 && w.b[ms[k].Value.Start] == '"' {
 			idIdx = k
@@ -67,13 +80,13 @@ func (w *walker) object(i, depth int, noDrop bool, mode int, _ bool) int {
 	if mode == modeTop && typ == "message_start" {
 		msgIdx = lastIndex(ms, "message")
 	}
-	if apply && w.answerAs != "" && typ == "message" {
-		if k := lastIndex(ms, "model"); k >= 0 {
-			if m, ok := str(w.b, ms[k].Value); ok && m != w.answerAs {
-				modelIdx = k
-			}
-		}
-	}
+	modelIdx = w.modelEditIndex(ms, apply, typ)
+	return toolUse, idIdx, contentIdx, msgIdx, modelIdx
+}
+
+func (w *walker) object(i, depth int, noDrop bool, mode int, _ bool) int {
+	ms, end := Object(w.b, i)
+	toolUse, idIdx, contentIdx, msgIdx, modelIdx := w.planObject(ms, noDrop, mode)
 	for k, m := range ms {
 		switch k {
 		case idIdx:

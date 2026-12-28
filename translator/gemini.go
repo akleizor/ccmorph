@@ -87,27 +87,11 @@ func geminiContents(s *sidecar, model string, history []any) ([]object, error) {
 					}
 					continue
 				}
-				contentParts, err := toolResultParts(id, b["content"])
+				result, err := buildGeminiFunctionResponse(b, id, name, text)
 				if err != nil {
 					return nil, err
 				}
-				resp := object{"result": text}
-				if b["is_error"] == true {
-					resp = object{"error": text}
-				}
-				result := object{"id": id, "name": name, "response": resp}
-				var images []object
-				for _, p := range contentParts {
-					if p.kind == "image" {
-						if image := geminiImage(p.image); image != nil {
-							images = append(images, image)
-						}
-					}
-				}
-				if len(images) > 0 {
-					result["parts"] = images
-				}
-				results = append(results, object{"functionResponse": result})
+				results = append(results, result)
 			}
 		}
 		if assistant && len(parts) > 0 {
@@ -117,6 +101,30 @@ func geminiContents(s *sidecar, model string, history []any) ([]object, error) {
 	}
 	flush()
 	return contents, nil
+}
+
+func buildGeminiFunctionResponse(b object, id, name, text string) (object, error) {
+	contentParts, err := toolResultParts(id, b["content"])
+	if err != nil {
+		return nil, err
+	}
+	resp := object{"result": text}
+	if b["is_error"] == true {
+		resp = object{"error": text}
+	}
+	result := object{"id": id, "name": name, "response": resp}
+	var images []object
+	for _, p := range contentParts {
+		if p.kind == "image" {
+			if image := geminiImage(p.image); image != nil {
+				images = append(images, image)
+			}
+		}
+	}
+	if len(images) > 0 {
+		result["parts"] = images
+	}
+	return object{"functionResponse": result}, nil
 }
 
 // Only filter schema keywords. A user property named e.g. "additionalProperties"

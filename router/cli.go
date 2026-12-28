@@ -144,31 +144,25 @@ func configure(verb, name string, flags map[string]string) error {
 		return nil
 	})
 }
-func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	bad := func(msg string) int {
-		fmt.Fprintf(stderr, "ccmorph: router: %s\nusage: %s\n", msg, Usage)
-		return 2
+func unexpectedArg(v string) string {
+	if strings.HasPrefix(v, "-") {
+		return "unknown option '" + v + "'"
 	}
-	fail := func(err error) int {
-		if err == nil {
-			return 0
-		}
-		fmt.Fprintln(stderr, "ccmorph: router:", err)
-		return 1
-	}
-	unexpected := func(v string) int {
-		if strings.HasPrefix(v, "-") {
-			return bad("unknown option '" + v + "'")
-		}
-		return bad("unexpected argument '" + v + "'")
-	}
-	verb := "status"
-	if len(args) > 0 {
-		verb, args = args[0], args[1:]
-	}
-	if verb == "hook" && len(args) == 1 && slices.Contains([]string{"pre", "post", "fail", "stop", "stopfailure"}, args[0]) {
-		return fail(hook(args[0], stdin, stdout))
-	}
+	return "unexpected argument '" + v + "'"
+}
+
+func isRouterBoolFlag(verb, k string, task bool) bool {
+	return (task || verb == "status") && (k == "--refresh" || k == "--json") ||
+		task && (k == "--dry-run" || k == "--no-decider" || k == "--explain") ||
+		verb == "set" && (k == "--reserved" || k == "--no-reserved")
+}
+
+func isRouterValFlag(verb, k string, task bool, vals map[string]*string) bool {
+	return task && vals[k] != nil ||
+		verb == "set" && slices.Contains([]string{"--class", "--classifier", "--benchmarks-url", "--benchmarks-file", "--ruler"}, k)
+}
+
+func parseMainArgs(verb string, args []string) (job, map[string]string, string) {
 	var j job
 	task := verb == "task" || verb == "dispatch"
 	j.preview = verb == "task"
@@ -184,76 +178,51 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			j.args, args = args, nil
 		case !strings.HasPrefix(k, "-"):
 			if !task && (len(words) > 0 || !slices.Contains([]string{"set", "on", "off"}, verb)) {
-				return unexpected(k)
+				return j, flags, unexpectedArg(k)
 			}
 			words = append(words, k)
-		case (task || verb == "status") && (k == "--refresh" || k == "--json"),
-			task && (k == "--dry-run" || k == "--no-decider" || k == "--explain"),
-			verb == "set" && (k == "--reserved" || k == "--no-reserved"):
+		case isRouterBoolFlag(verb, k, task):
 			flags[k] = "yes"
-		case task && vals[k] != nil, verb == "set" && slices.Contains([]string{"--class", "--classifier", "--benchmarks-url", "--benchmarks-file", "--ruler"}, k):
+		case isRouterValFlag(verb, k, task, vals):
 			if len(args) == 0 {
-				return bad(k + " needs a value")
+				return j, flags, k + " needs a value"
 			}
 			v := args[0]
 			if args = args[1:]; strings.HasPrefix(v, "-") {
-				return bad(k + " needs a value, not the option '" + v + "'")
+				return j, flags, k + " needs a value, not the option '" + v + "'"
 			}
 			if task {
 				*vals[k] = v
 			} else if k == "--ruler" {
 				id, m, ok := strings.Cut(v, "=")
 				if !ok {
-					return bad("expected KEY=MODEL")
+					return j, flags, "expected KEY=MODEL"
 				}
 				flags["--ruler="+id] = m
 			} else {
 				flags[k] = v
 			}
 		default:
-			return unexpected(k)
+			return j, flags, unexpectedArg(k)
 		}
 	}
 	j.prompt = strings.Join(words, " ")
 	j.refresh, j.noJudge = flags["--refresh"] != "", flags["--no-decider"] != ""
-	jsonOut := flags["--json"] != ""
-	if verb == "on" || verb == "off" || verb == "set" {
-		if err := configure(verb, j.prompt, flags); err != nil {
-			return fail(err)
-		}
-		fmt.Fprintf(stdout, "Router %s. %s\n", verb, j.prompt)
-		return 0
+	return j, flags, ""
+}
+
+func readStdinPrompt(stdin io.Reader) (string, error) {
+	if f, ok := stdin.(*os.File); ok && util.IsTerminal(int(f.Fd())) {
+		stdin = strings.NewReader("")
 	}
-	c, err := LoadConfig()
+	b, err := io.ReadAll(stdin)
 	if err != nil {
-		return fail(err)
+		return "", err
 	}
-	if verb == "status" {
-		return fail(status(c, j.refresh, jsonOut, stdout))
-	}
-	if !task {
-		return unexpected(verb)
-	}
-	if j.prompt == "" {
-		if f, ok := stdin.(*os.File); ok && util.IsTerminal(int(f.Fd())) {
-			stdin = strings.NewReader("")
-		}
-		b, err := io.ReadAll(stdin)
-		if err != nil {
-			return fail(err)
-		}
-		j.prompt = strings.TrimSpace(string(b))
-	}
-	if j.prompt == "" {
-		return bad(verb + " needs a task: give it as words or on stdin")
-	}
-	if err := directive(&j.Request); err != nil {
-		return bad(err.Error())
-	}
-	j.preview = j.preview || flags["--dry-run"] != ""
-	if !j.preview {
-		return Dispatch(c, j, stdout, stderr)
-	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+func runPreview(verb string, c Config, j job, jsonOut, explain bool, stdout, stderr io.Writer) int {
 	if verb == "dispatch" {
 		if _, _, _, _, _, err := prepareJob(j); err != nil {
 			fmt.Fprintln(stderr, err)
@@ -271,7 +240,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if !jsonOut {
 		o := d.Pick
 		fmt.Fprintf(stdout, "→ %s · %s · effort %s · %s · %s · λ %.2f (%s)\n", o.Profile, o.Model, o.Effort, strings.TrimSuffix(j.domain+"/"+j.tier, "/"), o.Class, o.Lambda, cmp.Or(o.Window, o.Class))
-		if flags["--explain"] != "" {
+		if explain {
 			for _, a := range d.Shortlist {
 				fmt.Fprintf(stdout, "  %s · %s · λ %.2f (%s) · $%.4f\n", a.Profile, a.Model, a.Lambda, cmp.Or(a.Window, a.Class), a.Cost)
 			}
@@ -281,4 +250,68 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 	}
 	return 0
+}
+
+func runTaskVerb(verb string, c Config, j job, flags map[string]string, stdin io.Reader, stdout, stderr io.Writer, bad func(string) int, fail func(error) int) int {
+	if j.prompt == "" {
+		p, err := readStdinPrompt(stdin)
+		if err != nil {
+			return fail(err)
+		}
+		j.prompt = p
+	}
+	if j.prompt == "" {
+		return bad(verb + " needs a task: give it as words or on stdin")
+	}
+	if err := directive(&j.Request); err != nil {
+		return bad(err.Error())
+	}
+	j.preview = j.preview || flags["--dry-run"] != ""
+	if !j.preview {
+		return Dispatch(c, j, stdout, stderr)
+	}
+	return runPreview(verb, c, j, flags["--json"] != "", flags["--explain"] != "", stdout, stderr)
+}
+
+func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	bad := func(msg string) int {
+		fmt.Fprintf(stderr, "ccmorph: router: %s\nusage: %s\n", msg, Usage)
+		return 2
+	}
+	fail := func(err error) int {
+		if err == nil {
+			return 0
+		}
+		fmt.Fprintln(stderr, "ccmorph: router:", err)
+		return 1
+	}
+	verb := "status"
+	if len(args) > 0 {
+		verb, args = args[0], args[1:]
+	}
+	if verb == "hook" && len(args) == 1 && slices.Contains([]string{"pre", "post", "fail", "stop", "stopfailure"}, args[0]) {
+		return fail(hook(args[0], stdin, stdout))
+	}
+	j, flags, badMsg := parseMainArgs(verb, args)
+	if badMsg != "" {
+		return bad(badMsg)
+	}
+	if verb == "on" || verb == "off" || verb == "set" {
+		if err := configure(verb, j.prompt, flags); err != nil {
+			return fail(err)
+		}
+		fmt.Fprintf(stdout, "Router %s. %s\n", verb, j.prompt)
+		return 0
+	}
+	c, err := LoadConfig()
+	if err != nil {
+		return fail(err)
+	}
+	if verb == "status" {
+		return fail(status(c, j.refresh, flags["--json"] != "", stdout))
+	}
+	if verb != "task" && verb != "dispatch" {
+		return bad(unexpectedArg(verb))
+	}
+	return runTaskVerb(verb, c, j, flags, stdin, stdout, stderr, bad, fail)
 }

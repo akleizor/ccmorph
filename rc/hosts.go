@@ -203,29 +203,49 @@ func (s *hostsSupervisor) watch(ctx context.Context, ticks <-chan time.Time) {
 }
 
 func (s *hostsSupervisor) cycle(ctx context.Context, now time.Time) {
-	if snap, changed, _ := s.reload.Check(ctx); changed {
-		if s.asked != snap.Inference {
-			s.baseline = ReadInference(InferencePath(s.bridge))
-		}
-		if s.asked != snap.Inference {
-			if s.move != nil {
-				s.move.signal(syscall.SIGTERM)
-			}
-			s.moveRetry = managedRC{}
-		}
-		s.asked, s.snapshot, s.publish = snap.Inference, snap, true
+	s.reloadConfig(ctx)
+	edgeWant, ready := s.reconcileEdges(now)
+	s.reconcileHosts(now, edgeWant, ready)
+	s.tendInference(now, ready)
+	if s.publish {
+		s.publishHosted()
 	}
-	ready := make(map[string]EdgeRecord)
-	edgeWant, hostWant := make(map[string]*managedRC), make(map[string]*managedRC)
+	if !s.sweepAt.After(now) {
+		s.sweepLogs(now)
+		s.sweepAt = now.Add(hostSweepInterval)
+	}
+}
+
+func (s *hostsSupervisor) reloadConfig(ctx context.Context) {
+	snap, changed, _ := s.reload.Check(ctx)
+	if !changed {
+		return
+	}
+	if s.asked != snap.Inference {
+		s.baseline = ReadInference(InferencePath(s.bridge))
+		if s.move != nil {
+			s.move.signal(syscall.SIGTERM)
+		}
+		s.moveRetry = managedRC{}
+	}
+	s.asked, s.snapshot, s.publish = snap.Inference, snap, true
+}
+
+func (s *hostsSupervisor) reconcileEdges(now time.Time) (map[string]*managedRC, map[string]EdgeRecord) {
+	edgeWant := make(map[string]*managedRC)
 	for _, route := range s.snapshot.Routes {
 		args := []string{"rc", route, "--edge"}
 		for _, tier := range slices.Sorted(maps.Keys(s.snapshot.Tiers[route])) {
 			args = append(args, "--tier", tier+"="+s.snapshot.Tiers[route][tier])
 		}
-		edgeWant[route] = &managedRC{args: args, log: newLogicalPath(s.rt.LogRoot()).join("edge-" + agentproxy.EdgeName(route) + ".log").String(),
-			stamp: MtimeOf(newLogicalPath(s.rt.StateRoot()).join(route + ".conf").String())}
+		edgeWant[route] = &managedRC{
+			args:  args,
+			log:   newLogicalPath(s.rt.LogRoot()).join("edge-" + agentproxy.EdgeName(route) + ".log").String(),
+			stamp: MtimeOf(newLogicalPath(s.rt.StateRoot()).join(route + ".conf").String()),
+		}
 	}
 	s.reconcile(now, s.edges, edgeWant)
+	ready := make(map[string]EdgeRecord)
 	for route, m := range s.edges {
 		live, serves := servingEdge(s.rt.EdgesRoot(), route)
 		if m.process == nil && !m.next.After(now) {
@@ -239,6 +259,11 @@ func (s *hostsSupervisor) cycle(ctx context.Context, now time.Time) {
 			ready[route] = live
 		}
 	}
+	return edgeWant, ready
+}
+
+func (s *hostsSupervisor) reconcileHosts(now time.Time, edgeWant map[string]*managedRC, ready map[string]EdgeRecord) {
+	hostWant := make(map[string]*managedRC)
 	for folder, spec := range s.snapshot.Hosts {
 		args := []string{"rc", spec.Route}
 		if edge := edgeWant[spec.Route]; edge != nil {
@@ -249,21 +274,17 @@ func (s *hostsSupervisor) cycle(ctx context.Context, now time.Time) {
 			args = append(args, "--permission-mode", s.snapshot.Permission)
 		}
 		args = append(args, spec.Args...)
-		hostWant[folder] = &managedRC{args: args, folder: folder, log: newLogicalPath(s.rt.LogRoot()).join("host-" + agentproxy.EdgeName(folder) + ".log").String()}
+		hostWant[folder] = &managedRC{
+			args:   args,
+			folder: folder,
+			log:    newLogicalPath(s.rt.LogRoot()).join("host-" + agentproxy.EdgeName(folder) + ".log").String(),
+		}
 	}
 	s.reconcile(now, s.hosts, hostWant)
 	for _, m := range s.hosts {
 		if _, ok := ready[m.args[1]]; ok && m.process == nil && !m.next.After(now) {
 			s.begin(now, m)
 		}
-	}
-	s.tendInference(now, ready)
-	if s.publish {
-		s.publishHosted()
-	}
-	if !s.sweepAt.After(now) {
-		s.sweepLogs(now)
-		s.sweepAt = now.Add(hostSweepInterval)
 	}
 }
 
@@ -334,60 +355,78 @@ func (s *hostsSupervisor) adopt(now time.Time, m *managedRC, route string, edge 
 	}
 }
 
-func (s *hostsSupervisor) tendInference(now time.Time, ready map[string]EdgeRecord) {
-	if m := s.move; m != nil {
-		if m.running() {
-			return
+func (s *hostsSupervisor) collectMove(now time.Time) bool {
+	m := s.move
+	if m == nil {
+		return false
+	}
+	if m.running() {
+		return true
+	}
+	s.move = nil
+	if m.err != nil {
+		s.moveRetry.started = now
+		s.moveRetry.delay(now)
+		s.logf("inference %s: %v (see %s)", m.args[1], m.err, m.log)
+		return false
+	}
+	s.moveRetry = managedRC{}
+	if s.applying {
+		s.recordAsk(m.args[1])
+	}
+	return false
+}
+
+func (s *hostsSupervisor) applyInferenceTarget(word string, ready map[string]EdgeRecord) string {
+	if (!s.applied.Set && s.asked == "" && word != "") || (word != "" && word != s.baseline) {
+		s.recordAsk(s.asked) // never overwrite a later manual switch
+		return ""
+	}
+	target := s.asked
+	if target == "" {
+		target = wordRoute
+	}
+	if target == wordRoute && word == "" {
+		s.recordAsk(s.asked)
+		return ""
+	}
+	if len(ready) == 0 && target != wordRoute && target != wordAccount {
+		return ""
+	}
+	return target
+}
+
+func (s *hostsSupervisor) rehandInferenceTarget(word string, ready map[string]EdgeRecord) string {
+	if len(ready) != 1 {
+		return ""
+	}
+	for _, edge := range ready {
+		pid := edge.PID.Value
+		started, ok := agentproxy.ProcStarted(pid)
+		if !ok {
+			return ""
 		}
-		s.move = nil
-		if m.err != nil {
-			s.moveRetry.started = now
-			s.moveRetry.delay(now)
-			s.logf("inference %s: %v (see %s)", m.args[1], m.err, m.log)
-		} else {
-			s.moveRetry = managedRC{}
-			if s.applying {
-				s.recordAsk(m.args[1])
+		lookup := launcherSession{bridge: s.bridge}
+		for _, profile := range ChainTargets(word) {
+			if lookup.heldID(profile, pid, started) == "" && InferenceWord(s.rt.EdgesRoot(), profile, "") == profile {
+				return profile
 			}
 		}
 	}
-	if s.moveRetry.next.After(now) {
+	return ""
+}
+
+func (s *hostsSupervisor) tendInference(now time.Time, ready map[string]EdgeRecord) {
+	if s.collectMove(now) || s.moveRetry.next.After(now) {
 		return
 	}
 	word := ReadInference(InferencePath(s.bridge))
 	applying := !s.applied.Set || s.asked != s.applied.Value
 	var target string
 	if applying {
-		if (!s.applied.Set && s.asked == "" && word != "") || (word != "" && word != s.baseline) {
-			s.recordAsk(s.asked) // never overwrite a later manual switch
-			return
-		}
-		target = s.asked
-		if target == "" {
-			target = wordRoute
-		}
-		if target == wordRoute && word == "" {
-			s.recordAsk(s.asked)
-			return
-		}
-		if len(ready) == 0 && target != wordRoute && target != wordAccount {
-			return
-		}
-	} else if len(ready) == 1 {
-		for _, edge := range ready {
-			pid := edge.PID.Value
-			started, ok := agentproxy.ProcStarted(pid)
-			if !ok {
-				return
-			}
-			lookup := launcherSession{bridge: s.bridge}
-			for _, profile := range ChainTargets(word) {
-				if lookup.heldID(profile, pid, started) == "" && InferenceWord(s.rt.EdgesRoot(), profile, "") == profile {
-					target = profile
-					break
-				}
-			}
-		}
+		target = s.applyInferenceTarget(word, ready)
+	} else {
+		target = s.rehandInferenceTarget(word, ready)
 	}
 	if target == "" {
 		return

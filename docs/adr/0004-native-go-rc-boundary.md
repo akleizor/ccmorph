@@ -1,0 +1,48 @@
+# ADR 0004: Remote Control lives in an isolated Go `rc` extension imported only by `cmd`
+
+Status: accepted (2026-12-29; documents shipped design from #2160)
+
+## Context
+
+The optional Remote Control add-on (`ccmorph-rc`, `ccmorph-rc-hosts`) originally
+ran as Python scripts beside the Go core. Maintaining a parallel Python runtime
+duplicated profile parsing, process-liveness probes, edge naming rules, and
+daemon lease handling, and required a Python interpreter solely for Remote
+Control.
+
+However, Remote Control is strictly optional and carries its own supervisor
+loop, host registry, and edge handoff protocol. Merging it into `cli/` or core
+packages would tangle core launches with Remote Control state.
+
+## Decision
+
+Remote Control is compiled into `ccmorph-core` as a dedicated top-level
+extension package `rc/` (`cmd/ccmorph-core/main.go` dispatches `rc` / `rc-hosts`
+and symlink argv0 `ccmorph-rc` / `ccmorph-rc-hosts`), while preserving strict
+one-way isolation:
+
+- `rc` may import only leaf packages, domain packages, `util`, and `agentproxy`
+  (plus the shared daemon lease client).
+- `rc` never imports `cli`, `shim`, `quota`, `router`, `quirks`, `translator`,
+  or `adapter`.
+- **Only `cmd/ccmorph-core` may import `rc`.** Neither `cli` nor any lower tier
+  may depend on `rc`.
+- `addons/remote-control/ccmorph-rc` and `ccmorph-rc-hosts` remain thin POSIX
+  wrappers forwarding to `ccmorph-core` so existing install paths stay
+  compatible with zero Python runtime dependency.
+
+## Enforcement
+
+- `.go-arch-lint.yml` (`make boundaries`) enforces `rc`'s allowed imports and
+  ensures only `cmd` lists `rc` in `mayDependOn`.
+- `rc/runtime_test.go` (`TestRuntimeBoundariesConfig`,
+  `TestProtocolRCImportBoundary`, `TestProtocolDispatchOnlyInCore`) verifies
+  the boundary in Go tests.
+
+## Consequences
+
+- Zero Python is needed at runtime for both core and Remote Control.
+- Profile parsing, liveness probing, edge route rules, and daemon lease
+  acquisition share a single Go implementation with zero cross-language drift.
+- Removing or disabling Remote Control affects only `rc/` and two entries in
+  `cmd/ccmorph-core/main.go`.

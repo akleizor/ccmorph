@@ -556,3 +556,195 @@ func TestStartInstanceTurnKeepsUsageRowsOutOfHomeState(t *testing.T) {
 		t.Fatalf("GH-2181: the turn wrote into the $HOME fallback ledger %s (err=%v)", fallback, err)
 	}
 }
+
+func TestInstanceTranslatorServeErrorLoggedAndMarksDead(t *testing.T) {
+	srv := fakeChatGateway(t, []string{"model-a"}, "sk-trerr")
+	defer srv.Close()
+
+	state := t.TempDir()
+	profiles := filepath.Join(state, "profiles")
+	if err := os.MkdirAll(profiles, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	conf := "type=apikey\nbase_url=" + srv.URL + "\napi_" + "key=sk-trerr\n"
+	if err := os.WriteFile(filepath.Join(state, "gw.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var logs []string
+	inst, err := StartInstance(InstanceOptions{
+		Profile:     "gw",
+		Model:       "model-a",
+		StateDir:    state,
+		ProfileDirs: profiles,
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartInstance: %v", err)
+	}
+	defer inst.Close()
+
+	if !inst.Alive() {
+		t.Fatal("instance should be alive after start")
+	}
+	// Closing the translator listener directly triggers a non-ErrServerClosed error from Serve.
+	if err := inst.trLn.Close(); err != nil {
+		t.Fatalf("trLn.Close: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && inst.Alive() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if inst.Alive() {
+		t.Fatal("instance still Alive() after translator listener failed")
+	}
+	mu.Lock()
+	joined := strings.Join(logs, "\n")
+	mu.Unlock()
+	if !strings.Contains(joined, "translator serve failed for profile gw:") {
+		t.Fatalf("expected translator serve error log, got %q", joined)
+	}
+}
+
+func TestInstanceCloseGracefulShutdownAndBoundedFallback(t *testing.T) {
+	t.Run("drains-in-flight", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/models"):
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"m1","object":"model","supported_endpoints":["/v1/chat/completions"]}]}`))
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chat/completions"):
+				close(entered)
+				<-release
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"chatcmpl-drain","object":"chat.completion","model":"m1","choices":[{"index":0,"message":{"role":"assistant","content":"drained"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer gw.Close()
+
+		state := t.TempDir()
+		profiles := filepath.Join(state, "profiles")
+		_ = os.MkdirAll(profiles, 0o700)
+		writeFile(t, filepath.Join(state, "gw.conf"), "type=apikey\nbase_url="+gw.URL+"\napi_"+"key=sk-drain\n", 0o600)
+
+		inst, err := StartInstance(InstanceOptions{Profile: "gw", Model: "m1", StateDir: state, ProfileDirs: profiles})
+		if err != nil {
+			t.Fatalf("StartInstance: %v", err)
+		}
+
+		reqDone := make(chan int, 1)
+		go func() {
+			raw := []byte(`{"model":"m1","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`)
+			req, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+itoa(inst.Port)+"/v1/messages", bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-api-key", "sk-drain")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				reqDone <- -1
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			reqDone <- resp.StatusCode
+		}()
+
+		<-entered
+		closeDone := make(chan struct{})
+		go func() {
+			inst.Close()
+			close(closeDone)
+		}()
+
+		// Give Close() time to enter Shutdown(ctx), then release the upstream response.
+		time.Sleep(50 * time.Millisecond)
+		close(release)
+
+		select {
+		case status := <-reqDone:
+			if status != http.StatusOK {
+				t.Fatalf("in-flight request status = %d, want 200 (graceful drain)", status)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("in-flight request did not finish")
+		}
+		select {
+		case <-closeDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Instance.Close() did not return after drain")
+		}
+	})
+
+	t.Run("bounded-timeout-fallback", func(t *testing.T) {
+		swap(t, &instanceShutdownTimeout, 100*time.Millisecond)
+		entered := make(chan struct{})
+		unblock := make(chan struct{})
+		var enteredOnce sync.Once
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/models"):
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"m1","object":"model","supported_endpoints":["/v1/chat/completions"]}]}`))
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chat/completions"):
+				enteredOnce.Do(func() { close(entered) })
+				select {
+				case <-unblock:
+				case <-r.Context().Done():
+				}
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer func() {
+			close(unblock)
+			gw.CloseClientConnections()
+			gw.Close()
+		}()
+
+		state := t.TempDir()
+		profiles := filepath.Join(state, "profiles")
+		_ = os.MkdirAll(profiles, 0o700)
+		writeFile(t, filepath.Join(state, "gw.conf"), "type=apikey\nbase_url="+gw.URL+"\napi_"+"key=sk-bound\n", 0o600)
+
+		inst, err := StartInstance(InstanceOptions{Profile: "gw", Model: "m1", StateDir: state, ProfileDirs: profiles})
+		if err != nil {
+			t.Fatalf("StartInstance: %v", err)
+		}
+
+		reqDone := make(chan struct{})
+		go func() {
+			defer close(reqDone)
+			raw := []byte(`{"model":"m1","max_tokens":8,"messages":[{"role":"user","content":"hang"}]}`)
+			req, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+itoa(inst.Port)+"/v1/messages", bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-api-key", "sk-bound")
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+		}()
+
+		<-entered
+		closeDone := make(chan struct{})
+		go func() {
+			inst.Close()
+			close(closeDone)
+		}()
+		select {
+		case <-closeDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Instance.Close() hung past bounded shutdown timeout")
+		}
+		<-reqDone
+	})
+}

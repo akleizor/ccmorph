@@ -661,6 +661,10 @@ func dialectOf(ctx context.Context, base, key, model string, bounded bool) (stri
 		return "unusable", ordjson.TruncRunes(noteNR, 150), status
 	}
 
+	return failedDialectVerdict(seen, notes, note, noteNR, first)
+}
+
+func failedDialectVerdict(seen []int, notes []string, note, noteNR, first string) (string, string, int) {
 	verdict, n := seen[len(seen)-1], note
 	if n == "" {
 		n = noteNR

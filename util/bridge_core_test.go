@@ -10,7 +10,6 @@ import (
 // preserve the production dependency direction (translator imports shim/util).
 func init() {
 	if len(os.Args) > 2 && os.Args[1] == "translator" {
-		translator.Main(os.Args[2:], func(int) error { return nil })
-		os.Exit(0)
+		os.Exit(translator.Main(os.Args[2:], func(int) error { return nil }))
 	}
 }

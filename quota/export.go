@@ -2,30 +2,23 @@ package quota
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/argparse"
-	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -83,364 +76,74 @@ var (
 	exportSince  = regexp.MustCompile(`^[0-9]{8}$`)
 )
 
-// exportBuckets are the token counts a record carries, in the order written.
-var exportBuckets = [4]string{"input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"}
-
-// exportFault is a refusal told as `usage-export: <message>` with exit 1.
-type exportFault struct {
-	msg string
-	err error
-}
-
-func (e *exportFault) Error() string { return e.msg }
-func (e *exportFault) Unwrap() error { return e.err }
-
-func faultf(format string, a ...any) error { return &exportFault{msg: fmt.Sprintf(format, a...)} }
-
-// exportStats is what one run counts; the report prints it.
-type exportStats struct {
-	Rows, Days, Unpriced, Moved          int
-	Unreadable                           []string
-	USD, EstimatedUSD                    float64
-	GatewayRows, EstimatedRows, ListRows int
-}
-
-type exportUsage struct {
-	Input         json.Number `json:"input_tokens"`
-	CacheCreation json.Number `json:"cache_creation_input_tokens"`
-	CacheRead     json.Number `json:"cache_read_input_tokens"`
-	Output        json.Number `json:"output_tokens"`
-}
-
-type exportMessage struct {
-	Role  string      `json:"role"`
-	ID    string      `json:"id"`
-	Model string      `json:"model"`
-	Usage exportUsage `json:"usage"`
-}
-
-type exportMeta struct {
-	Profile        *string `json:"profile"`
-	Task           any     `json:"task"`
-	Attempt        any     `json:"attempt"`
-	CostSource     string  `json:"costSource"`
-	RequestedModel *string `json:"requestedModel"`
-	ServedModel    *string `json:"servedModel"`
-	ResponseModel  *string `json:"responseModel"`
-}
-
-// exportRecord is one line of a day file, in the order ccusage's own
-// transcript lines carry their members.
-type exportRecord struct {
-	Timestamp string        `json:"timestamp"`
-	SessionID any           `json:"sessionId"`
-	RequestID string        `json:"requestId"`
-	Type      string        `json:"type"`
-	Message   exportMessage `json:"message"`
-	Meta      exportMeta    `json:"ccmorph"`
-	CostUSD   *float64      `json:"costUSD,omitempty"`
-}
-
 // exportHook is armed by a test to act between two steps of a run: "listed"
 // after the receipts are read and before the first is converted, and "owned"
 // after the owned day files are listed. nil in production.
 var exportHook func(step string)
 
-func str(v any) (string, bool) { s, ok := v.(string); return s, ok }
-
-func strPtr(v any) *string {
-	if s, ok := v.(string); ok {
-		return &s
-	}
-	return nil
+type exportBatch struct {
+	days          map[dayKey][]exportRecord
+	order         []dayKey
+	seen          map[string]bool
+	stats         exportStats
+	conversionErr error
 }
 
-// number is a JSON number as a float; ok is false for anything that is not a
-// finite number (a bool, a string, or an int too large for a float).
-func number(v any) (float64, bool) {
-	n, isNum := v.(json.Number)
-	if !isNum {
-		return 0, false
+func exportFolderFor(profile *string) string {
+	// The profile name is the whole label, so nothing constant eats the
+	// width a narrow terminal leaves it (#383); a profile that is no folder
+	// lands with the profile-less.
+	folder := "unknown"
+	if profile != nil && *profile != "" {
+		folder = exportUnsafe.ReplaceAllString(*profile, "_")
 	}
-	f, err := strconv.ParseFloat(string(n), 64)
-	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
-		return 0, false
+	if folder == "." || folder == ".." {
+		return "unknown"
 	}
-	return f, true
+	return folder
 }
 
-// convertReceipt turns one decoded receipt into its export record. A nil record
-// with a nil error is a receipt that never counts (incomplete); a record whose
-// pointer is nil but stamp is set is a damaged price, counted unpriced.
-func convertReceipt(row map[string]any) (stamp time.Time, rec *exportRecord, counts bool, err error) {
-	if !ordjson.Truthy(row["complete"]) {
-		return stamp, nil, false, nil
+func (b *exportBatch) addReceipt(rc shim.UsageReceipt, cleanRoot string, since time.Time) {
+	if b.conversionErr != nil {
+		return
 	}
-	rid, _ := str(row["response_id"])
-	if f, ok := number(row["schema"]); !ok || f != 1 || rid == "" {
-		return stamp, nil, false, errors.New("invalid complete receipt")
-	}
-	rawStamp, ok := str(row["timestamp"])
+	row, ok := readExportRow(rc.Raw)
 	if !ok {
-		return stamp, nil, false, errors.New("receipt timestamp is missing")
+		return
 	}
-	stamp, perr := time.Parse(time.RFC3339Nano, rawStamp)
-	if perr != nil {
-		return stamp, nil, false, fmt.Errorf("invalid receipt timestamp %q", rawStamp)
-	}
-	requested, served, answered := row["requested_model"], row["served_model"], row["response_model"]
-	bare := func(v any) (string, bool) {
-		s, ok := v.(string)
-		return modelid.TrimWindowMarker(s), ok
-	}
-	// A mapped profile answers with the picker's alias while the recorded
-	// served id is what actually ran: only when those differ past one trailing
-	// [1m] either side does the served model carry the cost and the grouping.
-	// Every other row keeps the response/requested identity it has always
-	// exported with.
-	var model any
-	servedBare, sok := bare(served)
-	requestedBare, rok := bare(requested)
-	if sok && servedBare != "" && rok && requestedBare != "" && servedBare != requestedBare {
-		model = servedBare
-	} else if ordjson.Truthy(answered) {
-		model = answered
-	} else {
-		model = requested
-	}
-	modelName, ok := str(model)
-	if !ok || modelName == "" {
-		return stamp, nil, false, errors.New("receipt model is missing")
-	}
-	if p := row["profile"]; p != nil {
-		if _, ok := p.(string); !ok {
-			return stamp, nil, false, errors.New("receipt profile is not a name")
-		}
-	}
-	var usage map[string]any
-	if ordjson.Truthy(row["usage"]) {
-		var isMap bool
-		if usage, isMap = row["usage"].(map[string]any); !isMap {
-			return stamp, nil, false, errors.New("receipt usage is not an object")
-		}
-	}
-	var buckets [4]json.Number
-	for i, name := range exportBuckets {
-		v := usage[name]
-		if !ordjson.Truthy(v) {
-			buckets[i] = "0"
-			continue
-		}
-		f, ok := number(v)
-		if !ok || f < 0 {
-			return stamp, nil, false, errors.New("invalid token count")
-		}
-		buckets[i] = v.(json.Number)
-	}
-	// Pricing is the rule quota counts with: the billed cost when billable,
-	// else the estimate when that is, else unpriced. A price that is there and
-	// not billable — too large for a float, past the shim writer's bound, not a
-	// number, negative, a bare NaN — was damaged after the fact: the turn is
-	// reported unpriced, never billed and never fatal. No price at all is left
-	// for ccusage to price at its own list.
-	var cost, estimate *float64
-	damaged := false
-	for _, f := range []struct {
-		field string
-		into  **float64
-	}{{"cost", &cost}, {"estimated_cost", &estimate}} {
-		v := usage[f.field]
-		if v == nil {
-			continue
-		}
-		if x, ok := number(v); ok {
-			*f.into = &x
-		} else {
-			damaged = true
-		}
-	}
-	value, kind := priceOf(cost, estimate)
-	for _, p := range []*float64{cost, estimate} {
-		damaged = damaged || (p != nil && !billable(p))
-	}
-	if kind == unpriced && damaged {
-		return stamp, nil, true, nil
-	}
-	turn, _ := str(row["turn_id"])
-	// The identity is util.ResponseKey's: id, stamp as written and, when it has
-	// one, the turn, so a response the store holds under two names counts once,
-	// the way quota counts it, while a recycled id's other turn stays its own.
-	sum := sha256.Sum256([]byte(util.ResponseKey(rid, rawStamp, turn)))
-	key := hex.EncodeToString(sum[:])
-	source := "list"
-	switch kind {
-	case billed:
-		source = "gateway"
-	case estimated:
-		source = "estimate"
-	}
-	session := row["task"]
-	if !ordjson.Truthy(session) {
-		session = "unknown"
-	}
-	rec = &exportRecord{
-		// ccusage reads only a UTC `Z` stamp; an offset spelling drops the row unread.
-		Timestamp: stamp.UTC().Format("2006-01-02T15:04:05.000Z"),
-		SessionID: session,
-		RequestID: key, Type: "assistant",
-		Message: exportMessage{Role: "assistant", ID: key, Model: modelName,
-			Usage: exportUsage{buckets[0], buckets[1], buckets[2], buckets[3]}},
-		// The recorded identities are copied verbatim, so a mapped row keeps
-		// the picker's id next to what actually answered.
-		Meta: exportMeta{Profile: strPtr(row["profile"]), Task: row["task"], Attempt: row["attempt"],
-			CostSource: source, RequestedModel: strPtr(requested), ServedModel: strPtr(served),
-			ResponseModel: strPtr(answered)},
-	}
-	if kind != unpriced {
-		rec.CostUSD = &value
-	}
-	return stamp, rec, true, nil
-}
-
-// exportPlain is an error as a person reads it: the path and what is wrong
-// with it, never the program's own errno spelling (#647). A move names both
-// paths, and the destination is the one that blocked the write.
-func exportPlain(err error) string {
-	var perr *fs.PathError
-	var lerr *os.LinkError
-	var what, where, dest string
-	switch {
-	case errors.As(err, &lerr):
-		where, dest, err = lerr.Old, lerr.New, lerr.Err
-	case errors.As(err, &perr):
-		where, err = perr.Path, perr.Err
-	default:
-		return err.Error()
-	}
-	if errors.Is(err, fs.ErrNotExist) && dest == "" {
-		return where + " is missing"
-	}
-	what = err.Error()
-	var errno syscall.Errno
-	if errors.As(err, &errno) && what != "" {
-		what = strings.ToUpper(what[:1]) + what[1:] // libc spells it "Permission denied"
-	}
-	if dest != "" {
-		return where + " -> " + dest + ": " + what
-	}
-	return where + ": " + what
-}
-
-func exportErr(err error) error {
-	var f *exportFault
-	if errors.As(err, &f) {
-		return err
-	}
-	return &exportFault{msg: exportPlain(err)}
-}
-
-// exportClaimed is whether a projects/ folder is this exporter's to reconcile:
-// it carries its marker, or is named `ccmorph-<profile>` as an export before
-// #383 wrote it. The folders a run may write into are exactly the folders it
-// would reconcile, so a live Claude Code's own project folder, or anything a
-// hand placed there, is never written into either (#383).
-func exportClaimed(folder string) bool {
-	if strings.HasPrefix(filepath.Base(folder), "ccmorph-") {
-		return true
-	}
-	info, err := os.Lstat(folder + "/" + exportMarker) // a symlinked marker is not read
-	return err == nil && info.Mode().IsRegular()
-}
-
-type dayKey struct{ folder, day string }
-
-// ownedDays is the day files this exporter owns, each with the stamp it had: a
-// regular file named YYYY-MM-DD.jsonl for a real calendar date, directly in a
-// folder this exporter claims, so a rerun reconciles what earlier naming left
-// behind. A symlink, another name or another folder is never ours.
-func ownedDays(projects string) map[dayKey]int64 {
-	days := map[dayKey]int64{}
-	folders, err := os.ReadDir(projects)
+	stamp, rec, counts, err := convertReceipt(row) // every receipt in range is parsed: its own stamp decides the range
 	if err != nil {
-		return days // no projects dir yet, or one this run cannot read: nothing to reconcile
-	}
-	for _, f := range folders {
-		path := projects + "/" + f.Name()
-		if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || !exportClaimed(path) {
-			continue
+		rel, rerr := filepath.Rel(cleanRoot, rc.Path)
+		if rerr != nil {
+			rel = rc.Path
 		}
-		entries, _ := os.ReadDir(path)
-		for _, e := range entries {
-			if !exportDay.MatchString(e.Name()) || !e.Type().IsRegular() {
-				continue
-			}
-			if _, err := time.Parse(paths.DayLayout, e.Name()[:10]); err != nil {
-				continue // not a calendar date
-			}
-			if info, err := e.Info(); err == nil {
-				days[dayKey{f.Name(), e.Name()[:10]}] = info.ModTime().UnixNano()
-			}
-		}
+		b.conversionErr = faultf("%s: %v", rel, err)
+		return
 	}
-	return days
+	if !counts {
+		return
+	}
+	// The requested range is a property of the receipt, so it is applied to
+	// every outcome before any statistic counts it.
+	if !since.IsZero() && stamp.Before(since) {
+		return
+	}
+	if rec == nil {
+		b.stats.Unpriced++ // a damaged price: no record to export, only a count
+		return
+	}
+	if b.seen[rec.RequestID] {
+		return
+	}
+	b.seen[rec.RequestID] = true
+	key := dayKey{exportFolderFor(rec.Meta.Profile), stamp.In(time.Local).Format(paths.DayLayout)}
+	if _, there := b.days[key]; !there {
+		b.order = append(b.order, key)
+	}
+	b.days[key] = append(b.days[key], *rec)
 }
 
-// visitExportReceipts visits the store under its shared lock: every receipt from the
-// UTC day of since on, through shim's one reader. A store folder that does not
-// exist is an empty store, not an error.
-func visitExportReceipts(root string, since time.Time, notes shim.ReceiptNotes, visit func(shim.UsageReceipt) error) error {
-	first := ""
-	if !since.IsZero() {
-		first = since.UTC().Format(paths.DayLayout)
-	}
-	lock, err := paths.UsageStoreLockWithin(root, false, exportLockWait)
-	switch {
-	case errors.Is(err, paths.ErrUsageStoreBusy):
-		return &exportFault{msg: "usage store busy; retry after compaction finishes", err: err}
-	case errors.Is(err, fs.ErrNotExist):
-		// Before the first session the store folder itself does not exist
-		// (#647): nothing to read, and a reader leaves no trace.
-		return nil
-	case err != nil:
-		return err
-	}
-	if lock != nil {
-		defer lock.Close()
-	}
-	return shim.VisitUsageReceiptsUncached(root, first, "9999-12-31", notes, visit)
-}
-
-func readExportRow(data []byte) (map[string]any, bool) {
-	// A bare NaN/Infinity token is a price no writer stores; it reads as a
-	// string no price or count accepts, so the turn is counted unpriced instead
-	// of the parser refusing the token and the run with it (#654).
-	dec := json.NewDecoder(bytes.NewReader(paths.NonFiniteTo(data, `"NaN"`)))
-	dec.UseNumber()
-	var v any
-	if dec.Decode(&v) != nil {
-		return nil, false // truncated, zero-byte or otherwise unparseable: one row, never the run
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, false
-	}
-	row, ok := v.(map[string]any) // a bare scalar is not a receipt (#804)
-	return row, ok
-}
-
-// runExport is one export of the store at root into output.
-func runExport(root, output string, since time.Time) (exportStats, error) {
-	var stats exportStats
-	seen := map[string]bool{}
-	var order []dayKey
-	days := map[dayKey][]exportRecord{}
-	// The days this rerun reconciles are the ones already exported when it
-	// started, each with the stamp it had then: a day another run writes while
-	// this one reads receipts belongs to that run's snapshot.
-	projects := output + "/projects"
-	marked := ownedDays(projects)
-	if exportHook != nil {
-		exportHook("owned")
-	}
+func collectExportBatch(root string, since time.Time) (*exportBatch, error) {
 	readRoot := root
 	if slices.Contains(strings.Split(root, "/"), "..") {
 		// shim joins lexically; a `..` that follows a symlink must be walked, not collapsed.
@@ -448,87 +151,36 @@ func runExport(root, output string, since time.Time) (exportStats, error) {
 			readRoot = real
 		}
 	}
+	b := &exportBatch{
+		days: map[dayKey][]exportRecord{},
+		seen: map[string]bool{},
+	}
 	notes := shim.ReceiptNotes{
 		Unreadable: func(path string, err error) {
 			// A receipt still there that this run cannot read is named and left
 			// out of every count, the reading quota and the report give (#654).
-			stats.Unreadable = append(stats.Unreadable, exportPlain(&fs.PathError{Path: path, Err: unwrapPath(err)}))
+			b.stats.Unreadable = append(b.stats.Unreadable, exportPlain(&fs.PathError{Path: path, Err: unwrapPath(err)}))
 		},
 		// The listing named this receipt and the store moved it before its
 		// read: a relocation, not damage, counted and skipped (#583).
-		Moved: func(string) { stats.Moved++ },
+		Moved: func(string) { b.stats.Moved++ },
 	}
 	cleanRoot := filepath.Clean(readRoot)
 	// Finish reading even after a conversion fault: read errors take precedence,
 	// and the listed hook runs after a successful snapshot, as before streaming.
-	var conversionErr error
-	var unpriced int
 	err := visitExportReceipts(readRoot, since, notes, func(rc shim.UsageReceipt) error {
-		if conversionErr != nil {
-			return nil
-		}
-		row, ok := readExportRow(rc.Raw)
-		if !ok {
-			return nil
-		}
-		stamp, rec, counts, err := convertReceipt(row) // every receipt in range is parsed: its own stamp decides the range
-		if err != nil {
-			rel, rerr := filepath.Rel(cleanRoot, rc.Path)
-			if rerr != nil {
-				rel = rc.Path
-			}
-			conversionErr = faultf("%s: %v", rel, err)
-			return nil
-		}
-		if !counts {
-			return nil
-		}
-		// The requested range is a property of the receipt, so it is applied to
-		// every outcome before any statistic counts it.
-		if !since.IsZero() && stamp.Before(since) {
-			return nil
-		}
-		if rec == nil {
-			unpriced++ // a damaged price: no record to export, only a count
-			return nil
-		}
-		if seen[rec.RequestID] {
-			return nil
-		}
-		seen[rec.RequestID] = true
-		// The profile name is the whole label, so nothing constant eats the
-		// width a narrow terminal leaves it (#383); a profile that is no folder
-		// lands with the profile-less.
-		folder := "unknown"
-		if rec.Meta.Profile != nil && *rec.Meta.Profile != "" {
-			folder = exportUnsafe.ReplaceAllString(*rec.Meta.Profile, "_")
-		}
-		if folder == "." || folder == ".." {
-			folder = "unknown"
-		}
-		key := dayKey{folder, stamp.In(time.Local).Format(paths.DayLayout)}
-		if _, there := days[key]; !there {
-			order = append(order, key)
-		}
-		days[key] = append(days[key], *rec)
+		b.addReceipt(rc, cleanRoot, since)
 		return nil
 	})
 	if err != nil {
-		return stats, exportErr(err)
+		return b, exportErr(err)
 	}
-	stats.Unpriced = unpriced
-	if exportHook != nil {
-		exportHook("listed")
-	}
-	if conversionErr != nil {
-		return stats, conversionErr
-	}
-	// Validate the whole input before replacing any prior export — and the
-	// output too: a destination folder that is already there and not this
-	// exporter's is never taken over by being written into, because the marker
-	// the write leaves would make a later run remove that folder's other day
-	// files too (#383). The collision fails the whole export before anything is
-	// written, naming the folder as a malformed receipt is named.
+	return b, nil
+}
+
+// validateExportFolders refuses destination folders that already exist and do
+// not belong to this exporter before writing any files (#383).
+func validateExportFolders(projects string, order []dayKey) error {
 	checked := map[string]bool{}
 	for _, k := range order {
 		if checked[k.folder] {
@@ -538,36 +190,36 @@ func runExport(root, output string, since time.Time) (exportStats, error) {
 		target := projects + "/" + k.folder
 		info, lerr := os.Lstat(target)
 		if lerr == nil && (info.Mode()&os.ModeSymlink != 0 || !exportClaimed(target)) {
-			return stats, faultf("projects/%s already exists and is not this exporter's", k.folder)
+			return faultf("projects/%s already exists and is not this exporter's", k.folder)
 		}
 	}
+	return nil
+}
+
+func (b *exportBatch) tallyStats() {
 	distinct := map[string]bool{}
-	for _, k := range order {
+	for _, k := range b.order {
 		distinct[k.day] = true
-		for _, r := range days[k] {
+		for _, r := range b.days[k] {
 			switch r.Meta.CostSource {
 			case "gateway":
-				stats.GatewayRows++
-				stats.USD += *r.CostUSD
+				b.stats.GatewayRows++
+				b.stats.USD += *r.CostUSD
 			case "estimate":
-				stats.EstimatedRows++
-				stats.EstimatedUSD += *r.CostUSD
+				b.stats.EstimatedRows++
+				b.stats.EstimatedUSD += *r.CostUSD
 			default:
-				stats.ListRows++
+				b.stats.ListRows++
 			}
 		}
 	}
-	stats.Rows, stats.Days = len(seen), len(distinct)
-	if len(stats.Unreadable) > 0 {
-		// A day file is rewritten whole and a day no receipt supports is
-		// removed, so a run that could not read every receipt would drop the
-		// unread turns from the export already there. It writes nothing: that
-		// export stands, and the counts are what this run could read (#654).
-		return stats, nil
-	}
+	b.stats.Rows, b.stats.Days = len(b.seen), len(distinct)
+}
+
+func writeExportDays(projects string, order []dayKey, days map[dayKey][]exportRecord) error {
 	for _, k := range order {
 		if err := ownFolder(projects + "/" + k.folder); err != nil {
-			return stats, exportErr(err)
+			return exportErr(err)
 		}
 		records := days[k]
 		sort.SliceStable(records, func(i, j int) bool { return records[i].Timestamp < records[j].Timestamp })
@@ -576,13 +228,17 @@ func runExport(root, output string, since time.Time) (exportStats, error) {
 		enc.SetEscapeHTML(false)
 		for _, r := range records {
 			if err := enc.Encode(r); err != nil {
-				return stats, exportErr(err)
+				return exportErr(err)
 			}
 		}
 		if err := exportWrite(projects+"/"+k.folder+"/"+k.day+".jsonl", body.Bytes()); err != nil {
-			return stats, exportErr(err)
+			return exportErr(err)
 		}
 	}
+	return nil
+}
+
+func pruneExportDays(projects string, since time.Time, marked map[dayKey]int64, days map[dayKey][]exportRecord) error {
 	// A snapshot of this run's range: an owned day no usable receipt supports
 	// any more goes, so the summary and what the consumer reads agree. Earlier
 	// days, days another run has written since, and every file this exporter
@@ -598,55 +254,61 @@ func runExport(root, output string, since time.Time) (exportStats, error) {
 		path := projects + "/" + k.folder + "/" + k.day + ".jsonl"
 		if info, err := os.Lstat(path); err == nil && info.ModTime().UnixNano() == stamp {
 			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return stats, exportErr(err)
+				return exportErr(err)
 			}
 		}
 	}
+	return nil
+}
+
+// runExport is one export of the store at root into output.
+func runExport(root, output string, since time.Time) (exportStats, error) {
+	// The days this rerun reconciles are the ones already exported when it
+	// started, each with the stamp it had then: a day another run writes while
+	// this one reads receipts belongs to that run's snapshot.
+	projects := output + "/projects"
+	marked := ownedDays(projects)
+	if exportHook != nil {
+		exportHook("owned")
+	}
+	b, err := collectExportBatch(root, since)
+	if err != nil {
+		return b.stats, err
+	}
+	if exportHook != nil {
+		exportHook("listed")
+	}
+	if b.conversionErr != nil {
+		return b.stats, b.conversionErr
+	}
+	if err := validateExportFolders(projects, b.order); err != nil {
+		return b.stats, err
+	}
+	b.tallyStats()
+	if len(b.stats.Unreadable) > 0 {
+		// A day file is rewritten whole and a day no receipt supports is
+		// removed, so a run that could not read every receipt would drop the
+		// unread turns from the export already there. It writes nothing: that
+		// export stands, and the counts are what this run could read (#654).
+		return b.stats, nil
+	}
+	if err := writeExportDays(projects, b.order, b.days); err != nil {
+		return b.stats, err
+	}
+	if err := pruneExportDays(projects, since, marked, b.days); err != nil {
+		return b.stats, err
+	}
 	// ccusage refuses a config dir without projects/, even for an empty range.
 	if err := os.MkdirAll(projects, 0o700); err != nil {
-		return stats, exportErr(err)
+		return b.stats, exportErr(err)
 	}
 	// mode auto: a billed or estimated cost is used as is, every other turn is
 	// priced by ccusage.
 	config := "{\n  \"defaults\": {\n    \"mode\": \"auto\",\n    \"breakdown\": true\n  }\n}\n"
 	if err := exportWrite(output+"/ccusage.json", []byte(config)); err != nil {
-		return stats, exportErr(err)
+		return b.stats, exportErr(err)
 	}
-	return stats, nil
-}
-
-// unwrapPath is the error under a path error, so a name is told once.
-func unwrapPath(err error) error {
-	var perr *fs.PathError
-	if errors.As(err, &perr) {
-		return perr.Err
-	}
-	return err
-}
-
-// ownFolder marks a profile folder as this exporter's before its first day
-// file lands: the marker, not the name, is what a later run reconciles by.
-func ownFolder(folder string) error {
-	if err := os.MkdirAll(folder, 0o700); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(folder+"/"+exportMarker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err == nil {
-		return f.Close()
-	}
-	if errors.Is(err, fs.ErrExist) {
-		return nil // ours already, or another run marked it first
-	}
-	return err
-}
-
-func exportWrite(path string, data []byte) error {
-	// A folder where the file belongs is the destination's own fault, named as
-	// such: Go's rename onto a folder says "file exists" of the temp file.
-	if info, err := os.Lstat(path); err == nil && info.IsDir() {
-		return &fs.PathError{Op: "write", Path: path, Err: syscall.EISDIR}
-	}
-	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".usage-*", Data: data, Mode: 0o600, Mkdir: 0o700})
+	return b.stats, nil
 }
 
 func exportCount(n int, word string) string {
@@ -755,16 +417,12 @@ func exportDefaultSource() string {
 	return root + "/ccmorph/usage"
 }
 
-// ExportMain is `ccmorph-core usage-export --output ROOT [--source ROOT]
-// [--since YYYYMMDD]`; share/usage-export execs it.
-func ExportMain(argv []string, stdout, stderr io.Writer) int {
-	defaultSource := exportDefaultSource()
-	usageErr := func(msg string) int {
-		fmt.Fprintf(stderr, "%s\nusage-export: error: %s\n", exportUsageLine, msg)
-		return 2
-	}
-	var output, source, since string
-	var haveOutput, haveSource, haveSince bool
+type exportOptions struct {
+	output, source, since             string
+	haveOutput, haveSource, haveSince bool
+}
+
+func parseExportArgs(argv []string) (o exportOptions, help bool, usageMsg string) {
 	options := []string{"--help", "--output", "--source", "--since"}
 	var extra []string
 	for i := 0; i < len(argv); i++ {
@@ -783,78 +441,99 @@ func ExportMain(argv []string, stdout, stderr io.Writer) int {
 			continue
 		}
 		if len(match) > 1 {
-			return usageErr(fmt.Sprintf("ambiguous option: %s could match %s", name, strings.Join(match, ", ")))
+			return o, false, fmt.Sprintf("ambiguous option: %s could match %s", name, strings.Join(match, ", "))
 		}
 		if match[0] == "--help" {
-			fmt.Fprintf(stdout, "%s\n\n%s\nDefault --source: %s\n\noptions:\n"+
-				"  -h, --help        show this help message and exit\n"+
-				"  --output ROOT     directory the export lands in\n"+
-				"  --source ROOT     ccmorph receipt store to read; the default folder is named above\n"+
-				"  --since YYYYMMDD  first local date to export; default all history\n",
-				exportUsageLine, exportHelp, defaultSource)
-			return 0
+			return o, true, ""
 		}
 		if !inline {
 			if i+1 >= len(argv) || argparse.OptionLike(argv[i+1]) {
-				return usageErr("argument " + match[0] + ": expected one argument")
+				return o, false, "argument " + match[0] + ": expected one argument"
 			}
 			i++
 			value = argv[i]
 		}
 		switch match[0] {
 		case "--output":
-			output, haveOutput = value, true
+			o.output, o.haveOutput = value, true
 		case "--source":
-			source, haveSource = value, true
+			o.source, o.haveSource = value, true
 		case "--since":
-			since, haveSince = value, true
+			o.since, o.haveSince = value, true
 		}
 	}
 	if len(extra) > 0 {
-		return usageErr("unrecognized arguments: " + strings.Join(extra, " "))
+		return o, false, "unrecognized arguments: " + strings.Join(extra, " ")
 	}
-	if !haveOutput {
-		return usageErr("the following arguments are required: --output")
+	if !o.haveOutput {
+		return o, false, "the following arguments are required: --output"
 	}
-	fail := func(msg string) int {
-		fmt.Fprintf(stderr, "usage-export: %s\n", msg)
-		return 1
-	}
-	var sinceTime time.Time
-	if haveSince {
-		// Exactly eight digits before the calendar is read, so an unpadded
-		// date and an explicitly empty value are refused as one (#382).
-		t, err := time.ParseInLocation("20060102", since, time.Local)
-		if !exportSince.MatchString(since) || err != nil {
-			return fail(fmt.Sprintf("--since '%s' must be a date as YYYYMMDD, for example 20261110", since))
-		}
-		sinceTime = t
-	}
-	firstSession := false
-	if !haveSource {
+	return o, false, ""
+}
+
+func resolveExportSource(o exportOptions, defaultSource string) (source string, firstSession bool, errMsg string) {
+	if !o.haveSource {
 		source = defaultSource
 		// An absent default is the empty store of #647, and its cause is that
 		// no session has ever run (GH-1033). Only true when the default is
 		// simply not a folder: a file there, or an unsearchable parent, keeps
 		// the named refusal.
 		_, err := os.Stat(source)
-		firstSession = errors.Is(err, fs.ErrNotExist)
-	} else {
-		// A source named on the command line that is not a folder is a wrong
-		// path, not an empty store (GH-843).
-		info, err := os.Stat(source)
-		switch {
-		case err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR):
-			return fail(exportPlain(err))
-		case err != nil || !info.IsDir():
-			return fail("no receipts folder at " + source)
-		}
+		return source, errors.Is(err, fs.ErrNotExist), ""
 	}
-	stats, err := runExport(source, output, sinceTime)
+	// A source named on the command line that is not a folder is a wrong
+	// path, not an empty store (GH-843).
+	info, err := os.Stat(o.source)
+	switch {
+	case err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR):
+		return "", false, exportPlain(err)
+	case err != nil || !info.IsDir():
+		return "", false, "no receipts folder at " + o.source
+	}
+	return o.source, false, ""
+}
+
+// ExportMain is `ccmorph-core usage-export --output ROOT [--source ROOT]
+// [--since YYYYMMDD]`; share/usage-export execs it.
+func ExportMain(argv []string, stdout, stderr io.Writer) int {
+	defaultSource := exportDefaultSource()
+	o, help, usageMsg := parseExportArgs(argv)
+	if help {
+		fmt.Fprintf(stdout, "%s\n\n%s\nDefault --source: %s\n\noptions:\n"+
+			"  -h, --help        show this help message and exit\n"+
+			"  --output ROOT     directory the export lands in\n"+
+			"  --source ROOT     ccmorph receipt store to read; the default folder is named above\n"+
+			"  --since YYYYMMDD  first local date to export; default all history\n",
+			exportUsageLine, exportHelp, defaultSource)
+		return 0
+	}
+	if usageMsg != "" {
+		fmt.Fprintf(stderr, "%s\nusage-export: error: %s\n", exportUsageLine, usageMsg)
+		return 2
+	}
+	fail := func(msg string) int {
+		fmt.Fprintf(stderr, "usage-export: %s\n", msg)
+		return 1
+	}
+	var sinceTime time.Time
+	if o.haveSince {
+		// Exactly eight digits before the calendar is read, so an unpadded
+		// date and an explicitly empty value are refused as one (#382).
+		t, err := time.ParseInLocation("20060102", o.since, time.Local)
+		if !exportSince.MatchString(o.since) || err != nil {
+			return fail(fmt.Sprintf("--since '%s' must be a date as YYYYMMDD, for example 20261110", o.since))
+		}
+		sinceTime = t
+	}
+	source, firstSession, errMsg := resolveExportSource(o, defaultSource)
+	if errMsg != "" {
+		return fail(errMsg)
+	}
+	stats, err := runExport(source, o.output, sinceTime)
 	if err != nil {
 		return fail(err.Error())
 	}
-	fmt.Fprintln(stdout, exportReport(stats, output, source, firstSession))
+	fmt.Fprintln(stdout, exportReport(stats, o.output, source, firstSession))
 	if len(stats.Unreadable) > 0 {
 		for _, name := range stats.Unreadable {
 			fmt.Fprintf(stderr, "usage-export: %s\n", name) // each receipt by name (#647)

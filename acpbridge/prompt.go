@@ -371,21 +371,7 @@ func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string
 					parts = append(parts, "[tool call "+name+" "+compactJSON(block["input"])+"]")
 				}
 			case "tool_result":
-				id, _ := block["tool_use_id"].(string)
-				isErr, _ := block["is_error"].(bool)
-				var hdr strings.Builder
-				hdr.WriteString("[tool result")
-				if id != "" && toolNames[id] != "" {
-					hdr.WriteString(" " + toolNames[id])
-				}
-				if id != "" {
-					hdr.WriteString(" tool_use_id=" + id)
-				}
-				if isErr {
-					hdr.WriteString(" is_error=true")
-				}
-				hdr.WriteString("] ")
-				parts = append(parts, hdr.String()+flattenContent(block["content"], media, toolNames))
+				parts = append(parts, flattenToolResult(block, media, toolNames))
 			case "image":
 				if note, ok := attachBase64Media(block, "image", "image/png", "image", media); ok {
 					parts = append(parts, note)
@@ -395,54 +381,81 @@ func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string
 					parts = append(parts, "[image omitted: base64 source required]")
 				}
 			case "document":
-				var body string
-				switch nestedString(block, "source", "type") {
-				case "text":
-					body = nestedString(block, "source", "data")
-				case "content":
-					if src, ok := block["source"].(map[string]any); ok {
-						body = flattenContent(src["content"], media, toolNames)
-					}
-				case "url":
-					if u := nestedString(block, "source", "url"); u != "" {
-						body = "[document url: " + u + "]"
-					}
-				default:
-					if note, ok := attachBase64Media(block, "resource", "application/pdf", "document", media); ok {
-						body = note
-					} else {
-						body = "[document omitted: text or base64 source required]"
-					}
-				}
-				if title, _ := block["title"].(string); title != "" {
-					body = "[document title=" + title + "]\n" + body
-				}
-				parts = append(parts, body)
+				parts = append(parts, flattenDocument(block, media, toolNames))
 			case "compaction":
 				if body := strings.TrimSpace(flattenContent(block["content"], media, toolNames)); body != "" {
 					parts = append(parts, "[compaction summary]\n"+body)
 				}
 			case "thinking", "redacted_thinking":
 			default:
-				if t, ok := block["text"].(string); ok && t != "" {
-					parts = append(parts, "["+typ+"] "+t)
-				} else if c, ok := block["content"]; ok && c != nil {
-					if body := strings.TrimSpace(flattenContent(c, media, toolNames)); body != "" {
-						parts = append(parts, "["+typ+"] "+body)
-					}
-				} else if typ != "" {
-					s := compactJSON(block)
-					if len(s) > 4096 {
-						s = s[:4096] + "..."
-					}
-					parts = append(parts, "["+typ+" "+s+"]")
-				}
+				parts = appendOtherContent(parts, block, typ, media, toolNames)
 			}
 		}
 		return strings.Join(parts, "\n")
 	default:
 		return compactJSON(v)
 	}
+}
+
+func flattenToolResult(block map[string]any, media *[]mediaAttachment, toolNames map[string]string) string {
+	id, _ := block["tool_use_id"].(string)
+	isErr, _ := block["is_error"].(bool)
+	var hdr strings.Builder
+	hdr.WriteString("[tool result")
+	if id != "" && toolNames[id] != "" {
+		hdr.WriteString(" " + toolNames[id])
+	}
+	if id != "" {
+		hdr.WriteString(" tool_use_id=" + id)
+	}
+	if isErr {
+		hdr.WriteString(" is_error=true")
+	}
+	hdr.WriteString("] ")
+	return hdr.String() + flattenContent(block["content"], media, toolNames)
+}
+
+func flattenDocument(block map[string]any, media *[]mediaAttachment, toolNames map[string]string) string {
+	var body string
+	switch nestedString(block, "source", "type") {
+	case "text":
+		body = nestedString(block, "source", "data")
+	case "content":
+		if src, ok := block["source"].(map[string]any); ok {
+			body = flattenContent(src["content"], media, toolNames)
+		}
+	case "url":
+		if u := nestedString(block, "source", "url"); u != "" {
+			body = "[document url: " + u + "]"
+		}
+	default:
+		if note, ok := attachBase64Media(block, "resource", "application/pdf", "document", media); ok {
+			body = note
+		} else {
+			body = "[document omitted: text or base64 source required]"
+		}
+	}
+	if title, _ := block["title"].(string); title != "" {
+		body = "[document title=" + title + "]\n" + body
+	}
+	return body
+}
+
+func appendOtherContent(parts []string, block map[string]any, typ string, media *[]mediaAttachment, toolNames map[string]string) []string {
+	if t, ok := block["text"].(string); ok && t != "" {
+		parts = append(parts, "["+typ+"] "+t)
+	} else if c, ok := block["content"]; ok && c != nil {
+		if body := strings.TrimSpace(flattenContent(c, media, toolNames)); body != "" {
+			parts = append(parts, "["+typ+"] "+body)
+		}
+	} else if typ != "" {
+		s := compactJSON(block)
+		if len(s) > 4096 {
+			s = s[:4096] + "..."
+		}
+		parts = append(parts, "["+typ+" "+s+"]")
+	}
+	return parts
 }
 
 func attachBase64Media(block map[string]any, kind, defaultMT, label string, media *[]mediaAttachment) (string, bool) {

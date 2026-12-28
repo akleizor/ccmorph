@@ -307,35 +307,41 @@ func slimPayload(payload *ordjson.Obj, shrink shrinker) bool {
 		}
 	}
 	if kind == "user" {
-		for _, b := range content {
-			m, ok := b.(*ordjson.Obj)
-			if !ok {
-				continue
-			}
-			if t, _ := str(m, "type"); t != "tool_result" {
-				continue
-			}
-			// A tool_result written without `content` has always gained it (as
-			// null); a present one is rewritten only when slimming changed it.
-			_, has := m.Get("content")
-			slimmed, c := slimResult(field(m, "content"), shrink)
-			if !has || c {
-				m.Set("content", slimmed)
+		return slimUserPayload(payload, content, shrink) || changed
+	}
+	return changed
+}
+
+func slimUserPayload(payload *ordjson.Obj, content []any, shrink shrinker) bool {
+	changed := false
+	for _, b := range content {
+		m, ok := b.(*ordjson.Obj)
+		if !ok {
+			continue
+		}
+		if t, _ := str(m, "type"); t != "tool_result" {
+			continue
+		}
+		// A tool_result written without `content` has always gained it (as
+		// null); a present one is rewritten only when slimming changed it.
+		_, has := m.Get("content")
+		slimmed, c := slimResult(field(m, "content"), shrink)
+		if !has || c {
+			m.Set("content", slimmed)
+			changed = true
+		}
+	}
+	switch r := field(payload, "tool_use_result").(type) {
+	case *ordjson.Obj:
+		for _, k := range duplicateOutput {
+			if del(r, k) {
 				changed = true
 			}
 		}
-		switch r := field(payload, "tool_use_result").(type) {
-		case *ordjson.Obj:
-			for _, k := range duplicateOutput {
-				if del(r, k) {
-					changed = true
-				}
-			}
-		case string:
-			if c, ok := cut(r); ok {
-				payload.Set("tool_use_result", c)
-				changed = true
-			}
+	case string:
+		if c, ok := cut(r); ok {
+			payload.Set("tool_use_result", c)
+			changed = true
 		}
 	}
 	return changed

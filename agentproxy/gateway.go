@@ -48,6 +48,7 @@ type Gateway struct {
 	srv    *http.Server
 	rp     *httputil.ReverseProxy
 	budget *BudgetGate
+	done   chan struct{}
 }
 
 type gatewayCtxKey struct{}
@@ -93,7 +94,7 @@ func StartGateway(o GatewayOptions) (*Gateway, error) {
 	if budget == nil && o.ConfDir != "" {
 		budget = NewBudgetGate(o.ConfDir)
 	}
-	g := &Gateway{opts: o, ln: ln, budget: budget}
+	g := &Gateway{opts: o, ln: ln, budget: budget, done: make(chan struct{})}
 	tr := proxyTransport(o.Upstream, o.TLS)
 	g.rp = &httputil.ReverseProxy{
 		Transport:     tr,
@@ -115,46 +116,36 @@ func StartGateway(o GatewayOptions) (*Gateway, error) {
 			writeGatewayError(w, http.StatusBadGateway, "api_error", "upstream request failed")
 		},
 	}
-	g.srv = &http.Server{Handler: http.HandlerFunc(g.serveHTTP)}
-	go g.srv.Serve(ln)
+	g.srv = &http.Server{Handler: http.HandlerFunc(g.serveHTTP), ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		defer close(g.done)
+		if err := g.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			g.opts.Logf("gateway: serve failed: %v", err)
+		}
+	}()
 	return g, nil
 }
 
 // Addr is the bound host:port the gateway is listening on.
 func (g *Gateway) Addr() string { return g.ln.Addr().String() }
 
+// Done returns a channel that closes when the gateway's HTTP server stops serving.
+func (g *Gateway) Done() <-chan struct{} { return g.done }
+
 // Close gracefully stops the gateway server.
 func (g *Gateway) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return g.srv.Shutdown(ctx)
+	err := g.srv.Shutdown(ctx)
+	if err != nil {
+		_ = g.srv.Close()
+	}
+	<-g.done
+	return err
 }
 
 func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	// The server mounts serveHTTP directly, not on an http.ServeMux, so the
-	// request path arrives raw: "//" and ".." segments are exactly as the
-	// client typed them. Canonicalize before anything reads the path, so
-	// profile parsing, the allowlist, route enforcement, isInference and the
-	// upstream join all see one cleaned spelling. A traversal that cleans out
-	// of /p/<profile>/ then simply fails parseGatewayPath and is 404, and an
-	// unclean inference path is enforced on like the canonical one.
-	origRawPath := r.URL.RawPath
-	cleanedPath := false
-	if cleaned := path.Clean(r.URL.Path); cleaned != r.URL.Path {
-		// path.Clean also drops the trailing slash that http.ServeMux keeps
-		// for a route path. Restore one the request already carried, so a
-		// path whose only oddity was its slash is served exactly as typed and
-		// the upstream endpoint never moves; an unclean path is still cleaned
-		// around the kept slash.
-		if cleaned != "/" && strings.HasSuffix(r.URL.Path, "/") {
-			cleaned += "/"
-		}
-		if cleaned != r.URL.Path {
-			r.URL.Path = cleaned
-			r.URL.RawPath = ""
-			cleanedPath = true
-		}
-	}
+	origRawPath, cleanedPath := canonicalGatewayPath(r.URL)
 	if r.URL.Path == "/healthz" {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			writeGatewayError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
@@ -199,56 +190,22 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var (
-		wire        []byte
-		plain       []byte
-		bodyCoding  coding
-		obj         *ordjson.Obj
-		modelSpan   shim.Span
-		askedModel  string
-		trackBudget bool
-	)
-	if inference && g.budget != nil {
-		limit, spent, exceeded, err := g.budget.Check(prof)
-		if err != nil {
-			g.opts.Logf("gateway: budget read for %s failed: %v", prof, err)
-		}
-		if exceeded {
-			g.opts.Logf("gateway: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, restPath, prof, spent, limit)
-			writeBudgetError(w, prof, spent, limit)
-			return
-		}
-		if limit > 0 {
-			trackBudget = true
-		}
+	trackBudget, ok := g.checkGatewayBudget(w, r, prof, restPath, inference)
+	if !ok {
+		return
+	}
+	body, ok := readGatewayBody(w, r, inference)
+	if !ok {
+		return
 	}
 
-	if inference && r.Body != nil && r.Body != http.NoBody {
-		var whole bool
-		var err error
-		wire, whole, err = readUpTo(r, inferenceMax)
-		if err != nil {
-			writeGatewayError(w, http.StatusBadRequest, "invalid_request_error", "could not read request body")
-			return
-		}
-		if whole && len(wire) > 0 {
-			if p, c, derr := decodeBody(wire, r.Header, inferenceMax); derr == nil {
-				plain, bodyCoding = p, c
-				askedModel, modelSpan, obj = gatewayModelSpan(plain)
-			}
-		} else {
-			// Body exceeded inferenceMax; readUpTo restored r.Body so ReverseProxy streams it untouched.
-			wire = nil
-		}
-	}
-
-	target, err := g.opts.Resolve(Pick{Word: prof, Model: askedModel, Strict: true})
+	target, err := g.opts.Resolve(Pick{Word: prof, Model: body.askedModel, Strict: true})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeGatewayError(w, http.StatusNotFound, "not_found_error", fmt.Sprintf("profile %q not found", prof))
 			return
 		}
-		g.opts.Logf("gateway: resolve %s (model=%q) failed: %v", prof, askedModel, err)
+		g.opts.Logf("gateway: resolve %s (model=%q) failed: %v", prof, body.askedModel, err)
 		writeGatewayError(w, http.StatusBadGateway, "api_error", fmt.Sprintf("profile %q unavailable: %v", prof, err))
 		return
 	}
@@ -256,31 +213,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		defer target.Release()
 	}
 
-	outBody := wire
-	if obj != nil {
-		changed := normalizeWindowMarker(obj)
-		if bare := modelid.TrimWindowMarker(askedModel); modelid.IsTier(modelid.TierWord(bare)) {
-			if mapped := target.Spec().tier(bare); mapped != "" && mapped != bare {
-				obj.Set("model", mapped)
-				changed = true
-			}
-		}
-		if changed {
-			outBody = encodeBody(ordjson.Marshal(obj, false), bodyCoding)
-		}
-	} else if modelSpan.End != 0 {
-		model := modelid.TrimWindowMarker(askedModel)
-		if modelid.IsTier(modelid.TierWord(model)) {
-			if mapped := target.Spec().tier(model); mapped != "" && mapped != model {
-				model = mapped
-			}
-		}
-		if model != askedModel {
-			outBody = encodeBody(shim.Apply(plain, []shim.Edit{{
-				Start: modelSpan.Start, End: modelSpan.End, Raw: ordjson.Marshal(model, false),
-			}}), bodyCoding)
-		}
-	}
+	outBody := body.rewrite(target)
 
 	outURL := join(target.Base, &url.URL{Path: restPath, RawPath: restRawPath, RawQuery: r.URL.RawQuery})
 	d := &gatewayDecision{
@@ -291,6 +224,115 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		trackBudget: trackBudget,
 	}
 	g.rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), gatewayCtxKey{}, d)))
+}
+
+func canonicalGatewayPath(u *url.URL) (string, bool) {
+	// The server mounts serveHTTP directly, not on an http.ServeMux, so the
+	// request path arrives raw: "//" and ".." segments are exactly as the
+	// client typed them. Canonicalize before anything reads the path, so
+	// profile parsing, the allowlist, route enforcement, isInference and the
+	// upstream join all see one cleaned spelling. A traversal that cleans out
+	// of /p/<profile>/ then simply fails parseGatewayPath and is 404, and an
+	// unclean inference path is enforced on like the canonical one.
+	origRawPath := u.RawPath
+	cleanedPath := false
+	if cleaned := path.Clean(u.Path); cleaned != u.Path {
+		// path.Clean also drops the trailing slash that http.ServeMux keeps
+		// for a route path. Restore one the request already carried, so a
+		// path whose only oddity was its slash is served exactly as typed and
+		// the upstream endpoint never moves; an unclean path is still cleaned
+		// around the kept slash.
+		if cleaned != "/" && strings.HasSuffix(u.Path, "/") {
+			cleaned += "/"
+		}
+		if cleaned != u.Path {
+			u.Path = cleaned
+			u.RawPath = ""
+			cleanedPath = true
+		}
+	}
+	return origRawPath, cleanedPath
+}
+
+func (g *Gateway) checkGatewayBudget(w http.ResponseWriter, r *http.Request, prof, restPath string, inference bool) (trackBudget, allowed bool) {
+	if inference && g.budget != nil {
+		limit, spent, exceeded, err := g.budget.Check(prof)
+		if err != nil {
+			g.opts.Logf("gateway: budget read for %s failed: %v", prof, err)
+		}
+		if exceeded {
+			g.opts.Logf("gateway: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, restPath, prof, spent, limit)
+			writeBudgetError(w, prof, spent, limit)
+			return false, false
+		}
+		if limit > 0 {
+			trackBudget = true
+		}
+	}
+
+	return trackBudget, true
+}
+
+type gatewayBody struct {
+	wire, plain []byte
+	bodyCoding  coding
+	obj         *ordjson.Obj
+	modelSpan   shim.Span
+	askedModel  string
+}
+
+func readGatewayBody(w http.ResponseWriter, r *http.Request, inference bool) (gatewayBody, bool) {
+	var b gatewayBody
+	if inference && r.Body != nil && r.Body != http.NoBody {
+		var whole bool
+		var err error
+		b.wire, whole, err = readUpTo(r, inferenceMax)
+		if err != nil {
+			writeGatewayError(w, http.StatusBadRequest, "invalid_request_error", "could not read request body")
+			return b, false
+		}
+		if whole && len(b.wire) > 0 {
+			if p, c, derr := decodeBody(b.wire, r.Header, inferenceMax); derr == nil {
+				b.plain, b.bodyCoding = p, c
+				b.askedModel, b.modelSpan, b.obj = gatewayModelSpan(b.plain)
+			}
+		} else {
+			// Body exceeded inferenceMax; readUpTo restored r.Body so ReverseProxy streams it untouched.
+			b.wire = nil
+		}
+	}
+
+	return b, true
+}
+
+func (b gatewayBody) rewrite(target Target) []byte {
+	outBody := b.wire
+	if b.obj != nil {
+		changed := normalizeWindowMarker(b.obj)
+		if bare := modelid.TrimWindowMarker(b.askedModel); modelid.IsTier(modelid.TierWord(bare)) {
+			if mapped := target.Spec().tier(bare); mapped != "" && mapped != bare {
+				b.obj.Set("model", mapped)
+				changed = true
+			}
+		}
+		if changed {
+			outBody = encodeBody(ordjson.Marshal(b.obj, false), b.bodyCoding)
+		}
+	} else if b.modelSpan.End != 0 {
+		model := modelid.TrimWindowMarker(b.askedModel)
+		if modelid.IsTier(modelid.TierWord(model)) {
+			if mapped := target.Spec().tier(model); mapped != "" && mapped != model {
+				model = mapped
+			}
+		}
+		if model != b.askedModel {
+			outBody = encodeBody(shim.Apply(b.plain, []shim.Edit{{
+				Start: b.modelSpan.Start, End: b.modelSpan.End, Raw: ordjson.Marshal(model, false),
+			}}), b.bodyCoding)
+		}
+	}
+
+	return outBody
 }
 
 // gatewayModelSpan reads only top-level members, without decoding the message

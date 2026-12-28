@@ -250,7 +250,7 @@ func UsageCompactMain(args []string, stdout, stderr io.Writer) int {
 // the actual published bytes here, never the verification result.
 var compactPublished = func(string) {}
 
-func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
+func compactDay(dir string, budget CompactBudget) (bool, error) {
 	if budget.overBudget(dir) {
 		return false, nil
 	}
@@ -265,15 +265,9 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	archived, err := paths.ReadUsageArchiveUncached(archivePath)
+	archived, err := readCompactionArchive(archivePath, folder)
 	if err != nil {
-		if recoverErr := recoverFirstArchive(archivePath, folder); recoverErr != nil {
-			return false, errors.Join(err, recoverErr)
-		}
-		archived, err = paths.ReadUsageArchiveUncached(archivePath)
-		if err != nil {
-			return false, err
-		}
+		return false, err
 	}
 	if len(folder) == 0 {
 		removeDayDir(dir)
@@ -290,36 +284,9 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 	}
 	publish := !equalGenerations(archived, rows)
 	if publish {
-		// Roll back a failed publication/verification while every folder row remains.
-		verifiedPublication := false
-		defer func() {
-			if err == nil || verifiedPublication || !publish {
-				return
-			}
-			if archived != nil {
-				active, _ := paths.ReadUsageArchiveUncached(archivePath)
-				err = errors.Join(err, writeUsageArchiveWithPrevious(archivePath, archived, active))
-			} else {
-				for _, path := range []string{archivePath, archivePath + ".idx"} {
-					if e := os.Remove(path); e != nil && !errors.Is(e, os.ErrNotExist) {
-						err = errors.Join(err, e)
-					}
-				}
-				err = errors.Join(err, syncUsageDir(filepath.Dir(dir)))
-			}
-		}()
-		if err = writeUsageArchiveWithPrevious(archivePath, rows, archived); err != nil {
+		if err := publishCompactedDay(dir, archivePath, rows, archived); err != nil {
 			return false, err
 		}
-		compactPublished(archivePath)
-		verified, verr := paths.ReadUsageArchiveUncached(archivePath)
-		if verr != nil {
-			return false, verr
-		}
-		if !equalGenerations(rows, verified) {
-			return false, fmt.Errorf("%s: archive byte or identity verification failed", dir)
-		}
-		verifiedPublication = true
 	}
 	// A folder that moved while this pass published belongs to a later pass.
 	current, err := readUsageFolder(dir, budget)
@@ -334,6 +301,56 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 	if !equalGenerations(folder, current) {
 		return publish, fmt.Errorf("%s: folder changed during compaction", dir)
 	}
+	return removeCompactedRows(dir, budget, folder, rows, dropped, publish)
+}
+
+func readCompactionArchive(archivePath string, folder []paths.UsageArchiveRow) ([]paths.UsageArchiveRow, error) {
+	archived, err := paths.ReadUsageArchiveUncached(archivePath)
+	if err != nil {
+		if recoverErr := recoverFirstArchive(archivePath, folder); recoverErr != nil {
+			return nil, errors.Join(err, recoverErr)
+		}
+		archived, err = paths.ReadUsageArchiveUncached(archivePath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return archived, nil
+}
+
+func publishCompactedDay(dir, archivePath string, rows, archived []paths.UsageArchiveRow) (err error) {
+	// Roll back a failed publication/verification while every folder row remains.
+	defer func() {
+		if err == nil {
+			return
+		}
+		if archived != nil {
+			active, _ := paths.ReadUsageArchiveUncached(archivePath)
+			err = errors.Join(err, writeUsageArchiveWithPrevious(archivePath, archived, active))
+		} else {
+			for _, path := range []string{archivePath, archivePath + ".idx"} {
+				if e := os.Remove(path); e != nil && !errors.Is(e, os.ErrNotExist) {
+					err = errors.Join(err, e)
+				}
+			}
+			err = errors.Join(err, syncUsageDir(filepath.Dir(dir)))
+		}
+	}()
+	if err = writeUsageArchiveWithPrevious(archivePath, rows, archived); err != nil {
+		return err
+	}
+	compactPublished(archivePath)
+	verified, verr := paths.ReadUsageArchiveUncached(archivePath)
+	if verr != nil {
+		return verr
+	}
+	if !equalGenerations(rows, verified) {
+		return fmt.Errorf("%s: archive byte or identity verification failed", dir)
+	}
+	return nil
+}
+
+func removeCompactedRows(dir string, budget CompactBudget, folder, rows, dropped []paths.UsageArchiveRow, publish bool) (bool, error) {
 	// Publication is durable and verified. Remove only rows the archive now
 	// holds under their name: a row the archive refused stays where readers
 	// still see it. A failed unlink leaves the verified archive plus its source

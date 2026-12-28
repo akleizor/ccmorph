@@ -453,6 +453,43 @@ func (c *Cache) sourceTable(ctx context.Context, source obj, timeout time.Durati
 	return table
 }
 
+func sourceOwnedModels(rows []obj, out map[string]int64, ownedBy []any) map[string]bool {
+	models := map[string]bool{}
+	for _, row := range rows {
+		owner := row["owned_by"]
+		if id, _ := row["id"].(string); out[id] != 0 && slices.ContainsFunc(ownedBy, func(o any) bool {
+			return reflect.DeepEqual(owner, o)
+		}) {
+			models[id] = true
+		}
+	}
+	return models
+}
+
+func applyWindowSource(ctx context.Context, source obj, wanted map[string]bool, rows []obj, out map[string]int64, pending map[string]bool, timeout time.Duration, cache *Cache) {
+	if source == nil {
+		return
+	}
+	name, _ := asStr(source["name"])
+	ownedBy, isList := source["owned_by"].([]any)
+	if !wanted[name] || !isList {
+		return
+	}
+	models := sourceOwnedModels(rows, out, ownedBy)
+	if len(models) == 0 {
+		return // nothing this source speaks for: no fetch
+	}
+	table := cache.sourceTable(ctx, source, timeout)
+	for model := range models {
+		switch entry, ok := table[model]; {
+		case len(table) == 0:
+			pending[model] = true
+		case ok && entry[0] != -1 && out[model] == entry[0] && entry[1] > entry[0]:
+			out[model] = entry[1]
+		}
+	}
+}
+
 // ProviderWindows raises declarations through configured window sources.
 // Unreachable sources leave affected models pending so bare limits are not pinned.
 func ProviderWindows(ctx context.Context, declared map[string]int64, rows []obj, fields map[string]string, timeout time.Duration, cache *Cache) (map[string]int64, map[string]bool) {
@@ -474,36 +511,7 @@ func ProviderWindows(ctx context.Context, declared map[string]int64, rows []obj,
 	}
 	out := maps.Clone(declared)
 	for _, s := range cache.sources {
-		source := asObj(s)
-		if source == nil {
-			continue
-		}
-		name, _ := asStr(source["name"])
-		ownedBy, isList := source["owned_by"].([]any)
-		if !wanted[name] || !isList {
-			continue
-		}
-		models := map[string]bool{}
-		for _, row := range rows {
-			owner := row["owned_by"]
-			if id, _ := row["id"].(string); out[id] != 0 && slices.ContainsFunc(ownedBy, func(o any) bool {
-				return reflect.DeepEqual(owner, o)
-			}) {
-				models[id] = true
-			}
-		}
-		if len(models) == 0 {
-			continue // nothing this source speaks for: no fetch
-		}
-		table := cache.sourceTable(ctx, source, timeout)
-		for model := range models {
-			switch entry, ok := table[model]; {
-			case len(table) == 0:
-				pending[model] = true
-			case ok && entry[0] != -1 && out[model] == entry[0] && entry[1] > entry[0]:
-				out[model] = entry[1]
-			}
-		}
+		applyWindowSource(ctx, asObj(s), wanted, rows, out, pending, timeout, cache)
 	}
 	return out, pending
 }

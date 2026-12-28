@@ -30,12 +30,7 @@ type judge struct {
 
 var invalid = errors.New("classifier failed or returned invalid data")
 
-func ask(ctx context.Context, c Config, key, text string, dst any) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	j := cmp.Or(c.Decider, c.Classifier)
-	url, header, secret := j.URL, "Authorization", ""
+func judgeQuestions(key string) object {
 	questions := object{}
 	choice := func(name, options string) {
 		criteria := map[string]string{}
@@ -51,68 +46,56 @@ func ask(ctx context.Context, c Config, key, text string, dst any) error {
 		choice("vision", "yes no")
 		choice("image_gen", "yes no")
 	}
-	body := object{"state": object{key: text}, "questions": questions, "model": j.Model}
+	return questions
+}
+
+func classifierRequest(j *judge, key, text string) (url, header, cred string, body object, err error) {
+	f, err := fields(j.Profile)
+	if err != nil || f["type"] != "apikey" {
+		return "", "", "", nil, invalid
+	}
+	url = strings.TrimSuffix(strings.TrimSuffix(cmp.Or(f["base_url"], "https://api.anthropic.com"), "/"), "/v1") + "/v1/messages"
+	header, cred = "x-api-key", cmp.Or(f["api_key"], f["env.ANTHROPIC_API_KEY"])
+	if cred == "" {
+		header, cred = "Authorization", f["env.ANTHROPIC_AUTH_TOKEN"]
+	}
+	if strings.HasPrefix(cred, "keychain:") {
+		cred, err = profile.KeychainGet(cred)
+	}
+	model := cmp.Or(j.Model, f["env."+modelid.TierEnvKey("haiku")], f["env.ANTHROPIC_SMALL_FAST_MODEL"], f["model"])
+	if err != nil || cred == "" || model == "" {
+		return "", "", "", nil, invalid
+	}
+	system := "Classify task as JSON {domain:code|mechanical|writing|search|design|vision,tier:small|mid|top}. JSON only."
+	if key == "model" {
+		system = "Classify model ID as JSON with family, tier (small|mid|top), vision and image_gen (booleans for image input and image-only generation). JSON only."
+	}
+	body = object{"model": model, "max_tokens": 128, "system": system, "messages": []object{{"role": "user", "content": text}}}
+	return url, header, cred, body, nil
+}
+
+func prepareAsk(c Config, key, text string, questions object) (url, header, cred string, body object, err error) {
+	j := cmp.Or(c.Decider, c.Classifier)
 	if c.Decider == nil {
-		f, err := fields(j.Profile)
-		if err != nil || f["type"] != "apikey" {
-			return invalid
-		}
-		url = strings.TrimSuffix(strings.TrimSuffix(cmp.Or(f["base_url"], "https://api.anthropic.com"), "/"), "/v1") + "/v1/messages"
-		header, secret = "x-api-key", cmp.Or(f["api_key"], f["env.ANTHROPIC_API_KEY"])
-		if secret == "" {
-			header, secret = "Authorization", f["env.ANTHROPIC_AUTH_TOKEN"]
-		}
-		if strings.HasPrefix(secret, "keychain:") {
-			secret, err = profile.KeychainGet(secret)
-		}
-		model := cmp.Or(j.Model, f["env."+modelid.TierEnvKey("haiku")], f["env.ANTHROPIC_SMALL_FAST_MODEL"], f["model"])
-		if err != nil || secret == "" || model == "" {
-			return invalid
-		}
-		system := "Classify task as JSON {domain:code|mechanical|writing|search|design|vision,tier:small|mid|top}. JSON only."
-		if key == "model" {
-			system = "Classify model ID as JSON with family, tier (small|mid|top), vision and image_gen (booleans for image input and image-only generation). JSON only."
-		}
-		body = object{"model": model, "max_tokens": 128, "system": system, "messages": []object{{"role": "user", "content": text}}}
-	} else if j.KeyEnv != "" {
-		secret = os.Getenv(j.KeyEnv)
-		if secret == "" {
-			return invalid
+		return classifierRequest(j, key, text)
+	}
+	url, header = j.URL, "Authorization"
+	body = object{"state": object{key: text}, "questions": questions, "model": j.Model}
+	if j.KeyEnv != "" {
+		cred = os.Getenv(j.KeyEnv)
+		if cred == "" {
+			return "", "", "", nil, invalid
 		}
 	}
-	b, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(b))
-	if err != nil {
-		return invalid
-	}
-	if secret != "" {
-		if header == "Authorization" {
-			secret = "Bearer " + secret
-		}
-		req.Header.Set(header, secret)
-	}
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("anthropic-version", "2023-06-01")
-	client := http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	defer client.CloseIdleConnections()
-	resp, err := client.Do(req)
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return invalid
-	}
-	defer resp.Body.Close()
-	var reply struct {
-		Answers map[string]struct{ Choice string }
-		Content []struct{ Text string }
-	}
-	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&reply) != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return invalid
-	}
+	return url, header, cred, body, nil
+}
+
+type askReply struct {
+	Answers map[string]struct{ Choice string }
+	Content []struct{ Text string }
+}
+
+func decodeAskReply(c Config, questions object, reply askReply, dst any) error {
 	if c.Decider == nil {
 		for _, part := range reply.Content {
 			if part.Text != "" {
@@ -130,9 +113,46 @@ func ask(ctx context.Context, c Config, key, text string, dst any) error {
 			result[k] = v == "yes"
 		}
 	}
-	b, _ = json.Marshal(result)
+	b, _ := json.Marshal(result)
 	return json.Unmarshal(b, dst)
 }
+
+func ask(ctx context.Context, c Config, key, text string, dst any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	questions := judgeQuestions(key)
+	url, header, cred, body, err := prepareAsk(c, key, text, questions)
+	if err != nil {
+		return err
+	}
+	b, _ := json.Marshal(body)
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(b))
+	if err != nil {
+		return invalid
+	}
+	if cred != "" {
+		if header == "Authorization" {
+			cred = "Bearer " + cred
+		}
+		req.Header.Set(header, cred)
+	}
+	req.Header.Set("content-type", "application/json")
+	req.Header.Set("anthropic-version", "2023-06-01")
+	client := http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
+	if err != nil {
+		return cmp.Or(ctx.Err(), invalid)
+	}
+	defer resp.Body.Close()
+	var reply askReply
+	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&reply) != nil {
+		return cmp.Or(ctx.Err(), invalid)
+	}
+	return decodeAskReply(c, questions, reply, dst)
+}
+
 func labels(c Config, o Option, state map[string]record) Label {
 	fixed := cmp.Or(c.Labels[o.key()], c.Labels[o.Model], c.Labels[base(o.Model)])
 	cached := cmp.Or(state["label:"+o.Model].Label, &Label{})
@@ -178,16 +198,10 @@ func classifyRoutes(ctx context.Context, c Config, r *Request) error {
 		}
 		var l Label
 		if err := ask(ctx, c, "model", o.Model, &l); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			return invalid
+			return cmp.Or(ctx.Err(), invalid)
 		}
 		if level(l.Tier) < 0 {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			return invalid
+			return cmp.Or(ctx.Err(), invalid)
 		}
 		rec := record{Until: r.now + week, Label: &l}
 		r.state[key] = rec
@@ -203,62 +217,42 @@ func classifyRoutes(ctx context.Context, c Config, r *Request) error {
 	return nil
 }
 
-// Resolve freezes all external inputs before ranking. Explicit hints do not
-// need a task classifier. Stored judgments never replace operator labels.
-func Resolve(ctx context.Context, c Config, r *Request) (Decision, error) {
-	if err := ctx.Err(); err != nil {
-		return Decision{}, err
+func classifyTask(ctx context.Context, c Config, r *Request) error {
+	if r.domain != "" && (!tiered(r.domain) || r.tier != "") {
+		return nil
 	}
-	now := time.Now()
-	judgeOn := !r.noJudge && !r.fullPin && (c.Decider != nil || c.Classifier != nil)
-	if judgeOn && (r.domain == "" || tiered(r.domain) && r.tier == "") {
-		var t Task
-		if err := ask(ctx, c, "task", r.prompt, &t); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return Decision{}, ctxErr
-			}
-			return Decision{}, invalid
-		}
-		if metrics[t.Domain] == "" || tiered(t.Domain) && level(t.Tier) < 0 {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return Decision{}, ctxErr
-			}
-			return Decision{}, invalid
-		}
-		r.domain = cmp.Or(r.domain, t.Domain)
-		if tiered(r.domain) {
-			r.tier = cmp.Or(r.tier, t.Tier)
-		}
+	var t Task
+	if err := ask(ctx, c, "task", r.prompt, &t); err != nil {
+		return cmp.Or(ctx.Err(), invalid)
 	}
+	if metrics[t.Domain] == "" || tiered(t.Domain) && level(t.Tier) < 0 {
+		return cmp.Or(ctx.Err(), invalid)
+	}
+	r.domain = cmp.Or(r.domain, t.Domain)
+	if tiered(r.domain) {
+		r.tier = cmp.Or(r.tier, t.Tier)
+	}
+	return nil
+}
+
+func normalizeRequest(r *Request) error {
 	r.domain = cmp.Or(r.domain, "code")
 	if tiered(r.domain) {
 		r.tier = cmp.Or(r.tier, "mid")
 	} else if r.tier != "" {
-		return Decision{}, errors.New("flat domain cannot have a tier")
+		return errors.New("flat domain cannot have a tier")
 	}
 	if r.lang == "" && strings.ContainsFunc(r.prompt, func(v rune) bool { return unicode.Is(unicode.Han, v) }) {
 		r.lang = "zh"
 	}
 	r.effort = cmp.Or(r.effort, map[string]string{"small": "low", "top": "high"}[r.tier], "medium")
 	if !slices.Contains(profile.Efforts, r.effort) {
-		return Decision{}, errors.New("invalid effort")
+		return errors.New("invalid effort")
 	}
-	s, err := inventoryContext(ctx, c, *r, now)
-	if err != nil {
-		return Decision{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return Decision{}, err
-	}
-	r.snapshot = s
-	if judgeOn {
-		if err := classifyRoutes(ctx, c, r); err != nil {
-			return Decision{}, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return Decision{}, err
-	}
+	return nil
+}
+
+func decideWithFallback(ctx context.Context, c Config, r *Request, judgeOn bool) (Decision, error) {
 	d, err := Decide(c, *r)
 	for err != nil && r.maxTier != "" && level(r.tier) > 0 {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -279,4 +273,39 @@ func Resolve(ctx context.Context, c Config, r *Request) (Decision, error) {
 		}
 	}
 	return d, err
+}
+
+// Resolve freezes all external inputs before ranking. Explicit hints do not
+// need a task classifier. Stored judgments never replace operator labels.
+func Resolve(ctx context.Context, c Config, r *Request) (Decision, error) {
+	if err := ctx.Err(); err != nil {
+		return Decision{}, err
+	}
+	now := time.Now()
+	judgeOn := !r.noJudge && !r.fullPin && (c.Decider != nil || c.Classifier != nil)
+	if judgeOn {
+		if err := classifyTask(ctx, c, r); err != nil {
+			return Decision{}, err
+		}
+	}
+	if err := normalizeRequest(r); err != nil {
+		return Decision{}, err
+	}
+	s, err := inventoryContext(ctx, c, *r, now)
+	if err != nil {
+		return Decision{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Decision{}, err
+	}
+	r.snapshot = s
+	if judgeOn {
+		if err := classifyRoutes(ctx, c, r); err != nil {
+			return Decision{}, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return Decision{}, err
+	}
+	return decideWithFallback(ctx, c, r, judgeOn)
 }

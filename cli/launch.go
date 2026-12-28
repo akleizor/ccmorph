@@ -120,8 +120,28 @@ func (l *launcher) launchMain(args []string) int {
 	}
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
-	go l.signals(sigs)
-	defer l.stopHelpers()
+	stopSigs := make(chan struct{})
+	sigExit := make(chan int, 1)
+	defer func() {
+		signal.Stop(sigs)
+		close(stopSigs)
+	}()
+	go l.signals(sigs, stopSigs, sigExit)
+
+	done := make(chan int, 1)
+	go func() {
+		defer l.stopHelpers()
+		done <- l.runLaunchMain(args, ticket)
+	}()
+	select {
+	case rc := <-done:
+		return rc
+	case rc := <-sigExit:
+		return rc
+	}
+}
+
+func (l *launcher) runLaunchMain(args []string, ticket *util.TicketBudget) int {
 
 	// One stage of the launch, for the zsh entry points and the tests.
 	if len(args) > 0 {
@@ -307,8 +327,14 @@ func (l *launcher) theme() {
 // signals is _ccm_launch's traps and _ccm_fork_forward's: INT and QUIT belong to
 // Claude Code (it shares the terminal's process group), TERM and HUP are handed to
 // it while it runs, and otherwise stop the helpers and end this launch by them.
-func (l *launcher) signals(ch chan os.Signal) {
-	for s := range ch {
+func (l *launcher) signals(ch chan os.Signal, stop <-chan struct{}, sigExit chan<- int) {
+	for {
+		var s os.Signal
+		select {
+		case <-stop:
+			return
+		case s = <-ch:
+		}
 		sig := s.(syscall.Signal)
 		if sig == syscall.SIGINT || sig == syscall.SIGQUIT {
 			continue
@@ -326,7 +352,11 @@ func (l *launcher) signals(ch chan os.Signal) {
 		signal.Reset(sig)
 		syscall.Kill(os.Getpid(), sig)
 		time.Sleep(time.Second)
-		os.Exit(128 + int(sig))
+		select {
+		case sigExit <- 128 + int(sig):
+		default:
+		}
+		return
 	}
 }
 

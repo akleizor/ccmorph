@@ -103,7 +103,8 @@ func Serve(b Backend, args []string) int {
 				conns.Done()
 			}
 		},
-		Handler: s.Handler(),
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	if *bridgeState != "" && *tmp != "" {

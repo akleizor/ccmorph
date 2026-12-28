@@ -94,6 +94,19 @@ func newRouteMap(profileName, routeIdentity, upstream, key string, usable []Row,
 	return route
 }
 
+var instanceShutdownTimeout = 5 * time.Second
+
+func shutdownServer(srv *http.Server) {
+	if srv == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), instanceShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		_ = srv.Close()
+	}
+}
+
 func (inst *Instance) bringUpTranslator(env map[string]string, budget *util.TicketBudget) error {
 	if budget != nil {
 		base, stop, err := startPaidForwarderOwned(inst.upstream, inst.upstreamProxy, inst.key, env, budget)
@@ -119,8 +132,16 @@ func (inst *Instance) bringUpTranslator(env map[string]string, budget *util.Tick
 		return fmt.Errorf("translator init: %w", err)
 	}
 	inst.tr = tr
-	inst.trSrv = &http.Server{Handler: tr, ReadHeaderTimeout: 10 * time.Second}
-	go inst.trSrv.Serve(trLn)
+	trSrv := &http.Server{Handler: tr, ReadHeaderTimeout: 10 * time.Second}
+	inst.trSrv = trSrv
+	go func() {
+		if err := trSrv.Serve(trLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if inst.logf != nil {
+				inst.logf("translator serve failed for profile %s: %v", inst.Profile, err)
+			}
+			inst.Close()
+		}
+	}()
 	return nil
 }
 
@@ -337,28 +358,10 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 		senv["CCMORPH_INBOUND"] = mustJSON(map[string]any{"sha256": hashHex(opts.Token), "key": key})
 	}
 
-	getenv := shimGetenv(senv)
-	h, err := quirks.FromGetenv(getenv)
-	if err != nil {
+	if err := inst.startInstanceShim(shimOpts, senv); err != nil {
 		inst.Close()
 		return nil, err
 	}
-	srv, ln, err := shim.Listen(h, shimOpts, getenv)
-	if err != nil {
-		inst.Close()
-		return nil, err
-	}
-	shim.MoveFlatRowsAsync()
-	inst.Port = ln.Addr().(*net.TCPAddr).Port
-	p := &proc{done: make(chan struct{}), stop: func() {
-		srv.Close()
-		ln.Close()
-		if c, ok := srv.Handler.(interface{ CloseIdleConnections() }); ok {
-			c.CloseIdleConnections()
-		}
-	}}
-	go func() { srv.Serve(ln); close(p.done) }()
-	inst.shimProc = p
 
 	if native {
 		opts.Logf("serving profile %s on :%d -> %s (in-process, no translator)", opts.Profile, inst.Port, upstream)
@@ -366,6 +369,42 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 		opts.Logf("serving %d model(s) for profile %s on :%d (in-process translator :%d)", len(usable), opts.Profile, inst.Port, inst.trPort)
 	}
 	return inst, nil
+}
+
+func (inst *Instance) startInstanceShim(shimOpts shim.Options, senv map[string]string) error {
+	getenv := shimGetenv(senv)
+	h, err := quirks.FromGetenv(getenv)
+	if err != nil {
+		return err
+	}
+	srv, ln, err := shim.Listen(h, shimOpts, getenv)
+	if err != nil {
+		return err
+	}
+	shim.MoveFlatRowsAsync()
+	inst.Port = ln.Addr().(*net.TCPAddr).Port
+	p := &proc{done: make(chan struct{}), stop: func() {
+		shutdownServer(srv)
+		_ = ln.Close()
+		if c, ok := srv.Handler.(interface{ CloseIdleConnections() }); ok {
+			c.CloseIdleConnections()
+		}
+	}}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			inst.logf("shim serve failed for profile %s: %v", inst.Profile, err)
+		}
+		close(p.done)
+	}()
+	inst.mu.Lock()
+	inst.shimProc = p
+	alreadyClosed := inst.closed.Load()
+	inst.mu.Unlock()
+	if alreadyClosed {
+		stopProcesses(p)
+		return errors.New("adapter instance closed during startup")
+	}
+	return nil
 }
 
 // ensureModel classifies a newly requested model mid-session and atomically
@@ -452,7 +491,7 @@ func (inst *Instance) Close() {
 		stopProcesses(p)
 	}
 	if trSrv != nil {
-		_ = trSrv.Close()
+		shutdownServer(trSrv)
 	}
 	if trLn != nil {
 		_ = trLn.Close()
@@ -491,8 +530,9 @@ func serveInProcess(a *cliArgs, spec inProcessSpec) int {
 		upstreamProxy: spec.upstreamProxy,
 		renderBase:    spec.upstream,
 		renderProxy:   spec.upstreamProxy,
-		cacheFile:     cachePath(profileDirs, spec.upstream),
+		cacheFile:     cachePath(activeProfileDirs(), spec.upstream),
 		extras:        spec.extras,
+		logf:          logf,
 	}
 	if err := inst.bringUpTranslator(spec.env, a.budget); err != nil {
 		var refusal *RefusalError

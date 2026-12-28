@@ -29,6 +29,11 @@ import (
 const (
 	daemonStartTimeout = 15 * time.Second
 	maxUnixSockPathLen = 95 // macOS sun_path is 104 bytes incl. NUL
+
+	// DaemonLockFDEnv carries the inherited DaemonLockPath file descriptor from
+	// EnsureDaemonRunning to an auto-spawned daemon child so StartControl does
+	// not deadlock re-acquiring the parent's flock.
+	DaemonLockFDEnv = "CCMORPH_DAEMON_LOCK_FD"
 )
 
 // supervisedRestartGrace is how long EnsureDaemonRunning polls for a supervised
@@ -71,11 +76,12 @@ type LeaseRequest struct {
 
 // LeaseResponse is the first NDJSON line returned by POST /lease.
 type LeaseResponse struct {
-	OK      bool   `json:"ok"`
-	PID     int    `json:"pid,omitempty"`
-	Port    string `json:"port,omitempty"`
-	Refused bool   `json:"refused,omitempty"`
-	Error   string `json:"error,omitempty"`
+	OK       bool   `json:"ok"`
+	PID      int    `json:"pid,omitempty"`
+	Port     string `json:"port,omitempty"`
+	Refused  bool   `json:"refused,omitempty"`
+	Draining bool   `json:"draining,omitempty"`
+	Error    string `json:"error,omitempty"`
 }
 
 // SessionsResponse is the GET /sessions payload.
@@ -308,6 +314,28 @@ func EvictDaemonProfile(stateDir, name string) {
 	resp.Body.Close()
 }
 
+func withEnvVar(env []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if len(entry) >= len(prefix) && entry[:len(prefix)] == prefix {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, prefix+val)
+}
+
+func waitSocketGone(sockPath string, timeout time.Duration) {
+	dl := time.Now().Add(timeout)
+	for time.Now().Before(dl) {
+		if _, err := os.Stat(sockPath); os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 // EnsureDaemonRunning returns the daemon socket path, reusing a healthy daemon
 // with the same binary and ambient proxy fingerprint or spawning one.
 func EnsureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
@@ -320,9 +348,29 @@ func EnsureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
 	reusable := func(h DaemonHealth) bool {
 		return h.Supervised || (h.Binary == wantBin && h.ProxyEnv == wantProxy)
 	}
-	if h, err := ProbeDaemonHealth(sockPath); err == nil && !h.Draining {
-		if reusable(h) {
-			return sockPath, nil
+	sawSupervisedDraining := false
+	if h, err := ProbeDaemonHealth(sockPath); err == nil {
+		if !h.Draining {
+			if reusable(h) {
+				return sockPath, nil
+			}
+		} else if h.Supervised {
+			sawSupervisedDraining = true
+		}
+	}
+
+	// If a supervised `ccmorph serve` previously owned daemon.sock (or is
+	// mid-drain), wait briefly BEFORE taking DaemonLockPath so the supervisor's
+	// replacement `ccmorph serve` can acquire DaemonLockPath in StartControl
+	// without deadlocking against this poll.
+	supPath := DaemonSupervisedPath(stateDir)
+	if (paths.Exists(supPath) || sawSupervisedDraining) && supervisedRestartGrace > 0 {
+		dl := time.Now().Add(supervisedRestartGrace)
+		for time.Now().Before(dl) {
+			if h, err := ProbeDaemonHealth(sockPath); err == nil && !h.Draining && reusable(h) {
+				return sockPath, nil
+			}
+			time.Sleep(40 * time.Millisecond)
 		}
 	}
 
@@ -347,7 +395,6 @@ func EnsureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
 	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
 
 	// Re-check under the startup lock.
-	sawDraining := false
 	if h, err := ProbeDaemonHealth(sockPath); err == nil {
 		if !h.Draining {
 			if reusable(h) {
@@ -357,32 +404,15 @@ func EnsureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
 			// environment: drain it so existing sessions finish cleanly while our
 			// new daemon takes daemon.sock.
 			_ = SendDaemonDrain(sockPath)
-			dl := time.Now().Add(2 * time.Second)
-			for time.Now().Before(dl) {
-				if _, err := os.Stat(sockPath); os.IsNotExist(err) {
-					break
-				}
-				time.Sleep(25 * time.Millisecond)
-			}
+			waitSocketGone(sockPath, 2*time.Second)
 		} else {
-			sawDraining = true
-		}
-	}
-
-	// If a supervised `ccmorph serve` previously owned daemon.sock (or a daemon
-	// is mid-drain), wait briefly for the supervisor (launchd/systemd) to bring
-	// the replacement online before spawning a competing unsupervised daemon.
-	supPath := DaemonSupervisedPath(stateDir)
-	if (paths.Exists(supPath) || sawDraining) && supervisedRestartGrace > 0 {
-		dl := time.Now().Add(supervisedRestartGrace)
-		for time.Now().Before(dl) {
-			if h, err := ProbeDaemonHealth(sockPath); err == nil && !h.Draining && reusable(h) {
+			waitSocketGone(sockPath, 2*time.Second)
+			if h2, err := ProbeDaemonHealth(sockPath); err == nil && !h2.Draining && reusable(h2) {
 				return sockPath, nil
 			}
-			time.Sleep(40 * time.Millisecond)
 		}
-		_ = os.Remove(supPath)
 	}
+	_ = os.Remove(supPath)
 
 	logPath := DaemonLogPath(stateDir)
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -401,6 +431,8 @@ func EnsureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
 	cmd.Stdin = devNull
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
+	cmd.ExtraFiles = []*os.File{lf}
+	cmd.Env = withEnvVar(os.Environ(), DaemonLockFDEnv, "3")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return "", err
@@ -484,6 +516,19 @@ func AcquireDaemonLease(core, stateDir, profileDirs, profileName, model, role st
 			fmt.Fprintln(errw, lastErr)
 			return &DaemonLease{Log: logPath}, false
 		}
+		if resp.StatusCode == http.StatusServiceUnavailable || resp.Header.Get("X-Ccmorph-Draining") == "1" {
+			cancel()
+			resp.Body.Close()
+			tr.CloseIdleConnections()
+			lastErr = fmt.Sprintf("ccmorph: '%s': daemon draining", profileName)
+			if attempt+1 < maxAttempts {
+				time.Sleep(retryWait)
+				retryWait *= 2
+				continue
+			}
+			fmt.Fprintln(errw, lastErr)
+			return &DaemonLease{Log: logPath}, false
+		}
 		br := bufio.NewReader(resp.Body)
 		line, err := br.ReadBytes('\n')
 		if err != nil {
@@ -511,6 +556,16 @@ func AcquireDaemonLease(core, stateDir, profileDirs, profileName, model, role st
 			cancel()
 			resp.Body.Close()
 			tr.CloseIdleConnections()
+			if lr.Draining {
+				lastErr = fmt.Sprintf("ccmorph: '%s': daemon draining", profileName)
+				if attempt+1 < maxAttempts {
+					time.Sleep(retryWait)
+					retryWait *= 2
+					continue
+				}
+				fmt.Fprintln(errw, lastErr)
+				return &DaemonLease{Log: logPath}, false
+			}
 			if lr.Error != "" {
 				fmt.Fprintln(errw, "ccmorph: "+lr.Error)
 			} else {

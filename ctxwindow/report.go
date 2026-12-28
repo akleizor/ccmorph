@@ -197,6 +197,33 @@ func reportProfiles(w io.Writer, tried []string, notes []Note, sized, checked ma
 // NoProfilesMsg is shared by discovery and other profile commands.
 const NoProfilesMsg = "No profiles yet — run: ccmorph add <name>"
 
+func (result Run) finishCheckOnly(sized map[string]int, unknown bool, stdout, errw io.Writer) int {
+	changed := map[string]int{}
+	for _, k := range slices.Sorted(maps.Keys(result.Values)) {
+		v := result.Values[k]
+		if windowChanged(result.Baseline, k, v) {
+			before := "None"
+			if b, ok := result.Baseline[k]; ok {
+				before = fmt.Sprint(b)
+			}
+			fmt.Fprintf(stdout, "DRIFT %s: %s -> %d\n", k, before, v)
+			profile, _, _ := strings.Cut(k, ":")
+			changed[profile]++
+		}
+	}
+	if len(changed) == 0 && !unknown {
+		fmt.Fprintln(stdout, "No context-limit changes found.")
+	}
+	reportProfiles(errw, result.Profiles, result.Notes, sized, changed)
+	switch {
+	case len(changed) > 0:
+		return 2
+	case unknown:
+		return 1
+	}
+	return 0
+}
+
 // Finish reports the result and saves it unless this is a check. The save
 // shares the discovery deadline, including time waiting on profile locks.
 func (result Run) Finish(sigctx context.Context, checkOnly bool, stdout, errw io.Writer) int {
@@ -213,7 +240,6 @@ func (result Run) Finish(sigctx context.Context, checkOnly bool, stdout, errw io
 		reportNotes(errw, tried, notes)
 		return 130
 	}
-	baseline := result.Baseline
 	unknown := slices.ContainsFunc(notes, func(n Note) bool { return n.Reason == Unresolved })
 
 	// A profile is sized when it has at least one window to save; one with none
@@ -237,30 +263,7 @@ func (result Run) Finish(sigctx context.Context, checkOnly bool, stdout, errw io
 	}
 
 	if checkOnly {
-		changed := map[string]int{}
-		for _, k := range slices.Sorted(maps.Keys(result.Values)) {
-			v := result.Values[k]
-			if windowChanged(baseline, k, v) {
-				before := "None"
-				if b, ok := baseline[k]; ok {
-					before = fmt.Sprint(b)
-				}
-				fmt.Fprintf(stdout, "DRIFT %s: %s -> %d\n", k, before, v)
-				profile, _, _ := strings.Cut(k, ":")
-				changed[profile]++
-			}
-		}
-		if len(changed) == 0 && !unknown {
-			fmt.Fprintln(stdout, "No context-limit changes found.")
-		}
-		reportProfiles(errw, tried, notes, sized, changed)
-		switch {
-		case len(changed) > 0:
-			return 2
-		case unknown:
-			return 1
-		}
-		return 0
+		return result.finishCheckOnly(sized, unknown, stdout, errw)
 	}
 
 	remaining := result.deadline - time.Since(result.started).Seconds()
@@ -271,7 +274,7 @@ func (result Run) Finish(sigctx context.Context, checkOnly bool, stdout, errw io
 	}
 	ctx, cancel := context.WithTimeout(sigctx, time.Duration(remaining*float64(time.Second)))
 	defer cancel()
-	committed, cut := Commit(ctx, result.Values, baseline, result.Identities, result.Sources)
+	committed, cut := Commit(ctx, result.Values, result.Baseline, result.Identities, result.Sources)
 	if sigctx.Err() != nil {
 		reportNotes(errw, tried, notes)
 		fmt.Fprintln(errw, "interrupted; completed profile updates were kept")

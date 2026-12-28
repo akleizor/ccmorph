@@ -57,6 +57,28 @@ type Decision struct {
 	Dropped   []string `json:"dropped"`
 }
 
+func windowCoversModel(w quota.Window, o *Option, idModel string) bool {
+	if o.Model == "" {
+		return true
+	}
+	if len(w.Models) > 0 {
+		return slices.ContainsFunc(w.Models, o.matches)
+	}
+	return idModel == "" || o.matches(idModel)
+}
+
+func windowDurationSeconds(w quota.Window, id string) float64 {
+	if w.DurationSeconds > 0 {
+		return w.DurationSeconds
+	}
+	if days, ok := strings.CutSuffix(id, "d"); ok {
+		n, _ := strconv.Atoi(days)
+		return float64(n) * 86400
+	}
+	d, _ := time.ParseDuration(id)
+	return d.Seconds()
+}
+
 func pace(o *Option, e quota.Entry, now int64) {
 	o.Lambda = 1
 	switch o.Class {
@@ -74,20 +96,11 @@ func pace(o *Option, e quota.Entry, now int64) {
 		if w.DisplayOnly || w.ResetsAt == nil || *w.ResetsAt <= now || w.Used == nil {
 			continue
 		}
-		if o.Model != "" && (len(w.Models) > 0 && !slices.ContainsFunc(w.Models, o.matches) || len(w.Models) == 0 && model != "" && !o.matches(model)) {
+		if !windowCoversModel(w, o, model) {
 			continue
 		}
 		o.spent = o.spent || *w.Used >= 1
-		duration := w.DurationSeconds
-		if duration <= 0 {
-			if days, ok := strings.CutSuffix(id, "d"); ok {
-				n, _ := strconv.Atoi(days)
-				duration = float64(n) * 86400
-			} else {
-				d, _ := time.ParseDuration(id)
-				duration = d.Seconds()
-			}
-		}
+		duration := windowDurationSeconds(w, id)
 		if duration <= 0 {
 			continue
 		}
@@ -239,38 +252,42 @@ func mergeDated(older, latest benchmark) benchmark {
 	}
 	return latest
 }
-func benchmarks(ctx context.Context, c Config, refresh bool) map[string]benchmark {
-	type snapshotFile struct {
-		Models    []benchmark
-		Source    string
-		FetchedAt string `json:"fetchedAt"`
+
+type benchmarkSnapshot struct {
+	Models    []benchmark
+	Source    string
+	FetchedAt string `json:"fetchedAt"`
+}
+
+func loadRemoteBenchmarks(ctx context.Context, url string, refresh bool) benchmarkSnapshot {
+	var doc benchmarkSnapshot
+	cache := data("benchmarks.json")
+	_ = read(cache, &doc)
+	if doc.Source != url {
+		doc.Models, doc.FetchedAt = nil, ""
 	}
-	var doc snapshotFile
-	path := cmp.Or(c.BenchmarksFile, filepath.Join(filepath.Dir(paths.LibDir()), "share", "benchmarks.json"))
-	if c.BenchmarksFile == "" && c.BenchmarksURL != "" {
-		cache := data("benchmarks.json")
-		_ = read(cache, &doc)
-		if doc.Source != c.BenchmarksURL {
-			doc.Models = nil
-			doc.FetchedAt = ""
-		}
-		if refresh || len(doc.Models) == 0 {
-			client := http.Client{Timeout: 4 * time.Second}
-			if req, err := http.NewRequestWithContext(ctx, "GET", c.BenchmarksURL, nil); err == nil {
-				if resp, err := client.Do(req); err == nil {
-					defer resp.Body.Close()
-					var fresh snapshotFile
-					if resp.StatusCode == 200 && json.NewDecoder(resp.Body).Decode(&fresh) == nil && len(fresh.Models) > 0 {
-						doc.Models, doc.Source, doc.FetchedAt = fresh.Models, c.BenchmarksURL, fresh.FetchedAt
-						_ = save(cache, doc)
-					}
-				}
-			}
-		}
+	if !refresh && len(doc.Models) > 0 {
+		return doc
 	}
-	if len(doc.Models) == 0 {
-		_ = read(path, &doc)
+	client := http.Client{Timeout: 4 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return doc
 	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return doc
+	}
+	defer resp.Body.Close()
+	var fresh benchmarkSnapshot
+	if resp.StatusCode == 200 && json.NewDecoder(resp.Body).Decode(&fresh) == nil && len(fresh.Models) > 0 {
+		doc.Models, doc.Source, doc.FetchedAt = fresh.Models, url, fresh.FetchedAt
+		_ = save(cache, doc)
+	}
+	return doc
+}
+
+func indexBenchmarks(doc benchmarkSnapshot) map[string]benchmark {
 	type datedBenchmark struct {
 		b  benchmark
 		at time.Time
@@ -306,6 +323,18 @@ func benchmarks(ctx context.Context, c Config, refresh bool) map[string]benchmar
 		out[key] = merged
 	}
 	return out
+}
+
+func benchmarks(ctx context.Context, c Config, refresh bool) map[string]benchmark {
+	var doc benchmarkSnapshot
+	path := cmp.Or(c.BenchmarksFile, filepath.Join(filepath.Dir(paths.LibDir()), "share", "benchmarks.json"))
+	if c.BenchmarksFile == "" && c.BenchmarksURL != "" {
+		doc = loadRemoteBenchmarks(ctx, c.BenchmarksURL, refresh)
+	}
+	if len(doc.Models) == 0 {
+		_ = read(path, &doc)
+	}
+	return indexBenchmarks(doc)
 }
 func floor(c Config, r Request, metric string) float64 {
 	if _, ok := c.Only[r.tier]; ok || r.model != "" {
@@ -403,6 +432,47 @@ func taskMetric(r Request) string {
 	return m
 }
 
+func upsertShortlist(shortlist *[]Option, lines map[string]int, o Option, wantEffort string) {
+	line := o.Profile + "/" + version.ReplaceAllString(base(o.Model), "#")
+	i, ok := lines[line]
+	if !ok {
+		lines[line] = len(*shortlist)
+		*shortlist = append(*shortlist, o)
+		return
+	}
+	prev := (*shortlist)[i]
+	preferred := newer(base(o.Model), base(prev.Model))
+	if base(o.Model) == base(prev.Model) {
+		preferred = effortRank(o.Model, wantEffort) < effortRank(prev.Model, wantEffort)
+	}
+	if o.order > prev.order || o.order == prev.order && !preferred {
+		return
+	}
+	(*shortlist)[i] = o
+}
+
+func sortShortlist(shortlist []Option) {
+	slices.SortStableFunc(shortlist, func(a, b Option) int {
+		return cmp.Or(cmp.Compare(a.order, b.order), cmp.Compare(a.Cost, b.Cost))
+	})
+	for rest := shortlist; len(rest) > 0; {
+		best := rest[0]
+		n := 1
+		for n < len(rest) && rest[n].order == best.order && rest[n].Cost <= best.Cost+tieBand(best.Cost) {
+			n++
+		}
+		slices.SortStableFunc(rest[:n], func(a, b Option) int {
+			if a.Runway != b.Runway && max(a.Runway, b.Runway) >= 1 {
+				return cmp.Compare(b.Runway, a.Runway)
+			}
+			warm := map[bool]int{true: 1}
+			return cmp.Or(cmp.Compare(a.rank, b.rank), cmp.Compare(b.Score, a.Score), cmp.Compare(warm[b.Warm], warm[a.Warm]),
+				cmp.Compare(a.Cost, b.Cost), cmp.Compare(level(a.Tier), level(b.Tier)), cmp.Compare(b.bonus, a.bonus), cmp.Compare(a.key(), b.key()))
+		})
+		rest = rest[n:]
+	}
+}
+
 // Decide only reads its arguments. Anchor each tie band at its minimum,
 // never use pairwise epsilon comparisons (which are non-transitive).
 func Decide(c Config, r Request) (Decision, error) {
@@ -428,42 +498,12 @@ func Decide(c Config, r Request) (Decision, error) {
 		fallback := cmp.Or(map[string]float64{"small": 2, "top": 30}[r.tier], 10)
 		o.in, o.out = cmp.Or(o.in, b.PriceIn, fallback), cmp.Or(o.out, b.PriceOut, fallback)
 		o.price(c, r, cost)
-		line := o.Profile + "/" + version.ReplaceAllString(base(o.Model), "#")
-		if i, ok := lines[line]; ok {
-			prev := d.Shortlist[i]
-			preferred := newer(base(o.Model), base(prev.Model))
-			if base(o.Model) == base(prev.Model) {
-				preferred = effortRank(o.Model, r.effort) < effortRank(prev.Model, r.effort)
-			}
-			if o.order > prev.order || o.order == prev.order && !preferred {
-				continue
-			}
-			d.Shortlist[i] = o
-		} else {
-			lines[line] = len(d.Shortlist)
-			d.Shortlist = append(d.Shortlist, o)
-		}
+		upsertShortlist(&d.Shortlist, lines, o, r.effort)
 	}
 	if len(d.Shortlist) == 0 {
 		return d, errors.New(strings.Join(append([]string{"no authorized candidates"}, d.Dropped...), "; "))
 	}
-	slices.SortStableFunc(d.Shortlist, func(a, b Option) int { return cmp.Or(cmp.Compare(a.order, b.order), cmp.Compare(a.Cost, b.Cost)) })
-	for rest := d.Shortlist; len(rest) > 0; {
-		best := rest[0]
-		n := 1
-		for n < len(rest) && rest[n].order == best.order && rest[n].Cost <= best.Cost+tieBand(best.Cost) {
-			n++
-		}
-		slices.SortStableFunc(rest[:n], func(a, b Option) int {
-			if a.Runway != b.Runway && max(a.Runway, b.Runway) >= 1 {
-				return cmp.Compare(b.Runway, a.Runway)
-			}
-			warm := map[bool]int{true: 1}
-			return cmp.Or(cmp.Compare(a.rank, b.rank), cmp.Compare(b.Score, a.Score), cmp.Compare(warm[b.Warm], warm[a.Warm]),
-				cmp.Compare(a.Cost, b.Cost), cmp.Compare(level(a.Tier), level(b.Tier)), cmp.Compare(b.bonus, a.bonus), cmp.Compare(a.key(), b.key()))
-		})
-		rest = rest[n:]
-	}
+	sortShortlist(d.Shortlist)
 	d.Pick = &d.Shortlist[0]
 	return d, nil
 }

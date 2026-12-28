@@ -16,9 +16,9 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
-func die(msg string) {
+func fail(msg string) int {
 	fmt.Fprintln(os.Stderr, msg)
-	os.Exit(1)
+	return 1
 }
 
 // listenFn binds the shim's loopback port; a test may replace it to build a
@@ -98,7 +98,7 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 	if err != nil {
 		return nil, nil, fmt.Errorf("shim: %w", err)
 	}
-	srv := &http.Server{Handler: s, ErrorLog: nil}
+	srv := &http.Server{Handler: s, ErrorLog: nil, ReadHeaderTimeout: 10 * time.Second}
 	srv.RegisterOnShutdown(s.CloseIdleConnections)
 	return srv, ln, nil
 }
@@ -108,40 +108,57 @@ var pidRE = regexp.MustCompile(`^[0-9]+$`)
 // Main is the shim's command line: `<port> <target> [flags]`, or the report,
 // outcome and translator-user-agent subcommands. A private main supplies its
 // Hooks; the stock binary passes none.
-func Main(h Hooks) {
+func Main(h Hooks) int {
 	argv := os.Args
 	if len(argv) > 1 {
 		switch argv[1] {
 		case "report":
-			rest := argv[2:]
-			days := -1.0
-			if len(rest) == 0 {
-				days = 1
-			} else if len(rest) == 2 && rest[0] == "--days" {
-				if f, err := strconv.ParseFloat(strings.TrimSpace(rest[1]), 64); err == nil {
-					days = f
-				}
-			}
-			if !(days > 0) {
-				die(fmt.Sprintf("usage: %s report [--days N]", argv[0]))
-			}
-			report(days)
-			return
+			return runReport(argv)
 		case "outcome":
 			if len(argv) != 4 {
-				die(fmt.Sprintf("usage: %s outcome <task> accepted|rejected|escalated|parked", argv[0]))
+				return fail(fmt.Sprintf("usage: %s outcome <task> accepted|rejected|escalated|parked", argv[0]))
 			}
-			recordOutcome(argv[2], argv[3])
-			return
+			if err := recordOutcome(argv[2], argv[3]); err != nil {
+				return fail(err.Error())
+			}
+			return 0
 		case "translator-user-agent":
 			if h.TranslatorUserAgent != nil {
 				fmt.Println(h.TranslatorUserAgent())
 			} else {
 				fmt.Println()
 			}
-			return
+			return 0
 		}
 	}
+	return runShim(h, argv)
+}
+
+func runReport(argv []string) int {
+	rest := argv[2:]
+	days := -1.0
+	if len(rest) == 0 {
+		days = 1
+	} else if len(rest) == 2 && rest[0] == "--days" {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(rest[1]), 64); err == nil {
+			days = f
+		}
+	}
+	if !(days > 0) {
+		return fail(fmt.Sprintf("usage: %s report [--days N]", argv[0]))
+	}
+	if err := report(days); err != nil {
+		return fail(err.Error())
+	}
+	return 0
+}
+
+type shimArgs struct {
+	options   Options
+	parentPID []string
+}
+
+func parseShimArgs(argv []string) (shimArgs, string) {
 	// Flags are position-free so the "<port> <target>" call form keeps working.
 	var args []string
 	flags := map[string]bool{}
@@ -164,22 +181,53 @@ func Main(h Hooks) {
 		}
 	}
 	if unknown || len(args) != 2 || len(parentPID) > 1 || (len(parentPID) == 1 && !pidRE.MatchString(parentPID[0])) {
-		die(fmt.Sprintf("usage: %s <port> <target> [--preserve-tool-ids] [--random-device-id] "+
-			"[--retry-transport] [--parent-pid=<pid>]", argv[0]))
+		return shimArgs{}, fmt.Sprintf("usage: %s <port> <target> [--preserve-tool-ids] [--random-device-id] "+
+			"[--retry-transport] [--parent-pid=<pid>]", argv[0])
 	}
 	port, err := strconv.Atoi(strings.TrimSpace(args[0]))
 	if err != nil {
-		die(fmt.Sprintf("shim: invalid port %q", args[0]))
+		return shimArgs{}, fmt.Sprintf("shim: invalid port %q", args[0])
+	}
+	return shimArgs{
+		options: Options{Port: port, Target: args[1], PreserveIDs: flags["--preserve-tool-ids"],
+			RandomDeviceID: flags["--random-device-id"], RetryTransport: flags["--retry-transport"]},
+		parentPID: parentPID,
+	}, ""
+}
+
+func runShim(h Hooks, argv []string) int {
+	args, msg := parseShimArgs(argv)
+	if msg != "" {
+		return fail(msg)
 	}
 	budget, err := util.ParseTicketBudget(os.LookupEnv)
 	if err != nil {
-		die(err.Error())
+		return fail(err.Error())
 	}
-	srv, ln, err := Listen(h, Options{Budget: budget, Port: port, Target: args[1], PreserveIDs: flags["--preserve-tool-ids"],
-		RandomDeviceID: flags["--random-device-id"], RetryTransport: flags["--retry-transport"]}, os.Getenv)
+	args.options.Budget = budget
+	srv, ln, err := Listen(h, args.options, os.Getenv)
 	if err != nil {
-		die(err.Error())
+		return fail(err.Error())
 	}
+	parentGone := watchShimParent(srv, args.parentPID)
+	// Every shim start runs closed-day compaction in the background, so it
+	// never waits on a manual report (#513).
+	MoveFlatRowsAsync()
+	fmt.Printf("shim :%d -> %s\n", ln.Addr().(*net.TCPAddr).Port, args.options.Target)
+	err = srv.Serve(ln)
+	select {
+	case <-parentGone:
+		return 0
+	default:
+	}
+	if err != nil {
+		return fail(err.Error())
+	}
+	return 0
+}
+
+func watchShimParent(srv *http.Server, parentPID []string) <-chan struct{} {
+	parentGone := make(chan struct{})
 	if len(parentPID) == 1 {
 		// ccmorph-adapter's contract: die with the launcher even under SIGKILL,
 		// which no in-process cleanup can cover. An orphan has nothing to flush.
@@ -188,14 +236,12 @@ func Main(h Hooks) {
 			for {
 				time.Sleep(2 * time.Second)
 				if proc.Probe(watched) != proc.Alive {
-					os.Exit(0)
+					close(parentGone)
+					_ = srv.Close()
+					return
 				}
 			}
 		}()
 	}
-	// Every shim start runs closed-day compaction in the background, so it
-	// never waits on a manual report (#513).
-	MoveFlatRowsAsync()
-	fmt.Printf("shim :%d -> %s\n", ln.Addr().(*net.TCPAddr).Port, args[1])
-	die(srv.Serve(ln).Error())
+	return parentGone
 }

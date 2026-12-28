@@ -19,7 +19,7 @@ func NormalizePluginIndex(homeDir, profileDir string) bool {
 	if !filepath.IsAbs(home) {
 		home = filepath.Clean(paths.Home())
 	}
-	plugins := filepath.Join(home, ".claude", "plugins")
+	plugins := filepath.Join(paths.ClaudeHomeFor(home), "plugins")
 	canonical := func(v any, kind string) (string, bool) {
 		s, ok := v.(string)
 		if !ok || !filepath.IsAbs(s) {

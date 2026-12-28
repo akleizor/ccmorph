@@ -280,14 +280,7 @@ func (p *responseParser) scanCloseTag() int {
 	for p.jsonOK && p.pos < len(b) {
 		c := b[p.pos]
 		if p.inStr {
-			if p.esc {
-				p.esc = false
-			} else if c == '\\' {
-				p.esc = true
-			} else if c == '"' {
-				p.inStr = false
-			} else if c == '\n' {
-				p.jsonOK = false
+			if !p.scanJSONStringByte(c) {
 				break
 			}
 			p.pos++
@@ -322,6 +315,20 @@ func (p *responseParser) scanCloseTag() int {
 		p.pos = len(b) - keep
 	}
 	return -1
+}
+
+func (p *responseParser) scanJSONStringByte(c byte) bool {
+	if p.esc {
+		p.esc = false
+	} else if c == '\\' {
+		p.esc = true
+	} else if c == '"' {
+		p.inStr = false
+	} else if c == '\n' {
+		p.jsonOK = false
+		return false
+	}
+	return true
 }
 
 func (p *responseParser) emitLiteral(s string, emit func(parsedEvent)) {
@@ -359,17 +366,7 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 			p.buf = rest
 			continue
 		}
-		bestIdx, bestStop, isOpen := -1, "", false
-		if p.openTag != "" {
-			if idx := strings.Index(p.buf, p.openTag); idx >= 0 {
-				bestIdx, isOpen = idx, true
-			}
-		}
-		for _, st := range p.stops {
-			if idx := strings.Index(p.buf, st); idx >= 0 && (bestIdx < 0 || idx < bestIdx || (idx == bestIdx && len(st) > len(bestStop))) {
-				bestIdx, bestStop, isOpen = idx, st, false
-			}
-		}
+		bestIdx, bestStop, isOpen := p.nextMarker()
 		if bestIdx >= 0 {
 			p.emitLiteral(p.buf[:bestIdx], emit)
 			if p.stopped {
@@ -399,6 +396,21 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 		p.buf = p.buf[safe:]
 		return
 	}
+}
+
+func (p *responseParser) nextMarker() (int, string, bool) {
+	bestIdx, bestStop, isOpen := -1, "", false
+	if p.openTag != "" {
+		if idx := strings.Index(p.buf, p.openTag); idx >= 0 {
+			bestIdx, isOpen = idx, true
+		}
+	}
+	for _, st := range p.stops {
+		if idx := strings.Index(p.buf, st); idx >= 0 && (bestIdx < 0 || idx < bestIdx || (idx == bestIdx && len(st) > len(bestStop))) {
+			bestIdx, bestStop, isOpen = idx, st, false
+		}
+	}
+	return bestIdx, bestStop, isOpen
 }
 
 func (p *responseParser) finish(emit func(parsedEvent), dropUnclosedTag bool) {

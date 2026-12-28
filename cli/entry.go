@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,7 +18,17 @@ import (
 // a link to it). It finds the install's lib/ directory, applies the host's
 // local.sh, and runs the verb. No shell sits between the person and the core,
 // so the install needs no zsh at run time.
-func Entry(args []string, errw io.Writer) int {
+func Entry(args []string, errw io.Writer) (rc int) {
+	defer func() {
+		if r := recover(); r != nil {
+			if err, ok := r.(error); ok && errors.Is(err, paths.ErrNoHome) {
+				fmt.Fprintln(errw, err.Error())
+				rc = 1
+				return
+			}
+			panic(r)
+		}
+	}()
 	lib, ok := entryLibDir(errw)
 	if !ok {
 		return 1

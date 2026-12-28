@@ -46,8 +46,7 @@ var testStateRoot string
 // never spawn it from a test.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 2 && os.Args[1] == "translator" {
-		translator.Main(os.Args[2:], func(int) error { return nil })
-		os.Exit(0)
+		os.Exit(translator.Main(os.Args[2:], func(int) error { return nil }))
 	}
 	tether = func(string, *proc, string) {}
 	// The in-process shim appends usage rows at paths.StateDir():

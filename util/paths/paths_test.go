@@ -2,10 +2,13 @@ package paths
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestLibDirDefaults(t *testing.T) { // moved from adapter: the CCMORPH path half of test_profile_env_sources_the_packaged_ccmorph_script
@@ -237,3 +240,219 @@ func TestCcmorphRunsTheCoreAsTheCommand(t *testing.T) {
 		t.Fatalf("path %q args %q", cmd.Path, cmd.Args)
 	}
 }
+
+func TestHomeErrAndHomeSentinelWhenUnset(t *testing.T) {
+	t.Setenv("HOME", "")
+	os.Unsetenv("HOME")
+	old := AccountHome
+	AccountHome = func() string { return "" }
+	t.Cleanup(func() { AccountHome = old })
+
+	if _, err := HomeErr(); !errors.Is(err, ErrNoHome) {
+		t.Fatalf("HomeErr() err = %v, want ErrNoHome", err)
+	}
+	var got any
+	func() {
+		defer func() { got = recover() }()
+		_ = Home()
+	}()
+	err, ok := got.(error)
+	if !ok || !errors.Is(err, ErrNoHome) {
+		t.Fatalf("Home() panic = %#v, want ErrNoHome", got)
+	}
+}
+
+func TestHomePathsAndSpellings(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("CCMORPH_STATE_DIR", "")
+
+	if got, want := ClaudeHome(), filepath.Join(home, ".claude"); got != want {
+		t.Errorf("ClaudeHome() = %q, want %q", got, want)
+	}
+	if got, want := ClaudeHomeFor("/alt/home"), "/alt/home/.claude"; got != want {
+		t.Errorf("ClaudeHomeFor = %q, want %q", got, want)
+	}
+	if got, want := ProfileRoot(), filepath.Join(home, ".config", "ccmorph"); got != want {
+		t.Errorf("ProfileRoot() default = %q, want %q", got, want)
+	}
+	if got, want := InstallerSpelling("lib"), home+"/.config/ccmorph/lib"; got != want {
+		t.Errorf("InstallerSpelling default = %q, want %q", got, want)
+	}
+	if got, want := ProfileRootSpelling(), home+"/.config/ccmorph"; got != want {
+		t.Errorf("ProfileRootSpelling default = %q, want %q", got, want)
+	}
+	if got, want := StateDirSpelling(), home+"/.local/state/ccmorph"; got != want {
+		t.Errorf("StateDirSpelling default = %q, want %q", got, want)
+	}
+
+	t.Setenv("XDG_CONFIG_HOME", "/xdg/cfg")
+	t.Setenv("XDG_STATE_HOME", "/xdg/state")
+	if got := ProfileRoot(); got != "/xdg/cfg/ccmorph" {
+		t.Errorf("ProfileRoot() XDG = %q", got)
+	}
+	if got := InstallerSpelling("lib"); got != "/xdg/cfg/ccmorph/lib" {
+		t.Errorf("InstallerSpelling XDG = %q", got)
+	}
+	if got := ProfileRootSpelling(); got != "/xdg/cfg/ccmorph" {
+		t.Errorf("ProfileRootSpelling XDG = %q", got)
+	}
+	if got := StateDirSpelling(); got != "/xdg/state/ccmorph" {
+		t.Errorf("StateDirSpelling XDG = %q", got)
+	}
+
+	t.Setenv("CCMORPH_STATE_DIR", "/override/profiles/")
+	if got := ProfileRoot(); got != "/override/profiles" {
+		t.Errorf("ProfileRoot() override = %q", got)
+	}
+	if got := ProfileRootSpelling(); got != "/override/profiles/" {
+		t.Errorf("ProfileRootSpelling override = %q", got)
+	}
+
+	orig := AccountHome
+	t.Cleanup(func() { AccountHome = orig })
+	AccountHome = func() string { return home }
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("CCMORPH_STATE_DIR", "")
+	if got := InstallerSpelling("lib"); got != "" {
+		t.Errorf("InstallerSpelling with unset HOME/XDG = %q, want empty", got)
+	}
+	gotHome, err := HomeErr()
+	if err != nil || gotHome != home {
+		t.Fatalf("HomeErr() fallback = (%q, %v), want (%q, nil)", gotHome, err, home)
+	}
+	if got := StateDirSpelling(); got != home+"/.local/state/ccmorph" {
+		t.Errorf("StateDirSpelling after AccountHome fallback = %q", got)
+	}
+}
+
+func TestPredicatesAndLiveUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "f.txt")
+	if err := os.WriteFile(file, []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(dir, "sub")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(file, link); err != nil {
+		t.Fatal(err)
+	}
+	if !IsDir(sub) || IsDir(file) || IsDir(filepath.Join(dir, "missing")) {
+		t.Error("IsDir mismatch")
+	}
+	if !IsFile(file) || !IsFile(link) || IsFile(sub) || IsFile(filepath.Join(dir, "missing")) {
+		t.Error("IsFile mismatch")
+	}
+	if !IsSymlink(link) || IsSymlink(file) || IsSymlink(filepath.Join(dir, "missing")) {
+		t.Error("IsSymlink mismatch")
+	}
+
+	lockPath := filepath.Join(dir, "live.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if !FlockWithin(f, syscall.LOCK_SH) {
+		t.Fatal("FlockWithin shared failed")
+	}
+	if upgraded, _ := TryUpgradeLive(f); !upgraded {
+		t.Fatal("TryUpgradeLive uncontended returned false")
+	}
+	// Contended upgrade fails and restores shared lock.
+	f2, err := os.OpenFile(lockPath, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f2.Close()
+	if !FlockWithin(f, syscall.LOCK_SH) {
+		t.Fatal("re-acquire shared lock on f failed")
+	}
+	if !FlockWithin(f2, syscall.LOCK_SH) {
+		t.Fatal("acquire shared lock on f2 failed")
+	}
+	if upgraded, restored := TryUpgradeLive(f); upgraded || !restored {
+		t.Fatalf("TryUpgradeLive contended = (%v, %v), want (false, true)", upgraded, restored)
+	}
+}
+
+func TestUsageStoreHelpers(t *testing.T) {
+	if !IsDayName("2026-12-29") || IsDayName("2026-13-40") || IsDayName("not-a-day") {
+		t.Error("IsDayName mismatch")
+	}
+	if !IsReceiptName("row.json") || IsReceiptName("._row.json") || IsReceiptName("row.txt") {
+		t.Error("IsReceiptName mismatch")
+	}
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	if got := UsageOpenFrom(now); got != "2026-12-28" {
+		t.Errorf("UsageOpenFrom = %q, want 2026-12-28", got)
+	}
+
+	dir := t.TempDir()
+	ad := filepath.Join(dir, "._sidecar.json")
+	keep := filepath.Join(dir, "._notmagic.json")
+	if err := os.WriteFile(ad, []byte{0x00, 0x05, 0x16, 0x07, 0x00}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keep, []byte("plain"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	SweepAppleDouble(dir)
+	if Exists(ad) {
+		t.Error("SweepAppleDouble did not remove AppleDouble file")
+	}
+	if !Exists(keep) {
+		t.Error("SweepAppleDouble removed non-AppleDouble dotfile")
+	}
+	SweepAppleDouble(filepath.Join(dir, "nonexistent"))
+
+	if got := DayNames(filepath.Join(dir, "missing"), "2026-01-01", "2026-12-31"); got != nil {
+		t.Errorf("DayNames missing dir = %v, want nil", got)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "2026-12-20"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "2026-12-21.jsonl"), []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "2026-12-22.jsonl.idx"), []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "2026-12-25.txt"), []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "2026-12-29"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gotDays := DayNames(dir, "2026-12-20", "2026-12-26")
+	wantDays := []string{"2026-12-20", "2026-12-21", "2026-12-22"}
+	if !slices.Equal(gotDays, wantDays) {
+		t.Errorf("DayNames = %v, want %v", gotDays, wantDays)
+	}
+
+	info, err := os.Stat(filepath.Join(dir, "2026-12-21.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := UsageFileStamp(info); !ok {
+		t.Error("UsageFileStamp on regular file returned !ok")
+	}
+	if _, ok := UsageFileStamp(nil); ok {
+		t.Error("UsageFileStamp(nil) returned ok")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "2026-12-21.jsonl.idx"), []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, ok := UsageArchiveStamp(filepath.Join(dir, "2026-12-21.jsonl"))
+	if !ok || st.String() == "" {
+		t.Errorf("UsageArchiveStamp = (%+v, %v), want ok with non-empty String()", st, ok)
+	}
+}
+

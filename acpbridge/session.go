@@ -280,17 +280,8 @@ type sessionLease struct {
 
 func (r *acpRunner) openSessionLease(ctx context.Context, c *acpClient, in acpTurnInput) (sessionLease, error) {
 	if prev := r.claimSession(in.fp, in.msgHashes, in.toolTag); prev != nil {
-		// Cannot clear a previously set effort back to default on an existing session.
-		if !(prev.effort != "" && in.effort == "") {
-			var dm []mediaAttachment
-			deltaBare, _, _ := flattenMessageSlice(in.messages[len(prev.msgHashes):], &dm, toolNamesByUseID(in.messages[:len(prev.msgHashes)]), true, true)
-			dp := appendTurnSuffix(deltaBare, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
-			if len(dp) > acpMaxPromptBytes && in.toolFooter != "" {
-				dp = appendTurnSuffix(deltaBare, "", in.toolChoiceNote, in.jsonSchema)
-			}
-			if (dp != "" || len(dm) > 0) && len(dp) <= acpMaxPromptBytes {
-				return sessionLease{id: prev.sessionID, prompt: dp, media: dm, needEffort: prev.effort != in.effort}, nil
-			}
+		if lease, ok := resumeSessionLease(prev, in); ok {
+			return lease, nil
 		}
 		c.closeSession(context.Background(), prev.sessionID)
 	}
@@ -308,22 +299,8 @@ func (r *acpRunner) openSessionLease(ctx context.Context, c *acpClient, in acpTu
 		}
 	}
 	if len(prompt) > acpMaxPromptBytes && c.canSysAppend && len(in.messages) > 1 {
-		prior, _, _ := flattenMessageSlice(in.messages[:len(in.messages)-1], nil, nil, false, false)
-		var lastMedia []mediaAttachment
-		lastBare, _, _ := flattenMessageSlice(in.messages[len(in.messages)-1:], &lastMedia, toolNamesByUseID(in.messages[:len(in.messages)-1]), true, true)
-		last := appendTurnSuffix(lastBare, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
-		spilledFooter := false
-		if len(last) > acpMaxPromptBytes && in.toolFooter != "" {
-			if noFooter := appendTurnSuffix(lastBare, "", in.toolChoiceNote, in.jsonSchema); len(noFooter) <= acpMaxPromptBytes {
-				last, spilledFooter = noFooter, true
-			}
-		}
-		if len(last) <= acpMaxPromptBytes {
-			sysAppend = appendPromptBlock(sysAppend, "[Prior conversation history (reference only; do not re-execute past tool calls):]\n"+prior)
-			if spilledFooter {
-				sysAppend = appendPromptBlock(sysAppend, in.toolFooter)
-			}
-			prompt, media, seeded = last, lastMedia, true
+		if prior, last, lastMedia, ok := seedPriorHistory(in, sysAppend); ok {
+			sysAppend, prompt, media, seeded = prior, last, lastMedia, true
 		}
 	}
 	if len(prompt) > acpMaxPromptBytes {
@@ -337,6 +314,43 @@ func (r *acpRunner) openSessionLease(ctx context.Context, c *acpClient, in acpTu
 		return sessionLease{}, err
 	}
 	return sessionLease{id: sid, prompt: prompt, media: media, needModel: true, needEffort: true}, nil
+}
+
+func resumeSessionLease(prev *cachedSession, in acpTurnInput) (sessionLease, bool) {
+	// Cannot clear a previously set effort back to default on an existing session.
+	if !(prev.effort != "" && in.effort == "") {
+		var dm []mediaAttachment
+		deltaBare, _, _ := flattenMessageSlice(in.messages[len(prev.msgHashes):], &dm, toolNamesByUseID(in.messages[:len(prev.msgHashes)]), true, true)
+		dp := appendTurnSuffix(deltaBare, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
+		if len(dp) > acpMaxPromptBytes && in.toolFooter != "" {
+			dp = appendTurnSuffix(deltaBare, "", in.toolChoiceNote, in.jsonSchema)
+		}
+		if (dp != "" || len(dm) > 0) && len(dp) <= acpMaxPromptBytes {
+			return sessionLease{id: prev.sessionID, prompt: dp, media: dm, needEffort: prev.effort != in.effort}, true
+		}
+	}
+	return sessionLease{}, false
+}
+
+func seedPriorHistory(in acpTurnInput, sysAppend string) (string, string, []mediaAttachment, bool) {
+	prior, _, _ := flattenMessageSlice(in.messages[:len(in.messages)-1], nil, nil, false, false)
+	var lastMedia []mediaAttachment
+	lastBare, _, _ := flattenMessageSlice(in.messages[len(in.messages)-1:], &lastMedia, toolNamesByUseID(in.messages[:len(in.messages)-1]), true, true)
+	last := appendTurnSuffix(lastBare, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
+	spilledFooter := false
+	if len(last) > acpMaxPromptBytes && in.toolFooter != "" {
+		if noFooter := appendTurnSuffix(lastBare, "", in.toolChoiceNote, in.jsonSchema); len(noFooter) <= acpMaxPromptBytes {
+			last, spilledFooter = noFooter, true
+		}
+	}
+	if len(last) <= acpMaxPromptBytes {
+		sysAppend = appendPromptBlock(sysAppend, "[Prior conversation history (reference only; do not re-execute past tool calls):]\n"+prior)
+		if spilledFooter {
+			sysAppend = appendPromptBlock(sysAppend, in.toolFooter)
+		}
+		return sysAppend, last, lastMedia, true
+	}
+	return "", "", nil, false
 }
 
 func (r *acpRunner) runOnClient(ctx context.Context, c *acpClient, in acpTurnInput, hooks turnHooks, finalize func(Result) ([32]byte, bool)) (Result, *cachedSession, error) {

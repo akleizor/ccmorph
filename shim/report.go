@@ -20,22 +20,23 @@ import (
 
 // recordOutcome appends one task outcome beside the usage rows; the join key is
 // the task id.
-func recordOutcome(task, result string) {
+func recordOutcome(task, result string) error {
 	if !util.ValidTaskTag(task) || !slices.Contains(outcomes, result) {
-		die(fmt.Sprintf("usage: %s outcome <task> %s", os.Args[0], strings.Join(outcomes, "|")))
+		return fmt.Errorf("usage: %s outcome <task> %s", os.Args[0], strings.Join(outcomes, "|"))
 	}
 	dir := paths.StateDir()
 	os.MkdirAll(filepath.Dir(dir), 0o777)
 	if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
-		die(err.Error())
+		return err
 	}
 	row := `{"task":` + string(jsonStr(task)) + `,"outcome":"` + result + `","timestamp":"` + utcStamp(time.Now().UTC()) + `"}` + "\n"
 	f, err := os.OpenFile(filepath.Join(dir, "outcomes.jsonl"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
-		die(err.Error())
+		return err
 	}
 	defer f.Close()
 	f.WriteString(row)
+	return nil
 }
 
 var isoLayouts = []string{
@@ -85,46 +86,90 @@ var rowsListed = func() {}
 // report count it once, not twice (#537).
 var flatRowsRead = func() {}
 
+type reportOrder struct {
+	attempt int
+	when    time.Time
+}
+
+type reportTotals struct {
+	since          time.Time
+	now            time.Time
+	total          float64
+	unknown        int
+	estimatedTotal float64
+	estimatedRows  int
+	byModel        map[string]float64
+	final          map[string]reportOrder
+	taskCost       map[string]float64
+	unpriced       map[string]bool
+	counted        map[string]bool
+}
+
+func newReportTotals(since, now time.Time) *reportTotals {
+	return &reportTotals{
+		since:    since,
+		now:      now,
+		byModel:  map[string]float64{},
+		final:    map[string]reportOrder{},
+		taskCost: map[string]float64{},
+		unpriced: map[string]bool{},
+		counted:  map[string]bool{},
+	}
+}
+
 // report is the spend window and verdict cohort; accepted costs span the whole
 // task. Its read writes nothing; after reading its rows it runs closed-day
 // compaction, which moves rows into their archive, never changes one.
-func report(days float64) {
+func report(days float64) error {
 	base := paths.StateDir()
 	now := time.Now().UTC()
-	usage := func() { die(fmt.Sprintf("usage: %s report [--days N]", os.Args[0])) }
 	if !(days > 0) || days > 739000 {
-		usage()
+		return fmt.Errorf("usage: %s report [--days N]", os.Args[0])
 	}
 	since := now.Add(-time.Duration(days * 24 * float64(time.Hour)))
-	total, unknown := 0.0, 0
-	estimatedTotal, estimatedRows := 0.0, 0
-	byModel := map[string]float64{}
-	type order struct {
-		attempt int
-		when    time.Time
-	}
-	final := map[string]order{}
-	taskCost := map[string]float64{}
-	unpriced := map[string]bool{}
 	// The outcomes are read first: they name the tasks this window reports on,
 	// and a task's cost is whole-task — its usage before the window counts, so
 	// its row read has no lower bound. A run with no verdict in its window
 	// opens only the day folders its window touches; one with a verdict reads
 	// every folder, plus any rows still flat at the top level. The row's own
 	// timestamp still decides the window.
+	history, tasks := readOutcomeHistory(base, now, since)
+	lo := since
+	if len(tasks) > 0 {
+		lo = time.Time{} // a task's earlier usage has no lower bound
+	}
+	rt := newReportTotals(since, now)
+	unreadable, err := readReportStore(filepath.Join(base, "usage"), lo, now, rt.readRow)
+	if err != nil {
+		return err
+	}
+	// A receipt still there that this run cannot read is skipped and the
+	// report goes on, the reading every build before #537 gave (#654): each
+	// name is told on stderr and the totals below say how many receipts they
+	// leave out, so the total never looks whole (INTENT 8). quota and
+	// share/usage-export skip and name the same receipt and answer the same
+	// total of the rest.
+	for _, u := range unreadable {
+		fmt.Fprintln(os.Stderr, "usage report: skipped", u)
+	}
+
+	// The window is read and the totals are in: compact any closed day folders
+	// so the next read pays only its window. This run's numbers came from the
+	// rows as they were; compaction relocates them, it never changes one.
+	CompactUsageBackground()
+
+	printSpendSummary(days, rt, len(unreadable))
+	printTaskOutcomes(tasks, history, rt)
+	return nil
+}
+
+func readOutcomeHistory(base string, now, since time.Time) (map[string][]taskVerdict, []string) {
 	history := map[string][]taskVerdict{} // last valid row in file order is the verdict
 	var taskOrder []string
 	if data, err := os.ReadFile(filepath.Join(base, "outcomes.jsonl")); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
-			d := parseDoc([]byte(line))
-			if d == nil {
-				continue
-			}
-			task, ok1 := d.str("task")
-			outcome, ok2 := d.str("outcome")
-			ts, ok3 := d.str("timestamp")
-			when, ok4 := parseTime(ts)
-			if !ok1 || !ok2 || !ok3 || !ok4 || !util.ValidTaskTag(task) || !slices.Contains(outcomes, outcome) || when.After(now) {
+			task, outcome, when, ok := parseOutcomeLine(line, now)
+			if !ok {
 				continue
 			}
 			if _, seen := history[task]; !seen {
@@ -139,107 +184,147 @@ func report(days float64) {
 			tasks = append(tasks, t)
 		}
 	}
-	lo := since
-	if len(tasks) > 0 {
-		lo = time.Time{} // a task's earlier usage has no lower bound
+	return history, tasks
+}
+
+func parseOutcomeLine(line string, now time.Time) (string, string, time.Time, bool) {
+	d := parseDoc([]byte(line))
+	if d == nil {
+		return "", "", time.Time{}, false
 	}
-	usageDir := filepath.Join(base, "usage")
-	counted := map[string]bool{}
-	readRow := func(data []byte, file fileID) {
-		d := parseDoc(data)
-		if d == nil {
-			d = parseDoc(paths.NonFiniteToNull(data))
+	task, ok1 := d.str("task")
+	outcome, ok2 := d.str("outcome")
+	ts, ok3 := d.str("timestamp")
+	when, ok4 := parseTime(ts)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !util.ValidTaskTag(task) || !slices.Contains(outcomes, outcome) || when.After(now) {
+		return "", "", time.Time{}, false
+	}
+	return task, outcome, when, true
+}
+
+func (rt *reportTotals) readRow(data []byte, file fileID) {
+	d, ts, when, us, attempt, ok := parseReportRow(data, rt.now)
+	if !ok {
+		return
+	}
+	// A row read under two names — a flat copy and its day folder's, left
+	// by a move that stopped halfway, or held by both of this read's two
+	// listings while a move relocates it — is one response: count it once
+	// (#298, #537).
+	key := rowIdentity(d, ts, file)
+	if rt.counted[key] {
+		return
+	}
+	rt.counted[key] = true
+	cost, estimate := extractRowCost(d, us)
+	rt.recordTaskCost(d, attempt, when, cost)
+	if when.Before(rt.since) {
+		return
+	}
+	rt.recordSpend(d, cost, estimate)
+}
+
+func parseReportRow(data []byte, now time.Time) (*doc, string, time.Time, Span, int, bool) {
+	d := parseDoc(data)
+	if d == nil {
+		d = parseDoc(paths.NonFiniteToNull(data))
+	}
+	if d == nil {
+		return nil, "", time.Time{}, Span{}, 0, false
+	}
+	ts, ok := d.str("timestamp")
+	if !ok {
+		return nil, "", time.Time{}, Span{}, 0, false
+	}
+	when, ok := parseTime(ts)
+	us, hasUsage := d.last("usage")
+	if !ok || !hasUsage || d.b[us.Start] != '{' || when.After(now) {
+		return nil, "", time.Time{}, Span{}, 0, false
+	}
+	attempt := 1
+	if sp, ok := d.last("attempt"); ok {
+		n, err := strconv.Atoi(string(d.b[sp.Start:sp.End]))
+		if err != nil || n < 1 {
+			return nil, "", time.Time{}, Span{}, 0, false
 		}
-		if d == nil {
-			return
+		attempt = n
+	}
+	return d, ts, when, us, attempt, true
+}
+
+func extractRowCost(d *doc, us Span) (*float64, *float64) {
+	var cost *float64
+	for _, kvp := range bucketsOf(d.b, us, true) {
+		if kvp.key == "cost" {
+			f, _ := strconv.ParseFloat(string(kvp.raw), 64)
+			cost = &f
 		}
-		ts, ok := d.str("timestamp")
-		if !ok {
-			return
-		}
-		when, ok := parseTime(ts)
-		us, hasUsage := d.last("usage")
-		if !ok || !hasUsage || d.b[us.Start] != '{' || when.After(now) {
-			return
-		}
-		attempt := 1
-		if sp, ok := d.last("attempt"); ok {
-			n, err := strconv.Atoi(string(d.b[sp.Start:sp.End]))
-			if err != nil || n < 1 {
-				return
-			}
-			attempt = n
-		}
-		// A row read under two names — a flat copy and its day folder's, left
-		// by a move that stopped halfway, or held by both of this read's two
-		// listings while a move relocates it — is one response: count it once
-		// (#298, #537).
-		key := rowIdentity(d, ts, file)
-		if counted[key] {
-			return
-		}
-		counted[key] = true
-		var cost *float64
-		for _, kvp := range bucketsOf(d.b, us, true) {
-			if kvp.key == "cost" {
-				f, _ := strconv.ParseFloat(string(kvp.raw), 64)
-				cost = &f
-			}
-		}
-		// The shim's own models.dev list price, when the upstream billed none: a
-		// separate number under a separate key, never billed spend.
-		var estimate *float64
-		if cost == nil {
-			if ms, _ := Object(d.b, us.Start); ms != nil {
-				if sp, ok := lastMember(ms, "estimated_cost"); ok {
-					if f, fin := finiteNumber(d.b[sp.Start:sp.End]); fin && f >= 0 && f < costLimit {
-						estimate = &f
-					}
+	}
+	// The shim's own models.dev list price, when the upstream billed none: a
+	// separate number under a separate key, never billed spend.
+	var estimate *float64
+	if cost == nil {
+		if ms, _ := Object(d.b, us.Start); ms != nil {
+			if sp, ok := lastMember(ms, "estimated_cost"); ok {
+				if f, fin := finiteNumber(d.b[sp.Start:sp.End]); fin && f >= 0 && f < costLimit {
+					estimate = &f
 				}
 			}
 		}
-		if t, ok := d.str("task"); ok && util.ValidTaskTag(t) {
-			// Whole-task accounting is independent of the spend window. Equal
-			// attempts are ordered by response time, never response-hash filenames.
-			if o, seen := final[t]; !seen || attempt > o.attempt || (attempt == o.attempt && when.After(o.when)) {
-				final[t] = order{attempt, when}
-			}
-			if sp, ok := d.last("complete"); cost == nil || !ok || string(d.b[sp.Start:sp.End]) != "true" {
-				unpriced[t] = true
-			}
-			if cost != nil {
-				taskCost[t] += *cost
-			}
-		}
-		if when.Before(since) {
-			return
-		}
-		if cost == nil {
-			if estimate != nil {
-				estimatedTotal += *estimate
-				estimatedRows++
-				return
-			}
-			unknown++
-			return
-		}
-		// New rows record the actual outbound model. Older rows only recorded
-		// response_model; requested_model is never evidence of a served identity.
-		model := ""
-		if m, ok := d.str("served_model"); ok {
-			model = modelID(m)
-		}
-		if model == "" {
-			if m, ok := d.str("response_model"); ok {
-				model = modelID(m)
-			}
-		}
-		if model == "" {
-			model = "(unknown)"
-		}
-		total += *cost
-		byModel[model] += *cost
 	}
+	return cost, estimate
+}
+
+func (rt *reportTotals) recordTaskCost(d *doc, attempt int, when time.Time, cost *float64) {
+	t, ok := d.str("task")
+	if !ok || !util.ValidTaskTag(t) {
+		return
+	}
+	// Whole-task accounting is independent of the spend window. Equal
+	// attempts are ordered by response time, never response-hash filenames.
+	if o, seen := rt.final[t]; !seen || attempt > o.attempt || (attempt == o.attempt && when.After(o.when)) {
+		rt.final[t] = reportOrder{attempt, when}
+	}
+	if sp, ok := d.last("complete"); cost == nil || !ok || string(d.b[sp.Start:sp.End]) != "true" {
+		rt.unpriced[t] = true
+	}
+	if cost != nil {
+		rt.taskCost[t] += *cost
+	}
+}
+
+func (rt *reportTotals) recordSpend(d *doc, cost, estimate *float64) {
+	if cost == nil {
+		if estimate != nil {
+			rt.estimatedTotal += *estimate
+			rt.estimatedRows++
+			return
+		}
+		rt.unknown++
+		return
+	}
+	rt.total += *cost
+	rt.byModel[rowServedModel(d)] += *cost
+}
+
+// rowServedModel returns the actual outbound model recorded on the row. Older
+// rows only recorded response_model; requested_model is never evidence of a
+// served identity.
+func rowServedModel(d *doc) string {
+	if m, ok := d.str("served_model"); ok {
+		if model := modelID(m); model != "" {
+			return model
+		}
+	}
+	if m, ok := d.str("response_model"); ok {
+		if model := modelID(m); model != "" {
+			return model
+		}
+	}
+	return "(unknown)"
+}
+
+func readReportStore(usageDir string, lo, now time.Time, readRow func([]byte, fileID)) ([]string, error) {
 	// The flat rows are listed and read before any day folder's contents are
 	// listed, and the order is the point: a move relocating a row links its
 	// day-folder name first and removes the flat name only after, so whichever
@@ -250,13 +335,13 @@ func report(days float64) {
 	// the row reaches no total at all (#537).
 	lock, err := paths.TryUsageStoreReadLock(usageDir)
 	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-		die("usage store busy; retry report after compaction or relocation finishes")
+		return nil, errors.New("usage store busy; retry report after compaction or relocation finishes")
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		die("usage report: " + err.Error())
+		return nil, fmt.Errorf("usage report: %w", err)
 	}
 	if lock != nil {
-		defer lock.Close()
+		defer lock.Close() // CompactUsageBackground takes the store lock itself.
 	}
 	// A receipt still there that this run cannot read is collected, and the
 	// report still reads every other row and day; a receipt that vanished
@@ -306,50 +391,40 @@ func report(days float64) {
 	for _, row := range flatRows {
 		readRow(row.data, row.file)
 	}
-	if lock != nil {
-		lock.Close() // CompactUsageBackground takes the store lock itself.
-	}
-	// A receipt still there that this run cannot read is skipped and the
-	// report goes on, the reading every build before #537 gave (#654): each
-	// name is told on stderr and the totals below say how many receipts they
-	// leave out, so the total never looks whole (INTENT 8). quota and
-	// share/usage-export skip and name the same receipt and answer the same
-	// total of the rest.
-	for _, u := range unreadable {
-		fmt.Fprintln(os.Stderr, "usage report: skipped", u)
-	}
+	return unreadable, nil
+}
 
-	// The window is read and the totals are in: compact any closed day folders
-	// so the next read pays only its window. This run's numbers came from the
-	// rows as they were; compaction relocates them, it never changes one.
-	CompactUsageBackground()
-
-	pct := func(part, whole int) string {
-		if whole == 0 {
-			return "n/a"
-		}
-		return fmt.Sprintf("%.1f%%", 100.0*float64(part)/float64(whole))
+func formatPct(part, whole int) string {
+	if whole == 0 {
+		return "n/a"
 	}
+	return fmt.Sprintf("%.1f%%", 100.0*float64(part)/float64(whole))
+}
+
+func printSpendSummary(days float64, rt *reportTotals, unreadableCount int) {
 	fmt.Printf("ccmorph routing report, last %s day(s)\n", util.FormatG(days))
-	fmt.Printf("total spend $%.2f\n", total)
-	fmt.Printf("unknown spend %d rows (no cost reported, not estimated)\n", unknown)
-	if len(unreadable) > 0 {
-		fmt.Printf("not readable %d receipt(s), skipped: cost unknown; check their permissions\n", len(unreadable))
+	fmt.Printf("total spend $%.2f\n", rt.total)
+	fmt.Printf("unknown spend %d rows (no cost reported, not estimated)\n", rt.unknown)
+	if unreadableCount > 0 {
+		fmt.Printf("not readable %d receipt(s), skipped: cost unknown; check their permissions\n", unreadableCount)
 	}
-	fmt.Printf("estimated spend $%.2f over %d rows (models.dev list price, not billed)\n", estimatedTotal, estimatedRows)
+	fmt.Printf("estimated spend $%.2f over %d rows (models.dev list price, not billed)\n", rt.estimatedTotal, rt.estimatedRows)
 	fmt.Println("spend by served model")
-	models := make([]string, 0, len(byModel))
-	for m := range byModel {
+	models := make([]string, 0, len(rt.byModel))
+	for m := range rt.byModel {
 		models = append(models, m)
 	}
-	sort.SliceStable(models, func(i, j int) bool { return byModel[models[i]] > byModel[models[j]] })
+	sort.SliceStable(models, func(i, j int) bool { return rt.byModel[models[i]] > rt.byModel[models[j]] })
 	for _, m := range models {
 		label := m
 		if !printable(m) {
 			label = string(jsonStr(m))
 		}
-		fmt.Printf("  %s  $%.2f\n", label, byModel[m])
+		fmt.Printf("  %s  $%.2f\n", label, rt.byModel[m])
 	}
+}
+
+func printTaskOutcomes(tasks []string, history map[string][]taskVerdict, rt *reportTotals) {
 	fmt.Println("\ntasks with outcomes")
 	if len(tasks) == 0 {
 		return
@@ -360,25 +435,18 @@ func report(days float64) {
 		if h[len(h)-1].outcome == "accepted" {
 			accepted = append(accepted, t)
 		}
-		for _, v := range h {
-			if v.outcome == "escalated" {
-				esc = append(esc, t)
-				break
-			}
+		if hasOutcome(h, "escalated") {
+			esc = append(esc, t)
 		}
 	}
 	known := len(accepted) > 0
 	spend := 0.0
 	for _, t := range accepted {
-		if _, ok := taskCost[t]; !ok || unpriced[t] {
+		if _, ok := rt.taskCost[t]; !ok || rt.unpriced[t] {
 			known = false
 		}
-		spend += taskCost[t]
-		allAccepted := true
-		for _, v := range history[t] {
-			allAccepted = allAccepted && v.outcome == "accepted"
-		}
-		if o, ok := final[t]; ok && o.attempt == 1 && allAccepted {
+		spend += rt.taskCost[t]
+		if o, ok := rt.final[t]; ok && o.attempt == 1 && allOutcomesAccepted(history[t]) {
 			first = append(first, t)
 		}
 	}
@@ -387,7 +455,25 @@ func report(days float64) {
 		perTask = fmt.Sprintf("$%.2f", spend/float64(len(accepted)))
 	}
 	fmt.Printf("  accepted %d  %s/task  first-pass %s  escalated %s\n",
-		len(accepted), perTask, pct(len(first), len(tasks)), pct(len(esc), len(tasks)))
+		len(accepted), perTask, formatPct(len(first), len(tasks)), formatPct(len(esc), len(tasks)))
+}
+
+func hasOutcome(h []taskVerdict, want string) bool {
+	for _, v := range h {
+		if v.outcome == want {
+			return true
+		}
+	}
+	return false
+}
+
+func allOutcomesAccepted(h []taskVerdict) bool {
+	for _, v := range h {
+		if v.outcome != "accepted" {
+			return false
+		}
+	}
+	return true
 }
 
 // MoveFlatRowsAsync starts closed-day compaction in the background. Every

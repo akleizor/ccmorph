@@ -3,25 +3,31 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
-	"github.com/akleizor/ccmorph/util"
+	"flag"
+	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/router"
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -277,7 +283,7 @@ func TestDaemonAutoIdleExitsWhenZeroLeases(t *testing.T) {
 	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k\n")
 
 	ds := newDaemonServer(state, profiles, false, nil)
-	ds.idleDaemon = 50 * time.Millisecond
+	ds.idleDaemon = 200 * time.Millisecond
 	ds.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
 		return &adapter.Instance{Profile: o.Profile, Port: 44001}, nil
 	}
@@ -1019,4 +1025,555 @@ func TestDaemonHealthReportsBinaryIdentityAndOutdated(t *testing.T) {
 	if got, ok := body["outdated"].(bool); !ok || !got {
 		t.Fatalf("a same-release rebuild written after start orders newer by mtime, got %v", body["outdated"])
 	}
+}
+
+// TestDaemonHelperProcess acts as a stand-in `ccmorph-core daemon` child when
+// invoked by tests that exercise util.EnsureDaemonRunning -> StartControl across
+// a real process boundary (including CCMORPH_DAEMON_LOCK_FD inheritance).
+func TestDaemonHelperProcess(t *testing.T) {
+	if os.Getenv("CCMORPH_TEST_DAEMON_HELPER") != "1" {
+		return
+	}
+	var args []string
+	for i, a := range os.Args {
+		if a == "--" && i+1 < len(os.Args) {
+			args = os.Args[i+1:]
+			break
+		}
+	}
+	if len(args) == 0 || args[0] != "daemon" {
+		os.Exit(2)
+	}
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", "", "")
+	profileDirs := fs.String("profile-dirs", "", "")
+	_ = fs.Parse(args[1:])
+
+	ds := newDaemonServer(*stateDir, *profileDirs, false, nil)
+	if id := os.Getenv("CCMORPH_TEST_DAEMON_BIN_ID"); id != "" {
+		ds.binID = id
+	}
+	ds.idleDaemon = 5 * time.Second
+	ds.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+		return &adapter.Instance{Profile: o.Profile, Port: 44302}, nil
+	}
+	if err := ds.StartControl(); err != nil {
+		fmt.Fprintf(os.Stderr, "helper StartControl: %v\n", err)
+		os.Exit(1)
+	}
+	defer ds.Close()
+
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sig)
+
+	select {
+	case <-sig:
+	case <-ds.Done():
+	}
+	os.Exit(0)
+}
+
+func TestAutoDaemonWithNoLeaseExits(t *testing.T) {
+	t.Run("after_failed_missing_profile_lease", func(t *testing.T) {
+		state := t.TempDir()
+		profiles := filepath.Join(state, "profiles")
+		if err := os.MkdirAll(profiles, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		ds := newDaemonServer(state, profiles, false, nil)
+		ds.idleDaemon = 100 * time.Millisecond
+		if err := ds.StartControl(); err != nil {
+			t.Fatalf("StartControl: %v", err)
+		}
+		defer ds.Close()
+
+		// Request a missing profile so no lease is ever granted.
+		lease, ok := util.AcquireDaemonLease("", state, profiles, "missing-prof", "m1", "session", 701, io.Discard)
+		if ok {
+			lease.Close()
+			t.Fatal("expected missing profile lease acquire to fail")
+		}
+
+		select {
+		case <-ds.Done():
+		case <-time.After(1 * time.Second):
+			t.Fatal("auto-daemon with zero granted leases did not exit within 1s after failed /lease")
+		}
+	})
+
+	t.Run("never_receives_any_request", func(t *testing.T) {
+		state := t.TempDir()
+		profiles := filepath.Join(state, "profiles")
+		if err := os.MkdirAll(profiles, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		ds := newDaemonServer(state, profiles, false, nil)
+		ds.idleDaemon = 100 * time.Millisecond
+		if err := ds.StartControl(); err != nil {
+			t.Fatalf("StartControl: %v", err)
+		}
+		defer ds.Close()
+
+		select {
+		case <-ds.Done():
+		case <-time.After(1 * time.Second):
+			t.Fatal("auto-daemon that never received any request did not exit within 1s")
+		}
+	})
+}
+
+func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
+	t.Run("atomic_no_mid_grant_kill", func(t *testing.T) {
+		for round := range 5 {
+			state := t.TempDir()
+			profiles := filepath.Join(state, "profiles")
+			if err := os.MkdirAll(profiles, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n")
+
+			ds := newDaemonServer(state, profiles, false, nil)
+			ds.idleDaemon = 15 * time.Millisecond
+			ds.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+				time.Sleep(5 * time.Millisecond)
+				return &adapter.Instance{Profile: o.Profile, Port: 44301}, nil
+			}
+			if err := ds.StartControl(); err != nil {
+				t.Fatalf("round %d StartControl: %v", round, err)
+			}
+
+			sockPath := ds.sockPath
+			payload, _ := json.Marshal(util.LeaseRequest{Profile: "gw", Model: "m1", Role: "session", LauncherPID: 800 + round})
+
+			const workers = 8
+			errCh := make(chan string, workers)
+			var wg sync.WaitGroup
+			for i := range workers {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					time.Sleep(time.Duration(idx*3) * time.Millisecond)
+					tr := &http.Transport{
+						DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+							var d net.Dialer
+							return d.DialContext(ctx, "unix", sockPath)
+						},
+						DisableKeepAlives: true,
+					}
+					defer tr.CloseIdleConnections()
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://daemon/lease", bytes.NewReader(payload))
+					req.Header.Set("Content-Type", "application/json")
+					resp, err := (&http.Client{Transport: tr}).Do(req)
+					if err != nil {
+						// Socket already unlinked/closed by idle expire is valid.
+						return
+					}
+					defer resp.Body.Close()
+
+					if resp.StatusCode == http.StatusServiceUnavailable {
+						if got := resp.Header.Get("X-Ccmorph-Draining"); got != "1" {
+							errCh <- fmt.Sprintf("round %d worker %d: 503 missing X-Ccmorph-Draining=1, got %q", round, idx, got)
+							return
+						}
+						raw, _ := io.ReadAll(resp.Body)
+						var body map[string]any
+						if err := json.Unmarshal(raw, &body); err != nil {
+							errCh <- fmt.Sprintf("round %d worker %d: invalid 503 json %q: %v", round, idx, string(raw), err)
+							return
+						}
+						if dr, _ := body["draining"].(bool); !dr || body["error"] != "daemon draining" {
+							errCh <- fmt.Sprintf("round %d worker %d: unexpected 503 body %q", round, idx, string(raw))
+						}
+						return
+					}
+
+					br := bufio.NewReader(resp.Body)
+					line, err := br.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var lr util.LeaseResponse
+					if err := json.Unmarshal(line, &lr); err != nil || !lr.OK {
+						errCh <- fmt.Sprintf("round %d worker %d: unexpected 200 line %q err=%v", round, idx, string(line), err)
+						return
+					}
+					// Granted lease must NOT be killed mid-grant by expireIdleDaemon.
+					streamDone := make(chan struct{})
+					go func() {
+						_, _ = io.Copy(io.Discard, br)
+						close(streamDone)
+					}()
+					select {
+					case <-streamDone:
+						errCh <- fmt.Sprintf("round %d worker %d: granted lease was killed mid-grant", round, idx)
+					case <-time.After(35 * time.Millisecond):
+						cancel()
+						<-streamDone
+					}
+				}(i)
+			}
+			wg.Wait()
+			close(errCh)
+			for msg := range errCh {
+				ds.Close()
+				t.Fatal(msg)
+			}
+
+			select {
+			case <-ds.Done():
+			case <-time.After(2 * time.Second):
+				ds.Close()
+				t.Fatalf("round %d: daemon did not exit after all leases closed", round)
+			}
+			ds.Close()
+		}
+	})
+
+	t.Run("acquire_retries_onto_replacement", func(t *testing.T) {
+		state := t.TempDir()
+		profiles := filepath.Join(state, "profiles")
+		if err := os.MkdirAll(profiles, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n")
+
+		// Tiny wrapper invoking this test binary's TestDaemonHelperProcess so
+		// EnsureDaemonRunning spawns a real replacement daemon inheriting fd 3.
+		helperCore := filepath.Join(t.TempDir(), "ccmorph-core-helper")
+		wrapper := "#!/bin/sh\nexec '" + os.Args[0] + "' -test.run=^TestDaemonHelperProcess$ -- \"$@\"\n"
+		if err := os.WriteFile(helperCore, []byte(wrapper), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		binID := util.BinaryIdentity(helperCore)
+		t.Setenv("CCMORPH_TEST_DAEMON_HELPER", "1")
+		t.Setenv("CCMORPH_TEST_DAEMON_BIN_ID", binID)
+		t.Cleanup(func() {
+			_ = util.SendDaemonDrain(util.DaemonSocketPath(state))
+		})
+
+		ds1 := newDaemonServer(state, profiles, false, nil)
+		ds1.binID = binID
+		ds1.idleDaemon = 25 * time.Millisecond
+		ds1.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+			return &adapter.Instance{Profile: o.Profile, Port: 44301}, nil
+		}
+		if err := ds1.StartControl(); err != nil {
+			t.Fatalf("ds1 StartControl: %v", err)
+		}
+		defer ds1.Close()
+
+		const workers = 6
+		errCh := make(chan string, workers)
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				time.Sleep(time.Duration(idx*8) * time.Millisecond)
+				var errBuf bytes.Buffer
+				lease, ok := util.AcquireDaemonLease(helperCore, state, profiles, "gw", "m1", "session", 900+idx, &errBuf)
+				if !ok {
+					errCh <- fmt.Sprintf("worker %d AcquireDaemonLease failed: %q", idx, errBuf.String())
+					return
+				}
+				defer lease.Close()
+				if lease.Port != "44301" && lease.Port != "44302" {
+					errCh <- fmt.Sprintf("worker %d unexpected port %q", idx, lease.Port)
+					return
+				}
+				time.Sleep(40 * time.Millisecond)
+				if lease.Dead() {
+					errCh <- fmt.Sprintf("worker %d lease on port %s died mid-hold", idx, lease.Port)
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errCh)
+		for msg := range errCh {
+			t.Fatal(msg)
+		}
+	})
+}
+
+func TestDaemonControlLockInheritsWithoutDeadlockAndSerializes(t *testing.T) {
+	t.Run("inherited_fd_no_deadlock", func(t *testing.T) {
+		state := t.TempDir()
+		profiles := filepath.Join(state, "profiles")
+		if err := os.MkdirAll(util.DaemonRunDir(state), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := util.DaemonLockPath(state)
+		parentLF, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer parentLF.Close()
+		if err := syscall.Flock(int(parentLF.Fd()), syscall.LOCK_EX); err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.Flock(int(parentLF.Fd()), syscall.LOCK_UN)
+
+		// Duplicate parent's flocked fd to simulate child inheritance via ExtraFiles.
+		dupFD, err := syscall.Dup(int(parentLF.Fd()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(util.DaemonLockFDEnv, strconv.Itoa(dupFD))
+
+		ds := newDaemonServer(state, profiles, false, nil)
+		ds.idleDaemon = 0
+		if err := ds.StartControl(); err != nil {
+			_ = syscall.Close(dupFD)
+			t.Fatalf("StartControl with inherited lock fd failed: %v", err)
+		}
+		defer ds.Close()
+
+		// Env var must be cleared and child's dup fd must be closed.
+		if got := os.Getenv(util.DaemonLockFDEnv); got != "" {
+			t.Fatalf("%s not cleared after StartControl: %q", util.DaemonLockFDEnv, got)
+		}
+		var st syscall.Stat_t
+		if err := syscall.Fstat(dupFD, &st); err == nil {
+			t.Fatalf("inherited lock fd %d was not closed by StartControl", dupFD)
+		}
+
+		// Parent must STILL hold LOCK_EX (child closed dupFD without LOCK_UN).
+		probeLF, err := os.OpenFile(lockPath, os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer probeLF.Close()
+		if err := syscall.Flock(int(probeLF.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+			_ = syscall.Flock(int(probeLF.Fd()), syscall.LOCK_UN)
+			t.Fatal("parent lost flock ownership; child must close inherited fd without LOCK_UN")
+		}
+	})
+
+	t.Run("concurrent_start_control_serializes", func(t *testing.T) {
+		state := t.TempDir()
+		profiles := filepath.Join(state, "profiles")
+		if err := os.MkdirAll(util.DaemonRunDir(state), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := util.DaemonLockPath(state)
+		holder, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
+			holder.Close()
+			t.Fatal(err)
+		}
+
+		ds := newDaemonServer(state, profiles, true, nil)
+		started := make(chan error, 1)
+		go func() {
+			started <- ds.StartControl()
+		}()
+
+		select {
+		case err := <-started:
+			_ = syscall.Flock(int(holder.Fd()), syscall.LOCK_UN)
+			holder.Close()
+			ds.Close()
+			t.Fatalf("StartControl bypassed DaemonLockPath flock (err=%v)", err)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		_ = syscall.Flock(int(holder.Fd()), syscall.LOCK_UN)
+		holder.Close()
+
+		select {
+		case err := <-started:
+			if err != nil {
+				t.Fatalf("StartControl after lock release: %v", err)
+			}
+			defer ds.Close()
+		case <-time.After(2 * time.Second):
+			t.Fatal("StartControl did not complete after DaemonLockPath was released")
+		}
+		if _, err := util.ProbeDaemonHealth(ds.sockPath); err != nil {
+			t.Fatalf("daemon unhealthy after serialized StartControl: %v", err)
+		}
+	})
+}
+
+func TestDaemonServeErrorLogsAndMarksClosed(t *testing.T) {
+	state := t.TempDir()
+	profiles := filepath.Join(state, "profiles")
+	if err := os.MkdirAll(profiles, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var logMu sync.Mutex
+	var logs bytes.Buffer
+	ds := newDaemonServer(state, profiles, true, func(format string, args ...any) {
+		logMu.Lock()
+		fmt.Fprintf(&logs, format+"\n", args...)
+		logMu.Unlock()
+	})
+	if err := ds.StartControl(); err != nil {
+		t.Fatalf("StartControl: %v", err)
+	}
+	defer ds.Close()
+
+	// Simulate an unexpected listener failure while neither draining nor closed.
+	ds.mu.Lock()
+	ln := ds.ln
+	ds.mu.Unlock()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("ln.Close: %v", err)
+	}
+
+	select {
+	case <-ds.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon did not close done channel after unexpected Serve error")
+	}
+
+	logMu.Lock()
+	gotLogs := logs.String()
+	logMu.Unlock()
+	if !strings.Contains(gotLogs, "control socket serve failed") {
+		t.Fatalf("expected Serve error log, got %q", gotLogs)
+	}
+}
+
+func TestDaemonCloseGracefulShutdownAndTimeoutFallback(t *testing.T) {
+	t.Run("graceful_waits_for_inflight", func(t *testing.T) {
+		state := t.TempDir()
+		profiles := filepath.Join(state, "profiles")
+		if err := os.MkdirAll(profiles, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n")
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		ds := newDaemonServer(state, profiles, true, nil)
+		ds.shutdownTimeout = 2 * time.Second
+		ds.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+			close(entered)
+			<-release
+			return &adapter.Instance{Profile: o.Profile, Port: 44401}, nil
+		}
+		if err := ds.StartControl(); err != nil {
+			t.Fatal(err)
+		}
+
+		sockPath := ds.sockPath
+		respCh := make(chan *http.Response, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			tr := &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(ctx, "unix", sockPath)
+				},
+				DisableKeepAlives: true,
+			}
+			defer tr.CloseIdleConnections()
+			payload, _ := json.Marshal(util.LeaseRequest{Profile: "gw", Model: "m1", Role: "session", LauncherPID: 951})
+			req, _ := http.NewRequest(http.MethodPost, "http://daemon/lease", bytes.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := (&http.Client{Transport: tr}).Do(req)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			respCh <- resp
+		}()
+
+		<-entered
+		closed := make(chan struct{})
+		go func() {
+			ds.Close()
+			close(closed)
+		}()
+
+		// Close must wait for the in-flight handler instead of force-closing immediately.
+		select {
+		case <-closed:
+			t.Fatal("Close returned before in-flight handler finished graceful shutdown")
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		close(release)
+		select {
+		case <-closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close did not finish after in-flight handler returned")
+		}
+
+		select {
+		case err := <-errCh:
+			t.Fatalf("in-flight client got transport error instead of graceful 503: %v", err)
+		case resp := <-respCh:
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("X-Ccmorph-Draining") != "1" {
+				t.Fatalf("expected graceful 503 draining response, got status=%d header=%q", resp.StatusCode, resp.Header.Get("X-Ccmorph-Draining"))
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for in-flight client response")
+		}
+	})
+
+	t.Run("timeout_falls_back_to_force_close", func(t *testing.T) {
+		state := t.TempDir()
+		profiles := filepath.Join(state, "profiles")
+		if err := os.MkdirAll(profiles, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n")
+
+		entered := make(chan struct{})
+		unblock := make(chan struct{})
+		defer close(unblock)
+
+		ds := newDaemonServer(state, profiles, true, nil)
+		ds.shutdownTimeout = 80 * time.Millisecond
+		ds.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+			close(entered)
+			<-unblock
+			return &adapter.Instance{Profile: o.Profile, Port: 44402}, nil
+		}
+		if err := ds.StartControl(); err != nil {
+			t.Fatal(err)
+		}
+
+		sockPath := ds.sockPath
+		clientDone := make(chan struct{})
+		go func() {
+			defer close(clientDone)
+			tr := &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(ctx, "unix", sockPath)
+				},
+				DisableKeepAlives: true,
+			}
+			defer tr.CloseIdleConnections()
+			payload, _ := json.Marshal(util.LeaseRequest{Profile: "gw", Model: "m1", Role: "session", LauncherPID: 952})
+			req, _ := http.NewRequest(http.MethodPost, "http://daemon/lease", bytes.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := (&http.Client{Transport: tr}).Do(req)
+			if err == nil {
+				resp.Body.Close()
+			}
+		}()
+
+		<-entered
+		start := time.Now()
+		ds.Close()
+		elapsed := time.Since(start)
+		if elapsed > 1*time.Second {
+			t.Fatalf("Close took %v, expected bounded fallback around 80ms", elapsed)
+		}
+		<-clientDone
+	})
 }

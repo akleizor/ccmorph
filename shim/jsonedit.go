@@ -249,29 +249,103 @@ type frame struct {
 	expectKey bool
 }
 
+type canonEnc struct {
+	c          *canon
+	src        []byte
+	edits      []Edit
+	out        []byte
+	stack      []frame
+	sep, colon string
+	e          int
+}
+
+func (p *canonEnc) done() { // a value ended
+	if n := len(p.stack); n > 0 && p.stack[n-1].object {
+		p.stack[n-1].expectKey = true
+	}
+}
+
+func (p *canonEnc) item() { // an array element or object key begins
+	if n := len(p.stack); n > 0 {
+		if p.stack[n-1].n > 0 {
+			p.out = append(p.out, p.sep...)
+		}
+		p.stack[n-1].n++
+	}
+}
+
+func (p *canonEnc) maybeEdit(i, top int) (next int, skip, ok bool) {
+	if p.e >= len(p.edits) || p.edits[p.e].Start != i {
+		if top >= 0 && !p.stack[top].object {
+			p.item()
+		}
+		return i, false, true
+	}
+	ed := p.edits[p.e]
+	p.e++
+	if ed.Remove {
+		return ed.End, true, true
+	}
+	if top >= 0 && !p.stack[top].object {
+		p.item()
+	}
+	if ed.IsText {
+		if !p.c.str(&p.out, ed.Text) {
+			return 0, false, false
+		}
+	} else {
+		p.out = append(p.out, ed.Raw...)
+	}
+	p.done()
+	return ed.End, true, true
+}
+
+func (p *canonEnc) writeToken(i int, ch byte, isKey bool, top int) (next int, ok bool) {
+	switch ch {
+	case '{', '[':
+		if len(p.stack) >= maxDepth {
+			return 0, false
+		}
+		p.out = append(p.out, ch)
+		p.stack = append(p.stack, frame{object: ch == '{', expectKey: true})
+		return i + 1, true
+	case '"':
+		end := scanString(p.src, i)
+		if isKey {
+			p.item()
+		}
+		if !p.c.str(&p.out, unquoteBytes(p.src[i:end])) {
+			return 0, false
+		}
+		if isKey {
+			p.out = append(p.out, p.colon...)
+			p.stack[top].expectKey = false
+		} else {
+			p.done()
+		}
+		return end, true
+	default:
+		end := scanValue(p.src, i)
+		p.out = append(p.out, p.src[i:end]...)
+		p.done()
+		return end, true
+	}
+}
+
 // encode returns the canonical form of src, or ok=false when src nests deeper
 // than maxDepth or (when !ascii) holds a lone surrogate, which only the ascii
 // form can carry.
 func (c *canon) encode(src []byte, edits []Edit) (out []byte, ok bool) {
-	out = make([]byte, 0, len(src)+len(src)/16+64)
-	var stack []frame
-	sep, colon := ",", ":"
+	p := canonEnc{
+		c:     c,
+		src:   src,
+		edits: edits,
+		out:   make([]byte, 0, len(src)+len(src)/16+64),
+		sep:   ",",
+		colon: ":",
+	}
 	if c.spaced {
-		sep, colon = ", ", ": "
-	}
-	e := 0
-	done := func() { // a value ended
-		if n := len(stack); n > 0 && stack[n-1].object {
-			stack[n-1].expectKey = true
-		}
-	}
-	item := func() { // an array element or object key begins
-		if n := len(stack); n > 0 {
-			if stack[n-1].n > 0 {
-				out = append(out, sep...)
-			}
-			stack[n-1].n++
-		}
+		p.sep, p.colon = ", ", ": "
 	}
 	for i := 0; i < len(src); {
 		ch := src[i]
@@ -280,70 +354,31 @@ func (c *canon) encode(src []byte, edits []Edit) (out []byte, ok bool) {
 			i++
 			continue
 		case '}', ']':
-			out = append(out, ch)
-			stack = stack[:len(stack)-1]
+			p.out = append(p.out, ch)
+			p.stack = p.stack[:len(p.stack)-1]
 			i++
-			done()
+			p.done()
 			continue
 		}
-		top := len(stack) - 1
-		isKey := top >= 0 && stack[top].object && stack[top].expectKey
+		top := len(p.stack) - 1
+		isKey := top >= 0 && p.stack[top].object && p.stack[top].expectKey
 		if !isKey {
-			if e < len(edits) && edits[e].Start == i {
-				ed := edits[e]
-				e++
-				i = ed.End
-				if ed.Remove {
-					continue
-				}
-				if top >= 0 && !stack[top].object {
-					item()
-				}
-				if ed.IsText {
-					if !c.str(&out, ed.Text) {
-						return nil, false
-					}
-				} else {
-					out = append(out, ed.Raw...)
-				}
-				done()
+			next, skip, ok := p.maybeEdit(i, top)
+			if !ok {
+				return nil, false
+			}
+			if skip {
+				i = next
 				continue
 			}
-			if top >= 0 && !stack[top].object {
-				item()
-			}
 		}
-		switch ch {
-		case '{', '[':
-			if len(stack) >= maxDepth {
-				return nil, false
-			}
-			out = append(out, ch)
-			stack = append(stack, frame{object: ch == '{', expectKey: true})
-			i++
-		case '"':
-			end := scanString(src, i)
-			if isKey {
-				item()
-			}
-			if !c.str(&out, unquoteBytes(src[i:end])) {
-				return nil, false
-			}
-			if isKey {
-				out = append(out, colon...)
-				stack[top].expectKey = false
-			} else {
-				done()
-			}
-			i = end
-		default:
-			end := scanValue(src, i)
-			out = append(out, src[i:end]...)
-			i = end
-			done()
+		next, ok := p.writeToken(i, ch, isKey, top)
+		if !ok {
+			return nil, false
 		}
+		i = next
 	}
-	return out, true
+	return p.out, true
 }
 
 // unquoteBytes is Unquote without the string copy when nothing is escaped.
@@ -354,59 +389,67 @@ func unquoteBytes(raw []byte) []byte {
 	return []byte(Unquote(raw))
 }
 
+var simpleEscape = [128]byte{
+	'"':  '"',
+	'\\': '\\',
+	'\n': 'n',
+	'\r': 'r',
+	'\t': 't',
+	'\b': 'b',
+	'\f': 'f',
+}
+
+func (c *canon) appendNonASCII(o, tail []byte) ([]byte, int, bool) {
+	r, size := utf8.DecodeRune(tail)
+	if r == utf8.RuneError && size <= 1 {
+		// WTF-8 surrogate (ED A0..BF xx) or stray byte.
+		if tail[0] == 0xED && len(tail) > 2 && tail[1] >= 0xA0 {
+			r = rune(tail[0]&0x0F)<<12 | rune(tail[1]&0x3F)<<6 | rune(tail[2]&0x3F)
+			size = 3
+			if !c.ascii {
+				c.lone = true
+				return nil, 0, false
+			}
+		} else {
+			size = 1
+		}
+	}
+	switch {
+	case !c.ascii:
+		o = append(o, tail[:size]...)
+	case r >= 0x10000:
+		r -= 0x10000
+		o = appendU(appendU(o, 0xD800+(r>>10)), 0xDC00+(r&0x3FF))
+	default:
+		o = appendU(o, r)
+	}
+	return o, size, true
+}
+
 // str writes the string whose unescaped (UTF-8 or WTF-8) text is s as a quoted
 // literal; false when raw UTF-8 mode meets a lone surrogate.
 func (c *canon) str(out *[]byte, s []byte) bool {
 	o := append(*out, '"')
 	for i := 0; i < len(s); {
 		b := s[i]
-		switch {
-		case b == '"':
-			o = append(o, '\\', '"')
-		case b == '\\':
-			o = append(o, '\\', '\\')
-		case b == '\n':
-			o = append(o, '\\', 'n')
-		case b == '\r':
-			o = append(o, '\\', 'r')
-		case b == '\t':
-			o = append(o, '\\', 't')
-		case b == '\b':
-			o = append(o, '\\', 'b')
-		case b == '\f':
-			o = append(o, '\\', 'f')
-		case b < 0x20 || (b == 0x7f && c.ascii):
-			o = append(o, '\\', 'u', '0', '0', hexd[b>>4], hexd[b&15])
-		case b < 0x80:
-			o = append(o, b)
-		default:
-			r, size := utf8.DecodeRune(s[i:])
-			if r == utf8.RuneError && size <= 1 {
-				// WTF-8 surrogate (ED A0..BF xx) or stray byte.
-				if b == 0xED && i+2 < len(s) && s[i+1] >= 0xA0 {
-					r = rune(b&0x0F)<<12 | rune(s[i+1]&0x3F)<<6 | rune(s[i+2]&0x3F)
-					size = 3
-					if !c.ascii {
-						c.lone = true
-						return false
-					}
-				} else {
-					size = 1
-				}
+		if b < 0x80 {
+			if esc := simpleEscape[b]; esc != 0 {
+				o = append(o, '\\', esc)
+			} else if b < 0x20 || (b == 0x7f && c.ascii) {
+				o = append(o, '\\', 'u', '0', '0', hexd[b>>4], hexd[b&15])
+			} else {
+				o = append(o, b)
 			}
-			switch {
-			case !c.ascii:
-				o = append(o, s[i:i+size]...)
-			case r >= 0x10000:
-				r -= 0x10000
-				o = appendU(appendU(o, 0xD800+(r>>10)), 0xDC00+(r&0x3FF))
-			default:
-				o = appendU(o, r)
-			}
-			i += size
+			i++
 			continue
 		}
-		i++
+		var size int
+		var ok bool
+		o, size, ok = c.appendNonASCII(o, s[i:])
+		if !ok {
+			return false
+		}
+		i += size
 	}
 	*out = append(o, '"')
 	return true

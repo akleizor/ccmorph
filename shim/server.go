@@ -578,6 +578,38 @@ func (s *Server) relay(rq *request) {
 		// runs; a session-long shim must hand that back, not sit on it.
 		defer debug.FreeOSMemory()
 	}
+	p := s.prepareRelay(rq, body)
+	if p == nil {
+		return
+	}
+	a := s.attemptRelay(rq, p)
+	if a == nil {
+		return
+	}
+	s.respondRelay(rq, p, a)
+}
+
+// relayRequest carries the current wire body and the metadata needed to account
+// for and rewrite its response. parsed includes a cached nil document.
+type relayRequest struct {
+	body          []byte
+	d             *doc
+	parsed        bool
+	messagePost   bool
+	modelEndpoint bool
+	answerAs      string
+	requested     *string
+	sidecar       *UsageSidecar
+}
+
+func (p *relayRequest) docOf() *doc {
+	if !p.parsed {
+		p.d, p.parsed = parseDoc(p.body), true
+	}
+	return p.d
+}
+
+func (s *Server) allowRelay(rq *request) bool {
 	// A guarded launch decides what may go out before anything else can spend:
 	// the metadata-only paths pass unmetered, the billable ones carry the
 	// meter flag into open, and an operation the guard has no rule for ends
@@ -585,262 +617,323 @@ func (s *Server) relay(rq *request) {
 	if s.Guarded || s.Budget != nil {
 		if s.Routes != nil && !shaMatches(bearerKey(rq.header), s.Routes.keySHA256) {
 			rq.fail(401)
-			return
+			return false
 		}
 		metered, allowed := GuardedOperation(rq.r.Method, rq.path)
 		if !allowed {
 			rq.errorBody(http.StatusPaymentRequired, guardPathRefusedBody(rq.r.Method, rq.path))
-			return
+			return false
 		}
 		rq.meter = metered
 		// Do not even resolve a catalogue entry for an exhausted ticket.
 		if metered && s.Budget != nil && s.Budget.hold > 0 && s.Budget.left() == 0 {
 			s.Budget.Deny(rq.w)
-			return
+			return false
 		}
 	}
-	var answerAs string
-	var requested *string
+	return true
+}
+
+func (s *Server) prepareRelay(rq *request, body []byte) *relayRequest {
+	if !s.allowRelay(rq) {
+		return nil
+	}
 	rq.session = rq.header.Get("x-claude-code-session-id")
-	// One parse per body version: d is the current version's doc, handed to
-	// each stage below instead of the bytes; resolve and cleanRequest, which
-	// rewrite the body, return the new version's doc with it. docOf parses a
-	// version the first time a stage asks for it and keeps the answer — nil
-	// included (not a JSON object) — so no version is scanned twice.
-	var d *doc
-	parsed := false
-	docOf := func() *doc {
-		if !parsed {
-			d, parsed = parseDoc(body), true
-		}
-		return d
-	}
 	isPost := rq.r.Method == "POST"
-	isMessagePost := isPost && rq.path == pathMessages
-	isModelPost := isMessagePost
-	mappedFrom := ""
-	if isPost && (isMessagePost || rq.path == pathCount) && len(body) > 0 && s.Routes != nil && len(s.Routes.modelMap) > 0 {
-		if m, ok := requestedModel(docOf()); ok {
-			mappedFrom = s.alreadyMapped(rq.header, m)
-			if !isModelPost {
-				if mappedFrom != "" {
-					isModelPost = true
-				} else {
-					_, isModelPost = s.Routes.mappingTarget(m)
-				}
+	p := &relayRequest{
+		body:          body,
+		messagePost:   isPost && rq.path == pathMessages,
+		modelEndpoint: isPost && (rq.path == pathMessages || rq.path == pathCount),
+	}
+	if !s.routeRelay(rq, p) || !s.cleanRelay(rq, p) {
+		return nil
+	}
+	return p
+}
+
+// relayRoute accounts for the edge's single-hop mapping and count-token
+// requests before the body is resolved locally.
+func (s *Server) relayRoute(rq *request, p *relayRequest) (string, bool) {
+	if p.modelEndpoint && len(p.body) > 0 && s.Routes != nil && len(s.Routes.modelMap) > 0 {
+		if m, ok := requestedModel(p.docOf()); ok {
+			mappedFrom := s.alreadyMapped(rq.header, m)
+			if p.messagePost || mappedFrom != "" {
+				return mappedFrom, true
 			}
+			_, mapped := s.Routes.mappingTarget(m)
+			return mappedFrom, mapped
 		}
 	}
-	var sidecar *UsageSidecar
-	if len(body) > 0 && s.Routes != nil && isModelPost {
-		key := bearerKey(rq.header)
-		if !shaMatches(key, s.Routes.keySHA256) {
-			rq.fail(401)
-			return
-		}
-		if isMessagePost {
-			sidecar = s.Routes.usage
-		}
-		// The client's choice, before any explicit map or family resolution.
-		if sidecar != nil || s.Routes.command == nil {
-			if mappedFrom != "" {
-				m := mappedFrom
-				requested = &m
-			} else if m, ok := requestedModel(docOf()); ok {
-				requested = &m
-			}
-		}
-		if sidecar != nil {
-			sidecar = sidecar.tagged(tagsOf(rq.header))
-		}
+	return "", p.messagePost
+}
+
+func (s *Server) routeRelay(rq *request, p *relayRequest) bool {
+	mappedFrom, modelPost := s.relayRoute(rq, p)
+	if len(p.body) == 0 || s.Routes == nil || !modelPost {
+		return true
+	}
+	key := bearerKey(rq.header)
+	if !shaMatches(key, s.Routes.keySHA256) {
+		rq.fail(401)
+		return false
+	}
+	if p.messagePost {
+		p.sidecar = s.Routes.usage
+	}
+	// The client's choice, before any explicit map or family resolution.
+	if p.sidecar != nil || s.Routes.command == nil {
 		if mappedFrom != "" {
-			// Edge proxy already applied this single-hop model_map entry; keep
-			// the mapped wire model and preserve the pre-map picker identity.
-			answerAs = mappedFrom
-		} else {
-			body, d, answerAs = s.resolve(body, docOf(), key)
-		}
-		if sidecar != nil {
-			if m, ok := requestedModel(d); ok {
-				sidecar.served = &m
-			}
-		}
-		if msg := s.Routes.ensure(d, key, requested, rq.path); msg != "" {
-			rq.errorBody(400, errorJSON("invalid_request_error", msg))
-			return
+			m := mappedFrom
+			p.requested = &m
+		} else if m, ok := requestedModel(p.docOf()); ok {
+			p.requested = &m
 		}
 	}
+	if p.sidecar != nil {
+		p.sidecar = p.sidecar.tagged(tagsOf(rq.header))
+	}
+	if mappedFrom != "" {
+		// Edge proxy already applied this single-hop model_map entry; keep
+		// the mapped wire model and preserve the pre-map picker identity.
+		p.answerAs = mappedFrom
+	} else {
+		p.body, p.d, p.answerAs = s.resolve(p.body, p.docOf(), key)
+	}
+	if p.sidecar != nil {
+		if m, ok := requestedModel(p.d); ok {
+			p.sidecar.served = &m
+		}
+	}
+	if msg := s.Routes.ensure(p.d, key, p.requested, rq.path); msg != "" {
+		rq.errorBody(400, errorJSON("invalid_request_error", msg))
+		return false
+	}
+	return true
+}
+
+func (s *Server) cleanRelay(rq *request, p *relayRequest) bool {
 	// Anthropic server tools (typed, with no input_schema) are refused by a
 	// non-first-party upstream; drop them and their server tool history there
 	// before hooks see the body. A first-party target keeps its own server tools.
-	if isPost && len(body) > 0 && (rq.path == pathMessages || rq.path == pathCount) && !s.firstParty() {
-		body, d = s.dropServerTools(body, docOf())
+	if p.modelEndpoint && len(p.body) > 0 && !s.firstParty() {
+		p.body, p.d = s.dropServerTools(p.body, p.docOf())
 		// Anthropic-only cache marker fields split one session's cacheable
 		// prefix in two on a gateway that has no write tiers to price them;
 		// a first-party target keeps the ttl and scope it can honor.
-		body, d = s.portableCacheMarkers(body, docOf())
+		p.body, p.d = s.portableCacheMarkers(p.body, p.docOf())
 	}
 	// Request hooks (if any) read every POST body, whatever the path; the
 	// device-id swap only the two metadata endpoints.
-	swap := s.RandomDeviceID && isPost && (rq.path == pathMessages || rq.path == pathCount)
-	if len(body) > 0 && (swap || s.Hooks.RepairRequest != nil || s.Hooks.OutboundHeaders != nil) {
-		body, d = s.cleanRequest(body, docOf(), swap, &rq.session)
+	swap := s.RandomDeviceID && p.modelEndpoint
+	if len(p.body) > 0 && (swap || s.Hooks.RepairRequest != nil || s.Hooks.OutboundHeaders != nil) {
+		p.body, p.d = s.cleanRequest(p.body, p.docOf(), swap, &rq.session)
 	}
 	// Last, so hooks and routing read what the session wrote; the 400 resend
 	// starts from these bytes too.
-	if s.mask != nil && len(body) > 0 && isPost && (rq.path == pathMessages || rq.path == pathCount) {
-		out, masked, ok := s.mask.maskRequest(docOf())
+	if s.mask != nil && len(p.body) > 0 && p.modelEndpoint {
+		out, masked, ok := s.mask.maskRequest(p.docOf())
 		if !ok {
 			rq.errorBody(503, errorJSON("api_error", "ccmorph masking could not read this request, so it was not sent"))
-			return
+			return false
 		}
-		body = out
-		if sidecar != nil {
-			sidecar.masked = masked
+		p.body = out
+		if p.sidecar != nil {
+			p.sidecar.masked = masked
 		}
 	}
-	retrying := s.RetryTransport && isMessagePost
-	limit := eofRetries
-	if retrying {
-		limit = transportRetries
+	return true
+}
+
+// relayAttempts owns the shared retry budget and the first answer saved before
+// a speculative 400 repair. The final attempt leaves its upstream open for the
+// response stage; replayed attempts close it before retrying.
+type relayAttempts struct {
+	retrying               bool
+	limit, retries         int
+	breaker                *Breaker
+	resent                 bool
+	first                  *relayRejection
+	up                     *upstream
+	data                   []byte
+	isStream, nonRetryable bool
+}
+
+type relayRejection struct {
+	ctype string
+	data  []byte
+}
+
+func (s *Server) attemptRelay(rq *request, p *relayRequest) *relayAttempts {
+	a := &relayAttempts{retrying: s.RetryTransport && p.messagePost, limit: eofRetries}
+	if a.retrying {
+		a.limit = transportRetries
+		a.breaker = s.Breaker
 	}
-	retries := 0
-	resent := false
-	var breaker *Breaker
-	if retrying {
-		breaker = s.Breaker
-	}
-	if breaker != nil {
+	if a.breaker != nil {
 		// The open breaker's answer is the whole exchange: no call goes out.
-		if held := breaker.wait(); held != nil {
+		if held := a.breaker.wait(); held != nil {
 			rq.errorBody(503, errorJSON("api_error", breakerMessage(*held)))
-			return
+			return nil
 		}
 	}
-	var up *upstream
-	var data []byte
-	var isStream bool
-	// A resend is a speculative repair. When the repaired request is refused
-	// too, the upstream's first answer is the truth the client needs: keep it,
-	// so a second refusal the repair itself provoked (a stripped signature the
-	// provider required) never replaces the real error.
-	var firstType string
-	var firstData []byte
-	var haveFirst bool
-	var nonRetryable bool
 	for {
-		var err error
-		up, err = s.open(rq, body)
+		up, err := s.open(rq, p.body)
 		if err != nil {
-			// The guard's denial is branched on before anything a transport
-			// failure earns: no retry consumes it, the first-400 restoration
-			// never rewrites it, the breaker never counts a local refusal as
-			// an upstream failure, and no receipt follows. Nothing went out;
-			// the caller's allowance is the only authority here (#1285).
-			if errors.Is(err, errTicketBudget) {
-				s.Budget.Deny(rq.w)
-				return
-			}
-			if rq.r.Context().Err() != nil {
-				return
-			}
-			if !errors.Is(err, errStall) && retrying && retries < limit && !errors.Is(err, errConnectStall) {
-				retries++
-				s.Sleep(s.retryDelay(retries))
+			if a.retryOpen(s, rq, err) {
 				continue
 			}
-			if breaker != nil {
-				breaker.record(false)
-			}
-			if errors.Is(err, errStall) {
-				rq.errorBody(504, errorJSON("api_error", s.stallMessage()))
-			} else {
-				rq.fail(502)
-			}
-			return
+			return nil
 		}
-		isStream = strings.Contains(up.resp.Header.Get("Content-Type"), "text/event-stream")
+		a.up = up
+		a.isStream = strings.Contains(up.resp.Header.Get("Content-Type"), "text/event-stream")
+		a.data, a.nonRetryable = nil, false
 		// Read only non-SSE bodies before sending downstream headers. That makes
-		// the exact EOF 500 safely replayable; healthy SSE streams keep their
-		// original low-latency line-by-line path.
-		if !isStream {
-			data, err = io.ReadAll(up)
+		// the exact EOF 500 replayable without buffering healthy streams.
+		if !a.isStream {
+			a.data, err = io.ReadAll(up)
 			if err != nil {
 				up.close()
-				if rq.r.Context().Err() != nil {
-					return
+				if rq.r.Context().Err() == nil {
+					a.failTransport(s, rq, err)
 				}
-				if breaker != nil {
-					breaker.record(false)
-				}
-				if errors.Is(err, errStall) {
-					rq.errorBody(504, errorJSON("api_error", s.stallMessage()))
-				} else {
-					rq.fail(502)
-				}
-				return
-			}
-			if !resent && isMessagePost && up.resp.StatusCode == 400 {
-				if nb := s.callResend(body, data); nb != nil {
-					firstType, firstData, haveFirst = up.resp.Header.Get("Content-Type"), data, true
-					up.close()
-					body, resent = nb, true
-					continue
-				}
-			}
-			nonRetryable = !RetryForbidden(up.resp.Header) && IsNonRetryableError(up.resp.StatusCode, data)
-			var failed bool
-			if retrying {
-				failed = shouldRetryResp(up.resp) && !nonRetryable
-			} else {
-				failed = !RetryForbidden(up.resp.Header) && strings.HasSuffix(rq.path, eofRetryPath) &&
-					up.resp.StatusCode == 500 && bytes.Contains(data, []byte(eofRetryNeedle))
-			}
-			if failed && retries < limit {
-				up.close()
-				retries++
-				if retrying {
-					s.Sleep(s.retryDelay(retries))
-				}
-				continue
-			}
-			break
-		}
-		data, nonRetryable = nil, false
-		if !resent && isMessagePost && up.resp.StatusCode == 400 {
-			if nb := s.callResend(body, nil); nb != nil {
-				up.close()
-				body, resent = nb, true
-				continue
+				return nil
 			}
 		}
-		if retrying && shouldRetryResp(up.resp) && retries < limit {
-			// A failing status that declares itself a stream, with nothing sent
-			// downstream yet: only a delivered stream's bytes are unreplayable.
-			up.close()
-			retries++
-			s.Sleep(s.retryDelay(retries))
+		if a.repair(s, p) || a.retryResponse(s, rq) {
 			continue
 		}
-		break
+		return a
 	}
+}
+
+func (a *relayAttempts) retryOpen(s *Server, rq *request, err error) bool {
+	// A local budget denial is neither retryable nor an upstream failure.
+	if errors.Is(err, errTicketBudget) {
+		s.Budget.Deny(rq.w)
+		return false
+	}
+	if rq.r.Context().Err() != nil {
+		return false
+	}
+	if !errors.Is(err, errStall) && a.retrying && a.retries < a.limit && !errors.Is(err, errConnectStall) {
+		a.backoff(s)
+		return true
+	}
+	a.failTransport(s, rq, err)
+	return false
+}
+
+func (a *relayAttempts) backoff(s *Server) {
+	a.retries++
+	if a.retrying {
+		s.Sleep(s.retryDelay(a.retries))
+	}
+}
+
+func (a *relayAttempts) failTransport(s *Server, rq *request, err error) {
+	if a.breaker != nil {
+		a.breaker.record(false)
+	}
+	if errors.Is(err, errStall) {
+		rq.errorBody(504, errorJSON("api_error", s.stallMessage()))
+	} else {
+		rq.fail(502)
+	}
+}
+
+func (a *relayAttempts) repair(s *Server, p *relayRequest) bool {
+	if a.resent || !p.messagePost || a.up.resp.StatusCode != 400 {
+		return false
+	}
+	next := s.callResend(p.body, a.data)
+	if next == nil {
+		return false
+	}
+	// If a speculative repair is also refused, prefer the original error.
+	if !a.isStream {
+		a.first = &relayRejection{ctype: a.up.resp.Header.Get("Content-Type"), data: a.data}
+	}
+	a.up.close()
+	p.body, a.resent = next, true
+	return true
+}
+
+func (a *relayAttempts) retryResponse(s *Server, rq *request) bool {
+	resp := a.up.resp
+	var failed bool
+	if a.isStream {
+		// Only a delivered stream's bytes are unreplayable.
+		failed = a.retrying && shouldRetryResp(resp)
+	} else {
+		a.nonRetryable = !RetryForbidden(resp.Header) && IsNonRetryableError(resp.StatusCode, a.data)
+		if a.retrying {
+			failed = shouldRetryResp(resp) && !a.nonRetryable
+		} else {
+			failed = !RetryForbidden(resp.Header) && strings.HasSuffix(rq.path, eofRetryPath) &&
+				resp.StatusCode == 500 && bytes.Contains(a.data, []byte(eofRetryNeedle))
+		}
+	}
+	if !failed || a.retries >= a.limit {
+		return false
+	}
+	a.up.close()
+	a.backoff(s)
+	return true
+}
+
+func (s *Server) respondRelay(rq *request, p *relayRequest, a *relayAttempts) {
+	up := a.up
+	data := a.data
+	sidecar := p.sidecar
 	status := up.resp.StatusCode
 	ctype := up.resp.Header.Get("Content-Type")
-	restored := !isStream && resent && haveFirst && status >= 400 && status < 500 && !retryStatus(status) &&
+	restored := !a.isStream && a.first != nil && status >= 400 && status < 500 && !retryStatus(status) &&
 		!(s.Guarded && status == http.StatusPaymentRequired)
 	if restored {
-		data, ctype, status = firstData, firstType, 400 // only a 400 is resent
+		data, ctype, status = a.first.data, a.first.ctype, 400 // only a 400 is resent
 	}
-	if breaker != nil {
-		breaker.record(!retryStatus(status))
+	if a.breaker != nil {
+		a.breaker.record(!retryStatus(status))
 	}
 	if sidecar != nil {
-		sidecar.retries = retries
+		sidecar.retries = a.retries
 		// The lineage is of the bytes that produced the recorded response: the
 		// final version, after resolve, hooks, masking and any 400 resend.
-		sidecar.lineageHead, sidecar.lineage = lineageOf(body, d)
+		sidecar.lineageHead, sidecar.lineage = lineageOf(p.body, p.d)
 	}
 	defer up.close()
+	h := s.relayHeaders(rq, up)
+	if !restored && (a.nonRetryable || (a.isStream && status == http.StatusPaymentRequired)) {
+		h.Set(ShouldRetryHeader, "false")
+	}
+	if s.Guarded || s.Budget != nil {
+		if status == http.StatusPaymentRequired {
+			sidecar = nil
+		}
+		guardRedirect(status, h)
+	}
+	if restored {
+		h.Set("Content-Type", ctype)
+	}
+	if a.isStream {
+		h.Set("Connection", "close") // EOF is the client's only completion signal
+		rq.w.WriteHeader(status)
+		rq.flush()
+		s.streamSSE(rq, up, sidecar, p.requested, p.answerAs)
+		return
+	}
+	data = s.rewriteRelayBody(rq, ctype, status, data, p.answerAs)
+	h.Set("Content-Length", strconv.Itoa(len(data)))
+	rq.w.WriteHeader(status)
+	rq.w.Write(data)
+	// After the client has its bytes: the response is the product, the row is
+	// bookkeeping.
+	if sidecar != nil {
+		sidecar.response(data, p.requested)
+	}
+}
+
+func (s *Server) relayHeaders(rq *request, up *upstream) http.Header {
 	h := rq.w.Header()
 	// A mixed gateway may recycle native ids while translated tool calls
 	// need their original ids for the next turn's metadata lookup.
@@ -853,25 +946,10 @@ func (s *Server) relay(rq *request) {
 			}
 		}
 	}
-	if !restored && (nonRetryable || (isStream && status == http.StatusPaymentRequired)) {
-		h.Set(ShouldRetryHeader, "false")
-	}
-	if s.Guarded || s.Budget != nil {
-		if status == http.StatusPaymentRequired {
-			sidecar = nil
-		}
-		guardRedirect(status, h)
-	}
-	if restored {
-		h.Set("Content-Type", ctype)
-	}
-	if isStream {
-		h.Set("Connection", "close") // EOF is the client's only completion signal
-		rq.w.WriteHeader(status)
-		rq.flush()
-		s.streamSSE(rq, up, sidecar, requested, answerAs)
-		return
-	}
+	return h
+}
+
+func (s *Server) rewriteRelayBody(rq *request, ctype string, status int, data []byte, answerAs string) []byte {
 	if strings.Contains(ctype, "json") {
 		var out []byte
 		if status >= 400 {
@@ -889,14 +967,7 @@ func (s *Server) relay(rq *request) {
 			data = out
 		}
 	}
-	h.Set("Content-Length", strconv.Itoa(len(data)))
-	rq.w.WriteHeader(status)
-	rq.w.Write(data)
-	// After the client has its bytes: the response is the product, the row is
-	// bookkeeping.
-	if sidecar != nil {
-		sidecar.response(data, requested)
-	}
+	return data
 }
 
 // behindTranslator is whether the upstream is the adapter's translator: its

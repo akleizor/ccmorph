@@ -30,7 +30,7 @@ func guardUninstallPlan(plan *uninstallPlan) {
 func newUninstallGuard(plan *uninstallPlan) *uninstallGuard {
 	claudeRoot := plan.ClaudeRoot
 	if claudeRoot == "" {
-		claudeRoot = installJoin(plan.Home, ".claude")
+		claudeRoot = paths.ClaudeHomeFor(plan.Home)
 	}
 	pClaude := uninstallPhysicalAbs(claudeRoot)
 	return &uninstallGuard{
@@ -149,7 +149,7 @@ func (g *uninstallGuard) collect() {
 		g.walk(base, x)
 	}
 	if g.holdsHome(g.pClaude) {
-		g.unbounded, g.unboundedVia = g.pClaude, installJoin(g.home, ".claude")
+		g.unbounded, g.unboundedVia = g.pClaude, paths.ClaudeHomeFor(g.home)
 	}
 	for i := 0; i < len(g.trees) && g.unbounded == ""; i++ {
 		for _, link := range g.linksIn(g.trees[i]) {

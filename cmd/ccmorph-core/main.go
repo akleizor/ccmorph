@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/translator"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func init() {
@@ -30,8 +32,8 @@ func init() {
 // from it, so a new command is listed once. Each runs on the words after its
 // name and does not return.
 var commands = map[string]func(args []string){
-	"translator": func(a []string) { translator.Main(a, adapter.WatchChild) },
-	"adapter":    func(a []string) { cli.ApplyLocal(os.Stderr); adapter.Exit(adapter.Main(a)) },
+	"translator": func(a []string) { os.Exit(translator.Main(a, adapter.WatchChild)) },
+	"adapter":    func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(adapter.Main(a)) },
 	"daemon":     func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(cli.RunDaemon(a)) },
 	// The native RC commands share the same entrypoints with their symlink names.
 	"rc":       func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(rc.Main(a, os.Stdout, os.Stderr)) },
@@ -39,7 +41,7 @@ var commands = map[string]func(args []string){
 	// The Remote Control edge's proxy.
 	"edge-proxy": func(a []string) { cli.ApplyLocal(os.Stderr); os.Exit(agentproxy.EdgeMain(a, os.Stdout, os.Stderr)) },
 	// internal: outlives a SIGKILLed adapter to stop its children
-	"tether":           func(a []string) { adapter.Tether(a) },
+	"tether":           func(a []string) { os.Exit(adapter.Tether(a)) },
 	"settings-compose": func(a []string) { os.Exit(settingscompose.Main(a, os.Stderr)) },
 	// `ccmorph run`: the launch and relaunch loop
 	"launch": func(a []string) { os.Exit(cli.Main(a)) },
@@ -62,7 +64,7 @@ var commands = map[string]func(args []string){
 			fmt.Fprintln(os.Stderr, "shim:", err)
 			os.Exit(1)
 		}
-		shim.Main(h)
+		os.Exit(shim.Main(h))
 	},
 	"quota": func(a []string) { os.Exit(quota.Main(a, os.Stdin, os.Stdout, os.Stderr)) },
 	// the ccusage export of the receipt store; share/usage-export execs it
@@ -81,6 +83,15 @@ func usage() string {
 }
 
 func main() {
+	defer func() {
+		if r := recover(); r != nil {
+			if err, ok := r.(error); ok && errors.Is(err, paths.ErrNoHome) {
+				fmt.Fprintln(os.Stderr, err.Error())
+				os.Exit(1)
+			}
+			panic(r)
+		}
+	}()
 	// bin/ccmorph is a link to this binary: under that name it is the command.
 	switch filepath.Base(os.Args[0]) {
 	case "ccmorph":

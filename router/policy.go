@@ -114,6 +114,32 @@ func eligibleForLabel(c Config, r Request, o Option) bool {
 	return true
 }
 
+func matchesRequestFilter(r Request, o Option) bool {
+	if r.profile != "" && o.Profile != r.profile {
+		return false
+	}
+	if r.model != "" && !o.matches(r.model) {
+		return false
+	}
+	return r.family == "" || o.Family == r.family
+}
+
+func labelDrop(c Config, r Request, o Option, maxTier int, only []string, limited bool) string {
+	switch {
+	case level(o.Tier) > maxTier || maxTier < 0 || o.Tier != "" && level(o.Tier) < 0:
+		return "tier ceiling"
+	case limited && !slices.Contains(only, o.Model):
+		return "not on only list"
+	case o.ImageGen != nil && *o.ImageGen:
+		return "image generation only"
+	case r.domain == "vision" && o.Vision != nil && !*o.Vision:
+		return "no vision"
+	case r.domain == "search" && len(c.Domains[r.domain]) > 0 && !slices.Contains(c.Domains[r.domain], o.Family):
+		return "no search"
+	}
+	return ""
+}
+
 // Authorize is the only producer of eligible routes. Only the directive
 // parser can grant an exception; combining two independent filters cannot.
 func Authorize(c Config, r Request) ([]Option, []string) {
@@ -124,24 +150,14 @@ func Authorize(c Config, r Request) ([]Option, []string) {
 		maxTier = min(maxTier, level(cap))
 	}
 	only, limited := c.Only[r.tier]
+	pinned := r.fullPin && r.profile != "" && r.model != ""
 	for _, o := range r.routes {
-		if r.profile != "" && o.Profile != r.profile || r.model != "" && !o.matches(r.model) || r.family != "" && o.Family != r.family {
+		if !matchesRequestFilter(r, o) {
 			continue
 		}
 		reason := staticDrop(c, r, &o)
-		if reason == "" && !(r.fullPin && r.profile != "" && r.model != "") {
-			switch {
-			case level(o.Tier) > maxTier || maxTier < 0 || o.Tier != "" && level(o.Tier) < 0:
-				reason = "tier ceiling"
-			case limited && !slices.Contains(only, o.Model):
-				reason = "not on only list"
-			case o.ImageGen != nil && *o.ImageGen:
-				reason = "image generation only"
-			case r.domain == "vision" && o.Vision != nil && !*o.Vision:
-				reason = "no vision"
-			case r.domain == "search" && len(c.Domains[r.domain]) > 0 && !slices.Contains(c.Domains[r.domain], o.Family):
-				reason = "no search"
-			}
+		if reason == "" && !pinned {
+			reason = labelDrop(c, r, o, maxTier, only, limited)
 		}
 		if reason != "" {
 			dropped = append(dropped, fmt.Sprintf("%s: %s", o.Profile, reason))

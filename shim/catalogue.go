@@ -136,9 +136,9 @@ func hasAny(list []string, paths ...string) bool {
 	return false
 }
 
-// read fetches the catalogue within the deadline: a late, oversized, truncated
-// or unparseable answer is no answer ("send as asked").
-func (c *Catalogue) read(key string) (map[string][]string, bool) {
+// fetchListing gets the gateway's model rows within the deadline: a late,
+// oversized, truncated or unparseable answer is no listing.
+func (c *Catalogue) fetchListing(key string) ([]any, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), catalogueDeadline)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", c.modelsURL, nil)
@@ -175,6 +175,21 @@ func (c *Catalogue) read(key string) (map[string][]string, bool) {
 		// empty catalogue tells the caller it serves nothing (#767).
 		return nil, false
 	}
+	return rows, true
+}
+
+// read fetches the catalogue and turns it into per-id endpoint declarations;
+// no answer at all means "send as asked".
+func (c *Catalogue) read(key string) (map[string][]string, bool) {
+	rows, ok := c.fetchListing(key)
+	if !ok {
+		return nil, false
+	}
+	return declarationsFor(rows), true
+}
+
+// declarationsFor maps each served id to its declared endpoints.
+func declarationsFor(rows []any) map[string][]string {
 	declarations := map[string][]string{}
 	countTokens := map[string]bool{}
 	for _, r := range rows {
@@ -214,7 +229,7 @@ func (c *Catalogue) read(key string) (map[string][]string, bool) {
 			declarations[model] = append(e, pathCount)
 		}
 	}
-	return declarations, true
+	return declarations
 }
 
 // served is the set of ids the gateway serves, refreshed when stale.
@@ -437,28 +452,9 @@ func (r *ModelRoutes) ensure(d *doc, key string, requested *string, path string)
 	}
 	model = modelid.TrimWindowMarker(model)
 	if r.command == nil && r.ensureFn == nil {
-		// Same rule as resolve: one key, the wire id. A suffixed key decides
-		// nothing, so this request must not count as mapped either.
-		base := ""
-		if requested != nil {
-			base = modelid.TrimWindowMarker(*requested)
-		}
-		if _, mapped := r.modelMap[base]; requested != nil && mapped {
-			r.catalogue.served(key, model)
-			endpoints := r.catalogue.declared(model)
-			if endpoints != nil && !slices.Contains(endpoints, pathMessages) && !slices.Contains(endpoints, path) &&
-				hasAny(endpoints, pathResp, pathChat) {
-				return fmt.Sprintf("Mapped model %s requires translation: the gateway declares "+
-					"a non-Messages endpoint only. This native edge cannot prepare "+
-					"its adapter; use a translation-capable route for this map.", pyRepr(model))
-			}
-		}
-		return ""
+		return r.nativeMapRefusal(model, key, requested, path)
 	}
-	r.knownMu.Lock()
-	known := r.known[model]
-	r.knownMu.Unlock()
-	if known {
+	if r.knowsModel(model) {
 		return ""
 	}
 	if r.guarded {
@@ -470,35 +466,87 @@ func (r *ModelRoutes) ensure(d *doc, key string, requested *string, path string)
 		return "Another model is being prepared; retry this request."
 	}
 	defer func() { <-r.lock }()
-	r.knownMu.Lock()
-	known = r.known[model]
-	r.knownMu.Unlock()
-	if known {
+	if r.knowsModel(model) {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
 	defer cancel()
 	if r.ensureFn != nil {
-		err := r.ensureFn(ctx, model)
-		if ctx.Err() != nil {
-			return fmt.Sprintf("Could not prepare model %s within the compatibility deadline.", pyRepr(model))
-		}
-		if err != nil {
-			if cause := strings.TrimSpace(err.Error()); cause != "" {
-				return fmt.Sprintf("Model %s could not be prepared; check gateway availability and adapter compatibility: %s",
-					pyRepr(model), cause)
-			}
-			return fmt.Sprintf("Model %s could not be prepared; check gateway availability and adapter compatibility.", pyRepr(model))
-		}
-		r.knownMu.Lock()
-		r.known[model] = true
-		r.knownMu.Unlock()
+		return r.prepareWithFn(ctx, model)
+	}
+	return r.runAdapter(ctx, model)
+}
+
+// nativeMapRefusal is the check for a request fronted straight onto the
+// gateway: a mapped target the gateway declares on a non-Messages endpoint
+// only cannot be forwarded natively.
+func (r *ModelRoutes) nativeMapRefusal(model, key string, requested *string, path string) string {
+	// Same rule as resolve: one key, the wire id. A suffixed key decides
+	// nothing, so this request must not count as mapped either.
+	base := ""
+	if requested != nil {
+		base = modelid.TrimWindowMarker(*requested)
+	}
+	if _, mapped := r.modelMap[base]; requested == nil || !mapped {
 		return ""
 	}
+	r.catalogue.served(key, model)
+	endpoints := r.catalogue.declared(model)
+	if endpoints != nil && !slices.Contains(endpoints, pathMessages) && !slices.Contains(endpoints, path) &&
+		hasAny(endpoints, pathResp, pathChat) {
+		return fmt.Sprintf("Mapped model %s requires translation: the gateway declares "+
+			"a non-Messages endpoint only. This native edge cannot prepare "+
+			"its adapter; use a translation-capable route for this map.", pyRepr(model))
+	}
+	return ""
+}
+
+func (r *ModelRoutes) knowsModel(model string) bool {
+	r.knownMu.Lock()
+	defer r.knownMu.Unlock()
+	return r.known[model]
+}
+
+func (r *ModelRoutes) markKnown(model string) {
+	r.knownMu.Lock()
+	r.known[model] = true
+	r.knownMu.Unlock()
+}
+
+// deadlineRefusal says preparation ran out of the compatibility deadline.
+func deadlineRefusal(model string) string {
+	return fmt.Sprintf("Could not prepare model %s within the compatibility deadline.", pyRepr(model))
+}
+
+// prepareRefusal reports a preparation that failed, with the adapter's or
+// callback's own cause when it gave one.
+func prepareRefusal(model, cause string) string {
+	if cause != "" {
+		return fmt.Sprintf("Model %s could not be prepared; check gateway availability and adapter compatibility: %s",
+			pyRepr(model), cause)
+	}
+	return fmt.Sprintf("Model %s could not be prepared; check gateway availability and adapter compatibility.", pyRepr(model))
+}
+
+// prepareWithFn prepares model through the injected preparation callback.
+func (r *ModelRoutes) prepareWithFn(ctx context.Context, model string) string {
+	err := r.ensureFn(ctx, model)
+	if ctx.Err() != nil {
+		return deadlineRefusal(model)
+	}
+	if err != nil {
+		return prepareRefusal(model, strings.TrimSpace(err.Error()))
+	}
+	r.markKnown(model)
+	return ""
+}
+
+// adapterGone names why this session's adapter can no longer run, or "".
+func (r *ModelRoutes) adapterGone(model string) string {
 	// The adapter path is named by this session's route spec, so a ccmorph
 	// update that deletes it (the v0.3.0 upgrade removed the pre-Go-port
-	// Python adapter that way, #52) turns every later /model into the refusal
-	// below about gateway availability — naming neither the update that caused
+	// Python adapter that way, #52) turns every later /model into a refusal
+	// about gateway availability — naming neither the update that caused
 	// it nor the restart that fixes it. Say what actually happened instead.
 	if !paths.Exists(r.adapter) {
 		return fmt.Sprintf("Model %s could not be prepared: the adapter this session "+
@@ -508,13 +556,21 @@ func (r *ModelRoutes) ensure(d *doc, key string, requested *string, path string)
 	}
 	// A stable path (a Homebrew symlink, or a binary replaced in place) still
 	// exists after an upgrade but resolves to a different file: the command
-	// below would run the new binary through this session's old route.
+	// runAdapter runs would take the new binary through this session's old route.
 	resolved, info := adapterIdentity(r.adapter)
 	if r.adapterInfo != nil && !(resolved == r.adapterResolved && os.SameFile(r.adapterInfo, info)) {
 		return fmt.Sprintf("Model %s could not be prepared: the adapter this session "+
 			"started with (%s) now resolves to a different binary — a ccmorph update "+
 			"replaced the install underneath this session. Restart the session to "+
 			"switch models.", pyRepr(model), r.adapter)
+	}
+	return ""
+}
+
+// runAdapter prepares model by running this session's adapter command.
+func (r *ModelRoutes) runAdapter(ctx context.Context, model string) string {
+	if gone := r.adapterGone(model); gone != "" {
+		return gone
 	}
 	args := append(slices.Clone(r.command[1:]), "--model", model)
 	var stderr boundedStderr
@@ -529,18 +585,12 @@ func (r *ModelRoutes) ensure(d *doc, key string, requested *string, path string)
 		err = nil
 	}
 	if ctx.Err() != nil || (err != nil && !isExit(err)) {
-		return fmt.Sprintf("Could not prepare model %s within the compatibility deadline.", pyRepr(model))
+		return deadlineRefusal(model)
 	}
 	if err != nil {
-		if cause := strings.TrimSpace(stderr.String()); cause != "" {
-			return fmt.Sprintf("Model %s could not be prepared; check gateway availability and adapter compatibility: %s",
-				pyRepr(model), cause)
-		}
-		return fmt.Sprintf("Model %s could not be prepared; check gateway availability and adapter compatibility.", pyRepr(model))
+		return prepareRefusal(model, strings.TrimSpace(stderr.String()))
 	}
-	r.knownMu.Lock()
-	r.known[model] = true
-	r.knownMu.Unlock()
+	r.markKnown(model)
 	return ""
 }
 

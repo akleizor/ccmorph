@@ -35,67 +35,66 @@ func SeedTrust(accountDir, folder string) error {
 		return err
 	}
 	cfg := newLogicalPath(accountDir).join(".claude.json").String()
-
-	top := ordjson.New()
-	mode := PrivateFileMode
-
-	f, info, err := paths.OpenRegular(cfg)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-	} else {
-		var buf bytes.Buffer
-		if sz := info.Size(); sz > 0 {
-			buf.Grow(int(sz) + 64)
-		}
-		_, readErr := buf.ReadFrom(f)
-		_ = f.Close()
-		if readErr != nil {
-			return nil
-		}
-		parsed, parseErr := ordjson.Parse(buf.Bytes())
-		if parseErr != nil {
-			return nil
-		}
-		obj, ok := parsed.(*ordjson.Obj)
-		if !ok || obj == nil {
-			return nil
-		}
-		top = obj
-		if perm := info.Mode().Perm() & PrivateFileMode; perm != 0 {
-			mode = perm
-		}
+	top, mode, ok := readTrustConfig(cfg)
+	if !ok {
+		return nil
 	}
-
-	var projects *ordjson.Obj
-	if rawProjects, ok := top.Get("projects"); ok {
-		obj, ok := rawProjects.(*ordjson.Obj)
-		if !ok || obj == nil {
-			return nil
-		}
-		projects = obj
-	} else {
-		projects = ordjson.New()
-		top.Set("projects", projects)
+	projects, ok := ensureObjectField(top, "projects")
+	if !ok {
+		return nil
 	}
-
-	var entry *ordjson.Obj
-	if rawEntry, ok := projects.Get(resolvedFolder); ok {
-		obj, ok := rawEntry.(*ordjson.Obj)
-		if !ok || obj == nil {
-			return nil
-		}
-		entry = obj
-	} else {
-		entry = ordjson.New()
-		projects.Set(resolvedFolder, entry)
+	entry, ok := ensureObjectField(projects, resolvedFolder)
+	if !ok {
+		return nil
 	}
-
 	if rawTrusted, ok := entry.Get("hasTrustDialogAccepted"); ok && ordjson.Truthy(rawTrusted) {
 		return nil
 	}
-
 	entry.Set("hasTrustDialogAccepted", true)
 	return AtomicWrite(cfg, ordjson.Marshal(top, true), AtomicWriteOptions{Mode: mode})
+}
+
+func readTrustConfig(cfg string) (*ordjson.Obj, os.FileMode, bool) {
+	f, info, err := paths.OpenRegular(cfg)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ordjson.New(), PrivateFileMode, true
+		}
+		return nil, 0, false
+	}
+	var buf bytes.Buffer
+	if sz := info.Size(); sz > 0 {
+		buf.Grow(int(sz) + 64)
+	}
+	_, readErr := buf.ReadFrom(f)
+	_ = f.Close()
+	if readErr != nil {
+		return nil, 0, false
+	}
+	parsed, parseErr := ordjson.Parse(buf.Bytes())
+	if parseErr != nil {
+		return nil, 0, false
+	}
+	obj, ok := parsed.(*ordjson.Obj)
+	if !ok || obj == nil {
+		return nil, 0, false
+	}
+	mode := PrivateFileMode
+	if perm := info.Mode().Perm() & PrivateFileMode; perm != 0 {
+		mode = perm
+	}
+	return obj, mode, true
+}
+
+func ensureObjectField(parent *ordjson.Obj, key string) (*ordjson.Obj, bool) {
+	if raw, ok := parent.Get(key); ok {
+		obj, ok := raw.(*ordjson.Obj)
+		if !ok || obj == nil {
+			return nil, false
+		}
+		return obj, true
+	}
+	obj := ordjson.New()
+	parent.Set(key, obj)
+	return obj, true
 }

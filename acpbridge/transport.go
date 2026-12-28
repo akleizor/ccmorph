@@ -450,37 +450,7 @@ func (c *acpClient) handleStdoutLine(line []byte) {
 		return
 	}
 	if msg.Method == "session/update" {
-		var up struct {
-			SessionID string `json:"sessionId"`
-			Update    struct {
-				SessionUpdate string `json:"sessionUpdate"`
-				Used, Size    int
-				Content       struct{ Type, Text string } `json:"content"`
-			} `json:"update"`
-		}
-		if json.Unmarshal(msg.Params, &up) != nil {
-			return
-		}
-		c.mu.Lock()
-		q := c.queues[up.SessionID]
-		c.mu.Unlock()
-		if q == nil {
-			return
-		}
-		switch up.Update.SessionUpdate {
-		case "agent_thought_chunk":
-			if up.Update.Content.Type == "text" && up.Update.Content.Text != "" {
-				q.push(acpEvent{kind: evThought, text: up.Update.Content.Text})
-			}
-		case "agent_message_chunk":
-			if up.Update.Content.Type == "text" && up.Update.Content.Text != "" {
-				q.push(acpEvent{kind: evDelta, text: up.Update.Content.Text})
-			}
-		case "usage_update":
-			if up.Update.Used > 0 || up.Update.Size > 0 {
-				q.push(acpEvent{kind: evUsage, used: up.Update.Used, size: up.Update.Size})
-			}
-		}
+		c.handleSessionUpdate(msg.Params)
 		return
 	}
 	if rawJSONSet(msg.ID) && (len(msg.Result) > 0 || msg.Error != nil) {
@@ -498,6 +468,40 @@ func (c *acpClient) handleStdoutLine(line []byte) {
 				rpcErr = msg.Error
 			}
 			ch <- acpRPCResult{result: msg.Result, err: rpcErr}
+		}
+	}
+}
+
+func (c *acpClient) handleSessionUpdate(params json.RawMessage) {
+	var up struct {
+		SessionID string `json:"sessionId"`
+		Update    struct {
+			SessionUpdate string `json:"sessionUpdate"`
+			Used, Size    int
+			Content       struct{ Type, Text string } `json:"content"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(params, &up) != nil {
+		return
+	}
+	c.mu.Lock()
+	q := c.queues[up.SessionID]
+	c.mu.Unlock()
+	if q == nil {
+		return
+	}
+	switch up.Update.SessionUpdate {
+	case "agent_thought_chunk":
+		if up.Update.Content.Type == "text" && up.Update.Content.Text != "" {
+			q.push(acpEvent{kind: evThought, text: up.Update.Content.Text})
+		}
+	case "agent_message_chunk":
+		if up.Update.Content.Type == "text" && up.Update.Content.Text != "" {
+			q.push(acpEvent{kind: evDelta, text: up.Update.Content.Text})
+		}
+	case "usage_update":
+		if up.Update.Used > 0 || up.Update.Size > 0 {
+			q.push(acpEvent{kind: evUsage, used: up.Update.Used, size: up.Update.Size})
 		}
 	}
 }
@@ -552,17 +556,7 @@ func (c *acpClient) roundTrip(ctx context.Context, method string, params any, se
 	c.mu.Unlock()
 
 	unregister := func() {
-		if q == nil {
-			return
-		}
-		if sessionID != "" {
-			c.mu.Lock()
-			if c.queues[sessionID] == q {
-				delete(c.queues, sessionID)
-			}
-			c.mu.Unlock()
-		}
-		q.close()
+		c.unregisterQueue(sessionID, q)
 	}
 	keepPending := false
 	defer func() {
@@ -574,18 +568,8 @@ func (c *acpClient) roundTrip(ctx context.Context, method string, params any, se
 		}
 	}()
 
-	if writeFailed, err := c.send(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
-		if !writeFailed {
-			return nil, err
-		}
-		writeErr := fmt.Errorf("%w: write acp %s: %v", errACPWorkerGone, method, err)
-		if ctx.Err() != nil {
-			writeErr = fmt.Errorf("%w: %w", errACPCancelHung, ctx.Err())
-		} else if msg := c.waitStderr(); msg != "" {
-			writeErr = fmt.Errorf("%w: %s", errACPWorkerGone, msg)
-		}
-		c.markDead(writeErr)
-		return nil, writeErr
+	if err := c.sendRequest(ctx, id, method, params); err != nil {
+		return nil, err
 	}
 
 	var notify <-chan struct{}
@@ -621,6 +605,37 @@ func (c *acpClient) roundTrip(ctx context.Context, method string, params any, se
 			return nil, ctx.Err()
 		}
 	}
+}
+
+func (c *acpClient) unregisterQueue(sessionID string, q *eventQueue) {
+	if q == nil {
+		return
+	}
+	if sessionID != "" {
+		c.mu.Lock()
+		if c.queues[sessionID] == q {
+			delete(c.queues, sessionID)
+		}
+		c.mu.Unlock()
+	}
+	q.close()
+}
+
+func (c *acpClient) sendRequest(ctx context.Context, id int, method string, params any) error {
+	if writeFailed, err := c.send(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
+		if !writeFailed {
+			return err
+		}
+		writeErr := fmt.Errorf("%w: write acp %s: %v", errACPWorkerGone, method, err)
+		if ctx.Err() != nil {
+			writeErr = fmt.Errorf("%w: %w", errACPCancelHung, ctx.Err())
+		} else if msg := c.waitStderr(); msg != "" {
+			writeErr = fmt.Errorf("%w: %s", errACPWorkerGone, msg)
+		}
+		c.markDead(writeErr)
+		return writeErr
+	}
+	return nil
 }
 
 func (c *acpClient) cancelPrompt(ctx context.Context, sessionID string, id int, ch <-chan acpRPCResult) (bool, error) {

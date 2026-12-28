@@ -119,6 +119,26 @@ func inventory(c Config, r Request, now time.Time) (snapshot, error) {
 	return inventoryContext(context.Background(), c, r, now)
 }
 
+func enrichBudgetEntry(name string, f map[string]string, e *quota.Entry, now time.Time, monthSpends *map[string]float64, loaded *bool) {
+	if e.Spend == nil && e.Error == "" {
+		if lim, err := strconv.ParseFloat(f["monthly_budget_usd"], 64); err == nil && lim > 0 {
+			if !*loaded {
+				*monthSpends, _ = readMonthSpends()
+				*loaded = true
+			}
+			if spent := (*monthSpends)[name]; spent > 0 {
+				e.Spend = &quota.Spend{MonthUSD: spent, BudgetUSD: &lim}
+			}
+		}
+	}
+	if v := e.Spend; v != nil && v.BudgetUSD != nil && *v.BudgetUSD > 0 && !v.AllUnpriced() && v.UnreadableReceipts == 0 && !v.NoReceiptsYet {
+		start := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+		end := start.AddDate(0, 1, 0)
+		reset, used := end.Unix(), v.MonthUSD / *v.BudgetUSD
+		e.Windows = append(e.Windows, quota.Window{ID: "month", Used: &used, ResetsAt: &reset, DurationSeconds: end.Sub(start).Seconds()})
+	}
+}
+
 func inventoryContext(ctx context.Context, c Config, r Request, now time.Time) (snapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return snapshot{}, err
@@ -153,23 +173,7 @@ func inventoryContext(ctx context.Context, c Config, r Request, now time.Time) (
 			continue
 		}
 		e := s.entries[name]
-		if e.Spend == nil && e.Error == "" {
-			if lim, err := strconv.ParseFloat(f["monthly_budget_usd"], 64); err == nil && lim > 0 {
-				if !monthSpendsLoaded {
-					monthSpends, _ = readMonthSpends()
-					monthSpendsLoaded = true
-				}
-				if spent := monthSpends[name]; spent > 0 {
-					e.Spend = &quota.Spend{MonthUSD: spent, BudgetUSD: &lim}
-				}
-			}
-		}
-		if v := e.Spend; v != nil && v.BudgetUSD != nil && *v.BudgetUSD > 0 && !v.AllUnpriced() && v.UnreadableReceipts == 0 && !v.NoReceiptsYet {
-			start := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
-			end := start.AddDate(0, 1, 0)
-			reset, used := end.Unix(), v.MonthUSD / *v.BudgetUSD
-			e.Windows = append(e.Windows, quota.Window{ID: "month", Used: &used, ResetsAt: &reset, DurationSeconds: end.Sub(start).Seconds()})
-		}
+		enrichBudgetEntry(name, f, &e, now, &monthSpends, &monthSpendsLoaded)
 		s.entries[name] = e
 		for _, o := range served(name, f, r, e) {
 			o.Class = servedClass(c.Profiles[name].Class, f)
@@ -179,6 +183,41 @@ func inventoryContext(ctx context.Context, c Config, r Request, now time.Time) (
 		}
 	}
 	return s, nil
+}
+
+func addProviderWindowModels(f map[string]string, e quota.Entry, add func(string, string)) {
+	if f["type"] != "provider" || e.Stale || e.Error != "" {
+		return
+	}
+	for _, w := range e.Windows {
+		if w.DisplayOnly {
+			continue
+		}
+		for _, m := range w.Models {
+			add(m, "")
+		}
+	}
+}
+
+func edgeTiersFor(name string, r Request, mapping map[string]string) (map[string]string, map[string]string) {
+	if !r.edge {
+		return nil, mapping
+	}
+	bridge := filepath.Join(paths.ProfileRoot(), "profiles", ".rc-bridge")
+	port, _ := util.LoopbackProxyPort()
+	if name == agentproxy.EdgeRoute(bridge, port) {
+		if t, mm, ok := agentproxy.EdgeRouteTiers(bridge, port); ok {
+			return t, mm
+		}
+	} else if name == filepath.Base(os.Getenv("CLAUDE_CONFIG_DIR")) {
+		return agentproxy.AccountTiers(bridge), mapping
+	}
+	return nil, mapping
+}
+
+func isFirstParty(f map[string]string) bool {
+	return f["type"] == "sub" || f["type"] == "token" ||
+		f["type"] == "apikey" && cmp.Or(f["base_url"], f["env.ANTHROPIC_BASE_URL"], "https://api.anthropic.com") == "https://api.anthropic.com"
 }
 
 func served(name string, f map[string]string, r Request, e quota.Entry) []Option {
@@ -197,30 +236,11 @@ func served(name string, f map[string]string, r Request, e quota.Entry) []Option
 		add(m, "")
 	}
 	add(cmp.Or(f["env.ANTHROPIC_MODEL"], f["model"]), "")
-	if f["type"] == "provider" && !e.Stale && e.Error == "" {
-		for _, w := range e.Windows {
-			if !w.DisplayOnly {
-				for _, m := range w.Models {
-					add(m, "")
-				}
-			}
-		}
-	}
+	addProviderWindowModels(f, e, add)
 	var mapping map[string]string
 	_ = json.Unmarshal([]byte(f["model_map"]), &mapping)
-	first := f["type"] == "sub" || f["type"] == "token" || f["type"] == "apikey" && cmp.Or(f["base_url"], f["env.ANTHROPIC_BASE_URL"], "https://api.anthropic.com") == "https://api.anthropic.com"
-	var held map[string]string
-	if r.edge {
-		bridge := filepath.Join(paths.ProfileRoot(), "profiles", ".rc-bridge")
-		port, _ := util.LoopbackProxyPort()
-		if name == agentproxy.EdgeRoute(bridge, port) {
-			if t, mm, ok := agentproxy.EdgeRouteTiers(bridge, port); ok {
-				held, mapping = t, mm
-			}
-		} else if name == filepath.Base(os.Getenv("CLAUDE_CONFIG_DIR")) {
-			held = agentproxy.AccountTiers(bridge)
-		}
-	}
+	first := isFirstParty(f)
+	held, mapping := edgeTiersFor(name, r, mapping)
 	for _, a := range modelid.TierWords {
 		key := modelid.TierEnvKey(a)
 		id := cmp.Or(held[a], f["env."+key])

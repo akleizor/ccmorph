@@ -386,3 +386,150 @@ func TestNoUsableKnobLeavesTheEnvironmentItsOwnResolution(t *testing.T) {
 		}
 	}
 }
+
+func TestIsFirstPartyHost(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		host string
+		want bool
+	}{
+		{"api.anthropic.com", true},
+		{"API.ANTHROPIC.COM", true},
+		{"api.anthropic.com.", true},
+		{"evil.api.anthropic.com", false},
+		{"example.com", false},
+		{"", false},
+	} {
+		if got := IsFirstPartyHost(tc.host); got != tc.want {
+			t.Errorf("IsFirstPartyHost(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+}
+
+func TestParseRecoveryEdges(t *testing.T) {
+	t.Parallel()
+
+	// Non-http(s) scheme is not recovered.
+	if got := Parse("socks5://alice:p^ss@proxy:1080"); got != nil {
+		t.Fatalf("Parse(socks5 pasted userinfo) = %v, want nil", got)
+	}
+	// User-only userinfo (no colon) with unparseable character recovers username.
+	got := Parse("http://al^ce%2F%2b%3A@proxy:3128")
+	if got == nil || got.User == nil || got.User.Username() != "al^ce/+:" {
+		t.Fatalf("Parse(user-only) = %v, want username %q", got, "al^ce/+:")
+	}
+	if _, hasPass := got.User.Password(); hasPass {
+		t.Fatalf("Parse(user-only) unexpectedly set a password")
+	}
+}
+
+func TestNilAndSchemeEdgeCases(t *testing.T) {
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	via := urlOf(t, "http://bridge.test:3128")
+	if got, err := Proxy(via, nil); got != nil || err != nil {
+		t.Errorf("Proxy(via, nil) = (%v, %v), want (nil, nil)", got, err)
+	}
+	if got, err := Proxy(via, &http.Request{}); got != nil || err != nil {
+		t.Errorf("Proxy(via, empty req) = (%v, %v), want (nil, nil)", got, err)
+	}
+	if got, err := Env(nil); got != nil || err != nil {
+		t.Errorf("Env(nil) = (%v, %v), want (nil, nil)", got, err)
+	}
+	if got, err := EnvProxy(nil); got != nil || err != nil {
+		t.Errorf("EnvProxy(nil) = (%v, %v), want (nil, nil)", got, err)
+	}
+	if got, err := EnvProxy(&http.Request{}); got != nil || err != nil {
+		t.Errorf("EnvProxy(empty req) = (%v, %v), want (nil, nil)", got, err)
+	}
+	if Loopback(nil) {
+		t.Error("Loopback(nil) = true, want false")
+	}
+	if !Loopback(urlOf(t, "http://LOCALHOST.:4000/v1")) {
+		t.Error("Loopback(LOCALHOST.) = false, want true")
+	}
+	if Exempt(nil) {
+		t.Error("Exempt(nil) = true, want false")
+	}
+	if Exempt(urlOf(t, "ftp://127.0.0.1/file")) {
+		t.Error("Exempt(ftp) = true, want false")
+	}
+	if !Exempt(urlOf(t, "HTTP://127.0.0.1:4000/v1")) {
+		t.Error("Exempt(uppercase HTTP loopback) = false, want true")
+	}
+}
+
+func TestHTTPSProxyAndResolve(t *testing.T) {
+	t.Parallel()
+
+	mapGet := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	if got := HTTPSProxy(mapGet(map[string]string{"HTTPS_PROXY": "http://upper:3128", "https_proxy": "http://lower:3128"})); got == nil || got.String() != "http://upper:3128" {
+		t.Errorf("HTTPSProxy precedence = %v, want http://upper:3128", got)
+	}
+	if got := HTTPSProxy(mapGet(map[string]string{"https_proxy": "http://lower:3128"})); got == nil || got.String() != "http://lower:3128" {
+		t.Errorf("HTTPSProxy lowercase = %v, want http://lower:3128", got)
+	}
+	if got := HTTPSProxy(mapGet(nil)); got != nil {
+		t.Errorf("HTTPSProxy empty = %v, want nil", got)
+	}
+
+	via := urlOf(t, "http://bridge.test:3128")
+	remote := urlOf(t, "https://gateway.lan/v1/messages")
+	loop := urlOf(t, "http://127.0.0.1:4000/v1/messages")
+
+	for _, tc := range []struct {
+		name string
+		via  *url.URL
+		env  map[string]string
+		u    *url.URL
+		want string
+	}{
+		{"nil url", via, nil, nil, ""},
+		{"explicit via overrides NO_PROXY star", via, map[string]string{"NO_PROXY": "*"}, remote, "http://bridge.test:3128"},
+		{"explicit via keeps loopback direct", via, nil, loop, ""},
+		{"ambient loopback direct", nil, map[string]string{"HTTP_PROXY": "http://amb:3128"}, loop, ""},
+		{"ambient HTTPS_PROXY", nil, map[string]string{"HTTPS_PROXY": "http://amb:3128"}, remote, "http://amb:3128"},
+		{"ambient NO_PROXY blocks HTTPS_PROXY and ALL_PROXY", nil, map[string]string{"HTTPS_PROXY": "http://amb:3128", "ALL_PROXY": "http://all:3128", "NO_PROXY": "gateway.lan"}, remote, ""},
+		{"ambient ALL_PROXY fallback", nil, map[string]string{"ALL_PROXY": "http://all:3128"}, remote, "http://all:3128"},
+		{"ambient lowercase all_proxy fallback", nil, map[string]string{"all_proxy": "http://all-low:3128"}, remote, "http://all-low:3128"},
+		{"ambient no proxy", nil, nil, remote, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Resolve(tc.via, mapGet(tc.env), tc.u)
+			if err != nil {
+				t.Fatalf("Resolve error: %v", err)
+			}
+			gotStr := ""
+			if got != nil {
+				gotStr = got.String()
+			}
+			if gotStr != tc.want {
+				t.Errorf("Resolve = %q, want %q", gotStr, tc.want)
+			}
+		})
+	}
+}
+
+func TestExemptURL(t *testing.T) {
+	t.Setenv("NO_PROXY", "exempt.lan")
+	t.Setenv("no_proxy", "")
+
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"http://127.0.0.1:4000/v1", true},
+		{"https://exempt.lan/v1", true},
+		{"https://other.lan/v1", false},
+		{"://bad", false},
+		{"ftp://127.0.0.1/v1", false},
+	} {
+		if got := ExemptURL(tc.raw); got != tc.want {
+			t.Errorf("ExemptURL(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}

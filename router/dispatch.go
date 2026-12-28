@@ -175,6 +175,84 @@ var dispatchContext = func(deadline time.Time) (context.Context, context.CancelF
 	return context.WithDeadline(context.Background(), deadline)
 }
 
+func dispatchEnv(task, id string, budget float64, stderr io.Writer) ([]string, int) {
+	env := append(os.Environ(), WorkerEnv+"=1", "CCMORPH_TASK="+cmp.Or(task, id), fmt.Sprintf("CCMORPH_BUDGET_USD=%g", budget))
+	if budget <= 0 {
+		return env, 0
+	}
+	spent, err := quota.TaskSpendUSD(task)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return nil, 1
+	}
+	if spent >= budget {
+		fmt.Fprintln(stderr, "budget_exceeded")
+		return nil, 20
+	}
+	return append(env, fmt.Sprintf("CCMORPH_BUDGET_REMAINING_USD=%g", budget-spent)), 0
+}
+
+func parseStreamOutput(raw []byte) (result streamEvent, final []byte, active bool) {
+	for line := range bytes.Lines(raw) {
+		var ev streamEvent
+		if json.Unmarshal(line, &ev) != nil {
+			active = true
+			continue
+		}
+		if ev.Type == "result" {
+			result, final = ev, line
+		}
+		if ev.Type == "assistant" && ev.Message.Model != util.SyntheticModel || slices.ContainsFunc(ev.Message.Content, func(b struct{ Type string }) bool { return b.Type == "tool_use" }) {
+			active = true
+		}
+	}
+	return result, final, active
+}
+
+func recordDispatchFailure(ctx context.Context, v *outcome, cmd *exec.Cmd, raw []byte, logText string, result streamEvent, active bool) {
+	v.Failure = failure(logText, result.Result, fmt.Sprint(result.Error))
+	if ctx.Err() != nil {
+		v.Failure = "aborted"
+	}
+	prelaunch := !active && len(bytes.TrimSpace(raw)) == 0 && (cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == util.RCGatewayDown || prelaunchErr.MatchString(logText))
+	if prelaunch {
+		v.provider = true
+		if v.Failure == "request" {
+			v.Failure = "transient"
+		}
+	}
+	v.Preflight = prelaunch || !active && result.Turns != nil && *result.Turns == 0 && result.Usage != nil && v.usage == (usage{})
+}
+
+func shouldRetryDispatch(v outcome, attempt int, fullPin bool) bool {
+	return v.Preflight && attempt < 3 && !fullPin &&
+		slices.Contains([]string{"quota", "auth", "balance", "model", "effort", "transient"}, v.Failure)
+}
+
+func emitDispatchResult(out, stderr io.Writer, format string, raw, final, logBytes []byte, result streamEvent, v outcome, cmd *exec.Cmd, runErr error) int {
+	stderr.Write(logBytes)
+	switch {
+	case format == "stream-json" || final == nil:
+		out.Write(raw)
+	case format == "json":
+		out.Write(final)
+	default:
+		fmt.Fprintln(out, result.Result)
+	}
+	switch {
+	case v.Failure == "budget_exceeded":
+		return 20
+	case v.Failure == "refused":
+		return 21
+	case runErr != nil && cmd.ProcessState != nil:
+		return cmd.ProcessState.ExitCode()
+	case runErr != nil || result.IsError:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func Dispatch(c Config, j job, out, stderr io.Writer) int {
 	cwd, args, format, task, budget, err := prepareJob(j)
 	if err != nil {
@@ -206,18 +284,9 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 			return 124
 		}
 		o := d.Pick
-		env := append(os.Environ(), WorkerEnv+"=1", "CCMORPH_TASK="+cmp.Or(task, id), fmt.Sprintf("CCMORPH_BUDGET_USD=%g", budget))
-		if budget > 0 {
-			spent, err := quota.TaskSpendUSD(task)
-			if err != nil {
-				fmt.Fprintln(stderr, err)
-				return 1
-			}
-			if spent >= budget {
-				fmt.Fprintln(stderr, "budget_exceeded")
-				return 20
-			}
-			env = append(env, fmt.Sprintf("CCMORPH_BUDGET_REMAINING_USD=%g", budget-spent))
+		env, code := dispatchEnv(task, id, budget, stderr)
+		if code != 0 {
+			return code
 		}
 		if ctx.Err() != nil {
 			return 124
@@ -229,39 +298,13 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 		cmd.Env, cmd.Dir, cmd.Stdin, cmd.Stderr = env, cwd, strings.NewReader(j.prompt), &log
 		v := d.start(id, attempt)
 		raw, runErr := cmd.Output()
-		var result streamEvent
-		var final []byte
-		active := false
-		for line := range bytes.Lines(raw) {
-			var ev streamEvent
-			if json.Unmarshal(line, &ev) != nil {
-				active = true
-				continue
-			}
-			if ev.Type == "result" {
-				result, final = ev, line
-			}
-			if ev.Type == "assistant" && ev.Message.Model != util.SyntheticModel || slices.ContainsFunc(ev.Message.Content, func(b struct{ Type string }) bool { return b.Type == "tool_use" }) {
-				active = true
-			}
-		}
+		result, final, active := parseStreamOutput(raw)
 		if result.Usage != nil {
 			v.usage = *result.Usage
 		}
 		v.End = time.Now().Unix()
 		if runErr != nil || result.IsError {
-			v.Failure = failure(log.String(), result.Result, fmt.Sprint(result.Error))
-			if ctx.Err() != nil {
-				v.Failure = "aborted"
-			}
-			prelaunch := !active && len(bytes.TrimSpace(raw)) == 0 && (cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == util.RCGatewayDown || prelaunchErr.MatchString(log.String()))
-			if prelaunch {
-				v.provider = true
-				if v.Failure == "request" {
-					v.Failure = "transient"
-				}
-			}
-			v.Preflight = prelaunch || !active && result.Turns != nil && *result.Turns == 0 && result.Usage != nil && v.usage == (usage{})
+			recordDispatchFailure(ctx, &v, cmd, raw, log.String(), result, active)
 		}
 		if err := changeState(v.End, v.settle); err != nil {
 			fmt.Fprintln(stderr, err)
@@ -269,7 +312,7 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 		if ctx.Err() != nil {
 			return 124
 		}
-		if v.Preflight && attempt < 3 && !j.fullPin && slices.Contains([]string{"quota", "auth", "balance", "model", "effort", "transient"}, v.Failure) {
+		if shouldRetryDispatch(v, attempt, j.fullPin) {
 			j.exclude[o.key()] = true
 			j.maxTier = cmp.Or(o.Tier, j.tier, "top")
 			if level(j.tier) > level(j.maxTier) {
@@ -278,26 +321,6 @@ func Dispatch(c Config, j job, out, stderr io.Writer) int {
 			}
 			continue
 		}
-		stderr.Write(log.Bytes())
-		switch {
-		case format == "stream-json" || final == nil:
-			out.Write(raw)
-		case format == "json":
-			out.Write(final)
-		default:
-			fmt.Fprintln(out, result.Result)
-		}
-		switch {
-		case v.Failure == "budget_exceeded":
-			return 20
-		case v.Failure == "refused":
-			return 21
-		case runErr != nil && cmd.ProcessState != nil:
-			return cmd.ProcessState.ExitCode()
-		case runErr != nil || result.IsError:
-			return 1
-		default:
-			return 0
-		}
+		return emitDispatchResult(out, stderr, format, raw, final, log.Bytes(), result, v, cmd, runErr)
 	}
 }

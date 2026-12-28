@@ -238,8 +238,11 @@ windows and probing, switching, and profile state.
 
 | Doc | Covers |
 |---|---|
+| [INTENT.md](INTENT.md) | Enduring promises to users and their verification Checks |
 | [docs/guide.md](docs/guide.md) | Full usage and configuration reference |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How sessions reach a backend, and why |
+| [docs/BRIDGE_CONTRACT.md](docs/BRIDGE_CONTRACT.md) | External bridge driver contract (version 1) |
+| [docs/adr/](docs/adr/0001-leaf-packages-own-shared-rules.md) | Architecture Decision Records |
 | [.github/SECURITY.md](.github/SECURITY.md) | Where credentials live and what protects them |
 | [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
 | [addons/remote-control/README.md](addons/remote-control/README.md) | Remote Control bridge add-on |

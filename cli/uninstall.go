@@ -73,13 +73,13 @@ func resolveUninstallContext(opts installArgs) (*uninstallContext, error) {
 	}
 	home := paths.Home()
 	homeResolved := uninstallPhysicalAbs(home)
-	claudeRoot := installJoin(home, ".claude")
+	claudeRoot := paths.ClaudeHomeFor(home)
 	stateRoot := paths.ProfileRootSpelling()
 	configResolved := uninstallPhysicalAbs(configRoot)
 	stateResolved := uninstallPhysicalAbs(stateRoot)
 	return &uninstallContext{
 		opts: opts, home: home, homeResolved: homeResolved, claudeRoot: claudeRoot,
-		claudeResolved:  uninstallPhysicalAbs(installJoin(homeResolved, ".claude")),
+		claudeResolved:  uninstallPhysicalAbs(paths.ClaudeHomeFor(homeResolved)),
 		pluginsResolved: uninstallPhysicalAbs(installJoin(claudeRoot, "plugins")),
 		configRoot:      configRoot, configResolved: configResolved, binRoot: binRoot,
 		stateRoot: stateRoot, stateResolved: stateResolved, usageRoot: paths.StateDirSpelling(),

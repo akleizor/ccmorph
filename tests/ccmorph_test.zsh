@@ -4985,11 +4985,16 @@ test_hop_falls_back_when_the_target_cannot_serve_the_model() {
   export CCMORPH_RELAY_ID="$relay_id"
   mkdir -p "$HOME/.claude/projects/project"
 
-  local rc=0 actual
+  local rc=0 actual hop_out
   printf '%s\n' \
     '{"type":"assistant","isSidechain":false,"effort":"high","message":{"role":"assistant","model":"gpt-5.6-sol","content":[]}}' \
     > "$HOME/.claude/projects/project/unserved-session.jsonl"
-  hop_as_claude subacct >/dev/null || rc=1
+  hop_out="$(hop_as_claude subacct 2>&1)" || rc=1
+  if [[ "$hop_out" != *"gpt-5.6-sol"* || "$hop_out" != *"not served by"* || "$hop_out" != *"subacct"* || "$hop_out" != *"default model"* ]]; then
+    print -u2 -- \
+      "a hop dropping an unserved model must print the not-served fallback notice (INTENT.md promise 2)\n  output: ${(qqq)hop_out}"
+    rc=1
+  fi
   actual="$(<"$HOME/.config/ccmorph/.reswitch.$relay_id")"
   if [[ "$actual" != $'profile=subacct\nsession=unserved-session\neffort=high' ]]; then
     print -u2 -- \

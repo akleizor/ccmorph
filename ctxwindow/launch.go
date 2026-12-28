@@ -129,6 +129,81 @@ func collectSizes(results []sized, today string) (values map[string]int64, sourc
 	return values, sources, missed
 }
 
+func unsizedRows(rows []obj, fields map[string]string, discovered Discovered, today string) []obj {
+	known := discovered.Values
+	maps.Copy(known, ManualValues(fields))
+	excluded := excludedIDs(fields)
+	var todo []obj
+	for _, row := range rows {
+		id, _ := row["id"].(string)
+		if !ValidModel(id) || excluded[id] || RecentlyMissed(discovered.Misses[id], today) {
+			continue
+		}
+		// Launch filters listing IDs as served; manual globs also suppress fetches.
+		if _, covered := windowKey(known, id); !covered {
+			todo = append(todo, row)
+		}
+	}
+	return todo
+}
+
+func sizeRow(ctx context.Context, row obj, declared map[string]int64, cache *Cache, to time.Duration, isProvider bool, base, key string, op Opener) sized {
+	model, _ := row["id"].(string)
+	owner, _ := row["owned_by"].(string)
+	r := metadataSize(ctx, model, owner, declared, cache, to)
+	if r.value > 0 {
+		return r
+	}
+	// A provider bridge answers from the user's subscription, and a probe it
+	// accepts generates a reply: size such a model from metadata only.
+	switch {
+	case isProvider:
+		// No request may ask a bridge, so its catalogue-only lookup is the
+		// pass's verdict.
+		r.answered = true
+	case base != "" && key != "":
+		// The probe reports whether it got an answer at all: a request that
+		// timed out on its own deadline or was cancelled stated nothing and
+		// must not become a miss (#775).
+		r.value, r.answered = validationWindowFn(ctx, base, key, r.model, op, to)
+	}
+	// With no route there was nothing to ask, so there is no verdict: the
+	// model stays unsized and unrecorded for a launch that has a route.
+	return r
+}
+
+func sizeRowsParallel(ctx context.Context, rest []obj, declared map[string]int64, cache *Cache, to time.Duration, isProvider bool, base, key string, op Opener) []sized {
+	results := make([]sized, len(rest))
+	work := make(chan int, len(rest))
+	var wg sync.WaitGroup
+	for range min(sizingWorkers, len(rest)) {
+		wg.Go(func() {
+			for i := range work {
+				results[i] = sizeRow(ctx, rest[i], declared, cache, to, isProvider, base, key, op)
+			}
+		})
+	}
+	for i := range rest {
+		work <- i
+	}
+	close(work)
+	wg.Wait()
+	return results
+}
+
+func logSizedListing(log io.Writer, profile string, values map[string]int64, sources map[string]obj, missed map[string]string) {
+	for _, model := range slices.Sorted(maps.Keys(values)) {
+		note := ""
+		if _, tagged := sources[model]; tagged {
+			note = " (catalogue estimate)"
+		}
+		fmt.Fprintf(log, "sized %s:%s %d%s\n", profile, model, values[model], note)
+	}
+	for _, model := range slices.Sorted(maps.Keys(missed)) {
+		fmt.Fprintf(log, "no size for %s:%s; launch fallback applies\n", profile, model)
+	}
+}
+
 // SizeListing fills gaps in the already-fetched listing before launch. It logs
 // results and records a retry date only for completed lookups without a size.
 func SizeListing(ctx context.Context, log io.Writer, profile, body, base, key string, op Opener) int {
@@ -150,25 +225,9 @@ func SizeListing(ctx context.Context, log io.Writer, profile, body, base, key st
 	if serr != nil || snap == nil {
 		return 0
 	}
-	rows := ListingRows(data)
 	fields := snap.Fields
-	expected := snap.ID
-	discovered := ParseDiscovered(fields)
-	known := discovered.Values
-	maps.Copy(known, ManualValues(fields))
 	today := time.Now().UTC().Format(time.DateOnly)
-	excluded := excludedIDs(fields)
-	var todo []obj
-	for _, row := range rows {
-		id, _ := row["id"].(string)
-		if !ValidModel(id) || excluded[id] || RecentlyMissed(discovered.Misses[id], today) {
-			continue
-		}
-		// Launch filters listing IDs as served; manual globs also suppress fetches.
-		if _, covered := windowKey(known, id); !covered {
-			todo = append(todo, row)
-		}
-	}
+	todo := unsizedRows(ListingRows(data), fields, ParseDiscovered(fields), today)
 	if len(todo) == 0 {
 		return 0
 	}
@@ -188,63 +247,18 @@ func SizeListing(ctx context.Context, log io.Writer, profile, body, base, key st
 	// Claude started (#603). Each row keeps its own outcome, applied in listing
 	// order afterwards: a listing can name one model twice, and the serial loop
 	// let the later row's answer win.
-	results := make([]sized, len(rest))
-	work := make(chan int, len(rest))
-	var wg sync.WaitGroup
-	for range min(sizingWorkers, len(rest)) {
-		wg.Go(func() {
-			for i := range work {
-				row := rest[i]
-				model, _ := row["id"].(string)
-				owner, _ := row["owned_by"].(string)
-				r := &results[i]
-				*r = metadataSize(ctx, model, owner, declared, cache, to)
-				if r.value > 0 {
-					continue
-				}
-				// A provider bridge answers from the user's subscription, and a probe it
-				// accepts generates a reply: size such a model from metadata only.
-				switch {
-				case fields["type"] == "provider":
-					// No request may ask a bridge, so its catalogue-only lookup is the
-					// pass's verdict.
-					r.answered = true
-				case base != "" && key != "":
-					// The probe reports whether it got an answer at all: a request that
-					// timed out on its own deadline or was cancelled stated nothing and
-					// must not become a miss (#775).
-					r.value, r.answered = validationWindowFn(ctx, base, key, r.model, op, to)
-				}
-				// With no route there was nothing to ask, so there is no verdict: the
-				// model stays unsized and unrecorded for a launch that has a route.
-			}
-		})
-	}
-	for i := range rest {
-		work <- i
-	}
-	close(work)
-	wg.Wait()
+	results := sizeRowsParallel(ctx, rest, declared, cache, to, fields["type"] == "provider", base, key, op)
 	values, sources, missed := collectSizes(results, today)
 	// SaveDiscoveredCtx, not SaveDiscovered: the profile lock this save takes
 	// may be held by a person at `ccmorph rm`'s prompt, and the caller's
 	// deadline bounds that wait (#757).
-	if saved, err := SaveDiscoveredCtx(ctx, profile, values, expected, false, sources, missed); err != nil {
+	if saved, err := SaveDiscoveredCtx(ctx, profile, values, snap.ID, false, sources, missed); err != nil {
 		fmt.Fprintf(log, "ccmorph: %s\n", err)
 		return 1
 	} else if !saved {
 		return 1
 	}
-	for _, model := range slices.Sorted(maps.Keys(values)) {
-		note := ""
-		if _, tagged := sources[model]; tagged {
-			note = " (catalogue estimate)"
-		}
-		fmt.Fprintf(log, "sized %s:%s %d%s\n", profile, model, values[model], note)
-	}
-	for _, model := range slices.Sorted(maps.Keys(missed)) {
-		fmt.Fprintf(log, "no size for %s:%s; launch fallback applies\n", profile, model)
-	}
+	logSizedListing(log, profile, values, sources, missed)
 	return 0
 }
 

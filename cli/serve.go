@@ -84,9 +84,6 @@ func (l *launcher) serveIO(args []string, stdout, stderr io.Writer, stopCh <-cha
 		fmt.Fprintf(stderr, format+"\n", a...)
 	}
 	ds := newDaemonServer(l.dir, l.profileDirs, true, logf)
-	if err := ds.StartControl(); err != nil {
-		logf("ccmorph: serve: control socket disabled (%v)", err)
-	}
 	defer ds.Close()
 
 	gw, err := agentproxy.StartGateway(agentproxy.GatewayOptions{
@@ -104,6 +101,10 @@ func (l *launcher) serveIO(args []string, stdout, stderr io.Writer, stopCh <-cha
 		return 1
 	}
 	defer gw.Close()
+
+	if err := ds.StartControl(); err != nil {
+		logf("ccmorph: serve: control socket disabled (%v)", err)
+	}
 
 	fmt.Fprintf(stdout, "READY pid=%d addr=%s\n", os.Getpid(), gw.Addr())
 
@@ -133,6 +134,8 @@ func (l *launcher) serveIO(args []string, stdout, stderr io.Writer, stopCh <-cha
 	case <-sig:
 	case <-parentDone:
 	case <-stopCh:
+	case <-ds.Done():
+		return 1
 	}
 	return 0
 }

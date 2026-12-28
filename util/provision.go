@@ -53,7 +53,7 @@ func atomicJSON(path string, data *ordjson.Obj) error {
 // dir, its .claude subdir the fallback. The pair, in order, is the seed a
 // fresh profile is provisioned from.
 func baseClaudeJSONs(home string) []string {
-	return []string{filepath.Join(home, ".claude.json"), filepath.Join(home, ".claude", ".claude.json")}
+	return []string{filepath.Join(home, ".claude.json"), filepath.Join(paths.ClaudeHomeFor(home), ".claude.json")}
 }
 
 // configEdit applies a profile's auth scoping to config.json's decoded content

@@ -27,8 +27,8 @@ var strictAuthRelPaths = []string{
 }
 
 func isolatedGeminiDirs() (userGemini, geminiDir string, err error) {
-	home := paths.Home()
-	if home == "" {
+	home, err := paths.HomeErr()
+	if err != nil || home == "" {
 		return "", "", errors.New("resolve user home directory")
 	}
 	userGemini = filepath.Join(home, ".gemini")

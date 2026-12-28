@@ -79,9 +79,16 @@ var (
 	answeredFn      = answered
 	freePortFn      = freePort
 	detachStdin     = true
-	profileDirs     = defaultProfileDirs()
+	profileDirs     string // empty means defaultProfileDirs(); tests may override
 	startShimFn     = startShim
 )
+
+func activeProfileDirs() string {
+	if profileDirs != "" {
+		return profileDirs
+	}
+	return defaultProfileDirs()
+}
 
 func selfPath() string {
 	exe, err := os.Executable()
@@ -280,12 +287,13 @@ const usage = "usage: ccmorph-adapter [-h] [--parent-pid PARENT_PID] [--print-co
 	"                       [--port PORT] profile\n"
 
 // parseArgs is argparse for the adapter's flags: options anywhere, --opt=value
-// or --opt value, one positional, exit 2 on misuse.
-func parseArgs(argv []string) *cliArgs {
-	fail := func(msg string) {
+// or --opt value, one positional, exit 2 on misuse. A nil return means exit
+// immediately with the returned status (0 for -h/--help, 2 on misuse).
+func parseArgs(argv []string) (*cliArgs, int) {
+	fail := func(msg string) (*cliArgs, int) {
 		fmt.Fprint(os.Stderr, usage)
 		fmt.Fprintf(os.Stderr, "ccmorph-adapter: error: %s\n", msg)
-		os.Exit(2)
+		return nil, 2
 	}
 	a := &cliArgs{reserved: -1}
 	var positional []string
@@ -294,70 +302,110 @@ func parseArgs(argv []string) *cliArgs {
 		if !strings.HasPrefix(arg, "--") || arg == "--" {
 			if arg == "-h" {
 				fmt.Print(usage)
-				os.Exit(0)
+				return nil, 0
 			}
 			positional = append(positional, arg)
 			continue
 		}
 		name, val, hasVal := strings.Cut(arg, "=")
-		value := func() string {
+		value := func() (string, bool) {
 			if hasVal {
-				return val
+				return val, true
 			}
 			if i+1 >= len(argv) {
-				fail(fmt.Sprintf("argument %s: expected one argument", name))
+				return "", false
 			}
 			i++
-			return argv[i]
+			return argv[i], true
 		}
-		number := func() int {
-			n, err := strconv.Atoi(value())
-			if err != nil {
-				fail(fmt.Sprintf("argument %s: invalid int value", name))
+		number := func() (int, string) {
+			v, ok := value()
+			if !ok {
+				return 0, fmt.Sprintf("argument %s: expected one argument", name)
 			}
-			return n
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return 0, fmt.Sprintf("argument %s: invalid int value", name)
+			}
+			return n, ""
 		}
 		switch name {
-		case "--parent-pid":
-			a.parentPID = number()
 		case "--print-config":
 			a.printConfig = true
 		case "--auto":
 			a.auto = true
-		case "--model":
-			a.model = value()
 		case "--inbound-token":
 			a.inboundToken = true
-		case "--inbound-token-file":
-			v := value()
-			a.tokenFile = &v
-		case "--ensure-config":
-			a.ensureConfig = value()
-		case "--ensure-port":
-			a.ensurePort = number()
-		case "--ensure-identity":
-			a.ensureIdentity = value()
-		case "--port":
-			n := number()
-			a.port = &n
 		case "--help":
 			fmt.Print(usage)
-			os.Exit(0)
+			return nil, 0
 		default:
-			fail("unrecognized arguments: " + arg)
+			if msg := a.parseValueOption(arg, name, value, number); msg != "" {
+				return fail(msg)
+			}
 		}
 	}
 	if len(positional) != 1 {
 		if len(positional) == 0 {
-			fail("the following arguments are required: profile")
+			return fail("the following arguments are required: profile")
 		}
-		fail("unrecognized arguments: " + strings.Join(positional[1:], " "))
+		return fail("unrecognized arguments: " + strings.Join(positional[1:], " "))
 	}
 	if a.inboundToken && a.tokenFile != nil {
-		fail("argument --inbound-token-file: not allowed with argument --inbound-token")
+		return fail("argument --inbound-token-file: not allowed with argument --inbound-token")
 	}
 	a.profile = positional[0]
-	return a
+	return a, 0
+}
+
+func (a *cliArgs) parseValueOption(arg, name string, value func() (string, bool), number func() (int, string)) string {
+	switch name {
+	case "--parent-pid":
+		n, errMsg := number()
+		if errMsg != "" {
+			return errMsg
+		}
+		a.parentPID = n
+	case "--model":
+		v, ok := value()
+		if !ok {
+			return fmt.Sprintf("argument %s: expected one argument", name)
+		}
+		a.model = v
+	case "--inbound-token-file":
+		v, ok := value()
+		if !ok {
+			return fmt.Sprintf("argument %s: expected one argument", name)
+		}
+		a.tokenFile = &v
+	case "--ensure-config":
+		v, ok := value()
+		if !ok {
+			return fmt.Sprintf("argument %s: expected one argument", name)
+		}
+		a.ensureConfig = v
+	case "--ensure-port":
+		n, errMsg := number()
+		if errMsg != "" {
+			return errMsg
+		}
+		a.ensurePort = n
+	case "--ensure-identity":
+		v, ok := value()
+		if !ok {
+			return fmt.Sprintf("argument %s: expected one argument", name)
+		}
+		a.ensureIdentity = v
+	case "--port":
+		n, errMsg := number()
+		if errMsg != "" {
+			return errMsg
+		}
+		a.port = &n
+	default:
+		return "unrecognized arguments: " + arg
+	}
+	return ""
 }
 
 func (a *cliArgs) releasePort() {
@@ -675,9 +723,53 @@ func guardedLaunch() bool {
 	return budget != nil
 }
 
-// Main runs the adapter and returns its exit status.
+// Main runs the adapter, executes registered cleanups before returning, and
+// returns its exit status.
 func Main(argv []string) int {
-	a := parseArgs(argv)
+	if exitFn != nil {
+		return runMain(argv)
+	}
+	ch := make(chan int, 1)
+	prev := exitCh.Swap(&ch)
+	defer func() {
+		exitCh.Store(prev)
+		runCleanups()
+		exiting.Store(false)
+	}()
+	type result struct {
+		code     int
+		panicked bool
+		val      any
+	}
+	done := make(chan result, 1)
+	go func() {
+		var r result
+		defer func() {
+			if p := recover(); p != nil {
+				r.panicked = true
+				r.val = p
+				done <- r
+			}
+		}()
+		r.code = runMain(argv)
+		done <- r
+	}()
+	select {
+	case r := <-done:
+		if r.panicked {
+			panic(r.val)
+		}
+		return r.code
+	case code := <-ch:
+		return code
+	}
+}
+
+func runMain(argv []string) int {
+	a, code := parseArgs(argv)
+	if a == nil {
+		return code
+	}
 	budget, err := processBudget()
 	if err != nil {
 		fmt.Printf("EXIT=%v\n", err)
@@ -730,7 +822,7 @@ func Main(argv []string) int {
 	}
 
 	env := profileEnvFn(a.profile)
-	spec, err := prepareRouteSpec(a.profile, a.model, env, profileDirs, a.budget, a.ensureConfig == "")
+	spec, err := prepareRouteSpec(a.profile, a.model, env, activeProfileDirs(), a.budget, a.ensureConfig == "")
 	if err != nil {
 		var ref *RefusalError
 		if errors.As(err, &ref) {
@@ -739,16 +831,19 @@ func Main(argv []string) int {
 		}
 		die("%v", err)
 	}
-	modelMap, required, key, upstream, upstreamProxy := spec.modelMap, spec.required, spec.key, spec.upstream, spec.upstreamProxy
-	extras, routeIdentity, cacheFile := spec.extras, spec.routeIdentity, spec.cacheFile
+	required = spec.required
 	// An unparsable proxy leaves probes on the environment's proxy, as before;
 	// never echo it here, it may carry a password.
-	setProbeVia(netroute.Parse(upstreamProxy))
-
+	setProbeVia(netroute.Parse(spec.upstreamProxy))
 	if a.ensureConfig != "" {
-		return ensureConfig(a, required, upstream, key, routeIdentity, cacheFile, upstreamProxy, extras)
+		return ensureConfig(a, required, spec.upstream, spec.key, spec.routeIdentity, spec.cacheFile, spec.upstreamProxy, spec.extras)
 	}
+	return classifyAndServe(a, spec, env)
+}
 
+func classifyAndServe(a *cliArgs, spec routeSpec, env map[string]string) int {
+	modelMap, required, key, upstream, upstreamProxy := spec.modelMap, spec.required, spec.key, spec.upstream, spec.upstreamProxy
+	extras, routeIdentity, cacheFile := spec.extras, spec.routeIdentity, spec.cacheFile
 	// A launch is bounded end to end: it must fail fast rather than sit through a
 	// lock wait plus probes on top of Claude Code's own launch timeout. The
 	// launcher always passes --auto and adds --model only for a picked model, so
@@ -932,6 +1027,18 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 		})
 	}
 
+	return serveExternalTranslator(a, inProcessSpec{
+		rows: rows, usable: usable, recyclesIDs: recyclesIDs,
+		upstream: upstream, key: key, routeIdentity: routeIdentity, upstreamProxy: upstreamProxy,
+		extras: extras, env: env, modelMap: modelMap, randomDeviceID: randomDeviceID,
+	})
+}
+
+func serveExternalTranslator(a *cliArgs, spec inProcessSpec) int {
+	rows, usable, recyclesIDs := spec.rows, spec.usable, spec.recyclesIDs
+	upstream, key, routeIdentity := spec.upstream, spec.key, spec.routeIdentity
+	upstreamProxy, extras, env, modelMap := spec.upstreamProxy, spec.extras, spec.env, spec.modelMap
+	randomDeviceID := spec.randomDeviceID
 	tmpRoot := os.Getenv("TMPDIR")
 	if tmpRoot == "" {
 		tmpRoot = "/tmp"
@@ -975,31 +1082,7 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 		die("cannot write the translator's active row list: %v", err)
 	}
 
-	translator, translatorArgs := translatorCommand(conf)
-	if !executable(translator) {
-		os.Remove(conf)
-		die("translator not found or not executable: %s", translator)
-	}
-
-	logPath := filepath.Join(state, "translator.log")
-	logfile, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666)
-	if err != nil {
-		die("%v", err)
-	}
-	atExit(func() { logfile.Close() })
-	// stdin is /dev/null deliberately: the translator is an HTTP server that never
-	// reads stdin, and it must not inherit (and thus hold open) the controlling
-	// terminal, which would steal keystrokes from Claude Code's TUI.
-	cmd := exec.Command(translator, translatorArgs...)
-	if a.budget != nil {
-		cmd.Env = util.WithoutTicketBudget(os.Environ())
-	}
-	cmd.Stdout, cmd.Stderr = logfile, logfile
-	child, err := start(cmd)
-	if err != nil {
-		die("cannot start translator %s: %v", translator, err)
-	}
-	tether(selfPath(), child, state)
+	child, logPath := startExternalTranslator(conf, state, a.budget != nil)
 
 	var shimProc atomic.Pointer[proc]
 	// shutdown stops the children, removes the credential and exits with status.
@@ -1070,4 +1153,33 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 		watched:    []supervised{{child, "translator"}},
 	})
 	return 0 // launchShim never returns: the loop ends only through shutdown
+}
+
+func startExternalTranslator(conf, state string, guarded bool) (*proc, string) {
+	translator, translatorArgs := translatorCommand(conf)
+	if !executable(translator) {
+		os.Remove(conf)
+		die("translator not found or not executable: %s", translator)
+	}
+
+	logPath := filepath.Join(state, "translator.log")
+	logfile, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666)
+	if err != nil {
+		die("%v", err)
+	}
+	atExit(func() { logfile.Close() })
+	// stdin is /dev/null deliberately: the translator is an HTTP server that never
+	// reads stdin, and it must not inherit (and thus hold open) the controlling
+	// terminal, which would steal keystrokes from Claude Code's TUI.
+	cmd := exec.Command(translator, translatorArgs...)
+	if guarded {
+		cmd.Env = util.WithoutTicketBudget(os.Environ())
+	}
+	cmd.Stdout, cmd.Stderr = logfile, logfile
+	child, err := start(cmd)
+	if err != nil {
+		die("cannot start translator %s: %v", translator, err)
+	}
+	tether(selfPath(), child, state)
+	return child, logPath
 }
