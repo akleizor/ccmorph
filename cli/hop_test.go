@@ -758,3 +758,29 @@ func TestHopClaudeAccountSignInBeforeEndingTheSession(t *testing.T) {
 		})
 	}
 }
+
+// TestHopFromDaemonLeasedSessionFindsClaudeTarget pins the bug where
+// sessionCurrent skipped reading the process table once DaemonSessionProfile
+// answered, leaving switchHopSession with a nil table so HopTarget returned 0.
+func TestHopFromDaemonLeasedSessionFindsClaudeTarget(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	hideRouteEnv(t)
+	claudeAuthStub(t, `printf '{"loggedIn":true,"authMethod":"claude.ai"}\n'; exit 0`)
+	state, profiles := gatewayProfile(t, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k")
+	if err := os.WriteFile(filepath.Join(state, "subacct.conf"), []byte("type=sub\nemail=a@b.c"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(profiles, "subacct"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	startJoinedDaemonSession(t, state, profiles, "gw", "session")
+
+	rc, out, errOut, ended := hopUnderFakeClaude(t, state, profiles, "subacct")
+	if rc != 0 || !ended {
+		t.Fatalf("hop from daemon-leased session failed: rc=%d ended=%v\nstdout:\n%s\nstderr:\n%s", rc, ended, out, errOut)
+	}
+	files, _ := filepath.Glob(filepath.Join(state, ".reswitch.*"))
+	if len(files) != 1 {
+		t.Fatalf("queued switches = %v, want 1", files)
+	}
+}

@@ -126,6 +126,9 @@ func switchHopSession(l *launcher, name, current, session, relay string, f map[s
 	relayN, err := strconv.Atoi(relayPID)
 	pid := 0
 	if err == nil {
+		if table == nil {
+			table = ops.ProcessTable()
+		}
 		pid = ops.HopTarget(table, relayN, os.Getppid())
 	}
 	if pid <= 0 {

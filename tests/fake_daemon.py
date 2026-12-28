@@ -287,7 +287,7 @@ def main() -> int:
                     self._send_json(200, resp)
                     return
 
-                if session_key:
+                if session_key and not native:
                     with lock:
                         state["sessions"][session_key] = profile
 
@@ -301,11 +301,6 @@ def main() -> int:
                 self.wfile.flush()
 
                 if native:
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=2)
-                    except Exception:
-                        pass
                     return
 
                 # Hold connection open until the lease holder disconnects.
@@ -321,14 +316,15 @@ def main() -> int:
                     except OSError:
                         break
             finally:
-                stop_proc(proc)
                 with lock:
-                    if proc is not None:
-                        state["procs"].discard(proc)
                     if session_key:
                         state["sessions"].pop(session_key, None)
                     state["leases"] = max(0, state["leases"] - 1)
                     schedule_idle_locked()
+                stop_proc(proc)
+                with lock:
+                    if proc is not None:
+                        state["procs"].discard(proc)
 
     srv = ThreadingUnixHTTPServer(sock_path, Handler)
     # Release inherited DaemonLockPath FD now that daemon.sock is listening.
