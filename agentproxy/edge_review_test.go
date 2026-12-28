@@ -429,6 +429,7 @@ func TestAnotherHostIsAnOpaqueTunnelAtTheEdge(t *testing.T) {
 // A proxy that cannot bind its port never says it is ready: an old proxy on
 // that port answers it, and only the READY line tells the new one apart.
 func TestEdgeProxyNeverReportsReadyOnAPortItCouldNotBind(t *testing.T) {
+	isolateEdgeMainEnv(t)                          // the refusal below must be the bind, not anything the caller's shell holds
 	held, err := net.Listen("tcp4", "127.0.0.1:0") // the old proxy, still on the fixed port
 	if err != nil {
 		t.Fatal(err)
