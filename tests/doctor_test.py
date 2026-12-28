@@ -466,38 +466,38 @@ def _adapter_tree(tmp_path, profile, shape):
     ready = tmp_path / "ready"
     fake.mkdir(parents=True, exist_ok=True)
     ready.mkdir(parents=True, exist_ok=True)
-    # The kernel's argv is what the process table reads. A symlink named
-    # ccmorph-core to the interpreter, with an `adapter` script in its cwd, runs
-    # as `[ccmorph-core, adapter, ...]` without a shebang rewriting argv. A
-    # sleeper reports itself ready by naming its pid; the adapter's own host
-    # spawns the children and records their pids, so no caller races the
-    # kernel's argv.
+    # Each process is an executable script of ours under the real interpreter,
+    # so the kernel's argv is [<python>, <script>, args...]: the interpreter-host
+    # shape a shebang launch runs. The interpreter is never run under a spoofed
+    # argv[0], which CPython uses to find its own library. A sleeper reports
+    # itself ready by naming its pid; the adapter's own host spawns the children
+    # and records their pids, so no caller races the kernel's argv.
     sleeper = ("import os, time\n"
                "open(os.path.join(os.environ['FAKE_READY_DIR'], str(os.getpid())), 'w').close()\n"
                "time.sleep(600)\n")
-    host = ("import json, os, subprocess, time\n"
+    host = ("import json, os, subprocess, sys, time\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'translator':\n"
+            "    open(os.path.join(os.environ['FAKE_READY_DIR'], str(os.getpid())), 'w').close()\n"
+            "    time.sleep(600)\n"
             "kids = {}\n"
             "for name, argv in json.loads(os.environ['FAKE_CHILDREN']):\n"
             "    kids[name] = subprocess.Popen(\n"
-            "        argv, cwd=os.environ['FAKE_BIN'],\n"
-            "        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid\n"
+            "        argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid\n"
             "tmp = os.environ['FAKE_PIDS'] + '.tmp'\n"
             "with open(tmp, 'w') as f:\n"
             "    json.dump(kids, f)\n"
             "os.replace(tmp, os.environ['FAKE_PIDS'])\n"
             "time.sleep(600)\n")
-    (fake / "ccmorph-core").symlink_to(sys.executable)
-    (fake / "adapter").write_text(host)
-    (fake / "translator").write_text(sleeper)
-    sh_sleeper = 'printf "" > "$FAKE_READY_DIR/$$"; sleep 600 & wait'
-    (fake / "decoy").symlink_to("/bin/sh")
+    for name, body in (("ccmorph-core", host), ("decoy", sleeper)):
+        (fake / name).write_text(f"#!{sys.executable}\n" + body)
+        (fake / name).chmod(0o755)
     children = {
         "translator": [str(fake / "ccmorph-core"), "translator", "-config", "/tmp/config.json"],
     }
     wanted = list(_ADAPTER_SHAPE_CHILDREN[shape])
     pids_path = tmp_path / "adapter-pids.json"
     env = dict(os.environ, FAKE_CHILDREN=json.dumps([[n, children[n]] for n in wanted]),
-               FAKE_READY_DIR=str(ready), FAKE_PIDS=str(pids_path), FAKE_BIN=str(fake))
+               FAKE_READY_DIR=str(ready), FAKE_PIDS=str(pids_path))
     started = {}
 
     def stop():
@@ -521,10 +521,10 @@ def _adapter_tree(tmp_path, profile, shape):
     try:
         started["adapter"] = subprocess.Popen(
             [str(fake / "ccmorph-core"), "adapter", profile, "--auto", "--parent-pid", "400"],
-            cwd=fake, start_new_session=True,
+            start_new_session=True,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         started["decoy"] = subprocess.Popen(
-            [str(fake / "decoy"), "-c", sh_sleeper, "ccmorph-core", "adapter", profile],
+            [str(fake / "decoy"), "ccmorph-core", "adapter", profile],
             start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         adapter, decoy = started["adapter"], started["decoy"]
         kids = {}
@@ -553,6 +553,19 @@ def _adapter_tree(tmp_path, profile, shape):
         ports = {str(kids["translator"]): ("ccmorph-core", "127.0.0.1:4567"),
                  str(adapter.pid): ("ccmorph-core", "127.0.0.1:4568")}
     return decoy.pid, listeners, ports, stop
+
+
+def test_adapter_tree_runs_real_python_scripts_without_spoofing_argv0(tmp_path):
+    profile = "demo" + str(os.getpid())
+    _, _, _, stop = _adapter_tree(tmp_path, profile, "translator-route")
+    try:
+        for name in ("ccmorph-core", "decoy"):
+            script = tmp_path / "fakebin" / name
+            assert script.is_file() and not script.is_symlink(), script
+            assert os.access(script, os.X_OK), script
+            assert script.read_text().splitlines()[0] == f"#!{sys.executable}", script
+    finally:
+        stop()
 
 
 def _adapter_stubs(bindir, slow, ports):

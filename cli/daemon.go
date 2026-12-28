@@ -1,11 +1,6 @@
 package cli
 
 import (
-	"bufio"
-	"bytes"
-	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -15,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"slices"
@@ -28,119 +22,14 @@ import (
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
-	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
-	"github.com/akleizor/ccmorph/util/proc"
 )
 
 const (
 	defaultSupervisedProfileIdle = 10 * time.Minute
 	defaultAutoProfileIdle       = 60 * time.Second
 	defaultAutoDaemonIdle        = 30 * time.Second
-	daemonStartTimeout           = 15 * time.Second
-	maxUnixSockPathLen           = 95 // macOS sun_path is 104 bytes incl. NUL
 )
-
-// supervisedRestartGrace is how long ensureDaemonRunning polls for a supervised
-// `ccmorph serve` replacement to rebind daemon.sock after an expected restart
-// before falling back to auto-spawning an unsupervised daemon.
-var supervisedRestartGrace = 2500 * time.Millisecond
-
-type daemonHealth struct {
-	PID        int      `json:"pid"`
-	Binary     string   `json:"binary"`
-	ProxyEnv   string   `json:"proxy_env,omitempty"`
-	Version    string   `json:"version"`
-	Supervised bool     `json:"supervised"`
-	Draining   bool     `json:"draining"`
-	Leases     int      `json:"leases"`
-	Profiles   []string `json:"profiles"`
-}
-
-// ambientProxyFingerprint hashes the process's ambient proxy variables so an
-// auto-spawned daemon is replaced when a later launch changes proxy or NO_PROXY
-// settings, without ever exposing proxy credentials over /health.
-func ambientProxyFingerprint() string {
-	h := sha256.New()
-	for _, k := range profile.SessionProxyEnv {
-		v, ok := os.LookupEnv(k)
-		if ok {
-			fmt.Fprintf(h, "%s=1:%s\x00", k, v)
-		} else {
-			fmt.Fprintf(h, "%s=0:\x00", k)
-		}
-	}
-	return hex.EncodeToString(h.Sum(nil)[:8])
-}
-
-type leaseRequest struct {
-	Profile     string `json:"profile"`
-	Model       string `json:"model,omitempty"`
-	Role        string `json:"role,omitempty"` // "session" | "subagent"
-	LauncherPID int    `json:"launcher_pid,omitempty"`
-}
-
-type leaseResponse struct {
-	OK      bool   `json:"ok"`
-	PID     int    `json:"pid,omitempty"`
-	Port    string `json:"port,omitempty"`
-	Refused bool   `json:"refused,omitempty"`
-	Error   string `json:"error,omitempty"`
-}
-
-type sessionsResponse struct {
-	Sessions map[string]string `json:"sessions"`
-}
-
-type evictRequest struct {
-	Profile string `json:"profile"`
-}
-
-type daemonRecord struct {
-	PID        int    `json:"pid"`
-	Socket     string `json:"socket"`
-	Binary     string `json:"binary"`
-	Version    string `json:"version"`
-	Supervised bool   `json:"supervised"`
-}
-
-func daemonRunDir(stateDir string) string {
-	return filepath.Join(stateDir, "run")
-}
-
-func daemonRecordPath(stateDir string) string {
-	return filepath.Join(daemonRunDir(stateDir), "daemon.json")
-}
-
-func daemonLockPath(stateDir string) string {
-	return filepath.Join(daemonRunDir(stateDir), "daemon.start.lock")
-}
-
-func daemonLogPath(stateDir string) string {
-	return filepath.Join(daemonRunDir(stateDir), "daemon.log")
-}
-
-func daemonSupervisedPath(stateDir string) string {
-	return filepath.Join(daemonRunDir(stateDir), "daemon.supervised")
-}
-
-// daemonSocketPath returns a deterministic owner-only Unix socket path for
-// stateDir that stays within macOS's 104-byte sun_path bound even inside deep
-// test temp directories.
-func daemonSocketPath(stateDir string) string {
-	real := paths.Resolve(stateDir)
-	direct := filepath.Join(real, "run", "daemon.sock")
-	if len(direct) <= maxUnixSockPathLen {
-		return direct
-	}
-	sum := sha256.Sum256([]byte(real))
-	tag := hex.EncodeToString(sum[:8])
-	inTmp := filepath.Join(os.TempDir(), "ccmd-"+tag+".sock")
-	if len(inTmp) <= maxUnixSockPathLen {
-		return inTmp
-	}
-	return filepath.Join("/tmp", "ccmd-"+tag+".sock")
-}
 
 // isScriptFile reports whether path begins with a #! shebang (used to honour
 // shell-script test doubles installed in place of libexec/ccmorph-core).
@@ -249,9 +138,9 @@ func newDaemonServer(stateDir, profileDirs string, supervised bool, logf func(st
 	return &daemonServer{
 		stateDir:    stateDir,
 		profileDirs: profileDirs,
-		sockPath:    daemonSocketPath(stateDir),
+		sockPath:    util.DaemonSocketPath(stateDir),
 		binID:       util.CurrentCoreIdentity(),
-		proxyEnv:    ambientProxyFingerprint(),
+		proxyEnv:    util.AmbientProxyFingerprint(),
 		supervised:  supervised,
 		idleProfile: profIdle,
 		idleDaemon:  daemonIdle,
@@ -270,18 +159,18 @@ func newDaemonServer(stateDir, profileDirs string, supervised bool, logf func(st
 // already owns the socket, StartControl returns nil without clobbering it so
 // multiple `ccmorph serve` instances on one state dir coexist cleanly.
 func (d *daemonServer) StartControl() error {
-	if err := os.MkdirAll(daemonRunDir(d.stateDir), 0o700); err != nil {
+	if err := os.MkdirAll(util.DaemonRunDir(d.stateDir), 0o700); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(d.sockPath), 0o700); err != nil {
 		return err
 	}
-	if h, err := probeDaemonHealth(d.sockPath); err == nil {
+	if h, err := util.ProbeDaemonHealth(d.sockPath); err == nil {
 		if d.supervised && h.Supervised && h.Binary == d.binID {
 			return nil
 		}
 		if !h.Supervised || h.Binary != d.binID {
-			_ = sendDaemonDrain(d.sockPath)
+			_ = util.SendDaemonDrain(d.sockPath)
 			deadline := time.Now().Add(2 * time.Second)
 			for time.Now().Before(deadline) {
 				if _, err := os.Stat(d.sockPath); os.IsNotExist(err) {
@@ -313,7 +202,7 @@ func (d *daemonServer) StartControl() error {
 	d.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	d.mu.Unlock()
 
-	rec, _ := json.Marshal(daemonRecord{
+	rec, _ := json.Marshal(util.DaemonRecord{
 		PID:        os.Getpid(),
 		Socket:     d.sockPath,
 		Binary:     d.binID,
@@ -321,20 +210,20 @@ func (d *daemonServer) StartControl() error {
 		Supervised: d.supervised,
 	})
 	_ = paths.AtomicWrite(paths.WriteIn{
-		Path: daemonRecordPath(d.stateDir),
+		Path: util.DaemonRecordPath(d.stateDir),
 		Temp: ".daemon-",
 		Data: append(rec, '\n'),
 		Mode: 0o600,
 	})
 	if d.supervised {
 		_ = paths.AtomicWrite(paths.WriteIn{
-			Path: daemonSupervisedPath(d.stateDir),
+			Path: util.DaemonSupervisedPath(d.stateDir),
 			Temp: ".daemon-sup-",
 			Data: []byte(strconv.Itoa(os.Getpid()) + "\n"),
 			Mode: 0o600,
 		})
 	} else {
-		_ = os.Remove(daemonSupervisedPath(d.stateDir))
+		_ = os.Remove(util.DaemonSupervisedPath(d.stateDir))
 	}
 
 	go func() {
@@ -356,10 +245,10 @@ func (d *daemonServer) unlinkOwnedSocketLocked() {
 			_ = os.Remove(d.sockPath)
 		}
 	}
-	if raw, err := os.ReadFile(daemonRecordPath(d.stateDir)); err == nil {
-		var rec daemonRecord
+	if raw, err := os.ReadFile(util.DaemonRecordPath(d.stateDir)); err == nil {
+		var rec util.DaemonRecord
 		if json.Unmarshal(raw, &rec) == nil && rec.PID == os.Getpid() {
-			_ = os.Remove(daemonRecordPath(d.stateDir))
+			_ = os.Remove(util.DaemonRecordPath(d.stateDir))
 		}
 	}
 }
@@ -609,7 +498,7 @@ func (d *daemonServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		names = append(names, k)
 	}
 	slices.Sort(names)
-	h := daemonHealth{
+	h := util.DaemonHealth{
 		PID:        os.Getpid(),
 		Binary:     d.binID,
 		ProxyEnv:   d.proxyEnv,
@@ -634,7 +523,7 @@ func (d *daemonServer) handleSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	d.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(sessionsResponse{Sessions: sessions})
+	_ = json.NewEncoder(w).Encode(util.SessionsResponse{Sessions: sessions})
 }
 
 func (d *daemonServer) handleEvict(w http.ResponseWriter, r *http.Request) {
@@ -642,7 +531,7 @@ func (d *daemonServer) handleEvict(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	var req evictRequest
+	var req util.EvictRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Profile == "" {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
@@ -670,7 +559,7 @@ func (d *daemonServer) handleLease(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	var req leaseRequest
+	var req util.LeaseRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Profile == "" {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
@@ -684,11 +573,11 @@ func (d *daemonServer) handleLease(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var refusal *adapter.RefusalError
 		refused := errors.As(err, &refusal) && refusal.Refused
-		_ = json.NewEncoder(w).Encode(leaseResponse{OK: false, Refused: refused, Error: err.Error()})
+		_ = json.NewEncoder(w).Encode(util.LeaseResponse{OK: false, Refused: refused, Error: err.Error()})
 		return
 	}
 	defer d.releaseLease(id)
-	_ = json.NewEncoder(w).Encode(leaseResponse{OK: true, PID: os.Getpid(), Port: port})
+	_ = json.NewEncoder(w).Encode(util.LeaseResponse{OK: true, PID: os.Getpid(), Port: port})
 	if fl, ok := w.(http.Flusher); ok {
 		fl.Flush()
 	}
@@ -828,364 +717,15 @@ func RunDaemon(args []string) int {
 	return 0
 }
 
-// ---- Client helpers (used by `ccmorph run`, `agentHop`, `hop`, `sessions`, `rm`/`mv`) ----
-
-type daemonLease struct {
-	PID     int
-	Port    string
-	Native  bool
-	Refused bool
-	Log     string
-
-	daemon  bool
-	lost    <-chan struct{}
-	closeFn func()
-	once    sync.Once
-}
-
-// Dead reports whether the daemon or process holding this lease is gone. For a
-// daemon.sock lease, EOF on the open /lease stream signals shutdown or restart
-// immediately (even before OS PID reaping or in-process restarts).
-func (l *daemonLease) Dead() bool {
-	if l == nil {
-		return false
-	}
-	if l.lost != nil {
-		select {
-		case <-l.lost:
-			return true
-		default:
-			return false
-		}
-	}
-	return l.PID > 0 && proc.Probe(l.PID) == proc.Gone
-}
-
-func (l *daemonLease) Close() {
-	if l == nil {
-		return
-	}
-	l.once.Do(func() {
-		if l.closeFn != nil {
-			l.closeFn()
-		}
-	})
-}
-
-func unixClient(sockPath string, timeout time.Duration) (*http.Client, *http.Transport) {
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", sockPath)
-		},
-		DisableKeepAlives: true,
-	}
-	return &http.Client{Transport: tr, Timeout: timeout}, tr
-}
-
-func probeDaemonHealth(sockPath string) (daemonHealth, error) {
-	var h daemonHealth
-	cl, tr := unixClient(sockPath, 2*time.Second)
-	defer tr.CloseIdleConnections()
-	resp, err := cl.Get("http://daemon/health")
-	if err != nil {
-		return h, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return h, fmt.Errorf("health status %d", resp.StatusCode)
-	}
-	err = json.NewDecoder(resp.Body).Decode(&h)
-	return h, err
-}
-
-func sendDaemonDrain(sockPath string) error {
-	cl, tr := unixClient(sockPath, 2*time.Second)
-	defer tr.CloseIdleConnections()
-	resp, err := cl.Post("http://daemon/drain", "application/json", nil)
-	if err != nil {
-		return err
-	}
-	resp.Body.Close()
-	return nil
-}
-
-func daemonSessionProfile(stateDir string, launcherPID int) string {
-	if stateDir == "" || launcherPID <= 0 {
-		return ""
-	}
-	sockPath := daemonSocketPath(stateDir)
-	cl, tr := unixClient(sockPath, 500*time.Millisecond)
-	defer tr.CloseIdleConnections()
-	resp, err := cl.Get("http://daemon/sessions")
-	if err != nil {
-		return ""
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return ""
-	}
-	var out sessionsResponse
-	if json.NewDecoder(resp.Body).Decode(&out) != nil {
-		return ""
-	}
-	return out.Sessions[strconv.Itoa(launcherPID)]
-}
-
-func daemonEvictProfile(stateDir, name string) {
-	if stateDir == "" || name == "" {
-		return
-	}
-	sockPath := daemonSocketPath(stateDir)
-	body, _ := json.Marshal(evictRequest{Profile: name})
-	cl, tr := unixClient(sockPath, 1*time.Second)
-	defer tr.CloseIdleConnections()
-	resp, err := cl.Post("http://daemon/evict", "application/json", bytes.NewReader(body))
-	if err != nil {
-		return
-	}
-	resp.Body.Close()
-}
-
-func ensureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
-	sockPath := daemonSocketPath(stateDir)
-	wantBin := util.CurrentCoreIdentity()
-	if core != "" {
-		wantBin = util.BinaryIdentity(core)
-	}
-	wantProxy := ambientProxyFingerprint()
-	reusable := func(h daemonHealth) bool {
-		return h.Supervised || (h.Binary == wantBin && h.ProxyEnv == wantProxy)
-	}
-	if h, err := probeDaemonHealth(sockPath); err == nil && !h.Draining {
-		if reusable(h) {
-			return sockPath, nil
-		}
-	}
-
-	if err := os.MkdirAll(daemonRunDir(stateDir), 0o700); err != nil {
-		return "", err
-	}
-	lockPath := daemonLockPath(stateDir)
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return "", err
-	}
-	defer lf.Close()
-	for {
-		if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-			if errors.Is(err, syscall.EINTR) {
-				continue
-			}
-			return "", err
-		}
-		break
-	}
-	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-
-	// Re-check under the startup lock.
-	sawDraining := false
-	if h, err := probeDaemonHealth(sockPath); err == nil {
-		if !h.Draining {
-			if reusable(h) {
-				return sockPath, nil
-			}
-			// Auto-spawned daemon running an older binary or stale ambient proxy
-			// environment: drain it so existing sessions finish cleanly while our
-			// new daemon takes daemon.sock.
-			_ = sendDaemonDrain(sockPath)
-			dl := time.Now().Add(2 * time.Second)
-			for time.Now().Before(dl) {
-				if _, err := os.Stat(sockPath); os.IsNotExist(err) {
-					break
-				}
-				time.Sleep(25 * time.Millisecond)
-			}
-		} else {
-			sawDraining = true
-		}
-	}
-
-	// If a supervised `ccmorph serve` previously owned daemon.sock (or a daemon
-	// is mid-drain), wait briefly for the supervisor (launchd/systemd) to bring
-	// the replacement online before spawning a competing unsupervised daemon.
-	supPath := daemonSupervisedPath(stateDir)
-	if (paths.Exists(supPath) || sawDraining) && supervisedRestartGrace > 0 {
-		dl := time.Now().Add(supervisedRestartGrace)
-		for time.Now().Before(dl) {
-			if h, err := probeDaemonHealth(sockPath); err == nil && !h.Draining && reusable(h) {
-				return sockPath, nil
-			}
-			time.Sleep(40 * time.Millisecond)
-		}
-		_ = os.Remove(supPath)
-	}
-
-	logPath := daemonLogPath(stateDir)
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		logFile, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	}
-	if logFile != nil {
-		defer logFile.Close()
-	}
-	devNull, _ := os.Open(os.DevNull)
-	if devNull != nil {
-		defer devNull.Close()
-	}
-
-	cmd := exec.Command(core, "daemon", "--state-dir", stateDir, "--profile-dirs", profileDirs)
-	cmd.Stdin = devNull
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
-		return "", err
-	}
-	died := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(died) }()
-
-	deadline := time.Now().Add(daemonStartTimeout)
-	pollCl, pollTr := unixClient(sockPath, 2*time.Second)
-	defer pollTr.CloseIdleConnections()
-	for time.Now().Before(deadline) {
-		if resp, err := pollCl.Get("http://daemon/health"); err == nil {
-			var h daemonHealth
-			ok := resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&h) == nil
-			resp.Body.Close()
-			if ok && !h.Draining {
-				return sockPath, nil
-			}
-		}
-		select {
-		case <-died:
-			return "", fmt.Errorf("daemon exited before readiness (see %s)", logPath)
-		case <-time.After(30 * time.Millisecond):
-		}
-	}
-	return "", fmt.Errorf("daemon did not become ready within %ds (see %s)", int(daemonStartTimeout.Seconds()), logPath)
-}
-
 // acquireAdapterLease acquires a gateway route lease from the single daemon,
 // falling back to a private per-launch adapter only when core is a `#!` script
 // test double.
-func acquireAdapterLease(core, stateDir, profileDirs, profileName, model, role string, launcherPID int, errw io.Writer) (*daemonLease, bool) {
+func acquireAdapterLease(core, stateDir, profileDirs, profileName, model, role string, launcherPID int, errw io.Writer) (*util.DaemonLease, bool) {
 	if isScriptFile(core) {
-		_ = os.MkdirAll(daemonRunDir(stateDir), 0o700)
-		logPath := daemonLogPath(stateDir)
+		_ = os.MkdirAll(util.DaemonRunDir(stateDir), 0o700)
+		logPath := util.DaemonLogPath(stateDir)
 		pid, port, native, refused, stop, ok := util.PrivateAdapter(core, profileName, model, launcherPID, logPath, errw)
-		return &daemonLease{PID: pid, Port: port, Native: native, Refused: refused, Log: logPath, closeFn: stop}, ok
+		return util.NewPrivateLease(pid, port, native, refused, logPath, stop), ok
 	}
-	return acquireDaemonLease(core, stateDir, profileDirs, profileName, model, role, launcherPID, errw)
-}
-
-func acquireDaemonLease(core, stateDir, profileDirs, profileName, model, role string, launcherPID int, errw io.Writer) (*daemonLease, bool) {
-	if errw == nil {
-		errw = io.Discard
-	}
-	logPath := daemonLogPath(stateDir)
-	bare := modelid.TrimWindowMarker(model)
-	payload, _ := json.Marshal(leaseRequest{
-		Profile:     profileName,
-		Model:       bare,
-		Role:        role,
-		LauncherPID: launcherPID,
-	})
-	var lastErr string
-	const maxAttempts = 5
-	retryWait := 50 * time.Millisecond
-	for attempt := range maxAttempts {
-		sockPath, err := ensureDaemonRunning(core, stateDir, profileDirs)
-		if err != nil {
-			fmt.Fprintf(errw, "ccmorph: '%s': %v\n", profileName, err)
-			return &daemonLease{Log: logPath}, false
-		}
-		tr := &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(ctx, "unix", sockPath)
-			},
-			DisableKeepAlives:     true,
-			ResponseHeaderTimeout: util.AdapterReadyLimit(),
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://daemon/lease", bytes.NewReader(payload))
-		if err != nil {
-			cancel()
-			tr.CloseIdleConnections()
-			fmt.Fprintf(errw, "ccmorph: '%s': daemon lease request failed: %v\n", profileName, err)
-			return &daemonLease{Log: logPath}, false
-		}
-		req.Header.Set("Content-Type", "application/json")
-		cl := &http.Client{Transport: tr}
-		resp, err := cl.Do(req)
-		if err != nil {
-			cancel()
-			tr.CloseIdleConnections()
-			lastErr = fmt.Sprintf("ccmorph: '%s': daemon lease failed: %v", profileName, err)
-			if attempt+1 < maxAttempts {
-				time.Sleep(retryWait)
-				retryWait *= 2
-				continue
-			}
-			fmt.Fprintln(errw, lastErr)
-			return &daemonLease{Log: logPath}, false
-		}
-		br := bufio.NewReader(resp.Body)
-		line, err := br.ReadBytes('\n')
-		if err != nil {
-			cancel()
-			resp.Body.Close()
-			tr.CloseIdleConnections()
-			lastErr = fmt.Sprintf("ccmorph: '%s': daemon closed before readiness.", profileName)
-			if attempt+1 < maxAttempts {
-				time.Sleep(retryWait)
-				retryWait *= 2
-				continue
-			}
-			fmt.Fprintln(errw, lastErr)
-			return &daemonLease{Log: logPath}, false
-		}
-		var lr leaseResponse
-		if err := json.Unmarshal(line, &lr); err != nil {
-			cancel()
-			resp.Body.Close()
-			tr.CloseIdleConnections()
-			fmt.Fprintf(errw, "ccmorph: '%s': invalid daemon response: %v\n", profileName, err)
-			return &daemonLease{Log: logPath}, false
-		}
-		if !lr.OK {
-			cancel()
-			resp.Body.Close()
-			tr.CloseIdleConnections()
-			if lr.Error != "" {
-				fmt.Fprintln(errw, "ccmorph: "+lr.Error)
-			} else {
-				fmt.Fprintf(errw, "ccmorph: '%s': adapter did not start.\n", profileName)
-			}
-			return &daemonLease{Refused: lr.Refused, Log: logPath}, false
-		}
-		lost := make(chan struct{})
-		go func() {
-			defer func() {
-				resp.Body.Close()
-				tr.CloseIdleConnections()
-				close(lost)
-			}()
-			_, _ = io.Copy(io.Discard, br)
-		}()
-		return &daemonLease{
-			PID:    lr.PID,
-			Port:   lr.Port,
-			Log:    logPath,
-			daemon: true,
-			lost:   lost,
-			closeFn: func() {
-				cancel()
-				<-lost
-			},
-		}, true
-	}
-	fmt.Fprintln(errw, lastErr)
-	return &daemonLease{Log: logPath}, false
+	return util.AcquireDaemonLease(core, stateDir, profileDirs, profileName, model, role, launcherPID, errw)
 }

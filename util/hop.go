@@ -293,19 +293,21 @@ func SessionAdapter(t ProcTable, launcher int) string {
 }
 
 // adapterProfile is the profile an adapter's argv names: the core runs
-// `ccmorph-core adapter <profile>`, the older build `ccmorph-adapter <profile>`.
+// `ccmorph-core adapter <profile>`, the older build `ccmorph-adapter <profile>`,
+// either possibly behind the interpreter a shebang script runs through.
 func adapterProfile(a []string) (string, bool) {
-	if len(a) < 2 {
+	i := execIndex(a)
+	if i < 0 || i+1 >= len(a) {
 		return "", false
 	}
-	if filepath.Base(a[0]) == "ccmorph-core" && a[1] == "adapter" {
-		if len(a) > 2 {
-			return a[2], true
+	if filepath.Base(a[i]) == "ccmorph-core" && a[i+1] == "adapter" {
+		if i+2 < len(a) {
+			return a[i+2], true
 		}
 		return "", false
 	}
-	if filepath.Base(a[0]) == "ccmorph-adapter" {
-		return a[1], true
+	if filepath.Base(a[i]) == "ccmorph-adapter" {
+		return a[i+1], true
 	}
 	return "", false
 }

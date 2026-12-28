@@ -306,17 +306,6 @@ type EdgeRecord struct {
 
 func (EdgeRecord) isStateRecord() {}
 
-// SidecarRecord is a sidecar-<edge>.json profile ledger entry. PID is null
-// when the sidecar has not started; EdgeStarted can be absent in old ledgers.
-type SidecarRecord struct {
-	PID         Optional[int]    `json:"pid,omitzero"`
-	Upstream    Optional[string] `json:"upstream,omitzero"`
-	Edge        Optional[int]    `json:"edge,omitzero"`
-	EdgeStarted Optional[string] `json:"edge_started,omitzero"`
-}
-
-func (SidecarRecord) isStateRecord() {}
-
 // UpRecord is an up-<edge>.json route bring-up record. Tiers is null when the
 // edge's tiers could not be read; Core is present only for a stamped core.
 type UpRecord struct {
@@ -371,6 +360,8 @@ type HandoffRecord struct {
 	Edge        Optional[int]               `json:"edge,omitzero"`
 	EdgeStarted Optional[string]            `json:"edge_started,omitzero"`
 	ID          Optional[string]            `json:"id,omitzero"`
+	Daemon      Optional[bool]              `json:"daemon,omitzero"`
+	Model       Optional[string]            `json:"model,omitzero"`
 }
 
 // String redacts the credential so logging or fmt formatting a handoff record

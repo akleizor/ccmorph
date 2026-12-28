@@ -144,7 +144,6 @@ func maybeRunFakeRouteCore() {
 // `exec -a ccmorph <core> _route_stop <handle>` call. Ordinary test runs never
 // have these argv shapes.
 func TestMain(m *testing.M) {
-	maybeRunFakeAdapter()
 	maybeRunRouteExecOwner()
 	maybeRunFakeRouteCore()
 	os.Exit(m.Run())
