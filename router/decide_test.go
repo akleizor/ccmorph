@@ -635,6 +635,22 @@ func TestDecide_OrderOnlyDomainPrior(t *testing.T) {
 			wantDrop: "no search",
 		},
 		{
+			name: "search_domain_without_family_list_ranks_by_search_elo",
+			cfg:  Config{},
+			req: func() Request {
+				r := baseReq("search", "",
+					route("p", "alpha", "api", "", "other", 10, 20),
+					route("p", "beta", "api", "", "web", 10, 20),
+				)
+				r.state = warmState("p/alpha", "p/beta")
+				r.scores["sonnet"] = benchmark{ID: "claude-sonnet-4", SearchElo: 1100}
+				r.scores["alpha"] = benchmark{ID: "alpha", SearchElo: 1200}
+				r.scores["beta"] = benchmark{ID: "beta", SearchElo: 1150}
+				return r
+			},
+			wantKey: "p/alpha",
+		},
+		{
 			name: "chinese_writing_uses_chinese_elo",
 			cfg:  Config{},
 			req: func() Request {
