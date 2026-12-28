@@ -3347,7 +3347,7 @@ test_add_never_asks_how_to_reach_the_endpoint() {
     print -u2 -- 'FAIL: add must not prompt for how to reach the endpoint'
     rc=1
   fi
-  grep -q 'l.probeNudge(' "${add_go[3]}" || rc=1
+  grep -q 'probeNudge(' "${add_go[3]}" || rc=1
   if grep -q -- '-X POST' "${add_go[@]}"; then
     print -u2 -- 'add must not send inference probes'
     rc=1

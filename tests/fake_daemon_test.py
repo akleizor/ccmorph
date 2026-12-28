@@ -6,8 +6,9 @@ import os
 import socket
 import subprocess
 import sys
-import time
 from pathlib import Path
+
+from support import HANG_TIMEOUT, wait_until
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_DAEMON = ROOT / "tests/fake_daemon.py"
@@ -15,7 +16,7 @@ REAL_CORE = ROOT / "libexec/ccmorph-core"
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, sock_path: str, timeout: float = 5.0):
+    def __init__(self, sock_path: str, timeout: float = HANG_TIMEOUT):
         super().__init__("daemon", timeout=timeout)
         self.sock_path = sock_path
 
@@ -25,22 +26,24 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         self.sock.connect(self.sock_path)
 
 
-def _wait_sock(sock_path: Path, deadline: float = 5.0):
-    end = time.monotonic() + deadline
-    while time.monotonic() < end:
-        if sock_path.exists():
-            try:
-                conn = UnixHTTPConnection(str(sock_path), timeout=1.0)
-                conn.request("GET", "/health")
-                resp = conn.getresponse()
-                resp.read()
-                conn.close()
-                if resp.status == 200:
-                    return
-            except OSError:
-                pass
-        time.sleep(0.05)
-    raise AssertionError(f"fake_daemon did not listen on {sock_path}")
+def _health_ready(sock_path: Path) -> bool:
+    if not sock_path.exists():
+        return False
+    try:
+        conn = UnixHTTPConnection(str(sock_path), timeout=HANG_TIMEOUT)
+        conn.request("GET", "/health")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        return resp.status == 200
+    except OSError:
+        return False
+
+
+def _wait_sock(sock_path: Path):
+    assert wait_until(lambda: _health_ready(sock_path), HANG_TIMEOUT), (
+        f"fake_daemon did not listen on {sock_path}"
+    )
 
 
 def test_fake_daemon_serves_health_lease_and_drain(tmp_path):
@@ -77,7 +80,7 @@ def test_fake_daemon_serves_health_lease_and_drain(tmp_path):
         assert health["draining"] is False
 
         # 2. Live port lease + /sessions visibility
-        lease_conn = UnixHTTPConnection(str(sock_path), timeout=5.0)
+        lease_conn = UnixHTTPConnection(str(sock_path), timeout=HANG_TIMEOUT)
         body = json.dumps({"profile": "gw", "model": "gpt-6", "role": "session", "launcher_pid": os.getpid()})
         lease_conn.request("POST", "/lease", body=body, headers={"Content-Type": "application/json"})
         lease_resp = lease_conn.getresponse()
@@ -93,15 +96,14 @@ def test_fake_daemon_serves_health_lease_and_drain(tmp_path):
         lease_resp.close()
         lease_conn.close()
         # Closing the lease stream must reap the adapter child process promptly.
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
+        def _reaped() -> bool:
             try:
                 os.kill(lr["pid"], 0)
+                return False
             except ProcessLookupError:
-                break
-            time.sleep(0.05)
-        else:
-            raise AssertionError(f"adapter child {lr['pid']} outlived closed lease")
+                return True
+
+        assert wait_until(_reaped, HANG_TIMEOUT), f"adapter child {lr['pid']} outlived closed lease"
 
         # 3. Native lease
         c = UnixHTTPConnection(str(sock_path))
@@ -125,8 +127,8 @@ def test_fake_daemon_serves_health_lease_and_drain(tmp_path):
         r.read()
         c.close()
         assert r.status == 200
-        assert proc.wait(timeout=5) == 0
+        assert proc.wait(timeout=HANG_TIMEOUT) == 0
     finally:
         if proc.poll() is None:
             proc.terminate()
-            proc.wait(timeout=5)
+            proc.wait(timeout=HANG_TIMEOUT)

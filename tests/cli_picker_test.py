@@ -288,11 +288,19 @@ def run_pty(command, env, exchanges=(), size=(24, 100), library=CCMORPH):
 
 
 # Stop a launch at the adapter boundary: a core whose `adapter` reports the model
-# it was asked for as its refusal (the launch prints it on stderr) and fails, all
-# else the real core.
-ADAPTER_BOUNDARY = r'''mkdir -p "$HOME/core"
+# it was asked for as its refusal (the launch prints it on stderr) and fails,
+# routing `daemon` through tests/fake_daemon.py over daemon.sock, all else the
+# real core.
+FAKE_DAEMON = ROOT / 'tests/fake_daemon.py'
+ADAPTER_BOUNDARY = (
+    r'''mkdir -p "$HOME/core"
 real="$_CCMORPH_LIBEXEC_DIR/ccmorph-core"
 printf '%s\n' '#!/bin/sh' "real='$real'" \
+  'if [ "$1" = daemon ]; then shift; exec "'''
+    + sys.executable
+    + '" "'
+    + str(FAKE_DAEMON)
+    + r'''" "$0" "$real" "$@"; fi' \
   'if [ "$1" = adapter ]; then m=; p=; for a in "$@"; do [ "$p" = --model ] && m=$a; p=$a; done; printf "EXIT=SELECTED=<%s>\n" "$m"; exit 1; fi' \
   'exec "$real" "$@"' > "$HOME/core/ccmorph-core"
 chmod +x "$HOME/core/ccmorph-core"
@@ -303,6 +311,7 @@ mkdir -p "$HOME/bin"
 ln -sfn "$real" "$HOME/bin/ccmorph"
 _CCMORPH_LIBEXEC_DIR="$HOME/core"
 '''
+)
 
 # GH-260's endings for an unreachable gateway, as a launch states them: the
 # refused port named, or the bounded no-answer sentence. The launch's probe may
