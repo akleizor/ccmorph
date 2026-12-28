@@ -190,6 +190,86 @@ func TestDaemonDrainHandsOverSocketWhileKeepingActiveLease(t *testing.T) {
 	}
 }
 
+func TestDaemonHandoverDoesNotUnlinkReplacementSocket(t *testing.T) {
+	for _, action := range []string{"drain", "close"} {
+		t.Run(action, func(t *testing.T) {
+			state := t.TempDir()
+			profiles := filepath.Join(state, "profiles")
+			if err := os.MkdirAll(profiles, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k\n")
+
+			ds1 := newDaemonServer(state, profiles, false, nil)
+			ds1.idleDaemon = 0
+			ds1.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+				return &adapter.Instance{Profile: o.Profile, Port: 43001}, nil
+			}
+			if err := ds1.StartControl(); err != nil {
+				t.Fatal(err)
+			}
+			defer ds1.Close()
+
+			var l1 *util.DaemonLease
+			if action == "drain" {
+				var ok bool
+				l1, ok = util.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 301, io.Discard)
+				if !ok || l1.Port != "43001" {
+					t.Fatalf("l1 = ok:%v port:%q", ok, l1.Port)
+				}
+				defer l1.Close()
+			}
+
+			// Drain unlinks ds1's socket before closing its listener. Arrange the
+			// same handover window deterministically: ds1's old path is gone while
+			// its listener is still open, and ds2 binds the path in between.
+			if err := os.Remove(ds1.sockPath); err != nil {
+				t.Fatal(err)
+			}
+
+			ds2 := newDaemonServer(state, profiles, false, nil)
+			ds2.idleDaemon = 0
+			ds2.startInst = func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+				return &adapter.Instance{Profile: o.Profile, Port: 43002}, nil
+			}
+			if err := ds2.StartControl(); err != nil {
+				t.Fatalf("ds2 StartControl: %v", err)
+			}
+			defer ds2.Close()
+
+			if action == "drain" {
+				ds1.Drain()
+			} else {
+				ds1.Close()
+			}
+
+			if _, err := os.Stat(ds2.sockPath); err != nil {
+				t.Fatalf("old daemon %s removed replacement socket: %v", action, err)
+			}
+			if _, err := util.ProbeDaemonHealth(ds2.sockPath); err != nil {
+				t.Fatalf("replacement daemon unhealthy after old %s: %v", action, err)
+			}
+			l2, ok := util.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 302, io.Discard)
+			if !ok || l2.Port != "43002" {
+				t.Fatalf("l2 on ds2 after old %s = ok:%v port:%q, want 43002", action, ok, l2.Port)
+			}
+			l2.Close()
+
+			if l1 != nil {
+				l1.Close()
+				select {
+				case <-ds1.Done():
+				case <-time.After(2 * time.Second):
+					t.Fatal("ds1 did not exit after its last lease closed")
+				}
+				if _, err := util.ProbeDaemonHealth(ds2.sockPath); err != nil {
+					t.Fatalf("ds1 shutdown after handover broke ds2 socket: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestDaemonAutoIdleExitsWhenZeroLeases(t *testing.T) {
 	state := t.TempDir()
 	profiles := filepath.Join(state, "profiles")

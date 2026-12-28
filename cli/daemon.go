@@ -193,6 +193,12 @@ func (d *daemonServer) StartControl() error {
 	if err != nil {
 		return err
 	}
+	// A replacement daemon may bind d.sockPath before this listener closes
+	// (Drain unlinks first, then closes). Let unlinkOwnedSocketLocked remove
+	// only the socket this daemon bound instead of net's path unlink on close.
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
 	_ = os.Chmod(d.sockPath, 0o600)
 	info, _ := os.Stat(d.sockPath)
 
