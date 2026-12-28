@@ -1,4 +1,4 @@
-package agyadapter
+package acpbridge
 
 import (
 	"bufio"
@@ -16,18 +16,18 @@ import (
 )
 
 func TestServeHelperProcess(t *testing.T) {
-	if os.Getenv("AGY_SERVE_HELPER") != "1" {
+	if os.Getenv("ACP_SERVE_HELPER") != "1" {
 		return
 	}
-	args := strings.Split(os.Getenv("AGY_SERVE_ARGS"), "\n")
-	os.Exit(Serve(args))
+	args := strings.Split(os.Getenv("ACP_SERVE_ARGS"), "\n")
+	os.Exit(Serve(testBackend(), args))
 }
 
 func TestServeShutdownKillsTermIgnoringTurnGroup(t *testing.T) {
 	home := t.TempDir()
 	tmp := filepath.Join(t.TempDir(), "ccmorph-bridge-test")
 	pgidFile := filepath.Join(t.TempDir(), "child.pgid")
-	agy := fakeAgy(t, `trap '' TERM
+	cli := fakeCLI(t, `trap '' TERM
 printf '%d\n' "$$" > '`+pgidFile+`'
 while IFS= read -r line; do
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -51,9 +51,9 @@ done`)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestServeHelperProcess$")
 	cmd.Env = append(os.Environ(),
 		"HOME="+home,
-		"AGY_SERVE_HELPER=1",
+		"ACP_SERVE_HELPER=1",
 		"CCMORPH_BRIDGE_KEY=test-key",
-		"AGY_SERVE_ARGS="+strings.Join([]string{"--port", "0", "--tmp", tmp, "--agy", agy}, "\n"),
+		"ACP_SERVE_ARGS="+strings.Join([]string{"--port", "0", "--tmp", tmp, "--bin", cli}, "\n"),
 	)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -78,7 +78,7 @@ done`)
 		_, _ = http.DefaultClient.Do(req)
 	}()
 
-	// Wait for fake agy to record its PGID.
+	// Wait for fake CLI to record its PGID.
 	var childPGID int
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -91,7 +91,7 @@ done`)
 	}
 	if childPGID <= 0 {
 		_ = cmd.Process.Kill()
-		t.Fatal("fake agy did not start")
+		t.Fatal("fake CLI did not start")
 	}
 
 	_ = cmd.Process.Signal(syscall.SIGTERM)

@@ -360,6 +360,7 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 		"quirks":         "quirks",
 		"translator":     "[translator]",
 		"adapter":        "adapter",
+		"acpbridge":      "acpbridge",
 		"agyadapter":     "agyadapter",
 		"rc":             "rc",
 		"cli":            "cli",
@@ -383,7 +384,8 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 		"adapter":        {"leaf", "domain", "util", "shim", "quirks", "translator"},
 		"cli":            {"leaf", "domain", "util", "shim", "quota", "agentproxy", "router", "adapter"},
 		"cmd":            {"leaf", "domain", "util", "shim", "quota", "agentproxy", "quirks", "adapter", "translator", "cli", "rc"},
-		"agyadapter":     {"leaf", "domain", "util"},
+		"acpbridge":      {"leaf", "domain", "util"},
+		"agyadapter":     {"leaf", "domain", "util", "acpbridge"},
 		"rc":             {"leaf", "domain", "util", "agentproxy"},
 		"cmd-driver-agy": {"util", "agyadapter"},
 	}

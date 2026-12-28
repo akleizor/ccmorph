@@ -53,6 +53,8 @@ components:
     in: [translator]
   adapter:
     in: adapter
+  acpbridge:
+    in: acpbridge
   agyadapter:
     in: agyadapter
   rc:
@@ -90,8 +92,10 @@ deps:
     mayDependOn: [leaf, domain, util, shim, quota, agentproxy, router, adapter]
   cmd:
     mayDependOn: [leaf, domain, util, shim, quota, agentproxy, quirks, adapter, translator, cli, rc]
-  agyadapter:
+  acpbridge:
     mayDependOn: [leaf, domain, util]
+  agyadapter:
+    mayDependOn: [leaf, domain, util, acpbridge]
   rc:
     mayDependOn: [leaf, domain, util, agentproxy]
   cmd-driver-agy:

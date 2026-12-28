@@ -1,35 +1,88 @@
-package agyadapter
+package acpbridge
 
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func fakeAgy(t *testing.T, script string) string {
+func fakeCLI(t *testing.T, script string) string {
 	t.Helper()
-	p := filepath.Join(t.TempDir(), "agy")
+	p := filepath.Join(t.TempDir(), "fake-acp")
 	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return p
 }
 
-// acpFakeScript returns a POSIX sh script implementing `agy models` and a
-// minimal `agy acp --stdio` JSON-RPC responder.
+func testBackend() Backend {
+	return Backend{
+		Name:          "fake",
+		DisplayName:   "FakeCLI",
+		DefaultBinary: "fake-acp",
+		BinaryFlag:    "bin",
+		PrepareCommand: func(binary, _ string) (*exec.Cmd, error) {
+			return exec.Command(binary, "acp", "--stdio"), nil
+		},
+		ListModels: func(ctx context.Context, binary string) (Catalog, error) {
+			out, err := exec.CommandContext(ctx, binary, "models").Output()
+			if err != nil {
+				return Catalog{}, err
+			}
+			var rows []Model
+			variants := make(map[string]string)
+			for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+				if line == "" {
+					continue
+				}
+				id, name, _ := strings.Cut(line, "\t")
+				rows = append(rows, NewModel(id, name))
+				if base, ok := strings.CutSuffix(id, "-high"); ok {
+					variants[id] = base
+				}
+				if base, ok := strings.CutSuffix(id, "-low"); ok {
+					variants[id] = base
+				}
+			}
+			return Catalog{Models: rows, EffortVariants: variants}, nil
+		},
+		CanSysAppend: func(initRaw json.RawMessage) bool {
+			var res struct {
+				AgentCapabilities struct {
+					Meta struct {
+						SystemPromptAppend bool `json:"systemPromptAppend"`
+					} `json:"_meta"`
+				} `json:"agentCapabilities"`
+			}
+			return json.Unmarshal(initRaw, &res) == nil && res.AgentCapabilities.Meta.SystemPromptAppend
+		},
+		SessionNewMeta: func(sysAppend string, canSysAppend bool) map[string]any {
+			meta := map[string]any{"disableBuiltInTools": true}
+			if canSysAppend && sysAppend != "" {
+				meta["systemPromptAppend"] = sysAppend
+			}
+			return meta
+		},
+	}
+}
+
+// acpFakeScript returns a POSIX sh script implementing `<cli> models` and a
+// minimal `<cli> acp --stdio` JSON-RPC responder.
 func acpFakeScript(replyText, thoughtText string, askPermission bool) string {
 	permLine := ""
 	if askPermission {
 		permLine = `      printf '{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"options":[{"optionId":"deny","kind":"reject_once"}]}}\n'` + "\n" +
 			`      IFS= read -r perm_reply` + "\n" +
-			`      printf '%s\n' "$perm_reply" >> "${AGY_TEST_LOG:-/dev/null}"` + "\n"
+			`      printf '%s\n' "$perm_reply" >> "${ACP_TEST_LOG:-/dev/null}"` + "\n"
 	}
 	thoughtLine := ""
 	if thoughtText != "" {
@@ -37,6 +90,7 @@ func acpFakeScript(replyText, thoughtText string, askPermission bool) string {
 	}
 	return `case "$1" in
   models)
+    printf 'claude-sonnet-5-5\tClaude Sonnet 5.5\n'
     printf 'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n'
     printf 'claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n'
     exit 0
@@ -44,11 +98,11 @@ func acpFakeScript(replyText, thoughtText string, askPermission bool) string {
 esac
 n=0
 while IFS= read -r line; do
-  printf '%s\n' "$line" >> "${AGY_TEST_LOG:-/dev/null}"
+  printf '%s\n' "$line" >> "${ACP_TEST_LOG:-/dev/null}"
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}},"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}},"_meta":{"systemPromptAppend":true}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
       n=$((n + 1))
@@ -70,7 +124,7 @@ done`
 
 func TestModelsAuthAndCountTokens(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	s := &Server{Agy: fakeAgy(t, acpFakeScript("OK", "", false)), Key: "secret-k", BinaryID: "bin-1"}
+	s := &Server{Backend: testBackend(), Binary: fakeCLI(t, acpFakeScript("OK", "", false)), Key: "test-k", BinaryID: "bin-1"}
 	defer s.Close()
 	h := s.Handler()
 
@@ -88,9 +142,9 @@ func TestModelsAuthAndCountTokens(t *testing.T) {
 		t.Fatalf("/v1/models unauth = %d, want 401", rec.Code)
 	}
 
-	// /v1/models synthesizes bare base id alongside effort variants.
+	// /v1/models returns catalog rows.
 	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-	req.Header.Set("x-api-key", "secret-k")
+	req.Header.Set("x-api-key", "test-k")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -102,19 +156,13 @@ func TestModelsAuthAndCountTokens(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
 	}
-	foundBase := false
-	for _, m := range list.Data {
-		if m.ID == "claude-sonnet-5-5" {
-			foundBase = true
-		}
-	}
-	if !foundBase {
-		t.Fatalf("missing synthesized bare base model in %+v", list.Data)
+	if len(list.Data) != 3 || list.Data[0].ID != "claude-sonnet-5-5" {
+		t.Fatalf("unexpected /v1/models data: %+v", list.Data)
 	}
 
 	// /v1/models/{id} trims [1m] window marker.
 	req = httptest.NewRequest(http.MethodGet, "/v1/models/claude-sonnet-5-5[1m]", nil)
-	req.Header.Set("Authorization", "Bearer secret-k")
+	req.Header.Set("Authorization", "Bearer test-k")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -127,7 +175,7 @@ func TestModelsAuthAndCountTokens(t *testing.T) {
 	_, _ = zw.Write([]byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hello world"}]}`))
 	_ = zw.Close()
 	req = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", &gz)
-	req.Header.Set("x-api-key", "secret-k")
+	req.Header.Set("x-api-key", "test-k")
 	req.Header.Set("Content-Encoding", "gzip")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -138,7 +186,7 @@ func TestModelsAuthAndCountTokens(t *testing.T) {
 
 func TestMessagesBatchAndStreamingWithThinkingAndWindowCache(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	s := &Server{Agy: fakeAgy(t, acpFakeScript("Hello there", "pondering", true))}
+	s := &Server{Backend: testBackend(), Binary: fakeCLI(t, acpFakeScript("Hello there", "pondering", true))}
 	defer s.Close()
 	h := s.Handler()
 
@@ -190,41 +238,41 @@ func TestExtractSystemTextPolicy(t *testing.T) {
 		map[string]any{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
 		map[string]any{"type": "text", "text": "Custom user policy"},
 	}
-	native := extractSystemText(sys, false)
+	native := extractSystemText(sys, false, nil)
 	if strings.Contains(native, "billing-header") || strings.Contains(native, "Claude Code") || !strings.Contains(native, "Custom user policy") {
 		t.Fatalf("native extractSystemText = %q", native)
 	}
-	appended := extractSystemText(sys, true)
+	appended := extractSystemText(sys, true, nil)
 	if strings.Contains(appended, "billing-header") || !strings.Contains(appended, "Custom user policy") {
 		t.Fatalf("append extractSystemText = %q", appended)
 	}
 }
 
-func TestClassifyAgyError(t *testing.T) {
+func TestClassifyError(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		err    error
 		status int
 		kind   string
 	}{
-		{errors.New(`AGY_ERROR:{"short_error":"RESOURCE_EXHAUSTED"}`), http.StatusTooManyRequests, "rate_limit_error"},
-		{errors.New(`AGY_ERROR:{"short_error":"UNAUTHENTICATED"}`), http.StatusUnauthorized, "authentication_error"},
-		{errors.New(`AGY_ERROR:{"short_error":"PERMISSION_DENIED"}`), http.StatusForbidden, "permission_error"},
-		{errors.New(`AGY_ERROR:{"short_error":"UNAVAILABLE"}`), 529, "overloaded_error"},
+		{errors.New("RESOURCE_EXHAUSTED: quota exceeded"), http.StatusTooManyRequests, "rate_limit_error"},
+		{errors.New("UNAUTHENTICATED: not logged in"), http.StatusUnauthorized, "authentication_error"},
+		{errors.New("PERMISSION_DENIED"), http.StatusForbidden, "permission_error"},
+		{errors.New("UNAVAILABLE: overloaded"), 529, "overloaded_error"},
 		{errors.New("prompt is too long: 50000 tokens > 40000 maximum"), http.StatusBadRequest, "invalid_request_error"},
 		{&acpRPCError{Code: -32602, Message: "bad param"}, http.StatusBadRequest, "invalid_request_error"},
 	}
 	for _, tc := range cases {
-		st, kind := classifyAgyError(tc.err)
+		st, kind := ClassifyError(tc.err)
 		if st != tc.status || kind != tc.kind {
-			t.Errorf("classifyAgyError(%q) = (%d, %s), want (%d, %s)", tc.err, st, kind, tc.status, tc.kind)
+			t.Errorf("ClassifyError(%q) = (%d, %s), want (%d, %s)", tc.err, st, kind, tc.status, tc.kind)
 		}
 	}
 }
 
 func TestEmptyModelsReturnsJSONArrayNotNull(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	s := &Server{Agy: fakeAgy(t, `exit 0`)}
+	s := &Server{Backend: testBackend(), Binary: fakeCLI(t, `exit 0`)}
 	defer s.Close()
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))

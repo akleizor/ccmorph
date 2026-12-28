@@ -1,4 +1,4 @@
-package agyadapter
+package acpbridge
 
 import (
 	"slices"

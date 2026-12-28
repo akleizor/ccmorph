@@ -1,4 +1,4 @@
-package agyadapter
+package acpbridge
 
 import (
 	"bytes"
@@ -152,7 +152,7 @@ func formatToolInstructions(tag string, tools []toolDef) string {
 	)
 }
 
-func formatToolFooter(tag string, tools []toolDef) string {
+func formatToolFooter(tag string, tools []toolDef, displayName string) string {
 	names := make([]string, 0, min(len(tools), 25))
 	for _, t := range tools {
 		if len(names) < 25 || !strings.HasPrefix(t.Name, "mcp__") {
@@ -163,10 +163,13 @@ func formatToolFooter(tag string, tools []toolDef) string {
 	if omitted := len(tools) - len(names); omitted > 0 {
 		extra = fmt.Sprintf(" (+%d more declared above)", omitted)
 	}
+	if displayName == "" {
+		displayName = "CLI"
+	}
 	return fmt.Sprintf(
 		"[Anthropic API Bridge Reminder: Your ONLY usable tools are the client tools declared above (%s%s). "+
-			"Built-in Antigravity tools are disabled. To call a client tool, emit raw %s and stop.]",
-		strings.Join(names, ", "), extra, toolCallSyntax(tag),
+			"Built-in %s tools are disabled. To call a client tool, emit raw %s and stop.]",
+		strings.Join(names, ", "), extra, displayName, toolCallSyntax(tag),
 	)
 }
 

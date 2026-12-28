@@ -17,8 +17,8 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-SHARDED_PKGS = ("util", "cli", "agyadapter", "ctxwindow")
-PKG_SHARD_CAP = {"cli": 8, "agyadapter": 3, "ctxwindow": 3}
+SHARDED_PKGS = ("util", "cli", "acpbridge", "ctxwindow")
+PKG_SHARD_CAP = {"cli": 8, "acpbridge": 3, "ctxwindow": 3}
 
 
 def _reset_signals() -> None:
@@ -146,7 +146,7 @@ def main() -> int:
             sys.stdout.write(out)
         return rc
 
-    active_pkgs = ("cli",) if mode == "cli" else ("cli", "agyadapter", "ctxwindow") if mode == "cli+other" else ("util",) if mode == "util+other" else SHARDED_PKGS
+    active_pkgs = ("cli",) if mode == "cli" else ("cli", "acpbridge", "ctxwindow") if mode == "cli+other" else ("util",) if mode == "util+other" else SHARDED_PKGS
     need_other = mode in ("all", "cli+other", "util+other")
     if mode in ("cli+other", "util+other"):
         other_idx, other_total = job_idx, job_total

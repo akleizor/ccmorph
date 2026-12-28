@@ -1,4 +1,4 @@
-package agyadapter
+package acpbridge
 
 import (
 	"encoding/json"
@@ -29,7 +29,7 @@ func TestTurnOutputBatchAndStreamParity(t *testing.T) {
 	res.Usage.OutputTokens = 20
 
 	// 1. Batch with disableParallel=true drops second tool call & post-tool whitespace.
-	batch := newTurnOutput(nil, false, "msg_1", "claude-sonnet-5-5", tag, allowed, nil, true, true, false)
+	batch := newTurnOutput(nil, false, "msg_1", "claude-sonnet-5-5", tag, "test-thought", nil, allowed, nil, true, true, false)
 	bStop, bSeq := batch.finishBlocks(res)
 	_, bRec := batch.digest()
 	if bStop != "tool_use" || bSeq != nil || bRec {
@@ -41,7 +41,7 @@ func TestTurnOutputBatchAndStreamParity(t *testing.T) {
 
 	// 2. Streaming byte-by-byte produces identical stop reason, block count, and digest.
 	rec := httptest.NewRecorder()
-	stream := newTurnOutput(rec, true, "msg_1", "claude-sonnet-5-5", tag, allowed, nil, true, true, false)
+	stream := newTurnOutput(rec, true, "msg_1", "claude-sonnet-5-5", tag, "test-thought", nil, allowed, nil, true, true, false)
 	stream.thought("plan ")
 	stream.thought("first")
 	for i := 0; i < len(raw); i++ {
@@ -90,7 +90,7 @@ func TestTurnOutputStripsJSONFenceStreamAndBatch(t *testing.T) {
 	res := Result{StopReason: "end_turn", Response: fenced}
 
 	// Batch
-	b := newTurnOutput(nil, false, "msg_b", "m", "", nil, nil, false, false, true)
+	b := newTurnOutput(nil, false, "msg_b", "m", "", "", nil, nil, nil, false, false, true)
 	bStop, bSeq := b.finishBlocks(res)
 	msg := b.message(res, bStop, bSeq)
 	bJSON, _ := json.Marshal(msg["content"])
@@ -100,7 +100,7 @@ func TestTurnOutputStripsJSONFenceStreamAndBatch(t *testing.T) {
 
 	// Stream
 	rec := httptest.NewRecorder()
-	s := newTurnOutput(rec, true, "msg_s", "m", "", nil, nil, false, false, true)
+	s := newTurnOutput(rec, true, "msg_s", "m", "", "", nil, nil, nil, false, false, true)
 	for _, chunk := range []string{"```", "json\n", "{\"ok\":", "true}\n```"} {
 		s.delta(chunk)
 	}
@@ -115,15 +115,15 @@ func TestTurnOutputFailPreAndMidStream(t *testing.T) {
 	t.Parallel()
 	// Pre-stream error writes HTTP JSON error with Retry-After on 429.
 	rec := httptest.NewRecorder()
-	o := newTurnOutput(rec, true, "msg_e1", "m", "", nil, nil, false, false, false)
-	o.fail(rec, errors.New(`AGY_ERROR:{"short_error":"RESOURCE_EXHAUSTED"}`))
+	o := newTurnOutput(rec, true, "msg_e1", "m", "", "", nil, nil, nil, false, false, false)
+	o.fail(rec, errors.New("RESOURCE_EXHAUSTED: quota exceeded"))
 	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "5" {
 		t.Fatalf("pre-stream 429: code=%d headers=%v", rec.Code, rec.Header())
 	}
 
 	// Mid-stream error writes SSE error event after 200 already sent.
 	rec2 := httptest.NewRecorder()
-	o2 := newTurnOutput(rec2, true, "msg_e2", "m", "", nil, nil, false, false, false)
+	o2 := newTurnOutput(rec2, true, "msg_e2", "m", "", "", nil, nil, nil, false, false, false)
 	o2.delta("partial")
 	o2.fail(rec2, errors.New("boom"))
 	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "event: error") {

@@ -165,7 +165,7 @@ func TestClassifyAutoAgyUsesDeclaredEndpointWithoutInference(t *testing.T) {
 	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	ht := &handlerTransport{h: (&agyadapter.Server{Agy: fake}).Handler()}
+	ht := &handlerTransport{h: agyadapter.NewServer(fake).Handler()}
 	swap(t, &probeClient, func() *http.Client { return &http.Client{Transport: ht} })
 
 	// 1) Picked model launch.

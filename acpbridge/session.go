@@ -1,4 +1,4 @@
-package agyadapter
+package acpbridge
 
 import (
 	"context"
@@ -132,7 +132,7 @@ func (r *acpRunner) putSession(c *acpClient, s *cachedSession) {
 	}
 }
 
-func (r *acpRunner) acquire(ctx context.Context, agy, workDir string) (*acpClient, error) {
+func (r *acpRunner) acquire(ctx context.Context, backend Backend, binary, workDir string) (*acpClient, error) {
 	r.mu.Lock()
 	if r.client != nil && r.client.alive() {
 		c := r.client
@@ -149,7 +149,7 @@ func (r *acpRunner) acquire(ctx context.Context, agy, workDir string) (*acpClien
 
 	bootCtx, cancel := context.WithTimeout(ctx, acpBootTimeout)
 	defer cancel()
-	c, err := startACPClient(bootCtx, agy, workDir)
+	c, err := startACPClient(bootCtx, backend, binary, workDir)
 	if err != nil {
 		return nil, err
 	}
@@ -183,11 +183,11 @@ func (r *acpRunner) dropClient(c *acpClient) {
 	c.close(true)
 }
 
-func (r *acpRunner) prewarm(ctx context.Context, agy, workDir string) {
-	if agy == "" || r.shuttingDown.Load() {
+func (r *acpRunner) prewarm(ctx context.Context, backend Backend, binary, workDir string) {
+	if binary == "" || r.shuttingDown.Load() {
 		return
 	}
-	if c, err := r.acquire(ctx, agy, workDir); err == nil {
+	if c, err := r.acquire(ctx, backend, binary, workDir); err == nil {
 		c.active.Add(-1)
 	}
 }
@@ -203,9 +203,9 @@ func (r *acpRunner) closeAll() {
 	}
 }
 
-func (r *acpRunner) run(ctx context.Context, agy string, in acpTurnInput, hooks turnHooks, finalize func(Result) ([32]byte, bool)) (Result, error) {
+func (r *acpRunner) run(ctx context.Context, backend Backend, binary string, in acpTurnInput, hooks turnHooks, finalize func(Result) ([32]byte, bool)) (Result, error) {
 	for attempt := 0; attempt < 2; attempt++ {
-		c, err := r.acquire(ctx, agy, in.workDir)
+		c, err := r.acquire(ctx, backend, binary, in.workDir)
 		if err != nil {
 			return Result{}, err
 		}
@@ -276,7 +276,7 @@ func (r *acpRunner) openSessionLease(ctx context.Context, c *acpClient, in acpTu
 		if !seeded && len(in.messages) > 1 {
 			return sessionLease{}, fmt.Errorf("prompt is too long: %d tokens > %d maximum", (len(prompt)+3)/4, acpMaxPromptBytes/4)
 		}
-		return sessionLease{}, fmt.Errorf("single turn or tool definitions exceed agy limit (%d bytes > %d bytes)", len(prompt), acpMaxPromptBytes)
+		return sessionLease{}, fmt.Errorf("single turn or tool definitions exceed %s prompt limit (%d bytes > %d bytes)", c.backend.name(), len(prompt), acpMaxPromptBytes)
 	}
 	sid, err := c.newSession(ctx, in.workDir, sysAppend)
 	if err != nil {
