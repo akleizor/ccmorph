@@ -323,8 +323,12 @@ func TestInstanceClassificationFailureIsolation(t *testing.T) {
 					}
 					want = fmt.Sprintf("model 'bad' is cached as unusable on %s (unsupported); choose another model. Cache: %s", second.URL, cache)
 				case "probed-unusable":
-					swap(t, &dialectAutoFn, func(context.Context, string, string, string) (string, string, int) { return "unusable", "no metadata", 404 })
-					swap(t, &dialectOfFn, func(context.Context, string, string, string, bool) (string, string, int) { return "unusable", "unsupported", 404 })
+					swap(t, &dialectAutoFn, func(context.Context, string, string, string) (string, string, int) {
+						return "unusable", "no metadata", 404
+					})
+					swap(t, &dialectOfFn, func(context.Context, string, string, string, bool) (string, string, int) {
+						return "unusable", "unsupported", 404
+					})
 					want = fmt.Sprintf("model 'bad' is unusable on %s (unsupported)", second.URL)
 				case "lock-required", "lock-empty":
 					swap(t, &lockWait, time.Duration(0))

@@ -615,7 +615,9 @@ func TestClassifyProbesOnlySelectedModelOnce(t *testing.T) { // test_missing_dec
 		calls++
 		return "chat", "", 200
 	})
-	swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) { panic("unrelated model scan") })
+	swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) {
+		panic("unrelated model scan")
+	})
 	for range 2 {
 		if _, err := classify("https://gateway", "k", cache, "m", true); err != nil {
 			t.Fatal(err)
@@ -747,7 +749,10 @@ func TestSelectedModelMapIsClassifiedAndForwarded(t *testing.T) { // test_select
 		raw, _ := json.Marshal(c.mapping)
 		stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway", "CCMORPH_MODEL_MAP": string(raw)})
 		var required string
-		swap(t, &classifyFn, func(_ context.Context, _, _, _, req string, _ bool) ([]Row, error) { required = req; return []Row{row("anthropic")}, nil })
+		swap(t, &classifyFn, func(_ context.Context, _, _, _, req string, _ bool) ([]Row, error) {
+			required = req
+			return []Row{row("anthropic")}, nil
+		})
 		var gotMap map[string]any
 		swap(t, &frontDirectlyFn, func(_ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, m map[string]any) int {
 			gotMap = m
@@ -801,7 +806,10 @@ func TestNativeLaunchRejectsMappedChatBeforeUpstreamPost(t *testing.T) { // test
 			stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": upstream, "CCMORPH_MODEL_MAP": string(raw)})
 			swap(t, &profileDirs, dir)
 			var required string
-			swap(t, &classifyFn, func(_ context.Context, _, _, _, req string, _ bool) ([]Row, error) { required = req; return []Row{row("anthropic")}, nil })
+			swap(t, &classifyFn, func(_ context.Context, _, _, _, req string, _ bool) ([]Row, error) {
+				required = req
+				return []Row{row("anthropic")}, nil
+			})
 			edge := portOutsideTheEphemeralPool(t)
 			swap(t, &freePortFn, func() (int, error) { return edge, nil })
 			swap(t, &exitFn, func(int) { runtime.Goexit() })

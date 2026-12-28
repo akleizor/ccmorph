@@ -156,7 +156,10 @@ func TestPrintConfigRedactsAKeyNeedingEscaping(t *testing.T) { // test_a_key_nee
 // judged before anything starts, nothing is contacted, and the token never
 // reaches an output stream.
 func TestLongLivedEndpointRefusesBadInputsBeforeStarting(t *testing.T) {
-	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) { t.Error("something was contacted"); return nil, nil })
+	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) {
+		t.Error("something was contacted")
+		return nil, nil
+	})
 	dir := t.TempDir()
 	tokenFile := func(name, text string, mode os.FileMode) string {
 		p := filepath.Join(dir, name)

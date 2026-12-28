@@ -252,7 +252,9 @@ func TestStaleFallbackUpgradeFailurePreservesWorkingRow(t *testing.T) {
 	// 2. Direct selection of stale chat row hits transient 503 on re-probe:
 	// must keep serving and caching the working stale row instead of dying.
 	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", "", 0 })
-	swap(t, &dialectOfFn, func(_ context.Context, _, _, _ string, _ bool) (string, string, int) { return "unusable", "503 overloaded", 503 })
+	swap(t, &dialectOfFn, func(_ context.Context, _, _, _ string, _ bool) (string, string, int) {
+		return "unusable", "503 overloaded", 503
+	})
 	rows2, err := classify(base, "k", cache1, "chat-only", true)
 	if err != nil || len(rows2) != 1 || rows2[0].Dialect != "chat" {
 		t.Fatalf("transient 503 on stale re-probe must preserve working chat row: rows=%+v err=%v", rows2, err)
