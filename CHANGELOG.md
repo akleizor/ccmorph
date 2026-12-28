@@ -7,6 +7,11 @@
 
 ## Unreleased
 
+## v0.6.73 — 2026-12-28
+
+- **Preserve 1h cache TTL for Claude models on gateways**: skip `portableCacheMarkers` rewriting when the resolved wire model is a Claude model (`claude-*` or bare Anthropic tier alias), restoring explicit `1h` prompt-cache writes on multi-model gateways while keeping portable markers for non-Claude models and Claude→non-Claude `model_map` targets (#2193, #2196).
+- **Cleanup & test isolation**: retire legacy usage-receipt and cache migrations (#2189), replace pathlib emulation in `rc` with Go stdlib and `util/paths` (#2188), simplify uninstall discovery and completion hints (#2186, #2187), and keep CLI harness temp dirs, `HOME`, and Go probe telemetry isolated (#2138, #2191).
+
 ## v0.6.72 — 2026-12-28
 
 - **Native Go Remote Control cutover**: replace ~4.8K LOC of Python in `addons/remote-control/{ccmorph-rc,ccmorph-rc-hosts}` with thin `exec` wrappers dispatching directly to `ccmorph-core rc` and `ccmorph-core rc-hosts`, preserving live `--switch`/`--rehand`, shared-edge adoption, multi-folder hot-reloading supervision, `.claude/rc-host.json` reattachment, and atomic locking while dropping Python parity-parser emulation and manifest bloat (#2130, #2150, #2158, #2160).
