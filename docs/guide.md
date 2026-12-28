@@ -543,7 +543,9 @@ old tool result whose tool is no longer declared in the request (the gateway's
 declared references and saved transcripts are untouched. A `400` on a message
 request that carries `thinking` blocks is retried once without them (one line on the
 shim's stderr each time); if the retry is refused with another 4xx, you get the first
-refusal. On
+refusal. Once that resend is accepted, later requests to that upstream omit
+`thinking` blocks before the first attempt, so the round-trip is paid once rather
+than on every turn. On
 a model the translator serves on its chat path, the retry keeps the block that
 carries Gemini's thought signatures.
 

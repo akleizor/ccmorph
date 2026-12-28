@@ -1,6 +1,7 @@
 package quirks
 
 import (
+	"bytes"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -134,6 +135,138 @@ func TestStockHooksSendTheRequestUntouchedWhenAccepted(t *testing.T) {
 	}
 	if len(bodies) != 1 || bodies[0] != signedTurn {
 		t.Fatalf("upstream got %d bodies: %q", len(bodies), bodies)
+	}
+}
+
+// thinkingUpstream answers 400 whenever a request carries a thinking or
+// redacted_thinking block and 200 otherwise, recording every body it receives.
+type thinkingUpstream struct {
+	mu       sync.Mutex
+	bodies   [][]byte
+	refusals int
+}
+
+func (u *thinkingUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	b, _ := io.ReadAll(r.Body)
+	think := bytes.Contains(b, []byte(`"type":"thinking"`)) ||
+		bytes.Contains(b, []byte(`"type":"redacted_thinking"`))
+	u.mu.Lock()
+	u.bodies = append(u.bodies, append([]byte(nil), b...))
+	if think {
+		u.refusals++
+	}
+	u.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	if think {
+		w.WriteHeader(400)
+		w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"thinking blocks are not supported"}}`))
+		return
+	}
+	w.Write([]byte(`{"id":"msg_ok","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}]}`))
+}
+
+// Once the upstream accepts a resend without thinking blocks, later requests
+// omit them before the first attempt instead of paying another 400 round-trip.
+func TestThinkingRejectedUpstreamIsNotAskedTwice(t *testing.T) {
+	for _, tc := range []struct {
+		name, content, want string
+	}{
+		{"thinking and redacted_thinking both stripped",
+			`{"type":"thinking","thinking":"t","signature":"s"},{"type":"redacted_thinking","data":"AAA"},{"type":"text","text":"hello"}`,
+			`{"type":"text","text":"hello"}`},
+		{"redacted_thinking alone stripped",
+			`{"type":"redacted_thinking","data":"AAA"},{"type":"text","text":"hello"}`,
+			`{"type":"text","text":"hello"}`},
+		{"emptied assistant turn gets a placeholder",
+			`{"type":"thinking","thinking":"t","signature":"s"}`,
+			`{"type":"text","text":"."}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &thinkingUpstream{}
+			srv := httptest.NewServer(up)
+			defer srv.Close()
+			h, err := build("", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := shim.NewServer(srv.URL)
+			s.Hooks = h
+			front := httptest.NewServer(s)
+			defer front.Close()
+
+			body := `{"model":"m","messages":[{"role":"user","content":"hi"},` +
+				`{"role":"assistant","content":[` + tc.content + `]},` +
+				`{"role":"user","content":"again"}]}`
+			want := `{"model":"m","messages":[{"role":"user","content":"hi"},` +
+				`{"role":"assistant","content":[` + tc.want + `]},` +
+				`{"role":"user","content":"again"}]}`
+			send := func(n int) {
+				t.Helper()
+				resp, err := http.Post(front.URL+"/v1/messages", "application/json", strings.NewReader(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != 200 {
+					t.Fatalf("client request %d got status %d: %s", n, resp.StatusCode, got)
+				}
+			}
+			send(1)
+			send(2)
+
+			up.mu.Lock()
+			defer up.mu.Unlock()
+			if up.refusals != 1 {
+				t.Fatalf("upstream refused %d requests with 400, want 1 across both client requests", up.refusals)
+			}
+			if len(up.bodies) != 3 {
+				t.Fatalf("upstream saw %d requests, want first, one resend and the second without thinking", len(up.bodies))
+			}
+			if got := string(up.bodies[len(up.bodies)-1]); got != want {
+				t.Fatalf("second request reached upstream as %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// A 400 whose stripped resend is refused too is not proof the upstream rejects
+// thinking blocks: later requests must still carry them untouched.
+func TestARefusedResendDoesNotStripThinkingFromLaterRequests(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(b))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(400)
+		w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"bad request"}}`))
+	}))
+	defer up.Close()
+	h, err := build("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := shim.NewServer(up.URL)
+	s.Hooks = h
+	front := httptest.NewServer(s)
+	defer front.Close()
+	for i := 1; i <= 2; i++ {
+		resp, err := http.Post(front.URL+"/v1/messages", "application/json", strings.NewReader(signedTurn))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 400 {
+			t.Fatalf("client request %d status %d", i, resp.StatusCode)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 4 || bodies[2] != signedTurn {
+		t.Fatalf("later request was stripped after a refused resend: %q", bodies)
 	}
 }
 

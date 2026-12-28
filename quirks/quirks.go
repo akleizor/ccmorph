@@ -12,7 +12,8 @@
 //
 // On by default: dangling tool_reference repair, malformed/mismatched base64
 // image repair, and one resend without thinking blocks after a 400 on
-// POST /v1/messages.
+// POST /v1/messages. Once an upstream accepts that resend, later requests omit
+// thinking blocks before the first attempt.
 package quirks
 
 import (
@@ -24,6 +25,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/akleizor/ccmorph/shim"
@@ -66,7 +68,26 @@ func build(affinity, uaTemplate string) (shim.Hooks, error) {
 	if affinity != "" && !headerName.MatchString(affinity) {
 		return shim.Hooks{}, fmt.Errorf("CCMORPH_AFFINITY_HEADER must be a header name of [A-Za-z0-9-], got %q", affinity)
 	}
-	h := shim.Hooks{RepairRequest: repairRequest, ResendBody: resendWithoutThinking}
+	thinkingRejected := &atomic.Bool{}
+	h := shim.Hooks{
+		RepairRequest: func(body []byte) ([]byte, bool) {
+			out, changed := body, false
+			if thinkingRejected.Load() {
+				if stripped := stripThinking(out); stripped != nil {
+					out, changed = stripped, true
+				}
+			}
+			if repaired, ok := repairRequest(out); ok {
+				out, changed = repaired, true
+			}
+			if !changed {
+				return nil, false
+			}
+			return out, true
+		},
+		ResendBody:     resendWithoutThinking,
+		ResendAccepted: func() { thinkingRejected.Store(true) },
+	}
 	if affinity != "" {
 		h.OutboundHeaders = func(hd http.Header, session string) {
 			if session != "" {
@@ -298,6 +319,17 @@ func repairToolResult(body []byte, top, ms []shim.Member, known *map[string]bool
 // shim gives the client the first 400 (shim/server.go), so the real error is
 // never replaced by the repair's own refusal.
 func resendWithoutThinking(request, _ []byte) []byte {
+	out := stripThinking(request)
+	if out == nil {
+		return nil
+	}
+	fmt.Fprintln(os.Stderr, "shim: upstream answered 400; resending once without thinking blocks")
+	return out
+}
+
+// stripThinking removes thinking and redacted_thinking blocks from assistant
+// turns, or returns nil when the request carries none.
+func stripThinking(request []byte) []byte {
 	top, ok := topObject(request)
 	if !ok {
 		return nil
@@ -340,6 +372,5 @@ func resendWithoutThinking(request, _ []byte) []byte {
 	if len(edits) == 0 {
 		return nil
 	}
-	fmt.Fprintln(os.Stderr, "shim: upstream answered 400; resending once without thinking blocks")
 	return shim.Apply(request, edits)
 }

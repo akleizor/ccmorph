@@ -101,6 +101,9 @@ type Hooks struct {
 	// the real error. A retryable status (429, 5xx) is passed through and counted
 	// by the breaker as the failure it is. A panic means no resend.
 	ResendBody func(request, response []byte) []byte
+	// ResendAccepted runs once after a ResendBody resend was answered with a 2xx,
+	// so a hook can remember a repair this upstream accepts. A panic is ignored.
+	ResendAccepted func()
 }
 
 var hopByHop = map[string]bool{
@@ -831,6 +834,9 @@ func (s *Server) relay(rq *request) {
 	if restored {
 		data, ctype, status = firstData, firstType, 400 // only a 400 is resent
 	}
+	if resent && status >= 200 && status < 300 {
+		s.callResendAccepted()
+	}
 	if breaker != nil {
 		breaker.record(!retryStatus(status))
 	}
@@ -916,6 +922,16 @@ func (s *Server) callResend(request, response []byte) (out []byte) {
 		}
 	}()
 	return s.Hooks.ResendBody(request, response)
+}
+
+// callResendAccepted tells the hook the resend was accepted, shielding the
+// server from a panicking hook.
+func (s *Server) callResendAccepted() {
+	if s.Hooks.ResendAccepted == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	s.Hooks.ResendAccepted()
 }
 
 // streamSSE relays the stream. Every exit closes the client connection (the

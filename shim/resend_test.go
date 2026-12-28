@@ -92,6 +92,59 @@ func TestResendAfter400(t *testing.T) {
 	}
 }
 
+// The accepted callback fires once only when the resend itself gets a 2xx;
+// a refused resend or a non-JSON stream refusal never reaches it.
+func TestResendAcceptedRunsOnlyForAnAcceptedResend(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		script    []string
+		status    int
+		wantCalls int
+	}{
+		{"accepted", []string{"400", "200"}, 200, 1},
+		{"stream accepted", []string{"400 sse", "200"}, 200, 1},
+		{"refused twice", []string{"400", "400"}, 400, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &answering{script: tc.script}
+			srv := httptest.NewServer(up)
+			defer srv.Close()
+			s := NewServer(srv.URL)
+			calls := 0
+			s.Hooks = Hooks{
+				ResendBody: func(req, _ []byte) []byte {
+					if string(req) == resendOriginal {
+						return []byte(resendReplaced)
+					}
+					return nil
+				},
+				ResendAccepted: func() { calls++ },
+			}
+			resp := post(t, front(t, s), "/v1/messages", resendOriginal)
+			resp.Body.Close()
+			if resp.StatusCode != tc.status || calls != tc.wantCalls {
+				t.Fatalf("status %d calls %d, want status %d calls %d", resp.StatusCode, calls, tc.status, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestPanickingResendAcceptedHookStillAnswers(t *testing.T) {
+	up := &answering{script: []string{"400", "200"}}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	s := NewServer(srv.URL)
+	s.Hooks = Hooks{
+		ResendBody:     func(req, _ []byte) []byte { return []byte(resendReplaced) },
+		ResendAccepted: func() { panic("boom") },
+	}
+	resp := post(t, front(t, s), "/v1/messages", resendOriginal)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(up.bodies) != 2 {
+		t.Fatalf("status %d bodies %d", resp.StatusCode, len(up.bodies))
+	}
+}
+
 func TestResendIsNotATransportRetryAndNotCountedByTheBreaker(t *testing.T) {
 	up := &answering{script: []string{"400", "200"}}
 	srv := httptest.NewServer(up)

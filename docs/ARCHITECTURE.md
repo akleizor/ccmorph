@@ -735,7 +735,9 @@ other byte stay), and a 400 on `POST /v1/messages` with nothing yet sent downstr
 resent once with `thinking` and `redacted_thinking` blocks removed from assistant turns
 (`Hooks.ResendBody`; not a transport retry, not counted by the breaker; when the resend
 is refused with a non-retryable 4xx too, the client gets the first 400, and a retryable
-429 is passed through and counted by the breaker) **[test]**. Profile keys, ferried as `CCMORPH_*` env: `env.CCMORPH_AFFINITY_HEADER=<name>`
+429 is passed through and counted by the breaker). Once that resend is answered with a
+2xx (`Hooks.ResendAccepted`), later requests to the same upstream omit those blocks
+before the first attempt **[test]**. Profile keys, ferried as `CCMORPH_*` env: `env.CCMORPH_AFFINITY_HEADER=<name>`
 sends the session id in that header, `env.CCMORPH_USER_AGENT=<template>` sets the outbound
 `User-Agent` from the client's `claude-cli` version, and the adapter's passthrough entries
 take theirs from the shim's `translator-user-agent` subcommand **[test]**. `env.CCMORPH_QUIRKS=off` gives the shim no hooks at all (no repair, no resend, no affinity header, no User-Agent rewrite) **[test]**.
