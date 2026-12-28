@@ -344,6 +344,11 @@ jobs:
           make test-go-proxy
           make test-go-session
           make test-go-tier
+      # These groups must stay sequential: concurrent sharded groups put more
+      # workers on the macOS runner than its CPUs sustain, and its terminal
+      # timing tests then fail while the Linux PR gate stays green. A
+      # concurrency or worker-count change needs a run of the combined load on
+      # the same runner class before landing (REVIEW.md kind 72).
       - name: zsh suites (launch and install)
         if: needs.plan.outputs.run_shell == 'true'
         timeout-minutes: 10
