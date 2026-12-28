@@ -1,0 +1,92 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing vX.Y.Z tag on main to publish
+        required: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve tag and verify release guards
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          tag="$REF_NAME"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "invalid release tag: $tag" >&2
+            exit 1
+          fi
+          git fetch origin main --tags --force
+          git checkout --detach "refs/tags/${tag}"
+          make check-version
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and verify release archives
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          make dist TAG="$TAG"
+          tarball="dist/ccmorph-${TAG}.tar.gz"
+          if tar tzf "$tarball" | grep -qE '\.conf$|^.*/(active|local\.sh|model-registry)$'; then
+            echo "archive leak detected in $tarball" >&2
+            exit 1
+          fi
+          sha256sum "$tarball"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          tarball="dist/ccmorph-${TAG}.tar.gz"
+          stable="dist/ccmorph.tar.gz"
+          notes="$(mktemp)"
+          trap 'rm -f "$notes"' EXIT
+          awk -v tag="$TAG" '
+            $0 ~ "^## " tag "([[:space:]]|$)" { found=1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > "$notes"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$tarball" "$stable" --clobber
+          elif [ -s "$notes" ]; then
+            gh release create "$TAG" "$tarball" "$stable" --title "$TAG" --notes-file "$notes"
+          else
+            gh release create "$TAG" "$tarball" "$stable" --title "$TAG" --generate-notes
+          fi
+
+      - name: Trigger Homebrew tap bump (if token configured)
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -n "$TAP_TOKEN" ]; then
+            GH_TOKEN="$TAP_TOKEN" gh workflow run autobump.yml --repo akleizor/homebrew-tap
+          else
+            echo "HOMEBREW_TAP_TOKEN not set; homebrew-tap autobump schedule will pick up the release"
+          fi
