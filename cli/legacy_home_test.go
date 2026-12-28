@@ -188,15 +188,42 @@ func noHarnessHome() []string {
 // the pin.
 var goEnvKeysUnderHome = []string{"GOMODCACHE", "GOCACHE", "GOPATH", "GOPROXY", "GOFLAGS", "GOENV"}
 
+// goEnvProbeEnv builds the environment for the go env probe: GOENV names the
+// config file the incoming home selects, GOTOOLCHAIN=local keeps the probe off
+// the network, and the remaining overrides keep the probe from writing into
+// the home it is inspecting.
+func goEnvProbeEnv(goenv, private string) []string {
+	overrides := map[string]string{
+		"GOENV":              goenv,
+		"GOTOOLCHAIN":        "local",
+		"XDG_CONFIG_HOME":    private,
+		"TEST_TELEMETRY_DIR": filepath.Join(private, "telemetry"),
+	}
+	env := make([]string, 0, len(os.Environ())+len(overrides))
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if _, replaced := overrides[name]; !replaced {
+			env = append(env, kv)
+		}
+	}
+	for name, value := range overrides {
+		env = append(env, name+"="+value)
+	}
+	return env
+}
+
 // goEnvForPin asks the Go toolchain, under the home this process started in,
 // where it keeps and finds things — so the harness pin below shields fixtures
 // from the operator's home without silently moving the compiler's caches and
 // settings out from under a test that compiles. The probe must not change the
-// incoming home either, so it runs with telemetry redirected to a private
-// config dir and GOTOOLCHAIN=local, while GOENV still names the config file
-// the incoming home selects: go env then reads the same settings and writes
-// nothing into the home it is inspecting. A toolchain that will not answer is
-// not the harness's to fix: tests that need `go` fail as they already would.
+// incoming home either, so it runs with GOTOOLCHAIN=local and telemetry
+// redirected to a private directory on every platform: XDG_CONFIG_HOME covers
+// Unix, but os.UserConfigDir ignores it on macOS and resolves telemetry under
+// $HOME/Library/Application Support, which TEST_TELEMETRY_DIR overrides. GOENV
+// still names the config file the incoming home selects: go env then reads the
+// same settings and writes nothing into the home it is inspecting. A toolchain
+// that will not answer is not the harness's to fix: tests that need `go` fail
+// as they already would.
 func goEnvForPin() []string {
 	config, err := os.UserConfigDir()
 	if err != nil {
@@ -211,24 +238,9 @@ func goEnvForPin() []string {
 		return nil
 	}
 	defer os.RemoveAll(private)
-	overrides := map[string]string{
-		"GOENV":           goenv,
-		"GOTOOLCHAIN":     "local",
-		"XDG_CONFIG_HOME": private,
-	}
-	env := make([]string, 0, len(os.Environ())+len(overrides))
-	for _, kv := range os.Environ() {
-		name, _, _ := strings.Cut(kv, "=")
-		if _, replaced := overrides[name]; !replaced {
-			env = append(env, kv)
-		}
-	}
-	for name, value := range overrides {
-		env = append(env, name+"="+value)
-	}
 	args := append([]string{"env"}, goEnvKeysUnderHome...)
 	cmd := exec.Command("go", args...)
-	cmd.Env = env
+	cmd.Env = goEnvProbeEnv(goenv, private)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil
@@ -242,6 +254,82 @@ func goEnvForPin() []string {
 		parsed[i] = goEnvKeysUnderHome[i] + "=" + strings.TrimSuffix(line, "\r")
 	}
 	return parsed
+}
+
+// TestGoEnvProbeRedirectsTelemetryOutOfTheIncomingHome pins the probe's
+// ability to inspect the incoming home without writing to it. Go telemetry
+// follows os.UserConfigDir, which ignores XDG_CONFIG_HOME on macOS, so the
+// probe must redirect the toolchain's telemetry directory itself. The test
+// removes XDG_CONFIG_HOME to stand in for a platform that does not honor it,
+// checks that the toolchain's answers still come from the incoming home's
+// GOENV file, and requires the incoming home tree and that file to stay
+// unchanged while telemetry lands in the probe's private directory.
+func TestGoEnvProbeRedirectsTelemetryOutOfTheIncomingHome(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		inherited string
+	}{
+		{"xdg-ignored", ""},
+		{"inherited-telemetry-dir-in-home", "inherited-telemetry"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := legacyLinkHome(t)
+			goenv := filepath.Join(home, "go-env")
+			if err := os.WriteFile(goenv, []byte("GOFLAGS=-mod=readonly\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOME", home)
+			if tc.inherited != "" {
+				t.Setenv("TEST_TELEMETRY_DIR", filepath.Join(home, tc.inherited))
+			} else {
+				t.Setenv("TEST_TELEMETRY_DIR", "")
+			}
+			before := homeTree(t, home)
+			private := t.TempDir()
+			raw := goEnvProbeEnv(goenv, private)
+			env := make([]string, 0, len(raw))
+			for _, kv := range raw {
+				name, _, _ := strings.Cut(kv, "=")
+				// Also drop an inherited GOFLAGS so the answer must come from
+				// the incoming home's GOENV file.
+				if name == "XDG_CONFIG_HOME" || name == "GOFLAGS" {
+					continue
+				}
+				env = append(env, kv)
+			}
+			args := append([]string{"env"}, goEnvKeysUnderHome...)
+			cmd := exec.Command("go", args...)
+			cmd.Env = env
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("go env under the probe environment failed: %v", err)
+			}
+			lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+			if len(lines) != len(goEnvKeysUnderHome) {
+				t.Fatalf("go env answered %d lines, want %d: %q", len(lines), len(goEnvKeysUnderHome), out)
+			}
+			values := map[string]string{}
+			for i, line := range lines {
+				values[goEnvKeysUnderHome[i]] = strings.TrimSuffix(line, "\r")
+			}
+			if values["GOENV"] != goenv {
+				t.Errorf("GOENV = %q, want %q", values["GOENV"], goenv)
+			}
+			if values["GOFLAGS"] != "-mod=readonly" {
+				t.Errorf("GOFLAGS = %q, want %q", values["GOFLAGS"], "-mod=readonly")
+			}
+			if after := homeTree(t, home); !slices.Equal(before, after) {
+				t.Fatalf("the probe changed the incoming home:\nbefore: %v\nafter:  %v", before, after)
+			}
+			if got, err := os.ReadFile(goenv); err != nil || string(got) != "GOFLAGS=-mod=readonly\n" {
+				t.Fatalf("the probe changed the incoming GOENV file: err=%v content=%q", err, got)
+			}
+			entries, err := os.ReadDir(filepath.Join(private, "telemetry", "local"))
+			if err != nil || len(entries) == 0 {
+				t.Fatalf("the probe wrote no telemetry to its private directory: err=%v entries=%d", err, len(entries))
+			}
+		})
+	}
 }
 
 // GH-2138: dispatch's secureDirs reads paths.Home() before any fixture's own
