@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.75 — 2026-12-28
+
+- **Generic ACP-to-Messages bridge (`acpbridge/`)**: extract the provider-agnostic stdio ACP JSON-RPC transport, session prefix cache, multimodal prompt builder, XML client-tool streaming parser, unified `turnOutput` SSE/batch pipeline, and HTTP/supersession server out of `agyadapter/` into `acpbridge/`, parameterized by `acpbridge.Backend`; slim `agyadapter/` to ~274 prod LOC (`auth.go` + `agy.go`) (#2221).
+- **Tool-footer spill & `count_tokens` calibration**: spill oversized `toolFooter` blocks into `systemPrompt.append` on fresh and history-seeded sessions (and omit redundant reminder footers on large continued-session deltas) instead of returning HTTP 400, and calibrate `/v1/messages/count_tokens` from each cached session's real upstream `usage_update.used` plus a CJK/JSON-weighted delta estimator (#2223).
+- **Test stability**: publish the fake bridge argv before probing it in `util` bridge tests (#2218).
+
 ## v0.6.74 — 2026-12-28
 
 - **Native Go HTTP probes & fetches**: replace all external `curl` subprocess calls in `util/{reach,fetch,token}.go` with in-process Go `net/http` (`util/nativehttp.go`) backed by `netroute.Resolve` and `netroute.ExtraCAs` (supporting corporate extra CAs for HTTPS proxies), and migrate Go, Python, and Zsh suites to loopback HTTP/TLS stubs (#2206).
