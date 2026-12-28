@@ -234,6 +234,22 @@ def test_zsh_suites_step_runs_the_suites_sequentially(tmp_path):
         assert line in out, f"{line!r} missing from step output — a suite never ran:\n{out}"
 
 
+def test_zsh_suites_step_comment_requires_a_successful_combined_run():
+    lines = CI.read_text().splitlines()
+    name = lines.index(f"      - name: {ZSH_STEP}")
+    comments = []
+    for line in reversed(lines[:name]):
+        if not line.lstrip().startswith("#"):
+            break
+        comments.append(line.lstrip()[1:].strip())
+    comment = " ".join(reversed(comments))
+    assert "needs a successful run" in comment, (
+        "the macOS zsh-suites step comment must require a successful run of the "
+        f"combined load before a concurrency or worker-count change lands:\n{comment}")
+    assert "combined load" in comment and "same runner class" in comment
+    assert "REVIEW.md kind 72" in comment
+
+
 @pytest.mark.parametrize(("fail", "must_not_run"), [
     ("launch", ("configure-suite: ran", "install-suite: ran")),
     ("configure", ("install-suite: ran",)),

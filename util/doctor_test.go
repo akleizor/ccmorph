@@ -310,3 +310,19 @@ func TestAdapterChildrenReportsBuiltinTranslatorChild(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestAdapterChildrenReadsInterpreterHostTranslator(t *testing.T) {
+	readArgv := func(pid int) ([]string, bool) {
+		if pid == 101 {
+			return []string{"/usr/bin/python3.13", "/opt/bin/ccmorph-core", "translator", "-config", "/tmp/config.json"}, true
+		}
+		return nil, false
+	}
+	table := map[int]psRow{
+		100: {ppid: 1, args: "/usr/bin/python3.13 /opt/bin/ccmorph-core adapter demo"},
+		101: {ppid: 100, args: "/usr/bin/python3.13 /opt/bin/ccmorph-core translator -config /tmp/config.json"},
+	}
+	if got, want := adapterChildren(table, 100, readArgv), "100\t101:translator,100:shim"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}

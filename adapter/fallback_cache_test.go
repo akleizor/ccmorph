@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,7 +12,7 @@ import (
 )
 
 func TestDialectOfMarksFallbackProvisionalAfterTransportFailure(t *testing.T) {
-	swap(t, &post, func(u string, _ map[string]any, _ map[string]string) (int, string) {
+	swap(t, &postFn, func(_ context.Context, u string, _ map[string]any, _ map[string]string) (int, string) {
 		switch {
 		case strings.HasSuffix(u, "/v1/messages"):
 			return 0, "connection reset by peer"
@@ -24,7 +25,7 @@ func TestDialectOfMarksFallbackProvisionalAfterTransportFailure(t *testing.T) {
 		}
 	})
 
-	dialect, _, status := dialectOf("https://gw.example", "k", "gemini-4-carbon", true)
+	dialect, _, status := dialectOf(context.Background(), "https://gw.example", "k", "gemini-4-carbon", true)
 	if dialect != "chat" || status != 0 {
 		t.Fatalf("got (%q, %d), want (chat, 0) so transport failure on /v1/messages is not permanently cached", dialect, status)
 	}
@@ -34,19 +35,19 @@ func TestClassifyDoesNotCacheProvisionalFallback(t *testing.T) {
 	cache := filepath.Join(t.TempDir(), "cache.json")
 	const base = "https://gw.example"
 	calls := 0
-	swap(t, &inventoryFn, func(_, _ string, _ *http.Client) ([]any, []string, error) {
+	swap(t, &inventoryFn, func(_ context.Context, _, _ string, _ *http.Client) ([]any, []string, error) {
 		return []any{map[string]any{"id": "gemini-4-carbon"}}, []string{"gemini-4-carbon"}, nil
 	})
-	swap(t, &dialectOfFn, func(_, _, _ string, _ bool) (string, string, int) {
+	swap(t, &dialectOfFn, func(_ context.Context, _, _, _ string, _ bool) (string, string, int) {
 		calls++
 		if calls == 1 {
 			return "chat", "", 0 // provisional after transport failure on /v1/messages
 		}
 		return "anthropic", "", 200
 	})
-	swap(t, &outputCapFn, func(_, _, _, _ string) *int { return nil })
-	swap(t, &reasonsFn, func(_, _, _ string) bool { return false })
-	swap(t, &recyclesFn, func(_, _, _ string) bool { return false })
+	swap(t, &outputCapFn, func(_ context.Context, _, _, _, _ string) *int { return nil })
+	swap(t, &reasonsFn, func(_ context.Context, _, _, _ string) bool { return false })
+	swap(t, &recyclesFn, func(_ context.Context, _, _, _ string) bool { return false })
 
 	rows1, err := classify(base, "k", cache, "gemini-4-carbon", true)
 	if err != nil || len(rows1) != 1 || rows1[0].Dialect != "chat" {
@@ -135,8 +136,8 @@ func TestStaleFallbackSurvivesOtherModelClassifyAndOfflineOutage(t *testing.T) {
 
 	// 1. Classifying a second model m2 must keep m1-chat in both returned rows and cache.
 	probed := []string{}
-	swap(t, &dialectAutoFn, func(_, _, m string) (string, string, int) { return "unusable", "", 0 })
-	swap(t, &dialectOfFn, func(_, _, m string, _ bool) (string, string, int) {
+	swap(t, &dialectAutoFn, func(_ context.Context, _, _, m string) (string, string, int) { return "unusable", "", 0 })
+	swap(t, &dialectOfFn, func(_ context.Context, _, _, m string, _ bool) (string, string, int) {
 		probed = append(probed, m)
 		return "anthropic", "", 200
 	})
@@ -176,7 +177,7 @@ func TestStaleFallbackSurvivesOtherModelClassifyAndOfflineOutage(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	swap(t, &inventoryFn, func(_, _ string, _ *http.Client) ([]any, []string, error) {
+	swap(t, &inventoryFn, func(_ context.Context, _, _ string, _ *http.Client) ([]any, []string, error) {
 		return nil, nil, os.ErrDeadlineExceeded
 	})
 	fallbackRows, err := classify(base, "k", cache2, "", true)
@@ -237,7 +238,7 @@ func TestStaleFallbackUpgradeFailurePreservesWorkingRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	swap(t, &nowFn, func() time.Time { return t0.Add(fallbackTTL) })
-	swap(t, &inventoryFn, func(_, _ string, _ *http.Client) ([]any, []string, error) {
+	swap(t, &inventoryFn, func(_ context.Context, _, _ string, _ *http.Client) ([]any, []string, error) {
 		return []any{map[string]any{"id": "chat-only"}}, []string{"chat-only"}, nil
 	})
 	rows, err := classify(base, "k", cache1, "", true)
@@ -250,8 +251,10 @@ func TestStaleFallbackUpgradeFailurePreservesWorkingRow(t *testing.T) {
 
 	// 2. Direct selection of stale chat row hits transient 503 on re-probe:
 	// must keep serving and caching the working stale row instead of dying.
-	swap(t, &dialectAutoFn, func(_, _, _ string) (string, string, int) { return "unusable", "", 0 })
-	swap(t, &dialectOfFn, func(_, _, _ string, _ bool) (string, string, int) { return "unusable", "503 overloaded", 503 })
+	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", "", 0 })
+	swap(t, &dialectOfFn, func(_ context.Context, _, _, _ string, _ bool) (string, string, int) {
+		return "unusable", "503 overloaded", 503
+	})
 	rows2, err := classify(base, "k", cache1, "chat-only", true)
 	if err != nil || len(rows2) != 1 || rows2[0].Dialect != "chat" {
 		t.Fatalf("transient 503 on stale re-probe must preserve working chat row: rows=%+v err=%v", rows2, err)
@@ -279,7 +282,7 @@ func TestStaleFallbackPreservesChatNoReasonCapAndHandles403PlusTransportZero(t *
 
 	// 1. Metadata declaring only /v1/chat/completions must NOT overwrite chat-noreason or drop Cap
 	// (neither in no-model sweep nor in selected-model --auto).
-	swap(t, &inventoryFn, func(_, _ string, _ *http.Client) ([]any, []string, error) {
+	swap(t, &inventoryFn, func(_ context.Context, _, _ string, _ *http.Client) ([]any, []string, error) {
 		return []any{map[string]any{
 			"id":                  "m-nr",
 			"supported_endpoints": []any{"/v1/chat/completions"},
@@ -316,7 +319,7 @@ func TestStaleFallbackPreservesChatNoReasonCapAndHandles403PlusTransportZero(t *
 		}
 	}))
 	defer srv.Close()
-	d, _, st := dialectOf(srv.URL, "k", "m-nr", true)
+	d, _, st := dialectOf(context.Background(), srv.URL, "k", "m-nr", true)
 	if d != "unusable" || st != 0 {
 		t.Fatalf("expected (unusable, 0) for /v1/messages 403 + /v1/chat/completions transport 0, got (%q, %d)", d, st)
 	}
@@ -346,8 +349,8 @@ func TestStaleFallbackPreservesChatNoReasonCapAndHandles403PlusTransportZero(t *
 	}); err != nil {
 		t.Fatal(err)
 	}
-	swap(t, &dialectOfFn, func(_, _, _ string, _ bool) (string, string, int) { return "chat", "probed", 200 })
-	swap(t, &outputCapFn, func(_, _, _, _ string) *int { return nil })
+	swap(t, &dialectOfFn, func(_ context.Context, _, _, _ string, _ bool) (string, string, int) { return "chat", "probed", 200 })
+	swap(t, &outputCapFn, func(_ context.Context, _, _, _, _ string) *int { return nil })
 	rowsManual, err := classify(base, "k", cacheManual, "m-nr", false)
 	if err != nil || len(rowsManual) != 1 || rowsManual[0].Cap != nil {
 		t.Fatalf("manual non-auto re-probe with nil outputCapFn must clear stale Cap: rows=%+v err=%v", rowsManual, err)

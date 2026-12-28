@@ -279,7 +279,7 @@ func stopProcesses(procs ...*proc) {
 // removes the state directory holding the credential.
 // One tether watches every child of its adapter (#29): the first call starts it
 // with the state dir, and every call hands it one more child pid on its stdin,
-// so a translator plus a profile's hooks shim still cost one process, not two.
+// so an adapter with a translator still costs one process, not two.
 var tether = tetherImpl
 
 var (
@@ -328,18 +328,6 @@ func watchChild(exe string, pid int, state string) error {
 	return err
 }
 
-// shimArgv is the command line of a shim run as its own executable.
-func shimArgv(o shim.Options) []string {
-	args := []string{strconv.Itoa(o.Port), o.Target}
-	for flag, on := range map[string]bool{"--preserve-tool-ids": o.PreserveIDs, "--random-device-id": o.RandomDeviceID,
-		"--retry-transport": o.RetryTransport} {
-		if on {
-			args = append(args, flag)
-		}
-	}
-	return args
-}
-
 // shimGetenv is the shim's view of its settings: the values the adapter hands
 // it first, then the process environment for the knobs that configure the shim
 // rather than a profile's route. CCMORPH_UPSTREAM_PROXY is the profile conf's
@@ -361,26 +349,9 @@ func shimGetenv(env map[string]string) func(string) string {
 	}
 }
 
-// startShim runs the gateway shim. By default it is served inside this process:
-// one helper per session, no child to leak. A profile that names its own hooks
-// build (CCMORPH_SHIM_HOOKS) still gets that executable, spawned. env holds the
-// shim's settings; stdout and stderr are the spawned shim's streams (nil: none).
-func startShim(hooksBin string, o shim.Options, env map[string]string, stdout, stderr *os.File) (*proc, error) {
-	if hooksBin != "" {
-		cmd := exec.Command(hooksBin, shimArgv(o)...)
-		cmd.Env = environWith(env)
-		if stdout != nil {
-			cmd.Stdout = stdout
-		}
-		if stderr != nil {
-			cmd.Stderr = stderr
-		}
-		p, err := spawnShim(cmd)
-		if err == nil {
-			tether(selfPath(), p, "")
-		}
-		return p, err
-	}
+// startShim runs the gateway shim inside this process: one helper per session,
+// no child to leak. env holds the shim's settings.
+func startShim(o shim.Options, env map[string]string) (*proc, error) {
 	getenv := shimGetenv(env)
 	h, err := quirks.FromGetenv(getenv)
 	if err != nil {

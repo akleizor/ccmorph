@@ -431,13 +431,11 @@ def test_doctor_rejects_invalid_profile_settings_json(tmp_path):
 
 # The process shapes of a live session on today's architecture: the shim is
 # served inside the adapter process (GH-49, PR #40), so the supervisor has no
-# shim child. A translator route adds a `ccmorph-core translator` child, and
-# only a profile's own CCMORPH_SHIM_HOOKS build still gets a spawned hooks shim.
+# shim child. A translator route adds a `ccmorph-core translator` child.
 # The decoy process is the one a substring match would mistake for the adapter.
 _ADAPTER_SHAPE_CHILDREN = {
     "translator-route": ("translator",),
     "native-route": (),
-    "hooks-build": ("translator", "hooks-shim"),
 }
 
 
@@ -456,40 +454,38 @@ def _adapter_tree(tmp_path, profile, shape):
     ready = tmp_path / "ready"
     fake.mkdir(parents=True, exist_ok=True)
     ready.mkdir(parents=True, exist_ok=True)
-    # The kernel's argv is what the process table reads. A symlink named
-    # ccmorph-core to the interpreter, with an `adapter` script in its cwd, runs
-    # as `[ccmorph-core, adapter, ...]` without a shebang rewriting argv. A
-    # sleeper reports itself ready by naming its pid; the adapter's own host
-    # spawns the children and records their pids, so no caller races the
-    # kernel's argv.
+    # Each process is an executable script of ours under the real interpreter,
+    # so the kernel's argv is [<python>, <script>, args...]: the interpreter-host
+    # shape a shebang launch runs. The interpreter is never run under a spoofed
+    # argv[0], which CPython uses to find its own library. A sleeper reports
+    # itself ready by naming its pid; the adapter's own host spawns the children
+    # and records their pids, so no caller races the kernel's argv.
     sleeper = ("import os, time\n"
                "open(os.path.join(os.environ['FAKE_READY_DIR'], str(os.getpid())), 'w').close()\n"
                "time.sleep(600)\n")
-    host = ("import json, os, subprocess, time\n"
+    host = ("import json, os, subprocess, sys, time\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'translator':\n"
+            "    open(os.path.join(os.environ['FAKE_READY_DIR'], str(os.getpid())), 'w').close()\n"
+            "    time.sleep(600)\n"
             "kids = {}\n"
             "for name, argv in json.loads(os.environ['FAKE_CHILDREN']):\n"
             "    kids[name] = subprocess.Popen(\n"
-            "        argv, cwd=os.environ['FAKE_BIN'],\n"
-            "        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid\n"
+            "        argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid\n"
             "tmp = os.environ['FAKE_PIDS'] + '.tmp'\n"
             "with open(tmp, 'w') as f:\n"
             "    json.dump(kids, f)\n"
             "os.replace(tmp, os.environ['FAKE_PIDS'])\n"
             "time.sleep(600)\n")
-    (fake / "ccmorph-core").symlink_to(sys.executable)
-    (fake / "adapter").write_text(host)
-    (fake / "translator").write_text(sleeper)
-    sh_sleeper = 'printf "" > "$FAKE_READY_DIR/$$"; sleep 600 & wait'
-    (fake / "hooks-shim").symlink_to("/bin/sh")
-    (fake / "decoy").symlink_to("/bin/sh")
+    for name, body in (("ccmorph-core", host), ("decoy", sleeper)):
+        (fake / name).write_text(f"#!{sys.executable}\n" + body)
+        (fake / name).chmod(0o755)
     children = {
         "translator": [str(fake / "ccmorph-core"), "translator", "-config", "/tmp/config.json"],
-        "hooks-shim": [str(fake / "hooks-shim"), "-c", sh_sleeper],
     }
     wanted = list(_ADAPTER_SHAPE_CHILDREN[shape])
     pids_path = tmp_path / "adapter-pids.json"
     env = dict(os.environ, FAKE_CHILDREN=json.dumps([[n, children[n]] for n in wanted]),
-               FAKE_READY_DIR=str(ready), FAKE_PIDS=str(pids_path), FAKE_BIN=str(fake))
+               FAKE_READY_DIR=str(ready), FAKE_PIDS=str(pids_path))
     started = {}
 
     def stop():
@@ -513,10 +509,10 @@ def _adapter_tree(tmp_path, profile, shape):
     try:
         started["adapter"] = subprocess.Popen(
             [str(fake / "ccmorph-core"), "adapter", profile, "--auto", "--parent-pid", "400"],
-            cwd=fake, start_new_session=True,
+            start_new_session=True,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         started["decoy"] = subprocess.Popen(
-            [str(fake / "decoy"), "-c", sh_sleeper, "ccmorph-core", "adapter", profile],
+            [str(fake / "decoy"), "ccmorph-core", "adapter", profile],
             start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         adapter, decoy = started["adapter"], started["decoy"]
         kids = {}
@@ -539,17 +535,25 @@ def _adapter_tree(tmp_path, profile, shape):
     if shape == "native-route":
         listeners = (("in-process shim", adapter.pid),)
         ports = {str(adapter.pid): ("ccmorph-core", "127.0.0.1:4568")}
-    elif shape == "hooks-build":
-        listeners = (("translator child", kids["translator"]),
-                     ("hooks-shim child", kids["hooks-shim"]))
-        ports = {str(kids["translator"]): ("ccmorph-core", "127.0.0.1:4567"),
-                 str(kids["hooks-shim"]): ("hooks-shim", "127.0.0.1:4568")}
     else:
         listeners = (("translator child", kids["translator"]),
                      ("in-process shim", adapter.pid))
         ports = {str(kids["translator"]): ("ccmorph-core", "127.0.0.1:4567"),
                  str(adapter.pid): ("ccmorph-core", "127.0.0.1:4568")}
     return decoy.pid, listeners, ports, stop
+
+
+def test_adapter_tree_runs_real_python_scripts_without_spoofing_argv0(tmp_path):
+    profile = "demo" + str(os.getpid())
+    _, _, _, stop = _adapter_tree(tmp_path, profile, "translator-route")
+    try:
+        for name in ("ccmorph-core", "decoy"):
+            script = tmp_path / "fakebin" / name
+            assert script.is_file() and not script.is_symlink(), script
+            assert os.access(script, os.X_OK), script
+            assert script.read_text().splitlines()[0] == f"#!{sys.executable}", script
+    finally:
+        stop()
 
 
 def _adapter_stubs(bindir, slow, ports):
@@ -636,7 +640,7 @@ def _doctor_until_table_read(tmp_path, conf, curl, profile, tries=3):
 @pytest.mark.parametrize("slow", ["", "ps", "lsof"],
                          ids=["prompt", "ps-over-deadline-issue-467",
                               "lsof-over-deadline-issue-467"])
-@pytest.mark.parametrize("shape", ["translator-route", "native-route", "hooks-build"])
+@pytest.mark.parametrize("shape", ["translator-route", "native-route"])
 def test_doctor_reports_existing_adapter_without_starting_it(tmp_path, shape, slow):
     curl = """#!/bin/sh
 printf '%s\n' '{"data":[{"id":"m-1"}]}'

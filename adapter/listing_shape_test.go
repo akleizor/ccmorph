@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -56,7 +57,7 @@ func TestTheThreeListingReadersAnswerFromOneShapeVerdict(t *testing.T) {
 				io.WriteString(w, tc.body)
 			}))
 			defer srv.Close()
-			if _, _, err := inventoryListing(srv.URL, "k", nil); (err != nil) != (tc.want == ctxwindow.ListingNotAListing) {
+			if _, _, err := inventoryListing(context.Background(), srv.URL, "k", nil); (err != nil) != (tc.want == ctxwindow.ListingNotAListing) {
 				t.Errorf("inventory error %v, want error %v for %s", err, tc.want == ctxwindow.ListingNotAListing, tc.body)
 			}
 

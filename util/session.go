@@ -21,7 +21,7 @@ import (
 
 // maskedKeys are ccmorph's own knobs: they configure the shim, never Claude Code.
 var maskedKeys = []string{"CCMORPH_RANDOM_DEVICE_ID", "CCMORPH_AFFINITY_HEADER", "CCMORPH_USER_AGENT",
-	"CCMORPH_QUIRKS", "CCMORPH_STALL_TIMEOUT", "CCMORPH_UPSTREAM_PROXY", "CCMORPH_SHIM_HOOKS",
+	"CCMORPH_QUIRKS", "CCMORPH_STALL_TIMEOUT", "CCMORPH_UPSTREAM_PROXY",
 	"CCMORPH_MASK", "CCMORPH_MASK_COMMANDS"}
 
 // childSessionEnvClear picks which marker to strip when CLAUDE_CODE_CHILD_SESSION=1

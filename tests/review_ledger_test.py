@@ -507,3 +507,85 @@ def test_a_surviving_kind_keeps_its_number_and_title():
         'kind leaves its number as a gap; a new kind takes the next number above '
         "the section's highest; a surviving kind keeps its number and title. "
         '(GH-916)')
+
+
+MACOS_RUNNER_MISS = (
+    'A macOS CI scheduling change passes a PR gate that never exercises the '
+    'affected runner'
+)
+
+
+def caught_kind_numbers():
+    """The kind numbers named under `## Caught by checks`, whose identity is not reused."""
+    lines = _lines()
+    try:
+        start = lines.index("## Caught by checks")
+    except ValueError:
+        return set()
+    numbers = set()
+    for line in lines[start + 1:]:
+        if line.startswith("## "):
+            break
+        if m := re.match(r"^\s*-\s+kind (\d+):", line):
+            numbers.add(int(m.group(1)))
+    return numbers
+
+
+def test_kind_numbers_do_not_reuse_a_caught_kind():
+    # REVIEW.md says kind numbers stay identity: a caught kind's paragraph
+    # leaves the kinds section for `## Caught by checks`, and its number stays
+    # that kind's identity — a new kind takes a number above the section's
+    # highest, never a caught kind's number.
+    caught = caught_kind_numbers()
+    assert caught, (
+        'cause: no `- kind N:` line parsed under ## Caught by checks, so this '
+        'guard would pass without checking anything. fix: keep each caught '
+        'kind as `- kind N: ...` there (or drop this guard with that section).')
+    live = {}
+    for section, _, m, _ in paragraphs():
+        if m and section == 'What failure looks like here':
+            live[int(m.group(1) or m.group(2))] = m.group(3).strip()
+    clashes = sorted(n for n in live if n in caught)
+    assert not clashes, (
+        f'cause: kind numbers {clashes} appear both in the failure kinds and in '
+        '## Caught by checks, reusing a caught kind number. fix: a new kind '
+        "takes the next number above the kinds section's highest; a caught "
+        'kind keeps its number as identity and is not reused. (REVIEW.md, '
+        'Caught by checks)')
+
+
+def test_the_macos_runner_contention_miss_is_recorded():
+    # GH-2176: the merge gate let a macOS concurrency change land without ever
+    # exercising the main-only macOS runner, and its revert had to name the
+    # miss in REVIEW.md so a reviewer sees the constraint next time. If the
+    # nightly promoter later promotes the kind, its paragraph leaves the kinds
+    # section and its number moves to a Gate rules entry naming the kind.
+    live = [(int(m.group(1) or m.group(2)), text) for _, _, m, text in paragraphs()
+            if m and m.group(3).strip() == MACOS_RUNNER_MISS]
+    if live:
+        number, text = live[0]
+        assert number == 72, (
+            f'cause: the macOS runner-contention kind took number {number}; '
+            'kind 71 is already a caught kind (router/run_test.go), and caught '
+            'kind numbers are not reused. fix: number the new kind 72.')
+        assert '1b6cc58d' in text, (
+            'cause: the macOS runner-contention kind lost its recorded example '
+            'revert 1b6cc58d. fix: keep the example commit in the paragraph.')
+        seen = SEEN_STRICT.findall(text)
+        assert seen, (
+            'cause: the macOS runner-contention kind lost its dated Seen line. '
+            'fix: end the paragraph with one `Seen <n>× (<dates>).` line.')
+        dates = [d.strip() for d in seen[0][1].split(',')]
+        assert '2026-12-27' in dates, (
+            'cause: the macOS runner-contention kind lost its initial incident '
+            'date 2026-12-27 from its Seen line. fix: Seen lines record '
+            'incidents; add dates, never drop them.')
+        return
+    parts = LEDGER.read_text(encoding='utf-8').split('\n## Gate rules', 1)
+    gate = parts[1] if len(parts) > 1 else ''
+    assert re.search(r'kind 72\b', gate) or MACOS_RUNNER_MISS in gate, (
+        'cause: the macOS runner-contention review miss is recorded neither as '
+        'a failure kind in REVIEW.md nor as a promoted Gate rules entry. fix: '
+        'record the miss as `**72. ' + MACOS_RUNNER_MISS + '**` above '
+        '## Caught by checks (or, once promoted, keep kind 72 named under '
+        '## Gate rules). (GH-2176)')

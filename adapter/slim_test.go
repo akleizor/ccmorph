@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -43,7 +44,7 @@ func TestRenderPlacesEachModelInItsDialectBlock(t *testing.T) { // test_config_p
 		{Model: "m-noreason", Dialect: "chat-noreason", Status: 200},
 		{Model: "m-dead", Dialect: "unusable", Status: 400},
 		capped,
-	}, "stub-key", 1234, "https://gw", "", "", nil)
+	}, "stub-key", 1234, "https://gw", "", nil)
 	cfg := decodeRenderedConfig(t, raw)
 	if cfg.Host != "127.0.0.1" || cfg.Port != 1234 || cfg.APIKey != "stub-key" {
 		t.Fatalf("unexpected server fields: %+v", cfg)
@@ -84,7 +85,7 @@ func TestRenderThinkingOverride(t *testing.T) {
 		{Model: "m-anthropic", Dialect: "anthropic", Status: 200},
 		{Model: "m-responses", Dialect: "responses", Status: 200, Nothink: true},
 		{Model: "m-noreason", Dialect: "chat-noreason", Status: 200, Nothink: true},
-	}, "k", 1234, "https://gw", "", "", nil)
+	}, "k", 1234, "https://gw", "", nil)
 	cfg := decodeRenderedConfig(t, raw)
 	if r, ok := routeByName(cfg, "m-reasoner"); !ok || !r.Nothink {
 		t.Errorf("a reason-by-default anthropic model carries no nothink flag: %+v (ok=%v)", r, ok)
@@ -102,7 +103,7 @@ func TestRenderThinkingOverride(t *testing.T) {
 func TestRenderQuotesSafeIDsAndSkipsUnsafeOnes(t *testing.T) { // test_model_ids_are_escaped_and_unsafe_ones_skipped
 	rows := []Row{row("anthropic"), {Model: "m-evil\"\nport: 1\n", Dialect: "anthropic", Status: 200},
 		{Model: "m-evil ok:", Dialect: "anthropic", Status: 200}, {Model: "m-evil.safe-1", Dialect: "anthropic", Status: 200}}
-	raw := render(rows, "k", 1234, "https://gw", "", "", nil)
+	raw := render(rows, "k", 1234, "https://gw", "", nil)
 	cfg := decodeRenderedConfig(t, raw)
 	if cfg.Port != 1234 {
 		t.Fatalf("port = %d, want 1234", cfg.Port)
@@ -123,7 +124,7 @@ func TestInventorySkipsUnsafeIDs(t *testing.T) { // the inventory half of the sa
 		return []any{map[string]any{"id": "m-evil\"\nport: 1\n"}, map[string]any{"id": "m-evil ok:"}, map[string]any{"id": "m-evil.safe-1"}}
 	})
 	output := captureStdio(t)
-	_, got, err := inventoryListing(base, "k", http.DefaultClient)
+	_, got, err := inventoryListing(context.Background(), base, "k", http.DefaultClient)
 	if err != nil || len(got) != 1 || got[0] != "m-evil.safe-1" || !strings.Contains(output(), "unsafe characters") {
 		t.Fatal(got, err, output())
 	}
@@ -134,7 +135,7 @@ func TestPrintConfigRedactsAKeyNeedingEscaping(t *testing.T) { // test_a_key_nee
 	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": key, "ANTHROPIC_BASE_URL": "https://gateway"})
 	swap(t, &profileDirs, t.TempDir())
 	t.Setenv("TMPDIR", t.TempDir())
-	swap(t, &classifyFn, func(_, _, _, _ string, _ bool) ([]Row, error) { return []Row{row("anthropic")}, nil })
+	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) { return []Row{row("anthropic")}, nil })
 	swap(t, &freePortFn, func() (int, error) { return 1234, nil })
 	output := captureStdio(t)
 	if got := Main([]string{"demo", "--auto", "--print-config"}); got != 0 {
@@ -155,7 +156,10 @@ func TestPrintConfigRedactsAKeyNeedingEscaping(t *testing.T) { // test_a_key_nee
 // judged before anything starts, nothing is contacted, and the token never
 // reaches an output stream.
 func TestLongLivedEndpointRefusesBadInputsBeforeStarting(t *testing.T) {
-	swap(t, &classifyFn, func(_, _, _, _ string, _ bool) ([]Row, error) { t.Error("something was contacted"); return nil, nil })
+	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) {
+		t.Error("something was contacted")
+		return nil, nil
+	})
 	dir := t.TempDir()
 	tokenFile := func(name, text string, mode os.FileMode) string {
 		p := filepath.Join(dir, name)

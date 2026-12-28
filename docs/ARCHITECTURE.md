@@ -738,10 +738,7 @@ is refused with a non-retryable 4xx too, the client gets the first 400, and a re
 429 is passed through and counted by the breaker) **[test]**. Profile keys, ferried as `CCMORPH_*` env: `env.CCMORPH_AFFINITY_HEADER=<name>`
 sends the session id in that header, `env.CCMORPH_USER_AGENT=<template>` sets the outbound
 `User-Agent` from the client's `claude-cli` version, and the adapter's passthrough entries
-take theirs from the shim's `translator-user-agent` subcommand **[test]**. `env.CCMORPH_QUIRKS=off` gives the shim no hooks at all (no repair, no resend, no affinity header, no User-Agent rewrite) **[test]**. Anything beyond
-that is a custom build: `env.CCMORPH_SHIM_HOOKS=<binary>` names a Go `main` that wraps
-`quirks.FromEnv()` and calls `shim.Main`; the adapter runs it in place of the stock shim,
-and a missing or non-executable file fails the launch.
+take theirs from the shim's `translator-user-agent` subcommand **[test]**. `env.CCMORPH_QUIRKS=off` gives the shim no hooks at all (no repair, no resend, no affinity header, no User-Agent rewrite) **[test]**.
 
 ### Transport retry and the provider breaker (direct route only)
 
@@ -957,7 +954,7 @@ whose id never reaches the client cannot be attributed: the shim's own
 unexpected-EOF retry consumes an upstream 500 whose body carries no id, so that
 call produces no row at all. Capture is off unless the adapter passed the route
 spec, so a hand-launched shim writes nothing. Every session that runs through
-`ccmorph-core adapter` carries the shim — it is the stable request shim, served inside the adapter's own process (one helper per gateway session; only a translator route adds the `ccmorph-core translator` child, a profile's `CCMORPH_SHIM_HOOKS` build is still spawned as its own executable, and one tether per adapter watches every child it spawns), interposed
+`ccmorph-core adapter` carries the shim — it is the stable request shim, served inside the adapter's own process (one helper per gateway session; only a translator route adds the `ccmorph-core translator` child, and one tether per adapter watches every child it spawns), interposed
 with `--preserve-tool-ids` where the upstream does not recycle ids. A profile
 with a `sub`, `token` or `provider` type writes them through its own usage hook
 instead (below); `usage_route=direct` and an `apikey` profile on Anthropic's own

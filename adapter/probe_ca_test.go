@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"encoding/pem"
 	"io"
 	"net/http"
@@ -21,7 +22,7 @@ func TestProbeTrustsTheSessionsExtraCA(t *testing.T) {
 	}))
 	defer srv.Close()
 	t.Setenv("NODE_EXTRA_CA_CERTS", "")
-	if status, note := postImpl(srv.URL+"/v1/messages", map[string]any{"model": "m"}, anthropicHeaders("k")); status != 0 {
+	if status, note := postImpl(context.Background(), srv.URL+"/v1/messages", map[string]any{"model": "m"}, anthropicHeaders("k")); status != 0 {
 		t.Fatalf("an untrusted certificate answered: %d %s", status, note)
 	}
 	ca := filepath.Join(t.TempDir(), "ca.pem")
@@ -30,7 +31,7 @@ func TestProbeTrustsTheSessionsExtraCA(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("NODE_EXTRA_CA_CERTS", ca)
-	if status, note := postImpl(srv.URL+"/v1/messages", map[string]any{"model": "m"}, anthropicHeaders("k")); status != 200 {
+	if status, note := postImpl(context.Background(), srv.URL+"/v1/messages", map[string]any{"model": "m"}, anthropicHeaders("k")); status != 200 {
 		t.Fatalf("the session's CA was not trusted: %d %s", status, note)
 	}
 }

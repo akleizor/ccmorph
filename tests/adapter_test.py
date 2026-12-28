@@ -1033,7 +1033,7 @@ class AdapterTest(unittest.TestCase):
         return {int(line.split(None, 1)[0]) for line in out.splitlines()
                 if pattern.search(line)}
 
-    # #892: this case keeps an adapter, a stub translator (and a hooks build)
+    # #892: this case keeps an adapter, a stub translator
     # and their tethers alive across waits whose own budgets are HANG_TIMEOUT —
     # double the suite-wide ceiling — so on a loaded gate a clean run can
     # legitimately pass the one-minute mark (the 2026-11-25 night gate struck
@@ -1044,15 +1044,13 @@ class AdapterTest(unittest.TestCase):
     def test_sigkilled_adapter_does_not_leak_its_children(self):
         # SIGKILL skips every handler and atexit in the adapter, which is how 40
         # translator+shim pairs were found reparented to launchd on 2026-10-02.
-        # One tether per adapter now watches every child it starts (#29), so a
-        # profile's own hooks build is covered by the same guarantee and the
-        # whole session costs one tether process, not one per child.
+        # One tether per adapter now watches every child it starts (#29), and
+        # the shim runs in-process, so the whole session costs one tether
+        # process, not one per child.
         self.seeded_cache(id_recycle=True, legacy=True, cap=0)
-        script = self.home / ".config/ccmorph/lib/ccmorph.sh"
-        base_script = script.read_text()
 
         def stub(path, marker, port_line):
-            """A translator/shim stand-in: serves /v1/models, records its pid."""
+            """A translator stand-in: serves /v1/models, records its pid."""
             path.write_text(
                 f"#!{sys.executable}\n"
                 "import json, os, re, sys\n"
@@ -1074,69 +1072,54 @@ class AdapterTest(unittest.TestCase):
             path.chmod(0o755)
 
         translator_port = "port = json.load(open(sys.argv[2]))['port']\n"
-        for hooks in (False, True):
-            with self.subTest(hooks=hooks):
-                tmp = self.home / f"tmp-hooks-{hooks}"
-                tmp.mkdir()
-                tpid = self.home / f"translator-{hooks}.pid"
-                spid = self.home / f"shim-{hooks}.pid"
-                stub(self.home / f"stub-translator-{hooks}", tpid, translator_port)
-                self._install_fake_translator(self.home / f"stub-translator-{hooks}")
-                if hooks:
-                    hooks_shim = self.home / f"hooks-shim-{hooks}"
-                    stub(hooks_shim, spid, "port = int(sys.argv[1])\n")
-                    script.write_text(base_script.replace(
-                        "}\n", f'  print "CCMORPH_SHIM_HOOKS={hooks_shim}"\n}}\n'))
-                else:
-                    script.write_text(base_script)
-                out = tmp / "adapter.out"
-                with open(out, "w") as log:
-                    proc = subprocess.Popen(
-                        [*adapter_cmd(), "p"], stdout=log, stderr=subprocess.DEVNULL,
-                        env=self._launch_env(TMPDIR=str(tmp)))
-                child_pids, seen = [], set()
-                try:
-                    def served():
-                        # PORT= follows both children's readiness, so every pid
-                        # has reached the tether by then.
-                        seen.update(self._tethers(proc.pid))
-                        ready = (tpid.exists() and (not hooks or spid.exists())
-                                 and "PORT=" in out.read_text())
-                        if ready and seen:
-                            return True
-                        if proc.poll() is not None:
-                            self.fail(f"hooks={hooks}: adapter exited "
-                                      f"{proc.returncode}: {out.read_text()}")
-                        return False
-                    self.assertTrue(wait_until(served, HANG_TIMEOUT),
-                                    f"hooks={hooks}: adapter never served: "
-                                    f"{out.read_text()}")
-                    child_pids = [int(tpid.read_text())]
-                    if hooks:
-                        child_pids.append(int(spid.read_text()))
-                    self.assertEqual(len(seen), 1,
-                                     f"one tether per adapter, saw {sorted(seen)}")
-                    proc.kill()
-                    proc.wait(timeout=HANG_TIMEOUT)
-                    survivors, tethers, state = [], [], []
+        tmp = self.home / "tmp-translator"
+        tmp.mkdir()
+        tpid = self.home / "translator.pid"
+        stub(self.home / "stub-translator", tpid, translator_port)
+        self._install_fake_translator(self.home / "stub-translator")
+        out = tmp / "adapter.out"
+        with open(out, "w") as log:
+            proc = subprocess.Popen(
+                [*adapter_cmd(), "p"], stdout=log, stderr=subprocess.DEVNULL,
+                env=self._launch_env(TMPDIR=str(tmp)))
+        child_pids, seen = [], set()
+        try:
+            def served():
+                # PORT= follows the translator's readiness, so its pid has
+                # reached the tether by then.
+                seen.update(self._tethers(proc.pid))
+                ready = tpid.exists() and "PORT=" in out.read_text()
+                if ready and seen:
+                    return True
+                if proc.poll() is not None:
+                    self.fail(f"adapter exited {proc.returncode}: {out.read_text()}")
+                return False
+            self.assertTrue(wait_until(served, HANG_TIMEOUT),
+                            f"adapter never served: {out.read_text()}")
+            child_pids = [int(tpid.read_text())]
+            self.assertEqual(len(seen), 1,
+                             f"one tether per adapter, saw {sorted(seen)}")
+            proc.kill()
+            proc.wait(timeout=HANG_TIMEOUT)
+            survivors, tethers, state = [], [], []
 
-                    def cleaned():
-                        nonlocal survivors, tethers, state
-                        seen.update(self._tethers(proc.pid))
-                        survivors = [p for p in child_pids if self._pid_alive(p)]
-                        tethers = [p for p in seen if self._pid_alive(p)]
-                        state = list(tmp.glob("ccmorph-adapter-*"))
-                        return not survivors and not tethers and not state
-                    self.assertTrue(wait_until(cleaned, HANG_TIMEOUT),
-                                    f"hooks={hooks}: children alive {survivors}, "
-                                    f"tethers alive {tethers}, state left {state}")
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.wait(timeout=HANG_TIMEOUT)
-                    for pid in child_pids + sorted(seen):
-                        if self._pid_alive(pid):
-                            os.kill(pid, signal.SIGKILL)
+            def cleaned():
+                nonlocal survivors, tethers, state
+                seen.update(self._tethers(proc.pid))
+                survivors = [p for p in child_pids if self._pid_alive(p)]
+                tethers = [p for p in seen if self._pid_alive(p)]
+                state = list(tmp.glob("ccmorph-adapter-*"))
+                return not survivors and not tethers and not state
+            self.assertTrue(wait_until(cleaned, HANG_TIMEOUT),
+                            f"children alive {survivors}, "
+                            f"tethers alive {tethers}, state left {state}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=HANG_TIMEOUT)
+            for pid in child_pids + sorted(seen):
+                if self._pid_alive(pid):
+                    os.kill(pid, signal.SIGKILL)
 
     def test_ready_timeout_exits_non_zero(self):
         # The contract with ccmorph: anything short of "printed PORT and served"
@@ -1152,98 +1135,27 @@ class AdapterTest(unittest.TestCase):
                             "a ready-timeout must not look like success")
         self.assertNotIn("PORT=", out.stdout)
 
-    def test_shim_readiness_failure_stops_the_translator(self):
-        marker = self.home / "translator.pid"
-        translator = self.home / "stub-translator"
-        translator.write_text(
-            "#!/usr/bin/env python3\n"
-            "import json, os, sys\n"
-            "from http.server import BaseHTTPRequestHandler, HTTPServer\n" + FAKE_SERVER_NO_DNS +
-            f"open({str(marker)!r}, 'w').write(str(os.getpid()))\n"
-            "class H(BaseHTTPRequestHandler):\n"
-            "    def log_message(self, *a): pass\n"
-            "    def do_GET(self):\n"
-            "        body = json.dumps({'data': [{'id': 'm-anthropic'}]}).encode()\n"
-            "        self.send_response(200)\n"
-            "        self.send_header('content-length', str(len(body)))\n"
-            "        self.end_headers()\n"
-            "        self.wfile.write(body)\n"
-            "port = json.load(open(sys.argv[2]))['port']\n"
-            "HTTPServer(('127.0.0.1', port), H).serve_forever()\n")
-        translator.chmod(0o755)
-        self.seeded_cache(id_recycle=True, legacy=True, cap=0)
-        dead_shim = self.home / "dead-shim"
-        dead_shim.write_text("#!/bin/sh\nexit 1\n")
-        dead_shim.chmod(0o755)
-        self._install_fake_translator(translator)
-
-        # The stock shim runs inside the adapter; a profile's hooks build is the
-        # spawned one, and this one dies before it serves.
-        script = self.home / ".config/ccmorph/lib/ccmorph.sh"
-        script.write_text(script.read_text().replace(
-            "}\n", f'  print "CCMORPH_SHIM_HOOKS={dead_shim}"\n}}\n'))
-        out = self.run_adapter()
-        self.assertNotEqual(out.returncode, 0)
-        self.assertTrue(marker.exists())
-        pid = int(marker.read_text())
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pid, 0)
-
     def test_profile_keys_ferry_into_the_shim_env_not_new_flags(self):
-        shim = self.home / "argv-shim"
-        argv_file = self.home / "shim.argv"
-        env_file = self.home / "shim.env"
-        shim.write_text(f"#!{sys.executable}\n"
-                        "import json, os, sys\n"
-                        f"open({str(argv_file)!r}, 'w').write(' '.join(sys.argv[1:]))\n"
-                        f"open({str(env_file)!r}, 'w').write(json.dumps("
-                        "{k: v for k, v in os.environ.items() if k.startswith('CCMORPH_')}))\n"
-                        "sys.exit(1)\n")
-        shim.chmod(0o755)
-        # A hooks build is a whole shim: with CCMORPH_SHIM_HOOKS set the adapter
-        # runs that binary in place of the stock one, so the recorder stands in
-        # behind the built-in translator.
-        hooks = shim
+        # The shim runs inside the adapter, so the profile keys reach it as env
+        # through the rendered config, never as new shim flags.
+        claude = self.path_bin / "claude"
+        claude.write_text("#!/bin/sh\necho 2.1.301\n")
+        claude.chmod(0o755)
         self.seeded_cache(id_recycle=True, legacy=True, cap=0)
         script = self.home / ".config/ccmorph/lib/ccmorph.sh"
         base = script.read_text()
-        for extra in ("", '  print "CCMORPH_RANDOM_DEVICE_ID=1"\n'
-                           '  print "CCMORPH_USER_AGENT=ua/{version}"\n'
-                           '  print "CCMORPH_AFFINITY_HEADER=X-Session-Affinity"\n'
-                           f'  print "CCMORPH_SHIM_HOOKS={hooks}"\n'):
-            script.write_text(base.replace("}\n", extra + "}\n") if extra else base)
-            argv_file.unlink(missing_ok=True)
-            env_file.unlink(missing_ok=True)
-            if not extra:
-                continue  # the stock shim runs inside the adapter: no process to record
-            self.run_adapter(_shim=shim)
-            seen = argv_file.read_text()
-            self.assertEqual("--random-device-id" in seen, bool(extra), seen)
-            self.assertNotIn("--affinity-header", seen)
-            self.assertNotIn("--repair-tool-references", seen)
-            ferried = json.loads(env_file.read_text())
-            for k, v in (("CCMORPH_RANDOM_DEVICE_ID", "1"),
-                         ("CCMORPH_USER_AGENT", "ua/{version}"),
-                         ("CCMORPH_AFFINITY_HEADER", "X-Session-Affinity"),
-                         ("CCMORPH_SHIM_HOOKS", str(hooks))):
-                if extra:
-                    self.assertEqual(ferried.get(k), v, ferried)
-                else:
-                    self.assertNotIn(k, ferried)
-
-    def test_a_profile_pointing_at_missing_hooks_refuses_to_start(self):
-        # The hooks path is validated before anything is spawned, so a stale
-        # profile fails loudly at launch instead of through the shim later.
-        script = self.home / ".config/ccmorph/lib/ccmorph.sh"
-        base = script.read_text()
-        not_executable = self.home / "hooks-shim"
-        not_executable.write_text("#!/bin/sh\n")
-        for path in ("/nonexistent/hooks-shim", str(not_executable)):
-            script.write_text(base.replace(
-                "}\n", f'  print "CCMORPH_SHIM_HOOKS={path}"\n}}\n'))
-            out = self.run_adapter()
-            self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
-            self.assertIn("CCMORPH_SHIM_HOOKS", out.stdout + out.stderr)
+        script.write_text(base.replace("}\n",
+            '  print "CCMORPH_RANDOM_DEVICE_ID=1"\n'
+            '  print "CCMORPH_USER_AGENT=ua/{version}"\n'
+            '  print "CCMORPH_AFFINITY_HEADER=X-Session-Affinity"\n'
+            "}\n"))
+        out = self.run_adapter("--print-config")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        cfg = json.loads(out.stdout)
+        self.assertEqual(cfg.get("user_agent"), "ua/2.1.301", cfg)
+        self.assertEqual(cfg.get("affinity_header"), "X-Session-Affinity", cfg)
+        self.assertNotIn("--random-device-id", out.stdout)
+        self.assertNotIn("--repair-tool-references", out.stdout)
 
     def test_profile_name_is_not_executed_as_shell(self):
         # The profile name arrives on a command line and is handed to `zsh -c`.
