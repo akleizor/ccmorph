@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -856,6 +857,256 @@ func TestAReplyTheAdapterSpilledIsNotWrittenAgain(t *testing.T) {
 	}
 	if out := reportOutput(t, 3650); !strings.Contains(out, "over 2 rows") {
 		t.Fatalf("cause: the same response is stored twice, so the report sums both rows. fix: make the hook find the writer's spill by request identity and merge by bucket, so one row holds the response. report output: %s", out)
+	}
+}
+
+// A build before #633 named a spill by the hash of the joined <response
+// id>.<turn id> key, a name no reader of the new shape can derive. A re-read of
+// that response must still find the row the old build spilled, or the hook
+// writes its own and every report and quota sums the response twice (2026-11-17).
+func TestAReplySpilledBeforeTheRenameIsStillFound(t *testing.T) {
+	dir := stateHome(t)
+	seedOwnedPrices(t, dir, "anthropic", map[string]price{"claude-opus-5-5": {Input: 4, Output: 20}})
+	model := "claude-opus-5-5"
+	// Another turn holds the primary name in the day folder the reply falls in.
+	held := newSidecar("gw", "adapter")
+	held.prices = CachedOwnedPriceBook("anthropic")
+	primary := held.start("resp_1", nil, &model, usageRow{{"input_tokens", []byte("7")}})
+	primary.timestamp = "2026-11-05T08:00:00+00:00"
+	primary.complete = true
+	if err := held.write(primary); err != nil {
+		t.Fatal(err)
+	}
+	// The relaying adapter spilled this session's reply, as the old build did.
+	relay := newSidecar("gw", "adapter")
+	relay.prices = CachedOwnedPriceBook("anthropic")
+	rec := relay.start("resp_1", nil, &model, usageRow{{"input_tokens", []byte("10")}})
+	rec.timestamp = "2026-11-05T09:50:00+00:00"
+	rec.complete = true
+	old := filepath.Join(dir, "2026-11-05", rowFileName("resp_1."+rec.turnID))
+	if err := os.WriteFile(old, relay.row(rec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := writeTranscript(t, transcriptLine("u1", "resp_1", model, "2026-11-05T10:00:00Z",
+		`{"input_tokens":10,"output_tokens":25}`))
+	if n := RecordTranscript("codex", "anthropic", path); n != 0 {
+		t.Fatalf("cause: the hook read only the #633 spill names and missed the row a build before #633 spilled under the joined-key hash, so it wrote the response again. fix: read the writer's primary, current and legacy spill names with request identity, archived rows included, instead of deriving only the current name. observed rows written %d; want 0", n)
+	}
+	if got := len(rows(t, dir)); got != 2 {
+		t.Fatalf("cause: a reply spilled under the pre-#633 name was not found, so the hook wrote a second row beside it. fix: read the writer's primary, current and legacy spill names and merge by request identity, archived rows included. observed rows: %v; want 2", rows(t, dir))
+	}
+	if out := reportOutput(t, 3650); !strings.Contains(out, "over 2 rows") {
+		t.Fatalf("cause: the same response is stored under an old and a new spill name, so the report sums both rows. fix: have the reader find the pre-#633 spill by request identity and merge by bucket. report output: %s", out)
+	}
+}
+
+// The sidecar writer JSON-escapes a non-ASCII response id, so the row on disk
+// carries `resp_\u00e9`, not the decoded id. Replay must still find the old
+// spill by its decoded identity, write no row, and report the two original
+// rows once.
+func TestAReplySpilledBeforeTheRenameWithEscapedIDIsStillFound(t *testing.T) {
+	dir := stateHome(t)
+	seedOwnedPrices(t, dir, "anthropic", map[string]price{"claude-opus-5-5": {Input: 4, Output: 20}})
+	model := "claude-opus-5-5"
+	const responseID = "resp_é"
+	held := newSidecar("gw", "adapter")
+	held.prices = CachedOwnedPriceBook("anthropic")
+	primary := held.start(responseID, nil, &model, usageRow{{"input_tokens", []byte("7")}})
+	primary.timestamp = "2026-11-05T08:00:00+00:00"
+	primary.complete = true
+	if err := held.write(primary); err != nil {
+		t.Fatal(err)
+	}
+	relay := newSidecar("gw", "adapter")
+	relay.prices = CachedOwnedPriceBook("anthropic")
+	rec := relay.start(responseID, nil, &model, usageRow{{"input_tokens", []byte("10")}})
+	rec.timestamp = "2026-11-05T09:50:00+00:00"
+	rec.complete = true
+	old := filepath.Join(dir, "2026-11-05", rowFileName(responseID+"."+rec.turnID))
+	if err := os.WriteFile(old, relay.row(rec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := writeTranscript(t, transcriptLine("u1", responseID, model, "2026-11-05T10:00:00Z",
+		`{"input_tokens":10,"output_tokens":25}`))
+	if n := RecordTranscript("codex", "anthropic", path); n != 0 {
+		t.Fatalf("cause: the hook compared raw row bytes against the decoded response id and missed the writer-escaped pre-#633 spill, so it wrote the response again. fix: recognize the historical receipt by its decoded top-level response_id and let sameResponse decide the turn. observed rows written %d; want 0", n)
+	}
+	if got := len(rows(t, dir)); got != 2 {
+		t.Fatalf("cause: a writer-escaped historical spill was not found, so the hook wrote a second row beside it. observed rows: %v; want 2", rows(t, dir))
+	}
+	if out := reportOutput(t, 3650); !strings.Contains(out, "over 2 rows") {
+		t.Fatalf("the report summed the escaped historical spill twice: %s", out)
+	}
+}
+
+// The lowest-layer collision check recognizes a historical receipt by the
+// response identity its content carries, not only by the name the current
+// writer generates, while a current-shaped receipt is still found by its name
+// and a genuinely different turn is never coalesced into this response.
+func TestCollisionIdentityFindsHistoricalReceiptByContent(t *testing.T) {
+	hook := newSidecar("codex", "anthropic")
+	relayRoute := newSidecar("gw", "adapter").routeID
+	const timestamp = "2026-11-05T10:00:00+00:00"
+	historicalName := strings.Repeat("a", 64) + ".json"
+	currentName := spillFileName("resp_1", "resp_1.turn_relay")
+	cases := []struct {
+		name, spillName, spillInput string
+		want                        bool
+	}{
+		{"a historical receipt is found by its response identity", historicalName, "10", true},
+		{"a current-shape receipt is still found by its name", currentName, "10", true},
+		{"a current-shape receipt of a different turn is not coalesced", currentName, "11", false},
+		{"a historical receipt of a different turn is not coalesced", historicalName, "11", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			day := filepath.Join(t.TempDir(), "2026-11-05")
+			if err := os.MkdirAll(day, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			row := func(id, turn, route, ts, input string) []byte {
+				return []byte(fmt.Sprintf(`{"schema":1,"response_id":%q,"turn_id":%q,"route_id":%q,"timestamp":%q,"usage":{"input_tokens":%s},"complete":true}`,
+					id, turn, route, ts, input))
+			}
+			// Another turn holds the primary name.
+			if err := os.WriteFile(filepath.Join(day, rowFileName("resp_1")),
+				row("resp_1", "turn_held", relayRoute, "2026-11-05T08:00:00+00:00", "7"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(day, c.spillName),
+				row("resp_1", "turn_relay", relayRoute, "2026-11-05T09:50:00+00:00", c.spillInput), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := spillHolds(day, "resp_1", hook.routeID, "turn_hook", timestamp,
+				usageRow{{"input_tokens", []byte("10")}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != c.want {
+				t.Fatalf("cause: the collision scan trusted only the currently generated spill name or coalesced a distinct turn by response id alone. fix: on a held-primary miss, find a historical receipt by its content/response identity and let sameResponse decide the turn. observed spillHolds = %v; want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// The receipt writer JSON-escapes non-ASCII response ids (`\u00e9`), so the
+// decoded id does not appear in the row's bytes. The collision scan reads the
+// top-level response_id as JSON text, in a live folder and an archived day, and
+// still lets sameResponse reject another turn's receipt.
+func TestCollisionIdentityDecodesEscapedResponseID(t *testing.T) {
+	const responseID = "resp_é"
+	hook := newSidecar("codex", "anthropic")
+	relayRoute := newSidecar("gw", "adapter").routeID
+	const timestamp = "2026-11-05T10:00:00+00:00"
+	historicalName := strings.Repeat("a", 64) + ".json"
+	row := func(turn, ts, input string) []byte {
+		return []byte(fmt.Sprintf(`{"schema":1,"response_id":"resp_\u00e9","turn_id":%q,"route_id":%q,"timestamp":%q,"usage":{"input_tokens":%s},"complete":true}`,
+			turn, relayRoute, ts, input))
+	}
+	cases := []struct {
+		name, mode, input string
+		want              bool
+	}{
+		{"a live historical receipt is decoded by its response identity", "live", "10", true},
+		{"a live historical receipt of another turn is not coalesced", "live", "11", false},
+		{"an archived historical receipt is decoded by its response identity", "archive", "10", true},
+		{"an archived historical receipt of another turn is not coalesced", "archive", "11", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			base := t.TempDir()
+			day := filepath.Join(base, "2026-11-05")
+			archived := []paths.UsageArchiveRow{
+				{Name: rowFileName(responseID), MTimeNS: 1,
+					Data: row("turn_held", "2026-11-05T08:00:00+00:00", "7")},
+				{Name: historicalName, MTimeNS: 2,
+					Data: row("turn_relay", "2026-11-05T09:50:00+00:00", c.input)},
+			}
+			sort.Slice(archived, func(i, j int) bool { return archived[i].Name < archived[j].Name })
+			if c.mode == "live" {
+				if err := os.MkdirAll(day, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				for _, r := range archived {
+					if err := os.WriteFile(filepath.Join(day, r.Name), r.Data, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else if err := writeUsageArchiveWithPrevious(day+".jsonl", archived, nil); err != nil {
+				t.Fatal(err)
+			}
+			got, err := spillHolds(day, responseID, hook.routeID, "turn_hook", timestamp,
+				usageRow{{"input_tokens", []byte("10")}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != c.want {
+				t.Fatalf("cause: the collision scan compared the raw row bytes against the decoded response id, missing a writer-escaped id, or coalesced a distinct turn. fix: read the top-level response_id as JSON text and let sameResponse decide the turn. observed spillHolds = %v; want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// namesResponse is the shared cheap filter in the archive scan, the live
+// historical spill scan and the archived-day redirect scan. It must recognize
+// a receipt by its decoded top-level response_id, including writer-escaped ids,
+// without matching a substring in another field or a nested object.
+func TestNamesResponseReadsDecodedIdentity(t *testing.T) {
+	cases := []struct {
+		name, row, id string
+		want          bool
+	}{
+		{"writer-escaped non-ASCII id", `{"response_id":"resp_\u00e9"}`, "resp_é", true},
+		{"writer-escaped surrogate pair id", `{"response_id":"resp_\ud83d\ude00"}`, "resp_😀", true},
+		{"raw non-ASCII id", `{"response_id":"resp_é"}`, "resp_é", true},
+		{"escaped key and value decode", `{"\u0072esponse_id":"resp\u005f1"}`, "resp_1", true},
+		{"a substring in another member is not an identity match", `{"response_id":"other","profile":"resp_1"}`, "resp_1", false},
+		{"a nested response_id is not the top-level identity", `{"turn":{"response_id":"resp_1"}}`, "resp_1", false},
+		{"the last duplicate response_id decides a match", `{"response_id":"resp_1","response_id":"resp_\u00e9"}`, "resp_é", true},
+		{"an earlier duplicate is superseded", `{"response_id":"resp_\u00e9","response_id":"resp_1"}`, "resp_é", false},
+		{"a non-string response_id is not an id", `{"response_id":1}`, "1", false},
+		{"a malformed object is not a match", `{"response_id":"resp_1"`, "resp_1", false},
+		{"a trailing comma is not a valid object", `{"response_id":"resp_1",}`, "resp_1", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := namesResponse([]byte(c.row), c.id); got != c.want {
+				t.Fatalf("cause: namesResponse did not read the decoded top-level response_id, or matched outside that member. fix: scan top-level members and decode the last response_id value. observed namesResponse = %v; want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// A clock rewind or re-stamped write redirects into the archived day carrying
+// the response's row. That redirect scan must recognize a writer-escaped
+// response id by its decoded identity like the collision and archive scans.
+func TestWriteUsageRowRedirectsEscapedResponseID(t *testing.T) {
+	base := stateHome(t)
+	now := time.Now().UTC()
+	today := now.Format(paths.DayLayout)
+	old := now.AddDate(0, 0, -3)
+	oldStamp := old.Format(paths.DayLayout) + "T10:00:00+00:00"
+	const responseID = "resp_é"
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	archived := []paths.UsageArchiveRow{{
+		Name: rowFileName(responseID), MTimeNS: 10,
+		Data: []byte(`{"schema":1,"response_id":"resp_\u00e9","turn_id":"same-turn","route_id":"r","timestamp":"` + oldStamp + `","usage":{"cost":1}}`),
+	}}
+	if err := writeUsageArchiveWithPrevious(filepath.Join(base, today+".jsonl"), archived, nil); err != nil {
+		t.Fatal(err)
+	}
+	written, err := writeUsageRow("sub", "", responseID, "m", today+"T00:00:01+00:00", "", "same-turn",
+		usageRow{{"input_tokens", []byte("2")}})
+	if err != nil || !written {
+		t.Fatalf("writeUsageRow = %v, %v; want true, nil", written, err)
+	}
+	if got := rowFilesOf(filepath.Join(base, old.Format(paths.DayLayout))); len(got) != 1 {
+		t.Fatalf("cause: the archived-day redirect scan missed the writer-escaped response id, so the row stayed on today instead of the archived day. fix: match the decoded response_id member. old-day rows = %v; want one", got)
+	}
+	if got := rowFilesOf(filepath.Join(base, today)); len(got) != 0 {
+		t.Fatalf("redirected write left rows on today: %v", got)
 	}
 }
 

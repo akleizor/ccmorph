@@ -1,7 +1,6 @@
 package shim
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -167,12 +166,60 @@ func usageRowsNamed(dir string, names []string) ([]storedUsageRow, error) {
 	return out, nil
 }
 
-// namesResponse is the archive scan's cheap filter: the row's bytes carry this
-// response id. A #633 spill is found by its name; a spill a build before it
-// wrote is found by the id the row carries, and sameResponse still decides
-// whether the row is this response.
+// namesResponse is the archive scan's cheap filter: the row's top-level
+// response_id member decodes to this id. The writer JSON-escapes non-ASCII
+// ids, so raw bytes cannot carry the decoded identity; scan the top-level
+// members and decode the last response_id value the way parseDoc/d.str do. A
+// #633 spill is found by its name; a spill a build before it wrote is found by
+// the id the row carries, and sameResponse still decides whether the row is
+// this response.
 func namesResponse(data []byte, responseID string) bool {
-	return bytes.Contains(data, []byte(responseID))
+	i := skipWS(data, 0)
+	if i >= len(data) || data[i] != '{' {
+		return false
+	}
+	i = skipWS(data, i+1)
+	id := ""
+	found := false
+	for i < len(data) && data[i] != '}' {
+		if data[i] != '"' {
+			return false
+		}
+		ke := scanString(data, i)
+		if ke >= len(data) || data[ke-1] != '"' {
+			return false
+		}
+		key := Unquote(data[i:ke])
+		i = skipWS(data, ke)
+		if i >= len(data) || data[i] != ':' {
+			return false
+		}
+		i = skipWS(data, i+1)
+		if i >= len(data) {
+			return false
+		}
+		ve := scanValue(data, i)
+		if ve <= i || ve >= len(data) {
+			return false
+		}
+		if key == "response_id" {
+			if data[i] == '"' && data[ve-1] == '"' {
+				id, found = Unquote(data[i:ve]), true
+			} else {
+				id, found = "", false
+			}
+		}
+		i = skipWS(data, ve)
+		if i < len(data) && data[i] == ',' {
+			i = skipWS(data, i+1)
+			if i >= len(data) || data[i] == '}' {
+				return false
+			}
+		} else if i >= len(data) || data[i] != '}' {
+			return false
+		}
+	}
+	return found && id == responseID
 }
 
 // usageRowsFor reads only the names one response can own, plus relay spills.
@@ -234,6 +281,40 @@ func usageRowsFor(dir, responseID, turnID string, allSpills bool) ([]storedUsage
 		rows = append(rows, storedUsageRow{UsageArchiveRow: paths.UsageArchiveRow{Name: filepath.Base(path), Data: data}})
 	}
 	return rows, nil
+}
+
+// historicalSpillRows reads receipts in an unarchived folder under names no
+// current writer derives — a build before #633 spilled under the joined key's
+// hash — keeping those whose top-level response_id decodes to responseID. An
+// archived day was already read whole and matched by content in usageRowsFor.
+// seen skips the names that scan already read; sameResponse still decides
+// whether a row is this response.
+func historicalSpillRows(dir, responseID string, seen map[string]bool) []storedUsageRow {
+	if paths.IsDayName(filepath.Base(dir)) {
+		_, dataErr := os.Stat(dir + ".jsonl")
+		_, metaErr := os.Stat(dir + ".jsonl.idx")
+		if !errors.Is(dataErr, os.ErrNotExist) || !errors.Is(metaErr, os.ErrNotExist) {
+			return nil
+		}
+	}
+	names, ok := dirNames[dir]
+	if !ok {
+		if names, ok = refreshNames(dir); !ok {
+			return nil
+		}
+	}
+	var rows []storedUsageRow
+	for _, name := range names {
+		if !paths.IsReceiptName(name) || seen[name] {
+			continue
+		}
+		data, err := paths.ReadRegularFile(filepath.Join(dir, name))
+		if err != nil || !namesResponse(data, responseID) {
+			continue
+		}
+		rows = append(rows, storedUsageRow{UsageArchiveRow: paths.UsageArchiveRow{Name: name, Data: data}})
+	}
+	return rows
 }
 
 // UsageReceipt is one stored receipt: the path it was read from and its bytes.
