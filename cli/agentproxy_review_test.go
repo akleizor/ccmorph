@@ -140,7 +140,6 @@ func TestGatewayPicksShareOneTargetPerProfile(t *testing.T) {
 	if err := os.WriteFile(core, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	startScriptDaemon(t, state, profiles, bin)
 	l := &launcher{dir: state, profileDirs: profiles, libexec: bin}
 	h := &agentHop{targets: map[string]*target{}}
 	defer h.stop()

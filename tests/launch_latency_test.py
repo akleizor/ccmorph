@@ -54,6 +54,14 @@ def test_adapter_receives_the_wire_model_id(selected, wire):
         assert f'--model\n{wire}\n' in argv
 
 
+def test_adapter_start_reports_the_wait():
+    with tempfile.TemporaryDirectory() as tmp:
+        result, elapsed, _ = _adapter_start_run(tmp, 'gpt-6-astra', 2.2)
+        assert result.returncode == 0, result.stderr
+        assert elapsed < 6
+        assert 'Starting' in result.stderr and 'gw' in result.stderr
+
+
 def test_adapter_alias_uses_profile_settings_before_startup():
     import json
     with tempfile.TemporaryDirectory() as tmp:

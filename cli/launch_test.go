@@ -2359,7 +2359,6 @@ func TestAnAdapterRefusalStandsAlone(t *testing.T) {
 			os.WriteFile(filepath.Join(state, "gw374b.conf"), []byte(
 				"type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k"), 0o600)
 			os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("#!/bin/sh\n"+tc.body+"\n"), 0o755)
-			startScriptDaemon(t, state, profiles, libexec)
 
 			r, w, err := os.Pipe()
 			if err != nil {
@@ -2500,7 +2499,6 @@ func TestALoneVersionStaysAPromptOffTheRunVerb(t *testing.T) {
 			}
 			savedErr := os.Stderr
 			os.Stderr = w
-			startScriptDaemon(t, state, profiles, libexec)
 			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launchEnv: profile.LaunchEnv, memo: map[string]string{}}
 			_, rc := l.launch(tc.name, false, tc.native, tc.argv)
 			w.Close()

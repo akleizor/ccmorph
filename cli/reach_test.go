@@ -75,7 +75,6 @@ func launchAs(t *testing.T, terminal bool, state, profiles, libexec, name string
 	saved := isTTY
 	isTTY = func(int) bool { return terminal }
 	defer func() { isTTY = saved }()
-	startScriptDaemon(t, state, profiles, libexec)
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)

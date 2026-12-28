@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // A Bash command in the session runs with the env the session had before the
@@ -72,7 +73,6 @@ func gatewayHopFixture(t *testing.T) (*launcher, *agentHop, string) {
 	if err := os.WriteFile(core, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	startScriptDaemon(t, state, profiles, bin)
 	l := &launcher{dir: state, profileDirs: profiles, libexec: bin}
 	h := &agentHop{targets: map[string]*target{}}
 	t.Cleanup(h.stop)
@@ -107,6 +107,17 @@ func (c *idleClock) last(t *testing.T) idleArm {
 	return c.arms[len(c.arms)-1]
 }
 
+func waitGone(pid int) bool {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if proc.Probe(pid) == proc.Gone {
+			return true
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	return proc.Probe(pid) == proc.Gone
+}
+
 func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	l, h, _ := gatewayHopFixture(t)
 	clk := &idleClock{now: time.Unix(1000, 0)}
@@ -124,10 +135,10 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 		h.mu.Unlock()
 		t.Fatalf("first resolve: adapters=%d targets=%d", len(h.adapters), len(h.targets))
 	}
-	firstLease := h.adapters[0]
+	firstPID := h.adapters[0].PID
 	h.mu.Unlock()
-	if firstLease.Dead() {
-		t.Fatal("the subagent adapter lease is dead while the request is active")
+	if proc.Probe(firstPID) != proc.Alive {
+		t.Fatal("the subagent adapter is not alive while the request is active")
 	}
 	t1.Release()
 	if got := clk.last(t); got.d != idleFor {
@@ -153,7 +164,7 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	cached := h.targets["gw"] != nil
 	nHold := len(h.adapters)
 	h.mu.Unlock()
-	if !cached || nHold != 1 || firstLease.Dead() {
+	if !cached || nHold != 1 || proc.Probe(firstPID) != proc.Alive {
 		t.Fatalf("released before the idle period elapsed: cached=%v adapters=%d", cached, nHold)
 	}
 
@@ -166,8 +177,8 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	if cached || nHold != 0 {
 		t.Fatalf("idle release left state: cached=%v adapters=%d", cached, nHold)
 	}
-	if !firstLease.Dead() {
-		t.Fatal("released adapter lease is still alive")
+	if !waitGone(firstPID) {
+		t.Fatalf("released adapter %d still runs", firstPID)
 	}
 
 	// The next request transparently resolves again and acquires a fresh adapter.
@@ -177,13 +188,13 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	}
 	h.mu.Lock()
 	reacquired := len(h.adapters) == 1 && h.targets["gw"] != nil
-	var newLease *daemonLease
+	newPID := 0
 	if len(h.adapters) == 1 {
-		newLease = h.adapters[0]
+		newPID = h.adapters[0].PID
 	}
 	h.mu.Unlock()
-	if !reacquired || newLease == firstLease || newLease.Dead() {
-		t.Fatalf("re-acquisition did not hold a fresh lease: reacquired=%v port=%q old=%q", reacquired, newLease.Port, firstLease.Port)
+	if !reacquired || newPID == firstPID || proc.Probe(newPID) != proc.Alive {
+		t.Fatalf("re-acquisition did not start a fresh adapter: reacquired=%v pid=%d old=%d", reacquired, newPID, firstPID)
 	}
 	t3.Release()
 }
@@ -201,7 +212,7 @@ func TestAnActiveSubagentAdapterIsNotReleasedWhileInFlight(t *testing.T) {
 		t.Fatalf("first resolve: %v", err)
 	}
 	h.mu.Lock()
-	lease := h.adapters[0]
+	pid := h.adapters[0].PID
 	h.mu.Unlock()
 	t1.Release()
 
@@ -228,7 +239,7 @@ func TestAnActiveSubagentAdapterIsNotReleasedWhileInFlight(t *testing.T) {
 	stillCached := h.targets["gw"] == target
 	stillHeld := !target.released && len(h.adapters) == 1
 	h.mu.Unlock()
-	if !stillCached || !stillHeld || lease.Dead() {
+	if !stillCached || !stillHeld || proc.Probe(pid) != proc.Alive {
 		t.Fatalf("idle timer released an in-flight target: cached=%v held=%v", stillCached, stillHeld)
 	}
 
@@ -244,7 +255,7 @@ func TestAnActiveSubagentAdapterIsNotReleasedWhileInFlight(t *testing.T) {
 	stillCached = h.targets["gw"] != nil
 	nHold = len(h.adapters)
 	h.mu.Unlock()
-	if stillCached || nHold != 0 || !lease.Dead() {
+	if stillCached || nHold != 0 || !waitGone(pid) {
 		t.Fatalf("after drain and idle window: cached=%v adapters=%d", stillCached, nHold)
 	}
 }
@@ -261,7 +272,7 @@ func TestSessionExitReleasesAdapterWithPendingIdleTimer(t *testing.T) {
 		t.Fatalf("resolve: %v", err)
 	}
 	h.mu.Lock()
-	lease := h.adapters[0]
+	pid := h.adapters[0].PID
 	h.mu.Unlock()
 	tg.Release()
 	pending := clk.last(t)
@@ -276,8 +287,8 @@ func TestSessionExitReleasesAdapterWithPendingIdleTimer(t *testing.T) {
 	if nAdapters != 0 || nBridges != 0 || !released {
 		t.Fatalf("stop left holds: adapters=%d bridges=%d released=%v", nAdapters, nBridges, released)
 	}
-	if !lease.Dead() {
-		t.Fatal("adapter lease is still alive after stop")
+	if !waitGone(pid) {
+		t.Fatalf("adapter %d still runs after stop", pid)
 	}
 	// A timer that fired after stop must not touch the stopped hop.
 	clk.now = clk.now.Add(idleFor)
