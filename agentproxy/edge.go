@@ -18,9 +18,29 @@ import (
 	"sync"
 	"time"
 
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
+
+// DaemonConfig lets the edge hold gateway route leases from the single
+// ccmorph daemon instead of dialing a standalone adapter subprocess. Core,
+// StateDir and Profiles locate the daemon; Model is the route's default model
+// passed with the lease request (empty when the profile has none).
+type DaemonConfig struct {
+	Core         string
+	StateDir     string
+	Profiles     string
+	RouteProfile string
+	Model        string
+}
+
+// lease is the subset of util.DaemonLease the edge needs; a nil lease means
+// no daemon is in use.
+type lease interface {
+	Dead() bool
+	Close()
+}
 
 // Edge is the Remote Control edge's side of the proxy: the same proxy as a
 // session's agent proxy, run once by `ccmorph-rc <route> --edge` for every
@@ -60,6 +80,10 @@ type Edge struct {
 	// process's start, the pair a handoff must name for this proxy to take it.
 	Parent        int
 	ParentStarted string
+	// Daemon, when set, acquires the route's and switched profiles' upstreams
+	// from the single ccmorph daemon (apikey/proxy gateway routes). Nil keeps
+	// the provider/direct-endpoint path.
+	Daemon *DaemonConfig
 	// Log, when set, gets one line per request: method and path only.
 	Log io.Writer
 	// Now returns the current time for cooldown and loop-pin checks; defaults to time.Now when nil.
@@ -79,9 +103,13 @@ type Edge struct {
 	ownTag  string
 	handoff map[string]endpoint
 	held    map[string]any
-	backoff map[backoffKey]time.Time // (switched profile, resolved upstream model) -> quota cooldown deadline (protected by mu)
-	pins    loopPins                 // each conversation's route for the loop it is in (edgeloop.go)
-	served  servedOutcome            // the asked-vs-served count of this edge run (edgeserved.go)
+	// leases are the daemon leases held for the route ("" key) and each
+	// switched profile; closed on replacement and in Stop.
+	leases     map[string]lease
+	routeLease lease
+	backoff    map[backoffKey]time.Time // (switched profile, resolved upstream model) -> quota cooldown deadline (protected by mu)
+	pins       loopPins                 // each conversation's route for the loop it is in (edgeloop.go)
+	served     servedOutcome            // the asked-vs-served count of this edge run (edgeserved.go)
 }
 
 // backoffKey scopes a 429 quota cooldown to one resolved upstream model on a
@@ -105,12 +133,15 @@ type endpoint struct {
 	upstream, key string
 	tiers         map[string]string
 	modelMap      map[string]string
+	daemon        bool
+	model         string
 }
 
 // NewEdge is an edge that holds nothing yet.
 func NewEdge(e *Edge) *Edge {
 	e.handoff = map[string]endpoint{}
 	e.held = map[string]any{}
+	e.leases = map[string]lease{}
 	e.backoff = map[backoffKey]time.Time{}
 	if started, ok := ProcStarted(os.Getpid()); ok {
 		e.ownTag = StartTag(started)
@@ -118,6 +149,61 @@ func NewEdge(e *Edge) *Edge {
 		e.ownTag = StartTag("")
 	}
 	return e
+}
+
+// AcquireRouteLease acquires the daemon lease for the route's own upstream
+// when the edge is daemon-backed. It is called once by EdgeMain before the
+// proxy starts; nil when the route uses a direct upstream.
+func (e *Edge) AcquireRouteLease() (string, error) {
+	if e.Daemon == nil {
+		return "", nil
+	}
+	upstream, l, err := e.acquireLease("", e.Daemon.Model)
+	if err != nil {
+		return "", err
+	}
+	e.mu.Lock()
+	if e.routeLease != nil {
+		e.routeLease.Close()
+	}
+	e.routeLease = l
+	e.mu.Unlock()
+	return upstream, nil
+}
+
+// acquireLease asks the single daemon for a lease on profile (empty means the
+// route profile). The returned upstream is the daemon adapter's loopback URL.
+func (e *Edge) acquireLease(profile, model string) (string, lease, error) {
+	name := profile
+	if name == "" {
+		name = e.Daemon.RouteProfile
+	}
+	if name == "" {
+		return "", nil, errors.New("daemon route profile is empty")
+	}
+	l, ok := util.AcquireDaemonLease(e.Daemon.Core, e.Daemon.StateDir, e.Daemon.Profiles, name, model, "subagent", e.Parent, e.Log)
+	if !ok {
+		return "", nil, fmt.Errorf("daemon lease for %q failed (see %s)", name, util.DaemonLogPath(e.Daemon.StateDir))
+	}
+	return "http://127.0.0.1:" + l.Port, l, nil
+}
+
+// stopLeases closes every daemon lease this edge holds.
+func (e *Edge) stopLeases() {
+	e.mu.Lock()
+	ls := make([]lease, 0, len(e.leases)+1)
+	for _, l := range e.leases {
+		ls = append(ls, l)
+	}
+	if e.routeLease != nil {
+		ls = append(ls, e.routeLease)
+	}
+	e.leases = map[string]lease{}
+	e.routeLease = nil
+	e.mu.Unlock()
+	for _, l := range ls {
+		l.Close()
+	}
 }
 
 func (e *Edge) now() time.Time {
@@ -262,7 +348,9 @@ func handoffEndpoint(h map[string]any) (endpoint, bool) {
 			}
 		}
 	}
-	return endpoint{up, key, tiers, modelMap}, true
+	daemon, _ := h["daemon"].(bool)
+	model, _ := h["model"].(string)
+	return endpoint{upstream: up, key: key, tiers: tiers, modelMap: modelMap, daemon: daemon, model: model}, true
 }
 
 func parseHandoff(b []byte) map[string]any {
@@ -335,11 +423,29 @@ func (e *Edge) Take(profile string) {
 		os.Link(taken, hand) // another edge's, moved by a race: back, unless a newer stands
 		return
 	}
+	var replaced lease
+	if ep.daemon {
+		// A daemon-backed handoff acquires its own lease on the long-lived
+		// edge process; the prewarmed lease from --switch only made this fast.
+		upstream, l, err := e.acquireLease(profile, ep.model)
+		if err != nil {
+			e.logf("handoff %s: %v", profile, err)
+			return
+		}
+		ep.upstream = upstream
+		e.mu.Lock()
+		replaced = e.leases[profile]
+		e.leases[profile] = l
+		e.mu.Unlock()
+	}
 	e.mu.Lock()
 	e.handoff[profile] = ep
 	e.held[profile] = moved["id"]
 	e.clearBackoffLocked(profile) // a fresh handoff starts unblocked
 	e.mu.Unlock()
+	if replaced != nil {
+		replaced.Close()
+	}
 	e.PublishHeld() // an unwritten word never loses the take
 }
 
@@ -416,6 +522,7 @@ func (e *Edge) Stop() {
 	e.heldMu.Unlock()
 	e.takeMu.Unlock()
 	e.pollers.Wait()
+	e.stopLeases()
 }
 
 // Run takes handoffs every half second and follows its edge: when Parent no

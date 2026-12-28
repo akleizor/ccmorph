@@ -65,12 +65,6 @@ func TestRecordPythonFixturesRoundTrip(t *testing.T) {
 			checkFixtureRoundTrip(t, name, DecodeRecord[EdgeRecord], EncodeRecord)
 		})
 	}
-	for _, name := range []string{"sidecar_python.json", "sidecar_null_pid.json"} {
-		name := name
-		t.Run(name, func(t *testing.T) {
-			checkFixtureRoundTrip(t, name, DecodeRecord[SidecarRecord], EncodeRecord)
-		})
-	}
 	for _, name := range []string{"up_python.json", "up_null_tiers.json"} {
 		name := name
 		t.Run(name, func(t *testing.T) {
@@ -177,21 +171,6 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 		}
 		if v, ok := r.Route.Get(); !ok || v != "" {
 			t.Errorf("empty route Get = %q, %v; want empty, true", v, ok)
-		}
-	})
-
-	t.Run("sidecar pid", func(t *testing.T) {
-		r := checkRecordJSON(t, `{}`, DecodeRecord[SidecarRecord], EncodeRecord)
-		if r.PID.Set {
-			t.Errorf("absent pid = %+v", r.PID)
-		}
-		r = checkRecordJSON(t, `{"pid":null}`, DecodeRecord[SidecarRecord], EncodeRecord)
-		if !r.PID.IsNull() {
-			t.Errorf("null pid = %+v", r.PID)
-		}
-		r = checkRecordJSON(t, `{"pid":0}`, DecodeRecord[SidecarRecord], EncodeRecord)
-		if v, ok := r.PID.Get(); !ok || v != 0 {
-			t.Errorf("zero pid Get = %d, %v; want 0, true", v, ok)
 		}
 	})
 
@@ -534,7 +513,6 @@ func TestProtocolSecretTypesDistinct(t *testing.T) {
 		typ  reflect.Type
 	}{
 		{"EdgeRecord", reflect.TypeOf(EdgeRecord{})},
-		{"SidecarRecord", reflect.TypeOf(SidecarRecord{})},
 		{"UpRecord", reflect.TypeOf(UpRecord{})},
 		{"HeldRecord", reflect.TypeOf(HeldRecord{})},
 		{"HostedRecord", reflect.TypeOf(HostedRecord{})},
@@ -561,7 +539,7 @@ func TestProtocolSecretTypesDistinct(t *testing.T) {
 	if _, ok := any(HandoffRecord{}).(StateRecord); ok {
 		t.Error("HandoffRecord implements StateRecord; credentials could enter a public state writer")
 	}
-	for _, rec := range []StateRecord{EdgeRecord{}, SidecarRecord{}, UpRecord{}, HeldRecord{}, HostedRecord{}} {
+	for _, rec := range []StateRecord{EdgeRecord{}, UpRecord{}, HeldRecord{}, HostedRecord{}} {
 		rec.isStateRecord()
 	}
 
@@ -642,13 +620,6 @@ func TestRecordWriteReadRoundTrip(t *testing.T) {
 		Route:    Some("gw"),
 	}, AtomicWriteOptions{TempPrefix: ".gw.json.", MkdirMode: PrivateDirMode})
 
-	roundTripState(t, filepath.Join(dir, "sidecar-gw.json"), SidecarRecord{
-		PID:         Null[int](),
-		Upstream:    Some("http://127.0.0.1:43111"),
-		Edge:        Some(4242),
-		EdgeStarted: Some(""),
-	}, AtomicWriteOptions{})
-
 	roundTripState(t, filepath.Join(dir, "up-4242.json"), UpRecord{
 		Edge:        Some(4242),
 		EdgeStarted: Some("darwin:1700000000.123456"),
@@ -686,6 +657,8 @@ func TestRecordWriteReadRoundTrip(t *testing.T) {
 		Edge:        Some(4242),
 		EdgeStarted: Some("darwin:1700000000.123456"),
 		ID:          Some("a1b2c3d4e5f60718"),
+		Daemon:      Some(true),
+		Model:       Some("claude-opus-4-6"),
 	}
 	if err := WriteHandoffRecord(handoffPath, handoff, AtomicWriteOptions{}); err != nil {
 		t.Fatalf("WriteHandoffRecord: %v", err)
