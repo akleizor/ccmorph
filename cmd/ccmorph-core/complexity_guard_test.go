@@ -217,8 +217,8 @@ func TestUtilPackageScopeBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines, exclusive := utilPackageScope(sources, fset)
-	if lines >= 5000 {
-		t.Errorf("util has %d production lines, want fewer than 5000", lines)
+	if lines >= 2000 {
+		t.Errorf("util has %d production lines, want fewer than 2000", lines)
 	}
 	if len(exclusive) > 5 {
 		t.Errorf("util has %d exports used only by cli/ or cmd/ (limit 5): %s", len(exclusive), strings.Join(exclusive, ", "))

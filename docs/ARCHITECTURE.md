@@ -170,9 +170,9 @@ these tiers, and `TestArchLintGrantsAreMinimal` rejects any unused dependency gr
 | core engine | `shim`, `quota` | leaf, domain (`shim` imports neither `util` nor `quota`; `quota` adds `util`, `agymodel`, `bridge`, `shim`) |
 | extensions | `agentproxy`, `router` | leaf, domain, `util`, `shim`, `quota` (`agentproxy` adds `daemonclient`; `router` adds `agymodel`, `agentproxy`) |
 | gateway | `quirks`, `translator`, `adapter` | `shim` (`translator` adds leaf, domain; `adapter` adds leaf, domain, `util`, `bridge`, `quirks`, `translator`) |
-| rc extension | `rc` | leaf, domain, util, `agentproxy` |
+| rc extension | `rc` | leaf, domain, util, `bridge`, `daemonclient`, `agentproxy` |
 | cli & subpackages | `cli/store`, `cli/ops`, `cli/gatewayd`, `cli` | `store`: leaf, domain, `util`; `ops`: adds `store`; `gatewayd`: leaf, domain, `util`, `bridge`, `daemonclient`, `quota`, `agentproxy`, `adapter`; `cli`: all of the above plus `shim`, `router` |
-| cmd | `cmd/ccmorph-core` | leaf, domain, util, core engine, `agentproxy`, gateway, `cli`, `rc` |
+| cmd | `cmd/ccmorph-core` | leaf, domain, util, `bridge`, core engine, `agentproxy`, gateway, `cli/gatewayd`, `cli/ops`, `cli`, `rc` |
 | external bridge base | `acpbridge` | leaf, domain, `util/bridge` |
 | external adapter | `agyadapter` | leaf, `util/agymodel`, `util/bridge`, `acpbridge` |
 | external command | `cmd/ccmorph-driver-agy` | `util/agymodel`, `util/bridge`, `agyadapter` |
