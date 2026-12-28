@@ -771,7 +771,7 @@ var everyEdgeMainEnv = append([]string{
 	util.RemainingBudgetEnv, util.MaxAttemptBudgetEnv,
 	util.MeteredBudgetEnv, util.MeteredReserveEnv,
 },
-	"RC_DAEMON_CORE", "RC_DAEMON_STATE", "RC_DAEMON_PROFILES",
+	"RC_DAEMON_CORE", "RC_DAEMON_STATE", "RC_DAEMON_PROFILES", "RC_DAEMON_LEASE",
 	"RC_UPSTREAM", "RC_KEY_FILE", "RC_PARENT_PID", "RC_PARENT_STARTED",
 	"RC_TIERS", "RC_MODEL_MAP", "RC_INFERENCE", "RC_LOG",
 	"RC_ROUTE_PROFILE", "RC_ROUTE_MODEL",
@@ -952,6 +952,7 @@ func TestEdgeMainLeaseValidationIgnoresTheCallersTicketBudget(t *testing.T) {
 	keyFile := filepath.Join(state, "route-key.1.abc")
 	write(t, keyFile, []byte("sk"))
 	t.Setenv("RC_DAEMON_CORE", filepath.Join(state, "ccmorph-core-daemon"))
+	t.Setenv("RC_DAEMON_LEASE", "1")
 	t.Setenv("RC_DAEMON_STATE", "")
 	t.Setenv("RC_DAEMON_PROFILES", "")
 	t.Setenv("RC_KEY_FILE", keyFile) // read and consumed before lease validation, so it must be a real file

@@ -406,6 +406,7 @@ func (s *launcherSession) ownEdge(ctx context.Context, args LauncherArgs, overri
 	if err != nil {
 		return EdgeRecord{}, nil, err
 	}
+	s.edgeDaemonEnv(proxyEnv, p.Model, !direct)
 	if !direct {
 		// Gateway routes lease the adapter from the single ccmorph daemon.
 		// Prewarm the lease so the detached edge-proxy acquires it quickly;
@@ -415,10 +416,6 @@ func (s *launcherSession) ownEdge(ctx context.Context, args LauncherArgs, overri
 			return EdgeRecord{}, nil, fmt.Errorf("route profile %q: adapter did not start (see %s)", args.Route, util.DaemonLogPath(s.rt.StateRoot()))
 		}
 		defer lease.Close()
-		proxyEnv["RC_DAEMON_CORE"] = s.rt.CorePath
-		proxyEnv["RC_DAEMON_STATE"] = s.rt.StateRoot()
-		proxyEnv["RC_DAEMON_PROFILES"] = filepath.Join(s.rt.StateRoot(), "profiles")
-		proxyEnv["RC_ROUTE_MODEL"] = p.Model
 	}
 	tiers, models := EdgeTiers(base, routeEnv, args.RouteModels, overrides), PinnedModelMap(routeEnv)
 	if err := os.MkdirAll(s.bridge, PrivateDirMode); err != nil {
@@ -440,6 +437,21 @@ func (s *launcherSession) ownEdge(ctx context.Context, args LauncherArgs, overri
 	}
 	rec.RouteEnv = Some(safe)
 	return rec, proxy, nil
+}
+
+// edgeDaemonEnv gives every edge the daemon connection settings so a
+// direct-route edge can still take a daemon-backed handoff later. Only
+// leaseRoute selects whether the edge leases its initial upstream at startup.
+func (s *launcherSession) edgeDaemonEnv(proxyEnv map[string]string, model string, leaseRoute bool) {
+	proxyEnv["RC_DAEMON_CORE"] = s.rt.CorePath
+	proxyEnv["RC_DAEMON_STATE"] = s.rt.StateRoot()
+	proxyEnv["RC_DAEMON_PROFILES"] = filepath.Join(s.rt.StateRoot(), "profiles")
+	proxyEnv["RC_ROUTE_MODEL"] = model
+	if leaseRoute {
+		proxyEnv["RC_DAEMON_LEASE"] = "1"
+	} else {
+		delete(proxyEnv, "RC_DAEMON_LEASE")
+	}
 }
 
 func (s *launcherSession) resolveEndpoint(ctx context.Context, route string, owner int, started string) (map[string]string, string, error) {
@@ -492,7 +504,7 @@ func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, por
 	ca := caDir.join("ca.pem").String()
 	t, _ := json.Marshal(tiers)
 	m, _ := json.Marshal(models)
-	daemonMode := env["RC_DAEMON_CORE"] != ""
+	daemonMode := env["RC_DAEMON_LEASE"] == "1"
 	if daemonMode {
 		delete(env, "RC_UPSTREAM")
 	} else {

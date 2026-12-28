@@ -84,6 +84,9 @@ type Edge struct {
 	// from the single ccmorph daemon (apikey/proxy gateway routes). Nil keeps
 	// the provider/direct-endpoint path.
 	Daemon *DaemonConfig
+	// leaseFn is the lease capability fixed at construction: NewEdge wires it
+	// from Daemon when present, and a nil value means this edge cannot lease.
+	leaseFn func(profile, model string) (string, lease, error)
 	// Log, when set, gets one line per request: method and path only.
 	Log io.Writer
 	// Now returns the current time for cooldown and loop-pin checks; defaults to time.Now when nil.
@@ -143,6 +146,9 @@ func NewEdge(e *Edge) *Edge {
 	e.held = map[string]any{}
 	e.leases = map[string]lease{}
 	e.backoff = map[backoffKey]time.Time{}
+	if e.leaseFn == nil && e.Daemon != nil {
+		e.leaseFn = e.daemonLease
+	}
 	if started, ok := ProcStarted(os.Getpid()); ok {
 		e.ownTag = StartTag(started)
 	} else {
@@ -155,10 +161,14 @@ func NewEdge(e *Edge) *Edge {
 // when the edge is daemon-backed. It is called once by EdgeMain before the
 // proxy starts; nil when the route uses a direct upstream.
 func (e *Edge) AcquireRouteLease() (string, error) {
-	if e.Daemon == nil {
+	if e.leaseFn == nil {
 		return "", nil
 	}
-	upstream, l, err := e.acquireLease("", e.Daemon.Model)
+	model := ""
+	if e.Daemon != nil {
+		model = e.Daemon.Model
+	}
+	upstream, l, err := e.acquireLease("", model)
 	if err != nil {
 		return "", err
 	}
@@ -171,9 +181,20 @@ func (e *Edge) AcquireRouteLease() (string, error) {
 	return upstream, nil
 }
 
-// acquireLease asks the single daemon for a lease on profile (empty means the
-// route profile). The returned upstream is the daemon adapter's loopback URL.
+// acquireLease asks this edge's construction-time lease capability for a lease
+// on profile (empty means the route profile). Without one it returns a normal
+// error so a handoff never panics or publishes held evidence.
 func (e *Edge) acquireLease(profile, model string) (string, lease, error) {
+	if e.leaseFn == nil {
+		return "", nil, errors.New("no daemon lease capability")
+	}
+	return e.leaseFn(profile, model)
+}
+
+func (e *Edge) daemonLease(profile, model string) (string, lease, error) {
+	if e.Daemon == nil {
+		return "", nil, errors.New("no daemon lease capability")
+	}
 	name := profile
 	if name == "" {
 		name = e.Daemon.RouteProfile
