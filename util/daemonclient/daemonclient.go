@@ -38,6 +38,10 @@ const (
 	// EnsureDaemonRunning to an auto-spawned daemon child so StartControl does
 	// not deadlock re-acquiring the parent's flock.
 	DaemonLockFDEnv = "CCMORPH_DAEMON_LOCK_FD"
+
+	// RoleSession and RoleSubagent are the typed LeaseRequest.Role values.
+	RoleSession  = "session"
+	RoleSubagent = "subagent"
 )
 
 // supervisedRestartGrace is how long EnsureDaemonRunning polls for a supervised
@@ -260,7 +264,7 @@ func (l *DaemonLease) Close() {
 	})
 }
 
-func unixClient(sockPath string, timeout time.Duration) (*http.Client, *http.Transport) {
+func unixClient(sockPath string, timeout time.Duration) *http.Client {
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
@@ -268,14 +272,13 @@ func unixClient(sockPath string, timeout time.Duration) (*http.Client, *http.Tra
 		},
 		DisableKeepAlives: true,
 	}
-	return &http.Client{Transport: tr, Timeout: timeout}, tr
+	return &http.Client{Transport: tr, Timeout: timeout}
 }
 
 // ProbeDaemonHealth queries the daemon's /health endpoint over daemon.sock.
 func ProbeDaemonHealth(sockPath string) (DaemonHealth, error) {
 	var h DaemonHealth
-	cl, tr := unixClient(sockPath, 2*time.Second)
-	defer tr.CloseIdleConnections()
+	cl := unixClient(sockPath, 2*time.Second)
 	resp, err := cl.Get("http://daemon/health")
 	if err != nil {
 		return h, err
@@ -291,8 +294,7 @@ func ProbeDaemonHealth(sockPath string) (DaemonHealth, error) {
 // SendDaemonDrain asks the daemon on sockPath to unlink its socket and finish
 // existing leases before exiting.
 func SendDaemonDrain(sockPath string) error {
-	cl, tr := unixClient(sockPath, 2*time.Second)
-	defer tr.CloseIdleConnections()
+	cl := unixClient(sockPath, 2*time.Second)
 	resp, err := cl.Post("http://daemon/drain", "application/json", nil)
 	if err != nil {
 		return err
@@ -308,8 +310,7 @@ func DaemonSessions(stateDir string) map[string]string {
 		return nil
 	}
 	sockPath := DaemonSocketPath(stateDir)
-	cl, tr := unixClient(sockPath, 500*time.Millisecond)
-	defer tr.CloseIdleConnections()
+	cl := unixClient(sockPath, 500*time.Millisecond)
 	resp, err := cl.Get("http://daemon/sessions")
 	if err != nil {
 		return nil
@@ -332,8 +333,7 @@ func EvictDaemonProfile(stateDir, name string) {
 	}
 	sockPath := DaemonSocketPath(stateDir)
 	body, _ := json.Marshal(EvictRequest{Profile: name})
-	cl, tr := unixClient(sockPath, 1*time.Second)
-	defer tr.CloseIdleConnections()
+	cl := unixClient(sockPath, 1*time.Second)
 	resp, err := cl.Post("http://daemon/evict", "application/json", bytes.NewReader(body))
 	if err != nil {
 		return
@@ -341,19 +341,8 @@ func EvictDaemonProfile(stateDir, name string) {
 	resp.Body.Close()
 }
 
-func withEnvVar(env []string, key, val string) []string {
-	prefix := key + "="
-	out := make([]string, 0, len(env)+1)
-	for _, entry := range env {
-		if len(entry) >= len(prefix) && entry[:len(prefix)] == prefix {
-			continue
-		}
-		out = append(out, entry)
-	}
-	return append(out, prefix+val)
-}
-
-func waitSocketGone(sockPath string, timeout time.Duration) {
+// WaitSocketGone polls until sockPath disappears or timeout elapses.
+func WaitSocketGone(sockPath string, timeout time.Duration) {
 	dl := time.Now().Add(timeout)
 	for time.Now().Before(dl) {
 		if _, err := os.Stat(sockPath); os.IsNotExist(err) {
@@ -388,7 +377,9 @@ func waitSupervisedRestart(sockPath string, reusable func(DaemonHealth) bool) bo
 	return false
 }
 
-func lockDaemonStartup(stateDir string) (*os.File, func(), error) {
+// LockStartup acquires an exclusive flock on DaemonLockPath under stateDir,
+// retrying on EINTR. Callers invoke unlock when startup completes.
+func LockStartup(stateDir string) (*os.File, func(), error) {
 	if err := os.MkdirAll(DaemonRunDir(stateDir), 0o700); err != nil {
 		return nil, nil, err
 	}
@@ -425,10 +416,10 @@ func recheckUnderLock(sockPath string, reusable func(DaemonHealth) bool) bool {
 		// environment: drain it so existing sessions finish cleanly while our
 		// new daemon takes daemon.sock.
 		_ = SendDaemonDrain(sockPath)
-		waitSocketGone(sockPath, 2*time.Second)
+		WaitSocketGone(sockPath, 2*time.Second)
 		return false
 	}
-	waitSocketGone(sockPath, 2*time.Second)
+	WaitSocketGone(sockPath, 2*time.Second)
 	ok, _ := probeReusable(sockPath, reusable)
 	return ok
 }
@@ -452,7 +443,7 @@ func spawnDaemonChild(core, stateDir, profileDirs string, lf *os.File) (<-chan s
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.ExtraFiles = []*os.File{lf}
-	cmd.Env = withEnvVar(os.Environ(), DaemonLockFDEnv, "3")
+	cmd.Env = wire.WithEnvVar(os.Environ(), DaemonLockFDEnv, "3")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return nil, logPath, err
@@ -464,8 +455,7 @@ func spawnDaemonChild(core, stateDir, profileDirs string, lf *os.File) (<-chan s
 
 func waitDaemonReady(sockPath, logPath string, died <-chan struct{}) error {
 	deadline := time.Now().Add(daemonStartTimeout)
-	pollCl, pollTr := unixClient(sockPath, 2*time.Second)
-	defer pollTr.CloseIdleConnections()
+	pollCl := unixClient(sockPath, 2*time.Second)
 	for time.Now().Before(deadline) {
 		if resp, err := pollCl.Get("http://daemon/health"); err == nil {
 			var h DaemonHealth
@@ -484,15 +474,21 @@ func waitDaemonReady(sockPath, logPath string, died <-chan struct{}) error {
 	return fmt.Errorf("daemon did not become ready within %ds (see %s)", int(daemonStartTimeout.Seconds()), logPath)
 }
 
+func desiredCoreIdentity(core string) string {
+	if core != "" {
+		return bridge.BinaryIdentity(core)
+	}
+	return bridge.CurrentCoreIdentity()
+}
+
 // EnsureDaemonRunning returns the daemon socket path, reusing a healthy daemon
 // with the same binary and ambient proxy fingerprint or spawning one.
 func EnsureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
+	return ensureDaemonRunning(core, stateDir, profileDirs, desiredCoreIdentity(core), AmbientProxyFingerprint())
+}
+
+func ensureDaemonRunning(core, stateDir, profileDirs, wantBin, wantProxy string) (string, error) {
 	sockPath := DaemonSocketPath(stateDir)
-	wantBin := bridge.CurrentCoreIdentity()
-	if core != "" {
-		wantBin = bridge.BinaryIdentity(core)
-	}
-	wantProxy := AmbientProxyFingerprint()
 	reusable := func(h DaemonHealth) bool {
 		return h.Supervised || (h.Binary == wantBin && h.ProxyEnv == wantProxy)
 	}
@@ -510,7 +506,7 @@ func EnsureDaemonRunning(core, stateDir, profileDirs string) (string, error) {
 		return sockPath, nil
 	}
 
-	lf, unlock, err := lockDaemonStartup(stateDir)
+	lf, unlock, err := LockStartup(stateDir)
 	if err != nil {
 		return "", err
 	}
@@ -689,11 +685,12 @@ func AcquireDaemonLease(core, stateDir, profileDirs, profileName, model, role st
 	stopProgress := startLeaseProgress(errw, profileName, bare)
 	defer stopProgress()
 
-	var lastErr string
+	wantBin := desiredCoreIdentity(core)
+	wantProxy := AmbientProxyFingerprint()
 	const maxAttempts = 5
 	retryWait := 50 * time.Millisecond
 	for attempt := range maxAttempts {
-		sockPath, err := EnsureDaemonRunning(core, stateDir, profileDirs)
+		sockPath, err := ensureDaemonRunning(core, stateDir, profileDirs, wantBin, wantProxy)
 		if err != nil {
 			stopProgress()
 			fmt.Fprintf(errw, "ccmorph: '%s': %v\n", profileName, err)
@@ -701,21 +698,17 @@ func AcquireDaemonLease(core, stateDir, profileDirs, profileName, model, role st
 		}
 		res := attemptDaemonLease(sockPath, logPath, profileName, payload)
 		if res.ok {
-			stopProgress()
 			return res.lease, true
 		}
-		lastErr = res.errMsg
 		if res.retry && attempt+1 < maxAttempts {
 			time.Sleep(retryWait)
 			retryWait *= 2
 			continue
 		}
 		stopProgress()
-		fmt.Fprintln(errw, lastErr)
+		fmt.Fprintln(errw, res.errMsg)
 		return res.lease, false
 	}
-	stopProgress()
-	fmt.Fprintln(errw, lastErr)
 	return &DaemonLease{Log: logPath}, false
 }
 

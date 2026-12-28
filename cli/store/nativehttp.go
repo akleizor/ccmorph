@@ -20,10 +20,10 @@ import (
 	"github.com/akleizor/ccmorph/netroute"
 )
 
-// envGetenv reads one variable from the current process environment, skipping
+// EnvGetenv reads one variable from the current process environment, skipping
 // any name in strip: the Remote Control edge passes strip so its own proxy
 // keys never decide a profile's route.
-func envGetenv(strip []string) func(string) string {
+func EnvGetenv(strip []string) func(string) string {
 	if len(strip) == 0 {
 		return os.Getenv
 	}
@@ -129,7 +129,7 @@ type NativeResp struct {
 // Connect per dial. Errors carry no URL credentials: the caller names only the
 // redacted host and port.
 func (nr NativeReq) Do(ctx context.Context) NativeResp {
-	getenv := envGetenv(nr.Strip)
+	getenv := EnvGetenv(nr.Strip)
 	u, err := url.Parse(nr.URL)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		u = parseSpelledEndpoint(nr.URL)

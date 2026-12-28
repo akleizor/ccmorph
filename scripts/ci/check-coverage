@@ -70,7 +70,7 @@ def main(argv: list[str]) -> int:
         return 1
 
     proc = subprocess.run(
-        ["go", "test", "-p", "8", "-cover", *pkgs],
+        ["go", "test", "-cover", *pkgs],
         cwd=root,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,

@@ -185,24 +185,8 @@ func (d *Server) acquireControlLock() (func(), error) {
 			}
 		}
 	}
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	for {
-		if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-			if errors.Is(err, syscall.EINTR) {
-				continue
-			}
-			_ = lf.Close()
-			return nil, err
-		}
-		break
-	}
-	return func() {
-		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-		_ = lf.Close()
-	}, nil
+	_, unlock, err := daemonclient.LockStartup(d.stateDir)
+	return unlock, err
 }
 
 func (d *Server) armIdleDaemonLocked() {
@@ -247,13 +231,7 @@ func (d *Server) StartControl() error {
 		}
 		if !h.Supervised || h.Binary != d.binID {
 			_ = daemonclient.SendDaemonDrain(d.sockPath)
-			deadline := time.Now().Add(2 * time.Second)
-			for time.Now().Before(deadline) {
-				if _, err := os.Stat(d.sockPath); os.IsNotExist(err) {
-					break
-				}
-				time.Sleep(25 * time.Millisecond)
-			}
+			daemonclient.WaitSocketGone(d.sockPath, 2*time.Second)
 		}
 	}
 	_ = os.Remove(d.sockPath)
@@ -750,8 +728,8 @@ func (d *Server) handleLease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role := req.Role
-	if role != "session" {
-		role = "subagent"
+	if role != daemonclient.RoleSession {
+		role = daemonclient.RoleSubagent
 	}
 	id, port, err := d.AcquireProfile(req.Profile, req.Model, role, req.LauncherPID)
 	if err != nil {

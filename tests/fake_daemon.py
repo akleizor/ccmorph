@@ -62,6 +62,10 @@ def ambient_proxy_fingerprint() -> str:
 
 
 def read_core_version(real_core: str) -> str:
+    if real_core.startswith("ver:"):
+        return real_core[4:].strip()
+    if not real_core:
+        return ""
     try:
         out = subprocess.check_output([real_core, "--version"], text=True, stderr=subprocess.DEVNULL).strip()
         return out.removeprefix("ccmorph ").strip()

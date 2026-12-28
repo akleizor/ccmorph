@@ -327,6 +327,8 @@ func appendLegacySessions(l *launcher, sessions []LiveSession, table ops.ProcTab
 			}
 		}
 	}
+	var daemonSessions map[string]string
+	daemonFetched := false
 	for _, root := range roots {
 		entries, err := os.ReadDir(filepath.Join(root.dir, "sessions"))
 		if err != nil {
@@ -351,7 +353,11 @@ func appendLegacySessions(l *launcher, sessions []LiveSession, table ops.ProcTab
 			seenClaude[pid] = true
 			prof := root.profile
 			if prof == "" {
-				prof = daemonclient.DaemonSessionProfile(l.dir, relayPID)
+				if !daemonFetched {
+					daemonSessions = daemonclient.DaemonSessions(l.dir)
+					daemonFetched = true
+				}
+				prof = daemonSessions[strconv.Itoa(relayPID)]
 			}
 			if prof == "" {
 				prof = ops.SessionAdapter(table, relayPID)

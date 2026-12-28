@@ -20,8 +20,10 @@ import (
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 const (
@@ -58,7 +60,6 @@ type nonGWTarget struct {
 	err     error
 	at      time.Time
 	stamp   confStamp
-	sub     bool
 	sb      *bridge.SharedBridge
 	sbAuth  string
 	evicted bool
@@ -68,26 +69,9 @@ func servesProfileType(typ string) bool {
 	return typ == "token" || typ == "apikey" || typ == "proxy" || typ == "provider" || typ == "sub"
 }
 
-func envGet(env []string, key string) (string, bool) {
-	prefix := key + "="
-	for i := len(env) - 1; i >= 0; i-- {
-		if strings.HasPrefix(env[i], prefix) {
-			return env[i][len(prefix):], true
-		}
-	}
-	return "", false
-}
+func envGet(env []string, key string) (string, bool) { return wire.EnvGet(env, key) }
 
-func envDrop(env []string, key string) []string {
-	prefix := key + "="
-	out := env[:0]
-	for _, e := range env {
-		if !strings.HasPrefix(e, prefix) {
-			out = append(out, e)
-		}
-	}
-	return out
-}
+func envDrop(env []string, key string) []string { return wire.EnvDrop(env, key) }
 
 func nativeBase(base string) (string, bool) {
 	if base == "" {
@@ -281,7 +265,7 @@ func (d *Server) resolveGatewayPick(meta *cachedConfMeta, t agentproxy.Target, p
 	if err != nil || native {
 		return t, err
 	}
-	leaseID, port, err := d.AcquireProfile(pick.Word, adapterModelHint(t, pick), "subagent", 0)
+	leaseID, port, err := d.AcquireProfile(pick.Word, adapterModelHint(t, pick), daemonclient.RoleSubagent, 0)
 	if err != nil {
 		return agentproxy.Target{}, err
 	}
@@ -302,7 +286,7 @@ func nonGWNeedsRefresh(e *nonGWTarget, stamp confStamp) bool {
 	if e.err != nil && time.Since(e.at) > failureKept {
 		return true
 	}
-	if e.sub && time.Since(e.at) > subTokenKept {
+	if e.t.OAuth != "" && time.Since(e.at) > subTokenKept {
 		return true
 	}
 	return bridgeGone(e.sb)
@@ -331,7 +315,7 @@ func (d *Server) resolveNonGatewayPick(word string, stamp confStamp, meta *cache
 		if sb != nil {
 			d.bridges = append(d.bridges, heldBridge{b: sb, auth: sbAuth})
 		}
-		e.t, e.err, e.at, e.sub, e.sb, e.sbAuth = res, rerr, time.Now(), res.OAuth != "", sb, sbAuth
+		e.t, e.err, e.at, e.sb, e.sbAuth = res, rerr, time.Now(), sb, sbAuth
 		d.mu.Unlock()
 	})
 

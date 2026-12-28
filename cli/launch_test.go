@@ -2351,7 +2351,7 @@ func TestAGatewayThatRejectsTheKeyRefusesTheLaunchBeforeAnyAdapter(t *testing.T)
 // name a command that disagrees with it. A bare death still gets the route
 // checks (#286, #374).
 func TestAnAdapterRefusalStandsAlone(t *testing.T) {
-	t.Parallel() // issue #374
+	// Serial: subtests temporarily swap process-global os.Stderr (#374).
 	for _, tc := range []struct {
 		name    string
 		body    string

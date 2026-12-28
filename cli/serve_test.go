@@ -36,7 +36,7 @@ func fakeDaemonExec(t *testing.T, stateDir string) string {
 			time.Sleep(10 * time.Millisecond)
 		}
 	})
-	return "if [ \"$1\" = daemon ]; then shift; exec python3 " + shellQuote(script) + " \"$0\" '' \"$@\"; fi\n"
+	return "if [ \"$1\" = daemon ]; then shift; exec python3 " + shellQuote(script) + " \"$0\" " + shellQuote("ver:"+Version) + " \"$@\"; fi\n"
 }
 
 type daemonServer struct {

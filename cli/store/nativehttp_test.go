@@ -68,13 +68,13 @@ func TestNativeReq(t *testing.T) {
 
 	// envGetenv honors strip list.
 	t.Setenv("CCMORPH_TEST_ENV_STRIP", "val")
-	if got := envGetenv(nil)("CCMORPH_TEST_ENV_STRIP"); got != "val" {
+	if got := EnvGetenv(nil)("CCMORPH_TEST_ENV_STRIP"); got != "val" {
 		t.Fatalf("unstripped = %q", got)
 	}
-	if got := envGetenv([]string{"CCMORPH_TEST_ENV_STRIP"})("CCMORPH_TEST_ENV_STRIP"); got != "" {
+	if got := EnvGetenv([]string{"CCMORPH_TEST_ENV_STRIP"})("CCMORPH_TEST_ENV_STRIP"); got != "" {
 		t.Fatalf("stripped = %q", got)
 	}
-	if got := envGetenv([]string{"OTHER"})("CCMORPH_TEST_ENV_STRIP"); got != "val" {
+	if got := EnvGetenv([]string{"OTHER"})("CCMORPH_TEST_ENV_STRIP"); got != "val" {
 		t.Fatalf("other stripped = %q", got)
 	}
 }

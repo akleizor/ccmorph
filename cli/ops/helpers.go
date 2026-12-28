@@ -3,7 +3,6 @@ package ops
 import (
 	"context"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -35,18 +34,6 @@ func loadJSON(path string) (any, error) {
 func readConf(path string) (map[string]string, error) {
 	_, fields, err := ctxwindow.ReadConf(path)
 	return fields, err
-}
-
-func envGetenv(strip []string) func(string) string {
-	if len(strip) == 0 {
-		return os.Getenv
-	}
-	return func(k string) string {
-		if slices.Contains(strip, k) {
-			return ""
-		}
-		return os.Getenv(k)
-	}
 }
 
 func keyedHeaders(key string) [][2]string {

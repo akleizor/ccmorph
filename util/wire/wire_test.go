@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -59,5 +60,27 @@ func TestResponseKeyAndFormatG(t *testing.T) {
 	}
 	if got := FormatG(7.5); got != "7.5" {
 		t.Errorf("FormatG(7.5) = %q, want 7.5", got)
+	}
+}
+
+func TestEnvHelpers(t *testing.T) {
+	t.Parallel()
+	base := []string{"A=1", "B=2", "A=3"}
+	if v, ok := EnvGet(base, "A"); !ok || v != "3" {
+		t.Fatalf("EnvGet(A) = %q, %v; want 3, true", v, ok)
+	}
+	if _, ok := EnvGet(base, "Z"); ok {
+		t.Fatal("EnvGet(Z) = true, want false")
+	}
+	dropped := EnvDrop(base, "A")
+	if !slices.Equal(dropped, []string{"B=2"}) {
+		t.Fatalf("EnvDrop(A) = %v, want [B=2]", dropped)
+	}
+	if !slices.Equal(base, []string{"A=1", "B=2", "A=3"}) {
+		t.Fatalf("EnvDrop mutated input: %v", base)
+	}
+	updated := WithEnvVar(base, "A", "9")
+	if !slices.Equal(updated, []string{"B=2", "A=9"}) {
+		t.Fatalf("WithEnvVar(A, 9) = %v, want [B=2 A=9]", updated)
 	}
 }

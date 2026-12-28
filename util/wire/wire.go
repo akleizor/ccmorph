@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -124,3 +125,27 @@ func AdapterReadyLimit() time.Duration {
 
 // FormatG is Python's format(v, "g").
 func FormatG(v float64) string { return strconv.FormatFloat(v, 'g', 6, 64) }
+
+// EnvGet returns the last value for key in a KEY=VALUE env slice.
+func EnvGet(env []string, key string) (string, bool) {
+	prefix := key + "="
+	for i := len(env) - 1; i >= 0; i-- {
+		if strings.HasPrefix(env[i], prefix) {
+			return env[i][len(prefix):], true
+		}
+	}
+	return "", false
+}
+
+// EnvDrop returns a cloned env slice with every entry for key removed.
+func EnvDrop(env []string, key string) []string {
+	prefix := key + "="
+	return slices.DeleteFunc(slices.Clone(env), func(e string) bool {
+		return strings.HasPrefix(e, prefix)
+	})
+}
+
+// WithEnvVar returns a new env slice with key set to val (replacing prior entries).
+func WithEnvVar(env []string, key, val string) []string {
+	return append(EnvDrop(env, key), key+"="+val)
+}

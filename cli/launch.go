@@ -29,6 +29,7 @@ import (
 	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 type launcher struct {
@@ -501,7 +502,7 @@ func (l *launcher) runStore(a store.StoreArgs, errw io.Writer) (string, int) {
 }
 
 // storeSaves names the ops that write the store's files: set, configure,
-// seed-model-defaults, prepare-launch and migrate-native (util/config_store_write.go).
+// seed-model-defaults, prepare-launch and migrate-native (cli/store/config_store_write.go).
 func storeSaves(op string) bool {
 	return slices.Contains([]string{"set", "configure", "seed-model-defaults", "prepare-launch", "migrate-native"}, op)
 }
@@ -590,21 +591,11 @@ func posInt(s string) (int64, bool) {
 }
 
 // envGet is the last value of key in an env list, as the zsh loops kept it.
-func envGet(env []string, key string) (string, bool) {
-	v, ok := "", false
-	for _, e := range env {
-		if k, val, found := strings.Cut(e, "="); found && k == key {
-			v, ok = val, true
-		}
-	}
-	return v, ok
-}
+func envGet(env []string, key string) (string, bool) { return wire.EnvGet(env, key) }
 
-func envHas(env []string, key string) bool { _, ok := envGet(env, key); return ok }
+func envHas(env []string, key string) bool { _, ok := wire.EnvGet(env, key); return ok }
 
-func envDrop(env []string, key string) []string {
-	return slices.DeleteFunc(slices.Clone(env), func(e string) bool { return strings.HasPrefix(e, key+"=") })
-}
+func envDrop(env []string, key string) []string { return wire.EnvDrop(env, key) }
 
 // claudeHelp is the installed claude's --help, read once for the verb and arity tables.
 func (l *launcher) claudeHelp() string {

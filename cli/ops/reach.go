@@ -258,7 +258,7 @@ func reachRoute(base, key, via string, strip []string, progress func(), now func
 }
 
 func hasEnvProxy(strip []string) bool {
-	getenv := envGetenv(strip)
+	getenv := store.EnvGetenv(strip)
 	for _, k := range profile.ProxyEnv {
 		if getenv(k) != "" {
 			return true
