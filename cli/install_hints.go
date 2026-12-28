@@ -6,23 +6,20 @@ import (
 	"os"
 	"strings"
 
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // installHintContext is the environment the post-install hints inspect. It is
 // read once by the install run so tests can pin each value without a real home.
 type installHintContext struct {
-	configRoot   string
-	binRoot      string
-	osName       string
-	home         string
-	shell        string
-	pathEnv      string
-	fpath        string
-	zdotdir      string
-	readFile     func(string) ([]byte, error)
-	compinitScan func([]byte) (runs, known bool)
+	configRoot string
+	binRoot    string
+	osName     string
+	home       string
+	shell      string
+	pathEnv    string
+	zdotdir    string
+	readFile   func(string) ([]byte, error)
 }
 
 func installReadHintFile(ctx installHintContext, path string) ([]byte, error) {
@@ -114,8 +111,10 @@ func installPathHint(w io.Writer, ctx installHintContext) string {
 	return ccmorphCmd
 }
 
-// installCompletionHint ports install.sh's zsh completion advice, asking
-// util.FpathBound and util.CompinitRuns for the two halves doctor also asks.
+// installCompletionHint prints zsh's self-contained completion hint: the
+// directory to put on fpath and the line that starts zsh's completion system.
+// It never reads or edits .zshrc; Tab completes in the next zsh the person
+// starts once both lines are in their startup file.
 func installCompletionHint(w io.Writer, ctx installHintContext) bool {
 	switch installShellName(ctx.shell) {
 	case "bash", "fish":
@@ -123,45 +122,11 @@ func installCompletionHint(w io.Writer, ctx installHintContext) bool {
 	}
 	compDir := ctx.configRoot + "/share/zsh/site-functions"
 	zshrc := installZshrcPath(ctx)
-	rc, _ := installReadHintFile(ctx, zshrc)
-	bound := util.FpathBound(rc, compDir, ctx.fpath)
-	compinitRuns, compinitKnown := false, true
-	if paths.IsFile(zshrc) {
-		if ctx.compinitScan != nil {
-			compinitRuns, compinitKnown = ctx.compinitScan(rc)
-		} else {
-			compinitRuns = util.CompinitRuns(rc)
-		}
-	}
-	if bound && compinitRuns {
-		return false
-	}
 	fmt.Fprintln(w)
-	switch {
-	case compinitRuns:
-		fmt.Fprintf(w, "Tab completion for ccmorph is in %s, which zsh does not search yet.\n", compDir)
-		fmt.Fprintf(w, "  Add this line to %s yourself, above the line that runs compinit (or loads Oh My Zsh); Tab completes in the next zsh you start:\n", zshrc)
-	case bound:
-		if compinitKnown {
-			fmt.Fprintf(w, "%s puts %s on fpath, but nothing in it starts zsh's completion system.\n", zshrc, compDir)
-		} else {
-			fmt.Fprintf(w, "%s puts %s on fpath, but whether it starts zsh's completion system could not be checked.\n", zshrc, compDir)
-		}
-		fmt.Fprintf(w, "  Add this line to %s yourself, under the fpath line; Tab completes in the next zsh you start:\n", zshrc)
-	default:
-		if compinitKnown {
-			fmt.Fprintf(w, "Tab completion for ccmorph is in %s, which zsh does not search — and nothing starts zsh's completion system.\n", compDir)
-		} else {
-			fmt.Fprintf(w, "Tab completion for ccmorph is in %s, which zsh does not search — and whether zsh's completion system starts could not be checked.\n", compDir)
-		}
-		fmt.Fprintf(w, "  Add these two lines to %s yourself; Tab completes in the next zsh you start:\n", zshrc)
-	}
-	if !bound {
-		fmt.Fprintf(w, "  fpath=(%s $fpath)\n", installShellQuote(compDir))
-	}
-	if !compinitRuns {
-		fmt.Fprintln(w, "  autoload -Uz compinit && compinit")
-	}
+	fmt.Fprintf(w, "Tab completion for ccmorph is in %s.\n", compDir)
+	fmt.Fprintf(w, "  Add these two lines to %s yourself; Tab completes in the next zsh you start:\n", zshrc)
+	fmt.Fprintf(w, "  fpath=(%s $fpath)\n", installShellQuote(compDir))
+	fmt.Fprintln(w, "  autoload -Uz compinit && compinit")
 	return true
 }
 

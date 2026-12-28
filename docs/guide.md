@@ -73,9 +73,8 @@ Tab completion for zsh is one file, `_ccmorph`, installed with the runtime in
 directory and starts no completion system by itself — a Mac's `/etc/zshrc`
 never runs `compinit` — so a new zsh completes ccmorph only when the directory
 is on `fpath` and something has run `compinit` (Oh My Zsh runs it). The
-installer prints exactly the line or lines your `~/.zshrc` still misses, as it
-does for `PATH`; it never writes them. On a home where nothing runs `compinit`
-that is two lines:
+installer prints both lines, as it does for `PATH`; it never reads or writes
+`~/.zshrc`:
 
 ```zsh
 fpath=(~/.config/ccmorph/share/zsh/site-functions $fpath)
@@ -93,8 +92,8 @@ installed to: …`); it needs no fpath line. `ccmorph doctor` does not guess
 from `fpath`: it starts a new zsh the way a new terminal does and asks whether
 that shell completes the `ccmorph` command. The row goes quiet only on a yes —
 a shell that cannot answer gets the same advice, never a verdict of working —
-and the whole hint is two short lines: the line or lines your `~/.zshrc` still
-misses, quoted when a path has a space.
+and the whole hint is two short lines: the fpath line, quoted when a path has a
+space, and the compinit line.
 
 Every install ends with `Check:  ccmorph doctor`; a fresh install adds
 `Next:   ccmorph add <name>`. While `~/.local/bin` is off your `PATH` the check

@@ -3,8 +3,9 @@ package cli
 // zsh completion doctor checks: the ${(q)}-quoting and shell-word spelling
 // install.sh's hint shares, the bounded probe that asks a fresh login shell
 // whether a completion is bound to the ccmorph command, and the two halves of
-// the completion hint doctor prints. Moved verbatim from doctor.go (GH-1695);
-// behavior unchanged.
+// the completion hint doctor prints. Moved from doctor.go (GH-1695); the
+// completion verdict comes only from the live probe, never from a static
+// reading of the person's startup files.
 
 import (
 	"context"
@@ -15,7 +16,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -121,19 +121,17 @@ func (l *launcher) completionBound(zdot string) (bound, answered bool) {
 	return false, false
 }
 
-// zshCompletion is what doctor read about Tab completion in a new zsh (#363):
-// zsh completes ccmorph only when the install's directory is on fpath and
-// something has run compinit, so the hint has two halves, each its own method.
-// ask is false when there is nothing to say: no completion file installed, or a
-// bash or fish login shell.
+// zshCompletion is what doctor learned about Tab completion in a new zsh
+// (#363): zsh completes ccmorph only when the install's directory is on fpath
+// and something has run compinit, so the hint has two halves, each its own
+// method. ask is false when there is nothing to say: no completion file
+// installed, or a bash or fish login shell.
 type zshCompletion struct {
-	ask      bool
-	dir      string // the install's share/zsh/site-functions, resolved
-	shown    string // install.sh's spelling of dir, "" when dir is not the installer's path
-	rcName   string // the .zshrc as a person writes it: ~/.zshrc under HOME
-	onFpath  bool   // the startup files or FPATH already reach a _ccmorph
-	compinit bool   // the .zshrc runs compinit or the Oh My Zsh loader
-	bound    bool   // a new zsh answered with a completion bound to ccmorph
+	ask    bool
+	dir    string // the install's share/zsh/site-functions, resolved
+	shown  string // install.sh's spelling of dir, "" when dir is not the installer's path
+	rcName string // the .zshrc as a person writes it: ~/.zshrc under HOME
+	bound  bool   // a new zsh answered with a completion bound to ccmorph
 }
 
 // fpathWord is the directory as the fpath line spells it: in install.sh's own
@@ -169,18 +167,14 @@ func completionSpelling(dir string) string {
 	return ""
 }
 
-// doctorCompletion reads what a new zsh would have and prints the fpath half
-// of the completion hint: the fpath line, when zsh does not reach the
-// directory, or where it belongs, when it sits below compinit. When zsh
-// already reaches the file the fpath half is done and this prints nothing;
-// doctorCompinit, given what this returns, says whether compinit is the half
-// still missing. Doctor calls the two together, so the whole hint goes quiet
-// only when a new zsh answers that it completes the ccmorph command (see
-// completionBound) — a shell that cannot answer is never a working verdict.
-// The whole hint fits in two short lines at an 80-column terminal. Like the
-// PATH row it reports and never edits. Homebrew links the file into its own
-// share/zsh/site-functions, which `brew shellenv` puts on fpath; there the
-// missing half, if any, is only the line that starts completions.
+// doctorCompletion asks a new zsh whether it completes ccmorph and prints the
+// fpath half of the completion hint when it does not. The live probe is the
+// only verdict (see completionBound): a shell that cannot answer is never a
+// working verdict, and doctor never statically reads the person's startup
+// files. doctorCompinit, given what this returns, prints the compinit half;
+// together the two methods stay quiet only when a new zsh answers that it
+// completes the ccmorph command. The whole hint fits in two short lines at an
+// 80-column terminal. Like the PATH row it reports and never edits.
 func (l *launcher) doctorCompletion() zshCompletion {
 	dir := filepath.Join(filepath.Dir(l.libDir), "share", "zsh", "site-functions")
 	c := zshCompletion{dir: dir, shown: completionSpelling(dir)}
@@ -203,42 +197,22 @@ func (l *launcher) doctorCompletion() zshCompletion {
 			c.rcName = "~/" + rest
 		}
 	}
-	rc, _ := os.ReadFile(rcFile)
-	c.onFpath = util.FpathBound(rc, c.dir, os.Getenv("FPATH"))
-	c.compinit = util.CompinitRuns(rc)
 	bound, answered := l.completionBound(zdot)
 	c.bound = answered && bound
 	if c.bound {
 		return c
 	}
 	// Every line is its own row: doctor's report keeps one status word a line.
-	switch {
-	case c.onFpath && c.compinit:
-		l.status("INFO", "completion: put the fpath line above compinit in "+c.rcName+":")
-		l.status("INFO", "  fpath=("+c.fpathWord()+" $fpath)")
-	case c.onFpath:
-		// zsh reaches the file; doctorCompinit names the line it still misses.
-	case c.compinit:
-		l.status("INFO", "completion: add to "+c.rcName+", above compinit (or Oh My Zsh):")
-		l.status("INFO", "  fpath=("+c.fpathWord()+" $fpath)")
-	default:
-		l.status("INFO", "  fpath=("+c.fpathWord()+" $fpath)")
-	}
+	l.status("INFO", "  fpath=("+c.fpathWord()+" $fpath)")
 	return c
 }
 
-// doctorCompinit prints the compinit half of the completion hint from what
-// doctorCompletion read: nothing when a new zsh completes ccmorph or the
-// .zshrc already runs compinit, the compinit line under a short lead when the
-// directory is on fpath, or — when the fpath half printed its line — the
-// compinit line carrying the lead as a comment, so the two read as one hint.
+// doctorCompinit prints the compinit half of the completion hint: nothing when
+// a new zsh completes ccmorph, or the compinit line carrying the lead as a
+// comment, so the two lines read as one self-contained hint.
 func (l *launcher) doctorCompinit(c zshCompletion) {
-	switch {
-	case !c.ask || c.bound || c.compinit:
-	case c.onFpath:
-		l.status("INFO", "completion: nothing in "+c.rcName+" runs compinit — add:")
-		l.status("INFO", "  autoload -Uz compinit && compinit")
-	default:
-		l.status("INFO", "  autoload -Uz compinit && compinit # add both lines to "+c.rcName)
+	if !c.ask || c.bound {
+		return
 	}
+	l.status("INFO", "  autoload -Uz compinit && compinit # add both lines to "+c.rcName)
 }

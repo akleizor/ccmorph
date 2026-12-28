@@ -456,7 +456,6 @@ func (r *installRun) hintContext() installHintContext {
 		home:       os.Getenv("HOME"),
 		shell:      os.Getenv("SHELL"),
 		pathEnv:    os.Getenv("PATH"),
-		fpath:      os.Getenv("FPATH"),
 		zdotdir:    os.Getenv("ZDOTDIR"),
 	}
 }

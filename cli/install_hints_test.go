@@ -288,91 +288,76 @@ func TestInstallHintsCompletionBranches(t *testing.T) {
 			pathEnv:    binRoot + ":/usr/bin",
 		}
 	}
+	want := "\n" +
+		"Tab completion for ccmorph is in " + compDir + ".\n" +
+		"  Add these two lines to " + zshrc + " yourself; Tab completes in the next zsh you start:\n" +
+		"  fpath=(" + quoted + " $fpath)\n" +
+		"  autoload -Uz compinit && compinit\n"
 
-	t.Run("compinit runs but fpath is not bound", func(t *testing.T) {
+	t.Run("zsh gets the self-contained hint", func(t *testing.T) {
 		ctx := newCtx()
-		writeInstallFile(t, zshrc, "autoload -Uz compinit && compinit\n", 0o644)
+		ctx.readFile = func(string) ([]byte, error) {
+			t.Fatal("completion hint read an rc")
+			return nil, nil
+		}
 		var out bytes.Buffer
 		if !installCompletionHint(&out, ctx) {
 			t.Fatal("hint = false, want true")
 		}
-		want := "\n" +
-			"Tab completion for ccmorph is in " + compDir + ", which zsh does not search yet.\n" +
-			"  Add this line to " + zshrc + " yourself, above the line that runs compinit (or loads Oh My Zsh); Tab completes in the next zsh you start:\n" +
-			"  fpath=(" + quoted + " $fpath)\n"
 		if out.String() != want {
 			t.Errorf("output = %q, want exact %q", out.String(), want)
 		}
 	})
 
-	t.Run("fpath bound but compinit does not run", func(t *testing.T) {
+	t.Run("existing rc stays byte-identical and is not read", func(t *testing.T) {
+		sentinel := "fpath=(" + compDir + " $fpath)\nautoload -Uz compinit && compinit\n# user owned"
+		writeInstallFile(t, zshrc, sentinel, 0o640)
+		t.Cleanup(func() { _ = os.Remove(zshrc) })
 		ctx := newCtx()
-		writeInstallFile(t, zshrc, "fpath=("+compDir+" $fpath)\n", 0o644)
+		ctx.readFile = func(path string) ([]byte, error) {
+			t.Fatalf("completion hint read %s", path)
+			return nil, nil
+		}
 		var out bytes.Buffer
 		if !installCompletionHint(&out, ctx) {
 			t.Fatal("hint = false, want true")
 		}
-		want := "\n" +
-			zshrc + " puts " + compDir + " on fpath, but nothing in it starts zsh's completion system.\n" +
-			"  Add this line to " + zshrc + " yourself, under the fpath line; Tab completes in the next zsh you start:\n" +
-			"  autoload -Uz compinit && compinit\n"
 		if out.String() != want {
 			t.Errorf("output = %q, want exact %q", out.String(), want)
 		}
-	})
-
-	t.Run("neither half present", func(t *testing.T) {
-		ctx := newCtx()
-		writeInstallFile(t, zshrc, "# empty rc\n", 0o644)
-		var out bytes.Buffer
-		if !installCompletionHint(&out, ctx) {
-			t.Fatal("hint = false, want true")
-		}
-		want := "\n" +
-			"Tab completion for ccmorph is in " + compDir + ", which zsh does not search — and nothing starts zsh's completion system.\n" +
-			"  Add these two lines to " + zshrc + " yourself; Tab completes in the next zsh you start:\n" +
-			"  fpath=(" + quoted + " $fpath)\n" +
-			"  autoload -Uz compinit && compinit\n"
-		if out.String() != want {
-			t.Errorf("output = %q, want exact %q", out.String(), want)
+		if got := readInstallFile(t, zshrc); got != sentinel {
+			t.Errorf("rc = %q, want unchanged", got)
 		}
 	})
 
-	t.Run("both halves present suppresses the hint", func(t *testing.T) {
-		ctx := newCtx()
-		writeInstallFile(t, zshrc, "fpath=("+compDir+" $fpath)\nautoload -Uz compinit && compinit\n", 0o644)
-		var out bytes.Buffer
-		if installCompletionHint(&out, ctx) {
-			t.Fatalf("hint = true, want false; output=%q", out.String())
-		}
-		if out.Len() != 0 {
-			t.Errorf("output = %q, want empty", out.String())
-		}
-	})
-
-	t.Run("absent rc takes the neither-known branch", func(t *testing.T) {
-		ctx := newCtx()
+	t.Run("absent rc still gets the hint", func(t *testing.T) {
 		if err := os.Remove(zshrc); err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
+		ctx := newCtx()
 		var out bytes.Buffer
 		if !installCompletionHint(&out, ctx) {
 			t.Fatal("hint = false, want true")
 		}
-		want := "\n" +
-			"Tab completion for ccmorph is in " + compDir + ", which zsh does not search — and nothing starts zsh's completion system.\n" +
-			"  Add these two lines to " + zshrc + " yourself; Tab completes in the next zsh you start:\n" +
-			"  fpath=(" + quoted + " $fpath)\n" +
-			"  autoload -Uz compinit && compinit\n"
 		if out.String() != want {
 			t.Errorf("output = %q, want exact %q", out.String(), want)
+		}
+	})
+
+	t.Run("ZDOTDIR names the rc file", func(t *testing.T) {
+		ctx := newCtx()
+		ctx.zdotdir = filepath.Join(base, "zdot dir")
+		var out bytes.Buffer
+		if !installCompletionHint(&out, ctx) {
+			t.Fatal("hint = false, want true")
+		}
+		zdotRC := ctx.zdotdir + "/.zshrc"
+		if !strings.Contains(out.String(), "Add these two lines to "+zdotRC+" yourself") {
+			t.Errorf("output does not name %s:\n%s", zdotRC, out.String())
 		}
 	})
 
 	t.Run("bash and fish are suppressed", func(t *testing.T) {
-		if err := os.Remove(zshrc); err != nil && !os.IsNotExist(err) {
-			t.Fatal(err)
-		}
 		for _, shell := range []string{"/bin/bash", "/usr/local/bin/fish", "bash", "fish"} {
 			ctx := newCtx()
 			ctx.shell = shell
@@ -388,169 +373,6 @@ func TestInstallHintsCompletionBranches(t *testing.T) {
 				t.Errorf("shell %q: output = %q, want empty", shell, out.String())
 			}
 		}
-	})
-
-	t.Run("live FPATH and _ccmorph file satisfy FpathBound", func(t *testing.T) {
-		writeInstallFile(t, zshrc, "autoload -Uz compinit && compinit\n", 0o644)
-		t.Run("matching FPATH directory", func(t *testing.T) {
-			ctx := newCtx()
-			ctx.fpath = compDir
-			var out bytes.Buffer
-			if installCompletionHint(&out, ctx) {
-				t.Fatalf("hint = true with live FPATH match; output=%q", out.String())
-			}
-		})
-		t.Run("other FPATH directory with _ccmorph", func(t *testing.T) {
-			fpathDir := filepath.Join(base, "fpath with space")
-			writeInstallFile(t, filepath.Join(fpathDir, "_ccmorph"), "#compdef ccmorph\n", 0o644)
-			ctx := newCtx()
-			ctx.fpath = filepath.Join(base, "other fpath dir") + ":" + fpathDir
-			var out bytes.Buffer
-			if installCompletionHint(&out, ctx) {
-				t.Fatalf("hint = true with FPATH _ccmorph; output=%q", out.String())
-			}
-		})
-		t.Run("FPATH directory without _ccmorph stays unbound", func(t *testing.T) {
-			fpathDir := filepath.Join(base, "plain fpath")
-			if err := os.MkdirAll(fpathDir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			ctx := newCtx()
-			ctx.fpath = fpathDir
-			var out bytes.Buffer
-			if !installCompletionHint(&out, ctx) {
-				t.Fatal("hint = false, want true when FPATH lacks _ccmorph")
-			}
-			if !strings.Contains(out.String(), "which zsh does not search yet") {
-				t.Errorf("output missing compinit-only branch:\n%s", out.String())
-			}
-		})
-		t.Run("rc naming ccmorph site-functions binds fpath", func(t *testing.T) {
-			writeInstallFile(t, zshrc, "fpath=(/opt/ccmorph/share/zsh/site-functions $fpath)\nautoload -Uz compinit && compinit\n", 0o644)
-			ctx := newCtx()
-			var out bytes.Buffer
-			if installCompletionHint(&out, ctx) {
-				t.Fatalf("hint = true for rc site-functions mention; output=%q", out.String())
-			}
-		})
-	})
-}
-
-func TestInstallHintsCompletionDetectionAndUnknownScan(t *testing.T) {
-	base := t.TempDir()
-	home := filepath.Join(base, "home with space")
-	configRoot := filepath.Join(home, ".config", "ccmorph")
-	binRoot := filepath.Join(home, ".local", "bin")
-	zshrc := filepath.Join(home, ".zshrc")
-	compDir := configRoot + "/share/zsh/site-functions"
-	quoted := "'" + compDir + "'"
-	newCtx := func() installHintContext {
-		return installHintContext{
-			configRoot: configRoot,
-			binRoot:    binRoot,
-			osName:     "Linux",
-			home:       home,
-			shell:      "/bin/zsh",
-			pathEnv:    binRoot + ":/usr/bin",
-		}
-	}
-	boundLine := "fpath=(" + compDir + " $fpath)\n"
-	boundOnly := "\n" +
-		zshrc + " puts " + compDir + " on fpath, but nothing in it starts zsh's completion system.\n" +
-		"  Add this line to " + zshrc + " yourself, under the fpath line; Tab completes in the next zsh you start:\n" +
-		"  autoload -Uz compinit && compinit\n"
-
-	t.Run("CompinitRuns shapes through the hint", func(t *testing.T) {
-		cases := []struct {
-			name string
-			body string
-			runs bool
-		}{
-			{"commented out", "# autoload -Uz compinit && compinit\n", false},
-			{"quoted mention with quoted hash", "print -r -- \"run # compinit yourself\"\n", true},
-			{"Oh My Zsh loader", "source $ZSH/oh-my-zsh.sh\n", true},
-			{"Oh My Zsh directory name only", "export ZSH=\"$HOME/.oh-my-zsh\"\n", false},
-			{"bare autoload only", "autoload -Uz compinit\n", false},
-			{"autoload then call", "autoload -Uz compinit; compinit\n", true},
-			{"unterminated last line", "autoload -Uz compinit && compinit", true},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				writeInstallFile(t, zshrc, boundLine+tc.body, 0o644)
-				ctx := newCtx()
-				var out bytes.Buffer
-				got := installCompletionHint(&out, ctx)
-				if tc.runs {
-					if got {
-						t.Fatalf("hint = true, want suppression; output=%q", out.String())
-					}
-					if out.Len() != 0 {
-						t.Errorf("output = %q, want empty", out.String())
-					}
-					return
-				}
-				if !got {
-					t.Fatal("hint = false, want true")
-				}
-				if out.String() != boundOnly {
-					t.Errorf("output = %q, want exact %q", out.String(), boundOnly)
-				}
-			})
-		}
-	})
-
-	t.Run("unknown compinit scan prints could-not-be-checked wording", func(t *testing.T) {
-		t.Run("bound only", func(t *testing.T) {
-			writeInstallFile(t, zshrc, boundLine+"# user line\n", 0o644)
-			ctx := newCtx()
-			scanned := false
-			ctx.compinitScan = func(rc []byte) (bool, bool) {
-				scanned = true
-				if string(rc) != boundLine+"# user line\n" {
-					t.Errorf("scan got rc %q", rc)
-				}
-				return false, false
-			}
-			var out bytes.Buffer
-			if !installCompletionHint(&out, ctx) {
-				t.Fatal("hint = false, want true")
-			}
-			if !scanned {
-				t.Fatal("compinitScan was not called for an existing rc")
-			}
-			want := "\n" +
-				zshrc + " puts " + compDir + " on fpath, but whether it starts zsh's completion system could not be checked.\n" +
-				"  Add this line to " + zshrc + " yourself, under the fpath line; Tab completes in the next zsh you start:\n" +
-				"  autoload -Uz compinit && compinit\n"
-			if out.String() != want {
-				t.Errorf("output = %q, want exact %q", out.String(), want)
-			}
-		})
-
-		t.Run("neither bound", func(t *testing.T) {
-			writeInstallFile(t, zshrc, "# user line\n", 0o644)
-			ctx := newCtx()
-			scanned := false
-			ctx.compinitScan = func(rc []byte) (bool, bool) {
-				scanned = true
-				return false, false
-			}
-			var out bytes.Buffer
-			if !installCompletionHint(&out, ctx) {
-				t.Fatal("hint = false, want true")
-			}
-			if !scanned {
-				t.Fatal("compinitScan was not called for an existing rc")
-			}
-			want := "\n" +
-				"Tab completion for ccmorph is in " + compDir + ", which zsh does not search — and whether zsh's completion system starts could not be checked.\n" +
-				"  Add these two lines to " + zshrc + " yourself; Tab completes in the next zsh you start:\n" +
-				"  fpath=(" + quoted + " $fpath)\n" +
-				"  autoload -Uz compinit && compinit\n"
-			if out.String() != want {
-				t.Errorf("output = %q, want exact %q", out.String(), want)
-			}
-		})
 	})
 
 	t.Run("shell quoting for spaces, single quotes and metacharacters", func(t *testing.T) {
@@ -576,7 +398,6 @@ func TestInstallHintsCompletionDetectionAndUnknownScan(t *testing.T) {
 		if !strings.Contains(specialQuote, `'\''`) {
 			t.Fatalf("test setup quote %q lacks embedded single-quote escape", specialQuote)
 		}
-		writeInstallFile(t, zshrc, "# rc\n", 0o644)
 		ctx := installHintContext{
 			configRoot: specialConfig,
 			binRoot:    binRoot,
@@ -758,7 +579,10 @@ func TestInstallHintsFlowOrderAndNoStartupWrites(t *testing.T) {
 		"Installed infrastructure to " + f.config + " and the ccmorph command to " + f.bin,
 		"Found a legacy ccmorph block in " + zshrc + "; remove it by hand if desired.",
 		f.bin + " is not on your PATH, so 'ccmorph' will not be found yet.",
-		"Tab completion for ccmorph is in " + compDir + ", which zsh does not search — and nothing starts zsh's completion system.",
+		"Tab completion for ccmorph is in " + compDir + ".",
+		"  Add these two lines to " + zshrc + " yourself; Tab completes in the next zsh you start:",
+		"  fpath=('" + compDir + "' $fpath)",
+		"  autoload -Uz compinit && compinit",
 		"Done. ccmorph is installed (no profiles — fresh install).",
 		"Check:  " + f.bin + "/ccmorph doctor",
 		"Run the next step in the new terminal above — this one cannot find 'ccmorph' yet:",
