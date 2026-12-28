@@ -35,8 +35,7 @@ func Serve(args []string) int {
 	}
 	workDir := ""
 	if *tmp != "" {
-		w := filepath.Join(*tmp, "work")
-		if os.MkdirAll(w, 0o700) == nil {
+		if w := filepath.Join(*tmp, "work"); os.MkdirAll(w, 0o700) == nil {
 			workDir = w
 		}
 	}
@@ -85,10 +84,7 @@ func Serve(args []string) int {
 	defer s.Close()
 
 	bg.Add(1)
-	go func() {
-		defer bg.Done()
-		s.Prewarm(baseCtx)
-	}()
+	go func() { defer bg.Done(); s.Prewarm(baseCtx) }()
 
 	srv := &http.Server{
 		BaseContext: func(net.Listener) context.Context { return baseCtx },
@@ -107,43 +103,7 @@ func Serve(args []string) int {
 		bg.Add(1)
 		go func() {
 			defer bg.Done()
-			ticker := time.NewTicker(supersededCheckInterval)
-			defer ticker.Stop()
-			var seenOwn bool
-			var supersededAt time.Time
-			for {
-				select {
-				case <-baseCtx.Done():
-					return
-				case <-ticker.C:
-					recorded, ok := util.BridgeRecordedTmp(*bridgeState)
-					if ok && recorded == *tmp {
-						seenOwn = true
-						supersededAt = time.Time{}
-						continue
-					}
-					if !seenOwn || !ok || !util.BridgeHoldersFree(*tmp) {
-						supersededAt = time.Time{}
-						continue
-					}
-					if supersededAt.IsZero() {
-						supersededAt = time.Now()
-					}
-					inFlight, lastActive := s.Activity()
-					idleSince := supersededAt
-					if lastActive.After(idleSince) {
-						idleSince = lastActive
-					}
-					if inFlight == 0 && time.Since(idleSince) >= supersededIdleGrace {
-						supersededShutdown.Store(true)
-						drainCtx, drainCancel := context.WithTimeout(context.Background(), 30*time.Second)
-						_ = srv.Shutdown(drainCtx)
-						drainCancel()
-						cancelAll()
-						return
-					}
-				}
-			}
+			watchSuperseded(baseCtx, *bridgeState, *tmp, s, srv, &supersededShutdown, cancelAll)
 		}()
 	}
 
@@ -168,4 +128,44 @@ func Serve(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func watchSuperseded(ctx context.Context, bridgeState, tmp string, s *Server, srv *http.Server, flag *atomic.Bool, cancelAll context.CancelFunc) {
+	ticker := time.NewTicker(supersededCheckInterval)
+	defer ticker.Stop()
+	var seenOwn bool
+	var supersededAt time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			recorded, ok := util.BridgeRecordedTmp(bridgeState)
+			if ok && recorded == tmp {
+				seenOwn = true
+				supersededAt = time.Time{}
+				continue
+			}
+			if !seenOwn || !ok || !util.BridgeHoldersFree(tmp) {
+				supersededAt = time.Time{}
+				continue
+			}
+			if supersededAt.IsZero() {
+				supersededAt = time.Now()
+			}
+			inFlight, lastActive := s.Activity()
+			idleSince := supersededAt
+			if lastActive.After(idleSince) {
+				idleSince = lastActive
+			}
+			if inFlight == 0 && time.Since(idleSince) >= supersededIdleGrace {
+				flag.Store(true)
+				drainCtx, drainCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				_ = srv.Shutdown(drainCtx)
+				drainCancel()
+				cancelAll()
+				return
+			}
+		}
+	}
 }
