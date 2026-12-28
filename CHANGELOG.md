@@ -7,6 +7,12 @@
 
 ## Unreleased
 
+## v0.6.72 — 2026-12-28
+
+- **Native Go Remote Control cutover**: replace ~4.8K LOC of Python in `addons/remote-control/{ccmorph-rc,ccmorph-rc-hosts}` with thin `exec` wrappers dispatching directly to `ccmorph-core rc` and `ccmorph-core rc-hosts`, preserving live `--switch`/`--rehand`, shared-edge adoption, multi-folder hot-reloading supervision, `.claude/rc-host.json` reattachment, and atomic locking while dropping Python parity-parser emulation and manifest bloat (#2130, #2150, #2158, #2160).
+- **Whole-repo simplification & consolidation**: slim `agyadapter/` from first principles around a bounded in-memory ACP prefix cache and single multiplexed client while preserving the official `agy acp --stdio` driver (#2146); unify profile target resolution and route preparation across daemon, agentproxy, and adapter (#2147); consolidate `quota/spend.go` scans and caches (#2155), `settingscompose/` path rules and fold/materialize transactions (#2148), `ctxwindow/` window resolution and discovery (#2151), `cli/ui*.go` picker selection and layout (#2149), and `util/`/`cli/install*` helpers (#2127, #2129, #2141, #2157, #2166, #2173); cut `install.sh` to a thin POSIX bootstrapper delegating to `ccmorph-core install` (#2128).
+- **Router, quota, and daemon fixes**: normalize benchmark model suffixes and undated aliases in router matching (#2145), accept readable `--settings` files in `router dispatch` child args (#2167), verify receipt readability via OS permissions in `quota` (#2136), and join the `originWatch` goroutine cleanly in `agentHop.stop` (#2178).
+
 ## v0.6.71 — 2026-12-27
 
 - **Close remaining daemon-restart port-mismatch paths**: add a proactive `/lease` EOF watcher in `agentHop` to re-acquire the session lease and atomically refresh `bash-env.sh` immediately while idle; keep daemon-backed gateway sessions behind the lightweight session-local agent proxy even when routing is off and no monthly budget is configured; extend `originRetry` to routed loopback subagent targets (`Pick.RefreshHost`, up to 2 refresh retries) and wrap it independently of Edge fallback and `OriginFunc` presence; persist a `daemon.supervised` marker so `ensureDaemonRunning` waits briefly for supervisor restarts instead of spawning a competing unsupervised daemon, with bounded backoff on transient `/lease` reconnects (#2124).
