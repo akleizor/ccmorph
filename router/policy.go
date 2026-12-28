@@ -139,7 +139,7 @@ func Authorize(c Config, r Request) ([]Option, []string) {
 				reason = "image generation only"
 			case r.domain == "vision" && o.Vision != nil && !*o.Vision:
 				reason = "no vision"
-			case r.domain == "search" && !slices.Contains(c.Domains[r.domain], o.Family):
+			case r.domain == "search" && len(c.Domains[r.domain]) > 0 && !slices.Contains(c.Domains[r.domain], o.Family):
 				reason = "no search"
 			}
 		}
