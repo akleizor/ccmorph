@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/util"
 )
 
 // doctorOutput runs doctor for one profile and returns what it printed with its
@@ -476,5 +477,63 @@ func TestDoctorRefusesAnInvalidDefaultBeforeAnyCaseRescue(t *testing.T) {
 	out, rc := doctorOutput(t, l, "")
 	if rc != 1 || out != "" {
 		t.Fatalf("an invalid default must be refused before any check row, rc=%d:\n%s", rc, out)
+	}
+}
+
+// GH-2209: a supervised daemon that was never restarted after an upgrade kept
+// serving sessions on old code unnoticed. Doctor compares the daemon's binary
+// identity against this command's and the file on disk, and warns — the daemon
+// still runs, so the row must not turn the verdict.
+func TestDoctorWarnsWhenDaemonBinaryIsStale(t *testing.T) {
+	state := t.TempDir()
+	profiles := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "prov.conf"), []byte("type=provider\nprovider=antigravity\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", t.TempDir())
+	l := &launcher{dir: state, profileDirs: profiles, version: Version}
+
+	base, baseRC := doctorOutput(t, l, "prov")
+	if strings.Contains(base, "daemon:") {
+		t.Fatalf("doctor must not mention a daemon that is not running:\n%s", base)
+	}
+
+	// A daemon on the current identity passes clean.
+	withProbeDaemon(t, util.DaemonHealth{
+		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(),
+	}, nil)
+	cur, curRC := doctorOutput(t, l, "prov")
+	if strings.Contains(cur, "daemon:") {
+		t.Fatalf("an up-to-date daemon must pass doctor clean:\n%s", cur)
+	}
+	if curRC != baseRC {
+		t.Fatalf("an up-to-date daemon changed the verdict: rc=%d vs %d", curRC, baseRC)
+	}
+
+	// The daemon's own flag: its binary was replaced on disk.
+	withProbeDaemon(t, util.DaemonHealth{
+		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(), Outdated: true,
+	}, nil)
+	stale, staleRC := doctorOutput(t, l, "prov")
+	if !strings.Contains(stale, "WARN daemon:") {
+		t.Fatalf("a stale daemon must warn:\n%s", stale)
+	}
+	if strings.Contains(stale, "FAIL daemon:") {
+		t.Fatalf("a stale daemon is a warning, not an error:\n%s", stale)
+	}
+	if staleRC != baseRC {
+		t.Fatalf("a stale-daemon warning must not change the exit status: rc=%d vs %d", staleRC, baseRC)
+	}
+
+	// A daemon whose identity is strictly older than this command warns too.
+	withProbeDaemon(t, util.DaemonHealth{
+		PID: 4242, Version: Version, Binary: staleIdentity(t, util.CurrentCoreIdentity()),
+	}, nil)
+	stale, staleRC = doctorOutput(t, l, "prov")
+	if !strings.Contains(stale, "WARN daemon:") {
+		t.Fatalf("a daemon older than this command must warn:\n%s", stale)
+	}
+	if strings.Contains(stale, "FAIL daemon:") || staleRC != baseRC {
+		t.Fatalf("staleness must stay a warning: rc=%d vs %d\n%s", staleRC, baseRC, stale)
 	}
 }

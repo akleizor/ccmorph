@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"github.com/akleizor/ccmorph/util"
 	"io"
@@ -855,5 +856,60 @@ func TestDaemonTurnKeepsUsageRowsOutOfHomeState(t *testing.T) {
 	fallback := filepath.Join(home, ".local", "state", "ccmorph")
 	if _, err := os.Stat(fallback); !os.IsNotExist(err) {
 		t.Fatalf("GH-2181: the turn wrote into the $HOME fallback ledger %s (err=%v)", fallback, err)
+	}
+}
+
+// staleIdentity re-stamps a core identity with an mtime one hour in the past:
+// the same version and hash, strictly older than anything on disk now. It
+// makes a freshly started daemon look like one that survived an in-place
+// upgrade without inventing a second binary.
+func staleIdentity(t *testing.T, id string) string {
+	t.Helper()
+	parts := strings.Split(id, "|")
+	if len(parts) != 3 {
+		t.Fatalf("unexpected core identity %q", id)
+	}
+	return parts[0] + "|" + strconv.FormatInt(time.Now().Add(-time.Hour).UnixNano(), 10) + "|" + parts[2]
+}
+
+func TestDaemonHealthReportsBinaryIdentityAndOutdated(t *testing.T) {
+	state := t.TempDir()
+	profiles := filepath.Join(state, "profiles")
+	_ = os.MkdirAll(profiles, 0o700)
+
+	ds := newDaemonServer(state, profiles, false, nil)
+	defer ds.Close()
+
+	health := func() map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		ds.handleHealth(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("health body is not json: %v (%s)", err, rec.Body.String())
+		}
+		return body
+	}
+
+	body := health()
+	if got, _ := body["binary"].(string); got != util.CurrentCoreIdentity() {
+		t.Fatalf("health binary = %q, want current core identity %q", got, util.CurrentCoreIdentity())
+	}
+	if got, _ := body["version"].(string); got != Version {
+		t.Fatalf("health version = %q, want %q", got, Version)
+	}
+	if got, ok := body["outdated"].(bool); !ok || got {
+		t.Fatalf("an unreplaced daemon binary must answer outdated false, got %v", body["outdated"])
+	}
+
+	// Startup identity older than the binary on disk: the same file is now
+	// strictly newer, so the daemon must report itself outdated.
+	ds.mu.Lock()
+	ds.binID = staleIdentity(t, util.CurrentCoreIdentity())
+	ds.mu.Unlock()
+
+	body = health()
+	if got, ok := body["outdated"].(bool); !ok || !got {
+		t.Fatalf("a daemon older than the on-disk binary must answer outdated true, got %v", body["outdated"])
 	}
 }

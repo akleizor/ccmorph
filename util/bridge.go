@@ -293,6 +293,35 @@ func IsCoreIdentityOlder(got, want string) bool {
 	return gmt < wmt
 }
 
+// OnDiskBinaryOutdated reports whether the binary file currently at path is
+// strictly newer, in the same core-identity order IsCoreIdentityOlder uses,
+// than the identity a running process captured when it started (runningID,
+// from CurrentCoreIdentity). It answers the daemon's staleness question: my
+// own path now holds a newer build than the code I am running, so I survived
+// an upgrade without being restarted. An empty or unparsable identity, an
+// empty path, or a missing file is never "outdated": only a strictly newer
+// file is. The file's identity is stamped with this process's version (the
+// one BinaryIdentity can know), so a file whose mtime has not moved since the
+// capture cannot order strictly newer either — the stat check lets a healthy
+// daemon answer /health on every probe without re-hashing its whole binary.
+func OnDiskBinaryOutdated(runningID, path string) bool {
+	if runningID == "" || path == "" {
+		return false
+	}
+	_, atStart, _, ok := parseCoreIdentity(runningID)
+	if !ok {
+		return false
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil && real != "" {
+		path = real
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.ModTime().UnixNano() == atStart {
+		return false
+	}
+	return IsCoreIdentityOlder(runningID, BinaryIdentity(path))
+}
+
 func probeHealth(port string) (coreID string, ok bool) {
 	return probeHealthPath(port, "/health")
 }

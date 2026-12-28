@@ -95,6 +95,7 @@ type daemonServer struct {
 	profileDirs string
 	sockPath    string
 	binID       string
+	binPath     string
 	proxyEnv    string
 	supervised  bool
 	idleProfile time.Duration
@@ -135,11 +136,13 @@ func newDaemonServer(stateDir, profileDirs string, supervised bool, logf func(st
 		profIdle = defaultSupervisedProfileIdle
 		daemonIdle = 0
 	}
+	binPath, _ := os.Executable()
 	return &daemonServer{
 		stateDir:    stateDir,
 		profileDirs: profileDirs,
 		sockPath:    util.DaemonSocketPath(stateDir),
 		binID:       util.CurrentCoreIdentity(),
+		binPath:     binPath,
 		proxyEnv:    util.AmbientProxyFingerprint(),
 		supervised:  supervised,
 		idleProfile: profIdle,
@@ -509,8 +512,24 @@ func (d *daemonServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Profiles:   names,
 	}
 	d.mu.Unlock()
+	// GH-2209: the file at my own path may carry a newer build than the code
+	// running (upgrade in place, supervised daemon never restarted).
+	h.Outdated = util.OnDiskBinaryOutdated(h.Binary, d.binPath)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(h)
+}
+
+// probeDaemon is the daemon /health probe seam (util.ProbeDaemonHealth over
+// daemon.sock); tests answer it without binding a socket.
+var probeDaemon = util.ProbeDaemonHealth
+
+// daemonBinaryOutdated reports whether the daemon behind a /health answer runs
+// an older ccmorph than the operator has on disk: its own binary file was
+// replaced since it started (the daemon's Outdated answer), or its captured
+// identity is strictly older than this command's (a Cellar-style upgrade that
+// installed under a new path instead of replacing the running one).
+func daemonBinaryOutdated(h util.DaemonHealth, clientID string) bool {
+	return h.Outdated || util.IsCoreIdentityOlder(h.Binary, clientID)
 }
 
 func (d *daemonServer) handleSessions(w http.ResponseWriter, r *http.Request) {

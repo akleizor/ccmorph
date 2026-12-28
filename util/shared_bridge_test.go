@@ -1747,6 +1747,72 @@ func TestBinaryIdentityChangesOnSymlinkSwapRebuildAndSameMtimeContentChange(t *t
 	}
 }
 
+func TestOnDiskBinaryOutdated(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "ccmorph")
+	if err := os.WriteFile(bin, []byte("v1-binary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	captured := BinaryIdentity(bin)
+	if captured == "" {
+		t.Fatal("BinaryIdentity returned empty string")
+	}
+	setMtime := func(d time.Duration) {
+		t.Helper()
+		when := fi.ModTime().Add(d)
+		if err := os.Chtimes(bin, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("same on disk", func(t *testing.T) {
+		setMtime(0)
+		if OnDiskBinaryOutdated(captured, bin) {
+			t.Error("an unreplaced binary must not be outdated")
+		}
+	})
+	t.Run("newer on disk", func(t *testing.T) {
+		setMtime(time.Hour)
+		if !OnDiskBinaryOutdated(captured, bin) {
+			t.Error("a binary replaced by a strictly newer file must be outdated")
+		}
+	})
+	t.Run("older on disk", func(t *testing.T) {
+		setMtime(-time.Hour)
+		if OnDiskBinaryOutdated(captured, bin) {
+			t.Error("an older file left at the path must not be outdated")
+		}
+	})
+	t.Run("content swap with preserved mtime", func(t *testing.T) {
+		// The strict order never calls same-semver same-mtime newer (see
+		// TestIsCoreIdentityOlderStrictOrdering), so staleness follows it.
+		if err := os.WriteFile(bin, []byte("V1-BINARY-OTHER"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		setMtime(0)
+		if OnDiskBinaryOutdated(captured, bin) {
+			t.Error("a preserved-mtime rebuild does not order strictly newer")
+		}
+	})
+	t.Run("missing path", func(t *testing.T) {
+		if OnDiskBinaryOutdated(captured, filepath.Join(dir, "gone")) {
+			t.Error("a missing file is not a newer binary")
+		}
+	})
+	t.Run("empty or unparsable identity", func(t *testing.T) {
+		if OnDiskBinaryOutdated("", bin) || OnDiskBinaryOutdated(captured, "") {
+			t.Error("empty inputs must not be outdated")
+		}
+		if OnDiskBinaryOutdated("legacy-identity", bin) {
+			t.Error("an unparsable identity must not be outdated")
+		}
+	})
+}
+
 func TestIsCoreIdentityOlderStrictOrdering(t *testing.T) {
 	cases := []struct {
 		name      string

@@ -37,9 +37,13 @@ const (
 var supervisedRestartGrace = 2500 * time.Millisecond
 
 // DaemonHealth is the /health payload returned by the single ccmorph daemon.
+// Binary is the daemon's captured core identity; Outdated is true when the
+// on-disk binary at the daemon's path is strictly newer than that identity,
+// i.e. the daemon survived an upgrade without being restarted (GH-2209).
 type DaemonHealth struct {
 	PID        int      `json:"pid"`
 	Binary     string   `json:"binary"`
+	Outdated   bool     `json:"outdated"`
 	ProxyEnv   string   `json:"proxy_env,omitempty"`
 	Version    string   `json:"version"`
 	Supervised bool     `json:"supervised"`
