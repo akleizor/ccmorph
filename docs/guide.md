@@ -789,11 +789,11 @@ percent used and its reset time (local; "in 2h 14m" inside a day, else "Tue 09:0
 
 ```
 Claude accounts and tokens
-work      Max 20x
+work  Max 20x
   5h       ██░░░░░░░░░░░░░░  12%  in 4h 10m
   7d       ██████░░░░░░░░░░  40%  Tue 09:00
 personal  Pro  12 min old, rate-limited
-  5h       ███░░░░░░░░░░░░░  20%  in 1h 0m
+  5h       ███░░░░░░░░░░░░░  20%  in 1h
 
 Codex subscriptions
 cx  Plus

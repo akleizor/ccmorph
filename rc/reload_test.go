@@ -189,6 +189,36 @@ func checkConfigOutageEpisodes(t *testing.T, warning string, interrupt func(*tes
 	}
 }
 
+func TestReloadLogsAgainAfterRecoveryToAbsentConfigAudit38D1(t *testing.T) {
+	base := t.TempDir()
+	path := filepath.Join(base, "rc-hosts.conf")
+	logs, logf := collectLogs()
+	r := NewConfigReloader(path, base, nil, logf)
+	now := time.Unix(100, 0)
+	r.Now = func() time.Time { return now }
+
+	if _, changed, ok := r.Check(t.Context()); !changed || !ok {
+		t.Fatalf("startup with absent config: changed=%v ok=%v, want true, true", changed, ok)
+	}
+	for episode := 1; episode <= 2; episode++ {
+		now = now.Add(hostTick)
+		writeFileWithMtime(t, path, []byte{0xff}, now)
+		if _, changed, ok := r.Check(t.Context()); changed || ok {
+			t.Fatalf("episode %d invalid config: changed=%v ok=%v, want false, false", episode, changed, ok)
+		}
+		if len(*logs) != episode || !strings.Contains((*logs)[episode-1], "config not read") {
+			t.Fatalf("episode %d: wanted %d config-not-read logs, got %v", episode, episode, *logs)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(hostTick)
+		if _, changed, ok := r.Check(t.Context()); changed || !ok {
+			t.Fatalf("episode %d recovery to absent: changed=%v ok=%v, want false, true", episode, changed, ok)
+		}
+	}
+}
+
 func TestReloadDoesNotRepeatConfigWarningsOnRouteRetry(t *testing.T) {
 	base := t.TempDir()
 	path := filepath.Join(base, "hosts.conf")

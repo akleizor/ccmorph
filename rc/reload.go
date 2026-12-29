@@ -175,6 +175,9 @@ func (r *ConfigReloader) configStamp() (FileStamp, bool) {
 		r.logConfigFailure("config not statted, keeping the loaded folders: %v", err)
 		return FileStamp{}, false
 	}
+	if !stamp.Exists {
+		r.configReadFailed = false
+	}
 	return stamp, true
 }
 
