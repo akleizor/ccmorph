@@ -229,7 +229,7 @@ func runShim(h Hooks, argv []string) int {
 	if err != nil {
 		return fail(err.Error())
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
 	defer stop()
 	parentGone := watchShimParent(ctx, args.parentPID)
 	// Every shim start runs closed-day compaction in the background, so it

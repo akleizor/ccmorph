@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func testLauncher(t *testing.T) *launcher {
@@ -80,9 +81,9 @@ func prepareHookSleepCmd() string {
 }
 
 func blockingPrepareHook(shellPID, childPID, started string) string {
-	return prepareHookSleepCmd() + " & echo $! > " + shellQuote(childPID) +
-		"; echo $$ > " + shellQuote(shellPID) +
-		"; touch " + shellQuote(started) + "; wait"
+	return prepareHookSleepCmd() + " & echo $! > " + paths.ShellSingleQuote(childPID) +
+		"; echo $$ > " + paths.ShellSingleQuote(shellPID) +
+		"; touch " + paths.ShellSingleQuote(started) + "; wait"
 }
 
 // prepareDeadlineArm records when the test-armed prepare deadline started
@@ -283,7 +284,7 @@ func TestPrepareCmdTimeoutRefusesActivationAndLaunch(t *testing.T) {
 
 		bin := t.TempDir()
 		claudeLog := filepath.Join(bin, "claude.called")
-		claudeStub := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + shellQuote(claudeLog) + "\nexit 0\n"
+		claudeStub := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + paths.ShellSingleQuote(claudeLog) + "\nexit 0\n"
 		if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(claudeStub), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -410,7 +411,7 @@ func TestPrepareTimeoutDeadlineStartsAfterHookStarted(t *testing.T) {
 func TestPrepareCmdKeepsStdoutCleanAndSuccessStillWorks(t *testing.T) {
 	l := testLauncher(t)
 	marker := filepath.Join(l.dir, "ran")
-	hook := "echo hook-noise; printf '%s' \"$CCMORPH_PROFILE\" > " + shellQuote(marker)
+	hook := "echo hook-noise; printf '%s' \"$CCMORPH_PROFILE\" > " + paths.ShellSingleQuote(marker)
 	conf := strings.Join([]string{
 		"type=sub",
 		"email=a",

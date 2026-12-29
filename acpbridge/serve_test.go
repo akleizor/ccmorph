@@ -28,10 +28,13 @@ func TestServeHelperProcess(t *testing.T) {
 }
 
 func TestServeShutdownKillsTermIgnoringTurnGroup(t *testing.T) {
-	home := t.TempDir()
-	tmp := filepath.Join(t.TempDir(), "ccmorph-bridge-test")
-	pgidFile := filepath.Join(t.TempDir(), "child.pgid")
-	cli := fakeCLI(t, `trap '' TERM
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT} {
+		t.Run(sig.String(), func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			tmp := filepath.Join(t.TempDir(), "ccmorph-bridge-test")
+			pgidFile := filepath.Join(t.TempDir(), "child.pgid")
+			cli := fakeCLI(t, `trap '' TERM
 printf '%d\n' "$$" > '`+pgidFile+`'
 while IFS= read -r line; do
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -52,59 +55,61 @@ while IFS= read -r line; do
   esac
 done`)
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestServeHelperProcess$")
-	cmd.Env = append(os.Environ(),
-		"HOME="+home,
-		"ACP_SERVE_HELPER=1",
-		"CCMORPH_BRIDGE_KEY=test-key",
-		"ACP_SERVE_ARGS="+strings.Join([]string{"--port", "0", "--tmp", tmp, "--bin", cli}, "\n"),
-	)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-
-	sc := bufio.NewScanner(stdout)
-	if !sc.Scan() || !strings.HasPrefix(sc.Text(), "PORT=") {
-		_ = cmd.Process.Kill()
-		t.Fatalf("expected PORT=<n>, got %q", sc.Text())
-	}
-	port := strings.TrimPrefix(sc.Text(), "PORT=")
-
-	// Start an in-flight turn in the background.
-	go func() {
-		req, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+port+"/v1/messages",
-			strings.NewReader(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hang"}]}`))
-		req.Header.Set("x-api-key", "test-key")
-		_, _ = http.DefaultClient.Do(req)
-	}()
-
-	// Wait for fake CLI to record its PGID.
-	var childPGID int
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if raw, err := os.ReadFile(pgidFile); err == nil {
-			if _, err := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &childPGID); err == nil && childPGID > 0 {
-				break
+			cmd := exec.Command(os.Args[0], "-test.run=^TestServeHelperProcess$")
+			cmd.Env = append(os.Environ(),
+				"HOME="+home,
+				"ACP_SERVE_HELPER=1",
+				"CCMORPH_BRIDGE_KEY=test-key",
+				"ACP_SERVE_ARGS="+strings.Join([]string{"--port", "0", "--tmp", tmp, "--bin", cli}, "\n"),
+			)
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if childPGID <= 0 {
-		_ = cmd.Process.Kill()
-		t.Fatal("fake CLI did not start")
-	}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
 
-	_ = cmd.Process.Signal(syscall.SIGTERM)
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("Serve exited non-zero on SIGTERM: %v", err)
-	}
-	if proc.ProbeGroup(childPGID) != proc.Gone {
-		_ = syscall.Kill(-childPGID, syscall.SIGKILL)
-		t.Fatalf("child pgid %d survived Serve shutdown", childPGID)
+			sc := bufio.NewScanner(stdout)
+			if !sc.Scan() || !strings.HasPrefix(sc.Text(), "PORT=") {
+				_ = cmd.Process.Kill()
+				t.Fatalf("expected PORT=<n>, got %q", sc.Text())
+			}
+			port := strings.TrimPrefix(sc.Text(), "PORT=")
+
+			// Start an in-flight turn in the background.
+			go func() {
+				req, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+port+"/v1/messages",
+					strings.NewReader(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hang"}]}`))
+				req.Header.Set("x-api-key", "test-key")
+				_, _ = http.DefaultClient.Do(req)
+			}()
+
+			// Wait for fake CLI to record its PGID.
+			var childPGID int
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if raw, err := os.ReadFile(pgidFile); err == nil {
+					if _, err := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &childPGID); err == nil && childPGID > 0 {
+						break
+					}
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			if childPGID <= 0 {
+				_ = cmd.Process.Kill()
+				t.Fatal("fake CLI did not start")
+			}
+
+			_ = cmd.Process.Signal(sig)
+			if err := cmd.Wait(); err != nil {
+				t.Fatalf("Serve exited non-zero on %v: %v", sig, err)
+			}
+			if proc.ProbeGroup(childPGID) != proc.Gone {
+				_ = syscall.Kill(-childPGID, syscall.SIGKILL)
+				t.Fatalf("child pgid %d survived Serve %v shutdown", childPGID, sig)
+			}
+		})
 	}
 }
 

@@ -18,7 +18,8 @@ in [docs/adr/README.md](adr/README.md).
   - `cmd/ccmorph-core/arch_guards_test.go`:
     `TestLivenessProbeSingleOwner`, `TestFlockSingleOwner`, `TestClaudeHomeSingleOwner`,
     `TestSettingsFileNamesSingleOwner`, `TestWindowMarkerSingleOwner`,
-    `TestNoNonTestInit`, `TestArchLintGrantsAreMinimal`,
+    `TestNoNonTestInit`, `TestNoEmptyProductionHookVars`, `TestShellQuoteSingleOwner`,
+    `TestArchLintGrantsAreMinimal`,
     `TestNoExportedMutableHooks`, `TestHTTPServersHandleServeErrors`,
     `TestHTTPServersUseBoundedShutdown`
   - `cmd/ccmorph-core/complexity_guard_test.go`:

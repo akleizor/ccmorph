@@ -48,7 +48,7 @@ func BridgeHoldersFree(tmp string) bool {
 	if p == "" {
 		return true
 	}
-	f, err := util.OpenLockedFile(p, os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
+	f, err := paths.OpenLockedFile(p, os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
 	if err != nil {
 		return os.IsNotExist(err)
 	}

@@ -143,15 +143,6 @@ func (a *adapterSession) prepCtx() context.Context {
 	return context.Background()
 }
 
-func (a *adapterSession) cancelPrep() {
-	a.mu.Lock()
-	cancel := a.adapter.cancel
-	a.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
 type providerState struct {
 	pid, td, auth, holder        string
 	bridge                       *bridge.SharedBridge
@@ -216,30 +207,48 @@ func (l *launchController) launchMain(args []string) int {
 			os.Unsetenv(k)
 		}
 	}
-	defer l.session.routes.cancelPrep()
+	return l.runWithSignals(func() int {
+		defer l.session.stopHelpers()
+		return l.runLaunchMain(args, ticket)
+	})
+}
+
+func (l *launchController) runWithSignals(fn func() int) int {
+	l.session.mu.Lock()
+	prevCtx, prevCancel := l.session.routes.adapter.ctx, l.session.routes.adapter.cancel
+	ctx, cancel := context.WithCancel(context.Background())
+	l.session.routes.adapter.ctx, l.session.routes.adapter.cancel = ctx, cancel
+	l.session.mu.Unlock()
+	defer func() {
+		cancel()
+		l.session.mu.Lock()
+		l.session.routes.adapter.ctx, l.session.routes.adapter.cancel = prevCtx, prevCancel
+		l.session.mu.Unlock()
+	}()
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	stopSigs := make(chan struct{})
 	sigExit := make(chan int, 1)
 	mainDone := make(chan struct{})
+	sigDone := make(chan struct{})
 	defer func() {
 		signal.Stop(sigs)
 		close(stopSigs)
+		<-sigDone
 	}()
-	go l.session.signals(sigs, stopSigs, mainDone, sigExit)
+	go func() {
+		defer close(sigDone)
+		l.session.signals(sigs, stopSigs, mainDone, sigExit)
+	}()
 
 	done := make(chan int, 1)
 	go func() {
 		defer close(mainDone)
-		rc := func() int {
-			defer l.session.stopHelpers()
-			return l.runLaunchMain(args, ticket)
-		}()
-		done <- rc
+		done <- fn()
 	}()
 	select {
 	case rc := <-done:
-		if l.session.routes.prepCtx().Err() != nil {
+		if ctx.Err() != nil {
 			return <-sigExit
 		}
 		return rc

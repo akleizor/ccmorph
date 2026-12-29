@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -902,6 +903,57 @@ func TestEdgeProxyAsAProcess(t *testing.T) {
 	}
 	if _, err := os.Stat(held); err == nil {
 		t.Fatal("what it held outlives it")
+	}
+}
+
+func TestEdgeProxySIGQUITCleansUpHeldRecord(t *testing.T) {
+	if os.Getenv("EDGE_PROXY_HELPER") == "1" {
+		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_PROXY_ARGS"), " "), "", os.Stdout, os.Stderr))
+	}
+	isolateEdgeMainEnv(t)
+	state := t.TempDir()
+	keyFile := filepath.Join(state, "route-key.1.sigquit")
+	write(t, keyFile, []byte("sk-route-key"))
+	edge := exec.Command("sleep", "30")
+	if err := edge.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = edge.Process.Kill(); _ = edge.Wait() }()
+	started, _ := ProcStarted(edge.Process.Pid)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEdgeProxySIGQUITCleansUpHeldRecord$")
+	cmd.Env = append(os.Environ(), "EDGE_PROXY_HELPER=1",
+		"EDGE_PROXY_ARGS=--listen 127.0.0.1:0 --ca-dir "+filepath.Join(state, "ca"),
+		"RC_UPSTREAM=http://127.0.0.1:9", "RC_KEY_FILE="+keyFile, "RC_PARENT_PID="+itoa(edge.Process.Pid),
+		"RC_PARENT_STARTED="+started, "RC_INFERENCE="+filepath.Join(state, "inference"), "RC_TIERS={}")
+	var errs, out syncBuf
+	cmd.Stderr = &errs
+	cmd.Stdout = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	waitFor(t, "the proxy ready", func() bool {
+		return strings.Contains(out.String(), "READY pid="+itoa(cmd.Process.Pid)+" ")
+	})
+	held := filepath.Join(state, "held."+itoa(edge.Process.Pid)+".json")
+	if _, err := os.Stat(held); err != nil {
+		t.Fatal("ready before held.<edge>.json was published")
+	}
+	if err := cmd.Process.Signal(syscall.SIGQUIT); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-exited:
+		if err != nil {
+			t.Fatalf("EdgeMain exited non-zero on SIGQUIT: %v\n%s", err, errs.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("EdgeMain did not exit on SIGQUIT\n%s", errs.String())
+	}
+	if _, err := os.Stat(held); err == nil {
+		t.Fatal("held.<edge>.json remained after SIGQUIT")
 	}
 }
 

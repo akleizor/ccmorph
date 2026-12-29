@@ -141,6 +141,10 @@ func (flow *adapterSession) stopForeignBridge(name string, isProvider bool) {
 // retirement, would stop the bridge under a live route (#300). Ok is false
 // when the hold never lands: the route must then refuse, not run unprotected.
 func (flow *adapterSession) routeHold(root, name string) (string, bool) {
+	ctx := flow.prepCtx()
+	if ctx.Err() != nil {
+		return "", false
+	}
 	users := bridge.BridgeFiles(root, name)[2]
 	pr, pw, err := os.Pipe()
 	if err != nil {
@@ -166,9 +170,19 @@ func (flow *adapterSession) routeHold(root, name string) (string, bool) {
 	go cmd.Wait() // reap it; a holder this process leaves behind reparents to launchd
 	pw.Close()
 	one := make([]byte, 1)
-	pr.SetReadDeadline(time.Now().Add(10 * time.Second))
-	if _, err := io.ReadFull(pr, one); err != nil || one[0] != '1' {
-		cmd.Process.Kill()
+	_ = pr.SetReadDeadline(time.Now().Add(10 * time.Second))
+	readDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = pr.SetReadDeadline(time.Now())
+		case <-readDone:
+		}
+	}()
+	_, readErr := io.ReadFull(pr, one)
+	close(readDone)
+	if readErr != nil || one[0] != '1' || ctx.Err() != nil {
+		_ = cmd.Process.Kill()
 		return "", false
 	}
 	return strconv.Itoa(cmd.Process.Pid), true

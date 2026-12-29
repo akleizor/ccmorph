@@ -37,7 +37,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			if err := fs.Parse(args[1:]); err != nil {
 				return 2
 			}
-			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
 			models, err := agymodel.AgyModels(ctx, *bin)
 			stop()
 			if err != nil || len(models) == 0 {

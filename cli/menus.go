@@ -14,6 +14,7 @@ import (
 	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // profileDesc is one profile as every surface that describes it shows it: the
@@ -169,7 +170,7 @@ func (flow *configFlow) repair(n string, err error) string {
 	if profile.OwnStateName(n) {
 		return profile.Repair(err, n)
 	}
-	return "fix " + n + ".conf, or delete that file: rm -- " + profile.ShellWord(filepath.Join(flow.env.dir, n+".conf"))
+	return "fix " + n + ".conf, or delete that file: rm -- " + paths.ShellQuoteZshWord(filepath.Join(flow.env.dir, n+".conf"))
 }
 
 // profileRows is _ccm_profile_rows: ID<TAB>kind<TAB>detail<TAB>marker per

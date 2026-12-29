@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/profile"
@@ -455,6 +456,7 @@ func (flow *verbCLI) use(args []string) int {
 			if sig != syscall.SIGQUIT {
 				signal.Reset(sig)
 				_ = syscall.Kill(os.Getpid(), sig)
+				time.Sleep(time.Second)
 			}
 			return 128 + int(sig)
 		}

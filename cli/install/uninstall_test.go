@@ -84,7 +84,7 @@ func uninstallRejectContains(t *testing.T, output, unwanted string) {
 func uninstallQuotedOperands(operands ...string) string {
 	quoted := make([]string, len(operands))
 	for i, operand := range operands {
-		quoted[i] = installShellQuote(operand)
+		quoted[i] = paths.ShellQuotePath(operand)
 	}
 	return strings.Join(quoted, " ")
 }

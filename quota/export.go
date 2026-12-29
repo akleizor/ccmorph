@@ -318,20 +318,6 @@ func exportCount(n int, word string) string {
 	return fmt.Sprintf("%d %ss", n, word)
 }
 
-// shellQuote is Python's shlex.quote: a word is left bare only when it is made
-// of characters no shell treats specially.
-var safeWord = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
-
-func shellQuote(s string) string {
-	if s == "" {
-		return "''"
-	}
-	if safeWord.MatchString(s) {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
-}
-
 // exportReport is the end of an export, for the person who ran it: which
 // folder was read and where the files went, every count by a name that adds
 // up, money at cents, and the exact command that reads the result (#382). The
@@ -381,7 +367,7 @@ func exportReport(stats exportStats, output, source string, firstSession bool) s
 	// Both paths shell-quoted, so a folder with spaces in its name does not
 	// tear the command apart at the first space (#382).
 	ccusageCmd := fmt.Sprintf("CLAUDE_CONFIG_DIR=%s ccusage claude daily --instances --config %s",
-		shellQuote(root), shellQuote(root+"/ccusage.json"))
+		paths.ShlexQuote(root), paths.ShlexQuote(root+"/ccusage.json"))
 	var tail []string
 	if _, err := exec.LookPath("ccusage"); err != nil {
 		tail = []string{"ccusage is not installed: no ccmorph install provides it; get it from " +

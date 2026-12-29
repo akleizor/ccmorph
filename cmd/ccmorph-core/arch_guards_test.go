@@ -96,10 +96,16 @@ func scanDirectFlock(tree fs.FS) ([]token.Position, error) {
 			return
 		}
 		sysNames, sysDot := importNames(f, "syscall")
-		ast.Inspect(f, func(n ast.Node) bool {
-			if call, ok := n.(*ast.CallExpr); ok && isPkgCall(call.Fun, sysNames, sysDot, "Flock") {
-				findings = append(findings, fset.PositionFor(call.Pos(), false))
+		ast.PreorderStack(f, nil, func(n ast.Node, stack []ast.Node) bool {
+			expr, ok := n.(ast.Expr)
+			if !ok || !isPkgCall(expr, sysNames, sysDot, "Flock") {
+				return true
 			}
+			// A selector's member is not an unqualified dot-import reference.
+			if parent, ok := stack[len(stack)-1].(*ast.SelectorExpr); ok && parent.Sel == n {
+				return true
+			}
+			findings = append(findings, fset.PositionFor(n.Pos(), false))
 			return true
 		})
 	})
@@ -124,15 +130,92 @@ func TestFlockSingleOwner(t *testing.T) {
 
 	syn := fstest.MapFS{
 		"util/paths/ok.go": {Data: []byte("package paths\nimport \"syscall\"\nfunc f(fd int) { _ = syscall.Flock(fd, 0) }\n")},
-		"other/bad.go":     {Data: []byte("package other\nimport s \"syscall\"\nfunc f(fd int) { _ = s.Flock(fd, 0) }\n")},
+		"other/bad.go": {Data: []byte(`package other
+import "syscall"
+var negFlock = syscall.Flock
+func f(fd int) { _ = syscall.Flock(fd, 0) }
+`)},
+		"other/alias.go": {Data: []byte(`package other
+import s "syscall"
+var aliasFlock = s.Flock
+`)},
+		"other/dot.go": {Data: []byte(`package other
+import . "syscall"
+import example "example.org/other"
+var dotFlock = Flock
+var unrelated = example.Flock
+`)},
 		"other/ok_test.go": {Data: []byte("package other\nimport \"syscall\"\nfunc f(fd int) { _ = syscall.Flock(fd, 0) }\n")},
 	}
 	got, err := scanDirectFlock(syn)
 	if err != nil {
 		t.Fatalf("self-test failed: %v", err)
 	}
-	if len(got) != 1 || got[0].Filename != "other/bad.go" {
-		t.Fatalf("self-test findings = %v, want [other/bad.go]", got)
+	want := []string{"other/alias.go:3", "other/bad.go:3", "other/bad.go:4", "other/dot.go:4"}
+	var locations []string
+	for _, pos := range got {
+		locations = append(locations, fmt.Sprintf("%s:%d", pos.Filename, pos.Line))
+	}
+	if !slices.Equal(locations, want) {
+		t.Fatalf("self-test findings = %v, want %v", locations, want)
+	}
+}
+
+func scanShellQuote(tree fs.FS) ([]token.Position, error) {
+	var findings []token.Position
+	files, err := walkNonTestGo(tree, func(path string, f *ast.File, fset *token.FileSet) {
+		if strings.HasPrefix(path, "util/paths/") {
+			return
+		}
+		names, dot := importNames(f, "strings")
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) != 3 || !isPkgCall(ast.Unparen(call.Fun), names, dot, "ReplaceAll") ||
+				!isStringLit(ast.Unparen(call.Args[1]), "'") {
+				return true
+			}
+			lit, ok := ast.Unparen(call.Args[2]).(*ast.BasicLit)
+			if ok && lit.Kind == token.STRING {
+				replacement, err := strconv.Unquote(lit.Value)
+				if err == nil && (strings.Contains(replacement, `'\''`) || strings.Contains(replacement, `'"'"'`)) {
+					findings = append(findings, fset.PositionFor(call.Pos(), false))
+				}
+			}
+			return true
+		})
+	})
+	if err == nil && files == 0 {
+		err = fmt.Errorf("shell quote single-owner guard scanned zero Go files")
+	}
+	return findings, err
+}
+
+func TestShellQuoteSingleOwner(t *testing.T) {
+	t.Parallel()
+	findings, err := scanShellQuote(os.DirFS(repoRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pos := range findings {
+		t.Errorf("%s: shell single-quote escaping outside util/paths; use paths.ShellQuote", pos)
+	}
+
+	quote := []byte(`package sample
+import "strings"
+func quote(s string) string { return strings.ReplaceAll(s, "'", "'\\''") }
+func shlex(s string) string { return strings.ReplaceAll(s, "'", "'\"'\"'") }
+func strip(s string) string { return strings.ReplaceAll(s, "'", "") }
+`)
+	got, err := scanShellQuote(fstest.MapFS{
+		"util/paths/quote.go": {Data: quote},
+		"other/quote.go":      {Data: quote},
+		"other/quote_test.go": {Data: quote},
+	})
+	if err != nil {
+		t.Fatalf("self-test failed: %v", err)
+	}
+	if len(got) != 2 || got[0].Filename != "other/quote.go" || got[0].Line != 3 || got[1].Line != 4 {
+		t.Fatalf("self-test findings = %v, want [other/quote.go:3 other/quote.go:4]", got)
 	}
 }
 
@@ -474,6 +557,56 @@ func init() {}
 	}
 	if len(got) != 1 || got[0].Filename != "pkg/bad.go" {
 		t.Fatalf("self-test findings = %v, want [pkg/bad.go]", got)
+	}
+}
+
+func scanEmptyProductionHookVars(tree fs.FS) ([]token.Position, error) {
+	var findings []token.Position
+	files, err := walkNonTestGo(tree, func(_ string, f *ast.File, fset *token.FileSet) {
+		for _, decl := range f.Decls {
+			vars, ok := decl.(*ast.GenDecl)
+			if !ok || vars.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range vars.Specs {
+				for _, value := range spec.(*ast.ValueSpec).Values {
+					if lit, ok := ast.Unparen(value).(*ast.FuncLit); ok && len(lit.Body.List) == 0 {
+						findings = append(findings, fset.PositionFor(lit.Pos(), false))
+					}
+				}
+			}
+		}
+	})
+	if err == nil && files == 0 {
+		err = fmt.Errorf("empty production hook guard scanned zero Go files")
+	}
+	return findings, err
+}
+
+func TestNoEmptyProductionHookVars(t *testing.T) {
+	t.Parallel()
+	findings, err := scanEmptyProductionHookVars(os.DirFS(repoRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pos := range findings {
+		t.Errorf("%s: package-level variable initialized to an empty function in production Go code", pos)
+	}
+
+	fixture := []byte(`package sample
+var hook = func(string) {}
+var defaultHook = func(s string) int { return len(s) }
+func localOnly() { var hook = func(string) {}; hook("") }
+`)
+	got, err := scanEmptyProductionHookVars(fstest.MapFS{
+		"pkg/hooks.go":      {Data: fixture},
+		"pkg/hooks_test.go": {Data: fixture},
+	})
+	if err != nil {
+		t.Fatalf("self-test failed: %v", err)
+	}
+	if len(got) != 1 || got[0].Filename != "pkg/hooks.go" || got[0].Line != 2 {
+		t.Fatalf("self-test findings = %v, want [pkg/hooks.go:2]", got)
 	}
 }
 

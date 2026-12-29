@@ -66,3 +66,32 @@ def test_check_coverage_accounts_for_every_listed_package(monkeypatch, capsys, r
         assert message in captured.err
     else:
         assert message in captured.out
+
+
+def test_check_coverage_shards_cli_and_merges_covdata(monkeypatch, capsys):
+    mod = _load()
+    cli = "github.com/akleizor/ccmorph/cli"
+    shim = "github.com/akleizor/ccmorph/shim"
+    seen_covdirs = []
+
+    def fake_run(argv, **_kwargs):
+        if argv == ["go", "list", "./..."]:
+            return CompletedProcess(argv, 0, f"{cli}\n{shim}\n")
+        if argv[:4] == ["go", "test", "-c", "-cover"]:
+            return CompletedProcess(argv, 0, "")
+        if len(argv) >= 2 and argv[1] == "-test.list":
+            return CompletedProcess(argv, 0, "TestOne\nTestTwo\nTestThree\n")
+        if any(a.startswith("-test.gocoverdir=") for a in argv):
+            seen_covdirs.append(next(a.split("=", 1)[1] for a in argv if a.startswith("-test.gocoverdir=")))
+            return CompletedProcess(argv, 0, "PASS\n")
+        if argv[:3] == ["go", "tool", "covdata"]:
+            return CompletedProcess(argv, 0, f"\t{cli}\t\tcoverage: 81.2% of statements\n")
+        if argv[:4] == ["go", "test", "-p", "8"]:
+            return CompletedProcess(argv, 0, f"ok\t{shim}\t0.10s\tcoverage: 86.0% of statements\n")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    monkeypatch.setenv("CCMORPH_COVERAGE_SHARDS", "2")
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    assert mod.main([]) == 0
+    assert len(seen_covdirs) == 2
+    assert "all 2 Go packages >= 80.0%" in capsys.readouterr().out

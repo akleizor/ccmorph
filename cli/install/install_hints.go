@@ -51,23 +51,6 @@ func installOSIsDarwin(osName string) bool {
 	return strings.EqualFold(osName, "Darwin")
 }
 
-// installShellQuote is install.sh's _shq: bare when the directory needs no
-// quoting, otherwise one single-quoted shell word.
-func installShellQuote(s string) string {
-	if s == "" {
-		return "''"
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		safe := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
-			strings.IndexByte("_./:@%+=-", c) >= 0
-		if !safe {
-			return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-		}
-	}
-	return s
-}
-
 func installLegacyBlockHint(w io.Writer, ctx installHintContext) bool {
 	rcPath := installZshrcPath(ctx)
 	if !paths.IsFile(rcPath) {
@@ -125,7 +108,7 @@ func installCompletionHint(w io.Writer, ctx installHintContext) bool {
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "Tab completion for ccmorph is in %s.\n", compDir)
 	fmt.Fprintf(w, "  Add these two lines to %s yourself; Tab completes in the next zsh you start:\n", zshrc)
-	fmt.Fprintf(w, "  fpath=(%s $fpath)\n", installShellQuote(compDir))
+	fmt.Fprintf(w, "  fpath=(%s $fpath)\n", paths.ShellQuotePath(compDir))
 	fmt.Fprintln(w, "  autoload -Uz compinit && compinit")
 	return true
 }

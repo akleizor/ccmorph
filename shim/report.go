@@ -73,19 +73,6 @@ type taskVerdict struct {
 	when    time.Time
 }
 
-// rowsListed is the moment between the report's listing of the flat rows and
-// its opens of them. A variable so a test can stand where a concurrent move
-// does — link a flat row into its day folder, then remove the flat name —
-// and watch the report still count it (#537).
-var rowsListed = func() {}
-
-// flatRowsRead is the moment between the report's reads of the flat rows and
-// its listing of the day folders' contents. A variable so a test can stand
-// where a concurrent move does — a row already read under its flat name,
-// linked into its day folder, the flat name then removed — and watch the
-// report count it once, not twice (#537).
-var flatRowsRead = func() {}
-
 type reportOrder struct {
 	attempt int
 	when    time.Time
@@ -139,7 +126,7 @@ func report(days float64) error {
 		lo = time.Time{} // a task's earlier usage has no lower bound
 	}
 	rt := newReportTotals(since, now)
-	unreadable, err := readReportStore(filepath.Join(base, "usage"), lo, now, rt.readRow)
+	unreadable, err := rt.readStore(filepath.Join(base, "usage"), lo)
 	if err != nil {
 		return err
 	}
@@ -324,7 +311,7 @@ func rowServedModel(d *doc) string {
 	return "(unknown)"
 }
 
-func readReportStore(usageDir string, lo, now time.Time, readRow func([]byte, fileID)) ([]string, error) {
+func (rt *reportTotals) readStore(usageDir string, lo time.Time) ([]string, error) {
 	// The flat rows are listed and read before any day folder's contents are
 	// listed, and the order is the point: a move relocating a row links its
 	// day-folder name first and removes the flat name only after, so whichever
@@ -354,27 +341,33 @@ func readReportStore(usageDir string, lo, now time.Time, readRow func([]byte, fi
 		}
 		unreadable = append(unreadable, path+": "+err.Error())
 	}
-	flat := flatRowFiles(usageDir)
-	rowsListed()
-	// The flat rows are read first (the move's ordering above) but counted
-	// last: a response the store holds under both names counts by its day
-	// folder's copy, the copy quota's month read and share/usage-export count,
-	// so the three readers give one total whatever else this run skips (#654).
-	type flatRow struct {
-		data []byte
-		file fileID
-	}
-	var flatRows []flatRow
-	for _, path := range flat {
+	flatRows := readReportFlatRows(flatRowFiles(usageDir), noteUnreadable)
+	rt.readReportDays(usageDir, lo, noteUnreadable)
+	// The day copy wins when both names exist, matching quota and the export (#654).
+	rt.countReportFlatRows(flatRows)
+	return unreadable, nil
+}
+
+type reportFlatRow struct {
+	data []byte
+	file fileID
+}
+
+func readReportFlatRows(files []string, noteUnreadable func(string, error)) []reportFlatRow {
+	var rows []reportFlatRow
+	for _, path := range files {
 		data, file, err := readRowFile(path)
 		if err == nil {
-			flatRows = append(flatRows, flatRow{data, file})
+			rows = append(rows, reportFlatRow{data, file})
 		} else if !errors.Is(err, os.ErrNotExist) {
 			noteUnreadable(path, err)
 		}
 	}
-	flatRowsRead()
-	for _, name := range paths.DayNames(usageDir, lo.UTC().Format(paths.DayLayout), now.Format(paths.DayLayout)) {
+	return rows
+}
+
+func (rt *reportTotals) readReportDays(usageDir string, lo time.Time, noteUnreadable func(string, error)) {
+	for _, name := range paths.DayNames(usageDir, lo.UTC().Format(paths.DayLayout), rt.now.Format(paths.DayLayout)) {
 		rows, err := readUsageDayNotingUncached(filepath.Join(usageDir, name), noteUnreadable)
 		if err != nil {
 			// A day this run cannot read whole is named on stderr and skipped,
@@ -385,13 +378,15 @@ func readReportStore(usageDir string, lo, now time.Time, readRow func([]byte, fi
 			continue
 		}
 		for _, row := range rows {
-			readRow(row.Data, row.file)
+			rt.readRow(row.Data, row.file)
 		}
 	}
-	for _, row := range flatRows {
-		readRow(row.data, row.file)
+}
+
+func (rt *reportTotals) countReportFlatRows(rows []reportFlatRow) {
+	for _, row := range rows {
+		rt.readRow(row.data, row.file)
 	}
-	return unreadable, nil
 }
 
 func formatPct(part, whole int) string {

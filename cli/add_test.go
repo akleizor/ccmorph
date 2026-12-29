@@ -206,7 +206,7 @@ const handoffForwardDeadline = 60 * time.Second
 // forwarded signal can end this wait, and the deadline — the test's own
 // bound, in the zsh suite's hang-bound spirit — names the lost forward.
 func TestHandSignInSignalsReachTheChildNotTheParent(t *testing.T) {
-	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT} {
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT} {
 		t.Run(sig.String(), func(t *testing.T) {
 			cmd := exec.Command("sleep", "300")
 			if err := cmd.Start(); err != nil {

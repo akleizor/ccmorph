@@ -376,22 +376,6 @@ func TestInstallHintsCompletionBranches(t *testing.T) {
 	})
 
 	t.Run("shell quoting for spaces, single quotes and metacharacters", func(t *testing.T) {
-		cases := []struct{ in, want string }{
-			{"", "''"},
-			{"plain/path_1.2:3@4%5+6-7=8", "plain/path_1.2:3@4%5+6-7=8"},
-			{"with space", "'with space'"},
-			{"it's", `'it'\''s'`},
-			{"$HOME;rm -rf /", "'$HOME;rm -rf /'"},
-			{`a"b`, `'a"b'`},
-			{`a\b`, `'a\b'`},
-			{"~user", "'~user'"},
-		}
-		for _, tc := range cases {
-			if got := installShellQuote(tc.in); got != tc.want {
-				t.Errorf("installShellQuote(%q) = %q, want %q", tc.in, got, tc.want)
-			}
-		}
-
 		specialConfig := filepath.Join(base, "it's $dir; x")
 		specialComp := specialConfig + "/share/zsh/site-functions"
 		specialQuote := "'" + strings.ReplaceAll(specialComp, "'", `'\''`) + "'"

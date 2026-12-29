@@ -77,15 +77,11 @@ func (d *SharedDaemon) Release(endMarker, last func()) {
 func ArgvOf(pid int) ([]string, bool) { return argvOf(pid) }
 
 func LockFile(path string, how int) (*os.File, error) {
-	return OpenLockedFile(path, os.O_CREATE|os.O_RDWR, how)
+	return paths.OpenLockedFile(path, os.O_CREATE|os.O_RDWR, how)
 }
 
 func lockFileContext(ctx context.Context, path string, how int) (*os.File, error) {
 	return paths.OpenLockedFileContext(ctx, path, os.O_CREATE|os.O_RDWR, how)
-}
-
-func OpenLockedFile(path string, flags, how int) (*os.File, error) {
-	return paths.OpenLockedFile(path, flags, how)
 }
 
 // OthersHold is whether a session other than this one still holds the users

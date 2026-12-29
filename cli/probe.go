@@ -40,7 +40,7 @@ func (flow *contextProjector) probeVerb(args []string) int {
 		return code
 	}
 	opts.Only = only
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer stop()
 	restore := holdEnv(append(flow.env.handoff(), "CCMORPH_STATE_DIR="+flow.env.dir), []string{"MODEL_WINDOW_PROFILE_CONF"})
 	defer restore()

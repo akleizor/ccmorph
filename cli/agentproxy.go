@@ -267,16 +267,16 @@ func (h *agentHop) bashEnv(env []string, theirs string) (string, error) {
 func (h *agentHop) writeBashEnvLocked() (string, error) {
 	var b strings.Builder
 	if h.origin.bashEnvTheirs != "" {
-		fmt.Fprintf(&b, "[ -r %s ] && . %s\n", shellQuote(h.origin.bashEnvTheirs), shellQuote(h.origin.bashEnvTheirs))
+		fmt.Fprintf(&b, "[ -r %s ] && . %s\n", paths.ShellSingleQuote(h.origin.bashEnvTheirs), paths.ShellSingleQuote(h.origin.bashEnvTheirs))
 	}
 	backendEnv := profile.BackendEnv()
 	for _, k := range append(slices.Clone(sessionKeys), profile.ProxyExemptionEnv()...) {
 		if v, ok := envGet(h.origin.bashEnvBase, k); ok {
-			fmt.Fprintf(&b, "export %s=%s\n", k, shellQuote(v))
+			fmt.Fprintf(&b, "export %s=%s\n", k, paths.ShellSingleQuote(v))
 		} else if v, ok := os.LookupEnv(k); ok && k != agentproxy.DirEnv && !slices.Contains(backendEnv, k) {
 			// A backend key absent from the launch env is one `util claude-session`
 			// cleared before exec: the session never had the launcher's value.
-			fmt.Fprintf(&b, "export %s=%s\n", k, shellQuote(v))
+			fmt.Fprintf(&b, "export %s=%s\n", k, paths.ShellSingleQuote(v))
 		} else {
 			fmt.Fprintf(&b, "unset %s\n", k)
 		}
@@ -417,8 +417,6 @@ func (h *agentHop) startOriginWatch(l *adapterSession) {
 		}
 	}()
 }
-
-func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // stop ends the proxy and removes its run dir, and lets go of the provider
 // bridges and gateway adapters it joined: the last user out stops one.

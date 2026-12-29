@@ -121,6 +121,10 @@ func claudeOptionSpan(l *runtimeEnv, arity *map[string]string, args []string) in
 // are dropped here, the env is the answer a script reads; the launch prints
 // them where a person sees them.
 func (l *launchController) envVerb(args []string) int {
+	return l.runWithSignals(func() int { return l.envVerbBody(args) })
+}
+
+func (l *launchController) envVerbBody(args []string) int {
 	name := ""
 	if len(args) > 0 {
 		name = args[0]
@@ -152,6 +156,10 @@ func (l *launchController) envVerb(args []string) int {
 // the bridge under a live route. A hold that never lands refuses the route
 // outright rather than leave it unprotected.
 func (l *launchController) routeEnv(args []string) int {
+	return l.runWithSignals(func() int { return l.routeEnvBody(args) })
+}
+
+func (l *launchController) routeEnvBody(args []string) int {
 	name := ""
 	if len(args) > 0 {
 		name = args[0]
@@ -168,26 +176,46 @@ func (l *launchController) routeEnv(args []string) int {
 		return 1
 	}
 	if f["type"] != "provider" {
-		return l.envVerb(args)
+		return l.envVerbBody(args)
 	}
 	if !l.session.routes.providerStart(name) {
 		return 1
 	}
-	holder, held := l.session.routes.routeHold(filepath.Join(l.env.dir, "auth"), name)
-	if !held {
+	committed := false
+	holder := ""
+	users := bridge.BridgeFiles(filepath.Join(l.env.dir, "auth"), name)[2]
+	defer func() {
+		if committed {
+			return
+		}
+		if holder != "" {
+			util.EndRouteHold(holder, users)
+		}
 		l.session.routes.providerStop()
-		l.env.err("could not keep a hold on the bridge for '" + name + "'; the route was not started — try again")
+	}()
+	var held bool
+	holder, held = l.session.routes.routeHold(filepath.Join(l.env.dir, "auth"), name)
+	if !held {
+		if l.session.routes.prepCtx().Err() == nil {
+			l.env.err("could not keep a hold on the bridge for '" + name + "'; the route was not started — try again")
+		}
 		return 1
 	}
-	if l.envVerb(args) != 0 {
-		util.EndRouteHold(holder, bridge.BridgeFiles(filepath.Join(l.env.dir, "auth"), name)[2])
-		l.session.routes.providerStop()
+	env, ok := l.session.profileEnvironment(name, func(string) {})
+	if !ok || l.session.routes.prepCtx().Err() != nil {
 		return 1
+	}
+	if len(env) > 0 {
+		fmt.Println(strings.Join(env, "\n"))
 	}
 	p := l.session.routes.providerSnapshot()
 	fmt.Println("ANTHROPIC_BASE_URL=http://127.0.0.1:" + p.port)
 	fmt.Println("ANTHROPIC_API_KEY=" + p.key)
 	fmt.Println("CCMORPH_ROUTE_HANDLE=provider|" + p.pid + "|" + p.td + "|" + p.auth + "|" + holder)
+	if l.session.routes.prepCtx().Err() != nil {
+		return 1
+	}
+	committed = true
 	return 0
 }
 

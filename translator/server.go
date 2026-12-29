@@ -186,7 +186,7 @@ func Main(args []string, watch func(int) error) int {
 	snap, err := s.load()
 	if err == nil {
 		srv := http.Server{Addr: net.JoinHostPort(snap.cfg.Host, strconv.Itoa(snap.cfg.Port)), Handler: s, ReadHeaderTimeout: 10 * time.Second}
-		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
 		defer stop()
 		err = runHTTPServer(ctx, &srv)
 		if err == nil {

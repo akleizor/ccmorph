@@ -511,7 +511,7 @@ func renderUninstallRemoval(w io.Writer, plan *uninstallPlan) {
 	if len(plan.Rm) > 0 {
 		quoted := make([]string, len(plan.Rm))
 		for i, operand := range plan.Rm {
-			quoted[i] = installShellQuote(operand)
+			quoted[i] = paths.ShellQuotePath(operand)
 		}
 		fmt.Fprintf(w, "  rm -rf %s\n", strings.Join(quoted, " "))
 	}
@@ -522,9 +522,9 @@ func renderUninstallRemoval(w io.Writer, plan *uninstallPlan) {
 	for _, ref := range plan.preserve.CredentialRefs {
 		switch {
 		case !strings.HasPrefix(ref, "login."):
-			fmt.Fprintf(w, "  security delete-generic-password -s ccmorph -a %s\n", installShellQuote(ref))
+			fmt.Fprintf(w, "  security delete-generic-password -s ccmorph -a %s\n", paths.ShellQuotePath(ref))
 		case loginKeychain != "":
-			fmt.Fprintf(w, "  security delete-generic-password -s ccmorph -a %s %s\n", installShellQuote(ref), installShellQuote(loginKeychain))
+			fmt.Fprintf(w, "  security delete-generic-password -s ccmorph -a %s %s\n", paths.ShellQuotePath(ref), paths.ShellQuotePath(loginKeychain))
 		default:
 			fmt.Fprintf(w, "  In Keychain Access, remove service ccmorph, account %s, from the login keychain.\n", ref)
 		}

@@ -14,6 +14,7 @@ import (
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/util/daemonclient"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // fakeDaemonExec returns a POSIX sh snippet that delegates `ccmorph-core daemon`
@@ -47,7 +48,7 @@ func fakeDaemonExec(t *testing.T, stateDir string) string {
 			time.Sleep(10 * time.Millisecond)
 		}
 	})
-	return "if [ \"$1\" = daemon ]; then shift; printf '%s\\n' \"$$\" >> " + shellQuote(pidFile) + "; exec python3 " + shellQuote(script) + " \"$0\" " + shellQuote("ver:"+Version) + " \"$@\"; fi\n"
+	return "if [ \"$1\" = daemon ]; then shift; printf '%s\\n' \"$$\" >> " + paths.ShellSingleQuote(pidFile) + "; exec python3 " + paths.ShellSingleQuote(script) + " \"$0\" " + paths.ShellSingleQuote("ver:"+Version) + " \"$@\"; fi\n"
 }
 
 func readRecordedPIDs(path string) []int {

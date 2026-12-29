@@ -726,6 +726,46 @@ func TestOldDefaultChatCacheRowIsReclassified(t *testing.T) { // test_old_defaul
 	}
 }
 
+func TestWatchSignalsHandlesSIGQUIT(t *testing.T) {
+	if os.Getenv("ADAPTER_WATCH_SIGQUIT_HELPER") == "1" {
+		done := make(chan int, 1)
+		stop := watchSignals(func(code int) { done <- code })
+		defer stop()
+		fmt.Println("READY")
+		os.Exit(<-done)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestWatchSignalsHandlesSIGQUIT$")
+	cmd.Env = append(os.Environ(), "ADAPTER_WATCH_SIGQUIT_HELPER=1")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	buf := make([]byte, 6)
+	if _, err := io.ReadFull(stdout, buf); err != nil || string(buf) != "READY\n" {
+		t.Fatalf("watchSignals helper ready read = %q, err=%v", buf, err)
+	}
+	if err := cmd.Process.Signal(syscall.SIGQUIT); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("watchSignals helper exited non-zero on SIGQUIT: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+		t.Fatal("watchSignals helper did not exit on SIGQUIT")
+	}
+}
+
 func TestPreFixCacheIsDroppedPostFixKept(t *testing.T) { // test_old_versioned_anthropic_verdicts_are_rechecked_once
 	chat, failed := rowJSON(row("chat")), rowJSON(row("unusable"))
 	chat["model"], failed["model"], failed["status"] = "chat-model", "failed-model", 404

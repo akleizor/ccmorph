@@ -116,39 +116,44 @@ exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
 }
 
 func TestHostsMainSignal(t *testing.T) {
-	s := launcherTestSession(t)
-	var output bytes.Buffer
-	if code := HostsMain([]string{"--help"}, "", &output, io.Discard); code != 0 || !strings.Contains(output.String(), "usage: ccmorph-rc-hosts") {
-		t.Fatalf("help exit %d: %s", code, &output)
+	var helpOut bytes.Buffer
+	if code := HostsMain([]string{"--help"}, "", &helpOut, io.Discard); code != 0 || !strings.Contains(helpOut.String(), "usage: ccmorph-rc-hosts") {
+		t.Fatalf("help exit %d: %s", code, &helpOut)
 	}
-	ctx, stop := context.WithTimeout(t.Context(), edgeReadyTimeout)
-	defer stop()
-	cmd := exec.CommandContext(ctx, s.rt.CorePath, "-test.run", "^TestNativeHostsChild$", "--", "supervisor", "--config", filepath.Join(t.TempDir(), "rc-hosts"))
-	cmd.Stdout, cmd.Stderr = &output, &output
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	t.Cleanup(func() { _ = cmd.Process.Kill() })
-	path := filepath.Join(s.bridge, "hosted.json")
-	waitHostsCondition(t, func() bool {
-		r, err := ReadStateRecord[HostedRecord](path)
-		return err == nil && r.Supervisor.Value.PID.Value == cmd.Process.Pid
-	})
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("supervisor SIGTERM: %v (%s)", err, &output)
-		}
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("hosted file remained after SIGTERM: %v", err)
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT} {
+		t.Run(sig.String(), func(t *testing.T) {
+			s := launcherTestSession(t)
+			var output bytes.Buffer
+			ctx, stop := context.WithTimeout(t.Context(), edgeReadyTimeout)
+			defer stop()
+			cmd := exec.CommandContext(ctx, s.rt.CorePath, "-test.run", "^TestNativeHostsChild$", "--", "supervisor", "--config", filepath.Join(t.TempDir(), "rc-hosts"))
+			cmd.Stdout, cmd.Stderr = &output, &output
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			t.Cleanup(func() { _ = cmd.Process.Kill() })
+			path := filepath.Join(s.bridge, "hosted.json")
+			waitHostsCondition(t, func() bool {
+				r, err := ReadStateRecord[HostedRecord](path)
+				return err == nil && r.Supervisor.Value.PID.Value == cmd.Process.Pid
+			})
+			if err := cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("supervisor %v: %v (%s)", sig, err, &output)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("hosted file remained after %v: %v", sig, err)
+			}
+		})
 	}
 }
 

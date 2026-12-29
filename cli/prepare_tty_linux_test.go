@@ -14,6 +14,7 @@ import (
 	"unsafe"
 
 	"github.com/akleizor/ccmorph/cli/ui"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 const (
@@ -149,8 +150,8 @@ func TestPrepareCmdTerminalInputChild(t *testing.T) {
 	prepareGrace = 100 * time.Millisecond
 	started := filepath.Join(dir, "started")
 	answer := filepath.Join(dir, "answer")
-	hook := "touch " + shellQuote(started) +
-		"; IFS= read -r answer; printf '%s' \"$answer\" > " + shellQuote(answer)
+	hook := "touch " + paths.ShellSingleQuote(started) +
+		"; IFS= read -r answer; printf '%s' \"$answer\" > " + paths.ShellSingleQuote(answer)
 	conf := "type=sub\nemail=a\nprepare_cmd=" + hook + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "tty.conf"), []byte(conf), 0o600); err != nil {
 		t.Fatal(err)

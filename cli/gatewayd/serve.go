@@ -164,15 +164,15 @@ func serveIO(serverCfg ServerConfig, args []string, stdout, stderr io.Writer, st
 	}
 	defer gw.Close()
 
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	defer signal.Stop(sig)
+
 	if err := ds.StartControl(); err != nil {
 		logf("ccmorph: serve: control socket disabled (%v)", err)
 	}
 
 	fmt.Fprintf(stdout, "READY pid=%d addr=%s\n", os.Getpid(), gw.Addr())
-
-	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
-	defer signal.Stop(sig)
 
 	watchStop := make(chan struct{})
 	defer close(watchStop)

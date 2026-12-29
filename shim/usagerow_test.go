@@ -111,16 +111,7 @@ func TestRecordTranscriptWritesOneRowPerAssistantMessage(t *testing.T) {
 	for _, raw := range all {
 		row := decodeRow(t, raw)
 		byID[row["response_id"].(string)] = row
-		if row["profile"] != "sub" || row["served_model"] != "claude-opus-5-5" || row["complete"] != true {
-			t.Fatalf("%v", row)
-		}
-		usage := row["usage"].(map[string]any)
-		if _, billed := usage["cost"]; billed {
-			t.Fatalf("a subscription bills nothing per token: %v", usage)
-		}
-		if usage["estimated_cost"] == nil {
-			t.Fatalf("every class the provider prices must be estimated: %v", usage)
-		}
+		assertSubscriptionRow(t, row)
 	}
 	first := byID["msg_1"]
 	if first == nil || first["timestamp"] != "2026-11-05T10:00:00.500000+00:00" {
@@ -141,6 +132,20 @@ func TestRecordTranscriptWritesOneRowPerAssistantMessage(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, "2026-11-05", rowFileName(id))); err != nil {
 			t.Fatalf("the row for %s is not in its day folder: %v", id, err)
 		}
+	}
+}
+
+func assertSubscriptionRow(t *testing.T, row map[string]any) {
+	t.Helper()
+	if row["profile"] != "sub" || row["served_model"] != "claude-opus-5-5" || row["complete"] != true {
+		t.Fatalf("%v", row)
+	}
+	usage := row["usage"].(map[string]any)
+	if _, billed := usage["cost"]; billed {
+		t.Fatalf("a subscription bills nothing per token: %v", usage)
+	}
+	if usage["estimated_cost"] == nil {
+		t.Fatalf("every class the provider prices must be estimated: %v", usage)
 	}
 }
 
@@ -609,83 +614,72 @@ func TestAResponseInBothStoresIsCountedOnce(t *testing.T) {
 	}
 }
 
-// A row a concurrent move relocates between the report's listing and its opens
-// — the link into the day folder, then the flat name's remove, as the
-// background move every adapter start runs does — still reaches the totals:
-// the flat rows are read before the day folders are listed, so one of the two
-// reads holds the row (#537).
-func TestAReportCountsARowAMoveRelocatesAfterItsListing(t *testing.T) {
-	dir := stateHome(t)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	stamp := now.Add(-30 * time.Minute).Format(time.RFC3339Nano)
-	flat := filepath.Join(dir, "resp_1.json")
-	body := `{"response_id":"resp_1","served_model":"sonnet-x","timestamp":"` + stamp +
-		`","usage":{"input_tokens":5,"cost":7},"complete":true}`
-	if err := os.WriteFile(flat, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// The move's relocation lands between the listing and the opens: the
-	// day-folder name is linked, then the flat name removed.
-	day := filepath.Join(dir, now.Format("2006-01-02"), "resp_1.json")
-	old := rowsListed
-	rowsListed = func() {
-		if err := os.MkdirAll(filepath.Dir(day), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Link(flat, day); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Remove(flat); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Cleanup(func() { rowsListed = old })
-	if out := reportOutput(t, 1); !strings.Contains(out, "total spend $7.00") {
-		t.Fatalf("kind 58: a row a concurrent move relocated between the listing and the opens was lost (observed %q, want total spend $7.00): the report listed both stores' names in one snapshot and opened those paths afterwards, so a flat row whose day link landed after the listing and whose flat name the move then removed was read from neither name; repair: read the flat rows before listing the day folders, so whichever moment between the two reads the move lands in, one of the reads holds the row", out)
+// A move after the flat listing but before the flat open leaves the row
+// available under its day name (#537).
+func TestAReportDoesNotLoseARowAMoveRelocates(t *testing.T) {
+	dir, flat, day, rt := reportRelocationFixture(t, `"response_id":"resp_1",`)
+	files := flatRowFiles(dir)
+	relocateReportRow(t, flat, day)
+	rows := readReportFlatRows(files, rejectUnreadableReportRow(t))
+	rt.readReportDays(dir, rt.since, rejectUnreadableReportRow(t))
+	rt.countReportFlatRows(rows)
+	if rt.total != 7 {
+		t.Fatalf("total spend $%.2f after move between listing and open, want $7.00 (#537)", rt.total)
 	}
 }
 
-// A row a concurrent move relocates after the report has read it — the link
-// into the day folder, then the flat name's remove, landing between the flat
-// reads and the day folders' listing, as the background move every adapter
-// start runs does — is one response, not two: the flat read counted it and the
-// day listing holds it again, and a row with no response id is named by the
-// file it was read from, the move's two names being hardlinks to one file, so
-// the two reads count it once (#537).
+// A move after the flat open makes both reads see the id-less row. The two
+// names are hardlinks to the same file, so the report counts it once (#537).
 func TestAReportCountsOnceARowAMoveRelocatesAfterItsRead(t *testing.T) {
-	dir := stateHome(t)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
+	dir, flat, day, rt := reportRelocationFixture(t, "")
+	noteUnreadable := rejectUnreadableReportRow(t)
+	rows := readReportFlatRows(flatRowFiles(dir), noteUnreadable)
+	if len(rows) != 1 {
+		t.Fatalf("read %d flat rows before move, want 1", len(rows))
 	}
-	now := time.Now().UTC()
+	relocateReportRow(t, flat, day)
+	rt.readReportDays(dir, rt.since, noteUnreadable)
+	if rt.total != 7 {
+		t.Fatalf("total spend $%.2f from the day copy, want $7.00", rt.total)
+	}
+	rt.countReportFlatRows(rows)
+	if rt.total != 7 {
+		t.Fatalf("total spend $%.2f after reading both names, want $7.00 (#537)", rt.total)
+	}
+}
+
+func reportRelocationFixture(t *testing.T, responseIDField string) (dir, flat, day string, rt *reportTotals) {
+	t.Helper()
+	dir = t.TempDir()
+	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
 	stamp := now.Add(-30 * time.Minute).Format(time.RFC3339Nano)
-	flat := filepath.Join(dir, "resp_1.json")
-	body := `{"served_model":"sonnet-x","timestamp":"` + stamp +
+	flat = filepath.Join(dir, "resp_1.json")
+	day = filepath.Join(dir, now.Format("2006-01-02"), "resp_1.json")
+	body := `{` + responseIDField + `"served_model":"sonnet-x","timestamp":"` + stamp +
 		`","usage":{"input_tokens":5,"cost":7},"complete":true}`
 	if err := os.WriteFile(flat, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// The move's relocation lands after the flat reads: the row was counted
-	// from its flat name, the day-folder name is linked, the flat name removed.
-	day := filepath.Join(dir, now.Format("2006-01-02"), "resp_1.json")
-	old := flatRowsRead
-	flatRowsRead = func() {
-		if err := os.MkdirAll(filepath.Dir(day), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Link(flat, day); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Remove(flat); err != nil {
-			t.Fatal(err)
-		}
+	return dir, flat, day, newReportTotals(now.Add(-24*time.Hour), now)
+}
+
+func relocateReportRow(t *testing.T, flat, day string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(day), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { flatRowsRead = old })
-	if out := reportOutput(t, 1); !strings.Contains(out, "total spend $7.00") {
-		t.Fatalf("kind 58: a row a concurrent move relocated after its read was not counted exactly once (observed %q, want total spend $7.00): the flat read counted it and the move's day link then exposed the same id-less row under a second name, so a reader keyed by name counts it twice; repair: name an id-less row by the file it was read from — the move's two names are hardlinks to one file — so the two reads count it once", out)
+	if err := os.Link(flat, day); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(flat); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func rejectUnreadableReportRow(t *testing.T) func(string, error) {
+	return func(path string, err error) {
+		t.Helper()
+		t.Fatalf("unexpected unreadable report row %s: %v", path, err)
 	}
 }
 

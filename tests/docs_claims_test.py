@@ -161,6 +161,21 @@ def test_architecture_names_only_scripts_that_exist_issue_69():
 
 
 
+def test_architecture_names_the_daemon_startup_lock():
+    source = (ROOT / "util/daemonclient/daemonclient.go").read_text(encoding="utf-8")
+    lock = re.search(
+        r"^func DaemonLockPath\([^\n]*\) string \{\s*"
+        r'return filepath\.Join\(DaemonRunDir\(stateDir\),\s*"([^"/]+)"\)\s*\}',
+        source, re.M,
+    )
+    assert lock, "Could not extract the startup lock filename from DaemonLockPath"
+    expected = f"`<state>/run/{lock.group(1)}`"
+    architecture = ARCHITECTURE.read_text(encoding="utf-8")
+    row = re.search(r"^\| Gateway adapter daemon \(socket, lock, log\) \|.*$", architecture, re.M)
+    assert row and expected in row.group(), (
+        f"ARCHITECTURE.md's gateway daemon row must name the startup lock as {expected}")
+
+
 def test_security_tells_one_credential_storage_story_issue_262():
     """#262: SECURITY.md's table said the macOS key and token move to the login
     keychain while a later section denied any keychain integration — a reader

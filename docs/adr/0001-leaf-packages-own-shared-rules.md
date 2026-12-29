@@ -21,7 +21,9 @@ A rule that more than one package compares has its one definition in a leaf
 package, which imports only the standard library or other leaves. Its callers
 name the leaf; `util` does not re-export it.
 
-- `util/paths`: file system layout, path predicates, atomic writes, locks.
+- `util/paths`: file system layout, path predicates, atomic writes, file locks
+  (`FlockFile`, `FlockContext`, `OpenLockedFile`, `OpenLockedFileContext`), and
+  POSIX shell quoting (`ShellQuote`).
 - `util/modelid`: model-id spellings: the tier words, the `[1m]` window
   marker (`WindowMarker`, `TrimWindowMarker`, `HasWindowMarker`), and the
   tier env key (`TierEnvKey`). These are two marker rules with different
@@ -56,7 +58,8 @@ reach each other's copy. It must take those callers in the same change.
   `TestArchLintGrantsAreMinimal`) enforces the exact import-tier graph and
   fails if any component declares an unused dependency grant.
 - Go AST single-owner guards in `cmd/ccmorph-core/arch_guards_test.go`
-  (`TestLivenessProbeSingleOwner`, `TestClaudeHomeSingleOwner`,
+  (`TestLivenessProbeSingleOwner`, `TestFlockSingleOwner`,
+  `TestShellQuoteSingleOwner`, `TestClaudeHomeSingleOwner`,
   `TestSettingsFileNamesSingleOwner`, `TestWindowMarkerSingleOwner`) and
   `util/psgrace_guard_test.go` (`TestPsGraceIsDecidedOnlyInPsOutput`) prevent
   copies of leaf rules from returning outside their owning package.

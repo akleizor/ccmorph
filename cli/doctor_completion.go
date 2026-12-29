@@ -24,7 +24,7 @@ import (
 // both lines (GH-971): a backslash before each byte zsh would read as syntax.
 // A letter, digit, byte >= 0x80 or one of ! % + , - . / : @ _ is bare, and so
 // is = or ~ unless it comes first. A control byte has no backslash spelling
-// (zsh prints $'...'), so that path falls back to shellWord's.
+// (zsh prints $'...'), so that path falls back to single-quote spelling.
 func zshQuote(s string) string {
 	if s == "" {
 		return "''"
@@ -34,7 +34,7 @@ func zshQuote(s string) string {
 		c := s[i]
 		switch {
 		case c < 0x20 || c == 0x7f:
-			return shellWord(s)
+			return paths.ShellQuoteWord(s)
 		case zshBareByte(c):
 		case (c == '=' || c == '~') && i > 0:
 		default:
@@ -48,20 +48,6 @@ func zshQuote(s string) string {
 func zshBareByte(c byte) bool {
 	return c >= 0x80 || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
 		c >= '0' && c <= '9' || strings.IndexByte("!%+,-./:@_", c) >= 0
-}
-
-// shellWord spells s as one shell word: bare when it is plain, else in single quotes.
-func shellWord(s string) string {
-	plain := s != ""
-	for _, r := range s {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("/._-+,:@%=", r)) {
-			plain = false
-		}
-	}
-	if plain {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // completionProbeDeadline bounds the zsh the completion row starts; a shell
@@ -146,7 +132,7 @@ func (c zshCompletion) fpathWord() string {
 	if c.shown != "" {
 		return zshQuote(c.shown)
 	}
-	return shellWord(c.dir)
+	return paths.ShellQuoteWord(c.dir)
 }
 
 // completionSpelling is the installer's spelling of dir, or "" when the

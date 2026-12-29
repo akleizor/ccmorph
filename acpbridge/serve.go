@@ -73,7 +73,7 @@ func (s *Server) Serve(args []string) int {
 		fmt.Fprintln(os.Stderr, name+":", err)
 		return 1
 	}
-	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
 	defer stop()
 	fmt.Printf("PORT=%d\n", ln.Addr().(*net.TCPAddr).Port)
 

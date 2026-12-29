@@ -2,10 +2,13 @@ package util
 
 import (
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -57,5 +60,48 @@ func TestSharedDaemonReleaseLocks(t *testing.T) {
 	}
 	if !errors.Is(lastUsersErr, syscall.EWOULDBLOCK) {
 		t.Fatalf("users probe during release last = %v, want EWOULDBLOCK", lastUsersErr)
+	}
+}
+
+func TestRouteHoldSIGQUITExitsCleanlyAndReleasesLock(t *testing.T) {
+	if p := os.Getenv("CCMORPH_ROUTE_HOLD_HELPER"); p != "" {
+		os.Exit(routeHold([]string{p}, nil, os.Stdout, os.Stderr))
+	}
+	usersPath := filepath.Join(t.TempDir(), "prov.users")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRouteHoldSIGQUITExitsCleanlyAndReleasesLock$")
+	cmd.Env = append(os.Environ(), "CCMORPH_ROUTE_HOLD_HELPER="+usersPath)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	one := make([]byte, 1)
+	if _, err := io.ReadFull(stdout, one); err != nil || one[0] != '1' {
+		t.Fatalf("route-hold readiness read = %q, err=%v", one, err)
+	}
+	if err := probeFlock(usersPath, syscall.LOCK_EX); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("users lock while route-hold alive = %v, want EWOULDBLOCK", err)
+	}
+	if err := cmd.Process.Signal(syscall.SIGQUIT); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("route-hold exited non-zero on SIGQUIT: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+		t.Fatal("route-hold did not exit on SIGQUIT")
+	}
+	if err := probeFlock(usersPath, syscall.LOCK_EX); err != nil {
+		t.Fatalf("users lock still held after route-hold SIGQUIT: %v", err)
 	}
 }

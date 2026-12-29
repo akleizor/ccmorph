@@ -61,26 +61,9 @@ func Repair(err error, name string) string {
 // would rewrite it.
 func rmHint(name string) string {
 	if strings.HasPrefix(name, "-") {
-		return "ccmorph rm -- " + ShellWord(name)
+		return "ccmorph rm -- " + paths.ShellQuoteZshWord(name)
 	}
-	return "ccmorph rm " + ShellWord(name)
-}
-
-// shellSafeWord is a word a shell runs literally: no glob, quote or separator
-// rune needs quoting for it.
-var shellSafeWord = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
-
-// ShellWord is a word as a printed command should carry it (GH-915): a word a
-// shell runs literally stays bare — every name the validator accepts is one —
-// and anything else is single-quoted so the line a listing prints can be
-// pasted back into bash or zsh unchanged. A leading `=` is quoted even though
-// the rune is safe elsewhere: zsh expands an unquoted `=word` to the command's
-// path, so `ccmorph rm =ls` would reach ccmorph as `/usr/bin/ls`.
-func ShellWord(s string) string {
-	if s != "" && s[0] != '=' && shellSafeWord.MatchString(s) {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	return "ccmorph rm " + paths.ShellQuoteZshWord(name)
 }
 
 // OwnStateName reports whether name can spell private state of its own: a

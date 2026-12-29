@@ -10,15 +10,37 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import signal
 import subprocess
 import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 COV_RE = re.compile(
     r"^(?:ok\s+(\S+)\s+\S+\s+coverage:\s+([0-9]+(?:\.[0-9]+)?)"
     r"|(\S+)\s+coverage:\s+0\.0)% of statements\s*$"
 )
+COVDATA_RE = re.compile(r"^\s*(\S+)\s+coverage:\s+([0-9]+(?:\.[0-9]+)?)% of statements\s*$")
 NO_STMTS_RE = re.compile(r"^ok\s+(\S+)\s+\S+\s+coverage:\s+\[no statements\]")
 NO_TESTS_RE = re.compile(r"^\?\s+(\S+)\s+\[no test files\]")
+SHARDED_REL_PKGS = ("cli",)
+DEFAULT_SHARDS = 8
+
+
+def _reset_signals() -> None:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+
+
+def _run(cmd: list[str], cwd: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        preexec_fn=_reset_signals,
+    )
 
 
 def _list_packages(root: str) -> list[str]:
@@ -70,6 +92,57 @@ def evaluate_output(
     return len(measured), sorted(missing), below
 
 
+def _sharded_rel(pkg: str, root: str) -> str | None:
+    for rel in SHARDED_REL_PKGS:
+        if pkg.endswith(f"/{rel}") and os.path.isdir(os.path.join(root, rel)):
+            return rel
+    return None
+
+
+def _run_sharded_coverage(root: str, pkg: str, rel: str, shards: int) -> tuple[int, str]:
+    with tempfile.TemporaryDirectory(prefix=f"ccmorph-cov-{rel}.") as tmp:
+        binary = os.path.join(tmp, f"{rel}.test")
+        pkg_dir = os.path.join(root, rel)
+        build = _run(["go", "test", "-c", "-cover", f"./{rel}", "-o", binary], root)
+        if build.returncode != 0:
+            return build.returncode, build.stdout
+        listed = _run([binary, "-test.list", "^Test"], pkg_dir)
+        if listed.returncode != 0:
+            return listed.returncode, listed.stdout
+        tests = [line.strip() for line in listed.stdout.splitlines() if line.strip().startswith("Test")]
+        if not tests:
+            return 0, f"{pkg}\t\tcoverage: 0.0% of statements\n"
+        buckets = [tests[i::shards] for i in range(shards)]
+        buckets = [b for b in buckets if b]
+        covdirs: list[str] = []
+        with ThreadPoolExecutor(max_workers=len(buckets)) as pool:
+            futs = []
+            for idx, bucket in enumerate(buckets):
+                covdir = os.path.join(tmp, f"cov-{idx}")
+                os.mkdir(covdir)
+                covdirs.append(covdir)
+                pattern = "^(" + "|".join(re.escape(name) for name in bucket) + ")$"
+                futs.append(
+                    pool.submit(
+                        _run,
+                        [binary, "-test.timeout=10m", f"-test.run={pattern}", f"-test.gocoverdir={covdir}"],
+                        pkg_dir,
+                    )
+                )
+            for fut in futs:
+                res = fut.result()
+                if res.returncode != 0:
+                    return res.returncode, res.stdout
+        merged = _run(["go", "tool", "covdata", "percent", f"-i={','.join(covdirs)}"], root)
+        if merged.returncode != 0:
+            return merged.returncode, merged.stdout
+        for line in merged.stdout.splitlines():
+            m = COVDATA_RE.match(line)
+            if m and m.group(1) == pkg:
+                return 0, f"ok\t{pkg}\t0.00s\tcoverage: {m.group(2)}% of statements\n"
+        return 0, merged.stdout
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Check per-package Go statement coverage floor.")
     parser.add_argument("--floor", type=float, default=80.0, help="Minimum coverage percentage per package (default: 80.0)")
@@ -81,18 +154,40 @@ def main(argv: list[str]) -> int:
         print("check-coverage: no Go packages found", file=sys.stderr)
         return 1
 
-    proc = subprocess.run(
-        ["go", "test", "-cover", *pkgs],
-        cwd=root,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    if proc.returncode != 0:
-        sys.stdout.write(proc.stdout)
-        return proc.returncode
+    shards = max(1, int(os.environ.get("CCMORPH_COVERAGE_SHARDS") or DEFAULT_SHARDS))
+    sharded = [(p, rel) for p in pkgs if shards > 1 and (rel := _sharded_rel(p, root)) is not None]
+    sharded_set = {p for p, _ in sharded}
+    direct_pkgs = [p for p in pkgs if p not in sharded_set]
 
-    measured, missing, below = evaluate_output(proc.stdout, args.floor, pkgs)
+    outputs: list[str] = []
+    if not sharded:
+        proc = subprocess.run(
+            ["go", "test", "-cover", *direct_pkgs],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if proc.returncode != 0:
+            sys.stdout.write(proc.stdout)
+            return proc.returncode
+        outputs.append(proc.stdout)
+    else:
+        with ThreadPoolExecutor(max_workers=len(sharded) + (1 if direct_pkgs else 0)) as pool:
+            futs = [pool.submit(_run_sharded_coverage, root, p, rel, shards) for p, rel in sharded]
+            if direct_pkgs:
+                def _run_direct() -> tuple[int, str]:
+                    res = _run(["go", "test", "-p", "8", "-cover", *direct_pkgs], root)
+                    return res.returncode, res.stdout
+                futs.append(pool.submit(_run_direct))
+            for fut in futs:
+                rc, out = fut.result()
+                if rc != 0:
+                    sys.stdout.write(out)
+                    return rc
+                outputs.append(out)
+
+    measured, missing, below = evaluate_output("\n".join(outputs), args.floor, pkgs)
 
     if missing or below:
         for pkg in missing:

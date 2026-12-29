@@ -84,7 +84,7 @@ func UsageRowMain(args []string, stdin io.Reader) int {
 		HookEventName  string `json:"hook_event_name"`
 	}
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
 	defer signal.Stop(sigCh)
 
 	ctx, cancel := context.WithCancel(context.Background())
