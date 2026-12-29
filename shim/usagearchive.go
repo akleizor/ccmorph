@@ -351,7 +351,7 @@ type ReceiptNotes struct {
 // its read is the store's own relocation, skipped without a word. The error is
 // a surface the window cannot be read without: the store's listing, a day
 // folder that cannot be listed and searched — unless its hash-verified archive
-// answers the day alone, as quota's archivedDayRows lets it — or an archive
+// answers the day alone — or an archive
 // that does not verify. quota answers from it when its cached read could not
 // see every receipt, so a month with an unreadable receipt is the total the
 // report and the export give (#654). The caller holds the store's shared lock.

@@ -159,7 +159,7 @@ func uninstallRepairPlugins(ctx *uninstallContext) {
 		claudeHomes = append(claudeHomes, native)
 	}
 	roots := []string{ctx.stateRoot, ctx.stateResolved}
-	if !ctx.hostConfigOutsideSandbox() {
+	if !ctx.hostConfigOutsideSandbox() || ctx.configResolved == ctx.stateResolved {
 		roots = append(roots, ctx.configRoot, ctx.configResolved)
 	}
 	seen := map[string]bool{}

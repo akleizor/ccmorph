@@ -248,7 +248,7 @@ func TestAnOlderHeldSnapshotNeverLandsOverATake(t *testing.T) {
 		}
 	}
 	took := make(chan struct{})
-	go func() { e.Take("gw"); close(took) }()
+	go func() { e.handoffs.take(e, "gw"); close(took) }()
 	h.mu.Unlock()
 	if err := <-first; err != nil {
 		t.Fatal(err)
@@ -275,7 +275,7 @@ func TestAShutdownWaitsForATakeAndLeavesNothingBehind(t *testing.T) {
 		return "http://127.0.0.1:54505", &stubDaemonLease{}, nil
 	}
 	took, stopped := make(chan struct{}), make(chan struct{})
-	go func() { e.Take("gw"); close(took) }()
+	go func() { e.handoffs.take(e, "gw"); close(took) }()
 	ctx := <-moved
 	pendingFiles, pendingErr := filepath.Glob(filepath.Join(bridge, "taken.*"))
 	go func() { e.Stop(); e.ForgetHeld(); close(stopped) }()
@@ -294,7 +294,7 @@ func TestAShutdownWaitsForATakeAndLeavesNothingBehind(t *testing.T) {
 	none(t, bridge, "taken.*")
 	none(t, bridge, "held.*")
 	write(t, filepath.Join(bridge, "switch-oli.json"), handoff("http://127.0.0.1:54506", "k", "h2", 500, "start-500"))
-	e.Take("oli")
+	e.handoffs.take(e, "oli")
 	e.PublishHeld()
 	none(t, bridge, "held.*")
 	if _, err := os.Stat(filepath.Join(bridge, "switch-oli.json")); err != nil {

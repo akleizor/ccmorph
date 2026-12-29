@@ -63,7 +63,7 @@ var (
 	parentPoll    = 2 * time.Second
 )
 
-// timeoutEnv applies the adapter's error policy to util.EnvSeconds: an
+// timeoutEnv applies the adapter's error policy to wire.EnvSeconds: an
 // unusable timeout keeps the documented default rather than stopping a launch.
 // Parsing and the range check belong to that owner (#770).
 func timeoutEnv(name string, def float64) time.Duration {

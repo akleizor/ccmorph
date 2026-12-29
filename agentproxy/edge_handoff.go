@@ -281,7 +281,7 @@ func (h *edgeHandoff) endpoint(e *Edge, profile string) (endpoint, bool) {
 	return ep, ok
 }
 
-// Take takes profile's handoff if one waits for this proxy: the file is
+// take takes profile's handoff if one waits for this proxy: the file is
 // renamed to taken.<pid>.<start tag>.<profile>.json, and what this proxy
 // records, holds and removes is the one publication it moved (a publication
 // replacing the handoff atomically between the look and the move is the one
@@ -292,10 +292,6 @@ func (h *edgeHandoff) endpoint(e *Edge, profile string) (endpoint, bool) {
 // is removed with no record, whichever edge it claims, so its key is not
 // re-polled every half second; one moved and found to be another edge's is
 // put back unless a newer stands there.
-func (e *Edge) Take(profile string) {
-	e.handoffs.take(e, profile)
-}
-
 func (h *edgeHandoff) take(e *Edge, profile string) {
 	if e.Inference == "" {
 		return

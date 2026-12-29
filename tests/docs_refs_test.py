@@ -714,19 +714,55 @@ Wrong file: `Statusline.UnwireStatusline` in `util/pkg/symbols_test.go`."""
     ]
 
 
-def test_go_comments_cite_only_existing_go_files():
-    """Go line comments naming a repo `<dir>/.../<file>.go` path must stay live."""
-    top_dirs = sorted(p.name for p in ROOT.iterdir() if p.is_dir() and not p.name.startswith("."))
-    pat = re.compile(r"\b((?:" + "|".join(re.escape(d) for d in top_dirs) + r")/[A-Za-z0-9_./-]+\.go)\b")
-    raw_go = _git_files(ROOT, "--cached", "--others", "--exclude-standard", "--", "*.go").stdout.splitlines()
+def _scan_go_comment_refs(root, rel_files, symbols):
+    """Scan Go line comments for stale `<dir>/.../<file>.go` paths and `<pkg>.<Symbol>` names."""
+    top_dirs = sorted(p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
+    file_pat = re.compile(r"\b((?:" + "|".join(re.escape(d) for d in top_dirs) + r")/[A-Za-z0-9_./-]+\.go)\b") if top_dirs else None
+    pkg_names = sorted(symbols.packages)
+    sym_pat = re.compile(r"\b(" + "|".join(re.escape(p) for p in pkg_names) + r")\.([A-Z][A-Za-z0-9_]*)\b") if pkg_names else None
     findings = []
-    for rel in sorted({p for p in raw_go if (ROOT / p).is_file()}):
-        for lineno, line in enumerate((ROOT / rel).read_text(encoding="utf-8").splitlines(), 1):
+    for rel in rel_files:
+        if rel.startswith("cmd/testdata/"):
+            continue
+        for lineno, line in enumerate((root / rel).read_text(encoding="utf-8").splitlines(), 1):
             idx = line.find("//")
             if idx < 0:
                 continue
-            for m in pat.finditer(line[idx:]):
-                ref = m.group(1)
-                if not (ROOT / ref).is_file():
-                    findings.append(f"{rel}:{lineno}: missing Go file `{ref}`")
-    assert not findings, "stale Go file comment references found:\n  " + "\n  ".join(findings)
+            comment = line[idx:]
+            if file_pat:
+                for m in file_pat.finditer(comment):
+                    ref = m.group(1)
+                    if not (root / ref).is_file():
+                        findings.append(f"{rel}:{lineno}: missing Go file `{ref}`")
+            if sym_pat:
+                for m in sym_pat.finditer(comment):
+                    pkg, sym = m.group(1), m.group(2)
+                    if sym not in symbols.packages.get(pkg, ()):
+                        findings.append(f"{rel}:{lineno}: missing Go symbol `{pkg}.{sym}`")
+    return findings
+
+
+def test_go_comments_cite_only_existing_go_files_and_symbols(tmp_path):
+    """Go line comments naming a repo `.go` file or `<pkg>.<Symbol>` must stay live."""
+    raw_go = _git_files(ROOT, "--cached", "--others", "--exclude-standard", "--", "*.go").stdout.splitlines()
+    live_go = sorted({p for p in raw_go if (ROOT / p).is_file()})
+    symbols = _index_go_symbols(ROOT, live_go, tmp_path)
+    assert symbols.packages, "failed to index live Go symbols"
+    findings = _scan_go_comment_refs(ROOT, live_go, symbols)
+    assert not findings, "stale Go comment references found:\n  " + "\n  ".join(findings)
+
+
+def test_go_comments_guard_self_test(tmp_path):
+    (tmp_path / "util/pkg").mkdir(parents=True)
+    (tmp_path / "util/pkg/live.go").write_text(
+        "package pkg\n"
+        "// Live file util/pkg/live.go and live symbol pkg.LiveFunc.\n"
+        "// Stale file util/pkg/gone.go and stale symbol pkg.GoneFunc.\n"
+        "func LiveFunc() {}\n",
+        encoding="utf-8",
+    )
+    symbols = _index_go_symbols(tmp_path, ["util/pkg/live.go"], tmp_path)
+    assert _scan_go_comment_refs(tmp_path, ["util/pkg/live.go"], symbols) == [
+        "util/pkg/live.go:3: missing Go file `util/pkg/gone.go`",
+        "util/pkg/live.go:3: missing Go symbol `pkg.GoneFunc`",
+    ]

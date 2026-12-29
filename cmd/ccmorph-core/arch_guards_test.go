@@ -3675,3 +3675,75 @@ func bad(lookup func(string) (string, error), env map[string]string, dyn string)
 }
 `, scanRawRootEnvReads, 7, 11, 13, 14, 15, 16, 17, 19, 20, 21, 23)
 }
+
+func scanUnusedExportedMethods(pkgs []typedBuildPkg) []string {
+	used := map[*types.Func]bool{}
+	for _, p := range pkgs {
+		for _, obj := range p.info.Uses {
+			if fn, ok := obj.(*types.Func); ok {
+				used[fn.Origin()] = true
+			}
+		}
+		for _, sel := range p.info.Selections {
+			if fn, ok := sel.Obj().(*types.Func); ok {
+				used[fn.Origin()] = true
+			}
+		}
+	}
+	ifaces := forwardingInterfaces(pkgs)
+	satisfiesIface := func(fn *types.Func) bool {
+		switch fn.Name() {
+		case "Error", "Unwrap", "Is", "As", "String", "GoString", "IsZero", "MarshalJSON", "UnmarshalJSON":
+			return true
+		}
+		recv := fn.Type().(*types.Signature).Recv().Type()
+		for _, iface := range ifaces[fn.Name()] {
+			if types.Implements(recv, iface) || types.Implements(types.NewPointer(recv), iface) {
+				return true
+			}
+		}
+		return false
+	}
+	var findings []string
+	for _, p := range pkgs {
+		if strings.Contains(p.pkg.Path(), "/cmd/testdata/") {
+			continue
+		}
+		for _, f := range p.files {
+			for _, decl := range f.Decls {
+				fd, ok := decl.(*ast.FuncDecl)
+				if !ok || fd.Recv == nil || !ast.IsExported(fd.Name.Name) {
+					continue
+				}
+				fn, ok := p.info.Defs[fd.Name].(*types.Func)
+				if !ok || used[fn] || satisfiesIface(fn) {
+					continue
+				}
+				findings = append(findings, p.fset.PositionFor(fd.Name.Pos(), false).String())
+			}
+		}
+	}
+	return findings
+}
+
+func TestNoTestOnlyExportedMethods(t *testing.T) {
+	t.Parallel()
+	builds, err := loadTypedBuilds(repoRoot(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range builds {
+		for _, finding := range scanUnusedExportedMethods(b.pkgs) {
+			t.Errorf("%s: exported method has no production caller: %s", b.label(), finding)
+		}
+	}
+	assertGuardFixture(t, "other/methods.go", `package sample
+type S struct{}
+func (S) Used() {}
+func (S) Error() string { return "" }
+func (S) DeadMethod() {}
+func entry() { S{}.Used() }
+`, func(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+		return scanUnusedExportedMethods([]typedBuildPkg{{fset: fset, files: files, pkg: pkg, info: info}})
+	}, 5)
+}

@@ -8,10 +8,9 @@ import (
 
 // Runtime is the per-invocation dependency surface for the optional RC
 // extension. One Runtime is built per RC invocation: it snapshots the logical
-// install paths and state/config/edges/logs roots, and carries the output
-// writers, clock and environment lookup future RC code uses instead of
-// process globals. The package has no init or mutable package state, so
-// ordinary ccmorph commands are unaffected.
+// install path and state/config/edges/logs roots, and carries the output
+// writers and clock RC code uses instead of process globals. The package has
+// no init or mutable package state, so ordinary ccmorph commands are unaffected.
 type Runtime struct {
 	Stdout io.Writer
 	Stderr io.Writer
@@ -49,7 +48,7 @@ func newRuntime(executable string, stdout, stderr io.Writer, getenv func(string)
 	if now == nil {
 		now = time.Now
 	}
-	corePath, err := ResolveCorePath(executable, getenv)
+	corePath, err := ResolveCorePath(executable)
 	if err != nil {
 		return nil, err
 	}

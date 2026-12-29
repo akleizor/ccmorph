@@ -108,7 +108,7 @@ func (flow *configFlow) configInputEnded() {
 
 // configAsk is one config prompt whose answer a stdin that ended cannot give.
 // A hidden answer's prompt closes its own line; a visible one is closed by
-// uiInput's EOF, so the message always stands alone under the question.
+// ui.Input's EOF, so the message always stands alone under the question.
 func (flow *configFlow) configAsk(prompt string, secret bool) (string, bool) {
 	answer, rc := ui.Input(prompt, secret)
 	if rc != 0 {

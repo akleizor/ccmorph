@@ -1407,16 +1407,91 @@ func TestUninstallGuardSeamFiltersCandidates(t *testing.T) {
 			t.Fatalf("box installed_plugins.json was not repaired:\n%s", got)
 		}
 
-		// When CCMORPH_STATE_DIR points at the host config root under CCMORPH_HOME,
-		// that root goes on rm, so native ~/.claude/plugins must be repaired too.
-		t.Setenv("CCMORPH_STATE_DIR", f.config)
-		ctx2, err := resolveUninstallContext(installArgs{osName: "Linux"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		uninstallRepairPlugins(ctx2)
-		if got := readInstallFile(t, filepath.Join(nativePlugins, "installed_plugins.json")); !strings.Contains(got, filepath.Join(nativePlugins, "cache", "p")) {
-			t.Fatalf("native installed_plugins.json was not repaired when host root is on rm:\n%s", got)
+		// Every layout where the host config root (or its symlink spelling) goes on
+		// rm under CCMORPH_HOME must also repair native ~/.claude/plugins.
+		for _, tc := range []struct {
+			name  string
+			setup func(t *testing.T) (nativePlugins, wantTarget string)
+		}{
+			{"CCMORPH_STATE_DIR points at host config", func(t *testing.T) (string, string) {
+				f := setup(t)
+				box := filepath.Join(f.base, "box")
+				np := filepath.Join(f.home, ".claude", "plugins")
+				uninstallGuardMkdir(t, filepath.Join(np, "cache", "p"), filepath.Join(f.config, "libexec"))
+				writeInstallFile(t, filepath.Join(f.config, "libexec", "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o755)
+				stale := filepath.Join(f.config, "profiles", "real", "plugins", "cache", "p")
+				writeInstallFile(t, filepath.Join(np, "installed_plugins.json"), `{"plugins":{"k":[{"installPath":"`+stale+`"}]}}`+"\n", 0o600)
+				t.Setenv("CCMORPH_HOME", box)
+				t.Setenv("CCMORPH_STATE_DIR", f.config)
+				return np, filepath.Join(np, "cache", "p")
+			}},
+			{"box/config symlink to host config", func(t *testing.T) (string, string) {
+				f := setup(t)
+				box := filepath.Join(f.base, "box")
+				np := filepath.Join(f.home, ".claude", "plugins")
+				uninstallGuardMkdir(t, filepath.Join(np, "cache", "p"), filepath.Join(f.config, "libexec"), box)
+				writeInstallFile(t, filepath.Join(f.config, "libexec", "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o755)
+				uninstallGuardSymlink(t, f.config, filepath.Join(box, "config"))
+				stale := filepath.Join(f.config, "profiles", "real", "plugins", "cache", "p")
+				writeInstallFile(t, filepath.Join(np, "installed_plugins.json"), `{"plugins":{"k":[{"installPath":"`+stale+`"}]}}`+"\n", 0o600)
+				t.Setenv("CCMORPH_HOME", box)
+				t.Setenv("CCMORPH_STATE_DIR", "")
+				return np, filepath.Join(np, "cache", "p")
+			}},
+			{"symlinked ~/.config parent and box/config symlink to host config", func(t *testing.T) (string, string) {
+				f := setup(t)
+				dotfilesCfg := filepath.Join(f.home, "dotfiles", "config", "ccmorph")
+				uninstallGuardMkdir(t, filepath.Join(dotfilesCfg, "libexec"))
+				writeInstallFile(t, filepath.Join(dotfilesCfg, "libexec", "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o755)
+				if err := os.RemoveAll(filepath.Join(f.home, ".config")); err != nil {
+					t.Fatal(err)
+				}
+				uninstallGuardSymlink(t, filepath.Join(f.home, "dotfiles", "config"), filepath.Join(f.home, ".config"))
+				box := filepath.Join(f.base, "box")
+				uninstallGuardMkdir(t, box)
+				uninstallGuardSymlink(t, filepath.Join(f.home, ".config", "ccmorph"), filepath.Join(box, "config"))
+				np := filepath.Join(f.home, ".claude", "plugins")
+				uninstallGuardMkdir(t, filepath.Join(np, "cache", "p"))
+				stale := filepath.Join(f.home, ".config", "ccmorph", "profiles", "work", "plugins", "cache", "p")
+				writeInstallFile(t, filepath.Join(np, "installed_plugins.json"), `{"plugins":{"k":[{"installPath":"`+stale+`"}]}}`+"\n", 0o600)
+				t.Setenv("CCMORPH_HOME", box)
+				t.Setenv("CCMORPH_STATE_DIR", "")
+				return np, filepath.Join(np, "cache", "p")
+			}},
+			{"CCMORPH_HOME equals HOME", func(t *testing.T) (string, string) {
+				f := setup(t)
+				np := filepath.Join(f.home, ".claude", "plugins")
+				uninstallGuardMkdir(t, filepath.Join(np, "cache", "p"), filepath.Join(f.config, "libexec"))
+				writeInstallFile(t, filepath.Join(f.config, "libexec", "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o755)
+				stale := filepath.Join(f.config, "profiles", "real", "plugins", "cache", "p")
+				writeInstallFile(t, filepath.Join(np, "installed_plugins.json"), `{"plugins":{"k":[{"installPath":"`+stale+`"}]}}`+"\n", 0o600)
+				t.Setenv("CCMORPH_HOME", f.home)
+				t.Setenv("CCMORPH_STATE_DIR", "")
+				return np, filepath.Join(np, "cache", "p")
+			}},
+			{"CCMORPH_HOME equals ~/.config", func(t *testing.T) (string, string) {
+				f := setup(t)
+				np := filepath.Join(f.home, ".claude", "plugins")
+				uninstallGuardMkdir(t, filepath.Join(np, "cache", "p"), filepath.Join(f.config, "libexec"))
+				writeInstallFile(t, filepath.Join(f.config, "libexec", "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o755)
+				stale := filepath.Join(f.config, "profiles", "real", "plugins", "cache", "p")
+				writeInstallFile(t, filepath.Join(np, "installed_plugins.json"), `{"plugins":{"k":[{"installPath":"`+stale+`"}]}}`+"\n", 0o600)
+				t.Setenv("CCMORPH_HOME", filepath.Join(f.home, ".config"))
+				t.Setenv("CCMORPH_STATE_DIR", "")
+				return np, filepath.Join(np, "cache", "p")
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				np, want := tc.setup(t)
+				ctx, err := resolveUninstallContext(installArgs{osName: "Linux"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				uninstallRepairPlugins(ctx)
+				if got := readInstallFile(t, filepath.Join(np, "installed_plugins.json")); !strings.Contains(got, want) {
+					t.Fatalf("native installed_plugins.json was not repaired (want %q):\n%s", want, got)
+				}
+			})
 		}
 	})
 }

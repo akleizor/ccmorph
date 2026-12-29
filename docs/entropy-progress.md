@@ -19,7 +19,7 @@ in [docs/adr/README.md](adr/README.md).
     `TestHTTPServersSetReadHeaderTimeout`, `TestNoLibraryOsExit`
   - `cmd/ccmorph-core/arch_guards_test.go`:
     `TestLivenessProbeSingleOwner`, `TestFlockSingleOwner`, `TestClaudeHomeSingleOwner`,
-    `TestRootEnvVarsOwnedByPaths`,
+    `TestRootEnvVarsOwnedByPaths`, `TestNoTestOnlyExportedMethods`,
     `TestSettingsFileNamesSingleOwner`, `TestWindowMarkerSingleOwner`,
     `TestNoNonTestInit`, `TestNoEmptyProductionHookVars`, `TestShellQuoteSingleOwner`,
     `TestArchLintGrantsAreMinimal`,

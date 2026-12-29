@@ -80,12 +80,12 @@ func TestEdgeDirectReplacementReleasesLeaseAudit39(t *testing.T) {
 	}
 	path := filepath.Join(bridge, "switch-gw.json")
 	write(t, path, audit39DaemonHandoff(e))
-	e.Take("gw")
+	e.handoffs.take(e, "gw")
 	if got := heldProfiles(t, bridge, e.Parent)["gw"]; got != "h1" {
 		t.Fatalf("initial held ID = %v, want h1", got)
 	}
 	write(t, path, handoff("http://127.0.0.1:2", "direct-key", "h2", e.Parent, e.ParentStarted))
-	e.Take("gw")
+	e.handoffs.take(e, "gw")
 	assertLeaseReleased(t, released)
 	if got := heldProfiles(t, bridge, e.Parent)["gw"]; got != "h2" {
 		t.Fatalf("replacement held ID = %v, want h2", got)
@@ -106,7 +106,7 @@ func TestEdgeRemovesLostProfileFromHeldAudit39(t *testing.T) {
 		}
 	}
 	write(t, filepath.Join(bridge, "switch-gw.json"), audit39DaemonHandoff(e))
-	e.Take("gw")
+	e.handoffs.take(e, "gw")
 	close(lost)
 	waitFor(t, "the removed held profile", func() bool {
 		_, held := heldProfiles(t, bridge, e.Parent)["gw"]
@@ -140,12 +140,12 @@ func TestEdgeCancelsStaleLeaseRecoveryAudit39(t *testing.T) {
 	}
 	path := filepath.Join(bridge, "switch-gw.json")
 	write(t, path, audit39DaemonHandoff(e))
-	e.Take("gw")
+	e.handoffs.take(e, "gw")
 	close(lost)
 	waitFor(t, "recovery to start", func() bool { return channelClosed(started) })
 	const direct = "http://127.0.0.1:3"
 	write(t, path, handoff(direct, "direct-key", "h2", e.Parent, e.ParentStarted))
-	e.Take("gw")
+	e.handoffs.take(e, "gw")
 	waitFor(t, "replacement to cancel recovery", func() bool { return channelClosed(canceled) })
 	e.Stop()
 	assertLeaseReleased(t, released)

@@ -249,7 +249,7 @@ func usageVerdict(e Entry, status int, err error) (Entry, bool) {
 }
 
 // probeWait is the wait a gateway gets for one answer, the 5 seconds doctor's
-// route check gives it (util.ProbeListing's own bound), so quota never hangs
+// route check gives it (ops.ProbeListing's own bound), so quota never hangs
 // longer over a dead endpoint than the command that diagnoses it.
 const probeWait = 5 * time.Second
 

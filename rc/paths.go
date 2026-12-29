@@ -14,7 +14,7 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// maxSymlinkHops bounds the final-component symlink chain in followFinalSymlink.
+// maxSymlinkHops bounds the final-component symlink chain in ResolveCorePath.
 const maxSymlinkHops = 40
 
 // ErrNoHome reports that no HOME, nor a passwd home directory, names the RC
@@ -72,9 +72,10 @@ func splitLogicalFile(path string) (parent, base string, ok bool) {
 	return parent, base, true
 }
 
-// followFinalSymlink follows symlinks only in the final path component,
-// preserving logical ancestor symlinks such as Homebrew's opt/ccmorph.
-func followFinalSymlink(executable string) (string, error) {
+// ResolveCorePath anchors the executable and follows only final-component
+// symlinks, preserving logical ancestor symlinks such as Homebrew's opt/ccmorph.
+// This makes child invocations dispatch as ccmorph-core, not as the RC command.
+func ResolveCorePath(executable string) (string, error) {
 	if executable == "" {
 		return "", errors.New("rc: empty executable path")
 	}
@@ -93,27 +94,6 @@ func followFinalSymlink(executable string) (string, error) {
 		p = paths.AnchorPath(target)
 	}
 	return "", &SymlinkLoopError{Path: p}
-}
-
-// ResolveCorePath computes the core executable path while preserving the
-// logical install spelling (such as Homebrew opt). When executable is the core
-// binary (reached directly or via a ccmorph-rc / ccmorph-rc-hosts symlink),
-// following the final link yields the core path so child invocations dispatch
-// as ccmorph-core rather than re-entering the link's argv0 command.
-// getenv is the per-invocation environment lookup; nil means os.Getenv.
-func ResolveCorePath(executable string, getenv func(string) string) (string, error) {
-	target, err := followFinalSymlink(executable)
-	if err != nil {
-		return "", err
-	}
-	here := filepath.Dir(target)
-	if filepath.Base(here) == "remote-control" {
-		if raw := paths.LibDirFromEnv(getenv); raw != "" {
-			return filepath.Join(filepath.Dir(raw), "libexec", "ccmorph-core"), nil
-		}
-		return filepath.Join(filepath.Dir(filepath.Dir(here)), "libexec", "ccmorph-core"), nil
-	}
-	return target, nil
 }
 
 // resolveLogicalPath mirrors Python's Path(p).resolve(strict=False) via

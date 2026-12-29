@@ -91,7 +91,7 @@ func TestClientCancelAbortsUpstreamWithoutStallTimeout(t *testing.T) {
 }
 
 // TestListenRefusesUnusableTimeouts pins #770's intentional change: both
-// seconds knobs share util.EnvSeconds, so a zero stall (which used to end
+// seconds knobs share wire.EnvSeconds, so a zero stall (which used to end
 // every request at once with "gateway sent nothing for 0s") and an
 // out-of-range one (which wraps or saturates depending on the architecture)
 // stop the shim at start-up with an error naming the knob; a sub-nanosecond

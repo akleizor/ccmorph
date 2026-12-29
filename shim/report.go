@@ -545,7 +545,7 @@ func readRowFileWith(path string, onRead func(path string)) ([]byte, fileID, err
 // one file, so they count once, while two row files that hold the same bytes
 // stay two rows (the report suite writes such twins). The quota reader's
 // content key (#536) fits the quota reader, not this one. The id key itself is
-// util.ResponseKey's, the one spelling this writer and every reader build (#539).
+// wire.ResponseKey's, the one spelling this writer and every reader build (#539).
 func rowIdentity(d *doc, ts string, file fileID) string {
 	if id, ok := d.str("response_id"); ok && id != "" {
 		turn, _ := d.str("turn_id")

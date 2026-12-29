@@ -54,15 +54,6 @@ func (s TargetSpec) exactOverride(model string) string {
 	return target
 }
 
-// HasTier reports an explicitly configured alias, not an inferred family
-// match. It asks model_map the same way explicitModel resolves so the hook's
-// configuration check and the edge's resolution never disagree (GH-1540
-// review).
-func (s TargetSpec) HasTier(tier string) bool {
-	return strings.TrimSpace(s.exactOverride(tier)) != "" ||
-		strings.TrimSpace(s.Tiers[tierKey(tier)]) != ""
-}
-
 func (s TargetSpec) tier(tier string) string { return modelid.TrimWindowMarker(s.Tiers[tierKey(tier)]) }
 
 // explicitModel resolves an explicit model. Only automatic edge picks remap a

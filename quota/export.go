@@ -25,7 +25,7 @@ import (
 // The metadata-only ccusage export: `ccmorph-core usage-export`, which
 // share/usage-export runs. It reads the receipt store through shim's reader,
 // the one quota's month read and the report use, and counts a response by
-// util.ResponseKey and prices it by priceOf, the rules quota counts with, so a
+// wire.ResponseKey and prices it by priceOf, the rules quota counts with, so a
 // turn is one turn in every reader.
 //
 // Where the export is stricter than quota: a complete receipt that is not

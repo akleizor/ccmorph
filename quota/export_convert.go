@@ -223,7 +223,7 @@ func convertReceipt(row map[string]any) (stamp time.Time, rec *exportRecord, cou
 		return stamp, nil, true, nil
 	}
 	turn, _ := str(row["turn_id"])
-	// The identity is util.ResponseKey's: id, stamp as written and, when it has
+	// The identity is wire.ResponseKey's: id, stamp as written and, when it has
 	// one, the turn, so a response the store holds under two names counts once,
 	// the way quota counts it, while a recycled id's other turn stays its own.
 	sum := sha256.Sum256([]byte(wire.ResponseKey(rid, rawStamp, turn)))

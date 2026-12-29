@@ -809,7 +809,7 @@ func isolateEdgeMainEnv(t *testing.T) {
 // Every EdgeMain fixture's isolation is only as wide as everyEdgeMainEnv, so
 // the list is checked against the source rather than memory: every variable
 // EdgeMain reads by name must be fixture-owned, and the ticket-budget parse
-// (whose keys live behind util.ParseTicketBudget, not in this file) must
+// (whose keys live behind budget.ParseTicketBudget, not in this file) must
 // still be the only LookupEnv read. A new environment read in edgemain.go
 // fails here until a fixture owner registers it — until then the operator's
 // shell would be answering for it.

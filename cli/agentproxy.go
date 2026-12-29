@@ -306,7 +306,7 @@ func (flow *adapterSession) hasDaemonSessionLease(name string, supervisedOnly bo
 // at the live daemon's current port across ccmorph-serve restarts and upgrades.
 // On the fast path (lease alive and no stale dial), it returns the current URL
 // with zero I/O; when the lease died or a dial was refused, concurrent callers
-// coalesce under originMu to re-acquire one session lease and update bash-env.sh.
+// coalesce under h.origin.mu to re-acquire one session lease and update bash-env.sh.
 func (h *agentHop) originRefresher(l *adapterSession, name string, initial *url.URL) func(*url.URL) (*url.URL, error) {
 	cur := initial
 	return func(stale *url.URL) (*url.URL, error) {

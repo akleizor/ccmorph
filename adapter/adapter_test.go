@@ -560,7 +560,7 @@ func TestTheListingWalkReadsEveryRowShapeOnceIssue479(t *testing.T) {
 }
 
 // The #562 chat denial is one rule with two remaining spellings, each shaped
-// for its package's JSON decoder: util.DeniedForChat over ordjson rows and
+// for its package's JSON decoder: ops.DeniedForChat over ordjson rows and
 // this walk over encoding/json rows. Pinned into equality here — every
 // capabilities shape takes the same verdict through both, and only an
 // explicit chat_completion: false denies. The walk once denied on a mere

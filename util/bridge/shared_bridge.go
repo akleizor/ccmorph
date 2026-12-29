@@ -235,7 +235,7 @@ func (b *SharedBridge) reuseRecordedBridge(stateDir, name, coreVersion string, h
 // known is false when the read cannot answer for pid: no argv was read while
 // the pid exists, as an unreadable table or a row without arguments gives. A
 // pid that is certainly gone is dead; doubt is read as alive, the way
-// othersHold treats a lock it cannot read.
+// util.OthersHold treats a lock it cannot read.
 func owns(stateDir string, pid int, tmp string) (yours, known bool) {
 	if tmp == "" {
 		return false, true

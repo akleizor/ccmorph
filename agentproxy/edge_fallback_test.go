@@ -147,7 +147,7 @@ func TestEdgeFreshHandoffClearsQuotaBackoff(t *testing.T) {
 		t.Fatal("expected agy models to be backed off")
 	}
 	write(t, filepath.Join(dir, "switch-agy.json"), handoff("http://127.0.0.1:51010", "new-key", "h1", os.Getpid(), "start-1"))
-	e.Take("agy")
+	e.handoffs.take(e, "agy")
 	if e.backoff.isBackedOff("agy", "claude-sonnet-5-5-high", clk.Now()) || e.backoff.isBackedOff("agy", "gemini-4-neon-medium", clk.Now()) {
 		t.Fatal("fresh handoff must clear all prior per-model quota backoffs for profile")
 	}

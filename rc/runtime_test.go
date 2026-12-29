@@ -15,7 +15,7 @@ import (
 )
 
 func TestRuntimeDependenciesAndSnapshot(t *testing.T) {
-	_, script, core := repoLayout(t)
+	core := repoCore(t)
 	stateDir := filepath.Join(t.TempDir(), "rc-state")
 	env := map[string]string{
 		"CCMORPH_STATE_DIR": stateDir,
@@ -29,14 +29,14 @@ func TestRuntimeDependenciesAndSnapshot(t *testing.T) {
 	}
 	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
 	var out, errBuf bytes.Buffer
-	rt, err := newRuntime(script, &out, &errBuf, getenv, func() time.Time { return now })
+	rt, err := newRuntime(core, &out, &errBuf, getenv, func() time.Time { return now })
 	if err != nil {
 		t.Fatalf("newRuntime: %v", err)
 	}
 
 	for _, key := range seen {
 		switch key {
-		case "CCMORPH_LIB_DIR", "CCMORPH_STATE_DIR", "XDG_CONFIG_HOME", "HOME":
+		case "CCMORPH_STATE_DIR", "XDG_CONFIG_HOME", "HOME":
 		default:
 			t.Errorf("newRuntime read unexpected env key %q", key)
 		}
@@ -76,7 +76,6 @@ func TestRuntimeDependenciesAndSnapshot(t *testing.T) {
 	// Path resolvers are an invocation snapshot: later env changes must not
 	// move the roots of an in-flight runtime.
 	env["CCMORPH_STATE_DIR"] = filepath.Join(t.TempDir(), "moved")
-	env["CCMORPH_LIB_DIR"] = filepath.Join(t.TempDir(), "moved-lib")
 	if got := rt.StateRoot(); got != rootWant {
 		t.Errorf("StateRoot() changed after env mutation: %q", got)
 	}
@@ -98,7 +97,7 @@ func TestRuntimeDependenciesAndSnapshot(t *testing.T) {
 }
 
 func TestRuntimeResolversFollowPrecedence(t *testing.T) {
-	_, script, _ := repoLayout(t)
+	core := repoCore(t)
 	cases := []struct {
 		name string
 		env  map[string]string
@@ -122,7 +121,7 @@ func TestRuntimeResolversFollowPrecedence(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rt, err := newRuntime(script, nil, nil, mapGetenv(tc.env), nil)
+			rt, err := newRuntime(core, nil, nil, mapGetenv(tc.env), nil)
 			if err != nil {
 				t.Fatalf("newRuntime: %v", err)
 			}
@@ -144,11 +143,10 @@ func TestRuntimeResolversFollowPrecedence(t *testing.T) {
 }
 
 func TestRuntimeDefaults(t *testing.T) {
-	root, script, _ := repoLayout(t)
+	core := repoCore(t)
 	stateDir := filepath.Join(t.TempDir(), "state")
 	t.Setenv("CCMORPH_STATE_DIR", stateDir)
-	t.Setenv("CCMORPH_LIB_DIR", "")
-	rt, err := NewRuntime(script, nil, nil)
+	rt, err := NewRuntime(core, nil, nil)
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)
 	}
@@ -164,7 +162,7 @@ func TestRuntimeDefaults(t *testing.T) {
 	if rt.Now == nil || rt.Now().IsZero() {
 		t.Error("NewRuntime did not install the wall clock")
 	}
-	if got, want := rt.CorePath, filepath.Join(root, "libexec", "ccmorph-core"); got != want {
+	if got, want := rt.CorePath, core; got != want {
 		t.Errorf("CorePath = %q, want %q", got, want)
 	}
 	if got := rt.StateRoot(); got != stateDir {

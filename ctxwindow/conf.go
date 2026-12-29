@@ -419,7 +419,7 @@ func replaceFields(path, text string, fields []Field, expected *Identity) (bool,
 		if err != nil {
 			return err
 		}
-		now.models = expected.models // ReplaceFields guards the conf only
+		now.models = expected.models // replaceFields guards the conf only
 		if *now != *expected {
 			return errConfChanged
 		}

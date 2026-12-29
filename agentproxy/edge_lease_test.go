@@ -158,7 +158,7 @@ func TestDaemonHandoffWithoutLeaseCapability(t *testing.T) {
 		var log syncBuf
 		e.Log = &log
 		write(t, filepath.Join(bridge, "switch-gw.json"), daemonHandoff("h-gw", 502, "start-502"))
-		e.Take("gw")
+		e.handoffs.take(e, "gw")
 		if !strings.Contains(log.String(), "handoff gw:") || !strings.Contains(log.String(), "no daemon lease capability") {
 			t.Fatalf("handoff did not log a normal lease error: %q", log.String())
 		}
@@ -175,9 +175,9 @@ func TestDaemonHandoffWithoutLeaseCapability(t *testing.T) {
 		var log syncBuf
 		e.Log = &log
 		write(t, filepath.Join(bridge, "switch-ok.json"), handoff("http://127.0.0.1:60211", "ok-key", "h-ok", 503, "start-503"))
-		e.Take("ok")
+		e.handoffs.take(e, "ok")
 		write(t, filepath.Join(bridge, "switch-gw.json"), daemonHandoff("h-gw", 503, "start-503"))
-		e.Take("gw")
+		e.handoffs.take(e, "gw")
 		if !strings.Contains(log.String(), "handoff gw:") || !strings.Contains(log.String(), "no daemon lease capability") {
 			t.Fatalf("handoff did not log a normal lease error: %q", log.String())
 		}
@@ -451,7 +451,7 @@ func TestEdgeStopCancelsInFlightHandoffLease(t *testing.T) {
 
 	takeDone := make(chan struct{})
 	go func() {
-		e.Take("gw")
+		e.handoffs.take(e, "gw")
 		close(takeDone)
 	}()
 	select {

@@ -24,9 +24,6 @@ type Optional[T any] struct {
 // field is omitted. An explicit null or a present empty value is encoded.
 func (o Optional[T]) IsZero() bool { return !o.Set }
 
-// IsNull reports a field explicitly present with JSON null.
-func (o Optional[T]) IsNull() bool { return o.Set && o.Null }
-
 // Get returns the present non-null value, or the zero value and false for an
 // absent or null field.
 func (o Optional[T]) Get() (T, bool) {

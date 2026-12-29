@@ -233,7 +233,7 @@ func TestAHandoffIsRecordedBeforeItIsAcknowledged(t *testing.T) {
 		}
 		seen <- "never acknowledged"
 	}()
-	e.Take("gw")
+	e.handoffs.take(e, "gw")
 	wg.Wait()
 	if msg := <-seen; msg != "" {
 		t.Fatal(msg)
@@ -269,12 +269,12 @@ func TestAFailedHandoffRenameLeavesTheEndpointUntouched(t *testing.T) {
 	e, bridge := proxyOf(t, 500, "start-500")
 	hand := filepath.Join(bridge, "switch-gw.json")
 	write(t, hand, handoff("http://127.0.0.1:54505", "k1", "h1", 500, "start-500"))
-	e.Take("gw") // the baseline
+	e.handoffs.take(e, "gw") // the baseline
 	// the rename cannot land: its destination is a directory that holds something
 	taken := filepath.Join(bridge, "taken."+itoa(os.Getpid())+"."+e.handoffs.ownTag+".gw.json")
 	os.MkdirAll(filepath.Join(taken, "x"), 0o700)
 	write(t, hand, handoff("http://127.0.0.1:54599", "k2", "h2", 500, "start-500"))
-	e.Take("gw")
+	e.handoffs.take(e, "gw")
 	if ep, _ := e.lookup("gw"); ep.upstream != "http://127.0.0.1:54505" {
 		t.Fatalf("the new one was recorded: %+v", ep)
 	}
@@ -287,7 +287,7 @@ func TestAFailedHandoffRenameLeavesTheEndpointUntouched(t *testing.T) {
 	// A profile with no prior entry: the failed take records nothing.
 	os.MkdirAll(filepath.Join(bridge, "taken."+itoa(os.Getpid())+"."+e.handoffs.ownTag+".no.json", "x"), 0o700)
 	write(t, filepath.Join(bridge, "switch-no.json"), handoff("http://127.0.0.1:54598", "k9", "h9", 500, "start-500"))
-	e.Take("no")
+	e.handoffs.take(e, "no")
 	if _, ok := e.lookup("no"); ok {
 		t.Fatal("recorded")
 	}
@@ -301,7 +301,7 @@ func TestATakeThatPutsAnotherEdgesHandoffBackSwitchesNothing(t *testing.T) {
 	e, bridge := proxyOf(t, 500, "start-500")
 	hand := filepath.Join(bridge, "switch-oli.json")
 	write(t, hand, handoff("u1", "k", "h1", 500, "start-500"))
-	e.Take("oli")
+	e.handoffs.take(e, "oli")
 	// The first peek authorized a take, but the file now names another edge.
 	write(t, hand, handoff("other", "k", "h600", 600, "start-600"))
 	e.handoffs.moveHandoff(e, "oli", hand, filepath.Join(bridge, "taken.oli"))
@@ -353,7 +353,7 @@ func TestATakeThatMovedNothingOfItsOwnLeavesTheEndpointUntouched(t *testing.T) {
 		e, bridge := proxyOf(t, 500, "start-500")
 		hand := filepath.Join(bridge, "switch-oli.json")
 		write(t, hand, handoff("old", "k", "h1", 500, "start-500"))
-		e.Take("oli")
+		e.handoffs.take(e, "oli")
 		prior, _ := os.ReadFile(filepath.Join(bridge, "held.500.json"))
 		// The take's first read is stale: the publication changed or vanished.
 		switch meanwhile {

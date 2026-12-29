@@ -325,7 +325,8 @@ func callerRows(rows []UsageArchiveRow) []UsageArchiveRow {
 // A successful generation is remembered by both files' identity, so an
 // unchanged archive costs a stat rather than a read (#559); the memo is
 // success-only and its identity includes ctime, so a rewrite is read again
-// (#635). Callers hold UsageStoreLock across their folder/archive snapshot.
+// (#635). Callers hold a shared lock from UsageStoreLockWithin or
+// TryUsageStoreReadLock across their folder/archive snapshot.
 // Neither file present returns nil, nil; incomplete or mismatched generations
 // return no rows and an error.
 func ReadUsageArchive(dayPath string) ([]UsageArchiveRow, error) {

@@ -249,9 +249,9 @@ func SizeListing(ctx context.Context, log io.Writer, profile, body, base, key st
 	// let the later row's answer win.
 	results := sizeRowsParallel(ctx, rest, declared, cache, to, fields["type"] == "provider", base, key, op)
 	values, sources, missed := collectSizes(results, today)
-	// SaveDiscoveredCtx, not SaveDiscovered: the profile lock this save takes
-	// may be held by a person at `ccmorph rm`'s prompt, and the caller's
-	// deadline bounds that wait (#757).
+	// Pass the caller's context to SaveDiscoveredCtx so its deadline bounds
+	// the wait for the profile lock, which someone at a `ccmorph rm` prompt
+	// may hold (#757).
 	if saved, err := SaveDiscoveredCtx(ctx, profile, values, snap.ID, false, sources, missed); err != nil {
 		fmt.Fprintf(log, "ccmorph: %s\n", err)
 		return 1

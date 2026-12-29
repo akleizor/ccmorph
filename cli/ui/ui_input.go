@@ -117,7 +117,7 @@ func (t uiTheme) label(row string, width int, focused bool, rowWidth int) string
 
 // searchRows is the lines a search picker feeds fzf, one per row: the row's
 // id, a tab fzf keeps out of sight, then the label in a column at most half
-// the room a row has inside the window, cut by cutID, and the description
+// the room a row has inside the window, cut by cutIDs, and the description
 // whole beside it (#385). fzf searches only the text it shows, so nothing a
 // person may type is cut away: a description runs past the window's edge
 // rather than be cut, and a cut id's whole text follows past the edge.
