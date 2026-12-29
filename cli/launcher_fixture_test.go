@@ -6,7 +6,6 @@ import (
 
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ctxwindow"
-	"github.com/akleizor/ccmorph/util/budget"
 )
 
 // launcher is the legacy fixture shape used by the unchanged launch_test.go.
@@ -28,7 +27,7 @@ type launcher struct {
 
 func (l *launcher) runtimeEnv() *runtimeEnv {
 	e := &runtimeEnv{dir: l.dir, libDir: l.libDir, libexec: l.libexec, profileDirs: l.profileDirs,
-		logPath: l.logPath, version: l.version, launcherPID: l.launcherPID, env: l.env, colors: l.colors, claudeHelpMemo: l.claudeHelpMemo}
+		logPath: l.logPath, version: l.version, launcherPID: l.launcherPID, env: l.env, colors: l.colors, claudeArgs: claudeSyntax{help: l.claudeHelpMemo}}
 	e.profiles = profileStore{env: e, cache: &l.cache}
 	return e
 }
@@ -47,7 +46,7 @@ func fromEnv() *launcher {
 	env := c.env
 	return &launcher{dir: env.dir, libDir: env.libDir, libexec: env.libexec, profileDirs: env.profileDirs,
 		logPath: env.logPath, version: env.version, launcherPID: env.launcherPID, env: env.env, colors: env.colors,
-		cache: *env.profiles.cache, claudeHelpMemo: env.claudeHelpMemo, run: *c.session.run}
+		cache: *env.profiles.cache, claudeHelpMemo: env.claudeArgs.help, run: *c.session.run}
 }
 
 func (l *launcher) adder() *addWizard     { return &addWizard{env: l.runtimeEnv()} }
@@ -56,6 +55,7 @@ func (l *launcher) doctor() *doctorRunner { return &doctorRunner{env: l.runtimeE
 type testVerbs struct {
 	*runtimeEnv
 	*verbCLI
+	*liveSessions
 	*configFlow
 	*contextProjector
 	controller *launchController
@@ -63,7 +63,7 @@ type testVerbs struct {
 
 func (l *launcher) verbs() *testVerbs {
 	c := l.controller()
-	return &testVerbs{c.env, &verbCLI{env: c.env}, &configFlow{env: c.env}, &contextProjector{env: c.env}, c}
+	return &testVerbs{c.env, &verbCLI{env: c.env}, &liveSessions{env: c.env}, &configFlow{env: c.env}, &contextProjector{env: c.env}, c}
 }
 
 func (v *testVerbs) verb(args []string) int { return v.controller.verb(args) }
@@ -87,16 +87,6 @@ func (c *testContext) contextEnv(name string, penv []string, explicit, defaultMo
 func (s *sessionState) settingsArgv(verb, name string, rest ...string) []string {
 	return settingsArgv(s.env, s.routes.providerSnapshot().usageHook, verb, name, rest...)
 }
-
-func (s *sessionState) launch(name string, interactive, native bool, argv []string) (*relayNext, int) {
-	return (&launchController{env: s.env, session: s}).launch(name, interactive, native, argv)
-}
-
-func (s *sessionState) resolveLaunch(name string, interactive, native bool, argv []string) (*launchPlan, int) {
-	return (&launchController{env: s.env, session: s}).resolveLaunch(name, interactive, native, argv)
-}
-
-func (s *sessionState) prelaunch(name string) { prelaunch(s.routes.prepCtx(), s.env, name) }
 
 func (l *launcher) conf(name string) string { return l.runtimeEnv().conf(name) }
 
@@ -125,20 +115,10 @@ func (l *launcher) storeArgs(verb, name, key string) store.StoreArgs {
 }
 
 func (l *launcher) hasClaudeSubcommand(args []string) bool {
-	return l.runtimeEnv().hasClaudeSubcommand(args)
+	return l.runtimeEnv().claudeArgs.hasClaudeSubcommand(args)
 }
-
-func (l *launcher) envVerb(args []string) int { return l.controller().envVerb(args) }
-
-func (l *launcher) routeEnv(args []string) int { return l.controller().routeEnv(args) }
-
-func (l *launcher) routeStop(args []string) int { return l.controller().routeStop(args) }
 
 func (s *sessionState) keyApproval(name, key string) bool { return keyApproval(s.env, name, key) }
-
-func (l *launcher) runLaunchMain(args []string, ticket *budget.TicketBudget) int {
-	return l.controller().runLaunchMain(args, ticket)
-}
 
 func (l *launcher) stopHelpers() { l.runner().stopHelpers() }
 
@@ -164,14 +144,6 @@ func (l *launcher) configStoreQ(verb, name, key string) (string, int) {
 
 func (s *sessionState) usageHookFor(name, typ, usageRoute string) string {
 	return usageHookFor(s.env, name, typ, usageRoute)
-}
-
-func (s *sessionState) nestedEdgeEnv(keys ...string) []string { return nestedEdgeEnv(keys...) }
-
-func (s *sessionState) modelKnown(name, want string) int { return modelKnown(s.env, name, want) }
-
-func (s *sessionState) personAnswers(name string, warn bool) bool {
-	return personAnswers(s.env, name, warn)
 }
 
 func (s *sessionState) prepare(name, cmd string) bool {

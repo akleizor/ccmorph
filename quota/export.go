@@ -76,11 +76,6 @@ var (
 	exportSince  = regexp.MustCompile(`^[0-9]{8}$`)
 )
 
-// exportHook is armed by a test to act between two steps of a run: "listed"
-// after the receipts are read and before the first is converted, and "owned"
-// after the owned day files are listed. nil in production.
-var exportHook func(step string)
-
 type exportBatch struct {
 	days          map[dayKey][]exportRecord
 	order         []dayKey
@@ -262,21 +257,21 @@ func pruneExportDays(projects string, since time.Time, marked map[dayKey]int64, 
 }
 
 // runExport is one export of the store at root into output.
-func runExport(root, output string, since time.Time) (exportStats, error) {
+func runExport(root, output string, since time.Time, onStep func(step string)) (exportStats, error) {
 	// The days this rerun reconciles are the ones already exported when it
 	// started, each with the stamp it had then: a day another run writes while
 	// this one reads receipts belongs to that run's snapshot.
 	projects := output + "/projects"
 	marked := ownedDays(projects)
-	if exportHook != nil {
-		exportHook("owned")
+	if onStep != nil {
+		onStep("owned")
 	}
 	b, err := collectExportBatch(root, since)
 	if err != nil {
 		return b.stats, err
 	}
-	if exportHook != nil {
-		exportHook("listed")
+	if onStep != nil {
+		onStep("listed")
 	}
 	if b.conversionErr != nil {
 		return b.stats, b.conversionErr
@@ -519,7 +514,7 @@ func ExportMain(argv []string, stdout, stderr io.Writer) int {
 	if errMsg != "" {
 		return fail(errMsg)
 	}
-	stats, err := runExport(source, o.output, sinceTime)
+	stats, err := runExport(source, o.output, sinceTime, nil)
 	if err != nil {
 		return fail(err.Error())
 	}

@@ -3,12 +3,14 @@ package main
 import (
 	"fmt"
 	"go/ast"
-	"go/parser"
+	"go/constant"
+	"go/importer"
 	"go/token"
+	"go/types"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -40,262 +42,464 @@ func skipGuardDir(path string, d fs.DirEntry) bool {
 	return strings.HasPrefix(name, ".") || name == "testdata"
 }
 
-// importNames reports the local package identifiers bound to importPath in f,
-// and whether importPath was dot-imported.
-func importNames(f *ast.File, importPath string) (names map[string]bool, dot bool) {
-	names = map[string]bool{}
-	for _, spec := range f.Imports {
-		p, err := strconv.Unquote(spec.Path.Value)
-		if err != nil || p != importPath {
-			continue
-		}
-		if spec.Name == nil {
-			base := importPath
-			if i := strings.LastIndexByte(base, '/'); i >= 0 {
-				base = base[i+1:]
-			}
-			names[base] = true
-			continue
-		}
-		switch spec.Name.Name {
-		case "_":
-		case ".":
-			dot = true
-		default:
-			names[spec.Name.Name] = true
-		}
-	}
-	return names, dot
+type httpTimeoutEvent struct {
+	recv     httpFlowNode
+	pos      token.Pos
+	scopes   []ast.Node
+	positive bool
 }
 
-func scanHTTPServersReadHeaderTimeout(tree fs.FS) ([]token.Position, error) {
-	fset := token.NewFileSet()
-	var findings []token.Position
-	files := 0
-	err := fs.WalkDir(tree, ".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if skipGuardDir(path, d) {
-			return fs.SkipDir
-		}
-		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		src, err := fs.ReadFile(tree, path)
-		if err != nil {
-			return err
-		}
-		f, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
-		if err != nil {
-			return err
-		}
-		files++
-		for _, pos := range httpServerTimeoutFindings(f) {
-			findings = append(findings, fset.PositionFor(pos, false))
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("ReadHeaderTimeout guard scan failed: %w", err)
-	}
-	if files == 0 {
-		return nil, fmt.Errorf("ReadHeaderTimeout guard scanned zero non-test Go files")
-	}
-	return findings, nil
+func isNonPositiveTimeoutConst(expr ast.Expr, info *types.Info) bool {
+	tv, ok := info.Types[expr]
+	return ok && tv.Value != nil && constant.Sign(tv.Value) <= 0
 }
 
-func httpServerTimeoutFindings(f *ast.File) []token.Pos {
-	httpNames, dot := importNames(f, "net/http")
-	if len(httpNames) == 0 && !dot {
-		return nil
+func isHTTPServerValue(typ types.Type) bool {
+	named, ok := types.Unalias(typ).(*types.Named)
+	return typ != nil && ok && named.Obj().Name() == "Server" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "net/http"
+}
+
+func isHTTPServerTimeoutField(sel *ast.SelectorExpr, info *types.Info) bool {
+	selection := info.Selections[sel]
+	if selection == nil || selection.Kind() != types.FieldVal || sel.Sel.Name != "ReadHeaderTimeout" {
+		return false
 	}
-	var findings []token.Pos
-	ast.Inspect(f, func(n ast.Node) bool {
-		lit, ok := n.(*ast.CompositeLit)
+	if isHTTPServer(selection.Recv()) {
+		return true
+	}
+	v, ok := selection.Obj().(*types.Var)
+	return ok && v.Pkg() != nil && v.Pkg().Path() == "net/http"
+}
+
+func isAddrOf(expr ast.Expr) bool {
+	u, ok := ast.Unparen(expr).(*ast.UnaryExpr)
+	return ok && u.Op == token.AND
+}
+
+func scopeEncloses(outer, inner []ast.Node) bool {
+	if len(outer) == 0 || len(outer) > len(inner) {
+		return false
+	}
+	for i, n := range outer {
+		if inner[i] != n {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *httpServerFlow) checkCompositeLitTimeout(lit *ast.CompositeLit) {
+	hasTimeout := false
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
 		if !ok {
-			return true
+			continue
 		}
-		isHTTPServer := false
-		switch typ := lit.Type.(type) {
-		case *ast.SelectorExpr:
-			if id, ok := typ.X.(*ast.Ident); ok && httpNames[id.Name] && typ.Sel.Name == "Server" {
-				isHTTPServer = true
+		key, ok := kv.Key.(*ast.Ident)
+		if !ok || key.Name != "ReadHeaderTimeout" {
+			continue
+		}
+		hasTimeout = true
+		if isNonPositiveTimeoutConst(kv.Value, g.info) {
+			g.timeoutFindings = append(g.timeoutFindings, fmt.Sprintf("%s: http.Server ReadHeaderTimeout must be positive", g.fset.PositionFor(kv.Value.Pos(), false)))
+		}
+	}
+	if !hasTimeout {
+		g.timeoutFindings = append(g.timeoutFindings, fmt.Sprintf("%s: http.Server literal lacks ReadHeaderTimeout; set a positive ReadHeaderTimeout", g.fset.PositionFor(lit.Pos(), false)))
+	}
+}
+
+func (g *httpServerFlow) recordTimeoutAssign(lhs, rhs ast.Expr, tok token.Token, stmtPos token.Pos, scopes []ast.Node) bool {
+	sel, ok := ast.Unparen(lhs).(*ast.SelectorExpr)
+	if !ok || !isHTTPServerTimeoutField(sel, g.info) {
+		return false
+	}
+	nonPos := isNonPositiveTimeoutConst(rhs, g.info)
+	if tok == token.ASSIGN || tok == token.ADD_ASSIGN || (tok == token.MUL_ASSIGN && nonPos) {
+		if nonPos {
+			g.timeoutFindings = append(g.timeoutFindings, fmt.Sprintf("%s: http.Server ReadHeaderTimeout must be positive", g.fset.PositionFor(rhs.Pos(), false)))
+		}
+		g.timeoutEvents = append(g.timeoutEvents, httpTimeoutEvent{
+			recv: g.nodeOf(sel.X), pos: stmtPos, scopes: slices.Clone(scopes), positive: !nonPos && tok != token.MUL_ASSIGN,
+		})
+	}
+	return true
+}
+
+func (g *httpServerFlow) ptrAliasReach(start httpFlowNode) map[httpFlowNode]bool {
+	seen := map[httpFlowNode]bool{}
+	if !start.valid() {
+		return seen
+	}
+	queue := []httpFlowNode{start}
+	seen[start] = true
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, next := range g.ptrAliases[cur] {
+			if !seen[next] {
+				seen[next] = true
+				queue = append(queue, next)
 			}
-		case *ast.Ident:
-			if dot && typ.Name == "Server" {
-				isHTTPServer = true
-			}
 		}
-		if !isHTTPServer {
-			return true
+	}
+	return seen
+}
+
+func (g *httpServerFlow) latestPositiveTimeout(nodes map[httpFlowNode]bool, scopes []ast.Node, deadline token.Pos) bool {
+	var bestPos token.Pos
+	found, positive := false, false
+	for _, ev := range g.timeoutEvents {
+		if !nodes[ev.recv] || ev.pos >= deadline || !scopeEncloses(ev.scopes, scopes) {
+			continue
 		}
-		hasTimeout := false
-		for _, elt := range lit.Elts {
-			kv, ok := elt.(*ast.KeyValueExpr)
-			if !ok {
+		if !found || ev.pos > bestPos {
+			found, bestPos, positive = true, ev.pos, ev.positive
+		}
+	}
+	return found && positive
+}
+
+func (g *httpServerFlow) zeroReachable(start httpFlowNode) map[httpFlowNode]bool {
+	seen := map[httpFlowNode]bool{}
+	if !start.valid() {
+		return seen
+	}
+	queue := []httpFlowNode{start}
+	seen[start] = true
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, edge := range g.edges[cur] {
+			if seen[edge.dst] || g.latestPositiveTimeout(g.ptrAliasReach(cur), edge.scopes, edge.pos) {
 				continue
 			}
-			if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "ReadHeaderTimeout" {
-				hasTimeout = true
-				break
+			seen[edge.dst] = true
+			queue = append(queue, edge.dst)
+		}
+	}
+	return seen
+}
+
+// scanHTTPServersReadHeaderTimeout rejects package-level net/http serving
+// functions, http.Server literals missing ReadHeaderTimeout, explicit <= 0
+// ReadHeaderTimeout constants, and zero-value declarations, struct fields, or
+// new(http.Server) allocations served via Serve, ServeTLS, ListenAndServe, or
+// ListenAndServeTLS without a positive ReadHeaderTimeout assignment beforehand.
+// This is a source-order check, not a control-flow proof.
+func scanHTTPServersReadHeaderTimeout(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	g := buildHTTPServerFlow(fset, files, pkg, info)
+	var findings []string
+	for _, use := range g.pkgUses {
+		findings = append(findings, fmt.Sprintf("%s: package-level http.%s has no ReadHeaderTimeout; construct an http.Server with a positive ReadHeaderTimeout", fset.PositionFor(use.pos, false), use.name))
+	}
+	findings = append(findings, g.timeoutFindings...)
+
+	flaggedSites := map[token.Pos]bool{}
+	flagUnset := func(site httpServerOrigin) {
+		if flaggedSites[site.pos] || g.latestPositiveTimeout(g.ptrAliasReach(site.node), site.scopes, site.pos) {
+			return
+		}
+		flaggedSites[site.pos] = true
+		findings = append(findings, fmt.Sprintf("%s: http.Server served without a positive ReadHeaderTimeout", fset.PositionFor(site.pos, false)))
+	}
+	for _, origin := range g.zeroOrigins {
+		reach := g.zeroReachable(origin.node)
+		for _, site := range g.serveSites {
+			if reach[site.node] {
+				flagUnset(site)
 			}
 		}
-		if !hasTimeout {
-			findings = append(findings, lit.Pos())
+	}
+	for _, site := range g.fieldServeSites {
+		if !g.initializedFields[site.node.obj] {
+			flagUnset(site)
 		}
-		return true
-	})
+	}
 	return findings
 }
 
-func scanLibraryOsExit(tree fs.FS) ([]token.Position, error) {
-	fset := token.NewFileSet()
-	var findings []token.Position
-	files := 0
-	err := fs.WalkDir(tree, ".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+func scanLibraryOsExit(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+	return scanGuardNodes(fset, files, "cmd", func(n ast.Node, _ []ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return false
 		}
-		if skipGuardDir(path, d) {
-			return fs.SkipDir
+		if guardMember(id, info, "os") == "Exit" || guardMember(id, info, "syscall") == "Exit" {
+			return true
 		}
-		if d.IsDir() {
-			if path == "cmd" || strings.HasPrefix(path, "cmd/") {
-				return fs.SkipDir
-			}
-			return nil
+		switch guardMember(id, info, "log") {
+		case "Fatal", "Fatalf", "Fatalln":
+			return true
 		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		src, err := fs.ReadFile(tree, path)
-		if err != nil {
-			return err
-		}
-		f, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
-		if err != nil {
-			return err
-		}
-		files++
-		for _, pos := range osExitFindings(f) {
-			findings = append(findings, fset.PositionFor(pos, false))
-		}
-		return nil
+		return false
 	})
-	if err != nil {
-		return nil, fmt.Errorf("os.Exit guard scan failed: %w", err)
-	}
-	if files == 0 {
-		return nil, fmt.Errorf("os.Exit guard scanned zero non-test library Go files")
-	}
-	return findings, nil
-}
-
-func osExitFindings(f *ast.File) []token.Pos {
-	osNames, dot := importNames(f, "os")
-	if len(osNames) == 0 && !dot {
-		return nil
-	}
-	var findings []token.Pos
-	ast.Inspect(f, func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.SelectorExpr:
-			if id, ok := x.X.(*ast.Ident); ok && osNames[id.Name] && x.Sel.Name == "Exit" {
-				findings = append(findings, x.Pos())
-			}
-		case *ast.CallExpr:
-			if dot {
-				if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "Exit" {
-					findings = append(findings, id.Pos())
-				}
-			}
-		}
-		return true
-	})
-	return findings
 }
 
 func TestHTTPServersSetReadHeaderTimeout(t *testing.T) {
 	t.Parallel()
-	findings, err := scanHTTPServersReadHeaderTimeout(os.DirFS(repoRoot(t)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, pos := range findings {
-		t.Errorf("%s: http.Server literal lacks ReadHeaderTimeout; set an explicit ReadHeaderTimeout", pos)
-	}
+	walkTypedPackages(t, scanHTTPServersReadHeaderTimeout)
 
-	// Self-test: a synthetic http.Server without ReadHeaderTimeout must be flagged,
-	// while one with ReadHeaderTimeout (and non-net/http Server literals) must pass.
-	synthetic := fstest.MapFS{
-		"pkg/bad.go": {Data: []byte(`package pkg
+	imp := importer.ForCompiler(token.NewFileSet(), "source", nil)
+	for _, tc := range []struct {
+		name, src string
+		want      []string
+	}{
+		{
+			name: "composite literals missing ReadHeaderTimeout including alias and dot import",
+			src: `package pkg
+import (
+	"net/http"
+	nh "net/http"
+)
+type Alias = http.Server
+func bad(h http.Handler) {
+	_ = &http.Server{Handler: h}
+	_ = nh.Server{Handler: h}
+	_ = &Alias{Handler: h}
+}
+`,
+			want: []string{
+				"pkg/case.go:8:7: http.Server literal lacks ReadHeaderTimeout; set a positive ReadHeaderTimeout",
+				"pkg/case.go:9:6: http.Server literal lacks ReadHeaderTimeout; set a positive ReadHeaderTimeout",
+				"pkg/case.go:10:7: http.Server literal lacks ReadHeaderTimeout; set a positive ReadHeaderTimeout",
+			},
+		},
+		{
+			name: "explicit zero and negative constants in literals and assignments rejected",
+			src: `package pkg
+import (
+	"net/http"
+	"time"
+)
+const zero = 0
+const neg = -5 * time.Second
+func bad() {
+	_ = &http.Server{ReadHeaderTimeout: 0}
+	_ = &http.Server{ReadHeaderTimeout: -time.Second}
+	_ = &http.Server{ReadHeaderTimeout: 0 * time.Second}
+	_ = &http.Server{ReadHeaderTimeout: time.Duration(0)}
+	_ = &http.Server{ReadHeaderTimeout: zero}
+	_ = &http.Server{ReadHeaderTimeout: neg}
+	s := &http.Server{ReadHeaderTimeout: time.Second}
+	s.ReadHeaderTimeout = 0
+	s.ReadHeaderTimeout = neg
+	s.ReadHeaderTimeout += 0
+	s.ReadHeaderTimeout *= 0
+}
+`,
+			want: []string{
+				"pkg/case.go:9:38: http.Server ReadHeaderTimeout must be positive",
+				"pkg/case.go:10:38: http.Server ReadHeaderTimeout must be positive",
+				"pkg/case.go:11:38: http.Server ReadHeaderTimeout must be positive",
+				"pkg/case.go:12:38: http.Server ReadHeaderTimeout must be positive",
+				"pkg/case.go:13:38: http.Server ReadHeaderTimeout must be positive",
+				"pkg/case.go:14:38: http.Server ReadHeaderTimeout must be positive",
+				"pkg/case.go:16:24: http.Server ReadHeaderTimeout must be positive",
+				"pkg/case.go:17:24: http.Server ReadHeaderTimeout must be positive",
+				"pkg/case.go:18:25: http.Server ReadHeaderTimeout must be positive",
+				"pkg/case.go:19:25: http.Server ReadHeaderTimeout must be positive",
+			},
+		},
+		{
+			name: "zero-value var and new without positive setting before serve or TLS serve rejected",
+			src: `package pkg
+import (
+	"net/http"
+	"time"
+)
+var pkgSrv http.Server
+func badVar() {
+	var s http.Server
+	_ = s.Serve(nil)
+}
+func badTLS() {
+	var s http.Server
+	_ = s.ListenAndServeTLS("", "")
+}
+func badNew() {
+	s := new(http.Server)
+	_ = s.ServeTLS(nil, "", "")
+}
+func badAfter() {
+	var s http.Server
+	_ = s.ListenAndServe()
+	s.ReadHeaderTimeout = time.Second
+}
+func badReset() {
+	s := new(http.Server)
+	s.ReadHeaderTimeout = time.Second
+	s.ReadHeaderTimeout = 0
+	_ = s.Serve(nil)
+}
+func badPkg() { _ = pkgSrv.Serve(nil) }
+func badMethodExpr() {
+	var s http.Server
+	_ = (*http.Server).ServeTLS(&s, nil, "", "")
+}
+func badClosureAfter() {
+	var s http.Server
+	go func() { _ = s.Serve(nil) }()
+	s.ReadHeaderTimeout = time.Second
+}
+func badSiblingClosure() {
+	var s http.Server
+	configure := func() { s.ReadHeaderTimeout = time.Second }
+	_ = configure
+	_ = s.Serve(nil)
+}
+`,
+			want: []string{
+				"pkg/case.go:27:24: http.Server ReadHeaderTimeout must be positive",
+				"pkg/case.go:30:21: http.Server served without a positive ReadHeaderTimeout",
+				"pkg/case.go:9:6: http.Server served without a positive ReadHeaderTimeout",
+				"pkg/case.go:13:6: http.Server served without a positive ReadHeaderTimeout",
+				"pkg/case.go:17:6: http.Server served without a positive ReadHeaderTimeout",
+				"pkg/case.go:21:6: http.Server served without a positive ReadHeaderTimeout",
+				"pkg/case.go:28:6: http.Server served without a positive ReadHeaderTimeout",
+				"pkg/case.go:33:6: http.Server served without a positive ReadHeaderTimeout",
+				"pkg/case.go:37:18: http.Server served without a positive ReadHeaderTimeout",
+				"pkg/case.go:44:6: http.Server served without a positive ReadHeaderTimeout",
+			},
+		},
+		{
+			name: "zero-value value copy and cross-function flow rejected",
+			src: `package pkg
+import (
+	"net/http"
+	"time"
+)
+func serve(srv *http.Server) error     { return srv.Serve(nil) }
+func serveLate(srv *http.Server) error { return srv.Serve(nil) }
+func badCopy() {
+	var s http.Server
+	s2 := s
+	s2.ReadHeaderTimeout = time.Second
+	_ = s.Serve(nil)
+}
+func badCrossFn() error {
+	s := new(http.Server)
+	return serve(s)
+}
+func badCrossFnLate() error {
+	s := new(http.Server)
+	err := serveLate(s)
+	s.ReadHeaderTimeout = time.Second
+	return err
+}
+type holder struct{ srv http.Server }
+func (h *holder) badField() error { return h.srv.ServeTLS(nil, "", "") }
+`,
+			want: []string{
+				"pkg/case.go:12:6: http.Server served without a positive ReadHeaderTimeout",
+				"pkg/case.go:6:49: http.Server served without a positive ReadHeaderTimeout",
+				"pkg/case.go:7:49: http.Server served without a positive ReadHeaderTimeout",
+				"pkg/case.go:25:44: http.Server served without a positive ReadHeaderTimeout",
+			},
+		},
+		{
+			name: "package-level HTTP and TLS serve functions rejected",
+			src: `package pkg
 import "net/http"
-func f(h http.Handler) *http.Server { return &http.Server{Handler: h} }
-`)},
-		"pkg/bad_alias.go": {Data: []byte(`package pkg
-import nh "net/http"
-func g(h nh.Handler) nh.Server { return nh.Server{Handler: h} }
-`)},
-		"pkg/ok.go": {Data: []byte(`package pkg
+func bad() {
+	_ = http.ListenAndServe(":0", nil)
+	_ = http.ListenAndServeTLS(":0", "c", "k", nil)
+	_ = http.Serve(nil, nil)
+	_ = http.ServeTLS(nil, nil, "c", "k")
+}
+`,
+			want: []string{
+				"pkg/case.go:4:6: package-level http.ListenAndServe has no ReadHeaderTimeout; construct an http.Server with a positive ReadHeaderTimeout",
+				"pkg/case.go:5:6: package-level http.ListenAndServeTLS has no ReadHeaderTimeout; construct an http.Server with a positive ReadHeaderTimeout",
+				"pkg/case.go:6:6: package-level http.Serve has no ReadHeaderTimeout; construct an http.Server with a positive ReadHeaderTimeout",
+				"pkg/case.go:7:6: package-level http.ServeTLS has no ReadHeaderTimeout; construct an http.Server with a positive ReadHeaderTimeout",
+			},
+		},
+		{
+			name: "positive settings before serve dynamic timeout param and non-HTTP Server pass",
+			src: `package pkg
 import (
 	"net/http"
 	"time"
 )
 type Server struct{ Handler http.Handler }
-func ok(h http.Handler) (*http.Server, *Server) {
-	return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}, &Server{Handler: h}
+func dynamic(d time.Duration) time.Duration { return d }
+func serveParam(srv *http.Server) error { return srv.ServeTLS(nil, "", "") }
+func ok(h http.Handler, d time.Duration) (*http.Server, *Server) {
+	var s1 http.Server
+	s1.ReadHeaderTimeout = 10 * time.Second
+	_ = s1.Serve(nil)
+
+	s2 := new(http.Server)
+	s2.ReadHeaderTimeout = dynamic(d)
+	_ = s2.ListenAndServeTLS("", "")
+
+	var s3 http.Server
+	p := &s3
+	p.ReadHeaderTimeout = time.Second
+	_ = s3.Serve(nil)
+
+	var s4 http.Server
+	s4.ReadHeaderTimeout = time.Second
+	go func() { _ = s4.Serve(nil) }()
+
+	s5 := new(http.Server)
+	s5.ReadHeaderTimeout = time.Second
+	_ = serveParam(s5)
+
+	type holder struct{ srv http.Server }
+	hld := holder{srv: http.Server{ReadHeaderTimeout: time.Second}}
+	_ = hld.srv.Serve(nil)
+
+	var hld2 holder
+	hld2.srv.ReadHeaderTimeout = time.Second
+	_ = hld2.srv.Serve(nil)
+
+	return &http.Server{Handler: h, ReadHeaderTimeout: dynamic(d)}, &Server{Handler: h}
 }
-`)},
-		"pkg/bad_test.go":     {Data: []byte(`package pkg; import "net/http"; var _ = http.Server{}`)},
-		"testdata/ignored.go": {Data: []byte(`package td; import "net/http"; var _ = http.Server{}`)},
-		".claude/ignored.go":  {Data: []byte(`package cl; import "net/http"; var _ = http.Server{}`)},
-	}
-	got, err := scanHTTPServersReadHeaderTimeout(synthetic)
-	if err != nil {
-		t.Fatalf("self-test scan failed: %v", err)
-	}
-	if len(got) != 2 || got[0].Filename != "pkg/bad.go" || got[1].Filename != "pkg/bad_alias.go" {
-		t.Fatalf("self-test findings = %v, want [pkg/bad.go, pkg/bad_alias.go]", got)
+`,
+			want: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := fstest.MapFS{
+				"pkg/case.go":     {Data: []byte(tc.src)},
+				"pkg/bad_test.go": {Data: []byte(`package pkg; import "net/http"; var _ = http.Server{}`)},
+			}
+			if got := typedGuardFixture(t, tree, imp, scanHTTPServersReadHeaderTimeout); !slices.Equal(got, tc.want) {
+				t.Fatalf("findings = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
 func TestNoLibraryOsExit(t *testing.T) {
 	t.Parallel()
-	findings, err := scanLibraryOsExit(os.DirFS(repoRoot(t)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, pos := range findings {
-		t.Errorf("%s: os.Exit called or referenced outside cmd/; return an exit code or error to cmd/ instead", pos)
-	}
-
-	// Self-test: synthetic os.Exit calls/references outside cmd/ must be flagged,
-	// while cmd/ and test files are permitted.
-	synthetic := fstest.MapFS{
-		"pkg/bad.go": {Data: []byte(`package pkg
+	walkTypedPackages(t, scanLibraryOsExit)
+	assertGuardFixture(t, "pkg/os.go", `package pkg
 import "os"
+var exit = os.Exit
 func fail() { os.Exit(1) }
-`)},
-		"pkg/bad_ref.go": {Data: []byte(`package pkg
-import sysos "os"
-var fn = sysos.Exit
-`)},
-		"pkg/ok.go": {Data: []byte(`package pkg
-type runner struct{}
-func (runner) Exit(int) {}
-func ok(r runner) { r.Exit(1) }
-`)},
-		"cmd/tool/main.go":    {Data: []byte(`package main; import "os"; func main() { os.Exit(0) }`)},
-		"pkg/bad_test.go":     {Data: []byte(`package pkg; import "os"; func f() { os.Exit(1) }`)},
-		"testdata/ignored.go": {Data: []byte(`package td; import "os"; func f() { os.Exit(1) }`)},
-		".git/ignored.go":     {Data: []byte(`package g; import "os"; func f() { os.Exit(1) }`)},
-	}
-	got, err := scanLibraryOsExit(synthetic)
-	if err != nil {
-		t.Fatalf("self-test scan failed: %v", err)
-	}
-	if len(got) != 2 || got[0].Filename != "pkg/bad.go" || got[1].Filename != "pkg/bad_ref.go" {
-		t.Fatalf("self-test findings = %v, want [pkg/bad.go, pkg/bad_ref.go]", got)
-	}
+`, scanLibraryOsExit, 3, 4)
+	assertGuardFixture(t, "pkg/os_dot.go", `package pkg; import . "os"; var f = Exit`, scanLibraryOsExit, 1)
+	assertGuardFixture(t, "pkg/syscall.go", `package pkg
+import sys "syscall"
+var exit = sys.Exit
+func fail() { sys.Exit(1) }
+`, scanLibraryOsExit, 3, 4)
+	assertGuardFixture(t, "pkg/syscall_dot.go", `package pkg; import . "syscall"; var f = Exit`, scanLibraryOsExit, 1)
+	assertGuardFixture(t, "pkg/log.go", `package pkg
+import logger "log"
+var fatal = logger.Fatal
+var fatalf = logger.Fatalf
+var fatalln = logger.Fatalln
+func fail() { logger.Fatal("stop") }
+`, scanLibraryOsExit, 3, 4, 5, 6)
+	assertGuardFixture(t, "pkg/log_dot.go", `package pkg
+import . "log"
+var fatal = Fatal
+func fail() { Fatalf("stop"); Fatalln("stop") }
+func ok(Fatal func()) { Fatal() }
+`, scanLibraryOsExit, 3, 4, 4)
+	assertGuardFixture(t, "cmd/tool/main.go", `package main; import "os"; func main() { os.Exit(1) }`, scanLibraryOsExit)
 }

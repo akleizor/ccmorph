@@ -308,7 +308,7 @@ func takeLive(flow *runtimeEnv, name string, policy livePolicy) (bool, error) {
 	return false, why
 }
 
-var (
+const (
 	prelaunchTimeout = 10 * time.Second
 	prelaunchGrace   = 2 * time.Second
 )
@@ -342,8 +342,12 @@ func prelaunch(parent context.Context, flow *runtimeEnv, name string) {
 	cwd, _ := os.Getwd()
 	ctx, cancel := context.WithTimeout(parent, prelaunchTimeout)
 	defer cancel()
+	_ = prelaunchCommand(ctx, parent, exe, cwd, filepath.Join(flow.profileDirs, name), prelaunchGrace).Run()
+}
+
+func prelaunchCommand(ctx, parent context.Context, exe, cwd, configDir string, grace time.Duration) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, exe, "prelaunch", cwd)
-	cmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+filepath.Join(flow.profileDirs, name))
+	cmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+configDir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		sig := syscall.SIGALRM
@@ -355,8 +359,8 @@ func prelaunch(parent context.Context, flow *runtimeEnv, name string) {
 		}
 		return os.ErrProcessDone
 	}
-	cmd.WaitDelay = prelaunchGrace
-	_ = cmd.Run()
+	cmd.WaitDelay = grace
+	return cmd
 }
 
 // foldSettings is _ccm_fold_settings: fold Claude Code's own writes to the

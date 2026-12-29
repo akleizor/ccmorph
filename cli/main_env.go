@@ -19,12 +19,32 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // documentedShorts are Claude Code's short options, for the runs where its help
 // cannot be read (a stub, an install that answers nothing).
 var documentedShorts = []string{"-c", "-d", "-h", "-n", "-p", "-r", "-v", "-w"}
+
+// claudeSyntax reads and caches the installed CLI grammar for one invocation.
+type claudeSyntax struct{ help *string }
+
+// claudeHelp is the installed claude's --help, read once for the verb and arity tables.
+func (l *claudeSyntax) claudeHelp() string {
+	if l.help != nil {
+		return *l.help
+	}
+	cmd := exec.Command("claude", "--help")
+	cmd.Env = budget.WithoutTicketBudget(cmd.Environ())
+	help, _ := cmd.Output()
+	text := string(help)
+	l.help = &text
+	return text
+}
+
+// claudeArity is the option arity table the argv walkers read, from claudeHelp.
+func (l *claudeSyntax) claudeArity() map[string]string { return claudeOptArities(l.claudeHelp()) }
 
 // runFlag reports whether word may lead a run as an option of Claude Code's,
 // rather than being read as a profile name. A long option is Claude's and passes
@@ -33,7 +53,7 @@ var documentedShorts = []string{"-c", "-d", "-h", "-n", "-p", "-r", "-v", "-w"}
 // or the documented list: Claude reads the rest as that option's value (-nTitle)
 // or as more of its flags (-pc). Any other short word, -x among them, can only be
 // a name typed with a leading hyphen (#373).
-func (l *runtimeEnv) runFlag(word string) bool {
+func (l *claudeSyntax) runFlag(word string) bool {
 	if len(word) < 2 || word[0] != '-' || word[1] == '-' {
 		return true
 	}
@@ -60,7 +80,7 @@ func runSeparator(args []string) int {
 	return -1
 }
 
-func (l *runtimeEnv) isClaudeSubcommand(word string) bool {
+func (l *claudeSyntax) isClaudeSubcommand(word string) bool {
 	if word == "" || ownVerbs[word] {
 		return false
 	}
@@ -69,7 +89,7 @@ func (l *runtimeEnv) isClaudeSubcommand(word string) bool {
 
 // hasClaudeSubcommand is _ccm_launch_has_claude_subcommand: does the first
 // positional, after stepping over each option's value, name a Claude Code command.
-func (l *runtimeEnv) hasClaudeSubcommand(args []string) bool {
+func (l *claudeSyntax) hasClaudeSubcommand(args []string) bool {
 	var arity map[string]string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -95,7 +115,7 @@ func (l *runtimeEnv) hasClaudeSubcommand(args []string) bool {
 
 // claudeOptionSpan returns how many arguments the option consumes, or zero
 // for an unrecognized option. Read Claude's arity only when a flag needs it.
-func claudeOptionSpan(l *runtimeEnv, arity *map[string]string, args []string) int {
+func claudeOptionSpan(l *claudeSyntax, arity *map[string]string, args []string) int {
 	if *arity == nil {
 		*arity = l.claudeArity()
 	}

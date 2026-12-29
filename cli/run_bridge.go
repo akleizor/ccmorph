@@ -25,6 +25,7 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/budget"
 )
 
 // providerStartRefusal is why a profile's bridge cannot start at all, in the
@@ -93,7 +94,7 @@ func meteredSettingsForbidsEnv(k string) bool {
 	return slices.Contains(backend, k) ||
 		slices.Contains(backend, upper) ||
 		slices.Contains(profile.SessionProxyEnv(), k) ||
-		slices.Contains(profile.TicketBudgetEnv(), k)
+		slices.Contains(budget.TicketBudgetEnv(), k)
 }
 
 func bridgeRefusal(dir, name string) string {

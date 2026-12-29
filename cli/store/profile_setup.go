@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -117,8 +118,9 @@ func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(
 		return false
 	}
 
-	if paths.IsSymlink(dir + "/settings.json") {
-		if os.Remove(dir+"/settings.json") != nil {
+	generated := filepath.Join(dir, settingscompose.GeneratedFile)
+	if paths.IsSymlink(generated) {
+		if os.Remove(generated) != nil {
 			return fail("could not remove legacy settings link for '" + name + "'")
 		}
 	}

@@ -12,7 +12,9 @@ in [docs/adr/README.md](adr/README.md).
 - **Package graph:** acyclic, tier-checked by `.go-arch-lint.yml`
   (`make boundaries`), with `TestArchLintGrantsAreMinimal` failing on any
   unused dependency grant. See [ADR 0001](adr/0001-leaf-packages-own-shared-rules.md).
-- **Runtime & single-owner AST guards:**
+- **Ticket budgets:** `util/budget` owns parsing, environment projection,
+  and the control keys; there is no second budget API in `profile`.
+- **Runtime and single-owner source guards:**
   - `cmd/ccmorph-core/runtime_guards_test.go`:
     `TestHTTPServersSetReadHeaderTimeout`, `TestNoLibraryOsExit`
   - `cmd/ccmorph-core/arch_guards_test.go`:
@@ -40,6 +42,10 @@ in [docs/adr/README.md](adr/README.md).
     `TestNoTestDerivesAnIdentityFromAFixedPort`, `TestNoTestDerivesAnIdentityFromAFixedPath`,
     `TestEveryKeychainTestStubsSecurityOnPath`
 - **Other verification:**
+  - Pre-launch cleanup: `TestLaunchMainSignalStopsPrelaunchAndPrepareHooks`
+    and `TestLaunchMainSignalStopsUnrecordedProviderBridge` in
+    `cli/launch_signals_test.go` exercise `SIGINT`, `SIGTERM`, `SIGHUP`,
+    and `SIGQUIT` before the child starts.
   - Bounded HTTP shutdown: `TestDaemonCloseGracefulShutdownAndTimeoutFallback`
     in `cli/gatewayd/daemon_test.go` and `TestInstanceCloseGracefulShutdownAndBoundedFallback`
     in `adapter/instance_test.go` exercise graceful completion and timeout fallback.
@@ -60,7 +66,7 @@ in [docs/adr/README.md](adr/README.md).
 | 6 | Single source of truth for CLI verb arity and retired verbs in `cli/main.go` (`verbArity`, `unboundedVerbs`, `retiredVerbs`). | `TestDispatchAnswersExactlyTheListedVerbs` | done |
 | 7 | `cmd/ccmorph-core` usage line derived directly from the `commands` map. | Derived by construction | done |
 | 8 | Single spelling of Claude settings filenames (`GeneratedFile`, `LocalFile`, `LayerFile`, `BaseFile`, `PolicyFile`) in `settingscompose`. | `TestSettingsFileNamesSingleOwner`, `TestProfileLayerFollowsTheComposedState` | done |
-| 9 | CLI-only helpers moved out of `util/` into dedicated packages (`util/wire`, `util/budget`, `util/agymodel`, `util/daemonclient`, `util/bridge`, `cli/gatewayd`, `cli/store`, `cli/ops`); `util/` shrunk from 10,041 to < 2,000 prod LOC with ≤ 5 CLI-only exports. | `.go-arch-lint.yml`, `TestArchLintGrantsAreMinimal`, `TestUtilPackageScopeBudget`, `TestNoFunctionExceedsComplexityOrLength` | done |
+| 9 | Helpers moved out of the root `util` package into dedicated packages (`util/wire`, `util/budget`, `util/agymodel`, `util/daemonclient`, `util/bridge`, `cli/gatewayd`, `cli/store`, `cli/ops`); `util/` shrunk from 10,041 to < 2,000 prod LOC with ≤ 5 CLI-only exports. | `.go-arch-lint.yml`, `TestArchLintGrantsAreMinimal`, `TestUtilPackageScopeBudget`, `TestNoFunctionExceedsComplexityOrLength` | done |
 | 10 | Single process liveness probe (`util/proc.Probe` returning `Alive`, `Gone`, or `Unknown`). | `TestLivenessProbeSingleOwner`, `TestProbeTellsTheThreeAnswersApart` | done |
 | 11 | Strict profile conf syntax owned by `profile.ParseConf` and shared by `profile`, `ctxwindow`, and `rc`. | `TestReadConfUsesTheLaunchSyntax`, `TestSnapshotRefusesWhatTheLaunchRefuses`, `TestARemovedKeyMayRepeatButALiveKeyMayNot` | done |
 | 12 | Remote Control launcher and edge routing consolidated into native Go (`rc/`, `agentproxy/edgeroute.go`); Python launcher retired ([ADR 0004](adr/0004-native-go-rc-boundary.md)). | `TestEdgeNameMakesEveryRouteAUniqueFileNamePart`, `TestSafePartCleansEveryTokenToOneFileNamePart`, `TestStartTagNamesAnUnreadableStartUnknown`, `TestRouteEdgeAnswersOnlyForTheRouteThatWroteIt`, `TestSwitchEdgeCountsOnlyEdgesThatServe`, `TestRCProcStartedSaysWhetherItKnows`, `TestRuntimeBoundariesConfig` | done |

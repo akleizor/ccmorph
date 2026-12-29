@@ -134,11 +134,11 @@ func AccountTiers(bridge string) map[string]string {
 
 // accountTiers is the account profile's {alias: model}, written beside the
 // switch by --switch; none when absent.
-func (e *Edge) accountTiers() map[string]string {
-	if e.Inference == "" {
+func accountTiers(inference string) map[string]string {
+	if inference == "" {
 		return nil
 	}
-	return AccountTiers(e.bridge())
+	return AccountTiers(filepath.Dir(inference))
 }
 
 func stringMap(b []byte) map[string]string {
@@ -361,7 +361,7 @@ func (e *Edge) resolveProducer(es *edgeState, target, via, pick string) (loopPin
 	rule := modelRule{routeTiers: e.Tiers, family: true}
 	switch target {
 	case "account":
-		rule.tiers, rule.account, rule.family = e.accountTiers(), true, false
+		rule.tiers, rule.account, rule.family = accountTiers(e.Inference), true, false
 		p.base = (&url.URL{Scheme: es.origin.Scheme, Host: es.origin.Host}).String()
 	case "route":
 		if e.Upstream != nil {

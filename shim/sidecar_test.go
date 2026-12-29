@@ -377,7 +377,8 @@ func (s stallReader) Read(p []byte) (int, error) {
 func relay(t *testing.T, w http.ResponseWriter, in io.Reader, u *UsageSidecar) (readErr, writeErr error) {
 	t.Helper()
 	rq := &request{w: w, rc: http.NewResponseController(w)}
-	return NewServer("").relayStream(rq, &thinkingStream{r: bufio.NewReader(in)}, u, strp("m"), "")
+	x := &relayFlow{s: NewServer(""), rq: rq, relayRequest: relayRequest{requested: strp("m")}}
+	return x.relayStream(&thinkingStream{r: bufio.NewReader(in)}, u)
 }
 
 func TestClientDisconnectMidStreamIsSwallowed(t *testing.T) {

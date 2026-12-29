@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
@@ -256,7 +258,9 @@ func (flow *addWizard) providerLogin(name, provider string) bool {
 	}
 	if driver.VerifyLogin != nil {
 		fmt.Println(flow.env.colors.dim + providerSignInNotice(flow.env.dir, provider) + flow.env.colors.reset)
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
+		defer stopSig()
+		ctx, cancel := context.WithTimeout(sigCtx, 20*time.Second)
 		defer cancel()
 		if !driver.VerifyLogin(ctx, bin) {
 			flow.env.err(driver.DisplayBinary() + " is not signed in — run '" + driver.DisplayBinary() + "' to sign in with the " + driver.CLIName + ", then retry")
@@ -265,6 +269,14 @@ func (flow *addWizard) providerLogin(name, provider string) bool {
 		return true
 	}
 	fmt.Println(flow.env.colors.dim + providerSignInNotice(flow.env.dir, provider) + " — Ctrl-C to cancel." + flow.env.colors.reset)
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
+	defer signal.Stop(sigs)
+	select {
+	case <-sigs:
+		return false
+	default:
+	}
 	tmp, err := os.MkdirTemp(tmpDir(), fmt.Sprintf("ccmorph-login-%d-", os.Getuid()))
 	if err != nil {
 		return false
@@ -285,7 +297,7 @@ func (flow *addWizard) providerLogin(name, provider string) bool {
 	}
 	cmd := exec.Command(bin, "-"+provider+"-login", "-config", conf)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if cmd.Run() != nil {
+	if runWithForwardedSignals(cmd, sigs) != nil {
 		flow.env.err(providerLabel(flow.env.dir, provider) + " login failed")
 		return false
 	}
@@ -298,6 +310,43 @@ func (flow *addWizard) providerLogin(name, provider string) bool {
 		os.Chmod(f, 0o600)
 	}
 	return true
+}
+
+func runWithForwardedSignals(cmd *exec.Cmd, sigs <-chan os.Signal) error {
+	select {
+	case <-sigs:
+		return context.Canceled
+	default:
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	var grace <-chan time.Time
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		select {
+		case err := <-done:
+			return err
+		case s := <-sigs:
+			if sig, ok := s.(syscall.Signal); ok {
+				_ = cmd.Process.Signal(sig)
+			}
+			if timer == nil {
+				timer = time.NewTimer(2 * time.Second)
+				grace = timer.C
+			}
+		case <-grace:
+			_ = cmd.Process.Kill()
+			grace = nil
+		}
+	}
 }
 
 func ensureProviderAuthDir(l *runtimeEnv, name, auth string) bool {

@@ -754,12 +754,15 @@ func TestHoldLiveRetakesTheLockWhenAnRmUnlinksItBeforeTheFlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The unlink a concurrent rm performs lands between the open and the flock.
-	liveAfterOpen = func() {
-		liveAfterOpen = nil // one unlink, as one concurrent rm does
+	unlinked := false
+	afterOpen := func() {
+		if unlinked {
+			return
+		}
+		unlinked = true // one unlink, as one concurrent rm does
 		os.Remove(lock)
 	}
-	t.Cleanup(func() { liveAfterOpen = nil })
-	f, why := HoldLive(profiles, "p", nil)
+	f, why := holdLive(profiles, "p", nil, afterOpen)
 	if f == nil {
 		t.Fatalf("the take must start again after the unlink: %v", why)
 	}
@@ -794,8 +797,12 @@ func TestRemoveLiveKeepsAReplacementLockItDidNotOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	var holder *os.File
-	liveAfterOpen = func() {
-		liveAfterOpen = nil // one replacement, as one concurrent rm would make
+	replaced := false
+	afterOpen := func() {
+		if replaced {
+			return
+		}
+		replaced = true // one replacement, as one concurrent rm would make
 		os.Remove(lock)
 		h, err := os.OpenFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 		if err != nil {
@@ -807,12 +814,11 @@ func TestRemoveLiveKeepsAReplacementLockItDidNotOpen(t *testing.T) {
 		holder = h
 	}
 	t.Cleanup(func() {
-		liveAfterOpen = nil
 		if holder != nil {
 			holder.Close()
 		}
 	})
-	if err := RemoveLive(profiles, "p"); !errors.Is(err, paths.ErrLiveHeld) {
+	if err := removeLive(profiles, "p", afterOpen, nil); !errors.Is(err, paths.ErrLiveHeld) {
 		t.Fatalf("a lock made at the path after the open must not be unlinked: %v", err)
 	}
 	if _, err := os.Lstat(lock); err != nil {
@@ -885,16 +891,17 @@ func TestALinkAtTheLiveLockPathIsNeverALiveLock(t *testing.T) {
 			var during *os.File
 			var whyDuring error
 			ran := false
-			liveBeforeLinkRemove = func() {
-				liveBeforeLinkRemove = nil
+			beforeLinkRemove := func() {
+				if ran {
+					return
+				}
 				ran = true
 				during, whyDuring = HoldLive(profiles, "p", nil)
 			}
 			t.Cleanup(func() {
-				liveBeforeLinkRemove = nil
 				ReleaseLive(profiles, "p")
 			})
-			if err := RemoveLive(profiles, "p"); err != nil {
+			if err := removeLive(profiles, "p", nil, beforeLinkRemove); err != nil {
 				t.Fatalf("a link at the lock path is removable: %v", err)
 			}
 			if !ran {
@@ -976,8 +983,10 @@ func TestASecondRmWaitsForAFirstThatHasSeenALink(t *testing.T) {
 	var during *os.File
 	var whyDuring error
 	ran := false
-	liveBeforeLinkRemove = func() {
-		liveBeforeLinkRemove = nil
+	beforeLinkRemove := func() {
+		if ran {
+			return
+		}
 		ran = true
 		second = exec.Command(os.Args[0], "-test.run=^TestRemoveLiveHelperProcess$", "-test.count=1")
 		second.Env = append(os.Environ(), "GH837_REMOVE_LIVE_PROFILES="+profiles, "GH837_REMOVE_LIVE_READY="+ready)
@@ -1003,14 +1012,13 @@ func TestASecondRmWaitsForAFirstThatHasSeenALink(t *testing.T) {
 		during, whyDuring = HoldLive(profiles, "p", nil) // the launch
 	}
 	t.Cleanup(func() {
-		liveBeforeLinkRemove = nil
 		ReleaseLive(profiles, "p")
 		if second != nil && second.ProcessState == nil {
 			second.Process.Kill()
 			second.Wait()
 		}
 	})
-	if err := RemoveLive(profiles, "p"); err != nil {
+	if err := removeLive(profiles, "p", nil, beforeLinkRemove); err != nil {
 		t.Fatalf("the first rm: %v", err)
 	}
 	if !ran {
@@ -1066,8 +1074,12 @@ func TestALaunchHoldsThePathsLockWhenAnRmRemovesItMidTake(t *testing.T) {
 		t.Fatal(err)
 	}
 	removed := false
-	liveAfterOpen = func() {
-		liveAfterOpen = nil // one rm, inside the first take's window
+	fired := false
+	afterOpen := func() {
+		if fired {
+			return
+		}
+		fired = true // one rm, inside the first take's window
 		rm := exec.Command(os.Args[0], "-test.run=^TestRemoveLiveHelperProcess$", "-test.count=1")
 		rm.Env = append(os.Environ(), "GH837_REMOVE_LIVE_PROFILES="+profiles)
 		if out, err := rm.CombinedOutput(); err != nil {
@@ -1076,8 +1088,7 @@ func TestALaunchHoldsThePathsLockWhenAnRmRemovesItMidTake(t *testing.T) {
 		_, err := os.Lstat(lock)
 		removed = os.IsNotExist(err)
 	}
-	t.Cleanup(func() { liveAfterOpen = nil })
-	f, why := HoldLive(profiles, "p", nil)
+	f, why := holdLive(profiles, "p", nil, afterOpen)
 	if f == nil {
 		t.Fatalf("the launch's take must succeed on the file the path names: %v", why)
 	}

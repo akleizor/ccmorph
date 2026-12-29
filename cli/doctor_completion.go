@@ -56,26 +56,20 @@ func zshBareByte(c byte) bool {
 // read as a working completion. A variable so the test can shorten it.
 var completionProbeDeadline = 5 * time.Second
 
-// completionProbeAnswer is completionBound's test seam: when non-nil it
-// answers the probe in place of the login shell, so a check can pin what a
-// new zsh would say and bind its verdict to that answer instead of to a
-// clock (#929). Production never sets it; every real probe keeps the
-// deadline above and the fail-safe row that answers for a shell which cannot.
-var completionProbeAnswer func(zdot string) (bound, answered bool)
-
 // completionBound asks a new zsh the only question that matters: does that
-// shell have a completion bound to the ccmorph command? It starts the login
-// shell a new terminal would ($SHELL, or zsh from PATH) with ZDOTDIR forced to
-// zdot so the person's own startup files are the ones that load, and FPATH
-// dropped so the shell rebuilds fpath from those files exactly as a fresh
+// shell have a completion bound to the ccmorph command? When probe is non-nil
+// it answers in place of starting a login shell (#929). Otherwise it starts the
+// login shell a new terminal would ($SHELL, or zsh from PATH) with ZDOTDIR
+// forced to zdot so the person's own startup files are the ones that load, and
+// FPATH dropped so the shell rebuilds fpath from those files exactly as a fresh
 // terminal does — a leaked FPATH would replace the whole array and hide even
 // compinit. answered is false when no marker came back (no shell, a broken
 // rc, a timeout); bound is true only when the shell named a completion. The
 // shell may write a zcompdump or touch nothing else a terminal's shells do
 // not; nothing of the person's is edited.
-func (flow *doctorRunner) completionBound(zdot string) (bound, answered bool) {
-	if completionProbeAnswer != nil {
-		return completionProbeAnswer(zdot)
+func (flow *doctorRunner) completionBound(zdot string, probe func(string) (bool, bool)) (bound, answered bool) {
+	if probe != nil {
+		return probe(zdot)
 	}
 	shell := os.Getenv("SHELL")
 	if shell == "" {
@@ -167,6 +161,10 @@ func completionSpelling(dir string) string {
 // completes the ccmorph command. The whole hint fits in two short lines at an
 // 80-column terminal. Like the PATH row it reports and never edits.
 func (flow *doctorRunner) doctorCompletion() zshCompletion {
+	return flow.doctorCompletionWith(nil)
+}
+
+func (flow *doctorRunner) doctorCompletionWith(probe func(string) (bool, bool)) zshCompletion {
 	dir := filepath.Join(filepath.Dir(flow.env.libDir), "share", "zsh", "site-functions")
 	c := zshCompletion{dir: dir, shown: completionSpelling(dir)}
 	if !paths.IsFile(filepath.Join(c.dir, "_ccmorph")) {
@@ -188,7 +186,7 @@ func (flow *doctorRunner) doctorCompletion() zshCompletion {
 			c.rcName = "~/" + rest
 		}
 	}
-	bound, answered := flow.completionBound(zdot)
+	bound, answered := flow.completionBound(zdot, probe)
 	c.bound = answered && bound
 	if c.bound {
 		return c

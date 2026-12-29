@@ -85,6 +85,18 @@ func useClock(t *testing.T, at time.Time) {
 
 func ptr[T any](v T) *T { return &v }
 
+func spendEntry(name, budgetRaw string) Entry {
+	return (archiveObserver{}).spendEntry(name, budgetRaw)
+}
+
+func decodeRow(raw []byte) *spendRow {
+	return (archiveObserver{}).decodeRow(raw)
+}
+
+func receiptMarks(dir string) ([]fileMark, bool, bool) {
+	return (archiveObserver{}).receiptMarks(dir)
+}
+
 func liveReply() string {
 	return `{"five_hour":{"utilization":3.0},"limits":[` +
 		`{"kind":"session","percent":12,"resets_at":"2026-10-29T19:10:00+00:00"},` +
@@ -2481,14 +2493,18 @@ func TestQuotaSpendCountsARowMovedBeforeTheFlatRead(t *testing.T) {
 	writeReceipt(t, filepath.Join(usage, "2026-10-20", "t2.json"),
 		"resp_t2", "turn_t2", "2026-10-20T10:00:00Z", 1, today)
 	var hookErr error
-	beforeFlat = func() {
-		beforeFlat = nil
+	done := false
+	obs := archiveObserver{beforeFlat: func() {
+		if done {
+			return
+		}
+		done = true
 		if hookErr = os.Link(flat, filepath.Join(usage, "2026-10-18", "b.json")); hookErr == nil {
 			hookErr = os.Remove(flat)
 		}
-	}
-	t.Cleanup(func() { beforeFlat = nil })
-	if s := read(); s.MonthUSD != 4 || s.MonthTurns != 4 || s.TodayUSD != 2 || s.TodayTurns != 2 {
+	}}
+	tallyMemo.key = ""
+	if s := obs.spendEntry("gw", "").Spend; s.MonthUSD != 4 || s.MonthTurns != 4 || s.TodayUSD != 2 || s.TodayTurns != 2 {
 		t.Fatalf("a row moved before the flat read was lost: %+v", s)
 	}
 	if hookErr != nil {
@@ -2518,17 +2534,17 @@ func TestQuotaSpendCountsARowAMoveRelocatesBetweenItsListingAndReads(t *testing.
 	// The move's relocation lands between the flat listing and its reads: the
 	// day-folder name is linked, then the flat name removed.
 	var hookErr error
-	receiptsMarked = func(dir string) {
-		if dir != usage {
+	done := false
+	obs := archiveObserver{receiptsMarked: func(dir string) {
+		if dir != usage || done {
 			return
 		}
-		receiptsMarked = nil
+		done = true
 		if hookErr = os.Link(flat, filepath.Join(usage, "2026-10-18", "b.json")); hookErr == nil {
 			hookErr = os.Remove(flat)
 		}
-	}
-	t.Cleanup(func() { receiptsMarked = nil })
-	read := func() Entry { tallyMemo.key = ""; return spendEntry("gw", "") }
+	}}
+	read := func() Entry { tallyMemo.key = ""; return obs.spendEntry("gw", "") }
 	e := read()
 	if e.Error != "" || e.Spend == nil {
 		t.Fatalf("kind 58: a receipt the move relocated between the flat listing and its read was answered as an unreadable store (observed %+v, want no error and a spend): the mover's ENOENT at stat or open is relocation, not a permissions verdict; repair: skip the vanished name without marking the store unreadable or partial, so the day name the move's link made still counts the row", e)
@@ -2548,14 +2564,17 @@ func TestQuotaSpendSkipsANameThatLeftBeforeItsStat(t *testing.T) {
 	dir := t.TempDir()
 	writeReceipt(t, filepath.Join(dir, "a.json"), "resp_a", "turn_a",
 		"2026-10-18T09:00:00Z", 1, time.Date(2026, 10, 18, 9, 0, 0, 0, time.UTC))
-	receiptsListed = func(dir string) {
-		receiptsListed = nil
+	done := false
+	obs := archiveObserver{receiptsListed: func(dir string) {
+		if done {
+			return
+		}
+		done = true
 		if err := os.Remove(filepath.Join(dir, "a.json")); err != nil {
 			t.Fatal(err)
 		}
-	}
-	t.Cleanup(func() { receiptsListed = nil })
-	marks, partial, ok := receiptMarks(dir)
+	}}
+	marks, partial, ok := obs.receiptMarks(dir)
 	if !ok {
 		t.Fatal("kind 58: a folder whose receipt left between the listing and its stat was answered as unreadable (observed ok=false, want ok=true): the mover's remove is relocation, not a permissions fault; repair: treat a name gone at stat as skipped, never as an unreadable folder")
 	}
@@ -2648,17 +2667,17 @@ func TestQuotaSpendRetriesAFlatReceiptTheMoveTook(t *testing.T) {
 	writeReceipt(t, flat, "resp_a", "turn_a", "2026-10-18T09:00:00Z", 2, when)
 	// The move's remove lands between the flat listing and its reads; its link
 	// went to a folder outside this month's window, so nothing holds the row.
-	receiptsMarked = func(dir string) {
-		if dir != usage {
+	done := false
+	obs := archiveObserver{receiptsMarked: func(dir string) {
+		if dir != usage || done {
 			return
 		}
-		receiptsMarked = nil
+		done = true
 		if err := os.Remove(flat); err != nil {
 			t.Fatal(err)
 		}
-	}
-	t.Cleanup(func() { receiptsMarked = nil })
-	read := func() Entry { tallyMemo.key = ""; return spendEntry("gw", "") }
+	}}
+	read := func() Entry { tallyMemo.key = ""; return obs.spendEntry("gw", "") }
 	if e := read(); e.Error != "" || e.Spend == nil {
 		t.Fatalf("kind 58: a receipt the move took between the flat listing and its read was answered as an unreadable store (observed %+v, want no error and a spend): the mover's ENOENT at open is relocation, not a permissions verdict; repair: skip the vanished name without marking the store unreadable or caching absence", e)
 	}
@@ -3002,12 +3021,13 @@ func TestQuotaSpendNamesAPermissionChangeDuringARebuild(t *testing.T) {
 					"resp_a", "turn_a", "2026-10-18T09:00:00Z", 1, closed)
 				writeReceipt(t, filepath.Join(usage, "2026-10-20", "t.json"),
 					"resp_t", "turn_t", "2026-10-20T09:00:00Z", 1, today)
-				read := func() (string, int) {
+				read := func(obs archiveObserver) (string, int) {
 					tallyMemo.key = ""
-					out, _, code := run(t, nil, "gw\tgateway\t\t\n")
-					return out, code
+					var out, errw bytes.Buffer
+					code := obs.main(nil, strings.NewReader("gw\tgateway\t\t\n"), &out, &errw)
+					return out.String(), code
 				}
-				if out, code := read(); code != 0 || !strings.Contains(out, "month $2.00") {
+				if out, code := read(archiveObserver{}); code != 0 || !strings.Contains(out, "month $2.00") {
 					t.Fatalf("the readable store was not answered (exit %d): %q", code, out)
 				}
 				for _, p := range v.drop() {
@@ -3023,12 +3043,16 @@ func TestQuotaSpendNamesAPermissionChangeDuringARebuild(t *testing.T) {
 					back = 0o600
 				}
 				var hookErr error
-				beforeFlat = func() {
-					beforeFlat = nil
+				done := false
+				obs := archiveObserver{beforeFlat: func() {
+					if done {
+						return
+					}
+					done = true
 					hookErr = os.Chmod(target, c.mode)
-				}
-				t.Cleanup(func() { beforeFlat = nil; _ = os.Chmod(target, back) })
-				out, code := read()
+				}}
+				t.Cleanup(func() { _ = os.Chmod(target, back) })
+				out, code := read(obs)
 				if hookErr != nil {
 					t.Fatal(hookErr)
 				}
@@ -3041,7 +3065,7 @@ func TestQuotaSpendNamesAPermissionChangeDuringARebuild(t *testing.T) {
 				if err := os.Chmod(target, back); err != nil {
 					t.Fatal(err)
 				}
-				if out, code := read(); code != 0 || !strings.Contains(out, "month $3.00") {
+				if out, code := read(archiveObserver{}); code != 0 || !strings.Contains(out, "month $3.00") {
 					t.Fatalf("the recovered read (exit %d) did not report the receipts: %q", code, out)
 				}
 			})
@@ -3073,9 +3097,8 @@ func TestQuotaSpendAnUnchangedStoreDecodesNoRow(t *testing.T) {
 	writeReceipt(t, filepath.Join(usage, "2026-10-20", "t.json"),
 		"resp_t", "turn_t", "2026-10-20T09:00:00Z", 1, today)
 	decoded := 0
-	rowsDecoded = func(n int) { decoded += n }
-	t.Cleanup(func() { rowsDecoded = nil })
-	read := func() *Spend { tallyMemo.key = ""; return spendEntry("gw", "").Spend }
+	obs := archiveObserver{rowsDecoded: func(n int) { decoded += n }}
+	read := func() *Spend { tallyMemo.key = ""; return obs.spendEntry("gw", "").Spend }
 	cold := *read()
 	if cold.MonthTurns != 9 || cold.MonthUSD != 9 || cold.TodayTurns != 1 || cold.TodayUSD != 1 {
 		t.Fatalf("cold read %+v", cold)
@@ -3122,9 +3145,9 @@ func TestQuotaSpendSweepsTheClosedDaysOnce(t *testing.T) {
 		t.Fatalf("cold read %+v", s)
 	}
 	swept := 0
-	daysSwept = func() { swept++ }
-	t.Cleanup(func() { daysSwept = nil })
-	if s := read(); s.MonthUSD != 2 || s.MonthTurns != 2 {
+	obs := archiveObserver{daysSwept: func() { swept++ }}
+	readObs := func() *Spend { tallyMemo.key = ""; return obs.spendEntry("gw", "").Spend }
+	if s := readObs(); s.MonthUSD != 2 || s.MonthTurns != 2 {
 		t.Fatalf("steady read %+v", s)
 	}
 	if swept != 1 {
@@ -3135,7 +3158,7 @@ func TestQuotaSpendSweepsTheClosedDaysOnce(t *testing.T) {
 	writeReceipt(t, filepath.Join(usage, "2026-10-20", "t2.json"),
 		"resp_t2", "turn_t2", "2026-10-20T10:00:00Z", 1, today)
 	swept = 0
-	if s := read(); s.MonthUSD != 3 || s.MonthTurns != 3 || s.TodayUSD != 2 || s.TodayTurns != 2 {
+	if s := readObs(); s.MonthUSD != 3 || s.MonthTurns != 3 || s.TodayUSD != 2 || s.TodayTurns != 2 {
 		t.Fatalf("changed read %+v", s)
 	}
 	if swept != 1 {
@@ -3166,17 +3189,21 @@ func TestQuotaSpendCountsARowMovedIntoANewFolderBeforeTheFlatRead(t *testing.T) 
 		"resp_t2", "turn_t2", "2026-10-20T10:00:00Z", 1, today)
 	dayDir := filepath.Join(usage, "2026-10-18")
 	var hookErr error
-	beforeFlat = func() {
-		beforeFlat = nil
+	done := false
+	obs := archiveObserver{beforeFlat: func() {
+		if done {
+			return
+		}
+		done = true
 		if hookErr = os.MkdirAll(dayDir, 0o700); hookErr != nil {
 			return
 		}
 		if hookErr = os.Link(flat, filepath.Join(dayDir, "b.json")); hookErr == nil {
 			hookErr = os.Remove(flat)
 		}
-	}
-	t.Cleanup(func() { beforeFlat = nil })
-	if s := read(); s.MonthUSD != 3 || s.MonthTurns != 3 || s.TodayUSD != 2 || s.TodayTurns != 2 {
+	}}
+	tallyMemo.key = ""
+	if s := obs.spendEntry("gw", "").Spend; s.MonthUSD != 3 || s.MonthTurns != 3 || s.TodayUSD != 2 || s.TodayTurns != 2 {
 		t.Fatalf("a row moved into a new folder before the flat read was lost: %+v", s)
 	}
 	if hookErr != nil {
@@ -3229,15 +3256,14 @@ func TestQuotaSpendDoesNotDecodeAFutureCacheVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	decoded := 0
-	rowsDecoded = func(n int) { decoded += n }
-	t.Cleanup(func() { rowsDecoded = nil })
-	if got := loadDayFile("2026-10-18"); got.Files != nil {
+	obs := archiveObserver{rowsDecoded: func(n int) { decoded += n }}
+	if got := obs.loadDayFile("2026-10-18"); got.Files != nil {
 		t.Fatalf("a future day cache was kept: %+v", got)
 	}
 	if decoded != 0 {
 		t.Fatalf("a future day cache decoded %d rows", decoded)
 	}
-	if got := loadFlat(); got != nil {
+	if got := obs.loadFlat(); got != nil {
 		t.Fatalf("a future flat cache was kept: %+v", got)
 	}
 	if decoded != 0 {
@@ -3249,7 +3275,7 @@ func TestQuotaSpendDoesNotDecodeAFutureCacheVersion(t *testing.T) {
 	if err := os.WriteFile(dayCachePath("2026-10-19"), []byte(late), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadDayFile("2026-10-19"); got.Files != nil {
+	if got := obs.loadDayFile("2026-10-19"); got.Files != nil {
 		t.Fatalf("a future day cache was kept: %+v", got)
 	}
 	if decoded != 0 {
@@ -3263,7 +3289,7 @@ func TestQuotaSpendDoesNotDecodeAFutureCacheVersion(t *testing.T) {
 	if err := os.WriteFile(dayCachePath("2026-10-21"), []byte(dup), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadDayFile("2026-10-21"); got.Files != nil {
+	if got := obs.loadDayFile("2026-10-21"); got.Files != nil {
 		t.Fatalf("a day cache decoding as version 99 was kept: %+v", got)
 	}
 	if decoded != 0 {
@@ -3273,7 +3299,7 @@ func TestQuotaSpendDoesNotDecodeAFutureCacheVersion(t *testing.T) {
 	if err := os.WriteFile(dayCachePath("2026-10-22"), []byte(dupCase), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadDayFile("2026-10-22"); got.Files != nil {
+	if got := obs.loadDayFile("2026-10-22"); got.Files != nil {
 		t.Fatalf("a day cache decoding as version 99 through the tag's case fold was kept: %+v", got)
 	}
 	if decoded != 0 {
@@ -3286,7 +3312,7 @@ func TestQuotaSpendDoesNotDecodeAFutureCacheVersion(t *testing.T) {
 	if err := os.WriteFile(dayCachePath("2026-10-23"), []byte(capital), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadDayFile("2026-10-23"); got.Files != nil {
+	if got := obs.loadDayFile("2026-10-23"); got.Files != nil {
 		t.Fatalf("a capital-V day cache was kept: %+v", got)
 	}
 	if decoded != 0 {
@@ -3296,7 +3322,7 @@ func TestQuotaSpendDoesNotDecodeAFutureCacheVersion(t *testing.T) {
 	if err := os.WriteFile(dayCachePath("2026-10-20"), []byte(current), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadDayFile("2026-10-20"); len(got.Files) != 1 {
+	if got := obs.loadDayFile("2026-10-20"); len(got.Files) != 1 {
 		t.Fatalf("a current day cache was not kept: %+v", got)
 	}
 	if decoded != 1 {
@@ -3308,7 +3334,7 @@ func TestQuotaSpendDoesNotDecodeAFutureCacheVersion(t *testing.T) {
 	if err := os.WriteFile(dayCachePath("2026-10-24"), []byte(written), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadDayFile("2026-10-24"); len(got.Files) != 1 {
+	if got := obs.loadDayFile("2026-10-24"); len(got.Files) != 1 {
 		t.Fatalf("the writer's own shape was not kept: %+v", got)
 	}
 	if decoded != 2 {

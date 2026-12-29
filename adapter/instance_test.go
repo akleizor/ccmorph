@@ -227,8 +227,6 @@ func TestStartInstanceConcurrentMultiProfile(t *testing.T) {
 func TestInstanceAliveDoesNotBlockDuringEnsureModel(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	prevInv := inventoryFn
-	t.Cleanup(func() { inventoryFn = prevInv })
 
 	state := t.TempDir()
 	profiles := filepath.Join(state, "profiles")
@@ -245,13 +243,15 @@ func TestInstanceAliveDoesNotBlockDuringEnsureModel(t *testing.T) {
 	}
 	defer inst.Close()
 
-	inventoryFn = func(context.Context, string, string, *http.Client) ([]any, []string, error) {
-		close(entered)
-		<-release
-		return nil, nil, context.DeadlineExceeded
-	}
+	ensureCtx := withProbeHooks(context.Background(), probeHooks{
+		inventory: func(context.Context, string, string, *http.Client) ([]any, []string, error) {
+			close(entered)
+			<-release
+			return nil, nil, context.DeadlineExceeded
+		},
+	})
 	done := make(chan error, 1)
-	go func() { done <- inst.ensureModel(context.Background(), "m-new") }()
+	go func() { done <- inst.ensureModel(ensureCtx, "m-new") }()
 	<-entered
 
 	aliveDone := make(chan bool, 1)
@@ -313,6 +313,7 @@ func TestInstanceClassificationFailureIsolation(t *testing.T) {
 				cache := cachePath(profiles, second.URL)
 				required := "bad"
 				var want string
+				callCtx := context.Background()
 				switch failure {
 				case "cached-unusable":
 					if err := writeCache(cache, second.URL, []Row{{Model: "bad", Dialect: "unusable", Status: 404, Note: "unsupported"}}); err != nil {
@@ -320,11 +321,13 @@ func TestInstanceClassificationFailureIsolation(t *testing.T) {
 					}
 					want = fmt.Sprintf("model 'bad' is cached as unusable on %s (unsupported); choose another model. Cache: %s", second.URL, cache)
 				case "probed-unusable":
-					swap(t, &dialectAutoFn, func(context.Context, string, string, string) (string, string, int) {
-						return "unusable", "no metadata", 404
-					})
-					swap(t, &dialectOfFn, func(context.Context, string, string, string, bool) (string, string, int) {
-						return "unusable", "unsupported", 404
+					callCtx = withProbeHooks(callCtx, probeHooks{
+						dialectAuto: func(context.Context, string, string, string) (string, string, int) {
+							return "unusable", "no metadata", 404
+						},
+						dialectOf: func(context.Context, string, string, string, bool) (string, string, int) {
+							return "unusable", "unsupported", 404
+						},
 					})
 					want = fmt.Sprintf("model 'bad' is unusable on %s (unsupported)", second.URL)
 				case "lock-required", "lock-empty":
@@ -351,14 +354,14 @@ func TestInstanceClassificationFailureIsolation(t *testing.T) {
 						opts.Budget = &budget.TicketBudget{}
 					}
 					opts.Model = required
-					failed, startErr := StartInstance(opts)
+					failed, startErr := startInstance(callCtx, opts)
 					if failed != nil {
 						failed.Close()
 						t.Fatal("failed classification started an instance")
 					}
 					err = startErr
 				} else {
-					err = b.ensureModel(context.Background(), required)
+					err = b.ensureModel(callCtx, required)
 				}
 				if err == nil || err.Error() != want {
 					t.Fatalf("error = %v, want %q", err, want)

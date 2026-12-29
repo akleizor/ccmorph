@@ -64,6 +64,10 @@ const (
 // day needs only access checks; an archive overlay also needs file identity
 // so a replacement preserving size and mtime still invalidates it (#635).
 func scanReceipts(dir string, mode scanMode) (marks []fileMark, fingerprint string, partial, ok bool) {
+	return (archiveObserver{}).scanReceipts(dir, mode)
+}
+
+func (obs archiveObserver) scanReceipts(dir string, mode scanMode) (marks []fileMark, fingerprint string, partial, ok bool) {
 	entries, ok := dirEntries(dir)
 	if !ok {
 		return nil, "", false, false
@@ -79,8 +83,8 @@ func scanReceipts(dir string, mode scanMode) (marks []fileMark, fingerprint stri
 	case checkReadability:
 		return nil, "", !allReceiptsReadable(dir, entries), true
 	case markReceipts:
-		if receiptsListed != nil {
-			receiptsListed(dir)
+		if obs.receiptsListed != nil {
+			obs.receiptsListed(dir)
 		}
 		marks = make([]fileMark, 0, len(entries))
 	case fingerprintOverlay:
@@ -126,8 +130,8 @@ func allReceiptsReadable(dir string, entries []os.DirEntry) bool {
 	return true
 }
 
-func receiptMarks(dir string) ([]fileMark, bool, bool) {
-	marks, _, partial, ok := scanReceipts(dir, markReceipts)
+func (obs archiveObserver) receiptMarks(dir string) ([]fileMark, bool, bool) {
+	marks, _, partial, ok := obs.scanReceipts(dir, markReceipts)
 	return marks, partial, ok
 }
 
@@ -140,16 +144,16 @@ type receiptScan struct {
 	partial, ok bool
 }
 
-func (read archiveObserver) scanSource(dir string, day bool) receiptScan {
+func (obs archiveObserver) scanSource(dir string, day bool) receiptScan {
 	var archived []paths.UsageArchiveRow
 	if day {
 		var err error
-		archived, err = paths.ReadUsageArchiveObserved(dir+".jsonl", read)
+		archived, err = paths.ReadUsageArchiveObserved(dir+".jsonl", obs.archive)
 		if err != nil {
 			return receiptScan{}
 		}
 	}
-	marks, partial, ok := receiptMarks(dir)
+	marks, partial, ok := obs.receiptMarks(dir)
 	if archived == nil {
 		return receiptScan{marks: marks, partial: partial, ok: ok}
 	}
@@ -255,9 +259,9 @@ func dayMarks(usageDir, first, last, openFrom string) ([]dayMark, []string, bool
 
 // Permissions can change without moving a folder's mtime (#545). Sweep only
 // once on the ordinary hit or rebuild, after sampling the marks it vouches for.
-func daysReadable(dir string, days []dayMark) bool {
-	if daysSwept != nil {
-		daysSwept()
+func (obs archiveObserver) daysReadable(dir string, days []dayMark) bool {
+	if obs.daysSwept != nil {
+		obs.daysSwept()
 	}
 	for _, d := range days {
 		day := filepath.Join(dir, d.Name)
@@ -266,7 +270,7 @@ func daysReadable(dir string, days []dayMark) bool {
 		if archived {
 			mode = markReceipts
 		}
-		_, _, partial, listed := scanReceipts(day, mode)
+		_, _, partial, listed := obs.scanReceipts(day, mode)
 		if partial || (!listed && !archived) {
 			return false
 		}
@@ -274,10 +278,10 @@ func daysReadable(dir string, days []dayMark) bool {
 	return true
 }
 
-func (read archiveObserver) openMarks(usageDir string, names []string) (map[string][]fileMark, bool) {
+func (obs archiveObserver) openMarks(usageDir string, names []string) (map[string][]fileMark, bool) {
 	out := make(map[string][]fileMark, len(names))
 	for _, name := range names {
-		scan := read.scanSource(filepath.Join(usageDir, name), true)
+		scan := obs.scanSource(filepath.Join(usageDir, name), true)
 		if !scan.ok || scan.partial || scan.marks == nil {
 			return nil, false
 		}

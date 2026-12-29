@@ -252,17 +252,6 @@ func cachedSelection(base, cache string, cached []Row, required string) ([]Row, 
 	return out, nil
 }
 
-// classifyFn is the classification entry point tests can swap. A nil variable
-// runs classifyContext with no listing.
-var classifyFn func(ctx context.Context, base, key, cache, required string, auto bool) ([]Row, error)
-
-func classifyWith(ctx context.Context, base, key, cache, required string, auto bool, listing []any, fallback *error) ([]Row, error) {
-	if classifyFn != nil {
-		return classifyFn(ctx, base, key, cache, required, auto)
-	}
-	return classifyContext(ctx, base, key, cache, required, auto, listing, fallback)
-}
-
 func classifyContext(ctx context.Context, base, key, cache, required string, auto bool, listing []any, fallback *error) ([]Row, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -331,7 +320,7 @@ func classificationLockTimeout(base, cache, required string) ([]Row, error) {
 // falls back to dialectAuto's own GET; re-fetching the same document once per
 // model is what shoved a large gateway's launch past selectTimeout (#598).
 func autoVerdictContext(ctx context.Context, listing []any, dialects map[string]string, base, key, model string) (string, string, int) {
-	if listing == nil || dialectAutoFn != nil {
+	if listing == nil || probeHooksFromContext(ctx).dialectAuto != nil {
 		return dialectAuto(ctx, base, key, model)
 	}
 	return verdictForDeclared(dialects[model])

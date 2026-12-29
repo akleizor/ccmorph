@@ -18,31 +18,11 @@ type storedUsageRow struct {
 	file fileID
 }
 
-// readUsageDay merges original names, retaining both rows on an identity collision.
-// Its caller holds .move.lock while reading the folder and hash-bound archive.
-func readUsageDay(dir string) ([]storedUsageRow, error) {
-	return readUsageDayNoting(dir, nil)
-}
-
-// readUsageDayNoting is readUsageDay telling unreadable about each row that is
-// still there but could not be read, so the report can name it the way quota
-// and the export do (#654). A row gone between listing and read is the store's
-// own relocation and is skipped without a word, as every reader skips it.
-func readUsageDayNoting(dir string, unreadable func(path string, err error)) ([]storedUsageRow, error) {
-	return readUsageDayNotes(dir, unreadable, nil)
-}
-
 func readUsageDayNotingUncached(dir string, unreadable func(path string, err error)) ([]storedUsageRow, error) {
-	return readUsageDayNotesWith(dir, false, unreadable, nil)
+	return readUsageDayNotesOnRead(dir, false, unreadable, nil, nil)
 }
 
-// readUsageDayNotes is readUsageDayNoting that also tells moved about each
-// listed row gone before its read, for the reader that counts them.
-func readUsageDayNotes(dir string, unreadable func(path string, err error), moved func(path string)) ([]storedUsageRow, error) {
-	return readUsageDayNotesWith(dir, true, unreadable, moved)
-}
-
-func readUsageDayNotesWith(dir string, memoize bool, unreadable func(path string, err error), moved func(path string)) ([]storedUsageRow, error) {
+func readUsageDayNotesOnRead(dir string, memoize bool, unreadable func(path string, err error), moved func(path string), onRead func(string)) ([]storedUsageRow, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -53,7 +33,7 @@ func readUsageDayNotesWith(dir string, memoize bool, unreadable func(path string
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
-		data, file, err := readRowFile(path)
+		data, file, err := readRowFileWith(path, onRead)
 		if err != nil {
 			noteRowReadErr(path, err, unreadable, moved)
 			continue
@@ -129,18 +109,18 @@ func indexOverNoContent(archivePath, dir string) bool {
 	return paths.IsDir(dir)
 }
 
-// usageRowsNamed is readUsageDay limited to the given names: under each, the
+// usageRowsNamedWith is readUsageDayNotesOnRead limited to the given names: under each, the
 // live file and the archived row, merged by the store's one rule
-// (readUsageDayNoting), in name order. A lookup that names its rows pays for
+// (readUsageDayNotesOnRead), in name order. A lookup that names its rows pays for
 // those rows, never for the day. Merging the whole day — every archived row,
 // and every live file read from disk — once per lookup, several lookups for
 // each row a Stop pass writes, made a long transcript stamped on an archived
 // day hold the store's exclusive lock for minutes on a busy store (#654). The
 // archived twin a live row of another identity keeps beside it carries
 // paths.ArchiveCopySuffix, which no response's name ends in, so it is never
-// one of the names asked for. The error is readUsageDay's: a folder this run
+// one of the names asked for. The error is readUsageDayNotesOnRead's: a folder this run
 // cannot search, or an archive that does not verify.
-func usageRowsNamed(dir string, names []string) ([]storedUsageRow, error) {
+func usageRowsNamedWith(dir string, names []string, onRead func(string)) ([]storedUsageRow, error) {
 	if err := searchable(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -157,8 +137,8 @@ func usageRowsNamed(dir string, names []string) ([]storedUsageRow, error) {
 			continue
 		}
 		var row *storedUsageRow
-		// A row this pass cannot read is skipped, as readUsageDayNoting skips it.
-		if data, file, err := readRowFile(filepath.Join(dir, name)); err == nil {
+		// Skip unreadable rows, as the day reader does.
+		if data, file, err := readRowFileWith(filepath.Join(dir, name), onRead); err == nil {
 			row = &storedUsageRow{UsageArchiveRow: paths.UsageArchiveRow{Name: name, MTimeNS: file.mtimeNS, Data: data}, file: file}
 		}
 		// The archive's names are strictly ordered (ReadUsageArchive verifies it).
@@ -248,8 +228,12 @@ func nextObjectMember(data []byte, i int) (int, bool) {
 // usageRowsFor reads only the names one response can own, plus relay spills.
 // Live days keep their one-file lookup; only a day with an archive pays its scan.
 func usageRowsFor(dir, responseID, turnID string, allSpills bool) ([]storedUsageRow, error) {
+	return usageRowsForWith(dir, responseID, turnID, allSpills, nil)
+}
+
+func usageRowsForWith(dir, responseID, turnID string, allSpills bool, onRead func(string)) ([]storedUsageRow, error) {
 	if hasUsageArchive(dir) {
-		return usageRowsArchived(dir, responseID, turnID, allSpills)
+		return usageRowsArchivedWith(dir, responseID, turnID, allSpills, onRead)
 	}
 	primary, spills := rowNames(dir, responseID, turnID)
 	if allSpills {
@@ -279,7 +263,7 @@ func hasUsageArchive(dir string) bool {
 	return !errors.Is(dataErr, os.ErrNotExist) || !errors.Is(metaErr, os.ErrNotExist)
 }
 
-func usageRowsArchived(dir, responseID, turnID string, allSpills bool) ([]storedUsageRow, error) {
+func usageRowsArchivedWith(dir, responseID, turnID string, allSpills bool, onRead func(string)) ([]storedUsageRow, error) {
 	primary, spills := rowNames(dir, responseID, turnID)
 	primaryBase := filepath.Base(primary)
 	if !allSpills {
@@ -287,9 +271,9 @@ func usageRowsArchived(dir, responseID, turnID string, allSpills bool) ([]stored
 		for _, spill := range spills {
 			names = append(names, filepath.Base(spill))
 		}
-		return usageRowsNamed(dir, names)
+		return usageRowsNamedWith(dir, names, onRead)
 	}
-	rows, err := readUsageDay(dir)
+	rows, err := readUsageDayNotesOnRead(dir, true, nil, nil, onRead)
 	if err != nil {
 		return nil, err
 	}
@@ -360,7 +344,7 @@ type ReceiptNotes struct {
 // ReadUsageWindow is every receipt the store holds in its flat top level and in
 // the UTC days [first, last], read the way the report reads them: the flat
 // receipts first, then each day's live folder merged with its archive by the
-// store's one rule (readUsageDayNoting). The rows come back day folders first
+// store's one merge rule. The rows come back day folders first
 // and flat last, the order quota's month read counts them in, so a response
 // held under both names counts by its day folder's copy in every reader. A receipt still there that cannot be
 // read is passed to unreadable and skipped; a name gone between its listing and
@@ -420,6 +404,10 @@ func readUsageArchiveWith(path string, memoize bool) ([]paths.UsageArchiveRow, e
 }
 
 func visitUsageReceipts(base, first, last string, notes ReceiptNotes, memoize bool, visit func(UsageReceipt) error) error {
+	return visitUsageReceiptsWith(base, first, last, notes, memoize, nil, visit)
+}
+
+func visitUsageReceiptsWith(base, first, last string, notes ReceiptNotes, memoize bool, onRead func(string), visit func(UsageReceipt) error) error {
 	unreadable := notes.Unreadable
 	if unreadable == nil {
 		unreadable = func(string, error) {}
@@ -430,9 +418,9 @@ func visitUsageReceipts(base, first, last string, notes ReceiptNotes, memoize bo
 		}
 		return err
 	}
-	flat := readFlatReceipts(base, notes.Moved, unreadable)
+	flat := readFlatReceiptsWith(base, notes.Moved, unreadable, onRead)
 	for _, name := range paths.DayNames(base, first, last) {
-		if err := visitDayReceipts(filepath.Join(base, name), memoize, unreadable, notes.Moved, visit); err != nil {
+		if err := visitDayReceiptsWith(filepath.Join(base, name), memoize, unreadable, notes.Moved, onRead, visit); err != nil {
 			return err
 		}
 	}
@@ -444,10 +432,10 @@ func visitUsageReceipts(base, first, last string, notes ReceiptNotes, memoize bo
 	return nil
 }
 
-func readFlatReceipts(base string, moved func(string), unreadable func(string, error)) []UsageReceipt {
+func readFlatReceiptsWith(base string, moved func(string), unreadable func(string, error), onRead func(string)) []UsageReceipt {
 	var flat []UsageReceipt
 	for _, path := range flatRowFiles(base) {
-		data, _, err := readRowFile(path)
+		data, _, err := readRowFileWith(path, onRead)
 		if err != nil {
 			noteRowReadErr(path, err, unreadable, moved)
 			continue
@@ -457,7 +445,7 @@ func readFlatReceipts(base string, moved func(string), unreadable func(string, e
 	return flat
 }
 
-func visitDayReceipts(dir string, memoize bool, unreadable func(string, error), moved func(string), visit func(UsageReceipt) error) error {
+func visitDayReceiptsWith(dir string, memoize bool, unreadable func(string, error), moved func(string), onRead func(string), visit func(UsageReceipt) error) error {
 	if err := searchable(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		archived, aerr := readUsageArchiveWith(dir+".jsonl", memoize)
 		if aerr != nil || archived == nil {
@@ -470,7 +458,7 @@ func visitDayReceipts(dir string, memoize bool, unreadable func(string, error), 
 		}
 		return nil
 	}
-	rows, err := readUsageDayNotesWith(dir, memoize, unreadable, moved)
+	rows, err := readUsageDayNotesOnRead(dir, memoize, unreadable, moved, onRead)
 	if err != nil {
 		return err
 	}

@@ -715,8 +715,8 @@ above; it is not an argument for one process per profile.
   interactive Ctrl-C never unwinds the relay loop or loses a queued profile
   hop), and `SIGTERM`/`SIGHUP` are forwarded to the child; before Claude Code
   starts, all four signals cancel in-flight pre-launch waits (reachability
-  probes, hooks, provider bridge startup, and daemon leases), wait for cleanup,
-  and exit with the signal.
+  probes, hooks, provider bridge startup, and daemon leases). The launcher gives
+  the launch a bounded wait to finish, then stops its helpers and exits.
 - `SIGHUP` is trapped so `tmux kill-session` runs helper cleanup instead of
   leaving credentials or detached helpers behind.
 - `--parent-pid` watchdog: a private guarded adapter started with it exits when
@@ -1013,7 +1013,9 @@ Two consequences:
   350,000 was already honest — the window was never the bug.
 - **The window is the only lever on the trigger.** Claude Code uses the smaller of the
   context window and `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, so raising the larger one does
-  not move the trigger. `sessionRunner.runLaunch` sets both together or neither.
+  not move the trigger. `launchController.runLaunch` (`cli/run.go`) applies
+  the context plan; `contextLaunchSettings` derives the auto-compact override when
+  appropriate and leaves an explicit `--autocompact` flag in control.
 
 ### The invariant: compaction must fire before the endpoint refuses
 

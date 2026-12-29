@@ -104,16 +104,6 @@ func SessionProxyEnv() []string {
 	return append(ProxyEnv(), ProxyExemptionEnv()...)
 }
 
-const (
-	RemainingBudgetEnv  = budget.RemainingBudgetEnv
-	MaxAttemptBudgetEnv = budget.MaxAttemptBudgetEnv
-	MeteredBudgetEnv    = budget.MeteredBudgetEnv
-	MeteredReserveEnv   = budget.MeteredReserveEnv
-)
-
-// TicketBudgetEnv returns every ticket-budget control variable.
-func TicketBudgetEnv() []string { return budget.TicketBudgetEnv() }
-
 // LaunchEnv returns the per-launch environment variables cleared between launches.
 func LaunchEnv() []string {
 	return append([]string{
@@ -126,7 +116,7 @@ func LaunchEnv() []string {
 		"_CCMORPH_USAGE_TASK",
 		"_CCMORPH_USAGE_ATTEMPT",
 		"_CCMORPH_USAGE_PARENT",
-	}, TicketBudgetEnv()...)
+	}, budget.TicketBudgetEnv()...)
 }
 
 // ProfileEnv returns the keys a conf may set as env.<NAME>; the mapping keys come first.

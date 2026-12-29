@@ -282,9 +282,9 @@ type menuLayout struct {
 	cut, edges             bool
 }
 
-func (t uiTheme) measureMenu(rows []menuRow, numbered, noted bool) menuLayout {
+func measureMenu(rows []menuRow, numbered, noted, hasFooter bool) menuLayout {
 	height, columns := TermSize()
-	if t.footer != "" {
+	if hasFooter {
 		height--
 	}
 	_, room, width := menuWidths(rows, columns, len(rows), numbered)
@@ -401,7 +401,7 @@ func (t uiTheme) paintMenu(title string, m *menuState, v menuLayout, dumb bool) 
 		lines += 2
 	}
 	if t.footer != "" {
-		fmt.Fprintln(&w, "\033[2K"+t.footLine(columns))
+		fmt.Fprintln(&w, "\033[2K"+t.hintLine(t.footer, columns))
 		lines++
 	}
 	foot := "↑/↓ Move · Home/End Jump · Enter Select · Esc Cancel"
@@ -436,14 +436,4 @@ func EraseLines(n int) {
 	if n > 0 {
 		fmt.Fprintf(os.Stderr, "\033[%dA\r\033[J", n)
 	}
-}
-
-// footLine is the optional non-row line under a menu's rows, in the same
-// margin and gray as the hints around it. It returns "" when this invocation
-// carries no footer, so callers never print a blank line in its place.
-func (t uiTheme) footLine(columns int) string {
-	if t.footer == "" {
-		return ""
-	}
-	return uiMargin + t.gray + Fit(t.footer, columns-len(uiMargin)) + t.reset
 }

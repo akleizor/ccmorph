@@ -37,16 +37,16 @@ func TestAgyModelKnown(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "agy.conf"), []byte(probedConf), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := l.runner().modelKnown("agy", "claude-alpha-high"); got != 0 {
+	if got := modelKnown(l.runtimeEnv(), "agy", "claude-alpha-high"); got != 0 {
 		t.Fatalf("modelKnown(probed claude-alpha-high) = %d, want 0", got)
 	}
-	if got := l.runner().modelKnown("agy", "claude-unsizeable"); got != 0 {
+	if got := modelKnown(l.runtimeEnv(), "agy", "claude-unsizeable"); got != 0 {
 		t.Fatalf("modelKnown(probed miss claude-unsizeable) = %d, want 0", got)
 	}
-	if got := l.runner().modelKnown("agy", "claude-alpha"); got != 0 {
+	if got := modelKnown(l.runtimeEnv(), "agy", "claude-alpha"); got != 0 {
 		t.Fatalf("modelKnown(bare claude-alpha of claude-alpha-high) = %d, want 0", got)
 	}
-	if got := l.runner().modelKnown("agy", "claude-absent"); got != 1 {
+	if got := modelKnown(l.runtimeEnv(), "agy", "claude-absent"); got != 1 {
 		t.Fatalf("modelKnown(absent claude-absent) = %d, want 1", got)
 	}
 
@@ -54,7 +54,7 @@ func TestAgyModelKnown(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "agy-fresh.conf"), []byte("type=provider\nprovider=agy\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := l.runner().modelKnown("agy-fresh", "claude-alpha-high"); got != 2 {
+	if got := modelKnown(l.runtimeEnv(), "agy-fresh", "claude-alpha-high"); got != 2 {
 		t.Fatalf("modelKnown(unprobed agy) = %d, want 2 (unknown)", got)
 	}
 }
@@ -211,7 +211,7 @@ func TestCarrySessionSanitizesForeignThinkingOnAnthropicSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !l.runner().carrySessionFor(dirtyID, dstProjects, true) {
+	if !l.runtimeEnv().history().carrySessionFor(dirtyID, dstProjects, true) {
 		t.Fatal("dirty transcript was not carried")
 	}
 
@@ -242,7 +242,7 @@ func TestCarrySessionSanitizesForeignThinkingOnAnthropicSwitch(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(srcDir, cleanID+".jsonl"), []byte(cleanLine), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !l.runner().carrySessionFor(cleanID, dstProjects, true) {
+	if !l.runtimeEnv().history().carrySessionFor(cleanID, dstProjects, true) {
 		t.Fatal("clean transcript was not carried")
 	}
 	fiClean, err := os.Lstat(filepath.Join(dstDir, cleanID+".jsonl"))
@@ -267,13 +267,13 @@ func TestSanitizeForeignThinkingForProfileTargets(t *testing.T) {
 	writeConf("gw-prof", "type=api\n")
 
 	l := &launcher{dir: dir}
-	if l.runner().sanitizeForeignThinkingFor("agy-prof", true) {
+	if sanitizeForeignThinkingFor(l.runtimeEnv(), "agy-prof", true) {
 		t.Fatal("resuming onto provider=agy must not sanitize agy-thought")
 	}
-	if !l.runner().sanitizeForeignThinkingFor("other-prov", true) {
+	if !sanitizeForeignThinkingFor(l.runtimeEnv(), "other-prov", true) {
 		t.Fatal("resuming onto a non-agy provider profile must sanitize agy-thought")
 	}
-	if !l.runner().sanitizeForeignThinkingFor("gw-prof", false) {
+	if !sanitizeForeignThinkingFor(l.runtimeEnv(), "gw-prof", false) {
 		t.Fatal("resuming onto a non-provider profile must sanitize agy-thought")
 	}
 }

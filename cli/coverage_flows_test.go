@@ -62,7 +62,7 @@ func TestCoverageFlowsLaunchDriver(t *testing.T) {
 		checkFlowCases(t, Main, []flowCase{{"refuse before stage", []string{"--profile-ok"}, 1, "", "CCMORPH_MAX_ATTEMPT_MICRO_USD"}})
 	})
 	t.Run("metered cannot run stages", func(t *testing.T) {
-		act := func(args []string) int { return l.runLaunchMain(args, &budget.TicketBudget{Reserve: 1}) }
+		act := func(args []string) int { return l.controller().runLaunchMain(args, &budget.TicketBudget{Reserve: 1}) }
 		checkFlowCases(t, act, []flowCase{{"stage bypass refused", []string{"--profile-ok", "p"}, 1, "", "metered launch requires a full session"}})
 	})
 }

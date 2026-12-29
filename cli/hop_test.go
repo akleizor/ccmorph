@@ -70,7 +70,7 @@ func hopRun(t *testing.T, l *launcher, args ...string) (int, string) {
 	}
 	saved := os.Stdout
 	os.Stdout = w
-	rc := l.runner().hop(args)
+	rc := (hopFlow{env: l.runtimeEnv(), routes: l.runner().routes}).hop(args)
 	w.Close()
 	os.Stdout = saved
 	out, _ := io.ReadAll(r)
@@ -197,7 +197,7 @@ func hopGateRun(t *testing.T, l *launcher, name string) (bool, string) {
 	}
 	saved := os.Stderr
 	os.Stderr = w
-	passed := l.runner().hopCheck(name, f)
+	passed := (hopFlow{env: l.runtimeEnv(), routes: l.runner().routes}).hopCheck(name, f)
 	w.Close()
 	os.Stderr = saved
 	out, _ := io.ReadAll(r)
@@ -583,7 +583,7 @@ func TestHopChild(t *testing.T) {
 		profileDirs: os.Getenv("CCMORPH_TEST_HOP_PROFILES"),
 		env:         envCfg{backend: profile.BackendEnv()},
 	}
-	os.Exit(l.runner().hop(strings.Fields(os.Getenv("CCMORPH_TEST_HOP_ARGS"))))
+	os.Exit((hopFlow{env: l.runtimeEnv(), routes: l.runner().routes}).hop(strings.Fields(os.Getenv("CCMORPH_TEST_HOP_ARGS"))))
 }
 
 // TestHopFakeClaude stands in for Claude Code in the full-hop tests: a

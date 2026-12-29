@@ -55,7 +55,7 @@ func Verb(args []string) int {
 func (l *launchController) verb(args []string) int {
 	switch args[0] {
 	case "hop":
-		return l.session.hop(args[1:])
+		return (hopFlow{env: l.env, routes: l.session.routes}).hop(args[1:])
 	case "reload":
 		return l.reload(args[1:])
 	case "_slash_prompt":
@@ -83,7 +83,7 @@ func (flow *verbCLI) verb(args []string) int {
 	case "profile":
 		return flow.profileVerb(rest)
 	case "sessions":
-		return flow.sessions(rest)
+		return (&liveSessions{env: flow.env}).sessions(rest)
 	case "serve":
 		return flow.serve(rest)
 	}

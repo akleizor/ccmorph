@@ -5,9 +5,9 @@ Status: accepted (2026-11-29)
 ## Context
 
 The Go packages form one acyclic, tier-checked graph whose live authoritative
-specification is `.go-arch-lint.yml` (enforced on every build by
-`make boundaries`). Historically, `util` sat high in that graph, so a helper
-defined there could not be reached from `profile`, `ctxwindow`,
+specification is `.go-arch-lint.yml` (checked by `make boundaries`).
+Historically, `util` sat high in that graph, so a helper defined there could
+not be reached from `profile`, `ctxwindow`,
 `settingscompose`, or `shim`. Each time a rule was needed below `util`, it was
 written out again: #423 moved five predicates to `ordjson`; #422 moved the
 file predicates to `util/paths`; #544 found the model-id window marker
@@ -47,7 +47,10 @@ name the leaf; `util` does not re-export it.
 - `util/wire`: wire keys, tag validators, environment parsing helpers, and
   placeholder/carrier signature constants shared across shim, proxies, and
   drivers.
-- `util/budget`: metered ticket budget parsing and environment projection.
+- `util/budget`: guarded ticket budget parsing, environment projection, and
+  the four control-key names. `profile.LaunchEnv` includes those keys for
+  launch cleanup; consumers that need only the budget keys use
+  `budget.TicketBudgetEnv` directly.
 
 A new leaf needs a rule with callers in at least two packages that cannot
 reach each other's copy. It must take those callers in the same change.
@@ -60,9 +63,11 @@ reach each other's copy. It must take those callers in the same change.
 - Go AST single-owner guards in `cmd/ccmorph-core/arch_guards_test.go`
   (`TestLivenessProbeSingleOwner`, `TestFlockSingleOwner`,
   `TestShellQuoteSingleOwner`, `TestClaudeHomeSingleOwner`,
-  `TestSettingsFileNamesSingleOwner`, `TestWindowMarkerSingleOwner`) and
-  `util/psgrace_guard_test.go` (`TestPsGraceIsDecidedOnlyInPsOutput`) prevent
-  copies of leaf rules from returning outside their owning package.
+  `TestSettingsFileNamesSingleOwner`, `TestWindowMarkerSingleOwner`) prevent
+  duplicate leaf rules outside their owning packages. Where a rule depends
+  on what a name denotes, use `go/types` to resolve it rather than relying
+  on its spelling. The separate `TestPsGraceIsDecidedOnlyInPsOutput` guard in
+  `util/psgrace_guard_test.go` checks ownership of pipe grace.
 - `tests/repo_layout_test.py` guards the top-level package layout.
 
 ## Consequences

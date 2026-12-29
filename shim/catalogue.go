@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -438,6 +440,80 @@ func (r *ModelRoutes) mappingTarget(model string) (string, bool) {
 		return "", false
 	}
 	return *t, true
+}
+
+// behindTranslator is whether the upstream is the adapter's translator: its
+// route spec names a translator config. Safe on a nil route (no translator).
+func (r *ModelRoutes) behindTranslator() bool {
+	return r != nil && r.command != nil
+}
+
+// firstParty reports whether the endpoint that ultimately receives the
+// request is Anthropic's own API. The adapter's translator route fronts a
+// loopback translator, so its route spec's upstream names the real endpoint;
+// a shim started without a route uses its own Target.
+func (r *ModelRoutes) firstParty(target string) bool {
+	if r != nil && r.upstream != "" {
+		target = r.upstream
+	}
+	u, err := url.Parse(target)
+	if err != nil {
+		return false
+	}
+	return netroute.IsFirstPartyHost(u.Hostname())
+}
+
+// alreadyMapped returns the pre-map model_map key when an upstream edge proxy
+// already applied the single-hop rewrite for this request, verified against
+// this shim's own model_map and the body's current model id.
+func (r *ModelRoutes) alreadyMapped(h http.Header, bodyModel string) string {
+	from := modelid.TrimWindowMarker(strings.TrimSpace(h.Get(mappedFromHeader)))
+	if from == "" {
+		return ""
+	}
+	if target, ok := r.mappingTarget(from); ok && modelid.TrimWindowMarker(target) == modelid.TrimWindowMarker(bodyModel) {
+		return from
+	}
+	return ""
+}
+
+// resolve is (body to send, its doc, Anthropic id to answer as). It never
+// fails. The doc in is the caller's parse of body; the doc out is the parse of
+// the body out — the caller's own doc again when the model was left alone or
+// the rewrite came back as the same bytes (an encoder that refused).
+func (r *ModelRoutes) resolve(body []byte, d *doc, key string) ([]byte, *doc, string) {
+	if d == nil {
+		return body, d, ""
+	}
+	asked, ok := d.str("model")
+	if !ok {
+		return body, d, ""
+	}
+	base := modelid.TrimWindowMarker(asked)
+	// One lookup, on the id this request will be routed by: the window marker is
+	// stripped from it, the shell strips it before it hands a map its model and
+	// refuses a key that carries it, so a second lookup on the exact spelling
+	// could only pick a target nothing else resolved.
+	if mapped, ok := r.mappingTarget(asked); ok {
+		// Explicit maps are final: do not substitute even a newer Claude target.
+		out := withModel(d, modelid.TrimWindowMarker(mapped))
+		return out, reparse(out, d), base
+	}
+	if _, _, ok := claudeVersion(base); !ok {
+		return body, d, ""
+	}
+	served := r.catalogue.served(key, base)
+	chosen := resolveModel(base, served)
+	if chosen == base {
+		if len(served) > 0 && !served[base] {
+			fmt.Fprintf(os.Stderr, "shim: %s is not served and no same-family model of "+
+				"that version or newer is; sending it unchanged\n", base)
+		}
+		return body, d, base
+	}
+	fmt.Fprintf(os.Stderr, "shim: %s is not served; sending newest same-family %s\n", base, chosen)
+	out := withModel(d, chosen+asked[len(base):])
+	return out, reparse(out, d), chosen
 }
 
 // ensure prepares model; a non-empty result is the refusal message. d is the

@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -417,12 +416,13 @@ func (d *Server) listenControl() error {
 		return err
 	}
 
+	api := controlAPI{d}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/health", d.handleHealth)
-	mux.HandleFunc("/lease", d.handleLease)
-	mux.HandleFunc("/sessions", d.handleSessions)
-	mux.HandleFunc("/evict", d.handleEvict)
-	mux.HandleFunc("/drain", d.handleDrain)
+	mux.HandleFunc("/health", api.handleHealth)
+	mux.HandleFunc("/lease", api.handleLease)
+	mux.HandleFunc("/sessions", api.handleSessions)
+	mux.HandleFunc("/evict", api.handleEvict)
+	mux.HandleFunc("/drain", api.handleDrain)
 
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	d.mu.Lock()
@@ -811,134 +811,6 @@ func (d *Server) Drain() {
 	}
 	if shouldClose {
 		go d.Close()
-	}
-}
-
-func (d *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	d.mu.Lock()
-	names := make([]string, 0, len(d.pool.profiles))
-	for k := range d.pool.profiles {
-		names = append(names, k)
-	}
-	slices.Sort(names)
-	h := daemonclient.DaemonHealth{
-		PID:        os.Getpid(),
-		Binary:     d.control.binID,
-		ProxyEnv:   d.control.proxyEnv,
-		Version:    d.currentVersion(),
-		Supervised: d.supervised,
-		Draining:   d.control.draining,
-		Leases:     len(d.pool.leases),
-		Profiles:   names,
-	}
-	path, probe := d.control.binPath, d.control.versionProbe
-	d.mu.Unlock()
-	// GH-2209: the file at my own path may carry a newer release than the code
-	// running (upgrade in place, supervised daemon never restarted). The
-	// release is asked of the binary itself — my identity only ever stamps my
-	// own version, which would tie every release comparison to mtime.
-	h.Outdated = d.binaryCheck.check(h.Binary, path, probe)
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(h)
-}
-
-func (d *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
-	d.mu.Lock()
-	sessions := map[string]string{}
-	for _, l := range d.pool.leases {
-		if l.role == "session" && l.launcherPID > 0 {
-			sessions[strconv.Itoa(l.launcherPID)] = l.profile
-		}
-	}
-	d.mu.Unlock()
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(daemonclient.SessionsResponse{Sessions: sessions})
-}
-
-func (d *Server) handleEvict(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var req daemonclient.EvictRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Profile == "" {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-	d.Evict(req.Profile)
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write([]byte("{\"ok\":true}\n"))
-}
-
-func (d *Server) handleDrain(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write([]byte("{\"ok\":true}\n"))
-	if fl, ok := w.(http.Flusher); ok {
-		fl.Flush()
-	}
-	d.Drain()
-}
-
-func writeDrainingResponse(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Ccmorph-Draining", "1")
-	w.WriteHeader(http.StatusServiceUnavailable)
-	_, _ = w.Write([]byte("{\"error\":\"daemon draining\",\"draining\":true}\n"))
-}
-
-func (d *Server) handleLease(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	d.mu.Lock()
-	draining := d.control.closed || d.control.draining
-	d.mu.Unlock()
-	if draining {
-		writeDrainingResponse(w)
-		return
-	}
-	var req daemonclient.LeaseRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Profile == "" {
-		d.ensureIdleDaemonArmed()
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-	role := req.Role
-	if role != daemonclient.RoleSession {
-		role = daemonclient.RoleSubagent
-	}
-	id, port, err := d.AcquireProfile(req.Profile, req.Model, role, req.LauncherPID)
-	if err != nil {
-		if errors.Is(err, errDaemonDraining) {
-			writeDrainingResponse(w)
-			return
-		}
-		d.ensureIdleDaemonArmed()
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		var refusal *adapter.RefusalError
-		refused := errors.As(err, &refusal) && refusal.Refused
-		_ = json.NewEncoder(w).Encode(daemonclient.LeaseResponse{OK: false, Refused: refused, Error: err.Error()})
-		return
-	}
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	defer d.ReleaseLease(id)
-	_ = json.NewEncoder(w).Encode(daemonclient.LeaseResponse{
-		OK:         true,
-		PID:        os.Getpid(),
-		Port:       port,
-		Supervised: d.supervised,
-	})
-	if fl, ok := w.(http.Flusher); ok {
-		fl.Flush()
-	}
-	select {
-	case <-r.Context().Done():
-	case <-d.control.done:
 	}
 }
 

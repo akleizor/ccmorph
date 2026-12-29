@@ -837,7 +837,7 @@ func (q quotaFallback) retryQuotaFallback(r *http.Request, d *decision, resp *ht
 		if peekBalanceExhausted(resp) {
 			backoffModel = ""
 		}
-		q.proxy.opts.Edge.noteBackoff(failed, backoffModel, resp.Header.Get("Retry-After"), resp.StatusCode)
+		q.proxy.opts.Edge.backoff.noteAndLog(failed, backoffModel, resp.Header.Get("Retry-After"), resp.StatusCode, now, q.proxy.opts.Edge.logf)
 		if !d.edge.body.decoded {
 			return resp, nil
 		}

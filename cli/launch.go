@@ -39,7 +39,7 @@ type runtimeEnv struct {
 	launcherPID                                         int
 	env                                                 envCfg
 	colors                                              palette
-	claudeHelpMemo                                      *string
+	claudeArgs                                          claudeSyntax
 	profiles                                            profileStore
 }
 
@@ -203,7 +203,7 @@ func (l *launchController) launchMain(args []string) int {
 	l.session.routes.adapter.ticket = ticket
 	if ticket != nil {
 		// Only the private adapter child receives the checked pair.
-		for _, k := range profile.TicketBudgetEnv() {
+		for _, k := range budget.TicketBudgetEnv() {
 			os.Unsetenv(k)
 		}
 	}
@@ -329,7 +329,7 @@ func announceRelayNext(l *sessionState, next *relayNext) string {
 		}
 		fmt.Printf("\n%sccmorph:%s reloading %s%s%s...\n\n", l.env.colors.accent, l.env.colors.reset, l.env.colors.bold, label, l.env.colors.reset)
 		l.stopHelpers()
-		if err := (&verbCLI{env: l.env}).execInstalled(next); err != nil {
+		if err := execInstalled(l.env.libDir, next); err != nil {
 			l.env.log("relay reload exec fallback err=" + err.Error())
 		}
 		return next.session
@@ -727,22 +727,6 @@ func envGet(env []string, key string) (string, bool) { return wire.EnvGet(env, k
 func envHas(env []string, key string) bool { _, ok := wire.EnvGet(env, key); return ok }
 
 func envDrop(env []string, key string) []string { return wire.EnvDrop(env, key) }
-
-// claudeHelp is the installed claude's --help, read once for the verb and arity tables.
-func (l *runtimeEnv) claudeHelp() string {
-	if l.claudeHelpMemo != nil {
-		return *l.claudeHelpMemo
-	}
-	cmd := exec.Command("claude", "--help")
-	cmd.Env = budget.WithoutTicketBudget(cmd.Environ())
-	help, _ := cmd.Output()
-	text := string(help)
-	l.claudeHelpMemo = &text
-	return text
-}
-
-// claudeArity is the option arity table the argv walkers read, from claudeHelp.
-func (l *runtimeEnv) claudeArity() map[string]string { return claudeOptArities(l.claudeHelp()) }
 
 // isTTY is whether fd is a terminal; a package var so a test can run the
 // terminal launch's branch without one. The probe is util's, the one the

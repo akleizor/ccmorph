@@ -21,16 +21,16 @@ type servedOutcome struct {
 	lastMiss map[string]any
 }
 
-func (e *Edge) servedPath() string {
-	return filepath.Join(e.bridge(), "served."+strconv.Itoa(e.Parent)+".json")
+func servedPath(bridgeDir string, parent int) string {
+	return filepath.Join(bridgeDir, "served."+strconv.Itoa(parent)+".json")
 }
 
-// loadServed continues this very edge run's counters (a proxy that restarted
-// behind the same edge keeps its record); a record written by any other start
-// is no history of this one, so the counters begin at zero for it.
-func (e *Edge) loadServed() {
-	e.served.loaded = true
-	b, err := paths.ReadRegularFile(e.servedPath()) // nonblocking: a FIFO under the name must not hold a turn's reply
+// load continues this very edge run's counters (a proxy that restarted behind
+// the same edge keeps its record); a record written by any other start is no
+// history of this one, so the counters begin at zero for it.
+func (s *servedOutcome) load(path, parentStarted string) {
+	s.loaded = true
+	b, err := paths.ReadRegularFile(path) // nonblocking: a FIFO under the name must not hold a turn's reply
 	if err != nil {
 		return
 	}
@@ -43,10 +43,10 @@ func (e *Edge) loadServed() {
 	if json.Unmarshal(b, &rec) != nil || rec.Turns == nil || rec.Misses == nil {
 		return
 	}
-	if (rec.EdgeStarted == nil) != (e.ParentStarted == "") || (rec.EdgeStarted != nil && *rec.EdgeStarted != e.ParentStarted) {
+	if (rec.EdgeStarted == nil) != (parentStarted == "") || (rec.EdgeStarted != nil && *rec.EdgeStarted != parentStarted) {
 		return
 	}
-	e.served.turns, e.served.misses, e.served.lastMiss = *rec.Turns, *rec.Misses, rec.LastMiss
+	s.turns, s.misses, s.lastMiss = *rec.Turns, *rec.Misses, rec.LastMiss
 }
 
 // CountServed records one audited session turn's verdict: turns and misses
@@ -63,8 +63,9 @@ func (e *Edge) CountServed(miss bool, line string) {
 	if e.handoffs.stopped {
 		return // what Stop leaves is final: no record for a proxy that is going
 	}
+	path := servedPath(e.bridge(), e.Parent)
 	if !e.served.loaded {
-		e.loadServed()
+		e.served.load(path, e.ParentStarted)
 	}
 	e.served.turns++
 	if miss {
@@ -77,6 +78,5 @@ func (e *Edge) CountServed(miss bool, line string) {
 	}
 	b, _ := json.Marshal(map[string]any{"edge": e.Parent, "edge_started": started,
 		"turns": e.served.turns, "misses": e.served.misses, "last_miss": e.served.lastMiss})
-	path := e.servedPath()
 	_ = paths.AtomicWrite(paths.WriteIn{Path: path, Temp: filepath.Base(path) + ".*.tmp", Data: b, Mode: 0o600}) // the turn stands; the record missed one
 }

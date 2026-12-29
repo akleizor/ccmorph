@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/importer"
 	"go/parser"
 	"go/token"
@@ -54,457 +55,334 @@ func walkNonTestGo(tree fs.FS, visit func(path string, f *ast.File, fset *token.
 	return files, err
 }
 
-// scanLivenessProbes flags syscall.Kill(..., 0), syscall.Kill(..., syscall.Signal(0)),
-// and (*os.Process).Signal(syscall.Signal(0)) outside util/proc/.
-func scanLivenessProbes(tree fs.FS) ([]token.Position, error) {
-	var findings []token.Position
-	files, err := walkNonTestGo(tree, func(path string, f *ast.File, fset *token.FileSet) {
-		if strings.HasPrefix(path, "util/proc/") {
-			return
+// scanGuardNodes applies the same check to typed builds and fixture files.
+func scanGuardNodes(fset *token.FileSet, files []*ast.File, owner string, match func(ast.Node, []ast.Node) bool) []string {
+	var findings []string
+	for _, f := range files {
+		if strings.HasPrefix(fset.PositionFor(f.Pos(), false).Filename, owner+"/") {
+			continue
 		}
-		sysNames, sysDot := importNames(f, "syscall")
-		ast.Inspect(f, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			// syscall.Kill(pid, 0) or syscall.Kill(pid, syscall.Signal(0))
-			if isPkgCall(call.Fun, sysNames, sysDot, "Kill") && len(call.Args) == 2 && isZeroSignal(call.Args[1], sysNames, sysDot) {
-				findings = append(findings, fset.PositionFor(call.Pos(), false))
-				return true
-			}
-			// proc.Signal(syscall.Signal(0)) — skip the inner syscall.Signal(0) conversion itself.
-			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Signal" && !isPkgCall(call.Fun, sysNames, sysDot, "Signal") && len(call.Args) == 1 && isZeroSignal(call.Args[0], sysNames, sysDot) {
-				findings = append(findings, fset.PositionFor(call.Pos(), false))
-			}
-			return true
-		})
-	})
-	if err != nil {
-		return nil, err
-	}
-	if files == 0 {
-		return nil, fmt.Errorf("liveness probe guard scanned zero Go files")
-	}
-	return findings, nil
-}
-
-func scanDirectFlock(tree fs.FS) ([]token.Position, error) {
-	var findings []token.Position
-	files, err := walkNonTestGo(tree, func(path string, f *ast.File, fset *token.FileSet) {
-		if strings.HasPrefix(path, "util/paths/") {
-			return
-		}
-		sysNames, sysDot := importNames(f, "syscall")
 		ast.PreorderStack(f, nil, func(n ast.Node, stack []ast.Node) bool {
-			expr, ok := n.(ast.Expr)
-			if !ok || !isPkgCall(expr, sysNames, sysDot, "Flock") {
-				return true
-			}
-			// A selector's member is not an unqualified dot-import reference.
-			if parent, ok := stack[len(stack)-1].(*ast.SelectorExpr); ok && parent.Sel == n {
-				return true
-			}
-			findings = append(findings, fset.PositionFor(n.Pos(), false))
-			return true
-		})
-	})
-	if err != nil {
-		return nil, err
-	}
-	if files == 0 {
-		return nil, fmt.Errorf("flock single-owner guard scanned zero Go files")
-	}
-	return findings, nil
-}
-
-func TestFlockSingleOwner(t *testing.T) {
-	t.Parallel()
-	findings, err := scanDirectFlock(os.DirFS(repoRoot(t)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, pos := range findings {
-		t.Errorf("%s: direct syscall.Flock outside util/paths; use paths.FlockFile / paths.FlockContext", pos)
-	}
-
-	syn := fstest.MapFS{
-		"util/paths/ok.go": {Data: []byte("package paths\nimport \"syscall\"\nfunc f(fd int) { _ = syscall.Flock(fd, 0) }\n")},
-		"other/bad.go": {Data: []byte(`package other
-import "syscall"
-var negFlock = syscall.Flock
-func f(fd int) { _ = syscall.Flock(fd, 0) }
-`)},
-		"other/alias.go": {Data: []byte(`package other
-import s "syscall"
-var aliasFlock = s.Flock
-`)},
-		"other/dot.go": {Data: []byte(`package other
-import . "syscall"
-import example "example.org/other"
-var dotFlock = Flock
-var unrelated = example.Flock
-`)},
-		"other/ok_test.go": {Data: []byte("package other\nimport \"syscall\"\nfunc f(fd int) { _ = syscall.Flock(fd, 0) }\n")},
-	}
-	got, err := scanDirectFlock(syn)
-	if err != nil {
-		t.Fatalf("self-test failed: %v", err)
-	}
-	want := []string{"other/alias.go:3", "other/bad.go:3", "other/bad.go:4", "other/dot.go:4"}
-	var locations []string
-	for _, pos := range got {
-		locations = append(locations, fmt.Sprintf("%s:%d", pos.Filename, pos.Line))
-	}
-	if !slices.Equal(locations, want) {
-		t.Fatalf("self-test findings = %v, want %v", locations, want)
-	}
-}
-
-func scanShellQuote(tree fs.FS) ([]token.Position, error) {
-	var findings []token.Position
-	files, err := walkNonTestGo(tree, func(path string, f *ast.File, fset *token.FileSet) {
-		if strings.HasPrefix(path, "util/paths/") {
-			return
-		}
-		names, dot := importNames(f, "strings")
-		ast.Inspect(f, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok || len(call.Args) != 3 || !isPkgCall(ast.Unparen(call.Fun), names, dot, "ReplaceAll") ||
-				!isStringLit(ast.Unparen(call.Args[1]), "'") {
-				return true
-			}
-			lit, ok := ast.Unparen(call.Args[2]).(*ast.BasicLit)
-			if ok && lit.Kind == token.STRING {
-				replacement, err := strconv.Unquote(lit.Value)
-				if err == nil && (strings.Contains(replacement, `'\''`) || strings.Contains(replacement, `'"'"'`)) {
-					findings = append(findings, fset.PositionFor(call.Pos(), false))
-				}
+			if match(n, stack) {
+				findings = append(findings, fset.PositionFor(n.Pos(), false).String())
 			}
 			return true
 		})
-	})
-	if err == nil && files == 0 {
-		err = fmt.Errorf("shell quote single-owner guard scanned zero Go files")
 	}
-	return findings, err
+	return findings
 }
 
-func TestShellQuoteSingleOwner(t *testing.T) {
-	t.Parallel()
-	findings, err := scanShellQuote(os.DirFS(repoRoot(t)))
-	if err != nil {
-		t.Fatal(err)
+func guardMember(id *ast.Ident, info *types.Info, pkg string) string {
+	obj := info.Uses[id]
+	if obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == pkg && obj.Parent() == obj.Pkg().Scope() {
+		return obj.Name()
 	}
-	for _, pos := range findings {
-		t.Errorf("%s: shell single-quote escaping outside util/paths; use paths.ShellQuote", pos)
-	}
-
-	quote := []byte(`package sample
-import "strings"
-func quote(s string) string { return strings.ReplaceAll(s, "'", "'\\''") }
-func shlex(s string) string { return strings.ReplaceAll(s, "'", "'\"'\"'") }
-func strip(s string) string { return strings.ReplaceAll(s, "'", "") }
-`)
-	got, err := scanShellQuote(fstest.MapFS{
-		"util/paths/quote.go": {Data: quote},
-		"other/quote.go":      {Data: quote},
-		"other/quote_test.go": {Data: quote},
-	})
-	if err != nil {
-		t.Fatalf("self-test failed: %v", err)
-	}
-	if len(got) != 2 || got[0].Filename != "other/quote.go" || got[0].Line != 3 || got[1].Line != 4 {
-		t.Fatalf("self-test findings = %v, want [other/quote.go:3 other/quote.go:4]", got)
-	}
+	return ""
 }
 
-func isPkgCall(fun ast.Expr, names map[string]bool, dot bool, target string) bool {
-	switch x := fun.(type) {
-	case *ast.SelectorExpr:
-		id, ok := x.X.(*ast.Ident)
-		return ok && names[id.Name] && x.Sel.Name == target
+func guardIdent(e ast.Expr) *ast.Ident {
+	switch x := ast.Unparen(e).(type) {
 	case *ast.Ident:
-		return dot && x.Name == target
-	default:
-		return false
+		return x
+	case *ast.SelectorExpr:
+		return x.Sel
 	}
+	return nil
 }
 
-func isZeroIntLit(e ast.Expr) bool {
-	lit, ok := e.(*ast.BasicLit)
-	return ok && lit.Kind == token.INT && lit.Value == "0"
+func directCallOperand(n ast.Node, stack []ast.Node) bool {
+	for i := len(stack) - 1; i >= 0; i-- {
+		switch p := stack[i].(type) {
+		case *ast.SelectorExpr:
+			if p.Sel != n {
+				return false
+			}
+		case *ast.ParenExpr:
+		case *ast.CallExpr:
+			return p.Fun == n
+		default:
+			return false
+		}
+		n = stack[i]
+	}
+	return false
 }
 
-func isZeroSignal(e ast.Expr, sysNames map[string]bool, sysDot bool) bool {
-	if isZeroIntLit(e) {
-		return true
-	}
-	call, ok := e.(*ast.CallExpr)
-	if !ok || len(call.Args) != 1 {
+func guardZero(e ast.Expr, info *types.Info) bool {
+	v := info.Types[e].Value
+	return v != nil && v.Kind() == constant.Int && constant.Sign(v) == 0
+}
+
+func scanLivenessProbes(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+	return scanGuardNodes(fset, files, "util/proc", func(n ast.Node, stack []ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.Ident:
+			return guardMember(x, info, "syscall") == "Kill" && !directCallOperand(x, stack)
+		case *ast.CallExpr:
+			id := guardIdent(x.Fun)
+			if guardMember(id, info, "syscall") == "Kill" {
+				return len(x.Args) == 2 && guardZero(x.Args[1], info)
+			}
+			obj := info.Uses[id]
+			return obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "os" && obj.Name() == "Signal" && len(x.Args) == 1 && guardZero(x.Args[0], info)
+		}
 		return false
+	})
+}
+
+func scanDirectFlock(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+	return scanGuardNodes(fset, files, "util/paths", func(n ast.Node, _ []ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return false
+		}
+		name := guardMember(id, info, "syscall")
+		return name == "Flock" || name == "SYS_FLOCK"
+	})
+}
+
+func guardString(e ast.Expr, info *types.Info) string {
+	v := info.Types[e].Value
+	if v != nil && v.Kind() == constant.String {
+		return constant.StringVal(v)
 	}
-	return isPkgCall(call.Fun, sysNames, sysDot, "Signal") && isZeroIntLit(call.Args[0])
+	return ""
+}
+
+func shellQuotePair(old, replacement ast.Expr, info *types.Info) bool {
+	s := guardString(replacement, info)
+	return guardString(old, info) == "'" && (strings.Contains(s, `'\''`) || strings.Contains(s, `'"'"'`))
+}
+
+func shellQuoteCall(call *ast.CallExpr, info *types.Info) bool {
+	switch guardMember(guardIdent(call.Fun), info, "strings") {
+	case "ReplaceAll", "Replace":
+		return shellQuotePair(call.Args[1], call.Args[2], info)
+	case "NewReplacer":
+		for i := 0; i+1 < len(call.Args); i += 2 {
+			if shellQuotePair(call.Args[i], call.Args[i+1], info) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func scanShellQuote(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+	return scanGuardNodes(fset, files, "util/paths", func(n ast.Node, _ []ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		return ok && shellQuoteCall(call, info)
+	})
+}
+
+type lockedImporter struct {
+	mu  sync.Mutex
+	imp types.Importer
+}
+
+func (l *lockedImporter) Import(path string) (*types.Package, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.imp.Import(path)
+}
+
+var sharedFixtureImporter = &lockedImporter{imp: importer.ForCompiler(token.NewFileSet(), "source", nil)}
+
+func assertGuardFixture(t *testing.T, path, src string, scan typedGuardScan, lines ...int) {
+	t.Helper()
+	got := typedGuardFixture(t, fstest.MapFS{path: {Data: []byte(src)}}, sharedFixtureImporter, scan)
+	var want []string
+	for _, line := range lines {
+		want = append(want, fmt.Sprintf("%s:%d", path, line))
+	}
+	for i, s := range got {
+		got[i] = s[:strings.LastIndexByte(s, ':')]
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("fixture findings = %v, want %v", got, want)
+	}
 }
 
 func TestLivenessProbeSingleOwner(t *testing.T) {
 	t.Parallel()
-	findings, err := scanLivenessProbes(os.DirFS(repoRoot(t)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, pos := range findings {
-		t.Errorf("%s: direct signal-0 liveness probe outside util/proc/; call util/proc.Probe or ProbeGroup instead", pos)
-	}
-
-	synthetic := fstest.MapFS{
-		"util/proc/proc.go": {Data: []byte(`package proc
-import "syscall"
-func Probe(pid int) error { return syscall.Kill(pid, 0) }
-`)},
-		"pkg/bad_kill.go": {Data: []byte(`package pkg
-import "syscall"
-func alive(pid int) bool { return syscall.Kill(pid, 0) == nil }
-`)},
-		"pkg/bad_sig.go": {Data: []byte(`package pkg
+	walkTypedPackages(t, scanLivenessProbes)
+	assertGuardFixture(t, "pkg/signals.go", `package pkg
 import ("os"; sys "syscall")
-func alive(p *os.Process) bool { return p.Signal(sys.Signal(0)) == nil }
-`)},
-		"pkg/ok_term.go": {Data: []byte(`package pkg
-import "syscall"
-func stop(pid int) { _ = syscall.Kill(pid, syscall.SIGTERM) }
-`)},
-	}
-	got, err := scanLivenessProbes(synthetic)
-	if err != nil {
-		t.Fatalf("self-test failed: %v", err)
-	}
-	if len(got) != 2 || got[0].Filename != "pkg/bad_kill.go" || got[1].Filename != "pkg/bad_sig.go" {
-		t.Fatalf("self-test findings = %v, want [pkg/bad_kill.go, pkg/bad_sig.go]", got)
-	}
+const zero = 0
+var k = sys.Kill
+func f(pid int,p *os.Process) {
+ _ = sys.Kill(pid, 0)
+ _ = sys.Kill(pid, zero)
+ _ = (sys.Kill)(pid, 0x0)
+ _ = sys.Kill(pid, sys.Signal(0))
+ _ = sys.Kill(pid, 0+0)
+ _ = p.Signal(sys.Signal(zero))
+ _ = sys.Kill(pid, sys.SIGTERM)
+}
+`, scanLivenessProbes, 4, 6, 7, 8, 9, 10, 11)
+	assertGuardFixture(t, "pkg/dot.go", `package pkg; import . "syscall"; var k = Kill`, scanLivenessProbes, 1)
+	assertGuardFixture(t, "util/proc/ok.go", `package proc; import "syscall"; var k = syscall.Kill`, scanLivenessProbes)
 }
 
-// scanClaudeHomeBuild flags constructing ~/.claude via filepath.Join / installJoin
-// with a home variable (not project-local cwd/folder) outside util/paths/.
-func scanClaudeHomeBuild(tree fs.FS) ([]token.Position, error) {
-	var findings []token.Position
-	files, err := walkNonTestGo(tree, func(path string, f *ast.File, fset *token.FileSet) {
-		if strings.HasPrefix(path, "util/paths/") {
-			return
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok || len(call.Args) < 2 {
-				return true
-			}
-			// Check for ".claude" as the second argument of a path join whose first
-			// argument looks like a home directory (not project folder/cwd).
-			if !isStringLit(call.Args[1], ".claude") {
-				return true
-			}
-			if isProjectLocalBase(call.Args[0]) {
-				return true
-			}
-			findings = append(findings, fset.PositionFor(call.Pos(), false))
-			return true
-		})
-	})
-	if err != nil {
-		return nil, err
-	}
-	if files == 0 {
-		return nil, fmt.Errorf("ClaudeHome guard scanned zero Go files")
-	}
-	return findings, nil
+func TestFlockSingleOwner(t *testing.T) {
+	t.Parallel()
+	walkTypedPackages(t, scanDirectFlock)
+	assertGuardFixture(t, "pkg/flock.go", `package pkg
+import s "syscall"
+var negFlock = s.Flock
+func f(fd int) { _ = s.Flock(fd, 0) }
+var raw = s.SYS_FLOCK
+func g() { _, _, _ = s.Syscall(s.SYS_FLOCK, 0, 0, 0) }
+`, scanDirectFlock, 3, 4, 5, 6)
+	assertGuardFixture(t, "pkg/dot.go", `package pkg
+import . "syscall"
+var dotFlock = Flock
+func f() { _, _, _ = RawSyscall(SYS_FLOCK, 0, 0, 0) }
+func ok(SYS_FLOCK int) int { return SYS_FLOCK }
+`, scanDirectFlock, 3, 4)
+	assertGuardFixture(t, "util/paths/ok.go", `package paths; import "syscall"; var f = syscall.Flock`, scanDirectFlock)
 }
 
-func isStringLit(e ast.Expr, want string) bool {
-	lit, ok := e.(*ast.BasicLit)
-	if !ok || lit.Kind != token.STRING {
-		return false
-	}
-	s, err := strconv.Unquote(lit.Value)
-	return err == nil && s == want
+func TestShellQuoteSingleOwner(t *testing.T) {
+	t.Parallel()
+	walkTypedPackages(t, scanShellQuote)
+	const fixture = `package sample
+import s "strings"
+func quote(v string) string { return s.ReplaceAll(v, "'", "'\\''") }
+func shlex(v string) string { return s.ReplaceAll(v, "'", "'\"'\"'") }
+func replace(v string) string { return s.Replace(v, "'", "'\\''", -1) }
+var replacer = s.NewReplacer("a", "b", "'", "'\"'\"'")
+func strip(v string) string { return s.ReplaceAll(v, "'", "") }
+`
+	assertGuardFixture(t, "other/quote.go", fixture, scanShellQuote, 3, 4, 5, 6)
+	assertGuardFixture(t, "util/paths/quote.go", fixture, scanShellQuote)
 }
 
 func isProjectLocalBase(e ast.Expr) bool {
-	id, ok := e.(*ast.Ident)
+	id, ok := ast.Unparen(e).(*ast.Ident)
 	if !ok {
 		return false
 	}
-	name := strings.ToLower(id.Name)
-	return name == "cwd" || name == "folder" || name == "workdir" || name == "projectdir"
+	switch strings.ToLower(id.Name) {
+	case "cwd", "folder", "workdir", "projectdir":
+		return true
+	}
+	return false
+}
+
+// Path operands are not user-facing diagnostic sentences.
+func isPathText(s string) bool {
+	return strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~/") || !strings.ContainsAny(s, " \t\r\n")
+}
+
+func scanClaudeHomeBuild(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+	return scanGuardNodes(fset, files, "util/paths", func(n ast.Node, _ []ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && len(call.Args) >= 2 && guardString(call.Args[1], info) == ".claude" && !isProjectLocalBase(call.Args[0]) {
+			return true
+		}
+		e, ok := n.(ast.Expr)
+		if !ok {
+			return false
+		}
+		s := guardString(e, info)
+		return strings.Contains(s, "/") && isPathText(s) && slices.Contains(strings.Split(s, "/"), ".claude")
+	})
 }
 
 func TestClaudeHomeSingleOwner(t *testing.T) {
 	t.Parallel()
-	findings, err := scanClaudeHomeBuild(os.DirFS(repoRoot(t)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, pos := range findings {
-		t.Errorf("%s: builds ~/.claude directly outside util/paths/; call paths.ClaudeHome() or paths.ClaudeHomeFor(home) instead", pos)
-	}
-
-	synthetic := fstest.MapFS{
-		"util/paths/paths.go": {Data: []byte(`package paths
+	walkTypedPackages(t, scanClaudeHomeBuild)
+	assertGuardFixture(t, "pkg/home.go", `package pkg
 import "path/filepath"
-func ClaudeHomeFor(home string) string { return filepath.Join(home, ".claude") }
-`)},
-		"pkg/bad.go": {Data: []byte(`package pkg
-import "path/filepath"
-func f(home string) string { return filepath.Join(home, ".claude", "plugins") }
-`)},
-		"pkg/ok_project.go": {Data: []byte(`package pkg
-import "path/filepath"
-func f(cwd string) string { return filepath.Join(cwd, ".claude") }
-`)},
-	}
-	got, err := scanClaudeHomeBuild(synthetic)
-	if err != nil {
-		t.Fatalf("self-test failed: %v", err)
-	}
-	if len(got) != 1 || got[0].Filename != "pkg/bad.go" {
-		t.Fatalf("self-test findings = %v, want [pkg/bad.go]", got)
-	}
+func bad(home string) string { return filepath.Join(home, ".claude", "plugins") }
+func good(cwd string) string { return filepath.Join(cwd, ".claude") }
+func concat(home string) string { return home + "/.claude" }
+var suffix = ".claude/plugins"
+var direct = "/.claude"
+var description = "stores state inside ~/.claude"
+// A comment may mention ~/.claude/settings.json.
+`, scanClaudeHomeBuild, 3, 5, 6, 7)
+	assertGuardFixture(t, "util/paths/home.go", `package paths; var home = "/.claude"`, scanClaudeHomeBuild)
 }
 
-var ownedSettingsFiles = map[string]bool{
-	"settings.json":            true,
-	"settings.local.json":      true,
-	"settings.profile.json":    true,
-	"settings.policy.json":     true,
-	"cache/settings.base.json": true,
+var ownedSettingsFiles = []string{
+	"settings.json", "settings.local.json", "settings.profile.json", "settings.policy.json", "settings.base.json",
 }
 
-// scanSettingsFileNames flags raw Claude settings filename literals outside
-// settingscompose/. Only antigravity-cli's own settings.json literal is exempt
-// in agyadapter/auth.go; ccmorph-owned filenames there are still rejected.
-func scanSettingsFileNames(tree fs.FS) ([]token.Position, error) {
-	var findings []token.Position
-	files, err := walkNonTestGo(tree, func(path string, f *ast.File, fset *token.FileSet) {
-		if strings.HasPrefix(path, "settingscompose/") {
-			return
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			lit, ok := n.(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING {
-				return true
-			}
-			s, err := strconv.Unquote(lit.Value)
-			if err == nil && ownedSettingsFiles[s] && !(path == "agyadapter/auth.go" && s == "settings.json") {
-				findings = append(findings, fset.PositionFor(lit.Pos(), false))
-			}
+func isOwnedSettingsPath(s string) bool {
+	if !isPathText(s) {
+		return false
+	}
+	for _, name := range ownedSettingsFiles {
+		if strings.Contains("/"+s+"/", "/"+name+"/") {
 			return true
-		})
+		}
+	}
+	return false
+}
+
+func scanSettingsFileNames(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+	return scanGuardNodes(fset, files, "settingscompose", func(n ast.Node, _ []ast.Node) bool {
+		e, ok := n.(ast.Expr)
+		if !ok {
+			return false
+		}
+		s := guardString(e, info)
+		// Imported constants belong to settingscompose, not the using package.
+		if id := guardIdent(e); id != nil {
+			if obj := info.Uses[id]; obj != nil && obj.Pkg() != nil && strings.HasSuffix(obj.Pkg().Path(), "/settingscompose") {
+				return false
+			}
+		}
+		// Antigravity's upstream CLI file does not belong to settingscompose.
+		return isOwnedSettingsPath(s) && !(s == "settings.json" && fset.PositionFor(e.Pos(), false).Filename == "agyadapter/auth.go")
 	})
-	if err != nil {
-		return nil, err
-	}
-	if files == 0 {
-		return nil, fmt.Errorf("settings filename guard scanned zero Go files")
-	}
-	return findings, nil
 }
 
 func TestSettingsFileNamesSingleOwner(t *testing.T) {
 	t.Parallel()
-	findings, err := scanSettingsFileNames(os.DirFS(repoRoot(t)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, pos := range findings {
-		t.Errorf("%s: Claude settings filename spelled outside settingscompose/; use settingscompose.*File constants", pos)
-	}
-
-	synthetic := fstest.MapFS{
-		"settingscompose/rules.go": {Data: []byte(`package settingscompose
-const GeneratedFile = "settings.json"
-const LocalFile = "settings.local.json"
-`)},
-		"agyadapter/auth.go": {Data: []byte(`package agyadapter
-var external = "settings.json"
-var owned = "settings.local.json"
-`)},
-		"pkg/bad.go": {Data: []byte(`package pkg
+	walkTypedPackages(t, scanSettingsFileNames)
+	assertGuardFixture(t, "pkg/settings.go", `package pkg
 var p = "settings.local.json"
-`)},
-		"pkg/ok.go": {Data: []byte(`package pkg
-var p = "other.json"
-`)},
-	}
-	got, err := scanSettingsFileNames(synthetic)
-	if err != nil {
-		t.Fatalf("self-test failed: %v", err)
-	}
-	if len(got) != 2 || got[0].Filename != "agyadapter/auth.go" || got[0].Line != 3 || got[1].Filename != "pkg/bad.go" {
-		t.Fatalf("self-test findings = %v, want [agyadapter/auth.go:3 pkg/bad.go]", got)
-	}
+func concat(dir string) string { return dir + "/settings.json" }
+var base = "/cache/settings.base.json"
+var profile = "/settings.profile.json"
+var policy = "/settings.policy.json"
+var description = "settings.json and its env must be objects"
+`, scanSettingsFileNames, 2, 3, 4, 5, 6)
+	assertGuardFixture(t, "agyadapter/auth.go", "package agyadapter\nvar external = \"settings.json\"\nvar owned = \"settings.local.json\"", scanSettingsFileNames, 3)
+	assertGuardFixture(t, "settingscompose/rules.go", `package settingscompose; var p = "settings.json"`, scanSettingsFileNames)
 }
 
-// scanWindowMarker flags the literal "[1m]" token outside util/modelid/.
-// Human-readable error prose containing "[1m]" as part of a longer sentence is
-// allowed; exact "[1m]" / "[1M]" string literals used in parsing or formatting
-// must go through modelid.WindowMarker / modelid.TrimWindowMarker.
-func scanWindowMarker(tree fs.FS) ([]token.Position, error) {
-	var findings []token.Position
-	files, err := walkNonTestGo(tree, func(path string, f *ast.File, fset *token.FileSet) {
-		if strings.HasPrefix(path, "util/modelid/") {
-			return
+func scanWindowMarker(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+	return scanGuardNodes(fset, files, "util/modelid", func(n ast.Node, _ []ast.Node) bool {
+		switch n.(type) {
+		case *ast.BasicLit, *ast.BinaryExpr:
+		default:
+			return false
 		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			lit, ok := n.(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING {
-				return true
-			}
-			s, err := strconv.Unquote(lit.Value)
-			if err != nil {
-				return true
-			}
-			if strings.EqualFold(s, "[1m]") {
-				findings = append(findings, fset.PositionFor(lit.Pos(), false))
-			}
-			return true
-		})
+		e := n.(ast.Expr)
+		s := guardString(e, info)
+		// This existing validation message reports the marker without interpreting it.
+		if s == "model_map must be a JSON object of unique model IDs to model IDs, and no key may carry the [1m] suffix" &&
+			fset.PositionFor(e.Pos(), false).Filename == "profile/profile.go" {
+			return false
+		}
+		return strings.Contains(strings.ToLower(s), "[1m]")
 	})
-	if err != nil {
-		return nil, err
-	}
-	if files == 0 {
-		return nil, fmt.Errorf("window marker guard scanned zero Go files")
-	}
-	return findings, nil
 }
 
 func TestWindowMarkerSingleOwner(t *testing.T) {
 	t.Parallel()
-	findings, err := scanWindowMarker(os.DirFS(repoRoot(t)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, pos := range findings {
-		t.Errorf("%s: literal \"[1m]\" spelled outside util/modelid/; use modelid.WindowMarker or modelid.TrimWindowMarker", pos)
-	}
-
-	synthetic := fstest.MapFS{
-		"util/modelid/modelid.go": {Data: []byte(`package modelid
-const WindowMarker = "[1m]"
-`)},
-		"pkg/bad.go": {Data: []byte(`package pkg
+	walkTypedPackages(t, scanWindowMarker)
+	assertGuardFixture(t, "pkg/model.go", `package pkg
 import "strings"
 func strip(s string) string { return strings.TrimSuffix(s, "[1m]") }
-`)},
-		"pkg/ok_prose.go": {Data: []byte(`package pkg
-const msg = "no key may carry the [1m] suffix"
-`)},
-	}
-	got, err := scanWindowMarker(synthetic)
-	if err != nil {
-		t.Fatalf("self-test failed: %v", err)
-	}
-	if len(got) != 1 || got[0].Filename != "pkg/bad.go" {
-		t.Fatalf("self-test findings = %v, want [pkg/bad.go]", got)
-	}
+var model = "claude-opus[1m]"
+var upper = "claude-opus[1M]"
+var split = "claude-opus[" + "1m]"
+`, scanWindowMarker, 3, 4, 5, 6)
+	assertGuardFixture(t, "util/modelid/model.go", `package modelid; const WindowMarker = "[1m]"`, scanWindowMarker)
 }
 
 // scanNonTestInit flags any package-level `func init()` in non-test Go files.
@@ -560,53 +438,88 @@ func init() {}
 	}
 }
 
-func scanEmptyProductionHookVars(tree fs.FS) ([]token.Position, error) {
-	var findings []token.Position
-	files, err := walkNonTestGo(tree, func(_ string, f *ast.File, fset *token.FileSet) {
+func emptyHookInit(spec *ast.ValueSpec, i int, info *types.Info) bool {
+	if len(spec.Values) == 0 {
+		return true
+	}
+	if len(spec.Values) != len(spec.Names) {
+		return false
+	}
+	expr := ast.Unparen(spec.Values[i])
+	if info.Types[expr].IsNil() {
+		return true
+	}
+	lit, ok := expr.(*ast.FuncLit)
+	return ok && len(lit.Body.List) == 0
+}
+
+func productionHookAssignments(files []*ast.File, info *types.Info) map[*types.Var]bool {
+	assigned := make(map[*types.Var]bool)
+	for _, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch stmt := n.(type) {
+			case *ast.AssignStmt:
+				for _, lhs := range stmt.Lhs {
+					assigned[globalRoot(lhs, info)] = true
+				}
+			case *ast.RangeStmt:
+				if stmt.Tok == token.ASSIGN {
+					assigned[globalRoot(stmt.Key, info)] = true
+					assigned[globalRoot(stmt.Value, info)] = true
+				}
+			}
+			return true
+		})
+	}
+	return assigned
+}
+
+func scanEmptyProductionHookVars(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+	assigned := productionHookAssignments(files, info)
+	var findings []string
+	for _, f := range files {
 		for _, decl := range f.Decls {
 			vars, ok := decl.(*ast.GenDecl)
 			if !ok || vars.Tok != token.VAR {
 				continue
 			}
-			for _, spec := range vars.Specs {
-				for _, value := range spec.(*ast.ValueSpec).Values {
-					if lit, ok := ast.Unparen(value).(*ast.FuncLit); ok && len(lit.Body.List) == 0 {
-						findings = append(findings, fset.PositionFor(lit.Pos(), false))
+			for _, raw := range vars.Specs {
+				spec := raw.(*ast.ValueSpec)
+				for i, id := range spec.Names {
+					v, ok := info.Defs[id].(*types.Var)
+					if !ok || assigned[v] || !emptyHookInit(spec, i, info) {
+						continue
+					}
+					if _, ok := v.Type().Underlying().(*types.Signature); ok {
+						findings = append(findings, fset.PositionFor(id.Pos(), false).String())
 					}
 				}
 			}
 		}
-	})
-	if err == nil && files == 0 {
-		err = fmt.Errorf("empty production hook guard scanned zero Go files")
 	}
-	return findings, err
+	return findings
 }
 
 func TestNoEmptyProductionHookVars(t *testing.T) {
 	t.Parallel()
-	findings, err := scanEmptyProductionHookVars(os.DirFS(repoRoot(t)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, pos := range findings {
-		t.Errorf("%s: package-level variable initialized to an empty function in production Go code", pos)
-	}
-
-	fixture := []byte(`package sample
-var hook = func(string) {}
+	walkTypedPackages(t, scanEmptyProductionHookVars)
+	fixture := fstest.MapFS{
+		"pkg/hooks.go": {Data: []byte(`package sample
+var empty = func() {}
+var uninitialized func()
+type callback func()
+var explicit callback = nil
+var wired callback = nil
 var defaultHook = func(s string) int { return len(s) }
-func localOnly() { var hook = func(string) {}; hook("") }
-`)
-	got, err := scanEmptyProductionHookVars(fstest.MapFS{
-		"pkg/hooks.go":      {Data: fixture},
-		"pkg/hooks_test.go": {Data: fixture},
-	})
-	if err != nil {
-		t.Fatalf("self-test failed: %v", err)
+func localOnly() { var empty = func() {}; empty() }
+`)},
+		"pkg/wire.go":       {Data: []byte(`package sample; func wire(fn callback) { wired = fn }`)},
+		"pkg/hooks_test.go": {Data: []byte(`package sample; func setup() { empty = func() {}; uninitialized = empty; explicit = empty }`)},
 	}
-	if len(got) != 1 || got[0].Filename != "pkg/hooks.go" || got[0].Line != 2 {
-		t.Fatalf("self-test findings = %v, want [pkg/hooks.go:2]", got)
+	got := typedGuardFixture(t, fixture, nil, scanEmptyProductionHookVars)
+	want := []string{"pkg/hooks.go:2:5", "pkg/hooks.go:3:5", "pkg/hooks.go:5:5"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("fixture findings = %v, want %v", got, want)
 	}
 }
 
@@ -1197,7 +1110,7 @@ func internalStateWrite(fn *types.Func, v *types.Var) bool {
 	case "cli/install.installStagingSeq":
 		return writer == "installStagingPath"
 	case "shim.idCounter":
-		return writer == "*Server.uniqueID"
+		return writer == "uniqueID"
 	case "shim.progress":
 		return writer == "flushTranscriptResponses"
 	}
@@ -1347,17 +1260,23 @@ var TestHook func()
 	}
 }
 
-func serveMethodCall(expr ast.Expr) (string, bool) {
+func httpServeCallName(expr ast.Expr, info *types.Info) (string, bool) {
 	call, ok := ast.Unparen(expr).(*ast.CallExpr)
 	if !ok {
 		return "", false
 	}
-	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
-	if !ok {
+	fn := calleeFunc(call, info)
+	if fn == nil || !servesHTTP(fn.Name()) {
 		return "", false
 	}
-	if sel.Sel.Name == "Serve" || sel.Sel.Name == "ListenAndServe" {
-		return sel.Sel.Name, true
+	if recv := fn.Signature().Recv(); recv != nil {
+		if !isHTTPServer(recv.Type()) {
+			return "", false
+		}
+		return fn.Name(), true
+	}
+	if fn.Pkg() != nil && fn.Pkg().Path() == "net/http" {
+		return "http." + fn.Name(), true
 	}
 	return "", false
 }
@@ -1367,24 +1286,29 @@ func isBlankIdent(expr ast.Expr) bool {
 	return ok && id.Name == "_"
 }
 
-// scanDiscardedServeErrors flags any discarded .Serve(...) or .ListenAndServe(...)
-// call: bare expression statement, go statement, or assignment to _.
-func scanDiscardedServeErrors(tree fs.FS) ([]string, error) {
+// scanDiscardedServeErrors flags any discarded net/http Serve, ServeTLS,
+// ListenAndServe, or ListenAndServeTLS error: bare expression statement,
+// go statement, defer statement, or assignment to _.
+func scanDiscardedServeErrors(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
 	var findings []string
-	files, err := walkNonTestGo(tree, func(_ string, f *ast.File, fset *token.FileSet) {
+	for _, f := range files {
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch stmt := n.(type) {
 			case *ast.ExprStmt:
-				if name, ok := serveMethodCall(stmt.X); ok {
+				if name, ok := httpServeCallName(stmt.X, info); ok {
 					findings = append(findings, fmt.Sprintf("%s: discarded %s error (bare call)", fset.PositionFor(stmt.Pos(), false), name))
 				}
 			case *ast.GoStmt:
-				if name, ok := serveMethodCall(stmt.Call); ok {
+				if name, ok := httpServeCallName(stmt.Call, info); ok {
 					findings = append(findings, fmt.Sprintf("%s: discarded %s error (bare go statement)", fset.PositionFor(stmt.Pos(), false), name))
+				}
+			case *ast.DeferStmt:
+				if name, ok := httpServeCallName(stmt.Call, info); ok {
+					findings = append(findings, fmt.Sprintf("%s: discarded %s error (bare defer statement)", fset.PositionFor(stmt.Pos(), false), name))
 				}
 			case *ast.AssignStmt:
 				for i, rhs := range stmt.Rhs {
-					name, ok := serveMethodCall(rhs)
+					name, ok := httpServeCallName(rhs, info)
 					if !ok {
 						continue
 					}
@@ -1395,70 +1319,128 @@ func scanDiscardedServeErrors(tree fs.FS) ([]string, error) {
 			}
 			return true
 		})
-	})
-	if err != nil {
-		return nil, err
 	}
-	if files == 0 {
-		return nil, fmt.Errorf("serve error guard scanned zero Go files")
-	}
-	return findings, nil
+	return findings
 }
 
 func TestHTTPServersHandleServeErrors(t *testing.T) {
 	t.Parallel()
-	findings, err := scanDiscardedServeErrors(os.DirFS(repoRoot(t)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, msg := range findings {
-		t.Error(msg)
-	}
+	walkTypedPackages(t, scanDiscardedServeErrors)
 
-	synthetic := fstest.MapFS{
-		"pkg/bad.go": {Data: []byte(`package pkg
+	imp := importer.ForCompiler(token.NewFileSet(), "source", nil)
+	for _, tc := range []struct {
+		name, src string
+		want      []string
+	}{
+		{
+			name: "server methods and TLS discarded in expr go defer and blank assign",
+			src: `package pkg
 import "net/http"
 func bad(srv *http.Server) {
 	_ = srv.Serve(nil)
 	srv.Serve(nil)
 	go srv.Serve(nil)
+	defer srv.Serve(nil)
+	_ = srv.ServeTLS(nil, "", "")
+	srv.ServeTLS(nil, "", "")
+	go srv.ServeTLS(nil, "", "")
+	defer srv.ServeTLS(nil, "", "")
 	_ = srv.ListenAndServe()
 	srv.ListenAndServe()
 	go srv.ListenAndServe()
+	defer srv.ListenAndServe()
+	_ = srv.ListenAndServeTLS("", "")
+	srv.ListenAndServeTLS("", "")
+	go srv.ListenAndServeTLS("", "")
+	defer srv.ListenAndServeTLS("", "")
+	defer func() { _ = srv.ServeTLS(nil, "", "") }()
+	defer func() { srv.ListenAndServeTLS("", "") }()
 }
-`)},
-		"pkg/ok.go": {Data: []byte(`package pkg
+`,
+			want: []string{
+				"pkg/bad.go:4:2: discarded Serve error (assigned to _)",
+				"pkg/bad.go:5:2: discarded Serve error (bare call)",
+				"pkg/bad.go:6:2: discarded Serve error (bare go statement)",
+				"pkg/bad.go:7:2: discarded Serve error (bare defer statement)",
+				"pkg/bad.go:8:2: discarded ServeTLS error (assigned to _)",
+				"pkg/bad.go:9:2: discarded ServeTLS error (bare call)",
+				"pkg/bad.go:10:2: discarded ServeTLS error (bare go statement)",
+				"pkg/bad.go:11:2: discarded ServeTLS error (bare defer statement)",
+				"pkg/bad.go:12:2: discarded ListenAndServe error (assigned to _)",
+				"pkg/bad.go:13:2: discarded ListenAndServe error (bare call)",
+				"pkg/bad.go:14:2: discarded ListenAndServe error (bare go statement)",
+				"pkg/bad.go:15:2: discarded ListenAndServe error (bare defer statement)",
+				"pkg/bad.go:16:2: discarded ListenAndServeTLS error (assigned to _)",
+				"pkg/bad.go:17:2: discarded ListenAndServeTLS error (bare call)",
+				"pkg/bad.go:18:2: discarded ListenAndServeTLS error (bare go statement)",
+				"pkg/bad.go:19:2: discarded ListenAndServeTLS error (bare defer statement)",
+				"pkg/bad.go:20:17: discarded ServeTLS error (assigned to _)",
+				"pkg/bad.go:21:17: discarded ListenAndServeTLS error (bare call)",
+			},
+		},
+		{
+			name: "package-level aliased dot-import and method expression discarded",
+			src: `package pkg
+import (
+	. "net/http"
+	nh "net/http"
+)
+func bad(srv *nh.Server) {
+	defer nh.ListenAndServeTLS(":443", "c", "k", nil)
+	go ServeTLS(nil, nil, "c", "k")
+	_ = (*nh.Server).ServeTLS(srv, nil, "c", "k")
+	defer ListenAndServe(":0", nil)
+}
+`,
+			want: []string{
+				"pkg/bad.go:7:2: discarded http.ListenAndServeTLS error (bare defer statement)",
+				"pkg/bad.go:8:2: discarded http.ServeTLS error (bare go statement)",
+				"pkg/bad.go:9:2: discarded ServeTLS error (assigned to _)",
+				"pkg/bad.go:10:2: discarded http.ListenAndServe error (bare defer statement)",
+			},
+		},
+		{
+			name: "handled serve errors and non-HTTP ServeTLS pass",
+			src: `package pkg
 import "net/http"
-func ok(srv *http.Server, errCh chan error) error {
+type other struct{}
+func (other) Serve(any) error         { return nil }
+func (other) ServeTLS(any) error      { return nil }
+func ok(srv *http.Server, o other, errCh chan error) error {
 	go func() { errCh <- srv.Serve(nil) }()
-	if err := srv.Serve(nil); err != nil {
+	go func() { errCh <- srv.ServeTLS(nil, "", "") }()
+	if err := srv.ListenAndServeTLS("", ""); err != nil {
 		return err
 	}
+	defer func() {
+		if err := srv.ServeTLS(nil, "", ""); err != nil {
+			_ = err
+		}
+	}()
+	o.Serve(nil)
+	defer o.ServeTLS(nil)
 	return srv.ListenAndServe()
 }
-`)},
-		"pkg/ok_test.go": {Data: []byte(`package pkg
+`,
+			want: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := fstest.MapFS{
+				"pkg/bad.go": {Data: []byte(tc.src)},
+				"pkg/ok_test.go": {Data: []byte(`package pkg
 import "net/http"
 func testBad(srv *http.Server) {
 	go srv.Serve(nil)
-	_ = srv.ListenAndServe()
+	defer srv.ServeTLS(nil, "", "")
+	_ = srv.ListenAndServeTLS("", "")
 }
 `)},
-	}
-	got, err := scanDiscardedServeErrors(synthetic)
-	if err != nil {
-		t.Fatalf("self-test failed: %v", err)
-	}
-	want := []string{
-		"pkg/bad.go:4:2: discarded Serve error (assigned to _)",
-		"pkg/bad.go:5:2: discarded Serve error (bare call)",
-		"pkg/bad.go:6:2: discarded Serve error (bare go statement)",
-		"pkg/bad.go:7:2: discarded ListenAndServe error (assigned to _)",
-		"pkg/bad.go:8:2: discarded ListenAndServe error (bare call)",
-		"pkg/bad.go:9:2: discarded ListenAndServe error (bare go statement)",
-	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("self-test findings = %q, want %q", got, want)
+			}
+			if got := typedGuardFixture(t, tree, imp, scanDiscardedServeErrors); !slices.Equal(got, tc.want) {
+				t.Fatalf("findings = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -1472,8 +1454,20 @@ func (n httpFlowNode) valid() bool { return n.pos != 0 || n.obj != nil }
 var httpShutdownSink = httpFlowNode{pos: -1}
 
 type httpServerOrigin struct {
+	pos    token.Pos
+	node   httpFlowNode
+	scopes []ast.Node
+}
+
+type httpFlowEdge struct {
+	dst    httpFlowNode
+	pos    token.Pos
+	scopes []ast.Node
+}
+
+type httpServerPkgUse struct {
 	pos  token.Pos
-	node httpFlowNode
+	name string
 }
 
 type httpServerShutdownCall struct {
@@ -1490,25 +1484,40 @@ type httpServerCloseCall struct {
 }
 
 type httpServerFlow struct {
-	fset       *token.FileSet
-	pkg        *types.Package
-	info       *types.Info
-	edges      map[httpFlowNode][]httpFlowNode
-	params     map[*types.Func][]*types.Var
-	literals   []httpServerOrigin
-	serveSites []httpServerOrigin
-	shutdowns  []httpServerShutdownCall
-	closes     map[ast.Node][]httpServerCloseCall
-	ctxSources map[*types.Var][]ast.Expr
-	ctxReturns map[*types.Func][]ast.Expr
-	findings   []string
+	fset              *token.FileSet
+	pkg               *types.Package
+	info              *types.Info
+	edges             map[httpFlowNode][]httpFlowEdge
+	ptrAliases        map[httpFlowNode][]httpFlowNode
+	params            map[*types.Func][]*types.Var
+	literals          []httpServerOrigin
+	zeroOrigins       []httpServerOrigin
+	serveSites        []httpServerOrigin
+	fieldServeSites   []httpServerOrigin
+	pkgUses           []httpServerPkgUse
+	shutdowns         []httpServerShutdownCall
+	closes            map[ast.Node][]httpServerCloseCall
+	ctxSources        map[*types.Var][]ast.Expr
+	ctxReturns        map[*types.Func][]ast.Expr
+	initializedFields map[types.Object]bool
+	timeoutEvents     []httpTimeoutEvent
+	timeoutFindings   []string
+	findings          []string
 }
 
-func (g *httpServerFlow) addEdge(src, dst httpFlowNode) {
+func (g *httpServerFlow) addEdge(src, dst httpFlowNode, pos token.Pos, scopes []ast.Node) {
 	if !src.valid() || !dst.valid() || src == dst {
 		return
 	}
-	g.edges[src] = append(g.edges[src], dst)
+	g.edges[src] = append(g.edges[src], httpFlowEdge{dst: dst, pos: pos, scopes: slices.Clone(scopes)})
+}
+
+func (g *httpServerFlow) addPtrAlias(a, b httpFlowNode) {
+	if !a.valid() || !b.valid() || a == b {
+		return
+	}
+	g.ptrAliases[a] = append(g.ptrAliases[a], b)
+	g.ptrAliases[b] = append(g.ptrAliases[b], a)
 }
 
 func (g *httpServerFlow) nodeOf(expr ast.Expr) httpFlowNode {
@@ -1650,17 +1659,35 @@ func (g *httpServerFlow) collectFuncDecls(files []*ast.File) {
 				}
 			}
 			g.params[fnObj] = params
+			if fd.Type.Results != nil {
+				scopes := []ast.Node{fd}
+				for _, field := range fd.Type.Results.List {
+					for _, name := range field.Names {
+						if name.Name == "_" {
+							continue
+						}
+						if v, ok := g.info.Defs[name].(*types.Var); ok && isHTTPServerValue(v.Type()) {
+							g.zeroOrigins = append(g.zeroOrigins, httpServerOrigin{
+								pos: name.Pos(), node: httpFlowNode{obj: v}, scopes: scopes,
+							})
+						}
+					}
+				}
+			}
 		}
 	}
 }
 
-func (g *httpServerFlow) recordAssign(lhs, rhs ast.Expr) {
+func (g *httpServerFlow) recordAssign(lhs, rhs ast.Expr, tok token.Token, stmtPos token.Pos, scopes []ast.Node) {
+	if g.recordTimeoutAssign(lhs, rhs, tok, stmtPos, scopes) {
+		return
+	}
 	if idx, ok := ast.Unparen(lhs).(*ast.IndexExpr); ok {
 		if containsHTTPServer(g.info.TypeOf(idx.Index)) {
-			g.addEdge(g.nodeOf(idx.Index), g.nodeOf(idx.X))
+			g.addEdge(g.nodeOf(idx.Index), g.nodeOf(idx.X), stmtPos, scopes)
 		}
 		if containsHTTPServer(g.info.TypeOf(rhs)) {
-			g.addEdge(g.nodeOf(rhs), g.nodeOf(idx.X))
+			g.addEdge(g.nodeOf(rhs), g.nodeOf(idx.X), stmtPos, scopes)
 		}
 		return
 	}
@@ -1672,16 +1699,26 @@ func (g *httpServerFlow) recordAssign(lhs, rhs ast.Expr) {
 		}
 	}
 	if containsHTTPServer(g.info.TypeOf(lhs)) {
-		dst := g.nodeOf(lhs)
+		src, dst := g.nodeOf(rhs), g.nodeOf(lhs)
+		if sel, ok := ast.Unparen(lhs).(*ast.SelectorExpr); ok {
+			if selection := g.info.Selections[sel]; selection != nil && selection.Kind() == types.FieldVal && isHTTPServerValue(selection.Type()) {
+				if _, isLit := ast.Unparen(rhs).(*ast.CompositeLit); isLit {
+					g.initializedFields[selection.Obj()] = true
+				}
+			}
+		}
 		if call, ok := ast.Unparen(rhs).(*ast.CallExpr); ok && isBuiltinAppend(call, g.info) {
 			for _, arg := range call.Args {
 				if containsHTTPServer(g.info.TypeOf(arg)) {
-					g.addEdge(g.nodeOf(arg), dst)
+					g.addEdge(g.nodeOf(arg), dst, stmtPos, scopes)
 				}
 			}
 			return
 		}
-		g.addEdge(g.nodeOf(rhs), dst)
+		g.addEdge(src, dst, stmtPos, scopes)
+		if isAddrOf(rhs) || (!isHTTPServerValue(g.info.TypeOf(lhs)) && !isHTTPServerValue(g.info.TypeOf(rhs))) {
+			g.addPtrAlias(src, dst)
+		}
 	}
 }
 
@@ -1711,10 +1748,10 @@ func (g *httpServerFlow) recordHTTPUse(id *ast.Ident, parent ast.Node) {
 	if sel, ok := parent.(*ast.SelectorExpr); ok && sel.Sel == id {
 		pos = sel.Pos()
 	}
-	g.findings = append(g.findings, fmt.Sprintf("%s: package-level http.%s has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline", g.fset.PositionFor(pos, false), fn.Name()))
+	g.pkgUses = append(g.pkgUses, httpServerPkgUse{pos: pos, name: fn.Name()})
 }
 
-func (g *httpServerFlow) recordServeSelection(sel *ast.SelectorExpr, parent ast.Node) {
+func (g *httpServerFlow) recordServeSelection(sel *ast.SelectorExpr, parent ast.Node, scopes []ast.Node) {
 	selection := g.info.Selections[sel]
 	if selection == nil || !servesHTTP(sel.Sel.Name) {
 		return
@@ -1723,13 +1760,25 @@ func (g *httpServerFlow) recordServeSelection(sel *ast.SelectorExpr, parent ast.
 	if !ok || !isHTTPServer(fn.Signature().Recv().Type()) {
 		return
 	}
-	var recv httpFlowNode
+	var recvExpr ast.Expr
 	if selection.Kind() == types.MethodVal {
-		recv = g.nodeOf(sel.X)
-	} else if call, ok := parent.(*ast.CallExpr); ok && ast.Unparen(call.Fun) == sel {
-		recv = g.nodeOf(call.Args[0])
+		recvExpr = sel.X
+	} else if call, ok := parent.(*ast.CallExpr); ok && ast.Unparen(call.Fun) == sel && len(call.Args) > 0 {
+		recvExpr = call.Args[0]
 	}
-	g.serveSites = append(g.serveSites, httpServerOrigin{pos: sel.Pos(), node: recv})
+	if recvExpr == nil {
+		return
+	}
+	site := httpServerOrigin{pos: sel.Pos(), node: g.nodeOf(recvExpr), scopes: slices.Clone(scopes)}
+	g.serveSites = append(g.serveSites, site)
+	for isAddrOf(recvExpr) {
+		recvExpr = ast.Unparen(recvExpr).(*ast.UnaryExpr).X
+	}
+	if rsel, ok := ast.Unparen(recvExpr).(*ast.SelectorExpr); ok {
+		if rselection := g.info.Selections[rsel]; rselection != nil && rselection.Kind() == types.FieldVal && isHTTPServerValue(rselection.Type()) {
+			g.fieldServeSites = append(g.fieldServeSites, site)
+		}
+	}
 }
 
 func isHTTPServerNew(call *ast.CallExpr, info *types.Info) bool {
@@ -1737,11 +1786,16 @@ func isHTTPServerNew(call *ast.CallExpr, info *types.Info) bool {
 	return ok && info.Uses[id] == types.Universe.Lookup("new") && isHTTPServer(info.TypeOf(call))
 }
 
-func (g *httpServerFlow) recordCall(call *ast.CallExpr, scope, parent ast.Node) {
+func (g *httpServerFlow) recordCall(call *ast.CallExpr, scope, parent ast.Node, scopes []ast.Node) {
 	if isHTTPServerNew(call, g.info) {
 		node := g.nodeOf(call)
-		g.literals = append(g.literals, httpServerOrigin{pos: call.Pos(), node: node})
-		g.addEdge(g.nodeOf(call.Args[0]), node)
+		cloned := slices.Clone(scopes)
+		g.literals = append(g.literals, httpServerOrigin{pos: call.Pos(), node: node, scopes: cloned})
+		if tv, ok := g.info.Types[call.Args[0]]; ok && tv.IsValue() {
+			g.addEdge(g.nodeOf(call.Args[0]), node, call.Pos(), cloned)
+		} else {
+			g.zeroOrigins = append(g.zeroOrigins, httpServerOrigin{pos: call.Pos(), node: node, scopes: cloned})
+		}
 		return
 	}
 	fn := calleeFunc(call, g.info)
@@ -1771,7 +1825,7 @@ func (g *httpServerFlow) recordCall(call *ast.CallExpr, scope, parent ast.Node) 
 			continue
 		}
 		if containsHTTPServer(g.info.TypeOf(arg)) {
-			g.addEdge(g.nodeOf(arg), httpFlowNode{obj: p})
+			g.addEdge(g.nodeOf(arg), httpFlowNode{obj: p}, call.Pos(), scopes)
 		}
 		if isContextType(p.Type()) {
 			g.ctxSources[p] = append(g.ctxSources[p], arg)
@@ -1787,7 +1841,7 @@ func (g *httpServerFlow) recordServerCall(call *ast.CallExpr, method string, sco
 	}
 	switch method {
 	case "Shutdown":
-		g.addEdge(recv, httpShutdownSink)
+		g.addEdge(recv, httpShutdownSink, call.Pos(), nil)
 		g.shutdowns = append(g.shutdowns, httpServerShutdownCall{pos: call.Pos(), fn: scope, recv: recv, ctx: args[0]})
 	case "Close":
 		if scope != nil {
@@ -1806,6 +1860,7 @@ func (g *httpServerFlow) recordCompositeLit(lit *ast.CompositeLit) {
 			pos:  lit.Pos(),
 			node: httpFlowNode{pos: lit.Pos()},
 		})
+		g.checkCompositeLitTimeout(lit)
 		return
 	}
 	if typ == nil {
@@ -1819,19 +1874,42 @@ func (g *httpServerFlow) recordCompositeLit(lit *ast.CompositeLit) {
 		if kv, ok := elt.(*ast.KeyValueExpr); ok {
 			if id, ok := kv.Key.(*ast.Ident); ok {
 				if fieldObj := g.info.Uses[id]; fieldObj != nil && containsHTTPServer(g.info.TypeOf(kv.Value)) {
-					g.addEdge(g.nodeOf(kv.Value), httpFlowNode{obj: fieldObj})
+					g.addEdge(g.nodeOf(kv.Value), httpFlowNode{obj: fieldObj}, lit.Pos(), nil)
+					if isHTTPServerValue(fieldObj.Type()) {
+						if _, isLit := ast.Unparen(kv.Value).(*ast.CompositeLit); isLit {
+							g.initializedFields[fieldObj] = true
+						}
+					}
 				}
 			}
 			continue
 		}
 		if i < st.NumFields() && containsHTTPServer(g.info.TypeOf(elt)) {
-			g.addEdge(g.nodeOf(elt), httpFlowNode{obj: st.Field(i)})
+			field := st.Field(i)
+			g.addEdge(g.nodeOf(elt), httpFlowNode{obj: field}, lit.Pos(), nil)
+			if isHTTPServerValue(field.Type()) {
+				if _, isLit := ast.Unparen(elt).(*ast.CompositeLit); isLit {
+					g.initializedFields[field] = true
+				}
+			}
 		}
 	}
 }
 
 func (g *httpServerFlow) walkNode(node ast.Node, curFn *ast.FuncDecl, curFnObj *types.Func) {
+	var scopes []ast.Node
 	ast.PreorderStack(node, nil, func(n ast.Node, stack []ast.Node) bool {
+		scopes = scopes[:0]
+		for _, anc := range stack {
+			switch anc.(type) {
+			case *ast.FuncDecl, *ast.FuncLit:
+				scopes = append(scopes, anc)
+			}
+		}
+		switch n.(type) {
+		case *ast.FuncDecl, *ast.FuncLit:
+			scopes = append(scopes, n)
+		}
 		var parent ast.Node
 		for i := len(stack) - 1; i >= 0; i-- {
 			if _, paren := stack[i].(*ast.ParenExpr); !paren {
@@ -1843,48 +1921,59 @@ func (g *httpServerFlow) walkNode(node ast.Node, curFn *ast.FuncDecl, curFnObj *
 		case *ast.Ident:
 			g.recordHTTPUse(s, parent)
 		case *ast.SelectorExpr:
-			g.recordServeSelection(s, parent)
+			g.recordServeSelection(s, parent, scopes)
 		case *ast.CompositeLit:
 			g.recordCompositeLit(s)
 		case *ast.AssignStmt:
 			if len(s.Rhs) == 1 && len(s.Lhs) > 1 {
 				for _, l := range s.Lhs {
-					g.recordAssign(l, s.Rhs[0])
+					g.recordAssign(l, s.Rhs[0], s.Tok, s.Pos(), scopes)
 				}
 			} else {
 				for i := 0; i < len(s.Lhs) && i < len(s.Rhs); i++ {
-					g.recordAssign(s.Lhs[i], s.Rhs[i])
+					g.recordAssign(s.Lhs[i], s.Rhs[i], s.Tok, s.Pos(), scopes)
 				}
 			}
 		case *ast.ValueSpec:
-			if len(s.Values) == 1 && len(s.Names) > 1 {
+			if len(s.Values) == 0 {
 				for _, name := range s.Names {
-					g.recordAssign(name, s.Values[0])
+					if name.Name == "_" {
+						continue
+					}
+					if v, ok := g.info.Defs[name].(*types.Var); ok && isHTTPServerValue(v.Type()) {
+						g.zeroOrigins = append(g.zeroOrigins, httpServerOrigin{
+							pos: name.Pos(), node: httpFlowNode{obj: v}, scopes: slices.Clone(scopes),
+						})
+					}
+				}
+			} else if len(s.Values) == 1 && len(s.Names) > 1 {
+				for _, name := range s.Names {
+					g.recordAssign(name, s.Values[0], token.ASSIGN, s.Pos(), scopes)
 				}
 			} else {
 				for i := 0; i < len(s.Names) && i < len(s.Values); i++ {
-					g.recordAssign(s.Names[i], s.Values[i])
+					g.recordAssign(s.Names[i], s.Values[i], token.ASSIGN, s.Pos(), scopes)
 				}
 			}
 		case *ast.RangeStmt:
 			if containsHTTPServer(g.info.TypeOf(s.X)) {
 				src := g.nodeOf(s.X)
 				if s.Key != nil && containsHTTPServer(g.info.TypeOf(s.Key)) {
-					g.addEdge(src, g.nodeOf(s.Key))
+					g.addEdge(src, g.nodeOf(s.Key), s.Pos(), scopes)
 				}
 				if s.Value != nil && containsHTTPServer(g.info.TypeOf(s.Value)) {
-					g.addEdge(src, g.nodeOf(s.Value))
+					g.addEdge(src, g.nodeOf(s.Value), s.Pos(), scopes)
 				}
 			}
 		case *ast.SendStmt:
 			if containsHTTPServer(g.info.TypeOf(s.Value)) {
-				g.addEdge(g.nodeOf(s.Value), g.nodeOf(s.Chan))
+				g.addEdge(g.nodeOf(s.Value), g.nodeOf(s.Chan), s.Pos(), scopes)
 			}
 		case *ast.ReturnStmt:
 			if curFnObj != nil {
 				for _, res := range s.Results {
 					if containsHTTPServer(g.info.TypeOf(res)) {
-						g.addEdge(g.nodeOf(res), httpFlowNode{obj: curFnObj})
+						g.addEdge(g.nodeOf(res), httpFlowNode{obj: curFnObj}, s.Pos(), scopes)
 					}
 					if isContextType(g.info.TypeOf(res)) {
 						g.ctxReturns[curFnObj] = append(g.ctxReturns[curFnObj], res)
@@ -1893,16 +1982,10 @@ func (g *httpServerFlow) walkNode(node ast.Node, curFn *ast.FuncDecl, curFnObj *
 			}
 		case *ast.CallExpr:
 			var scope ast.Node
-			if curFn != nil {
-				scope = curFn
+			if len(scopes) > 0 {
+				scope = scopes[len(scopes)-1]
 			}
-			for i := len(stack) - 1; i >= 0; i-- {
-				if fn, ok := stack[i].(*ast.FuncLit); ok {
-					scope = fn
-					break
-				}
-			}
-			g.recordCall(s, scope, parent)
+			g.recordCall(s, scope, parent, scopes)
 		}
 		return true
 	})
@@ -1918,10 +2001,10 @@ func (g *httpServerFlow) reachableFrom(start httpFlowNode) map[httpFlowNode]bool
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		for _, next := range g.edges[cur] {
-			if !seen[next] {
-				seen[next] = true
-				queue = append(queue, next)
+		for _, edge := range g.edges[cur] {
+			if !seen[edge.dst] {
+				seen[edge.dst] = true
+				queue = append(queue, edge.dst)
 			}
 		}
 	}
@@ -1998,21 +2081,18 @@ func (g *httpServerFlow) hasCloseFallback(sd httpServerShutdownCall) bool {
 	return false
 }
 
-// scanMissingHTTPShutdown rejects all references to net/http's package-level
-// serving functions. Each Server allocation and serving method selection must
-// reach Shutdown along its receiver's value flow. Shutdown must use a timeout
-// or deadline and share a function body with a later or deferred Close on the
-// same server. This is a source-order check, not a control-flow proof.
-func scanMissingHTTPShutdown(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+func buildHTTPServerFlow(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) *httpServerFlow {
 	g := &httpServerFlow{
-		fset:       fset,
-		pkg:        pkg,
-		info:       info,
-		edges:      map[httpFlowNode][]httpFlowNode{},
-		params:     map[*types.Func][]*types.Var{},
-		closes:     map[ast.Node][]httpServerCloseCall{},
-		ctxSources: map[*types.Var][]ast.Expr{},
-		ctxReturns: map[*types.Func][]ast.Expr{},
+		fset:              fset,
+		pkg:               pkg,
+		info:              info,
+		edges:             map[httpFlowNode][]httpFlowEdge{},
+		ptrAliases:        map[httpFlowNode][]httpFlowNode{},
+		params:            map[*types.Func][]*types.Var{},
+		closes:            map[ast.Node][]httpServerCloseCall{},
+		ctxSources:        map[*types.Var][]ast.Expr{},
+		ctxReturns:        map[*types.Func][]ast.Expr{},
+		initializedFields: map[types.Object]bool{},
 	}
 	g.collectFuncDecls(files)
 	for _, f := range files {
@@ -2024,6 +2104,19 @@ func scanMissingHTTPShutdown(fset *token.FileSet, files []*ast.File, pkg *types.
 			}
 			g.walkNode(decl, nil, nil)
 		}
+	}
+	return g
+}
+
+// scanMissingHTTPShutdown rejects all references to net/http's package-level
+// serving functions. Each Server allocation and serving method selection must
+// reach Shutdown along its receiver's value flow. Shutdown must use a timeout
+// or deadline and share a function body with a later or deferred Close on the
+// same server. This is a source-order check, not a control-flow proof.
+func scanMissingHTTPShutdown(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	g := buildHTTPServerFlow(fset, files, pkg, info)
+	for _, use := range g.pkgUses {
+		g.findings = append(g.findings, fmt.Sprintf("%s: package-level http.%s has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline", fset.PositionFor(use.pos, false), use.name))
 	}
 
 	coveredByLiteral := map[httpFlowNode]bool{}
@@ -2094,6 +2187,50 @@ func run() error { return http.ListenAndServe(":8080", nil) }
 `,
 			extra: "package sample",
 			want:  []string{"sample/server.go:3:27: package-level http.ListenAndServe has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline"},
+		},
+		{
+			name: "bare http.ListenAndServeTLS rejected",
+			server: `package sample
+import "net/http"
+func run() error { return http.ListenAndServeTLS(":8443", "c", "k", nil) }
+`,
+			extra: "package sample",
+			want:  []string{"sample/server.go:3:27: package-level http.ListenAndServeTLS has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline"},
+		},
+		{
+			name: "bare http.ServeTLS rejected",
+			server: `package sample
+import "net/http"
+func run() error { return http.ServeTLS(nil, nil, "c", "k") }
+`,
+			extra: "package sample",
+			want:  []string{"sample/server.go:3:27: package-level http.ServeTLS has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline"},
+		},
+		{
+			name: "ServeTLS on supplied server without Shutdown rejected",
+			server: `package sample
+import "net/http"
+func run(s *http.Server) error { return s.ServeTLS(nil, "c", "k") }
+`,
+			extra: "package sample",
+			want:  []string{"sample/server.go:3:41: served http.Server never reaches Shutdown"},
+		},
+		{
+			name: "ListenAndServeTLS on zero-value server without Shutdown rejected",
+			server: `package sample
+import "net/http"
+func run() error {
+	var s http.Server
+	return s.ListenAndServeTLS("c", "k")
+}
+`,
+			extra: "package sample",
+			want:  []string{"sample/server.go:5:9: served http.Server never reaches Shutdown"},
+		},
+		{
+			name:   "ListenAndServeTLS with bounded Shutdown and Close fallback passes",
+			server: strings.Replace(cleanServer, "_ = s.Serve(nil)", `_ = s.ListenAndServeTLS("c", "k")`, 1),
+			extra:  "package sample",
 		},
 		{
 			name: "indirect package-level Serve rejected",

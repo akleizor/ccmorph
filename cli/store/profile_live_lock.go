@@ -61,6 +61,10 @@ func LiveFile(profiles, name string) *os.File {
 // Removals take turns under one guard (liveRemovalGuardPath), so what one saw
 // at the path is still there when it unlinks it (GH-837).
 func RemoveLive(profiles, name string) error {
+	return removeLive(profiles, name, nil, nil)
+}
+
+func removeLive(profiles, name string, afterOpen, beforeLinkRemove func()) error {
 	ReleaseLive(profiles, name)
 	lock := paths.LiveLockPath(profiles, name)
 	if !paths.Lexists(lock) {
@@ -79,8 +83,8 @@ func RemoveLive(profiles, name string) error {
 		if paths.IsLinkErr(err) {
 			// A link, dangling or not, is never a live lock (GH-837): it goes
 			// with the profile, or rm would offer it again on every run.
-			if liveBeforeLinkRemove != nil {
-				liveBeforeLinkRemove()
+			if beforeLinkRemove != nil {
+				beforeLinkRemove()
 			}
 			if rerr := os.Remove(lock); rerr != nil && !os.IsNotExist(rerr) {
 				return rerr
@@ -90,8 +94,8 @@ func RemoveLive(profiles, name string) error {
 		if err != nil {
 			return err
 		}
-		if liveAfterOpen != nil {
-			liveAfterOpen()
+		if afterOpen != nil {
+			afterOpen()
 		}
 		if flockFile(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 			f.Close()
@@ -138,16 +142,6 @@ func guardLiveRemoval(profiles string) (func(), error) {
 	return func() { f.Close() }, nil
 }
 
-// liveAfterOpen is called between the open of the live lock and the flock that
-// locks it. Tests set it to land the unlink a concurrent rm performs in that
-// window; it is nil everywhere else (#837).
-var liveAfterOpen func()
-
-// liveBeforeLinkRemove is called between RemoveLive finding a link at the lock
-// path and unlinking it. Tests set it to run a launch in that window; it is nil
-// everywhere else (GH-837).
-var liveBeforeLinkRemove func()
-
 // HoldLive takes the profile's live lock shared and keeps it for the life of
 // the process. The launcher calls it before a session starts, so the lock covers
 // the session from before claude writes sessions/<pid>.json until claude exits:
@@ -162,10 +156,10 @@ var liveBeforeLinkRemove func()
 // must refuse to start the session rather than run it through the window #185
 // covers (#205) can say which of the two it was (#217).
 func HoldLive(profiles, name string, log func(string)) (*os.File, error) {
-	return holdLive(profiles, name, log)
+	return holdLive(profiles, name, log, nil)
 }
 
-func holdLive(profiles, name string, log func(string)) (*os.File, error) {
+func holdLive(profiles, name string, log func(string), afterOpen func()) (*os.File, error) {
 	lock := paths.LiveLockPath(profiles, name)
 	liveMu.Lock()
 	defer liveMu.Unlock()
@@ -175,12 +169,6 @@ func holdLive(profiles, name string, log func(string)) (*os.File, error) {
 	var waiting func()
 	if log != nil {
 		waiting = func() { log("waiting for another launch of '" + name + "' to finish linking its shared history") }
-	}
-	// The seam is read on every attempt, not once: a test hook may clear itself.
-	afterOpen := func() {
-		if liveAfterOpen != nil {
-			liveAfterOpen()
-		}
 	}
 	f, err := paths.TakeLive(lock, syscall.LOCK_SH, waiting, afterOpen)
 	if err != nil {

@@ -217,7 +217,7 @@ func TestRecoveredPickWaitsForFallbackLoopToFinish(t *testing.T) {
 			}
 			if name == "quota" {
 				hold()
-				r.e.noteBackoff("picked", "pick-model", "60", http.StatusTooManyRequests)
+				r.e.backoff.noteAndLog("picked", "pick-model", "60", http.StatusTooManyRequests, r.e.now(), r.e.logf)
 			}
 			marked := stagePick(t, r.e.AgentsDir(), "session", "do work", Pick{Word: "picked", Model: "pick-model"})
 			r.post(t, msgs, "session", "worker", "fallback-model", marked)

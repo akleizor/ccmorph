@@ -1,10 +1,8 @@
 package shim
 
 import (
-	"net/url"
 	"strings"
 
-	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/ordjson"
 )
 
@@ -202,32 +200,16 @@ func objDel(o *ordjson.Obj, k string) bool {
 	return true
 }
 
-// firstParty reports whether the endpoint that ultimately receives the
-// request is Anthropic's own API. The adapter's translator route fronts a
-// loopback translator, so its route spec's upstream names the real endpoint;
-// a shim started without a route uses its own Target.
-func (s *Server) firstParty() bool {
-	target := s.Target
-	if s.Routes != nil && s.Routes.upstream != "" {
-		target = s.Routes.upstream
-	}
-	u, err := url.Parse(target)
-	if err != nil {
-		return false
-	}
-	return netroute.IsFirstPartyHost(u.Hostname())
-}
-
 // dropServerTools rewrites body without its Anthropic server tools when a
 // non-first-party target would refuse them. The fast span scan leaves every
 // ordinary body byte-identical and parsed no extra time.
-func (s *Server) dropServerTools(body []byte, d *doc) ([]byte, *doc) {
+func dropServerTools(body []byte, d *doc, keepAdvisor bool) ([]byte, *doc) {
 	if !serverToolBodyNeedsDrop(body, d) {
 		return body, d
 	}
 	v, err := ordjson.Parse(body)
 	p, ok := v.(*ordjson.Obj)
-	if err != nil || !ok || !dropServerToolsObj(p, s.policy.KeepAdvisor) {
+	if err != nil || !ok || !dropServerToolsObj(p, keepAdvisor) {
 		return body, d
 	}
 	out := ordjson.Marshal(p, false)

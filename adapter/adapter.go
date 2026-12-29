@@ -584,15 +584,14 @@ type shimLaunch struct {
 	watched    []supervised
 }
 
-// launchShim is the ritual both paths out of Main run (#480): the caller's
-// shutdown is armed, the route's earlier wait (the translator's) runs, the
-// held port is released, the shim starts with the environment this route
-// builds, it is waited for with the route's probe and failure wording, the
-// contract is printed, the route's two lines are logged, and the shim plus
-// the route's other processes are supervised. It never returns: supervise
-// ends the loop only through a child's exit or the shutdown it calls.
+// launchShim is the ritual both paths out of Main run (#480): callers arm
+// watchSignals before allocating temp state or children; launchShim runs the
+// route's earlier wait (the translator's), releases the held port, starts the
+// shim with the environment this route builds, waits for it with the route's
+// probe and failure wording, prints the contract, logs the route's two lines,
+// and supervises the shim plus the route's other processes. It never returns:
+// supervise ends the loop only through a child's exit or the shutdown it calls.
 func launchShim(a *cliArgs, l shimLaunch) {
-	defer watchSignals(l.shutdown)()
 	if l.before != nil {
 		l.before()
 	}
@@ -634,6 +633,7 @@ func (run *adapterRun) frontDirectly(a *cliArgs, upstream, key, routeIdentity st
 		stopProcesses(shimProc.Load())
 		run.exit(status)
 	}
+	defer watchSignals(shutdown)()
 	launchShim(a, shimLaunch{
 		opts: shim.Options{Port: port, Target: upstream, PreserveIDs: true, RetryTransport: true,
 			RandomDeviceID: randomDeviceID, Budget: a.budget},
@@ -869,7 +869,7 @@ func (run *adapterRun) classifyAndServe(a *cliArgs, spec routeSpec, env map[stri
 	}
 	var fallback error
 	ctx := withProbeVia(context.Background(), netroute.Parse(upstreamProxy))
-	rows, err := classifyWith(ctx, upstream, key, cacheFile, required, a.auto, nil, &fallback)
+	rows, err := classifyContext(ctx, upstream, key, cacheFile, required, a.auto, nil, &fallback)
 	stop()
 	var fatal classifyFatalError
 	if errors.As(err, &fatal) {
@@ -939,7 +939,7 @@ func (run *adapterRun) ensureConfig(a *cliArgs, required, upstream, key, routeId
 	if !slices.Contains(advertised, required) {
 		run.die("model %s is not advertised by this gateway", shim.PyRepr(required))
 	}
-	rows, err := classifyWith(ctx, upstream, key, cacheFile, required, true, nil, nil)
+	rows, err := classifyContext(ctx, upstream, key, cacheFile, required, true, nil, nil)
 	if err != nil {
 		run.die("%v", err)
 	}
@@ -1052,61 +1052,36 @@ func (run *adapterRun) serve(a *cliArgs, rows []Row, required, upstream, key, ro
 }
 
 func (run *adapterRun) serveExternalTranslator(a *cliArgs, spec inProcessSpec) int {
-	rows, usable, recyclesIDs := spec.rows, spec.usable, spec.recyclesIDs
-	upstream, key, routeIdentity := spec.upstream, spec.key, spec.routeIdentity
-	upstreamProxy, extras, env, modelMap := spec.upstreamProxy, spec.extras, spec.env, spec.modelMap
-	randomDeviceID := spec.randomDeviceID
+	var (
+		childProc atomic.Pointer[proc]
+		shimProc  atomic.Pointer[proc]
+		confPath  atomic.Pointer[string]
+	)
+	// Arm before state/credential creation so no signal window can leak the
+	// rendered config or translator child.
+	shutdown := func(status int) {
+		stopProcesses(shimProc.Load(), childProc.Load())
+		if p := confPath.Load(); p != nil && *p != "" {
+			os.Remove(*p)
+		}
+		run.exit(status)
+	}
+	defer watchSignals(shutdown)()
+
 	state := run.externalTranslatorState()
 	port, err := freePortFn()
 	if err != nil {
 		run.die("no free port: %v", err)
 	}
 	conf := filepath.Join(state, "config.json")
+	confPath.Store(&conf)
 
-	syscall.Umask(0o077)
-	renderBase, renderProxy := upstream, upstreamProxy
-	if a.budget != nil {
-		renderBase, err = run.startPaidForwarder(upstream, upstreamProxy, key, env, a.budget)
-		if err != nil {
-			_ = os.RemoveAll(state)
-			fmt.Println("EXIT=cannot guard this translated endpoint; use a supported HTTP gateway or relaunch without the budget knobs")
-			return 1
-		}
-		renderProxy = ""
+	if rc, done := run.writeExternalTranslatorConfig(a, spec, state, conf, port); done {
+		return rc
 	}
-	cfg := renderConfig(rows, key, port, renderBase, renderProxy, environWith(extras))
-	if a.printConfig {
-		fmt.Print(marshalConfig(redactConfig(cfg)))
-		return 0
-	}
-	text := marshalConfig(cfg)
-	if err := os.WriteFile(conf, []byte(text), 0o600); err != nil {
-		run.die("%v", err)
-	}
-	os.Chmod(conf, 0o600)
-	if err := writeActiveRows(conf, rows); err != nil {
-		os.Remove(conf)
-		run.die("cannot write the translator's active row list: %v", err)
-	}
-
 	child, logPath := run.startExternalTranslator(conf, state, a.budget != nil)
+	childProc.Store(child)
 
-	var shimProc atomic.Pointer[proc]
-	// shutdown stops the children, removes the credential and exits with status.
-	// Signal handlers exit 0 -- an orderly stop we were told to make. Failure
-	// paths pass 1: anything short of "printed PORT and served" exits non-zero, so
-	// the caller can abort the launch instead of pointing Claude Code at a dead
-	// port.
-	shutdown := func(status int) {
-		stopProcesses(shimProc.Load(), child)
-		os.Remove(conf)
-		run.exit(status)
-	}
-
-	ready := translatorReadiness{key: key, logPath: logPath}
-
-	// The stable request shim prepares newly selected models before forwarding;
-	// response-id recycling is gated in the shim's own env, not in flags.
 	shimPort := 0
 	if a.port != nil {
 		shimPort = *a.port
@@ -1114,19 +1089,20 @@ func (run *adapterRun) serveExternalTranslator(a *cliArgs, spec inProcessSpec) i
 		run.die("no free port: %v", err)
 	}
 	why := []string{"prepare models selected mid-session"}
-	if recyclesIDs {
+	if spec.recyclesIDs {
 		why = append(why, "upstream recycles tool_use ids")
 	}
+	ready := translatorReadiness{key: spec.key, logPath: logPath}
 	launchShim(a, shimLaunch{
 		opts: shim.Options{Port: shimPort, Target: "http://127.0.0.1:" + strconv.Itoa(port),
-			PreserveIDs: !recyclesIDs, RandomDeviceID: randomDeviceID, Guarded: a.budget != nil},
+			PreserveIDs: !spec.recyclesIDs, RandomDeviceID: spec.randomDeviceID, Guarded: a.budget != nil},
 		route: map[string]any{
 			"adapter": selfPath(), "adapter_args": []string{"adapter"}, "guarded": a.budget != nil,
-			"profile": a.profile, "config": conf, "port": port, "identity": routeIdentity, "upstream": upstream,
-			"models": modelNames(usable), "model_map": modelMap, "timeout": int(selectTimeout.Seconds()),
-			"key_sha256": hashHex(key)},
-		extras:   extras,
-		key:      key,
+			"profile": a.profile, "config": conf, "port": port, "identity": spec.routeIdentity, "upstream": spec.upstream,
+			"models": modelNames(spec.usable), "model_map": spec.modelMap, "timeout": int(selectTimeout.Seconds()),
+			"key_sha256": hashHex(spec.key)},
+		extras:   spec.extras,
+		key:      spec.key,
 		shutdown: shutdown,
 		shim:     &shimProc,
 		before: func() {
@@ -1137,10 +1113,39 @@ func (run *adapterRun) serveExternalTranslator(a *cliArgs, spec inProcessSpec) i
 		probe:      ready.probe(shimPort, a.token),
 		fail:       ready.failure("shim", shimPort),
 		interposed: "shim interposed (" + strings.Join(why, "; ") + ")",
-		serving:    fmt.Sprintf("serving %d model(s) for profile %s on :%d (translator :%d)", len(usable), a.profile, shimPort, port),
+		serving:    fmt.Sprintf("serving %d model(s) for profile %s on :%d (translator :%d)", len(spec.usable), a.profile, shimPort, port),
 		watched:    []supervised{{child, "translator"}},
 	})
 	return 0 // launchShim never returns: the loop ends only through shutdown
+}
+
+func (run *adapterRun) writeExternalTranslatorConfig(a *cliArgs, spec inProcessSpec, state, conf string, port int) (int, bool) {
+	syscall.Umask(0o077)
+	renderBase, renderProxy := spec.upstream, spec.upstreamProxy
+	if a.budget != nil {
+		var err error
+		renderBase, err = run.startPaidForwarder(spec.upstream, spec.upstreamProxy, spec.key, spec.env, a.budget)
+		if err != nil {
+			_ = os.RemoveAll(state)
+			fmt.Println("EXIT=cannot guard this translated endpoint; use a supported HTTP gateway or relaunch without the budget knobs")
+			return 1, true
+		}
+		renderProxy = ""
+	}
+	cfg := renderConfig(spec.rows, spec.key, port, renderBase, renderProxy, environWith(spec.extras))
+	if a.printConfig {
+		fmt.Print(marshalConfig(redactConfig(cfg)))
+		return 0, true
+	}
+	if err := os.WriteFile(conf, []byte(marshalConfig(cfg)), 0o600); err != nil {
+		run.die("%v", err)
+	}
+	os.Chmod(conf, 0o600)
+	if err := writeActiveRows(conf, spec.rows); err != nil {
+		os.Remove(conf)
+		run.die("cannot write the translator's active row list: %v", err)
+	}
+	return 0, false
 }
 
 type translatorReadiness struct {

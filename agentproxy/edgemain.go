@@ -158,24 +158,25 @@ func edgeFromEnv(caDir, coreVersion string) (*Edge, bool, error) {
 		Daemon: daemon,
 	})
 	if leaseRoute {
-		if err := e.bindRouteLease(); err != nil {
+		raw, err := e.AcquireRouteLease()
+		if err != nil {
 			return nil, false, err
 		}
+		u, err := parseRouteUpstream(raw)
+		if err != nil {
+			return nil, false, err
+		}
+		e.Upstream = u
 	}
 	return e, leaseRoute, nil
 }
 
-func (e *Edge) bindRouteLease() error {
-	upstream, err := e.AcquireRouteLease()
-	if err != nil {
-		return err
-	}
+func parseRouteUpstream(upstream string) (*url.URL, error) {
 	u, err := url.Parse(upstream)
 	if err != nil || u.Host == "" {
-		return fmt.Errorf("daemon lease returned an invalid upstream %q", upstream)
+		return nil, fmt.Errorf("daemon lease returned an invalid upstream %q", upstream)
 	}
-	e.Upstream = u
-	return nil
+	return u, nil
 }
 
 func edgeModelEnv(name string) (map[string]string, error) {

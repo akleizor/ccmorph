@@ -662,9 +662,9 @@ func withDispatchDeadlineAfterStart(t *testing.T, rt *routerRuntime, started <-c
 	t.Helper()
 	arm := &dispatchDeadlineArm{}
 	stop := make(chan struct{})
-	rt.dispatchContext = func(deadline time.Time) (context.Context, context.CancelFunc) {
+	rt.dispatchContext = func(parent context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
 		timeout := time.Until(deadline)
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(parent)
 		go func() {
 			select {
 			case <-started:

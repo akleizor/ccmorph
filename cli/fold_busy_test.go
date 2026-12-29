@@ -65,7 +65,7 @@ func TestABusyFoldIsLoggedAndTheLaunchGoesOn(t *testing.T) {
 		logPath:     logPath,
 		env:         envCfg{launchEnv: profile.LaunchEnv()},
 	}
-	if _, rc := l.runner().launch(name, false, false, nil); rc != 0 {
+	if _, rc := l.controller().launch(name, false, false, nil); rc != 0 {
 		t.Fatalf("a busy fold failed the launch: rc %d", rc)
 	}
 	written, _ := os.ReadFile(logPath)

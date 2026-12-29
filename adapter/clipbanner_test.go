@@ -1,11 +1,16 @@
 package adapter
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	pidstate "github.com/akleizor/ccmorph/util/proc"
 )
 
 // TestBannerReadLimit pins the bound ClipBanner's read keeps: five seconds
@@ -51,11 +56,58 @@ func TestClipBannerReadsUnderItsEnvBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CCMORPH_BRIDGE_BANNER_TIMEOUT", "0.05")
-	if got := ClipBanner(bin); got != "" {
+	if got := ClipBanner(context.Background(), bin); got != "" {
 		t.Fatalf("read %q before a 0.05 s bound elapsed, want an empty banner", got)
 	}
 	t.Setenv("CCMORPH_BRIDGE_BANNER_TIMEOUT", "600")
-	if got := ClipBanner(bin); !strings.Contains(got, "8.0.45") {
+	if got := ClipBanner(context.Background(), bin); !strings.Contains(got, "8.0.45") {
 		t.Fatalf("read %q under a raised bound, want the banner", got)
 	}
+}
+
+func TestClipBannerContextStopsProcessGroupOnCancel(t *testing.T) {
+	dir := t.TempDir()
+	childFile := filepath.Join(dir, "child.pid")
+	bin := filepath.Join(dir, "cliproxyapi")
+	script := "#!/bin/sh\nsleep 300 &\necho $! > " + strconv.Quote(childFile) + "\nwait\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CCMORPH_BRIDGE_BANNER_TIMEOUT", "60")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan string, 1)
+	go func() { done <- ClipBanner(ctx, bin) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	var childPID int
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(childFile); err == nil {
+			if pid, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && pid > 0 {
+				childPID = pid
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if childPID == 0 {
+		cancel()
+		t.Fatal("banner child never wrote pid")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ClipBannerContext did not return after cancel")
+	}
+
+	goneDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(goneDeadline) {
+		if pidstate.Probe(childPID) == pidstate.Gone {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	_ = syscall.Kill(childPID, syscall.SIGKILL)
+	t.Fatalf("banner grandchild pid %d survived context cancel", childPID)
 }

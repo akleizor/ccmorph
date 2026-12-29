@@ -209,11 +209,16 @@ func (flow *sessionState) resumeHint(name string) {
 		flow.env.colors.accent, flow.env.colors.reset, flow.env.colors.bold, name, sid, flow.env.colors.reset)
 }
 
+// sessionHistory locates and carries transcripts without a running session.
+type sessionHistory struct{ profileDirs string }
+
+func (l *runtimeEnv) history() sessionHistory { return sessionHistory{profileDirs: l.profileDirs} }
+
 // sessionStores keeps the first spelling of each physical projects store in
 // search order, so profiles linked to the native store don't repeat its scan.
-func (flow *sessionState) sessionStores() []string {
+func (flow sessionHistory) sessionStores() []string {
 	stores := []string{filepath.Join(paths.ClaudeHome(), "projects")}
-	more, _ := filepath.Glob(filepath.Join(paths.GlobQuote(flow.env.profileDirs), "*", "projects"))
+	more, _ := filepath.Glob(filepath.Join(paths.GlobQuote(flow.profileDirs), "*", "projects"))
 	stores = append(stores, more...)
 	seen := make(map[string]bool, len(stores))
 	unique := stores[:0]
@@ -234,7 +239,7 @@ func (flow *sessionState) sessionStores() []string {
 
 // sessionFile is _ccm_session_file: the physical transcript of a session, from
 // native Claude Code's history or any profile's.
-func (flow *sessionState) sessionFile(id string) (string, bool) {
+func (flow sessionHistory) sessionFile(id string) (string, bool) {
 	if !sessionID.MatchString(id) {
 		return "", false
 	}
@@ -252,7 +257,7 @@ func (flow *sessionState) sessionFile(id string) (string, bool) {
 	return "", false
 }
 
-func (flow *sessionState) resumeModel(id string) (string, bool) {
+func (flow sessionHistory) resumeModel(id string) (string, bool) {
 	if strings.ContainsAny(id, "\n\r") {
 		return "", false
 	}
@@ -268,7 +273,7 @@ func (flow *sessionState) resumeModel(id string) (string, bool) {
 	return m, true
 }
 
-func (flow *sessionState) resumePermissionMode(id string) (string, bool) {
+func (flow sessionHistory) resumePermissionMode(id string) (string, bool) {
 	if strings.ContainsAny(id, "\n\r") {
 		return "", false
 	}
@@ -281,15 +286,15 @@ func (flow *sessionState) resumePermissionMode(id string) (string, bool) {
 
 // carrySession links session <id> into dst so Claude Code can resume it there;
 // false when the id is not a session id or no profile holds it.
-func (flow *sessionState) carrySession(id, dst string) bool {
+func (flow sessionHistory) carrySession(id, dst string) bool {
 	return flow.carrySessionFor(id, dst, true)
 }
 
 // sanitizeForeignThinkingFor reports whether resuming a transcript onto profile
 // name should strip synthetic "agy-thought" thinking signatures: true for every
 // target except provider=agy itself (including other type=provider profiles).
-func (flow *sessionState) sanitizeForeignThinkingFor(name string, isProvider bool) bool {
-	return !isProvider || !bridge.BridgeDriverForConf(flow.env.conf(name)).OwnsPlaceholderThinking
+func sanitizeForeignThinkingFor(env *runtimeEnv, name string, isProvider bool) bool {
+	return !isProvider || !bridge.BridgeDriverForConf(env.conf(name)).OwnsPlaceholderThinking
 }
 
 // carrySessionFor carries session <id> into dst. When sanitizeForeignThinking
@@ -297,7 +302,7 @@ func (flow *sessionState) sanitizeForeignThinkingFor(name string, isProvider boo
 // contains foreign placeholder thinking signatures ("agy-thought"), it writes a
 // sanitized copy instead of symlinking so the target does not reject the resumed
 // conversation with HTTP 400. Clean transcripts keep a direct symlink.
-func (flow *sessionState) carrySessionFor(id, dst string, sanitizeForeignThinking bool) bool {
+func (flow sessionHistory) carrySessionFor(id, dst string, sanitizeForeignThinking bool) bool {
 	if !sessionID.MatchString(id) {
 		return false
 	}
@@ -509,4 +514,16 @@ func stripForeignThinkingBlocks(content []any) ([]any, bool) {
 		kept = []any{ph}
 	}
 	return kept, true
+}
+
+// modelState is _ccm_session_state: the transcript's last model and effort.
+func (flow sessionHistory) modelState(id string) (string, string, bool) {
+	if id == "" || strings.ContainsAny(id, "\r\n") {
+		return "", "", false
+	}
+	transcript, ok := flow.sessionFile(id)
+	if !ok {
+		return "", "", false
+	}
+	return ops.SessionState(transcript)
 }

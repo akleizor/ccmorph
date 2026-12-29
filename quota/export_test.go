@@ -26,7 +26,7 @@ func exportReceiptJSON(id, stamp string, usage string) string {
 func exportOnce(t *testing.T, store, output string) (exportStats, error) {
 	t.Helper()
 	t.Setenv("TZ", "UTC")
-	return runExport(store, output, time.Time{})
+	return runExport(store, output, time.Time{}, nil)
 }
 
 // The export counts and prices a turn the way quota's month read does: the
@@ -213,7 +213,7 @@ func TestExportNeverUndoesAnotherRunsDay(t *testing.T) {
 				t.Fatal(err)
 			}
 			raced := 0
-			exportHook = func(step string) {
+			onStep := func(step string) {
 				if step != "listed" || raced > 0 {
 					return
 				}
@@ -226,9 +226,9 @@ func TestExportNeverUndoesAnotherRunsDay(t *testing.T) {
 				later := time.Date(2026, 10, 18, 3, 0, 0, 0, time.UTC)
 				os.Chtimes(stale, later, later)
 			}
-			t.Cleanup(func() { exportHook = nil })
 
-			stats, err := exportOnce(t, store, out)
+			t.Setenv("TZ", "UTC")
+			stats, err := runExport(store, out, time.Time{}, onStep)
 			if err != nil || raced != 1 || stats.Rows != 1 {
 				t.Fatalf("stats = %+v, err = %v, raced = %d", stats, err, raced)
 			}

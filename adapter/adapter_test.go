@@ -228,16 +228,18 @@ func TestAPIURLVersionedBaseGetsNoSecondV1(t *testing.T) { // test_versioned_bas
 func TestDetectionUsesAnthropicClientsPath(t *testing.T) { // test_detection_uses_the_anthropic_clients_path_not_the_openai_path
 	base := "https://provider.example/api/v4"
 	var calls []string
-	swap(t, &postFn, func(_ context.Context, u string, _ map[string]any, _ map[string]string) (int, string) {
-		calls = append(calls, u)
-		// A messages-shaped endpoint is not proof that the native client, which
-		// appends /v1/messages, can reach it.
-		if u == base+"/messages" || u == base+"/chat/completions" {
-			return 200, ""
-		}
-		return 404, ""
+	ctx := withProbeHooks(context.Background(), probeHooks{
+		post: func(_ context.Context, u string, _ map[string]any, _ map[string]string) (int, string) {
+			calls = append(calls, u)
+			// A messages-shaped endpoint is not proof that the native client, which
+			// appends /v1/messages, can reach it.
+			if u == base+"/messages" || u == base+"/chat/completions" {
+				return 200, ""
+			}
+			return 404, ""
+		},
 	})
-	dialect, _, _ := dialectOf(context.Background(), base, "test-key", "m", true)
+	dialect, _, _ := dialectOf(ctx, base, "test-key", "m", true)
 	if dialect != "chat" || calls[0] != base+"/v1/messages" {
 		t.Fatalf("dialect %q, first call %q", dialect, calls[0])
 	}
@@ -384,11 +386,13 @@ func TestRenderAffinityHeaderFromShimEnv(t *testing.T) {
 
 func TestOutputCapUsesVersionedBase(t *testing.T) { // test_output_cap_uses_versioned_base_without_duplicate_v1
 	var calls []string
-	swap(t, &postFn, func(_ context.Context, u string, _ map[string]any, _ map[string]string) (int, string) {
-		calls = append(calls, u)
-		return 400, "supports at most 8192 completion tokens"
+	ctx := withProbeHooks(context.Background(), probeHooks{
+		post: func(_ context.Context, u string, _ map[string]any, _ map[string]string) (int, string) {
+			calls = append(calls, u)
+			return 400, "supports at most 8192 completion tokens"
+		},
 	})
-	got := outputCap(context.Background(), "https://gateway/api/v4", "k", "m", "chat")
+	got := outputCap(ctx, "https://gateway/api/v4", "k", "m", "chat")
 	if got == nil || *got != 8192 || !reflect.DeepEqual(calls, []string{"https://gateway/api/v4/chat/completions"}) {
 		t.Fatalf("cap %v, calls %v", got, calls)
 	}
@@ -617,20 +621,22 @@ func TestUsableNativeFoldsEveryRowTermOnceIssue479(t *testing.T) {
 
 func TestClassifyProbesOnlySelectedModelOnce(t *testing.T) { // test_missing_declaration_probes_only_selected_model_once
 	cache := filepath.Join(t.TempDir(), "cache.json")
-	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", noInference, 0 })
 	calls := 0
-	swap(t, &dialectOfFn, func(_ context.Context, _, _, _ string, bounded bool) (string, string, int) {
-		if !bounded {
-			t.Error("selected-model probe is not bounded")
-		}
-		calls++
-		return "chat", "", 200
-	})
-	swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) {
-		panic("unrelated model scan")
+	ctx := withProbeHooks(context.Background(), probeHooks{
+		dialectAuto: func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", noInference, 0 },
+		dialectOf: func(_ context.Context, _, _, _ string, bounded bool) (string, string, int) {
+			if !bounded {
+				t.Error("selected-model probe is not bounded")
+			}
+			calls++
+			return "chat", "", 200
+		},
+		inventory: func(context.Context, string, string, *http.Client) ([]any, []string, error) {
+			panic("unrelated model scan")
+		},
 	})
 	for range 2 {
-		if _, err := classify("https://gateway", "k", cache, "m", true); err != nil {
+		if _, err := classifyCtx(ctx, "https://gateway", "k", cache, "m", true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -652,12 +658,14 @@ func seededCache(t *testing.T, endpoint string, withPath bool, rows ...map[strin
 
 func TestClassifyLockedSkipsInventoryWhenSelectedModelCached(t *testing.T) { // test_selected_model_cached_while_waiting_on_lock_skips_inventory
 	cache := seededCache(t, "https://gateway", true, rowJSON(row("anthropic")))
-	swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) {
-		return nil, []string{"m", "uncached"}, nil
+	ctx := withProbeHooks(context.Background(), probeHooks{
+		inventory: func(context.Context, string, string, *http.Client) ([]any, []string, error) {
+			return nil, []string{"m", "uncached"}, nil
+		},
+		dialectAuto: func(_ context.Context, _, _, _ string) (string, string, int) { panic("probe") },
+		dialectOf:   func(_ context.Context, _, _, _ string, _ bool) (string, string, int) { panic("probe") },
 	})
-	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { panic("probe") })
-	swap(t, &dialectOfFn, func(_ context.Context, _, _, _ string, _ bool) (string, string, int) { panic("probe") })
-	rows, err := classifyLockedContext(context.Background(), "https://gateway", "k", cache, "m", true, nil, &classifyFallback)
+	rows, err := classifyLockedContext(ctx, "https://gateway", "k", cache, "m", true, nil, &classifyFallback)
 	if err != nil || len(rows) != 1 || rows[0].Model != "m" {
 		t.Fatalf("rows %v err %v", rows, err)
 	}
@@ -665,11 +673,13 @@ func TestClassifyLockedSkipsInventoryWhenSelectedModelCached(t *testing.T) { // 
 
 func TestBoundedCompatibilityRequestsHaveOutputBounds(t *testing.T) { // test_compatibility_requests_have_output_bounds
 	var bodies []map[string]any
-	swap(t, &postFn, func(_ context.Context, _ string, b map[string]any, _ map[string]string) (int, string) {
-		bodies = append(bodies, b)
-		return 400, "unsupported"
+	ctx := withProbeHooks(context.Background(), probeHooks{
+		post: func(_ context.Context, _ string, b map[string]any, _ map[string]string) (int, string) {
+			bodies = append(bodies, b)
+			return 400, "unsupported"
+		},
 	})
-	dialectOf(context.Background(), "https://gateway", "k", "m", true)
+	dialectOf(ctx, "https://gateway", "k", "m", true)
 	if len(bodies) != 4 {
 		t.Fatalf("%d requests, want 4", len(bodies))
 	}
@@ -686,9 +696,11 @@ func TestBoundedCompatibilityRequestsHaveOutputBounds(t *testing.T) { // test_co
 
 func TestTransientCompatibilityFailureIsNotCached(t *testing.T) { // test_failed_compatibility_does_not_cache_transient_result
 	cache := filepath.Join(t.TempDir(), "cache.json")
-	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", "no metadata", 0 })
-	swap(t, &dialectOfFn, func(_ context.Context, _, _, _ string, _ bool) (string, string, int) { return "unusable", "timeout", 0 })
-	_, err := classify("https://gateway", "k", cache, "m", true)
+	ctx := withProbeHooks(context.Background(), probeHooks{
+		dialectAuto: func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", "no metadata", 0 },
+		dialectOf:   func(_ context.Context, _, _, _ string, _ bool) (string, string, int) { return "unusable", "timeout", 0 },
+	})
+	_, err := classifyCtx(ctx, "https://gateway", "k", cache, "m", true)
 	var fatal classifyFatalError
 	if !errors.As(err, &fatal) || fatal.msg != "model 'm' is unusable on https://gateway (timeout)" {
 		t.Fatalf("classification error = %v, want fatal timeout", err)
@@ -699,11 +711,13 @@ func TestTransientCompatibilityFailureIsNotCached(t *testing.T) { // test_failed
 }
 
 func TestDeclaredRowsSkipPaidFollowUpProbes(t *testing.T) { // test_declared_rows_skip_paid_follow_up_probes
-	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { return "chat", "declared", 200 })
-	swap(t, &outputCapFn, func(_ context.Context, _, _, _, _ string) *int { panic("paid probe") })
-	swap(t, &reasonsFn, func(_ context.Context, _, _, _ string) bool { panic("paid probe") })
-	swap(t, &recyclesFn, func(_ context.Context, _, _, _ string) bool { panic("paid probe") })
-	rows, err := classify("https://gateway", "k", filepath.Join(t.TempDir(), "cache.json"), "m", true)
+	ctx := withProbeHooks(context.Background(), probeHooks{
+		dialectAuto: func(_ context.Context, _, _, _ string) (string, string, int) { return "chat", "declared", 200 },
+		outputCap:   func(_ context.Context, _, _, _, _ string) *int { panic("paid probe") },
+		reasons:     func(_ context.Context, _, _, _ string) bool { panic("paid probe") },
+		recycles:    func(_ context.Context, _, _, _ string) bool { panic("paid probe") },
+	})
+	rows, err := classifyCtx(ctx, "https://gateway", "k", filepath.Join(t.TempDir(), "cache.json"), "m", true)
 	if err != nil || rows[0].Dialect != "chat" {
 		t.Fatalf("rows %v err %v", rows, err)
 	}
@@ -713,14 +727,16 @@ func TestOldDefaultChatCacheRowIsReclassified(t *testing.T) { // test_old_defaul
 	chat := rowJSON(row("chat"))
 	chat["note"] = "default OpenAI-compatible protocol"
 	cache := seededCache(t, "https://gateway", false, chat)
-	swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) { panic("inventory") })
-	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", "no metadata", 0 })
 	calls := 0
-	swap(t, &dialectOfFn, func(_ context.Context, _, _, _ string, bounded bool) (string, string, int) {
-		calls++
-		return "anthropic", "", 200
+	ctx := withProbeHooks(context.Background(), probeHooks{
+		inventory:   func(context.Context, string, string, *http.Client) ([]any, []string, error) { panic("inventory") },
+		dialectAuto: func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", "no metadata", 0 },
+		dialectOf: func(_ context.Context, _, _, _ string, bounded bool) (string, string, int) {
+			calls++
+			return "anthropic", "", 200
+		},
 	})
-	rows, err := classify("https://gateway", "k", cache, "m", true)
+	rows, err := classifyCtx(ctx, "https://gateway", "k", cache, "m", true)
 	if err != nil || rows[0].Dialect != "anthropic" || calls != 1 {
 		t.Fatalf("rows %v err %v calls %d", rows, err, calls)
 	}
@@ -798,12 +814,25 @@ func TestSelectedModelMapIsClassifiedAndForwarded(t *testing.T) { // test_select
 		{map[string]any{"claude-sonnet-5-5[1m]": "gpt-6.1-sol", "claude-sonnet-5-5": "gpt-6.1-sol-bare"}, "gpt-6.1-sol-bare"},
 	} {
 		raw, _ := json.Marshal(c.mapping)
-		stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway", "CCMORPH_MODEL_MAP": string(raw)})
 		var required string
-		swap(t, &classifyFn, func(_ context.Context, _, _, _, req string, _ bool) ([]Row, error) {
-			required = req
-			return []Row{row("anthropic")}, nil
-		})
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "GET" {
+				jsonReply(w, map[string]any{"data": []any{}})
+				return
+			}
+			var payload map[string]any
+			json.NewDecoder(r.Body).Decode(&payload)
+			if r.URL.Path == "/v1/messages" {
+				required, _ = payload["model"].(string)
+				jsonReply(w, map[string]any{"id": "msg_ok", "type": "message", "role": "assistant",
+					"model": required, "content": []any{}, "usage": map[string]any{}})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer gw.Close()
+		stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": gw.URL, "CCMORPH_MODEL_MAP": string(raw)})
+		swap(t, &profileDirs, t.TempDir())
 		var gotMap map[string]any
 		swap(t, &frontDirectlyFn, func(_ *adapterRun, _ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, m map[string]any) int {
 			gotMap = m
@@ -856,11 +885,7 @@ func TestNativeLaunchRejectsMappedChatBeforeUpstreamPost(t *testing.T) { // test
 			t.Setenv("XDG_STATE_HOME", dir)
 			stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": upstream, "CCMORPH_MODEL_MAP": string(raw)})
 			swap(t, &profileDirs, dir)
-			var required string
-			swap(t, &classifyFn, func(_ context.Context, _, _, _, req string, _ bool) ([]Row, error) {
-				required = req
-				return []Row{row("anthropic")}, nil
-			})
+			required := "m"
 			edge := portOutsideTheEphemeralPool(t)
 			swap(t, &freePortFn, func() (int, error) { return edge, nil })
 			swap(t, &parentPoll, 100*time.Millisecond)
@@ -933,21 +958,23 @@ func TestNativeLaunchRejectsMappedChatBeforeUpstreamPost(t *testing.T) { // test
 
 func TestCachedNativeMainNeedsNoTranslator(t *testing.T) { // test_cached_native_main_needs_no_translator
 	dir := t.TempDir()
-	cache := filepath.Join(dir, ".adapter-cache", hashHex("https://gateway")[:16]+".json")
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		panic("network")
+	}))
+	defer gw.Close()
+	cache := filepath.Join(dir, ".adapter-cache", hashHex(gw.URL)[:16]+".json")
 	os.MkdirAll(filepath.Dir(cache), 0o755)
-	writeCacheJSON(t, cache, map[string]any{"endpoint": "https://gateway", "anthropic_path": "/v1/messages",
+	writeCacheJSON(t, cache, map[string]any{"endpoint": gw.URL, "anthropic_path": "/v1/messages",
 		"thinking_probe": thinkingProbeVersion, "rows": []any{rowJSON(row("anthropic"))}})
 	swap(t, &profileDirs, dir)
-	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway"})
-	swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) { panic("network") })
-	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { panic("probe") })
+	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": gw.URL})
 	swap(t, &freePortFn, func() (int, error) { panic("translator state") })
 	upstream := ""
 	swap(t, &frontDirectlyFn, func(_ *adapterRun, _ *cliArgs, up, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
 		upstream = up
 		return 0
 	})
-	if got := Main([]string{"demo", "--auto", "--model", "m"}); got != 0 || upstream != "https://gateway" {
+	if got := Main([]string{"demo", "--auto", "--model", "m"}); got != 0 || upstream != gw.URL {
 		t.Fatalf("Main = %d, upstream %q", got, upstream)
 	}
 }
@@ -959,11 +986,15 @@ func TestAModelMustBeNamedWhenTheGatewayOffersNoList(t *testing.T) { // issue #3
 	dir := t.TempDir()
 	os.MkdirAll(filepath.Join(dir, ".adapter-cache"), 0o755)
 	swap(t, &profileDirs, dir)
-	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway"})
-	swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) {
-		return nil, nil, refusingStatus{404}
-	})
-	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { panic("no probe can name a model") })
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			http.NotFound(w, r)
+			return
+		}
+		panic("no probe can name a model")
+	}))
+	defer gw.Close()
+	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": gw.URL})
 	swap(t, &frontDirectlyFn, func(_ *adapterRun, _ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
 		panic("nothing is served")
 	})
@@ -988,8 +1019,11 @@ func TestAutoLaunchWithNoModelAndNoKnownProtocolNamesTheFixIssue862(t *testing.T
 	dir := t.TempDir()
 	os.MkdirAll(filepath.Join(dir, ".adapter-cache"), 0o755)
 	swap(t, &profileDirs, dir)
-	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway"})
-	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) { return nil, nil })
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jsonReply(w, map[string]any{"data": []any{}})
+	}))
+	defer gw.Close()
+	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": gw.URL})
 	swap(t, &frontDirectlyFn, func(_ *adapterRun, _ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
 		panic("nothing is served")
 	})
@@ -1016,34 +1050,33 @@ func TestARefusedListingNamesItsTrueCause(t *testing.T) { // issues #357, #374
 	// on whichever path the launch met the listing, and without spending
 	// inference requests a rejected key answers the same way (#374).
 	for _, tc := range []struct {
-		name  string
-		argv  []string
-		setup func(t *testing.T) func() int
+		name string
+		argv []string
 	}{
-		{"no model named", []string{"demo", "--auto"}, func(t *testing.T) func() int {
-			swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) {
-				return nil, nil, refusingStatus{401}
-			})
-			return func() int { return 0 }
-		}},
-		{"a model is named", []string{"demo", "--auto", "--model", "m"}, func(t *testing.T) func() int {
-			swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) {
-				return "unusable", noInference + ": HTTP Error 401", 401
-			})
-			calls := 0
-			swap(t, &dialectOfFn, func(_ context.Context, _, _, _ string, _ bool) (string, string, int) {
-				calls++
-				return "unusable", "HTTP Error 401", 401
-			})
-			return func() int { return calls }
-		}},
+		{"no model named", []string{"demo", "--auto"}},
+		{"a model is named", []string{"demo", "--auto", "--model", "m"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			calls := 0
+			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "POST" {
+					mu.Lock()
+					calls++
+					mu.Unlock()
+				}
+				http.Error(w, "HTTP Error 401", http.StatusUnauthorized)
+			}))
+			defer gw.Close()
 			dir := t.TempDir()
 			os.MkdirAll(filepath.Join(dir, ".adapter-cache"), 0o755)
 			swap(t, &profileDirs, dir)
-			stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway"})
-			inferences := tc.setup(t)
+			stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": gw.URL})
+			inferences := func() int {
+				mu.Lock()
+				defer mu.Unlock()
+				return calls
+			}
 			swap(t, &frontDirectlyFn, func(_ *adapterRun, _ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
 				panic("nothing is served")
 			})
@@ -1079,13 +1112,14 @@ func TestAWarmCacheIsNotAModelChoice(t *testing.T) { // issue #357
 	dir := t.TempDir()
 	os.MkdirAll(filepath.Join(dir, ".adapter-cache"), 0o755)
 	swap(t, &profileDirs, dir)
-	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway"})
-	cache := filepath.Join(dir, ".adapter-cache", hashHex("https://gateway")[:16]+".json")
-	os.WriteFile(cache, []byte(`{"endpoint":"https://gateway","anthropic_path":"/v1/messages","thinking_probe":2,`+
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer gw.Close()
+	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": gw.URL})
+	cache := filepath.Join(dir, ".adapter-cache", hashHex(gw.URL)[:16]+".json")
+	os.WriteFile(cache, []byte(`{"endpoint":"`+gw.URL+`","anthropic_path":"/v1/messages","thinking_probe":2,`+
 		`"rows":[{"model":"delta-1","dialect":"anthropic","note":"","cap":null,"nothink":false,"id_recycle":false,"status":200}]}`), 0o600)
-	swap(t, &inventoryFn, func(context.Context, string, string, *http.Client) ([]any, []string, error) {
-		return nil, nil, refusingStatus{404}
-	})
 	served := false
 	swap(t, &frontDirectlyFn, func(_ *adapterRun, _ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
 		served = true
@@ -1999,18 +2033,16 @@ func TestEnsureConfigPollBypassesAmbientProxy(t *testing.T) { // InventoryLoopba
 	translator := inventoryFixture(t)
 	conf := filepath.Join(t.TempDir(), "config.json")
 	writeFile(t, conf, "old", 0o600)
-	up, key := "http://gateway.invalid", "k"
-	swap(t, &inventoryFn, func(ctx context.Context, b, k string, c *http.Client) ([]any, []string, error) {
-		if b == up {
-			return nil, []string{"m1"}, nil
-		}
-		return inventoryDirect(ctx, b, k, c)
-	})
-	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) { return nil, nil })
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jsonReply(w, map[string]any{"data": []any{map[string]any{"id": "m1", "supported_endpoints": []any{"/v1/messages"}}}})
+	}))
+	defer gw.Close()
+	up, key := gw.URL, "k"
+	cache := filepath.Join(t.TempDir(), "cache.json")
 	port, _ := strconv.Atoi(translator[strings.LastIndex(translator, ":")+1:])
 	identity := hashHex("[" + q(up) + ", " + q(key) + "]")
 	a := &cliArgs{profile: "p", ensureConfig: conf, ensurePort: port, ensureIdentity: identity}
-	if got := (&adapterRun{}).ensureConfig(a, "m1", up, key, identity, "", "", map[string]string{}); got != 0 {
+	if got := (&adapterRun{}).ensureConfig(a, "m1", up, key, identity, cache, "", map[string]string{}); got != 0 {
 		t.Fatalf("ensureConfig = %d", got)
 	}
 	b, _ := os.ReadFile(conf)
@@ -2136,19 +2168,15 @@ func TestEnsureConfigRollbackOnFailure(t *testing.T) {
 	conf := filepath.Join(t.TempDir(), "config.json")
 	writeFile(t, conf, `{"port":1}`+"\n", 0o600)
 	writeFile(t, activeRowsFile(conf), `[{"model":"prev","dialect":"chat","status":200}]`, 0o600)
-	swap(t, &inventoryFn, func(_ context.Context, base, _ string, _ *http.Client) ([]any, []string, error) {
-		if base != "https://gw" {
-			return nil, nil, fmt.Errorf("translator unreachable")
-		}
-		return nil, []string{"m-chat"}, nil
-	})
-	swap(t, &classifyFn, func(_ context.Context, _, _, _, req string, _ bool) ([]Row, error) {
-		return []Row{{Model: req, Dialect: "chat", Status: 200}}, nil
-	})
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jsonReply(w, map[string]any{"data": []any{map[string]any{"id": "m-chat", "supported_endpoints": []any{"/v1/chat/completions"}}}})
+	}))
+	defer gw.Close()
+	cache := filepath.Join(t.TempDir(), "cache.json")
 	captureStdio(t)
 	if code, did := exits(t, func(run *adapterRun) {
 		run.ensureConfig(&cliArgs{ensureConfig: conf, ensurePort: 45999, ensureIdentity: "id"},
-			"m-chat", "https://gw", "k", "id", "", "", nil)
+			"m-chat", gw.URL, "k", "id", cache, "", nil)
 	}); !did || code != 1 {
 		t.Fatalf("ensureConfig exited %d (exited %v), want 1", code, did)
 	}
@@ -2213,30 +2241,33 @@ func captureStdio(t *testing.T) func() string {
 func TestAutoLaunchWithoutModelIsBoundedBySelectDeadline(t *testing.T) {
 	// The launcher always passes --auto and adds --model only for a picked model,
 	// so both forms must fail fast like the Python's `required_model or args.auto`.
-	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway"})
-	swap(t, &profileDirs, t.TempDir())
-	swap(t, &selectTimeout, 50*time.Millisecond)
-	stalled := make(chan struct{})
-	done := make(chan struct{})
-	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) {
-		<-stalled
-		defer close(done)
-		runtime.Goexit() // a real deadline exits the entire process
-		return nil, nil
-	})
-	output := captureStdio(t)
-	code := make(chan int, 1)
-	go func() { code <- Main([]string{"demo", "--auto"}) }()
-	defer func() { close(stalled); <-done }()
-	select {
-	case got := <-code:
-		if got != 1 {
-			t.Fatalf("exit %d, want 1", got)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("--auto without --model armed no select deadline")
+	if os.Getenv("CCMORPH_TEST_SELECT_DEADLINE") == "1" {
+		stalled := make(chan struct{})
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-stalled
+		}))
+		defer func() { close(stalled); gw.Close() }()
+		stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": gw.URL})
+		swap(t, &profileDirs, os.Getenv("CCMORPH_TEST_PROFILE_DIR"))
+		swap(t, &selectTimeout, 50*time.Millisecond)
+		os.Exit(Main([]string{"demo", "--auto"}))
 	}
-	if text := output(); !strings.Contains(text, "classifying") || !strings.Contains(text, "exceeded") {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAutoLaunchWithoutModelIsBoundedBySelectDeadline$")
+	cmd.Env = append(os.Environ(),
+		"CCMORPH_TEST_SELECT_DEADLINE=1",
+		"CCMORPH_TEST_PROFILE_DIR="+t.TempDir(),
+	)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("--auto without --model armed no select deadline: %s", out)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("exit err %v, want exit 1 (output: %q)", err, out)
+	}
+	if text := string(out); !strings.Contains(text, "classifying") || !strings.Contains(text, "exceeded") {
 		t.Fatalf("no deadline message on stderr: %q", text)
 	}
 }
@@ -2265,6 +2296,9 @@ func TestPrintConfigNeverPrintsTheProxyPassword(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("NO_PROXY", "")
 			t.Setenv("no_proxy", "")
+			swap(t, &probeClient, func() *http.Client {
+				return &http.Client{Transport: bodyTransport(`{"data":[{"id":"m","supported_endpoints":["/v1/messages"]}]}`)}
+			})
 			stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway",
 				"CCMORPH_UPSTREAM_PROXY": "http://alice:" + c.secret + "@proxy:3128?token=qq"})
 			swap(t, &profileDirs, t.TempDir())
@@ -2276,7 +2310,6 @@ func TestPrintConfigNeverPrintsTheProxyPassword(t *testing.T) {
 			}
 			t.Cleanup(func() { os.RemoveAll(state) })
 			t.Setenv("TMPDIR", state)
-			swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) { return []Row{row("anthropic")}, nil })
 			swap(t, &freePortFn, func() (int, error) { return 1234, nil })
 			output := captureStdio(t)
 			if got := Main([]string{"demo", "--auto", "--print-config"}); got != 0 {
@@ -2345,9 +2378,6 @@ func TestPrintConfigPrintsDespiteAProbeFailure(t *testing.T) { // test_print_con
 	cache := filepath.Join(dir, ".adapter-cache", hashHex("https://gateway")[:16]+".json")
 	swap(t, &profileDirs, dir)
 	t.Setenv("TMPDIR", t.TempDir())
-	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) {
-		return nil, fmt.Errorf("Get %q: proxyconnect tcp: dial tcp 127.0.0.1:8118: connect: connection refused", "https://gateway/v1/models")
-	})
 	swap(t, &freePortFn, func() (int, error) { return 1234, nil })
 
 	// Cold cache first: a fresh profile is the state GH-592 shipped for.
@@ -2471,10 +2501,17 @@ func TestPrintConfigPrintsThroughADeadProfileProxy(t *testing.T) { // test_print
 
 func TestPrintConfigStillRefusesAnEndpointWithNothingUsable(t *testing.T) { // GH-592: only a failed probe degrades the print
 	swap(t, &probeVia, nil)
-	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "abc123", "ANTHROPIC_BASE_URL": "https://gateway"})
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			jsonReply(w, map[string]any{"data": []any{map[string]any{"id": "m"}}})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer gw.Close()
+	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "abc123", "ANTHROPIC_BASE_URL": gw.URL})
 	swap(t, &profileDirs, t.TempDir())
 	t.Setenv("TMPDIR", t.TempDir())
-	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) { return []Row{row("unusable")}, nil })
 	swap(t, &freePortFn, func() (int, error) { return 1234, nil })
 	output := captureStdio(t)
 	code, died := exits(t, func(run *adapterRun) { run.runMain([]string{"demo", "--print-config"}) })

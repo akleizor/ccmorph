@@ -150,8 +150,8 @@ func (inst *Instance) bringUpTranslator(env map[string]string, budget *budget.Ti
 	return nil
 }
 
-func classifyInProcess(upstream, key, cacheFile, required, proxy string, timeout time.Duration) ([]Row, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func classifyInProcess(ctx context.Context, upstream, key, cacheFile, required, proxy string, timeout time.Duration) ([]Row, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return classifyInProcessContext(ctx, upstream, key, cacheFile, required, proxy, nil)
 }
@@ -161,11 +161,8 @@ func classifyInProcessContext(ctx context.Context, upstream, key, cacheFile, req
 		return nil, err
 	}
 	ctx = withProbeVia(ctx, netroute.Parse(proxy))
-	if classifyFn == nil {
-		var fallback error
-		return classifyContext(ctx, upstream, key, cacheFile, required, true, listing, &fallback)
-	}
-	return classifyFn(ctx, upstream, key, cacheFile, required, true)
+	var fallback error
+	return classifyContext(ctx, upstream, key, cacheFile, required, true, listing, &fallback)
 }
 
 func classifyRefusal(profileName, required string, budget *budget.TicketBudget, err error) error {
@@ -272,6 +269,10 @@ func prepareRouteSpec(profileName, model string, env map[string]string, pdirs st
 // StartInstance classifies opts.Profile and starts its shim (and in-process
 // translator when translation is needed) inside the current process.
 func StartInstance(opts InstanceOptions) (*Instance, error) {
+	return startInstance(context.Background(), opts)
+}
+
+func startInstance(ctx context.Context, opts InstanceOptions) (*Instance, error) {
 	if opts.Logf == nil {
 		opts.Logf = func(string, ...any) {}
 	}
@@ -297,7 +298,7 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 	modelMap, required, key, upstream, upstreamProxy := spec.modelMap, spec.required, spec.key, spec.upstream, spec.upstreamProxy
 	extras, routeIdentity, cacheFile := spec.extras, spec.routeIdentity, spec.cacheFile
 
-	rows, err := classifyInProcess(upstream, key, cacheFile, required, upstreamProxy, selectTimeout)
+	rows, err := classifyInProcess(ctx, upstream, key, cacheFile, required, upstreamProxy, selectTimeout)
 	if err != nil {
 		return nil, classifyRefusal(opts.Profile, required, opts.Budget, err)
 	}
@@ -535,6 +536,14 @@ func (run *adapterRun) serveInProcess(a *cliArgs, spec inProcessSpec) int {
 		extras:        spec.extras,
 		logf:          logf,
 	}
+	var shimProc atomic.Pointer[proc]
+	shutdown := func(status int) {
+		stopProcesses(shimProc.Load())
+		inst.Close()
+		run.exit(status)
+	}
+	defer watchSignals(shutdown)()
+
 	if err := inst.bringUpTranslator(spec.env, a.budget); err != nil {
 		var refusal *RefusalError
 		if errors.As(err, &refusal) {
@@ -542,13 +551,6 @@ func (run *adapterRun) serveInProcess(a *cliArgs, spec inProcessSpec) int {
 			return 1
 		}
 		run.die("%v", err)
-	}
-
-	var shimProc atomic.Pointer[proc]
-	shutdown := func(status int) {
-		stopProcesses(shimProc.Load())
-		inst.Close()
-		run.exit(status)
 	}
 
 	var err error

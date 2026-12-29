@@ -426,11 +426,12 @@ func (t uiTheme) pickKeys(prompt string, rows []menuRow, numbered, dumb bool) (s
 }
 
 func (t uiTheme) runKeyMenu(prompt string, m *menuState, k *keys, sigs, winch <-chan os.Signal, dumb bool) (picked menuRow, rc, lines, promptLines int) {
-	v := t.measureMenu(m.rows, m.numbered, false)
+	hasFooter := t.footer != ""
+	v := measureMenu(m.rows, m.numbered, false, hasFooter)
 	repaint := true
 	for {
 		if repaint {
-			v = t.prepareMenuRepaint(m, v, dumb, lines, promptLines)
+			v = prepareMenuRepaint(m, v, dumb, hasFooter, lines, promptLines)
 			lines, promptLines = t.paintMenu(prompt, m, v, dumb)
 		}
 		before := m.input
@@ -439,7 +440,7 @@ func (t uiTheme) runKeyMenu(prompt string, m *menuState, k *keys, sigs, winch <-
 			return menuRow{}, keyMenuStatus(status, m.numbered), lines, promptLines
 		}
 		if key == keyResize && !m.numbered {
-			v = t.measureMenu(m.rows, false, false)
+			v = measureMenu(m.rows, false, false, hasFooter)
 		}
 		var done bool
 		picked, done, repaint, rc = m.step(key)
@@ -456,7 +457,7 @@ func (t uiTheme) runKeyMenu(prompt string, m *menuState, k *keys, sigs, winch <-
 	}
 }
 
-func (t uiTheme) prepareMenuRepaint(m *menuState, v menuLayout, dumb bool, lines, promptLines int) menuLayout {
+func prepareMenuRepaint(m *menuState, v menuLayout, dumb, hasFooter bool, lines, promptLines int) menuLayout {
 	if lines <= 0 {
 		return v
 	}
@@ -468,7 +469,7 @@ func (t uiTheme) prepareMenuRepaint(m *menuState, v menuLayout, dumb bool, lines
 	if !dumb {
 		EraseLines(lines + promptLines)
 	}
-	return t.measureMenu(m.rows, true, m.note != "")
+	return measureMenu(m.rows, true, m.note != "", hasFooter)
 }
 
 func keyMenuStatus(status int, numbered bool) int {
@@ -572,7 +573,7 @@ func List(title, rows, display, footer string) {
 	t.list(title, SplitRows(rows), display)
 	if footer != "" {
 		_, columns := TermSize()
-		fmt.Fprintln(os.Stderr, t.footLine(columns))
+		fmt.Fprintln(os.Stderr, t.hintLine(footer, columns))
 	}
 }
 

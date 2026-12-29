@@ -183,8 +183,8 @@ func (t uiTheme) searchFZF(fzf, prompt string, rows []string) (string, int) {
 	cmd.Stderr = os.Stderr
 	var outBuf bytes.Buffer
 	cmd.Stdout = &outBuf
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGHUP)
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 	defer signal.Stop(sigs)
 	if err := cmd.Start(); err != nil {
 		t.cancelled()
@@ -434,7 +434,7 @@ func drainEscapeSeq(k *keys, sigs <-chan os.Signal) int {
 
 func watchInputSignals() (chan os.Signal, func()) {
 	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	return sigs, func() { signal.Stop(sigs) }
 }
 

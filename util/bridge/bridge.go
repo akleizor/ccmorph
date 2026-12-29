@@ -46,6 +46,12 @@ func bridgeStart(args []string, out, errw io.Writer, hooks GatewayHooks) int {
 	if len(args) != 4 {
 		return 2
 	}
+	sig := make(chan os.Signal, 4)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	defer signal.Stop(sig)
+	if s := pendingSignal(sig); s != nil {
+		return signalExitCode(s)
+	}
 	profile, bin, authDir, logPath := args[0], args[1], args[2], args[3]
 	// <root>/auth/<name> names <root>/<name>.conf, the layout run and login
 	// share: the bridge reads the route kind from that conf.
@@ -59,17 +65,81 @@ func bridgeStart(args []string, out, errw io.Writer, hooks GatewayHooks) int {
 	if err != nil {
 		return 1
 	}
+	handoff := false
+	defer func() {
+		if !handoff {
+			os.RemoveAll(tmp)
+		}
+	}()
 	_ = os.Chmod(tmp, 0o700)
+	if s := pendingSignal(sig); s != nil {
+		return signalExitCode(s)
+	}
 	port, err := pickPort()
 	if err != nil {
-		os.RemoveAll(tmp)
 		return 1
 	}
 	d := BridgeDriverForConf(confPath)
-	return d.lifecycle.Start(d, bridgeLaunch{
+	rc := d.lifecycle.Start(d, bridgeLaunch{
 		profile: profile, bin: bin, authDir: authDir, confPath: confPath, logPath: logPath,
-		port: port, key: key, tmp: tmp, out: out, errw: errw, hooks: hooks,
+		port: port, key: key, tmp: tmp, out: out, errw: errw, hooks: hooks, sig: sig,
 	})
+	if rc == 0 {
+		handoff = true
+	}
+	return rc
+}
+
+func pendingSignal(sig <-chan os.Signal) os.Signal {
+	if sig == nil {
+		return nil
+	}
+	select {
+	case s := <-sig:
+		return s
+	default:
+		return nil
+	}
+}
+
+func signalExitCode(s os.Signal) int {
+	if ss, ok := s.(syscall.Signal); ok {
+		return 128 + int(ss)
+	}
+	return 1
+}
+
+func readBannerWithSignals(l bridgeLaunch) (string, os.Signal) {
+	if s := pendingSignal(l.sig); s != nil {
+		return "", s
+	}
+	if l.hooks.Banner == nil {
+		return "", nil
+	}
+	bctx, bcancel := context.WithCancel(context.Background())
+	defer bcancel()
+	var gotSig os.Signal
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case s := <-l.sig:
+			gotSig = s
+			bcancel()
+		case <-stopWatch:
+		}
+	}()
+	banner := l.hooks.Banner(bctx, l.bin)
+	close(stopWatch)
+	<-watchDone
+	if gotSig != nil {
+		return "", gotSig
+	}
+	if s := pendingSignal(l.sig); s != nil {
+		return "", s
+	}
+	return banner, nil
 }
 
 func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
@@ -78,9 +148,9 @@ func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
 	fail := func(msg string) int { fmt.Fprintln(errw, "ccmorph: "+msg); return 1 }
 	// The Antigravity rewrite is gated on the bridge that understands it. Read
 	// the version once, from the binary about to start, before rendering.
-	banner := ""
-	if l.hooks.Banner != nil {
-		banner = l.hooks.Banner(bin)
+	banner, s := readBannerWithSignals(l)
+	if s != nil {
+		return signalExitCode(s)
 	}
 	older := l.hooks.Below != nil && l.hooks.Below(banner, 8, 0, 70)
 	conf := filepath.Join(tmp, "config.yaml")
@@ -122,7 +192,7 @@ func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
 	cmd.Stdin = strings.NewReader(key)
 	client := modelListingClient()
 	defer client.CloseIdleConnections()
-	return serveBridge(profile, cmd, port, key, tmp, logPath, 30*time.Second,
+	return serveBridge(profile, cmd, port, key, tmp, logPath, 30*time.Second, l.sig,
 		func() bool { return listsModel(client, strconv.Itoa(port), key) },
 		func(pid int) { bridgeStop(pid, tmp, authDir) }, out, errw)
 }
@@ -133,8 +203,18 @@ func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
 // a ready router: it listens before its model catalogue loads, and a fresh
 // login (antigravity) answers 200 with no models while it registers them.
 func serveBridge(profile string, cmd *exec.Cmd, port int, key, tmp, logPath string, deadline time.Duration,
-	ready func() bool, cleanup func(pid int), out, errw io.Writer) int {
+	sig <-chan os.Signal, ready func() bool, cleanup func(pid int), out, errw io.Writer) int {
 	fail := func(msg string) int { fmt.Fprintln(errw, "ccmorph: "+msg); return 1 }
+	if sig == nil {
+		owned := make(chan os.Signal, 2)
+		signal.Notify(owned, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+		defer signal.Stop(owned)
+		sig = owned
+	}
+	if s := pendingSignal(sig); s != nil {
+		cleanup(0)
+		return signalExitCode(s)
+	}
 	logf, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		logf, _ = os.Open(os.DevNull)
@@ -155,19 +235,14 @@ func serveBridge(profile string, cmd *exec.Cmd, port int, key, tmp, logPath stri
 		cleanup(0)
 		return fail("bridge for '" + profile + "' exited before becoming ready")
 	}
-	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
-	defer signal.Stop(sig)
 
 	died := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(died) }()
 	if rc := waitBridgeReady(cmd.Process.Pid, sig, died, deadline, ready, cleanup, profile, port, fail); rc != 0 {
 		return rc
 	}
-	select {
-	case s := <-sig:
+	if s := pendingSignal(sig); s != nil {
 		return abortBridgeOnSignal(cmd.Process.Pid, died, s, cleanup)
-	default:
 	}
 	fmt.Fprintf(out, "PID=%d\nPORT=%d\nKEY=%s\nTMPDIR=%s\n", cmd.Process.Pid, port, key, tmp)
 	return 0
@@ -179,10 +254,7 @@ func abortBridgeOnSignal(pid int, died <-chan struct{}, s os.Signal, cleanup fun
 	case <-died:
 	case <-time.After(2 * time.Second):
 	}
-	if ss, ok := s.(syscall.Signal); ok {
-		return 128 + int(ss)
-	}
-	return 1
+	return signalExitCode(s)
 }
 
 func waitBridgeReady(pid int, sig <-chan os.Signal, died <-chan struct{}, deadline time.Duration, ready func() bool, cleanup func(pid int), profile string, port int, fail func(string) int) int {

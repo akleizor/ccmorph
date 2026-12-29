@@ -560,7 +560,7 @@ func TestDaemonHealthReportsBinaryIdentityAndOutdated(t *testing.T) {
 	health := func() map[string]any {
 		t.Helper()
 		rec := httptest.NewRecorder()
-		ds.handleHealth(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+		controlAPI{ds}.handleHealth(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
 		var body map[string]any
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 			t.Fatalf("health body is not json: %v (%s)", err, rec.Body.String())
@@ -652,7 +652,7 @@ func TestDaemonHealthRetriesFailedVersionProbe(t *testing.T) {
 			health := func() bool {
 				t.Helper()
 				w := httptest.NewRecorder()
-				ds.handleHealth(w, httptest.NewRequest(http.MethodGet, "/health", nil))
+				controlAPI{ds}.handleHealth(w, httptest.NewRequest(http.MethodGet, "/health", nil))
 				var got daemonclient.DaemonHealth
 				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 					t.Fatal(err)
@@ -1421,27 +1421,27 @@ func TestDaemonHandlersValidationAndEvict(t *testing.T) {
 
 	// Method checks & bad requests on handlers.
 	rec := httptest.NewRecorder()
-	ds.handleEvict(rec, httptest.NewRequest(http.MethodGet, "/evict", nil))
+	controlAPI{ds}.handleEvict(rec, httptest.NewRequest(http.MethodGet, "/evict", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET /evict status=%d, want 405", rec.Code)
 	}
 	rec = httptest.NewRecorder()
-	ds.handleEvict(rec, httptest.NewRequest(http.MethodPost, "/evict", strings.NewReader(`{}`)))
+	controlAPI{ds}.handleEvict(rec, httptest.NewRequest(http.MethodPost, "/evict", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("empty POST /evict status=%d, want 400", rec.Code)
 	}
 	rec = httptest.NewRecorder()
-	ds.handleDrain(rec, httptest.NewRequest(http.MethodGet, "/drain", nil))
+	controlAPI{ds}.handleDrain(rec, httptest.NewRequest(http.MethodGet, "/drain", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET /drain status=%d, want 405", rec.Code)
 	}
 	rec = httptest.NewRecorder()
-	ds.handleLease(rec, httptest.NewRequest(http.MethodGet, "/lease", nil))
+	controlAPI{ds}.handleLease(rec, httptest.NewRequest(http.MethodGet, "/lease", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET /lease status=%d, want 405", rec.Code)
 	}
 	rec = httptest.NewRecorder()
-	ds.handleLease(rec, httptest.NewRequest(http.MethodPost, "/lease", strings.NewReader(`{}`)))
+	controlAPI{ds}.handleLease(rec, httptest.NewRequest(http.MethodPost, "/lease", strings.NewReader(`{}`)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("empty POST /lease status=%d, want 400", rec.Code)
 	}

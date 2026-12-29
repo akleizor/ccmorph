@@ -88,7 +88,7 @@ def test_local_ci_discovers_the_full_python_suite(request):
     assert targets == expected, f"missing: {sorted(expected - targets)}; extra: {sorted(targets - expected)}"
 
 
-def test_plan_exports_scoped_stamp_and_inline_stamp_uses_it():
+def test_plan_exports_scope_for_gate_but_cannot_stamp_an_unchecked_tree():
     text = CI.read_text()
     plan = text.split("\n  plan:\n", 1)[1].split("\n  build-core-linux:\n", 1)[0]
     outputs = plan.split("    outputs:\n", 1)[1].split("    steps:\n", 1)[0]
@@ -96,13 +96,60 @@ def test_plan_exports_scoped_stamp_and_inline_stamp_uses_it():
         assert re.search(rf"^      {key}:", outputs, re.M), f"plan must export {key}"
     assert "steps.dedupe.outputs.scope_hash" in outputs
     assert "steps.dedupe.outputs.stamp_name" in outputs
-    inline = plan.split("uses: ./.github/actions/ci-stamp\n", 1)[1].split("- id: inline", 1)[0]
-    assert "stamp_name: ${{ steps.dedupe.outputs.stamp_name }}" in inline
+    assert "./.github/actions/ci-stamp" not in plan
+    inline = plan.split("- id: inline\n", 1)[1]
+    assert "if: success() && steps.dedupe.outputs.skip == 'true'" in inline.splitlines()[0]
     gate = text.split("\n  ci-gate:\n", 1)[1]
     assert "needs.plan.outputs.scope_hash != ''" in gate
     assert "needs.plan.outputs.stamp_name != ''" in gate
     assert "name: ${{ needs.plan.outputs.stamp_name }}" in gate
     assert "ci-green-tree-${{ needs.plan.outputs.tree_sha }}" not in gate
+
+
+@pytest.mark.parametrize(("paths", "enabled"), [
+    (".go-arch-lint.yml", {"go", "python"}),
+    ("docs/ARCHITECTURE.md", {"python"}),
+    ("INTENT.md", {"python"}),
+    ("share/drivers/agy.json", {"go", "python"}),
+    (".github/ci.toml", {"go", "shell", "python", "install"}),
+    ("new/unclassified.asset", {"go", "shell", "python", "install"}),
+    ("docs/ARCHITECTURE.md\nnew/unclassified.asset", {"go", "shell", "python", "install"}),
+    ("docs/ARCHITECTURE.md\ninstall.sh", {"shell", "python", "install"}),
+    ("", {"go", "shell", "python", "install"}),
+])
+def test_plan_scope_selects_suites(tmp_path, paths, enabled):
+    plan = "\n".join(jobs_by_name(CI.read_text())["plan"])
+    scope = plan.split("        id: scope\n", 1)[1].split("\n      - ", 1)[0]
+    body = dedent(scope.split("        run: |\n", 1)[1])
+    body = (body.replace("${{ github.event_name }}", "pull_request")
+            .replace("${{ github.event.pull_request.base.sha }}", "base")
+            .replace("${{ github.event.before }}", ""))
+    # GitHub supplies the base; Git supplies the changed paths. Run the actual
+    # bash step against those inputs without depending on this checkout's history.
+    git = """git() {
+      case "$1" in
+        cat-file) return 0 ;;
+        diff) printf '%s\\n' "$CHANGED_PATHS" ;;
+        *) return 99 ;;
+      esac
+    }
+    """
+    output = tmp_path / "outputs"
+    subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", dedent(git) + body],
+        cwd=tmp_path, env={**os.environ, "CHANGED_PATHS": paths, "GITHUB_OUTPUT": str(output)},
+        check=True, capture_output=True, text=True, timeout=HANG_TIMEOUT,
+    )
+    assert dict(line.split("=", 1) for line in output.read_text().splitlines()) == {
+        f"run_{suite}": str(suite in enabled).lower()
+        for suite in ("go", "shell", "python", "install")
+    }
+
+
+def test_workflow_does_not_suppress_pytest_failures():
+    workflow = CI.read_text()
+    assert re.search(r"(?m)^ +python3 -m pytest .*tests/repo_layout_test\.py .*tests/ci_workflow_test\.py", workflow)
+    assert not re.search(r"\bpytest\b[^\n]*(?:\\\n[^\n]*)*\|\|\s*true\b", workflow)
 
 
 def test_apt_gives_up_on_a_dead_mirror():

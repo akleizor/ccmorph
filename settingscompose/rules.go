@@ -8,6 +8,7 @@ import (
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/budget"
 )
 
 type (
@@ -118,7 +119,7 @@ func envRule(path []string, mapping, strip map[string]bool) pathRule {
 	if present || model {
 		rule |= stripBeforeSaved
 	}
-	if stripped || proxy || slices.Contains(profile.TicketBudgetEnv(), key) {
+	if stripped || proxy || slices.Contains(budget.TicketBudgetEnv(), key) {
 		rule |= stripAfterSaved
 	}
 	return rule

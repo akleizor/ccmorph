@@ -9,10 +9,6 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// historyReadHook runs right after mergeHistory read the profile's file; a
-// test seam for the window before the removal (#185).
-var historyReadHook func()
-
 // mergeHistory shares the prompt history at from — the profile's own file, or
 // a link at the user's own history on another disk — into the shared history
 // at to (#177). It holds one machine-wide lock while it works, so two
@@ -27,6 +23,13 @@ var historyReadHook func()
 // history whole. The caller re-points the profile at to once this reports
 // success.
 func mergeHistory(from, to string) bool {
+	return mergeHistoryWith(from, to, nil)
+}
+
+// mergeHistoryWith runs mergeHistory and invokes afterRead, when non-nil,
+// right after reading the profile's file so tests can exercise the window
+// before removal (#185).
+func mergeHistoryWith(from, to string, afterRead func()) bool {
 	if paths.SameFile(from, to) {
 		// The two paths are one file: consuming from would delete the very
 		// records to is meant to hold (#185).
@@ -45,8 +48,8 @@ func mergeHistory(from, to string) bool {
 	if !ok {
 		return false
 	}
-	if historyReadHook != nil {
-		historyReadHook()
+	if afterRead != nil {
+		afterRead()
 	}
 	remove := func() bool { return removeMergedHistory(from, src, before) }
 	if len(own) == 0 {

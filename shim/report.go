@@ -517,17 +517,17 @@ type fileID struct {
 	mtimeNS  int64
 }
 
-// rowFileRead observes every row file a read opens; a test arms it to bound
-// what one Stop pass reads (#654). It is nil in production.
-var rowFileRead func(path string)
-
 // readRowFile is a row file's bytes and the file they came from, read through
 // one open so the two cannot name different files.
 // A name that is not a regular file is refused without waiting on its open
 // (paths.OpenRegular, #654).
 func readRowFile(path string) ([]byte, fileID, error) {
-	if rowFileRead != nil {
-		rowFileRead(path)
+	return readRowFileWith(path, nil)
+}
+
+func readRowFileWith(path string, onRead func(path string)) ([]byte, fileID, error) {
+	if onRead != nil {
+		onRead(path)
 	}
 	f, info, err := paths.OpenRegular(path)
 	if err != nil {

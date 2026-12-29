@@ -111,7 +111,7 @@ func (flow *launchController) resolveLaunch(name string, interactive, native boo
 	// hops, which reset _ccm_models_memo, so a catalogue that changed since the
 	// previous pass reaches the next pass's picker and model checks.
 	flow.session.routes.adapter.listings = nil
-	flow.env.claudeHelpMemo = nil
+	flow.env.claudeArgs.help = nil
 	p := launchPlan{name: name, native: native}
 	p, interactive, rc := resolveTarget(flow.env, p, interactive, argv)
 	if rc != 0 {
@@ -162,7 +162,7 @@ func resolveTarget(l *runtimeEnv, p launchPlan, interactive bool, argv []string)
 	} else if len(argv) > 0 {
 		var table map[string]string
 		if needsTargetArity(argv) {
-			table = l.claudeArity()
+			table = l.claudeArgs.claudeArity()
 		}
 		parsed, err := parseLaunchArgv(argv, table)
 		if err != nil {
@@ -301,7 +301,7 @@ func readLaunchFlags(l *runtimeEnv, p launchPlan, routed bool) (launchPlan, int)
 	subcommand := os.Getenv("CCMORPH_SUBCOMMAND_LAUNCH") == "1"
 	var table map[string]string
 	if needsClaudeArity(args) {
-		table = l.claudeArity()
+		table = l.claudeArgs.claudeArity()
 	}
 	flags, err := parseLaunchFlags(routed, args, table)
 	if err != nil {
@@ -529,7 +529,7 @@ func carryResumeModel(l *sessionState, p launchPlan, routed bool) (string, bool)
 	if !routed || p.model.explicit != "" || p.model.resume == "" {
 		return p.model.defaultID, false
 	}
-	m, ok := l.resumeModel(p.model.resume)
+	m, ok := l.env.history().resumeModel(p.model.resume)
 	if !ok {
 		return p.model.defaultID, false
 	}
@@ -894,7 +894,7 @@ func finishNamedRuntime(l *sessionState, p launchPlan, penv []string) ([]string,
 		os.Stderr.WriteString("ccmorph: Gateway ready; starting Claude Code…\n")
 	}
 	if p.model.resume != "" {
-		l.carrySessionFor(p.model.resume, filepath.Join(l.env.profileDirs, name, "projects"), l.sanitizeForeignThinkingFor(name, isProvider))
+		l.env.history().carrySessionFor(p.model.resume, filepath.Join(l.env.profileDirs, name, "projects"), sanitizeForeignThinkingFor(l.env, name, isProvider))
 	}
 	setLayers := selectedTuningLayers(l)
 	if needsAgentProxy(l, p) {
@@ -988,7 +988,7 @@ func launchEffort(l *sessionState, p launchPlan) ([]string, map[string]string) {
 	if !flags.UserEffort && !flags.Resuming && p.opensSession {
 		if lvl := l.env.profiles.savedEffort(name, effortModel); lvl != "" {
 			if table == nil {
-				table = l.env.claudeArity()
+				table = l.env.claudeArgs.claudeArity()
 			}
 			if table["--effort"] == "value" {
 				args = insertOption(args, "--effort", lvl)
@@ -1003,7 +1003,7 @@ func prepareBarePass(l *sessionState, p launchPlan) claudePass {
 	edge := nestedEdgeEnv("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_MODEL_CAPABILITIES", "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT")
 	l.routes.stopForeignBridge("", false)
 	if resume != "" {
-		l.carrySessionFor(resume, filepath.Join(paths.ClaudeHome(), "projects"), true)
+		l.env.history().carrySessionFor(resume, filepath.Join(paths.ClaudeHome(), "projects"), true)
 	}
 	args, table := l.inheritResumePermission(p.args, resume, flags, opensSession, p.arity)
 	if opensSession {
@@ -1066,14 +1066,14 @@ func relayConversation(l *sessionState, next *relayNext, rs ops.Relay, table map
 	// yet: a hop before the first message would hand it an empty id and end at
 	// Claude Code's own "No conversation found" (#288). Start the target on a
 	// new conversation instead.
-	if transcript, ok := l.sessionFile(rs.Session); ok && ops.HasConversation(transcript) {
+	if transcript, ok := l.env.history().sessionFile(rs.Session); ok && ops.HasConversation(transcript) {
 		// When the session recorded a live permission mode in its transcript
 		// (e.g. after a mid-session Shift+Tab toggle), let the resumed pass
 		// inherit that live mode instead of replaying stale launch-time flags —
 		// provided the installed claude supports the mode flag needed to restore it.
 		if mode, hasMode := ops.ResumePermissionMode(transcript); hasMode && len(next.args) > 0 {
 			if table == nil {
-				table = l.env.claudeArity()
+				table = l.env.claudeArgs.claudeArity()
 			}
 			if (mode == "bypassPermissions" && (table["--dangerously-skip-permissions"] == "flag" || table["--permission-mode"] == "value")) ||
 				(mode != "bypassPermissions" && table["--permission-mode"] == "value") {

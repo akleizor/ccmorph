@@ -1712,19 +1712,24 @@ func TestTranscriptRecordIntoAnArchivedDayReadsOnlyItsOwnNames(t *testing.T) {
 	}
 	path := writeTranscript(t, lines...)
 	opened := 0
-	rowFileRead = func(p string) {
+	onRead := func(p string) {
 		if leftover[p] {
 			opened++
 		}
 	}
-	t.Cleanup(func() { rowFileRead = nil })
+	dayDir := filepath.Join(base, day)
+	for i := 0; i < 20; i++ {
+		if _, err := usageRowsForWith(dayDir, fmt.Sprintf("msg_new_%d", i), "t", false, onRead); err != nil {
+			t.Fatalf("usageRowsForWith msg_new_%d: %v", i, err)
+		}
+	}
+	if opened != 0 {
+		t.Fatalf("looking up 20 rows opened %d leftover receipts no written row can own", opened)
+	}
 	if got := recordTranscript(context.Background(), "sub", "anthropic", path); got != 20 {
 		t.Fatalf("wrote %d rows into the archived day, want 20", got)
 	}
-	if opened != 0 {
-		t.Fatalf("writing 20 rows opened %d leftover receipts no written row can own", opened)
-	}
-	if got := len(rowFilesOf(filepath.Join(base, day))); got != 220 {
+	if got := len(rowFilesOf(dayDir)); got != 220 {
 		t.Fatalf("the archived day's folder holds %d rows, want 220", got)
 	}
 }

@@ -400,7 +400,7 @@ func (e *Edge) ForgetHeld() {
 		return
 	}
 	forgetOwned(heldPath(e), e.ParentStarted)
-	forgetOwned(e.servedPath(), e.ParentStarted)
+	forgetOwned(servedPath(e.bridge(), e.Parent), e.ParentStarted)
 }
 
 func forgetOwned(path, parentStarted string) {

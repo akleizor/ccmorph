@@ -302,7 +302,7 @@ func TestExecInstalledBuildsCleanEnvAndArgv(t *testing.T) {
 	t.Setenv("KEEP_ME", "yes")
 
 	l := &launcher{libDir: "/opt/homebrew/Cellar/ccmorph/0.6.63/lib"}
-	err := l.verbs().execInstalled(&relayNext{
+	err := execInstalled(l.libDir, &relayNext{
 		profile: "work",
 		session: "sid-1",
 		args:    []string{"--dangerously-skip-permissions", "--resume", "sid-1"},

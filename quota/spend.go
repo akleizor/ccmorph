@@ -148,7 +148,7 @@ func readMonthTallies() (map[string]tally, error) {
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
 		return nil, nil
 	}
-	tallies, err := monthTallies(dir, now())
+	tallies, err := (archiveObserver{}).monthTallies(dir, now())
 	var gaps *unreadableReceipts
 	if err != nil && !errors.As(err, &gaps) {
 		return nil, err
@@ -181,7 +181,7 @@ func MonthSpendUSD(name string) (float64, error) {
 }
 
 // spendEntry reports partial receipts with their error, never a healthy zero.
-func spendEntry(name, budgetRaw string) Entry {
+func (obs archiveObserver) spendEntry(name, budgetRaw string) Entry {
 	e := Entry{Profile: name, Kind: "gateway", Windows: []Window{}}
 	s := &Spend{}
 	var budget *float64
@@ -194,7 +194,7 @@ func spendEntry(name, budgetRaw string) Entry {
 
 	today := now()
 	dir := filepath.Join(paths.StateDir(), "usage")
-	tallies, err := monthTallies(dir, today)
+	tallies, err := obs.monthTallies(dir, today)
 	var gaps *unreadableReceipts
 	if errors.As(err, &gaps) {
 		e.Error = err.Error()
@@ -303,8 +303,8 @@ func decodeKeyIndex(s string) keyIndex {
 	return ix
 }
 
-func decodeRow(raw []byte) *spendRow {
-	countRows(1)
+func (obs archiveObserver) decodeRow(raw []byte) *spendRow {
+	obs.countRows(1)
 	var r receipt
 	// A Python NaN or Infinity unprices a turn rather than dropping it (#654).
 	if json.Unmarshal(paths.NonFiniteToNull(raw), &r) != nil {
@@ -402,7 +402,7 @@ func (u *unreadableReceipts) Error() string {
 }
 
 // Defer to the report reader to name gaps and never cache its partial result.
-func receiptGapMonth(usageDir, first, last string, monthUnix, todayUnix int64) (out map[string]tally, skipped []string, ok bool) {
+func (obs archiveObserver) receiptGapMonth(usageDir, first, last string, monthUnix, todayUnix int64) (out map[string]tally, skipped []string, ok bool) {
 	raw, err := shim.ReadUsageWindow(usageDir, first, last, func(path string, _ error) {
 		skipped = append(skipped, path)
 	})
@@ -411,7 +411,7 @@ func receiptGapMonth(usageDir, first, last string, monthUnix, todayUnix int64) (
 	}
 	rows := make([]*spendRow, 0, len(raw))
 	for _, data := range raw {
-		rows = append(rows, decodeRow(data))
+		rows = append(rows, obs.decodeRow(data))
 	}
 	out = map[string]tally{}
 	mergeRows(rows, monthUnix, todayUnix, nil, map[keyID]struct{}{}, out)

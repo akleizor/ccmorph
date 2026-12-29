@@ -10,11 +10,13 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
@@ -170,8 +172,8 @@ func dispatchDeadline(c Config) time.Time {
 	return deadline
 }
 
-func dispatchContext(deadline time.Time) (context.Context, context.CancelFunc) {
-	return context.WithDeadline(context.Background(), deadline)
+func dispatchContext(parent context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(parent, deadline)
 }
 
 func dispatchEnv(task, id string, budget float64, stderr io.Writer) ([]string, int) {
@@ -241,10 +243,16 @@ func runDispatchAttempt(ctx context.Context, d Decision, id string, attempt int,
 	settings := `{"disableAllHooks":true,"env":{"CLAUDE_CODE_PROMPT_CACHE_TTL":"5m","CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL":"5m"}}`
 	argv := []string{"run", o.Profile, "--model", o.Model, "--", "--effort", o.Effort, "--strict-mcp-config", "--settings", settings, "--output-format", "stream-json", "--verbose"}
 	cmd := exec.CommandContext(ctx, "ccmorph", append(append(argv, args...), "-p")...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+	cmd.WaitDelay = 3 * time.Second
 	var log bytes.Buffer
 	cmd.Env, cmd.Dir, cmd.Stdin, cmd.Stderr = env, cwd, strings.NewReader(prompt), &log
 	v := d.start(id, attempt)
 	raw, runErr := cmd.Output()
+	if ctx.Err() != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	result, final, active := parseStreamOutput(raw)
 	if result.Usage != nil {
 		v.Usage = *result.Usage
@@ -291,10 +299,12 @@ func (rt routerRuntime) dispatch(c Config, j job, out, stderr io.Writer) int {
 	}
 	deadline := dispatchDeadline(c)
 	id := cmp.Or(j.id, agentproxy.NewPinMarker())
-	ctx := context.Background()
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	defer stopSig()
+	ctx := sigCtx
 	if !deadline.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = rt.dispatchContext(deadline)
+		ctx, cancel = rt.dispatchContext(sigCtx, deadline)
 		defer cancel()
 	}
 	j.req.exclude = make(map[string]bool)

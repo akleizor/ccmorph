@@ -113,7 +113,9 @@ var stages = map[string]func(l *launchController, args []string) int{
 		return rc((&verbCLI{env: l.env}).removeProfileDir(args[1]))
 	},
 	// <id> <dst>: rc 1 when nothing was carried
-	"--carry-session": func(l *launchController, args []string) int { return rc(l.session.carrySession(args[1], args[2])) },
+	"--carry-session": func(l *launchController, args []string) int {
+		return rc(l.env.history().carrySession(args[1], args[2]))
+	},
 	"--models-json": func(l *launchController, args []string) int { // <profile> [base] [key]: the /v1/models listing
 		out, ok := (&contextProjector{env: l.env}).modelsJSON(args[1], args[2:]...)
 		if ok {
@@ -141,7 +143,7 @@ var stages = map[string]func(l *launchController, args []string) int{
 	"--listing-has-unsized": func(l *launchController, args []string) int {
 		return rc(store.ListingHasUnsized(l.env.conf(args[1]), args[2]))
 	}, // <profile> <listing json>
-	"--claude-subcommand": func(l *launchController, args []string) int { return rc(l.env.isClaudeSubcommand(args[1])) },
+	"--claude-subcommand": func(l *launchController, args []string) int { return rc(l.env.claudeArgs.isClaudeSubcommand(args[1])) },
 	"--listing": func(l *launchController, args []string) int { // <base> <key> [<base> <key>...]: one launch's memo
 		for i := 1; i+1 < len(args); i += 2 {
 			body, ok := l.session.routes.listing(args[i], args[i+1])
@@ -153,7 +155,7 @@ var stages = map[string]func(l *launchController, args []string) int{
 		return 0
 	},
 	"--resume-model": func(l *launchController, args []string) int { // <session id>: the model it last ran
-		m, ok := l.session.resumeModel(args[1])
+		m, ok := l.env.history().resumeModel(args[1])
 		if ok {
 			fmt.Println(m)
 		}

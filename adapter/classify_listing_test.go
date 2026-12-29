@@ -253,6 +253,14 @@ func TestClassifyDeduplicatesDuplicateListingModels(t *testing.T) {
 // inventory or the lock. The whole load-probe-write is serialized on a per-cache
 // lock, which is an optimisation and never a precondition: if it cannot be
 // opened the work is done unlocked, because losing the launch costs the session.
+func withProbeHooks(ctx context.Context, h probeHooks) context.Context {
+	return context.WithValue(ctx, probeHooksKey{}, h)
+}
+
 func classify(base, key, cache, required string, auto bool) ([]Row, error) {
-	return classifyWith(context.Background(), base, key, cache, required, auto, nil, &classifyFallback)
+	return classifyCtx(context.Background(), base, key, cache, required, auto)
+}
+
+func classifyCtx(ctx context.Context, base, key, cache, required string, auto bool) ([]Row, error) {
+	return classifyContext(ctx, base, key, cache, required, auto, nil, &classifyFallback)
 }

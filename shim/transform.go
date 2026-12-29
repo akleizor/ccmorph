@@ -19,7 +19,6 @@ import (
 // protocol, so nothing in it is renamed or removed.
 type walker struct {
 	b         []byte
-	s         *Server
 	answerAs  string
 	edits     []Edit
 	tooDeep   bool
@@ -90,7 +89,7 @@ func (w *walker) object(i, depth int, noDrop bool, mode int, _ bool) int {
 	for k, m := range ms {
 		switch k {
 		case idIdx:
-			w.edits = append(w.edits, Edit{Start: m.Value.Start, End: m.Value.End, IsText: true, Text: []byte(w.s.uniqueID())})
+			w.edits = append(w.edits, Edit{Start: m.Value.Start, End: m.Value.End, IsText: true, Text: []byte(uniqueID())})
 		case modelIdx:
 			w.edits = append(w.edits, Edit{Start: m.Value.Start, End: m.Value.End, IsText: true, Text: []byte(w.answerAs)})
 		default:
@@ -210,7 +209,7 @@ func (s *Server) rewrite(b []byte, answerAs string, spaced, preserveIDs bool) ([
 	if len(b) == 0 || !validJSON(b) {
 		return b, false
 	}
-	w := &walker{b: b, s: s, answerAs: answerAs, keepIDs: s.policy.PreserveIDs || preserveIDs, dropEmpty: true}
+	w := &walker{b: b, answerAs: answerAs, keepIDs: s.policy.PreserveIDs || preserveIDs, dropEmpty: true}
 	w.walk(skipWS(b, 0), 0, false, modeTop, false)
 	if w.tooDeep || len(w.edits) == 0 {
 		return b, false
@@ -229,7 +228,7 @@ var idCounter atomic.Uint64
 // load-bearing: a transcript outlives the shim, so a bare counter would re-mint
 // ids already in it and manufacture the duplicate-id corruption this shim exists
 // to prevent.
-func (s *Server) uniqueID() string {
+func uniqueID() string {
 	return idPrefix + strconv.FormatUint(idCounter.Add(1), 10)
 }
 

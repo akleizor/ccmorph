@@ -150,7 +150,8 @@ func TestOnlyTheMissingSignatureRefusalIsRewritten(t *testing.T) {
 // The route spec says whether the shim fronts the translator: only a spec that
 // names a translator config does.
 func TestBehindTranslatorReadsTheRouteSpec(t *testing.T) {
-	if (&Server{}).behindTranslator() {
+	var noRoutes *ModelRoutes
+	if noRoutes.behindTranslator() {
 		t.Fatal("a shim with no route spec is behind no translator")
 	}
 	for _, tc := range []struct {
@@ -164,7 +165,7 @@ func TestBehindTranslatorReadsTheRouteSpec(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := (&Server{Routes: r}).behindTranslator(); got != tc.want {
+		if got := r.behindTranslator(); got != tc.want {
 			t.Fatalf("%s: behindTranslator %v, want %v", tc.spec, got, tc.want)
 		}
 	}

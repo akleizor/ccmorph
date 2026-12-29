@@ -84,10 +84,22 @@ func raiseNofile() error {
 	return nil
 }
 
+func launcherSignalContext() (context.Context, context.CancelFunc) {
+	signals := []os.Signal{syscall.SIGTERM, syscall.SIGINT}
+	for _, sig := range []os.Signal{syscall.SIGHUP, syscall.SIGQUIT} {
+		if !signal.Ignored(sig) {
+			signals = append(signals, sig)
+		}
+	}
+	return signal.NotifyContext(context.Background(), signals...)
+}
+
 // Main runs the native ccmorph-rc entrypoint. On a successful host launch it
 // replaces itself with Claude, preserving the PID that owns the private edge.
 func Main(argv []string, coreVersion string, stdout, stderr io.Writer) int {
-	if code, handled := runPrintEnv(argv, stdout, stderr); handled {
+	ctx, stop := launcherSignalContext()
+	defer stop()
+	if code, handled := runPrintEnv(ctx, argv, stdout, stderr); handled {
 		return code
 	}
 	args, err := ParseLauncherArgs(argv)
@@ -99,14 +111,6 @@ func Main(argv []string, coreVersion string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "ccmorph-rc:", err)
 		return RefusalExitCode
 	}
-	signals := []os.Signal{syscall.SIGTERM, syscall.SIGINT}
-	for _, sig := range []os.Signal{syscall.SIGHUP, syscall.SIGQUIT} {
-		if !signal.Ignored(sig) {
-			signals = append(signals, sig)
-		}
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), signals...)
-	defer stop()
 	code, err := (&launcherSession{rt: rt, env: NewEnvSession(rt), bridge: newLogicalPath(rt.EdgesRoot()).parent().String()}).run(ctx, args)
 	if err != nil {
 		fmt.Fprintln(rt.Stderr, "ccmorph-rc:", err)
@@ -115,7 +119,7 @@ func Main(argv []string, coreVersion string, stdout, stderr io.Writer) int {
 	return code
 }
 
-func runPrintEnv(argv []string, stdout, stderr io.Writer) (int, bool) {
+func runPrintEnv(ctx context.Context, argv []string, stdout, stderr io.Writer) (int, bool) {
 	if len(argv) == 0 {
 		return 0, false
 	}
@@ -128,15 +132,14 @@ func runPrintEnv(argv []string, stdout, stderr io.Writer) (int, bool) {
 		fmt.Fprintln(stderr, "ccmorph-rc:", err)
 		return RefusalExitCode, true
 	}
-	if err := execPrintEnv(NewEnvSession(rt), argv, stdout); err != nil {
+	if err := execPrintEnv(ctx, NewEnvSession(rt), argv, stdout); err != nil {
 		fmt.Fprintln(stderr, "ccmorph-rc:", err)
 		return RefusalExitCode, true
 	}
 	return 0, true
 }
 
-func execPrintEnv(env *EnvSession, argv []string, stdout io.Writer) error {
-	ctx := context.Background()
+func execPrintEnv(ctx context.Context, env *EnvSession, argv []string, stdout io.Writer) error {
 	switch argv[0] {
 	case "--print-strip-env":
 		names, err := env.StripEnv(ctx)

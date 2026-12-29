@@ -72,11 +72,11 @@ func TestClassifyAndProbeRedactBaseURLUserinfo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	oldInv := inventoryFn
-	inventoryFn = func(_ context.Context, base, _ string, _ *http.Client) ([]any, []string, error) {
-		return nil, nil, errors.New("inventory boom")
-	}
-	t.Cleanup(func() { inventoryFn = oldInv })
+	invCtx := withProbeHooks(context.Background(), probeHooks{
+		inventory: func(_ context.Context, base, _ string, _ *http.Client) ([]any, []string, error) {
+			return nil, nil, errors.New("inventory boom")
+		},
+	})
 
 	var stderr bytes.Buffer
 	oldOut := os.Stderr
@@ -85,7 +85,7 @@ func TestClassifyAndProbeRedactBaseURLUserinfo(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.Stderr = w
-	_, clsErr := classifyLockedContext(context.Background(), rawBase, "k", cache, "", true, nil, &classifyFallback)
+	_, clsErr := classifyLockedContext(invCtx, rawBase, "k", cache, "", true, nil, &classifyFallback)
 	w.Close()
 	os.Stderr = oldOut
 	_, _ = stderr.ReadFrom(r)

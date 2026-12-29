@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/util/budget"
@@ -31,13 +32,21 @@ func bannerReadLimit() time.Duration {
 }
 
 // ClipBanner is a cliproxyapi binary's `-h` output, or "" when it cannot run.
-// The read is bounded so a hung binary cannot hold the caller.
-func ClipBanner(path string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), bannerReadLimit())
+// The read is bound to both ctx and bannerReadLimit, and the banner child runs
+// in its own process group so signal cancellation stops it and any descendant
+// before returning.
+func ClipBanner(ctx context.Context, path string) string {
+	ctx, cancel := context.WithTimeout(ctx, bannerReadLimit())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "-h")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+	cmd.WaitDelay = time.Second
 	cmd.Env = budget.WithoutTicketBudget(cmd.Environ())
 	out, _ := cmd.CombinedOutput()
+	if ctx.Err() != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	return string(out)
 }
 

@@ -425,7 +425,7 @@ func (flow *sessionState) writeActiveSessionRecord(env []string, configDir strin
 		rec.Private = true
 	}
 	rec.StartedAt = currentTimestamp()
-	return (&verbCLI{env: flow.env}).writeSessionRecord(rec)
+	return (&liveSessions{env: flow.env}).writeSessionRecord(rec)
 }
 
 // writeEnvFile writes the NUL-joined launch env to a fresh 0600 file in dir

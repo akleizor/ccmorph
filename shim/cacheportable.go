@@ -32,7 +32,7 @@ func isAnthropicCacheTierModel(model string) bool {
 // original bytes. A body with no markers, or markers with nothing to drop,
 // keeps its exact bytes and its parse count, as the server-tool rewrite does:
 // the walk reads only the parse the caller already holds.
-func (s *Server) portableCacheMarkers(body []byte, d *doc) ([]byte, *doc) {
+func portableCacheMarkers(body []byte, d *doc) ([]byte, *doc) {
 	if d == nil {
 		return body, d
 	}

@@ -107,7 +107,7 @@ func TestMergeHistoryKeepsARecordAppendedAfterItsRead(t *testing.T) {
 	own := filepath.Join(root, "own/history.jsonl")
 	mustWrite(t, own, hrec(200, "b"))
 	late := false
-	historyReadHook = func() {
+	afterRead := func() {
 		if late {
 			return
 		}
@@ -121,8 +121,7 @@ func TestMergeHistoryKeepsARecordAppendedAfterItsRead(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Cleanup(func() { historyReadHook = nil })
-	if mergeHistory(own, shared) {
+	if mergeHistoryWith(own, shared, afterRead) {
 		t.Fatal("a file that grew after its read must not be consumed")
 	}
 	got := ""

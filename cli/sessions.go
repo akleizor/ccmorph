@@ -100,7 +100,7 @@ type SessionsReport struct {
 // Test seams for exec and signal delivery.
 var (
 	execSyscall     = syscall.Exec
-	killProcess     = syscall.Kill
+	killProcess     = func(pid int, sig syscall.Signal) error { return syscall.Kill(pid, sig) }
 	resolveExecBin  = defaultResolveExecBin
 	currentExecPath = defaultCurrentExecPath
 )
@@ -126,15 +126,18 @@ func defaultResolveExecBin() (string, error) {
 	return "", fmt.Errorf("cannot locate ccmorph executable")
 }
 
-func (flow *verbCLI) sessionsDir() string {
+// liveSessions reads and publishes records for the local relay processes.
+type liveSessions struct{ env *runtimeEnv }
+
+func (flow *liveSessions) sessionsDir() string {
 	return filepath.Join(flow.env.dir, "sessions")
 }
 
-func (flow *verbCLI) sessionRecordPath(relayID string) string {
+func (flow *liveSessions) sessionRecordPath(relayID string) string {
 	return filepath.Join(flow.sessionsDir(), relayID+".json")
 }
 
-func (flow *verbCLI) writeSessionRecord(rec sessionRecord) string {
+func (flow *liveSessions) writeSessionRecord(rec sessionRecord) string {
 	if rec.RelayID == "" || rec.ClaudePID <= 0 {
 		return ""
 	}
@@ -180,7 +183,7 @@ func versionFromCommand(args string) string {
 	return ""
 }
 
-func (flow *verbCLI) currentCorePath() string {
+func (flow *liveSessions) currentCorePath() string {
 	if flow.env.libexec != "" {
 		core := filepath.Join(flow.env.libexec, "ccmorph-core")
 		if _, err := os.Stat(core); err == nil {
@@ -193,7 +196,7 @@ func (flow *verbCLI) currentCorePath() string {
 	return currentExecPath()
 }
 
-func (flow *verbCLI) discoverSessions() SessionsReport {
+func (flow *liveSessions) discoverSessions() SessionsReport {
 	curBin := flow.currentCorePath()
 	report := SessionsReport{
 		CurrentVersion: flow.env.version,
@@ -226,7 +229,7 @@ func (flow *verbCLI) discoverSessions() SessionsReport {
 }
 
 func appendRegisteredSessions(l *runtimeEnv, sessions []LiveSession, table ops.ProcTable, seenClaude map[int]bool, curBin string) []LiveSession {
-	dir := (&verbCLI{env: l}).sessionsDir()
+	dir := (&liveSessions{env: l}).sessionsDir()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return sessions
@@ -402,7 +405,7 @@ func isSessionOutdated(ver, bin, curVer, curBin string, canReload bool) bool {
 
 // sessions is `ccmorph sessions [--json]`: atomic read-only query of live
 // ccmorph-launched Claude Code sessions.
-func (flow *verbCLI) sessions(args []string) int {
+func (flow *liveSessions) sessions(args []string) int {
 	asJSON := false
 	for _, a := range args {
 		if a == "--json" {
@@ -499,7 +502,7 @@ func (flow *launchController) reload(args []string) int {
 	}
 
 	signal := "profile=" + match.Profile + "\nsession=" + match.SessionID
-	if model, effort, ok := flow.session.sessionState(match.SessionID); ok {
+	if model, effort, ok := flow.env.history().modelState(match.SessionID); ok {
 		if match.Profile == "" || modelKnown(flow.env, match.Profile, model) != 1 {
 			signal += "\nmodel=" + model
 		}
@@ -541,7 +544,7 @@ func (flow *launchController) reload(args []string) int {
 }
 
 func reloadTarget(l *sessionState, target string, ifIdle bool) *LiveSession {
-	report := (&verbCLI{env: l.env}).discoverSessions()
+	report := (&liveSessions{env: l.env}).discoverSessions()
 	match := findLiveSession(report.Sessions, target)
 	if match == nil {
 		l.env.err("no live ccmorph session matching '" + target + "'")
@@ -592,13 +595,13 @@ func checkReloadProfile(l *sessionState, name string) bool {
 	if !ok {
 		return false
 	}
-	return l.hopCheck(name, f)
+	return (hopFlow{env: l.env, routes: l.routes}).hopCheck(name, f)
 }
 
 // execInstalled replaces this launcher process in-place with the currently
 // installed `ccmorph` binary so a reload picks up upgrades, plugins, and fresh
 // configuration without closing the terminal pane.
-func (flow *verbCLI) execInstalled(next *relayNext) error {
+func execInstalled(oldLibDir string, next *relayNext) error {
 	bin, err := resolveExecBin()
 	if err != nil {
 		return err
@@ -610,7 +613,7 @@ func (flow *verbCLI) execInstalled(next *relayNext) error {
 	argv = append(argv, "--")
 	argv = append(argv, next.args...)
 
-	env := buildReloadEnv(os.Environ(), flow.env.libDir)
+	env := buildReloadEnv(os.Environ(), oldLibDir)
 	return execSyscall(bin, argv, env)
 }
 

@@ -21,6 +21,7 @@ type bridgeLaunch struct {
 	key, tmp                                 string
 	out, errw                                io.Writer
 	hooks                                    GatewayHooks
+	sig                                      <-chan os.Signal
 }
 
 // BridgeDriver describes a managed daemon, not an HTTP dialect. A blank provider

@@ -115,7 +115,7 @@ func TestEdgeSwitchedProfile429FallsBackToRouteAndRecoversAfterCooldown(t *testi
 	}
 
 	// Verify served.<pid>.json recorded zero misses (quota fallback is intentional, not a broken handoff).
-	rig.e.loadServed()
+	rig.e.served.load(servedPath(rig.e.bridge(), rig.e.Parent), rig.e.ParentStarted)
 	if rig.e.served.turns != 3 || rig.e.served.misses != 0 {
 		t.Fatalf("served = turns:%d misses:%d, want turns=3 misses=0", rig.e.served.turns, rig.e.served.misses)
 	}
@@ -141,8 +141,8 @@ func TestEdgeFreshHandoffClearsQuotaBackoff(t *testing.T) {
 		ParentStarted: "start-1",
 		Now:           clk.Now,
 	})
-	e.noteBackoff("agy", "claude-sonnet-5-5-high", "60", http.StatusTooManyRequests)
-	e.noteBackoff("agy", "gemini-4-neon-medium", "60", http.StatusTooManyRequests)
+	e.backoff.noteAndLog("agy", "claude-sonnet-5-5-high", "60", http.StatusTooManyRequests, e.now(), e.logf)
+	e.backoff.noteAndLog("agy", "gemini-4-neon-medium", "60", http.StatusTooManyRequests, e.now(), e.logf)
 	if !e.backoff.isBackedOff("agy", "claude-sonnet-5-5-high", clk.Now()) || !e.backoff.isBackedOff("agy", "gemini-4-neon-medium", clk.Now()) {
 		t.Fatal("expected agy models to be backed off")
 	}
@@ -403,7 +403,7 @@ func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
 	rig.expect(t, rig.route, "t5 straight to route")
 
 	// Zero misses recorded across all 5 turns.
-	rig.e.loadServed()
+	rig.e.served.load(servedPath(rig.e.bridge(), rig.e.Parent), rig.e.ParentStarted)
 	if rig.e.served.turns != 5 || rig.e.served.misses != 0 {
 		t.Fatalf("served = turns:%d misses:%d, want turns=5 misses=0", rig.e.served.turns, rig.e.served.misses)
 	}

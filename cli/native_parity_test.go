@@ -310,7 +310,7 @@ func TestMinimalModeStripsCcmorphPluginsInResolveLaunch(t *testing.T) {
 
 	l := &launcher{dir: dir, profileDirs: profiles, libDir: libDir, libexec: filepath.Join(root, "libexec")}
 	for _, flag := range []string{"--bare", "--safe-mode"} {
-		plan, rc := l.runner().resolveLaunch("tok", false, false, []string{flag, "-p", "hi"})
+		plan, rc := l.controller().resolveLaunch("tok", false, false, []string{flag, "-p", "hi"})
 		if rc != 0 || plan == nil {
 			t.Fatalf("resolveLaunch(%s) rc=%d plan=%v", flag, rc, plan)
 		}
@@ -353,7 +353,7 @@ func TestBackgroundFlagGuardsHelperBoundProfiles(t *testing.T) {
 		{"tok", "--background"},
 		{"subp", "--bg"},
 	} {
-		plan, rc := l.runner().resolveLaunch(tc.prof, false, false, []string{tc.flag, "hello"})
+		plan, rc := l.controller().resolveLaunch(tc.prof, false, false, []string{tc.flag, "hello"})
 		if rc != 0 || plan == nil {
 			t.Fatalf("resolveLaunch(%s, %s) = rc %d, want 0", tc.prof, tc.flag, rc)
 		}
@@ -367,7 +367,7 @@ func TestBackgroundFlagGuardsHelperBoundProfiles(t *testing.T) {
 	}
 
 	// Non-session invocations (--help) are never blocked even on helper-bound profiles.
-	if plan, rc := l.runner().resolveLaunch("gw", false, false, []string{"--bg", "--help"}); rc != 0 || plan == nil {
+	if plan, rc := l.controller().resolveLaunch("gw", false, false, []string{"--bg", "--help"}); rc != 0 || plan == nil {
 		t.Fatalf("resolveLaunch(gw, --bg --help) = rc %d, want 0", rc)
 	} else {
 		os.Remove(plan.relayFile)
@@ -375,7 +375,7 @@ func TestBackgroundFlagGuardsHelperBoundProfiles(t *testing.T) {
 
 	// Adapter, provider-bridge, and monthly_budget_usd profiles refuse --bg cleanly.
 	for _, prof := range []string{"gw", "prov", "capped"} {
-		plan, rc := l.runner().resolveLaunch(prof, false, false, []string{"--bg", "hello"})
+		plan, rc := l.controller().resolveLaunch(prof, false, false, []string{"--bg", "hello"})
 		if rc == 0 || plan != nil {
 			if plan != nil {
 				os.Remove(plan.relayFile)
@@ -385,7 +385,7 @@ func TestBackgroundFlagGuardsHelperBoundProfiles(t *testing.T) {
 	}
 
 	// Non-session printouts (--bg --version) still pass through untouched.
-	plan, rc := l.runner().resolveLaunch("gw", false, false, []string{"--bg", "--version"})
+	plan, rc := l.controller().resolveLaunch("gw", false, false, []string{"--bg", "--version"})
 	if rc != 0 || plan == nil {
 		t.Fatalf("resolveLaunch(gw, --bg --version) = rc %d, want 0", rc)
 	}

@@ -446,7 +446,7 @@ func parseRunVerbArgs(l *runtimeEnv, args []string) (account string, interactive
 	}
 	// A short word that is not one of Claude Code's options is a profile name
 	// typed with a leading hyphen, not a launch flag (#373).
-	if len(args) > 0 && !l.runFlag(args[0]) {
+	if len(args) > 0 && !l.claudeArgs.runFlag(args[0]) {
 		return "", false, nil, l.badName("run", args[0])
 	}
 	account, interactive, args, rc = consumeRunProfile(l, args, interactive)
@@ -473,7 +473,7 @@ func consumeRunProfile(l *runtimeEnv, args []string, interactive bool) (string, 
 		}
 		return account, interactive, rest, 0
 	}
-	if l.isClaudeSubcommand(args[0]) {
+	if l.claudeArgs.isClaudeSubcommand(args[0]) {
 		return "", interactive, args, 0
 	}
 	if !profile.ValidName(args[0]) {
@@ -533,7 +533,7 @@ func prepareRunVerbClaudeArgs(args []string) []string {
 
 func execRunLaunch(l *launchController, account string, interactive bool, args []string) int {
 	sub := "0"
-	if l.env.hasClaudeSubcommand(args) {
+	if l.env.claudeArgs.hasClaudeSubcommand(args) {
 		sub = "1"
 	}
 	// The launch replaces this process, so the PID the caller holds is the launcher.

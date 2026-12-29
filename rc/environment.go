@@ -111,7 +111,8 @@ func defaultCoreRunner(ctx context.Context, corePath, argv0 string, args []strin
 		cmd.Args = append([]string{argv0}, args...)
 	}
 	cmd.Stdin = nil
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
 	cmd.WaitDelay = 3 * time.Second
 	if env != nil {
 		cmd.Env = env
@@ -120,6 +121,9 @@ func defaultCoreRunner(ctx context.Context, corePath, argv0 string, args []strin
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if ctx.Err() != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {

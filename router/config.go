@@ -28,7 +28,7 @@ const WorkerEnv = "CCMORPH_ROUTER_WORKER"
 type routerRuntime struct {
 	quotaInput      func([]string) string
 	monthSpends     func() (map[string]float64, error)
-	dispatchContext func(time.Time) (context.Context, context.CancelFunc)
+	dispatchContext func(context.Context, time.Time) (context.Context, context.CancelFunc)
 }
 
 func newRouterRuntime(quotaInput func([]string) string) routerRuntime {

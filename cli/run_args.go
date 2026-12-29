@@ -126,12 +126,12 @@ func (flow *sessionState) inheritResumePermission(args []string, resume string, 
 	if !opensSession || resume == "" || flags.UserPermission {
 		return args, table
 	}
-	mode, ok := flow.resumePermissionMode(resume)
+	mode, ok := flow.env.history().resumePermissionMode(resume)
 	if !ok {
 		return args, table
 	}
 	if table == nil {
-		table = flow.env.claudeArity()
+		table = flow.env.claudeArgs.claudeArity()
 	}
 	if mode == "bypassPermissions" {
 		if table["--dangerously-skip-permissions"] == "flag" {

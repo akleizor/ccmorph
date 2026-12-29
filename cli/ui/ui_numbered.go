@@ -70,7 +70,7 @@ func (t uiTheme) numberList(prompt string, rows []string, display string, mode n
 	_, columns := TermSize()
 	end := len(rows)
 	if mode != numberPipe {
-		v := t.measureMenu(parseMenuRows(rows, display), true, note != "")
+		v := measureMenu(parseMenuRows(rows, display), true, note != "", t.footer != "")
 		_, end = v.window(0)
 	}
 	lines := t.list(prompt, rows[:end], display)
@@ -108,7 +108,7 @@ func (t uiTheme) numberChrome(columns, above, below int, cut bool, mode numberMo
 		lines++
 	}
 	if t.footer != "" {
-		fmt.Fprintln(os.Stderr, t.footLine(columns))
+		fmt.Fprintln(os.Stderr, t.hintLine(t.footer, columns))
 		lines++
 	}
 	return lines

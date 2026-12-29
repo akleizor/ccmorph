@@ -362,24 +362,26 @@ type CrossBig struct { other.Alias; x1, x2, x3, x4, x5, x6, x7 int }
 	}
 }
 
+const maxTypeMethods = 25
+
 func TestNoTypeExceedsMethodLimit(t *testing.T) {
 	t.Parallel()
 	sources, _, err := readGuardSources(os.DirFS(repoRoot(t)), ".")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, violation := range typeMethodLimitViolations(sources, 40) {
+	for _, violation := range typeMethodLimitViolations(sources, maxTypeMethods) {
 		t.Error(violation)
 	}
 
 	var okPkg, bigPkg strings.Builder
 	okPkg.WriteString("package alpha\ntype Ok struct{}\n")
 	bigPkg.WriteString("package beta\ntype Big struct{}\n")
-	for i := 1; i <= 40; i++ {
+	for i := 1; i <= maxTypeMethods; i++ {
 		fmt.Fprintf(&okPkg, "func (*Ok) m%d() {}\n", i)
 		fmt.Fprintf(&bigPkg, "func (*Big) m%d() {}\n", i)
 	}
-	bigPkg.WriteString("func (Big) m41() {}\n")
+	bigPkg.WriteString("func (Big) m26() {}\n")
 	synSources, _, err := readGuardSources(fstest.MapFS{
 		"alpha/ok.go":       {Data: []byte(okPkg.String())},
 		"beta/big.go":       {Data: []byte(bigPkg.String())},
@@ -389,8 +391,8 @@ func TestNoTypeExceedsMethodLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("self-test read failed: %v", err)
 	}
-	want := []string{"beta.Big has 41 methods (limit 40)"}
-	if got := typeMethodLimitViolations(synSources, 40); !slices.Equal(got, want) {
+	want := []string{"beta.Big has 26 methods (limit 25)"}
+	if got := typeMethodLimitViolations(synSources, maxTypeMethods); !slices.Equal(got, want) {
 		t.Fatalf("self-test violations = %q, want %q", got, want)
 	}
 }
@@ -508,7 +510,7 @@ func TestUtilPackageScopeBudget(t *testing.T) {
 
 func TestCLIStructAndMethodLimits(t *testing.T) {
 	t.Parallel()
-	for _, violation := range checkCLIStructAndMethodLimits(repoRoot(t), 15, 40) {
+	for _, violation := range checkCLIStructAndMethodLimits(repoRoot(t), 15, maxTypeMethods) {
 		t.Error(violation)
 	}
 }
@@ -787,7 +789,7 @@ type testWrap struct { l *launcher; c *launchController }
 			"cli/wrap.go:5:21: wrapD holds forbidden field type *launchController",
 			"cli/wrap.go:8:23: badWrap holds forbidden field type *runManager",
 		}
-		if got := cliStructAndMethodViolations(badTree, 15, 40); !slices.Equal(got, want) {
+		if got := cliStructAndMethodViolations(badTree, 15, maxTypeMethods); !slices.Equal(got, want) {
 			t.Errorf("violations = %q, want %q", got, want)
 		}
 	})
@@ -799,7 +801,7 @@ type testWrap struct { l *launcher; c *launchController }
 		if err := os.WriteFile(filepath.Join(root, "cli", "ok.go"), []byte("package cli\ntype small struct{ a int }\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := checkCLIStructAndMethodLimits(root, 15, 40); len(got) != 0 {
+		if got := checkCLIStructAndMethodLimits(root, 15, maxTypeMethods); len(got) != 0 {
 			t.Fatalf("unexpected violations: %v", got)
 		}
 	})

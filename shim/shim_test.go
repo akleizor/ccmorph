@@ -1038,7 +1038,7 @@ func TestTerminalEventEndsTheMaskedReplyWithoutWaiting(t *testing.T) {
 		rq := &request{w: w, rc: http.NewResponseController(w)}
 		ended := make(chan error, 1)
 		go func() {
-			readErr, writeErr := NewServer("").relayStream(rq, src, nil, strp("m"), "")
+			readErr, writeErr := (&relayFlow{s: NewServer(""), rq: rq, relayRequest: relayRequest{requested: strp("m")}}).relayStream(src, nil)
 			ended <- errors.Join(readErr, writeErr)
 		}()
 		select {

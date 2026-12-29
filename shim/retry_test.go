@@ -194,7 +194,7 @@ func TestRetryDelayIsJitteredAndBounded(t *testing.T) {
 	s := NewServer("")
 	distinct := map[time.Duration]bool{}
 	for i := 0; i < 20; i++ {
-		d := s.retryDelay(2)
+		d := retryDelay(s.transport.RetryBase, 2)
 		if d < 0 || d > 2*s.transport.RetryBase {
 			t.Fatal(d)
 		}

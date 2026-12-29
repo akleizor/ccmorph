@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -132,10 +133,13 @@ func TestInventorySkipsUnsafeIDs(t *testing.T) { // the inventory half of the sa
 
 func TestPrintConfigRedactsAKeyNeedingEscaping(t *testing.T) { // test_a_key_needing_escaping_is_still_fully_redacted
 	key := `sk-a"b\c-live`
-	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": key, "ANTHROPIC_BASE_URL": "https://gateway"})
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jsonReply(w, map[string]any{"data": []any{map[string]any{"id": "m", "supported_endpoints": []any{"/v1/messages"}}}})
+	}))
+	defer gw.Close()
+	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": key, "ANTHROPIC_BASE_URL": gw.URL})
 	swap(t, &profileDirs, t.TempDir())
 	t.Setenv("TMPDIR", t.TempDir())
-	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) { return []Row{row("anthropic")}, nil })
 	swap(t, &freePortFn, func() (int, error) { return 1234, nil })
 	output := captureStdio(t)
 	if got := Main([]string{"demo", "--auto", "--print-config"}); got != 0 {
@@ -156,10 +160,12 @@ func TestPrintConfigRedactsAKeyNeedingEscaping(t *testing.T) { // test_a_key_nee
 // judged before anything starts, nothing is contacted, and the token never
 // reaches an output stream.
 func TestLongLivedEndpointRefusesBadInputsBeforeStarting(t *testing.T) {
-	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) {
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("something was contacted")
-		return nil, nil
-	})
+		http.Error(w, "unexpected", http.StatusInternalServerError)
+	}))
+	defer gw.Close()
+	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": gw.URL})
 	dir := t.TempDir()
 	tokenFile := func(name, text string, mode os.FileMode) string {
 		p := filepath.Join(dir, name)

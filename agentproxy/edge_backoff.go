@@ -85,16 +85,16 @@ func parseRetryAfter(hdr string, now time.Time) time.Duration {
 	return d
 }
 
-// noteBackoff puts (profile, model) — or the whole profile when model is empty —
-// on cooldown after a fallback-triggering status (429 quota/balance or 402).
-func (e *Edge) noteBackoff(profile, model, retryAfter string, status int) {
-	now := e.now()
-	d := e.backoff.note(profile, model, retryAfter, now)
+// noteAndLog puts (profile, model) — or the whole profile when model is empty —
+// on cooldown after a fallback-triggering status (429 quota/balance or 402) and
+// logs the cooldown window.
+func (b *edgeBackoff) noteAndLog(profile, model, retryAfter string, status int, now time.Time, logf func(string, ...any)) {
+	d := b.note(profile, model, retryAfter, now)
 	suffix := ""
 	if model != "" {
 		suffix = " (" + model + ")"
 	}
-	e.logf("fallback  %s%s returned %d (cooldown %s)", profile, suffix, status, d.Round(time.Second))
+	logf("fallback  %s%s returned %d (cooldown %s)", profile, suffix, status, d.Round(time.Second))
 }
 
 func (b *edgeBackoff) note(profile, model, retryAfter string, now time.Time) time.Duration {

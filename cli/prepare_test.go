@@ -444,7 +444,7 @@ func TestPrepareCmdKeepsStdoutCleanAndSuccessStillWorks(t *testing.T) {
 	var plan *launchPlan
 	stdout, stderr, rc = capturePrepareOutput(t, func() int {
 		var gotRC int
-		plan, gotRC = l.runner().resolveLaunch("local", false, false, nil)
+		plan, gotRC = l.controller().resolveLaunch("local", false, false, nil)
 		return gotRC
 	})
 	if rc != 0 || plan == nil {
@@ -516,13 +516,13 @@ func TestResolveLaunchSkipsPrepareCmdWhenNoSessionOpens(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(l.dir, "local.conf"), []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, rc := l.runner().resolveLaunch("local", false, false, []string{"--version"}); rc != 0 {
+	if _, rc := l.controller().resolveLaunch("local", false, false, []string{"--version"}); rc != 0 {
 		t.Fatalf("resolveLaunch(--version) returned %d, want 0", rc)
 	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("prepare_cmd ran for --version (no session opened)")
 	}
-	if plan, rc := l.runner().resolveLaunch("local", false, false, nil); plan == nil || rc != 0 {
+	if plan, rc := l.controller().resolveLaunch("local", false, false, nil); plan == nil || rc != 0 {
 		t.Fatalf("resolveLaunch(session) returned plan=%v rc=%d", plan, rc)
 	}
 	if _, err := os.Stat(marker); err != nil {

@@ -13,6 +13,12 @@ import (
 	"testing"
 )
 
+// readUsageDay is the test wrapper for reading a full day folder with its
+// hash-bound archive and default options.
+func readUsageDay(dir string) ([]storedUsageRow, error) {
+	return readUsageDayNotesOnRead(dir, true, nil, nil, nil)
+}
+
 // A listed receipt the store moved before its read is the store's own
 // relocation: told to Moved, never to Unreadable, and not returned (#583). One
 // that is still there and cannot be read is told to Unreadable.
@@ -40,26 +46,19 @@ func TestReadUsageReceiptsTellsAMovedReceiptFromAnUnreadableOne(t *testing.T) {
 				t.Fatal(err)
 			}
 			gone := filepath.Join(dir, "b.json")
-			rowFileRead = func(p string) {
+			onRead := func(p string) {
 				if p == gone {
 					os.Remove(gone) // the move takes the name after its listing, before its read
 				}
 			}
-			t.Cleanup(func() { rowFileRead = nil })
 			var moved, unreadable []string
-			read := ReadUsageReceipts
-			if tc.uncached {
-				read = func(base, first, last string, notes ReceiptNotes) (out []UsageReceipt, err error) {
-					err = VisitUsageReceiptsUncached(base, first, last, notes, func(r UsageReceipt) error {
-						out = append(out, r)
-						return nil
-					})
-					return
-				}
-			}
-			got, err := read(base, "", "9999-12-31", ReceiptNotes{
+			var got []UsageReceipt
+			err := visitUsageReceiptsWith(base, "", "9999-12-31", ReceiptNotes{
 				Moved:      func(p string) { moved = append(moved, p) },
 				Unreadable: func(p string, _ error) { unreadable = append(unreadable, p) },
+			}, !tc.uncached, onRead, func(r UsageReceipt) error {
+				got = append(got, r)
+				return nil
 			})
 			if err != nil {
 				t.Fatal(err)

@@ -573,9 +573,9 @@ func (t *thinkingStream) reindex(line []byte, obj *doc) []byte {
 // relayStream batches flushes across ready lines, never leaving writes pending
 // across a potentially blocking read. It returns on EOF, a terminal event,
 // or a read or write error.
-func (s *Server) relayStream(rq *request, t lineSource, sidecar *UsageSidecar, requested *string, answerAs string) (readErr, writeErr error) {
-	sr := &streamRelay{s: s, rq: rq, t: t, sidecar: sidecar, requested: requested, answerAs: answerAs, needles: parseNeedles}
-	if sidecar != nil || answerAs != "" {
+func (x *relayFlow) relayStream(t lineSource, sidecar *UsageSidecar) (readErr, writeErr error) {
+	sr := &streamRelay{s: x.s, rq: x.rq, t: t, sidecar: sidecar, requested: x.requested, answerAs: x.answerAs, needles: parseNeedles}
+	if sidecar != nil || x.answerAs != "" {
 		sr.needles = captureNeedles
 	}
 	return sr.run()

@@ -82,7 +82,7 @@ func (flow *sessionState) slashPrompt() int {
 	case slashProfileCommand:
 		answer = flow.localProfileAnswer()
 	case slashHopCommand:
-		answer = flow.localHopAnswer(input.SessionID)
+		answer = (hopFlow{env: flow.env}).localHopAnswer(input.SessionID)
 	default:
 		return 0
 	}
@@ -110,7 +110,7 @@ func (flow *sessionState) localProfileAnswer() string {
 // hop's own words — a hook with no session id and a session the relay never
 // launched both hear exactly what the terminal hears, and nothing here ever
 // falls through into a prompt instead.
-func (flow *sessionState) localHopAnswer(session string) string {
+func (flow hopFlow) localHopAnswer(session string) string {
 	if session == "" {
 		return "usage: " + usageLine("hop")
 	}

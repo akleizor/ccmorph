@@ -36,10 +36,16 @@ func relayValid(id string) bool {
 // in help, usage or docs.
 const hopSlashFlag = "--slash"
 
+// hopFlow checks and queues profile changes for an existing relay.
+type hopFlow struct {
+	env    *runtimeEnv
+	routes *adapterSession
+}
+
 // hop is `ccmorph hop [profile]`: queue a relaunch of this Claude Code session
 // on another profile, then end the session so the relay picks it up. Without a
 // profile it names the choices instead of restarting where it already is.
-func (flow *sessionState) hop(args []string) int {
+func (flow hopFlow) hop(args []string) int {
 	session, relay := os.Getenv("CLAUDE_CODE_SESSION_ID"), os.Getenv("CCMORPH_RELAY_ID")
 	slash := len(args) > 0 && args[0] == hopSlashFlag
 	if slash {
@@ -74,7 +80,7 @@ func (flow *sessionState) hop(args []string) int {
 			flow.env.err("this session was not launched by the ccmorph relay")
 			return 1
 		}
-		flow.hopChoices(current)
+		fmt.Println(flow.hopChoicesText(current))
 		return 0
 	}
 	f, code, ok := resolveHopProfile(flow.env, slash, name)
@@ -107,7 +113,7 @@ func resolveHopProfile(l *runtimeEnv, slash bool, name string) (map[string]strin
 	return f, 0, true
 }
 
-func switchHopSession(l *sessionState, name, current, session, relay string, f map[string]string, table ops.ProcTable) int {
+func switchHopSession(l hopFlow, name, current, session, relay string, f map[string]string, table ops.ProcTable) int {
 	if session == "" {
 		l.env.err("not inside a Claude Code session")
 		return 1
@@ -148,7 +154,7 @@ func switchHopSession(l *sessionState, name, current, session, relay string, f m
 		return 1
 	}
 	signal := "profile=" + name + "\nsession=" + session
-	if model, effort, ok := l.sessionState(session); ok {
+	if model, effort, ok := l.env.history().modelState(session); ok {
 		if modelKnown(l.env, name, model) != 1 {
 			signal += "\nmodel=" + model
 		} else {
@@ -209,7 +215,7 @@ func privateViewProfile(cfg string) string {
 // endpoint's HTTP answer rather than trusting a quicker question the launch
 // never asks. f is the target's own conf, read by hop for the same fields
 // resolveLaunch routes on.
-func (flow *sessionState) hopCheck(name string, f map[string]string) bool {
+func (flow hopFlow) hopCheck(name string, f map[string]string) bool {
 	typ, env, err := util.ProfileEnv(flow.env.dir, flow.env.profileDirs, name, func(string) {})
 	if err != nil {
 		return true // the target's own launch reports this in its own words
@@ -262,7 +268,7 @@ func (flow *sessionState) hopCheck(name string, f map[string]string) bool {
 // resolveLaunch builds its route from; this process's environment belongs to
 // the profile the session runs on, and its knob is not the destination's route
 // instead. Check the stored key refusal before asking the gateway.
-func (flow *sessionState) hopGateway(name, base, key, via string) bool {
+func (flow hopFlow) hopGateway(name, base, key, via string) bool {
 	onProgress, clear := gatewayProgress(name)
 	v := reachGatewayStatus(base, key, via, gatewayStrip(), onProgress)
 	clear()
@@ -286,7 +292,7 @@ func (flow *sessionState) hopGateway(name, base, key, via string) bool {
 }
 
 // refuseHop is a hop refused before the session it runs in was ended.
-func (flow *sessionState) refuseHop(name, why string) {
+func (flow hopFlow) refuseHop(name, why string) {
 	flow.env.err("not switching to '" + name + "': " + why)
 	fmt.Fprintln(os.Stderr, "  This session keeps running.")
 }
@@ -297,7 +303,7 @@ func (flow *sessionState) refuseHop(name, why string) {
 // then config dir). With no relay there is no session to ask. It hands back
 // the process table it read on the way, so a caller makes one read and not
 // two, and it never picks a destination.
-func (flow *sessionState) sessionCurrent(relay string) (string, ops.ProcTable) {
+func (flow hopFlow) sessionCurrent(relay string) (string, ops.ProcTable) {
 	if relay == "" {
 		return "", nil
 	}
@@ -317,16 +323,10 @@ func (flow *sessionState) sessionCurrent(relay string) (string, ops.ProcTable) {
 	return current, table
 }
 
-// hopChoices is the answer to a hop that named no profile: the profiles worth
-// hopping to, with the one this session runs on marked.
-func (flow *sessionState) hopChoices(current string) {
-	fmt.Println(flow.hopChoicesText(current))
-}
-
 // hopChoicesText is that answer as one string, for `ccmorph hop` to print and
 // for the bare /ccmorph:hop hook to block with (#1118). Colours come from the
 // caller's theme: a hook's stdout is a pipe, so its reason arrives plain.
-func (flow *sessionState) hopChoicesText(current string) string {
+func (flow hopFlow) hopChoicesText(current string) string {
 	names := flow.env.profiles.confNames()
 	if current == "" {
 		if len(names) == 0 {
@@ -344,18 +344,6 @@ func (flow *sessionState) hopChoicesText(current string) string {
 		return current + " is the only profile — add another with: ccmorph add <name>"
 	}
 	return "Name a profile to hop to (now on " + flow.env.colors.bold + current + flow.env.colors.reset + "): " + strings.Join(others, " ")
-}
-
-// sessionState is _ccm_session_state: the transcript's last model and effort.
-func (flow *sessionState) sessionState(id string) (string, string, bool) {
-	if id == "" || strings.ContainsAny(id, "\r\n") {
-		return "", "", false
-	}
-	transcript, ok := flow.sessionFile(id)
-	if !ok {
-		return "", "", false
-	}
-	return ops.SessionState(transcript)
 }
 
 // configDirProfile is the profile a CLAUDE_CONFIG_DIR inside the profile store

@@ -477,7 +477,7 @@ func TestAResumeHintFollowsACarriedSessionLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{profileDirs: profiles, run: sessionRunState{ended: "s1"}}
-	if !l.runner().carrySession("s1", filepath.Join(profiles, "work", "projects")) {
+	if !l.runtimeEnv().history().carrySession("s1", filepath.Join(profiles, "work", "projects")) {
 		t.Fatal("the session must be carried into the target profile")
 	}
 	link := filepath.Join(profiles, "work", "projects", "proj", "s1.jsonl")
@@ -534,19 +534,18 @@ func TestAnEndedSessionReadsTheConfiguredStore(t *testing.T) {
 }
 
 func TestNestedEdgeEnvOnlyBehindTheLoopbackEdge(t *testing.T) {
-	l := &launcher{}
 	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "X=1\nY=2\nZ=3")
 	t.Setenv("https_proxy", "")
 	t.Setenv("HTTPS_PROXY", "http://example.com:8080")
-	if got := l.runner().nestedEdgeEnv("X"); got != nil {
+	if got := nestedEdgeEnv("X"); got != nil {
 		t.Fatalf("a remote proxy must add nothing, got %q", got)
 	}
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:47670/")
-	if got := l.runner().nestedEdgeEnv("X", "Z"); !slices.Equal(got, []string{"X=1", "Z=3"}) {
+	if got := nestedEdgeEnv("X", "Z"); !slices.Equal(got, []string{"X=1", "Z=3"}) {
 		t.Fatalf("got %q", got)
 	}
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:70000")
-	if got := l.runner().nestedEdgeEnv("X"); got != nil {
+	if got := nestedEdgeEnv("X"); got != nil {
 		t.Fatalf("an out-of-range port must add nothing, got %q", got)
 	}
 }
@@ -572,7 +571,7 @@ func TestNamedLaunchClearsEdgeMarkersWhenHostProxyReplacesLoopback(t *testing.T)
 	t.Setenv("https_proxy", "")
 
 	l := &launcher{dir: dir, profileDirs: profiles, libDir: filepath.Join(root, "lib"), libexec: filepath.Join(root, "libexec")}
-	plan, rc := l.runner().resolveLaunch("tok", false, false, []string{"-p", "hi"})
+	plan, rc := l.controller().resolveLaunch("tok", false, false, []string{"-p", "hi"})
 	if rc != 0 || plan == nil {
 		t.Fatalf("resolveLaunch rc=%d plan=%v", rc, plan)
 	}
@@ -616,7 +615,7 @@ func TestNamedLaunchLeavingEdgeAppliesHostLocalProxy(t *testing.T) {
 	t.Setenv("NO_PROXY", "localhost,127.0.0.1,::1")
 
 	l := &launcher{dir: dir, profileDirs: profiles, libDir: filepath.Join(root, "lib"), libexec: filepath.Join(root, "libexec")}
-	plan, rc := l.runner().resolveLaunch("tok", false, false, []string{"-p", "hi"})
+	plan, rc := l.controller().resolveLaunch("tok", false, false, []string{"-p", "hi"})
 	if rc != 0 || plan == nil {
 		t.Fatalf("resolveLaunch rc=%d plan=%v", rc, plan)
 	}
@@ -675,7 +674,7 @@ func TestSessionFileToleratesGlobMetacharactersInTheProfileDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{profileDirs: dirs}
-	p, ok := l.runner().sessionFile(id)
+	p, ok := l.runtimeEnv().history().sessionFile(id)
 	if !ok || filepath.Base(p) != id+".jsonl" {
 		t.Fatalf("got %q %v", p, ok)
 	}
@@ -719,7 +718,7 @@ func TestLaunchReadsHomeNotTheCwd(t *testing.T) {
 	if got := l.verbs().profiles.accountModel("p1"); got != "from-account-home" {
 		t.Fatalf("model = %q, want the account home's, not the cwd's", got)
 	}
-	if _, ok := l.runner().sessionFile("sess-138"); ok {
+	if _, ok := l.runtimeEnv().history().sessionFile("sess-138"); ok {
 		t.Fatal("session found in the cwd's .claude/projects")
 	}
 	if want := filepath.Join(acct, ".agents", "runtime", "policies", "context.json"); l.env.policy != want {
@@ -1390,7 +1389,7 @@ func TestARouteEnvForAProviderRunsOnTheSharedBridge(t *testing.T) {
 		fx := newRouteFixture(t)
 		pid, handle, release := fx.sessionBridge(t)
 		defer release()
-		out, rc := captureStdout(t, func() int { return fx.l.routeEnv([]string{"codex"}) })
+		out, rc := captureStdout(t, func() int { return fx.l.controller().routeEnv([]string{"codex"}) })
 		if rc != 0 {
 			t.Fatalf("route env refused: rc=%d out=%q", rc, out)
 		}
@@ -1414,7 +1413,7 @@ func TestARouteEnvForAProviderRunsOnTheSharedBridge(t *testing.T) {
 	})
 	t.Run("with nothing running", func(t *testing.T) {
 		fx := newRouteFixture(t)
-		out, rc := captureStdout(t, func() int { return fx.l.routeEnv([]string{"codex"}) })
+		out, rc := captureStdout(t, func() int { return fx.l.controller().routeEnv([]string{"codex"}) })
 		if rc != 0 {
 			t.Fatalf("route env refused: rc=%d out=%q", rc, out)
 		}
@@ -1444,7 +1443,7 @@ func TestARouteEnvForAProviderRunsOnTheSharedBridge(t *testing.T) {
 // ran on.
 func TestASessionEndingLeavesABridgeARouteUsesRunning(t *testing.T) {
 	fx := newRouteFixture(t)
-	out, rc := captureStdout(t, func() int { return fx.l.routeEnv([]string{"codex"}) })
+	out, rc := captureStdout(t, func() int { return fx.l.controller().routeEnv([]string{"codex"}) })
 	if rc != 0 {
 		t.Fatalf("route env refused: rc=%d out=%q", rc, out)
 	}
@@ -1482,7 +1481,7 @@ func TestASessionEndingLeavesABridgeARouteUsesRunning(t *testing.T) {
 		t.Fatalf("the route must own its use of the shared bridge through a holder: %q", out)
 	}
 	// With the route itself gone, its retirement owns the stop.
-	if rc := fx.freshLauncher().routeStop([]string{handleOf(out)}); rc != 0 {
+	if rc := fx.freshLauncher().controller().routeStop([]string{handleOf(out)}); rc != 0 {
 		t.Fatalf("route stop failed: rc=%d", rc)
 	}
 	if syscall.Kill(bridgePID, 0) == nil {
@@ -1498,7 +1497,7 @@ func TestASessionEndingLeavesABridgeARouteUsesRunning(t *testing.T) {
 // under the second (#300).
 func TestOneOfTwoRoutesRetiringLeavesTheOthersBridgeRunning(t *testing.T) {
 	fx := newRouteFixture(t)
-	out1, rc := captureStdout(t, func() int { return fx.l.routeEnv([]string{"codex"}) })
+	out1, rc := captureStdout(t, func() int { return fx.l.controller().routeEnv([]string{"codex"}) })
 	if rc != 0 {
 		t.Fatalf("route env refused: rc=%d out=%q", rc, out1)
 	}
@@ -1507,7 +1506,7 @@ func TestOneOfTwoRoutesRetiringLeavesTheOthersBridgeRunning(t *testing.T) {
 	// then leaves: both routes, and the bridge, outlive it.
 	release := fx.holdUsers(t)
 	r2 := fx.freshLauncher()
-	out2, rc := captureStdout(t, func() int { return r2.routeEnv([]string{"codex"}) })
+	out2, rc := captureStdout(t, func() int { return r2.controller().routeEnv([]string{"codex"}) })
 	if rc != 0 {
 		t.Fatalf("route env refused: rc=%d out=%q", rc, out2)
 	}
@@ -1525,7 +1524,7 @@ func TestOneOfTwoRoutesRetiringLeavesTheOthersBridgeRunning(t *testing.T) {
 	fx.l.runner().routes.providerStop() // each route env process ends with its print
 	r2.runner().routes.providerStop()
 	release() // the session leaves
-	if rc := fx.freshLauncher().routeStop([]string{handleOf(out1)}); rc != 0 {
+	if rc := fx.freshLauncher().controller().routeStop([]string{handleOf(out1)}); rc != 0 {
 		t.Fatalf("route stop failed: rc=%d", rc)
 	}
 	if syscall.Kill(bridgePID, 0) != nil {
@@ -1537,7 +1536,7 @@ func TestOneOfTwoRoutesRetiringLeavesTheOthersBridgeRunning(t *testing.T) {
 	if holder1 == "" || holder2 == "" || holder2 == holder1 {
 		t.Fatalf("each route must own its own hold: %q vs %q", out1, out2)
 	}
-	if rc := fx.freshLauncher().routeStop([]string{handleOf(out2)}); rc != 0 {
+	if rc := fx.freshLauncher().controller().routeStop([]string{handleOf(out2)}); rc != 0 {
 		t.Fatalf("route stop failed: rc=%d", rc)
 	}
 	if syscall.Kill(bridgePID, 0) == nil {
@@ -1562,7 +1561,7 @@ func TestRetiringARouteWhoseBridgeWasReplacedKeepsTheReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	stale := "provider|777777|/gh300-replaced|" + filepath.Join(fx.state, "auth", "codex")
-	if rc := (&launcher{}).routeStop([]string{stale}); rc != 0 {
+	if rc := (&launcher{}).controller().routeStop([]string{stale}); rc != 0 {
 		t.Fatalf("route stop failed: rc=%d", rc)
 	}
 	if syscall.Kill(pid, 0) != nil {
@@ -1578,7 +1577,7 @@ func TestRetiringARouteWhoseBridgeWasReplacedKeepsTheReplacement(t *testing.T) {
 // bridge any session's exit could stop (#300, INTENT promise 8).
 func TestARouteWhoseHoldNeverLandsIsRefused(t *testing.T) {
 	fx := newRouteFixtureWithHold(t, "printf '0\\n'")
-	out, rc := captureStdout(t, func() int { return fx.l.routeEnv([]string{"codex"}) })
+	out, rc := captureStdout(t, func() int { return fx.l.controller().routeEnv([]string{"codex"}) })
 	if rc == 0 {
 		t.Fatalf("a route whose hold never lands must be refused: %q", out)
 	}
@@ -1603,7 +1602,7 @@ func TestRouteEnvChild(t *testing.T) {
 		return
 	}
 	l := &launcher{dir: state, profileDirs: filepath.Join(state, "profiles"), libexec: os.Getenv("CCMORPH_TEST_ROUTE_ENV_LIBEXEC")}
-	os.Exit(l.routeEnv([]string{"codex"}))
+	os.Exit(l.controller().routeEnv([]string{"codex"}))
 }
 
 // A caller that captures _route_env's output — Remote Control's
@@ -1654,7 +1653,7 @@ func TestRetiringARouteLeavesABridgeASessionUsesRunning(t *testing.T) {
 	fx := newRouteFixture(t)
 	pid, handle, release := fx.sessionBridge(t)
 	record := filepath.Join(fx.state, "auth", ".codex.bridge")
-	if rc := (&launcher{}).routeStop([]string{handle}); rc != 0 {
+	if rc := (&launcher{}).controller().routeStop([]string{handle}); rc != 0 {
 		t.Fatalf("route stop failed: rc=%d", rc)
 	}
 	if syscall.Kill(pid, 0) != nil {
@@ -1664,7 +1663,7 @@ func TestRetiringARouteLeavesABridgeASessionUsesRunning(t *testing.T) {
 		t.Fatal("retiring a route must leave the handle a later session joins")
 	}
 	release()
-	if rc := (&launcher{}).routeStop([]string{handle}); rc != 0 {
+	if rc := (&launcher{}).controller().routeStop([]string{handle}); rc != 0 {
 		t.Fatalf("route stop failed: rc=%d", rc)
 	}
 	if syscall.Kill(pid, 0) == nil {
@@ -1690,7 +1689,7 @@ func TestRetiringARouteWhoseHolderPidWasReusedLeavesTheSessionsBridge(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rc := (&launcher{}).routeStop([]string{handle + "|" + strconv.Itoa(session.Process.Pid)}); rc != 0 {
+	if rc := (&launcher{}).controller().routeStop([]string{handle + "|" + strconv.Itoa(session.Process.Pid)}); rc != 0 {
 		t.Fatalf("route stop failed: rc=%d", rc)
 	}
 	if syscall.Kill(pid, 0) != nil {
@@ -1977,7 +1976,7 @@ func TestPersonAnswersRequiresTheLiveLockBeforeClaudeStarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.Stderr = w
-	ok := l.runner().personAnswers("p", false)
+	ok := personAnswers(l.runtimeEnv(), "p", false)
 	w.Close()
 	os.Stderr = saved
 	note, _ := io.ReadAll(r)
@@ -2351,7 +2350,7 @@ func TestAGatewayThatRejectsTheKeyRefusesTheLaunchBeforeAnyAdapter(t *testing.T)
 			saved := os.Stderr
 			os.Stderr = w
 			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv()}}
-			_, rc := l.runner().launch("gw374", false, false, tc.argv)
+			_, rc := l.controller().launch("gw374", false, false, tc.argv)
 			w.Close()
 			os.Stderr = saved
 			outB, _ := io.ReadAll(r)
@@ -2475,7 +2474,7 @@ func TestALaunchThatOpensNoSessionPassesThroughADeadGateway(t *testing.T) {
 			saved := os.Stderr
 			os.Stderr = w
 			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv()}}
-			_, rc := l.runner().launch("gw650", false, false, argv)
+			_, rc := l.controller().launch("gw650", false, false, argv)
 			w.Close()
 			os.Stderr = saved
 			outB, _ := io.ReadAll(r)
@@ -2543,7 +2542,7 @@ func TestALoneVersionStaysAPromptOffTheRunVerb(t *testing.T) {
 			savedErr := os.Stderr
 			os.Stderr = w
 			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv()}}
-			_, rc := l.runner().launch(tc.name, false, tc.native, tc.argv)
+			_, rc := l.controller().launch(tc.name, false, tc.native, tc.argv)
 			w.Close()
 			os.Stderr = savedErr
 			outB, _ := io.ReadAll(r)
@@ -2946,7 +2945,7 @@ func TestEnvVerbKeepsTheRemovedKeyNoticesOffItsAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.Stderr = ew
-	out, rc := captureStdout(t, func() int { return l.envVerb([]string{"demo"}) })
+	out, rc := captureStdout(t, func() int { return l.controller().envVerb([]string{"demo"}) })
 	ew.Close()
 	os.Stderr = saved
 	note, _ := io.ReadAll(er)
@@ -3082,7 +3081,7 @@ func TestARunOnAGatewayThatNeverAnswersExitsTheGatewayClass(t *testing.T) {
 		saved := os.Stderr
 		os.Stderr = w
 		l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv()}}
-		_, rc := l.runner().launch("gw723", false, false, nil)
+		_, rc := l.controller().launch("gw723", false, false, nil)
 		w.Close()
 		os.Stderr = saved
 		outB, _ := io.ReadAll(r)
@@ -3262,7 +3261,7 @@ func TestASessionEndStoreSpelledThroughALinkKeepsItsLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{profileDirs: profiles}
-	if !l.runner().carrySession("s1", filepath.Join(profiles, "work", "projects")) {
+	if !l.runtimeEnv().history().carrySession("s1", filepath.Join(profiles, "work", "projects")) {
 		t.Fatal("the session must be carried into the target profile")
 	}
 	for _, c := range []struct{ name, path, want string }{

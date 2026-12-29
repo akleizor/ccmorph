@@ -33,7 +33,7 @@ func TestResolveLaunchRefusesAnInvalidDefaultPointer(t *testing.T) {
 	l := newLauncher()
 	var plan *launchPlan
 	var rc int
-	bad := captureStderr(t, func() { plan, rc = l.runner().resolveLaunch("", false, false, nil) })
+	bad := captureStderr(t, func() { plan, rc = l.controller().resolveLaunch("", false, false, nil) })
 	if plan != nil || rc != 1 {
 		t.Fatalf("a stale default must stop the pass: plan=%v rc=%d", plan, rc)
 	}
@@ -47,14 +47,14 @@ func TestResolveLaunchRefusesAnInvalidDefaultPointer(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(state, "active"), []byte("\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if plan, rc = newLauncher().runner().resolveLaunch("", false, false, nil); plan != nil || rc != 1 {
+	if plan, rc = newLauncher().controller().resolveLaunch("", false, false, nil); plan != nil || rc != 1 {
 		t.Fatalf("an invalid default must stop the pass: plan=%v rc=%d", plan, rc)
 	}
 
 	if err := os.Remove(filepath.Join(state, "active")); err != nil {
 		t.Fatal(err)
 	}
-	if plan, rc = newLauncher().runner().resolveLaunch("", false, false, nil); rc != 0 || plan == nil || plan.name != "" {
+	if plan, rc = newLauncher().controller().resolveLaunch("", false, false, nil); rc != 0 || plan == nil || plan.name != "" {
 		t.Fatalf("an absent default keeps the bare launch: plan=%v rc=%d", plan, rc)
 	}
 }

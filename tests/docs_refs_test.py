@@ -1,5 +1,7 @@
 """Tracked Markdown docs must cite live repo paths, tests, and Go symbols without line numbers.
 
+Cite a Go method as `Type.method` (`pkg/file.go`) or `Type.method` in `pkg/file.go`.
+
 Exempt:
 - CHANGELOG.md and REVIEW.md (release/review history)
 - Fenced code blocks (example commands/snippets)
@@ -9,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+from dataclasses import dataclass
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -477,8 +480,23 @@ import (
     "go/token"
     "os"
     "path/filepath"
+    "strconv"
     "strings"
 )
+
+func receiverName(expr ast.Expr) string {
+    switch recv := expr.(type) {
+    case *ast.Ident:
+        return recv.Name
+    case *ast.StarExpr:
+        return receiverName(recv.X)
+    case *ast.IndexExpr:
+        return receiverName(recv.X)
+    case *ast.IndexListExpr:
+        return receiverName(recv.X)
+    }
+    return ""
+}
 
 func main() {
     var paths []string
@@ -486,6 +504,8 @@ func main() {
         panic(err)
     }
     packages := map[string]map[string]bool{}
+    methods := map[string][]string{}
+    imports := map[string][]string{}
     files := token.NewFileSet()
     for _, path := range paths {
         file, err := parser.ParseFile(files, path, nil, parser.SkipObjectResolution)
@@ -508,11 +528,23 @@ func main() {
             packages[dir][nameOfSymbol] = true
             packages[name][nameOfSymbol] = true
         }
+        for _, imp := range file.Imports {
+            if imp.Name != nil {
+                imports[path] = append(imports[path], imp.Name.Name)
+            } else if imported, err := strconv.Unquote(imp.Path.Value); err == nil {
+                imports[path] = append(imports[path], filepath.Base(imported))
+            }
+        }
         for _, decl := range file.Decls {
             switch d := decl.(type) {
             case *ast.FuncDecl:
                 if !test || (d.Recv == nil && strings.HasPrefix(d.Name.Name, "Test")) {
                     add(d.Name.Name)
+                }
+                if d.Recv != nil {
+                    if recv := receiverName(d.Recv.List[0].Type); recv != "" {
+                        methods[path] = append(methods[path], recv+"."+d.Name.Name)
+                    }
                 }
             case *ast.GenDecl:
                 if test {
@@ -531,7 +563,9 @@ func main() {
             }
         }
     }
-    if err := json.NewEncoder(os.Stdout).Encode(packages); err != nil {
+    if err := json.NewEncoder(os.Stdout).Encode(map[string]any{
+        "packages": packages, "methods": methods, "imports": imports,
+    }); err != nil {
         panic(err)
     }
 }
@@ -539,7 +573,8 @@ func main() {
 
 CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 GO_REFERENCE_RE = re.compile(
-    r"(?:(?P<pkg>[\w/-]+)\.)?(?P<name>[A-Za-z_]\w*)(?P<call>\([^`]*\))?"
+    r"(?:(?:(?P<pkg>[\w/-]+)|\(\*(?P<recv>[A-Za-z_]\w*)\))\.)?"
+    r"(?P<name>[A-Za-z_]\w*)(?P<call>\([^`]*\))?"
 )
 # A bare word is ambiguous unless it has an internal case transition (or is
 # written as a call). Package qualifiers give us a stronger signal.
@@ -621,7 +656,14 @@ def test_bare_line_ref_guard_self_test(tmp_path):
     ]
 
 
-def _index_go_symbols(root: Path, paths: list[str], work: Path) -> dict[str, set[str]]:
+@dataclass(frozen=True)
+class GoSymbols:
+    packages: dict[str, set[str]]
+    methods: dict[str, set[str]]
+    imports: dict[str, set[str]]
+
+
+def _index_go_symbols(root: Path, paths: list[str], work: Path) -> GoSymbols:
     program = work / "index.go"
     program.write_text(GO_SYMBOL_INDEXER, encoding="utf-8")
     result = subprocess.run(
@@ -633,30 +675,54 @@ def _index_go_symbols(root: Path, paths: list[str], work: Path) -> dict[str, set
         timeout=HANG_TIMEOUT,
     )
     assert result.returncode == 0, f"Go symbol index failed:\n{result.stderr}"
-    return {pkg: set(names) for pkg, names in json.loads(result.stdout).items()}
+    index = json.loads(result.stdout)
+    return GoSymbols(**{
+        kind: {key: set(names) for key, names in entries.items()}
+        for kind, entries in index.items()
+    })
 
 
 def _scan_go_references(
-    rel_doc: str, text: str, packages: dict[str, set[str]], live: set[str] | None = None,
+    rel_doc: str, text: str, symbols: GoSymbols, live: set[str] | None = None,
 ) -> list[str]:
+    packages = symbols.packages
     if live is None:
         live = set().union(*packages.values())
     findings = []
     for lineno, line in _live_markdown_lines(text):
-        for span in CODE_SPAN_RE.finditer(line):
+        spans = list(CODE_SPAN_RE.finditer(line))
+        citations = {
+            symbol.start(): file[2]
+            for symbol, file in zip(spans, spans[1:])
+            if file[2].endswith(".go") and REPO_PATH_RE.fullmatch(file[0])
+            and re.fullmatch(r"\s+(?:in\s+|\()", line[symbol.end():file.start()])
+        }
+        for span in spans:
             code = span[2].strip()
             if code in NON_GO_LITERALS:
                 continue
             ref = GO_REFERENCE_RE.fullmatch(code)
             if not ref:
                 continue
-            pkg, name, call = ref.group("pkg", "name", "call")
-            if pkg is not None:
-                if (not call and name in FILE_EXTENSIONS) or pkg not in packages or name in packages[pkg]:
+            pkg, recv, name, call = ref.group("pkg", "recv", "name", "call")
+            if pkg and not call and name in FILE_EXTENSIONS:
+                continue
+            # A receiver-qualified citation must resolve in its cited file, not
+            # merely share a name with some other method. Imported package
+            # qualifiers (e.g. strings.HasPrefix) are not receivers.
+            cited_file = citations.get(span.start())
+            if cited_file and (recv or (pkg and pkg not in packages and
+                                       pkg not in symbols.imports.get(cited_file, ()))):
+                if f"{recv or pkg}.{name}" in symbols.methods.get(cited_file, ()):
                     continue
-            elif name in NON_GO_LITERALS or name in live or (
+                findings.append(f"{rel_doc}:{lineno}: missing Go method `{code}` in `{cited_file}`")
+                continue
+            if pkg is not None:
+                if pkg not in packages or name in packages[pkg]:
+                    continue
+            elif recv is None and (name in NON_GO_LITERALS or name in live or (
                 not call and ("_" in name or not GO_MIXED_CASE_RE.search(name))
-            ):
+            )):
                 continue
             findings.append(f"{rel_doc}:{lineno}: missing Go symbol `{code}`")
     return findings
@@ -672,14 +738,14 @@ def test_tracked_markdown_cites_only_existing_go_symbols(tmp_path):
         timeout=HANG_TIMEOUT,
     ).stdout.splitlines()
     live_go = sorted({p for p in raw_go if (ROOT / p).is_file()})
-    packages = _index_go_symbols(ROOT, live_go, tmp_path)
-    assert packages, "failed to index live Go symbols"
-    live = set().union(*packages.values())
+    symbols = _index_go_symbols(ROOT, live_go, tmp_path)
+    assert symbols.packages, "failed to index live Go symbols"
+    live = set().union(*symbols.packages.values())
     findings = []
     for rel in _tracked_markdown(ROOT):
         doc = ROOT / rel
         if doc.is_file():
-            findings.extend(_scan_go_references(rel, doc.read_text(encoding="utf-8"), packages, live))
+            findings.extend(_scan_go_references(rel, doc.read_text(encoding="utf-8"), symbols, live))
     assert not findings, "stale Go references found:\n  " + "\n  ".join(findings)
 
 
@@ -700,7 +766,7 @@ func normalizeGeminiSignatures() {}
 func TestLiveGuard() {}
 func testOnlyHelper() {}
 ''', encoding="utf-8")
-    packages = _index_go_symbols(tmp_path, ["util/pkg/symbols.go", "util/pkg/symbols_test.go"], tmp_path)
+    symbols = _index_go_symbols(tmp_path, ["util/pkg/symbols.go", "util/pkg/symbols_test.go"], tmp_path)
     doc = "\n".join([
         "Live: `normalizeGeminiSignatures`, `UnwireStatusline()`, `util/pkg.UnwireStatusline`,",
         "`pkg.LiveConstant`, `pkg.LiveVariable`, `pkg.OtherVariable`, `pkg.Statusline`, `pkg.TestLiveGuard`,",
@@ -713,11 +779,17 @@ func testOnlyHelper() {}
         "Ignored history: `pkg.OldMissing`.",
         "## Live again",
         "Stale call: `pkg.MissingFunc(arg)`.",
+        "Live: `Statusline.UnwireStatusline` (`util/pkg/symbols.go`).",
+        "Live: `(*Statusline).UnwireStatusline()` in `util/pkg/symbols.go`.",
+        "Wrong receiver: `oldStatusline.UnwireStatusline` in `util/pkg/symbols.go`.",
+        "Wrong file: `Statusline.UnwireStatusline` in `util/pkg/symbols_test.go`.",
     ])
-    assert _scan_go_references("sample.md", doc, packages) == [
+    assert _scan_go_references("sample.md", doc, symbols) == [
         "sample.md:4: missing Go symbol `normalizeSignatures`",
         "sample.md:4: missing Go symbol `unwireStatusLine`",
         "sample.md:4: missing Go symbol `pkg.MissingFunc`",
         "sample.md:4: missing Go symbol `testOnlyHelper`",
         "sample.md:11: missing Go symbol `pkg.MissingFunc(arg)`",
+        "sample.md:14: missing Go method `oldStatusline.UnwireStatusline` in `util/pkg/symbols.go`",
+        "sample.md:15: missing Go method `Statusline.UnwireStatusline` in `util/pkg/symbols_test.go`",
     ]
