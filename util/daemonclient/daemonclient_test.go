@@ -638,4 +638,60 @@ func TestAcquireDaemonLeaseContextCancelsPromptly(t *testing.T) {
 			t.Fatalf("AcquireDaemonLeaseContext took %v under held startup lock, want < 1s", elapsed)
 		}
 	})
+
+	t.Run("blocked_drain", func(t *testing.T) {
+		state := t.TempDir()
+		inDrain := make(chan struct{})
+		releaseDrain := make(chan struct{})
+		stop := startFakeDaemon(t, state, fakeDaemonOpts{
+			health: func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(DaemonHealth{
+					PID:        os.Getpid(),
+					Binary:     "stale",
+					ProxyEnv:   "stale",
+					Supervised: false,
+				})
+			},
+			drain: func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-inDrain:
+				default:
+					close(inDrain)
+				}
+				select {
+				case <-releaseDrain:
+				case <-r.Context().Done():
+				}
+			},
+		})
+		defer func() {
+			close(releaseDrain)
+			stop()
+		}()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan bool, 1)
+		go func() {
+			_, ok := AcquireDaemonLeaseContext(ctx, "/nonexistent/core", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 23, nil)
+			done <- ok
+		}()
+		select {
+		case <-inDrain:
+		case <-time.After(3 * time.Second):
+			t.Fatal("AcquireDaemonLeaseContext did not reach stalled /drain handler")
+		}
+		start := time.Now()
+		cancel()
+		select {
+		case ok := <-done:
+			if ok {
+				t.Fatal("canceled AcquireDaemonLeaseContext during stalled drain unexpectedly succeeded")
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("AcquireDaemonLeaseContext did not abort promptly on stalled /drain")
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("stalled /drain cancellation took %v, want < 500ms", elapsed)
+		}
+	})
 }

@@ -113,11 +113,13 @@ type edgeHandoff struct {
 	held    map[string]any
 	// leaseFn is the lease capability fixed at construction: NewEdge wires it
 	// from Daemon when present, and a nil value means this edge cannot lease.
-	leaseFn func(profile, model string) (string, lease, error)
+	leaseFn func(ctx context.Context, profile, model string) (string, lease, error)
 	// leases are the daemon leases held for the route ("" key) and each
 	// switched profile; closed on replacement and in Stop.
 	leases     map[string]lease
 	routeLease lease
+	ctx        context.Context
+	cancel     context.CancelFunc
 }
 
 // backoffKey scopes a 429 quota cooldown to one resolved upstream model on a
@@ -151,6 +153,7 @@ func NewEdge(e *Edge) *Edge {
 	e.held = map[string]any{}
 	e.leases = map[string]lease{}
 	e.backoff = map[backoffKey]time.Time{}
+	e.ctx, e.cancel = context.WithCancel(context.Background())
 	if e.leaseFn == nil && e.Daemon != nil {
 		e.leaseFn = e.daemonLease
 	}
@@ -160,6 +163,16 @@ func NewEdge(e *Edge) *Edge {
 		e.ownTag = StartTag("")
 	}
 	return e
+}
+
+func (e *Edge) stopCtx() context.Context {
+	e.mu.Lock()
+	ctx := e.ctx
+	e.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
 }
 
 // AcquireRouteLease acquires the daemon lease for the route's own upstream
@@ -193,10 +206,10 @@ func (e *Edge) acquireLease(profile, model string) (string, lease, error) {
 	if e.leaseFn == nil {
 		return "", nil, errors.New("no daemon lease capability")
 	}
-	return e.leaseFn(profile, model)
+	return e.leaseFn(e.stopCtx(), profile, model)
 }
 
-func (e *Edge) daemonLease(profile, model string) (string, lease, error) {
+func (e *Edge) daemonLease(ctx context.Context, profile, model string) (string, lease, error) {
 	if e.Daemon == nil {
 		return "", nil, errors.New("no daemon lease capability")
 	}
@@ -207,7 +220,7 @@ func (e *Edge) daemonLease(profile, model string) (string, lease, error) {
 	if name == "" {
 		return "", nil, errors.New("daemon route profile is empty")
 	}
-	l, ok := daemonclient.AcquireDaemonLease(e.Daemon.Core, e.Daemon.CoreVersion, e.Daemon.StateDir, e.Daemon.Profiles, name, model, "subagent", e.Parent, e.Log)
+	l, ok := daemonclient.AcquireDaemonLeaseContext(ctx, e.Daemon.Core, e.Daemon.CoreVersion, e.Daemon.StateDir, e.Daemon.Profiles, name, model, "subagent", e.Parent, e.Log)
 	if !ok {
 		return "", nil, fmt.Errorf("daemon lease for %q failed (see %s)", name, daemonclient.DaemonLogPath(e.Daemon.StateDir))
 	}
@@ -542,6 +555,12 @@ func (e *Edge) forgetOwned(path, stage string) {
 // first), and from then on nothing takes a handoff or writes held.<pid>.json,
 // so ForgetHeld after it is the last word.
 func (e *Edge) Stop() {
+	e.mu.Lock()
+	cancel := e.cancel
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	e.takeMu.Lock()
 	e.heldMu.Lock()
 	e.stopped = true

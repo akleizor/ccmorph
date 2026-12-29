@@ -320,9 +320,21 @@ func probeDaemonHealthContext(ctx context.Context, sockPath string) (DaemonHealt
 // SendDaemonDrain asks the daemon on sockPath to unlink its socket and finish
 // existing leases before exiting.
 func SendDaemonDrain(sockPath string) error {
+	return sendDaemonDrainContext(context.Background(), sockPath)
+}
+
+func sendDaemonDrainContext(ctx context.Context, sockPath string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	cl, closeClient := unixClient(sockPath, 2*time.Second)
 	defer closeClient()
-	resp, err := cl.Post("http://daemon/drain", "application/json", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://daemon/drain", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := cl.Do(req)
 	if err != nil {
 		return err
 	}
@@ -476,7 +488,7 @@ func recheckUnderLock(ctx context.Context, sockPath string, reusable func(Daemon
 		// Auto-spawned daemon running an older binary or stale ambient proxy
 		// environment: drain it so existing sessions finish cleanly while our
 		// new daemon takes daemon.sock.
-		_ = SendDaemonDrain(sockPath)
+		_ = sendDaemonDrainContext(ctx, sockPath)
 		waitSocketGoneContext(ctx, sockPath, 2*time.Second)
 		return false
 	}
