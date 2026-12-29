@@ -13,7 +13,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -530,7 +529,7 @@ func (l *runtimeEnv) runStore(a store.StoreArgs, errw io.Writer) (string, int) {
 		rc  int
 	}
 	r, ok := try(l, "config-store "+a.Op, func() res { out, rc := store.ConfigStore(a, errw); return res{out, rc} })
-	if storeSaves(a.Op) && (!ok || wrote) {
+	if !ok || wrote {
 		l.cache.storeReads = nil
 		l.cache.confReads = nil
 	}
@@ -538,12 +537,6 @@ func (l *runtimeEnv) runStore(a store.StoreArgs, errw io.Writer) (string, int) {
 		return "", 2
 	}
 	return strings.TrimRight(r.out, "\n"), r.rc
-}
-
-// storeSaves names the ops that write the store's files: set, configure,
-// seed-model-defaults, prepare-launch and migrate-native (cli/store/config_store_write.go).
-func storeSaves(op string) bool {
-	return slices.Contains([]string{"set", "configure", "seed-model-defaults", "prepare-launch", "migrate-native"}, op)
 }
 
 // storeMemo is one profile's store as this command read it: every read answer,

@@ -35,13 +35,13 @@ func TestServeEndToEndAndConfReload(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	oldAnthropic := anthropicURL
+	oldAnthropic := AnthropicURL
 	upURL, err := url.Parse(upstream.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	anthropicURL = upURL
-	defer func() { anthropicURL = oldAnthropic }()
+	AnthropicURL = upURL
+	defer func() { AnthropicURL = oldAnthropic }()
 
 	confPath := filepath.Join(state, "tokprof.conf")
 	writeConf := func(tok string) {
@@ -129,13 +129,13 @@ func TestServePortTakenLeavesExistingDaemonAlive(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	oldAnthropic := anthropicURL
+	oldAnthropic := AnthropicURL
 	upURL, err := url.Parse(upstream.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	anthropicURL = upURL
-	defer func() { anthropicURL = oldAnthropic }()
+	AnthropicURL = upURL
+	defer func() { AnthropicURL = oldAnthropic }()
 
 	if err := os.WriteFile(filepath.Join(state, "tokprof.conf"), []byte("type=token\ntoken=tok-live\n"), 0o600); err != nil {
 		t.Fatal(err)

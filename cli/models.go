@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/ops"
 	"strings"
 
@@ -142,7 +143,7 @@ func (flow *contextProjector) modelsJSON(name string, preview ...string) (string
 	if len(preview) > 1 {
 		f["api_key"] = preview[1]
 	}
-	base, _ := nativeBase(f["base_url"])
+	base, _ := gatewayd.NativeBase(f["base_url"])
 	if f["api_key"] == "" {
 		flow.env.err("'" + name + "' has no api_key — model discovery needs one")
 		return "", false

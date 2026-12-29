@@ -18,6 +18,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/cli/ui"
@@ -433,7 +434,7 @@ func shownEndpoint(url string) string {
 // is a credential in the output (INTENT promise 5). The key reaches curl
 // through its stdin config, never a command line.
 func (flow *addWizard) checkKey(url, key string) bool {
-	base, native := nativeBase(url)
+	base, native := gatewayd.NativeBase(url)
 	shown := shownEndpoint(url)
 	var headers []string
 	if native {

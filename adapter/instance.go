@@ -345,13 +345,7 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 	}
 	route := newRouteMap(opts.Profile, routeIdentity, upstream, key, usable, modelMap, native, opts.Budget != nil)
 
-	senv := map[string]string{"CCMORPH_MODEL_ROUTE": mustJSON(route)}
-	for k, v := range extras {
-		senv[k] = v
-	}
-	if opts.Token != "" {
-		senv["CCMORPH_INBOUND"] = mustJSON(map[string]any{"sha256": hashHex(opts.Token), "key": key})
-	}
+	senv := shimEnv(route, extras, opts.Token, key)
 
 	if err := inst.startInstanceShim(shimOpts, senv); err != nil {
 		inst.Close()

@@ -33,7 +33,7 @@ func TestListsModelAnswersFromTheShapeVerdictIssue767(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := listsModel(u.Port(), "k"); got != tc.want {
+			if got := probeModelListing(u.Port(), "k"); got != tc.want {
 				t.Errorf("listsModel(%s) = %v, want %v", tc.body, got, tc.want)
 			}
 		})

@@ -10,12 +10,13 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/cli/store"
 )
 
 func (flow *addWizard) claudeAuth(dir string, args ...string) *exec.Cmd {
-	return flow.claudeAuthCtx(context.Background(), dir, args...)
+	return gatewayd.ClaudeAuthCmd(context.Background(), dir, args...)
 }
 
 // claudeInstallStep is the one command that installs Claude Code where none
@@ -39,18 +40,6 @@ func (flow *addWizard) requireClaude(recovery string) bool {
 		return false
 	}
 	return true
-}
-
-// claudeAuthCtx is claudeAuth bound to ctx, for the one caller that must not
-// wait forever (doctor's sign-in check); a browser login keeps no deadline.
-func (flow *addWizard) claudeAuthCtx(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "claude", append([]string{"auth"}, args...)...)
-	env := os.Environ()
-	for _, k := range append(append([]string{}, flow.env.env.backend...), "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
-		env = envDrop(env, k)
-	}
-	cmd.Env = append(env, "CLAUDE_CONFIG_DIR="+dir)
-	return cmd
 }
 
 // handSignInSignals keeps SIGHUP, SIGTERM and SIGINT from killing this process

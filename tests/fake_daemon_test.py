@@ -1,29 +1,16 @@
 """Unit tests for tests/fake_daemon.py so removing isScriptFile from production
 leaves every shell-script fake adapter exercising the real daemon.sock protocol."""
-import http.client
 import json
 import os
-import socket
 import subprocess
 import sys
 from pathlib import Path
 
-from support import HANG_TIMEOUT, wait_until
+from support import HANG_TIMEOUT, UnixHTTPConnection, wait_until, write_fake_core
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_DAEMON = ROOT / "tests/fake_daemon.py"
 REAL_CORE = ROOT / "libexec/ccmorph-core"
-
-
-class UnixHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, sock_path: str, timeout: float = HANG_TIMEOUT):
-        super().__init__("daemon", timeout=timeout)
-        self.sock_path = sock_path
-
-    def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(self.sock_path)
 
 
 def _health_ready(sock_path: Path) -> bool:
@@ -49,16 +36,7 @@ def _wait_sock(sock_path: Path):
 def test_fake_daemon_serves_health_lease_and_drain(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
-    fake_core = tmp_path / "fake-core"
-    fake_core.write_text(
-        "#!/bin/sh\n"
-        "if [ \"$2\" = native ]; then echo 'NATIVE=1'; exit 0; fi\n"
-        "if [ \"$2\" = refuse ]; then echo 'EXIT=bad model'; exit 1; fi\n"
-        "echo 'PORT=45123'\n"
-        "trap 'exit 0' TERM INT\n"
-        "while :; do sleep 0.2; done\n"
-    )
-    fake_core.chmod(0o755)
+    fake_core = write_fake_core(tmp_path, "45123")
 
     proc = subprocess.Popen(
         [sys.executable, str(FAKE_DAEMON), str(fake_core), str(REAL_CORE), "--state-dir", str(state)],

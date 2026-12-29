@@ -264,7 +264,7 @@ func (l *DaemonLease) Close() {
 	})
 }
 
-func unixClient(sockPath string, timeout time.Duration) *http.Client {
+func unixClient(sockPath string, timeout time.Duration) (*http.Client, func()) {
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
@@ -272,13 +272,14 @@ func unixClient(sockPath string, timeout time.Duration) *http.Client {
 		},
 		DisableKeepAlives: true,
 	}
-	return &http.Client{Transport: tr, Timeout: timeout}
+	return &http.Client{Transport: tr, Timeout: timeout}, tr.CloseIdleConnections
 }
 
 // ProbeDaemonHealth queries the daemon's /health endpoint over daemon.sock.
 func ProbeDaemonHealth(sockPath string) (DaemonHealth, error) {
 	var h DaemonHealth
-	cl := unixClient(sockPath, 2*time.Second)
+	cl, closeClient := unixClient(sockPath, 2*time.Second)
+	defer closeClient()
 	resp, err := cl.Get("http://daemon/health")
 	if err != nil {
 		return h, err
@@ -294,7 +295,8 @@ func ProbeDaemonHealth(sockPath string) (DaemonHealth, error) {
 // SendDaemonDrain asks the daemon on sockPath to unlink its socket and finish
 // existing leases before exiting.
 func SendDaemonDrain(sockPath string) error {
-	cl := unixClient(sockPath, 2*time.Second)
+	cl, closeClient := unixClient(sockPath, 2*time.Second)
+	defer closeClient()
 	resp, err := cl.Post("http://daemon/drain", "application/json", nil)
 	if err != nil {
 		return err
@@ -310,7 +312,8 @@ func DaemonSessions(stateDir string) map[string]string {
 		return nil
 	}
 	sockPath := DaemonSocketPath(stateDir)
-	cl := unixClient(sockPath, 500*time.Millisecond)
+	cl, closeClient := unixClient(sockPath, 500*time.Millisecond)
+	defer closeClient()
 	resp, err := cl.Get("http://daemon/sessions")
 	if err != nil {
 		return nil
@@ -333,7 +336,8 @@ func EvictDaemonProfile(stateDir, name string) {
 	}
 	sockPath := DaemonSocketPath(stateDir)
 	body, _ := json.Marshal(EvictRequest{Profile: name})
-	cl := unixClient(sockPath, 1*time.Second)
+	cl, closeClient := unixClient(sockPath, 1*time.Second)
+	defer closeClient()
 	resp, err := cl.Post("http://daemon/evict", "application/json", bytes.NewReader(body))
 	if err != nil {
 		return
@@ -455,7 +459,8 @@ func spawnDaemonChild(core, stateDir, profileDirs string, lf *os.File) (<-chan s
 
 func waitDaemonReady(sockPath, logPath string, died <-chan struct{}) error {
 	deadline := time.Now().Add(daemonStartTimeout)
-	pollCl := unixClient(sockPath, 2*time.Second)
+	pollCl, closeClient := unixClient(sockPath, 2*time.Second)
+	defer closeClient()
 	for time.Now().Before(deadline) {
 		if resp, err := pollCl.Get("http://daemon/health"); err == nil {
 			var h DaemonHealth

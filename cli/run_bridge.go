@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/profile"
@@ -98,49 +99,6 @@ func bridgeRefusal(dir, name string) string {
 	return bridge.BridgeRefusal(dir, name)
 }
 
-// acquireBridge starts or joins the profile's shared bridge and holds this
-// caller's use of it until the returned bridge is released. It reads no
-// launcher state, so the agent proxy's goroutines may call it; the bridge's own
-// notices go to errw.
-func acquireBridge(dir, libexec, logPath, name string, errw io.Writer) (*bridge.SharedBridge, error) {
-	bin, why := bridge.BridgeDriverForConf(filepath.Join(dir, name+".conf")).CheckPrereq(dir, name)
-	if why != "" {
-		return nil, errors.New(why)
-	}
-	root := filepath.Join(dir, "auth")
-	auth := filepath.Join(root, name)
-	start := func() (pid, port, key, tmp string, ok bool) {
-		cmd := exec.Command(filepath.Join(libexec, "ccmorph-core"), "util", "bridge-start", name, bin, auth, logPath)
-		cmd.Stderr = errw
-		out, err := cmd.Output()
-		if err != nil {
-			return "", "", "", "", false
-		}
-		for _, line := range strings.Split(string(out), "\n") {
-			k, v, _ := strings.Cut(line, "=")
-			switch k {
-			case "PID":
-				pid = v
-			case "PORT":
-				port = v
-			case "KEY":
-				key = v
-			case "TMPDIR":
-				tmp = v
-			}
-		}
-		return pid, port, key, tmp, true
-	}
-	b, ok, err := bridge.AcquireBridge(root, name, start)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, bridge.ErrBridgeNotStarted
-	}
-	return b, nil
-}
-
 // providerStart starts or joins the profile's shared bridge, recording the
 // handle every session of the profile shares. A route env joins it too, and a
 // holder process keeps the route's use of it until the route retires (#300).
@@ -150,7 +108,7 @@ func (flow *sessionState) providerStart(name string) bool {
 		return false
 	}
 	flow.env.logInit()
-	b, err := acquireBridge(flow.env.dir, flow.env.libexec, logOrNull(flow.env), name, os.Stderr)
+	b, err := gatewayd.AcquireBridge(flow.env.dir, filepath.Join(flow.env.libexec, "ccmorph-core"), logOrNull(flow.env), name, os.Stderr)
 	if err != nil && !errors.Is(err, bridge.ErrBridgeNotStarted) {
 		flow.env.err(err.Error())
 	}
@@ -247,7 +205,7 @@ func (flow *sessionState) routeRefusal(name string) string {
 		// before a session opens (#255), so the hop asks the same question, with
 		// the same header, before it ends one (#286). Only a rejection refuses:
 		// silence keeps out of the way, exactly as at launch.
-		base, _ = nativeBase(base)
+		base, _ = gatewayd.NativeBase(base)
 		if _, code := ops.ProbeListing(base, authKey(env), "anthropic-version: 2023-06-01"); probeVerdict(code) == probeRejected {
 			return "Anthropic rejected the API key (HTTP " + code + ")"
 		}

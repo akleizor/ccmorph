@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/cli/ui"
@@ -454,7 +455,7 @@ func saveProfileConfig(l *runtimeEnv, name, typ, model, effort, snapshot string,
 	say("Profile: " + name)
 	if section != "defaults" {
 		if typ == "apikey" {
-			shown, _ := nativeBase(endpoint)
+			shown, _ := gatewayd.NativeBase(endpoint)
 			say("Endpoint: " + shownEndpoint(shown))
 		}
 		say("Credential: hidden")
@@ -514,7 +515,7 @@ func editConfigConnection(l *runtimeEnv, name, typ string, f map[string]string, 
 }
 
 func configureEndpoint(l *runtimeEnv, name, endpoint string, f map[string]string) (string, bool) {
-	shown, _ := nativeBase(endpoint)
+	shown, _ := gatewayd.NativeBase(endpoint)
 	// The keep-current echo is a rendering, not the stored value: the
 	// masked line is shown and the answered line folds to a masked
 	// receipt, while an empty answer keeps the saved value verbatim

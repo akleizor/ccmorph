@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"net/url"
 	"os"
@@ -100,7 +101,7 @@ func TestConcurrentResolvesShareTheCacheWithoutARace(t *testing.T) {
 		wg.Wait()
 		h.mu.Lock()
 		for _, e := range h.targets {
-			e.at = time.Now().Add(-2 * failureKept) // expired: the next round resolves it again
+			e.at = time.Now().Add(-2 * gatewayd.FailureKept) // expired: the next round resolves it again
 		}
 		h.mu.Unlock()
 	}

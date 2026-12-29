@@ -1358,7 +1358,7 @@ func spawnedDirect(t *testing.T, extras map[string]string, randomDeviceID bool) 
 func TestShimEnvAssemblesRouteQuirksAndInbound(t *testing.T) {
 	route := map[string]any{"profile": "demo", "models": []string{"m"}}
 	env := shimEnv(route, map[string]string{"CCMORPH_USER_AGENT": "ua/{version}"},
-		&cliArgs{token: "tok"}, "k")
+		"tok", "k")
 	if got := env["CCMORPH_MODEL_ROUTE"]; !strings.Contains(got, `"profile":"demo"`) || !strings.Contains(got, `"models":["m"]`) {
 		t.Errorf("the route did not reach the env as JSON: %s", got)
 	}
@@ -1368,7 +1368,7 @@ func TestShimEnvAssemblesRouteQuirksAndInbound(t *testing.T) {
 	if inbound := env["CCMORPH_INBOUND"]; !strings.Contains(inbound, hashHex("tok")) || !strings.Contains(inbound, `"key":"k"`) {
 		t.Errorf("a minted token must swap in the endpoint key: %s", inbound)
 	}
-	if _, ok := shimEnv(route, nil, &cliArgs{}, "k")["CCMORPH_INBOUND"]; ok {
+	if _, ok := shimEnv(route, nil, "", "k")["CCMORPH_INBOUND"]; ok {
 		t.Error("no token minted, yet CCMORPH_INBOUND appeared")
 	}
 }

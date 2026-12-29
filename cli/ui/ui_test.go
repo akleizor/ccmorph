@@ -104,7 +104,7 @@ func flagValue(args []string, flag string) string {
 // jump (#278).
 func TestFzfArgsNeverHideRowsSilently(t *testing.T) {
 	t.Parallel()
-	cut := "More rows than Fit here:"
+	cut := "More rows than fit here:"
 	old := fzfArgs("0.35.1 (homebrew)\n", 19, 45, "Provider", nil)
 	if flagValue(old, "--height") != "24" || !strings.HasPrefix(flagValue(old, "--header"), "↑/↓ Move") {
 		t.Errorf("a list that fits gets a window of rows+5: %v", old)

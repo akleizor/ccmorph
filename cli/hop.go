@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/util"
@@ -238,7 +239,7 @@ func (flow *sessionState) hopCheck(name string, f map[string]string) bool {
 		}
 	}
 	if typ == "apikey" && f["api_key"] != "" && f["base_url"] != "" {
-		if _, native := nativeBase(f["base_url"]); !native {
+		if _, native := gatewayd.NativeBase(f["base_url"]); !native {
 			return flow.hopGateway(name, f["base_url"], f["api_key"], f["env.CCMORPH_UPSTREAM_PROXY"])
 		}
 	}

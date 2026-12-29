@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -169,7 +170,7 @@ func (flow *contextProjector) contextUnlisted(name, want string, f map[string]st
 	if f["type"] == "apikey" {
 		// Only an apikey profile's empty base means Anthropic's own; a token
 		// profile carries no base to default.
-		base, _ = nativeBase(base)
+		base, _ = gatewayd.NativeBase(base)
 	}
 	return ops.ContextServed(want, f["type"], base, f["model_map"], f["api_key"]) == ops.ServedNo
 }

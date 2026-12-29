@@ -238,11 +238,12 @@ var ownedSettingsFiles = map[string]bool{
 }
 
 // scanSettingsFileNames flags raw Claude settings filename literals outside
-// settingscompose/. agyadapter/auth.go is exempt for antigravity-cli's own settings.json.
+// settingscompose/. Only antigravity-cli's own settings.json literal is exempt
+// in agyadapter/auth.go; ccmorph-owned filenames there are still rejected.
 func scanSettingsFileNames(tree fs.FS) ([]token.Position, error) {
 	var findings []token.Position
 	files, err := walkNonTestGo(tree, func(path string, f *ast.File, fset *token.FileSet) {
-		if strings.HasPrefix(path, "settingscompose/") || path == "agyadapter/auth.go" {
+		if strings.HasPrefix(path, "settingscompose/") {
 			return
 		}
 		ast.Inspect(f, func(n ast.Node) bool {
@@ -251,7 +252,7 @@ func scanSettingsFileNames(tree fs.FS) ([]token.Position, error) {
 				return true
 			}
 			s, err := strconv.Unquote(lit.Value)
-			if err == nil && ownedSettingsFiles[s] {
+			if err == nil && ownedSettingsFiles[s] && !(path == "agyadapter/auth.go" && s == "settings.json") {
 				findings = append(findings, fset.PositionFor(lit.Pos(), false))
 			}
 			return true
@@ -281,6 +282,10 @@ func TestSettingsFileNamesSingleOwner(t *testing.T) {
 const GeneratedFile = "settings.json"
 const LocalFile = "settings.local.json"
 `)},
+		"agyadapter/auth.go": {Data: []byte(`package agyadapter
+var external = "settings.json"
+var owned = "settings.local.json"
+`)},
 		"pkg/bad.go": {Data: []byte(`package pkg
 var p = "settings.local.json"
 `)},
@@ -292,8 +297,8 @@ var p = "other.json"
 	if err != nil {
 		t.Fatalf("self-test failed: %v", err)
 	}
-	if len(got) != 1 || got[0].Filename != "pkg/bad.go" {
-		t.Fatalf("self-test findings = %v, want [pkg/bad.go]", got)
+	if len(got) != 2 || got[0].Filename != "agyadapter/auth.go" || got[0].Line != 3 || got[1].Filename != "pkg/bad.go" {
+		t.Fatalf("self-test findings = %v, want [agyadapter/auth.go:3 pkg/bad.go]", got)
 	}
 }
 

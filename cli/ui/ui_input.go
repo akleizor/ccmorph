@@ -46,7 +46,7 @@ func fzfArgs(version string, n, lines int, prompt string, theme []string) []stri
 		room := max(1, lines-1)
 		height = strconv.Itoa(min(n+fzfChrome, room))
 		if n+fzfChrome > room {
-			header = "More rows than Fit here: ↑/↓ scroll · Type to filter · Enter Select · Esc Cancel"
+			header = "More rows than fit here: ↑/↓ scroll · Type to filter · Enter Select · Esc Cancel"
 		}
 	}
 	args := append([]string{"--height", height, "--reverse", "--border=rounded", "--pointer=❯", "--marker=✓",

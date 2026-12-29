@@ -61,7 +61,7 @@ func (g *evictGate) cancel() {
 type daemonProfile struct {
 	name    string
 	model   string
-	stamp   confStamp
+	stamp   ConfStamp
 	once    sync.Once
 	inst    *adapter.Instance
 	err     error
@@ -90,10 +90,39 @@ type Server struct {
 	logf        func(format string, args ...any)
 	startInst   func(adapter.InstanceOptions) (*adapter.Instance, error)
 
-	mu      sync.Mutex
-	control controlState
-	pool    profilePool
-	routes  routeCache
+	mu          sync.Mutex
+	control     controlState
+	pool        profilePool
+	binaryCheck binaryVerdict
+	routes      routeCache
+}
+
+// binaryVerdict serializes probes and reuses the verdict while the installed file is unchanged.
+type binaryVerdict struct {
+	mu          sync.Mutex
+	realPath    string
+	modUnixNano int64
+	size        int64
+	outdated    bool
+}
+
+func (v *binaryVerdict) check(runningID, path string, probe func(string) string) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	realPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	st, err := os.Stat(realPath)
+	if err != nil {
+		return false
+	}
+	if v.realPath == realPath && v.modUnixNano == st.ModTime().UnixNano() && v.size == st.Size() {
+		return v.outdated
+	}
+	v.realPath, v.modUnixNano, v.size = realPath, st.ModTime().UnixNano(), st.Size()
+	v.outdated = bridge.OnDiskBinaryOutdated(runningID, realPath, probe)
+	return v.outdated
 }
 
 type controlState struct {
@@ -125,7 +154,7 @@ type profilePool struct {
 
 // routeCache holds stamp-cached metadata and non-gateway targets for ccmorph serve.
 type routeCache struct {
-	confMeta map[string]*cachedConfMeta
+	confMeta map[string]*CachedConfMeta
 	nonGW    map[string]*nonGWTarget
 	bridges  []heldBridge
 }
@@ -178,7 +207,7 @@ func NewServer(cfg ServerConfig) *Server {
 			leases:      map[uint64]*activeLease{},
 		},
 		routes: routeCache{
-			confMeta: map[string]*cachedConfMeta{},
+			confMeta: map[string]*CachedConfMeta{},
 			nonGW:    map[string]*nonGWTarget{},
 		},
 	}
@@ -424,7 +453,7 @@ func (d *Server) Close() {
 			}
 		}
 		d.pool.profiles = map[string]*daemonProfile{}
-		d.routes.confMeta = map[string]*cachedConfMeta{}
+		d.routes.confMeta = map[string]*CachedConfMeta{}
 		bridges := d.routes.bridges
 		d.routes.bridges = nil
 		d.routes.nonGW = map[string]*nonGWTarget{}
@@ -458,33 +487,33 @@ func (d *Server) Close() {
 	})
 }
 
-func (d *Server) statProfileStamp(name string) (confStamp, error) {
+func (d *Server) statProfileStamp(name string) (ConfStamp, error) {
 	if !profile.ValidName(name) {
-		return confStamp{}, fmt.Errorf("invalid profile name %q", name)
+		return ConfStamp{}, fmt.Errorf("invalid profile name %q", name)
 	}
 	confPath := filepath.Join(d.stateDir, name+".conf")
 	st, err := os.Stat(confPath)
 	if err != nil {
 		d.Evict(name)
 		if errors.Is(err, os.ErrNotExist) {
-			return confStamp{}, fmt.Errorf("profile %q: %w", name, os.ErrNotExist)
+			return ConfStamp{}, fmt.Errorf("profile %q: %w", name, os.ErrNotExist)
 		}
-		return confStamp{}, err
+		return ConfStamp{}, err
 	}
-	return confStamp{mtime: st.ModTime().UnixNano(), size: st.Size()}, nil
+	return ConfStamp{ModUnixNano: st.ModTime().UnixNano(), Size: st.Size()}, nil
 }
 
-func profileNeedsRestart(dp *daemonProfile, model string, stamp confStamp) bool {
+func profileNeedsRestart(dp *daemonProfile, model string, stamp ConfStamp) bool {
 	if dp == nil || dp.stamp != stamp {
 		return true
 	}
-	if dp.err != nil && (dp.model != model || time.Since(dp.at) > failureKept) {
+	if dp.err != nil && (dp.model != model || time.Since(dp.at) > FailureKept) {
 		return true
 	}
 	return dp.inst != nil && !dp.inst.Alive()
 }
 
-func (d *Server) checkoutProfileLocked(name, model, role string, launcherPID int, stamp confStamp) (*daemonProfile, uint64, *adapter.Instance, error) {
+func (d *Server) checkoutProfileLocked(name, model, role string, launcherPID int, stamp ConfStamp) (*daemonProfile, uint64, *adapter.Instance, error) {
 	if d.control.closed || d.control.draining {
 		return nil, 0, nil, errDaemonDraining
 	}
@@ -723,7 +752,7 @@ func (d *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// running (upgrade in place, supervised daemon never restarted). The
 	// release is asked of the binary itself — my identity only ever stamps my
 	// own version, which would tie every release comparison to mtime.
-	h.Outdated = bridge.OnDiskBinaryOutdated(h.Binary, d.control.binPath, probe)
+	h.Outdated = d.binaryCheck.check(h.Binary, d.control.binPath, probe)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(h)
 }

@@ -140,7 +140,7 @@ func TestOwnsReadsTheAgyBridgesTmpOperand(t *testing.T) {
 func stubProbe(t *testing.T, f func(port, key string) bool) {
 	t.Helper()
 	probeBridge = f
-	t.Cleanup(func() { probeBridge = listsModel })
+	t.Cleanup(func() { probeBridge = probeModelListing })
 }
 
 // Two sessions of one provider profile share one bridge; the last one out stops it (#250).

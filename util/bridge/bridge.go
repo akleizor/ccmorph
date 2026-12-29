@@ -120,8 +120,10 @@ func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
 	// Keep the config operand visible to SharedBridge, but never the key.
 	cmd := exec.Command(exe, "translator", "-bridge", strconv.Itoa(port), "-internal", strconv.Itoa(internal), "-provider", ProviderOf(confPath), "--", bin, "-config", conf)
 	cmd.Stdin = strings.NewReader(key)
+	client := modelListingClient()
+	defer client.CloseIdleConnections()
 	return serveBridge(profile, cmd, port, key, tmp, logPath, 30*time.Second,
-		func() bool { return listsModel(strconv.Itoa(port), key) },
+		func() bool { return listsModel(client, strconv.Itoa(port), key) },
 		func(pid int) { bridgeStop(pid, tmp, authDir) }, out, errw)
 }
 
@@ -472,11 +474,20 @@ func antigravityOnly(authDir string) bool {
 	return found
 }
 
+func modelListingClient() *http.Client {
+	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
+}
+
+func probeModelListing(port, key string) bool {
+	client := modelListingClient()
+	defer client.CloseIdleConnections()
+	return listsModel(client, port, key)
+}
+
 // listsModel is whether the bridge on port answers /v1/models with a served
 // listing, by ctxwindow.ListingShape (#767): a 200 that is not a listing — a
 // proxy's error envelope — is not ready, and neither is an empty list.
-func listsModel(port, key string) bool {
-	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
+func listsModel(client *http.Client, port, key string) bool {
 	req, _ := http.NewRequest("GET", "http://127.0.0.1:"+port+"/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer "+key)
 	resp, err := client.Do(req)

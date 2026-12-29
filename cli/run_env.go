@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
@@ -472,7 +473,7 @@ func modelKnown(flow *runtimeEnv, name, want string) int {
 func listingKnown(flow *runtimeEnv, name, want string) int {
 	f, ok := flow.readQuiet(name)
 	if ok && f["type"] == "apikey" && f["base_url"] == "" && profile.Validate(name, f) == nil {
-		base, _ := nativeBase(f["base_url"])
+		base, _ := gatewayd.NativeBase(f["base_url"])
 		return int(ops.ModelServed(want, "apikey", base, "", f["api_key"]))
 	}
 	return modelKnown(flow, name, want)

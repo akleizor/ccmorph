@@ -16,7 +16,6 @@ import (
 
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/router"
-	"github.com/akleizor/ccmorph/util"
 )
 
 func runFlag(a string) bool {
@@ -56,20 +55,6 @@ func gatewayStrip() []string {
 }
 
 func probeVerdict(code string) probeStatus { return ops.ProbeVerdict(code) }
-
-// nativeBase is the one rule for Anthropic's own endpoint: the URL an empty
-// base_url means, and the spellings that count as that endpoint — the bare URL
-// and the trailing-slash form, util.NativeBase's list, which doctor and masking
-// already read — so the defaults launch, models, quota and config fill in and
-// the native tests run and inspect make cannot drift apart (#488). b is the
-// URL to talk to, a typed base untouched; native is whether base is
-// Anthropic's own.
-func nativeBase(base string) (b string, native bool) {
-	if base == "" {
-		return "https://api.anthropic.com", true
-	}
-	return base, util.NativeBase(base)
-}
 
 // savedEffort is the effort level a new session on this profile starts at:
 // the per-model override for the model it runs at — Claude Code consults those

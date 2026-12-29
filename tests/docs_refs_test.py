@@ -6,6 +6,7 @@ Exempt:
 - Sections headed with 'Historical' (past design notes)
 """
 import json
+import os
 import re
 import subprocess
 from collections.abc import Iterator
@@ -18,13 +19,6 @@ from support import HANG_TIMEOUT
 ROOT = Path(__file__).resolve().parents[1]
 EXEMPT_FILES = {"CHANGELOG.md", "REVIEW.md"}
 
-# Backticked repo-relative paths rooted at a real repo directory.
-REPO_PATH_RE = re.compile(
-    r"`((?:docs|tests|scripts|addons|share|cmd|cli|util|shim|adapter|agentproxy|"
-    r"agyadapter|acpbridge|quota|ctxwindow|router|rc|profile|quirks|translator|"
-    r"settingscompose|ordjson|netroute)/[\w./-]+(?:\.(?:go|py|zsh|sh|md|json|yml|tsv)))`"
-)
-
 # Backticked Go Test* or Python/zsh test_* function names.
 TEST_NAME_RE = re.compile(r"`((?:Test[A-Z][A-Za-z0-9_]+|test_[a-z0-9_]+))`")
 
@@ -32,14 +26,27 @@ TEST_NAME_RE = re.compile(r"`((?:Test[A-Z][A-Za-z0-9_]+|test_[a-z0-9_]+))`")
 NON_TEST_LITERALS = {"TestMain"}
 
 
+def _live_repo_files(root: Path) -> Iterator[Path]:
+    result = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        cwd=root, capture_output=True, text=True, timeout=HANG_TIMEOUT,
+    )
+    if result.returncode == 0:
+        paths = (root / p for p in set(result.stdout.split("\0")) if p)
+    else:
+        def walk():
+            for directory, dirs, files in os.walk(root):
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
+                yield from (Path(directory) / name for name in files)
+        paths = walk()
+    yield from (p for p in paths if p.is_file()
+                and not any(part.startswith(".") for part in p.relative_to(root).parts))
+
+
 def _index_live_tests(root: Path) -> tuple[set[str], set[str]]:
     go_tests: set[str] = set()
     py_zsh_tests: set[str] = set()
-    for p in root.rglob("*"):
-        if any(part.startswith(".") for part in p.relative_to(root).parts):
-            continue
-        if not p.is_file():
-            continue
+    for p in _live_repo_files(root):
         if p.name.endswith("_test.go"):
             text = p.read_text(encoding="utf-8", errors="ignore")
             go_tests.update(re.findall(r"^func (Test[A-Z][A-Za-z0-9_]+)\(", text, re.M))
@@ -155,6 +162,16 @@ def _lint_packages(text: str) -> tuple[dict[str, str], set[tuple[str, str]]]:
     headers = set(re.findall(r"^  ([\w-]+):", body, re.M))
     assert parsed and parsed == headers, f"{ARCH_YML_REL}: could not parse components {headers - parsed}"
     return pkg_comp, globs
+
+
+# Repo roots follow the import-boundary source of truth, including glob packages.
+_packages, _globs = _lint_packages((ROOT / ARCH_YML_REL).read_text(encoding="utf-8"))
+_path_roots = {p.split("/", 1)[0] for p in (*_packages, *(p for _, p in _globs))}
+_path_roots |= {"docs", "tests", "scripts", "addons", "share"}
+REPO_PATH_RE = re.compile(
+    r"`((?:" + "|".join(re.escape(p) for p in sorted(_path_roots))
+    + r")/[\w./-]+(?:\.(?:go|py|zsh|sh|md|json|yml|tsv)))`"
+)
 
 
 def _lint_deps(text: str) -> dict[str, set[str]]:
@@ -395,6 +412,26 @@ def test_tracked_markdown_cites_only_existing_paths_and_tests():
     assert not findings, "stale doc references found:\n  " + "\n  ".join(findings)
 
 
+@pytest.mark.parametrize("inventory_commands", [
+    pytest.param((), id="walk-synthetic-tree"),
+    pytest.param((("init", "-q"), ("add", ".")), id="git-tracked-and-untracked"),
+])
+def test_live_test_index_uses_visible_existing_inventory(tmp_path, inventory_commands):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / ".hidden").mkdir()
+    (tmp_path / "live_test.go").write_text("package sample\nfunc TestLive() {}\n")
+    (tmp_path / "gone_test.go").write_text("package sample\nfunc TestGone() {}\n")
+    (tmp_path / ".hidden/hidden_test.go").write_text("package sample\nfunc TestHidden() {}\n")
+    for command in inventory_commands:
+        subprocess.run(["git", *command], cwd=tmp_path, check=True,
+                       capture_output=True, timeout=HANG_TIMEOUT)
+    (tmp_path / "gone_test.go").unlink()
+    (tmp_path / "tests/live_test.py").write_text("def test_live(): pass\n")
+    (tmp_path / "tests/live_test.zsh").write_text("test_live_shell() {}\n")
+
+    assert _index_live_tests(tmp_path) == ({"TestLive"}, {"test_live", "test_live_shell"})
+
+
 def test_docs_refs_guard_self_test(tmp_path):
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg/real.go").write_text("package pkg\n", encoding="utf-8")
@@ -540,9 +577,10 @@ def _index_go_symbols(root: Path, paths: list[str], work: Path) -> dict[str, set
 
 
 def _scan_go_references(
-    rel_doc: str, text: str, packages: dict[str, set[str]],
+    rel_doc: str, text: str, packages: dict[str, set[str]], live: set[str] | None = None,
 ) -> list[str]:
-    live = set().union(*packages.values())
+    if live is None:
+        live = set().union(*packages.values())
     findings = []
     for lineno, line in _live_markdown_lines(text):
         for span in CODE_SPAN_RE.finditer(line):
@@ -576,11 +614,12 @@ def test_tracked_markdown_cites_only_existing_go_symbols(tmp_path):
     live_go = sorted({p for p in raw_go if (ROOT / p).is_file()})
     packages = _index_go_symbols(ROOT, live_go, tmp_path)
     assert packages, "failed to index live Go symbols"
+    live = set().union(*packages.values())
     findings = []
     for rel in _tracked_markdown(ROOT):
         doc = ROOT / rel
         if doc.is_file():
-            findings.extend(_scan_go_references(rel, doc.read_text(encoding="utf-8"), packages))
+            findings.extend(_scan_go_references(rel, doc.read_text(encoding="utf-8"), packages, live))
     assert not findings, "stale Go references found:\n  " + "\n  ".join(findings)
 
 

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/profile"
 )
@@ -17,7 +18,7 @@ import (
 func (l *doctorRunner) signInStatus(name string) (out []byte, answered bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), authStatusDeadline)
 	defer cancel()
-	cmd := (&addWizard{env: l.env}).claudeAuthCtx(ctx, filepath.Join(l.env.profileDirs, name), "status")
+	cmd := gatewayd.ClaudeAuthCmd(ctx, filepath.Join(l.env.profileDirs, name), "status")
 	// A wedged claude's helpers can outlive it holding the output pipe; after
 	// the kill, wait at most this long for the pipe before reading what came.
 	cmd.WaitDelay = time.Second

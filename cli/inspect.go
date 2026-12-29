@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/cli/ui"
@@ -151,7 +152,7 @@ func printInspectWindow(l *runtimeEnv, name, model string, f map[string]string) 
 
 func printInspectLaunch(l *runtimeEnv, model string, f map[string]string) {
 	typ, base := f["type"], f["base_url"]
-	if _, native := nativeBase(base); native {
+	if _, native := gatewayd.NativeBase(base); native {
 		grid(10, "protocol", "native Anthropic")
 	} else {
 		grid(10, "protocol", "automatic — cached compatibility or validation at launch")

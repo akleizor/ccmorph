@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
@@ -2852,7 +2853,7 @@ func TestConfReadsReplayTheirNoticesAndRefusalsIssue561(t *testing.T) {
 	}
 }
 
-// nativeBase owns Anthropic's own endpoint (#488): the URL an empty base_url
+// gatewayd.NativeBase owns Anthropic's own endpoint (#488): the URL an empty base_url
 // means, and the spellings that count as that endpoint — the bare URL and its
 // trailing-slash form — which run's and inspect's switches each spelled three
 // ways because no one place normalized them. A base that is not Anthropic's
@@ -2870,8 +2871,8 @@ func TestNativeBaseOwnsTheDefaultAndItsSpellings(t *testing.T) {
 		{"https://gateway.example", "https://gateway.example", false},
 		{"http://127.0.0.1:18081", "http://127.0.0.1:18081", false},
 	} {
-		if b, native := nativeBase(tc.base); b != tc.wantB || native != tc.native {
-			t.Errorf("nativeBase(%q) = (%q, %t), want (%q, %t)", tc.base, b, native, tc.wantB, tc.native)
+		if b, native := gatewayd.NativeBase(tc.base); b != tc.wantB || native != tc.native {
+			t.Errorf("gatewayd.NativeBase(%q) = (%q, %t), want (%q, %t)", tc.base, b, native, tc.wantB, tc.native)
 		}
 	}
 }

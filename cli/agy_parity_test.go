@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/util/bridge"
 )
@@ -278,13 +279,13 @@ func TestSanitizeForeignThinkingForProfileTargets(t *testing.T) {
 }
 
 func TestBridgeGoneDetectsDeadSharedBridgePID(t *testing.T) {
-	if bridgeGone(nil) {
+	if gatewayd.BridgeGone(nil) {
 		t.Fatal("nil bridge must not report gone")
 	}
-	if bridgeGone(&bridge.SharedBridge{PID: ""}) {
+	if gatewayd.BridgeGone(&bridge.SharedBridge{PID: ""}) {
 		t.Fatal("empty PID bridge must not report gone")
 	}
-	if !bridgeGone(&bridge.SharedBridge{PID: "9999999"}) {
-		t.Fatal("dead PID must report bridgeGone == true")
+	if !gatewayd.BridgeGone(&bridge.SharedBridge{PID: "9999999"}) {
+		t.Fatal("dead PID must report gatewayd.BridgeGone == true")
 	}
 }

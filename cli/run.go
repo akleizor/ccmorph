@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/util/modelid"
@@ -254,7 +255,7 @@ func readLaunchRoute(l *sessionState, name string) (launchRoute, int) {
 		switch f["type"] {
 		case "apikey":
 			route.routed, route.tag = true, f["tag"]
-			if _, native := nativeBase(f["base_url"]); !native {
+			if _, native := gatewayd.NativeBase(f["base_url"]); !native {
 				route.needsAdapter = true
 				route.base, route.key = f["base_url"], f["api_key"]
 				// The session's own route knob: the adapter's probes and the
@@ -660,7 +661,7 @@ func approveLaunchKey(l *sessionState, p launchPlan, penv []string, k string) bo
 	if opensSession {
 		base, _ := envGet(penv, "ANTHROPIC_BASE_URL")
 		if !needsAdapter {
-			base, _ = nativeBase(base)
+			base, _ = gatewayd.NativeBase(base)
 			if _, code := probeListing(base, k, "anthropic-version: 2023-06-01"); probeVerdict(code) == probeRejected {
 				rejected, _ := strconv.Atoi(code)
 				l.env.err(listingFailure(name, profile.RedactURL(base), rejected))

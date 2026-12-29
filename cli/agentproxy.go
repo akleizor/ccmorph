@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/router"
@@ -25,7 +26,6 @@ import (
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
-	"github.com/akleizor/ccmorph/util/proc"
 )
 
 type heldBridge struct {
@@ -77,19 +77,6 @@ type agentOrigin struct {
 	bashEnvTheirs string
 }
 
-type confStamp struct {
-	mtime int64
-	size  int64
-}
-
-type cachedConfMeta struct {
-	stamp        confStamp
-	typ          string
-	env          []string
-	tiers        map[string]string
-	defaultModel string
-}
-
 // target is one profile's resolution, made once: requests for it wait on the
 // first, and a failure is kept a while so a broken profile is not retried by
 // every request of a busy agent.
@@ -98,7 +85,7 @@ type target struct {
 	t        agentproxy.Target
 	err      error
 	at       time.Time
-	stamp    confStamp                 // <profile>.conf mtime+size: edits evict the cached target
+	stamp    gatewayd.ConfStamp        // <profile>.conf mtime+size: edits evict the cached target
 	sub      bool                      // a subscription token, which its own sessions refresh in place
 	gateway  bool                      // a non-native gateway profile: validate per-pick AdapterModel
 	lease    *daemonclient.DaemonLease // its daemon lease: a dead daemon evicts the cached target
@@ -126,25 +113,6 @@ const idleSubagentHold = 10 * time.Minute
 func adapterGone(lease *daemonclient.DaemonLease) bool {
 	return lease != nil && lease.Dead()
 }
-
-// bridgeGone: the provider bridge a cached target names has exited, so the
-// target is resolved again instead of returning 502 on every later subagent turn.
-func bridgeGone(sb *bridge.SharedBridge) bool {
-	if sb == nil {
-		return false
-	}
-	pid, err := strconv.Atoi(sb.PID)
-	return err == nil && pid > 0 && proc.Probe(pid) == proc.Gone
-}
-
-const failureKept = time.Minute
-
-// subTokenKept is how long a subscription token read stands: the account's
-// own Claude Code sessions refresh the access token in the keychain, so a
-// long agent run reads it again rather than send an expired one.
-const subTokenKept = 5 * time.Minute
-
-var anthropicURL = &url.URL{Scheme: "https", Host: "api.anthropic.com"}
 
 // sessionKeys are what the proxy changes in the session's env. Claude Code's
 // Bash children get them back as they were (CLAUDE_ENV_FILE), so curl or
@@ -235,7 +203,7 @@ func agentProxyNeeded(flow *sessionState, name string, nativeTicket, metered boo
 
 func agentProxyOrigin(env []string) (*url.URL, bool, error) {
 	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
-	b, native := nativeBase(base)
+	b, native := gatewayd.NativeBase(base)
 	if native {
 		return nil, true, nil
 	}
@@ -628,16 +596,6 @@ func (h *agentHop) releaseIdle(id string, e *target, gen uint64) {
 	releaseTargetHolds(sa, hb)
 }
 
-// errNotServed: a profile whose sign-in the proxy cannot carry yet.
-var errNotServed = errors.New("not served by the agent proxy")
-
-// agentProxyServes is whether the agent proxy can serve a profile of this type:
-// one the hook may leave a pick for. It reads only the launcher's own copy of
-// the profile, never the session's env.
-func agentProxyServes(typ string) bool {
-	return typ == "token" || typ == "apikey" || typ == "proxy" || typ == "provider" || typ == "sub"
-}
-
 type hopResolveEnv struct {
 	dir         string
 	profiles    string
@@ -649,16 +607,16 @@ type hopResolveEnv struct {
 
 func (h *agentHop) resolvePickOnce(env hopResolveEnv, pick agentproxy.Pick) (agentproxy.Target, resolvedHolds, error) {
 	var holds resolvedHolds
-	meta, err := loadProfileTargetMeta(env.dir, env.profiles, pick.Word, confStamp{})
+	meta, err := gatewayd.LoadProfileTargetMeta(env.dir, env.profiles, pick.Word, gatewayd.ConfStamp{})
 	if err != nil {
 		return agentproxy.Target{}, holds, err
 	}
-	t, err := targetFromMeta(meta)
+	t, err := gatewayd.TargetFromMeta(meta)
 	if err != nil {
 		return agentproxy.Target{}, holds, err
 	}
-	if meta.typ != "apikey" && meta.typ != "proxy" {
-		res, sb, sbAuth, err := resolveNonGatewayTarget(meta.typ, meta.env, t, env.dir, env.profiles, env.core, env.logPath, pick.Word, env.authCmd)
+	if meta.Type != "apikey" && meta.Type != "proxy" {
+		res, sb, sbAuth, err := gatewayd.ResolveNonGatewayTarget(meta.Type, meta.Env, t, env.dir, env.profiles, env.core, env.logPath, pick.Word, env.authCmd)
 		if err != nil {
 			return agentproxy.Target{}, holds, err
 		}
@@ -670,11 +628,11 @@ func (h *agentHop) resolvePickOnce(env hopResolveEnv, pick agentproxy.Pick) (age
 		}
 		return res, holds, nil
 	}
-	t, native, err := prepareGatewayTarget(meta.env, t, pick.Word)
+	t, native, err := gatewayd.PrepareGatewayTarget(meta.Env, t, pick.Word)
 	if err != nil || native {
 		return t, holds, err
 	}
-	lease, ok := daemonclient.AcquireDaemonLease(env.core, env.dir, env.profiles, pick.Word, adapterModelHint(t, pick), "subagent", env.launcherPID, io.Discard)
+	lease, ok := daemonclient.AcquireDaemonLease(env.core, env.dir, env.profiles, pick.Word, gatewayd.AdapterModelHint(t, pick), "subagent", env.launcherPID, io.Discard)
 	if !ok {
 		return agentproxy.Target{}, holds, fmt.Errorf("adapter for %s did not start", pick.Word)
 	}
@@ -723,23 +681,23 @@ func (h *agentHop) evictMissingTarget(id string) {
 	releaseTargetHolds(dead, deadBridge)
 }
 
-func targetNeedsRefresh(e *target, stamp confStamp, refreshHost string) bool {
+func targetNeedsRefresh(e *target, stamp gatewayd.ConfStamp, refreshHost string) bool {
 	if e == nil || e.stamp != stamp {
 		return true
 	}
-	if e.err != nil && time.Since(e.at) > failureKept {
+	if e.err != nil && time.Since(e.at) > gatewayd.FailureKept {
 		return true
 	}
-	if e.sub && time.Since(e.at) > subTokenKept {
+	if e.sub && time.Since(e.at) > gatewayd.SubTokenKept {
 		return true
 	}
-	if adapterGone(e.lease) || bridgeGone(e.sb) {
+	if adapterGone(e.lease) || gatewayd.BridgeGone(e.sb) {
 		return true
 	}
 	return refreshHost != "" && e.t.Base != nil && e.t.Base.Host == refreshHost
 }
 
-func (h *agentHop) checkoutTarget(id string, stamp confStamp, refreshHost string) *target {
+func (h *agentHop) checkoutTarget(id string, stamp gatewayd.ConfStamp, refreshHost string) *target {
 	var (
 		dead       *daemonclient.DaemonLease
 		deadBridge heldBridge
@@ -788,7 +746,7 @@ func (h *agentHop) resolver(l *runtimeEnv) func(agentproxy.Pick) (agentproxy.Tar
 		core:        daemonCore(l.libexec),
 		logPath:     logOrNull(l),
 		launcherPID: l.launcherPID,
-		authCmd:     (&addWizard{env: l}).claudeAuthCtx,
+		authCmd:     gatewayd.ClaudeAuthCmd,
 	}
 	return func(pick agentproxy.Pick) (agentproxy.Target, error) {
 		// One daemon route serves every model on a profile (its shim prepares
@@ -802,7 +760,7 @@ func (h *agentHop) resolver(l *runtimeEnv) func(agentproxy.Pick) (agentproxy.Tar
 			}
 			return agentproxy.Target{}, statErr
 		}
-		stamp := confStamp{mtime: st.ModTime().UnixNano(), size: st.Size()}
+		stamp := gatewayd.ConfStamp{ModUnixNano: st.ModTime().UnixNano(), Size: st.Size()}
 		e := h.checkoutTarget(id, stamp, pick.RefreshHost)
 		releaseUse := h.makeReleaseUse(id, e)
 
@@ -828,24 +786,4 @@ func (h *agentHop) resolver(l *runtimeEnv) func(agentproxy.Pick) (agentproxy.Tar
 		t.Release = releaseUse
 		return t, nil
 	}
-}
-
-// subToken is the access token of a Claude account's sign-in, as its own launch
-// would find it: read from the keychain item Claude Code keeps for the config
-// dir. An expired one is refreshed by Claude Code itself (`claude auth status`
-// renews the sign-in as any launch does, under its own lock), never by a token
-// call of ccmorph's: a second refresh would spend the single-use refresh token
-// under the sessions that hold it.
-func subToken(dir string, read func(string) (string, string, error), auth func(context.Context, string, ...string) *exec.Cmd) (string, error) {
-	tok, _, err := read(dir)
-	if err == nil || !strings.Contains(err.Error(), "expired") {
-		return tok, err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	cmd := auth(ctx, dir, "status")
-	cmd.WaitDelay = time.Second
-	cmd.Run()
-	tok, _, err = read(dir)
-	return tok, err
 }

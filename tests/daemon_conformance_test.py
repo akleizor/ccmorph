@@ -24,7 +24,6 @@ import http.client
 import http.server
 import json
 import os
-import socket
 import socketserver
 import subprocess
 import sys
@@ -34,7 +33,7 @@ from pathlib import Path
 import pytest
 
 import fake_daemon
-from support import CORE, HANG_TIMEOUT, can_bind_loopback, wait_until
+from support import CORE, HANG_TIMEOUT, UnixHTTPConnection, can_bind_loopback, wait_until, write_fake_core
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_DAEMON = ROOT / "tests/fake_daemon.py"
@@ -42,19 +41,6 @@ BACKENDS = ["fake", "real"]
 
 # Distinct non-zero PID key for the subagent lease (never collides with session key).
 SUBAGENT_PID_OFFSET = 1_000_000
-
-
-class _UnixHTTPConnection(http.client.HTTPConnection):
-    """HTTP/1.1 client over an AF_UNIX socket, bounded by HANG_TIMEOUT."""
-
-    def __init__(self, sock_path: str, timeout: float = HANG_TIMEOUT):
-        super().__init__("daemon", timeout=timeout)
-        self.sock_path = sock_path
-
-    def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(self.sock_path)
 
 
 class _LoopbackUpstream:
@@ -123,18 +109,6 @@ def _isolated_env(home: Path, state: Path) -> dict[str, str]:
     return env
 
 
-def _write_fake_core(tmp_path: Path, port: str) -> Path:
-    fake_core = tmp_path / "fake-core"
-    fake_core.write_text(
-        "#!/bin/sh\n"
-        f"echo 'PORT={port}'\n"
-        "trap 'exit 0' TERM INT\n"
-        "while :; do sleep 0.2; done\n"
-    )
-    fake_core.chmod(0o755)
-    return fake_core
-
-
 def _write_gateway_profile(state: Path, upstream_url: str) -> None:
     conf = state / "gw.conf"
     # Build minimal config lines matching daemon_test.go without real credentials.
@@ -148,7 +122,7 @@ def _write_gateway_profile(state: Path, upstream_url: str) -> None:
 
 
 def _health_get(sock_path: Path) -> tuple[int, str, dict]:
-    conn = _UnixHTTPConnection(str(sock_path), timeout=HANG_TIMEOUT)
+    conn = UnixHTTPConnection(str(sock_path), timeout=HANG_TIMEOUT)
     try:
         conn.request("GET", "/health")
         resp = conn.getresponse()
@@ -159,7 +133,7 @@ def _health_get(sock_path: Path) -> tuple[int, str, dict]:
 
 
 def _sessions_get(sock_path: Path) -> tuple[int, dict]:
-    conn = _UnixHTTPConnection(str(sock_path), timeout=HANG_TIMEOUT)
+    conn = UnixHTTPConnection(str(sock_path), timeout=HANG_TIMEOUT)
     try:
         conn.request("GET", "/sessions")
         resp = conn.getresponse()
@@ -170,7 +144,7 @@ def _sessions_get(sock_path: Path) -> tuple[int, dict]:
 
 
 def _open_lease(sock_path: Path, profile: str, role: str, launcher_pid: int):
-    conn = _UnixHTTPConnection(str(sock_path), timeout=HANG_TIMEOUT)
+    conn = UnixHTTPConnection(str(sock_path), timeout=HANG_TIMEOUT)
     payload = json.dumps({
         "profile": profile,
         "model": "demo-chat",
@@ -229,7 +203,7 @@ def daemon_env(backend: str, tmp_path: Path):
     upstream = None
     if backend == "fake":
         stub_port = "45123"
-        fake_core = _write_fake_core(tmp_path, stub_port)
+        fake_core = write_fake_core(tmp_path, stub_port)
         cmd = [sys.executable, str(FAKE_DAEMON), str(fake_core), str(CORE),
                "--state-dir", str(state)]
     else:
@@ -372,7 +346,7 @@ def test_drain_rejects_new_lease_and_exits_after_last_lease(daemon_env):
     backend, proc, sock_path = daemon_env
 
     lease_conn, lease_resp, lr = _open_lease(sock_path, "gw", "session", os.getpid())
-    ctrl = _UnixHTTPConnection(str(sock_path), timeout=HANG_TIMEOUT)
+    ctrl = UnixHTTPConnection(str(sock_path), timeout=HANG_TIMEOUT)
     try:
         assert lease_resp.status == 200 and lr["ok"] is True, f"{backend} lease failed: {lr}"
 

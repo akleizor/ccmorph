@@ -456,12 +456,6 @@ func modelNames(usable []Row) []string {
 	return models
 }
 
-// shimEnv is the environment the shim launches with: its model route, the
-// profile's request quirks folded over it — env, never new shim flags — any
-// entries only one path sets, and the inbound credential that swaps a minted
-// token for the endpoint key. The route's own fields stay each path's: the
-// direct route names the gateway's model list, the translator route the
-// adapter the shim calls back for a model selected mid-session.
 // adapterExtras extracts the CCMORPH_* shim environment keys from a profile's
 // env.* map, plus CCMORPH_KEEP_ADVISOR=1 when the profile explicitly opts into
 // native Advisor pass-through via env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL=0.
@@ -480,13 +474,19 @@ func adapterExtras(env map[string]string) map[string]string {
 	return extras
 }
 
-func shimEnv(route map[string]any, extras map[string]string, a *cliArgs, key string) map[string]string {
+// shimEnv is the environment the shim launches with: its model route, the
+// profile's request quirks folded over it — env, never new shim flags — any
+// entries only one path sets, and the inbound credential that swaps a minted
+// token for the endpoint key. The route's own fields stay each path's: the
+// direct route names the gateway's model list, the translator route the
+// adapter the shim calls back for a model selected mid-session.
+func shimEnv(route map[string]any, extras map[string]string, token, key string) map[string]string {
 	env := map[string]string{"CCMORPH_MODEL_ROUTE": mustJSON(route)}
 	for k, v := range extras {
 		env[k] = v
 	}
-	if a.token != "" {
-		env["CCMORPH_INBOUND"] = mustJSON(map[string]any{"sha256": hashHex(a.token), "key": key})
+	if token != "" {
+		env["CCMORPH_INBOUND"] = mustJSON(map[string]any{"sha256": hashHex(token), "key": key})
 	}
 	return env
 }
@@ -586,7 +586,7 @@ func launchShim(a *cliArgs, l shimLaunch) {
 		l.before()
 	}
 	a.releasePort()
-	p, err := startShimFn(l.opts, shimEnv(l.route, l.extras, a, l.key))
+	p, err := startShimFn(l.opts, shimEnv(l.route, l.extras, a.token, l.key))
 	if err != nil {
 		logf("cannot start the gateway shim: %v", err)
 		l.shutdown(1)

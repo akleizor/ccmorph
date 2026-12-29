@@ -27,26 +27,28 @@ import (
 )
 
 const (
-	failureKept  = time.Minute
-	subTokenKept = 5 * time.Minute
+	FailureKept  = time.Minute
+	SubTokenKept = 5 * time.Minute
 )
 
 var (
-	anthropicURL = &url.URL{Scheme: "https", Host: "api.anthropic.com"}
-	errNotServed = errors.New("not served by the agent proxy")
+	AnthropicURL = &url.URL{Scheme: "https", Host: "api.anthropic.com"}
+	ErrNotServed = errors.New("not served by the agent proxy")
 )
 
-type confStamp struct {
-	mtime int64
-	size  int64
+// ConfStamp identifies the on-disk profile configuration used by a cached target.
+type ConfStamp struct {
+	ModUnixNano int64
+	Size        int64
 }
 
-type cachedConfMeta struct {
-	stamp        confStamp
-	typ          string
-	env          []string
-	tiers        map[string]string
-	defaultModel string
+// CachedConfMeta is the profile metadata shared by session and daemon resolvers.
+type CachedConfMeta struct {
+	Stamp        ConfStamp
+	Type         string
+	Env          []string
+	Tiers        map[string]string
+	DefaultModel string
 }
 
 type heldBridge struct {
@@ -59,13 +61,14 @@ type nonGWTarget struct {
 	t       agentproxy.Target
 	err     error
 	at      time.Time
-	stamp   confStamp
+	stamp   ConfStamp
 	sb      *bridge.SharedBridge
 	sbAuth  string
 	evicted bool
 }
 
-func servesProfileType(typ string) bool {
+// ServesProfileType reports whether the agent proxy can carry this sign-in type.
+func ServesProfileType(typ string) bool {
 	return typ == "token" || typ == "apikey" || typ == "proxy" || typ == "provider" || typ == "sub"
 }
 
@@ -73,14 +76,16 @@ func envGet(env []string, key string) (string, bool) { return wire.EnvGet(env, k
 
 func envDrop(env []string, key string) []string { return wire.EnvDrop(env, key) }
 
-func nativeBase(base string) (string, bool) {
+// NativeBase fills the default Anthropic endpoint and reports whether it is native.
+func NativeBase(base string) (string, bool) {
 	if base == "" {
 		return "https://api.anthropic.com", true
 	}
 	return base, util.NativeBase(base)
 }
 
-func bridgeGone(sb *bridge.SharedBridge) bool {
+// BridgeGone reports whether a previously acquired provider bridge has exited.
+func BridgeGone(sb *bridge.SharedBridge) bool {
 	if sb == nil {
 		return false
 	}
@@ -88,7 +93,8 @@ func bridgeGone(sb *bridge.SharedBridge) bool {
 	return err == nil && pid > 0 && proc.Probe(pid) == proc.Gone
 }
 
-func loadProfileTargetMeta(dir, profiles, word string, stamp confStamp) (*cachedConfMeta, error) {
+// LoadProfileTargetMeta reads the environment and model mapping for a profile.
+func LoadProfileTargetMeta(dir, profiles, word string, stamp ConfStamp) (*CachedConfMeta, error) {
 	typ, env, err := util.ProfileEnv(dir, profiles, word, func(string) {})
 	if err != nil {
 		return nil, err
@@ -105,31 +111,33 @@ func loadProfileTargetMeta(dir, profiles, word string, stamp confStamp) (*cached
 			defaultModel = f["model"]
 		}
 	}
-	return &cachedConfMeta{
-		stamp:        stamp,
-		typ:          typ,
-		env:          env,
-		tiers:        tiers,
-		defaultModel: modelid.TrimWindowMarker(defaultModel),
+	return &CachedConfMeta{
+		Stamp:        stamp,
+		Type:         typ,
+		Env:          env,
+		Tiers:        tiers,
+		DefaultModel: modelid.TrimWindowMarker(defaultModel),
 	}, nil
 }
 
-func targetFromMeta(meta *cachedConfMeta) (agentproxy.Target, error) {
-	if !servesProfileType(meta.typ) {
-		return agentproxy.Target{}, errNotServed
+// TargetFromMeta creates an independently owned target model map from metadata.
+func TargetFromMeta(meta *CachedConfMeta) (agentproxy.Target, error) {
+	if !ServesProfileType(meta.Type) {
+		return agentproxy.Target{}, ErrNotServed
 	}
 	t := agentproxy.Target{
-		Base:         anthropicURL,
-		Tiers:        make(map[string]string, len(meta.tiers)),
-		DefaultModel: meta.defaultModel,
+		Base:         AnthropicURL,
+		Tiers:        make(map[string]string, len(meta.Tiers)),
+		DefaultModel: meta.DefaultModel,
 	}
-	for k, v := range meta.tiers {
+	for k, v := range meta.Tiers {
 		t.Tiers[k] = v
 	}
 	return t, nil
 }
 
-func adapterModelHint(t agentproxy.Target, pick agentproxy.Pick) string {
+// AdapterModelHint resolves tier aliases before acquiring a cold-start adapter.
+func AdapterModelHint(t agentproxy.Target, pick agentproxy.Pick) string {
 	hint := agentproxy.Pick{Word: pick.Word, Model: pick.Model}
 	adapterModel, _ := t.Spec().AdapterModel(hint)
 	if modelid.IsTier(adapterModel) {
@@ -142,10 +150,11 @@ func adapterModelHint(t agentproxy.Target, pick agentproxy.Pick) string {
 	return adapterModel
 }
 
-func prepareGatewayTarget(env []string, t agentproxy.Target, word string) (agentproxy.Target, bool, error) {
+// PrepareGatewayTarget fills a gateway target and reports whether it needs no adapter.
+func PrepareGatewayTarget(env []string, t agentproxy.Target, word string) (agentproxy.Target, bool, error) {
 	t.Key, _ = envGet(env, "ANTHROPIC_API_KEY")
 	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
-	b, native := nativeBase(base)
+	b, native := NativeBase(base)
 	var err error
 	if t.Base, err = url.Parse(b); err != nil || t.Base.Host == "" {
 		return agentproxy.Target{}, false, fmt.Errorf("profile %s has no usable base URL", word)
@@ -153,7 +162,8 @@ func prepareGatewayTarget(env []string, t agentproxy.Target, word string) (agent
 	return t, native, nil
 }
 
-func defaultClaudeAuthCtx(ctx context.Context, dir string, args ...string) *exec.Cmd {
+// ClaudeAuthCmd isolates a Claude auth command from inherited backend credentials.
+func ClaudeAuthCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "claude", append([]string{"auth"}, args...)...)
 	env := os.Environ()
 	for _, k := range append(slices.Clone(profile.BackendEnv), "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
@@ -163,7 +173,8 @@ func defaultClaudeAuthCtx(ctx context.Context, dir string, args ...string) *exec
 	return cmd
 }
 
-func subToken(dir string, read func(string) (string, string, error), auth func(context.Context, string, ...string) *exec.Cmd) (string, error) {
+// SubToken reads a subscription token, letting Claude refresh an expired sign-in.
+func SubToken(dir string, read func(string) (string, string, error), auth func(context.Context, string, ...string) *exec.Cmd) (string, error) {
 	tok, _, err := read(dir)
 	if err == nil || !strings.Contains(err.Error(), "expired") {
 		return tok, err
@@ -177,7 +188,9 @@ func subToken(dir string, read func(string) (string, string, error), auth func(c
 	return tok, err
 }
 
-func acquireBridge(dir, core, logPath, name string, errw io.Writer) (*bridge.SharedBridge, error) {
+// AcquireBridge starts or joins a provider bridge using the core executable at core.
+// The caller owns releasing the returned bridge with the profile auth directory.
+func AcquireBridge(dir, core, logPath, name string, errw io.Writer) (*bridge.SharedBridge, error) {
 	bin, why := bridge.BridgeDriverForConf(filepath.Join(dir, name+".conf")).CheckPrereq(dir, name)
 	if why != "" {
 		return nil, errors.New(why)
@@ -216,10 +229,12 @@ func acquireBridge(dir, core, logPath, name string, errw io.Writer) (*bridge.Sha
 	return b, nil
 }
 
-func resolveNonGatewayTarget(typ string, env []string, t agentproxy.Target, dir, profiles, core, logPath, word string, authCmd func(context.Context, string, ...string) *exec.Cmd) (agentproxy.Target, *bridge.SharedBridge, string, error) {
+// ResolveNonGatewayTarget resolves subscription, token, and provider targets.
+// The caller owns releasing any returned provider bridge.
+func ResolveNonGatewayTarget(typ string, env []string, t agentproxy.Target, dir, profiles, core, logPath, word string, authCmd func(context.Context, string, ...string) *exec.Cmd) (agentproxy.Target, *bridge.SharedBridge, string, error) {
 	switch typ {
 	case "sub":
-		tok, err := subToken(filepath.Join(profiles, word), quota.SubscriptionToken, authCmd)
+		tok, err := SubToken(filepath.Join(profiles, word), quota.SubscriptionToken, authCmd)
 		if err != nil {
 			return agentproxy.Target{}, nil, "", err
 		}
@@ -231,7 +246,7 @@ func resolveNonGatewayTarget(typ string, env []string, t agentproxy.Target, dir,
 		}
 		return t, nil, "", nil
 	case "provider":
-		b, err := acquireBridge(dir, core, logPath, word, io.Discard)
+		b, err := AcquireBridge(dir, core, logPath, word, io.Discard)
 		if err != nil {
 			return agentproxy.Target{}, nil, "", err
 		}
@@ -243,14 +258,14 @@ func resolveNonGatewayTarget(typ string, env []string, t agentproxy.Target, dir,
 	}
 }
 
-func (d *Server) loadCachedConfMeta(word string, stamp confStamp) (*cachedConfMeta, error) {
+func (d *Server) loadCachedConfMeta(word string, stamp ConfStamp) (*CachedConfMeta, error) {
 	d.mu.Lock()
 	meta := d.routes.confMeta[word]
 	d.mu.Unlock()
-	if meta != nil && meta.stamp == stamp {
+	if meta != nil && meta.Stamp == stamp {
 		return meta, nil
 	}
-	meta, err := loadProfileTargetMeta(d.stateDir, d.profileDirs, word, stamp)
+	meta, err := LoadProfileTargetMeta(d.stateDir, d.profileDirs, word, stamp)
 	if err != nil {
 		return nil, err
 	}
@@ -260,12 +275,12 @@ func (d *Server) loadCachedConfMeta(word string, stamp confStamp) (*cachedConfMe
 	return meta, nil
 }
 
-func (d *Server) resolveGatewayPick(meta *cachedConfMeta, t agentproxy.Target, pick agentproxy.Pick) (agentproxy.Target, error) {
-	t, native, err := prepareGatewayTarget(meta.env, t, pick.Word)
+func (d *Server) resolveGatewayPick(meta *CachedConfMeta, t agentproxy.Target, pick agentproxy.Pick) (agentproxy.Target, error) {
+	t, native, err := PrepareGatewayTarget(meta.Env, t, pick.Word)
 	if err != nil || native {
 		return t, err
 	}
-	leaseID, port, err := d.AcquireProfile(pick.Word, adapterModelHint(t, pick), daemonclient.RoleSubagent, 0)
+	leaseID, port, err := d.AcquireProfile(pick.Word, AdapterModelHint(t, pick), daemonclient.RoleSubagent, 0)
 	if err != nil {
 		return agentproxy.Target{}, err
 	}
@@ -279,20 +294,20 @@ func (d *Server) resolveGatewayPick(meta *cachedConfMeta, t agentproxy.Target, p
 	return t, nil
 }
 
-func nonGWNeedsRefresh(e *nonGWTarget, stamp confStamp) bool {
+func nonGWNeedsRefresh(e *nonGWTarget, stamp ConfStamp) bool {
 	if e == nil || e.stamp != stamp {
 		return true
 	}
-	if e.err != nil && time.Since(e.at) > failureKept {
+	if e.err != nil && time.Since(e.at) > FailureKept {
 		return true
 	}
-	if e.t.OAuth != "" && time.Since(e.at) > subTokenKept {
+	if e.t.OAuth != "" && time.Since(e.at) > SubTokenKept {
 		return true
 	}
-	return bridgeGone(e.sb)
+	return BridgeGone(e.sb)
 }
 
-func (d *Server) resolveNonGatewayPick(word string, stamp confStamp, meta *cachedConfMeta, t agentproxy.Target, core, logPath string, authCmd func(context.Context, string, ...string) *exec.Cmd) (agentproxy.Target, error) {
+func (d *Server) resolveNonGatewayPick(word string, stamp ConfStamp, meta *CachedConfMeta, t agentproxy.Target, core, logPath string, authCmd func(context.Context, string, ...string) *exec.Cmd) (agentproxy.Target, error) {
 	var deadBridge heldBridge
 	d.mu.Lock()
 	e := d.routes.nonGW[word]
@@ -310,7 +325,7 @@ func (d *Server) resolveNonGatewayPick(word string, stamp confStamp, meta *cache
 	}
 
 	e.once.Do(func() {
-		res, sb, sbAuth, rerr := resolveNonGatewayTarget(meta.typ, meta.env, t, d.stateDir, d.profileDirs, core, logPath, word, authCmd)
+		res, sb, sbAuth, rerr := ResolveNonGatewayTarget(meta.Type, meta.Env, t, d.stateDir, d.profileDirs, core, logPath, word, authCmd)
 		d.mu.Lock()
 		if sb != nil {
 			d.routes.bridges = append(d.routes.bridges, heldBridge{b: sb, auth: sbAuth})
@@ -330,7 +345,7 @@ func (d *Server) resolveNonGatewayPick(word string, stamp confStamp, meta *cache
 // adapter.Instances owned by d (zero child adapter/translator/tether/route-hold).
 func (d *Server) gatewayResolver(core, logPath string, authCmd func(context.Context, string, ...string) *exec.Cmd) func(agentproxy.Pick) (agentproxy.Target, error) {
 	if authCmd == nil {
-		authCmd = defaultClaudeAuthCtx
+		authCmd = ClaudeAuthCmd
 	}
 	if logPath == "" {
 		logPath = os.DevNull
@@ -344,11 +359,11 @@ func (d *Server) gatewayResolver(core, logPath string, authCmd func(context.Cont
 		if err != nil {
 			return agentproxy.Target{}, err
 		}
-		t, err := targetFromMeta(meta)
+		t, err := TargetFromMeta(meta)
 		if err != nil {
 			return agentproxy.Target{}, err
 		}
-		if meta.typ == "apikey" || meta.typ == "proxy" {
+		if meta.Type == "apikey" || meta.Type == "proxy" {
 			return d.resolveGatewayPick(meta, t, pick)
 		}
 		return d.resolveNonGatewayPick(pick.Word, stamp, meta, t, core, logPath, authCmd)

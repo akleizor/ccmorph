@@ -154,9 +154,9 @@ func TestNoStructExceedsFieldLimit(t *testing.T) {
 	b15.WriteString("}\n")
 	b16.WriteString("\tf16 int\n}\n")
 	synSources, synFset, err := readGuardSources(fstest.MapFS{
-		"ok.go":        {Data: []byte(b15.String())},
-		"big.go":       {Data: []byte(b16.String())},
-		"big_test.go":  {Data: []byte(b16.String())},
+		"ok.go":       {Data: []byte(b15.String())},
+		"big.go":      {Data: []byte(b16.String())},
+		"big_test.go": {Data: []byte(b16.String())},
 	}, ".")
 	if err != nil {
 		t.Fatalf("self-test read failed: %v", err)
@@ -289,7 +289,7 @@ func checkCLIStructAndMethodLimits(root string, maxStructFields, maxTypeMethods 
 	return cliStructAndMethodViolations(os.DirFS(root), maxStructFields, maxTypeMethods)
 }
 
-func forbiddenCLIFieldType(expr ast.Expr) (string, bool) {
+func forbiddenCLIFieldType(expr ast.Expr, controllers map[string]bool) (string, bool) {
 	e := ast.Unparen(expr)
 	prefix := ""
 	if star, ok := e.(*ast.StarExpr); ok {
@@ -300,10 +300,39 @@ func forbiddenCLIFieldType(expr ast.Expr) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if id.Name == "launcher" || id.Name == "launchController" {
+	if id.Name == "launcher" || id.Name == "launchController" || controllers[id.Name] {
 		return prefix + id.Name, true
 	}
 	return "", false
+}
+
+// liveSessionControllers finds controller types by the session state they own,
+// not their names. Scope each set to its package so equal names do not leak.
+func liveSessionControllers(sources []guardSource) map[string]map[string]bool {
+	controllers := map[string]map[string]bool{}
+	for _, src := range sources {
+		pkg := path.Dir(src.name)
+		if controllers[pkg] == nil {
+			controllers[pkg] = map[string]bool{}
+		}
+		ast.Inspect(src.file, func(node ast.Node) bool {
+			decl, ok := node.(*ast.TypeSpec)
+			if !ok {
+				return true
+			}
+			st, ok := decl.Type.(*ast.StructType)
+			if !ok || st.Fields == nil {
+				return true
+			}
+			for _, field := range st.Fields.List {
+				if receiverName(field.Type) == "sessionState" {
+					controllers[pkg][decl.Name.Name] = true
+				}
+			}
+			return true
+		})
+	}
+	return controllers
 }
 
 func cliStructAndMethodViolations(tree fs.FS, maxStructFields, maxTypeMethods int) []string {
@@ -313,6 +342,7 @@ func cliStructAndMethodViolations(tree fs.FS, maxStructFields, maxTypeMethods in
 	}
 	var violations []string
 	methodCounts := make(map[string]int)
+	controllers := liveSessionControllers(sources)
 	for _, src := range sources {
 		pkgPrefix := path.Dir(src.name)
 		for _, decl := range src.file.Decls {
@@ -335,7 +365,7 @@ func cliStructAndMethodViolations(tree fs.FS, maxStructFields, maxTypeMethods in
 				violations = append(violations, fmt.Sprintf("%s: %s has %d fields (limit %d)", fset.PositionFor(decl.Pos(), false), decl.Name, fields, maxStructFields))
 			}
 			for _, field := range st.Fields.List {
-				if bad, ok := forbiddenCLIFieldType(field.Type); ok {
+				if bad, ok := forbiddenCLIFieldType(field.Type, controllers[pkgPrefix]); ok {
 					violations = append(violations, fmt.Sprintf("%s: %s holds forbidden field type %s", fset.PositionFor(field.Pos(), false), decl.Name, bad))
 				}
 			}
@@ -531,6 +561,8 @@ type wrapB struct { l *launcher }
 type wrapC struct { c launchController }
 type wrapD struct { *launchController }
 type okStruct struct { x int }
+type runManager struct { s *sessionState }
+type badWrap struct { m *runManager }
 `)},
 			"cli/wrap_test.go": {Data: []byte(`package cli
 type testWrap struct { l *launcher; c *launchController }
@@ -541,6 +573,7 @@ type testWrap struct { l *launcher; c *launchController }
 			"cli/wrap.go:3:21: wrapB holds forbidden field type *launcher",
 			"cli/wrap.go:4:21: wrapC holds forbidden field type launchController",
 			"cli/wrap.go:5:21: wrapD holds forbidden field type *launchController",
+			"cli/wrap.go:8:23: badWrap holds forbidden field type *runManager",
 		}
 		if got := cliStructAndMethodViolations(badTree, 15, 55); !slices.Equal(got, want) {
 			t.Errorf("violations = %q, want %q", got, want)

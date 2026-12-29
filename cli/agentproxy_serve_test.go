@@ -13,14 +13,15 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 func TestAgentProxyServesProvidersAndAccounts(t *testing.T) {
 	t.Parallel()
 	for typ, want := range map[string]bool{"token": true, "apikey": true, "proxy": true, "provider": true, "sub": true, "bogus": false, "": false} {
-		if got := agentProxyServes(typ); got != want {
-			t.Errorf("agentProxyServes(%q) = %v, want %v", typ, got, want)
+		if got := gatewayd.ServesProfileType(typ); got != want {
+			t.Errorf("gatewayd.ServesProfileType(%q) = %v, want %v", typ, got, want)
 		}
 	}
 }
@@ -133,17 +134,17 @@ func TestASubPickReadsTheAccountsTokenAndAnExpiredOneIsRenewedByClaudeCode(t *te
 		tok = "fresh-token"
 		return exec.CommandContext(ctx, "true")
 	}
-	got, err := subToken("/p/alex", read, auth)
+	got, err := gatewayd.SubToken("/p/alex", read, auth)
 	if err != nil || got != "fresh-token" || renewed != 1 {
 		t.Fatalf("expired token: %q %v after %d renewals", got, err, renewed)
 	}
 	renewed = 0
 	read = func(string) (string, string, error) { return "live", "Max", nil }
-	if got, err := subToken("/p/alex", read, auth); err != nil || got != "live" || renewed != 0 {
+	if got, err := gatewayd.SubToken("/p/alex", read, auth); err != nil || got != "live" || renewed != 0 {
 		t.Fatalf("a live token is left alone: %q %v", got, err)
 	}
 	read = func(string) (string, string, error) { return "", "", errors.New("not signed in") }
-	if _, err := subToken("/p/alex", read, auth); err == nil || renewed != 0 {
+	if _, err := gatewayd.SubToken("/p/alex", read, auth); err == nil || renewed != 0 {
 		t.Fatalf("no sign-in is not renewed: %v", err)
 	}
 }

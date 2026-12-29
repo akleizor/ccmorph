@@ -143,7 +143,7 @@ func TestDaemonConfChangeStartsFreshInstanceAndDrainsOld(t *testing.T) {
 	}
 	defer l1.Close()
 
-	// Rotate the profile conf and bump mtime so confStamp changes.
+	// Rotate the profile conf and bump mtime so ConfStamp changes.
 	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k2-rotated\n")
 	future := time.Now().Add(2 * time.Second)
 	_ = os.Chtimes(conf, future, future)
@@ -579,12 +579,23 @@ func TestDaemonHealthReportsBinaryIdentityAndOutdated(t *testing.T) {
 		t.Fatalf("an unreplaced daemon binary must answer outdated false, got %v", body["outdated"])
 	}
 
-	olderStart := strconv.FormatInt(time.Now().Add(-time.Hour).UnixNano(), 10)
+	olderStart := strconv.FormatInt(time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC).UnixNano(), 10)
+	diskPath := filepath.Join(state, "core")
+	probes := 0
+	diskStamp := time.Date(2021, time.January, 1, 0, 0, 0, 0, time.UTC)
 	setDaemon := func(id string, diskRelease string) {
 		t.Helper()
+		if err := os.WriteFile(diskPath, []byte(diskRelease), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		diskStamp = diskStamp.Add(time.Second)
+		if err := os.Chtimes(diskPath, diskStamp, diskStamp); err != nil {
+			t.Fatal(err)
+		}
 		ds.mu.Lock()
+		ds.control.binPath = diskPath
 		ds.control.binID = id
-		ds.control.versionProbe = func(string) string { return diskRelease }
+		ds.control.versionProbe = func(string) string { probes++; return diskRelease }
 		ds.mu.Unlock()
 	}
 
@@ -594,10 +605,18 @@ func TestDaemonHealthReportsBinaryIdentityAndOutdated(t *testing.T) {
 		t.Fatalf("newer release on disk must answer outdated true, got %v", body["outdated"])
 	}
 
+	if repeat := health(); repeat["outdated"] != true || probes != 1 {
+		t.Fatalf("unchanged health = %v, probes = %d; want outdated true and one probe", repeat, probes)
+	}
+
 	setDaemon("0.6.73|"+olderStart+"|cafe2468", "0.6.72")
 	body = health()
 	if got, ok := body["outdated"].(bool); !ok || got {
 		t.Fatalf("older release on disk must answer outdated false, got %v", body["outdated"])
+	}
+
+	if probes != 2 {
+		t.Fatalf("updated file probes = %d, want 2", probes)
 	}
 
 	setDaemon("0.6.73|"+olderStart+"|cafe2468", "0.6.73")
@@ -1331,14 +1350,14 @@ func TestRunDaemonFlagErrorAndIdleExit(t *testing.T) {
 }
 
 func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
-	// servesProfileType & env helpers & nativeBase
+	// ServesProfileType & env helpers & NativeBase
 	for typ, want := range map[string]bool{"token": true, "apikey": true, "proxy": true, "provider": true, "sub": true, "bogus": false} {
-		if got := servesProfileType(typ); got != want {
-			t.Fatalf("servesProfileType(%q)=%v, want %v", typ, got, want)
+		if got := ServesProfileType(typ); got != want {
+			t.Fatalf("ServesProfileType(%q)=%v, want %v", typ, got, want)
 		}
 	}
-	if _, err := targetFromMeta(&cachedConfMeta{typ: "bogus"}); !errors.Is(err, errNotServed) {
-		t.Fatalf("targetFromMeta(bogus) err=%v, want errNotServed", err)
+	if _, err := TargetFromMeta(&CachedConfMeta{Type: "bogus"}); !errors.Is(err, ErrNotServed) {
+		t.Fatalf("TargetFromMeta(bogus) err=%v, want ErrNotServed", err)
 	}
 	env := []string{"A=1", "B=2", "A=3"}
 	if v, ok := envGet(env, "A"); !ok || v != "3" {
@@ -1348,31 +1367,31 @@ func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
 	if len(dropped) != 1 || dropped[0] != "B=2" {
 		t.Fatalf("envDrop=%v", dropped)
 	}
-	if b, nat := nativeBase(""); !nat || b != "https://api.anthropic.com" {
-		t.Fatalf("nativeBase('')=(%q,%v)", b, nat)
+	if b, nat := NativeBase(""); !nat || b != "https://api.anthropic.com" {
+		t.Fatalf("NativeBase('')=(%q,%v)", b, nat)
 	}
-	if _, _, err := prepareGatewayTarget([]string{"ANTHROPIC_BASE_URL=://bad"}, agentproxy.Target{}, "p"); err == nil {
+	if _, _, err := PrepareGatewayTarget([]string{"ANTHROPIC_BASE_URL=://bad"}, agentproxy.Target{}, "p"); err == nil {
 		t.Fatal("expected invalid base URL error")
 	}
-	if got := adapterModelHint(agentproxy.Target{Base: anthropicURL, Tiers: map[string]string{"opus": "real-opus"}}, agentproxy.Pick{Word: "p", Model: "opus"}); got != "real-opus" {
-		t.Fatalf("adapterModelHint(opus)=%q, want real-opus", got)
+	if got := AdapterModelHint(agentproxy.Target{Base: AnthropicURL, Tiers: map[string]string{"opus": "real-opus"}}, agentproxy.Pick{Word: "p", Model: "opus"}); got != "real-opus" {
+		t.Fatalf("AdapterModelHint(opus)=%q, want real-opus", got)
 	}
-	if got := adapterModelHint(agentproxy.Target{Base: anthropicURL}, agentproxy.Pick{Word: "p", Model: "opus"}); got != "" {
-		t.Fatalf("adapterModelHint(unmapped tier)=%q, want empty", got)
-	}
-
-	// bridgeGone
-	if bridgeGone(nil) {
-		t.Fatal("bridgeGone(nil) must be false")
-	}
-	if bridgeGone(&bridge.SharedBridge{PID: strconv.Itoa(os.Getpid())}) {
-		t.Fatal("bridgeGone(self) must be false")
+	if got := AdapterModelHint(agentproxy.Target{Base: AnthropicURL}, agentproxy.Pick{Word: "p", Model: "opus"}); got != "" {
+		t.Fatalf("AdapterModelHint(unmapped tier)=%q, want empty", got)
 	}
 
-	// subToken refresh path
+	// BridgeGone
+	if BridgeGone(nil) {
+		t.Fatal("BridgeGone(nil) must be false")
+	}
+	if BridgeGone(&bridge.SharedBridge{PID: strconv.Itoa(os.Getpid())}) {
+		t.Fatal("BridgeGone(self) must be false")
+	}
+
+	// SubToken refresh path
 	reads := 0
 	authRan := false
-	tok, err := subToken(t.TempDir(), func(string) (string, string, error) {
+	tok, err := SubToken(t.TempDir(), func(string) (string, string, error) {
 		reads++
 		if reads == 1 {
 			return "", "", errors.New("token expired")
@@ -1383,20 +1402,20 @@ func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
 		return exec.CommandContext(ctx, "true")
 	})
 	if err != nil || tok != "fresh-tok" || !authRan {
-		t.Fatalf("subToken refresh=(%q,%v) authRan=%v", tok, err, authRan)
+		t.Fatalf("SubToken refresh=(%q,%v) authRan=%v", tok, err, authRan)
 	}
 
-	// defaultClaudeAuthCtx builds command with CLAUDE_CONFIG_DIR
-	cmd := defaultClaudeAuthCtx(context.Background(), "/tmp/cfg", "status")
+	// ClaudeAuthCmd builds command with CLAUDE_CONFIG_DIR
+	cmd := ClaudeAuthCmd(context.Background(), "/tmp/cfg", "status")
 	if !strings.Contains(strings.Join(cmd.Env, "\n"), "CLAUDE_CONFIG_DIR=/tmp/cfg") {
-		t.Fatalf("defaultClaudeAuthCtx missing CLAUDE_CONFIG_DIR: %v", cmd.Env)
+		t.Fatalf("ClaudeAuthCmd missing CLAUDE_CONFIG_DIR: %v", cmd.Env)
 	}
 
-	// resolveNonGatewayTarget error cases & provider bridge path
-	if _, _, _, err := resolveNonGatewayTarget("token", nil, agentproxy.Target{}, "", "", "", "", "p", nil); err == nil {
+	// ResolveNonGatewayTarget error cases & provider bridge path
+	if _, _, _, err := ResolveNonGatewayTarget("token", nil, agentproxy.Target{}, "", "", "", "", "p", nil); err == nil {
 		t.Fatal("expected missing OAuth token error")
 	}
-	if _, _, _, err := resolveNonGatewayTarget("unknown", nil, agentproxy.Target{}, "", "", "", "", "p", nil); err == nil {
+	if _, _, _, err := ResolveNonGatewayTarget("unknown", nil, agentproxy.Target{}, "", "", "", "", "p", nil); err == nil {
 		t.Fatal("expected unsupported type error")
 	}
 

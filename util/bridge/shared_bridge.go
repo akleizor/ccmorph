@@ -57,7 +57,7 @@ func BridgeHoldersFree(tmp string) bool {
 
 // probeBridge is whether a bridge answers its listing; a test swaps in a probe
 // that never answers to model a slow bridge.
-var probeBridge = listsModel
+var probeBridge = probeModelListing
 
 // bridgeProbeTries bounds how often a launch asks a recorded bridge whether it
 // serves before the record counts as dead.
