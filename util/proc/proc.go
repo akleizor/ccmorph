@@ -49,6 +49,34 @@ func Probe(pid int) State {
 	return probeErr(syscall.Kill(pid, 0))
 }
 
+// ParentAlive reports whether pid still names the watched parent. An unknown
+// process or an unreadable expected start marker is not proof of identity.
+func ParentAlive(pid int, started string, readStart func(int) (string, bool)) bool {
+	if Probe(pid) != Alive {
+		return false
+	}
+	if started != "" && readStart != nil {
+		current, ok := readStart(pid)
+		return ok && current == started
+	}
+	return true
+}
+
+// WatchParent checks the parent immediately and at each interval, until stop
+// closes or the parent is no longer alive. It calls onGone once on parent loss.
+func WatchParent(pid int, started string, readStart func(int) (string, bool), interval time.Duration, stop <-chan struct{}, onGone func()) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for ParentAlive(pid, started, readStart) {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+	}
+	onGone()
+}
+
 // ProbeGroup is kill(-pgid, 0) read as a State: whether any process still runs
 // in process group pgid. Same bounds and error mapping as Probe.
 func ProbeGroup(pgid int) State {

@@ -491,6 +491,17 @@ func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, por
 	if err := ctx.Err(); err != nil {
 		return rec, nil, err
 	}
+	core, err := exec.LookPath(s.rt.CorePath)
+	if err != nil {
+		return rec, nil, fmt.Errorf("proxy binary: %w", err)
+	}
+	info, err := os.Stat(core)
+	if err != nil {
+		return rec, nil, fmt.Errorf("proxy binary: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return rec, nil, fmt.Errorf("proxy binary %q is not a regular file", core)
+	}
 	pid := os.Getpid()
 	tag := agentproxy.StartTag(started)
 	keyPath, err := writeTempKeyFile(s.bridge, fmt.Sprintf("route-key.%d.%s.*", pid, tag), key)
@@ -515,7 +526,7 @@ func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, por
 	caDir := newLogicalPath(s.bridge).join("edge-ca")
 	ca := caDir.join("ca.pem").String()
 	daemonMode := s.configureProxyEnv(env, args, pid, started, upstream, keyPath, tiers, models)
-	cmd := exec.Command(s.rt.CorePath, "edge-proxy", "--listen", loopback(port), "--ca-dir", caDir.String())
+	cmd := exec.Command(core, "edge-proxy", "--listen", loopback(port), "--ca-dir", caDir.String())
 	cmd.Env, cmd.Stdout, cmd.Stderr = envMapToSlice(env), ready, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {

@@ -2,6 +2,8 @@ package rc
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"maps"
 	"os"
 	"slices"
@@ -15,15 +17,13 @@ type FileStamp struct {
 	ModTime time.Time
 }
 
-// MtimeOf returns the stat mtime of path, or FileStamp{Exists: false} when path
-// cannot be statted (gone or mid-replace), so stat failures inside a reload loop
-// never crash the supervisor (#340).
-func MtimeOf(path string) FileStamp {
+// MtimeOf returns the stamp for path or the underlying stat error.
+func MtimeOf(path string) (FileStamp, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
-		return FileStamp{}
+		return FileStamp{}, err
 	}
-	return FileStamp{Exists: true, ModTime: fi.ModTime()}
+	return FileStamp{Exists: true, ModTime: fi.ModTime()}, nil
 }
 
 // ReadConfig reads UTF-8 config text from path. Any I/O failure or invalid UTF-8
@@ -126,10 +126,14 @@ func (r *ConfigReloader) Snapshot() ConfigSnapshot {
 // Return values:
 //   - (snap, true, true): config or profile stamps changed and reloaded cleanly.
 //   - (snap, false, true): nothing changed since the last committed snapshot.
-//   - (snap, false, false): reload failed (unreadable/corrupt config); prior
+//   - (snap, false, false): reload failed (missing after load, unreadable, or corrupt config); prior
 //     snapshot is retained and seen mtime stays uncommitted for retry (#340).
 func (r *ConfigReloader) Check(ctx context.Context) (ConfigSnapshot, bool, bool) {
-	stamp := MtimeOf(r.ConfigPath)
+	stamp, err := MtimeOf(r.ConfigPath)
+	if err != nil && (!errors.Is(err, fs.ErrNotExist) || r.hasSeen && r.seen.Exists) {
+		emitConfigLog(r.Logf, "config not statted, keeping the loaded folders: %v", err)
+		return r.Snapshot(), false, false
+	}
 	profiles := ProfileStamps(r.StateRoot, r.routes)
 	if r.hasSeen && stamp == r.seen && r.hasProfilesSeen && slices.Equal(profiles, r.profilesSeen) {
 		return r.Snapshot(), false, true

@@ -444,7 +444,7 @@ func (a *cliArgs) releasePort() {
 }
 
 func (a *cliArgs) checkParent(shutdown func(int)) {
-	if a.parentPID != 0 && pidstate.Probe(a.parentPID) != pidstate.Alive {
+	if a.parentPID != 0 && !pidstate.ParentAlive(a.parentPID, "", nil) {
 		logf("parent gone, shutting down")
 		shutdown(0)
 	}

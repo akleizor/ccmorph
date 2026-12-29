@@ -113,17 +113,64 @@ func TestReloadRetainsRunningFoldersOnUnreadableConfigAndRetries(t *testing.T) {
 	if len(snap.Hosts) != 1 {
 		t.Fatalf("invalid UTF-8 reload dropped prior hosts: %v", snap.Hosts)
 	}
+}
 
-	// Removing the config file stops hosting cleanly (stamp.Exists == false).
-	if err := os.Remove(cfgPath); err != nil {
-		t.Fatal(err)
-	}
-	snap, changed, ok = reloader.Check(ctx)
-	if !ok || !changed {
-		t.Fatalf("removed config Check = (changed=%v, ok=%v), want (true, true)", changed, ok)
-	}
-	if len(snap.Hosts) != 0 || len(snap.Routes) != 0 {
-		t.Fatalf("removed config should empty hosts/routes, got hosts=%v routes=%v", snap.Hosts, snap.Routes)
+func TestReloadRetainsHostsOnStatFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		interrupt func(t *testing.T, path string, replace func()) func()
+	}{
+		{"unsearchable-parent-audit-33", func(t *testing.T, path string, replace func()) func() {
+			if os.Geteuid() == 0 {
+				t.Skip("root can stat files in an unsearchable directory")
+			}
+			replace()
+			dir := filepath.Dir(path)
+			restore := func() {
+				if err := os.Chmod(dir, 0o755); err != nil {
+					t.Error(err)
+				}
+			}
+			t.Cleanup(restore)
+			if err := os.Chmod(dir, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			return restore
+		}},
+		{"missing-after-load-audit-33", func(t *testing.T, path string, replace func()) func() {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			return replace
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			path := filepath.Join(base, "config", "rc-hosts.conf")
+			mtime := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+			writeFileWithMtime(t, path, []byte("route=gw\ninference=xprof\n"+base+"\n"), mtime)
+			logs, logf := collectLogs()
+			r := NewConfigReloader(path, base, nil, logf)
+			before, changed, ok := r.Check(t.Context())
+			if !changed || !ok || len(before.Hosts) != 1 {
+				t.Fatalf("initial Check = (hosts=%v, changed=%v, ok=%v)", before.Hosts, changed, ok)
+			}
+			restore := tc.interrupt(t, path, func() {
+				writeFileWithMtime(t, path, []byte("route=gw\ninference=yprof\n"+base+"\n"), mtime.Add(time.Minute))
+			})
+			snap, changed, ok := r.Check(t.Context())
+			if changed || ok || !reflect.DeepEqual(snap, before) {
+				t.Fatalf("failed Check = (hosts=%v, inference=%q, changed=%v, ok=%v), want unchanged snapshot and (false, false)", snap.Hosts, snap.Inference, changed, ok)
+			}
+			if len(*logs) != 1 || !strings.Contains((*logs)[0], "keeping the loaded folders") {
+				t.Fatalf("expected one stat failure log, got %v", *logs)
+			}
+			restore()
+			snap, changed, ok = r.Check(t.Context())
+			if !changed || !ok || len(snap.Hosts) != 1 || snap.Inference != "yprof" {
+				t.Fatalf("recovered Check = (hosts=%v, inference=%q, changed=%v, ok=%v), want one host, yprof and (true, true)", snap.Hosts, snap.Inference, changed, ok)
+			}
+		})
 	}
 }
 

@@ -108,21 +108,7 @@ func watchParentPID(pid int, stop <-chan struct{}) <-chan struct{} {
 		return nil
 	}
 	ch := make(chan struct{})
-	go func() {
-		t := time.NewTicker(500 * time.Millisecond)
-		defer t.Stop()
-		for {
-			if proc.Probe(pid) == proc.Gone {
-				close(ch)
-				return
-			}
-			select {
-			case <-stop:
-				return
-			case <-t.C:
-			}
-		}
-	}()
+	go proc.WatchParent(pid, "", nil, 500*time.Millisecond, stop, func() { close(ch) })
 	return ch
 }
 

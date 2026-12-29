@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -35,6 +36,89 @@ func TestProbeTellsTheThreeAnswersApart(t *testing.T) {
 			t.Errorf("pid %d names no process: %v, want Gone", pid, got)
 		}
 	}
+}
+
+func TestParentIdentity(t *testing.T) {
+	child := exec.Command("true")
+	if err := child.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if got := Probe(child.Process.Pid); got != Gone {
+		t.Fatalf("reaped child probe = %v, want Gone", got)
+	}
+	current := func(int) (string, bool) { return "start", true }
+	unreadable := func(int) (string, bool) { return "start", false }
+	for _, tc := range []struct {
+		name      string
+		pid       int
+		started   string
+		readStart func(int) (string, bool)
+		alive     bool
+	}{
+		{"inaccessible PID 1", 1, "", nil, false},
+		{"gone", child.Process.Pid, "", nil, false},
+		{"same process", os.Getpid(), "start", current, true},
+		{"reused PID", os.Getpid(), "stale", current, false},
+		{"unreadable start", os.Getpid(), "start", unreadable, false},
+		{"no start expected", os.Getpid(), "", unreadable, true},
+		{"no start reader", os.Getpid(), "start", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.pid == 1 && Probe(1) == Alive {
+				t.Skip("PID 1 is signalable in this environment")
+			}
+			if got := ParentAlive(tc.pid, tc.started, tc.readStart); got != tc.alive {
+				t.Fatalf("ParentAlive = %t, want %t", got, tc.alive)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				stop := make(chan struct{})
+				calls := 0
+				go WatchParent(tc.pid, tc.started, tc.readStart, time.Second, stop, func() { calls++ })
+				synctest.Wait()
+				initial := calls
+				close(stop)
+				synctest.Wait()
+				want := 1
+				if tc.alive {
+					want = 0
+				}
+				if initial != want || calls != want {
+					t.Fatalf("onGone calls at startup and after stop = %d, %d; want %d each", initial, calls, want)
+				}
+			})
+		})
+	}
+}
+
+func TestWatchParentDetectsLaterPIDReuse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stop, gone := make(chan struct{}), make(chan struct{})
+		defer close(stop)
+		replaced := make(chan struct{})
+		const interval = time.Second
+		go WatchParent(os.Getpid(), "start", func(int) (string, bool) {
+			select {
+			case <-replaced:
+				return "replacement", true
+			default:
+				return "start", true
+			}
+		}, interval, stop, func() { close(gone) })
+		synctest.Wait()
+		select {
+		case <-gone:
+			t.Fatal("watcher rejected the original parent")
+		default:
+		}
+		close(replaced)
+		time.Sleep(interval) // synctest advances a virtual clock, not wall time.
+		synctest.Wait()
+		select {
+		case <-gone:
+		default:
+			t.Fatal("watcher did not detect the replacement on the next tick")
+		}
+	})
 }
 
 func TestProbeGroupTellsAliveGoneAndInvalidApart(t *testing.T) {

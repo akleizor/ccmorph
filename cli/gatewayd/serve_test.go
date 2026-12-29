@@ -16,11 +16,13 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 func TestServeEndToEndAndConfReload(t *testing.T) {
@@ -306,6 +308,23 @@ func TestServeArgValidationAndParentWatch(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("ServeIO did not exit after parent PID disappeared")
 	}
+}
+
+func TestServeParentWatchRejectsInaccessiblePID1(t *testing.T) {
+	if proc.Probe(1) == proc.Alive {
+		t.Skip("PID 1 is signalable in this environment")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		stop := make(chan struct{})
+		defer close(stop)
+		gone := watchParentPID(1, stop)
+		synctest.Wait()
+		select {
+		case <-gone:
+		default:
+			t.Fatal("gateway did not request shutdown on the first parent check")
+		}
+	})
 }
 
 // Replacing a provider profile while its SSE response is open must not drop

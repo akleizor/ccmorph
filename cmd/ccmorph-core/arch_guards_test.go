@@ -1229,26 +1229,46 @@ var description = "settings.json and its env must be objects"
 
 const windowMarkerOwner = guardModulePrefix + "util/modelid"
 
-func scanWindowMarker(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
-	return scanGuardNodes(fset, files, "util/modelid", func(n ast.Node, _ []ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.CallExpr:
-			name := guardMember(guardIdent(n.Fun), info, "strings")
-			switch name {
-			case "TrimSuffix", "TrimPrefix", "HasSuffix", "HasPrefix", "CutSuffix", "CutPrefix":
-			default:
-				if !strings.HasPrefix(name, "Replace") {
-					return false
-				}
-			}
-			return slices.ContainsFunc(n.Args, func(arg ast.Expr) bool {
-				return guardMember(guardIdent(arg), info, windowMarkerOwner) == "WindowMarker"
-			})
-		case *ast.BasicLit, *ast.BinaryExpr:
-		default:
+// markerAppended reports whether the reference appends WindowMarker with + or +=
+// outside a const declaration.
+func markerAppended(e ast.Expr, stack []ast.Node) bool {
+	switch parent := stack[len(stack)-1].(type) {
+	case *ast.BinaryExpr:
+		if parent.Op != token.ADD || parent.Y != e {
 			return false
 		}
-		e := n.(ast.Expr)
+	case *ast.AssignStmt:
+		if parent.Tok != token.ADD_ASSIGN || len(parent.Rhs) != 1 || parent.Rhs[0] != e {
+			return false
+		}
+	default:
+		return false
+	}
+	return !slices.ContainsFunc(stack, func(n ast.Node) bool {
+		decl, ok := n.(*ast.GenDecl)
+		return ok && decl.Tok == token.CONST
+	})
+}
+
+func scanWindowMarker(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+	return scanGuardNodes(fset, files, "util/modelid", func(n ast.Node, stack []ast.Node) bool {
+		e, ok := n.(ast.Expr)
+		if !ok {
+			return false
+		}
+		switch e := e.(type) {
+		case *ast.Ident:
+			// The selector expression already checks its selected identifier.
+			if sel, ok := stack[len(stack)-1].(*ast.SelectorExpr); ok && sel.Sel == e {
+				return false
+			}
+		case *ast.ParenExpr:
+			// Check the inner expression, which has the same constant value.
+			return false
+		}
+		if guardMember(guardIdent(e), info, windowMarkerOwner) == "WindowMarker" {
+			return !markerAppended(e, stack)
+		}
 		s := guardString(e, info)
 		// This existing validation message reports the marker without interpreting it.
 		if s == "model_map must be a JSON object of unique model IDs to model IDs, and no key may carry the [1m] suffix" &&
@@ -1264,7 +1284,7 @@ func TestWindowMarkerSingleOwner(t *testing.T) {
 	walkTypedPackages(t, func(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 		findings := scanWindowMarker(fset, files, pkg, info)
 		for i := range findings {
-			findings[i] += ": use modelid.TrimWindowMarker or modelid.HasWindowMarker instead of implementing marker handling here"
+			findings[i] += ": append modelid.WindowMarker with runtime concatenation, or use a util/modelid helper to interpret it"
 		}
 		return findings
 	})
@@ -1285,9 +1305,32 @@ var split = "claude-opus[" + "1m]"
 import ("strings"; "` + windowMarkerOwner + `")
 var v = "model"
 var _ = strings.TrimSuffix(v, modelid.WindowMarker)
+const m = modelid.WindowMarker; var _ = strings.TrimSuffix(v, m)
+var _ = strings.EqualFold(v[len(v)-4:], modelid.WindowMarker)
+var _ = strings.Contains(v, modelid.WindowMarker)
 var _ = v + modelid.WindowMarker
+const folded = "" + modelid.WindowMarker
+const base = "model"
+var _ = base + modelid.WindowMarker
+var _ = modelid.WindowMarker + v
+func appendAssign(s string) string { s += modelid.WindowMarker; return s }
+`)}, "pkg/dot.go": {Data: []byte(`package pkg
+import . "` + windowMarkerOwner + `"
+var _ = WindowMarker
+var _ = v + WindowMarker
 `)}}
-	if got, want := typedGuardFixture(t, fixture, imports, scanWindowMarker), []string{"pkg/model.go:4:9"}; !slices.Equal(got, want) {
+	got := typedGuardFixture(t, fixture, imports, scanWindowMarker)
+	want := []string{
+		"pkg/dot.go:3:9",
+		"pkg/model.go:4:31",
+		"pkg/model.go:5:11", "pkg/model.go:5:63",
+		"pkg/model.go:6:41",
+		"pkg/model.go:7:29",
+		"pkg/model.go:9:16", "pkg/model.go:9:21",
+		"pkg/model.go:11:9",
+		"pkg/model.go:12:9",
+	}
+	if !slices.Equal(got, want) {
 		t.Fatalf("imported marker fixture findings = %v, want %v", got, want)
 	}
 }

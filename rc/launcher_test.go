@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
 )
@@ -236,6 +237,41 @@ func TestNativeProxyStartFailureRemovesTemporaryFiles(t *testing.T) {
 		if strings.HasPrefix(entry.Name(), "route-key.") || strings.HasPrefix(entry.Name(), "proxy-ready.") {
 			t.Errorf("failed startup left %s", entry.Name())
 		}
+	}
+}
+
+func TestNativeProxyValidatesBinaryBeforeWritingKey(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, string)
+	}{
+		{"missing-audit-33", func(*testing.T, string) {}},
+		{"not-executable-audit-33", func(t *testing.T, path string) {
+			launcherWriteFile(t, path, "#!/bin/sh\nexit 0\n", PrivateFileMode)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := launcherTestSession(t)
+			s.rt.CorePath = filepath.Join(t.TempDir(), "ccmorph-core")
+			tc.setup(t, s.rt.CorePath)
+			// Creating and unlinking a temporary entry also changes the directory mtime.
+			past := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			if err := os.Chtimes(s.bridge, past, past); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := s.startProxy(t.Context(), LauncherArgs{Route: "test"}, 0, "http://127.0.0.1:1",
+				launcherEndpointKey, "", map[string]string{}, nil, nil)
+			if err == nil {
+				t.Fatal("launcher accepted an unavailable proxy binary")
+			}
+			info, err := os.Stat(s.bridge)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !info.ModTime().Equal(past) {
+				t.Fatal("unavailable proxy binary did not prevent temporary files from being created")
+			}
+		})
 	}
 }
 

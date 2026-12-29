@@ -808,10 +808,12 @@ validation had disagreed **[test]**.
 
 ### What the shim changes in an outbound request
 
-Nothing, by default. The body, `metadata` and every header — including
-`X-Claude-Code-Session-Id`, `X-Stainless-*` and the `User-Agent` — go upstream
-as the client sent them **[test]**. The one per-profile opt-in that remains core
-is identifier randomisation **[test]**:
+First-party targets keep their server tools and `cache_control` markers.
+On non-first-party model endpoints, the shim drops Anthropic server tool
+declarations and their message history by default (a profile can opt in to
+keeping Advisor). For non-Claude models, it also makes `cache_control` markers
+portable by removing Anthropic-only fields such as `ttl` and `scope`. These
+rewrites run before request hooks (see `shim/server.go`).
 
 | Profile key | Shim flag | Effect |
 |---|---|---|
@@ -1336,8 +1338,10 @@ keeps, in memory per session and agent id, the route that served the request
 that began the loop. A request whose last message is a user message holding a
 `tool_result` block continues the loop and goes to that route; anything else
 (a string or text prompt, an image, a stop-hook or resume continuation, which
-arrive as text) is a new turn: it takes the word held now and re-pins. The body
-is read for this only when the pin and the held word differ. No pin (edge
+arrive as text) is a new turn: it takes the word held now and re-pins.
+`Edge.route` calls `inferenceBody` (`agentproxy/edge.go`) to decode every routed
+inference request body before resolving the requested tier or model against
+the held word and comparing that route with the loop pin. No pin (edge
 restart, or idle past two hours) means the held word, as before. A subagent's
 loop is keyed apart from its session's, and a picked agent is bound to its pick
 for life, so neither has the exposure. Each inference turn logs `asked=` and

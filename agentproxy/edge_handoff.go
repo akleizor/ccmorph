@@ -472,19 +472,7 @@ func (h *edgeHandoff) run(e *Edge, done <-chan struct{}, stop func()) {
 		h.pollers.Add(1)
 		go func() {
 			defer h.pollers.Done()
-			t := time.NewTicker(2 * time.Second)
-			defer t.Stop()
-			for {
-				select {
-				case <-done:
-					return
-				case <-t.C:
-					if proc.Probe(e.Parent) == proc.Gone {
-						stop()
-						return
-					}
-				}
-			}
+			proc.WatchParent(e.Parent, e.ParentStarted, ProcStarted, 2*time.Second, done, stop)
 		}()
 	}
 }

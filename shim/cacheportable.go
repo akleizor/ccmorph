@@ -12,7 +12,7 @@ import (
 // DeepSeek, Qwen, ...) have no 5m-vs-1h write tier and must receive portable
 // markers so 5m forks and 1h main turns do not split the cache prefix (#1961).
 func isAnthropicCacheTierModel(model string) bool {
-	base := strings.ToLower(modelid.TrimWindowMarker(strings.TrimSpace(model)))
+	base := modelid.TierWord(strings.TrimSpace(model))
 	if i := strings.LastIndex(base, "/"); i >= 0 {
 		base = base[i+1:]
 	}

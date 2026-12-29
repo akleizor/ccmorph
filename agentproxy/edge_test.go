@@ -2,7 +2,6 @@ package agentproxy
 
 import (
 	"encoding/json"
-	"github.com/akleizor/ccmorph/netroute"
 	"net"
 	"net/http/httptest"
 	"net/url"
@@ -11,7 +10,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/akleizor/ccmorph/netroute"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // proxyOf is the proxy of edge `parent` (whose start is `started`) over a fresh bridge dir.
@@ -145,6 +148,41 @@ func TestAHandoffIsReadOnceAndKeptThereafter(t *testing.T) {
 	none(t, bridge, "taken.*")
 	if again, _ := e.handoffs.endpoint(e, "gw"); again.upstream != ep.upstream {
 		t.Fatal("a later turn lost it") // brought up once; every turn follows
+	}
+}
+
+func TestEdgeParentWatchStopsOnUnknownOrReusedPID(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		pid   int
+		stale bool
+	}{
+		{"inaccessible PID 1", 1, false},
+		{"reused PID", os.Getpid(), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var started string
+			if tc.stale {
+				// The token must be rejected whether the current start is readable or not.
+				current, _ := ProcStarted(tc.pid)
+				started = current + "-stale"
+			} else if proc.Probe(tc.pid) == proc.Alive {
+				t.Skip("PID 1 is signalable in this environment")
+			}
+			synctest.Test(t, func(t *testing.T) {
+				e := NewEdge(&Edge{Parent: tc.pid, ParentStarted: started})
+				done, stopped := make(chan struct{}), make(chan struct{})
+				defer e.Stop()
+				defer close(done)
+				e.Run(done, func() { close(stopped) })
+				synctest.Wait()
+				select {
+				case <-stopped:
+				default:
+					t.Fatal("edge did not request shutdown on the first parent check")
+				}
+			})
+		})
 	}
 }
 

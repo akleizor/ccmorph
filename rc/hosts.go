@@ -142,6 +142,7 @@ type hostsSupervisor struct {
 	publish         bool
 	sweepAt         time.Time
 	asked, baseline string
+	baselinePending bool
 	applied         Optional[string]
 	move            inferenceMove
 }
@@ -204,9 +205,11 @@ func (s *hostsSupervisor) reloadConfig(ctx context.Context) {
 		return
 	}
 	if s.asked != snap.Inference {
-		s.baseline = ReadInference(InferencePath(s.bridge))
-		if s.move.proc != nil && s.move.rehand == "" {
+		s.baselinePending = s.move.proc != nil && s.move.rehand == ""
+		if s.baselinePending {
 			s.move.proc.signal(syscall.SIGTERM)
+		} else {
+			s.baseline = ReadInference(InferencePath(s.bridge))
 		}
 		s.move.applyRetry = managedRC{}
 	}
@@ -220,10 +223,12 @@ func (s *hostsSupervisor) reconcileEdges(now time.Time) (map[string]*managedRC, 
 		for _, tier := range slices.Sorted(maps.Keys(s.snapshot.Tiers[route])) {
 			args = append(args, "--tier", tier+"="+s.snapshot.Tiers[route][tier])
 		}
+		// Route stamps are best-effort change markers, not desired-state input.
+		stamp, _ := MtimeOf(newLogicalPath(s.rt.StateRoot()).join(route + ".conf").String())
 		edgeWant[route] = &managedRC{
 			args:  args,
 			log:   newLogicalPath(s.rt.LogRoot()).join("edge-" + agentproxy.EdgeName(route) + ".log").String(),
-			stamp: MtimeOf(newLogicalPath(s.rt.StateRoot()).join(route + ".conf").String()),
+			stamp: stamp,
 		}
 	}
 	s.reconcile(now, s.edges, edgeWant)
@@ -474,6 +479,12 @@ func (s *hostsSupervisor) tendInference(now time.Time, ready map[string]EdgeReco
 		return
 	}
 	word := ReadInference(InferencePath(s.bridge))
+	if s.baselinePending {
+		// The superseded switch may have landed despite TERM. Its result is
+		// the new baseline, not a later manual switch or a failure of this edit.
+		s.baseline, s.baselinePending = word, false
+		s.move.applyRetry = managedRC{}
+	}
 	applying := !s.applied.Set || s.asked != s.applied.Value
 	if applying && !s.move.applyRetry.next.After(now) {
 		if target := s.applyInferenceTarget(word, ready); target != "" {

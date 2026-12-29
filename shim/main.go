@@ -276,20 +276,6 @@ func watchShimParent(ctx context.Context, parentPID []string) <-chan struct{} {
 	parentGone := make(chan struct{})
 	// Die with the launcher even under SIGKILL, which no in-process cleanup can cover.
 	watched, _ := strconv.Atoi(parentPID[0])
-	go func() {
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if proc.Probe(watched) != proc.Alive {
-					close(parentGone)
-					return
-				}
-			}
-		}
-	}()
+	go proc.WatchParent(watched, "", nil, 2*time.Second, ctx.Done(), func() { close(parentGone) })
 	return parentGone
 }

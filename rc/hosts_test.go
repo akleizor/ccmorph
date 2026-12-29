@@ -307,6 +307,43 @@ func TestHostsInferenceReloadKeepsRehandRunning(t *testing.T) {
 	}
 }
 
+func TestHostsInferenceReloadAfterSignaledSwitchLands(t *testing.T) {
+	x := launcherTestSession(t)
+	t.Setenv("TEST_XPROF_LANDS_ON_TERM", "1")
+	t.Setenv("CCMORPH_NATIVE_TEST_BIN", x.rt.CorePath)
+	x.rt.CorePath = writeAdapterTestCore(t, `exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"`)
+	config := x.rt.ConfigPath()
+	now := time.Now()
+	writeFileWithMtime(t, config, []byte("inference=xprof\n"), now)
+	s := newHostsSupervisor(x.rt, config)
+	t.Cleanup(s.shutdown)
+	word := InferencePath(s.bridge)
+	ready := map[string]EdgeRecord{"shared": {}}
+	s.reloadConfig(t.Context())
+	s.tendInference(now, ready)
+	old := s.move.proc
+	if old == nil {
+		t.Fatal("initial reload did not start xprof")
+	}
+	waitHostsLog(t, old.log, "waiting for TERM before landing xprof")
+
+	writeFileWithMtime(t, config, []byte("inference=yprof\n"), now.Add(time.Minute))
+	s.reloadConfig(t.Context())
+	awaitManaged(t, old)
+	if got := ReadInference(word); got != "xprof" || old.err != nil {
+		t.Fatalf("signaled switch landed %q, error %v; want xprof and success", got, old.err)
+	}
+	s.tendInference(now, ready)
+	if s.applied == Some("yprof") || s.move.proc == nil || s.move.proc.args[1] != "yprof" {
+		t.Fatalf("with xprof live, applied=%v, move=%v; want yprof to start, not already be applied", s.applied, s.move.proc != nil)
+	}
+	awaitManaged(t, s.move.proc)
+	s.tendInference(now, ready)
+	if got := ReadInference(word); got != "yprof" || s.applied != Some("yprof") {
+		t.Fatalf("inference=%q, applied=%v; want yprof live and applied", got, s.applied)
+	}
+}
+
 func TestHostsMainSignal(t *testing.T) {
 	var helpOut bytes.Buffer
 	if code := HostsMain([]string{"--help"}, "", &helpOut, io.Discard); code != 0 || !strings.Contains(helpOut.String(), "usage: ccmorph-rc-hosts") {
@@ -432,6 +469,10 @@ func TestNativeHostsChild(t *testing.T) {
 	signal.Notify(signals, syscall.SIGTERM)
 	defer signal.Stop(signals)
 	if slices.Contains(args, "--switch") {
+		if args[1] == "xprof" && os.Getenv("TEST_XPROF_LANDS_ON_TERM") == "1" {
+			fmt.Fprintln(os.Stdout, "waiting for TERM before landing xprof")
+			<-signals
+		}
 		_, edge := agentproxy.SwitchEdge(paths.Edges)
 		if edge != nil {
 			pid, started := int(edge["pid"].(float64)), edge["started"].(string)

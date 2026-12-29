@@ -182,6 +182,7 @@ func TestGatewayClaudeModelsKeepCacheMarkersUnchanged(t *testing.T) {
 		"anthropic/claude-haiku-5-5",
 		"claude-3-5-sonnet-20241022",
 		"opus",
+		"  vendor/OPUS[1M]  ",
 	} {
 		t.Run(model, func(t *testing.T) {
 			body := strings.Replace(mainTurnBody, `"model":"m"`, `"model":"`+model+`"`, 1)
