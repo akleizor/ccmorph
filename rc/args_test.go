@@ -52,7 +52,7 @@ func TestArgsLauncherGrammar(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseLauncherArgs: %v", err)
 		}
-		want := LauncherArgs{Route: "route-a", RouteSet: true}
+		want := LauncherArgs{Route: "route-a"}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
@@ -66,7 +66,7 @@ func TestArgsLauncherGrammar(t *testing.T) {
 			t.Fatalf("ParseLauncherArgs: %v", err)
 		}
 		want := LauncherArgs{
-			Route: "route-a", RouteSet: true, Account: "acct", AccountSet: true,
+			Route: "route-a", Account: "acct", AccountSet: true,
 			Debug: true, RouteModels: true, Tiers: []string{"opus=claude-opus"},
 			Edge: true, Switch: true, Rehand: true,
 		}
@@ -78,7 +78,7 @@ func TestArgsLauncherGrammar(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseLauncherArgs probe: %v", err)
 		}
-		want = LauncherArgs{Route: "route-b", RouteSet: true, Probe: true}
+		want = LauncherArgs{Route: "route-b", Probe: true}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("probe got %+v, want %+v", got, want)
 		}
@@ -89,7 +89,7 @@ func TestArgsLauncherGrammar(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseLauncherArgs: %v", err)
 		}
-		want := LauncherArgs{Route: "route-c", RouteSet: true, Switch: true, Session: "cse_123", SessionSet: true}
+		want := LauncherArgs{Route: "route-c", Switch: true, Session: "cse_123", SessionSet: true}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
@@ -112,7 +112,7 @@ func TestArgsLauncherGrammar(t *testing.T) {
 			t.Fatalf("ParseLauncherArgs: %v", err)
 		}
 		want := LauncherArgs{
-			Route: "route", RouteSet: true, Account: "acct", AccountSet: true,
+			Route: "route", Account: "acct", AccountSet: true,
 			Debug: true, RouteModels: true, Switch: true, Probe: true,
 		}
 		if !reflect.DeepEqual(got, want) {
@@ -125,7 +125,7 @@ func TestArgsLauncherGrammar(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseLauncherArgs negative: %v", err)
 		}
-		want := LauncherArgs{Route: "-5", RouteSet: true, Account: "-5", AccountSet: true}
+		want := LauncherArgs{Route: "-5", Account: "-5", AccountSet: true}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("negative got %+v, want %+v", got, want)
 		}
@@ -137,7 +137,7 @@ func TestArgsLauncherGrammar(t *testing.T) {
 			t.Fatalf("ParseLauncherArgs: %v", err)
 		}
 		want := LauncherArgs{
-			Route: "route", RouteSet: true, Switch: true,
+			Route: "route", Switch: true,
 			Passthrough: []string{"--help", "--bogus", "x", "--", "y"},
 		}
 		if !reflect.DeepEqual(got, want) {
@@ -162,6 +162,7 @@ func TestArgsLauncherGrammar(t *testing.T) {
 		}{
 			{[]string{}, "the route profile is required"},
 			{[]string{""}, "the route profile is required"},
+			{[]string{"", "route"}, "unrecognized arguments: route"},
 			{[]string{"--", "--help"}, "the route profile is required"},
 			{[]string{"--bogus", "val"}, "unrecognized arguments: --bogus"},
 			{[]string{"route1", "--bogus", "route2"}, "unrecognized arguments: --bogus route2"},
@@ -326,10 +327,10 @@ func TestArgsHostsGrammar(t *testing.T) {
 			want HostsArgs
 		}{
 			{[]string{}, HostsArgs{}},
-			{[]string{"--config", "/tmp/hosts"}, HostsArgs{Config: "/tmp/hosts", ConfigSet: true}},
-			{[]string{"--config=/tmp/hosts"}, HostsArgs{Config: "/tmp/hosts", ConfigSet: true}},
-			{[]string{"--co", "/tmp/hosts"}, HostsArgs{Config: "/tmp/hosts", ConfigSet: true}},
-			{[]string{"--config", "a", "--config", "b"}, HostsArgs{Config: "b", ConfigSet: true}},
+			{[]string{"--config", "/tmp/hosts"}, HostsArgs{Config: "/tmp/hosts"}},
+			{[]string{"--config=/tmp/hosts"}, HostsArgs{Config: "/tmp/hosts"}},
+			{[]string{"--co", "/tmp/hosts"}, HostsArgs{Config: "/tmp/hosts"}},
+			{[]string{"--config", "a", "--config", "b"}, HostsArgs{Config: "b"}},
 		}
 		for _, tc := range cases {
 			got, err := ParseHostsArgs(tc.argv)

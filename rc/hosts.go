@@ -160,12 +160,12 @@ type inferenceMove struct {
 }
 
 func newHostsSupervisor(rt *Runtime, config string) *hostsSupervisor {
-	s := &hostsSupervisor{rt: rt, bridge: filepath.Dir(rt.EdgesRoot()), edges: map[string]*managedRC{}, hosts: map[string]*managedRC{}}
+	s := &hostsSupervisor{rt: rt, bridge: agentproxy.BridgeDir(rt.StateRoot()), edges: map[string]*managedRC{}, hosts: map[string]*managedRC{}}
 	env := NewEnvSession(rt)
 	env.Log = func(msg string) { s.logf("%s", msg) }
 	s.reload = NewConfigReloader(config, rt.StateRoot(), env, s.logf)
 	s.reload.Now = rt.Now
-	if b, err := ReadRecordBytes(filepath.Join(s.bridge, "inference-wanted"), MaxRecordBytes); err == nil {
+	if b, err := ReadRecordBytes(s.inferenceWantedPath(), MaxRecordBytes); err == nil {
 		s.applied = Some(strings.TrimSpace(string(b)))
 		// Compare the first config load with the last handled request so an
 		// inference= removal while stopped goes through the normal edit path.
@@ -215,7 +215,7 @@ func (s *hostsSupervisor) reloadConfig(ctx context.Context) {
 		if s.baselinePending {
 			s.move.proc.signal(syscall.SIGTERM)
 		} else {
-			s.baseline = ReadInference(InferencePath(s.bridge))
+			s.baseline = ReadInference(agentproxy.InferencePath(s.bridge))
 		}
 		s.move.applyRetry = managedRC{}
 	}
@@ -357,7 +357,7 @@ func (s *hostsSupervisor) adopt(now time.Time, m *managedRC, route string, edge 
 	for k, v := range s.snapshot.Tiers[route] {
 		expected[k] = modelid.TrimWindowMarker(v)
 	}
-	if !maps.Equal(expected, edge.Tiers.Value) || !maps.Equal(s.snapshot.ModelMaps[route], edge.ModelMap.Value) || edge.CA.Value != filepath.Join(s.bridge, "edge-ca", "ca.pem") {
+	if !maps.Equal(expected, edge.Tiers.Value) || !maps.Equal(s.snapshot.ModelMaps[route], edge.ModelMap.Value) || edge.CA.Value != agentproxy.BridgeCAPath(s.bridge) {
 		m.signal(syscall.SIGTERM)
 		m.stopAt = now.Add(hostGrace)
 	}
@@ -424,7 +424,7 @@ func (s *hostsSupervisor) applyInferenceTarget(word string, ready map[string]Edg
 
 func (s *hostsSupervisor) inferenceWords(shared string) []string {
 	words := []string{shared}
-	sessions := filepath.Join(s.bridge, "sessions")
+	sessions := agentproxy.SessionsDir(s.bridge)
 	entries, err := os.ReadDir(sessions)
 	if err != nil {
 		return words
@@ -498,7 +498,7 @@ func (s *hostsSupervisor) tendInference(now time.Time, ready map[string]EdgeReco
 	if s.collectMove(now) {
 		return
 	}
-	word := ReadInference(InferencePath(s.bridge))
+	word := ReadInference(agentproxy.InferencePath(s.bridge))
 	if s.baselinePending {
 		// The superseded switch may have landed despite TERM. Its result is
 		// the new baseline, not a later manual switch or a failure of this edit.
@@ -535,15 +535,19 @@ func (s *hostsSupervisor) recordAsk(target string) {
 	if target != s.asked && !(target == wordRoute && s.asked == "") {
 		return
 	}
-	if err := WriteInference(s.asked, filepath.Join(s.bridge, "inference-wanted")); err != nil {
+	if err := WriteInference(s.asked, s.inferenceWantedPath()); err != nil {
 		s.logf("record inference: %v", err)
 		return
 	}
 	s.applied = Some(s.asked)
 }
 
+func (s *hostsSupervisor) inferenceWantedPath() string {
+	return filepath.Join(s.bridge, "inference-wanted")
+}
+
 func (s *hostsSupervisor) hostedPath() string {
-	return filepath.Join(s.bridge, "hosted.json")
+	return agentproxy.HostedPath(s.bridge)
 }
 
 func (s *hostsSupervisor) hostedRecord() HostedRecord {

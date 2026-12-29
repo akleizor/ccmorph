@@ -156,7 +156,7 @@ func ResolveState(getenv func(string) string) (StatePaths, error) {
 	bridge := agentproxy.BridgeDir(root)
 	return StatePaths{
 		StateRoot: root,
-		Edges:     filepath.Join(bridge, "edges"),
+		Edges:     agentproxy.EdgesDir(bridge),
 		Logs:      filepath.Join(bridge, "logs"),
 		Config:    filepath.Join(root, "rc-hosts"),
 	}, nil

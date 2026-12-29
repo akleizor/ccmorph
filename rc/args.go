@@ -140,8 +140,8 @@ func (h *HelpRequested) WriteTo(w io.Writer) (int64, error) {
 }
 
 // DiagnosticError is a one-shot human-facing refusal: exit status 1 with one
-// "<program>: <message>" line on stderr and no usage block. The account
-// refusal and the --unswitch session-id refusal use it.
+// "<program>: <message>" line on stderr and no usage block. It reports account
+// selection refusals, invalid --unswitch session IDs, and missing provider endpoints.
 type DiagnosticError struct {
 	Program string
 	Message string
@@ -163,13 +163,12 @@ func (e *DiagnosticError) WriteTo(w io.Writer) (int64, error) {
 	return int64(n), err
 }
 
-// LauncherArgs is the parsed ccmorph-rc command line. RouteSet, SessionSet,
+// LauncherArgs is the parsed ccmorph-rc command line. SessionSet,
 // UnswitchSet, and AccountSet distinguish omitted arguments from explicitly
 // empty values, which validation rejects.
 // Passthrough holds the arguments after the first "--" verbatim.
 type LauncherArgs struct {
 	Route       string
-	RouteSet    bool
 	Account     string
 	AccountSet  bool
 	Debug       bool
@@ -193,8 +192,7 @@ type launcherUnswitch struct {
 
 // HostsArgs is the parsed ccmorph-rc-hosts command line.
 type HostsArgs struct {
-	Config    string
-	ConfigSet bool
+	Config string
 }
 
 type optionSpec struct {
@@ -327,7 +325,7 @@ func (a *LauncherArgs) validate() error {
 	if a.unswitch.UnswitchSet {
 		return ValidateSessionID(a.unswitch.Unswitch)
 	}
-	if !a.RouteSet || a.Route == "" {
+	if a.Route == "" {
 		return &UsageError{Program: ProgramLauncher, Message: "the route profile is required"}
 	}
 	if a.Session != "" && !a.Switch {
@@ -351,6 +349,7 @@ func ParseLauncherArgs(argv []string) (LauncherArgs, error) {
 	args := LauncherArgs{Passthrough: passthrough}
 	specs := launcherOptions()
 	var extras []string
+	var routeSeen bool // An empty positional argument still occupies the route slot.
 	for i := 0; i < len(raw); i++ {
 		arg := raw[i]
 		if strings.HasPrefix(arg, "--") {
@@ -359,8 +358,8 @@ func ParseLauncherArgs(argv []string) (LauncherArgs, error) {
 				return LauncherArgs{}, err
 			}
 			if spec.name == "" {
-				if strings.Contains(arg, " ") && !args.RouteSet {
-					args.Route, args.RouteSet = arg, true
+				if strings.Contains(arg, " ") && !routeSeen {
+					args.Route, routeSeen = arg, true
 				} else {
 					extras = append(extras, arg)
 				}
@@ -373,11 +372,11 @@ func ParseLauncherArgs(argv []string) (LauncherArgs, error) {
 		if handled, err := parseShortHelp(ProgramLauncher, arg); handled {
 			return LauncherArgs{}, err
 		}
-		if optionLikeShort(ProgramLauncher, arg, specs) || args.RouteSet {
+		if optionLikeShort(ProgramLauncher, arg, specs) || routeSeen {
 			extras = append(extras, arg)
 			continue
 		}
-		args.Route, args.RouteSet = arg, true
+		args.Route, routeSeen = arg, true
 	}
 	if len(extras) > 0 {
 		return LauncherArgs{}, &UsageError{Program: ProgramLauncher,
@@ -556,10 +555,10 @@ func ParseHostsArgs(argv []string) (HostsArgs, error) {
 				continue
 			}
 			i = nextIdx
-			args.Config, args.ConfigSet = value, true
-			if args.ConfigSet && args.Config == "" {
+			if value == "" {
 				return HostsArgs{}, &UsageError{Program: ProgramHosts, Message: "--config requires a file path"}
 			}
+			args.Config = value
 			if strings.HasPrefix(value, "-") {
 				return HostsArgs{}, &UsageError{Program: ProgramHosts,
 					Message: fmt.Sprintf("argument --config: %s is a flag, not a path", value)}

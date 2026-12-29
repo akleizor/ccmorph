@@ -1530,8 +1530,8 @@ func TestUninstallGuardSeamFiltersCandidates(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !uninstallRepairPlugins(ctx) {
-					t.Fatal("uninstallRepairPlugins returned false")
+				if failed := uninstallRepairPlugins(ctx); failed != "" {
+					t.Fatalf("uninstallRepairPlugins failed on %q", failed)
 				}
 				if got := readInstallFile(t, filepath.Join(np, "installed_plugins.json")); !strings.Contains(got, want) {
 					t.Fatalf("native installed_plugins.json was not repaired (want %q):\n%s", want, got)
@@ -1539,34 +1539,133 @@ func TestUninstallGuardSeamFiltersCandidates(t *testing.T) {
 			})
 		}
 
-		// R-B: a failed plugin index repair must abort uninstall before removing
-		// the command or printing an rm -rf that would leave native plugins broken.
+		// R1: a non-executable core (0644) must still repair the plugin index.
+		t.Run("non-executable core still repairs plugin index", func(t *testing.T) {
+			f := setup(t)
+			np := filepath.Join(f.home, ".claude", "plugins")
+			uninstallGuardMkdir(t, filepath.Join(np, "cache", "p"), filepath.Join(f.config, "libexec"))
+			writeInstallFile(t, filepath.Join(f.config, "libexec", "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o644)
+			stale := filepath.Join(f.config, "profiles", "work", "plugins", "cache", "p")
+			writeInstallFile(t, filepath.Join(np, "installed_plugins.json"), `{"plugins":{"k":[{"installPath":"`+stale+`"}]}}`+"\n", 0o600)
+			t.Setenv("CCMORPH_HOME", "")
+			t.Setenv("CCMORPH_STATE_DIR", "")
+			ctx, err := resolveUninstallContext(installArgs{osName: "Linux"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if failed := uninstallRepairPlugins(ctx); failed != "" {
+				t.Fatalf("uninstallRepairPlugins failed on %q", failed)
+			}
+			want := filepath.Join(np, "cache", "p")
+			if got := readInstallFile(t, filepath.Join(np, "installed_plugins.json")); !strings.Contains(got, want) {
+				t.Fatalf("native installed_plugins.json was not repaired (want %q):\n%s", want, got)
+			}
+		})
+
+		// R3: a symlinked installed_plugins.json must keep the symlink intact and repair its target.
+		t.Run("symlinked plugin index preserves symlink and repairs target", func(t *testing.T) {
+			f := setup(t)
+			np := filepath.Join(f.home, ".claude", "plugins")
+			uninstallGuardMkdir(t, filepath.Join(np, "cache", "p"), filepath.Join(f.config, "libexec"))
+			writeInstallFile(t, filepath.Join(f.config, "libexec", "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o755)
+			realIndex := filepath.Join(f.base, "real-installed-plugins.json")
+			stale := filepath.Join(f.config, "profiles", "work", "plugins", "cache", "p")
+			writeInstallFile(t, realIndex, `{"plugins":{"k":[{"installPath":"`+stale+`"}]}}`+"\n", 0o600)
+			linkPath := filepath.Join(np, "installed_plugins.json")
+			uninstallGuardSymlink(t, realIndex, linkPath)
+			t.Setenv("CCMORPH_HOME", "")
+			t.Setenv("CCMORPH_STATE_DIR", "")
+			ctx, err := resolveUninstallContext(installArgs{osName: "Linux"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if failed := uninstallRepairPlugins(ctx); failed != "" {
+				t.Fatalf("uninstallRepairPlugins failed on %q", failed)
+			}
+			if !paths.IsSymlink(linkPath) {
+				t.Fatal("installed_plugins.json symlink was replaced by a regular file")
+			}
+			want := filepath.Join(np, "cache", "p")
+			if got := readInstallFile(t, realIndex); !strings.Contains(got, want) {
+				t.Fatalf("symlink target was not repaired (want %q):\n%s", want, got)
+			}
+		})
+
+		// R1/R2: malformed or unreadable plugin indexes abort uninstall before removing
+		// anything and report the exact failing plugins directory.
+		t.Run("malformed plugin index aborts uninstall before rm", func(t *testing.T) {
+			f := setup(t)
+			np := filepath.Join(f.home, ".claude", "plugins")
+			uninstallGuardMkdir(t, np, filepath.Join(f.config, "libexec"), f.bin)
+			writeInstallFile(t, filepath.Join(f.config, "libexec", "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o755)
+			writeInstallFile(t, filepath.Join(f.bin, "ccmorph"), "#!/bin/sh\nexit 0\n", 0o755)
+			writeInstallFile(t, filepath.Join(np, "installed_plugins.json"), `{"plugins":`, 0o600)
+			t.Setenv("CCMORPH_HOME", "")
+			t.Setenv("CCMORPH_STATE_DIR", "")
+			var out, errOut bytes.Buffer
+			if code := runUninstall(installArgs{osName: "Linux"}, &out, &errOut, guardUninstallPlan); code == 0 {
+				t.Fatalf("expected non-zero exit on malformed index; stdout=%q", out.String())
+			}
+			if strings.Contains(out.String(), "rm -rf") || !paths.Exists(filepath.Join(f.bin, "ccmorph")) {
+				t.Fatalf("uninstall proceeded despite malformed plugin index: stdout=%q", out.String())
+			}
+		})
+
 		if os.Geteuid() != 0 {
-			t.Run("failed plugin repair aborts uninstall before rm", func(t *testing.T) {
-				f := setup(t)
-				np := filepath.Join(f.home, ".claude", "plugins")
-				uninstallGuardMkdir(t, filepath.Join(np, "cache", "p"), filepath.Join(f.config, "libexec"), f.bin)
-				writeInstallFile(t, filepath.Join(f.config, "libexec", "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o755)
-				writeInstallFile(t, filepath.Join(f.bin, "ccmorph"), "#!/bin/sh\nexit 0\n", 0o755)
-				stale := filepath.Join(f.config, "profiles", "work", "plugins", "cache", "p")
-				writeInstallFile(t, filepath.Join(np, "installed_plugins.json"), `{"plugins":{"k":[{"installPath":"`+stale+`"}]}}`+"\n", 0o600)
-				if err := os.Chmod(np, 0o500); err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = os.Chmod(np, 0o700) })
-				t.Setenv("CCMORPH_HOME", "")
-				t.Setenv("CCMORPH_STATE_DIR", "")
-				var out, errOut bytes.Buffer
-				if code := runUninstall(installArgs{osName: "Linux"}, &out, &errOut, guardUninstallPlan); code == 0 {
-					t.Fatalf("expected non-zero exit when plugin index repair fails; stdout=%q", out.String())
-				}
-				if strings.Contains(out.String(), "rm -rf") || strings.Contains(out.String(), "keep working in claude") {
-					t.Fatalf("uninstall printed rm or plugin promise after failed repair:\n%s", out.String())
-				}
-				if !paths.Exists(filepath.Join(f.bin, "ccmorph")) {
-					t.Fatal("command link was removed despite failed plugin repair")
-				}
-			})
+			for _, tc := range []struct {
+				name       string
+				useBox     bool
+				chmodIndex bool
+				mode       os.FileMode
+			}{
+				{"read-only plugins dir", false, false, 0o500},
+				{"unreadable plugins dir", false, false, 0o000},
+				{"unreadable index file", false, true, 0o000},
+				{"CCMORPH_HOME reports failing native plugins dir", true, false, 0o500},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					f := setup(t)
+					np := filepath.Join(f.home, ".claude", "plugins")
+					uninstallGuardMkdir(t, filepath.Join(np, "cache", "p"), filepath.Join(f.config, "libexec"), f.bin)
+					writeInstallFile(t, filepath.Join(f.config, "libexec", "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o755)
+					writeInstallFile(t, filepath.Join(f.bin, "ccmorph"), "#!/bin/sh\nexit 0\n", 0o755)
+					staleRoot := f.config
+					if tc.useBox {
+						box := filepath.Join(f.base, "box")
+						uninstallGuardMkdir(t, filepath.Join(box, "config", "libexec"), filepath.Join(box, "claude", "plugins"))
+						writeInstallFile(t, filepath.Join(box, "config", "libexec", "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o755)
+						staleRoot = filepath.Join(box, "config")
+						t.Setenv("CCMORPH_HOME", box)
+					} else {
+						t.Setenv("CCMORPH_HOME", "")
+					}
+					t.Setenv("CCMORPH_STATE_DIR", "")
+					indexPath := filepath.Join(np, "installed_plugins.json")
+					stale := filepath.Join(staleRoot, "profiles", "work", "plugins", "cache", "p")
+					writeInstallFile(t, indexPath, `{"plugins":{"k":[{"installPath":"`+stale+`"}]}}`+"\n", 0o600)
+					target, restore := np, os.FileMode(0o700)
+					if tc.chmodIndex {
+						target, restore = indexPath, os.FileMode(0o600)
+					}
+					if err := os.Chmod(target, tc.mode); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = os.Chmod(target, restore) })
+					var out, errOut bytes.Buffer
+					if code := runUninstall(installArgs{osName: "Linux"}, &out, &errOut, guardUninstallPlan); code == 0 {
+						t.Fatalf("expected non-zero exit when plugin index repair fails; stdout=%q", out.String())
+					}
+					if !strings.Contains(errOut.String(), np) {
+						t.Fatalf("stderr did not name failing plugins dir %q:\n%s", np, errOut.String())
+					}
+					if strings.Contains(out.String(), "rm -rf") || strings.Contains(out.String(), "keep working in claude") {
+						t.Fatalf("uninstall printed rm or plugin promise after failed repair:\n%s", out.String())
+					}
+					if !paths.Exists(filepath.Join(f.bin, "ccmorph")) {
+						t.Fatal("command link was removed despite failed plugin repair")
+					}
+				})
+			}
 		}
 	})
 }

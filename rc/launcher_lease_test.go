@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/util/daemonclient"
+
+	"github.com/akleizor/ccmorph/agentproxy"
 )
 
 func shortLauncherSession(t *testing.T) *launcherSession {
@@ -35,7 +37,7 @@ func shortLauncherSession(t *testing.T) *launcherSession {
 		t.Fatal(err)
 	}
 	env := NewEnvSession(rt)
-	bridge := filepath.Dir(rt.EdgesRoot())
+	bridge := agentproxy.BridgeDir(rt.StateRoot())
 	if err := os.MkdirAll(bridge, PrivateDirMode); err != nil {
 		t.Fatal(err)
 	}
@@ -437,7 +439,7 @@ func TestSweepOrphansAndCommitSwitchCancelOnHeldSwitchLock(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() {
-			done <- s.commitSwitch(ctx, LauncherArgs{Route: "acct"}, "acct", InferencePath(s.bridge), "account", nil, nil, switchHandoffs{})
+			done <- s.commitSwitch(ctx, LauncherArgs{Route: "acct"}, "acct", agentproxy.InferencePath(s.bridge), "account", nil, nil, switchHandoffs{})
 		}()
 		time.Sleep(40 * time.Millisecond)
 		cancel()

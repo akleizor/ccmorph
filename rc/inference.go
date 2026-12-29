@@ -8,19 +8,13 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// InferencePath returns the shared switch-word file under bridge without
-// lexically collapsing ".." components before symlink resolution.
-func InferencePath(bridge string) string {
-	return filepath.Join(paths.AnchorPath(bridge), "inference")
-}
-
 // SessionInferencePath returns the per-session switch-word file under
 // bridge/sessions/<session> after validating session with ValidateSessionID.
 func SessionInferencePath(bridge, session string) (string, error) {
 	if err := ValidateSessionID(session); err != nil {
 		return "", err
 	}
-	return filepath.Join(paths.AnchorPath(bridge), "sessions", session), nil
+	return filepath.Join(agentproxy.SessionsDir(paths.AnchorPath(bridge)), session), nil
 }
 
 // SwitchLockPath returns the interprocess handoff/switch lock file under bridge.

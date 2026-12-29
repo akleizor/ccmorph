@@ -10,7 +10,6 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -78,7 +77,7 @@ func hostedSupervisorRuns(s *hostedSupervisor) bool {
 // record written before the stamp existed keeps the behavior it had: nobody's
 // doctor goes quiet merely because their supervisor has not restarted yet.
 func (flow *doctorRunner) doctorRemoteControl(name string, f map[string]string) {
-	raw, err := paths.ReadRegularFile(filepath.Join(agentproxy.BridgeDir(flow.env.dir), "hosted.json"))
+	raw, err := paths.ReadRegularFile(agentproxy.HostedPath(agentproxy.BridgeDir(flow.env.dir)))
 	if err != nil {
 		return // nothing published (no supervisor ran, or it stopped cleanly), or no regular file: no row, no waiting
 	}
@@ -155,7 +154,7 @@ func (flow *doctorRunner) readHostedEdge(name string) (served map[string]string,
 	// Read through the store's nonblocking regular-file reader: a FIFO left
 	// under either name must not hold doctor's verdict (the #654 rule).
 	served = map[string]string{}
-	if b, err := paths.ReadRegularFile(filepath.Join(agentproxy.BridgeDir(l.dir), "edges", name+".json")); err == nil {
+	if b, err := paths.ReadRegularFile(agentproxy.EdgeRecordPath(agentproxy.EdgesDir(agentproxy.BridgeDir(l.dir)), name)); err == nil {
 		var rec map[string]any
 		if json.Unmarshal(b, &rec) == nil {
 			if r, named := rec["route"].(string); !named || r == name {

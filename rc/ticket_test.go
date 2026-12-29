@@ -9,12 +9,14 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/agentproxy"
 )
 
 func TestTicketOrderAndOvertaken(t *testing.T) {
 	ctx := context.Background()
 	bridge := filepath.Join(t.TempDir(), "bridge")
-	word := InferencePath(bridge)
+	word := agentproxy.InferencePath(bridge)
 
 	t1, err := TakeTicket(ctx, word)
 	if err != nil || t1 != 1 {
@@ -121,7 +123,7 @@ func TestTicketSymlinkDotDotParentWritesInLockedDir(t *testing.T) {
 
 func TestTicketConcurrentTakeAndLand(t *testing.T) {
 	ctx := context.Background()
-	word := InferencePath(filepath.Join(t.TempDir(), "bridge"))
+	word := agentproxy.InferencePath(filepath.Join(t.TempDir(), "bridge"))
 
 	const n = 24
 	tickets := make(chan int, n)
@@ -260,7 +262,7 @@ func TestSwitchLockAndTicketCancelOnContext(t *testing.T) {
 	})
 
 	t.Run("TakeTicket", func(t *testing.T) {
-		word := InferencePath(bridge)
+		word := agentproxy.InferencePath(bridge)
 		lockPath, _, err := wordPaths(word)
 		if err != nil {
 			t.Fatalf("wordPaths: %v", err)

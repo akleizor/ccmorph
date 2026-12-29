@@ -297,7 +297,7 @@ func (h *edgeHandoff) take(e *Edge, profile string) {
 	if e.Inference == "" {
 		return
 	}
-	hand := filepath.Join(e.bridge(), "switch-"+profile+".json")
+	hand := SwitchPath(e.bridge(), profile)
 	taken := filepath.Join(e.bridge(), fmt.Sprintf("taken.%d.%s.%s.json", os.Getpid(), h.ownTag, profile))
 	h.takeMu.Lock()
 	defer h.takeMu.Unlock()
@@ -471,10 +471,10 @@ func (h *edgeHandoff) dropHandoff(e *Edge, profile string, entry *watchedLease, 
 // key never waits on disk for a request (one session's profile may be idle for
 // days); --switch waits for this and removes a handoff no proxy took.
 func (h *edgeHandoff) takeAll(e *Edge) {
-	files, _ := filepath.Glob(filepath.Join(paths.GlobQuote(e.bridge()), "switch-*.json"))
+	files, _ := filepath.Glob(SwitchPath(paths.GlobQuote(e.bridge()), "*"))
 	for _, f := range files {
-		name := filepath.Base(f)
-		h.take(e, name[len("switch-"):len(name)-len(".json")])
+		profile, _ := SwitchProfile(filepath.Base(f)) // the glob matched both affixes
+		h.take(e, profile)
 	}
 }
 

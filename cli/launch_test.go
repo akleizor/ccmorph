@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/akleizor/ccmorph/agentproxy"
 	"io"
 	"maps"
 	"net/http"
@@ -568,7 +569,7 @@ func TestNamedLaunchClearsEdgeMarkersWhenHostProxyReplacesLoopback(t *testing.T)
 	}
 	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1")
 	t.Setenv("CLAUDE_CODE_TETHER_LIVE", "0")
-	t.Setenv("NODE_EXTRA_CA_CERTS", filepath.Join(profiles, ".rc-bridge", "edge-ca", "ca.pem"))
+	t.Setenv("NODE_EXTRA_CA_CERTS", agentproxy.BridgeCAPath(agentproxy.BridgeDir(root)))
 	t.Setenv("HTTPS_PROXY", "http://100.100.14.24:3128")
 	t.Setenv("https_proxy", "")
 
@@ -611,7 +612,7 @@ func TestNamedLaunchLeavingEdgeAppliesHostLocalProxy(t *testing.T) {
 	}
 	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1")
 	t.Setenv("CLAUDE_CODE_TETHER_LIVE", "0")
-	t.Setenv("NODE_EXTRA_CA_CERTS", filepath.Join(profiles, ".rc-bridge", "edge-ca", "ca.pem"))
+	t.Setenv("NODE_EXTRA_CA_CERTS", agentproxy.BridgeCAPath(agentproxy.BridgeDir(root)))
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:47670")
 	t.Setenv("https_proxy", "")
 	t.Setenv("NO_PROXY", "localhost,127.0.0.1,::1")

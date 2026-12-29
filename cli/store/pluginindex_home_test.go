@@ -73,3 +73,69 @@ func TestNormalizePluginIndexHomeIsNeverTheCwd(t *testing.T) {
 		t.Fatalf("an absolute home is the caller's own:\n got %q\nwant %q", rec["foo"].InstallLocation, want)
 	}
 }
+
+func TestNormalizePluginIndexFailsClosedAndPreservesSymlink(t *testing.T) {
+	root := t.TempDir()
+	profiles := filepath.Join(root, "profiles")
+
+	t.Run("malformed json returns false", func(t *testing.T) {
+		claude := filepath.Join(root, "bad-json")
+		if err := os.MkdirAll(filepath.Join(claude, "plugins"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(claude, "plugins", "installed_plugins.json"), `{"plugins":`)
+		if NormalizePluginIndexIn(claude, profiles) {
+			t.Fatal("expected false on malformed installed_plugins.json")
+		}
+	})
+
+	t.Run("dangling symlink returns false", func(t *testing.T) {
+		claude := filepath.Join(root, "dangling")
+		if err := os.MkdirAll(filepath.Join(claude, "plugins"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(root, "missing.json"), filepath.Join(claude, "plugins", "known_marketplaces.json")); err != nil {
+			t.Fatal(err)
+		}
+		if NormalizePluginIndexIn(claude, profiles) {
+			t.Fatal("expected false on dangling symlink")
+		}
+	})
+
+	t.Run("symlinked index updates target without replacing link", func(t *testing.T) {
+		claude := filepath.Join(root, "linked")
+		plugins := filepath.Join(claude, "plugins")
+		if err := os.MkdirAll(filepath.Join(plugins, "marketplaces", "foo"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		realFile := filepath.Join(root, "dotfiles-known.json")
+		body := `{"foo":{"installLocation":"` +
+			filepath.ToSlash(filepath.Join(profiles, "p1", "plugins", "marketplaces", "foo")) + `"}}` + "\n"
+		mustWrite(t, realFile, body)
+		link := filepath.Join(plugins, "known_marketplaces.json")
+		if err := os.Symlink(realFile, link); err != nil {
+			t.Fatal(err)
+		}
+		if !NormalizePluginIndexIn(claude, profiles) {
+			t.Fatal("NormalizePluginIndexIn returned false on symlinked index")
+		}
+		fi, err := os.Lstat(link)
+		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlink was not preserved: fi=%v err=%v", fi, err)
+		}
+		b, err := os.ReadFile(realFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := filepath.ToSlash(filepath.Join(plugins, "marketplaces", "foo"))
+		if string(b) == body || !json.Valid(b) {
+			t.Fatalf("target file was not rewritten validly: %s", b)
+		}
+		var rec map[string]struct {
+			InstallLocation string `json:"installLocation"`
+		}
+		if err := json.Unmarshal(b, &rec); err != nil || rec["foo"].InstallLocation != want {
+			t.Fatalf("target installLocation = %q (err=%v), want %q", rec["foo"].InstallLocation, err, want)
+		}
+	})
+}

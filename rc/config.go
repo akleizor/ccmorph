@@ -63,11 +63,6 @@ func PermissionModes() []string {
 	return []string{"default", "acceptEdits", "auto", "bypassPermissions", "dontAsk", "plan"}
 }
 
-// ConfigLine holds a comment-stripped, whitespace-trimmed rc-hosts line (GH-847).
-type ConfigLine struct {
-	Clean string
-}
-
 // splitLines splits text on LF, CRLF, or CR without keeping a trailing empty
 // element after a final line break.
 func splitLines(s string) []string {
@@ -81,12 +76,12 @@ func splitLines(s string) []string {
 }
 
 // ConfigLines splits text into lines, strips `#` comments, and trims whitespace.
-func ConfigLines(text string) []ConfigLine {
+func ConfigLines(text string) []string {
 	raws := splitLines(text)
-	out := make([]ConfigLine, len(raws))
+	out := make([]string, len(raws))
 	for i, raw := range raws {
 		head, _, _ := strings.Cut(raw, "#")
-		out[i] = ConfigLine{Clean: strings.TrimSpace(head)}
+		out[i] = strings.TrimSpace(head)
 	}
 	return out
 }
@@ -107,8 +102,8 @@ func SettingValues(text string, id SettingID) []string {
 		return nil
 	}
 	var values []string
-	for _, cl := range ConfigLines(text) {
-		if v := SettingText(cl.Clean, prefix); v != "" {
+	for _, line := range ConfigLines(text) {
+		if v := SettingText(line, prefix); v != "" {
 			values = append(values, v)
 		}
 	}
@@ -250,8 +245,7 @@ func ParseHostsConfig(text string, logf func(string, ...any)) map[string]HostSpe
 		args     []string
 	}
 	parsed := make(map[string]pendingHost)
-	for _, cl := range ConfigLines(text) {
-		line := cl.Clean
+	for _, line := range ConfigLines(text) {
 		if line == "" {
 			continue
 		}

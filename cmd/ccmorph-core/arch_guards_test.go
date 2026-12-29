@@ -3676,15 +3676,17 @@ func bad(lookup func(string) (string, error), env map[string]string, dyn string)
 `, scanRawRootEnvReads, 7, 11, 13, 14, 15, 16, 17, 19, 20, 21, 23)
 }
 
-func markStructFields(used map[types.Object]bool, t types.Type) {
+func markStructFields(used map[types.Object]bool, t types.Type, unwrapContainer bool) {
 	if t == nil {
 		return
 	}
-	if ptr, ok := t.(*types.Pointer); ok {
-		t = ptr.Elem()
-	}
-	if sl, ok := t.(*types.Slice); ok {
-		t = sl.Elem()
+	if unwrapContainer {
+		if ptr, ok := t.(*types.Pointer); ok {
+			t = ptr.Elem()
+		}
+		if sl, ok := t.(*types.Slice); ok {
+			t = sl.Elem()
+		}
 	}
 	st, ok := t.Underlying().(*types.Struct)
 	if !ok {
@@ -3732,14 +3734,14 @@ func collectProductionUses(pkgs []typedBuildPkg) map[types.Object]bool {
 					}
 				case *ast.BinaryExpr:
 					if node.Op == token.EQL || node.Op == token.NEQ {
-						markStructFields(used, p.info.TypeOf(node.X))
-						markStructFields(used, p.info.TypeOf(node.Y))
+						markStructFields(used, p.info.TypeOf(node.X), false)
+						markStructFields(used, p.info.TypeOf(node.Y), false)
 					}
 				case *ast.CallExpr:
 					// Whole-struct reads via unsafe.Pointer(&s) (C syscall layouts),
 					// slices.Equal, or reflect.DeepEqual read every field of the struct.
 					if t := p.info.TypeOf(node); t != nil && t.String() == "unsafe.Pointer" && len(node.Args) == 1 {
-						markStructFields(used, p.info.TypeOf(node.Args[0]))
+						markStructFields(used, p.info.TypeOf(node.Args[0]), true)
 					}
 					fun := node.Fun
 					if ix, ok := fun.(*ast.IndexExpr); ok {
@@ -3752,7 +3754,7 @@ func collectProductionUses(pkgs []typedBuildPkg) map[types.Object]bool {
 							path, name := fn.Pkg().Path(), fn.Name()
 							if (path == "slices" && name == "Equal") || (path == "reflect" && name == "DeepEqual") {
 								for _, arg := range node.Args {
-									markStructFields(used, p.info.TypeOf(arg))
+									markStructFields(used, p.info.TypeOf(arg), true)
 								}
 							}
 						}
@@ -3764,7 +3766,7 @@ func collectProductionUses(pkgs []typedBuildPkg) map[types.Object]bool {
 		// Struct types used as map keys have every field read by hashing/equality.
 		for _, tv := range p.info.Types {
 			if m, ok := tv.Type.Underlying().(*types.Map); ok {
-				markStructFields(used, m.Key())
+				markStructFields(used, m.Key(), false)
 			}
 		}
 		for id, obj := range p.info.Uses {
@@ -3783,13 +3785,8 @@ func collectProductionUses(pkgs []typedBuildPkg) map[types.Object]bool {
 	return used
 }
 
-func structHasSerializationTag(st *types.Struct) bool {
-	for i := 0; i < st.NumFields(); i++ {
-		if tag := st.Tag(i); strings.Contains(tag, "json:") || strings.Contains(tag, "yaml:") {
-			return true
-		}
-	}
-	return false
+func fieldHasSerializationTag(tag *ast.BasicLit) bool {
+	return tag != nil && (strings.Contains(tag.Value, "json:") || strings.Contains(tag.Value, "yaml:"))
 }
 
 func scanUnusedProductionSymbols(pkgs []typedBuildPkg) []string {
@@ -3844,11 +3841,10 @@ func scanUnusedProductionSymbols(pkgs []typedBuildPkg) []string {
 							if !ok {
 								continue
 							}
-							st, ok := p.info.TypeOf(stAST).(*types.Struct)
-							if !ok || structHasSerializationTag(st) {
-								continue
-							}
 							for _, field := range stAST.Fields.List {
+								if fieldHasSerializationTag(field.Tag) {
+									continue
+								}
 								for _, id := range field.Names {
 									if id.Name == "_" {
 										continue
@@ -3888,18 +3884,132 @@ type S struct {
 }
 type Wire struct {
 	Serialized int `+"`json:\"serialized\"`"+`
+	HiddenDead int
 }
 func (S) Used() {}
 func (S) Error() string { return "" }
 func (S) DeadMethod() {}
-func entry() {
+func entry(p *S) {
+	if p != nil {
+		p.WriteOnlyField = 2
+	}
 	s := S{UsedField: UsedConst, WriteOnlyField: 1}
-	s.WriteOnlyField = 2
 	_ = s.UsedField
 	s.Used()
-	_ = Wire{}
+	_ = Wire{HiddenDead: 1}
 }
 `, func(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 		return scanUnusedProductionSymbols([]typedBuildPkg{{fset: fset, files: files, pkg: pkg, info: info}})
-	}, 3, 4, 7, 14)
+	}, 3, 4, 7, 11, 15)
+}
+
+const bridgeOwnerPkg = "github.com/akleizor/ccmorph/agentproxy"
+
+func isBridgeLayoutToken(v string) bool {
+	return v == ".rc-bridge" || v == "hosted.json" || v == "account-tiers.json" || v == "edge-ca" ||
+		v == "held." || v == "served." || v == "switch-" ||
+		strings.Contains(v, ".rc-bridge") || strings.HasPrefix(v, "held.") || strings.HasPrefix(v, "served.") ||
+		(strings.HasPrefix(v, "switch-") && strings.HasSuffix(v, ".json"))
+}
+
+func isBridgeSubdirArg(pkgPath, v string, args []ast.Expr) bool {
+	if v == "edges" || v == "inference" {
+		return true
+	}
+	if v != "sessions" {
+		return false
+	}
+	if pkgPath == "github.com/akleizor/ccmorph/rc" {
+		return true
+	}
+	for _, a := range args {
+		switch x := a.(type) {
+		case *ast.Ident:
+			if strings.Contains(strings.ToLower(x.Name), "bridge") {
+				return true
+			}
+		case *ast.SelectorExpr:
+			if strings.Contains(strings.ToLower(x.Sel.Name), "bridge") {
+				return true
+			}
+		case *ast.CallExpr:
+			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && strings.Contains(strings.ToLower(sel.Sel.Name), "bridge") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func scanBridgeLayoutTokens(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	if pkg.Path() == bridgeOwnerPkg || strings.Contains(pkg.Path(), "/cmd/testdata/") {
+		return nil
+	}
+	var findings []string
+	seen := map[token.Pos]bool{}
+	record := func(pos token.Pos, v string) {
+		if !seen[pos] {
+			seen[pos] = true
+			findings = append(findings, fmt.Sprintf("%s: bridge layout token %q belongs in %s", fset.PositionFor(pos, false), v, bridgeOwnerPkg))
+		}
+	}
+	for _, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+					if fn, ok := info.Uses[sel.Sel].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == "path/filepath" && fn.Name() == "Join" {
+						for _, arg := range call.Args {
+							if tv, ok := info.Types[arg]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
+								if s := constant.StringVal(tv.Value); isBridgeSubdirArg(pkg.Path(), s, call.Args) {
+									record(arg.Pos(), s)
+								}
+							}
+						}
+					}
+				}
+			}
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				if s, err := strconv.Unquote(lit.Value); err == nil && isBridgeLayoutToken(s) {
+					record(lit.Pos(), s)
+				}
+				return true
+			}
+			expr, ok := n.(ast.Expr)
+			if !ok {
+				return true
+			}
+			if tv, ok := info.Types[expr]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
+				if s := constant.StringVal(tv.Value); isBridgeLayoutToken(s) {
+					record(expr.Pos(), s)
+				}
+			}
+			return true
+		})
+	}
+	return findings
+}
+
+func TestBridgeLayoutSingleOwner(t *testing.T) {
+	t.Parallel()
+	walkTypedPackages(t, scanBridgeLayoutTokens)
+	assertGuardFixture(t, "other/bridge.go", `package sample
+import "path/filepath"
+const hidden = ".rc-" + "bridge"
+func leak(bridgeDir string) []string {
+	return []string{
+		".rc-bridge",
+		"hosted.json",
+		"account-tiers.json",
+		"edge-ca",
+		"held.123.json",
+		"served.123.json",
+		"switch-work.json",
+		filepath.Join(bridgeDir, "edges"),
+		filepath.Join(bridgeDir, "sessions"),
+		filepath.Join(bridgeDir, "inference"),
+		hidden,
+		"unrelated.json",
+	}
+}
+`, scanBridgeLayoutTokens, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
 }

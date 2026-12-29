@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,7 +11,8 @@ import (
 )
 
 // NormalizePluginIndexIn repairs plugin index paths under claudeHome/plugins
-// made stale by the shared-plugins topology; false when a rewrite failed.
+// made stale by the shared-plugins topology; false when an existing index
+// could not be read, parsed, or rewritten.
 // A non-absolute claudeHome (empty or relative) resolves through
 // paths.ClaudeHome so callers never rewrite an index in cwd (#1065).
 func NormalizePluginIndexIn(claudeHome, profileDir string) bool {
@@ -22,61 +24,80 @@ func NormalizePluginIndexIn(claudeHome, profileDir string) bool {
 	return normalizeKnownMarketplaces(plugins, profileRoot) && normalizeInstalledPlugins(plugins, profileRoot)
 }
 
-func normalizeKnownMarketplaces(plugins, profileRoot string) bool {
-	known := filepath.Join(plugins, "known_marketplaces.json")
-	if v, err := ordjson.ReadFile(known); err == nil {
-		if o := ordjson.AsObj(v); o != nil {
-			changed := false
-			for _, k := range o.Keys() {
-				rv, _ := o.Get(k)
-				rec := ordjson.AsObj(rv)
-				if rec == nil {
-					continue
-				}
-				loc, _ := rec.Get("installLocation")
-				if t, ok := canonicalPluginPath(loc, "marketplaces", plugins, profileRoot); ok && loc != t {
-					rec.Set("installLocation", t)
-					changed = true
-				}
-			}
-			if changed {
-				if err := writePluginIndex(known, o); err != nil {
-					return false
-				}
+func readPluginIndex(path string) (*ordjson.Obj, bool, bool) {
+	v, err := ordjson.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if _, lerr := os.Lstat(path); errors.Is(lerr, os.ErrNotExist) {
+				return nil, false, true
 			}
 		}
+		return nil, false, false
+	}
+	o := ordjson.AsObj(v)
+	if o == nil {
+		return nil, false, false
+	}
+	return o, true, true
+}
+
+func normalizeKnownMarketplaces(plugins, profileRoot string) bool {
+	known := filepath.Join(plugins, "known_marketplaces.json")
+	o, exists, ok := readPluginIndex(known)
+	if !ok || !exists {
+		return ok
+	}
+	changed := false
+	for _, k := range o.Keys() {
+		rv, _ := o.Get(k)
+		rec := ordjson.AsObj(rv)
+		if rec == nil {
+			continue
+		}
+		loc, _ := rec.Get("installLocation")
+		if t, match := canonicalPluginPath(loc, "marketplaces", plugins, profileRoot); match && loc != t {
+			rec.Set("installLocation", t)
+			changed = true
+		}
+	}
+	if changed {
+		return writePluginIndex(known, o) == nil
 	}
 	return true
 }
 
 func normalizeInstalledPlugins(plugins, profileRoot string) bool {
 	installed := filepath.Join(plugins, "installed_plugins.json")
-	if v, err := ordjson.ReadFile(installed); err == nil {
-		if root := ordjson.AsObj(v); root != nil {
-			if recs := ordjson.AsObj(ordjson.GetKey(root, "plugins")); recs != nil {
-				changed := false
-				for _, k := range recs.Keys() {
-					vv, _ := recs.Get(k)
-					versions, _ := vv.([]any)
-					for _, rv := range versions {
-						rec := ordjson.AsObj(rv)
-						if rec == nil {
-							continue
-						}
-						loc, _ := rec.Get("installPath")
-						if t, ok := canonicalPluginPath(loc, "cache", plugins, profileRoot); ok && loc != t {
-							rec.Set("installPath", t)
-							changed = true
-						}
-					}
-				}
-				if changed {
-					if err := writePluginIndex(installed, root); err != nil {
-						return false
-					}
-				}
+	root, exists, ok := readPluginIndex(installed)
+	if !ok || !exists {
+		return ok
+	}
+	raw, hasPlugins := root.Get("plugins")
+	if !hasPlugins {
+		return true
+	}
+	recs := ordjson.AsObj(raw)
+	if recs == nil {
+		return false
+	}
+	changed := false
+	for _, k := range recs.Keys() {
+		vv, _ := recs.Get(k)
+		versions, _ := vv.([]any)
+		for _, rv := range versions {
+			rec := ordjson.AsObj(rv)
+			if rec == nil {
+				continue
+			}
+			loc, _ := rec.Get("installPath")
+			if t, match := canonicalPluginPath(loc, "cache", plugins, profileRoot); match && loc != t {
+				rec.Set("installPath", t)
+				changed = true
 			}
 		}
+	}
+	if changed {
+		return writePluginIndex(installed, root) == nil
 	}
 	return true
 }
@@ -100,10 +121,14 @@ func canonicalPluginPath(v any, kind, plugins, profileRoot string) (string, bool
 }
 
 func writePluginIndex(path string, data any) error {
-	fi, err := os.Stat(path)
+	target, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return err
 	}
-	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: "." + filepath.Base(path) + ".*",
+	fi, err := os.Stat(target)
+	if err != nil {
+		return err
+	}
+	return paths.AtomicWrite(paths.WriteIn{Path: target, Temp: "." + filepath.Base(target) + ".*",
 		Data: []byte(string(ordjson.Marshal(data, true)) + "\n"), Mode: fi.Mode().Perm(), Sync: true})
 }

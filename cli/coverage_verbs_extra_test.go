@@ -166,12 +166,12 @@ func TestDoctorRCComparesPublishedTiersAndTurns(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			l := verbsExtraLauncher(t)
 			verbsExtraWrite(t, l.conf("work"), "type=sub\nemail=fixture\x40example.test\n")
-			root := filepath.Join(l.dir, "profiles", ".rc-bridge")
+			root := agentproxy.BridgeDir(l.dir)
 			if tc.hosted != "" {
-				verbsExtraWrite(t, filepath.Join(root, "hosted.json"), tc.hosted)
+				verbsExtraWrite(t, agentproxy.HostedPath(root), tc.hosted)
 			}
 			if tc.edge != "" {
-				verbsExtraWrite(t, filepath.Join(root, "edges", "work.json"), tc.edge)
+				verbsExtraWrite(t, agentproxy.EdgeRecordPath(agentproxy.EdgesDir(root), "work"), tc.edge)
 				verbsExtraWrite(t, filepath.Join(root, fmt.Sprintf("held.%d.json", pid)), fmt.Sprintf(`{"edge_started":%q}`, started))
 				verbsExtraWrite(t, filepath.Join(root, fmt.Sprintf("served.%d.json", pid)), fmt.Sprintf(`{"edge_started":%q,"turns":3,"misses":%d,"last_miss":{"line":"route mismatch"}}`, started, tc.misses))
 			}

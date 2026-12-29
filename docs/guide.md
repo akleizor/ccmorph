@@ -140,7 +140,9 @@ leads to the home or a directory above it, nothing bounds what native
 line is printed. The command never reaches native `claude`'s settings or
 plugins. It first repairs the plugin
 index paths a profile session left in `~/.claude/plugins`, so a plugin installed
-from a profile keeps loading in native `claude` after the state root is gone.
+from a profile keeps loading in native `claude` after the state root is gone;
+if a plugin index cannot be read, parsed, or updated, uninstall aborts without
+removing anything and names the directory to fix.
 
 Profile runtime state lives under `~/.config/ccmorph/profiles` by default, so
 everything ccmorph stores sits under one root that honours `CCMORPH_STATE_DIR`,
@@ -148,7 +150,8 @@ everything ccmorph stores sits under one root that honours `CCMORPH_STATE_DIR`,
 `CCMORPH_HOME`, uninstall keeps an outside host config root and native
 `~/.claude` off the `rm`, listing the sandbox's own `config/` (or
 `CCMORPH_STATE_DIR` when also set), `state/`, and `claude/` history, and repairs
-any plugin index whose paths point into a listed root.
+any plugin index whose paths point into a listed root (aborting before removal
+if any index repair fails).
 
 Confirm it:
 

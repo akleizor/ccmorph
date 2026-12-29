@@ -23,7 +23,7 @@ func TestInferencePathPreservesSymlinkDotDot(t *testing.T) {
 	}
 	bridge := root + "/link/../state/profiles/.rc-bridge"
 	resolved := filepath.Join(root, "actual", "state", "profiles", ".rc-bridge")
-	if got, want := InferencePath(bridge), resolved+"/inference"; got != want {
+	if got, want := agentproxy.InferencePath(bridge), resolved+"/inference"; got != want {
 		t.Fatalf("InferencePath = %q, want %q", got, want)
 	}
 	sess, err := SessionInferencePath(bridge, "cse_01ABC-xyz")
@@ -131,7 +131,7 @@ func TestInferenceWordUsesAgentproxyRouteEdge(t *testing.T) {
 
 func TestInferenceWriteReadAndConcurrency(t *testing.T) {
 	root := t.TempDir()
-	path := InferencePath(filepath.Join(root, "bridge"))
+	path := agentproxy.InferencePath(filepath.Join(root, "bridge"))
 
 	if got := ReadInference(path); got != "" {
 		t.Fatalf("ReadInference(missing) = %q, want empty", got)

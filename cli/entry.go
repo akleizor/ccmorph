@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -210,7 +211,7 @@ func leaveEdge(stateDir string) {
 		// leaving CCMORPH_EDGE_ROUTE_ENV set suppresses usage-row for this profile.
 		os.Unsetenv("CCMORPH_EDGE_ROUTE_ENV")
 		os.Unsetenv("CLAUDE_CODE_TETHER_LIVE")
-		if strings.Contains(os.Getenv("NODE_EXTRA_CA_CERTS"), ".rc-bridge") {
+		if agentproxy.IsBridgePath(os.Getenv("NODE_EXTRA_CA_CERTS")) {
 			os.Unsetenv("NODE_EXTRA_CA_CERTS")
 		}
 	}

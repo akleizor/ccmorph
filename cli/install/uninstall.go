@@ -49,8 +49,8 @@ func runUninstall(opts installArgs, stdout, stderr io.Writer, guard uninstallPla
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	if !uninstallRepairPlugins(ctx) {
-		fmt.Fprintf(stderr, "ccmorph uninstall: could not repair plugin index under %s; nothing was removed. Fix permissions and retry.\n", installJoin(ctx.claudeRoot, "plugins"))
+	if failed := uninstallRepairPlugins(ctx); failed != "" {
+		fmt.Fprintf(stderr, "ccmorph uninstall: could not repair plugin index under %s; nothing was removed. Fix permissions or the index file and retry.\n", failed)
 		return 1
 	}
 	for _, name := range []string{"ccmorph", ".ccmorph-libdir"} {
@@ -151,12 +151,7 @@ func (ctx *uninstallContext) claudeAliasesNative() bool {
 		(ctx.claudeResolved == ctx.nativeClaudeResolved || paths.SameFile(ctx.claudeResolved, ctx.nativeClaudeResolved))
 }
 
-func uninstallRepairPlugins(ctx *uninstallContext) bool {
-	hasCore := installCanExecute(installJoin(installJoin(ctx.configRoot, "libexec"), "ccmorph-core")) ||
-		installCanExecute(installJoin(installJoin(ctx.stateRoot, "libexec"), "ccmorph-core"))
-	if !hasCore {
-		return true
-	}
+func uninstallRepairPlugins(ctx *uninstallContext) string {
 	claudeHomes := []string{paths.AnchorPath(ctx.claudeRoot)}
 	if native := paths.AnchorPath(paths.ClaudeHomeFor(ctx.home)); native != claudeHomes[0] {
 		claudeHomes = append(claudeHomes, native)
@@ -166,7 +161,6 @@ func uninstallRepairPlugins(ctx *uninstallContext) bool {
 		roots = append(roots, ctx.configRoot, paths.AnchorPath(ctx.configRoot), ctx.configResolved)
 	}
 	seen := map[string]bool{}
-	ok := true
 	for _, root := range roots {
 		home := installJoin(root, "profiles")
 		if seen[home] {
@@ -175,11 +169,11 @@ func uninstallRepairPlugins(ctx *uninstallContext) bool {
 		seen[home] = true
 		for _, claudeHome := range claudeHomes {
 			if !store.NormalizePluginIndexIn(claudeHome, home) {
-				ok = false
+				return installJoin(claudeHome, "plugins")
 			}
 		}
 	}
-	return ok
+	return ""
 }
 
 func discoverUninstall(ctx *uninstallContext) *uninstallPlan {

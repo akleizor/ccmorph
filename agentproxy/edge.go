@@ -124,7 +124,7 @@ func AccountTiers(bridge string) map[string]string {
 	if bridge == "" {
 		return nil
 	}
-	b, err := os.ReadFile(filepath.Join(bridge, "account-tiers.json"))
+	b, err := os.ReadFile(AccountTiersPath(bridge))
 	if err != nil {
 		return nil
 	}

@@ -90,12 +90,12 @@ func TestConfigLineRuleAndSettingsReaders(t *testing.T) {
 		"tier.sonnet = custom-sonnet # override",
 		"tier.haiku = ",
 	}, "\r\n")
-	wantLines := []ConfigLine{
-		{Clean: ""},
-		{Clean: "permission=  acceptEdits"},
-		{Clean: "inference=  edge-a"},
-		{Clean: "tier.sonnet = custom-sonnet"},
-		{Clean: "tier.haiku ="},
+	wantLines := []string{
+		"",
+		"permission=  acceptEdits",
+		"inference=  edge-a",
+		"tier.sonnet = custom-sonnet",
+		"tier.haiku =",
 	}
 	if got := ConfigLines(text); !reflect.DeepEqual(got, wantLines) {
 		t.Fatalf("ConfigLines = %+v, want %+v", got, wantLines)

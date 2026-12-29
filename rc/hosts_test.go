@@ -124,7 +124,7 @@ exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
 	if strings.Contains(string(log), "acceptEdits") {
 		t.Fatalf("default permission overrode folder args: %s", log)
 	}
-	waitHostsCondition(t, func() bool { return ReadInference(InferencePath(s.bridge)) == "next" })
+	waitHostsCondition(t, func() bool { return ReadInference(agentproxy.InferencePath(s.bridge)) == "next" })
 	awaitManaged(t, s.move.proc)
 	cycle()
 	if s.hosts[first] != nil {
@@ -275,9 +275,9 @@ func assertAdoptedServingEdge(t *testing.T, edge *managedRC, pid int, serving bo
 func TestHostsRehandsSessionInferenceAfterEdgeRestart(t *testing.T) {
 	x := launcherTestSession(t)
 	x.rt.CorePath = writeAdapterTestCore(t, `printf '%s\n' "$@"`)
-	launcherWriteFile(t, InferencePath(x.bridge), "route\n", PrivateFileMode)
+	launcherWriteFile(t, agentproxy.InferencePath(x.bridge), "route\n", PrivateFileMode)
 	launcherWriteFile(t, filepath.Join(x.bridge, "inference-wanted"), "\n", PrivateFileMode)
-	sessions := filepath.Join(x.bridge, "sessions")
+	sessions := agentproxy.SessionsDir(x.bridge)
 	launcherWriteFile(t, filepath.Join(sessions, "00.invalid"), "invalid-profile\n", PrivateFileMode)
 	launcherWriteFile(t, filepath.Join(sessions, "01-directory", "nested"), "nested-profile\n", PrivateFileMode)
 	launcherWriteFile(t, filepath.Join(sessions, "02-session"), "stale\n", PrivateFileMode)
@@ -362,7 +362,7 @@ esac
 `)
 	launcherWriteFile(t, filepath.Join(x.bridge, "inference-wanted"), "\n", PrivateFileMode)
 	if staleSession {
-		launcherWriteFile(t, filepath.Join(x.bridge, "sessions", "00-stale"), "stale\n", PrivateFileMode)
+		launcherWriteFile(t, filepath.Join(agentproxy.SessionsDir(x.bridge), "00-stale"), "stale\n", PrivateFileMode)
 	}
 	launcherWriteFile(t, x.rt.ConfigPath(), config, PrivateFileMode)
 	s := newHostsSupervisor(x.rt, x.rt.ConfigPath())
@@ -387,7 +387,7 @@ esac
 		}
 		now = retry.next
 	}
-	launcherWriteFile(t, filepath.Join(x.bridge, "sessions", "01-live"), "live\n", PrivateFileMode)
+	launcherWriteFile(t, filepath.Join(agentproxy.SessionsDir(x.bridge), "01-live"), "live\n", PrivateFileMode)
 	s.tendInference(now, ready) // The failed target is still backed off.
 
 	if s.move.proc == nil {
@@ -463,7 +463,7 @@ func TestHostsInferenceReloadAfterSignaledSwitchLands(t *testing.T) {
 	writeFileWithMtime(t, config, []byte("inference=xprof\n"), now)
 	s := newHostsSupervisor(x.rt, config)
 	t.Cleanup(s.shutdown)
-	word := InferencePath(s.bridge)
+	word := agentproxy.InferencePath(s.bridge)
 	ready := map[string]EdgeRecord{"shared": {}}
 	s.reloadConfig(t.Context())
 	s.tendInference(now, ready)
@@ -505,7 +505,7 @@ func TestHostsInferenceStartupWithNoConfiguredTarget(t *testing.T) {
 			x.rt.CorePath = writeAdapterTestCore(t, `exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"`)
 			config := x.rt.ConfigPath()
 			launcherWriteFile(t, config, "# no inference setting\n", PrivateFileMode)
-			word := InferencePath(x.bridge)
+			word := agentproxy.InferencePath(x.bridge)
 			launcherWriteFile(t, word, tc.live+"\n", PrivateFileMode)
 			if tc.applied.Set {
 				launcherWriteFile(t, filepath.Join(x.bridge, "inference-wanted"), tc.applied.Value+"\n", PrivateFileMode)
@@ -551,7 +551,7 @@ func TestHostsMainSignal(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- cmd.Wait() }()
 			t.Cleanup(func() { _ = cmd.Process.Kill() })
-			path := filepath.Join(s.bridge, "hosted.json")
+			path := agentproxy.HostedPath(s.bridge)
 			waitHostsCondition(t, func() bool {
 				r, err := ReadStateRecord[HostedRecord](path)
 				return err == nil && r.Supervisor.Value.PID.Value == cmd.Process.Pid
@@ -679,7 +679,7 @@ func TestNativeHostsChild(t *testing.T) {
 		}
 		fmt.Fprintln(os.Stdout, "switch", strings.Join(args[1:], " "))
 		if !slices.Contains(args, "--rehand") {
-			if err := WriteInference(args[1], InferencePath(agentproxy.BridgeDir(paths.StateRoot))); err != nil {
+			if err := WriteInference(args[1], agentproxy.InferencePath(agentproxy.BridgeDir(paths.StateRoot))); err != nil {
 				t.Fatal(err)
 			}
 		}
