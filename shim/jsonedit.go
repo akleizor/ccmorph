@@ -157,7 +157,7 @@ func Apply(b []byte, edits []Edit) []byte {
 	return append(out, b[at:]...)
 }
 
-// validObject reports whether b is one JSON object Python's json.loads would
+// validJSON reports whether b is a JSON value Python's json.loads would
 // accept: strict UTF-8 on the wire, duplicate names allowed, and lone surrogate
 // escapes allowed.
 func validJSON(b []byte) bool {

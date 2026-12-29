@@ -131,8 +131,8 @@ func Proxy(via *url.URL, req *http.Request) (*url.URL, error) {
 	return via, nil
 }
 
-// envProxy reads this process's proxy settings without net/http's cache, so a
-// per-request hop sees what the process was given.
+// envProxyConfig reads the current proxy environment settings without using
+// net/http's cache.
 func envProxyConfig() *httpproxy.Config {
 	return &httpproxy.Config{
 		HTTPProxy:  envAny("HTTP_PROXY", "http_proxy"),

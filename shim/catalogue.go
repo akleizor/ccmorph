@@ -16,12 +16,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // --- model identity -----------------------------------------------------------
@@ -411,6 +413,7 @@ const (
 	// ensurePipeGrace bounds how long preparation waits after the adapter
 	// exits or is stopped when a descendant still holds its stderr pipe.
 	ensurePipeGrace = time.Second
+	ensureTermGrace = 2 * time.Second
 )
 
 // boundedStderr keeps the first limit bytes written to it and drains the rest,
@@ -651,12 +654,32 @@ func (r *ModelRoutes) runAdapter(ctx context.Context, model string) string {
 	args := append(slices.Clone(r.command[1:]), "--model", model)
 	var stderr boundedStderr
 	stderr.limit = ensureStderrLimit
-	cmd := exec.CommandContext(ctx, r.command[0], args...)
+	if ctx.Err() != nil {
+		return deadlineRefusal(model)
+	}
+	cmd := exec.Command(r.command[0], args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = ensurePipeGrace
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return deadlineRefusal(model)
+	}
+	var waitErr error
+	done := make(chan struct{})
+	go func() {
+		waitErr = cmd.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		proc.DrainGroup(cmd.Process.Pid, 0)
+	case <-ctx.Done():
+		proc.StopGroup(cmd.Process.Pid, done, ensureTermGrace)
+		return deadlineRefusal(model)
+	}
+	err := waitErr
 	// An adapter that exited 0 while a descendant still held its stderr pipe
-	// past the grace made Run report the pipe, not a failure: it prepared.
+	// past the grace made Wait report the pipe, not a failure: it prepared.
 	if err != nil && ctx.Err() == nil && cmd.ProcessState != nil && cmd.ProcessState.Success() {
 		err = nil
 	}

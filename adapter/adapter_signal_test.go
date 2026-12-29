@@ -140,12 +140,13 @@ func TestEnsureConfigSignalHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := &adapterRun{exitCh: make(chan int, 1)}
-	go func() {
-		a := &cliArgs{ensureConfig: conf, ensurePort: port, ensureIdentity: "id"}
-		run.exit(run.ensureConfig(a, "m1", os.Getenv("CCMORPH_TEST_ENSURE_UPSTREAM"), "k", "id", conf+".cache", "", nil))
-	}()
-	if code := <-run.exitCh; code != 0 {
+	upstream := os.Getenv("CCMORPH_TEST_ENSURE_UPSTREAM")
+	const key = "k"
+	stubProfile(t, map[string]string{"ANTHROPIC_BASE_URL": upstream, "ANTHROPIC_API_KEY": key})
+	swap(t, &profileDirs, filepath.Dir(conf))
+	identity := hashHex("[" + q(upstream) + ", " + q(key) + "]")
+	if code := Main([]string{"demo", "--model", "m1", "--ensure-config", conf,
+		"--ensure-port", strconv.Itoa(port), "--ensure-identity", identity}); code != 0 {
 		t.Fatalf("ensureConfig exit = %d, want 0 after signal", code)
 	}
 }
@@ -241,7 +242,7 @@ func TestRunCommandTimeoutKillsGrandchildHoldingOutput(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		_, stderr, code := runCommand(300*time.Millisecond, cmd)
+		_, stderr, code := runCommandContext(context.Background(), 300*time.Millisecond, cmd)
 		done <- result{stderr, code}
 	}()
 	timer := time.NewTimer(1500 * time.Millisecond)

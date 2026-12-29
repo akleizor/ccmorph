@@ -207,7 +207,7 @@ func shouldRetryResp(resp *http.Response) bool {
 
 var errStall = errors.New("upstream stalled")
 
-// stallError is a stall during connect or send: Python wrapped those in
+// errConnectStall is a stall during connect or send: Python wrapped those in
 // URLError, so they answer 502 (not 504) and are not retried.
 var errConnectStall = errors.New("upstream connect stalled")
 

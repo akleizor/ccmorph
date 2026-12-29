@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 var fzfTheme = "fg:-1,bg:-1,hl:#b1b9f9,fg+:#b1b9f9,bg+:-1,hl+:#b1b9f9,pointer:#b1b9f9,marker:#b1b9f9,prompt:#d77757,header:#999999,info:#999999,border:#888888"
@@ -62,16 +64,7 @@ func fzfArgs(version string, n, lines int, prompt string, theme []string) []stri
 func fzfVersion(bin string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--version")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	cmd.WaitDelay = 500 * time.Millisecond
-	out, err := cmd.CombinedOutput()
+	out, err := proc.RunCombinedOutput(ctx, bin, "--version")
 	if err != nil {
 		return ""
 	}
@@ -196,7 +189,7 @@ func (t uiTheme) searchFZF(fzf, prompt string, rows []string) (string, int) {
 	var outBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
+	signal.Notify(sigs, proc.TermSignals()...)
 	defer signal.Stop(sigs)
 	if err := cmd.Start(); err != nil {
 		t.cancelled()
@@ -446,7 +439,7 @@ func drainEscapeSeq(k *keys, sigs <-chan os.Signal) int {
 
 func watchInputSignals() (chan os.Signal, func()) {
 	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	signal.Notify(sigs, proc.TermSignals()...)
 	return sigs, func() { signal.Stop(sigs) }
 }
 

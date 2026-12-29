@@ -7,6 +7,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 func TestRawInputSignalRestoreHelper(t *testing.T) {
@@ -28,7 +30,7 @@ func TestRawInputSignalRestoreHelper(t *testing.T) {
 }
 
 func TestRawInputRestoresPTYTermiosOnAllFourSignals(t *testing.T) {
-	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT} {
+	for _, sig := range proc.TermSignals() {
 		t.Run(sig.String(), func(t *testing.T) {
 			master, slave, err := openTestPTY()
 			if err != nil {
@@ -91,7 +93,7 @@ func TestRawInputRestoresPTYTermiosOnAllFourSignals(t *testing.T) {
 				t.Fatalf("expected raw mode during prompt, got Lflag=%#x", during.Lflag)
 			}
 
-			if err := syscall.Kill(cmd.Process.Pid, sig); err != nil {
+			if err := cmd.Process.Signal(sig); err != nil {
 				t.Fatal(err)
 			}
 			select {

@@ -190,8 +190,14 @@ func TranslatorVerdict(base, cacheDir, model, listing string) (needed, known boo
 	return !native, true
 }
 
-// runCommand runs cmd to its end or the timeout: stdout, stderr, exit code.
-var runCommand = func(timeout time.Duration, cmd *exec.Cmd) (string, string, int) {
+// runCommandContext runs cmd to its end, ctx cancellation, or timeout: stdout,
+// stderr, exit code.
+var runCommandContext = func(ctx context.Context, timeout time.Duration, cmd *exec.Cmd) (string, string, int) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if ctx.Err() != nil {
+		return "", "timed out", -1
+	}
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -204,13 +210,11 @@ var runCommand = func(timeout time.Duration, cmd *exec.Cmd) (string, string, int
 		defer close(done)
 		_ = cmd.Wait()
 	}()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
 	select {
 	case <-done:
 		// WaitDelay can release the output pipes before a descendant exits.
 		pidstate.DrainGroup(cmd.Process.Pid, 0)
-	case <-timer.C:
+	case <-ctx.Done():
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		<-done
 		pidstate.DrainGroup(cmd.Process.Pid, 0)
@@ -221,10 +225,11 @@ var runCommand = func(timeout time.Duration, cmd *exec.Cmd) (string, string, int
 
 // profileEnv returns the endpoint and credential, from the profile and nowhere
 // else: the `ccmorph _env` command, the profile name one argument of it.
-func (run *adapterRun) profileEnv(profile string) map[string]string {
+func (run *adapterRun) profileEnv(ctx context.Context, profile string) map[string]string {
 	cmd := paths.Ccmorph(context.Background(), "_env", profile)
 	cmd.Env = budget.WithoutTicketBudget(cmd.Environ())
-	out, errText, code := runCommand(90*time.Second, cmd)
+	out, errText, code := runCommandContext(ctx, 90*time.Second, cmd)
+	run.checkEnsureContext(ctx)
 	if code != 0 {
 		run.die("ccmorph _env %s failed: %s", profile, strings.TrimSpace(errText))
 	}
@@ -809,7 +814,14 @@ func (run *adapterRun) runMain(argv []string) int {
 	run.prepareEndpoint(a)
 	detachAdapterStdin()
 
-	env := profileEnvFn(run, a.profile)
+	ctx := context.Background()
+	if a.ensureConfig != "" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, selectTimeout)
+		defer cancel()
+		defer watchSignals(func(int) { cancel() })()
+	}
+	env := profileEnvFn(run, ctx, a.profile)
 	spec, err := prepareRouteSpec(a.profile, a.model, env, activeProfileDirs(), a.budget, a.ensureConfig == "")
 	if err != nil {
 		var ref *RefusalError
@@ -821,7 +833,7 @@ func (run *adapterRun) runMain(argv []string) int {
 	}
 	required := spec.required
 	if a.ensureConfig != "" {
-		return run.ensureConfig(a, required, spec.upstream, spec.key, spec.routeIdentity, spec.cacheFile, spec.upstreamProxy, spec.extras)
+		return run.ensureConfig(ctx, a, required, spec.upstream, spec.key, spec.routeIdentity, spec.cacheFile, spec.upstreamProxy, spec.extras)
 	}
 	return run.classifyAndServe(a, spec, env)
 }
@@ -930,7 +942,7 @@ func (run *adapterRun) classifyAndServe(a *cliArgs, spec routeSpec, env map[stri
 	return run.serve(a, rows, required, upstream, key, routeIdentity, upstreamProxy, extras, env, modelMap)
 }
 
-func (run *adapterRun) ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile, upstreamProxy string,
+func (run *adapterRun) ensureConfig(ctx context.Context, a *cliArgs, required, upstream, key, routeIdentity, cacheFile, upstreamProxy string,
 	extras map[string]string) int {
 	if a.ensureIdentity != routeIdentity {
 		run.die("profile endpoint or credentials changed; resume the session to use the new route")
@@ -940,9 +952,6 @@ func (run *adapterRun) ensureConfig(a *cliArgs, required, upstream, key, routeId
 		run.die("invalid live model routing request")
 	}
 	conf := a.ensureConfig
-	ctx, cancel := context.WithTimeout(context.Background(), selectTimeout)
-	defer cancel()
-	defer watchSignals(func(int) { cancel() })()
 	ctx = withProbeVia(ctx, netroute.Parse(upstreamProxy))
 	_, advertised, err := inventoryListing(ctx, upstream, key, nil)
 	run.checkEnsureContext(ctx)

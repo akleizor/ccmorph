@@ -81,7 +81,9 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	_ = os.RemoveAll(root)
+	os.Exit(code)
 }
 
 // exits runs fn with a private lifecycle and recovers its exit status.
@@ -790,7 +792,7 @@ func TestPreFixCacheIsDroppedPostFixKept(t *testing.T) { // test_old_versioned_a
 
 func stubProfile(t *testing.T, env map[string]string) {
 	t.Helper()
-	swap(t, &profileEnvFn, func(*adapterRun, string) map[string]string { return env })
+	swap(t, &profileEnvFn, func(*adapterRun, context.Context, string) map[string]string { return env })
 	swap(t, &detachStdin, false)
 }
 
@@ -1920,17 +1922,39 @@ func TestTetherWatchesEveryChildOfOneAdapter(t *testing.T) { // test_sigkilled_a
 func TestProfileEnvRunsThePackagedCommand(t *testing.T) { // test_profile_env_sources_the_packaged_ccmorph_script
 	var argv []string
 	var path string
-	swap(t, &runCommand, func(_ time.Duration, cmd *exec.Cmd) (string, string, int) {
+	swap(t, &runCommandContext, func(_ context.Context, _ time.Duration, cmd *exec.Cmd) (string, string, int) {
 		path, argv = cmd.Path, cmd.Args
 		return "ANTHROPIC_API_KEY=k\n", "", 0
 	})
-	got := (&adapterRun{}).profileEnv("p; nope")
+	got := (&adapterRun{}).profileEnv(context.Background(), "p; nope")
 	if !reflect.DeepEqual(got, map[string]string{"ANTHROPIC_API_KEY": "k"}) {
 		t.Fatalf("env %v", got)
 	}
 	// The install's core, as the `ccmorph` command, with the profile one argument.
 	if path != paths.Core() || !reflect.DeepEqual(argv, []string{"ccmorph", "_env", "p; nope"}) {
 		t.Fatalf("path %q argv %q", path, argv)
+	}
+}
+
+func TestEnsureConfigArmsDeadlineBeforeProfileEnv(t *testing.T) {
+	stubProfile(t, nil)
+	swap(t, &profileEnvFn, (*adapterRun).profileEnv)
+	swap(t, &selectTimeout, 50*time.Millisecond)
+	swap(t, &runCommandContext, func(ctx context.Context, limit time.Duration, cmd *exec.Cmd) (string, string, int) {
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) > selectTimeout {
+			t.Errorf("_env context deadline = %v (%v), want select deadline", deadline, ok)
+			return "", "no select deadline", -1
+		}
+		<-ctx.Done()
+		return "", "timed out", -1
+	})
+	output := captureStdio(t)
+	if got := Main([]string{"demo", "--ensure-config", "unused"}); got != 1 {
+		t.Fatalf("exit = %d, want deadline failure", got)
+	}
+	if got := output(); !strings.Contains(got, "selected model routing timed out") {
+		t.Fatalf("adapter output = %q, want selected-model deadline message", got)
 	}
 }
 
@@ -2034,7 +2058,7 @@ func TestEnsureConfigPollBypassesAmbientProxy(t *testing.T) { // InventoryLoopba
 	port, _ := strconv.Atoi(translator[strings.LastIndex(translator, ":")+1:])
 	identity := hashHex("[" + q(up) + ", " + q(key) + "]")
 	a := &cliArgs{profile: "p", ensureConfig: conf, ensurePort: port, ensureIdentity: identity}
-	if got := (&adapterRun{}).ensureConfig(a, "m1", up, key, identity, cache, "", map[string]string{}); got != 0 {
+	if got := (&adapterRun{}).ensureConfig(context.Background(), a, "m1", up, key, identity, cache, "", map[string]string{}); got != 0 {
 		t.Fatalf("ensureConfig = %d", got)
 	}
 	b, _ := os.ReadFile(conf)
@@ -2167,7 +2191,7 @@ func TestEnsureConfigRollbackOnFailure(t *testing.T) {
 	cache := filepath.Join(t.TempDir(), "cache.json")
 	captureStdio(t)
 	if code, did := exits(t, func(run *adapterRun) {
-		run.ensureConfig(&cliArgs{ensureConfig: conf, ensurePort: 45999, ensureIdentity: "id"},
+		run.ensureConfig(context.Background(), &cliArgs{ensureConfig: conf, ensurePort: 45999, ensureIdentity: "id"},
 			"m-chat", gw.URL, "k", "id", cache, "", nil)
 	}); !did || code != 1 {
 		t.Fatalf("ensureConfig exited %d (exited %v), want 1", code, did)

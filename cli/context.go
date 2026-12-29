@@ -80,8 +80,7 @@ func (flow *contextProjector) hazardSet(name, budget, ceiling, settings string, 
 	return rows
 }
 
-// contextEnv is the window, compaction and settings half of a launch: the env
-// it adds, the projection of the profile's settings, and its advisories.
+// contextProjection carries per-launch settings inputs and the probe callback.
 type contextProjection struct {
 	metered    bool
 	usageHook  string
@@ -93,6 +92,8 @@ type contextProjection struct {
 // projects profile settings for a single launch pass.
 type contextPlanner struct{ env *runtimeEnv }
 
+// contextEnv is the window, compaction and settings half of a launch: the env
+// it adds, the projection of the profile's settings, and its advisories.
 func (flow *contextProjector) contextEnv(name string, penv []string, explicit, defaultModel, launchModel string,
 	resumeCarried, needsAdapter, isProvider, subcommand, userAutoCompact bool, projection contextProjection) ([]string, bool) {
 	cp := contextPlanner{env: flow.env}

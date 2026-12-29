@@ -10,9 +10,9 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/akleizor/ccmorph/cli/store"
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
@@ -538,7 +538,7 @@ func uninstallHasLoginRef(refs []string) bool {
 }
 
 func uninstallLoginKeychain() string {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), profile.KeychainTimeout)
 	defer cancel()
 	out, err := proc.RunOutput(ctx, "security", "login-keychain")
 	value := strings.TrimRight(string(out), "\n")

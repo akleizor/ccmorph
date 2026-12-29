@@ -108,12 +108,13 @@ func invariantUnsafeModels(sz modelSizing, entries []any) []string {
 // Record is one answer of LaunchDiagnostics: a kind and its text.
 type Record struct{ Kind, Text string }
 
-// DiagIn is the launch's readings; Keys are the env keys to report as chosen.
+// DiagSource identifies the settings layers and profile to read for diagnostics.
 type DiagSource struct {
 	Paths                          []string
 	Settings, ProfileConf, Profile string
 }
 
+// DiagIn holds the launch inputs; Keys lists the environment keys to report as chosen.
 type DiagIn struct {
 	Source                                            DiagSource
 	Keys                                              []string

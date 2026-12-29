@@ -71,14 +71,7 @@ func (l *profileStore) caseTwin(name string) string {
 	return ""
 }
 
-// readActiveFile is the one read of the active file: the name a regular,
-// un-symlinked active file spells — trimmed, an older ccmorph's valid wrong-case
-// spelling rescued to the profile that is really there, "" when the file is
-// empty — and whether such a file answered at all: missing, a symlink, a
-// directory and an unreadable file all answer no. What the name is worth is
-// each reader's own judgment: readActive refuses the invalid spellings and
-// re-tightens the file to 0600; doctor reads an empty default as no profile
-// selected and never writes.
+// resolveActiveName recovers a legacy case spelling when it identifies a live profile.
 func (l *profileStore) resolveActiveName(name string) (string, bool) {
 	// An older ccmorph wrote the spelling the person typed; read it as the
 	// profile that is really there. The file is only rewritten by use or mv.
@@ -97,6 +90,9 @@ func (l *profileStore) resolveActiveName(name string) (string, bool) {
 	return name, false
 }
 
+// readActiveFile reads a regular active file, strips trailing newlines, and
+// resolves legacy case without modifying the file. It returns false when
+// the file is missing, not regular, or unreadable.
 func (l *profileStore) readActiveFile() (string, bool) {
 	f := filepath.Join(l.env.dir, "active")
 	if !paths.IsRegular(f) {

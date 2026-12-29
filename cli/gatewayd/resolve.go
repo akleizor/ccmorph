@@ -171,15 +171,21 @@ func ClaudeAuthCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
 }
 
 // SubToken reads a subscription token, letting Claude refresh an expired sign-in.
-func SubToken(dir string, read func(string) (string, string, error), auth func(context.Context, string, ...string) *exec.Cmd) (string, error) {
+func SubToken(ctx context.Context, dir string, read func(string) (string, string, error), auth func(context.Context, string, ...string) *exec.Cmd) (string, error) {
 	tok, _, err := read(dir)
 	if err == nil || !strings.Contains(err.Error(), "expired") {
 		return tok, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := auth(ctx, dir, "status")
+	cmd := auth(tctx, dir, "status")
 	_ = cmd.Run()
+	if cmd.Process != nil {
+		proc.DrainGroup(cmd.Process.Pid, 0)
+	}
 	tok, _, err = read(dir)
 	return tok, err
 }
@@ -235,7 +241,7 @@ func AcquireBridge(ctx context.Context, dir, core, coreVersion, logPath, name st
 func resolveNonGatewayTarget(ctx context.Context, typ string, env []string, t agentproxy.Target, dir, profiles, core, coreVersion, logPath, word string, authCmd func(context.Context, string, ...string) *exec.Cmd) (agentproxy.Target, *bridge.SharedBridge, string, error) {
 	switch typ {
 	case "sub":
-		tok, err := SubToken(filepath.Join(profiles, word), quota.SubscriptionToken, authCmd)
+		tok, err := SubToken(ctx, filepath.Join(profiles, word), quota.SubscriptionToken, authCmd)
 		if err != nil {
 			return agentproxy.Target{}, nil, "", err
 		}

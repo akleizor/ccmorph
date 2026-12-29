@@ -12,11 +12,11 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
-// liveLaunches holds one shared-lock descriptor per profile live lock path for
-// the life of the process (#185). liveEx counts this process's nested exclusive
-// holds of each path: SetupProfile keeps one over its whole run, and a
-// whole-file writer's window nests inside it, so the descriptor stays
-// exclusive until the outer hold ends (#938).
+// liveFDs holds one lock descriptor per profile live lock path for the life of
+// the process (#185). liveEx counts this process's nested exclusive holds of
+// each path: SetupProfile keeps one over its whole run, and a whole-file
+// writer's window nests inside it, so the descriptor stays exclusive until
+// the outer hold ends (#938).
 var (
 	liveMu  sync.Mutex
 	liveFDs = map[string]*os.File{}

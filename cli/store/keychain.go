@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
@@ -21,10 +20,7 @@ import (
 // A credential held in a keychain is written in the conf as "keychain:<account>",
 // a generic password under service ccmorph. Legacy accounts use the profile
 // name; new writes allocate a fresh login account even for same-named profiles.
-const (
-	keychainService = profile.KeychainService
-	keychainTimeout = 10 * time.Second
-)
+const keychainService = profile.KeychainService
 
 func keychainRef(profile, key string) string { return "keychain:" + profile + "." + key }
 
@@ -37,7 +33,7 @@ func keychainPut(ref, secret, path string) error {
 	q := func(s string) string { return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"` }
 	script := "add-generic-password -s " + keychainService + " -a " +
 		q(strings.TrimPrefix(ref, "keychain:")) + " -w " + q(secret) + " " + q(path)
-	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), profile.KeychainTimeout)
 	defer cancel()
 	cmd := proc.BoundedCmd(ctx, "security", "-i")
 	cmd.Stdin = strings.NewReader(script + "\n")
@@ -85,7 +81,7 @@ func deleteKeychainItem(ref, path string) {
 	if path != "" {
 		args = append(args, path)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), profile.KeychainTimeout)
 	defer cancel()
 	_ = proc.Run(ctx, "security", args...)
 }

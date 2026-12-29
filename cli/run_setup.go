@@ -207,10 +207,6 @@ const (
 	liveNote
 )
 
-// setupDir is _ccm_setup_dir: provision the profile's config dir unless it is.
-// "Is" means both layers are done: ProfileOK answers for the shared layer and
-// ProvisionOK for the auth files, so a provisioning skipped as busy is tried
-// again by the next launch from the files' state, never a marker (#938).
 // profileSetup provisions a profile directory, its live lock, settings fold,
 // and first-run approvals before Claude Code starts.
 type profileSetup struct{ env *runtimeEnv }
@@ -226,6 +222,10 @@ func (flow *sessionState) setupDir(name, typ string, policy livePolicy) bool {
 	return (profileSetup{env: flow.env}).setupProfileDir(name, typ, policy)
 }
 
+// setupProfileDir provisions the profile unless both layers are ready.
+// ProfileOK checks the shared layer and ProvisionOK checks the auth files.
+// If provisioning is skipped because the profile is busy, the next launch
+// checks the files again instead of trusting a marker (#938).
 func (s profileSetup) setupProfileDir(name, typ string, policy livePolicy) bool {
 	env := s.env
 	// #185: the live lock covers the session from here until claude exits, so

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/cli/ui"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 var (
@@ -101,22 +102,14 @@ func prepare(parent context.Context, flow *runtimeEnv, name, cmd string) bool {
 	tty, inFG := openTerminal()
 	ctx, cancel := prepareContext(parent, prepareTimeout)
 	defer cancel(context.Canceled)
-	c := exec.CommandContext(ctx, "/bin/sh", "-c", cmd)
+	c := proc.IsolateCmd(exec.CommandContext(ctx, "/bin/sh", "-c", cmd))
 	c.Env = append(os.Environ(), "CCMORPH_PROFILE="+name)
 	c.Stdin = os.Stdin
 	c.Stdout = os.Stderr
 	c.Stderr = os.Stderr
-	attr := &syscall.SysProcAttr{Setpgid: true}
 	if tty != nil && inFG {
-		attr.Foreground = true
-		attr.Ctty = int(tty.Fd())
-	}
-	c.SysProcAttr = attr
-	c.Cancel = func() error {
-		if err := syscall.Kill(-c.Process.Pid, syscall.SIGKILL); !errors.Is(err, syscall.ESRCH) {
-			return err
-		}
-		return os.ErrProcessDone
+		c.SysProcAttr.Foreground = true
+		c.SysProcAttr.Ctty = int(tty.Fd())
 	}
 	c.WaitDelay = prepareGrace
 	err := runPrepareCmd(c, tty, inFG)

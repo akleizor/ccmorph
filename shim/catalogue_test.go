@@ -1,6 +1,7 @@
 package shim
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -717,6 +719,44 @@ func TestEnsureConfigDescendantHoldingStderrIsBounded(t *testing.T) {
 				t.Fatal("ensure waited on a descendant still holding its stderr pipe")
 			}
 		})
+	}
+}
+
+func TestEnsureConfigDeadlineAllowsRollback(t *testing.T) {
+	dir := t.TempDir()
+	adapter := filepath.Join(dir, "ccmorph-core")
+	pidFile := filepath.Join(dir, "sleep.pid")
+	sentinel := filepath.Join(dir, "route")
+	writeExecutableAdapter(t, adapter, `#!/bin/sh
+cd -- "${0%/*}" || exit 1
+trap 'printf previous > route; wait "$child"; exit 0' TERM
+printf replacement > route
+/bin/sleep 60 &
+child=$!
+printf '%s\n' "$child" > sleep.pid
+wait "$child"
+`)
+	routes := adapterRoutes(t, adapter)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	got := routes.runAdapter(ctx, "m")
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("adapter did not start its sleeper: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid sleeper PID: %q", raw)
+	}
+	if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		t.Errorf("sleeper %d was not reaped: %v", pid, err)
+	}
+	if got != deadlineRefusal("m") {
+		t.Errorf("runAdapter = %q, want deadline refusal", got)
+	}
+	if raw, err := os.ReadFile(sentinel); err != nil || string(raw) != "previous" {
+		t.Errorf("route after deadline = %q, %v; want previous state restored", raw, err)
 	}
 }
 

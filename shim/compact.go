@@ -188,7 +188,6 @@ func compactUsageBackground(base string, now time.Time) {
 	_, _ = lock.WriteAt([]byte("1"), 0)
 }
 
-// UsageCompactMain is ccmorph-core usage-compact, with no arguments.
 // DayError is one day a compaction walk could not rebuild: the day, and why.
 type DayError struct {
 	Day string
@@ -215,6 +214,7 @@ func CompactFailures(err error) []error {
 	return []error{err}
 }
 
+// UsageCompactMain is ccmorph-core usage-compact.
 func UsageCompactMain(args []string, stdout, stderr io.Writer) int {
 	if len(args) != 0 {
 		fmt.Fprintln(stderr, "usage: ccmorph-core usage-compact")

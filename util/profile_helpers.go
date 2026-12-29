@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -52,7 +51,7 @@ func ProfileEnv(state, profiles, name string, notice func(string)) (typ string, 
 
 // ReadSigninKeychain reads the specified Claude Code keychain item.
 func ReadSigninKeychain(service, account string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), profile.KeychainTimeout)
 	defer cancel()
 	return proc.RunOutput(ctx, "/usr/bin/security", "find-generic-password", "-a", account, "-s", service, "-w")
 }

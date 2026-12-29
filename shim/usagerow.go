@@ -293,11 +293,6 @@ func parseLine(line []byte) (transcriptEntry, usageRow, bool) {
 	return e, usage, true
 }
 
-// writeUsageRow writes one complete row for a response the client itself
-// recorded. turnID makes the write idempotent: the same response always owns
-// the same row, so a re-read replaces it instead of spilling a duplicate.
-// It reports false when the row was deliberately not written: no profile or id,
-// or a row another ccmorph writer already holds for that response.
 // checkpoint is the cursor a stopped pass leaves: before the response being
 // written, so a kill mid-row retries that row and skips the ones already on disk.
 type checkpoint struct {
@@ -313,17 +308,22 @@ var progress atomic.Pointer[checkpoint]
 // writeRow is the hook's row writer; a test swaps it to stop a pass mid-backlog.
 var writeRow = writeUsageRow
 
+var scanNote sync.Once
+
 // logScanOnce records a third-party read failure once per process: an
 // unreadable file in an archived neighbor (a root-owned row from a past
 // sudo'd compaction) must stop this row's redirect or ownership lookups, not
 // usage recording forever. The cursor pins only on this row's own write or
 // lock failure; a scan that could not see is treated as nothing found.
-var scanNote sync.Once
-
 func logScanOnce(err error) {
 	scanNote.Do(func() { fmt.Fprintln(os.Stderr, "ccmorph usage hook:", err) })
 }
 
+// writeUsageRow writes one complete row for a response the client itself
+// recorded. turnID makes the write idempotent: the same response always owns
+// the same row, so a re-read replaces it instead of spilling a duplicate.
+// It reports false when the row was deliberately not written: no profile or id,
+// or a row another ccmorph writer already holds for that response.
 func writeUsageRow(profile, pricing, responseID, model, timestamp, session, turnID string, usage usageRow) (bool, error) {
 	if profile == "" || responseID == "" {
 		return false, nil
@@ -764,9 +764,6 @@ func rowTime(ts string) string {
 	return utcStamp(t.UTC())
 }
 
-// rowFileName is the file a response's row lives in, inside its stamp's day
-// folder, by response id, so a transcript or a gateway error quoting that id
-// joins to it.
 // dirNames holds each day folder's file names, from a listing that succeeded:
 // a hook pass checks thousands of responses against folders of ~20,000 rows.
 // A failed listing is never kept — the caller must not remember the miss
@@ -842,6 +839,9 @@ func spillFileName(responseID, key string) string {
 	return strings.TrimSuffix(rowFileName(responseID), ".json") + "." + hex.EncodeToString(sum[:8]) + ".json"
 }
 
+// rowFileName is the file a response's row lives in, inside its stamp's day
+// folder, by response id, so a transcript or a gateway error quoting that id
+// joins to it.
 func rowFileName(responseID string) string {
 	sum := sha256.Sum256([]byte(responseID))
 	return hex.EncodeToString(sum[:]) + ".json"

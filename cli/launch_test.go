@@ -1013,6 +1013,7 @@ func TestMain(m *testing.M) {
 		os.Setenv("TMPDIR", pinnedTmp)
 	}
 	rc := m.Run()
+	removePrivateDir(root)
 	if pinnedHome != "" {
 		removePrivateDir(pinnedHome)
 	}

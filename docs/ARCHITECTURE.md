@@ -152,12 +152,12 @@ older release spells, kept empty by the installer.
 | `cli/` | The command: dispatch, help, every verb, doctor, profile-aware menus (`menus.go`) and the launch (profile and model resolution, bridge and adapter, settings projection, the claude child, the relay loop). |
 | `cli/gatewayd/` | Single gateway daemon lifecycle (`ccmorph serve` / auto-daemon), Unix-socket `/lease` & `/drain` control plane, and `/p/<profile>/...` reverse proxy. |
 | `cli/store/` | Profile and config store persistence, symlinked shared-harness setup and migration, live locks, history merge, keychain and key approval. |
-| `cli/ui/` | Terminal menus, input, display layout, and TTY handling (standard library only). |
+| `cli/ui/` | Terminal menus, input, display layout, and TTY handling (the Go standard library plus leaf packages such as `util/proc`). |
 | `cli/install/` | Installer and uninstaller: artifact placement, dependency checks, and preservation of user state. |
 | `cli/ops/` | CLI launch and verb helpers: adapter process start, model listing and interactive picker, doctor diagnostics, session transcript and hop helpers. |
 | `profile/` | Reading and validating a profile's conf, and the environment-name lists (`envkeys.go`). |
 | `util/` | Shared runtime helpers imported across layers: `util` subcommand dispatch, bounded `ps` reader (`psOutput`), native HTTP client, transcript/stale-GC utilities, and sign-in file manifest. |
-| `util/paths`, `util/modelid`, `util/modelsdev`, `util/proc`, `util/argparse`, `util/wire`, `util/budget` | Leaf packages: file layout and live locks; model-id spellings and `[1m]` window marker; bundled models.dev catalogue; process liveness probing (`Probe`), shared termination signals (`TermSignals`), process-group teardown (`StopGroup`/`DrainGroup`), and bounded process-group commands (`BoundedCmd`/`Run*`); argv parsing; shared wire helpers; guarded ticket budgets. See [ADR 0001](adr/0001-leaf-packages-own-shared-rules.md). |
+| `util/paths`, `util/modelid`, `util/modelsdev`, `util/proc`, `util/argparse`, `util/wire`, `util/budget` | Leaf packages: file layout and live locks; model-id spellings and `[1m]` window marker; bundled models.dev catalogue; process liveness probing (`Probe`), shared termination signals (`TermSignals`), process-group teardown (`StopGroup`/`DrainGroup`), and bounded process-group commands (`BoundedCmd`/`IsolateCmd`/`Run*`); argv parsing; shared wire helpers; guarded ticket budgets. See [ADR 0001](adr/0001-leaf-packages-own-shared-rules.md). |
 | `util/agymodel`, `util/bridge`, `util/daemonclient` | Narrow shared helper packages above leaves: Antigravity catalogue/effort rules; managed provider bridge lifecycle and binary identity; single-daemon Unix-socket client and lease wire types. |
 
 ### Import boundaries
@@ -186,8 +186,8 @@ One row per component: the May import column lists exactly the components the `.
 | store | `cli/store` | `leaf`, `domain`, `util` |
 | ops | `cli/ops` | `leaf`, `domain`, `util`, `store` |
 | gatewayd | `cli/gatewayd` | `leaf`, `domain`, `util`, `bridge`, `daemonclient`, `quota`, `agentproxy`, `adapter` |
-| ui | `cli/ui` | none |
-| install | `cli/install` | `leaf`, `util`, `store`, `ops`, `adapter` |
+| ui | `cli/ui` | `leaf` |
+| install | `cli/install` | `leaf`, `domain`, `util`, `store`, `ops`, `adapter` |
 | cli | `cli` | `leaf`, `domain`, `util`, `bridge`, `daemonclient`, `shim`, `quota`, `agentproxy`, `router`, `adapter`, `gatewayd`, `store`, `ops`, `ui`, `install` |
 | cmd | `cmd/ccmorph-core` | `leaf`, `domain`, `util`, `bridge`, `shim`, `quota`, `agentproxy`, `quirks`, `adapter`, `translator`, `gatewayd`, `ops`, `cli`, `rc` |
 | external bridge base | `acpbridge` | `leaf`, `domain`, `bridge` |
@@ -472,7 +472,8 @@ dark-theme roles; native ANSI and fzf colors derive from the same values. Profil
 single `fzf` adapter, including Claude aliases and unavailable-list keep/custom
 choices. Both adapters share label rendering, column widths, and theme tokens.
 Only the module handles key reads, terminal modes, cursor movement, and fzf argv.
-The source installer ships it beside `libexec/`.
+It is Go code compiled from `cli/ui/` into `libexec/ccmorph-core` like every other
+verb; no UI script ships beside the binaries.
 
 `TERM=dumb` and search without fzf use the module's numbered renderer. `NO_COLOR`
 removes styling. A selection needs a terminal: when neither stdin nor `/dev/tty`
@@ -481,9 +482,11 @@ can carry the picker, the picker is not launched at all, and the command prints
 rows and a non-zero exit status — a script, pipe or CI job never waits for keys
 that cannot arrive, and no answer produced without a terminal is taken (#725).
 Esc/EOF cancels selection; confirmations never default to Yes.
-Menus go to stderr, selected IDs alone to stdout; text and secret input return in
-`REPLY`. Hidden input disables echo before displaying its prompt. Explicit
-arguments and the existing piped configuration sequence retain their behavior.
+Menus go to stderr, selected IDs alone to stdout. The Go input API returns the
+answer and status directly: `Input` returns `(string, int)`, with `0` for an
+answer and `1` for cancellation. Its plain line reader returns `(string, bool)`.
+Hidden input disables echo before displaying its prompt. Explicit arguments
+and the existing piped configuration sequence retain their behavior.
 
 `add` offers profile types and discovered providers, then only the corresponding
 sign-in fields. `config` separates model/effort from connection editing.

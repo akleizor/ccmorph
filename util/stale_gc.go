@@ -15,6 +15,16 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
+// gcScanLimit bounds the process scan GCStale makes on the launch path, the
+// bound runningAdapter's table read has (GH-467).
+const gcScanLimit = time.Second
+
+// gcProcessScan answers the one command scan for scratch and launch artifacts.
+// Production runs psOutput; a test about the sweep's file handling answers
+// the scan itself, so a ps slower than gcScanLimit under a loaded CI host
+// cannot keep a candidate the test is not about (#1414).
+var gcProcessScan = psOutput
+
 // GCStale is `util gc-stale <state dir> <profiles dir> <tmp dir>`: best-effort reaping of
 // state a killed launch left behind. Relay signals go once their owning launcher is
 // dead and they are a minute old. Session env files carry credentials and live
@@ -44,16 +54,6 @@ import (
 // credentials, so they go after 12h unless a live process still names them;
 // the process table is read only when something is old, at most once for the
 // view and relay sweeps and once for the scratch and launch artifacts.
-// gcScanLimit bounds the process scan GCStale makes on the launch path, the
-// bound runningAdapter's table read has (GH-467).
-const gcScanLimit = time.Second
-
-// gcProcessScan answers the one command scan for scratch and launch artifacts.
-// Production runs psOutput; a test about the sweep's file handling answers
-// the scan itself, so a ps slower than gcScanLimit under a loaded CI host
-// cannot keep a candidate the test is not about (#1414).
-var gcProcessScan = psOutput
-
 func GCStale(state, profiles, tmp string, bridgeLive func(lines []string, dir string) bool) {
 	g := gcSweep{now: time.Now()}
 	g.reapLauncherRecords(state)

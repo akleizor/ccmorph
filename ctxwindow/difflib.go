@@ -52,8 +52,9 @@ func ClosestMatches(word string, models []string, n int) []string {
 	return out
 }
 
-// SequenceMatcher splits around the longest common run, with ties going to
-// the earliest start in a, then b. Keep b's index for every subrange.
+// matchingRunes counts matches by splitting around the longest common run, as
+// Python's SequenceMatcher does. Ties go to the earliest start in a, then b.
+// The same index for b is reused for every subrange.
 func matchingRunes(a []rune, positions map[rune][]int, lo, hi int) int {
 	if len(a) == 0 || lo >= hi {
 		return 0

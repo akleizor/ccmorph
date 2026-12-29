@@ -464,7 +464,7 @@ func walkListing(data []any, logUnsafe bool) []listingRow {
 
 const noInference = "cannot determine protocol without inference"
 
-// dialectAuto uses an explicit per-model endpoint declaration, never schema
+// dialectAutoImpl uses an explicit per-model endpoint declaration, never schema
 // error guesses. The status is the refusal's own when the endpoint answered —
 // a rejected key's 401, so the caller can refuse without inference — and 0
 // only when nothing answered (#374).
@@ -574,7 +574,7 @@ func bearer(key string) map[string]string { return map[string]string{"Authorizat
 
 func hi() []any { return []any{map[string]any{"role": "user", "content": "hi"}} }
 
-// dialectOf finds which dialect the model serves, preferring the one needing no
+// dialectOfImpl finds which dialect the model serves, preferring the one needing no
 // translation. The status characterizes an "unusable" verdict: the first
 // indeterminate status seen, otherwise the last definite one. A status the
 // gateway refuses outright (402, 429, 5xx) applies to every dialect, so probing
@@ -679,7 +679,7 @@ func failedDialectVerdict(seen []int, notes []string, note, noteNR, first string
 	return "unusable", ordjson.TruncRunes(n, 150), verdict
 }
 
-// outputCap is the largest max_tokens accepted, when the model states one in its
+// outputCapImpl is the largest max_tokens accepted, when the model states one in its
 // own error. max_tokens MUST stay ccMaxTokens (the question is whether the model
 // rejects what Claude Code will really send); a stop sequence bounds the
 // generation of a model that accepts it, since a metered gateway bills those tokens.

@@ -123,8 +123,10 @@ deps:
     mayDependOn: [leaf, domain, util]
   ops:
     mayDependOn: [leaf, domain, util, store]
+  ui:
+    mayDependOn: [leaf]
   install:
-    mayDependOn: [leaf, util, store, ops, adapter]
+    mayDependOn: [leaf, domain, util, store, ops, adapter]
   cli:
     mayDependOn: [leaf, domain, util, bridge, daemonclient, shim, quota, agentproxy, router, adapter, gatewayd, store, ops, ui, install]
   cmd:

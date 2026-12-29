@@ -541,7 +541,10 @@ func IsLoginKeychainRef(ref string) bool {
 
 const systemSecurity = "/usr/bin/security"
 
-var keychainTimeout = 10 * time.Second
+// KeychainTimeout bounds calls to the macOS security command for keychain access.
+const KeychainTimeout = 10 * time.Second
+
+var keychainTimeout = KeychainTimeout
 
 var (
 	loginKeychainMu    sync.Mutex

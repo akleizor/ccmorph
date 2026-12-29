@@ -168,12 +168,26 @@ func assertProcessGone(t *testing.T, pid int, label string) {
 }
 
 func TestLaunchMainSIGINTCancelsBlockedDaemonLease(t *testing.T) {
-	state, err := os.MkdirTemp("", "sigint")
+	root, err := os.MkdirTemp("/tmp", "ccm-sig-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(state) })
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	for _, tc := range []struct {
+		name, state string
+		fallback    bool
+	}{
+		{"short", root, false},
+		{"long", filepath.Join(root, strings.Repeat("state", 20)), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testSIGINTCancelsBlockedDaemonLease(t, tc.state, tc.fallback)
+		})
+	}
+}
 
+func testSIGINTCancelsBlockedDaemonLease(t *testing.T, state string, fallback bool) {
+	t.Helper()
 	// Gateway server that answers /v1/models immediately so launch reaches adapterStart.
 	gw := http.NewServeMux()
 	gw.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
@@ -211,6 +225,17 @@ func TestLaunchMainSIGINTCancelsBlockedDaemonLease(t *testing.T) {
 
 	// Fake daemon that answers /health and blocks on /lease headers until closed.
 	sockPath := daemonclient.DaemonSocketPath(state)
+	real, err := filepath.EvalSymlinks(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct := filepath.Join(real, "run", "daemon.sock")
+	if (len(direct) > 95) != fallback || (sockPath != direct) != fallback {
+		t.Fatalf("socket %q for direct path %q: want fallback=%v", sockPath, direct, fallback)
+	}
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatal(err)
@@ -258,6 +283,9 @@ func TestLaunchMainSIGINTCancelsBlockedDaemonLease(t *testing.T) {
 		"_CCMORPH_LOG="+os.DevNull,
 		"HOME="+state,
 	)
+	// Keep the child in this fixture's HOME and TMPDIR so both sides choose
+	// the same fallback socket path.
+	vouchHome(t, cmd, state)
 	var stderr lockedBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {

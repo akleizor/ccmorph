@@ -23,13 +23,6 @@ import (
 // (#374). The exit status stays 1 either way; only this line says "refused".
 const Refused = "REFUSED"
 
-// adapterReadyLimit is the readiness wait adapterStart keeps: the same six
-// hundred seconds for either scope. The model-scoped 45 s bound only held on
-// a quiet machine — on a loaded host the translator was not ready in it and
-// the run died before it started (#766). A caller that must wait longer sets
-// CCMORPH_ADAPTER_START_TIMEOUT to a positive number of seconds that fits a
-// duration; anything else keeps the default. Parsing and the range check are
-// EnvSeconds' (#770).
 // adapterNow and adapterTicker are the readiness loop's clock and poll, package
 // vars so a test can drive the bound in virtual time: a starved host stretches
 // the real gap between polls, and only a controlled clock can tell that

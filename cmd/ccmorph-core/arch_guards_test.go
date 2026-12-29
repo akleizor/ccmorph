@@ -44,7 +44,7 @@ func walkNonTestGo(tree fs.FS, visit func(path string, f *ast.File, fset *token.
 		if err != nil {
 			return err
 		}
-		f, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
+		f, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution|parser.ParseComments)
 		if err != nil {
 			return err
 		}
@@ -266,8 +266,124 @@ func processSignalMethod(e ast.Expr, info *types.Info, kind types.SelectionKind)
 	return ok && recv.Obj().Name() == "Process" && recv.Obj().Pkg() != nil && recv.Obj().Pkg().Path() == "os"
 }
 
+// guardCallInputs records argument expressions at statically resolved calls to
+// functions in this package. Unknown or external callers contribute no evidence.
+func guardCallInputs(files []*ast.File, pkg *types.Package, info *types.Info) map[*types.Var][]ast.Expr {
+	inputs := map[*types.Var][]ast.Expr{}
+	for _, f := range files {
+		for n := range ast.Preorder(f) {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				continue
+			}
+			fn := calleeFunc(call, info)
+			if fn == nil || fn.Pkg() != pkg {
+				continue
+			}
+			sig := fn.Origin().Signature()
+			params, args := sig.Params(), call.Args
+			if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok && info.Selections[sel] != nil && info.Selections[sel].Kind() == types.MethodExpr {
+				args = args[1:]
+			}
+			count := params.Len()
+			if sig.Variadic() {
+				count--
+			} // the variadic parameter is a slice, not one argument
+			if len(args) < count {
+				continue
+			} // tuple-valued argument
+			for i := range count {
+				inputs[params.At(i)] = append(inputs[params.At(i)], args[i])
+			}
+		}
+	}
+	return inputs
+}
+
+// indexedGuardValue resolves a constant key into a slice, array or map literal.
+// A missing map key and an omitted in-bounds array/slice element read as zero.
+func indexedGuardValue(lit *ast.CompositeLit, key constant.Value, info *types.Info) (ast.Expr, bool) {
+	switch typ := info.TypeOf(lit).Underlying().(type) {
+	case *types.Map:
+		for _, elt := range lit.Elts {
+			kv := elt.(*ast.KeyValueExpr)
+			if k := info.Types[kv.Key].Value; k != nil && k.Kind() == key.Kind() && constant.Compare(k, token.EQL, key) {
+				return kv.Value, true
+			} else if k == nil {
+				return nil, false
+			}
+		}
+		return nil, true
+	case *types.Array, *types.Slice:
+		if key.Kind() != constant.Int {
+			return nil, false
+		}
+		want, ok := constant.Int64Val(key)
+		if !ok || want < 0 {
+			return nil, false
+		}
+		var index, length int64
+		for _, elt := range lit.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				index, _ = constant.Int64Val(info.Types[kv.Key].Value)
+				elt = kv.Value
+			}
+			if index == want {
+				return elt, true
+			}
+			index++
+			length = max(length, index)
+		}
+		if arr, ok := typ.(*types.Array); ok {
+			return nil, want < arr.Len()
+		}
+		return nil, want < length
+	}
+	return nil, false
+}
+
+func zeroProbeSignal(e ast.Expr, values guardValues, inputs map[*types.Var][]ast.Expr) bool {
+	info := values.info
+	seenParams := map[*types.Var]bool{}
+	seenIndexes := map[*ast.IndexExpr]bool{}
+	return values.matches(e, true, func(e ast.Expr, visit func(ast.Expr) bool) bool {
+		switch e := e.(type) {
+		case nil:
+			return true
+		case *ast.CallExpr:
+			return len(e.Args) == 1 && info.Types[e.Fun].IsType() && visit(e.Args[0])
+		case *ast.IndexExpr:
+			key := info.Types[e.Index].Value
+			if key == nil || seenIndexes[e] {
+				return false
+			}
+			seenIndexes[e] = true
+			defer delete(seenIndexes, e)
+			return values.matches(e.X, true, func(table ast.Expr, _ func(ast.Expr) bool) bool {
+				lit, ok := table.(*ast.CompositeLit)
+				if !ok {
+					return false
+				}
+				elt, ok := indexedGuardValue(lit, key, info)
+				return ok && visit(elt)
+			})
+		}
+		if c := info.Types[e].Value; c != nil && c.Kind() == constant.Int && constant.Sign(c) == 0 {
+			return true
+		}
+		param := guardVar(e, info)
+		if len(inputs[param]) == 0 || len(values.writes[param]) != 0 || seenParams[param] {
+			return false
+		}
+		seenParams[param] = true
+		defer delete(seenParams, param)
+		return slices.ContainsFunc(inputs[param], visit)
+	})
+}
+
 func scanLivenessProbes(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 	values := collectGuardValues(files, pkg, info)
+	inputs := guardCallInputs(files, pkg, info)
 	killTrap, hasKillTrap := syscallTrap(pkg, "SYS_KILL")
 	return scanGuardNodes(fset, files, "util/proc", func(n ast.Node, stack []ast.Node) bool {
 		switch x := n.(type) {
@@ -276,15 +392,15 @@ func scanLivenessProbes(fset *token.FileSet, files []*ast.File, pkg *types.Packa
 		case *ast.CallExpr:
 			switch guardMember(guardIdent(x.Fun), info, "syscall") {
 			case "Kill":
-				return len(x.Args) == 2 && values.stableInt(x.Args[1], 0)
+				return len(x.Args) == 2 && zeroProbeSignal(x.Args[1], values, inputs)
 			case "Syscall", "Syscall6", "RawSyscall", "RawSyscall6":
-				return len(x.Args) >= 3 && hasKillTrap && values.stableInt(x.Args[0], killTrap) && values.stableInt(x.Args[2], 0)
+				return len(x.Args) >= 3 && hasKillTrap && values.stableInt(x.Args[0], killTrap) && zeroProbeSignal(x.Args[2], values, inputs)
 			}
 			switch len(x.Args) {
 			case 1:
-				return values.matches(x.Fun, true, func(e ast.Expr, _ func(ast.Expr) bool) bool { return processSignalMethod(e, info, types.MethodVal) }) && values.stableInt(x.Args[0], 0)
+				return values.matches(x.Fun, true, func(e ast.Expr, _ func(ast.Expr) bool) bool { return processSignalMethod(e, info, types.MethodVal) }) && zeroProbeSignal(x.Args[0], values, inputs)
 			case 2:
-				return values.matches(x.Fun, true, func(e ast.Expr, _ func(ast.Expr) bool) bool { return processSignalMethod(e, info, types.MethodExpr) }) && values.stableInt(x.Args[1], 0)
+				return values.matches(x.Fun, true, func(e ast.Expr, _ func(ast.Expr) bool) bool { return processSignalMethod(e, info, types.MethodExpr) }) && zeroProbeSignal(x.Args[1], values, inputs)
 			}
 		}
 		return false
@@ -457,6 +573,31 @@ func sample(p *os.Process, cmd *exec.Cmd, sig os.Signal, ch chan os.Signal) {
 }
 `)},
 	}, "pkg/use.go", scanLivenessProbes, 4, 5, 7, 8, 10, 12, 14, 15)
+	assertGuardFixture(t, "pkg/forward.go", `package pkg
+import ("os"; s "syscall")
+func probe(pid int, sig s.Signal) { _ = s.Kill(pid, sig) }
+func method(p *os.Process, sig os.Signal) { _ = p.Signal(sig) }
+func forward(p *os.Process, sig os.Signal) { method(p, sig) }
+func real(p *os.Process, sig os.Signal) { _ = p.Signal(sig) }
+var tbl = [2]s.Signal{s.SIGTERM, 0}
+func use(p *os.Process, ch chan os.Signal) {
+ probe(p.Pid, 0)
+ probe(p.Pid, s.SIGTERM)
+ forward(p, s.Signal(0))
+ real(p, s.SIGTERM)
+ real(p, <-ch)
+ sigs := []s.Signal{0, s.SIGTERM}
+ _ = s.Kill(p.Pid, sigs[0])
+ _ = s.Kill(p.Pid, sigs[1])
+ _ = s.Kill(p.Pid, tbl[1])
+ _ = s.Kill(p.Pid, tbl[0])
+ lookup := map[string]s.Signal{"probe": 0, "term": s.SIGTERM}
+ _ = p.Signal(lookup["probe"])
+ _ = p.Signal(lookup["term"])
+ _ = p.Signal((<-ch).(s.Signal))
+}
+`, scanLivenessProbes, 3, 4, 15, 17, 20)
+
 	assertGuardFixture(t, "pkg/dot.go", `package pkg; import . "syscall"; var k = Kill`, scanLivenessProbes, 1)
 	assertGuardFixture(t, "util/proc/ok.go", `package proc; import "syscall"; var k = syscall.Kill`, scanLivenessProbes)
 }
@@ -541,66 +682,126 @@ func forwardingInterfaces(pkgs []typedBuildPkg) map[string][]*types.Interface {
 	return interfaces
 }
 
-func forwardingCall(fn *ast.FuncDecl) *ast.CallExpr {
-	if fn.Body == nil || len(fn.Body.List) != 1 {
+func forwardingCall(body *ast.BlockStmt, info *types.Info) *ast.CallExpr {
+	if body == nil {
 		return nil
 	}
 	var expr ast.Expr
-	switch stmt := fn.Body.List[0].(type) {
-	case *ast.ReturnStmt:
-		if len(stmt.Results) == 1 {
-			expr = stmt.Results[0]
+	switch len(body.List) {
+	case 1:
+		switch stmt := body.List[0].(type) {
+		case *ast.ReturnStmt:
+			if len(stmt.Results) == 1 {
+				expr = stmt.Results[0]
+			}
+		case *ast.ExprStmt:
+			expr = stmt.X
 		}
-	case *ast.ExprStmt:
-		expr = stmt.X
+	case 2:
+		assign, ok := body.List[0].(*ast.AssignStmt)
+		ret, returns := body.List[1].(*ast.ReturnStmt)
+		if !ok || !returns || assign.Tok != token.DEFINE || len(assign.Rhs) != 1 || len(assign.Lhs) != len(ret.Results) {
+			return nil
+		}
+		for i, lhs := range assign.Lhs {
+			temp := info.Defs[guardIdent(lhs)]
+			if temp == nil || temp != info.Uses[guardIdent(ret.Results[i])] {
+				return nil
+			}
+		}
+		expr = assign.Rhs[0]
 	}
 	call, _ := ast.Unparen(expr).(*ast.CallExpr)
 	return call
+}
+
+func internalForwardTarget(target *types.Func, pkg *types.Package) bool {
+	return target != nil && target.Pkg() != nil && target.Pkg() != pkg &&
+		strings.HasPrefix(target.Pkg().Path(), guardModulePrefix) && target.Signature().Recv() == nil
+}
+
+// These bindings are explicitly swapped by their owning package's tests.
+// Pin both ends so an unrelated alias cannot inherit a seam exemption.
+func forwardingTestSeam(v *types.Var, target *types.Func) bool {
+	switch strings.TrimPrefix(v.Pkg().Path(), guardModulePrefix) + "." + v.Name() {
+	case "cli.probeDaemon":
+		return target.FullName() == guardModulePrefix+"util/daemonclient.ProbeDaemonHealth"
+	case "cli.probeListing":
+		return target.FullName() == guardModulePrefix+"cli/ops.ProbeListing"
+	case "cli.reachListing":
+		return target.FullName() == guardModulePrefix+"cli/ops.ReachListing"
+	case "cli.reachGatewayStatus":
+		return target.FullName() == guardModulePrefix+"cli/ops.ReachGatewayStatus"
+	case "cli.isTTY":
+		return target.FullName() == guardModulePrefix+"util.IsTerminal"
+	case "quota.readKeychain":
+		return target.FullName() == guardModulePrefix+"util.ReadSigninKeychain"
+	case "util/bridge.argvOfPID":
+		return target.FullName() == guardModulePrefix+"util.ArgvOf"
+	}
+	return false
 }
 
 func scanPureForwardingWrappers(pkgs []typedBuildPkg) []string {
 	interfaces := forwardingInterfaces(pkgs)
 	var findings []string
 	for _, p := range pkgs {
+		report := func(pos token.Pos, name string, target *types.Func) {
+			findings = append(findings, fmt.Sprintf("%s: %s only forwards to %s", p.fset.PositionFor(pos, false), name, target.FullName()))
+		}
+		checkBody := func(pos token.Pos, name string, sig *types.Signature, body *ast.BlockStmt, methodID string) {
+			call := forwardingCall(body, p.info)
+			if call == nil {
+				return
+			}
+			target := calleeFunc(call, p.info)
+			if !internalForwardTarget(target, p.pkg) || len(call.Args) != sig.Params().Len() {
+				return
+			}
+			for i, arg := range call.Args {
+				id, ok := ast.Unparen(arg).(*ast.Ident)
+				if !ok || p.info.Uses[id] != sig.Params().At(i) {
+					return
+				}
+			}
+			// A method may need to keep its signature for an actual interface.
+			if recv := sig.Recv(); recv != nil && slices.ContainsFunc(interfaces[methodID], func(iface *types.Interface) bool {
+				return types.Implements(recv.Type(), iface)
+			}) {
+				return
+			}
+			report(pos, name, target)
+		}
 		for _, f := range p.files {
 			for _, decl := range f.Decls {
-				fn, ok := decl.(*ast.FuncDecl)
-				if !ok {
-					continue
-				}
-				call := forwardingCall(fn)
-				if call == nil {
-					continue
-				}
-				target := calleeFunc(call, p.info)
-				if target == nil || target.Pkg() == nil || target.Pkg() == p.pkg ||
-					!strings.HasPrefix(target.Pkg().Path(), guardModulePrefix) || target.Signature().Recv() != nil {
-					continue
-				}
-				wrapper := p.info.Defs[fn.Name].(*types.Func)
-				sig := wrapper.Signature()
-				if len(call.Args) != sig.Params().Len() {
-					continue
-				}
-				allForwarded := true
-				for i, arg := range call.Args {
-					id, ok := ast.Unparen(arg).(*ast.Ident)
-					if !ok || p.info.Uses[id] != sig.Params().At(i) {
-						allForwarded = false
-						break
+				switch decl := decl.(type) {
+				case *ast.FuncDecl:
+					fn := p.info.Defs[decl.Name].(*types.Func)
+					checkBody(decl.Pos(), fn.FullName(), fn.Signature(), decl.Body, fn.Id())
+				case *ast.GenDecl:
+					if decl.Tok != token.VAR {
+						continue
+					}
+					for _, spec := range decl.Specs {
+						v := spec.(*ast.ValueSpec)
+						if len(v.Names) != len(v.Values) {
+							continue
+						}
+						for i, id := range v.Names {
+							if id.Name == "_" {
+								continue
+							}
+							obj := p.info.Defs[id].(*types.Var)
+							name := p.pkg.Path() + "." + obj.Name()
+							expr := ast.Unparen(v.Values[i])
+							if lit, ok := expr.(*ast.FuncLit); ok {
+								checkBody(id.Pos(), name, p.info.TypeOf(lit).(*types.Signature), lit.Body, "")
+							} else if target := guardFunc(expr, p.info); internalForwardTarget(target, p.pkg) && !forwardingTestSeam(obj, target) {
+								report(id.Pos(), name, target)
+							}
+						}
 					}
 				}
-				if !allForwarded {
-					continue
-				}
-				// The call is to a package function with only wrapper parameters, so
-				// any method receiver is unused. Keep actual interface implementations.
-				if recv := sig.Recv(); recv != nil && slices.ContainsFunc(interfaces[wrapper.Id()], func(iface *types.Interface) bool {
-					return types.Implements(recv.Type(), iface)
-				}) {
-					continue
-				}
-				findings = append(findings, fmt.Sprintf("%s: %s only forwards to %s", p.fset.PositionFor(fn.Pos(), false), wrapper.FullName(), target.FullName()))
 			}
 		}
 	}
@@ -631,6 +832,7 @@ func TestNoPureForwardingWrappersFixture(t *testing.T) {
 	leaf, err := parser.ParseFile(fset, "leaf.go", `package leaf
 func Run(dir string, args ...string) string { return dir }
 func Use(dir string) {}
+func Pair(dir string) (string, bool) { return dir, true }
 `, parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatal(err)
@@ -649,6 +851,13 @@ func standard(s string) string { return strings.TrimSpace(s) }
 func reorder(a, b string) string { return leaf.Run(b, a) }
 func (wizard) Run(dir string, args ...string) string { return leaf.Run(dir, args...) }
 var _ interface{ Run(string, ...string) string } = wizard{}
+var alias = leaf.Run
+var literal = func(dir string) { leaf.Use(dir) }
+func temp(dir string, args ...string) string { v := leaf.Run(dir, args...); return v }
+func tuple(dir string) (string, bool) { a, b := leaf.Pair(dir); return a, b }
+func modified(dir string, args ...string) string { v := leaf.Run(dir, args...); return strings.TrimSpace(v) }
+var withDefault = func() { leaf.Use("default") }
+var stdAlias = strings.TrimSpace
 `
 	got := typedGuardFixture(t, fstest.MapFS{
 		"pkg/wrapper.go":      {Data: []byte(src)},
@@ -660,9 +869,38 @@ var _ interface{ Run(string, ...string) string } = wizard{}
 		"pkg/wrapper.go:3:1: example.com/fixture.plain only forwards to " + leafPath + ".Run",
 		"pkg/wrapper.go:5:1: (*example.com/fixture.wizard).auth only forwards to " + leafPath + ".Run",
 		"pkg/wrapper.go:6:1: (example.com/fixture.wizard).bare only forwards to " + leafPath + ".Use",
+		"pkg/wrapper.go:13:5: example.com/fixture.alias only forwards to " + leafPath + ".Run",
+		"pkg/wrapper.go:14:5: example.com/fixture.literal only forwards to " + leafPath + ".Use",
+		"pkg/wrapper.go:15:1: example.com/fixture.temp only forwards to " + leafPath + ".Run",
+		"pkg/wrapper.go:16:1: example.com/fixture.tuple only forwards to " + leafPath + ".Pair",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("fixture findings = %q, want %q", got, want)
+	}
+
+	// A verified seam is allowed only for its exact package, name and target.
+	const utilPath = guardModulePrefix + "util"
+	parse := func(name, src string) *ast.File {
+		t.Helper()
+		f, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	util, _ := guardTypeCheck(t, fset, types.Config{}, utilPath, []*ast.File{parse("util.go", `package util
+func IsTerminal(int) bool { return false }
+`)})
+	cli := []*ast.File{parse("cli.go", `package cli
+import "`+utilPath+`"
+var isTTY = util.IsTerminal
+var other = util.IsTerminal
+`)}
+	pkg, info := guardTypeCheck(t, fset, types.Config{Importer: guardBuildImporter{checked: map[string]*types.Package{utilPath: util}}}, guardModulePrefix+"cli", cli)
+	got = scanPureForwardingWrappers([]typedBuildPkg{{fset: fset, files: cli, pkg: pkg, info: info}})
+	want = []string{"cli.go:4:5: " + guardModulePrefix + "cli.other only forwards to " + utilPath + ".IsTerminal"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("test seam fixture findings = %q, want %q", got, want)
 	}
 }
 
@@ -1710,7 +1948,7 @@ func loadTypedBuild(root, targetOS, arch string) ([]typedBuildPkg, error) {
 			if err != nil {
 				return nil, err
 			}
-			f, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
+			f, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution|parser.ParseComments)
 			if err != nil {
 				return nil, err
 			}
@@ -2427,7 +2665,11 @@ func (g *httpServerFlow) nodeOf(expr ast.Expr) httpFlowNode {
 }
 
 func calleeFunc(call *ast.CallExpr, info *types.Info) *types.Func {
-	funExpr := ast.Unparen(call.Fun)
+	return guardFunc(call.Fun, info)
+}
+
+func guardFunc(expr ast.Expr, info *types.Info) *types.Func {
+	funExpr := ast.Unparen(expr)
 	switch e := funExpr.(type) {
 	case *ast.IndexExpr:
 		funExpr = ast.Unparen(e.X)

@@ -10,11 +10,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // Note records a result; Failed distinguishes a broken lookup from a missing size.
@@ -59,12 +59,14 @@ func runWithDeadline(parent context.Context, seconds float64, fn func(ctx contex
 // the context, so a route that hangs cannot outlive its deadline.
 func runCcmorph(ctx context.Context, args ...string) (stdout, stderr string, code int, err error) {
 	cmd := paths.Ccmorph(ctx, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	proc.IsolateCmd(cmd)
 	cmd.WaitDelay = time.Second
 	var out, errb strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err = cmd.Run()
+	if cmd.Process != nil {
+		proc.DrainGroup(cmd.Process.Pid, 0)
+	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
 		return out.String(), errb.String(), ee.ExitCode(), nil

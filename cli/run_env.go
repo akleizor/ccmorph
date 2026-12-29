@@ -34,6 +34,9 @@ func (flow *sessionState) route(penv []string, port, key string, adapter bool) (
 	return ops.LaunchEnv(penv, port, key, adapter, flow.routes.adapter.port, os.Getenv("CCMORPH_TASK"), os.Getenv("CCMORPH_ATTEMPT"), os.Getenv("CLAUDE_CODE_SESSION_ID")), true
 }
 
+// routeInspector checks profile route hooks and served-model listings.
+type routeInspector struct{ env *runtimeEnv }
+
 // usageHookFor is the Stop hook a launch installs to record its own usage. A
 // subscription, long-lived token or provider profile never touches its network
 // path: Claude Code records each response's usage in its transcript, and this
@@ -50,9 +53,6 @@ func (flow *sessionState) route(penv []string, port, key string, adapter bool) (
 // launch from an installed build writes the hook. The command is built by
 // settingscompose's one builder, which also matches it, so the spelling and
 // the recognition cannot drift (#638).
-// routeInspector checks profile route hooks and served-model listings.
-type routeInspector struct{ env *runtimeEnv }
-
 func (r routeInspector) usageHookFor(name, typ, usageRoute string) string {
 	pricing := usagePricing(typ, usageRoute)
 	if pricing == "" {

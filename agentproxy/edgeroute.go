@@ -338,15 +338,7 @@ func switchChain(switchFile, session string) (chain []string, via string) {
 	return inferenceChain(switchFile), ""
 }
 
-// edgeAtPort is the edge whose record holds this proxy port, named as the
-// record names itself: its route and its pid. A record declaring a route
-// counts only when that name is a valid profile name and the record's own
-// file base — one naming another route is a case twin's, not this edge's —
-// and a legacy record with no route counts only under a valid file base.
-// Naming the port's edge is not proof of life: no pid check or dial is asked
-// here, because a route's name is all a reader needs to name it, while proof
-// a named profile was brought up beside it is edgeHolds' question, asked of a
-// pid that must be readable. Two usable rows claiming the port name no route.
+// edgePortRec holds the route and metadata from one record claiming a proxy port.
 type edgePortRec struct {
 	route    string
 	pid      int
@@ -355,6 +347,9 @@ type edgePortRec struct {
 	hasTiers bool
 }
 
+// edgeRecordAtPort finds the single usable record claiming the proxy port.
+// A record must have a valid filename base; any explicit route must match it.
+// This identifies the route without checking whether its process is alive.
 func edgeRecordAtPort(bridge string, port int) (edgePortRec, bool) {
 	files, _ := filepath.Glob(filepath.Join(paths.GlobQuote(bridge), "edges", "*.json"))
 	sort.Strings(files)

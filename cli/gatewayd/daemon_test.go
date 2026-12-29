@@ -1567,6 +1567,73 @@ func TestRunDaemonFlagErrorAndIdleExit(t *testing.T) {
 	}
 }
 
+func TestSubTokenCancellationStopsAuthProcessGroup(t *testing.T) {
+	dir := t.TempDir()
+	fakeClaude := filepath.Join(dir, "claude")
+	if err := os.WriteFile(fakeClaude, []byte(`#!/bin/sh
+[ "$1 $2" = "auth status" ] || exit 1
+/bin/sleep 60 &
+child=$!
+printf '%s %s\n' "$$" "$child"
+wait "$child"
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ready, stdout, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ready.Close()
+	defer stdout.Close()
+	const bound = 3 * time.Second
+	if err := ready.SetReadDeadline(time.Now().Add(bound)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	expired := errors.New("token expired")
+	done := make(chan error, 1)
+	go func() {
+		_, err := SubToken(ctx, dir, func(string) (string, string, error) { return "", "", expired },
+			func(ctx context.Context, dir string, args ...string) *exec.Cmd {
+				cmd := ClaudeAuthCmd(ctx, dir, args...)
+				cmd.Stdout = stdout
+				return cmd
+			})
+		done <- err
+	}()
+	var leader, child int
+	if _, err := fmt.Fscanln(ready, &leader, &child); err != nil || leader <= 0 || child <= 0 {
+		t.Fatalf("fake Claude did not report its PIDs: %d, %d, %v", leader, child, err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, expired) {
+			t.Errorf("SubToken error = %v, want expired token", err)
+		}
+	case <-time.After(bound):
+		_ = syscall.Kill(child, syscall.SIGKILL)
+		_ = syscall.Kill(leader, syscall.SIGKILL)
+		<-done
+		t.Fatal("SubToken did not return promptly after cancellation")
+	}
+	if err := syscall.Kill(leader, 0); err != syscall.ESRCH {
+		t.Errorf("auth leader %d was not reaped: %v", leader, err)
+	}
+	// The system reaper may not have removed the killed orphan on Linux yet.
+	state, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(child)).Output()
+	var exitErr *exec.ExitError
+	if err != nil && (!errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || len(exitErr.Stderr) != 0) {
+		t.Fatal(err)
+	}
+	if stat := strings.TrimSpace(string(state)); stat != "" && !strings.HasPrefix(stat, "Z") {
+		_ = syscall.Kill(child, syscall.SIGKILL)
+		t.Fatalf("auth descendant %d survived cancellation: %s", child, stat)
+	}
+}
+
 func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
 	// ServesProfileType & NativeBase
 	for typ, want := range map[string]bool{"token": true, "apikey": true, "proxy": true, "provider": true, "sub": true, "bogus": false} {
@@ -1601,7 +1668,7 @@ func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
 	// SubToken refresh path
 	reads := 0
 	authRan := false
-	tok, err := SubToken(t.TempDir(), func(string) (string, string, error) {
+	tok, err := SubToken(context.Background(), t.TempDir(), func(string) (string, string, error) {
 		reads++
 		if reads == 1 {
 			return "", "", errors.New("token expired")

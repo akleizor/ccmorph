@@ -117,11 +117,10 @@ func StopGroup(pgid int, exited <-chan struct{}, grace time.Duration) {
 	DrainGroup(pgid, time.Second)
 }
 
-// BoundedCmd builds an exec.Cmd bound to ctx in its own process group
+// IsolateCmd puts an already-constructed exec.Cmd in its own process group
 // (Setpgid: true), killing the entire group on cancellation and capping
 // post-exit output pipe drains at 500 ms so wedged descendants cannot hang waits.
-func BoundedCmd(ctx context.Context, bin string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, bin, args...)
+func IsolateCmd(cmd *exec.Cmd) *exec.Cmd {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
@@ -131,6 +130,11 @@ func BoundedCmd(ctx context.Context, bin string, args ...string) *exec.Cmd {
 	}
 	cmd.WaitDelay = 500 * time.Millisecond
 	return cmd
+}
+
+// BoundedCmd builds an exec.Cmd bound to ctx and isolated via IsolateCmd.
+func BoundedCmd(ctx context.Context, bin string, args ...string) *exec.Cmd {
+	return IsolateCmd(exec.CommandContext(ctx, bin, args...))
 }
 
 // RunOutput runs bin with BoundedCmd, returns its stdout, and drains any

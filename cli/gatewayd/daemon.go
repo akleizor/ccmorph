@@ -39,7 +39,6 @@ const (
 
 var (
 	errDaemonDraining = errors.New("daemon draining")
-	daemonCoreID      = bridge.CurrentCoreIdentity
 )
 
 func (d *Server) currentVersion() string {
@@ -249,7 +248,7 @@ func NewServer(cfg ServerConfig) *Server {
 		daemonIdle = 0
 	}
 	if cfg.coreID == "" {
-		cfg.coreID = daemonCoreID(cfg.CoreVersion)
+		cfg.coreID = bridge.CurrentCoreIdentity(cfg.CoreVersion)
 	}
 	binPath, _ := os.Executable()
 	d := &Server{

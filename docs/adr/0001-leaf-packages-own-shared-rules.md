@@ -38,8 +38,11 @@ name the leaf; `util` does not re-export it.
   as gone; a check that would delete or tear down state a live session may
   still use as alive. The same package defines shared termination signals
   (`TermSignals`), process-group teardown (`StopGroup`, `DrainGroup`), and
-  bounded process-group commands (`BoundedCmd`, `Run`, `RunOutput`,
-  `RunCombinedOutput`).
+  bounded process-group commands, with `IsolateCmd` as the one isolation choke
+  point: it puts an already-built `exec.Cmd` in its own process group, kills
+  that group on cancellation, and caps post-exit output pipe drains at 500 ms;
+  `BoundedCmd` builds a context-bound command through it, and `Run`,
+  `RunOutput`, `RunCombinedOutput` run through `BoundedCmd`.
 - `profile.ParseConf` (not a leaf: `profile` imports only leaves, and every
   conf reader can reach it): the one line syntax of a profile conf. A line is
   empty, a `#` comment, or `key=value` with no CR, a key with no whitespace,
