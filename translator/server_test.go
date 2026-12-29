@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -658,7 +659,7 @@ func TestTranslatorShutdownBoundsHungHandler(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	shutdown := make(chan error, 1)
-	go func() { shutdown <- shutdownHTTPServer(ts.Config, 50*time.Millisecond) }()
+	go func() { shutdown <- netroute.Shutdown(ts.Config, 50*time.Millisecond) }()
 	deadline := time.NewTimer(250 * time.Millisecond)
 	defer deadline.Stop()
 	select {

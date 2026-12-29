@@ -129,10 +129,8 @@ func snapshotClient(old *snapshot, proxyURL string) *http.Client {
 		return old.client
 	}
 	via := netroute.Parse(proxyURL)
-	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr := netroute.Transport(func(r *http.Request) (*url.URL, error) { return netroute.Proxy(via, r) })
 	tr.MaxIdleConnsPerHost = tr.MaxIdleConns
-	tr.Proxy = func(r *http.Request) (*url.URL, error) { return netroute.Proxy(via, r) }
-	tr.TLSClientConfig = netroute.ExtraCAs()
 	client := &http.Client{Transport: tr, CheckRedirect: shim.RedirectPolicy(false)}
 	if old != nil && old.client != nil {
 		old.client.CloseIdleConnections()
@@ -197,10 +195,11 @@ func Main(args []string, watch func(int) error) int {
 	s := &server{path: *path}
 	snap, err := s.load()
 	if err == nil {
-		srv := http.Server{Addr: net.JoinHostPort(snap.cfg.Host, strconv.Itoa(snap.cfg.Port)), Handler: s, ReadHeaderTimeout: 10 * time.Second}
+		srv := netroute.NewServer(http.Handler(s), 0)
+		srv.Addr = net.JoinHostPort(snap.cfg.Host, strconv.Itoa(snap.cfg.Port))
 		ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
 		defer stop()
-		err = runHTTPServer(ctx, &srv)
+		err = runHTTPServer(ctx, srv)
 		if err == nil {
 			return 0
 		}
@@ -217,24 +216,15 @@ func runHTTPServer(ctx context.Context, srv *http.Server) error {
 	go func() { result <- srv.ListenAndServe() }()
 	select {
 	case err := <-result:
-		return errors.Join(err, shutdownHTTPServer(srv, ServerShutdownTimeout))
+		return errors.Join(err, netroute.Shutdown(srv, ServerShutdownTimeout))
 	case <-ctx.Done():
-		stopErr := shutdownHTTPServer(srv, ServerShutdownTimeout)
+		stopErr := netroute.Shutdown(srv, ServerShutdownTimeout)
 		err := <-result
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
 		}
 		return errors.Join(err, stopErr)
 	}
-}
-
-func shutdownHTTPServer(srv *http.Server, wait time.Duration) error {
-	ctx, cancel := context.WithTimeout(context.Background(), wait)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		return errors.Join(err, srv.Close())
-	}
-	return nil
 }
 
 func sameFile(a, b os.FileInfo) bool {

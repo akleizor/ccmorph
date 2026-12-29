@@ -176,7 +176,7 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 		shutdownTimeout: proxyShutdownTimeout, releaseJoinTimeout: proxyReleaseJoinTimeout,
 	}
 	p.rp = p.reverseProxy()
-	p.srv = &http.Server{Handler: p, ReadHeaderTimeout: 30 * time.Second}
+	p.srv = netroute.NewServer(http.Handler(p), 30*time.Second)
 	p.tunnels.serving.Go(func() { serveProxyHTTP(p.srv, ln, serveLog) })
 	if o.Budget == nil && p.budget != nil && o.Profile != "" {
 		p.warmDone = p.budget.Warm(o.Profile)
@@ -329,6 +329,7 @@ func (p *Proxy) Close() {
 
 func (p *Proxy) shutdown() {
 	tunnels := p.tunnels.stop()
+	// The listener and all tunnels share one shutdown deadline.
 	ctx, cancel := context.WithTimeout(context.Background(), p.shutdownTimeout)
 	defer cancel()
 	var shuttingDown sync.WaitGroup
@@ -1109,9 +1110,10 @@ func isInference(path string) bool {
 }
 
 func proxyTransport(upstream *url.URL, tlsConfig *tls.Config) *http.Transport {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy = func(r *http.Request) (*url.URL, error) { return hopFor(upstream, r) }
-	tr.TLSClientConfig = tlsConfig.Clone()
+	tr := netroute.Transport(func(r *http.Request) (*url.URL, error) { return hopFor(upstream, r) })
+	if tlsConfig != nil {
+		tr.TLSClientConfig = tlsConfig.Clone()
+	}
 	tr.ForceAttemptHTTP2 = true
 	return tr
 }
@@ -1221,14 +1223,11 @@ func (t rawTunnel) Close() error {
 // CONNECT to api.anthropic.com.
 func (p *Proxy) serveTLS(raw net.Conn) {
 	conn := tls.Server(raw, &tls.Config{GetCertificate: p.leafFor, NextProtos: []string{"http/1.1"}})
-	srv := &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			u := *r.URL
-			u.Scheme, u.Host = firstParty.Scheme, firstParty.Host
-			p.forward(w, r, &u, nil, nil)
-		}),
-		ReadHeaderTimeout: 5 * time.Minute,
-	}
+	srv := netroute.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u := *r.URL
+		u.Scheme, u.Host = firstParty.Scheme, firstParty.Host
+		p.forward(w, r, &u, nil, nil)
+	}), 5*time.Minute)
 	ln := &oneConn{conn: conn, done: make(chan struct{})}
 	if !p.tunnels.add(srv, ln) {
 		_ = ln.Close()

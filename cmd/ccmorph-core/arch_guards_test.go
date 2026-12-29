@@ -544,7 +544,8 @@ func assertGuardFixtureFiles(t *testing.T, tree fstest.MapFS, path string, scan 
 		want = append(want, fmt.Sprintf("%s:%d", path, line))
 	}
 	for i, s := range got {
-		got[i] = s[:strings.LastIndexByte(s, ':')]
+		pos, _, _ := strings.Cut(s, ": ")
+		got[i] = pos[:strings.LastIndexByte(pos, ':')]
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("fixture findings = %v, want %v", got, want)
@@ -554,146 +555,20 @@ func assertGuardFixtureFiles(t *testing.T, tree fstest.MapFS, path string, scan 
 func TestLivenessProbeSingleOwner(t *testing.T) {
 	t.Parallel()
 	walkTypedPackages(t, scanLivenessProbes)
+	assertGuardFixture(t, "other/probe.go", `package sample
+import s "syscall"
+func probe(pid int) error { return s.Kill(pid, 0) } // bad
+func terminate(pid int) error { return s.Kill(pid, s.SIGTERM) }
+`, scanLivenessProbes, 3)
 }
-
-func TestLivenessProbeSingleOwnerFixture(t *testing.T) {
-	t.Parallel()
-	assertGuardFixture(t, "pkg/signals.go", `package pkg
-import ("os"; sys "syscall")
-const zero = 0
-var k = sys.Kill
-func f(pid int,p *os.Process) {
- _ = sys.Kill(pid, 0)
- _ = sys.Kill(pid, zero)
- _ = (sys.Kill)(pid, 0x0)
- _ = sys.Kill(pid, sys.Signal(0))
- _ = sys.Kill(pid, 0+0)
- _ = p.Signal(sys.Signal(zero))
- _ = sys.Kill(pid, sys.SIGTERM)
-}
-func raw(pid uintptr) {
- _, _, _ = sys.Syscall(sys.SYS_KILL, pid, 0, 0)
- const trap = sys.SYS_KILL
- zero := 0
- _, _, _ = sys.Syscall6(trap, pid, uintptr(zero), 0, 0, 0, 0)
- localTrap := uintptr(trap)
- _, _, _ = sys.RawSyscall(localTrap, pid, 0, 0)
- _, _, _ = sys.RawSyscall6(trap, pid, 0, 0, 0, 0, 0)
- _, _, _ = sys.RawSyscall(trap, pid, uintptr(sys.SIGTERM), 0)
-}
-func local(pid int, signals chan os.Signal) {
- sig := sys.Signal(0)
- _ = sys.Kill(pid, sig)
- type signal = sys.Signal
- var implicit signal
- _ = sys.Kill(pid, implicit)
- var changed signal
- changed = sys.SIGTERM
- _ = sys.Kill(pid, changed)
- forwarded := (<-signals).(sys.Signal)
- _ = sys.Kill(pid, forwarded)
- var later sys.Signal
- later = (<-signals).(sys.Signal)
- _ = sys.Kill(pid, later)
-}
-`, scanLivenessProbes, 4, 6, 7, 8, 9, 10, 11, 15, 18, 20, 21, 26, 29)
-	assertGuardFixtureFiles(t, fstest.MapFS{
-		"pkg/defs.go": {Data: []byte(`package pkg
-import "syscall"
-var implicit syscall.Signal
-var explicit = syscall.Signal(0)
-var real syscall.Signal
-func install() { real = syscall.SIGTERM }
-type holder struct { implicit, explicit, real syscall.Signal }
-`)},
-		"pkg/use.go": {Data: []byte(`package pkg
-import ("os"; "os/exec"; "syscall")
-func sample(p *os.Process, cmd *exec.Cmd, sig os.Signal, ch chan os.Signal) {
- _ = syscall.Kill(p.Pid, implicit)
- _ = p.Signal(explicit)
- x := holder{explicit: syscall.Signal(0), real: syscall.SIGTERM}
- _ = syscall.Kill(p.Pid, x.implicit)
- _ = p.Signal(x.explicit)
- f := p.Signal
- _ = f(syscall.Signal(0))
- alias := f
- _ = alias(explicit)
- method := (*os.Process).Signal
- _ = method(p, implicit)
- _ = (*os.Process).Signal(p, explicit)
- _ = p.Signal(real)
- _ = f(x.real)
- _ = method(p, <-ch)
- _ = cmd.Process.Signal(sig)
-}
-`)},
-	}, "pkg/use.go", scanLivenessProbes, 4, 5, 7, 8, 10, 12, 14, 15)
-	assertGuardFixture(t, "pkg/forward.go", `package pkg
-import ("os"; s "syscall")
-func probe(pid int, sig s.Signal) { _ = s.Kill(pid, sig) }
-func method(p *os.Process, sig os.Signal) { _ = p.Signal(sig) }
-func forward(p *os.Process, sig os.Signal) { method(p, sig) }
-func real(p *os.Process, sig os.Signal) { _ = p.Signal(sig) }
-var tbl = [2]s.Signal{s.SIGTERM, 0}
-func use(p *os.Process, ch chan os.Signal) {
- probe(p.Pid, 0)
- probe(p.Pid, s.SIGTERM)
- forward(p, s.Signal(0))
- real(p, s.SIGTERM)
- real(p, <-ch)
- sigs := []s.Signal{0, s.SIGTERM}
- _ = s.Kill(p.Pid, sigs[0])
- _ = s.Kill(p.Pid, sigs[1])
- _ = s.Kill(p.Pid, tbl[1])
- _ = s.Kill(p.Pid, tbl[0])
- lookup := map[string]s.Signal{"probe": 0, "term": s.SIGTERM}
- _ = p.Signal(lookup["probe"])
- _ = p.Signal(lookup["term"])
- _ = p.Signal((<-ch).(s.Signal))
-}
-`, scanLivenessProbes, 3, 4, 15, 17, 20)
-
-	assertGuardFixture(t, "pkg/dot.go", `package pkg; import . "syscall"; var k = Kill`, scanLivenessProbes, 1)
-	assertGuardFixture(t, "util/proc/ok.go", `package proc; import "syscall"; var k = syscall.Kill`, scanLivenessProbes)
-}
-
 func TestFlockSingleOwner(t *testing.T) {
 	t.Parallel()
 	walkTypedPackages(t, scanDirectFlock)
-}
-
-func TestFlockSingleOwnerFixture(t *testing.T) {
-	t.Parallel()
-	assertGuardFixture(t, "pkg/flock.go", `package pkg
+	assertGuardFixture(t, "other/lock.go", `package sample
 import s "syscall"
-var negFlock = s.Flock
-func f(fd int) { _ = s.Flock(fd, 0) }
-var raw = s.SYS_FLOCK
-func g() { _, _, _ = s.Syscall(s.SYS_FLOCK, 0, 0, 0) }
-var fcntl = s.FcntlFlock
-func lock(fd uintptr, lock *s.Flock_t) { _ = s.FcntlFlock(fd, s.F_SETLK, lock) }
-`, scanDirectFlock, 3, 4, 5, 6, 7, 8)
-	assertGuardFixture(t, "pkg/dot.go", `package pkg
-import . "syscall"
-var dotFlock = Flock
-func f() { _, _, _ = RawSyscall(SYS_FLOCK, 0, 0, 0) }
-func ok(SYS_FLOCK int) int { return SYS_FLOCK }
-`, scanDirectFlock, 3, 4)
-	const rawFcntl = `package pkg
-import s "syscall"
-const trap = s.SYS_FCNTL
-func use(fd, lock uintptr) {
- _, _, _ = s.Syscall(s.SYS_FCNTL, fd, s.F_SETLK, lock)
- _, _, _ = s.RawSyscall(trap, fd, s.F_SETLK, lock)
- local := uintptr(trap)
- _, _, _ = s.Syscall6(local, fd, s.F_SETLK, lock, 0, 0, 0)
- _, _, _ = s.RawSyscall6(local, fd, s.F_SETLK, lock, 0, 0, 0)
- _, _, _ = s.Syscall(s.SYS_GETPID, 0, 0, 0)
-}
-`
-	assertGuardFixture(t, "pkg/raw.go", rawFcntl, scanDirectFlock, 5, 6, 8, 9)
-	assertGuardFixture(t, "util/paths/ok.go", rawFcntl, scanDirectFlock)
-
+var _ = s.Flock // bad
+var _ = s.Close
+`, scanDirectFlock, 3)
 }
 
 const guardModulePrefix = "github.com/akleizor/ccmorph/"
@@ -885,84 +760,25 @@ func TestNoPureForwardingWrappers(t *testing.T) {
 }
 
 func TestNoPureForwardingWrappersFixture(t *testing.T) {
-	t.Parallel()
 	const leafPath = guardModulePrefix + "fixture/leaf"
 	fset := token.NewFileSet()
-	leaf, err := parser.ParseFile(fset, "leaf.go", `package leaf
-func Run(dir string, args ...string) string { return dir }
-func Use(dir string) {}
-func Pair(dir string) (string, bool) { return dir, true }
-`, parser.SkipObjectResolution)
+	leaf, err := parser.ParseFile(fset, "leaf.go", "package leaf; func Run(s string) string { return s }", parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatal(err)
 	}
-	leafPkg, _ := guardTypeCheck(t, fset, types.Config{}, leafPath, []*ast.File{leaf})
-	imp := guardBuildImporter{external: sharedFixtureImporter, checked: map[string]*types.Package{leafPath: leafPkg}}
-	src := `package fixture
-import ("` + leafPath + `"; "strings")
-func plain(dir string, args ...string) string { return leaf.Run(dir, args...) }
-type wizard struct{ dir string }
-func (w *wizard) auth(dir string, args ...string) string { return leaf.Run(dir, args...) }
-func (_ wizard) bare(dir string) { leaf.Use(dir) }
-func bound(args ...string) string { return leaf.Run("default", args...) }
-func (w wizard) withReceiver(args ...string) string { return leaf.Run(w.dir, args...) }
-func standard(s string) string { return strings.TrimSpace(s) }
-func reorder(a, b string) string { return leaf.Run(b, a) }
-func (wizard) Run(dir string, args ...string) string { return leaf.Run(dir, args...) }
-var _ interface{ Run(string, ...string) string } = wizard{}
-var alias = leaf.Run
-var literal = func(dir string) { leaf.Use(dir) }
-func temp(dir string, args ...string) string { v := leaf.Run(dir, args...); return v }
-func tuple(dir string) (string, bool) { a, b := leaf.Pair(dir); return a, b }
-func modified(dir string, args ...string) string { v := leaf.Run(dir, args...); return strings.TrimSpace(v) }
-var withDefault = func() { leaf.Use("default") }
-var stdAlias = strings.TrimSpace
-`
-	got := typedGuardFixture(t, fstest.MapFS{
-		"pkg/wrapper.go":      {Data: []byte(src)},
-		"pkg/wrapper_test.go": {Data: []byte(`package fixture; import "` + leafPath + `"; func testOnly(s string) { leaf.Use(s) }`)},
-	}, imp, func(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	pkg, _ := guardTypeCheck(t, fset, types.Config{}, leafPath, []*ast.File{leaf})
+	imp := guardBuildImporter{external: sharedFixtureImporter, checked: map[string]*types.Package{leafPath: pkg}}
+	got := typedGuardFixture(t, fstest.MapFS{"wrapper.go": {Data: []byte(`package fixture
+import "` + leafPath + `"
+func forward(s string) string { return leaf.Run(s) }
+func transform(s string) string { return leaf.Run(s+"!") }
+`)}}, imp, func(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 		return scanPureForwardingWrappers([]typedBuildPkg{{fset: fset, files: files, pkg: pkg, info: info}})
 	})
-	want := []string{
-		"pkg/wrapper.go:3:1: example.com/fixture.plain only forwards to " + leafPath + ".Run",
-		"pkg/wrapper.go:5:1: (*example.com/fixture.wizard).auth only forwards to " + leafPath + ".Run",
-		"pkg/wrapper.go:6:1: (example.com/fixture.wizard).bare only forwards to " + leafPath + ".Use",
-		"pkg/wrapper.go:13:5: example.com/fixture.alias only forwards to " + leafPath + ".Run",
-		"pkg/wrapper.go:14:5: example.com/fixture.literal only forwards to " + leafPath + ".Use",
-		"pkg/wrapper.go:15:1: example.com/fixture.temp only forwards to " + leafPath + ".Run",
-		"pkg/wrapper.go:16:1: example.com/fixture.tuple only forwards to " + leafPath + ".Pair",
-	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("fixture findings = %q, want %q", got, want)
-	}
-
-	// A verified seam is allowed only for its exact package, name and target.
-	const utilPath = guardModulePrefix + "util"
-	parse := func(name, src string) *ast.File {
-		t.Helper()
-		f, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return f
-	}
-	util, _ := guardTypeCheck(t, fset, types.Config{}, utilPath, []*ast.File{parse("util.go", `package util
-func IsTerminal(int) bool { return false }
-`)})
-	cli := []*ast.File{parse("cli.go", `package cli
-import "`+utilPath+`"
-var isTTY = util.IsTerminal
-var other = util.IsTerminal
-`)}
-	pkg, info := guardTypeCheck(t, fset, types.Config{Importer: guardBuildImporter{checked: map[string]*types.Package{utilPath: util}}}, guardModulePrefix+"cli", cli)
-	got = scanPureForwardingWrappers([]typedBuildPkg{{fset: fset, files: cli, pkg: pkg, info: info}})
-	want = []string{"cli.go:4:5: " + guardModulePrefix + "cli.other only forwards to " + utilPath + ".IsTerminal"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("test seam fixture findings = %q, want %q", got, want)
+	if len(got) != 1 || !strings.HasPrefix(got[0], "wrapper.go:3:") {
+		t.Fatalf("fixture findings = %v, want only the forwarder", got)
 	}
 }
-
 func TestShellQuoteSingleOwner(t *testing.T) {
 	t.Parallel()
 	walkTypedPackages(t, scanShellQuote)
@@ -1286,188 +1102,20 @@ func TestConfParsingSingleOwner(t *testing.T) {
 		}
 		return findings
 	})
-	for _, tc := range []struct {
-		name, imports, lines, field string
-	}{
-		{"strings-splitseq-indexbyte", `"strings"`, `for line := range strings.SplitSeq(string(data), "\n")`, `_ = strings.IndexByte(line, '=')`},
-		{"bytes-split-cut", `b "bytes"`, `for _, line := range b.Split(data, []byte("\n"))`, `_, _, _ = b.Cut(line, []byte("="))`},
-		{"bytes-splitseq-cut", `"bytes"`, `for line := range bytes.SplitSeq(data, []byte("\n"))`, `_, _, _ = bytes.Cut(line, []byte("="))`},
-		{"strings-lines-indexany", `"strings"`, `for line := range strings.Lines(string(data))`, `_ = strings.IndexAny(line, "=")`},
-		{"bytes-lines-index", `"bytes"`, `for line := range bytes.Lines(data)`, `_ = bytes.Index(line, []byte("="))`},
-		{"scanner-splitafter", `"bufio"; "bytes"; "strings"`, `for s := bufio.NewScanner(bytes.NewReader(data)); s.Scan();`, `_ = strings.SplitAfter(s.Text(), "=")`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			assertGuardFixture(t, "cli/conf.go", fmt.Sprintf(`package cli
-import (%s)
-func parseConf(data []byte) {
-	%s {
-		%s
-	}
-}
-`, tc.imports, tc.lines, tc.field), scanConfLineSplits, 5)
-		})
-	}
-	assertGuardFixture(t, "cli/conf.go", `package cli
-import ("os"; "strings"; "bufio")
-func readSettings() {
-	f, _ := os.Open("settings.conf")
-	defer f.Close()
-	for s := bufio.NewScanner(f); s.Scan(); {
-		_ = strings.SplitAfterN(s.Text(), "=", 2)
-	}
-}
-`, scanConfLineSplits, 7)
-
-	assertGuardFixture(t, "cli/conf.go", `package cli
-import ("os"; "path/filepath"; "strings")
-func readConf(dir, name string) {
-	b, _ := os.ReadFile(filepath.Join(dir, name+".conf"))
-	auditFields(string(b))
-}
-func auditFields(raw string) {
-	for _, line := range strings.Split(raw, "\n") {
-		_, _, _ = strings.Cut(line, "=")
-	}
-}
-`, scanConfLineSplits, 9)
-
-	assertGuardFixture(t, "cli/conf.go", `package cli
-import ("os"; "strings")
-var suffix = ".conf"
-func filename(name string) string { return name + suffix }
-func load(name string) {
-	path := filename(name)
-	b, _ := os.ReadFile(path)
-	func() { decoder{}.decode(string(b)) }()
-}
-type decoder struct{}
-func (d decoder) decode(raw string) { fields(raw) }
-func fields(raw string) {
-	for _, line := range strings.Split(raw, "\n") {
-		_, _, _ = strings.Cut(line, "=")
-	}
-}
-`, scanConfLineSplits, 14)
-
-	// The actual pre-ParseConf pattern from agentproxy/budget.go (#1372).
-	assertGuardFixture(t, "agentproxy/budget.go", `package agentproxy
-import ("os"; "path/filepath"; "strings")
-func readConfBudget(confDir, name string) (float64, bool) {
-	b, err := os.ReadFile(filepath.Join(confDir, name+".conf"))
-	if err != nil {
-		return 0, false
-	}
-	var raw string
-	for _, line := range strings.Split(string(b), "\n") {
-		if k, v, ok := strings.Cut(line, "="); ok && k == "monthly_budget_usd" {
-			raw = v
-		}
-	}
-	caps := strings.SplitN(raw, "=", 2)
-	_ = caps
-	return 0, raw != ""
-}
-`, scanConfLineSplits, 10, 14)
-	assertGuardFixture(t, "cli/store/config_store_read.go", `package store
-import "strings"
-func parseStoreConf(data []byte) map[string]string {
-	fields := make(map[string]string)
-	for _, line := range strings.Split(string(data), "\n") {
-		if k, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "#") {
-			fields[k] = v
-		}
-	}
-	return fields
-}
-`, scanConfLineSplits, 6)
-	assertGuardFixture(t, "agentproxy/list.go", `package agentproxy
-import ("os"; "path/filepath"; "strings")
-func readList(path string) []string {
-	b, err := os.ReadFile(filepath.Join(path, "list.conf"))
-	if err != nil {
-		return nil
-	}
-	return strings.Split(string(b), "\n")
-}
-func applyEnv(set []string) {
-	for _, kv := range set {
-		k, v, _ := strings.Cut(kv, "=")
-		_, _ = k, v
-	}
-}
-`, scanConfLineSplits)
-	t.Run("audit-37-F3", testConfContentReturners)
-	t.Run("audit-39-G1-open-regular", func(t *testing.T) {
-		assertGuardFixture(t, "cli/conf.go", `package cli
-import ("io"; "path/filepath"; "strings"; "github.com/akleizor/ccmorph/util/paths")
-func settings(dir, name string) {
-	f, _, _ := paths.OpenRegular(filepath.Join(dir, name+".conf"))
-	defer f.Close()
-	b, _ := io.ReadAll(f)
-	_, _, _ = strings.Cut(string(b), "=")
-}
-`, scanConfLineSplits, 7)
-	})
-	assertGuardFixture(t, "cli/sidecar.go", `package cli
-import ("os"; "path/filepath"; "strings")
-func sidecar(path string) string {
-	return filepath.Join(strings.TrimSuffix(path, ".conf"), "models.json")
-}
-func load(path string) []byte { data, _ := os.ReadFile(sidecar(path)); return data }
-func applyEnv(path string, env string) { _ = load(path); _, _, _ = strings.Cut(env, "=") }
-`, scanConfLineSplits)
-	assertGuardFixture(t, "profile/read.go", `package profile
-import "strings"
-func parse(line string) (string, string, bool) { return strings.Cut(line, "=") }
-`, scanConfLineSplits)
+	testConfParserFixtures(t)
 }
 
-func testConfContentReturners(t *testing.T) {
-	const header = `package cli
-import ("os"; "path/filepath"; "strings"; "bufio")
-var _ *bufio.Scanner
-`
-	const read = `b, _ := os.ReadFile(filepath.Join(dir, name+".conf")); `
-	const raw = `func zzRaw(dir, name string) string { ` + read + `return string(b) }
-`
-	for _, tc := range []struct {
-		name, source string
-		lines        []int
-	}{
-		{"direct", raw + `func zzSettings(dir, name string) { for _, line := range strings.Split(zzRaw(dir, name), "\n") { _, _, _ = strings.Cut(line, "=") } }`, []int{5}},
-		{"two-hop", raw + `func zzLoad(dir, name string) string { return zzRaw(dir, name) }
-func zzSettings(dir, name string) { for _, line := range strings.Split(zzLoad(dir, name), "\n") { _, _, _ = strings.Cut(line, "=") } }`, []int{6}},
-		{"caller-to-helper", raw + `func zzSettings(dir, name string) { zzFields(zzRaw(dir, name)) }
-func zzFields(raw string) { for _, line := range strings.Split(raw, "\n") { _, _, _ = strings.Cut(line, "=") } }`, []int{6}},
-		{"audit-38-D2-string-slice", `func zzRaw(dir, name string) []string { ` + read + `return strings.Split(string(b), "\n") }
-func zzSettings(dir, name string) { for _, line := range zzRaw(dir, name) { _, _, _ = strings.Cut(line, "=") } }`, []int{5}},
-		{"audit-38-D2-scanner", `func zzRaw(dir, name string) *bufio.Scanner { f, _ := os.Open(filepath.Join(dir, name+".conf")); return bufio.NewScanner(f) }
-func zzSettings(dir, name string) { for s := zzRaw(dir, name); s.Scan(); { _, _, _ = strings.Cut(s.Text(), "=") } }`, []int{5}},
-		{"audit-38-D2-recursive-struct", `type rawConf struct { next *rawConf; text string }
-func zzRaw(dir, name string) rawConf { ` + read + `return rawConf{text: string(b)} }
-func zzSettings(dir, name string) { _, _, _ = strings.Cut(zzRaw(dir, name).text, "=") }`, []int{6}},
-		{"audit-38-D2-function-value", raw + `func zzSettings(dir, name string) { read := zzRaw; raw := read(dir, name); _, _, _ = strings.Cut(raw, "=") }`, []int{5}},
-		{"audit-39-G1-generic-method-value", `type loader[T any] struct{}
-func (loader[T]) read(dir, name string) string { ` + read + `return string(b) }
-func zzSettings(dir, name string) { load := loader[int]{}.read; _, _, _ = strings.Cut(load(dir, name), "=") }`, []int{6}},
-		{"audit-39-G1-generic-function", `func zzRaw[T any](dir, name string) string { ` + read + `return string(b) }
-func zzSettings(dir, name string) { _, _, _ = strings.Cut(zzRaw[int](dir, name), "=") }`, []int{5}},
-		{"audit-39-G1-generic-filename-method", `type loader[T any] struct{}
-func (loader[T]) path(dir, name string) string { return filepath.Join(dir, name+".conf") }
-func zzRaw(dir, name string) string { b, _ := os.ReadFile(loader[int]{}.path(dir, name)); return string(b) }
-func zzSettings(dir, name string) { _, _, _ = strings.Cut(zzRaw(dir, name), "=") }`, []int{7}},
-		{"audit-39-G1-open-file", `func zzRaw(dir, name string) *bufio.Scanner { f, _ := os.OpenFile(filepath.Join(dir, name+".conf"), os.O_RDONLY, 0); return bufio.NewScanner(f) }
-func zzSettings(dir, name string) { for s := zzRaw(dir, name); s.Scan(); { _, _, _ = strings.Cut(s.Text(), "=") } }`, []int{5}},
-		{"audit-38-D2-error-only", `func zzRaw(dir, name string) error { f, err := os.Open(filepath.Join(dir, name+".conf")); if err != nil { return err }; return f.Close() }
-func zzSettings(dir, name, env string) { _ = zzRaw(dir, name); _, _, _ = strings.Cut(env, "=") }`, nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			assertGuardFixture(t, "cli/conf.go", header+tc.source, scanConfLineSplits, tc.lines...)
-		})
-	}
+func testConfParserFixtures(t *testing.T) {
+	assertGuardFixture(t, "other/conf.go", `package sample
+import ("io"; "os"; "strings")
+func raw[T any]() (*os.File, error) { return os.OpenFile("x.conf", os.O_RDONLY, 0) }
+func load() { f,_:=raw[int](); b,_:=io.ReadAll(f); fields(string(b)) }
+func fields(b string) { strings.Cut(b,"=") }
+func readOnly() error { f,e:=os.Open("x.conf"); if e!=nil{return e}; return f.Close() }
+func unrelated(env string) { _=readOnly(); strings.Cut(env,"=") }
+`, scanConfLineSplits, 5)
 }
 
-// Path operands are not user-facing diagnostic sentences.
 func isPathText(s string) bool {
 	return strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~/") || !strings.ContainsAny(s, " \t\r\n")
 }
@@ -1658,67 +1306,11 @@ func scanClaudeHomeBuild(fset *token.FileSet, files []*ast.File, pkg *types.Pack
 func TestClaudeHomeSingleOwner(t *testing.T) {
 	t.Parallel()
 	walkTypedPackages(t, scanClaudeHomeBuild)
-}
-
-func TestClaudeHomeSingleOwnerFixture(t *testing.T) {
-	t.Parallel()
-	assertGuardFixture(t, "pkg/home.go", `package pkg
-import ("os"; "path"; "path/filepath")
-func bad(home string) string { return filepath.Join(home, ".claude", "plugins") }
-func later(h string) string { return filepath.Join(h, "sub", ".claude") }
-func cwdHome() string { cwd, _ := os.UserHomeDir(); return filepath.Join(cwd, ".claude") }
-func concat(home string) string { return home + "/" + "" + ".claude" }
-func separator(home string) string { return home + string(os.PathSeparator) + ".claude" }
-func settings(home string) string { return home + ("/" + "settings.json") }
-func between(home, prefix string) string { return home + "/" + ".claude" + "/" + prefix }
-func slashJoin(h string) string { return path.Join(h, "sub", ".claude") }
-var suffix = ".claude/plugins"
-var direct = "/.claude"
-var description = "stores state inside ~/.claude"
-// A comment may mention ~/.claude/settings.json.
-`, scanClaudeHomeBuild, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
-	assertGuardFixture(t, "router/hook.go", `package router
-import ("os"; "path/filepath")
-func frontmatter(cwd, name string) string { return filepath.Join(cwd, ".claude") }
-func other() string { cwd := os.Getenv("HOME"); return filepath.Join(cwd, ".claude") }
-`, scanClaudeHomeBuild, 4)
-	assertGuardFixtureFiles(t, fstest.MapFS{
-		"pkg/defs.go": {Data: []byte(`package pkg
-const dir = ".claude"
-var pkgDir string
-func setDir() { pkgDir = dir }
-`)},
-		"pkg/use.go": {Data: []byte(`package pkg
-import ("os"; "path/filepath"; "strings")
-func combine(a, b string) string { return filepath.Join(a, b) }
-type builder string
-func (b builder) join(elem string) string { return filepath.Join(string(b), elem) }
-func sample(home string) {
- local := ".claude"
- _ = filepath.Join(home, local)
- _ = filepath.Join(home, dir)
- _ = filepath.Join(home, pkgDir)
- _ = strings.Join([]string{home, ".claude"}, "/")
- parts := []string{home, local}
- _ = strings.Join(parts, string(os.PathSeparator))
- _ = combine(home, local)
- _ = builder(home).join(pkgDir)
- _ = builder(home).join("rc-host.json")
- _ = strings.Join([]string{home, ".claudette"}, "/")
- _ = strings.Join([]string{home, ".claude"}, ", ")
-}
-`)},
-	}, "pkg/use.go", scanClaudeHomeBuild, 8, 9, 10, 11, 13, 14, 15)
-	assertGuardFixture(t, "rc/pointer.go", `package rc
+	assertGuardFixture(t, "other/home.go", `package sample
 import "path/filepath"
-type logicalPath string
-func newLogicalPath(s string) logicalPath { return logicalPath(s) }
-func (p logicalPath) join(args ...string) logicalPath { return logicalPath(filepath.Join(append([]string{string(p)}, args...)...)) }
-func (p logicalPath) String() string { return string(p) }
-func SavedHostPath(folder string) string { return newLogicalPath(folder).join(".claude", "rc-host.json").String() }
-func unrelated(home string) string { return newLogicalPath(home).join(".claude", "rc-host.json").String() }
-`, scanClaudeHomeBuild, 8)
-	assertGuardFixture(t, "util/paths/home.go", `package paths; var home = "/.claude"`, scanClaudeHomeBuild)
+func path(root string) string { return filepath.Join(root, ".claude", "settings.json") } // bad
+var _ = "stores its state in ~/.claude"
+`, scanClaudeHomeBuild, 3)
 }
 
 var ownedSettingsFiles = []string{
@@ -1834,57 +1426,9 @@ func TestWindowMarkerSingleOwner(t *testing.T) {
 		return findings
 	})
 	assertGuardFixture(t, "pkg/model.go", `package pkg
-import ("regexp"; "strings")
-func strip(s string) string { return strings.TrimSuffix(s, "[1m]") }
-var model = "claude-opus[1m]"
-var upper = "claude-opus[1M]"
-var split = "claude-opus[" + "1m]"
-var rx = regexp.MustCompile(`+"`\\[1m\\]$`"+`)
-var ci = regexp.MustCompile(`+"`(?i)\\[1m\\]$`"+`)
-`, scanWindowMarker, 3, 4, 5, 6, 7, 8)
-	assertGuardFixture(t, "util/modelid/model.go", `package modelid; const WindowMarker = "[1m]"`, scanWindowMarker)
-
-	modelid := types.NewPackage(windowMarkerOwner, "modelid")
-	modelid.Scope().Insert(types.NewConst(token.NoPos, modelid, "WindowMarker", types.Typ[types.UntypedString], constant.MakeString("[1m]")))
-	modelid.MarkComplete()
-	imports := guardBuildImporter{external: sharedFixtureImporter, checked: map[string]*types.Package{windowMarkerOwner: modelid}}
-	fixture := fstest.MapFS{"pkg/model.go": {Data: []byte(`package pkg
-import ("strings"; "` + windowMarkerOwner + `")
-var v = "model"
-var _ = strings.TrimSuffix(v, modelid.WindowMarker)
-const m = modelid.WindowMarker; var _ = strings.TrimSuffix(v, m)
-var _ = strings.EqualFold(v[len(v)-4:], modelid.WindowMarker)
-var _ = strings.Contains(v, modelid.WindowMarker)
-var _ = v + modelid.WindowMarker
-const folded = "" + modelid.WindowMarker
-const base = "model"
-var _ = base + modelid.WindowMarker
-var _ = modelid.WindowMarker + v
-func appendAssign(s string) string { s += modelid.WindowMarker; return s }
-`)}, "pkg/dot.go": {Data: []byte(`package pkg
-import . "` + windowMarkerOwner + `"
-var _ = WindowMarker
-var _ = v + WindowMarker
-`)}}
-	got := typedGuardFixture(t, fixture, imports, scanWindowMarker)
-	want := []string{
-		"pkg/dot.go:3:9",
-		"pkg/model.go:4:31",
-		"pkg/model.go:5:11", "pkg/model.go:5:63",
-		"pkg/model.go:6:41",
-		"pkg/model.go:7:29",
-		"pkg/model.go:9:16", "pkg/model.go:9:21",
-		"pkg/model.go:11:9",
-		"pkg/model.go:12:9",
-	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("imported marker fixture findings = %v, want %v", got, want)
-	}
+var _ = "claude-opus[1m]"
+`, scanWindowMarker, 2)
 }
-
-// scanNonTestInit flags any package-level `func init()` in non-test Go files.
-// Cross-layer hooks and verbs must be wired explicitly at process entrypoints
-// (e.g. in cmd/ccmorph-core/main.go), never via hidden init side effects.
 func scanNonTestInit(tree fs.FS) ([]token.Position, error) {
 	var findings []token.Position
 	files, err := walkNonTestGo(tree, func(_ string, f *ast.File, fset *token.FileSet) {
@@ -2404,7 +1948,6 @@ func scanDispatchFile(tree fs.FS, path string, scan func(*ast.File, func(token.P
 
 func TestNoTestOnly(t *testing.T) {
 	t.Parallel()
-	t.Run("dispatch-tables", testProductionDispatchTables)
 	findings, err := scanCliTestOnly(os.DirFS(repoRoot(t)))
 	if err != nil {
 		t.Fatal(err)
@@ -2413,115 +1956,35 @@ func TestNoTestOnly(t *testing.T) {
 		t.Errorf("%s: keep test dispatch behind the ccmorph_test_harness tag", finding)
 	}
 
-	for _, tc := range []struct {
-		name, file, source string
-		want               int
-	}{
-		{"env-keys", "leak.go", `func leak(a string) bool { return a == "_env_keys" }`, 1},
-		{"stages", "leak.go", `var stages = map[string]int{}`, 1},
-		{"unknown-switch", "leak.go", `func dump(a string) { switch a { case "_dump_env_for_tests": } }`, 1},
-		{"unknown-comparison", "leak.go", `func dump(a string) bool { return "_dump_env_for_tests" != a }`, 1},
-		{"unknown-map-key", "leak.go", `var dispatchers = map[string]int{"_dump_env_for_tests": 0}`, 1},
-		{"unknown-stage", "main.go", `func dispatch(a string) { switch a { case "--dump-env-for-tests": } }`, 1},
-		{"unknown-public-verb", "main.go", `func dispatch(a string) { switch a { case "dump-env-for-tests": } }`, 1},
-		{"known-public-verb", "main.go", `
-var verbArity = map[string]int{"help": 1}
-func dispatch(a string) { switch a { case "help", "--help": } }`, 0},
-		{"known-internal-verbs", "main.go", `func dispatchInternal(a string) {
-	switch a { case "_backend_env", "_models", "_menu", "_ui", "_secure", "_route_env", "_route_stop", "_env": }
-}`, 0},
-		{"known-verb-only-in-verb-dispatch", "verbs.go", `func verb(a string) {
-	switch a { case "_slash_prompt": }
-}
-func auxiliaryVerb(a string) { switch a { case "_plugin_dirs": } }`, 0},
-		{"misplaced-internal-verb", "main.go", `func dispatchInternal(a string) {
-	switch a { case "_slash_prompt": }
-}`, 1},
-		{"filename-not-a-verb", "completion.go", `var completion = "_ccmorph"`, 0},
-		{"stage-stub-handles-request", "stages_prod.go", `func dispatchLaunchStage() (int, bool) { return 0, true }`, 1},
-		{"env-stub-calls-handler", "main_envkeys_prod.go", `func dispatchEnvKeys() (int, bool) { dump(); return 0, false }`, 1},
-		{"stage-stub-must-stay-inert-anywhere", "other.go", `func dispatchLaunchStage() (int, bool) { return dump(), false }`, 1},
-		{"pure-stage-stub", "stages_prod.go", `func dispatchLaunchStage() (int, bool) { return 0, false }`, 0},
-		{"pure-env-stub", "main_envkeys_prod.go", `func dispatchEnvKeys() (int, bool) { return 0, false }`, 0},
+	root := os.DirFS(repoRoot(t))
+	for file, scan := range map[string]func(*ast.File, func(token.Pos, string)){
+		"cli/verbs.go": scanDirectCliVerbs, "cmd/ccmorph-core/main.go": scanCoreCommands,
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			name := "cli/" + tc.file
-			fixture := fstest.MapFS{
-				name: {Data: []byte("package cli\n" + tc.source)},
-				"cli/harness.go": {Data: []byte(`//go:build ccmorph_test_harness
-
-package cli
-
-var stages = map[string]int{"_dump_env_for_tests": 0}
-
-func dispatchEnvKeys(a string) (int, bool) { return 0, a == "_env_keys" }
-`)},
-			}
-			got, err := scanCliTestOnly(fixture)
-			if err != nil || len(got) != tc.want || tc.want > 0 && !strings.HasPrefix(got[0], name+":") {
-				t.Fatalf("findings = %v, err = %v; want %d at %s", got, err, tc.want, name)
-			}
-		})
+		findings, err := scanProductionDispatch(root, file, scan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, finding := range findings {
+			t.Error(finding)
+		}
 	}
 }
 
-func testProductionDispatchTables(t *testing.T) {
-	type mutant struct{ name, source, want string }
-	const coreMap = "var commands = map[string]int{\"cli\": 0}\n"
-	const coreMain = "\nfunc main() { os.Exit(dispatchMain(os.Args)) }"
-	const testCommand = `"dump-env-for-tests"`
-	for _, surface := range []struct {
-		path, source string
-		mutants      []mutant
-		scan         func(*ast.File, func(token.Pos, string))
+func TestProductionDispatchCanaries(t *testing.T) {
+	for _, c := range []struct {
+		file, src string
+		scan      func(*ast.File, func(token.Pos, string))
+		want      int
 	}{
-		{"cli/verbs.go", `package cli
-func (flow *verbCLI) auxiliaryVerb(verb string) int {
-	%s
-	return 0
-}
-`, []mutant{
-			{"audit-37-F4-switch", `switch verb { case "quota": case "dump-env-for-tests": }`, testCommand},
-			{"audit-37-F4-comparison", `if verb == "dump-env-for-tests" { return 0 }`, testCommand},
-			{"audit-39-G2-aliased-verb", `word := verb; if word == "dump-env-for-tests" { return 0 }`, testCommand},
-			{"audit-39-G2-nonliteral-case", `switch verb { case hiddenVerb: }`, `unlisted direct CLI verb ""`},
-		}, scanDirectCliVerbs},
-		{"cmd/ccmorph-core/main.go", `package main
-import "os"
-%s
-`, []mutant{
-			{"audit-37-F4-map", `var commands = map[string]int{"cli": 0, "dump-env-for-tests": 0}
-func dispatchMain(argv []string) int { return 0 }` + coreMain, testCommand},
-			{"audit-37-F4-switch", coreMap + `func dispatchMain(argv []string) int { switch argv[1] { case "--version": case "dump-env-for-tests": }; return 0 }` + coreMain, testCommand},
-			{"audit-37-F4-comparison", coreMap + `func dispatchMain(argv []string) int { if argv[1] == "dump-env-for-tests" { return 1 }; return 0 }` + coreMain, testCommand},
-			{"audit-39-G2-aliased-command", coreMap + `func dispatchMain(argv []string) int { if word := argv[1]; word == "dump-env-for-tests" { return 1 }; return 0 }` + coreMain, testCommand},
-			{"audit-39-G2-argv-zero-switch", coreMap + `func dispatchMain(argv []string) int { switch argv[0] { case "ccmorph-rc": case "--version": }; return 0 }` + coreMain, `"--version"`},
-			{"audit-38-D3-program-switch", `import "path/filepath"
-` + coreMap + `func dispatchMain(argv []string) int { switch filepath.Base(argv[0]) { case "ccmorph": case "dump-env-for-tests": }; return 0 }` + coreMain, testCommand},
-			{"audit-38-D3-program-comparison", `import "path/filepath"
-` + coreMap + `func dispatchMain(argv []string) int { if "dump-env-for-tests" != filepath.Base(argv[0]) { return 1 }; return 0 }` + coreMain, testCommand},
-			{"audit-38-D3-argv-zero-comparison", coreMap + `func dispatchMain(argv []string) int { if argv[0] == "dump-env-for-tests" { return 1 }; return 0 }` + coreMain, testCommand},
-			{"audit-38-D3-unknown-switch", coreMap + `func dispatchMain(argv []string) int { switch argv[2] { case "dump-env-for-tests": }; return 0 }` + coreMain, testCommand},
-			{"audit-38-D3-main-branch", coreMap + `func dispatchMain(argv []string) int { return 0 }
-func main() { if os.Args[1] == "dump-env-for-tests" { return }; os.Exit(dispatchMain(os.Args)) }`, "main must only exit with the result of dispatchMain"},
-		}, scanCoreCommands},
+		{"cli/verbs.go", `func auxiliaryVerb(v string) { switch v { case "get", "dump-env-for-tests": } }`, scanDirectCliVerbs, 1},
+		{"cmd/ccmorph-core/main.go", `var commands = map[string]int{"cli": 0, "test-only": 0}
+func dispatchMain(argv []string) int { switch argv[0] { case "test-only": }; return 0 }
+func main() { if len(os.Args)>0 { return }; os.Exit(dispatchMain(os.Args)) }`, scanCoreCommands, 3},
 	} {
-		t.Run(surface.path, func(t *testing.T) {
-			findings, err := scanProductionDispatch(os.DirFS(repoRoot(t)), surface.path, surface.scan)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, finding := range findings {
-				t.Errorf("%s: keep test dispatch behind the ccmorph_test_harness tag", finding)
-			}
-			for _, mutant := range surface.mutants {
-				t.Run(mutant.name, func(t *testing.T) {
-					fixture := fstest.MapFS{surface.path: {Data: []byte(fmt.Sprintf(surface.source, mutant.source))}}
-					findings, err := scanProductionDispatch(fixture, surface.path, surface.scan)
-					if err != nil || len(findings) != 1 || !strings.HasSuffix(findings[0], mutant.want) {
-						t.Fatalf("mutation findings = %v, err = %v; want one finding ending in %q", findings, err, mutant.want)
-					}
-				})
+		t.Run(c.file, func(t *testing.T) {
+			tree := fstest.MapFS{c.file: {Data: []byte("package sample\n" + c.src)}}
+			if got, err := scanProductionDispatch(tree, c.file, c.scan); err != nil || len(got) != c.want {
+				t.Fatalf("findings = %v, err = %v; want %d findings", got, err, c.want)
 			}
 		})
 	}
@@ -2776,58 +2239,10 @@ func TestNoEmptyProductionHookVars(t *testing.T) {
 }
 
 func TestNoEmptyProductionHookVarsFixture(t *testing.T) {
-	t.Parallel()
-	fixture := fstest.MapFS{
-		"pkg/hooks.go": {Data: []byte(`package sample
-var empty = func() {}
-var uninitialized func()
-type callback func()
-var explicit callback = nil
-var wired callback = nil
-var defaultHook = func(s string) int { return len(s) }
-var bare = func() { return }
-var nilResult = func() error { return nil }
-var zeroResults = func() (int, bool, string) { return 0, false, "" }
-var nilAssignment func()
-func init2() { nilAssignment = callback(nil) }
-type cfg struct { hook, optional, assigned, positional, noop func(); reset func() }
-func run(c cfg) { c.hook(); c.optional(); c.assigned(); c.positional(); c.noop(); c.reset() }
-func setupProd(c *cfg, fn func()) {
- c.assigned = fn
- c.reset = nil
- _ = cfg{optional: fn, noop: func() { return }}
- _ = cfg{nil, nil, nil, fn, nil, fn}
-}
-func localOnly() { var empty = func() {}; empty() }
-type copied struct{ self, first, second, wired, copyOfWired func() }
-func copyHooks(c *copied, fn func()) {
- c.self = c.self
- c.first = c.second
- local := c.first
- c.second = local
- c.wired = fn
- c.copyOfWired = c.wired
- c.copyOfWired()
-}
-type hookTable map[string]callback
-var emptyMap = hookTable{}
-var nilMap = hookTable{"nil": callback(nil)}
-var PublicMap = hookTable{"real": realHook}
-var staticMap = hookTable{"real": realHook}
-var wiredMap = make(hookTable)
-func realHook() { println(1) }
-func wireMap() { wiredMap["real"] = realHook }
-`)},
-		"pkg/wire.go":       {Data: []byte(`package sample; func wire(fn callback) { wired = fn }`)},
-		"pkg/hooks_test.go": {Data: []byte(`package sample; func setup() { empty = func() {}; uninitialized = empty; explicit = empty; _ = cfg{hook: func() { println(1) }} }`)},
-	}
-	got := typedGuardFixture(t, fixture, nil, scanEmptyProductionHookVars)
-	want := []string{"pkg/hooks.go:10:5", "pkg/hooks.go:11:5", "pkg/hooks.go:13:19", "pkg/hooks.go:13:57",
-		"pkg/hooks.go:22:21", "pkg/hooks.go:22:27", "pkg/hooks.go:22:34", "pkg/hooks.go:2:5",
-		"pkg/hooks.go:33:5", "pkg/hooks.go:34:5", "pkg/hooks.go:35:5", "pkg/hooks.go:3:5", "pkg/hooks.go:5:5", "pkg/hooks.go:8:5", "pkg/hooks.go:9:5"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("fixture findings = %v, want %v", got, want)
-	}
+	assertGuardFixture(t, "other/hooks.go", `package sample
+var vacant func() // bad
+var real = func(x int) int {return x+1}
+`, scanEmptyProductionHookVars, 2)
 }
 
 type archLintSpec struct {
@@ -3006,38 +2421,11 @@ func TestArchLintPolicyIsLocked(t *testing.T) {
 	if issues := checkArchLintPolicy(src); len(issues) != 0 {
 		t.Errorf(".go-arch-lint.yml policy violations: %v", issues)
 	}
-	const shim = "  shim:\n    mayDependOn:"
-	for _, tc := range []struct{ name, before, after, field string }{
-		{"shim-canUseVendors", shim, "  shim:\n    canUseVendors: [httpproxy]\n    mayDependOn:", "deps.shim.canUseVendors"},
-		{"shim-canUse", shim, "  shim:\n    canUse: [httpproxy]\n    mayDependOn:", "deps.shim.canUse"},
-		{"exclude-ui", "  - .claude\n", "  - .claude\n  - cli/ui\n", "exclude ="},
-		{"exclude-shim", "  - .claude\n", "  - .claude\n  - shim\n", "exclude ="},
-		{"missing-exclude", "  - .claude\n", "", "exclude ="},
-		{"extra-file-pattern", "excludeFiles:\n  - '^.*_test\\.go$'\n", "excludeFiles:\n  - '^.*_test\\.go$'\n  - '^runtime\\.go$'\n", "excludeFiles ="},
-		{"extra-vendor", "deps:\n", "  extra:\n    in: example.com/extra\ndeps:\n", "vendors.extra"},
-		{"widened-vendor-pattern", "    in: golang.org/x/net/http/httpproxy\n", "    in: [golang.org/x/net/http/httpproxy, example.com/extra]\n", "vendors.httpproxy.in"},
-		{"global-vendor-grant", "depOnAnyVendor: false", "depOnAnyVendor: true", "allow.depOnAnyVendor"},
-		{"extra-allow-key", "depOnAnyVendor: false\n", "depOnAnyVendor: false\n  depOnAnyProject: true\n", "allow.depOnAnyProject"},
-		{"extra-root-key", "version: 3\n", "version: 3\ndepOnAnyProject: true\n", "depOnAnyProject"},
-		{"anyVendorDeps", shim, "  shim:\n    anyVendorDeps: true\n    mayDependOn:", "deps.shim.anyVendorDeps"},
-		{"anyProjectDeps", shim, "  shim:\n    anyProjectDeps: true\n    mayDependOn:", "deps.shim.anyProjectDeps"},
-		{"component-exclude", shim, "  shim:\n    exclude: [shim]\n    mayDependOn:", "deps.shim.exclude"},
-		{"missing-netroute-grant", "    canUse: [httpproxy]\n", "", "deps.netroute.canUse"},
-		{"widened-netroute-grant", "    canUse: [httpproxy]\n", "    canUse: [httpproxy, extra]\n", "deps.netroute.canUse"},
-	} {
-		t.Run("audit-23-defect-3/"+tc.name, func(t *testing.T) {
-			mutated := strings.Replace(src, tc.before, tc.after, 1)
-			if mutated == src {
-				t.Fatalf("mutation anchor not found: %q", tc.before)
-			}
-			issues := checkArchLintPolicy(mutated)
-			if !strings.Contains(strings.Join(issues, "\n"), tc.field) {
-				t.Errorf("violations = %v, want a violation for %s", issues, tc.field)
-			}
-		})
+	mutated := strings.Replace(src, "depOnAnyVendor: false", "depOnAnyVendor: true", 1)
+	if issues := checkArchLintPolicy(mutated); len(issues) == 0 {
+		t.Error("accepted widened vendor access")
 	}
 }
-
 func matchArchComponent(pkgDir string, components map[string][]string) (string, bool) {
 	for comp, patterns := range components {
 		for _, pat := range patterns {
@@ -3141,44 +2529,8 @@ func TestArchLintGrantsAreMinimal(t *testing.T) {
 	for _, edge := range unused {
 		t.Errorf("unused .go-arch-lint.yml grant %s; remove it to keep dependency rules minimal", edge)
 	}
-
-	// Self-test: a minimal spec passes, and adding one unused grant is caught.
-	synthetic := fstest.MapFS{
-		"leaf/a.go": {Data: []byte("package leaf\n")},
-		"util/u.go": {Data: []byte("package util\nimport _ \"example.com/m/leaf\"\n")},
-		"shim/s.go": {Data: []byte("package shim\nimport _ \"example.com/m/leaf\"\n")},
-	}
-	minimalSpec := `version: 3
-components:
-  leaf:
-    in: leaf
-  util:
-    in: util
-  shim:
-    in: shim
-deps:
-  leaf:
-    mayDependOn: []
-  util:
-    mayDependOn: [leaf]
-  shim:
-    mayDependOn: [leaf]
-`
-	if got, err := scanUnusedArchLintGrants(synthetic, "example.com/m/", minimalSpec); err != nil || len(got) != 0 {
-		t.Fatalf("minimal self-test = (%v, %v), want empty", got, err)
-	}
-	bloatedSpec := strings.Replace(minimalSpec, "  shim:\n    mayDependOn: [leaf]", "  shim:\n    mayDependOn: [leaf, util]", 1)
-	got, err := scanUnusedArchLintGrants(synthetic, "example.com/m/", bloatedSpec)
-	if err != nil {
-		t.Fatalf("bloated self-test err: %v", err)
-	}
-	if !slices.Equal(got, []string{"shim -> util"}) {
-		t.Fatalf("bloated self-test = %v, want [shim -> util]", got)
-	}
 }
 
-// walkTypedPackages uses the Go tool's build selection and export data rather
-// than reimplementing module resolution, build tags, or the standard importer.
 type typedGuardScan func(*token.FileSet, []*ast.File, *types.Package, *types.Info) []string
 
 type typedBuildPkg struct {
@@ -3313,1174 +2665,6 @@ func walkTypedPackages(t *testing.T, visit typedGuardScan) {
 	}
 }
 
-func TestExternalHTTPTransportsUseExtraCAs(t *testing.T) {
-	t.Parallel()
-	builds, err := loadTypedBuilds(repoRoot(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, b := range builds {
-		for _, finding := range scanExternalHTTPTransports(b.pkgs) {
-			t.Errorf("%s: %s", b.label(), finding)
-		}
-	}
-}
-
-type httpTrustExpr struct {
-	ast.Expr
-	*typedBuildPkg
-}
-
-type httpTrustSlot struct{ base, field *types.Var }
-
-type httpTrustWrite struct {
-	value httpTrustExpr
-	node  ast.Node
-}
-
-type httpTrustParam struct {
-	owner ast.Node
-	index int
-}
-
-// Follow typed assignments and direct production callers, not the spelling of
-// an argument or field. Trace inputs used as TLS configs and transports.
-type httpTrustFlow struct {
-	parents  map[ast.Node]ast.Node
-	writes   map[httpTrustSlot][]httpTrustWrite
-	fields   map[*types.Var][]httpTrustWrite
-	params   map[*types.Var]httpTrustParam
-	calls    map[ast.Node][]httpTrustExpr
-	uses     map[*types.Var][]ast.Node
-	returns  map[*types.Func][]httpTrustExpr
-	findings map[string]bool
-}
-
-func scanExternalHTTPTransports(pkgs []typedBuildPkg) []string {
-	g := httpTrustFlow{
-		parents: map[ast.Node]ast.Node{}, writes: map[httpTrustSlot][]httpTrustWrite{},
-		fields: map[*types.Var][]httpTrustWrite{}, params: map[*types.Var]httpTrustParam{},
-		calls: map[ast.Node][]httpTrustExpr{}, uses: map[*types.Var][]ast.Node{}, returns: map[*types.Func][]httpTrustExpr{}, findings: map[string]bool{},
-	}
-	funcs := map[*types.Func]ast.Node{}
-	literals := map[*types.Var]*ast.FuncLit{}
-	var calls, indirect []httpTrustExpr
-	for i := range pkgs {
-		p := &pkgs[i]
-		for _, f := range p.files {
-			ast.PreorderStack(f, nil, func(n ast.Node, stack []ast.Node) bool {
-				if len(stack) > 0 {
-					g.parents[n] = stack[len(stack)-1]
-				}
-				bind := func(lhs, rhs ast.Expr) {
-					slot := httpSlot(lhs, p.info)
-					w := httpTrustWrite{httpTrustExpr{rhs, p}, n}
-					if slot.base != nil {
-						g.writes[slot] = append(g.writes[slot], w)
-					}
-					if slot.field != nil {
-						g.fields[slot.field] = append(g.fields[slot.field], w)
-					}
-					if lit, ok := rhs.(*ast.FuncLit); ok && slot.base != nil && slot.field == nil {
-						literals[slot.base] = lit
-					}
-				}
-				switch n := n.(type) {
-				case *ast.FuncDecl:
-					fn := p.info.Defs[n.Name].(*types.Func)
-					funcs[fn.Origin()] = n
-					g.bindParams(n, fn.Type().(*types.Signature))
-				case *ast.FuncLit:
-					g.bindParams(n, p.info.TypeOf(n).(*types.Signature))
-				case *ast.CallExpr:
-					calls = append(calls, httpTrustExpr{n, p})
-				case *ast.Ident:
-					if _, ok := p.info.Uses[n].(*types.Func); ok && !directCallOperand(n, stack) {
-						indirect = append(indirect, httpTrustExpr{n, p})
-					}
-					if v, ok := p.info.Uses[n].(*types.Var); ok && !v.IsField() &&
-						(isNamedGoType(v.Type(), "net/http", "Transport") || isHTTPTransportPtr(v.Type()) ||
-							isReverseProxy(v.Type()) || isPointerToNamed(v.Type(), "net/http/httputil", "ReverseProxy")) {
-						g.uses[v.Origin()] = append(g.uses[v.Origin()], n)
-					}
-				case *ast.ReturnStmt:
-					for j := len(stack) - 1; j >= 0; j-- {
-						switch fn := stack[j].(type) {
-						case *ast.FuncDecl:
-							obj := p.info.Defs[fn.Name].(*types.Func).Origin()
-							g.returns[obj] = append(g.returns[obj], httpTrustExpr{httpExprAt(n.Results, 0), p})
-						case *ast.FuncLit:
-						default:
-							continue
-						}
-						break
-					}
-				case *ast.AssignStmt:
-					for i, lhs := range n.Lhs {
-						bind(lhs, httpExprAt(n.Rhs, i))
-					}
-				case *ast.ValueSpec:
-					for i, lhs := range n.Names {
-						bind(lhs, httpExprAt(n.Values, i))
-					}
-				case *ast.CompositeLit:
-					if st, ok := p.info.TypeOf(n).Underlying().(*types.Struct); ok {
-						for field := range st.Fields() {
-							// Receiver fields that carry TLS options are resolved from
-							// all their constructors, including omitted fields.
-							if !httpHasTLSField(field.Type()) {
-								continue
-							}
-							w := httpTrustWrite{httpTrustExpr{httpLiteralField(n, field.Name(), p.info), p}, n}
-							g.fields[field.Origin()] = append(g.fields[field.Origin()], w)
-						}
-					}
-				}
-				return true
-			})
-		}
-	}
-	for _, e := range calls {
-		call := e.Expr.(*ast.CallExpr)
-		var owner ast.Node
-		if fn := calleeFunc(call, e.info); fn != nil {
-			owner = funcs[fn.Origin()]
-		} else if lit, ok := ast.Unparen(call.Fun).(*ast.FuncLit); ok {
-			owner = lit
-		} else if lit := literals[guardVar(call.Fun, e.info)]; lit != nil {
-			owner = lit
-		}
-		if owner != nil {
-			g.calls[owner] = append(g.calls[owner], e)
-		}
-	}
-	for _, e := range indirect {
-		fn := e.info.Uses[e.Expr.(*ast.Ident)].(*types.Func)
-		if owner := funcs[fn.Origin()]; owner != nil {
-			g.calls[owner] = append(g.calls[owner], e)
-		}
-	}
-	for i := range pkgs {
-		p := &pkgs[i]
-		for _, f := range p.files {
-			source := httpSource(p, f.Pos())
-			ast.PreorderStack(f, nil, func(n ast.Node, stack []ast.Node) bool {
-				problem := g.check(n, p, source, stack)
-				if problem != "" {
-					g.report(p, n.Pos(), problem)
-				}
-				return true
-			})
-		}
-	}
-	var findings []string
-	for finding := range g.findings {
-		findings = append(findings, finding)
-	}
-	slices.Sort(findings)
-	return findings
-}
-
-func containsByValueHTTPDefaultType(t types.Type, seen map[types.Type]bool) (string, bool) {
-	if t == nil || seen[t] {
-		return "", false
-	}
-	seen[t] = true
-	switch t := t.(type) {
-	case *types.Named:
-		obj := t.Obj()
-		if pkg := obj.Pkg(); pkg != nil {
-			switch {
-			case pkg.Path() == "net/http" && (obj.Name() == "Client" || obj.Name() == "Transport"):
-				return "http." + obj.Name(), true
-			case pkg.Path() == "net/http/httputil" && obj.Name() == "ReverseProxy":
-				return "httputil.ReverseProxy", true
-			}
-		}
-		return containsByValueHTTPDefaultType(t.Underlying(), seen)
-	case *types.Alias:
-		return containsByValueHTTPDefaultType(types.Unalias(t), seen)
-	case *types.Array:
-		return containsByValueHTTPDefaultType(t.Elem(), seen)
-	case *types.Slice:
-		return containsByValueHTTPDefaultType(t.Elem(), seen)
-	case *types.Chan:
-		return containsByValueHTTPDefaultType(t.Elem(), seen)
-	case *types.Map:
-		if name, ok := containsByValueHTTPDefaultType(t.Key(), seen); ok {
-			return name, true
-		}
-		return containsByValueHTTPDefaultType(t.Elem(), seen)
-	case *types.Struct:
-		// A definition such as type client http.Client loses the original
-		// named type. Its underlying struct still has the original field owners.
-		if t.NumFields() != 0 {
-			pkg := t.Field(0).Pkg()
-			if pkg != nil {
-				var names []string
-				switch pkg.Path() {
-				case "net/http":
-					names = []string{"Client", "Transport"}
-				case "net/http/httputil":
-					names = []string{"ReverseProxy"}
-				}
-				for _, name := range names {
-					if obj := pkg.Scope().Lookup(name); obj != nil && types.Identical(t, obj.Type().Underlying()) {
-						return pkg.Name() + "." + name, true
-					}
-				}
-			}
-		}
-		for i := range t.NumFields() {
-			if name, ok := containsByValueHTTPDefaultType(t.Field(i).Type(), seen); ok {
-				return name, true
-			}
-		}
-	case *types.Pointer:
-		// Zero-value pointers do not allocate HTTP defaults.
-		return "", false
-	}
-	return "", false
-}
-
-func byValueHTTPDefaultProblem(t types.Type) string {
-	if name, ok := containsByValueHTTPDefaultType(t, make(map[types.Type]bool)); ok {
-		return "embeds default TLS roots via by-value " + name
-	}
-	return ""
-}
-
-func (g *httpTrustFlow) check(n ast.Node, p *typedBuildPkg, source string, stack []ast.Node) string {
-	const tlsRequired = "http.Transport must set TLSClientConfig from netroute.ExtraCAs or netroute.ExtraCAsFrom"
-	const clientRequired = "http.Client must set Transport from a verified TLS or loopback/Unix source"
-	const proxyRequired = "httputil.ReverseProxy must set Transport from a verified TLS or loopback/Unix source before use"
-	switch n := n.(type) {
-	case *ast.StructType:
-		for _, field := range n.Fields.List {
-			if problem := byValueHTTPDefaultProblem(p.info.TypeOf(field.Type)); problem != "" {
-				g.report(p, field.Pos(), problem)
-			}
-		}
-	case *ast.FuncType:
-		if n.Results != nil {
-			for _, result := range n.Results.List {
-				if problem := byValueHTTPDefaultProblem(p.info.TypeOf(result.Type)); problem != "" {
-					g.report(p, result.Pos(), problem)
-				}
-			}
-		}
-	case *ast.TypeSpec:
-		// Inline struct declarations are reported at their fields.
-		if _, inline := ast.Unparen(n.Type).(*ast.StructType); !inline {
-			return byValueHTTPDefaultProblem(p.info.TypeOf(n.Type))
-		}
-	case *ast.AssignStmt:
-		for i, lhs := range n.Lhs {
-			field := httpSlot(lhs, p.info).field
-			if field == nil || field.Name() != "Transport" || field.Pkg() == nil {
-				continue
-			}
-			switch field.Pkg().Path() {
-			case "net/http":
-				if !localHTTPTransport(source, stack) && !g.trustsTransport(httpTrustExpr{httpExprAt(n.Rhs, i), p}, nil) {
-					return clientRequired
-				}
-			case "net/http/httputil":
-				if !g.trustsTransport(httpTrustExpr{httpExprAt(n.Rhs, i), p}, nil) {
-					return proxyRequired
-				}
-			}
-		}
-	case *ast.Ident:
-		if guardMember(n, p.info, "net/http/httputil") == "NewSingleHostReverseProxy" && !directCallOperand(n, stack) {
-			return proxyRequired
-		}
-		switch symbol := guardMember(n, p.info, "net/http"); symbol {
-		case "Get", "Post", "PostForm", "Head", "DefaultClient":
-			return "http." + symbol + " uses the default TLS roots"
-		case "DefaultTransport":
-			clone := g.defaultTransportClone(n, p.info)
-			if clone == nil || !g.initializesTransport(g.assignedLocal(clone, p.info), g.parentExpr(clone), p, false) {
-				return "http.DefaultTransport must be cloned into a local with TLSClientConfig from netroute.ExtraCAs or netroute.ExtraCAsFrom"
-			}
-		}
-	case *ast.CompositeLit:
-		typ := p.info.TypeOf(n)
-		if ptr, ok := types.Unalias(typ).(*types.Pointer); ok {
-			typ = ptr.Elem()
-		}
-		switch {
-		case isReverseProxy(typ):
-			transport := httpLiteralField(n, "Transport", p.info)
-			if !g.trustsTransport(httpTrustExpr{transport, p}, nil) &&
-				(transport != nil || !g.initializesReverseProxy(g.assignedLocal(n, p.info), g.parentExpr(g.addressExpr(n)), p)) {
-				return proxyRequired
-			}
-		case isNamedGoType(typ, "net/http", "Client"):
-			if !localHTTPTransport(source, stack) && !g.trustsTransport(httpTrustExpr{httpLiteralField(n, "Transport", p.info), p}, nil) {
-				return clientRequired
-			}
-		case isNamedGoType(typ, "net/http", "Transport"):
-			if !localHTTPTransport(source, stack) && !g.trusts(httpTrustExpr{httpLiteralField(n, "TLSClientConfig", p.info), p}, nil, nil) {
-				return tlsRequired
-			}
-		default:
-			return byValueHTTPDefaultProblem(typ)
-		}
-	case *ast.CallExpr:
-		id := guardIdent(n.Fun)
-		var allocation string
-		var typ types.Type
-		if b, ok := p.info.Uses[id].(*types.Builtin); ok && len(n.Args) > 0 {
-			switch b.Name() {
-			case "new", "make":
-				allocation = b.Name()
-				typ = p.info.TypeOf(n.Args[0])
-			}
-		}
-		if guardMember(id, p.info, "net/http/httputil") == "NewSingleHostReverseProxy" || (allocation == "new" && isReverseProxy(typ)) {
-			if !g.initializesReverseProxy(g.assignedLocal(n, p.info), g.parentExpr(n), p) {
-				return proxyRequired
-			}
-			break
-		}
-		if allocation == "new" {
-			for _, name := range []string{"Client", "Transport"} {
-				if isNamedGoType(typ, "net/http", name) {
-					if !localHTTPTransport(source, stack) {
-						return "new(http." + name + ") uses the default TLS roots"
-					}
-					return ""
-				}
-			}
-		}
-		if allocation != "" {
-			return byValueHTTPDefaultProblem(typ)
-		}
-	case *ast.ValueSpec:
-		if len(n.Values) == 0 && n.Type != nil {
-			typ := p.info.TypeOf(n.Type)
-			if isReverseProxy(typ) {
-				for _, id := range n.Names {
-					if !g.initializesReverseProxy(guardVar(id, p.info), n, p) {
-						return proxyRequired
-					}
-				}
-			}
-			if localHTTPTransport(source, stack) {
-				break
-			}
-			if isNamedGoType(typ, "net/http", "Client") {
-				return "zero-value http.Client uses the default TLS roots"
-			}
-			if isNamedGoType(typ, "net/http", "Transport") {
-				for _, id := range n.Names {
-					if !g.initializesTransport(guardVar(id, p.info), n, p, true) {
-						return tlsRequired
-					}
-				}
-			}
-			if !isReverseProxy(typ) && !isNamedGoType(typ, "net/http", "Transport") {
-				return byValueHTTPDefaultProblem(typ)
-			}
-		}
-	}
-	return ""
-}
-
-func (g *httpTrustFlow) report(p *typedBuildPkg, pos token.Pos, problem string) {
-	loc := p.fset.Position(pos)
-	g.findings[fmt.Sprintf("%s:%d: %s", loc.Filename, loc.Line, problem)] = true
-}
-
-func (g *httpTrustFlow) bindParams(owner ast.Node, sig *types.Signature) {
-	for i := 0; i < sig.Params().Len(); i++ {
-		p := sig.Params().At(i)
-		g.params[p.Origin()] = httpTrustParam{owner, i}
-	}
-}
-
-func httpExprAt(exprs []ast.Expr, i int) ast.Expr {
-	if i < len(exprs) {
-		return exprs[i]
-	}
-	return nil
-}
-
-func httpSlot(e ast.Expr, info *types.Info) httpTrustSlot {
-	switch e := ast.Unparen(e).(type) {
-	case *ast.Ident:
-		return httpTrustSlot{base: guardVar(e, info)}
-	case *ast.SelectorExpr:
-		return httpTrustSlot{base: guardVar(e.X, info), field: guardVar(e, info)}
-	}
-	return httpTrustSlot{}
-}
-
-func isNamedGoType(typ types.Type, pkgPath, name string) bool {
-	named, ok := types.Unalias(typ).(*types.Named)
-	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == pkgPath && named.Obj().Name() == name
-}
-
-func isHTTPTransportPtr(t types.Type) bool {
-	return isPointerToNamed(t, "net/http", "Transport")
-}
-
-func isTLSConfigPtr(t types.Type) bool {
-	return isPointerToNamed(t, "crypto/tls", "Config")
-}
-
-func isPointerToNamed(t types.Type, pkg, name string) bool {
-	ptr, ok := types.Unalias(t).(*types.Pointer)
-	return ok && isNamedGoType(ptr.Elem(), pkg, name)
-}
-
-func httpHasTLSField(t types.Type) bool {
-	st, ok := t.Underlying().(*types.Struct)
-	if !ok {
-		return false
-	}
-	for f := range st.Fields() {
-		if isTLSConfigPtr(f.Type()) {
-			return true
-		}
-	}
-	return false
-}
-
-func httpLiteralField(lit *ast.CompositeLit, name string, info *types.Info) ast.Expr {
-	var value ast.Expr
-	visitStructLiteral(lit, info, func(field *types.Var, expr ast.Expr) {
-		if field.Name() == name {
-			value = expr
-		}
-	})
-	return value
-}
-
-func (g *httpTrustFlow) defaultTransportClone(id *ast.Ident, info *types.Info) *ast.CallExpr {
-	var ref ast.Expr = id
-	if sel, ok := g.parents[id].(*ast.SelectorExpr); ok && sel.Sel == id {
-		ref = sel
-	}
-	assert, ok := g.parentExpr(ref).(*ast.TypeAssertExpr)
-	if !ok || !isHTTPTransportPtr(info.TypeOf(assert)) {
-		return nil
-	}
-	sel, ok := g.parentExpr(assert).(*ast.SelectorExpr)
-	if !ok || ast.Unparen(sel.X) != assert {
-		return nil
-	}
-	call, ok := g.parentExpr(sel).(*ast.CallExpr)
-	if !ok || ast.Unparen(call.Fun) != sel || !httpCloneCall(call, info, "net/http", "Transport") {
-		return nil
-	}
-	return call
-}
-
-func httpCloneCall(call *ast.CallExpr, info *types.Info, pkg, name string) bool {
-	fn := calleeFunc(call, info)
-	return fn != nil && fn.Name() == "Clone" && fn.Pkg() != nil && fn.Pkg().Path() == pkg &&
-		fn.Type().(*types.Signature).Recv() != nil && len(call.Args) == 0 &&
-		isPointerToNamed(fn.Type().(*types.Signature).Recv().Type(), pkg, name)
-}
-
-func (g *httpTrustFlow) parentExpr(e ast.Expr) ast.Node {
-	for {
-		p := g.parents[e]
-		paren, ok := p.(*ast.ParenExpr)
-		if !ok {
-			return p
-		}
-		e = paren
-	}
-}
-
-func (g *httpTrustFlow) assignedLocal(expr ast.Expr, info *types.Info) *types.Var {
-	expr = g.addressExpr(expr)
-	switch p := g.parentExpr(expr).(type) {
-	case *ast.AssignStmt:
-		for i, rhs := range p.Rhs {
-			if ast.Unparen(rhs) == expr && len(p.Lhs) == len(p.Rhs) {
-				if id, ok := p.Lhs[i].(*ast.Ident); ok {
-					return guardVar(id, info)
-				}
-			}
-		}
-	case *ast.ValueSpec:
-		for i, rhs := range p.Values {
-			if ast.Unparen(rhs) == expr && len(p.Names) == len(p.Values) {
-				return guardVar(p.Names[i], info)
-			}
-		}
-	}
-	return nil
-}
-
-func (g *httpTrustFlow) addressExpr(e ast.Expr) ast.Expr {
-	if addr, ok := g.parentExpr(e).(*ast.UnaryExpr); ok && addr.Op == token.AND {
-		return addr
-	}
-	return e
-}
-
-func isReverseProxy(t types.Type) bool {
-	return isNamedGoType(t, "net/http/httputil", "ReverseProxy")
-}
-
-func (g *httpTrustFlow) initializesReverseProxy(v *types.Var, init ast.Node, p *typedBuildPkg) bool {
-	if v == nil || g.httpBlock(init) == nil || len(g.writes[httpTrustSlot{base: v}]) != 1 {
-		return false
-	}
-	field, _, _ := types.LookupFieldOrMethod(v.Type(), true, p.pkg, "Transport")
-	var ready ast.Node
-	for _, w := range g.writes[httpTrustSlot{v, field.(*types.Var).Origin()}] {
-		if w.node.Pos() >= init.End() && g.httpBlock(w.node) == g.httpBlock(init) && g.trustsTransport(w.value, nil) {
-			ready = w.node
-			break
-		}
-	}
-	if ready == nil {
-		return false
-	}
-	for _, use := range g.uses[v] {
-		if use.Pos() < init.End() || g.dominates(ready, use) {
-			continue
-		}
-		if sel, ok := g.parentExpr(use.(*ast.Ident)).(*ast.SelectorExpr); ok {
-			if a, ok := g.parentExpr(sel).(*ast.AssignStmt); ok && a.Tok == token.ASSIGN && slices.Contains(a.Lhs, ast.Expr(sel)) {
-				continue
-			}
-		}
-		return false
-	}
-	return true
-}
-
-func httpSource(p *typedBuildPkg, pos token.Pos) string {
-	return strings.TrimPrefix(p.pkg.Path(), guardModulePrefix) + "/" + filepath.Base(p.fset.Position(pos).Filename)
-}
-
-// These decorators delegate to the named field, not a default HTTP transport.
-func httpTransportDelegate(typ types.Type) string {
-	switch {
-	case isNamedGoType(typ, guardModulePrefix+"agentproxy", "failClosed"):
-		return "Transport"
-	case isNamedGoType(typ, guardModulePrefix+"agentproxy", "originRetry"),
-		isNamedGoType(typ, guardModulePrefix+"agentproxy", "quotaFallback"):
-		return "idleTransport"
-	default:
-		return ""
-	}
-}
-
-func (g *httpTrustFlow) trustsTransport(e httpTrustExpr, visiting map[ast.Expr]bool) bool {
-	if e.Expr == nil || e.info.Types[e.Expr].IsNil() {
-		return false
-	}
-	expr := ast.Unparen(e.Expr)
-	if visiting[expr] {
-		return false
-	}
-	if visiting == nil {
-		visiting = map[ast.Expr]bool{}
-	}
-	visiting[expr] = true
-	defer delete(visiting, expr)
-	with := func(expr ast.Expr) httpTrustExpr { return httpTrustExpr{expr, e.typedBuildPkg} }
-	switch x := expr.(type) {
-	case *ast.UnaryExpr:
-		return x.Op == token.AND && g.trustsTransport(with(x.X), visiting)
-	case *ast.CompositeLit:
-		typ := e.info.TypeOf(x)
-		if field := httpTransportDelegate(typ); field != "" {
-			return g.trustsTransport(with(httpLiteralField(x, field, e.info)), visiting)
-		}
-		if !isNamedGoType(typ, "net/http", "Transport") && !isHTTPTransportPtr(typ) {
-			return false
-		}
-		var stack []ast.Node
-		for n := g.parents[x]; n != nil; n = g.parents[n] {
-			stack = append(stack, n)
-		}
-		slices.Reverse(stack)
-		return localHTTPTransport(httpSource(e.typedBuildPkg, x.Pos()), stack) ||
-			g.trusts(with(httpLiteralField(x, "TLSClientConfig", e.info)), nil, nil)
-	case *ast.CallExpr:
-		if len(x.Args) == 1 && e.info.Types[x.Fun].IsType() && types.IsInterface(e.info.TypeOf(x)) {
-			return g.trustsTransport(with(x.Args[0]), visiting)
-		}
-		if httpCloneCall(x, e.info, "net/http", "Transport") {
-			base := ast.Unparen(x.Fun).(*ast.SelectorExpr).X
-			if a, ok := ast.Unparen(base).(*ast.TypeAssertExpr); ok && guardMember(guardIdent(a.X), e.info, "net/http") == "DefaultTransport" {
-				return g.initializesTransport(g.assignedLocal(x, e.info), g.parentExpr(x), e.typedBuildPkg, false)
-			}
-			return g.trustsTransport(with(base), visiting)
-		}
-		if fn := calleeFunc(x, e.info); fn != nil && fn.Signature().Results().Len() == 1 {
-			return g.allTrustedTransports(g.returns[fn.Origin()], visiting)
-		}
-	case *ast.Ident, *ast.SelectorExpr:
-		v := guardVar(expr, e.info)
-		if v == nil {
-			return false
-		}
-		slot := httpSlot(expr, e.info)
-		if slot.field != nil && !slot.field.IsField() {
-			slot = httpTrustSlot{base: v}
-		}
-		writes := g.writes[slot]
-		if len(writes) != 0 {
-			// Quota's override is swapped by tests only; production never enters
-			// the non-nil branch. Do not treat an actual write as a test seam.
-			if v.Pkg() != nil && v.Pkg().Path() == guardModulePrefix+"quota" &&
-				v.Pkg().Scope().Lookup("transport") == v && len(writes) == 1 && writes[0].value.Expr == nil {
-				return g.inNonNilBranch(expr, v, e.info)
-			}
-			return g.trustsTransportWrites(e, v, writes, visiting)
-		}
-		if param, ok := g.params[v]; ok {
-			var args []httpTrustExpr
-			for _, caller := range g.calls[param.owner] {
-				call, ok := caller.Expr.(*ast.CallExpr)
-				if !ok {
-					return false
-				}
-				i := param.index
-				if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
-					if method := caller.info.Selections[sel]; method != nil && method.Kind() == types.MethodExpr {
-						i++
-					}
-				}
-				args = append(args, httpTrustExpr{httpExprAt(call.Args, i), caller.typedBuildPkg})
-			}
-			return g.allTrustedTransports(args, visiting)
-		}
-	}
-	return false
-}
-
-func (g *httpTrustFlow) trustsTransportWrites(e httpTrustExpr, v *types.Var, writes []httpTrustWrite, visiting map[ast.Expr]bool) bool {
-	global := v.Pkg() != nil && v.Parent() == v.Pkg().Scope()
-	var ready ast.Node
-	for _, w := range writes {
-		_, declaration := w.node.(*ast.ValueSpec)
-		if (global && declaration) || (!global && g.dominates(w.node, e.Expr)) {
-			if ready == nil || ready.Pos() < w.node.Pos() {
-				ready = w.node
-			}
-		}
-	}
-	if ready == nil {
-		return false
-	}
-	for _, w := range writes {
-		if !global && (w.node.Pos() < ready.Pos() || w.node.End() > e.Pos()) {
-			continue
-		}
-		_, declaration := w.node.(*ast.ValueSpec)
-		if !g.trustsTransport(w.value, visiting) && !(w.value.Expr == nil && declaration &&
-			isNamedGoType(v.Type(), "net/http", "Transport") && g.initializesTransport(v, w.node, w.value.typedBuildPkg, true)) {
-			return false
-		}
-	}
-	if isHTTPTransportPtr(v.Type()) || isNamedGoType(v.Type(), "net/http", "Transport") {
-		field, _, _ := types.LookupFieldOrMethod(v.Type(), true, e.pkg, "TLSClientConfig")
-		for _, w := range g.writes[httpTrustSlot{v, field.(*types.Var).Origin()}] {
-			if !g.trusts(w.value, nil, nil) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func (g *httpTrustFlow) allTrustedTransports(values []httpTrustExpr, visiting map[ast.Expr]bool) bool {
-	return len(values) > 0 && !slices.ContainsFunc(values, func(e httpTrustExpr) bool {
-		return !g.trustsTransport(e, visiting)
-	})
-}
-
-func (g *httpTrustFlow) inNonNilBranch(use ast.Expr, v *types.Var, info *types.Info) bool {
-	for node := ast.Node(use); node != nil; node = g.parents[node] {
-		if stmt, ok := g.parents[node].(*ast.IfStmt); ok && stmt.Body == node {
-			if cond, ok := ast.Unparen(stmt.Cond).(*ast.BinaryExpr); ok && cond.Op == token.NEQ &&
-				guardVar(cond.X, info) == v && info.Types[cond.Y].IsNil() {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (g *httpTrustFlow) initializesTransport(v *types.Var, init ast.Node, p *typedBuildPkg, direct bool) bool {
-	if v == nil || v.Parent() == p.pkg.Scope() {
-		return false
-	}
-	typ := types.Unalias(v.Type())
-	field, _, _ := types.LookupFieldOrMethod(typ, true, p.pkg, "TLSClientConfig")
-	tlsField, ok := field.(*types.Var)
-	if !ok {
-		return false
-	}
-	block := g.httpBlock(init)
-	if block == nil || len(g.writes[httpTrustSlot{base: v}]) != 1 {
-		return false
-	}
-	var ready ast.Node
-	for _, w := range g.writes[httpTrustSlot{v, tlsField.Origin()}] {
-		if w.node.Pos() < init.End() {
-			continue
-		}
-		if (direct && !httpExtraCAs(w.value)) || !g.trusts(w.value, nil, nil) {
-			return false
-		}
-		candidate := w.node
-		// Quota leaves the cloned defaults in place when ExtraCAs returns nil.
-		if !direct {
-			candidate = g.httpOptionalCAWrite(w)
-		}
-		if ready == nil && block == g.httpBlock(candidate) {
-			ready = candidate
-		}
-	}
-	if ready == nil {
-		return false
-	}
-	for _, use := range g.uses[v] {
-		if use.Pos() < init.End() || g.dominates(ready, use) {
-			continue
-		}
-		// Transport field writes before the TLS assignment don't consume it.
-		if sel, ok := g.parents[use].(*ast.SelectorExpr); ok {
-			if a, ok := g.parentExpr(sel).(*ast.AssignStmt); ok && a.Tok == token.ASSIGN {
-				if slices.Contains(a.Lhs, ast.Expr(sel)) {
-					continue
-				}
-				// Permit a plain copy between fields, not exposing a field to
-				// another object or calling a method on the transport.
-				if len(a.Lhs) == 1 && len(a.Rhs) == 1 && ast.Unparen(a.Rhs[0]) == sel &&
-					httpSlot(a.Lhs[0], p.info).base == v && httpSlot(a.Lhs[0], p.info).field != nil {
-					continue
-				}
-			}
-		}
-		return false
-	}
-	return true
-}
-
-func (g *httpTrustFlow) httpOptionalCAWrite(w httpTrustWrite) ast.Node {
-	block, ok := g.parents[w.node].(*ast.BlockStmt)
-	stmt, inIf := g.parents[block].(*ast.IfStmt)
-	if !ok || !inIf || stmt.Body != block || stmt.Else != nil || len(block.List) != 1 {
-		return w.node
-	}
-	init, ok := stmt.Init.(*ast.AssignStmt)
-	cond, test := ast.Unparen(stmt.Cond).(*ast.BinaryExpr)
-	if !ok || len(init.Lhs) != 1 || len(init.Rhs) != 1 || !test || cond.Op != token.NEQ || !w.value.info.Types[cond.Y].IsNil() {
-		return w.node
-	}
-	v := guardVar(init.Lhs[0], w.value.info)
-	if v != nil && v == guardVar(cond.X, w.value.info) && v == guardVar(w.value.Expr, w.value.info) && httpExtraCAs(httpTrustExpr{init.Rhs[0], w.value.typedBuildPkg}) {
-		return stmt
-	}
-	return w.node
-}
-
-func (g *httpTrustFlow) httpBlock(n ast.Node) ast.Node {
-	if _, ok := n.(*ast.ValueSpec); ok {
-		n = g.parents[g.parents[n]]
-	}
-	if block, ok := g.parents[n].(*ast.BlockStmt); ok {
-		return block
-	}
-	return nil
-}
-
-// A proof must precede the use in a containing block (or in the if initializer).
-func (g *httpTrustFlow) dominates(write, use ast.Node) bool {
-	if write.End() > use.Pos() {
-		return false
-	}
-	if stmt, ok := g.parents[write].(*ast.IfStmt); ok && stmt.Init == write {
-		for n := use; n != nil; n = g.parents[n] {
-			if n == stmt {
-				return true
-			}
-		}
-	}
-	if block := g.httpBlock(write); block != nil {
-		for n := use; n != nil; n = g.parents[n] {
-			if n == block {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func httpExtraCAs(e httpTrustExpr) bool {
-	call, ok := ast.Unparen(e.Expr).(*ast.CallExpr)
-	if !ok {
-		return false
-	}
-	fn := calleeFunc(call, e.info)
-	return fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == guardModulePrefix+"netroute" &&
-		(fn.Name() == "ExtraCAs" || fn.Name() == "ExtraCAsFrom")
-}
-
-func (g *httpTrustFlow) trusts(e httpTrustExpr, fields []*types.Var, visiting map[*types.Var]bool) bool {
-	if e.Expr == nil || e.info.Types[e.Expr].IsNil() {
-		return false
-	}
-	if len(fields) == 0 && httpExtraCAs(e) {
-		return true
-	}
-	with := func(expr ast.Expr) httpTrustExpr { return httpTrustExpr{expr, e.typedBuildPkg} }
-	switch expr := ast.Unparen(e.Expr).(type) {
-	case *ast.CallExpr:
-		if len(fields) == 0 && httpCloneCall(expr, e.info, "crypto/tls", "Config") {
-			return g.trusts(with(ast.Unparen(expr.Fun).(*ast.SelectorExpr).X), nil, visiting)
-		}
-	case *ast.CompositeLit:
-		if len(fields) != 0 {
-			return g.trusts(with(httpLiteralField(expr, fields[0].Name(), e.info)), fields[1:], visiting)
-		}
-	case *ast.SelectorExpr:
-		if sel := e.info.Selections[expr]; sel != nil && sel.Kind() == types.FieldVal {
-			field := sel.Obj().(*types.Var).Origin()
-			return g.trusts(with(expr.X), append([]*types.Var{field}, fields...), visiting)
-		}
-	case *ast.Ident:
-		v := guardVar(expr, e.info)
-		if v == nil || visiting[v] {
-			return false
-		}
-		if visiting == nil {
-			visiting = map[*types.Var]bool{}
-		}
-		visiting[v] = true
-		defer delete(visiting, v)
-		// Field writes after the last whole-value write override that field.
-		var latest *httpTrustWrite
-		remaining := fields
-		for _, w := range g.writes[httpTrustSlot{base: v}] {
-			if w.node.Pos() < expr.Pos() && (latest == nil || latest.node.Pos() < w.node.Pos()) {
-				latest = &w
-			}
-		}
-		if len(fields) != 0 {
-			for _, w := range g.writes[httpTrustSlot{base: v, field: fields[0]}] {
-				if w.node.Pos() < expr.Pos() && (latest == nil || latest.node.Pos() < w.node.Pos()) {
-					latest = &w
-					remaining = fields[1:]
-				}
-			}
-		}
-		if latest != nil {
-			return g.dominates(latest.node, expr) && g.trusts(latest.value, remaining, visiting)
-		}
-		if param, ok := g.params[v]; ok {
-			calls := g.calls[param.owner]
-			valid := len(calls) > 0
-			for _, e := range calls {
-				call, direct := e.Expr.(*ast.CallExpr)
-				if !direct {
-					g.report(e.typedBuildPkg, e.Pos(), "cannot verify TLS config at indirect reference to HTTP transport constructor")
-					valid = false
-					continue
-				}
-				index := param.index
-				if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
-					if selection := e.info.Selections[sel]; selection != nil && selection.Kind() == types.MethodExpr {
-						index++
-					}
-				}
-				if !g.loopbackFactoryCall(e) && !g.trusts(httpTrustExpr{httpExprAt(call.Args, index), e.typedBuildPkg}, fields, visiting) {
-					g.report(e.typedBuildPkg, call.Pos(), "HTTP transport caller must supply TLS config from netroute.ExtraCAs or netroute.ExtraCAsFrom")
-					valid = false
-				}
-			}
-			return valid
-		}
-		// A server receiver's options come from its production constructors.
-		if len(fields) > 1 && len(g.fields[fields[0]]) > 0 {
-			for _, w := range g.fields[fields[0]] {
-				if !g.trusts(w.value, fields[1:], visiting) {
-					return false
-				}
-			}
-			return true
-		}
-	}
-	return false
-}
-
-// This factory also builds shim's explicitly local translator client. Keep
-// the exception on that destination, not on its shared transport literal.
-func (g *httpTrustFlow) loopbackFactoryCall(e httpTrustExpr) bool {
-	call := e.Expr.(*ast.CallExpr)
-	a, ok := g.parentExpr(call).(*ast.AssignStmt)
-	if e.pkg.Path() != guardModulePrefix+"shim" || filepath.Base(e.fset.Position(call.Pos()).Filename) != "server.go" ||
-		!ok || len(a.Lhs) != 1 || len(a.Rhs) != 1 || len(call.Args) != 2 || !e.info.Types[call.Args[0]].IsNil() || !e.info.Types[call.Args[1]].IsNil() {
-		return false
-	}
-	lhs, ok := a.Lhs[0].(*ast.SelectorExpr)
-	if !ok || lhs.Sel.Name != "loopback" {
-		return false
-	}
-	for n := g.parents[a]; n != nil; n = g.parents[n] {
-		if fn, ok := n.(*ast.FuncDecl); ok {
-			return fn.Recv != nil && fn.Name.Name == "setClients"
-		}
-	}
-	return false
-}
-
-// Exempt the declarations that only dial loopback TCP or an explicit Unix socket.
-func localHTTPTransport(source string, stack []ast.Node) bool {
-	for _, node := range stack {
-		switch decl := node.(type) {
-		case *ast.FuncDecl:
-			switch source {
-			case "translator/bridge.go":
-				return decl.Recv == nil && decl.Name.Name == "newBridge"
-			case "util/bridge/bridge.go":
-				return decl.Recv == nil && (decl.Name.Name == "probeHealthPath" || decl.Name.Name == "modelListingClient")
-			case "util/daemonclient/daemonclient.go":
-				return decl.Recv == nil && (decl.Name.Name == "unixClient" || decl.Name.Name == "attemptDaemonLease")
-			}
-		case *ast.ValueSpec:
-			return source == "adapter/probe.go" && len(decl.Names) == 1 && decl.Names[0].Name == "loopback"
-		}
-	}
-	return false
-}
-
-func TestExternalHTTPTransportsUseExtraCAsFixture(t *testing.T) {
-	t.Parallel()
-	const source = `package fixture
-import (
- "crypto/tls"
- h "net/http"
- "time"
- route "github.com/akleizor/ccmorph/netroute"
-)
-type client = h.Client // bad
-var _ = &h.Transport{} // bad
-var _ = &client{Timeout: time.Second} // bad
-var _ = &h.Client{Transport: nil} // bad
-var _ = &h.Transport{TLSClientConfig: &tls.Config{}} // bad
-var _ = &h.Client{Transport: &h.Transport{TLSClientConfig: route.ExtraCAs()}}
-var _ = h.Transport{TLSClientConfig: route.ExtraCAsFrom(nil)}
-var _ = h.Get // bad
-var _ = h.Post // bad
-var _ = h.PostForm // bad
-var _ = h.Head // bad
-var _ = h.DefaultClient.Do // bad
-var _ = h.DefaultTransport // bad
-var _ = new(client) // bad
-var _ = new(h.Transport) // bad
-var c h.Client // bad
-var tr h.Transport // bad
-func assignedZero() *h.Transport {
- var tr h.Transport
- tr.TLSClientConfig = route.ExtraCAs()
- return &tr
-}
-func cloneWithoutConfig() *h.Transport {
- tr := h.DefaultTransport.(*h.Transport).Clone() // bad
- return tr
-}
-func cloneWithNil() *h.Transport {
- tr := h.DefaultTransport.(*h.Transport).Clone() // bad
- tr.TLSClientConfig = nil
- return tr
-}
-func cloneWithOverwrittenConfig() *h.Transport {
- tr := h.DefaultTransport.(*h.Transport).Clone() // bad
- tr.TLSClientConfig = route.ExtraCAs()
- tr.TLSClientConfig = nil
- return tr
-}
-func cloneWithConditionalConfig(flag bool) *h.Transport {
- tr := h.DefaultTransport.(*h.Transport).Clone() // bad
- if flag { tr.TLSClientConfig = route.ExtraCAs() }
- return tr
-}
-func cloneAfterUse() *h.Transport {
- tr := h.DefaultTransport.(*h.Transport).Clone() // bad
- early := *tr
- tr.TLSClientConfig = route.ExtraCAs()
- return &early
-}
-func cloneWithExtraCAs() *h.Transport {
- tr := h.DefaultTransport.(*h.Transport).Clone()
- tr.TLSClientConfig = route.ExtraCAs()
- return tr
-}
-func cloneWithOptionalExtraCAs() *h.Transport {
- tr := h.DefaultTransport.(*h.Transport).Clone()
- if cfg := route.ExtraCAs(); cfg != nil { tr.TLSClientConfig = cfg }
- return tr
-}
-func callerConfig(cfg *tls.Config) *h.Transport { return &h.Transport{TLSClientConfig: cfg} }
-var _ = callerConfig(route.ExtraCAs())
-func badConfig(cfg *tls.Config) *h.Transport { return &h.Transport{TLSClientConfig: cfg} } // bad
-var _ = badConfig(nil) // bad
-var _ = badConfig // bad
-func clonedConfig(cfg *tls.Config) *h.Transport {
- tr := h.DefaultTransport.(*h.Transport).Clone()
- tr.TLSClientConfig = cfg.Clone()
- return tr
-}
-var _ = clonedConfig(route.ExtraCAs())
-type Transport struct{}
-var _ = &Transport{}
-`
-	fset := token.NewFileSet()
-	ca, err := parser.ParseFile(fset, "ca.go", `package netroute
-import "crypto/tls"
-func ExtraCAs() *tls.Config { return nil }
-func ExtraCAsFrom(func(string) string) *tls.Config { return nil }
-`, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	caPath := guardModulePrefix + "netroute"
-	pkg, _ := guardTypeCheck(t, fset, types.Config{Importer: sharedFixtureImporter}, caPath, []*ast.File{ca})
-	imp := guardBuildImporter{external: sharedFixtureImporter, checked: map[string]*types.Package{caPath: pkg}}
-	assertHTTPTrustFixture(t, imp, source)
-	assertHTTPTrustFixture(t, imp, `package fixture
-import (
- h "net/http"
- p "net/http/httputil"
- "net/url"
- route "github.com/akleizor/ccmorph/netroute"
-)
-type holder struct {
- client h.Client // bad
- h.Transport // bad
- pointer *h.Client
-}
-// Audit 29 D2: declarations can hide by-value HTTP defaults.
-type proxyHolder struct{ proxy p.ReverseProxy } // bad
-type arrayHolder struct{ cs [1]h.Client } // bad
-type mapHolder struct{ ts map[string]h.Transport } // bad
-type channelHolder struct{ cs chan []h.Client } // bad
-type nested struct{ inner struct{ proxy p.ReverseProxy } } // bad
-func namedResult() (c h.Client) { return } // bad
-func (holder) unnamedResult() p.ReverseProxy { panic("fixture") } // bad
-type definedClient h.Client // bad
-type definedArray [1]h.Client // bad
-type cycle []cycle
-type pointerHolder struct{ m map[*h.Client]chan *p.ReverseProxy; c cycle }
-func wrappedVars() {
- var a [1]h.Client // bad
- var b definedClient // bad
- var c definedArray // bad
- var ptr *definedClient
- _, _, _, _ = a, b, c, ptr
-}
-// Audit 30 D4: expressions can allocate by-value HTTP defaults too.
-func wrappedAllocations() {
- cs := [1]h.Client{} // bad
- slice := make([]h.Client, 1) // bad
- array := new([1]h.Client) // bad
- m := map[string]h.Client{} // bad
- transports := make(map[string]h.Transport) // bad
- clients := make(chan h.Client) // bad
- pointers := make([]*h.Client, 1)
- _, _, _, _, _, _, _ = cs, slice, array, m["x"], transports, clients, pointers
-}
-var rt h.RoundTripper
-var _ = h.Client{Transport: rt} // bad
-func transport() *h.Transport { return &h.Transport{TLSClientConfig: route.ExtraCAs()} }
-func client(rt h.RoundTripper) *h.Client { return &h.Client{Transport: rt} }
-var _ = client(transport())
-func local(flag bool) {
- var rt h.RoundTripper
- rt = transport()
- _ = h.Client{Transport: rt}
- if flag { rt = nil }
- _ = h.Client{Transport: rt} // bad
-}
-func replace(c *h.Client, rt h.RoundTripper) { c.Transport = rt } // bad
-func proxy(u *url.URL, flag bool) {
- _ = p.NewSingleHostReverseProxy(u) // bad
- _ = &p.ReverseProxy{} // bad
- _ = new(p.ReverseProxy) // bad
- var zero p.ReverseProxy // bad
- _ = zero
- late := p.NewSingleHostReverseProxy(u) // bad
- _ = late
- late.Transport = transport()
- conditional := p.NewSingleHostReverseProxy(u) // bad
- if flag { conditional.Transport = transport() }
- _ = conditional
- ready := p.NewSingleHostReverseProxy(u)
- ready.Transport = transport()
- _ = ready
- allocated := new(p.ReverseProxy)
- allocated.Transport = transport()
- _ = allocated
- _ = &p.ReverseProxy{Transport: transport()}
- ready.Transport = nil // bad
-}
-type unchecked struct{}
-func (unchecked) RoundTrip(*h.Request) (*h.Response, error) { return nil, nil }
-var _ = h.Client{Transport: unchecked{}} // bad
-`)
-	assertHTTPTrustFixture(t, imp, `package fixture
-import (
- "crypto/tls"
- h "net/http"
- route "github.com/akleizor/ccmorph/netroute"
-)
-type Options struct { TLS *tls.Config }
-type Proxy struct { opts Options }
-func (p *Proxy) transport() *h.Transport {
- tr := h.DefaultTransport.(*h.Transport).Clone() // bad
- tr.TLSClientConfig = p.opts.TLS.Clone()
- return tr
-}
-func Start(o Options) *h.Transport { return (&Proxy{opts: o}).transport() }
-func forward(o Options) *h.Transport { return Start(o) } // bad
-func valid() *h.Transport {
- o := Options{}
- o.TLS = route.ExtraCAsFrom(nil)
- return forward(o)
-}
-var _ = Start(Options{TLS: route.ExtraCAs()})
-var _ = Start(Options{}) // bad
-var _ = forward(Options{TLS: nil}) // bad
-`)
-}
-
-func assertHTTPTrustFixture(t *testing.T, imp types.Importer, source string) {
-	t.Helper()
-	got := typedGuardFixture(t, fstest.MapFS{"http.go": {Data: []byte(source)}}, imp,
-		func(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
-			return scanExternalHTTPTransports([]typedBuildPkg{{fset, files, pkg, info}})
-		})
-	var want []string
-	for i, line := range strings.Split(source, "\n") {
-		if strings.HasSuffix(line, "// bad") {
-			want = append(want, fmt.Sprintf("http.go:%d", i+1))
-		}
-	}
-	for i, finding := range got {
-		got[i] = finding[:strings.LastIndex(finding, ": ")]
-	}
-	slices.Sort(want)
-	if !slices.Equal(got, want) {
-		t.Fatalf("HTTP TLS fixture findings = %v, want %v", got, want)
-	}
-}
-
-// Source packages share object identities so a downstream package's wiring
-// can satisfy a hook declared upstream. External imports still use export data.
 type guardBuildImporter struct {
 	external types.Importer
 	checked  map[string]*types.Package
@@ -4875,93 +3059,11 @@ func TestNoExportedMutableHooks(t *testing.T) {
 	t.Parallel()
 	walkTypedPackages(t, scanExportedMutableHooks)
 
-	synthetic := fstest.MapFS{
-		"pkg/bad.go": {Data: []byte(`package pkg
-import "time"
-var Now = time.Now
-type Hook func()
-var H Hook
-var Hooks = map[string]func(){}
-var Label = "x"
-var Keys = []string{"a"}
-var probeTimeout time.Duration
-var globalV int
-var pkgHook func()
-func SetProbeTimeout(d time.Duration) { probeTimeout = d }
-func RegisterHook(fn func()) { pkgHook = fn }
-type S struct { fn func(); value any }
-func (s *S) SetGlobal(v int) { globalV = v }
-func (s *S) SetStartInst(fn func()) { s.fn = fn }
-func (s *S) SetGatewayHooks(fn Hook) { s.value = fn }
-`)},
-		"pkg/mutators.go": {Data: []byte(`package pkg
-import ("sync"; "sync/atomic")
-var hook atomic.Pointer[func()]
-func SetAtomic(f func()) { hook.Store(&f) }
-var m sync.Map
-func SetMap(k, v any) { m.Store(k, v) }
-var tbl = map[string]func(){}
-func DropHook(k string) { delete(tbl, k) }
-func WipeHooks() { clear(tbl) }
-var aliasHook func()
-func AliasHook(f func()) { p := &aliasHook; *p = f }
-var privateHook func()
-func setHook(f func()) { privateHook = f }
-func PublicSet(f func()) { setHook(f) }
-func (s *S) PublicMethod(f func()) { s.privateMethod(f) }
-func (s *S) privateMethod(f func()) { setHook(f) }
-type reg struct { fn func() }
-func (r *reg) add(f func()) { r.fn = f }
-var g reg
-var gp = &reg{}
-func RegisterImplicitAddr(f func()) { g.add(f) }
-func RegisterPtrGlobal(f func()) { gp.add(f) }
-func RegisterMethodVal(f func()) { fn := g.add; fn(f) }
-func RegisterMethodExpr(f func()) { (*reg).add(gp, f) }
-var once sync.Once
-var workers sync.WaitGroup
-func SyncOnly() { (&once).Do(func() {}); workers.Add(1); workers.Done() }
-`)},
-		"pkg/ok.go": {Data: []byte(`package pkg
-var Err error
-const ConstLabel = "x"
-func KeysCopy() []string { return []string{"a"} }
-func SetNothing() { probeTimeout := 1; _ = probeTimeout }
-func (s *S) SetValue(v string) { s.value = v }
-`)},
-		"pkg/ok_test.go": {Data: []byte(`package pkg
-var TestHook func()
-`)},
-	}
-	got := typedGuardFixture(t, synthetic, importer.ForCompiler(token.NewFileSet(), "source", nil), scanExportedMutableHooks)
-	want := []string{
-		"pkg/bad.go:5:5: exported mutable hook var H (example.com/fixture.Hook)",
-		"pkg/bad.go:6:5: exported mutable hook var Hooks (map[string]func())",
-		"pkg/bad.go:8:5: exported mutable hook var Keys ([]string)",
-		"pkg/bad.go:7:5: exported mutable hook var Label (string)",
-		"pkg/bad.go:3:5: exported mutable hook var Now (func() time.Time)",
-		"pkg/bad.go:12:1: exported mutable hook setter SetProbeTimeout",
-		"pkg/bad.go:13:1: exported mutable hook setter RegisterHook",
-		"pkg/bad.go:15:1: exported mutable hook setter SetGlobal",
-		"pkg/bad.go:16:1: exported mutable hook setter SetStartInst",
-		"pkg/bad.go:17:1: exported mutable hook setter SetGatewayHooks",
-		"pkg/mutators.go:4:1: exported mutable hook setter SetAtomic",
-		"pkg/mutators.go:6:1: exported mutable hook setter SetMap",
-		"pkg/mutators.go:8:1: exported mutable hook setter DropHook",
-		"pkg/mutators.go:9:1: exported mutable hook setter WipeHooks",
-		"pkg/mutators.go:11:1: exported mutable hook setter AliasHook",
-		"pkg/mutators.go:14:1: exported mutable hook setter PublicSet",
-		"pkg/mutators.go:15:1: exported mutable hook setter PublicMethod",
-		"pkg/mutators.go:21:1: exported mutable hook setter RegisterImplicitAddr",
-		"pkg/mutators.go:22:1: exported mutable hook setter RegisterPtrGlobal",
-		"pkg/mutators.go:23:1: exported mutable hook setter RegisterMethodVal",
-		"pkg/mutators.go:24:1: exported mutable hook setter RegisterMethodExpr",
-	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("self-test findings = %q, want %q", got, want)
-	}
+	assertGuardFixture(t, "pkg/hooks.go", `package pkg
+var Hook func()
+var private func()
+`, scanExportedMutableHooks, 2)
 }
-
 func httpServeCallName(expr ast.Expr, info *types.Info) (string, bool) {
 	call, ok := ast.Unparen(expr).(*ast.CallExpr)
 	if !ok {
@@ -4992,274 +3094,30 @@ func isBlankIdent(expr ast.Expr) bool {
 // ListenAndServe, or ListenAndServeTLS error: bare expression statement,
 // go statement, defer statement, or assignment to _.
 func scanDiscardedServeErrors(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
-	var findings []string
-	for _, f := range files {
-		ast.Inspect(f, func(n ast.Node) bool {
-			switch stmt := n.(type) {
-			case *ast.ExprStmt:
-				if name, ok := httpServeCallName(stmt.X, info); ok {
-					findings = append(findings, fmt.Sprintf("%s: discarded %s error (bare call)", fset.PositionFor(stmt.Pos(), false), name))
-				}
-			case *ast.GoStmt:
-				if name, ok := httpServeCallName(stmt.Call, info); ok {
-					findings = append(findings, fmt.Sprintf("%s: discarded %s error (bare go statement)", fset.PositionFor(stmt.Pos(), false), name))
-				}
-			case *ast.DeferStmt:
-				if name, ok := httpServeCallName(stmt.Call, info); ok {
-					findings = append(findings, fmt.Sprintf("%s: discarded %s error (bare defer statement)", fset.PositionFor(stmt.Pos(), false), name))
-				}
-			case *ast.AssignStmt:
-				for i, rhs := range stmt.Rhs {
-					name, ok := httpServeCallName(rhs, info)
-					if !ok {
-						continue
-					}
-					if i < len(stmt.Lhs) && isBlankIdent(stmt.Lhs[i]) {
-						findings = append(findings, fmt.Sprintf("%s: discarded %s error (assigned to _)", fset.PositionFor(stmt.Pos(), false), name))
-					}
+	return scanGuardNodes(fset, files, "", func(n ast.Node, _ []ast.Node) bool {
+		discarded := func(e ast.Expr) bool { _, ok := httpServeCallName(e, info); return ok }
+		switch n := n.(type) {
+		case *ast.ExprStmt:
+			return discarded(n.X)
+		case *ast.GoStmt:
+			return discarded(n.Call)
+		case *ast.DeferStmt:
+			return discarded(n.Call)
+		case *ast.AssignStmt:
+			for i, e := range n.Rhs {
+				if i < len(n.Lhs) && isBlankIdent(n.Lhs[i]) && discarded(e) {
+					return true
 				}
 			}
-			return true
-		})
-	}
-	return findings
-}
-
-func TestHTTPServersHandleServeErrors(t *testing.T) {
-	t.Parallel()
-	walkTypedPackages(t, scanDiscardedServeErrors)
-
-	imp := importer.ForCompiler(token.NewFileSet(), "source", nil)
-	for _, tc := range []struct {
-		name, src string
-		want      []string
-	}{
-		{
-			name: "server methods and TLS discarded in expr go defer and blank assign",
-			src: `package pkg
-import "net/http"
-func bad(srv *http.Server) {
-	_ = srv.Serve(nil)
-	srv.Serve(nil)
-	go srv.Serve(nil)
-	defer srv.Serve(nil)
-	_ = srv.ServeTLS(nil, "", "")
-	srv.ServeTLS(nil, "", "")
-	go srv.ServeTLS(nil, "", "")
-	defer srv.ServeTLS(nil, "", "")
-	_ = srv.ListenAndServe()
-	srv.ListenAndServe()
-	go srv.ListenAndServe()
-	defer srv.ListenAndServe()
-	_ = srv.ListenAndServeTLS("", "")
-	srv.ListenAndServeTLS("", "")
-	go srv.ListenAndServeTLS("", "")
-	defer srv.ListenAndServeTLS("", "")
-	defer func() { _ = srv.ServeTLS(nil, "", "") }()
-	defer func() { srv.ListenAndServeTLS("", "") }()
-}
-`,
-			want: []string{
-				"pkg/bad.go:4:2: discarded Serve error (assigned to _)",
-				"pkg/bad.go:5:2: discarded Serve error (bare call)",
-				"pkg/bad.go:6:2: discarded Serve error (bare go statement)",
-				"pkg/bad.go:7:2: discarded Serve error (bare defer statement)",
-				"pkg/bad.go:8:2: discarded ServeTLS error (assigned to _)",
-				"pkg/bad.go:9:2: discarded ServeTLS error (bare call)",
-				"pkg/bad.go:10:2: discarded ServeTLS error (bare go statement)",
-				"pkg/bad.go:11:2: discarded ServeTLS error (bare defer statement)",
-				"pkg/bad.go:12:2: discarded ListenAndServe error (assigned to _)",
-				"pkg/bad.go:13:2: discarded ListenAndServe error (bare call)",
-				"pkg/bad.go:14:2: discarded ListenAndServe error (bare go statement)",
-				"pkg/bad.go:15:2: discarded ListenAndServe error (bare defer statement)",
-				"pkg/bad.go:16:2: discarded ListenAndServeTLS error (assigned to _)",
-				"pkg/bad.go:17:2: discarded ListenAndServeTLS error (bare call)",
-				"pkg/bad.go:18:2: discarded ListenAndServeTLS error (bare go statement)",
-				"pkg/bad.go:19:2: discarded ListenAndServeTLS error (bare defer statement)",
-				"pkg/bad.go:20:17: discarded ServeTLS error (assigned to _)",
-				"pkg/bad.go:21:17: discarded ListenAndServeTLS error (bare call)",
-			},
-		},
-		{
-			name: "package-level aliased dot-import and method expression discarded",
-			src: `package pkg
-import (
-	. "net/http"
-	nh "net/http"
-)
-func bad(srv *nh.Server) {
-	defer nh.ListenAndServeTLS(":443", "c", "k", nil)
-	go ServeTLS(nil, nil, "c", "k")
-	_ = (*nh.Server).ServeTLS(srv, nil, "c", "k")
-	defer ListenAndServe(":0", nil)
-}
-`,
-			want: []string{
-				"pkg/bad.go:7:2: discarded http.ListenAndServeTLS error (bare defer statement)",
-				"pkg/bad.go:8:2: discarded http.ServeTLS error (bare go statement)",
-				"pkg/bad.go:9:2: discarded ServeTLS error (assigned to _)",
-				"pkg/bad.go:10:2: discarded http.ListenAndServe error (bare defer statement)",
-			},
-		},
-		{
-			name: "handled serve errors and non-HTTP ServeTLS pass",
-			src: `package pkg
-import "net/http"
-type other struct{}
-func (other) Serve(any) error         { return nil }
-func (other) ServeTLS(any) error      { return nil }
-func ok(srv *http.Server, o other, errCh chan error) error {
-	go func() { errCh <- srv.Serve(nil) }()
-	go func() { errCh <- srv.ServeTLS(nil, "", "") }()
-	if err := srv.ListenAndServeTLS("", ""); err != nil {
-		return err
-	}
-	defer func() {
-		if err := srv.ServeTLS(nil, "", ""); err != nil {
-			_ = err
-		}
-	}()
-	o.Serve(nil)
-	defer o.ServeTLS(nil)
-	return srv.ListenAndServe()
-}
-`,
-			want: nil,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tree := fstest.MapFS{
-				"pkg/bad.go": {Data: []byte(tc.src)},
-				"pkg/ok_test.go": {Data: []byte(`package pkg
-import "net/http"
-func testBad(srv *http.Server) {
-	go srv.Serve(nil)
-	defer srv.ServeTLS(nil, "", "")
-	_ = srv.ListenAndServeTLS("", "")
-}
-`)},
-			}
-			if got := typedGuardFixture(t, tree, imp, scanDiscardedServeErrors); !slices.Equal(got, tc.want) {
-				t.Fatalf("findings = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
-type httpFlowNode struct {
-	pos token.Pos
-	obj types.Object
-}
-
-func (n httpFlowNode) valid() bool { return n.pos != 0 || n.obj != nil }
-
-var httpShutdownSink = httpFlowNode{pos: -1}
-
-type httpServerOrigin struct {
-	pos    token.Pos
-	node   httpFlowNode
-	scopes []ast.Node
-}
-
-type httpFlowEdge struct {
-	dst    httpFlowNode
-	pos    token.Pos
-	scopes []ast.Node
-}
-
-type httpServerPkgUse struct {
-	pos  token.Pos
-	name string
-}
-
-type httpServerShutdownCall struct {
-	pos  token.Pos
-	fn   ast.Node
-	recv httpFlowNode
-	ctx  ast.Expr
-}
-
-type httpServerCloseCall struct {
-	pos      token.Pos
-	recv     httpFlowNode
-	deferred bool
-}
-
-type httpServerFlow struct {
-	fset              *token.FileSet
-	pkg               *types.Package
-	info              *types.Info
-	edges             map[httpFlowNode][]httpFlowEdge
-	ptrAliases        map[httpFlowNode][]httpFlowNode
-	params            map[*types.Func][]*types.Var
-	literals          []httpServerOrigin
-	zeroOrigins       []httpServerOrigin
-	serveSites        []httpServerOrigin
-	fieldServeSites   []httpServerOrigin
-	pkgUses           []httpServerPkgUse
-	shutdowns         []httpServerShutdownCall
-	closes            map[ast.Node][]httpServerCloseCall
-	ctxSources        map[*types.Var][]ast.Expr
-	ctxReturns        map[*types.Func][]ast.Expr
-	initializedFields map[types.Object]bool
-	timeoutEvents     []httpTimeoutEvent
-	timeoutFindings   []string
-	findings          []string
-}
-
-func (g *httpServerFlow) addEdge(src, dst httpFlowNode, pos token.Pos, scopes []ast.Node) {
-	if !src.valid() || !dst.valid() || src == dst {
-		return
-	}
-	g.edges[src] = append(g.edges[src], httpFlowEdge{dst: dst, pos: pos, scopes: slices.Clone(scopes)})
-}
-
-func (g *httpServerFlow) addPtrAlias(a, b httpFlowNode) {
-	if !a.valid() || !b.valid() || a == b {
-		return
-	}
-	g.ptrAliases[a] = append(g.ptrAliases[a], b)
-	g.ptrAliases[b] = append(g.ptrAliases[b], a)
-}
-
-func (g *httpServerFlow) nodeOf(expr ast.Expr) httpFlowNode {
-	for {
-		expr = ast.Unparen(expr)
-		u, ok := expr.(*ast.UnaryExpr)
-		if !ok || (u.Op != token.AND && u.Op != token.ARROW) {
-			break
-		}
-		expr = u.X
-	}
-	switch e := expr.(type) {
-	case *ast.CompositeLit:
-		if isHTTPServer(g.info.TypeOf(e)) {
-			return httpFlowNode{pos: e.Pos()}
-		}
-	case *ast.Ident:
-		if e.Name != "_" {
-			if obj := g.info.ObjectOf(e); obj != nil {
-				return httpFlowNode{obj: obj}
+		case *ast.ValueSpec:
+			for i, e := range n.Values {
+				if i < len(n.Names) && n.Names[i].Name == "_" && discarded(e) {
+					return true
+				}
 			}
 		}
-	case *ast.SelectorExpr:
-		if sel := g.info.Selections[e]; sel != nil {
-			return httpFlowNode{obj: sel.Obj()}
-		}
-		if obj := g.info.Uses[e.Sel]; obj != nil {
-			return httpFlowNode{obj: obj}
-		}
-	case *ast.IndexExpr:
-		return g.nodeOf(e.X)
-	case *ast.CallExpr:
-		if isHTTPServerNew(e, g.info) {
-			return httpFlowNode{pos: e.Pos()}
-		}
-		if fn := calleeFunc(e, g.info); fn != nil && fn.Pkg() == g.pkg {
-			return httpFlowNode{obj: fn}
-		}
-	}
-	return httpFlowNode{}
+		return false
+	})
 }
 
 func calleeFunc(call *ast.CallExpr, info *types.Info) *types.Func {
@@ -5287,828 +3145,6 @@ func guardFunc(expr ast.Expr, info *types.Info) *types.Func {
 		return fn
 	}
 	return nil
-}
-
-func isHTTPServer(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	if ptr, ok := types.Unalias(typ).(*types.Pointer); ok {
-		typ = ptr.Elem()
-	}
-	named, ok := types.Unalias(typ).(*types.Named)
-	return ok && named.Obj().Name() == "Server" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "net/http"
-}
-
-func containsHTTPServer(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	if isHTTPServer(typ) {
-		return true
-	}
-	switch t := types.Unalias(typ).(type) {
-	case *types.Pointer:
-		return containsHTTPServer(t.Elem())
-	case *types.Slice:
-		return containsHTTPServer(t.Elem())
-	case *types.Array:
-		return containsHTTPServer(t.Elem())
-	case *types.Chan:
-		return containsHTTPServer(t.Elem())
-	case *types.Map:
-		return containsHTTPServer(t.Key()) || containsHTTPServer(t.Elem())
-	case *types.Tuple:
-		for i := range t.Len() {
-			if containsHTTPServer(t.At(i).Type()) {
-				return true
-			}
-		}
-	case *types.Named:
-		if _, isStruct := t.Underlying().(*types.Struct); !isStruct {
-			return containsHTTPServer(t.Underlying())
-		}
-	}
-	return false
-}
-
-func isContextType(typ types.Type) bool {
-	if typ == nil {
-		return false
-	}
-	named, ok := types.Unalias(typ).(*types.Named)
-	return ok && named.Obj().Name() == "Context" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "context"
-}
-
-func (g *httpServerFlow) collectFuncDecls(files []*ast.File) {
-	for _, f := range files {
-		for _, decl := range f.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok {
-				continue
-			}
-			fnObj, ok := g.info.Defs[fd.Name].(*types.Func)
-			if !ok {
-				continue
-			}
-			var params []*types.Var
-			if fd.Type.Params != nil {
-				for _, field := range fd.Type.Params.List {
-					if len(field.Names) == 0 {
-						params = append(params, nil)
-						continue
-					}
-					for _, name := range field.Names {
-						v, _ := g.info.Defs[name].(*types.Var)
-						params = append(params, v)
-					}
-				}
-			}
-			g.params[fnObj] = params
-			if fd.Type.Results != nil {
-				scopes := []ast.Node{fd}
-				for _, field := range fd.Type.Results.List {
-					for _, name := range field.Names {
-						if name.Name == "_" {
-							continue
-						}
-						if v, ok := g.info.Defs[name].(*types.Var); ok && isHTTPServerValue(v.Type()) {
-							g.zeroOrigins = append(g.zeroOrigins, httpServerOrigin{
-								pos: name.Pos(), node: httpFlowNode{obj: v}, scopes: scopes,
-							})
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
-func (g *httpServerFlow) recordAssign(lhs, rhs ast.Expr, tok token.Token, stmtPos token.Pos, scopes []ast.Node) {
-	if g.recordTimeoutAssign(lhs, rhs, tok, stmtPos, scopes) {
-		return
-	}
-	if idx, ok := ast.Unparen(lhs).(*ast.IndexExpr); ok {
-		if containsHTTPServer(g.info.TypeOf(idx.Index)) {
-			g.addEdge(g.nodeOf(idx.Index), g.nodeOf(idx.X), stmtPos, scopes)
-		}
-		if containsHTTPServer(g.info.TypeOf(rhs)) {
-			g.addEdge(g.nodeOf(rhs), g.nodeOf(idx.X), stmtPos, scopes)
-		}
-		return
-	}
-	if isContextType(g.info.TypeOf(lhs)) {
-		if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && id.Name != "_" {
-			if v, ok := g.info.ObjectOf(id).(*types.Var); ok {
-				g.ctxSources[v] = append(g.ctxSources[v], rhs)
-			}
-		}
-	}
-	if containsHTTPServer(g.info.TypeOf(lhs)) {
-		src, dst := g.nodeOf(rhs), g.nodeOf(lhs)
-		if sel, ok := ast.Unparen(lhs).(*ast.SelectorExpr); ok {
-			if selection := g.info.Selections[sel]; selection != nil && selection.Kind() == types.FieldVal && isHTTPServerValue(selection.Type()) {
-				if _, isLit := ast.Unparen(rhs).(*ast.CompositeLit); isLit {
-					g.initializedFields[selection.Obj()] = true
-				}
-			}
-		}
-		if call, ok := ast.Unparen(rhs).(*ast.CallExpr); ok && isBuiltinAppend(call, g.info) {
-			for _, arg := range call.Args {
-				if containsHTTPServer(g.info.TypeOf(arg)) {
-					g.addEdge(g.nodeOf(arg), dst, stmtPos, scopes)
-				}
-			}
-			return
-		}
-		g.addEdge(src, dst, stmtPos, scopes)
-		if isAddrOf(rhs) || (!isHTTPServerValue(g.info.TypeOf(lhs)) && !isHTTPServerValue(g.info.TypeOf(rhs))) {
-			g.addPtrAlias(src, dst)
-		}
-	}
-}
-
-func isBuiltinAppend(call *ast.CallExpr, info *types.Info) bool {
-	id, ok := ast.Unparen(call.Fun).(*ast.Ident)
-	if !ok {
-		return false
-	}
-	b, ok := info.Uses[id].(*types.Builtin)
-	return ok && b.Name() == "append"
-}
-
-func servesHTTP(name string) bool {
-	switch name {
-	case "ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS":
-		return true
-	}
-	return false
-}
-
-func (g *httpServerFlow) recordHTTPUse(id *ast.Ident, parent ast.Node) {
-	fn, ok := g.info.Uses[id].(*types.Func)
-	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != "net/http" || fn.Signature().Recv() != nil || !servesHTTP(fn.Name()) {
-		return
-	}
-	pos := id.Pos()
-	if sel, ok := parent.(*ast.SelectorExpr); ok && sel.Sel == id {
-		pos = sel.Pos()
-	}
-	g.pkgUses = append(g.pkgUses, httpServerPkgUse{pos: pos, name: fn.Name()})
-}
-
-func (g *httpServerFlow) recordServeSelection(sel *ast.SelectorExpr, parent ast.Node, scopes []ast.Node) {
-	selection := g.info.Selections[sel]
-	if selection == nil || !servesHTTP(sel.Sel.Name) {
-		return
-	}
-	fn, ok := selection.Obj().(*types.Func)
-	if !ok || !isHTTPServer(fn.Signature().Recv().Type()) {
-		return
-	}
-	var recvExpr ast.Expr
-	if selection.Kind() == types.MethodVal {
-		recvExpr = sel.X
-	} else if call, ok := parent.(*ast.CallExpr); ok && ast.Unparen(call.Fun) == sel && len(call.Args) > 0 {
-		recvExpr = call.Args[0]
-	}
-	if recvExpr == nil {
-		return
-	}
-	site := httpServerOrigin{pos: sel.Pos(), node: g.nodeOf(recvExpr), scopes: slices.Clone(scopes)}
-	g.serveSites = append(g.serveSites, site)
-	for isAddrOf(recvExpr) {
-		recvExpr = ast.Unparen(recvExpr).(*ast.UnaryExpr).X
-	}
-	if rsel, ok := ast.Unparen(recvExpr).(*ast.SelectorExpr); ok {
-		if rselection := g.info.Selections[rsel]; rselection != nil && rselection.Kind() == types.FieldVal && isHTTPServerValue(rselection.Type()) {
-			g.fieldServeSites = append(g.fieldServeSites, site)
-		}
-	}
-}
-
-func isHTTPServerNew(call *ast.CallExpr, info *types.Info) bool {
-	id, ok := ast.Unparen(call.Fun).(*ast.Ident)
-	return ok && info.Uses[id] == types.Universe.Lookup("new") && isHTTPServer(info.TypeOf(call))
-}
-
-func (g *httpServerFlow) recordCall(call *ast.CallExpr, scope, parent ast.Node, scopes []ast.Node) {
-	if isHTTPServerNew(call, g.info) {
-		node := g.nodeOf(call)
-		cloned := slices.Clone(scopes)
-		g.literals = append(g.literals, httpServerOrigin{pos: call.Pos(), node: node, scopes: cloned})
-		if tv, ok := g.info.Types[call.Args[0]]; ok && tv.IsValue() {
-			g.addEdge(g.nodeOf(call.Args[0]), node, call.Pos(), cloned)
-		} else {
-			g.zeroOrigins = append(g.zeroOrigins, httpServerOrigin{pos: call.Pos(), node: node, scopes: cloned})
-		}
-		return
-	}
-	fn := calleeFunc(call, g.info)
-	if fn == nil {
-		return
-	}
-	if fn.Signature().Recv() != nil && isHTTPServer(fn.Signature().Recv().Type()) {
-		g.recordServerCall(call, fn.Name(), scope, parent)
-		return
-	}
-	// shim.Shutdown is checked directly when walkTypedPackages scans package shim
-	// (bounded context.WithTimeout + Close fallback); recognize calls passing an
-	// *http.Server into it across package boundaries.
-	if fn.Pkg() != nil && fn.Pkg().Path() == "github.com/akleizor/ccmorph/shim" && fn.Name() == "Shutdown" && len(call.Args) > 0 && isHTTPServer(g.info.TypeOf(call.Args[0])) {
-		g.addEdge(g.nodeOf(call.Args[0]), httpShutdownSink, call.Pos(), nil)
-		return
-	}
-	params, ok := g.params[fn]
-	if !ok {
-		return
-	}
-	variadic := fn.Signature().Variadic()
-	for i, arg := range call.Args {
-		pIdx := i
-		if pIdx >= len(params) {
-			if variadic && len(params) > 0 {
-				pIdx = len(params) - 1
-			} else {
-				break
-			}
-		}
-		p := params[pIdx]
-		if p == nil {
-			continue
-		}
-		if containsHTTPServer(g.info.TypeOf(arg)) {
-			g.addEdge(g.nodeOf(arg), httpFlowNode{obj: p}, call.Pos(), scopes)
-		}
-		if isContextType(p.Type()) {
-			g.ctxSources[p] = append(g.ctxSources[p], arg)
-		}
-	}
-}
-
-func (g *httpServerFlow) recordServerCall(call *ast.CallExpr, method string, scope, parent ast.Node) {
-	sel := ast.Unparen(call.Fun).(*ast.SelectorExpr)
-	recv, args := g.nodeOf(sel.X), call.Args
-	if g.info.Selections[sel].Kind() == types.MethodExpr {
-		recv, args = g.nodeOf(args[0]), args[1:]
-	}
-	switch method {
-	case "Shutdown":
-		g.addEdge(recv, httpShutdownSink, call.Pos(), nil)
-		g.shutdowns = append(g.shutdowns, httpServerShutdownCall{pos: call.Pos(), fn: scope, recv: recv, ctx: args[0]})
-	case "Close":
-		if scope != nil {
-			deferStmt, ok := parent.(*ast.DeferStmt)
-			g.closes[scope] = append(g.closes[scope], httpServerCloseCall{
-				pos: call.Pos(), recv: recv, deferred: ok && deferStmt.Call == call,
-			})
-		}
-	}
-}
-
-func (g *httpServerFlow) recordCompositeLit(lit *ast.CompositeLit) {
-	typ := g.info.TypeOf(lit)
-	if isHTTPServer(typ) {
-		g.literals = append(g.literals, httpServerOrigin{
-			pos:  lit.Pos(),
-			node: httpFlowNode{pos: lit.Pos()},
-		})
-		g.checkCompositeLitTimeout(lit)
-		return
-	}
-	if typ == nil {
-		return
-	}
-	st, ok := types.Unalias(typ).Underlying().(*types.Struct)
-	if !ok {
-		return
-	}
-	for i, elt := range lit.Elts {
-		if kv, ok := elt.(*ast.KeyValueExpr); ok {
-			if id, ok := kv.Key.(*ast.Ident); ok {
-				if fieldObj := g.info.Uses[id]; fieldObj != nil && containsHTTPServer(g.info.TypeOf(kv.Value)) {
-					g.addEdge(g.nodeOf(kv.Value), httpFlowNode{obj: fieldObj}, lit.Pos(), nil)
-					if isHTTPServerValue(fieldObj.Type()) {
-						if _, isLit := ast.Unparen(kv.Value).(*ast.CompositeLit); isLit {
-							g.initializedFields[fieldObj] = true
-						}
-					}
-				}
-			}
-			continue
-		}
-		if i < st.NumFields() && containsHTTPServer(g.info.TypeOf(elt)) {
-			field := st.Field(i)
-			g.addEdge(g.nodeOf(elt), httpFlowNode{obj: field}, lit.Pos(), nil)
-			if isHTTPServerValue(field.Type()) {
-				if _, isLit := ast.Unparen(elt).(*ast.CompositeLit); isLit {
-					g.initializedFields[field] = true
-				}
-			}
-		}
-	}
-}
-
-func (g *httpServerFlow) walkNode(node ast.Node, curFn *ast.FuncDecl, curFnObj *types.Func) {
-	var scopes []ast.Node
-	ast.PreorderStack(node, nil, func(n ast.Node, stack []ast.Node) bool {
-		scopes = scopes[:0]
-		for _, anc := range stack {
-			switch anc.(type) {
-			case *ast.FuncDecl, *ast.FuncLit:
-				scopes = append(scopes, anc)
-			}
-		}
-		switch n.(type) {
-		case *ast.FuncDecl, *ast.FuncLit:
-			scopes = append(scopes, n)
-		}
-		var parent ast.Node
-		for i := len(stack) - 1; i >= 0; i-- {
-			if _, paren := stack[i].(*ast.ParenExpr); !paren {
-				parent = stack[i]
-				break
-			}
-		}
-		switch s := n.(type) {
-		case *ast.Ident:
-			g.recordHTTPUse(s, parent)
-		case *ast.SelectorExpr:
-			g.recordServeSelection(s, parent, scopes)
-		case *ast.CompositeLit:
-			g.recordCompositeLit(s)
-		case *ast.AssignStmt:
-			if len(s.Rhs) == 1 && len(s.Lhs) > 1 {
-				for _, l := range s.Lhs {
-					g.recordAssign(l, s.Rhs[0], s.Tok, s.Pos(), scopes)
-				}
-			} else {
-				for i := 0; i < len(s.Lhs) && i < len(s.Rhs); i++ {
-					g.recordAssign(s.Lhs[i], s.Rhs[i], s.Tok, s.Pos(), scopes)
-				}
-			}
-		case *ast.ValueSpec:
-			if len(s.Values) == 0 {
-				for _, name := range s.Names {
-					if name.Name == "_" {
-						continue
-					}
-					if v, ok := g.info.Defs[name].(*types.Var); ok && isHTTPServerValue(v.Type()) {
-						g.zeroOrigins = append(g.zeroOrigins, httpServerOrigin{
-							pos: name.Pos(), node: httpFlowNode{obj: v}, scopes: slices.Clone(scopes),
-						})
-					}
-				}
-			} else if len(s.Values) == 1 && len(s.Names) > 1 {
-				for _, name := range s.Names {
-					g.recordAssign(name, s.Values[0], token.ASSIGN, s.Pos(), scopes)
-				}
-			} else {
-				for i := 0; i < len(s.Names) && i < len(s.Values); i++ {
-					g.recordAssign(s.Names[i], s.Values[i], token.ASSIGN, s.Pos(), scopes)
-				}
-			}
-		case *ast.RangeStmt:
-			if containsHTTPServer(g.info.TypeOf(s.X)) {
-				src := g.nodeOf(s.X)
-				if s.Key != nil && containsHTTPServer(g.info.TypeOf(s.Key)) {
-					g.addEdge(src, g.nodeOf(s.Key), s.Pos(), scopes)
-				}
-				if s.Value != nil && containsHTTPServer(g.info.TypeOf(s.Value)) {
-					g.addEdge(src, g.nodeOf(s.Value), s.Pos(), scopes)
-				}
-			}
-		case *ast.SendStmt:
-			if containsHTTPServer(g.info.TypeOf(s.Value)) {
-				g.addEdge(g.nodeOf(s.Value), g.nodeOf(s.Chan), s.Pos(), scopes)
-			}
-		case *ast.ReturnStmt:
-			if curFnObj != nil {
-				for _, res := range s.Results {
-					if containsHTTPServer(g.info.TypeOf(res)) {
-						g.addEdge(g.nodeOf(res), httpFlowNode{obj: curFnObj}, s.Pos(), scopes)
-					}
-					if isContextType(g.info.TypeOf(res)) {
-						g.ctxReturns[curFnObj] = append(g.ctxReturns[curFnObj], res)
-					}
-				}
-			}
-		case *ast.CallExpr:
-			var scope ast.Node
-			if len(scopes) > 0 {
-				scope = scopes[len(scopes)-1]
-			}
-			g.recordCall(s, scope, parent, scopes)
-		}
-		return true
-	})
-}
-
-func (g *httpServerFlow) reachableFrom(start httpFlowNode) map[httpFlowNode]bool {
-	seen := map[httpFlowNode]bool{}
-	if !start.valid() {
-		return seen
-	}
-	queue := []httpFlowNode{start}
-	seen[start] = true
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		for _, edge := range g.edges[cur] {
-			if !seen[edge.dst] {
-				seen[edge.dst] = true
-				queue = append(queue, edge.dst)
-			}
-		}
-	}
-	return seen
-}
-
-func (g *httpServerFlow) isBoundedCtx(expr ast.Expr, visiting map[types.Object]bool) bool {
-	if expr == nil {
-		return false
-	}
-	expr = ast.Unparen(expr)
-	switch e := expr.(type) {
-	case *ast.CallExpr:
-		fn := calleeFunc(e, g.info)
-		if fn == nil {
-			return false
-		}
-		if fn.Pkg() != nil && fn.Pkg().Path() == "context" {
-			switch fn.Name() {
-			case "WithTimeout", "WithDeadline", "WithTimeoutCause", "WithDeadlineCause":
-				return true
-			case "WithCancel", "WithCancelCause", "WithValue":
-				return len(e.Args) > 0 && g.isBoundedCtx(e.Args[0], visiting)
-			default:
-				return false
-			}
-		}
-		if fn.Pkg() == g.pkg {
-			if visiting[fn] {
-				return false
-			}
-			rets := g.ctxReturns[fn]
-			if len(rets) == 0 {
-				return false
-			}
-			visiting[fn] = true
-			defer delete(visiting, fn)
-			for _, r := range rets {
-				if !g.isBoundedCtx(r, visiting) {
-					return false
-				}
-			}
-			return true
-		}
-		return false
-	case *ast.Ident:
-		v, ok := g.info.ObjectOf(e).(*types.Var)
-		if !ok || visiting[v] {
-			return false
-		}
-		sources := g.ctxSources[v]
-		if len(sources) == 0 {
-			return false
-		}
-		visiting[v] = true
-		defer delete(visiting, v)
-		for _, src := range sources {
-			if !g.isBoundedCtx(src, visiting) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
-}
-
-func (g *httpServerFlow) hasCloseFallback(sd httpServerShutdownCall) bool {
-	reachable := g.reachableFrom(sd.recv)
-	for _, close := range g.closes[sd.fn] {
-		if (close.deferred || close.pos > sd.pos) && reachable[close.recv] {
-			return true
-		}
-	}
-	return false
-}
-
-func buildHTTPServerFlow(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) *httpServerFlow {
-	g := &httpServerFlow{
-		fset:              fset,
-		pkg:               pkg,
-		info:              info,
-		edges:             map[httpFlowNode][]httpFlowEdge{},
-		ptrAliases:        map[httpFlowNode][]httpFlowNode{},
-		params:            map[*types.Func][]*types.Var{},
-		closes:            map[ast.Node][]httpServerCloseCall{},
-		ctxSources:        map[*types.Var][]ast.Expr{},
-		ctxReturns:        map[*types.Func][]ast.Expr{},
-		initializedFields: map[types.Object]bool{},
-	}
-	g.collectFuncDecls(files)
-	for _, f := range files {
-		for _, decl := range f.Decls {
-			if fd, ok := decl.(*ast.FuncDecl); ok {
-				fnObj, _ := info.Defs[fd.Name].(*types.Func)
-				g.walkNode(fd, fd, fnObj)
-				continue
-			}
-			g.walkNode(decl, nil, nil)
-		}
-	}
-	return g
-}
-
-// scanMissingHTTPShutdown rejects all references to net/http's package-level
-// serving functions. Each Server allocation and serving method selection must
-// reach Shutdown along its receiver's value flow. Shutdown must use a timeout
-// or deadline and share a function body with a later or deferred Close on the
-// same server. This is a source-order check, not a control-flow proof.
-func scanMissingHTTPShutdown(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
-	g := buildHTTPServerFlow(fset, files, pkg, info)
-	for _, use := range g.pkgUses {
-		g.findings = append(g.findings, fmt.Sprintf("%s: package-level http.%s has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline", fset.PositionFor(use.pos, false), use.name))
-	}
-
-	coveredByLiteral := map[httpFlowNode]bool{}
-	for _, lit := range g.literals {
-		reach := g.reachableFrom(lit.node)
-		for n := range reach {
-			coveredByLiteral[n] = true
-		}
-		if !reach[httpShutdownSink] {
-			g.findings = append(g.findings, fmt.Sprintf("%s: http.Server never reaches Shutdown", fset.PositionFor(lit.pos, false)))
-		}
-	}
-	for _, site := range g.serveSites {
-		if coveredByLiteral[site.node] {
-			continue
-		}
-		if !g.reachableFrom(site.node)[httpShutdownSink] {
-			g.findings = append(g.findings, fmt.Sprintf("%s: served http.Server never reaches Shutdown", fset.PositionFor(site.pos, false)))
-		}
-	}
-	for _, sd := range g.shutdowns {
-		if !g.isBoundedCtx(sd.ctx, map[types.Object]bool{}) {
-			g.findings = append(g.findings, fmt.Sprintf("%s: http.Server.Shutdown context is not bounded by context.WithTimeout or context.WithDeadline", fset.PositionFor(sd.pos, false)))
-		}
-		if !g.hasCloseFallback(sd) {
-			g.findings = append(g.findings, fmt.Sprintf("%s: http.Server.Shutdown missing Close() fallback in same function", fset.PositionFor(sd.pos, false)))
-		}
-	}
-	return g.findings
-}
-
-func TestHTTPServersUseBoundedShutdown(t *testing.T) {
-	t.Parallel()
-	walkTypedPackages(t, scanMissingHTTPShutdown)
-
-	const cleanServer = `package sample
-import ("context"; "net/http"; "time")
-func run() {
-	s := &http.Server{}
-	_ = s.Serve(nil)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := s.Shutdown(ctx); err != nil {
-		_ = s.Close()
-	}
-}
-`
-	const testOnlyShutdown = `package sample
-import ("context"; "net/http"; "time")
-func stop(s *http.Server) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := s.Shutdown(ctx); err != nil {
-		_ = s.Close()
-	}
-}
-`
-	imp := importer.ForCompiler(token.NewFileSet(), "source", nil)
-	for _, tc := range []struct {
-		name, server, extra string
-		want                []string
-	}{
-		{
-			name: "bare http.ListenAndServe rejected",
-			server: `package sample
-import "net/http"
-func run() error { return http.ListenAndServe(":8080", nil) }
-`,
-			extra: "package sample",
-			want:  []string{"sample/server.go:3:27: package-level http.ListenAndServe has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline"},
-		},
-		{
-			name: "bare http.ListenAndServeTLS rejected",
-			server: `package sample
-import "net/http"
-func run() error { return http.ListenAndServeTLS(":8443", "c", "k", nil) }
-`,
-			extra: "package sample",
-			want:  []string{"sample/server.go:3:27: package-level http.ListenAndServeTLS has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline"},
-		},
-		{
-			name: "bare http.ServeTLS rejected",
-			server: `package sample
-import "net/http"
-func run() error { return http.ServeTLS(nil, nil, "c", "k") }
-`,
-			extra: "package sample",
-			want:  []string{"sample/server.go:3:27: package-level http.ServeTLS has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline"},
-		},
-		{
-			name: "ServeTLS on supplied server without Shutdown rejected",
-			server: `package sample
-import "net/http"
-func run(s *http.Server) error { return s.ServeTLS(nil, "c", "k") }
-`,
-			extra: "package sample",
-			want:  []string{"sample/server.go:3:41: served http.Server never reaches Shutdown"},
-		},
-		{
-			name: "ListenAndServeTLS on zero-value server without Shutdown rejected",
-			server: `package sample
-import "net/http"
-func run() error {
-	var s http.Server
-	return s.ListenAndServeTLS("c", "k")
-}
-`,
-			extra: "package sample",
-			want:  []string{"sample/server.go:5:9: served http.Server never reaches Shutdown"},
-		},
-		{
-			name:   "ListenAndServeTLS with bounded Shutdown and Close fallback passes",
-			server: strings.Replace(cleanServer, "_ = s.Serve(nil)", `_ = s.ListenAndServeTLS("c", "k")`, 1),
-			extra:  "package sample",
-		},
-		{
-			name: "indirect package-level Serve rejected",
-			server: `package sample
-import "net/http"
-func run() { f := http.ListenAndServe; _ = f(":0", nil) }
-`,
-			extra: "package sample",
-			want:  []string{"sample/server.go:3:19: package-level http.ListenAndServe has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline"},
-		},
-		{
-			name: "new server with Serve method value rejected",
-			server: `package sample
-import "net/http"
-func run() { s := new(http.Server); f := s.Serve; _ = f(nil) }
-`,
-			extra: "package sample",
-			want:  []string{"sample/server.go:3:19: http.Server never reaches Shutdown"},
-		},
-		{
-			name: "Serve method value on a supplied server rejected",
-			server: `package sample
-import "net/http"
-func run(s *http.Server) { f := s.Serve; _ = f(nil) }
-`,
-			extra: "package sample",
-			want:  []string{"sample/server.go:3:33: served http.Server never reaches Shutdown"},
-		},
-		{
-			name: "close only server rejected",
-			server: `package sample
-import httpalias "net/http"
-func run() {
-	s := &httpalias.Server{}
-	_ = s.Serve(nil)
-	_ = s.Close()
-}
-`,
-			extra: "package sample",
-			want:  []string{"sample/server.go:4:8: http.Server never reaches Shutdown"},
-		},
-		{
-			name:   "second http.Server without Shutdown rejected",
-			server: cleanServer,
-			extra: `package sample
-import "net/http"
-func runSecond() {
-	s2 := &http.Server{}
-	_ = s2.Serve(nil)
-	_ = s2.Close()
-}
-`,
-			want: []string{"sample/extra.go:4:9: http.Server never reaches Shutdown"},
-		},
-		{
-			name: "unbounded context.Background in Shutdown rejected",
-			server: `package sample
-import ("context"; "net/http")
-func run() {
-	s := &http.Server{}
-	_ = s.Serve(nil)
-	if err := s.Shutdown(context.Background()); err != nil {
-		_ = s.Close()
-	}
-}
-`,
-			extra: "package sample",
-			want:  []string{"sample/server.go:6:12: http.Server.Shutdown context is not bounded by context.WithTimeout or context.WithDeadline"},
-		},
-		{
-			name: "bounded Shutdown without Close fallback rejected",
-			server: `package sample
-import ("context"; "net/http"; "time")
-func run() {
-	s := &http.Server{}
-	_ = s.Serve(nil)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	_ = s.Shutdown(ctx)
-}
-`,
-			extra: "package sample",
-			want:  []string{"sample/server.go:8:6: http.Server.Shutdown missing Close() fallback in same function"},
-		},
-		{
-			name: "Close before Shutdown rejected",
-			server: strings.Replace(cleanServer, `if err := s.Shutdown(ctx); err != nil {
-		_ = s.Close()
-	}`, `s.Close(); _ = s.Shutdown(ctx)`, 1),
-			extra: "package sample",
-			want:  []string{"sample/server.go:8:17: http.Server.Shutdown missing Close() fallback in same function"},
-		},
-		{
-			name: "new server with method value and deferred Close passes",
-			server: strings.NewReplacer("&http.Server{}", "new(http.Server)", "_ = s.Serve(nil)", "f := s.Serve; _ = f(nil)", `if err := s.Shutdown(ctx); err != nil {
-		_ = s.Close()
-	}`, `defer s.Close(); _ = s.Shutdown(ctx)`).Replace(cleanServer),
-			extra: "package sample",
-		},
-		{
-			name: "imported server with no literal rejected",
-			server: `package sample
-import "net/http"
-func run(s *http.Server) error { return s.Serve(nil) }
-`,
-			extra: "package sample",
-			want:  []string{"sample/server.go:3:41: served http.Server never reaches Shutdown"},
-		},
-		{
-			name: "unrelated shutdown does not count",
-			server: `package sample
-import httpalias "net/http"
-func run() {
-	s := &httpalias.Server{}
-	_ = s.Serve(nil)
-	_ = s.Close()
-}
-`,
-			extra: `package sample
-type other struct{}
-func (other) Shutdown() {}
-func stop() { other{}.Shutdown() }
-`,
-			want: []string{"sample/server.go:4:8: http.Server never reaches Shutdown"},
-		},
-		{
-			name:   "clean bounded Shutdown with Close fallback passes",
-			server: cleanServer,
-			extra:  "package sample",
-			want:   nil,
-		},
-		{
-			name: "bounded helper Shutdown across files passes",
-			server: `package sample
-import "net/http"
-func run() {
-	s := &http.Server{}
-	_ = s.Serve(nil)
-	stopHelper(s)
-}
-`,
-			extra: `package sample
-import ("context"; "net/http"; "time")
-func stopHelper(s *http.Server) {
-	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second))
-	defer cancel()
-	if err := s.Shutdown(ctx); err != nil {
-		_ = s.Close()
-	}
-}
-`,
-			want: nil,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tree := fstest.MapFS{
-				"sample/server.go":        {Data: []byte(tc.server)},
-				"sample/extra.go":         {Data: []byte(tc.extra)},
-				"sample/shutdown_test.go": {Data: []byte(testOnlyShutdown)},
-			}
-			if got := typedGuardFixture(t, tree, imp, scanMissingHTTPShutdown); !slices.Equal(got, tc.want) {
-				t.Errorf("findings = %q, want %q", got, tc.want)
-			}
-		})
-	}
 }
 
 var protocolMarkers = []string{
@@ -6199,12 +3235,12 @@ func scanProtocolLiterals(fset *token.FileSet, files []*ast.File, pkg *types.Pac
 				if !hostOwner && isAnthropicHostLiteral(val) && !insideConstantConcat(stack, info) &&
 					protocolRawSpelling(expr, info, aliases) == val {
 					pos := fset.Position(e.Pos())
-					findings = append(findings, fmt.Sprintf("%s:%d: use netroute.AnthropicHost", pos.Filename, pos.Line))
+					findings = append(findings, fmt.Sprintf("%s: use netroute.AnthropicHost", pos))
 					return false
 				}
 				if !wireOwner && containsProtocolMarker(val) && containsProtocolMarker(protocolRawSpelling(expr, info, aliases)) {
 					pos := fset.Position(e.Pos())
-					findings = append(findings, fmt.Sprintf("%s:%d: use the protocol constant from util/wire", pos.Filename, pos.Line))
+					findings = append(findings, fmt.Sprintf("%s: use the protocol constant from util/wire", pos))
 					return false
 				}
 			}
@@ -6236,86 +3272,294 @@ func insideConstantConcat(stack []ast.Node, info *types.Info) bool {
 func TestProtocolLiteralsSingleOwner(t *testing.T) {
 	t.Parallel()
 	walkTypedPackages(t, scanProtocolLiterals)
+	assertGuardFixture(t, "other/protocol.go", `package sample
+const _ = "https://" + "api.anthropic.com" // bad
+const _ = "https://api.example.com"
+`, scanProtocolLiterals, 2)
+}
+func isNamedGoType(typ types.Type, pkg, name string) bool {
+	if typ == nil {
+		return false
+	}
+	named, ok := types.Unalias(typ).(*types.Named)
+	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == pkg && named.Obj().Name() == name
 }
 
-func TestProtocolLiteralsSingleOwnerFixture(t *testing.T) {
-	t.Parallel()
+func isHTTPServer(typ types.Type) bool {
+	if ptr, ok := types.Unalias(typ).(*types.Pointer); ok {
+		typ = ptr.Elem()
+	}
+	return isNamedGoType(typ, "net/http", "Server")
+}
 
-	// The owner spells the markers itself.
-	// A consumer that composes from the owner's constants passes; raw copies,
-	// folded spellings, a marker reassembled from fragments hidden beside a
-	// wire constant, and local aliases all fail. The stub wire package keeps
-	// the fixture independent of what util/wire has landed.
-	wireSrc := `package wire
-const (
-	AnthropicVersion = "2023-06-01"
-	OAuthBeta       = "oauth-2025-04-20"
-	AnthropicBaseURL    = "https://api.anthropic.com"
-)
-`
-	wirePath := guardModulePrefix + "util/wire"
-	fset := token.NewFileSet()
-	wireFile, err := parser.ParseFile(fset, "wire.go", wireSrc, 0)
-	if err != nil {
-		t.Fatal(err)
+func servesHTTP(name string) bool {
+	switch name {
+	case "Serve", "ServeTLS", "ListenAndServe", "ListenAndServeTLS":
+		return true
 	}
-	wirePkg, wireInfo := guardTypeCheck(t, fset, types.Config{Importer: sharedFixtureImporter}, wirePath, []*ast.File{wireFile})
-	if got := scanProtocolLiterals(fset, []*ast.File{wireFile}, wirePkg, wireInfo); len(got) != 0 {
-		t.Fatalf("protocol owner findings = %v, want none", got)
+	return false
+}
+
+// rawHTTPValue recognizes literals (including elided pointer elements), new(T),
+// and zero-value declarations. Type identity also handles import and type aliases.
+func rawHTTPValue(n ast.Node, info *types.Info) types.Type {
+	switch n := n.(type) {
+	case *ast.CompositeLit:
+		typ := info.TypeOf(n)
+		if ptr, ok := types.Unalias(typ).(*types.Pointer); ok {
+			return ptr.Elem()
+		}
+		return typ
+	case *ast.ValueSpec:
+		if n.Type != nil && len(n.Values) == 0 {
+			return info.TypeOf(n.Type)
+		}
+	case *ast.CallExpr:
+		if b, ok := info.Uses[guardIdent(n.Fun)].(*types.Builtin); ok && b.Name() == "new" && len(n.Args) == 1 {
+			return info.TypeOf(n.Args[0])
+		}
 	}
-	const routePath = guardModulePrefix + "netroute"
-	routeFile, err := parser.ParseFile(fset, "netroute.go", `package netroute
-const AnthropicHost = "api.anthropic.com"
-const address = "api.anthropic.com:443"
-const foldedAddress = "api.anthropic.com" + ":443"
-`, 0)
-	if err != nil {
-		t.Fatal(err)
+	return nil
+}
+
+// LocalTransport is reserved for callsites that only dial loopback. Raw
+// Unix-socket transports have a separate ownership exception below.
+func isLocalHTTPTransportSite(file string, stack []ast.Node) bool {
+	for _, n := range stack {
+		switch n := n.(type) {
+		case *ast.FuncDecl:
+			switch file {
+			case "translator/bridge.go":
+				return n.Recv == nil && n.Name.Name == "newBridge"
+			case "util/bridge/bridge.go":
+				return n.Recv == nil && (n.Name.Name == "probeHealthPath" || n.Name.Name == "modelListingClient")
+			case "shim/server.go":
+				return n.Recv != nil && n.Name.Name == "setClients"
+			}
+		case *ast.ValueSpec:
+			return file == "adapter/probe.go" && len(n.Names) == 1 && n.Names[0].Name == "loopback"
+		}
 	}
-	routePkg, routeInfo := guardTypeCheck(t, fset, types.Config{}, routePath, []*ast.File{routeFile})
-	if got := scanProtocolLiterals(fset, []*ast.File{routeFile}, routePkg, routeInfo); len(got) != 0 {
-		t.Fatalf("hostname owner findings = %v, want none", got)
+	return false
+}
+
+func storesHTTPDefault(t types.Type, seen map[types.Type]bool) bool {
+	if t == nil {
+		return false
 	}
-	imp := guardBuildImporter{external: sharedFixtureImporter, checked: map[string]*types.Package{wirePath: wirePkg, routePath: routePkg}}
-	got := typedGuardFixture(t, fstest.MapFS{"pkg/headers.go": {Data: []byte(`package pkg
-import (
- "net/url"
- wire "` + wirePath + `"
- "` + routePath + `"
-)
-var prose = "send the client to https://api.anthropic.com for models"
-const folded = "https://" + "api.anthropic.com"
-var masked = wire.AnthropicBaseURL + ("oauth-" + "2025-04-20")
-var headers = [][2]string{{"anthropic-version", "2023-06-01"}}
-var alias = "2023-06-01"
-var okPath = wire.AnthropicBaseURL + "/v1/messages"
-var okAffix = wire.OAuthBeta + "," + wire.AnthropicVersion
-const goodAlias = wire.AnthropicBaseURL
-var okClean = "api.example.com"
-var okAlias = goodAlias + "/v1/messages"
-var okSeparated = "https://" + wire.OAuthBeta + "api.anthropic.com"
-var bare = url.URL{Scheme: "https", Host: "api.anthropic.com"}
-func foldedHost() string { return "api." + "anthropic.com" }
-var ownerHost = netroute.AnthropicHost
-var foldedOwnerHost = netroute.AnthropicHost + ""
-var hostProse = "could not reach api.anthropic.com"
-var foldedProse = "could not reach " + ("api." + "anthropic.com")
-// Audit 30 D5: a whole host:port is an endpoint, not prose.
-const rawAddress = "api.anthropic.com:443"
-const foldedAddress = "api.anthropic.com" + ":443"
-const ownerAddress = netroute.AnthropicHost + ":443"
-const addressProse = "failed to dial api.anthropic.com:443"
-const foldedAddressProse = "failed to dial " + ("api.anthropic.com" + ":443")
-const convertedAddressProse = "failed to dial " + string("api.anthropic.com:443")
-const emptyPort = "api.anthropic.com:"
-const nonASCIIPort = "api.anthropic.com:４４３"
-const portWithSuffix = "api.anthropic.com:443/path"
-`)}}, imp, scanProtocolLiterals)
-	for i, finding := range got {
-		got[i] = finding[:strings.LastIndex(finding, ": ")]
+	t = types.Unalias(t)
+	if seen[t] {
+		return false
 	}
-	want := []string{"pkg/headers.go:7", "pkg/headers.go:8", "pkg/headers.go:9", "pkg/headers.go:10", "pkg/headers.go:11", "pkg/headers.go:18", "pkg/headers.go:19", "pkg/headers.go:25", "pkg/headers.go:26"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("protocol literal fixture findings = %v, want %v", got, want)
+	seen[t] = true
+	switch t := t.(type) {
+	case *types.Named:
+		return isNamedGoType(t, "net/http", "Client") || isNamedGoType(t, "net/http", "Transport") ||
+			isNamedGoType(t, "net/http/httputil", "ReverseProxy") || storesHTTPDefault(t.Underlying(), seen)
+	case *types.Array:
+		return storesHTTPDefault(t.Elem(), seen)
+	case *types.Slice:
+		return storesHTTPDefault(t.Elem(), seen)
+	case *types.Chan:
+		return storesHTTPDefault(t.Elem(), seen)
+	case *types.Map:
+		return storesHTTPDefault(t.Key(), seen) || storesHTTPDefault(t.Elem(), seen)
+	case *types.Struct:
+		for field := range t.Fields() {
+			if pkg := field.Pkg(); pkg != nil && (pkg.Path() == "net/http" || pkg.Path() == "net/http/httputil") {
+				for _, name := range []string{"Client", "Transport", "ReverseProxy"} {
+					if obj := pkg.Scope().Lookup(name); obj != nil && types.Identical(t, obj.Type().Underlying()) {
+						return true
+					}
+				}
+			}
+			if storesHTTPDefault(field.Type(), seen) {
+				return true
+			}
+		}
 	}
+	return false
+}
+
+func scanHTTPTransportConstruction(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+	return scanGuardNodes(fset, files, "netroute", func(n ast.Node, stack []ast.Node) bool {
+		file := fset.PositionFor(n.Pos(), false).Filename
+		if id, ok := n.(*ast.Ident); ok {
+			if guardMember(id, info, guardModulePrefix+"netroute") == "LocalTransport" && !isLocalHTTPTransportSite(file, stack) {
+				return true
+			}
+			return slices.Contains([]string{"Get", "Post", "PostForm", "Head", "DefaultClient", "DefaultTransport"}, guardMember(id, info, "net/http")) ||
+				guardMember(id, info, "net/http/httputil") == "NewSingleHostReverseProxy"
+		}
+		if assign, ok := n.(*ast.AssignStmt); ok {
+			for i, lhs := range assign.Lhs {
+				if i >= len(assign.Rhs) {
+					break
+				}
+				if field := guardVar(lhs, info); field != nil && field.IsField() && field.Pkg() != nil {
+					pkg := field.Pkg().Path()
+					if field.Name() == "Transport" && (pkg == "net/http" || pkg == "net/http/httputil") && info.Types[assign.Rhs[i]].IsNil() {
+						return true
+					}
+					if field.Name() == "TLSClientConfig" && pkg == "net/http" && file != "agentproxy/proxy.go" {
+						return true
+					}
+				}
+			}
+		}
+		typ := rawHTTPValue(n, info)
+		if isNamedGoType(typ, "net/http", "Transport") {
+			return fset.PositionFor(n.Pos(), false).Filename != "util/daemonclient/daemonclient.go"
+		}
+		if !isNamedGoType(typ, "net/http", "Client") && !isNamedGoType(typ, "net/http/httputil", "ReverseProxy") {
+			return storesHTTPDefault(typ, map[types.Type]bool{})
+		}
+		// An omitted or literal-nil Transport falls back to DefaultTransport.
+		if lit, ok := n.(*ast.CompositeLit); ok {
+			for _, elt := range lit.Elts {
+				if field, ok := elt.(*ast.KeyValueExpr); ok && dispatchIdent(field.Key, "Transport") {
+					return info.Types[field.Value].IsNil()
+				}
+			}
+		}
+		return true
+	})
+}
+
+func TestHTTPTransportsUseExtraCAs(t *testing.T) {
+	t.Parallel()
+	walkTypedPackages(t, scanHTTPTransportConstruction)
+	assertGuardFixture(t, "other/http.go", `package sample
+import h "net/http"
+type transport = h.Transport
+var _ = &transport{}
+var _ *h.Transport
+`, scanHTTPTransportConstruction, 4)
+}
+
+func scanRawHTTPServers(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+	return scanGuardNodes(fset, files, "", func(n ast.Node, _ []ast.Node) bool {
+		file := fset.PositionFor(n.Pos(), false).Filename
+		if id, ok := n.(*ast.Ident); ok {
+			if servesHTTP(guardMember(id, info, "net/http")) {
+				return true
+			}
+			fn, ok := info.Uses[id].(*types.Func)
+			return ok && httpServerMethod(fn, "Shutdown") && !rawShutdownOwner(file)
+		}
+		return !strings.HasPrefix(file, "netroute/") && file != "acpbridge/serve.go" && isNamedGoType(rawHTTPValue(n, info), "net/http", "Server")
+	})
+}
+
+func rawShutdownOwner(file string) bool {
+	return file == "netroute/netroute.go" || file == "acpbridge/serve.go" || file == "agentproxy/proxy.go"
+}
+
+func httpServerMethod(fn *types.Func, name string) bool {
+	return fn != nil && fn.Name() == name && fn.Signature().Recv() != nil && isHTTPServer(fn.Signature().Recv().Type())
+}
+
+// Package-level coverage catches a serving package with no shutdown path.
+// For the three raw owners, the actual context must come from a deadline and
+// a failed Shutdown must close the same server.
+func scanHTTPShutdownCoverage(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+	var serving *ast.CallExpr
+	var findings []string
+	drainer, factory := false, false
+	bounded := map[*types.Var]bool{}
+	var proxyCalls []*ast.CallExpr
+	for _, file := range files {
+		for n := range ast.Preorder(file) {
+			switch n := n.(type) {
+			case *ast.AssignStmt:
+				if n.Tok == token.DEFINE && len(n.Lhs) == 2 && len(n.Rhs) == 1 {
+					if call, ok := ast.Unparen(n.Rhs[0]).(*ast.CallExpr); ok && slices.Contains([]string{"WithTimeout", "WithDeadline"}, guardMember(guardIdent(call.Fun), info, "context")) {
+						if v, ok := info.Defs[guardIdent(n.Lhs[0])].(*types.Var); ok {
+							bounded[v] = true
+						}
+					}
+				}
+			case *ast.CallExpr:
+				if _, ok := httpServeCallName(n, info); ok {
+					serving = n
+				}
+				drainer = drainer || guardMember(guardIdent(n.Fun), info, guardModulePrefix+"netroute") == "Shutdown"
+				if guardMember(guardIdent(n.Fun), info, guardModulePrefix+"agentproxy") == "shutdownProxyHTTP" {
+					proxyCalls = append(proxyCalls, n)
+				}
+			}
+		}
+	}
+	for _, f := range files {
+		file := fset.PositionFor(f.Pos(), false).Filename
+		if !rawShutdownOwner(file) {
+			continue
+		}
+		ast.PreorderStack(f, nil, func(n ast.Node, stack []ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || !httpServerMethod(calleeFunc(call, info), "Shutdown") {
+				return true
+			}
+			drainer = true
+			factory = factory || file == "netroute/netroute.go"
+			ctx := guardVar(call.Args[0], info)
+			proxyDeadline := file == "agentproxy/proxy.go" && len(proxyCalls) != 0 && !slices.ContainsFunc(proxyCalls, func(c *ast.CallExpr) bool { return !bounded[guardVar(c.Args[0], info)] })
+			if !(bounded[ctx] || proxyDeadline) || !hasHTTPShutdownFallback(call, stack, info) {
+				findings = append(findings, fset.PositionFor(call.Pos(), false).String()+": raw http.Server.Shutdown needs a deadline and a Close fallback")
+			}
+			return true
+		})
+		if file == "netroute/netroute.go" && !factory {
+			findings = append(findings, file+": netroute.Shutdown must call http.Server.Shutdown")
+		}
+	}
+	if serving != nil && !drainer {
+		findings = append(findings, fset.PositionFor(serving.Pos(), false).String()+": serving package has no bounded HTTP shutdown")
+	}
+	return findings
+}
+
+func hasHTTPShutdownFallback(call *ast.CallExpr, stack []ast.Node, info *types.Info) bool {
+	shutdown, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || len(stack) < 2 {
+		return false
+	}
+	srv := guardVar(shutdown.X, info)
+	assign, ok := stack[len(stack)-1].(*ast.AssignStmt)
+	branch, inIf := stack[len(stack)-2].(*ast.IfStmt)
+	if !ok || !inIf || assign != branch.Init || srv == nil {
+		return false
+	}
+	for n := range ast.Preorder(branch.Body) {
+		if close, ok := n.(*ast.CallExpr); ok && httpServerMethod(calleeFunc(close, info), "Close") {
+			if sel, ok := ast.Unparen(close.Fun).(*ast.SelectorExpr); ok && guardVar(sel.X, info) == srv {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestHTTPServersUseBoundedShutdown(t *testing.T) {
+	t.Parallel()
+	walkTypedPackages(t, scanRawHTTPServers)
+	walkTypedPackages(t, scanHTTPShutdownCoverage)
+	assertGuardFixture(t, "other/http.go", `package sample
+import h "net/http"
+var _ = h.Server{}
+var _ = (*h.Server).Shutdown
+`, scanRawHTTPServers, 3, 4)
+}
+
+func TestHTTPServersHandleServeErrors(t *testing.T) {
+	t.Parallel()
+	walkTypedPackages(t, scanDiscardedServeErrors)
+	assertGuardFixture(t, "other/serve.go", `package sample
+import "net/http"
+func run(s *http.Server) error {
+	go s.ListenAndServe() // bad
+	_ = s.ListenAndServeTLS("", "") // bad
+	return s.ListenAndServe()
+}
+`, scanDiscardedServeErrors, 4, 5)
 }

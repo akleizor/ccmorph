@@ -124,7 +124,7 @@ func StartGateway(o GatewayOptions) (*Gateway, error) {
 			writeGatewayError(w, http.StatusBadGateway, "api_error", "upstream request failed")
 		},
 	}
-	g.srv = &http.Server{Handler: http.HandlerFunc(g.serveHTTP), ReadHeaderTimeout: 10 * time.Second}
+	g.srv = netroute.NewServer(http.HandlerFunc(g.serveHTTP), 0)
 	go func() {
 		defer close(done)
 		if err := g.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -140,12 +140,7 @@ func (g *Gateway) Addr() string { return g.ln.Addr().String() }
 // Close stops the gateway and gives active handlers a bounded time to finish.
 func (g *Gateway) Close() error {
 	g.upgrades.closeAll()
-	ctx, cancel := context.WithTimeout(context.Background(), g.shutdownTimeout)
-	defer cancel()
-	err := g.srv.Shutdown(ctx)
-	if err != nil {
-		_ = g.srv.Close()
-	}
+	err := netroute.Shutdown(g.srv, g.shutdownTimeout)
 	<-g.done
 	select {
 	case <-g.joinHandlers():

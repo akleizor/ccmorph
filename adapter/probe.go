@@ -89,13 +89,18 @@ var probeClient = newProbeClient
 // to another origin (CheckRedirect refuses it, which reads as a transport
 // error and so as indeterminate).
 func newProbeClient() *http.Client {
-	return &http.Client{CheckRedirect: shim.RedirectPolicy(guardedLaunch()), Transport: &http.Transport{
-		Proxy: probeProxy, DisableKeepAlives: true, TLSClientConfig: netroute.ExtraCAs()}}
+	tr := netroute.Transport(probeProxy)
+	tr.DisableKeepAlives = true
+	return &http.Client{CheckRedirect: shim.RedirectPolicy(guardedLaunch()), Transport: tr}
 }
 
 // loopback never uses a proxy, whatever http_proxy says: a proxy cannot reach
 // this machine's 127.0.0.1. It speaks plain http, so it trusts nothing extra.
-var loopback = &http.Client{CheckRedirect: shim.CheckRedirect, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
+var loopback = func() *http.Client {
+	tr := netroute.LocalTransport()
+	tr.DisableKeepAlives = true
+	return &http.Client{CheckRedirect: shim.CheckRedirect, Transport: tr}
+}()
 
 // probeVia is the profile's CCMORPH_UPSTREAM_PROXY: compatibility probes
 // must take the same route as the serve path, or a LAN gateway the process

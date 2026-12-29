@@ -140,12 +140,10 @@ func (nr NativeReq) transport(viaProxy *url.URL, connectTimed *atomic.Bool) *htt
 		markTimeout(err)
 		return c, err
 	}
-	tr := &http.Transport{
-		DialContext:       dial,
-		TLSClientConfig:   netroute.ExtraCAs(),
-		DisableKeepAlives: true,
-		TLSNextProto:      map[string]func(string, *tls.Conn) http.RoundTripper{},
-	}
+	tr := netroute.Transport(nil)
+	tr.DialContext = dial
+	tr.DisableKeepAlives = true
+	tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 	// viaProxy is the resolved route: an explicit profile route (nr.Via) wins
 	// even over an inherited NO_PROXY exemption, except for loopback. Let the
 	// transport take that resolved proxy directly.

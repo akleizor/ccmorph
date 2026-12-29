@@ -24,6 +24,78 @@ import (
 	pidstate "github.com/akleizor/ccmorph/util/proc"
 )
 
+const ensureSignalTimeout = 5 * time.Second
+
+type signalChild struct {
+	*exec.Cmd
+	output bytes.Buffer
+	done   chan struct{}
+	err    error
+}
+
+func signalCommand(ctx context.Context, test string, env ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+test+"$")
+	cmd.Env = append(os.Environ(), env...)
+	cmd.Env = append(cmd.Env, "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
+	return cmd
+}
+
+func startSignalChild(t *testing.T, cmd *exec.Cmd, portLine bool) (*signalChild, string) {
+	t.Helper()
+	p := &signalChild{Cmd: cmd, done: make(chan struct{})}
+	cmd.Stderr = &p.output
+	var reader io.ReadCloser
+	if portLine {
+		var err error
+		reader, err = cmd.StdoutPipe()
+		checkSignalError(t, err)
+	} else {
+		cmd.Stdout = &p.output
+	}
+	checkSignalError(t, cmd.Start())
+	var addr string
+	if portLine {
+		scan := bufio.NewScanner(reader)
+		for scan.Scan() {
+			if port, ok := strings.CutPrefix(scan.Text(), "PORT="); ok {
+				addr = "http://127.0.0.1:" + port
+				break
+			}
+		}
+		if addr == "" {
+			t.Fatalf("adapter never published its port: %v, %v\n%s", scan.Err(), cmd.Wait(), &p.output)
+		}
+	}
+	go func() { p.err = cmd.Wait(); close(p.done) }()
+	t.Cleanup(func() { _ = cmd.Process.Kill(); <-p.done })
+	return p, addr
+}
+
+func checkSignalError(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func cancellationServer(ctx context.Context) (*httptest.Server, <-chan struct{}, <-chan struct{}) {
+	entered, canceled := make(chan struct{}, 1), make(chan struct{}, 1)
+	notify := func(ch chan<- struct{}) {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	return httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		notify(entered)
+		select {
+		case <-r.Context().Done():
+			notify(canceled)
+		case <-ctx.Done():
+		}
+	})), entered, canceled
+}
+
 func TestServeExternalTranslatorEarlySignalHelper(t *testing.T) {
 	if os.Getenv("CCMORPH_TEST_ADAPTER_EARLY_SIGNAL") != "1" {
 		return
@@ -55,66 +127,28 @@ func TestServeExternalTranslatorCleansUpBeforeShimOnAllFourSignals(t *testing.T)
 		t.Run(sig.String(), func(t *testing.T) {
 			root := t.TempDir()
 			tmpRoot := filepath.Join(root, "tmp")
-			if err := os.MkdirAll(tmpRoot, 0o700); err != nil {
-				t.Fatal(err)
-			}
+			checkSignalError(t, os.MkdirAll(tmpRoot, 0o700))
 			readyFile := filepath.Join(root, "translator.pid")
 			fakeTranslator := filepath.Join(root, "fake-translator")
 			script := "#!/bin/sh\n" +
 				"echo $$ > " + strconv.Quote(readyFile) + "\n" +
 				"exec sleep 300\n"
-			if err := os.WriteFile(fakeTranslator, []byte(script), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			writeFile(t, fakeTranslator, script, 0o700)
 
-			cmd := exec.Command(os.Args[0], "-test.run=^TestServeExternalTranslatorEarlySignalHelper$")
-			cmd.Env = append(os.Environ(),
-				"CCMORPH_TEST_ADAPTER_EARLY_SIGNAL=1",
-				"CCMORPH_TRANSLATOR="+fakeTranslator,
-				"TMPDIR="+tmpRoot,
-			)
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			done := make(chan error, 1)
-			reaped := make(chan struct{})
-			go func() {
-				defer close(reaped)
-				done <- cmd.Wait()
-			}()
-			t.Cleanup(func() {
-				_ = cmd.Process.Kill()
-				<-reaped
-			})
-
-			deadline := time.Now().Add(5 * time.Second)
-			var childPID int
-			for time.Now().Before(deadline) {
-				if raw, err := os.ReadFile(readyFile); err == nil {
-					if pid, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && pid > 0 {
-						childPID = pid
-						break
-					}
-				}
-				time.Sleep(20 * time.Millisecond)
-			}
-			if childPID == 0 {
-				t.Fatalf("fake translator never became ready")
-			}
-
-			if err := syscall.Kill(cmd.Process.Pid, sig); err != nil {
-				t.Fatal(err)
-			}
+			ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout)
+			defer cancel()
+			p, _ := startSignalChild(t, signalCommand(t.Context(), "TestServeExternalTranslatorEarlySignalHelper",
+				"CCMORPH_TEST_ADAPTER_EARLY_SIGNAL=1", "CCMORPH_TRANSLATOR="+fakeTranslator, "TMPDIR="+tmpRoot), false)
+			childPID := waitForPIDFile(t, ctx, readyFile)
+			checkSignalError(t, p.Process.Signal(sig))
 			select {
-			case <-done:
-			case <-time.After(5 * time.Second):
+			case <-p.done:
+			case <-time.After(ensureSignalTimeout):
 				t.Fatalf("adapter hung after %v before shim started", sig)
 			}
 
 			entries, err := os.ReadDir(tmpRoot)
-			if err != nil {
-				t.Fatal(err)
-			}
+			checkSignalError(t, err)
 			var leaked []string
 			for _, e := range entries {
 				if strings.HasPrefix(e.Name(), "ccmorph-adapter-") {
@@ -137,17 +171,13 @@ func TestServeExternalTranslatorCleansUpBeforeShimOnAllFourSignals(t *testing.T)
 	}
 }
 
-const ensureSignalTimeout = 5 * time.Second
-
 func TestEnsureConfigSignalHelper(t *testing.T) {
 	conf := os.Getenv("CCMORPH_TEST_ENSURE_CONFIG")
 	if conf == "" {
 		return
 	}
 	port, err := strconv.Atoi(os.Getenv("CCMORPH_TEST_ENSURE_PORT"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	checkSignalError(t, err)
 	upstream := os.Getenv("CCMORPH_TEST_ENSURE_UPSTREAM")
 	const key = "k"
 	stubProfile(t, map[string]string{"ANTHROPIC_BASE_URL": upstream, "ANTHROPIC_API_KEY": key})
@@ -168,16 +198,7 @@ func TestEnsureConfigRestoresPreviousRouteOnSignal(t *testing.T) {
 		t.Run(sig.String(), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout)
 			defer cancel()
-			entered := make(chan struct{}, 1)
-			canceled := make(chan struct{}, 1)
-			tr := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-				entered <- struct{}{}
-				select {
-				case <-r.Context().Done():
-					canceled <- struct{}{}
-				case <-ctx.Done():
-				}
-			}))
+			tr, entered, canceled := cancellationServer(ctx)
 			defer tr.Close()
 			port := tr.Listener.Addr().(*net.TCPAddr).Port
 			conf := filepath.Join(t.TempDir(), "config.json")
@@ -189,29 +210,12 @@ func TestEnsureConfigRestoresPreviousRouteOnSignal(t *testing.T) {
 				writeFile(t, path, value, 0o600)
 			}
 
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestEnsureConfigSignalHelper$")
-			cmd.Env = append(os.Environ(), "CCMORPH_TEST_ENSURE_CONFIG="+conf,
-				"CCMORPH_TEST_ENSURE_UPSTREAM="+gw.URL, "CCMORPH_TEST_ENSURE_PORT="+strconv.Itoa(port),
-				"GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
-			var output bytes.Buffer
-			cmd.Stdout, cmd.Stderr = &output, &output
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			done := make(chan struct{})
-			var waitErr error
-			go func() {
-				defer close(done)
-				waitErr = cmd.Wait()
-			}()
-			defer func() {
-				cancel()
-				<-done
-			}()
+			p, _ := startSignalChild(t, signalCommand(ctx, "TestEnsureConfigSignalHelper", "CCMORPH_TEST_ENSURE_CONFIG="+conf,
+				"CCMORPH_TEST_ENSURE_UPSTREAM="+gw.URL, "CCMORPH_TEST_ENSURE_PORT="+strconv.Itoa(port)), false)
 			select {
 			case <-entered:
-			case <-done:
-				t.Fatalf("helper exited before translator poll: %v\n%s", waitErr, &output)
+			case <-p.done:
+				t.Fatalf("helper exited before translator poll: %v\n%s", p.err, &p.output)
 			case <-ctx.Done():
 				t.Fatal("helper never entered translator poll")
 			}
@@ -220,12 +224,10 @@ func TestEnsureConfigRestoresPreviousRouteOnSignal(t *testing.T) {
 					t.Fatalf("%s not replaced before translator poll: %s, %v", path, raw, err)
 				}
 			}
-			if err := cmd.Process.Signal(sig); err != nil {
-				t.Fatal(err)
-			}
-			<-done
-			if waitErr != nil {
-				t.Errorf("helper after %s: %v\n%s", sig, waitErr, &output)
+			checkSignalError(t, p.Process.Signal(sig))
+			<-p.done
+			if p.err != nil {
+				t.Errorf("helper after %s: %v\n%s", sig, p.err, &p.output)
 			}
 			for path, old := range want {
 				if raw, err := os.ReadFile(path); err != nil || string(raw) != old {
@@ -241,18 +243,24 @@ func TestEnsureConfigRestoresPreviousRouteOnSignal(t *testing.T) {
 	}
 }
 
+type commandExit struct {
+	stderr string
+	code   int
+}
+
+func runSignalCommand(ctx context.Context, timeout time.Duration, cmd *exec.Cmd) <-chan commandExit {
+	done := make(chan commandExit, 1)
+	go func() {
+		_, stderr, code := runCommandContext(ctx, timeout, cmd)
+		done <- commandExit{stderr, code}
+	}()
+	return done
+}
+
 func TestRunCommandTimeoutKillsGrandchildHoldingOutput(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
 	cmd := exec.Command("/bin/sh", "-c", `/bin/sleep 60 & printf '%s\n' "$!" > "$1"; wait`, "sh", pidFile)
-	type result struct {
-		stderr string
-		code   int
-	}
-	done := make(chan result, 1)
-	go func() {
-		_, stderr, code := runCommandContext(context.Background(), 300*time.Millisecond, cmd)
-		done <- result{stderr, code}
-	}()
+	done := runSignalCommand(context.Background(), 300*time.Millisecond, cmd)
 	timer := time.NewTimer(1500 * time.Millisecond)
 	defer timer.Stop()
 	select {
@@ -266,29 +274,14 @@ func TestRunCommandTimeoutKillsGrandchildHoldingOutput(t *testing.T) {
 		t.Fatal("runCommand did not return within 1.5s")
 	}
 	pid := sleepGrandchildPID(t, pidFile)
-	// Check process state, not kill(pid, 0): the adopted grandchild may be an
-	// unreaped zombie on CI even though it is dead.
-	state, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil {
-		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || len(exit.Stderr) != 0 {
-			t.Fatal(err)
-		}
-	}
-	if state := strings.TrimSpace(string(state)); state != "" && !strings.HasPrefix(state, "Z") {
-		_ = syscall.Kill(pid, syscall.SIGKILL)
-		t.Fatalf("grandchild %d survived timeout: %s", pid, state)
-	}
+	assertProcessGone(t, pid, "grandchild after timeout", func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 }
 
 func sleepGrandchildPID(t *testing.T, pidFile string) int {
 	t.Helper()
-	raw, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil || pid <= 0 {
-		t.Fatalf("bad grandchild pid: %q", raw)
+	pid := readPIDFile(pidFile)
+	if pid == 0 {
+		t.Fatalf("missing or invalid grandchild PID file %s", pidFile)
 	}
 	return pid
 }
@@ -327,8 +320,9 @@ func killOwnGroup(pid int) {
 	}
 }
 
-func assertProcessGone(t *testing.T, pid int, label string) {
+func assertProcessGone(t *testing.T, pid int, label string, kill func()) {
 	t.Helper()
+	// The kernel may still report a dead but unreaped orphan as a zombie.
 	state, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
 	if err != nil {
 		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || len(exit.Stderr) != 0 {
@@ -336,7 +330,7 @@ func assertProcessGone(t *testing.T, pid int, label string) {
 		}
 	}
 	if s := strings.TrimSpace(string(state)); s != "" && !strings.HasPrefix(s, "Z") {
-		killOwnGroup(pid)
+		kill()
 		t.Fatalf("%s pid %d survived: %s", label, pid, s)
 	}
 }
@@ -393,8 +387,8 @@ func (fx sepGroupHookFixture) assertCleaned(t *testing.T, envPID, hookPID int) {
 	if raw, err := os.ReadFile(fx.markerFile); err != nil || string(raw) != "stopped" {
 		t.Fatalf("SIGTERM cleanup marker = %q, err=%v; want \"stopped\"", raw, err)
 	}
-	assertProcessGone(t, envPID, "_env")
-	assertProcessGone(t, hookPID, "separately-grouped hook")
+	assertProcessGone(t, envPID, "_env", func() { killOwnGroup(envPID) })
+	assertProcessGone(t, hookPID, "separately-grouped hook", func() { killOwnGroup(hookPID) })
 }
 
 // TestSeparateGroupHookHelper acts as a fake _env process that spawns a
@@ -451,15 +445,7 @@ func TestRunCommandContextCancelStopsGroupGracefully(t *testing.T) {
 	cmdCtx, cancelCmd := context.WithCancel(context.Background())
 	defer cancelCmd()
 
-	type result struct {
-		stderr string
-		code   int
-	}
-	done := make(chan result, 1)
-	go func() {
-		_, stderr, code := runCommandContext(cmdCtx, 10*time.Second, cmd)
-		done <- result{stderr, code}
-	}()
+	done := runSignalCommand(cmdCtx, 10*time.Second, cmd)
 
 	envPID := waitForPIDFile(t, waitCtx, fx.readyFile)
 	hookPID := waitForPIDFile(t, waitCtx, fx.hookFile)
@@ -495,60 +481,35 @@ func TestServingSIGTERMStopsProfileEnvGroupGracefully(t *testing.T) {
 	libDir := filepath.Join(root, "lib")
 	libexecDir := filepath.Join(root, "libexec")
 	for _, dir := range []string{libDir, libexecDir} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		checkSignalError(t, os.MkdirAll(dir, 0o700))
 	}
 	fx := newSepGroupHookFixture(t, root)
 	wrapper := "#!/bin/sh\n" +
 		"if [ \"$1\" != \"_env\" ]; then exit 2; fi\n" +
 		"exec '" + strings.ReplaceAll(os.Args[0], "'", "'\\''") + "' -test.run='^TestSeparateGroupHookHelper$'\n"
-	if err := os.WriteFile(filepath.Join(libexecDir, "ccmorph-core"), []byte(wrapper), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(libexecDir, "ccmorph-core"), wrapper, 0o700)
 
 	ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestServingSIGTERMHelper$")
-	cmd.Env = append(append(os.Environ(), fx.env()...),
-		"CCMORPH_TEST_SERVING_SIGTERM=1",
-		"CCMORPH_LIB_DIR="+libDir,
-		"GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0",
-	)
-	var output bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &output, &output
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan struct{})
-	var waitErr error
-	go func() {
-		defer close(done)
-		waitErr = cmd.Wait()
-	}()
-	t.Cleanup(func() {
-		cancel()
-		<-done
-	})
+	env := append(fx.env(), "CCMORPH_TEST_SERVING_SIGTERM=1", "CCMORPH_LIB_DIR="+libDir)
+	p, _ := startSignalChild(t, signalCommand(ctx, "TestServingSIGTERMHelper", env...), false)
 
 	envPID := waitForPIDFile(t, ctx, fx.readyFile)
 	hookPID := waitForPIDFile(t, ctx, fx.hookFile)
-	assertHookProcessGroups(t, envPID, hookPID, cmd.Process.Pid)
+	assertHookProcessGroups(t, envPID, hookPID, p.Process.Pid)
 
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
+	checkSignalError(t, p.Process.Signal(syscall.SIGTERM))
 	select {
-	case <-done:
+	case <-p.done:
 	case <-ctx.Done():
 		killOwnGroup(hookPID)
 		killOwnGroup(envPID)
-		_ = cmd.Process.Kill()
-		<-done
-		t.Fatalf("serving adapter hung after SIGTERM:\n%s", &output)
+		_ = p.Process.Kill()
+		<-p.done
+		t.Fatalf("serving adapter hung after SIGTERM:\n%s", &p.output)
 	}
-	if waitErr != nil {
-		t.Fatalf("serving adapter after SIGTERM: %v\n%s", waitErr, &output)
+	if p.err != nil {
+		t.Fatalf("serving adapter after SIGTERM: %v\n%s", p.err, &p.output)
 	}
 	fx.assertCleaned(t, envPID, hookPID)
 }
@@ -591,13 +552,10 @@ func TestAdapterAudit18SignalHelper(t *testing.T) {
 	os.Exit(Main([]string{"demo", "--auto", "--model", "known"}))
 }
 
-func audit18SignalCommand(t *testing.T, ctx context.Context, root, upstream, mode string) *exec.Cmd {
-	t.Helper()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAdapterAudit18SignalHelper$")
-	cmd.Env = append(os.Environ(), "HOME="+root, "XDG_STATE_HOME="+root, "XDG_CONFIG_HOME="+root,
-		"CCMORPH_STATE_DIR="+root, "CCMORPH_TEST_AUDIT18="+mode, "CCMORPH_TEST_AUDIT18_UPSTREAM="+upstream,
-		"GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
-	return cmd
+func audit18SignalCommand(ctx context.Context, root, upstream, mode string) *exec.Cmd {
+	return signalCommand(ctx, "TestAdapterAudit18SignalHelper", "HOME="+root, "XDG_STATE_HOME="+root,
+		"XDG_CONFIG_HOME="+root, "CCMORPH_STATE_DIR="+root, "CCMORPH_TEST_AUDIT18="+mode,
+		"CCMORPH_TEST_AUDIT18_UPSTREAM="+upstream)
 }
 
 func TestAdapterAudit18SIGTERMAtEnvCompletion(t *testing.T) {
@@ -608,33 +566,10 @@ func TestAdapterAudit18SIGTERMAtEnvCompletion(t *testing.T) {
 		http.Error(w, "unexpected probe", http.StatusInternalServerError)
 	}))
 	defer gw.Close()
-	cmd := audit18SignalCommand(t, ctx, t.TempDir(), gw.URL, "env")
+	cmd := audit18SignalCommand(ctx, t.TempDir(), gw.URL, "env")
 	if out, err := cmd.CombinedOutput(); err != nil || strings.Contains(string(out), "PORT=") {
 		t.Fatalf("SIGTERM at _env completion: %v\n%s", err, out)
 	}
-}
-
-func startAudit18SignalAdapter(t *testing.T, ctx context.Context, root, upstream, mode string) (*exec.Cmd, string, *bytes.Buffer) {
-	t.Helper()
-	cmd := audit18SignalCommand(t, ctx, root, upstream, mode)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	output := new(bytes.Buffer)
-	cmd.Stderr = output
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	reader := bufio.NewScanner(stdout)
-	for reader.Scan() {
-		if port, ok := strings.CutPrefix(reader.Text(), "PORT="); ok {
-			return cmd, "http://127.0.0.1:" + port, output
-		}
-	}
-	waitErr := cmd.Wait()
-	t.Fatalf("adapter never published its port: %v, %v\n%s", reader.Err(), waitErr, output)
-	return nil, "", nil
 }
 
 func audit18Message(ctx context.Context, base, model string) (string, error) {
@@ -694,11 +629,7 @@ printf '%s\n' "$$" > "$HOME/ensure.pid"
 wait "$child"
 `, 0o700)
 	}
-	cmd, base, output := startAudit18SignalAdapter(t, ctx, root, gw.URL, mode)
-	done := make(chan struct{})
-	var waitErr error
-	go func() { defer close(done); waitErr = cmd.Wait() }()
-	defer func() { cancel(); <-done }()
+	p, base := startSignalChild(t, audit18SignalCommand(ctx, root, gw.URL, mode), true)
 	body := make(chan string, 1)
 	go func() {
 		raw, err := audit18Message(ctx, base, model)
@@ -708,13 +639,13 @@ wait "$child"
 		body <- raw
 	}()
 	if mode == "prepare" {
-		assertAudit18PrepareReaped(t, ctx, cmd, done, filepath.Join(root, "ensure.pid"))
+		assertAudit18PrepareReaped(t, ctx, p.Cmd, p.done, filepath.Join(root, "ensure.pid"))
 	} else {
-		assertAudit18Drain(t, ctx, cmd, entered, signalSent, body)
+		assertAudit18Drain(t, ctx, p.Cmd, entered, signalSent, body)
 	}
-	<-done
-	if waitErr != nil || strings.Contains(output.String(), "shim exited") {
-		t.Fatalf("adapter did not exit cleanly: %v\n%s", waitErr, output)
+	<-p.done
+	if p.err != nil || strings.Contains(p.output.String(), "shim exited") {
+		t.Fatalf("adapter did not exit cleanly: %v\n%s", p.err, &p.output)
 	}
 }
 
@@ -727,9 +658,7 @@ func assertAudit18Drain(t *testing.T, ctx context.Context, cmd *exec.Cmd, entere
 	case <-ctx.Done():
 		t.Fatal("request never reached upstream")
 	}
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
+	checkSignalError(t, cmd.Process.Signal(syscall.SIGTERM))
 	close(signalSent)
 	select {
 	case got := <-body:
@@ -761,9 +690,7 @@ func assertAudit18PrepareReaped(t *testing.T, ctx context.Context, cmd *exec.Cmd
 			_ = syscall.Kill(-pid, syscall.SIGKILL)
 		}
 	})
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
+	checkSignalError(t, cmd.Process.Signal(syscall.SIGTERM))
 	<-done
 	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("--ensure-config PID %d was not reaped at adapter exit: %v", pid, err)
@@ -776,44 +703,21 @@ func assertAudit18PrepareReaped(t *testing.T, ctx context.Context, cmd *exec.Cmd
 func TestAdapterAudit18SIGTERMCancelsClassification(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout)
 	defer cancel()
-	entered := make(chan struct{}, 1)
-	canceled := make(chan struct{}, 1)
-	gw := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		select {
-		case entered <- struct{}{}:
-		default:
-		}
-		select {
-		case <-r.Context().Done():
-			select {
-			case canceled <- struct{}{}:
-			default:
-			}
-		case <-ctx.Done():
-		}
-	}))
+	gw, entered, canceled := cancellationServer(ctx)
 	defer gw.Close()
-	cmd := audit18SignalCommand(t, ctx, t.TempDir(), gw.URL, "classify")
-	var output bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &output, &output
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait(); close(done) }()
-	defer func() { cancel(); <-done }()
+	p, _ := startSignalChild(t, audit18SignalCommand(ctx, t.TempDir(), gw.URL, "classify"), false)
+
 	select {
 	case <-entered:
-	case err := <-done:
-		t.Fatalf("adapter exited before classification: %v\n%s", err, &output)
+	case <-p.done:
+		t.Fatalf("adapter exited before classification: %v\n%s", p.err, &p.output)
 	case <-ctx.Done():
 		t.Fatal("classification never reached the upstream")
 	}
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-done; err != nil || strings.Contains(output.String(), "PORT=") {
-		t.Fatalf("SIGTERM during classification: %v\n%s", err, &output)
+	checkSignalError(t, p.Process.Signal(syscall.SIGTERM))
+	<-p.done
+	if p.err != nil || strings.Contains(p.output.String(), "PORT=") {
+		t.Fatalf("SIGTERM during classification: %v\n%s", p.err, &p.output)
 	}
 	select {
 	case <-canceled:

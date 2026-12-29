@@ -276,7 +276,7 @@ func loadRemoteBenchmarks(ctx context.Context, url string, refresh bool) benchma
 	}
 	client := http.Client{
 		Timeout:   4 * time.Second,
-		Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: netroute.ExtraCAs()},
+		Transport: netroute.Transport(http.ProxyFromEnvironment),
 	}
 	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)

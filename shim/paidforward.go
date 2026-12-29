@@ -58,15 +58,12 @@ func validatePaidForwarder(base, key string, budget *TicketAllowance) (*url.URL,
 }
 
 func newPaidProxy(target, via *url.URL, stall time.Duration, budget *TicketAllowance) *httputil.ReverseProxy {
-	transport := &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: ConnectTimeout(stall)}).DialContext,
-		Proxy:                 func(r *http.Request) (*url.URL, error) { return netroute.Proxy(via, r) },
-		DisableKeepAlives:     true,
-		ResponseHeaderTimeout: stall,
-		TLSHandshakeTimeout:   ConnectTimeout(stall),
-		TLSClientConfig:       netroute.ExtraCAs(),
-		DisableCompression:    true,
-	}
+	transport := netroute.Transport(func(r *http.Request) (*url.URL, error) { return netroute.Proxy(via, r) })
+	transport.DialContext = (&net.Dialer{Timeout: ConnectTimeout(stall)}).DialContext
+	transport.DisableKeepAlives = true
+	transport.ResponseHeaderTimeout = stall
+	transport.TLSHandshakeTimeout = ConnectTimeout(stall)
+	transport.DisableCompression = true
 	return &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.Out.URL.Scheme, r.Out.URL.Host, r.Out.Host = target.Scheme, target.Host, target.Host

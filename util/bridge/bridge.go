@@ -506,7 +506,8 @@ func probeHealth(port string) (coreID string, ok bool) {
 }
 
 func probeHealthPath(port, path string) (string, bool) {
-	tr := &http.Transport{Proxy: nil, DisableKeepAlives: true}
+	tr := netroute.LocalTransport()
+	tr.DisableKeepAlives = true
 	client := &http.Client{
 		Timeout:   2 * time.Second,
 		Transport: tr,
@@ -596,7 +597,9 @@ func antigravityOnly(authDir string) bool {
 }
 
 func modelListingClient() *http.Client {
-	return &http.Client{Timeout: modelListingTimeout, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
+	tr := netroute.LocalTransport()
+	tr.DisableKeepAlives = true
+	return &http.Client{Timeout: modelListingTimeout, Transport: tr}
 }
 
 func probeModelListing(port, key string) bool {

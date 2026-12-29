@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util/proc"
 )
@@ -137,12 +138,14 @@ func (b *bridgeCatalog) list(ctx context.Context, c *snapshot, w http.ResponseWr
 }
 
 func newBridge(base, key, provider string) *server {
+	tr := netroute.LocalTransport()
+	tr.MaxIdleConnsPerHost = 16
 	s := &server{bridge: &bridgeCatalog{provider: provider, now: time.Now}}
 	s.active.Store(&snapshot{
 		cfg:   Config{APIKey: key, Upstream: base, OpenAIBase: base + "/v1"},
 		cache: &sidecar{},
 		client: &http.Client{
-			Transport:     &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 16},
+			Transport:     tr,
 			CheckRedirect: shim.RedirectPolicy(false),
 		},
 	})
@@ -205,7 +208,8 @@ func runBridge(ctx context.Context, port, internal int, provider, key string, ar
 		return err
 	}
 	s := newBridge("http://127.0.0.1:"+strconv.Itoa(internal), key, provider)
-	srv := &http.Server{Addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Handler: s, ReadHeaderTimeout: 10 * time.Second}
+	srv := netroute.NewServer(http.Handler(s), 0)
+	srv.Addr = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	result = make(chan error, 1)
 	go func(done chan<- error) { done <- serveBridge(ctx, s, srv) }(result)
 	select {

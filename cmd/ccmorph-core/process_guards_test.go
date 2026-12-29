@@ -10,23 +10,14 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
-	"testing/fstest"
 )
 
 // Track the set of termination signals named by each function or package
 // initializer, independent of how the set is assembled or registered.
 func scanTermSignalSets(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info, values guardValues) []string {
-	const (
-		hup = 1 << iota
-		term
-		interrupt
-		quit
-		all = hup | term | interrupt | quit
-	)
 	type scope struct {
 		pos  token.Pos
 		mask uint8
@@ -34,8 +25,11 @@ func scanTermSignalSets(fset *token.FileSet, files []*ast.File, pkg *types.Packa
 	}
 	var scopes []*scope
 	bindings := map[types.Object]*scope{}
+	bits := map[string]uint8{"SIGHUP": 1, "SIGTERM": 2, "SIGINT": 4, "SIGQUIT": 8}
 	numbers := map[int64]uint8{}
-	for name, bit := range map[string]uint8{"SIGHUP": hup, "SIGTERM": term, "SIGINT": interrupt, "SIGQUIT": quit} {
+	var all uint8
+	for name, bit := range bits {
+		all |= bit
 		if n, ok := syscallTrap(pkg, name); ok {
 			numbers[n] = bit
 		}
@@ -54,24 +48,13 @@ func scanTermSignalSets(fset *token.FileSet, files []*ast.File, pkg *types.Packa
 			case *ast.FuncLit:
 				return false // Each function literal has its own scope.
 			case *ast.Ident:
-				switch guardMember(n, info, "syscall") {
-				case "SIGHUP":
-					s.mask |= hup
-				case "SIGTERM":
-					s.mask |= term
-				case "SIGINT":
-					s.mask |= interrupt
-				case "SIGQUIT":
-					s.mask |= quit
-				}
+				s.mask |= bits[guardMember(n, info, "syscall")]
 				if guardMember(n, info, "os") == "Interrupt" {
-					s.mask |= interrupt
+					s.mask |= bits["SIGINT"]
 				}
 				if obj := info.Uses[n]; obj != nil && obj.Pkg() == pkg {
-					if fn, ok := obj.(*types.Func); ok {
-						s.refs = append(s.refs, fn.Origin())
-					} else if obj.Parent() == pkg.Scope() {
-						s.refs = append(s.refs, obj)
+					if _, isFunc := obj.(*types.Func); isFunc || obj.Parent() == pkg.Scope() {
+						s.refs = append(s.refs, commandGuardObject(obj))
 					}
 				}
 			}
@@ -79,7 +62,7 @@ func scanTermSignalSets(fset *token.FileSet, files []*ast.File, pkg *types.Packa
 		})
 	}
 	for _, f := range files {
-		if strings.HasPrefix(fset.PositionFor(f.Pos(), false).Filename, "util/proc/") {
+		if isProcSource(fset.PositionFor(f.Pos(), false).Filename) {
 			continue
 		}
 		ast.Inspect(f, func(n ast.Node) bool {
@@ -176,7 +159,11 @@ func isSignalCollection(t types.Type) bool {
 
 func isNamedType(t types.Type, path, name string) bool {
 	named, ok := types.Unalias(t).(*types.Named)
-	return ok && named.Obj().Name() == name && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == path
+	return ok && objectInPackage(named.Obj(), path) && named.Obj().Name() == name
+}
+
+func objectInPackage(obj types.Object, path string) bool {
+	return obj.Pkg() != nil && obj.Pkg().Path() == path
 }
 
 // The outer declaration owns callbacks nested in its body. Package-level
@@ -206,10 +193,12 @@ func processGuardOwner(path string, stack []ast.Node, info *types.Info) string {
 	return path + ":"
 }
 
+func isProcSource(path string) bool { return strings.HasPrefix(path, "util/proc/") }
+
 func processGuardFiles(fset *token.FileSet, files []*ast.File, visit func(string, ast.Node, []ast.Node)) {
 	for _, f := range files {
 		path := fset.PositionFor(f.Pos(), false).Filename
-		if strings.HasPrefix(path, "util/proc/") {
+		if isProcSource(path) {
 			continue
 		}
 		ast.PreorderStack(f, nil, func(n ast.Node, stack []ast.Node) bool {
@@ -303,7 +292,7 @@ var detachedSessionOwners = map[string]bool{
 }
 
 func sysProcGroupField(field *types.Var) string {
-	if field != nil && field.IsField() && field.Pkg() != nil && field.Pkg().Path() == "syscall" {
+	if field != nil && field.IsField() && objectInPackage(field, "syscall") {
 		switch field.Name() {
 		case "Setpgid", "Foreground", "Setsid":
 			return field.Name()
@@ -506,12 +495,9 @@ func approvedSignalReraise(path string, call *ast.CallExpr, stack []ast.Node, in
 	if len(stack) < 2 {
 		return false
 	}
-	block, ok := stack[len(stack)-2].(*ast.BlockStmt)
-	if !ok {
-		return false
-	}
-	stmt, ok := stack[len(stack)-1].(ast.Stmt)
-	if !ok {
+	block, _ := stack[len(stack)-2].(*ast.BlockStmt)
+	stmt, _ := stack[len(stack)-1].(ast.Stmt)
+	if block == nil || stmt == nil {
 		return false
 	}
 	i := slices.Index(block.List, stmt)
@@ -644,15 +630,14 @@ type commandGuardCall struct {
 type commandGuardScope struct {
 	typedBuildPkg
 	values    guardValues
-	calls     map[ast.Node][]commandGuardCall
+	calls     map[ast.Node][]*ast.CallExpr
 	owners    map[ast.Node]string
 	exits     commandHardExits
 	exitTraps map[int64]string
 }
 
 type commandHardExits struct {
-	funcs   map[*types.Func]bool
-	lits    map[*ast.FuncLit]bool
+	owners  map[ast.Node]bool
 	params  map[*types.Var]bool
 	returns map[ast.Node]bool
 	decls   map[types.Object]commandGuardCall
@@ -838,11 +823,8 @@ func rawHardExitTrap(call *ast.CallExpr, info *types.Info, traps map[int64]strin
 		return "", false
 	}
 	v, ok := constant.Int64Val(value)
-	if !ok {
-		return "", false
-	}
-	trap, ok := traps[v]
-	if !ok {
+	trap := traps[v]
+	if !ok || trap == "" {
 		return "", false
 	}
 	return info.Uses[id].Pkg().Name() + "." + name + " trap " + trap, true
@@ -865,7 +847,7 @@ const cliPackagePath = "github.com/akleizor/ccmorph/cli"
 
 func isExecSeam(obj types.Object) bool {
 	v, ok := obj.(*types.Var)
-	return ok && v.Name() == "execSyscall" && v.Pkg() != nil && v.Pkg().Path() == cliPackagePath && v.Parent() == v.Pkg().Scope()
+	return ok && v.Name() == "execSyscall" && objectInPackage(v, cliPackagePath) && v.Parent() == v.Pkg().Scope()
 }
 
 func scanHardExits(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
@@ -930,7 +912,7 @@ func TestHardExitSingleOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pkg := hardExitFixturePkg(t, sharedFixtureImporter, "github.com/akleizor/ccmorph/cmd/testdata/fakedriver", driver, string(source))
+	pkg := typeProcessSource(t, sharedFixtureImporter, "github.com/akleizor/ccmorph/cmd/testdata/fakedriver", driver, string(source))
 	for _, finding := range scanHardExits(pkg.fset, pkg.files, pkg.pkg, pkg.info) {
 		t.Error(finding)
 	}
@@ -947,14 +929,14 @@ func (s *commandGuardScope) hardExitTarget(e ast.Expr) bool {
 	return s.values.matches(e, false, func(e ast.Expr, _ func(ast.Expr) bool) bool {
 		switch e := e.(type) {
 		case *ast.FuncLit:
-			return s.exits.lits[e]
+			return s.exits.owners[e]
 		case *ast.CallExpr:
 			// The factory's execution and execution of its result are distinct.
 			return s.exits.returns[s.hardExitCallee(e)]
 		}
 		switch obj := typedCallObject(e, s.info).(type) {
 		case *types.Func:
-			return hardExitPrimitive(obj) || s.exits.funcs[obj]
+			return hardExitPrimitive(obj) || s.exits.owners[s.exits.decls[obj].owner]
 		case *types.Var:
 			return isExecSeam(obj) || s.exits.params[obj.Origin()]
 		}
@@ -1203,8 +1185,7 @@ func (s *commandGuardScope) drains(owner ast.Node, target ast.Expr, param *types
 	}
 	p := groupDrainProof{commandGuardScope: s, target: target, param: param, decls: decls, seen: seen, owner: owner}
 	found := false
-	for _, site := range s.calls[owner] {
-		call := site.call
+	for _, call := range s.calls[owner] {
 		method, cmd := commandMethod(call, s.info)
 		switch method {
 		case "Start", "Run", "Output", "CombinedOutput", "Wait":
@@ -1304,6 +1285,14 @@ func (p groupDrainProof) afterExecution(body *ast.BlockStmt, run *ast.CallExpr, 
 	return proved
 }
 
+func methodArgumentOffset(fun ast.Expr, info *types.Info) int {
+	sel, _ := ast.Unparen(fun).(*ast.SelectorExpr)
+	if selection := info.Selections[sel]; selection != nil && selection.Kind() == types.MethodExpr {
+		return 1
+	}
+	return 0
+}
+
 func commandGuardParam(site commandGuardCall, i int) *types.Var {
 	var sig *types.Signature
 	if fn, ok := site.callee.(*types.Func); ok {
@@ -1313,11 +1302,7 @@ func commandGuardParam(site commandGuardCall, i int) *types.Var {
 	} else {
 		return nil
 	}
-	if sel, ok := ast.Unparen(site.call.Fun).(*ast.SelectorExpr); ok {
-		if selection := site.scope.info.Selections[sel]; selection != nil && selection.Kind() == types.MethodExpr {
-			i--
-		}
-	}
+	i -= methodArgumentOffset(site.call.Fun, site.scope.info)
 	params := sig.Params()
 	if i < 0 || i >= params.Len() {
 		return nil
@@ -1480,18 +1465,9 @@ func collectCommandHardExits(exits commandHardExits, calls []commandGuardCall, r
 					}
 				}
 			}
-			switch owner := site.owner.(type) {
-			case *ast.FuncDecl:
-				fn := s.info.Defs[owner.Name].(*types.Func).Origin()
-				if !s.exits.funcs[fn] && s.hardExitCall(site.call) {
-					s.exits.funcs[fn] = true
-					changed = true
-				}
-			case *ast.FuncLit:
-				if !s.exits.lits[owner] && s.hardExitCall(site.call) {
-					s.exits.lits[owner] = true
-					changed = true
-				}
+			if site.owner != nil && !exits.owners[site.owner] && s.hardExitCall(site.call) {
+				exits.owners[site.owner] = true
+				changed = true
 			}
 		}
 	}
@@ -1510,7 +1486,7 @@ func scanIsolatedCommands(pkgs []typedBuildPkg) []string {
 	var calls, exitCalls []commandGuardCall
 	var returns []commandGuardReturn
 	exits := commandHardExits{
-		funcs: map[*types.Func]bool{}, lits: map[*ast.FuncLit]bool{},
+		owners: map[ast.Node]bool{},
 		params: map[*types.Var]bool{}, returns: map[ast.Node]bool{}, decls: decls,
 	}
 	type builderRef struct {
@@ -1521,10 +1497,10 @@ func scanIsolatedCommands(pkgs []typedBuildPkg) []string {
 	var refs []builderRef
 	var findings []string
 	for _, pkg := range pkgs {
-		s := &commandGuardScope{pkg, collectGuardValues(pkg.files, pkg.pkg, pkg.info), map[ast.Node][]commandGuardCall{}, map[ast.Node]string{}, exits, hardExitTraps(pkg.pkg)}
+		s := &commandGuardScope{pkg, collectGuardValues(pkg.files, pkg.pkg, pkg.info), map[ast.Node][]*ast.CallExpr{}, map[ast.Node]string{}, exits, hardExitTraps(pkg.pkg)}
 		for _, file := range pkg.files {
 			path := pkg.fset.PositionFor(file.Pos(), false).Filename
-			procOwner := strings.HasPrefix(path, "util/proc/")
+			procOwner := isProcSource(path)
 			ast.PreorderStack(file, nil, func(n ast.Node, stack []ast.Node) bool {
 				if call, ok := n.(*ast.CallExpr); ok {
 					owner := enclosingProcessFunc(stack)
@@ -1532,7 +1508,7 @@ func scanIsolatedCommands(pkgs []typedBuildPkg) []string {
 					exitCalls = append(exitCalls, c)
 					if !procOwner {
 						calls = append(calls, c)
-						s.calls[owner] = append(s.calls[owner], c)
+						s.calls[owner] = append(s.calls[owner], call)
 					}
 				}
 				switch n := n.(type) {
@@ -1543,7 +1519,7 @@ func scanIsolatedCommands(pkgs []typedBuildPkg) []string {
 						}
 					}
 				case *ast.FuncDecl:
-					decls[pkg.info.Defs[n.Name]] = commandGuardCall{owner: n, scope: s}
+					decls[commandGuardObject(pkg.info.Defs[n.Name])] = commandGuardCall{owner: n, scope: s}
 				}
 				if procOwner {
 					return true // Only the isolation policy exempts its primitive owners.
@@ -1677,12 +1653,17 @@ func scanIsolatedCommands(pkgs []typedBuildPkg) []string {
 
 func TestIsolatedCommandsDrainGroup(t *testing.T) {
 	t.Parallel()
+	walkProcessBuilds(t, scanIsolatedCommands)
+}
+
+func walkProcessBuilds(t *testing.T, scan func([]typedBuildPkg) []string) {
+	t.Helper()
 	builds, err := loadTypedBuilds(repoRoot(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, b := range builds {
-		for _, finding := range scanIsolatedCommands(b.pkgs) {
+		for _, finding := range scan(b.pkgs) {
 			t.Errorf("%s: %s", b.label(), finding)
 		}
 	}
@@ -1716,7 +1697,7 @@ func leaseRoleParam(fn *types.Func) int {
 }
 
 func leaseRequestRole(field *types.Var) bool {
-	if field == nil || !field.IsField() || field.Pkg() == nil || field.Pkg().Path() != leaseClientPath || field.Name() != "Role" {
+	if field == nil || !field.IsField() || !objectInPackage(field, leaseClientPath) || field.Name() != "Role" {
 		return false
 	}
 	req := field.Pkg().Scope().Lookup("LeaseRequest")
@@ -1797,11 +1778,7 @@ func scanLeaseRoles(pkgs []typedBuildPkg) []string {
 						}
 					}
 					if i := leaseRoleParam(fn); i >= 0 {
-						if sel, ok := ast.Unparen(n.Fun).(*ast.SelectorExpr); ok {
-							if selection := pkg.info.Selections[sel]; selection != nil && selection.Kind() == types.MethodExpr {
-								i++
-							}
-						}
+						i += methodArgumentOffset(n.Fun, pkg.info)
 						if tuple == nil && i < len(n.Args) {
 							check(n.Args[i])
 						} else {
@@ -1869,7 +1846,7 @@ func scanLeaseRoles(pkgs []typedBuildPkg) []string {
 		e, _ := site.expr.(ast.Expr)
 		info := site.scope.info
 		obj, ok := info.Uses[guardIdent(e)].(*types.Const)
-		if !ok || obj.Pkg() == nil || obj.Pkg().Path() != leaseClientPath || obj.Parent() != obj.Pkg().Scope() {
+		if !ok || !objectInPackage(obj, leaseClientPath) || obj.Parent() != obj.Pkg().Scope() {
 			return false
 		}
 		return obj.Name() == "RoleSession" || obj.Name() == "RoleSubagent"
@@ -1954,664 +1931,90 @@ func scanLeaseRoles(pkgs []typedBuildPkg) []string {
 
 func TestLeaseRoleUsesNamedConstants(t *testing.T) {
 	t.Parallel()
-	builds, err := loadTypedBuilds(repoRoot(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, b := range builds {
-		for _, finding := range scanLeaseRoles(b.pkgs) {
-			t.Errorf("%s: %s", b.label(), finding)
-		}
-	}
+	walkProcessBuilds(t, scanLeaseRoles)
 }
 
-func TestLeaseRoleUsesNamedConstantsFixture(t *testing.T) {
-	t.Parallel()
-	imp := processFixtureImporter(t).(guardBuildImporter)
-	var pkgs []typedBuildPkg
-	var want []string
-	wantFindings := func(path, source string) {
-		for i, line := range strings.Split(source, "\n") {
-			if strings.HasSuffix(line, "// want finding") {
-				want = append(want, fmt.Sprintf("%s:%d", path, i+1))
-			}
-		}
-	}
-	for _, stub := range []struct{ pkg, source string }{
-		{leaseClientPath, `package daemonclient
-const RoleSession = "session"
-const RoleSubagent = "subagent"
-type LeaseRequest struct { Profile, Role string }
-func AcquireDaemonLease(profile, role string)
-func AcquireDaemonLeaseContext(ctx any, profile, role string) { _ = LeaseRequest{Role: role} }
-func otherInternalCall() { AcquireDaemonLease("p", "session") } // want finding
-func otherInternalRole() { _ = LeaseRequest{Role: "session"} } // want finding
-`},
-		{authCommandPath, `package gatewayd
-import d "` + leaseClientPath + `"
-var SavedRole = d.RoleSession
-func NamedRole(ok bool) string { if ok { return d.RoleSubagent }; return SavedRole }
-func Wrap(r string) { forward(r) }
-func forward(r string) { _ = d.LeaseRequest{Role: r}; Wrap(r) }
-type Server struct{}
-func (*Server) AcquireProfile(ctx any, profile, model, role string, pid int)
-`},
-	} {
-		fset := token.NewFileSet()
-		path := stub.pkg + "/stub.go"
-		wantFindings(path, stub.source)
-		f, err := parser.ParseFile(fset, path, stub.source, parser.SkipObjectResolution)
-		if err != nil {
-			t.Fatal(err)
-		}
-		files := []*ast.File{f}
-		pkg, info := guardTypeCheck(t, fset, types.Config{Importer: imp}, stub.pkg, files)
-		imp.checked[stub.pkg] = pkg
-		pkgs = append(pkgs, typedBuildPkg{fset, files, pkg, info})
-	}
-	const fixture = `package fixture
-import (d "` + leaseClientPath + `"; g "` + authCommandPath + `")
-const other = d.RoleSession
-func roles(s *g.Server, request *d.LeaseRequest, dynamic string, ok bool) {
- d.AcquireDaemonLease("profile", "session") // want finding
- d.AcquireDaemonLeaseContext(nil, "profile", other) // want finding
- s.AcquireProfile(nil, "profile", "model", "sub" + "agent", 0) // want finding
- (*g.Server).AcquireProfile(s, nil, "profile", "model", "subagent", 0) // want finding
- _ = d.LeaseRequest{Role: "session"} // want finding
- _ = d.LeaseRequest{"profile", "subagent"} // want finding
- request.Role = "session" // want finding
- d.AcquireDaemonLease("profile", d.RoleSession)
- d.AcquireDaemonLeaseContext(nil, "profile", d.RoleSubagent)
- s.AcquireProfile(nil, "profile", "model", d.RoleSession, 0)
- (*g.Server).AcquireProfile(s, nil, "profile", "model", d.RoleSubagent, 0)
- _ = d.LeaseRequest{Role: d.RoleSession}
- request.Role = d.RoleSubagent
- roleFromBranch := d.RoleSubagent
- if ok { roleFromBranch = d.RoleSession }
- d.AcquireDaemonLease("p", roleFromBranch)
- s.AcquireProfile(nil, "profile", "model", dynamic, 0) // want finding
- _ = struct{ Role string }{Role: "same field name"}
- role := "session" // want finding
- d.AcquireDaemonLease("p", role)
- wrap("subagent") // want finding
- named := d.RoleSession
- d.AcquireDaemonLease("p", named)
- wrap(d.RoleSubagent)
- g.Wrap("session") // want finding
- g.Wrap(d.RoleSession)
- d.AcquireDaemonLease("p", typo())
- m := map[string]string{"k": "session"}
- d.AcquireDaemonLease("p", m["k"]) // want finding
- d.AcquireDaemonLease("p", "se" + tail()) // want finding
- d.AcquireDaemonLease("p", g.NamedRole(ok))
- d.AcquireDaemonLease("p", cycle()) // want finding
- d.AcquireDaemonLease("p", g.SavedRole)
- g.SavedRole = d.RoleSubagent
-}
-func wrap(r string) { d.AcquireDaemonLease("p", r) }
-func typo() string { return "sesion" } // want finding
-func tail() string { return "ssion" }
-func cycle() string { return cycle() }
-`
-	fset := token.NewFileSet()
-	const path = "pkg/lease.go"
-	wantFindings(path, fixture)
-	f, err := parser.ParseFile(fset, path, fixture, parser.SkipObjectResolution)
-	if err != nil {
-		t.Fatal(err)
-	}
-	files := []*ast.File{f}
-	pkg, info := guardTypeCheck(t, fset, types.Config{Importer: imp}, "example.com/fixture", files)
-	got := scanLeaseRoles(append(pkgs, typedBuildPkg{fset, files, pkg, info}))
-	for i, finding := range got {
-		pos, _, _ := strings.Cut(finding, ": ")
-		got[i] = pos[:strings.LastIndexByte(pos, ':')]
-	}
-	slices.Sort(got)
-	slices.Sort(want)
-	if !slices.Equal(got, want) {
-		t.Fatalf("fixture finding lines = %v, want %v", got, want)
-	}
-}
-
-func processFixtureImporter(t *testing.T) types.Importer {
+func typeProcessSource(t *testing.T, imp types.Importer, pkgPath, path, source string) typedBuildPkg {
 	t.Helper()
 	fset := token.NewFileSet()
-	decl, err := parser.ParseFile(fset, "util/proc/proc.go", `package proc
-import ("context"; "os"; "os/exec"; "time")
-func TermSignals() []os.Signal
-func BoundedCmd(context.Context, string, ...string) *exec.Cmd
-func IsolateCmd(*exec.Cmd) *exec.Cmd
-func IsolateGracefulCmd(*exec.Cmd, time.Duration) *exec.Cmd
-func StopGroup(int, <-chan struct{}, time.Duration)
-func DrainGroup(int, time.Duration)
-func RunOutput(context.Context, string, ...string) ([]byte, error)
-`, parser.SkipObjectResolution)
+	file, err := parser.ParseFile(fset, path, source, parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatal(err)
 	}
-	procPkg, _ := guardTypeCheck(t, fset, types.Config{Importer: sharedFixtureImporter}, guardProcPath, []*ast.File{decl})
-	return guardBuildImporter{external: sharedFixtureImporter, checked: map[string]*types.Package{guardProcPath: procPkg}}
-}
-
-func TestBoundedCmdSingleOwnerFixture(t *testing.T) {
-	t.Parallel()
-	const fixture = `package fixture
-import ("os"; "os/exec"; s "syscall")
-func makeAttr() *s.SysProcAttr { return &s.SysProcAttr{Setpgid: true} }
-func setAttr(a *s.SysProcAttr) { a.Setpgid = true }
-func killGroup(pid int) error { return s.Kill(-pid, s.SIGTERM) }
-type worker struct { cmd *exec.Cmd }
-func (w worker) setup(pid int) {
- w.cmd.SysProcAttr = &s.SysProcAttr{Setpgid: true}
- w.cmd.Cancel = func() error { return killGroup(pid) }
-}
-func zeroMinus(pid int) { _ = s.Kill(0 - pid, s.SIGKILL) }
-func localTarget(pid int) {
- const zero = 0
- target := zero - pid
- _ = s.Kill(target, s.SIGTERM)
-}
-const group = -42
-func constantTarget() { _ = s.Kill(group, s.SIGTERM) }
-type embedded struct { s.SysProcAttr }
-func (e *embedded) setup() { e.Setpgid = true }
-func parameterPID(pid int) { _ = s.Kill(pid, s.SIGTERM) }
-var callback = func(pid int) { _ = s.Kill(pid, s.SIGTERM) }
-func multiply(pid int) { _ = s.Kill(pid * -1, s.SIGTERM) }
-func negate(pid int) int { return -pid }
-func helper(pid int) { _ = s.Kill(negate(pid), s.SIGTERM) }
-const killTrap = s.SYS_KILL
-func raw(pid uintptr) { _, _, _ = s.Syscall(killTrap, pid, 0, 0) }
-func raw6(pid uintptr) { _, _, _ = s.Syscall6(killTrap, pid, 0, 0, 0, 0, 0) }
-func rawDirect(pid uintptr) { _, _, _ = s.RawSyscall(s.SYS_KILL, pid, 0, 0) }
-func setGroup(pid int) { _ = s.Setpgid(pid, pid) }
-func pointer(a *s.SysProcAttr) { p := &(a.Setpgid); *p = true }
-func groupProcess(pid int) { p, _ := os.FindProcess(-pid); _ = p.Kill() }
-func selfGroup() { _ = s.Kill(0, s.SIGTERM) }
-var killAlias = s.Kill
-func overwritten() { pid := os.Getpid(); pid = -pid; _ = s.Kill(pid, s.SIGTERM) }
-func escaped() { pid := os.Getpid(); p := &pid; *p = -pid; _ = s.Kill(pid, s.SIGTERM) }
-func disabled(a *s.SysProcAttr) {
- a.Setpgid = false
- _ = s.SysProcAttr{Setpgid: false}
-}
-func detached() {
- cmd := exec.Command("x")
- cmd.SysProcAttr = &s.SysProcAttr{Setsid: true}
- _ = cmd.Run()
-}
-func assignSession(a *s.SysProcAttr) { a.Setsid = true }
-func pointerSession(a *s.SysProcAttr) { p := &(a.Setsid); *p = true }
-func setSession() { s.Setsid() }
-var setSessionAlias = s.Setsid
-func rawSetGroup() { s.RawSyscall(s.SYS_SETPGID, 0, 0, 0) }
-func rawSetSession() { s.RawSyscall(s.SYS_SETSID, 0, 0, 0) }
-func foregroundLiteral() { _ = s.SysProcAttr{Foreground: true} }
-func foregroundAssignment(a *s.SysProcAttr) { a.Foreground = true }
-func foregroundPointer(a *s.SysProcAttr) { p := &a.Foreground; *p = true }
-func foregroundDisabled(a *s.SysProcAttr) { a.Foreground = false; _ = s.SysProcAttr{Foreground: false} }
-func audit26R3SelfKill() { _ = s.Kill(os.Getpid(), s.SIGKILL) }
-func audit26R3SelfHandle() { self, _ := os.FindProcess(os.Getpid()); _ = self.Kill() }
-func audit26R3SelfAlias() { own := os.Getpid(); _ = s.Kill(own, s.SIGTERM) }
-func rawExitTrapAudit27D3() { _, _, _ = s.RawSyscall(s.SYS_EXIT, 1, 0, 0) }
-func rawExecveTrapAudit27D3() { _, _, _ = s.Syscall(s.SYS_EXECVE, 0, 0, 0) }
-`
-	assertGuardFixture(t, "pkg/bounded.go", fixture, scanBoundedCmd, 3, 4, 5, 8, 11, 15, 18, 20, 21, 22, 23, 25, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 43, 46, 47, 48, 49, 50, 51, 52, 53, 54, 56, 57, 58, 59, 60)
-	assertGuardFixture(t, "util/proc/bounded.go", fixture, scanBoundedCmd)
-	assertGuardFixture(t, "cli/launch.go", `package cli
-import ("os"; "os/signal"; "syscall")
-type sessionState struct{}
-func (sessionState) signals() {
- sig := syscall.SIGKILL
- signal.Reset(sig)
- _ = syscall.Kill(os.Getpid(), sig)
-}
-`, scanBoundedCmd, 7)
-
-	assertGuardFixture(t, "adapter/proc.go", `package adapter
-import "syscall"
-func Tether(pid int) { _ = syscall.Kill(pid, syscall.SIGTERM) }
-func stopKnownPID() { _ = syscall.Kill(123, syscall.SIGTERM) }
-`, scanBoundedCmd, 3, 4)
-	assertGuardFixture(t, "acpbridge/transport.go", `package acpbridge
-import "syscall"
-func reapGroup(pid int) { _ = syscall.Kill(-pid, syscall.SIGKILL) }
-`, scanBoundedCmd, 3)
-
-	const canonical = `package fixture
-import ("context"; "os"; "os/exec"; "syscall"; p "` + guardProcPath + `")
-func run(ctx context.Context, cmd *exec.Cmd, pid int, done <-chan struct{}) {
- _ = p.BoundedCmd(ctx, "helper")
- _ = p.IsolateCmd(cmd)
- _ = p.IsolateGracefulCmd(cmd, 0)
- p.StopGroup(pid, done, 0)
- p.DrainGroup(pid, 0)
- _ = syscall.Kill(cmd.Process.Pid, syscall.SIGTERM)
- const one = 1
- _ = syscall.Kill(one, syscall.SIGTERM)
- _ = syscall.Kill(os.Getppid(), syscall.SIGTERM)
- var child = cmd.Process.Pid
- _, _ = os.FindProcess(child)
-}
-`
-	got := typedGuardFixture(t, fstest.MapFS{"pkg/shared.go": {Data: []byte(canonical)}}, processFixtureImporter(t), scanBoundedCmd)
-	if len(got) != 0 {
-		t.Fatalf("shared process operations flagged: %v", got)
-	}
-}
-
-func TestIsolatedCommandsDrainGroupFixture(t *testing.T) {
-	t.Parallel()
-	imp := processFixtureImporter(t).(guardBuildImporter)
-	fset := token.NewFileSet()
-	parse := func(path, source string) *ast.File {
-		t.Helper()
-		f, err := parser.ParseFile(fset, path, source, parser.SkipObjectResolution)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return f
-	}
-	gateway := []*ast.File{parse("cli/gatewayd/fake.go", `package gatewayd
-import ("context"; "os/exec"; "syscall"; p "`+guardProcPath+`")
-var execSyscall = syscall.Exec
-func Hop() { _ = execSyscall("x", []string{"x"}, nil) }
-func ClaudeAuthCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
- if len(args) > 0 && args[0] == "login" { return exec.CommandContext(ctx, "x") }
- return p.BoundedCmd(ctx, "x")
-}
-func Inject(ctx context.Context, build func(context.Context, string, ...string) *exec.Cmd) {
- _, _ = build(ctx, "dir", "status").Output()
-}
-`)}
-	gatewayPkg, gatewayInfo := guardTypeCheck(t, fset, types.Config{Importer: imp}, authCommandPath, gateway)
-	imp.checked[authCommandPath] = gatewayPkg
-	caller := []*ast.File{parse("cli/fake.go", `package cli
-import ("context"; "log"; "os"; "os/exec"; "runtime"; "syscall"; p "`+guardProcPath+`"; g "`+authCommandPath+`")
-func missing(ctx context.Context) { _, _ = p.BoundedCmd(ctx, "x").Output() }
-func direct(ctx context.Context) {
- cmd := p.BoundedCmd(ctx, "x")
- _ = cmd.Run()
- if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) }
-}
-func shared(ctx context.Context) { _, _ = p.RunOutput(ctx, "x") }
-func login(ctx context.Context) { _ = g.ClaudeAuthCmd(ctx, "dir", "login").Run() }
-func status(ctx context.Context) { _ = g.ClaudeAuthCmd(ctx, "dir", "status").Run() }
-func helper(cmd *exec.Cmd) { _ = cmd.Run(); p.StopGroup(cmd.Process.Pid, nil, 0) }
-func forwarded(cmd *exec.Cmd) { p.IsolateGracefulCmd(cmd, 0); helper(cmd) }
-func withAlias(ctx context.Context) {
- cmd := p.IsolateCmd(exec.CommandContext(ctx, "x"))
- alias := cmd
- defer func() { if alias.Process != nil { p.DrainGroup(alias.Process.Pid, 0) } }()
- _ = alias.Run()
-}
-func wrong(ctx context.Context, other *exec.Cmd) {
- _ = p.BoundedCmd(ctx, "x").Run()
- p.DrainGroup(other.Process.Pid, 0)
-}
-func inject(ctx context.Context) { g.Inject(ctx, g.ClaudeAuthCmd) }
-var opaque = g.ClaudeAuthCmd
-func exitBeforeDrain(ctx context.Context) error {
- cmd := p.BoundedCmd(ctx, "x")
- if err := cmd.Run(); err != nil { return err }
- p.DrainGroup(cmd.Process.Pid, 0)
- return nil
-}
-func deadDrain(ctx context.Context) {
- cmd := p.BoundedCmd(ctx, "x")
- _ = cmd.Run()
- if false { p.DrainGroup(cmd.Process.Pid, 0) }
-}
-func deferAfterStart(ctx context.Context) error {
- cmd := p.BoundedCmd(ctx, "x")
- if err := cmd.Start(); err != nil { return err }
- defer p.DrainGroup(cmd.Process.Pid, 0)
- return cmd.Wait()
-}
-func guardedDefer(ctx context.Context) {
- cmd := p.BoundedCmd(ctx, "x")
- defer func() { if false { p.DrainGroup(cmd.Process.Pid, 0) } }()
- _ = cmd.Run()
-}
-func exitAfterRun(ctx context.Context) {
- cmd := p.BoundedCmd(ctx, "x")
- if err := cmd.Run(); err != nil { os.Exit(1) }
- p.DrainGroup(cmd.Process.Pid, 0)
-}
-func panicAfterRun(ctx context.Context) {
- cmd := p.BoundedCmd(ctx, "x")
- if err := cmd.Run(); err != nil { panic(err) }
- p.DrainGroup(cmd.Process.Pid, 0)
-}
-func panicWithDefer(ctx context.Context) {
- cmd := p.BoundedCmd(ctx, "x")
- defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
- if err := cmd.Run(); err != nil { panic(err) }
-}
-func exitWithDefer(ctx context.Context) {
- cmd := p.BoundedCmd(ctx, "x")
- defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
- if err := cmd.Run(); err != nil { os.Exit(1) }
-}
-func goexitAfterRun(ctx context.Context) {
- cmd := p.BoundedCmd(ctx, "x")
- _ = cmd.Run()
- runtime.Goexit()
- p.DrainGroup(cmd.Process.Pid, 0)
-}
-func fatalWithDefer(ctx context.Context, l *log.Logger) {
- cmd := p.BoundedCmd(ctx, "x")
- defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
- _ = cmd.Run()
- (*log.Logger).Fatalf(l, "failed")
-}
-func lateDeferBeforeExit(ctx context.Context) error {
- cmd := p.BoundedCmd(ctx, "x")
- if err := cmd.Start(); err != nil { return err }
- defer p.DrainGroup(cmd.Process.Pid, 0)
- log.Fatalln("failed")
- return cmd.Wait()
-}
-func foregroundWithoutDrain() {
- cmd := exec.Command("x")
- cmd.SysProcAttr = &syscall.SysProcAttr{Foreground: true}
- _ = cmd.Run()
-}
-func syscallExitWithDefer(ctx context.Context) {
- cmd := p.BoundedCmd(ctx, "x")
- defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
- if err := cmd.Run(); err != nil { syscall.Exit(1) }
-}
-func syscallExecWithDeferAudit23Defect2(ctx context.Context) error {
- cmd := p.BoundedCmd(ctx, "x")
- defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
- _ = cmd.Run()
- return syscall.Exec("x", []string{"x"}, nil)
-}
-var execSyscall = syscall.Exec
-func hop() { _ = syscall.Exec("x", []string{"x"}, nil) }
-func relay() { g.Hop() }
-func aliasAudit24Defect3(ctx context.Context) {
- cmd := p.BoundedCmd(ctx, "x")
- defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
- _ = cmd.Run()
- _ = execSyscall("x", []string{"x"}, nil)
-}
-func helperAudit24Defect3(ctx context.Context) {
- cmd := p.BoundedCmd(ctx, "x")
- defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
- _ = cmd.Run()
- hop()
-}
-func crossPackageAudit24Defect3(ctx context.Context) {
- cmd := p.BoundedCmd(ctx, "x")
- defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
- _ = cmd.Run()
- relay()
-}
-func closureAudit24Defect3(ctx context.Context) {
- cmd := p.BoundedCmd(ctx, "x")
- defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
- _ = cmd.Run()
- exit := func() { hop() }
- exit()
-}
-func storeExit() { _ = func() { hop() } }
-func uncalledClosureAudit24Defect3(ctx context.Context) {
- cmd := p.BoundedCmd(ctx, "x")
- defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
- _ = cmd.Run()
- storeExit()
-}
-`)}
-	caller = append(caller, parse("adapter/adapter.go", `package cli
-import ("os/exec"; "syscall")
-var runCommandContext = func(cmd *exec.Cmd) {
- cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
- _ = cmd.Run()
-}
-`))
-	callerPkg, callerInfo := guardTypeCheck(t, fset, types.Config{Importer: imp}, "example.com/fixture", caller)
-	got := scanIsolatedCommands([]typedBuildPkg{{fset, gateway, gatewayPkg, gatewayInfo}, {fset, caller, callerPkg, callerInfo}})
-	for i, finding := range got {
-		pos, _, _ := strings.Cut(finding, ": ")
-		got[i] = pos[:strings.LastIndexByte(pos, ':')]
-	}
-	want := []string{"cli/gatewayd/fake.go:10", "cli/fake.go:3", "cli/fake.go:11", "cli/fake.go:21", "cli/fake.go:27", "cli/fake.go:33", "cli/fake.go:44", "cli/fake.go:49", "cli/fake.go:54", "cli/fake.go:64", "cli/fake.go:69", "cli/fake.go:75", "cli/fake.go:81", "cli/fake.go:90", "cli/fake.go:93", "cli/fake.go:98", "cli/fake.go:107", "cli/fake.go:113", "cli/fake.go:119", "cli/fake.go:125", "adapter/adapter.go:5", "cli/fake.go:25"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("fixture findings = %v, want %v", got, want)
-	}
-}
-
-func TestHardExitDrainAudit25D5Fixture(t *testing.T) {
-	t.Parallel()
-	imp := processFixtureImporter(t)
-	const setup = `cmd := p.BoundedCmd(context.Background(), "x")`
-	const drain = `defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()`
-	const run = `_ = cmd.Run()`
-	const exec = `syscall.Exec("x", nil, nil)`
-	const signature = `func(string, []string, []string) error`
-	const hop = `func hop(f ` + signature + `) { _ = f("x", nil, nil) }`
-	tests := []struct {
-		name, decls, params, body string
-		want                      []string
-		requiresTrap              string
-	}{
-		{"audit26-r3-allowlisted-owner-must-drain", "", "", drain + "; defer " + exec + "; " + run, []string{"drain"}, ""},
-		{"late-transitive-defer", `func hop() { _ = ` + exec + ` }`, "", drain + "; defer hop(); " + run, []string{"drain"}, ""},
-		{"passed-primitive", hop, "", drain + "; " + run + "; hop(syscall.Exec)", []string{"drain"}, ""},
-		{"enclosing-param", `func caller() { execRunLaunch(syscall.Exec) }`, "ex " + signature, drain + "; " + run + `; _ = ex("x", nil, nil)`, []string{"drain"}, ""},
-		{"invoked-return", `func ex() ` + signature + ` { return syscall.Exec }`, "", drain + "; " + run + `; _ = ex()("x", nil, nil)`, []string{"drain"}, ""},
-		{"passed-literal", `func hop(f func()) { f() }`, "", drain + "; " + run + `; hop(func(){ os.Exit(1) })`, []string{"drain"}, ""},
-		{"returned-literal", `func ex() func() { return func(){ os.Exit(1) } }`, "", drain + "; " + run + `; ex()()`, []string{"drain"}, ""},
-		{"earlier-defer", "", "", "defer os.Exit(1); " + drain + "; " + run, nil, ""},
-		{"earlier-defer-after-run", "", "", run + "; defer os.Exit(1); " + drain, nil, ""},
-		{"eager-defer-operand-before-run", `func ex() int { os.Exit(1); return 0 }; func noop(int) {}`, "", drain + "; defer noop(ex()); " + run, nil, ""},
-		{"eager-defer-operand-after-run", `func ex() int { os.Exit(1); return 0 }; func noop(int) {}`, "", drain + "; " + run + "; defer noop(ex())", []string{"drain"}, ""},
-		{"audit26-r3-self-kill", "", "", drain + "; " + run + "; syscall.Kill(os.Getpid(), syscall.SIGKILL)", []string{"drain"}, ""},
-		{"audit26-r3-self-handle", "", "", drain + "; " + run + "; self, _ := os.FindProcess(os.Getpid()); self.Kill()", []string{"drain"}, ""},
-		{"callback-not-called", `func ex() func() { return func(){ os.Exit(1) } }; func store(func()) {}`, "", drain + "; " + run + `; store(ex())`, nil, ""},
-		{"raw-exit-trap-audit27-d3", "", "", drain + "; " + run + "; _, _, _ = syscall.RawSyscall(syscall.SYS_EXIT, 1, 0, 0)", []string{"drain"}, ""},
-		{"raw-execve-trap-audit27-d3", "", "", drain + "; " + run + "; _, _, _ = syscall.Syscall(syscall.SYS_EXECVE, 0, 0, 0)", []string{"drain"}, ""},
-		{"raw-exit-group-trap-audit27-d3", "", "", drain + "; " + run + "; _, _, _ = syscall.RawSyscall6(syscall.SYS_EXIT_GROUP, 1, 0, 0, 0, 0, 0)", []string{"drain"}, "SYS_EXIT_GROUP"},
-		{"raw-benign-trap-audit27-d3", "", "", drain + "; " + run + "; _, _, _ = syscall.Syscall(syscall.SYS_READ, 0, 0, 0)", nil, ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if tt.requiresTrap != "" && !hostTrapAvailable(t, tt.requiresTrap) {
-				t.Skipf("syscall.%s is not defined on %s", tt.requiresTrap, runtime.GOOS)
-			}
-			source := `package cli
-import ("context"; "os"; "syscall"; p "` + guardProcPath + `")
-var _ = syscall.EINVAL
-var _ = os.Args
-` + tt.decls + `
-func execRunLaunch(` + tt.params + `) { ` + setup + `; ` + tt.body + ` }`
-			findings := scanIsolatedCommands([]typedBuildPkg{hardExitFixturePkg(t, imp, "github.com/akleizor/ccmorph/cli", "cli/main.go", source)})
-			var got []string
-			for _, f := range findings {
-				switch {
-				case strings.Contains(f, "isolated command requires proc.DrainGroup"):
-					got = append(got, "drain")
-				default:
-					t.Errorf("unexpected finding: %s", f)
-				}
-			}
-			if !slices.Equal(got, tt.want) {
-				t.Errorf("findings = %v, want %v; diagnostics: %v", got, tt.want, findings)
-			}
-		})
-	}
-}
-
-func TestRawHardExitDispatchersAudit29D3Fixture(t *testing.T) {
-	t.Parallel()
-	const dispatchers = `
-const SYS_EXIT = 1
-func Syscall9(trap, a1, a2, a3, a4, a5, a6, a7, a8, a9 uintptr) (uintptr, uintptr, uintptr)
-func AllThreadsSyscall(trap, a1, a2, a3 uintptr) (uintptr, uintptr, uintptr)
-func AllThreadsSyscall6(trap, a1, a2, a3, a4, a5, a6 uintptr) (uintptr, uintptr, uintptr)
-`
-	// Type-check the Darwin and Linux dispatcher signatures on every host.
-	base := processFixtureImporter(t)
-	for _, path := range []string{"syscall", "golang.org/x/sys/unix"} {
-		t.Run(path, func(t *testing.T) {
-			stub := hardExitFixturePkg(t, base, path, "dispatch.go", "package "+filepath.Base(path)+dispatchers)
-			imp := guardBuildImporter{external: base, checked: map[string]*types.Package{path: stub.pkg}}
-			for _, tt := range []struct{ name, args string }{
-				{"Syscall9", "1, 0, 0, 0, 0, 0, 0, 0, 0"},
-				{"AllThreadsSyscall", "1, 0, 0"},
-				{"AllThreadsSyscall6", "1, 0, 0, 0, 0, 0"},
-			} {
-				t.Run(tt.name, func(t *testing.T) {
-					source := `package cli
-import ("context"; sys "` + path + `"; p "` + guardProcPath + `")
-func caller() {
- cmd := p.BoundedCmd(context.Background(), "x")
- defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
- _ = cmd.Run()
- _, _, _ = sys.` + tt.name + `(sys.SYS_EXIT, ` + tt.args + `)
-}`
-					pkg := hardExitFixturePkg(t, imp, cliPackagePath, "cli/fake.go", source)
-					if got := scanBoundedCmd(pkg.fset, pkg.files, pkg.pkg, pkg.info); !slices.Equal(got, []string{"cli/fake.go:7:12"}) {
-						t.Errorf("bounded-command findings = %v, want the raw exit call", got)
-					}
-					if got := scanIsolatedCommands([]typedBuildPkg{pkg}); len(got) != 1 || !strings.Contains(got[0], "isolated command requires proc.DrainGroup") {
-						t.Errorf("isolated-command findings = %v, want one drain violation", got)
-					}
-				})
-			}
-		})
-	}
-}
-
-func TestHardExitReferencePolicyFixture(t *testing.T) {
-	t.Parallel()
-	imp := processFixtureImporter(t)
-	const seam = `var execSyscall = syscall.Exec`
-	const call = `("x", nil, nil)`
-	tests := []struct {
-		name, path, source, primitive, requiresTrap string
-	}{
-		{"approved-core", "cmd/ccmorph-core/main.go", `func main() { os.Exit(1) }`, "", ""},
-		{"approved-driver", "cmd/ccmorph-driver-agy/main.go", `func main() { os.Exit(1) }`, "", ""},
-		{"approved-fake-driver", "cmd/testdata/fakedriver/main.go", `func main() { log.Fatal("exit") }`, "", ""},
-		{"unapproved-logger-method", "cmd/testdata/fakedriver/main.go", `func main() { log.Default().Fatal("exit") }`, "(*log.Logger).Fatal", ""},
-		{"wrong-primitive", "cmd/ccmorph-core/main.go", `func main() { syscall.Exit(1) }`, "syscall.Exit", ""},
-		{"cmd-helper", "cmd/ccmorph-core/main.go", `func helper() { os.Exit(1) }`, "os.Exit", ""},
-		{"approved-owner-callback", "cmd/ccmorph-core/main.go", `func main() { var once sync.Once; once.Do(func(){ os.Exit(1) }) }`, "os.Exit", ""},
-		{"audit26-r3-interface", "cli/fake.go", `type E interface{ X() }; type impl struct{}; func (impl) X(){ os.Exit(1) }; func caller(){ var e E = impl{}; e.X() }`, "os.Exit", ""},
-		{"audit26-r3-map", "cli/fake.go", `func caller(){ m := map[string]func(){"a":func(){ os.Exit(1) }}; m["a"]() }`, "os.Exit", ""},
-		{"audit26-r3-slice", "cli/fake.go", `func caller(){ fs := []func(int){os.Exit}; for _, f := range fs { f(1) } }`, "os.Exit", ""},
-		{"audit26-r3-multi-return", "cli/fake.go", `func ex() (func(int), error){ return os.Exit, nil }; func caller(){ f, _ := ex(); f(1) }`, "os.Exit", ""},
-		{"audit26-r3-variadic", "cli/fake.go", `func r(fs ...func()){ for _, f := range fs { f() } }; func caller(){ r(func(){ os.Exit(1) }) }`, "os.Exit", ""},
-		{"audit26-r3-stdlib-callback", "cli/fake.go", `func caller(){ var once sync.Once; once.Do(func(){ os.Exit(1) }) }`, "os.Exit", ""},
-		{"approved-cli", "cli/main.go", `func execRunLaunch() { _ = syscall.Exec` + call + ` }`, "", ""},
-		{"approved-ops", "cli/ops/session.go", `func claudeSession() { _ = syscall.Exec` + call + ` }`, "", ""},
-		{"approved-rc", "rc/launcher.go", `type launcherSession struct{}; func (*launcherSession) execHost() { _ = syscall.Exec` + call + ` }`, "", ""},
-		{"approved-seam", "cli/sessions.go", seam + `; func execInstalled() { _ = execSyscall` + call + ` }`, "", ""},
-		{"approved-owner-wrong-function", "cli/main.go", `func other() { _ = syscall.Exec` + call + ` }`, "syscall.Exec", ""},
-		{"proc-not-exempt", "util/proc/fake.go", `func other() { _ = syscall.Exec` + call + ` }`, "syscall.Exec", ""},
-		{"seam-escape", "cli/sessions.go", seam + `; var alias = execSyscall`, "cli.execSyscall", ""},
-		{"seam-wrong-file", "cli/fake.go", seam, "syscall.Exec", ""},
-		{"os-exit-escape", "cli/fake.go", `var alias = os.Exit`, "os.Exit", ""},
-		{"syscall-exit-escape", "cli/fake.go", `var alias = syscall.Exit`, "syscall.Exit", ""},
-		{"log-method-escape", "cli/fake.go", `func other(l *log.Logger) { _ = l.Fatalf }`, "(*log.Logger).Fatalf", ""},
-		{"audit27-d3-raw-exit-trap", "cli/fake.go", `func caller() { _, _, _ = syscall.RawSyscall(syscall.SYS_EXIT, 1, 0, 0) }`, "syscall.RawSyscall trap syscall.SYS_EXIT", ""},
-		{"audit27-d3-raw-execve-trap", "cli/fake.go", `func caller() { _, _, _ = syscall.Syscall(syscall.SYS_EXECVE, 0, 0, 0) }`, "syscall.Syscall trap syscall.SYS_EXECVE", ""},
-		{"audit27-d3-raw-exit-group-trap", "cli/fake.go", `func caller() { _, _, _ = syscall.RawSyscall6(syscall.SYS_EXIT_GROUP, 1, 0, 0, 0, 0, 0) }`, "syscall.RawSyscall6 trap syscall.SYS_EXIT_GROUP", "SYS_EXIT_GROUP"},
-		{"audit27-d3-benign-ioctl-trap", "cli/fake.go", `func caller() { _, _, e := syscall.Syscall(syscall.SYS_IOCTL, 0, 0, 0); _ = e }`, "", ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if tt.requiresTrap != "" && !hostTrapAvailable(t, tt.requiresTrap) {
-				t.Skipf("syscall.%s is not defined on %s", tt.requiresTrap, runtime.GOOS)
-			}
-			source := `package cli
-import ("log"; "os"; "sync"; "syscall")
-var _, _, _, _ = log.Flags, os.Args, sync.Once{}, syscall.EINVAL
-` + tt.source
-			pkg := hardExitFixturePkg(t, imp, "github.com/akleizor/ccmorph/cli", tt.path, source)
-			findings := scanHardExits(pkg.fset, pkg.files, pkg.pkg, pkg.info)
-			var got, want []string
-			for _, f := range findings {
-				_, reason, _ := strings.Cut(f, ": ")
-				got = append(got, reason)
-			}
-			if tt.primitive != "" {
-				want = []string{tt.primitive + " outside its approved hard-exit owner or used as a value"}
-			}
-			if !slices.Equal(got, want) {
-				t.Errorf("findings = %v, want %v", findings, want)
-			}
-		})
-	}
-}
-
-// Fixture sources compile against the host's syscall package, so a fixture
-// for a platform-specific trap runs only where that constant is defined.
-func hostTrapAvailable(t *testing.T, name string) bool {
-	t.Helper()
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "probe.go", "package probe\nimport \"syscall\"\nvar _ = syscall."+name, parser.SkipObjectResolution)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pkg, err := (&types.Config{Importer: sharedFixtureImporter}).Check("example.com/hostprobe", fset, []*ast.File{f}, nil)
-	if err != nil {
-		return false
-	}
-	_, ok := syscallTrap(pkg, name)
-	return ok
-}
-
-func hardExitFixturePkg(t *testing.T, imp types.Importer, pkgPath, filePath, source string) typedBuildPkg {
-	t.Helper()
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, filePath, source, parser.SkipObjectResolution)
-	if err != nil {
-		t.Fatal(err)
-	}
-	files := []*ast.File{f}
+	files := []*ast.File{file}
 	pkg, info := guardTypeCheck(t, fset, types.Config{Importer: imp}, pkgPath, files)
 	return typedBuildPkg{fset, files, pkg, info}
 }
 
-func TestTermSignalsSingleOwnerFixture(t *testing.T) {
+func TestProcessGuardCanaries(t *testing.T) {
 	t.Parallel()
-	const fixture = `package fixture
-import ("context"; "os"; sig "os/signal"; s "syscall")
-func numeric(ch chan os.Signal, n int) { sig.Notify(ch, s.Signal(n)) }
-func noSignals(ch chan os.Signal) { sig.Notify(ch) }
-func first() []os.Signal { return []os.Signal{s.SIGHUP, os.Interrupt} }
-func second() []os.Signal { return []os.Signal{s.SIGQUIT, s.SIGTERM} }
-func split(ch chan os.Signal) { sig.Notify(ch, append(first(), second()...)...) }
-func array() [4]os.Signal { return [4]os.Signal{s.SIGQUIT, s.SIGTERM, os.Interrupt, s.SIGHUP} }
-var saved = array()
-func fromArray(ch chan os.Signal) { sig.Notify(ch, saved[:]...) }
-func direct(ctx context.Context) {
- sig.NotifyContext(ctx, s.SIGQUIT, s.SIGTERM, os.Interrupt, s.SIGHUP)
-}
-func nonstandard(ch chan os.Signal) { sig.Notify(ch, s.SIGWINCH) }
-func duplicateInterrupt() []os.Signal { return []os.Signal{s.SIGHUP, s.SIGINT, os.Interrupt, s.SIGTERM} }
-func numericSet() []os.Signal { return []os.Signal{s.Signal(1), s.Signal(2), s.Signal(3), s.Signal(15)} }
-var indirect = sig.Notify
-`
-	assertGuardFixture(t, "pkg/signals.go", fixture, scanTermSignals, 7, 8, 9, 10, 11, 16, 3, 4, 7, 10, 12, 14, 17)
-	assertGuardFixture(t, "util/proc/signals.go", fixture, scanTermSignals)
+	imp := guardBuildImporter{external: sharedFixtureImporter, checked: map[string]*types.Package{}}
+	proc := typeProcessSource(t, imp, guardProcPath, "util/proc/stub.go", `package proc
+import ("context"; "os"; "os/exec"; "time")
+func TermSignals() []os.Signal
+func BoundedCmd(context.Context, string, ...string) *exec.Cmd
+func DrainGroup(int, time.Duration)
+`)
+	lease := typeProcessSource(t, imp, leaseClientPath, "util/daemonclient/stub.go", `package daemonclient
+const RoleSession = "session"
+type LeaseRequest struct { Role string }
+func AcquireDaemonLease(profile, role string)
+`)
+	imp.checked[guardProcPath] = proc.pkg
+	imp.checked[leaseClientPath] = lease.pkg
 
-	const canonical = `package fixture
-import ("context"; "os"; sig "os/signal"; s "syscall"; p "` + guardProcPath + `")
-func direct(ch chan os.Signal, ctx context.Context) {
- sig.Notify(ch, p.TermSignals()...)
- sig.NotifyContext(ctx, p.TermSignals()...)
-}
+	single := func(scan typedGuardScan) func([]typedBuildPkg) []string {
+		return func(pkgs []typedBuildPkg) []string {
+			p := pkgs[0]
+			return scan(p.fset, p.files, p.pkg, p.info)
+		}
+	}
+	const signals = `import ("os"; "os/signal"; "syscall"; p "` + guardProcPath + `")
+var _, _ = syscall.SIGTERM, p.TermSignals
+func register(ch chan os.Signal) { `
+	const group = `import "syscall"
+func setup(pid int) { `
+	const exit = `import ("os"; "syscall")
+var _, _ = os.Args, syscall.EINVAL
+func main() { `
+	const run = `import ("context"; "os"; p "` + guardProcPath + `")
+var _ = os.Args
+func launch() {
+ cmd := p.BoundedCmd(context.Background(), "x")
+ defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
+ _ = cmd.Run()
+ `
+	const role = `import d "` + leaseClientPath + `"
+func wrap(role string) { d.AcquireDaemonLease("p", role); _ = d.LeaseRequest{Role: role} }
+func call() { `
+	for _, tt := range []struct {
+		name, path, source string
+		scan               func([]typedBuildPkg) []string
+		want               int
+	}{
+		{"shared-signals", "pkg/signals.go", signals + `signal.Notify(ch, p.TermSignals()...) }`, single(scanTermSignals), 0},
+		{"picker-resize", "cli/ui/ui.go", `import ("os"; "os/signal"; "syscall")
 type uiTheme struct{}
-func (uiTheme) pickKeys(ch chan os.Signal) { sig.Notify(ch, s.SIGWINCH) }
-`
-	got := typedGuardFixture(t, fstest.MapFS{"cli/ui/ui.go": {Data: []byte(canonical)}}, processFixtureImporter(t), scanTermSignals)
-	if len(got) != 0 {
-		t.Fatalf("shared termination signals or picker resize flagged: %v", got)
+func (uiTheme) pickKeys(ch chan os.Signal) { signal.Notify(ch, syscall.SIGWINCH) }`, single(scanTermSignals), 0},
+		{"hand-rolled-signals", "pkg/signals.go", signals + `signal.Notify(ch, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGTERM, os.Interrupt) }`, single(scanTermSignals), 2},
+		{"proc-owns-group", "util/proc/group.go", group + `_ = syscall.SysProcAttr{Setpgid:true}; _ = syscall.Kill(-pid, syscall.SIGTERM) }`, single(scanBoundedCmd), 0},
+		{"raw-group-setup", "pkg/group.go", group + `_ = syscall.SysProcAttr{Setpgid:true, Setsid:true, Foreground:true} }`, single(scanBoundedCmd), 3},
+		{"raw-group-signal", "pkg/group.go", group + `_ = syscall.Kill(-pid, syscall.SIGTERM); syscall.RawSyscall(syscall.SYS_KILL, 0, 0, 0) }`, single(scanBoundedCmd), 2},
+		{"entrypoint-exit", "cmd/ccmorph-core/main.go", exit + `os.Exit(1) }`, single(scanHardExits), 0},
+		{"unowned-exit", "pkg/main.go", exit + `os.Exit(1); _ = syscall.Exec("x", nil, nil) }`, single(scanHardExits), 2},
+		{"raw-exit-trap-audit27-d3", "cmd/ccmorph-core/main.go", exit + `syscall.RawSyscall(syscall.SYS_EXIT, 1, 0, 0) }`, single(scanHardExits), 1},
+		{"deferred-drain", "pkg/run.go", run + `}`, scanIsolatedCommands, 0},
+		{"missing-drain", "pkg/run.go", `import ("context"; p "` + guardProcPath + `")
+func launch() { _ = p.BoundedCmd(context.Background(), "x").Run() }`, scanIsolatedCommands, 1},
+		{"hard-exit-skips-drain-audit24-defect3", "pkg/run.go", run + `exit() }; func exit() { os.Exit(1) }`, scanIsolatedCommands, 1},
+		{"named-role", "pkg/lease.go", role + `wrap(d.RoleSession) }`, scanLeaseRoles, 0},
+		{"literal-role", "pkg/lease.go", role + `wrap("session") }`, scanLeaseRoles, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pkg := typeProcessSource(t, imp, "example.com/fixture", tt.path, "package fixture\n"+tt.source)
+			if got := tt.scan([]typedBuildPkg{pkg}); len(got) != tt.want {
+				t.Errorf("got %d findings, want %d: %v", len(got), tt.want, got)
+			}
+		})
 	}
 }

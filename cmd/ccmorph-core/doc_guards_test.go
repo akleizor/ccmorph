@@ -13,16 +13,15 @@ import (
 )
 
 func docLeadingWord(doc *ast.CommentGroup) (name string, quoted bool) {
-	text := strings.TrimSpace(doc.Text())
-	word := text
-	if i := strings.IndexFunc(text, unicode.IsSpace); i >= 0 {
-		word = text[:i]
+	fields := strings.Fields(doc.Text())
+	if len(fields) == 0 {
+		return "", false
 	}
-	name = strings.Trim(word, "`")
+	name = strings.Trim(fields[0], "`")
 	if !token.IsIdentifier(name) || name == "_" {
 		return "", false
 	}
-	return name, word == "`"+name+"`"
+	return name, fields[0] == "`"+name+"`"
 }
 
 func docNamesIdentifier(name string) bool {
@@ -47,11 +46,8 @@ func docPrefix(name, decl string) bool {
 		return false
 	}
 	suffix, ok := strings.CutPrefix(decl, name)
-	if !ok {
-		return false
-	}
 	for _, r := range suffix {
-		return unicode.IsUpper(r)
+		return ok && unicode.IsUpper(r)
 	}
 	return false
 }
@@ -64,50 +60,79 @@ func docProseWord(name string) bool {
 	return false
 }
 
-func scanDocComments(fset *token.FileSet, files []*ast.File, _ *types.Package, _ *types.Info) []string {
-	topLevel := map[string]bool{}
+func docTopLevelNames(files []*ast.File) map[string]bool {
+	names := map[string]bool{}
 	for _, f := range files {
 		for _, decl := range f.Decls {
 			switch d := decl.(type) {
 			case *ast.FuncDecl:
 				if d.Recv == nil {
-					topLevel[d.Name.Name] = true
+					names[d.Name.Name] = true
 				}
 			case *ast.GenDecl:
 				for _, spec := range d.Specs {
 					switch s := spec.(type) {
 					case *ast.TypeSpec:
-						topLevel[s.Name.Name] = true
+						names[s.Name.Name] = true
 					case *ast.ValueSpec:
 						for _, id := range s.Names {
-							topLevel[id.Name] = true
+							names[id.Name] = true
 						}
 					}
 				}
 			}
 		}
 	}
+	return names
+}
+
+func checkDocDecl(fset *token.FileSet, top map[string]bool, doc *ast.CommentGroup, ids ...*ast.Ident) string {
+	if doc == nil || len(ids) == 0 {
+		return ""
+	}
+	name, quoted := docLeadingWord(doc)
+	if name == "" {
+		return ""
+	}
+	declared := make([]string, 0, len(ids))
+	identifier := quoted || docNamesIdentifier(name)
+	prose := !quoted && docProseWord(name)
+	for _, id := range ids {
+		if id.Name == name {
+			return ""
+		}
+		declared = append(declared, id.Name)
+		identifier = identifier || (!prose && docPrefix(name, id.Name))
+	}
+	if identifier || (!prose && top[name]) {
+		return fmt.Sprintf("%s: doc comment names %s, declaration is %s", fset.PositionFor(doc.Pos(), false), name, strings.Join(declared, ", "))
+	}
+	return ""
+}
+
+func scanDocTypeFields(typ ast.Expr, visit func(*ast.CommentGroup, ...*ast.Ident)) {
+	for node := range ast.Preorder(typ) {
+		var fields *ast.FieldList
+		switch t := node.(type) {
+		case *ast.StructType:
+			fields = t.Fields
+		case *ast.InterfaceType:
+			fields = t.Methods
+		}
+		if fields != nil {
+			for _, field := range fields.List {
+				visit(field.Doc, field.Names...)
+			}
+		}
+	}
+}
+
+func scanDocComments(fset *token.FileSet, files []*ast.File, _ *types.Package, _ *types.Info) []string {
+	top := docTopLevelNames(files)
 	var findings []string
 	check := func(doc *ast.CommentGroup, ids ...*ast.Ident) {
-		if doc == nil || len(ids) == 0 {
-			return
-		}
-		name, quoted := docLeadingWord(doc)
-		if name == "" {
-			return
-		}
-		var declared []string
-		identifier := quoted || docNamesIdentifier(name)
-		prose := !quoted && docProseWord(name)
-		for _, id := range ids {
-			if id.Name == name {
-				return
-			}
-			declared = append(declared, id.Name)
-			identifier = identifier || (!prose && docPrefix(name, id.Name))
-		}
-		if identifier || (!prose && topLevel[name]) {
-			findings = append(findings, fmt.Sprintf("%s: doc comment names %s, declaration is %s", fset.PositionFor(doc.Pos(), false), name, strings.Join(declared, ", ")))
+		if msg := checkDocDecl(fset, top, doc, ids...); msg != "" {
+			findings = append(findings, msg)
 		}
 	}
 	for _, f := range files {
@@ -125,20 +150,7 @@ func scanDocComments(fset *token.FileSet, files []*ast.File, _ *types.Package, _
 					case *ast.TypeSpec:
 						names = append(names, s.Name)
 						check(s.Doc, s.Name)
-						for node := range ast.Preorder(s.Type) {
-							var fields *ast.FieldList
-							switch typ := node.(type) {
-							case *ast.StructType:
-								fields = typ.Fields
-							case *ast.InterfaceType:
-								fields = typ.Methods
-							}
-							if fields != nil {
-								for _, field := range fields.List {
-									check(field.Doc, field.Names...)
-								}
-							}
-						}
+						scanDocTypeFields(s.Type, check)
 					case *ast.ValueSpec:
 						names = append(names, s.Names...)
 						check(s.Doc, s.Names...)
@@ -153,122 +165,61 @@ func scanDocComments(fset *token.FileSet, files []*ast.File, _ *types.Package, _
 
 func TestDocCommentsMatchDeclaration(t *testing.T) {
 	t.Parallel()
-	builds, err := loadTypedBuilds(repoRoot(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	seen := map[string]bool{}
-	for _, b := range builds {
-		for _, p := range b.pkgs {
-			for _, finding := range scanDocComments(p.fset, p.files, p.pkg, p.info) {
-				if !seen[finding] {
-					t.Error(finding)
-					seen[finding] = true
-				}
-			}
-		}
-	}
+	walkTypedPackages(t, scanDocComments)
 }
 
 func TestDocCommentsMatchDeclarationFixture(t *testing.T) {
 	t.Parallel()
+	var buf strings.Builder
+	var want []string
+	line := 2
+	buf.WriteString("package fixture\n")
+	add := func(doc, decl, badName, badDecl string) {
+		fmt.Fprintf(&buf, "// %s\n%s\n", doc, decl)
+		if badName != "" {
+			want = append(want, fmt.Sprintf("pkg/doc.go:%d:1: doc comment names %s, declaration is %s", line, badName, badDecl))
+		}
+		line += 2
+	}
+	add("adapterReadyLimit bounds startup.", "var adapterNow = 1", "adapterReadyLimit", "adapterNow")
+	add("fooBar is old.", "func baz() {}", "fooBar", "baz")
+	add("WrongName labels.", "type Option int", "WrongName", "Option")
+	add("`old` is stale.", "var current = 2", "old", "current")
+	add("reasons returns causes.", "func reasonsImpl() {}", "reasons", "reasonsImpl")
+	add("recycles records reuse.", "func recyclesImpl() {}", "recycles", "recyclesImpl")
+	add("delta returns difference.", "func deltaOf() {}", "delta", "deltaOf")
+	add("Runtime installs.", "func runtimeInstall() {}", "Runtime", "runtimeInstall")
+	add("facts names other.", "func next() {}", "facts", "next")
+	for _, ok := range [][2]string{
+		{"AdapterNow ok.", "var AdapterNow = 2"},
+		{"macOS cache.", "func cache() {}"},
+		{"OAuth login.", "func login() {}"},
+		{"GH-123 ref.", "func followUp() {}"},
+		{"NOTE constraint.", "func constraint() {}"},
+		{"The plain sentence.", "func english() {}"},
+		{"DeepSeek wallets.", "func wallet() {}"},
+		{"OpenRouter credits.", "func credits() {}"},
+		{"SessionStart cursor.", `var usageEvents = []string{"SessionStart", "Stop"}`},
+		{"firstValue and secondValue relate.", "var firstValue, secondValue = 1, 2"},
+		{"secondValueCopy belongs here.", "var ( firstAlias = firstValue; secondValueCopy = secondValue )"},
+		{"The caller supplies.", "func explanation() {}"},
+		{"difference returns delta.", "func difference() {}"},
+		{"with cache ready.", "func withCache() {}"},
+	} {
+		add(ok[0], ok[1], "", "")
+	}
+	buf.WriteString("const (\n// stale_name v\nvalue = 1\n// HTTP limits\nhttpLimit = 2\n)\n")
+	buf.WriteString("type Nested struct {\nConfig struct {\n// OldField\nNewField int\n// ReadLimit\nReadLimit, WriteLimit int\n// The opt\nEnabled bool\n}\nCallback interface {\n// OldMethod\nNewMethod()\n// ReadNext\nReadNext() int\n// The close\nCloseNow()\n}\n}\n")
+	want = append(want,
+		fmt.Sprintf("pkg/doc.go:%d:1: doc comment names stale_name, declaration is value", line+1),
+		fmt.Sprintf("pkg/doc.go:%d:1: doc comment names OldField, declaration is NewField", line+8),
+		fmt.Sprintf("pkg/doc.go:%d:1: doc comment names OldMethod, declaration is NewMethod", line+16),
+	)
 	got := typedGuardFixture(t, fstest.MapFS{
-		"pkg/doc.go": {Data: []byte(`package fixture
-// adapterReadyLimit bounds adapter startup.
-var adapterNow = 1
-// fooBar is the old name.
-func baz() {}
-// WrongName labels an option.
-type Option int
-const (
- // stale_name is a value.
- value = 1
- // HTTP limits are separate.
- httpLimit = 2
-)
-// ` + "`old`" + ` is stale.
-var current = 2
-// AdapterNow is exported.
-var AdapterNow = 2
-// macOS keeps a separate cache.
-func cache() {}
-// OAuth handles credentials.
-func login() {}
-// GH-123 tracks a follow-up.
-func followUp() {}
-// NOTE explains a constraint.
-func constraint() {}
-// The declaration uses a plain English sentence.
-func english() {}
-// DeepSeek lists one wallet per currency.
-func wallet() {}
-// OpenRouter reports credits bought and spent.
-func credits() {}
-// SessionStart sets the cursor, Stop reads flushed rows.
-var usageEvents = []string{"SessionStart", "Stop"}
-// firstValue and secondValue are related.
-var firstValue, secondValue = 1, 2
-// secondValueCopy also belongs to this declaration group.
-var (
- firstAlias = firstValue
- secondValueCopy = secondValue
-)
-type Nested struct {
- Config struct {
-  // OldField is a stale name.
-  NewField int
-  // ReadLimit and WriteLimit share a default.
-  ReadLimit, WriteLimit int
-  // The value is optional.
-  Enabled bool
- }
- Callback interface {
-  // OldMethod is a stale name.
-  NewMethod()
-  // ReadNext returns the next item.
-  ReadNext() int
-  // The operation does not block.
-  CloseNow()
- }
-}
-// reasons returns the causes.
-func reasonsImpl() {}
-// recycles records reuse.
-func recyclesImpl() {}
-// delta returns the difference.
-func deltaOf() {}
-// Runtime installs the launcher.
-func runtimeInstall() {}
-// facts names a different lowercase declaration.
-func next() {}
-// The caller supplies a value.
-func explanation() {}
-// difference returns the delta.
-func difference() {}
-// with the cache ready, startup is immediate.
-func withCache() {}
-`)},
-		"pkg/names.go": {Data: []byte(`package fixture
- type Runtime struct{}
- var facts = 1
- type The struct{}
-`)},
+		"pkg/doc.go":       {Data: []byte(buf.String())},
+		"pkg/names.go":     {Data: []byte("package fixture; type Runtime struct{}; var facts = 1; type The struct{}")},
 		"pkg/skip_test.go": {Data: []byte("package fixture\n// testMismatch should not be scanned.\nfunc fixture() {}")},
 	}, nil, scanDocComments)
-	want := []string{
-		"pkg/doc.go:2:1: doc comment names adapterReadyLimit, declaration is adapterNow",
-		"pkg/doc.go:4:1: doc comment names fooBar, declaration is baz",
-		"pkg/doc.go:6:1: doc comment names WrongName, declaration is Option",
-		"pkg/doc.go:9:2: doc comment names stale_name, declaration is value",
-		"pkg/doc.go:14:1: doc comment names old, declaration is current",
-		"pkg/doc.go:43:3: doc comment names OldField, declaration is NewField",
-		"pkg/doc.go:51:3: doc comment names OldMethod, declaration is NewMethod",
-		"pkg/doc.go:59:1: doc comment names reasons, declaration is reasonsImpl",
-		"pkg/doc.go:61:1: doc comment names recycles, declaration is recyclesImpl",
-		"pkg/doc.go:63:1: doc comment names delta, declaration is deltaOf",
-		"pkg/doc.go:65:1: doc comment names Runtime, declaration is runtimeInstall",
-		"pkg/doc.go:67:1: doc comment names facts, declaration is next",
-	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("fixture findings = %q, want %q", got, want)
 	}

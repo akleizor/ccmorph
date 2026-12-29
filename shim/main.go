@@ -84,7 +84,7 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 	if err != nil {
 		return nil, nil, fmt.Errorf("shim: %w", err)
 	}
-	srv := &http.Server{Handler: s, ErrorLog: nil, ReadHeaderTimeout: 10 * time.Second}
+	srv := netroute.NewServer(http.Handler(s), 0)
 	srv.RegisterOnShutdown(s.CloseIdleConnections)
 	return srv, ln, nil
 }
@@ -255,12 +255,7 @@ func Shutdown(srv *http.Server, ln net.Listener, timeout time.Duration) error {
 	if s != nil && s.Routes != nil {
 		s.Routes.life.cancel()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	err := srv.Shutdown(ctx)
-	if err != nil {
-		err = errors.Join(err, srv.Close())
-	}
+	err := netroute.Shutdown(srv, timeout)
 	_ = ln.Close()
 	if s != nil {
 		s.Routes.Close()

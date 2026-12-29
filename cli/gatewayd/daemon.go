@@ -22,6 +22,7 @@ import (
 
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
@@ -437,7 +438,7 @@ func (d *Server) listenControl() error {
 	mux.HandleFunc(daemonclient.RouteEvict, api.handleEvict)
 	mux.HandleFunc(daemonclient.RouteDrain, api.handleDrain)
 
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv := netroute.NewServer(mux, 0)
 	d.mu.Lock()
 	d.control.ln = ln
 	d.control.sockInfo = info
@@ -563,12 +564,7 @@ func (d *Server) Close() {
 					shutdownTimeout = daemonShutdownTimeout
 				}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-			err := srv.Shutdown(ctx)
-			cancel()
-			if err != nil {
-				_ = srv.Close()
-			}
+			_ = netroute.Shutdown(srv, shutdownTimeout)
 		}
 		if ln != nil {
 			_ = ln.Close()

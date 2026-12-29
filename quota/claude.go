@@ -188,9 +188,5 @@ func httpClient() *http.Client {
 	if transport != nil {
 		return &http.Client{Transport: transport, Timeout: 15 * time.Second}
 	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if cfg := netroute.ExtraCAs(); cfg != nil {
-		tr.TLSClientConfig = cfg
-	}
-	return &http.Client{Transport: tr, Timeout: 15 * time.Second}
+	return &http.Client{Transport: netroute.Transport(http.ProxyFromEnvironment), Timeout: 15 * time.Second}
 }

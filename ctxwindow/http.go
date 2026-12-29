@@ -77,9 +77,7 @@ func origin(u *url.URL) string { return strings.ToLower(u.Scheme) + "://" + stri
 // BuildOpener honors the ambient proxy and refuses cross-origin redirects
 // so the HTTP client does not forward gateway credentials to a different host.
 func BuildOpener() Opener {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy = http.ProxyFromEnvironment
-	tr.TLSClientConfig = netroute.ExtraCAs()
+	tr := netroute.Transport(http.ProxyFromEnvironment)
 	return &sameOriginClient{&http.Client{
 		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {

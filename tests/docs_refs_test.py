@@ -1,12 +1,4 @@
-"""Tracked Markdown docs must cite live repo paths, tests, and Go symbols without line numbers.
-
-Cite a Go method as `Type.method` (`pkg/file.go`) or `Type.method` in `pkg/file.go`.
-
-Exempt:
-- CHANGELOG.md and REVIEW.md (release/review history)
-- Fenced code blocks (example commands/snippets)
-- Sections headed with 'Historical' (past design notes)
-"""
+"""Guard live Markdown paths, tests and Go symbols; exempt history and code fences."""
 import json
 import os
 import re
@@ -30,10 +22,7 @@ NON_TEST_LITERALS = {"TestMain"}
 
 
 def _live_repo_files(root: Path) -> Iterator[Path]:
-    result = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-        cwd=root, capture_output=True, text=True, timeout=HANG_TIMEOUT,
-    )
+    result = _git_files(root, "--cached", "--others", "--exclude-standard", "-z", check=False)
     if result.returncode == 0:
         paths = (root / p for p in set(result.stdout.split("\0")) if p)
     else:
@@ -46,21 +35,27 @@ def _live_repo_files(root: Path) -> Iterator[Path]:
                 and not any(part.startswith(".") for part in p.relative_to(root).parts))
 
 
+def _read(path: Path, *, errors: str = "ignore") -> str:
+    return path.read_text(encoding="utf-8", errors=errors)
+
+
+def _fixture(root: Path, files: dict[str, str]) -> None:
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
 def _index_live_tests(root: Path) -> tuple[set[str], set[str]]:
-    go_tests: set[str] = set()
-    py_zsh_tests: set[str] = set()
-    for p in _live_repo_files(root):
-        if p.name.endswith("_test.go"):
-            text = p.read_text(encoding="utf-8", errors="ignore")
-            go_tests.update(re.findall(r"^func (Test[A-Z][A-Za-z0-9_]+)\(", text, re.M))
-        elif p.parts[len(root.parts)] == "tests":
-            if p.suffix == ".py":
-                text = p.read_text(encoding="utf-8", errors="ignore")
-                py_zsh_tests.update(re.findall(r"^\s*def (test_[a-z0-9_]+)\(", text, re.M))
-            elif p.suffix == ".zsh":
-                text = p.read_text(encoding="utf-8", errors="ignore")
-                py_zsh_tests.update(re.findall(r"^(test_[a-z0-9_]+)\(\)", text, re.M))
-    return go_tests, py_zsh_tests
+    go, scripts = set(), set()
+    for path in _live_repo_files(root):
+        if path.name.endswith("_test.go"):
+            go.update(re.findall(r"^func (Test[A-Z][A-Za-z0-9_]+)\(", _read(path), re.M))
+        elif path.relative_to(root).parts[0] == "tests":
+            pattern = {".py": r"^\s*def (test_[a-z0-9_]+)\(", ".zsh": r"^(test_[a-z0-9_]+)\(\)"}.get(path.suffix)
+            if pattern:
+                scripts.update(re.findall(pattern, _read(path), re.M))
+    return go, scripts
 
 
 def _live_markdown_lines(text: str) -> Iterator[tuple[int, str]]:
@@ -116,23 +111,17 @@ def _scan_markdown_text(
     return findings
 
 
-def _tracked_markdown(root: Path) -> list[str]:
-    out = subprocess.run(
-        ["git", "ls-files", "--", "*.md"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=HANG_TIMEOUT,
-    )
-    return [line for line in out.stdout.splitlines() if line and line not in EXEMPT_FILES]
+def _git_files(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "ls-files", *args], cwd=root, capture_output=True,
+                          text=True, check=check, timeout=HANG_TIMEOUT)
 
 
-# --- Import-boundary table guard -------------------------------------------------
-# The "Import boundaries" tier table in docs/ARCHITECTURE.md and the component
-# list in .go-arch-lint.yml must name exactly the same Go packages, and every
-# table package must still exist on disk. A package that joins or leaves a tier
-# in one file but not the other is caught here.
+def _tracked_markdown(root: Path, *, errors: str = "strict") -> Iterator[tuple[str, str]]:
+    for rel in _git_files(root, "--", "*.md").stdout.splitlines():
+        doc = root / rel
+        if rel not in EXEMPT_FILES and doc.is_file():
+            yield rel, _read(doc, errors=errors)
+
 
 ARCH_YML_REL = ".go-arch-lint.yml"
 ARCH_DOC_REL = "docs/ARCHITECTURE.md"
@@ -230,11 +219,7 @@ def _grant_findings(
     lint_globs: set[tuple[str, str]],
     deps: dict[str, set[str]],
 ) -> list[str]:
-    """Exact comparison: each row's May-import cell lists backticked component
-    names and nothing else, and must equal the mayDependOn set the row's
-    component holds in .go-arch-lint.yml. A component with no `deps` entry
-    grants nothing; the cell then reads `none`. Unknown names and missing
-    grants both fail — no prose is parsed and no row is skipped."""
+    """Match each May-import cell to the lint grants; absent grants mean `none`."""
     comps = set(pkg_comp.values()) | {c for c, _ in lint_globs}
 
     def comp_of(pkg: str) -> str | None:
@@ -245,20 +230,12 @@ def _grant_findings(
 
     findings: list[str] = []
     for pkgs, cell in rows:
-        claimed: set[str] = set()
-        unknown: list[str] = []
+        tokens = set()
         if cell.strip().lower() != "none":
-            for tok in re.findall(r"`([^`]+)`", cell):
-                if tok in comps:
-                    claimed.add(tok)
-                else:
-                    unknown.append(tok)
-            for tok in re.findall(r"[A-Za-z][\w-]*", re.sub(r"`[^`]*`", " ", cell)):
-                if tok in comps:
-                    claimed.add(tok)
-                else:
-                    unknown.append(tok)
-        for tok in sorted(set(unknown)):
+            tokens.update(re.findall(r"`([^`]+)`", cell))
+            tokens.update(re.findall(r"[A-Za-z][\w-]*", re.sub(r"`[^`]*`", " ", cell)))
+        claimed = tokens & comps
+        for tok in sorted(tokens - comps):
             findings.append(f"{pkgs[0]}: May-import column cites unknown grant `{tok}`")
         for pkg in pkgs:
             comp = comp_of(pkg)
@@ -281,9 +258,9 @@ def _check_import_boundaries(
     root: Path, yml_text: str | None = None, doc_text: str | None = None
 ) -> list[str]:
     if yml_text is None:
-        yml_text = (root / ARCH_YML_REL).read_text(encoding="utf-8", errors="ignore")
+        yml_text = _read(root / ARCH_YML_REL)
     if doc_text is None:
-        doc_text = (root / ARCH_DOC_REL).read_text(encoding="utf-8", errors="ignore")
+        doc_text = _read(root / ARCH_DOC_REL)
 
     pkg_comp, lint_globs = _lint_packages(yml_text)
     deps = _lint_deps(yml_text)
@@ -295,9 +272,9 @@ def _check_import_boundaries(
         raise RuntimeError(f"{ARCH_DOC_REL}: no '{ARCH_HEADING}' table parsed")
 
     findings: list[str] = []
-    table_pkgs = [p for pkgs, _ in rows for p in pkgs]
+    table_pkgs = {p for pkgs, _ in rows for p in pkgs}
     covered_prefixes = {prefix for _, prefix in lint_globs}
-    for pkg in sorted(set(table_pkgs)):
+    for pkg in sorted(table_pkgs):
         if pkg not in pkg_comp and not any(pkg.startswith(p) for p in covered_prefixes):
             findings.append(
                 f"{pkg}: in the ARCHITECTURE.md table but not covered by any {ARCH_YML_REL} component"
@@ -309,7 +286,7 @@ def _check_import_boundaries(
         ):
             findings.append(f"{pkg}: table package directory has no non-test Go files")
     for pkg, comp in sorted(pkg_comp.items()):
-        if pkg not in set(table_pkgs) and not any(pkg.startswith(p) for p in covered_prefixes):
+        if pkg not in table_pkgs and not any(pkg.startswith(p) for p in covered_prefixes):
             findings.append(
                 f"{pkg}: covered by {ARCH_YML_REL} component {comp!r} but missing from the ARCHITECTURE.md table"
             )
@@ -327,91 +304,56 @@ def test_import_boundaries_table_matches_arch_lint():
     assert not problems, "import-boundary table and .go-arch-lint.yml disagree:\n  " + "\n  ".join(problems)
 
 
-def test_import_boundaries_guard_self_test(tmp_path):
-    for pkg in ("netroute", "util", "extra/pkg", "cmd/testdata/fakedriver"):
-        (tmp_path / pkg).mkdir(parents=True)
-        (tmp_path / pkg / "code.go").write_text("package pkg\n", encoding="utf-8")
-    (tmp_path / "docs").mkdir()
-
-    yml = (
-        "components:\n"
-        "  leaf:\n"
-        "    in:\n"
-        "      - netroute\n"
-        "  mid:\n"
-        "    in: util\n"
-        "  extra:\n"
-        "    in: extra/pkg\n"
-        "  fixture:\n"
-        "    in: cmd/testdata/**\n"
-        "deps:\n"
-        "  leaf:\n"
-        "    mayDependOn: [leaf]\n"
-        "  mid:\n"
-        "    mayDependOn: [leaf]\n"
-        "  extra:\n"
-        "    mayDependOn: [leaf, mid]\n"
-    )
-    doc = "\n".join(
-        [
-            ARCH_HEADING,
-            "",
-            "| Tier | Packages | May import |",
-            "|---|---|---|",
-            "| leaf | `netroute` | `leaf`, `mystery` |",
-            "| mid | `util` | `leaf` |",
-            "| extra | `extra/pkg` | `leaf` |",
-            "| ghost | `ghost/pkg` | `leaf` |",
-            "| fixture | `cmd/testdata/fakedriver` | `mid` |",
-            "",
-            "### Next section",
-        ]
-    )
-
-    got = _check_import_boundaries(tmp_path, yml_text=yml, doc_text=doc)
-    assert got == [
-        # a component with no deps entry grants nothing; the fixture row still claims
-        "cmd/testdata/fakedriver: May-import column cites `mid`, which"
-        " .go-arch-lint.yml does not grant to fixture",
-        # a grant present in the yml but missing from the row
-        "extra/pkg: May-import column misses `mid`, which .go-arch-lint.yml grants to extra",
-        "ghost/pkg: in the ARCHITECTURE.md table but not covered by any"
-        " .go-arch-lint.yml component",
-        "ghost/pkg: table package directory has no non-test Go files",
-        # a name no component owns is never ignored
-        "netroute: May-import column cites unknown grant `mystery`",
-    ], got
-
-    # the clean table this fixture describes passes with no findings
-    clean = "\n".join(
-        [
-            ARCH_HEADING,
-            "",
-            "| Tier | Packages | May import |",
-            "|---|---|---|",
-            "| leaf | `netroute` | `leaf` |",
-            "| mid | `util` | `leaf` |",
-            "| extra | `extra/pkg` | `leaf`, `mid` |",
-            "| fixture | `cmd/testdata/fakedriver` | none |",
-            "",
-            "### Next section",
-        ]
-    )
-    assert _check_import_boundaries(tmp_path, yml_text=yml, doc_text=clean) == []
+@pytest.mark.parametrize("edits, want", [
+    pytest.param({}, [], id="clean"),
+    pytest.param({"netroute": "`leaf`, `mystery`", "extra/pkg": "`leaf`",
+                  "cmd/testdata/fakedriver": "`mid`", "ghost/pkg": "`leaf`"}, [
+                "cmd/testdata/fakedriver: May-import column cites `mid`, which"
+            " .go-arch-lint.yml does not grant to fixture",
+                "extra/pkg: May-import column misses `mid`, which .go-arch-lint.yml grants to extra",
+            "ghost/pkg: in the ARCHITECTURE.md table but not covered by any"
+            " .go-arch-lint.yml component",
+            "ghost/pkg: table package directory has no non-test Go files",
+                "netroute: May-import column cites unknown grant `mystery`",
+        ], id="stale-grants-and-packages"),
+])
+def test_import_boundaries_guard_self_test(tmp_path, edits, want):
+    _fixture(tmp_path, {f"{pkg}/code.go": "package pkg\n" for pkg in
+                        ("netroute", "util", "extra/pkg", "cmd/testdata/fakedriver")})
+    yml = """components:
+  leaf:
+    in:
+      - netroute
+  mid:
+    in: util
+  extra:
+    in: extra/pkg
+  fixture:
+    in: cmd/testdata/**
+deps:
+  leaf:
+    mayDependOn: [leaf]
+  mid:
+    mayDependOn: [leaf]
+  extra:
+    mayDependOn: [leaf, mid]
+"""
+    rows = {
+        "netroute": "`leaf`", "util": "`leaf`", "extra/pkg": "`leaf`, `mid`",
+        "cmd/testdata/fakedriver": "none", **edits,
+    }
+    doc = "\n".join([ARCH_HEADING, "", "| Tier | Packages | May import |", "|---|---|---|",
+                     *(f"| tier | `{pkg}` | {grants} |" for pkg, grants in rows.items()),
+                     "", "### Next section"])
+    assert _check_import_boundaries(tmp_path, yml_text=yml, doc_text=doc) == want
 
 
 def test_tracked_markdown_cites_only_existing_paths_and_tests():
     go_tests, py_zsh_tests = _index_live_tests(ROOT)
     assert go_tests and py_zsh_tests, "failed to index live test names"
 
-    findings: list[str] = []
-    for rel in _tracked_markdown(ROOT):
-        doc = ROOT / rel
-        if not doc.is_file():
-            continue
-        findings.extend(
-            _scan_markdown_text(rel, doc.read_text(encoding="utf-8", errors="ignore"), ROOT, go_tests, py_zsh_tests)
-        )
+    findings = [finding for rel, doc in _tracked_markdown(ROOT, errors="ignore")
+                for finding in _scan_markdown_text(rel, doc, ROOT, go_tests, py_zsh_tests)]
     assert not findings, "stale doc references found:\n  " + "\n  ".join(findings)
 
 
@@ -436,28 +378,22 @@ def test_live_test_index_uses_visible_existing_inventory(tmp_path, inventory_com
 
 
 def test_docs_refs_guard_self_test(tmp_path):
-    (tmp_path / "pkg").mkdir()
-    (tmp_path / "pkg/real.go").write_text("package pkg\n", encoding="utf-8")
-    (tmp_path / "docs").mkdir()
-    (tmp_path / "docs/real.md").write_text("# Real\n", encoding="utf-8")
-
+    _fixture(tmp_path, {"pkg/real.go": "package pkg\n", "docs/real.md": "# Real\n"})
     go_tests = {"TestRealGuard"}
     py_zsh_tests = {"test_real_case"}
 
-    doc = "\n".join([
-        "# Live doc",
-        "Valid path `docs/real.md` and valid tests `TestRealGuard`, `test_real_case`.",
-        "Broken path `docs/missing.md`.",
-        "Broken Go test `TestMissingGuard`.",
-        "Broken Python test `test_missing_case`.",
-        "```sh",
-        "Ignored inside fence: `docs/fenced_missing.md` `TestFencedMissing`",
-        "```",
-        "## Historical notes",
-        "Ignored historical `docs/old.md` and `TestOldGone`.",
-        "## Back to live",
-        "Caught again: `tests/gone_test.py`.",
-    ])
+    doc = """# Live doc
+Valid path `docs/real.md` and valid tests `TestRealGuard`, `test_real_case`.
+Broken path `docs/missing.md`.
+Broken Go test `TestMissingGuard`.
+Broken Python test `test_missing_case`.
+```sh
+Ignored inside fence: `docs/fenced_missing.md` `TestFencedMissing`
+```
+## Historical notes
+Ignored historical `docs/old.md` and `TestOldGone`.
+## Back to live
+Caught again: `tests/gone_test.py`."""
 
     got = _scan_markdown_text("docs/sample.md", doc, tmp_path, go_tests, py_zsh_tests)
     assert got == [
@@ -624,27 +560,22 @@ def _bare_line_ref_findings(rel_doc: str, text: str, root: Path) -> list[str]:
 
 
 def test_tracked_markdown_has_no_bare_line_refs():
-    findings = []
-    for rel in _tracked_markdown(ROOT):
-        doc = ROOT / rel
-        if doc.is_file():
-            findings.extend(_bare_line_ref_findings(rel, doc.read_text(encoding="utf-8"), ROOT))
+    findings = [finding for rel, doc in _tracked_markdown(ROOT)
+                for finding in _bare_line_ref_findings(rel, doc, ROOT)]
     assert not findings, "bare line references found:\n  " + "\n  ".join(findings)
 
 
 def test_bare_line_ref_guard_self_test(tmp_path):
-    doc = "\n".join([
-        "Valid: `cli/run.go`, `runSession`, `127.0.0.1:1`, and [section](cli/run.go#overview).",
-        "Invalid: cli/run.go:12 and cli/run.go:12-34.",
-        "Invalid: `:701` and `:701-714`.",
-        "Invalid: `cli/run.go:12 runSession` and `cli/run.go:461`.",
-        "Invalid: [foo](cli/run.go#L12) and cli/run.go#L12-L34.",
-        "```sh",
-        "Ignored fence: cli/run.go:1 and `:2`.",
-        "```",
-        "## Historical notes",
-        "Ignored history: [foo](cli/run.go#L2) and `cli/run.go:2 runSession`.",
-    ])
+    doc = """Valid: `cli/run.go`, `runSession`, `127.0.0.1:1`, and [section](cli/run.go#overview).
+Invalid: cli/run.go:12 and cli/run.go:12-34.
+Invalid: `:701` and `:701-714`.
+Invalid: `cli/run.go:12 runSession` and `cli/run.go:461`.
+Invalid: [foo](cli/run.go#L12) and cli/run.go#L12-L34.
+```sh
+Ignored fence: cli/run.go:1 and `:2`.
+```
+## Historical notes
+Ignored history: [foo](cli/run.go#L2) and `cli/run.go:2 runSession`."""
     assert _bare_line_ref_findings("docs/sample.md", doc, tmp_path) == [
         f"docs/sample.md:{lineno}: cite a file and symbol instead of `{ref}`"
         for lineno, ref in [
@@ -729,23 +660,13 @@ def _scan_go_references(
 
 
 def test_tracked_markdown_cites_only_existing_go_symbols(tmp_path):
-    raw_go = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.go"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=HANG_TIMEOUT,
-    ).stdout.splitlines()
+    raw_go = _git_files(ROOT, "--cached", "--others", "--exclude-standard", "--", "*.go").stdout.splitlines()
     live_go = sorted({p for p in raw_go if (ROOT / p).is_file()})
     symbols = _index_go_symbols(ROOT, live_go, tmp_path)
     assert symbols.packages, "failed to index live Go symbols"
     live = set().union(*symbols.packages.values())
-    findings = []
-    for rel in _tracked_markdown(ROOT):
-        doc = ROOT / rel
-        if doc.is_file():
-            findings.extend(_scan_go_references(rel, doc.read_text(encoding="utf-8"), symbols, live))
+    findings = [finding for rel, doc in _tracked_markdown(ROOT)
+                for finding in _scan_go_references(rel, doc, symbols, live)]
     assert not findings, "stale Go references found:\n  " + "\n  ".join(findings)
 
 
@@ -767,23 +688,21 @@ func TestLiveGuard() {}
 func testOnlyHelper() {}
 ''', encoding="utf-8")
     symbols = _index_go_symbols(tmp_path, ["util/pkg/symbols.go", "util/pkg/symbols_test.go"], tmp_path)
-    doc = "\n".join([
-        "Live: `normalizeGeminiSignatures`, `UnwireStatusline()`, `util/pkg.UnwireStatusline`,",
-        "`pkg.LiveConstant`, `pkg.LiveVariable`, `pkg.OtherVariable`, `pkg.Statusline`, `pkg.TestLiveGuard`,",
-        "`pkg.sh`, `util/pkg.go`, `pkg.json`.",
-        "Stale: `normalizeSignatures`, `unwireStatusLine`, `pkg.MissingFunc`, `testOnlyHelper`.",
-        "```go",
-        "Ignored code: `pkg.FencedMissing`.",
-        "```",
-        "## Historical notes",
-        "Ignored history: `pkg.OldMissing`.",
-        "## Live again",
-        "Stale call: `pkg.MissingFunc(arg)`.",
-        "Live: `Statusline.UnwireStatusline` (`util/pkg/symbols.go`).",
-        "Live: `(*Statusline).UnwireStatusline()` in `util/pkg/symbols.go`.",
-        "Wrong receiver: `oldStatusline.UnwireStatusline` in `util/pkg/symbols.go`.",
-        "Wrong file: `Statusline.UnwireStatusline` in `util/pkg/symbols_test.go`.",
-    ])
+    doc = """Live: `normalizeGeminiSignatures`, `UnwireStatusline()`, `util/pkg.UnwireStatusline`,
+`pkg.LiveConstant`, `pkg.LiveVariable`, `pkg.OtherVariable`, `pkg.Statusline`, `pkg.TestLiveGuard`,
+`pkg.sh`, `util/pkg.go`, `pkg.json`.
+Stale: `normalizeSignatures`, `unwireStatusLine`, `pkg.MissingFunc`, `testOnlyHelper`.
+```go
+Ignored code: `pkg.FencedMissing`.
+```
+## Historical notes
+Ignored history: `pkg.OldMissing`.
+## Live again
+Stale call: `pkg.MissingFunc(arg)`.
+Live: `Statusline.UnwireStatusline` (`util/pkg/symbols.go`).
+Live: `(*Statusline).UnwireStatusline()` in `util/pkg/symbols.go`.
+Wrong receiver: `oldStatusline.UnwireStatusline` in `util/pkg/symbols.go`.
+Wrong file: `Statusline.UnwireStatusline` in `util/pkg/symbols_test.go`."""
     assert _scan_go_references("sample.md", doc, symbols) == [
         "sample.md:4: missing Go symbol `normalizeSignatures`",
         "sample.md:4: missing Go symbol `unwireStatusLine`",

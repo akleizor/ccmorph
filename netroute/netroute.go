@@ -5,14 +5,59 @@
 package netroute
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"golang.org/x/net/http/httpproxy"
 )
+
+// Transport builds an upstream transport with DefaultTransport tuning and extra CAs.
+func Transport(proxy func(*http.Request) (*url.URL, error)) *http.Transport {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.Proxy = proxy
+	tr.TLSClientConfig = ExtraCAs()
+	return tr
+}
+
+// LocalTransport builds a transport that never uses an upstream proxy.
+func LocalTransport() *http.Transport {
+	return &http.Transport{Proxy: nil}
+}
+
+// NewServer builds an HTTP server with a bounded header read.
+func NewServer(handler http.Handler, readHeaderTimeout time.Duration) *http.Server {
+	if readHeaderTimeout <= 0 {
+		readHeaderTimeout = 10 * time.Second
+	}
+	return &http.Server{Handler: handler, ReadHeaderTimeout: readHeaderTimeout}
+}
+
+// Shutdown gives active handlers a bounded time to finish, falling back to Close.
+func Shutdown(srv *http.Server, timeout time.Duration) error {
+	if srv == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		return errors.Join(err, srv.Close())
+	}
+	return nil
+}
 
 // AnthropicHost is Anthropic's own API host, the only first-party target.
 const AnthropicHost = "api.anthropic.com"

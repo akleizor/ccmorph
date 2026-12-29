@@ -111,20 +111,6 @@ func newRouteMap(profileName, routeIdentity, upstream, key string, usable []Row,
 
 const defaultInstanceShutdownTimeout = 5 * time.Second
 
-func shutdownServer(srv *http.Server, timeout time.Duration) {
-	if srv == nil {
-		return
-	}
-	if timeout <= 0 {
-		timeout = defaultInstanceShutdownTimeout
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		_ = srv.Close()
-	}
-}
-
 func (inst *Instance) bringUpTranslator(env map[string]string, budget *budget.TicketBudget) error {
 	inst.mu.Lock()
 	err := inst.startTranslatorLocked(env, budget)
@@ -161,7 +147,7 @@ func (inst *Instance) startTranslatorLocked(env map[string]string, budget *budge
 		return fmt.Errorf("translator init: %w", err)
 	}
 	inst.translation.handler = tr
-	trSrv := &http.Server{Handler: tr, ReadHeaderTimeout: 10 * time.Second}
+	trSrv := netroute.NewServer(http.Handler(tr), 0)
 	inst.translation.server = trSrv
 	done := make(chan struct{})
 	inst.translation.serveDone = done
@@ -542,7 +528,7 @@ func (inst *Instance) Close() {
 		stopProcesses(p)
 	}
 	if trSrv != nil {
-		shutdownServer(trSrv, timeout)
+		_ = netroute.Shutdown(trSrv, timeout)
 	}
 	if trLn != nil {
 		_ = trLn.Close()

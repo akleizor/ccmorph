@@ -1,13 +1,19 @@
 package netroute
 
 import (
+	"context"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMain(m *testing.M) {
@@ -588,5 +594,91 @@ func TestProxyFromMap(t *testing.T) {
 				t.Fatalf("proxy = %q; want %q", actual, tc.want)
 			}
 		})
+	}
+}
+
+func TestHTTPTransports(t *testing.T) {
+	clearCAEnv(t)
+	pem, ca := generateTestCA(t)
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(path, pem, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NODE_EXTRA_CA_CERTS", path)
+	proxy := urlOf(t, "http://proxy.example:3128")
+	tr := Transport(http.ProxyURL(proxy))
+	if got, err := tr.Proxy(httptest.NewRequest(http.MethodGet, "https://upstream.example", nil)); err != nil || got != proxy {
+		t.Fatalf("external proxy = %v, %v; want %v", got, err, proxy)
+	}
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.RootCAs == nil {
+		t.Fatal("external transport has no extra CA pool")
+	}
+	if _, err := ca.Verify(x509.VerifyOptions{Roots: tr.TLSClientConfig.RootCAs}); err != nil {
+		t.Fatalf("external transport does not trust the extra CA: %v", err)
+	}
+	local := LocalTransport()
+	if local.Proxy != nil || local.TLSClientConfig != nil {
+		t.Fatal("local transport inherited an external proxy or TLS config")
+	}
+}
+
+func TestNewServer(t *testing.T) {
+	handler := http.NotFoundHandler()
+	for _, tc := range []struct {
+		name        string
+		input, want time.Duration
+	}{
+		{"explicit", 2 * time.Second, 2 * time.Second},
+		{"zero", 0, 10 * time.Second},
+		{"negative", -time.Second, 10 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewServer(handler, tc.input)
+			if srv.ReadHeaderTimeout != tc.want {
+				t.Fatalf("read header timeout = %v, want %v", srv.ReadHeaderTimeout, tc.want)
+			}
+			rec := httptest.NewRecorder()
+			srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("handler returned %d, want 404", rec.Code)
+			}
+		})
+	}
+}
+
+func TestShutdown(t *testing.T) {
+	if err := Shutdown(nil, 0); err != nil {
+		t.Fatalf("nil server: %v", err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(started)
+		<-release
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	clientDone := make(chan error, 1)
+	go func() {
+		resp, err := srv.Client().Get(srv.URL)
+		if err == nil {
+			err = resp.Body.Close()
+		}
+		clientDone <- err
+	}()
+	select {
+	case <-started:
+	case err := <-clientDone:
+		t.Fatalf("request exited before reaching the handler: %v", err)
+	}
+	if err := Shutdown(srv.Config, time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("active handler: Shutdown() = %v, want context deadline exceeded", err)
+	}
+	select {
+	case err := <-clientDone:
+		if err == nil {
+			t.Fatal("stalled client succeeded after forced Close fallback")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown did not force-close stalled handler connection on timeout")
 	}
 }

@@ -152,7 +152,7 @@ func ask(ctx context.Context, c Config, key, text string, dst any) error {
 	}
 	client := http.Client{
 		Timeout:       5 * time.Second,
-		Transport:     &http.Transport{Proxy: proxyFn, TLSClientConfig: netroute.ExtraCAs()},
+		Transport:     netroute.Transport(proxyFn),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	defer client.CloseIdleConnections()

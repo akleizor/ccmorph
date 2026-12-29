@@ -35,12 +35,12 @@ func startPaidForwarderOwned(base, proxy, key string, env map[string]string, tb 
 	if err != nil {
 		return "", nil, err
 	}
-	server := &http.Server{Handler: handler, ReadHeaderTimeout: shim.ConnectTimeout(stall)}
+	server := netroute.NewServer(handler, shim.ConnectTimeout(stall))
 	go func() {
 		if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logf("paid forwarder serve failed: %v", err)
 		}
 	}()
 	target, _ := url.Parse(base)
-	return "http://" + ln.Addr().String() + target.EscapedPath(), func() { shutdownServer(server, defaultInstanceShutdownTimeout); _ = ln.Close() }, nil
+	return "http://" + ln.Addr().String() + target.EscapedPath(), func() { _ = netroute.Shutdown(server, defaultInstanceShutdownTimeout); _ = ln.Close() }, nil
 }

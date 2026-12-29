@@ -158,7 +158,7 @@ func exchange(ctx context.Context, url string, header [][2]string, timeout time.
 	for _, h := range header {
 		req.Header.Set(h[0], h[1])
 	}
-	client := &http.Client{Timeout: timeout, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: netroute.ExtraCAs()}}
+	client := &http.Client{Timeout: timeout, Transport: netroute.Transport(http.ProxyFromEnvironment)}
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
