@@ -187,7 +187,7 @@ func TestReachListingPrintsProgressAndGivesUpOnASilentGateway(t *testing.T) {
 	t.Setenv("CCMORPH_REACH_BOUND", "0.8")
 	said := 0
 	start := time.Now()
-	r := ReachListing(srv.URL, "k", "", nil, func() { said++ })
+	r := ReachListing(context.Background(), srv.URL, "k", "", nil, func() { said++ })
 	took := time.Since(start)
 	if said != 1 {
 		t.Fatalf("progress ran %d times, want once", said)
@@ -254,7 +254,7 @@ func TestReachListingDialsAgainWithinItsBoundAfterOneConnectTimeout(t *testing.T
 				}
 				return nil, func() bool { return true }
 			}
-			r := reachListing(closed, "k", "", nil, nil, func() time.Time { return clock })
+			r := reachListing(context.Background(), closed, "k", "", nil, nil, func() time.Time { return clock })
 			if starts != 2 {
 				t.Fatalf("the probe dialed %d times, want the connect timeout answered by a second dial: verdict %+v", starts, r)
 			}
@@ -295,7 +295,7 @@ func TestReachListingSilentThroughBothDialsSpeaksForTheWholeProbe(t *testing.T) 
 		ch <- store.NativeResp{Err: &net.OpError{Op: "dial", Err: os.ErrDeadlineExceeded}, ConnectTimed: true}
 		return ch
 	}
-	r := ReachListing(closed, "k", "", nil, nil)
+	r := ReachListing(context.Background(), closed, "k", "", nil, nil)
 	if dials != 2 {
 		t.Fatalf("the probe dialed %d times, want the connect timeout answered once: verdict %+v", dials, r)
 	}
@@ -370,7 +370,7 @@ func TestReachListingStartsNoDialPastTheProbesDeadline(t *testing.T) {
 		ch <- store.NativeResp{Err: &net.OpError{Op: "dial", Err: os.ErrDeadlineExceeded}, ConnectTimed: true}
 		return ch
 	}
-	r := ReachListing(closed, "k", "", nil, nil)
+	r := ReachListing(context.Background(), closed, "k", "", nil, nil)
 	if dials != 1 {
 		t.Fatalf("the probe dialed %d times, want one: the deadline had passed when the first dial ended", dials)
 	}
@@ -421,7 +421,7 @@ func TestReachListingRetryKeepsTheBudgetASchedulerHeldStartLeft(t *testing.T) {
 				}
 				return nil, func() bool { return true }
 			}
-			r := reachListing(closed, "k", "", nil, nil, func() time.Time { return clock })
+			r := reachListing(context.Background(), closed, "k", "", nil, nil, func() time.Time { return clock })
 			if len(seen) != 2 {
 				t.Fatalf("the probe dialed %d times, want the retry while time remains (verdict %+v)", len(seen), r)
 			}
@@ -445,7 +445,7 @@ func TestReachListingRetryKeepsTheBudgetASchedulerHeldStartLeft(t *testing.T) {
 func TestReachListingCountsCapturedHeadersAsAnAnswerWhicheverTimeoutEndsCurl(t *testing.T) {
 	noProxy(t)
 	srv := hangingServer(t)
-	if r := ReachListing(srv.URL, "k", "", nil, nil); r != (Reach{}) {
+	if r := ReachListing(context.Background(), srv.URL, "k", "", nil, nil); r != (Reach{}) {
 		t.Fatalf("got %+v, want nothing to say: the gateway had answered with its status line before the body stalled", r)
 	}
 }
@@ -502,7 +502,7 @@ func TestReachListingDoesNotBlameAGatewayForAStarvedStart(t *testing.T) {
 					return forward, cancel
 				}
 				time.Sleep(c.preempt)
-				r := ReachListing(srv.URL, "k", "", nil, nil)
+				r := ReachListing(context.Background(), srv.URL, "k", "", nil, nil)
 				took := time.Since(start)
 				if len(deliveries) != 1 {
 					t.Fatalf("the probe armed %d stops, want one for the silent dial", len(deliveries))
@@ -557,7 +557,7 @@ func TestReachListingKeepsTheCallsDeadlineForASilentGatewayBehindASlowStart(t *t
 		return ch
 	}
 	_ = saved
-	r := ReachListing(srv.URL, "k", "", nil, nil)
+	r := ReachListing(context.Background(), srv.URL, "k", "", nil, nil)
 	took := time.Since(start)
 	deadline := enteredAt + stopAt
 	limit := deadline
@@ -594,7 +594,7 @@ func TestReachListingNamesAnInstantFailureWithoutProgress(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			holdReachTimers(t)
 			said := 0
-			r := ReachListing(c.base, "k", "", nil, func() { said++ })
+			r := ReachListing(context.Background(), c.base, "k", "", nil, func() { said++ })
 			if said != 0 || r.Waited || r.Why != c.want {
 				t.Fatalf("got %+v with %d progress lines, want %q at once", r, said, c.want)
 			}
@@ -623,7 +623,7 @@ func TestReachListingStepsAsideForAnAnswer(t *testing.T) {
 				io.WriteString(w, c.body)
 			}))
 			t.Cleanup(srv.Close)
-			if r := ReachListing(srv.URL, "k", "", nil, nil); r != (Reach{}) {
+			if r := ReachListing(context.Background(), srv.URL, "k", "", nil, nil); r != (Reach{}) {
 				t.Fatalf("got %+v, want nothing to say", r)
 			}
 		})
@@ -651,7 +651,7 @@ func TestReachListingAsksWithDoctorsBoundsAndKeepsTheKeyOffArgv(t *testing.T) {
 	if len(seen) != 0 {
 		t.Fatalf("ProbeListing must not go through the reach seam")
 	}
-	ReachListing(closed, "sk-reach-260", "", []string{"HTTPS_PROXY"}, nil)
+	ReachListing(context.Background(), closed, "sk-reach-260", "", []string{"HTTPS_PROXY"}, nil)
 	if len(seen) != 1 {
 		t.Fatalf("the reach probe ran %d dials, want one", len(seen))
 	}
@@ -730,7 +730,7 @@ func TestReachListingTakesTheProfilesProxyRoute(t *testing.T) {
 			if c.useVia {
 				via = p.URL
 			}
-			ReachListing(c.base, "k", via, nil, nil)
+			ReachListing(context.Background(), c.base, "k", via, nil, nil)
 			if got := p.Hits() > 0; got != c.wantProxied {
 				t.Fatalf("proxy hits %d, want proxied=%v", p.Hits(), c.wantProxied)
 			}
@@ -754,7 +754,7 @@ func TestReachListingTakesTheProfilesProxyRoute(t *testing.T) {
 	t.Run("a refused profile proxy is no answer about the gateway", func(t *testing.T) {
 		noProxy(t)
 		closedProxy := closedLoopbackURL(t)
-		r := ReachListing("http://10.0.0.5:8080", "k", closedProxy, nil, nil)
+		r := ReachListing(context.Background(), "http://10.0.0.5:8080", "k", closedProxy, nil, nil)
 		if !strings.HasPrefix(r.Why, "no answer from 10.0.0.5 port 8080") {
 			t.Fatalf("through the profile's proxy: verdict %+v, want a no-answer naming the gateway", r)
 		}
@@ -840,7 +840,7 @@ func TestWhyUnreachableReadsEveryCurlWording(t *testing.T) {
 	}
 	// A non-strict probe through the same proxy sees no gateway answer.
 	t.Setenv("HTTPS_PROXY", proxy.URL)
-	r := ReachListing("https://gateway.invalid", "k", "", nil, nil)
+	r := ReachListing(context.Background(), "https://gateway.invalid", "k", "", nil, nil)
 	if !strings.HasPrefix(r.Why, "no answer from gateway.invalid port 443") && r.Why != "" {
 		t.Fatalf("a refused proxy door: %+v", r)
 	}
@@ -888,7 +888,7 @@ func TestReachListingReturnsWithinDoctorsBoundWhenCurlIgnoresItsOwn(t *testing.T
 	start := time.Now()
 	var progressAt time.Duration
 	said := 0
-	r := ReachListing(srv.URL, "k", "", nil, func() { said++; progressAt = time.Since(start) })
+	r := ReachListing(context.Background(), srv.URL, "k", "", nil, func() { said++; progressAt = time.Since(start) })
 	took := time.Since(start)
 	if said != 1 || progressAt < 900*time.Millisecond || progressAt > 2*time.Second {
 		t.Fatalf("progress ran %d time(s), at %v of %v; want once, between 0.9 s and 2 s", said, progressAt, took)
@@ -910,7 +910,7 @@ func TestReachListingReturnsBeforeAShortenedBound(t *testing.T) {
 	t.Setenv("CCMORPH_REACH_PROGRESS", "0.2")
 	t.Setenv("CCMORPH_REACH_BOUND", "1")
 	start := time.Now()
-	r := ReachListing(srv.URL, "k", "", nil, nil)
+	r := ReachListing(context.Background(), srv.URL, "k", "", nil, nil)
 	if took, limit := time.Since(start), time.Second+reachGrace; took > limit || !r.Waited {
 		t.Fatalf("returned after %v with %+v, want a waited verdict within the 1 s bound plus the %v grace", took, r, reachGrace)
 	}
@@ -945,7 +945,7 @@ func TestReachListingWithRealCurlCountsAnyResponseAsAnAnswer(t *testing.T) {
 				<-r.Context().Done()
 			}))
 			defer srv.Close()
-			r := ReachListing(srv.URL, "k", "", nil, nil)
+			r := ReachListing(context.Background(), srv.URL, "k", "", nil, nil)
 			if c.answered && r != (Reach{}) {
 				t.Fatalf("got %+v, want nothing to say about a gateway that answered", r)
 			}
@@ -993,7 +993,7 @@ func TestReachListingCountsAListingCutShortAsAnAnswer(t *testing.T) {
 		}()
 		return fire, func() bool { close(quit); return true }
 	}
-	r := ReachListing(srv.URL, "k", "", nil, nil)
+	r := ReachListing(context.Background(), srv.URL, "k", "", nil, nil)
 	if stops != 1 {
 		t.Fatalf("the probe asked for %d stops, want one: verdict %+v", stops, r)
 	}
@@ -1022,7 +1022,7 @@ func TestReachListingKeepsAnAnswerThatArrivedBeforeTheStop(t *testing.T) {
 		}()
 		return fire, func() bool { return true }
 	}
-	if r := ReachListing(srv.URL, "k", "", nil, nil); r != (Reach{}) {
+	if r := ReachListing(context.Background(), srv.URL, "k", "", nil, nil); r != (Reach{}) {
 		t.Fatalf("got %+v, want nothing to say about a command that answered before the stop", r)
 	}
 }
@@ -1461,7 +1461,7 @@ func TestReachProbesBypassAmbientProxyForLoopback(t *testing.T) {
 
 	t.Run("plain ReachListing", func(t *testing.T) {
 		proxyHits.Store(0)
-		if r := ReachListing(bridge.URL, "profile-canary-key", "", nil, nil); r != (Reach{}) {
+		if r := ReachListing(context.Background(), bridge.URL, "profile-canary-key", "", nil, nil); r != (Reach{}) {
 			t.Fatalf("ReachListing against loopback bridge under hostile ambient proxy = %+v, want empty (answered)", r)
 		}
 		if hits := proxyHits.Load(); hits != 0 {
@@ -1506,4 +1506,46 @@ func TestReachProbesBypassAmbientProxyForLoopback(t *testing.T) {
 			t.Fatalf("proxied strict status = %+v, want a CONNECT tunnel attempt", v)
 		}
 	})
+}
+
+func TestReachListingCancelsOnContext(t *testing.T) {
+	t.Setenv("CCMORPH_REACH_BOUND", "10")
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan Reach, 1)
+	go func() {
+		done <- ReachListing(ctx, srv.URL, "k", "", nil, nil)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ReachListing did not reach server")
+	}
+	cancel()
+
+	select {
+	case r := <-done:
+		if r != (Reach{}) {
+			t.Fatalf("ReachListing after cancel = %+v, want empty Reach", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReachListing did not abort promptly on context cancel")
+	}
 }

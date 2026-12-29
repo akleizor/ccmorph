@@ -270,13 +270,14 @@ func (flow *adapterSession) adapterStart(name, model string) bool {
 		flow.env.err("profile '" + name + "' needs an adapter but " + bin + " is not executable")
 		return false
 	}
+	ctx := flow.prepCtx()
 	if flow.adapter.ticket != nil {
 		// A guarded launch (issue #1285) gets its own adapter, tailed to this
 		// process and registered nowhere: a shared listener serves its profile
 		// without a guard, and two guarded launches of one profile cannot
 		// share one allowance or one listener. The knobs travel to it in the
 		// inherited environment, where its shim parses them.
-		pid, port, stop, ok := ops.GuardedAdapter(bin, name, model, logOrNull(flow.env), flow.adapter.ticket, os.Stderr)
+		pid, port, stop, ok := ops.GuardedAdapter(ctx, bin, name, model, logOrNull(flow.env), flow.adapter.ticket, os.Stderr)
 		if !ok {
 			return false
 		}
@@ -289,8 +290,11 @@ func (flow *adapterSession) adapterStart(name, model string) bool {
 	if pid <= 0 {
 		pid = os.Getpid()
 	}
-	lease, ok := daemonclient.AcquireDaemonLease(bin, Version, flow.env.dir, flow.env.profileDirs, name, model, "session", pid, os.Stderr)
+	lease, ok := daemonclient.AcquireDaemonLeaseContext(ctx, bin, Version, flow.env.dir, flow.env.profileDirs, name, model, "session", pid, os.Stderr)
 	if !ok {
+		if ctx.Err() != nil {
+			return false
+		}
 		if !lease.Refused {
 			if why := flow.routeRefusal(name); why != "" {
 				fmt.Fprintln(os.Stderr, "  "+why+".")

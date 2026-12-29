@@ -6,6 +6,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -90,6 +91,9 @@ func newAdapterSession(env *runtimeEnv) *adapterSession {
 }
 
 func bindSession(env *runtimeEnv, mu *sync.Mutex, adapter *adapterState, provider *providerState, run *sessionRunState, proxyState *proxyState) *sessionState {
+	if adapter.ctx == nil {
+		adapter.ctx, adapter.cancel = context.WithCancel(context.Background())
+	}
 	routes := &adapterSession{env: env, mu: mu, adapter: adapter, provider: provider}
 	proxy := &proxySession{env: env, routes: routes, state: proxyState}
 	return &sessionState{env: env, mu: mu, routes: routes, proxy: proxy, run: run, stopGate: make(chan struct{}, 1)}
@@ -125,6 +129,27 @@ type adapterState struct {
 	// and its allowance belongs to whoever started it.
 	ticket   *budget.TicketBudget
 	listings map[string]string // endpoint answers scoped to the launch pass
+	ctx      context.Context
+	cancel   context.CancelFunc
+}
+
+func (a *adapterSession) prepCtx() context.Context {
+	a.mu.Lock()
+	ctx := a.adapter.ctx
+	a.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func (a *adapterSession) cancelPrep() {
+	a.mu.Lock()
+	cancel := a.adapter.cancel
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 type providerState struct {
@@ -191,6 +216,7 @@ func (l *launchController) launchMain(args []string) int {
 			os.Unsetenv(k)
 		}
 	}
+	defer l.session.routes.cancelPrep()
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	stopSigs := make(chan struct{})
@@ -211,6 +237,9 @@ func (l *launchController) launchMain(args []string) int {
 	}()
 	select {
 	case rc := <-done:
+		if l.session.routes.prepCtx().Err() != nil {
+			return <-sigExit
+		}
 		return rc
 	case rc := <-sigExit:
 		return rc
@@ -240,7 +269,7 @@ func (l *launchController) runLaunchMain(args []string, ticket *budget.TicketBud
 			// the shell with the conversation on the profile it came from (#286).
 			// Claude Code prints its own way back when it ran at all, so this is
 			// only for the switch that never started.
-			if from != "" && relaySession != "" && rc != 0 && !l.session.run.ranClaude {
+			if from != "" && relaySession != "" && rc != 0 && !l.session.run.ranClaude && l.session.routes.prepCtx().Err() == nil {
 				l.env.err("the switch to '" + profileName + "' did not finish; the conversation is still on '" + from + "'.")
 				fmt.Fprintf(os.Stderr, "  Resume it there: ccmorph run %s --resume %s\n", from, relaySession)
 			}
@@ -419,9 +448,10 @@ func (l *runtimeEnv) theme() {
 	l.colors.accent, l.colors.yellow, l.colors.red, l.colors.cyan = ui.RGB("d77757"), ui.RGB("ffc107"), ui.RGB("ff6b80"), ui.RGB("b1b9f9")
 }
 
-// signals is _ccm_launch's traps and _ccm_fork_forward's: INT and QUIT belong to
-// Claude Code (it shares the terminal's process group), TERM and HUP are handed to
-// it while it runs, and otherwise stop the helpers and end this launch by them.
+// signals is _ccm_launch's traps and _ccm_fork_forward's: while Claude Code
+// runs it owns INT and QUIT (it shares the terminal's process group) and TERM
+// and HUP are forwarded to it; before Claude Code starts, all four signals
+// cancel in-flight pre-launch waits, stop helpers, and end this launch.
 func (l *sessionState) signals(ch chan os.Signal, stop <-chan struct{}, sigExit chan<- int) {
 	for {
 		var s os.Signal
@@ -431,18 +461,20 @@ func (l *sessionState) signals(ch chan os.Signal, stop <-chan struct{}, sigExit 
 		case s = <-ch:
 		}
 		sig := s.(syscall.Signal)
-		if sig == syscall.SIGINT || sig == syscall.SIGQUIT {
-			continue
-		}
 		l.mu.Lock()
 		child := l.run.child
 		if child != nil {
+			if sig == syscall.SIGINT || sig == syscall.SIGQUIT {
+				l.mu.Unlock()
+				continue
+			}
 			l.run.forwarded = int(sig)
 			l.mu.Unlock()
 			child.Signal(sig)
 			continue
 		}
 		l.mu.Unlock()
+		l.routes.cancelPrep()
 		l.stopHelpers()
 		signal.Reset(sig)
 		syscall.Kill(os.Getpid(), sig)

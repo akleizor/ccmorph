@@ -1,11 +1,13 @@
 package rc
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"syscall"
+	"time"
 )
 
 type wordSeqRecord struct {
@@ -24,8 +26,7 @@ func wordPaths(path string) (lockPath, seqPath string, err error) {
 	return parent.join("." + base + ".lock").String(), parent.join("." + base + ".seq").String(), nil
 }
 
-// flockEx acquires an exclusive advisory flock, retrying on EINTR (#2017).
-func flockEx(f *os.File) error {
+func flockExBlocking(f *os.File) error {
 	for {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
 		if !errors.Is(err, syscall.EINTR) {
@@ -34,7 +35,46 @@ func flockEx(f *os.File) error {
 	}
 }
 
-func openFlock(lockPath string) (*os.File, error) {
+func flockContended(err error) bool {
+	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+}
+
+// flockEx acquires an exclusive advisory flock, retrying on EINTR (#2017) and
+// polling non-blockingly when ctx is cancellable so SIGINT/SIGTERM aborts a
+// contested lock wait promptly instead of hanging until the holder exits.
+func flockEx(ctx context.Context, f *os.File) error {
+	if ctx == nil || ctx.Done() == nil {
+		return flockExBlocking(f)
+	}
+	var tick *time.Ticker
+	defer func() {
+		if tick != nil {
+			tick.Stop()
+		}
+	}()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err == nil || !flockContended(err) {
+			return err
+		}
+		if tick == nil {
+			tick = time.NewTicker(10 * time.Millisecond)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
+}
+
+func openFlock(ctx context.Context, lockPath string) (*os.File, error) {
 	parent, _, ok := splitLogicalFile(lockPath)
 	if !ok {
 		return nil, fmt.Errorf("rc: invalid lock path %q", lockPath)
@@ -46,7 +86,7 @@ func openFlock(lockPath string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := flockEx(f); err != nil {
+	if err := flockEx(ctx, f); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
@@ -62,12 +102,12 @@ func releaseFlock(f *os.File) error {
 	return cerr
 }
 
-func withWordLock(path string, fn func(seqPath string) error) error {
+func withWordLock(ctx context.Context, path string, fn func(seqPath string) error) error {
 	lockPath, seqPath, err := wordPaths(path)
 	if err != nil {
 		return err
 	}
-	f, err := openFlock(lockPath)
+	f, err := openFlock(ctx, lockPath)
 	if err != nil {
 		return err
 	}
@@ -100,9 +140,9 @@ func writeWordSeq(seqPath string, next, landed int) error {
 // TakeTicket reserves the caller's sequence number for path's switch file when
 // a shared switch begins (#595). A later switch that finishes first records its
 // higher ticket as landed so an earlier, slower switch cannot overwrite it.
-func TakeTicket(path string) (int, error) {
+func TakeTicket(ctx context.Context, path string) (int, error) {
 	var ticket int
-	err := withWordLock(path, func(seqPath string) error {
+	err := withWordLock(ctx, path, func(seqPath string) error {
 		nxt, landed := readWordSeq(seqPath)
 		if err := writeWordSeq(seqPath, nxt+1, landed); err != nil {
 			return err
@@ -115,9 +155,9 @@ func TakeTicket(path string) (int, error) {
 
 // Overtaken reports whether a switch that started after ticket has already
 // landed its word in path.
-func Overtaken(ticket int, path string) (bool, error) {
+func Overtaken(ctx context.Context, ticket int, path string) (bool, error) {
 	var yes bool
-	err := withWordLock(path, func(seqPath string) error {
+	err := withWordLock(ctx, path, func(seqPath string) error {
 		_, landed := readWordSeq(seqPath)
 		yes = landed > ticket
 		return nil
@@ -128,9 +168,9 @@ func Overtaken(ticket int, path string) (bool, error) {
 // LandWord atomically writes word to path unless a later ticket (> ticket) has
 // already landed. When overtaken, path is left untouched and (false, nil) is
 // returned.
-func LandWord(word string, ticket int, path string) (bool, error) {
+func LandWord(ctx context.Context, word string, ticket int, path string) (bool, error) {
 	var landedNow bool
-	err := withWordLock(path, func(seqPath string) error {
+	err := withWordLock(ctx, path, func(seqPath string) error {
 		nxt, landed := readWordSeq(seqPath)
 		if landed > ticket {
 			return nil
@@ -152,23 +192,23 @@ func LandWord(word string, ticket int, path string) (bool, error) {
 
 // Land writes a shared word by ticket (LandWord) when ticket is non-nil, or
 // directly writes a per-session word (WriteInference) when ticket is nil.
-func Land(word string, ticket *int, path string) (bool, error) {
+func Land(ctx context.Context, word string, ticket *int, path string) (bool, error) {
 	if ticket == nil {
 		if err := WriteInference(word, path); err != nil {
 			return false, err
 		}
 		return true, nil
 	}
-	return LandWord(word, *ticket, path)
+	return LandWord(ctx, word, *ticket, path)
 }
 
 // SwitchLock acquires the bridge-wide .switch.lock held across handoff
 // publication, proxy acknowledgement, and word landing (#595).
-func SwitchLock(bridge string) (func() error, error) {
+func SwitchLock(ctx context.Context, bridge string) (func() error, error) {
 	if bridge == "" {
 		return nil, errors.New("rc: empty bridge directory")
 	}
-	f, err := openFlock(SwitchLockPath(bridge))
+	f, err := openFlock(ctx, SwitchLockPath(bridge))
 	if err != nil {
 		return nil, err
 	}

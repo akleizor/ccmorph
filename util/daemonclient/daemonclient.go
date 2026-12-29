@@ -761,16 +761,11 @@ func readLeaseResponse(resp *http.Response, tr *http.Transport, cancel context.C
 	return leaseAttempt{lease: lease, ok: true}
 }
 
-// AcquireDaemonLease acquires a gateway route lease from the single daemon,
-// spawning it when necessary. The returned lease stays alive until Close is
-// called or the daemon's stream ends (Dead/Lost).
-func AcquireDaemonLease(core, coreVersion, stateDir, profileDirs, profileName, model, role string, launcherPID int, errw io.Writer) (*DaemonLease, bool) {
-	return AcquireDaemonLeaseContext(context.Background(), core, coreVersion, stateDir, profileDirs, profileName, model, role, launcherPID, errw)
-}
-
-// AcquireDaemonLeaseContext is AcquireDaemonLease with cancellation for any
-// startup lock, daemon readiness wait, HTTP lease dial/headers wait, or retry
-// backoff before the lease is established.
+// AcquireDaemonLeaseContext acquires a gateway route lease from the single
+// daemon, spawning it when necessary, and honours ctx cancellation across any
+// startup lock, daemon readiness wait, drain request, HTTP lease dial/headers
+// wait, or retry backoff before the lease is established. The returned lease
+// stays alive until Close is called or the daemon's stream ends (Dead/Lost).
 func AcquireDaemonLeaseContext(ctx context.Context, core, coreVersion, stateDir, profileDirs, profileName, model, role string, launcherPID int, errw io.Writer) (*DaemonLease, bool) {
 	if ctx == nil {
 		ctx = context.Background()

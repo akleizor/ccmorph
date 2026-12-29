@@ -78,11 +78,11 @@ func TestDaemonSharesInstanceAcrossLeasesAndTracksOnlySessions(t *testing.T) {
 	}
 	defer ds.Close()
 
-	l1, ok := daemonclient.AcquireDaemonLease("", "", state, profiles, "gw", "m1", "session", 11111, io.Discard)
+	l1, ok := daemonclient.AcquireDaemonLeaseContext(context.Background(), "", "", state, profiles, "gw", "m1", "session", 11111, io.Discard)
 	if !ok || l1.Port != "41234" {
 		t.Fatalf("session lease failed: ok=%v port=%q", ok, l1.Port)
 	}
-	l2, ok := daemonclient.AcquireDaemonLease("", "", state, profiles, "gw", "m2", "subagent", 22222, io.Discard)
+	l2, ok := daemonclient.AcquireDaemonLeaseContext(context.Background(), "", "", state, profiles, "gw", "m2", "subagent", 22222, io.Discard)
 	if !ok || l2.Port != "41234" {
 		t.Fatalf("subagent lease failed: ok=%v port=%q", ok, l2.Port)
 	}
@@ -137,7 +137,7 @@ func TestDaemonConfChangeStartsFreshInstanceAndDrainsOld(t *testing.T) {
 	}
 	defer ds.Close()
 
-	l1, ok := daemonclient.AcquireDaemonLease("", "", state, profiles, "gw", "m1", "session", 101, io.Discard)
+	l1, ok := daemonclient.AcquireDaemonLeaseContext(context.Background(), "", "", state, profiles, "gw", "m1", "session", 101, io.Discard)
 	if !ok || l1.Port != "42001" {
 		t.Fatalf("l1 = ok:%v port:%q", ok, l1.Port)
 	}
@@ -148,7 +148,7 @@ func TestDaemonConfChangeStartsFreshInstanceAndDrainsOld(t *testing.T) {
 	future := time.Now().Add(2 * time.Second)
 	_ = os.Chtimes(conf, future, future)
 
-	l2, ok := daemonclient.AcquireDaemonLease("", "", state, profiles, "gw", "m1", "session", 102, io.Discard)
+	l2, ok := daemonclient.AcquireDaemonLeaseContext(context.Background(), "", "", state, profiles, "gw", "m1", "session", 102, io.Discard)
 	if !ok || l2.Port != "42002" {
 		t.Fatalf("l2 after conf change = ok:%v port:%q, want 42002", ok, l2.Port)
 	}
@@ -170,7 +170,7 @@ func TestDaemonDrainHandsOverSocketWhileKeepingActiveLease(t *testing.T) {
 	}
 	defer ds1.Close()
 
-	l1, ok := daemonclient.AcquireDaemonLease("", "", state, profiles, "gw", "m1", "session", 301, io.Discard)
+	l1, ok := daemonclient.AcquireDaemonLeaseContext(context.Background(), "", "", state, profiles, "gw", "m1", "session", 301, io.Discard)
 	if !ok || l1.Port != "43001" {
 		t.Fatalf("l1 = ok:%v port:%q", ok, l1.Port)
 	}
@@ -193,7 +193,7 @@ func TestDaemonDrainHandsOverSocketWhileKeepingActiveLease(t *testing.T) {
 	}
 	defer ds2.Close()
 
-	l2, ok := daemonclient.AcquireDaemonLease("", "", state, profiles, "gw", "m1", "session", 302, io.Discard)
+	l2, ok := daemonclient.AcquireDaemonLeaseContext(context.Background(), "", "", state, profiles, "gw", "m1", "session", 302, io.Discard)
 	if !ok || l2.Port != "43002" {
 		t.Fatalf("l2 on ds2 = ok:%v port:%q, want 43002", ok, l2.Port)
 	}
@@ -232,7 +232,7 @@ func TestDaemonHandoverDoesNotUnlinkReplacementSocket(t *testing.T) {
 			var l1 *daemonclient.DaemonLease
 			if action == "drain" {
 				var ok bool
-				l1, ok = daemonclient.AcquireDaemonLease("", "", state, profiles, "gw", "m1", "session", 301, io.Discard)
+				l1, ok = daemonclient.AcquireDaemonLeaseContext(context.Background(), "", "", state, profiles, "gw", "m1", "session", 301, io.Discard)
 				if !ok || l1.Port != "43001" {
 					t.Fatalf("l1 = ok:%v port:%q", ok, l1.Port)
 				}
@@ -264,7 +264,7 @@ func TestDaemonHandoverDoesNotUnlinkReplacementSocket(t *testing.T) {
 			if _, err := daemonclient.ProbeDaemonHealth(ds2.control.sockPath); err != nil {
 				t.Fatalf("replacement daemon unhealthy after old %s: %v", action, err)
 			}
-			l2, ok := daemonclient.AcquireDaemonLease("", "", state, profiles, "gw", "m1", "session", 302, io.Discard)
+			l2, ok := daemonclient.AcquireDaemonLeaseContext(context.Background(), "", "", state, profiles, "gw", "m1", "session", 302, io.Discard)
 			if !ok || l2.Port != "43002" {
 				t.Fatalf("l2 on ds2 after old %s = ok:%v port:%q, want 43002", action, ok, l2.Port)
 			}
@@ -300,7 +300,7 @@ func TestDaemonAutoIdleExitsWhenZeroLeases(t *testing.T) {
 	}
 	defer ds.Close()
 
-	lease, ok := daemonclient.AcquireDaemonLease("", "", state, profiles, "gw", "m1", "session", 401, io.Discard)
+	lease, ok := daemonclient.AcquireDaemonLeaseContext(context.Background(), "", "", state, profiles, "gw", "m1", "session", 401, io.Discard)
 	if !ok {
 		t.Fatal("AcquireDaemonLease failed")
 	}
@@ -833,7 +833,7 @@ func TestAutoDaemonWithNoLeaseExits(t *testing.T) {
 		}
 		defer ds.Close()
 
-		lease, ok := daemonclient.AcquireDaemonLease("", "", state, profiles, "missing-prof", "m1", "session", 701, io.Discard)
+		lease, ok := daemonclient.AcquireDaemonLeaseContext(context.Background(), "", "", state, profiles, "missing-prof", "m1", "session", 701, io.Discard)
 		if ok {
 			lease.Close()
 			t.Fatal("expected missing profile lease acquire to fail")
@@ -1013,7 +1013,7 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 				defer wg.Done()
 				time.Sleep(time.Duration(idx*8) * time.Millisecond)
 				var errBuf bytes.Buffer
-				lease, ok := daemonclient.AcquireDaemonLease(helperCore, testCoreVersion, state, profiles, "gw", "m1", "session", 900+idx, &errBuf)
+				lease, ok := daemonclient.AcquireDaemonLeaseContext(context.Background(), helperCore, testCoreVersion, state, profiles, "gw", "m1", "session", 900+idx, &errBuf)
 				if !ok {
 					errCh <- fmt.Sprintf("worker %d AcquireDaemonLease failed: %q", idx, errBuf.String())
 					return
@@ -1460,7 +1460,7 @@ func TestDaemonHandlersValidationAndEvict(t *testing.T) {
 		t.Fatal("expected invalid profile name error")
 	}
 	// Refusal error surfaces refused=true in /lease NDJSON.
-	lease, ok := daemonclient.AcquireDaemonLease("", "", state, profiles, "gw", "refused-model", "session", 555, io.Discard)
+	lease, ok := daemonclient.AcquireDaemonLeaseContext(context.Background(), "", "", state, profiles, "gw", "refused-model", "session", 555, io.Discard)
 	if ok || !lease.Refused {
 		t.Fatalf("expected refused lease, got ok=%v refused=%v", ok, lease.Refused)
 	}

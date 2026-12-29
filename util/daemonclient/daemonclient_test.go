@@ -270,7 +270,7 @@ func TestDaemonAcquireLeaseNativeAndFailureCases(t *testing.T) {
 		})
 		defer stop()
 
-		lease, ok := AcquireDaemonLease("", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 10, nil)
+		lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 10, nil)
 		if !ok || !lease.Native || lease.PID != 1234 {
 			t.Fatalf("native lease=(%+v, %v)", lease, ok)
 		}
@@ -286,7 +286,7 @@ func TestDaemonAcquireLeaseNativeAndFailureCases(t *testing.T) {
 		defer stop()
 
 		var errBuf bytes.Buffer
-		lease, ok := AcquireDaemonLease("", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 11, &errBuf)
+		lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 11, &errBuf)
 		if ok || !lease.Refused || !strings.Contains(errBuf.String(), "ccmorph: model unsupported") {
 			t.Fatalf("refused=(%+v, %v) err=%q", lease, ok, errBuf.String())
 		}
@@ -301,7 +301,7 @@ func TestDaemonAcquireLeaseNativeAndFailureCases(t *testing.T) {
 		defer stop()
 
 		var errBuf bytes.Buffer
-		lease, ok := AcquireDaemonLease("", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 12, &errBuf)
+		lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 12, &errBuf)
 		if ok || lease.Refused || !strings.Contains(errBuf.String(), "adapter did not start.") {
 			t.Fatalf("not-ok=(%+v, %v) err=%q", lease, ok, errBuf.String())
 		}
@@ -315,7 +315,7 @@ func TestDaemonAcquireLeaseNativeAndFailureCases(t *testing.T) {
 		defer stop()
 
 		var errBuf bytes.Buffer
-		_, ok := AcquireDaemonLease("", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 13, &errBuf)
+		_, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 13, &errBuf)
 		if ok || !strings.Contains(errBuf.String(), "invalid daemon response") {
 			t.Fatalf("invalid json ok=%v err=%q", ok, errBuf.String())
 		}
@@ -337,7 +337,7 @@ func TestDaemonAcquireLeaseNativeAndFailureCases(t *testing.T) {
 		})
 		defer stop()
 
-		lease, ok := AcquireDaemonLease("", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 14, nil)
+		lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 14, nil)
 		if !ok || lease.Port != "45678" {
 			t.Fatalf("ndjson draining retry=(%+v, %v)", lease, ok)
 		}
@@ -359,7 +359,7 @@ func TestDaemonAcquireLeaseNativeAndFailureCases(t *testing.T) {
 		})
 		defer stop()
 
-		lease, ok := AcquireDaemonLease("", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 15, nil)
+		lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 15, nil)
 		if !ok || lease.Port != "45679" {
 			t.Fatalf("eof retry=(%+v, %v)", lease, ok)
 		}
@@ -385,7 +385,7 @@ func TestDaemonAcquireLeaseSlowStartProgress(t *testing.T) {
 	defer stop()
 
 	var errBuf bytes.Buffer
-	lease, ok := AcquireDaemonLease("", "", state, filepath.Join(state, "profiles"), "gw", "claude-sonnet-5-5[1m]", "session", 16, &errBuf)
+	lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, filepath.Join(state, "profiles"), "gw", "claude-sonnet-5-5[1m]", "session", 16, &errBuf)
 	if !ok {
 		t.Fatalf("slow-start AcquireDaemonLease failed: %q", errBuf.String())
 	}
@@ -470,7 +470,7 @@ func TestEnsureDaemonRunningSupervisedRestartAndStaleDrain(t *testing.T) {
 	t.Run("acquire_fails_when_ensure_daemon_fails", func(t *testing.T) {
 		state := t.TempDir()
 		var errBuf bytes.Buffer
-		_, ok := AcquireDaemonLease(filepath.Join(t.TempDir(), "missing-core"), "", state, filepath.Join(state, "profiles"), "gw", "", "session", 17, &errBuf)
+		_, ok := AcquireDaemonLeaseContext(context.Background(), filepath.Join(t.TempDir(), "missing-core"), "", state, filepath.Join(state, "profiles"), "gw", "", "session", 17, &errBuf)
 		if ok || !strings.Contains(errBuf.String(), "ccmorph: 'gw':") {
 			t.Fatalf("expected AcquireDaemonLease failure message, got ok=%v err=%q", ok, errBuf.String())
 		}
@@ -504,7 +504,7 @@ func TestDaemonAcquireLeaseRetriesOn503Draining(t *testing.T) {
 	defer stop()
 
 	var errBuf bytes.Buffer
-	lease, ok := AcquireDaemonLease("", "", state, profiles, "gw", "m1", "session", 9001, &errBuf)
+	lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, profiles, "gw", "m1", "session", 9001, &errBuf)
 	if !ok {
 		t.Fatalf("AcquireDaemonLease failed after draining retries: err=%q", errBuf.String())
 	}
@@ -535,7 +535,7 @@ func TestDaemonAcquireLeaseStopsAfterBoundedDrainingRetries(t *testing.T) {
 	defer stop()
 
 	var errBuf bytes.Buffer
-	lease, ok := AcquireDaemonLease("", "", state, profiles, "gw", "m1", "session", 9002, &errBuf)
+	lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, profiles, "gw", "m1", "session", 9002, &errBuf)
 	if ok {
 		lease.Close()
 		t.Fatal("expected AcquireDaemonLease to fail when daemon keeps draining")

@@ -408,3 +408,46 @@ func TestOwnEdgeAndBuildHandoffCancelBlockedLease(t *testing.T) {
 		}
 	})
 }
+
+func TestSweepOrphansAndCommitSwitchCancelOnHeldSwitchLock(t *testing.T) {
+	s := shortLauncherSession(t)
+	unlock, err := SwitchLock(context.Background(), s.bridge)
+	if err != nil {
+		t.Fatalf("SwitchLock holder: %v", err)
+	}
+	defer unlock()
+
+	t.Run("sweepOrphans", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- s.sweepOrphans(ctx) }()
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("sweepOrphans err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("sweepOrphans did not abort when .switch.lock was held")
+		}
+	})
+
+	t.Run("commitSwitch", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- s.commitSwitch(ctx, LauncherArgs{Route: "acct"}, "acct", InferencePath(s.bridge), "account", nil, nil, switchHandoffs{})
+		}()
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("commitSwitch err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("commitSwitch did not abort when .switch.lock was held")
+		}
+	})
+}

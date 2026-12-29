@@ -288,7 +288,7 @@ func TestPrepareCmdTimeoutRefusesActivationAndLaunch(t *testing.T) {
 
 		asked := 0
 		savedReach := reachListing
-		reachListing = func(base, key, via string, strip []string, progress func()) ops.Reach {
+		reachListing = func(ctx context.Context, base, key, via string, strip []string, progress func()) ops.Reach {
 			asked++
 			return ops.Reach{Why: "no answer", Waited: true}
 		}

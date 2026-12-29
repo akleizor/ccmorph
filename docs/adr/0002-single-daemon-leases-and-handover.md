@@ -29,12 +29,13 @@ suites exercise the real `daemon.sock` protocol via `tests/fake_daemon.py`.
 
 ### Lease lifecycle
 
-- **Acquisition:** a client (`util/daemonclient.AcquireDaemonLease`) opens a
+- **Acquisition:** a client (`util/daemonclient.AcquireDaemonLeaseContext`) opens a
   streaming `POST /lease` request over `daemon.sock` carrying profile, bare
-  model, role, and launcher PID. The daemon ensures the target profile's
-  in-process adapter instance is running, writes one JSON readiness line
-  (`LeaseResponse`), and keeps the HTTP response stream open for the lifetime
-  of the lease.
+  model, role, and launcher PID, honouring caller context cancellation across
+  startup locks, readiness waits, drain requests, and lease dial/header waits.
+  The daemon ensures the target profile's in-process adapter instance is
+  running, writes one JSON readiness line (`LeaseResponse`), and keeps the HTTP
+  response stream open for the lifetime of the lease.
 - **Release:** closing the client connection (either clean `Close()` or process
   crash / SIGKILL) cancels the server request context and releases the lease
   immediately, with zero PID-polling delay.
@@ -74,7 +75,7 @@ suites exercise the real `daemon.sock` protocol via `tests/fake_daemon.py`.
   `{"error":"daemon draining","draining":true}`. A lease checking in while
   its adapter is still starting is caught by `AcquireProfile`'s post-start
   `closed` re-check, released, and answered with the same draining refusal.
-  `AcquireDaemonLease` retries the ensure-and-lease cycle with exponential
+  `AcquireDaemonLeaseContext` retries the ensure-and-lease cycle with exponential
   backoff (50 ms, doubling, five attempts) against a freshly spawned or
   replacement daemon instead of failing the launch.
 - **Supervised ownership:** two supervised `ccmorph serve` daemons with the

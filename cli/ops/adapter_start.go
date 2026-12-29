@@ -1,6 +1,7 @@
 package ops
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -46,11 +47,11 @@ var (
 
 // GuardedAdapter uses the usual readiness protocol but sends a validated pair
 // only to a private adapter. The stop handle belongs to that exact child.
-func GuardedAdapter(core, profile, model, logPath string, tb *budget.TicketBudget, errw io.Writer) (pid int, port string, stop func(), ok bool) {
+func GuardedAdapter(ctx context.Context, core, profile, model, logPath string, tb *budget.TicketBudget, errw io.Writer) (pid int, port string, stop func(), ok bool) {
 	var out strings.Builder
 	var child *os.Process
 	var died <-chan struct{}
-	code := spawnAdapterProcess(core, profile, model, []string{"--parent-pid", strconv.Itoa(os.Getpid())},
+	code := spawnAdapterProcess(ctx, core, profile, model, []string{"--parent-pid", strconv.Itoa(os.Getpid())},
 		false, logPath, &out, errw, tb, &child, &died)
 	if code != 0 {
 		return 0, "", nil, false
@@ -153,7 +154,17 @@ func emitAdapterProgress(errw io.Writer, profile, label string, waited, said int
 	}
 }
 
-func waitAdapterReady(cmd *exec.Cmd, died <-chan struct{}, readyPath, profile, bare string, out, errw io.Writer) int {
+func terminateAdapter(cmd *exec.Cmd, died <-chan struct{}) {
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-died:
+	case <-time.After(200 * time.Millisecond):
+		_ = cmd.Process.Signal(syscall.SIGKILL)
+		<-died
+	}
+}
+
+func waitAdapterReady(ctx context.Context, cmd *exec.Cmd, died <-chan struct{}, readyPath, profile, bare string, out, errw io.Writer) int {
 	limit := adapterReadyLimit()
 	label := profile
 	if bare != "" {
@@ -162,6 +173,10 @@ func waitAdapterReady(cmd *exec.Cmd, died <-chan struct{}, readyPath, profile, b
 	start := adapterNow()
 	tick, stopTick := adapterTicker()
 	defer stopTick()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 	fail := func(msg string) int {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 		fmt.Fprintln(errw, "ccmorph: "+msg)
@@ -177,6 +192,9 @@ func waitAdapterReady(cmd *exec.Cmd, died <-chan struct{}, readyPath, profile, b
 			return rc
 		}
 		select {
+		case <-ctxDone:
+			terminateAdapter(cmd, died)
+			return 1
 		case <-died:
 			// The last line may have landed between the read above and the exit.
 			if rc, done := handleReadyLine(readFirstLine(readyPath), cmd.Process.Pid, out, refuse); done {
@@ -195,8 +213,11 @@ func waitAdapterReady(cmd *exec.Cmd, died <-chan struct{}, readyPath, profile, b
 	}
 }
 
-func spawnAdapterProcess(core, profile, model string, lifetime []string, detach bool, logPath string, out, errw io.Writer,
+func spawnAdapterProcess(ctx context.Context, core, profile, model string, lifetime []string, detach bool, logPath string, out, errw io.Writer,
 	tb *budget.TicketBudget, process **os.Process, exited *<-chan struct{}) int {
+	if ctx != nil && ctx.Err() != nil {
+		return 1
+	}
 	// The bare id is the one the adapter is asked for and the one the
 	// progress line names: a trailing [1m] is ccmorph's own context-window
 	// marker, an internal that a person saw in "Starting adapter for
@@ -226,5 +247,5 @@ func spawnAdapterProcess(core, profile, model string, lifetime []string, detach 
 	if exited != nil {
 		*exited = died
 	}
-	return waitAdapterReady(cmd, died, ready.Name(), profile, bare, out, errw)
+	return waitAdapterReady(ctx, cmd, died, ready.Name(), profile, bare, out, errw)
 }

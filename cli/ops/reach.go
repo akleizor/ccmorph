@@ -206,7 +206,7 @@ func ReachGatewayStatus(base, key, via string, strip []string, progress func()) 
 }
 
 func reachGatewayStatus(base, key, via string, strip []string, progress func(), now func() time.Time) GatewayVerdict {
-	r, code := reachRoute(base, key, via, strip, progress, now, true)
+	r, code := reachRoute(context.Background(), base, key, via, strip, progress, now, true)
 	return GatewayVerdict{Code: code, Why: r.Why, Waited: r.Waited}
 }
 
@@ -226,16 +226,19 @@ type reachProbe struct {
 }
 
 // ReachListing is the launch's early question to a gateway (#260).
-func ReachListing(base, key, via string, strip []string, progress func()) Reach {
-	return reachListing(base, key, via, strip, progress, time.Now)
+func ReachListing(ctx context.Context, base, key, via string, strip []string, progress func()) Reach {
+	return reachListing(ctx, base, key, via, strip, progress, time.Now)
 }
 
-func reachListing(base, key, via string, strip []string, progress func(), now func() time.Time) Reach {
-	r, _ := reachRoute(base, key, via, strip, progress, now, false)
+func reachListing(ctx context.Context, base, key, via string, strip []string, progress func(), now func() time.Time) Reach {
+	r, _ := reachRoute(ctx, base, key, via, strip, progress, now, false)
 	return r
 }
 
-func reachRoute(base, key, via string, strip []string, progress func(), now func() time.Time, strict bool) (Reach, int) {
+func reachRoute(ctx context.Context, base, key, via string, strip []string, progress func(), now func() time.Time, strict bool) (Reach, int) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	start := now()
 	bound := reachBound()
 	listing := listingURL(base)
@@ -256,11 +259,11 @@ func reachRoute(base, key, via string, strip []string, progress func(), now func
 	tunnel := strict && (viaProxy || (!netroute.ExemptURL(listing) && hasEnvProxy(strip)))
 	p := reachProbe{listing: listing, key: key, base: base, via: proxy, proxy: viaProxy || tunnel, tunnel: tunnel, strip: strip, strict: strict,
 		start: start, stopAt: start.Add(bound - bound/20), bound: bound, now: now}
-	r, code, again := reachDial(p, min(bound, 2*time.Second), bound, false, progress)
-	if again <= 0 {
+	r, code, again := reachDial(ctx, p, min(bound, 2*time.Second), bound, false, progress)
+	if again <= 0 || ctx.Err() != nil {
 		return r, code
 	}
-	r, code, _ = reachDial(p, again, again, true, progress)
+	r, code, _ = reachDial(ctx, p, again, again, true, progress)
 	return r, code
 }
 
@@ -274,8 +277,11 @@ func hasEnvProxy(strip []string) bool {
 	return false
 }
 
-func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, progress func()) (r Reach, code int, again time.Duration) {
-	ctx, cancel := context.WithCancel(context.Background())
+func reachDial(ctx context.Context, p reachProbe, connect, window time.Duration, retryAfter bool, progress func()) (r Reach, code int, again time.Duration) {
+	if ctx.Err() != nil {
+		return Reach{}, 0, 0
+	}
+	dialCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	nr := store.NativeReq{
 		URL:     p.listing,
@@ -286,7 +292,7 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 		Window:  window,
 		Tunnel:  p.tunnel,
 	}
-	answered := reachStart(ctx, nr)
+	answered := reachStart(dialCtx, nr)
 	requestStart := p.now()
 	tick := time.NewTimer(reachProgressAfter() - requestStart.Sub(p.start))
 	defer tick.Stop()
@@ -294,6 +300,13 @@ func reachDial(p reachProbe, connect, window time.Duration, retryAfter bool, pro
 	stop, stopTimer := reachStop(p.stopAt.Sub(requestStart))
 	defer stopTimer()
 	res, killed := awaitReach(answered, ticked, stop, cancel, progress)
+	if ctx.Err() != nil {
+		return Reach{}, 0, 0
+	}
+	return finishReachDial(p, res, killed, requestStart, retryAfter)
+}
+
+func finishReachDial(p reachProbe, res store.NativeResp, killed bool, requestStart time.Time, retryAfter bool) (r Reach, code int, again time.Duration) {
 	if p.strict {
 		if res.Answered && res.Status > 0 {
 			return Reach{}, res.Status, 0

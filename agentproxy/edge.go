@@ -175,6 +175,15 @@ func (e *Edge) stopCtx() context.Context {
 	return context.Background()
 }
 
+func (e *Edge) cancelLeases() {
+	e.mu.Lock()
+	cancel := e.cancel
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // AcquireRouteLease acquires the daemon lease for the route's own upstream
 // when the edge is daemon-backed. It is called once by EdgeMain before the
 // proxy starts; nil when the route uses a direct upstream.

@@ -262,9 +262,13 @@ func (flow *adapterSession) reachGateway(name, base, key, via string) (why strin
 	if store.KeyResponse(filepath.Join(flow.env.profileDirs, name), key) == store.KeyRefused {
 		return "", false
 	}
+	ctx := flow.prepCtx()
 	onProgress, clear := gatewayProgress(name)
-	r := reachListing(base, key, via, gatewayStrip(), onProgress)
+	r := reachListing(ctx, base, key, via, gatewayStrip(), onProgress)
 	clear()
+	if ctx.Err() != nil {
+		return "", true
+	}
 	if r.Why == "" {
 		return "", false
 	}

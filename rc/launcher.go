@@ -444,7 +444,7 @@ func (s *launcherSession) ownEdge(ctx context.Context, args LauncherArgs, overri
 	if err := os.MkdirAll(s.bridge, PrivateDirMode); err != nil {
 		return EdgeRecord{}, nil, err
 	}
-	if err := s.sweepOrphans(); err != nil {
+	if err := s.sweepOrphans(ctx); err != nil {
 		return EdgeRecord{}, nil, err
 	}
 	started, _ := agentproxy.ProcStarted(os.Getpid())
@@ -665,8 +665,8 @@ func pollUntil(ctx context.Context, childDone <-chan struct{}, ready func() (boo
 	}
 }
 
-func (s *launcherSession) sweepOrphans() error {
-	unlock, err := SwitchLock(s.bridge)
+func (s *launcherSession) sweepOrphans(ctx context.Context) error {
+	unlock, err := SwitchLock(ctx, s.bridge)
 	if err != nil {
 		return err
 	}
@@ -747,8 +747,15 @@ func hasArtifactStartTag(parts []string) bool {
 
 type switchHandoffs struct {
 	publish []func() error
+	cleanup []func()
 	owner   int
 	started string
+}
+
+func (h switchHandoffs) close() {
+	for _, fn := range h.cleanup {
+		fn()
+	}
 }
 
 func validateSwitchRoute(args LauncherArgs, account string) error {
@@ -768,7 +775,7 @@ func validateSwitchRoute(args LauncherArgs, account string) error {
 	return nil
 }
 
-func (s *launcherSession) acquireSwitchTarget(args LauncherArgs) (string, *int, error) {
+func (s *launcherSession) acquireSwitchTarget(ctx context.Context, args LauncherArgs) (string, *int, error) {
 	if args.Session != "" {
 		path, err := SessionInferencePath(s.bridge, args.Session)
 		if err != nil {
@@ -780,7 +787,7 @@ func (s *launcherSession) acquireSwitchTarget(args LauncherArgs) (string, *int, 
 	if args.Rehand {
 		return path, nil, nil
 	}
-	n, err := TakeTicket(path)
+	n, err := TakeTicket(ctx, path)
 	if err != nil {
 		return "", nil, err
 	}
@@ -803,9 +810,13 @@ func (s *launcherSession) prepareSwitchHandoffs(ctx context.Context, targets []s
 		started: edge["started"].(string),
 	}
 	for _, target := range targets {
-		write, err := s.prepareHandoff(ctx, target, account, res.owner, res.started)
+		write, cleanup, err := s.prepareHandoff(ctx, target, account, res.owner, res.started)
 		if err != nil {
+			res.close()
 			return switchHandoffs{}, err
+		}
+		if cleanup != nil {
+			res.cleanup = append(res.cleanup, cleanup)
 		}
 		if write != nil {
 			res.publish = append(res.publish, write)
@@ -838,7 +849,7 @@ func publishSwitchHandoffs(targets []string, handoffs switchHandoffs) error {
 }
 
 func (s *launcherSession) commitSwitch(ctx context.Context, args LauncherArgs, account, path, word string, ticket *int, targets []string, handoffs switchHandoffs) error {
-	unlock, err := SwitchLock(s.bridge)
+	unlock, err := SwitchLock(ctx, s.bridge)
 	if err != nil {
 		return err
 	}
@@ -847,7 +858,7 @@ func (s *launcherSession) commitSwitch(ctx context.Context, args LauncherArgs, a
 		return err
 	}
 	if ticket != nil {
-		late, err := Overtaken(*ticket, path)
+		late, err := Overtaken(ctx, *ticket, path)
 		if err != nil {
 			return err
 		}
@@ -874,7 +885,7 @@ func (s *launcherSession) landSwitch(ctx context.Context, args LauncherArgs, pat
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	landed, err := Land(word, ticket, path)
+	landed, err := Land(ctx, word, ticket, path)
 	if err != nil {
 		return err
 	}
@@ -893,7 +904,7 @@ func (s *launcherSession) switchRoute(ctx context.Context, args LauncherArgs, ac
 	if err := validateSwitchRoute(args, account); err != nil {
 		return 0, err
 	}
-	path, ticket, err := s.acquireSwitchTarget(args)
+	path, ticket, err := s.acquireSwitchTarget(ctx, args)
 	if err != nil {
 		return 0, err
 	}
@@ -909,6 +920,7 @@ func (s *launcherSession) switchRoute(ctx context.Context, args LauncherArgs, ac
 	if err != nil {
 		return 0, err
 	}
+	defer handoffs.close()
 	return 0, s.commitSwitch(ctx, args, account, path, word, ticket, targets, handoffs)
 }
 
@@ -999,13 +1011,13 @@ func (s *launcherSession) buildHandoffRecord(ctx context.Context, target, model 
 	return hand, prewarm, nil
 }
 
-func (s *launcherSession) prepareHandoff(ctx context.Context, target, account string, owner int, started string) (func() error, error) {
+func (s *launcherSession) prepareHandoff(ctx context.Context, target, account string, owner int, started string) (func() error, func(), error) {
 	p, err := ReadProfile(s.rt.StateRoot(), target)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if p.Type == "sub" {
-		return nil, fmt.Errorf("%q is a Claude account profile, but the hosts sign in as %q", target, account)
+		return nil, nil, fmt.Errorf("%q is a Claude account profile, but the hosts sign in as %q", target, account)
 	}
 	tiers, tiersOK := s.env.GetTiers(ctx, target)
 	models, _ := s.env.GetModelMap(ctx, target)
@@ -1018,11 +1030,11 @@ func (s *launcherSession) prepareHandoff(ctx context.Context, target, account st
 		core = (InstallPaths{CorePath: s.rt.CorePath}).CoreStamp()
 	}
 	if s.handoffCurrent(upPath, target, owner, started, core, tiers, tiersOK, models) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	hand, prewarm, err := s.buildHandoffRecord(ctx, target, p.Model, owner, started)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	up := UpRecord{
 		Edge:        Some(owner),
@@ -1035,6 +1047,10 @@ func (s *launcherSession) prepareHandoff(ctx context.Context, target, account st
 	if core != "" {
 		up.Core = Some(core)
 	}
+	var cleanup func()
+	if prewarm != nil {
+		cleanup = prewarm.Close
+	}
 	return func() error {
 		if prewarm != nil {
 			defer prewarm.Close()
@@ -1046,7 +1062,7 @@ func (s *launcherSession) prepareHandoff(ctx context.Context, target, account st
 			return err
 		}
 		return WriteStateRecord(upPath, up, AtomicWriteOptions{})
-	}, nil
+	}, cleanup, nil
 }
 
 func (s *launcherSession) deliverHandoff(ctx context.Context, target string, hand HandoffRecord) error {

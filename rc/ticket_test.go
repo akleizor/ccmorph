@@ -1,22 +1,26 @@
 package rc
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestTicketOrderAndOvertaken(t *testing.T) {
+	ctx := context.Background()
 	bridge := filepath.Join(t.TempDir(), "bridge")
 	word := InferencePath(bridge)
 
-	t1, err := TakeTicket(word)
+	t1, err := TakeTicket(ctx, word)
 	if err != nil || t1 != 1 {
 		t.Fatalf("first TakeTicket = (%d, %v), want (1, nil)", t1, err)
 	}
-	t2, err := TakeTicket(word)
+	t2, err := TakeTicket(ctx, word)
 	if err != nil || t2 != 2 {
 		t.Fatalf("second TakeTicket = (%d, %v), want (2, nil)", t2, err)
 	}
@@ -35,21 +39,21 @@ func TestTicketOrderAndOvertaken(t *testing.T) {
 	}
 
 	// Later ticket lands first.
-	ok, err := LandWord("newer", t2, word)
+	ok, err := LandWord(ctx, "newer", t2, word)
 	if err != nil || !ok {
 		t.Fatalf("LandWord(t2) = (%v, %v), want (true, nil)", ok, err)
 	}
-	over, err := Overtaken(t1, word)
+	over, err := Overtaken(ctx, t1, word)
 	if err != nil || !over {
 		t.Fatalf("Overtaken(t1) = (%v, %v), want (true, nil)", over, err)
 	}
-	over2, err := Overtaken(t2, word)
+	over2, err := Overtaken(ctx, t2, word)
 	if err != nil || over2 {
 		t.Fatalf("Overtaken(t2) = (%v, %v), want (false, nil)", over2, err)
 	}
 
 	// Earlier ticket must not overwrite the newer word.
-	ok, err = LandWord("older", t1, word)
+	ok, err = LandWord(ctx, "older", t1, word)
 	if err != nil || ok {
 		t.Fatalf("LandWord(t1) = (%v, %v), want (false, nil)", ok, err)
 	}
@@ -63,7 +67,7 @@ func TestTicketOrderAndOvertaken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SessionInferencePath: %v", err)
 	}
-	ok, err = Land("session-only", nil, sess)
+	ok, err = Land(ctx, "session-only", nil, sess)
 	if err != nil || !ok {
 		t.Fatalf("Land(session, nil) = (%v, %v), want (true, nil)", ok, err)
 	}
@@ -76,6 +80,7 @@ func TestTicketOrderAndOvertaken(t *testing.T) {
 }
 
 func TestTicketSymlinkDotDotParentWritesInLockedDir(t *testing.T) {
+	ctx := context.Background()
 	// Regression for symlinked path override ("link/../state"): the flock and
 	// atomic temp/rename must target the OS-resolved directory (actual/state),
 	// not the lexically collapsed sibling (root/state).
@@ -91,11 +96,11 @@ func TestTicketSymlinkDotDotParentWritesInLockedDir(t *testing.T) {
 	bridge := root + "/link/../state/profiles/.rc-bridge"
 	word := InferencePath(bridge)
 
-	ticket, err := TakeTicket(word)
+	ticket, err := TakeTicket(ctx, word)
 	if err != nil || ticket != 1 {
 		t.Fatalf("TakeTicket = (%d, %v), want (1, nil)", ticket, err)
 	}
-	ok, err := LandWord("codex", ticket, word)
+	ok, err := LandWord(ctx, "codex", ticket, word)
 	if err != nil || !ok {
 		t.Fatalf("LandWord = (%v, %v), want (true, nil)", ok, err)
 	}
@@ -116,6 +121,7 @@ func TestTicketSymlinkDotDotParentWritesInLockedDir(t *testing.T) {
 }
 
 func TestTicketConcurrentTakeAndLand(t *testing.T) {
+	ctx := context.Background()
 	word := InferencePath(filepath.Join(t.TempDir(), "bridge"))
 
 	const n = 24
@@ -126,7 +132,7 @@ func TestTicketConcurrentTakeAndLand(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			tk, err := TakeTicket(word)
+			tk, err := TakeTicket(ctx, word)
 			if err != nil {
 				errs <- err
 				return
@@ -149,14 +155,14 @@ func TestTicketConcurrentTakeAndLand(t *testing.T) {
 	}
 
 	// Land tickets in reverse order: ticket n lands, all smaller tickets are overtaken.
-	if ok, err := LandWord("winner", n, word); err != nil || !ok {
+	if ok, err := LandWord(ctx, "winner", n, word); err != nil || !ok {
 		t.Fatalf("LandWord(%d) = (%v, %v), want (true, nil)", n, ok, err)
 	}
 	for tk := 1; tk < n; tk++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			ok, err := LandWord("loser", id, word)
+			ok, err := LandWord(ctx, "loser", id, word)
 			if err != nil {
 				errs <- err
 				return
@@ -177,8 +183,9 @@ func TestTicketConcurrentTakeAndLand(t *testing.T) {
 }
 
 func TestSwitchLockSerializes(t *testing.T) {
+	ctx := context.Background()
 	bridge := filepath.Join(t.TempDir(), "bridge")
-	unlock1, err := SwitchLock(bridge)
+	unlock1, err := SwitchLock(ctx, bridge)
 	if err != nil {
 		t.Fatalf("SwitchLock 1: %v", err)
 	}
@@ -189,7 +196,7 @@ func TestSwitchLockSerializes(t *testing.T) {
 	acquired := make(chan func() error, 1)
 	errs := make(chan error, 1)
 	go func() {
-		u, err := SwitchLock(bridge)
+		u, err := SwitchLock(ctx, bridge)
 		if err != nil {
 			errs <- err
 			return
@@ -218,4 +225,70 @@ func TestSwitchLockSerializes(t *testing.T) {
 	case err := <-errs:
 		t.Fatalf("second SwitchLock error after unlock: %v", err)
 	}
+}
+
+func TestSwitchLockAndTicketCancelOnContext(t *testing.T) {
+	bridge := filepath.Join(t.TempDir(), "bridge")
+
+	t.Run("SwitchLock", func(t *testing.T) {
+		unlock, err := SwitchLock(context.Background(), bridge)
+		if err != nil {
+			t.Fatalf("SwitchLock holder: %v", err)
+		}
+		defer unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			u, err := SwitchLock(ctx, bridge)
+			if u != nil {
+				_ = u()
+			}
+			done <- err
+		}()
+
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("SwitchLock err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("SwitchLock ignored context cancellation while .switch.lock was held")
+		}
+	})
+
+	t.Run("TakeTicket", func(t *testing.T) {
+		word := InferencePath(bridge)
+		lockPath, _, err := wordPaths(word)
+		if err != nil {
+			t.Fatalf("wordPaths: %v", err)
+		}
+		f, err := openFlock(context.Background(), lockPath)
+		if err != nil {
+			t.Fatalf("openFlock holder: %v", err)
+		}
+		defer releaseFlock(f)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := TakeTicket(ctx, word)
+			done <- err
+		}()
+
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("TakeTicket err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("TakeTicket ignored context cancellation while .inference.lock was held")
+		}
+	})
 }

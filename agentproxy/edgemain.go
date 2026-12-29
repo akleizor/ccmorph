@@ -106,6 +106,7 @@ func EdgeMain(args []string, coreVersion string, stdout, stderr io.Writer) int {
 	}
 	<-sig
 	close(done)
+	e.cancelLeases()
 	p.Close()
 	e.Stop()
 	e.ForgetHeld()

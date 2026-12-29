@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -234,7 +235,7 @@ func TestRunProbeAsksTheRouteTheLaunchUses(t *testing.T) {
 	} {
 		var asked []string
 		saved := reachListing
-		reachListing = func(base, key, via string, strip []string, progress func()) ops.Reach {
+		reachListing = func(ctx context.Context, base, key, via string, strip []string, progress func()) ops.Reach {
 			asked = append(asked, base+" "+key)
 			return ops.Reach{}
 		}
@@ -255,7 +256,7 @@ func TestRunProbeSkipsALaunchThatOpensNoSessionAndHidesTheURLsCredential(t *test
 	t.Setenv("CCMORPH_SUBCOMMAND_LAUNCH", "0")
 	asked := 0
 	saved := reachListing
-	reachListing = func(base, key, via string, strip []string, progress func()) ops.Reach {
+	reachListing = func(ctx context.Context, base, key, via string, strip []string, progress func()) ops.Reach {
 		asked++
 		return ops.Reach{}
 	}
@@ -307,7 +308,7 @@ func TestRunProbeAsksNothingWithARefusedKey(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	asked := 0
 	saved := reachListing
-	reachListing = func(base, key, via string, strip []string, progress func()) ops.Reach {
+	reachListing = func(ctx context.Context, base, key, via string, strip []string, progress func()) ops.Reach {
 		asked++
 		return ops.Reach{}
 	}
