@@ -29,6 +29,8 @@ type stubDaemonLease struct {
 	closed bool
 }
 
+func (l *stubDaemonLease) Lost() <-chan struct{} { return nil }
+
 func (l *stubDaemonLease) Dead() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -132,12 +134,12 @@ func TestAcquireRouteLeaseWithoutCapability(t *testing.T) {
 	if err != nil || upstream != "" {
 		t.Fatalf("AcquireRouteLease without capability = (%q, %v), want empty and nil", upstream, err)
 	}
-	if _, _, err := e.handoffs.acquireLease("gw", "m"); err == nil || !strings.Contains(err.Error(), "no daemon lease capability") {
+	if _, _, err := e.handoffs.acquireLease(context.Background(), "gw", "m"); err == nil || !strings.Contains(err.Error(), "no daemon lease capability") {
 		t.Fatalf("acquireLease without capability error = %v", err)
 	}
 	e = NewEdge(&Edge{Daemon: &DaemonConfig{Core: "core"}})
 	e.Daemon = nil
-	if _, _, err := e.handoffs.acquireLease("gw", "m"); err == nil || !strings.Contains(err.Error(), "no daemon lease capability") {
+	if _, _, err := e.handoffs.acquireLease(context.Background(), "gw", "m"); err == nil || !strings.Contains(err.Error(), "no daemon lease capability") {
 		t.Fatalf("acquireLease after losing daemon config error = %v", err)
 	}
 }

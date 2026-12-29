@@ -1088,10 +1088,21 @@ func hasConfContentResult(sig *types.Signature) bool {
 func confReader(call *ast.CallExpr, info *types.Info) bool {
 	callee := guardIdent(call.Fun)
 	switch guardMember(callee, info, "os") {
-	case "ReadFile", "Open":
+	case "ReadFile", "Open", "OpenFile":
 		return true
 	}
-	return guardMember(callee, info, "github.com/akleizor/ccmorph/util/paths") == "ReadRegularFile"
+	switch guardMember(callee, info, "github.com/akleizor/ccmorph/util/paths") {
+	case "ReadRegularFile", "OpenRegular":
+		return true
+	}
+	return false
+}
+
+func confFuncOrigin(fn *types.Func) *types.Func {
+	if fn == nil {
+		return nil
+	}
+	return fn.Origin()
 }
 
 // Resolve filename helpers and initializers only from a read's path argument.
@@ -1112,7 +1123,7 @@ func confPathArgument(expr ast.Expr, bodies map[*types.Func]*ast.BlockStmt, valu
 					return strings.HasSuffix(leaf, ".conf")
 				}
 			}
-			return slices.ContainsFunc(e.Args, visit) || confPathResult(bodies[calleeFunc(e, values.info)], seen, visit)
+			return slices.ContainsFunc(e.Args, visit) || confPathResult(bodies[confFuncOrigin(calleeFunc(e, values.info))], seen, visit)
 		}
 		return false
 	})
@@ -1221,20 +1232,23 @@ func appendConfCallerSeeds(seeds, returners []*confFunction) []*confFunction {
 func (f *confFunction) collect(body *ast.BlockStmt, functions map[*types.Func]*confFunction, bodies map[*types.Func]*ast.BlockStmt, values guardValues) {
 	linked := map[*confFunction]bool{}
 	for node := range ast.Preorder(body) {
+		var callee *types.Func
 		switch n := node.(type) {
 		case *ast.Ident, *ast.SelectorExpr:
 			// A function can carry conf content whether called directly, assigned, or passed on.
-			if target := functions[guardFunc(n.(ast.Expr), values.info)]; target != nil && !linked[target] {
-				linked[target] = true
-				f.callees = append(f.callees, target)
-				target.callers = append(target.callers, f)
-			}
+			callee = guardFunc(n.(ast.Expr), values.info)
 		case *ast.CallExpr:
+			callee = calleeFunc(n, values.info)
 			if confReader(n, values.info) && len(n.Args) > 0 {
 				f.reads = true
 				f.confPath = f.confPath || confPathArgument(n.Args[0], bodies, values)
 			}
 			f.recordSplit(n, values.info)
+		}
+		if target := functions[confFuncOrigin(callee)]; target != nil && !linked[target] {
+			linked[target] = true
+			f.callees = append(f.callees, target)
+			target.callers = append(target.callers, f)
 		}
 		if e, ok := node.(ast.Expr); ok && !f.names {
 			f.names = strings.HasSuffix(guardString(e, values.info), ".conf")
@@ -1383,6 +1397,17 @@ func applyEnv(set []string) {
 }
 `, scanConfLineSplits)
 	t.Run("audit-37-F3", testConfContentReturners)
+	t.Run("audit-39-G1-open-regular", func(t *testing.T) {
+		assertGuardFixture(t, "cli/conf.go", `package cli
+import ("io"; "path/filepath"; "strings"; "github.com/akleizor/ccmorph/util/paths")
+func settings(dir, name string) {
+	f, _, _ := paths.OpenRegular(filepath.Join(dir, name+".conf"))
+	defer f.Close()
+	b, _ := io.ReadAll(f)
+	_, _, _ = strings.Cut(string(b), "=")
+}
+`, scanConfLineSplits, 7)
+	})
 	assertGuardFixture(t, "cli/sidecar.go", `package cli
 import ("os"; "path/filepath"; "strings")
 func sidecar(path string) string {
@@ -1422,6 +1447,17 @@ func zzSettings(dir, name string) { for s := zzRaw(dir, name); s.Scan(); { _, _,
 func zzRaw(dir, name string) rawConf { ` + read + `return rawConf{text: string(b)} }
 func zzSettings(dir, name string) { _, _, _ = strings.Cut(zzRaw(dir, name).text, "=") }`, []int{6}},
 		{"audit-38-D2-function-value", raw + `func zzSettings(dir, name string) { read := zzRaw; raw := read(dir, name); _, _, _ = strings.Cut(raw, "=") }`, []int{5}},
+		{"audit-39-G1-generic-method-value", `type loader[T any] struct{}
+func (loader[T]) read(dir, name string) string { ` + read + `return string(b) }
+func zzSettings(dir, name string) { load := loader[int]{}.read; _, _, _ = strings.Cut(load(dir, name), "=") }`, []int{6}},
+		{"audit-39-G1-generic-function", `func zzRaw[T any](dir, name string) string { ` + read + `return string(b) }
+func zzSettings(dir, name string) { _, _, _ = strings.Cut(zzRaw[int](dir, name), "=") }`, []int{5}},
+		{"audit-39-G1-generic-filename-method", `type loader[T any] struct{}
+func (loader[T]) path(dir, name string) string { return filepath.Join(dir, name+".conf") }
+func zzRaw(dir, name string) string { b, _ := os.ReadFile(loader[int]{}.path(dir, name)); return string(b) }
+func zzSettings(dir, name string) { _, _, _ = strings.Cut(zzRaw(dir, name), "=") }`, []int{7}},
+		{"audit-39-G1-open-file", `func zzRaw(dir, name string) *bufio.Scanner { f, _ := os.OpenFile(filepath.Join(dir, name+".conf"), os.O_RDONLY, 0); return bufio.NewScanner(f) }
+func zzSettings(dir, name string) { for s := zzRaw(dir, name); s.Scan(); { _, _, _ = strings.Cut(s.Text(), "=") } }`, []int{5}},
 		{"audit-38-D2-error-only", `func zzRaw(dir, name string) error { f, err := os.Open(filepath.Join(dir, name+".conf")); if err != nil { return err }; return f.Close() }
 func zzSettings(dir, name, env string) { _ = zzRaw(dir, name); _, _, _ = strings.Cut(env, "=") }`, nil},
 	} {
@@ -2093,14 +2129,31 @@ func scanCliTestOnly(tree fs.FS) ([]string, error) {
 }
 
 // The direct CLI entrypoint bypasses main.go's arity and dispatch tables.
-func directCliVerbAllowed(fn, verb string) bool {
-	switch fn {
+func directCliVerbAllowed(fn *ast.FuncDecl, verb string) bool {
+	switch fn.Name.Name {
 	case "Verb":
 		return verb == "main"
 	case "verb":
-		return slices.Contains([]string{"hop", "reload", "_slash_prompt", "list", "use", "inspect", "rm", "mv", "_ui", "profile", "sessions", "serve"}, verb)
+		return directCliMethodVerbAllowed(fn.Recv, verb)
 	case "auxiliaryVerb":
 		return slices.Contains([]string{"get", "set", "_menu", "config", "add", "login", "models", "_models", "quota", "_plugin_dirs", "router"}, verb)
+	}
+	return false
+}
+
+func directCliMethodVerbAllowed(recv *ast.FieldList, verb string) bool {
+	if recv == nil || len(recv.List) != 1 {
+		return false
+	}
+	typ := ast.Unparen(recv.List[0].Type)
+	if ptr, ok := typ.(*ast.StarExpr); ok {
+		typ = ptr.X
+	}
+	switch {
+	case dispatchIdent(typ, "launchController"):
+		return slices.Contains([]string{"hop", "reload", "_slash_prompt"}, verb)
+	case dispatchIdent(typ, "verbCLI"):
+		return slices.Contains([]string{"list", "use", "inspect", "rm", "mv", "_ui", "profile", "sessions", "serve"}, verb)
 	}
 	return false
 }
@@ -2119,21 +2172,16 @@ func dispatchIdent(expr ast.Expr, name string) bool {
 	return ok && id.Name == name
 }
 
-func directCliSelector(expr ast.Expr) bool {
-	return dispatchIdent(expr, "verb") || dispatchArg(expr, "args", "0")
-}
-
-func dispatchComparison(n *ast.BinaryExpr, selector func(ast.Expr) bool) ast.Expr {
+// Inspect both operands without depending on the spelling of the value being compared.
+func scanDispatchComparisons(n *ast.BinaryExpr, check func(ast.Expr, string)) {
 	if n.Op != token.EQL && n.Op != token.NEQ {
-		return nil
+		return
 	}
-	if selector(n.X) {
-		return n.Y
+	for _, e := range [...]ast.Expr{n.X, n.Y} {
+		if word, ok := cliStringLiteral(e); ok {
+			check(e, word)
+		}
 	}
-	if selector(n.Y) {
-		return n.X
-	}
-	return nil
 }
 
 func scanDirectCliVerbs(file *ast.File, report func(token.Pos, string)) {
@@ -2142,24 +2190,35 @@ func scanDirectCliVerbs(file *ast.File, report func(token.Pos, string)) {
 		if !ok || fn.Body == nil || !slices.Contains([]string{"Verb", "verb", "auxiliaryVerb"}, fn.Name.Name) {
 			continue
 		}
-		check := func(e ast.Expr) {
-			if verb, ok := cliStringLiteral(e); !ok || !directCliVerbAllowed(fn.Name.Name, verb) {
-				report(e.Pos(), "unlisted direct CLI verb "+strconv.Quote(verb))
-			}
-		}
-		for node := range ast.Preorder(fn.Body) {
-			switch n := node.(type) {
-			case *ast.CaseClause:
-				for _, e := range n.List {
-					check(e)
+		scanDirectCliVerbBody(fn, report)
+	}
+}
+
+func scanDirectCliVerbBody(fn *ast.FuncDecl, report func(token.Pos, string)) {
+	unlisted := func(e ast.Expr, word string) {
+		report(e.Pos(), "unlisted direct CLI verb "+strconv.Quote(word))
+	}
+	for node := range ast.Preorder(fn.Body) {
+		switch n := node.(type) {
+		case *ast.CaseClause:
+			for _, e := range n.List {
+				if word, ok := cliStringLiteral(e); !ok || !directCliVerbAllowed(fn, word) {
+					unlisted(e, word)
 				}
-			case *ast.BinaryExpr:
-				if e := dispatchComparison(n, directCliSelector); e != nil {
-					check(e)
-				}
 			}
+		case *ast.BinaryExpr:
+			scanDispatchComparisons(n, func(e ast.Expr, word string) {
+				if word != "" && !directCliComparisonAllowed(fn, word) {
+					unlisted(e, word)
+				}
+			})
 		}
 	}
+}
+
+func directCliComparisonAllowed(fn *ast.FuncDecl, word string) bool {
+	// Verb validates the operands to its nested main add command.
+	return directCliVerbAllowed(fn, word) || fn.Name.Name == "Verb" && (word == "add" || word == "--")
 }
 
 var productionCoreCommands = []string{
@@ -2244,18 +2303,10 @@ func coreMainDispatchArgs(call *ast.CallExpr) bool {
 		dispatchIdent(args[3], "commands") && dispatchMember(args[4], "cli", "Entry")
 }
 
-func coreDispatchSelector(expr ast.Expr) bool {
-	return dispatchArg(expr, "argv", "1") || dispatchIdent(expr, "cmd") || dispatchArg(expr, "args", "0")
-}
-
 func coreProgramBase(expr ast.Expr) bool {
 	call, ok := ast.Unparen(expr).(*ast.CallExpr)
 	return ok && dispatchMember(call.Fun, "filepath", "Base") && len(call.Args) == 1 &&
 		!call.Ellipsis.IsValid() && dispatchArg(call.Args[0], "argv", "0")
-}
-
-func coreProgramComparisonSelector(expr ast.Expr) bool {
-	return coreProgramBase(expr) || dispatchArg(expr, "argv", "0")
 }
 
 func scanCoreDispatchMain(body *ast.BlockStmt, report func(token.Pos, string)) {
@@ -2264,20 +2315,17 @@ func scanCoreDispatchMain(body *ast.BlockStmt, report func(token.Pos, string)) {
 	for node := range ast.Preorder(body) {
 		switch n := node.(type) {
 		case *ast.SwitchStmt:
-			switch {
-			case coreProgramBase(n.Tag):
+			if coreProgramBase(n.Tag) || dispatchArg(n.Tag, "argv", "0") {
 				scanCoreDispatchCases(n, programs, report)
-			case coreDispatchSelector(n.Tag):
+			} else {
 				scanCoreDispatchCases(n, commands, report)
-			default:
-				report(n.Switch, "unrecognized dispatchMain switch selector")
 			}
 		case *ast.BinaryExpr:
-			if e := dispatchComparison(n, coreProgramComparisonSelector); e != nil {
-				checkCoreDispatchLiteral(e, programs, report)
-			} else if e := dispatchComparison(n, coreDispatchSelector); e != nil {
-				checkCoreDispatchLiteral(e, commands, report)
-			}
+			scanDispatchComparisons(n, func(e ast.Expr, word string) {
+				if !slices.Contains(programs, word) && !slices.Contains(commands, word) {
+					report(e.Pos(), "unlisted dispatchMain command "+strconv.Quote(word))
+				}
+			})
 		}
 	}
 }
@@ -2435,6 +2483,8 @@ func (flow *verbCLI) auxiliaryVerb(verb string) int {
 `, []mutant{
 			{"audit-37-F4-switch", `switch verb { case "quota": case "dump-env-for-tests": }`, testCommand},
 			{"audit-37-F4-comparison", `if verb == "dump-env-for-tests" { return 0 }`, testCommand},
+			{"audit-39-G2-aliased-verb", `word := verb; if word == "dump-env-for-tests" { return 0 }`, testCommand},
+			{"audit-39-G2-nonliteral-case", `switch verb { case hiddenVerb: }`, `unlisted direct CLI verb ""`},
 		}, scanDirectCliVerbs},
 		{"cmd/ccmorph-core/main.go", `package main
 import "os"
@@ -2444,12 +2494,14 @@ import "os"
 func dispatchMain(argv []string) int { return 0 }` + coreMain, testCommand},
 			{"audit-37-F4-switch", coreMap + `func dispatchMain(argv []string) int { switch argv[1] { case "--version": case "dump-env-for-tests": }; return 0 }` + coreMain, testCommand},
 			{"audit-37-F4-comparison", coreMap + `func dispatchMain(argv []string) int { if argv[1] == "dump-env-for-tests" { return 1 }; return 0 }` + coreMain, testCommand},
+			{"audit-39-G2-aliased-command", coreMap + `func dispatchMain(argv []string) int { if word := argv[1]; word == "dump-env-for-tests" { return 1 }; return 0 }` + coreMain, testCommand},
+			{"audit-39-G2-argv-zero-switch", coreMap + `func dispatchMain(argv []string) int { switch argv[0] { case "ccmorph-rc": case "--version": }; return 0 }` + coreMain, `"--version"`},
 			{"audit-38-D3-program-switch", `import "path/filepath"
 ` + coreMap + `func dispatchMain(argv []string) int { switch filepath.Base(argv[0]) { case "ccmorph": case "dump-env-for-tests": }; return 0 }` + coreMain, testCommand},
 			{"audit-38-D3-program-comparison", `import "path/filepath"
 ` + coreMap + `func dispatchMain(argv []string) int { if "dump-env-for-tests" != filepath.Base(argv[0]) { return 1 }; return 0 }` + coreMain, testCommand},
 			{"audit-38-D3-argv-zero-comparison", coreMap + `func dispatchMain(argv []string) int { if argv[0] == "dump-env-for-tests" { return 1 }; return 0 }` + coreMain, testCommand},
-			{"audit-38-D3-unknown-switch", coreMap + `func dispatchMain(argv []string) int { switch argv[2] { case "dump-env-for-tests": }; return 0 }` + coreMain, "unrecognized dispatchMain switch selector"},
+			{"audit-38-D3-unknown-switch", coreMap + `func dispatchMain(argv []string) int { switch argv[2] { case "dump-env-for-tests": }; return 0 }` + coreMain, testCommand},
 			{"audit-38-D3-main-branch", coreMap + `func dispatchMain(argv []string) int { return 0 }
 func main() { if os.Args[1] == "dump-env-for-tests" { return }; os.Exit(dispatchMain(os.Args)) }`, "main must only exit with the result of dispatchMain"},
 		}, scanCoreCommands},

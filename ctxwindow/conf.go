@@ -333,7 +333,10 @@ func CanonicalConf(text string) string {
 			pending = append(pending, line)
 			continue
 		}
-		key, _, _ := strings.Cut(bare, "=")
+		key, _, _ := profile.ParseConfLine("", bare)
+		if key == "" {
+			key = bare
+		}
 		entries = append(entries, entry{confRank(key), append(pending, line)})
 		pending = nil
 	}
@@ -381,9 +384,10 @@ func replaceFields(path, text string, fields []Field, expected *Identity) (bool,
 	for _, f := range fields {
 		names[f.Key] = true
 	}
+	delete(names, "")
 	var rows []string
 	for _, line := range strings.Split(text, "\n") {
-		key, _, _ := strings.Cut(strings.Trim(line, " \t\r"), "=")
+		key, _, _ := profile.ParseConfLine("", strings.Trim(line, " \t\r"))
 		if !names[key] {
 			rows = append(rows, line)
 		}

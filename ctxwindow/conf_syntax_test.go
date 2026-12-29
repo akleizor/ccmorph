@@ -47,6 +47,22 @@ func TestReadConfUsesTheLaunchSyntax(t *testing.T) {
 	}
 }
 
+func TestReplaceFieldsUsesProfileParseConfLine(t *testing.T) {
+	text := "type=gateway\n# keep comment\nmodel=old=x\ncontext_window.z=200000\ncontext_window.a=100000\n"
+	path := filepath.Join(t.TempDir(), "p.conf")
+	write(t, path, text)
+
+	fields := []Field{{Key: "model", Value: str("new=x")}, {Key: "context_window.z"}}
+	if ok, err := replaceFields(path, text, fields, nil); !ok || err != nil {
+		t.Fatalf("replaceFields: ok=%v, err=%v", ok, err)
+	}
+
+	want := "type=gateway\n\nmodel=new=x\n\n# keep comment\ncontext_window.a=100000\n"
+	if got := read(t, path); got != want {
+		t.Fatalf("conf = %q, want %q", got, want)
+	}
+}
+
 // The snapshot every discovery write starts from refuses the same conf: the
 // identity stays pinned, the fields stay empty, and nothing is written.
 func TestSnapshotRefusesWhatTheLaunchRefuses(t *testing.T) {

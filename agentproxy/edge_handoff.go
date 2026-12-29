@@ -20,8 +20,15 @@ import (
 // lease is the subset of daemonclient.DaemonLease the edge needs; a nil lease means
 // no daemon is in use.
 type lease interface {
-	Dead() bool
+	Lost() <-chan struct{}
 	Close()
+}
+
+// A lease entry's identity guards recovery against a newer handoff, even if
+// the newer handoff has the same ID. Its context is canceled on replacement.
+type watchedLease struct {
+	lease
+	cancel context.CancelFunc
 }
 
 type edgeHandoff struct {
@@ -40,9 +47,9 @@ type edgeHandoff struct {
 	// leaseFn is the lease capability fixed at construction: NewEdge wires it
 	// from Daemon when present, and a nil value means this edge cannot lease.
 	leaseFn func(ctx context.Context, profile, model string) (string, lease, error)
-	// leases are the daemon leases held for the route ("" key) and each
-	// switched profile; closed on replacement and in Stop.
-	leases     map[string]lease
+	// The route is leased at startup; switched profiles also watch for lease EOF.
+	leases     map[string]*watchedLease
+	watchers   sync.WaitGroup
 	routeLease lease
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -60,7 +67,7 @@ type endpoint struct {
 func (h *edgeHandoff) init(e *Edge) {
 	h.handoff = map[string]endpoint{}
 	h.held = map[string]any{}
-	h.leases = map[string]lease{}
+	h.leases = map[string]*watchedLease{}
 	h.ctx, h.cancel = context.WithCancel(context.Background())
 	if h.leaseFn == nil && e.Daemon != nil {
 		h.leaseFn = func(ctx context.Context, profile, model string) (string, lease, error) {
@@ -86,10 +93,9 @@ func (h *edgeHandoff) stopCtx() context.Context {
 
 func (h *edgeHandoff) cancelLeases() {
 	h.mu.Lock()
-	cancel := h.cancel
-	h.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	defer h.mu.Unlock()
+	if h.cancel != nil {
+		h.cancel()
 	}
 }
 
@@ -108,7 +114,7 @@ func (h *edgeHandoff) acquireRouteLease(e *Edge) (string, error) {
 	if e.Daemon != nil {
 		model = e.Daemon.Model
 	}
-	upstream, l, err := h.acquireLease("", model)
+	upstream, l, err := h.acquireLease(h.stopCtx(), "", model)
 	if err != nil {
 		return "", err
 	}
@@ -124,11 +130,11 @@ func (h *edgeHandoff) acquireRouteLease(e *Edge) (string, error) {
 // acquireLease asks this edge's construction-time lease capability for a lease
 // on profile (empty means the route profile). Without one it returns a normal
 // error so a handoff never panics or publishes held evidence.
-func (h *edgeHandoff) acquireLease(profile, model string) (string, lease, error) {
+func (h *edgeHandoff) acquireLease(ctx context.Context, profile, model string) (string, lease, error) {
 	if h.leaseFn == nil {
 		return "", nil, errors.New("no daemon lease capability")
 	}
-	return h.leaseFn(h.stopCtx(), profile, model)
+	return h.leaseFn(ctx, profile, model)
 }
 
 func daemonLease(ctx context.Context, daemon *DaemonConfig, parent int, log io.Writer, profile, model string) (string, lease, error) {
@@ -154,17 +160,18 @@ func (h *edgeHandoff) stopLeases() {
 	h.mu.Lock()
 	ls := make([]lease, 0, len(h.leases)+1)
 	for _, l := range h.leases {
-		ls = append(ls, l)
+		ls = append(ls, l.lease)
 	}
 	if h.routeLease != nil {
 		ls = append(ls, h.routeLease)
 	}
-	h.leases = map[string]lease{}
+	h.leases = map[string]*watchedLease{}
 	h.routeLease = nil
 	h.mu.Unlock()
 	for _, l := range ls {
 		l.Close()
 	}
+	h.watchers.Wait()
 }
 
 func heldPath(bridgeDir string, parent int) string {
@@ -334,30 +341,133 @@ func (h *edgeHandoff) acceptMovedHandoff(e *Edge, profile, hand, taken string) {
 		os.Link(taken, hand) // another edge's, moved by a race: back, unless a newer stands
 		return
 	}
-	var replaced lease
-	if ep.daemon {
-		// A daemon-backed handoff acquires its own lease on the long-lived
-		// edge process; the prewarmed lease from --switch only made this fast.
-		upstream, l, err := h.acquireLease(profile, ep.model)
-		if err != nil {
-			e.logf("handoff %s: %v", profile, err)
-			return
-		}
-		ep.upstream = upstream
-		h.mu.Lock()
-		replaced = h.leases[profile]
-		h.leases[profile] = l
-		h.mu.Unlock()
+	ep, l, err := h.resolveHandoff(h.stopCtx(), profile, ep)
+	if err != nil {
+		e.logf("handoff %s: %v", profile, err)
+		return
 	}
-	e.backoff.clear(profile) // a fresh handoff starts unblocked
+	h.replaceHandoff(e, profile, ep, l, moved["id"], nil)
+}
+
+func (h *edgeHandoff) resolveHandoff(ctx context.Context, profile string, ep endpoint) (endpoint, lease, error) {
+	if !ep.daemon {
+		return ep, nil, nil
+	}
+	// The prewarmed lease from --switch only made this fast. The edge acquires
+	// its own lease, both on the initial handoff and after a lost stream.
+	upstream, l, err := h.acquireLease(ctx, profile, ep.model)
+	if err != nil {
+		return endpoint{}, nil, err
+	}
+	if l != nil {
+		select {
+		case <-l.Lost():
+			l.Close()
+			return endpoint{}, nil, errors.New("daemon lease closed before handoff")
+		default:
+		}
+	}
+	ep.upstream, ep.daemon = upstream, l != nil
+	return ep, l, nil
+}
+
+// replaceHandoff commits the endpoint, held ID and lease together. Only the
+// current lease's watcher may commit a recovery; a new handoff has no guard.
+func (h *edgeHandoff) replaceHandoff(e *Edge, profile string, ep endpoint, l lease, id any, expected *watchedLease) {
 	h.mu.Lock()
+	replaced := h.leases[profile]
+	if h.ctx.Err() != nil || (expected != nil && replaced != expected) {
+		h.mu.Unlock()
+		if l != nil {
+			l.Close()
+		}
+		return
+	}
+	if replaced != nil {
+		replaced.cancel()
+	}
+	delete(h.leases, profile)
+	if l != nil {
+		h.installWatcher(e, profile, ep, l)
+	}
+	if expected == nil {
+		h.held[profile] = id
+	}
+	e.backoff.clear(profile)
 	h.handoff[profile] = ep
-	h.held[profile] = moved["id"]
 	h.mu.Unlock()
 	if replaced != nil {
 		replaced.Close()
 	}
-	h.publishHeld(e) // an unwritten word never loses the take
+	h.publishHeld(e)
+}
+
+// installWatcher runs under mu, which serializes registration with shutdown.
+func (h *edgeHandoff) installWatcher(e *Edge, profile string, ep endpoint, l lease) {
+	ctx, cancel := context.WithCancel(h.ctx)
+	entry := &watchedLease{lease: l, cancel: cancel}
+	h.leases[profile] = entry
+	if lost := l.Lost(); lost != nil {
+		h.watchers.Go(func() {
+			select {
+			case <-ctx.Done():
+			case <-lost:
+				h.recoverHandoff(ctx, e, profile, ep, entry)
+			}
+		})
+	}
+}
+
+func (h *edgeHandoff) recoverHandoff(ctx context.Context, e *Edge, profile string, ep endpoint, entry *watchedLease) {
+	// The daemon client already retries transport failures within each attempt.
+	// Bound the outer retries too: its bool result can hide a permanent failure.
+	const maxAttempts = 5
+	backoff := 100 * time.Millisecond
+	for attempt := range maxAttempts {
+		if ctx.Err() != nil {
+			return
+		}
+		next, l, err := h.resolveHandoff(ctx, profile, ep)
+		if err == nil {
+			h.replaceHandoff(e, profile, next, l, nil, entry)
+			return
+		}
+		if errors.Is(err, os.ErrNotExist) || attempt == maxAttempts-1 {
+			h.dropHandoff(e, profile, entry, err)
+			return
+		}
+		if !waitForLeaseRetry(ctx, backoff) {
+			return
+		}
+		backoff *= 2
+	}
+}
+
+func waitForLeaseRetry(ctx context.Context, backoff time.Duration) bool {
+	t := time.NewTimer(backoff)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (h *edgeHandoff) dropHandoff(e *Edge, profile string, entry *watchedLease, err error) {
+	h.mu.Lock()
+	if h.ctx.Err() != nil || h.leases[profile] != entry {
+		h.mu.Unlock()
+		return
+	}
+	entry.cancel()
+	delete(h.leases, profile)
+	delete(h.handoff, profile)
+	delete(h.held, profile)
+	h.mu.Unlock()
+	entry.Close()
+	e.logf("handoff %s: lease recovery failed: %v", profile, err)
+	h.publishHeld(e)
 }
 
 // takeAll takes every handoff waiting, within a second of its writing, so the
@@ -425,9 +535,9 @@ func forgetMovedRecord(path, parentStarted string) {
 }
 
 // Stop ends this proxy's handoff work for good, before its last cleanup: it
-// waits for a take in progress to finish (its taken.* file, which holds a key,
-// is gone when it does) and for the pollers Run started (close Run's done
-// first), and from then on nothing takes a handoff or writes held.<pid>.json,
+// cancels and joins lease watchers, waits for a take in progress to finish
+// (including removal of its taken.* key file) and joins the pollers started by
+// Run (close Run's done first). Nothing then takes a handoff or writes held records,
 // so ForgetHeld after it is the last word.
 func (e *Edge) Stop() {
 	e.handoffs.stop()
