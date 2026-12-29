@@ -26,8 +26,12 @@ func TestStartGatewayAuthGuards(t *testing.T) {
 	if _, err := StartGateway(GatewayOptions{Listen: "127.0.0.1:0", Resolve: noop}); err == nil {
 		t.Fatal("expected error when no token and AllowUnauthenticated=false")
 	}
-	if _, err := StartGateway(GatewayOptions{Listen: "0.0.0.0:0", AllowUnauthenticated: true, Resolve: noop}); err == nil {
-		t.Fatal("expected error for AllowUnauthenticated on non-loopback address")
+	for _, listen := range []string{"0.0.0.0:0", ":0"} {
+		gw, err := StartGateway(GatewayOptions{Listen: listen, AllowUnauthenticated: true, Resolve: noop})
+		if err == nil {
+			gw.Close()
+			t.Errorf("expected error for AllowUnauthenticated on wildcard address %q", listen)
+		}
 	}
 	gw, err := StartGateway(GatewayOptions{Listen: "127.0.0.1:0", AllowUnauthenticated: true, Resolve: noop})
 	if err != nil {

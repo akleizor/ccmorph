@@ -21,7 +21,8 @@ and the Go unit and AST-guard tests in each package. `make test` and `make gate`
 run the full suite in parallel, using disjoint scratch homes. The suites mostly
 wait on process spawns, so the full suite takes about a minute on a quiet host
 (see [test runtime](test-runtime.md)). Run `make test-go-race` separately to run
-Go tests with `-race ./...`.
+the default Go suite with `-race ./...` and the CLI harness suite with
+`-race -tags ccmorph_test_harness ./cli`.
 
 ## Scope and ownership
 

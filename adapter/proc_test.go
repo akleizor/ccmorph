@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -36,6 +37,57 @@ func TestTrackedChildAliveMatchesIdentity(t *testing.T) {
 				t.Errorf("alive() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestTetherStopsOnlyTheRegisteredIdentity(t *testing.T) {
+	startChild := func(cmd *exec.Cmd) *proc {
+		t.Helper()
+		p, err := start(cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { p.kill(); <-p.done })
+		return p
+	}
+	registered := startChild(exec.Command("/bin/sleep", "30"))
+	pid := registered.cmd.Process.Pid
+	started, ok := pidstate.StartToken(pid)
+	if !ok || started == "" {
+		t.Skip("process start token unavailable")
+	}
+
+	// Keep the recycled PID alive until EOF. A clean exit proves it survived
+	// both signals, unlike a liveness probe that could also see a zombie.
+	cmd := exec.Command("/bin/cat")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	recycled := startChild(cmd)
+	recycledPID := cmd.Process.Pid
+	recycledStart, ok := pidstate.StartToken(recycledPID)
+	if !ok || recycledStart == "" {
+		t.Fatal("start token unavailable for second child")
+	}
+	input := fmt.Sprintf("%d %s\n%d %s-stale\n", pid, started, recycledPID, recycledStart)
+	if code := tetherFrom([]string{"0", ""}, strings.NewReader(input)); code != 0 {
+		t.Fatalf("Tether returned %d", code)
+	}
+
+	_ = stdin.Close()
+	<-recycled.done
+	if !cmd.ProcessState.Success() {
+		t.Errorf("tether signaled the recycled PID: %v", cmd.ProcessState)
+	}
+	select {
+	case <-registered.done:
+		if got := registered.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal(); got != syscall.SIGTERM {
+			t.Errorf("registered child exit signal = %v, want SIGTERM", got)
+		}
+	case <-time.After(stopGrace):
+		t.Fatal("tether did not stop the registered child")
 	}
 }
 

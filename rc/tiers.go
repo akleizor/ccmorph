@@ -179,30 +179,19 @@ func (s *EnvSession) ReadProfileTiers(ctx context.Context, route string) (map[st
 		return nil, false
 	}
 	ptype, _ := doc["type"].(string)
-	if ptype != "" {
-		if s.routeTypes == nil {
-			s.routeTypes = make(map[string]string)
-		}
-		s.routeTypes[route] = ptype
+	rawTiers := profileTierObject(doc, ptype)
+	if rawTiers == nil {
+		return nil, false
 	}
+	if s.routeTypes == nil {
+		s.routeTypes = make(map[string]string)
+	}
+	s.routeTypes[route] = ptype
 	if s.routeModelMaps == nil {
 		s.routeModelMaps = make(map[string]map[string]string)
 	}
 	s.routeModelMaps[route] = CleanModelMap(doc["model_map"])
 
-	var rawTiers map[string]any
-	if ptype == "provider" {
-		if tr, ok := doc["tiers_route"].(map[string]any); ok {
-			rawTiers = tr
-		}
-	}
-	if rawTiers == nil {
-		tr, ok := doc["tiers"].(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		rawTiers = tr
-	}
 	tiers := make(map[string]string, len(rawTiers))
 	for alias, raw := range rawTiers {
 		if m, ok := raw.(string); ok {
@@ -212,8 +201,18 @@ func (s *EnvSession) ReadProfileTiers(ctx context.Context, route string) (map[st
 	return tiers, true
 }
 
-// RouteModelMap returns a copy of the exact-ID model_map last read for route
-// by ReadProfileTiers / RouteTiers.
+func profileTierObject(doc map[string]any, profileType string) map[string]any {
+	if profileType == "provider" {
+		if tr, ok := doc["tiers_route"].(map[string]any); ok {
+			return tr
+		}
+	}
+	tr, _ := doc["tiers"].(map[string]any)
+	return tr
+}
+
+// RouteModelMap returns a copy of the last successfully read exact-ID model map
+// for route, or an empty map if there is none.
 func (s *EnvSession) RouteModelMap(route string) map[string]string {
 	out := make(map[string]string)
 	if s != nil && s.routeModelMaps != nil {
@@ -247,12 +246,19 @@ func ProfileStamps(stateRoot string, routes []string) []ProfileStamp {
 	return stamps
 }
 
+// HasRouteTiers reports whether RouteTiers has read this route successfully,
+// including profiles that declare no pins.
+func (s *EnvSession) HasRouteTiers(route string) bool {
+	_, ok := s.routeTiers[route]
+	return ok
+}
+
 // RouteTiers resolves the {alias: model} pins a supervisor host for route
 // applies: for provider routes every declared modelid alias (including
 // same-family IDs) overlaid by explicit `tier.<alias>=<model>` lines; for other
-// routes TierMap filtered to modelid tier aliases. The boolean reports whether
-// the profile read succeeded. A failed read reuses the last read map for route
-// and logs once per unread episode.
+// routes HostTierMap filtered to modelid tier aliases. The boolean reports whether
+// the profile read succeeded. A failed read overlays current config pins on the
+// last successfully read tiers (if any) and logs once until a read succeeds.
 func (s *EnvSession) RouteTiers(ctx context.Context, route, configText string) (map[string]string, bool) {
 	read, ok := s.ReadProfileTiers(ctx, route)
 	if !ok {

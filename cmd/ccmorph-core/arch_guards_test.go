@@ -1009,68 +1009,151 @@ func confSeparator(expr ast.Expr, info *types.Info) string {
 	return guardString(expr, info)
 }
 
+type confFunction struct {
+	callees         []*confFunction
+	splits          []token.Pos
+	reads, lines    bool
+	names, confPath bool
+}
+
+func confReader(call *ast.CallExpr, info *types.Info) bool {
+	callee := guardIdent(call.Fun)
+	switch guardMember(callee, info, "os") {
+	case "ReadFile", "Open":
+		return true
+	}
+	return guardMember(callee, info, "github.com/akleizor/ccmorph/util/paths") == "ReadRegularFile"
+}
+
+// Resolve filename helpers and initializers only from a read's path argument.
+func confPathArgument(expr ast.Expr, bodies map[*types.Func]*ast.BlockStmt, values guardValues) bool {
+	seen := map[*ast.BlockStmt]bool{}
+	return values.matches(expr, false, func(e ast.Expr, visit func(ast.Expr) bool) bool {
+		if strings.HasSuffix(guardString(e, values.info), ".conf") {
+			return true
+		}
+		switch e := e.(type) {
+		case *ast.BinaryExpr:
+			return visit(e.X) || visit(e.Y)
+		case *ast.CallExpr:
+			return slices.ContainsFunc(e.Args, visit) || confPathResult(bodies[calleeFunc(e, values.info)], seen, visit)
+		}
+		return false
+	})
+}
+
+func confPathResult(body *ast.BlockStmt, seen map[*ast.BlockStmt]bool, visit func(ast.Expr) bool) bool {
+	if body == nil || seen[body] {
+		return false
+	}
+	seen[body] = true
+	defer delete(seen, body)
+	found := false
+	ast.Inspect(body, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.ReturnStmt:
+			found = found || slices.ContainsFunc(n.Results, visit)
+		}
+		return !found
+	})
+	return found
+}
+
+func (f *confFunction) recordSplit(call *ast.CallExpr, info *types.Info) {
+	callee := guardIdent(call.Fun)
+	method := guardMember(callee, info, "strings")
+	if method == "" {
+		method = guardMember(callee, info, "bytes")
+	}
+	f.lines = f.lines || method == "Lines" || guardMember(callee, info, "bufio") == "NewScanner"
+	if len(call.Args) < 2 {
+		return
+	}
+	sep := confSeparator(call.Args[1], info)
+	switch method {
+	case "Split", "SplitSeq", "Cut", "SplitN", "SplitAfter", "SplitAfterN", "Index", "IndexAny":
+		f.lines = f.lines || sep == "\n" && method != "Index" && method != "IndexAny"
+		if sep == "=" {
+			f.splits = append(f.splits, call.Pos())
+		}
+	case "IndexByte":
+		if v := info.Types[call.Args[1]].Value; v != nil && v.Kind() == constant.Int && constant.Compare(v, token.EQL, constant.MakeInt64('=')) {
+			f.splits = append(f.splits, call.Pos())
+		}
+	}
+}
+
+func confParserName(name string) bool {
+	name = strings.ToLower(name)
+	return strings.Contains(name, "conf") && slices.ContainsFunc([]string{"parse", "read", "load", "fields"}, func(word string) bool {
+		return strings.Contains(name, word)
+	})
+}
+
 // scanConfLineSplits guards the one conf-line grammar: profile.ParseConf.
-func scanConfLineSplits(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
-	var findings []string
-	for _, f := range files {
-		if strings.HasPrefix(fset.PositionFor(f.Pos(), false).Filename, "profile/") {
+func scanConfLineSplits(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	functions := map[*types.Func]*confFunction{}
+	bodies := map[*types.Func]*ast.BlockStmt{}
+	for _, file := range files {
+		if strings.HasPrefix(fset.PositionFor(file.Pos(), false).Filename, "profile/") {
 			continue
 		}
-		for _, decl := range f.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
-				continue
-			}
-			var reads, names, splitsLines bool
-			var splitsFields []token.Pos
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				switch n := n.(type) {
-				case *ast.CallExpr:
-					callee := guardIdent(n.Fun)
-					switch guardMember(callee, info, "os") {
-					case "ReadFile", "Open":
-						reads = true
-					}
-					reads = reads || guardMember(callee, info, "github.com/akleizor/ccmorph/util/paths") == "ReadRegularFile"
-					splitsLines = splitsLines || guardMember(callee, info, "bufio") == "NewScanner"
-					method := guardMember(callee, info, "strings")
-					if method == "" {
-						method = guardMember(callee, info, "bytes")
-					}
-					if method == "Lines" {
-						splitsLines = true
-					}
-					if len(n.Args) < 2 || method == "" {
-						break
-					}
-					sep := confSeparator(n.Args[1], info)
-					switch method {
-					case "Split", "SplitSeq":
-						splitsLines = splitsLines || sep == "\n"
-						if sep == "=" {
-							splitsFields = append(splitsFields, n.Pos())
-						}
-					case "Cut", "SplitN", "SplitAfter", "SplitAfterN", "Index", "IndexAny":
-						if sep == "=" {
-							splitsFields = append(splitsFields, n.Pos())
-						}
-					case "IndexByte":
-						if v := info.Types[n.Args[1]].Value; v != nil && constant.Compare(v, token.EQL, constant.MakeInt64('=')) {
-							splitsFields = append(splitsFields, n.Pos())
-						}
-					}
-				case ast.Expr:
-					names = names || strings.HasSuffix(guardString(n, info), ".conf")
-				}
-				return true
-			})
-			name := strings.ToLower(fn.Name.Name)
-			if reads && names || splitsLines && strings.HasPrefix(name, "parse") && strings.Contains(name, "conf") {
-				for _, pos := range splitsFields {
-					findings = append(findings, fset.PositionFor(pos, false).String())
-				}
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
+				obj := info.Defs[fn.Name].(*types.Func)
+				functions[obj], bodies[obj] = &confFunction{}, fn.Body
 			}
 		}
+	}
+	values := collectGuardValues(files, pkg, info)
+	var seeds []*confFunction
+	for fn, facts := range functions {
+		// The walk also covers calls and splits inside nested function literals.
+		facts.collect(bodies[fn], functions, bodies, values)
+		if facts.reads && (facts.names || facts.confPath) || facts.lines && confParserName(fn.Name()) {
+			seeds = append(seeds, facts)
+		}
+	}
+	return confSplitFindings(fset, seeds)
+}
+
+func (f *confFunction) collect(body *ast.BlockStmt, functions map[*types.Func]*confFunction, bodies map[*types.Func]*ast.BlockStmt, values guardValues) {
+	for node := range ast.Preorder(body) {
+		switch n := node.(type) {
+		case *ast.CallExpr:
+			if target := functions[calleeFunc(n, values.info)]; target != nil {
+				f.callees = append(f.callees, target)
+			}
+			if confReader(n, values.info) && len(n.Args) > 0 {
+				f.reads = true
+				f.confPath = f.confPath || confPathArgument(n.Args[0], bodies, values)
+			}
+			f.recordSplit(n, values.info)
+		case ast.Expr:
+			f.names = f.names || strings.HasSuffix(guardString(n, values.info), ".conf")
+		}
+	}
+}
+
+func confSplitFindings(fset *token.FileSet, seeds []*confFunction) []string {
+	var positions []token.Pos
+	seen := map[*confFunction]bool{}
+	for len(seeds) > 0 {
+		f := seeds[len(seeds)-1]
+		seeds = seeds[:len(seeds)-1]
+		if seen[f] {
+			continue
+		}
+		seen[f] = true
+		positions = append(positions, f.splits...)
+		seeds = append(seeds, f.callees...)
+	}
+	slices.Sort(positions)
+	var findings []string
+	for _, pos := range positions {
+		findings = append(findings, fset.PositionFor(pos, false).String())
 	}
 	return findings
 }
@@ -1115,6 +1198,37 @@ func readSettings() {
 	}
 }
 `, scanConfLineSplits, 7)
+
+	assertGuardFixture(t, "cli/conf.go", `package cli
+import ("os"; "path/filepath"; "strings")
+func readConf(dir, name string) {
+	b, _ := os.ReadFile(filepath.Join(dir, name+".conf"))
+	auditFields(string(b))
+}
+func auditFields(raw string) {
+	for _, line := range strings.Split(raw, "\n") {
+		_, _, _ = strings.Cut(line, "=")
+	}
+}
+`, scanConfLineSplits, 9)
+
+	assertGuardFixture(t, "cli/conf.go", `package cli
+import ("os"; "strings")
+var suffix = ".conf"
+func filename(name string) string { return name + suffix }
+func load(name string) {
+	path := filename(name)
+	b, _ := os.ReadFile(path)
+	func() { decoder{}.decode(string(b)) }()
+}
+type decoder struct{}
+func (d decoder) decode(raw string) { fields(raw) }
+func fields(raw string) {
+	for _, line := range strings.Split(raw, "\n") {
+		_, _, _ = strings.Cut(line, "=")
+	}
+}
+`, scanConfLineSplits, 14)
 
 	// The actual pre-ParseConf pattern from agentproxy/budget.go (#1372).
 	assertGuardFixture(t, "agentproxy/budget.go", `package agentproxy
@@ -1830,8 +1944,152 @@ func scanCliTestOnly(tree fs.FS) ([]string, error) {
 	return findings, nil
 }
 
+// The direct CLI entrypoint bypasses main.go's arity and dispatch tables.
+func directCliVerbAllowed(fn, verb string) bool {
+	switch fn {
+	case "Verb":
+		return verb == "main"
+	case "verb":
+		return slices.Contains([]string{"hop", "reload", "_slash_prompt", "list", "use", "inspect", "rm", "mv", "_ui", "profile", "sessions", "serve"}, verb)
+	case "auxiliaryVerb":
+		return slices.Contains([]string{"get", "set", "_menu", "config", "add", "login", "models", "_models", "quota", "_plugin_dirs", "router"}, verb)
+	}
+	return false
+}
+
+func cliArgZero(expr ast.Expr) bool {
+	index, ok := ast.Unparen(expr).(*ast.IndexExpr)
+	if !ok {
+		return false
+	}
+	arg, _ := ast.Unparen(index.X).(*ast.Ident)
+	zero, _ := ast.Unparen(index.Index).(*ast.BasicLit)
+	return arg != nil && arg.Name == "args" && zero != nil && zero.Kind == token.INT && zero.Value == "0"
+}
+
+func cliVerbComparison(n *ast.BinaryExpr) ast.Expr {
+	if n.Op != token.EQL && n.Op != token.NEQ {
+		return nil
+	}
+	if cliArgZero(n.X) {
+		return n.Y
+	}
+	if cliArgZero(n.Y) {
+		return n.X
+	}
+	return nil
+}
+
+func scanDirectCliVerbs(file *ast.File, report func(token.Pos, string)) {
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil || !slices.Contains([]string{"Verb", "verb", "auxiliaryVerb"}, fn.Name.Name) {
+			continue
+		}
+		check := func(e ast.Expr) {
+			if verb, ok := cliStringLiteral(e); !ok || !directCliVerbAllowed(fn.Name.Name, verb) {
+				report(e.Pos(), "unlisted direct CLI verb "+strconv.Quote(verb))
+			}
+		}
+		for node := range ast.Preorder(fn.Body) {
+			switch n := node.(type) {
+			case *ast.CaseClause:
+				for _, e := range n.List {
+					check(e)
+				}
+			case *ast.BinaryExpr:
+				if e := cliVerbComparison(n); fn.Name.Name == "Verb" && e != nil {
+					check(e)
+				}
+			}
+		}
+	}
+}
+
+var productionCoreCommands = []string{
+	"translator", "adapter", "daemon", "rc", "rc-hosts", "edge-proxy", "tether", "settings-compose",
+	"launch", "ccmorph", "cli", "install", "util", "usage-row", "usage-compact", "shim", "quota", "usage-export",
+}
+
+func scanCoreCommandKeys(value ast.Expr, report func(token.Pos, string)) {
+	literal, ok := ast.Unparen(value).(*ast.CompositeLit)
+	if !ok {
+		report(value.Pos(), "commands must declare its production keys in a map literal")
+		return
+	}
+	for _, entry := range literal.Elts {
+		pair, ok := entry.(*ast.KeyValueExpr)
+		if !ok {
+			report(entry.Pos(), "missing production core command key")
+			continue
+		}
+		if command, ok := cliStringLiteral(pair.Key); !ok || !slices.Contains(productionCoreCommands, command) {
+			report(pair.Key.Pos(), "unlisted core command "+strconv.Quote(command))
+		}
+	}
+}
+
+func scanCoreCommands(file *ast.File, report func(token.Pos, string)) {
+	for _, decl := range file.Decls {
+		d, ok := decl.(*ast.GenDecl)
+		if !ok || d.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range d.Specs {
+			v := spec.(*ast.ValueSpec)
+			for i, name := range v.Names {
+				if name.Name == "commands" {
+					if len(v.Values) != len(v.Names) {
+						report(name.Pos(), "commands must declare its production map literal")
+						return
+					}
+					scanCoreCommandKeys(v.Values[i], report)
+					return
+				}
+			}
+		}
+	}
+	report(file.Package, "missing production commands map")
+}
+
+func scanProductionDispatch(tree fs.FS, path string, scan func(*ast.File, func(token.Pos, string))) ([]string, error) {
+	ctx := build.Default
+	ctx.BuildTags = nil
+	ctx.OpenFile = func(name string) (io.ReadCloser, error) { return tree.Open(filepath.ToSlash(name)) }
+	platforms := append(slices.Clone(typedBuildPlatforms), runtime.GOOS+"/"+runtime.GOARCH)
+	for _, platform := range platforms {
+		ctx.GOOS, ctx.GOARCH, _ = strings.Cut(platform, "/")
+		ships, err := ctx.MatchFile(filepath.Dir(path), filepath.Base(path))
+		if err != nil {
+			return nil, err
+		}
+		if ships {
+			return scanDispatchFile(tree, path, scan)
+		}
+	}
+	return nil, fmt.Errorf("%s: missing production dispatch file from default build", path)
+}
+
+func scanDispatchFile(tree fs.FS, path string, scan func(*ast.File, func(token.Pos, string))) ([]string, error) {
+	src, err := fs.ReadFile(tree, path)
+	if err != nil {
+		return nil, err
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
+	if err != nil {
+		return nil, err
+	}
+	var findings []string
+	scan(file, func(pos token.Pos, problem string) {
+		findings = append(findings, fset.PositionFor(pos, false).String()+": "+problem)
+	})
+	return findings, nil
+}
+
 func TestNoTestOnly(t *testing.T) {
 	t.Parallel()
+	t.Run("dispatch-tables", testProductionDispatchTables)
 	findings, err := scanCliTestOnly(os.DirFS(repoRoot(t)))
 	if err != nil {
 		t.Fatal(err)
@@ -1887,6 +2145,44 @@ func dispatchEnvKeys(a string) (int, bool) { return 0, a == "_env_keys" }
 			got, err := scanCliTestOnly(fixture)
 			if err != nil || len(got) != tc.want || tc.want > 0 && !strings.HasPrefix(got[0], name+":") {
 				t.Fatalf("findings = %v, err = %v; want %d at %s", got, err, tc.want, name)
+			}
+		})
+	}
+}
+
+func testProductionDispatchTables(t *testing.T) {
+	for _, surface := range []struct {
+		path, source string
+		scan         func(*ast.File, func(token.Pos, string))
+	}{
+		{"cli/verbs.go", `package cli
+func (flow *verbCLI) auxiliaryVerb(verb string) int {
+	switch verb {
+	case "quota":
+	case "dump-env-for-tests":
+	}
+	return 0
+}
+`, scanDirectCliVerbs},
+		{"cmd/ccmorph-core/main.go", `package main
+var commands = map[string]func([]string) int{
+	"cli": func(a []string) int { return 0 },
+	"dump-env-for-tests": func(a []string) int { return 0 },
+}
+`, scanCoreCommands},
+	} {
+		t.Run(surface.path, func(t *testing.T) {
+			findings, err := scanProductionDispatch(os.DirFS(repoRoot(t)), surface.path, surface.scan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, finding := range findings {
+				t.Errorf("%s: keep test dispatch behind the ccmorph_test_harness tag", finding)
+			}
+			fixture := fstest.MapFS{surface.path: {Data: []byte(surface.source)}}
+			findings, err = scanProductionDispatch(fixture, surface.path, surface.scan)
+			if err != nil || len(findings) != 1 || !strings.HasSuffix(findings[0], `"dump-env-for-tests"`) {
+				t.Fatalf("mutation findings = %v, err = %v; want one finding for dump-env-for-tests", findings, err)
 			}
 		})
 	}

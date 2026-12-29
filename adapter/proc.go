@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -318,7 +319,7 @@ func stopProcesses(procs ...*proc) {
 // gone the tether stops every child with the same TERM-then-KILL grace and
 // removes the state directory holding the credential.
 // One tether watches every child of its adapter (#29): the first call starts it
-// with the state dir, and every call hands it one more child pid on its stdin,
+// with the state dir, and every call registers one more child on its stdin,
 // so an adapter with a translator still costs one process, not two.
 var tether = tetherImpl
 
@@ -341,6 +342,7 @@ func WatchChild(pid int) error {
 }
 
 func watchChild(exe string, pid int, state string) error {
+	started, _ := pidstate.StartToken(pid)
 	tetherMu.Lock()
 	defer tetherMu.Unlock()
 	if tetherIn == nil {
@@ -364,6 +366,10 @@ func watchChild(exe string, pid int, state string) error {
 	}
 	// The pipe is close-on-exec, so no child inherits it: it reaches EOF only
 	// when the adapter itself goes.
+	if started != "" {
+		_, err := fmt.Fprintf(tetherIn, "%d %s\n", pid, started)
+		return err
+	}
 	_, err := fmt.Fprintf(tetherIn, "%d\n", pid)
 	return err
 }
@@ -436,24 +442,43 @@ func (c trackedChild) alive() bool {
 	return pidstate.ParentAlive(c.pid, c.started, pidstate.StartToken)
 }
 
-func readTetherChildren(mu *sync.Mutex, children *[]trackedChild, done chan<- struct{}) {
-	s := bufio.NewScanner(os.Stdin)
+func readTetherChildren(input io.Reader, mu *sync.Mutex, children *[]trackedChild, done chan<- struct{}) {
+	defer close(done)
+	s := bufio.NewScanner(input)
 	for s.Scan() {
-		pid, err := strconv.Atoi(strings.TrimSpace(s.Text()))
-		if err == nil && pid > 0 {
-			started, _ := pidstate.StartToken(pid)
-			mu.Lock()
-			*children = append(*children, trackedChild{pid: pid, started: started})
-			mu.Unlock()
+		fields := strings.Fields(s.Text())
+		if len(fields) == 0 {
+			continue
 		}
+		pid, err := strconv.Atoi(fields[0])
+		if err != nil || pid <= 0 {
+			continue
+		}
+		var started string
+		if len(fields) > 1 {
+			started = fields[1]
+		} else {
+			started, _ = pidstate.StartToken(pid)
+			if started == "" && pidstate.Probe(pid) == pidstate.Alive {
+				started, _ = pidstate.StartToken(pid)
+			}
+		}
+		if started == "" {
+			continue
+		}
+		mu.Lock()
+		*children = append(*children, trackedChild{pid: pid, started: started})
+		mu.Unlock()
 	}
-	close(done)
 }
 
-// Tether is the `ccmorph-core tether <adapter-pid> <state-dir>` body. Its stdin
-// carries the pid of every child to watch, one per line, as the adapter starts
-// them.
+// Tether is the `ccmorph-core tether <adapter-pid> <state-dir>` body. Stdin
+// carries each child's PID and, when available, its start token, one per line.
 func Tether(args []string) int {
+	return tetherFrom(args, os.Stdin)
+}
+
+func tetherFrom(args []string, input io.Reader) int {
 	if len(args) != 2 {
 		return 2
 	}
@@ -466,7 +491,7 @@ func Tether(args []string) int {
 	// Pids arrive while the adapter runs; a pid it wrote just before dying is
 	// still in the pipe when the poll below notices it is gone.
 	read := make(chan struct{})
-	go readTetherChildren(&mu, &children, read)
+	go readTetherChildren(input, &mu, &children, read)
 	for os.Getppid() == adapter {
 		time.Sleep(2 * time.Second)
 		mu.Lock()
@@ -480,9 +505,7 @@ func Tether(args []string) int {
 	mu.Lock()
 	var live []trackedChild
 	for _, c := range children {
-		if c.alive() {
-			pid := c.pid
-			_ = syscall.Kill(pid, syscall.SIGTERM)
+		if pidstate.SignalIfSame(c.pid, c.started, syscall.SIGTERM) {
 			live = append(live, c)
 		}
 	}
@@ -493,10 +516,7 @@ func Tether(args []string) int {
 		time.Sleep(200 * time.Millisecond)
 	}
 	for _, c := range live {
-		if c.alive() {
-			pid := c.pid
-			_ = syscall.Kill(pid, syscall.SIGKILL)
-		}
+		pidstate.SignalIfSame(c.pid, c.started, syscall.SIGKILL)
 	}
 	if state != "" {
 		os.RemoveAll(state)

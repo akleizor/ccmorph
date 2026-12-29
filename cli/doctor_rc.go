@@ -54,7 +54,7 @@ func hostedSupervisorRuns(s *hostedSupervisor) bool {
 // the ones this profile itself maps (GH-881): until #815 the hosts supervisor
 // kept its own hand-kept copy of the route profile's tier map, and a drifted
 // copy served phone sessions model ids the route does not serve — the gateway
-// 400 reached Alex as an adapter error on the phone before any machine said a
+// 400 reached the user as an adapter error on the phone before any machine said a
 // word. The supervisor reconciles pins per tick now, so a row that still
 // disagrees names a state the loop cannot clear (a stopped supervisor, a route
 // profile whose read keeps failing): requested-vs-served for Remote Control,

@@ -339,8 +339,7 @@ func reapGroup(pgid int, cancelNano int64) {
 	if proc.WaitGroupGone(pgid, grace) {
 		return
 	}
-	_ = syscall.Kill(-pgid, syscall.SIGKILL)
-	proc.WaitGroupGone(pgid, killConfirm)
+	proc.DrainGroup(pgid, killConfirm)
 }
 
 func (c *acpClient) markDead(err error) {

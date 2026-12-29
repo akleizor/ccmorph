@@ -1214,7 +1214,7 @@ def test_doctor_fails_a_mask_value_the_shim_refuses_issue_411(tmp_path):
 
 # GH-881: the Remote Control hosts kept a second, hand-kept copy of the route
 # profile's tier map; when it drifted, phone sessions started on the old map —
-# the gateway 400 Alex met on his phone — and nothing upstream of the phone
+# the gateway 400 the user saw on their phone — and nothing upstream of the phone
 # said so. The doctor row is that machine signal: what the hosted edge
 # published it pins (served) against what this profile itself maps (requested).
 RC_GATEWAY_CONF = ("type=apikey\nbase_url=https://example.test\napi_key=k\n"
@@ -1482,7 +1482,7 @@ def test_doctor_reports_a_hosted_edge_only_when_its_pins_are_the_question_gh_881
 def test_doctor_answers_whether_the_edge_served_what_sessions_picked_gh_977(tmp_path, case):
     """GH-977: the per-turn asked-vs-served verdict (#920) reached only the --debug
     log, so a pick set in Stark and served elsewhere was audited and forgotten and
-    Alex found the next miss before any check did. The proxy now keeps the outcome
+    the user found the next miss before any check did. The proxy now keeps the outcome
     in the state dir and doctor answers the outcome on the hosted row: misses warn
     with the last miss line, a clean run says so, and nothing is claimed for a
     record an earlier proxy wrote (identity is pid AND start, the #595 rule --

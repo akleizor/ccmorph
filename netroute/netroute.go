@@ -6,6 +6,7 @@ package netroute
 
 import (
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -166,19 +167,19 @@ func Exempt(u *url.URL) bool { return exempt(u, envAny("NO_PROXY", "no_proxy")) 
 
 // Loopback reports whether u addresses this machine's loopback: the one
 // exemption that stays under an explicit profile route, because a proxy
-// cannot reach this machine's 127.0.0.1. Its rule is net/http's own, with no
-// NO_PROXY list: "localhost" (a trailing dot and any letter case included, as
-// IsLoopbackURL reads it) or a loopback IPv4/IPv6 address, a scoped ::1
-// included.
+// cannot reach this machine's 127.0.0.1.
 func Loopback(u *url.URL) bool {
-	if u == nil {
-		return false
-	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if host == "localhost" {
+	return u != nil && LoopbackHost(u.Hostname())
+}
+
+// LoopbackHost reports whether a host without a port names localhost or a
+// loopback IP address. It does not resolve DNS or consult proxy settings.
+func LoopbackHost(host string) bool {
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
 		return true
 	}
-	return exempt(u, "")
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Unmap().IsLoopback()
 }
 
 // exempt asks httpproxy about u with noProxy as the environment's NO_PROXY:

@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/shim"
@@ -88,7 +89,7 @@ func StartGateway(o GatewayOptions) (*Gateway, error) {
 		if !o.AllowUnauthenticated {
 			return nil, errors.New("gateway requires a token (--token-file or CCMORPH_SERVE_TOKEN)")
 		}
-		if !isLoopbackListenHost(host) {
+		if !netroute.LoopbackHost(host) {
 			return nil, fmt.Errorf("gateway refuses --no-auth on non-loopback address %q", listen)
 		}
 	}
@@ -487,17 +488,6 @@ func authorizedGatewayRequest(r *http.Request, want string) bool {
 		}
 	}
 	return false
-}
-
-func isLoopbackListenHost(host string) bool {
-	if host == "" {
-		return false
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 func writeGatewayError(w http.ResponseWriter, status int, errType, msg string) {

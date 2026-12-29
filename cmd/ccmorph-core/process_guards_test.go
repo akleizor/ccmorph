@@ -281,7 +281,6 @@ const (
 var processGroupOwners = map[string]int{
 	"acpbridge/transport.go:startACPClient":       groupSetup,               // Worker transport owns wait and restart.
 	"acpbridge/transport.go:acpClient.signalTerm": groupSignal,              // Timestamp the first cancellation.
-	"acpbridge/transport.go:reapGroup":            groupSignal,              // Escalate after the remaining cancellation grace.
 	"adapter/adapter.go:runCommandContext":        groupSetup,               // Capture streams while supervising the command.
 	"cli/add.go:signalChild":                      groupSignal,              // Forward interactive signals to the child or its group.
 	"cli/prepare.go:prepare":                      groupSetup,               // Put the prepare hook in the terminal foreground.
@@ -367,7 +366,7 @@ func validatedProcessTarget(owner, operation string, call *ast.CallExpr, info *t
 		return ok && arg.Name == "sig" // Test seam; reload validates the relay child before calling.
 	case "cli/hop.go:switchHopSession", "util/shared_daemon.go:endHolder":
 		return sig == "SIGTERM"
-	case "adapter/proc.go:Tether", "util/bridge/bridge.go:bridgeStop":
+	case "util/bridge/bridge.go:bridgeStop":
 		return sig == "SIGTERM" || sig == "SIGKILL"
 	}
 	return false
@@ -598,6 +597,10 @@ func scanBoundedCmd(fset *token.FileSet, files []*ast.File, pkg *types.Package, 
 			name := groupPrimitive(guardIdent(n.Fun), info)
 			switch name {
 			case "Kill", "FindProcess":
+				if name == "Kill" && path == "adapter/proc.go" {
+					report(n.Pos())
+					break
+				}
 				if selfProcessOperation(n, info, values) {
 					if !approvedSignalReraise(path, n, stack, info, values) {
 						report(n.Pos())
@@ -1322,6 +1325,16 @@ func commandGuardParam(site commandGuardCall, i int) *types.Var {
 	return params.At(i).Origin()
 }
 
+// The transport owns cancellation grace; proc owns the kill and confirmation.
+func acpDrainsGroup(reap *types.Func, body *ast.BlockStmt, info *types.Info) bool {
+	if reap == nil || body == nil || len(body.List) == 0 || reap.Signature().Params().Len() == 0 {
+		return false
+	}
+	call := statementCall(body.List[len(body.List)-1])
+	return call != nil && guardMember(guardIdent(call.Fun), info, guardProcPath) == "DrainGroup" &&
+		guardVar(call.Args[0], info) == reap.Signature().Params().At(0)
+}
+
 // ACP transfers the running command into a returned client. Initialization
 // failures must close that same client; close owns the transport-specific reap.
 func (p groupDrainProof) acpHandoff(body *ast.BlockStmt, start *ast.CallExpr) bool {
@@ -1335,37 +1348,8 @@ func (p groupDrainProof) acpHandoff(body *ast.BlockStmt, start *ast.CallExpr) bo
 	}
 	closeMethod, _, _ := types.LookupFieldOrMethod(types.NewPointer(clientType.Type()), false, p.pkg, "close")
 	closeBody := commandBody(p.decls[closeMethod].owner)
-	reap := p.pkg.Scope().Lookup("reapGroup")
-	reapBody := commandBody(p.decls[reap].owner)
-	if closeBody == nil || reapBody == nil {
-		return false
-	}
-	// The cancellation grace is owned by reapGroup, not proc.StopGroup.
-	if len(reapBody.List) == 0 {
-		return false
-	}
-	reapCall := statementCall(reapBody.List[len(reapBody.List)-1])
-	if reapCall == nil || guardMember(guardIdent(reapCall.Fun), p.info, guardProcPath) != "WaitGroupGone" {
-		return false
-	}
-	pgid := reap.(*types.Func).Signature().Params().At(0)
-	if guardVar(reapCall.Args[0], p.info) != pgid {
-		return false
-	}
-	killsGroup := false
-	for _, stmt := range reapBody.List {
-		assign, ok := stmt.(*ast.AssignStmt)
-		if !ok || len(assign.Rhs) != 1 {
-			continue
-		}
-		call, ok := ast.Unparen(assign.Rhs[0]).(*ast.CallExpr)
-		if !ok || guardMember(guardIdent(call.Fun), p.info, "syscall") != "Kill" || guardMember(guardIdent(call.Args[1]), p.info, "syscall") != "SIGKILL" {
-			continue
-		}
-		neg, ok := ast.Unparen(call.Args[0]).(*ast.UnaryExpr)
-		killsGroup = ok && neg.Op == token.SUB && guardVar(neg.X, p.info) == pgid
-	}
-	if !killsGroup {
+	reap, _ := p.pkg.Scope().Lookup("reapGroup").(*types.Func)
+	if closeBody == nil || !acpDrainsGroup(reap, commandBody(p.decls[reap].owner), p.info) {
 		return false
 	}
 	reaps := false
@@ -2184,6 +2168,16 @@ func (sessionState) signals() {
  _ = syscall.Kill(os.Getpid(), sig)
 }
 `, scanBoundedCmd, 7)
+
+	assertGuardFixture(t, "adapter/proc.go", `package adapter
+import "syscall"
+func Tether(pid int) { _ = syscall.Kill(pid, syscall.SIGTERM) }
+func stopKnownPID() { _ = syscall.Kill(123, syscall.SIGTERM) }
+`, scanBoundedCmd, 3, 4)
+	assertGuardFixture(t, "acpbridge/transport.go", `package acpbridge
+import "syscall"
+func reapGroup(pid int) { _ = syscall.Kill(-pid, syscall.SIGKILL) }
+`, scanBoundedCmd, 3)
 
 	const canonical = `package fixture
 import ("context"; "os"; "os/exec"; "syscall"; p "` + guardProcPath + `")

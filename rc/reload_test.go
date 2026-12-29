@@ -176,92 +176,84 @@ func TestReloadRetainsHostsOnStatFailure(t *testing.T) {
 
 func TestReloadProfileStampOnlyChangeUpdatesDesiredState(t *testing.T) {
 	base := t.TempDir()
-	repo := filepath.Join(base, "repo")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	stateRoot := filepath.Join(base, "state")
-	cfgPath := filepath.Join(base, "rc-hosts.conf")
-	profPath := filepath.Join(stateRoot, "gw.conf")
+	a, b := t.TempDir(), t.TempDir()
+	cfgPath, profPath := filepath.Join(base, "hosts.conf"), filepath.Join(base, "b.conf")
+	config := a + " route=a\n" + b + " route=b\n"
+	now := time.Unix(100, 0)
+	writeFileWithMtime(t, cfgPath, []byte(config), now)
+	writeFileWithMtime(t, profPath, []byte("type=gateway\n"), now)
 
-	t1 := time.Date(2026, 12, 27, 11, 0, 0, 0, time.UTC)
-	writeFileWithMtime(t, cfgPath, []byte("route=gw\n"+repo+"\n"), t1)
-	writeFileWithMtime(t, profPath, []byte("type=gateway\n"), t1)
-
-	tierVersion := 1
-	getUnavailable := true
-	runner := func(_ context.Context, _ string, _ string, args []string, _ []string) (CoreResult, error) {
-		if !slices.Equal(args, []string{"cli", "get", "gw", "--json"}) {
-			t.Fatalf("unexpected core command: %v", args)
-		}
-		if getUnavailable {
-			return CoreResult{ExitCode: 1}, nil
-		}
-		if tierVersion == 1 {
-			return CoreResult{Stdout: `{"type":"gateway","tiers":{"opus":"model-v1"},"model_map":{"m-old":"m-target-1"}}`}, nil
-		}
-		return CoreResult{Stdout: `{"type":"gateway","tiers":{"opus":"model-v2"},"model_map":{"m-old":"m-target-2"}}`}, nil
-	}
+	logs, logf := collectLogs()
 	env := NewEnvSession(nil)
-	env.CorePath = "/fake/ccmorph-core"
-	env.StateRoot = stateRoot
-	env.Runner = runner
-	reloader := NewConfigReloader(cfgPath, stateRoot, env, nil)
-	ctx := context.Background()
-
-	assertFailedCheck := func(t *testing.T) {
+	env.Log = func(msg string) { logf("%s", msg) }
+	profileB := `{"type":"gateway","tiers":{"opus":"model-v1","haiku":"claude-haiku-5"},"model_map":{"m-old":"target-v1"}}`
+	var calls []string
+	env.Runner = func(_ context.Context, _, _ string, args []string, _ []string) (CoreResult, error) {
+		calls = append(calls, args[2])
+		switch args[2] {
+		case "a":
+			return CoreResult{Stdout: `{"tiers":{}}`}, nil
+		case "b":
+			return CoreResult{Stdout: profileB}, nil
+		default:
+			t.Fatalf("unexpected core command: %v", args)
+			return CoreResult{}, nil
+		}
+	}
+	r := NewConfigReloader(cfgPath, base, env, logf)
+	r.Now = func() time.Time { return now }
+	check := func(wantChanged, wantOK bool, wantCalls ...string) ConfigSnapshot {
 		t.Helper()
-		before := reloader.Snapshot()
-		seen, hasSeen := reloader.seen, reloader.hasSeen
-		profiles, hasProfiles := slices.Clone(reloader.profilesSeen), reloader.hasProfilesSeen
-		routes := slices.Clone(reloader.routes)
-		snap, changed, ok := reloader.Check(ctx)
-		if changed || ok || !reflect.DeepEqual(snap, before) || !reflect.DeepEqual(reloader.Snapshot(), before) {
-			t.Fatalf("failed Check = (%+v, %v, %v), want prior snapshot (%+v) and (false, false)", snap, changed, ok, before)
+		calls = nil
+		snap, changed, ok := r.Check(t.Context())
+		if changed != wantChanged || ok != wantOK || !slices.Equal(calls, wantCalls) {
+			t.Fatalf("Check at %v = (%v, %v), reads %v; want (%v, %v), reads %v", now, changed, ok, calls, wantChanged, wantOK, wantCalls)
 		}
-		if reloader.seen != seen || reloader.hasSeen != hasSeen || reloader.hasProfilesSeen != hasProfiles ||
-			!reflect.DeepEqual(reloader.profilesSeen, profiles) || !reflect.DeepEqual(reloader.routes, routes) {
-			t.Fatal("failed Check committed reload stamps or routes")
-		}
+		return snap
 	}
-	t.Run("initial-read-failure", assertFailedCheck)
-	getUnavailable = false
-	snap, changed, ok := reloader.Check(ctx)
-	if !ok || !changed {
-		t.Fatalf("initial retry Check = (changed=%v, ok=%v), want (true, true)", changed, ok)
+	before := check(true, true, "a", "b")
+
+	// An invalid profile must not publish its new type or model map on failure.
+	profileB = `{"type":"provider","model_map":{"m-old":"not-ready"}}`
+	writeFileWithMtime(t, profPath, []byte("type=provider\n"), now.Add(time.Second))
+	if snap := check(false, false, "b"); !reflect.DeepEqual(snap, before) {
+		t.Fatalf("audit-36-m1: failed edit lost last good snapshot: %+v", snap)
 	}
-	if !slices.Equal(snap.Routes, []string{"gw"}) {
-		t.Fatalf("Routes = %v, want [gw]", snap.Routes)
-	}
-	if !reflect.DeepEqual(snap.Tiers["gw"], map[string]string{"opus": "model-v1"}) {
-		t.Fatalf("initial Tiers = %v, want {opus:model-v1}", snap.Tiers["gw"])
-	}
-	if !reflect.DeepEqual(snap.ModelMaps["gw"], map[string]string{"m-old": "m-target-1"}) {
-		t.Fatalf("initial ModelMaps = %v, want {m-old:m-target-1}", snap.ModelMaps["gw"])
+	writeFileWithMtime(t, cfgPath, []byte("tier.sonnet=config-model\n"+config), now.Add(time.Second))
+	fallback := check(true, false, "a", "b")
+	if !reflect.DeepEqual(fallback.Tiers["b"], map[string]string{"opus": "model-v1", "sonnet": "config-model"}) ||
+		fallback.UnreadableRoutes["b"] || fallback.ModelMaps["b"]["m-old"] != "target-v1" {
+		t.Fatalf("audit-36-m1: fallback did not retain last good profile and overlay config: %+v", fallback)
 	}
 
-	// Touch ONLY gw.conf (hosts config file untouched): reloader must refresh tiers & model_map.
-	tierVersion = 2
-	t2 := t1.Add(30 * time.Second)
-	writeFileWithMtime(t, profPath, []byte("type=gateway\n# updated\n"), t2)
-
-	getUnavailable = true
-	t.Run("post-edit-read-failure", assertFailedCheck)
-	getUnavailable = false
-	snap, changed, ok = reloader.Check(ctx)
-	if !ok || !changed {
-		t.Fatalf("profile-only change Check = (changed=%v, ok=%v), want (true, true)", changed, ok)
+	for _, delay := range []time.Duration{4, 8, 16, 30, 30} {
+		now = now.Add(delay*time.Second - time.Nanosecond)
+		check(false, false)
+		now = now.Add(time.Nanosecond)
+		check(false, false, "b")
 	}
-	if !reflect.DeepEqual(snap.Tiers["gw"], map[string]string{"opus": "model-v2"}) {
-		t.Fatalf("updated Tiers = %v, want {opus:model-v2}", snap.Tiers["gw"])
-	}
-	if !reflect.DeepEqual(snap.ModelMaps["gw"], map[string]string{"m-old": "m-target-2"}) {
-		t.Fatalf("updated ModelMaps = %v, want {m-old:m-target-2}", snap.ModelMaps["gw"])
+	if len(*logs) != 1 || !strings.Contains((*logs)[0], "b: cannot read the profile's tiers") {
+		t.Fatalf("wanted one failure log, got %v", *logs)
 	}
 
-	// Subsequent unchanged Check is a no-op again.
-	_, changed, ok = reloader.Check(ctx)
-	if !ok || changed {
-		t.Fatalf("post-profile-reload Check = (changed=%v, ok=%v), want (false, true)", changed, ok)
+	profileB = `{"type":"provider","tiers_route":{"opus":"model-v2"},"model_map":{"m-old":"target-v2"}}`
+	// A new profile stamp bypasses backoff; it must not reread route a.
+	writeFileWithMtime(t, profPath, []byte("type=provider\n# fixed\n"), now)
+	recovered := check(true, true, "b")
+	if recovered.Tiers["b"]["opus"] != "model-v2" || recovered.ModelMaps["b"]["m-old"] != "target-v2" {
+		t.Fatalf("profile recovery did not publish new tiers and model map: %+v", recovered)
 	}
+	check(false, true)
+
+	// Removing a failed route cancels its retry and clears degraded status.
+	profileB = "invalid"
+	writeFileWithMtime(t, profPath, []byte("broken"), now.Add(time.Second))
+	check(false, false, "b")
+	writeFileWithMtime(t, cfgPath, []byte("route=a\n"+a+"\n"), now)
+	removed := check(true, true, "a")
+	if !slices.Equal(removed.Routes, []string{"a"}) || len(removed.Tiers) != 1 {
+		t.Fatalf("removed route still configured: %+v", removed)
+	}
+	now = now.Add(time.Minute)
+	check(false, true)
 }

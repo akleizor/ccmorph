@@ -23,7 +23,7 @@ Individual suites when iterating on one area:
 |---|---|---|
 | `go test ./...` | Go unit & integration tests | Go package parallelism |
 | `make test-go` | Go vet + 6 hostile-env passes (`default`, `umask 077`, `NO_PROXY='*'`, session env, tier env, legacy home) | 6 passes in parallel (`-j6`) |
-| `make test-go-race` | Race detector across all Go packages (`go test -race -count=1 ./...`) | Go package parallelism |
+| `make test-go-race` | Race detector for the default Go suite (`go test -race -count=1 ./...`) and CLI harness (`go test -race -tags ccmorph_test_harness -count=1 ./cli`) | Go package parallelism |
 | `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/ -q` | Black-box Python suites against built binaries | `pytest-xdist` (`-n auto --dist worksteal`, configured in `tests/conftest.py`) |
 | `zsh tests/ccmorph_test.zsh` | End-to-end launch and CLI zsh suite | Sharded across cores (`scripts/ci/shard-tests`) |
 | `zsh tests/install_test.zsh` | Installer suite in isolated scratch `$HOME` | 8 shards (`CCMORPH_INSTALL_JOBS=1` for serial) |

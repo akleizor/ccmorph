@@ -459,6 +459,105 @@ func TestGatewayResolverCachesConfMetaPerStamp(t *testing.T) {
 	}
 }
 
+func TestProfileCacheEvictionOnStatErrorAudit36R4(t *testing.T) {
+	t.Parallel()
+	const name = "gw"
+	state := t.TempDir()
+	conf := writeGatewayConf(t, state, name, "type=apikey\nbase_url=https://gw.test\napi_key=k\nmodel=demo\n")
+	ds := NewServer(ServerConfig{StateDir: state, Supervised: true, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
+		return &adapter.Instance{Profile: o.Profile, Port: 41234}, nil
+	}})
+	t.Cleanup(ds.Close)
+	ds.pool.idleProfile = 0
+	ds.routes.cfg.CacheGateway = true
+	pick := agentproxy.Pick{Word: name}
+	resolve := func() error {
+		target, err := ds.routes.Resolve(pick)
+		if err == nil {
+			target.Release()
+		}
+		return err
+	}
+	acquire := func() error {
+		id, _, err := ds.AcquireProfile(t.Context(), name, "demo", daemonclient.RoleSubagent, 0)
+		if err == nil {
+			ds.ReleaseLease(id)
+		}
+		return err
+	}
+	cached := func() (*adapter.Instance, *cachedTarget, *CachedConfMeta) {
+		ds.mu.Lock()
+		var inst *adapter.Instance
+		if dp := ds.pool.profiles[name]; dp != nil {
+			inst = dp.inst
+		}
+		ds.mu.Unlock()
+		ds.routes.mu.Lock()
+		defer ds.routes.mu.Unlock()
+		return inst, ds.routes.entries[name], ds.routes.confMeta[name]
+	}
+	if err := resolve(); err != nil {
+		t.Fatal(err)
+	}
+	inst, entry, meta := cached()
+	if !inst.Alive() || entry == nil || meta == nil {
+		t.Fatal("first resolve did not cache a live adapter, target, and metadata")
+	}
+
+	t.Run("permission denied", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can stat entries in a directory without search permission")
+		}
+		restore := func() {
+			if err := os.Chmod(state, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Cleanup(restore)
+		if err := os.Chmod(state, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := resolve(); !errors.Is(err, os.ErrPermission) {
+			t.Errorf("resolve with inaccessible config: %v, want permission error", err)
+		}
+		if gotInst, gotEntry, gotMeta := cached(); gotInst != inst || gotEntry != entry || gotMeta != meta || !inst.Alive() {
+			t.Error("failed resolve changed the cached adapter, target, or metadata")
+		}
+		if err := acquire(); !errors.Is(err, os.ErrPermission) {
+			t.Errorf("acquire with inaccessible config: %v, want permission error", err)
+		}
+		if gotInst, gotEntry, gotMeta := cached(); gotInst != inst || gotEntry != entry || gotMeta != meta || !inst.Alive() {
+			t.Error("failed acquire changed the cached adapter, target, or metadata")
+		}
+		restore()
+		if err := resolve(); err != nil {
+			t.Fatal(err)
+		}
+		if gotInst, gotEntry, gotMeta := cached(); gotInst != inst || gotEntry != entry || gotMeta != meta || !inst.Alive() {
+			t.Error("resolve after permission recovery did not reuse the original adapter, target, and metadata")
+		}
+	})
+
+	t.Run("missing config", func(t *testing.T) {
+		inst, _, _ := cached()
+		if err := os.Remove(conf); err != nil {
+			t.Fatal(err)
+		}
+		if err := resolve(); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("resolve with missing config: %v, want not-exist error", err)
+		}
+		if _, gotEntry, gotMeta := cached(); gotEntry != nil || gotMeta != nil {
+			t.Error("missing config left the target or metadata cached")
+		}
+		if err := acquire(); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("acquire with missing config: %v, want not-exist error", err)
+		}
+		if gotInst, _, _ := cached(); gotInst != nil || inst.Alive() {
+			t.Error("missing config left the adapter cached or alive")
+		}
+	})
+}
+
 func TestTargetCacheCloseWithContendedBridgeMutexAudit21(t *testing.T) {
 	state := t.TempDir()
 	cache := NewTargetCache(TargetCacheConfig{StateDir: state})

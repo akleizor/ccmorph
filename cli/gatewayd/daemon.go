@@ -592,7 +592,7 @@ func (d *Server) resolveTarget(pick agentproxy.Pick) (agentproxy.Target, error) 
 
 func (d *Server) statProfileStamp(name string) (ConfStamp, error) {
 	stamp, err := statConfStamp(d.stateDir, name)
-	if err != nil && profile.ValidName(name) {
+	if errors.Is(err, os.ErrNotExist) && profile.ValidName(name) {
 		d.Evict(name)
 	}
 	return stamp, err

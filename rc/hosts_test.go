@@ -37,17 +37,46 @@ exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
 	if err != nil {
 		t.Fatal(err)
 	}
+	broken, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	brokenConfig := broken + " route=unread\n"
 	config := rt.ConfigPath()
-	launcherWriteFile(t, config, "route=shared\npermission=acceptEdits\nidle_days=2\npurge_days=7\npark_hours=1\n"+first+" -- --name first\n", PrivateFileMode)
+	launcherWriteFile(t, config, "route=shared\npermission=acceptEdits\nidle_days=2\npurge_days=7\npark_hours=1\n"+first+" -- --name first\n"+brokenConfig, PrivateFileMode)
 	var stderr bytes.Buffer
 	rt.Stderr = &stderr
 	s := newHostsSupervisor(rt, config)
 	t.Cleanup(s.shutdown)
 	now := time.Now()
+	retryNow := now
+	s.reload.Now = func() time.Time { return retryNow }
+	brokenReads, brokenUnavailable := 0, true
+	sharedUnavailable := false
+	s.reload.Env.Runner = func(_ context.Context, _, _ string, args []string, _ []string) (CoreResult, error) {
+		switch {
+		case slices.Equal(args, []string{"cli", "get", "unread", "--json"}):
+			brokenReads++
+			if brokenUnavailable {
+				return CoreResult{ExitCode: 1}, nil
+			}
+		case slices.Equal(args, []string{"cli", "get", "shared", "--json"}):
+			if sharedUnavailable {
+				return CoreResult{ExitCode: 1}, nil
+			}
+		default:
+			t.Fatalf("unexpected profile read: %v", args)
+		}
+		return CoreResult{Stdout: `{"tiers":{}}`}, nil
+	}
 	cycle := func() { s.cycle(t.Context(), now); now = now.Add(hostTick) }
 	cycle()
-	if len(s.snapshot.Hosts) != 1 || s.snapshot.Hosts[first].Route != "shared" {
-		t.Fatalf("unexpected configured hosts: %v", s.snapshot.Hosts)
+	if len(s.snapshot.Hosts) != 2 || s.snapshot.Hosts[first].Route != "shared" || !s.snapshot.UnreadableRoutes["unread"] {
+		t.Fatalf("audit-36-r1: cold snapshot did not isolate the unread route: %+v", s.snapshot)
+	}
+	delete(s.reload.Snapshot().UnreadableRoutes, "unread")
+	if !s.reload.Snapshot().UnreadableRoutes["unread"] {
+		t.Fatal("snapshot exposes unread routes map by reference")
 	}
 	for _, name := range []string{"idle_days", "purge_days", "park_hours"} {
 		want := fmt.Sprintf("ccmorph-rc-hosts: setting %q is unsupported by the native supervisor and ignored", name)
@@ -62,6 +91,7 @@ exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
 		t.Fatal("configured folder was not hosted")
 	}
 	waitHostsLog(t, old.log, "host --permission-mode acceptEdits --name first")
+	assertUnreadRouteWaiting(t, s, broken, brokenReads, 1)
 	if err := old.process.Kill(); err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +109,7 @@ exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
 		t.Fatal("host was not restarted at its backoff deadline")
 	}
 	// The configured folder moves and the explicit folder permission wins.
-	launcherWriteFile(t, config, "route=shared\npermission=acceptEdits\ninference=next\n"+second+" -- --permission-mode=plan\n", PrivateFileMode)
+	launcherWriteFile(t, config, "route=shared\npermission=acceptEdits\ninference=next\n"+second+" -- --permission-mode=plan\n"+brokenConfig, PrivateFileMode)
 	if err := os.Chtimes(config, now, now); err != nil {
 		t.Fatal(err)
 	}
@@ -101,13 +131,20 @@ exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
 		t.Fatal("removed folder is still supervised")
 	}
 	rec, err := ReadStateRecord[HostedRecord](s.hostedPath())
-	if err != nil || !slices.Equal(rec.Routes.Value, []string{"shared"}) || rec.Supervisor.Value.PID.Value != os.Getpid() {
+	if err != nil || !slices.Equal(rec.Routes.Value, []string{"shared", "unread"}) || rec.Supervisor.Value.PID.Value != os.Getpid() {
 		t.Fatalf("hosted file: %+v, %v", rec, err)
 	}
 	// Changing only the route profile (not the host config) replaces the edge.
 	previousEdge := s.edges["shared"]
 	routeConfig := filepath.Join(rt.StateRoot(), "shared.conf")
 	launcherWriteFile(t, routeConfig, "type=apikey\napi_key=test\nbase_url=http://127.0.0.1:1\n", PrivateFileMode)
+	sharedUnavailable = true
+	cycle()
+	if s.edges["shared"] != previousEdge || !previousEdge.stopAt.IsZero() {
+		t.Fatal("audit-36-m1: unread profile edit stopped the live edge")
+	}
+	sharedUnavailable = false
+	retryNow = retryNow.Add(2 * time.Second)
 	cycle()
 	awaitManaged(t, previousEdge)
 	cycle()
@@ -148,10 +185,64 @@ exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
 		t.Fatalf("restored route stamp = %+v, %v; want %+v", restored, err, stamp)
 	}
 	assertEdgeKept("after stat recovery")
+	assertUnreadRouteWaiting(t, s, broken, brokenReads, 2)
+	if count := strings.Count(stderr.String(), "unread: cannot read the profile's tiers"); count != 1 {
+		t.Fatalf("unread route logged %d times, want one failure log", count)
+	}
+	brokenUnavailable = false
+	retryNow = retryNow.Add(2 * time.Second)
+	cycle()
+	waitHostsCondition(t, func() bool { _, ok := servingEdge(rt.EdgesRoot(), "unread"); return ok })
+	cycle()
+	if host := s.hosts[broken]; s.snapshot.UnreadableRoutes["unread"] || host == nil || host.process == nil {
+		t.Fatal("recovered route did not start hosting its waiting folder")
+	}
 	s.shutdown()
 	awaitManaged(t, fresh)
 	if _, err := os.Stat(s.hostedPath()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("hosted file remained on shutdown: %v", err)
+	}
+}
+
+func assertUnreadRouteWaiting(t *testing.T, s *hostsSupervisor, folder string, reads, wantReads int) {
+	t.Helper()
+	if reads != wantReads || s.edges["unread"] != nil || s.hosts[folder] != nil {
+		t.Fatalf("unread route has %d reads, edge=%v, host=%v; want %d reads and no child", reads, s.edges["unread"] != nil, s.hosts[folder] != nil, wantReads)
+	}
+}
+
+func TestHostsKeepsAdoptedEdgeWhenInitialProfileReadFails(t *testing.T) {
+	x := launcherTestSession(t)
+	t.Setenv("CCMORPH_NATIVE_TEST_BIN", x.rt.CorePath)
+	x.rt.CorePath = writeAdapterTestCore(t, `exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"`)
+	config := x.rt.ConfigPath()
+	now := time.Now()
+	writeFileWithMtime(t, config, []byte("route=unread\n"+t.TempDir()+"\n"), now)
+	s := newHostsSupervisor(x.rt, config)
+	s.reload.Env.Runner = func(context.Context, string, string, []string, []string) (CoreResult, error) {
+		return CoreResult{ExitCode: 1}, nil
+	}
+	child := &managedRC{args: []string{"rc", "unread", "--edge", "--tier", "opus=old"}, log: filepath.Join(x.rt.LogRoot(), "preexisting.log")}
+	if err := child.spawn(x.rt.CorePath, now); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { child.signal(syscall.SIGTERM); awaitManaged(t, child) }()
+	waitHostsCondition(t, func() bool { _, ok := servingEdge(x.rt.EdgesRoot(), "unread"); return ok })
+	started, ok := agentproxy.ProcStarted(child.process.Pid)
+	if !ok {
+		t.Fatal("serving edge has no process identity")
+	}
+	adopted := &managedRC{args: child.args, process: child.process, adopted: started, stamp: FileStamp{Exists: true, ModTime: now}}
+	s.edges["unread"] = adopted
+
+	s.reloadConfig(t.Context())
+	want, ready := s.reconcileEdges(now)
+	s.reconcileHosts(now, want, ready)
+	if !s.snapshot.UnreadableRoutes["unread"] || want["unread"] != adopted || s.edges["unread"] != adopted || !adopted.stopAt.IsZero() {
+		t.Fatal("audit-36-r1: initial read failure did not preserve the existing adopted edge")
+	}
+	if edge, ok := servingEdge(x.rt.EdgesRoot(), "unread"); !ok || edge.PID.Value != child.process.Pid || len(s.hosts) != 0 {
+		t.Fatal("expected the same edge to keep serving without starting a new host")
 	}
 }
 

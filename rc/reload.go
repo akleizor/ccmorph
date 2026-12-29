@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"reflect"
 	"slices"
 	"time"
 	"unicode/utf8"
@@ -42,16 +43,17 @@ func ReadConfig(path string, logf func(string, ...any)) (string, bool) {
 	return string(data), true
 }
 
-// ConfigSnapshot is the complete desired-state snapshot produced by a successful
-// config or profile reload.
+// ConfigSnapshot is the desired state from the last readable hosts config.
+// UnreadableRoutes lists routes with no successful profile read in this session.
 type ConfigSnapshot struct {
-	Text       string
-	Hosts      map[string]HostSpec
-	Routes     []string
-	Tiers      map[string]map[string]string
-	ModelMaps  map[string]map[string]string
-	Permission string
-	Inference  string
+	Text             string
+	Hosts            map[string]HostSpec
+	Routes           []string
+	Tiers            map[string]map[string]string
+	ModelMaps        map[string]map[string]string
+	UnreadableRoutes map[string]bool
+	Permission       string
+	Inference        string
 }
 
 func cloneSnapshot(s ConfigSnapshot) ConfigSnapshot {
@@ -63,6 +65,7 @@ func cloneSnapshot(s ConfigSnapshot) ConfigSnapshot {
 		}
 	}
 	out.Routes = slices.Clone(s.Routes)
+	out.UnreadableRoutes = maps.Clone(s.UnreadableRoutes)
 	if s.Tiers != nil {
 		out.Tiers = make(map[string]map[string]string, len(s.Tiers))
 		for r, m := range s.Tiers {
@@ -78,18 +81,15 @@ func cloneSnapshot(s ConfigSnapshot) ConfigSnapshot {
 	return out
 }
 
-// ConfigReloader tracks config file and route profile mtimes and implements
-// ccmorph-rc-hosts's #340 successful-read snapshot semantics:
-//   - Only a successful read of the config and all route tiers commits stamps.
-//   - An unreadable config or route retains the previous snapshot (and running
-//     folders) and retries on the next Check even if mtimes are unchanged.
-//   - Profile-only mtime changes on any loaded route trigger a desired-state
-//     snapshot refresh without editing the hosts config file.
+// ConfigReloader tracks hosts-config and profile mtimes. A hosts-config read
+// failure keeps the prior snapshot and stamps. Failed profile reads retain any
+// last good route data and retry independently, even without an mtime change.
 type ConfigReloader struct {
 	ConfigPath string
 	StateRoot  string
 	Env        *EnvSession
 	Logf       func(string, ...any)
+	Now        func() time.Time // retry clock; defaults to time.Now
 
 	hasSeen         bool
 	seen            FileStamp
@@ -97,7 +97,18 @@ type ConfigReloader struct {
 	profilesSeen    []ProfileStamp
 	routes          []string
 	snapshot        ConfigSnapshot
+	failed          map[string]routeRetry
 }
+
+type routeRetry struct {
+	next    time.Time
+	backoff time.Duration
+}
+
+const (
+	routeRetryInitial = 2 * time.Second
+	routeRetryMax     = 30 * time.Second
+)
 
 // NewConfigReloader builds a ConfigReloader watching configPath and profile
 // confs under stateRoot.
@@ -107,35 +118,37 @@ func NewConfigReloader(configPath, stateRoot string, env *EnvSession, logf func(
 		StateRoot:  stateRoot,
 		Env:        env,
 		Logf:       logf,
+		Now:        time.Now,
+		failed:     make(map[string]routeRetry),
 		snapshot: ConfigSnapshot{
-			Hosts:     make(map[string]HostSpec),
-			Tiers:     make(map[string]map[string]string),
-			ModelMaps: make(map[string]map[string]string),
+			Hosts:            make(map[string]HostSpec),
+			Tiers:            make(map[string]map[string]string),
+			ModelMaps:        make(map[string]map[string]string),
+			UnreadableRoutes: make(map[string]bool),
 		},
 	}
 }
 
-// Snapshot returns a defensive copy of the last successfully loaded snapshot.
+// Snapshot returns a defensive copy of the last committed snapshot.
 func (r *ConfigReloader) Snapshot() ConfigSnapshot {
 	return cloneSnapshot(r.snapshot)
 }
 
-// Check polls configPath and loaded route profile stamps.
-//
-// Return values:
-//   - (snap, true, true): config or profile stamps changed and reloaded cleanly.
-//   - (snap, false, true): nothing changed since the last committed snapshot.
-//   - (snap, false, false): config or route-tier read failed; the prior snapshot
-//     is retained and reload stamps are left uncommitted for retry (#340).
+// Check polls the hosts config and route profiles. changed reports whether this
+// is the first commit or the desired state differs from the prior snapshot. ok
+// reports whether the config is readable (or absent at startup) and no route
+// reads are outstanding. A snapshot can change even when ok is false.
 func (r *ConfigReloader) Check(ctx context.Context) (ConfigSnapshot, bool, bool) {
 	stamp, err := MtimeOf(r.ConfigPath)
 	if err != nil && (!errors.Is(err, fs.ErrNotExist) || r.hasSeen && r.seen.Exists) {
 		emitConfigLog(r.Logf, "config not statted, keeping the loaded folders: %v", err)
 		return r.Snapshot(), false, false
 	}
+	configChanged := !r.hasSeen || stamp != r.seen
 	profiles := ProfileStamps(r.StateRoot, r.routes)
-	if r.hasSeen && stamp == r.seen && r.hasProfilesSeen && slices.Equal(profiles, r.profilesSeen) {
-		return r.Snapshot(), false, true
+	now := r.Now()
+	if !configChanged && r.hasProfilesSeen && slices.Equal(profiles, r.profilesSeen) && !r.retryDue(now) {
+		return r.Snapshot(), false, len(r.failed) == 0
 	}
 
 	var fresh string
@@ -147,58 +160,89 @@ func (r *ConfigReloader) Check(ctx context.Context) (ConfigSnapshot, bool, bool)
 		fresh = text
 	}
 
-	want := ParseHostsConfig(fresh, r.Logf)
-	routeSet := make(map[string]struct{}, len(want))
-	for _, spec := range want {
-		routeSet[spec.Route] = struct{}{}
+	configChanged = configChanged || fresh != r.snapshot.Text
+	newSnap := ConfigSnapshot{
+		Text:             fresh,
+		Hosts:            ParseHostsConfig(fresh, r.Logf),
+		Permission:       PermissionMode(fresh, r.Logf),
+		Inference:        Inference(fresh),
+		Tiers:            make(map[string]map[string]string),
+		ModelMaps:        make(map[string]map[string]string),
+		UnreadableRoutes: make(map[string]bool),
 	}
-	routes := make([]string, 0, len(routeSet))
-	for route := range routeSet {
-		routes = append(routes, route)
+	newSnap.Routes = r.loadRoutes(ctx, &newSnap, configChanged, now, profiles)
+	changed := !r.hasSeen || !reflect.DeepEqual(newSnap, r.snapshot)
+	r.seen, r.hasSeen = stamp, true
+	if changed {
+		r.snapshot = newSnap
 	}
-	slices.Sort(routes)
-
-	// Stat route profiles before reading tiers/model maps so an edit landing
-	// mid-read reloads again on the next Check.
-	profilesSeen := ProfileStamps(r.StateRoot, routes)
-
-	tiers, modelMaps, ok := r.loadRouteMaps(ctx, routes, fresh)
-	if !ok {
-		return r.Snapshot(), false, false
-	}
-
-	r.seen = stamp
-	r.hasSeen = true
-	r.profilesSeen = profilesSeen
-	r.hasProfilesSeen = true
-	r.routes = routes
-	r.snapshot = ConfigSnapshot{
-		Text:       fresh,
-		Hosts:      want,
-		Routes:     routes,
-		Tiers:      tiers,
-		ModelMaps:  modelMaps,
-		Permission: PermissionMode(fresh, r.Logf),
-		Inference:  Inference(fresh),
-	}
-	return r.Snapshot(), true, true
+	return r.Snapshot(), changed, len(r.failed) == 0
 }
 
-func (r *ConfigReloader) loadRouteMaps(ctx context.Context, routes []string, fresh string) (map[string]map[string]string, map[string]map[string]string, bool) {
-	tiers := make(map[string]map[string]string, len(routes))
-	modelMaps := make(map[string]map[string]string, len(routes))
-	for _, route := range routes {
-		if r.Env != nil {
-			pins, ok := r.Env.RouteTiers(ctx, route, fresh)
-			if !ok {
-				return nil, nil, false
-			}
-			tiers[route] = pins
-			modelMaps[route] = r.Env.RouteModelMap(route)
-		} else {
-			tiers[route] = HostTierMap(fresh, nil)
-			modelMaps[route] = make(map[string]string)
+func (r *ConfigReloader) retryDue(now time.Time) bool {
+	for _, retry := range r.failed {
+		if !now.Before(retry.next) {
+			return true
 		}
 	}
-	return tiers, modelMaps, true
+	return false
+}
+
+func (r *ConfigReloader) loadRoutes(ctx context.Context, snap *ConfigSnapshot, configChanged bool, now time.Time, profiles []ProfileStamp) []string {
+	routeSet := make(map[string]struct{}, len(snap.Hosts))
+	for _, spec := range snap.Hosts {
+		routeSet[spec.Route] = struct{}{}
+	}
+	routes := slices.Sorted(maps.Keys(routeSet))
+	maps.DeleteFunc(r.failed, func(route string, _ routeRetry) bool {
+		_, keep := routeSet[route]
+		return !keep
+	})
+
+	// Sample stamps before reads so a profile edit during a read is seen next tick.
+	if !slices.Equal(routes, r.routes) {
+		profiles = ProfileStamps(r.StateRoot, routes)
+	}
+	for i, route := range routes {
+		if configChanged || r.routeNeedsRead(route, profiles[i], now) {
+			r.readRoute(ctx, snap, route)
+			continue
+		}
+		snap.Tiers[route] = r.snapshot.Tiers[route]
+		snap.ModelMaps[route] = r.snapshot.ModelMaps[route]
+		if r.snapshot.UnreadableRoutes[route] {
+			snap.UnreadableRoutes[route] = true
+		}
+	}
+	r.profilesSeen, r.hasProfilesSeen, r.routes = profiles, true, routes
+	return routes
+}
+
+func (r *ConfigReloader) routeNeedsRead(route string, stamp ProfileStamp, now time.Time) bool {
+	i, seen := slices.BinarySearch(r.routes, route)
+	if !seen || !r.hasProfilesSeen || stamp != r.profilesSeen[i] {
+		return true
+	}
+	retry, failed := r.failed[route]
+	return failed && !now.Before(retry.next)
+}
+
+func (r *ConfigReloader) readRoute(ctx context.Context, snap *ConfigSnapshot, route string) {
+	if r.Env == nil {
+		snap.Tiers[route] = HostTierMap(snap.Text, nil)
+		snap.ModelMaps[route] = make(map[string]string)
+		return
+	}
+	pins, ok := r.Env.RouteTiers(ctx, route, snap.Text)
+	snap.Tiers[route] = pins
+	if ok {
+		delete(r.failed, route)
+	} else {
+		backoff := min(routeRetryMax, max(routeRetryInitial, 2*r.failed[route].backoff))
+		r.failed[route] = routeRetry{next: r.Now().Add(backoff), backoff: backoff}
+		if !r.Env.HasRouteTiers(route) {
+			snap.UnreadableRoutes[route] = true
+		}
+	}
+	snap.ModelMaps[route] = r.Env.RouteModelMap(route)
 }

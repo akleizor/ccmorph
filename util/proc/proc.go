@@ -58,6 +58,23 @@ func StartToken(pid int) (string, bool) {
 	return startToken(pid)
 }
 
+// SignalIfSame attempts to signal pid only if it is signalable and its current
+// start token matches started. It reports whether the signal was attempted.
+func SignalIfSame(pid int, started string, sig syscall.Signal) bool {
+	if pid <= 0 || pid > math.MaxInt32 || started == "" {
+		return false
+	}
+	if Probe(pid) != Alive {
+		return false
+	}
+	cur, ok := StartToken(pid)
+	if !ok || cur != started {
+		return false
+	}
+	_ = syscall.Kill(pid, sig)
+	return true
+}
+
 // ParentAlive reports whether pid still names the watched parent. The PID must
 // be signalable. If its start token is readable, a non-empty mismatch proves
 // PID reuse; an unavailable token does not prove the parent is gone.
@@ -123,18 +140,19 @@ func WaitGroupGone(pgid int, d time.Duration) bool {
 	}
 }
 
-// DrainGroup kills any surviving members of process group pgid once its leader
-// has been reaped, and waits up to d for the group to empty when d > 0. Checking
-// ProbeGroup first avoids signaling a recycled pid when the group is already gone.
-// Re-signaling on Alive inside the poll loop catches descendants that were
-// mid-fork when the first SIGKILL swept the group.
+const defaultDrainWait = 250 * time.Millisecond
+
+// DrainGroup kills any surviving members of process group pgid and polls until
+// the group is gone or d elapses. A nonpositive d uses a 250 ms budget. An
+// already-gone group returns immediately without signaling. Re-signaling on
+// Alive catches descendants that were mid-fork during the first SIGKILL.
 func DrainGroup(pgid int, d time.Duration) {
 	if ProbeGroup(pgid) == Gone {
 		return
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	if d <= 0 {
-		return
+		d = defaultDrainWait
 	}
 	for deadline := time.Now().Add(d); ; {
 		switch ProbeGroup(pgid) {

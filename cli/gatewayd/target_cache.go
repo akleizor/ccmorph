@@ -205,12 +205,15 @@ func (c *TargetCache) checkout(pick agentproxy.Pick) (*CachedConfMeta, *cachedTa
 		return nil, nil, err
 	}
 	e := c.entries[name]
-	if err != nil || c.needsRefresh(e, stamp, pick.RefreshHost) {
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			release = c.trackReleaseLocked(context.Background(), c.evictLocked(name))
+		}
+		return nil, nil, err
+	}
+	if c.needsRefresh(e, stamp, pick.RefreshHost) {
 		release = c.trackReleaseLocked(context.Background(), c.evictLocked(name))
 		e = nil
-	}
-	if err != nil {
-		return nil, nil, err
 	}
 	c.inFlight++
 	c.workWG.Add(1)
@@ -234,7 +237,9 @@ func (c *TargetCache) confMetaLocked(name string) (*CachedConfMeta, ConfStamp, e
 	for !c.draining && !c.closed {
 		stamp, err := statConfStamp(c.cfg.StateDir, name)
 		if err != nil {
-			delete(c.confMeta, name)
+			if errors.Is(err, os.ErrNotExist) {
+				delete(c.confMeta, name)
+			}
 			return nil, stamp, err
 		}
 		if meta := c.confMeta[name]; meta != nil && meta.Stamp == stamp {

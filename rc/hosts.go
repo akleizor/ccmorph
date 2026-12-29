@@ -162,6 +162,7 @@ func newHostsSupervisor(rt *Runtime, config string) *hostsSupervisor {
 	env := NewEnvSession(rt)
 	env.Log = func(msg string) { s.logf("%s", msg) }
 	s.reload = NewConfigReloader(config, rt.StateRoot(), env, s.logf)
+	s.reload.Now = rt.Now
 	if b, err := ReadRecordBytes(newLogicalPath(s.bridge).join("inference-wanted").String(), MaxRecordBytes); err == nil {
 		s.applied = Some(strings.TrimSpace(string(b)))
 		// Compare the first config load with the last handled request so an
@@ -222,25 +223,22 @@ func (s *hostsSupervisor) reloadConfig(ctx context.Context) {
 func (s *hostsSupervisor) reconcileEdges(now time.Time) (map[string]*managedRC, map[string]EdgeRecord) {
 	edgeWant := make(map[string]*managedRC)
 	for _, route := range s.snapshot.Routes {
-		args := []string{"rc", route, "--edge"}
-		for _, tier := range slices.Sorted(maps.Keys(s.snapshot.Tiers[route])) {
-			args = append(args, "--tier", tier+"="+s.snapshot.Tiers[route][tier])
+		if s.snapshot.UnreadableRoutes[route] {
+			// Keep a tracked live edge as-is. Leave untracked serving edges
+			// alone until there are known pins to validate them against.
+			if cur := s.edges[route]; cur != nil && cur.running() {
+				edgeWant[route] = cur
+			}
+			continue
 		}
-		// A changed route stamp restarts the edge. Keep the last observed
-		// stamp if stat fails, so the failure and recovery don't restart it.
-		stamp, err := MtimeOf(newLogicalPath(s.rt.StateRoot()).join(route + ".conf").String())
-		if cur := s.edges[route]; err != nil && cur != nil {
-			stamp = cur.stamp
-		}
-		edgeWant[route] = &managedRC{
-			args:  args,
-			log:   newLogicalPath(s.rt.LogRoot()).join("edge-" + agentproxy.EdgeName(route) + ".log").String(),
-			stamp: stamp,
-		}
+		edgeWant[route] = s.desiredEdge(route)
 	}
 	s.reconcile(now, s.edges, edgeWant)
 	ready := make(map[string]EdgeRecord)
 	for route, m := range s.edges {
+		if s.snapshot.UnreadableRoutes[route] {
+			continue
+		}
 		live, serves := servingEdge(s.rt.EdgesRoot(), route)
 		if m.process == nil && !m.next.After(now) {
 			if serves {
@@ -256,9 +254,33 @@ func (s *hostsSupervisor) reconcileEdges(now time.Time) (map[string]*managedRC, 
 	return edgeWant, ready
 }
 
+func (s *hostsSupervisor) desiredEdge(route string) *managedRC {
+	args := []string{"rc", route, "--edge"}
+	for _, tier := range slices.Sorted(maps.Keys(s.snapshot.Tiers[route])) {
+		args = append(args, "--tier", tier+"="+s.snapshot.Tiers[route][tier])
+	}
+	stamp, err := MtimeOf(newLogicalPath(s.rt.StateRoot()).join(route + ".conf").String())
+	_, failed := s.reload.failed[route]
+	if cur := s.edges[route]; cur != nil && (err != nil || failed) {
+		// Do not replace a live edge on the strength of an unread profile edit.
+		stamp = cur.stamp
+	}
+	return &managedRC{
+		args:  args,
+		log:   newLogicalPath(s.rt.LogRoot()).join("edge-" + agentproxy.EdgeName(route) + ".log").String(),
+		stamp: stamp,
+	}
+}
+
 func (s *hostsSupervisor) reconcileHosts(now time.Time, edgeWant map[string]*managedRC, ready map[string]EdgeRecord) {
 	hostWant := make(map[string]*managedRC)
 	for folder, spec := range s.snapshot.Hosts {
+		if s.snapshot.UnreadableRoutes[spec.Route] {
+			if cur := s.hosts[folder]; cur != nil && cur.args[1] == spec.Route {
+				hostWant[folder] = cur
+			}
+			continue
+		}
 		args := []string{"rc", spec.Route}
 		if edge := edgeWant[spec.Route]; edge != nil {
 			args = append(args, edge.args[3:]...)

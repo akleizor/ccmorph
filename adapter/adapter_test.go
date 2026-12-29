@@ -34,6 +34,7 @@ import (
 	"github.com/akleizor/ccmorph/translator"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
+	pidstate "github.com/akleizor/ccmorph/util/proc"
 )
 
 // --- helpers -------------------------------------------------------------------
@@ -1940,9 +1941,17 @@ func TestTetherWatchesEveryChildOfOneAdapter(t *testing.T) { // test_sigkilled_a
 	} else if want := fmt.Sprintf("tether %d %s", os.Getpid(), state); got[0] != want {
 		t.Fatalf("tether argv %q, want %q", got[0], want)
 	}
-	want := []string{strconv.Itoa(first.cmd.Process.Pid), strconv.Itoa(second.cmd.Process.Pid)}
-	if got := strings.Fields(read("stdin")); !reflect.DeepEqual(got, want) {
-		t.Fatalf("the tether was handed %v, want every child %v in order", got, want)
+	var want []string
+	for _, p := range kids {
+		pid := p.cmd.Process.Pid
+		line := strconv.Itoa(pid)
+		if started, ok := pidstate.StartToken(pid); ok && started != "" {
+			line += " " + started
+		}
+		want = append(want, line)
+	}
+	if got := strings.Split(strings.TrimSuffix(read("stdin"), "\n"), "\n"); !slices.Equal(got, want) {
+		t.Fatalf("tether registrations = %q, want %q", got, want)
 	}
 }
 

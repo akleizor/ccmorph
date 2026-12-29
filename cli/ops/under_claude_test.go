@@ -7,7 +7,7 @@ func TestUnderClaude(t *testing.T) {
 	tab := map[int]psRow{
 		10: {ppid: 1, comm: "/Applications/Ghostty.app/Contents/MacOS/ghostty"},
 		11: {ppid: 10, comm: "-/bin/zsh"},
-		12: {ppid: 11, comm: "zsh", args: "zsh /opt/homebrew/bin/ccmorph run alex"},
+		12: {ppid: 11, comm: "zsh", args: "zsh /opt/homebrew/bin/ccmorph run work"},
 		20: {ppid: 12, comm: "claude", args: "claude --effort medium"},
 		21: {ppid: 20, comm: "/bin/zsh"},
 		22: {ppid: 21, comm: "zsh", args: "zsh ccmorph run ds -p hi"},

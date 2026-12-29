@@ -58,6 +58,46 @@ func TestStartTokenIdentifiesLiveProcess(t *testing.T) {
 	}
 }
 
+func TestSignalIfSameRequiresVerifiedIdentity(t *testing.T) {
+	cmd := exec.Command("/bin/sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	pid := cmd.Process.Pid
+	started, ok := StartToken(pid)
+	if !ok || started == "" {
+		t.Skip("process start token unavailable")
+	}
+
+	for _, tc := range []struct{ name, token string }{
+		{"mismatch", started + "-stale"},
+		{"empty", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if SignalIfSame(pid, tc.token, syscall.SIGKILL) || Probe(pid) != Alive {
+				t.Fatal("unverified signal attempt or child no longer alive")
+			}
+		})
+	}
+	if !SignalIfSame(pid, started, syscall.SIGTERM) {
+		t.Fatal("verified signal was not attempted")
+	}
+	_ = cmd.Wait()
+	if got := cmd.ProcessState.Sys().(syscall.WaitStatus).Signal(); got != syscall.SIGTERM {
+		t.Fatalf("child exit signal = %v, want SIGTERM (no unverified SIGKILL)", got)
+	}
+	for _, pid := range []int{pid, -1, 0, math.MaxInt32 + 1 + pid} {
+		// Use signal 0 so a broken bounds check cannot terminate other processes.
+		if SignalIfSame(pid, started, 0) {
+			t.Errorf("accepted dead or invalid PID %d", pid)
+		}
+	}
+}
+
 func TestParentIdentity(t *testing.T) {
 	child := exec.Command("true")
 	if err := child.Run(); err != nil {
@@ -248,6 +288,31 @@ func TestStopGroupEscalatesAndDrainsDescendants(t *testing.T) {
 	StopGroup(pgid, exited, 100*time.Millisecond)
 	if got := ProbeGroup(pgid); got != Gone {
 		t.Fatalf("group %d still %v after StopGroup", pgid, got)
+	}
+}
+
+func TestDrainGroupWithZeroWaitConfirmsExit(t *testing.T) {
+	cmd := exec.Command("/bin/sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		<-exited
+	})
+	pgid := cmd.Process.Pid
+	if got := ProbeGroup(pgid); got != Alive {
+		t.Fatalf("group before DrainGroup = %v, want Alive", got)
+	}
+	DrainGroup(pgid, 0)
+	if got := ProbeGroup(pgid); got != Gone {
+		t.Fatalf("group after DrainGroup = %v, want Gone", got)
 	}
 }
 

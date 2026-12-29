@@ -207,6 +207,19 @@ func TestGenericClientExemptionsStillRouteDirect(t *testing.T) {
 	}
 }
 
+func TestLoopbackHostAudit36M2(t *testing.T) {
+	for host, want := range map[string]bool{
+		"localhost": true, "LOCALHOST": true, "localhost.": true,
+		"127.0.0.1": true, "127.0.0.2": true, "::1": true, "::1%lo0": true,
+		"::ffff:127.0.0.1": true,
+		"":                 false, "api.example.com": false, "192.168.1.1": false,
+	} {
+		if got := LoopbackHost(host); got != want {
+			t.Errorf("LoopbackHost(%q) = %v, want %v", host, got, want)
+		}
+	}
+}
+
 // Loopback answers only the loopback question: an inherited NO_PROXY list,
 // "*" included, never changes it.
 func TestLoopbackIgnoresNoProxy(t *testing.T) {
@@ -214,11 +227,12 @@ func TestLoopbackIgnoresNoProxy(t *testing.T) {
 		t.Setenv("NO_PROXY", noProxy)
 		t.Setenv("no_proxy", "")
 		for target, want := range map[string]bool{
-			"http://127.0.0.1:4000/v1/models": true,
-			"http://localhost:4000/v1/models": true,
-			"http://[::1]:4000/v1/models":     true,
-			"https://gateway.lan/v1/models":   false,
-			"http://192.168.1.10/v1/models":   false,
+			"http://127.0.0.1:4000/v1/models":   true,
+			"http://localhost:4000/v1/models":   true,
+			"http://[::1]:4000/v1/models":       true,
+			"http://[::1%25lo0]:4000/v1/models": true,
+			"https://gateway.lan/v1/models":     false,
+			"http://192.168.1.10/v1/models":     false,
 		} {
 			if got := Loopback(urlOf(t, target)); got != want {
 				t.Errorf("NO_PROXY=%q Loopback(%q) = %v, want %v", noProxy, target, got, want)
