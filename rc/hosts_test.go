@@ -162,6 +162,22 @@ func TestHostsRehandsSessionInferenceAfterEdgeRestart(t *testing.T) {
 	}
 }
 
+func TestHostsRehandRotatesAmongFailedProfiles(t *testing.T) {
+	x := launcherTestSession(t)
+	s := newHostsSupervisor(x.rt, x.rt.ConfigPath())
+	now := time.Unix(100, 0)
+	s.move.rehandRetry = map[string]*managedRC{
+		"a": {next: now.Add(-hostTick)},
+		"b": {next: now.Add(-hostTick)},
+		"c": {next: now.Add(-hostTick)},
+	}
+	for i, want := range []string{"a", "b", "c", "a", "b", "c"} {
+		if got := s.unheldInferenceTarget(now, "a,b,c", os.Getpid(), ""); got != want {
+			t.Fatalf("rehand pick %d = %q, want %q", i+1, got, want)
+		}
+	}
+}
+
 func TestHostsRehandsLiveSessionAfterSwitchFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name, config, failedArgs string

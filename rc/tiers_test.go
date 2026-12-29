@@ -16,7 +16,7 @@ func TestTierParseOverridesAndWindowMarkers(t *testing.T) {
 	items := []string{
 		" OPUS = claude-opus-5-5[1m] ",
 		"\thaiku =gpt-5-mini[1m] ",
-		"sonnet=vendor[beta][1M]", // exact lowercase [1m] only
+		"sonnet=vendor[beta][1M]",
 		"malformed_no_eq",
 		"=missing_alias",
 		"empty_model=",
@@ -27,7 +27,7 @@ func TestTierParseOverridesAndWindowMarkers(t *testing.T) {
 	want := map[string]string{
 		"opus":   "override-second",
 		"haiku":  "gpt-5-mini",
-		"sonnet": "vendor[beta][1M]",
+		"sonnet": "vendor[beta]",
 	}
 	if !maps.Equal(got, want) {
 		t.Fatalf("ParseTierOverrides = %#v, want %#v", got, want)
@@ -40,7 +40,7 @@ func TestTierPinnedAndEdgeTiers(t *testing.T) {
 	sonnetKey := modelid.TierEnvKey("sonnet")
 
 	base := map[string]string{
-		opusKey:   "ambient-opus[1m]",
+		opusKey:   "ambient-opus[1M]",
 		sonnetKey: "ambient-sonnet",
 	}
 	routeEnv := map[string]string{

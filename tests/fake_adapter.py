@@ -20,7 +20,7 @@ did at launch.
 
 One body for the long-lived fake, so that contract is stated once. The stubs
 that exit on their own -- `cli_messages_test.py`, `launch_latency_test.py`, the
-`rc_bridge_nested_launch_test.py` pair -- keep their own. `fake_adapter_serve.sh`
+short-lived Go stubs -- keep their own. `fake_adapter_serve.sh`
 is that one body: the zsh suite appends the same fragment to its own fakes, so
 the loop cannot grow a second copy in either suite (#373). `fake_adapter_claim.sh`
 is its one head, run before the ready line while the launcher is still an

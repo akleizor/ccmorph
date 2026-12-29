@@ -33,7 +33,7 @@ const (
 	edgeReadyTimeout   = 20 * time.Second
 	edgeHealthInterval = 15 * time.Second
 	edgeDialTimeout    = 5 * time.Second
-	proxyStopGrace     = 5 * time.Second
+	proxyStopGrace     = 3 * time.Second // leave time to kill and reap before hostGrace expires
 	handoffTimeout     = 5 * time.Second // the proxy looks for handoffs every 500ms
 	startupPoll        = 100 * time.Millisecond
 )
@@ -100,9 +100,6 @@ func launcherSignalContext() (context.Context, context.CancelFunc) {
 func Main(argv []string, coreVersion string, stdout, stderr io.Writer) int {
 	ctx, stop := launcherSignalContext()
 	defer stop()
-	if code, handled := runPrintEnv(ctx, argv, stdout, stderr); handled {
-		return code
-	}
 	args, err := ParseLauncherArgs(argv)
 	if err != nil {
 		return rcArgError(err, stdout, stderr)
@@ -118,80 +115,6 @@ func Main(argv []string, coreVersion string, stdout, stderr io.Writer) int {
 		return RefusalExitCode
 	}
 	return code
-}
-
-func runPrintEnv(ctx context.Context, argv []string, stdout, stderr io.Writer) (int, bool) {
-	if len(argv) == 0 {
-		return 0, false
-	}
-	mode := argv[0]
-	if mode != "--print-strip-env" && mode != "--print-session-env" && mode != "--print-route-env" {
-		return 0, false
-	}
-	rt, err := nativeRuntime("", stdout, stderr)
-	if err != nil {
-		fmt.Fprintln(stderr, "ccmorph-rc:", err)
-		return RefusalExitCode, true
-	}
-	if err := execPrintEnv(ctx, NewEnvSession(rt), argv, stdout); err != nil {
-		fmt.Fprintln(stderr, "ccmorph-rc:", err)
-		return RefusalExitCode, true
-	}
-	return 0, true
-}
-
-func execPrintEnv(ctx context.Context, env *EnvSession, argv []string, stdout io.Writer) error {
-	switch argv[0] {
-	case "--print-strip-env":
-		names, err := env.StripEnv(ctx)
-		if err != nil {
-			return err
-		}
-		for _, n := range names {
-			fmt.Fprintln(stdout, n)
-		}
-		return nil
-	case "--print-route-env":
-		if len(argv) != 2 {
-			return errors.New("--print-route-env requires <route>")
-		}
-		routeEnv, err := env.ResolveRoute(ctx, argv[1])
-		if err != nil {
-			return err
-		}
-		return writeJSONLine(stdout, routeEnv)
-	case "--print-session-env":
-		routeEnv, err := resolvePrintSessionRoute(ctx, env, argv)
-		if err != nil {
-			return err
-		}
-		out, err := env.SessionEnv(ctx, envMap(env.baseEnvSlice()), routeEnv, false, nil)
-		if err != nil {
-			return err
-		}
-		return writeJSONLine(stdout, out)
-	}
-	return nil
-}
-
-func resolvePrintSessionRoute(ctx context.Context, env *EnvSession, argv []string) (map[string]string, error) {
-	if len(argv) != 2 {
-		return nil, errors.New("--print-session-env requires <route|json>")
-	}
-	if strings.HasPrefix(argv[1], "{") {
-		var routeEnv map[string]string
-		if err := json.Unmarshal([]byte(argv[1]), &routeEnv); err != nil {
-			return nil, err
-		}
-		return routeEnv, nil
-	}
-	return env.ResolveRoute(ctx, argv[1])
-}
-
-func writeJSONLine(w io.Writer, v any) error {
-	b, _ := json.Marshal(v)
-	fmt.Fprintln(w, string(b))
-	return nil
 }
 
 type launcherSession struct {

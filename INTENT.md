@@ -22,7 +22,7 @@ Run every Check from the repository root after `make shim`. The suites use isola
 
 4. One command moves a running conversation to another profile and it continues there, with its history, model and effort.
 
-   **Check:** Run `go test ./util/... -run Hop` and `CCMORPH_TEST_FILTER=hop zsh tests/ccmorph_test.zsh`. Require zero failures: the relay file for the target profile must name the same session, effort and (when the target serves it) model. **Accepted boundary:** automated tests drive the hop command through stubbed sessions rather than typing into an authenticated live Claude Code TUI; optional live checks live in `tests/native_*_smoke.py`.
+   **Check:** Run `go test ./cli/... -run Hop` and `CCMORPH_TEST_FILTER=hop zsh tests/ccmorph_test.zsh`. Require zero failures: the relay file for the target profile must name the same session, effort and (when the target serves it) model. **Accepted boundary:** automated tests drive the hop command through stubbed sessions rather than typing into an authenticated live Claude Code TUI; optional live checks live in `tests/native_*_smoke.py`.
 
 5. Your API keys, tokens and passwords stay private: stored with owner-only permissions, never on a command line, never sent to another profile's backend, and masked from the provider when you turn masking on.
 

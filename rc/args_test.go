@@ -325,15 +325,13 @@ func TestArgsTierOverrides(t *testing.T) {
 		"opus=last[1m]",
 		"mark=not[1m]suffix",
 		"upper=claude-opus[1M]",
-		"mixed=claude-haiku[1M]",
 	})
 	want := map[string]string{
 		"opus":   "last",
 		"sonnet": "claude-sonnet",
 		"multi":  "a=b=c",
 		"mark":   "not[1m]suffix",
-		"upper":  "claude-opus[1M]",
-		"mixed":  "claude-haiku[1M]",
+		"upper":  "claude-opus",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ParseTierOverrides = %v, want %v", got, want)

@@ -87,8 +87,8 @@ type Hooks struct {
 	// OutboundHeaders mutates the outgoing headers; session is the Claude Code
 	// session id ("" when none was sent).
 	OutboundHeaders func(h http.Header, session string)
-	// TranslatorUserAgent is printed by the translator-user-agent subcommand: the
-	// adapter's passthrough entries use it instead of the client's frozen UA.
+	// TranslatorUserAgent supplies the adapter's passthrough User-Agent.
+	// adapter/render.go's shimUserAgent reads this hook in-process via quirks.FromGetenv.
 	TranslatorUserAgent func() string
 	// ResendBody is the bytes to send once more after a 400 on POST /v1/messages,
 	// or nil. request is the body that was sent; response is the 400's body (nil

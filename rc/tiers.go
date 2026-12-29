@@ -12,18 +12,13 @@ import (
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
-// TrimWindowMarker strips a trailing lowercase modelid.WindowMarker suffix.
-func TrimWindowMarker(value string) string {
-	return strings.TrimSuffix(value, modelid.WindowMarker)
-}
-
 // PinnedTiers extracts {alias: model} for the tier env vars present and
 // non-empty in base, stripping any trailing window marker.
 func PinnedTiers(base map[string]string) map[string]string {
 	out := make(map[string]string)
 	for _, tier := range modelid.TierWords() {
 		if v := base[modelid.TierEnvKey(tier)]; v != "" {
-			out[tier] = TrimWindowMarker(v)
+			out[tier] = modelid.TrimWindowMarker(v)
 		}
 	}
 	return out
@@ -39,13 +34,13 @@ func CleanModelMap(parsed any) map[string]string {
 		for k, raw := range m {
 			v, ok := raw.(string)
 			if ok && k != "" && v != "" {
-				out[k] = TrimWindowMarker(v)
+				out[k] = modelid.TrimWindowMarker(v)
 			}
 		}
 	case map[string]string:
 		for k, v := range m {
 			if k != "" && v != "" {
-				out[k] = TrimWindowMarker(v)
+				out[k] = modelid.TrimWindowMarker(v)
 			}
 		}
 	}
@@ -85,7 +80,7 @@ func EdgeTiers(base, routeEnv map[string]string, routeModels bool, overrides map
 	tiers := PinnedTiers(src)
 	for alias, model := range overrides {
 		if alias != "" && model != "" && isModelEnvKey(modelid.TierEnvKey(alias)) {
-			tiers[alias] = TrimWindowMarker(model)
+			tiers[alias] = modelid.TrimWindowMarker(model)
 		}
 	}
 	return tiers
@@ -129,7 +124,7 @@ func (s *EnvSession) GetTiers(ctx context.Context, profileName string) (map[stri
 	out := make(map[string]string, len(rawTiers))
 	for alias, raw := range rawTiers {
 		if m, ok := raw.(string); ok && m != "" {
-			out[alias] = TrimWindowMarker(m)
+			out[alias] = modelid.TrimWindowMarker(m)
 		}
 	}
 	return out, true

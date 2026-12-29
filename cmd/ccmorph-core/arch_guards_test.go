@@ -1227,9 +1227,23 @@ var description = "settings.json and its env must be objects"
 	assertGuardFixture(t, "settingscompose/rules.go", `package settingscompose; var p = "settings.json"`, scanSettingsFileNames)
 }
 
+const windowMarkerOwner = guardModulePrefix + "util/modelid"
+
 func scanWindowMarker(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
 	return scanGuardNodes(fset, files, "util/modelid", func(n ast.Node, _ []ast.Node) bool {
-		switch n.(type) {
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			name := guardMember(guardIdent(n.Fun), info, "strings")
+			switch name {
+			case "TrimSuffix", "TrimPrefix", "HasSuffix", "HasPrefix", "CutSuffix", "CutPrefix":
+			default:
+				if !strings.HasPrefix(name, "Replace") {
+					return false
+				}
+			}
+			return slices.ContainsFunc(n.Args, func(arg ast.Expr) bool {
+				return guardMember(guardIdent(arg), info, windowMarkerOwner) == "WindowMarker"
+			})
 		case *ast.BasicLit, *ast.BinaryExpr:
 		default:
 			return false
@@ -1247,7 +1261,13 @@ func scanWindowMarker(fset *token.FileSet, files []*ast.File, _ *types.Package, 
 
 func TestWindowMarkerSingleOwner(t *testing.T) {
 	t.Parallel()
-	walkTypedPackages(t, scanWindowMarker)
+	walkTypedPackages(t, func(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+		findings := scanWindowMarker(fset, files, pkg, info)
+		for i := range findings {
+			findings[i] += ": use modelid.TrimWindowMarker or modelid.HasWindowMarker instead of implementing marker handling here"
+		}
+		return findings
+	})
 	assertGuardFixture(t, "pkg/model.go", `package pkg
 import "strings"
 func strip(s string) string { return strings.TrimSuffix(s, "[1m]") }
@@ -1256,6 +1276,20 @@ var upper = "claude-opus[1M]"
 var split = "claude-opus[" + "1m]"
 `, scanWindowMarker, 3, 4, 5, 6)
 	assertGuardFixture(t, "util/modelid/model.go", `package modelid; const WindowMarker = "[1m]"`, scanWindowMarker)
+
+	modelid := types.NewPackage(windowMarkerOwner, "modelid")
+	modelid.Scope().Insert(types.NewConst(token.NoPos, modelid, "WindowMarker", types.Typ[types.UntypedString], constant.MakeString("[1m]")))
+	modelid.MarkComplete()
+	imports := guardBuildImporter{external: sharedFixtureImporter, checked: map[string]*types.Package{windowMarkerOwner: modelid}}
+	fixture := fstest.MapFS{"pkg/model.go": {Data: []byte(`package pkg
+import ("strings"; "` + windowMarkerOwner + `")
+var v = "model"
+var _ = strings.TrimSuffix(v, modelid.WindowMarker)
+var _ = v + modelid.WindowMarker
+`)}}
+	if got, want := typedGuardFixture(t, fixture, imports, scanWindowMarker), []string{"pkg/model.go:4:9"}; !slices.Equal(got, want) {
+		t.Fatalf("imported marker fixture findings = %v, want %v", got, want)
+	}
 }
 
 // scanNonTestInit flags any package-level `func init()` in non-test Go files.

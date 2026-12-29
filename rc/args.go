@@ -7,6 +7,7 @@ import (
 	"unicode"
 
 	"github.com/akleizor/ccmorph/util/argparse"
+	"github.com/akleizor/ccmorph/util/modelid"
 )
 
 // Program names and exit statuses for Remote Control. Usage errors exit 2,
@@ -514,8 +515,8 @@ func isASCIIAlnum(c byte) bool {
 // ParseTierOverrides parses repeatable --tier alias=model arguments into
 // {alias: model}: aliases are trimmed and lowercased, models trimmed, a
 // missing separator or empty side is ignored, later duplicates win, and a
-// trailing window marker is stripped only if it matches modelid.WindowMarker
-// exactly, so a "[1M]" suffix stays part of the requested model ID.
+// trailing [1m] or [1M] marker is stripped case-insensitively by
+// modelid.TrimWindowMarker.
 func ParseTierOverrides(items []string) map[string]string {
 	out := map[string]string{}
 	for _, item := range items {
@@ -523,7 +524,7 @@ func ParseTierOverrides(items []string) map[string]string {
 		alias = strings.ToLower(strings.TrimSpace(alias))
 		model = strings.TrimSpace(model)
 		if ok && alias != "" && model != "" {
-			out[alias] = TrimWindowMarker(model)
+			out[alias] = modelid.TrimWindowMarker(model)
 		}
 	}
 	return out

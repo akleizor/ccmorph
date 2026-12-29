@@ -2,6 +2,7 @@ package rc
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,32 +15,22 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
-func TestPrintRouteEnvSignalHelper(t *testing.T) {
-	if os.Getenv("CCMORPH_TEST_RC_PRINT_ENV_SIGNAL") != "1" {
+func TestResolveRouteSignalHelper(t *testing.T) {
+	corePath := os.Getenv("CCMORPH_TEST_RC_SIGNAL_CORE")
+	if corePath == "" {
 		return
 	}
-	var out, errw bytes.Buffer
 	ctx, stop := launcherSignalContext()
 	defer stop()
-	rt, err := nativeRuntime("", &out, &errw)
-	if err != nil {
-		os.Exit(RefusalExitCode)
+	if _, err := (&EnvSession{CorePath: corePath}).ResolveRoute(ctx, "p"); err == nil || ctx.Err() != context.Canceled {
+		t.Fatalf("ResolveRoute error = %v, signal context error = %v; want failure from signal cancellation", err, ctx.Err())
 	}
-	rt.CorePath = os.Getenv("CCMORPH_TEST_FAKE_CORE")
-	if err := execPrintEnv(ctx, NewEnvSession(rt), []string{"--print-route-env", "p"}, &out); err != nil {
-		os.Exit(RefusalExitCode)
-	}
-	os.Exit(0)
 }
 
-func TestPrintRouteEnvCleansUpChildProcessGroupOnSignals(t *testing.T) {
+func TestResolveRouteCleansUpChildProcessGroupOnSignals(t *testing.T) {
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT} {
 		t.Run(sig.String(), func(t *testing.T) {
 			root := t.TempDir()
-			stateDir := filepath.Join(root, "state")
-			if err := os.MkdirAll(stateDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
 			readyFile := filepath.Join(root, "ready")
 			childFile := filepath.Join(root, "child")
 			fakeCore := filepath.Join(root, "fake-core")
@@ -52,12 +43,10 @@ func TestPrintRouteEnvCleansUpChildProcessGroupOnSignals(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			cmd := exec.Command(os.Args[0], "-test.run=^TestPrintRouteEnvSignalHelper$")
-			cmd.Env = append(os.Environ(),
-				"CCMORPH_TEST_RC_PRINT_ENV_SIGNAL=1",
-				"CCMORPH_TEST_FAKE_CORE="+fakeCore,
-				"CCMORPH_STATE_DIR="+stateDir,
-			)
+			cmd := exec.Command(os.Args[0], "-test.run=^TestResolveRouteSignalHelper$")
+			cmd.Env = []string{"HOME=" + root, "PATH=" + os.Getenv("PATH"), "CCMORPH_TEST_RC_SIGNAL_CORE=" + fakeCore}
+			var output bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &output, &output
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
@@ -72,19 +61,19 @@ func TestPrintRouteEnvCleansUpChildProcessGroupOnSignals(t *testing.T) {
 				<-reaped
 			})
 
-			corePID := waitForRCPIDFile(t, readyFile, 5*time.Second)
-			childPID := waitForRCPIDFile(t, childFile, 5*time.Second)
+			corePID := waitForRCPIDFile(t, readyFile, hostGrace)
+			childPID := waitForRCPIDFile(t, childFile, hostGrace)
 
 			if err := syscall.Kill(cmd.Process.Pid, sig); err != nil {
 				t.Fatal(err)
 			}
 			select {
 			case err := <-done:
-				if err == nil {
-					t.Fatalf("expected non-zero exit on %v", sig)
+				if err != nil {
+					t.Fatalf("ResolveRoute helper after %v: %v\n%s", sig, err, &output)
 				}
-			case <-time.After(5 * time.Second):
-				t.Fatalf("rc --print-route-env hung after %v", sig)
+			case <-time.After(hostGrace):
+				t.Fatalf("ResolveRoute hung after %v", sig)
 			}
 
 			waitForRCProcessGone(t, corePID, "fake ccmorph-core", sig)

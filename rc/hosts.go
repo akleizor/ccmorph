@@ -2,7 +2,6 @@ package rc
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,37 +24,13 @@ const (
 	hostTick          = 2 * time.Second
 	hostBackoffMax    = time.Minute
 	hostHealthy       = 5 * time.Minute
-	hostGrace         = 5 * time.Second
+	hostGrace         = 5 * time.Second // includes the launcher's proxy cleanup
 	hostLogAge        = 7 * 24 * time.Hour
 	hostSweepInterval = 10 * time.Minute
 )
 
 // HostsMain keeps the configured Remote Control folders running until stopped.
 func HostsMain(argv []string, coreVersion string, stdout, stderr io.Writer) int {
-	if len(argv) >= 1 && argv[0] == "--print-hosted" {
-		rt, err := nativeRuntime(coreVersion, stdout, stderr)
-		if err != nil {
-			fmt.Fprintln(stderr, "ccmorph-rc-hosts:", err)
-			return RefusalExitCode
-		}
-		config := rt.ConfigPath()
-		if len(argv) >= 2 && argv[1] != "" {
-			config = argv[1]
-		}
-		s := newHostsSupervisor(rt, config)
-		snap, _, ok := s.reload.Check(context.Background())
-		if !ok {
-			return RefusalExitCode
-		}
-		s.snapshot = snap
-		b, err := json.Marshal(s.hostedRecord())
-		if err != nil {
-			fmt.Fprintln(stderr, "ccmorph-rc-hosts:", err)
-			return RefusalExitCode
-		}
-		_, _ = fmt.Fprintln(stdout, string(b))
-		return 0
-	}
 	args, err := ParseHostsArgs(argv)
 	if err != nil {
 		return rcArgError(err, stdout, stderr)
@@ -355,7 +330,7 @@ func (s *hostsSupervisor) adopt(now time.Time, m *managedRC, route string, edge 
 		expected = PinnedTiers(envMap(os.Environ()))
 	}
 	for k, v := range s.snapshot.Tiers[route] {
-		expected[k] = TrimWindowMarker(v)
+		expected[k] = modelid.TrimWindowMarker(v)
 	}
 	if !maps.Equal(expected, edge.Tiers.Value) || !maps.Equal(s.snapshot.ModelMaps[route], edge.ModelMap.Value) || edge.CA.Value != newLogicalPath(s.bridge).join("edge-ca", "ca.pem").String() {
 		m.signal(syscall.SIGTERM)

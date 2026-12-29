@@ -49,6 +49,7 @@ func isolateCoreEnvironment(t *testing.T) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("TMPDIR", t.TempDir())
 	t.Setenv("CCMORPH_DOCTOR_READONLY", "1")
 	t.Setenv("CCMORPH_LIB_DIR", filepath.Join(t.TempDir(), "lib"))
@@ -191,7 +192,7 @@ func TestExtraUtilVerbs(t *testing.T) {
 	}
 }
 
-func TestCommandsReturnExitCodes(t *testing.T) {
+func TestMainCommandsReturnExitCodes(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		arg  string
@@ -202,7 +203,7 @@ func TestCommandsReturnExitCodes(t *testing.T) {
 		{"tether", "--help", 2}, {"settings-compose", "--bogus", 2}, {"launch", "--bogus", 1},
 		{"ccmorph", "--version", 1}, {"cli", "", 2}, {"util", "unknown-test-verb", 2},
 		{"usage-row", "--bogus", 2}, {"usage-compact", "--bogus", 2},
-		{"shim", "translator-user-agent", 0}, {"quota", "--bogus", 2}, {"usage-export", "--help", 0},
+		{"shim", "report", 0}, {"quota", "--bogus", 2}, {"usage-export", "--help", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateCoreEnvironment(t)
@@ -229,7 +230,7 @@ func TestShimRejectsInvalidQuirks(t *testing.T) {
 	t.Setenv("CCMORPH_QUIRKS", "")
 	t.Setenv("CCMORPH_AFFINITY_HEADER", "not a header")
 	var errw bytes.Buffer
-	if got := shimRun([]string{"translator-user-agent"}, &errw); got != 1 || !strings.HasPrefix(errw.String(), "shim: CCMORPH_AFFINITY_HEADER must be a header name") {
+	if got := shimRun([]string{"report"}, &errw); got != 1 || !strings.HasPrefix(errw.String(), "shim: CCMORPH_AFFINITY_HEADER must be a header name") {
 		t.Errorf("invalid shim affinity header = (%d, %q), want exit 1 and header diagnostic", got, &errw)
 	}
 }

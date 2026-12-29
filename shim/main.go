@@ -125,8 +125,7 @@ func configureListenMask(s *Server, getenv func(string) string) error {
 var pidRE = regexp.MustCompile(`^[0-9]+$`)
 
 // Main is the shim's command line: `<port> <target> [flags]`, or the report,
-// outcome and translator-user-agent subcommands. A private main supplies its
-// Hooks; the stock binary passes none.
+// outcome subcommands. The caller supplies its Hooks.
 func Main(h Hooks) int {
 	argv := os.Args
 	if len(argv) > 1 {
@@ -139,13 +138,6 @@ func Main(h Hooks) int {
 			}
 			if err := recordOutcome(argv[2], argv[3]); err != nil {
 				return fail(err.Error())
-			}
-			return 0
-		case "translator-user-agent":
-			if h.TranslatorUserAgent != nil {
-				fmt.Println(h.TranslatorUserAgent())
-			} else {
-				fmt.Println()
 			}
 			return 0
 		}

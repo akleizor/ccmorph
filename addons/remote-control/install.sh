@@ -57,8 +57,8 @@ CONF
 
 mkdir -p "${PLIST:h}" "${LOG:h}"
 # A stably signed launcher, when installed, owns the supervisor's macOS privacy grants:
-# the interpreter running ccmorph-rc-hosts is ad-hoc signed, so each upgrade would make
-# every bridge session ask for removable volumes, Accessibility and the LAN again.
+# without it, upgrades to an ad-hoc-signed ccmorph-core would make every bridge
+# session ask for removable volumes, Accessibility and the LAN again.
 LAUNCHER=
 [[ -x $HOME/.local/libexec/tcc-host ]] && LAUNCHER="<string>$HOME/.local/libexec/tcc-host</string>"
 # ProcessType Interactive: launchd gives the supervisor no CPU/IO throttling

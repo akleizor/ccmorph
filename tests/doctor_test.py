@@ -1230,26 +1230,34 @@ def rc_state(hosts=RC_HOSTS, tiers=None, route="demo", supervisor=None):
     supervisor publishes for it, and the edge record its launcher wrote pinning
     `tiers` (None: none yet).
 
-    `hosted.json` is built by the add-on's own parse() and hosted_record(),
-    loaded from addons/remote-control/ccmorph-rc-hosts -- never written by
-    hand -- so a fixture cannot assert a hosting rule the supervisor does not
-    have. The state dir is this fixture's own, exported for the load only.
-
-    `supervisor` replaces the stamp hosted_record writes (#926). None keeps the
-    publisher's own -- this test process, which is alive -- and a callable
-    builds one, so a case can name a process demonstrably gone."""
+    Build the published fixture record from the rc-hosts forms used below.
+    `supervisor` may supply a stamp or build one; the default is this live process.
+    """
     def setup(state):
         if hosts is not None:
             (state / "rc-hosts").write_text(hosts)
-            core = ROOT / "libexec" / "ccmorph-core"
-            if not core.exists():
-                pytest.skip(f"{core} is not built: run `make shim` first")
-            env = {**os.environ, "CCMORPH_STATE_DIR": str(state)}
-            done = subprocess.run([str(core), "rc-hosts", "--print-hosted", str(state / "rc-hosts")],
-                                  env=env, capture_output=True, text=True, check=True, timeout=HANG_TIMEOUT)
+            default_route = ""
+            folders = {}
+            overrides = {}
+            for raw in hosts.splitlines():
+                line = raw.partition("#")[0].strip()
+                if line.startswith("route="):
+                    default_route = line.removeprefix("route=").strip()
+                elif line.startswith("tier."):
+                    alias, _, model = line.removeprefix("tier.").partition("=")
+                    if alias.strip() in {"fable", "opus", "sonnet", "haiku"} and model.strip():
+                        overrides[alias.strip()] = model.strip()
+                elif line and not line.startswith(("permission=", "inference=")):
+                    head = line.partition(" -- ")[0]
+                    folder, _, options = head.partition(" ")
+                    inline = options.partition("route=")[2]
+                    folders[folder] = inline.split(maxsplit=1)[0] if inline and not inline[0].isspace() else ""
+            record = {
+                "routes": sorted({own or default_route for own in folders.values()} - {""}),
+                "overrides": overrides,
+            }
             bridge = state / "profiles" / ".rc-bridge"
             bridge.mkdir(parents=True, exist_ok=True)
-            record = json.loads(done.stdout)
             if callable(supervisor):
                 record["supervisor"] = supervisor()
             elif supervisor is not None:

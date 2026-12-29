@@ -829,8 +829,10 @@ resent once with `thinking` and `redacted_thinking` blocks removed from assistan
 is refused with a non-retryable 4xx too, the client gets the first 400, and a retryable
 429 is passed through and counted by the breaker) **[test]**. Profile keys, ferried as `CCMORPH_*` env: `env.CCMORPH_AFFINITY_HEADER=<name>`
 sends the session id in that header, `env.CCMORPH_USER_AGENT=<template>` sets the outbound
-`User-Agent` from the client's `claude-cli` version, and the adapter's passthrough entries
-take theirs from the shim's `translator-user-agent` subcommand **[test]**. `env.CCMORPH_QUIRKS=off` gives the shim no hooks at all (no repair, no resend, no affinity header, no User-Agent rewrite) **[test]**.
+`User-Agent` from the client's `claude-cli` version. For passthrough entries,
+`adapter/render.go` reads `Hooks.TranslatorUserAgent` in-process in `shimUserAgent`
+via `quirks.FromGetenv` **[test]**. `env.CCMORPH_QUIRKS=off` gives the shim no hooks
+at all (no repair, no resend, no affinity header, no User-Agent rewrite) **[test]**.
 
 ### Transport retry and the provider breaker (direct route only)
 
@@ -906,7 +908,7 @@ The built-in translator replaces `cliproxyapi` for `apikey` gateways:
 |---|---|---|
 | `request_retry: 3` | `translator/server.go` | retries 408, 429, 5xx and pre-stream transport EOF/errors |
 | `proxy_url` | `translator/server.go` | explicit upstream proxy (`CCMORPH_UPSTREAM_PROXY`), skipped for loopback upstreams |
-| `user_agent` | `adapter/render.go` | set for Anthropic passthrough entries from the shim's `translator-user-agent` subcommand |
+| `user_agent` | `adapter/render.go` | set for Anthropic passthrough entries by `shimUserAgent`, which reads `Hooks.TranslatorUserAgent` in-process via `quirks.FromGetenv` |
 | `max_tokens` / `nothink` | `translator/codec.go` | per-model cap clamp and Anthropic-only thinking disable |
 | `antigravity: sensitive-patterns-replace` | `util/bridge/bridge.go` (provider OAuth `cliproxyapi` only) | **version-gated, floor 8.0.70**. Rewrites the Claude Code system-prompt lines Antigravity answers with 429 RESOURCE_EXHAUSTED (identity, security and pasted-content lines). Below the floor the section is omitted and the bridge prints `upgrade cliproxyapi`. |
 | `display-name` on `oauth-model-alias` | provider OAuth `cliproxyapi` only | not written by the adapter |

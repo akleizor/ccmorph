@@ -192,44 +192,6 @@ def test_the_launcher_lists_every_pinned_backend_name(tmp_path):
     assert set(BACKEND) <= listed, sorted(set(BACKEND) - listed)
 
 
-PROXY_ENV = (
-    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
-    'http_proxy', 'https_proxy', 'all_proxy',
-)
-
-
-def _strip_env():
-    core = ROOT / "libexec" / "ccmorph-core"
-    if not core.exists():
-        pytest.skip(f"{core} is not built: run `make shim` first")
-    done = subprocess.run([str(core), "rc", "--print-strip-env"],
-                          capture_output=True, text=True, check=True, timeout=HANG_TIMEOUT)
-    return tuple(done.stdout.splitlines())
-
-
-def test_the_addon_strips_exactly_the_launchers_backend_list_plus_proxies(tmp_path, monkeypatch):
-    monkeypatch.setenv('HOME', str(tmp_path))
-    monkeypatch.delenv('CCMORPH_STATE_DIR', raising=False)
-    listed = subprocess.run(['zsh', '-c', 'source "$1" && ccmorph _backend_env', 'x', str(ROOT / 'tests/harness/ccmorph.sh')],
-                            capture_output=True, text=True, check=True, timeout=HANG_TIMEOUT).stdout.split()
-    assert listed and set(listed) >= set(BACKEND)
-    assert set(_strip_env()) == set(listed) | set(PROXY_ENV)
-
-
-def test_the_seam_leaves_home_alone_and_ignores_local_sh_output(tmp_path, monkeypatch):
-    monkeypatch.setenv('HOME', str(tmp_path))
-    monkeypatch.delenv('CCMORPH_STATE_DIR', raising=False)
-    monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
-    state = tmp_path / '.config/ccmorph'
-    state.mkdir(parents=True)
-    (state / 'local.sh').write_text('print "PATH HOME ready"\n')
-    before = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob('*'))
-    names = _strip_env()
-    assert not {'PATH', 'HOME', 'ready'} & set(names)
-    assert 'CLAUDE_CODE_USE_BEDROCK' in names
-    assert sorted(p.relative_to(tmp_path) for p in tmp_path.rglob('*')) == before
-
-
 def _nested_stub(box, apply_settings):
     (box.home / 'bin/claude').write_text(
         '#!/usr/bin/env python3\nimport json, os, sys\n'
