@@ -1820,26 +1820,37 @@ def test_doctor_terminal_statuses(tmp_path):
             result = subprocess.Popen([str(ROOT / "bin/ccmorph"), "doctor", profile],
                                       env={**env, **overrides}, stdin=subprocess.DEVNULL,
                                       stdout=slave, stderr=slave)
-            os.close(slave)
-            slave = None
+            # Keep a slave reference until drain ends: on macOS, closing the last
+            # slave early can discard unread output from a fast-exiting child.
             output = bytearray()
+            ending = "deadline"
             deadline = time.monotonic() + HANG_TIMEOUT
             # Drain while the child runs: RGB escapes can fill the PTY buffer.
             while time.monotonic() < deadline:
                 if not select.select([master], [], [], .1)[0]:
+                    # Recheck readiness after exit so bytes written just before
+                    # exit are still drained before leaving the loop.
+                    if result.poll() is not None and not select.select([master], [], [], 0)[0]:
+                        ending = "child exited, terminal quiet"
+                        break
                     continue
                 try:
                     chunk = os.read(master, 65536)
                 except OSError as exc:
                     if exc.errno == errno.EIO:
+                        ending = "EIO"
                         break
                     raise
                 if not chunk:
+                    ending = "EOF"
                     break
                 output.extend(chunk)
             text = output.decode()
-            assert result.wait(timeout=max(.1, deadline - time.monotonic())) == code, text
-            assert expected in text, repr(text)
+            rc = result.wait(timeout=max(.1, deadline - time.monotonic()))
+            assert rc == code, f"profile={profile} rc={rc} ending={ending} bytes={len(output)} text={text!r}"
+            assert expected in text, (
+                f"profile={profile} rc={rc} ending={ending} bytes={len(output)} text={text!r}"
+            )
             if last:
                 # The verdict is the report's last line: it must be the
                 # warning the exit code now stands for, not a hard failure.
