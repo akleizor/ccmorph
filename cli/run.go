@@ -625,25 +625,7 @@ func (rp runtimePrep) loadLaunchEnvironment(p launchPlan) ([]string, bool) {
 	name := p.name
 	// A named profile runs on its own route and credential: nothing the Remote
 	// Control edge set up for its own route reaches it, or its adapter, or claude.
-	if inEdge() {
-		for _, k := range edgeEnv {
-			os.Unsetenv(k)
-		}
-		// Now that the named launch has left the RC edge, apply the host's
-		// egress proxy vars from local.sh (loadLocal preserved the edge's
-		// loopback proxy at Entry).
-		loadLocalProxy(filepath.Join(l.env.dir, "local.sh"), io.Discard)
-	} else if os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "" {
-		// local.sh or the caller may already have replaced the edge's loopback
-		// HTTPS_PROXY with a host proxy, leaving inEdge() false while the edge's
-		// own markers remain set. Clear those markers while keeping the host proxy:
-		// leaving CCMORPH_EDGE_ROUTE_ENV set suppresses usage-row for this profile.
-		os.Unsetenv("CCMORPH_EDGE_ROUTE_ENV")
-		os.Unsetenv("CLAUDE_CODE_TETHER_LIVE")
-		if strings.Contains(os.Getenv("NODE_EXTRA_CA_CERTS"), ".rc-bridge") {
-			os.Unsetenv("NODE_EXTRA_CA_CERTS")
-		}
-	}
+	leaveEdge(l.env.dir)
 	penv, ok := l.profileEnvironment(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
 	if !ok {
 		return nil, false

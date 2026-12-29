@@ -20,6 +20,7 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/wire"
 )
 
@@ -144,9 +145,9 @@ func ask(ctx context.Context, c Config, key, text string, dst any) error {
 	req.Header.Set("anthropic-version", wire.AnthropicVersion)
 	// The RC edge would replace the classifier's credential and model with its route's.
 	proxyFn := http.ProxyFromEnvironment
-	if os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "" {
+	if netroute.IsFirstPartyHost(req.URL.Hostname()) && os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "" {
 		if _, ok := util.LoopbackProxyPort(); ok {
-			proxyFn = nil
+			proxyFn = netroute.ProxyFromMap(util.LocalProxyEnv(paths.ProfileRoot()))
 		}
 	}
 	client := http.Client{

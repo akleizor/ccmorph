@@ -173,7 +173,7 @@ func IsEnvName(s string) bool { return envName.MatchString(s) }
 // path of the launch environment file.
 func envAssignment(s string) bool {
 	k, _, ok := strings.Cut(s, "=")
-	return ok && envName.MatchString(k)
+	return ok && IsEnvName(k)
 }
 
 // readSessionEnv takes the launch environment from the 0600 file the launcher

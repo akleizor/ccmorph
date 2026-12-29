@@ -28,6 +28,7 @@ func (flow *doctorRunner) check(args []string) int {
 		flow.env.err(profileGuard{env: flow.env}.noProfileMsg(name))
 		return 2
 	}
+	leaveEdge(flow.env.dir)
 	typ, env, err := util.ProfileEnv(flow.env.dir, flow.env.profileDirs, name, func(string) {})
 	if err != nil {
 		flow.env.err(err.Error())

@@ -527,3 +527,33 @@ func TestExemptURL(t *testing.T) {
 		}
 	}
 }
+
+func TestProxyFromMap(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://ambient.invalid:80")
+	for _, tc := range []struct {
+		name, target string
+		env          map[string]string
+		want         string
+	}{
+		{"empty is direct", "https://service.invalid", nil, ""},
+		{"HTTPS precedence", "https://service.invalid", map[string]string{"HTTPS_PROXY": "http://upper.invalid:80", "https_proxy": "http://lower.invalid:80"}, "http://upper.invalid:80"},
+		{"lowercase HTTP proxy", "http://service.invalid", map[string]string{"http_proxy": "http://lower.invalid:80", "ALL_PROXY": "http://fallback.invalid:80"}, "http://lower.invalid:80"},
+		{"ALL_PROXY fallback", "https://service.invalid", map[string]string{"all_proxy": "socks5://fallback.invalid:80"}, "socks5://fallback.invalid:80"},
+		{"NO_PROXY also applies to fallback", "https://service.invalid", map[string]string{"NO_PROXY": ".invalid", "ALL_PROXY": "http://fallback.invalid:80"}, ""},
+		{"loopback is direct", "https://localhost.:80", map[string]string{"HTTPS_PROXY": "http://fallback.invalid:80"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ProxyFromMap(tc.env)(reqOf(t, tc.target))
+			if err != nil {
+				t.Fatal(err)
+			}
+			actual := ""
+			if got != nil {
+				actual = got.String()
+			}
+			if actual != tc.want {
+				t.Fatalf("proxy = %q; want %q", actual, tc.want)
+			}
+		})
+	}
+}

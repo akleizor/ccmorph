@@ -23,6 +23,7 @@ import (
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/wire"
@@ -409,7 +410,7 @@ func (w apiKeyWizard) askCheckedKey(name, service, url string) (string, bool) {
 func shownEndpoint(url string) string {
 	switch {
 	case url == "":
-		return "api.anthropic.com"
+		return netroute.AnthropicHost
 	case !strings.ContainsAny(url, "@?#"):
 		return url
 	case strings.Contains(url, "://"):

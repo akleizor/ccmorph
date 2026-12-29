@@ -400,6 +400,24 @@ func (s *hostsSupervisor) applyInferenceTarget(word string, ready map[string]Edg
 	return target
 }
 
+func (s *hostsSupervisor) inferenceWords(shared string) []string {
+	words := []string{shared}
+	sessions := newLogicalPath(s.bridge).join("sessions")
+	entries, err := os.ReadDir(sessions.String())
+	if err != nil {
+		return words
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || ValidateSessionID(entry.Name()) != nil {
+			continue
+		}
+		if word := ReadInference(sessions.join(entry.Name()).String()); word != "" {
+			words = append(words, word)
+		}
+	}
+	return words
+}
+
 func (s *hostsSupervisor) rehandInferenceTarget(word string, ready map[string]EdgeRecord) string {
 	if len(ready) != 1 {
 		return ""
@@ -411,9 +429,11 @@ func (s *hostsSupervisor) rehandInferenceTarget(word string, ready map[string]Ed
 			return ""
 		}
 		lookup := launcherSession{bridge: s.bridge}
-		for _, profile := range ChainTargets(word) {
-			if lookup.heldID(profile, pid, started) == "" && InferenceWord(s.rt.EdgesRoot(), profile, "") == profile {
-				return profile
+		for _, w := range s.inferenceWords(word) {
+			for _, profile := range ChainTargets(w) {
+				if lookup.heldID(profile, pid, started) == "" && InferenceWord(s.rt.EdgesRoot(), profile, "") == profile {
+					return profile
+				}
 			}
 		}
 	}

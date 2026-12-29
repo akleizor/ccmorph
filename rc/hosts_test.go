@@ -126,6 +126,33 @@ exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
 	}
 }
 
+func TestHostsRehandsSessionInferenceAfterEdgeRestart(t *testing.T) {
+	x := launcherTestSession(t)
+	x.rt.CorePath = writeAdapterTestCore(t, `printf '%s\n' "$@"`)
+	launcherWriteFile(t, InferencePath(x.bridge), "route\n", PrivateFileMode)
+	launcherWriteFile(t, filepath.Join(x.bridge, "inference-wanted"), "\n", PrivateFileMode)
+	sessions := filepath.Join(x.bridge, "sessions")
+	launcherWriteFile(t, filepath.Join(sessions, "00.invalid"), "invalid-profile\n", PrivateFileMode)
+	launcherWriteFile(t, filepath.Join(sessions, "01-directory", "nested"), "nested-profile\n", PrivateFileMode)
+	launcherWriteFile(t, filepath.Join(sessions, "02-session"), "session-profile\n", PrivateFileMode)
+	s := newHostsSupervisor(x.rt, x.rt.ConfigPath())
+	t.Cleanup(s.shutdown)
+	ready := map[string]EdgeRecord{"shared": {PID: Some(os.Getpid())}}
+
+	s.tendInference(time.Now(), ready)
+	if s.move == nil {
+		t.Fatal("no rehand started for the session-only profile")
+	}
+	awaitManaged(t, s.move)
+	if s.move.err != nil {
+		t.Fatal(s.move.err)
+	}
+	got, err := os.ReadFile(s.move.log)
+	if want := "rc\nsession-profile\n--switch\n--rehand\n"; err != nil || string(got) != want {
+		t.Fatalf("switch child args = %q, %v; want %q", got, err, want)
+	}
+}
+
 func TestHostsMainSignal(t *testing.T) {
 	var helpOut bytes.Buffer
 	if code := HostsMain([]string{"--help"}, "", &helpOut, io.Discard); code != 0 || !strings.Contains(helpOut.String(), "usage: ccmorph-rc-hosts") {

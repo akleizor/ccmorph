@@ -1411,9 +1411,10 @@ loopback proxy without the edge record is the user's own and stays **[test]**.
 A launch with no profile keeps the session's route: every launch clears the route
 flags, so it would reach that route without the advisor opt-out and be rejected
 with a 400. The add-on's session sets `CCMORPH_EDGE_ROUTE_ENV` (`KEY=VALUE` per line,
-the effective `CLAUDE_CODE_DISABLE_ADVISOR_TOOL` and `CLAUDE_CODE_MODEL_CAPABILITIES`,
-defaults included), and a profileless launch re-applies exactly those lines after
-clearing **[test]**. The variable is the whole interface; core reads no add-on file.
+the effective values of `CLAUDE_CODE_DISABLE_ADVISOR_TOOL`,
+`CLAUDE_CODE_MODEL_CAPABILITIES`, and `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT`, defaults
+included), and a profileless launch re-applies exactly those lines after clearing
+**[test]**. The variable is the whole interface; core reads no add-on file.
 
 The flag and its boolean parsing were checked in Claude Code 2.1.276. The launch
 regression checks delivery to the child and absence of cross-profile leakage.

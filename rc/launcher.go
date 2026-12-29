@@ -243,7 +243,7 @@ func (s *launcherSession) run(ctx context.Context, args LauncherArgs) (int, erro
 	args.RouteModels = args.RouteModels || p.Type == "provider"
 	overrides := ParseTierOverrides(args.Tiers)
 	if args.Edge {
-		// Keep the fixed port across restarts, including a rollback to Python.
+		// Keep the edge port stable and predictable across restarts.
 		port := 47100 + int(crc32.ChecksumIEEE([]byte(args.Route))%800)
 		return 0, s.serveEdge(ctx, args, overrides, port)
 	}

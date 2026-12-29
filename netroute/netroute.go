@@ -226,13 +226,20 @@ func HTTPSProxy(getenv func(string) string) *url.URL {
 	return Parse(getenv("https_proxy"))
 }
 
-// getenvProxy resolves u from a caller-supplied environment getter, honouring
-// NO_PROXY and the loopback exemption net/http gives, and consulting ALL_PROXY
-// when no scheme-specific proxy applies.
-func getenvProxy(u *url.URL, getenv func(string) string) (*url.URL, error) {
-	if u == nil || Loopback(u) {
-		return nil, nil
+// ProxyFromMap resolves requests using a snapshot of the supplied proxy settings,
+// without reading the process environment or net/http's proxy cache.
+func ProxyFromMap(env map[string]string) func(*http.Request) (*url.URL, error) {
+	proxy := proxyFrom(func(key string) string { return env[key] })
+	return func(req *http.Request) (*url.URL, error) {
+		if req == nil {
+			return nil, nil
+		}
+		return proxy(req.URL)
 	}
+}
+
+// proxyFrom builds a proxy resolver from the supplied environment getter.
+func proxyFrom(getenv func(string) string) func(*url.URL) (*url.URL, error) {
 	any := func(names ...string) string {
 		for _, n := range names {
 			if v := getenv(n); v != "" {
@@ -246,15 +253,19 @@ func getenvProxy(u *url.URL, getenv func(string) string) (*url.URL, error) {
 		HTTPSProxy: any("HTTPS_PROXY", "https_proxy"),
 		NoProxy:    any("NO_PROXY", "no_proxy"),
 	}
-	proxy, err := cfg.ProxyFunc()(u)
-	if err != nil || proxy != nil {
-		return proxy, err
+	proxy := cfg.ProxyFunc()
+	all := any("ALL_PROXY", "all_proxy")
+	allProxy := (&httpproxy.Config{HTTPProxy: all, HTTPSProxy: all, NoProxy: cfg.NoProxy}).ProxyFunc()
+	return func(u *url.URL) (*url.URL, error) {
+		if u == nil || Loopback(u) {
+			return nil, nil
+		}
+		via, err := proxy(u)
+		if via != nil || err != nil || all == "" {
+			return via, err
+		}
+		return allProxy(u)
 	}
-	if all := any("ALL_PROXY", "all_proxy"); all != "" {
-		allCfg := &httpproxy.Config{HTTPProxy: all, HTTPSProxy: all, NoProxy: cfg.NoProxy}
-		return allCfg.ProxyFunc()(u)
-	}
-	return nil, nil
 }
 
 // Resolve is the route a call to u takes under the environment getenv reads:
@@ -268,7 +279,7 @@ func Resolve(via *url.URL, getenv func(string) string, u *url.URL) (*url.URL, er
 	if via != nil && !Loopback(u) {
 		return via, nil
 	}
-	return getenvProxy(u, getenv)
+	return proxyFrom(getenv)(u)
 }
 
 // ExemptURL is Exempt for a URL string: the environment's own resolution

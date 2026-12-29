@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util"
@@ -32,7 +33,7 @@ const (
 )
 
 var (
-	defaultAnthropicURL = url.URL{Scheme: "https", Host: "api.anthropic.com"}
+	defaultAnthropicURL = url.URL{Scheme: "https", Host: netroute.AnthropicHost}
 	ErrNotServed        = errors.New("not served by the agent proxy")
 )
 
