@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 const transcriptTailBytes = 256 << 10
@@ -29,7 +30,7 @@ func OpenTranscript(path string) (*Transcript, bool) {
 	if err != nil {
 		return nil, false
 	}
-	f, size, ok := openOwnedRegular(real, os.Geteuid(), false)
+	f, size, ok := paths.OpenOwnedRegular(real, os.Geteuid(), false)
 	if !ok {
 		return nil, false
 	}

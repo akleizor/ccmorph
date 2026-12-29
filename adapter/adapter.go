@@ -838,7 +838,7 @@ func (run *adapterRun) runMain(argv []string) int {
 	}
 	env := profileEnvFn(run, ctx, a.profile)
 	run.checkEnsureContext(ctx)
-	spec, err := prepareRouteSpec(a.profile, a.model, env, activeProfileDirs(), a.budget, a.ensureConfig == "")
+	spec, err := prepareRouteSpec(a.profile, a.model, env, activeProfileDirs(), a.ensureConfig == "")
 	run.checkEnsureContext(ctx)
 	if err != nil {
 		var ref *RefusalError
@@ -1195,7 +1195,7 @@ func (run *adapterRun) writeExternalTranslatorConfig(a *cliArgs, spec inProcessS
 		fmt.Print(marshalConfig(redactConfig(cfg)))
 		return 0, true
 	}
-	if err := os.WriteFile(conf, []byte(marshalConfig(cfg)), 0o600); err != nil {
+	if err := paths.AtomicWrite(paths.WriteIn{Path: conf, Data: []byte(marshalConfig(cfg)), Mode: 0o600}); err != nil {
 		run.die("%v", err)
 	}
 	os.Chmod(conf, 0o600)

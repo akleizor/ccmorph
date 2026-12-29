@@ -688,7 +688,7 @@ func (m *masker) maskRequest(d *doc) (out []byte, masked map[string]int, ok bool
 		return body, nil, true
 	}
 	sort.Slice(edits, func(i, j int) bool { return edits[i].Start < edits[j].Start })
-	out, ok = encodeBody(body, edits, false)
+	out, ok = encodeBody(body, edits)
 	if !ok {
 		return nil, nil, false
 	}
@@ -902,7 +902,7 @@ func deltaOf(ev [][]byte) (line int, d *doc, index int, field, text string, ok b
 		if typ, _ := d.str("type"); typ != "content_block_delta" {
 			return 0, nil, 0, "", "", false
 		}
-		index, ok = intField(d, "index")
+		index, ok = blockIndex(d)
 		ds, has := d.last("delta")
 		if !ok || !has || d.b[ds.Start] != '{' {
 			return 0, nil, 0, "", "", false

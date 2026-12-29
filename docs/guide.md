@@ -12,7 +12,7 @@ prefix; profiles still live in `~/.config/ccmorph`. Prebuilt bottles cover Apple
 silicon on the newest macOS and Linux x86_64; elsewhere Homebrew builds from
 source with Go. The rest of this section is about the clone and one-liner.
 
-From a clone: `git clone https://github.com/akleizor/ccmorph && cd ccmorph && ./install.sh`.
+From a clone: `git clone https://github.com/akleizor/ccmorph && cd ccmorph && make shim && ./install.sh`.
 
 Or the one-liner:
 
@@ -54,7 +54,7 @@ confirm — never silently, and never without a terminal):
 | | Needed for | Without it | Installer |
 |---|---|---|---|
 | `fzf` | searchable profile and model pickers | numbered choices that also take a typed name; explicit arguments in scripts | offered through the detected package manager |
-| `cliproxyapi` | non-native custom endpoints — automatic dialect translation; `provider` profiles — browser sign-in | only the endpoint's Claude-family models are reachable; `ccmorph add` offers no browser sign-in and names the install step | offered through `brew` only; elsewhere it points to the project page |
+| `cliproxyapi` | browser sign-in and managed bridges for providers that use CLIProxyAPI | `ccmorph add` points to installation for those sign-ins; custom OpenAI-compatible API-key endpoints still use ccmorph's built-in translator | offered through `brew` only; elsewhere it points to the project page |
 
 The installer copies the runtime (`lib/`, `libexec/`, `share/`) into `~/.config/ccmorph` and the `ccmorph`
 command into `~/.local/bin`. It does not edit your shell config; if
@@ -82,7 +82,9 @@ autoload -Uz compinit && compinit
 
 After that, Tab completes the command names after `ccmorph`, and the profile
 names after `run`, `use`, `rm`, `mv`, `config`, `doctor`, `inspect`, `quota`,
-`set`, `get`, `models`, `login`, `cred`, `hop`, `probe` and `context`.
+`set`, `get`, `models`, `login` and `hop`. Under `models`, Tab also offers
+`price`, `context` and `probe`, and completes profile names after `models context`
+and `models probe`.
 
 A Homebrew install links the same file into
 `$(brew --prefix)/share/zsh/site-functions`, which `brew shellenv` already
@@ -343,10 +345,10 @@ owned by Claude Code, not rendered or replaced by ccmorph.
 Profile pickers offer only usable profiles: `models` lists API-key and provider
 profiles, and `login` lists account, provider and API-key profiles.
 
-Use `rm` and `mv` instead of deleting or renaming `.conf` files by hand. Both
-manual context overrides and discovered context data live in the one `.conf`, so
-these commands move or remove them along with everything else — no separate
-registry file, no prefix bookkeeping. `rm` always confirms first, defaulting to
+Use `rm` and `mv` instead of deleting or renaming `.conf` files by hand. Manual
+context overrides live in `<name>.conf`; discovered limits are stored in
+`profiles/<name>/models.json`. Both commands handle the config file and profile
+state together. `rm` always confirms first, defaulting to
 **No**: a terminal is asked **No / Yes**, a pipe answers the `[y/N]` prompt with
 one line (`printf 'y' | ccmorph rm <profile>`), and a stdin holding no answer
 removes nothing, naming the command that confirms. The profile's conversation
@@ -396,14 +398,13 @@ line naming the profile to stderr before the secret goes to stdout, so
 saved `base_url` is printed verbatim and may itself contain credentials, so
 even the JSON is not a share-safe dump.
 
-`-i` — or simply omitting the value — asks instead of failing. A model id cannot
-be enumerated in advance, since a gateway's listing changes without ccmorph
-knowing, so being asked is the only reliable way to spell one correctly; the
-model list comes from the endpoint itself, and effort from Claude Code's four
-levels. `-i` works the same way on `run`, `set`, `get`, `context`, `inspect`,
-`use`, `login`, and `cred`, and picks the profile when none is named. With
-`fzf`, dynamic catalogues support type-to-filter; without it they use numbered
-choices that also take a typed id or part of one, cut to the screen with a "more"
+`ccmorph set` opens a picker when you pass `-i` or omit the model or effort
+value. The model picker uses the current gateway listing for API-key endpoints;
+the effort picker offers five levels: `low`, `medium`, `high`, `xhigh`, and
+`max`. Use `-i` (or `--interactive`) to pick a profile with `run`, `set`, `get`,
+`inspect`, `use`, `login`, `config`, `models`, `doctor`, and `hop`. It also works
+in the profile position of `models context` and `models probe`. With `fzf`,
+dynamic catalogues support type-to-filter; without it they use numbered choices that also take a typed id or part of one, cut to the screen with a "more"
 line when the list is long (`q` cancels). Fixed menus always use native arrow keys, regardless of
 whether `fzf` is installed; `TERM=dumb` uses the numbered fallback. Scripts should pass explicit arguments: a picker that finds no terminal — a pipe, a
 redirected stdin, a CI job — is not opened at all, and the command refuses by name
@@ -481,7 +482,7 @@ from the id itself, and ccmorph adds the `[1m]` suffix only to an explicit launc
 target — never to a tier alias — so a mapped `opus` still runs at 200,000. For 1M,
 launch the suffixed id (`--model claude-opus-5[1m]`) and make sure
 `availableModels` does not also permit the bare `opus`, which would shadow that
-row. See ARCHITECTURE.md, "What a tier mapping does".
+row. See [What a tier mapping does, and the window it does not buy](architecture/context-and-picker.md#what-a-tier-mapping-does-and-the-window-it-does-not-buy).
 
 On first launch or explicit save, existing effective model settings are
 imported once, preserving current defaults. `model_defaults=1` records that the
@@ -546,12 +547,11 @@ excluding models, then relaunch with the gateway reachable to refresh the list.
 Two repairs are automatic, with nothing to configure. A `tool_reference` left in an
 old tool result whose tool is no longer declared in the request (the gateway's
 `Tool reference '…' not found in available tools`) is sent as text naming the tool;
-declared references and saved transcripts are untouched. A `400` on a message
-request that carries `thinking` blocks is retried once without them (one line on the
-shim's stderr each time); if the retry is refused with another 4xx, you get the first
-refusal. On
-a model the translator serves on its chat path, the retry keeps the block that
-carries Gemini's thought signatures.
+declared references and saved transcripts are untouched. After a `400` on a
+Messages request, the shim retries once if an assistant turn contains thinking
+blocks. The retry drops every `thinking` and `redacted_thinking` block from
+assistant turns, with no Gemini exception. If the retry returns a non-retryable
+4xx, the shim returns the original `400`.
 
 Three optional profile keys, relaunch to apply:
 
@@ -744,7 +744,7 @@ prints the explicit replacement: `ccmorph run <profile>`.
 A bare `ccmorph` prints usage, the way `git` and `docker` do — launching always
 uses `run`, so nothing starts a session by accident.
 
-`-i` is the one spelling for interactive selection, at launch and everywhere else.
+`-i` is short for `--interactive`.
 At launch it chooses the profile first, then the model when ccmorph can list
 models. With a named profile you can use Claude Code's native `--model <id>`
 instead, or `ccmorph set <profile> model -i` to pick from the endpoint's listing.
@@ -768,7 +768,7 @@ the session runs on marked; hopping to that profile changes nothing. In a plain
 terminal a bare hop prints its usage line, a named one exits with `not inside a
 Claude Code session`, and a session started by plain `claude` (bypassing the
 launcher) reports `this session was not launched by the ccmorph relay` — start
-it with `ccmorph` and hop from there.
+it with `ccmorph run` and hop from there.
 
 Both informational in-prompt forms — bare `/ccmorph:hop` and `/ccmorph:profile`
 — answer without a model turn: the plugin ships a `UserPromptSubmit` hook that
@@ -999,8 +999,8 @@ people. `ARCHITECTURE.md` §2 has the reasoning and the full table.
 ### Where state lives
 
 Everything ccmorph configures is under one root: profile `.conf` files sit in
-it, and profile runtime state sits in `profiles/<name>` beneath it, with the
-registry and router settings beside them. The root is
+it, profile runtime state sits in `profiles/<name>`, and router settings are
+in `router.json`. The root is
 `$CCMORPH_STATE_DIR` if you set it, otherwise `$CCMORPH_HOME/config`, otherwise
 `$XDG_CONFIG_HOME/ccmorph`, otherwise `~/.config/ccmorph`. The launcher and
 adapter derive the profile directory from that root. These variables select a
@@ -1082,7 +1082,7 @@ If gateway metadata is missing, discovery consults the maintained
 [Models.dev catalogue](https://models.dev): an exact provider/model match first,
 then an unambiguous canonical model ID. It uses the smaller of published input
 and combined-context limits when both exist. These values are labelled
-`catalogue-estimate` by `ccmorph inspect`, recorded with source/date in the profile,
+`catalogue-estimate` by `ccmorph inspect`, recorded in `profiles/<name>/models.json`,
 and replaced by gateway-declared values when those become available. They are
 not proof of a custom gateway's enforced limit. Ambiguous aliases remain unknown;
 manual overrides and verified gateway values are never replaced by estimates.

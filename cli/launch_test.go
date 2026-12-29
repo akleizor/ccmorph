@@ -941,7 +941,9 @@ func TestMain(m *testing.M) {
 		case "ignore-alrm":
 			signal.Ignore(syscall.SIGALRM)
 			_ = os.WriteFile(out, []byte(strconv.Itoa(os.Getpid())), 0o600)
-			select {}
+			for {
+				time.Sleep(time.Hour)
+			}
 		}
 	}
 	if os.Getenv("CCMORPH_TEST_HOLD_USERS") != "" && len(os.Args) > 1 && os.Args[1] == "util" {

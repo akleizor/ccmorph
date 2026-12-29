@@ -403,7 +403,7 @@ func sipsShrink(ctx context.Context, data, _ string) (string, string, bool) {
 	}
 	defer os.RemoveAll(tmp)
 	src, dst := filepath.Join(tmp, "in"), filepath.Join(tmp, "out.jpg")
-	if os.WriteFile(src, raw, 0o600) != nil {
+	if paths.AtomicWrite(paths.WriteIn{Path: src, Data: raw, Mode: 0o600}) != nil {
 		return "", "", false
 	}
 	cmd := exec.CommandContext(ctx, sips, "-s", "format", "jpeg", "-s", "formatOptions", "70", "-Z", "1000", src, "--out", dst)

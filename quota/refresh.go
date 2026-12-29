@@ -59,7 +59,7 @@ var refreshAuthDir = func(parent context.Context, dir string) error {
 	}
 	defer os.RemoveAll(tmp)
 	conf := filepath.Join(tmp, "config.yaml")
-	if err := os.WriteFile(conf, []byte(refreshConfig(dir)), 0o600); err != nil {
+	if err := paths.AtomicWrite(paths.WriteIn{Path: conf, Data: []byte(refreshConfig(dir)), Mode: 0o600}); err != nil {
 		return err
 	}
 	cmd := exec.Command(bin, "-refresh", "-config", conf)

@@ -17,7 +17,6 @@ import (
 	"strings"
 
 	"github.com/akleizor/ccmorph/cli/ops"
-	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -49,7 +48,7 @@ var recordOwner = os.Geteuid
 // a file another account wrote or group and others can write (#410).
 func readEndedSession(pid int) string {
 	f := filepath.Join(tmpDir(), "ccmorph-session-end."+strconv.Itoa(pid))
-	b, ok := store.ReadPrivateRegular(f, endedRecordMax, recordOwner())
+	b, ok := paths.ReadPrivateRegular(f, endedRecordMax, recordOwner())
 	if !ok {
 		return ""
 	}
@@ -76,7 +75,7 @@ func readEndedSession(pid int) string {
 // override the store Claude Code writes to).
 func readEndedTranscript(pid int, profileDirs string, configDirs ...string) string {
 	f := filepath.Join(tmpDir(), "ccmorph-session-end."+strconv.Itoa(pid)+".json")
-	b, ok := store.ReadPrivateRegular(f, endedRecordMax, recordOwner())
+	b, ok := paths.ReadPrivateRegular(f, endedRecordMax, recordOwner())
 	if !ok {
 		return ""
 	}

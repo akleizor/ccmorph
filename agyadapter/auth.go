@@ -35,23 +35,20 @@ func isolatedGeminiDirs() (userGemini, geminiDir string, err error) {
 	return userGemini, filepath.Join(userGemini, acpIsolatedGeminiDirName), nil
 }
 
-func syncStrictAuthSymlinks() (bool, error) {
+func syncStrictAuthSymlinks() error {
 	userGemini, geminiDir, err := isolatedGeminiDirs()
 	if err != nil {
-		return false, err
+		return err
 	}
 	if err := os.MkdirAll(filepath.Join(geminiDir, "antigravity-cli"), 0o700); err != nil {
-		return false, err
+		return err
 	}
-	anyChanged := false
 	for _, rel := range strictAuthRelPaths {
-		changed, err := syncAuthSymlink(filepath.Join(userGemini, rel), filepath.Join(geminiDir, rel))
-		if err != nil {
-			return anyChanged, err
+		if _, err := syncAuthSymlink(filepath.Join(userGemini, rel), filepath.Join(geminiDir, rel)); err != nil {
+			return err
 		}
-		anyChanged = anyChanged || changed
 	}
-	return anyChanged, nil
+	return nil
 }
 
 func syncExistingStrictAuthSymlinks() {
@@ -59,7 +56,7 @@ func syncExistingStrictAuthSymlinks() {
 	if err != nil || !paths.Exists(geminiDir) {
 		return
 	}
-	_, _ = syncStrictAuthSymlinks()
+	_ = syncStrictAuthSymlinks()
 }
 
 func prepareStrictACPDir() (string, error) {
@@ -67,7 +64,7 @@ func prepareStrictACPDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := syncStrictAuthSymlinks(); err != nil {
+	if err := syncStrictAuthSymlinks(); err != nil {
 		return "", err
 	}
 	const strictSettings = `{"toolPermission":"strict"}` + "\n"

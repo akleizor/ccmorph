@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // The session-end channel sits at predictable names in a shared TMPDIR, so a
@@ -41,7 +43,7 @@ func TestReadPrivateRegularTrustsOnlyAnOwnedPrivateFile(t *testing.T) {
 		{"a record others may read but not write", write("readable", 0o644), u, 64 << 10, true},
 		{"a record past the limit", write("big", 0o600), u, 3, false},
 	} {
-		got, ok := ReadPrivateRegular(c.path, c.limit, c.owner)
+		got, ok := paths.ReadPrivateRegular(c.path, c.limit, c.owner)
 		if ok != c.want {
 			t.Errorf("%s: read %q, ok=%v; want ok=%v", c.name, got, ok, c.want)
 		}
@@ -57,7 +59,7 @@ func TestReadPrivateRegularTrustsOnlyAnOwnedPrivateFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, p := range []string{fifo, link, filepath.Join(dir, "gone")} {
-		if _, ok := ReadPrivateRegular(p, 64<<10, u); ok {
+		if _, ok := paths.ReadPrivateRegular(p, 64<<10, u); ok {
 			t.Errorf("%s read as a record", p)
 		}
 	}

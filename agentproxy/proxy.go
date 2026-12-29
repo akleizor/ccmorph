@@ -242,7 +242,7 @@ func (p *Proxy) reverseProxy() *httputil.ReverseProxy {
 		ModifyResponse: p.modifyResponse,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			p.opts.Logf("agent proxy: %s %s: %v", r.Method, r.URL.Host, err)
-			writeAPIError(w, http.StatusBadGateway, "agent proxy: "+r.URL.Host+": "+err.Error())
+			writeAPIError(w, "agent proxy: "+r.URL.Host+": "+err.Error())
 		},
 	}
 }
@@ -278,8 +278,8 @@ func (p *Proxy) modifyResponse(r *http.Response) error {
 
 // writeAPIError answers in the shape Anthropic's API does, so the client shows
 // the cause instead of a bare status.
-func writeAPIError(w http.ResponseWriter, status int, msg string) {
-	writeJSONError(w, status, compactErrorJSON("api_error", msg))
+func writeAPIError(w http.ResponseWriter, msg string) {
+	writeJSONError(w, http.StatusBadGateway, compactErrorJSON("api_error", msg))
 }
 
 // compactErrorJSON preserves the proxy and budget error envelope's key order.
@@ -376,7 +376,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			cur, err := p.opts.OriginFunc(nil)
 			if err != nil {
 				p.opts.Logf("agent proxy: %s %s: %v", r.Method, r.URL.Path, err)
-				writeAPIError(w, http.StatusBadGateway, "agent proxy: "+err.Error())
+				writeAPIError(w, "agent proxy: "+err.Error())
 				return
 			}
 			if cur != nil {
@@ -475,7 +475,7 @@ func (p *Proxy) decideEdgeRequest(w http.ResponseWriter, r *http.Request, d *dec
 	u := d.url
 	if err := p.opts.Edge.decide(r, u, d); err != nil {
 		p.opts.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
-		writeAPIError(w, http.StatusBadGateway, err.Error())
+		writeAPIError(w, err.Error())
 		return false
 	}
 	if d.edge != nil && d.edge.inference {
@@ -589,13 +589,13 @@ func (p *Proxy) routeInference(w http.ResponseWriter, r *http.Request, u *url.UR
 		pick, ok, err := resolveAgentPick(p.Dir, r.Header.Get(SessionHeader), agent, r.Method == http.MethodPost, func() ([]byte, error) { return d.read(r) })
 		if err != nil {
 			p.opts.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
-			writeAPIError(w, http.StatusBadGateway, "agent proxy: "+err.Error())
+			writeAPIError(w, "agent proxy: "+err.Error())
 			return false
 		}
 		if ok {
 			if err := p.route(r, d, agent, pick); err != nil {
 				p.opts.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
-				writeAPIError(w, http.StatusBadGateway, err.Error())
+				writeAPIError(w, err.Error())
 				return false
 			}
 		}

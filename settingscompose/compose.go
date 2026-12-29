@@ -24,7 +24,7 @@ import (
 
 // Test hooks: the two reads whose failures the policy tests must provoke.
 var (
-	readFile     = os.ReadFile
+	readFile     = paths.ReadRegularFile
 	readPolicyFn = readPolicy
 )
 
@@ -201,7 +201,7 @@ func readCurrent(target string) ([]byte, *obj) {
 	if raw == nil {
 		return nil, nil
 	}
-	return raw, decode(ordjson.StripBOM(raw), "", target+": root is not a JSON object", false)
+	return raw, decode(ordjson.StripBOM(raw), target+": ", target+": root is not a JSON object", false)
 }
 
 func refuseSymlinks(profileDir string) {

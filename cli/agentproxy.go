@@ -209,7 +209,7 @@ func (flow *proxySession) startAgentHop(o agentproxy.Options, extra string) (*ag
 		}
 	}
 	bundlePath := filepath.Join(h.run, "ca-bundle.pem")
-	if err := os.WriteFile(bundlePath, bundle, 0o600); err != nil {
+	if err := paths.AtomicWrite(paths.WriteIn{Path: bundlePath, Data: bundle, Mode: 0o600}); err != nil {
 		flow.swapAgents(nil)
 		cancel()
 		os.RemoveAll(h.run)

@@ -15,8 +15,37 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
+
+func TestAcquireBridgeRefusesFIFORecordBeforeStarting(t *testing.T) {
+	root, name := t.TempDir(), "profile"
+	d := bridgeDaemon(root, name)
+	if err := syscall.Mkfifo(d.State, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := AcquireBridge(context.Background(), root, name, "", func() (string, string, string, string, bool) {
+		t.Fatal("started a bridge despite an unreadable record")
+		return "", "", "", "", false
+	})
+	if !errors.Is(err, paths.ErrNotRegular) {
+		t.Fatalf("want non-regular record error, got %v", err)
+	}
+
+	// Keep a reader open so an in-place write fails the assertion, not by hanging.
+	reader, err := os.OpenFile(d.State, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if err := d.WriteRecord("123", "456", "key", "tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := d.ReadRecord(); err != nil || got != "123 456 key tmp" {
+		t.Fatalf("FIFO was not replaced with a complete record: %q, %v", got, err)
+	}
+}
 
 // bridgeProc starts a stand-in for a bridge: a shell blocked on a pipe whose
 // argv carries the rendered config path, as cliproxyapi's -config argument
@@ -638,11 +667,11 @@ func TestAnUnrecordedBridgeIsStopped(t *testing.T) {
 		tmp = filepath.Join(root, "ccmorph-bridge-1")
 		cmd := bridgeProc(t, tmp)
 		started = cmd.Process.Pid
+		// The record was absent during lookup; block publication after start.
+		if err := os.MkdirAll(filepath.Join(root, ".p.bridge", "x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
 		return strconv.Itoa(started), "4100", "k", tmp, true
-	}
-	// The handle path is a non-empty directory, so reading and writing it fail.
-	if err := os.MkdirAll(filepath.Join(root, ".p.bridge", "x"), 0o700); err != nil {
-		t.Fatal(err)
 	}
 	_, ok, err := AcquireBridge(context.Background(), root, "p", "", start)
 	if ok || err == nil || err == ErrBridgeNotStarted {
@@ -1536,7 +1565,7 @@ func TestOnDiskBinaryOutdated(t *testing.T) {
 	// and the fallback stamps the file with THIS process's version — so these
 	// cases run the daemon's identity at this process's own stamp.
 	stamp := BinaryIdentity(filepath.Join(dir, "absent-so-far"), "")
-	sv, _, _, ok := parseCoreIdentity(stamp)
+	sv, _, ok := parseCoreIdentity(stamp)
 	if !ok {
 		t.Fatalf("BinaryIdentity stamp %q is unparsable", stamp)
 	}

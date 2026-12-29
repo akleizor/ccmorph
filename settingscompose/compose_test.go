@@ -11,8 +11,10 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func write(t *testing.T, path, text string) {
@@ -114,6 +116,45 @@ func TestPolicyReadFailurePreservesTheGeneratedSandbox(t *testing.T) {
 				t.Fatal("the generated settings lost the sandbox")
 			}
 		})
+	}
+}
+
+func TestMaterializeNamesBadSettingsFiles(t *testing.T) {
+	for _, name := range []string{GeneratedFile, LayerFile, BaseFile} {
+		for _, fault := range []string{"fifo", "json"} {
+			t.Run(name+"/"+fault, func(t *testing.T) {
+				f := newFixture(t)
+				path := filepath.Join(f.profile, name)
+				write(t, path, "{")
+				want := "invalid JSON"
+				if fault == "fifo" {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+					if err := syscall.Mkfifo(path, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					want = paths.ErrNotRegular.Error()
+				}
+				type result struct {
+					code   int
+					stderr string
+				}
+				done := make(chan result, 1)
+				go func() {
+					code, stderr := f.run("materialize")
+					done <- result{code, stderr}
+				}()
+				select {
+				case r := <-done:
+					if r.code == 0 || !strings.Contains(r.stderr, path) || !strings.Contains(r.stderr, want) {
+						t.Fatalf("expected %q for %s, got %d %q", want, path, r.code, r.stderr)
+					}
+				case <-time.After(paths.LockWait):
+					t.Fatalf("materialize blocked on %s", path)
+				}
+			})
+		}
 	}
 }
 

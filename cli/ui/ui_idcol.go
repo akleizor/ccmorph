@@ -61,7 +61,7 @@ func cutDistinctIDs(ids []string, width int) ([]string, int) {
 	for k, i := range cut {
 		cutRunes[k], cutOwn[k] = runes[i], own[i]
 	}
-	if forms := balancedIDForms(out, runes, cut, own, width, parts); forms != nil {
+	if forms := balancedIDForms(runes, cut, own, width, parts); forms != nil {
 		return applyIDForms(out, cut, forms, width)
 	}
 	diffs, diffsW := cutAtDifferences(cutRunes, cutOwn, width)
@@ -98,7 +98,7 @@ func applyIDForms(out []string, cut []int, forms []string, w int) ([]string, int
 	return out, w
 }
 
-func balancedIDForms(ids []string, runes [][]rune, cut []int, own [][]int, width int, fits func([]string, int) bool) []string {
+func balancedIDForms(runes [][]rune, cut []int, own [][]int, width int, fits func([]string, int) bool) []string {
 	keep := width - 1 // Cells the head and the tail take beside the "…"
 	if keep < 2 {
 		return nil

@@ -141,7 +141,7 @@ func (l *launcher) configStore(verb, name, key string) (string, int) {
 }
 
 func (l *launcher) configStoreQ(verb, name, key string) (string, int) {
-	return l.runtimeEnv().profiles.configStoreQ(verb, name, key)
+	return l.runtimeEnv().profiles.storeCall(verb, name, key, io.Discard)
 }
 
 func (s *sessionState) usageHookFor(name, typ, usageRoute string) string {

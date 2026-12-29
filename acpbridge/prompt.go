@@ -383,7 +383,7 @@ func appendBlockContent(parts []string, block map[string]any, media *[]mediaAtta
 	case "image":
 		if note, ok := attachBase64Media(block, "image", "image/png", "image", media); ok {
 			parts = append(parts, note)
-		} else if u := nestedString(block, "source", "url"); u != "" {
+		} else if u := sourceString(block, "url"); u != "" {
 			parts = append(parts, "[image url: "+u+"]")
 		} else {
 			parts = append(parts, "[image omitted: base64 source required]")
@@ -421,15 +421,15 @@ func flattenToolResult(block map[string]any, media *[]mediaAttachment, toolNames
 
 func flattenDocument(block map[string]any, media *[]mediaAttachment, toolNames map[string]string) string {
 	var body string
-	switch nestedString(block, "source", "type") {
+	switch sourceString(block, "type") {
 	case "text":
-		body = nestedString(block, "source", "data")
+		body = sourceString(block, "data")
 	case "content":
 		if src, ok := block["source"].(map[string]any); ok {
 			body = flattenContent(src["content"], media, toolNames)
 		}
 	case "url":
-		if u := nestedString(block, "source", "url"); u != "" {
+		if u := sourceString(block, "url"); u != "" {
 			body = "[document url: " + u + "]"
 		}
 	default:
@@ -463,14 +463,14 @@ func appendOtherContent(parts []string, block map[string]any, typ string, media 
 }
 
 func attachBase64Media(block map[string]any, kind, defaultMT, label string, media *[]mediaAttachment) (string, bool) {
-	if media == nil || nestedString(block, "source", "type") != "base64" {
+	if media == nil || sourceString(block, "type") != "base64" {
 		return "", false
 	}
-	raw := nestedString(block, "source", "data")
+	raw := sourceString(block, "data")
 	if raw == "" {
 		return "", false
 	}
-	mt := nestedString(block, "source", "media_type")
+	mt := sourceString(block, "media_type")
 	if mt == "" {
 		mt = defaultMT
 	}
@@ -478,12 +478,12 @@ func attachBase64Media(block map[string]any, kind, defaultMT, label string, medi
 	return fmt.Sprintf("[attached %s #%d (%s)]", label, len(*media), mt), true
 }
 
-func nestedString(m map[string]any, outer, inner string) string {
-	sub, ok := m[outer].(map[string]any)
+func sourceString(m map[string]any, key string) string {
+	sub, ok := m["source"].(map[string]any)
 	if !ok {
 		return ""
 	}
-	s, _ := sub[inner].(string)
+	s, _ := sub[key].(string)
 	return s
 }
 

@@ -18,9 +18,9 @@ func RGB(hex string) string {
 	return fmt.Sprintf("\033[38;2;%d;%d;%dm", r, g, b)
 }
 
-// themeFor selects terminal styles for the given file descriptor.
-func themeFor(fd int) uiTheme {
-	if !isTTY(fd) || os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+// stderrTheme selects terminal styles for stderr.
+func stderrTheme() uiTheme {
+	if !isTTY(2) || os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
 		return uiTheme{}
 	}
 	return uiTheme{bold: "\033[1m", reset: "\033[0m", accent: RGB("d77757"),

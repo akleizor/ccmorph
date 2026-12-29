@@ -216,10 +216,19 @@ func isAllowedBlockingFileOpen(filename, fnName string, call *ast.CallExpr, info
 	if strings.HasPrefix(filename, "util/paths/") || strings.HasPrefix(filename, "cmd/testdata/") {
 		return true
 	}
+	if call == nil {
+		// Function-value references (e.g. `var r = os.ReadFile`) bypass call-site
+		// argument checks and are never allowed outside util/paths.
+		return false
+	}
 	switch fnName {
 	case "ReadFile":
 		// procfs pseudo-files are not regular files on Linux/procfs.
 		return filename == "util/proc/start_linux.go" || filename == "util/proc_table_other.go"
+	case "WriteFile", "Create":
+		// Every production write/create outside util/paths must go through
+		// util/paths.AtomicWrite or util/paths.OpenRegularFile.
+		return false
 	case "Open":
 		// os.DevNull and directory opens (for Sync/Readdirnames) are safe.
 		if len(call.Args) == 1 && guardMember(guardIdent(call.Args[0]), info, "os") == "DevNull" {
@@ -257,17 +266,35 @@ func scanBlockingStateFileOpens(fset *token.FileSet, files []*ast.File, pkg *typ
 	var findings []string
 	for _, f := range files {
 		filename := fset.PositionFor(f.Pos(), false).Filename
+		// Map each call's callee identifier to its enclosing CallExpr so both direct
+		// calls and function-value references (e.g. `readFile = os.ReadFile`) are checked.
+		callForIdent := map[*ast.Ident]*ast.CallExpr{}
 		ast.Inspect(f, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
+			if call, ok := n.(*ast.CallExpr); ok {
+				if id := guardIdent(call.Fun); id != nil {
+					callForIdent[id] = call
+				}
+			}
+			return true
+		})
+		ast.Inspect(f, func(n ast.Node) bool {
+			id, ok := n.(*ast.Ident)
 			if !ok {
 				return true
 			}
-			fnName := guardMember(guardIdent(call.Fun), info, "os")
-			if fnName != "ReadFile" && fnName != "Open" && fnName != "OpenFile" {
+			fnName := guardMember(id, info, "os")
+			switch fnName {
+			case "ReadFile", "Open", "OpenFile", "WriteFile", "Create":
+			default:
 				return true
 			}
+			call := callForIdent[id]
 			if !isAllowedBlockingFileOpen(filename, fnName, call, info) {
-				findings = append(findings, fmt.Sprintf("%s: blocking os.%s on state file; use util/paths.ReadRegularFile, OpenRegular, or OpenRegularFile", fset.PositionFor(call.Pos(), false), fnName))
+				pos := id.Pos()
+				if call != nil {
+					pos = call.Pos()
+				}
+				findings = append(findings, fmt.Sprintf("%s: blocking os.%s on state file; use util/paths.ReadRegularFile, OpenRegular, OpenRegularFile, or AtomicWrite", fset.PositionFor(pos, false), fnName))
 			}
 			return true
 		})
@@ -283,7 +310,11 @@ import (
 	"os"
 	"syscall"
 )
+var readVal = os.ReadFile
+var writeVal = os.WriteFile
 func probe(p string) {
+	_, _ = readVal(p)
+	_ = writeVal(p, nil, 0o600)
 	_, _ = os.ReadFile(p)
 	_, _ = os.Open(p)
 	_, _ = os.Open(os.DevNull)
@@ -291,6 +322,8 @@ func probe(p string) {
 	_, _ = os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	_, _ = os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	_, _ = os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	_ = os.WriteFile(p, nil, 0o600)
+	_, _ = os.Create(p)
 }
-`, scanBlockingStateFileOpens, 7, 8, 10)
+`, scanBlockingStateFileOpens, 6, 7, 11, 12, 14, 18, 19)
 }

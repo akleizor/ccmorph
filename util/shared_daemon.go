@@ -51,7 +51,7 @@ func (d SharedDaemon) ReadRecord() (string, error) {
 
 // WriteRecord publishes the caller's fields under the start/stop mutex.
 func (d SharedDaemon) WriteRecord(fields ...string) error {
-	return os.WriteFile(d.State, []byte(strings.Join(fields, " ")), 0o600)
+	return paths.AtomicWrite(paths.WriteIn{Path: d.State, Data: []byte(strings.Join(fields, " ")), Mode: 0o600})
 }
 
 // ReleaseContext drops the users lock and marker even if the mutex wait fails.

@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/shim"
@@ -222,7 +224,7 @@ func (flow *profileStore) active() string {
 
 // accountModel reads the profile's saved model without changing it.
 func (flow *profileStore) accountModel(name string) string {
-	v, rc := flow.configStoreQ("get", name, "model")
+	v, rc := flow.configStoreQ(name, "model")
 	if rc != 0 || strings.ContainsAny(v, "\n\r") {
 		return ""
 	}
@@ -241,7 +243,7 @@ func (g profileGuard) extraArg(verb, word string) int {
 
 // modelSource is the conf's model_source marker; "" when none or unreadable.
 func (g profileGuard) modelSource(name string) string {
-	v, rc := g.env.profiles.configStoreQ("get", name, "model_source")
+	v, rc := g.env.profiles.configStoreQ(name, "model_source")
 	if rc != 0 {
 		return ""
 	}
@@ -360,6 +362,10 @@ func (flow *verbCLI) list(args []string) int {
 	active, _ := flow.env.profiles.resolveDefault()
 	descs, skipped := (&configFlow{env: flow.env}).describeProfiles(active, nil, nil)
 	for _, d := range descs {
+		settings := flow.env.profileLayer(d.name)
+		if err := store.ValidateSettingsFile(settings); err != nil && (!errors.Is(err, os.ErrNotExist) || paths.Lexists(settings)) {
+			flow.env.warn(fmt.Sprintf("warning: profile %q: %v", d.name, err))
+		}
 		marker, nameFmt := " ", d.name
 		if d.active {
 			marker, nameFmt = flow.env.colors.accent+"*"+flow.env.colors.reset, flow.env.colors.bold+d.name+flow.env.colors.reset

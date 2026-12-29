@@ -185,8 +185,8 @@ func (ed settingEditor) printProfileJSON(name string, f map[string]string) {
 		out["provider"] = f["provider"]
 		out["bridge"] = bridge.BridgeDriverForIn(l.dir, f["provider"]).DisplayBinary()
 	}
-	out["model"], _ = l.profiles.configStoreQ("get", name, "model")
-	out["effort"], _ = l.profiles.configStoreQ("get", name, "effort")
+	out["model"], _ = l.profiles.configStoreQ(name, "model")
+	out["effort"], _ = l.profiles.configStoreQ(name, "effort")
 	if b := strings.TrimSpace(f["monthly_budget_usd"]); b != "" {
 		out["monthly_budget_usd"] = b
 	}

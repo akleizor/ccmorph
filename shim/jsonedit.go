@@ -463,8 +463,8 @@ func appendU(o []byte, r rune) []byte {
 
 // encodeBody is canon for a whole request body: raw UTF-8 first, falling back
 // to the ascii form for a lone surrogate (which cannot be written as UTF-8).
-func encodeBody(src []byte, edits []Edit, ascii bool) ([]byte, bool) {
-	c := canon{ascii: ascii}
+func encodeBody(src []byte, edits []Edit) ([]byte, bool) {
+	var c canon
 	out, ok := c.encode(src, edits)
 	if !ok && c.lone {
 		c = canon{ascii: true}

@@ -2,11 +2,11 @@ package store
 
 import (
 	"encoding/json"
-	"io"
+	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"sort"
-	"syscall"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/ordjson"
@@ -87,21 +87,24 @@ func SavedProviderModels(claudeJSON string) (values []string) {
 	return values
 }
 
-// SettingsValid reports whether every existing file named is a JSON object.
-func SettingsValid(paths ...string) bool {
-	for _, p := range paths {
-		v, err := ordjson.ReadFile(p)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return false
+// ValidateSettingsFile checks that path holds a JSON object and reports why it does not.
+func ValidateSettingsFile(path string) error {
+	data, err := paths.ReadRegularFile(path)
+	if err != nil {
+		var fileErr *os.PathError
+		if errors.As(err, &fileErr) {
+			err = fileErr.Err
 		}
-		if ordjson.AsObj(v) == nil {
-			return false
-		}
+		return &os.PathError{Op: "cannot read", Path: path, Err: err}
 	}
-	return true
+	v, err := ordjson.Parse(ordjson.StripBOM(data))
+	if err != nil {
+		return fmt.Errorf("invalid JSON or not an object (%s); fix that file: %w", path, err)
+	}
+	if ordjson.AsObj(v) == nil {
+		return fmt.Errorf("invalid JSON or not an object (%s); fix that file", path)
+	}
+	return nil
 }
 
 // UnwireStatusline drops the statusLine of the settings file at path when its
@@ -121,40 +124,4 @@ func UnwireStatusline(path string, owned ...string) error {
 	}
 	doc.Delete("statusLine")
 	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".sl.*", Data: []byte(string(ordjson.Marshal(doc, true)) + "\n"), Mode: 0o600})
-}
-
-// ReadPrivateRegular reads path only when it names a regular file this
-// account wrote, and never waits on what it finds: a FIFO in a directory
-// another account can write, or a device that never ends, is refused rather
-// than read, and so is a symlink at the final name (nothing ccmorph writes
-// there is one), so a planted one cannot send the read somewhere else; a file
-// owned by another account, or group and others can write, is not this
-// account's record at all (#410). A positive limit also bounds the read, for a
-// file whose whole body is one small message at a name anyone can plant.
-func ReadPrivateRegular(path string, limit int64, owner int) ([]byte, bool) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, false
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
-		return nil, false
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != owner || fi.Mode().Perm()&0o022 != 0 {
-		return nil, false
-	}
-	if limit > 0 && fi.Size() > limit {
-		return nil, false
-	}
-	var r io.Reader = f
-	if limit > 0 {
-		r = io.LimitReader(f, limit)
-	}
-	b, err := io.ReadAll(r)
-	if err != nil {
-		return nil, false
-	}
-	return b, true
 }

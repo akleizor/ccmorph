@@ -33,18 +33,17 @@ const (
 	modeTarget // this object is the message to rename
 )
 
-func (w *walker) walk(i, depth int, noDrop bool, mode int, filter bool) int {
+func (w *walker) walk(i, depth int, noDrop bool, mode int, filter bool) {
 	if depth > maxDepth {
 		w.tooDeep = true
-		return scanValue(w.b, i)
+		return
 	}
 	switch w.b[i] {
 	case '{':
-		return w.object(i, depth, noDrop, mode, filter)
+		w.object(i, depth, noDrop, mode)
 	case '[':
-		return w.array(i, depth, noDrop, filter)
+		w.array(i, depth, noDrop, filter)
 	}
-	return scanValue(w.b, i)
 }
 
 func (w *walker) modelEditIndex(ms []Member, apply bool, typ string) int {
@@ -84,8 +83,8 @@ func (w *walker) planObject(ms []Member, noDrop bool, mode int) (toolUse bool, i
 	return toolUse, idIdx, contentIdx, msgIdx, modelIdx
 }
 
-func (w *walker) object(i, depth int, noDrop bool, mode int, _ bool) int {
-	ms, end := Object(w.b, i)
+func (w *walker) object(i, depth int, noDrop bool, mode int) {
+	ms, _ := Object(w.b, i)
 	toolUse, idIdx, contentIdx, msgIdx, modelIdx := w.planObject(ms, noDrop, mode)
 	for k, m := range ms {
 		switch k {
@@ -101,11 +100,10 @@ func (w *walker) object(i, depth int, noDrop bool, mode int, _ bool) int {
 			w.walk(m.Value.Start, depth+1, noDrop || (toolUse && m.Key == "input"), mode, k == contentIdx)
 		}
 	}
-	return end
 }
 
-func (w *walker) array(i, depth int, noDrop, filter bool) int {
-	es, end := Array(w.b, i)
+func (w *walker) array(i, depth int, noDrop, filter bool) {
+	es, _ := Array(w.b, i)
 	dropTrailingFrom := len(es)
 	if filter {
 		trailStart := len(es)
@@ -128,7 +126,6 @@ func (w *walker) array(i, depth int, noDrop, filter bool) int {
 		}
 		w.walk(e.Start, depth+1, noDrop, modeNone, false)
 	}
-	return end
 }
 
 // isTextBlock reports whether sp is a JSON object with "type": "text".
@@ -468,7 +465,7 @@ func (s *Server) swapDevice(d *doc, session *string) (Edit, bool) {
 	edit := Edit{Start: dev.Start, End: dev.End, IsText: true, Text: []byte(s.deviceID(*session))}
 	// The nested JSON keeps raw UTF-8; a lone surrogate keeps it escaped inside
 	// the nested string, since escaping only the outer body would break it.
-	text, ok := encodeBody(inner, []Edit{edit}, false)
+	text, ok := encodeBody(inner, []Edit{edit})
 	if !ok {
 		return Edit{}, false
 	}
@@ -518,7 +515,7 @@ func (s *Server) cleanRequest(body []byte, d *doc, swap bool, session *string) (
 	if !changed && len(edits) == 0 {
 		return orig, origD
 	}
-	out, ok := encodeBody(body, edits, false)
+	out, ok := encodeBody(body, edits)
 	if !ok {
 		return orig, origD
 	}

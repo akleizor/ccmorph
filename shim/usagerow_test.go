@@ -1211,8 +1211,8 @@ func TestASpillAddedBetweenTwoScansIsFound(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The first scan: the relay has not spilled this response yet.
-	if held, err := recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage); held || err != nil {
-		t.Fatalf("first scan = %v, %v: want false, the spill has not landed", held, err)
+	if recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage) {
+		t.Fatal("first scan unexpectedly found a match: the spill has not landed")
 	}
 	// The relay spills this response mid-pass: its primary is held, so the
 	// write claims a spill name beside it.
@@ -1227,8 +1227,8 @@ func TestASpillAddedBetweenTwoScansIsFound(t *testing.T) {
 	// The second scan lists the same folder again. The first scan's listing
 	// predates the spill; if the pass answers from it, the hook writes a
 	// second row for this response and the cursor moves on.
-	if held, err := recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage); !held || err != nil {
-		t.Fatalf("kind 58: the spill the relay added between two scans was missed (observed held=%v err=%v, want true, nil): the first scan's cached listing predates the spill and the second scan answered no from it, so the hook writes its own row and advances the cursor past the response — a permanent duplicate; repair: a cached listing may answer yes but never no — re-list before returning a cached miss", held, err)
+	if !recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage) {
+		t.Fatal("kind 58: the spill the relay added between two scans was missed: the first scan's cached listing predates the spill and the second scan answered no from it, so the hook writes its own row and advances the cursor past the response — a permanent duplicate; repair: a cached listing may answer yes but never no — re-list before returning a cached miss")
 	}
 }
 
@@ -1267,8 +1267,8 @@ func TestACachedSpillThatIsNotOursIsCheckedAgainstAFreshListing(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The first scan: the other request's spill is there, ours is not.
-	if held, err := recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage); held || err != nil {
-		t.Fatalf("first scan = %v, %v: want false, only the other row is there", held, err)
+	if recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage) {
+		t.Fatal("first scan unexpectedly found a match: only the other row is there")
 	}
 	// The relay spills this response mid-pass, beside the stale spill.
 	relay := newSidecar("gw", "adapter")
@@ -1281,8 +1281,8 @@ func TestACachedSpillThatIsNotOursIsCheckedAgainstAFreshListing(t *testing.T) {
 	}
 	// The second scan's cached listing predates this spill and holds only the
 	// non-matching one; answering from it leaves the hook writing a second row.
-	if held, err := recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage); !held || err != nil {
-		t.Fatalf("kind 58: the spill the relay added beside a cached nonmatching spill was missed (observed held=%v err=%v, want true, nil): the cached listing was not empty, so a scan that re-lists only an empty glob trusted it and answered no, and the hook writes a second row for the response and advances the cursor past it — a permanent duplicate; repair: a cached listing can prove a matching spill exists but cannot prove absence — re-list before returning a cached miss", held, err)
+	if !recordedElsewhere("resp_1", hook.routeID, "turn_hook", timestamp, usage) {
+		t.Fatal("kind 58: the spill the relay added beside a cached nonmatching spill was missed: the cached listing was not empty, so a scan that re-lists only an empty glob trusted it and answered no, and the hook writes a second row for the response and advances the cursor past it — a permanent duplicate; repair: a cached listing can prove a matching spill exists but cannot prove absence — re-list before returning a cached miss")
 	}
 }
 

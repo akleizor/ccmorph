@@ -206,8 +206,8 @@ func bareDataField(stripped []byte) bool {
 	return bytes.Equal(stripped, field[:len(field)-1])
 }
 
-func intField(d *doc, key string) (int, bool) {
-	sp, ok := d.last(key)
+func blockIndex(d *doc) (int, bool) {
+	sp, ok := d.last("index")
 	if !ok {
 		return 0, false
 	}
@@ -289,7 +289,7 @@ func (t *thinkingStream) needsParse(payload []byte) bool {
 // or text has been seen. It returns true when the line was absorbed into a
 // held block, false when it relays normally.
 func (t *thinkingStream) startBlock(line []byte, obj *doc) bool {
-	idx, ok := intField(obj, "index")
+	idx, ok := blockIndex(obj)
 	if !ok {
 		return false
 	}
@@ -422,7 +422,7 @@ func (t *thinkingStream) heldDelta(last *heldThinking, line []byte, obj *doc) bo
 	if last.closed {
 		return false
 	}
-	idx, ok := intField(obj, "index")
+	idx, ok := blockIndex(obj)
 	if !ok || idx != last.index {
 		return false
 	}
@@ -462,7 +462,7 @@ func (t *thinkingStream) heldStop(last *heldThinking, line []byte, obj *doc) boo
 	if last.closed {
 		return false
 	}
-	idx, ok := intField(obj, "index")
+	idx, ok := blockIndex(obj)
 	if !ok || idx != last.index {
 		return false
 	}
@@ -488,7 +488,7 @@ func (t *thinkingStream) heldStart(last *heldThinking, line []byte, obj *doc) bo
 	if !last.closed || !t.seenText {
 		return false
 	}
-	idx, ok := intField(obj, "index")
+	idx, ok := blockIndex(obj)
 	if !ok {
 		return false
 	}
@@ -551,7 +551,7 @@ func (t *thinkingStream) reindex(line []byte, obj *doc) []byte {
 	if len(t.dropped) == 0 || obj == nil {
 		return line
 	}
-	idx, ok := intField(obj, "index")
+	idx, ok := blockIndex(obj)
 	if !ok {
 		return line
 	}

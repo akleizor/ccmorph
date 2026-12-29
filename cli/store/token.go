@@ -2,16 +2,12 @@ package store
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/util"
-	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/wire"
 )
 
@@ -39,31 +35,11 @@ func StoredSignin(home string) (access, refresh string, known bool) {
 
 // StoredSigninWith reads the sign-in using the supplied macOS keychain reader.
 func StoredSigninWith(home string, readKeychain func(string, string) ([]byte, error)) (access, refresh string, known bool) {
-	raw, err := []byte(nil), error(nil)
-	if runtime.GOOS == "darwin" {
-		raw, err = util.ReadSigninCredentials(home, readKeychain)
-	}
-	if runtime.GOOS != "darwin" || err != nil {
-		// Claude Code falls back to the profile home's file where it has no keychain;
-		// anything but a regular file there holds no sign-in to read.
-		path := filepath.Join(home, ".credentials.json")
-		if !paths.IsRegular(path) {
-			return "", "", false // never signed in, or kept elsewhere: only an emptied sign-in is known
-		}
-		if raw, err = paths.ReadRegularFile(path); err != nil {
-			return "", "", false
-		}
-	}
-	var doc struct {
-		OAuth struct {
-			AccessToken  string `json:"accessToken"`
-			RefreshToken string `json:"refreshToken"`
-		} `json:"claudeAiOauth"`
-	}
-	if json.Unmarshal(raw, &doc) != nil {
+	oauth, err := util.ReadClaudeOAuth(home, readKeychain, true)
+	if err != nil {
 		return "", "", false
 	}
-	return doc.OAuth.AccessToken, doc.OAuth.RefreshToken, true
+	return oauth.AccessToken, oauth.RefreshToken, true
 }
 
 // ProbeToken is the never-failing check of a Claude OAuth token: the HTTP

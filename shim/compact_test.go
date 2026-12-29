@@ -326,7 +326,7 @@ func TestCompactUsageFailedVerificationRetainsFolder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			rows, _, _ := mergeDayRows(dir, previous, folder)
+			rows, _, _ := mergeDayRows(previous, folder)
 			if err := writeUsageArchiveWithPrevious(archive, rows, previous); err != nil {
 				t.Fatal(err)
 			}

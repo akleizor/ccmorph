@@ -310,7 +310,7 @@ func Input(prompt string, secret bool) (string, int) {
 // the receipt must not put it back (GH-1038). A secret echoes nothing and
 // leaves no answer line, so shown belongs to visible answers only.
 func InputShown(prompt string, secret bool, shown func(string) string) (string, int) {
-	t := themeFor(2)
+	t := stderrTheme()
 	w := os.Stderr
 	if !isTTY(0) {
 		fmt.Fprint(w, prompt)

@@ -218,8 +218,8 @@ Homebrew install keeps it in the formula's prefix, at
 lives under `~/.config/ccmorph/profiles/<name>`. The state root is
 `$CCMORPH_STATE_DIR`, else `$CCMORPH_HOME/config`, else `$XDG_CONFIG_HOME/ccmorph`,
 else `~/.config/ccmorph`.
-That root holds what you configure: profile files, runtime state, and the
-registry and router settings beside them. Derived state lives under a second
+That root holds profile `.conf` files, runtime state under `profiles/<name>`,
+and router settings in `router.json`. Derived state lives under a second
 root and follows a different variable: the usage receipts above and
 `ccmorph quota`'s spend cache resolve against `$CCMORPH_HOME/state`, else the
 XDG state root `$XDG_STATE_HOME/ccmorph`, else `~/.local/state/ccmorph`. `CCMORPH_STATE_DIR`

@@ -355,8 +355,8 @@ func writeUsageRow(profile, pricing, responseID, model, timestamp, session, turn
 	// A session whose traffic a ccmorph adapter already relays (a Remote Control
 	// session, or a launch nested inside one) writes its own row for the same
 	// response. One turn, one row: the writer that saw the traffic keeps it.
-	if recorded, err := recordedElsewhere(responseID, s.routeID, turnID, timestamp, usage); err != nil || recorded {
-		return false, err
+	if recordedElsewhere(responseID, s.routeID, turnID, timestamp, usage) {
+		return false, nil
 	}
 	// A response's lines can span hook passes — a Stop may read the transcript
 	// before its last block landed — so fold in what this response's own row
@@ -451,7 +451,7 @@ func applyTranscriptTags(s *UsageSidecar, session string) {
 // this run cannot scan is recorded once and skipped: a foreign damaged file
 // stops this lookup, never the write — the cursor pins only on this row's own
 // write or lock failure.
-func recordedElsewhere(responseID, routeID, turnID, timestamp string, usage usageRow) (bool, error) {
+func recordedElsewhere(responseID, routeID, turnID, timestamp string, usage usageRow) bool {
 	dirs := rowDirs(timestamp)
 	primaryName := rowFileName(responseID)
 	held := false
@@ -467,7 +467,7 @@ func recordedElsewhere(responseID, routeID, turnID, timestamp string, usage usag
 			}
 			data := row.Data
 			if sameResponse(data, responseID, routeID, timestamp, usage) {
-				return true, nil
+				return true
 			}
 			if d := parseDoc(data); d != nil {
 				if rid, ok := d.str("route_id"); ok && rid == routeID {
@@ -484,7 +484,7 @@ func recordedElsewhere(responseID, routeID, turnID, timestamp string, usage usag
 		// and no spill to look for. A spill is only written while the primary
 		// is held, and nothing removes a primary, so an absent one means the
 		// id was never recorded.
-		return false, nil
+		return false
 	}
 	// A primary holds another response's row (a recycled id, or another route's
 	// reply under the same id). The relay spills under <id>.<its own random turn>,
@@ -499,10 +499,10 @@ func recordedElsewhere(responseID, routeID, turnID, timestamp string, usage usag
 			continue
 		}
 		if hit {
-			return true, nil
+			return true
 		}
 	}
-	return false, nil
+	return false
 }
 
 // spillHolds reports whether any spill of this response under dir is this

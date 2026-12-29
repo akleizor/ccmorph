@@ -163,7 +163,7 @@ func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
 	// blank its other providers' sections.
 	catalog := ""
 	if antigravityOnly(authDir) {
-		if p := filepath.Join(tmp, "antigravity-models.json"); os.WriteFile(p, antigravityCatalogJSON, 0o600) == nil {
+		if p := filepath.Join(tmp, "antigravity-models.json"); paths.AtomicWrite(paths.WriteIn{Path: p, Data: antigravityCatalogJSON, Mode: 0o600}) == nil {
 			catalog = p
 		}
 	}
@@ -184,7 +184,7 @@ func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
 	if notice != "" {
 		fmt.Fprintln(errw, notice)
 	}
-	if err := os.WriteFile(conf, []byte(yaml), 0o600); err != nil {
+	if err := paths.AtomicWrite(paths.WriteIn{Path: conf, Data: []byte(yaml), Mode: 0o600}); err != nil {
 		os.RemoveAll(tmp)
 		return fail("bridge for '" + profile + "': cannot write its config " + conf + ": " + err.Error())
 	}
@@ -391,17 +391,17 @@ func parseSemver3(s string) ([3]int, bool) {
 	return out, true
 }
 
-func parseCoreIdentity(id string) (ver [3]int, mtime int64, hash string, ok bool) {
+func parseCoreIdentity(id string) (ver [3]int, mtime int64, ok bool) {
 	parts := strings.Split(strings.TrimSpace(id), "|")
 	if len(parts) != 3 || parts[2] == "" {
-		return [3]int{}, 0, "", false
+		return [3]int{}, 0, false
 	}
 	v, vok := parseSemver3(parts[0])
 	mt, err := strconv.ParseInt(parts[1], 10, 64)
 	if !vok || err != nil {
-		return [3]int{}, 0, "", false
+		return [3]int{}, 0, false
 	}
-	return v, mt, parts[2], true
+	return v, mt, true
 }
 
 // IsCoreIdentityOlder reports whether a live bridge's core identity (got) is
@@ -418,11 +418,11 @@ func IsCoreIdentityOlder(got, want string) bool {
 	if got == "" {
 		return true // legacy pre-header bridge
 	}
-	wv, wmt, _, wok := parseCoreIdentity(want)
+	wv, wmt, wok := parseCoreIdentity(want)
 	if !wok {
 		return false
 	}
-	gv, gmt, _, gok := parseCoreIdentity(got)
+	gv, gmt, gok := parseCoreIdentity(got)
 	if !gok {
 		return true // older unversioned hash format (e.g. v0.6.21)
 	}
@@ -478,7 +478,7 @@ func OnDiskBinaryOutdated(runningID, path string, versionOf func(string) string)
 	if runningID == "" || path == "" {
 		return false
 	}
-	rv, _, _, ok := parseCoreIdentity(runningID)
+	rv, _, ok := parseCoreIdentity(runningID)
 	if !ok {
 		return false
 	}

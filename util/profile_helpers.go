@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"io"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -73,23 +75,50 @@ func ReadSigninCredentials(dir string, readKeychain func(string, string) ([]byte
 		sum := sha256.Sum256([]byte(dir))
 		return readKeychain("Claude Code-credentials-"+hex.EncodeToString(sum[:])[:8], account)
 	}
-	return paths.ReadRegularFile(filepath.Join(dir, ".credentials.json"))
+	return readSigninFile(dir, false)
 }
 
-func openOwnedRegular(path string, owner int, private bool) (*os.File, int64, bool) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+func readSigninFile(dir string, noFollow bool) ([]byte, error) {
+	path := filepath.Join(dir, ".credentials.json")
+	if !noFollow {
+		return paths.ReadRegularFile(path)
+	}
+	f, err := paths.OpenRegularFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, 0, false
+		return nil, err
 	}
-	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
-		f.Close()
-		return nil, 0, false
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
+// ClaudeOAuthCredentials is the sign-in and subscription metadata stored by Claude Code.
+type ClaudeOAuthCredentials struct {
+	AccessToken      string `json:"accessToken"`
+	RefreshToken     string `json:"refreshToken"`
+	ExpiresAt        int64  `json:"expiresAt"`
+	SubscriptionType string `json:"subscriptionType"`
+	RateLimitTier    string `json:"rateLimitTier"`
+}
+
+// ReadClaudeOAuth reads the native sign-in. fileFallback allows the profile file
+// when a macOS keychain item cannot be read.
+func ReadClaudeOAuth(dir string, readKeychain func(string, string) ([]byte, error), fileFallback bool) (ClaudeOAuthCredentials, error) {
+	var raw []byte
+	var err error
+	if fileFallback && runtime.GOOS != "darwin" {
+		raw, err = readSigninFile(dir, true)
+	} else {
+		raw, err = ReadSigninCredentials(dir, readKeychain)
+		if err != nil && fileFallback {
+			raw, err = readSigninFile(dir, true)
+		}
 	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != owner || (private && fi.Mode().Perm()&0o022 != 0) {
-		f.Close()
-		return nil, 0, false
+	if err != nil {
+		return ClaudeOAuthCredentials{}, err
 	}
-	return f, fi.Size(), true
+	var doc struct {
+		OAuth ClaudeOAuthCredentials `json:"claudeAiOauth"`
+	}
+	err = json.Unmarshal(raw, &doc)
+	return doc.OAuth, err
 }

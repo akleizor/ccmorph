@@ -111,7 +111,7 @@ func (r rmFlow) confirmTarget(name, pdir, auth, live string) bool {
 func (r rmFlow) cleanupRemoved(name, live string, rawConf map[string]string) {
 	l := r.env
 	store.KeychainDelete(name, rawConf)
-	os.Remove(filepath.Join(l.profileDirs, "..", ".locks", name+".lock"))
+	os.Remove(paths.WriterLockPath(filepath.Dir(l.profileDirs), name))
 	// A saved approval waits for a session that may never end now (#299).
 	store.DropApprovals(l.profileDirs, name)
 	// The live lock goes with the profile (GH-837), unless a launch still holds

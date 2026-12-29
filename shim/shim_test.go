@@ -43,7 +43,7 @@ func TestCanonMatchesPythonDumps(t *testing.T) {
 }
 
 func TestLoneSurrogateFallsBackToAscii(t *testing.T) {
-	got, ok := encodeBody([]byte(`{"a":"\ud800 é"}`), nil, false)
+	got, ok := encodeBody([]byte(`{"a":"\ud800 é"}`), nil)
 	if !ok || string(got) != `{"a":"\ud800 \u00e9"}` {
 		t.Fatalf("got %s %v", got, ok)
 	}
@@ -64,7 +64,7 @@ func TestUnquoteOfATruncatedEscapeKeepsThePrefix(t *testing.T) {
 // rewrote survives a rewrite by the other rewriter byte for byte.
 func TestLoneSurrogateRoundTripsThroughBothRewriters(t *testing.T) {
 	orig := []byte(`{"a":"\ud800 é"}`)
-	rewritten, ok := encodeBody(orig, nil, false)
+	rewritten, ok := encodeBody(orig, nil)
 	if !ok {
 		t.Fatal("canon refused the body")
 	}

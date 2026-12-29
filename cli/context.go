@@ -442,6 +442,10 @@ func (cp contextPlanner) projectContextSettings(name string, acwArg, penv []stri
 			l.err("'" + name + "' will not start without its settings policy (" + filepath.Join(l.profileDirs, name, settingscompose.PolicyFile) + ")")
 			return false
 		}
+		if gen := filepath.Join(l.profileDirs, name, settingscompose.GeneratedFile); paths.Lexists(gen) && !paths.IsFile(gen) {
+			l.err("'" + name + "' has a non-regular settings file (" + gen + ")")
+			return false
+		}
 		l.warn("'" + name + "': using previously generated settings")
 	}
 	return true

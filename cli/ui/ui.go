@@ -69,7 +69,7 @@ func Select(mode, title, rows, display string, fzfStep func() string, footer ...
 	if display == "" {
 		display = "labels"
 	}
-	t := themeFor(2)
+	t := stderrTheme()
 	t.fzfStep = fzfStep
 	if len(footer) > 0 {
 		t.footer = footer[0]
@@ -542,11 +542,11 @@ func Verb(args []string, fzfStep func() string) int {
 	case "select":
 		answer, rc = Select(a[1], a[2], a[3], a[4], fzfStep)
 	case "numbered":
-		t := themeFor(2)
+		t := stderrTheme()
 		t.fzfStep = fzfStep
 		answer, rc = numberedPicker{theme: t}.numbered(a[1], SplitRows(a[2]), a[3])
 	case "list":
-		themeFor(2).list(a[1], SplitRows(a[2]), a[3])
+		stderrTheme().list(a[1], SplitRows(a[2]), a[3])
 		return 0
 	case "input":
 		answer, rc = Input(a[1], a[2] == "secret")
@@ -569,7 +569,7 @@ var isTTY = func(fd int) bool {
 
 // List prints numbered choices and an optional footer without reading input.
 func List(title, rows, display, footer string) {
-	t := themeFor(2)
+	t := stderrTheme()
 	t.footer = footer
 	t.list(title, SplitRows(rows), display)
 	if footer != "" {
@@ -579,4 +579,4 @@ func List(title, rows, display, footer string) {
 }
 
 // Error prints a terminal-themed ccmorph diagnostic.
-func Error(msg string) { uiErr(themeFor(2), msg) }
+func Error(msg string) { uiErr(stderrTheme(), msg) }

@@ -34,7 +34,7 @@ func stateConfExists(name string) bool {
 // lockName is the conf's lock file path, kept out of the state root's listing.
 func lockName(conf string) string {
 	dir, name := filepath.Split(conf)
-	return filepath.Join(dir, ".locks", strings.TrimSuffix(name, ".conf")+".lock")
+	return paths.WriterLockPath(dir, strings.TrimSuffix(name, ".conf"))
 }
 
 // lockPath is lockName with the .locks directory made first.

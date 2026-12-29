@@ -671,6 +671,10 @@ func forwardingTestSeam(v *types.Var, target *types.Func) bool {
 		return target.FullName() == guardModulePrefix+"util.IsTerminal"
 	case "quota.readKeychain":
 		return target.FullName() == guardModulePrefix+"util.ReadSigninKeychain"
+	case "settingscompose.readFile":
+		return target.FullName() == guardModulePrefix+"util/paths.ReadRegularFile"
+	case "shim.priceCacheReadFile":
+		return target.FullName() == guardModulePrefix+"util/paths.ReadRegularFile"
 	case "util/bridge.argvOfPID":
 		return target.FullName() == guardModulePrefix+"util.ArgvOf"
 	}

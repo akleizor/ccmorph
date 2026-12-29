@@ -63,3 +63,42 @@ func ReadRegularFile(path string) ([]byte, error) {
 	defer f.Close()
 	return io.ReadAll(f)
 }
+
+// OpenOwnedRegular opens a non-symlink regular file owned by owner without
+// blocking on FIFOs. When private is true, group/other write bits are refused.
+func OpenOwnedRegular(path string, owner int, private bool) (*os.File, int64, bool) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, 0, false
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, 0, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != owner || (private && fi.Mode().Perm()&0o022 != 0) {
+		f.Close()
+		return nil, 0, false
+	}
+	return f, fi.Size(), true
+}
+
+// ReadPrivateRegular refuses non-regular files, final symlinks, different owners,
+// and group or other write bits. A positive limit bounds the body read.
+func ReadPrivateRegular(path string, limit int64, owner int) ([]byte, bool) {
+	f, size, ok := OpenOwnedRegular(path, owner, true)
+	if !ok {
+		return nil, false
+	}
+	defer f.Close()
+	var r io.Reader = f
+	if limit > 0 {
+		if size > limit {
+			return nil, false
+		}
+		r = io.LimitReader(f, limit)
+	}
+	b, err := io.ReadAll(r)
+	return b, err == nil
+}

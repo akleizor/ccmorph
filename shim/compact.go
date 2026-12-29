@@ -269,7 +269,7 @@ func compactDay(dir string, budget CompactBudget) (bool, error) {
 		removeDayDir(dir)
 		return false, nil
 	}
-	rows, dropped, multiline := mergeDayRows(dir, archived, folder)
+	rows, dropped, multiline := mergeDayRows(archived, folder)
 	if multiline {
 		// A receipt split over lines is still a row every reader counts from
 		// the folder; the archive's one-line format cannot hold its bytes.
@@ -429,7 +429,7 @@ func removeDayDir(dir string) error {
 // dropped; a multiline receipt, which readers count but one archive line
 // cannot hold, stays in the folder and sets multiline. The rows are
 // name-sorted for the hash-bound publication.
-func mergeDayRows(dir string, archived, folder []paths.UsageArchiveRow) (rows, dropped []paths.UsageArchiveRow, multiline bool) {
+func mergeDayRows(archived, folder []paths.UsageArchiveRow) (rows, dropped []paths.UsageArchiveRow, multiline bool) {
 	merged := make(map[string]paths.UsageArchiveRow, len(archived)+len(folder))
 	for _, row := range archived {
 		merged[row.Name] = row

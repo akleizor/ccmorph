@@ -327,38 +327,43 @@ func (d *doctorDiagnosis) resolveModel() (model, tierMissing string) {
 	return model, tierMissing
 }
 
-func (d *doctorDiagnosis) reportSettingsFiles(settings string) string {
-	broken := ""
-	if paths.IsFile(settings) {
-		// Each file is judged on its own, so the line names the one that is
-		// actually broken: the shared canonical file and the profile's file are
-		// fixed in different places.
-		for _, p := range []string{filepath.Join(paths.ClaudeHome(), settingscompose.GeneratedFile), settings} {
-			if !store.SettingsValid(p) {
-				broken = p
-				break
-			}
+func (d *doctorDiagnosis) reportSettingsFiles(settings string) bool {
+	broken, layerPresent := false, false
+	for _, path := range []string{d.env.canonical(), settings, filepath.Join(d.home, settingscompose.BaseFile)} {
+		err := store.ValidateSettingsFile(path)
+		if errors.Is(err, os.ErrNotExist) && !paths.Lexists(path) {
+			continue
 		}
-		if broken == "" {
+		if err != nil {
+			var readErr *os.PathError
+			fix := "fix the JSON in " + path
+			if errors.As(err, &readErr) {
+				fix = "restore a readable regular file at " + path
+			}
+			d.report("FAIL", "profile settings: "+err.Error(), fix)
+			broken = true
+		} else if path == settings {
+			layerPresent = true
+		}
+	}
+	if !broken {
+		if layerPresent {
 			d.report("OK", "profile settings: valid JSON ("+settings+")")
 		} else {
-			d.report("FAIL", "profile settings: invalid JSON or not an object ("+broken+"); fix that file",
-				"fix the JSON in "+broken)
+			d.report("INFO", "profile settings: none yet (a launch writes them)")
 		}
-	} else {
-		d.report("INFO", "profile settings: none yet (a launch writes them)")
 	}
 	return broken
 }
 
-func (d *doctorDiagnosis) reportEffectiveDefaults(broken string) {
+func (d *doctorDiagnosis) reportEffectiveDefaults(broken bool) {
 	l, name, typ, base := d.env, d.name, d.typ, d.base
 	model, savedModel := d.model, d.savedModel
 	// The effective rows answer what a plain launch of this profile runs with, in
 	// the words every screen shares for the unsaved state (#381). They stand with
 	// or without a settings file — a profile never launched is ready (#291) — and
 	// only a broken file above, or a store that cannot answer, leaves them out.
-	if top, rc := l.profiles.configStoreQ("get", name, "effort"); rc == 0 && broken == "" {
+	if top, rc := l.profiles.configStoreQ(name, "effort"); rc == 0 && !broken {
 		if model != "" {
 			d.report("INFO", "effective model: "+model+" (profile default)")
 		} else {

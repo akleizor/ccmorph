@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,18 +31,23 @@ func TestStoreProfileHelpersAndReaders(t *testing.T) {
 		t.Fatalf("SavedProviderModels = %v", got)
 	}
 
-	// SettingsValid
+	// ValidateSettingsFile
 	valid := filepath.Join(dir, "ok.json")
 	badJSON := filepath.Join(dir, "bad.json")
 	arrJSON := filepath.Join(dir, "arr.json")
 	_ = os.WriteFile(valid, []byte(`{"a":1}`), 0o600)
 	_ = os.WriteFile(badJSON, []byte(`{`), 0o600)
 	_ = os.WriteFile(arrJSON, []byte(`[]`), 0o600)
-	if !SettingsValid(valid, filepath.Join(dir, "missing.json")) {
-		t.Fatal("valid + missing should be valid")
+	if err := ValidateSettingsFile(valid); err != nil {
+		t.Fatal(err)
 	}
-	if SettingsValid(valid, badJSON) || SettingsValid(valid, arrJSON) {
-		t.Fatal("invalid JSON or non-object must fail SettingsValid")
+	if err := ValidateSettingsFile(filepath.Join(dir, "missing.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing settings: %v", err)
+	}
+	for _, path := range []string{badJSON, arrJSON} {
+		if err := ValidateSettingsFile(path); err == nil || !strings.Contains(err.Error(), path) {
+			t.Errorf("invalid settings at %s: %v", path, err)
+		}
 	}
 
 	// ACWString

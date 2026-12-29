@@ -181,8 +181,11 @@ func (b *SharedBridge) publishStartedBridge(root, stateDir, name, base, pid, por
 func (b *SharedBridge) reuseRecordedBridge(stateDir, name, coreVersion string, held bool) (reused bool, replacePID, replaceTmp string, err error) {
 	confPath := filepath.Join(stateDir, name+".conf")
 	raw, err := b.ReadRecord()
-	if err != nil {
+	if errors.Is(err, os.ErrNotExist) {
 		return false, "", "", nil
+	}
+	if err != nil {
+		return false, "", "", err
 	}
 	pid, port, key, tmp, ok := parseHandle(raw)
 	if !ok {
@@ -408,7 +411,11 @@ func RetireRoute(ctx context.Context, authDir, pid, tmp, holder string) {
 	// names could hit a reused PID, and removing the record would leave the
 	// replacement running beside the next acquire's bridge on one auth
 	// directory (#300). The handle's own leftovers are still its to take.
-	if raw, err := d.ReadRecord(); err == nil {
+	raw, err := d.ReadRecord()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err == nil {
 		if rpid, _, _, rtmp, ok := parseHandle(raw); ok && (rpid != pid || rtmp != tmp) {
 			stopIfOurs(stateDir, pid, tmp)
 			return

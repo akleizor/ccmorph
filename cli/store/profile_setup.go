@@ -411,7 +411,7 @@ func setupSerialize(profiles, name string) (func(), bool) {
 			return func() {}, true
 		}
 	}
-	lock := filepath.Join(filepath.Dir(profiles), ".locks", name+".lock")
+	lock := paths.WriterLockPath(filepath.Dir(profiles), name)
 	if os.MkdirAll(filepath.Dir(lock), 0o700) != nil {
 		return func() {}, false
 	}

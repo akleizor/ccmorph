@@ -18,11 +18,11 @@ import (
 const reportWidth = 80
 
 // plural is "1 model" and "3 models".
-func plural(n int, word string) string {
+func modelCount(n int) string {
 	if n == 1 {
-		return fmt.Sprintf("%d %s", n, word)
+		return "1 model"
 	}
-	return fmt.Sprintf("%d %ss", n, word)
+	return fmt.Sprintf("%d models", n)
 }
 
 // wideRanges covers East Asian wide and fullwidth terminal glyphs.
@@ -105,7 +105,7 @@ func wrapLine(w io.Writer, text, first, cont string) {
 // ReportUnresolved explains metadata gaps and the manual override.
 func ReportUnresolved(w io.Writer, profile string, models []string) {
 	wrapLine(w, fmt.Sprintf("%s: looked for context window sizes for %s and found none:",
-		profile, plural(len(models), "model")), "", "  ")
+		profile, modelCount(len(models))), "", "  ")
 	wrapLine(w, strings.Join(models, ", "), "  ", "  ")
 	wrapLine(w, "Neither the gateway nor the model catalogue publishes a size.", "  ", "  ")
 	wrapLine(w, fmt.Sprintf("The profile still works: Claude Code runs a model with no size at its %s-token default.",
@@ -183,10 +183,10 @@ func reportProfiles(w io.Writer, tried []string, notes []Note, sized, checked ma
 			}
 			if changed := checked[profile]; changed > 0 {
 				wrapLine(w, fmt.Sprintf("%s: found context window sizes for %s; %d would change.",
-					profile, plural(n, "model"), changed), "", "  ")
+					profile, modelCount(n), changed), "", "  ")
 			} else {
 				wrapLine(w, fmt.Sprintf("%s: found context window sizes for %s; no changes.",
-					profile, plural(n, "model")), "", "  ")
+					profile, modelCount(n)), "", "  ")
 			}
 			continue
 		}
@@ -362,11 +362,11 @@ func Commit(ctx context.Context, values map[string]int64, baseline map[string]in
 		changed := b.changes
 		if len(changed) == 0 {
 			wrapLine(stderr, fmt.Sprintf("%s: found context window sizes for %s; all were already saved.",
-				profile, plural(len(b.models), "model")), "", "  ")
+				profile, modelCount(len(b.models))), "", "  ")
 			continue
 		}
 		wrapLine(stderr, fmt.Sprintf("%s: found context window sizes for %s; %d saved for new sessions:",
-			profile, plural(len(b.models), "model"), len(changed)), "", "  ")
+			profile, modelCount(len(b.models)), len(changed)), "", "  ")
 		for _, model := range slices.Sorted(maps.Keys(changed)) {
 			note := ""
 			if _, tagged := b.tags[model]; tagged {

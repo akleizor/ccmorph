@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 )
@@ -405,6 +406,83 @@ func TestDoctorCredentialStorageRow(t *testing.T) {
 	if kind, msg := credentialStorageRow(filepath.Join(dir, "missing.conf"), "api_key"); kind != "INFO" ||
 		msg != "credentials: cannot tell where the credential is stored (value hidden)" {
 		t.Errorf("missing conf: row = %s %q, want the cannot-tell INFO row", kind, msg)
+	}
+}
+
+func TestDoctorRefusesBrokenSettingsFiles(t *testing.T) {
+	for _, tc := range []struct {
+		file, body, want string
+		mode             os.FileMode
+	}{
+		{settingscompose.LayerFile, `{}`, "cannot read", 0},
+		{settingscompose.BaseFile, `{`, "invalid JSON or not an object", 0o600},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			if tc.mode == 0 && os.Geteuid() == 0 {
+				t.Skip("root can read mode-000 files")
+			}
+			t.Setenv("HOME", t.TempDir())
+			bin := t.TempDir()
+			if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin)
+			l := testLauncher(t)
+			if err := l.writeConf("demo", "type=apikey\napi_key=fixture\n"); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(l.profileDirs, "demo", tc.file)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(tc.body), tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			got, rc := doctorOutput(t, l, "demo")
+			if rc != 1 || !strings.Contains(got, "FAIL profile settings: "+tc.want) || !strings.Contains(got, path) || strings.Contains(got, "OK ready") {
+				t.Fatalf("doctor must fail and name %s (%s), got rc=%d:\n%s", path, tc.want, rc, got)
+			}
+		})
+	}
+}
+
+func TestListWarnsAboutBrokenProfileSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, warning string
+		mode                os.FileMode
+	}{
+		{"absent", "", "", 0},
+		{"healthy", `{}`, "", 0o600},
+		{"malformed", `{`, "invalid JSON or not an object", 0o600},
+		{"unreadable", `{}`, "cannot read", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "unreadable" && os.Geteuid() == 0 {
+				t.Skip("root can read mode-000 files")
+			}
+			t.Setenv("HOME", t.TempDir())
+			l := testLauncher(t)
+			if err := l.writeConf("demo", "type=apikey\napi_key=fixture\n"); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(l.profileDirs, "demo", settingscompose.LayerFile)
+			if tc.body != "" {
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(tc.body), tc.mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, stderr, rc := capturePrepareOutput(t, func() int { return l.verbs().list(nil) })
+			if rc != 0 || !strings.Contains(out, "demo") {
+				t.Fatalf("list lost the profile: rc=%d, stdout=%q, stderr=%q", rc, out, stderr)
+			}
+			if tc.warning == "" && stderr != "" || tc.warning != "" &&
+				(!strings.Contains(stderr, tc.warning) || !strings.Contains(stderr, path)) {
+				t.Fatalf("want warning %q for %s, got %q", tc.warning, path, stderr)
+			}
+		})
 	}
 }
 

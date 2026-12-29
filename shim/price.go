@@ -390,7 +390,7 @@ type priceMemoEntry struct {
 var (
 	priceMemoMu        sync.RWMutex
 	priceMemo          = map[string]priceMemoEntry{}
-	priceCacheReadFile = os.ReadFile
+	priceCacheReadFile = paths.ReadRegularFile
 )
 
 // readCacheDoc is the cache read load and readCache share: this book's slice

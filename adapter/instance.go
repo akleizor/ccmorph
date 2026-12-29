@@ -249,7 +249,7 @@ type routeSpec struct {
 	cacheFile     string
 }
 
-func prepareRouteSpec(profileName, model string, env map[string]string, pdirs string, budget *budget.TicketBudget, mapModel bool) (routeSpec, error) {
+func prepareRouteSpec(profileName, model string, env map[string]string, pdirs string, mapModel bool) (routeSpec, error) {
 	modelMap := map[string]any{}
 	if raw := env["CCMORPH_MODEL_MAP"]; raw != "" {
 		if err := json.Unmarshal([]byte(raw), &modelMap); err != nil {
@@ -313,7 +313,7 @@ func startInstance(ctx context.Context, opts InstanceOptions, p *prober) (*Insta
 	}
 	env := envLinesToMap(envLines)
 
-	spec, err := prepareRouteSpec(opts.Profile, opts.Model, env, pdirs, opts.Budget, true)
+	spec, err := prepareRouteSpec(opts.Profile, opts.Model, env, pdirs, true)
 	if err != nil {
 		return nil, err
 	}

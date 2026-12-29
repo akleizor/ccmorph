@@ -43,7 +43,7 @@ func portableCacheMarkers(body []byte, d *doc) ([]byte, *doc) {
 	if len(ed) == 0 {
 		return body, d
 	}
-	out, ok := encodeBody(body, ed, false)
+	out, ok := encodeBody(body, ed)
 	if !ok {
 		return body, d
 	}

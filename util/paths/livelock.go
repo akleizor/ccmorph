@@ -22,6 +22,11 @@ func LiveLockPath(profiles, name string) string {
 	return filepath.Join(filepath.Dir(profiles), ".locks", name+".live")
 }
 
+// WriterLockPath names the lock that serializes changes to a profile's conf.
+func WriterLockPath(configDir, name string) string {
+	return filepath.Join(configDir, ".locks", name+".lock")
+}
+
 // LockWait bounds every lock the launch path takes: a holder stuck on a
 // stalled volume defers the work to the next launch instead of hanging the
 // session, which INTENT promise 8 forbids (#185). Tests shorten it directly.

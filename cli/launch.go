@@ -697,8 +697,8 @@ func (l *profileStore) configStore(verb, name, key string) (string, int) {
 	return l.storeCall(verb, name, key, os.Stderr)
 }
 
-func (l *profileStore) configStoreQ(verb, name, key string) (string, int) {
-	return l.storeCall(verb, name, key, io.Discard)
+func (l *profileStore) configStoreQ(name, key string) (string, int) {
+	return l.storeCall("get", name, key, io.Discard)
 }
 
 func posInt(s string) (int64, bool) {
