@@ -23,11 +23,10 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
-	bridge.SetCoreVersion(version)
 	if len(args) > 0 {
 		switch args[0] {
 		case "serve":
-			return agyadapter.Serve(args[1:])
+			return agyadapter.Serve(args[1:], version)
 		case "version", "--version":
 			fmt.Fprintln(stdout, version)
 			return 0

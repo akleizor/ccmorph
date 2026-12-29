@@ -44,6 +44,7 @@ type modelCache struct {
 type Server struct {
 	Backend            Backend
 	Binary             string
+	Version            string
 	Key, WorkDir       string
 	BinaryID           string
 	ModelsTTL          time.Duration

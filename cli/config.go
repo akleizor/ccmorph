@@ -188,7 +188,7 @@ func printProfileJSON(l *runtimeEnv, name string, f map[string]string) {
 	// fallback), matching _route_env for provider edges.
 	tiers := map[string]string{}
 	tiersRoute := map[string]string{}
-	for _, tier := range modelid.TierWords {
+	for _, tier := range modelid.TierWords() {
 		if m, ok := resolveTier(tier,
 			func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
 			func(tier string) (string, bool) { return l.profiles.tierAlias(name, tier) }); ok {
@@ -297,7 +297,7 @@ func validateSettingSave(l *runtimeEnv, name, key, value string, clearBudget boo
 	// value the file refuses is the repair, and every other refusal still
 	// stands (GH-839).
 	if _, err := l.profiles.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) }); err != nil {
-		repairable := (key == "effort" && slices.Contains(profile.Efforts, value)) || key == "monthly_budget_usd"
+		repairable := (key == "effort" && slices.Contains(profile.Efforts(), value)) || key == "monthly_budget_usd"
 		if !repairable {
 			l.err(err.Error())
 			return false

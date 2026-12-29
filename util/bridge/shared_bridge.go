@@ -98,7 +98,7 @@ func parseHandle(raw string) (pid, port, key, tmp string, ok bool) {
 // Files <root>/.<name>.bridge{,.lock,.users} hold its handle, the start/stop
 // mutex and the users' shared locks. Ok is false when start failed; err names
 // any other refusal in words the launch prints.
-func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, ok bool)) (*SharedBridge, bool, error) {
+func AcquireBridge(root, name, coreVersion string, start func() (pid, port, key, tmp string, ok bool)) (*SharedBridge, bool, error) {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, false, fmt.Errorf("could not create bridge dir %s: %w", root, err)
 	}
@@ -113,7 +113,7 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 	}
 	b.Users = users
 	stateDir := filepath.Dir(root)
-	reused, replacePID, replaceTmp, err := b.reuseRecordedBridge(stateDir, name, held)
+	reused, replacePID, replaceTmp, err := b.reuseRecordedBridge(stateDir, name, coreVersion, held)
 	if err != nil {
 		users.Close()
 		return nil, false, err
@@ -150,7 +150,7 @@ func AcquireBridge(root, name string, start func() (pid, port, key, tmp string, 
 	return b, true, nil
 }
 
-func (b *SharedBridge) reuseRecordedBridge(stateDir, name string, held bool) (reused bool, replacePID, replaceTmp string, err error) {
+func (b *SharedBridge) reuseRecordedBridge(stateDir, name, coreVersion string, held bool) (reused bool, replacePID, replaceTmp string, err error) {
 	confPath := filepath.Join(stateDir, name+".conf")
 	raw, err := b.ReadRecord()
 	if err != nil {
@@ -184,7 +184,7 @@ func (b *SharedBridge) reuseRecordedBridge(stateDir, name string, held bool) (re
 			}
 		}
 	}
-	driver, stale := staleDriver(argv, argvOK, port, tmp, confPath, coreID, hasCoreID, held)
+	driver, stale := staleDriver(argv, argvOK, port, tmp, confPath, coreID, coreVersion, hasCoreID, held)
 	// Exclusive refreshers must never overlap (#250). A supersedable
 	// daemon instead stays up until publication succeeds, then drains
 	// in-flight holders and self-retires even if the launcher dies.

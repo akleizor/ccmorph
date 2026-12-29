@@ -92,8 +92,9 @@ type UnservedMapping struct {
 // and description keys, plus the main model. Built once, so a key added to
 // profile.MappingEnv is judged here too.
 var mappingEnvKeys = func() []string {
-	keys := make([]string, 0, len(profile.MappingEnv)+1)
-	for _, k := range profile.MappingEnv {
+	mapping := profile.MappingEnv()
+	keys := make([]string, 0, len(mapping)+1)
+	for _, k := range mapping {
 		if strings.HasSuffix(k, "_NAME") || strings.HasSuffix(k, "_DESCRIPTION") {
 			continue
 		}

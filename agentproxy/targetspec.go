@@ -139,7 +139,7 @@ func (s TargetSpec) AdapterModel(pick Pick) (string, error) {
 		m = s.DefaultModel
 	}
 	if m == "" {
-		for _, tier := range modelid.TierWords {
+		for _, tier := range modelid.TierWords() {
 			if m = s.tier(tier); m != "" {
 				break
 			}

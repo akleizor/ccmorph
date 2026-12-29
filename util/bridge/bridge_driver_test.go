@@ -49,13 +49,13 @@ func TestBridgeDriverMissingScratch1550(t *testing.T) {
 	tmp := filepath.Join(t.TempDir(), bridgeScratchPrefix()+"gone")
 	oldProbe, oldID := probeAgyCore, selfCoreID
 	t.Cleanup(func() { probeAgyCore, selfCoreID = oldProbe, oldID })
-	selfCoreID = func() string { return "same" }
-	probeAgyCore = func(string) (string, bool) { return selfCoreID(), true }
+	selfCoreID = func(string) string { return "same" }
+	probeAgyCore = func(string) (string, bool) { return selfCoreID(""), true }
 	d := driverForArgvIn("", []string{"ccmorph-core", agyServe})
-	if !d.stale([]string{"ccmorph-core", agyServe, "--tmp", tmp}, "", tmp, "", "", false, false) {
+	if !d.stale([]string{"ccmorph-core", agyServe, "--tmp", tmp}, "", tmp, "", "", "", false, false) {
 		t.Fatal("an idle bridge with a vanished scratch directory must trigger replacement")
 	}
-	if d.stale([]string{"ccmorph-core", agyServe, "--tmp", tmp}, "", tmp, "", "", false, true) {
+	if d.stale([]string{"ccmorph-core", agyServe, "--tmp", tmp}, "", tmp, "", "", "", false, true) {
 		t.Fatal("a held bridge with a vanished scratch directory must not be superseded under active sessions")
 	}
 }
@@ -84,7 +84,7 @@ func TestAcquireBridgeKeepsHeldAgyBridgeWithMissingScratch(t *testing.T) {
 		}
 		return oldArgv(pid)
 	}
-	selfCoreID = func() string { return "0.6.37|1|abc" }
+	selfCoreID = func(string) string { return "0.6.37|1|abc" }
 	probeAgyCore = func(string) (string, bool) { return "0.6.37|1|abc", true }
 
 	// Session A holds .users: Session B must join oldPID, NOT supersede it.
@@ -93,7 +93,7 @@ func TestAcquireBridgeKeepsHeldAgyBridgeWithMissingScratch(t *testing.T) {
 		t.Fatal(err)
 	}
 	started := 0
-	b, ok, err := AcquireBridge(root, "demo", func() (string, string, string, string, bool) {
+	b, ok, err := AcquireBridge(root, "demo", "", func() (string, string, string, string, bool) {
 		started++
 		return "99999", "54315", "key-new", filepath.Join(t.TempDir(), bridgeScratchPrefix()+"new"), true
 	})
@@ -111,7 +111,7 @@ func TestAcquireBridgeKeepsHeldAgyBridgeWithMissingScratch(t *testing.T) {
 	if err := os.MkdirAll(newTmp, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	b2, ok, err := AcquireBridge(root, "demo", func() (string, string, string, string, bool) {
+	b2, ok, err := AcquireBridge(root, "demo", "", func() (string, string, string, string, bool) {
 		started++
 		return "99998", "54316", "key-new", newTmp, true
 	})
@@ -150,7 +150,7 @@ func TestAcquireBridgeHandlesProviderDriverChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, ok, err := AcquireBridge(root, "demo", func() (string, string, string, string, bool) {
+	_, ok, err := AcquireBridge(root, "demo", "", func() (string, string, string, string, bool) {
 		t.Fatal("start must not run while another session holds the previous driver")
 		return "", "", "", "", false
 	})
@@ -165,7 +165,7 @@ func TestAcquireBridgeHandlesProviderDriverChange(t *testing.T) {
 	if err := os.MkdirAll(newTmp, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	b, ok, err := AcquireBridge(root, "demo", func() (string, string, string, string, bool) {
+	b, ok, err := AcquireBridge(root, "demo", "", func() (string, string, string, string, bool) {
 		started++
 		return "99997", "54317", "key-new", newTmp, true
 	})

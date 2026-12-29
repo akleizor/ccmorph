@@ -14,8 +14,9 @@ import (
 var tiers = []string{"small", "mid", "top"}
 
 func aliasTier(alias string) string {
-	if i := slices.Index(modelid.TierWords, alias); i >= 0 {
-		return tiers[min(2, len(modelid.TierWords)-1-i)]
+	words := modelid.TierWords()
+	if i := slices.Index(words, alias); i >= 0 {
+		return tiers[min(2, len(words)-1-i)]
 	}
 	return ""
 }

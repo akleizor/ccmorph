@@ -33,8 +33,10 @@ const (
 	oneM          = 1_000_000
 )
 
-// DeclaredFields are the listing fields a gateway may use to state a window.
-var DeclaredFields = []string{"max_input_tokens", "max_context_length", "context_length", "context_window"}
+// DeclaredFields returns the listing fields a gateway may use to state a window.
+func DeclaredFields() []string {
+	return []string{"max_input_tokens", "max_context_length", "context_length", "context_window"}
+}
 
 // ValidProfileName uses the same profile-name gate as launch.
 func ValidProfileName(s string) bool { return profile.ValidProfileName(s) }
@@ -279,7 +281,7 @@ var confSections = [][]string{
 // opus's glob also places its display name and description lines.
 func tierConfKeys() []string {
 	var keys []string
-	for _, w := range modelid.TierWords {
+	for _, w := range modelid.TierWords() {
 		k := "env." + modelid.TierEnvKey(w)
 		if w == "opus" {
 			k += "*"

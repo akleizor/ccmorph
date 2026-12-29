@@ -89,10 +89,11 @@ func meteredSettingsForbidsEnv(k string) bool {
 	case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "NODE_EXTRA_CA_CERTS":
 		return true
 	}
-	return slices.Contains(profile.BackendEnv, k) ||
-		slices.Contains(profile.BackendEnv, upper) ||
-		slices.Contains(profile.SessionProxyEnv, k) ||
-		slices.Contains(profile.TicketBudgetEnv, k)
+	backend := profile.BackendEnv()
+	return slices.Contains(backend, k) ||
+		slices.Contains(backend, upper) ||
+		slices.Contains(profile.SessionProxyEnv(), k) ||
+		slices.Contains(profile.TicketBudgetEnv(), k)
 }
 
 func bridgeRefusal(dir, name string) string {
@@ -108,7 +109,7 @@ func (flow *adapterSession) providerStart(name string) bool {
 		return false
 	}
 	flow.env.logInit()
-	b, err := gatewayd.AcquireBridge(flow.env.dir, filepath.Join(flow.env.libexec, "ccmorph-core"), logOrNull(flow.env), name, os.Stderr)
+	b, err := gatewayd.AcquireBridge(flow.env.dir, filepath.Join(flow.env.libexec, "ccmorph-core"), Version, logOrNull(flow.env), name, os.Stderr)
 	if err != nil && !errors.Is(err, bridge.ErrBridgeNotStarted) {
 		flow.env.err(err.Error())
 	}

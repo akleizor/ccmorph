@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -89,7 +88,7 @@ func loadProfileTargetMeta(dir, profiles, word string, stamp ConfStamp) (*Cached
 		return nil, err
 	}
 	tiers := map[string]string{}
-	for _, tier := range modelid.TierWords {
+	for _, tier := range modelid.TierWords() {
 		if v, ok := envGet(env, modelid.TierEnvKey(tier)); ok && v != "" {
 			tiers[tier] = v
 		}
@@ -157,7 +156,7 @@ func prepareGatewayTarget(env []string, t agentproxy.Target, word string) (agent
 func ClaudeAuthCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "claude", append([]string{"auth"}, args...)...)
 	env := os.Environ()
-	for _, k := range append(slices.Clone(profile.BackendEnv), "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
+	for _, k := range append(profile.BackendEnv(), "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
 		env = envDrop(env, k)
 	}
 	cmd.Env = append(env, "CLAUDE_CONFIG_DIR="+dir)
@@ -181,7 +180,7 @@ func SubToken(dir string, read func(string) (string, string, error), auth func(c
 
 // AcquireBridge starts or joins a provider bridge using the core executable at core.
 // The caller owns releasing the returned bridge with the profile auth directory.
-func AcquireBridge(dir, core, logPath, name string, errw io.Writer) (*bridge.SharedBridge, error) {
+func AcquireBridge(dir, core, coreVersion, logPath, name string, errw io.Writer) (*bridge.SharedBridge, error) {
 	bin, why := bridge.BridgeDriverForConf(filepath.Join(dir, name+".conf")).CheckPrereq(dir, name)
 	if why != "" {
 		return nil, errors.New(why)
@@ -210,7 +209,7 @@ func AcquireBridge(dir, core, logPath, name string, errw io.Writer) (*bridge.Sha
 		}
 		return pid, port, key, tmp, true
 	}
-	b, ok, err := bridge.AcquireBridge(root, name, start)
+	b, ok, err := bridge.AcquireBridge(root, name, coreVersion, start)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +221,7 @@ func AcquireBridge(dir, core, logPath, name string, errw io.Writer) (*bridge.Sha
 
 // resolveNonGatewayTarget resolves subscription, token, and provider targets.
 // The caller owns releasing any returned provider bridge.
-func resolveNonGatewayTarget(typ string, env []string, t agentproxy.Target, dir, profiles, core, logPath, word string, authCmd func(context.Context, string, ...string) *exec.Cmd) (agentproxy.Target, *bridge.SharedBridge, string, error) {
+func resolveNonGatewayTarget(typ string, env []string, t agentproxy.Target, dir, profiles, core, coreVersion, logPath, word string, authCmd func(context.Context, string, ...string) *exec.Cmd) (agentproxy.Target, *bridge.SharedBridge, string, error) {
 	switch typ {
 	case "sub":
 		tok, err := SubToken(filepath.Join(profiles, word), quota.SubscriptionToken, authCmd)
@@ -237,7 +236,7 @@ func resolveNonGatewayTarget(typ string, env []string, t agentproxy.Target, dir,
 		}
 		return t, nil, "", nil
 	case "provider":
-		b, err := AcquireBridge(dir, core, logPath, word, io.Discard)
+		b, err := AcquireBridge(dir, core, coreVersion, logPath, word, io.Discard)
 		if err != nil {
 			return agentproxy.Target{}, nil, "", err
 		}

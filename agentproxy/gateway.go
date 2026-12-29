@@ -43,12 +43,13 @@ type GatewayOptions struct {
 
 // Gateway is a running multi-profile HTTP gateway.
 type Gateway struct {
-	opts   GatewayOptions
-	ln     net.Listener
-	srv    *http.Server
-	rp     *httputil.ReverseProxy
-	budget *BudgetGate
-	done   chan struct{}
+	opts            GatewayOptions
+	ln              net.Listener
+	srv             *http.Server
+	rp              *httputil.ReverseProxy
+	budget          *BudgetGate
+	done            <-chan struct{}
+	shutdownTimeout time.Duration
 }
 
 type gatewayCtxKey struct{}
@@ -94,7 +95,8 @@ func StartGateway(o GatewayOptions) (*Gateway, error) {
 	if budget == nil && o.ConfDir != "" {
 		budget = NewBudgetGate(o.ConfDir)
 	}
-	g := &Gateway{opts: o, ln: ln, budget: budget, done: make(chan struct{})}
+	done := make(chan struct{})
+	g := &Gateway{opts: o, ln: ln, budget: budget, done: done, shutdownTimeout: 5 * time.Second}
 	tr := proxyTransport(o.Upstream, o.TLS)
 	g.rp = &httputil.ReverseProxy{
 		Transport:     tr,
@@ -118,7 +120,7 @@ func StartGateway(o GatewayOptions) (*Gateway, error) {
 	}
 	g.srv = &http.Server{Handler: http.HandlerFunc(g.serveHTTP), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
-		defer close(g.done)
+		defer close(done)
 		if err := g.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			g.opts.Logf("gateway: serve failed: %v", err)
 		}
@@ -131,7 +133,7 @@ func (g *Gateway) Addr() string { return g.ln.Addr().String() }
 
 // Close gracefully stops the gateway server.
 func (g *Gateway) Close() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), g.shutdownTimeout)
 	defer cancel()
 	err := g.srv.Shutdown(ctx)
 	if err != nil {

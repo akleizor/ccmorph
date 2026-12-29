@@ -106,7 +106,8 @@ sys.exit(0)
 # itself: HTTPServer.server_bind resolves 127.0.0.1 with getfqdn, a lookup that
 # stalls past the bridge's 30s readiness budget on a macOS runner with no DNS.
 CLIPROXYAPI = r'''#!/usr/bin/env python3
-import http.server, json, re, socketserver, sys
+import http.server, json, os, re, socketserver, sys
+from pathlib import Path
 ''' + FAKE_SERVER_NO_DNS + r'''
 socketserver.TCPServer.request_queue_size = 128
 port = int(re.search(r"port: (\d+)", open(sys.argv[2]).read()).group(1))
@@ -120,7 +121,9 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
     def log_message(self, *a):
         pass
-http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+server = http.server.HTTPServer(("127.0.0.1", port), H)
+Path.home().joinpath("bridge.pid").write_text(str(os.getpid()))
+server.serve_forever()
 '''
 
 
@@ -218,6 +221,11 @@ class Box:
         line = [l for l in self.log().splitlines() if l.startswith("STOP=")]
         return json.loads(line[-1][len("STOP="):]) if line else []
 
+    def assert_bridge_gone(self):
+        pid = int((self.home / "bridge.pid").read_text())
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
     def rows(self):
         if not self.usage.exists():
             return []
@@ -244,6 +252,8 @@ def one_turn(tmp_path, profile, conf):
 ])
 def test_one_turn_writes_one_row_with_profile_model_tokens_and_cost(tmp_path, profile, conf, pricing):
     box = one_turn(tmp_path, profile, conf)
+    if profile == "codex":
+        box.assert_bridge_gone()
     files = box.wait_rows(1)
     assert len(files) == 1, [f.read_text() for f in files]
     row = json.loads(files[0].read_text())
@@ -324,6 +334,7 @@ def test_the_session_keeps_its_own_network_path(tmp_path):
 @provider_only
 def test_a_provider_session_still_reaches_its_bridge(tmp_path):
     box = one_turn(tmp_path, "codex", "type=provider\nprovider=codex\n")
+    box.assert_bridge_gone()
     assert "ANTHROPIC_BASE_URL=http://127.0.0.1:" in box.log(), box.log()
     assert "HTTPS_PROXY=<unset>" in box.log(), box.log()
     assert len(box.wait_rows(1)) == 1

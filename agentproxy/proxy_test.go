@@ -1,6 +1,7 @@
 package agentproxy
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/tls"
 	"crypto/x509"
@@ -1019,5 +1020,123 @@ func TestOriginRetryRefreshesRoutedLoopbackSubagentTarget(t *testing.T) {
 	}
 	if up2Hits.Load() != 1 {
 		t.Fatalf("up2 hits = %d, want 1", up2Hits.Load())
+	}
+}
+
+func TestProxyCloseStopsKeptAliveCONNECT(t *testing.T) {
+	p, client, _, _, _ := harness(t)
+	addr := net.JoinHostPort("127.0.0.1", itoa(p.Port()))
+	raw, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if err := raw.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintf(raw, "CONNECT %[1]s:443 HTTP/1.1\r\nHost: %[1]s:443\r\n\r\n", anthropicHost); err != nil {
+		t.Fatal(err)
+	}
+	connectResp, err := http.ReadResponse(bufio.NewReader(raw), &http.Request{Method: http.MethodConnect})
+	if err != nil || connectResp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response = %v, %v", connectResp, err)
+	}
+	cfg := client.Transport.(*http.Transport).TLSClientConfig.Clone()
+	cfg.ServerName = anthropicHost
+	tunnel := tls.Client(raw, cfg)
+	reader := bufio.NewReader(tunnel)
+	request := func() (*http.Response, error) {
+		if _, err := fmt.Fprintf(tunnel, "GET /test HTTP/1.1\r\nHost: %s\r\n\r\n", anthropicHost); err != nil {
+			return nil, err
+		}
+		return http.ReadResponse(reader, nil)
+	}
+	resp, err := request()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || resp.Close || !strings.Contains(string(body), "message_stop") {
+		t.Fatalf("first request did not leave an open tunnel: status=%d close=%t body=%q err=%v", resp.StatusCode, resp.Close, body, err)
+	}
+	p.Close()
+	if err := raw.SetDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = request()
+	if err == nil {
+		resp.Body.Close()
+		t.Fatalf("closed proxy served another request: %s", resp.Status)
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		t.Fatalf("tunnel remained open after Close: %v", err)
+	}
+}
+
+func TestProxyCloseBoundsHungHandler(t *testing.T) {
+	srv, ln, _, resp := hungProxyServer(t)
+	p := &Proxy{srv: srv, ln: ln, shutdownTimeout: 50 * time.Millisecond}
+	assertHungProxyShutdown(t, resp, func() error {
+		p.Close()
+		return nil
+	}, nil)
+}
+
+func hungProxyServer(t *testing.T) (*http.Server, net.Listener, <-chan struct{}, *http.Response) {
+	t.Helper()
+	release := make(chan struct{})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-release
+	})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		close(release)
+		_ = srv.Close()
+		<-done
+	})
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://" + ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return srv, ln, done, resp
+}
+
+func assertHungProxyShutdown(t *testing.T, resp *http.Response, closeServer func() error, want error) {
+	t.Helper()
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- closeServer() }()
+	deadline := time.NewTimer(250 * time.Millisecond)
+	defer deadline.Stop()
+	select {
+	case err := <-shutdown:
+		if !errors.Is(err, want) {
+			t.Fatalf("shutdown error = %v, want %v", err, want)
+		}
+	case <-deadline.C:
+		t.Fatal("shutdown blocked on the hung handler")
+	}
+	read := make(chan error, 1)
+	go func() { _, err := io.ReadAll(resp.Body); read <- err }()
+	select {
+	case err := <-read:
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("active connection read error = %v, want unexpected EOF", err)
+		}
+	case <-deadline.C:
+		t.Fatal("shutdown returned without force-closing the active connection")
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -37,7 +38,6 @@ const testCoreVersion = "0.6.72-test"
 var testStateRoot string
 
 func TestMain(m *testing.M) {
-	bridge.SetCoreVersion(testCoreVersion)
 	if lib, err := filepath.Abs("../../lib"); err == nil {
 		os.Setenv("CCMORPH_LIB_DIR", lib)
 	}
@@ -78,11 +78,11 @@ func TestDaemonSharesInstanceAcrossLeasesAndTracksOnlySessions(t *testing.T) {
 	}
 	defer ds.Close()
 
-	l1, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 11111, io.Discard)
+	l1, ok := daemonclient.AcquireDaemonLease("", "", state,profiles, "gw", "m1", "session", 11111, io.Discard)
 	if !ok || l1.Port != "41234" {
 		t.Fatalf("session lease failed: ok=%v port=%q", ok, l1.Port)
 	}
-	l2, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m2", "subagent", 22222, io.Discard)
+	l2, ok := daemonclient.AcquireDaemonLease("", "", state,profiles, "gw", "m2", "subagent", 22222, io.Discard)
 	if !ok || l2.Port != "41234" {
 		t.Fatalf("subagent lease failed: ok=%v port=%q", ok, l2.Port)
 	}
@@ -137,7 +137,7 @@ func TestDaemonConfChangeStartsFreshInstanceAndDrainsOld(t *testing.T) {
 	}
 	defer ds.Close()
 
-	l1, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 101, io.Discard)
+	l1, ok := daemonclient.AcquireDaemonLease("", "", state,profiles, "gw", "m1", "session", 101, io.Discard)
 	if !ok || l1.Port != "42001" {
 		t.Fatalf("l1 = ok:%v port:%q", ok, l1.Port)
 	}
@@ -148,7 +148,7 @@ func TestDaemonConfChangeStartsFreshInstanceAndDrainsOld(t *testing.T) {
 	future := time.Now().Add(2 * time.Second)
 	_ = os.Chtimes(conf, future, future)
 
-	l2, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 102, io.Discard)
+	l2, ok := daemonclient.AcquireDaemonLease("", "", state,profiles, "gw", "m1", "session", 102, io.Discard)
 	if !ok || l2.Port != "42002" {
 		t.Fatalf("l2 after conf change = ok:%v port:%q, want 42002", ok, l2.Port)
 	}
@@ -170,7 +170,7 @@ func TestDaemonDrainHandsOverSocketWhileKeepingActiveLease(t *testing.T) {
 	}
 	defer ds1.Close()
 
-	l1, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 301, io.Discard)
+	l1, ok := daemonclient.AcquireDaemonLease("", "", state,profiles, "gw", "m1", "session", 301, io.Discard)
 	if !ok || l1.Port != "43001" {
 		t.Fatalf("l1 = ok:%v port:%q", ok, l1.Port)
 	}
@@ -193,7 +193,7 @@ func TestDaemonDrainHandsOverSocketWhileKeepingActiveLease(t *testing.T) {
 	}
 	defer ds2.Close()
 
-	l2, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 302, io.Discard)
+	l2, ok := daemonclient.AcquireDaemonLease("", "", state,profiles, "gw", "m1", "session", 302, io.Discard)
 	if !ok || l2.Port != "43002" {
 		t.Fatalf("l2 on ds2 = ok:%v port:%q, want 43002", ok, l2.Port)
 	}
@@ -232,7 +232,7 @@ func TestDaemonHandoverDoesNotUnlinkReplacementSocket(t *testing.T) {
 			var l1 *daemonclient.DaemonLease
 			if action == "drain" {
 				var ok bool
-				l1, ok = daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 301, io.Discard)
+				l1, ok = daemonclient.AcquireDaemonLease("", "", state,profiles, "gw", "m1", "session", 301, io.Discard)
 				if !ok || l1.Port != "43001" {
 					t.Fatalf("l1 = ok:%v port:%q", ok, l1.Port)
 				}
@@ -264,7 +264,7 @@ func TestDaemonHandoverDoesNotUnlinkReplacementSocket(t *testing.T) {
 			if _, err := daemonclient.ProbeDaemonHealth(ds2.control.sockPath); err != nil {
 				t.Fatalf("replacement daemon unhealthy after old %s: %v", action, err)
 			}
-			l2, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 302, io.Discard)
+			l2, ok := daemonclient.AcquireDaemonLease("", "", state,profiles, "gw", "m1", "session", 302, io.Discard)
 			if !ok || l2.Port != "43002" {
 				t.Fatalf("l2 on ds2 after old %s = ok:%v port:%q, want 43002", action, ok, l2.Port)
 			}
@@ -300,7 +300,7 @@ func TestDaemonAutoIdleExitsWhenZeroLeases(t *testing.T) {
 	}
 	defer ds.Close()
 
-	lease, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "m1", "session", 401, io.Discard)
+	lease, ok := daemonclient.AcquireDaemonLease("", "", state,profiles, "gw", "m1", "session", 401, io.Discard)
 	if !ok {
 		t.Fatal("AcquireDaemonLease failed")
 	}
@@ -341,7 +341,7 @@ func TestServeGatewayRoutesTranslatedProfileInProcessAndExposesDaemonSocket(t *t
 	stopCh := make(chan struct{})
 	done := make(chan int, 1)
 	go func() {
-		done <- ServeIO(state, profiles, filepath.Join(t.TempDir(), "ccmorph-core"), []string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
+		done <- ServeIO(state, profiles, filepath.Join(t.TempDir(), "ccmorph-core"), testCoreVersion, []string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
 		pw.Close()
 	}()
 	defer func() {
@@ -499,7 +499,7 @@ func TestDaemonTurnKeepsUsageRowsOutOfHomeState(t *testing.T) {
 	stopCh := make(chan struct{})
 	done := make(chan int, 1)
 	go func() {
-		done <- ServeIO(state, profiles, filepath.Join(t.TempDir(), "ccmorph-core"), []string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
+		done <- ServeIO(state, profiles, filepath.Join(t.TempDir(), "ccmorph-core"), testCoreVersion, []string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
 		pw.Close()
 	}()
 	defer func() {
@@ -554,7 +554,7 @@ func TestDaemonHealthReportsBinaryIdentityAndOutdated(t *testing.T) {
 	profiles := filepath.Join(state, "profiles")
 	_ = os.MkdirAll(profiles, 0o700)
 
-	ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles})
+	ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, CoreVersion: testCoreVersion})
 	defer ds.Close()
 
 	health := func() map[string]any {
@@ -569,8 +569,8 @@ func TestDaemonHealthReportsBinaryIdentityAndOutdated(t *testing.T) {
 	}
 
 	body := health()
-	if got, _ := body["binary"].(string); got != bridge.CurrentCoreIdentity() {
-		t.Fatalf("health binary = %q, want current core identity %q", got, bridge.CurrentCoreIdentity())
+	if got, _ := body["binary"].(string); got != bridge.CurrentCoreIdentity(testCoreVersion) {
+		t.Fatalf("health binary = %q, want current core identity %q", got, bridge.CurrentCoreIdentity(testCoreVersion))
 	}
 	if got, _ := body["version"].(string); got != testCoreVersion {
 		t.Fatalf("health version = %q, want %q", got, testCoreVersion)
@@ -670,6 +670,111 @@ func TestDaemonHealthRetriesFailedVersionProbe(t *testing.T) {
 	}
 }
 
+func TestDaemonHealthAndStartControlWithHungVersionProbe(t *testing.T) {
+	const responseBudget = 1500 * time.Millisecond
+	state := t.TempDir()
+	owner := NewServer(ServerConfig{StateDir: state, Supervised: true})
+	owner.control.binPath = writeGatewayConf(t, state, "core", "stub")
+	blocked := make(chan struct{})
+	var probes atomic.Int32
+	owner.control.versionProbe = func(string) string {
+		probes.Add(1)
+		<-blocked
+		return ""
+	}
+	t.Cleanup(owner.Close)
+	t.Cleanup(func() { close(blocked) })
+	if err := owner.StartControl(); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	h, err := daemonclient.ProbeDaemonHealth(owner.control.sockPath)
+	if err != nil || !h.Supervised || time.Since(start) >= responseBudget {
+		t.Fatalf("/health after %s = %+v, %v; want 200 before %s", time.Since(start), h, err, responseBudget)
+	}
+	newcomer := NewServer(ServerConfig{StateDir: state, Supervised: true})
+	t.Cleanup(newcomer.Close)
+	if err := newcomer.StartControl(); err != nil {
+		t.Fatalf("StartControl could not recognize the live owner: %v", err)
+	}
+	if got := probes.Load(); got != 1 {
+		t.Fatalf("health calls started %d probes for the same hung executable; want one", got)
+	}
+}
+
+func TestDaemonDrainKeepsRoutedTokenStream(t *testing.T) {
+	const first, last = "first\n", "last\n"
+	finish := make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, first)
+		w.(http.Flusher).Flush()
+		<-finish
+		_, _ = io.WriteString(w, last)
+	}))
+	defer upstream.Close()
+
+	state := t.TempDir()
+	writeGatewayConf(t, state, "tok", "type=token\ntoken=test-token\n")
+	base, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds := NewServer(ServerConfig{StateDir: state, AnthropicBase: base, Supervised: true})
+	defer ds.Close()
+	if err := ds.StartControl(); err != nil {
+		t.Fatal(err)
+	}
+	gw, err := agentproxy.StartGateway(agentproxy.GatewayOptions{
+		Listen: "127.0.0.1:0", AllowUnauthenticated: true, Resolve: ds.resolveTarget,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	defer release()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://" + gw.Addr() + "/p/tok/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	part := make([]byte, len(first))
+	if _, err := io.ReadFull(resp.Body, part); err != nil || string(part) != first || resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream start = %d %q, %v", resp.StatusCode, part, err)
+	}
+	h, err := daemonclient.ProbeDaemonHealth(ds.control.sockPath)
+	if err != nil || h.Leases != 0 {
+		t.Fatalf("health = %+v, %v; want no adapter leases", h, err)
+	}
+	if err := daemonclient.SendDaemonDrain(ds.control.sockPath); err != nil {
+		t.Fatal(err)
+	}
+	daemonclient.WaitSocketGone(ds.control.sockPath, time.Second)
+	// Take the same lock as Drain so the check cannot beat its decision
+	// to shut down after it unlinks the socket.
+	ds.mu.Lock()
+	draining, closed := ds.control.draining, ds.control.closed
+	ds.mu.Unlock()
+	if !draining || closed {
+		t.Fatalf("active stream: draining=%t, closing=%t; want draining without closing", draining, closed)
+	}
+
+	release()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || string(body) != last {
+		t.Fatalf("stream tail = %q, %v; want %q", body, err, last)
+	}
+	select {
+	case <-ds.Done():
+	case <-time.After(time.Second):
+		t.Fatal("daemon did not exit after the final routed stream completed")
+	}
+}
+
 func TestDaemonHelperProcess(t *testing.T) {
 	if os.Getenv("CCMORPH_TEST_DAEMON_HELPER") != "1" {
 		return
@@ -728,7 +833,7 @@ func TestAutoDaemonWithNoLeaseExits(t *testing.T) {
 		}
 		defer ds.Close()
 
-		lease, ok := daemonclient.AcquireDaemonLease("", state, profiles, "missing-prof", "m1", "session", 701, io.Discard)
+		lease, ok := daemonclient.AcquireDaemonLease("", "", state,profiles, "missing-prof", "m1", "session", 701, io.Discard)
 		if ok {
 			lease.Close()
 			t.Fatal("expected missing profile lease acquire to fail")
@@ -882,7 +987,7 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 		if err := os.WriteFile(helperCore, []byte(wrapper), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		binID := bridge.BinaryIdentity(helperCore)
+		binID := bridge.BinaryIdentity(helperCore, testCoreVersion)
 		t.Setenv("CCMORPH_TEST_DAEMON_HELPER", "1")
 		t.Setenv("CCMORPH_TEST_DAEMON_BIN_ID", binID)
 		t.Cleanup(func() {
@@ -908,7 +1013,7 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 				defer wg.Done()
 				time.Sleep(time.Duration(idx*8) * time.Millisecond)
 				var errBuf bytes.Buffer
-				lease, ok := daemonclient.AcquireDaemonLease(helperCore, state, profiles, "gw", "m1", "session", 900+idx, &errBuf)
+				lease, ok := daemonclient.AcquireDaemonLease(helperCore, testCoreVersion, state, profiles, "gw", "m1", "session", 900+idx, &errBuf)
 				if !ok {
 					errCh <- fmt.Sprintf("worker %d AcquireDaemonLease failed: %q", idx, errBuf.String())
 					return
@@ -1355,7 +1460,7 @@ func TestDaemonHandlersValidationAndEvict(t *testing.T) {
 		t.Fatal("expected invalid profile name error")
 	}
 	// Refusal error surfaces refused=true in /lease NDJSON.
-	lease, ok := daemonclient.AcquireDaemonLease("", state, profiles, "gw", "refused-model", "session", 555, io.Discard)
+	lease, ok := daemonclient.AcquireDaemonLease("", "", state,profiles, "gw", "refused-model", "session", 555, io.Discard)
 	if ok || !lease.Refused {
 		t.Fatalf("expected refused lease, got ok=%v refused=%v", ok, lease.Refused)
 	}
@@ -1366,13 +1471,13 @@ func TestDaemonHandlersValidationAndEvict(t *testing.T) {
 }
 
 func TestRunDaemonFlagErrorAndIdleExit(t *testing.T) {
-	if rc := RunDaemon([]string{"--no-such-flag"}); rc != 2 {
+	if rc := RunDaemon([]string{"--no-such-flag"}, testCoreVersion); rc != 2 {
 		t.Fatalf("RunDaemon bad flag rc=%d, want 2", rc)
 	}
 	state := t.TempDir()
 	done := make(chan int, 1)
 	go func() {
-		done <- RunDaemon([]string{"--state-dir", state, "--idle-seconds", "1"})
+		done <- RunDaemon([]string{"--state-dir", state, "--idle-seconds", "1"}, testCoreVersion)
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	sockPath := daemonclient.DaemonSocketPath(state)
@@ -1456,10 +1561,10 @@ func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
 	}
 
 	// ResolveNonGatewayTarget error cases & provider bridge path
-	if _, _, _, err := resolveNonGatewayTarget("token", nil, agentproxy.Target{}, "", "", "", "", "p", nil); err == nil {
+	if _, _, _, err := resolveNonGatewayTarget("token", nil, agentproxy.Target{}, "", "", "", "", "", "p", nil); err == nil {
 		t.Fatal("expected missing OAuth token error")
 	}
-	if _, _, _, err := resolveNonGatewayTarget("unknown", nil, agentproxy.Target{}, "", "", "", "", "p", nil); err == nil {
+	if _, _, _, err := resolveNonGatewayTarget("unknown", nil, agentproxy.Target{}, "", "", "", "", "", "p", nil); err == nil {
 		t.Fatal("expected unsupported type error")
 	}
 

@@ -46,7 +46,7 @@ type bridgeLifecycle struct {
 	matchesArgv        func([]string) bool
 	ownsArgv           func([]string, string) bool
 	namesDir           func(string, string) bool
-	stale              func(argv []string, port, tmp, confPath, coreID string, hasCoreID, held bool) bool
+	stale              func(argv []string, port, tmp, confPath, coreID, coreVersion string, hasCoreID, held bool) bool
 	replaceBeforeStart bool
 }
 
@@ -228,12 +228,12 @@ func (d BridgeDriver) answers(port, key string) (answered bool, coreID string, h
 	return probeBridge(port, key), "", false
 }
 
-func staleDriver(argv []string, argvOK bool, port, tmp, confPath, coreID string, hasCoreID, held bool) (BridgeDriver, bool) {
+func staleDriver(argv []string, argvOK bool, port, tmp, confPath, coreID, coreVersion string, hasCoreID, held bool) (BridgeDriver, bool) {
 	if !argvOK || tmp == "" {
 		return BridgeDriver{}, false
 	}
 	d := driverForArgvIn(filepath.Dir(confPath), argv)
-	return d, d.stale != nil && !(held && d.replaceBeforeStart) && d.ownsArgv(argv, tmp) && d.stale(argv, port, tmp, confPath, coreID, hasCoreID, held)
+	return d, d.stale != nil && !(held && d.replaceBeforeStart) && d.ownsArgv(argv, tmp) && d.stale(argv, port, tmp, confPath, coreID, coreVersion, hasCoreID, held)
 }
 
 // probeAgyCore reads a live agy-serve bridge's /health response and binary
@@ -245,8 +245,8 @@ var probeAgyCore = probeHealth
 // model a binary upgrade without replacing the test binary on disk.
 var selfCoreID = CurrentCoreIdentity
 
-func staleCoreBridge(argv []string, port, tmp, _, coreID string, hasCoreID, held bool) bool {
-	want := selfCoreID()
+func staleCoreBridge(argv []string, port, tmp, _, coreID, coreVersion string, hasCoreID, held bool) bool {
+	want := selfCoreID(coreVersion)
 	if want == "" {
 		return false
 	}
@@ -283,7 +283,7 @@ func staleIdentity(executable, tmp, got, want string, held bool) bool {
 	return false
 }
 
-func staleProxy(_ []string, _, tmp, confPath, _ string, _, _ bool) bool {
+func staleProxy(_ []string, _, tmp, confPath, _, _ string, _, _ bool) bool {
 	raw, err := os.ReadFile(filepath.Join(tmp, "config.yaml"))
 	if err != nil {
 		return false

@@ -187,7 +187,7 @@ func validateStoreSave(a StoreArgs, s *storeState) error {
 		if name == "model" && !ModelIDShape(value) {
 			return refuse("model must be a nonempty model id, not a flag or picker token")
 		}
-		if name == "effort" && !slices.Contains(profile.Efforts, value) {
+		if name == "effort" && !slices.Contains(profile.Efforts(), value) {
 			return refuse("effort must be %s", profile.EffortList())
 		}
 		defaults.Set(name, value)

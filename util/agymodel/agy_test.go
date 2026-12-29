@@ -141,7 +141,7 @@ func TestAgyChildEnvFilterCredentialsAndClaudeState(t *testing.T) {
 		"AGENT_DISPATCH_JOB=job-1",
 		"STRIPE_TOKEN=sk_live_nope",
 	}
-	for _, k := range profile.BackendEnv {
+	for _, k := range profile.BackendEnv() {
 		parent = append(parent, k+"=sensitive-"+k)
 	}
 
@@ -172,7 +172,7 @@ func TestAgyChildEnvFilterCredentialsAndClaudeState(t *testing.T) {
 			"CCMORPH_AGY_KEY", "CCMORPH_OTHER",
 			"CLAUDECODE", "CLAUDE_CODE_SIMPLE", "AGENT_DISPATCH_JOB", "STRIPE_TOKEN",
 		},
-		profile.BackendEnv...,
+		profile.BackendEnv()...,
 	) {
 		if _, exists := child[banned]; exists {
 			t.Errorf("AgyChildEnv leaked %s", banned)

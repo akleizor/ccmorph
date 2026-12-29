@@ -22,7 +22,7 @@ func TrimWindowMarker(value string) string {
 // non-empty in base, stripping any trailing window marker.
 func PinnedTiers(base map[string]string) map[string]string {
 	out := make(map[string]string)
-	for _, tier := range modelid.TierWords {
+	for _, tier := range modelid.TierWords() {
 		if v := base[modelid.TierEnvKey(tier)]; v != "" {
 			out[tier] = TrimWindowMarker(v)
 		}

@@ -880,7 +880,7 @@ func TestMaterializeStripsProxyEnvFromCanonicalAndProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	env, _ := doc["env"].(map[string]any)
-	for _, banned := range profile.SessionProxyEnv {
+	for _, banned := range profile.SessionProxyEnv() {
 		if _, ok := env[banned]; ok {
 			t.Fatalf("projected settings.json must not carry %s (would override launch/edge process env): %v", banned, env)
 		}

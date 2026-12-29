@@ -231,7 +231,7 @@ func (flow *verbCLI) discoverSessions() SessionsReport {
 			PID:      h.PID,
 			Version:  h.Version,
 			Binary:   h.Binary,
-			Outdated: daemonBinaryOutdated(h, bridge.CurrentCoreIdentity()),
+			Outdated: daemonBinaryOutdated(h, bridge.CurrentCoreIdentity(Version)),
 		}
 	}
 	table := ops.ProcessTable()

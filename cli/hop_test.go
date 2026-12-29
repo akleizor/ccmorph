@@ -528,7 +528,7 @@ func TestHopCheckAsksClaudeAuthStatusForAnAccountTarget(t *testing.T) {
 				t.Cleanup(func() { authStatusDeadline = old })
 			}
 			state, profiles := gatewayProfile(t, "subacct", "type=sub\nemail=a@b.c")
-			l := &launcher{dir: state, profileDirs: profiles, env: envCfg{backend: profile.BackendEnv}}
+			l := &launcher{dir: state, profileDirs: profiles, env: envCfg{backend: profile.BackendEnv()}}
 			passed, out := hopGateRun(t, l, "subacct")
 			if passed != c.wantPass {
 				t.Fatalf("hop check passed=%v, want %v:\n%s", passed, c.wantPass, out)
@@ -581,7 +581,7 @@ func TestHopChild(t *testing.T) {
 	l := &launcher{
 		dir:         os.Getenv("CCMORPH_TEST_HOP_STATE"),
 		profileDirs: os.Getenv("CCMORPH_TEST_HOP_PROFILES"),
-		env:         envCfg{backend: profile.BackendEnv},
+		env:         envCfg{backend: profile.BackendEnv()},
 	}
 	os.Exit(l.runner().hop(strings.Fields(os.Getenv("CCMORPH_TEST_HOP_ARGS"))))
 }

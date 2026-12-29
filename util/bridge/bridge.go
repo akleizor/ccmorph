@@ -22,7 +22,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -185,25 +184,14 @@ const CoreIdentityHeader = "X-Ccmorph-Core"
 // DevelopmentVersion is used by unversioned builds of the core tooling.
 const DevelopmentVersion = "0.0.0"
 
-var coreVersionVal atomic.Value
-
-// SetCoreVersion records the compiled-in release version (e.g. "0.6.22") so
-// CoreIdentity values carry a strict upgrade order across releases.
-func SetCoreVersion(v string) {
-	coreVersionVal.Store(strings.TrimSpace(v))
-}
-
-func currentCoreVersion() string {
-	if v, ok := coreVersionVal.Load().(string); ok && v != "" {
+func normalizeCoreVersion(version string) string {
+	if v := strings.TrimSpace(version); v != "" {
 		return v
 	}
 	return DevelopmentVersion
 }
 
-// BinaryIdentity fingerprints a binary by its version, mtime, and content hash
-// (falling back to resolved path/mtime/size if unreadable) in the ordered form
-// "<version>|<mtime_ns>|<sha256_16>".
-func BinaryIdentity(path string) string {
+func binaryFingerprint(path string) string {
 	if path == "" {
 		return ""
 	}
@@ -224,26 +212,45 @@ func BinaryIdentity(path string) string {
 		fmt.Fprintf(h, "%s %d %d", path, mtime, size)
 	}
 	sum := hex.EncodeToString(h.Sum(nil)[:8])
-	return fmt.Sprintf("%s|%d|%s", currentCoreVersion(), mtime, sum)
+	return fmt.Sprintf("%d|%s", mtime, sum)
+}
+
+// BinaryIdentity fingerprints a binary by its version, mtime, and content hash
+// (falling back to resolved path/mtime/size if unreadable) in the ordered form
+// "<version>|<mtime_ns>|<sha256_16>".
+func BinaryIdentity(path, version string) string {
+	fp := binaryFingerprint(path)
+	if fp == "" {
+		return ""
+	}
+	return normalizeCoreVersion(version) + "|" + fp
 }
 
 var (
-	currentCoreIDOnce sync.Once
-	currentCoreID     string
+	currentCoreFPOnce sync.Once
+	currentCoreFP     string
 )
 
-// CurrentCoreIdentity is this running ccmorph-core process's identity, captured
-// once per process so an in-place binary overwrite after startup cannot make old
-// running code advertise the new binary's identity.
-func CurrentCoreIdentity() string {
-	currentCoreIDOnce.Do(func() {
+func currentCoreFingerprint() string {
+	currentCoreFPOnce.Do(func() {
 		exe, err := os.Executable()
 		if err != nil {
 			return
 		}
-		currentCoreID = BinaryIdentity(exe)
+		currentCoreFP = binaryFingerprint(exe)
 	})
-	return currentCoreID
+	return currentCoreFP
+}
+
+// CurrentCoreIdentity is this running ccmorph-core process's identity, captured
+// once per process so an in-place binary overwrite after startup cannot make old
+// running code advertise the new binary's identity.
+func CurrentCoreIdentity(version string) string {
+	fp := currentCoreFingerprint()
+	if fp == "" {
+		return ""
+	}
+	return normalizeCoreVersion(version) + "|" + fp
 }
 
 func parseSemver3(s string) ([3]int, bool) {
@@ -358,7 +365,8 @@ func OnDiskBinaryOutdated(runningID, path string, versionOf func(string) string)
 	if runningID == "" || path == "" {
 		return false
 	}
-	if _, _, _, ok := parseCoreIdentity(runningID); !ok {
+	rv, _, _, ok := parseCoreIdentity(runningID)
+	if !ok {
 		return false
 	}
 	if real, err := filepath.EvalSymlinks(path); err == nil && real != "" {
@@ -377,7 +385,8 @@ func OnDiskBinaryOutdated(runningID, path string, versionOf func(string) string)
 			return IsCoreIdentityOlder(runningID, fileID)
 		}
 	}
-	return IsCoreIdentityOlder(runningID, BinaryIdentity(path))
+	runningVersion := fmt.Sprintf("%d.%d.%d", rv[0], rv[1], rv[2])
+	return IsCoreIdentityOlder(runningID, BinaryIdentity(path, runningVersion))
 }
 
 func probeHealth(port string) (coreID string, ok bool) {
@@ -583,10 +592,7 @@ var (
 	antigravityRewriteREs  []compiledAntigravityRewrite
 )
 
-// SanitizeAntigravityText rewrites the known client identity and boilerplate
-// lines from antigravityRewrites in place so forwarding a client's system
-// prompt through an Antigravity backend does not trigger upstream 429s.
-func SanitizeAntigravityText(s string) string {
+func compiledAntigravityRewrites() []compiledAntigravityRewrite {
 	antigravityRewriteOnce.Do(func() {
 		antigravityRewriteREs = make([]compiledAntigravityRewrite, 0, len(antigravityRewrites))
 		for _, r := range antigravityRewrites {
@@ -596,7 +602,14 @@ func SanitizeAntigravityText(s string) string {
 			})
 		}
 	})
-	for _, r := range antigravityRewriteREs {
+	return antigravityRewriteREs
+}
+
+// SanitizeAntigravityText rewrites the known client identity and boilerplate
+// lines from antigravityRewrites in place so forwarding a client's system
+// prompt through an Antigravity backend does not trigger upstream 429s.
+func SanitizeAntigravityText(s string) string {
+	for _, r := range compiledAntigravityRewrites() {
 		s = r.re.ReplaceAllString(s, r.replacement)
 	}
 	return s

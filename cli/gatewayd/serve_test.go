@@ -209,7 +209,7 @@ func TestServeExitsWhenDaemonDone(t *testing.T) {
 	stopCh := make(chan struct{})
 	done := make(chan int, 1)
 	go func() {
-		done <- ServeIO(state, profiles, filepath.Join(t.TempDir(), "ccmorph-core"), []string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
+		done <- ServeIO(state, profiles, filepath.Join(t.TempDir(), "ccmorph-core"), testCoreVersion, []string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
 		pw.Close()
 	}()
 
@@ -269,7 +269,7 @@ func TestServeArgValidationAndParentWatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
-			rc := ServeIO(state, profiles, "", tc.args, &stdout, &stderr, nil)
+			rc := ServeIO(state, profiles, "", testCoreVersion, tc.args, &stdout, &stderr, nil)
 			if rc != tc.want || !strings.Contains(stderr.String(), tc.msg) {
 				t.Fatalf("rc=%d stderr=%q, want rc=%d containing %q", rc, stderr.String(), tc.want, tc.msg)
 			}
@@ -286,7 +286,7 @@ func TestServeArgValidationAndParentWatch(t *testing.T) {
 	var stderr bytes.Buffer
 	done := make(chan int, 1)
 	go func() {
-		done <- ServeIO(t.TempDir(), t.TempDir(), "", []string{
+		done <- ServeIO(t.TempDir(), t.TempDir(), "", testCoreVersion, []string{
 			"--listen", "127.0.0.1:0", "--no-auth", "--profiles", "gw, ,other", "--parent-pid", strconv.Itoa(parentPID),
 		}, pw, &stderr, nil)
 		pw.Close()

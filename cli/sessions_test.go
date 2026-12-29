@@ -367,7 +367,7 @@ func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
 
 	// A current daemon: version and binary shown, no outdated marker.
 	withProbeDaemon(t, daemonclient.DaemonHealth{
-		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(),
+		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(Version),
 	}, nil)
 	report := read()
 	if !report.Daemon.Running {
@@ -376,8 +376,8 @@ func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
 	if report.Daemon.Version != Version {
 		t.Errorf("daemon version = %q, want %q", report.Daemon.Version, Version)
 	}
-	if report.Daemon.Binary != bridge.CurrentCoreIdentity() {
-		t.Errorf("daemon binary = %q, want %q", report.Daemon.Binary, bridge.CurrentCoreIdentity())
+	if report.Daemon.Binary != bridge.CurrentCoreIdentity(Version) {
+		t.Errorf("daemon binary = %q, want %q", report.Daemon.Binary, bridge.CurrentCoreIdentity(Version))
 	}
 	if report.Daemon.Outdated {
 		t.Errorf("an up-to-date daemon must not be marked outdated: %+v", report.Daemon)
@@ -396,7 +396,7 @@ func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
 	// The daemon says its own on-disk binary replaced it: outdated in both
 	// views.
 	withProbeDaemon(t, daemonclient.DaemonHealth{
-		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(), Outdated: true,
+		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(Version), Outdated: true,
 	}, nil)
 	if report = read(); !report.Daemon.Outdated {
 		t.Errorf("stale daemon must be outdated in --json: %+v", report.Daemon)
@@ -409,7 +409,7 @@ func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
 	// An identity strictly older than this command (Cellar-style upgrade at a
 	// new path) is outdated too, even without the daemon's own flag.
 	withProbeDaemon(t, daemonclient.DaemonHealth{
-		PID: 4242, Version: Version, Binary: staleIdentity(t, bridge.CurrentCoreIdentity()),
+		PID: 4242, Version: Version, Binary: staleIdentity(t, bridge.CurrentCoreIdentity(Version)),
 	}, nil)
 	if report = read(); !report.Daemon.Outdated {
 		t.Errorf("daemon older than this command must be outdated in --json: %+v", report.Daemon)

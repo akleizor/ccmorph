@@ -896,7 +896,6 @@ func TestMain(m *testing.M) {
 			"bridge-start": bridge.NewBridgeStartVerb(adapter.GatewayHooks()),
 		}))
 	}
-	bridge.SetCoreVersion(Version)
 	// Resolve bundled manifests exactly as an installed binary does.
 	lib, err := filepath.Abs("../lib")
 	if err != nil {
@@ -2299,7 +2298,7 @@ func TestAGatewayThatRejectsTheKeyRefusesTheLaunchBeforeAnyAdapter(t *testing.T)
 			}
 			saved := os.Stderr
 			os.Stderr = w
-			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv}}
+			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv()}}
 			_, rc := l.runner().launch("gw374", false, false, tc.argv)
 			w.Close()
 			os.Stderr = saved
@@ -2423,7 +2422,7 @@ func TestALaunchThatOpensNoSessionPassesThroughADeadGateway(t *testing.T) {
 			}
 			saved := os.Stderr
 			os.Stderr = w
-			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv}}
+			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv()}}
 			_, rc := l.runner().launch("gw650", false, false, argv)
 			w.Close()
 			os.Stderr = saved
@@ -2491,7 +2490,7 @@ func TestALoneVersionStaysAPromptOffTheRunVerb(t *testing.T) {
 			}
 			savedErr := os.Stderr
 			os.Stderr = w
-			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv}}
+			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv()}}
 			_, rc := l.runner().launch(tc.name, false, tc.native, tc.argv)
 			w.Close()
 			os.Stderr = savedErr
@@ -3030,7 +3029,7 @@ func TestARunOnAGatewayThatNeverAnswersExitsTheGatewayClass(t *testing.T) {
 		}
 		saved := os.Stderr
 		os.Stderr = w
-		l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv}}
+		l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv()}}
 		_, rc := l.runner().launch("gw723", false, false, nil)
 		w.Close()
 		os.Stderr = saved

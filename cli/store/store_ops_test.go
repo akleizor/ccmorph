@@ -50,7 +50,7 @@ func (s *storeEnv) read(path string) string {
 func (s *storeEnv) run(op, key string, ch StoreChange) (out, stderr string, rc int) {
 	var errw bytes.Buffer
 	out, rc = ConfigStore(StoreArgs{Op: op, Conf: s.conf, Settings: s.settings, Key: key, Shared: s.shared,
-		Mapping: profile.MappingEnv, Change: ch}, &errw)
+		Mapping: profile.MappingEnv(), Change: ch}, &errw)
 	return out, errw.String(), rc
 }
 
@@ -108,7 +108,7 @@ func TestStoreSetWritesTheConfAndLeavesNativeAlone(t *testing.T) {
 	}
 	// Every level the conf accepts must be saveable: #264 had set refuse max
 	// while a hand-edited effort=max loaded fine.
-	for _, lvl := range profile.Efforts {
+	for _, lvl := range profile.Efforts() {
 		s.ok("set", "", StoreChange{Effort: lvl})
 		if got := s.ok("get", "effort", StoreChange{}); got != lvl+"\n" || s.read(s.settings) != native {
 			t.Fatalf("effort %s: %q", lvl, got)

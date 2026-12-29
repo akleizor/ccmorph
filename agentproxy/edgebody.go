@@ -26,7 +26,7 @@ import (
 // the tier's env key (modelid.TierEnvKey), which only covers the bare alias. The phone's
 // model picker sends the full id (claude-fable-5-1), so the proxy pins the
 // whole family.
-var claudeFamily = regexp.MustCompile(`^claude-(` + strings.Join(modelid.TierWords, "|") + `)-\d`)
+var claudeFamily = regexp.MustCompile(`^claude-(` + strings.Join(modelid.TierWords(), "|") + `)-\d`)
 
 // mappedModel is the exact-ID override a profile's model_map sends model to,
 // "" when none matches. Checked before family-tier pinning so an explicit
@@ -62,7 +62,7 @@ func routeAliases(model string, routeTiers map[string]string) []string {
 		return nil
 	}
 	var out []string
-	for _, a := range modelid.TierWords {
+	for _, a := range modelid.TierWords() {
 		if v := modelid.TrimWindowMarker(routeTiers[a]); v != "" && v == model {
 			out = append(out, a)
 		}

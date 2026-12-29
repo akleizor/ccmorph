@@ -213,7 +213,7 @@ func applyLocal(path string, errw io.Writer, mode localMode) {
 		if !v.export {
 			continue
 		}
-		isProxy := slices.Contains(profile.SessionProxyEnv, v.name)
+		isProxy := slices.Contains(profile.SessionProxyEnv(), v.name)
 		if (mode == localKeepEdgeProxy && isProxy) || (mode == localProxyOnly && !isProxy) {
 			continue
 		}

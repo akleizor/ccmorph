@@ -61,7 +61,7 @@ func hookSetup(t *testing.T, cfg Config, confs map[string]string) hookEnv {
 	t.Setenv("http_proxy", "")
 	t.Setenv(agentproxy.DirEnv, "")
 	t.Setenv(WorkerEnv, "")
-	for _, w := range modelid.TierWords {
+	for _, w := range modelid.TierWords() {
 		t.Setenv(modelid.TierEnvKey(w), "")
 	}
 

@@ -76,15 +76,17 @@ type Options struct {
 type Proxy struct {
 	Options
 
-	serveLog func(string, ...any)
-	ca       *CA
-	leafMu   sync.Mutex
-	leaf     *tls.Certificate
-	ln       net.Listener
-	srv      *http.Server
-	rp       *httputil.ReverseProxy
-	budget   *BudgetGate
-	warmDone <-chan struct{}
+	serveLog        func(string, ...any)
+	ca              *CA
+	leafMu          sync.Mutex
+	leaf            *tls.Certificate
+	ln              net.Listener
+	srv             *http.Server
+	rp              *httputil.ReverseProxy
+	budget          *BudgetGate
+	warmDone        <-chan struct{}
+	tunnels         tunnelTracker
+	shutdownTimeout time.Duration
 }
 
 // firstParty is where a decrypted api.anthropic.com request goes; a test
@@ -164,7 +166,7 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 	if budget == nil && (o.Profile != "" || o.ConfDir != "" || o.Edge != nil) {
 		budget = NewBudgetGate(o.ConfDir)
 	}
-	p := &Proxy{Options: o, serveLog: serveLog, ca: ca, leaf: leaf, ln: ln, budget: budget}
+	p := &Proxy{Options: o, serveLog: serveLog, ca: ca, leaf: leaf, ln: ln, budget: budget, shutdownTimeout: proxyShutdownTimeout}
 	p.rp = p.reverseProxy()
 	p.srv = &http.Server{Handler: p, ReadHeaderTimeout: 30 * time.Second}
 	go serveProxyHTTP(p.srv, ln, serveLog)
@@ -189,9 +191,7 @@ func serveProxyHTTP(srv *http.Server, ln net.Listener, logf func(string, ...any)
 
 const proxyShutdownTimeout = 2 * time.Second
 
-func shutdownProxyHTTP(srv *http.Server) {
-	ctx, cancel := context.WithTimeout(context.Background(), proxyShutdownTimeout)
-	defer cancel()
+func shutdownProxyHTTP(ctx context.Context, srv *http.Server) {
 	if err := srv.Shutdown(ctx); err != nil {
 		_ = srv.Close()
 	}
@@ -305,14 +305,32 @@ func (p *Proxy) Port() int { return p.ln.Addr().(*net.TCPAddr).Port }
 
 // Close stops the proxy and removes its pick dir.
 func (p *Proxy) Close() {
-	shutdownProxyHTTP(p.srv)
+	p.tunnels.closeOnce.Do(func() {
+		p.shutdown()
+		if p.warmDone != nil {
+			<-p.warmDone
+		}
+		if p.Edge == nil { // an edge's agents folder is the router's, and outlives the proxy
+			os.RemoveAll(p.Dir)
+		}
+	})
+}
+
+func (p *Proxy) shutdown() {
+	tunnels := p.tunnels.stop()
+	ctx, cancel := context.WithTimeout(context.Background(), p.shutdownTimeout)
+	defer cancel()
+	var shuttingDown sync.WaitGroup
+	for srv, ln := range tunnels {
+		shuttingDown.Go(func() {
+			shutdownProxyHTTP(ctx, srv)
+			// Serve may not have started yet (e.g. during the TLS handshake).
+			_ = ln.Close()
+		})
+	}
+	shutdownProxyHTTP(ctx, p.srv)
 	_ = p.ln.Close()
-	if p.warmDone != nil {
-		<-p.warmDone
-	}
-	if p.Edge == nil { // an edge's agents folder is the router's, and outlives the proxy
-		os.RemoveAll(p.Dir)
-	}
+	shuttingDown.Wait()
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -1041,12 +1059,6 @@ func closeWrite(c net.Conn) {
 // CONNECT to api.anthropic.com.
 func (p *Proxy) serveTLS(raw net.Conn) {
 	conn := tls.Server(raw, &tls.Config{GetCertificate: p.leafFor, NextProtos: []string{"http/1.1"}})
-	raw.SetDeadline(time.Now().Add(30 * time.Second))
-	if conn.Handshake() != nil {
-		conn.Close()
-		return
-	}
-	raw.SetDeadline(time.Time{})
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			u := *r.URL
@@ -1055,46 +1067,106 @@ func (p *Proxy) serveTLS(raw net.Conn) {
 		}),
 		ReadHeaderTimeout: 5 * time.Minute,
 	}
-	defer shutdownProxyHTTP(srv)
-	serveProxyHTTP(srv, &oneConn{conn: conn}, p.serveLog)
+	ln := &oneConn{conn: conn, done: make(chan struct{})}
+	if !p.tunnels.add(srv, ln) {
+		_ = ln.Close()
+		return
+	}
+	defer p.tunnels.remove(srv)
+	defer ln.Close()
+	raw.SetDeadline(time.Now().Add(30 * time.Second))
+	if conn.Handshake() != nil {
+		return
+	}
+	raw.SetDeadline(time.Time{})
+	serveProxyHTTP(srv, ln, p.serveLog)
 }
 
-// oneConn is a listener that hands out one connection and then ends when that
-// connection closes.
+type tunnelTracker struct {
+	closeOnce sync.Once
+	mu        sync.Mutex
+	closed    bool
+	servers   map[*http.Server]*oneConn
+}
+
+func (t *tunnelTracker) add(srv *http.Server, ln *oneConn) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return false
+	}
+	if t.servers == nil {
+		t.servers = make(map[*http.Server]*oneConn)
+	}
+	t.servers[srv] = ln
+	return true
+}
+
+func (t *tunnelTracker) remove(srv *http.Server) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.servers, srv)
+}
+
+func (t *tunnelTracker) stop() map[*http.Server]*oneConn {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.closed = true
+	snapshot := t.servers
+	t.servers = nil
+	return snapshot
+}
+
+// oneConn hands out a single TLS connection. Closing the listener unblocks
+// Accept without cutting off a connection already owned by http.Server.
 type oneConn struct {
-	conn net.Conn
-	once sync.Once
-	done chan struct{}
-	mu   sync.Mutex
+	conn     *tls.Conn
+	done     chan struct{}
+	mu       sync.Mutex
+	accepted bool
 }
 
 func (l *oneConn) Accept() (net.Conn, error) {
 	l.mu.Lock()
-	if l.done == nil {
-		l.done = make(chan struct{})
+	select {
+	case <-l.done:
+	default:
+		if !l.accepted {
+			l.accepted = true
+			l.mu.Unlock()
+			return &closeConn{Conn: l.conn, listener: l}, nil
+		}
 	}
-	done := l.done
 	l.mu.Unlock()
-	var c net.Conn
-	l.once.Do(func() { c = &closeConn{Conn: l.conn, done: done} })
-	if c != nil {
-		return c, nil
-	}
-	<-done
+	<-l.done
 	return nil, http.ErrServerClosed
 }
-func (l *oneConn) Close() error   { return nil }
+
+func (l *oneConn) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	select {
+	case <-l.done:
+		return nil
+	default:
+		close(l.done)
+	}
+	if !l.accepted {
+		return l.conn.NetConn().Close()
+	}
+	return nil
+}
+
 func (l *oneConn) Addr() net.Addr { return l.conn.LocalAddr() }
 
 type closeConn struct {
 	net.Conn
-	done chan struct{}
-	once sync.Once
+	listener *oneConn
 }
 
 func (c *closeConn) Close() error {
 	err := c.Conn.Close()
-	c.once.Do(func() { close(c.done) })
+	_ = c.listener.Close()
 	return err
 }
 

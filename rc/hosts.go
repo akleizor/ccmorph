@@ -30,9 +30,9 @@ const (
 )
 
 // HostsMain keeps the configured Remote Control folders running until stopped.
-func HostsMain(argv []string, stdout, stderr io.Writer) int {
+func HostsMain(argv []string, coreVersion string, stdout, stderr io.Writer) int {
 	if len(argv) >= 1 && argv[0] == "--print-hosted" {
-		rt, err := nativeRuntime(stdout, stderr)
+		rt, err := nativeRuntime(coreVersion, stdout, stderr)
 		if err != nil {
 			fmt.Fprintln(stderr, "ccmorph-rc-hosts:", err)
 			return RefusalExitCode
@@ -63,7 +63,7 @@ func HostsMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "ccmorph-rc-hosts: session listing is not supported by the native supervisor")
 		return RefusalExitCode
 	}
-	rt, err := nativeRuntime(stdout, stderr)
+	rt, err := nativeRuntime(coreVersion, stdout, stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "ccmorph-rc-hosts:", err)
 		return RefusalExitCode

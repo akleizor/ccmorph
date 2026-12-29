@@ -53,10 +53,13 @@ def test_every_job_ends_inside_merge_gates_30_minutes():
     ("test-go-race", "lint-go"),
     ("check-coverage", "lint-go"),
     ("test-go-legacyhome", "test"),
+    pytest.param("deadcode", "lint-go", id="deadcode"),
 ])
 def test_both_ci_configs_run_required_go_gates(target, job):
     jobs = jobs_by_name(CI.read_text(encoding="utf-8"))
-    assert any(re.fullmatch(rf"(?:run: )?make {target}(?:\s+#.*)?", line.strip())
+    # The workflow can pass Make variable overrides (e.g. a cached tool path).
+    command = rf"(?:run: )?make {re.escape(target)}(?:\s+\w+=\S+)*(?:\s+#.*)?"
+    assert any(re.fullmatch(command, line.strip())
                for line in jobs[job]), f"{CI.name} job {job} must run make {target}"
 
     checks = tomllib.loads(LOCAL_CI.read_text(encoding="utf-8"))["checks"]["commands"]

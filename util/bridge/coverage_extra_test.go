@@ -10,12 +10,11 @@ import (
 )
 
 func TestCoreIdentityVersion(t *testing.T) {
-	prevVer := currentCoreVersion()
-	defer SetCoreVersion(prevVer)
-
-	SetCoreVersion("1.2.3-test")
-	if got := CurrentCoreIdentity(); !strings.HasPrefix(got, "1.2.3-test|") {
+	if got := CurrentCoreIdentity("1.2.3-test"); !strings.HasPrefix(got, "1.2.3-test|") {
 		t.Fatalf("CurrentCoreIdentity = %q, want prefix 1.2.3-test|", got)
+	}
+	if got := CurrentCoreIdentity(""); !strings.HasPrefix(got, DevelopmentVersion+"|") {
+		t.Fatalf("CurrentCoreIdentity(\"\") = %q, want prefix %s|", got, DevelopmentVersion)
 	}
 }
 

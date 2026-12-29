@@ -442,7 +442,7 @@ func TestEdgeProxyNeverReportsReadyOnAPortItCouldNotBind(t *testing.T) {
 	t.Setenv("RC_KEY_FILE", keyFile)
 	t.Setenv("RC_INFERENCE", filepath.Join(state, "inference"))
 	var out, errs bytes.Buffer
-	code := EdgeMain([]string{"--listen", held.Addr().String(), "--ca-dir", filepath.Join(state, "ca")}, &out, &errs)
+	code := EdgeMain([]string{"--listen", held.Addr().String(), "--ca-dir", filepath.Join(state, "ca")}, "", &out, &errs)
 	if code == 0 || strings.Contains(out.String(), "READY") {
 		t.Fatalf("exit %d, stdout %q", code, out.String())
 	}

@@ -307,7 +307,7 @@ func indexBenchmarks(doc benchmarkSnapshot) map[string]benchmark {
 		if alias, at, ok := datedKey(b.ID, ref, haveRef); ok {
 			dated[alias] = append(dated[alias], datedBenchmark{b, at})
 		}
-		for _, a := range modelid.TierWords {
+		for _, a := range modelid.TierWords() {
 			if strings.HasPrefix(b.ID, "claude-"+a+"-") && !strings.Contains(b.ID, "fallback") && newer(b.ID, out[a].ID) {
 				out[a] = b
 			}
@@ -431,7 +431,8 @@ func effortRank(m, want string) int {
 	if e == want {
 		return 0
 	}
-	return 2 + int(math.Abs(float64(slices.Index(profile.Efforts, e)-slices.Index(profile.Efforts, want))))
+	efforts := profile.Efforts()
+	return 2 + int(math.Abs(float64(slices.Index(efforts, e)-slices.Index(efforts, want))))
 }
 func tieBand(cost float64) float64 { return max(.01, .05*cost) }
 

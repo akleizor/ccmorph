@@ -25,7 +25,7 @@ func TestTriggerEnvReadsTheThreeKnobsWhole(t *testing.T) {
 			t.Errorf("kill switch %q: got %v, want %v", v, got, want)
 		}
 	}
-	if !slices.Contains(profile.ProfileEnv, "CLAUDE_CODE_DISABLE_1M_CONTEXT") {
+	if !slices.Contains(profile.ProfileEnv(), "CLAUDE_CODE_DISABLE_1M_CONTEXT") {
 		t.Error("the kill switch must be an allowlisted profile env key")
 	}
 }

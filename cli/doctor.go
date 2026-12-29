@@ -558,7 +558,7 @@ func (flow *doctorRunner) doctorDaemonBinary() {
 	switch {
 	case h.Outdated:
 		printStatus("WARN", "daemon: v"+ver+" runs a binary the on-disk ccmorph has since replaced — restart the daemon to pick up the upgrade")
-	case bridge.IsCoreIdentityOlder(h.Binary, bridge.CurrentCoreIdentity()):
+	case bridge.IsCoreIdentityOlder(h.Binary, bridge.CurrentCoreIdentity(Version)):
 		printStatus("WARN", "daemon: v"+ver+" is older than this ccmorph (v"+flow.env.version+") — restart the daemon to pick up the upgrade")
 	}
 }

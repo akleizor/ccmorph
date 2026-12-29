@@ -42,10 +42,11 @@ func TestModelRowsJoinsOneTabbedLinePerGatewayModel(t *testing.T) {
 func TestNativeAliasesOffersExactlyTheTierWords(t *testing.T) {
 	t.Parallel()
 	rows := ui.SplitRows(nativeAliases())
-	if len(rows) != len(modelid.TierWords) {
-		t.Fatalf("the picker offers %d aliases, the store resolves %d", len(rows), len(modelid.TierWords))
+	words := modelid.TierWords()
+	if len(rows) != len(words) {
+		t.Fatalf("the picker offers %d aliases, the store resolves %d", len(rows), len(words))
 	}
-	for i, w := range modelid.TierWords {
+	for i, w := range words {
 		want := w + "\tClaude Code " + strings.ToUpper(w[:1]) + w[1:] + " alias"
 		if rows[i] != want {
 			t.Errorf("the alias for %q is %q, want %q", w, rows[i], want)

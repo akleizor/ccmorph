@@ -543,7 +543,7 @@ func TestServeEndToEnd(t *testing.T) {
 	t.Setenv("https_proxy", "")
 	t.Setenv("ANTHROPIC_BASE_URL", "")
 
-	if rc := Serve([]string{"--no-such-flag"}); rc != 2 {
+	if rc := Serve([]string{"--no-such-flag"}, ""); rc != 2 {
 		t.Fatalf("Serve(bad flag) = %d, want 2", rc)
 	}
 
@@ -580,7 +580,7 @@ done`)
 	exitCh := make(chan int, 1)
 	tmp := t.TempDir()
 	go func() {
-		exitCh <- Serve([]string{"--port", "0", "--tmp", tmp, "--agy", agy})
+		exitCh <- Serve([]string{"--port", "0", "--tmp", tmp, "--agy", agy}, "0.6.76-test")
 	}()
 
 	portCh := make(chan string, 1)

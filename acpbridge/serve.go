@@ -84,7 +84,7 @@ func (s *Server) Serve(args []string) int {
 	s.Binary = *bin
 	s.Key = key
 	s.WorkDir = workDir
-	s.BinaryID = bridge.CurrentCoreIdentity()
+	s.BinaryID = bridge.CurrentCoreIdentity(s.Version)
 	s.AppendClientSystem = wantsSystemPromptAppend(b)
 	s.touchActivity()
 

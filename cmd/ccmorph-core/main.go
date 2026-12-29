@@ -28,12 +28,6 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// wireRuntime installs cross-layer runtime hooks explicitly at process startup
-// rather than via package init() side effects.
-func wireRuntime() {
-	bridge.SetCoreVersion(cli.Version)
-}
-
 // extraUtilVerbs returns the `util <verb>` handlers owned by layers above util
 // (bridge-start and the Remote Control edge verbs). Passing them explicitly to
 // util.MainWithVerbs keeps util generic and avoids global verb mutation.
@@ -52,12 +46,12 @@ func extraUtilVerbs() map[string]util.Verb {
 var commands = map[string]func(args []string) int{
 	"translator": func(a []string) int { return translator.Main(a, adapter.WatchChild) },
 	"adapter":    func(a []string) int { cli.ApplyLocal(os.Stderr); return adapter.Main(a) },
-	"daemon":     func(a []string) int { cli.ApplyLocal(os.Stderr); return gatewayd.RunDaemon(a) },
+	"daemon":     func(a []string) int { cli.ApplyLocal(os.Stderr); return gatewayd.RunDaemon(a, cli.Version) },
 	// The native RC commands share the same entrypoints with their symlink names.
-	"rc":       func(a []string) int { cli.ApplyLocal(os.Stderr); return rc.Main(a, os.Stdout, os.Stderr) },
-	"rc-hosts": func(a []string) int { cli.ApplyLocal(os.Stderr); return rc.HostsMain(a, os.Stdout, os.Stderr) },
+	"rc":       func(a []string) int { cli.ApplyLocal(os.Stderr); return rc.Main(a, cli.Version, os.Stdout, os.Stderr) },
+	"rc-hosts": func(a []string) int { cli.ApplyLocal(os.Stderr); return rc.HostsMain(a, cli.Version, os.Stdout, os.Stderr) },
 	// The Remote Control edge's proxy.
-	"edge-proxy": func(a []string) int { cli.ApplyLocal(os.Stderr); return agentproxy.EdgeMain(a, os.Stdout, os.Stderr) },
+	"edge-proxy": func(a []string) int { cli.ApplyLocal(os.Stderr); return agentproxy.EdgeMain(a, cli.Version, os.Stdout, os.Stderr) },
 	// internal: outlives a SIGKILLed adapter to stop its children
 	"tether":           func(a []string) int { return adapter.Tether(a) },
 	"settings-compose": func(a []string) int { return settingscompose.Main(a, os.Stderr) },
@@ -112,7 +106,6 @@ func dispatchMain(argv []string, out, errw io.Writer, cmds map[string]func([]str
 			panic(r)
 		}
 	}()
-	wireRuntime()
 	// The public commands are links to this binary.
 	if len(argv) > 0 {
 		switch filepath.Base(argv[0]) {

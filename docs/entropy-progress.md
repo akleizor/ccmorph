@@ -28,7 +28,7 @@ in [docs/adr/README.md](adr/README.md).
   - `cli/verb_lists_test.go`: `TestDispatchAnswersExactlyTheListedVerbs`
   - `cli/verbs_msg_test.go`: `TestVerbsMsgPlacement`
   - `ctxwindow/listing_shape_guard_test.go`: `TestOnlyListingShapeReadsTheDataKey`
-  - `rc/records_test.go`: `TestProtocolDispatchOnlyInCore`
+  - `rc/records_test.go`: `TestProtocolDispatchOnlyInCore`, `TestProtocolRCImportBoundary`
   - `rc/runtime_test.go`: `TestRuntimeNoPackageInit`
   - `router/surface_guard_test.go`: `TestRouterExportedSurfaceIsFrozen`,
     `TestRouterArchitectureLimits`, `TestRouterAuthorizeIsSingleChokepoint`

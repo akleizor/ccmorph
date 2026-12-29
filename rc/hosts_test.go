@@ -118,7 +118,7 @@ exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
 func TestHostsMainSignal(t *testing.T) {
 	s := launcherTestSession(t)
 	var output bytes.Buffer
-	if code := HostsMain([]string{"--help"}, &output, io.Discard); code != 0 || !strings.Contains(output.String(), "usage: ccmorph-rc-hosts") {
+	if code := HostsMain([]string{"--help"}, "", &output, io.Discard); code != 0 || !strings.Contains(output.String(), "usage: ccmorph-rc-hosts") {
 		t.Fatalf("help exit %d: %s", code, &output)
 	}
 	ctx, stop := context.WithTimeout(t.Context(), edgeReadyTimeout)
@@ -222,7 +222,7 @@ func TestNativeHostsChild(t *testing.T) {
 	}
 	args := os.Args[i+1:]
 	if args[0] == "supervisor" {
-		os.Exit(HostsMain(args[1:], os.Stdout, os.Stderr))
+		os.Exit(HostsMain(args[1:], "", os.Stdout, os.Stderr))
 	}
 	if args[0] != "rc" {
 		t.Fatalf("unexpected command: %q", args)

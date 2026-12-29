@@ -195,7 +195,7 @@ type edgeRequest struct {
 
 func TestEdgeMainDirectRouteStartsWithoutLeasing(t *testing.T) {
 	if os.Getenv("EDGE_DIRECT_NO_LEASE_PROCESS") == "1" {
-		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_DIRECT_NO_LEASE_ARGS"), " "), os.Stdout, os.Stderr))
+		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_DIRECT_NO_LEASE_ARGS"), " "), "", os.Stdout, os.Stderr))
 	}
 	isolateEdgeMainEnv(t)
 	directCh := make(chan edgeRequest, 4)
@@ -348,7 +348,7 @@ func TestEdgeMainDirectRouteRequiresUpstreamWithDaemonCapability(t *testing.T) {
 	t.Setenv("RC_UPSTREAM", "")
 	t.Setenv("RC_KEY_FILE", keyFile)
 	var errs syncBuf
-	if code := EdgeMain([]string{"--listen", "127.0.0.1:0"}, io.Discard, &errs); code != 1 {
+	if code := EdgeMain([]string{"--listen", "127.0.0.1:0"}, "", io.Discard, &errs); code != 1 {
 		t.Fatalf("EdgeMain exit = %d, want 1; stderr %q", code, errs.String())
 	}
 	if !strings.Contains(errs.String(), "RC_UPSTREAM is not a URL") {
@@ -371,7 +371,7 @@ func TestEdgeMainLeaseFlagRequiresDaemonCapability(t *testing.T) {
 	t.Setenv("RC_UPSTREAM", "http://127.0.0.1:9")
 	t.Setenv("RC_KEY_FILE", keyFile)
 	var errs syncBuf
-	if code := EdgeMain([]string{"--listen", "127.0.0.1:0"}, io.Discard, &errs); code != 1 {
+	if code := EdgeMain([]string{"--listen", "127.0.0.1:0"}, "", io.Discard, &errs); code != 1 {
 		t.Fatalf("EdgeMain exit = %d, want 1; stderr %q", code, errs.String())
 	}
 	if !strings.Contains(errs.String(), "RC_DAEMON_LEASE requires RC_DAEMON_CORE") {
@@ -407,7 +407,7 @@ func TestEdgeMainLeaseFlagLeasesFromDaemon(t *testing.T) {
 	t.Setenv("RC_UPSTREAM", "")
 	t.Setenv("RC_KEY_FILE", keyFile)
 	var errs syncBuf
-	if code := EdgeMain([]string{"--listen", "127.0.0.1:0", "--ca-dir", filepath.Join(state, "ca")}, io.Discard, &errs); code != 1 {
+	if code := EdgeMain([]string{"--listen", "127.0.0.1:0", "--ca-dir", filepath.Join(state, "ca")}, "", io.Discard, &errs); code != 1 {
 		t.Fatalf("EdgeMain exit = %d, want 1; stderr %q", code, errs.String())
 	}
 	if _, err := os.Stat(marker); err != nil {

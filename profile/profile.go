@@ -115,15 +115,15 @@ var removed = map[string]string{
 	"role":           "role= was removed; pick the model with --model instead",
 }
 
-// Efforts is the one list of effort levels, lowest to highest: the conf
+// Efforts returns the one list of effort levels, lowest to highest: the conf
 // validator, the store's set, the pickers and the help all name it, so a level
 // here is a level everywhere (#264).
-var Efforts = []string{"low", "medium", "high", "xhigh", "max"}
+func Efforts() []string { return []string{"low", "medium", "high", "xhigh", "max"} }
 
 // EffortList names the accepted levels as prose — "low, medium, high, xhigh or
 // max" — for every refusal that names them.
 func EffortList() string {
-	ls := Efforts
+	ls := Efforts()
 	return strings.Join(ls[:len(ls)-1], ", ") + " or " + ls[len(ls)-1]
 }
 
@@ -418,7 +418,7 @@ func checkEffortKey(name, k, v string) error {
 	// A per-model level lives in the settings layer; a conf may carry one
 	// too (the seed writes "effort.<model>"), and the empty "effort." names
 	// no model at all.
-	if slices.Contains(Efforts, v) && k != "effort." {
+	if slices.Contains(Efforts(), v) && k != "effort." {
 		return nil
 	}
 	if k == "effort" {

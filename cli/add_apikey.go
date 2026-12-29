@@ -116,7 +116,7 @@ func (flow *addWizard) presets() [][]string {
 // silently point a column at another tier (#449).
 func tierColumns(tiers []string) []string {
 	var lines []string
-	for i, tier := range modelid.TierWords[1:] {
+	for i, tier := range modelid.TierWords()[1:] {
 		if i >= len(tiers) {
 			break
 		}

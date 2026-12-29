@@ -204,9 +204,9 @@ func runHTTPServer(ctx context.Context, srv *http.Server) error {
 	go func() { result <- srv.ListenAndServe() }()
 	select {
 	case err := <-result:
-		return errors.Join(err, shutdownHTTPServer(srv))
+		return errors.Join(err, shutdownHTTPServer(srv, serverShutdownTimeout))
 	case <-ctx.Done():
-		stopErr := shutdownHTTPServer(srv)
+		stopErr := shutdownHTTPServer(srv, serverShutdownTimeout)
 		err := <-result
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
@@ -215,8 +215,8 @@ func runHTTPServer(ctx context.Context, srv *http.Server) error {
 	}
 }
 
-func shutdownHTTPServer(srv *http.Server) error {
-	ctx, cancel := context.WithTimeout(context.Background(), serverShutdownTimeout)
+func shutdownHTTPServer(srv *http.Server, wait time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		return errors.Join(err, srv.Close())

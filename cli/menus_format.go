@@ -23,8 +23,9 @@ func modelRows(rows []ops.ModelRow) string {
 // Built from modelid.TierWords, so the picker cannot offer a word the store does
 // not resolve and cannot miss one it does (#539).
 func nativeAliases() string {
-	rows := make([]string, len(modelid.TierWords))
-	for i, w := range modelid.TierWords {
+	words := modelid.TierWords()
+	rows := make([]string, len(words))
+	for i, w := range words {
 		rows[i] = w + "\tClaude Code " + title(w) + " alias"
 	}
 	return strings.Join(rows, "\n")

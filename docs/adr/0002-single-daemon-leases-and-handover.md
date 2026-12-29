@@ -87,8 +87,9 @@ suites exercise the real `daemon.sock` protocol via `tests/fake_daemon.py`.
 ## Enforcement
 
 - `cmd/ccmorph-core/runtime_guards_test.go` — `TestHTTPServersSetReadHeaderTimeout`
-  and `TestNoLibraryOsExit` pin the lifecycle rules every daemon and adapter
-  HTTP server obeys.
+  and `TestNoLibraryOsExit` enforce header timeouts and keep process exits out of libraries.
+- `cmd/ccmorph-core/arch_guards_test.go` — `TestHTTPServersHandleServeErrors`
+  and `TestHTTPServersUseBoundedShutdown` enforce serve-error handling and bounded shutdown.
 - `tests/daemon_conformance_test.py` black-box checks the `daemon.sock`
   protocol: the `/health` contract, NDJSON `/lease` and `/sessions` release,
   and that a drain rejects a new `/lease` and exits after the last lease.

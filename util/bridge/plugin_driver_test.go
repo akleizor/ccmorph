@@ -119,7 +119,7 @@ func TestExternalDriverPrerequisitesAndStamp(t *testing.T) {
 	}
 	tmp := filepath.Join(root, bridgeScratchPrefix()+"gone")
 	argv := []string{driver, "--tmp=" + tmp}
-	id := BinaryIdentity(driver)
+	id := BinaryIdentity(driver, "")
 	for _, tc := range []struct {
 		name, live string
 		held, want bool
@@ -127,7 +127,7 @@ func TestExternalDriverPrerequisitesAndStamp(t *testing.T) {
 		{"missing scratch", id, false, true}, {"held", id, true, false}, {"older", "0.0.0|1|old", true, true}, {"newer", "999.0.0|1|new", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, stale := staleDriver(argv, true, "", tmp, "", tc.live, true, tc.held); stale != tc.want {
+			if _, stale := staleDriver(argv, true, "", tmp, "", tc.live, "", true, tc.held); stale != tc.want {
 				t.Fatalf("stale=%v", stale)
 			}
 		})

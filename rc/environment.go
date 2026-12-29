@@ -45,8 +45,9 @@ const AdapterModelCapabilities = "-mid_conv_system,-mid_conv_tool_change,-per_tu
 // by RC sessions: each modelid tier env key plus ANTHROPIC_SMALL_FAST_MODEL
 // and CLAUDE_CODE_SUBAGENT_MODEL.
 func ModelEnvKeys() []string {
-	keys := make([]string, 0, len(modelid.TierWords)+2)
-	for _, tier := range modelid.TierWords {
+	words := modelid.TierWords()
+	keys := make([]string, 0, len(words)+2)
+	for _, tier := range words {
 		keys = append(keys, modelid.TierEnvKey(tier))
 	}
 	keys = append(keys, "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")
@@ -57,7 +58,7 @@ func isModelEnvKey(key string) bool {
 	if key == "ANTHROPIC_SMALL_FAST_MODEL" || key == "CLAUDE_CODE_SUBAGENT_MODEL" {
 		return true
 	}
-	for _, tier := range modelid.TierWords {
+	for _, tier := range modelid.TierWords() {
 		if key == modelid.TierEnvKey(tier) {
 			return true
 		}

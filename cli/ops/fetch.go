@@ -281,7 +281,7 @@ func hasBaseVariant[V any](m map[string]V, base string) bool {
 		if suffix == "none" {
 			return true
 		}
-		for _, lvl := range profile.Efforts {
+		for _, lvl := range profile.Efforts() {
 			if suffix == lvl {
 				return true
 			}

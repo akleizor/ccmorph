@@ -83,8 +83,8 @@ type launchController struct {
 	session *sessionState
 }
 
-// newSessionState constructs the route-only session used by check and models.
-func newSessionState(env *runtimeEnv) *adapterSession {
+// newAdapterSession constructs the route-only session used by check and models.
+func newAdapterSession(env *runtimeEnv) *adapterSession {
 	return &adapterSession{env: env, mu: &sync.Mutex{}, adapter: &adapterState{}, provider: &providerState{}}
 }
 
@@ -186,7 +186,7 @@ func (l *launchController) launchMain(args []string) int {
 	l.session.routes.adapter.ticket = ticket
 	if ticket != nil {
 		// Only the private adapter child receives the checked pair.
-		for _, k := range profile.TicketBudgetEnv {
+		for _, k := range profile.TicketBudgetEnv() {
 			os.Unsetenv(k)
 		}
 	}
@@ -202,8 +202,11 @@ func (l *launchController) launchMain(args []string) int {
 
 	done := make(chan int, 1)
 	go func() {
-		defer l.session.stopHelpers()
-		done <- l.runLaunchMain(args, ticket)
+		rc := func() int {
+			defer l.session.stopHelpers()
+			return l.runLaunchMain(args, ticket)
+		}()
+		done <- rc
 	}()
 	select {
 	case rc := <-done:
@@ -320,8 +323,8 @@ func newLauncherFromEnv() *launchController {
 	l.env.policy = get("_CCMORPH_CONTEXT_POLICY")
 	l.logPath, l.env.logSet = os.LookupEnv("_CCMORPH_LOG")
 	os.Unsetenv("_CCMORPH_LOG")
-	l.env.tuning, l.env.profileEnv, l.env.launchEnv = profile.TuningEnv, profile.ProfileEnv, profile.LaunchEnv
-	l.env.backend, l.env.mapping = profile.BackendEnv, profile.MappingEnv
+	l.env.tuning, l.env.profileEnv, l.env.launchEnv = profile.TuningEnv(), profile.ProfileEnv(), profile.LaunchEnv()
+	l.env.backend, l.env.mapping = profile.BackendEnv(), profile.MappingEnv()
 	c.session.run.notice = get("_CCMORPH_NOTICE")
 	l.version = get("_CCMORPH_VERSION")
 	l.defaultPaths()

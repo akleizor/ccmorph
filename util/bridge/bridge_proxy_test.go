@@ -131,7 +131,7 @@ func TestAcquireBridgeReplacesIdleBridgeWhenProxyChanges(t *testing.T) {
 
 	// First bridge starts with no proxy; simulate an idle handle left behind
 	// (no active session holding .users).
-	b1, ok, err := AcquireBridge(root, "codex", start)
+	b1, ok, err := AcquireBridge(root, "codex", "", start)
 	if err != nil || !ok || starts != 1 {
 		t.Fatalf("first acquire: ok=%v err=%v starts=%d", ok, err, starts)
 	}
@@ -143,7 +143,7 @@ func TestAcquireBridgeReplacesIdleBridgeWhenProxyChanges(t *testing.T) {
 
 	// Enabling HTTPS_PROXY replaces the idle bridge.
 	t.Setenv("HTTPS_PROXY", "http://proxy.example:3128")
-	b2, ok, err := AcquireBridge(root, "codex", start)
+	b2, ok, err := AcquireBridge(root, "codex", "", start)
 	if err != nil || !ok || starts != 2 {
 		t.Fatalf("second acquire after proxy change: ok=%v err=%v starts=%d", ok, err, starts)
 	}
@@ -151,7 +151,7 @@ func TestAcquireBridgeReplacesIdleBridgeWhenProxyChanges(t *testing.T) {
 	// While b2 is actively held, changing the proxy must NOT spawn a rival
 	// cliproxyapi on the same auth dir (#250).
 	t.Setenv("HTTPS_PROXY", "http://other-proxy.example:3128")
-	b3, ok, err := AcquireBridge(root, "codex", start)
+	b3, ok, err := AcquireBridge(root, "codex", "", start)
 	if err != nil || !ok || starts != 2 || b3.PID != b2.PID {
 		t.Fatalf("held acquire should reuse bridge: ok=%v err=%v starts=%d pid=%s want=%s", ok, err, starts, b3.PID, b2.PID)
 	}

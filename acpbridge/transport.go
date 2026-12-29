@@ -757,16 +757,17 @@ func (c *acpClient) setModel(ctx context.Context, sessionID, model string) error
 
 func effortCandidates(effort string, advertised []string) []string {
 	var ladder []string
+	efforts := profile.Efforts()
 	if effort == "none" {
-		ladder = append([]string{"none"}, profile.Efforts...)
+		ladder = append([]string{"none"}, efforts...)
 	} else {
-		idx := slices.Index(profile.Efforts, effort)
+		idx := slices.Index(efforts, effort)
 		ladder = append(ladder, effort)
 		for i := idx - 1; i >= 0; i-- {
-			ladder = append(ladder, profile.Efforts[i])
+			ladder = append(ladder, efforts[i])
 		}
-		for i := idx + 1; idx >= 0 && i < len(profile.Efforts); i++ {
-			ladder = append(ladder, profile.Efforts[i])
+		for i := idx + 1; idx >= 0 && i < len(efforts); i++ {
+			ladder = append(ladder, efforts[i])
 		}
 	}
 	if len(advertised) == 0 {

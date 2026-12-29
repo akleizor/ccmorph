@@ -501,7 +501,7 @@ func TestDoctorWarnsWhenDaemonBinaryIsStale(t *testing.T) {
 
 	// A daemon on the current identity passes clean.
 	withProbeDaemon(t, daemonclient.DaemonHealth{
-		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(),
+		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(Version),
 	}, nil)
 	cur, curRC := doctorOutput(t, l, "prov")
 	if strings.Contains(cur, "daemon:") {
@@ -513,7 +513,7 @@ func TestDoctorWarnsWhenDaemonBinaryIsStale(t *testing.T) {
 
 	// The daemon's own flag: its binary was replaced on disk.
 	withProbeDaemon(t, daemonclient.DaemonHealth{
-		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(), Outdated: true,
+		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(Version), Outdated: true,
 	}, nil)
 	stale, staleRC := doctorOutput(t, l, "prov")
 	if !strings.Contains(stale, "WARN daemon:") {
@@ -528,7 +528,7 @@ func TestDoctorWarnsWhenDaemonBinaryIsStale(t *testing.T) {
 
 	// A daemon whose identity is strictly older than this command warns too.
 	withProbeDaemon(t, daemonclient.DaemonHealth{
-		PID: 4242, Version: Version, Binary: staleIdentity(t, bridge.CurrentCoreIdentity()),
+		PID: 4242, Version: Version, Binary: staleIdentity(t, bridge.CurrentCoreIdentity(Version)),
 	}, nil)
 	stale, staleRC = doctorOutput(t, l, "prov")
 	if !strings.Contains(stale, "WARN daemon:") {
@@ -555,7 +555,7 @@ func TestDoctorReportsDaemonStalenessWithoutAnyProfile(t *testing.T) {
 	}
 
 	withProbeDaemon(t, daemonclient.DaemonHealth{
-		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(), Outdated: true,
+		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(Version), Outdated: true,
 	}, nil)
 	warn, warnRC := doctorOutput(t, env, "")
 	if !strings.Contains(warn, "WARN daemon:") {

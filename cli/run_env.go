@@ -289,7 +289,7 @@ func (flow *adapterSession) adapterStart(name, model string) bool {
 	if pid <= 0 {
 		pid = os.Getpid()
 	}
-	lease, ok := daemonclient.AcquireDaemonLease(bin, flow.env.dir, flow.env.profileDirs, name, model, "session", pid, os.Stderr)
+	lease, ok := daemonclient.AcquireDaemonLease(bin, Version, flow.env.dir, flow.env.profileDirs, name, model, "session", pid, os.Stderr)
 	if !ok {
 		if !lease.Refused {
 			if why := flow.routeRefusal(name); why != "" {
@@ -310,9 +310,18 @@ func (flow *adapterSession) adapterStart(name, model string) bool {
 		flow.mu.Unlock()
 		return true
 	}
-	flow.adapter.lease, flow.adapter.pid, flow.adapter.port = lease, lease.PID, lease.Port
 	flow.mu.Unlock()
+	flow.replaceAdapter(lease, lease.PID, lease.Port)
 	return true
+}
+
+// replaceAdapter publishes the new endpoint and returns the displaced lease.
+func (a *adapterSession) replaceAdapter(lease *daemonclient.DaemonLease, pid int, port string) *daemonclient.DaemonLease {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	old := a.adapter.lease
+	a.adapter.lease, a.adapter.pid, a.adapter.port = lease, pid, port
+	return old
 }
 
 // adapterStop lets go of this launch's daemon lease (or private guarded adapter).

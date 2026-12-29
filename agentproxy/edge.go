@@ -29,6 +29,7 @@ import (
 // passed with the lease request (empty when the profile has none).
 type DaemonConfig struct {
 	Core         string
+	CoreVersion  string
 	StateDir     string
 	Profiles     string
 	RouteProfile string
@@ -206,7 +207,7 @@ func (e *Edge) daemonLease(profile, model string) (string, lease, error) {
 	if name == "" {
 		return "", nil, errors.New("daemon route profile is empty")
 	}
-	l, ok := daemonclient.AcquireDaemonLease(e.Daemon.Core, e.Daemon.StateDir, e.Daemon.Profiles, name, model, "subagent", e.Parent, e.Log)
+	l, ok := daemonclient.AcquireDaemonLease(e.Daemon.Core, e.Daemon.CoreVersion, e.Daemon.StateDir, e.Daemon.Profiles, name, model, "subagent", e.Parent, e.Log)
 	if !ok {
 		return "", nil, fmt.Errorf("daemon lease for %q failed (see %s)", name, daemonclient.DaemonLogPath(e.Daemon.StateDir))
 	}

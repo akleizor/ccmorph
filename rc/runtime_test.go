@@ -197,6 +197,7 @@ func TestRuntimeDefaults(t *testing.T) {
 	}
 }
 
+// Go RC is the production default since #2160; the legacy add-ons stay in Python.
 func TestLegacyRCAddOnsRemainPython(t *testing.T) {
 	for _, name := range []string{"ccmorph-rc", "ccmorph-rc-hosts"} {
 		path := filepath.Join("..", "addons", "remote-control", name)
@@ -205,7 +206,7 @@ func TestLegacyRCAddOnsRemainPython(t *testing.T) {
 			t.Fatalf("lstat %s: %v", name, err)
 		}
 		if !fi.Mode().IsRegular() {
-			t.Errorf("%s is not a regular file (mode %v); Python RC must remain the production default", name, fi.Mode())
+			t.Errorf("%s is not a regular file (mode %v); the legacy add-on must remain a standalone Python script", name, fi.Mode())
 		}
 		body, err := os.ReadFile(path)
 		if err != nil {

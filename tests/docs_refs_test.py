@@ -561,20 +561,30 @@ NON_GO_LITERALS = {
 FILE_EXTENSIONS = {"go", "py", "zsh", "sh", "md", "json", "yml", "tsv"}
 
 
-BARE_LINE_REF_RE = re.compile(r"([\w./-]+):[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*")
+LINE_RANGE = r"[0-9]+(?:-[0-9]+)?"
+COLON_LINE_REF = rf":{LINE_RANGE}(?:,{LINE_RANGE})*"
+COLON_LINE_REF_RE = re.compile(COLON_LINE_REF)
+PATH_LINE_REF_RE = re.compile(
+    rf"(?<![\w./-])(?P<path>[\w./-]+)(?:{COLON_LINE_REF}|#L[0-9]+(?:-L[0-9]+)?)(?![\w-])"
+)
 
 
 def _bare_line_ref_findings(rel_doc: str, text: str, root: Path) -> list[str]:
     findings = []
     for lineno, line in _live_markdown_lines(text):
+        refs = []
+        for match in PATH_LINE_REF_RE.finditer(line):
+            path = match["path"].lstrip("/")
+            if "/" in path or re.search(r"\.[A-Za-z][\w-]*$", path) or (root / path).is_file():
+                refs.append((match.start(), match[0]))
         for span in CODE_SPAN_RE.finditer(line):
             ref = span[2].strip()
-            match = BARE_LINE_REF_RE.fullmatch(ref)
-            if not match:
-                continue
-            path = match[1]
-            if "/" in path or re.search(r"\.[A-Za-z][\w-]*$", path) or (root / path).is_file():
-                findings.append(f"{rel_doc}:{lineno}: cite a file and symbol instead of `{ref}`")
+            if COLON_LINE_REF_RE.fullmatch(ref):
+                refs.append((span.start(), ref))
+        findings.extend(
+            f"{rel_doc}:{lineno}: cite a file and symbol instead of `{ref}`"
+            for _, ref in sorted(refs)
+        )
     return findings
 
 
@@ -589,17 +599,25 @@ def test_tracked_markdown_has_no_bare_line_refs():
 
 def test_bare_line_ref_guard_self_test(tmp_path):
     doc = "\n".join([
-        "Valid: `cli/run.go` and `127.0.0.1:1`.",
-        "Invalid: `cli/run.go:701-714` and `cli/run.go:461`.",
+        "Valid: `cli/run.go`, `runSession`, `127.0.0.1:1`, and [section](cli/run.go#overview).",
+        "Invalid: cli/run.go:12 and cli/run.go:12-34.",
+        "Invalid: `:701` and `:701-714`.",
+        "Invalid: `cli/run.go:12 runSession` and `cli/run.go:461`.",
+        "Invalid: [foo](cli/run.go#L12) and cli/run.go#L12-L34.",
         "```sh",
-        "Ignored fence: `cli/run.go:1`.",
+        "Ignored fence: cli/run.go:1 and `:2`.",
         "```",
         "## Historical notes",
-        "Ignored history: `cli/run.go:2`.",
+        "Ignored history: [foo](cli/run.go#L2) and `cli/run.go:2 runSession`.",
     ])
     assert _bare_line_ref_findings("docs/sample.md", doc, tmp_path) == [
-        "docs/sample.md:2: cite a file and symbol instead of `cli/run.go:701-714`",
-        "docs/sample.md:2: cite a file and symbol instead of `cli/run.go:461`",
+        f"docs/sample.md:{lineno}: cite a file and symbol instead of `{ref}`"
+        for lineno, ref in [
+            (2, "cli/run.go:12"), (2, "cli/run.go:12-34"),
+            (3, ":701"), (3, ":701-714"),
+            (4, "cli/run.go:12"), (4, "cli/run.go:461"),
+            (5, "cli/run.go#L12"), (5, "cli/run.go#L12-L34"),
+        ]
     ]
 
 

@@ -248,7 +248,7 @@ func checkSavedEfforts(conf string, defaults *ordjson.Obj) error {
 		if k == "effort." {
 			return fmt.Errorf("invalid saved effort key 'effort.' in '%s': effort must be %s", name, profile.EffortList())
 		}
-		if !slices.Contains(profile.Efforts, s) {
+		if !slices.Contains(profile.Efforts(), s) {
 			return profile.EffortError(name, s)
 		}
 	}

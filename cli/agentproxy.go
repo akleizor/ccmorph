@@ -162,7 +162,7 @@ func applyAgentProxyEnv(env []string, native, nativeTicket bool, addr, bundle, r
 	if native {
 		if nativeTicket {
 			// Ambient proxy exemptions must not route inference around the guard.
-			for _, key := range profile.ProxyExemptionEnv {
+			for _, key := range profile.ProxyExemptionEnv() {
 				env = setEnv(env, key, "localhost,127.0.0.1,::1")
 			}
 		}
@@ -260,10 +260,11 @@ func (h *agentHop) writeBashEnvLocked() (string, error) {
 	if h.origin.bashEnvTheirs != "" {
 		fmt.Fprintf(&b, "[ -r %s ] && . %s\n", shellQuote(h.origin.bashEnvTheirs), shellQuote(h.origin.bashEnvTheirs))
 	}
-	for _, k := range append(slices.Clone(sessionKeys), profile.ProxyExemptionEnv...) {
+	backendEnv := profile.BackendEnv()
+	for _, k := range append(slices.Clone(sessionKeys), profile.ProxyExemptionEnv()...) {
 		if v, ok := envGet(h.origin.bashEnvBase, k); ok {
 			fmt.Fprintf(&b, "export %s=%s\n", k, shellQuote(v))
-		} else if v, ok := os.LookupEnv(k); ok && k != agentproxy.DirEnv && !slices.Contains(profile.BackendEnv, k) {
+		} else if v, ok := os.LookupEnv(k); ok && k != agentproxy.DirEnv && !slices.Contains(backendEnv, k) {
 			// A backend key absent from the launch env is one `util claude-session`
 			// cleared before exec: the session never had the launcher's value.
 			fmt.Fprintf(&b, "export %s=%s\n", k, shellQuote(v))
@@ -319,7 +320,7 @@ func (h *agentHop) originRefresher(l *adapterSession, name string, initial *url.
 		if lease != nil && !lease.Dead() && (stale == nil || cur.Host != stale.Host) {
 			return cur, nil
 		}
-		newLease, ok := daemonclient.AcquireDaemonLease(daemonCore(l.env.libexec), l.env.dir, l.env.profileDirs, name, model, "session", pid, io.Discard)
+		newLease, ok := daemonclient.AcquireDaemonLease(daemonCore(l.env.libexec), Version, l.env.dir, l.env.profileDirs, name, model, "session", pid, io.Discard)
 		if !ok || newLease.Port == "" {
 			newLease.Close()
 			return nil, fmt.Errorf("adapter for %s did not restart", name)
@@ -331,11 +332,7 @@ func (h *agentHop) originRefresher(l *adapterSession, name string, initial *url.
 		next := *cur
 		next.Scheme = "http"
 		next.Host = "127.0.0.1:" + newLease.Port
-		l.mu.Lock()
-		oldLease := l.adapter.lease
-		l.adapter.lease, l.adapter.pid, l.adapter.port = newLease, newLease.PID, newLease.Port
-		l.mu.Unlock()
-		oldLease.Close()
+		l.replaceAdapter(newLease, newLease.PID, newLease.Port).Close()
 		cur = &next
 		if len(h.origin.bashEnvBase) > 0 {
 			h.origin.bashEnvBase = setEnv(h.origin.bashEnvBase, "ANTHROPIC_BASE_URL", next.String())
@@ -436,7 +433,7 @@ func (h *agentHop) resolver(l *runtimeEnv) func(agentproxy.Pick) (agentproxy.Tar
 }
 
 func (h *agentHop) targetResolver(l *runtimeEnv, cfg gatewayd.TargetCacheConfig) func(agentproxy.Pick) (agentproxy.Target, error) {
-	cfg.StateDir, cfg.ProfileDirs, cfg.Core = l.dir, l.profileDirs, daemonCore(l.libexec)
+	cfg.StateDir, cfg.ProfileDirs, cfg.Core, cfg.CoreVersion = l.dir, l.profileDirs, daemonCore(l.libexec), Version
 	cfg.LogPath, cfg.CacheGateway = logOrNull(l), true
 	if cfg.GatewayIdle == 0 {
 		cfg.GatewayIdle = idleSubagentHold
@@ -458,7 +455,7 @@ func (h *agentHop) targetResolver(l *runtimeEnv, cfg gatewayd.TargetCacheConfig)
 }
 
 func resolveSessionGateway(cfg gatewayd.TargetCacheConfig, launcherPID int, t agentproxy.Target, pick agentproxy.Pick) (agentproxy.Target, func() bool, error) {
-	lease, ok := daemonclient.AcquireDaemonLease(cfg.Core, cfg.StateDir, cfg.ProfileDirs, pick.Word, gatewayd.AdapterModelHint(t, pick), "subagent", launcherPID, io.Discard)
+	lease, ok := daemonclient.AcquireDaemonLease(cfg.Core, cfg.CoreVersion, cfg.StateDir, cfg.ProfileDirs, pick.Word, gatewayd.AdapterModelHint(t, pick), "subagent", launcherPID, io.Discard)
 	if !ok {
 		return agentproxy.Target{}, nil, fmt.Errorf("adapter for %s did not start", pick.Word)
 	}

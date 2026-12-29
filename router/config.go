@@ -249,7 +249,7 @@ func served(name string, f map[string]string, r Request, e quota.Entry) []Option
 	_ = json.Unmarshal([]byte(f["model_map"]), &mapping)
 	first := isFirstParty(f)
 	held, mapping := edgeTiersFor(name, r, mapping)
-	for _, a := range modelid.TierWords {
+	for _, a := range modelid.TierWords() {
 		key := modelid.TierEnvKey(a)
 		id := cmp.Or(held[a], f["env."+key])
 		if name == r.home && !r.edge {

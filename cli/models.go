@@ -75,7 +75,7 @@ func listModels(l *runtimeEnv, name, mode string) int {
 	var listing string
 	var ok bool
 	if f, read := l.profiles.readQuiet(name); read && f["type"] == "provider" {
-		session := newSessionState(l)
+		session := newAdapterSession(l)
 		if !session.providerStart(name) {
 			return 1
 		}

@@ -42,8 +42,8 @@ var (
 	daemonCoreID      = bridge.CurrentCoreIdentity
 )
 
-func currentVersion() string {
-	v, _, _ := strings.Cut(daemonCoreID(), "|")
+func (d *Server) currentVersion() string {
+	v, _, _ := strings.Cut(d.control.binID, "|")
 	return v
 }
 
@@ -99,45 +99,96 @@ type Server struct {
 	routes      *TargetCache
 }
 
-// binaryVerdict serializes probes and reuses the verdict while the installed file is unchanged.
+const versionProbeBudget = 500 * time.Millisecond
+
+type binaryStamp struct {
+	path        string
+	mtime, size int64
+}
+
+type pendingVersion struct {
+	done   chan struct{}
+	diskID string
+}
+
+// binaryVerdict shares one probe per file stamp and caches the last observed file's identity.
 type binaryVerdict struct {
-	mu          sync.Mutex
-	realPath    string
-	modUnixNano int64
-	size        int64
-	outdated    bool
+	mu      sync.Mutex
+	stamp   binaryStamp
+	diskID  string
+	pending map[binaryStamp]*pendingVersion
 }
 
 func (v *binaryVerdict) check(runningID, path string, probe func(string) string) bool {
+	if !bridge.IsCoreIdentityOlder("legacy", runningID) {
+		return false
+	}
+	stamp, diskID, pending := v.lookup(path, probe)
+	if stamp.path == "" {
+		return false
+	}
+	if pending != nil {
+		timer := time.NewTimer(versionProbeBudget)
+		defer timer.Stop()
+		select {
+		case <-pending.done:
+			diskID = pending.diskID
+		case <-timer.C:
+		}
+	}
+	if diskID == "" {
+		// Never execute the binary again to compute the fallback.
+		return bridge.OnDiskBinaryOutdated(runningID, stamp.path, nil)
+	}
+	return bridge.IsCoreIdentityOlder(runningID, diskID)
+}
+
+func (s binaryStamp) identity(version string) string {
+	return fmt.Sprintf("%s|%d|ondisk", strings.TrimSpace(version), s.mtime)
+}
+
+func (v *binaryVerdict) lookup(path string, probe func(string) string) (binaryStamp, string, *pendingVersion) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	realPath, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return false
+		return binaryStamp{}, "", nil
 	}
 	st, err := os.Stat(realPath)
 	if err != nil {
-		return false
+		return binaryStamp{}, "", nil
 	}
-	if v.realPath == realPath && v.modUnixNano == st.ModTime().UnixNano() && v.size == st.Size() {
-		return v.outdated
+	stamp := binaryStamp{realPath, st.ModTime().UnixNano(), st.Size()}
+	if v.stamp != stamp {
+		v.stamp, v.diskID = stamp, ""
 	}
-	if !bridge.IsCoreIdentityOlder("legacy", runningID) {
-		return false
+	if v.diskID != "" || probe == nil {
+		return stamp, v.diskID, nil
 	}
-	if probe == nil {
-		return bridge.OnDiskBinaryOutdated(runningID, realPath, nil)
+	pending := v.pending[stamp]
+	if pending == nil {
+		pending = &pendingVersion{done: make(chan struct{})}
+		if v.pending == nil {
+			v.pending = make(map[binaryStamp]*pendingVersion)
+		}
+		v.pending[stamp] = pending
+		go v.probe(stamp, pending, probe)
 	}
-	version := strings.TrimSpace(probe(realPath))
-	diskID := fmt.Sprintf("%s|%d|ondisk", version, st.ModTime().UnixNano())
-	// An unversioned identity sorts before every parseable core identity.
-	// Use the bridge parser to reject a failed probe without caching the fallback.
-	if !bridge.IsCoreIdentityOlder("legacy", diskID) {
-		return bridge.OnDiskBinaryOutdated(runningID, realPath, nil)
+	return stamp, "", pending
+}
+
+func (v *binaryVerdict) probe(stamp binaryStamp, pending *pendingVersion, probe func(string) string) {
+	diskID := stamp.identity(probe(stamp.path))
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if bridge.IsCoreIdentityOlder("legacy", diskID) {
+		pending.diskID = diskID
+		if v.stamp == stamp {
+			v.diskID = diskID
+		}
 	}
-	v.realPath, v.modUnixNano, v.size = realPath, st.ModTime().UnixNano(), st.Size()
-	v.outdated = bridge.IsCoreIdentityOlder(runningID, diskID)
-	return v.outdated
+	delete(v.pending, stamp)
+	close(pending.done)
 }
 
 type controlState struct {
@@ -170,6 +221,7 @@ type profilePool struct {
 // ServerConfig configures a gateway daemon. StartInst defaults to adapter.StartInstance.
 type ServerConfig struct {
 	Core          string // Executable used to start provider bridges.
+	CoreVersion   string // Compiled-in release version for core binary identity.
 	AnthropicBase *url.URL
 	StateDir      string
 	ProfileDirs   string
@@ -197,7 +249,7 @@ func NewServer(cfg ServerConfig) *Server {
 		daemonIdle = 0
 	}
 	if cfg.coreID == "" {
-		cfg.coreID = daemonCoreID()
+		cfg.coreID = daemonCoreID(cfg.CoreVersion)
 	}
 	binPath, _ := os.Executable()
 	d := &Server{
@@ -222,9 +274,10 @@ func NewServer(cfg ServerConfig) *Server {
 		},
 	}
 	d.routes = NewTargetCache(TargetCacheConfig{
-		StateDir: cfg.StateDir, ProfileDirs: cfg.ProfileDirs, Core: cfg.Core,
+		StateDir: cfg.StateDir, ProfileDirs: cfg.ProfileDirs, Core: cfg.Core, CoreVersion: cfg.CoreVersion,
 		AnthropicBase: cfg.AnthropicBase, Gateway: d.resolveGatewayPick,
 	})
+	d.routes.onZeroInFlight = d.routesIdle
 	return d
 }
 
@@ -254,7 +307,7 @@ func (d *Server) acquireControlLock() (func(), error) {
 }
 
 func (d *Server) armIdleDaemonLocked() {
-	if d.control.closed || d.control.draining || d.supervised || d.control.idleDaemon <= 0 || len(d.pool.leases) != 0 {
+	if d.control.closed || d.control.draining || d.supervised || d.control.idleDaemon <= 0 || !d.emptyLocked() {
 		return
 	}
 	d.control.evict.cancel()
@@ -403,7 +456,7 @@ func (d *Server) writeControlRecords() {
 		PID:        os.Getpid(),
 		Socket:     d.control.sockPath,
 		Binary:     d.control.binID,
-		Version:    currentVersion(),
+		Version:    d.currentVersion(),
 		Supervised: d.supervised,
 	})
 	_ = paths.AtomicWrite(paths.WriteIn{
@@ -450,7 +503,7 @@ func (d *Server) Close() {
 	d.control.closeOnce.Do(func() {
 		d.mu.Lock()
 		wasDraining := d.control.draining
-		zeroLeases := len(d.pool.leases) == 0
+		empty := d.emptyLocked()
 		shutdownTimeout := d.control.shutdownTimeout
 		d.control.closed = true
 		d.control.draining = true
@@ -474,7 +527,7 @@ func (d *Server) Close() {
 		d.routes.Close()
 		if srv != nil {
 			if shutdownTimeout <= 0 {
-				if wasDraining && zeroLeases {
+				if wasDraining && empty {
 					shutdownTimeout = daemonDrainShutdownTimeout
 				} else {
 					shutdownTimeout = daemonShutdownTimeout
@@ -646,14 +699,8 @@ func (d *Server) ReleaseLease(id uint64) {
 			}
 		}
 	}
-	if len(d.pool.leases) == 0 && !d.control.closed {
-		if d.control.draining {
-			d.control.closed = true
-			shouldClose = true
-		} else if !d.supervised && d.control.idleDaemon > 0 {
-			d.armIdleDaemonLocked()
-		}
-	}
+	shouldClose = d.finishDrainLocked()
+	d.armIdleDaemonLocked()
 	d.mu.Unlock()
 
 	if toClose != nil {
@@ -682,14 +729,24 @@ func (d *Server) expireIdleProfile(name string, dp *daemonProfile, gen uint64) {
 
 func (d *Server) expireIdleDaemon(gen uint64) {
 	d.mu.Lock()
-	if d.control.closed || d.supervised || len(d.pool.leases) != 0 || d.control.evict.gen != gen {
+	if d.control.closed || d.supervised || d.control.evict.gen != gen {
 		d.mu.Unlock()
 		return
 	}
-	d.control.closed = true
+	d.control.evict.timer = nil
+	if !d.emptyLocked() {
+		d.mu.Unlock()
+		return
+	}
+	// Recheck once admission is sealed; a route can start between the
+	// idle check and sealing. If that happens its release finishes the drain.
 	d.control.draining = true
+	d.routes.stopAccepting()
+	shouldClose := d.finishDrainLocked()
 	d.mu.Unlock()
-	d.Close()
+	if shouldClose {
+		d.Close()
+	}
 }
 
 // Evict removes name from the active profile pool, closing its instance immediately
@@ -713,23 +770,46 @@ func (d *Server) Evict(name string) {
 	}
 }
 
+func (d *Server) emptyLocked() bool {
+	return len(d.pool.leases) == 0 && d.routes.InFlight() == 0
+}
+
+func (d *Server) finishDrainLocked() bool {
+	if d.control.closed || !d.control.draining || !d.emptyLocked() {
+		return false
+	}
+	d.control.closed = true
+	return true
+}
+
+func (d *Server) routesIdle() {
+	d.mu.Lock()
+	shouldClose := d.finishDrainLocked()
+	if d.control.evict.timer == nil {
+		d.armIdleDaemonLocked()
+	}
+	d.mu.Unlock()
+	if shouldClose {
+		go d.Close()
+	}
+}
+
 // Drain unlinks the control socket so a newer binary can bind immediately,
-// keeping existing leases alive until they close, then exiting.
+// keeping existing leases and routed requests alive until they finish.
 func (d *Server) Drain() {
 	d.mu.Lock()
 	d.control.draining = true
+	d.routes.stopAccepting()
+	d.control.evict.cancel()
 	d.unlinkOwnedSocketLocked()
 	ln := d.control.ln
 	d.control.ln = nil
-	empty := len(d.pool.leases) == 0
-	if empty {
-		d.control.closed = true
-	}
+	shouldClose := d.finishDrainLocked()
 	d.mu.Unlock()
 	if ln != nil {
 		_ = ln.Close()
 	}
-	if empty {
+	if shouldClose {
 		go d.Close()
 	}
 }
@@ -745,19 +825,19 @@ func (d *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		PID:        os.Getpid(),
 		Binary:     d.control.binID,
 		ProxyEnv:   d.control.proxyEnv,
-		Version:    currentVersion(),
+		Version:    d.currentVersion(),
 		Supervised: d.supervised,
 		Draining:   d.control.draining,
 		Leases:     len(d.pool.leases),
 		Profiles:   names,
 	}
-	probe := d.control.versionProbe
+	path, probe := d.control.binPath, d.control.versionProbe
 	d.mu.Unlock()
 	// GH-2209: the file at my own path may carry a newer release than the code
 	// running (upgrade in place, supervised daemon never restarted). The
 	// release is asked of the binary itself — my identity only ever stamps my
 	// own version, which would tie every release comparison to mtime.
-	h.Outdated = d.binaryCheck.check(h.Binary, d.control.binPath, probe)
+	h.Outdated = d.binaryCheck.check(h.Binary, path, probe)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(h)
 }
@@ -864,7 +944,7 @@ func (d *Server) handleLease(w http.ResponseWriter, r *http.Request) {
 
 // RunDaemon is the `ccmorph-core daemon` entrypoint auto-spawned by `ccmorph run`
 // when no supervised `ccmorph serve` is listening on daemon.sock.
-func RunDaemon(args []string) int {
+func RunDaemon(args []string, coreVersion string) int {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	stateDir := fs.String("state-dir", paths.ProfileRoot(), "ccmorph state directory")
 	profileDirs := fs.String("profile-dirs", "", "ccmorph profiles directory")
@@ -875,7 +955,7 @@ func RunDaemon(args []string) int {
 	logf := func(format string, a ...any) {
 		fmt.Fprintf(os.Stderr, "[ccmorph-daemon] "+format+"\n", a...)
 	}
-	ds := NewServer(ServerConfig{StateDir: *stateDir, ProfileDirs: *profileDirs, Logf: logf})
+	ds := NewServer(ServerConfig{StateDir: *stateDir, ProfileDirs: *profileDirs, CoreVersion: coreVersion, Logf: logf})
 	if *idleSec > 0 {
 		ds.control.idleDaemon = time.Duration(*idleSec) * time.Second
 	}

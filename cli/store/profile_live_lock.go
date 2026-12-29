@@ -162,6 +162,10 @@ var liveBeforeLinkRemove func()
 // must refuse to start the session rather than run it through the window #185
 // covers (#205) can say which of the two it was (#217).
 func HoldLive(profiles, name string, log func(string)) (*os.File, error) {
+	return holdLive(profiles, name, log)
+}
+
+func holdLive(profiles, name string, log func(string)) (*os.File, error) {
 	lock := paths.LiveLockPath(profiles, name)
 	liveMu.Lock()
 	defer liveMu.Unlock()

@@ -12,18 +12,23 @@ import (
 // writers, clock and environment lookup future RC code uses instead of
 // process globals. The package has no init or mutable package state, so
 // ordinary ccmorph commands are unaffected.
+type runtimeInstall struct {
+	Executable   string
+	Here         string
+	InstallRoot  string
+	LibDir       string
+	ResolvedCore string
+}
+
 type Runtime struct {
 	Stdout io.Writer
 	Stderr io.Writer
 	Now    func() time.Time
 	Getenv func(string) string
 
-	Executable   string
-	Here         string
-	InstallRoot  string
-	LibDir       string
-	CorePath     string
-	ResolvedCore string
+	runtimeInstall
+	CorePath    string
+	CoreVersion string
 
 	StateRoot  func() string
 	ConfigRoot func() string
@@ -74,12 +79,14 @@ func newRuntime(executable string, stdout, stderr io.Writer, getenv func(string)
 		Now:    now,
 		Getenv: getenv,
 
-		Executable:   executable,
-		Here:         install.Here,
-		InstallRoot:  install.InstallRoot,
-		LibDir:       install.LibDir,
-		CorePath:     install.CorePath,
-		ResolvedCore: install.ResolvedCore(),
+		runtimeInstall: runtimeInstall{
+			Executable:   executable,
+			Here:         install.Here,
+			InstallRoot:  install.InstallRoot,
+			LibDir:       install.LibDir,
+			ResolvedCore: install.ResolvedCore(),
+		},
+		CorePath: install.CorePath,
 
 		StateRoot:  func() string { return stateRoot },
 		ConfigRoot: func() string { return configRoot },

@@ -128,12 +128,10 @@ func TestDispatchMainRepanicsUnexpectedValues(t *testing.T) {
 	}
 }
 
-func TestWireRuntime(t *testing.T) {
+func TestBridgeIdentityAndLookup(t *testing.T) {
 	isolateCoreEnvironment(t)
 	t.Setenv("PATH", t.TempDir())
-	bridge.SetCoreVersion("sentinel")
-	wireRuntime()
-	if got, _, _ := strings.Cut(bridge.BinaryIdentity(filepath.Join(t.TempDir(), "not-a-binary")), "|"); got != cli.Version {
+	if got, _, _ := strings.Cut(bridge.BinaryIdentity(filepath.Join(t.TempDir(), "not-a-binary"), cli.Version), "|"); got != cli.Version {
 		t.Errorf("bridge identity version = %q, want %q", got, cli.Version)
 	}
 	driver := bridge.BridgeDriverFor("cliproxyapi")

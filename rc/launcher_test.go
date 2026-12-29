@@ -45,7 +45,7 @@ func TestNativeLauncherCommands(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var output bytes.Buffer
-			if code := Main(tc.args, &output, &output); code != tc.code || !strings.Contains(output.String(), tc.msg) {
+			if code := Main(tc.args, "", &output, &output); code != tc.code || !strings.Contains(output.String(), tc.msg) {
 				t.Fatalf("exit %d, output %q; want %d and %q", code, output.String(), tc.code, tc.msg)
 			}
 		})
@@ -63,7 +63,7 @@ const launcherEndpointKey = "test-key-native-rc"
 func launcherTestSession(t *testing.T) *launcherSession {
 	t.Helper()
 	t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
-	rt, err := nativeRuntime(io.Discard, io.Discard)
+	rt, err := nativeRuntime("", io.Discard, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,9 +309,9 @@ func TestNativeRCChild(t *testing.T) {
 	args := os.Args[i+1:]
 	switch args[0] {
 	case "edge-proxy":
-		os.Exit(agentproxy.EdgeMain(args[1:], os.Stdout, os.Stderr))
+		os.Exit(agentproxy.EdgeMain(args[1:], "", os.Stdout, os.Stderr))
 	case "test-host":
-		rt, err := nativeRuntime(os.Stdout, os.Stderr)
+		rt, err := nativeRuntime("", os.Stdout, os.Stderr)
 		if err != nil {
 			t.Fatal(err)
 		}

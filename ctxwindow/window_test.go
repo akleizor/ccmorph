@@ -259,7 +259,7 @@ func TestModelChoiceDoesNotChangeTheRoute(t *testing.T) {
 // Python: model_window_test.test_every_shell_mapping_key_is_excluded_from_the_route.
 func TestEveryMappingKeyIsExcludedFromTheRoute(t *testing.T) {
 	n := 0
-	for _, key := range profile.MappingEnv {
+	for _, key := range profile.MappingEnv() {
 		if strings.HasPrefix(key, "ANTHROPIC_") {
 			n++
 			if !modelChoiceEnv.MatchString("env." + key) {

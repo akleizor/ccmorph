@@ -836,7 +836,7 @@ func TestEdgeMainFixtureEnvCoversEveryEdgeMainRead(t *testing.T) {
 // its edge, says what it holds and takes it back when it ends.
 func TestEdgeProxyAsAProcess(t *testing.T) {
 	if os.Getenv("EDGE_PROXY_HELPER") == "1" {
-		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_PROXY_ARGS"), " "), os.Stdout, os.Stderr))
+		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_PROXY_ARGS"), " "), "", os.Stdout, os.Stderr))
 	}
 	isolateEdgeMainEnv(t) // the child copies this environment: every EdgeMain read must be fixture-owned
 	state := t.TempDir()
@@ -925,7 +925,7 @@ func TestEdgeProxyConsumesTheKeyEvenWhenItCannotStart(t *testing.T) {
 	t.Setenv("RC_UPSTREAM", "http://127.0.0.1:9")
 	t.Setenv("RC_KEY_FILE", keyFile)
 	t.Setenv("RC_INFERENCE", filepath.Join(state, "inference"))
-	if code := EdgeMain([]string{"--listen", "127.0.0.1:0"}, io.Discard, io.Discard); code == 0 { // no --ca-dir
+	if code := EdgeMain([]string{"--listen", "127.0.0.1:0"}, "", io.Discard, io.Discard); code == 0 { // no --ca-dir
 		t.Fatal("started without a CA directory")
 	}
 	if _, err := os.Stat(keyFile); err == nil {
@@ -957,7 +957,7 @@ func TestEdgeMainLeaseValidationIgnoresTheCallersTicketBudget(t *testing.T) {
 	t.Setenv("RC_DAEMON_PROFILES", "")
 	t.Setenv("RC_KEY_FILE", keyFile) // read and consumed before lease validation, so it must be a real file
 	var errs bytes.Buffer
-	if code := EdgeMain([]string{"--listen", "127.0.0.1:0", "--ca-dir", filepath.Join(state, "ca")}, io.Discard, &errs); code == 0 {
+	if code := EdgeMain([]string{"--listen", "127.0.0.1:0", "--ca-dir", filepath.Join(state, "ca")}, "", io.Discard, &errs); code == 0 {
 		t.Fatal("a daemon edge without its lease configuration started")
 	}
 	if strings.Contains(errs.String(), "ticket") {
@@ -971,7 +971,7 @@ func TestEdgeMainLeaseValidationIgnoresTheCallersTicketBudget(t *testing.T) {
 // EdgeMain reads HTTPS_PROXY and forwards non-exempt CONNECT tunnels through it.
 func TestEdgeProxyHonorsHTTPSProxy(t *testing.T) {
 	if os.Getenv("EDGE_PROXY_UPSTREAM_HELPER") == "1" {
-		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_PROXY_ARGS"), " "), os.Stdout, os.Stderr))
+		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_PROXY_ARGS"), " "), "", os.Stdout, os.Stderr))
 	}
 	isolateEdgeMainEnv(t) // the child copies this environment: every EdgeMain read must be fixture-owned
 	var mu sync.Mutex

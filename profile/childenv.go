@@ -19,7 +19,7 @@ func ChildEnv(env, extraKeys, extraPrefixes []string) []string {
 // ReservedChildKey reports whether k is a backend credential or session marker
 // that must never be forwarded to a child process.
 func ReservedChildKey(k string) bool {
-	return slices.Contains(BackendEnv, k) || k == "CLAUDECODE" || k == "CLAUDE_CODE_SIMPLE" || k == "AGENT_DISPATCH_JOB"
+	return slices.Contains(BackendEnv(), k) || k == "CLAUDECODE" || k == "CLAUDE_CODE_SIMPLE" || k == "AGENT_DISPATCH_JOB"
 }
 
 func filterEnv(env []string, keep func(string) bool) []string {
@@ -34,7 +34,7 @@ func filterEnv(env []string, keep func(string) bool) []string {
 }
 
 func baseChildKey(k string) bool {
-	if slices.Contains(SessionProxyEnv, k) {
+	if slices.Contains(SessionProxyEnv(), k) {
 		return true
 	}
 	switch k {

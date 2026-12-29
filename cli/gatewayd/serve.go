@@ -131,8 +131,8 @@ func watchParentPID(pid int, stop <-chan struct{}) <-chan struct{} {
 // exposing locally configured profiles (apikey, provider, proxy, sub, token)
 // under /p/<profile>/<path> behind a single bearer/x-api-key token, while also
 // hosting the local Unix-socket daemon for `ccmorph run` sessions.
-func ServeIO(stateDir, profileDirs, core string, args []string, stdout, stderr io.Writer, stopCh <-chan struct{}) int {
-	return serveIO(ServerConfig{StateDir: stateDir, ProfileDirs: profileDirs, Core: core}, args, stdout, stderr, stopCh)
+func ServeIO(stateDir, profileDirs, core, coreVersion string, args []string, stdout, stderr io.Writer, stopCh <-chan struct{}) int {
+	return serveIO(ServerConfig{StateDir: stateDir, ProfileDirs: profileDirs, Core: core, CoreVersion: coreVersion}, args, stdout, stderr, stopCh)
 }
 
 func serveIO(serverCfg ServerConfig, args []string, stdout, stderr io.Writer, stopCh <-chan struct{}) int {

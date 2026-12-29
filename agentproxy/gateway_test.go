@@ -3,6 +3,7 @@ package agentproxy
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -714,4 +715,10 @@ func TestGatewayServeErrorLoggedAndDoneCloses(t *testing.T) {
 	if !strings.Contains(joined, "gateway: serve failed:") {
 		t.Fatalf("expected serve failure log, got %q", joined)
 	}
+}
+
+func TestGatewayCloseBoundsHungHandler(t *testing.T) {
+	srv, _, done, resp := hungProxyServer(t)
+	g := &Gateway{srv: srv, done: done, shutdownTimeout: 50 * time.Millisecond}
+	assertHungProxyShutdown(t, resp, g.Close, context.DeadlineExceeded)
 }

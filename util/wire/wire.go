@@ -24,7 +24,7 @@ const (
 )
 
 // JSWS is the ECMAScript WhiteSpace + LineTerminator set, one rune each.
-var JSWS = string([]rune{9, 11, 12, 32, 0xa0, 0xfeff, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 10, 13})
+const JSWS = "\t\v\f \u00a0\ufeff\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\n\r"
 
 // TrimJS trims ECMAScript WhiteSpace and LineTerminator runes from s.
 func TrimJS(s string) string { return strings.Trim(s, JSWS) }

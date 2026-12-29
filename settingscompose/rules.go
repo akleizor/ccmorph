@@ -109,7 +109,7 @@ func envRule(path []string, mapping, strip map[string]bool) pathRule {
 	key := path[1]
 	mapped, present := mapping[key]
 	_, stripped := strip[key]
-	proxy := slices.Contains(profile.SessionProxyEnv, key)
+	proxy := slices.Contains(profile.SessionProxyEnv(), key)
 	model := key == "ANTHROPIC_MODEL" || key == "CLAUDE_CODE_EFFORT_LEVEL"
 	var rule pathRule
 	if mapped || proxy || model {
@@ -118,7 +118,7 @@ func envRule(path []string, mapping, strip map[string]bool) pathRule {
 	if present || model {
 		rule |= stripBeforeSaved
 	}
-	if stripped || proxy || slices.Contains(profile.TicketBudgetEnv, key) {
+	if stripped || proxy || slices.Contains(profile.TicketBudgetEnv(), key) {
 		rule |= stripAfterSaved
 	}
 	return rule

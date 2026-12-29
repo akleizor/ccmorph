@@ -32,8 +32,10 @@ const (
 	DefaultMeteredReserve int64 = 250000
 )
 
-// TicketBudgetEnv is every ticket-budget control variable.
-var TicketBudgetEnv = []string{RemainingBudgetEnv, MaxAttemptBudgetEnv, MeteredBudgetEnv, MeteredReserveEnv}
+// TicketBudgetEnv returns every ticket-budget control variable.
+func TicketBudgetEnv() []string {
+	return []string{RemainingBudgetEnv, MaxAttemptBudgetEnv, MeteredBudgetEnv, MeteredReserveEnv}
+}
 
 // TicketBudget selects exactly one admission policy: a non-refundable maximum
 // or a positive hold reconciled against each completed response.
@@ -158,7 +160,7 @@ func parseMicroUSD(name, raw string) (int64, error) {
 // IsTicketBudgetEnv reports whether an environ entry holds a budget control.
 func IsTicketBudgetEnv(entry string) bool {
 	k, _, _ := strings.Cut(entry, "=")
-	return slices.Contains(TicketBudgetEnv, k)
+	return slices.Contains(TicketBudgetEnv(), k)
 }
 
 // WithoutTicketBudget copies an environment without the caller's controls.

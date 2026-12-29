@@ -3,6 +3,7 @@ package translator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -635,5 +636,45 @@ func TestThinkingDisabledOmitsEffortOnOpenAIDialects(t *testing.T) {
 	}
 	if _, has := chatOut["reasoning_effort"]; has {
 		t.Fatalf("chat must omit reasoning_effort when thinking is disabled: %v", chatOut)
+	}
+}
+
+func TestTranslatorShutdownBoundsHungHandler(t *testing.T) {
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer ts.Close()
+	defer close(release)
+	client := ts.Client()
+	client.Timeout = 2 * time.Second
+	resp, err := client.Get(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- shutdownHTTPServer(ts.Config, 50*time.Millisecond) }()
+	deadline := time.NewTimer(250 * time.Millisecond)
+	defer deadline.Stop()
+	select {
+	case err := <-shutdown:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdown error = %v, want deadline exceeded", err)
+		}
+	case <-deadline.C:
+		t.Fatal("shutdown blocked on the hung handler")
+	}
+	read := make(chan error, 1)
+	go func() { _, err := io.ReadAll(resp.Body); read <- err }()
+	select {
+	case err := <-read:
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("active connection read error = %v, want unexpected EOF", err)
+		}
+	case <-deadline.C:
+		t.Fatal("shutdown returned without force-closing the active connection")
 	}
 }

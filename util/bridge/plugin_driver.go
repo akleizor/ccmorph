@@ -199,7 +199,7 @@ func (s *ExternalDriverSpec) driver() BridgeDriver {
 		CheckTimeout: time.Duration(s.CheckTimeoutSec) * time.Second,
 	}
 	if s.VersionStamped {
-		d.stale = func(argv []string, port, tmp, _, id string, hasID, held bool) bool {
+		d.stale = func(argv []string, port, tmp, _, id, coreVersion string, hasID, held bool) bool {
 			if !hasID {
 				id, hasID = probeHealthPath(port, s.HealthPath)
 			}
@@ -210,7 +210,7 @@ func (s *ExternalDriverSpec) driver() BridgeDriver {
 			if why != "" {
 				return false
 			}
-			return staleIdentity(argv[len(argv)-len(s.StartArgs)-1], tmp, id, BinaryIdentity(bin), held)
+			return staleIdentity(argv[len(argv)-len(s.StartArgs)-1], tmp, id, BinaryIdentity(bin, coreVersion), held)
 		}
 	}
 	d.VerifyLogin = s.verifyLogin

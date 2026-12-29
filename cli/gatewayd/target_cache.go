@@ -17,24 +17,26 @@ import (
 // Gateway acquires a non-native gateway target. Its Release ends the backend
 // hold; a non-nil liveness probe also opts that hold into idle eviction.
 type TargetCacheConfig struct {
-	StateDir, ProfileDirs, Core, LogPath string
-	AnthropicBase                        *url.URL
-	Gateway                              func(agentproxy.Target, agentproxy.Pick) (agentproxy.Target, func() bool, error)
-	CacheGateway                         bool // The session caches daemon leases; the server leases per request.
-	GatewayIdle                          time.Duration
-	Now                                  func() time.Time
-	AfterFunc                            func(time.Duration, func()) *time.Timer
+	StateDir, ProfileDirs, Core, CoreVersion, LogPath string
+	AnthropicBase                                     *url.URL
+	Gateway                                           func(agentproxy.Target, agentproxy.Pick) (agentproxy.Target, func() bool, error)
+	CacheGateway                                      bool // The session caches daemon leases; the server leases per request.
+	GatewayIdle                                       time.Duration
+	Now                                               func() time.Time
+	AfterFunc                                         func(time.Duration, func()) *time.Timer
 }
 
 // TargetCache owns one cached backend hold per profile. Each successful Resolve
 // borrows that hold until the returned target's Release is called.
 type TargetCache struct {
-	cfg      TargetCacheConfig
-	base     url.URL
-	mu       sync.Mutex
-	closed   bool
-	confMeta map[string]*CachedConfMeta
-	entries  map[string]*cachedTarget
+	cfg            TargetCacheConfig
+	base           url.URL
+	mu             sync.Mutex
+	closed         bool
+	confMeta       map[string]*CachedConfMeta
+	entries        map[string]*cachedTarget
+	inFlight       int
+	onZeroInFlight func() // Set before the cache is used.
 }
 
 type cachedTarget struct {
@@ -87,6 +89,29 @@ func statConfStamp(dir, name string) (ConfStamp, error) {
 	return ConfStamp{ModUnixNano: st.ModTime().UnixNano(), Size: st.Size()}, nil
 }
 
+// InFlight counts admitted uses, including evicted and uncached targets.
+func (c *TargetCache) InFlight() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.inFlight
+}
+
+func (c *TargetCache) stopAccepting() {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+}
+
+func (c *TargetCache) finishUse() {
+	c.mu.Lock()
+	c.inFlight--
+	empty := c.inFlight == 0
+	c.mu.Unlock()
+	if empty && c.onZeroInFlight != nil {
+		c.onZeroInFlight()
+	}
+}
+
 // Resolve acquires a target use. Call Release when the request, including its
 // response stream, is finished. Releases are idempotent.
 func (c *TargetCache) Resolve(pick agentproxy.Pick) (agentproxy.Target, error) {
@@ -96,15 +121,22 @@ func (c *TargetCache) Resolve(pick agentproxy.Pick) (agentproxy.Target, error) {
 	}
 	if e == nil {
 		t, _, err := c.build(meta, pick)
-		if err == nil && t.Release == nil {
-			t.Release = func() {}
+		if err != nil {
+			c.finishUse()
+			return t, err
 		}
-		return t, err
+		release := t.Release
+		t.Release = sync.OnceFunc(func() {
+			defer c.finishUse()
+			if release != nil {
+				release()
+			}
+		})
+		return t, nil
 	}
 
 	e.once.Do(func() { c.populate(e, meta, pick) })
-	var once sync.Once
-	release := func() { once.Do(func() { c.releaseUse(pick.Word, e) }) }
+	release := sync.OnceFunc(func() { c.releaseUse(pick.Word, e) })
 	if e.err != nil {
 		release()
 		return agentproxy.Target{}, e.err
@@ -152,6 +184,7 @@ func (c *TargetCache) checkout(pick agentproxy.Pick) (*CachedConfMeta, *cachedTa
 		}
 		c.confMeta[name] = meta
 	}
+	c.inFlight++
 	if isGateway(meta.Type) && !c.cfg.CacheGateway {
 		return meta, nil, nil
 	}
@@ -203,7 +236,7 @@ func (c *TargetCache) populate(e *cachedTarget, meta *CachedConfMeta, pick agent
 		t, err = targetFromMeta(meta, c.base)
 		if err == nil {
 			t, hb.b, hb.auth, err = resolveNonGatewayTarget(meta.Type, meta.Env, t, c.cfg.StateDir,
-				c.cfg.ProfileDirs, c.cfg.Core, c.cfg.LogPath, pick.Word, ClaudeAuthCmd)
+				c.cfg.ProfileDirs, c.cfg.Core, c.cfg.CoreVersion, c.cfg.LogPath, pick.Word, ClaudeAuthCmd)
 		}
 	}
 	c.mu.Lock()
@@ -244,6 +277,7 @@ func (c *TargetCache) evictLocked(name string) func() {
 }
 
 func (c *TargetCache) releaseUse(name string, e *cachedTarget) {
+	defer c.finishUse()
 	c.mu.Lock()
 	e.inFlight--
 	release := e.detachLocked()

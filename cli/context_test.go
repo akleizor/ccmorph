@@ -169,7 +169,7 @@ func TestContextEnvHonoursUserAutoCompactFlag(t *testing.T) {
 	t.Setenv("CCMORPH_ATTEMPT", "")
 	l := storeTestLauncher(t, "gw",
 		"type=apikey\nbase_url=https://gw.test\ncontext_window.model-a=131072\n", "")
-	l.env.launchEnv = profile.LaunchEnv
+	l.env.launchEnv = profile.LaunchEnv()
 	settingsPath := filepath.Join(l.profileDirs, "gw", "settings.json")
 
 	penv := []string{"ANTHROPIC_BASE_URL=https://gw.test", "ANTHROPIC_MODEL=model-a"}

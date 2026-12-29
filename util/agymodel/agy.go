@@ -109,7 +109,7 @@ func ParseAgyModels(out []byte) []AgyModel {
 
 // agyEffortLevels extends profile.Efforts (the repo's SSOT for effort levels)
 // with "none", which agy accepts when thinking is disabled.
-var agyEffortLevels = append([]string{"none"}, profile.Efforts...)
+var agyEffortLevels = append([]string{"none"}, profile.Efforts()...)
 
 // IsAgyEffort reports whether level is an effort value agy's --effort accepts.
 func IsAgyEffort(level string) bool {

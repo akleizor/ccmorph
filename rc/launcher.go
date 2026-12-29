@@ -38,7 +38,7 @@ const (
 	startupPoll        = 100 * time.Millisecond
 )
 
-func nativeRuntime(stdout, stderr io.Writer) (*Runtime, error) {
+func nativeRuntime(coreVersion string, stdout, stderr io.Writer) (*Runtime, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -50,6 +50,7 @@ func nativeRuntime(stdout, stderr io.Writer) (*Runtime, error) {
 	// ResolveInstall's defaults are relative to the legacy add-on. Native
 	// entrypoints already run inside the core, including when invoked by link.
 	rt.CorePath = exe
+	rt.CoreVersion = coreVersion
 	rt.ResolvedCore = (InstallPaths{CorePath: exe}).ResolvedCore()
 	return rt, nil
 }
@@ -85,7 +86,7 @@ func raiseNofile() error {
 
 // Main runs the native ccmorph-rc entrypoint. On a successful host launch it
 // replaces itself with Claude, preserving the PID that owns the private edge.
-func Main(argv []string, stdout, stderr io.Writer) int {
+func Main(argv []string, coreVersion string, stdout, stderr io.Writer) int {
 	if code, handled := runPrintEnv(argv, stdout, stderr); handled {
 		return code
 	}
@@ -93,7 +94,7 @@ func Main(argv []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return rcArgError(err, stdout, stderr)
 	}
-	rt, err := nativeRuntime(stdout, stderr)
+	rt, err := nativeRuntime(coreVersion, stdout, stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "ccmorph-rc:", err)
 		return RefusalExitCode
@@ -122,7 +123,7 @@ func runPrintEnv(argv []string, stdout, stderr io.Writer) (int, bool) {
 	if mode != "--print-strip-env" && mode != "--print-session-env" && mode != "--print-route-env" {
 		return 0, false
 	}
-	rt, err := nativeRuntime(stdout, stderr)
+	rt, err := nativeRuntime("", stdout, stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "ccmorph-rc:", err)
 		return RefusalExitCode, true
@@ -430,7 +431,7 @@ func (s *launcherSession) ownEdge(ctx context.Context, args LauncherArgs, overri
 		// Gateway routes lease the adapter from the single ccmorph daemon.
 		// Prewarm the lease so the detached edge-proxy acquires it quickly;
 		// the edge process itself holds the lease while it runs.
-		lease, ok := daemonclient.AcquireDaemonLease(s.rt.CorePath, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), args.Route, p.Model, "subagent", os.Getpid(), s.rt.Stderr)
+		lease, ok := daemonclient.AcquireDaemonLease(s.rt.CorePath, s.rt.CoreVersion, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), args.Route, p.Model, "subagent", os.Getpid(), s.rt.Stderr)
 		if !ok {
 			return EdgeRecord{}, nil, fmt.Errorf("route profile %q: adapter did not start (see %s)", args.Route, daemonclient.DaemonLogPath(s.rt.StateRoot()))
 		}
@@ -972,7 +973,7 @@ func (s *launcherSession) buildHandoffRecord(ctx context.Context, target, model 
 		// Gateway routes lease the adapter from the single ccmorph daemon. The
 		// lease is prewarmed here so the edge's Take is fast; the edge process
 		// acquires and holds its own lease when it takes the handoff.
-		lease, ok := daemonclient.AcquireDaemonLease(s.rt.CorePath, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), target, model, "subagent", owner, s.rt.Stderr)
+		lease, ok := daemonclient.AcquireDaemonLease(s.rt.CorePath, s.rt.CoreVersion, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), target, model, "subagent", owner, s.rt.Stderr)
 		if !ok {
 			return HandoffRecord{}, nil, fmt.Errorf("route profile %q: adapter did not start (see %s)", target, daemonclient.DaemonLogPath(s.rt.StateRoot()))
 		}

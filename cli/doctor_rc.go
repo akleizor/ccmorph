@@ -182,7 +182,8 @@ func readHostedEdge(l *runtimeEnv, name string) (served map[string]string, edgeP
 
 func remoteControlRequestedTiers(l *runtimeEnv, name string, f, overrides map[string]string) map[string]string {
 	want := map[string]string{}
-	for _, tier := range modelid.TierWords {
+	words := modelid.TierWords()
+	for _, tier := range words {
 		if m, ok := resolveTier(tier,
 			func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
 			func(t string) (string, bool) { return l.profiles.tierAlias(name, t) }); ok &&
@@ -191,7 +192,7 @@ func remoteControlRequestedTiers(l *runtimeEnv, name string, f, overrides map[st
 		}
 	}
 	for alias, model := range overrides {
-		if slices.Contains(modelid.TierWords, alias) {
+		if slices.Contains(words, alias) {
 			want[alias] = model
 		}
 	}

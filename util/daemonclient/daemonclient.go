@@ -112,7 +112,7 @@ type EvictRequest struct {
 // settings, without ever exposing proxy credentials over /health.
 func AmbientProxyFingerprint() string {
 	h := sha256.New()
-	for _, k := range profile.SessionProxyEnv {
+	for _, k := range profile.SessionProxyEnv() {
 		v, ok := os.LookupEnv(k)
 		if ok {
 			fmt.Fprintf(h, "%s=1:%s\x00", k, v)
@@ -479,11 +479,11 @@ func waitDaemonReady(sockPath, logPath string, died <-chan struct{}) error {
 	return fmt.Errorf("daemon did not become ready within %ds (see %s)", int(daemonStartTimeout.Seconds()), logPath)
 }
 
-func desiredCoreIdentity(core string) string {
+func desiredCoreIdentity(core, coreVersion string) string {
 	if core != "" {
-		return bridge.BinaryIdentity(core)
+		return bridge.BinaryIdentity(core, coreVersion)
 	}
-	return bridge.CurrentCoreIdentity()
+	return bridge.CurrentCoreIdentity(coreVersion)
 }
 
 func ensureDaemonRunning(core, stateDir, profileDirs, wantBin, wantProxy string) (string, error) {
@@ -661,7 +661,7 @@ func readLeaseResponse(resp *http.Response, tr *http.Transport, cancel context.C
 // AcquireDaemonLease acquires a gateway route lease from the single daemon,
 // spawning it when necessary. The returned lease stays alive until Close is
 // called or the daemon's stream ends (Dead/Lost).
-func AcquireDaemonLease(core, stateDir, profileDirs, profileName, model, role string, launcherPID int, errw io.Writer) (*DaemonLease, bool) {
+func AcquireDaemonLease(core, coreVersion, stateDir, profileDirs, profileName, model, role string, launcherPID int, errw io.Writer) (*DaemonLease, bool) {
 	if errw == nil {
 		errw = io.Discard
 	}
@@ -676,7 +676,7 @@ func AcquireDaemonLease(core, stateDir, profileDirs, profileName, model, role st
 	stopProgress := startLeaseProgress(errw, profileName, bare)
 	defer stopProgress()
 
-	wantBin := desiredCoreIdentity(core)
+	wantBin := desiredCoreIdentity(core, coreVersion)
 	wantProxy := AmbientProxyFingerprint()
 	const maxAttempts = 5
 	retryWait := 50 * time.Millisecond

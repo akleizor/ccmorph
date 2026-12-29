@@ -378,7 +378,7 @@ const msg = "no key may carry the [1m] suffix"
 
 // scanNonTestInit flags any package-level `func init()` in non-test Go files.
 // Cross-layer hooks and verbs must be wired explicitly at process entrypoints
-// (e.g. wireRuntime in cmd/ccmorph-core/main.go), never via hidden init side effects.
+// (e.g. in cmd/ccmorph-core/main.go), never via hidden init side effects.
 func scanNonTestInit(tree fs.FS) ([]token.Position, error) {
 	var findings []token.Position
 	files, err := walkNonTestGo(tree, func(_ string, f *ast.File, fset *token.FileSet) {
@@ -730,6 +730,7 @@ func guardTypeCheck(t *testing.T, fset *token.FileSet, cfg types.Config, importP
 	t.Helper()
 	info := &types.Info{
 		Types:      map[ast.Expr]types.TypeAndValue{},
+		Defs:       map[*ast.Ident]types.Object{},
 		Uses:       map[*ast.Ident]types.Object{},
 		Selections: map[*ast.SelectorExpr]*types.Selection{},
 	}
@@ -778,11 +779,10 @@ func writesFunctionField(target ast.Expr, values []ast.Expr, index int, info *ty
 
 func scanExportedMutableHooks(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 	var findings []string
-	str := types.Typ[types.String]
-	allowed := []types.Type{types.Universe.Lookup("error").Type(), str, types.NewSlice(str)}
+	errType := types.Universe.Lookup("error").Type()
 	for _, name := range pkg.Scope().Names() {
 		v, ok := pkg.Scope().Lookup(name).(*types.Var)
-		if !ok || !v.Exported() || slices.ContainsFunc(allowed, func(want types.Type) bool { return types.Identical(v.Type(), want) }) {
+		if !ok || !v.Exported() || types.Identical(v.Type(), errType) {
 			continue
 		}
 		findings = append(findings, fmt.Sprintf("%s: exported mutable hook var %s (%s)", fset.PositionFor(v.Pos(), false), v.Name(), v.Type()))
@@ -790,16 +790,11 @@ func scanExportedMutableHooks(fset *token.FileSet, files []*ast.File, pkg *types
 	for _, f := range files {
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || !isExportedSetter(fn.Name.Name) {
+			if !ok || !ast.IsExported(fn.Name.Name) {
 				continue
 			}
 			pos := fset.PositionFor(fn.Pos(), false)
-			// SetCoreVersion is the single build-version handoff: cmd/*/main.go
-			// supplies the version stamped at link time, not a runtime hook.
-			if fn.Recv == nil && filepath.ToSlash(pos.Filename) == "util/bridge/bridge.go" && fn.Name.Name == "SetCoreVersion" {
-				continue
-			}
-			if setterMutatesHook(fn, info) {
+			if exportedMutatesGlobalOrHook(fn, info) {
 				findings = append(findings, fmt.Sprintf("%s: exported mutable hook setter %s", pos, fn.Name.Name))
 			}
 		}
@@ -813,21 +808,22 @@ func isExportedSetter(name string) bool {
 	return ok && unicode.IsUpper(first)
 }
 
-func setterMutatesHook(fn *ast.FuncDecl, info *types.Info) bool {
+func exportedMutatesGlobalOrHook(fn *ast.FuncDecl, info *types.Info) bool {
+	isMethodSetter := fn.Recv != nil && isExportedSetter(fn.Name.Name)
 	for node := range ast.Preorder(fn) {
 		switch stmt := node.(type) {
 		case *ast.AssignStmt:
 			for i, target := range stmt.Lhs {
-				if fn.Recv == nil && isGlobalAssignment(target, info) || fn.Recv != nil && writesFunctionField(target, stmt.Rhs, i, info) {
+				if isGlobalAssignment(target, info) || (isMethodSetter && writesFunctionField(target, stmt.Rhs, i, info)) {
 					return true
 				}
 			}
 		case *ast.IncDecStmt:
-			if fn.Recv == nil && isGlobalAssignment(stmt.X, info) {
+			if isGlobalAssignment(stmt.X, info) {
 				return true
 			}
 		case *ast.RangeStmt:
-			if fn.Recv == nil && stmt.Tok == token.ASSIGN && (isGlobalAssignment(stmt.Key, info) || isGlobalAssignment(stmt.Value, info)) {
+			if stmt.Tok == token.ASSIGN && (isGlobalAssignment(stmt.Key, info) || isGlobalAssignment(stmt.Value, info)) {
 				return true
 			}
 		}
@@ -861,16 +857,22 @@ var Now = time.Now
 type Hook func()
 var H Hook
 var Hooks = map[string]func(){}
+var Label = "x"
+var Keys = []string{"a"}
 var probeTimeout time.Duration
+var globalV int
+var pkgHook func()
 func SetProbeTimeout(d time.Duration) { probeTimeout = d }
+func RegisterHook(fn func()) { pkgHook = fn }
 type S struct { fn func(); value any }
+func (s *S) SetGlobal(v int) { globalV = v }
 func (s *S) SetStartInst(fn func()) { s.fn = fn }
 func (s *S) SetGatewayHooks(fn Hook) { s.value = fn }
 `)},
 		"pkg/ok.go": {Data: []byte(`package pkg
 var Err error
-var Text string
-var Words []string
+const ConstLabel = "x"
+func KeysCopy() []string { return []string{"a"} }
 func SetNothing() { probeTimeout := 1; _ = probeTimeout }
 func (s *S) SetValue(v string) { s.value = v }
 `)},
@@ -882,10 +884,14 @@ var TestHook func()
 	want := []string{
 		"pkg/bad.go:5:5: exported mutable hook var H (example.com/fixture.Hook)",
 		"pkg/bad.go:6:5: exported mutable hook var Hooks (map[string]func())",
+		"pkg/bad.go:8:5: exported mutable hook var Keys ([]string)",
+		"pkg/bad.go:7:5: exported mutable hook var Label (string)",
 		"pkg/bad.go:3:5: exported mutable hook var Now (func() time.Time)",
-		"pkg/bad.go:8:1: exported mutable hook setter SetProbeTimeout",
-		"pkg/bad.go:10:1: exported mutable hook setter SetStartInst",
-		"pkg/bad.go:11:1: exported mutable hook setter SetGatewayHooks",
+		"pkg/bad.go:12:1: exported mutable hook setter SetProbeTimeout",
+		"pkg/bad.go:13:1: exported mutable hook setter RegisterHook",
+		"pkg/bad.go:15:1: exported mutable hook setter SetGlobal",
+		"pkg/bad.go:16:1: exported mutable hook setter SetStartInst",
+		"pkg/bad.go:17:1: exported mutable hook setter SetGatewayHooks",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("self-test findings = %q, want %q", got, want)
@@ -1007,42 +1013,106 @@ func testBad(srv *http.Server) {
 	}
 }
 
-// The structural guard requires a graceful shutdown path. Runtime tests check
-// that shutdown is bounded and falls back to Close when the deadline expires.
-func scanMissingHTTPShutdown(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
-	var server token.Pos
-	for _, f := range files {
-		for node := range ast.Preorder(f) {
-			switch n := node.(type) {
-			case *ast.CompositeLit:
-				if !server.IsValid() && isHTTPServer(info.TypeOf(n)) {
-					server = n.Pos()
-				}
-			case *ast.CallExpr:
-				sel, ok := ast.Unparen(n.Fun).(*ast.SelectorExpr)
-				if !ok || (sel.Sel.Name != "Serve" && sel.Sel.Name != "Shutdown") {
-					continue
-				}
-				method, ok := info.Uses[sel.Sel].(*types.Func)
-				if !ok || method.Signature().Recv() == nil || !isHTTPServer(method.Signature().Recv().Type()) {
-					continue
-				}
-				if sel.Sel.Name == "Shutdown" {
-					return nil
-				}
-				if !server.IsValid() {
-					server = n.Pos()
-				}
+type httpFlowNode struct {
+	pos token.Pos
+	obj types.Object
+}
+
+func (n httpFlowNode) valid() bool { return n.pos != 0 || n.obj != nil }
+
+var httpShutdownSink = httpFlowNode{pos: -1}
+
+type httpServerOrigin struct {
+	pos  token.Pos
+	node httpFlowNode
+}
+
+type httpServerShutdownCall struct {
+	pos  token.Pos
+	fn   *ast.FuncDecl
+	recv httpFlowNode
+	ctx  ast.Expr
+}
+
+type httpServerFlow struct {
+	fset         *token.FileSet
+	pkg          *types.Package
+	info         *types.Info
+	edges        map[httpFlowNode][]httpFlowNode
+	params       map[*types.Func][]*types.Var
+	literals     []httpServerOrigin
+	serveSites   []httpServerOrigin
+	shutdowns    []httpServerShutdownCall
+	closeTargets map[*ast.FuncDecl]map[httpFlowNode]bool
+	ctxSources   map[*types.Var][]ast.Expr
+	ctxReturns   map[*types.Func][]ast.Expr
+	findings     []string
+}
+
+func (g *httpServerFlow) addEdge(src, dst httpFlowNode) {
+	if !src.valid() || !dst.valid() || src == dst {
+		return
+	}
+	g.edges[src] = append(g.edges[src], dst)
+}
+
+func (g *httpServerFlow) nodeOf(expr ast.Expr) httpFlowNode {
+	for {
+		expr = ast.Unparen(expr)
+		u, ok := expr.(*ast.UnaryExpr)
+		if !ok || (u.Op != token.AND && u.Op != token.ARROW) {
+			break
+		}
+		expr = u.X
+	}
+	switch e := expr.(type) {
+	case *ast.CompositeLit:
+		if isHTTPServer(g.info.TypeOf(e)) {
+			return httpFlowNode{pos: e.Pos()}
+		}
+	case *ast.Ident:
+		if e.Name != "_" {
+			if obj := g.info.ObjectOf(e); obj != nil {
+				return httpFlowNode{obj: obj}
 			}
 		}
+	case *ast.SelectorExpr:
+		if sel := g.info.Selections[e]; sel != nil {
+			return httpFlowNode{obj: sel.Obj()}
+		}
+		if obj := g.info.Uses[e.Sel]; obj != nil {
+			return httpFlowNode{obj: obj}
+		}
+	case *ast.IndexExpr:
+		return g.nodeOf(e.X)
+	case *ast.CallExpr:
+		if fn := calleeFunc(e, g.info); fn != nil && fn.Pkg() == g.pkg {
+			return httpFlowNode{obj: fn}
+		}
 	}
-	if server.IsValid() {
-		return []string{fmt.Sprintf("%s: package uses http.Server without calling Shutdown", fset.PositionFor(server, false))}
+	return httpFlowNode{}
+}
+
+func calleeFunc(call *ast.CallExpr, info *types.Info) *types.Func {
+	switch fun := ast.Unparen(call.Fun).(type) {
+	case *ast.Ident:
+		fn, _ := info.Uses[fun].(*types.Func)
+		return fn
+	case *ast.SelectorExpr:
+		if sel := info.Selections[fun]; sel != nil {
+			fn, _ := sel.Obj().(*types.Func)
+			return fn
+		}
+		fn, _ := info.Uses[fun.Sel].(*types.Func)
+		return fn
 	}
 	return nil
 }
 
 func isHTTPServer(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
 	if ptr, ok := types.Unalias(typ).(*types.Pointer); ok {
 		typ = ptr.Elem()
 	}
@@ -1050,44 +1120,596 @@ func isHTTPServer(typ types.Type) bool {
 	return ok && named.Obj().Name() == "Server" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "net/http"
 }
 
+func containsHTTPServer(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	if isHTTPServer(typ) {
+		return true
+	}
+	switch t := types.Unalias(typ).(type) {
+	case *types.Pointer:
+		return containsHTTPServer(t.Elem())
+	case *types.Slice:
+		return containsHTTPServer(t.Elem())
+	case *types.Array:
+		return containsHTTPServer(t.Elem())
+	case *types.Chan:
+		return containsHTTPServer(t.Elem())
+	case *types.Map:
+		return containsHTTPServer(t.Key()) || containsHTTPServer(t.Elem())
+	case *types.Tuple:
+		for i := range t.Len() {
+			if containsHTTPServer(t.At(i).Type()) {
+				return true
+			}
+		}
+	case *types.Named:
+		if _, isStruct := t.Underlying().(*types.Struct); !isStruct {
+			return containsHTTPServer(t.Underlying())
+		}
+	}
+	return false
+}
+
+func isContextType(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	named, ok := types.Unalias(typ).(*types.Named)
+	return ok && named.Obj().Name() == "Context" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "context"
+}
+
+func (g *httpServerFlow) collectFuncDecls(files []*ast.File) {
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			fnObj, ok := g.info.Defs[fd.Name].(*types.Func)
+			if !ok {
+				continue
+			}
+			var params []*types.Var
+			if fd.Type.Params != nil {
+				for _, field := range fd.Type.Params.List {
+					if len(field.Names) == 0 {
+						params = append(params, nil)
+						continue
+					}
+					for _, name := range field.Names {
+						v, _ := g.info.Defs[name].(*types.Var)
+						params = append(params, v)
+					}
+				}
+			}
+			g.params[fnObj] = params
+		}
+	}
+}
+
+func (g *httpServerFlow) recordAssign(lhs, rhs ast.Expr) {
+	if idx, ok := ast.Unparen(lhs).(*ast.IndexExpr); ok {
+		if containsHTTPServer(g.info.TypeOf(idx.Index)) {
+			g.addEdge(g.nodeOf(idx.Index), g.nodeOf(idx.X))
+		}
+		if containsHTTPServer(g.info.TypeOf(rhs)) {
+			g.addEdge(g.nodeOf(rhs), g.nodeOf(idx.X))
+		}
+		return
+	}
+	if isContextType(g.info.TypeOf(lhs)) {
+		if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && id.Name != "_" {
+			if v, ok := g.info.ObjectOf(id).(*types.Var); ok {
+				g.ctxSources[v] = append(g.ctxSources[v], rhs)
+			}
+		}
+	}
+	if containsHTTPServer(g.info.TypeOf(lhs)) {
+		dst := g.nodeOf(lhs)
+		if call, ok := ast.Unparen(rhs).(*ast.CallExpr); ok && isBuiltinAppend(call, g.info) {
+			for _, arg := range call.Args {
+				if containsHTTPServer(g.info.TypeOf(arg)) {
+					g.addEdge(g.nodeOf(arg), dst)
+				}
+			}
+			return
+		}
+		g.addEdge(g.nodeOf(rhs), dst)
+	}
+}
+
+func isBuiltinAppend(call *ast.CallExpr, info *types.Info) bool {
+	id, ok := ast.Unparen(call.Fun).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	b, ok := info.Uses[id].(*types.Builtin)
+	return ok && b.Name() == "append"
+}
+
+func (g *httpServerFlow) recordCall(call *ast.CallExpr, curFn *ast.FuncDecl) {
+	fn := calleeFunc(call, g.info)
+	if fn == nil {
+		return
+	}
+	// 1. Reject package-level http.ListenAndServe / ListenAndServeTLS / Serve / ServeTLS.
+	if fn.Pkg() != nil && fn.Pkg().Path() == "net/http" && fn.Signature().Recv() == nil {
+		switch fn.Name() {
+		case "ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS":
+			g.findings = append(g.findings, fmt.Sprintf("%s: package-level http.%s has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline", g.fset.PositionFor(call.Pos(), false), fn.Name()))
+			return
+		}
+	}
+	// 2. Inspect (*http.Server) method calls.
+	if fn.Signature().Recv() != nil && isHTTPServer(fn.Signature().Recv().Type()) {
+		sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+		if !ok {
+			return
+		}
+		recv := g.nodeOf(sel.X)
+		switch fn.Name() {
+		case "Shutdown":
+			g.addEdge(recv, httpShutdownSink)
+			var ctxArg ast.Expr
+			if len(call.Args) > 0 {
+				ctxArg = call.Args[0]
+			}
+			g.shutdowns = append(g.shutdowns, httpServerShutdownCall{
+				pos:  call.Pos(),
+				fn:   curFn,
+				recv: recv,
+				ctx:  ctxArg,
+			})
+		case "Close":
+			if curFn != nil {
+				if g.closeTargets[curFn] == nil {
+					g.closeTargets[curFn] = map[httpFlowNode]bool{}
+				}
+				g.closeTargets[curFn][recv] = true
+			}
+		case "Serve", "ServeTLS", "ListenAndServe", "ListenAndServeTLS":
+			g.serveSites = append(g.serveSites, httpServerOrigin{pos: call.Pos(), node: recv})
+		}
+		return
+	}
+	// 3. Propagate server and context arguments into same-package callees.
+	params, ok := g.params[fn]
+	if !ok {
+		return
+	}
+	variadic := fn.Signature().Variadic()
+	for i, arg := range call.Args {
+		pIdx := i
+		if pIdx >= len(params) {
+			if variadic && len(params) > 0 {
+				pIdx = len(params) - 1
+			} else {
+				break
+			}
+		}
+		p := params[pIdx]
+		if p == nil {
+			continue
+		}
+		if containsHTTPServer(g.info.TypeOf(arg)) {
+			g.addEdge(g.nodeOf(arg), httpFlowNode{obj: p})
+		}
+		if isContextType(p.Type()) {
+			g.ctxSources[p] = append(g.ctxSources[p], arg)
+		}
+	}
+}
+
+func (g *httpServerFlow) recordCompositeLit(lit *ast.CompositeLit) {
+	typ := g.info.TypeOf(lit)
+	if isHTTPServer(typ) {
+		g.literals = append(g.literals, httpServerOrigin{
+			pos:  lit.Pos(),
+			node: httpFlowNode{pos: lit.Pos()},
+		})
+		return
+	}
+	if typ == nil {
+		return
+	}
+	st, ok := types.Unalias(typ).Underlying().(*types.Struct)
+	if !ok {
+		return
+	}
+	for i, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			if id, ok := kv.Key.(*ast.Ident); ok {
+				if fieldObj := g.info.Uses[id]; fieldObj != nil && containsHTTPServer(g.info.TypeOf(kv.Value)) {
+					g.addEdge(g.nodeOf(kv.Value), httpFlowNode{obj: fieldObj})
+				}
+			}
+			continue
+		}
+		if i < st.NumFields() && containsHTTPServer(g.info.TypeOf(elt)) {
+			g.addEdge(g.nodeOf(elt), httpFlowNode{obj: st.Field(i)})
+		}
+	}
+}
+
+func (g *httpServerFlow) walkNode(node ast.Node, curFn *ast.FuncDecl, curFnObj *types.Func) {
+	ast.Inspect(node, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		switch s := n.(type) {
+		case *ast.CompositeLit:
+			g.recordCompositeLit(s)
+		case *ast.AssignStmt:
+			if len(s.Rhs) == 1 && len(s.Lhs) > 1 {
+				for _, l := range s.Lhs {
+					g.recordAssign(l, s.Rhs[0])
+				}
+			} else {
+				for i := 0; i < len(s.Lhs) && i < len(s.Rhs); i++ {
+					g.recordAssign(s.Lhs[i], s.Rhs[i])
+				}
+			}
+		case *ast.ValueSpec:
+			if len(s.Values) == 1 && len(s.Names) > 1 {
+				for _, name := range s.Names {
+					g.recordAssign(name, s.Values[0])
+				}
+			} else {
+				for i := 0; i < len(s.Names) && i < len(s.Values); i++ {
+					g.recordAssign(s.Names[i], s.Values[i])
+				}
+			}
+		case *ast.RangeStmt:
+			if containsHTTPServer(g.info.TypeOf(s.X)) {
+				src := g.nodeOf(s.X)
+				if s.Key != nil && containsHTTPServer(g.info.TypeOf(s.Key)) {
+					g.addEdge(src, g.nodeOf(s.Key))
+				}
+				if s.Value != nil && containsHTTPServer(g.info.TypeOf(s.Value)) {
+					g.addEdge(src, g.nodeOf(s.Value))
+				}
+			}
+		case *ast.SendStmt:
+			if containsHTTPServer(g.info.TypeOf(s.Value)) {
+				g.addEdge(g.nodeOf(s.Value), g.nodeOf(s.Chan))
+			}
+		case *ast.ReturnStmt:
+			if curFnObj != nil {
+				for _, res := range s.Results {
+					if containsHTTPServer(g.info.TypeOf(res)) {
+						g.addEdge(g.nodeOf(res), httpFlowNode{obj: curFnObj})
+					}
+					if isContextType(g.info.TypeOf(res)) {
+						g.ctxReturns[curFnObj] = append(g.ctxReturns[curFnObj], res)
+					}
+				}
+			}
+		case *ast.CallExpr:
+			g.recordCall(s, curFn)
+		}
+		return true
+	})
+}
+
+func (g *httpServerFlow) reachableFrom(start httpFlowNode) map[httpFlowNode]bool {
+	seen := map[httpFlowNode]bool{}
+	if !start.valid() {
+		return seen
+	}
+	queue := []httpFlowNode{start}
+	seen[start] = true
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, next := range g.edges[cur] {
+			if !seen[next] {
+				seen[next] = true
+				queue = append(queue, next)
+			}
+		}
+	}
+	return seen
+}
+
+func (g *httpServerFlow) isBoundedCtx(expr ast.Expr, visiting map[types.Object]bool) bool {
+	if expr == nil {
+		return false
+	}
+	expr = ast.Unparen(expr)
+	switch e := expr.(type) {
+	case *ast.CallExpr:
+		fn := calleeFunc(e, g.info)
+		if fn == nil {
+			return false
+		}
+		if fn.Pkg() != nil && fn.Pkg().Path() == "context" {
+			switch fn.Name() {
+			case "WithTimeout", "WithDeadline", "WithTimeoutCause", "WithDeadlineCause":
+				return true
+			case "WithCancel", "WithCancelCause", "WithValue":
+				return len(e.Args) > 0 && g.isBoundedCtx(e.Args[0], visiting)
+			default:
+				return false
+			}
+		}
+		if fn.Pkg() == g.pkg {
+			if visiting[fn] {
+				return false
+			}
+			rets := g.ctxReturns[fn]
+			if len(rets) == 0 {
+				return false
+			}
+			visiting[fn] = true
+			defer delete(visiting, fn)
+			for _, r := range rets {
+				if !g.isBoundedCtx(r, visiting) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	case *ast.Ident:
+		v, ok := g.info.ObjectOf(e).(*types.Var)
+		if !ok || visiting[v] {
+			return false
+		}
+		sources := g.ctxSources[v]
+		if len(sources) == 0 {
+			return false
+		}
+		visiting[v] = true
+		defer delete(visiting, v)
+		for _, src := range sources {
+			if !g.isBoundedCtx(src, visiting) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (g *httpServerFlow) hasCloseFallback(sd httpServerShutdownCall) bool {
+	if sd.fn == nil {
+		return false
+	}
+	closed := g.closeTargets[sd.fn]
+	if len(closed) == 0 {
+		return false
+	}
+	if sd.recv.valid() {
+		if closed[sd.recv] {
+			return true
+		}
+		for n := range g.reachableFrom(sd.recv) {
+			if closed[n] {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// scanMissingHTTPShutdown enforces three invariants on every non-test package:
+//  1. No package-level http.ListenAndServe / ListenAndServeTLS / Serve / ServeTLS.
+//  2. Every http.Server composite literal (and every external *http.Server calling
+//     Serve) reaches a (*http.Server).Shutdown call along its own value flow.
+//  3. Every (*http.Server).Shutdown(ctx) call receives a context derived from
+//     context.WithTimeout or context.WithDeadline and has a (*http.Server).Close()
+//     fallback in the same function.
+func scanMissingHTTPShutdown(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	g := &httpServerFlow{
+		fset:         fset,
+		pkg:          pkg,
+		info:         info,
+		edges:        map[httpFlowNode][]httpFlowNode{},
+		params:       map[*types.Func][]*types.Var{},
+		closeTargets: map[*ast.FuncDecl]map[httpFlowNode]bool{},
+		ctxSources:   map[*types.Var][]ast.Expr{},
+		ctxReturns:   map[*types.Func][]ast.Expr{},
+	}
+	g.collectFuncDecls(files)
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			if fd, ok := decl.(*ast.FuncDecl); ok {
+				fnObj, _ := info.Defs[fd.Name].(*types.Func)
+				g.walkNode(fd, fd, fnObj)
+				continue
+			}
+			g.walkNode(decl, nil, nil)
+		}
+	}
+
+	coveredByLiteral := map[httpFlowNode]bool{}
+	for _, lit := range g.literals {
+		reach := g.reachableFrom(lit.node)
+		for n := range reach {
+			coveredByLiteral[n] = true
+		}
+		if !reach[httpShutdownSink] {
+			g.findings = append(g.findings, fmt.Sprintf("%s: http.Server never reaches Shutdown", fset.PositionFor(lit.pos, false)))
+		}
+	}
+	for _, site := range g.serveSites {
+		if coveredByLiteral[site.node] {
+			continue
+		}
+		if !g.reachableFrom(site.node)[httpShutdownSink] {
+			g.findings = append(g.findings, fmt.Sprintf("%s: served http.Server never reaches Shutdown", fset.PositionFor(site.pos, false)))
+		}
+	}
+	for _, sd := range g.shutdowns {
+		if !g.isBoundedCtx(sd.ctx, map[types.Object]bool{}) {
+			g.findings = append(g.findings, fmt.Sprintf("%s: http.Server.Shutdown context is not bounded by context.WithTimeout or context.WithDeadline", fset.PositionFor(sd.pos, false)))
+		}
+		if !g.hasCloseFallback(sd) {
+			g.findings = append(g.findings, fmt.Sprintf("%s: http.Server.Shutdown missing Close() fallback in same function", fset.PositionFor(sd.pos, false)))
+		}
+	}
+	return g.findings
+}
+
 func TestHTTPServersUseBoundedShutdown(t *testing.T) {
 	t.Parallel()
 	walkTypedPackages(t, scanMissingHTTPShutdown)
 
-	const closeOnly = `package sample
+	const cleanServer = `package sample
+import ("context"; "net/http"; "time")
+func run() {
+	s := &http.Server{}
+	_ = s.Serve(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.Shutdown(ctx); err != nil {
+		_ = s.Close()
+	}
+}
+`
+	const testOnlyShutdown = `package sample
+import ("context"; "net/http"; "time")
+func stop(s *http.Server) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.Shutdown(ctx); err != nil {
+		_ = s.Close()
+	}
+}
+`
+	imp := importer.ForCompiler(token.NewFileSet(), "source", nil)
+	for _, tc := range []struct {
+		name, server, extra string
+		want                []string
+	}{
+		{
+			name: "bare http.ListenAndServe rejected",
+			server: `package sample
+import "net/http"
+func run() error { return http.ListenAndServe(":8080", nil) }
+`,
+			extra: "package sample",
+			want:  []string{"sample/server.go:3:27: package-level http.ListenAndServe has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline"},
+		},
+		{
+			name: "close only server rejected",
+			server: `package sample
 import httpalias "net/http"
 func run() {
 	s := &httpalias.Server{}
 	_ = s.Serve(nil)
 	_ = s.Close()
 }
-`
-	const shutdown = `package sample
+`,
+			extra: "package sample",
+			want:  []string{"sample/server.go:4:8: http.Server never reaches Shutdown"},
+		},
+		{
+			name:   "second http.Server without Shutdown rejected",
+			server: cleanServer,
+			extra: `package sample
+import "net/http"
+func runSecond() {
+	s2 := &http.Server{}
+	_ = s2.Serve(nil)
+	_ = s2.Close()
+}
+`,
+			want: []string{"sample/extra.go:4:9: http.Server never reaches Shutdown"},
+		},
+		{
+			name: "unbounded context.Background in Shutdown rejected",
+			server: `package sample
 import ("context"; "net/http")
-func stop(s *http.Server, ctx context.Context) error { return s.Shutdown(ctx) }
-`
-	imp := importer.ForCompiler(token.NewFileSet(), "source", nil)
-	for _, tc := range []struct {
-		name, server, teardown string
-		want                   []string
-	}{
-		{"close only", closeOnly, "package sample", []string{"sample/server.go:4:8: package uses http.Server without calling Shutdown"}},
-		{"graceful shutdown in another file", closeOnly, shutdown, nil},
-		{"imported server with no literal", `package sample
+func run() {
+	s := &http.Server{}
+	_ = s.Serve(nil)
+	if err := s.Shutdown(context.Background()); err != nil {
+		_ = s.Close()
+	}
+}
+`,
+			extra: "package sample",
+			want:  []string{"sample/server.go:6:12: http.Server.Shutdown context is not bounded by context.WithTimeout or context.WithDeadline"},
+		},
+		{
+			name: "bounded Shutdown without Close fallback rejected",
+			server: `package sample
+import ("context"; "net/http"; "time")
+func run() {
+	s := &http.Server{}
+	_ = s.Serve(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = s.Shutdown(ctx)
+}
+`,
+			extra: "package sample",
+			want:  []string{"sample/server.go:8:6: http.Server.Shutdown missing Close() fallback in same function"},
+		},
+		{
+			name: "imported server with no literal rejected",
+			server: `package sample
 import "net/http"
 func run(s *http.Server) error { return s.Serve(nil) }
-`, "package sample", []string{"sample/server.go:3:41: package uses http.Server without calling Shutdown"}},
-		{"unrelated shutdown does not count", closeOnly, `package sample
- type other struct{}
- func (other) Shutdown() {}
- func stop() { other{}.Shutdown() }
-`, []string{"sample/server.go:4:8: package uses http.Server without calling Shutdown"}},
+`,
+			extra: "package sample",
+			want:  []string{"sample/server.go:3:41: served http.Server never reaches Shutdown"},
+		},
+		{
+			name: "unrelated shutdown does not count",
+			server: `package sample
+import httpalias "net/http"
+func run() {
+	s := &httpalias.Server{}
+	_ = s.Serve(nil)
+	_ = s.Close()
+}
+`,
+			extra: `package sample
+type other struct{}
+func (other) Shutdown() {}
+func stop() { other{}.Shutdown() }
+`,
+			want: []string{"sample/server.go:4:8: http.Server never reaches Shutdown"},
+		},
+		{
+			name:   "clean bounded Shutdown with Close fallback passes",
+			server: cleanServer,
+			extra:  "package sample",
+			want:   nil,
+		},
+		{
+			name: "bounded helper Shutdown across files passes",
+			server: `package sample
+import "net/http"
+func run() {
+	s := &http.Server{}
+	_ = s.Serve(nil)
+	stopHelper(s)
+}
+`,
+			extra: `package sample
+import ("context"; "net/http"; "time")
+func stopHelper(s *http.Server) {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second))
+	defer cancel()
+	if err := s.Shutdown(ctx); err != nil {
+		_ = s.Close()
+	}
+}
+`,
+			want: nil,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tree := fstest.MapFS{
 				"sample/server.go":        {Data: []byte(tc.server)},
-				"sample/shutdown.go":      {Data: []byte(tc.teardown)},
-				"sample/shutdown_test.go": {Data: []byte(shutdown)},
+				"sample/extra.go":         {Data: []byte(tc.extra)},
+				"sample/shutdown_test.go": {Data: []byte(testOnlyShutdown)},
 			}
 			if got := typedGuardFixture(t, tree, imp, scanMissingHTTPShutdown); !slices.Equal(got, tc.want) {
 				t.Errorf("findings = %q, want %q", got, tc.want)

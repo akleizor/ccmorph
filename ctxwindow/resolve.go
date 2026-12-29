@@ -246,7 +246,7 @@ func (in *Inputs) catalogueModels() obj {
 }
 
 func stated(row obj) (int64, bool) {
-	for _, f := range DeclaredFields {
+	for _, f := range DeclaredFields() {
 		v := row[f]
 		if n, ok := asPosInt(v); ok {
 			return n, true

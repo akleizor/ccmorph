@@ -60,7 +60,7 @@ func (flow *doctorRunner) check(args []string) int {
 	case "provider":
 		// The bridge a session runs on: joined if one is up, else started for
 		// this check alone and stopped after it.
-		session := newSessionState(flow.env)
+		session := newAdapterSession(flow.env)
 		if why := session.providerStartRefusal(name); why != "" {
 			r = adapter.CheckResult{Route: "anthropic", Note: why}
 		} else if !session.providerStart(name) {

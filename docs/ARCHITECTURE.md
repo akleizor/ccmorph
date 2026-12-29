@@ -17,10 +17,11 @@ use `cliproxyapi`; they run the built-in `ccmorph-core translator`
 The repo suite: `tests/ccmorph_test.zsh`,
 `tests/install_test.zsh` (installer against a throwaway `$HOME`),
 `tests/cli_configure_test.zsh`, the black-box Python suites in `tests/`,
-and the Go unit, AST-guard, and `-race` tests in each package. Run them all with
-`make test`: the suites work in disjoint scratch homes and mostly wait on
-process spawns, so it runs them at once — minutes one after another, about a
-minute on a quiet host (where the time goes: `docs/test-runtime.md`).
+and the Go unit and AST-guard tests in each package. `make test` and `make gate`
+run the full suite in parallel, using disjoint scratch homes. The suites mostly
+wait on process spawns, so the full suite takes about a minute on a quiet host
+(see [test runtime](test-runtime.md)). Run `make test-go-race` separately to run
+Go tests with `-race ./...`.
 
 ## Scope and ownership
 
@@ -538,7 +539,7 @@ endpoint freely.
 
 | Domain | Credential | Endpoint | Shared by |
 |---|---|---|---|
-| Local models | **none** | ollama `:11434`, direct | any number of profiles — safe |
+| Local models | **none** | ollama on port 11434, direct | any number of profiles — safe |
 | Codex | OAuth token in `~/.cli-proxy-api` (one file) | dedicated cliproxyapi `:<translator-port>` | `codex` alone |
 | Private gateway | API key held in the profile conf | one shared adapter per model, ephemeral port | `gateway` alone |
 
@@ -644,7 +645,7 @@ Steps 4 and 5 run once per profile and conf stamp (a rotated key or `base_url` e
 
 ```
   [stopped]
-      |  EnsureDaemonRunning() acquires flock(DaemonLockPath), spawns daemon
+      |  ensureDaemonRunning() acquires flock(DaemonLockPath), spawns daemon
       v  with inherited CCMORPH_DAEMON_LOCK_FD (or `ccmorph serve` binds TCP first)
   [starting]
       |  StartControl() binds 0600 run/daemon.sock, arms idle timer (auto mode),

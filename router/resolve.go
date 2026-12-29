@@ -161,7 +161,7 @@ func labels(c Config, o Option, state map[string]record) Label {
 	if tier != "" {
 		family = "claude"
 	}
-	for _, a := range modelid.TierWords {
+	for _, a := range modelid.TierWords() {
 		if strings.HasPrefix(base(o.Model), "claude-"+a+"-") || len(o.aliases) == 1 && a == o.aliases[0] {
 			tier = aliasTier(a)
 			break
@@ -250,7 +250,7 @@ func normalizeRequest(r *Request) error {
 		r.lang = "zh"
 	}
 	r.effort = cmp.Or(r.effort, map[string]string{"small": "low", "top": "high"}[r.tier], "medium")
-	if !slices.Contains(profile.Efforts, r.effort) {
+	if !slices.Contains(profile.Efforts(), r.effort) {
 		return errors.New("invalid effort")
 	}
 	return nil

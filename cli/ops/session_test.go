@@ -270,7 +270,7 @@ func TestMeteredBudgetNeverReachesSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestClaudeSessionHelperProcess$")
-	args := []string{"", "", strings.Join(profile.LaunchEnv, " "), "", budget.MeteredReserveEnv + "=2", "--"}
+	args := []string{"", "", strings.Join(profile.LaunchEnv(), " "), "", budget.MeteredReserveEnv + "=2", "--"}
 	cmd.Env = []string{"PATH=" + dir, "GO_WANT_SESSION_HELPER=1", "SESSION_HELPER_ARGS=" + strings.Join(args, "\x1f"), budget.MeteredBudgetEnv + "=1", budget.MeteredReserveEnv + "=1"}
 	out, err := cmd.CombinedOutput()
 	if err != nil || strings.Contains("\n"+string(out), "\nCCMORPH_METERED_") {

@@ -439,7 +439,7 @@ Subcommands:
 	"get": {"", `Read the default model or effort level that new sessions use; nothing changes.
 Omit the profile or the setting to choose it in a picker.
 The value is printed to stdout; name both in scripts.
-Effort: ` + strings.Join(profile.Efforts, ", ") + `. Available models come from the profile.
+Effort: ` + strings.Join(profile.Efforts(), ", ") + `. Available models come from the profile.
 base_url prints the endpoint; api_key prints the key or token (a secret).
 --json prints one object with profile, type, base_url, model, effort and
 tiers; it never carries the stored key or token.
@@ -464,7 +464,7 @@ With the profile omitted, a leading model or effort is the setting and the
 profile is chosen: one saved profile is selected, more open its picker.
 A profile named model or effort stays reachable by naming both words,
 the profile first: set model effort high.
-Effort: ` + strings.Join(profile.Efforts, ", ") + `. Available models come from the profile.`},
+Effort: ` + strings.Join(profile.Efforts(), ", ") + `. Available models come from the profile.`},
 	"login": {"ccmorph login [profile|-i]", `Sign in again: a Claude account profile with its browser login, a
 provider-backed profile with its own, or let Claude Code use an API-key
 profile's key again after it was refused. To replace an API key or token

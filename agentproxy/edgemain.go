@@ -42,7 +42,7 @@ import (
 //
 // Once it listens, with what it holds published, it prints one line on stdout,
 // `READY pid=<its pid> port=<port>`, which is what the launcher waits for.
-func EdgeMain(args []string, stdout, stderr io.Writer) int {
+func EdgeMain(args []string, coreVersion string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("edge-proxy", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	listen := fs.String("listen", "127.0.0.1:0", "address to serve on")
@@ -59,7 +59,7 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 	} else if tb != nil {
 		return fail("a shared edge cannot enforce a per-launch ticket; use ccmorph run <profile>")
 	}
-	e, leaseRoute, err := edgeFromEnv(*caDir)
+	e, leaseRoute, err := edgeFromEnv(*caDir, coreVersion)
 	if err != nil {
 		return fail("%v", err)
 	}
@@ -112,7 +112,7 @@ func EdgeMain(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func edgeFromEnv(caDir string) (*Edge, bool, error) {
+func edgeFromEnv(caDir, coreVersion string) (*Edge, bool, error) {
 	daemonCore := os.Getenv("RC_DAEMON_CORE")
 	rawUpstream := os.Getenv("RC_UPSTREAM")
 	leaseRoute := os.Getenv("RC_DAEMON_LEASE") == "1"
@@ -146,7 +146,7 @@ func edgeFromEnv(caDir string) (*Edge, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	daemon, err := edgeDaemonEnv(daemonCore)
+	daemon, err := edgeDaemonEnv(daemonCore, coreVersion)
 	if err != nil {
 		return nil, false, err
 	}
@@ -188,7 +188,7 @@ func edgeModelEnv(name string) (map[string]string, error) {
 	return models, nil
 }
 
-func edgeDaemonEnv(daemonCore string) (*DaemonConfig, error) {
+func edgeDaemonEnv(daemonCore, coreVersion string) (*DaemonConfig, error) {
 	var daemon *DaemonConfig
 	if daemonCore != "" {
 		state := os.Getenv("RC_DAEMON_STATE")
@@ -196,7 +196,7 @@ func edgeDaemonEnv(daemonCore string) (*DaemonConfig, error) {
 		if state == "" || profiles == "" {
 			return nil, fmt.Errorf("RC_DAEMON_STATE and RC_DAEMON_PROFILES are required with RC_DAEMON_CORE")
 		}
-		daemon = &DaemonConfig{Core: daemonCore, StateDir: state, Profiles: profiles,
+		daemon = &DaemonConfig{Core: daemonCore, CoreVersion: coreVersion, StateDir: state, Profiles: profiles,
 			RouteProfile: os.Getenv("RC_ROUTE_PROFILE"), Model: os.Getenv("RC_ROUTE_MODEL")}
 	}
 	return daemon, nil
