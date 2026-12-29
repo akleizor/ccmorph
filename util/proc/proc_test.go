@@ -67,7 +67,8 @@ func TestParentIdentity(t *testing.T) {
 		t.Fatalf("reaped child probe = %v, want Gone", got)
 	}
 	current := func(int) (string, bool) { return "start", true }
-	unreadable := func(int) (string, bool) { return "start", false }
+	unreadable := func(int) (string, bool) { return "stale", false }
+	empty := func(int) (string, bool) { return "", true }
 	for _, tc := range []struct {
 		name      string
 		pid       int
@@ -76,10 +77,11 @@ func TestParentIdentity(t *testing.T) {
 		alive     bool
 	}{
 		{"inaccessible PID 1", 1, "", nil, false},
-		{"gone", child.Process.Pid, "", nil, false},
+		{"gone", child.Process.Pid, "start", current, false},
 		{"same process", os.Getpid(), "start", current, true},
 		{"reused PID", os.Getpid(), "stale", current, false},
-		{"unreadable start", os.Getpid(), "start", unreadable, false},
+		{"unreadable start", os.Getpid(), "start", unreadable, true},
+		{"empty start", os.Getpid(), "start", empty, true},
 		{"no start expected", os.Getpid(), "", unreadable, true},
 		{"no start reader", os.Getpid(), "start", nil, true},
 	} {

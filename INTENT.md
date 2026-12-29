@@ -4,7 +4,9 @@ Status: adopted (2026-11-04); changes only via a reviewed PR.
 These are enduring promises to the user, not a feature list, roadmap, or implementation plan. Only the maintainers may change
 this file, through a reviewed PR; anyone may report a failed Check, but a promise or its Check is not weakened to make a change pass.
 
-Run every Check from the repository root after `make shim`. The suites use isolated test homes. Never run a Check against your real `~/.config/ccmorph` or your real home.
+Run every Check from the repository root after `make shim` builds `libexec/ccmorph-core`.
+`make test-harness` builds `libexec/ccmorph-test-core`; `make gate`, `make test-file`, and the suites that use it refresh it automatically in a source checkout.
+The suites use isolated test homes. Never run a Check against your real `~/.config/ccmorph` or your real home.
 
 ## Promises
 

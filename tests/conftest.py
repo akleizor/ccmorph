@@ -53,10 +53,10 @@ def pytest_cmdline_main(config):
     # Build before xdist starts, so the workers all reuse one harness binary.
     if not hasattr(config, "workerinput") and not config.option.collectonly:
         root = Path(__file__).resolve().parent.parent
-        if ((root / "Makefile").is_file() and (root / "cmd" / "ccmorph-core").is_dir()
-                and not os.access(root / "libexec/ccmorph-test-core", os.X_OK)):
+        if (root / "Makefile").is_file() and (root / "cmd" / "ccmorph-core").is_dir():
             if subprocess.call(["make", "-C", str(root), "test-harness"]) != 0:
                 raise pytest.UsageError("could not build libexec/ccmorph-test-core")
+            os.environ["_CCM_TEST_CORE_BUILT_ROOT"] = str(root)
     # Every core by default when pytest-xdist is installed; `-n0` or a plain
     # environment without xdist runs serially, as before.
     if (config.pluginmanager.hasplugin("xdist") and not hasattr(config, "workerinput")

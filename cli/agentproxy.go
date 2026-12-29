@@ -71,8 +71,8 @@ func (flow *proxySession) hasMonthlyBudget(name string) bool {
 	if !ok {
 		return false
 	}
-	v, err := strconv.ParseFloat(strings.TrimSpace(f["monthly_budget_usd"]), 64)
-	return err == nil && v > 0
+	_, err := profile.ParseMonthlyBudget(strings.TrimSpace(f["monthly_budget_usd"]))
+	return err == nil
 }
 
 // agentProxyEnv starts this run's agent proxy when the router is on or the

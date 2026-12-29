@@ -1164,11 +1164,8 @@ func (t *serverTransport) watchStall(ctx context.Context, cancel context.CancelC
 }
 
 func (t *serverTransport) clientFor(target string) *http.Client {
-	if u, err := url.Parse(target); err == nil {
-		switch u.Hostname() {
-		case "127.0.0.1", "localhost", "::1":
-			return t.loopback
-		}
+	if u, err := url.Parse(target); err == nil && netroute.Loopback(u) {
+		return t.loopback
 	}
 	return t.remote
 }

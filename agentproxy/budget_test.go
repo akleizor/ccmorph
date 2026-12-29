@@ -103,6 +103,30 @@ func TestBudgetGateBlocksOverCapAndReloadsLive(t *testing.T) {
 	}
 }
 
+func TestBudgetGateChecksPlainPositiveDecimals(t *testing.T) {
+	confDir := t.TempDir()
+	for _, tc := range []struct {
+		raw   string
+		limit float64
+	}{
+		{"1e3", 0}, {"+5", 0}, {"1_0", 0}, {"0", 0}, {"0.0", 0}, {"-1", 0}, {"NaN", 0}, {"Inf", 0},
+		{"5", 5}, {"12.50", 12.5}, {"0.25", 0.25},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			conf := []byte("type=token\nmonthly_budget_usd=" + tc.raw + "\n")
+			if err := os.WriteFile(filepath.Join(confDir, "capped.conf"), conf, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			gate := &BudgetGate{ConfDir: confDir, ReadSpend: func(string) (float64, error) { return 0, nil }}
+			limit, _, exceeded, err := gate.Check("capped")
+			invalid := tc.limit == 0
+			if limit != tc.limit || exceeded != invalid || (err != nil) != invalid {
+				t.Fatalf("limit=%v exceeded=%v err=%v; want limit=%v exceeded=%v and error=%v", limit, exceeded, err, tc.limit, invalid, invalid)
+			}
+		})
+	}
+}
+
 func TestBudgetGateBlocksInferenceWhenFirstConfigReadFails(t *testing.T) {
 	confDir := t.TempDir()
 	path := filepath.Join(confDir, "capped.conf")

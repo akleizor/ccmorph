@@ -305,6 +305,16 @@ func (ed settingEditor) setProfileSetting(name, key string, args []string) int {
 
 func (ed settingEditor) validateSettingSave(name, key, value string, clearBudget bool) bool {
 	l := ed.env
+	replacement := value
+	if key == "monthly_budget_usd" {
+		replacement = strings.TrimSpace(value)
+		if clearBudget {
+			replacement = ""
+		} else if _, err := profile.ParseMonthlyBudget(replacement); err != nil {
+			l.err(err.Error())
+			return false
+		}
+	}
 	// A set is judged on the conf it will leave behind: overwriting the one
 	// value the file refuses is the repair, and every other refusal still
 	// stands (GH-839).
@@ -313,10 +323,6 @@ func (ed settingEditor) validateSettingSave(name, key, value string, clearBudget
 		if !repairable {
 			l.err(err.Error())
 			return false
-		}
-		replacement := value
-		if clearBudget {
-			replacement = ""
 		}
 		if _, rerr := profile.ReadForSave(l.dir, name, true, profile.Defaults(), func(string) {}, map[string]string{key: replacement}); rerr != nil {
 			l.err(rerr.Error())

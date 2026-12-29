@@ -41,9 +41,12 @@ readonly CCMORPH_SOURCE="$REPO_ROOT/tests/core_lib.zsh"
   print -u2 -- "no libexec/ccmorph-core: a checkout has none until 'make shim' builds it (needs Go)"
   exit 1
 }
-if [[ ! -x "$REPO_ROOT/libexec/ccmorph-test-core" ]]; then
+if [[ -f "$REPO_ROOT/Makefile" && -d "$REPO_ROOT/cmd/ccmorph-core" ]]; then
   source "$SCRIPT_DIR/harness/ccmorph-launch.zsh" || exit 1
   _ccm_ensure_test_core "$REPO_ROOT" || exit 1
+elif [[ ! -x "$REPO_ROOT/libexec/ccmorph-test-core" ]]; then
+  print -u2 -- "no executable libexec/ccmorph-test-core"
+  exit 1
 fi
 # The core's env-key lists, read once for every test (tests/core_helpers.zsh).
 # An empty answer refuses the run here, at the door: every sweep test iterates
@@ -15861,16 +15864,17 @@ run_test test_the_suite_refuses_a_checkout_without_the_compiled_core
 # an empty answer fails the suite before any test iterates zero keys. It ran
 # inside an anonymous function, so its `return 1` only left that function:
 # sourcing continued, the arrays stayed empty, and a core that answered nothing
-# left the suite green (#141). The run must refuse at the door. The fixture is a
-# copy of the tree whose core answers `_env_keys` with nothing -- the simulated
-# empty list -- so sibling shards keep the real core. The filter matches no
-# test: with the door broken, the child would run zero tests and exit 0, which
-# is the green this regression exists to catch.
+# left the suite green (#141). The run must refuse at the door. Use a binary-only
+# fixture so a source build cannot replace the test core that returns empty keys.
+# The filter matches no test: with the door broken, the child would run zero
+# tests and exit 0, which is the green this regression exists to catch.
 test_the_suite_refuses_an_empty_env_key_list() {
   local rc=0 out st repo src_out src_st
   repo="$(mktemp -d)/repo"
-  # A worktree's .git is a file, so this copies the sources only.
-  cp -R "$REPO_ROOT" "$repo"
+  mkdir -p "$repo/tests" "$repo/libexec"
+  cp -R "$SCRIPT_DIR/harness" "$repo/tests/"
+  cp "$SCRIPT_DIR/"{ccmorph_test,core_lib,core_helpers}.zsh "$repo/tests/"
+  cp "$REPO_ROOT/libexec/ccmorph-core" "$repo/libexec/"
   printf '%s\n' '#!/bin/sh' 'exit 0' > "$repo/libexec/ccmorph-test-core"
   chmod +x "$repo/libexec/ccmorph-test-core"
   out=$(CCMORPH_TEST_FILTER=no_such_test CCMORPH_TEST_SHARD=0/1 \
@@ -15912,6 +15916,7 @@ test_the_suite_refuses_an_unexported_tmpdir_local() {
   repo="$(mktemp -d)/repo"
   # A worktree's .git is a file, so this copies the sources only.
   cp -R "$REPO_ROOT" "$repo"
+  local -x _CCM_TEST_CORE_BUILT_ROOT="${repo:A}"
   out=$(zsh "$repo/tests/ccmorph_test.zsh" 2>&1) || {
     print -ru2 -- "the unmodified fixture must exit 0: $out"
     rm -rf "$repo:h"

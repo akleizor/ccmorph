@@ -112,10 +112,19 @@ _ccm_launch_prod() {
 _ccm_launch() { _ccm_fork_forward _ccm_launch_prod "$@"; }
 
 # Stages always use the source checkout's harness, even when a fixture points
-# production commands at a separate install. Build it on demand for direct
-# test invocations that have only run make shim.
+# production commands at a separate install. Refresh once before the suite
+# fans out; stage calls and shards inherit the successful build for this root.
 _ccm_ensure_test_core() {
-  [[ -x "$1/libexec/ccmorph-test-core" ]] || command make -s -C "$1" test-harness >&2
+  local root="${1:A}"
+  if [[ -f "$root/Makefile" && -d "$root/cmd/ccmorph-core" ]]; then
+    if [[ "${_CCM_TEST_CORE_BUILT_ROOT:-}" == "$root" && -x "$root/libexec/ccmorph-test-core" ]]; then
+      return 0
+    fi
+    command make -C "$root" test-harness >/dev/null || return
+    export _CCM_TEST_CORE_BUILT_ROOT="$root"
+  else
+    [[ -x "$root/libexec/ccmorph-test-core" ]]
+  fi
 }
 
 _ccm_stage_core() {

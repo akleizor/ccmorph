@@ -59,6 +59,25 @@ func TruncRunes(s string, n int) string {
 // CompactString returns the compact ordered JSON encoding of v as a string.
 func CompactString(v any) string { return string(Marshal(v, false)) }
 
+// PyStr uses Python's spelling for JSON scalars and compact JSON for containers.
+func PyStr(v any) string {
+	switch t := v.(type) {
+	case nil:
+		return "None"
+	case string:
+		return t
+	case bool:
+		if t {
+			return "True"
+		}
+		return "False"
+	case json.Number:
+		return string(t)
+	default:
+		return CompactString(v)
+	}
+}
+
 // AsObj returns v as an object, or nil if v is not an object.
 func AsObj(v any) *Obj { o, _ := v.(*Obj); return o }
 

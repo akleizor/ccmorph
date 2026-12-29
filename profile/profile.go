@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -384,11 +385,22 @@ func checkModelMap(v string) error {
 	return nil
 }
 
-func checkMonthlyBudget(v string) error {
+// ParseMonthlyBudget parses a finite, positive USD amount written as a plain decimal.
+func ParseMonthlyBudget(v string) (float64, error) {
+	const invalid = "monthly_budget_usd must be a positive number"
 	if !budgetRE.MatchString(v) || !strings.ContainsAny(v, "123456789") {
-		return fail("monthly_budget_usd must be a positive number")
+		return 0, fail(invalid)
 	}
-	return nil
+	n, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsInf(n, 0) || math.IsNaN(n) || n <= 0 {
+		return 0, fail(invalid)
+	}
+	return n, nil
+}
+
+func checkMonthlyBudget(v string) error {
+	_, err := ParseMonthlyBudget(v)
+	return err
 }
 
 func checkModelDefaults(v string) error {

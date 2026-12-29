@@ -9,12 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
@@ -129,7 +129,7 @@ func (rt routerRuntime) readings(ctx context.Context, names []string, now time.T
 
 func (rt routerRuntime) enrichBudgetEntry(name string, f map[string]string, e *quota.Entry, now time.Time, monthSpends *map[string]float64, loaded *bool) {
 	if e.Spend == nil && e.Error == "" {
-		if lim, err := strconv.ParseFloat(f["monthly_budget_usd"], 64); err == nil && lim > 0 {
+		if lim, err := profile.ParseMonthlyBudget(strings.TrimSpace(f["monthly_budget_usd"])); err == nil {
 			if !*loaded {
 				*monthSpends, _ = rt.monthSpends()
 				*loaded = true

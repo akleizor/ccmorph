@@ -4,12 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -218,9 +216,8 @@ func buildStoreChanges(a StoreArgs, defaults *ordjson.Obj) (*ordjson.Obj, string
 	if a.Change.MonthlyBudget != nil {
 		v := strings.TrimSpace(*a.Change.MonthlyBudget)
 		if v != "" {
-			n, err := strconv.ParseFloat(v, 64)
-			if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
-				return nil, "", refuse("monthly_budget_usd must be a positive number")
+			if _, err := profile.ParseMonthlyBudget(v); err != nil {
+				return nil, "", refuse("%s", err.Error())
 			}
 		}
 		changes.Set("monthly_budget_usd", v)

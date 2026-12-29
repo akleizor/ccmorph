@@ -13,7 +13,31 @@ import (
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util/paths"
+	pidstate "github.com/akleizor/ccmorph/util/proc"
 )
+
+func TestTrackedChildAliveMatchesIdentity(t *testing.T) {
+	pid := os.Getpid()
+	started, ok := pidstate.StartToken(pid)
+	if !ok || started == "" {
+		t.Skip("process start token unavailable")
+	}
+	for _, tc := range []struct {
+		name    string
+		started string
+		want    bool
+	}{
+		{"original", started, true},
+		{"reused-pid", started + "-stale", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := trackedChild{pid: pid, started: tc.started}
+			if got := c.alive(); got != tc.want {
+				t.Errorf("alive() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 // GH-513: the stock adapter serves the shim in-process, so shim.Main — where
 // closed-day compaction used to start — never runs. Starting the shim the

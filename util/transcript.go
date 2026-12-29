@@ -73,7 +73,7 @@ func (t *Transcript) readFrom(off int64) ([]byte, bool) {
 func findLastMain(b []byte, match func(*ordjson.Obj) (string, bool)) (string, bool) {
 	for _, line := range slices.Backward(bytes.Split(b, []byte{'\n'})) {
 		v, err := ordjson.Parse(line)
-		r := asObj(v)
+		r := ordjson.AsObj(v)
 		if err != nil || r == nil || !mainTranscriptRecord(r) {
 			continue
 		}
@@ -84,7 +84,7 @@ func findLastMain(b []byte, match func(*ordjson.Obj) (string, bool)) (string, bo
 	return "", false
 }
 
-func mainTranscriptRecord(r *ordjson.Obj) bool { return getKey(r, "isSidechain") != true }
+func mainTranscriptRecord(r *ordjson.Obj) bool { return ordjson.GetKey(r, "isSidechain") != true }
 
 type transcriptRecord struct{ *ordjson.Obj }
 
@@ -128,7 +128,7 @@ func mainRecordLine(line []byte, invalidJSON bool, candidate func([]byte) bool) 
 	if err != nil {
 		return transcriptRecord{}, nil
 	}
-	obj := asObj(v)
+	obj := ordjson.AsObj(v)
 	if obj == nil {
 		return transcriptRecord{}, errors.New("transcript record is not an object")
 	}
@@ -166,11 +166,11 @@ const SyntheticModel = "<synthetic>"
 // real -- never "" and never Claude Code's "<synthetic>", which a turn ending
 // in an error or refusal writes and which matches no route option.
 func (r transcriptRecord) Model() (string, bool) {
-	msg := asObj(getKey(r.Obj, "message"))
-	if getKey(r.Obj, "type") != "assistant" || msg == nil || getKey(msg, "role") != "assistant" {
+	msg := ordjson.AsObj(ordjson.GetKey(r.Obj, "message"))
+	if ordjson.GetKey(r.Obj, "type") != "assistant" || msg == nil || ordjson.GetKey(msg, "role") != "assistant" {
 		return "", false
 	}
-	m, ok := getKey(msg, "model").(string)
+	m, ok := ordjson.GetKey(msg, "model").(string)
 	if !ok || m == "" || m == SyntheticModel {
 		return "", false
 	}

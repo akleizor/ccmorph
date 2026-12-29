@@ -189,14 +189,18 @@ func TestReloadProfileStampOnlyChangeUpdatesDesiredState(t *testing.T) {
 	writeFileWithMtime(t, profPath, []byte("type=gateway\n"), t1)
 
 	tierVersion := 1
+	getUnavailable := true
 	runner := func(_ context.Context, _ string, _ string, args []string, _ []string) (CoreResult, error) {
-		if len(args) >= 4 && args[0] == "cli" && args[1] == "get" && args[2] == "gw" {
-			if tierVersion == 1 {
-				return CoreResult{Stdout: `{"type":"gateway","tiers":{"opus":"model-v1"},"model_map":{"m-old":"m-target-1"}}`}, nil
-			}
-			return CoreResult{Stdout: `{"type":"gateway","tiers":{"opus":"model-v2"},"model_map":{"m-old":"m-target-2"}}`}, nil
+		if !slices.Equal(args, []string{"cli", "get", "gw", "--json"}) {
+			t.Fatalf("unexpected core command: %v", args)
 		}
-		return CoreResult{ExitCode: 1}, nil
+		if getUnavailable {
+			return CoreResult{ExitCode: 1}, nil
+		}
+		if tierVersion == 1 {
+			return CoreResult{Stdout: `{"type":"gateway","tiers":{"opus":"model-v1"},"model_map":{"m-old":"m-target-1"}}`}, nil
+		}
+		return CoreResult{Stdout: `{"type":"gateway","tiers":{"opus":"model-v2"},"model_map":{"m-old":"m-target-2"}}`}, nil
 	}
 	env := NewEnvSession(nil)
 	env.CorePath = "/fake/ccmorph-core"
@@ -205,9 +209,26 @@ func TestReloadProfileStampOnlyChangeUpdatesDesiredState(t *testing.T) {
 	reloader := NewConfigReloader(cfgPath, stateRoot, env, nil)
 	ctx := context.Background()
 
+	assertFailedCheck := func(t *testing.T) {
+		t.Helper()
+		before := reloader.Snapshot()
+		seen, hasSeen := reloader.seen, reloader.hasSeen
+		profiles, hasProfiles := slices.Clone(reloader.profilesSeen), reloader.hasProfilesSeen
+		routes := slices.Clone(reloader.routes)
+		snap, changed, ok := reloader.Check(ctx)
+		if changed || ok || !reflect.DeepEqual(snap, before) || !reflect.DeepEqual(reloader.Snapshot(), before) {
+			t.Fatalf("failed Check = (%+v, %v, %v), want prior snapshot (%+v) and (false, false)", snap, changed, ok, before)
+		}
+		if reloader.seen != seen || reloader.hasSeen != hasSeen || reloader.hasProfilesSeen != hasProfiles ||
+			!reflect.DeepEqual(reloader.profilesSeen, profiles) || !reflect.DeepEqual(reloader.routes, routes) {
+			t.Fatal("failed Check committed reload stamps or routes")
+		}
+	}
+	t.Run("initial-read-failure", assertFailedCheck)
+	getUnavailable = false
 	snap, changed, ok := reloader.Check(ctx)
 	if !ok || !changed {
-		t.Fatalf("initial Check = (changed=%v, ok=%v), want (true, true)", changed, ok)
+		t.Fatalf("initial retry Check = (changed=%v, ok=%v), want (true, true)", changed, ok)
 	}
 	if !slices.Equal(snap.Routes, []string{"gw"}) {
 		t.Fatalf("Routes = %v, want [gw]", snap.Routes)
@@ -224,6 +245,9 @@ func TestReloadProfileStampOnlyChangeUpdatesDesiredState(t *testing.T) {
 	t2 := t1.Add(30 * time.Second)
 	writeFileWithMtime(t, profPath, []byte("type=gateway\n# updated\n"), t2)
 
+	getUnavailable = true
+	t.Run("post-edit-read-failure", assertFailedCheck)
+	getUnavailable = false
 	snap, changed, ok = reloader.Check(ctx)
 	if !ok || !changed {
 		t.Fatalf("profile-only change Check = (changed=%v, ok=%v), want (true, true)", changed, ok)

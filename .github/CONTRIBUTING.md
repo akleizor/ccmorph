@@ -2,10 +2,12 @@
 
 ## Verification
 
-`ccmorph-core` is Go: build it once with `make shim` (Go from `go.mod`) before
-any suite (on macOS, set `CCMORPH_CODESIGN_IDENTITY` to a codesigning identity
-so privacy grants survive rebuilds), and run `go vet ./... && go test ./...` when you touch `shim/` or
-`cmd/`. While iterating, run only the tests for what you touched
+Build `libexec/ccmorph-core` with `make shim` (Go from `go.mod`) before running
+suites directly. On macOS, set `CCMORPH_CODESIGN_IDENTITY` to a codesigning identity
+so privacy grants survive rebuilds. `make test-harness` builds
+`libexec/ccmorph-test-core`; `make gate`, `make test-file`, and the suites that use
+it refresh it automatically in a source checkout. Run `go vet ./... && go test ./...`
+when you touch `shim/` or `cmd/`. While iterating, run only the tests for what you touched
 (`CCMORPH_TEST_FILTER=<name> zsh tests/ccmorph_test.zsh`,
 `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/<file>.py -q`). Run the full set
 once, before you commit or open the PR, never again for the same diff:

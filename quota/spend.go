@@ -16,8 +16,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/wire"
@@ -185,7 +187,7 @@ func (obs spendReader) spendEntry(name, budgetRaw string) Entry {
 	e := Entry{Profile: name, Kind: "gateway", Windows: []Window{}}
 	s := &Spend{}
 	var budget *float64
-	if v, err := strconv.ParseFloat(budgetRaw, 64); err == nil && v > 0 && !math.IsInf(v, 0) {
+	if v, err := profile.ParseMonthlyBudget(strings.TrimSpace(budgetRaw)); err == nil {
 		budget = &v
 		s.BudgetUSD = budget
 		e.Kind = "budget"

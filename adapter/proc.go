@@ -427,6 +427,29 @@ func serveShim(srv *http.Server, ln net.Listener, timeout func() time.Duration, 
 	return p
 }
 
+type trackedChild struct {
+	pid     int
+	started string
+}
+
+func (c trackedChild) alive() bool {
+	return pidstate.ParentAlive(c.pid, c.started, pidstate.StartToken)
+}
+
+func readTetherChildren(mu *sync.Mutex, children *[]trackedChild, done chan<- struct{}) {
+	s := bufio.NewScanner(os.Stdin)
+	for s.Scan() {
+		pid, err := strconv.Atoi(strings.TrimSpace(s.Text()))
+		if err == nil && pid > 0 {
+			started, _ := pidstate.StartToken(pid)
+			mu.Lock()
+			*children = append(*children, trackedChild{pid: pid, started: started})
+			mu.Unlock()
+		}
+	}
+	close(done)
+}
+
 // Tether is the `ccmorph-core tether <adapter-pid> <state-dir>` body. Its stdin
 // carries the pid of every child to watch, one per line, as the adapter starts
 // them.
@@ -438,30 +461,16 @@ func Tether(args []string) int {
 	state := args[1]
 	var (
 		mu       sync.Mutex
-		children []int
+		children []trackedChild
 	)
 	// Pids arrive while the adapter runs; a pid it wrote just before dying is
 	// still in the pipe when the poll below notices it is gone.
 	read := make(chan struct{})
-	go func() {
-		s := bufio.NewScanner(os.Stdin)
-		for s.Scan() {
-			pid, err := strconv.Atoi(strings.TrimSpace(s.Text()))
-			if err == nil && pid > 0 {
-				mu.Lock()
-				children = append(children, pid)
-				mu.Unlock()
-			}
-		}
-		close(read)
-	}()
-	alive := func(pid int) bool { return pidstate.Probe(pid) == pidstate.Alive }
+	go readTetherChildren(&mu, &children, read)
 	for os.Getppid() == adapter {
 		time.Sleep(2 * time.Second)
-		// A child that exited on its own is never signalled later, when its pid
-		// (and some other process's) could have come around again.
 		mu.Lock()
-		children = slices.DeleteFunc(children, func(pid int) bool { return !alive(pid) })
+		children = slices.DeleteFunc(children, func(c trackedChild) bool { return !c.alive() })
 		mu.Unlock()
 	}
 	select {
@@ -469,23 +478,24 @@ func Tether(args []string) int {
 	case <-time.After(2 * time.Second):
 	}
 	mu.Lock()
-	var live []int
-	for _, pid := range children {
-		if alive(pid) {
-			syscall.Kill(pid, syscall.SIGTERM)
-			live = append(live, pid)
+	var live []trackedChild
+	for _, c := range children {
+		if c.alive() {
+			pid := c.pid
+			_ = syscall.Kill(pid, syscall.SIGTERM)
+			live = append(live, c)
 		}
 	}
 	mu.Unlock()
-	// Every child was asked to stop at the same moment, so one deadline still
-	// gives each its own full grace.
+	// Every child gets the full grace period after TERM.
 	deadline := time.Now().Add(stopGrace)
-	for time.Now().Before(deadline) && slices.ContainsFunc(live, alive) {
+	for time.Now().Before(deadline) && slices.ContainsFunc(live, trackedChild.alive) {
 		time.Sleep(200 * time.Millisecond)
 	}
-	for _, pid := range live {
-		if alive(pid) {
-			syscall.Kill(pid, syscall.SIGKILL)
+	for _, c := range live {
+		if c.alive() {
+			pid := c.pid
+			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
 	}
 	if state != "" {

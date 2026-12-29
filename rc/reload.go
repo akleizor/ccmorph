@@ -80,10 +80,9 @@ func cloneSnapshot(s ConfigSnapshot) ConfigSnapshot {
 
 // ConfigReloader tracks config file and route profile mtimes and implements
 // ccmorph-rc-hosts's #340 successful-read snapshot semantics:
-//   - Only a successful read commits the observed config mtime.
-//   - A changed unreadable or undecodable config retains the previous snapshot
-//     (and running folders) and retries on the next Check even if restoring
-//     permissions leaves mtime unchanged.
+//   - Only a successful read of the config and all route tiers commits stamps.
+//   - An unreadable config or route retains the previous snapshot (and running
+//     folders) and retries on the next Check even if mtimes are unchanged.
 //   - Profile-only mtime changes on any loaded route trigger a desired-state
 //     snapshot refresh without editing the hosts config file.
 type ConfigReloader struct {
@@ -126,8 +125,8 @@ func (r *ConfigReloader) Snapshot() ConfigSnapshot {
 // Return values:
 //   - (snap, true, true): config or profile stamps changed and reloaded cleanly.
 //   - (snap, false, true): nothing changed since the last committed snapshot.
-//   - (snap, false, false): reload failed (missing after load, unreadable, or corrupt config); prior
-//     snapshot is retained and seen mtime stays uncommitted for retry (#340).
+//   - (snap, false, false): config or route-tier read failed; the prior snapshot
+//     is retained and reload stamps are left uncommitted for retry (#340).
 func (r *ConfigReloader) Check(ctx context.Context) (ConfigSnapshot, bool, bool) {
 	stamp, err := MtimeOf(r.ConfigPath)
 	if err != nil && (!errors.Is(err, fs.ErrNotExist) || r.hasSeen && r.seen.Exists) {
@@ -163,16 +162,9 @@ func (r *ConfigReloader) Check(ctx context.Context) (ConfigSnapshot, bool, bool)
 	// mid-read reloads again on the next Check.
 	profilesSeen := ProfileStamps(r.StateRoot, routes)
 
-	tiers := make(map[string]map[string]string, len(routes))
-	modelMaps := make(map[string]map[string]string, len(routes))
-	for _, route := range routes {
-		if r.Env != nil {
-			tiers[route] = r.Env.RouteTiers(ctx, route, fresh)
-			modelMaps[route] = r.Env.RouteModelMap(route)
-		} else {
-			tiers[route] = HostTierMap(fresh, nil)
-			modelMaps[route] = make(map[string]string)
-		}
+	tiers, modelMaps, ok := r.loadRouteMaps(ctx, routes, fresh)
+	if !ok {
+		return r.Snapshot(), false, false
 	}
 
 	r.seen = stamp
@@ -190,4 +182,23 @@ func (r *ConfigReloader) Check(ctx context.Context) (ConfigSnapshot, bool, bool)
 		Inference:  Inference(fresh),
 	}
 	return r.Snapshot(), true, true
+}
+
+func (r *ConfigReloader) loadRouteMaps(ctx context.Context, routes []string, fresh string) (map[string]map[string]string, map[string]map[string]string, bool) {
+	tiers := make(map[string]map[string]string, len(routes))
+	modelMaps := make(map[string]map[string]string, len(routes))
+	for _, route := range routes {
+		if r.Env != nil {
+			pins, ok := r.Env.RouteTiers(ctx, route, fresh)
+			if !ok {
+				return nil, nil, false
+			}
+			tiers[route] = pins
+			modelMaps[route] = r.Env.RouteModelMap(route)
+		} else {
+			tiers[route] = HostTierMap(fresh, nil)
+			modelMaps[route] = make(map[string]string)
+		}
+	}
+	return tiers, modelMaps, true
 }

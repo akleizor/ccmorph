@@ -216,6 +216,22 @@ func TestReadRefusesWithTheMessageZshPrinted(t *testing.T) {
 
 // monthly_budget_usd belongs to a sibling tool's shared conf: a number loads, and
 // an apikey or proxy profile may declare adapter=true, which survives parsing.
+func TestParseMonthlyBudget(t *testing.T) {
+	for _, bad := range []string{"1e3", "+5", "1_0", "0", "0.0", "-1", "NaN", "Inf", " 5 ", strings.Repeat("9", 400), "0." + strings.Repeat("0", 400) + "1"} {
+		if got, err := ParseMonthlyBudget(bad); got != 0 || err == nil || err.Error() != "monthly_budget_usd must be a positive number" {
+			t.Errorf("ParseMonthlyBudget(%q) = %v, %v; want positive-number error", bad, got, err)
+		}
+	}
+	for _, tc := range []struct {
+		raw  string
+		want float64
+	}{{"5", 5}, {"12.50", 12.5}, {"0.25", 0.25}} {
+		if got, err := ParseMonthlyBudget(tc.raw); got != tc.want || err != nil {
+			t.Errorf("ParseMonthlyBudget(%q) = %v, %v; want %v", tc.raw, got, err, tc.want)
+		}
+	}
+}
+
 func TestReadLoadsTheBudgetAndKeepsTheAdapterDeclaration(t *testing.T) {
 	for _, conf := range []string{
 		"type=apikey\napi_key=k\nbase_url=https://g\nmonthly_budget_usd=500\n",

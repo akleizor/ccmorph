@@ -58,15 +58,16 @@ func StartToken(pid int) (string, bool) {
 	return startToken(pid)
 }
 
-// ParentAlive reports whether pid still names the watched parent. An unknown
-// process or an unreadable expected start marker is not proof of identity.
+// ParentAlive reports whether pid still names the watched parent. The PID must
+// be signalable. If its start token is readable, a non-empty mismatch proves
+// PID reuse; an unavailable token does not prove the parent is gone.
 func ParentAlive(pid int, started string, readStart func(int) (string, bool)) bool {
 	if Probe(pid) != Alive {
 		return false
 	}
 	if started != "" && readStart != nil {
 		current, ok := readStart(pid)
-		return ok && current == started
+		return !ok || current == "" || current == started
 	}
 	return true
 }
@@ -125,13 +126,27 @@ func WaitGroupGone(pgid int, d time.Duration) bool {
 // DrainGroup kills any surviving members of process group pgid once its leader
 // has been reaped, and waits up to d for the group to empty when d > 0. Checking
 // ProbeGroup first avoids signaling a recycled pid when the group is already gone.
+// Re-signaling on Alive inside the poll loop catches descendants that were
+// mid-fork when the first SIGKILL swept the group.
 func DrainGroup(pgid int, d time.Duration) {
 	if ProbeGroup(pgid) == Gone {
 		return
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGKILL)
-	if d > 0 {
-		WaitGroupGone(pgid, d)
+	if d <= 0 {
+		return
+	}
+	for deadline := time.Now().Add(d); ; {
+		switch ProbeGroup(pgid) {
+		case Gone:
+			return
+		case Alive:
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

@@ -5,8 +5,6 @@ package util
 import (
 	"fmt"
 	"io"
-
-	"github.com/akleizor/ccmorph/ordjson"
 )
 
 // Verb is one `ccmorph-core util <verb>` handler.
@@ -39,14 +37,4 @@ func MainWithVerbs(args []string, in io.Reader, out, errw io.Writer, extra map[s
 		return 2
 	}
 	return v(args[1:], in, out, errw)
-}
-
-func asObj(v any) *ordjson.Obj { o, _ := v.(*ordjson.Obj); return o }
-
-func getKey(o *ordjson.Obj, k string) any {
-	if o == nil {
-		return nil
-	}
-	v, _ := o.Get(k)
-	return v
 }

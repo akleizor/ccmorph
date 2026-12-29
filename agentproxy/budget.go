@@ -9,8 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -216,9 +214,9 @@ func readConfBudget(confDir, name string) (float64, bool, error) {
 		if k != "monthly_budget_usd" {
 			return nil
 		}
-		amount, err := strconv.ParseFloat(v, 64)
-		if err != nil || amount <= 0 || strings.Trim(v, "0123456789.") != "" {
-			return fmt.Errorf("monthly_budget_usd for %q must be a positive number", name)
+		amount, err := profile.ParseMonthlyBudget(v)
+		if err != nil {
+			return fmt.Errorf("profile %q: %w", name, err)
 		}
 		cap = amount
 		return nil

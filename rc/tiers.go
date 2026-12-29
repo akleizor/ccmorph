@@ -250,9 +250,10 @@ func ProfileStamps(stateRoot string, routes []string) []ProfileStamp {
 // RouteTiers resolves the {alias: model} pins a supervisor host for route
 // applies: for provider routes every declared modelid alias (including
 // same-family IDs) overlaid by explicit `tier.<alias>=<model>` lines; for other
-// routes TierMap filtered to modelid tier aliases. A failed read reuses the
-// last read map for route and logs once per unread episode.
-func (s *EnvSession) RouteTiers(ctx context.Context, route, configText string) map[string]string {
+// routes TierMap filtered to modelid tier aliases. The boolean reports whether
+// the profile read succeeded. A failed read reuses the last read map for route
+// and logs once per unread episode.
+func (s *EnvSession) RouteTiers(ctx context.Context, route, configText string) (map[string]string, bool) {
 	read, ok := s.ReadProfileTiers(ctx, route)
 	if !ok {
 		if s.unreadRoutes == nil {
@@ -260,7 +261,7 @@ func (s *EnvSession) RouteTiers(ctx context.Context, route, configText string) m
 		}
 		if !s.unreadRoutes[route] {
 			s.unreadRoutes[route] = true
-			s.logf("%s: cannot read the profile's tiers (ccmorph get %s --json); pinning the last read map and the tier. lines", route, route)
+			s.logf("%s: cannot read the profile's tiers (ccmorph get %s --json)", route, route)
 		}
 		read = s.routeTiers[route]
 	} else {
@@ -286,7 +287,7 @@ func (s *EnvSession) RouteTiers(ctx context.Context, route, configText string) m
 				out[alias] = model
 			}
 		}
-		return out
+		return out, ok
 	}
 
 	out := make(map[string]string)
@@ -295,5 +296,5 @@ func (s *EnvSession) RouteTiers(ctx context.Context, route, configText string) m
 			out[alias] = model
 		}
 	}
-	return out
+	return out, ok
 }

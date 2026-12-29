@@ -1,7 +1,6 @@
 package ops
 
 import (
-	"encoding/json"
 	"sort"
 	"strings"
 
@@ -98,24 +97,6 @@ func ModelsFilteredJSON(conf, body string) (string, bool) {
 	return ordjson.CompactString(payload), true
 }
 
-// pyStr is str() of a decoded scalar.
-func pyStr(v any) string {
-	switch t := v.(type) {
-	case nil:
-		return "None"
-	case string:
-		return t
-	case bool:
-		if t {
-			return "True"
-		}
-		return "False"
-	case json.Number:
-		return string(t)
-	}
-	return ordjson.CompactString(v)
-}
-
 // ModelRow is one model of a gateway listing and its label: the owner when the
 // listing names one, else the display name.
 type ModelRow struct{ ID, Label string }
@@ -152,9 +133,9 @@ func gwModelsDoc(payload any, fields map[string]string) ([]ModelRow, bool) {
 		}
 		label := ""
 		if v := ordjson.GetKey(ordjson.AsObj(m), "owned_by"); ordjson.Truthy(v) {
-			label = pyStr(v)
+			label = ordjson.PyStr(v)
 		} else if v := ordjson.GetKey(ordjson.AsObj(m), "display_name"); ordjson.Truthy(v) {
-			label = pyStr(v)
+			label = ordjson.PyStr(v)
 		}
 		rows = append(rows, ModelRow{id, label})
 	}

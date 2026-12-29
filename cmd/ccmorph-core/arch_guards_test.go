@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
-	"go/build/constraint"
+	"go/build"
 	"go/constant"
 	"go/importer"
 	"go/parser"
@@ -1000,61 +1000,79 @@ const splitIdiom = "'" + "\\''"
 	assertGuardFixture(t, "settingscompose/fold.go", idiomFixture, scanShellQuoteIdiom, 3, 4, 7)
 }
 
-// scanConfLineSplits guards the one conf-line grammar: profile.ParseConf
-// turns a <name>.conf line into a key and a value. Catch both readers that
-// split their own lines and parsers that receive conf bytes from a caller.
+// confSeparator matches string constants and their explicit []byte conversions.
+func confSeparator(expr ast.Expr, info *types.Info) string {
+	if call, ok := ast.Unparen(expr).(*ast.CallExpr); ok && len(call.Args) == 1 &&
+		info.Types[call.Fun].IsType() && types.Identical(info.TypeOf(call), types.NewSlice(types.Typ[types.Byte])) {
+		expr = call.Args[0]
+	}
+	return guardString(expr, info)
+}
+
+// scanConfLineSplits guards the one conf-line grammar: profile.ParseConf.
 func scanConfLineSplits(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
-	confReaders := make(map[*ast.FuncDecl]bool)
+	var findings []string
 	for _, f := range files {
+		if strings.HasPrefix(fset.PositionFor(f.Pos(), false).Filename, "profile/") {
+			continue
+		}
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Body == nil {
 				continue
 			}
 			var reads, names, splitsLines bool
-			ast.Inspect(fn, func(n ast.Node) bool {
+			var splitsFields []token.Pos
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				switch n := n.(type) {
 				case *ast.CallExpr:
 					callee := guardIdent(n.Fun)
-					reads = reads || guardMember(callee, info, "os") == "ReadFile"
-					if guardMember(callee, info, "strings") == "Split" && len(n.Args) == 2 {
-						splitsLines = splitsLines || guardString(n.Args[1], info) == "\n"
+					switch guardMember(callee, info, "os") {
+					case "ReadFile", "Open":
+						reads = true
 					}
-				case *ast.BasicLit:
-					if n.Kind == token.STRING {
-						names = names || strings.HasSuffix(guardString(n, info), ".conf")
+					reads = reads || guardMember(callee, info, "github.com/akleizor/ccmorph/util/paths") == "ReadRegularFile"
+					splitsLines = splitsLines || guardMember(callee, info, "bufio") == "NewScanner"
+					method := guardMember(callee, info, "strings")
+					if method == "" {
+						method = guardMember(callee, info, "bytes")
 					}
+					if method == "Lines" {
+						splitsLines = true
+					}
+					if len(n.Args) < 2 || method == "" {
+						break
+					}
+					sep := confSeparator(n.Args[1], info)
+					switch method {
+					case "Split", "SplitSeq":
+						splitsLines = splitsLines || sep == "\n"
+						if sep == "=" {
+							splitsFields = append(splitsFields, n.Pos())
+						}
+					case "Cut", "SplitN", "SplitAfter", "SplitAfterN", "Index", "IndexAny":
+						if sep == "=" {
+							splitsFields = append(splitsFields, n.Pos())
+						}
+					case "IndexByte":
+						if v := info.Types[n.Args[1]].Value; v != nil && constant.Compare(v, token.EQL, constant.MakeInt64('=')) {
+							splitsFields = append(splitsFields, n.Pos())
+						}
+					}
+				case ast.Expr:
+					names = names || strings.HasSuffix(guardString(n, info), ".conf")
 				}
 				return true
 			})
 			name := strings.ToLower(fn.Name.Name)
-			parsesConfLines := splitsLines && strings.HasPrefix(name, "parse") && strings.Contains(name, "conf")
-			confReaders[fn] = reads && names || parsesConfLines
-		}
-	}
-	return scanGuardNodes(fset, files, "profile", func(n ast.Node, stack []ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return false
-		}
-		var fn *ast.FuncDecl
-		for i := len(stack) - 1; i >= 0; i-- {
-			if d, ok := stack[i].(*ast.FuncDecl); ok {
-				fn = d
-				break
+			if reads && names || splitsLines && strings.HasPrefix(name, "parse") && strings.Contains(name, "conf") {
+				for _, pos := range splitsFields {
+					findings = append(findings, fset.PositionFor(pos, false).String())
+				}
 			}
 		}
-		if fn == nil || !confReaders[fn] {
-			return false
-		}
-		switch guardMember(guardIdent(call.Fun), info, "strings") {
-		case "Cut":
-			return len(call.Args) == 2 && guardString(call.Args[1], info) == "="
-		case "SplitN":
-			return len(call.Args) == 3 && guardString(call.Args[1], info) == "="
-		}
-		return false
-	})
+	}
+	return findings
 }
 
 func TestConfParsingSingleOwner(t *testing.T) {
@@ -1066,6 +1084,38 @@ func TestConfParsingSingleOwner(t *testing.T) {
 		}
 		return findings
 	})
+	for _, tc := range []struct {
+		name, imports, lines, field string
+	}{
+		{"strings-splitseq-indexbyte", `"strings"`, `for line := range strings.SplitSeq(string(data), "\n")`, `_ = strings.IndexByte(line, '=')`},
+		{"bytes-split-cut", `b "bytes"`, `for _, line := range b.Split(data, []byte("\n"))`, `_, _, _ = b.Cut(line, []byte("="))`},
+		{"bytes-splitseq-cut", `"bytes"`, `for line := range bytes.SplitSeq(data, []byte("\n"))`, `_, _, _ = bytes.Cut(line, []byte("="))`},
+		{"strings-lines-indexany", `"strings"`, `for line := range strings.Lines(string(data))`, `_ = strings.IndexAny(line, "=")`},
+		{"bytes-lines-index", `"bytes"`, `for line := range bytes.Lines(data)`, `_ = bytes.Index(line, []byte("="))`},
+		{"scanner-splitafter", `"bufio"; "bytes"; "strings"`, `for s := bufio.NewScanner(bytes.NewReader(data)); s.Scan();`, `_ = strings.SplitAfter(s.Text(), "=")`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertGuardFixture(t, "cli/conf.go", fmt.Sprintf(`package cli
+import (%s)
+func parseConf(data []byte) {
+	%s {
+		%s
+	}
+}
+`, tc.imports, tc.lines, tc.field), scanConfLineSplits, 5)
+		})
+	}
+	assertGuardFixture(t, "cli/conf.go", `package cli
+import ("os"; "strings"; "bufio")
+func readSettings() {
+	f, _ := os.Open("settings.conf")
+	defer f.Close()
+	for s := bufio.NewScanner(f); s.Scan(); {
+		_ = strings.SplitAfterN(s.Text(), "=", 2)
+	}
+}
+`, scanConfLineSplits, 7)
+
 	// The actual pre-ParseConf pattern from agentproxy/budget.go (#1372).
 	assertGuardFixture(t, "agentproxy/budget.go", `package agentproxy
 import ("os"; "path/filepath"; "strings")
@@ -1587,67 +1637,195 @@ func init() {}
 	}
 }
 
-// cliInDefaultBuild reports whether the file belongs to the default, untagged
-// build of package cli: //go:build lines are evaluated with only the
-// toolchain's own tags satisfied, so a ccmorph_test_harness file is not.
-func cliInDefaultBuild(f *ast.File) bool {
-	for _, c := range f.Comments {
-		if c.Pos() >= f.Package {
-			break
+// cliStringLiteral deliberately checks literal spellings in dispatch positions,
+// not arbitrary strings (e.g. the _ccmorph completion filename).
+func cliStringLiteral(expr ast.Expr) (string, bool) {
+	lit, ok := ast.Unparen(expr).(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	s, err := strconv.Unquote(lit.Value)
+	return s, err == nil
+}
+
+var cliInternalVerbShape = regexp.MustCompile(`^_[a-z][a-z0-9_]*$`)
+
+func shippedCliInternalVerb(file, fn, verb string) bool {
+	switch verb {
+	case "_backend_env", "_models", "_menu", "_ui", "_secure", "_route_env", "_route_stop", "_env":
+		return true
+	case "_slash_prompt":
+		// The plugin's UserPromptSubmit hook.
+		return file == "verbs.go" && fn == "verb"
+	case "_plugin_dirs":
+		// Remote Control launchers request the session's plugin path.
+		return file == "verbs.go" && fn == "auxiliaryVerb"
+	default:
+		return false
+	}
+}
+
+func cliStubIsInert(fn *ast.FuncDecl) bool {
+	if fn.Body == nil || len(fn.Body.List) != 1 {
+		return false
+	}
+	ret, ok := fn.Body.List[0].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 2 {
+		return false
+	}
+	code, _ := ast.Unparen(ret.Results[0]).(*ast.BasicLit)
+	handled, _ := ast.Unparen(ret.Results[1]).(*ast.Ident)
+	return code != nil && code.Kind == token.INT && code.Value == "0" && handled != nil && handled.Name == "false"
+}
+
+// The production command metadata in main.go owns the public and retired
+// vocabulary. Read it rather than keeping a second list of public commands.
+func cliPublicVerbs(file *ast.File) map[string]bool {
+	verbs := map[string]bool{"": true, "-h": true, "--help": true, "-v": true, "-V": true, "--version": true}
+	for _, decl := range file.Decls {
+		d, ok := decl.(*ast.GenDecl)
+		if !ok || d.Tok != token.VAR {
+			continue
 		}
-		for _, cm := range c.List {
-			if !strings.HasPrefix(cm.Text, "//go:build ") {
+		for _, spec := range d.Specs {
+			v := spec.(*ast.ValueSpec)
+			if len(v.Names) != 1 || len(v.Values) != 1 {
 				continue
 			}
-			x, err := constraint.Parse(cm.Text)
-			if err != nil || !x.Eval(cliDefaultTag) {
-				return false
+			switch v.Names[0].Name {
+			case "verbArity", "unboundedVerbs", "retiredVerbs":
+			default:
+				continue
+			}
+			lit, ok := v.Values[0].(*ast.CompositeLit)
+			if !ok {
+				continue
+			}
+			for _, e := range lit.Elts {
+				if kv, ok := e.(*ast.KeyValueExpr); ok {
+					e = kv.Key
+				}
+				if s, ok := cliStringLiteral(e); ok {
+					verbs[s] = true
+				}
 			}
 		}
 	}
-	return true
+	return verbs
 }
 
-func cliDefaultTag(tag string) bool {
-	switch tag {
-	case runtime.GOOS, runtime.GOARCH:
-		return true
-	case "unix":
-		return slices.Contains([]string{"aix", "android", "darwin", "dragonfly", "freebsd", "illumos", "ios", "linux", "netbsd", "openbsd", "solaris"}, runtime.GOOS)
-	}
-	return false
-}
-
-// scanCliTestOnly flags test-harness dispatch named in the shipped build of
-// package cli: the stages map and the _env_keys verb belong to the harness
-// files behind the ccmorph_test_harness tag, never to the default build.
+// scanCliTestOnly checks shipped CLI source, never the harness-tagged build.
 func scanCliTestOnly(tree fs.FS) ([]string, error) {
-	var findings []string
-	files, err := walkNonTestGo(tree, func(p string, f *ast.File, fset *token.FileSet) {
-		if filepath.Dir(p) != "cli" || f.Name.Name != "cli" || !cliInDefaultBuild(f) {
-			return
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			switch n := n.(type) {
-			case *ast.Ident:
-				if n.Name == "stages" {
-					findings = append(findings, fset.PositionFor(n.Pos(), false).String())
-				}
-			case *ast.BasicLit:
-				if n.Kind == token.STRING {
-					if s, err := strconv.Unquote(n.Value); err == nil && s == "_env_keys" {
-						findings = append(findings, fset.PositionFor(n.Pos(), false).String())
-					}
-				}
-			}
-			return true
-		})
-	})
+	entries, err := fs.ReadDir(tree, "cli")
 	if err != nil {
 		return nil, err
 	}
-	if files == 0 {
-		return nil, fmt.Errorf("cli test-only guard scanned zero Go files")
+	platforms := append(slices.Clone(typedBuildPlatforms), runtime.GOOS+"/"+runtime.GOARCH)
+	ctx := build.Default
+	ctx.BuildTags = nil
+	ctx.OpenFile = func(name string) (io.ReadCloser, error) { return tree.Open(filepath.ToSlash(name)) }
+	var findings []string
+	var scanned int
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		var shipped bool
+		for _, platform := range platforms {
+			ctx.GOOS, ctx.GOARCH, _ = strings.Cut(platform, "/")
+			match, err := ctx.MatchFile("cli", name)
+			if err != nil {
+				return nil, err
+			}
+			if match {
+				shipped = true
+				break
+			}
+		}
+		file := "cli/" + name
+		stub := map[string]string{"stages_prod.go": "dispatchLaunchStage", "main_envkeys_prod.go": "dispatchEnvKeys"}[name]
+		if !shipped {
+			if stub != "" {
+				findings = append(findings, file+": missing from default build")
+			}
+			continue
+		}
+		scanned++
+		src, err := fs.ReadFile(tree, file)
+		if err != nil {
+			return nil, err
+		}
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, file, src, parser.SkipObjectResolution)
+		if err != nil {
+			return nil, err
+		}
+		public := cliPublicVerbs(f)
+		var foundStub bool
+		report := func(pos token.Pos, problem string) {
+			findings = append(findings, fset.PositionFor(pos, false).String()+": "+problem)
+		}
+		for _, d := range f.Decls {
+			var fn string
+			if decl, ok := d.(*ast.FuncDecl); ok {
+				fn = decl.Name.Name
+				foundStub = foundStub || fn == stub
+				if (fn == "dispatchLaunchStage" || fn == "dispatchEnvKeys") && !cliStubIsInert(decl) {
+					report(decl.Pos(), fn+" must only return 0, false")
+				}
+			}
+			checkVerb := func(e ast.Expr, inMainSwitch bool) {
+				verb, literal := cliStringLiteral(e)
+				if literal && cliInternalVerbShape.MatchString(verb) {
+					if !shippedCliInternalVerb(name, fn, verb) {
+						report(e.Pos(), "unlisted internal verb "+strconv.Quote(verb))
+					}
+					return
+				}
+				if !inMainSwitch || literal && fn == "dispatch" && public[verb] {
+					return
+				}
+				if id, ok := ast.Unparen(e).(*ast.Ident); ok && id.Name == "retiredVerb" && fn == "dispatch" {
+					return
+				}
+				report(e.Pos(), "unlisted dispatch case")
+			}
+			ast.Inspect(d, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.Ident:
+					if n.Name == "stages" {
+						report(n.Pos(), "stages belongs to the harness")
+					}
+				case *ast.CaseClause:
+					for _, e := range n.List {
+						checkVerb(e, name == "main.go" && (fn == "dispatch" || fn == "dispatchInternal"))
+					}
+				case *ast.BinaryExpr:
+					if n.Op == token.EQL || n.Op == token.NEQ {
+						checkVerb(n.X, false)
+						checkVerb(n.Y, false)
+					}
+				case *ast.CompositeLit:
+					if mt, ok := n.Type.(*ast.MapType); ok {
+						if key, ok := ast.Unparen(mt.Key).(*ast.Ident); ok && key.Name == "string" {
+							for _, e := range n.Elts {
+								if pair, ok := e.(*ast.KeyValueExpr); ok {
+									checkVerb(pair.Key, false)
+								}
+							}
+						}
+					}
+				}
+				return true
+			})
+		}
+		if stub != "" && !foundStub {
+			report(f.Package, "missing production stub "+stub)
+		}
+	}
+	if scanned == 0 {
+		return nil, fmt.Errorf("cli test-only guard scanned zero default-build Go files")
 	}
 	return findings, nil
 }
@@ -1658,56 +1836,59 @@ func TestNoTestOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, pos := range findings {
-		t.Errorf("%s: test-harness dispatch in the shipped cli build; keep the stages map and _env_keys behind the ccmorph_test_harness tag", pos)
+	for _, finding := range findings {
+		t.Errorf("%s: keep test dispatch behind the ccmorph_test_harness tag", finding)
 	}
 
-	synthetic := fstest.MapFS{
-		"cli/leak_env.go": {Data: []byte(`package cli
-func leak(a string) int {
-	if a == "_env_keys" {
-		return 0
-	}
-	return 1
+	for _, tc := range []struct {
+		name, file, source string
+		want               int
+	}{
+		{"env-keys", "leak.go", `func leak(a string) bool { return a == "_env_keys" }`, 1},
+		{"stages", "leak.go", `var stages = map[string]int{}`, 1},
+		{"unknown-switch", "leak.go", `func dump(a string) { switch a { case "_dump_env_for_tests": } }`, 1},
+		{"unknown-comparison", "leak.go", `func dump(a string) bool { return "_dump_env_for_tests" != a }`, 1},
+		{"unknown-map-key", "leak.go", `var dispatchers = map[string]int{"_dump_env_for_tests": 0}`, 1},
+		{"unknown-stage", "main.go", `func dispatch(a string) { switch a { case "--dump-env-for-tests": } }`, 1},
+		{"unknown-public-verb", "main.go", `func dispatch(a string) { switch a { case "dump-env-for-tests": } }`, 1},
+		{"known-public-verb", "main.go", `
+var verbArity = map[string]int{"help": 1}
+func dispatch(a string) { switch a { case "help", "--help": } }`, 0},
+		{"known-internal-verbs", "main.go", `func dispatchInternal(a string) {
+	switch a { case "_backend_env", "_models", "_menu", "_ui", "_secure", "_route_env", "_route_stop", "_env": }
+}`, 0},
+		{"known-verb-only-in-verb-dispatch", "verbs.go", `func verb(a string) {
+	switch a { case "_slash_prompt": }
 }
-`)},
-		"cli/leak_stage.go": {Data: []byte(`package cli
-func leak2(a []string) int { return stages[a[0]](nil, a) }
-`)},
-		"cli/harness.go": {Data: []byte(`//go:build ccmorph_test_harness
+func auxiliaryVerb(a string) { switch a { case "_plugin_dirs": } }`, 0},
+		{"misplaced-internal-verb", "main.go", `func dispatchInternal(a string) {
+	switch a { case "_slash_prompt": }
+}`, 1},
+		{"filename-not-a-verb", "completion.go", `var completion = "_ccmorph"`, 0},
+		{"stage-stub-handles-request", "stages_prod.go", `func dispatchLaunchStage() (int, bool) { return 0, true }`, 1},
+		{"env-stub-calls-handler", "main_envkeys_prod.go", `func dispatchEnvKeys() (int, bool) { dump(); return 0, false }`, 1},
+		{"stage-stub-must-stay-inert-anywhere", "other.go", `func dispatchLaunchStage() (int, bool) { return dump(), false }`, 1},
+		{"pure-stage-stub", "stages_prod.go", `func dispatchLaunchStage() (int, bool) { return 0, false }`, 0},
+		{"pure-env-stub", "main_envkeys_prod.go", `func dispatchEnvKeys() (int, bool) { return 0, false }`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "cli/" + tc.file
+			fixture := fstest.MapFS{
+				name: {Data: []byte("package cli\n" + tc.source)},
+				"cli/harness.go": {Data: []byte(`//go:build ccmorph_test_harness
 
 package cli
 
-var stages = map[string]func(a []string) int{"--run-claude": func(a []string) int { return 0 }}
+var stages = map[string]int{"_dump_env_for_tests": 0}
 
-func harness(a string) int {
-	if a == "_env_keys" {
-		return 0
-	}
-	return 1
-}
+func dispatchEnvKeys(a string) (int, bool) { return 0, a == "_env_keys" }
 `)},
-		"cli/prod_stub.go": {Data: []byte(`//go:build !ccmorph_test_harness
-
-package cli
-
-func prodStub() int { return 0 }
-`)},
-		"cli/sub/other.go": {Data: []byte(`package sub
-
-func other() int { return 0 }
-`)},
-	}
-	got, err := scanCliTestOnly(synthetic)
-	if err != nil {
-		t.Fatalf("self-test failed: %v", err)
-	}
-	var at []string
-	for _, f := range got {
-		at = append(at, f[:strings.LastIndexByte(f, ':')])
-	}
-	if !slices.Equal(at, []string{"cli/leak_env.go:3", "cli/leak_stage.go:2"}) {
-		t.Fatalf("self-test findings = %v, want [cli/leak_env.go:3 cli/leak_stage.go:2]", at)
+			}
+			got, err := scanCliTestOnly(fixture)
+			if err != nil || len(got) != tc.want || tc.want > 0 && !strings.HasPrefix(got[0], name+":") {
+				t.Fatalf("findings = %v, err = %v; want %d at %s", got, err, tc.want, name)
+			}
+		})
 	}
 }
 
@@ -1954,7 +2135,7 @@ func TestNoEmptyProductionHookVars(t *testing.T) {
 	}
 	for _, b := range builds {
 		for _, finding := range scanProductionHooks(b.pkgs) {
-			t.Errorf("%s/%s: %s: function hook has no non-empty production implementation", b.targetOS, b.arch, finding)
+			t.Errorf("%s: %s: function hook has no non-empty production implementation", b.label(), finding)
 		}
 	}
 }
@@ -2372,9 +2553,20 @@ type typedBuildPkg struct {
 	info  *types.Info
 }
 
+const testHarnessBuildTag = "ccmorph_test_harness"
+
 type typedBuild struct {
 	targetOS, arch string
+	tags           []string
 	pkgs           []typedBuildPkg
+}
+
+func (b typedBuild) label() string {
+	label := b.targetOS + "/" + b.arch
+	if len(b.tags) > 0 {
+		label += " -tags=" + strings.Join(b.tags, ",")
+	}
+	return label
 }
 
 var (
@@ -2431,20 +2623,44 @@ func TestTypedBuildMatrixRejectsMissingPlatforms(t *testing.T) {
 func loadTypedBuilds(root string) ([]typedBuild, error) {
 	typedBuildsOnce.Do(func() {
 		platforms := typedBuildPlatforms
-		if runtime.GOOS != "darwin" && runtime.GOOS != "linux" && runtime.GOOS != "freebsd" {
-			platforms = append(slices.Clone(platforms), runtime.GOOS+"/"+runtime.GOARCH)
+		host := runtime.GOOS + "/" + runtime.GOARCH
+		if !slices.Contains(platforms, host) {
+			platforms = append(slices.Clone(platforms), host)
 		}
+		var builds []typedBuild
 		for _, platform := range platforms {
 			targetOS, arch, _ := strings.Cut(platform, "/")
-			pkgs, err := loadTypedBuild(root, targetOS, arch)
-			if err != nil {
-				typedBuildsErr = err
+			builds = append(builds, typedBuild{targetOS: targetOS, arch: arch})
+		}
+		builds = append(builds, typedBuild{targetOS: runtime.GOOS, arch: runtime.GOARCH, tags: []string{testHarnessBuildTag}})
+		for i := range builds {
+			if err := loadTypedBuild(root, &builds[i]); err != nil {
+				typedBuildsErr = fmt.Errorf("typed guard build %s: %w", builds[i].label(), err)
 				return
 			}
-			typedBuildsData = append(typedBuildsData, typedBuild{targetOS: targetOS, arch: arch, pkgs: pkgs})
 		}
+		typedBuildsData = builds
 	})
 	return typedBuildsData, typedBuildsErr
+}
+
+func TestTypedBuildMatrixWalksHarnessFiles(t *testing.T) {
+	t.Parallel()
+	want := map[string]bool{"cli/stages.go": false, "cli/main_envkeys_test_harness.go": false}
+	walkTypedPackages(t, func(fset *token.FileSet, files []*ast.File, _ *types.Package, _ *types.Info) []string {
+		for _, f := range files {
+			name := fset.PositionFor(f.Package, false).Filename
+			if _, ok := want[name]; ok {
+				want[name] = true
+			}
+		}
+		return nil
+	})
+	for file, visited := range want {
+		if !visited {
+			t.Errorf("typed build matrix did not visit %s", file)
+		}
+	}
 }
 
 func walkTypedPackages(t *testing.T, visit typedGuardScan) {
@@ -2456,7 +2672,7 @@ func walkTypedPackages(t *testing.T, visit typedGuardScan) {
 	for _, b := range builds {
 		for _, p := range b.pkgs {
 			for _, finding := range visit(p.fset, p.files, p.pkg, p.info) {
-				t.Errorf("%s/%s: %s", b.targetOS, b.arch, finding)
+				t.Errorf("%s: %s", b.label(), finding)
 			}
 		}
 	}
@@ -2470,7 +2686,7 @@ func TestExternalHTTPTransportsUseExtraCAs(t *testing.T) {
 	}
 	for _, b := range builds {
 		for _, finding := range scanExternalHTTPTransports(b.pkgs) {
-			t.Errorf("%s/%s: %s", b.targetOS, b.arch, finding)
+			t.Errorf("%s: %s", b.label(), finding)
 		}
 	}
 }
@@ -3642,15 +3858,16 @@ func (i guardBuildImporter) Import(path string) (*types.Package, error) {
 	return i.external.Import(path)
 }
 
-func loadTypedBuild(root, targetOS, arch string) ([]typedBuildPkg, error) {
-	cmd := exec.Command("go", "list", "-deps", "-export", "-json=ImportPath,Dir,GoFiles,Export,DepOnly", "./...")
+func loadTypedBuild(root string, b *typedBuild) error {
+	cmd := exec.Command("go", "list", "-deps", "-export", "-json=ImportPath,Dir,GoFiles,Export,DepOnly",
+		"-tags="+strings.Join(b.tags, ","), "./...")
 	cmd.Dir = root
-	cmd.Env = append(cmd.Environ(), "GOOS="+targetOS, "GOARCH="+arch, "CGO_ENABLED=0")
+	cmd.Env = append(cmd.Environ(), "GOOS="+b.targetOS, "GOARCH="+b.arch, "CGO_ENABLED=0")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("load Go packages for %s/%s: %v\n%s", targetOS, arch, err, stderr.String())
+		return fmt.Errorf("go list: %w\n%s", err, stderr.String())
 	}
 	type listedPackage struct {
 		ImportPath, Dir, Export string
@@ -3663,7 +3880,7 @@ func loadTypedBuild(root, targetOS, arch string) ([]typedBuildPkg, error) {
 	for dec.More() {
 		var pkg listedPackage
 		if err := dec.Decode(&pkg); err != nil {
-			return nil, err
+			return err
 		}
 		exports[pkg.ImportPath] = pkg.Export
 		if !pkg.DepOnly {
@@ -3671,7 +3888,7 @@ func loadTypedBuild(root, targetOS, arch string) ([]typedBuildPkg, error) {
 		}
 	}
 	if len(packages) == 0 {
-		return nil, fmt.Errorf("typed guards scanned zero Go packages")
+		return fmt.Errorf("typed guards scanned zero Go packages")
 	}
 	fset := token.NewFileSet()
 	imp := guardBuildImporter{
@@ -3684,18 +3901,18 @@ func loadTypedBuild(root, targetOS, arch string) ([]typedBuildPkg, error) {
 	for _, listed := range packages {
 		dir, err := filepath.Rel(root, listed.Dir)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		var files []*ast.File
 		for _, name := range listed.GoFiles {
 			name := filepath.Join(dir, name)
 			src, err := os.ReadFile(filepath.Join(root, name))
 			if err != nil {
-				return nil, err
+				return err
 			}
 			f, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution|parser.ParseComments)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			files = append(files, f)
 		}
@@ -3705,15 +3922,16 @@ func loadTypedBuild(root, targetOS, arch string) ([]typedBuildPkg, error) {
 			Uses:       map[*ast.Ident]types.Object{},
 			Selections: map[*ast.SelectorExpr]*types.Selection{},
 		}
-		cfg := types.Config{Importer: imp, Sizes: types.SizesFor("gc", arch)}
+		cfg := types.Config{Importer: imp, Sizes: types.SizesFor("gc", b.arch)}
 		pkg, err := cfg.Check(listed.ImportPath, fset, files, info)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		imp.checked[listed.ImportPath] = pkg
 		out = append(out, typedBuildPkg{fset: fset, files: files, pkg: pkg, info: info})
 	}
-	return out, nil
+	b.pkgs = out
+	return nil
 }
 
 func guardTypeCheck(t *testing.T, fset *token.FileSet, cfg types.Config, importPath string, files []*ast.File) (*types.Package, *types.Info) {

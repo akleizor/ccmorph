@@ -157,7 +157,7 @@ func SessionState(path string) (model, effort string, ok bool) {
 		if e == nil || e == "" {
 			continue
 		}
-		model, effort = m, pyStr(e)
+		model, effort = m, ordjson.PyStr(e)
 	}
 	if model == "" || effort == "" || strings.ContainsAny(model, "\t\r\n") || strings.ContainsAny(effort, "\t\r\n") {
 		return "", "", false

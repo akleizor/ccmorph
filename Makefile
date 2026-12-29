@@ -105,7 +105,8 @@ test-harness:
 	trap 'rm -rf "$$stage"' EXIT; trap 'exit 1' HUP INT TERM; \
 	go build -tags ccmorph_test_harness -trimpath -ldflags "-X main.version=$(VERSION)" \
 	  -o "$$stage/ccmorph-test-core" ./cmd/ccmorph-core && \
-	  mv -f "$$stage/ccmorph-test-core" libexec/ccmorph-test-core
+	  { cmp -s "$$stage/ccmorph-test-core" libexec/ccmorph-test-core 2>/dev/null || \
+	    mv -f "$$stage/ccmorph-test-core" libexec/ccmorph-test-core; }
 
 test: gate
 
@@ -134,15 +135,17 @@ test-go: test-go-vet
 # Run the race detector across all Go packages independently of the gate fan-out and in CI.
 RACE_PKGS := ./...
 test-go-race:
-	@$(call GOTEST_RUN,go test -race -count=1 $(RACE_PKGS)); [ $$rc -eq 0 ] || exit $$rc
+	@$(call GOTEST_RUN,go test -race -count=1 $(RACE_PKGS) && go test -race -tags ccmorph_test_harness -count=1 ./cli); [ $$rc -eq 0 ] || exit $$rc
 
 test-go-vet:
 	@unformatted=$$(gofmt -l .); if [ -n "$$unformatted" ]; then echo "these files are not gofmt-clean:"; printf '%s\n' "$$unformatted"; printf '%s\n' "$$unformatted" | xargs gofmt -d; exit 1; fi
 	go vet ./...
 	go build ./...
+	go vet -tags ccmorph_test_harness ./...
+	go build -tags ccmorph_test_harness ./...
 
 test-go-default:
-	@$(call GOTEST_RUN,scripts/ci/test-go-variant); [ $$rc -eq 0 ] || exit $$rc
+	@$(call GOTEST_RUN,scripts/ci/test-go-variant && { [ -n "$${CCMORPH_GO_JOB_SHARD:-}" ] && [ "$${CCMORPH_GO_JOB_SHARD}" != cli ] || go test -tags ccmorph_test_harness -count=1 ./cli; }); [ $$rc -eq 0 ] || exit $$rc
 
 test-go-umask:
 	@$(call GOTEST_RUN,umask 077 && scripts/ci/test-go-variant -count=1); [ $$rc -eq 0 ] || exit $$rc
@@ -191,7 +194,7 @@ gate-py: test-harness
 	@CCMORPH_LIB_DIR="$$PWD/lib" uv run python -m pytest tests/ -q
 
 # The named python test files only, with gate-py's runner: test-guard runs a change's own tests through this.
-test-file:
+test-file: test-harness
 	@CCMORPH_LIB_DIR="$$PWD/lib" uv run python -m pytest -q $(FILES)
 
 # The real CLI, feature by feature, in disposable homes (.agents/skills/verify-ccmorph): every gate feature.

@@ -68,7 +68,7 @@ func EffortRows(doc string) []EffortRow {
 	var out []EffortRow
 	for _, k := range keys {
 		rv, _ := rows.Get(k)
-		out = append(out, EffortRow{k, pyStr(ordjson.GetKey(ordjson.AsObj(rv), "effortLevel"))})
+		out = append(out, EffortRow{k, ordjson.PyStr(ordjson.GetKey(ordjson.AsObj(rv), "effortLevel"))})
 	}
 	return out
 }

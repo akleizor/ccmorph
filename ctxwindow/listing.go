@@ -304,28 +304,10 @@ var fetchCanonicalCatalogue = func(ctx context.Context, timeout time.Duration, l
 	}
 	retrieved := "unknown date"
 	if r, ok := snapshot["retrieved"]; ok {
-		retrieved = pyStr(r)
+		retrieved = ordjson.PyStr(r)
 	}
 	fmt.Fprintf(log, "Catalogue unavailable; using bundled snapshot from %s (models.dev).\n", retrieved)
 	return models
-}
-
-// pyStr is asStr(v) for a JSON value.
-func pyStr(v val) string {
-	switch t := v.(type) {
-	case nil:
-		return "None"
-	case bool:
-		if t {
-			return "True"
-		}
-		return "False"
-	case string:
-		return t
-	case json.Number:
-		return string(t)
-	}
-	return jsonString(v)
 }
 
 // stderr is where progress goes; tests swap it.
@@ -413,7 +395,7 @@ func (c *Cache) sourceTable(ctx context.Context, source obj, timeout time.Durati
 	}
 	name := "unnamed"
 	if raw, ok := source["name"]; ok {
-		name = pyStr(raw)
+		name = ordjson.PyStr(raw)
 	}
 	down := filepath.Join(paths.ProfileRoot(), "cache", "window-source-"+name+".unreachable")
 	table := map[string][2]int64{}

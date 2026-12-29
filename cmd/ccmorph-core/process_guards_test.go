@@ -1699,7 +1699,7 @@ func TestIsolatedCommandsDrainGroup(t *testing.T) {
 	}
 	for _, b := range builds {
 		for _, finding := range scanIsolatedCommands(b.pkgs) {
-			t.Errorf("%s/%s: %s", b.targetOS, b.arch, finding)
+			t.Errorf("%s: %s", b.label(), finding)
 		}
 	}
 }
@@ -1976,7 +1976,7 @@ func TestLeaseRoleUsesNamedConstants(t *testing.T) {
 	}
 	for _, b := range builds {
 		for _, finding := range scanLeaseRoles(b.pkgs) {
-			t.Errorf("%s/%s: %s", b.targetOS, b.arch, finding)
+			t.Errorf("%s: %s", b.label(), finding)
 		}
 	}
 }
