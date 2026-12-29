@@ -146,10 +146,11 @@ func (g *Gateway) Close() error {
 	<-g.done
 	select {
 	case <-g.joinHandlers():
-		return err
 	case <-time.After(g.shutdownTimeout):
-		return context.DeadlineExceeded
+		err = context.DeadlineExceeded
 	}
+	g.rp.Transport.(*http.Transport).CloseIdleConnections()
+	return err
 }
 
 func (g *Gateway) joinHandlers() <-chan struct{} {

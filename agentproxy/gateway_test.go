@@ -210,6 +210,40 @@ func TestGatewayRoutingAuthCredentialsModelsAndStreaming(t *testing.T) {
 	}
 }
 
+func TestGatewayCloseDropsIdleUpstreamAudit25(t *testing.T) {
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "upstream")
+	}))
+	idle, closed := watchUpstreamKeepAlive(upstream)
+	upstream.Start()
+	t.Cleanup(upstream.Close)
+	base, _ := url.Parse(upstream.URL)
+	gw, err := StartGateway(GatewayOptions{
+		Listen: "127.0.0.1:0", AllowUnauthenticated: true,
+		Resolve: func(Pick) (Target, error) { return Target{Base: base}, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = gw.Close() })
+	client := &http.Client{Transport: &http.Transport{}, Timeout: time.Second}
+	defer client.CloseIdleConnections()
+	resp, err := client.Post("http://"+gw.Addr()+"/p/gw/v1/messages", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || string(body) != "upstream" {
+		t.Fatalf("upstream response = %s, %q, %v", resp.Status, body, err)
+	}
+	awaitAudit25(t, idle, "upstream keep-alive to become idle")
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	awaitAudit25(t, closed, "upstream keep-alive to close after Gateway.Close")
+}
+
 // A bare HandlerFunc (unlike http.ServeMux) receives the raw request path, so
 // "//" and ".." segments must be canonicalized before profile parsing, the
 // allowlist, isInference and the upstream join: unclean inference paths still

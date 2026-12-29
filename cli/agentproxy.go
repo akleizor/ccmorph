@@ -2,8 +2,6 @@ package cli
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -117,6 +115,7 @@ func (flow *proxySession) agentProxyEnv(name string, env []string) []string {
 	}
 	o.Origin = origin
 	o.Upstream = netroute.HTTPSProxy(get)
+	o.TLS = netroute.ExtraCAsFrom(get)
 	extra := get("NODE_EXTRA_CA_CERTS")
 	h, bundle, err := flow.startAgentHop(o, extra)
 	if err != nil {
@@ -217,9 +216,6 @@ func (flow *proxySession) startAgentHop(o agentproxy.Options, extra string) (*ag
 	if extra != "" {
 		if b, err := os.ReadFile(extra); err == nil {
 			bundle = append(append(bundle, '\n'), b...)
-			if pool, err := x509.SystemCertPool(); err == nil && pool.AppendCertsFromPEM(b) {
-				o.TLS = &tls.Config{RootCAs: pool}
-			}
 		}
 	}
 	bundlePath := filepath.Join(h.run, "ca-bundle.pem")

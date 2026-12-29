@@ -85,19 +85,28 @@ func TestExtraCAs(t *testing.T) {
 	})
 
 	for _, envVar := range []string{"NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "CURL_CA_BUNDLE"} {
-		t.Run("loads from "+envVar, func(t *testing.T) {
+		t.Run("loads from injected "+envVar, func(t *testing.T) {
 			clearCAEnv(t)
-			if envVar != "NODE_EXTRA_CA_CERTS" {
-				t.Setenv("NODE_EXTRA_CA_CERTS", missingPath)
-			}
-			t.Setenv(envVar, validPath)
-			cfg := ExtraCAs()
+			env := map[string]string{"NODE_EXTRA_CA_CERTS": missingPath, envVar: validPath}
+			cfg := ExtraCAsFrom(func(key string) string { return env[key] })
 			if cfg == nil || cfg.RootCAs == nil {
-				t.Fatalf("ExtraCAs() = %v, want non-nil TLS config with RootCAs", cfg)
+				t.Fatalf("ExtraCAsFrom() = %v, want non-nil TLS config with RootCAs", cfg)
 			}
 			if _, err := caCert.Verify(x509.VerifyOptions{Roots: cfg.RootCAs}); err != nil {
-				t.Fatalf("ExtraCAs RootCAs did not trust %s cert: %v", envVar, err)
+				t.Fatalf("ExtraCAsFrom RootCAs did not trust %s cert: %v", envVar, err)
 			}
 		})
 	}
+
+	t.Run("nil lookup uses process environment", func(t *testing.T) {
+		clearCAEnv(t)
+		t.Setenv("NODE_EXTRA_CA_CERTS", validPath)
+		cfg := ExtraCAsFrom(nil)
+		if cfg == nil || cfg.RootCAs == nil {
+			t.Fatal("ExtraCAsFrom(nil) did not load the process CA")
+		}
+		if _, err := caCert.Verify(x509.VerifyOptions{Roots: cfg.RootCAs}); err != nil {
+			t.Fatalf("ExtraCAsFrom(nil) did not trust the process CA: %v", err)
+		}
+	})
 }

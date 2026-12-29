@@ -222,12 +222,12 @@ func (p *Proxy) reverseProxy() *httputil.ReverseProxy {
 		}
 		return &dialedConn{Conn: c, addr: addr}, nil
 	}
-	var rt http.RoundTripper = failClosed{next: tr}
+	var rt idleTransport = failClosed{Transport: tr}
 	if o.Ticket == nil && (o.OriginFunc != nil || o.Resolve != nil) {
-		rt = originRetry{next: rt, proxy: p, closeIdle: tr.CloseIdleConnections}
+		rt = originRetry{idleTransport: rt, proxy: p}
 	}
 	if o.Edge != nil {
-		rt = quotaFallback{next: rt, proxy: p}
+		rt = quotaFallback{idleTransport: rt, proxy: p}
 	}
 	return &httputil.ReverseProxy{
 		Transport:     rt,
@@ -357,6 +357,9 @@ func (p *Proxy) shutdown() {
 	select {
 	case <-done:
 	case <-joinCtx.Done():
+	}
+	if p.rp != nil {
+		p.rp.Transport.(idleTransport).CloseIdleConnections()
 	}
 }
 
@@ -558,9 +561,14 @@ func (p *Proxy) gateBudget(d *decision, profile string) (limit, spent float64, e
 	return limit, spent, exceeded
 }
 
+type idleTransport interface {
+	http.RoundTripper
+	CloseIdleConnections()
+}
+
 // failClosed is the transport's last word on the edge's decision: an inference
 // request addressed to Anthropic itself goes only under the account word.
-type failClosed struct{ next http.RoundTripper }
+type failClosed struct{ *http.Transport }
 
 func (f failClosed) RoundTrip(r *http.Request) (*http.Response, error) {
 	if d, ok := r.Context().Value(ctxKey{}).(*decision); ok {
@@ -568,7 +576,7 @@ func (f failClosed) RoundTrip(r *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 	}
-	return f.next.RoundTrip(r)
+	return f.Transport.RoundTrip(r)
 }
 
 func isDialError(err error) bool {
@@ -647,19 +655,18 @@ func (b *dialRetryBody) canReuse() bool {
 // refreshes the session origin once and retries only when the daemon moved to a
 // new host.
 type originRetry struct {
-	next      http.RoundTripper
-	proxy     *Proxy
-	closeIdle func()
+	idleTransport
+	proxy *Proxy
 }
 
 func (o originRetry) RoundTrip(r *http.Request) (*http.Response, error) {
 	d, _ := r.Context().Value(ctxKey{}).(*decision)
 	if d == nil || d.lease != nil {
-		return o.next.RoundTrip(r)
+		return o.idleTransport.RoundTrip(r)
 	}
 	canSessionOrigin, canRoutedLoopback := o.refreshableOrigins(d)
 	if !canSessionOrigin && !canRoutedLoopback {
-		return o.next.RoundTrip(r)
+		return o.idleTransport.RoundTrip(r)
 	}
 	attempt, drb, err := originRetryAttempt(r, d)
 	if err != nil {
@@ -671,7 +678,7 @@ func (o originRetry) RoundTrip(r *http.Request) (*http.Response, error) {
 	const maxRefreshes = 2
 	var resp *http.Response
 	for refresh := 0; ; refresh++ {
-		resp, err = o.next.RoundTrip(attempt)
+		resp, err = o.idleTransport.RoundTrip(attempt)
 		if err == nil {
 			return resp, nil
 		}
@@ -734,9 +741,7 @@ func (o originRetry) refreshSessionOrigin(attempt, retryReq *http.Request, d *de
 		}
 		return false
 	}
-	if o.closeIdle != nil {
-		o.closeIdle()
-	}
+	o.CloseIdleConnections()
 	newURL := join(fresh, d.reqURL)
 	d.origin, d.url = fresh, newURL
 	retryReq.URL = newURL
@@ -766,9 +771,7 @@ func (o originRetry) refreshRoutedOrigin(retryReq *http.Request, d *decision, dr
 		}
 		return false
 	}
-	if o.closeIdle != nil {
-		o.closeIdle()
-	}
+	o.CloseIdleConnections()
 	if oldTarget.Release != nil {
 		oldTarget.Release()
 	}
@@ -843,7 +846,7 @@ func peekBalanceExhausted(resp *http.Response) bool {
 // (other held profiles, ending at the edge's base "route", never Anthropic
 // first-party "account").
 type quotaFallback struct {
-	next  http.RoundTripper
+	idleTransport
 	proxy *Proxy
 }
 
@@ -853,7 +856,7 @@ func (q quotaFallback) RoundTrip(r *http.Request) (resp *http.Response, err erro
 		es := d.edge
 		defer func() { q.finishQuotaAttempt(es, resp, err) }()
 	}
-	resp, err = q.next.RoundTrip(r)
+	resp, err = q.idleTransport.RoundTrip(r)
 	if err != nil || resp == nil || !isFallbackStatus(resp.StatusCode) {
 		return resp, err
 	}
@@ -885,7 +888,7 @@ func (q quotaFallback) retryQuotaFallback(r *http.Request, d *decision, resp *ht
 			return finalResp, prepErr
 		}
 		var err error
-		resp, err = q.next.RoundTrip(retryReq)
+		resp, err = q.idleTransport.RoundTrip(retryReq)
 		if err != nil || resp == nil || !isFallbackStatus(resp.StatusCode) {
 			return resp, err
 		}
@@ -1014,7 +1017,7 @@ func isInference(path string) bool {
 func proxyTransport(upstream *url.URL, tlsConfig *tls.Config) *http.Transport {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = func(r *http.Request) (*url.URL, error) { return hopFor(upstream, r) }
-	tr.TLSClientConfig = tlsConfig
+	tr.TLSClientConfig = tlsConfig.Clone()
 	tr.ForceAttemptHTTP2 = true
 	return tr
 }

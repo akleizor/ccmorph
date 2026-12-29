@@ -21,6 +21,7 @@ type ConnectError struct {
 	Status     string
 }
 
+// Error describes the proxy's refusal.
 func (e *ConnectError) Error() string {
 	return fmt.Sprintf("proxy CONNECT refused: HTTP %d", e.StatusCode)
 }
@@ -84,6 +85,7 @@ func handshakeConnect(ctx context.Context, conn net.Conn, proxyURL *url.URL, tar
 			cfg = &tls.Config{}
 		}
 		cfg.ServerName = proxyURL.Hostname()
+		cfg.NextProtos = []string{"http/1.1"}
 		tc := tls.Client(conn, cfg)
 		if err := tc.HandshakeContext(ctx); err != nil {
 			return nil, nil, err
@@ -142,4 +144,13 @@ type bufferedConn struct {
 	r *bufio.Reader
 }
 
+// Read consumes buffered bytes before reading further from the connection.
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+// CloseWrite closes the write side if the underlying connection supports it.
+func (c *bufferedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}

@@ -73,7 +73,7 @@ func EdgeMain(args []string, coreVersion string, stdout, stderr io.Writer) int {
 	if err := e.PublishHeld(); err != nil {
 		return fail("held record: %v", err)
 	}
-	p, err := Start(ca, Options{Listen: *listen, Edge: e, Dir: e.AgentsDir(), Profile: os.Getenv(EdgeEnvRouteProfile), Upstream: netroute.HTTPSProxy(os.Getenv), Logf: func(f string, a ...any) {
+	p, err := Start(ca, Options{Listen: *listen, Edge: e, Dir: e.AgentsDir(), Profile: os.Getenv(EdgeEnvRouteProfile), Upstream: netroute.HTTPSProxy(os.Getenv), TLS: netroute.ExtraCAs(), Logf: func(f string, a ...any) {
 		e.logf(f, a...)
 		fmt.Fprintf(stderr, f+"\n", a...)
 	}})

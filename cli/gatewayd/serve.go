@@ -159,6 +159,7 @@ func serveIO(serverCfg ServerConfig, args []string, stdout, stderr io.Writer, st
 		Resolve:              ds.resolveTarget,
 		ConfDir:              serverCfg.StateDir,
 		Upstream:             netroute.HTTPSProxy(os.Getenv),
+		TLS:                  netroute.ExtraCAs(),
 		Logf:                 logf,
 	})
 	if err != nil {

@@ -1,13 +1,17 @@
 package netroute
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"testing"
 	"time"
 )
@@ -25,8 +29,14 @@ func TestDialConnectSuccess(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			requests := make(chan *http.Request, 1)
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hijacker, ok := w.(http.Hijacker)
+				if !ok {
+					t.Errorf("CONNECT used %s, want HTTP/1.1", r.Proto)
+					w.WriteHeader(http.StatusHTTPVersionNotSupported)
+					return
+				}
 				requests <- r
-				c, _, err := w.(http.Hijacker).Hijack()
+				c, _, err := hijacker.Hijack()
 				if err != nil {
 					t.Error(err)
 					return
@@ -37,6 +47,8 @@ func TestDialConnectSuccess(t *testing.T) {
 				_, _ = io.Copy(c, c)
 			}))
 			if secure {
+				server.EnableHTTP2 = true
+				server.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}}
 				server.StartTLS()
 			} else {
 				server.Start()
@@ -52,6 +64,7 @@ func TestDialConnectSuccess(t *testing.T) {
 					t.Fatalf("untrusted proxy: got %v, want unknown CA", err)
 				}
 				cfg.ServerName = "must-not-overwrite.test"
+				cfg.NextProtos = []string{"h2", "http/1.1"}
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -68,8 +81,13 @@ func TestDialConnectSuccess(t *testing.T) {
 			if r.Method != http.MethodConnect || r.Host != target || r.RequestURI != target || r.Header.Get("Proxy-Authorization") != "Basic dXNlcjpwYXNz" || r.Header.Get("Authorization") != "" {
 				t.Fatalf("CONNECT request = %s %s, host %s, headers %v", r.Method, r.RequestURI, r.Host, r.Header)
 			}
-			if secure && cfg.ServerName != "must-not-overwrite.test" {
-				t.Fatal("DialConnect modified the caller's TLS config")
+			if secure {
+				if got := r.TLS.NegotiatedProtocol; got != "http/1.1" {
+					t.Fatalf("CONNECT negotiated ALPN %q, want http/1.1", got)
+				}
+				if cfg.ServerName != "must-not-overwrite.test" || !slices.Equal(cfg.NextProtos, []string{"h2", "http/1.1"}) {
+					t.Fatal("DialConnect modified the caller's TLS config")
+				}
 			}
 			if _, err := io.WriteString(c, "ping"); err != nil {
 				t.Fatal(err)
@@ -79,6 +97,58 @@ func TestDialConnectSuccess(t *testing.T) {
 				t.Fatalf("tunnel read = %q, %v", b, err)
 			}
 		})
+	}
+}
+
+func TestBufferedConnCloseWrite(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	peer, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	deadline := time.Now().Add(defaultConnectTimeout)
+	if err := conn.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(peer, "reply"); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	if _, err := br.Peek(len("reply")); err != nil {
+		t.Fatal(err)
+	}
+	wrapped := WithBufferedRead(conn, br)
+	cw, ok := wrapped.(interface{ CloseWrite() error })
+	if !ok {
+		t.Fatalf("%T does not expose CloseWrite", wrapped)
+	}
+	if err := cw.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if n, err := peer.Read(b[:]); n != 0 || err != io.EOF {
+		t.Fatalf("peer read = %d, %v; want 0, EOF", n, err)
+	}
+	if _, err := io.WriteString(peer, " after EOF"); err != nil {
+		t.Fatal(err)
+	}
+	const want = "reply after EOF"
+	var reply [len(want)]byte
+	if _, err := io.ReadFull(wrapped, reply[:]); err != nil || string(reply[:]) != want {
+		t.Fatalf("read after CloseWrite = %q, %v; want %q", reply, err, want)
 	}
 }
 
