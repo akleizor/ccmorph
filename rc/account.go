@@ -6,9 +6,8 @@ import (
 	"strings"
 )
 
-// confStem is Python pathlib's Path(name).stem for one *.conf candidate, so
-// account profile names come from the same spelling as the add-on's
-// STATE_ROOT.glob("*.conf") stems.
+// confStem removes the .conf suffix from a profile filename. The bare
+// filename .conf keeps its name because it has no stem before the dot.
 func confStem(name string) (string, bool) {
 	if !strings.HasSuffix(name, ".conf") {
 		return "", false
@@ -23,8 +22,7 @@ func confStem(name string) (string, bool) {
 // profiles under stateDir: every *.conf whose type is "sub". A missing state
 // directory has no candidates. A missing, unreadable or damaged conf is not
 // fatal (GH-845): it yields no profile and its cause is handed to report as
-// one "ccmorph-rc: ..." line, matching profile_fields; no credential value
-// can appear in that line. It never calls DefaultAccount's one-shot refusal.
+// one "ccmorph-rc: ..." line that contains no credential values.
 func AccountCandidates(stateDir string, report func(string)) []string {
 	entries, err := os.ReadDir(stateDir)
 	if err != nil {

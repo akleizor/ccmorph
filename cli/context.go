@@ -110,7 +110,7 @@ func (flow *contextProjector) contextEnv(name string, penv []string, explicit, d
 			flow.env.err("undeclared launch key " + kv[0])
 			return nil, false
 		}
-		penv = append(wire.EnvDrop(penv, kv[0]), kv[0]+"="+kv[1])
+		penv = wire.WithEnvVar(penv, kv[0], kv[1])
 	}
 	if !cp.projectContextSettings(name, acwArg, penv, subcommand, projection) {
 		return nil, false

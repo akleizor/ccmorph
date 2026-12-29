@@ -11,23 +11,20 @@ import (
 
 // LaunchEnv is the profile's launch env pointed at the local bridge (base and key,
 // added when missing) or at the adapter (base only), plus the task tags the gateway
-// shim records when their shapes are valid on an adapter launch. Entries come back
-// in order. An empty bridgePort means no bridge.
+// shim records when their shapes are valid on an adapter launch. An empty
+// bridgePort means no bridge.
 //
 // The bridge key is never an operand of anything: a credential on a command line
 // is visible to anything running as this user (.github/SECURITY.md).
 func LaunchEnv(env []string, bridgePort, bridgeKey string, adapter bool, adapterPort, task, attempt, parent string) []string {
 	env = append([]string{}, env...)
 	set := func(key, val string, add bool) {
-		for i, e := range env {
-			if strings.HasPrefix(e, key+"=") {
-				env[i] = key + "=" + val
+		if !add {
+			if _, ok := wire.EnvGet(env, key); !ok {
 				return
 			}
 		}
-		if add {
-			env = append(env, key+"="+val)
-		}
+		env = wire.WithEnvVar(env, key, val)
 	}
 	if bridgePort != "" {
 		set("ANTHROPIC_BASE_URL", "http://127.0.0.1:"+bridgePort, true)

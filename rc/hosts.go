@@ -60,10 +60,6 @@ func HostsMain(argv []string, coreVersion string, stdout, stderr io.Writer) int 
 	if err != nil {
 		return rcArgError(err, stdout, stderr)
 	}
-	if args.ListSessions || args.SessionTitles {
-		fmt.Fprintln(stderr, "ccmorph-rc-hosts: session listing is not supported by the native supervisor")
-		return RefusalExitCode
-	}
 	rt, err := nativeRuntime(coreVersion, stdout, stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "ccmorph-rc-hosts:", err)
@@ -179,8 +175,7 @@ type inferenceMove struct {
 	proc        *managedRC
 	rehand      string
 	applyRetry  managedRC
-	retry       managedRC
-	failed      map[string]bool
+	rehandRetry map[string]*managedRC
 	lastRetried string
 	edgePID     int
 	edgeStarted string
@@ -235,7 +230,7 @@ func (s *hostsSupervisor) reloadConfig(ctx context.Context) {
 	}
 	if s.asked != snap.Inference {
 		s.baseline = ReadInference(InferencePath(s.bridge))
-		if s.move.proc != nil {
+		if s.move.proc != nil && s.move.rehand == "" {
 			s.move.proc.signal(syscall.SIGTERM)
 		}
 		s.move.applyRetry = managedRC{}
@@ -387,8 +382,7 @@ func (s *hostsSupervisor) collectMove(now time.Time) bool {
 		s.move.applyRetry = managedRC{}
 		s.recordAsk(m.args[1])
 	} else {
-		s.move.retry = managedRC{}
-		delete(s.move.failed, target)
+		delete(s.move.rehandRetry, target)
 	}
 	return false
 }
@@ -396,8 +390,14 @@ func (s *hostsSupervisor) collectMove(now time.Time) bool {
 func (m *inferenceMove) fail(now time.Time, target string) {
 	retry := &m.applyRetry
 	if target != "" {
-		m.failed[target] = true
-		retry = &m.retry
+		if m.rehandRetry == nil {
+			m.rehandRetry = make(map[string]*managedRC)
+		}
+		retry = m.rehandRetry[target]
+		if retry == nil {
+			retry = &managedRC{}
+			m.rehandRetry[target] = retry
+		}
 	}
 	retry.started = now
 	retry.delay(now)
@@ -440,7 +440,7 @@ func (s *hostsSupervisor) inferenceWords(shared string) []string {
 	return words
 }
 
-func (s *hostsSupervisor) rehandInferenceTarget(word string, ready map[string]EdgeRecord) string {
+func (s *hostsSupervisor) rehandInferenceTarget(now time.Time, word string, ready map[string]EdgeRecord) string {
 	if len(ready) != 1 {
 		return ""
 	}
@@ -452,18 +452,19 @@ func (s *hostsSupervisor) rehandInferenceTarget(word string, ready map[string]Ed
 		}
 		if s.move.edgePID != pid || s.move.edgeStarted != started {
 			s.move.edgePID, s.move.edgeStarted = pid, started
-			s.move.failed = make(map[string]bool)
+			s.move.rehandRetry = nil
 			s.move.lastRetried = ""
 		}
-		return s.unheldInferenceTarget(word, pid, started)
+		return s.unheldInferenceTarget(now, word, pid, started)
 	}
 	return ""
 }
 
-func (s *hostsSupervisor) unheldInferenceTarget(word string, pid int, started string) string {
+func (s *hostsSupervisor) unheldInferenceTarget(now time.Time, word string, pid int, started string) string {
 	lookup := launcherSession{bridge: s.bridge}
 	seen := make(map[string]bool)
-	var failed []string
+	var readyFailed []string
+	next := 0
 	for _, w := range s.inferenceWords(word) {
 		for _, profile := range ChainTargets(w) {
 			if seen[profile] {
@@ -473,20 +474,24 @@ func (s *hostsSupervisor) unheldInferenceTarget(word string, pid int, started st
 			if lookup.heldID(profile, pid, started) != "" || InferenceWord(s.rt.EdgesRoot(), profile, "") != profile {
 				continue
 			}
-			if !s.move.failed[profile] {
+			retry := s.move.rehandRetry[profile]
+			if retry == nil {
 				return profile
 			}
-			failed = append(failed, profile)
+			if !retry.next.After(now) {
+				readyFailed = append(readyFailed, profile)
+			}
+			// Advance past the previous pick even while it is in backoff.
+			if profile == s.move.lastRetried {
+				next = len(readyFailed)
+			}
 		}
 	}
-	if len(failed) == 0 {
+	if len(readyFailed) == 0 {
 		return ""
 	}
-	// Once every candidate has failed, retry in session order without pinning
-	// the fallback to the first profile on every tick.
-	next := (slices.Index(failed, s.move.lastRetried) + 1) % len(failed)
-	s.move.lastRetried = failed[next]
-	return failed[next]
+	s.move.lastRetried = readyFailed[next%len(readyFailed)]
+	return s.move.lastRetried
 }
 
 func (s *hostsSupervisor) tendInference(now time.Time, ready map[string]EdgeRecord) {
@@ -501,10 +506,8 @@ func (s *hostsSupervisor) tendInference(now time.Time, ready map[string]EdgeReco
 			return
 		}
 	}
-	if !s.move.retry.next.After(now) {
-		if target := s.rehandInferenceTarget(word, ready); target != "" {
-			s.startInferenceMove(now, target, target)
-		}
+	if target := s.rehandInferenceTarget(now, word, ready); target != "" {
+		s.startInferenceMove(now, target, target)
 	}
 }
 

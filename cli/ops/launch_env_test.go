@@ -7,8 +7,8 @@ import (
 
 func TestLaunchEnvRoutesThroughTheLocalHop(t *testing.T) {
 	t.Parallel()
-	// Bridge: base and key replaced, or added when the profile had none.
-	if got := strings.Join(LaunchEnv([]string{"ANTHROPIC_BASE_URL=https://x", "FOO=1"}, "9", "k", false, "", "t", "", ""), "|"); got != "ANTHROPIC_BASE_URL=http://127.0.0.1:9|FOO=1|ANTHROPIC_API_KEY=k" {
+	// Bridge: base and key replaced (deduplicating prior copies), or added when the profile had none.
+	if got := strings.Join(LaunchEnv([]string{"ANTHROPIC_BASE_URL=https://old", "FOO=1", "ANTHROPIC_BASE_URL=https://x"}, "9", "k", false, "", "t", "", ""), "|"); got != "FOO=1|ANTHROPIC_BASE_URL=http://127.0.0.1:9|ANTHROPIC_API_KEY=k" {
 		t.Errorf("bridge: %s", got)
 	}
 	// Adapter: base redirected, never added; valid tags become one header value.

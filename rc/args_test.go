@@ -351,11 +351,6 @@ func TestArgsHostsGrammar(t *testing.T) {
 			{[]string{"--config=/tmp/hosts"}, HostsArgs{Config: "/tmp/hosts", ConfigSet: true}},
 			{[]string{"--co", "/tmp/hosts"}, HostsArgs{Config: "/tmp/hosts", ConfigSet: true}},
 			{[]string{"--config", "a", "--config", "b"}, HostsArgs{Config: "b", ConfigSet: true}},
-			{[]string{"--list-sessions"}, HostsArgs{ListSessions: true}},
-			{[]string{"--list"}, HostsArgs{ListSessions: true}},
-			{[]string{"--session-titles"}, HostsArgs{SessionTitles: true}},
-			{[]string{"--s"}, HostsArgs{SessionTitles: true}},
-			{[]string{"--config", "/tmp/x", "--list-sessions"}, HostsArgs{Config: "/tmp/x", ConfigSet: true, ListSessions: true}},
 		}
 		for _, tc := range cases {
 			got, err := ParseHostsArgs(tc.argv)
@@ -393,8 +388,8 @@ func TestArgsHostsGrammar(t *testing.T) {
 			{[]string{"--config", "-"}, "argument --config: - is a flag, not a path"},
 			{[]string{"--config=--verbose"}, "argument --config: --verbose is a flag, not a path"},
 			{[]string{"--config", "-h"}, "argument --config: expected one argument"},
-			{[]string{"--list-sessions=1"}, "argument --list-sessions: ignored explicit argument '1'"},
-			{[]string{"--session-titles=x"}, "argument --session-titles: ignored explicit argument 'x'"},
+			{[]string{"--list-sessions"}, "unrecognized arguments: --list-sessions"},
+			{[]string{"--session-titles"}, "unrecognized arguments: --session-titles"},
 			{[]string{"--help=x"}, "argument -h/--help: ignored explicit argument 'x'"},
 			{[]string{"-h=foo"}, "argument -h/--help: ignored explicit argument 'foo'"},
 			{[]string{"-hh=foo"}, "argument -h/--help: ignored explicit argument 'foo'"},
@@ -403,9 +398,6 @@ func TestArgsHostsGrammar(t *testing.T) {
 			{[]string{"--"}, "unrecognized arguments: --"},
 			{[]string{"--", "--config", "foo"}, "unrecognized arguments: -- --config foo"},
 			{[]string{"--config", "a", "--", "--list-sessions"}, "unrecognized arguments: -- --list-sessions"},
-			{[]string{"--list-sessions", "--session-titles"}, "--list-sessions and --session-titles cannot be combined"},
-			{[]string{"--list-sessions", "--session-titles", "--bogus"}, "unrecognized arguments: --bogus"},
-			{[]string{"--s", "--l"}, "--list-sessions and --session-titles cannot be combined"},
 		}
 		for _, tc := range cases {
 			_, err := ParseHostsArgs(tc.argv)
@@ -527,10 +519,10 @@ func TestArgsOptionBeforeSpaceRule(t *testing.T) {
 		}
 	})
 	t.Run("hosts follows the same order", func(t *testing.T) {
-		for _, next := range []string{"-h x", "--list-sessions=1 z", "--l y"} {
+		for _, next := range []string{"-h x", "--config=1 z", "--x y"} {
 			_, err := ParseHostsArgs([]string{"--config", next})
 			var ue *UsageError
-			if next == "--l y" {
+			if next == "--x y" {
 				if err == nil || errors.As(err, &ue) && ue.Message == "argument --config: expected one argument" {
 					t.Errorf("--config %q = %v; want a path refusal, not an option", next, err)
 				}

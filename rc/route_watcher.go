@@ -15,8 +15,7 @@ import (
 
 const (
 	// RouteWatcherPollInterval is the default delay between owner liveness
-	// checks in the detached route lifetime watcher, matching the add-on's
-	// two-second sleep.
+	// checks in the detached route lifetime watcher.
 	RouteWatcherPollInterval = 2 * time.Second
 
 	routeWatcherBash = "/bin/bash"

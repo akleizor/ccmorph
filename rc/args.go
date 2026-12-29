@@ -56,11 +56,9 @@ options:
                       instead of Remote Control
 `
 
-const hostsUsage = `usage: ccmorph-rc-hosts [-h] [--config PATH] [--list-sessions]
-                        [--session-titles]`
+const hostsUsage = `usage: ccmorph-rc-hosts [-h] [--config PATH]`
 
-const hostsHelp = `usage: ccmorph-rc-hosts [-h] [--config PATH] [--list-sessions]
-                        [--session-titles]
+const hostsHelp = hostsUsage + `
 
 Keep one Remote Control host alive per folder listed in a config file.
 
@@ -68,10 +66,6 @@ options:
   -h, --help        show this help message and exit
   --config PATH     folder list to watch (default: $CCMORPH_STATE_DIR/rc-
                     hosts)
-  --list-sessions   print the repo hosts' active sessions and each one's own
-                    profile as JSON, then exit
-  --session-titles  print every session's title, active and archived, as JSON,
-                    then exit
 `
 
 // ProgramUsage returns the argparse usage block for program (without a
@@ -199,10 +193,8 @@ type launcherUnswitch struct {
 
 // HostsArgs is the parsed ccmorph-rc-hosts command line.
 type HostsArgs struct {
-	Config        string
-	ConfigSet     bool
-	ListSessions  bool
-	SessionTitles bool
+	Config    string
+	ConfigSet bool
 }
 
 type optionSpec struct {
@@ -231,8 +223,6 @@ func hostsOptions() []optionSpec {
 	return []optionSpec{
 		{name: "--help", display: "-h/--help"},
 		{name: "--config", display: "--config", takesValue: true},
-		{name: "--list-sessions", display: "--list-sessions"},
-		{name: "--session-titles", display: "--session-titles"},
 	}
 }
 
@@ -539,29 +529,20 @@ func ParseTierOverrides(items []string) map[string]string {
 	return out
 }
 
-func (a *HostsArgs) applyOption(name, value string) error {
-	switch name {
-	case "--list-sessions":
-		a.ListSessions = true
-	case "--session-titles":
-		a.SessionTitles = true
-	case "--config":
-		if value == "" {
-			return &UsageError{Program: ProgramHosts, Message: "argument --config: requires a path"}
-		}
-		if strings.HasPrefix(value, "-") {
-			return &UsageError{Program: ProgramHosts,
-				Message: fmt.Sprintf("argument --config: %s is a flag, not a path", value)}
-		}
-		a.Config, a.ConfigSet = value, true
+func (a *HostsArgs) setConfig(value string) error {
+	if value == "" {
+		return &UsageError{Program: ProgramHosts, Message: "argument --config: requires a path"}
 	}
+	if strings.HasPrefix(value, "-") {
+		return &UsageError{Program: ProgramHosts,
+			Message: fmt.Sprintf("argument --config: %s is a flag, not a path", value)}
+	}
+	a.Config, a.ConfigSet = value, true
 	return nil
 }
 
-// ParseHostsArgs parses argv with the exact ccmorph-rc-hosts grammar:
-// --config PATH (attached or separate, validated immediately like argparse's
-// config_path type), --list-sessions, --session-titles, their mutual
-// exclusion, -h/--help and unrecognized-argument refusal.
+// ParseHostsArgs accepts --config PATH (attached or separate) and -h/--help.
+// It rejects unrecognized arguments and validates the path as it is parsed.
 func ParseHostsArgs(argv []string) (HostsArgs, error) {
 	args := HostsArgs{}
 	specs := hostsOptions()
@@ -582,7 +563,7 @@ func ParseHostsArgs(argv []string) (HostsArgs, error) {
 				continue
 			}
 			i = nextIdx
-			if err := args.applyOption(spec.name, value); err != nil {
+			if err := args.setConfig(value); err != nil {
 				return HostsArgs{}, err
 			}
 			continue
@@ -595,10 +576,6 @@ func ParseHostsArgs(argv []string) (HostsArgs, error) {
 	if len(extras) > 0 {
 		return HostsArgs{}, &UsageError{Program: ProgramHosts,
 			Message: "unrecognized arguments: " + strings.Join(extras, " ")}
-	}
-	if args.ListSessions && args.SessionTitles {
-		return HostsArgs{}, &UsageError{Program: ProgramHosts,
-			Message: "--list-sessions and --session-titles cannot be combined"}
 	}
 	return args, nil
 }
