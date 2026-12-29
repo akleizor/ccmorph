@@ -101,8 +101,8 @@ func (flow *doctorRunner) doctorRemoteControl(name string, f map[string]string) 
 			"launchctl kickstart -k gui/$(id -u)/com.ccmorph.rc-hosts")
 		return
 	}
-	served, edgePID, published := readHostedEdge(flow.env, name)
-	want := remoteControlRequestedTiers(flow.env, name, f, hosted.Overrides)
+	served, edgePID, published := flow.readHostedEdge(name)
+	want := flow.remoteControlRequestedTiers(name, f, hosted.Overrides)
 	if !published {
 		// Nothing to compare: no edge has published for this route (or only a
 		// twin's record, which is no one's live edge), and a fresh edge starts
@@ -110,7 +110,7 @@ func (flow *doctorRunner) doctorRemoteControl(name string, f map[string]string) 
 		printStatus("INFO", "remote control: hosted; no edge record to compare (a running edge publishes one)")
 		return
 	}
-	reportRemoteControlTurns(flow.env, edgePID)
+	flow.reportRemoteControlTurns(edgePID)
 	if reportHostedTierDrift(flow, want, served) {
 		printStatus("WARN", "remote control: restart the supervisor to repin every host: "+
 			"launchctl kickstart -k gui/$(id -u)/com.ccmorph.rc-hosts")
@@ -153,7 +153,8 @@ func reportHostedTierDrift(flow *doctorRunner, want, served map[string]string) b
 	return drifted
 }
 
-func readHostedEdge(l *runtimeEnv, name string) (served map[string]string, edgePID int, published bool) {
+func (flow *doctorRunner) readHostedEdge(name string) (served map[string]string, edgePID int, published bool) {
+	l := flow.env
 	// The served side is what the launcher published about its own edge; a
 	// record naming another route is that route's, never this one's (#846).
 	// Read through the store's nonblocking regular-file reader: a FIFO left
@@ -180,7 +181,8 @@ func readHostedEdge(l *runtimeEnv, name string) (served map[string]string, edgeP
 	return served, edgePID, published
 }
 
-func remoteControlRequestedTiers(l *runtimeEnv, name string, f, overrides map[string]string) map[string]string {
+func (flow *doctorRunner) remoteControlRequestedTiers(name string, f, overrides map[string]string) map[string]string {
+	l := flow.env
 	want := map[string]string{}
 	words := modelid.TierWords()
 	for _, tier := range words {
@@ -199,7 +201,8 @@ func remoteControlRequestedTiers(l *runtimeEnv, name string, f, overrides map[st
 	return want
 }
 
-func reportRemoteControlTurns(l *runtimeEnv, edgePID int) {
+func (flow *doctorRunner) reportRemoteControlTurns(edgePID int) {
+	l := flow.env
 	// GH-977: every session turn's reply answers asked-vs-served (the #920 audit),
 	// and the proxy keeps this edge run's outcome in served.<edge pid>.json beside
 	// its held record, so the profile picked in Stark either served or said so

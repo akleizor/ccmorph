@@ -38,18 +38,12 @@ func DeclaredFields() []string {
 	return []string{"max_input_tokens", "max_context_length", "context_length", "context_window"}
 }
 
-// ValidProfileName uses the same profile-name gate as launch.
-func ValidProfileName(s string) bool { return profile.ValidProfileName(s) }
-
-// StateDir is where ccmorph keeps profile configuration.
-func StateDir() string { return paths.ProfileRoot() }
-
 // ProfilePath is the conf file for a profile (MODEL_WINDOW_PROFILE_CONF overrides).
-func ProfilePath(profile string) (string, error) {
-	if !ValidProfileName(profile) {
+func ProfilePath(name string) (string, error) {
+	if !profile.ValidProfileName(name) {
 		return "", errors.New("invalid profile name")
 	}
-	return profilePath(profile), nil
+	return profilePath(name), nil
 }
 
 // profilePath is the conf path both name gates share.
@@ -57,7 +51,7 @@ func profilePath(name string) string {
 	if v := os.Getenv("MODEL_WINDOW_PROFILE_CONF"); v != "" {
 		return filepath.Clean(v)
 	}
-	return filepath.Join(StateDir(), name+".conf")
+	return filepath.Join(paths.ProfileRoot(), name+".conf")
 }
 
 // ReadConf returns the conf text and its key=value fields, merging the

@@ -49,19 +49,22 @@ func (flow *sessionState) route(penv []string, port, key string, adapter bool) (
 // launch from an installed build writes the hook. The command is built by
 // settingscompose's one builder, which also matches it, so the spelling and
 // the recognition cannot drift (#638).
-func usageHookFor(flow *runtimeEnv, name, typ, usageRoute string) string {
+// routeInspector checks profile route hooks and served-model listings.
+type routeInspector struct{ env *runtimeEnv }
+
+func (r routeInspector) usageHookFor(name, typ, usageRoute string) string {
 	pricing := usagePricing(typ, usageRoute)
 	if pricing == "" {
 		return ""
 	}
-	core := stableCore(flow.libexec)
+	core := stableCore(r.env.libexec)
 	if core == "" {
 		// No install on the machine and no core of its own to name: a build
 		// outside the install never freezes its location into a live profile
 		// (#987). A profile that already carries a hook keeps that command —
 		// the fold re-lays the same line — and one that carries none gets
 		// none. The next launch from an installed build writes the hook.
-		return currentUsageHook(flow, name)
+		return r.currentUsageHook(name)
 	}
 	return settingscompose.UsageHookCommand(core, name, pricing)
 }
@@ -71,8 +74,8 @@ func usageHookFor(flow *runtimeEnv, name, typ, usageRoute string) string {
 // leaves it exactly where it is: settingscompose drops the old entry and re-
 // adds this command unchanged. A settings file that cannot be read or parsed
 // carries no hook to keep.
-func currentUsageHook(flow *runtimeEnv, name string) string {
-	b, err := os.ReadFile(filepath.Join(flow.profileDirs, name, settingscompose.GeneratedFile))
+func (r routeInspector) currentUsageHook(name string) string {
+	b, err := os.ReadFile(filepath.Join(r.env.profileDirs, name, settingscompose.GeneratedFile))
 	if err != nil {
 		return ""
 	}
@@ -205,7 +208,7 @@ func (flow *sessionState) adapterModel(name string, penv []string, explicit, def
 		func(key string) (string, bool) { return envGet(penv, key) },
 		func(tier string) (string, bool) { return flow.env.profiles.tierAlias(name, tier) })
 	if !ok {
-		origin := flow.env.modelOrigin(name)
+		origin := profileGuard{env: flow.env}.modelOrigin(name)
 		if explicit != "" {
 			origin = "given with --model"
 		}
@@ -277,7 +280,7 @@ func (flow *adapterSession) adapterStart(name, model string) bool {
 		// without a guard, and two guarded launches of one profile cannot
 		// share one allowance or one listener. The knobs travel to it in the
 		// inherited environment, where its shim parses them.
-		pid, port, stop, ok := ops.GuardedAdapter(ctx, bin, name, model, logOrNull(flow.env), flow.adapter.ticket, os.Stderr)
+		pid, port, stop, ok := ops.GuardedAdapter(ctx, bin, name, model, logOrNull(flow.env.logPath), flow.adapter.ticket, os.Stderr)
 		if !ok {
 			return false
 		}
@@ -472,15 +475,15 @@ func (flow *sessionState) forwardedSig() int {
 }
 
 // modelKnown is _ccm_model_known: 0 served, 1 not served, 2 cannot tell.
-func modelKnown(flow *runtimeEnv, name, want string) int {
+func (r routeInspector) modelKnown(name, want string) int {
 	if name == "" || want == "" {
 		return 2
 	}
-	f, ok := flow.profiles.readQuiet(name)
+	f, ok := r.env.profiles.readQuiet(name)
 	if !ok || profile.Validate(name, f) != nil {
 		return 2
 	}
-	if f["type"] == "provider" && bridge.BridgeDriverForIn(flow.dir, f["provider"]).UsesDiscoveredCatalog {
+	if f["type"] == "provider" && bridge.BridgeDriverForIn(r.env.dir, f["provider"]).UsesDiscoveredCatalog {
 		d := ctxwindow.ParseDiscovered(f)
 		if d.RouteKnown(f, want) {
 			return int(ops.ServedYes)
@@ -494,11 +497,11 @@ func modelKnown(flow *runtimeEnv, name, want string) int {
 // context`): a key with no Base URL talks to api.anthropic.com, so it asks that
 // listing — the one `ccmorph models` reads — instead of the launch check that
 // calls every claude-* id served there. 0 served, 1 not served, 2 cannot tell.
-func listingKnown(flow *runtimeEnv, name, want string) int {
-	f, ok := flow.profiles.readQuiet(name)
+func (r routeInspector) listingKnown(name, want string) int {
+	f, ok := r.env.profiles.readQuiet(name)
 	if ok && f["type"] == "apikey" && f["base_url"] == "" && profile.Validate(name, f) == nil {
 		base, _ := gatewayd.NativeBase(f["base_url"])
 		return int(ops.ModelServed(want, "apikey", base, "", f["api_key"]))
 	}
-	return modelKnown(flow, name, want)
+	return r.modelKnown(name, want)
 }

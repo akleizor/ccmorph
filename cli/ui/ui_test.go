@@ -632,7 +632,7 @@ func TestSearchPickerWithoutTerminalChildHelper(t *testing.T) {
 // one — the list's heading would survive above the redrawn block (#449).
 func TestReceiptHeightCountsTheFold(t *testing.T) {
 	t.Parallel()
-	plain := uiTheme{}
+	plain := numberedPicker{}
 	prompt := numberPrompt(2)
 	if got := plain.receiptHeight(prompt, "1", 80); got != 1 {
 		t.Fatalf("a one-line receipt is %d rows, want 1", got)
@@ -748,7 +748,7 @@ func TestNumberListCutsToTheScreenAndNamesTheFzfStepIssue387(t *testing.T) {
 		}
 		old := os.Stderr
 		os.Stderr = w
-		lines := (uiTheme{fzfStep: func() string { return "brew install fzf" }}).numberList("Default model — many", rs, "labels", mode, note)
+		lines := (numberedPicker{theme: uiTheme{fzfStep: func() string { return "brew install fzf" }}}).numberList("Default model — many", rs, "labels", mode, note)
 		os.Stderr = old
 		w.Close()
 		b, _ := io.ReadAll(r)

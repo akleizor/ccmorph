@@ -76,12 +76,12 @@ var stages = map[string]func(l *launchController, args []string) int{
 	},
 	"--launch-window": func(l *launchController, args []string) int { // <profile> [model]
 		a := pad(args[1:], 2)
-		fields, _ := launchWindow(l.env, a[0], a[1], false)
+		fields, _ := (windowReader{env: l.env}).launchWindow(a[0], a[1], false)
 		fmt.Println(strings.Join(fields, "\t"))
 		return 0
 	},
 	"--fold": func(l *launchController, args []string) int { // <profile>: prints "fold" when one ran
-		if foldSettings(l.env, args[1]) {
+		if (profileSetup{env: l.env}).foldSettings(args[1]) {
 			fmt.Println("fold")
 		}
 		return 0
@@ -98,7 +98,7 @@ var stages = map[string]func(l *launchController, args []string) int{
 	},
 	"--model-window": func(l *launchController, args []string) int { // <profile> <model>
 		a := pad(args[1:], 2)
-		rec := modelWindow(l.env, a[0], a[1])
+		rec := (windowReader{env: l.env}).modelWindow(a[0], a[1])
 		if rec.Window == 0 {
 			return 1
 		}
@@ -124,8 +124,10 @@ var stages = map[string]func(l *launchController, args []string) int{
 		return rc(ok)
 	},
 	// <word>: rc 0 when the installed claude names it
-	"--model-known": func(l *launchController, args []string) int { return modelKnown(l.env, args[1], args[2]) }, // <profile> <model>: 0 served, 1 not, 2 cannot tell
-	"--profile-ok":  func(l *launchController, args []string) int { return rc(store.ProfileOK(l.env.profileDirs, args[1])) },
+	"--model-known": func(l *launchController, args []string) int {
+		return (routeInspector{env: l.env}).modelKnown(args[1], args[2])
+	}, // <profile> <model>: 0 served, 1 not, 2 cannot tell
+	"--profile-ok": func(l *launchController, args []string) int { return rc(store.ProfileOK(l.env.profileDirs, args[1])) },
 	// <op> <profile> [key]: the store's text; the change and materialize argv come
 	// from _CCM_CONFIG_{MODEL,EFFORT,SNAPSHOT,TYPE,ENDPOINT,CREDENTIAL} and _CCM_MATERIALIZE
 	"--config-store": func(l *launchController, args []string) int {

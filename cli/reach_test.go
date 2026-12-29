@@ -164,12 +164,13 @@ func TestRunNamesARefusedGatewayTheSameWithAndWithoutATerminal(t *testing.T) {
 		outs[terminal], rcs[terminal] = out, rc
 	}
 	// The adapter's log sits in each launch's own state dir, named by its key.
-	// A slow terminal run may also emit the TTY-only adapter-start progress line
-	// before the adapter refuses; strip it so load-dependent timing does not
+	// A slow run may also emit the adapter-start progress line (printed in both
+	// terminal and non-terminal modes by daemonclient) before the adapter
+	// refuses; strip it from both sides so load-dependent timing does not
 	// obscure the GH-260 exit-wording comparison.
 	key := regexp.MustCompile(`Log: \S+`)
-	outs[true] = strings.Replace(outs[true], "ccmorph: Starting adapter for 'gw260'…\n", "", 1)
 	for k := range outs {
+		outs[k] = strings.Replace(outs[k], "ccmorph: Starting adapter for 'gw260'…\n", "", 1)
 		outs[k] = key.ReplaceAllString(outs[k], "Log: -")
 	}
 	if outs[true] != outs[false] || rcs[true] != rcs[false] {

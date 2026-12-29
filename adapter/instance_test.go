@@ -243,15 +243,14 @@ func TestInstanceAliveDoesNotBlockDuringEnsureModel(t *testing.T) {
 	}
 	defer inst.Close()
 
-	ensureCtx := withProbeHooks(context.Background(), probeHooks{
-		inventory: func(context.Context, string, string, *http.Client) ([]any, []string, error) {
-			close(entered)
-			<-release
-			return nil, nil, context.DeadlineExceeded
-		},
-	})
+	inst.translation.prober = defaultProber()
+	inst.translation.prober.inventory = func(context.Context, string, string, *http.Client) ([]any, []string, error) {
+		close(entered)
+		<-release
+		return nil, nil, context.DeadlineExceeded
+	}
 	done := make(chan error, 1)
-	go func() { done <- inst.ensureModel(ensureCtx, "m-new") }()
+	go func() { done <- inst.ensureModel(context.Background(), "m-new") }()
 	<-entered
 
 	aliveDone := make(chan bool, 1)
@@ -314,6 +313,7 @@ func TestInstanceClassificationFailureIsolation(t *testing.T) {
 				required := "bad"
 				var want string
 				callCtx := context.Background()
+				probe := defaultProber()
 				switch failure {
 				case "cached-unusable":
 					if err := writeCache(cache, second.URL, []Row{{Model: "bad", Dialect: "unusable", Status: 404, Note: "unsupported"}}); err != nil {
@@ -321,14 +321,20 @@ func TestInstanceClassificationFailureIsolation(t *testing.T) {
 					}
 					want = fmt.Sprintf("model 'bad' is cached as unusable on %s (unsupported); choose another model. Cache: %s", second.URL, cache)
 				case "probed-unusable":
-					callCtx = withProbeHooks(callCtx, probeHooks{
-						dialectAuto: func(context.Context, string, string, string) (string, string, int) {
-							return "unusable", "no metadata", 404
-						},
-						dialectOf: func(context.Context, string, string, string, bool) (string, string, int) {
-							return "unusable", "unsupported", 404
-						},
-					})
+					probe.dialectAuto = func(context.Context, string, string, string) (string, string, int) {
+						return "unusable", "no metadata", 404
+					}
+					probe.dialectOf = func(context.Context, string, string, string, bool) (string, string, int) {
+						return "unusable", "unsupported", 404
+					}
+					// ensureModel classifies with the listing it just fetched;
+					// an auto pass answers a fresh model from that listing
+					// unless it declares nothing. The stand-in listing
+					// declares nothing, so the verdict falls to the
+					// inference probe the dialectOf stub answers.
+					probe.inventory = func(context.Context, string, string, *http.Client) ([]any, []string, error) {
+						return []any{map[string]any{"id": "good"}, map[string]any{"id": "bad"}}, []string{"good", "bad"}, nil
+					}
 					want = fmt.Sprintf("model 'bad' is unusable on %s (unsupported)", second.URL)
 				case "lock-required", "lock-empty":
 					swap(t, &lockWait, time.Duration(0))
@@ -354,13 +360,14 @@ func TestInstanceClassificationFailureIsolation(t *testing.T) {
 						opts.Budget = &budget.TicketBudget{}
 					}
 					opts.Model = required
-					failed, startErr := startInstance(callCtx, opts)
+					failed, startErr := startInstance(callCtx, opts, probe)
 					if failed != nil {
 						failed.Close()
 						t.Fatal("failed classification started an instance")
 					}
 					err = startErr
 				} else {
+					b.translation.prober = probe
 					err = b.ensureModel(callCtx, required)
 				}
 				if err == nil || err.Error() != want {
@@ -685,7 +692,6 @@ func TestInstanceCloseGracefulShutdownAndBoundedFallback(t *testing.T) {
 	})
 
 	t.Run("bounded-timeout-fallback", func(t *testing.T) {
-		swap(t, &instanceShutdownTimeout, 100*time.Millisecond)
 		entered := make(chan struct{})
 		unblock := make(chan struct{})
 		var enteredOnce sync.Once
@@ -720,6 +726,10 @@ func TestInstanceCloseGracefulShutdownAndBoundedFallback(t *testing.T) {
 			t.Fatalf("StartInstance: %v", err)
 		}
 
+		inst.mu.Lock()
+		inst.shutdownTimeout = 100 * time.Millisecond
+		inst.mu.Unlock()
+
 		reqDone := make(chan struct{})
 		go func() {
 			defer close(reqDone)
@@ -744,6 +754,11 @@ func TestInstanceCloseGracefulShutdownAndBoundedFallback(t *testing.T) {
 		case <-closeDone:
 		case <-time.After(3 * time.Second):
 			t.Fatal("Instance.Close() hung past bounded shutdown timeout")
+		}
+		select {
+		case <-inst.translation.serveDone:
+		default:
+			t.Fatal("Instance.Close() returned before translator Serve stopped")
 		}
 		<-reqDone
 	})

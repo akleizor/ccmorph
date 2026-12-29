@@ -268,14 +268,49 @@ func structFieldLimitViolations(sources []guardSource, fset *token.FileSet, maxF
 	return violations
 }
 
+func samePackageType(expr ast.Expr, scope typeScope, defs map[typeKey]typeDef) string {
+	seen := map[*ast.TypeSpec]bool{}
+	pointer := false
+	for {
+		if ptr, ok := ast.Unparen(expr).(*ast.StarExpr); ok {
+			if pointer {
+				return "" // **T is not part of T's surface.
+			}
+			pointer, expr = true, ptr.X
+		}
+		def := resolveTypeDef(expr, scope, defs)
+		if def.spec == nil || def.scope.pkg != scope.pkg || seen[def.spec] {
+			return ""
+		}
+		name := def.spec.Name.Name
+		if defs[typeKey{scope.pkg, name}].spec == nil {
+			return ""
+		}
+		if !def.spec.Assign.IsValid() {
+			return name
+		}
+		seen[def.spec] = true
+		expr, scope = def.spec.Type, def.scope
+	}
+}
+
 func typeMethodLimitViolations(sources []guardSource, maxTypeMethods int) []string {
+	defs, scopes := indexTypeDefs(sources)
 	methodCounts := make(map[string]int)
 	for _, src := range sources {
-		pkgPrefix := path.Dir(src.name)
+		scope := scopes[src.file]
 		for _, decl := range src.file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv != nil && len(fn.Recv.List) > 0 {
-				if recv := receiverName(fn.Recv.List[0].Type); recv != "" {
-					methodCounts[pkgPrefix+"."+recv]++
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			params := fn.Recv
+			if params == nil {
+				params = fn.Type.Params
+			}
+			if len(params.List) > 0 {
+				if name := samePackageType(params.List[0].Type, scope, defs); name != "" {
+					methodCounts[scope.pkg+"."+name]++
 				}
 			}
 		}
@@ -288,7 +323,7 @@ func typeMethodLimitViolations(sources []guardSource, maxTypeMethods int) []stri
 	var violations []string
 	for _, name := range typeNames {
 		if count := methodCounts[name]; count > maxTypeMethods {
-			violations = append(violations, fmt.Sprintf("%s has %d methods (limit %d)", name, count, maxTypeMethods))
+			violations = append(violations, fmt.Sprintf("%s has %d methods and first-parameter functions (limit %d)", name, count, maxTypeMethods))
 		}
 	}
 	return violations
@@ -373,25 +408,44 @@ func TestNoTypeExceedsMethodLimit(t *testing.T) {
 	for _, violation := range typeMethodLimitViolations(sources, maxTypeMethods) {
 		t.Error(violation)
 	}
+}
 
+func TestNoTypeExceedsMethodLimitFixture(t *testing.T) {
+	t.Parallel()
 	var okPkg, bigPkg strings.Builder
 	okPkg.WriteString("package alpha\ntype Ok struct{}\n")
 	bigPkg.WriteString("package beta\ntype Big struct{}\n")
 	for i := 1; i <= maxTypeMethods; i++ {
 		fmt.Fprintf(&okPkg, "func (*Ok) m%d() {}\n", i)
+	}
+	for i := 1; i <= 15; i++ {
 		fmt.Fprintf(&bigPkg, "func (*Big) m%d() {}\n", i)
 	}
-	bigPkg.WriteString("func (Big) m26() {}\n")
+	var helpers strings.Builder
+	helpers.WriteString("package beta\ntype alias = Big\n")
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&helpers, "func f%d(b *Big, other int) {}\n", i)
+	}
+	helpers.WriteString("func last(b alias) {}\n")
 	synSources, _, err := readGuardSources(fstest.MapFS{
-		"alpha/ok.go":       {Data: []byte(okPkg.String())},
-		"beta/big.go":       {Data: []byte(bigPkg.String())},
+		"alpha/ok.go":     {Data: []byte(okPkg.String())},
+		"beta/big.go":     {Data: []byte(bigPkg.String())},
+		"beta/helpers.go": {Data: []byte(helpers.String())},
+		"alpha/ignored.go": {Data: []byte(`package alpha
+import ("context"; "github.com/akleizor/ccmorph/beta")
+func builtin(first int, second *Ok) {}
+func external(first context.Context, second *Ok) {}
+func moduleExternal(first *beta.Big, second *Ok) {}
+func doublePtr(first **Ok) {}
+func shadow[Ok any](first Ok) {}
+`)},
 		"beta/big_test.go":  {Data: []byte("package beta\nfunc (*Big) mTest() {}\n")},
 		"gamma/ok_other.go": {Data: []byte("package gamma\ntype Big struct{}\nfunc (*Big) m1() {}\n")},
 	}, ".")
 	if err != nil {
 		t.Fatalf("self-test read failed: %v", err)
 	}
-	want := []string{"beta.Big has 26 methods (limit 25)"}
+	want := []string{"beta.Big has 26 methods and first-parameter functions (limit 25)"}
 	if got := typeMethodLimitViolations(synSources, maxTypeMethods); !slices.Equal(got, want) {
 		t.Fatalf("self-test violations = %q, want %q", got, want)
 	}
@@ -758,7 +812,7 @@ func TestCLIStructAndMethodLimitsDetectsViolations(t *testing.T) {
 		fields, methods int
 		want            []string
 	}{
-		{"reject over budget", 2, 2, []string{"cli/launch.go:2:7: runner has 3 fields (limit 2)", "cli.runner has 3 methods (limit 2)"}},
+		{"reject over budget", 2, 2, []string{"cli/launch.go:2:7: runner has 3 fields (limit 2)", "cli.runner has 3 methods and first-parameter functions (limit 2)"}},
 		{"accept at limit", 3, 3, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

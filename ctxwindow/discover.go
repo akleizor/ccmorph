@@ -136,7 +136,7 @@ func stem(path string) string {
 func routedProfiles() ([]string, map[string]*Snapshot) {
 	var names []string
 	snaps := map[string]*Snapshot{}
-	dir := StateDir()
+	dir := paths.ProfileRoot()
 	for _, path := range confScan(dir) {
 		snap, err := snapshotOf(path)
 		if err != nil {

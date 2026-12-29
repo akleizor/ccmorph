@@ -89,6 +89,9 @@ type Edge struct {
 
 // NewEdge is an edge that holds nothing yet.
 func NewEdge(e *Edge) *Edge {
+	if e.Now == nil {
+		e.Now = time.Now
+	}
 	e.handoffs.init(e)
 	return e
 }

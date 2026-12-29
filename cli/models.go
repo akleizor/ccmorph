@@ -15,7 +15,8 @@ func (flow *contextProjector) models(args []string) int {
 	if code, handled := modelsSubcommand(flow, args); handled {
 		return code
 	}
-	name, mode, code, ok := resolveModelsArgs(flow.env, args)
+	cli := modelsCLI{env: flow.env}
+	name, mode, code, ok := cli.resolveArgs(args)
 	if !ok {
 		return code
 	}
@@ -25,8 +26,11 @@ func (flow *contextProjector) models(args []string) int {
 	if flow.noModelList(name) {
 		return 1
 	}
-	return listModels(flow.env, name, mode)
+	return cli.list(name, mode)
 }
+
+// modelsCLI parses and renders `ccmorph models`.
+type modelsCLI struct{ env *runtimeEnv }
 
 func modelsSubcommand(flow *contextProjector, args []string) (int, bool) {
 	if len(args) == 0 {
@@ -43,9 +47,10 @@ func modelsSubcommand(flow *contextProjector, args []string) (int, bool) {
 	return 0, false
 }
 
-func resolveModelsArgs(l *runtimeEnv, args []string) (name, mode string, code int, ok bool) {
+func (m modelsCLI) resolveArgs(args []string) (name, mode string, code int, ok bool) {
+	l := m.env
 	if len(args) > 2 {
-		return "", "", extraArg(l, "models", args[2]), false
+		return "", "", (profileGuard{env: l}).extraArg("models", args[2]), false
 	}
 	// A mode flag with no profile leaves the profile out, not wrong: the
 	// picker still chooses one, as it does when the word is absent.
@@ -63,12 +68,13 @@ func resolveModelsArgs(l *runtimeEnv, args []string) (name, mode string, code in
 		mode = args[1]
 	}
 	if mode != "" && mode != "--filtered" && mode != "--filtered-json" {
-		return "", "", extraArg(l, "models", mode), false
+		return "", "", (profileGuard{env: l}).extraArg("models", mode), false
 	}
 	return args[0], mode, 0, true
 }
 
-func listModels(l *runtimeEnv, name, mode string) int {
+func (m modelsCLI) list(name, mode string) int {
+	l := m.env
 	// A provider profile has no key of its own: its listing is the bridge's,
 	// joined if one is up and started for this command alone otherwise, the
 	// same lifetime check gives a route.

@@ -695,13 +695,13 @@ func TestQuotaSpendMemoMutexIsFreeDuringTheRead(t *testing.T) {
 	writeSpendFixture(t, filepath.Join(usage, "2026-10-18", "a.json"),
 		spendArchiveReceipt("a", "turn", "2026-10-18T09:00:00Z", 1, 10))
 	tallyMemo.key = ""
-	obs := archiveObserver{beforeFlat: func() {
+	obs := withBeforeFlat(func() {
 		if !tallyMemo.TryLock() {
 			t.Error("the memo mutex was held across the store read")
 			return
 		}
 		tallyMemo.Unlock()
-	}}
+	})
 	if e := obs.spendEntry("gw", ""); e.Error != "" || e.Spend == nil {
 		t.Fatalf("read failed: %+v", e)
 	}
@@ -718,7 +718,7 @@ func TestQuotaSpendConcurrentProfilesShareOneRead(t *testing.T) {
 		spendArchiveReceipt("a", "turn", "2026-10-18T09:00:00Z", 1, 10))
 	tallyMemo.key = ""
 	var reads int32
-	obs := archiveObserver{beforeFlat: func() { atomic.AddInt32(&reads, 1) }}
+	obs := withBeforeFlat(func() { atomic.AddInt32(&reads, 1) })
 	var wg sync.WaitGroup
 	for _, name := range []string{"gw", "other"} {
 		wg.Add(1)
@@ -750,7 +750,7 @@ func TestQuotaSpendReadsEachArchiveOncePerPass(t *testing.T) {
 		})
 	}
 	loads := map[string]int{}
-	read := archiveObserver{archive: func(path string) { loads[filepath.Base(path)]++ }}
+	read := withArchiveObserved(func(path string) { loads[filepath.Base(path)]++ })
 	tallyMemo.key = ""
 	if by, err := read.monthTallies(usage, now()); err != nil || by["gw"].MonthUSD != 2 {
 		t.Fatalf("cold read: %v, %v", by, err)

@@ -15,7 +15,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -272,7 +271,7 @@ func makePrivateSessionRoot(runDir string) (string, error) {
 	// runDir is the root the launch env file already fell back to (#112);
 	// without it a private session cannot start (#140).
 	if runDir == "" {
-		runDir = filepath.Join(ctxwindow.StateDir(), "run")
+		runDir = filepath.Join(paths.ProfileRoot(), "run")
 	}
 	if mkErr := os.MkdirAll(runDir, 0o700); mkErr != nil {
 		return "", err

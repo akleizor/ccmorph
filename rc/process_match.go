@@ -23,6 +23,10 @@ type ProcessMatch struct {
 	Started ProcStartedFunc
 }
 
+func defaultProcessMatch() ProcessMatch {
+	return ProcessMatch{Image: util.ProcImage, Started: agentproxy.ProcStarted}
+}
+
 // ImageOf reads pid's executable path and argv, refusing non-positive PIDs
 // before any lookup.
 func (m ProcessMatch) ImageOf(pid int) (string, []string, bool) {

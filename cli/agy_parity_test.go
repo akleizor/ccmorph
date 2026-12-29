@@ -37,16 +37,17 @@ func TestAgyModelKnown(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "agy.conf"), []byte(probedConf), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := modelKnown(l.runtimeEnv(), "agy", "claude-alpha-high"); got != 0 {
+	ri := routeInspector{env: l.runtimeEnv()}
+	if got := ri.modelKnown("agy", "claude-alpha-high"); got != 0 {
 		t.Fatalf("modelKnown(probed claude-alpha-high) = %d, want 0", got)
 	}
-	if got := modelKnown(l.runtimeEnv(), "agy", "claude-unsizeable"); got != 0 {
+	if got := ri.modelKnown("agy", "claude-unsizeable"); got != 0 {
 		t.Fatalf("modelKnown(probed miss claude-unsizeable) = %d, want 0", got)
 	}
-	if got := modelKnown(l.runtimeEnv(), "agy", "claude-alpha"); got != 0 {
+	if got := ri.modelKnown("agy", "claude-alpha"); got != 0 {
 		t.Fatalf("modelKnown(bare claude-alpha of claude-alpha-high) = %d, want 0", got)
 	}
-	if got := modelKnown(l.runtimeEnv(), "agy", "claude-absent"); got != 1 {
+	if got := ri.modelKnown("agy", "claude-absent"); got != 1 {
 		t.Fatalf("modelKnown(absent claude-absent) = %d, want 1", got)
 	}
 
@@ -54,7 +55,7 @@ func TestAgyModelKnown(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "agy-fresh.conf"), []byte("type=provider\nprovider=agy\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := modelKnown(l.runtimeEnv(), "agy-fresh", "claude-alpha-high"); got != 2 {
+	if got := ri.modelKnown("agy-fresh", "claude-alpha-high"); got != 2 {
 		t.Fatalf("modelKnown(unprobed agy) = %d, want 2 (unknown)", got)
 	}
 }
@@ -267,13 +268,13 @@ func TestSanitizeForeignThinkingForProfileTargets(t *testing.T) {
 	writeConf("gw-prof", "type=api\n")
 
 	l := &launcher{dir: dir}
-	if sanitizeForeignThinkingFor(l.runtimeEnv(), "agy-prof", true) {
+	if sanitizeForeignThinkingFor(l.conf("agy-prof"), true) {
 		t.Fatal("resuming onto provider=agy must not sanitize agy-thought")
 	}
-	if !sanitizeForeignThinkingFor(l.runtimeEnv(), "other-prov", true) {
+	if !sanitizeForeignThinkingFor(l.conf("other-prov"), true) {
 		t.Fatal("resuming onto a non-agy provider profile must sanitize agy-thought")
 	}
-	if !sanitizeForeignThinkingFor(l.runtimeEnv(), "gw-prof", false) {
+	if !sanitizeForeignThinkingFor(l.conf("gw-prof"), false) {
 		t.Fatal("resuming onto a non-provider profile must sanitize agy-thought")
 	}
 }

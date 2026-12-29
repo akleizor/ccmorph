@@ -40,16 +40,21 @@ func (flow *verbCLI) inspect(args []string) int {
 	if !ok {
 		return 1
 	}
-	printInspectHeader(flow.env, name, active, f)
-	model, ok := printInspectDefaults(flow.env, name, f)
-	if !ok || !printInspectWindow(flow.env, name, model, f) {
+	p := inspectPrinter{env: flow.env}
+	p.printHeader(name, active, f)
+	model, ok := p.printDefaults(name, f)
+	if !ok || !p.printWindow(name, model, f) {
 		return 1
 	}
-	printInspectLaunch(flow.env, model, f)
+	p.printLaunch(model, f)
 	return 0
 }
 
-func printInspectHeader(l *runtimeEnv, name, active string, f map[string]string) {
+// inspectPrinter renders the sections of `ccmorph inspect`.
+type inspectPrinter struct{ env *runtimeEnv }
+
+func (p inspectPrinter) printHeader(name, active string, f map[string]string) {
+	l := p.env
 	typ, base, tag := f["type"], f["base_url"], f["tag"]
 	head := l.colors.bold + name + l.colors.reset + "  " + l.colors.dim + profile.KindLabel(typ, f["provider"])
 	if tag != "" {
@@ -70,7 +75,8 @@ func printInspectHeader(l *runtimeEnv, name, active string, f map[string]string)
 	}
 }
 
-func printInspectDefaults(l *runtimeEnv, name string, f map[string]string) (string, bool) {
+func (p inspectPrinter) printDefaults(name string, f map[string]string) (string, bool) {
+	l := p.env
 	typ, base := f["type"], f["base_url"]
 	// The conf's own model= line, already read above, is the row's value. The
 	// store is asked only when the conf is silent, because its get reads a
@@ -86,7 +92,7 @@ func printInspectDefaults(l *runtimeEnv, name string, f map[string]string) (stri
 	}
 	from := ""
 	if model != "" {
-		from = l.modelOrigin(name) // #862: this profile's, or ~/.claude/settings.json's
+		from = profileGuard{env: l}.modelOrigin(name) // #862: this profile's, or ~/.claude/settings.json's
 	}
 	if model != "" {
 		grid(10, "model", model+"  "+l.colors.dim+from+l.colors.reset)
@@ -120,7 +126,8 @@ func printInspectDefaults(l *runtimeEnv, name string, f map[string]string) (stri
 	return model, true
 }
 
-func printInspectWindow(l *runtimeEnv, name, model string, f map[string]string) bool {
+func (p inspectPrinter) printWindow(name, model string, f map[string]string) bool {
+	l := p.env
 	// Window only when it is a probed fact about a routed model: an unprobed
 	// default is not reported as though it were measured.
 	if model == "" || (f["type"] != "apikey" && f["type"] != "provider") {
@@ -133,7 +140,7 @@ func printInspectWindow(l *runtimeEnv, name, model string, f map[string]string) 
 	// is the window this line shows, named by its key: the count `ccmorph
 	// context` answers (#372).
 	if !manual {
-		rec := modelWindow(l, name, model)
+		rec := (windowReader{env: l}).modelWindow(name, model)
 		if !rec.Unprobed {
 			n, source = rec.Window, windowLabel(rec)
 		}
@@ -150,7 +157,8 @@ func printInspectWindow(l *runtimeEnv, name, model string, f map[string]string) 
 	return true
 }
 
-func printInspectLaunch(l *runtimeEnv, model string, f map[string]string) {
+func (p inspectPrinter) printLaunch(model string, f map[string]string) {
+	l := p.env
 	typ, base := f["type"], f["base_url"]
 	if _, native := gatewayd.NativeBase(base); native {
 		grid(10, "protocol", "native Anthropic")

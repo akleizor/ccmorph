@@ -216,17 +216,21 @@ func endpointUsable(endpoint string) bool {
 	return true
 }
 
+// apiKeyWizard guides the API-key profile sign-in steps.
+type apiKeyWizard struct{ add *addWizard }
+
 func (flow *addWizard) addAPIKey(name string) int {
+	w := apiKeyWizard{add: flow}
 	presets := flow.presets()
-	pick, ok := pickAPIKeyProvider(flow.env, name, presets)
+	pick, ok := w.pickProvider(name, presets)
 	if !ok {
 		return 1
 	}
-	service, url, tiers, ok := selectAPIKeyEndpoint(flow.env, pick, presets)
+	service, url, tiers, ok := w.selectEndpoint(pick, presets)
 	if !ok {
 		return 1
 	}
-	key, ok := askCheckedAPIKey(flow.env, name, service, url)
+	key, ok := w.askCheckedKey(name, service, url)
 	if !ok {
 		return 1
 	}
@@ -246,7 +250,7 @@ func (flow *addWizard) addAPIKey(name string) int {
 		flow.env.err("could not save profile '" + name + "'")
 		return 1
 	}
-	if _, ok := flow.env.profiles.read(name); !ok || !setupProfileDir(flow.env, name, "apikey", liveNote) {
+	if _, ok := flow.env.profiles.read(name); !ok || !(profileSetup{env: flow.env}).setupProfileDir(name, "apikey", liveNote) {
 		flow.rollback(name)
 		return 1
 	}
@@ -262,12 +266,13 @@ func (flow *addWizard) addAPIKey(name string) int {
 	}
 	delete(flow.env.profiles.cache.confReads, name)
 	delete(flow.env.profiles.cache.storeReads, name)
-	printAddedAPIKey(flow.env, name, url)
-	approveAddedAPIKey(flow.env, name, key)
+	w.printAdded(name, url)
+	w.approveAdded(name, key)
 	return 0
 }
 
-func printAddedAPIKey(l *runtimeEnv, name, url string) {
+func (w apiKeyWizard) printAdded(name, url string) {
+	l := w.add.env
 	receipt := l.colors.accent + "Added" + l.colors.reset + " " + name + " (API key → " + shownEndpoint(url) + ")"
 	receipt += apiKeyStorageSuffix(l.conf(name), "api_key")
 	fmt.Println(receipt)
@@ -284,7 +289,8 @@ func printAddedAPIKey(l *runtimeEnv, name, url string) {
 	}
 }
 
-func approveAddedAPIKey(l *runtimeEnv, name, key string) {
+func (w apiKeyWizard) approveAdded(name, key string) {
+	l := w.add.env
 	// Claude Code asks whether to use a profile's key on its first launch, and
 	// highlights No. The answer it would store is recorded here instead, so the
 	// question never appears. A file ccmorph cannot safely rewrite leaves the
@@ -298,7 +304,7 @@ func approveAddedAPIKey(l *runtimeEnv, name, key string) {
 	}
 }
 
-func pickAPIKeyProvider(l *runtimeEnv, name string, presets [][]string) (string, bool) {
+func (w apiKeyWizard) pickProvider(name string, presets [][]string) (string, bool) {
 	// Anthropic's own API leads the list: the sign-in menu promises "Anthropic or
 	// a gateway", and a blank base_url is Claude Code's default endpoint, so the
 	// row needs no address and no tier mapping (#278).
@@ -312,7 +318,7 @@ func pickAPIKeyProvider(l *runtimeEnv, name string, presets [][]string) (string,
 	// "" for inputEnded: whoever reaches this second menu answered the first
 	// menu's numbers, so a stream ending now is a short pipe, not a terminal
 	// that was never there (#1246).
-	return (&addWizard{env: l}).menu("search", "Provider — "+name, strings.Join(rows, "\n"), "", "", func(v string) (string, string, bool) {
+	return w.add.menu("search", "Provider — "+name, strings.Join(rows, "\n"), "", "", func(v string) (string, string, bool) {
 		p := v
 		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= len(rows) {
 			p = ui.RowID(rows[n-1])
@@ -335,7 +341,7 @@ func pickAPIKeyProvider(l *runtimeEnv, name string, presets [][]string) (string,
 	})
 }
 
-func selectAPIKeyEndpoint(l *runtimeEnv, pick string, presets [][]string) (service, url string, tiers []string, ok bool) {
+func (w apiKeyWizard) selectEndpoint(pick string, presets [][]string) (service, url string, tiers []string, ok bool) {
 	switch pick {
 	case "anthropic":
 		service = "Anthropic"
@@ -361,7 +367,7 @@ func selectAPIKeyEndpoint(l *runtimeEnv, pick string, presets [][]string) (servi
 		// when the answer is neither blank nor an http(s) URL with a host, so
 		// no key is ever asked for or sent to an address that cannot be one.
 		for {
-			v, ok := (&addWizard{env: l}).addAsk(endpointQuestion, false, shownEndpoint)
+			v, ok := w.add.addAsk(endpointQuestion, false, shownEndpoint)
 			if !ok {
 				return "", "", nil, false
 			}
@@ -369,14 +375,14 @@ func selectAPIKeyEndpoint(l *runtimeEnv, pick string, presets [][]string) (servi
 			if endpointUsable(url) {
 				break
 			}
-			l.err(endpointRefusal)
+			w.add.env.err(endpointRefusal)
 		}
 		service = shownEndpoint(url)
 	}
 	return service, url, tiers, true
 }
 
-func askCheckedAPIKey(l *runtimeEnv, name, service, url string) (string, bool) {
+func (w apiKeyWizard) askCheckedKey(name, service, url string) (string, bool) {
 	// The expected format and the hidden state lead the one-line heading the
 	// input fits; the service follows, and the profile name is last, so a long
 	// name can be the only thing a narrow terminal cuts (#1210 review).
@@ -386,15 +392,15 @@ func askCheckedAPIKey(l *runtimeEnv, name, service, url string) (string, bool) {
 	// discovered at launch. The endpoint was answered once, before the key; a
 	// re-entered key is checked against the same endpoint.
 	for {
-		key, ok := (&addWizard{env: l}).askCredential(keyPrompt, "api key")
+		key, ok := w.add.askCredential(keyPrompt, "api key")
 		if !ok {
 			return "", false
 		}
 		if strings.ContainsAny(key+url, "\r\n") {
-			l.err("apikey values cannot contain CR/LF")
+			w.add.env.err("apikey values cannot contain CR/LF")
 			return "", false
 		}
-		if (&addWizard{env: l}).checkKey(url, key) {
+		if w.add.checkKey(url, key) {
 			return key, true
 		}
 	}

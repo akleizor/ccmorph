@@ -154,5 +154,9 @@ func (w *RouteWatcher) scriptArgs(ownerPID int, handle string) []string {
 // caller-supplied owner start token (for example a live edge record's started
 // field).
 func RetireRouteWithStart(corePath string, ownerPID int, ownerStarted, handle string) error {
-	return (&RouteWatcher{CorePath: corePath, OwnerStarted: ownerStarted}).Retire(ownerPID, handle)
+	return (&RouteWatcher{
+		CorePath:     corePath,
+		OwnerStarted: ownerStarted,
+		ProcStarted:  agentproxy.ProcStarted,
+	}).Retire(ownerPID, handle)
 }

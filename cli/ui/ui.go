@@ -226,7 +226,7 @@ func (t uiTheme) native(prompt string, rows []string, display string) (string, i
 		return "", 2
 	}
 	if os.Getenv("TERM") == "dumb" {
-		return t.numbered(prompt, rows, display)
+		return numberedPicker{theme: t}.numbered(prompt, rows, display)
 	}
 	value, rc, ok := t.pickKeys(prompt, parseMenuRows(rows, display), false, false)
 	if !ok {
@@ -543,7 +543,7 @@ func Verb(args []string, fzfStep func() string) int {
 	case "numbered":
 		t := themeFor(2)
 		t.fzfStep = fzfStep
-		answer, rc = t.numbered(a[1], SplitRows(a[2]), a[3])
+		answer, rc = numberedPicker{theme: t}.numbered(a[1], SplitRows(a[2]), a[3])
 	case "list":
 		themeFor(2).list(a[1], SplitRows(a[2]), a[3])
 		return 0

@@ -44,7 +44,7 @@ func keychainPut(ref, secret, path string) error {
 // KeychainDelete removes the items actually referenced by the removed conf.
 // A plain or missing conf does not establish ownership of a legacy account.
 func KeychainDelete(name string, raw map[string]string) {
-	if ctxwindow.ValidProfileName(name) && runtime.GOOS == "darwin" {
+	if profile.ValidProfileName(name) && runtime.GOOS == "darwin" {
 		keychainDeleteFields(name, raw)
 	}
 }
@@ -110,7 +110,7 @@ func KeychainMigrate(state string) error {
 // (add asks on darwin); this preflight is what answers whether a keychain is
 // actually usable, so the same code runs against a test's fake on any host.
 func KeychainMigrateProfile(conf, name string) error {
-	if !ctxwindow.ValidProfileName(name) {
+	if !profile.ValidProfileName(name) {
 		return fmt.Errorf("ccmorph: invalid profile name")
 	}
 	if filepath.Base(conf) != name+".conf" {

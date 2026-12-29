@@ -148,7 +148,7 @@ func readMonthTallies() (map[string]tally, error) {
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
 		return nil, nil
 	}
-	tallies, err := (archiveObserver{}).monthTallies(dir, now())
+	tallies, err := defaultSpendReader().monthTallies(dir, now())
 	var gaps *unreadableReceipts
 	if err != nil && !errors.As(err, &gaps) {
 		return nil, err
@@ -181,7 +181,7 @@ func MonthSpendUSD(name string) (float64, error) {
 }
 
 // spendEntry reports partial receipts with their error, never a healthy zero.
-func (obs archiveObserver) spendEntry(name, budgetRaw string) Entry {
+func (obs spendReader) spendEntry(name, budgetRaw string) Entry {
 	e := Entry{Profile: name, Kind: "gateway", Windows: []Window{}}
 	s := &Spend{}
 	var budget *float64
@@ -303,7 +303,7 @@ func decodeKeyIndex(s string) keyIndex {
 	return ix
 }
 
-func (obs archiveObserver) decodeRow(raw []byte) *spendRow {
+func (obs spendReader) decodeRow(raw []byte) *spendRow {
 	obs.countRows(1)
 	var r receipt
 	// A Python NaN or Infinity unprices a turn rather than dropping it (#654).
@@ -402,7 +402,7 @@ func (u *unreadableReceipts) Error() string {
 }
 
 // Defer to the report reader to name gaps and never cache its partial result.
-func (obs archiveObserver) receiptGapMonth(usageDir, first, last string, monthUnix, todayUnix int64) (out map[string]tally, skipped []string, ok bool) {
+func (obs spendReader) receiptGapMonth(usageDir, first, last string, monthUnix, todayUnix int64) (out map[string]tally, skipped []string, ok bool) {
 	raw, err := shim.ReadUsageWindow(usageDir, first, last, func(path string, _ error) {
 		skipped = append(skipped, path)
 	})

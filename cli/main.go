@@ -45,12 +45,9 @@ var verbArity = map[string]int{"list": 0, "use": 1, "inspect": 1,
 	"hop": 1, "quota": 2, "update": 1, "uninstall": 0, "version": 0, "help": 1,
 	"profile": 0, "sessions": 1, "reload": 3}
 
-// extraArg refuses a word beyond what the command takes, naming it.
-func extraArg(l *runtimeEnv, verb, word string) int {
-	l.err("unexpected argument '" + word + "'")
-	l.err("usage: " + usageLine(verb))
-	return 2
-}
+// cliDispatcher owns top-level help, arity, state-dir hardening, and run-verb
+// argument parsing before a command executes.
+type cliDispatcher struct{ env *runtimeEnv }
 
 // unboundedVerbs are the public verbs verbArity does not count: run's words
 // after the profile are Claude Code's, and doctor, models and router parse
@@ -82,22 +79,23 @@ var guessedVerbs = map[string]string{
 
 // dispatch is the `ccmorph` command: every verb, help and the launch's own argv.
 func (l *launchController) dispatch(args []string) int {
+	d := cliDispatcher{env: l.env}
 	first := ""
 	if len(args) > 0 {
 		first = args[0]
 	}
 	switch first {
 	case "", "-h", "--help", "help":
-		return dispatchHelp(l.env, first, args)
+		return d.dispatchHelp(first, args)
 	case "-v", "-V", "--version", "version":
-		return dispatchVersion(l.env, args)
+		return d.dispatchVersion(args)
 	case "_backend_env":
 		fmt.Println(strings.Join(l.env.env.backend, "\n"))
 		return 0
 	case "_env_keys": // tests: one of the Go env-key lists, a key per line
-		return dispatchEnvKeys(l.env, args[1:])
+		return d.dispatchEnvKeys(args[1:])
 	}
-	if rc, done := dispatchHelpAndArity(l.env, first, args[1:]); done {
+	if rc, done := d.dispatchHelpAndArity(first, args[1:]); done {
 		return rc
 	}
 	switch first {
@@ -109,7 +107,7 @@ func (l *launchController) dispatch(args []string) int {
 		return (&doctorRunner{env: l.env}).doctorVerb(args[1:])
 	}
 	// These verbs can diagnose or bypass an invalid pointer, or replace it with use.
-	if !secureDirs(l.env, allowsInvalidActive(first)) {
+	if !d.secureDirs(allowsInvalidActive(first)) {
 		l.env.err("cannot secure ccmorph directories")
 		return 1
 	}
@@ -146,7 +144,8 @@ func allowsInvalidActive(verb string) bool {
 	return verb == "list" || verb == "use" || verb == "run"
 }
 
-func dispatchHelp(l *runtimeEnv, first string, args []string) int {
+func (d cliDispatcher) dispatchHelp(first string, args []string) int {
+	l := d.env
 	rest := args[min(1, len(args)):]
 	if first == "help" && helpAsked(rest) {
 		return (&verbCLI{env: l}).usage("help")
@@ -158,28 +157,30 @@ func dispatchHelp(l *runtimeEnv, first string, args []string) int {
 		if pair := rest[0] + " " + rest[1]; usageTopics[pair][0] != "" {
 			topic = pair
 		} else {
-			return extraArg(l, "help", rest[1])
+			return (profileGuard{env: l}).extraArg("help", rest[1])
 		}
 	case len(rest) > 2:
-		return extraArg(l, "help", rest[1])
+		return (profileGuard{env: l}).extraArg("help", rest[1])
 	case len(rest) == 1:
 		topic = rest[0]
 	}
 	return (&verbCLI{env: l}).usage(topic)
 }
 
-func dispatchVersion(l *runtimeEnv, args []string) int {
+func (d cliDispatcher) dispatchVersion(args []string) int {
+	l := d.env
 	if helpAsked(args[1:]) {
 		return (&verbCLI{env: l}).usage("version")
 	}
 	if len(args) > 1 {
-		return extraArg(l, "version", args[1])
+		return (profileGuard{env: l}).extraArg("version", args[1])
 	}
 	fmt.Println("ccmorph " + l.version)
 	return 0
 }
 
-func dispatchEnvKeys(l *runtimeEnv, rest []string) int {
+func (d cliDispatcher) dispatchEnvKeys(rest []string) int {
+	l := d.env
 	lists := map[string][]string{"tuning": l.env.tuning, "profile": l.env.profileEnv, "launch": l.env.launchEnv,
 		"backend": l.env.backend, "mapping": l.env.mapping}
 	v, ok := lists[strings.Join(rest, "")]
@@ -190,7 +191,8 @@ func dispatchEnvKeys(l *runtimeEnv, rest []string) int {
 	return 0
 }
 
-func dispatchHelpAndArity(l *runtimeEnv, first string, rest []string) (int, bool) {
+func (d cliDispatcher) dispatchHelpAndArity(first string, rest []string) (int, bool) {
+	l := d.env
 	switch first {
 	case "run":
 		// After a run profile the words are Claude Code's (INTENT promise 6), so
@@ -213,12 +215,13 @@ func dispatchHelpAndArity(l *runtimeEnv, first string, rest []string) (int, bool
 		}
 		return (&verbCLI{env: l}).usage(first), true
 	case "router":
-		return dispatchRouterHelp(l, rest)
+		return d.dispatchRouterHelp(rest)
 	}
-	return dispatchArityHelp(l, first, rest)
+	return d.dispatchArityHelp(first, rest)
 }
 
-func dispatchRouterHelp(l *runtimeEnv, rest []string) (int, bool) {
+func (d cliDispatcher) dispatchRouterHelp(rest []string) (int, bool) {
+	l := d.env
 	// Help wins before any router action, so router on --help never turns
 	// the router on (#784). Words after dispatch's -- are the worker's
 	// claude flags, as words after a run profile are Claude Code's.
@@ -238,7 +241,8 @@ func dispatchRouterHelp(l *runtimeEnv, rest []string) (int, bool) {
 	return (&verbCLI{env: l}).usage("router"), true
 }
 
-func dispatchArityHelp(l *runtimeEnv, first string, rest []string) (int, bool) {
+func (d cliDispatcher) dispatchArityHelp(first string, rest []string) (int, bool) {
+	l := d.env
 	n, public := verbArity[first]
 	if !public {
 		return 0, false
@@ -263,7 +267,7 @@ func dispatchArityHelp(l *runtimeEnv, first string, rest []string) (int, bool) {
 		n++ // the slash command's marker is not a word the user typed
 	}
 	if len(words) > n {
-		return extraArg(l, first, words[n]), true
+		return (profileGuard{env: l}).extraArg(first, words[n]), true
 	}
 	return 0, false
 }
@@ -311,7 +315,7 @@ func (l *launchController) unknown(first string, args []string) int {
 	if l.env.exists(first) {
 		l.env.err("unknown command '" + first + "'. Run: ccmorph --help")
 		fmt.Fprintln(os.Stderr, "  To launch that profile: ccmorph run "+first)
-		l.env.accountsHint()
+		(profileGuard{env: l.env}).accountsHint()
 		return 1
 	}
 	if now := oneEditFrom(first, realVerbs); now != "" {
@@ -319,7 +323,7 @@ func (l *launchController) unknown(first string, args []string) int {
 	}
 	l.env.err("unknown command '" + first + "'. Run: ccmorph --help")
 	if profile.ValidName(first) {
-		l.env.accountsHint()
+		(profileGuard{env: l.env}).accountsHint()
 	}
 	return 1
 }
@@ -377,7 +381,8 @@ func oneEdit(a, b string) bool {
 
 // secureDirs is _ccm_secure_dirs: refuse symlinked roots, create and
 // tighten the state dirs (chmod is best effort), then migrate stored state.
-func secureDirs(l *runtimeEnv, allowInvalidActive bool) bool {
+func (d cliDispatcher) secureDirs(allowInvalidActive bool) bool {
+	l := d.env
 	for _, root := range []string{l.dir, l.profileDirs} {
 		if paths.IsSymlink(root) {
 			l.err("refusing symlinked state root '" + root + "'")
@@ -387,7 +392,7 @@ func secureDirs(l *runtimeEnv, allowInvalidActive bool) bool {
 	if os.MkdirAll(l.dir, 0o700) != nil || os.MkdirAll(l.profileDirs, 0o700) != nil {
 		return false
 	}
-	normalizePluginIndex(l)
+	d.normalizePluginIndex()
 	os.Chmod(l.dir, 0o700)
 	os.Chmod(l.profileDirs, 0o700)
 	active := filepath.Join(l.dir, "active")
@@ -405,11 +410,12 @@ func secureDirs(l *runtimeEnv, allowInvalidActive bool) bool {
 		}
 		os.Chmod(c, 0o600)
 	}
-	migrateCredentials(l, confs)
+	d.migrateCredentials(confs)
 	return true
 }
 
-func normalizePluginIndex(l *runtimeEnv) {
+func (d cliDispatcher) normalizePluginIndex() {
+	l := d.env
 	home := paths.Home()
 	for _, name := range []string{"known_marketplaces.json", "installed_plugins.json"} {
 		b, err := os.ReadFile(filepath.Join(paths.ClaudeHome(), "plugins", name))
@@ -427,7 +433,7 @@ func normalizePluginIndex(l *runtimeEnv) {
 // runVerb is `ccmorph run [profile] [-i] [-- args]`: pick the profile, strip run's
 // own separator and launch.
 func (l *launchController) runVerb(args []string) int {
-	account, interactive, rest, rc := parseRunVerbArgs(l.env, args)
+	account, interactive, rest, rc := (cliDispatcher{env: l.env}).parseRunVerbArgs(args)
 	if rc != 0 {
 		return rc
 	}
@@ -435,7 +441,8 @@ func (l *launchController) runVerb(args []string) int {
 	return execRunLaunch(l, account, interactive, rest)
 }
 
-func parseRunVerbArgs(l *runtimeEnv, args []string) (account string, interactive bool, rest []string, rc int) {
+func (d cliDispatcher) parseRunVerbArgs(args []string) (account string, interactive bool, rest []string, rc int) {
+	l := d.env
 	if len(args) > 0 && (args[0] == "-a" || args[0] == "--profile" || strings.HasPrefix(args[0], "--profile=")) {
 		l.err("launch profile is positional: ccmorph run <profile>")
 		return "", false, nil, 2
@@ -449,12 +456,12 @@ func parseRunVerbArgs(l *runtimeEnv, args []string) (account string, interactive
 	if len(args) > 0 && !l.claudeArgs.runFlag(args[0]) {
 		return "", false, nil, l.badName("run", args[0])
 	}
-	account, interactive, args, rc = consumeRunProfile(l, args, interactive)
+	account, interactive, args, rc = d.consumeRunProfile(args, interactive)
 	if rc != 0 {
 		return "", false, nil, rc
 	}
 	if account == "" && !hasI {
-		account, rc = resolveRunDefaultProfile(l)
+		account, rc = d.resolveRunDefaultProfile()
 		if rc != 0 {
 			return "", false, nil, rc
 		}
@@ -462,7 +469,8 @@ func parseRunVerbArgs(l *runtimeEnv, args []string) (account string, interactive
 	return account, interactive, args, 0
 }
 
-func consumeRunProfile(l *runtimeEnv, args []string, interactive bool) (string, bool, []string, int) {
+func (d cliDispatcher) consumeRunProfile(args []string, interactive bool) (string, bool, []string, int) {
+	l := d.env
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		return "", interactive, args, 0
 	}
@@ -487,7 +495,8 @@ func consumeRunProfile(l *runtimeEnv, args []string, interactive bool) (string, 
 // the core, so the exec'd launch never reads the pointer again (#1208). An
 // invalid pointer is refused here with its cause; only a genuinely absent one
 // keeps the no-default summary.
-func resolveRunDefaultProfile(l *runtimeEnv) (string, int) {
+func (d cliDispatcher) resolveRunDefaultProfile() (string, int) {
+	l := d.env
 	name, err := l.profiles.resolveDefault()
 	if err != nil {
 		l.err(err.Error())
@@ -504,7 +513,7 @@ func resolveRunDefaultProfile(l *runtimeEnv) (string, int) {
 			return "", 1
 		}
 		l.err("no default profile set — run: ccmorph use <profile> or ccmorph run -i")
-		l.accountsHint()
+		(profileGuard{env: l}).accountsHint()
 		return "", 1
 	}
 	return name, 0

@@ -7,6 +7,7 @@ package cli
 // install.sh handoff for update and uninstall, and exitCode.
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -35,7 +36,9 @@ func (l *claudeSyntax) claudeHelp() string {
 	if l.help != nil {
 		return *l.help
 	}
-	cmd := exec.Command("claude", "--help")
+	ctx, cancel := context.WithTimeout(context.Background(), quickProbeTimeout)
+	defer cancel()
+	cmd := quickProbeCmd(ctx, "claude", "--help")
 	cmd.Env = budget.WithoutTicketBudget(cmd.Environ())
 	help, _ := cmd.Output()
 	text := string(help)

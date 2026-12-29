@@ -34,14 +34,14 @@ var authStatusDeadline = 10 * time.Second
 // so it runs before the state dirs are secured.
 func (flow *doctorRunner) doctorVerb(args []string) int {
 	if len(args) > 0 && args[0] == "check" {
-		if !secureDirs(flow.env, false) {
+		if !(cliDispatcher{env: flow.env}).secureDirs(false) {
 			flow.env.err("cannot secure ccmorph directories")
 			return 1
 		}
 		return flow.check(args[1:])
 	}
 	if len(args) > 2 {
-		return extraArg(flow.env, "doctor", args[2])
+		return (profileGuard{env: flow.env}).extraArg("doctor", args[2])
 	}
 	verbose := false
 	rest := make([]string, 0, len(args))
@@ -54,7 +54,7 @@ func (flow *doctorRunner) doctorVerb(args []string) int {
 	}
 	args = rest
 	if len(args) > 1 {
-		return extraArg(flow.env, "doctor", args[1])
+		return (profileGuard{env: flow.env}).extraArg("doctor", args[1])
 	}
 	name := ""
 	if len(args) == 1 {
@@ -89,7 +89,7 @@ func (flow *doctorRunner) diagnose(name string, verbose bool) int {
 		// it for the whole state dir), so a report that resolves no profile
 		// still has a daemon to answer for.
 		flow.doctorDaemonBinary()
-		flow.env.accountsHint()
+		(profileGuard{env: flow.env}).accountsHint()
 		return 1
 	}
 	if !profile.ValidName(name) {
@@ -97,7 +97,7 @@ func (flow *doctorRunner) diagnose(name string, verbose bool) int {
 	}
 	conf := filepath.Join(flow.env.dir, name+".conf")
 	recreate := "edit " + conf + " to fix it, or re-create the profile: ccmorph rm " + name + " && ccmorph add " + name
-	f, ok := readDoctorProfile(flow.env, name, conf, recreate)
+	f, ok := flow.readDoctorProfile(name, conf, recreate)
 	if !ok {
 		return 1
 	}
@@ -126,7 +126,8 @@ func (flow *doctorRunner) diagnose(name string, verbose bool) int {
 	return d.verdict()
 }
 
-func readDoctorProfile(l *runtimeEnv, name, conf, recreate string) (map[string]string, bool) {
+func (flow *doctorRunner) readDoctorProfile(name, conf, recreate string) (map[string]string, bool) {
+	l := flow.env
 	// GH-259: on a volume that ignores letter case present(conf) is true for a
 	// name typed with the wrong case, and doctor read tok.conf as TOK and
 	// recommended `ccmorph run TOK`. Only a directory entry spelled as typed is
@@ -135,7 +136,7 @@ func readDoctorProfile(l *runtimeEnv, name, conf, recreate string) (map[string]s
 		if paths.IsSymlink(conf) {
 			printStatus("FAIL", "profile: missing or symlinked config ("+conf+")")
 		} else {
-			printStatus("FAIL", "profile: "+l.noProfileMsg(name))
+			printStatus("FAIL", "profile: "+profileGuard{env: l}.noProfileMsg(name))
 		}
 		return nil, false
 	}
@@ -243,8 +244,8 @@ func (d *doctorDiagnosis) reportProfile(recreate string) {
 // launch makes it — while anything else that is not a folder (Lstat under a
 // file answers ENOTDIR, which a bare exists-check misreads as absence), or
 // cannot be read, is the blocker the verdict must name.
-func doctorHomeBlocker(l *runtimeEnv, name, home string) (blocker, fix string) {
-	for _, p := range []string{l.profileDirs, home} {
+func (d *doctorDiagnosis) homeBlocker() (blocker, fix string) {
+	for _, p := range []string{d.env.profileDirs, d.home} {
 		fi, err := os.Lstat(p)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
@@ -257,11 +258,11 @@ func doctorHomeBlocker(l *runtimeEnv, name, home string) (blocker, fix string) {
 			// dangling one, or one to a file, is what blocks it.
 			if !paths.IsDir(p) {
 				return p + " is a symlink, not a folder",
-					"remove " + p + " so the first launch can create the profile home: ccmorph run " + name
+					"remove " + p + " so the first launch can create the profile home: ccmorph run " + d.name
 			}
 		default:
 			return p + " is not a directory",
-				"remove " + p + " so the first launch can create the profile home: ccmorph run " + name
+				"remove " + p + " so the first launch can create the profile home: ccmorph run " + d.name
 		}
 	}
 	return "", ""
@@ -269,7 +270,7 @@ func doctorHomeBlocker(l *runtimeEnv, name, home string) (blocker, fix string) {
 
 func (d *doctorDiagnosis) reportHome() {
 	name, home := d.name, d.home
-	blocker, fix := doctorHomeBlocker(d.env, name, home)
+	blocker, fix := d.homeBlocker()
 	switch {
 	case paths.IsDir(home):
 		d.report("OK", "profile home: "+home)
@@ -294,18 +295,19 @@ func (d *doctorDiagnosis) reportSettings() {
 	// The effective model is named below and adjudicated by DoctorRoute when the
 	// listing answers (#267); read it once, read-only.
 	d.savedModel = l.profiles.accountModel(name)
-	model, tierMissing := doctorResolveModel(l, name, d.savedModel, d.typ, d.base, d.f)
+	model, tierMissing := d.resolveModel()
 	d.model = model
 	broken := d.reportSettingsFiles(settings)
 	d.reportEffectiveDefaults(broken)
 	if tierMissing != "" {
 		// Launch's own refusal (adapterModel), in its words: the alias, where it
 		// came from, and the one command that picks a served model (#475, #862).
-		d.report("FAIL", "model: "+ops.UnservedTier(name, tierMissing, l.modelOrigin(name), nil), ops.UnservedTierFix(name))
+		d.report("FAIL", "model: "+ops.UnservedTier(name, tierMissing, profileGuard{env: l}.modelOrigin(name), nil), ops.UnservedTierFix(name))
 	}
 }
 
-func doctorResolveModel(l *runtimeEnv, name, savedModel, typ, base string, f map[string]string) (model, tierMissing string) {
+func (d *doctorDiagnosis) resolveModel() (model, tierMissing string) {
+	l, name, savedModel, typ, base, f := d.env, d.name, d.savedModel, d.typ, d.base, d.f
 	model = savedModel
 	// A tier word is a valid saved model (#475), and a launch resolves it to a
 	// gateway id before it classifies one — resolveTier, the one spelling of
@@ -370,7 +372,7 @@ func (d *doctorDiagnosis) reportEffectiveDefaults(broken string) {
 		effortModel := savedModel
 		if strings.HasPrefix(effortModel, "claude-") &&
 			(typ == "provider" || (typ == "apikey" && !util.NativeBase(base))) {
-			if send := modelWindow(l, name, effortModel).SendID; send != "" {
+			if send := (windowReader{env: l}).modelWindow(name, effortModel).SendID; send != "" {
 				effortModel = send
 			}
 		}

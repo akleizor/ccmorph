@@ -196,7 +196,10 @@ One row per component: the May import column lists exactly the components the `.
 | test fixture | `cmd/testdata/fakedriver` | none |
 
 The core stays generic: nothing below the gateway tier imports `quirks`, `translator` or `adapter`, and `shim` takes the quirks as hooks
-that `cmd` hands it (`cmd` also wires runtime hooks explicitly with zero package `init()` registrations, enforced by `TestNoNonTestInit`). Optional extensions (`agentproxy`, `router`) sit strictly above the core engine (`shim`, `quota`) and gateway packages cannot import them.
+that `cmd` hands it (`cmd` also wires runtime hooks explicitly with zero package `init()` registrations, enforced by `TestNoNonTestInit`).
+Optional extensions (`agentproxy`, `router`) sit above the core engine (`shim`, `quota`). The gateway packages
+`quirks`, `translator` and `adapter` cannot import either extension. `cli/gatewayd` is the daemon exception:
+it imports `agentproxy`, but not `router`.
 The optional `rc` extension sits above the core engine and gateway too and imports only leaf, domain, util, `bridge`, `daemonclient` and `agentproxy`; only `cmd` may import it,
 so the core, `cli` and every lower layer never import `rc`. A new package joins a tier in `.go-arch-lint.yml` in the commit that adds it.
 

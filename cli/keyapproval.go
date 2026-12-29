@@ -29,7 +29,8 @@ func keyRefusedMsg(name string) string {
 // use, or the file refuses a safe rewrite — stays saved whatever the file
 // holds for the key, and the launch stops rather than ask the person the
 // question ccmorph already holds the answer to.
-func keyApproval(flow *runtimeEnv, name, key string) bool {
+func (s profileSetup) keyApproval(name, key string) bool {
+	flow := s.env
 	home := filepath.Join(flow.profileDirs, name)
 	saved := store.ApprovalSaved(flow.profileDirs, name, key)
 	state := store.KeyResponse(home, key)

@@ -11,21 +11,23 @@ import (
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // walls is the profile's probed windows, read from the conf at path without
 // mutating process environment variables.
-func walls(profile, conf string) map[string]int64 {
-	if !ctxwindow.ValidProfileName(profile) {
+func walls(name, conf string) map[string]int64 {
+	if !profile.ValidProfileName(name) {
 		return nil
 	}
 	if conf != "" {
 		return ctxwindow.LoadInputs(filepath.Clean(conf)).Windows()
 	}
-	return ctxwindow.LoadInputs(filepath.Join(ctxwindow.StateDir(), profile+".conf")).Windows()
+	return ctxwindow.LoadInputs(filepath.Join(paths.ProfileRoot(), name+".conf")).Windows()
 }
 
 // PolicyPct is the fleet context policy's autoCompactAtPercent, or ok=false when the

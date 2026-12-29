@@ -31,7 +31,7 @@ func (flow *verbCLI) profileVerb(args []string) int {
 func (flow *verbCLI) sessionProfile() string {
 	name := os.Getenv("CCMORPH_PROFILE")
 	if name == "" {
-		name = configDirProfile(flow.env)
+		name = configDirProfile(flow.env.profileDirs)
 	}
 	if !profile.ValidName(name) {
 		return ""

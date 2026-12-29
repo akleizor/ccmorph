@@ -224,6 +224,41 @@ func TestGCReapsAStaleSessionEndRecord(t *testing.T) {
 	}
 }
 
+func TestGCReapsOnlyOrphanedRefreshScratch(t *testing.T) {
+	root := t.TempDir()
+	stale := filepath.Join(root, "ccmorph-refresh-old")
+	fresh := filepath.Join(root, "ccmorph-refresh-new")
+	live := filepath.Join(root, "ccmorph-refresh-live")
+	for _, d := range []string{stale, fresh, live} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "config.yaml"), []byte("host: \"127.0.0.1\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	past := time.Now().Add(-2 * time.Minute)
+	for _, d := range []string{stale, live} {
+		if err := os.Chtimes(d, past, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orig := gcProcessScan
+	t.Cleanup(func() { gcProcessScan = orig })
+	gcProcessScan = func(context.Context, []string, ...string) ([]byte, bool, error) {
+		return []byte("cliproxyapi -refresh -config " + filepath.Join(live, "config.yaml")), false, nil
+	}
+	GCStale(root, root, root, nil)
+	for _, d := range []string{fresh, live} {
+		if _, err := os.Stat(filepath.Join(d, "config.yaml")); err != nil {
+			t.Errorf("refresh config in %s was not kept: %v", d, err)
+		}
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("orphaned refresh dir %s should be removed, stat error: %v", stale, err)
+	}
+}
+
 // #852: GCStale's relay and overlay sweeps glob the state and profiles roots,
 // which are user-settable (CCMORPH_STATE_DIR, XDG_CONFIG_HOME) and must stay
 // literal. A root with an unclosed `[` made both joined patterns invalid, the

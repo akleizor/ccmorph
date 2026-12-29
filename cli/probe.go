@@ -20,22 +20,23 @@ var probeOptions = []string{"--profile", "--model", "--check", "--deadline", "--
 // probeVerb selects profiles and models before opening any routes. Discovery
 // reads only gateway metadata and the catalogue; launch validation is separate.
 func (flow *contextProjector) probeVerb(args []string) int {
+	p := probeCLI{env: flow.env}
 	selection := probeSelection{opts: ctxwindow.DefaultOptions()}
-	profiles, args, code, ok := probeInitialProfile(flow.env, args)
+	profiles, args, code, ok := p.initialProfile(args)
 	if !ok {
 		return code
 	}
 	selection.profiles = profiles
-	if done, code := parseProbeOptions(flow.env, args, &selection); done {
+	if done, code := p.parseOptions(args, &selection); done {
 		return code
 	}
 	profiles, models, opts := selection.profiles, selection.models, selection.opts
-	for _, p := range profiles {
-		if !flow.env.judgeProfile(p, "models probe") || flow.noModelList(p) {
+	for _, prof := range profiles {
+		if !flow.env.judgeProfile(prof, "models probe") || flow.noModelList(prof) {
 			return 1
 		}
 	}
-	only, code, ok := resolveProbeModels(flow.env, profiles, models)
+	only, code, ok := p.resolveModels(profiles, models)
 	if !ok {
 		return code
 	}
@@ -48,16 +49,20 @@ func (flow *contextProjector) probeVerb(args []string) int {
 	return result.Finish(ctx, selection.checkOnly, os.Stdout, os.Stderr)
 }
 
-func probeInitialProfile(l *runtimeEnv, args []string) ([]string, []string, int, bool) {
+// probeCLI parses and validates `ccmorph models probe` options.
+type probeCLI struct{ env *runtimeEnv }
+
+func (p probeCLI) initialProfile(args []string) ([]string, []string, int, bool) {
+	l := p.env
 	if len(args) == 0 {
 		return nil, args, 0, true
 	}
 	if interactive(args[0]) {
-		p, ok := (&configFlow{env: l}).menuProfile()
+		picked, ok := (&configFlow{env: l}).menuProfile()
 		if !ok {
 			return nil, nil, 1, false
 		}
-		return []string{p}, args[1:], 0, true
+		return []string{picked}, args[1:], 0, true
 	}
 	if !strings.HasPrefix(args[0], "--") {
 		if strings.HasPrefix(args[0], "-") {
@@ -68,12 +73,13 @@ func probeInitialProfile(l *runtimeEnv, args []string) ([]string, []string, int,
 	return nil, args, 0, true
 }
 
-func resolveProbeModels(l *runtimeEnv, profiles, models []string) (map[string]bool, int, bool) {
+func (p probeCLI) resolveModels(profiles, models []string) (map[string]bool, int, bool) {
+	l := p.env
 	only := make(map[string]bool, len(models))
 	for _, model := range models {
 		if model == "" || interactive(model) {
 			if len(profiles) == 0 {
-				return nil, probeUsageError(l, "--model -i needs a profile: ccmorph models probe <profile> --model -i"), false
+				return nil, p.usageError("--model -i needs a profile: ccmorph models probe <profile> --model -i"), false
 			}
 			picked, ok := (&configFlow{env: l}).pickValue("model", profiles[len(profiles)-1])
 			if !ok {
@@ -92,32 +98,33 @@ type probeSelection struct {
 	checkOnly        bool
 }
 
-func probeUsageError(l *runtimeEnv, msg string) int {
+func (p probeCLI) usageError(msg string) int {
 	fmt.Fprintln(os.Stderr, "usage: "+usageLine("models probe"))
 	fmt.Fprintln(os.Stderr, "Options and what they do: ccmorph models probe --help")
-	l.err("models probe: error: " + msg)
+	p.env.err("models probe: error: " + msg)
 	return 2
 }
 
-// parseProbeOptions stops at help or the first invalid argument, before any
+// parseOptions stops at help or the first invalid argument, before any
 // profile or model validation.
-func parseProbeOptions(l *runtimeEnv, args []string, selection *probeSelection) (done bool, code int) {
+func (p probeCLI) parseOptions(args []string, selection *probeSelection) (done bool, code int) {
+	l := p.env
 	for len(args) > 0 {
 		arg := args[0]
 		args = args[1:]
 		name, value, inline := strings.Cut(arg, "=")
 		matches := argparse.Matches(name, probeOptions)
 		if !strings.HasPrefix(name, "--") || len(matches) == 0 || name == "--" {
-			return true, probeUsageError(l, "unrecognized arguments: "+arg)
+			return true, p.usageError("unrecognized arguments: " + arg)
 		}
 		if len(matches) > 1 {
-			return true, probeUsageError(l, fmt.Sprintf("ambiguous option: %s could match %s", name, strings.Join(matches, ", ")))
+			return true, p.usageError(fmt.Sprintf("ambiguous option: %s could match %s", name, strings.Join(matches, ", ")))
 		}
 		name = matches[0]
 		switch name {
 		case "--declared-only", "--check", "--help":
 			if inline {
-				return true, probeUsageError(l, fmt.Sprintf("argument %s: ignored explicit argument '%s'", name, value))
+				return true, p.usageError(fmt.Sprintf("argument %s: ignored explicit argument '%s'", name, value))
 			}
 			if name == "--check" {
 				selection.checkOnly = true
@@ -128,19 +135,20 @@ func parseProbeOptions(l *runtimeEnv, args []string, selection *probeSelection) 
 			continue
 		}
 		if !inline {
-			value, args, code = probeOptionValue(l, name, args)
+			value, args, code = p.optionValue(name, args)
 			if code != 0 {
 				return true, code
 			}
 		}
-		if code := setProbeOption(l, selection, name, value); code != 0 {
+		if code := p.setOption(selection, name, value); code != 0 {
 			return true, code
 		}
 	}
 	return false, 0
 }
 
-func probeOptionValue(l *runtimeEnv, name string, args []string) (string, []string, int) {
+func (p probeCLI) optionValue(name string, args []string) (string, []string, int) {
+	l := p.env
 	if name == "--model" && len(args) == 0 {
 		return "-i", args, 0
 	}
@@ -150,12 +158,12 @@ func probeOptionValue(l *runtimeEnv, name string, args []string) (string, []stri
 		return "", nil, l.badName("models probe", args[0])
 	}
 	if len(args) == 0 || argparse.OptionLike(args[0]) && !(name == "--model" && interactive(args[0])) {
-		return "", nil, probeUsageError(l, "argument "+name+": expected one argument")
+		return "", nil, p.usageError("argument " + name + ": expected one argument")
 	}
 	return args[0], args[1:], 0
 }
 
-func setProbeOption(l *runtimeEnv, selection *probeSelection, name, value string) int {
+func (p probeCLI) setOption(selection *probeSelection, name, value string) int {
 	switch name {
 	case "--profile":
 		selection.profiles = append(selection.profiles, value)
@@ -164,10 +172,10 @@ func setProbeOption(l *runtimeEnv, selection *probeSelection, name, value string
 	case "--deadline", "--probe-timeout":
 		seconds, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
 		if err != nil {
-			return probeUsageError(l, fmt.Sprintf("argument %s: invalid positive_float value: '%s'", name, value))
+			return p.usageError(fmt.Sprintf("argument %s: invalid positive_float value: '%s'", name, value))
 		}
 		if !(seconds > 0 && seconds < float64(math.MaxInt64)/float64(time.Second)) {
-			return probeUsageError(l, "argument "+name+": must be finite and > 0")
+			return p.usageError("argument " + name + ": must be finite and > 0")
 		}
 		if name == "--deadline" {
 			selection.opts.Deadline = seconds

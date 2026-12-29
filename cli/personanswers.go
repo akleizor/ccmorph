@@ -29,7 +29,8 @@ const onboardingQuestionHint = `Claude Code will show first-run setup prompts be
 // exclusively, and a failed upgrade can leave the launch holding nothing (Linux
 // drops the shared lock first). Claude must not start through the window a
 // merge opens (#185, #205); false means it must not start at all.
-func personAnswers(flow *runtimeEnv, name string, warn bool) bool {
+func (s profileSetup) personAnswers(name string, warn bool) bool {
+	flow := s.env
 	folder, err := os.Getwd()
 	if err != nil {
 		folder = ""
@@ -38,7 +39,7 @@ func personAnswers(flow *runtimeEnv, name string, warn bool) bool {
 	if err != nil {
 		flow.log("person answers: " + err.Error())
 	}
-	if !holdLive(flow, name, liveRefuse) {
+	if !s.holdLive(name, liveRefuse) {
 		return false
 	}
 	if warn {

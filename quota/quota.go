@@ -45,10 +45,10 @@ var (
 // PATH) or "gateway" (arg is the base URL, extra is monthly_budget_usd; either
 // may be empty, and a fifth field carries an API key).
 func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	return (archiveObserver{}).main(argv, stdin, stdout, stderr)
+	return defaultSpendReader().main(argv, stdin, stdout, stderr)
 }
 
-func (obs archiveObserver) main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func (obs spendReader) main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	jsonOut, color := false, false
 	for _, a := range argv {
 		switch a {
@@ -98,10 +98,10 @@ func (obs archiveObserver) main(argv []string, stdin io.Reader, stdout, stderr i
 // (nil spend or unreadable receipts). Every endpoint read, gateway probe,
 // balance check, and sign-in refresh stops when ctx ends.
 func ReadEntriesContext(ctx context.Context, stdin io.Reader) ([]Entry, bool) {
-	return (archiveObserver{}).readEntries(ctx, stdin)
+	return defaultSpendReader().readEntries(ctx, stdin)
 }
 
-func (obs archiveObserver) readEntries(ctx context.Context, stdin io.Reader) ([]Entry, bool) {
+func (obs spendReader) readEntries(ctx context.Context, stdin io.Reader) ([]Entry, bool) {
 	client := httpClient()
 	lines := readQuotaInput(stdin)
 	// Each profile's read waits on its own endpoint or on the receipts, never on
@@ -178,7 +178,7 @@ func readQuotaInput(stdin io.Reader) [][]string {
 // receipts alone; the endpoint is asked only beside that, in Main, and only
 // whether its listing answers healthily (endpointProbe) or what a balance
 // costs (balance.go).
-func (obs archiveObserver) read(ctx context.Context, client *http.Client, name, kind, arg, extra string) Entry {
+func (obs spendReader) read(ctx context.Context, client *http.Client, name, kind, arg, extra string) Entry {
 	switch kind {
 	case "sub":
 		token, plan, err := SubscriptionToken(arg)

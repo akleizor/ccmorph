@@ -6,11 +6,29 @@ package cli
 // say about it. Moved verbatim from add.go (GH-1699); behavior unchanged.
 
 import (
+	"context"
 	"os/exec"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/akleizor/ccmorph/util/bridge"
 )
+
+const quickProbeTimeout = 5 * time.Second
+
+func quickProbeCmd(ctx context.Context, bin string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
+	return cmd
+}
 
 // addProvidersIn lists installed CLI drivers plus cliproxyapi logins. ok is
 // whether cliproxyapi is installed, so the menu can offer the step that turns
@@ -34,7 +52,9 @@ func providerList() ([]string, bool) {
 	if err != nil {
 		return nil, false
 	}
-	out, _ := exec.Command(bin, "--help").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), quickProbeTimeout)
+	defer cancel()
+	out, _ := quickProbeCmd(ctx, bin, "--help").CombinedOutput()
 	var list []string
 	for _, line := range strings.Split(string(out), "\n") {
 		if !strings.Contains(line, "-login") {

@@ -1,6 +1,11 @@
 package adapter
 
 import (
+	"bytes"
+	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -122,4 +127,159 @@ func TestServeExternalTranslatorCleansUpBeforeShimOnAllFourSignals(t *testing.T)
 			t.Fatalf("translator child pid %d survived %v", childPID, sig)
 		})
 	}
+}
+
+const ensureSignalTimeout = 5 * time.Second
+
+func TestEnsureConfigSignalHelper(t *testing.T) {
+	conf := os.Getenv("CCMORPH_TEST_ENSURE_CONFIG")
+	if conf == "" {
+		return
+	}
+	port, err := strconv.Atoi(os.Getenv("CCMORPH_TEST_ENSURE_PORT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := &adapterRun{exitCh: make(chan int, 1)}
+	go func() {
+		a := &cliArgs{ensureConfig: conf, ensurePort: port, ensureIdentity: "id"}
+		run.exit(run.ensureConfig(a, "m1", os.Getenv("CCMORPH_TEST_ENSURE_UPSTREAM"), "k", "id", conf+".cache", "", nil))
+	}()
+	if code := <-run.exitCh; code != 0 {
+		t.Fatalf("ensureConfig exit = %d, want 0 after signal", code)
+	}
+}
+
+func TestEnsureConfigRestoresPreviousRouteOnSignal(t *testing.T) {
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		jsonReply(w, map[string]any{"data": []any{map[string]any{"id": "m1", "supported_endpoints": []any{"/v1/chat/completions"}}}})
+	}))
+	defer gw.Close()
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP} {
+		t.Run(sig.String(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout)
+			defer cancel()
+			entered := make(chan struct{}, 1)
+			canceled := make(chan struct{}, 1)
+			tr := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				entered <- struct{}{}
+				select {
+				case <-r.Context().Done():
+					canceled <- struct{}{}
+				case <-ctx.Done():
+				}
+			}))
+			defer tr.Close()
+			port := tr.Listener.Addr().(*net.TCPAddr).Port
+			conf := filepath.Join(t.TempDir(), "config.json")
+			want := map[string]string{
+				conf:                 `{ "port": 1 }`,
+				activeRowsFile(conf): `[{"model":"prev","dialect":"chat","status":200}]`,
+			}
+			for path, value := range want {
+				writeFile(t, path, value, 0o600)
+			}
+
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestEnsureConfigSignalHelper$")
+			cmd.Env = append(os.Environ(), "CCMORPH_TEST_ENSURE_CONFIG="+conf,
+				"CCMORPH_TEST_ENSURE_UPSTREAM="+gw.URL, "CCMORPH_TEST_ENSURE_PORT="+strconv.Itoa(port),
+				"GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
+			var output bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &output, &output
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			var waitErr error
+			go func() {
+				defer close(done)
+				waitErr = cmd.Wait()
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+			select {
+			case <-entered:
+			case <-done:
+				t.Fatalf("helper exited before translator poll: %v\n%s", waitErr, &output)
+			case <-ctx.Done():
+				t.Fatal("helper never entered translator poll")
+			}
+			for path, old := range want {
+				if raw, err := os.ReadFile(path); err != nil || string(raw) == old {
+					t.Fatalf("%s not replaced before translator poll: %s, %v", path, raw, err)
+				}
+			}
+			if err := cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			<-done
+			if waitErr != nil {
+				t.Errorf("helper after %s: %v\n%s", sig, waitErr, &output)
+			}
+			for path, old := range want {
+				if raw, err := os.ReadFile(path); err != nil || string(raw) != old {
+					t.Errorf("%s not restored: %s, %v", path, raw, err)
+				}
+			}
+			select {
+			case <-canceled:
+			case <-ctx.Done():
+				t.Fatal("signal did not cancel the in-flight translator request")
+			}
+		})
+	}
+}
+
+func TestRunCommandTimeoutKillsGrandchildHoldingOutput(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+	cmd := exec.Command("/bin/sh", "-c", `/bin/sleep 60 & printf '%s\n' "$!" > "$1"; wait`, "sh", pidFile)
+	type result struct {
+		stderr string
+		code   int
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, stderr, code := runCommand(300*time.Millisecond, cmd)
+		done <- result{stderr, code}
+	}()
+	timer := time.NewTimer(1500 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case got := <-done:
+		if got.code != -1 || got.stderr != "timed out" {
+			t.Errorf("command = %+v, want timeout", got)
+		}
+	case <-timer.C:
+		_ = syscall.Kill(sleepGrandchildPID(t, pidFile), syscall.SIGKILL)
+		<-done
+		t.Fatal("runCommand did not return within 1.5s")
+	}
+	pid := sleepGrandchildPID(t, pidFile)
+	// Check process state, not kill(pid, 0): the adopted grandchild may be an
+	// unreaped zombie on CI even though it is dead.
+	state, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || len(exit.Stderr) != 0 {
+			t.Fatal(err)
+		}
+	}
+	if state := strings.TrimSpace(string(state)); state != "" && !strings.HasPrefix(state, "Z") {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		t.Fatalf("grandchild %d survived timeout: %s", pid, state)
+	}
+}
+
+func sleepGrandchildPID(t *testing.T, pidFile string) int {
+	t.Helper()
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("bad grandchild pid: %q", raw)
+	}
+	return pid
 }

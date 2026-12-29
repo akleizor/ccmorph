@@ -17,16 +17,19 @@ func InputClosed(rc int) bool {
 	return rc == InputEnded || rc == sigRC(syscall.SIGHUP)
 }
 
+// numberedPicker drives the numbered menu and its chrome for a given theme.
+type numberedPicker struct{ theme uiTheme }
+
 // receiptHeight is the rows an answered question leaves: the one receipt line,
 // or the two it folds to when the question and the choice cannot share a line.
 // An empty answer leaves the question's heading alone: one row. The numbered
 // menu erases a round before it redraws, and a two-row receipt counted as one
 // leaves the list's heading above the redrawn block (#449).
-func (t uiTheme) receiptHeight(title, choice string, columns int) int {
+func (p numberedPicker) receiptHeight(title, choice string, columns int) int {
 	if choice == "" {
 		return 1
 	}
-	return 1 + strings.Count(t.receiptLine(title, choice, columns), "\n")
+	return 1 + strings.Count(p.theme.receiptLine(title, choice, columns), "\n")
 }
 
 // numberWindow is how the numbered menu fits a screen h rows tall (#387):
@@ -66,7 +69,8 @@ const (
 // answer's NOTE takes that line's place, so a retry keeps the block's height
 // and the title stays in view. It returns the lines it printed, the count the
 // answer's fold erases.
-func (t uiTheme) numberList(prompt string, rows []string, display string, mode numberMode, note string) int {
+func (p numberedPicker) numberList(prompt string, rows []string, display string, mode numberMode, note string) int {
+	t := p.theme
 	_, columns := TermSize()
 	end := len(rows)
 	if mode != numberPipe {
@@ -77,10 +81,11 @@ func (t uiTheme) numberList(prompt string, rows []string, display string, mode n
 	if mode == numberPipe {
 		return lines
 	}
-	return lines + t.numberChrome(columns, 0, len(rows)-end, end < len(rows), mode, note, false)
+	return lines + p.numberChrome(columns, 0, len(rows)-end, end < len(rows), mode, note, false)
 }
 
-func (t uiTheme) numberChrome(columns, above, below int, cut bool, mode numberMode, note string, keys bool) int {
+func (p numberedPicker) numberChrome(columns, above, below int, cut bool, mode numberMode, note string, keys bool) int {
+	t := p.theme
 	lines := 0
 	if cut {
 		switch {
@@ -138,9 +143,9 @@ func matchRows(rows []menuRow, fragment string) []menuRow {
 	return out
 }
 
-func (t uiTheme) numbered(prompt string, rows []string, display string) (string, int) {
+func (p numberedPicker) numbered(prompt string, rows []string, display string) (string, int) {
 	if len(rows) == 0 {
-		uiErr(t, "no available choices")
+		uiErr(p.theme, "no available choices")
 		return "", 1
 	}
 	// A dumb terminal is a screen too: the list must fit it and name the fzf
@@ -156,25 +161,26 @@ func (t uiTheme) numbered(prompt string, rows []string, display string) (string,
 	// the menu answers every key its prompt prints (#840); a pipe or a
 	// stdin it cannot put in raw mode keeps the line loop below.
 	if mode != numberPipe && isTTY(0) {
-		if v, rc, ok := t.numberedKeys(prompt, rows, display, mode == numberDumb); ok {
+		if v, rc, ok := p.numberedKeys(prompt, rows, display, mode == numberDumb); ok {
 			return v, rc
 		}
 		// raw mode refused this terminal before anything was printed: the
 		// line loop answers it exactly as it always did.
 	}
-	return t.numberedLines(prompt, rows, display, mode)
+	return p.numberedLines(prompt, rows, display, mode)
 }
 
-func (t uiTheme) numberedLines(prompt string, rows []string, display string, mode numberMode) (string, int) {
+func (p numberedPicker) numberedLines(prompt string, rows []string, display string, mode numberMode) (string, int) {
+	t := p.theme
 	state := menuState{rows: parseMenuRows(rows, display), sel: -1, numbered: true}
-	lines := t.numberList(prompt, rows, display, mode, "")
+	lines := p.numberList(prompt, rows, display, mode, "")
 	for {
 		choice, rc := Input(numberPrompt(len(state.rows)), false)
 		if mode == numberFold {
 			_, columns := TermSize()
 			questionLines := 1
 			if rc == 0 {
-				questionLines = t.receiptHeight(prompt, choice, columns)
+				questionLines = p.receiptHeight(prompt, choice, columns)
 			}
 			EraseLines(lines + questionLines)
 		}
@@ -201,14 +207,14 @@ func (t uiTheme) numberedLines(prompt string, rows []string, display string, mod
 		for _, r := range state.rows {
 			rows = append(rows, r.raw)
 		}
-		lines = t.numberList(prompt, rows, display, mode, state.note)
+		lines = p.numberList(prompt, rows, display, mode, state.note)
 	}
 }
 
 const numberKeysHint = "Type to filter · j/k or ↑/↓ Move · Enter Select · q/Esc Cancel"
 
-func (t uiTheme) numberedKeys(prompt string, rows []string, display string, dumb bool) (string, int, bool) {
-	return t.pickKeys(prompt, parseMenuRows(rows, display), true, dumb)
+func (p numberedPicker) numberedKeys(prompt string, rows []string, display string, dumb bool) (string, int, bool) {
+	return p.theme.pickKeys(prompt, parseMenuRows(rows, display), true, dumb)
 }
 
 // submit is shared by line input and raw keys, so narrowing, numbering and

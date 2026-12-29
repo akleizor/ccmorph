@@ -112,6 +112,11 @@ def test_plan_exports_scope_for_gate_but_cannot_stamp_an_unchecked_tree():
     ("INTENT.md", {"python"}),
     ("share/drivers/agy.json", {"go", "python"}),
     (".github/ci.toml", {"go", "shell", "python", "install"}),
+    *(
+        pytest.param(f"scripts/ci/{script}", {"go", "shell", "python", "install"},
+                     id=f"audit-14-{script}")
+        for script in ("check-coverage", "test-go-variant", "install-check")
+    ),
     ("new/unclassified.asset", {"go", "shell", "python", "install"}),
     ("docs/ARCHITECTURE.md\nnew/unclassified.asset", {"go", "shell", "python", "install"}),
     ("docs/ARCHITECTURE.md\ninstall.sh", {"shell", "python", "install"}),
@@ -150,6 +155,11 @@ def test_workflow_does_not_suppress_pytest_failures():
     workflow = CI.read_text()
     assert re.search(r"(?m)^ +python3 -m pytest .*tests/repo_layout_test\.py .*tests/ci_workflow_test\.py", workflow)
     assert not re.search(r"\bpytest\b[^\n]*(?:\\\n[^\n]*)*\|\|\s*true\b", workflow)
+    plan = jobs_by_name(workflow)["plan"]
+    assert [
+        line.strip() for line in plan
+        if line.strip().startswith("python3 -m pip install ")
+    ] == ["python3 -m pip install -q -r scripts/ci/requirements-test.txt"]
 
 
 def test_apt_gives_up_on_a_dead_mirror():

@@ -19,6 +19,7 @@ import (
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // bridgeMissRefreshTTL bounds how often a missing/unlisted model triggers a
@@ -32,13 +33,6 @@ type bridgeCatalog struct {
 	routes        atomic.Pointer[map[string]ModelRoute]
 	lastRefreshNs atomic.Int64
 	now           func() time.Time
-}
-
-func (b *bridgeCatalog) nowTime() time.Time {
-	if b.now != nil {
-		return b.now()
-	}
-	return time.Now()
 }
 
 func bridgeDialect(id, kind, owner, provider string) string {
@@ -78,7 +72,7 @@ func (b *bridgeCatalog) route(ctx context.Context, c *snapshot, model string) Mo
 		return r
 	}
 	last := b.lastRefreshNs.Load()
-	if last == 0 || b.nowTime().UnixNano()-last >= int64(bridgeMissRefreshTTL) {
+	if last == 0 || b.now().UnixNano()-last >= int64(bridgeMissRefreshTTL) {
 		b.list(ctx, c, nil, "")
 		if r := lookup(); r.Name != "" {
 			return r
@@ -103,7 +97,7 @@ func (b *bridgeCatalog) list(ctx context.Context, c *snapshot, w http.ResponseWr
 	}
 	if err != nil {
 		if b.routes.Load() != nil {
-			b.lastRefreshNs.Store(b.nowTime().UnixNano())
+			b.lastRefreshNs.Store(b.now().UnixNano())
 		}
 		if w != nil {
 			sendJSON(w, 502, failure(502, "provider listing unavailable"))
@@ -121,7 +115,7 @@ func (b *bridgeCatalog) list(ctx context.Context, c *snapshot, w http.ResponseWr
 	}
 	if resp.StatusCode != http.StatusOK {
 		if b.routes.Load() != nil {
-			b.lastRefreshNs.Store(b.nowTime().UnixNano())
+			b.lastRefreshNs.Store(b.now().UnixNano())
 		}
 		return false
 	}
@@ -139,12 +133,12 @@ func (b *bridgeCatalog) list(ctx context.Context, c *snapshot, w http.ResponseWr
 		}
 	}
 	b.routes.Store(&routes)
-	b.lastRefreshNs.Store(b.nowTime().UnixNano())
+	b.lastRefreshNs.Store(b.now().UnixNano())
 	return verdict == ctxwindow.ListingServed
 }
 
 func newBridge(base, key, provider string) *server {
-	s := &server{bridge: &bridgeCatalog{provider: provider}}
+	s := &server{bridge: &bridgeCatalog{provider: provider, now: time.Now}}
 	s.active.Store(&snapshot{
 		cfg:   Config{APIKey: key, Upstream: base, OpenAIBase: base + "/v1"},
 		cache: &sidecar{},
@@ -163,13 +157,29 @@ func validateBridgeArgs(port, internal int, args []string) error {
 	return nil
 }
 
+// bridgeStopGrace bounds how long the bridge group gets to wind down after
+// SIGTERM before it is killed outright.
+const bridgeStopGrace = 3 * time.Second
+
+// stopBridgeProcess stops the bridge child and every process still running in
+// its group (Setpgid made the child the group leader): SIGTERM the group,
+// SIGKILL the group when the child ignores it, then one sweep of the group for
+// descendants that survived the first SIGTERM, so no helper outlives the
+// bridge as an orphan.
 func stopBridgeProcess(cmd *exec.Cmd, died <-chan struct{}) {
-	_ = cmd.Process.Signal(syscall.SIGTERM)
+	pgid := cmd.Process.Pid
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
 	select {
 	case <-died:
-	case <-time.After(3 * time.Second):
-		_ = cmd.Process.Kill()
+	case <-time.After(bridgeStopGrace):
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		<-died
+	}
+	// The child is reaped (Wait closed died). Any member still answerable in
+	// the group is a surviving descendant; a vanished group answers ESRCH,
+	// and SIGKILL to one that is already exiting is harmless.
+	if proc.ProbeGroup(pgid) == proc.Alive {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	}
 }
 

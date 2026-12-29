@@ -221,6 +221,22 @@ func scanHTTPServersReadHeaderTimeout(fset *token.FileSet, files []*ast.File, pk
 
 func scanLibraryOsExit(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
 	return scanGuardNodes(fset, files, "cmd", func(n ast.Node, _ []ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok {
+			method := info.Selections[sel]
+			if method == nil || (method.Kind() != types.MethodVal && method.Kind() != types.MethodExpr) {
+				return false
+			}
+			fn := method.Obj().(*types.Func)
+			ptr, ok := types.Unalias(fn.Signature().Recv().Type()).(*types.Pointer)
+			if !ok {
+				return false
+			}
+			named, ok := types.Unalias(ptr.Elem()).(*types.Named)
+			if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "log" || named.Obj().Name() != "Logger" {
+				return false
+			}
+			return isFatalLogName(fn.Name())
+		}
 		id, ok := n.(*ast.Ident)
 		if !ok {
 			return false
@@ -228,12 +244,12 @@ func scanLibraryOsExit(fset *token.FileSet, files []*ast.File, _ *types.Package,
 		if guardMember(id, info, "os") == "Exit" || guardMember(id, info, "syscall") == "Exit" {
 			return true
 		}
-		switch guardMember(id, info, "log") {
-		case "Fatal", "Fatalf", "Fatalln":
-			return true
-		}
-		return false
+		return isFatalLogName(guardMember(id, info, "log"))
 	})
+}
+
+func isFatalLogName(name string) bool {
+	return name == "Fatal" || name == "Fatalf" || name == "Fatalln"
 }
 
 func TestHTTPServersSetReadHeaderTimeout(t *testing.T) {
@@ -476,6 +492,10 @@ func ok(h http.Handler, d time.Duration) (*http.Server, *Server) {
 func TestNoLibraryOsExit(t *testing.T) {
 	t.Parallel()
 	walkTypedPackages(t, scanLibraryOsExit)
+}
+
+func TestNoLibraryOsExitFixture(t *testing.T) {
+	t.Parallel()
 	assertGuardFixture(t, "pkg/os.go", `package pkg
 import "os"
 var exit = os.Exit
@@ -494,7 +514,18 @@ var fatal = logger.Fatal
 var fatalf = logger.Fatalf
 var fatalln = logger.Fatalln
 func fail() { logger.Fatal("stop") }
-`, scanLibraryOsExit, 3, 4, 5, 6)
+func methods(l *logger.Logger) {
+ logger.Default().Fatal("x")
+ l.Fatalf("x")
+ f := l.Fatal
+ _ = f
+}
+var methodExpr = (*logger.Logger).Fatalln
+func ok(l *logger.Logger) { l.Printf("x") }
+type local struct{}
+func (local) Fatal(...any) {}
+var unrelated = local.Fatal
+`, scanLibraryOsExit, 3, 4, 5, 6, 8, 9, 10, 13)
 	assertGuardFixture(t, "pkg/log_dot.go", `package pkg
 import . "log"
 var fatal = Fatal

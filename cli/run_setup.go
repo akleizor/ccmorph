@@ -210,6 +210,10 @@ const (
 // "Is" means both layers are done: ProfileOK answers for the shared layer and
 // ProvisionOK for the auth files, so a provisioning skipped as busy is tried
 // again by the next launch from the files' state, never a marker (#938).
+// profileSetup provisions a profile directory, its live lock, settings fold,
+// and first-run approvals before Claude Code starts.
+type profileSetup struct{ env *runtimeEnv }
+
 func (flow *sessionState) setupDir(name, typ string, policy livePolicy) bool {
 	// #205: a hop runs the next profile in this same process. The hopped-away
 	// profile's live lock is released here, or another launch of it reads a
@@ -218,16 +222,17 @@ func (flow *sessionState) setupDir(name, typ string, policy livePolicy) bool {
 		store.ReleaseLive(flow.env.profileDirs, flow.run.liveProfile)
 	}
 	flow.run.liveProfile = name
-	return setupProfileDir(flow.env, name, typ, policy)
+	return (profileSetup{env: flow.env}).setupProfileDir(name, typ, policy)
 }
 
-func setupProfileDir(env *runtimeEnv, name, typ string, policy livePolicy) bool {
+func (s profileSetup) setupProfileDir(name, typ string, policy livePolicy) bool {
+	env := s.env
 	// #185: the live lock covers the session from here until claude exits, so
 	// a concurrent setup never merges shared history under this launch. #205: a
 	// launch that cannot take it must not start claude through the window the
 	// lock covers. #217: a verb that starts no session takes it best effort
 	// instead — the merge defers to the next launch, as it did before.
-	held, why := takeLive(env, name, policy)
+	held, why := s.takeLive(name, policy)
 	if !held {
 		return false
 	}
@@ -249,7 +254,7 @@ func setupProfileDir(env *runtimeEnv, name, typ string, policy livePolicy) bool 
 	// failed (#205); the session must still be covered before claude starts.
 	// No session follows the other policies, so there is nothing to re-cover —
 	// and no second note either (#217).
-	if policy == liveRefuse && !holdLive(env, name, policy) {
+	if policy == liveRefuse && !s.holdLive(name, policy) {
 		return false
 	}
 	if file := env.profileLayer(name); paths.IsFile(file) {
@@ -275,15 +280,16 @@ func setupProfileDir(env *runtimeEnv, name, typ string, policy livePolicy) bool 
 // as what it is, where every failure used to be told a holder (#217). `use`
 // proceeds silently; `add` proceeds and names the real cause, so the profile it
 // just wrote is not rolled back over a lock that gates only its shared history.
-func holdLive(flow *runtimeEnv, name string, policy livePolicy) bool {
-	ok, _ := takeLive(flow, name, policy)
+func (s profileSetup) holdLive(name string, policy livePolicy) bool {
+	ok, _ := s.takeLive(name, policy)
 	return ok
 }
 
 // takeLive is holdLive that also returns why this process holds no live lock:
 // nil when it holds it, paths.ErrLiveHeld for another holder, any other error
 // for a lock file that could not be made (#217). setupDir reads it (GH-938).
-func takeLive(flow *runtimeEnv, name string, policy livePolicy) (bool, error) {
+func (s profileSetup) takeLive(name string, policy livePolicy) (bool, error) {
+	flow := s.env
 	f, why := store.HoldLive(flow.profileDirs, name, flow.log)
 	if f != nil {
 		return true, nil
@@ -367,14 +373,15 @@ func prelaunchCommand(ctx, parent context.Context, exe, cwd, configDir string, g
 // generated settings back into the profile layer.
 // It reports whether a fold ran: only when settings.json differs from the bytes
 // the last projection saved (content, not timestamps; a missing copy folds).
-func foldSettings(flow *runtimeEnv, name string) bool {
+func (s profileSetup) foldSettings(name string) bool {
+	flow := s.env
 	dir := filepath.Join(flow.profileDirs, name)
-	s, err := os.ReadFile(filepath.Join(dir, settingscompose.GeneratedFile))
+	sBytes, err := os.ReadFile(filepath.Join(dir, settingscompose.GeneratedFile))
 	if err != nil {
 		return false
 	}
 	if base, err := os.ReadFile(filepath.Join(dir, settingscompose.BaseFile)); err == nil &&
-		strings.TrimRight(string(s), "\n") == strings.TrimRight(string(base), "\n") {
+		strings.TrimRight(string(sBytes), "\n") == strings.TrimRight(string(base), "\n") {
 		return false
 	}
 	// The fold writes the profile layer the store reads, so the memoized reads
@@ -391,7 +398,8 @@ func foldSettings(flow *runtimeEnv, name string) bool {
 	return true
 }
 
-func settingsArgv(env *runtimeEnv, usageHook, verb, name string, rest ...string) []string {
+func (s profileSetup) settingsArgv(usageHook, verb, name string, rest ...string) []string {
+	env := s.env
 	argv := []string{verb, filepath.Join(env.profileDirs, name), "--canonical", env.canonical()}
 	for _, k := range env.env.mapping {
 		argv = append(argv, "--mapping="+k)

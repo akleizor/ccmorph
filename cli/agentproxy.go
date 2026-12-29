@@ -67,8 +67,8 @@ const idleSubagentHold = 10 * time.Minute
 var sessionKeys = []string{"HTTPS_PROXY", "https_proxy", "NODE_EXTRA_CA_CERTS", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_TETHER_LIVE", agentproxy.DirEnv}
 
 // hasMonthlyBudget reports whether profile declares a positive monthly_budget_usd.
-func hasMonthlyBudget(flow *runtimeEnv, name string) bool {
-	f, ok := flow.profiles.readQuiet(name)
+func (flow *proxySession) hasMonthlyBudget(name string) bool {
+	f, ok := flow.env.profiles.readQuiet(name)
 	if !ok {
 		return false
 	}
@@ -145,7 +145,7 @@ func agentProxyNeeded(flow *proxySession, name string, nativeTicket, metered boo
 	if router.Enabled() && !metered {
 		return true
 	}
-	return hasMonthlyBudget(flow.env, name)
+	return flow.hasMonthlyBudget(name)
 }
 
 func agentProxyOrigin(env []string) (*url.URL, bool, error) {
@@ -454,7 +454,7 @@ func (h *agentHop) resolver(l *runtimeEnv) func(agentproxy.Pick) (agentproxy.Tar
 
 func (h *agentHop) targetResolver(l *runtimeEnv, cfg gatewayd.TargetCacheConfig) func(agentproxy.Pick) (agentproxy.Target, error) {
 	cfg.StateDir, cfg.ProfileDirs, cfg.Core, cfg.CoreVersion = l.dir, l.profileDirs, daemonCore(l.libexec), Version
-	cfg.LogPath, cfg.CacheGateway = logOrNull(l), true
+	cfg.LogPath, cfg.CacheGateway = logOrNull(l.logPath), true
 	if cfg.GatewayIdle == 0 {
 		cfg.GatewayIdle = idleSubagentHold
 	}

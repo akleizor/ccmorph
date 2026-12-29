@@ -55,7 +55,7 @@ func verbsExtraContains(t *testing.T, got string, want ...string) {
 func TestProbeOptionSelection(t *testing.T) {
 	l := verbsExtraLauncher(t)
 	var selection probeSelection
-	done, code := parseProbeOptions(l.runtimeEnv(), []string{"--prof=first", "--profile", "second", "--model=m", "--declared-only", "--check", "--deadline", "1.5", "--probe-t=0.5", "--model"}, &selection)
+	done, code := (probeCLI{env: l.runtimeEnv()}).parseOptions([]string{"--prof=first", "--profile", "second", "--model=m", "--declared-only", "--check", "--deadline", "1.5", "--probe-t=0.5", "--model"}, &selection)
 	if done || code != 0 || !selection.checkOnly || selection.opts.Deadline != 1.5 || selection.opts.ProbeTimeout != 0.5 ||
 		!slices.Equal(selection.profiles, []string{"first", "second"}) || !slices.Equal(selection.models, []string{"m", "-i"}) {
 		t.Fatalf("parse = (%v, %d, %+v)", done, code, selection)
@@ -332,7 +332,7 @@ func TestDispatchExtraHelpArityAndUnknown(t *testing.T) {
 			verbsExtraContains(t, stderr, tc.stderr)
 		})
 	}
-	if code, handled := dispatchHelpAndArity(l.runtimeEnv(), "router", []string{"dispatch", "--", "--help"}); handled || code != 0 {
+	if code, handled := (cliDispatcher{env: l.runtimeEnv()}).dispatchHelpAndArity("router", []string{"dispatch", "--", "--help"}); handled || code != 0 {
 		t.Fatalf("worker help was intercepted: (%d, %v)", code, handled)
 	}
 }
@@ -389,7 +389,7 @@ func TestDispatchExtraRunArguments(t *testing.T) {
 			var rest []string
 			_, stderr, code := capturePrepareOutput(t, func() int {
 				var rc int
-				account, picker, rest, rc = parseRunVerbArgs(l.runtimeEnv(), tc.args)
+				account, picker, rest, rc = (cliDispatcher{env: l.runtimeEnv()}).parseRunVerbArgs(tc.args)
 				return rc
 			})
 			if code != tc.code || account != tc.account || picker != tc.picker || !slices.Equal(prepareRunVerbClaudeArgs(rest), tc.want) {

@@ -26,14 +26,14 @@ import (
 // add is `ccmorph add [name]`: a sign-in method, its credential, and a saved
 // profile, rolled back whole on any failure.
 func (flow *addWizard) add(args []string) int {
-	name, rc := resolveAddName(flow.env, args)
+	name, rc := flow.resolveAddName(args)
 	if rc != 0 {
 		return rc
 	}
-	if !checkAddTarget(flow.env, name) {
+	if !flow.checkAddTarget(name) {
 		return 1
 	}
-	if rc := addWithSignIn(flow.env, name); rc != 0 {
+	if rc := flow.addWithSignIn(name); rc != 0 {
 		return rc
 	}
 	if active := filepath.Join(flow.env.dir, "active"); !paths.Lexists(active) {
@@ -45,7 +45,8 @@ func (flow *addWizard) add(args []string) int {
 	return 0
 }
 
-func resolveAddName(l *runtimeEnv, args []string) (string, int) {
+func (flow *addWizard) resolveAddName(args []string) (string, int) {
+	l := flow.env
 	name := ""
 	if len(args) > 0 {
 		name = args[0]
@@ -70,7 +71,8 @@ func resolveAddName(l *runtimeEnv, args []string) (string, int) {
 	return name, 0
 }
 
-func checkAddTarget(l *runtimeEnv, name string) bool {
+func (flow *addWizard) checkAddTarget(name string) bool {
+	l := flow.env
 	if l.exists(name) {
 		// A broken conf reads as no type here; existsMsg's default still answers
 		// with config, and readQuiet keeps its own refusal off the screen.
@@ -91,7 +93,8 @@ func checkAddTarget(l *runtimeEnv, name string) bool {
 	return true
 }
 
-func addWithSignIn(l *runtimeEnv, name string) int {
+func (flow *addWizard) addWithSignIn(name string) int {
+	l := flow.env
 	providers, haveBridge := addProvidersIn(l.dir)
 	rows := "sub\tClaude account\tBrowser sign-in to your Claude account\n" +
 		"token\tClaude token\tPaste an sk-ant-oat01- token for scripts/CI\n" +
@@ -107,7 +110,7 @@ func addWithSignIn(l *runtimeEnv, name string) int {
 		// below names the machine's own install step.
 		rows += "\nmore\tMore sign-ins\tNeeds cliproxyapi: " + browserLogins
 	}
-	choice, ok := (&addWizard{env: l}).menu("native", "Sign-in method — "+name, rows, addHelpFooter, signInInputEnded(name), func(v string) (string, string, bool) {
+	choice, ok := flow.menu("native", "Sign-in method — "+name, rows, addHelpFooter, signInInputEnded(name), func(v string) (string, string, bool) {
 		if _, _, ok := methodAction(v, providers, haveBridge); !ok {
 			return "", "not a sign-in method — enter a number from the list or a name", false
 		}
@@ -122,17 +125,17 @@ func addWithSignIn(l *runtimeEnv, name string) int {
 	kind, provider, _ := methodAction(choice, providers, haveBridge) // the menu guaranteed an answer
 	switch kind {
 	case "sub":
-		return (&addWizard{env: l}).addSub(name)
+		return flow.addSub(name)
 	case "token":
-		return (&addWizard{env: l}).addToken(name)
+		return flow.addToken(name)
 	case "apikey":
-		return (&addWizard{env: l}).addAPIKey(name)
+		return flow.addAPIKey(name)
 	case "more":
 		fmt.Println("Browser or device sign-in to " + browserLogins + " needs cliproxyapi.")
 		fmt.Println("Install it: " + adapter.ClipInstallStep() + ", then run: ccmorph add " + name)
 		return 1
 	default:
-		return (&addWizard{env: l}).addProvider(name, provider)
+		return flow.addProvider(name, provider)
 	}
 }
 
@@ -228,7 +231,7 @@ func (flow *addWizard) addProvider(name, provider string) int {
 		os.RemoveAll(filepath.Join(flow.env.dir, "auth", name))
 		return 1
 	}
-	if _, ok := flow.env.profiles.readRaw(name); !ok || !setupProfileDir(flow.env, name, "provider", liveNote) {
+	if _, ok := flow.env.profiles.readRaw(name); !ok || !(profileSetup{env: flow.env}).setupProfileDir(name, "provider", liveNote) {
 		flow.rollback(name)
 		return 1
 	}
@@ -253,7 +256,7 @@ func (flow *addWizard) providerLogin(name, provider string) bool {
 		return false
 	}
 	auth := filepath.Join(flow.env.dir, "auth", name)
-	if driver.UsesAuthDir && !ensureProviderAuthDir(flow.env, name, auth) {
+	if driver.UsesAuthDir && !flow.ensureProviderAuthDir(name, auth) {
 		return false
 	}
 	if driver.VerifyLogin != nil {
@@ -312,7 +315,24 @@ func (flow *addWizard) providerLogin(name, provider string) bool {
 	return true
 }
 
+func signalChild(cmd *exec.Cmd, sig syscall.Signal) {
+	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid {
+		_ = syscall.Kill(-cmd.Process.Pid, sig)
+		return
+	}
+	_ = cmd.Process.Signal(sig)
+}
+
 func runWithForwardedSignals(cmd *exec.Cmd, sigs <-chan os.Signal) error {
+	if sigs == nil {
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		release := handSignInSignals(cmd.Process)
+		err := cmd.Wait()
+		release()
+		return err
+	}
 	select {
 	case <-sigs:
 		return context.Canceled
@@ -336,20 +356,21 @@ func runWithForwardedSignals(cmd *exec.Cmd, sigs <-chan os.Signal) error {
 			return err
 		case s := <-sigs:
 			if sig, ok := s.(syscall.Signal); ok {
-				_ = cmd.Process.Signal(sig)
+				signalChild(cmd, sig)
 			}
 			if timer == nil {
 				timer = time.NewTimer(2 * time.Second)
 				grace = timer.C
 			}
 		case <-grace:
-			_ = cmd.Process.Kill()
+			signalChild(cmd, syscall.SIGKILL)
 			grace = nil
 		}
 	}
 }
 
-func ensureProviderAuthDir(l *runtimeEnv, name, auth string) bool {
+func (flow *addWizard) ensureProviderAuthDir(name, auth string) bool {
+	l := flow.env
 	root := filepath.Join(l.dir, "auth")
 	if paths.IsSymlink(root) {
 		l.err("auth directory root is a symlink, refusing: " + root)
@@ -403,7 +424,7 @@ func (flow *addWizard) login(args []string) int {
 	if f["type"] == "sub" {
 		// The sign-in rewrites the conf's email line, so it takes the profile
 		// context lock config takes for the same write.
-		release, ok := acquireLock(flow.env, name)
+		release, ok := (rmFlow{env: flow.env}).acquireLock(name)
 		if !ok {
 			return 1
 		}
@@ -411,7 +432,7 @@ func (flow *addWizard) login(args []string) int {
 		return flow.subLogin(name, f)
 	}
 	if f["type"] == "apikey" {
-		return loginAPIKey(flow.env, name, f["api_key"])
+		return flow.loginAPIKey(name, f["api_key"])
 	}
 	if f["type"] != "provider" {
 		// Only a token profile is left, and its credential is replaced, not
@@ -428,14 +449,15 @@ func (flow *addWizard) login(args []string) int {
 	return 0
 }
 
-func loginAPIKey(l *runtimeEnv, name, apiKey string) int {
+func (flow *addWizard) loginAPIKey(name, apiKey string) int {
+	l := flow.env
 	// The profile's key is already stored; what was refused is Claude
 	// Code's answer to using it. Record the answer again.
 	if apiKey == "" {
 		l.err("'" + name + "' has no api_key — replace it: ccmorph config " + name)
 		return 1
 	}
-	if !setupProfileDir(l, name, "apikey", liveSilent) {
+	if !(profileSetup{env: l}).setupProfileDir(name, "apikey", liveSilent) {
 		return 1
 	}
 	if err := store.ApproveKey(l.profileDirs, name, apiKey); err != nil {

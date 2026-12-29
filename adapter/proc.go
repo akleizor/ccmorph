@@ -381,7 +381,7 @@ func startShim(o shim.Options, env map[string]string) (*proc, error) {
 	// The stock adapter never enters shim.Main, so closed-day compaction starts
 	// here too; its lock serializes this start against a report's (#513).
 	shim.MoveFlatRowsAsync()
-	p := &proc{done: make(chan struct{}), stop: func() { shutdownServer(srv); _ = ln.Close() }}
+	p := &proc{done: make(chan struct{}), stop: func() { shutdownServer(srv, defaultInstanceShutdownTimeout); _ = ln.Close() }}
 	go func() {
 		defer close(p.done)
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {

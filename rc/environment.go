@@ -174,7 +174,7 @@ type EnvSession struct {
 // StateRoot. A nil Runtime produces an unconfigured session suitable for tests
 // that inject CorePath/Runner directly.
 func NewEnvSession(rt *Runtime) *EnvSession {
-	s := &EnvSession{}
+	s := &EnvSession{Runner: defaultCoreRunner}
 	if rt != nil {
 		s.CorePath = rt.CorePath
 		if rt.StateRoot != nil {

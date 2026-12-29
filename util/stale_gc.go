@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/util/paths"
@@ -37,15 +38,17 @@ import (
 // table cannot read reads as the owner, and a view with no readable mark or a
 // relay name with no readable clock keeps kill alone: the sweep never takes
 // live state on a guess (#189).
+// Refresh scratch dirs belong to a one-shot cliproxyapi run. Reap them after
+// a minute only if owned by this user and no live command names the config.
 // Launch-settings overlays and provider bridge dirs carry
 // credentials, so they go after 12h unless a live process still names them;
 // the process table is read only when something is old, at most once for the
-// view and relay sweeps and once for the overlays' and bridges' scan.
+// view and relay sweeps and once for the scratch and launch artifacts.
 // gcScanLimit bounds the process scan GCStale makes on the launch path, the
 // bound runningAdapter's table read has (GH-467).
 const gcScanLimit = time.Second
 
-// gcProcessScan answers the one scan the overlay and bridge sweep makes.
+// gcProcessScan answers the one command scan for scratch and launch artifacts.
 // Production runs psOutput; a test about the sweep's file handling answers
 // the scan itself, so a ps slower than gcScanLimit under a loaded CI host
 // cannot keep a candidate the test is not about (#1414).
@@ -61,7 +64,7 @@ func GCStale(state, profiles, tmp string, bridgeLive func(lines []string, dir st
 	g.reapSessionFiles(c.ends)
 	g.reapPrivateViews(c.views)
 	g.reapAgentRuns(c.agentRuns)
-	g.reapLaunchArtifacts(c.overlays, c.bridges, bridgeLive)
+	g.reapLaunchArtifacts(c, bridgeLive)
 }
 
 type gcSweep struct {
@@ -136,7 +139,7 @@ func (g *gcSweep) reapLauncherRecord(f, stem string) {
 }
 
 type gcCandidates struct {
-	overlays, bridges, envs, ends, views, agentRuns []string
+	overlays, bridges, envs, ends, views, refreshes, agentRuns []string
 }
 
 func collectGCCandidates(state, profiles, tmp string) gcCandidates {
@@ -156,6 +159,8 @@ func collectGCCandidates(state, profiles, tmp string) gcCandidates {
 			c.ends = append(c.ends, filepath.Join(tmp, n))
 		case strings.HasPrefix(n, "ccmorph-private."):
 			c.views = append(c.views, filepath.Join(tmp, n))
+		case strings.HasPrefix(n, "ccmorph-refresh-"):
+			c.refreshes = append(c.refreshes, filepath.Join(tmp, n))
 		}
 	}
 	// The run dir is read by name, never globbed: a state dir can hold glob
@@ -230,6 +235,15 @@ func (g *gcSweep) reapPrivateViews(views []string) {
 	}
 }
 
+func (g *gcSweep) staleRefreshDir(d string) bool {
+	info, err := os.Lstat(d)
+	if err != nil || !info.IsDir() || g.now.Sub(info.ModTime()) < time.Minute {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Uid == uint32(os.Geteuid())
+}
+
 // An agent proxy's run dir (run/agent-proxy.<launcher pid>, cli/agentproxy.go)
 // holds the trust bundle and the Bash env file; its launcher removes it on
 // the way out, so one a minute old whose launcher is gone was left by a kill.
@@ -244,7 +258,7 @@ func (g *gcSweep) reapAgentRuns(agentRuns []string) {
 	}
 }
 
-func (g *gcSweep) reapLaunchArtifacts(overlays, bridges []string, bridgeLive func([]string, string) bool) {
+func (g *gcSweep) reapLaunchArtifacts(c gcCandidates, bridgeLive func([]string, string) bool) {
 	var live string
 	var liveLines []string
 	scanned, known := false, false
@@ -255,17 +269,28 @@ func (g *gcSweep) reapLaunchArtifacts(overlays, bridges []string, bridgeLive fun
 		}
 		return known
 	}
-	for _, f := range overlays {
+	for _, f := range c.overlays {
 		if paths.IsFile(f) && g.old(f, 12*time.Hour) && scanOnce() && !(live != "" && strings.Contains(live, f)) {
 			_ = os.Remove(f)
 		}
 	}
+	g.reapRefreshDirs(c.refreshes, func(d string) bool {
+		return scanOnce() && !strings.Contains(live, filepath.Join(d, "config.yaml"))
+	})
 	if bridgeLive == nil {
 		bridgeLive = bridgeCommandLive
 	}
-	for _, d := range bridges {
+	for _, d := range c.bridges {
 		// Each driver must recognize its live scratch directory (#1550).
 		if paths.IsDir(d) && g.old(d, 12*time.Hour) && scanOnce() && !bridgeLive(liveLines, d) {
+			_ = os.RemoveAll(d)
+		}
+	}
+}
+
+func (g *gcSweep) reapRefreshDirs(dirs []string, orphaned func(string) bool) {
+	for _, d := range dirs {
+		if g.staleRefreshDir(d) && orphaned(d) {
 			_ = os.RemoveAll(d)
 		}
 	}

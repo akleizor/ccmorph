@@ -83,24 +83,26 @@ func (flow hopFlow) hop(args []string) int {
 		fmt.Println(flow.hopChoicesText(current))
 		return 0
 	}
-	f, code, ok := resolveHopProfile(flow.env, slash, name)
+	f, code, ok := flow.resolveHopProfile(slash, name)
 	if !ok {
 		return code
 	}
 	return switchHopSession(flow, name, current, session, relay, f, table)
 }
 
-func resolveHopProfile(l *runtimeEnv, slash bool, name string) (map[string]string, int, bool) {
+func (flow hopFlow) resolveHopProfile(slash bool, name string) (map[string]string, int, bool) {
+	l := flow.env
+	g := profileGuard{env: l}
 	if !profile.ValidName(name) {
 		if slash {
-			fmt.Println(l.colors.yellow + "ccmorph:" + l.colors.reset + " " + l.badNameMsg(name))
+			fmt.Println(l.colors.yellow + "ccmorph:" + l.colors.reset + " " + g.badNameMsg(name))
 			return nil, 0, false
 		}
 		return nil, l.badName("hop", name), false
 	}
 	if !l.exists(name) {
 		if slash {
-			fmt.Println(l.colors.yellow + "ccmorph:" + l.colors.reset + " " + l.noProfileMsg(name))
+			fmt.Println(l.colors.yellow + "ccmorph:" + l.colors.reset + " " + g.noProfileMsg(name))
 			return nil, 0, false
 		}
 		l.noProfile(name)
@@ -155,7 +157,7 @@ func switchHopSession(l hopFlow, name, current, session, relay string, f map[str
 	}
 	signal := "profile=" + name + "\nsession=" + session
 	if model, effort, ok := l.env.history().modelState(session); ok {
-		if modelKnown(l.env, name, model) != 1 {
+		if (routeInspector{env: l.env}).modelKnown(name, model) != 1 {
 			signal += "\nmodel=" + model
 		} else {
 			fmt.Printf("%sccmorph:%s %s%s%s is not served by %s%s%s; using its default model.\n",
@@ -348,12 +350,12 @@ func (flow hopFlow) hopChoicesText(current string) string {
 
 // configDirProfile is the profile a CLAUDE_CONFIG_DIR inside the profile store
 // spells: the dir's base name, "" when it points anywhere else or is unset.
-func configDirProfile(flow *runtimeEnv) string {
+func configDirProfile(profileDirs string) string {
 	cfg := os.Getenv("CLAUDE_CONFIG_DIR")
 	if cfg == "" {
 		return ""
 	}
-	parent, dirs := paths.Resolve(filepath.Dir(cfg)), paths.Resolve(flow.profileDirs)
+	parent, dirs := paths.Resolve(filepath.Dir(cfg)), paths.Resolve(profileDirs)
 	if parent != "" && parent == dirs {
 		return filepath.Base(cfg)
 	}

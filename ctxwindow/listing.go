@@ -413,7 +413,7 @@ func (c *Cache) sourceTable(ctx context.Context, source obj, timeout time.Durati
 	if raw, ok := source["name"]; ok {
 		name = pyStr(raw)
 	}
-	down := filepath.Join(StateDir(), "cache", "window-source-"+name+".unreachable")
+	down := filepath.Join(paths.ProfileRoot(), "cache", "window-source-"+name+".unreachable")
 	table := map[string][2]int64{}
 	c.tables[u] = table
 	if c.launch {

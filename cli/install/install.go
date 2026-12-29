@@ -79,6 +79,8 @@ func installMainWith(args []string, version string, stdin io.Reader, stdout, std
 		stdout:              stdout,
 		stderr:              stderr,
 		interactiveOverride: interactive,
+		terminalCheck:       installIsTerminal,
+		chmodExecutable:     installAddExecutable,
 	}
 	return r.run()
 }
@@ -481,5 +483,6 @@ func (r *installRun) hintContext() installHintContext {
 		shell:      os.Getenv("SHELL"),
 		pathEnv:    os.Getenv("PATH"),
 		zdotdir:    os.Getenv("ZDOTDIR"),
+		readFile:   os.ReadFile,
 	}
 }

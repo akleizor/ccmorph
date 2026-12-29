@@ -67,15 +67,18 @@ type Instance struct {
 	extras        map[string]string
 	logf          func(format string, args ...any)
 
-	shimProc    *proc
-	translation instanceTranslator
+	shimProc        *proc
+	translation     instanceTranslator
+	shutdownTimeout time.Duration
 }
 
 type instanceTranslator struct {
+	prober      *prober
 	renderBase  string
 	renderProxy string
 	handler     *translator.Handler
 	server      *http.Server
+	serveDone   chan struct{}
 	listener    net.Listener
 	port        int
 	paidStop    func()
@@ -99,13 +102,16 @@ func newRouteMap(profileName, routeIdentity, upstream, key string, usable []Row,
 	return route
 }
 
-var instanceShutdownTimeout = 5 * time.Second
+const defaultInstanceShutdownTimeout = 5 * time.Second
 
-func shutdownServer(srv *http.Server) {
+func shutdownServer(srv *http.Server, timeout time.Duration) {
 	if srv == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), instanceShutdownTimeout)
+	if timeout <= 0 {
+		timeout = defaultInstanceShutdownTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		_ = srv.Close()
@@ -113,6 +119,19 @@ func shutdownServer(srv *http.Server) {
 }
 
 func (inst *Instance) bringUpTranslator(env map[string]string, budget *budget.TicketBudget) error {
+	inst.mu.Lock()
+	err := inst.startTranslatorLocked(env, budget)
+	inst.mu.Unlock()
+	if err != nil {
+		inst.Close()
+	}
+	return err
+}
+
+func (inst *Instance) startTranslatorLocked(env map[string]string, budget *budget.TicketBudget) error {
+	if inst.closed.Load() {
+		return errors.New("adapter instance closed during startup")
+	}
 	if budget != nil {
 		base, stop, err := startPaidForwarderOwned(inst.upstream, inst.upstreamProxy, inst.key, env, budget)
 		if err != nil {
@@ -125,7 +144,6 @@ func (inst *Instance) bringUpTranslator(env map[string]string, budget *budget.Ti
 	}
 	trLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		inst.Close()
 		return fmt.Errorf("translator listen: %w", err)
 	}
 	inst.translation.listener = trLn
@@ -133,14 +151,19 @@ func (inst *Instance) bringUpTranslator(env map[string]string, budget *budget.Ti
 	cfg := renderConfig(inst.rows, inst.key, inst.translation.port, inst.translation.renderBase, inst.translation.renderProxy, environWith(inst.extras))
 	tr, err := translator.NewHandler(cfg)
 	if err != nil {
-		inst.Close()
 		return fmt.Errorf("translator init: %w", err)
 	}
 	inst.translation.handler = tr
 	trSrv := &http.Server{Handler: tr, ReadHeaderTimeout: 10 * time.Second}
 	inst.translation.server = trSrv
+	done := make(chan struct{})
+	inst.translation.serveDone = done
 	go func() {
-		if err := trSrv.Serve(trLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		err := func() error {
+			defer close(done)
+			return trSrv.Serve(trLn)
+		}()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			if inst.logf != nil {
 				inst.logf("translator serve failed for profile %s: %v", inst.Profile, err)
 			}
@@ -150,19 +173,19 @@ func (inst *Instance) bringUpTranslator(env map[string]string, budget *budget.Ti
 	return nil
 }
 
-func classifyInProcess(ctx context.Context, upstream, key, cacheFile, required, proxy string, timeout time.Duration) ([]Row, error) {
+func (p *prober) classifyInProcess(ctx context.Context, upstream, key, cacheFile, required, proxy string, timeout time.Duration) ([]Row, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return classifyInProcessContext(ctx, upstream, key, cacheFile, required, proxy, nil)
+	return p.classifyInProcessContext(ctx, upstream, key, cacheFile, required, proxy, nil)
 }
 
-func classifyInProcessContext(ctx context.Context, upstream, key, cacheFile, required, proxy string, listing []any) ([]Row, error) {
+func (p *prober) classifyInProcessContext(ctx context.Context, upstream, key, cacheFile, required, proxy string, listing []any) ([]Row, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	ctx = withProbeVia(ctx, netroute.Parse(proxy))
 	var fallback error
-	return classifyContext(ctx, upstream, key, cacheFile, required, true, listing, &fallback)
+	return p.classifyContext(ctx, upstream, key, cacheFile, required, true, listing, &fallback)
 }
 
 func classifyRefusal(profileName, required string, budget *budget.TicketBudget, err error) error {
@@ -269,10 +292,13 @@ func prepareRouteSpec(profileName, model string, env map[string]string, pdirs st
 // StartInstance classifies opts.Profile and starts its shim (and in-process
 // translator when translation is needed) inside the current process.
 func StartInstance(opts InstanceOptions) (*Instance, error) {
-	return startInstance(context.Background(), opts)
+	return startInstance(context.Background(), opts, defaultProber())
 }
 
-func startInstance(ctx context.Context, opts InstanceOptions) (*Instance, error) {
+// startInstance classifies on the given prober: StartInstance hands in the
+// real probes; a test hands in one standing a gateway in their place, and the
+// same prober stays on the Instance for ensureModel.
+func startInstance(ctx context.Context, opts InstanceOptions, p *prober) (*Instance, error) {
 	if opts.Logf == nil {
 		opts.Logf = func(string, ...any) {}
 	}
@@ -298,7 +324,7 @@ func startInstance(ctx context.Context, opts InstanceOptions) (*Instance, error)
 	modelMap, required, key, upstream, upstreamProxy := spec.modelMap, spec.required, spec.key, spec.upstream, spec.upstreamProxy
 	extras, routeIdentity, cacheFile := spec.extras, spec.routeIdentity, spec.cacheFile
 
-	rows, err := classifyInProcess(ctx, upstream, key, cacheFile, required, upstreamProxy, selectTimeout)
+	rows, err := p.classifyInProcess(ctx, upstream, key, cacheFile, required, upstreamProxy, selectTimeout)
 	if err != nil {
 		return nil, classifyRefusal(opts.Profile, required, opts.Budget, err)
 	}
@@ -315,7 +341,7 @@ func startInstance(ctx context.Context, opts InstanceOptions) (*Instance, error)
 		upstream:      upstream,
 		key:           key,
 		upstreamProxy: upstreamProxy,
-		translation:   instanceTranslator{renderBase: upstream, renderProxy: upstreamProxy},
+		translation:   instanceTranslator{renderBase: upstream, renderProxy: upstreamProxy, prober: p},
 		cacheFile:     cacheFile,
 		extras:        extras,
 		logf:          opts.Logf,
@@ -387,7 +413,10 @@ func (inst *Instance) startInstanceShim(shimOpts shim.Options, senv map[string]s
 	shim.MoveFlatRowsAsync()
 	inst.Port = ln.Addr().(*net.TCPAddr).Port
 	p := &proc{done: make(chan struct{}), stop: func() {
-		shutdownServer(srv)
+		inst.mu.Lock()
+		timeout := inst.shutdownTimeout
+		inst.mu.Unlock()
+		shutdownServer(srv, timeout)
 		_ = ln.Close()
 		if c, ok := srv.Handler.(interface{ CloseIdleConnections() }); ok {
 			c.CloseIdleConnections()
@@ -433,13 +462,14 @@ func (inst *Instance) ensureModel(ctx context.Context, model string) error {
 	inst.mu.Lock()
 	tr := inst.translation.handler
 	upstream, key, proxy, cacheFile := inst.upstream, inst.key, inst.upstreamProxy, inst.cacheFile
+	p := inst.translation.prober
 	inst.mu.Unlock()
 	if tr == nil {
 		return errors.New("adapter instance closed")
 	}
 
 	ctx = withProbeVia(ctx, netroute.Parse(proxy))
-	listing, advertised, err := inventoryListing(ctx, upstream, key, nil)
+	listing, advertised, err := p.inventory(ctx, upstream, key, nil)
 	if err != nil {
 		return err
 	}
@@ -447,7 +477,7 @@ func (inst *Instance) ensureModel(ctx context.Context, model string) error {
 		return fmt.Errorf("model %s is not advertised by this gateway", shim.PyRepr(model))
 	}
 
-	rows, err := classifyInProcessContext(ctx, upstream, key, cacheFile, model, proxy, listing)
+	rows, err := p.classifyInProcessContext(ctx, upstream, key, cacheFile, model, proxy, listing)
 	if err != nil {
 		return err
 	}
@@ -485,6 +515,8 @@ func (inst *Instance) Close() {
 	inst.mu.Lock()
 	p := inst.shimProc
 	trSrv := inst.translation.server
+	serveDone := inst.translation.serveDone
+	timeout := inst.shutdownTimeout
 	trLn := inst.translation.listener
 	tr := inst.translation.handler
 	paidStop := inst.translation.paidStop
@@ -494,10 +526,13 @@ func (inst *Instance) Close() {
 		stopProcesses(p)
 	}
 	if trSrv != nil {
-		shutdownServer(trSrv)
+		shutdownServer(trSrv, timeout)
 	}
 	if trLn != nil {
 		_ = trLn.Close()
+	}
+	if serveDone != nil {
+		<-serveDone
 	}
 	if tr != nil {
 		tr.Close()
@@ -531,7 +566,7 @@ func (run *adapterRun) serveInProcess(a *cliArgs, spec inProcessSpec) int {
 		upstream:      spec.upstream,
 		key:           spec.key,
 		upstreamProxy: spec.upstreamProxy,
-		translation:   instanceTranslator{renderBase: spec.upstream, renderProxy: spec.upstreamProxy},
+		translation:   instanceTranslator{renderBase: spec.upstream, renderProxy: spec.upstreamProxy, prober: defaultProber()},
 		cacheFile:     cachePath(activeProfileDirs(), spec.upstream),
 		extras:        spec.extras,
 		logf:          logf,

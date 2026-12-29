@@ -24,7 +24,7 @@ func (flow *doctorRunner) check(args []string) int {
 		return 2
 	}
 	if !profile.ValidName(name) || !flow.env.exists(name) {
-		flow.env.err(flow.env.noProfileMsg(name))
+		flow.env.err(profileGuard{env: flow.env}.noProfileMsg(name))
 		return 2
 	}
 	typ, env, err := util.ProfileEnv(flow.env.dir, flow.env.profileDirs, name, func(string) {})
@@ -75,7 +75,7 @@ func (flow *doctorRunner) check(args []string) int {
 		flow.env.err("profile '" + name + "' has type '" + typ + "', which check cannot ask")
 		return 2
 	}
-	return printCheckResult(flow.env, name, model, asJSON, r)
+	return flow.printCheckResult(name, model, asJSON, r)
 }
 
 func parseCheckArgs(args []string) (asJSON bool, name, model string, ok bool) {
@@ -93,10 +93,10 @@ func parseCheckArgs(args []string) (asJSON bool, name, model string, ok bool) {
 	return asJSON, words[0], words[1], true
 }
 
-func printCheckResult(l *runtimeEnv, name, model string, asJSON bool, r adapter.CheckResult) int {
+func (flow *doctorRunner) printCheckResult(name, model string, asJSON bool, r adapter.CheckResult) int {
 	if asJSON {
 		if err := json.NewEncoder(os.Stdout).Encode(r); err != nil {
-			l.err(err.Error())
+			flow.env.err(err.Error())
 			return 1
 		}
 	} else {

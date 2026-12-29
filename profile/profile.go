@@ -160,9 +160,8 @@ func nameShape(s string) bool {
 }
 
 // ValidProfileName is the one gate for a profile name: [A-Za-z0-9_]+, at most
-// MaxNameLen bytes, never a reserved name in any case. Both names the packages
-// publish — ValidName here and ctxwindow.ValidProfileName — call it (#638), so
-// the shape the launcher writes and the shape the core reads cannot drift.
+// MaxNameLen bytes, never a reserved name in any case. The launcher and core
+// readers use this gate so their accepted names cannot drift (#638).
 func ValidProfileName(s string) bool {
 	return len(s) <= MaxNameLen && nameShape(s)
 }

@@ -27,7 +27,7 @@ func stateConfExists(name string) bool {
 	if !profile.OwnStateName(name) {
 		return false
 	}
-	fi, err := os.Lstat(filepath.Join(StateDir(), name+".conf"))
+	fi, err := os.Lstat(filepath.Join(paths.ProfileRoot(), name+".conf"))
 	return err == nil && !fi.IsDir()
 }
 

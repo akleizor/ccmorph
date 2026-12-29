@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // reportWidth is the report's terminal-cell budget.
@@ -229,7 +231,7 @@ func (result Run) finishCheckOnly(sized map[string]int, unknown bool, stdout, er
 func (result Run) Finish(sigctx context.Context, checkOnly bool, stdout, errw io.Writer) int {
 	tried, notes := result.Profiles, result.Notes
 	if len(tried) == 0 {
-		if len(confScan(StateDir())) == 0 {
+		if len(confScan(paths.ProfileRoot())) == 0 {
 			fmt.Fprintln(errw, NoProfilesMsg)
 		} else {
 			fmt.Fprintln(errw, "Nothing to probe.")

@@ -248,19 +248,21 @@ func TestClassifyDeduplicatesDuplicateListingModels(t *testing.T) {
 	}
 }
 
-// classify returns every model's row, probing the ones never seen on this
-// endpoint. A selected-model launch takes the cached fast path before touching
-// inventory or the lock. The whole load-probe-write is serialized on a per-cache
-// lock, which is an optimisation and never a precondition: if it cannot be
-// opened the work is done unlocked, because losing the launch costs the session.
-func withProbeHooks(ctx context.Context, h probeHooks) context.Context {
-	return context.WithValue(ctx, probeHooksKey{}, h)
-}
-
+// classify returns every model's row with the real probes, hitting the ones
+// never seen on this endpoint. A selected-model launch takes the cached fast
+// path before touching inventory or the lock. The whole load-probe-write is
+// serialized on a per-cache lock, which is an optimisation and never a
+// precondition: if it cannot be opened the work is done unlocked, because
+// losing the launch costs the session. classifyWith is the same pass on a
+// prober whose probes a test has stood in for.
 func classify(base, key, cache, required string, auto bool) ([]Row, error) {
 	return classifyCtx(context.Background(), base, key, cache, required, auto)
 }
 
 func classifyCtx(ctx context.Context, base, key, cache, required string, auto bool) ([]Row, error) {
 	return classifyContext(ctx, base, key, cache, required, auto, nil, &classifyFallback)
+}
+
+func (p *prober) classifyWith(ctx context.Context, base, key, cache, required string, auto bool) ([]Row, error) {
+	return p.classifyContext(ctx, base, key, cache, required, auto, nil, &classifyFallback)
 }

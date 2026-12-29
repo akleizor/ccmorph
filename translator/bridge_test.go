@@ -5,8 +5,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -130,5 +133,81 @@ func TestBridgeThrottlesUnlistedModelRefresh(t *testing.T) {
 	}
 	if got := listCalls.Load(); got != 2 {
 		t.Fatalf("GET /v1/models called %d times after TTL, want 2", got)
+	}
+}
+
+// Liveness is held through an inherited pipe fd instead of kill(pid, 0): a
+// killed descendant turns into a zombie that still answers signal 0 on Linux
+// until init reaps it, but a zombie has already released its file
+// descriptors, so EOF on the read end proves the whole group is gone without
+// the test having to reap reparented processes it must not own.
+func TestStopBridgeProcessStopsProcessGroup(t *testing.T) {
+	// Each script raises its defenses and spawns its descendant, then writes
+	// 'r' to fd 3; stopping before that handshake races the exec and would
+	// pass without any descendant ever existing.
+	for _, tc := range []struct{ name, script string }{
+		{"child and grandchild exit on group TERM", `sleep 30 & printf r >&3; wait`},
+		{"child ignores TERM, group is killed", `trap "" TERM; sleep 30 & printf r >&3; wait`},
+		{"grandchild ignores TERM after child exits", `sh -c 'trap "" TERM; printf r >&3; sleep 30' & wait`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			cmd := exec.Command("/bin/sh", "-c", tc.script)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			cmd.ExtraFiles = []*os.File{w} // fd 3, held by the child and every descendant
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			w.Close()
+			t.Cleanup(func() { // no descendant outlives the test on any failure path
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			})
+			ready := make(chan error, 1)
+			go func() {
+				buf := make([]byte, 1)
+				n, err := r.Read(buf)
+				if err == nil && (n != 1 || buf[0] != 'r') {
+					err = fmt.Errorf("liveness pipe read %d bytes %q", n, buf)
+				}
+				ready <- err
+			}()
+			select {
+			case err := <-ready:
+				if err != nil {
+					t.Fatalf("group never reported ready: %v", err)
+				}
+			case <-time.After(bridgeStopGrace):
+				t.Fatal("group never reported ready")
+			}
+			died := make(chan struct{})
+			go func() { _ = cmd.Wait(); close(died) }()
+
+			stopBridgeProcess(cmd, died)
+
+			// The direct child must be reaped through died, never left a
+			// zombie, and stopBridgeProcess must have returned by now.
+			select {
+			case <-died:
+			default:
+				t.Fatal("direct child not reaped when stopBridgeProcess returned")
+			}
+			released := make(chan error, 1)
+			go func() {
+				_, err := io.Copy(io.Discard, r)
+				released <- err
+			}()
+			select {
+			case err := <-released:
+				if err != nil {
+					t.Fatalf("read group liveness pipe: %v", err)
+				}
+			case <-time.After(2 * bridgeStopGrace):
+				t.Fatal("a process in the bridge group outlived stopBridgeProcess")
+			}
+		})
 	}
 }

@@ -17,23 +17,28 @@ import (
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
+// settingEditor owns `get` / `set` profile-setting flows.
+type settingEditor struct{ env *runtimeEnv }
+
 // getSet is `ccmorph get [profile] [model|effort|base_url|api_key|--json]` and `ccmorph set [profile]
 // [model|effort] [value]`. A missing profile, key or value opens its chooser.
 func (flow *configFlow) getSet(verb string, args []string) int {
 	if verb == "get" && len(args) > 2 {
-		return extraArg(flow.env, verb, args[2])
+		return (profileGuard{env: flow.env}).extraArg(verb, args[2])
 	}
 	if verb == "set" && len(args) > 3 {
-		return extraArg(flow.env, verb, args[3])
+		return (profileGuard{env: flow.env}).extraArg(verb, args[3])
 	}
-	name, args, ok := resolveSettingProfile(flow.env, verb, args)
+	ed := settingEditor{env: flow.env}
+	name, args, ok := ed.resolveSettingProfile(verb, args)
 	if !ok {
 		return 1
 	}
-	return chooseSetting(flow.env, verb, name, args)
+	return ed.chooseSetting(verb, name, args)
 }
 
-func resolveSettingProfile(l *runtimeEnv, verb string, args []string) (string, []string, bool) {
+func (ed settingEditor) resolveSettingProfile(verb string, args []string) (string, []string, bool) {
+	l := ed.env
 	// --json is a flag wherever it stands, so a leading one moves behind the
 	// profile slot before any word is read as a profile (#788).
 	jsonFirst := false
@@ -73,13 +78,13 @@ func resolveSettingProfile(l *runtimeEnv, verb string, args []string) (string, [
 	return name, args, true
 }
 
-func chooseSetting(l *runtimeEnv, verb, name string, args []string) int {
+func (ed settingEditor) chooseSetting(verb, name string, args []string) int {
 	key := ""
 	if len(args) > 1 {
 		key = args[1]
 	}
 	if needsSettingValue(verb, key, args) {
-		v, done, rc := pickSettingValue(l, name, key)
+		v, done, rc := ed.pickSettingValue(name, key)
 		if done {
 			return rc
 		}
@@ -94,21 +99,22 @@ func chooseSetting(l *runtimeEnv, verb, name string, args []string) int {
 		key = k
 		args = []string{name, key}
 		if verb == "set" {
-			v, done, rc := pickSettingValue(l, name, key)
+			v, done, rc := ed.pickSettingValue(name, key)
 			if done {
 				return rc
 			}
 			args = append(args, v)
 		}
 	}
-	return applySetting(l, verb, name, key, args)
+	return ed.applySetting(verb, name, key, args)
 }
 
 func needsSettingValue(verb, key string, args []string) bool {
 	return verb == "set" && (key == "model" || key == "effort") && (len(args) == 2 || (len(args) > 2 && interactive(args[2])))
 }
 
-func pickSettingValue(l *runtimeEnv, name, key string) (value string, done bool, rc int) {
+func (ed settingEditor) pickSettingValue(name, key string) (value string, done bool, rc int) {
+	l := ed.env
 	var ok bool
 	if key == "model" {
 		value, ok = (&configFlow{env: l}).pickModelDefault(name)
@@ -125,14 +131,15 @@ func pickSettingValue(l *runtimeEnv, name, key string) (value string, done bool,
 	return value, false, 0
 }
 
-func applySetting(l *runtimeEnv, verb, name, key string, args []string) int {
+func (ed settingEditor) applySetting(verb, name, key string, args []string) int {
+	l := ed.env
 	// get is the one public read of a profile, so scripts never parse its .conf;
 	// --json adds the tier map ({alias: model}) a launch resolves.
 	if verb == "get" && key == "api_key" {
 		return (&verbCLI{env: l}).revealCredential("get", name)
 	}
 	if verb == "get" && (key == "base_url" || key == "--json") {
-		return getProfileDetails(l, name, key)
+		return ed.getProfileDetails(name, key)
 	}
 	if key != "model" && key != "effort" && key != "monthly_budget_usd" {
 		if strings.EqualFold(key, "reasoning") {
@@ -144,18 +151,19 @@ func applySetting(l *runtimeEnv, verb, name, key string, args []string) int {
 		return 2
 	}
 	if verb == "get" {
-		return getProfileSetting(l, name, key, args)
+		return ed.getProfileSetting(name, key, args)
 	}
-	return setProfileSetting(l, name, key, args)
+	return ed.setProfileSetting(name, key, args)
 }
 
-func getProfileDetails(l *runtimeEnv, name, key string) int {
+func (ed settingEditor) getProfileDetails(name, key string) int {
+	l := ed.env
 	f, ok := l.profiles.readRaw(name)
 	if !ok {
 		return 1
 	}
 	if key == "--json" {
-		printProfileJSON(l, name, f)
+		ed.printProfileJSON(name, f)
 		return 0
 	}
 	if f["base_url"] == "" {
@@ -166,7 +174,8 @@ func getProfileDetails(l *runtimeEnv, name, key string) int {
 	return 0
 }
 
-func printProfileJSON(l *runtimeEnv, name string, f map[string]string) {
+func (ed settingEditor) printProfileJSON(name string, f map[string]string) {
+	l := ed.env
 	// The object carries the profile's configuration, never its
 	// credential: a key or token here is one paste away from an issue,
 	// a CI log or shell history (#1281). Deliberate reveal is
@@ -210,7 +219,8 @@ func printProfileJSON(l *runtimeEnv, name string, f map[string]string) {
 	fmt.Println(string(b))
 }
 
-func getProfileSetting(l *runtimeEnv, name, key string, args []string) int {
+func (ed settingEditor) getProfileSetting(name, key string, args []string) int {
+	l := ed.env
 	if len(args) != 2 {
 		l.err("usage: " + usageLine("get"))
 		return 2
@@ -247,19 +257,20 @@ func getProfileSetting(l *runtimeEnv, name, key string, args []string) int {
 	return 0
 }
 
-func setProfileSetting(l *runtimeEnv, name, key string, args []string) int {
+func (ed settingEditor) setProfileSetting(name, key string, args []string) int {
+	l := ed.env
 	if len(args) != 3 || args[2] == "" {
 		l.err("usage: " + usageLine("set"))
 		return 2
 	}
-	release, ok := acquireLock(l, name)
+	release, ok := (rmFlow{env: l}).acquireLock(name)
 	if !ok {
 		return 1
 	}
 	defer release()
 	value := args[2]
 	clearBudget := key == "monthly_budget_usd" && (value == "0" || strings.EqualFold(value, "none") || strings.EqualFold(value, "off"))
-	if !validateSettingSave(l, name, key, value, clearBudget) {
+	if !ed.validateSettingSave(name, key, value, clearBudget) {
 		return 1
 	}
 	// unchecked is a save no listing vouched for, in the sentence that says so
@@ -267,7 +278,7 @@ func setProfileSetting(l *runtimeEnv, name, key string, args []string) int {
 	// for (the saved model kept, a native route, no key to ask with).
 	unchecked := ""
 	if key == "model" {
-		unchecked, ok = checkSettingModel(l, name, value)
+		unchecked, ok = ed.checkSettingModel(name, value)
 		if !ok {
 			return 1
 		}
@@ -288,11 +299,12 @@ func setProfileSetting(l *runtimeEnv, name, key string, args []string) int {
 	if _, rc := l.profiles.runStore(set, os.Stderr); rc != 0 {
 		return 1
 	}
-	printSettingSaved(l, name, key, value, unchecked, clearBudget)
+	ed.printSettingSaved(name, key, value, unchecked, clearBudget)
 	return 0
 }
 
-func validateSettingSave(l *runtimeEnv, name, key, value string, clearBudget bool) bool {
+func (ed settingEditor) validateSettingSave(name, key, value string, clearBudget bool) bool {
+	l := ed.env
 	// A set is judged on the conf it will leave behind: overwriting the one
 	// value the file refuses is the repair, and every other refusal still
 	// stands (GH-839).
@@ -314,7 +326,8 @@ func validateSettingSave(l *runtimeEnv, name, key, value string, clearBudget boo
 	return true
 }
 
-func checkSettingModel(l *runtimeEnv, name, value string) (unchecked string, ok bool) {
+func (ed settingEditor) checkSettingModel(name, value string) (unchecked string, ok bool) {
+	l := ed.env
 	// A gateway that answers its listing knows what it serves: an id it does
 	// not serve is saved only when the person confirms it, because the
 	// alternative is a session that fails at its first message (#267). A
@@ -346,7 +359,8 @@ func checkSettingModel(l *runtimeEnv, name, value string) (unchecked string, ok 
 	return unchecked, true
 }
 
-func printSettingSaved(l *runtimeEnv, name, key, value, unchecked string, clearBudget bool) {
+func (ed settingEditor) printSettingSaved(name, key, value, unchecked string, clearBudget bool) {
+	l := ed.env
 	// stdout carries the value alone on its own line, for a script to capture.
 	// On the terminal the Saved sentence goes to, that line is an echo: a full
 	// terminal folds it into the sentence, as every picker folds its answer
@@ -383,11 +397,14 @@ func printSettingSaved(l *runtimeEnv, name, key, value, unchecked string, clearB
 	}
 }
 
+// configEditor owns `ccmorph config` connection and defaults edits.
+type configEditor struct{ env *runtimeEnv }
+
 // config is `ccmorph config [profile]`: endpoint, credential and defaults in one
 // save. A terminal chooses a section; piped input keeps the full sequence.
 func (flow *configFlow) config(args []string) int {
 	if len(args) > 1 {
-		return extraArg(flow.env, "config", args[1])
+		return (profileGuard{env: flow.env}).extraArg("config", args[1])
 	}
 	name := ""
 	if len(args) == 1 {
@@ -396,7 +413,7 @@ func (flow *configFlow) config(args []string) int {
 	if !flow.requireProfile(&name, "config") {
 		return 1
 	}
-	release, ok := acquireLock(flow.env, name)
+	release, ok := (rmFlow{env: flow.env}).acquireLock(name)
 	if !ok {
 		return 1
 	}
@@ -424,17 +441,19 @@ func (flow *configFlow) config(args []string) int {
 	if rc != 0 {
 		return 1
 	}
-	if !editConfigConnection(flow.env, name, typ, f, &connection) {
+	ed := configEditor{env: flow.env}
+	if !ed.editConfigConnection(name, typ, f, &connection) {
 		return 1
 	}
 	if err := profile.Validate(name, f); err != nil {
 		flow.env.err(err.Error())
 		return 1
 	}
-	return saveProfileConfig(flow.env, name, typ, model, effort, snapshot, connection)
+	return ed.saveProfileConfig(name, typ, model, effort, snapshot, connection)
 }
 
-func saveProfileConfig(l *runtimeEnv, name, typ, model, effort, snapshot string, connection configConnection) int {
+func (ed configEditor) saveProfileConfig(name, typ, model, effort, snapshot string, connection configConnection) int {
+	l := ed.env
 	section, endpoint, credential := connection.section, connection.endpoint, connection.credential
 	var ok bool
 	// Only a model the person answered, even the same id, is saved as theirs:
@@ -479,7 +498,7 @@ type configConnection struct {
 	credentialChanged             bool
 }
 
-func editConfigConnection(l *runtimeEnv, name, typ string, f map[string]string, connection *configConnection) bool {
+func (ed configEditor) editConfigConnection(name, typ string, f map[string]string, connection *configConnection) bool {
 	section := "all"
 	if isTTY(0) {
 		section = "defaults"
@@ -500,13 +519,13 @@ func editConfigConnection(l *runtimeEnv, name, typ string, f map[string]string, 
 	connection.section = section
 	var ok bool
 	if section != "defaults" && typ == "apikey" {
-		connection.endpoint, ok = configureEndpoint(l, name, connection.endpoint, f)
+		connection.endpoint, ok = ed.configureEndpoint(name, connection.endpoint, f)
 		if !ok {
 			return false
 		}
 	}
 	if section != "defaults" && (typ == "apikey" || typ == "token") {
-		connection.credential, connection.credentialChanged, ok = configureCredential(l, section, typ, connection.credential, f)
+		connection.credential, connection.credentialChanged, ok = ed.configureCredential(section, typ, connection.credential, f)
 		if !ok {
 			return false
 		}
@@ -514,7 +533,8 @@ func editConfigConnection(l *runtimeEnv, name, typ string, f map[string]string, 
 	return true
 }
 
-func configureEndpoint(l *runtimeEnv, name, endpoint string, f map[string]string) (string, bool) {
+func (ed configEditor) configureEndpoint(name, endpoint string, f map[string]string) (string, bool) {
+	l := ed.env
 	shown, _ := gatewayd.NativeBase(endpoint)
 	// The keep-current echo is a rendering, not the stored value: the
 	// masked line is shown and the answered line folds to a masked
@@ -537,7 +557,8 @@ func configureEndpoint(l *runtimeEnv, name, endpoint string, f map[string]string
 	return endpoint, true
 }
 
-func configureCredential(l *runtimeEnv, section, typ, credential string, f map[string]string) (string, bool, bool) {
+func (ed configEditor) configureCredential(section, typ, credential string, f map[string]string) (string, bool, bool) {
+	l := ed.env
 	credentialChanged := false
 	replace := section == "connection"
 	if !replace {

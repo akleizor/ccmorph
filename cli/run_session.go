@@ -290,11 +290,12 @@ func (flow sessionHistory) carrySession(id, dst string) bool {
 	return flow.carrySessionFor(id, dst, true)
 }
 
-// sanitizeForeignThinkingFor reports whether resuming a transcript onto profile
-// name should strip synthetic "agy-thought" thinking signatures: true for every
-// target except provider=agy itself (including other type=provider profiles).
-func sanitizeForeignThinkingFor(env *runtimeEnv, name string, isProvider bool) bool {
-	return !isProvider || !bridge.BridgeDriverForConf(env.conf(name)).OwnsPlaceholderThinking
+// sanitizeForeignThinkingFor reports whether resuming a transcript onto a
+// profile should strip synthetic "agy-thought" thinking signatures: true for
+// every target except provider=agy itself (including other type=provider
+// profiles).
+func sanitizeForeignThinkingFor(confPath string, isProvider bool) bool {
+	return !isProvider || !bridge.BridgeDriverForConf(confPath).OwnsPlaceholderThinking
 }
 
 // carrySessionFor carries session <id> into dst. When sanitizeForeignThinking

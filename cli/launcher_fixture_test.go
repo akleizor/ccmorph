@@ -85,7 +85,7 @@ func (c *testContext) contextEnv(name string, penv []string, explicit, defaultMo
 }
 
 func (s *sessionState) settingsArgv(verb, name string, rest ...string) []string {
-	return settingsArgv(s.env, s.routes.providerSnapshot().usageHook, verb, name, rest...)
+	return (profileSetup{env: s.env}).settingsArgv(s.routes.providerSnapshot().usageHook, verb, name, rest...)
 }
 
 func (l *launcher) conf(name string) string { return l.runtimeEnv().conf(name) }
@@ -118,7 +118,9 @@ func (l *launcher) hasClaudeSubcommand(args []string) bool {
 	return l.runtimeEnv().claudeArgs.hasClaudeSubcommand(args)
 }
 
-func (s *sessionState) keyApproval(name, key string) bool { return keyApproval(s.env, name, key) }
+func (s *sessionState) keyApproval(name, key string) bool {
+	return (profileSetup{env: s.env}).keyApproval(name, key)
+}
 
 func (l *launcher) stopHelpers() { l.runner().stopHelpers() }
 
@@ -143,7 +145,7 @@ func (l *launcher) configStoreQ(verb, name, key string) (string, int) {
 }
 
 func (s *sessionState) usageHookFor(name, typ, usageRoute string) string {
-	return usageHookFor(s.env, name, typ, usageRoute)
+	return (routeInspector{env: s.env}).usageHookFor(name, typ, usageRoute)
 }
 
 func (s *sessionState) prepare(name, cmd string) bool {
@@ -153,13 +155,13 @@ func (s *sessionState) prepare(name, cmd string) bool {
 func (l *launcher) dispatch(args []string) int { return l.controller().dispatch(args) }
 
 func (l *launcher) secureDirs(allowInvalidActive bool) bool {
-	return secureDirs(l.runtimeEnv(), allowInvalidActive)
+	return (cliDispatcher{env: l.runtimeEnv()}).secureDirs(allowInvalidActive)
 }
 
 func (s *sessionState) modelWindow(name, model string) ctxwindow.Record {
-	return modelWindow(s.env, name, model)
+	return (windowReader{env: s.env}).modelWindow(name, model)
 }
 
 func (s *sessionState) launchWindow(name, model string, withModelWindows bool) ([]string, map[string]int64) {
-	return launchWindow(s.env, name, model, withModelWindows)
+	return (windowReader{env: s.env}).launchWindow(name, model, withModelWindows)
 }

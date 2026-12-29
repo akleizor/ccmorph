@@ -111,7 +111,7 @@ func (flow *adapterSession) providerStart(name string) bool {
 	}
 	flow.env.logInit()
 	ctx := flow.prepCtx()
-	b, err := gatewayd.AcquireBridge(ctx, flow.env.dir, filepath.Join(flow.env.libexec, "ccmorph-core"), Version, logOrNull(flow.env), name, os.Stderr)
+	b, err := gatewayd.AcquireBridge(ctx, flow.env.dir, filepath.Join(flow.env.libexec, "ccmorph-core"), Version, logOrNull(flow.env.logPath), name, os.Stderr)
 	if err != nil && !errors.Is(err, bridge.ErrBridgeNotStarted) && ctx.Err() == nil {
 		flow.env.err(err.Error())
 	}
@@ -217,11 +217,11 @@ func (flow *adapterSession) providerStop() {
 	}
 }
 
-func logOrNull(flow *runtimeEnv) string {
-	if flow.logPath == "" {
+func logOrNull(logPath string) string {
+	if logPath == "" {
 		return "/dev/null"
 	}
-	return flow.logPath
+	return logPath
 }
 
 // routeRefusal is a definite reason the profile's endpoint cannot serve a

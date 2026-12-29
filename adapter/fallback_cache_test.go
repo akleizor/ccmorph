@@ -12,22 +12,21 @@ import (
 )
 
 func TestDialectOfMarksFallbackProvisionalAfterTransportFailure(t *testing.T) {
-	ctx := withProbeHooks(context.Background(), probeHooks{
-		post: func(_ context.Context, u string, _ map[string]any, _ map[string]string) (int, string) {
-			switch {
-			case strings.HasSuffix(u, "/v1/messages"):
-				return 0, "connection reset by peer"
-			case strings.HasSuffix(u, "/v1/responses"):
-				return 400, "unsupported"
-			case strings.HasSuffix(u, "/v1/chat/completions"):
-				return 200, ""
-			default:
-				return 404, ""
-			}
-		},
-	})
+	p := defaultProber()
+	p.post = func(_ context.Context, u string, _ map[string]any, _ map[string]string) (int, string) {
+		switch {
+		case strings.HasSuffix(u, "/v1/messages"):
+			return 0, "connection reset by peer"
+		case strings.HasSuffix(u, "/v1/responses"):
+			return 400, "unsupported"
+		case strings.HasSuffix(u, "/v1/chat/completions"):
+			return 200, ""
+		default:
+			return 404, ""
+		}
+	}
 
-	dialect, _, status := dialectOf(ctx, "https://gw.example", "k", "gemini-4-carbon", true)
+	dialect, _, status := p.dialectOf(context.Background(), "https://gw.example", "k", "gemini-4-carbon", true)
 	if dialect != "chat" || status != 0 {
 		t.Fatalf("got (%q, %d), want (chat, 0) so transport failure on /v1/messages is not permanently cached", dialect, status)
 	}
@@ -37,30 +36,29 @@ func TestClassifyDoesNotCacheProvisionalFallback(t *testing.T) {
 	cache := filepath.Join(t.TempDir(), "cache.json")
 	const base = "https://gw.example"
 	calls := 0
-	ctx := withProbeHooks(context.Background(), probeHooks{
-		inventory: func(_ context.Context, _, _ string, _ *http.Client) ([]any, []string, error) {
-			return []any{map[string]any{"id": "gemini-4-carbon"}}, []string{"gemini-4-carbon"}, nil
-		},
-		dialectOf: func(_ context.Context, _, _, _ string, _ bool) (string, string, int) {
-			calls++
-			if calls == 1 {
-				return "chat", "", 0 // provisional after transport failure on /v1/messages
-			}
-			return "anthropic", "", 200
-		},
-		outputCap: func(_ context.Context, _, _, _, _ string) *int { return nil },
-		reasons:   func(_ context.Context, _, _, _ string) bool { return false },
-		recycles:  func(_ context.Context, _, _, _ string) bool { return false },
-	})
+	p := defaultProber()
+	p.inventory = func(_ context.Context, _, _ string, _ *http.Client) ([]any, []string, error) {
+		return []any{map[string]any{"id": "gemini-4-carbon"}}, []string{"gemini-4-carbon"}, nil
+	}
+	p.dialectOf = func(_ context.Context, _, _, _ string, _ bool) (string, string, int) {
+		calls++
+		if calls == 1 {
+			return "chat", "", 0 // provisional after transport failure on /v1/messages
+		}
+		return "anthropic", "", 200
+	}
+	p.outputCap = func(_ context.Context, _, _, _, _ string) *int { return nil }
+	p.reasons = func(_ context.Context, _, _, _ string) bool { return false }
+	p.recycles = func(_ context.Context, _, _, _ string) bool { return false }
 
-	rows1, err := classifyCtx(ctx, base, "k", cache, "gemini-4-carbon", true)
+	rows1, err := p.classifyWith(context.Background(), base, "k", cache, "gemini-4-carbon", true)
 	if err != nil || len(rows1) != 1 || rows1[0].Dialect != "chat" {
 		t.Fatalf("first launch should still serve provisional chat: %+v err=%v", rows1, err)
 	}
 	if cached := cachedRows(base, cache); len(cached) != 0 {
 		t.Fatalf("provisional fallback must not be cached: %+v", cached)
 	}
-	rows2, err := classifyCtx(ctx, base, "k", cache, "gemini-4-carbon", true)
+	rows2, err := p.classifyWith(context.Background(), base, "k", cache, "gemini-4-carbon", true)
 	if err != nil || len(rows2) != 1 || rows2[0].Dialect != "anthropic" || calls != 2 {
 		t.Fatalf("second launch should re-probe and upgrade to anthropic: %+v calls=%d err=%v", rows2, calls, err)
 	}
@@ -140,14 +138,13 @@ func TestStaleFallbackSurvivesOtherModelClassifyAndOfflineOutage(t *testing.T) {
 
 	// 1. Classifying a second model m2 must keep m1-chat in both returned rows and cache.
 	probed := []string{}
-	ctx := withProbeHooks(context.Background(), probeHooks{
-		dialectAuto: func(_ context.Context, _, _, m string) (string, string, int) { return "unusable", "", 0 },
-		dialectOf: func(_ context.Context, _, _, m string, _ bool) (string, string, int) {
-			probed = append(probed, m)
-			return "anthropic", "", 200
-		},
-	})
-	rows, err := classifyCtx(ctx, base, "k", cache, "m2-new", true)
+	p := defaultProber()
+	p.dialectAuto = func(_ context.Context, _, _, m string) (string, string, int) { return "unusable", "", 0 }
+	p.dialectOf = func(_ context.Context, _, _, m string, _ bool) (string, string, int) {
+		probed = append(probed, m)
+		return "anthropic", "", 200
+	}
+	rows, err := p.classifyWith(context.Background(), base, "k", cache, "m2-new", true)
 	if err != nil {
 		t.Fatalf("classify m2-new: %v", err)
 	}
@@ -166,7 +163,7 @@ func TestStaleFallbackSurvivesOtherModelClassifyAndOfflineOutage(t *testing.T) {
 	}
 
 	// 2. Directly selecting m1-chat re-probes and upgrades it.
-	rows, err = classifyCtx(ctx, base, "k", cache, "m1-chat", true)
+	rows, err = p.classifyWith(context.Background(), base, "k", cache, "m1-chat", true)
 	if err != nil {
 		t.Fatalf("re-classify m1-chat: %v", err)
 	}
@@ -183,12 +180,11 @@ func TestStaleFallbackSurvivesOtherModelClassifyAndOfflineOutage(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	offlineCtx := withProbeHooks(context.Background(), probeHooks{
-		inventory: func(_ context.Context, _, _ string, _ *http.Client) ([]any, []string, error) {
-			return nil, nil, os.ErrDeadlineExceeded
-		},
-	})
-	fallbackRows, err := classifyCtx(offlineCtx, base, "k", cache2, "", true)
+	offline := defaultProber()
+	offline.inventory = func(_ context.Context, _, _ string, _ *http.Client) ([]any, []string, error) {
+		return nil, nil, os.ErrDeadlineExceeded
+	}
+	fallbackRows, err := offline.classifyWith(context.Background(), base, "k", cache2, "", true)
 	if err != nil || len(fallbackRows) != 1 || fallbackRows[0].Model != "only-chat" {
 		t.Fatalf("offline fallback should keep expired chat row: rows=%+v err=%v", fallbackRows, err)
 	}
@@ -246,12 +242,11 @@ func TestStaleFallbackUpgradeFailurePreservesWorkingRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	swap(t, &nowFn, func() time.Time { return t0.Add(fallbackTTL) })
-	ctx1 := withProbeHooks(context.Background(), probeHooks{
-		inventory: func(_ context.Context, _, _ string, _ *http.Client) ([]any, []string, error) {
-			return []any{map[string]any{"id": "chat-only"}}, []string{"chat-only"}, nil
-		},
-	})
-	rows, err := classifyCtx(ctx1, base, "k", cache1, "", true)
+	online := defaultProber()
+	online.inventory = func(_ context.Context, _, _ string, _ *http.Client) ([]any, []string, error) {
+		return []any{map[string]any{"id": "chat-only"}}, []string{"chat-only"}, nil
+	}
+	rows, err := online.classifyWith(context.Background(), base, "k", cache1, "", true)
 	if err != nil || len(rows) != 1 || rows[0].Dialect != "chat" {
 		t.Fatalf("no-model auto launch wiped stale chat row: rows=%+v err=%v", rows, err)
 	}
@@ -261,13 +256,12 @@ func TestStaleFallbackUpgradeFailurePreservesWorkingRow(t *testing.T) {
 
 	// 2. Direct selection of stale chat row hits transient 503 on re-probe:
 	// must keep serving and caching the working stale row instead of dying.
-	ctx2 := withProbeHooks(context.Background(), probeHooks{
-		dialectAuto: func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", "", 0 },
-		dialectOf: func(_ context.Context, _, _, _ string, _ bool) (string, string, int) {
-			return "unusable", "503 overloaded", 503
-		},
-	})
-	rows2, err := classifyCtx(ctx2, base, "k", cache1, "chat-only", true)
+	stale := defaultProber()
+	stale.dialectAuto = func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", "", 0 }
+	stale.dialectOf = func(_ context.Context, _, _, _ string, _ bool) (string, string, int) {
+		return "unusable", "503 overloaded", 503
+	}
+	rows2, err := stale.classifyWith(context.Background(), base, "k", cache1, "chat-only", true)
 	if err != nil || len(rows2) != 1 || rows2[0].Dialect != "chat" {
 		t.Fatalf("transient 503 on stale re-probe must preserve working chat row: rows=%+v err=%v", rows2, err)
 	}
@@ -294,19 +288,18 @@ func TestStaleFallbackPreservesChatNoReasonCapAndHandles403PlusTransportZero(t *
 
 	// 1. Metadata declaring only /v1/chat/completions must NOT overwrite chat-noreason or drop Cap
 	// (neither in no-model sweep nor in selected-model --auto).
-	ctxInv := withProbeHooks(context.Background(), probeHooks{
-		inventory: func(_ context.Context, _, _ string, _ *http.Client) ([]any, []string, error) {
-			return []any{map[string]any{
-				"id":                  "m-nr",
-				"supported_endpoints": []any{"/v1/chat/completions"},
-			}}, []string{"m-nr"}, nil
-		},
-	})
-	rowsSweep, err := classifyCtx(ctxInv, base, "k", cache, "", true)
+	declared := defaultProber()
+	declared.inventory = func(_ context.Context, _, _ string, _ *http.Client) ([]any, []string, error) {
+		return []any{map[string]any{
+			"id":                  "m-nr",
+			"supported_endpoints": []any{"/v1/chat/completions"},
+		}}, []string{"m-nr"}, nil
+	}
+	rowsSweep, err := declared.classifyWith(context.Background(), base, "k", cache, "", true)
 	if err != nil || len(rowsSweep) != 1 || rowsSweep[0].Dialect != "chat-noreason" || rowsSweep[0].Cap == nil || *rowsSweep[0].Cap != 4096 {
 		t.Fatalf("no-model sweep clobbered chat-noreason/Cap: rows=%+v err=%v", rowsSweep, err)
 	}
-	rowsSel, err := classifyCtx(ctxInv, base, "k", cache, "m-nr", true)
+	rowsSel, err := declared.classifyWith(context.Background(), base, "k", cache, "m-nr", true)
 	if err != nil || len(rowsSel) != 1 || rowsSel[0].Dialect != "chat-noreason" || rowsSel[0].Cap == nil || *rowsSel[0].Cap != 4096 {
 		t.Fatalf("selected-model --auto clobbered chat-noreason/Cap: rows=%+v err=%v", rowsSel, err)
 	}
@@ -333,7 +326,7 @@ func TestStaleFallbackPreservesChatNoReasonCapAndHandles403PlusTransportZero(t *
 		}
 	}))
 	defer srv.Close()
-	d, _, st := dialectOf(context.Background(), srv.URL, "k", "m-nr", true)
+	d, _, st := defaultProber().dialectOf(context.Background(), srv.URL, "k", "m-nr", true)
 	if d != "unusable" || st != 0 {
 		t.Fatalf("expected (unusable, 0) for /v1/messages 403 + /v1/chat/completions transport 0, got (%q, %d)", d, st)
 	}
@@ -363,11 +356,10 @@ func TestStaleFallbackPreservesChatNoReasonCapAndHandles403PlusTransportZero(t *
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ctxManual := withProbeHooks(context.Background(), probeHooks{
-		dialectOf: func(_ context.Context, _, _, _ string, _ bool) (string, string, int) { return "chat", "probed", 200 },
-		outputCap: func(_ context.Context, _, _, _, _ string) *int { return nil },
-	})
-	rowsManual, err := classifyCtx(ctxManual, base, "k", cacheManual, "m-nr", false)
+	manual := defaultProber()
+	manual.dialectOf = func(_ context.Context, _, _, _ string, _ bool) (string, string, int) { return "chat", "probed", 200 }
+	manual.outputCap = func(_ context.Context, _, _, _, _ string) *int { return nil }
+	rowsManual, err := manual.classifyWith(context.Background(), base, "k", cacheManual, "m-nr", false)
 	if err != nil || len(rowsManual) != 1 || rowsManual[0].Cap != nil {
 		t.Fatalf("manual non-auto re-probe with nil outputCap must clear stale Cap: rows=%+v err=%v", rowsManual, err)
 	}

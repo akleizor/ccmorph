@@ -136,7 +136,7 @@ func (flow *configFlow) fillProfileDetail(d *profileDesc, f map[string]string) {
 				d.detail = "CLI login"
 			}
 		} else {
-			d.detail += ", " + flow.env.modelOrigin(d.name) // #862
+			d.detail += ", " + profileGuard{env: flow.env}.modelOrigin(d.name) // #862
 		}
 		d.detail += " · via " + driver.DisplayBinary()
 	case "apikey":
@@ -145,7 +145,7 @@ func (flow *configFlow) fillProfileDetail(d *profileDesc, f map[string]string) {
 		// blank endpoint reads as the default it means.
 		d.detail = shownEndpoint(f["base_url"])
 		if m := flow.env.profiles.accountModel(d.name); m != "" {
-			d.detail += " → " + m + ", " + flow.env.modelOrigin(d.name)
+			d.detail += " → " + m + ", " + profileGuard{env: flow.env}.modelOrigin(d.name)
 		}
 	}
 }

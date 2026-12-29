@@ -228,18 +228,17 @@ func TestAPIURLVersionedBaseGetsNoSecondV1(t *testing.T) { // test_versioned_bas
 func TestDetectionUsesAnthropicClientsPath(t *testing.T) { // test_detection_uses_the_anthropic_clients_path_not_the_openai_path
 	base := "https://provider.example/api/v4"
 	var calls []string
-	ctx := withProbeHooks(context.Background(), probeHooks{
-		post: func(_ context.Context, u string, _ map[string]any, _ map[string]string) (int, string) {
-			calls = append(calls, u)
-			// A messages-shaped endpoint is not proof that the native client, which
-			// appends /v1/messages, can reach it.
-			if u == base+"/messages" || u == base+"/chat/completions" {
-				return 200, ""
-			}
-			return 404, ""
-		},
-	})
-	dialect, _, _ := dialectOf(ctx, base, "test-key", "m", true)
+	p := defaultProber()
+	p.post = func(_ context.Context, u string, _ map[string]any, _ map[string]string) (int, string) {
+		calls = append(calls, u)
+		// A messages-shaped endpoint is not proof that the native client, which
+		// appends /v1/messages, can reach it.
+		if u == base+"/messages" || u == base+"/chat/completions" {
+			return 200, ""
+		}
+		return 404, ""
+	}
+	dialect, _, _ := p.dialectOf(context.Background(), base, "test-key", "m", true)
 	if dialect != "chat" || calls[0] != base+"/v1/messages" {
 		t.Fatalf("dialect %q, first call %q", dialect, calls[0])
 	}
@@ -386,13 +385,12 @@ func TestRenderAffinityHeaderFromShimEnv(t *testing.T) {
 
 func TestOutputCapUsesVersionedBase(t *testing.T) { // test_output_cap_uses_versioned_base_without_duplicate_v1
 	var calls []string
-	ctx := withProbeHooks(context.Background(), probeHooks{
-		post: func(_ context.Context, u string, _ map[string]any, _ map[string]string) (int, string) {
-			calls = append(calls, u)
-			return 400, "supports at most 8192 completion tokens"
-		},
-	})
-	got := outputCap(ctx, "https://gateway/api/v4", "k", "m", "chat")
+	p := defaultProber()
+	p.post = func(_ context.Context, u string, _ map[string]any, _ map[string]string) (int, string) {
+		calls = append(calls, u)
+		return 400, "supports at most 8192 completion tokens"
+	}
+	got := p.outputCap(context.Background(), "https://gateway/api/v4", "k", "m", "chat")
 	if got == nil || *got != 8192 || !reflect.DeepEqual(calls, []string{"https://gateway/api/v4/chat/completions"}) {
 		t.Fatalf("cap %v, calls %v", got, calls)
 	}
@@ -420,7 +418,7 @@ func TestDialectAutoFollowsMetadata(t *testing.T) { // test_protocol_uses_metada
 		base, methods := modelsServer(t, func() any {
 			return []any{map[string]any{"id": "m", "supported_endpoints": c.endpoints}}
 		})
-		if got, _, _ := dialectAuto(context.Background(), base, "k", "m"); got != c.want {
+		if got, _, _ := defaultProber().dialectAuto(context.Background(), base, "k", "m"); got != c.want {
 			t.Errorf("%v: got %q, want %q", c.endpoints, got, c.want)
 		}
 		for _, m := range *methods {
@@ -447,13 +445,13 @@ func (b bodyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 func TestDialectAutoRefusesANonListingReply(t *testing.T) {
 	for _, body := range []string{`{"error":"upstream down"}`, `{"data":{"id":"m"}}`} {
 		swap(t, &probeClient, func() *http.Client { return &http.Client{Transport: bodyTransport(body)} })
-		dialect, note, status := dialectAuto(context.Background(), "https://gw.invalid", "k", "m")
+		dialect, note, status := defaultProber().dialectAuto(context.Background(), "https://gw.invalid", "k", "m")
 		if dialect != "unusable" || !strings.Contains(note, "not a listing") || status != 0 {
 			t.Errorf("%s: got (%q, %q, %d), want cannot-tell naming the reply", body, dialect, note, status)
 		}
 	}
 	swap(t, &probeClient, func() *http.Client { return &http.Client{Transport: bodyTransport(`{"data":[]}`)} })
-	if dialect, note, _ := dialectAuto(context.Background(), "https://gw.invalid", "k", "m"); dialect != "unusable" || strings.Contains(note, "not a listing") {
+	if dialect, note, _ := defaultProber().dialectAuto(context.Background(), "https://gw.invalid", "k", "m"); dialect != "unusable" || strings.Contains(note, "not a listing") {
 		t.Errorf("an empty data list: got (%q, %q), want the declaration note", dialect, note)
 	}
 }
@@ -474,7 +472,7 @@ func TestDialectAutoDuplicateRowsUseFirstMatch(t *testing.T) { // test_duplicate
 			return []any{map[string]any{"id": "m", "supported_endpoints": c.first},
 				map[string]any{"id": "m", "supported_endpoints": c.second}}
 		})
-		if got, _, _ := dialectAuto(context.Background(), base, "k", "m"); got != c.want {
+		if got, _, _ := defaultProber().dialectAuto(context.Background(), base, "k", "m"); got != c.want {
 			t.Errorf("%v / %v: got %q, want %q", c.first, c.second, got, c.want)
 		}
 	}
@@ -622,21 +620,20 @@ func TestUsableNativeFoldsEveryRowTermOnceIssue479(t *testing.T) {
 func TestClassifyProbesOnlySelectedModelOnce(t *testing.T) { // test_missing_declaration_probes_only_selected_model_once
 	cache := filepath.Join(t.TempDir(), "cache.json")
 	calls := 0
-	ctx := withProbeHooks(context.Background(), probeHooks{
-		dialectAuto: func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", noInference, 0 },
-		dialectOf: func(_ context.Context, _, _, _ string, bounded bool) (string, string, int) {
-			if !bounded {
-				t.Error("selected-model probe is not bounded")
-			}
-			calls++
-			return "chat", "", 200
-		},
-		inventory: func(context.Context, string, string, *http.Client) ([]any, []string, error) {
-			panic("unrelated model scan")
-		},
-	})
+	p := defaultProber()
+	p.dialectAuto = func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", noInference, 0 }
+	p.dialectOf = func(_ context.Context, _, _, _ string, bounded bool) (string, string, int) {
+		if !bounded {
+			t.Error("selected-model probe is not bounded")
+		}
+		calls++
+		return "chat", "", 200
+	}
+	p.inventory = func(context.Context, string, string, *http.Client) ([]any, []string, error) {
+		panic("unrelated model scan")
+	}
 	for range 2 {
-		if _, err := classifyCtx(ctx, "https://gateway", "k", cache, "m", true); err != nil {
+		if _, err := p.classifyWith(context.Background(), "https://gateway", "k", cache, "m", true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -658,14 +655,13 @@ func seededCache(t *testing.T, endpoint string, withPath bool, rows ...map[strin
 
 func TestClassifyLockedSkipsInventoryWhenSelectedModelCached(t *testing.T) { // test_selected_model_cached_while_waiting_on_lock_skips_inventory
 	cache := seededCache(t, "https://gateway", true, rowJSON(row("anthropic")))
-	ctx := withProbeHooks(context.Background(), probeHooks{
-		inventory: func(context.Context, string, string, *http.Client) ([]any, []string, error) {
-			return nil, []string{"m", "uncached"}, nil
-		},
-		dialectAuto: func(_ context.Context, _, _, _ string) (string, string, int) { panic("probe") },
-		dialectOf:   func(_ context.Context, _, _, _ string, _ bool) (string, string, int) { panic("probe") },
-	})
-	rows, err := classifyLockedContext(ctx, "https://gateway", "k", cache, "m", true, nil, &classifyFallback)
+	p := defaultProber()
+	p.inventory = func(context.Context, string, string, *http.Client) ([]any, []string, error) {
+		return nil, []string{"m", "uncached"}, nil
+	}
+	p.dialectAuto = func(_ context.Context, _, _, _ string) (string, string, int) { panic("probe") }
+	p.dialectOf = func(_ context.Context, _, _, _ string, _ bool) (string, string, int) { panic("probe") }
+	rows, err := p.classifyLockedContext(context.Background(), "https://gateway", "k", cache, "m", true, nil, &classifyFallback)
 	if err != nil || len(rows) != 1 || rows[0].Model != "m" {
 		t.Fatalf("rows %v err %v", rows, err)
 	}
@@ -673,13 +669,12 @@ func TestClassifyLockedSkipsInventoryWhenSelectedModelCached(t *testing.T) { // 
 
 func TestBoundedCompatibilityRequestsHaveOutputBounds(t *testing.T) { // test_compatibility_requests_have_output_bounds
 	var bodies []map[string]any
-	ctx := withProbeHooks(context.Background(), probeHooks{
-		post: func(_ context.Context, _ string, b map[string]any, _ map[string]string) (int, string) {
-			bodies = append(bodies, b)
-			return 400, "unsupported"
-		},
-	})
-	dialectOf(ctx, "https://gateway", "k", "m", true)
+	p := defaultProber()
+	p.post = func(_ context.Context, _ string, b map[string]any, _ map[string]string) (int, string) {
+		bodies = append(bodies, b)
+		return 400, "unsupported"
+	}
+	p.dialectOf(context.Background(), "https://gateway", "k", "m", true)
 	if len(bodies) != 4 {
 		t.Fatalf("%d requests, want 4", len(bodies))
 	}
@@ -696,11 +691,10 @@ func TestBoundedCompatibilityRequestsHaveOutputBounds(t *testing.T) { // test_co
 
 func TestTransientCompatibilityFailureIsNotCached(t *testing.T) { // test_failed_compatibility_does_not_cache_transient_result
 	cache := filepath.Join(t.TempDir(), "cache.json")
-	ctx := withProbeHooks(context.Background(), probeHooks{
-		dialectAuto: func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", "no metadata", 0 },
-		dialectOf:   func(_ context.Context, _, _, _ string, _ bool) (string, string, int) { return "unusable", "timeout", 0 },
-	})
-	_, err := classifyCtx(ctx, "https://gateway", "k", cache, "m", true)
+	p := defaultProber()
+	p.dialectAuto = func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", "no metadata", 0 }
+	p.dialectOf = func(_ context.Context, _, _, _ string, _ bool) (string, string, int) { return "unusable", "timeout", 0 }
+	_, err := p.classifyWith(context.Background(), "https://gateway", "k", cache, "m", true)
 	var fatal classifyFatalError
 	if !errors.As(err, &fatal) || fatal.msg != "model 'm' is unusable on https://gateway (timeout)" {
 		t.Fatalf("classification error = %v, want fatal timeout", err)
@@ -711,13 +705,12 @@ func TestTransientCompatibilityFailureIsNotCached(t *testing.T) { // test_failed
 }
 
 func TestDeclaredRowsSkipPaidFollowUpProbes(t *testing.T) { // test_declared_rows_skip_paid_follow_up_probes
-	ctx := withProbeHooks(context.Background(), probeHooks{
-		dialectAuto: func(_ context.Context, _, _, _ string) (string, string, int) { return "chat", "declared", 200 },
-		outputCap:   func(_ context.Context, _, _, _, _ string) *int { panic("paid probe") },
-		reasons:     func(_ context.Context, _, _, _ string) bool { panic("paid probe") },
-		recycles:    func(_ context.Context, _, _, _ string) bool { panic("paid probe") },
-	})
-	rows, err := classifyCtx(ctx, "https://gateway", "k", filepath.Join(t.TempDir(), "cache.json"), "m", true)
+	p := defaultProber()
+	p.dialectAuto = func(_ context.Context, _, _, _ string) (string, string, int) { return "chat", "declared", 200 }
+	p.outputCap = func(_ context.Context, _, _, _, _ string) *int { panic("paid probe") }
+	p.reasons = func(_ context.Context, _, _, _ string) bool { panic("paid probe") }
+	p.recycles = func(_ context.Context, _, _, _ string) bool { panic("paid probe") }
+	rows, err := p.classifyWith(context.Background(), "https://gateway", "k", filepath.Join(t.TempDir(), "cache.json"), "m", true)
 	if err != nil || rows[0].Dialect != "chat" {
 		t.Fatalf("rows %v err %v", rows, err)
 	}
@@ -728,15 +721,14 @@ func TestOldDefaultChatCacheRowIsReclassified(t *testing.T) { // test_old_defaul
 	chat["note"] = "default OpenAI-compatible protocol"
 	cache := seededCache(t, "https://gateway", false, chat)
 	calls := 0
-	ctx := withProbeHooks(context.Background(), probeHooks{
-		inventory:   func(context.Context, string, string, *http.Client) ([]any, []string, error) { panic("inventory") },
-		dialectAuto: func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", "no metadata", 0 },
-		dialectOf: func(_ context.Context, _, _, _ string, bounded bool) (string, string, int) {
-			calls++
-			return "anthropic", "", 200
-		},
-	})
-	rows, err := classifyCtx(ctx, "https://gateway", "k", cache, "m", true)
+	p := defaultProber()
+	p.inventory = func(context.Context, string, string, *http.Client) ([]any, []string, error) { panic("inventory") }
+	p.dialectAuto = func(_ context.Context, _, _, _ string) (string, string, int) { return "unusable", "no metadata", 0 }
+	p.dialectOf = func(_ context.Context, _, _, _ string, bounded bool) (string, string, int) {
+		calls++
+		return "anthropic", "", 200
+	}
+	rows, err := p.classifyWith(context.Background(), "https://gateway", "k", cache, "m", true)
 	if err != nil || rows[0].Dialect != "anthropic" || calls != 1 {
 		t.Fatalf("rows %v err %v calls %d", rows, err, calls)
 	}
@@ -907,7 +899,7 @@ func TestNativeLaunchRejectsMappedChatBeforeUpstreamPost(t *testing.T) { // test
 			if !ready {
 				t.Fatal("the native edge never served")
 			}
-			if d, _, _ := dialectAuto(context.Background(), upstream, "k", "m"); d != "anthropic" {
+			if d, _, _ := defaultProber().dialectAuto(context.Background(), upstream, "k", "m"); d != "anthropic" {
 				t.Fatalf("dialect %q", d)
 			}
 			send := func(model, path string) (int, map[string]any) {
@@ -1609,11 +1601,11 @@ func TestCredentialIsNeverForwardedAcrossARedirect(t *testing.T) { // test_crede
 	}))
 	defer bounce.Close()
 
-	if _, _, err := inventoryListing(context.Background(), bounce.URL, "SECRET-KEY", nil); err == nil {
+	if _, _, err := defaultProber().inventoryListing(context.Background(), bounce.URL, "SECRET-KEY", nil); err == nil {
 		t.Error("a cross-origin redirect was followed")
 	}
 	// A refused redirect reads as a transport error: indeterminate, never cached.
-	status, _ := postImpl(context.Background(), bounce.URL+"/v1/messages", map[string]any{}, map[string]string{"x-api-key": "SECRET-KEY"})
+	status, _ := defaultProber().postImpl(context.Background(), bounce.URL+"/v1/messages", map[string]any{}, map[string]string{"x-api-key": "SECRET-KEY"})
 	if status != 0 || !indeterminate(status) {
 		t.Errorf("status %d", status)
 	}
@@ -1635,7 +1627,7 @@ func TestCredentialIsNeverForwardedAcrossARedirect(t *testing.T) { // test_crede
 		jsonReply(w, map[string]any{"data": []any{map[string]any{"id": "same-origin-ok"}}})
 	}))
 	defer same.Close()
-	if _, ids, err := inventoryListing(context.Background(), same.URL, "k", nil); err != nil || !reflect.DeepEqual(ids, []string{"same-origin-ok"}) {
+	if _, ids, err := defaultProber().inventoryListing(context.Background(), same.URL, "k", nil); err != nil || !reflect.DeepEqual(ids, []string{"same-origin-ok"}) {
 		t.Fatalf("same-origin redirect: %v %v", ids, err)
 	}
 }
@@ -1987,7 +1979,7 @@ func TestInventoryListingRejectsRepliesThatAreNotListings(t *testing.T) {
 				io.WriteString(w, tc.body)
 			}))
 			defer srv.Close()
-			data, ids, err := inventoryListing(context.Background(), srv.URL, "k", nil)
+			data, ids, err := defaultProber().inventoryListing(context.Background(), srv.URL, "k", nil)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("reply %s read as a listing: data %v, ids %v, want an error", tc.body, data, ids)
@@ -2020,7 +2012,7 @@ func TestLoopbackInventoryBypassesAmbientProxy(t *testing.T) { // InventoryLoopb
 	proxy, hits := decoy(t)
 	t.Setenv("http_proxy", proxy)
 	t.Setenv("HTTP_PROXY", proxy)
-	_, ids, err := inventoryListing(context.Background(), inventoryFixture(t), "k", loopback)
+	_, ids, err := defaultProber().inventoryListing(context.Background(), inventoryFixture(t), "k", loopback)
 	if err != nil || !reflect.DeepEqual(ids, []string{"m1"}) || hits() != 0 {
 		t.Fatalf("ids %v err %v proxy hits %d", ids, err, hits())
 	}
@@ -2071,7 +2063,7 @@ func TestLoopbackInventoryRefusesCrossOriginRedirect(t *testing.T) { // Inventor
 		http.Redirect(w, r, other.URL+"/v1/models", http.StatusFound)
 	}))
 	defer redir.Close()
-	if _, _, err := inventoryListing(context.Background(), redir.URL, "k", loopback); err == nil {
+	if _, _, err := defaultProber().inventoryListing(context.Background(), redir.URL, "k", loopback); err == nil {
 		t.Error("LOOPBACK followed a cross-origin redirect")
 	}
 	mu.Lock()
@@ -2352,7 +2344,7 @@ func TestRecyclesToolIDsNonStringIDsAnswerFalse(t *testing.T) {
 				}})
 			}))
 			t.Cleanup(srv.Close)
-			if recyclesToolIDs(context.Background(), srv.URL, "k", "m") {
+			if defaultProber().recycles(context.Background(), srv.URL, "k", "m") {
 				t.Fatal("a non-string tool id must answer false")
 			}
 		})

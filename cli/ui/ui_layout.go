@@ -386,7 +386,7 @@ func (t uiTheme) paintMenu(title string, m *menuState, v menuLayout, dumb bool) 
 		if dumb {
 			mode = numberDumb
 		}
-		lines += t.numberChrome(columns, start, len(m.rows)-end, v.cut, mode, m.note, true)
+		lines += numberedPicker{theme: t}.numberChrome(columns, start, len(m.rows)-end, v.cut, mode, m.note, true)
 		return lines, t.paintPrompt(numberPrompt(len(m.rows)), numberKeysHint, columns, !dumb, m.input)
 	}
 	var w bytes.Buffer

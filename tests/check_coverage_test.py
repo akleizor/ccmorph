@@ -2,7 +2,7 @@
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import STDOUT, CompletedProcess
 
 import pytest
 
@@ -55,8 +55,14 @@ def test_check_coverage_accounts_for_every_listed_package(monkeypatch, capsys, r
         ),
     }
 
-    def run(argv, **_kwargs):
-        return CompletedProcess(argv, 0, outputs[tuple(argv)])
+    def run(argv, *, stderr, **_kwargs):
+        stdout = outputs[tuple(argv)]
+        if argv == ["go", "list", "./..."]:
+            noise = "go: downloading example.org/dependency v1.0.0\n"
+            if stderr == STDOUT:
+                return CompletedProcess(argv, 0, noise + stdout)
+            return CompletedProcess(argv, 0, stdout, noise)
+        return CompletedProcess(argv, 0, stdout)
 
     monkeypatch.setattr(mod.subprocess, "run", run)
     assert mod.main([]) == exit_code

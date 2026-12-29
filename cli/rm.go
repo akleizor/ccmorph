@@ -17,11 +17,15 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
+// rmFlow owns profile locking, removal confirmation/cleanup, and atomic moves.
+type rmFlow struct{ env *runtimeEnv }
+
 // acquireLock holds every named profile's context lock in-process unless the
 // caller already holds that exact key (CCMORPH_CONTEXT_LOCKED), exporting
 // CCMORPH_PROFILE_LOCK_HELD so in-process writers and child commands do not
 // deadlock. The returned release restores the environment and closes the locks.
-func acquireLock(flow *runtimeEnv, names ...string) (release func(), ok bool) {
+func (r rmFlow) acquireLock(names ...string) (release func(), ok bool) {
+	flow := r.env
 	key := lockKey(names...)
 	if os.Getenv("CCMORPH_CONTEXT_LOCKED") == key {
 		return func() {}, true
@@ -61,7 +65,7 @@ func (flow *verbCLI) rm(args []string) int {
 	// from ..conf) is never one of them: rm must not reach the profiles
 	// directory, and an empty operand stays the usage fault it always was.
 	if !profile.RemovableName(name) && !(profile.OwnStateName(name) && flow.env.profiles.hasConfName(name)) {
-		return flow.env.rmBadName("rm", name)
+		return (profileGuard{env: flow.env}).rmBadName("rm", name)
 	}
 	// A name that differs only by case is refused before the leftover branch:
 	// on a volume that ignores letter case, profiles/GW2 is the real gw2.
@@ -69,7 +73,8 @@ func (flow *verbCLI) rm(args []string) int {
 		flow.env.noProfile(name)
 		return 1
 	}
-	release, ok := acquireLock(flow.env, name)
+	r := rmFlow{env: flow.env}
+	release, ok := r.acquireLock(name)
 	if !ok {
 		return 1
 	}
@@ -79,7 +84,7 @@ func (flow *verbCLI) rm(args []string) int {
 	// directory the browser logins use, so the offer names only paths on disk.
 	pdir, auth := filepath.Join(flow.env.profileDirs, name), filepath.Join(flow.env.dir, "auth", name)
 	live := paths.LiveLockPath(flow.env.profileDirs, name)
-	if !confirmRmTarget(flow.env, name, pdir, auth, live) {
+	if !r.confirmTarget(name, pdir, auth, live) {
 		return 1
 	}
 	if !flow.removeProfileDir(name) {
@@ -92,18 +97,19 @@ func (flow *verbCLI) rm(args []string) int {
 		return 1
 	}
 	delete(flow.env.profiles.cache.confReads, name) // what was removed must not be read back (GH-561)
-	cleanupRemovedProfile(flow.env, name, live, rawConf)
-	return finishProfileRemoval(flow.env, name)
+	r.cleanupRemoved(name, live, rawConf)
+	return r.finishRemoval(name)
 }
 
-func confirmRmTarget(l *runtimeEnv, name, pdir, auth, live string) bool {
-	if !l.exists(name) {
-		return confirmProfileLeftovers(l, name, pdir, auth, live)
+func (r rmFlow) confirmTarget(name, pdir, auth, live string) bool {
+	if !r.env.exists(name) {
+		return r.confirmLeftovers(name, pdir, auth, live)
 	}
-	return confirmProfileRemoval(l, name, pdir, auth)
+	return r.confirmRemoval(name, pdir, auth)
 }
 
-func cleanupRemovedProfile(l *runtimeEnv, name, live string, rawConf map[string]string) {
+func (r rmFlow) cleanupRemoved(name, live string, rawConf map[string]string) {
+	l := r.env
 	store.KeychainDelete(name, rawConf)
 	os.Remove(filepath.Join(l.profileDirs, "..", ".locks", name+".lock"))
 	// A saved approval waits for a session that may never end now (#299).
@@ -121,7 +127,8 @@ func cleanupRemovedProfile(l *runtimeEnv, name, live string, rawConf map[string]
 	}
 }
 
-func finishProfileRemoval(l *runtimeEnv, name string) int {
+func (r rmFlow) finishRemoval(name string) int {
+	l := r.env
 	// The clear reads the active file's own content, not l.profiles.active(): that read
 	// refuses the legacy-length name a pre-#373 default can spell, and a refused
 	// read is an active file left naming a profile that no longer exists (#551).
@@ -149,7 +156,8 @@ func finishProfileRemoval(l *runtimeEnv, name string) int {
 	return 0
 }
 
-func confirmProfileLeftovers(l *runtimeEnv, name string, candidates ...string) bool {
+func (r rmFlow) confirmLeftovers(name string, candidates ...string) bool {
+	l := r.env
 	var leftover []string
 	for _, p := range candidates {
 		if paths.Lexists(p) {
@@ -174,7 +182,8 @@ func confirmProfileLeftovers(l *runtimeEnv, name string, candidates ...string) b
 	return true
 }
 
-func confirmProfileRemoval(l *runtimeEnv, name, pdir, auth string) bool {
+func (r rmFlow) confirmRemoval(name, pdir, auth string) bool {
+	l := r.env
 	// The removal the help page caps with "This cannot be undone" must ask
 	// whoever runs rm, not only a terminal (#652): the same question the
 	// leftover branch above asks, answered off a terminal by one line of
@@ -280,7 +289,8 @@ func (flow *verbCLI) mv(args []string) int {
 		flow.env.err("'" + to + "' differs from '" + from + "' only by letter case; a rename cannot change only the case. Choose another name.")
 		return 1
 	}
-	release, locked := acquireLock(flow.env, from, to)
+	r := rmFlow{env: flow.env}
+	release, locked := r.acquireLock(from, to)
 	if !locked {
 		return 1
 	}
@@ -297,7 +307,7 @@ func (flow *verbCLI) mv(args []string) int {
 		flow.env.err(caseClashMsg(to, twin))
 		return 1
 	}
-	if !moveProfileState(flow.env, from, to) {
+	if !r.moveState(from, to) {
 		return 1
 	}
 	if store.KeychainRename(flow.env.dir, from, to) != nil {
@@ -319,7 +329,8 @@ type profileMove struct {
 	movedP, movedA, movedB bool
 }
 
-func moveProfileState(l *runtimeEnv, from, to string) bool {
+func (r rmFlow) moveState(from, to string) bool {
+	l := r.env
 	m := profileMove{
 		from:     from,
 		to:       to,
@@ -357,14 +368,15 @@ func moveProfileState(l *runtimeEnv, from, to string) bool {
 		ok = atomicWrite(filepath.Join(l.dir, "active"), to+"\n") == nil
 	}
 	if !ok {
-		rollbackProfileMove(l, m)
+		r.rollbackMove(m)
 		l.err("could not rename profile")
 		return false
 	}
 	return true
 }
 
-func rollbackProfileMove(l *runtimeEnv, m profileMove) {
+func (r rmFlow) rollbackMove(m profileMove) {
+	l := r.env
 	if paths.Lexists(l.conf(m.to)) {
 		os.Rename(l.conf(m.to), l.conf(m.from))
 	}

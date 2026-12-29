@@ -296,7 +296,7 @@ func (l *launchController) runLaunchMain(args []string, ticket *budget.TicketBud
 		}
 		from = l.session.run.launched
 		args, profileName, interactive, native = next.args, next.profile, false, true
-		relaySession = announceRelayNext(l.session, next)
+		relaySession = (relayFlow{session: l.session}).announceRelayNext(next)
 	}
 }
 
@@ -319,7 +319,8 @@ func dispatchLaunchStage(l *launchController, args []string, ticket *budget.Tick
 	return stage(l, args), true
 }
 
-func announceRelayNext(l *sessionState, next *relayNext) string {
+func (rf relayFlow) announceRelayNext(next *relayNext) string {
+	l := rf.session
 	l.run.relayCrossed = next.crossed
 	if next.reload {
 		l.env.log("relay reload profile=" + next.profile + " session=" + next.session)

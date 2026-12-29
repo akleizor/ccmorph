@@ -39,6 +39,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -193,15 +194,24 @@ func TranslatorVerdict(base, cacheDir, model, listing string) (needed, known boo
 var runCommand = func(timeout time.Duration, cmd *exec.Cmd) (string, string, int) {
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 500 * time.Millisecond
 	if cmd.Start() != nil {
 		return "", "", -1
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = cmd.Wait()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case <-done:
-	case <-time.After(timeout):
-		cmd.Process.Kill()
+		// WaitDelay can release the output pipes before a descendant exits.
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	case <-timer.C:
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		<-done
 		return stdout.String(), "timed out", -1
 	}
@@ -929,10 +939,12 @@ func (run *adapterRun) ensureConfig(a *cliArgs, required, upstream, key, routeId
 		run.die("invalid live model routing request")
 	}
 	conf := a.ensureConfig
-	stop := run.abortAfter(selectTimeout, "selected model routing timed out")
-	defer stop()
-	ctx := withProbeVia(context.Background(), netroute.Parse(upstreamProxy))
+	ctx, cancel := context.WithTimeout(context.Background(), selectTimeout)
+	defer cancel()
+	defer watchSignals(func(int) { cancel() })()
+	ctx = withProbeVia(ctx, netroute.Parse(upstreamProxy))
 	_, advertised, err := inventoryListing(ctx, upstream, key, nil)
+	run.checkEnsureContext(ctx)
 	if err != nil {
 		run.die("%v", err)
 	}
@@ -940,6 +952,7 @@ func (run *adapterRun) ensureConfig(a *cliArgs, required, upstream, key, routeId
 		run.die("model %s is not advertised by this gateway", shim.PyRepr(required))
 	}
 	rows, err := classifyContext(ctx, upstream, key, cacheFile, required, true, nil, nil)
+	run.checkEnsureContext(ctx)
 	if err != nil {
 		run.die("%v", err)
 	}
@@ -966,6 +979,7 @@ func (run *adapterRun) ensureConfig(a *cliArgs, required, upstream, key, routeId
 			os.Remove(activeRowsFile(conf))
 		}
 	}
+	run.checkEnsureContext(ctx)
 	run.atExit(restore)
 	if err := replace([]byte(rendered)); err != nil {
 		run.die("%v", err)
@@ -973,25 +987,47 @@ func (run *adapterRun) ensureConfig(a *cliArgs, required, upstream, key, routeId
 	if err := writeActiveRows(conf, rows); err != nil {
 		run.die("cannot write the translator's active row list: %v", err)
 	}
-	run.waitActiveTranslatorModel(a.ensurePort, key, required)
+	err = waitActiveTranslatorModel(ctx, a.ensurePort, key, required)
+	run.checkEnsureContext(ctx)
+	if err != nil {
+		run.die("%v", err)
+	}
 	run.discardLastCleanup()
 	return 0
 }
 
-func (run *adapterRun) waitActiveTranslatorModel(port int, key, required string) {
-	deadline := time.Now().Add(10 * time.Second)
+func (run *adapterRun) checkEnsureContext(ctx context.Context) {
+	switch ctx.Err() {
+	case context.Canceled:
+		run.exit(0)
+	case context.DeadlineExceeded:
+		run.die("selected model routing timed out")
+	}
+}
+
+func waitActiveTranslatorModel(ctx context.Context, port int, key, required string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	base := "http://127.0.0.1:" + strconv.Itoa(port)
+	notActive := errors.New("translator has not activated the selected model")
 	for {
-		_, ids, err := inventoryListing(context.Background(), "http://127.0.0.1:"+strconv.Itoa(port), key, loopback)
+		_, ids, err := inventoryListing(ctx, base, key, loopback)
 		if err != nil {
-			run.die("%v", err)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return notActive
+			}
+			return err
 		}
 		if slices.Contains(ids, required) {
-			return
+			return nil
 		}
-		if !time.Now().Before(deadline) {
-			run.die("translator has not activated the selected model")
+		timer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return notActive
+		case <-timer.C:
 		}
-		time.Sleep(200 * time.Millisecond)
 	}
 }
 
@@ -1053,40 +1089,57 @@ func (run *adapterRun) serve(a *cliArgs, rows []Row, required, upstream, key, ro
 
 func (run *adapterRun) serveExternalTranslator(a *cliArgs, spec inProcessSpec) int {
 	var (
-		childProc atomic.Pointer[proc]
-		shimProc  atomic.Pointer[proc]
-		confPath  atomic.Pointer[string]
+		startupMu    sync.Mutex
+		shuttingDown bool
+		child        *proc
+		shimProc     atomic.Pointer[proc]
+		stop         sync.Once
 	)
-	// Arm before state/credential creation so no signal window can leak the
-	// rendered config or translator child.
+	// Shutdown must not exit until startup either publishes the child or
+	// observes that shutdown won and skips creating state and processes.
 	shutdown := func(status int) {
-		stopProcesses(shimProc.Load(), childProc.Load())
-		if p := confPath.Load(); p != nil && *p != "" {
-			os.Remove(*p)
-		}
+		stop.Do(func() {
+			startupMu.Lock()
+			shuttingDown = true
+			startupMu.Unlock()
+			stopProcesses(shimProc.Load(), child)
+		})
 		run.exit(status)
 	}
 	defer watchSignals(shutdown)()
 
-	state := run.externalTranslatorState()
-	port, err := freePortFn()
-	if err != nil {
-		run.die("no free port: %v", err)
-	}
-	conf := filepath.Join(state, "config.json")
-	confPath.Store(&conf)
-
-	if rc, done := run.writeExternalTranslatorConfig(a, spec, state, conf, port); done {
+	var conf, logPath string
+	var port int
+	rc := func() int {
+		startupMu.Lock()
+		defer startupMu.Unlock()
+		if shuttingDown {
+			return 0
+		}
+		state := run.externalTranslatorState()
+		var err error
+		port, err = freePortFn()
+		if err != nil {
+			run.die("no free port: %v", err)
+		}
+		conf = filepath.Join(state, "config.json")
+		if rc, done := run.writeExternalTranslatorConfig(a, spec, state, conf, port); done {
+			return rc
+		}
+		child, logPath = run.startExternalTranslator(conf, state, a.budget != nil)
+		return 0
+	}()
+	if child == nil {
 		return rc
 	}
-	child, logPath := run.startExternalTranslator(conf, state, a.budget != nil)
-	childProc.Store(child)
+	var err error
 
 	shimPort := 0
 	if a.port != nil {
 		shimPort = *a.port
 	} else if shimPort, err = freePortFn(); err != nil {
-		run.die("no free port: %v", err)
+		logf("no free port: %v", err)
+		shutdown(1)
 	}
 	why := []string{"prepare models selected mid-session"}
 	if spec.recyclesIDs {

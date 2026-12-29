@@ -48,11 +48,13 @@ def _list_packages(root: str) -> list[str]:
         ["go", "list", "./..."],
         cwd=root,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE,
         text=True,
     )
     if proc.returncode != 0:
-        sys.stderr.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        if proc.stdout:
+            sys.stderr.write(proc.stdout)
         raise SystemExit(proc.returncode)
     return [
         p.strip()

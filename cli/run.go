@@ -103,6 +103,16 @@ type launchPlanModel struct {
 	resumeCarried bool   // the resumed session's model became the default
 }
 
+// launchPlanner resolves argv, profile, route, and model choices for one pass.
+type launchPlanner struct{ session *sessionState }
+
+// runtimePrep prepares the profile environment, adapter/bridge, context
+// projection, and claude argv for a resolved launchPlan.
+type runtimePrep struct{ session *sessionState }
+
+// relayFlow manages hop/reload relay allocation, parsing, and next-pass setup.
+type relayFlow struct{ session *sessionState }
+
 // resolveLaunch is the pre-flight half of one pass: it walks argv, settles the
 // profile, model and effort, and probes the route's key. A nil plan ends the pass
 // with rc; otherwise runLaunch consumes it.
@@ -112,40 +122,41 @@ func (flow *launchController) resolveLaunch(name string, interactive, native boo
 	// previous pass reaches the next pass's picker and model checks.
 	flow.session.routes.adapter.listings = nil
 	flow.env.claudeArgs.help = nil
+	planner := launchPlanner{session: flow.session}
 	p := launchPlan{name: name, native: native}
-	p, interactive, rc := resolveTarget(flow.env, p, interactive, argv)
+	p, interactive, rc := planner.resolveTarget(p, interactive, argv)
 	if rc != 0 {
 		return nil, rc
 	}
-	route, rc := readLaunchRoute(flow.session, p.name)
+	route, rc := planner.readLaunchRoute(p.name)
 	if rc != 0 {
 		return nil, rc
 	}
 	p.model.defaultID, p.tag = route.defaultModel, route.tag
 	p.needsAdapter, p.isProvider = route.needsAdapter, route.isProvider
-	p, rc = readLaunchFlags(flow.env, p, route.routed)
+	p, rc = planner.readLaunchFlags(p, route.routed)
 	if rc != 0 {
 		return nil, rc
 	}
-	if rc := validateLaunchTicket(flow.session, p); rc != 0 {
+	if rc := planner.validateLaunchTicket(p); rc != 0 {
 		return nil, rc
 	}
-	p.reachWhy, rc = prepareLaunchRoute(flow.session, p, route)
+	p.reachWhy, rc = planner.prepareLaunchRoute(p, route)
 	if rc != 0 {
 		return nil, rc
 	}
-	p, rc = chooseLaunchModel(flow.env, p, route, interactive || p.flags.Interactive)
+	p, rc = planner.chooseLaunchModel(p, route, interactive || p.flags.Interactive)
 	if rc != 0 {
 		return nil, rc
 	}
-	p = resolveLaunchModel(flow.session, p, route.routed)
-	p.relayFile, p.common, rc = allocateLaunchRelay(flow.session, p.name, p.flags.Minimal)
+	p = planner.resolveLaunchModel(p, route.routed)
+	p.relayFile, p.common, rc = (relayFlow{session: flow.session}).allocateLaunchRelay(p.name, p.flags.Minimal)
 	if rc != 0 {
 		return nil, rc
 	}
 	if p.name != "" {
 		var ok bool
-		p.penv, ok = loadLaunchEnvironment(flow.session, p)
+		p.penv, ok = (runtimePrep{session: flow.session}).loadLaunchEnvironment(p)
 		if !ok {
 			os.Remove(p.relayFile)
 			return nil, 1
@@ -154,7 +165,8 @@ func (flow *launchController) resolveLaunch(name string, interactive, native boo
 	return &p, 0
 }
 
-func resolveTarget(l *runtimeEnv, p launchPlan, interactive bool, argv []string) (launchPlan, bool, int) {
+func (lp launchPlanner) resolveTarget(p launchPlan, interactive bool, argv []string) (launchPlan, bool, int) {
+	l := lp.session.env
 	name, native := p.name, p.native
 	var args []string
 	if native {
@@ -176,7 +188,7 @@ func resolveTarget(l *runtimeEnv, p launchPlan, interactive bool, argv []string)
 		args = parsed.Forward
 	}
 
-	resolved, rc := resolveTargetName(l, name, interactive)
+	resolved, rc := lp.resolveTargetName(name, interactive)
 	if rc != 0 {
 		return p, interactive, rc
 	}
@@ -196,7 +208,8 @@ func needsTargetArity(argv []string) bool {
 	return false
 }
 
-func resolveTargetName(l *runtimeEnv, name string, interactive bool) (string, int) {
+func (lp launchPlanner) resolveTargetName(name string, interactive bool) (string, int) {
+	l := lp.session.env
 	if interactive && name == "" {
 		picked, ok := (&configFlow{env: l}).menuProfile()
 		if !ok {
@@ -232,7 +245,8 @@ type launchRoute struct {
 	routed, isProvider, needsAdapter bool
 }
 
-func readLaunchRoute(l *sessionState, name string) (launchRoute, int) {
+func (lp launchPlanner) readLaunchRoute(name string) (launchRoute, int) {
+	l := lp.session
 	var route launchRoute
 	l.routes.setUsageHook("")
 	if name != "" {
@@ -246,7 +260,7 @@ func readLaunchRoute(l *sessionState, name string) (launchRoute, int) {
 		}
 		typ, usageRoute := f["type"], f["usage_route"]
 		route.prepareCmd = f["prepare_cmd"]
-		l.routes.setUsageHook(usageHookFor(l.env, name, typ, usageRoute))
+		l.routes.setUsageHook((routeInspector{env: l.env}).usageHookFor(name, typ, usageRoute))
 		if pricing := usagePricing(typ, usageRoute); pricing != "" {
 			// A turn's row is priced from the models.dev slice on disk; keep it
 			// fresh in the background, never on the turn's own path.
@@ -269,7 +283,7 @@ func readLaunchRoute(l *sessionState, name string) (launchRoute, int) {
 				route.tag = f["provider"]
 			}
 		}
-		warnLaunchMask(l.env, name, f["env.CCMORPH_MASK"], route.needsAdapter)
+		lp.warnLaunchMask(name, f["env.CCMORPH_MASK"], route.needsAdapter)
 		var rc int
 		if route.defaultModel, rc = l.env.profiles.configStore("seed-model-defaults", name, "model"); rc != 0 {
 			return route, 1
@@ -278,7 +292,8 @@ func readLaunchRoute(l *sessionState, name string) (launchRoute, int) {
 	return route, 0
 }
 
-func warnLaunchMask(l *runtimeEnv, name, v string, needsAdapter bool) {
+func (lp launchPlanner) warnLaunchMask(name, v string, needsAdapter bool) {
+	l := lp.session.env
 	// Healthy masking stays silent on stderr (logged to ccmorph.log and
 	// reported by ccmorph doctor). Warn only when CCMORPH_MASK is invalid
 	// or inactive on a route without a shim (#293, #411).
@@ -296,7 +311,8 @@ func warnLaunchMask(l *runtimeEnv, name, v string, needsAdapter bool) {
 	}
 }
 
-func readLaunchFlags(l *runtimeEnv, p launchPlan, routed bool) (launchPlan, int) {
+func (lp launchPlanner) readLaunchFlags(p launchPlan, routed bool) (launchPlan, int) {
+	l := lp.session.env
 	args := p.args
 	subcommand := os.Getenv("CCMORPH_SUBCOMMAND_LAUNCH") == "1"
 	var table map[string]string
@@ -326,7 +342,8 @@ func readLaunchFlags(l *runtimeEnv, p launchPlan, routed bool) (launchPlan, int)
 	return p, 0
 }
 
-func validateLaunchTicket(l *sessionState, p launchPlan) int {
+func (lp launchPlanner) validateLaunchTicket(p launchPlan) int {
+	l := lp.session
 	name, args, table := p.name, p.args, p.arity
 	opensSession, needsAdapter := p.opensSession, p.needsAdapter
 	if l.routes.adapter.ticket.Metered() {
@@ -334,7 +351,7 @@ func validateLaunchTicket(l *sessionState, p launchPlan) int {
 			l.env.err("a metered ticket needs a named session outside a Remote Control edge")
 			return 1
 		}
-		if rc := validateMeteredArgs(l.env, args, table); rc != 0 {
+		if rc := lp.validateMeteredArgs(args, table); rc != 0 {
 			return rc
 		}
 		if l.routes.adapter.ticket.Remaining > 0 {
@@ -347,7 +364,8 @@ func validateLaunchTicket(l *sessionState, p launchPlan) int {
 	return 0
 }
 
-func validateMeteredArgs(l *runtimeEnv, args []string, table map[string]string) int {
+func (lp launchPlanner) validateMeteredArgs(args []string, table map[string]string) int {
+	l := lp.session.env
 	for i := 0; i < len(args); {
 		step := stepLaunch(args, table, i)
 		if step.opt == "--" {
@@ -359,7 +377,7 @@ func validateMeteredArgs(l *runtimeEnv, args []string, table map[string]string) 
 			l.err("a metered session cannot verify its route with " + opt + "; run in the foreground")
 			return 1
 		case "--settings":
-			advance, rc := validateMeteredSettingsArg(l, args, i, step, val, hasEq)
+			advance, rc := lp.validateMeteredSettingsArg(args, i, step, val, hasEq)
 			if rc != 0 {
 				return rc
 			}
@@ -371,7 +389,8 @@ func validateMeteredArgs(l *runtimeEnv, args []string, table map[string]string) 
 	return 0
 }
 
-func validateMeteredSettingsArg(l *runtimeEnv, args []string, i int, step launchStep, val string, hasEq bool) (int, int) {
+func (lp launchPlanner) validateMeteredSettingsArg(args []string, i int, step launchStep, val string, hasEq bool) (int, int) {
+	l := lp.session.env
 	if !hasEq {
 		if i+1 >= len(args) {
 			l.err("a metered session cannot verify --settings without a value")
@@ -389,7 +408,8 @@ func validateMeteredSettingsArg(l *runtimeEnv, args []string, i int, step launch
 	return step.wide, 0
 }
 
-func prepareLaunchRoute(l *sessionState, p launchPlan, route launchRoute) (string, int) {
+func (lp launchPlanner) prepareLaunchRoute(p launchPlan, route launchRoute) (string, int) {
+	l := lp.session
 	name, flags, opensSession := p.name, p.flags, p.opensSession
 	needsAdapter, isProvider := p.needsAdapter, p.isProvider
 	// `claude --bg/--background` detaches and exits immediately, so any helper
@@ -402,7 +422,7 @@ func prepareLaunchRoute(l *sessionState, p launchPlan, route launchRoute) (strin
 			l.env.err("cannot run '" + name + "' with --bg/--background: its local adapter or bridge stops when ccmorph exits; run in the foreground (for example inside tmux) or serve it with `ccmorph serve`")
 			return "", 1
 		}
-		if hasMonthlyBudget(l.env, name) {
+		if l.proxy.hasMonthlyBudget(name) {
 			l.env.err("cannot run '" + name + "' with --bg/--background: its monthly_budget_usd proxy stops when ccmorph exits; run in the foreground")
 			return "", 1
 		}
@@ -431,7 +451,8 @@ type launchModelChoice struct {
 	prompt     bool
 }
 
-func checkLaunchModelChoice(l *runtimeEnv, p launchPlan, routeKey string) launchModelChoice {
+func (lp launchPlanner) checkLaunchModelChoice(p launchPlan, routeKey string) launchModelChoice {
+	l := lp.session.env
 	name, explicit, defaultModel := p.name, p.model.explicit, p.model.defaultID
 	// The picker could only fail on a gateway just named unreachable, and only
 	// a terminal opens it: skipping it keeps the terminal launch on the path
@@ -460,13 +481,14 @@ func shouldPromptLaunchModel(p launchPlan, unserved string, keyRefused bool) boo
 	return p.reachWhy == "" && !keyRefused && isTTY(0) && isTTY(2)
 }
 
-func chooseLaunchModel(l *runtimeEnv, p launchPlan, route launchRoute, interactive bool) (launchPlan, int) {
+func (lp launchPlanner) chooseLaunchModel(p launchPlan, route launchRoute, interactive bool) (launchPlan, int) {
+	l := lp.session.env
 	name, defaultModel := p.name, p.model.defaultID
-	choice := checkLaunchModelChoice(l, p, route.key)
+	choice := lp.checkLaunchModelChoice(p, route.key)
 	unserved := choice.unserved
 	if choice.prompt {
 		if unserved != "" {
-			l.err(ops.UnservedTier(name, modelid.TierWord(unserved), l.modelOrigin(name), nil))
+			l.err(ops.UnservedTier(name, modelid.TierWord(unserved), (profileGuard{env: l}).modelOrigin(name), nil))
 		}
 		interactive = true
 	}
@@ -509,14 +531,14 @@ func chooseLaunchModel(l *runtimeEnv, p launchPlan, route launchRoute, interacti
 	return p, 0
 }
 
-func resolveLaunchModel(l *sessionState, p launchPlan, routed bool) launchPlan {
+func (lp launchPlanner) resolveLaunchModel(p launchPlan, routed bool) launchPlan {
 	explicit, launchModel := p.model.explicit, p.model.launchID
 	skipModel := p.flags.model.Skip || p.model.launchID != ""
-	defaultModel, resumeCarried := carryResumeModel(l, p, routed)
+	defaultModel, resumeCarried := lp.carryResumeModel(p, routed)
 	// What the person asked to run, before a send id or a saved default replaces
 	// it: the unserved-id check (#267) judges the request, not the derived id.
 	askedModel := explicit
-	explicit, defaultModel, launchModel = applySendID(l.env, p, explicit, defaultModel, launchModel)
+	explicit, defaultModel, launchModel = lp.applySendID(p, explicit, defaultModel, launchModel)
 	if !skipModel && defaultModel != "" {
 		launchModel = defaultModel
 	}
@@ -525,7 +547,8 @@ func resolveLaunchModel(l *sessionState, p launchPlan, routed bool) launchPlan {
 	return p
 }
 
-func carryResumeModel(l *sessionState, p launchPlan, routed bool) (string, bool) {
+func (lp launchPlanner) carryResumeModel(p launchPlan, routed bool) (string, bool) {
+	l := lp.session
 	if !routed || p.model.explicit != "" || p.model.resume == "" {
 		return p.model.defaultID, false
 	}
@@ -533,7 +556,7 @@ func carryResumeModel(l *sessionState, p launchPlan, routed bool) (string, bool)
 	if !ok {
 		return p.model.defaultID, false
 	}
-	if modelKnown(l.env, p.name, m) == 1 {
+	if (routeInspector{env: l.env}).modelKnown(p.name, m) == 1 {
 		fmt.Printf("%sccmorph:%s %s%s%s is not served by %s%s%s; using its default model.\n",
 			l.env.colors.yellow, l.env.colors.reset, l.env.colors.bold, m, l.env.colors.reset, l.env.colors.bold, p.name, l.env.colors.reset)
 		return p.model.defaultID, false
@@ -541,7 +564,8 @@ func carryResumeModel(l *sessionState, p launchPlan, routed bool) (string, bool)
 	return m, true
 }
 
-func applySendID(l *runtimeEnv, p launchPlan, explicit, defaultModel, launchModel string) (string, string, string) {
+func (lp launchPlanner) applySendID(p launchPlan, explicit, defaultModel, launchModel string) (string, string, string) {
+	l := lp.session.env
 	target := defaultModel
 	if explicit != "" {
 		target = explicit
@@ -549,7 +573,7 @@ func applySendID(l *runtimeEnv, p launchPlan, explicit, defaultModel, launchMode
 	if !strings.HasPrefix(target, "claude-") || (!p.needsAdapter && !p.isProvider) {
 		return explicit, defaultModel, launchModel
 	}
-	send := modelWindow(l, p.name, target).SendID
+	send := (windowReader{env: l}).modelWindow(p.name, target).SendID
 	if send == "" || send == target {
 		return explicit, defaultModel, launchModel
 	}
@@ -565,7 +589,8 @@ func applySendID(l *runtimeEnv, p launchPlan, explicit, defaultModel, launchMode
 	return explicit, defaultModel, launchModel
 }
 
-func allocateLaunchRelay(l *sessionState, name string, minimal bool) (string, []string, int) {
+func (rf relayFlow) allocateLaunchRelay(name string, minimal bool) (string, []string, int) {
+	l := rf.session
 	now := time.Now()
 	relayID := fmt.Sprintf("%d.%d_%06d.%d", l.env.launcherPID, now.Unix(), now.Nanosecond()/1000, rand.IntN(32768))
 	relayFile := filepath.Join(l.env.dir, ".reswitch."+relayID)
@@ -598,7 +623,8 @@ func allocateLaunchRelay(l *sessionState, name string, minimal bool) (string, []
 	return relayFile, common, 0
 }
 
-func loadLaunchEnvironment(l *sessionState, p launchPlan) ([]string, bool) {
+func (rp runtimePrep) loadLaunchEnvironment(p launchPlan) ([]string, bool) {
+	l := rp.session
 	name := p.name
 	// A named profile runs on its own route and credential: nothing the Remote
 	// Control edge set up for its own route reaches it, or its adapter, or claude.
@@ -627,7 +653,7 @@ func loadLaunchEnvironment(l *sessionState, p launchPlan) ([]string, bool) {
 	}
 	if !p.isProvider {
 		if k, ok := envGet(penv, "ANTHROPIC_API_KEY"); ok && k != "" {
-			if !approveLaunchKey(l, p, penv, k) {
+			if !rp.approveLaunchKey(p, penv, k) {
 				return nil, false
 			}
 		}
@@ -635,13 +661,14 @@ func loadLaunchEnvironment(l *sessionState, p launchPlan) ([]string, bool) {
 	return penv, true
 }
 
-func approveLaunchKey(l *sessionState, p launchPlan, penv []string, k string) bool {
+func (rp runtimePrep) approveLaunchKey(p launchPlan, penv []string, k string) bool {
+	l := rp.session
 	name, opensSession, needsAdapter := p.name, p.opensSession, p.needsAdapter
 	// Claude Code asks whether to use ANTHROPIC_API_KEY on a profile's first
 	// launch and highlights No; ccmorph records the answer before it starts
 	// (#236). A key that was refused earlier stops the launch here, before
 	// any request, with the one command that records a new answer.
-	if !keyApproval(l.env, name, k) {
+	if !(profileSetup{env: l.env}).keyApproval(name, k) {
 		return false
 	}
 	// A native endpoint has no model picker, so nothing asked Anthropic
@@ -691,7 +718,7 @@ func approveLaunchKey(l *sessionState, p launchPlan, penv []string, k string) bo
 // starts or stops the adapters and bridges the plan names, runs claude, and reads
 // the relay file a hop left behind.
 func (flow *launchController) runLaunch(p *launchPlan) (*relayNext, int) {
-	pass, rc := prepareClaudePass(flow.session, *p)
+	pass, rc := (runtimePrep{session: flow.session}).prepareClaudePass(*p)
 	if rc != 0 {
 		return nil, rc
 	}
@@ -709,7 +736,7 @@ func (flow *launchController) runLaunch(p *launchPlan) (*relayNext, int) {
 	} else {
 		flow.env.log(fmt.Sprintf("exit rc=%d profile=<none> relay_file_exists=%s", rcClaude, yesNo(paths.IsFile(relayFile))))
 	}
-	return handleRelayExit(flow.session, *p, pass.arity, rcClaude)
+	return (relayFlow{session: flow.session}).handleRelayExit(*p, pass.arity, rcClaude)
 }
 
 func discardLaunchRelay(p launchPlan) int {
@@ -717,11 +744,12 @@ func discardLaunchRelay(p launchPlan) int {
 	return 1
 }
 
-func prepareNamedRuntime(l *sessionState, p launchPlan) ([]string, int) {
+func (rp runtimePrep) prepareNamedRuntime(p launchPlan) ([]string, int) {
+	l := rp.session
 	name, isProvider, opensSession := p.name, p.isProvider, p.opensSession
 	penv := p.penv
 	var ok bool
-	foldSettings(l.env, name)
+	(profileSetup{env: l.env}).foldSettings(name)
 	l.routes.stopForeignBridge(name, isProvider)
 	// A launch that opens no session starts no route process: the bridge and
 	// the adapter exist to serve the session, and there is none (#650). Its
@@ -740,22 +768,23 @@ func prepareNamedRuntime(l *sessionState, p launchPlan) ([]string, int) {
 	}
 	base, _ := envGet(penv, "ANTHROPIC_BASE_URL")
 	key := authKey(penv)
-	if !validateRuntimeModels(l, p, penv, base, key) {
+	if !rp.validateRuntimeModels(p, penv, base, key) {
 		return nil, discardLaunchRelay(p)
 	}
 	if opensSession {
-		if rc := projectLaunchPicker(l, p, base, key); rc != 0 {
+		if rc := rp.projectLaunchPicker(p, base, key); rc != 0 {
 			return nil, rc
 		}
 	}
-	penv, rc := prepareLaunchAdapter(l, p, penv, base, key)
+	penv, rc := rp.prepareLaunchAdapter(p, penv, base, key)
 	if rc != 0 {
 		return nil, rc
 	}
-	return finishNamedRuntime(l, p, penv)
+	return rp.finishNamedRuntime(p, penv)
 }
 
-func validateRuntimeModels(l *sessionState, p launchPlan, penv []string, base, key string) bool {
+func (rp runtimePrep) validateRuntimeModels(p launchPlan, penv []string, base, key string) bool {
+	l := rp.session
 	name, askedModel := p.name, p.model.askedID
 	judgesModels := (p.needsAdapter || p.isProvider) && p.opensSession && (p.model.resume == "" || p.native)
 	// A gateway that answers its listing knows what it serves. Refusing the
@@ -788,7 +817,8 @@ func validateRuntimeModels(l *sessionState, p launchPlan, penv []string, base, k
 	return true
 }
 
-func projectLaunchPicker(l *sessionState, p launchPlan, base, key string) int {
+func (rp runtimePrep) projectLaunchPicker(p launchPlan, base, key string) int {
+	l := rp.session
 	name, defaultModel, tag, explicit := p.name, p.model.defaultID, p.tag, p.model.explicit
 	// The listing fetch, its unsized probe and the picker all speak to the
 	// session about to open: a launch that opens none asks the route nothing,
@@ -801,7 +831,7 @@ func projectLaunchPicker(l *sessionState, p launchPlan, base, key string) int {
 			l.env.logInit()
 			// Bound the requests and the profile lock together (#757). Failure
 			// leaves sizing to a later launch; it cannot block the session.
-			windowCall(l.env, "size listing", name, func() int {
+			windowCall(windowReader{env: l.env}, "size listing", name, func() int {
 				ctx, cancel := context.WithTimeout(context.Background(), ctxwindow.DefaultDeadline)
 				defer cancel()
 				return ctxwindow.SizeListing(ctx, io.Discard, name, listing, base, key, nil)
@@ -830,12 +860,13 @@ func projectLaunchPicker(l *sessionState, p launchPlan, base, key string) int {
 	return 0
 }
 
-func prepareLaunchAdapter(l *sessionState, p launchPlan, penv []string, base, key string) ([]string, int) {
+func (rp runtimePrep) prepareLaunchAdapter(p launchPlan, penv []string, base, key string) ([]string, int) {
+	l := rp.session
 	name := p.name
 	var ok bool
 	if p.needsAdapter && p.opensSession {
 		if l.routes.adapter.profile != name || l.routes.adapter.lease.Dead() {
-			if rc := startLaunchAdapter(l, p, penv, base, key); rc != 0 {
+			if rc := rp.startLaunchAdapter(p, penv, base, key); rc != 0 {
 				return nil, rc
 			}
 		}
@@ -854,7 +885,8 @@ func prepareLaunchAdapter(l *sessionState, p launchPlan, penv []string, base, ke
 	return penv, 0
 }
 
-func startLaunchAdapter(l *sessionState, p launchPlan, penv []string, base, key string) int {
+func (rp runtimePrep) startLaunchAdapter(p launchPlan, penv []string, base, key string) int {
+	l := rp.session
 	l.routes.adapterStop()
 	// No model given or saved, a listing that names no chat model, and
 	// no cached protocol: the adapter has nothing to start. Say so in
@@ -877,7 +909,8 @@ func startLaunchAdapter(l *sessionState, p launchPlan, penv []string, base, key 
 	return 0
 }
 
-func finishNamedRuntime(l *sessionState, p launchPlan, penv []string) ([]string, int) {
+func (rp runtimePrep) finishNamedRuntime(p launchPlan, penv []string) ([]string, int) {
+	l := rp.session
 	name, flags, opensSession := p.name, p.flags, p.opensSession
 	needsAdapter, isProvider := p.needsAdapter, p.isProvider
 	if len(penv) == 0 {
@@ -894,10 +927,10 @@ func finishNamedRuntime(l *sessionState, p launchPlan, penv []string) ([]string,
 		os.Stderr.WriteString("ccmorph: Gateway ready; starting Claude Code…\n")
 	}
 	if p.model.resume != "" {
-		l.env.history().carrySessionFor(p.model.resume, filepath.Join(l.env.profileDirs, name, "projects"), sanitizeForeignThinkingFor(l.env, name, isProvider))
+		l.env.history().carrySessionFor(p.model.resume, filepath.Join(l.env.profileDirs, name, "projects"), sanitizeForeignThinkingFor(l.env.conf(name), isProvider))
 	}
-	setLayers := selectedTuningLayers(l)
-	if needsAgentProxy(l, p) {
+	setLayers := rp.selectedTuningLayers()
+	if rp.needsAgentProxy(p) {
 		penv = l.proxy.agentProxyEnv(name, penv)
 		if penv == nil {
 			return nil, discardLaunchRelay(p)
@@ -909,13 +942,14 @@ func finishNamedRuntime(l *sessionState, p launchPlan, penv []string) ([]string,
 	// what could not be carried names the safe answer to the question that
 	// still meets the resumed session. Seeding can lose the live lock, so the
 	// re-check inside personAnswers gates the start (#185, #205).
-	if !personAnswers(l.env, name, l.run.relayCrossed) {
+	if !(profileSetup{env: l.env}).personAnswers(name, l.run.relayCrossed) {
 		return nil, discardLaunchRelay(p)
 	}
 	return env, 0
 }
 
-func selectedTuningLayers(l *sessionState) []string {
+func (rp runtimePrep) selectedTuningLayers() []string {
+	l := rp.session
 	setLayers := []string{}
 	for _, k := range l.env.env.tuning {
 		if l.run.chosen[k] {
@@ -925,14 +959,15 @@ func selectedTuningLayers(l *sessionState) []string {
 	return setLayers
 }
 
-func needsAgentProxy(l *sessionState, p launchPlan) bool {
+func (rp runtimePrep) needsAgentProxy(p launchPlan) bool {
+	l := rp.session
 	if !p.opensSession || p.flags.Background {
 		return false
 	}
 	if l.routes.adapter.ticket != nil && !l.routes.adapter.ticket.Metered() {
 		return false
 	}
-	return !p.flags.Minimal || l.routes.adapter.ticket.Metered() || hasMonthlyBudget(l.env, p.name)
+	return !p.flags.Minimal || l.routes.adapter.ticket.Metered() || l.proxy.hasMonthlyBudget(p.name)
 }
 
 type claudePass struct {
@@ -940,15 +975,16 @@ type claudePass struct {
 	arity     map[string]string
 }
 
-func prepareClaudePass(l *sessionState, p launchPlan) (claudePass, int) {
+func (rp runtimePrep) prepareClaudePass(p launchPlan) (claudePass, int) {
+	l := rp.session
 	if p.name == "" {
-		return prepareBarePass(l, p), 0
+		return rp.prepareBarePass(p), 0
 	}
-	env, rc := prepareNamedRuntime(l, p)
+	env, rc := rp.prepareNamedRuntime(p)
 	if rc != 0 {
 		return claudePass{}, rc
 	}
-	args, table := launchEffort(l, p)
+	args, table := rp.launchEffort(p)
 	args, table = l.inheritResumePermission(args, p.model.resume, p.flags, p.opensSession, table)
 	if p.opensSession {
 		isPriv := false
@@ -965,7 +1001,8 @@ func prepareClaudePass(l *sessionState, p launchPlan) (claudePass, int) {
 	return claudePass{env: env, args: args, arity: table}, 0
 }
 
-func launchEffort(l *sessionState, p launchPlan) ([]string, map[string]string) {
+func (rp runtimePrep) launchEffort(p launchPlan) ([]string, map[string]string) {
+	l := rp.session
 	name, flags := p.name, p.flags
 	args, table := p.args, p.arity
 	// The saved effort must be the level the session starts at (#356), not a
@@ -998,7 +1035,8 @@ func launchEffort(l *sessionState, p launchPlan) ([]string, map[string]string) {
 	return args, table
 }
 
-func prepareBarePass(l *sessionState, p launchPlan) claudePass {
+func (rp runtimePrep) prepareBarePass(p launchPlan) claudePass {
+	l := rp.session
 	resume, flags, opensSession := p.model.resume, p.flags, p.opensSession
 	edge := nestedEdgeEnv("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_MODEL_CAPABILITIES", "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT")
 	l.routes.stopForeignBridge("", false)
@@ -1015,7 +1053,8 @@ func prepareBarePass(l *sessionState, p launchPlan) claudePass {
 	return claudePass{env: append(edge, p.common...), args: args, arity: table}
 }
 
-func handleRelayExit(l *sessionState, p launchPlan, table map[string]string, rcClaude int) (*relayNext, int) {
+func (rf relayFlow) handleRelayExit(p launchPlan, table map[string]string, rcClaude int) (*relayNext, int) {
+	l := rf.session
 	name, relayFile := p.name, p.relayFile
 	rs, err := ops.ReadRelay(relayFile)
 	if err == ops.ErrNoRelay {
@@ -1028,7 +1067,7 @@ func handleRelayExit(l *sessionState, p launchPlan, table map[string]string, rcC
 		l.env.err(err.Error())
 		return nil, 1
 	}
-	if !validRelayTarget(l.env, rs) {
+	if !rf.validRelayTarget(rs) {
 		l.env.err("invalid relay signal")
 		return nil, 1
 	}
@@ -1043,12 +1082,13 @@ func handleRelayExit(l *sessionState, p launchPlan, table map[string]string, rcC
 		}
 	}
 	next := &relayNext{args: append([]string{}, p.flags.Relay...), profile: to, session: rs.Session, reload: rs.Reload}
-	next = relayConversation(l, next, rs, table)
+	next = rf.relayConversation(next, rs, table)
 	next.crossed = (name != to) && (name == "" || to == "" || !paths.SameFile(l.env.conf(name), l.env.conf(to)))
 	return next, 0
 }
 
-func validRelayTarget(l *runtimeEnv, rs ops.Relay) bool {
+func (rf relayFlow) validRelayTarget(rs ops.Relay) bool {
+	l := rf.session.env
 	if rs.Session == "" {
 		return false
 	}
@@ -1061,7 +1101,8 @@ func validRelayTarget(l *runtimeEnv, rs ops.Relay) bool {
 	return true
 }
 
-func relayConversation(l *sessionState, next *relayNext, rs ops.Relay, table map[string]string) *relayNext {
+func (rf relayFlow) relayConversation(next *relayNext, rs ops.Relay, table map[string]string) *relayNext {
+	l := rf.session
 	// Claude Code cannot resume a session whose transcript holds no conversation
 	// yet: a hop before the first message would hand it an empty id and end at
 	// Claude Code's own "No conversation found" (#288). Start the target on a

@@ -167,7 +167,7 @@ func (l *profileStore) resolveDefault() (string, error) {
 		return "", err
 	}
 	if !found {
-		return "", errors.New(l.env.noProfileMsg(name))
+		return "", errors.New(profileGuard{env: l.env}.noProfileMsg(name))
 	}
 	return name, nil
 }

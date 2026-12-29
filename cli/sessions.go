@@ -216,8 +216,8 @@ func (flow *liveSessions) discoverSessions() SessionsReport {
 	seenClaude := map[int]bool{}
 
 	// Registry records take precedence over legacy session files.
-	report.Sessions = appendRegisteredSessions(flow.env, report.Sessions, table, seenClaude, curBin)
-	report.Sessions = appendLegacySessions(flow.env, report.Sessions, table, seenClaude)
+	report.Sessions = flow.appendRegistered(report.Sessions, table, seenClaude, curBin)
+	report.Sessions = flow.appendLegacy(report.Sessions, table, seenClaude)
 
 	sort.Slice(report.Sessions, func(i, j int) bool {
 		if report.Sessions[i].StartedAt != report.Sessions[j].StartedAt {
@@ -228,8 +228,8 @@ func (flow *liveSessions) discoverSessions() SessionsReport {
 	return report
 }
 
-func appendRegisteredSessions(l *runtimeEnv, sessions []LiveSession, table ops.ProcTable, seenClaude map[int]bool, curBin string) []LiveSession {
-	dir := (&liveSessions{env: l}).sessionsDir()
+func (flow *liveSessions) appendRegistered(sessions []LiveSession, table ops.ProcTable, seenClaude map[int]bool, curBin string) []LiveSession {
+	dir := flow.sessionsDir()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return sessions
@@ -238,7 +238,7 @@ func appendRegisteredSessions(l *runtimeEnv, sessions []LiveSession, table ops.P
 		if !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		sess, ok := readRegisteredSession(l, filepath.Join(dir, e.Name()), table, curBin)
+		sess, ok := flow.readRegistered(filepath.Join(dir, e.Name()), table, curBin)
 		if !ok {
 			continue
 		}
@@ -248,7 +248,8 @@ func appendRegisteredSessions(l *runtimeEnv, sessions []LiveSession, table ops.P
 	return sessions
 }
 
-func readRegisteredSession(l *runtimeEnv, path string, table ops.ProcTable, curBin string) (LiveSession, bool) {
+func (flow *liveSessions) readRegistered(path string, table ops.ProcTable, curBin string) (LiveSession, bool) {
+	l := flow.env
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return LiveSession{}, false
@@ -335,7 +336,8 @@ func (d *legacyDaemonLookup) profile(relayPID int) string {
 	return d.sessions[strconv.Itoa(relayPID)]
 }
 
-func appendLegacySessions(l *runtimeEnv, sessions []LiveSession, table ops.ProcTable, seenClaude map[int]bool) []LiveSession {
+func (flow *liveSessions) appendLegacy(sessions []LiveSession, table ops.ProcTable, seenClaude map[int]bool) []LiveSession {
+	l := flow.env
 	daemon := &legacyDaemonLookup{dir: l.dir}
 	for _, root := range sessionConfigRoots(l.profileDirs) {
 		sessions = appendLegacyRootSessions(root, daemon, sessions, table, seenClaude)
@@ -486,7 +488,7 @@ func (flow *launchController) reload(args []string) int {
 				return 2
 			}
 			if target != "" {
-				return extraArg(flow.env, "reload", a)
+				return (profileGuard{env: flow.env}).extraArg("reload", a)
 			}
 			target = a
 		}
@@ -496,14 +498,14 @@ func (flow *launchController) reload(args []string) int {
 		return 2
 	}
 
-	match := reloadTarget(flow.session, target, ifIdle)
+	match := (&liveSessions{env: flow.env}).reloadTarget(flow.session.routes, target, ifIdle)
 	if match == nil {
 		return 1
 	}
 
 	signal := "profile=" + match.Profile + "\nsession=" + match.SessionID
 	if model, effort, ok := flow.env.history().modelState(match.SessionID); ok {
-		if match.Profile == "" || modelKnown(flow.env, match.Profile, model) != 1 {
+		if match.Profile == "" || (routeInspector{env: flow.env}).modelKnown(match.Profile, model) != 1 {
 			signal += "\nmodel=" + model
 		}
 		signal += "\neffort=" + effort
@@ -543,23 +545,23 @@ func (flow *launchController) reload(args []string) int {
 	return 0
 }
 
-func reloadTarget(l *sessionState, target string, ifIdle bool) *LiveSession {
-	report := (&liveSessions{env: l.env}).discoverSessions()
+func (flow *liveSessions) reloadTarget(routes *adapterSession, target string, ifIdle bool) *LiveSession {
+	report := flow.discoverSessions()
 	match := findLiveSession(report.Sessions, target)
 	if match == nil {
-		l.env.err("no live ccmorph session matching '" + target + "'")
+		flow.env.err("no live ccmorph session matching '" + target + "'")
 		return nil
 	}
 	if match.Private {
-		l.env.err("cannot reload private session '" + target + "' (conversation is deleted on exit)")
+		flow.env.err("cannot reload private session '" + target + "' (conversation is deleted on exit)")
 		return nil
 	}
 	if !match.CanReload || match.RelayID == "" {
-		l.env.err("session '" + target + "' was launched by an older ccmorph binary without in-place reload support; relaunch it manually")
+		flow.env.err("session '" + target + "' was launched by an older ccmorph binary without in-place reload support; relaunch it manually")
 		return nil
 	}
 	if match.SessionID == "" {
-		l.env.err("session '" + target + "' has no Claude Code session id yet")
+		flow.env.err("session '" + target + "' has no Claude Code session id yet")
 		return nil
 	}
 	if ifIdle && match.Details.Status != "idle" {
@@ -567,10 +569,10 @@ func reloadTarget(l *sessionState, target string, ifIdle bool) *LiveSession {
 		if st == "" {
 			st = "unknown"
 		}
-		l.env.err("session '" + target + "' is not idle (status: " + st + ")")
+		flow.env.err("session '" + target + "' is not idle (status: " + st + ")")
 		return nil
 	}
-	if match.Profile != "" && !checkReloadProfile(l, match.Profile) {
+	if match.Profile != "" && !flow.checkReloadProfile(routes, match.Profile) {
 		return nil
 	}
 	return match
@@ -586,16 +588,16 @@ func findLiveSession(sessions []LiveSession, target string) *LiveSession {
 	return nil
 }
 
-func checkReloadProfile(l *sessionState, name string) bool {
-	if !profile.ValidName(name) || !l.env.exists(name) {
-		l.env.err("profile '" + name + "' no longer exists")
+func (flow *liveSessions) checkReloadProfile(routes *adapterSession, name string) bool {
+	if !profile.ValidName(name) || !flow.env.exists(name) {
+		flow.env.err("profile '" + name + "' no longer exists")
 		return false
 	}
-	f, ok := l.env.profiles.read(name)
+	f, ok := flow.env.profiles.read(name)
 	if !ok {
 		return false
 	}
-	return (hopFlow{env: l.env, routes: l.routes}).hopCheck(name, f)
+	return (hopFlow{env: flow.env, routes: routes}).hopCheck(name, f)
 }
 
 // execInstalled replaces this launcher process in-place with the currently

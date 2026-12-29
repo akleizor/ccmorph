@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -63,7 +64,7 @@ func (h *edgeHandoff) init(e *Edge) {
 	h.ctx, h.cancel = context.WithCancel(context.Background())
 	if h.leaseFn == nil && e.Daemon != nil {
 		h.leaseFn = func(ctx context.Context, profile, model string) (string, lease, error) {
-			return daemonLease(e, ctx, profile, model)
+			return daemonLease(ctx, e.Daemon, e.Parent, e.Log, profile, model)
 		}
 	}
 	if started, ok := ProcStarted(os.Getpid()); ok {
@@ -130,20 +131,20 @@ func (h *edgeHandoff) acquireLease(profile, model string) (string, lease, error)
 	return h.leaseFn(h.stopCtx(), profile, model)
 }
 
-func daemonLease(e *Edge, ctx context.Context, profile, model string) (string, lease, error) {
-	if e.Daemon == nil {
+func daemonLease(ctx context.Context, daemon *DaemonConfig, parent int, log io.Writer, profile, model string) (string, lease, error) {
+	if daemon == nil {
 		return "", nil, errors.New("no daemon lease capability")
 	}
 	name := profile
 	if name == "" {
-		name = e.Daemon.RouteProfile
+		name = daemon.RouteProfile
 	}
 	if name == "" {
 		return "", nil, errors.New("daemon route profile is empty")
 	}
-	l, ok := daemonclient.AcquireDaemonLeaseContext(ctx, e.Daemon.Core, e.Daemon.CoreVersion, e.Daemon.StateDir, e.Daemon.Profiles, name, model, "subagent", e.Parent, e.Log)
+	l, ok := daemonclient.AcquireDaemonLeaseContext(ctx, daemon.Core, daemon.CoreVersion, daemon.StateDir, daemon.Profiles, name, model, "subagent", parent, log)
 	if !ok {
-		return "", nil, fmt.Errorf("daemon lease for %q failed (see %s)", name, daemonclient.DaemonLogPath(e.Daemon.StateDir))
+		return "", nil, fmt.Errorf("daemon lease for %q failed (see %s)", name, daemonclient.DaemonLogPath(daemon.StateDir))
 	}
 	return "http://127.0.0.1:" + l.Port, l, nil
 }
@@ -166,8 +167,8 @@ func (h *edgeHandoff) stopLeases() {
 	}
 }
 
-func heldPath(e *Edge) string {
-	return filepath.Join(e.bridge(), "held."+strconv.Itoa(e.Parent)+".json")
+func heldPath(bridgeDir string, parent int) string {
+	return filepath.Join(bridgeDir, "held."+strconv.Itoa(parent)+".json")
 }
 
 // PublishHeld says which handoffs this proxy holds (no key): held.<parent
@@ -198,23 +199,23 @@ func (h *edgeHandoff) publishHeld(e *Edge) error {
 		started = e.ParentStarted
 	}
 	b, _ := json.Marshal(map[string]any{"edge": e.Parent, "edge_started": started, "profiles": profiles})
-	path := heldPath(e)
+	path := heldPath(e.bridge(), e.Parent)
 	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: filepath.Base(path) + ".*.tmp", Data: b, Mode: 0o600})
 }
 
 // handoffMatches reports whether a handoff is for this proxy's own edge: that pid and that start.
-func handoffMatches(e *Edge, h map[string]any) bool {
-	if e.Parent == 0 {
+func handoffMatches(parent int, parentStarted string, h map[string]any) bool {
+	if parent == 0 {
 		return true
 	}
 	if v, ok := h["edge"]; ok {
-		if f, isNum := v.(float64); !isNum || int(f) != e.Parent {
+		if f, isNum := v.(float64); !isNum || int(f) != parent {
 			return false
 		}
 	}
 	if v, ok := h["edge_started"]; ok {
 		s, isStr := v.(string)
-		if (!isStr && v != nil) || s != e.ParentStarted {
+		if (!isStr && v != nil) || s != parentStarted {
 			return false
 		}
 	}
@@ -304,7 +305,7 @@ func (h *edgeHandoff) take(e *Edge, profile string) {
 		return
 	}
 	peeked := parseHandoff(b)
-	if _, ok := handoffEndpoint(peeked); ok && !handoffMatches(e, peeked) {
+	if _, ok := handoffEndpoint(peeked); ok && !handoffMatches(e.Parent, e.ParentStarted, peeked) {
 		return // another edge's proxy is the one --switch waits for
 	}
 	h.moveHandoff(e, profile, hand, taken)
@@ -329,7 +330,7 @@ func (h *edgeHandoff) acceptMovedHandoff(e *Edge, profile, hand, taken string) {
 	if !ok {
 		return // routes nothing: removed, unrecorded
 	}
-	if !handoffMatches(e, moved) {
+	if !handoffMatches(e.Parent, e.ParentStarted, moved) {
 		os.Link(taken, hand) // another edge's, moved by a race: back, unless a newer stands
 		return
 	}
@@ -399,7 +400,7 @@ func (e *Edge) ForgetHeld() {
 	if e.Inference == "" || e.Parent == 0 {
 		return
 	}
-	forgetOwned(heldPath(e), e.ParentStarted)
+	forgetOwned(heldPath(e.bridge(), e.Parent), e.ParentStarted)
 	forgetOwned(servedPath(e.bridge(), e.Parent), e.ParentStarted)
 }
 

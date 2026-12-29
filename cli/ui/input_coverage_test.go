@@ -93,11 +93,11 @@ func TestUIExtraPickKeysOnPipe(t *testing.T) {
 	pipeAnswers(t, "2")
 	theme := uiTheme{}
 	rows := []string{"one\tFirst", "two\tSecond"}
-	if id, rc, handled := theme.numberedKeys("Choose", rows, "labels", false); id != "" || rc != 0 || handled {
+	if id, rc, handled := (numberedPicker{theme: theme}).numberedKeys("Choose", rows, "labels", false); id != "" || rc != 0 || handled {
 		t.Fatalf("raw picker accepted a pipe: %q, %d, %t", id, rc, handled)
 	}
 	out := captureStderr(t, func() {
-		if id, rc := theme.numbered("Choose", rows, "labels"); id != "two" || rc != 0 {
+		if id, rc := (numberedPicker{theme: theme}).numbered("Choose", rows, "labels"); id != "two" || rc != 0 {
 			t.Errorf("fallback = %q, %d; want two, 0", id, rc)
 		}
 	})
@@ -125,7 +125,7 @@ func TestNumberedExtraAnswers(t *testing.T) {
 			pipeAnswers(t, tc.answers...)
 			var id string
 			var rc int
-			out := captureStderr(t, func() { id, rc = (uiTheme{}).numbered("Choose", tc.rows, "labels") })
+			out := captureStderr(t, func() { id, rc = (numberedPicker{}).numbered("Choose", tc.rows, "labels") })
 			if id != tc.id || rc != tc.rc || !strings.Contains(out, tc.message) {
 				t.Fatalf("numbered = %q, %d; output %q", id, rc, out)
 			}

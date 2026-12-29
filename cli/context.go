@@ -89,12 +89,17 @@ type contextProjection struct {
 	startProbe func(string)
 }
 
+// contextPlanner computes context windows, reads launch diagnostics, and
+// projects profile settings for a single launch pass.
+type contextPlanner struct{ env *runtimeEnv }
+
 func (flow *contextProjector) contextEnv(name string, penv []string, explicit, defaultModel, launchModel string,
 	resumeCarried, needsAdapter, isProvider, subcommand, userAutoCompact bool, projection contextProjection) ([]string, bool) {
-	penv, window := planContextWindow(flow.env, name, penv, explicit, defaultModel, needsAdapter, isProvider)
+	cp := contextPlanner{env: flow.env}
+	penv, window := cp.planContextWindow(name, penv, explicit, defaultModel, needsAdapter, isProvider)
 	userACW, pacw := effectiveContextACW(penv, window)
 
-	penv, advisories, withhold, ok := applyContextDiagnostics(flow.env, name, penv, pacw, window.ceiling, needsAdapter || isProvider, userAutoCompact, projection.chosen)
+	penv, advisories, withhold, ok := cp.applyContextDiagnostics(name, penv, pacw, window.ceiling, needsAdapter || isProvider, userAutoCompact, projection.chosen)
 	if !ok {
 		return nil, false
 	}
@@ -106,7 +111,7 @@ func (flow *contextProjector) contextEnv(name string, penv []string, explicit, d
 		}
 		penv = append(envDrop(penv, kv[0]), kv[0]+"="+kv[1])
 	}
-	if !projectContextSettings(flow.env, name, acwArg, penv, subcommand, projection) {
+	if !cp.projectContextSettings(name, acwArg, penv, subcommand, projection) {
 		return nil, false
 	}
 	if withhold {
@@ -129,32 +134,34 @@ type contextWindow struct {
 	refresh                        bool
 }
 
-func planContextWindow(l *runtimeEnv, name string, penv []string, explicit, defaultModel string, needsAdapter, isProvider bool) ([]string, contextWindow) {
+func (cp contextPlanner) planContextWindow(name string, penv []string, explicit, defaultModel string, needsAdapter, isProvider bool) ([]string, contextWindow) {
+	l := cp.env
 	if envHas(penv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS") {
 		ceiling := ""
 		if value, ok := envGet(penv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"); ok {
 			ceiling = engineInt(value)
 		}
-		plw, _ := launchWindow(l, name, "", false)
+		plw, _ := (windowReader{env: l}).launchWindow(name, "", false)
 		return penv, contextWindow{ceiling: ceiling, saved: field(plw, 6)}
 	}
 
 	pbase, _ := envGet(penv, "ANTHROPIC_BASE_URL")
-	pmodel := contextProbeModel(l, name, penv, explicit, defaultModel)
+	pmodel := cp.contextProbeModel(name, penv, explicit, defaultModel)
 	// The probe sizes the window the engine sizes, so it cuts the marker
 	// where the engine does (modelid.CutWindowMarker), anywhere in the id.
-	plw, modelACW := launchWindow(l, name, modelid.CutWindowMarker(pmodel), needsAdapter || isProvider)
+	plw, modelACW := (windowReader{env: l}).launchWindow(name, modelid.CutWindowMarker(pmodel), needsAdapter || isProvider)
 	pwin, refresh := contextProbedWindow(plw, pmodel, needsAdapter, isProvider)
 	pceil, setCeiling := contextCeiling(plw, modelACW, pwin, pmodel)
 	if setCeiling {
 		penv = append(penv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS="+pceil)
 		l.log("window ceiling profile=" + name + " tokens=" + pceil)
 	}
-	derived, refreshUnprobed := deriveContextWindow(l, name, penv, plw, pwin, pmodel, pbase, needsAdapter, isProvider)
+	derived, refreshUnprobed := cp.deriveContextWindow(name, penv, plw, pwin, pmodel, pbase, needsAdapter, isProvider)
 	return penv, contextWindow{model: pmodel, ceiling: pceil, derived: derived, saved: field(plw, 6), modelACW: modelACW, refresh: refresh || refreshUnprobed}
 }
 
-func contextProbeModel(l *runtimeEnv, name string, penv []string, explicit, defaultModel string) string {
+func (cp contextPlanner) contextProbeModel(name string, penv []string, explicit, defaultModel string) string {
+	l := cp.env
 	pmodel, _ := envGet(penv, "ANTHROPIC_MODEL")
 	if explicit != "" {
 		pmodel = explicit
@@ -222,7 +229,8 @@ func contextCeiling(plw []string, modelACW map[string]int64, pwin, pmodel string
 	return pceil, false
 }
 
-func deriveContextWindow(l *runtimeEnv, name string, penv, plw []string, pwin, pmodel, pbase string, needsAdapter, isProvider bool) (derived string, refresh bool) {
+func (cp contextPlanner) deriveContextWindow(name string, penv, plw []string, pwin, pmodel, pbase string, needsAdapter, isProvider bool) (derived string, refresh bool) {
+	l := cp.env
 	if _, ok := posInt(pwin); ok {
 		if !envHas(penv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW") {
 			derived = ops.ClampACW(pwin)
@@ -266,7 +274,8 @@ type contextDiagnostics struct {
 	invariant                      []ops.Record
 }
 
-func readContextDiagnostics(l *runtimeEnv, name string, penv []string, pacw, pceil string, routeKeys []string, chosen map[string]bool) contextDiagnostics {
+func (cp contextPlanner) readContextDiagnostics(name string, penv []string, pacw, pceil string, routeKeys []string, chosen map[string]bool) contextDiagnostics {
+	l := cp.env
 	pct, maxout, no1m := (&contextProjector{env: l}).triggerEnv(penv)
 	pctInEnv := envHas(penv, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
 	hdrKey := ""
@@ -299,7 +308,8 @@ func readContextDiagnostics(l *runtimeEnv, name string, penv []string, pacw, pce
 	return result
 }
 
-func applyContextDiagnostics(l *runtimeEnv, name string, penv []string, pacw, pceil string, routed, userAutoCompact bool, chosen map[string]bool) ([]string, []string, bool, bool) {
+func (cp contextPlanner) applyContextDiagnostics(name string, penv []string, pacw, pceil string, routed, userAutoCompact bool, chosen map[string]bool) ([]string, []string, bool, bool) {
+	l := cp.env
 	var defaults, routeKeys []string
 	if routed {
 		defaults = routeDefaults
@@ -309,7 +319,7 @@ func applyContextDiagnostics(l *runtimeEnv, name string, penv []string, pacw, pc
 			routeKeys = append(routeKeys, k)
 		}
 	}
-	diag := readContextDiagnostics(l, name, penv, pacw, pceil, routeKeys, chosen)
+	diag := cp.readContextDiagnostics(name, penv, pacw, pceil, routeKeys, chosen)
 	policyPct := diag.policyPct
 	if !userAutoCompact && !diag.pctInEnv && !diag.pctSet {
 		if policyPct == "" {
@@ -333,12 +343,13 @@ func applyContextDiagnostics(l *runtimeEnv, name string, penv []string, pacw, pc
 			}
 		}
 	}
-	advisories := contextHazardAdvisories(l, name, pacw, pceil, penv, diag)
+	advisories := cp.contextHazardAdvisories(name, pacw, pceil, penv, diag)
 	(&contextProjector{env: l}).reportInvariant(name, diag.invariant)
 	return penv, advisories, diag.withhold, true
 }
 
-func contextHazardAdvisories(l *runtimeEnv, name, pacw, pceil string, penv []string, diag contextDiagnostics) []string {
+func (cp contextPlanner) contextHazardAdvisories(name, pacw, pceil string, penv []string, diag contextDiagnostics) []string {
+	l := cp.env
 	var advisories []string
 	if diag.withhold {
 		if diag.hazardDone {
@@ -406,7 +417,8 @@ func usageTagEnv() [][2]string {
 	return out
 }
 
-func projectContextSettings(l *runtimeEnv, name string, acwArg, penv []string, subcommand bool, projection contextProjection) bool {
+func (cp contextPlanner) projectContextSettings(name string, acwArg, penv []string, subcommand bool, projection contextProjection) bool {
+	l := cp.env
 	var rc int
 	if !subcommand {
 		rc = (&contextProjector{env: l}).prepareAndProject(name, acwArg, penv, projection)
@@ -441,7 +453,7 @@ func (flow *contextProjector) prepareAndProject(name string, acwArg, penv []stri
 		}
 	}
 	prepare := flow.env.profiles.storeArgs("prepare-launch", name, "")
-	prepare.Materialize = settingsArgv(flow.env, projection.usageHook, "materialize", name, projectionArgs(acwArg, penv)...)
+	prepare.Materialize = (profileSetup{env: flow.env}).settingsArgv(projection.usageHook, "materialize", name, projectionArgs(acwArg, penv)...)
 	_, rc := flow.env.profiles.runStore(prepare, os.Stderr)
 	switch rc {
 	case 0:
@@ -454,7 +466,7 @@ func (flow *contextProjector) prepareAndProject(name string, acwArg, penv []stri
 }
 
 func (flow *contextProjector) projectSettings(name, saved string, acwArg, penv []string, usageHook string) int {
-	argv := settingsArgv(flow.env, usageHook, "materialize", name, append([]string{"--saved", saved}, projectionArgs(acwArg, penv)...)...)
+	argv := (profileSetup{env: flow.env}).settingsArgv(usageHook, "materialize", name, append([]string{"--saved", saved}, projectionArgs(acwArg, penv)...)...)
 	// The projection writes the profile layer, so it takes the profile's live
 	// lock — the launch's own descriptor when it holds one — rather than a
 	// second process's wait on it (#939).
@@ -484,7 +496,7 @@ func (flow *contextProjector) probeNudge(name string) *exec.Cmd {
 		return nil
 	}
 	flow.env.logInit()
-	f, err := os.OpenFile(logOrNull(flow.env), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(logOrNull(flow.env.logPath), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		f, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	}

@@ -42,5 +42,5 @@ func startPaidForwarderOwned(base, proxy, key string, env map[string]string, tb 
 		}
 	}()
 	target, _ := url.Parse(base)
-	return "http://" + ln.Addr().String() + target.EscapedPath(), func() { shutdownServer(server); _ = ln.Close() }, nil
+	return "http://" + ln.Addr().String() + target.EscapedPath(), func() { shutdownServer(server, defaultInstanceShutdownTimeout); _ = ln.Close() }, nil
 }

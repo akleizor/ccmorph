@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -59,7 +60,18 @@ func fzfArgs(version string, n, lines int, prompt string, theme []string) []stri
 
 // fzfVersion is the installed fzf's --version line, empty when it cannot run.
 func fzfVersion(bin string) string {
-	out, err := exec.Command(bin, "--version").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--version")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return ""
 	}
@@ -141,7 +153,7 @@ func (t uiTheme) search(prompt string, rows []string) (string, int) {
 		return t.searchFZF(fzf, prompt, rows)
 	}
 	if isTTY(0) {
-		return t.numbered(prompt, rows, "labels")
+		return numberedPicker{theme: t}.numbered(prompt, rows, "labels")
 	}
 	// Neither stdin nor /dev/tty answers this call, and there is no fzf that
 	// could answer without one (or a dumb terminal that forbids it).

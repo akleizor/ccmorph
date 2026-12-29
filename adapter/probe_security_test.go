@@ -32,16 +32,17 @@ func TestProbeBoundsOversizedResponses(t *testing.T) {
 		maxListingBodyBytes = oldListingMax
 	})
 
-	if status, note := postImpl(context.Background(), srv.URL+"/v1/messages", map[string]any{"model": "m"}, nil); status != 0 || !strings.Contains(note, "exceeded 64 bytes") {
+	p := defaultProber()
+	if status, note := p.postImpl(context.Background(), srv.URL+"/v1/messages", map[string]any{"model": "m"}, nil); status != 0 || !strings.Contains(note, "exceeded 64 bytes") {
 		t.Fatalf("postImpl oversized = (%d, %q), want (0, exceeded 64 bytes)", status, note)
 	}
 	if got := postJSONContext(context.Background(), srv.URL+"/v1/messages", map[string]any{"model": "m"}, nil); got != nil {
 		t.Fatalf("postJSON oversized = %v, want nil", got)
 	}
-	if _, _, err := inventoryListing(context.Background(), srv.URL, "k", srv.Client()); err == nil || !strings.Contains(err.Error(), "exceeded 64 bytes") {
+	if _, _, err := p.inventoryListing(context.Background(), srv.URL, "k", srv.Client()); err == nil || !strings.Contains(err.Error(), "exceeded 64 bytes") {
 		t.Fatalf("inventoryListing oversized err = %v, want exceeded 64 bytes", err)
 	}
-	if dialect, note, status := dialectAuto(context.Background(), srv.URL, "k", "m"); dialect != "unusable" || status != 0 || !strings.Contains(note, "exceeded 64 bytes") {
+	if dialect, note, status := p.dialectAuto(context.Background(), srv.URL, "k", "m"); dialect != "unusable" || status != 0 || !strings.Contains(note, "exceeded 64 bytes") {
 		t.Fatalf("dialectAuto oversized = (%q, %q, %d), want unusable + exceeded 64 bytes", dialect, note, status)
 	}
 }
@@ -58,7 +59,7 @@ func TestClassifyAndProbeRedactBaseURLUserinfo(t *testing.T) {
 	}
 	t.Cleanup(func() { probeClient = oldClient })
 
-	if _, _, err := inventoryListing(context.Background(), rawBase, "k", nil); err == nil {
+	if _, _, err := defaultProber().inventoryListing(context.Background(), rawBase, "k", nil); err == nil {
 		t.Fatal("expected inventoryListing transport error")
 	} else if strings.Contains(err.Error(), "top-pass") || strings.Contains(err.Error(), "alice") {
 		t.Fatalf("inventoryListing error leaked userinfo: %v", err)
@@ -72,11 +73,10 @@ func TestClassifyAndProbeRedactBaseURLUserinfo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	invCtx := withProbeHooks(context.Background(), probeHooks{
-		inventory: func(_ context.Context, base, _ string, _ *http.Client) ([]any, []string, error) {
-			return nil, nil, errors.New("inventory boom")
-		},
-	})
+	boom := defaultProber()
+	boom.inventory = func(_ context.Context, base, _ string, _ *http.Client) ([]any, []string, error) {
+		return nil, nil, errors.New("inventory boom")
+	}
 
 	var stderr bytes.Buffer
 	oldOut := os.Stderr
@@ -85,7 +85,7 @@ func TestClassifyAndProbeRedactBaseURLUserinfo(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.Stderr = w
-	_, clsErr := classifyLockedContext(invCtx, rawBase, "k", cache, "", true, nil, &classifyFallback)
+	_, clsErr := boom.classifyLockedContext(context.Background(), rawBase, "k", cache, "", true, nil, &classifyFallback)
 	w.Close()
 	os.Stderr = oldOut
 	_, _ = stderr.ReadFrom(r)

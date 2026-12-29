@@ -97,7 +97,7 @@ func (m *managedRC) running() bool {
 		return false
 	}
 	if m.adopted != "" {
-		return (ProcessMatch{}).EdgeIdentity(m.process.Pid, m.adopted)
+		return defaultProcessMatch().EdgeIdentity(m.process.Pid, m.adopted)
 	}
 	select {
 	case <-m.done:
@@ -178,7 +178,9 @@ type hostsSupervisor struct {
 
 func newHostsSupervisor(rt *Runtime, config string) *hostsSupervisor {
 	s := &hostsSupervisor{rt: rt, bridge: newLogicalPath(rt.EdgesRoot()).parent().String(), edges: map[string]*managedRC{}, hosts: map[string]*managedRC{}}
-	s.reload = NewConfigReloader(config, rt.StateRoot(), NewEnvSession(rt), s.logf)
+	env := NewEnvSession(rt)
+	env.Log = func(msg string) { s.logf("%s", msg) }
+	s.reload = NewConfigReloader(config, rt.StateRoot(), env, s.logf)
 	if b, err := ReadRecordBytes(newLogicalPath(s.bridge).join("inference-wanted").String(), MaxRecordBytes); err == nil {
 		s.applied = Some(strings.TrimSpace(string(b)))
 	}
@@ -328,8 +330,9 @@ func (s *hostsSupervisor) reconcile(now time.Time, live, want map[string]*manage
 func (s *hostsSupervisor) adopt(now time.Time, m *managedRC, route string, edge EdgeRecord) {
 	pid := edge.PID.Value
 	started, known := agentproxy.ProcStarted(pid)
-	_, argv, ok := (ProcessMatch{}).ImageOf(pid)
-	if !ok || !known || !IsOurEdge(argv, route) || !(ProcessMatch{}).EdgeIdentity(pid, started) {
+	pm := defaultProcessMatch()
+	_, argv, ok := pm.ImageOf(pid)
+	if !ok || !known || !IsOurEdge(argv, route) || !pm.EdgeIdentity(pid, started) {
 		m.started = now
 		m.delay(now)
 		s.logf("cannot adopt %s: process %d is not an identified edge", route, pid)

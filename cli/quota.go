@@ -27,7 +27,7 @@ func (flow *contextProjector) context(args []string) int {
 		return rc
 	}
 	if hasValue {
-		return setModelContext(flow.env, name, model, value)
+		return (quotaCLI{env: flow.env}).setModelContext(name, model, value)
 	}
 	_, fields, err := ctxwindow.ReadConf(flow.env.conf(name))
 	if err != nil {
@@ -51,7 +51,7 @@ func (flow *contextProjector) context(args []string) int {
 	// is all it could ever answer: it is named instead (#268). A pin set by
 	// hand still reads back, and a route whose listing cannot be read keeps
 	// answering.
-	if label != "manual" && listingKnown(flow.env, name, model) == 1 {
+	if label != "manual" && (routeInspector{env: flow.env}).listingKnown(name, model) == 1 {
 		flow.env.err(notServedAdvice(model, name, f["type"]))
 		return 1
 	}
@@ -94,8 +94,12 @@ func parseContextArgs(flow *contextProjector, args []string) (name, model, value
 	return name, model, "", false, 0
 }
 
-func setModelContext(l *runtimeEnv, name, model, value string) int {
-	err, ok := windowCall(l, "set context", name, func() error { return ctxwindow.SetContext(name, model, value) })
+// quotaCLI executes context-limit writes and quota/spend reporting.
+type quotaCLI struct{ env *runtimeEnv }
+
+func (q quotaCLI) setModelContext(name, model, value string) int {
+	l := q.env
+	err, ok := windowCall(windowReader{env: l}, "set context", name, func() error { return ctxwindow.SetContext(name, model, value) })
 	if !ok {
 		return 1
 	}
@@ -178,8 +182,9 @@ func (flow *contextProjector) contextUnlisted(name, want string, f map[string]st
 // quota is `ccmorph quota [profile] [--json]`. Each secret reaches the core on
 // stdin, never in argv.
 func (flow *contextProjector) quota(args []string) int {
+	q := quotaCLI{env: flow.env}
 	if len(args) >= 2 && args[0] == "spend" && args[1] == "--task" {
-		return quotaTaskSpend(flow.env, args)
+		return q.taskSpend(args)
 	}
 	asJSON, only := false, ""
 	for _, a := range args {
@@ -187,7 +192,7 @@ func (flow *contextProjector) quota(args []string) int {
 		case a == "--json":
 			asJSON = true
 		case only != "":
-			return extraArg(flow.env, "quota", a)
+			return (profileGuard{env: flow.env}).extraArg("quota", a)
 		default:
 			only = a
 		}
@@ -224,10 +229,11 @@ func (flow *contextProjector) quota(args []string) int {
 		return 0
 	}
 	input := flow.quotaInputWith(names, loaded)
-	return runQuotaReport(flow.env, input, asJSON)
+	return q.runReport(input, asJSON)
 }
 
-func quotaTaskSpend(l *runtimeEnv, args []string) int {
+func (q quotaCLI) taskSpend(args []string) int {
+	l := q.env
 	if len(args) < 3 || len(args) > 4 || !wire.ValidTaskTag(args[2]) || strings.HasPrefix(args[2], "--") || (len(args) == 4 && args[3] != "--json") {
 		l.err("usage: ccmorph quota spend --task ID [--json]")
 		return 2
@@ -248,7 +254,8 @@ func quotaTaskSpend(l *runtimeEnv, args []string) int {
 	return 0
 }
 
-func runQuotaReport(l *runtimeEnv, input string, asJSON bool) int {
+func (q quotaCLI) runReport(input string, asJSON bool) int {
+	l := q.env
 	flags := []string{}
 	if asJSON {
 		flags = append(flags, "--json")

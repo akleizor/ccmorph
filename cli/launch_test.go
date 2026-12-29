@@ -25,7 +25,6 @@ import (
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/store"
-	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
@@ -793,7 +792,7 @@ func TestHomeUnsetOneProfileRootForLauncherAndProbe(t *testing.T) {
 	// The probe answers through its own spelling: HOME unset again, because
 	// the launcher's resolution re-exported the account's (#138).
 	os.Unsetenv("HOME")
-	if got := ctxwindow.StateDir(); got != want {
+	if got := paths.ProfileRoot(); got != want {
 		t.Fatalf("probe root = %q, want the launcher's %q", got, want)
 	}
 }
@@ -1976,7 +1975,7 @@ func TestPersonAnswersRequiresTheLiveLockBeforeClaudeStarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.Stderr = w
-	ok := personAnswers(l.runtimeEnv(), "p", false)
+	ok := (profileSetup{env: l.runtimeEnv()}).personAnswers("p", false)
 	w.Close()
 	os.Stderr = saved
 	note, _ := io.ReadAll(r)

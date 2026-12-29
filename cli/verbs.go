@@ -87,10 +87,11 @@ func (flow *verbCLI) verb(args []string) int {
 	case "serve":
 		return flow.serve(rest)
 	}
-	return auxiliaryVerb(flow.env, verb, rest)
+	return flow.auxiliaryVerb(verb, rest)
 }
 
-func auxiliaryVerb(env *runtimeEnv, verb string, args []string) int {
+func (flow *verbCLI) auxiliaryVerb(verb string, args []string) int {
+	env := flow.env
 	switch verb {
 	case "get", "set":
 		return (&configFlow{env: env}).getSet(verb, args)
@@ -220,9 +221,19 @@ func (flow *profileStore) accountModel(name string) string {
 	return v
 }
 
+// profileGuard formats profile-name, missing-profile and argument refusals.
+type profileGuard struct{ env *runtimeEnv }
+
+// extraArg refuses a word beyond what the command takes, naming it.
+func (g profileGuard) extraArg(verb, word string) int {
+	g.env.err("unexpected argument '" + word + "'")
+	g.env.err("usage: " + usageLine(verb))
+	return 2
+}
+
 // modelSource is the conf's model_source marker; "" when none or unreadable.
-func modelSource(flow *runtimeEnv, name string) string {
-	v, rc := flow.profiles.configStoreQ("get", name, "model_source")
+func (g profileGuard) modelSource(name string) string {
+	v, rc := g.env.profiles.configStoreQ("get", name, "model_source")
 	if rc != 0 {
 		return ""
 	}
@@ -230,50 +241,50 @@ func modelSource(flow *runtimeEnv, name string) string {
 }
 
 // modelOrigin is where the profile's shown model came from, in every screen's words (#862).
-func (flow *runtimeEnv) modelOrigin(name string) string {
-	return ops.ModelOrigin(modelSource(flow, name))
+func (g profileGuard) modelOrigin(name string) string {
+	return ops.ModelOrigin(g.modelSource(name))
 }
 
-func (flow *runtimeEnv) accountsHint() {
-	if names := flow.profiles.confNames(); len(names) > 0 {
-		flow.err("profiles: " + strings.Join(names, " "))
+func (g profileGuard) accountsHint() {
+	if names := g.env.profiles.confNames(); len(names) > 0 {
+		g.env.err("profiles: " + strings.Join(names, " "))
 	}
 }
 
 // noProfileMsg is the one answer every verb gives a name with no .conf: the
 // profiles that do exist, or how to make the first.
-func (flow *runtimeEnv) noProfileMsg(name string) string {
-	if twin := flow.profiles.caseTwin(name); twin != "" {
+func (g profileGuard) noProfileMsg(name string) string {
+	if twin := g.env.profiles.caseTwin(name); twin != "" {
 		return "no profile '" + name + "'. Did you mean '" + twin + "'? Profile names match letter case exactly."
 	}
-	if names := flow.profiles.confNames(); len(names) > 0 {
+	if names := g.env.profiles.confNames(); len(names) > 0 {
 		return "no profile '" + name + "'. Profiles: " + strings.Join(names, " ")
 	}
 	return "no profile '" + name + "'. " + noProfilesMsg
 }
 
-func (flow *runtimeEnv) noProfile(name string) { flow.err(flow.noProfileMsg(name)) }
+func (flow *runtimeEnv) noProfile(name string) { flow.err(profileGuard{env: flow}.noProfileMsg(name)) }
 
 // badNameMsg is profile.BadNameMsg plus the profiles that do exist, when any:
 // one line, the same from every verb, and the list that spots a typo the way
 // the no-profile reply does (#228, #373).
-func (flow *runtimeEnv) badNameMsg(name string) string {
-	return flow.nameRefusal(profile.BadNameMsg(name))
+func (g profileGuard) badNameMsg(name string) string {
+	return g.nameRefusal(profile.BadNameMsg(name))
 }
 
 // rmBadNameMsg is badNameMsg in rm's voice: rm takes the legacy range, so the
 // length reason names the bound rm applies (#551).
-func (flow *runtimeEnv) rmBadNameMsg(name string) string {
-	return flow.nameRefusal(profile.RemovableBadNameMsg(name))
+func (g profileGuard) rmBadNameMsg(name string) string {
+	return g.nameRefusal(profile.RemovableBadNameMsg(name))
 }
 
 // nameRefusal appends the profiles that do exist, when any, so a refusal's one
 // line spots a typo the way the no-profile reply does. A name the validator
 // refuses is not among them: a message that will not touch a name must not
 // call it a profile in the same breath (GH-915).
-func (flow *runtimeEnv) nameRefusal(msg string) string {
+func (g profileGuard) nameRefusal(msg string) string {
 	var names []string
-	for _, n := range flow.profiles.confNames() {
+	for _, n := range g.env.profiles.confNames() {
 		if profile.ValidName(n) {
 			names = append(names, n)
 		}
@@ -287,22 +298,23 @@ func (flow *runtimeEnv) nameRefusal(msg string) string {
 // badName is the refusal a verb gives a word that can never be a profile name
 // (#373). A name left out is a usage fault, not a bad word.
 func (flow *runtimeEnv) badName(verb, name string) int {
-	return flow.refuseName(verb, name, flow.badNameMsg)
+	g := profileGuard{env: flow}
+	return g.refuseName(verb, name, g.badNameMsg)
 }
 
 // rmBadName is badName for the one verb whose name rule is wider than
 // ValidName's: the refusal names rm's own bound (#551).
-func (flow *runtimeEnv) rmBadName(verb, name string) int {
-	return flow.refuseName(verb, name, flow.rmBadNameMsg)
+func (g profileGuard) rmBadName(verb, name string) int {
+	return g.refuseName(verb, name, g.rmBadNameMsg)
 }
 
 // refuseName prints a name refusal and is the exit it gives.
-func (flow *runtimeEnv) refuseName(verb, name string, msg func(string) string) int {
+func (g profileGuard) refuseName(verb, name string, msg func(string) string) int {
 	if name == "" {
-		flow.err("usage: " + usageLine(verb))
+		g.env.err("usage: " + usageLine(verb))
 		return 1
 	}
-	flow.err(msg(name))
+	g.env.err(msg(name))
 	return 1
 }
 
@@ -344,7 +356,7 @@ func (flow *verbCLI) list(args []string) int {
 		if d.active {
 			marker, nameFmt = flow.env.colors.accent+"*"+flow.env.colors.reset, flow.env.colors.bold+d.name+flow.env.colors.reset
 		}
-		label := kindColour(flow.env, d) + d.kind + flow.env.colors.reset
+		label := kindColour(flow.env.colors, d) + d.kind + flow.env.colors.reset
 		if d.detail != "" {
 			label += flow.env.colors.dim + ": " + d.detail + flow.env.colors.reset
 		}
@@ -374,14 +386,14 @@ func (flow *verbCLI) list(args []string) int {
 // the profile menu (#489): the menu renders every kind in its single grey
 // theme, while `list`, a screen of its own, colours each kind so the types
 // read at a glance. The words come from the shared walk either way.
-func kindColour(flow *runtimeEnv, d profileDesc) string {
+func kindColour(colors palette, d profileDesc) string {
 	switch d.typ {
 	case "token":
-		return flow.colors.yellow
+		return colors.yellow
 	case "provider":
-		return flow.colors.accent
+		return colors.accent
 	default:
-		return flow.colors.cyan
+		return colors.cyan
 	}
 }
 
@@ -448,10 +460,10 @@ func (flow *verbCLI) use(args []string) int {
 		return 1
 	}
 	f, ok := flow.env.profiles.read(name)
-	if !ok || !setupProfileDir(flow.env, name, f["type"], liveSilent) {
+	if !ok || !(profileSetup{env: flow.env}).setupProfileDir(name, f["type"], liveSilent) {
 		return 1
 	}
-	if ok, sig := prepareWithSignals(flow.env, name, f["prepare_cmd"]); !ok {
+	if ok, sig := flow.prepareWithSignals(name, f["prepare_cmd"]); !ok {
 		if sig != 0 {
 			if sig != syscall.SIGQUIT {
 				signal.Reset(sig)
@@ -470,7 +482,7 @@ func (flow *verbCLI) use(args []string) int {
 	return 0
 }
 
-func prepareWithSignals(flow *runtimeEnv, name, cmd string) (bool, syscall.Signal) {
+func (flow *verbCLI) prepareWithSignals(name, cmd string) (bool, syscall.Signal) {
 	if cmd == "" {
 		return true, 0
 	}
@@ -491,7 +503,7 @@ func prepareWithSignals(flow *runtimeEnv, name, cmd string) (bool, syscall.Signa
 		case <-done:
 		}
 	}()
-	ok := prepare(ctx, flow, name, cmd)
+	ok := prepare(ctx, flow.env, name, cmd)
 	close(done)
 	return ok, syscall.Signal(got.Load())
 }
