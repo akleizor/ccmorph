@@ -284,7 +284,7 @@ func classifyContext(ctx context.Context, base, key, cache, required string, aut
 	defer lock.Close()
 	deadline := time.Now().Add(lockWait)
 	announced := false
-	for syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+	for paths.FlockFile(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 		if !time.Now().Before(deadline) {
 			return classificationLockTimeout(base, cache, required)
 		}

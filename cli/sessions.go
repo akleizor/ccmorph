@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -68,7 +67,7 @@ type LiveSession struct {
 	CWD       string         `json:"cwd,omitempty"`
 	Flags     []string       `json:"flags,omitempty"`
 	StartedAt int64          `json:"started_at,omitempty"`
-	Details   SessionDetails `json:"-"`
+	Details   SessionDetails `json:",embed"`
 }
 
 // SessionDetails comes from Claude Code's live session metadata.
@@ -77,30 +76,6 @@ type SessionDetails struct {
 	Status          string `json:"status,omitempty"`
 	StatusUpdatedAt int64  `json:"status_updated_at,omitempty"`
 	ClaudeVersion   string `json:"claude_version,omitempty"`
-}
-
-// Keep the CLI JSON flat even though Claude's metadata is grouped in Go.
-type liveSessionFields LiveSession
-
-type liveSessionJSON struct {
-	*liveSessionFields
-	SessionDetails
-}
-
-func (s LiveSession) MarshalJSON() ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	// Let the outer encoder decide whether to escape HTML.
-	enc.SetEscapeHTML(false)
-	err := enc.Encode(liveSessionJSON{liveSessionFields: (*liveSessionFields)(&s), SessionDetails: s.Details})
-	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), err
-}
-
-func (s *LiveSession) UnmarshalJSON(data []byte) error {
-	wire := liveSessionJSON{liveSessionFields: (*liveSessionFields)(s), SessionDetails: s.Details}
-	err := json.Unmarshal(data, &wire)
-	s.Details = wire.SessionDetails
-	return err
 }
 
 // DaemonStatus is the single ccmorph daemon's identity as `ccmorph sessions`

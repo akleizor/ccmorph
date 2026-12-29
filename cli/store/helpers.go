@@ -2,13 +2,12 @@ package store
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
-	"syscall"
 
 	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func jsonOut(v any) string { return string(ordjson.Marshal(v, false)) }
@@ -56,15 +55,7 @@ func ModelIDShape(v string) bool {
 	return v != "" && v != "?" && !strings.HasPrefix(v, "-") && !strings.HasPrefix(v, "@") && !hasSpace(v)
 }
 
-// flockSyscall is syscall.Flock; tests swap it to inject an interrupted call.
-var flockSyscall = syscall.Flock
-
 // flockFile takes how on fd, retrying when the kernel interrupts the call.
 func flockFile(fd, how int) error {
-	for {
-		err := flockSyscall(fd, how)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
-	}
+	return paths.FlockFile(fd, how)
 }

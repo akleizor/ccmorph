@@ -89,6 +89,53 @@ func scanLivenessProbes(tree fs.FS) ([]token.Position, error) {
 	return findings, nil
 }
 
+func scanDirectFlock(tree fs.FS) ([]token.Position, error) {
+	var findings []token.Position
+	files, err := walkNonTestGo(tree, func(path string, f *ast.File, fset *token.FileSet) {
+		if strings.HasPrefix(path, "util/paths/") {
+			return
+		}
+		sysNames, sysDot := importNames(f, "syscall")
+		ast.Inspect(f, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok && isPkgCall(call.Fun, sysNames, sysDot, "Flock") {
+				findings = append(findings, fset.PositionFor(call.Pos(), false))
+			}
+			return true
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	if files == 0 {
+		return nil, fmt.Errorf("flock single-owner guard scanned zero Go files")
+	}
+	return findings, nil
+}
+
+func TestFlockSingleOwner(t *testing.T) {
+	t.Parallel()
+	findings, err := scanDirectFlock(os.DirFS(repoRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pos := range findings {
+		t.Errorf("%s: direct syscall.Flock outside util/paths; use paths.FlockFile / paths.FlockContext", pos)
+	}
+
+	syn := fstest.MapFS{
+		"util/paths/ok.go": {Data: []byte("package paths\nimport \"syscall\"\nfunc f(fd int) { _ = syscall.Flock(fd, 0) }\n")},
+		"other/bad.go":     {Data: []byte("package other\nimport s \"syscall\"\nfunc f(fd int) { _ = s.Flock(fd, 0) }\n")},
+		"other/ok_test.go": {Data: []byte("package other\nimport \"syscall\"\nfunc f(fd int) { _ = syscall.Flock(fd, 0) }\n")},
+	}
+	got, err := scanDirectFlock(syn)
+	if err != nil {
+		t.Fatalf("self-test failed: %v", err)
+	}
+	if len(got) != 1 || got[0].Filename != "other/bad.go" {
+		t.Fatalf("self-test findings = %v, want [other/bad.go]", got)
+	}
+}
+
 func isPkgCall(fun ast.Expr, names map[string]bool, dot bool, target string) bool {
 	switch x := fun.(type) {
 	case *ast.SelectorExpr:

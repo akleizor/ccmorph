@@ -2,7 +2,6 @@ package util
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -58,15 +58,15 @@ func (d SharedDaemon) WriteRecord(fields ...string) error {
 // must not be recreated, but its old daemon can still be stopped.
 func (d *SharedDaemon) Release(endMarker, last func()) {
 	if f, err := os.OpenFile(d.MutexPath(), os.O_RDWR, 0); err == nil {
-		flockFile(int(f.Fd()), syscall.LOCK_EX)
+		paths.FlockFile(int(f.Fd()), syscall.LOCK_EX)
 		defer f.Close()
 	}
 	fd := int(d.Users.Fd())
-	flockFile(fd, syscall.LOCK_UN)
+	paths.FlockFile(fd, syscall.LOCK_UN)
 	if endMarker != nil {
 		endMarker()
 	}
-	if flockFile(fd, syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+	if paths.FlockFile(fd, syscall.LOCK_EX|syscall.LOCK_NB) == nil {
 		last()
 	}
 	d.Users.Close()
@@ -81,78 +81,11 @@ func LockFile(path string, how int) (*os.File, error) {
 }
 
 func lockFileContext(ctx context.Context, path string, how int) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := flockFileContext(ctx, int(f.Fd()), how); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
+	return paths.OpenLockedFileContext(ctx, path, os.O_CREATE|os.O_RDWR, how)
 }
 
 func OpenLockedFile(path string, flags, how int) (*os.File, error) {
-	f, err := os.OpenFile(path, flags, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := flockFile(int(f.Fd()), how); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
-}
-
-// flockSyscall is syscall.Flock; tests swap it to inject an interrupted call.
-var flockSyscall = syscall.Flock
-
-// flockFile takes how on fd, retrying when the kernel interrupts the call.
-// EINTR can come from async preemption and is not an answer about the lock:
-// treating it as contention makes a free lock read as held.
-func flockFile(fd, how int) error {
-	for {
-		err := flockSyscall(fd, how)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
-	}
-}
-
-func flockContended(err error) bool {
-	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
-}
-
-func flockFileContext(ctx context.Context, fd, how int) error {
-	if ctx == nil || ctx.Done() == nil || how&syscall.LOCK_NB != 0 {
-		return flockFile(fd, how)
-	}
-	var tick *time.Ticker
-	defer func() {
-		if tick != nil {
-			tick.Stop()
-		}
-	}()
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		err := flockSyscall(fd, how|syscall.LOCK_NB)
-		if errors.Is(err, syscall.EINTR) {
-			continue
-		}
-		if err == nil || !flockContended(err) {
-			return err
-		}
-		if tick == nil {
-			tick = time.NewTicker(10 * time.Millisecond)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-tick.C:
-		}
-	}
+	return paths.OpenLockedFile(path, flags, how)
 }
 
 // OthersHold is whether a session other than this one still holds the users
@@ -266,9 +199,10 @@ func routeHold(args []string, in io.Reader, out, errw io.Writer) int {
 	if ih := LockInstanceUsers(filepath.Dir(path), path); ih != nil {
 		defer ih.Close()
 	}
-	fmt.Fprint(out, "1") // the hold has landed
 	c := make(chan os.Signal, 1)
-	signal.Notify(c, syscall.SIGTERM, syscall.SIGINT)
+	signal.Notify(c, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	defer signal.Stop(c)
+	fmt.Fprint(out, "1") // the hold has landed
 	if !watch {
 		<-c
 		return 0

@@ -72,7 +72,7 @@ func HostsMain(argv []string, coreVersion string, stdout, stderr io.Writer) int 
 	if config == "" {
 		config = rt.ConfigPath()
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
 	defer stop()
 	tick := time.NewTicker(hostTick)
 	defer tick.Stop()

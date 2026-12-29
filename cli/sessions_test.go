@@ -104,6 +104,28 @@ func TestCurrentCorePathPrefersLibexecCore(t *testing.T) {
 	}
 }
 
+func TestLiveSessionFlatJSON(t *testing.T) {
+	t.Parallel()
+	session := LiveSession{SessionID: "session", Details: SessionDetails{Name: "<relay & tools>"}}
+	var out strings.Builder
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(session); err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"session_id":"session","relay_pid":0,"claude_pid":0,"profile":"","outdated":false,"can_reload":false,"private":false,"name":"<relay & tools>"}`
+	if got := strings.TrimSpace(out.String()); got != want {
+		t.Errorf("encoded session = %s, want %s", got, want)
+	}
+	var decoded LiveSession
+	if err := json.Unmarshal([]byte(want), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.SessionID != session.SessionID || decoded.Details != session.Details {
+		t.Errorf("decoded session = %+v, want %+v", decoded, session)
+	}
+}
+
 func TestSessionsListsLiveAndEnrichesClaudeState(t *testing.T) {
 	dir := t.TempDir()
 	profiles := t.TempDir()

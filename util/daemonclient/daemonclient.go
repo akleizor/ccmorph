@@ -9,7 +9,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -439,41 +438,14 @@ func lockStartupContext(ctx context.Context, stateDir string) (*os.File, func(),
 	if err := os.MkdirAll(DaemonRunDir(stateDir), 0o700); err != nil {
 		return nil, nil, err
 	}
-	lf, err := os.OpenFile(DaemonLockPath(stateDir), os.O_CREATE|os.O_RDWR, 0o600)
+	lf, err := paths.OpenLockedFileContext(ctx, DaemonLockPath(stateDir), os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := flockFileContext(ctx, lf); err != nil {
-		_ = lf.Close()
-		return nil, nil, err
-	}
 	return lf, func() {
-		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = paths.FlockFile(int(lf.Fd()), syscall.LOCK_UN)
 		_ = lf.Close()
 	}, nil
-}
-
-func flockFileContext(ctx context.Context, lf *os.File) error {
-	how := syscall.LOCK_EX
-	if ctx.Done() != nil {
-		how |= syscall.LOCK_NB
-	}
-	for {
-		err := syscall.Flock(int(lf.Fd()), how)
-		if err == nil {
-			return nil
-		}
-		if errors.Is(err, syscall.EINTR) {
-			continue
-		}
-		if ctx.Done() != nil && errors.Is(err, syscall.EWOULDBLOCK) {
-			if !sleepContext(ctx, 20*time.Millisecond) {
-				return ctx.Err()
-			}
-			continue
-		}
-		return err
-	}
 }
 
 func recheckUnderLock(ctx context.Context, sockPath string, reusable func(DaemonHealth) bool) bool {

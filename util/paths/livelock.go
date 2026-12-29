@@ -36,7 +36,7 @@ func FlockWithin(f *os.File, how int) bool { return flockWaiting(f, how, LockWai
 // waiting for other sessions to end. On failure, restored reports whether
 // the shared lock was retaken: a failed conversion can drop it on Linux.
 func TryUpgradeLive(f *os.File) (upgraded, restored bool) {
-	if flockRetry(syscall.Flock, int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+	if FlockFile(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
 		return true, false
 	}
 	return false, FlockWithin(f, syscall.LOCK_SH)
@@ -47,7 +47,7 @@ func TryUpgradeLive(f *os.File) (upgraded, restored bool) {
 func flockWaiting(f *os.File, how int, wait time.Duration, waiting func(), flock func(int, int) error) bool {
 	deadline := time.Now().Add(wait)
 	for first := true; ; first = false {
-		if flockRetry(flock, int(f.Fd()), how|syscall.LOCK_NB) == nil {
+		if flockRetry(nil, flock, int(f.Fd()), how|syscall.LOCK_NB) == nil {
 			return true
 		}
 		if first && waiting != nil {
@@ -56,18 +56,7 @@ func flockWaiting(f *os.File, how int, wait time.Duration, waiting func(), flock
 		if !time.Now().Before(deadline) {
 			return false
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// flockRetry takes how on fd, retrying when the kernel interrupts the call.
-// An interruption is asynchronous preemption, not an answer about the lock.
-func flockRetry(flock func(int, int) error, fd, how int) error {
-	for {
-		err := flock(fd, how)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
+		time.Sleep(flockPollInterval)
 	}
 }
 

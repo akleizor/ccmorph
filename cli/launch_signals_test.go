@@ -86,12 +86,17 @@ func TestLaunchMainSIGINTSubprocess(t *testing.T) {
 		}
 		os.Exit(2)
 	}
+	if os.Getenv("CCMORPH_USE_HELPER") == "1" {
+		os.Exit(Verb([]string{"main", "use", os.Getenv("CCMORPH_TEST_PROFILE")}))
+	}
 	profile := os.Getenv("CCMORPH_TEST_PROFILE")
 	if profile == "" {
 		profile = "siggw"
 	}
 	os.Exit(Main([]string{"-a", profile, "--model", "m1", "-p", "hi"}))
 }
+
+var allLaunchSignals = []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT}
 
 func assertSignaled(t *testing.T, err error, want syscall.Signal, stderr string) {
 	t.Helper()
@@ -272,9 +277,13 @@ func TestLaunchMainSIGINTCancelsBlockedDaemonLease(t *testing.T) {
 }
 
 func TestLaunchMainSignalStopsUnrecordedProviderBridge(t *testing.T) {
-	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+	for _, sig := range allLaunchSignals {
 		t.Run(sig.String(), func(t *testing.T) {
 			state := t.TempDir()
+			tmpRoot := filepath.Join(state, "tmp")
+			if err := os.MkdirAll(tmpRoot, 0o700); err != nil {
+				t.Fatal(err)
+			}
 			profiles := filepath.Join(state, "profiles")
 			if err := os.MkdirAll(filepath.Join(profiles, "sigprov"), 0o700); err != nil {
 				t.Fatal(err)
@@ -312,6 +321,7 @@ func TestLaunchMainSignalStopsUnrecordedProviderBridge(t *testing.T) {
 			}
 
 			cmd := exec.Command(os.Args[0], "-test.run=^TestLaunchMainSIGINTSubprocess$")
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			cmd.Env = append(os.Environ(),
 				"CCMORPH_SIGINT_HELPER=1",
 				"CCMORPH_TEST_PROFILE=sigprov",
@@ -320,6 +330,7 @@ func TestLaunchMainSignalStopsUnrecordedProviderBridge(t *testing.T) {
 				"_CCMORPH_LIBEXEC_DIR="+libexec,
 				"_CCMORPH_LOG="+os.DevNull,
 				"HOME="+state,
+				"TMPDIR="+tmpRoot,
 			)
 			var stderr lockedBuffer
 			cmd.Stderr = &stderr
@@ -332,8 +343,8 @@ func TestLaunchMainSignalStopsUnrecordedProviderBridge(t *testing.T) {
 			bridgePID := waitForPIDFile(t, pidFile, done, &stderr)
 			t.Cleanup(func() { _ = syscall.Kill(bridgePID, syscall.SIGKILL) })
 
-			if err := cmd.Process.Signal(sig); err != nil {
-				t.Fatalf("send %v: %v", sig, err)
+			if err := syscall.Kill(-cmd.Process.Pid, sig); err != nil {
+				t.Fatalf("send %v to pgrp: %v", sig, err)
 			}
 			select {
 			case err := <-done:
@@ -348,12 +359,15 @@ func TestLaunchMainSignalStopsUnrecordedProviderBridge(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(state, "auth", ".sigprov.bridge")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("unexpected .sigprov.bridge record left on disk: err=%v", err)
 			}
+			if left, _ := filepath.Glob(filepath.Join(tmpRoot, "ccmorph-bridge-*")); len(left) != 0 {
+				t.Fatalf("unexpected bridge scratch dirs left behind: %v", left)
+			}
 		})
 	}
 }
 
 func TestLaunchMainSignalStopsPrelaunchAndPrepareHooks(t *testing.T) {
-	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+	for _, sig := range allLaunchSignals {
 		t.Run("prepare_cmd/"+sig.String(), func(t *testing.T) {
 			state := t.TempDir()
 			profiles := filepath.Join(state, "profiles")
@@ -368,11 +382,14 @@ func TestLaunchMainSignalStopsPrelaunchAndPrepareHooks(t *testing.T) {
 				t.Fatal(err)
 			}
 			libexec := t.TempDir()
-			if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			claudePIDFile := filepath.Join(state, "claude.pid")
+			fakeCore := "#!/bin/sh\necho $$ > " + shellQuote(claudePIDFile) + "\nexec sleep 30\n"
+			if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(fakeCore), 0o755); err != nil {
 				t.Fatal(err)
 			}
 
 			cmd := exec.Command(os.Args[0], "-test.run=^TestLaunchMainSIGINTSubprocess$")
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			cmd.Env = append(os.Environ(),
 				"CCMORPH_SIGINT_HELPER=1",
 				"CCMORPH_TEST_PROFILE=sigprep",
@@ -397,8 +414,8 @@ func TestLaunchMainSignalStopsPrelaunchAndPrepareHooks(t *testing.T) {
 				_ = syscall.Kill(childPID, syscall.SIGKILL)
 			})
 
-			if err := cmd.Process.Signal(sig); err != nil {
-				t.Fatalf("send %v: %v", sig, err)
+			if err := syscall.Kill(-cmd.Process.Pid, sig); err != nil {
+				t.Fatalf("send %v to pgrp: %v", sig, err)
 			}
 			select {
 			case err := <-done:
@@ -411,6 +428,12 @@ func TestLaunchMainSignalStopsPrelaunchAndPrepareHooks(t *testing.T) {
 
 			assertProcessGone(t, shellPID, "prepare_cmd shell")
 			assertProcessGone(t, childPID, "prepare_cmd child")
+			if b, err := os.ReadFile(claudePIDFile); err == nil {
+				if pid, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && pid > 0 {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
+				t.Fatalf("claude started after %v cancelled prepare_cmd (pid=%s)", sig, strings.TrimSpace(string(b)))
+			}
 		})
 
 		t.Run("prelaunch/"+sig.String(), func(t *testing.T) {
@@ -428,11 +451,14 @@ func TestLaunchMainSignalStopsPrelaunchAndPrepareHooks(t *testing.T) {
 				t.Fatal(err)
 			}
 			libexec := t.TempDir()
-			if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			claudePIDFile := filepath.Join(state, "claude.pid")
+			fakeCore := "#!/bin/sh\necho $$ > " + shellQuote(claudePIDFile) + "\nexec sleep 30\n"
+			if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(fakeCore), 0o755); err != nil {
 				t.Fatal(err)
 			}
 
 			cmd := exec.Command(os.Args[0], "-test.run=^TestLaunchMainSIGINTSubprocess$")
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			cmd.Env = append(os.Environ(),
 				"CCMORPH_SIGINT_HELPER=1",
 				"CCMORPH_TEST_PROFILE=sigpre",
@@ -454,8 +480,8 @@ func TestLaunchMainSignalStopsPrelaunchAndPrepareHooks(t *testing.T) {
 			hookPID := waitForPIDFile(t, hookPIDFile, done, &stderr)
 			t.Cleanup(func() { _ = syscall.Kill(hookPID, syscall.SIGKILL) })
 
-			if err := cmd.Process.Signal(sig); err != nil {
-				t.Fatalf("send %v: %v", sig, err)
+			if err := syscall.Kill(-cmd.Process.Pid, sig); err != nil {
+				t.Fatalf("send %v to pgrp: %v", sig, err)
 			}
 			select {
 			case err := <-done:
@@ -467,6 +493,80 @@ func TestLaunchMainSignalStopsPrelaunchAndPrepareHooks(t *testing.T) {
 			}
 
 			assertProcessGone(t, hookPID, "prelaunch hook")
+			if b, err := os.ReadFile(claudePIDFile); err == nil {
+				if pid, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && pid > 0 {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
+				t.Fatalf("claude started after %v cancelled prelaunch (pid=%s)", sig, strings.TrimSpace(string(b)))
+			}
+		})
+	}
+}
+
+func TestUseProfileSignalStopsPrepareHook(t *testing.T) {
+	for _, sig := range allLaunchSignals {
+		t.Run(sig.String(), func(t *testing.T) {
+			state := t.TempDir()
+			profiles := filepath.Join(state, "profiles")
+			if err := os.MkdirAll(filepath.Join(profiles, "useprep"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			shellPIDFile := filepath.Join(state, "use-shell.pid")
+			childPIDFile := filepath.Join(state, "use-child.pid")
+			hookCmd := "sleep 30 & echo $! > " + shellQuote(childPIDFile) + "; echo $$ > " + shellQuote(shellPIDFile) + "; wait"
+			conf := "type=apikey\nbase_url=http://127.0.0.1:9\napi_key=sk-test\nprepare_cmd=" + hookCmd + "\n"
+			if err := os.WriteFile(filepath.Join(state, "useprep.conf"), []byte(conf), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			libexec := t.TempDir()
+			if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := exec.Command(os.Args[0], "-test.run=^TestLaunchMainSIGINTSubprocess$")
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			cmd.Env = append(os.Environ(),
+				"CCMORPH_SIGINT_HELPER=1",
+				"CCMORPH_USE_HELPER=1",
+				"CCMORPH_TEST_PROFILE=useprep",
+				"_CCMORPH_DIR="+state,
+				"_CCMORPH_PROFILE_DIRS="+profiles,
+				"_CCMORPH_LIBEXEC_DIR="+libexec,
+				"_CCMORPH_LOG="+os.DevNull,
+				"HOME="+state,
+			)
+			var stderr lockedBuffer
+			cmd.Stderr = &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+
+			shellPID := waitForPIDFile(t, shellPIDFile, done, &stderr)
+			childPID := waitForPIDFile(t, childPIDFile, done, &stderr)
+			t.Cleanup(func() {
+				_ = syscall.Kill(shellPID, syscall.SIGKILL)
+				_ = syscall.Kill(childPID, syscall.SIGKILL)
+			})
+
+			if err := syscall.Kill(-cmd.Process.Pid, sig); err != nil {
+				t.Fatalf("send %v to pgrp: %v", sig, err)
+			}
+			select {
+			case err := <-done:
+				assertSignaled(t, err, sig, stderr.String())
+			case <-time.After(5 * time.Second):
+				_ = cmd.Process.Kill()
+				<-done
+				t.Fatalf("ccmorph use did not exit on %v during prepare_cmd; stderr=%s", sig, stderr.String())
+			}
+
+			assertProcessGone(t, shellPID, "use prepare_cmd shell")
+			assertProcessGone(t, childPID, "use prepare_cmd child")
+			if _, err := os.Stat(filepath.Join(state, "active")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("cancelled ccmorph use wrote active file: err=%v", err)
+			}
 		})
 	}
 }

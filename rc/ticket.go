@@ -7,7 +7,8 @@ import (
 	"fmt"
 	"os"
 	"syscall"
-	"time"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 type wordSeqRecord struct {
@@ -26,54 +27,6 @@ func wordPaths(path string) (lockPath, seqPath string, err error) {
 	return parent.join("." + base + ".lock").String(), parent.join("." + base + ".seq").String(), nil
 }
 
-func flockExBlocking(f *os.File) error {
-	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
-	}
-}
-
-func flockContended(err error) bool {
-	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
-}
-
-// flockEx acquires an exclusive advisory flock, retrying on EINTR (#2017) and
-// polling non-blockingly when ctx is cancellable so SIGINT/SIGTERM aborts a
-// contested lock wait promptly instead of hanging until the holder exits.
-func flockEx(ctx context.Context, f *os.File) error {
-	if ctx == nil || ctx.Done() == nil {
-		return flockExBlocking(f)
-	}
-	var tick *time.Ticker
-	defer func() {
-		if tick != nil {
-			tick.Stop()
-		}
-	}()
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if errors.Is(err, syscall.EINTR) {
-			continue
-		}
-		if err == nil || !flockContended(err) {
-			return err
-		}
-		if tick == nil {
-			tick = time.NewTicker(10 * time.Millisecond)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-tick.C:
-		}
-	}
-}
-
 func openFlock(ctx context.Context, lockPath string) (*os.File, error) {
 	parent, _, ok := splitLogicalFile(lockPath)
 	if !ok {
@@ -82,19 +35,11 @@ func openFlock(ctx context.Context, lockPath string) (*os.File, error) {
 	if err := os.MkdirAll(parent.String(), PrivateDirMode); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, PrivateFileMode)
-	if err != nil {
-		return nil, err
-	}
-	if err := flockEx(ctx, f); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return f, nil
+	return paths.OpenLockedFileContext(ctx, lockPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, syscall.LOCK_EX)
 }
 
 func releaseFlock(f *os.File) error {
-	uerr := syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	uerr := paths.FlockFile(int(f.Fd()), syscall.LOCK_UN)
 	cerr := f.Close()
 	if uerr != nil {
 		return uerr

@@ -155,10 +155,19 @@ func serveBridge(profile string, cmd *exec.Cmd, port int, key, tmp, logPath stri
 		cleanup(0)
 		return fail("bridge for '" + profile + "' exited before becoming ready")
 	}
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	defer signal.Stop(sig)
+
 	died := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(died) }()
-	if rc := waitBridgeReady(cmd.Process.Pid, died, deadline, ready, cleanup, profile, port, fail); rc != 0 {
+	if rc := waitBridgeReady(cmd.Process.Pid, sig, died, deadline, ready, cleanup, profile, port, fail); rc != 0 {
 		return rc
+	}
+	select {
+	case s := <-sig:
+		return abortBridgeOnSignal(cmd.Process.Pid, died, s, cleanup)
+	default:
 	}
 	fmt.Fprintf(out, "PID=%d\nPORT=%d\nKEY=%s\nTMPDIR=%s\n", cmd.Process.Pid, port, key, tmp)
 	return 0
@@ -176,11 +185,7 @@ func abortBridgeOnSignal(pid int, died <-chan struct{}, s os.Signal, cleanup fun
 	return 1
 }
 
-func waitBridgeReady(pid int, died <-chan struct{}, deadline time.Duration, ready func() bool, cleanup func(pid int), profile string, port int, fail func(string) int) int {
-	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	defer signal.Stop(sig)
-
+func waitBridgeReady(pid int, sig <-chan os.Signal, died <-chan struct{}, deadline time.Duration, ready func() bool, cleanup func(pid int), profile string, port int, fail func(string) int) int {
 	tick := time.NewTicker(200 * time.Millisecond)
 	defer tick.Stop()
 	end := time.Now().Add(deadline)

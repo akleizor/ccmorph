@@ -433,12 +433,12 @@ func (a *cliArgs) checkParent(shutdown func(int)) {
 	}
 }
 
-// watchSignals runs shutdown(0) on TERM, INT or HUP. HUP matters as much as
-// TERM: closing a terminal or killing a tmux session hangs up the process
+// watchSignals runs shutdown(0) on TERM, INT, HUP or QUIT. HUP matters as much
+// as TERM: closing a terminal or killing a tmux session hangs up the process
 // group, and without this the rendered credential is left on disk.
 func watchSignals(shutdown func(int)) func() {
 	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
 	done := make(chan struct{})
 	go func() {
 		select {

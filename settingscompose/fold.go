@@ -66,28 +66,17 @@ func withoutInheritedHooks(layerIn, canonical *obj) *obj {
 
 const (
 	shSafeChars  = `A-Za-z0-9_./`
-	shSafeWord   = `[` + shSafeChars + `-]+`
 	shQuotedWord = `'(?:[^']|'\\'')*'`
-	// Recognize legacy bare $HOME and ~ as well as what shQuote writes (#638).
+	// Recognize legacy bare $HOME and ~ as well as what paths.ShellQuote writes (#638).
 	usageWord     = `(?:[` + shSafeChars + `~$-]+|` + shQuotedWord + `)`
 	usageHookMark = "usage-row"
 )
 
-var (
-	shSafe         = regexp.MustCompile(`^` + shSafeWord + `$`)
-	usageCommandRE = regexp.MustCompile(`^(` + usageWord + `) ` + usageHookMark + ` --profile ` + usageWord + ` --pricing ` + usageWord + `$`)
-)
-
-func shQuote(s string) string {
-	if shSafe.MatchString(s) {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
+var usageCommandRE = regexp.MustCompile(`^(` + usageWord + `) ` + usageHookMark + ` --profile ` + usageWord + ` --pricing ` + usageWord + `$`)
 
 // UsageHookCommand builds the exact command the composer recognizes as its usage writer.
 func UsageHookCommand(corePath, profile, pricing string) string {
-	return shQuote(corePath) + " " + usageHookMark + " --profile " + shQuote(profile) + " --pricing " + shQuote(pricing)
+	return paths.ShellQuote(corePath) + " " + usageHookMark + " --profile " + paths.ShellQuote(profile) + " --pricing " + paths.ShellQuote(pricing)
 }
 
 func isUsageCommand(command string) bool {

@@ -4,10 +4,7 @@ package cli
 // run as a Claude Code option (runFlag) and where run's own `--` sits
 // (runSeparator), the Claude subcommand scan the launcher answers for the
 // shell, `_env` and `_route_env` with the handle `_route_stop` retires, the
-// install.sh handoff for update and uninstall, and the two small spellings
-// they share (shQuote, exitCode). documentedShorts, refName and shSafe moved
-// with their only readers. Moved verbatim from main.go (GH-1732); behavior
-// unchanged.
+// install.sh handoff for update and uninstall, and exitCode.
 
 import (
 	"fmt"
@@ -230,7 +227,7 @@ func (l *launchController) runInstaller(verb string, rest []string) int {
 			}
 		}
 		if paths.Lexists(filepath.Join(root, ".git")) {
-			l.env.err(root + " is a git checkout; update it with git (git -C " + shQuote(root) + " pull), not with ccmorph update")
+			l.env.err(root + " is a git checkout; update it with git (git -C " + paths.ShellQuote(root) + " pull), not with ccmorph update")
 			return 1
 		}
 	}
@@ -258,17 +255,7 @@ func (l *launchController) runInstaller(verb string, rest []string) int {
 	return exitCode(cmd.Run())
 }
 
-var (
-	refName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
-	shSafe  = regexp.MustCompile(`^[A-Za-z0-9_./-]+$`)
-)
-
-func shQuote(s string) string {
-	if shSafe.MatchString(s) {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
+var refName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
 
 func exitCode(err error) int {
 	if err == nil {

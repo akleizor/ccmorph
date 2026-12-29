@@ -24,11 +24,6 @@ var ErrProfileInUse = errors.New("a session or launch of the profile is open")
 // check (GH-938).
 var errLiveLockUnavailable = errors.New("the live lock could not be created")
 
-// profileJSONRead runs inside a whole-file writer's locked window, after its
-// read of path and before its write; a test puts a second writer of the same
-// file there (#299, #861, GH-938).
-var profileJSONRead = func(path string) {}
-
 // LiveExclusive runs fn holding profile name's live lock exclusively, across a
 // whole-file read and its rename. A process that already holds the lock shared
 // — a launch, a config verb — upgrades that same descriptor for the window and
@@ -150,7 +145,6 @@ func RewriteProfileJSON(profiles, name, path string, edit func(doc *ordjson.Obj)
 			saveErr = err
 			return
 		}
-		profileJSONRead(path)
 		changed, err := edit(doc)
 		if err != nil || !changed {
 			saveErr = err
@@ -187,7 +181,6 @@ func RewriteWhileOpen(path string, edit func(doc *ordjson.Obj) bool) error {
 		if err != nil {
 			return err
 		}
-		profileJSONRead(path)
 		if !edit(doc) {
 			return nil
 		}

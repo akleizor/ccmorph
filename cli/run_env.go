@@ -363,6 +363,10 @@ func (flow *sessionState) runClaude(env, args []string) int {
 	cmd.Env = append(os.Environ(), "CCMORPH_NOTICE="+flow.run.notice, "_CCMORPH_RUN_DIR="+filepath.Join(flow.env.dir, "run"))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	flow.mu.Lock()
+	if flow.routes.adapter.ctx != nil && flow.routes.adapter.ctx.Err() != nil {
+		flow.mu.Unlock()
+		return 1
+	}
 	flow.run.forwarded = 0
 	if err := cmd.Start(); err != nil {
 		flow.mu.Unlock()
@@ -373,30 +377,8 @@ func (flow *sessionState) runClaude(env, args []string) int {
 	flow.run.child = cmd.Process
 	flow.mu.Unlock()
 	configDir, _ := envGet(env, "CLAUDE_CONFIG_DIR")
-	if relayID, ok := envGet(env, "CCMORPH_RELAY_ID"); ok && relayID != "" && flow.run.activeSession != nil {
-		rec := *flow.run.activeSession
-		rec.RelayID = relayID
-		rec.RelayPID = flow.env.launcherPID
-		if rec.RelayPID <= 0 {
-			rec.RelayPID = os.Getpid()
-		}
-		rec.ClaudePID = cmd.Process.Pid
-		rec.Version = flow.env.version
-		rec.Binary = currentExecPath()
-		rec.ConfigDir = configDir
-		if rec.ConfigDir == "" {
-			rec.ConfigDir = paths.ClaudeHome()
-		}
-		if cwd, cerr := os.Getwd(); cerr == nil {
-			rec.CWD = cwd
-		}
-		if privateViewProfile(configDir) != "" {
-			rec.Private = true
-		}
-		rec.StartedAt = currentTimestamp()
-		if recPath := (&verbCLI{env: flow.env}).writeSessionRecord(rec); recPath != "" {
-			defer os.Remove(recPath)
-		}
+	if recPath := flow.writeActiveSessionRecord(env, configDir, cmd.Process.Pid); recPath != "" {
+		defer os.Remove(recPath)
 	}
 	err = cmd.Wait()
 	flow.mu.Lock()
@@ -416,6 +398,34 @@ func (flow *sessionState) runClaude(env, args []string) int {
 		return ee.ExitCode()
 	}
 	return 1
+}
+
+func (flow *sessionState) writeActiveSessionRecord(env []string, configDir string, claudePID int) string {
+	relayID, ok := envGet(env, "CCMORPH_RELAY_ID")
+	if !ok || relayID == "" || flow.run.activeSession == nil {
+		return ""
+	}
+	rec := *flow.run.activeSession
+	rec.RelayID = relayID
+	rec.RelayPID = flow.env.launcherPID
+	if rec.RelayPID <= 0 {
+		rec.RelayPID = os.Getpid()
+	}
+	rec.ClaudePID = claudePID
+	rec.Version = flow.env.version
+	rec.Binary = currentExecPath()
+	rec.ConfigDir = configDir
+	if rec.ConfigDir == "" {
+		rec.ConfigDir = paths.ClaudeHome()
+	}
+	if cwd, cerr := os.Getwd(); cerr == nil {
+		rec.CWD = cwd
+	}
+	if privateViewProfile(configDir) != "" {
+		rec.Private = true
+	}
+	rec.StartedAt = currentTimestamp()
+	return (&verbCLI{env: flow.env}).writeSessionRecord(rec)
 }
 
 // writeEnvFile writes the NUL-joined launch env to a fresh 0600 file in dir

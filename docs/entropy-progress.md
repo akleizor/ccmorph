@@ -16,7 +16,7 @@ in [docs/adr/README.md](adr/README.md).
   - `cmd/ccmorph-core/runtime_guards_test.go`:
     `TestHTTPServersSetReadHeaderTimeout`, `TestNoLibraryOsExit`
   - `cmd/ccmorph-core/arch_guards_test.go`:
-    `TestLivenessProbeSingleOwner`, `TestClaudeHomeSingleOwner`,
+    `TestLivenessProbeSingleOwner`, `TestFlockSingleOwner`, `TestClaudeHomeSingleOwner`,
     `TestSettingsFileNamesSingleOwner`, `TestWindowMarkerSingleOwner`,
     `TestNoNonTestInit`, `TestArchLintGrantsAreMinimal`,
     `TestNoExportedMutableHooks`, `TestHTTPServersHandleServeErrors`,

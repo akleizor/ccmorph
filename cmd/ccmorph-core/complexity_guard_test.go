@@ -43,13 +43,8 @@ func readGuardSources(tree fs.FS, dir string) ([]guardSource, *token.FileSet, er
 		if err != nil {
 			return err
 		}
-		mode := parser.SkipObjectResolution
-		// Resolve local identifiers only in potential util consumers. This
-		// distinguishes imported package names from shadowing locals.
-		if strings.Contains(string(src), utilImportPath) {
-			mode = 0
-		}
-		f, err := parser.ParseFile(fset, name, src, mode)
+		// Resolve file-local names so local type declarations can shadow package types.
+		f, err := parser.ParseFile(fset, name, src, 0)
 		if err != nil {
 			return err
 		}
@@ -59,7 +54,7 @@ func readGuardSources(tree fs.FS, dir string) ([]guardSource, *token.FileSet, er
 	return sources, fset, err
 }
 
-func functionComplexity(fn *ast.FuncDecl) int {
+func functionComplexity(fn ast.Node) int {
 	cc := 1
 	ast.Inspect(fn, func(node ast.Node) bool {
 		switch n := node.(type) {
@@ -86,18 +81,23 @@ func functionComplexity(fn *ast.FuncDecl) int {
 func functionLimitViolations(sources []guardSource, fset *token.FileSet, maxCC, maxLines int) []string {
 	var violations []string
 	for _, src := range sources {
-		for _, decl := range src.file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok {
+		for fn := range ast.Preorder(src.file) {
+			var name string
+			switch n := fn.(type) {
+			case *ast.FuncDecl:
+				name = n.Name.Name
+			case *ast.FuncLit:
+				name = "function literal"
+			default:
 				continue
 			}
 			start := fset.PositionFor(fn.Pos(), false)
 			lines := fset.PositionFor(fn.End(), false).Line - start.Line + 1
 			if cc := functionComplexity(fn); cc > maxCC {
-				violations = append(violations, fmt.Sprintf("%s: %s complexity %d > %d", start, fn.Name, cc, maxCC))
+				violations = append(violations, fmt.Sprintf("%s: %s complexity %d > %d", start, name, cc, maxCC))
 			}
 			if lines > maxLines {
-				violations = append(violations, fmt.Sprintf("%s: %s length %d > %d lines", start, fn.Name, lines, maxLines))
+				violations = append(violations, fmt.Sprintf("%s: %s length %d > %d lines", start, name, lines, maxLines))
 			}
 		}
 	}
@@ -117,120 +117,150 @@ func TestNoFunctionExceedsComplexityOrLength(t *testing.T) {
 
 const moduleImportPrefix = "github.com/akleizor/ccmorph/"
 
-type structDef struct {
-	pkg     string
-	imports map[string]string
-	st      *ast.StructType
+type typeScope struct {
+	pkg        string
+	imports    map[string]string
+	dotImports []string
 }
 
-type structKey struct {
+type typeDef struct {
+	scope typeScope
+	spec  *ast.TypeSpec
+}
+
+type typeKey struct {
 	pkg  string
 	name string
 }
 
-func fileImportDirs(f *ast.File) map[string]string {
-	dirs := make(map[string]string)
-	for _, spec := range f.Imports {
+func fileTypeScope(src guardSource, packageNames map[string]string) typeScope {
+	scope := typeScope{pkg: path.Dir(src.name), imports: make(map[string]string)}
+	for _, spec := range src.file.Imports {
 		imp, err := strconv.Unquote(spec.Path.Value)
 		if err != nil || !strings.HasPrefix(imp, moduleImportPrefix) {
 			continue
 		}
 		dir := strings.TrimPrefix(imp, moduleImportPrefix)
-		alias := path.Base(dir)
+		alias := packageNames[dir]
 		if spec.Name != nil {
 			alias = spec.Name.Name
 		}
-		if alias != "" && alias != "_" && alias != "." {
-			dirs[alias] = dir
+		switch alias {
+		case "", "_":
+		case ".":
+			scope.dotImports = append(scope.dotImports, dir)
+		default:
+			scope.imports[alias] = dir
 		}
 	}
-	return dirs
+	return scope
 }
 
-func indexStructDefs(sources []guardSource) map[structKey]structDef {
-	defs := make(map[structKey]structDef)
+func indexTypeDefs(sources []guardSource) (map[typeKey]typeDef, map[*ast.File]typeScope) {
+	defs := make(map[typeKey]typeDef)
+	scopes := make(map[*ast.File]typeScope)
+	packageNames := make(map[string]string)
 	for _, src := range sources {
-		pkg := path.Dir(src.name)
-		imports := fileImportDirs(src.file)
-		ast.Inspect(src.file, func(node ast.Node) bool {
-			decl, ok := node.(*ast.TypeSpec)
-			if !ok {
-				return true
-			}
-			if st, ok := decl.Type.(*ast.StructType); ok && st.Fields != nil {
-				defs[structKey{pkg: pkg, name: decl.Name.Name}] = structDef{pkg: pkg, imports: imports, st: st}
-			}
-			return true
-		})
+		packageNames[path.Dir(src.name)] = src.file.Name.Name
 	}
-	return defs
-}
-
-func embeddedStructKey(expr ast.Expr, pkg string, imports map[string]string) (structKey, bool) {
-	switch n := ast.Unparen(expr).(type) {
-	case *ast.StarExpr:
-		return embeddedStructKey(n.X, pkg, imports)
-	case *ast.IndexExpr:
-		return embeddedStructKey(n.X, pkg, imports)
-	case *ast.IndexListExpr:
-		return embeddedStructKey(n.X, pkg, imports)
-	case *ast.Ident:
-		return structKey{pkg: pkg, name: n.Name}, true
-	case *ast.SelectorExpr:
-		if id, ok := n.X.(*ast.Ident); ok {
-			if dir, found := imports[id.Name]; found {
-				return structKey{pkg: dir, name: n.Sel.Name}, true
+	for _, src := range sources {
+		scope := fileTypeScope(src, packageNames)
+		scopes[src.file] = scope
+		// The parser resolves local declarations; index package-level types
+		// here so unresolved names can cross file and package boundaries.
+		for _, decl := range src.file.Decls {
+			if gen, ok := decl.(*ast.GenDecl); ok && gen.Tok == token.TYPE {
+				for _, spec := range gen.Specs {
+					typ := spec.(*ast.TypeSpec)
+					defs[typeKey{scope.pkg, typ.Name.Name}] = typeDef{scope, typ}
+				}
 			}
 		}
 	}
-	return structKey{}, false
+	return defs, scopes
 }
 
-func effectiveStructFields(def structDef, defs map[structKey]structDef, visiting map[structKey]bool) int {
-	if def.st == nil || def.st.Fields == nil {
-		return 0
+func resolveTypeDef(expr ast.Expr, scope typeScope, defs map[typeKey]typeDef) typeDef {
+	switch n := ast.Unparen(expr).(type) {
+	case *ast.IndexExpr:
+		return resolveTypeDef(n.X, scope, defs)
+	case *ast.IndexListExpr:
+		return resolveTypeDef(n.X, scope, defs)
+	case *ast.Ident:
+		if n.Obj != nil {
+			spec, _ := n.Obj.Decl.(*ast.TypeSpec)
+			return typeDef{scope, spec}
+		}
+		if def := defs[typeKey{scope.pkg, n.Name}]; def.spec != nil {
+			return def
+		}
+		if n.IsExported() {
+			for _, dir := range scope.dotImports {
+				if def := defs[typeKey{dir, n.Name}]; def.spec != nil {
+					return def
+				}
+			}
+		}
+	case *ast.SelectorExpr:
+		if id, ok := n.X.(*ast.Ident); ok && id.Obj == nil {
+			if dir, found := scope.imports[id.Name]; found {
+				return defs[typeKey{dir, n.Sel.Name}]
+			}
+		}
+	}
+	return typeDef{}
+}
+
+func effectiveTypeFields(expr ast.Expr, scope typeScope, defs map[typeKey]typeDef, visiting map[*ast.TypeSpec]bool) int {
+	expr = ast.Unparen(expr)
+	if ptr, ok := expr.(*ast.StarExpr); ok {
+		return effectiveTypeFields(ptr.X, scope, defs, visiting)
+	}
+	st, ok := expr.(*ast.StructType)
+	if !ok {
+		def := resolveTypeDef(expr, scope, defs)
+		if def.spec == nil || visiting[def.spec] {
+			return 0
+		}
+		visiting[def.spec] = true
+		fields := effectiveTypeFields(def.spec.Type, def.scope, defs, visiting)
+		delete(visiting, def.spec)
+		return fields
 	}
 	total := 0
-	for _, field := range def.st.Fields.List {
-		if len(field.Names) > 0 {
+	for _, field := range st.Fields.List {
+		if len(field.Names) != 0 {
 			total += len(field.Names)
 			continue
 		}
-		if key, ok := embeddedStructKey(field.Type, def.pkg, def.imports); ok && !visiting[key] {
-			if embedded, found := defs[key]; found {
-				visiting[key] = true
-				n := effectiveStructFields(embedded, defs, visiting)
-				delete(visiting, key)
-				if n == 0 {
-					n = 1
-				}
-				total += n
-				continue
-			}
-		}
-		total++
+		total += max(1, effectiveTypeFields(field.Type, scope, defs, visiting))
 	}
 	return total
 }
 
 func structFieldLimitViolations(sources []guardSource, fset *token.FileSet, maxFields int) []string {
-	defs := indexStructDefs(sources)
+	defs, scopes := indexTypeDefs(sources)
 	var violations []string
 	for _, src := range sources {
-		pkg := path.Dir(src.name)
-		imports := fileImportDirs(src.file)
-		ast.Inspect(src.file, func(node ast.Node) bool {
-			decl, ok := node.(*ast.TypeSpec)
+		ast.PreorderStack(src.file, nil, func(node ast.Node, stack []ast.Node) bool {
+			st, ok := node.(*ast.StructType)
 			if !ok {
 				return true
 			}
-			if st, ok := decl.Type.(*ast.StructType); ok && st.Fields != nil {
-				key := structKey{pkg: pkg, name: decl.Name.Name}
-				visiting := map[structKey]bool{key: true}
-				fields := effectiveStructFields(structDef{pkg: pkg, imports: imports, st: st}, defs, visiting)
-				if fields > maxFields {
-					violations = append(violations, fmt.Sprintf("%s: %s has %d fields (limit %d)", fset.PositionFor(decl.Pos(), false), decl.Name, fields, maxFields))
+			name, pos := "anonymous struct", st.Pos()
+			visiting := make(map[*ast.TypeSpec]bool)
+			for i := len(stack) - 1; i >= 0; i-- {
+				if _, paren := stack[i].(*ast.ParenExpr); paren {
+					continue
 				}
+				if spec, named := stack[i].(*ast.TypeSpec); named && ast.Unparen(spec.Type) == st {
+					name, pos = spec.Name.Name, spec.Pos()
+					visiting[spec] = true
+				}
+				break
+			}
+			if fields := effectiveTypeFields(st, scopes[src.file], defs, visiting); fields > maxFields {
+				violations = append(violations, fmt.Sprintf("%s: %s has %d fields (limit %d)", fset.PositionFor(pos, false), name, fields, maxFields))
 			}
 			return true
 		})
@@ -287,13 +317,26 @@ func TestNoStructExceedsFieldLimit(t *testing.T) {
 type inner struct { a, b, c, d, e, f, g, h int }
 type embedOK struct { inner; x1, x2, x3, x4, x5, x6, x7 int }
 type embedBig struct { *inner; x1, x2, x3, x4, x5, x6, x7, x8 int }
+type Base struct { a, b, c, d, e, f, g, h, i, j int }
+type aliasBase Base
+type definedBig struct { aliasBase; x1, x2, x3, x4, x5, x6 int }
+var anon struct { f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16 int }
+func local() {
+	type aliasBase = *struct { a, b, c, d, e, f, g, h, i, j, k int }
+	var _ struct { Inline struct { aliasBase; x1, x2, x3, x4, x5 int } }
+}
+type cycleA cycleB
+type cycleB = cycleA
+type cycleHost struct { cycleA }
 `
 	embedCrossPkgA := `package shared
 type Base struct { a, b, c, d, e, f, g, h, i int }
+type Defined Base
+type Alias = Defined
 `
 	embedCrossPkgB := `package consumer
-import "github.com/akleizor/ccmorph/shared"
-type CrossBig struct { shared.Base; x1, x2, x3, x4, x5, x6, x7 int }
+import other "github.com/akleizor/ccmorph/shared"
+type CrossBig struct { other.Alias; x1, x2, x3, x4, x5, x6, x7 int }
 `
 	synSources, synFset, err := readGuardSources(fstest.MapFS{
 		"ok.go":             {Data: []byte(b15.String())},
@@ -310,6 +353,9 @@ type CrossBig struct { shared.Base; x1, x2, x3, x4, x5, x6, x7 int }
 		"big.go:2:6: bigStruct has 16 fields (limit 15)",
 		"consumer/cross.go:3:6: CrossBig has 16 fields (limit 15)",
 		"embed.go:4:6: embedBig has 16 fields (limit 15)",
+		"embed.go:7:6: definedBig has 16 fields (limit 15)",
+		"embed.go:8:10: anonymous struct has 16 fields (limit 15)",
+		"embed.go:11:24: anonymous struct has 16 fields (limit 15)",
 	}
 	if got := structFieldLimitViolations(synSources, synFset, 15); !slices.Equal(got, want) {
 		t.Fatalf("self-test violations = %q, want %q", got, want)
@@ -522,12 +568,10 @@ func cliStructAndMethodViolations(tree fs.FS, maxStructFields, maxTypeMethods in
 	if err != nil {
 		return []string{err.Error()}
 	}
-	defs := indexStructDefs(sources)
-	var violations []string
+	violations := structFieldLimitViolations(sources, fset, maxStructFields)
 	controllers := liveSessionControllers(sources)
 	for _, src := range sources {
 		pkgPrefix := path.Dir(src.name)
-		imports := fileImportDirs(src.file)
 		ast.Inspect(src.file, func(node ast.Node) bool {
 			decl, ok := node.(*ast.TypeSpec)
 			if !ok {
@@ -536,11 +580,6 @@ func cliStructAndMethodViolations(tree fs.FS, maxStructFields, maxTypeMethods in
 			st, ok := decl.Type.(*ast.StructType)
 			if !ok || st.Fields == nil {
 				return true
-			}
-			key := structKey{pkg: pkgPrefix, name: decl.Name.Name}
-			fields := effectiveStructFields(structDef{pkg: pkgPrefix, imports: imports, st: st}, defs, map[structKey]bool{key: true})
-			if fields > maxStructFields {
-				violations = append(violations, fmt.Sprintf("%s: %s has %d fields (limit %d)", fset.PositionFor(decl.Pos(), false), decl.Name, fields, maxStructFields))
 			}
 			for _, field := range st.Fields.List {
 				if bad, ok := forbiddenCLIFieldType(field.Type, controllers[pkgPrefix]); ok {
@@ -677,10 +716,12 @@ func branching(a, b bool, xs []int, ch chan int) {
 		lines101.WriteString("\n}\n")
 
 		rSources, rFset, err := readGuardSources(fstest.MapFS{
-			"cc15.go":     {Data: []byte(cc15.String())},
-			"cc16.go":     {Data: []byte(cc16.String())},
-			"lines100.go": {Data: []byte(lines100.String())},
-			"lines101.go": {Data: []byte(lines101.String())},
+			"cc15.go":      {Data: []byte(cc15.String())},
+			"cc16.go":      {Data: []byte(cc16.String())},
+			"lit_cc.go":    {Data: []byte("package sample\nvar bigLit = func(a bool) {\n" + strings.Repeat("\tif a {}\n", 15) + "}\n")},
+			"lit_lines.go": {Data: []byte("package sample\nvar handlers = map[string]func(){\"big\": func() {\n" + strings.Repeat("\n", 99) + "}}\n")},
+			"lines100.go":  {Data: []byte(lines100.String())},
+			"lines101.go":  {Data: []byte(lines101.String())},
 		}, ".")
 		if err != nil {
 			t.Fatal(err)
@@ -688,6 +729,8 @@ func branching(a, b bool, xs []int, ch chan int) {
 		want := []string{
 			"cc16.go:2:1: cc16 complexity 16 > 15",
 			"lines101.go:2:1: lines101 length 101 > 100 lines",
+			"lit_cc.go:2:14: function literal complexity 16 > 15",
+			"lit_lines.go:2:41: function literal length 101 > 100 lines",
 		}
 		if got := functionLimitViolations(rSources, rFset, 15, 100); !slices.Equal(got, want) {
 			t.Errorf("violations = %q, want %q", got, want)

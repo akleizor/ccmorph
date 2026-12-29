@@ -382,8 +382,9 @@ func TestSeedPersonAnswersWithoutTheLiveLockLeavesTheAnswersForLater(t *testing.
 // profile's live lock across its own read and rename: a key approval made
 // between them would otherwise be erased under the seeding's rename. A real
 // ApproveKey in a second process (a same-process writer would share the
-// cached lock descriptor and never contend) finds the profile in use at the
-// seeding's seam, lands once the seeding finishes, and both writes stand.
+// cached lock descriptor and never contend) finds the profile in use during the
+// locked rewrite window, and racing SeedPersonAnswers against a real child
+// ApproveKey preserves both writes.
 func TestSeedPersonAnswersKeepsAKeyApprovalMadeAtItsSeam(t *testing.T) {
 	const key = "sk-issue-861-seed-key-0001"
 	home := t.TempDir()
@@ -395,30 +396,69 @@ func TestSeedPersonAnswersKeepsAKeyApprovalMadeAtItsSeam(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(paths.LiveLockPath(profiles, "p")), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	old := profileJSONRead
-	t.Cleanup(func() { profileJSONRead = old })
+
+	// Deterministic window check: while RewriteProfileJSON holds the exclusive
+	// lock across its read-to-rename window, a real child ApproveKey finds the
+	// profile in use and writes nothing.
 	var during string
-	profileJSONRead = func(string) { during = approveKeyChild(t, profiles, key) }
+	reads := 0
+	if err := RewriteProfileJSON(profiles, "p", target, func(doc *ordjson.Obj) (bool, error) {
+		reads++
+		if reads == 2 {
+			during = approveKeyChild(t, profiles, key)
+		}
+		return seedPerson(doc, personDocs(profiles, "p"), folder)
+	}, atomicJSON); err != nil {
+		t.Fatalf("seeding rewrite failed: %v", err)
+	}
+	if reads != 2 {
+		t.Fatalf("expected locked re-read (2 edit calls), got %d", reads)
+	}
+	if during != "in-use" {
+		t.Fatalf("the key approval met during the seeding rewrite did not find the profile in use: %q — the rewrite ran without the live lock", during)
+	}
+	checkAnswers(t, target, folder, "dark")
 
-	gaps, err := SeedPersonAnswers(profiles, "p", folder)
-
-	if err != nil {
-		t.Fatalf("seeding failed: %v", err)
+	// Real contender check on SeedPersonAnswers itself: race SeedPersonAnswers
+	// against a real child ApproveKey process; whichever defers on contention
+	// retries after the other finishes, and both writes stand.
+	target = writeClaudeJSON(t, filepath.Join(profiles, "p"), `{"numStartups":3}`)
+	type seedResult struct {
+		gaps PersonGaps
+		err  error
+	}
+	seedDone := make(chan seedResult, 1)
+	go func() {
+		g, e := SeedPersonAnswers(profiles, "p", folder)
+		seedDone <- seedResult{gaps: g, err: e}
+	}()
+	childRes := approveKeyChild(t, profiles, key)
+	sr := <-seedDone
+	if sr.err != nil {
+		t.Fatalf("seeding failed: %v", sr.err)
+	}
+	gaps := sr.gaps
+	if gaps.Onboarding || gaps.Trust {
+		var err error
+		gaps, err = SeedPersonAnswers(profiles, "p", folder)
+		if err != nil {
+			t.Fatalf("seeding retry failed: %v", err)
+		}
+	}
+	if childRes == "in-use" {
+		childRes = approveKeyChild(t, profiles, key)
 	}
 	if gaps.Onboarding || gaps.Trust {
 		t.Fatalf("a filled profile still reports gaps: %+v in %s", gaps, mustRead(t, target))
 	}
-	if during != "in-use" {
-		t.Fatalf("the key approval met at the seeding's seam did not find the profile in use: %q — the seeding rewrote the file without the live lock, and its rename would erase what landed between its read and its write", during)
-	}
-	if after := approveKeyChild(t, profiles, key); after != "recorded" {
-		t.Fatalf("the key approval did not land once the seeding finished: %q", after)
+	if childRes != "recorded" {
+		t.Fatalf("the key approval did not land: %q", childRes)
 	}
 	checkAnswers(t, target, folder, "dark")
 	got := mustRead(t, target)
 	for _, want := range []string{`"numStartups":3`, `"` + keyTail(key) + `"`} {
 		if !strings.Contains(got, want) {
-			t.Fatalf("missing %s in %s — the write made at the seeding's read was lost", want, got)
+			t.Fatalf("missing %s in %s — the concurrent write was lost", want, got)
 		}
 	}
 }

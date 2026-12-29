@@ -53,7 +53,7 @@ func (flow *addWizard) requireClaude(recovery string) bool {
 // promises instead of leaving a half-made profile and its lock behind (GH-837).
 func handSignInSignals(child *os.Process) (release func()) {
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
+	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
 	go func() {
 		for s := range sigs {
 			if sig, ok := s.(syscall.Signal); ok {

@@ -13,7 +13,10 @@ import re
 import subprocess
 import sys
 
-COV_RE = re.compile(r"^ok\s+(\S+)\s+\S+\s+coverage:\s+([0-9.]+)% of statements")
+COV_RE = re.compile(
+    r"^(?:ok\s+(\S+)\s+\S+\s+coverage:\s+([0-9]+(?:\.[0-9]+)?)"
+    r"|(\S+)\s+coverage:\s+0\.0)% of statements\s*$"
+)
 NO_STMTS_RE = re.compile(r"^ok\s+(\S+)\s+\S+\s+coverage:\s+\[no statements\]")
 NO_TESTS_RE = re.compile(r"^\?\s+(\S+)\s+\[no test files\]")
 
@@ -36,26 +39,35 @@ def _list_packages(root: str) -> list[str]:
     ]
 
 
-def evaluate_output(stdout: str, floor: float) -> tuple[int, list[str], list[tuple[str, float]]]:
-    """Parse `go test -cover` stdout into (measured_count, missing_test_pkgs, below_floor)."""
+def evaluate_output(
+    stdout: str, floor: float, expected_pkgs=None,
+) -> tuple[int, list[str], list[tuple[str, float]]]:
+    """Return the measured package count, missing coverage results, and below-floor results."""
     below: list[tuple[str, float]] = []
-    missing: list[str] = []
-    measured = 0
+    missing: set[str] = set()
+    measured: set[str] = set()
     for line in stdout.splitlines():
         m = COV_RE.match(line)
         if m:
-            measured += 1
-            pkg, pct = m.group(1), float(m.group(2))
+            pkg, percentage, no_tests_pkg = m.groups()
+            if no_tests_pkg:
+                missing.add(no_tests_pkg)
+                continue
+            pct = float(percentage)
+            measured.add(pkg)
             if pct < floor:
                 below.append((pkg, pct))
             continue
         m = NO_TESTS_RE.match(line)
         if m:
-            missing.append(m.group(1))
+            missing.add(m.group(1))
             continue
-        if NO_STMTS_RE.match(line):
-            measured += 1
-    return measured, missing, below
+        m = NO_STMTS_RE.match(line)
+        if m:
+            measured.add(m.group(1))
+    if expected_pkgs is not None:
+        missing.update(set(expected_pkgs) - measured)
+    return len(measured), sorted(missing), below
 
 
 def main(argv: list[str]) -> int:
@@ -80,16 +92,11 @@ def main(argv: list[str]) -> int:
         sys.stdout.write(proc.stdout)
         return proc.returncode
 
-    measured, missing, below = evaluate_output(proc.stdout, args.floor)
-
-    if measured == 0:
-        print("check-coverage: parsed zero coverage lines from go test output", file=sys.stderr)
-        sys.stdout.write(proc.stdout)
-        return 1
+    measured, missing, below = evaluate_output(proc.stdout, args.floor, pkgs)
 
     if missing or below:
-        for pkg in sorted(missing):
-            print(f"check-coverage: {pkg}: 0.0% (no test files; floor is {args.floor:.1f}%)", file=sys.stderr)
+        for pkg in missing:
+            print(f"check-coverage: {pkg}: missing coverage result (no test files, 0.0% without test status, or unrecognized output)", file=sys.stderr)
         for pkg, pct in sorted(below, key=lambda x: x[1]):
             print(f"check-coverage: {pkg}: {pct:.1f}% < {args.floor:.1f}% floor", file=sys.stderr)
         print(

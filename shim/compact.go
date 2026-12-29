@@ -246,10 +246,6 @@ func UsageCompactMain(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// compactPublished is the boundary before the independent reread; tests corrupt
-// the actual published bytes here, never the verification result.
-var compactPublished = func(string) {}
-
 func compactDay(dir string, budget CompactBudget) (bool, error) {
 	if budget.overBudget(dir) {
 		return false, nil
@@ -284,10 +280,14 @@ func compactDay(dir string, budget CompactBudget) (bool, error) {
 	}
 	publish := !equalGenerations(archived, rows)
 	if publish {
-		if err := publishCompactedDay(dir, archivePath, rows, archived); err != nil {
+		if err := publishCompactedDay(archivePath, rows, archived); err != nil {
 			return false, err
 		}
 	}
+	return finishCompactedDay(dir, budget, folder, rows, dropped, publish)
+}
+
+func finishCompactedDay(dir string, budget CompactBudget, folder, rows, dropped []paths.UsageArchiveRow, publish bool) (bool, error) {
 	// A folder that moved while this pass published belongs to a later pass.
 	current, err := readUsageFolder(dir, budget)
 	if errors.Is(err, errOverBudget) {
@@ -318,36 +318,36 @@ func readCompactionArchive(archivePath string, folder []paths.UsageArchiveRow) (
 	return archived, nil
 }
 
-func publishCompactedDay(dir, archivePath string, rows, archived []paths.UsageArchiveRow) (err error) {
-	// Roll back a failed publication/verification while every folder row remains.
-	defer func() {
-		if err == nil {
-			return
-		}
-		if archived != nil {
-			active, _ := paths.ReadUsageArchiveUncached(archivePath)
-			err = errors.Join(err, writeUsageArchiveWithPrevious(archivePath, archived, active))
-		} else {
-			for _, path := range []string{archivePath, archivePath + ".idx"} {
-				if e := os.Remove(path); e != nil && !errors.Is(e, os.ErrNotExist) {
-					err = errors.Join(err, e)
-				}
-			}
-			err = errors.Join(err, syncUsageDir(filepath.Dir(dir)))
-		}
-	}()
-	if err = writeUsageArchiveWithPrevious(archivePath, rows, archived); err != nil {
-		return err
+func publishCompactedDay(path string, rows, previous []paths.UsageArchiveRow) error {
+	if err := writeUsageArchiveWithPrevious(path, rows, previous); err != nil {
+		return rollbackCompactedDay(path, previous, err)
 	}
-	compactPublished(archivePath)
-	verified, verr := paths.ReadUsageArchiveUncached(archivePath)
-	if verr != nil {
-		return verr
+	return verifyCompactedDay(path, rows, previous)
+}
+
+func verifyCompactedDay(path string, rows, previous []paths.UsageArchiveRow) error {
+	verified, err := paths.ReadUsageArchiveUncached(path)
+	if err == nil && !equalGenerations(rows, verified) {
+		err = fmt.Errorf("%s: archive byte or identity verification failed", path)
 	}
-	if !equalGenerations(rows, verified) {
-		return fmt.Errorf("%s: archive byte or identity verification failed", dir)
+	if err != nil {
+		return rollbackCompactedDay(path, previous, err)
 	}
 	return nil
+}
+
+// Roll back while every folder row remains.
+func rollbackCompactedDay(path string, previous []paths.UsageArchiveRow, err error) error {
+	if previous != nil {
+		active, _ := paths.ReadUsageArchiveUncached(path)
+		return errors.Join(err, writeUsageArchiveWithPrevious(path, previous, active))
+	}
+	for _, file := range []string{path, path + ".idx"} {
+		if e := os.Remove(file); e != nil && !errors.Is(e, os.ErrNotExist) {
+			err = errors.Join(err, e)
+		}
+	}
+	return errors.Join(err, syncUsageDir(filepath.Dir(path)))
 }
 
 func removeCompactedRows(dir string, budget CompactBudget, folder, rows, dropped []paths.UsageArchiveRow, publish bool) (bool, error) {

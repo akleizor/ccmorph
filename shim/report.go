@@ -493,21 +493,7 @@ func tryLockFile(path string, create bool) (*os.File, error) {
 	if create {
 		flags |= os.O_CREATE
 	}
-	f, err := os.OpenFile(path, flags, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if !errors.Is(err, syscall.EINTR) {
-			break
-		}
-	}
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return f, nil
+	return paths.OpenLockedFile(path, flags, syscall.LOCK_EX|syscall.LOCK_NB)
 }
 
 // flatRowFiles is the rows a pre-shard build left at the top level of the

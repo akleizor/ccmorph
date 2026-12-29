@@ -161,7 +161,7 @@ func locked(profileDir string, fn func()) {
 		require(&fs.PathError{Op: "open", Path: path, Err: err})
 	}
 	defer syscall.Close(fd)
-	require(syscall.Flock(fd, syscall.LOCK_EX))
+	require(paths.FlockFile(fd, syscall.LOCK_EX))
 	fn()
 }
 
@@ -182,7 +182,7 @@ func takeLiveLock(profileDir string, held *os.File, wait time.Duration) (func(),
 			}
 			return nil, fmt.Errorf("%s: %w", path, errLiveBusy)
 		}
-		return func() { syscall.Flock(int(held.Fd()), syscall.LOCK_SH) }, nil
+		return func() { _ = paths.FlockFile(int(held.Fd()), syscall.LOCK_SH) }, nil
 	}
 	f, err := paths.TakeLiveWithin(path, syscall.LOCK_EX, wait, nil, nil)
 	if errors.Is(err, paths.ErrLiveHeld) {

@@ -156,31 +156,99 @@ func TestApproveKeyKeepsAWriteMadeBetweenItsReadAndItsRename(t *testing.T) {
 		return true
 	}
 
-	old := profileJSONRead
-	t.Cleanup(func() { profileJSONRead = old })
-	pending := false
-	profileJSONRead = func(string) { pending = !otherWriter() }
-
-	if err := ApproveKey(profiles, "p", key); err != nil {
+	// Deterministic seam check: RewriteProfileJSON must re-read under the
+	// exclusive live lock and refuse a sibling writer while inside it.
+	reads := 0
+	var sawOtherWriter bool
+	var blockedDuringLock bool
+	if err := RewriteProfileJSON(profiles, "p", path, func(doc *ordjson.Obj) (bool, error) {
+		reads++
+		switch reads {
+		case 1:
+			if !otherWriter() {
+				return false, errors.New("otherWriter unexpectedly blocked before lock acquisition")
+			}
+		case 2:
+			sawOtherWriter = doc.Has("otherWriter")
+			blockedDuringLock = !otherWriter()
+		}
+		return updateKeyApproval(doc, path, tail)
+	}, atomicJSON); err != nil {
 		t.Fatal(err)
 	}
-	if pending && !otherWriter() {
-		t.Fatal("the live lock outlived ApproveKey")
+	if reads != 2 {
+		t.Fatalf("expected locked re-read (2 edit calls), got %d", reads)
+	}
+	if !sawOtherWriter {
+		t.Fatalf("RewriteProfileJSON did not re-read the write made before it took the lock")
+	}
+	if !blockedDuringLock {
+		t.Fatalf("otherWriter acquired the live lock during RewriteProfileJSON's locked window")
+	}
+	if !otherWriter() {
+		t.Fatal("the live lock outlived RewriteProfileJSON")
 	}
 	got := mustRead(t, path)
 	for _, want := range []string{`"numStartups":3`, `"otherWriter":true`, `"` + tail + `"`} {
 		if !strings.Contains(got, want) {
-			t.Fatalf("missing %s in %s — the write made between ApproveKey's read and its rename was lost", want, got)
+			t.Fatalf("missing %s in %s — the write made between read and rename was lost", want, got)
+		}
+	}
+
+	// Real contender check on ApproveKey itself: hold the live lock, start
+	// ApproveKey, write otherWriter under the lock, release, and confirm both
+	// writes stand and the lock does not outlive ApproveKey.
+	path = writeClaudeJSON(t, filepath.Join(profiles, "p"), `{"numStartups":3}`)
+	f, err := os.OpenFile(paths.LiveLockPath(profiles, "p"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- ApproveKey(profiles, "p", key) }()
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case err := <-done:
+		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+		t.Fatalf("ApproveKey finished while otherWriter held the live lock: %v", err)
+	default:
+	}
+	if err := os.WriteFile(path, []byte(`{"numStartups":3,"otherWriter":true}`), 0o600); err != nil {
+		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !otherWriter() {
+		t.Fatal("the live lock outlived ApproveKey")
+	}
+	got = mustRead(t, path)
+	for _, want := range []string{`"numStartups":3`, `"otherWriter":true`, `"` + tail + `"`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %s in %s — ApproveKey lost the concurrent write", want, got)
 		}
 	}
 }
 
-// #299: the rewrite must be the only writer while it runs. At the seam a fresh
-// descriptor can take the live lock neither shared nor exclusively: ApproveKey
-// holds it alone, and it does not outlive the call.
+// #299: the rewrite must be the only writer while it runs. Inside the locked
+// window a fresh descriptor can take the live lock neither shared nor
+// exclusively, and the lock does not outlive the call.
 func TestApproveKeyHoldsTheLiveLockAloneBetweenItsReadAndItsRename(t *testing.T) {
 	profiles := filepath.Join(t.TempDir(), "profiles")
-	writeClaudeJSON(t, filepath.Join(profiles, "p"), `{"numStartups":3}`)
+	path := writeClaudeJSON(t, filepath.Join(profiles, "p"), `{"numStartups":3}`)
 	if err := os.MkdirAll(filepath.Dir(paths.LiveLockPath(profiles, "p")), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -192,17 +260,28 @@ func TestApproveKeyHoldsTheLiveLockAloneBetweenItsReadAndItsRename(t *testing.T)
 		defer f.Close()
 		return syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB) == nil
 	}
-	old := profileJSONRead
-	t.Cleanup(func() { profileJSONRead = old })
-	profileJSONRead = func(string) {
-		if take(syscall.LOCK_SH) {
-			t.Error("the live lock could be taken shared under the rewrite: a session could start under it")
+	reads := 0
+	if err := RewriteProfileJSON(profiles, "p", path, func(doc *ordjson.Obj) (bool, error) {
+		reads++
+		if reads == 2 {
+			if take(syscall.LOCK_SH) {
+				t.Error("the live lock could be taken shared under the rewrite: a session could start under it")
+			}
+			if take(syscall.LOCK_EX) {
+				t.Error("the live lock could be taken exclusively under the rewrite: another writer could swap the file under it")
+			}
 		}
-		if take(syscall.LOCK_EX) {
-			t.Error("the live lock could be taken exclusively under the rewrite: another writer could swap the file under it")
-		}
+		return updateKeyApproval(doc, path, keyTail("sk-issue-236-test-key"))
+	}, atomicJSON); err != nil {
+		t.Fatal(err)
 	}
-	if err := ApproveKey(profiles, "p", "sk-issue-236-test-key"); err != nil {
+	if reads != 2 {
+		t.Fatalf("expected locked re-read (2 edit calls), got %d", reads)
+	}
+	if !take(syscall.LOCK_EX) {
+		t.Fatal("the live lock outlived RewriteProfileJSON")
+	}
+	if err := ApproveKey(profiles, "p", "sk-issue-236-second-key"); err != nil {
 		t.Fatal(err)
 	}
 	if !take(syscall.LOCK_EX) {
@@ -302,9 +381,9 @@ func approveKeyChild(t *testing.T, profiles, key string) string {
 	return ""
 }
 
-// #299: two approvals at once are two whole-file rewrites. The second finds
-// the profile in use at the first's seam and lands once the first finishes, so
-// both answers survive.
+// #299: two approvals at once are two whole-file rewrites. A second approval
+// finds the profile in use during the first's locked window, and racing two
+// real processes against the same profile preserves both answers.
 func TestTwoApprovalsAtOnceBothLand(t *testing.T) {
 	const key = "sk-issue-299-test-key-0001"
 	const other = "sk-issue-299-second-key-0002"
@@ -313,20 +392,57 @@ func TestTwoApprovalsAtOnceBothLand(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(paths.LiveLockPath(profiles, "p")), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	old := profileJSONRead
-	t.Cleanup(func() { profileJSONRead = old })
+
+	// Deterministic window check: while RewriteProfileJSON holds the exclusive
+	// lock across its read-to-rename window, a real child ApproveKey finds the
+	// profile in use and writes nothing.
 	var during string
-	profileJSONRead = func(string) { during = approveKeyChild(t, profiles, other) }
-	if err := ApproveKey(profiles, "p", key); err != nil {
+	reads := 0
+	if err := RewriteProfileJSON(profiles, "p", path, func(doc *ordjson.Obj) (bool, error) {
+		reads++
+		if reads == 2 {
+			during = approveKeyChild(t, profiles, other)
+		}
+		return updateKeyApproval(doc, path, keyTail(key))
+	}, atomicJSON); err != nil {
 		t.Fatal(err)
 	}
+	if reads != 2 {
+		t.Fatalf("expected locked re-read (2 edit calls), got %d", reads)
+	}
 	if during != "in-use" {
-		t.Fatalf("a second approval at the first's seam did not find the profile in use: %q", during)
+		t.Fatalf("a second approval during the locked window did not find the profile in use: %q", during)
 	}
 	if after := approveKeyChild(t, profiles, other); after != "recorded" {
 		t.Fatalf("the second approval did not land once the first finished: %q", after)
 	}
 	got := mustRead(t, path)
+	for _, want := range []string{`"numStartups":3`, `"` + keyTail(key) + `"`, `"` + keyTail(other) + `"`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %s in %s — one of two approvals was lost", want, got)
+		}
+	}
+
+	// Real two-process contender check: reset the file and run parent ApproveKey
+	// concurrently with child ApproveKey.
+	path = writeClaudeJSON(t, filepath.Join(profiles, "p"), `{"numStartups":3}`)
+	parentDone := make(chan error, 1)
+	go func() { parentDone <- ApproveKey(profiles, "p", key) }()
+	childRes := approveKeyChild(t, profiles, other)
+	parentErr := <-parentDone
+	if errors.Is(parentErr, ErrProfileInUse) {
+		parentErr = ApproveKey(profiles, "p", key)
+	}
+	if childRes == "in-use" {
+		childRes = approveKeyChild(t, profiles, other)
+	}
+	if parentErr != nil {
+		t.Fatalf("parent approval failed: %v", parentErr)
+	}
+	if childRes != "recorded" {
+		t.Fatalf("child approval failed: %q", childRes)
+	}
+	got = mustRead(t, path)
 	for _, want := range []string{`"numStartups":3`, `"` + keyTail(key) + `"`, `"` + keyTail(other) + `"`} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %s in %s — one of two simultaneous approvals was lost", want, got)

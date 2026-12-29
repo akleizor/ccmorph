@@ -966,7 +966,7 @@ func RunDaemon(args []string, coreVersion string) int {
 	defer ds.Close()
 
 	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer signal.Stop(sig)
 
 	select {

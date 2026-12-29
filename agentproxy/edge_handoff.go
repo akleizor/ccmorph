@@ -193,7 +193,6 @@ func (h *edgeHandoff) publishHeld(e *Edge) error {
 		profiles[k] = v
 	}
 	h.mu.Unlock()
-	runEdgeStageHook(e, "held-snapshot")
 	var started any
 	if e.ParentStarted != "" {
 		started = e.ParentStarted
@@ -308,12 +307,19 @@ func (h *edgeHandoff) take(e *Edge, profile string) {
 	if _, ok := handoffEndpoint(peeked); ok && !handoffMatches(e, peeked) {
 		return // another edge's proxy is the one --switch waits for
 	}
-	runEdgeStageHook(e, "peeked")
+	h.moveHandoff(e, profile, hand, taken)
+}
+
+// moveHandoff commits the file actually moved, never the peeked bytes.
+func (h *edgeHandoff) moveHandoff(e *Edge, profile, hand, taken string) {
 	if os.Rename(hand, taken) != nil {
 		return // withdrawn, or taken by another proxy: nothing here changed
 	}
+	h.acceptMovedHandoff(e, profile, hand, taken)
+}
+
+func (h *edgeHandoff) acceptMovedHandoff(e *Edge, profile, hand, taken string) {
 	defer os.Remove(taken) // the key lives in memory only from here
-	runEdgeStageHook(e, "moved")
 	mb, err := os.ReadFile(taken)
 	if err != nil {
 		return
@@ -393,22 +399,25 @@ func (e *Edge) ForgetHeld() {
 	if e.Inference == "" || e.Parent == 0 {
 		return
 	}
-	forgetOwned(e, heldPath(e), "forget-checked")
-	forgetOwned(e, e.servedPath(), "")
+	forgetOwned(heldPath(e), e.ParentStarted)
+	forgetOwned(e.servedPath(), e.ParentStarted)
 }
 
-func forgetOwned(e *Edge, path, stage string) {
-	if !ownedHeld(path, e.ParentStarted) {
+func forgetOwned(path, parentStarted string) {
+	if !ownedHeld(path, parentStarted) {
 		return
 	}
-	if stage != "" {
-		runEdgeStageHook(e, stage)
-	}
+	forgetMovedRecord(path, parentStarted)
+}
+
+// forgetMovedRecord checks ownership again after the move; a replacement may
+// have published since the first check.
+func forgetMovedRecord(path, parentStarted string) {
 	aside := fmt.Sprintf("%s.%d.gone", path, os.Getpid())
 	if os.Rename(path, aside) != nil {
 		return
 	}
-	if !ownedHeld(aside, e.ParentStarted) {
+	if !ownedHeld(aside, parentStarted) {
 		os.Link(aside, path)
 	}
 	os.Remove(aside)
@@ -476,14 +485,5 @@ func (h *edgeHandoff) run(e *Edge, done <-chan struct{}, stop func()) {
 				}
 			}
 		}()
-	}
-}
-
-// edgeStageHook is installed only by tests to pause a specific edge between stages.
-var edgeStageHook func(e *Edge, stage string)
-
-func runEdgeStageHook(e *Edge, stage string) {
-	if edgeStageHook != nil {
-		edgeStageHook(e, stage)
 	}
 }

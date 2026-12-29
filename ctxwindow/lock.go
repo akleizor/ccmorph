@@ -8,9 +8,9 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // lockProfilePath also accepts legacy removable names and exact on-disk names
@@ -95,7 +95,7 @@ func ProfileLockCtx(ctx context.Context, profile string, fn func() error) (bool,
 		return false, err
 	}
 	defer f.Close()
-	if err := flockCtx(ctx, f); err != nil {
+	if err := paths.FlockContext(ctx, int(f.Fd()), syscall.LOCK_EX); err != nil {
 		if ctx.Err() != nil {
 			return false, nil
 		}
@@ -145,34 +145,10 @@ func AcquireProfileLocks(names []string) (heldEnv string, release func(), err er
 		if slices.ContainsFunc(taken, func(prev os.FileInfo) bool { return os.SameFile(fi, prev) }) {
 			continue // same lock inode under a different name
 		}
-		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		if err := paths.FlockFile(int(f.Fd()), syscall.LOCK_EX); err != nil {
 			return "", nil, err
 		}
 		taken = append(taken, fi)
 	}
 	return strings.Join(held, ":"), closeAll, nil
-}
-
-// flockCtx takes an exclusive flock, polling only when the caller has a
-// deadline to honour: without one it blocks exactly as before.
-func flockCtx(ctx context.Context, f *os.File) error {
-	if ctx.Done() == nil {
-		return syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-	}
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			return nil
-		}
-		if err != syscall.EWOULDBLOCK {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
 }

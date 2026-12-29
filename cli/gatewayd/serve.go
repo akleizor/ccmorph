@@ -171,7 +171,7 @@ func serveIO(serverCfg ServerConfig, args []string, stdout, stderr io.Writer, st
 	fmt.Fprintf(stdout, "READY pid=%d addr=%s\n", os.Getpid(), gw.Addr())
 
 	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer signal.Stop(sig)
 
 	watchStop := make(chan struct{})

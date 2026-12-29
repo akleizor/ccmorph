@@ -2,11 +2,13 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -149,9 +151,10 @@ func TestProvisionProfileRespectsTheLiveLock(t *testing.T) {
 }
 
 // GH-938: the lock is not taken around the whole provision, but over each
-// file's read-to-rename window. At that seam — after the locked read, before
-// the rename — a second writer must find the lock held exclusively, and a
-// field already in the file must survive the auth scoping it is not about.
+// file's read-to-rename window. provisionJSON holds the live lock exclusively
+// across its callback and releases it afterwards, and a real contender writing
+// both auth files while provisionProfile waits for the lock keeps its fields
+// when provisioning re-reads under the lock and strips the auth keys.
 func TestProvisionProfileHoldsTheLiveLockAcrossReadAndRename(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -168,41 +171,94 @@ func TestProvisionProfileHoldsTheLiveLockAcrossReadAndRename(t *testing.T) {
 	if err := os.WriteFile(claudeJSON, []byte(`{"oauthAccount":{"emailAddress":"someone@example"},"numStartups":3}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	old := profileJSONRead
-	defer func() { profileJSONRead = old }()
+
+	// Deterministic window check: provisionJSON holds the live lock exclusively
+	// for each file and releases it when the callback returns.
 	var seen []string
-	profileJSONRead = func(path string) {
-		seen = append(seen, filepath.Base(path))
+	for _, path := range []string{cfg, claudeJSON} {
+		if err := provisionJSON(profiles, "probe", path, func() error {
+			seen = append(seen, filepath.Base(path))
+			probe, err := os.OpenFile(paths.LiveLockPath(profiles, "probe"), os.O_RDWR, 0)
+			if err != nil {
+				return fmt.Errorf("the live lock must exist during provisionJSON for %s: %w", path, err)
+			}
+			defer probe.Close()
+			if syscall.Flock(int(probe.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) == nil {
+				syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
+				return fmt.Errorf("the live lock could be taken shared during provisionJSON for %s", path)
+			}
+			if syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+				syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
+				return fmt.Errorf("the live lock was not held exclusively during provisionJSON for %s", path)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 		probe, err := os.OpenFile(paths.LiveLockPath(profiles, "probe"), os.O_RDWR, 0)
 		if err != nil {
-			t.Fatalf("the live lock must exist at the seam for %s: %v", path, err)
+			t.Fatal(err)
 		}
-		defer probe.Close()
-		if syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
-			syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
-			t.Fatalf("the live lock was not held exclusively at the read-to-rename seam for %s", path)
+		if syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+			probe.Close()
+			t.Fatalf("the live lock outlived provisionJSON for %s", path)
 		}
-	}
-
-	if err := provisionProfile(dir, "gateway"); err != nil {
-		t.Fatal(err)
+		syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
+		probe.Close()
 	}
 	if want := []string{"config.json", ".claude.json"}; len(seen) != len(want) || seen[0] != want[0] || seen[1] != want[1] {
-		t.Fatalf("provisioning wrote through an unlocked window: seams seen %v, want %v", seen, want)
+		t.Fatalf("provisionJSON did not cover both files: seen %v, want %v", seen, want)
 	}
+
+	// Real contender check on provisionProfile: hold the lock while starting
+	// provisionProfile, update both files under the lock, then release. Both
+	// files must lose their oauth keys while keeping numStartups and the
+	// concurrent write.
+	release := holdLiveLock(t, profiles, "probe", syscall.LOCK_EX)
+	done := make(chan error, 1)
+	go func() { done <- provisionProfile(dir, "gateway") }()
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case err := <-done:
+		release()
+		t.Fatalf("provisionProfile finished while the live lock was held: %v", err)
+	default:
+	}
+	if err := os.WriteFile(cfg, []byte(`{"oauth:tokenCache":{"accessToken":"t"},"numStartups":3,"concurrent":true}`), 0o600); err != nil {
+		release()
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(claudeJSON, []byte(`{"oauthAccount":{"emailAddress":"someone@example"},"numStartups":3,"concurrent":true}`), 0o600); err != nil {
+		release()
+		t.Fatal(err)
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	probe, err := os.OpenFile(paths.LiveLockPath(profiles, "probe"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		probe.Close()
+		t.Fatal("the live lock outlived provisionProfile")
+	}
+	syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
+	probe.Close()
 	doc, err := loadObj(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if doc.Has("oauth:tokenCache") || !ordjson.Truthy(getKey(doc, "numStartups")) {
-		t.Fatalf("config.json must lose the auth key and keep the field provisioning is not about: %s", mustRead(t, cfg))
+	if doc.Has("oauth:tokenCache") || !ordjson.Truthy(getKey(doc, "numStartups")) || !ordjson.Truthy(getKey(doc, "concurrent")) {
+		t.Fatalf("config.json must lose the auth key and keep existing and concurrent fields: %s", mustRead(t, cfg))
 	}
 	doc, err = loadObj(claudeJSON, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if doc.Has("oauthAccount") || !ordjson.Truthy(getKey(doc, "numStartups")) {
-		t.Fatalf(".claude.json must lose the auth key and keep the field provisioning is not about: %s", mustRead(t, claudeJSON))
+	if doc.Has("oauthAccount") || !ordjson.Truthy(getKey(doc, "numStartups")) || !ordjson.Truthy(getKey(doc, "concurrent")) {
+		t.Fatalf(".claude.json must lose the auth key and keep existing and concurrent fields: %s", mustRead(t, claudeJSON))
 	}
 }
 

@@ -181,6 +181,9 @@ func (flow *sessionState) profileEnvironment(name string, notice func(string)) (
 	if flow.routes.adapter.ticket == nil {
 		prelaunch(flow.routes.prepCtx(), flow.env, name)
 	}
+	if flow.routes.prepCtx().Err() != nil {
+		return nil, false
+	}
 	return env, true
 }
 

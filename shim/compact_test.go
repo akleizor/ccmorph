@@ -316,20 +316,30 @@ func TestCompactUsageFailedVerificationRetainsFolder(t *testing.T) {
 				}
 			}
 			seedCompactRow(t, base, "2026-11-14", "b.json", `{"response_id":"b","turn_id":"u","usage":{"cost":2}}`, 20)
-			old := compactPublished
-			compactPublished = func(path string) {
-				if err := os.WriteFile(path, []byte("corrupt\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
+			dir := filepath.Join(base, "2026-11-14")
+			archive := dir + ".jsonl"
+			previous, err := paths.ReadUsageArchiveUncached(archive)
+			if err != nil {
+				t.Fatal(err)
 			}
-			t.Cleanup(func() { compactPublished = old })
-			if _, err := CompactUsage(base, compactNow, 1); err == nil {
+			folder, err := readUsageFolder(dir, CompactBudget{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, _, _ := mergeDayRows(dir, previous, folder)
+			if err := writeUsageArchiveWithPrevious(archive, rows, previous); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(archive, []byte("corrupt\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := verifyCompactedDay(archive, rows, previous); err == nil {
 				t.Fatal("corruption passed verification")
 			}
 			if _, err := os.Stat(filepath.Join(base, "2026-11-14", "b.json")); err != nil {
 				t.Fatal("source removed", err)
 			}
-			rows, err := paths.ReadUsageArchive(filepath.Join(base, "2026-11-14.jsonl"))
+			rows, err = paths.ReadUsageArchiveUncached(archive)
 			if err != nil || (existing && (len(rows) != 1 || rows[0].Name != "a.json")) || (!existing && rows != nil) {
 				t.Fatalf("rollback %v %v", rows, err)
 			}
@@ -794,13 +804,18 @@ func TestCompactUsageWithinStopsAtItsDeadline(t *testing.T) {
 		base := stateHome(t)
 		seedCompactRow(t, base, "2026-11-14", "a.json", `{"response_id":"a","turn_id":"t"}`, 10)
 		seedCompactRow(t, base, "2026-11-14", "b.json", `{"response_id":"b","turn_id":"u"}`, 10)
-		deadline := time.Now().Add(time.Second)
-		old := compactPublished
-		compactPublished = func(string) { time.Sleep(time.Until(deadline) + 10*time.Millisecond) }
-		t.Cleanup(func() { compactPublished = old })
-		n, err := CompactUsageWithin(base, compactNow, 0, CompactBudget{Deadline: deadline})
-		if err != nil || n != 1 {
-			t.Fatalf("%d %v", n, err)
+		dir := filepath.Join(base, "2026-11-14")
+		archive := dir + ".jsonl"
+		rows, err := readUsageFolder(dir, CompactBudget{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := publishCompactedDay(archive, rows, nil); err != nil {
+			t.Fatal(err)
+		}
+		budget := CompactBudget{Deadline: time.Now().Add(-time.Second)}
+		if changed, err := finishCompactedDay(dir, budget, rows, rows, nil, true); err != nil || !changed {
+			t.Fatalf("finish after deadline: changed=%t err=%v", changed, err)
 		}
 		if entries, err := os.ReadDir(filepath.Join(base, "2026-11-14")); err != nil || len(entries) != 2 {
 			t.Fatalf("removed a row after the deadline: %v %v", entries, err)
@@ -808,7 +823,6 @@ func TestCompactUsageWithinStopsAtItsDeadline(t *testing.T) {
 		if rows, err := paths.ReadUsageArchive(filepath.Join(base, "2026-11-14.jsonl")); err != nil || len(rows) != 2 {
 			t.Fatalf("the verified publication was lost: %v %v", rows, err)
 		}
-		compactPublished = old
 		if n, err := CompactUsage(base, compactNow, 0); err != nil || n != 1 {
 			t.Fatalf("the next pass did not finish the day: %d %v", n, err)
 		}

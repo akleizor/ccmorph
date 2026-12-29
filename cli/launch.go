@@ -475,18 +475,28 @@ func (l *sessionState) signals(ch chan os.Signal, stop, mainDone <-chan struct{}
 			child.Signal(sig)
 			continue
 		}
+		if l.routes.adapter.cancel != nil {
+			l.routes.adapter.cancel()
+		}
 		l.mu.Unlock()
-		l.routes.cancelPrep()
 		if mainDone != nil {
 			select {
 			case <-mainDone:
 			case <-time.After(3 * time.Second):
 			}
 		}
+		l.mu.Lock()
+		lateChild := l.run.child
+		l.mu.Unlock()
+		if lateChild != nil {
+			_ = lateChild.Signal(syscall.SIGTERM)
+		}
 		l.stopHelpers()
-		signal.Reset(sig)
-		syscall.Kill(os.Getpid(), sig)
-		time.Sleep(time.Second)
+		if sig != syscall.SIGQUIT {
+			signal.Reset(sig)
+			syscall.Kill(os.Getpid(), sig)
+			time.Sleep(time.Second)
+		}
 		select {
 		case sigExit <- 128 + int(sig):
 		default:

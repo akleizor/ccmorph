@@ -95,7 +95,8 @@ func EdgeMain(args []string, coreVersion string, stdout, stderr io.Writer) int {
 	}
 	done := make(chan struct{})
 	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	defer signal.Stop(sig)
 	e.Run(done, func() { sig <- syscall.SIGTERM })
 	// The launcher waits for this line, not for the port: an old proxy still
 	// on a fixed port answers there while this one could not bind it. A proxy

@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/akleizor/ccmorph/cli/ops"
-	"github.com/akleizor/ccmorph/router"
-	"github.com/akleizor/ccmorph/shim"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/router"
+	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -447,7 +450,14 @@ func (flow *verbCLI) use(args []string) int {
 	if !ok || !setupProfileDir(flow.env, name, f["type"], liveSilent) {
 		return 1
 	}
-	if !prepare(context.Background(), flow.env, name, f["prepare_cmd"]) {
+	if ok, sig := prepareWithSignals(flow.env, name, f["prepare_cmd"]); !ok {
+		if sig != 0 {
+			if sig != syscall.SIGQUIT {
+				signal.Reset(sig)
+				_ = syscall.Kill(os.Getpid(), sig)
+			}
+			return 128 + int(sig)
+		}
 		return 1
 	}
 	if err := atomicWrite(filepath.Join(flow.env.dir, "active"), name+"\n"); err != nil {
@@ -456,6 +466,32 @@ func (flow *verbCLI) use(args []string) int {
 	}
 	fmt.Println(flow.env.colors.accent + "Default set" + flow.env.colors.reset + " to " + flow.env.colors.bold + name + flow.env.colors.reset)
 	return 0
+}
+
+func prepareWithSignals(flow *runtimeEnv, name, cmd string) (bool, syscall.Signal) {
+	if cmd == "" {
+		return true, 0
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	defer signal.Stop(sigs)
+	done := make(chan struct{})
+	var got atomic.Int32
+	go func() {
+		select {
+		case s := <-sigs:
+			if sig, ok := s.(syscall.Signal); ok {
+				got.Store(int32(sig))
+			}
+			cancel()
+		case <-done:
+		}
+	}()
+	ok := prepare(ctx, flow, name, cmd)
+	close(done)
+	return ok, syscall.Signal(got.Load())
 }
 
 // atomicWrite is _ccm_atomic_write_unlocked: a 0600 temp beside the target, renamed over it.

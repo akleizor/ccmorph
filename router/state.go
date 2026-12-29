@@ -42,7 +42,7 @@ func update[T any](path string, change func(map[string]T) error) error {
 		return err
 	}
 	defer f.Close()
-	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err = paths.FlockFile(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		return err
 	}
 	m := map[string]T{}

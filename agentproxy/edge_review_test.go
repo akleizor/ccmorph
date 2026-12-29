@@ -228,23 +228,31 @@ func TestTheEdgeMakesItsOwnCA(t *testing.T) {
 func TestAnOlderHeldSnapshotNeverLandsOverATake(t *testing.T) {
 	e, bridge := proxyOf(t, 500, "start-500")
 	write(t, filepath.Join(bridge, "switch-gw.json"), handoff("http://127.0.0.1:54505", "k", "h1", 500, "start-500"))
-	paused, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	setEdgeStageHook(t, e, func(stage string) {
-		if stage == "held-snapshot" {
-			once.Do(func() { close(paused); <-release }) // the first publication, its snapshot empty
+	// Hold the state lock so publication has to wait for its snapshot while
+	// holding the publication lock. Start a real Take during that window.
+	h := &e.handoffs
+	h.mu.Lock()
+	first := make(chan error, 1)
+	go func() { first <- e.PublishHeld() }()
+	timeout := time.NewTimer(time.Second)
+	defer timeout.Stop()
+	for h.heldMu.TryLock() {
+		h.heldMu.Unlock()
+		select {
+		case <-timeout.C:
+			h.mu.Unlock()
+			<-first
+			t.Fatal("publication did not serialize before reading its snapshot")
+		default:
+			runtime.Gosched()
 		}
-	})
-	first, took := make(chan struct{}), make(chan struct{})
-	go func() { e.PublishHeld(); close(first) }()
-	<-paused
-	go func() { e.Take("gw"); close(took) }()
-	select { // the take's publication must wait for the one in progress
-	case <-took:
-	case <-time.After(300 * time.Millisecond):
 	}
-	close(release)
-	<-first
+	took := make(chan struct{})
+	go func() { e.Take("gw"); close(took) }()
+	h.mu.Unlock()
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
 	<-took
 	if got := heldProfiles(t, bridge, 500); got["gw"] != "h1" {
 		t.Fatalf("an older snapshot landed over the take: %v", got)
@@ -258,25 +266,31 @@ func TestAShutdownWaitsForATakeAndLeavesNothingBehind(t *testing.T) {
 	if err := e.PublishHeld(); err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(bridge, "switch-gw.json"), handoff("http://127.0.0.1:54505", "k", "h1", 500, "start-500"))
-	moved, release := make(chan struct{}), make(chan struct{})
-	setEdgeStageHook(t, e, func(stage string) {
-		if stage == "moved" { // the key is on disk under taken.*
-			close(moved)
-			<-release
-		}
-	})
+	hand := filepath.Join(bridge, "switch-gw.json")
+	write(t, hand, []byte(`{"upstream":"http://127.0.0.1:54505","key":"k","edge":500,"edge_started":"start-500","id":"h1","daemon":true}`))
+	moved, release := make(chan context.Context, 1), make(chan struct{})
+	e.handoffs.leaseFn = func(ctx context.Context, _, _ string) (string, lease, error) {
+		moved <- ctx
+		<-release
+		return "http://127.0.0.1:54505", &stubDaemonLease{}, nil
+	}
 	took, stopped := make(chan struct{}), make(chan struct{})
 	go func() { e.Take("gw"); close(took) }()
-	<-moved
-	go func() { e.Stop(); e.ForgetHeld(); close(stopped) }() // EdgeMain's last steps
+	ctx := <-moved
+	pendingFiles, pendingErr := filepath.Glob(filepath.Join(bridge, "taken.*"))
+	go func() { e.Stop(); e.ForgetHeld(); close(stopped) }()
+	<-ctx.Done() // Stop has started while the real taken file still holds a key.
 	select {
 	case <-stopped:
-	case <-time.After(300 * time.Millisecond):
+		t.Error("shutdown finished before the take released its lease request")
+	default:
 	}
 	close(release)
 	<-took
 	<-stopped
+	if pendingErr != nil || len(pendingFiles) != 1 {
+		t.Fatalf("missing in-progress taken file: %v %v", pendingFiles, pendingErr)
+	}
 	none(t, bridge, "taken.*")
 	none(t, bridge, "held.*")
 	write(t, filepath.Join(bridge, "switch-oli.json"), handoff("http://127.0.0.1:54506", "k", "h2", 500, "start-500"))

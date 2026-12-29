@@ -503,7 +503,7 @@ func chooseLaunchModel(l *runtimeEnv, p launchPlan, route launchRoute, interacti
 		// is already saved (#377).
 		if picked != defaultModel {
 			fmt.Fprintf(os.Stderr, "%sccmorph: using %s for this session (save: ccmorph set %s model %s)%s\n",
-				l.colors.dim, picked, name, shQuote(picked), l.colors.reset)
+				l.colors.dim, picked, name, paths.ShellQuote(picked), l.colors.reset)
 		}
 	}
 	return p, 0
