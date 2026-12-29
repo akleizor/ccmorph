@@ -308,10 +308,11 @@ func (flow *adapterSession) adapterStart(name, model string) bool {
 	if lease.Native {
 		flow.adapter.port = ""
 		flow.mu.Unlock()
+		lease.Close()
 		return true
 	}
 	flow.mu.Unlock()
-	flow.replaceAdapter(lease, lease.PID, lease.Port)
+	flow.replaceAdapter(lease, lease.PID, lease.Port).Close()
 	return true
 }
 

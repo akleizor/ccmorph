@@ -696,6 +696,7 @@ func (flow *launchController) runLaunch(p *launchPlan) (*relayNext, int) {
 		return nil, rc
 	}
 	rcClaude := flow.session.runClaude(pass.env, pass.args)
+	flow.session.proxy.swapAgents(nil).stop()
 	flow.session.run.activeSession = nil
 	relayFile := p.relayFile
 	if flow.session.forwardedSig() != 0 {

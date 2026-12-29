@@ -48,10 +48,16 @@ var commands = map[string]func(args []string) int{
 	"adapter":    func(a []string) int { cli.ApplyLocal(os.Stderr); return adapter.Main(a) },
 	"daemon":     func(a []string) int { cli.ApplyLocal(os.Stderr); return gatewayd.RunDaemon(a, cli.Version) },
 	// The native RC commands share the same entrypoints with their symlink names.
-	"rc":       func(a []string) int { cli.ApplyLocal(os.Stderr); return rc.Main(a, cli.Version, os.Stdout, os.Stderr) },
-	"rc-hosts": func(a []string) int { cli.ApplyLocal(os.Stderr); return rc.HostsMain(a, cli.Version, os.Stdout, os.Stderr) },
+	"rc": func(a []string) int { cli.ApplyLocal(os.Stderr); return rc.Main(a, cli.Version, os.Stdout, os.Stderr) },
+	"rc-hosts": func(a []string) int {
+		cli.ApplyLocal(os.Stderr)
+		return rc.HostsMain(a, cli.Version, os.Stdout, os.Stderr)
+	},
 	// The Remote Control edge's proxy.
-	"edge-proxy": func(a []string) int { cli.ApplyLocal(os.Stderr); return agentproxy.EdgeMain(a, cli.Version, os.Stdout, os.Stderr) },
+	"edge-proxy": func(a []string) int {
+		cli.ApplyLocal(os.Stderr)
+		return agentproxy.EdgeMain(a, cli.Version, os.Stdout, os.Stderr)
+	},
 	// internal: outlives a SIGKILLed adapter to stop its children
 	"tether":           func(a []string) int { return adapter.Tether(a) },
 	"settings-compose": func(a []string) int { return settingscompose.Main(a, os.Stderr) },

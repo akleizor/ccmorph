@@ -128,6 +128,7 @@ test-go-race:
 	@$(call GOTEST_RUN,go test -race -count=1 $(RACE_PKGS)); [ $$rc -eq 0 ] || exit $$rc
 
 test-go-vet:
+	@unformatted=$$(gofmt -l .); if [ -n "$$unformatted" ]; then echo "these files are not gofmt-clean:"; printf '%s\n' "$$unformatted"; printf '%s\n' "$$unformatted" | xargs gofmt -d; exit 1; fi
 	go vet ./...
 	go build ./...
 

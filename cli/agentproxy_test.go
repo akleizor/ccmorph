@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"github.com/akleizor/ccmorph/util/daemonclient"
 	"net/url"
 	"os"
 	"os/exec"
@@ -12,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/cli/gatewayd"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -313,4 +314,168 @@ func TestAgentHopStopWaitsForOriginWatch(t *testing.T) {
 	if _, err := os.Stat(runDir); !os.IsNotExist(err) {
 		t.Fatalf("h.run still exists after stop(): err=%v", err)
 	}
+}
+
+func startHopTestDaemon(t *testing.T, ports map[string]int) (state, profiles, libexec string) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	state = filepath.Join(home, ".config", "ccmorph")
+	profiles = filepath.Join(state, "profiles")
+	libexec = t.TempDir()
+	for _, d := range []string{state, profiles} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("CCMORPH_DIR", state)
+	t.Setenv("CCMORPH_AGENT_PROXY", "")
+	if err := os.WriteFile(filepath.Join(state, "router.json"), []byte(`{"enabled":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name := range ports {
+		conf := "type=apikey\nbase_url=https://" + name + ".invalid\napi_key=sk-" + name + "\nmodel=m1\n"
+		if err := os.WriteFile(filepath.Join(state, name+".conf"), []byte(conf), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(state, "native.conf"), []byte("type=token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	coreScript := "#!/bin/sh\nif [ \"$1\" = util ] && [ \"$2\" = claude-session ]; then\n  if [ -n \"$HOP_ENV_DUMP\" ] && [ -r \"$7\" ]; then tr '\\0' '\\n' < \"$7\" > \"$HOP_ENV_DUMP\"; fi\n  sleep 0.1\nfi\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(coreScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := newDaemonServer(state, profiles, true, func(string, ...any) {})
+	srv.startInst = func(opts adapter.InstanceOptions) (*adapter.Instance, error) {
+		return &adapter.Instance{Profile: opts.Profile, Port: ports[opts.Profile]}, nil
+	}
+	if err := srv.StartControl(); err != nil {
+		t.Fatalf("StartControl: %v", err)
+	}
+	t.Cleanup(func() {
+		srv.Close()
+		<-srv.Done()
+	})
+	return state, profiles, libexec
+}
+
+func waitDaemonSessionProfile(t *testing.T, stateDir string, pid int, want string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := daemonclient.DaemonSessionProfile(stateDir, pid); got == want {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("daemon session for pid %d = %q, want %q (all=%v)", pid, daemonclient.DaemonSessionProfile(stateDir, pid), want, daemonclient.DaemonSessions(stateDir))
+}
+
+// TestRunLaunchHopStopsOriginWatchBeforeAdapterRebind verifies that runLaunch
+// stops the previous pass's agentHop (joining startOriginWatch) as soon as
+// runClaude returns, so hopping to native or another gateway never lets the
+// old watcher race adapterStop() and re-acquire or clobber the new session.
+func TestRunLaunchHopStopsOriginWatchBeforeAdapterRebind(t *testing.T) {
+	const (
+		portA = 41001
+		portB = 41002
+	)
+	for _, tc := range []struct {
+		name         string
+		target       string
+		needsAdapter bool
+		wantPort     string
+		wantProfile  string
+	}{
+		{name: "gateway-to-native", target: "native", needsAdapter: false, wantPort: "", wantProfile: ""},
+		{name: "gateway-to-gateway", target: "b", needsAdapter: true, wantPort: strconv.Itoa(portB), wantProfile: "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, profiles, libexec := startHopTestDaemon(t, map[string]int{"a": portA, "b": portB})
+			envDump := filepath.Join(t.TempDir(), "pass1.env")
+			t.Setenv("HOP_ENV_DUMP", envDump)
+
+			pid := os.Getpid()
+			t.Setenv("_CCMORPH_DIR", state)
+			t.Setenv("_CCMORPH_PROFILE_DIRS", profiles)
+			t.Setenv("_CCMORPH_LIBEXEC_DIR", libexec)
+			t.Setenv("_CCMORPH_LAUNCHER_PID", strconv.Itoa(pid))
+			flow := newLauncherFromEnv()
+			defer flow.session.stopHelpers()
+
+			planA := launchPlan{
+				name:         "a",
+				opensSession: true,
+				needsAdapter: true,
+				penv:         []string{"ANTHROPIC_BASE_URL=https://a.invalid", "ANTHROPIC_API_KEY=sk-a"},
+				model:        launchPlanModel{defaultID: "m1"},
+				relayFile:    filepath.Join(t.TempDir(), "relay-a"),
+			}
+			if _, rc := flow.runLaunch(&planA); rc != 0 {
+				t.Fatalf("pass 1 (a) rc = %d, want 0", rc)
+			}
+			seen, err := os.ReadFile(envDump)
+			if err != nil || !strings.Contains(string(seen), "CCMORPH_AGENT_PROXY=") {
+				t.Fatalf("pass 1 did not start agentHop (env=%q, err=%v)", string(seen), err)
+			}
+
+			var planNext launchPlan
+			if tc.needsAdapter {
+				planNext = launchPlan{
+					name:         tc.target,
+					opensSession: true,
+					needsAdapter: true,
+					penv:         []string{"ANTHROPIC_BASE_URL=https://b.invalid", "ANTHROPIC_API_KEY=sk-b"},
+					model:        launchPlanModel{defaultID: "m1"},
+					relayFile:    filepath.Join(t.TempDir(), "relay-b"),
+				}
+			} else {
+				planNext = launchPlan{
+					name:         tc.target,
+					opensSession: true,
+					needsAdapter: false,
+					penv:         []string{"CLAUDE_CODE_OAUTH_TOKEN=tok-native"},
+					relayFile:    filepath.Join(t.TempDir(), "relay-native"),
+				}
+			}
+			if _, rc := flow.runLaunch(&planNext); rc != 0 {
+				t.Fatalf("pass 2 (%s) rc = %d, want 0", tc.target, rc)
+			}
+
+			flow.session.routes.mu.Lock()
+			gotProfile := flow.session.routes.adapter.profile
+			gotPort := flow.session.routes.adapter.port
+			flow.session.routes.mu.Unlock()
+			if gotProfile != tc.wantProfile || gotPort != tc.wantPort {
+				t.Fatalf("post-hop adapter = (%q, %q), want (%q, %q)", gotProfile, gotPort, tc.wantProfile, tc.wantPort)
+			}
+			waitDaemonSessionProfile(t, state, pid, tc.wantProfile)
+
+			flow.session.stopHelpers()
+			waitDaemonSessionProfile(t, state, pid, "")
+		})
+	}
+}
+
+func TestAdapterStartClosesDisplacedLease(t *testing.T) {
+	state, profiles, libexec := startHopTestDaemon(t, map[string]int{"a": 41011, "b": 41012})
+	pid := os.Getpid()
+	l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launcherPID: pid}
+	routes := l.runner().routes
+	defer routes.adapterStop()
+
+	if !routes.adapterStart("a", "m1") {
+		t.Fatal("adapterStart(a) failed")
+	}
+	waitDaemonSessionProfile(t, state, pid, "a")
+
+	if !routes.adapterStart("b", "m1") {
+		t.Fatal("adapterStart(b) failed")
+	}
+	waitDaemonSessionProfile(t, state, pid, "b")
+
+	routes.adapterStop()
+	waitDaemonSessionProfile(t, state, pid, "")
 }

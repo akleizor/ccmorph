@@ -100,7 +100,7 @@ func TestRecordTranscriptWritesOneRowPerAssistantMessage(t *testing.T) {
 		transcriptLine("u2", "msg_2", "claude-opus-5-5", "2026-11-05T10:00:02Z",
 			`{"input_tokens":1000,"output_tokens":5,"cache_read_input_tokens":2000,"cache_creation_input_tokens":7}`),
 	)
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 2 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 2 {
 		t.Fatalf("rows written %d", n)
 	}
 	all := rows(t, dir)
@@ -154,7 +154,7 @@ func TestARowWhoseStampCrossesMidnightMovesFolders(t *testing.T) {
 	path := writeTranscript(t,
 		blockLine("u1", "msg_1", "req_1", "thinking", `{"input_tokens":10,"output_tokens":25}`, "2026-11-05T23:59:30Z"),
 	)
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 1 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 1 {
 		t.Fatalf("first pass %d", n)
 	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
@@ -163,7 +163,7 @@ func TestARowWhoseStampCrossesMidnightMovesFolders(t *testing.T) {
 	}
 	f.WriteString(blockLine("u2", "msg_1", "req_1", "tool_use", `{"input_tokens":10,"output_tokens":5}`, "2026-11-06T00:00:20Z"))
 	f.Close()
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 1 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 1 {
 		t.Fatalf("the second pass wrote %d rows; it must rewrite its own", n)
 	}
 	files := rowFilesOf(dir)
@@ -174,7 +174,7 @@ func TestARowWhoseStampCrossesMidnightMovesFolders(t *testing.T) {
 	if usage["output_tokens"] != float64(25) || usage["input_tokens"] != float64(10) {
 		t.Fatalf("a later pass must never shrink the row: %v", usage)
 	}
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 0 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 0 {
 		t.Fatalf("a third pass wrote %d rows; the cursor passed the response", n)
 	}
 	if got := len(rowFilesOf(dir)); got != 1 {
@@ -187,11 +187,11 @@ func TestRecordTranscriptIsIdempotentAndResumesFromTheCursor(t *testing.T) {
 	seedOwnedPrices(t, dir, "anthropic", map[string]price{"claude-opus-5-5": {Input: 4, Output: 20}})
 	path := writeTranscript(t, transcriptLine("u1", "msg_1", "claude-opus-5-5", "2026-11-05T10:00:00Z",
 		`{"input_tokens":10,"output_tokens":25}`))
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 1 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 1 {
 		t.Fatalf("first pass %d", n)
 	}
 	// A second Stop with nothing new writes nothing.
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 0 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 0 {
 		t.Fatalf("second pass %d", n)
 	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
@@ -201,13 +201,13 @@ func TestRecordTranscriptIsIdempotentAndResumesFromTheCursor(t *testing.T) {
 	// A half-written line waits for its newline.
 	f.WriteString(`{"type":"assistant","uuid":"u2","message":{"id":"msg_2"`)
 	f.Close()
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 0 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 0 {
 		t.Fatalf("a partial line wrote a row")
 	}
 	f, _ = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
 	f.WriteString(`,"model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":2}}}` + "\n")
 	f.Close()
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 1 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 1 {
 		t.Fatalf("after the newline %d", n)
 	}
 	if all := rows(t, dir); len(all) != 2 {
@@ -219,7 +219,7 @@ func TestRecordTranscriptIsIdempotentAndResumesFromTheCursor(t *testing.T) {
 		`{"input_tokens":10,"output_tokens":25}`)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	recordTranscript(context.Background(),"sub", "anthropic", path)
+	recordTranscript(context.Background(), "sub", "anthropic", path)
 	all := rows(t, dir)
 	if len(all) != 2 {
 		t.Fatalf("a rewritten transcript must not spill duplicates: %v", all)
@@ -237,7 +237,7 @@ func TestRecordTranscriptLeavesNoCredentialAndNoBody(t *testing.T) {
 		`"model":"claude-opus-5-5","content":[{"type":"text","text":"password=canary-secret"}],` +
 		`"usage":{"input_tokens":10,"output_tokens":25,"service_tier":"standard"}}}` + "\n"
 	path := writeTranscript(t, line)
-	recordTranscript(context.Background(),"sub", "anthropic", path)
+	recordTranscript(context.Background(), "sub", "anthropic", path)
 	raw := rows(t, dir)[0]
 	for _, secret := range []string{"canary-secret", "password", "service_tier"} {
 		if strings.Contains(raw, secret) {
@@ -250,7 +250,7 @@ func TestRecordTranscriptWithoutACachedPriceStillWritesTheRow(t *testing.T) {
 	dir := stateHome(t) // no seeded price slice, and the hook never fetches one
 	path := writeTranscript(t, transcriptLine("u1", "msg_1", "claude-opus-5-5", "2026-11-05T10:00:00Z",
 		`{"input_tokens":10,"output_tokens":25}`))
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 1 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 1 {
 		t.Fatalf("%d", n)
 	}
 	usage := decodeRow(t, rows(t, dir)[0])["usage"].(map[string]any)
@@ -283,7 +283,7 @@ func TestARowAnotherWriterRecordedIsNotDuplicated(t *testing.T) {
 	}
 	path := writeTranscript(t, transcriptLine("u1", "msg_1", model, "2026-11-05T10:00:00Z",
 		`{"input_tokens":10,"output_tokens":25}`))
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 0 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 0 {
 		t.Fatalf("the hook rewrote a row another writer owns: %d", n)
 	}
 	after := rows(t, dir)
@@ -322,13 +322,13 @@ func TestRecordTranscriptRetriesARowItCouldNotWrite(t *testing.T) {
 	}
 	path := writeTranscript(t, transcriptLine("u1", "msg_1", "claude-opus-5-5", "2026-11-05T10:00:00Z",
 		`{"input_tokens":10,"output_tokens":25}`))
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 0 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 0 {
 		t.Fatalf("cause: a store the hook cannot write accepted a row count anyway, or the pass mistook a failed write for success. fix: treat every failed row write as not written and hold the cursor at that response. observed rows written %d; want 0", n)
 	}
 	if err := os.Remove(dir); err != nil {
 		t.Fatal(err)
 	}
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 1 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 1 {
 		t.Fatalf("cause: a failed row write advanced the cursor past the response, so the response was lost for good. fix: hold the cursor at the first line of a response whose row is not on disk, and advance only past a saved or verified duplicate receipt. observed: the next pass wrote %d rows; want 1", n)
 	}
 	if all := rows(t, dir); len(all) != 1 {
@@ -346,7 +346,7 @@ func TestARecycledIdsSpillRowNeverShrinks(t *testing.T) {
 		blockLine("u1", "msg_1", "req_a", "text", `{"input_tokens":10,"output_tokens":25}`),
 		blockLine("u2", "msg_1", "req_b", "text", `{"input_tokens":3,"output_tokens":40}`),
 	)
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 2 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 2 {
 		t.Fatalf("first pass %d", n)
 	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
@@ -355,7 +355,7 @@ func TestARecycledIdsSpillRowNeverShrinks(t *testing.T) {
 	}
 	f.WriteString(blockLine("u3", "msg_1", "req_b", "tool_use", `{"input_tokens":3,"output_tokens":5}`))
 	f.Close()
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 1 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 1 {
 		t.Fatalf("the second pass wrote %d rows; it must rewrite its own", n)
 	}
 	files := rowFilesOf(dir)
@@ -397,7 +397,7 @@ func TestARecycledIdAnotherRouteHoldsIsStillRecorded(t *testing.T) {
 	}
 	path := writeTranscript(t, transcriptLine("u1", "resp_1", model, "2026-11-05T10:00:00Z",
 		`{"input_tokens":10,"output_tokens":25}`))
-	if n := recordTranscript(context.Background(),"codex", "anthropic", path); n != 1 {
+	if n := recordTranscript(context.Background(), "codex", "anthropic", path); n != 1 {
 		t.Fatalf("a recycled id another route holds lost this response: %d", n)
 	}
 	after := rows(t, dir)
@@ -463,7 +463,7 @@ func TestAnotherRoutesRowForTheSameId(t *testing.T) {
 			}
 			path := writeTranscript(t, transcriptLine("u1", "resp_1", model, "2026-11-05T10:00:00Z",
 				`{"input_tokens":10,"output_tokens":25}`))
-			if n := recordTranscript(context.Background(),c.hook, "anthropic", path); n != c.wantWritten {
+			if n := recordTranscript(context.Background(), c.hook, "anthropic", path); n != c.wantWritten {
 				t.Fatalf("cause: the hook or adapter named the response by profile, store placement or a time window, so a reply in another turn's spill was written again or a distinct recycled-id response was folded away. fix: read the writer's primary, current and legacy spill names (archived rows included) and merge by request identity and per-bucket maximum, never by profile or a time window. observed rows written %d; want %d", n, c.wantWritten)
 			}
 			if got := len(rows(t, dir)); got != c.wantRows {
@@ -490,7 +490,7 @@ func TestARecycledIdOfTheSameProfileDoesNotSwallowTheRow(t *testing.T) {
 	}
 	path := writeTranscript(t, transcriptLine("u1", "resp_1", model, "2026-11-05T10:00:00Z",
 		`{"input_tokens":10,"output_tokens":25}`))
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 1 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 1 {
 		t.Fatalf("a recycled id of the same profile lost this response: %d", n)
 	}
 	all := rows(t, dir)
@@ -502,7 +502,7 @@ func TestARecycledIdOfTheSameProfileDoesNotSwallowTheRow(t *testing.T) {
 	}
 	// The cursor passed the response only because its row landed: a second pass
 	// writes nothing and adds nothing.
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 0 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 0 {
 		t.Fatalf("second pass wrote %d rows", n)
 	}
 	if got := len(rows(t, dir)); got != 2 {
@@ -850,7 +850,7 @@ func TestAReplyTheAdapterSpilledIsNotWrittenAgain(t *testing.T) {
 	}
 	path := writeTranscript(t, transcriptLine("u1", "resp_1", model, "2026-11-05T10:00:00Z",
 		`{"input_tokens":10,"output_tokens":25}`))
-	if n := recordTranscript(context.Background(),"codex", "anthropic", path); n != 0 {
+	if n := recordTranscript(context.Background(), "codex", "anthropic", path); n != 0 {
 		t.Fatalf("cause: the hook scanned only the primary name while the adapter's reply sat in a spill, so it wrote the same response a second time. fix: read the writer's primary, current and legacy spill names and match the request by identity and its counts, never by profile or a time window. observed rows written %d; want 0", n)
 	}
 	if got := len(rows(t, dir)); got != 2 {
@@ -890,7 +890,7 @@ func TestAReplySpilledBeforeTheRenameIsStillFound(t *testing.T) {
 	}
 	path := writeTranscript(t, transcriptLine("u1", "resp_1", model, "2026-11-05T10:00:00Z",
 		`{"input_tokens":10,"output_tokens":25}`))
-	if n := recordTranscript(context.Background(),"codex", "anthropic", path); n != 0 {
+	if n := recordTranscript(context.Background(), "codex", "anthropic", path); n != 0 {
 		t.Fatalf("cause: the hook read only the #633 spill names and missed the row a build before #633 spilled under the joined-key hash, so it wrote the response again. fix: read the writer's primary, current and legacy spill names with request identity, archived rows included, instead of deriving only the current name. observed rows written %d; want 0", n)
 	}
 	if got := len(rows(t, dir)); got != 2 {
@@ -929,7 +929,7 @@ func TestAReplySpilledBeforeTheRenameWithEscapedIDIsStillFound(t *testing.T) {
 	}
 	path := writeTranscript(t, transcriptLine("u1", responseID, model, "2026-11-05T10:00:00Z",
 		`{"input_tokens":10,"output_tokens":25}`))
-	if n := recordTranscript(context.Background(),"codex", "anthropic", path); n != 0 {
+	if n := recordTranscript(context.Background(), "codex", "anthropic", path); n != 0 {
 		t.Fatalf("cause: the hook compared raw row bytes against the decoded response id and missed the writer-escaped pre-#633 spill, so it wrote the response again. fix: recognize the historical receipt by its decoded top-level response_id and let sameResponse decide the turn. observed rows written %d; want 0", n)
 	}
 	if got := len(rows(t, dir)); got != 2 {
@@ -1151,7 +1151,7 @@ func TestAnOldSpillInAnArchivedDayIsStillFound(t *testing.T) {
 	}
 	path := writeTranscript(t, transcriptLine("u1", "resp_1", model, day+"T10:00:00Z",
 		`{"input_tokens":10,"output_tokens":25}`))
-	if n := recordTranscript(context.Background(),"codex", "anthropic", path); n != 0 {
+	if n := recordTranscript(context.Background(), "codex", "anthropic", path); n != 0 {
 		t.Fatalf("cause: the hook read only the primary and current spill names, missing the old-name spill the archive still holds, so it wrote the response again. fix: read the writer's primary, current and legacy spill names, archived rows included, and match the request by identity. observed rows written %d; want 0", n)
 	}
 	if got := len(rowFilesOf(dir)); got != 0 {
@@ -1188,7 +1188,7 @@ func TestANewResponseReadsOnlyItsPrimary(t *testing.T) {
 	}
 	path := writeTranscript(t, transcriptLine("u1", "resp_1", model, "2026-11-05T10:00:00Z",
 		`{"input_tokens":10,"output_tokens":25}`))
-	if n := recordTranscript(context.Background(),"codex", "anthropic", path); n != 1 {
+	if n := recordTranscript(context.Background(), "codex", "anthropic", path); n != 1 {
 		t.Fatalf("a spill with no primary suppressed the response: %d", n)
 	}
 	if got := len(rows(t, dir)); got != 2 {
@@ -1378,7 +1378,7 @@ func TestOneResponseSplitAcrossLinesIsOneRow(t *testing.T) {
 		blockLine("u2", "msg_1", "req_1", "text", `{"input_tokens":10,"output_tokens":25,"cache_read_input_tokens":0}`),
 		blockLine("u3", "msg_1", "req_1", "tool_use", `{"input_tokens":10,"output_tokens":25,"cache_read_input_tokens":0}`),
 	)
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 1 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 1 {
 		t.Fatalf("a three-block response wrote %d rows", n)
 	}
 	files := rowFilesOf(dir)
@@ -1400,7 +1400,7 @@ func TestSplitResponseKeepsTheLargestUsage(t *testing.T) {
 		blockLine("u2", "msg_1", "req_1", "text", `{"input_tokens":10,"output_tokens":25}`),
 		blockLine("u3", "msg_1", "req_1", "tool_use", `{"input_tokens":10,"output_tokens":7}`),
 	)
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 1 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 1 {
 		t.Fatalf("%d", n)
 	}
 	usage := decodeRow(t, rows(t, dir)[0])["usage"].(map[string]any)
@@ -1418,7 +1418,7 @@ func TestTwoResponsesAreTwoRows(t *testing.T) {
 		blockLine("u3", "msg_2", "req_2", "text", `{"input_tokens":3,"output_tokens":4}`),
 		blockLine("u4", "msg_2", "req_2", "tool_use", `{"input_tokens":3,"output_tokens":4}`),
 	)
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 2 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 2 {
 		t.Fatalf("%d", n)
 	}
 	files := rowFilesOf(dir)
@@ -1436,7 +1436,7 @@ func TestSplitResponseAcrossTwoPassesStaysOneRow(t *testing.T) {
 		blockLine("u1", "msg_1", "req_1", "thinking", `{"input_tokens":10,"output_tokens":25}`),
 		blockLine("u2", "msg_1", "req_1", "text", `{"input_tokens":10,"output_tokens":25}`),
 	)
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 1 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 1 {
 		t.Fatalf("first pass %d", n)
 	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
@@ -1445,7 +1445,7 @@ func TestSplitResponseAcrossTwoPassesStaysOneRow(t *testing.T) {
 	}
 	f.WriteString(blockLine("u3", "msg_1", "req_1", "tool_use", `{"input_tokens":10,"output_tokens":5}`))
 	f.Close()
-	if n := recordTranscript(context.Background(),"sub", "anthropic", path); n != 1 {
+	if n := recordTranscript(context.Background(), "sub", "anthropic", path); n != 1 {
 		t.Fatalf("the second pass wrote %d rows; it must rewrite its own", n)
 	}
 	files := rowFilesOf(dir)
@@ -1599,7 +1599,7 @@ func TestRecordTranscriptCarriesAValidSessionIDOnly(t *testing.T) {
 			`{"type":"assistant",`, `{"type":"assistant","sessionId":"`+sess+`",`, 1)
 	}
 	path := writeTranscript(t, line("msg_ok", "sess-1"), line("msg_bad", "a b/c"))
-	if n := recordTranscript(context.Background(),"sub", "", path); n != 2 {
+	if n := recordTranscript(context.Background(), "sub", "", path); n != 2 {
 		t.Fatalf("rows written %d", n)
 	}
 	for _, raw := range rows(t, dir) {
@@ -1632,7 +1632,10 @@ func TestRecordTranscriptCheckpointSkipsWrittenRows(t *testing.T) {
 		return writeUsageRow(p, pr, id, m, ts, s, turn, u)
 	}
 	t.Cleanup(func() { writeRow = writeUsageRow; progress.Store(nil) })
-	func() { defer func() { _ = recover() }(); recordTranscript(context.Background(),"sub", "anthropic", path) }()
+	func() {
+		defer func() { _ = recover() }()
+		recordTranscript(context.Background(), "sub", "anthropic", path)
+	}()
 	if c := readCursor(cursorFile(path)); c.Offset != firstLen {
 		t.Fatalf("checkpoint %d, want %d (just past the written row)", c.Offset, firstLen)
 	}
@@ -1721,7 +1724,7 @@ func TestTranscriptRecordIntoAnArchivedDayReadsOnlyItsOwnNames(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { rowFileRead = nil })
-	if got := recordTranscript(context.Background(),"sub", "anthropic", path); got != 20 {
+	if got := recordTranscript(context.Background(), "sub", "anthropic", path); got != 20 {
 		t.Fatalf("wrote %d rows into the archived day, want 20", got)
 	}
 	if opened != 0 {
@@ -1747,14 +1750,14 @@ func TestTranscriptRecordHoldsTheCursorWhileTheStoreIsBusy(t *testing.T) {
 	}
 	when := time.Now().UTC().AddDate(0, 0, -2).Format(time.RFC3339)
 	path := writeTranscript(t, transcriptLine("u1", "msg_busy", "claude-opus-5-5", when, `{"input_tokens":1,"output_tokens":2}`))
-	if got := recordTranscript(context.Background(),"sub", "anthropic", path); got != 0 {
+	if got := recordTranscript(context.Background(), "sub", "anthropic", path); got != 0 {
 		t.Fatalf("wrote %d rows into a store another process held", got)
 	}
 	if c := readCursor(cursorFile(path)); c.Offset != 0 {
 		t.Fatalf("cursor %d moved past the unwritten row", c.Offset)
 	}
 	held.Close()
-	if got := recordTranscript(context.Background(),"sub", "anthropic", path); got != 1 {
+	if got := recordTranscript(context.Background(), "sub", "anthropic", path); got != 1 {
 		t.Fatalf("wrote %d rows after the store was free, want 1", got)
 	}
 	if got := len(rows(t, base)); got != 1 {
@@ -1771,7 +1774,7 @@ func TestTranscriptRecordCarriesTaskAndAttemptTagsFromEnv(t *testing.T) {
 	t.Setenv("_CCMORPH_USAGE_PARENT", "parent-sess-1")
 	when := time.Now().UTC().Format(time.RFC3339)
 	path := writeTranscript(t, blockLine("u1", "msg_task_tag", "req_1", "thinking", `{"input_tokens":10,"output_tokens":5}`, when))
-	if got := recordTranscript(context.Background(),"agy", "anthropic", path); got != 1 {
+	if got := recordTranscript(context.Background(), "agy", "anthropic", path); got != 1 {
 		t.Fatalf("wrote %d rows, want 1", got)
 	}
 	// A later hook pass on the same response without task env (e.g. resumed session) must preserve established attribution.
@@ -1786,7 +1789,7 @@ func TestTranscriptRecordCarriesTaskAndAttemptTagsFromEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	if got := recordTranscript(context.Background(),"agy", "anthropic", path); got != 1 {
+	if got := recordTranscript(context.Background(), "agy", "anthropic", path); got != 1 {
 		t.Fatalf("second pass wrote %d rows, want 1", got)
 	}
 	got := rows(t, base)
