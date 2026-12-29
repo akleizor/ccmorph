@@ -52,7 +52,7 @@ func openLock(conf string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return os.OpenFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	return paths.OpenRegularFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 }
 
 // heldLock recognizes inherited locks by name or inode, including macOS case twins.

@@ -3,7 +3,6 @@ package ops
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -33,7 +32,7 @@ func walls(name, conf string) map[string]int64 {
 // PolicyPct is the fleet context policy's autoCompactAtPercent, or ok=false when the
 // file is missing, malformed or outside the schema this version understands.
 func PolicyPct(path string) (int64, bool) {
-	b, err := os.ReadFile(path)
+	b, err := paths.ReadRegularFile(path)
 	if err != nil {
 		return 0, false
 	}

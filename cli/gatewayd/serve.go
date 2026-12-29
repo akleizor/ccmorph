@@ -12,6 +12,7 @@ import (
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -29,7 +30,7 @@ func readServeToken(tokenFile string, stderr io.Writer) (string, int) {
 	if tokenFile == "" {
 		return strings.TrimSpace(os.Getenv("CCMORPH_SERVE_TOKEN")), 0
 	}
-	raw, err := os.ReadFile(tokenFile)
+	raw, err := paths.ReadRegularFile(tokenFile)
 	if err != nil {
 		fmt.Fprintf(stderr, "ccmorph: serve: read --token-file: %v\n", err)
 		return "", 1

@@ -166,7 +166,7 @@ func TestNativeEdgePublishesAndTakesSwitch(t *testing.T) {
 	if err != nil || up.Hand.Value == "" || ReadInference(word) != "next" {
 		t.Fatalf("switch not committed: %+v, %v", up, err)
 	}
-	for _, glob := range []string{"route-key.*", "proxy-ready.*", agentproxy.SwitchPath("", "*"), "taken.*"} {
+	for _, glob := range []string{agentproxy.RouteKeyTempPattern(os.Getpid(), "*"), agentproxy.ProxyReadyTempPattern(os.Getpid(), "*"), agentproxy.SwitchPath("", "*"), "taken.*"} {
 		if files, err := filepath.Glob(filepath.Join(s.bridge, glob)); err != nil || len(files) != 0 {
 			t.Errorf("%s left files: %v (%v)", glob, files, err)
 		}
@@ -262,7 +262,7 @@ func TestNativeProxyStartFailureRemovesTemporaryFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), "route-key.") || strings.HasPrefix(entry.Name(), "proxy-ready.") {
+		if pid, _ := agentproxy.ParsePIDArtifact(entry.Name()); pid != 0 {
 			t.Errorf("failed startup left %s", entry.Name())
 		}
 	}

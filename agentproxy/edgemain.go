@@ -14,6 +14,7 @@ import (
 
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util/budget"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -51,7 +52,7 @@ func EdgeMain(args []string, coreVersion string, stdout, stderr io.Writer) int {
 		return fail("%v", err)
 	}
 	if path := os.Getenv(EdgeEnvLog); path != "" {
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		f, err := paths.OpenRegularFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 		if err != nil {
 			return fail("%v", err)
 		}
@@ -115,7 +116,7 @@ func edgeFromEnv(caDir, coreVersion string) (*Edge, bool, error) {
 	}
 	keyFile := os.Getenv(EdgeEnvKeyFile)
 	os.Unsetenv(EdgeEnvKeyFile)
-	key, err := os.ReadFile(keyFile)
+	key, err := paths.ReadRegularFile(keyFile)
 	if keyFile == "" || err != nil {
 		return nil, false, fmt.Errorf("no route key file")
 	}

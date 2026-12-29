@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // installArgs is the parsed form of `ccmorph-core install`: an internal
@@ -191,7 +193,7 @@ func installSourceVersion(sourceRoot string) string {
 	if version := installCoreVersion(sourceRoot + "/libexec/ccmorph-core"); version != "" {
 		return version
 	}
-	data, err := os.ReadFile(sourceRoot + "/cli/version.go")
+	data, err := paths.ReadRegularFile(sourceRoot + "/cli/version.go")
 	if err != nil {
 		return ""
 	}
@@ -483,6 +485,6 @@ func (r *installRun) hintContext() installHintContext {
 		shell:      os.Getenv("SHELL"),
 		pathEnv:    os.Getenv("PATH"),
 		zdotdir:    os.Getenv("ZDOTDIR"),
-		readFile:   os.ReadFile,
+		readFile:   paths.ReadRegularFile,
 	}
 }

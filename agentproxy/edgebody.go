@@ -15,6 +15,7 @@ import (
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/wire"
 )
 
@@ -410,7 +411,7 @@ func sipsShrink(ctx context.Context, data, _ string) (string, string, bool) {
 	if cmd.Run() != nil || ctx.Err() != nil {
 		return "", "", false
 	}
-	out, err := os.ReadFile(dst)
+	out, err := paths.ReadRegularFile(dst)
 	if err != nil {
 		return "", "", false
 	}

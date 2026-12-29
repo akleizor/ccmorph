@@ -223,7 +223,7 @@ func readCatalogueModels(path string) obj {
 		}
 		catalogueMemo.mu.Unlock()
 	}
-	b, err := os.ReadFile(path)
+	b, err := paths.ReadRegularFile(path)
 	if err != nil {
 		return nil
 	}

@@ -73,7 +73,7 @@ func ReadSigninCredentials(dir string, readKeychain func(string, string) ([]byte
 		sum := sha256.Sum256([]byte(dir))
 		return readKeychain("Claude Code-credentials-"+hex.EncodeToString(sum[:])[:8], account)
 	}
-	return os.ReadFile(filepath.Join(dir, ".credentials.json"))
+	return paths.ReadRegularFile(filepath.Join(dir, ".credentials.json"))
 }
 
 func openOwnedRegular(path string, owner int, private bool) (*os.File, int64, bool) {

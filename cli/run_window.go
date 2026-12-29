@@ -11,6 +11,7 @@ import (
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // migrateCredentials avoids asking for Keychain access when no plain key remains.
@@ -20,14 +21,14 @@ func (d cliDispatcher) migrateCredentials(confs []string) {
 		return
 	}
 	for _, conf := range confs {
-		b, err := os.ReadFile(conf)
+		b, err := paths.ReadRegularFile(conf)
 		if err != nil {
 			continue
 		}
 		name := strings.TrimSuffix(filepath.Base(conf), ".conf")
 		plain := false
 		err = profile.ParseConf(name, string(b), func(key, value string) error {
-			if (key == "api_key" || key == "token") && value != "" && !strings.HasPrefix(value, "keychain:") {
+			if (key == "api_key" || key == "token") && value != "" && !profile.IsKeychainRef(value) {
 				plain = true
 			}
 			return nil

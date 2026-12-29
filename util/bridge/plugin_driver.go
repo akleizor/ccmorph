@@ -124,7 +124,7 @@ func readDriver(dir, provider string) (BridgeDriver, bool) {
 	if paths.IsSymlink(dir) || paths.IsSymlink(path) || !paths.IsFile(path) {
 		return BridgeDriver{}, false
 	}
-	f, err := os.Open(path)
+	f, _, err := paths.OpenRegular(path)
 	if err != nil {
 		return BridgeDriver{}, false
 	}

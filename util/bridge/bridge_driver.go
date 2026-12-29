@@ -284,7 +284,7 @@ func staleIdentity(executable, tmp, got, want string, held bool) bool {
 }
 
 func staleProxy(_ []string, _, tmp, confPath, _, _ string, _, _ bool) bool {
-	raw, err := os.ReadFile(filepath.Join(tmp, "config.yaml"))
+	raw, err := paths.ReadRegularFile(filepath.Join(tmp, "config.yaml"))
 	if err != nil {
 		return false
 	}

@@ -1,6 +1,7 @@
 package util
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -45,8 +46,11 @@ func LocalProxyEnv(stateDir string) map[string]string {
 // The state root and the install are fixed before local.sh is read, so it
 // cannot move them.
 func ParseLocal(path string, errw io.Writer) ([]LocalSet, bool) {
-	b, err := os.ReadFile(path)
+	b, err := paths.ReadRegularFile(path)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && errw != nil {
+			fmt.Fprintf(errw, "ccmorph: cannot read %s: %v\n", path, err)
+		}
 		return nil, false
 	}
 	var sets []LocalSet

@@ -317,7 +317,7 @@ func stopIfOurs(stateDir, pid, tmp string) {
 // missing, unreadable, half written or names another bridge is not this
 // bridge's to remove.
 func recordNames(path, tmp string) bool {
-	raw, err := os.ReadFile(path)
+	raw, err := paths.ReadRegularFile(path)
 	if err != nil || tmp == "" {
 		return false
 	}

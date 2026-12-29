@@ -34,6 +34,25 @@ func OpenRegular(path string) (*os.File, os.FileInfo, error) {
 	return f, info, nil
 }
 
+// OpenRegularFile opens path with flags|O_NONBLOCK and verifies it is a regular
+// file before returning, so lock and append paths never hang on a FIFO or device.
+func OpenRegularFile(path string, flags int, perm os.FileMode) (*os.File, error) {
+	f, err := os.OpenFile(path, flags|syscall.O_NONBLOCK, perm)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		f.Close()
+		return nil, &os.PathError{Op: "open", Path: path, Err: ErrNotRegular}
+	}
+	return f, nil
+}
+
 // ReadRegularFile is os.ReadFile through OpenRegular: a store file's bytes, or
 // a named refusal for a name that is not a regular file.
 func ReadRegularFile(path string) ([]byte, error) {

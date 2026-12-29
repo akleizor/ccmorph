@@ -30,7 +30,7 @@ func recordOutcome(task, result string) error {
 		return err
 	}
 	row := `{"task":` + string(jsonStr(task)) + `,"outcome":"` + result + `","timestamp":"` + utcStamp(time.Now().UTC()) + `"}` + "\n"
-	f, err := os.OpenFile(filepath.Join(dir, "outcomes.jsonl"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	f, err := paths.OpenRegularFile(filepath.Join(dir, "outcomes.jsonl"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
@@ -148,7 +148,7 @@ func report(days float64) error {
 func readOutcomeHistory(base string, now, since time.Time) (map[string][]taskVerdict, []string) {
 	history := map[string][]taskVerdict{} // last valid row in file order is the verdict
 	var taskOrder []string
-	if data, err := os.ReadFile(filepath.Join(base, "outcomes.jsonl")); err == nil {
+	if data, err := paths.ReadRegularFile(filepath.Join(base, "outcomes.jsonl")); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
 			task, outcome, when, ok := parseOutcomeLine(line, now)
 			if !ok {

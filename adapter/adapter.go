@@ -985,11 +985,11 @@ func (run *adapterRun) ensureConfig(ctx context.Context, a *cliArgs, required, u
 	if err != nil {
 		run.die("%v", err)
 	}
-	previous, err := os.ReadFile(conf)
+	previous, err := paths.ReadRegularFile(conf)
 	if err != nil {
 		run.die("%v", err)
 	}
-	prevActive, activeErr := os.ReadFile(activeRowsFile(conf))
+	prevActive, activeErr := paths.ReadRegularFile(activeRowsFile(conf))
 	rows = mergeActiveRows(rows, parseActiveRows(prevActive), required)
 	rendered := render(rows, key, a.ensurePort, upstream, upstreamProxy, environWith(extras))
 	replace := func(data []byte) error {
@@ -1255,7 +1255,7 @@ func (run *adapterRun) startExternalTranslator(conf, state string, guarded bool)
 	}
 
 	logPath := filepath.Join(state, "translator.log")
-	logfile, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666)
+	logfile, err := paths.OpenRegularFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666)
 	if err != nil {
 		run.die("%v", err)
 	}

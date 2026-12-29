@@ -3,8 +3,11 @@ package ordjson
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"strconv"
+	"syscall"
 	"unicode/utf8"
 )
 
@@ -90,9 +93,22 @@ func GetKey(o *Obj, k string) any {
 	return v
 }
 
-// ReadFile reads and parses one ordered JSON document.
+// ReadFile reads and parses one ordered JSON document from a regular file
+// without blocking on a FIFO or device.
 func ReadFile(path string) (any, error) {
-	b, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, &os.PathError{Op: "open", Path: path, Err: errors.New("not a regular file")}
+	}
+	b, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}

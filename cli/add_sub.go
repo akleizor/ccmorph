@@ -13,6 +13,8 @@ import (
 	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/cli/store"
+	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -169,13 +171,13 @@ func (flow *addWizard) subLogin(name string, f map[string]string) int {
 // setEmail rewrites the profile conf's email line, leaving every other line as
 // it is, so a renewed sign-in does not discard what config wrote around it.
 func (flow *addWizard) setEmail(name, email string) error {
-	raw, err := os.ReadFile(flow.env.conf(name))
+	raw, err := paths.ReadRegularFile(flow.env.conf(name))
 	if err != nil {
 		return err
 	}
 	lines := strings.Split(string(raw), "\n")
 	for i, line := range lines {
-		if strings.HasPrefix(line, "email=") {
+		if k, _, err := profile.ParseConfLine(name, line); err == nil && k == "email" {
 			lines[i] = "email=" + email
 			return flow.env.profiles.writeConf(name, strings.Join(lines, "\n"))
 		}

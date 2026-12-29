@@ -308,7 +308,7 @@ func (h *edgeHandoff) take(e *Edge, profile string) {
 	if h.stopped {
 		return // the proxy is going: a handoff left waiting is --switch's to remove
 	}
-	b, err := os.ReadFile(hand)
+	b, err := paths.ReadRegularFile(hand)
 	if err != nil {
 		return
 	}
@@ -329,7 +329,7 @@ func (h *edgeHandoff) moveHandoff(e *Edge, profile, hand, taken string) {
 
 func (h *edgeHandoff) acceptMovedHandoff(e *Edge, profile, hand, taken string) {
 	defer os.Remove(taken) // the key lives in memory only from here
-	mb, err := os.ReadFile(taken)
+	mb, err := paths.ReadRegularFile(taken)
 	if err != nil {
 		return
 	}

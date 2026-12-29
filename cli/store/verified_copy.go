@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // linkFile publishes a verified temp file; a test seam for the filesystems
@@ -19,15 +21,11 @@ var linkFile = os.Link
 // and both size and hash are read back and compared before the file is linked
 // into place — an existing dest is never overwritten.
 func copyVerified(f, dest string) error {
-	src, err := os.Open(f)
+	src, fi, err := paths.OpenRegular(f)
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	fi, err := src.Stat()
-	if err != nil {
-		return err
-	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o777); err != nil {
 		return err
 	}
@@ -124,7 +122,7 @@ func sameContent(a, b string) bool {
 
 func fileHash(p string) ([sha256.Size]byte, error) {
 	var h [sha256.Size]byte
-	f, err := os.Open(p)
+	f, _, err := paths.OpenRegular(p)
 	if err != nil {
 		return h, err
 	}

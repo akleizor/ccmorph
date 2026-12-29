@@ -286,7 +286,7 @@ var fetchCanonicalCatalogue = func(ctx context.Context, timeout time.Duration, l
 			return live
 		}
 	}
-	b, err := os.ReadFile(filepath.Join(probeShareDir(), "model-catalogue.json"))
+	b, err := paths.ReadRegularFile(filepath.Join(probeShareDir(), "model-catalogue.json"))
 	if err != nil {
 		return obj{}
 	}
@@ -408,7 +408,7 @@ func (c *Cache) sourceTable(ctx context.Context, source obj, timeout time.Durati
 	if len(table) > 0 {
 		os.Remove(down)
 	} else if c.launch && os.MkdirAll(filepath.Dir(down), 0o777) == nil {
-		if f, err := os.OpenFile(down, os.O_CREATE|os.O_WRONLY, 0o666); err == nil {
+		if f, err := paths.OpenRegularFile(down, os.O_CREATE|os.O_WRONLY, 0o666); err == nil {
 			f.Close()
 			now := time.Now()
 			os.Chtimes(down, now, now)
@@ -490,7 +490,7 @@ func ProviderWindows(ctx context.Context, declared map[string]int64, rows []obj,
 	}
 	if !cache.sourcesLoaded {
 		cache.sourcesLoaded = true
-		if b, err := os.ReadFile(filepath.Join(probeShareDir(), "window-sources.json")); err == nil {
+		if b, err := paths.ReadRegularFile(filepath.Join(probeShareDir(), "window-sources.json")); err == nil {
 			cache.sources, _ = parseDict(b)["sources"].([]any)
 		}
 	}

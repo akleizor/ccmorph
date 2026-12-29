@@ -27,6 +27,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/budget"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/wire"
 )
 
@@ -53,7 +54,7 @@ func validateMeteredSettings(raw string) error {
 		data = []byte(trimmed)
 	} else {
 		var err error
-		data, err = os.ReadFile(raw)
+		data, err = paths.ReadRegularFile(raw)
 		if err != nil {
 			return fmt.Errorf("cannot read %s: %w", raw, err)
 		}

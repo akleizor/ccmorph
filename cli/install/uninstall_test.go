@@ -1698,8 +1698,40 @@ func TestUninstallGuardSeamFiltersCandidates(t *testing.T) {
 				if !strings.Contains(out.String(), "not read, so its profiles") {
 					t.Fatalf("unreadable state root reported as empty:\n%s", out.String())
 				}
+
+				// R-5: 0400 dir allows ReadDir but blocks Stat on entries; must report unread, not 0 profiles.
+				if err := os.Chmod(f.config, 0o400); err != nil {
+					t.Fatal(err)
+				}
+				out.Reset()
+				renderUninstallReport(&out, discoverUninstall(ctx))
+				if !strings.Contains(out.String(), "not read, so its profiles") {
+					t.Fatalf("0400 state root reported as 0 profiles:\n%s", out.String())
+				}
 			})
 		}
+
+		// R-7: CRLF conf must be reported as unread rather than printing a mangled keychain account.
+		t.Run("CRLF conf is reported unread instead of mangling keychain account", func(t *testing.T) {
+			f := setup(t)
+			uninstallGuardMkdir(t, f.config)
+			conf := filepath.Join(f.config, "crlf.conf")
+			writeInstallFile(t, conf, "type=api\r\napi_key=keychain:ccmorph.work\n\r\n", 0o600)
+			t.Setenv("CCMORPH_HOME", "")
+			t.Setenv("CCMORPH_STATE_DIR", "")
+			ctx, err := resolveUninstallContext(installArgs{osName: "Darwin"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			renderUninstallReport(&out, discoverUninstall(ctx))
+			if strings.Contains(out.String(), "security delete-generic-password") {
+				t.Fatalf("CRLF conf emitted a keychain delete command:\n%s", out.String())
+			}
+			if !strings.Contains(out.String(), conf) || !strings.Contains(out.String(), "not read") {
+				t.Fatalf("CRLF conf was not reported as unread:\n%s", out.String())
+			}
+		})
 
 		// R3: HOME with a trailing slash must not trigger false CCMORPH_HOME wording or drop history.
 		t.Run("HOME with trailing slash keeps history and native wording", func(t *testing.T) {

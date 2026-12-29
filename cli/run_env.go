@@ -76,7 +76,7 @@ func (r routeInspector) usageHookFor(name, typ, usageRoute string) string {
 // adds this command unchanged. A settings file that cannot be read or parsed
 // carries no hook to keep.
 func (r routeInspector) currentUsageHook(name string) string {
-	b, err := os.ReadFile(filepath.Join(r.env.profileDirs, name, settingscompose.GeneratedFile))
+	b, err := paths.ReadRegularFile(filepath.Join(r.env.profileDirs, name, settingscompose.GeneratedFile))
 	if err != nil {
 		return ""
 	}

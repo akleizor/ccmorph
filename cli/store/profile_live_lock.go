@@ -76,7 +76,7 @@ func removeLive(profiles, name string, afterOpen, beforeLinkRemove func()) error
 	}
 	defer unguard()
 	for attempt := 0; attempt < paths.LiveLockTries; attempt++ {
-		f, err := os.OpenFile(lock, os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0)
+		f, err := paths.OpenRegularFile(lock, os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0)
 		if os.IsNotExist(err) {
 			return nil // removed, or never there
 		}
@@ -131,7 +131,7 @@ func liveRemovalGuardPath(profiles string) string {
 // finish, and returns its release. A removal holds it only for an open, a
 // non-blocking flock and an unlink, so the wait is that long.
 func guardLiveRemoval(profiles string) (func(), error) {
-	f, err := os.OpenFile(liveRemovalGuardPath(profiles), os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+	f, err := paths.OpenRegularFile(liveRemovalGuardPath(profiles), os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
 	}

@@ -113,7 +113,7 @@ func findClipAuth(dir, kind string) (clipAuth, error) {
 		if !paths.IsRegular(p) {
 			continue
 		}
-		raw, err := os.ReadFile(p)
+		raw, err := paths.ReadRegularFile(p)
 		if err != nil {
 			continue
 		}

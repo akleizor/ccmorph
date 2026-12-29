@@ -204,7 +204,7 @@ func cacheVersion(b []byte) (int, bool) {
 // the first lowercase v that allowed the cache through the peek (#581).
 func loadCache[T spendCache](path string) T {
 	var zero, c T
-	b, err := os.ReadFile(path)
+	b, err := paths.ReadRegularFile(path)
 	if err != nil {
 		return zero
 	}

@@ -29,6 +29,7 @@ import (
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -215,7 +216,7 @@ func serveBridge(profile string, cmd *exec.Cmd, port int, key, tmp, logPath stri
 		cleanup(0)
 		return signalExitCode(s)
 	}
-	logf, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	logf, err := paths.OpenRegularFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		logf, _ = os.Open(os.DevNull)
 	}
@@ -322,7 +323,7 @@ func binaryFingerprint(path string) string {
 		size = fi.Size()
 	}
 	h := sha256.New()
-	if f, err := os.Open(path); err == nil {
+	if f, _, err := paths.OpenRegular(path); err == nil {
 		_, _ = io.Copy(h, f)
 		f.Close()
 	} else {
@@ -542,7 +543,7 @@ func BridgeRecordedTmp(statePath string) (string, bool) {
 	if statePath == "" {
 		return "", false
 	}
-	raw, err := os.ReadFile(statePath)
+	raw, err := paths.ReadRegularFile(statePath)
 	if err != nil {
 		return "", false
 	}
@@ -578,7 +579,7 @@ var antigravityCatalogJSON []byte
 func antigravityOnly(authDir string) bool {
 	found := false
 	for _, p := range util.SignInFiles(authDir) {
-		raw, err := os.ReadFile(p)
+		raw, err := paths.ReadRegularFile(p)
 		if err != nil {
 			continue
 		}

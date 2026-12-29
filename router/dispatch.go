@@ -62,6 +62,8 @@ func failure(parts ...string) string {
 	return "request"
 }
 
+type contentBlock struct{ Type string }
+
 type streamEvent struct {
 	Type, Result string
 	Error        any
@@ -70,7 +72,7 @@ type streamEvent struct {
 	Usage        *usage
 	Message      struct {
 		Model   string `json:"model"`
-		Content []struct{ Type string }
+		Content []contentBlock
 	} `json:"message"`
 }
 
@@ -121,11 +123,7 @@ func readableSettingsFile(path, cwd string) bool {
 	if !filepath.IsAbs(path) {
 		path = settingsPath(path, cwd)
 	}
-	fi, err := os.Stat(path)
-	if err != nil || !fi.Mode().IsRegular() {
-		return false
-	}
-	f, err := os.Open(path)
+	f, _, err := paths.OpenRegular(path)
 	if err != nil {
 		return false
 	}
@@ -203,7 +201,7 @@ func parseStreamOutput(raw []byte) (result streamEvent, final []byte, active boo
 		if ev.Type == "result" {
 			result, final = ev, line
 		}
-		if ev.Type == "assistant" && ev.Message.Model != util.SyntheticModel || slices.ContainsFunc(ev.Message.Content, func(b struct{ Type string }) bool { return b.Type == "tool_use" }) {
+		if ev.Type == "assistant" && ev.Message.Model != util.SyntheticModel || slices.ContainsFunc(ev.Message.Content, func(b contentBlock) bool { return b.Type == "tool_use" }) {
 			active = true
 		}
 	}

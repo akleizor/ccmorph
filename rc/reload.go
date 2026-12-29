@@ -10,6 +10,8 @@ import (
 	"slices"
 	"time"
 	"unicode/utf8"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // FileStamp captures whether a config file currently exists and its mtime.
@@ -31,7 +33,7 @@ func MtimeOf(path string) (FileStamp, error) {
 // byte sequence logs a single line and returns ("", false) so the caller keeps
 // its last successfully loaded folders running and retries on the next tick (#340).
 func ReadConfig(path string, logf func(string, ...any)) (string, bool) {
-	data, err := os.ReadFile(path)
+	data, err := paths.ReadRegularFile(path)
 	if err != nil {
 		emitConfigLog(logf, "config not read, keeping the loaded folders: %v", err)
 		return "", false

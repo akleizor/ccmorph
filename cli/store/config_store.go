@@ -13,11 +13,12 @@ import (
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/settingscompose"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // content is one file read as bytes; nil means it does not exist.
 func content(path string) ([]byte, error) {
-	b, err := os.ReadFile(path)
+	b, err := paths.ReadRegularFile(path)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}

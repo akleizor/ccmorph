@@ -463,7 +463,7 @@ func recheckUnderLock(ctx context.Context, sockPath string, reusable func(Daemon
 
 func spawnDaemonChild(core, stateDir, profileDirs string, lf *os.File) (<-chan struct{}, string, error) {
 	logPath := DaemonLogPath(stateDir)
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	logFile, err := paths.OpenRegularFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		logFile, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	}

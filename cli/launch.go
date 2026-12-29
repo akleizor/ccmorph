@@ -561,14 +561,14 @@ func (l *runtimeEnv) log(msg string) {
 		return
 	}
 	l.logInit()
-	f, err := os.OpenFile(l.logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	f, err := paths.OpenRegularFile(l.logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		return
 	}
 	fmt.Fprintf(f, "%s [%d] %s\n", time.Now().Format("2006-01-02 15:04:05.000"), l.launcherPID, msg)
 	f.Close()
 	if fi, err := os.Stat(l.logPath); err == nil && fi.Mode().IsRegular() && fi.Size() > 102400 {
-		data, err := os.ReadFile(l.logPath)
+		data, err := paths.ReadRegularFile(l.logPath)
 		if err != nil {
 			return
 		}
@@ -594,7 +594,7 @@ func (l *runtimeEnv) log(msg string) {
 func (l *runtimeEnv) logInit() {
 	fi, err := os.Lstat(l.logPath)
 	if os.IsNotExist(err) {
-		if f, err := os.OpenFile(l.logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil {
+		if f, err := paths.OpenRegularFile(l.logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil {
 			f.Close()
 		}
 		return

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"go/ast"
@@ -979,6 +980,10 @@ func (f *confFunction) recordSplit(call *ast.CallExpr, info *types.Info) {
 	case "Split", "SplitSeq", "Cut", "SplitN", "SplitAfter", "SplitAfterN", "Index", "IndexAny":
 		f.lines = f.lines || sep == "\n" && method != "Index" && method != "IndexAny"
 		if sep == "=" {
+			f.splits = append(f.splits, call.Pos())
+		}
+	case "CutPrefix", "HasPrefix", "TrimPrefix":
+		if strings.Contains(sep, "=") {
 			f.splits = append(f.splits, call.Pos())
 		}
 	case "IndexByte":
@@ -3969,7 +3974,7 @@ func scanUnusedProductionSymbols(pkgs []typedBuildPkg) []string {
 		}
 		return false
 	}
-	var findings []string
+	var positions []token.Position
 	for _, p := range pkgs {
 		if strings.Contains(p.pkg.Path(), "/cmd/testdata/") {
 			continue
@@ -3982,7 +3987,7 @@ func scanUnusedProductionSymbols(pkgs []typedBuildPkg) []string {
 						continue
 					}
 					if fn, ok := p.info.Defs[d.Name].(*types.Func); ok && !used[fn.Origin()] && !satisfiesIface(fn) {
-						findings = append(findings, p.fset.PositionFor(d.Name.Pos(), false).String())
+						positions = append(positions, p.fset.PositionFor(d.Name.Pos(), false))
 					}
 				case *ast.GenDecl:
 					for _, spec := range d.Specs {
@@ -3993,38 +3998,55 @@ func scanUnusedProductionSymbols(pkgs []typedBuildPkg) []string {
 									continue
 								}
 								if obj := p.info.Defs[id]; obj != nil && !used[obj] {
-									findings = append(findings, p.fset.PositionFor(id.Pos(), false).String())
+									positions = append(positions, p.fset.PositionFor(id.Pos(), false))
 								}
 							}
 						case *ast.TypeSpec:
 							if obj := p.info.Defs[s.Name]; obj != nil && !used[obj] {
-								findings = append(findings, p.fset.PositionFor(s.Name.Pos(), false).String())
+								positions = append(positions, p.fset.PositionFor(s.Name.Pos(), false))
 								continue
-							}
-							stAST, ok := s.Type.(*ast.StructType)
-							if !ok {
-								continue
-							}
-							st, _ := p.info.TypeOf(stAST).(*types.Struct)
-							isMarshaled := st != nil && marshaled[st]
-							for _, field := range stAST.Fields.List {
-								for _, id := range field.Names {
-									if id.Name == "_" {
-										continue
-									}
-									if isMarshaled && ast.IsExported(id.Name) && fieldHasSerializationTag(field.Tag) {
-										continue
-									}
-									if v, ok := p.info.Defs[id].(*types.Var); ok && !used[v.Origin()] {
-										findings = append(findings, p.fset.PositionFor(id.Pos(), false).String())
-									}
-								}
 							}
 						}
 					}
 				}
 			}
+			// Walk every struct type (top-level, nested anonymous, and function-local)
+			// so write-only fields inside nested structs like Result.Usage cannot hide.
+			ast.Inspect(f, func(n ast.Node) bool {
+				if ts, ok := n.(*ast.TypeSpec); ok {
+					if obj := p.info.Defs[ts.Name]; obj != nil && !used[obj] {
+						return false // already reported the unused type itself
+					}
+				}
+				stAST, ok := n.(*ast.StructType)
+				if !ok {
+					return true
+				}
+				st, _ := p.info.TypeOf(stAST).(*types.Struct)
+				isMarshaled := st != nil && marshaled[st]
+				for _, field := range stAST.Fields.List {
+					for _, id := range field.Names {
+						if id.Name == "_" {
+							continue
+						}
+						if isMarshaled && ast.IsExported(id.Name) && fieldHasSerializationTag(field.Tag) {
+							continue
+						}
+						if v, ok := p.info.Defs[id].(*types.Var); ok && !used[v.Origin()] {
+							positions = append(positions, p.fset.PositionFor(id.Pos(), false))
+						}
+					}
+				}
+				return true
+			})
 		}
+	}
+	slices.SortFunc(positions, func(a, b token.Position) int {
+		return cmp.Or(cmp.Compare(a.Filename, b.Filename), cmp.Compare(a.Line, b.Line), cmp.Compare(a.Column, b.Column))
+	})
+	findings := make([]string, len(positions))
+	for i, pos := range positions {
+		findings[i] = pos.String()
 	}
 	return findings
 }
@@ -4049,6 +4071,9 @@ type S struct {
 	UsedField      int
 	WriteOnlyField int
 	CounterField   int
+	Nested         struct {
+		DeadNested int
+	}
 }
 type Wire struct {
 	Serialized int `+"`json:\"serialized\"`"+`
@@ -4065,9 +4090,11 @@ func entry(p *S, raw []byte) {
 		p.WriteOnlyField = 2
 		p.CounterField++
 		p.CounterField += 3
+		p.Nested.DeadNested = 4
 	}
 	s := S{UsedField: UsedConst, WriteOnlyField: 1}
 	_ = s.UsedField
+	_ = s.Nested
 	s.Used()
 	_, _ = json.Marshal(Wire{HiddenDead: 1})
 	var u UnmarshaledOnly
@@ -4075,7 +4102,7 @@ func entry(p *S, raw []byte) {
 }
 `, func(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 		return scanUnusedProductionSymbols([]typedBuildPkg{{fset: fset, files: files, pkg: pkg, info: info}})
-	}, 4, 5, 8, 9, 13, 16, 20)
+	}, 4, 5, 8, 9, 11, 16, 19, 23)
 }
 
 const bridgeOwnerPkg = "github.com/akleizor/ccmorph/agentproxy"
@@ -4084,10 +4111,12 @@ func isBridgeSegment(pkgPath, seg string) bool {
 	if seg == ".rc-bridge" || seg == "hosted.json" || seg == "account-tiers.json" || seg == "edge-ca" ||
 		seg == "edges" || seg == "inference" ||
 		strings.HasPrefix(seg, "held.") || strings.HasPrefix(seg, "served.") || strings.HasPrefix(seg, "taken.") ||
+		strings.HasPrefix(seg, "route-key.") || strings.HasPrefix(seg, "proxy-ready.") ||
 		seg == "switch-" || (strings.HasPrefix(seg, "switch-") && strings.HasSuffix(seg, ".json")) {
 		return true
 	}
-	if pkgPath == "github.com/akleizor/ccmorph/rc" && (seg == "held" || seg == "served" || seg == "taken" || seg == "sessions") {
+	if pkgPath == "github.com/akleizor/ccmorph/rc" && (seg == "held" || seg == "served" || seg == "taken" ||
+		seg == "route-key" || seg == "proxy-ready" || seg == "sessions") {
 		return true
 	}
 	return false
@@ -4205,6 +4234,8 @@ func leak(bridgeDir string) []string {
 		"held.123.json",
 		"served.123.json",
 		"taken.123.tag.work.json",
+		"route-key.*",
+		"proxy-ready.*",
 		"switch-work.json",
 		bridgeDir + "/edges/work.json",
 		bridgeDir + "/sessions",
@@ -4214,5 +4245,5 @@ func leak(bridgeDir string) []string {
 		"unrelated.json",
 	}
 }
-`, scanBridgeLayoutTokens, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
+`, scanBridgeLayoutTokens, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)
 }

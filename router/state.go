@@ -15,7 +15,7 @@ import (
 )
 
 func read(path string, v any) error {
-	b, err := os.ReadFile(path)
+	b, err := paths.ReadRegularFile(path)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -37,7 +37,7 @@ func update[T any](path string, change func(map[string]T) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	f, err := paths.OpenRegularFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
@@ -129,7 +129,7 @@ func (v outcome) settle(m map[string]record) error {
 		s.Failures++
 	}
 	m[key] = s
-	f, err := os.OpenFile(data("outcomes.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	f, err := paths.OpenRegularFile(data("outcomes.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -137,7 +137,7 @@ func (v outcome) settle(m map[string]record) error {
 	return json.NewEncoder(f).Encode(v)
 }
 func history() []outcome {
-	f, err := os.Open(data("outcomes.jsonl"))
+	f, _, err := paths.OpenRegular(data("outcomes.jsonl"))
 	if err != nil {
 		return nil
 	}

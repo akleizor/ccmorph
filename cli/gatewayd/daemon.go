@@ -503,7 +503,7 @@ func (d *Server) unlinkOwnedSocketLocked() {
 	if cur, err := os.Lstat(d.control.sockPath); err == nil && os.SameFile(info, cur) {
 		_ = os.Remove(d.control.sockPath)
 	}
-	if raw, err := os.ReadFile(daemonclient.DaemonRecordPath(d.stateDir)); err == nil {
+	if raw, err := paths.ReadRegularFile(daemonclient.DaemonRecordPath(d.stateDir)); err == nil {
 		var rec daemonclient.DaemonRecord
 		if json.Unmarshal(raw, &rec) == nil && rec.PID == os.Getpid() {
 			_ = os.Remove(daemonclient.DaemonRecordPath(d.stateDir))

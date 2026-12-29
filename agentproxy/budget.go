@@ -202,7 +202,7 @@ func (g *BudgetGate) AddPending(name, model string, in, cacheRead, cacheWrite, o
 
 // readConfBudget reads monthly_budget_usd from <confDir>/<name>.conf.
 func readConfBudget(confDir, name string) (float64, bool, error) {
-	b, err := os.ReadFile(filepath.Join(confDir, name+".conf"))
+	b, err := paths.ReadRegularFile(filepath.Join(confDir, name+".conf"))
 	if os.IsNotExist(err) {
 		return 0, false, nil
 	}

@@ -7,9 +7,34 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func TestReadConfigRefusesFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rc-hosts.conf")
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		text string
+		ok   bool
+	}
+	done := make(chan result, 1)
+	go func() {
+		text, ok := ReadConfig(path, nil)
+		done <- result{text, ok}
+	}()
+	select {
+	case got := <-done:
+		if got != (result{}) {
+			t.Fatalf("ReadConfig(FIFO) = (%q, %t), want (\"\", false)", got.text, got.ok)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReadConfig blocked on a FIFO with no writer")
+	}
+}
 
 func writeFileWithMtime(t *testing.T, path string, data []byte, mtime time.Time) {
 	t.Helper()

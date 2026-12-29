@@ -497,7 +497,7 @@ func (flow *contextProjector) probeNudge(name string) *exec.Cmd {
 		return nil
 	}
 	flow.env.logInit()
-	f, err := os.OpenFile(logOrNull(flow.env.logPath), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	f, err := paths.OpenRegularFile(flow.env.logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		f, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	}

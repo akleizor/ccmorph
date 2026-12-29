@@ -100,7 +100,7 @@ func (m *managedRC) spawn(core string, now time.Time) error {
 	if err := os.MkdirAll(filepath.Dir(m.log), PrivateDirMode); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(m.log, os.O_CREATE|os.O_WRONLY|os.O_APPEND, PrivateFileMode)
+	f, err := paths.OpenRegularFile(m.log, os.O_CREATE|os.O_WRONLY|os.O_APPEND, PrivateFileMode)
 	if err != nil {
 		return err
 	}

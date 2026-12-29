@@ -63,7 +63,7 @@ func classifierRequest(j *judge, key, text string) (url, header, cred string, bo
 	if cred == "" {
 		header, cred = "Authorization", f["env.ANTHROPIC_AUTH_TOKEN"]
 	}
-	if strings.HasPrefix(cred, "keychain:") {
+	if profile.IsKeychainRef(cred) {
 		cred, err = profile.KeychainGet(cred)
 	}
 	model := cmp.Or(j.Model, f["env."+modelid.TierEnvKey("haiku")], f["env.ANTHROPIC_SMALL_FAST_MODEL"], f["model"])

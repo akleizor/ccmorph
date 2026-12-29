@@ -172,7 +172,7 @@ func usableNative(rows []Row) (usable []Row, native, recyclesIDs bool) {
 // stored endpoint is re-checked on every read, so a moved base_url or a hash
 // collision falls through to a fresh probe.
 func cachedRows(base, cache string) []Row {
-	raw, err := os.ReadFile(cache)
+	raw, err := paths.ReadRegularFile(cache)
 	if err != nil {
 		return nil
 	}
@@ -272,7 +272,7 @@ func (p *prober) classifyContext(ctx context.Context, base, key, cache, required
 		logf("cache directory unavailable (%s); classifying without a lock", pyOSError(err))
 		return p.classifyLockedContext(ctx, base, key, cache, required, auto, listing, fallback)
 	}
-	lock, err := os.OpenFile(cache+".lock", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666)
+	lock, err := paths.OpenRegularFile(cache+".lock", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666)
 	if err != nil {
 		logf("lock unavailable (%s); classifying without one -- a concurrent run may duplicate this sweep, which is slow but correct", pyOSError(err))
 		return p.classifyLockedContext(ctx, base, key, cache, required, auto, listing, fallback)

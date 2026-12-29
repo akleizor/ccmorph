@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -51,7 +50,7 @@ func StoredSigninWith(home string, readKeychain func(string, string) ([]byte, er
 		if !paths.IsRegular(path) {
 			return "", "", false // never signed in, or kept elsewhere: only an emptied sign-in is known
 		}
-		if raw, err = os.ReadFile(path); err != nil {
+		if raw, err = paths.ReadRegularFile(path); err != nil {
 			return "", "", false
 		}
 	}

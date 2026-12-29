@@ -27,7 +27,7 @@ func ReadRelay(path string) (Relay, error) {
 		os.Remove(path)
 		return Relay{}, ErrNoRelay
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := paths.ReadRegularFile(path)
 	os.Remove(path)
 	if err != nil {
 		return Relay{}, errors.New("invalid relay signal")

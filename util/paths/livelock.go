@@ -121,7 +121,7 @@ func TakeLiveWithin(path string, how int, wait time.Duration, waiting, afterOpen
 		return nil, err
 	}
 	for attempt := 0; attempt < LiveLockTries; attempt++ {
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+		f, err := OpenRegularFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 		if IsLinkErr(err) {
 			return nil, ErrLiveIsLink
 		}

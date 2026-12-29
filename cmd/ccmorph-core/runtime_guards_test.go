@@ -211,3 +211,86 @@ func TestNoLibraryOsExitFixture(t *testing.T) {
 		assertGuardFixture(t, tc.path, tc.src, scanLibraryOsExit, tc.lines...)
 	}
 }
+
+func isAllowedBlockingFileOpen(filename, fnName string, call *ast.CallExpr, info *types.Info) bool {
+	if strings.HasPrefix(filename, "util/paths/") || strings.HasPrefix(filename, "cmd/testdata/") {
+		return true
+	}
+	switch fnName {
+	case "ReadFile":
+		// procfs pseudo-files are not regular files on Linux/procfs.
+		return filename == "util/proc/start_linux.go" || filename == "util/proc_table_other.go"
+	case "Open":
+		// os.DevNull and directory opens (for Sync/Readdirnames) are safe.
+		if len(call.Args) == 1 && guardMember(guardIdent(call.Args[0]), info, "os") == "DevNull" {
+			return true
+		}
+		return filename == "shim/compact.go"
+	case "OpenFile":
+		if len(call.Args) < 2 {
+			return false
+		}
+		if guardMember(guardIdent(call.Args[0]), info, "os") == "DevNull" {
+			return true
+		}
+		if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Value == `"/dev/tty"` {
+			return true
+		}
+		// Require O_NONBLOCK or O_EXCL on any raw os.OpenFile outside util/paths.
+		var safe bool
+		ast.Inspect(call.Args[1], func(n ast.Node) bool {
+			id, ok := n.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			if guardMember(id, info, "syscall") == "O_NONBLOCK" || guardMember(id, info, "os") == "O_EXCL" {
+				safe = true
+			}
+			return !safe
+		})
+		return safe
+	}
+	return true
+}
+
+func scanBlockingStateFileOpens(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	var findings []string
+	for _, f := range files {
+		filename := fset.PositionFor(f.Pos(), false).Filename
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			fnName := guardMember(guardIdent(call.Fun), info, "os")
+			if fnName != "ReadFile" && fnName != "Open" && fnName != "OpenFile" {
+				return true
+			}
+			if !isAllowedBlockingFileOpen(filename, fnName, call, info) {
+				findings = append(findings, fmt.Sprintf("%s: blocking os.%s on state file; use util/paths.ReadRegularFile, OpenRegular, or OpenRegularFile", fset.PositionFor(call.Pos(), false), fnName))
+			}
+			return true
+		})
+	}
+	return findings
+}
+
+func TestNoBlockingStateFileOpens(t *testing.T) {
+	t.Parallel()
+	walkTypedPackages(t, scanBlockingStateFileOpens)
+	assertGuardFixture(t, "other/read.go", `package sample
+import (
+	"os"
+	"syscall"
+)
+func probe(p string) {
+	_, _ = os.ReadFile(p)
+	_, _ = os.Open(p)
+	_, _ = os.Open(os.DevNull)
+	_, _ = os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0o600)
+	_, _ = os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	_, _ = os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	_, _ = os.OpenFile("/dev/tty", os.O_RDWR, 0)
+}
+`, scanBlockingStateFileOpens, 7, 8, 10)
+}

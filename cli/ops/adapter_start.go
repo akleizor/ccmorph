@@ -14,6 +14,7 @@ import (
 
 	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/wire"
 )
 
@@ -85,7 +86,7 @@ func AdapterFiles(root, name string) []string {
 }
 
 func openAdapterLog(logPath string) *os.File {
-	logf, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	logf, err := paths.OpenRegularFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		logf, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	}
@@ -117,7 +118,7 @@ func startAdapterCmd(core, profile, bare string, lifetime []string, detach bool,
 }
 
 func readFirstLine(path string) string {
-	b, _ := os.ReadFile(path)
+	b, _ := paths.ReadRegularFile(path)
 	line, _, _ := strings.Cut(string(b), "\n")
 	return line
 }

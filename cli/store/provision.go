@@ -27,7 +27,7 @@ func loadObj(path string, def *ordjson.Obj) (*ordjson.Obj, error) {
 	if path == "" {
 		return def, nil
 	}
-	b, err := os.ReadFile(path)
+	b, err := paths.ReadRegularFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return def, nil

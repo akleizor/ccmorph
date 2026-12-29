@@ -102,7 +102,7 @@ func frontmatter(cwd, name string) string {
 		if root == "" {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(root, "agents", name+".md"))
+		b, err := paths.ReadRegularFile(filepath.Join(root, "agents", name+".md"))
 		if err != nil {
 			continue
 		}

@@ -126,7 +126,7 @@ func missingHistory(own, shared []string) []historyLine {
 func appendMissingHistory(to string, missing []historyLine) bool {
 	var out strings.Builder
 	// A shared file with no final newline must not glue its last record to ours.
-	if b, err := os.ReadFile(to); err == nil && len(b) > 0 && b[len(b)-1] != '\n' {
+	if b, err := paths.ReadRegularFile(to); err == nil && len(b) > 0 && b[len(b)-1] != '\n' {
 		out.WriteString("\n")
 	}
 	for _, l := range missing {
@@ -134,7 +134,7 @@ func appendMissingHistory(to string, missing []historyLine) bool {
 	}
 	// Append, never rewrite: an O_APPEND write lands on the live inode
 	// whatever else holds it open.
-	f, err := os.OpenFile(to, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+	f, err := paths.OpenRegularFile(to, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
 	if err != nil {
 		return false
 	}

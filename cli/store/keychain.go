@@ -17,12 +17,12 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
-// A credential held in a keychain is written in the conf as "keychain:<account>",
+// A credential held in a keychain is written in the conf as a keychain reference,
 // a generic password under service ccmorph. Legacy accounts use the profile
 // name; new writes allocate a fresh login account even for same-named profiles.
 const keychainService = profile.KeychainService
 
-func keychainRef(profile, key string) string { return "keychain:" + profile + "." + key }
+func keychainRef(name, key string) string { return profile.KeychainPrefix + name + "." + key }
 
 // keychainPut stores secret under ref. The secret goes through security's
 // stdin script, never argv, so ps never shows it.
@@ -32,7 +32,7 @@ func keychainPut(ref, secret, path string) error {
 	}
 	q := func(s string) string { return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"` }
 	script := "add-generic-password -s " + keychainService + " -a " +
-		q(strings.TrimPrefix(ref, "keychain:")) + " -w " + q(secret) + " " + q(path)
+		q(strings.TrimPrefix(ref, profile.KeychainPrefix)) + " -w " + q(secret) + " " + q(path)
 	ctx, cancel := context.WithTimeout(context.Background(), profile.KeychainTimeout)
 	defer cancel()
 	cmd := proc.BoundedCmd(ctx, "security", "-i")
@@ -77,7 +77,7 @@ func keychainDeleteRef(ref string) {
 }
 
 func deleteKeychainItem(ref, path string) {
-	args := []string{"delete-generic-password", "-s", keychainService, "-a", strings.TrimPrefix(ref, "keychain:")}
+	args := []string{"delete-generic-password", "-s", keychainService, "-a", strings.TrimPrefix(ref, profile.KeychainPrefix)}
 	if path != "" {
 		args = append(args, path)
 	}
@@ -134,7 +134,7 @@ func KeychainMigrateProfile(conf, name string) error {
 	}
 	path, err := profile.LoginKeychainPath()
 	if err != nil {
-		return nil // no usable login keychain: keep the mode-0600 conf
+		return nil // no usable login keychain; keep the mode-0600 conf
 	}
 	return keychainMove(conf, name, path, "")
 }
@@ -146,7 +146,7 @@ func KeychainMigrateProfile(conf, name string) error {
 func keychainWalk(state string) error {
 	path, err := profile.LoginKeychainPath()
 	if err != nil {
-		return nil // no usable login keychain: keep the mode-0600 confs
+		return nil // no usable login keychain; keep the mode-0600 confs
 	}
 	var errs []error
 	for _, conf := range util.ValidConfs(state) {
@@ -207,7 +207,7 @@ func keychainMoveFields(conf, name, path, old, text string, before map[string]st
 				return err
 			}
 		}
-		ref := "keychain:" + profile.LoginKeychainAccountPrefix + rand.Text() + "." + name + "." + key
+		ref := profile.KeychainPrefix + profile.LoginKeychainAccountPrefix + rand.Text() + "." + name + "." + key
 		if err := keychainPut(ref, material, path); err != nil {
 			return fmt.Errorf("ccmorph: %s keeps its existing %s: %v", name, key, err)
 		}
@@ -245,7 +245,7 @@ func keychainMoveValue(name, old, line string) (string, string, error) {
 		return "", "", nil
 	}
 	if old == "" {
-		if strings.HasPrefix(value, "keychain:") {
+		if profile.IsKeychainRef(value) {
 			return "", "", nil
 		}
 		return key, value, nil

@@ -148,11 +148,23 @@ func ProcStarted(pid int) (string, bool) {
 }
 
 const (
-	heldArtifact   = "held"
-	servedArtifact = "served"
-	takenArtifact  = "taken"
-	startTagLength = 16
+	heldArtifact       = "held"
+	servedArtifact     = "served"
+	takenArtifact      = "taken"
+	routeKeyArtifact   = "route-key"
+	proxyReadyArtifact = "proxy-ready"
+	startTagLength     = 16
 )
+
+// RouteKeyTempPattern names the temporary key for a proxy launch.
+func RouteKeyTempPattern(pid int, tag string) string {
+	return fmt.Sprintf("%s.%d.%s.*", routeKeyArtifact, pid, tag)
+}
+
+// ProxyReadyTempPattern names the temporary readiness file for a proxy launch.
+func ProxyReadyTempPattern(pid int, tag string) string {
+	return fmt.Sprintf("%s.%d.%s.*", proxyReadyArtifact, pid, tag)
+}
 
 // ParsePIDArtifact returns the owner PID and optional process-start tag of a
 // bridge artifact. A zero PID means the name is not a PID artifact.
@@ -167,7 +179,7 @@ func ParsePIDArtifact(name string) (int, string) {
 		tagged = false
 	case takenArtifact:
 		tagged = tagged && len(parts[2]) == startTagLength && strings.HasSuffix(parts[3], ".json")
-	case "route-key", "proxy-ready":
+	case routeKeyArtifact, proxyReadyArtifact:
 	default:
 		return 0, ""
 	}
@@ -199,7 +211,7 @@ func StartTag(started string) string {
 // route is a case twin's, and one naming none counts only when its directory
 // lists it spelled exactly as the record's name.
 func edgeServes(record, route string) map[string]any {
-	b, err := os.ReadFile(record)
+	b, err := paths.ReadRegularFile(record)
 	if err != nil {
 		return nil
 	}

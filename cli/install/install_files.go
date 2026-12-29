@@ -99,13 +99,8 @@ func installCopyPermissions(mode os.FileMode) os.FileMode {
 
 func installReplaceFileWith(src, dst string, chmod func(string, os.FileMode) error) (string, error) {
 	target := installFollowDestination(dst)
-	in, err := os.Open(src)
+	in, fi, err := paths.OpenRegular(src)
 	if err != nil {
-		return "", installPlaceError(target)
-	}
-	fi, err := in.Stat()
-	if err != nil {
-		in.Close()
 		return "", installPlaceError(target)
 	}
 	out, tmp, err := installCreateStagingFile(target, installCopyPermissions(fi.Mode()))

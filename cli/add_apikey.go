@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -26,6 +25,7 @@ import (
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/wire"
 )
 
@@ -87,7 +87,7 @@ func (flow *addWizard) askCredential(prompt, what string) (string, bool) {
 
 // presets reads share/provider-presets.tsv: id, label, base URL, three tier models.
 func (flow *addWizard) presets() [][]string {
-	f, err := os.Open(filepath.Join(filepath.Dir(flow.env.libDir), "share", "provider-presets.tsv"))
+	f, _, err := paths.OpenRegular(filepath.Join(filepath.Dir(flow.env.libDir), "share", "provider-presets.tsv"))
 	if err != nil {
 		return nil
 	}
@@ -121,7 +121,7 @@ func tierColumns(tiers []string) []string {
 
 // credentialLocation says where a profile's credential is kept, read from the
 // raw conf: the keychain account when the conf carries only its
-// "keychain:" reference, no account with known for a plaintext value, and
+// keychain reference, no account with known for a plaintext value, and
 // not-known when the conf cannot be read or the field is absent or empty. The
 // reference is the conf's own spelling — the caller's resolved fields hold the
 // value, never this answer — and the value itself never appears (INTENT
@@ -135,11 +135,8 @@ func credentialLocation(conf, field string) (account string, known bool) {
 	switch {
 	case value == "":
 		return "", false
-	case strings.HasPrefix(value, "keychain:"):
-		if account = strings.TrimPrefix(value, "keychain:"); account == "" {
-			return "", false
-		}
-		return account, true
+	case profile.IsKeychainRef(value):
+		return profile.CutKeychainRef(value)
 	}
 	return "", true
 }
@@ -155,7 +152,7 @@ func apiKeyStorageSuffix(conf, field string) string {
 		return " — could not confirm where the API key is stored"
 	case account != "":
 		location := "a keychain"
-		if profile.IsLoginKeychainRef("keychain:" + account) {
+		if profile.IsLoginKeychainAccount(account) {
 			location = "the login keychain"
 		}
 		return " — API key stored in " + location + " (service " + profile.KeychainService + ", account " + account + ")"

@@ -121,7 +121,7 @@ func uninstallConfigFallback(binRoot string) string {
 			}
 		}
 	}
-	data, err := os.ReadFile(installJoin(binRoot, ".ccmorph-libdir"))
+	data, err := paths.ReadRegularFile(installJoin(binRoot, ".ccmorph-libdir"))
 	if err != nil {
 		return ""
 	}
@@ -258,9 +258,14 @@ func uninstallConfFiles(root string) ([]string, bool) {
 		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".conf") {
 			continue
 		}
-		if path := installJoin(root, name); paths.Exists(path) {
-			confs = append(confs, path)
+		path := installJoin(root, name)
+		if _, err := os.Stat(path); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, false
 		}
+		confs = append(confs, path)
 	}
 	return confs, true
 }
@@ -278,24 +283,23 @@ func uninstallKeychainRefs(plan *uninstallPlan) ([]string, []string) {
 				unread = append(unread, file)
 				continue
 			}
-			for _, line := range strings.Split(string(data), "\n") {
-				if ref, ok := uninstallKeychainRef(line); ok {
-					refs = append(refs, ref)
+			var fileRefs []string
+			parseErr := profile.ParseConf(strings.TrimSuffix(filepath.Base(file), ".conf"), string(data), func(k, v string) error {
+				if k == "api_key" || k == "token" {
+					if account, ok := profile.CutKeychainRef(v); ok {
+						fileRefs = append(fileRefs, account)
+					}
 				}
+				return nil
+			})
+			if parseErr != nil {
+				unread = append(unread, file)
+				continue
 			}
+			refs = append(refs, fileRefs...)
 		}
 	}
 	return refs, unread
-}
-
-func uninstallKeychainRef(line string) (string, bool) {
-	prefix := "key" + "chain:"
-	for _, key := range []string{"api_key=", "token="} {
-		if ref, ok := strings.CutPrefix(line, key+prefix); ok {
-			return ref, ref != ""
-		}
-	}
-	return "", false
 }
 
 type uninstallCollector struct {
@@ -602,7 +606,7 @@ func renderUninstallRemoval(w io.Writer, plan *uninstallPlan) {
 	}
 	for _, ref := range plan.preserve.CredentialRefs {
 		switch {
-		case !strings.HasPrefix(ref, "login."):
+		case !profile.IsLoginKeychainAccount(ref):
 			fmt.Fprintf(w, "  security delete-generic-password -s ccmorph -a %s\n", paths.ShellQuotePath(ref))
 		case loginKeychain != "":
 			fmt.Fprintf(w, "  security delete-generic-password -s ccmorph -a %s %s\n", paths.ShellQuotePath(ref), paths.ShellQuotePath(loginKeychain))
@@ -613,7 +617,7 @@ func renderUninstallRemoval(w io.Writer, plan *uninstallPlan) {
 }
 
 func uninstallHasLoginRef(refs []string) bool {
-	return slices.ContainsFunc(refs, func(ref string) bool { return strings.HasPrefix(ref, "login.") })
+	return slices.ContainsFunc(refs, profile.IsLoginKeychainAccount)
 }
 
 func uninstallLoginKeychain() string {

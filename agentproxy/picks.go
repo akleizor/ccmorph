@@ -261,7 +261,7 @@ func pendingDir(dir, session string) (string, bool) {
 }
 
 func readPickRecord(path string) (pickRecord, bool) {
-	b, err := os.ReadFile(path)
+	b, err := paths.ReadRegularFile(path)
 	if err != nil {
 		return pickRecord{}, false
 	}

@@ -2,11 +2,11 @@ package util
 
 import (
 	"bytes"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -63,8 +63,28 @@ J=back\slash
 			}
 		})
 	}
-	if sets, ok := ParseLocal(path+".missing", io.Discard); ok || sets != nil {
-		t.Fatalf("missing file = %v, %t", sets, ok)
+	var missingDiag bytes.Buffer
+	if sets, ok := ParseLocal(path+".missing", &missingDiag); ok || sets != nil || missingDiag.Len() != 0 {
+		t.Fatalf("missing file = %v, %t, diag=%q", sets, ok, missingDiag.String())
+	}
+	fifoPath := filepath.Join(home, "local-fifo.sh")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var fifoDiag bytes.Buffer
+	if sets, ok := ParseLocal(fifoPath, &fifoDiag); ok || sets != nil || !strings.Contains(fifoDiag.String(), fifoPath) {
+		t.Fatalf("fifo local.sh = %v, %t, diag=%q", sets, ok, fifoDiag.String())
+	}
+	if os.Geteuid() != 0 {
+		unreadable := filepath.Join(home, "local-000.sh")
+		if err := os.WriteFile(unreadable, []byte("export HTTPS_PROXY=http://p.test:8080\n"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
+		var permDiag bytes.Buffer
+		if sets, ok := ParseLocal(unreadable, &permDiag); ok || sets != nil || !strings.Contains(permDiag.String(), unreadable) {
+			t.Fatalf("unreadable local.sh = %v, %t, diag=%q", sets, ok, permDiag.String())
+		}
 	}
 }
 

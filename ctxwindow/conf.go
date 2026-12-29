@@ -74,7 +74,8 @@ func openConf(path string) (*os.File, error) {
 	if paths.IsSymlink(path) {
 		return nil, errors.New("profile configuration must not be a symlink")
 	}
-	return os.Open(path)
+	f, _, err := paths.OpenRegular(path)
+	return f, err
 }
 
 // decodeConf uses the launch syntax and prefers an inline record to the sidecar.
@@ -100,7 +101,7 @@ func decodeConf(path string, data []byte, loadSidecar func() []byte) (string, ma
 // readSidecar reads the conf's models.json sidecar, returning nil when absent
 // or unreadable.
 func readSidecar(path string) []byte {
-	data, err := os.ReadFile(DiscoveredPath(path))
+	data, err := paths.ReadRegularFile(DiscoveredPath(path))
 	if err != nil {
 		return nil
 	}
@@ -410,7 +411,7 @@ func replaceFields(path, text string, fields []Field, expected *Identity) (bool,
 			return nil
 		}
 		// Also protects against non-locking editors before the atomic replace.
-		cur, err := os.Open(path)
+		cur, _, err := paths.OpenRegular(path)
 		if err != nil {
 			return err
 		}

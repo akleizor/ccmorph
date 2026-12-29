@@ -6,12 +6,13 @@ import (
 	"strings"
 
 	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // readHistory reads a prompt-history file as its lines, newline included; a
 // missing file is no history, an unreadable one is a failure.
 func readHistory(p string) ([]string, bool) {
-	b, err := os.ReadFile(p)
+	b, err := paths.ReadRegularFile(p)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, true

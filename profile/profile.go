@@ -246,7 +246,7 @@ func readConf(state, name string, secure bool, lists Lists, warn func(string), c
 			return nil, fail("cannot secure profile '%s'", name)
 		}
 	}
-	data, err := os.ReadFile(path)
+	data, err := paths.ReadRegularFile(path)
 	if err != nil {
 		return nil, fail("invalid profile file for '%s'", name)
 	}
@@ -270,7 +270,7 @@ func readConf(state, name string, secure bool, lists Lists, warn func(string), c
 		return nil, err
 	}
 	for _, k := range []string{"api_key", "token"} {
-		if ref := fields[k]; strings.HasPrefix(ref, "keychain:") {
+		if ref := fields[k]; IsKeychainRef(ref) {
 			secret, err := KeychainGet(ref)
 			if err != nil {
 				return nil, failRepair("set it again with: ccmorph config "+name,
@@ -555,13 +555,33 @@ func ValidModelMap(s string) bool {
 // KeychainService is the service every profile credential uses.
 const KeychainService = "ccmorph"
 
+// KeychainPrefix marks a profile credential stored in the macOS keychain.
+const KeychainPrefix = "keychain:"
+
 // LoginKeychainAccountPrefix distinguishes accounts explicitly stored in the
 // login keychain from legacy accounts resolved through the search list.
 const LoginKeychainAccountPrefix = "login."
 
+// CutKeychainRef reports whether v is a keychain reference and returns its account name.
+func CutKeychainRef(v string) (string, bool) {
+	account, ok := strings.CutPrefix(v, KeychainPrefix)
+	return account, ok && account != ""
+}
+
+// IsKeychainRef reports whether v starts with the keychain reference prefix.
+func IsKeychainRef(v string) bool {
+	return strings.HasPrefix(v, KeychainPrefix)
+}
+
+// IsLoginKeychainAccount reports whether a keychain account targets the login keychain.
+func IsLoginKeychainAccount(account string) bool {
+	return strings.HasPrefix(account, LoginKeychainAccountPrefix)
+}
+
 // IsLoginKeychainRef recognizes a reference written explicitly to the login keychain.
 func IsLoginKeychainRef(ref string) bool {
-	return strings.HasPrefix(ref, "keychain:"+LoginKeychainAccountPrefix)
+	account, ok := CutKeychainRef(ref)
+	return ok && IsLoginKeychainAccount(account)
 }
 
 const systemSecurity = "/usr/bin/security"
@@ -626,9 +646,9 @@ func readLoginKeychainPath(security string) (string, error) {
 
 // KeychainGet returns the secret behind a keychain:<account> reference.
 func KeychainGet(ref string) (string, error) {
-	account := strings.TrimPrefix(ref, "keychain:")
+	account := strings.TrimPrefix(ref, KeychainPrefix)
 	args := []string{"find-generic-password", "-s", KeychainService, "-a", account, "-w"}
-	if strings.HasPrefix(account, LoginKeychainAccountPrefix) {
+	if IsLoginKeychainAccount(account) {
 		path, err := LoginKeychainPath()
 		if err != nil {
 			return "", err

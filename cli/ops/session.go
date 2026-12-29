@@ -181,7 +181,7 @@ func readSessionEnv(path string) ([]string, error) {
 	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("%s is not a private regular file", path)
 	}
-	b, err := os.ReadFile(path)
+	b, err := paths.ReadRegularFile(path)
 	if err != nil {
 		return nil, err
 	}

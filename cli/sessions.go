@@ -163,7 +163,7 @@ func readClaudeSessionFile(configDir string, pid int) (claudeSessionFile, bool) 
 		return claudeSessionFile{}, false
 	}
 	path := filepath.Join(configDir, "sessions", strconv.Itoa(pid)+".json")
-	raw, err := os.ReadFile(path)
+	raw, err := paths.ReadRegularFile(path)
 	if err != nil {
 		return claudeSessionFile{}, false
 	}
@@ -250,7 +250,7 @@ func (flow *liveSessions) appendRegistered(sessions []LiveSession, table ops.Pro
 
 func (flow *liveSessions) readRegistered(path string, table ops.ProcTable, curBin string) (LiveSession, bool) {
 	l := flow.env
-	raw, err := os.ReadFile(path)
+	raw, err := paths.ReadRegularFile(path)
 	if err != nil {
 		return LiveSession{}, false
 	}

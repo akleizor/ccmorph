@@ -300,7 +300,7 @@ func maskKey() ([]byte, error) {
 		return nil, err
 	}
 	path := filepath.Join(dir, "mask.key")
-	key, err := os.ReadFile(path)
+	key, err := paths.ReadRegularFile(path)
 	if err == nil && len(key) == 0 {
 		// An empty file holds no key: a crash or a racing first launch left
 		// it. Replace it rather than refuse every launch after it.
@@ -342,7 +342,7 @@ func newMaskKey(dir, path string) ([]byte, error) {
 		return key, nil
 	case errors.Is(err, os.ErrExist):
 		// Another launch won the race: its key is the install's.
-		return os.ReadFile(path)
+		return paths.ReadRegularFile(path)
 	default:
 		// A filesystem without hard links: rename is atomic too.
 		if rerr := os.Rename(tmp, path); rerr != nil {

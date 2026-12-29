@@ -3,7 +3,9 @@ package netroute
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"io"
 	"os"
+	"syscall"
 )
 
 // ExtraCAs is the TLS config that also trusts the extra CA a Claude Code
@@ -29,7 +31,7 @@ func ExtraCAsFrom(getenv func(string) string) *tls.Config {
 		if path == "" {
 			continue
 		}
-		if b, err := os.ReadFile(path); err == nil && len(b) > 0 {
+		if b, err := readRegularCAFile(path); err == nil && len(b) > 0 {
 			pem = b
 			break
 		}
@@ -45,4 +47,17 @@ func ExtraCAsFrom(getenv func(string) string) *tls.Config {
 		return nil
 	}
 	return &tls.Config{RootCAs: pool}
+}
+
+func readRegularCAFile(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, os.ErrInvalid
+	}
+	return io.ReadAll(f)
 }

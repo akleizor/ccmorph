@@ -248,7 +248,7 @@ func writeDiscovered(conf, text string, record obj, expected *Identity) (bool, e
 // rewrite that changed only how the route is spelled.
 func Restamp(conf, old, new string) {
 	path := DiscoveredPath(conf)
-	data, err := os.ReadFile(path)
+	data, err := paths.ReadRegularFile(path)
 	if err != nil || old == new {
 		return
 	}

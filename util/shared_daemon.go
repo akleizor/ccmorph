@@ -45,7 +45,7 @@ func (d SharedDaemon) Acquire(ctx context.Context, checkHolders bool) (mu, users
 }
 
 func (d SharedDaemon) ReadRecord() (string, error) {
-	raw, err := os.ReadFile(d.State)
+	raw, err := paths.ReadRegularFile(d.State)
 	return string(raw), err
 }
 

@@ -502,12 +502,12 @@ func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, por
 	}
 	pid := os.Getpid()
 	tag := agentproxy.StartTag(started)
-	keyPath, err := writeTempKeyFile(s.bridge, fmt.Sprintf("route-key.%d.%s.*", pid, tag), key)
+	keyPath, err := writeTempKeyFile(s.bridge, agentproxy.RouteKeyTempPattern(pid, tag), key)
 	if err != nil {
 		return rec, nil, err
 	}
 	defer os.Remove(keyPath)
-	ready, err := os.CreateTemp(s.bridge, fmt.Sprintf("proxy-ready.%d.%s.*", pid, tag))
+	ready, err := os.CreateTemp(s.bridge, agentproxy.ProxyReadyTempPattern(pid, tag))
 	if err != nil {
 		return rec, nil, err
 	}
@@ -516,7 +516,7 @@ func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, por
 	if err := os.MkdirAll(s.rt.LogRoot(), PrivateDirMode); err != nil {
 		return rec, nil, err
 	}
-	log, err := os.OpenFile(filepath.Join(s.rt.LogRoot(), "proxy-"+agentproxy.EdgeName(args.Route)+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, PrivateFileMode)
+	log, err := paths.OpenRegularFile(filepath.Join(s.rt.LogRoot(), "proxy-"+agentproxy.EdgeName(args.Route)+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, PrivateFileMode)
 	if err != nil {
 		return rec, nil, err
 	}

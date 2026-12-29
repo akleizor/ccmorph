@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,6 +18,7 @@ import (
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // DaemonConfig lets the edge hold gateway route leases from the single
@@ -124,7 +124,7 @@ func AccountTiers(bridge string) map[string]string {
 	if bridge == "" {
 		return nil
 	}
-	b, err := os.ReadFile(AccountTiersPath(bridge))
+	b, err := paths.ReadRegularFile(AccountTiersPath(bridge))
 	if err != nil {
 		return nil
 	}

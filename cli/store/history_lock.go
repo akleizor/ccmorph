@@ -14,7 +14,7 @@ import (
 // at all (#177). It waits no longer than paths.LockWait: the merge it guards is file
 // I/O only and brief, and a stuck holder must never hang a launch (#185).
 func historyLock(to string) (func(), bool) {
-	f, err := os.OpenFile(filepath.Join(filepath.Dir(to), ".ccm-history.lock"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := paths.OpenRegularFile(filepath.Join(filepath.Dir(to), ".ccm-history.lock"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return func() {}, false
 	}

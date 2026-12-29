@@ -415,7 +415,7 @@ func setupSerialize(profiles, name string) (func(), bool) {
 	if os.MkdirAll(filepath.Dir(lock), 0o700) != nil {
 		return func() {}, false
 	}
-	f, err := os.OpenFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := paths.OpenRegularFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return func() {}, false
 	}

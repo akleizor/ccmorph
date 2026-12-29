@@ -98,7 +98,7 @@ func (l *profileStore) readActiveFile() (string, bool) {
 	if !paths.IsRegular(f) {
 		return "", false
 	}
-	b, err := os.ReadFile(f)
+	b, err := paths.ReadRegularFile(f)
 	if err != nil {
 		return "", false
 	}
@@ -128,7 +128,7 @@ func (l *profileStore) readActiveSpelling() (string, bool, error) {
 	if os.Chmod(f, 0o600) != nil {
 		return "", false, errors.New("invalid active-profile file")
 	}
-	b, err := os.ReadFile(f)
+	b, err := paths.ReadRegularFile(f)
 	if err != nil {
 		return "", false, errors.New("invalid active-profile file")
 	}

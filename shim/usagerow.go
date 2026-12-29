@@ -137,15 +137,11 @@ func recordTranscript(ctx context.Context, profile, pricing, path string) int {
 }
 
 func readTranscriptTail(path string) ([]byte, int64, string, cursor, bool) {
-	f, err := os.Open(path)
+	f, st, err := paths.OpenRegular(path)
 	if err != nil {
 		return nil, 0, "", cursor{}, false
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() {
-		return nil, 0, "", cursor{}, false
-	}
 	cursorPath := cursorFile(path)
 	c := readCursor(cursorPath)
 	offset := c.Offset
@@ -864,7 +860,7 @@ type cursor struct {
 
 func readCursor(path string) cursor {
 	var c cursor
-	data, err := os.ReadFile(path)
+	data, err := paths.ReadRegularFile(path)
 	if err != nil || json.Unmarshal(data, &c) != nil {
 		return cursor{}
 	}

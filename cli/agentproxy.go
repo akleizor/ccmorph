@@ -204,7 +204,7 @@ func (flow *proxySession) startAgentHop(o agentproxy.Options, extra string) (*ag
 	flow.swapAgents(h)
 	bundle := append([]byte{}, ca.PEM...)
 	if extra != "" {
-		if b, err := os.ReadFile(extra); err == nil {
+		if b, err := paths.ReadRegularFile(extra); err == nil {
 			bundle = append(append(bundle, '\n'), b...)
 		}
 	}

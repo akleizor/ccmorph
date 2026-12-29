@@ -69,7 +69,7 @@ func OpenLockedFile(path string, flags, how int) (*os.File, error) {
 
 // OpenLockedFileContext is OpenLockedFile with a cancellable lock wait.
 func OpenLockedFileContext(ctx context.Context, path string, flags, how int) (*os.File, error) {
-	f, err := os.OpenFile(path, flags, 0o600)
+	f, err := OpenRegularFile(path, flags, 0o600)
 	if err != nil {
 		return nil, err
 	}

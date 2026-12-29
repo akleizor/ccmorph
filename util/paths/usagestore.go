@@ -173,7 +173,7 @@ func openUsageLock(lockPath string, exclusive bool) (*os.File, error) {
 	var f *os.File
 	var err error
 	if !exclusive {
-		f, err = os.Open(lockPath)
+		f, _, err = OpenRegular(lockPath)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			// A lock this process cannot open — a root-owned file left by one
 			// sudo'd compaction — must not poison every reader forever. It is
@@ -189,7 +189,7 @@ func openUsageLock(lockPath string, exclusive bool) (*os.File, error) {
 		}
 	}
 	if f == nil {
-		f, err = os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+		f, err = OpenRegularFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
 			if !exclusive && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS)) {
 				if _, statErr := os.Stat(lockPath); errors.Is(statErr, os.ErrNotExist) {

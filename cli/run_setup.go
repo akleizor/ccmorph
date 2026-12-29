@@ -390,11 +390,11 @@ func prelaunchCommand(ctx, parent context.Context, exe, cwd, configDir string, g
 func (s profileSetup) foldSettings(name string) bool {
 	flow := s.env
 	dir := filepath.Join(flow.profileDirs, name)
-	sBytes, err := os.ReadFile(filepath.Join(dir, settingscompose.GeneratedFile))
+	sBytes, err := paths.ReadRegularFile(filepath.Join(dir, settingscompose.GeneratedFile))
 	if err != nil {
 		return false
 	}
-	if base, err := os.ReadFile(filepath.Join(dir, settingscompose.BaseFile)); err == nil &&
+	if base, err := paths.ReadRegularFile(filepath.Join(dir, settingscompose.BaseFile)); err == nil &&
 		strings.TrimRight(string(sBytes), "\n") == strings.TrimRight(string(base), "\n") {
 		return false
 	}

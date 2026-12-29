@@ -3,7 +3,6 @@ package install
 import (
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/akleizor/ccmorph/util/paths"
@@ -26,7 +25,7 @@ func installReadHintFile(ctx installHintContext, path string) ([]byte, error) {
 	if ctx.readFile != nil {
 		return ctx.readFile(path)
 	}
-	return os.ReadFile(path)
+	return paths.ReadRegularFile(path)
 }
 
 func installZDotOrHome(ctx installHintContext) string {

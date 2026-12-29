@@ -104,7 +104,7 @@ func credentialStorageRow(conf, field string) (kind, msg string) {
 	case !known:
 		return "INFO", "credentials: cannot tell where the credential is stored (value hidden)"
 	case account != "":
-		if profile.IsLoginKeychainRef("keychain:" + account) {
+		if profile.IsLoginKeychainAccount(account) {
 			return "OK", "credentials: present in the login keychain (value hidden)"
 		}
 		return "OK", "credentials: present in a keychain (value hidden)"

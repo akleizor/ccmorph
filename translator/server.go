@@ -27,6 +27,7 @@ import (
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 	"github.com/akleizor/ccmorph/util/wire"
 )
@@ -254,15 +255,11 @@ func (s *server) load() (*snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	old = s.active.Load()
-	f, err := os.Open(s.path)
+	f, info, err := paths.OpenRegular(s.path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
 	if old != nil && sameFile(old.info, info) {
 		return old, nil
 	}

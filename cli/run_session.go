@@ -351,7 +351,7 @@ var agyPlaceholderNeedle = []byte(`"` + agyPlaceholderSignature + `"`)
 // fileContainsBytes reads 64 KiB at a time, retaining only enough bytes from
 // the preceding reads to detect a match that crosses a chunk boundary.
 func fileContainsBytes(path string, needle []byte) (bool, error) {
-	f, err := os.Open(path)
+	f, _, err := paths.OpenRegular(path)
 	if err != nil {
 		return false, err
 	}
@@ -386,7 +386,7 @@ func writeSanitizedTranscript(src, dst string) (bool, error) {
 	if has, err := fileContainsBytes(src, agyPlaceholderNeedle); err != nil || !has {
 		return false, nil
 	}
-	raw, err := os.ReadFile(src)
+	raw, err := paths.ReadRegularFile(src)
 	if err != nil {
 		return false, nil
 	}

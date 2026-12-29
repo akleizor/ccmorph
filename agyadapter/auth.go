@@ -72,7 +72,7 @@ func prepareStrictACPDir() (string, error) {
 	}
 	const strictSettings = `{"toolPermission":"strict"}` + "\n"
 	settingsPath := filepath.Join(geminiDir, "antigravity-cli", acpStrictCLIDirName, "settings.json")
-	if existing, err := os.ReadFile(settingsPath); err != nil || string(existing) != strictSettings {
+	if existing, err := paths.ReadRegularFile(settingsPath); err != nil || string(existing) != strictSettings {
 		if err := paths.AtomicWrite(paths.WriteIn{
 			Path:  settingsPath,
 			Temp:  ".settings-*.tmp",
@@ -125,7 +125,7 @@ func mirrorNewerAuthFile(src string, srcInfo os.FileInfo, dst string) error {
 	if err != nil || !dstInfo.Mode().IsRegular() || !dstInfo.ModTime().After(srcInfo.ModTime()) {
 		return nil
 	}
-	data, err := os.ReadFile(dst)
+	data, err := paths.ReadRegularFile(dst)
 	if err != nil {
 		return err
 	}

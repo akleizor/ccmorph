@@ -16,7 +16,8 @@ in [docs/adr/README.md](adr/README.md).
   and the control keys; there is no second budget API in `profile`.
 - **Runtime and single-owner source guards:**
   - `cmd/ccmorph-core/runtime_guards_test.go`:
-    `TestHTTPServersSetReadHeaderTimeout`, `TestNoLibraryOsExit`
+    `TestHTTPServersSetReadHeaderTimeout`, `TestNoLibraryOsExit`,
+    `TestNoBlockingStateFileOpens`
   - `cmd/ccmorph-core/arch_guards_test.go`:
     `TestLivenessProbeSingleOwner`, `TestFlockSingleOwner`,
     `TestNoPureForwardingWrappers`, `TestShellQuoteSingleOwner`,
