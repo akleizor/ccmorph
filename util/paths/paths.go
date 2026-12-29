@@ -17,23 +17,56 @@ import (
 	"strings"
 )
 
+func hasDotDot(p string) bool {
+	for part := range strings.SplitSeq(p, string(filepath.Separator)) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// AnchorPath turns raw into an absolute path without collapsing `..` across
+// symlinks lexically. Each `..` resolves the prefix before it with Resolve so
+// `link/../cfg` reaches the physical parent of `link`'s target, while the final
+// component is never dereferenced so symlink checks on the root itself still
+// see it.
+func AnchorPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	if !filepath.IsAbs(p) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return p
+		}
+		p = cwd + string(filepath.Separator) + p
+	}
+	if !hasDotDot(p) {
+		return filepath.Clean(p)
+	}
+	cur := string(filepath.Separator)
+	for part := range strings.SplitSeq(p, string(filepath.Separator)) {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(Resolve(cur))
+		default:
+			cur = filepath.Join(cur, part)
+		}
+	}
+	return cur
+}
+
 // CcmorphHome is the single self-contained root directory selected by
 // $CCMORPH_HOME, or "" when unset. Setting CCMORPH_HOME redirects all three
 // ccmorph roots under one directory (config/, state/, claude/) so a sandboxed
-// or read-only $HOME never receives writes. A relative path resolves against
-// the current working directory once so symlinks and child processes stay
-// anchored.
+// or read-only $HOME never receives writes. A relative path or one containing
+// `..` resolves via AnchorPath so symlinks and child processes stay anchored.
 func CcmorphHome() string {
-	v := strings.TrimSpace(os.Getenv("CCMORPH_HOME"))
-	if v == "" {
-		return ""
-	}
-	if !filepath.IsAbs(v) {
-		if abs, err := filepath.Abs(v); err == nil {
-			return filepath.Clean(abs)
-		}
-	}
-	return filepath.Clean(v)
+	return AnchorPath(os.Getenv("CCMORPH_HOME"))
 }
 
 // CcmorphHomeSpelling is the raw trimmed $CCMORPH_HOME without lexical cleaning,
@@ -44,15 +77,16 @@ func CcmorphHomeSpelling() string {
 }
 
 // AnchorRootEnv resolves relative CCMORPH_HOME, CCMORPH_STATE_DIR,
-// XDG_CONFIG_HOME, and XDG_STATE_HOME values in the process environment to
-// cleaned absolute paths once so child processes launched in another working
-// directory still reach the same roots.
+// CCMORPH_LIB_DIR, XDG_CONFIG_HOME, and XDG_STATE_HOME values in the process
+// environment via AnchorPath once so child processes launched in another
+// working directory still reach the same physical roots without collapsing
+// `symlink/..` lexically. Already-absolute values keep their spelling for
+// uninstall reports while CcmorphHome, ProfileRoot, StateDir, and LibDir
+// resolve `symlink/..` physically through AnchorPath.
 func AnchorRootEnv() {
-	for _, name := range []string{"CCMORPH_HOME", "CCMORPH_STATE_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME"} {
+	for _, name := range []string{"CCMORPH_HOME", "CCMORPH_STATE_DIR", "CCMORPH_LIB_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME"} {
 		if raw := strings.TrimSpace(os.Getenv(name)); raw != "" && !filepath.IsAbs(raw) {
-			if abs, err := filepath.Abs(raw); err == nil {
-				os.Setenv(name, filepath.Clean(abs))
-			}
+			os.Setenv(name, AnchorPath(raw))
 		}
 	}
 }
@@ -65,7 +99,7 @@ func StateDir() string {
 	if h := CcmorphHome(); h != "" {
 		return filepath.Join(h, "state")
 	}
-	if root := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); root != "" {
+	if root := AnchorPath(os.Getenv("XDG_STATE_HOME")); root != "" {
 		return filepath.Join(root, "ccmorph")
 	}
 	home, _ := os.UserHomeDir()
@@ -155,13 +189,13 @@ func ClaudeHome() string {
 // two different nonexistent roots when the core ran on its own with HOME
 // unset.
 func ProfileRoot() string {
-	if v := os.Getenv("CCMORPH_STATE_DIR"); v != "" {
-		return filepath.Clean(v)
+	if v := AnchorPath(os.Getenv("CCMORPH_STATE_DIR")); v != "" {
+		return v
 	}
 	if h := CcmorphHome(); h != "" {
 		return filepath.Join(h, "config")
 	}
-	if cfg := os.Getenv("XDG_CONFIG_HOME"); cfg != "" {
+	if cfg := AnchorPath(os.Getenv("XDG_CONFIG_HOME")); cfg != "" {
 		return filepath.Join(cfg, "ccmorph")
 	}
 	return filepath.Join(Home(), ".config", "ccmorph")
@@ -219,7 +253,7 @@ func StateDirSpelling() string {
 // lib/ beside the running binary (lib/ finds libexec/ and share/ beside
 // itself).
 func LibDir() string {
-	if v := os.Getenv("CCMORPH_LIB_DIR"); v != "" {
+	if v := AnchorPath(os.Getenv("CCMORPH_LIB_DIR")); v != "" {
 		return v
 	}
 	exe, err := os.Executable()

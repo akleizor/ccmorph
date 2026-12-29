@@ -290,12 +290,14 @@ func TestAnchorRootEnv(t *testing.T) {
 	}
 	t.Setenv("CCMORPH_HOME", " rel-home/../anchored-home ")
 	t.Setenv("CCMORPH_STATE_DIR", "rel-state")
+	t.Setenv("CCMORPH_LIB_DIR", "rel-lib")
 	t.Setenv("XDG_CONFIG_HOME", "rel-xdg-cfg")
 	t.Setenv("XDG_STATE_HOME", "rel-xdg-state")
 	AnchorRootEnv()
 	for name, want := range map[string]string{
 		"CCMORPH_HOME":      filepath.Join(cwd, "anchored-home"),
 		"CCMORPH_STATE_DIR": filepath.Join(cwd, "rel-state"),
+		"CCMORPH_LIB_DIR":   filepath.Join(cwd, "rel-lib"),
 		"XDG_CONFIG_HOME":   filepath.Join(cwd, "rel-xdg-cfg"),
 		"XDG_STATE_HOME":    filepath.Join(cwd, "rel-xdg-state"),
 	} {
@@ -308,6 +310,57 @@ func TestAnchorRootEnv(t *testing.T) {
 	AnchorRootEnv()
 	if got := os.Getenv("CCMORPH_HOME"); got != "   " {
 		t.Fatalf("whitespace CCMORPH_HOME mutated to %q", got)
+	}
+
+	// Symlinked prefix before `..` resolves physically (never lexically), while
+	// a symlinked final component stays un-dereferenced so root checks see it.
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	realInner := filepath.Join(base, "real", "inner")
+	realCfg := filepath.Join(base, "real", "cfg")
+	work := filepath.Join(base, "work")
+	for _, dir := range []string{realInner, realCfg, work} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(realInner, filepath.Join(work, "link")); err != nil {
+		t.Fatal(err)
+	}
+	leafTarget := filepath.Join(base, "leaf-target")
+	if err := os.MkdirAll(leafTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	leafLink := filepath.Join(base, "real", "leaf-link")
+	if err := os.Symlink(leafTarget, leafLink); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(work)
+	t.Setenv("CCMORPH_HOME", "")
+	t.Setenv("CCMORPH_STATE_DIR", "link/../cfg")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(work, "link")+"/../cfg")
+	t.Setenv("XDG_STATE_HOME", filepath.Join(work, "link")+"/../leaf-link")
+	AnchorRootEnv()
+	if got := os.Getenv("CCMORPH_STATE_DIR"); got != realCfg {
+		t.Fatalf("relative symlink/.. CCMORPH_STATE_DIR = %q, want %q", got, realCfg)
+	}
+	if got, want := ProfileRoot(), realCfg; got != want || ProfileRootSpelling() != want {
+		t.Fatalf("ProfileRoot=%q Spelling=%q, want both %q", got, ProfileRootSpelling(), want)
+	}
+	// Absolute symlink/.. keeps its env spelling for uninstall reports while
+	// ProfileRoot and StateDir resolve `symlink/..` physically and leave a
+	// symlinked final component un-dereferenced.
+	t.Setenv("CCMORPH_STATE_DIR", "")
+	if got, want := ProfileRoot(), filepath.Join(realCfg, "ccmorph"); got != want {
+		t.Fatalf("absolute symlink/.. ProfileRoot = %q, want %q", got, want)
+	}
+	if got, want := StateDir(), filepath.Join(leafLink, "ccmorph"); got != want {
+		t.Fatalf("symlinked final component StateDir = %q, want un-dereferenced %q", got, want)
+	}
+	if got := AnchorPath(filepath.Join(work, "link") + "/../leaf-link"); got != leafLink {
+		t.Fatalf("AnchorPath final symlink = %q, want %q", got, leafLink)
 	}
 }
 

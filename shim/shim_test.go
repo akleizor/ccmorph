@@ -1444,8 +1444,10 @@ func TestSidecarLifecycleAndModes(t *testing.T) {
 	if len(got) != 1 || !strings.Contains(got[0], `"complete":true`) || !strings.Contains(got[0], `"usage":{"input_tokens":11,"output_tokens":42}`) {
 		t.Fatal(got)
 	}
-	if st, _ := os.Stat(dir); st.Mode().Perm() != 0o700 {
-		t.Fatal(st.Mode())
+	for _, d := range []string{filepath.Dir(dir), dir} {
+		if st, _ := os.Stat(d); st.Mode().Perm() != 0o700 {
+			t.Fatalf("%s mode = %04o, want 0700", d, st.Mode().Perm())
+		}
 	}
 	files := rowFilesOf(dir)
 	if st, _ := os.Stat(files[0]); st.Mode().Perm() != 0o600 {

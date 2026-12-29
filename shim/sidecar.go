@@ -669,29 +669,10 @@ func (u *UsageSidecar) write(r *record) error {
 	return u.writeLocked(r)
 }
 
-// ensureUsageDirs creates the store base and the row's day folder; an existing
-// name that is not a directory is an error, not something to write through.
-func ensureUsageDirs(base, dir string) error {
-	if err := os.MkdirAll(filepath.Dir(base), 0o777); err != nil {
-		return err
-	}
-	if err := os.Mkdir(base, 0o700); err != nil {
-		if !errors.Is(err, fs.ErrExist) || !paths.IsDir(base) {
-			return err
-		}
-	}
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		if !errors.Is(err, fs.ErrExist) || !paths.IsDir(dir) {
-			return err
-		}
-	}
-	return nil
-}
-
 func (u *UsageSidecar) writeLocked(r *record) error {
 	base := usageBase()
 	dir := filepath.Join(base, usageDay(r.timestamp))
-	if err := ensureUsageDirs(base, dir); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	primary, spills := rowNames(dir, r.responseID, r.turnID)

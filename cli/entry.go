@@ -37,14 +37,9 @@ func extractHomeFlag(args []string, errw io.Writer) ([]string, bool) {
 				fmt.Fprintln(errw, "ccmorph: --home requires a directory path")
 				return nil, false
 			}
-			if !filepath.IsAbs(home) {
-				if abs, err := filepath.Abs(home); err == nil {
-					home = abs
-				}
-			}
-			os.Setenv("CCMORPH_HOME", filepath.Clean(home))
+			os.Setenv("CCMORPH_HOME", paths.AnchorPath(home))
 			os.Unsetenv("CCMORPH_STATE_DIR")
-			return rest, true
+			args = rest
 		}
 	}
 	paths.AnchorRootEnv()
