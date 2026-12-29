@@ -743,16 +743,12 @@ func exportReport(stats exportStats, output, source string, firstSession bool) s
 }
 
 // exportDefaultSource is the store a run reads when --source is not given: the
-// XDG state root's ccmorph/usage, the folder paths.StateDir names. It is
-// spelled by concatenation, not joined: a `..` that follows a symlink in
-// XDG_STATE_HOME must be walked, and a lexical clean would collapse it (#731).
+// derived-state root's usage folder ($CCMORPH_HOME/state/usage, else
+// $XDG_STATE_HOME/ccmorph/usage, else ~/.local/state/ccmorph/usage). It is
+// spelled by concatenation, not joined: a `..` that follows a symlink must be
+// walked, and a lexical clean would collapse it (#731).
 func exportDefaultSource() string {
-	root := os.Getenv("XDG_STATE_HOME")
-	if root == "" {
-		home, _ := os.UserHomeDir()
-		root = home + "/.local/state"
-	}
-	return root + "/ccmorph/usage"
+	return paths.StateDirSpelling() + "/usage"
 }
 
 // ExportMain is `ccmorph-core usage-export --output ROOT [--source ROOT]

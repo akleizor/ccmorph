@@ -343,7 +343,8 @@ func TestPathsStateRootPrecedence(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		{"state dir overrides xdg and home", map[string]string{"CCMORPH_STATE_DIR": "/custom/rc-state", "XDG_CONFIG_HOME": "/xdg", "HOME": "/home/u"}, "/custom/rc-state"},
+		{"state dir overrides xdg and home", map[string]string{"CCMORPH_STATE_DIR": "/custom/rc-state", "CCMORPH_HOME": "/custom/home", "XDG_CONFIG_HOME": "/xdg", "HOME": "/home/u"}, "/custom/rc-state"},
+		{"ccmorph home overrides xdg and home", map[string]string{"CCMORPH_STATE_DIR": "", "CCMORPH_HOME": "/custom/home/", "XDG_CONFIG_HOME": "/xdg", "HOME": "/home/u"}, "/custom/home/config"},
 		{"state dir normalizes dot and slashes but keeps dotdot", map[string]string{"CCMORPH_STATE_DIR": "/custom//a/./../state/", "XDG_CONFIG_HOME": "/xdg", "HOME": "/home/u"}, "/custom/a/../state"},
 		{"xdg config home when state dir empty", map[string]string{"CCMORPH_STATE_DIR": "", "XDG_CONFIG_HOME": "/xdg/link/../config/", "HOME": "/home/u"}, "/xdg/link/../config/ccmorph"},
 		{"home fallback when xdg empty", map[string]string{"XDG_CONFIG_HOME": "", "HOME": "/home/link/../u/"}, "/home/link/../u/.config/ccmorph"},

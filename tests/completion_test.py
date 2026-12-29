@@ -95,6 +95,13 @@ def test_profile_names_come_from_the_redirected_state_dir(home, tmp_path):
     assert offered({**home, "CCMORPH_STATE_DIR": str(other)}, "ccmorph run ") == ["lab"]
 
 
+def test_profile_names_come_from_ccmorph_home(home, tmp_path):
+    custom = tmp_path / "workspace-home"
+    (custom / "config").mkdir(parents=True)
+    (custom / "config" / "corp.conf").write_text("type=token\n")
+    assert offered({**home, "CCMORPH_HOME": str(custom)}, "ccmorph run ") == ["corp"]
+
+
 def test_compinit_binds_the_function_to_the_ccmorph_command(home):
     # The real consumer is `compinit`, which scans fpath and binds a file whose
     # first line is `#compdef ccmorph`. -D writes no compdump; HOME is the

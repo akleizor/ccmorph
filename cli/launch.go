@@ -283,7 +283,11 @@ func (l *launcher) defaultPaths() {
 	}
 	if l.policy == "" {
 		if l.policy = os.Getenv("CCMORPH_CONTEXT_POLICY"); l.policy == "" {
-			l.policy = filepath.Join(home, ".agents/runtime/policies/context.json")
+			if h := paths.CcmorphHome(); h != "" {
+				l.policy = filepath.Join(h, "context.json")
+			} else {
+				l.policy = filepath.Join(home, ".agents/runtime/policies/context.json")
+			}
 		}
 	}
 	if !l.logSet {

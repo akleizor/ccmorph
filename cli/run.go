@@ -763,7 +763,11 @@ func (l *launcher) runLaunch(p *launchPlan) (*relayNext, int) {
 				Flags:     append([]string{}, relayArgs...),
 			}
 		}
-		rcClaude = l.runClaude(append(edge, common...), args)
+		env := append(edge, common...)
+		if paths.CcmorphHome() != "" && os.Getenv("CLAUDE_CONFIG_DIR") == "" {
+			env = append(env, "CLAUDE_CONFIG_DIR="+paths.ClaudeHome())
+		}
+		rcClaude = l.runClaude(env, args)
 		l.activeSession = nil
 		if l.forwardedSig() != 0 {
 			os.Remove(relayFile)
