@@ -1,5 +1,5 @@
 // Package cli is the `ccmorph` command in the core. `ccmorph-core launch` is the
-// run loop that was zsh's _ccm_launch. It resolves the profile and model, starts
+// run loop. It resolves the profile and model, starts
 // the provider bridge or adapter, projects settings, runs Claude Code as a child
 // with TERM/HUP forwarded, and relaunches on a hop's relay request. Each step it
 // owns calls the same core verbs the zsh did, so their behaviour is unchanged.
@@ -120,7 +120,6 @@ type cacheState struct {
 }
 
 type adapterState struct {
-	pid                      int
 	lease                    *daemonclient.DaemonLease
 	guardedStop              func()
 	profile, port, modelHint string
@@ -439,7 +438,7 @@ func defaultLibexec(libDir, override string) string {
 	return ""
 }
 
-// theme is _ccm_ui_theme: truecolor roles when stdout is a terminal.
+// theme sets truecolor roles when stdout is a terminal.
 func (l *runtimeEnv) theme() {
 	if !isTTY(1) || os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
 		return
@@ -448,7 +447,7 @@ func (l *runtimeEnv) theme() {
 	l.colors.accent, l.colors.yellow, l.colors.red, l.colors.cyan = ui.RGB("d77757"), ui.RGB("ffc107"), ui.RGB("ff6b80"), ui.RGB("b1b9f9")
 }
 
-// signals is _ccm_launch's traps and _ccm_fork_forward's: while Claude Code
+// signals manages signal handling: while Claude Code
 // runs it owns INT and QUIT (it shares the terminal's process group) and TERM
 // and HUP are forwarded to it; before Claude Code starts, all four signals
 // cancel in-flight pre-launch waits, stop helpers, and end this launch.
@@ -556,7 +555,7 @@ func (l *runtimeEnv) noteUnservedMappings(name, listing string) {
 	}
 }
 
-// log is _ccm_log: best effort, 0600, rotated to its last 500 lines past 100KB.
+// log writes best-effort logs: 0600, rotated to its last 500 lines past 100KB.
 func (l *runtimeEnv) log(msg string) {
 	if l.logPath == "" {
 		return

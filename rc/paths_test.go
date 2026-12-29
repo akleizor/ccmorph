@@ -66,7 +66,6 @@ func assertStatePaths(t *testing.T, state StatePaths, wantRoot string) {
 	bridge := joinWithoutCleaning(wantRoot, "profiles", ".rc-bridge")
 	checks := []struct{ name, got, want string }{
 		{"StateRoot", state.StateRoot, wantRoot},
-		{"Bridge", state.Bridge, bridge},
 		{"Edges", state.Edges, joinWithoutCleaning(bridge, "edges")},
 		{"Logs", state.Logs, joinWithoutCleaning(bridge, "logs")},
 		{"Config", state.Config, joinWithoutCleaning(wantRoot, "rc-hosts")},
@@ -157,7 +156,7 @@ func TestInstallRootHomebrewOptSymlink(t *testing.T) {
 	if got, err := ResolveCorePath(hostsLink); err != nil || got != wantCore {
 		t.Fatalf("ResolveCorePath(ccmorph-rc-hosts link) = (%q, %v), want %q", got, err, wantCore)
 	}
-	if rt, err := newRuntime(hostsLink, nil, nil, mapGetenv(map[string]string{"HOME": prefix}), nil); err != nil || rt.CorePath != wantCore {
+	if rt, err := newRuntime(hostsLink, nil, mapGetenv(map[string]string{"HOME": prefix}), nil); err != nil || rt.CorePath != wantCore {
 		t.Fatalf("newRuntime(ccmorph-rc-hosts link).CorePath = (%q, %v), want %q", rt.CorePath, err, wantCore)
 	}
 }
@@ -326,8 +325,9 @@ func TestPathsOverrideDotDotFollowsSymlink(t *testing.T) {
 				t.Fatalf("ResolveState: %v", err)
 			}
 			assertStatePaths(t, state, tc.wantRoot)
-			if err := os.MkdirAll(state.Bridge, 0o755); err != nil {
-				t.Fatalf("MkdirAll(%s): %v", state.Bridge, err)
+			bridge := filepath.Dir(state.Edges)
+			if err := os.MkdirAll(bridge, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%s): %v", bridge, err)
 			}
 			realBridge := filepath.Join(tc.wantReal, "profiles", ".rc-bridge")
 			if fi, err := os.Stat(realBridge); err != nil || !fi.IsDir() {

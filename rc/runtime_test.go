@@ -28,8 +28,8 @@ func TestRuntimeDependenciesAndSnapshot(t *testing.T) {
 		return env[key]
 	}
 	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
-	var out, errBuf bytes.Buffer
-	rt, err := newRuntime(core, &out, &errBuf, getenv, func() time.Time { return now })
+	var errBuf bytes.Buffer
+	rt, err := newRuntime(core, &errBuf, getenv, func() time.Time { return now })
 	if err != nil {
 		t.Fatalf("newRuntime: %v", err)
 	}
@@ -40,12 +40,6 @@ func TestRuntimeDependenciesAndSnapshot(t *testing.T) {
 		default:
 			t.Errorf("newRuntime read unexpected env key %q", key)
 		}
-	}
-	if rt.Stdout != &out || rt.Stderr != &errBuf {
-		t.Error("Runtime writers are not the injected stdout/stderr")
-	}
-	if _, err := rt.Stdout.Write([]byte("out")); err != nil || out.String() != "out" {
-		t.Errorf("Stdout write = %q, %v", out.String(), err)
 	}
 	if _, err := rt.Stderr.Write([]byte("err")); err != nil || errBuf.String() != "err" {
 		t.Errorf("Stderr write = %q, %v", errBuf.String(), err)
@@ -121,7 +115,7 @@ func TestRuntimeResolversFollowPrecedence(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rt, err := newRuntime(core, nil, nil, mapGetenv(tc.env), nil)
+			rt, err := newRuntime(core, nil, mapGetenv(tc.env), nil)
 			if err != nil {
 				t.Fatalf("newRuntime: %v", err)
 			}
@@ -146,15 +140,12 @@ func TestRuntimeDefaults(t *testing.T) {
 	core := repoCore(t)
 	stateDir := filepath.Join(t.TempDir(), "state")
 	t.Setenv("CCMORPH_STATE_DIR", stateDir)
-	rt, err := NewRuntime(core, nil, nil)
+	rt, err := NewRuntime(core, nil)
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)
 	}
-	if rt.Stdout == nil || rt.Stderr == nil {
+	if rt.Stderr == nil {
 		t.Fatal("nil default writer")
-	}
-	if _, err := rt.Stdout.Write([]byte("discarded")); err != nil {
-		t.Errorf("discard stdout write: %v", err)
 	}
 	if _, err := rt.Stderr.Write([]byte("discarded")); err != nil {
 		t.Errorf("discard stderr write: %v", err)

@@ -198,13 +198,10 @@ func TestEnvProfileEnvAndResolveRoute(t *testing.T) {
 }
 
 func TestEnvAdapterEnvKeepsProxyStripsCredentials(t *testing.T) {
-	rt := &Runtime{
-		CorePath:  "/opt/ccmorph/libexec/ccmorph-core",
-		StateRoot: func() string { return "/tmp/state" },
-	}
+	rt := &Runtime{CorePath: "/opt/ccmorph/libexec/ccmorph-core"}
 	s := NewEnvSession(rt)
-	if s.CorePath != rt.CorePath || s.StateRoot != "/tmp/state" {
-		t.Fatalf("NewEnvSession = %+v", s)
+	if s.CorePath != rt.CorePath {
+		t.Fatalf("NewEnvSession CorePath = %q, want %q", s.CorePath, rt.CorePath)
 	}
 	s.Runner = func(context.Context, string, string, []string, []string) (CoreResult, error) {
 		return CoreResult{Stdout: "ANTHROPIC_API_KEY\nCLAUDE_CODE_OAUTH_TOKEN\n"}, nil

@@ -223,7 +223,7 @@ func (rt routerRuntime) pre(c Config, ev event) (object, error) {
 		return nil, nil
 	}
 	account := filepath.Base(os.Getenv("CLAUDE_CONFIG_DIR"))
-	bridge := filepath.Join(paths.ProfileRoot(), "profiles", ".rc-bridge")
+	bridge := agentproxy.BridgeDir(paths.ProfileRoot())
 	port, ok := util.LoopbackProxyPort()
 	r.home, r.homeModel = account, util.TranscriptModel(ev.Transcript)
 	r.mode.edge = ok && os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != ""

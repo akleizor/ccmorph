@@ -136,8 +136,8 @@ add-on) run it the same way, under that name. No zsh library ships: the tests so
 The repository and the installed copy under `~/.config/ccmorph` share one layout:
 `bin/ccmorph` (the command, a link to the core), `libexec/`
 (Go binaries `ccmorph-core` and `ccmorph-driver-agy`, built by `make shim` from `cmd/`);
-`ccmorph-core <cli|launch|adapter|translator|shim|settings-compose|quota|usage-export|util>`
-is the one binary every launch, install and zsh caller runs;
+`ccmorph-core` is the one binary every launch, install, daemon, Remote Control,
+and zsh caller runs (`cmd/ccmorph-core/main.go` owns its subcommand table);
 the CLI calls `ctxwindow/` directly for context discovery and resolution;
 `ccmorph-core shim` is the standalone stock shim, for a script that runs it directly.
 The install is recognized by its `libexec/`: the command finds it beside itself.
@@ -461,8 +461,8 @@ because the selected profile owns the endpoint and credential used for model
 discovery. Model discovery uses the same direct-first route resolution as launch,
 so profile and model selection do not diverge across process boundaries.
 
-The same flag applies to `set`, `get`, `context`, `inspect`, `use`, `login`,
-`cred`, `config`, `models`, `doctor`, `probe`, and `hop`. Existing default/report
+The same flag applies to `set`, `get`, `inspect`, `use`, `login`,
+`config`, `models`, `doctor`, and `hop`. Existing default/report
 semantics stay unchanged when the flag is absent; an omitted model/effort value
 opens its picker. `set` and `get` also offer their setting names when omitted.
 `rm` and `mv` remain explicit-target operations, never inferred from a menu.

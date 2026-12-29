@@ -20,7 +20,7 @@ const uiMargin = "  "
 const uiGap = 4
 
 type uiTheme struct {
-	bold, dim, reset, accent, focus, gray, red string
+	bold, reset, accent, focus, gray, red string
 	// footer is the one non-row line this invocation's picker prints under its
 	// rows, when the caller asked for one. It lives on the invocation's theme,
 	// never in a global renderer, so no other picker inherits it.
@@ -215,7 +215,8 @@ func (k *keys) seqTail(stop <-chan os.Signal) (tail string, done bool, s os.Sign
 	return string(b), false, nil
 }
 
-// native is _ccm_ui_native: an inline ↑/↓ menu on the terminal.
+// native shows an inline terminal menu navigated with the up and down arrow
+// keys.
 func (t uiTheme) native(prompt string, rows []string, display string) (string, int) {
 	if len(rows) == 0 {
 		uiErr(t, "no available choices")
@@ -496,7 +497,7 @@ func (t uiTheme) moreLine(arrow string, cut int) string {
 	return "\033[2K" + uiMargin + t.gray + arrow + " " + strconv.Itoa(cut) + " more" + t.reset
 }
 
-// receipt is _ccm_ui_receipt: Title › choice.
+// receipt prints the menu title and selected choice to standard error.
 func (t uiTheme) receipt(title, choice string) {
 	_, columns := TermSize()
 	fmt.Fprintln(os.Stderr, t.receiptLine(title, choice, columns))

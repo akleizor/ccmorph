@@ -110,7 +110,8 @@ func ttyUsable() bool {
 // no controlling terminal at all (#725).
 var pickerHasTerminal = func() bool { return isTTY(0) || ttyUsable() }
 
-// label is _ccm_ui_label: ROW is label[<TAB>description].
+// label renders the first display line of a row with a label and optional
+// tab-separated description.
 func (t uiTheme) label(row string, width int, focused bool, rowWidth int) string {
 	return t.rowLines(row, width, focused, rowWidth, rowWidth == 0)[0]
 }
@@ -135,7 +136,8 @@ func (t uiTheme) searchRows(rows []string, columns int) []string {
 	return rendered
 }
 
-// search is _ccm_ui_search: fzf when present, else the numbered list.
+// search uses fzf when available on a supported terminal and otherwise shows a
+// numbered list.
 func (t uiTheme) search(prompt string, rows []string) (string, int) {
 	if len(rows) == 0 {
 		uiErr(t, "no available choices")
@@ -385,9 +387,9 @@ func readLine(f *os.File) (string, bool) {
 	}
 }
 
-// readKeyLine is _ccm_ui_readline: Esc cancels at once, ^U/^W/DEL edit. A
-// cancel still returns what was typed, so the caller can erase the echoed
-// line; callers ignore the value when rc is not 0.
+// readKeyLine reads a line of input with Ctrl-U, Ctrl-W, and Delete editing.
+// Esc cancels immediately and returns the typed text so the caller can erase
+// the echo. A nonzero status means the text is not an answer.
 func readKeyLine(k *keys, sigs <-chan os.Signal, secret bool, w *os.File) (string, int) {
 	var value []byte
 	for {

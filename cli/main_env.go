@@ -95,8 +95,8 @@ func (l *claudeSyntax) isClaudeSubcommand(word string) bool {
 	return slices.Contains(claudeVerbs(l.claudeHelp()), word)
 }
 
-// hasClaudeSubcommand is _ccm_launch_has_claude_subcommand: does the first
-// positional, after stepping over each option's value, name a Claude Code command.
+// hasClaudeSubcommand skips options and their values and reports whether the
+// first positional argument names a Claude Code subcommand.
 func (l *claudeSyntax) hasClaudeSubcommand(args []string) bool {
 	var arity map[string]string
 	for i := 0; i < len(args); i++ {

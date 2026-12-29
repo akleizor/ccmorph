@@ -18,12 +18,12 @@ func RGB(hex string) string {
 	return fmt.Sprintf("\033[38;2;%d;%d;%dm", r, g, b)
 }
 
-// themeFor is _ccm_ui_theme for one stream.
+// themeFor selects terminal styles for the given file descriptor.
 func themeFor(fd int) uiTheme {
 	if !isTTY(fd) || os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
 		return uiTheme{}
 	}
-	return uiTheme{bold: "\033[1m", dim: "\033[2m", reset: "\033[0m", accent: RGB("d77757"),
+	return uiTheme{bold: "\033[1m", reset: "\033[0m", accent: RGB("d77757"),
 		focus: RGB("b1b9f9"), gray: RGB("999999"), red: RGB("ff6b80")}
 }
 
@@ -59,10 +59,8 @@ func noCntrl(s string) string {
 	}, s)
 }
 
-// Fit is _ccm_ui_fit: cut to width Cells with an ellipsis. The cut lands on a
-// whole word when one fits before the width (#369), so a row never ends in
-// half a word; a single long word still hard-cuts, and the space before the
-// ellipsis stays.
+// Fit truncates text to the given display width and appends an ellipsis.
+// When it can cut at a word boundary, it keeps a space before the ellipsis (#369).
 func Fit(s string, width int) string {
 	s = noCntrl(s)
 	if width < 1 {
@@ -124,7 +122,8 @@ func typedLines(echoed, columns int) int {
 	return (1+echoed)/columns + 1
 }
 
-// TermSize is _ccm_ui_size: rows, columns of stderr's terminal.
+// TermSize returns the row and column counts of the terminal attached to
+// standard error, or defaults.
 func TermSize() (int, int) {
 	if !isTTY(2) {
 		return 24, 32767

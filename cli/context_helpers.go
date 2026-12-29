@@ -29,8 +29,8 @@ func withheld() string {
 	return "0"
 }
 
-// projectionArgs is _ccm_projection_args: the launch's options, then a --strip
-// for every key the launch env sets.
+// projectionArgs copies the launch options and adds --strip for each key set in
+// the launch environment.
 func projectionArgs(opts, penv []string) []string {
 	out := append([]string{}, opts...)
 	for _, e := range penv {

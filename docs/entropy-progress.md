@@ -18,13 +18,23 @@ in [docs/adr/README.md](adr/README.md).
   - `cmd/ccmorph-core/runtime_guards_test.go`:
     `TestHTTPServersSetReadHeaderTimeout`, `TestNoLibraryOsExit`
   - `cmd/ccmorph-core/arch_guards_test.go`:
-    `TestLivenessProbeSingleOwner`, `TestFlockSingleOwner`, `TestClaudeHomeSingleOwner`,
-    `TestRootEnvVarsOwnedByPaths`, `TestNoTestOnlyExportedMethods`,
-    `TestSettingsFileNamesSingleOwner`, `TestWindowMarkerSingleOwner`,
-    `TestNoNonTestInit`, `TestNoEmptyProductionHookVars`, `TestShellQuoteSingleOwner`,
-    `TestArchLintGrantsAreMinimal`,
-    `TestNoExportedMutableHooks`, `TestHTTPServersHandleServeErrors`,
-    `TestHTTPServersUseBoundedShutdown`
+    `TestLivenessProbeSingleOwner`, `TestFlockSingleOwner`,
+    `TestNoPureForwardingWrappers`, `TestShellQuoteSingleOwner`,
+    `TestShellQuoteIdiomSingleOwner`, `TestConfParsingSingleOwner`,
+    `TestClaudeHomeSingleOwner`, `TestSettingsFileNamesSingleOwner`,
+    `TestWindowMarkerSingleOwner`, `TestNoNonTestInit`, `TestNoTestOnly`,
+    `TestNoEmptyProductionHookVars`, `TestArchLintPolicyIsLocked`,
+    `TestArchLintGrantsAreMinimal`, `TestTypedBuildMatrixCoversReleasePlatforms`,
+    `TestNoExportedMutableHooks`, `TestProtocolLiteralsSingleOwner`,
+    `TestHTTPTransportsUseExtraCAs`, `TestHTTPServersUseBoundedShutdown`,
+    `TestHTTPServersHandleServeErrors`, `TestRootEnvVarsOwnedByPaths`,
+    `TestNoTestOnlyProductionSymbols`
+  - `cmd/ccmorph-core/process_guards_test.go`:
+    `TestTermSignalsSingleOwner`, `TestBoundedCmdSingleOwner`,
+    `TestHardExitSingleOwner`, `TestIsolatedCommandsDrainGroup`,
+    `TestLeaseRoleUsesNamedConstants`
+  - `cmd/ccmorph-core/doc_guards_test.go`:
+    `TestDocCommentsMatchDeclaration`, `TestEntropyProgressListsAllCoreGuards`
   - `cmd/ccmorph-core/complexity_guard_test.go`:
     `TestNoFunctionExceedsComplexityOrLength`, `TestUtilPackageScopeBudget`,
     `TestCLIStructAndMethodLimits`, `TestNoStructExceedsFieldLimit`,

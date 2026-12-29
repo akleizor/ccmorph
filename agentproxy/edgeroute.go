@@ -61,6 +61,11 @@ func truncate(s string, n int) string {
 	return s
 }
 
+// BridgeDir returns the shared Remote Control bridge directory under stateRoot.
+func BridgeDir(stateRoot string) string {
+	return filepath.Join(stateRoot, "profiles", ".rc-bridge")
+}
+
 // ProcStarted is when the process at pid started, exactly enough that no later
 // process the OS gives the same number can share it, spelled as the Remote
 // Control add-on spells it ("darwin:<sec>.<usec>", "<boot id>:<ticks>").
@@ -422,7 +427,7 @@ func EdgeRouteTiers(bridge string, port int) (tiers, modelMap map[string]string,
 // serving or never started. A pending handoff (switch-<profile>.json) is not
 // proof either — no proxy has said it took one — and is never read here.
 func edgeHolds(bridge, word string, pid int, started string) bool {
-	b, err := paths.ReadRegularFile(filepath.Join(bridge, "held."+strconv.Itoa(pid)+".json"))
+	b, err := paths.ReadRegularFile(HeldPath(bridge, pid))
 	if err != nil {
 		return false
 	}

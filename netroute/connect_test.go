@@ -167,7 +167,7 @@ func TestDialConnectRefusal(t *testing.T) {
 		t.Fatal("received a connection despite proxy refusal")
 	}
 	var refusal *ConnectError
-	if !errors.As(err, &refusal) || refusal.StatusCode != http.StatusProxyAuthRequired || refusal.Status != "407 Proxy Authentication Required" {
+	if !errors.As(err, &refusal) || refusal.StatusCode != http.StatusProxyAuthRequired {
 		t.Fatalf("refusal = %v, want typed 407", err)
 	}
 }

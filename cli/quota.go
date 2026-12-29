@@ -317,7 +317,8 @@ func (flow *contextProjector) quotaInputWith(names []string, loaded []confMemo) 
 	return in.String()
 }
 
-// authDirQuiet is `_ccm_provider_auth_dir 2>/dev/null`: no symlinked root or dir.
+// authDirQuiet returns the profile's auth directory without printing errors.
+// It rejects symlinks at the auth root or the profile directory.
 func (flow *contextProjector) authDirQuiet(name string) (string, bool) {
 	root := filepath.Join(flow.env.dir, "auth")
 	dir := filepath.Join(root, name)

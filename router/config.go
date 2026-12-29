@@ -212,7 +212,7 @@ func edgeTiersFor(name string, r Request, mapping map[string]string) (map[string
 	if !r.mode.edge {
 		return nil, mapping
 	}
-	bridge := filepath.Join(paths.ProfileRoot(), "profiles", ".rc-bridge")
+	bridge := agentproxy.BridgeDir(paths.ProfileRoot())
 	port, _ := util.LoopbackProxyPort()
 	if name == agentproxy.EdgeRoute(bridge, port) {
 		if t, mm, ok := agentproxy.EdgeRouteTiers(bridge, port); ok {

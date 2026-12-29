@@ -220,7 +220,7 @@ func (flow *profileStore) active() string {
 	return name
 }
 
-// accountModel is _ccm_account_model: the profile's saved model, never written.
+// accountModel reads the profile's saved model without changing it.
 func (flow *profileStore) accountModel(name string) string {
 	v, rc := flow.configStoreQ("get", name, "model")
 	if rc != 0 || strings.ContainsAny(v, "\n\r") {
@@ -516,7 +516,8 @@ func (flow *verbCLI) prepareWithSignals(name, cmd string) (bool, syscall.Signal)
 	return ok, syscall.Signal(got.Load())
 }
 
-// atomicWrite is _ccm_atomic_write_unlocked: a 0600 temp beside the target, renamed over it.
+// atomicWrite replaces the target by renaming a 0600 temporary file from the
+// same directory.
 func atomicWrite(path, content string) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {

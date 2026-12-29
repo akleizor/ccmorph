@@ -39,12 +39,12 @@ const (
 	startupPoll        = 100 * time.Millisecond
 )
 
-func nativeRuntime(coreVersion string, stdout, stderr io.Writer) (*Runtime, error) {
+func nativeRuntime(coreVersion string, stderr io.Writer) (*Runtime, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
-	rt, err := NewRuntime(exe, stdout, stderr)
+	rt, err := NewRuntime(exe, stderr)
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +102,7 @@ func Main(argv []string, coreVersion string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return rcArgError(err, stdout, stderr)
 	}
-	rt, err := nativeRuntime(coreVersion, stdout, stderr)
+	rt, err := nativeRuntime(coreVersion, stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "ccmorph-rc:", err)
 		return RefusalExitCode
@@ -847,7 +847,7 @@ func (s *launcherSession) overtaken(path, word string) error {
 }
 
 func (s *launcherSession) heldID(target string, owner int, started string) string {
-	held, err := ReadStateRecord[HeldRecord](filepath.Join(s.bridge, fmt.Sprintf("held.%d.json", owner)))
+	held, err := ReadStateRecord[HeldRecord](agentproxy.HeldPath(s.bridge, owner))
 	if err != nil || held.Edge.Value != owner || held.EdgeStarted.Value != started {
 		return ""
 	}

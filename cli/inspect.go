@@ -13,7 +13,8 @@ import (
 	"github.com/akleizor/ccmorph/util/bridge"
 )
 
-// grid is _ccm_grid: a label column of width w, wrapping a long label onto its own line.
+// grid prints a label and value in columns, putting labels wider than w on
+// their own line.
 func grid(w int, label, value string) {
 	if len(label) > w {
 		fmt.Printf("  %s\n  %-*s %s\n", label, w, "", value)
@@ -206,7 +207,8 @@ func (p inspectPrinter) printLaunch(model string, f map[string]string) {
 	}
 }
 
-// effectivePct is _ccm_effective_compaction_percent.
+// effectivePct reads the profile's compaction percentage or falls back to the
+// launch environment.
 func (flow *verbCLI) effectivePct(name, conf string) (string, bool) {
 	if v, ok := ops.EffectivePct(conf, flow.env.settingsSources(name)); ok {
 		return v, true

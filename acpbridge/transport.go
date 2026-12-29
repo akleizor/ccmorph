@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -184,7 +183,6 @@ func (b *tailBuffer) String() string {
 }
 
 type acpProc struct {
-	cmd           *exec.Cmd
 	pgid          int
 	stdin, stdout *os.File
 	stderr        *tailBuffer
@@ -255,7 +253,7 @@ func startACPClient(ctx context.Context, backend Backend, binary, workDir string
 
 	c := &acpClient{
 		proc: acpProc{
-			cmd: cmd, pgid: cmd.Process.Pid, stdin: stdinW, stdout: stdoutR, stderr: stderr,
+			pgid: cmd.Process.Pid, stdin: stdinW, stdout: stdoutR, stderr: stderr,
 		},
 		nextID: 1, pending: make(map[int]chan acpRPCResult), queues: make(map[string]*eventQueue),
 		effortClamp: make(map[string]string), modelEfforts: make(map[string][]string),

@@ -2568,7 +2568,7 @@ func TestProbeVerdictSortsEveryStatusIntoItsVerdict(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		code string
-		want probeStatus
+		want ops.ProbeStatus
 	}{
 		{"200", probeAccepted},
 		{"204", probeAccepted},
@@ -2577,11 +2577,11 @@ func TestProbeVerdictSortsEveryStatusIntoItsVerdict(t *testing.T) {
 		{"403", probeRejected},
 		{"000", probeSilent},
 		{"", probeSilent},
-		{"302", probeOther},
-		{"500", probeOther},
-		{"503", probeOther},
-		{"20", probeOther},
-		{"2000", probeOther},
+		{"302", ops.ProbeOther},
+		{"500", ops.ProbeOther},
+		{"503", ops.ProbeOther},
+		{"20", ops.ProbeOther},
+		{"2000", ops.ProbeOther},
 	} {
 		if got := ops.ProbeVerdict(tc.code); got != tc.want {
 			t.Errorf("ops.ProbeVerdict(%q) = %d, want %d", tc.code, got, tc.want)

@@ -8,11 +8,10 @@ import (
 
 // Runtime is the per-invocation dependency surface for the optional RC
 // extension. One Runtime is built per RC invocation: it snapshots the logical
-// install path and state/config/edges/logs roots, and carries the output
-// writers and clock RC code uses instead of process globals. The package has
+// install path and state/config/edges/logs roots, and carries the stderr
+// writer and clock RC code uses instead of process globals. The package has
 // no init or mutable package state, so ordinary ccmorph commands are unaffected.
 type Runtime struct {
-	Stdout io.Writer
 	Stderr io.Writer
 	Now    func() time.Time
 
@@ -26,19 +25,16 @@ type Runtime struct {
 }
 
 // NewRuntime builds a Runtime for executable from the process environment,
-// writing to stdout and stderr and reading the wall clock from time.Now.
-func NewRuntime(executable string, stdout, stderr io.Writer) (*Runtime, error) {
-	return newRuntime(executable, stdout, stderr, os.Getenv, time.Now)
+// writing to stderr and reading the wall clock from time.Now.
+func NewRuntime(executable string, stderr io.Writer) (*Runtime, error) {
+	return newRuntime(executable, stderr, os.Getenv, time.Now)
 }
 
-// newRuntime is the injection seam used by NewRuntime and tests. Nil writers
-// become io.Discard, nil getenv becomes os.Getenv and nil now becomes
+// newRuntime is the injection seam used by NewRuntime and tests. Nil stderr
+// becomes io.Discard, nil getenv becomes os.Getenv and nil now becomes
 // time.Now. Path resolvers are captured at construction so later environment
 // changes do not move an in-flight invocation.
-func newRuntime(executable string, stdout, stderr io.Writer, getenv func(string) string, now func() time.Time) (*Runtime, error) {
-	if stdout == nil {
-		stdout = io.Discard
-	}
+func newRuntime(executable string, stderr io.Writer, getenv func(string) string, now func() time.Time) (*Runtime, error) {
 	if stderr == nil {
 		stderr = io.Discard
 	}
@@ -61,7 +57,6 @@ func newRuntime(executable string, stdout, stderr io.Writer, getenv func(string)
 	edgesRoot := state.Edges
 	logRoot := state.Logs
 	return &Runtime{
-		Stdout: stdout,
 		Stderr: stderr,
 		Now:    now,
 

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/agentproxy"
 )
 
 func verbsExtraLauncher(t *testing.T) *launcher {
@@ -147,7 +147,7 @@ func TestSlashPromptLocalAnswers(t *testing.T) {
 
 func TestDoctorRCComparesPublishedTiersAndTurns(t *testing.T) {
 	pid := os.Getpid()
-	started, ok := proc.StartToken(pid)
+	started, ok := agentproxy.ProcStarted(pid)
 	if !ok {
 		t.Fatal("cannot identify the test process")
 	}
@@ -160,7 +160,7 @@ func TestDoctorRCComparesPublishedTiersAndTurns(t *testing.T) {
 		{name: "different route", hosted: `{"routes":["other"]}`},
 		{name: "stale supervisor", hosted: fmt.Sprintf(`{"routes":["work"],"supervisor":{"pid":%d,"started":"stale"}}`, pid), want: []string{"not hosted", "which is not running"}},
 		{name: "sibling edge ignored", hosted: `{"routes":["work"]}`, edge: `{"route":"other","tiers":{}}`, want: []string{"no edge record to compare"}},
-		{name: "matched with native tier and window marker", hosted: fmt.Sprintf(`{"routes":["work"],"supervisor":{"pid":%d,"started":%q}}`, pid, "darwin:"+started), edge: fmt.Sprintf(`{"route":"work","pid":%d,"tiers":{"opus":"current[1m]","sonnet":"right","bad":42}}`, pid), want: []string{"all 3 session turns", "the edge pins the tiers this profile maps"}},
+		{name: "matched with native tier and window marker", hosted: fmt.Sprintf(`{"routes":["work"],"supervisor":{"pid":%d,"started":%q}}`, pid, started), edge: fmt.Sprintf(`{"route":"work","pid":%d,"tiers":{"opus":"current[1m]","sonnet":"right","bad":42}}`, pid), want: []string{"all 3 session turns", "the edge pins the tiers this profile maps"}},
 		{name: "wrong missing and extra tiers", hosted: `{"routes":["work"],"overrides":{"opus":"override","bad":"ignored"}}`, edge: fmt.Sprintf(`{"pid":%d,"tiers":{"opus":"old","haiku":"extra"}}`, pid), misses: 1, want: []string{"1 of 3 session turns", "last: route mismatch", "pins opus=old; this profile maps opus=override", "pins no sonnet model", "pins haiku=extra", "restart the supervisor"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -469,7 +469,9 @@ func TestMainEnvClaudeSubcommandScan(t *testing.T) {
 		{[]string{"--model", "doctor", "mcp"}, true}, {[]string{"--model=fixture", "mcp"}, true},
 		{[]string{"--debug", "scope", "mcp"}, true}, {[]string{"--debug", "--model=x", "mcp"}, true},
 		{[]string{"--", "mcp"}, false}, {[]string{"--print=prompt", "mcp"}, false},
-		{[]string{"--unknown", "mcp"}, false}, {[]string{"doctor"}, true}, {[]string{"list"}, false}, {[]string{"--debug"}, false},
+		{[]string{"--unknown", "mcp"}, false}, {[]string{"--debug"}, false},
+		// Shared Claude subcommands (doctor) pass through under `run`; ccmorph-only verbs (list) do not.
+		{[]string{"doctor"}, true}, {[]string{"list"}, false},
 	} {
 		if got := l.hasClaudeSubcommand(tc.args); got != tc.want {
 			t.Errorf("scan %q = %v, want %v", tc.args, got, tc.want)

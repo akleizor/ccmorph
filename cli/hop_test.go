@@ -246,7 +246,7 @@ func TestHopGatewayWaitsForTheDestinationsOwnAnswer(t *testing.T) {
 		{"a proxy that refuses", ops.GatewayVerdict{Code: 407}, false,
 			[]string{"not switching to 'gwto': the proxy in front of the endpoint refused the request (HTTP 407)"}, true, false},
 		{"an endpoint that never answers", ops.GatewayVerdict{Why: "no answer from 10.0.0.5 port 8080 after 1 second " +
-			ops.PrivateNetworkAdvice, Waited: true}, false,
+			ops.PrivateNetworkAdvice}, false,
 			[]string{"not switching to 'gwto': could not reach 'http://10.0.0.5:8080' — no answer from 10.0.0.5 port 8080",
 				"  This session keeps running.", "  Check the route: ccmorph doctor gwto"}, false, true},
 		{"an answer that never started", ops.GatewayVerdict{}, false,
@@ -260,7 +260,7 @@ func TestHopGatewayWaitsForTheDestinationsOwnAnswer(t *testing.T) {
 			asked := 0
 			reachGatewayStatus = func(base, key, via string, strip []string, prog func()) ops.GatewayVerdict {
 				asked++
-				if c.answer.Waited {
+				if !c.silent {
 					prog() // the way a route still thinking does, once, inside the bound
 				}
 				return c.answer

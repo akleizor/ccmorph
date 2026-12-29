@@ -68,10 +68,12 @@ func jsonLast(args []string) (out []string, moved bool) {
 	return []string{name, "--json"}, true
 }
 
-// promptDefault is _ccm_prompt_default: keep the current value by default, and
-// allow a custom model id when the catalogue is unavailable. Nothing saved
-// shows as the none it keeps with the words for what that means at launch.
-// kept is true when the answer keeps current (Enter, or the menu's keep) (#862).
+// promptDefault asks for a default value, with the current value as the default
+// answer.
+// It accepts a custom model ID when the catalogue is unavailable and explains
+// what happens at launch if no value is saved.
+// The kept result reports whether Enter or the menu's keep option kept the
+// current value (#862).
 func (flow *configFlow) promptDefault(slot, name, current, typ, base string, preview []string) (value string, kept, ok bool) {
 	shown := current
 	if shown == "" {

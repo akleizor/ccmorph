@@ -34,9 +34,10 @@ func afterDashDash(args []string) []string {
 	return args
 }
 
-// keepHistory is _ccm_keep_history: regular files move into native history; a
-// native link to the same file (or a dangling one) gives way, and a linked
-// parent dir becomes a real one first (#466). False while any file stayed.
+// keepHistory moves regular files into native history, replacing links that
+// point to the same file or are dangling.
+// It replaces a linked parent directory with a real directory first (#466) and
+// returns false if any file could not be moved.
 func keepHistory(from, to string) bool {
 	dirs, files := listHistoryEntries(from)
 	for _, f := range dirs {

@@ -3676,20 +3676,124 @@ func bad(lookup func(string) (string, error), env map[string]string, dyn string)
 `, scanRawRootEnvReads, 7, 11, 13, 14, 15, 16, 17, 19, 20, 21, 23)
 }
 
-func scanUnusedExportedMethods(pkgs []typedBuildPkg) []string {
-	used := map[*types.Func]bool{}
+func markStructFields(used map[types.Object]bool, t types.Type) {
+	if t == nil {
+		return
+	}
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = ptr.Elem()
+	}
+	if sl, ok := t.(*types.Slice); ok {
+		t = sl.Elem()
+	}
+	st, ok := t.Underlying().(*types.Struct)
+	if !ok {
+		return
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		used[st.Field(i).Origin()] = true
+	}
+}
+
+func collectProductionUses(pkgs []typedBuildPkg) map[types.Object]bool {
+	used := map[types.Object]bool{}
+	mark := func(obj types.Object) {
+		if obj == nil {
+			return
+		}
+		if fn, ok := obj.(*types.Func); ok {
+			used[fn.Origin()] = true
+			return
+		}
+		if v, ok := obj.(*types.Var); ok {
+			used[v.Origin()] = true
+			return
+		}
+		used[obj] = true
+	}
 	for _, p := range pkgs {
-		for _, obj := range p.info.Uses {
-			if fn, ok := obj.(*types.Func); ok {
-				used[fn.Origin()] = true
+		writeOnly := map[*ast.Ident]bool{}
+		for _, f := range p.files {
+			ast.Inspect(f, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.KeyValueExpr:
+					if id, ok := node.Key.(*ast.Ident); ok {
+						if v, ok := p.info.Uses[id].(*types.Var); ok && v.IsField() {
+							writeOnly[id] = true
+						}
+					}
+				case *ast.AssignStmt:
+					if node.Tok == token.ASSIGN {
+						for _, lhs := range node.Lhs {
+							if sel, ok := lhs.(*ast.SelectorExpr); ok {
+								writeOnly[sel.Sel] = true
+							}
+						}
+					}
+				case *ast.BinaryExpr:
+					if node.Op == token.EQL || node.Op == token.NEQ {
+						markStructFields(used, p.info.TypeOf(node.X))
+						markStructFields(used, p.info.TypeOf(node.Y))
+					}
+				case *ast.CallExpr:
+					// Whole-struct reads via unsafe.Pointer(&s) (C syscall layouts),
+					// slices.Equal, or reflect.DeepEqual read every field of the struct.
+					if t := p.info.TypeOf(node); t != nil && t.String() == "unsafe.Pointer" && len(node.Args) == 1 {
+						markStructFields(used, p.info.TypeOf(node.Args[0]))
+					}
+					fun := node.Fun
+					if ix, ok := fun.(*ast.IndexExpr); ok {
+						fun = ix.X
+					} else if ix, ok := fun.(*ast.IndexListExpr); ok {
+						fun = ix.X
+					}
+					if sel, ok := fun.(*ast.SelectorExpr); ok {
+						if fn, ok := p.info.Uses[sel.Sel].(*types.Func); ok && fn.Pkg() != nil {
+							path, name := fn.Pkg().Path(), fn.Name()
+							if (path == "slices" && name == "Equal") || (path == "reflect" && name == "DeepEqual") {
+								for _, arg := range node.Args {
+									markStructFields(used, p.info.TypeOf(arg))
+								}
+							}
+						}
+					}
+				}
+				return true
+			})
+		}
+		// Struct types used as map keys have every field read by hashing/equality.
+		for _, tv := range p.info.Types {
+			if m, ok := tv.Type.Underlying().(*types.Map); ok {
+				markStructFields(used, m.Key())
 			}
 		}
-		for _, sel := range p.info.Selections {
-			if fn, ok := sel.Obj().(*types.Func); ok {
-				used[fn.Origin()] = true
+		for id, obj := range p.info.Uses {
+			if writeOnly[id] {
+				continue
 			}
+			mark(obj)
+		}
+		for expr, sel := range p.info.Selections {
+			if writeOnly[expr.Sel] {
+				continue
+			}
+			mark(sel.Obj())
 		}
 	}
+	return used
+}
+
+func structHasSerializationTag(st *types.Struct) bool {
+	for i := 0; i < st.NumFields(); i++ {
+		if tag := st.Tag(i); strings.Contains(tag, "json:") || strings.Contains(tag, "yaml:") {
+			return true
+		}
+	}
+	return false
+}
+
+func scanUnusedProductionSymbols(pkgs []typedBuildPkg) []string {
+	used := collectProductionUses(pkgs)
 	ifaces := forwardingInterfaces(pkgs)
 	satisfiesIface := func(fn *types.Func) bool {
 		switch fn.Name() {
@@ -3711,39 +3815,91 @@ func scanUnusedExportedMethods(pkgs []typedBuildPkg) []string {
 		}
 		for _, f := range p.files {
 			for _, decl := range f.Decls {
-				fd, ok := decl.(*ast.FuncDecl)
-				if !ok || fd.Recv == nil || !ast.IsExported(fd.Name.Name) {
-					continue
+				switch d := decl.(type) {
+				case *ast.FuncDecl:
+					if d.Recv == nil || !ast.IsExported(d.Name.Name) {
+						continue
+					}
+					if fn, ok := p.info.Defs[d.Name].(*types.Func); ok && !used[fn.Origin()] && !satisfiesIface(fn) {
+						findings = append(findings, p.fset.PositionFor(d.Name.Pos(), false).String())
+					}
+				case *ast.GenDecl:
+					for _, spec := range d.Specs {
+						switch s := spec.(type) {
+						case *ast.ValueSpec:
+							for _, id := range s.Names {
+								if id.Name == "_" {
+									continue
+								}
+								if obj := p.info.Defs[id]; obj != nil && !used[obj] {
+									findings = append(findings, p.fset.PositionFor(id.Pos(), false).String())
+								}
+							}
+						case *ast.TypeSpec:
+							if obj := p.info.Defs[s.Name]; obj != nil && !used[obj] {
+								findings = append(findings, p.fset.PositionFor(s.Name.Pos(), false).String())
+								continue
+							}
+							stAST, ok := s.Type.(*ast.StructType)
+							if !ok {
+								continue
+							}
+							st, ok := p.info.TypeOf(stAST).(*types.Struct)
+							if !ok || structHasSerializationTag(st) {
+								continue
+							}
+							for _, field := range stAST.Fields.List {
+								for _, id := range field.Names {
+									if id.Name == "_" {
+										continue
+									}
+									if v, ok := p.info.Defs[id].(*types.Var); ok && !used[v.Origin()] {
+										findings = append(findings, p.fset.PositionFor(id.Pos(), false).String())
+									}
+								}
+							}
+						}
+					}
 				}
-				fn, ok := p.info.Defs[fd.Name].(*types.Func)
-				if !ok || used[fn] || satisfiesIface(fn) {
-					continue
-				}
-				findings = append(findings, p.fset.PositionFor(fd.Name.Pos(), false).String())
 			}
 		}
 	}
 	return findings
 }
 
-func TestNoTestOnlyExportedMethods(t *testing.T) {
+func TestNoTestOnlyProductionSymbols(t *testing.T) {
 	t.Parallel()
 	builds, err := loadTypedBuilds(repoRoot(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, b := range builds {
-		for _, finding := range scanUnusedExportedMethods(b.pkgs) {
-			t.Errorf("%s: exported method has no production caller: %s", b.label(), finding)
+		for _, finding := range scanUnusedProductionSymbols(b.pkgs) {
+			t.Errorf("%s: production symbol has no production reader: %s", b.label(), finding)
 		}
 	}
-	assertGuardFixture(t, "other/methods.go", `package sample
-type S struct{}
+	assertGuardFixture(t, "other/symbols.go", `package sample
+const UsedConst = 1
+const DeadConst = 2
+type DeadType int
+type S struct {
+	UsedField      int
+	WriteOnlyField int
+}
+type Wire struct {
+	Serialized int `+"`json:\"serialized\"`"+`
+}
 func (S) Used() {}
 func (S) Error() string { return "" }
 func (S) DeadMethod() {}
-func entry() { S{}.Used() }
+func entry() {
+	s := S{UsedField: UsedConst, WriteOnlyField: 1}
+	s.WriteOnlyField = 2
+	_ = s.UsedField
+	s.Used()
+	_ = Wire{}
+}
 `, func(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
-		return scanUnusedExportedMethods([]typedBuildPkg{{fset: fset, files: files, pkg: pkg, info: info}})
-	}, 5)
+		return scanUnusedProductionSymbols([]typedBuildPkg{{fset: fset, files: files, pkg: pkg, info: info}})
+	}, 3, 4, 7, 14)
 }

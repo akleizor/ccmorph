@@ -164,8 +164,8 @@ func (e *DiagnosticError) WriteTo(w io.Writer) (int64, error) {
 }
 
 // LauncherArgs is the parsed ccmorph-rc command line. RouteSet, SessionSet,
-// UnswitchSet and AccountSet distinguish an omitted option from an
-// explicitly empty spelling such as --session=, matching Python argparse.
+// UnswitchSet, and AccountSet distinguish omitted arguments from explicitly
+// empty values, which validation rejects.
 // Passthrough holds the arguments after the first "--" verbatim.
 type LauncherArgs struct {
 	Route       string
@@ -318,10 +318,16 @@ func (a *LauncherArgs) applyOption(name, value string) {
 }
 
 func (a *LauncherArgs) validate() error {
-	if a.unswitch.Unswitch != "" {
+	if a.SessionSet && a.Session == "" {
+		return &UsageError{Program: ProgramLauncher, Message: "--session requires a session id"}
+	}
+	if a.AccountSet && a.Account == "" {
+		return &UsageError{Program: ProgramLauncher, Message: "--as requires an account profile"}
+	}
+	if a.unswitch.UnswitchSet {
 		return ValidateSessionID(a.unswitch.Unswitch)
 	}
-	if !a.RouteSet {
+	if !a.RouteSet || a.Route == "" {
 		return &UsageError{Program: ProgramLauncher, Message: "the route profile is required"}
 	}
 	if a.Session != "" && !a.Switch {
@@ -336,9 +342,8 @@ func (a *LauncherArgs) validate() error {
 
 // ParseLauncherArgs parses argv with the exact ccmorph-rc grammar, splitting
 // at the first "--" before parsing so trailing arguments pass through
-// untouched. It performs argparse's validation and the launcher's post-parse
-// ordering: a non-empty --unswitch is validated and returned before any route,
-// session or rehand check and requires no launch prerequisites. Help is
+// untouched. After rejecting empty --session and --as values, it validates a
+// supplied --unswitch independently of route and switch prerequisites. Help is
 // returned as *HelpRequested; usage refusals are *UsageError and an invalid
 // --unswitch id is a *DiagnosticError.
 func ParseLauncherArgs(argv []string) (LauncherArgs, error) {
@@ -529,18 +534,6 @@ func ParseTierOverrides(items []string) map[string]string {
 	return out
 }
 
-func (a *HostsArgs) setConfig(value string) error {
-	if value == "" {
-		return &UsageError{Program: ProgramHosts, Message: "argument --config: requires a path"}
-	}
-	if strings.HasPrefix(value, "-") {
-		return &UsageError{Program: ProgramHosts,
-			Message: fmt.Sprintf("argument --config: %s is a flag, not a path", value)}
-	}
-	a.Config, a.ConfigSet = value, true
-	return nil
-}
-
 // ParseHostsArgs accepts --config PATH (attached or separate) and -h/--help.
 // It rejects unrecognized arguments and validates the path as it is parsed.
 func ParseHostsArgs(argv []string) (HostsArgs, error) {
@@ -563,8 +556,13 @@ func ParseHostsArgs(argv []string) (HostsArgs, error) {
 				continue
 			}
 			i = nextIdx
-			if err := args.setConfig(value); err != nil {
-				return HostsArgs{}, err
+			args.Config, args.ConfigSet = value, true
+			if args.ConfigSet && args.Config == "" {
+				return HostsArgs{}, &UsageError{Program: ProgramHosts, Message: "--config requires a file path"}
+			}
+			if strings.HasPrefix(value, "-") {
+				return HostsArgs{}, &UsageError{Program: ProgramHosts,
+					Message: fmt.Sprintf("argument --config: %s is a flag, not a path", value)}
 			}
 			continue
 		}

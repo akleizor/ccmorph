@@ -154,7 +154,7 @@ func TestNestedBridgeLaunch(t *testing.T) {
 
 func nestedEnvSession(t *testing.T, binary string, base map[string]string) *EnvSession {
 	t.Helper()
-	rt, err := newRuntime(binary, nil, nil, func(k string) string { return base[k] }, nil)
+	rt, err := newRuntime(binary, nil, func(k string) string { return base[k] }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

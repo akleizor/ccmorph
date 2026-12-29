@@ -48,7 +48,8 @@ func (flow *adapterSession) listed(base, key string) string {
 // exercise other probes against unrouted addresses do not wait 8 s on it.
 var launchListing = ops.LaunchListing
 
-// listing is _ccm_models_listing: one /v1/models answer per (base, key) per run.
+// listing fetches /v1/models and caches the response by endpoint and key for
+// the run.
 func (flow *adapterSession) listing(base, key string) (string, bool) {
 	if base == "" || key == "" {
 		return "", false
@@ -382,8 +383,8 @@ func prelaunchCommand(ctx, parent context.Context, exe, cwd, configDir string, g
 	return cmd
 }
 
-// foldSettings is _ccm_fold_settings: fold Claude Code's own writes to the
-// generated settings back into the profile layer.
+// foldSettings saves Claude Code's changes to the generated settings back into
+// the profile layer.
 // It reports whether a fold ran: only when settings.json differs from the bytes
 // the last projection saved (content, not timestamps; a missing copy folds).
 func (s profileSetup) foldSettings(name string) bool {

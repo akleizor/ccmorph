@@ -338,7 +338,7 @@ func (h *agentHop) originRefresher(l *adapterSession, name string, initial *url.
 		next := *cur
 		next.Scheme = "http"
 		next.Host = "127.0.0.1:" + newLease.Port
-		l.replaceAdapter(newLease, newLease.PID, newLease.Port).Close()
+		l.replaceAdapter(newLease).Close()
 		cur = &next
 		if len(h.origin.bashEnvBase) > 0 {
 			h.origin.bashEnvBase = wire.WithEnvVar(h.origin.bashEnvBase, "ANTHROPIC_BASE_URL", next.String())

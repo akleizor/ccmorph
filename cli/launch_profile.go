@@ -139,10 +139,10 @@ func (l *profileStore) readActiveSpelling() (string, bool, error) {
 	return name, found, nil
 }
 
-// readActive is _ccm_read_active: the default profile, "" when none is set.
-// It validates the stored spelling only — a name that is valid but matches no
-// conf is still the stored default, as rm and mv need while they clear or move
-// it — and takes no existence requirement, as its diagnostic callers need.
+// readActive returns the stored default profile name, or an empty string if
+// none is set.
+// It validates the name without requiring a matching config file, so rm, mv,
+// and diagnostics can still use a stale default.
 func (l *profileStore) readActive() (string, bool) {
 	name, _, err := l.readActiveSpelling()
 	if err != nil {
@@ -168,8 +168,8 @@ func (l *profileStore) resolveDefault() (string, error) {
 	return name, nil
 }
 
-// readRaw is _ccm_read: the profile's fields, or false after the refusal has
-// been printed.
+// readRaw loads the profile fields and prints an error before returning false
+// if the profile cannot be read.
 func (l *profileStore) readRaw(name string) (map[string]string, bool) {
 	f, err := l.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
 	if err != nil {
@@ -179,7 +179,7 @@ func (l *profileStore) readRaw(name string) (map[string]string, bool) {
 	return f, true
 }
 
-// readQuiet is `_ccm_read 2>/dev/null`.
+// readQuiet loads the profile fields without printing diagnostics.
 func (l *profileStore) readQuiet(name string) (map[string]string, bool) {
 	f, err := l.readProfile(name, func(string) {})
 	return f, err == nil
@@ -238,7 +238,7 @@ func (l *profileStore) writeConf(name, content string) error {
 	return err
 }
 
-// read is _ccm_read + _ccm_validate_loaded.
+// read loads and validates a profile, printing an error if either step fails.
 func (l *profileStore) read(name string) (map[string]string, bool) {
 	fields, ok := l.readRaw(name)
 	if !ok {
@@ -259,7 +259,8 @@ func (l *runtimeEnv) canonical() string {
 	return filepath.Join(paths.ClaudeHome(), settingscompose.GeneratedFile)
 }
 
-// settingsSources is _ccm_settings_sources: canon, policy when present, profile layer.
+// settingsSources returns the canonical settings, optional policy, and profile
+// layer in that order.
 func (l *runtimeEnv) settingsSources(name string) []string {
 	s := []string{l.canonical()}
 	if p := filepath.Join(l.profileDirs, name, settingscompose.PolicyFile); paths.Exists(p) {

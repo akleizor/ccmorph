@@ -115,7 +115,7 @@ func TestEdgeSwitchedProfile429FallsBackToRouteAndRecoversAfterCooldown(t *testi
 	}
 
 	// Verify served.<pid>.json recorded zero misses (quota fallback is intentional, not a broken handoff).
-	rig.e.served.load(servedPath(rig.e.bridge(), rig.e.Parent), rig.e.ParentStarted)
+	rig.e.served.load(ServedPath(rig.e.bridge(), rig.e.Parent), rig.e.ParentStarted)
 	if rig.e.served.turns != 3 || rig.e.served.misses != 0 {
 		t.Fatalf("served = turns:%d misses:%d, want turns=3 misses=0", rig.e.served.turns, rig.e.served.misses)
 	}
@@ -403,7 +403,7 @@ func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
 	rig.expect(t, rig.route, "t5 straight to route")
 
 	// Zero misses recorded across all 5 turns.
-	rig.e.served.load(servedPath(rig.e.bridge(), rig.e.Parent), rig.e.ParentStarted)
+	rig.e.served.load(ServedPath(rig.e.bridge(), rig.e.Parent), rig.e.ParentStarted)
 	if rig.e.served.turns != 5 || rig.e.served.misses != 0 {
 		t.Fatalf("served = turns:%d misses:%d, want turns=5 misses=0", rig.e.served.turns, rig.e.served.misses)
 	}

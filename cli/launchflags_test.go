@@ -36,11 +36,11 @@ func TestLaunchFlags(t *testing.T) {
 		// #356: a typed effort is the person's own decision; a bare --effort stays
 		// on the argv for Claude Code to judge, and a flag-shaped token is its
 		// value (#334), never an option.
-		{false, []string{"--effort", "xhigh"}, launchFlags{Effort: "xhigh", UserEffort: true, model: launchModelFlags{AskMissing: true}}},
-		{false, []string{"--effort=low"}, launchFlags{Effort: "low", UserEffort: true, model: launchModelFlags{AskMissing: true}}},
+		{false, []string{"--effort", "xhigh"}, launchFlags{UserEffort: true, model: launchModelFlags{AskMissing: true}}},
+		{false, []string{"--effort=low"}, launchFlags{UserEffort: true, model: launchModelFlags{AskMissing: true}}},
 		{false, []string{"--effort"}, launchFlags{UserEffort: true, model: launchModelFlags{AskMissing: true}}},
 		{false, []string{"--effort="}, launchFlags{UserEffort: true, model: launchModelFlags{AskMissing: true}}},
-		{false, []string{"--effort", "--continue"}, launchFlags{Effort: "--continue", UserEffort: true, model: launchModelFlags{AskMissing: true}}},
+		{false, []string{"--effort", "--continue"}, launchFlags{UserEffort: true, model: launchModelFlags{AskMissing: true}}},
 		// #334: a value that looks like a flag is the option's value, not a resume.
 		{false, []string{"--system-prompt", "--continue"}, launchFlags{model: launchModelFlags{AskMissing: true}}},
 		{false, []string{"-p", "hi", "--dangerously-skip-permissions"}, launchFlags{UserPermission: true, Relay: []string{"--dangerously-skip-permissions"}}},

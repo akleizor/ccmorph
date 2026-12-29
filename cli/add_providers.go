@@ -33,7 +33,8 @@ func addProvidersIn(dir string) ([]string, bool) {
 	return out, ok
 }
 
-// providerList is _ccm_provider_list: the -<name>-login flags cliproxyapi offers.
+// providerList discovers providers from the -<name>-login flags that
+// cliproxyapi offers.
 func providerList() ([]string, bool) {
 	bin, err := exec.LookPath("cliproxyapi")
 	if err != nil {

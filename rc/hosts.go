@@ -37,7 +37,7 @@ func HostsMain(argv []string, coreVersion string, stdout, stderr io.Writer) int 
 	if err != nil {
 		return rcArgError(err, stdout, stderr)
 	}
-	rt, err := nativeRuntime(coreVersion, stdout, stderr)
+	rt, err := nativeRuntime(coreVersion, stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "ccmorph-rc-hosts:", err)
 		return RefusalExitCode

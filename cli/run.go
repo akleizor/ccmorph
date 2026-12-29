@@ -44,16 +44,13 @@ var reachListing = ops.ReachListing
 var reachGatewayStatus = ops.ReachGatewayStatus
 
 // These verdict names refer to the shared credential probe statuses in ops.
-type probeStatus = ops.ProbeStatus
-
 const (
 	probeAccepted = ops.ProbeAccepted
 	probeRejected = ops.ProbeRejected
 	probeSilent   = ops.ProbeSilent
-	probeOther    = ops.ProbeOther
 )
 
-// launch is one pass of _ccm_launch: nil when the run is over (rc is its status),
+// launch runs one pass: nil when the run is over (rc is its status),
 // or the relaunch a hop asked for. Resolving the pass and running it are different
 // jobs, so launch only joins them.
 func (flow *launchController) launch(name string, interactive, native bool, argv []string) (*relayNext, int) {
@@ -117,8 +114,7 @@ type relayFlow struct{ session *sessionState }
 // profile, model and effort, and probes the route's key. A nil plan ends the pass
 // with rc; otherwise runLaunch consumes it.
 func (flow *launchController) resolveLaunch(name string, interactive, native bool, argv []string) (*launchPlan, int) {
-	// One /v1/models answer per pass: the zsh driver re-sourced ccmorph.sh between
-	// hops, which reset _ccm_models_memo, so a catalogue that changed since the
+	// Fetch /v1/models once per pass so a catalogue that changed since the
 	// previous pass reaches the next pass's picker and model checks.
 	flow.session.routes.adapter.listings = nil
 	flow.env.claudeArgs.help = nil
@@ -776,10 +772,9 @@ func (rp runtimePrep) validateRuntimeModels(p launchPlan, penv []string, base, k
 	// explicit --model is judged the same way: the tier word resolves
 	// through the env, and a concrete id the bridge does not carry is a
 	// session that would 400 on its first message. A --model given to
-	// `ccmorph run` is judged with or without --resume. `_ccm_launch -a ...
-	// --resume` is the relaunch entry point other tools call, whose unserved
-	// id still starts Claude Code, and an in-process hop already judged its
-	// model in cli/hop.go. A subcommand's --model belongs to claude's own
+	// `ccmorph run` is judged with or without --resume. The internal resume entry
+	// point still starts Claude Code with an unserved ID. An in-process hop
+	// already judged its model in cli/hop.go. A subcommand's --model belongs to claude's own
 	// verb, as does a printout's (#650).
 	if askedModel != "" && judgesModels {
 		if cf, ok := l.env.profiles.readQuiet(name); ok {

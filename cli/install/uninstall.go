@@ -29,14 +29,14 @@ type uninstallContext struct {
 }
 
 type uninstallPlan struct {
-	Home, ClaudeRoot, ConfigRoot, StateRootResolved string
-	Redirected                                      bool
-	Profiles, PriorProfiles                         int
-	ProfileConfs, PriorProfileConfs                 []string
-	Named, CodeDir, StateNamed                      string
-	HasState                                        bool
-	Rm                                              []string
-	preserve                                        uninstallPreservation
+	Home, ClaudeRoot, ConfigRoot    string
+	Redirected                      bool
+	Profiles, PriorProfiles         int
+	ProfileConfs, PriorProfileConfs []string
+	Named, CodeDir, StateNamed      string
+	HasState                        bool
+	Rm                              []string
+	preserve                        uninstallPreservation
 }
 
 type uninstallPreservation struct {
@@ -49,7 +49,10 @@ func runUninstall(opts installArgs, stdout, stderr io.Writer, guard uninstallPla
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	uninstallRepairPlugins(ctx)
+	if !uninstallRepairPlugins(ctx) {
+		fmt.Fprintf(stderr, "ccmorph uninstall: could not repair plugin index under %s; nothing was removed. Fix permissions and retry.\n", installJoin(ctx.claudeRoot, "plugins"))
+		return 1
+	}
 	for _, name := range []string{"ccmorph", ".ccmorph-libdir"} {
 		if err := installRemoveFile(installJoin(ctx.binRoot, name)); err != nil {
 			fmt.Fprintln(stderr, err)
@@ -148,21 +151,22 @@ func (ctx *uninstallContext) claudeAliasesNative() bool {
 		(ctx.claudeResolved == ctx.nativeClaudeResolved || paths.SameFile(ctx.claudeResolved, ctx.nativeClaudeResolved))
 }
 
-func uninstallRepairPlugins(ctx *uninstallContext) {
+func uninstallRepairPlugins(ctx *uninstallContext) bool {
 	hasCore := installCanExecute(installJoin(installJoin(ctx.configRoot, "libexec"), "ccmorph-core")) ||
 		installCanExecute(installJoin(installJoin(ctx.stateRoot, "libexec"), "ccmorph-core"))
 	if !hasCore {
-		return
+		return true
 	}
 	claudeHomes := []string{paths.AnchorPath(ctx.claudeRoot)}
 	if native := paths.AnchorPath(paths.ClaudeHomeFor(ctx.home)); native != claudeHomes[0] {
 		claudeHomes = append(claudeHomes, native)
 	}
-	roots := []string{ctx.stateRoot, ctx.stateResolved}
+	roots := []string{ctx.stateRoot, paths.AnchorPath(ctx.stateRoot), ctx.stateResolved}
 	if !ctx.hostConfigOutsideSandbox() || ctx.configResolved == ctx.stateResolved {
-		roots = append(roots, ctx.configRoot, ctx.configResolved)
+		roots = append(roots, ctx.configRoot, paths.AnchorPath(ctx.configRoot), ctx.configResolved)
 	}
 	seen := map[string]bool{}
+	ok := true
 	for _, root := range roots {
 		home := installJoin(root, "profiles")
 		if seen[home] {
@@ -170,9 +174,12 @@ func uninstallRepairPlugins(ctx *uninstallContext) {
 		}
 		seen[home] = true
 		for _, claudeHome := range claudeHomes {
-			store.NormalizePluginIndexIn(claudeHome, home)
+			if !store.NormalizePluginIndexIn(claudeHome, home) {
+				ok = false
+			}
 		}
 	}
+	return ok
 }
 
 func discoverUninstall(ctx *uninstallContext) *uninstallPlan {
@@ -182,7 +189,7 @@ func discoverUninstall(ctx *uninstallContext) *uninstallPlan {
 	}
 	plan := &uninstallPlan{
 		Home: ctx.home, ClaudeRoot: ctx.claudeRoot, ConfigRoot: planConfigRoot,
-		StateRootResolved: ctx.stateResolved, Redirected: ctx.redirected,
+		Redirected: ctx.redirected,
 	}
 	plan.ProfileConfs = uninstallConfFiles(ctx.stateRoot)
 	plan.Profiles = len(plan.ProfileConfs)

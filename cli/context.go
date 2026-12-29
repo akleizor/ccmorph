@@ -28,8 +28,8 @@ var routeDefaults = []string{
 	"CLAUDE_CODE_ALWAYS_ENABLE_EFFORT=1",
 }
 
-// triggerEnv is _ccm_trigger_env: the env's compaction percentage, output
-// reserve and 1M kill switch, read as the engine reads them.
+// triggerEnv reads the compaction percentage, output reserve, and flag that
+// disables the 1M context window as the engine interprets them.
 func (flow *contextProjector) triggerEnv(penv []string) (pct, maxout string, no1m bool) {
 	for _, e := range penv {
 		k, v, _ := strings.Cut(e, "=")

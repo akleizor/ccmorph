@@ -15,9 +15,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
-	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // hostedSupervisor is the identity a supervisor stamps into hosted.json since
@@ -35,10 +35,7 @@ type hostedSupervisor struct {
 // still runs: its pid must hold a process and that process's kernel start mark
 // must be the one the record carries. A nil stamp is a record written before
 // #926 — no identity to check — and keeps the behavior that record always had.
-// A stamp missing either half can prove nothing, so it is not believed. The
-// mark is spelled `darwin:seconds.microseconds` by rc's hostedRecord method and
-// `seconds.microseconds` by proc.StartToken, so its platform prefix is
-// the only difference to normalize.
+// A stamp missing either half can prove nothing, so it is not believed.
 func hostedSupervisorRuns(s *hostedSupervisor) bool {
 	if s == nil {
 		return true
@@ -46,8 +43,8 @@ func hostedSupervisorRuns(s *hostedSupervisor) bool {
 	if s.Pid <= 0 || s.Started == "" {
 		return false // a stamp without both halves is not identity, and tests nothing
 	}
-	cur, ok := proc.StartToken(s.Pid)
-	return ok && strings.TrimPrefix(s.Started, "darwin:") == cur
+	cur, ok := agentproxy.ProcStarted(s.Pid)
+	return ok && s.Started == cur
 }
 
 // doctorRemoteControl compares the tiers a hosted edge publishes it pins against
@@ -81,7 +78,7 @@ func hostedSupervisorRuns(s *hostedSupervisor) bool {
 // record written before the stamp existed keeps the behavior it had: nobody's
 // doctor goes quiet merely because their supervisor has not restarted yet.
 func (flow *doctorRunner) doctorRemoteControl(name string, f map[string]string) {
-	raw, err := paths.ReadRegularFile(filepath.Join(flow.env.dir, "profiles", ".rc-bridge", "hosted.json"))
+	raw, err := paths.ReadRegularFile(filepath.Join(agentproxy.BridgeDir(flow.env.dir), "hosted.json"))
 	if err != nil {
 		return // nothing published (no supervisor ran, or it stopped cleanly), or no regular file: no row, no waiting
 	}
@@ -158,7 +155,7 @@ func (flow *doctorRunner) readHostedEdge(name string) (served map[string]string,
 	// Read through the store's nonblocking regular-file reader: a FIFO left
 	// under either name must not hold doctor's verdict (the #654 rule).
 	served = map[string]string{}
-	if b, err := paths.ReadRegularFile(filepath.Join(l.dir, "profiles", ".rc-bridge", "edges", name+".json")); err == nil {
+	if b, err := paths.ReadRegularFile(filepath.Join(agentproxy.BridgeDir(l.dir), "edges", name+".json")); err == nil {
 		var rec map[string]any
 		if json.Unmarshal(b, &rec) == nil {
 			if r, named := rec["route"].(string); !named || r == name {
@@ -209,7 +206,8 @@ func (flow *doctorRunner) reportRemoteControlTurns(edgePID int) {
 	// an earlier process at this pid answers for a different edge run (#595, #206).
 	// The row warns without weighing on the verdict, the masking rule of #293.
 	edgeRun := ""
-	if b, err := paths.ReadRegularFile(filepath.Join(l.dir, "profiles", ".rc-bridge", "held."+strconv.Itoa(edgePID)+".json")); err == nil {
+	bridge := agentproxy.BridgeDir(l.dir)
+	if b, err := paths.ReadRegularFile(agentproxy.HeldPath(bridge, edgePID)); err == nil {
 		var h struct {
 			EdgeStarted string `json:"edge_started"`
 		}
@@ -220,8 +218,8 @@ func (flow *doctorRunner) reportRemoteControlTurns(edgePID int) {
 	// The record speaks only for the edge that runs now: its start stamp must be
 	// the live process's own, not just the stamp the held record carries (a record
 	// a killed edge left behind agrees with itself, and says nothing about today).
-	if cur, ok := proc.StartToken(edgePID); edgeRun != "" && ok && strings.TrimPrefix(edgeRun, "darwin:") == cur {
-		if b, err := paths.ReadRegularFile(filepath.Join(l.dir, "profiles", ".rc-bridge", "served."+strconv.Itoa(edgePID)+".json")); err == nil {
+	if cur, ok := agentproxy.ProcStarted(edgePID); edgeRun != "" && ok && edgeRun == cur {
+		if b, err := paths.ReadRegularFile(agentproxy.ServedPath(bridge, edgePID)); err == nil {
 			var out struct {
 				EdgeStarted string `json:"edge_started"`
 				Turns       int    `json:"turns"`

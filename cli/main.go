@@ -22,13 +22,6 @@ import (
 // reserved (never a profile name, never forwarded to Claude Code).
 const retiredVerb = "mea" + "sure"
 
-// ownVerbs are ccmorph's verbs; they win over any Claude Code verb of the same name.
-var ownVerbs = map[string]bool{"list": true, "inspect": true, "show": true, "add": true, "config": true,
-	"login": true, "default": true, "use": true, "rm": true, "mv": true, "get": true, "set": true,
-	"context": true, "cred": true, "secret": true, "creds": true, "probe": true, "hop": true, "profile": true,
-	"sessions": true, "reload": true,
-	"help": true, "version": true, "run": true, "start": true, "price": true, "router": true, "serve": true, "check": true, retiredVerb: true}
-
 // routerSubHelp maps router subcommands with their own help pages. Kept out of
 // dispatch's switch cases because TestDispatchAnswersExactlyTheListedVerbs
 // inspects dispatch's AST for top-level CLI verbs.
@@ -57,9 +50,21 @@ type cliDispatcher struct{ env *runtimeEnv }
 var unboundedVerbs = []string{"doctor", "models", "router", "run", "serve"}
 
 // retiredVerbs answer only to name the command that replaced them; they stay
-// reserved, never a profile name and never forwarded to Claude Code.
-var retiredVerbs = []string{"start", "default", "show", "cred", "creds", "secret",
-	"price", "check", "context", "probe", retiredVerb}
+// reserved, never a profile name and never forwarded to Claude Code. An empty
+// replacement is a credential lookup whose profile comes from the arguments.
+var retiredVerbs = map[string]string{
+	"start":     "run",
+	"default":   "use",
+	"show":      "inspect",
+	"cred":      "",
+	"creds":     "",
+	"secret":    "",
+	"price":     "models price",
+	"context":   "models context",
+	"probe":     "models probe",
+	retiredVerb: "models probe",
+	"check":     "doctor check",
+}
 
 // realVerbs is every verb `ccmorph <verb>` answers to, for the typo hint and
 // the help: a word one edit away from exactly one of these is told to run it.
@@ -72,6 +77,24 @@ var realVerbs = func() []string {
 
 // topFlags are the flags ccmorph itself takes before the verb.
 var topFlags = []string{"--help", "--home", "--version"}
+
+// sharedClaudeVerbs are ccmorph top-level verbs that Claude Code also defines
+// as subcommands, so `ccmorph run <verb>` forwards them to Claude Code.
+var sharedClaudeVerbs = map[string]bool{"doctor": true, "update": true}
+
+// ownVerbs win over any Claude Code verb of the same name.
+var ownVerbs = func() map[string]bool {
+	verbs := make(map[string]bool, len(realVerbs)+len(retiredVerbs))
+	for _, verb := range realVerbs {
+		if !sharedClaudeVerbs[verb] {
+			verbs[verb] = true
+		}
+	}
+	for verb := range retiredVerbs {
+		verbs[verb] = true
+	}
+	return verbs
+}()
 
 // guessedVerbs are the words a newcomer guesses at ccmorph's terser verbs; each
 // names the command that does what it says.
@@ -114,11 +137,12 @@ func (l *launchController) dispatch(args []string) int {
 		l.env.err("cannot secure ccmorph directories")
 		return 1
 	}
+	if _, ok := retiredVerbs[first]; ok {
+		return dispatchRetired(l, first, args)
+	}
 	switch first {
 	case "run":
 		return l.runVerb(args[1:])
-	case "start", "default", "show", "cred", "creds", "secret", "price", "context", "probe", retiredVerb, "check":
-		return dispatchRetired(l, first, args)
 	case "list", "use", "inspect", "models", "_models", "rm", "mv", "get", "set",
 		"_menu", "_ui", "config", "add", "login", "hop", "profile", "sessions", "reload", "quota", "router", "serve":
 		return l.verb(args)
@@ -263,26 +287,16 @@ func (d cliDispatcher) dispatchArityHelp(first string, rest []string) (int, bool
 	return 0, false
 }
 
-var retiredReplacement = map[string]string{
-	"start":     "run",
-	"default":   "use",
-	"show":      "inspect",
-	"price":     "models price",
-	"context":   "models context",
-	"probe":     "models probe",
-	retiredVerb: "models probe",
-	"check":     "doctor check",
-}
-
 func dispatchRetired(l *launchController, first string, args []string) int {
-	if first == "cred" || first == "creds" || first == "secret" {
+	replacement := retiredVerbs[first]
+	if replacement == "" {
 		target := "<profile>"
 		if len(args) > 1 {
 			target = strings.Join(args[1:], " ")
 		}
 		return l.retired(first, "get "+target+" api_key", nil)
 	}
-	return l.retired(first, retiredReplacement[first], args)
+	return l.retired(first, replacement, args)
 }
 
 // unknown answers a word no verb matched. A word that names a command — a
@@ -370,8 +384,8 @@ func oneEdit(a, b string) bool {
 	return false
 }
 
-// secureDirs is _ccm_secure_dirs: refuse symlinked roots, create and
-// tighten the state dirs (chmod is best effort), then migrate stored state.
+// secureDirs refuses symlinked roots, creates the state directories, applies
+// permissions on a best-effort basis, and migrates stored state.
 func (d cliDispatcher) secureDirs(allowInvalidActive bool) bool {
 	l := d.env
 	for _, root := range []string{l.dir, l.profileDirs} {
@@ -528,8 +542,8 @@ func prepareRunVerbClaudeArgs(args []string) []string {
 	// down. Claude Code has no `version` command, so on this public verb alone
 	// the lone word is read as its version request and asked with --version,
 	// which prints and exits and opens no session. Only `ccmorph run` does
-	// this: `_ccm_launch -a <profile> version` (agent dispatch) and a hop's
-	// relaunch keep the word as the prompt it is (INTENT promise 6). And only
+	// this: agent dispatch and hop relaunch keep the word as a prompt (INTENT
+	// promise 6). And only
 	// the BARE lone word: a word behind run's `--` is on the user's side of
 	// that promise, so it stays the prompt it is (#751).
 	if !hadSeparator && len(args) == 1 && args[0] == "version" {

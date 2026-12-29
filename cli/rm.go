@@ -216,7 +216,8 @@ func (r rmFlow) confirmRemoval(name, pdir, auth string) bool {
 	return true
 }
 
-// removeProfileDir is _ccm_remove_profile_dir: history moves to native first.
+// removeProfileDir moves session history to native Claude Code before removing
+// the profile directory.
 func (flow *verbCLI) removeProfileDir(name string) bool {
 	p := filepath.Join(flow.env.profileDirs, name)
 	projects := filepath.Join(p, "projects")

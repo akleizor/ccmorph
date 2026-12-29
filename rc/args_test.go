@@ -120,32 +120,14 @@ func TestArgsLauncherGrammar(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit empty values and negative numbers", func(t *testing.T) {
-		got, err := ParseLauncherArgs([]string{"--as=", "--session=", "--switch", "route"})
-		if err != nil {
-			t.Fatalf("ParseLauncherArgs: %v", err)
-		}
-		want := LauncherArgs{Route: "route", RouteSet: true, AccountSet: true, SessionSet: true, Switch: true}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("got %+v, want %+v", got, want)
-		}
-
-		got, err = ParseLauncherArgs([]string{"--as", "-5", "-5"})
+	t.Run("negative numbers", func(t *testing.T) {
+		got, err := ParseLauncherArgs([]string{"--as", "-5", "-5"})
 		if err != nil {
 			t.Fatalf("ParseLauncherArgs negative: %v", err)
 		}
-		want = LauncherArgs{Route: "-5", RouteSet: true, Account: "-5", AccountSet: true}
+		want := LauncherArgs{Route: "-5", RouteSet: true, Account: "-5", AccountSet: true}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("negative got %+v, want %+v", got, want)
-		}
-
-		got, err = ParseLauncherArgs([]string{""})
-		if err != nil {
-			t.Fatalf("ParseLauncherArgs empty route: %v", err)
-		}
-		want = LauncherArgs{Route: "", RouteSet: true}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("empty route got %+v, want %+v", got, want)
 		}
 	})
 
@@ -179,6 +161,7 @@ func TestArgsLauncherGrammar(t *testing.T) {
 			msg  string
 		}{
 			{[]string{}, "the route profile is required"},
+			{[]string{""}, "the route profile is required"},
 			{[]string{"--", "--help"}, "the route profile is required"},
 			{[]string{"--bogus", "val"}, "unrecognized arguments: --bogus"},
 			{[]string{"route1", "--bogus", "route2"}, "unrecognized arguments: --bogus route2"},
@@ -192,10 +175,12 @@ func TestArgsLauncherGrammar(t *testing.T) {
 			{[]string{"-hh=foo"}, "argument -h/--help: ignored explicit argument 'foo'"},
 			{[]string{"-h=foo=bar"}, "argument -h/--help: ignored explicit argument 'foo=bar'"},
 			{[]string{"-h-x"}, "argument -h/--help: ignored explicit argument '-x'"},
+			{[]string{"--as=", "route"}, "--as requires an account profile"},
 			{[]string{"--as"}, "argument --as: expected one argument"},
 			{[]string{"--as", "-x", "route"}, "argument --as: expected one argument"},
 			{[]string{"--as", "-h", "route"}, "argument --as: expected one argument"},
 			{[]string{"--tie"}, "argument --tier: expected one argument"},
+			{[]string{"--session=", "--switch", "route"}, "--session requires a session id"},
 			{[]string{"--session", "x", "route"}, "--session goes with --switch"},
 			{[]string{"--session", "x"}, "the route profile is required"},
 			{[]string{"--rehand", "route"}, "--rehand goes with --switch, for every host's word"},
@@ -240,6 +225,7 @@ func TestArgsUnswitch(t *testing.T) {
 			id   string
 		}{
 			{[]string{"--unswitch", "../escape", "--session", "x"}, "../escape"},
+			{[]string{"--unswitch="}, ""},
 			{[]string{"--unswitch=bad/id"}, "bad/id"},
 			{[]string{"--unswitch=-lead"}, "-lead"},
 			{[]string{"--un", "a.b"}, "a.b"},
@@ -256,11 +242,6 @@ func TestArgsUnswitch(t *testing.T) {
 		}
 		_, err := ParseLauncherArgs([]string{"--unswitch", "-lead"})
 		argsWantUsageError(t, err, ProgramLauncher, "argument --unswitch: expected one argument")
-	})
-
-	t.Run("empty unswitch is falsy and needs a route", func(t *testing.T) {
-		_, err := ParseLauncherArgs([]string{"--unswitch="})
-		argsWantUsageError(t, err, ProgramLauncher, "the route profile is required")
 	})
 
 	t.Run("session id validation", func(t *testing.T) {
@@ -379,8 +360,8 @@ func TestArgsHostsGrammar(t *testing.T) {
 			{[]string{"--config", "--"}, "argument --config: expected one argument"},
 			{[]string{"--config", "--list-sessions"}, "argument --config: expected one argument"},
 			{[]string{"--config", "-h"}, "argument --config: expected one argument"},
-			{[]string{"--config", ""}, "argument --config: requires a path"},
-			{[]string{"--config="}, "argument --config: requires a path"},
+			{[]string{"--config", ""}, "--config requires a file path"},
+			{[]string{"--config="}, "--config requires a file path"},
 			{[]string{"--config", "-5"}, "argument --config: -5 is a flag, not a path"},
 			{[]string{"--config=-5"}, "argument --config: -5 is a flag, not a path"},
 			{[]string{"--config", "-"}, "argument --config: - is a flag, not a path"},

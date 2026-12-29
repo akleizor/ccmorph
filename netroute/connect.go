@@ -18,7 +18,6 @@ import (
 // ConnectError is an upstream proxy's non-200 answer to CONNECT.
 type ConnectError struct {
 	StatusCode int
-	Status     string
 }
 
 // Error describes the proxy's refusal.
@@ -107,7 +106,7 @@ func handshakeConnect(ctx context.Context, conn net.Conn, proxyURL *url.URL, tar
 		return nil, nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, &ConnectError{StatusCode: resp.StatusCode, Status: resp.Status}
+		return nil, nil, &ConnectError{StatusCode: resp.StatusCode}
 	}
 	return conn, br, nil
 }

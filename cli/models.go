@@ -137,8 +137,8 @@ func (flow *contextProjector) noModelList(name string) bool {
 	return true
 }
 
-// modelsJSON is _ccm_gw_models_json. preview is an unsaved base and key that
-// configure is trying: never the old endpoint with the new credential.
+// modelsJSON fetches the gateway's model list as JSON. A configuration preview
+// uses the unsaved endpoint and key together.
 func (flow *contextProjector) modelsJSON(name string, preview ...string) (string, bool) {
 	f, ok := flow.env.profiles.read(name)
 	if !ok {

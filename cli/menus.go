@@ -173,9 +173,9 @@ func (flow *configFlow) repair(n string, err error) string {
 	return "fix " + n + ".conf, or delete that file: rm -- " + paths.ShellQuoteZshWord(filepath.Join(flow.env.dir, n+".conf"))
 }
 
-// profileRows is _ccm_profile_rows: ID<TAB>kind<TAB>detail<TAB>marker per
-// profile, rendered from the one description walk (#489). accept, when set,
-// is the chooser's filter over the profile's fields (GH-790).
+// profileRows formats each profile description as four tab-separated fields:
+// ID, kind, detail, and marker (#489).
+// The optional accept filter checks the profile's fields (GH-790).
 func (flow *configFlow) profileRows(active string, types []string, accept func(map[string]string) bool) []string {
 	var rows []string
 	descs, _ := flow.describeProfiles(active, types, accept)
@@ -200,7 +200,8 @@ func (flow *configFlow) profileRows(active string, types []string, accept func(m
 	return rows
 }
 
-// menuProfile is _ccm_menu_profile: the profile chooser, limited to types when given.
+// menuProfile prompts for a profile, showing only the requested types if
+// specified.
 func (flow *configFlow) menuProfile(types ...string) (string, bool) {
 	rows := flow.profileRows(flow.env.profiles.active(), types, nil)
 	if len(rows) == 0 {
@@ -222,7 +223,8 @@ func (flow *configFlow) menuProfile(types ...string) (string, bool) {
 // per line (#264).
 const effortRows = "low\tFastest, least thorough\nmedium\tBalanced\nhigh\tMore reasoning\nxhigh\tEven more reasoning\nmax\tMost reasoning, slowest"
 
-// valueRows is _ccm_value_rows. base and key, when set, preview an unsaved endpoint.
+// valueRows builds model or effort choices. A supplied endpoint and key let the
+// model picker preview unsaved settings.
 func (flow *configFlow) valueRows(slot, name string, preview ...string) (string, bool) {
 	switch slot {
 	case "model":
@@ -265,7 +267,7 @@ func (flow *configFlow) valueRows(slot, name string, preview ...string) (string,
 	return "", false
 }
 
-// chooseValue is _ccm_choose_value: effort is a fixed menu, models are searchable.
+// chooseValue uses a fixed menu for effort and a search menu for models.
 func chooseValue(slot, prompt, rows, display string) (string, int) {
 	if slot != "effort" {
 		return ui.Select("search", prompt, rows, display, ops.FzfInstallStep)
@@ -287,7 +289,7 @@ func chooseValue(slot, prompt, rows, display string) (string, int) {
 	return ui.Select("native", prompt, strings.Join(labeled, "\n"), "labels", ops.FzfInstallStep)
 }
 
-// pickValue is _ccm_pick_value: choose a model or effort for a saved profile.
+// pickValue prompts for a model or effort for a saved profile.
 func (flow *configFlow) pickValue(slot, name string) (string, bool) {
 	return flow.pickRows(slot, name, "", "all", func(rows string) (string, string) {
 		return title(slot) + " — " + name, rows

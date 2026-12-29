@@ -3,8 +3,11 @@ package main
 import (
 	"fmt"
 	"go/ast"
+	"go/parser"
 	"go/token"
 	"go/types"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -222,5 +225,43 @@ func TestDocCommentsMatchDeclarationFixture(t *testing.T) {
 	}, nil, scanDocComments)
 	if !slices.Equal(got, want) {
 		t.Fatalf("fixture findings = %q, want %q", got, want)
+	}
+}
+
+// TestEntropyProgressListsAllCoreGuards verifies every primary guard test in
+// cmd/ccmorph-core/*_guard*_test.go is listed in docs/entropy-progress.md.
+func TestEntropyProgressListsAllCoreGuards(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "docs", "entropy-progress.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(raw)
+	matches, err := filepath.Glob(filepath.Join(root, "cmd", "ccmorph-core", "*_guard*_test.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	for _, path := range matches {
+		f, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range f.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Recv != nil || !strings.HasPrefix(fd.Name.Name, "Test") {
+				continue
+			}
+			name := fd.Name.Name
+			if strings.HasSuffix(name, "Fixture") || strings.HasSuffix(name, "Canaries") ||
+				strings.HasSuffix(name, "DetectsViolations") || strings.Contains(name, "CountsExternal") ||
+				strings.Contains(name, "RejectsMissing") || strings.Contains(name, "WalksHarness") {
+				continue
+			}
+			if !strings.Contains(doc, "`"+name+"`") {
+				t.Errorf("%s: guard test %s is not listed in docs/entropy-progress.md", filepath.Base(path), name)
+			}
+		}
 	}
 }

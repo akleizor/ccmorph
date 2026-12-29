@@ -174,7 +174,8 @@ func (h *edgeHandoff) stopLeases() {
 	h.watchers.Wait()
 }
 
-func heldPath(bridgeDir string, parent int) string {
+// HeldPath returns the path to the edge PID's held record.
+func HeldPath(bridgeDir string, parent int) string {
 	return filepath.Join(bridgeDir, "held."+strconv.Itoa(parent)+".json")
 }
 
@@ -206,7 +207,7 @@ func (h *edgeHandoff) publishHeld(e *Edge) error {
 		started = e.ParentStarted
 	}
 	b, _ := json.Marshal(map[string]any{"edge": e.Parent, "edge_started": started, "profiles": profiles})
-	path := heldPath(e.bridge(), e.Parent)
+	path := HeldPath(e.bridge(), e.Parent)
 	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: filepath.Base(path) + ".*.tmp", Data: b, Mode: 0o600})
 }
 
@@ -506,8 +507,8 @@ func (e *Edge) ForgetHeld() {
 	if e.Inference == "" || e.Parent == 0 {
 		return
 	}
-	forgetOwned(heldPath(e.bridge(), e.Parent), e.ParentStarted)
-	forgetOwned(servedPath(e.bridge(), e.Parent), e.ParentStarted)
+	forgetOwned(HeldPath(e.bridge(), e.Parent), e.ParentStarted)
+	forgetOwned(ServedPath(e.bridge(), e.Parent), e.ParentStarted)
 }
 
 func forgetOwned(path, parentStarted string) {

@@ -1391,22 +1391,19 @@ func (p groupDrainProof) acpHandoff(body *ast.BlockStmt, start *ast.CallExpr) bo
 			if !ok {
 				continue
 			}
-			var ownsCmd, ownsPID bool
+			var ownsPID bool
 			visitStructLiteral(lit, p.info, func(field *types.Var, rhs ast.Expr) {
 				nested, ok := ast.Unparen(rhs).(*ast.CompositeLit)
 				if !ok || field.Name() != "proc" {
 					return
 				}
 				visitStructLiteral(nested, p.info, func(field *types.Var, rhs ast.Expr) {
-					switch field.Name() {
-					case "cmd":
-						ownsCmd = p.matchesCommand(rhs, p.target, p.param)
-					case "pgid":
+					if field.Name() == "pgid" {
 						ownsPID = p.pid(rhs)
 					}
 				})
 			})
-			if ownsCmd && ownsPID {
+			if ownsPID {
 				client = guardVar(stmt.Lhs[0], p.info)
 			}
 		case *ast.IfStmt:

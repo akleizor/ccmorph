@@ -19,7 +19,7 @@ type servedRecord struct {
 
 func readServed(t *testing.T, e *Edge) servedRecord {
 	t.Helper()
-	b, err := os.ReadFile(servedPath(e.bridge(), e.Parent))
+	b, err := os.ReadFile(ServedPath(e.bridge(), e.Parent))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestTheOutcomeGoesWithItsProxyAndOnlyItsOwn(t *testing.T) {
 // way, and a name that is not a regular file is no history.
 func TestAFifoUnderTheOutcomeNameNeverHoldsATurn(t *testing.T) {
 	e := newServedEdge(t, "s1")
-	if err := syscall.Mkfifo(servedPath(e.bridge(), e.Parent), 0o600); err != nil {
+	if err := syscall.Mkfifo(ServedPath(e.bridge(), e.Parent), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})

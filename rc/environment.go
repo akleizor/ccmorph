@@ -136,11 +136,10 @@ type profileJSONEntry struct {
 // It owns scoped caches (strip-env keys, profile JSON snapshots, and route
 // tier memos) with no package-level mutable globals.
 type EnvSession struct {
-	CorePath  string
-	StateRoot string
-	BaseEnv   []string
-	Runner    CoreRunner
-	Log       func(string)
+	CorePath string
+	BaseEnv  []string
+	Runner   CoreRunner
+	Log      func(string)
 
 	stripKeys      []string
 	stripLoaded    bool
@@ -151,16 +150,13 @@ type EnvSession struct {
 	unreadRoutes   map[string]bool
 }
 
-// NewEnvSession creates an EnvSession bound to rt's resolved CorePath and
-// StateRoot. A nil Runtime produces an unconfigured session suitable for tests
+// NewEnvSession creates an EnvSession bound to rt's resolved CorePath.
+// A nil Runtime produces an unconfigured session suitable for tests
 // that inject CorePath/Runner directly.
 func NewEnvSession(rt *Runtime) *EnvSession {
 	s := &EnvSession{Runner: defaultCoreRunner}
 	if rt != nil {
 		s.CorePath = rt.CorePath
-		if rt.StateRoot != nil {
-			s.StateRoot = rt.StateRoot()
-		}
 	}
 	return s
 }

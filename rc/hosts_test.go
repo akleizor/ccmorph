@@ -673,13 +673,13 @@ func TestNativeHostsChild(t *testing.T) {
 		if edge != nil {
 			pid, started := int(edge["pid"].(float64)), edge["started"].(string)
 			held := HeldRecord{Edge: Some(pid), EdgeStarted: Some(started), Profiles: Some(ProfileIDs{args[1]: Some("test")})}
-			if err := WriteStateRecord(filepath.Join(paths.Bridge, fmt.Sprintf("held.%d.json", pid)), held, AtomicWriteOptions{}); err != nil {
+			if err := WriteStateRecord(agentproxy.HeldPath(agentproxy.BridgeDir(paths.StateRoot), pid), held, AtomicWriteOptions{}); err != nil {
 				t.Fatal(err)
 			}
 		}
 		fmt.Fprintln(os.Stdout, "switch", strings.Join(args[1:], " "))
 		if !slices.Contains(args, "--rehand") {
-			if err := WriteInference(args[1], InferencePath(paths.Bridge)); err != nil {
+			if err := WriteInference(args[1], InferencePath(agentproxy.BridgeDir(paths.StateRoot))); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -696,7 +696,7 @@ func TestNativeHostsChild(t *testing.T) {
 func serveNativeHostsChildEdge(t *testing.T, paths StatePaths, args []string) {
 	t.Helper()
 	l := launcherTestListener(t)
-	ca := filepath.Join(paths.Bridge, "edge-ca", "ca.pem")
+	ca := filepath.Join(agentproxy.BridgeDir(paths.StateRoot), "edge-ca", "ca.pem")
 	launcherWriteFile(t, ca, "test CA", PrivateFileMode)
 	launch, err := ParseLauncherArgs(args[1:])
 	if err != nil {

@@ -30,7 +30,7 @@ func shortLauncherSession(t *testing.T) *launcherSession {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(state) })
 	t.Setenv("CCMORPH_STATE_DIR", state)
-	rt, err := nativeRuntime("", io.Discard, io.Discard)
+	rt, err := nativeRuntime("", io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}

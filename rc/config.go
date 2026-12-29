@@ -63,10 +63,8 @@ func PermissionModes() []string {
 	return []string{"default", "acceptEdits", "auto", "bypassPermissions", "dontAsk", "plan"}
 }
 
-// ConfigLine holds a raw line alongside its comment-stripped, whitespace-trimmed
-// form under the single rc-hosts line rule (GH-847).
+// ConfigLine holds a comment-stripped, whitespace-trimmed rc-hosts line (GH-847).
 type ConfigLine struct {
-	Raw   string
 	Clean string
 }
 
@@ -88,7 +86,7 @@ func ConfigLines(text string) []ConfigLine {
 	out := make([]ConfigLine, len(raws))
 	for i, raw := range raws {
 		head, _, _ := strings.Cut(raw, "#")
-		out[i] = ConfigLine{Raw: raw, Clean: strings.TrimSpace(head)}
+		out[i] = ConfigLine{Clean: strings.TrimSpace(head)}
 	}
 	return out
 }

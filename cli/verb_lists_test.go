@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -12,9 +13,7 @@ import (
 	"testing"
 )
 
-// The verb lists keep different facts (verbArity: how many words; ownVerbs:
-// never forwarded to Claude Code; retiredVerbs: answer with the successor),
-// so they stay apart; this pins them to the one set of words dispatch answers.
+// Public dispatch cases and retired replacements together define the reserved verbs.
 func TestDispatchAnswersExactlyTheListedVerbs(t *testing.T) {
 	t.Parallel()
 	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
@@ -44,21 +43,31 @@ func TestDispatchAnswersExactlyTheListedVerbs(t *testing.T) {
 	if len(cased) == 0 {
 		t.Fatal("found no dispatch cases")
 	}
-	known := slices.Concat(realVerbs, retiredVerbs)
 	for w := range cased {
-		if !slices.Contains(known, w) {
-			t.Errorf("dispatch answers %q, which realVerbs and retiredVerbs do not list", w)
+		if !slices.Contains(realVerbs, w) {
+			t.Errorf("dispatch has a public case for unlisted verb %q", w)
 		}
 	}
-	for _, w := range known {
-		if w != retiredVerb && !cased[w] {
-			t.Errorf("%q is listed but dispatch has no case for it", w)
+	for _, w := range realVerbs {
+		if !cased[w] {
+			t.Errorf("public verb %q has no dispatch case", w)
 		}
 	}
-	for w := range ownVerbs {
-		if !slices.Contains(known, w) {
-			t.Errorf("ownVerbs reserves %q, which no list answers to", w)
+	want := maps.Clone(cased)
+	for w := range sharedClaudeVerbs {
+		if !cased[w] {
+			t.Errorf("sharedClaudeVerbs lists %q, which has no public dispatch case", w)
 		}
+		delete(want, w)
+	}
+	for w := range retiredVerbs {
+		if cased[w] {
+			t.Errorf("retired verb %q also has a public dispatch case", w)
+		}
+		want[w] = true
+	}
+	if !maps.Equal(ownVerbs, want) {
+		t.Errorf("reserved verbs = %v, want %v", ownVerbs, want)
 	}
 }
 
@@ -84,6 +93,9 @@ func TestRetiredTopLevelVerbsPointToReplacements(t *testing.T) {
 		args []string
 		want string
 	}{
+		{[]string{"start", "work"}, "Run: ccmorph run work"},
+		{[]string{"default", "work"}, "Run: ccmorph use work"},
+		{[]string{"show", "work"}, "Run: ccmorph inspect work"},
 		{[]string{"cred"}, "Run: ccmorph get <profile> api_key"},
 		{[]string{"cred", "work"}, "Run: ccmorph get work api_key"},
 		{[]string{"creds", "work"}, "Run: ccmorph get work api_key"},

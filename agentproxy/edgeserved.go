@@ -21,7 +21,8 @@ type servedOutcome struct {
 	lastMiss map[string]any
 }
 
-func servedPath(bridgeDir string, parent int) string {
+// ServedPath returns the path to the edge PID's served record.
+func ServedPath(bridgeDir string, parent int) string {
 	return filepath.Join(bridgeDir, "served."+strconv.Itoa(parent)+".json")
 }
 
@@ -63,7 +64,7 @@ func (e *Edge) CountServed(miss bool, line string) {
 	if e.handoffs.stopped {
 		return // what Stop leaves is final: no record for a proxy that is going
 	}
-	path := servedPath(e.bridge(), e.Parent)
+	path := ServedPath(e.bridge(), e.Parent)
 	if !e.served.loaded {
 		e.served.load(path, e.ParentStarted)
 	}

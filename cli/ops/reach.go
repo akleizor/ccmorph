@@ -194,9 +194,8 @@ type Reach struct {
 
 // GatewayVerdict is what a pre-cutover question to a destination gateway met.
 type GatewayVerdict struct {
-	Code   int
-	Why    string
-	Waited bool
+	Code int
+	Why  string
 }
 
 // ReachGatewayStatus is the strict sibling of ReachListing for a caller that is
@@ -207,7 +206,7 @@ func ReachGatewayStatus(base, key, via string, strip []string, progress func()) 
 
 func reachGatewayStatus(base, key, via string, strip []string, progress func(), now func() time.Time) GatewayVerdict {
 	r, code := reachRoute(context.Background(), base, key, via, strip, progress, now, true)
-	return GatewayVerdict{Code: code, Why: r.Why, Waited: r.Waited}
+	return GatewayVerdict{Code: code, Why: r.Why}
 }
 
 type reachProbe struct {

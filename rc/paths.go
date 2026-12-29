@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -132,7 +133,7 @@ func CoreStamp(corePath string) string {
 
 // StatePaths is the RC state layout under one resolved state root.
 type StatePaths struct {
-	StateRoot, Bridge, Edges, Logs, Config string
+	StateRoot, Edges, Logs, Config string
 }
 
 // StateRootFromEnv resolves the RC state root via paths.ProfileRootFromEnv so
@@ -152,10 +153,9 @@ func ResolveState(getenv func(string) string) (StatePaths, error) {
 	if err != nil {
 		return StatePaths{}, err
 	}
-	bridge := filepath.Join(root, "profiles", ".rc-bridge")
+	bridge := agentproxy.BridgeDir(root)
 	return StatePaths{
 		StateRoot: root,
-		Bridge:    bridge,
 		Edges:     filepath.Join(bridge, "edges"),
 		Logs:      filepath.Join(bridge, "logs"),
 		Config:    filepath.Join(root, "rc-hosts"),

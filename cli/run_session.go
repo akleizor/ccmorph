@@ -237,8 +237,8 @@ func (flow sessionHistory) sessionStores() []string {
 	return unique
 }
 
-// sessionFile is _ccm_session_file: the physical transcript of a session, from
-// native Claude Code's history or any profile's.
+// sessionFile finds a session's transcript in native Claude Code history or in
+// a profile's history.
 func (flow sessionHistory) sessionFile(id string) (string, bool) {
 	if !sessionID.MatchString(id) {
 		return "", false
@@ -511,7 +511,8 @@ func stripForeignThinkingBlocks(content []any) ([]any, bool) {
 	return kept, true
 }
 
-// modelState is _ccm_session_state: the transcript's last model and effort.
+// modelState reads the last recorded model and effort from a session's
+// transcript.
 func (flow sessionHistory) modelState(id string) (string, string, bool) {
 	if id == "" || strings.ContainsAny(id, "\r\n") {
 		return "", "", false

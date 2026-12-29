@@ -10,7 +10,7 @@ import (
 // flags across profile hops.
 type launchFlags struct {
 	model                                             launchModelFlags
-	Resume, Effort                                    string
+	Resume                                            string
 	Interactive, UserEffort, UserPermission, Resuming bool
 	Minimal, UserAutoCompact, Background              bool
 	Relay                                             []string
@@ -135,9 +135,6 @@ func (f *launchFlags) applyLaunchOption(s launchStep, routed bool) {
 		// A bare --effort stays on the argv for Claude Code to judge — its
 		// levels are its enum, not ccmorph's to validate here.
 		f.UserEffort = true
-		if s.value != "" || s.inside {
-			f.Effort = s.value
-		}
 	case "--dangerously-skip-permissions", "--restricted", "--allow-dangerously-skip-permissions", "--permission-mode":
 		f.relayPermission(s)
 	case "--bare", "--safe-mode":

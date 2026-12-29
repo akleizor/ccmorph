@@ -1322,7 +1322,7 @@ func TestReachGatewayStatusAsksTheDestinationTheLaunchAsks(t *testing.T) {
 		start := time.Now()
 		v := ReachGatewayStatus(silent.URL, "sk-strict-1119-canary", "", nil, func() { said++ })
 		_, port, _ := net.SplitHostPort(strings.TrimPrefix(silent.URL, "http://"))
-		if v.Code != 0 || !v.Waited || !strings.HasPrefix(v.Why, "no answer from 127.0.0.1 port "+port+" after 1 second") {
+		if v.Code != 0 || !strings.HasPrefix(v.Why, "no answer from 127.0.0.1 port "+port+" after 1 second") {
 			t.Fatalf("verdict %+v, want the waited no-answer the launch's question gives", v)
 		}
 		if took := time.Since(start); took > 3*time.Second {

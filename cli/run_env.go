@@ -178,8 +178,8 @@ func inEdge() bool {
 	return os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "" && loopbackHTTPSProxy()
 }
 
-// nestedEdgeEnv is _ccm_nested_edge_env: inside the Remote Control edge, the
-// route keys it named for a native launch.
+// nestedEdgeEnv returns the requested route environment entries for a native
+// launch inside the Remote Control edge.
 func nestedEdgeEnv(keys ...string) []string {
 	if !loopbackHTTPSProxy() {
 		return nil
@@ -281,12 +281,12 @@ func (flow *adapterSession) adapterStart(name, model string) bool {
 		// without a guard, and two guarded launches of one profile cannot
 		// share one allowance or one listener. The knobs travel to it in the
 		// inherited environment, where its shim parses them.
-		pid, port, stop, ok := ops.GuardedAdapter(ctx, bin, name, model, logOrNull(flow.env.logPath), flow.adapter.ticket, os.Stderr)
+		_, port, stop, ok := ops.GuardedAdapter(ctx, bin, name, model, logOrNull(flow.env.logPath), flow.adapter.ticket, os.Stderr)
 		if !ok {
 			return false
 		}
 		flow.mu.Lock()
-		flow.adapter.pid, flow.adapter.port, flow.adapter.profile, flow.adapter.modelHint, flow.adapter.guardedStop = pid, port, name, model, stop
+		flow.adapter.port, flow.adapter.profile, flow.adapter.modelHint, flow.adapter.guardedStop = port, name, model, stop
 		flow.mu.Unlock()
 		return true
 	}
@@ -320,16 +320,16 @@ func (flow *adapterSession) adapterStart(name, model string) bool {
 		return true
 	}
 	flow.mu.Unlock()
-	flow.replaceAdapter(lease, lease.PID, lease.Port).Close()
+	flow.replaceAdapter(lease).Close()
 	return true
 }
 
 // replaceAdapter publishes the new endpoint and returns the displaced lease.
-func (a *adapterSession) replaceAdapter(lease *daemonclient.DaemonLease, pid int, port string) *daemonclient.DaemonLease {
+func (a *adapterSession) replaceAdapter(lease *daemonclient.DaemonLease) *daemonclient.DaemonLease {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	old := a.adapter.lease
-	a.adapter.lease, a.adapter.pid, a.adapter.port = lease, pid, port
+	a.adapter.lease, a.adapter.port = lease, lease.Port
 	return old
 }
 
@@ -340,7 +340,7 @@ func (flow *adapterSession) adapterStop() {
 	lease := flow.adapter.lease
 	flow.adapter.guardedStop = nil
 	flow.adapter.lease = nil
-	flow.adapter.pid, flow.adapter.profile, flow.adapter.port, flow.adapter.modelHint = 0, "", "", ""
+	flow.adapter.profile, flow.adapter.port, flow.adapter.modelHint = "", "", ""
 	flow.mu.Unlock()
 	if guarded != nil {
 		guarded()
@@ -348,8 +348,8 @@ func (flow *adapterSession) adapterStop() {
 	lease.Close()
 }
 
-// runClaude is _ccm_run_claude: Claude Code as this launcher's child, through the
-// core's session setup, its status as a shell would report it.
+// runClaude starts Claude Code through the core session helper and returns
+// its exit status as a shell would report it.
 func (flow *sessionState) runClaude(env, args []string) int {
 	envFile, err := flow.writeSessionEnv(env)
 	if err != nil {
@@ -475,7 +475,8 @@ func (flow *sessionState) forwardedSig() int {
 	return flow.run.forwarded
 }
 
-// modelKnown is _ccm_model_known: 0 served, 1 not served, 2 cannot tell.
+// modelKnown returns 0 if the route serves the model, 1 if it does not, or 2 if
+// it cannot tell.
 func (r routeInspector) modelKnown(name, want string) int {
 	if name == "" || want == "" {
 		return 2
