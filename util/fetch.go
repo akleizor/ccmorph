@@ -182,11 +182,13 @@ func modelsListingFetch(base, key string) (string, bool) {
 	return modelsListing(base, key, io.Discard)
 }
 
+var boundedListingWhole = 5 * time.Second
+
 // boundedListingFetch asks the listing the models verb reads under the
 // never-failing probe's bounds: 2 s to connect, 5 s whole, so a route that
 // will not answer cannot hold a caller past them (#449).
 func boundedListingFetch(base, key string) (string, bool) {
-	raw, ok := listingBody(base, key, nil, 2*time.Second, 5*time.Second)
+	raw, ok := listingBody(base, key, nil, 2*time.Second, boundedListingWhole)
 	if !ok || raw == "" {
 		return "", false
 	}

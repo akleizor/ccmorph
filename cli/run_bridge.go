@@ -250,7 +250,7 @@ func (l *launcher) routeRefusal(name string) string {
 		}
 		return ""
 	}
-	_, code, why := util.ProbeListingWhy(base, authKey(env))
+	_, code, why := probeListingWhy(base, authKey(env))
 	switch probeVerdict(code) {
 	case probeSilent:
 		if why != "" {

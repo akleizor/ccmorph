@@ -136,8 +136,14 @@ func newPriceBook(upstream string) *priceBook {
 	if err != nil || u.Hostname() == "" {
 		return nil
 	}
-	return &priceBook{done: make(chan struct{}), host: strings.ToLower(u.Hostname()), path: filepath.Join(paths.StateDir(), "prices-"+strings.ToLower(u.Hostname())+".json"), fetch: fetchPrices, now: time.Now}
+	return &priceBook{done: make(chan struct{}), host: strings.ToLower(u.Hostname()), path: filepath.Join(paths.StateDir(), "prices-"+strings.ToLower(u.Hostname())+".json"), fetch: func() ([]byte, error) { return FetchPrices() }, now: time.Now}
 }
+
+// FetchPrices reads the catalogue through modelsdev.Get, which owns the
+// request and this book's right to serve a day-old copy of it; a package var
+// so unit tests in callers (cli, adapter, agentproxy, shim) do not fetch 6 MB
+// from models.dev into throwaway state roots.
+var FetchPrices = fetchPrices
 
 // fetchPrices reads the catalogue through modelsdev.Get, which owns the
 // request and this book's right to serve a day-old copy of it. exchange is
@@ -264,7 +270,7 @@ func newOwnedPriceBook(only string) *priceBook {
 		done:  make(chan struct{}),
 		host:  "owned:" + label,
 		path:  filepath.Join(paths.StateDir(), "prices-owned-"+label+".json"),
-		fetch: fetchPrices,
+		fetch: func() ([]byte, error) { return FetchPrices() },
 		now:   time.Now,
 		parse: func(api []byte) map[string]price { return parseOwnedPrices(api, only) },
 	}

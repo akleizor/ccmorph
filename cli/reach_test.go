@@ -297,6 +297,15 @@ func TestRunProbeAsksNothingWithARefusedKey(t *testing.T) {
 // own CCMORPH_UPSTREAM_PROXY is not the profile's route (adapter environWith).
 func TestIssue260ProfileProxyReachProbe(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CCMORPH_REACH_BOUND", "0.2")
+	savedProbe, savedProbeWhy, savedListing, savedPause := probeListing, probeListingWhy, launchListing, gatewayListingPause
+	probeListing = func(string, string, ...string) (string, string) { return "", "000" }
+	probeListingWhy = func(string, string, ...string) (string, string, string) { return "", "000", "" }
+	launchListing = func(string, string, int) (string, bool) { return "", false }
+	gatewayListingPause = 10 * time.Millisecond
+	t.Cleanup(func() {
+		probeListing, probeListingWhy, launchListing, gatewayListingPause = savedProbe, savedProbeWhy, savedListing, savedPause
+	})
 	for _, name := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
 		t.Setenv(name, "")
 	}

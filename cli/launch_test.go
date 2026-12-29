@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -908,9 +910,19 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("CCMORPH_LIB_DIR", lib)
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+		if gorace != "" {
+			gorace += " "
+		}
+		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
+	}
 	// Unit tests must not spawn background models.dev HTTP fetches that write
-	// into a test's HOME t.TempDir() during RemoveAll cleanup.
+	// into a test's HOME t.TempDir() during RemoveAll cleanup, nor hit live
+	// models.dev over the internet when sizing synthetic test listings.
 	refreshOwnedPrices = func(string) {}
+	shim.FetchPrices = func() ([]byte, error) { return nil, errors.New("test price fetch disabled") }
+	ctxwindow.FetchCatalogue = func(context.Context, time.Duration) map[string]any { return map[string]any{} }
+	ctxwindow.FetchCanonicalCatalogue = func(context.Context, time.Duration, io.Writer) map[string]any { return map[string]any{} }
 	// In-process daemons and shims append usage rows at paths.StateDir():
 	// $XDG_STATE_HOME/ccmorph, else ~/.local/state/ccmorph. Neither inherited
 	// value is safe: unset, the shim appends to the operator's real ledger;
@@ -2192,6 +2204,11 @@ func TestLaunchPassWaitsForEveryProcessItStarts(t *testing.T) {
 	for _, name := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
 		t.Setenv(name, "")
 	}
+	savedProbe, savedReach, savedListing := probeListing, reachListing, launchListing
+	probeListing = func(string, string, ...string) (string, string) { return "", "000" }
+	reachListing = func(string, string, string, []string, func()) util.Reach { return util.Reach{} }
+	launchListing = func(string, string, int) (string, bool) { return "", false }
+	t.Cleanup(func() { probeListing, reachListing, launchListing = savedProbe, savedReach, savedListing })
 	proxy := newStubProxy(t, nil)
 	state, profiles := gatewayProfile(t, "gw983", "type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=k\nenv.CCMORPH_UPSTREAM_PROXY="+proxy.URL)
 	libexec := t.TempDir()
@@ -2342,7 +2359,7 @@ func TestAGatewayThatRejectsTheKeyRefusesTheLaunchBeforeAnyAdapter(t *testing.T)
 // name a command that disagrees with it. A bare death still gets the route
 // checks (#286, #374).
 func TestAnAdapterRefusalStandsAlone(t *testing.T) {
-	t.Parallel() // issue #374
+	// Nonparallel: it swaps os.Stderr around adapterStart (#374).
 	for _, tc := range []struct {
 		name    string
 		body    string

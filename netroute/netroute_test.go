@@ -10,6 +10,16 @@ import (
 	"testing"
 )
 
+func TestMain(m *testing.M) {
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+		if gorace != "" {
+			gorace += " "
+		}
+		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
+	}
+	os.Exit(m.Run())
+}
+
 func urlOf(t *testing.T, raw string) *url.URL {
 	t.Helper()
 	u, err := url.Parse(raw)
@@ -226,33 +236,36 @@ func TestLoopbackIgnoresNoProxy(t *testing.T) {
 // reads process-wide, and the comparison table needs one answer per
 // environment. Run on its own it does nothing.
 func TestStdlibProxyChild(t *testing.T) {
-	target := os.Getenv("CCMORPH_NETROUTE_STDLIB_URL")
-	if target == "" {
+	raw := os.Getenv("CCMORPH_NETROUTE_STDLIB_URL")
+	if raw == "" {
 		return
 	}
-	u, err := url.Parse(target)
-	if err != nil {
-		fmt.Printf("ccmorph-netroute-stdlib: bad URL: %v\n", err)
-		return
-	}
-	proxy, err := http.ProxyFromEnvironment(&http.Request{URL: u})
-	switch {
-	case err != nil:
-		fmt.Printf("ccmorph-netroute-stdlib: %v\n", err)
-	case proxy == nil:
-		fmt.Println("ccmorph-netroute-stdlib: direct")
-	default:
-		fmt.Println("ccmorph-netroute-stdlib: proxy")
+	for _, target := range strings.Split(raw, ",") {
+		u, err := url.Parse(target)
+		if err != nil {
+			fmt.Printf("ccmorph-netroute-stdlib: bad URL: %v\n", err)
+			return
+		}
+		proxy, err := http.ProxyFromEnvironment(&http.Request{URL: u})
+		switch {
+		case err != nil:
+			fmt.Printf("ccmorph-netroute-stdlib: %v\n", err)
+		case proxy == nil:
+			fmt.Println("ccmorph-netroute-stdlib: direct")
+		default:
+			fmt.Println("ccmorph-netroute-stdlib: proxy")
+		}
 	}
 }
 
-// stdlibExempt asks http.ProxyFromEnvironment -- the code the shipped toolchain
-// runs -- whether target is dialed directly under env. A fresh process answers
-// each row: net/http reads its proxy environment once per process, so a table
-// cannot call it in-process. Both schemes name a proxy there, so "direct" is
-// distinguishable from "nothing configured"; that is the same question Exempt
+// stdlibExemptBatch asks http.ProxyFromEnvironment -- the code the shipped
+// toolchain runs -- whether each target is dialed directly under env. A fresh
+// process answers each env row: net/http reads its proxy environment once per
+// process, so a table cannot call it in-process, while multiple targets in one
+// row share the same environment. Both schemes name a proxy there, so "direct"
+// is distinguishable from "nothing configured"; that is the same question Exempt
 // asks.
-func stdlibExempt(t *testing.T, target string, env map[string]string) bool {
+func stdlibExemptBatch(t *testing.T, targets []string, env map[string]string) []bool {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestStdlibProxyChild$")
 	var child []string
@@ -265,7 +278,7 @@ func stdlibExempt(t *testing.T, target string, env map[string]string) bool {
 		}
 		child = append(child, kv)
 	}
-	child = append(child, "CCMORPH_NETROUTE_STDLIB_URL="+target,
+	child = append(child, "CCMORPH_NETROUTE_STDLIB_URL="+strings.Join(targets, ","),
 		"HTTP_PROXY="+exemptConfig, "HTTPS_PROXY="+exemptConfig)
 	for k, v := range env {
 		child = append(child, k+"="+v)
@@ -275,6 +288,7 @@ func stdlibExempt(t *testing.T, target string, env map[string]string) bool {
 	if err != nil {
 		t.Fatalf("the stdlib comparison child failed: %v (output %q)", err, out)
 	}
+	var results []bool
 	for _, line := range strings.Split(string(out), "\n") {
 		got, ok := strings.CutPrefix(line, "ccmorph-netroute-stdlib: ")
 		if !ok {
@@ -282,14 +296,17 @@ func stdlibExempt(t *testing.T, target string, env map[string]string) bool {
 		}
 		switch got {
 		case "direct":
-			return true
+			results = append(results, true)
 		case "proxy":
-			return false
+			results = append(results, false)
+		default:
+			t.Fatalf("the stdlib comparison child answered %q", got)
 		}
-		t.Fatalf("the stdlib comparison child answered %q", got)
 	}
-	t.Fatalf("the stdlib comparison child printed no answer: %q", out)
-	return false
+	if len(results) != len(targets) {
+		t.Fatalf("the stdlib comparison child printed %d answers, want %d: %q", len(results), len(targets), out)
+	}
+	return results
 }
 
 // Exempt is the resolver's answer to the environment's exemption question, so
@@ -297,6 +314,11 @@ func stdlibExempt(t *testing.T, target string, env map[string]string) bool {
 // all when both are set: net/http reads NO_PROXY first, and reading no_proxy
 // first turns that host's one answer into two (GH-773).
 func TestExemptMatchesTheShippedProxyFromEnvironment(t *testing.T) {
+	targets := []string{
+		"http://gateway.lan/v1/models",
+		"https://lan.internal/v1/models",
+		"https://other.lan/v1/models",
+	}
 	for _, c := range []struct {
 		name string
 		env  map[string]string
@@ -315,12 +337,9 @@ func TestExemptMatchesTheShippedProxyFromEnvironment(t *testing.T) {
 			for _, k := range []string{"NO_PROXY", "no_proxy"} {
 				t.Setenv(k, c.env[k])
 			}
-			for _, target := range []string{
-				"http://gateway.lan/v1/models",
-				"https://lan.internal/v1/models",
-				"https://other.lan/v1/models",
-			} {
-				want := stdlibExempt(t, target, c.env)
+			wants := stdlibExemptBatch(t, targets, c.env)
+			for i, target := range targets {
+				want := wants[i]
 				if got := Exempt(urlOf(t, target)); got != want {
 					t.Errorf("%s: Exempt = %v but http.ProxyFromEnvironment = %v (direct); NO_PROXY=%q no_proxy=%q. "+
 						"The exemption reader must take NO_PROXY before no_proxy, as the shipped net/http does (GH-773)",
