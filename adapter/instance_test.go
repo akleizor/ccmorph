@@ -101,8 +101,8 @@ func TestStartInstanceTranslatedInProcessAndDynamicEnsureModel(t *testing.T) {
 	}
 	defer inst.Close()
 
-	if inst.tr == nil || inst.Port <= 0 {
-		t.Fatalf("expected in-process translator and bound shim port, got tr=%v port=%d", inst.tr != nil, inst.Port)
+	if inst.translation.handler == nil || inst.Port <= 0 {
+		t.Fatalf("expected in-process translator and bound shim port, got tr=%v port=%d", inst.translation.handler != nil, inst.Port)
 	}
 
 	call := func(model string) string {
@@ -590,7 +590,7 @@ func TestInstanceTranslatorServeErrorLoggedAndMarksDead(t *testing.T) {
 		t.Fatal("instance should be alive after start")
 	}
 	// Closing the translator listener directly triggers a non-ErrServerClosed error from Serve.
-	if err := inst.trLn.Close(); err != nil {
+	if err := inst.translation.listener.Close(); err != nil {
 		t.Fatalf("trLn.Close: %v", err)
 	}
 

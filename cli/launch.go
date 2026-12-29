@@ -221,14 +221,16 @@ func (l *launchController) launchMain(args []string) int {
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	stopSigs := make(chan struct{})
 	sigExit := make(chan int, 1)
+	mainDone := make(chan struct{})
 	defer func() {
 		signal.Stop(sigs)
 		close(stopSigs)
 	}()
-	go l.session.signals(sigs, stopSigs, sigExit)
+	go l.session.signals(sigs, stopSigs, mainDone, sigExit)
 
 	done := make(chan int, 1)
 	go func() {
+		defer close(mainDone)
 		rc := func() int {
 			defer l.session.stopHelpers()
 			return l.runLaunchMain(args, ticket)
@@ -452,7 +454,7 @@ func (l *runtimeEnv) theme() {
 // runs it owns INT and QUIT (it shares the terminal's process group) and TERM
 // and HUP are forwarded to it; before Claude Code starts, all four signals
 // cancel in-flight pre-launch waits, stop helpers, and end this launch.
-func (l *sessionState) signals(ch chan os.Signal, stop <-chan struct{}, sigExit chan<- int) {
+func (l *sessionState) signals(ch chan os.Signal, stop, mainDone <-chan struct{}, sigExit chan<- int) {
 	for {
 		var s os.Signal
 		select {
@@ -475,6 +477,12 @@ func (l *sessionState) signals(ch chan os.Signal, stop <-chan struct{}, sigExit 
 		}
 		l.mu.Unlock()
 		l.routes.cancelPrep()
+		if mainDone != nil {
+			select {
+			case <-mainDone:
+			case <-time.After(3 * time.Second):
+			}
+		}
 		l.stopHelpers()
 		signal.Reset(sig)
 		syscall.Kill(os.Getpid(), sig)

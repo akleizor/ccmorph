@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
@@ -180,7 +181,10 @@ func SubToken(dir string, read func(string) (string, string, error), auth func(c
 
 // AcquireBridge starts or joins a provider bridge using the core executable at core.
 // The caller owns releasing the returned bridge with the profile auth directory.
-func AcquireBridge(dir, core, coreVersion, logPath, name string, errw io.Writer) (*bridge.SharedBridge, error) {
+func AcquireBridge(ctx context.Context, dir, core, coreVersion, logPath, name string, errw io.Writer) (*bridge.SharedBridge, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	bin, why := bridge.BridgeDriverForConf(filepath.Join(dir, name+".conf")).CheckPrereq(dir, name)
 	if why != "" {
 		return nil, errors.New(why)
@@ -188,8 +192,10 @@ func AcquireBridge(dir, core, coreVersion, logPath, name string, errw io.Writer)
 	root := filepath.Join(dir, "auth")
 	auth := filepath.Join(root, name)
 	start := func() (pid, port, key, tmp string, ok bool) {
-		cmd := exec.Command(core, "util", "bridge-start", name, bin, auth, logPath)
+		cmd := exec.CommandContext(ctx, core, "util", "bridge-start", name, bin, auth, logPath)
 		cmd.Stderr = errw
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+		cmd.WaitDelay = 3 * time.Second
 		out, err := cmd.Output()
 		if err != nil {
 			return "", "", "", "", false
@@ -209,7 +215,7 @@ func AcquireBridge(dir, core, coreVersion, logPath, name string, errw io.Writer)
 		}
 		return pid, port, key, tmp, true
 	}
-	b, ok, err := bridge.AcquireBridge(root, name, coreVersion, start)
+	b, ok, err := bridge.AcquireBridge(ctx, root, name, coreVersion, start)
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +227,7 @@ func AcquireBridge(dir, core, coreVersion, logPath, name string, errw io.Writer)
 
 // resolveNonGatewayTarget resolves subscription, token, and provider targets.
 // The caller owns releasing any returned provider bridge.
-func resolveNonGatewayTarget(typ string, env []string, t agentproxy.Target, dir, profiles, core, coreVersion, logPath, word string, authCmd func(context.Context, string, ...string) *exec.Cmd) (agentproxy.Target, *bridge.SharedBridge, string, error) {
+func resolveNonGatewayTarget(ctx context.Context, typ string, env []string, t agentproxy.Target, dir, profiles, core, coreVersion, logPath, word string, authCmd func(context.Context, string, ...string) *exec.Cmd) (agentproxy.Target, *bridge.SharedBridge, string, error) {
 	switch typ {
 	case "sub":
 		tok, err := SubToken(filepath.Join(profiles, word), quota.SubscriptionToken, authCmd)
@@ -236,7 +242,7 @@ func resolveNonGatewayTarget(typ string, env []string, t agentproxy.Target, dir,
 		}
 		return t, nil, "", nil
 	case "provider":
-		b, err := AcquireBridge(dir, core, coreVersion, logPath, word, io.Discard)
+		b, err := AcquireBridge(ctx, dir, core, coreVersion, logPath, word, io.Discard)
 		if err != nil {
 			return agentproxy.Target{}, nil, "", err
 		}

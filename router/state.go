@@ -97,7 +97,7 @@ type outcome struct {
 	Failure   string `json:"failure,omitempty"`
 	Preflight bool   `json:"preflight_rejected,omitempty"`
 	provider  bool
-	usage
+	Usage     usage `json:",embed"`
 }
 
 func (d Decision) start(id string, attempt int) outcome {

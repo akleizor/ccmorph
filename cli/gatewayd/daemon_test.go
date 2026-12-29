@@ -1561,10 +1561,10 @@ func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
 	}
 
 	// ResolveNonGatewayTarget error cases & provider bridge path
-	if _, _, _, err := resolveNonGatewayTarget("token", nil, agentproxy.Target{}, "", "", "", "", "", "p", nil); err == nil {
+	if _, _, _, err := resolveNonGatewayTarget(context.Background(), "token", nil, agentproxy.Target{}, "", "", "", "", "", "p", nil); err == nil {
 		t.Fatal("expected missing OAuth token error")
 	}
-	if _, _, _, err := resolveNonGatewayTarget("unknown", nil, agentproxy.Target{}, "", "", "", "", "", "p", nil); err == nil {
+	if _, _, _, err := resolveNonGatewayTarget(context.Background(), "unknown", nil, agentproxy.Target{}, "", "", "", "", "", "p", nil); err == nil {
 		t.Fatal("expected unsupported type error")
 	}
 

@@ -15,18 +15,18 @@ import (
 
 func TestDefaultStallAndConnectTimeout(t *testing.T) {
 	s := NewServer("http://127.0.0.1:1")
-	if s.Stall != 0 {
-		t.Fatalf("NewServer default Stall = %v, want 0 (unbounded)", s.Stall)
+	if s.transport.Stall != 0 {
+		t.Fatalf("NewServer default Stall = %v, want 0 (unbounded)", s.transport.Stall)
 	}
 	srv, ln, err := Listen(Hooks{}, Options{Port: 0, Target: "http://127.0.0.1:1"}, func(string) string { return "" })
 	if err != nil {
 		t.Fatalf("Listen default: %v", err)
 	}
 	defer ln.Close()
-	if got := srv.Handler.(*Server).Stall; got != 0 {
+	if got := srv.Handler.(*Server).transport.Stall; got != 0 {
 		t.Fatalf("Listen default Stall = %v, want 0 (unbounded)", got)
 	}
-	if got := ConnectTimeout(s.Stall); got != maxConnectTimeout {
+	if got := ConnectTimeout(s.transport.Stall); got != maxConnectTimeout {
 		t.Fatalf("ConnectTimeout(0) = %v, want %v", got, maxConnectTimeout)
 	}
 	if got := ConnectTimeout(5 * time.Second); got != 5*time.Second {
@@ -46,9 +46,9 @@ func TestClientCancelAbortsUpstreamWithoutStallTimeout(t *testing.T) {
 	defer upstream.Close()
 
 	s := NewServer(upstream.URL)
-	s.RetryTransport = true
-	s.Breaker = NewBreaker()
-	s.Sleep = func(time.Duration) {}
+	s.policy.RetryTransport = true
+	s.policy.Breaker = NewBreaker()
+	s.transport.Sleep = func(time.Duration) {}
 	front := httptest.NewServer(s)
 	defer front.Close()
 
@@ -75,7 +75,7 @@ func TestClientCancelAbortsUpstreamWithoutStallTimeout(t *testing.T) {
 		}
 		<-done
 	}
-	if s.Breaker.wait() != nil {
+	if s.policy.Breaker.wait() != nil {
 		t.Fatal("client cancels must not open the provider breaker")
 	}
 }

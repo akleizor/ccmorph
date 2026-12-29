@@ -29,11 +29,11 @@ func TestExternalDriverManifest(t *testing.T) {
 		t.Fatal("ambient driver lookup")
 	}
 	d := BridgeDriverForIn(dir, "demo")
-	if d.Binary != "fake-driver" || !d.UsesDiscoveredCatalog || d.CheckTimeout != time.Minute || d.UsesAuthDir || d.external.KeyEnv != "CCMORPH_BRIDGE_KEY" || d.external.HealthPath != "/health" {
+	if d.Binary != "fake-driver" || !d.UsesDiscoveredCatalog || d.CheckTimeout != time.Minute || d.UsesAuthDir || d.external.launch.KeyEnv != "CCMORPH_BRIDGE_KEY" || d.external.launch.HealthPath != "/health" {
 		t.Fatalf("unexpected defaults: %+v", d)
 	}
 	argv := []string{"/bin/fake-driver", "serve", "--tmp=/scratch"}
-	if !d.ownsArgv(argv, "/scratch") || d.ownsArgv(argv, "/scrat") || !linesNameBridge(AllBridgeDriversIn(dir), []string{strings.Join(argv, " ")}, "/scratch") {
+	if !d.lifecycle.ownsArgv(argv, "/scratch") || d.lifecycle.ownsArgv(argv, "/scrat") || !linesNameBridge(AllBridgeDriversIn(dir), []string{strings.Join(argv, " ")}, "/scratch") {
 		t.Fatal("wrong scratch ownership")
 	}
 	for _, provider := range []string{"agy", "cliproxyapi", "bad name"} {

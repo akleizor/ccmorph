@@ -46,19 +46,19 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 	var err error
 	s := NewServer(o.Target)
 	s.Hooks = h
-	if s.Stall, err = wire.EnvSeconds(getenv, "CCMORPH_STALL_TIMEOUT", 0); err != nil {
+	if s.transport.Stall, err = wire.EnvSeconds(getenv, "CCMORPH_STALL_TIMEOUT", 0); err != nil {
 		return nil, nil, fmt.Errorf("shim: %w", err)
 	}
-	if s.RetryBase, err = wire.EnvSeconds(getenv, "CCMORPH_RETRY_BASE", 0.5); err != nil {
+	if s.transport.RetryBase, err = wire.EnvSeconds(getenv, "CCMORPH_RETRY_BASE", 0.5); err != nil {
 		return nil, nil, fmt.Errorf("shim: %w", err)
 	}
-	s.Upstream = netroute.Parse(getenv("CCMORPH_UPSTREAM_PROXY"))
+	s.transport.Upstream = netroute.Parse(getenv("CCMORPH_UPSTREAM_PROXY"))
 	if err := configureListenBudget(s, o, getenv); err != nil {
 		return nil, nil, err
 	}
 	s.setClients()
 	if spec := getenv("CCMORPH_MODEL_ROUTE"); spec != "" {
-		if s.Routes, err = newModelRoutes(spec, s.remote); err != nil {
+		if s.Routes, err = newModelRoutes(spec, s.transport.remote); err != nil {
 			return nil, nil, fmt.Errorf("shim: %w", err)
 		}
 		if o.EnsureModel != nil {
@@ -75,10 +75,10 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 	if err := configureListenMask(s, getenv); err != nil {
 		return nil, nil, err
 	}
-	s.PreserveIDs, s.RandomDeviceID, s.RetryTransport = o.PreserveIDs, o.RandomDeviceID, o.RetryTransport
-	s.KeepAdvisor = wire.EngineBool(getenv("CCMORPH_KEEP_ADVISOR"))
-	if s.RetryTransport {
-		s.Breaker = NewBreaker()
+	s.policy.PreserveIDs, s.policy.RandomDeviceID, s.policy.RetryTransport = o.PreserveIDs, o.RandomDeviceID, o.RetryTransport
+	s.policy.KeepAdvisor = wire.EngineBool(getenv("CCMORPH_KEEP_ADVISOR"))
+	if s.policy.RetryTransport {
+		s.policy.Breaker = NewBreaker()
 	}
 	// Loopback only; no reverse lookup of the name (it can stall startup on macOS).
 	ln, err := listenFn("tcp4", "127.0.0.1:"+strconv.Itoa(o.Port))
@@ -99,9 +99,9 @@ func configureListenBudget(s *Server, o Options, getenv func(string) string) err
 		}
 	}
 	if b != nil {
-		s.Budget = NewLaunchAllowance(b)
+		s.policy.Budget = NewLaunchAllowance(b)
 	}
-	s.Guarded = o.Guarded || b != nil
+	s.policy.Guarded = o.Guarded || b != nil
 	return nil
 }
 

@@ -109,8 +109,9 @@ func (flow *adapterSession) providerStart(name string) bool {
 		return false
 	}
 	flow.env.logInit()
-	b, err := gatewayd.AcquireBridge(flow.env.dir, filepath.Join(flow.env.libexec, "ccmorph-core"), Version, logOrNull(flow.env), name, os.Stderr)
-	if err != nil && !errors.Is(err, bridge.ErrBridgeNotStarted) {
+	ctx := flow.prepCtx()
+	b, err := gatewayd.AcquireBridge(ctx, flow.env.dir, filepath.Join(flow.env.libexec, "ccmorph-core"), Version, logOrNull(flow.env), name, os.Stderr)
+	if err != nil && !errors.Is(err, bridge.ErrBridgeNotStarted) && ctx.Err() == nil {
 		flow.env.err(err.Error())
 	}
 	if err != nil {

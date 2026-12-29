@@ -26,7 +26,7 @@ type Runtime struct {
 	Now    func() time.Time
 	Getenv func(string) string
 
-	runtimeInstall
+	install     runtimeInstall
 	CorePath    string
 	CoreVersion string
 
@@ -79,7 +79,7 @@ func newRuntime(executable string, stdout, stderr io.Writer, getenv func(string)
 		Now:    now,
 		Getenv: getenv,
 
-		runtimeInstall: runtimeInstall{
+		install: runtimeInstall{
 			Executable:   executable,
 			Here:         install.Here,
 			InstallRoot:  install.InstallRoot,

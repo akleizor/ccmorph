@@ -24,7 +24,7 @@ func GeminiEndpoint(base, model string, stream bool) string {
 }
 
 func (geminiCodec) endpoint(c *snapshot, route ModelRoute, stream bool) string {
-	return GeminiEndpoint(c.Upstream, route.Name, stream)
+	return GeminiEndpoint(c.cfg.Upstream, route.Name, stream)
 }
 
 func geminiImage(b object) object {

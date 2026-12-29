@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/util/modelid"
@@ -110,6 +111,8 @@ func defaultCoreRunner(ctx context.Context, corePath, argv0 string, args []strin
 		cmd.Args = append([]string{argv0}, args...)
 	}
 	cmd.Stdin = nil
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 3 * time.Second
 	if env != nil {
 		cmd.Env = env
 	}

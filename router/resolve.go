@@ -162,7 +162,7 @@ func labels(c Config, o Option, state map[string]record) Label {
 		family = "claude"
 	}
 	for _, a := range modelid.TierWords() {
-		if strings.HasPrefix(base(o.Model), "claude-"+a+"-") || len(o.aliases) == 1 && a == o.aliases[0] {
+		if strings.HasPrefix(base(o.Model), "claude-"+a+"-") || len(o.details.aliases) == 1 && a == o.details.aliases[0] {
 			tier = aliasTier(a)
 			break
 		}
@@ -180,32 +180,32 @@ func classifyRoutes(ctx context.Context, c Config, r *Request) error {
 	}
 	minimum := floor(c, *r, metric)
 	dirty := map[string]record{}
-	for i, o := range r.routes {
+	for i, o := range r.snap.routes {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if !eligibleForLabel(c, *r, o) {
 			continue
 		}
-		if score, _ := r.scores[index(o.Model)].metric(metric, r.effort); score < minimum {
+		if score, _ := r.snap.scores[index(o.Model)].metric(metric, r.effort); score < minimum {
 			continue
 		}
 		key := "label:" + o.Model
-		hit := r.state[key]
-		r.routes[i].Label = labels(c, o, r.state)
-		if hit.Until > r.now || hit.Label == nil && r.routes[i].Tier != "" {
+		hit := r.snap.state[key]
+		r.snap.routes[i].Label = labels(c, o, r.snap.state)
+		if hit.Until > r.snap.now || hit.Label == nil && r.snap.routes[i].Label.Tier != "" {
 			continue
 		}
-		rec, err := classifyRoute(ctx, c, o.Model, r.now)
+		rec, err := classifyRoute(ctx, c, o.Model, r.snap.now)
 		if err != nil {
 			return err
 		}
-		r.state[key] = rec
+		r.snap.state[key] = rec
 		dirty[key] = rec
-		r.routes[i].Label = labels(c, o, r.state)
+		r.snap.routes[i].Label = labels(c, o, r.snap.state)
 	}
-	if !r.preview && len(dirty) > 0 {
-		_ = changeState(r.now, func(m map[string]record) error {
+	if !r.mode.preview && len(dirty) > 0 {
+		_ = changeState(r.snap.now, func(m map[string]record) error {
 			maps.Copy(m, dirty)
 			return nil
 		})
@@ -286,7 +286,7 @@ func (rt routerRuntime) resolve(ctx context.Context, c Config, r *Request) (Deci
 		return Decision{}, err
 	}
 	now := time.Now()
-	judgeOn := !r.noJudge && !r.fullPin && (c.Decider != nil || c.Classifier != nil)
+	judgeOn := !r.mode.noJudge && !r.mode.fullPin && (c.Decider != nil || c.Classifier != nil)
 	if judgeOn {
 		if err := classifyTask(ctx, c, r); err != nil {
 			return Decision{}, err
@@ -302,7 +302,7 @@ func (rt routerRuntime) resolve(ctx context.Context, c Config, r *Request) (Deci
 	if err := ctx.Err(); err != nil {
 		return Decision{}, err
 	}
-	r.snapshot = s
+	r.snap = s
 	if judgeOn {
 		if err := classifyRoutes(ctx, c, r); err != nil {
 			return Decision{}, err

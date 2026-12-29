@@ -210,7 +210,7 @@ func (s *Server) rewrite(b []byte, answerAs string, spaced, preserveIDs bool) ([
 	if len(b) == 0 || !validJSON(b) {
 		return b, false
 	}
-	w := &walker{b: b, s: s, answerAs: answerAs, keepIDs: s.PreserveIDs || preserveIDs, dropEmpty: true}
+	w := &walker{b: b, s: s, answerAs: answerAs, keepIDs: s.policy.PreserveIDs || preserveIDs, dropEmpty: true}
 	w.walk(skipWS(b, 0), 0, false, modeTop, false)
 	if w.tooDeep || len(w.edits) == 0 {
 		return b, false

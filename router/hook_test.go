@@ -69,8 +69,8 @@ func hookSetup(t *testing.T, cfg Config, confs map[string]string) hookEnv {
 	if err := os.WriteFile(benchPath, []byte(`{"models":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg.BenchmarksFile = benchPath
-	cfg.BenchmarksURL = ""
+	cfg.Benchmarks.BenchmarksFile = benchPath
+	cfg.Benchmarks.BenchmarksURL = ""
 	if cfg.Labels == nil {
 		cfg.Labels = hookDefaultLabels()
 	}
@@ -700,7 +700,7 @@ func TestHookSettlement(t *testing.T) {
 			t.Fatalf("outcomes count = %d, want 1", len(rows))
 		}
 		got := rows[0]
-		if got.ID != "tu-ok" || got.Failure != "" || got.End == 0 || got.usage != (usage{In: 100, Out: 20, Write: 50, Read: 10}) {
+		if got.ID != "tu-ok" || got.Failure != "" || got.End == 0 || got.Usage != (usage{In: 100, Out: 20, Write: 50, Read: 10}) {
 			t.Fatalf("outcome = %+v, unexpected fields", got)
 		}
 	})

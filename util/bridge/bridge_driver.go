@@ -38,7 +38,7 @@ type BridgeDriver struct {
 	VerifyLogin             func(context.Context, string) bool
 	QuotaCommand            string
 	UsesDiscoveredCatalog   bool
-	bridgeLifecycle
+	lifecycle               bridgeLifecycle
 }
 
 type bridgeLifecycle struct {
@@ -60,7 +60,7 @@ const agyServe = "agy-serve"
 var bridgeDrivers = []BridgeDriver{
 	{
 		Binary: "cliproxyapi", UsesAuthDir: true,
-		bridgeLifecycle: bridgeLifecycle{
+		lifecycle: bridgeLifecycle{
 			Start:    startClipBridge,
 			ownsArgv: func(argv []string, tmp string) bool { return slices.Contains(argv, filepath.Join(tmp, "config.yaml")) },
 			namesDir: func(line, tmp string) bool { return strings.Contains(line, filepath.Join(tmp, "config.yaml")) },
@@ -195,7 +195,7 @@ func driverForArgvIn(stateDir string, argv []string) BridgeDriver {
 		d := BridgeDriverFor(strings.TrimSuffix(agyServe, "-serve"))
 		d.external = nil
 		d.CoreStamped = true
-		d.ownsArgv = func(argv []string, tmp string) bool {
+		d.lifecycle.ownsArgv = func(argv []string, tmp string) bool {
 			for i := 2; i+1 < len(argv); i++ {
 				if argv[i] == "--tmp" && argv[i+1] == tmp {
 					return true
@@ -203,11 +203,11 @@ func driverForArgvIn(stateDir string, argv []string) BridgeDriver {
 			}
 			return false
 		}
-		d.stale = staleCoreBridge
+		d.lifecycle.stale = staleCoreBridge
 		return d
 	}
 	for _, d := range AllBridgeDriversIn(stateDir) {
-		if d.matchesArgv != nil && d.matchesArgv(argv) {
+		if d.lifecycle.matchesArgv != nil && d.lifecycle.matchesArgv(argv) {
 			return d
 		}
 	}
@@ -217,7 +217,7 @@ func driverForArgvIn(stateDir string, argv []string) BridgeDriver {
 func (d BridgeDriver) answers(port, key string) (answered bool, coreID string, hasCoreID bool) {
 	// Health avoids slow listings; older daemons may only list.
 	if d.external != nil {
-		id, ok := probeHealthPath(port, d.external.HealthPath)
+		id, ok := probeHealthPath(port, d.external.launch.HealthPath)
 		return ok, id, ok
 	}
 	if d.CoreStamped {
@@ -233,7 +233,7 @@ func staleDriver(argv []string, argvOK bool, port, tmp, confPath, coreID, coreVe
 		return BridgeDriver{}, false
 	}
 	d := driverForArgvIn(filepath.Dir(confPath), argv)
-	return d, d.stale != nil && !(held && d.replaceBeforeStart) && d.ownsArgv(argv, tmp) && d.stale(argv, port, tmp, confPath, coreID, coreVersion, hasCoreID, held)
+	return d, d.lifecycle.stale != nil && !(held && d.lifecycle.replaceBeforeStart) && d.lifecycle.ownsArgv(argv, tmp) && d.lifecycle.stale(argv, port, tmp, confPath, coreID, coreVersion, hasCoreID, held)
 }
 
 // probeAgyCore reads a live agy-serve bridge's /health response and binary

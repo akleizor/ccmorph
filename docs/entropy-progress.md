@@ -23,7 +23,8 @@ in [docs/adr/README.md](adr/README.md).
     `TestHTTPServersUseBoundedShutdown`
   - `cmd/ccmorph-core/complexity_guard_test.go`:
     `TestNoFunctionExceedsComplexityOrLength`, `TestUtilPackageScopeBudget`,
-    `TestCLIStructAndMethodLimits`, `TestNoStructExceedsFieldLimit`
+    `TestCLIStructAndMethodLimits`, `TestNoStructExceedsFieldLimit`,
+    `TestNoTypeExceedsMethodLimit`
   - `adapter/client_factory_test.go`: `TestOnlyTheProbeClientFactoryBuildsAnHTTPClient`
   - `cli/verb_lists_test.go`: `TestDispatchAnswersExactlyTheListedVerbs`
   - `cli/verbs_msg_test.go`: `TestVerbsMsgPlacement`

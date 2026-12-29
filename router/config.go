@@ -59,10 +59,10 @@ type Config struct {
 	AdvisorOnly    []string            `json:"advisor_only,omitempty"`
 	TimeValue      float64             `json:"time_value,omitempty"`
 	Timeout        float64             `json:"timeout,omitempty"`
-	benchmarkSources
-	Rulers     map[string]string `json:"rulers,omitempty"`
-	Decider    *judge            `json:"decider,omitempty"`
-	Classifier *judge            `json:"classifier,omitempty"`
+	Benchmarks     benchmarkSources    `json:",embed"`
+	Rulers         map[string]string   `json:"rulers,omitempty"`
+	Decider        *judge              `json:"decider,omitempty"`
+	Classifier     *judge              `json:"classifier,omitempty"`
 }
 
 type benchmarkSources struct {
@@ -162,11 +162,11 @@ func (rt routerRuntime) inventoryContext(ctx context.Context, c Config, r Reques
 	for _, path := range util.ValidConfs(paths.ProfileRoot()) {
 		names = append(names, strings.TrimSuffix(filepath.Base(path), ".conf"))
 	}
-	s.entries = rt.readings(ctx, names, now, r.refresh, r.preview || r.native)
+	s.entries = rt.readings(ctx, names, now, r.mode.refresh, r.mode.preview || r.mode.native)
 	if err := ctx.Err(); err != nil {
 		return s, err
 	}
-	s.scores = benchmarks(ctx, c, r.refresh)
+	s.scores = benchmarks(ctx, c, r.mode.refresh)
 	if err := ctx.Err(); err != nil {
 		return s, err
 	}
@@ -185,7 +185,7 @@ func (rt routerRuntime) inventoryContext(ctx context.Context, c Config, r Reques
 		s.entries[name] = e
 		for _, o := range served(name, f, r, e) {
 			o.Class = servedClass(c.Profiles[name].Class, f)
-			o.in, o.out, _ = book.Lookup(o.Model)
+			o.details.in, o.details.out, _ = book.Lookup(o.Model)
 			o.Label = labels(c, o, s.state)
 			s.routes = append(s.routes, o)
 		}
@@ -208,7 +208,7 @@ func addProviderWindowModels(f map[string]string, e quota.Entry, add func(string
 }
 
 func edgeTiersFor(name string, r Request, mapping map[string]string) (map[string]string, map[string]string) {
-	if !r.edge {
+	if !r.mode.edge {
 		return nil, mapping
 	}
 	bridge := filepath.Join(paths.ProfileRoot(), "profiles", ".rc-bridge")
@@ -252,7 +252,7 @@ func served(name string, f map[string]string, r Request, e quota.Entry) []Option
 	for _, a := range modelid.TierWords() {
 		key := modelid.TierEnvKey(a)
 		id := cmp.Or(held[a], f["env."+key])
-		if name == r.home && !r.edge {
+		if name == r.home && !r.mode.edge {
 			id = cmp.Or(os.Getenv(key), id)
 		}
 		if first && id == "" {
@@ -265,7 +265,7 @@ func served(name string, f map[string]string, r Request, e quota.Entry) []Option
 		if target := mapping[m]; target != "" && target != m {
 			continue
 		}
-		opts = append(opts, Option{Profile: name, Model: m, routeDetails: routeDetails{aliases: models[m], kind: f["type"]}})
+		opts = append(opts, Option{Profile: name, Model: m, details: routeDetails{aliases: models[m], kind: f["type"]}})
 	}
 	return opts
 }

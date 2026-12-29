@@ -332,7 +332,7 @@ MCP credentials (through capsules), settings, history, and tooling are **global 
 | Session history | global, merged per profile | every profile links `projects/`, `paste-cache` and `history.jsonl` into `~/.claude`, so `/resume`, the prompt history and pasted text see every profile's sessions (#177). A profile's pre-existing history merges into the store first, by copy-and-verify — destination-local temp file, fsync, size and hash read back, a `link(2)` publish that never overwrites — so a store on another filesystem, reached through a link, takes every file; the originals go only where nothing touched them since the walk, and only the dirs left empty are removed — a file that arrives mid-merge, or a line appended to a copied file, keeps the profile on its own dir for the next launch. Prompt history shares by appending, under one machine-wide lock beside the shared file, the records the shared file lacks (deduplicated, in their own timestamp order): the file's inode never changes, so concurrent merges and concurrent claude appends lose nothing. A same-name entry the store already holds wins unless it is a carried link giving way or a byte-identical duplicate; a divergent one is kept side by side in `projects.premigration.<pid>.<n>` and reported. A profile with a live session (`sessions/<pid>.json`, checked under the profile's setup lock) is left unchanged at launch — no swap, no failure — and merges at the next idle launch, because Claude Code's sandbox quarantines a replaced `projects/` and its transcript appends reopen by pathname. A merge that cannot complete leaves the profile on its own copy, logged, and the launch still succeeds. A profile whose `projects` links at the user's own store on another disk merges the same way, its disk left intact. A hop, or `--resume <id>` naming a session from anywhere, links that one transcript and its sidecar dir into the target (`carrySession` (`cli/run_session.go`)); Claude Code appends through the link, so the history stays one file. |
 | Adapter probe cache | **per endpoint**, shared across profiles | `.adapter-cache/<sha256(base_url)[:16]>.json`, beside the profile dirs — keyed by endpoint so a second profile on an already-classified gateway starts instantly; the stored `endpoint` is re-checked on read, so a moved URL or hash collision re-probes instead of mis-serving |
 | Adapter runtime config and auth | per adapter | mode-0700 directory under `${TMPDIR:-/tmp}`; removed when the adapter exits |
-| Gateway adapter (record, mutex, users lock, log) | per (profile, conf, core binary) — shared by every session and model on that profile | `<state>/auth/.<profile>.adapter.<key>{,.lock,.users,.log}`; `rm` and `mv` of the profile take them. The log holds one adapter's lifetime, so a launch ending never takes it away |
+| Gateway adapter daemon (socket, lock, log) | single daemon per state dir — shared by every gateway profile, session, and model | `<state>/run/daemon.sock` (mode `0600`), `<state>/run/daemon.lock`, `<state>/run/daemon.log`; sessions hold streaming HTTP `POST /lease` connections over the Unix socket instead of per-adapter lock/users files (see [ADR-0002](adr/0002-single-daemon-leases-and-handover.md)) |
 | `settings.json` | **generated** per profile | canonical `~/.claude/settings.json` + the profile's `settings.profile.json` layer + saved model defaults, written by `settings-compose` at launch; edits made to it are folded back into the layer — see [Launch contract](#launch-contract-arguments-pass-through) |
 | Shared harness layer — `skills`, `plugins`, `commands`, `hooks`, `output-styles`, `rules`, `agents`, `session-env`, `file-history`, `CLAUDE.md`, `keybindings.json`, `settings.local.json` | global | one manifest (`sharedDirs` and `sharedFiles = []string` in `cli/store/profile_links.go`), symlinked into `~/.claude`. Dirs are created-and-linked even while empty, so content installed later reaches every profile; a file appearing in `~/.claude` after a profile existed is linked by the next launch's setup pass. A profile-local REAL dir is merged into the shared store and linked only for the mergeable stores — `rules`, `agents`, `session-env`, `file-history`, `paste-cache` — never overwriting an existing entry (a divergent same-name file is parked beside the profile dir and reported, and the originals go only after every file verified). Links move as links, not followed (a symlinked dir is one link): an absolute link as is, a relative one rewritten to an absolute path — into the shared store when its target is inside the migrated tree, else to the target's physical path — and its original is removed only once the new link exists; one that resolves nowhere, or cannot be created in the store, is parked with the divergent keeps in `<name>.premigration.<pid>.<n>` and reported, to be reconciled through its owning tool instead. A profile-local real file is a deliberate override, respected. Claude may persist the profile spelling used during installation in its plugin indexes; `NormalizePluginIndex` maps only those stale `installLocation`/`installPath` prefixes back to an existing canonical `~/.claude/plugins` target. It never changes source URLs, package metadata, or missing targets. |
 | Translator instance | per credential domain — one adapter per credential domain | one adapter (and its translator child) per key of profile, conf content and core binary, however many sessions or models use it: a hundred sessions across every model on one gateway run one adapter. Native endpoints use none |
@@ -526,10 +526,10 @@ a shell redirection to an unwritable log fails before the adapter process starts
 The adapter therefore probes the log path first and falls back to `/dev/null`, so
 optional diagnostics can never become a launch dependency.
 
-The one exception is a gateway adapter's own stderr: it is shared by sessions, so it
-logs beside its record (`<state>/auth/.<profile>.adapter.<key>.log`), emptied when
-a new adapter starts for that key, never into the log of the launch that
-happened to start it.
+The one exception is the auto-spawned gateway adapter daemon's own stderr: it
+is shared across leased gateway sessions, so it logs to
+`<state>/run/daemon.log` (`DaemonLogPath`), never into the log of the launch
+that happened to spawn it.
 
 ### The isolation boundary is the credential, not the profile
 
@@ -710,17 +710,28 @@ above; it is not an argument for one process per profile.
 
 ### Supervision details that were each a bug once
 
-- Cleanup runs on **EXIT only**. The pre-existing `trap ':' INT` must stay: an
-  INT handler unwinds the relay loop and loses a queued profile hop.
-- `SIGHUP` is trapped. Without it, `tmux kill-session` left a `0600` config
-  holding the credential on disk.
-- `--parent-pid` watchdog: an adapter started with it exits when that process dies; a shared adapter instead exits when no session holds its users lock **[test]**.
+- Signal handling runs in Go (`cli/launch.go`): while Claude Code is running,
+  `SIGINT` and `SIGQUIT` belong to Claude Code's foreground terminal group (so
+  interactive Ctrl-C never unwinds the relay loop or loses a queued profile
+  hop), and `SIGTERM`/`SIGHUP` are forwarded to the child; before Claude Code
+  starts, all four signals cancel in-flight pre-launch waits (reachability
+  probes, hooks, provider bridge startup, and daemon leases), wait for cleanup,
+  and exit with the signal.
+- `SIGHUP` is trapped so `tmux kill-session` runs helper cleanup instead of
+  leaving credentials or detached helpers behind.
+- `--parent-pid` watchdog: a private guarded adapter started with it exits when
+  that launcher process dies; shared gateway adapters instead run inside the
+  single daemon and evict after their last streaming `/lease` disconnects
+  **[test]**.
 - Adapter reconciliation happens **inside** the relay loop, because a hop changes
   the profile and therefore the required instance.
-- **The adapter always runs locally**, in the launcher's own process tree, so it
-  inherits the launcher's environment — including any ambient proxy. Nothing on the
-  launch path sets or clears `HTTPS_PROXY` for it; only the Claude child of a native
-  router-on launch gets a different one (the agent proxy's) **[test]**.
+- **The single daemon runs locally** on loopback, auto-spawned in its own session
+  (`Setsid`) so one launcher's terminal signals cannot kill adapters leased by
+  other sessions, or supervised via `ccmorph serve`; it inherits the ambient
+  environment of the process that started it (including any ambient proxy, while
+  per-profile `env.CCMORPH_UPSTREAM_PROXY` overrides the route per adapter). Only
+  the Claude child of a router-on or budget-guarded launch gets the local agent
+  proxy **[test]**.
 - **A subprocess that must REACH the endpoint asks for the route, not just the
   environment.** `ccmorph _env` answers "what does this account launch as", which
   for every type but `provider` is also enough to dial it. A `provider` has no

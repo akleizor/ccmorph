@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -94,17 +95,25 @@ func parseHandle(raw string) (pid, port, key, tmp string, ok bool) {
 	return f[0], f[1], f[2], f[3], true
 }
 
-// AcquireBridge returns the profile's running bridge, or starts one with start.
+// AcquireBridge returns the profile's running bridge, or starts one with start,
+// honouring ctx cancellation on lock waits and tearing down any unrecorded
+// bridge if ctx cancels before publication.
 // Files <root>/.<name>.bridge{,.lock,.users} hold its handle, the start/stop
 // mutex and the users' shared locks. Ok is false when start failed; err names
 // any other refusal in words the launch prints.
-func AcquireBridge(root, name, coreVersion string, start func() (pid, port, key, tmp string, ok bool)) (*SharedBridge, bool, error) {
+func AcquireBridge(ctx context.Context, root, name, coreVersion string, start func() (pid, port, key, tmp string, ok bool)) (*SharedBridge, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, false, fmt.Errorf("could not create bridge dir %s: %w", root, err)
 	}
 	b := &SharedBridge{SharedDaemon: bridgeDaemon(root, name)}
 	base := b.State
-	mu, users, held, err := b.Acquire(true)
+	mu, users, held, err := b.Acquire(ctx, true)
 	if mu != nil {
 		defer mu.Close()
 	}
@@ -121,11 +130,30 @@ func AcquireBridge(root, name, coreVersion string, start func() (pid, port, key,
 	if reused {
 		return b, true, nil
 	}
+	if err := ctx.Err(); err != nil {
+		users.Close()
+		return nil, false, err
+	}
 	pid, port, key, tmp, ok := start()
 	if !ok {
 		users.Close()
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
 		return nil, false, ErrBridgeNotStarted
 	}
+	if err := ctx.Err(); err != nil {
+		// Context cancelled right after start() returned a fresh bridge: stop it
+		// before returning so no unrecorded bridge survives on this auth dir.
+		n, _ := strconv.Atoi(pid)
+		bridgeStop(n, tmp, filepath.Join(root, name))
+		users.Close()
+		return nil, false, err
+	}
+	return b.publishStartedBridge(root, stateDir, name, base, pid, port, key, tmp, replacePID, replaceTmp, users)
+}
+
+func (b *SharedBridge) publishStartedBridge(root, stateDir, name, base, pid, port, key, tmp, replacePID, replaceTmp string, users *os.File) (*SharedBridge, bool, error) {
 	b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
 	b.instanceUsers = util.LockInstanceUsers(tmp, BridgeHoldersPath(tmp))
 	if werr := b.WriteRecord(pid, port, key, tmp); werr != nil {
@@ -175,7 +203,7 @@ func (b *SharedBridge) reuseRecordedBridge(stateDir, name, coreVersion string, h
 		if wantProvider := ProviderOf(confPath); wantProvider != "" {
 			liveDriver := driverForArgvIn(stateDir, argv)
 			wantDriver := BridgeDriverForIn(stateDir, wantProvider)
-			if (liveDriver.Binary != wantDriver.Binary || liveDriver.provider != wantDriver.provider) && liveDriver.ownsArgv(argv, tmp) {
+			if (liveDriver.Binary != wantDriver.Binary || liveDriver.provider != wantDriver.provider) && liveDriver.lifecycle.ownsArgv(argv, tmp) {
 				if held {
 					return false, "", "", fmt.Errorf("profile '%s' now uses %s, while another session still holds its running %s bridge; quit that session first", name, wantDriver.DisplayBinary(), liveDriver.DisplayBinary())
 				}
@@ -193,7 +221,7 @@ func (b *SharedBridge) reuseRecordedBridge(stateDir, name, coreVersion string, h
 		b.instanceUsers = util.LockInstanceUsers(tmp, BridgeHoldersPath(tmp))
 		return true, "", "", nil
 	}
-	if driver.replaceBeforeStart {
+	if driver.lifecycle.replaceBeforeStart {
 		stopIfOurs(stateDir, pid, tmp)
 	} else if !held {
 		return false, pid, tmp, nil
@@ -213,7 +241,7 @@ func owns(stateDir string, pid int, tmp string) (yours, known bool) {
 		return false, true
 	}
 	return ownedDaemon(pid, func(argv []string) bool {
-		return driverForArgvIn(stateDir, argv).ownsArgv(argv, tmp)
+		return driverForArgvIn(stateDir, argv).lifecycle.ownsArgv(argv, tmp)
 	})
 }
 

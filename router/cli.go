@@ -27,12 +27,12 @@ Read the brief from words or stdin. task and --dry-run never run a worker.
   -- --mcp-config FILE              attach servers to the isolated worker`
 
 func (rt routerRuntime) status(c Config, refresh, jsonOut bool, out io.Writer) error {
-	r := Request{domain: "writing", effort: "medium", requestMode: requestMode{preview: true, refresh: refresh, noJudge: true}}
+	r := Request{domain: "writing", effort: "medium", mode: requestMode{preview: true, refresh: refresh, noJudge: true}}
 	s, err := rt.inventoryContext(context.Background(), c, r, time.Now())
 	if err != nil {
 		return err
 	}
-	r.snapshot = s
+	r.snap = s
 	d, _ := Decide(c, r)
 	if jsonOut {
 		return json.NewEncoder(out).Encode(object{"enabled": c.Enabled, "routes": s.routes, "pick": d.Pick, "notes": s.notes})
@@ -173,13 +173,13 @@ func isRouterValFlag(verb, k string, task bool, vals map[string]*string) bool {
 func parseMainArgs(verb string, args []string) (job, map[string]string, string) {
 	var j job
 	task := verb == "task" || verb == "dispatch"
-	j.preview = verb == "task"
+	j.req.mode.preview = verb == "task"
 	flags := map[string]string{}
 	var words []string
 	var vals map[string]*string
 	if task {
-		vals = map[string]*string{"--domain": &j.domain, "--tier": &j.tier, "--lang": &j.lang, "--effort": &j.effort, "--ruler": &j.ruler,
-			"--profile": &j.profile, "--model": &j.model, "--family": &j.family, "--cwd": &j.cwd, "--id": &j.id, "--budget": &j.budget}
+		vals = map[string]*string{"--domain": &j.req.domain, "--tier": &j.req.tier, "--lang": &j.req.lang, "--effort": &j.req.effort, "--ruler": &j.req.ruler,
+			"--profile": &j.req.profile, "--model": &j.req.model, "--family": &j.req.family, "--cwd": &j.cwd, "--id": &j.id, "--budget": &j.budget}
 	}
 	for len(args) > 0 {
 		k := args[0]
@@ -209,8 +209,8 @@ func parseMainArgs(verb string, args []string) (job, map[string]string, string) 
 			return j, flags, unexpectedArg(k)
 		}
 	}
-	j.prompt = strings.Join(words, " ")
-	j.refresh, j.noJudge = flags["--refresh"] != "", flags["--no-decider"] != ""
+	j.req.prompt = strings.Join(words, " ")
+	j.req.mode.refresh, j.req.mode.noJudge = flags["--refresh"] != "", flags["--no-decider"] != ""
 	return j, flags, ""
 }
 
@@ -249,7 +249,7 @@ func (rt routerRuntime) runPreview(verb string, c Config, j job, jsonOut, explai
 			return 2
 		}
 	}
-	d, err := rt.resolve(context.Background(), c, &j.Request)
+	d, err := rt.resolve(context.Background(), c, &j.req)
 	if jsonOut {
 		_ = json.NewEncoder(stdout).Encode(d)
 	}
@@ -259,7 +259,7 @@ func (rt routerRuntime) runPreview(verb string, c Config, j job, jsonOut, explai
 	}
 	if !jsonOut {
 		o := d.Pick
-		fmt.Fprintf(stdout, "→ %s · %s · effort %s · %s · %s · λ %.2f (%s)\n", o.Profile, o.Model, o.Effort, strings.TrimSuffix(j.domain+"/"+j.tier, "/"), o.Class, o.Lambda, cmp.Or(o.Window, o.Class))
+		fmt.Fprintf(stdout, "→ %s · %s · effort %s · %s · %s · λ %.2f (%s)\n", o.Profile, o.Model, o.Effort, strings.TrimSuffix(j.req.domain+"/"+j.req.tier, "/"), o.Class, o.Lambda, cmp.Or(o.Window, o.Class))
 		if explain {
 			for _, a := range d.Shortlist {
 				fmt.Fprintf(stdout, "  %s · %s · λ %.2f (%s) · $%.4f\n", a.Profile, a.Model, a.Lambda, cmp.Or(a.Window, a.Class), a.Cost)
@@ -273,21 +273,21 @@ func (rt routerRuntime) runPreview(verb string, c Config, j job, jsonOut, explai
 }
 
 func (rt routerRuntime) runTaskVerb(verb string, c Config, j job, flags map[string]string, stdin io.Reader, stdout, stderr io.Writer, bad func(string) int, fail func(error) int) int {
-	if j.prompt == "" {
+	if j.req.prompt == "" {
 		p, err := readStdinPrompt(stdin)
 		if err != nil {
 			return fail(err)
 		}
-		j.prompt = p
+		j.req.prompt = p
 	}
-	if j.prompt == "" {
+	if j.req.prompt == "" {
 		return bad(verb + " needs a task: give it as words or on stdin")
 	}
-	if err := directive(&j.Request); err != nil {
+	if err := directive(&j.req); err != nil {
 		return bad(err.Error())
 	}
-	j.preview = j.preview || flags["--dry-run"] != ""
-	if !j.preview {
+	j.req.mode.preview = j.req.mode.preview || flags["--dry-run"] != ""
+	if !j.req.mode.preview {
 		return rt.dispatch(c, j, stdout, stderr)
 	}
 	return rt.runPreview(verb, c, j, flags["--json"] != "", flags["--explain"] != "", stdout, stderr)
@@ -322,10 +322,10 @@ func (rt routerRuntime) main(args []string, stdin io.Reader, stdout, stderr io.W
 		return bad(badMsg)
 	}
 	if verb == "on" || verb == "off" || verb == "set" {
-		if err := configure(verb, j.prompt, flags); err != nil {
+		if err := configure(verb, j.req.prompt, flags); err != nil {
 			return fail(err)
 		}
-		fmt.Fprintf(stdout, "Router %s. %s\n", verb, j.prompt)
+		fmt.Fprintf(stdout, "Router %s. %s\n", verb, j.req.prompt)
 		return 0
 	}
 	c, err := LoadConfig()
@@ -333,7 +333,7 @@ func (rt routerRuntime) main(args []string, stdin io.Reader, stdout, stderr io.W
 		return fail(err)
 	}
 	if verb == "status" {
-		return fail(rt.status(c, j.refresh, flags["--json"] != "", stdout))
+		return fail(rt.status(c, j.req.mode.refresh, flags["--json"] != "", stdout))
 	}
 	if verb != "task" && verb != "dispatch" {
 		return bad(unexpectedArg(verb))

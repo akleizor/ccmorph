@@ -74,7 +74,9 @@ type Options struct {
 
 // Proxy is one session's agent proxy.
 type Proxy struct {
-	Options
+	// Dir is the active picks directory exposed to the launcher.
+	Dir  string
+	opts Options
 
 	serveLog        func(string, ...any)
 	ca              *CA
@@ -166,7 +168,7 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 	if budget == nil && (o.Profile != "" || o.ConfDir != "" || o.Edge != nil) {
 		budget = NewBudgetGate(o.ConfDir)
 	}
-	p := &Proxy{Options: o, serveLog: serveLog, ca: ca, leaf: leaf, ln: ln, budget: budget, shutdownTimeout: proxyShutdownTimeout}
+	p := &Proxy{Dir: o.Dir, opts: o, serveLog: serveLog, ca: ca, leaf: leaf, ln: ln, budget: budget, shutdownTimeout: proxyShutdownTimeout}
 	p.rp = p.reverseProxy()
 	p.srv = &http.Server{Handler: p, ReadHeaderTimeout: 30 * time.Second}
 	go serveProxyHTTP(p.srv, ln, serveLog)
@@ -198,7 +200,7 @@ func shutdownProxyHTTP(ctx context.Context, srv *http.Server) {
 }
 
 func (p *Proxy) reverseProxy() *httputil.ReverseProxy {
-	o := p.Options
+	o := p.opts
 	tr := proxyTransport(o.Upstream, o.TLS)
 	if o.Ticket != nil {
 		tr.DisableKeepAlives = true
@@ -230,7 +232,7 @@ func (p *Proxy) reverseProxy() *httputil.ReverseProxy {
 		},
 		ModifyResponse: p.modifyResponse,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			p.Logf("agent proxy: %s %s: %v", r.Method, r.URL.Host, err)
+			p.opts.Logf("agent proxy: %s %s: %v", r.Method, r.URL.Host, err)
 			writeAPIError(w, http.StatusBadGateway, "agent proxy: "+r.URL.Host+": "+err.Error())
 		},
 	}
@@ -242,7 +244,7 @@ func (p *Proxy) modifyResponse(r *http.Response) error {
 	if isFallbackStatus(r.StatusCode) && !shim.RetryForbidden(r.Header) {
 		peekBalanceExhausted(r)
 	}
-	if p.Ticket != nil && r.StatusCode >= 300 && r.StatusCode < 400 {
+	if p.opts.Ticket != nil && r.StatusCode >= 300 && r.StatusCode < 400 {
 		r.Header.Del("Location")
 	}
 	if d.edge != nil {
@@ -250,8 +252,8 @@ func (p *Proxy) modifyResponse(r *http.Response) error {
 			host, port := hostPort(r.Request.URL)
 			miss, line := judge(d.edge, r.StatusCode, r.Request.URL.Path,
 				r.Header.Get("anthropic-organization-id") != "", host, port, d.dialed)
-			p.Edge.logf("%s", line)
-			p.Edge.CountServed(miss, line) // kept without a debug log (GH-977)
+			p.opts.Edge.logf("%s", line)
+			p.opts.Edge.CountServed(miss, line) // kept without a debug log (GH-977)
 		}
 		return nil
 	}
@@ -260,7 +262,7 @@ func (p *Proxy) modifyResponse(r *http.Response) error {
 		if r.Header.Get("anthropic-organization-id") != "" && !d.target.FirstParty() {
 			served = "ANTHROPIC (not routed!)"
 		}
-		p.Logf("agent proxy: <- %d %s via %s served-by=%s", r.StatusCode, r.Request.URL.Path, d.pick.Word, served)
+		p.opts.Logf("agent proxy: <- %d %s via %s served-by=%s", r.StatusCode, r.Request.URL.Path, d.pick.Word, served)
 	}
 	return nil
 }
@@ -310,7 +312,7 @@ func (p *Proxy) Close() {
 		if p.warmDone != nil {
 			<-p.warmDone
 		}
-		if p.Edge == nil { // an edge's agents folder is the router's, and outlives the proxy
+		if p.opts.Edge == nil { // an edge's agents folder is the router's, and outlives the proxy
 			os.RemoveAll(p.Dir)
 		}
 	})
@@ -342,15 +344,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := *r.URL
-	origin := p.Origin
+	origin := p.opts.Origin
 	var reqURL *url.URL
 	switch {
 	case u.IsAbs(): // a plain-HTTP forward-proxy request
 	default:
-		if p.OriginFunc != nil {
-			cur, err := p.OriginFunc(nil)
+		if p.opts.OriginFunc != nil {
+			cur, err := p.opts.OriginFunc(nil)
 			if err != nil {
-				p.Logf("agent proxy: %s %s: %v", r.Method, r.URL.Path, err)
+				p.opts.Logf("agent proxy: %s %s: %v", r.Method, r.URL.Path, err)
 				writeAPIError(w, http.StatusBadGateway, "agent proxy: "+err.Error())
 				return
 			}
@@ -382,10 +384,10 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u, origin, reqUR
 			d.target.Release()
 		}
 	}()
-	if p.Edge != nil {
+	if p.opts.Edge != nil {
 		defer func() {
 			if v := recover(); v != nil { // a decision that fails closes the request
-				p.Logf("agent proxy: %s %s: %v", r.Method, r.URL.Path, v)
+				p.opts.Logf("agent proxy: %s %s: %v", r.Method, r.URL.Path, v)
 				w.WriteHeader(http.StatusBadGateway)
 			}
 		}()
@@ -403,15 +405,15 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u, origin, reqUR
 		}
 	}
 	if limit, spent, exceeded := p.gateBudget(d, d.billedProfile); exceeded {
-		p.Logf("agent proxy: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, u.Path, d.billedProfile, spent, limit)
+		p.opts.Logf("agent proxy: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, u.Path, d.billedProfile, spent, limit)
 		writeBudgetError(w, d.billedProfile, spent, limit)
 		return
 	}
 	if billable {
 		var ok bool
-		d.lease, ok = p.Ticket.Acquire()
+		d.lease, ok = p.opts.Ticket.Acquire()
 		if !ok {
-			p.Ticket.Deny(w)
+			p.opts.Ticket.Deny(w)
 			return
 		}
 	}
@@ -419,13 +421,13 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u, origin, reqUR
 }
 
 func (p *Proxy) allowTicketOperation(w http.ResponseWriter, r *http.Request, d *decision) (billable, allowed bool) {
-	if p.Ticket == nil {
+	if p.opts.Ticket == nil {
 		return false, true
 	}
 	path := strings.TrimPrefix(d.url.Path, originPath(d.origin))
 	billable, allowed = shim.GuardedOperation(r.Method, path)
 	if !allowed || r.Header.Get("Upgrade") != "" {
-		p.Ticket.Deny(w)
+		p.opts.Ticket.Deny(w)
 		return false, false
 	}
 	return billable, true
@@ -433,13 +435,13 @@ func (p *Proxy) allowTicketOperation(w http.ResponseWriter, r *http.Request, d *
 
 func (p *Proxy) decideEdgeRequest(w http.ResponseWriter, r *http.Request, d *decision) bool {
 	u := d.url
-	if err := p.Edge.decide(r, u, d); err != nil {
-		p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
+	if err := p.opts.Edge.decide(r, u, d); err != nil {
+		p.opts.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
 		writeAPIError(w, http.StatusBadGateway, err.Error())
 		return false
 	}
 	if d.edge != nil && d.edge.inference {
-		d.billedProfile = billingProfile(d.edge.via, p.Profile)
+		d.billedProfile = billingProfile(d.edge.via, p.opts.Profile)
 	}
 	return true
 }
@@ -451,7 +453,7 @@ func (p *Proxy) forwardDecision(w http.ResponseWriter, r *http.Request, d *decis
 		// proves nothing about the endpoint: no evidence is recorded then.
 		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 			GotConn: func(i httptrace.GotConnInfo) {
-				if p.Upstream == nil || netroute.Exempt(d.url) {
+				if p.opts.Upstream == nil || netroute.Exempt(d.url) {
 					d.dialed = dialedAddr(i.Conn)
 				}
 			}})
@@ -460,16 +462,16 @@ func (p *Proxy) forwardDecision(w http.ResponseWriter, r *http.Request, d *decis
 }
 
 func (p *Proxy) routeInference(w http.ResponseWriter, r *http.Request, u *url.URL, d *decision) bool {
-	if agent := r.Header.Get(AgentHeader); agent != "" && p.Ticket == nil && !p.DisableRouting {
+	if agent := r.Header.Get(AgentHeader); agent != "" && p.opts.Ticket == nil && !p.opts.DisableRouting {
 		pick, ok, err := resolveAgentPick(p.Dir, r.Header.Get(SessionHeader), agent, r.Method == http.MethodPost, func() ([]byte, error) { return d.read(r) })
 		if err != nil {
-			p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
+			p.opts.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
 			writeAPIError(w, http.StatusBadGateway, "agent proxy: "+err.Error())
 			return false
 		}
 		if ok {
 			if err := p.route(r, d, agent, pick); err != nil {
-				p.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
+				p.opts.Logf("agent proxy: %s %s: %v", r.Method, u.Path, err)
 				writeAPIError(w, http.StatusBadGateway, err.Error())
 				return false
 			}
@@ -478,7 +480,7 @@ func (p *Proxy) routeInference(w http.ResponseWriter, r *http.Request, u *url.UR
 	if d.pick.Word != "" {
 		d.billedProfile = d.pick.Word
 	} else {
-		d.billedProfile = p.Profile
+		d.billedProfile = p.opts.Profile
 	}
 	return true
 }
@@ -509,7 +511,7 @@ func (p *Proxy) gateBudget(d *decision, profile string) (limit, spent float64, e
 	}
 	limit, spent, exceeded, err := p.budget.Check(profile)
 	if err != nil {
-		p.Logf("agent proxy: budget read for %s failed: %v", profile, err)
+		p.opts.Logf("agent proxy: budget read for %s failed: %v", profile, err)
 	}
 	if !exceeded && limit > 0 {
 		d.trackBudget = true
@@ -658,8 +660,8 @@ func (o originRetry) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func (o originRetry) refreshableOrigins(d *decision) (bool, bool) {
-	canSessionOrigin := d.target == nil && d.reqURL != nil && d.origin != nil && o.proxy.OriginFunc != nil
-	canRoutedLoopback := d.target != nil && d.target.Base != nil && netroute.Loopback(d.target.Base) && d.pick.Word != "" && o.proxy.Resolve != nil
+	canSessionOrigin := d.target == nil && d.reqURL != nil && d.origin != nil && o.proxy.opts.OriginFunc != nil
+	canRoutedLoopback := d.target != nil && d.target.Base != nil && netroute.Loopback(d.target.Base) && d.pick.Word != "" && o.proxy.opts.Resolve != nil
 	return canSessionOrigin, canRoutedLoopback
 }
 
@@ -686,10 +688,10 @@ func originRetryAttempt(r *http.Request, d *decision) (*http.Request, *dialRetry
 
 func (o originRetry) refreshSessionOrigin(attempt, retryReq *http.Request, d *decision, drb *dialRetryBody) bool {
 	staleHost := attempt.URL.Host
-	fresh, rerr := o.proxy.OriginFunc(d.origin)
+	fresh, rerr := o.proxy.opts.OriginFunc(d.origin)
 	if rerr != nil || fresh == nil || fresh.Host == staleHost {
 		if rerr != nil {
-			o.proxy.Logf("agent proxy: origin refresh after transport failure failed: %v", rerr)
+			o.proxy.opts.Logf("agent proxy: origin refresh after transport failure failed: %v", rerr)
 		}
 		return false
 	}
@@ -705,7 +707,7 @@ func (o originRetry) refreshSessionOrigin(attempt, retryReq *http.Request, d *de
 	} else if drb != nil {
 		retryReq.Body = drb
 	}
-	o.proxy.Logf("agent proxy: origin moved %s -> %s; retrying %s %s", staleHost, fresh.Host, retryReq.Method, newURL.Path)
+	o.proxy.opts.Logf("agent proxy: origin moved %s -> %s; retrying %s %s", staleHost, fresh.Host, retryReq.Method, newURL.Path)
 	return true
 }
 
@@ -715,13 +717,13 @@ func (o originRetry) refreshRoutedOrigin(retryReq *http.Request, d *decision, dr
 	relPath := strings.TrimPrefix(d.url.Path, originPath(oldTarget.Base))
 	refreshPick := d.pick
 	refreshPick.RefreshHost = staleHost
-	freshTarget, rerr := o.proxy.Resolve(refreshPick)
+	freshTarget, rerr := o.proxy.opts.Resolve(refreshPick)
 	if rerr != nil || freshTarget.Base == nil || freshTarget.Base.Host == "" || freshTarget.Base.Host == staleHost {
 		if freshTarget.Release != nil {
 			freshTarget.Release()
 		}
 		if rerr != nil {
-			o.proxy.Logf("agent proxy: target refresh for %s after transport failure failed: %v", d.pick.Word, rerr)
+			o.proxy.opts.Logf("agent proxy: target refresh for %s after transport failure failed: %v", d.pick.Word, rerr)
 		}
 		return false
 	}
@@ -738,7 +740,7 @@ func (o originRetry) refreshRoutedOrigin(retryReq *http.Request, d *decision, dr
 	if d.body == nil && drb != nil {
 		retryReq.Body = drb
 	}
-	o.proxy.Logf("agent proxy: target %s moved %s -> %s; retrying %s %s", d.pick.Word, staleHost, freshTarget.Base.Host, retryReq.Method, newURL.Path)
+	o.proxy.opts.Logf("agent proxy: target %s moved %s -> %s; retrying %s %s", d.pick.Word, staleHost, freshTarget.Base.Host, retryReq.Method, newURL.Path)
 	return true
 }
 
@@ -830,13 +832,13 @@ func (q quotaFallback) retryQuotaFallback(r *http.Request, d *decision, resp *ht
 			return resp, nil
 		}
 		tried[failed] = true
-		now := q.proxy.Edge.now()
+		now := q.proxy.opts.Edge.now()
 		backoffModel := d.edge.served.model
 		if peekBalanceExhausted(resp) {
 			backoffModel = ""
 		}
-		q.proxy.Edge.noteBackoff(failed, backoffModel, resp.Header.Get("Retry-After"), resp.StatusCode)
-		if !d.edge.decoded {
+		q.proxy.opts.Edge.noteBackoff(failed, backoffModel, resp.Header.Get("Retry-After"), resp.StatusCode)
+		if !d.edge.body.decoded {
 			return resp, nil
 		}
 		retryReq, finalResp, prepErr := q.prepareQuotaFallback(r, d, resp, tried, failed, now)
@@ -854,7 +856,7 @@ func (q quotaFallback) retryQuotaFallback(r *http.Request, d *decision, resp *ht
 func (q quotaFallback) finishQuotaAttempt(es *edgeState, resp *http.Response, err error) {
 	defer es.release()
 	if err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && es.served.model != "" {
-		q.proxy.Edge.pins.set(es.pinKey, es.served, q.proxy.Edge.now())
+		q.proxy.opts.Edge.pins.set(es.pinKey, es.served, q.proxy.opts.Edge.now())
 	}
 }
 
@@ -862,7 +864,7 @@ func (q quotaFallback) prepareQuotaFallback(r *http.Request, d *decision, resp *
 	var lastBlocked *http.Response
 	var retryReq *http.Request
 	for {
-		pin, ok := q.proxy.Edge.nextFallback(d.edge, failed, " (quota fallback)", tried, now, false)
+		pin, ok := q.proxy.opts.Edge.nextFallback(d.edge, failed, " (quota fallback)", tried, now, false)
 		if !ok {
 			if lastBlocked != nil {
 				drainResponse(resp)
@@ -872,17 +874,17 @@ func (q quotaFallback) prepareQuotaFallback(r *http.Request, d *decision, resp *
 		}
 		nextTarget := pin.target
 		tried[nextTarget] = true
-		billed := billingProfile(nextTarget, q.proxy.Profile)
+		billed := billingProfile(nextTarget, q.proxy.opts.Profile)
 		if limit, spent, exceeded := q.proxy.gateBudget(d, billed); exceeded {
-			q.proxy.Logf("agent proxy: fallback blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, d.edge.origin.Path, billed, spent, limit)
+			q.proxy.opts.Logf("agent proxy: fallback blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, d.edge.origin.Path, billed, spent, limit)
 			lastBlocked, _ = budgetErrorResponse(r, billed, spent, limit)
 			continue
 		}
 		drainResponse(resp)
 		var prepErr error
-		retryReq, prepErr = q.proxy.Edge.prepareFallback(r, d, pin, billed)
+		retryReq, prepErr = q.proxy.opts.Edge.prepareFallback(r, d, pin, billed)
 		if prepErr != nil {
-			q.proxy.Edge.logf("fallback  %s -> %s failed: %v", failed, nextTarget, prepErr)
+			q.proxy.opts.Edge.logf("fallback  %s -> %s failed: %v", failed, nextTarget, prepErr)
 			return nil, nil, prepErr
 		}
 		return retryReq, nil, nil
@@ -919,15 +921,15 @@ func (p *Proxy) route(r *http.Request, d *decision, agent string, pick Pick) err
 	if err := checkBoundBody(pick, obj, r.Method, strings.TrimPrefix(d.url.Path, originPath(d.origin))); err != nil {
 		return fmt.Errorf("agent proxy: %w", err)
 	}
-	t, err := p.Resolve(pick)
+	t, err := p.opts.Resolve(pick)
 	if err != nil {
 		if pick.Strict {
 			return fmt.Errorf("agent proxy: explicit pick %s cannot be served: %w", pick.Word, err)
 		}
-		p.Logf("agent proxy: %s cannot be served (%v); the agent stays on the session's route", pick.Word, err)
+		p.opts.Logf("agent proxy: %s cannot be served (%v); the agent stays on the session's route", pick.Word, err)
 		return nil
 	}
-	out, err := rewriteBodyForPick(d.plain, obj, &pick, t, pick.Word == p.Profile, p.Dir, agent)
+	out, err := rewriteBodyForPick(d.plain, obj, &pick, t, pick.Word == p.opts.Profile, p.Dir, agent)
 	if err != nil {
 		if t.Release != nil {
 			t.Release()
@@ -939,7 +941,7 @@ func (p *Proxy) route(r *http.Request, d *decision, agent string, pick Pick) err
 	}
 	outURL := join(t.Base, &url.URL{Path: strings.TrimPrefix(d.url.Path, originPath(d.origin)), RawQuery: d.url.RawQuery})
 	d.url, d.target, d.pick = outURL, &t, pick
-	p.Logf("agent proxy: route %s %s via %s", r.Method, outURL.Path, pick.Word)
+	p.opts.Logf("agent proxy: route %s %s via %s", r.Method, outURL.Path, pick.Word)
 	return nil
 }
 
@@ -1027,7 +1029,7 @@ func (p *Proxy) connect(w http.ResponseWriter, r *http.Request) {
 		p.serveTLS(conn)
 		return
 	}
-	up, err := dialTunnel(r.Context(), r.Host, p.Upstream, p.TLS)
+	up, err := dialTunnel(r.Context(), r.Host, p.opts.Upstream, p.opts.TLS)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return

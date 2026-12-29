@@ -108,8 +108,11 @@ func withPrepareDeadlineAfterStart(t *testing.T, started string) *prepareDeadlin
 	t.Helper()
 	orig := prepareContext
 	arm := &prepareDeadlineArm{}
-	prepareContext = func(timeout time.Duration) (context.Context, context.CancelCauseFunc) {
-		ctx, cancel := context.WithCancelCause(context.Background())
+	prepareContext = func(parent context.Context, timeout time.Duration) (context.Context, context.CancelCauseFunc) {
+		if parent == nil {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithCancelCause(parent)
 		go func() {
 			ticker := time.NewTicker(5 * time.Millisecond)
 			defer ticker.Stop()

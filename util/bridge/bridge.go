@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -65,7 +66,7 @@ func bridgeStart(args []string, out, errw io.Writer, hooks GatewayHooks) int {
 		return 1
 	}
 	d := BridgeDriverForConf(confPath)
-	return d.Start(d, bridgeLaunch{
+	return d.lifecycle.Start(d, bridgeLaunch{
 		profile: profile, bin: bin, authDir: authDir, confPath: confPath, logPath: logPath,
 		port: port, key: key, tmp: tmp, out: out, errw: errw, hooks: hooks,
 	})
@@ -156,25 +157,58 @@ func serveBridge(profile string, cmd *exec.Cmd, port int, key, tmp, logPath stri
 	}
 	died := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(died) }()
+	if rc := waitBridgeReady(cmd.Process.Pid, died, deadline, ready, cleanup, profile, port, fail); rc != 0 {
+		return rc
+	}
+	fmt.Fprintf(out, "PID=%d\nPORT=%d\nKEY=%s\nTMPDIR=%s\n", cmd.Process.Pid, port, key, tmp)
+	return 0
+}
+
+func abortBridgeOnSignal(pid int, died <-chan struct{}, s os.Signal, cleanup func(pid int)) int {
+	cleanup(pid)
+	select {
+	case <-died:
+	case <-time.After(2 * time.Second):
+	}
+	if ss, ok := s.(syscall.Signal); ok {
+		return 128 + int(ss)
+	}
+	return 1
+}
+
+func waitBridgeReady(pid int, died <-chan struct{}, deadline time.Duration, ready func() bool, cleanup func(pid int), profile string, port int, fail func(string) int) int {
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	defer signal.Stop(sig)
+
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
 	end := time.Now().Add(deadline)
 	for {
 		select {
 		case <-died:
-			cleanup(cmd.Process.Pid)
+			cleanup(pid)
 			return fail("bridge for '" + profile + "' exited before becoming ready")
+		case s := <-sig:
+			return abortBridgeOnSignal(pid, died, s, cleanup)
 		default:
 		}
 		if ready() {
-			break
+			return 0
 		}
 		if !time.Now().Before(end) {
-			cleanup(cmd.Process.Pid)
+			cleanup(pid)
 			return fail(fmt.Sprintf("bridge for '%s' on port %d: not ready within %s", profile, port, deadline))
 		}
-		time.Sleep(200 * time.Millisecond)
+		select {
+		case <-died:
+			cleanup(pid)
+			return fail("bridge for '" + profile + "' exited before becoming ready")
+		case s := <-sig:
+			return abortBridgeOnSignal(pid, died, s, cleanup)
+		case <-tick.C:
+		}
 	}
-	fmt.Fprintf(out, "PID=%d\nPORT=%d\nKEY=%s\nTMPDIR=%s\n", cmd.Process.Pid, port, key, tmp)
-	return 0
 }
 
 // Stamped drivers publish their binary identity on health and model responses.

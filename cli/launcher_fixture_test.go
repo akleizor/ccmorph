@@ -96,7 +96,7 @@ func (s *sessionState) resolveLaunch(name string, interactive, native bool, argv
 	return (&launchController{env: s.env, session: s}).resolveLaunch(name, interactive, native, argv)
 }
 
-func (s *sessionState) prelaunch(name string) { prelaunch(s.env, name) }
+func (s *sessionState) prelaunch(name string) { prelaunch(s.routes.prepCtx(), s.env, name) }
 
 func (l *launcher) conf(name string) string { return l.runtimeEnv().conf(name) }
 
@@ -174,7 +174,9 @@ func (s *sessionState) personAnswers(name string, warn bool) bool {
 	return personAnswers(s.env, name, warn)
 }
 
-func (s *sessionState) prepare(name, cmd string) bool { return prepare(s.env, name, cmd) }
+func (s *sessionState) prepare(name, cmd string) bool {
+	return prepare(s.routes.prepCtx(), s.env, name, cmd)
+}
 
 func (l *launcher) dispatch(args []string) int { return l.controller().dispatch(args) }
 

@@ -230,11 +230,11 @@ func TestAnOlderHeldSnapshotNeverLandsOverATake(t *testing.T) {
 	write(t, filepath.Join(bridge, "switch-gw.json"), handoff("http://127.0.0.1:54505", "k", "h1", 500, "start-500"))
 	paused, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	e.testHook = func(stage string) {
+	setEdgeStageHook(t, e, func(stage string) {
 		if stage == "held-snapshot" {
 			once.Do(func() { close(paused); <-release }) // the first publication, its snapshot empty
 		}
-	}
+	})
 	first, took := make(chan struct{}), make(chan struct{})
 	go func() { e.PublishHeld(); close(first) }()
 	<-paused
@@ -260,12 +260,12 @@ func TestAShutdownWaitsForATakeAndLeavesNothingBehind(t *testing.T) {
 	}
 	write(t, filepath.Join(bridge, "switch-gw.json"), handoff("http://127.0.0.1:54505", "k", "h1", 500, "start-500"))
 	moved, release := make(chan struct{}), make(chan struct{})
-	e.testHook = func(stage string) {
+	setEdgeStageHook(t, e, func(stage string) {
 		if stage == "moved" { // the key is on disk under taken.*
 			close(moved)
 			<-release
 		}
-	}
+	})
 	took, stopped := make(chan struct{}), make(chan struct{})
 	go func() { e.Take("gw"); close(took) }()
 	<-moved
@@ -279,7 +279,6 @@ func TestAShutdownWaitsForATakeAndLeavesNothingBehind(t *testing.T) {
 	<-stopped
 	none(t, bridge, "taken.*")
 	none(t, bridge, "held.*")
-	e.testHook = nil
 	write(t, filepath.Join(bridge, "switch-oli.json"), handoff("http://127.0.0.1:54506", "k", "h2", 500, "start-500"))
 	e.Take("oli")
 	e.PublishHeld()

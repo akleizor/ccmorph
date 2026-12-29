@@ -186,7 +186,7 @@ type LauncherArgs struct {
 	Rehand      bool
 	Session     string
 	SessionSet  bool
-	launcherUnswitch
+	unswitch    launcherUnswitch
 	Probe       bool
 	Passthrough []string
 }
@@ -323,13 +323,13 @@ func (a *LauncherArgs) applyOption(name, value string) {
 	case "--session":
 		a.Session, a.SessionSet = value, true
 	case "--unswitch":
-		a.Unswitch, a.UnswitchSet = value, true
+		a.unswitch.Unswitch, a.unswitch.UnswitchSet = value, true
 	}
 }
 
 func (a *LauncherArgs) validate() error {
-	if a.Unswitch != "" {
-		return ValidateSessionID(a.Unswitch)
+	if a.unswitch.Unswitch != "" {
+		return ValidateSessionID(a.unswitch.Unswitch)
 	}
 	if !a.RouteSet {
 		return &UsageError{Program: ProgramLauncher, Message: "the route profile is required"}

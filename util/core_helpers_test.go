@@ -2,6 +2,7 @@ package util
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -138,7 +139,7 @@ func TestProfileHelpersAndSharedDaemon(t *testing.T) {
 
 	// SharedDaemon Acquire / WriteRecord / ReadRecord / SameFile / ArgvOf / LockInstanceUsers.
 	d := SharedDaemon{State: filepath.Join(dir, "daemon")}
-	mu, users, held, err := d.Acquire(true)
+	mu, users, held, err := d.Acquire(context.Background(), true)
 	if err != nil || held || mu == nil || users == nil {
 		t.Fatalf("Acquire = %v %v %v %v", mu, users, held, err)
 	}

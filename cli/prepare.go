@@ -21,8 +21,11 @@ var (
 // prepareContext returns the context that bounds prepare_cmd. Tests replace it
 // to arm the deadline only after the hook writes its started marker, so shell
 // startup cannot race the timeout (#1999).
-var prepareContext = func(timeout time.Duration) (context.Context, context.CancelCauseFunc) {
-	ctx, cancel := context.WithTimeoutCause(context.Background(), timeout, context.DeadlineExceeded)
+var prepareContext = func(parent context.Context, timeout time.Duration) (context.Context, context.CancelCauseFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeoutCause(parent, timeout, context.DeadlineExceeded)
 	return ctx, func(error) { cancel() }
 }
 
@@ -85,12 +88,18 @@ func handOffTerminal(fd int, hook int32, done <-chan struct{}) {
 // reading ccmorph's stdout (`use`, `-p`) never sees hook noise. Refusals name
 // the profile and repair file without echoing the hook body, which may hold
 // credentials.
-func prepare(flow *runtimeEnv, name, cmd string) bool {
+func prepare(parent context.Context, flow *runtimeEnv, name, cmd string) bool {
 	if cmd == "" {
 		return true
 	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		return false
+	}
 	tty, inFG := openTerminal()
-	ctx, cancel := prepareContext(prepareTimeout)
+	ctx, cancel := prepareContext(parent, prepareTimeout)
 	defer cancel(context.Canceled)
 	c := exec.CommandContext(ctx, "/bin/sh", "-c", cmd)
 	c.Env = append(os.Environ(), "CCMORPH_PROFILE="+name)
@@ -110,36 +119,11 @@ func prepare(flow *runtimeEnv, name, cmd string) bool {
 		return os.ErrProcessDone
 	}
 	c.WaitDelay = prepareGrace
-	err := c.Start()
-	if err == nil {
-		done := make(chan struct{})
-		handed := make(chan struct{})
-		hook := int32(c.Process.Pid)
-		if tty != nil {
-			fd := int(tty.Fd())
-			if !inFG {
-				go func() {
-					defer close(handed)
-					handOffTerminal(fd, hook, done)
-				}()
-			} else {
-				close(handed)
-			}
-			defer func() {
-				close(done)
-				<-handed
-				// Give the terminal back if the hook's group still holds it.
-				if fg, e := ui.ForegroundPgrp(fd); e == nil && fg == hook {
-					setForegroundQuietly(fd, int32(syscall.Getpgrp()))
-				}
-				tty.Close()
-			}()
-		}
-		err = c.Wait()
-	} else if tty != nil {
-		tty.Close()
-	}
+	err := runPrepareCmd(c, tty, inFG)
 	if err != nil {
+		if parent.Err() != nil {
+			return false
+		}
 		if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
 			flow.err("prepare_cmd for '" + name + "' timed out after " + prepareTimeout.String())
 			fmt.Fprintf(os.Stderr, "  Fix or remove prepare_cmd in %s, then retry.\n", flow.conf(name))
@@ -149,4 +133,38 @@ func prepare(flow *runtimeEnv, name, cmd string) bool {
 		return false
 	}
 	return true
+}
+
+func runPrepareCmd(c *exec.Cmd, tty *os.File, inFG bool) error {
+	err := c.Start()
+	if err != nil {
+		if tty != nil {
+			tty.Close()
+		}
+		return err
+	}
+	if tty != nil {
+		done := make(chan struct{})
+		handed := make(chan struct{})
+		hook := int32(c.Process.Pid)
+		fd := int(tty.Fd())
+		if !inFG {
+			go func() {
+				defer close(handed)
+				handOffTerminal(fd, hook, done)
+			}()
+		} else {
+			close(handed)
+		}
+		defer func() {
+			close(done)
+			<-handed
+			// Give the terminal back if the hook's group still holds it.
+			if fg, e := ui.ForegroundPgrp(fd); e == nil && fg == hook {
+				setForegroundQuietly(fd, int32(syscall.Getpgrp()))
+			}
+			tty.Close()
+		}()
+	}
+	return c.Wait()
 }

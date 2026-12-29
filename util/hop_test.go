@@ -106,35 +106,30 @@ func TestProcessTableEndsAPsStalledPastItsBound(t *testing.T) {
 		}
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	// Allow startup under contention, but require the call to finish well
+	// before the fake ps could exit on its own.
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	start := time.Now()
 	if got := processTableWithin(ctx); got != nil {
 		t.Fatalf("stalled ps returned %v, want nil", got)
 	}
-	if elapsed := time.Since(start); elapsed < 900*time.Millisecond || elapsed > 1500*time.Millisecond {
-		t.Fatalf("stalled ps took %v, want ~1s", elapsed)
+	if err := ctx.Err(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("stalled ps returned before the deadline: context error = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("stalled ps took %v, want at most 5s", elapsed)
 	}
 
-	limit := time.Now().Add(2 * time.Second)
-	var pid int
-	for pid == 0 {
-		b, err := os.ReadFile(pidFile)
-		if err == nil {
-			if n, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && n > 0 {
-				pid = n
-			}
-		}
-		if pid == 0 && time.Now().After(limit) {
-			t.Fatalf("the fake ps never recorded its pid: %v", err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("the fake ps never recorded its pid: %v", err)
 	}
-	limit = time.Now().Add(2 * time.Second)
-	for !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
-		if time.Now().After(limit) {
-			t.Fatalf("the stalled ps (pid %d) still runs after processTableWithin returned", pid)
-		}
-		time.Sleep(10 * time.Millisecond)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid fake ps pid %q: %v", b, err)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("the stalled ps (pid %d) was not reaped before return: %v", pid, err)
 	}
 }

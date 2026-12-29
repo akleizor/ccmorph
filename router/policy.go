@@ -40,10 +40,10 @@ func servedClass(override string, f map[string]string) string {
 type Request struct {
 	prompt, domain, tier, lang, effort, ruler string
 	profile, model, family, home, homeModel   string
-	requestMode
-	maxTier string
-	exclude map[string]bool
-	snapshot
+	mode                                      requestMode
+	maxTier                                   string
+	exclude                                   map[string]bool
+	snap                                      snapshot
 }
 
 type requestMode struct {
@@ -54,7 +54,7 @@ func (o Option) key() string { return o.Profile + "/" + o.Model }
 func (o Option) matches(m string) bool {
 	m = modelid.TrimWindowMarker(m)
 	if modelid.IsTier(m) {
-		return slices.Contains(o.aliases, m)
+		return slices.Contains(o.details.aliases, m)
 	}
 	return o.Model == m
 }
@@ -80,18 +80,18 @@ func (o Option) blocked(list []string, fragment bool) bool {
 // staticDrop evaluates policy checks that do not depend on o.Label.
 func staticDrop(c Config, r Request, o *Option) string {
 	o.Effort = r.effort
-	p, e := c.Profiles[o.Profile], r.entries[o.Profile]
-	pace(o, e, r.now)
+	p, e := c.Profiles[o.Profile], r.snap.entries[o.Profile]
+	pace(o, e, r.snap.now)
 	switch {
-	case !slices.Contains([]string{"sub", "token", "proxy", "apikey", "provider"}, o.kind):
+	case !slices.Contains([]string{"sub", "token", "proxy", "apikey", "provider"}, o.details.kind):
 		return "unsupported profile"
 	case r.exclude[o.key()] || quotaUnavailable(e):
 		return "unavailable"
 	case r.backingOff(*o):
 		return "backoff"
-	case o.spent:
+	case o.details.spent:
 		return "spent"
-	case r.fullPin && r.profile != "" && r.model != "":
+	case r.mode.fullPin && r.profile != "" && r.model != "":
 		return ""
 	case p.Disabled:
 		return "disabled"
@@ -107,7 +107,7 @@ func staticDrop(c Config, r Request, o *Option) string {
 
 func (r Request) backingOff(o Option) bool {
 	key := o.key()
-	return r.state[o.Profile].Until > r.now || r.state[key].Until > r.now || r.state[key+"/"+o.Effort].Until > r.now
+	return r.snap.state[o.Profile].Until > r.snap.now || r.snap.state[key].Until > r.snap.now || r.snap.state[key+"/"+o.Effort].Until > r.snap.now
 }
 
 func quotaUnavailable(e quota.Entry) bool {
@@ -135,20 +135,20 @@ func matchesRequestFilter(r Request, o Option) bool {
 	if r.model != "" && !o.matches(r.model) {
 		return false
 	}
-	return r.family == "" || o.Family == r.family
+	return r.family == "" || o.Label.Family == r.family
 }
 
 func labelDrop(c Config, r Request, o Option, maxTier int, only []string, limited bool) string {
 	switch {
-	case level(o.Tier) > maxTier || maxTier < 0 || o.Tier != "" && level(o.Tier) < 0:
+	case level(o.Label.Tier) > maxTier || maxTier < 0 || o.Label.Tier != "" && level(o.Label.Tier) < 0:
 		return "tier ceiling"
 	case limited && !slices.Contains(only, o.Model):
 		return "not on only list"
-	case o.ImageGen != nil && *o.ImageGen:
+	case o.Label.ImageGen != nil && *o.Label.ImageGen:
 		return "image generation only"
-	case r.domain == "vision" && o.Vision != nil && !*o.Vision:
+	case r.domain == "vision" && o.Label.Vision != nil && !*o.Label.Vision:
 		return "no vision"
-	case r.domain == "search" && len(c.Domains[r.domain]) > 0 && !slices.Contains(c.Domains[r.domain], o.Family):
+	case r.domain == "search" && len(c.Domains[r.domain]) > 0 && !slices.Contains(c.Domains[r.domain], o.Label.Family):
 		return "no search"
 	}
 	return ""
@@ -164,8 +164,8 @@ func Authorize(c Config, r Request) ([]Option, []string) {
 		maxTier = min(maxTier, level(cap))
 	}
 	only, limited := c.Only[r.tier]
-	pinned := r.fullPin && r.profile != "" && r.model != ""
-	for _, o := range r.routes {
+	pinned := r.mode.fullPin && r.profile != "" && r.model != ""
+	for _, o := range r.snap.routes {
 		if !matchesRequestFilter(r, o) {
 			continue
 		}

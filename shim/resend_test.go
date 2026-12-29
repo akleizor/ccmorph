@@ -104,8 +104,8 @@ func TestResendIsNotATransportRetryAndNotCountedByTheBreaker(t *testing.T) {
 	if resp.StatusCode != 200 || len(up.bodies) != 2 {
 		t.Fatalf("status %d bodies %d", resp.StatusCode, len(up.bodies))
 	}
-	if len(r.delays) != 0 || len(r.s.Breaker.failures) != 0 {
-		t.Fatalf("delays %v failures %v", r.delays, r.s.Breaker.failures)
+	if len(r.delays) != 0 || len(r.s.policy.Breaker.failures) != 0 {
+		t.Fatalf("delays %v failures %v", r.delays, r.s.policy.Breaker.failures)
 	}
 }
 

@@ -275,7 +275,7 @@ func TestAuthorizeFailsClosed(t *testing.T) {
 			t.Fatalf("baseline: a supported kind must pass the chokepoint, allowed=%v drops=%v", allowed, drops)
 		}
 		unknown := supported
-		unknown.kind = "carrier-pigeon"
+		unknown.details.kind = "carrier-pigeon"
 		allowed, drops := Authorize(Config{}, baseReq("code", "mid", unknown))
 		if len(allowed) != 0 {
 			t.Fatalf("Authorize opened for an unknown profile kind: allowed=%v", allowed)

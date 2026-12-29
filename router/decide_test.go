@@ -23,11 +23,11 @@ func win(id string, used float64, resetDelta int64, dur float64, models ...strin
 
 func route(profile, model, class, tier, family string, in, out float64, aliases ...string) Option {
 	return Option{
-		Profile:      profile,
-		Model:        model,
-		Class:        class,
-		Label:        Label{Tier: tier, Family: family},
-		routeDetails: routeDetails{kind: "apikey", in: in, out: out, aliases: aliases},
+		Profile: profile,
+		Model:   model,
+		Class:   class,
+		Label:   Label{Tier: tier, Family: family},
+		details: routeDetails{kind: "apikey", in: in, out: out, aliases: aliases},
 	}
 }
 
@@ -36,7 +36,7 @@ func baseReq(domain, tier string, routes ...Option) Request {
 		domain: domain,
 		tier:   tier,
 		effort: "medium",
-		snapshot: snapshot{
+		snap: snapshot{
 			now:     testNow,
 			routes:  routes,
 			entries: map[string]quota.Entry{},
@@ -76,7 +76,7 @@ func settled(profile, model, domain, tier string, start, end int64, in, read, ou
 		Tier:    tier,
 		Start:   start,
 		End:     end,
-		usage:   usage{In: in, Read: read, Out: out, Write: write},
+		Usage:   usage{In: in, Read: read, Out: out, Write: write},
 	}
 }
 
@@ -117,8 +117,8 @@ func TestDecide_Pricing(t *testing.T) {
 			cfg:  Config{},
 			req: func() Request {
 				r := baseReq("code", "mid", route("p", "m", "api", "mid", "other", 0, 0))
-				r.state = warmState("p/m")
-				r.entries["p"] = quota.Entry{Windows: []quota.Window{win("5h", 1.0, 3600, 18000)}}
+				r.snap.state = warmState("p/m")
+				r.snap.entries["p"] = quota.Entry{Windows: []quota.Window{win("5h", 1.0, 3600, 18000)}}
 				return r
 			},
 			// fallback=10, cost=(10*50000)/1e6=0.5, wait=1, q=0.5 -> (0.5+0.05)/0.5=1.1
@@ -132,7 +132,7 @@ func TestDecide_Pricing(t *testing.T) {
 			cfg:  Config{},
 			req: func() Request {
 				r := baseReq("code", "small", route("p", "m", "api", "small", "other", 0, 0))
-				r.state = warmState("p/m")
+				r.snap.state = warmState("p/m")
 				return r
 			},
 			// fallback=2, cost=0.1, wait=1, q=0.5 -> (0.1+0.05)/0.5=0.3
@@ -146,7 +146,7 @@ func TestDecide_Pricing(t *testing.T) {
 			cfg:  Config{},
 			req: func() Request {
 				r := baseReq("code", "top", route("p", "m", "api", "top", "other", 0, 0))
-				r.state = warmState("p/m")
+				r.snap.state = warmState("p/m")
 				return r
 			},
 			// fallback=30, cost=1.5, wait=1, q=0.5 -> (1.5+0.05)/0.5=3.1
@@ -160,8 +160,8 @@ func TestDecide_Pricing(t *testing.T) {
 			cfg:  Config{},
 			req: func() Request {
 				r := baseReq("code", "mid", route("p", "m", "free", "mid", "other", 10, 20))
-				r.state = warmState("p/m")
-				r.entries["p"] = quota.Entry{Windows: []quota.Window{win("5h", 1.0, 3600, 18000)}}
+				r.snap.state = warmState("p/m")
+				r.snap.entries["p"] = quota.Entry{Windows: []quota.Window{win("5h", 1.0, 3600, 18000)}}
 				return r
 			},
 			// lambda=0 -> (0 + 0.05*1)/0.5 = 0.1
@@ -175,7 +175,7 @@ func TestDecide_Pricing(t *testing.T) {
 			cfg:  Config{TimeValue: 0.2},
 			req: func() Request {
 				r := baseReq("code", "mid", route("p", "m", "api", "mid", "other", 10, 20))
-				r.state = warmState("p/m")
+				r.snap.state = warmState("p/m")
 				return r
 			},
 			// base=0.625, time=0.2*1, q=0.5 -> 1.65
@@ -189,7 +189,7 @@ func TestDecide_Pricing(t *testing.T) {
 			cfg:  Config{TimeValue: 0},
 			req: func() Request {
 				r := baseReq("code", "mid", route("p", "m", "api", "mid", "other", 10, 20))
-				r.state = warmState("p/m")
+				r.snap.state = warmState("p/m")
 				return r
 			},
 			// cmp.Or(0, 0.05)=0.05 -> (0.625+0.05)/0.5 = 1.35
@@ -231,9 +231,9 @@ func TestDecide_Pricing(t *testing.T) {
 			cfg:  Config{},
 			req: func() Request {
 				r := baseReq("code", "mid", route("p", "m", "api", "mid", "other", 10, 20))
-				r.state = warmState("p/m")
-				r.scores["m"] = benchmark{ID: "m", CostPerTask: 2.0}
-				r.history = []outcome{
+				r.snap.state = warmState("p/m")
+				r.snap.scores["m"] = benchmark{ID: "m", CostPerTask: 2.0}
+				r.snap.history = []outcome{
 					settled("p", "m", "code", "mid", 0, 2400, 10000, 0, 10000, 0),
 					settled("p", "m", "code", "mid", 0, 2400, 10000, 0, 10000, 0),
 				}
@@ -251,9 +251,9 @@ func TestDecide_Pricing(t *testing.T) {
 			cfg:  Config{},
 			req: func() Request {
 				r := baseReq("code", "mid", route("p", "m", "api", "mid", "other", 10, 20))
-				r.state = warmState("p/m")
-				r.scores["m"] = benchmark{ID: "m", CostPerTask: 2.0}
-				r.history = []outcome{
+				r.snap.state = warmState("p/m")
+				r.snap.scores["m"] = benchmark{ID: "m", CostPerTask: 2.0}
+				r.snap.history = []outcome{
 					settled("p", "m", "code", "mid", 0, 2400, 5000, 5000, 10000, 0),
 					settled("p", "m", "code", "mid", 0, 2400, 10000, 0, 10000, 0),
 					settled("p", "m", "code", "mid", 0, 2400, 10000, 0, 10000, 0),
@@ -272,8 +272,8 @@ func TestDecide_Pricing(t *testing.T) {
 			cfg:  Config{},
 			req: func() Request {
 				r := baseReq("code", "mid", route("p", "m", "budget", "mid", "other", 10, 20))
-				r.state = warmState("p/m")
-				r.entries["p"] = quota.Entry{
+				r.snap.state = warmState("p/m")
+				r.snap.entries["p"] = quota.Entry{
 					Spend: &quota.Spend{MonthUSD: 1, BudgetUSD: ptr(100.0), UnreadableReceipts: 1},
 				}
 				return r
@@ -323,8 +323,8 @@ func TestDecide_RunwayMultiWindow(t *testing.T) {
 			name: "picks_binding_minimum_runway",
 			req: func() Request {
 				r := baseReq("code", "mid", route("p", "m", "budget", "mid", "other", 10, 20))
-				r.state = warmState("p/m")
-				r.entries["p"] = quota.Entry{Windows: []quota.Window{
+				r.snap.state = warmState("p/m")
+				r.snap.entries["p"] = quota.Entry{Windows: []quota.Window{
 					win("7d", 0.2, 3*86400+43200, 7*86400), // 0.8 / 0.5 = 1.6
 					win("5h", 0.6, 14400, 18000),           // 0.4 / 0.8 = 0.5
 				}}
@@ -342,8 +342,8 @@ func TestDecide_RunwayMultiWindow(t *testing.T) {
 				display.DisplayOnly = true
 				nilUsed := quota.Window{ID: "5h", ResetsAt: ptr(testNow + 9000), DurationSeconds: 18000}
 				r := baseReq("code", "mid", route("p", "sonnet-4", "budget", "mid", "other", 10, 20, "sonnet"))
-				r.state = warmState("p/sonnet-4")
-				r.entries["p"] = quota.Entry{Windows: []quota.Window{
+				r.snap.state = warmState("p/sonnet-4")
+				r.snap.entries["p"] = quota.Entry{Windows: []quota.Window{
 					display,
 					win("5h", 0.9, -10, 18000),         // expired
 					nilUsed,                            // nil used
@@ -365,10 +365,10 @@ func TestDecide_RunwayMultiWindow(t *testing.T) {
 					route("tight", "m", "subscription", "mid", "other", 10, 20),
 					route("slack", "m", "subscription", "mid", "other", 10, 20),
 				)
-				r.state = warmState("tight/m", "slack/m")
-				r.scores["m"] = benchmark{ID: "m", CostPerTask: 0.1}
-				r.entries["tight"] = quota.Entry{Windows: []quota.Window{win("5h", 0.6, 9000, 18000)}} // runway 0.8, lambda 0.2
-				r.entries["slack"] = quota.Entry{Windows: []quota.Window{win("5h", 0.2, 9000, 18000)}} // runway 1.6, lambda 0
+				r.snap.state = warmState("tight/m", "slack/m")
+				r.snap.scores["m"] = benchmark{ID: "m", CostPerTask: 0.1}
+				r.snap.entries["tight"] = quota.Entry{Windows: []quota.Window{win("5h", 0.6, 9000, 18000)}} // runway 0.8, lambda 0.2
+				r.snap.entries["slack"] = quota.Entry{Windows: []quota.Window{win("5h", 0.2, 9000, 18000)}} // runway 1.6, lambda 0
 				return r
 			},
 			wantKey:    "slack/m",
@@ -383,11 +383,11 @@ func TestDecide_RunwayMultiWindow(t *testing.T) {
 					route("high", "mh", "subscription", "mid", "other", 10, 20),
 					route("low", "ml", "subscription", "mid", "other", 10, 20),
 				)
-				r.state = warmState("high/mh", "low/ml")
-				r.scores["mh"] = benchmark{ID: "mh", CostPerTask: 0.1}
-				r.scores["ml"] = benchmark{ID: "ml", CostPerTask: 0.01}
-				r.entries["high"] = quota.Entry{Windows: []quota.Window{win("5h", 0.55, 9000, 18000)}} // runway 0.9, lambda 0.1
-				r.entries["low"] = quota.Entry{Windows: []quota.Window{win("5h", 0.8, 9000, 18000)}}   // runway 0.4, lambda 0.6
+				r.snap.state = warmState("high/mh", "low/ml")
+				r.snap.scores["mh"] = benchmark{ID: "mh", CostPerTask: 0.1}
+				r.snap.scores["ml"] = benchmark{ID: "ml", CostPerTask: 0.01}
+				r.snap.entries["high"] = quota.Entry{Windows: []quota.Window{win("5h", 0.55, 9000, 18000)}} // runway 0.9, lambda 0.1
+				r.snap.entries["low"] = quota.Entry{Windows: []quota.Window{win("5h", 0.8, 9000, 18000)}}   // runway 0.4, lambda 0.6
 				return r
 			},
 			// high cost=(0.01+0.05)/0.5=0.12, low cost=(0.006+0.05)/0.5=0.112 -> same tie band, low wins on cost
@@ -400,7 +400,7 @@ func TestDecide_RunwayMultiWindow(t *testing.T) {
 			name: "subscription_without_windows_has_lambda_zero",
 			req: func() Request {
 				r := baseReq("code", "mid", route("p", "m", "subscription", "mid", "other", 10, 20))
-				r.state = warmState("p/m")
+				r.snap.state = warmState("p/m")
 				return r
 			},
 			wantKey:    "p/m",
@@ -412,7 +412,7 @@ func TestDecide_RunwayMultiWindow(t *testing.T) {
 			name: "spent_window_drops_budget",
 			req: func() Request {
 				r := baseReq("code", "mid", route("p", "m", "budget", "mid", "other", 10, 20))
-				r.entries["p"] = quota.Entry{Windows: []quota.Window{win("5h", 1.0, 9000, 18000)}}
+				r.snap.entries["p"] = quota.Entry{Windows: []quota.Window{win("5h", 1.0, 9000, 18000)}}
 				return r
 			},
 			wantErr:  true,
@@ -457,10 +457,10 @@ func TestDecide_UCB(t *testing.T) {
 					route("p", "b", "api", "mid", "other", 10, 20),
 					route("p", "z", "api", "mid", "other", 10, 20),
 				)
-				r.state = warmState("p/b", "p/z")
-				r.scores["b"] = benchmark{ID: "b", CostPerTask: 0.5}
-				r.scores["z"] = benchmark{ID: "z", CostPerTask: 0.5}
-				r.history = []outcome{
+				r.snap.state = warmState("p/b", "p/z")
+				r.snap.scores["b"] = benchmark{ID: "b", CostPerTask: 0.5}
+				r.snap.scores["z"] = benchmark{ID: "z", CostPerTask: 0.5}
+				r.snap.history = []outcome{
 					settled("p", "b", "code", "mid", 1, 61, 50000, 0, 0, 0),
 					settled("p", "b", "code", "mid", 1, 61, 50000, 0, 0, 0),
 					settled("p", "b", "code", "mid", 1, 61, 50000, 0, 0, 0),
@@ -477,10 +477,10 @@ func TestDecide_UCB(t *testing.T) {
 					route("p", "a", "api", "mid", "other", 10, 20),
 					route("p", "z", "api", "mid", "other", 10, 20),
 				)
-				r.state = warmState("p/a", "p/z")
-				r.scores["a"] = benchmark{ID: "a", CostPerTask: 0.5}
-				r.scores["z"] = benchmark{ID: "z", CostPerTask: 0.5}
-				r.history = []outcome{
+				r.snap.state = warmState("p/a", "p/z")
+				r.snap.scores["a"] = benchmark{ID: "a", CostPerTask: 0.5}
+				r.snap.scores["z"] = benchmark{ID: "z", CostPerTask: 0.5}
+				r.snap.history = []outcome{
 					settled("p", "a", "code", "mid", 1, 61, 50000, 0, 0, 0),
 					settled("p", "z", "code", "small", 1, 61, 50000, 0, 0, 0),
 					settled("p", "z", "code", "small", 1, 61, 50000, 0, 0, 0),
@@ -498,10 +498,10 @@ func TestDecide_UCB(t *testing.T) {
 					route("p", "a", "api", "mid", "other", 10, 20),
 					route("p", "b", "api", "mid", "other", 10, 20),
 				)
-				r.state = warmState("p/a", "p/b")
-				r.scores["a"] = benchmark{ID: "a", CostPerTask: 0.51} // cost 1.12, inside tie band of 1.1 (1.155)
-				r.scores["b"] = benchmark{ID: "b", CostPerTask: 0.5}
-				r.history = []outcome{
+				r.snap.state = warmState("p/a", "p/b")
+				r.snap.scores["a"] = benchmark{ID: "a", CostPerTask: 0.51} // cost 1.12, inside tie band of 1.1 (1.155)
+				r.snap.scores["b"] = benchmark{ID: "b", CostPerTask: 0.5}
+				r.snap.history = []outcome{
 					settled("p", "b", "code", "mid", 1, 61, 50000, 0, 0, 0),
 					settled("p", "b", "code", "mid", 1, 61, 50000, 0, 0, 0),
 					settled("p", "b", "code", "mid", 1, 61, 50000, 0, 0, 0),
@@ -518,10 +518,10 @@ func TestDecide_UCB(t *testing.T) {
 					route("p", "a", "api", "mid", "other", 10, 20),
 					route("p", "b", "api", "mid", "other", 10, 20),
 				)
-				r.state = warmState("p/a", "p/b")
-				r.scores["a"] = benchmark{ID: "a", CostPerTask: 0.6} // cost 1.3, outside tie band of 1.1 (1.155)
-				r.scores["b"] = benchmark{ID: "b", CostPerTask: 0.5}
-				r.history = []outcome{
+				r.snap.state = warmState("p/a", "p/b")
+				r.snap.scores["a"] = benchmark{ID: "a", CostPerTask: 0.6} // cost 1.3, outside tie band of 1.1 (1.155)
+				r.snap.scores["b"] = benchmark{ID: "b", CostPerTask: 0.5}
+				r.snap.history = []outcome{
 					settled("p", "b", "code", "mid", 1, 61, 50000, 0, 0, 0),
 					settled("p", "b", "code", "mid", 1, 61, 50000, 0, 0, 0),
 					settled("p", "b", "code", "mid", 1, 61, 50000, 0, 0, 0),
@@ -564,7 +564,7 @@ func TestDecide_OrderOnlyDomainPrior(t *testing.T) {
 					route("p", "cheap", "api", "mid", "other", 1, 1),
 					route("p", "first", "api", "mid", "other", 50, 50),
 				)
-				r.state = warmState("p/cheap", "p/first")
+				r.snap.state = warmState("p/cheap", "p/first")
 				return r
 			},
 			wantKey: "p/first",
@@ -577,10 +577,10 @@ func TestDecide_OrderOnlyDomainPrior(t *testing.T) {
 					route("p", "blocked", "api", "mid", "other", 1, 1),
 					route("p", "allowed", "api", "mid", "other", 10, 20),
 				)
-				r.state = warmState("p/blocked", "p/allowed")
-				r.scores["sonnet"] = benchmark{ID: "claude-sonnet-4", Eng: 80}
-				r.scores["blocked"] = benchmark{ID: "blocked", Eng: 99}
-				r.scores["allowed"] = benchmark{ID: "allowed", Eng: 0}
+				r.snap.state = warmState("p/blocked", "p/allowed")
+				r.snap.scores["sonnet"] = benchmark{ID: "claude-sonnet-4", Eng: 80}
+				r.snap.scores["blocked"] = benchmark{ID: "blocked", Eng: 99}
+				r.snap.scores["allowed"] = benchmark{ID: "allowed", Eng: 0}
 				return r
 			},
 			wantKey:  "p/allowed",
@@ -595,7 +595,7 @@ func TestDecide_OrderOnlyDomainPrior(t *testing.T) {
 					route("p", "beta", "api", "mid", "fam2", 10, 20),
 					route("p", "alpha", "api", "mid", "fam1", 10, 20),
 				)
-				r.state = warmState("p/alpha", "p/beta", "p/gamma")
+				r.snap.state = warmState("p/alpha", "p/beta", "p/gamma")
 				return r
 			},
 			// numerator=0.675; q=0.75 -> 0.9, q=2/3 -> 1.0125, q=0.5 -> 1.35
@@ -610,9 +610,9 @@ func TestDecide_OrderOnlyDomainPrior(t *testing.T) {
 					route("p", "alpha", "api", "mid", "fam1", 10, 20),
 					route("p", "beta", "api", "mid", "fam2", 10, 20),
 				)
-				r.state = warmState("p/alpha", "p/beta")
-				r.scores["alpha"] = benchmark{ID: "alpha", CostPerTask: 0.46} // 0.51/0.75 = 0.68
-				r.scores["beta"] = benchmark{ID: "beta", CostPerTask: 0.40}   // 0.45/(2/3) = 0.675
+				r.snap.state = warmState("p/alpha", "p/beta")
+				r.snap.scores["alpha"] = benchmark{ID: "alpha", CostPerTask: 0.46} // 0.51/0.75 = 0.68
+				r.snap.scores["beta"] = benchmark{ID: "beta", CostPerTask: 0.40}   // 0.45/(2/3) = 0.675
 				return r
 			},
 			wantKey: "p/alpha",
@@ -625,7 +625,7 @@ func TestDecide_OrderOnlyDomainPrior(t *testing.T) {
 					route("p", "alpha", "api", "", "other", 10, 20),
 					route("p", "beta", "api", "", "web", 10, 20),
 				)
-				r.state = warmState("p/alpha", "p/beta")
+				r.snap.state = warmState("p/alpha", "p/beta")
 				return r
 			},
 			wantKey:  "p/beta",
@@ -639,10 +639,10 @@ func TestDecide_OrderOnlyDomainPrior(t *testing.T) {
 					route("p", "alpha", "api", "", "other", 10, 20),
 					route("p", "beta", "api", "", "web", 10, 20),
 				)
-				r.state = warmState("p/alpha", "p/beta")
-				r.scores["sonnet"] = benchmark{ID: "claude-sonnet-4", SearchElo: 1100}
-				r.scores["alpha"] = benchmark{ID: "alpha", SearchElo: 1200}
-				r.scores["beta"] = benchmark{ID: "beta", SearchElo: 1150}
+				r.snap.state = warmState("p/alpha", "p/beta")
+				r.snap.scores["sonnet"] = benchmark{ID: "claude-sonnet-4", SearchElo: 1100}
+				r.snap.scores["alpha"] = benchmark{ID: "alpha", SearchElo: 1200}
+				r.snap.scores["beta"] = benchmark{ID: "beta", SearchElo: 1150}
 				return r
 			},
 			wantKey: "p/alpha",
@@ -656,10 +656,10 @@ func TestDecide_OrderOnlyDomainPrior(t *testing.T) {
 					route("p", "zh-ok", "api", "", "other", 10, 20),
 				)
 				r.lang = "zh"
-				r.state = warmState("p/en-only", "p/zh-ok")
-				r.scores["sonnet"] = benchmark{ID: "claude-sonnet-4", WritingElo: 1000, ChineseElo: 1200}
-				r.scores["enonly"] = benchmark{ID: "en-only", WritingElo: 1500, ChineseElo: 1100}
-				r.scores["zhok"] = benchmark{ID: "zh-ok", WritingElo: 900, ChineseElo: 1250}
+				r.snap.state = warmState("p/en-only", "p/zh-ok")
+				r.snap.scores["sonnet"] = benchmark{ID: "claude-sonnet-4", WritingElo: 1000, ChineseElo: 1200}
+				r.snap.scores["enonly"] = benchmark{ID: "en-only", WritingElo: 1500, ChineseElo: 1100}
+				r.snap.scores["zhok"] = benchmark{ID: "zh-ok", WritingElo: 900, ChineseElo: 1250}
 				return r
 			},
 			wantKey:  "p/zh-ok",
@@ -710,11 +710,11 @@ func TestDecide_BenchmarkFloorEloVariantsEffort(t *testing.T) {
 					route("p", "pass", "api", "mid", "other", 10, 20),
 				)
 				r.ruler = "req-r"
-				r.state = warmState("p/low", "p/pass")
-				r.scores["reqr"] = benchmark{ID: "req-r", Eng: 70}
-				r.scores["cfgdt"] = benchmark{ID: "cfg-dt", Eng: 90}
-				r.scores["low"] = benchmark{ID: "low", Eng: 69}
-				r.scores["pass"] = benchmark{ID: "pass", Eng: 75}
+				r.snap.state = warmState("p/low", "p/pass")
+				r.snap.scores["reqr"] = benchmark{ID: "req-r", Eng: 70}
+				r.snap.scores["cfgdt"] = benchmark{ID: "cfg-dt", Eng: 90}
+				r.snap.scores["low"] = benchmark{ID: "low", Eng: 69}
+				r.snap.scores["pass"] = benchmark{ID: "pass", Eng: 75}
 				return r
 			},
 			wantKey:   "p/pass",
@@ -730,12 +730,12 @@ func TestDecide_BenchmarkFloorEloVariantsEffort(t *testing.T) {
 					route("p", "mid-score", "api", "mid", "other", 10, 20),
 					route("p", "hi-score", "api", "mid", "other", 10, 20),
 				)
-				r.state = warmState("p/mid-score", "p/hi-score")
-				r.scores["cfgdt"] = benchmark{ID: "cfg-dt", Eng: 80}
-				r.scores["cfgt"] = benchmark{ID: "cfg-t", Eng: 40}
-				r.scores["cfgd"] = benchmark{ID: "cfg-d", Eng: 40}
-				r.scores["midscore"] = benchmark{ID: "mid-score", Eng: 75}
-				r.scores["hiscore"] = benchmark{ID: "hi-score", Eng: 85}
+				r.snap.state = warmState("p/mid-score", "p/hi-score")
+				r.snap.scores["cfgdt"] = benchmark{ID: "cfg-dt", Eng: 80}
+				r.snap.scores["cfgt"] = benchmark{ID: "cfg-t", Eng: 40}
+				r.snap.scores["cfgd"] = benchmark{ID: "cfg-d", Eng: 40}
+				r.snap.scores["midscore"] = benchmark{ID: "mid-score", Eng: 75}
+				r.snap.scores["hiscore"] = benchmark{ID: "hi-score", Eng: 85}
 				return r
 			},
 			wantKey:   "p/hi-score",
@@ -752,14 +752,14 @@ func TestDecide_BenchmarkFloorEloVariantsEffort(t *testing.T) {
 					route("p", "cand-b", "api", "", "other", 10, 20),
 				)
 				r.effort = "high"
-				r.state = warmState("p/cand-a", "p/cand-b")
-				r.scores["sonnet"] = benchmark{ID: "claude-sonnet-4", WritingElo: 0}
-				r.scores["opus"] = benchmark{ID: "claude-opus-4", WritingElo: 1200}
-				r.scores["canda"] = benchmark{
+				r.snap.state = warmState("p/cand-a", "p/cand-b")
+				r.snap.scores["sonnet"] = benchmark{ID: "claude-sonnet-4", WritingElo: 0}
+				r.snap.scores["opus"] = benchmark{ID: "claude-opus-4", WritingElo: 1200}
+				r.snap.scores["canda"] = benchmark{
 					ID: "cand-a", WritingElo: 1100,
 					Variants: []benchmark{{Effort: "high", WritingElo: 1400}},
 				}
-				r.scores["candb"] = benchmark{ID: "cand-b", WritingElo: 1250}
+				r.snap.scores["candb"] = benchmark{ID: "cand-b", WritingElo: 1250}
 				return r
 			},
 			wantKey:   "p/cand-b",
@@ -776,16 +776,16 @@ func TestDecide_BenchmarkFloorEloVariantsEffort(t *testing.T) {
 					route("p", "vhigh", "api", "mid", "other", 10, 20),
 				)
 				r.effort = "high"
-				r.state = warmState("p/vzero", "p/vhigh")
-				r.scores["sonnet"] = benchmark{
+				r.snap.state = warmState("p/vzero", "p/vhigh")
+				r.snap.scores["sonnet"] = benchmark{
 					ID: "claude-sonnet-4", Eng: 60,
 					Variants: []benchmark{{Effort: "high", Eng: 80}},
 				}
-				r.scores["vzero"] = benchmark{
+				r.snap.scores["vzero"] = benchmark{
 					ID: "vzero", Eng: 70,
 					Variants: []benchmark{{Effort: "high", Eng: 0}},
 				}
-				r.scores["vhigh"] = benchmark{
+				r.snap.scores["vhigh"] = benchmark{
 					ID: "vhigh", Eng: 65, CostPerTask: 1.0,
 					Variants: []benchmark{{Effort: "high", Eng: 85, CostPerTask: 0.5}},
 				}
@@ -807,7 +807,7 @@ func TestDecide_BenchmarkFloorEloVariantsEffort(t *testing.T) {
 					route("p", "model-a-high", "api", "mid", "other", 10, 20),
 				)
 				r.effort = "high"
-				r.state = warmState("p/model-a-low", "p/model-a", "p/model-a-high")
+				r.snap.state = warmState("p/model-a-low", "p/model-a", "p/model-a-high")
 				return r
 			},
 			wantKey:  "p/model-a-high",
@@ -818,8 +818,8 @@ func TestDecide_BenchmarkFloorEloVariantsEffort(t *testing.T) {
 			cfg:  Config{},
 			req: func() Request {
 				r := baseReq("vision", "", route("p", "m", "api", "", "other", 10, 20))
-				r.profile, r.model, r.fullPin = "p", "m", true
-				r.state = warmState("p/m")
+				r.profile, r.model, r.mode.fullPin = "p", "m", true
+				r.snap.state = warmState("p/m")
 				return r
 			},
 			wantKey:   "p/m",
@@ -878,7 +878,7 @@ func loadBenchmarkFixture(t *testing.T, body string) map[string]benchmark {
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return benchmarks(context.Background(), Config{benchmarkSources: benchmarkSources{BenchmarksFile: path}}, false)
+	return benchmarks(context.Background(), Config{Benchmarks: benchmarkSources{BenchmarksFile: path}}, false)
 }
 
 // GH-2145: quantization, routing and dated snapshot spellings resolve to the
@@ -924,8 +924,8 @@ func TestDecide_BenchmarkLookupNormalization(t *testing.T) {
 			}
 			r := baseReq(tc.domain, tc.tier, route("p", tc.model, "api", routeTier, "other", 10, 20))
 			r.effort = tc.effort
-			r.state = warmState("p/" + tc.model)
-			r.scores = scores
+			r.snap.state = warmState("p/" + tc.model)
+			r.snap.scores = scores
 			d, err := Decide(Config{}, r)
 			if tc.wantErr {
 				if err == nil {
@@ -957,7 +957,7 @@ func TestBenchmarkLookupMissingScore(t *testing.T) {
 		t.Fatalf("missing scores = eng %.1f intel %.1f, want 0/0", b.Eng, b.Intel)
 	}
 	r := baseReq("code", "mid", route("p", "Qwen3.8-Flash-Next-FP8", "api", "mid", "other", 10, 20))
-	r.scores = scores
+	r.snap.scores = scores
 	d, err := Decide(Config{}, r)
 	if err == nil {
 		t.Fatalf("Decide picked %s, want below floor", d.Pick.key())
@@ -1007,7 +1007,7 @@ func TestDecide_ShortlistKeepsSuffixDistinctRoutes(t *testing.T) {
 				route("llmgate", tc.cheap, "api", "mid", "other", 0.3, 1.2),
 			)
 			r.effort = "medium"
-			r.scores = scores
+			r.snap.scores = scores
 			d, err := Decide(Config{}, r)
 			if err != nil {
 				t.Fatalf("Decide err = %v", err)
@@ -1041,7 +1041,7 @@ func TestDecide_TierCaps(t *testing.T) {
 					route("p", "m", "api", "mid", "other", 10, 20),
 					route("p", "t", "api", "top", "other", 10, 20),
 				)
-				r.state = warmState("p/s", "p/m", "p/t")
+				r.snap.state = warmState("p/s", "p/m", "p/t")
 				return r
 			},
 			wantKey:  "p/s",
@@ -1055,7 +1055,7 @@ func TestDecide_TierCaps(t *testing.T) {
 					route("p", "s", "api", "small", "other", 10, 20),
 					route("p", "m", "api", "mid", "other", 10, 20),
 				)
-				r.state = warmState("p/s", "p/m")
+				r.snap.state = warmState("p/s", "p/m")
 				return r
 			},
 			wantKey:  "p/s",
@@ -1070,7 +1070,7 @@ func TestDecide_TierCaps(t *testing.T) {
 					route("p", "t", "api", "top", "other", 10, 20),
 				)
 				r.maxTier = "mid"
-				r.state = warmState("p/m", "p/t")
+				r.snap.state = warmState("p/m", "p/t")
 				return r
 			},
 			wantKey:  "p/m",
@@ -1094,7 +1094,7 @@ func TestDecide_TierCaps(t *testing.T) {
 					route("p", "m", "api", "mid", "other", 10, 20),
 					route("p", "t", "api", "top", "other", 10, 20),
 				)
-				r.state = warmState("p/s", "p/m", "p/t")
+				r.snap.state = warmState("p/s", "p/m", "p/t")
 				return r
 			},
 			// numerator=0.675; gap 0 q=0.5 -> 1.35, gap 1 q=1/3 -> 2.025, gap 2 q=1/4 -> 2.7

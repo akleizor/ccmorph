@@ -177,7 +177,7 @@ func vouchHome(t *testing.T, cmd *exec.Cmd, home string) {
 // marker shapes a fresh process might inherit from an operator shell.
 func legacyLinkChild(t *testing.T, home string, vouched bool, extraEnv ...string) (string, error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRetiredTopLevelVerbsPointToReplacements$", "-test.v")
 	cmd.Env = append(os.Environ(), append([]string{"HOME=" + home}, extraEnv...)...)

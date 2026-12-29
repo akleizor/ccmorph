@@ -38,7 +38,7 @@ func cmdlineNamesBridge(drivers []BridgeDriver, line, d string) bool {
 		}
 	}
 	for _, driver := range drivers {
-		if driver.namesDir(line, d) {
+		if driver.lifecycle.namesDir(line, d) {
 			return true
 		}
 	}

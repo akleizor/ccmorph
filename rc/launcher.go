@@ -51,7 +51,7 @@ func nativeRuntime(coreVersion string, stdout, stderr io.Writer) (*Runtime, erro
 	// entrypoints already run inside the core, including when invoked by link.
 	rt.CorePath = exe
 	rt.CoreVersion = coreVersion
-	rt.ResolvedCore = (InstallPaths{CorePath: exe}).ResolvedCore()
+	rt.install.ResolvedCore = (InstallPaths{CorePath: exe}).ResolvedCore()
 	return rt, nil
 }
 
@@ -197,15 +197,15 @@ type launcherSession struct {
 }
 
 func (s *launcherSession) run(ctx context.Context, args LauncherArgs) (int, error) {
-	if args.Unswitch != "" {
-		path, err := SessionInferencePath(s.bridge, args.Unswitch)
+	if args.unswitch.Unswitch != "" {
+		path, err := SessionInferencePath(s.bridge, args.unswitch.Unswitch)
 		if err != nil {
 			return 0, err
 		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return 0, err
 		}
-		fmt.Fprintf(s.rt.Stderr, "ccmorph-rc: session %s follows every host's inference again\n", args.Unswitch)
+		fmt.Fprintf(s.rt.Stderr, "ccmorph-rc: session %s follows every host's inference again\n", args.unswitch.Unswitch)
 		return 0, nil
 	}
 	account := args.Account

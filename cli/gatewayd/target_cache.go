@@ -1,6 +1,7 @@
 package gatewayd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
@@ -37,6 +38,8 @@ type TargetCache struct {
 	entries        map[string]*cachedTarget
 	inFlight       int
 	onZeroInFlight func() // Set before the cache is used.
+	ctx            context.Context
+	cancel         context.CancelFunc
 }
 
 type cachedTarget struct {
@@ -72,7 +75,8 @@ func NewTargetCache(cfg TargetCacheConfig) *TargetCache {
 	if cfg.AfterFunc == nil {
 		cfg.AfterFunc = time.AfterFunc
 	}
-	return &TargetCache{cfg: cfg, base: base, confMeta: map[string]*CachedConfMeta{}, entries: map[string]*cachedTarget{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &TargetCache{cfg: cfg, base: base, confMeta: map[string]*CachedConfMeta{}, entries: map[string]*cachedTarget{}, ctx: ctx, cancel: cancel}
 }
 
 func statConfStamp(dir, name string) (ConfStamp, error) {
@@ -235,7 +239,7 @@ func (c *TargetCache) populate(e *cachedTarget, meta *CachedConfMeta, pick agent
 	} else {
 		t, err = targetFromMeta(meta, c.base)
 		if err == nil {
-			t, hb.b, hb.auth, err = resolveNonGatewayTarget(meta.Type, meta.Env, t, c.cfg.StateDir,
+			t, hb.b, hb.auth, err = resolveNonGatewayTarget(c.ctx, meta.Type, meta.Env, t, c.cfg.StateDir,
 				c.cfg.ProfileDirs, c.cfg.Core, c.cfg.CoreVersion, c.cfg.LogPath, pick.Word, ClaudeAuthCmd)
 		}
 	}
@@ -334,6 +338,7 @@ func (c *TargetCache) Close() {
 	}
 	c.mu.Lock()
 	c.closed = true
+	cancel := c.cancel
 	c.confMeta = nil
 	var releases []func()
 	for name := range c.entries {
@@ -342,6 +347,9 @@ func (c *TargetCache) Close() {
 		}
 	}
 	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	for _, release := range releases {
 		release()
 	}

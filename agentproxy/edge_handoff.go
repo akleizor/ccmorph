@@ -1,0 +1,489 @@
+package agentproxy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/akleizor/ccmorph/util/daemonclient"
+	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
+)
+
+// lease is the subset of daemonclient.DaemonLease the edge needs; a nil lease means
+// no daemon is in use.
+type lease interface {
+	Dead() bool
+	Close()
+}
+
+type edgeHandoff struct {
+	mu     sync.Mutex // switched and held
+	takeMu sync.Mutex // one take at a time, so held.<pid>.json never loses one
+	// heldMu makes each publication of held.<pid>.json one step, its snapshot
+	// and its write together, so an older snapshot never lands over a newer.
+	// stopped (set under takeMu and heldMu both) ends takes and publications
+	// for good: what Stop leaves is final.
+	heldMu  sync.Mutex
+	stopped bool
+	pollers sync.WaitGroup
+	ownTag  string
+	handoff map[string]endpoint
+	held    map[string]any
+	// leaseFn is the lease capability fixed at construction: NewEdge wires it
+	// from Daemon when present, and a nil value means this edge cannot lease.
+	leaseFn func(ctx context.Context, profile, model string) (string, lease, error)
+	// leases are the daemon leases held for the route ("" key) and each
+	// switched profile; closed on replacement and in Stop.
+	leases     map[string]lease
+	routeLease lease
+	ctx        context.Context
+	cancel     context.CancelFunc
+}
+
+// endpoint is a profile `ccmorph-rc <profile> --switch` brought up beside the edge.
+type endpoint struct {
+	upstream, key string
+	tiers         map[string]string
+	modelMap      map[string]string
+	daemon        bool
+	model         string
+}
+
+func (h *edgeHandoff) init(e *Edge) {
+	h.handoff = map[string]endpoint{}
+	h.held = map[string]any{}
+	h.leases = map[string]lease{}
+	h.ctx, h.cancel = context.WithCancel(context.Background())
+	if h.leaseFn == nil && e.Daemon != nil {
+		h.leaseFn = func(ctx context.Context, profile, model string) (string, lease, error) {
+			return daemonLease(e, ctx, profile, model)
+		}
+	}
+	if started, ok := ProcStarted(os.Getpid()); ok {
+		h.ownTag = StartTag(started)
+	} else {
+		h.ownTag = StartTag("")
+	}
+}
+
+func (h *edgeHandoff) stopCtx() context.Context {
+	h.mu.Lock()
+	ctx := h.ctx
+	h.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func (h *edgeHandoff) cancelLeases() {
+	h.mu.Lock()
+	cancel := h.cancel
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// AcquireRouteLease acquires the daemon lease for the route's own upstream
+// when the edge is daemon-backed. It is called once by EdgeMain before the
+// proxy starts; nil when the route uses a direct upstream.
+func (e *Edge) AcquireRouteLease() (string, error) {
+	return e.handoffs.acquireRouteLease(e)
+}
+
+func (h *edgeHandoff) acquireRouteLease(e *Edge) (string, error) {
+	if h.leaseFn == nil {
+		return "", nil
+	}
+	model := ""
+	if e.Daemon != nil {
+		model = e.Daemon.Model
+	}
+	upstream, l, err := h.acquireLease("", model)
+	if err != nil {
+		return "", err
+	}
+	h.mu.Lock()
+	if h.routeLease != nil {
+		h.routeLease.Close()
+	}
+	h.routeLease = l
+	h.mu.Unlock()
+	return upstream, nil
+}
+
+// acquireLease asks this edge's construction-time lease capability for a lease
+// on profile (empty means the route profile). Without one it returns a normal
+// error so a handoff never panics or publishes held evidence.
+func (h *edgeHandoff) acquireLease(profile, model string) (string, lease, error) {
+	if h.leaseFn == nil {
+		return "", nil, errors.New("no daemon lease capability")
+	}
+	return h.leaseFn(h.stopCtx(), profile, model)
+}
+
+func daemonLease(e *Edge, ctx context.Context, profile, model string) (string, lease, error) {
+	if e.Daemon == nil {
+		return "", nil, errors.New("no daemon lease capability")
+	}
+	name := profile
+	if name == "" {
+		name = e.Daemon.RouteProfile
+	}
+	if name == "" {
+		return "", nil, errors.New("daemon route profile is empty")
+	}
+	l, ok := daemonclient.AcquireDaemonLeaseContext(ctx, e.Daemon.Core, e.Daemon.CoreVersion, e.Daemon.StateDir, e.Daemon.Profiles, name, model, "subagent", e.Parent, e.Log)
+	if !ok {
+		return "", nil, fmt.Errorf("daemon lease for %q failed (see %s)", name, daemonclient.DaemonLogPath(e.Daemon.StateDir))
+	}
+	return "http://127.0.0.1:" + l.Port, l, nil
+}
+
+// stopLeases closes every daemon lease this edge holds.
+func (h *edgeHandoff) stopLeases() {
+	h.mu.Lock()
+	ls := make([]lease, 0, len(h.leases)+1)
+	for _, l := range h.leases {
+		ls = append(ls, l)
+	}
+	if h.routeLease != nil {
+		ls = append(ls, h.routeLease)
+	}
+	h.leases = map[string]lease{}
+	h.routeLease = nil
+	h.mu.Unlock()
+	for _, l := range ls {
+		l.Close()
+	}
+}
+
+func heldPath(e *Edge) string {
+	return filepath.Join(e.bridge(), "held."+strconv.Itoa(e.Parent)+".json")
+}
+
+// PublishHeld says which handoffs this proxy holds (no key): held.<parent
+// pid>.json, replaced whole. --switch waits for its handoff's id here, and
+// rc-hosts reads it to see a proxy that restarted and holds nothing. The
+// proxy publishes once before it listens (EdgeMain), and after every take.
+func (e *Edge) PublishHeld() error {
+	return e.handoffs.publishHeld(e)
+}
+
+func (h *edgeHandoff) publishHeld(e *Edge) error {
+	if e.Inference == "" || e.Parent == 0 {
+		return nil
+	}
+	h.heldMu.Lock()
+	defer h.heldMu.Unlock()
+	if h.stopped {
+		return nil
+	}
+	h.mu.Lock()
+	profiles := make(map[string]any, len(h.held))
+	for k, v := range h.held {
+		profiles[k] = v
+	}
+	h.mu.Unlock()
+	runEdgeStageHook(e, "held-snapshot")
+	var started any
+	if e.ParentStarted != "" {
+		started = e.ParentStarted
+	}
+	b, _ := json.Marshal(map[string]any{"edge": e.Parent, "edge_started": started, "profiles": profiles})
+	path := heldPath(e)
+	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: filepath.Base(path) + ".*.tmp", Data: b, Mode: 0o600})
+}
+
+// handoffMatches reports whether a handoff is for this proxy's own edge: that pid and that start.
+func handoffMatches(e *Edge, h map[string]any) bool {
+	if e.Parent == 0 {
+		return true
+	}
+	if v, ok := h["edge"]; ok {
+		if f, isNum := v.(float64); !isNum || int(f) != e.Parent {
+			return false
+		}
+	}
+	if v, ok := h["edge_started"]; ok {
+		s, isStr := v.(string)
+		if (!isStr && v != nil) || s != e.ParentStarted {
+			return false
+		}
+	}
+	return true
+}
+
+// handoffEndpoint is the endpoint a parsed handoff carries. Without upstream
+// and key there is nothing to route to: such a file holds a credential for
+// nothing, and the take removes it without recording.
+func handoffEndpoint(h map[string]any) (endpoint, bool) {
+	up, ok1 := h["upstream"].(string)
+	key, ok2 := h["key"].(string)
+	if !ok1 || !ok2 {
+		return endpoint{}, false
+	}
+	tiers := map[string]string{}
+	if raw, ok := h["tiers"].(map[string]any); ok {
+		for k, v := range raw {
+			if s, ok := v.(string); ok {
+				tiers[k] = s
+			}
+		}
+	}
+	var modelMap map[string]string
+	if raw, ok := h["model_map"].(map[string]any); ok && len(raw) > 0 {
+		modelMap = map[string]string{}
+		for k, v := range raw {
+			if s, ok := v.(string); ok {
+				modelMap[k] = s
+			}
+		}
+	}
+	daemon, _ := h["daemon"].(bool)
+	model, _ := h["model"].(string)
+	return endpoint{upstream: up, key: key, tiers: tiers, modelMap: modelMap, daemon: daemon, model: model}, true
+}
+
+func parseHandoff(b []byte) map[string]any {
+	var h map[string]any
+	if json.Unmarshal(b, &h) != nil {
+		return nil
+	}
+	return h
+}
+
+// endpoint is the endpoint a profile was brought up with, taking a handoff
+// waiting for it first: a new handoff replaces the one held (the profile was
+// brought up again).
+func (h *edgeHandoff) endpoint(e *Edge, profile string) (endpoint, bool) {
+	if e.Inference != "" && switchWord.MatchString(profile) {
+		h.take(e, profile)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ep, ok := h.handoff[profile]
+	return ep, ok
+}
+
+// Take takes profile's handoff if one waits for this proxy: the file is
+// renamed to taken.<pid>.<start tag>.<profile>.json, and what this proxy
+// records, holds and removes is the one publication it moved (a publication
+// replacing the handoff atomically between the look and the move is the one
+// taken, and decides). The record lands before held.<pid>.json names the
+// handoff, which is the "taken" --switch waits for, so a profile is never
+// acknowledged before it is served. A handoff for another edge is never
+// touched; one that routes nothing (does not parse, or lacks upstream or key)
+// is removed with no record, whichever edge it claims, so its key is not
+// re-polled every half second; one moved and found to be another edge's is
+// put back unless a newer stands there.
+func (e *Edge) Take(profile string) {
+	e.handoffs.take(e, profile)
+}
+
+func (h *edgeHandoff) take(e *Edge, profile string) {
+	if e.Inference == "" {
+		return
+	}
+	hand := filepath.Join(e.bridge(), "switch-"+profile+".json")
+	taken := filepath.Join(e.bridge(), fmt.Sprintf("taken.%d.%s.%s.json", os.Getpid(), h.ownTag, profile))
+	h.takeMu.Lock()
+	defer h.takeMu.Unlock()
+	if h.stopped {
+		return // the proxy is going: a handoff left waiting is --switch's to remove
+	}
+	b, err := os.ReadFile(hand)
+	if err != nil {
+		return
+	}
+	peeked := parseHandoff(b)
+	if _, ok := handoffEndpoint(peeked); ok && !handoffMatches(e, peeked) {
+		return // another edge's proxy is the one --switch waits for
+	}
+	runEdgeStageHook(e, "peeked")
+	if os.Rename(hand, taken) != nil {
+		return // withdrawn, or taken by another proxy: nothing here changed
+	}
+	defer os.Remove(taken) // the key lives in memory only from here
+	runEdgeStageHook(e, "moved")
+	mb, err := os.ReadFile(taken)
+	if err != nil {
+		return
+	}
+	moved := parseHandoff(mb)
+	ep, ok := handoffEndpoint(moved)
+	if !ok {
+		return // routes nothing: removed, unrecorded
+	}
+	if !handoffMatches(e, moved) {
+		os.Link(taken, hand) // another edge's, moved by a race: back, unless a newer stands
+		return
+	}
+	var replaced lease
+	if ep.daemon {
+		// A daemon-backed handoff acquires its own lease on the long-lived
+		// edge process; the prewarmed lease from --switch only made this fast.
+		upstream, l, err := h.acquireLease(profile, ep.model)
+		if err != nil {
+			e.logf("handoff %s: %v", profile, err)
+			return
+		}
+		ep.upstream = upstream
+		h.mu.Lock()
+		replaced = h.leases[profile]
+		h.leases[profile] = l
+		h.mu.Unlock()
+	}
+	e.backoff.clear(profile) // a fresh handoff starts unblocked
+	h.mu.Lock()
+	h.handoff[profile] = ep
+	h.held[profile] = moved["id"]
+	h.mu.Unlock()
+	if replaced != nil {
+		replaced.Close()
+	}
+	h.publishHeld(e) // an unwritten word never loses the take
+}
+
+// takeAll takes every handoff waiting, within a second of its writing, so the
+// key never waits on disk for a request (one session's profile may be idle for
+// days); --switch waits for this and removes a handoff no proxy took.
+func (h *edgeHandoff) takeAll(e *Edge) {
+	files, _ := filepath.Glob(filepath.Join(paths.GlobQuote(e.bridge()), "switch-*.json"))
+	for _, f := range files {
+		name := filepath.Base(f)
+		h.take(e, name[len("switch-"):len(name)-len(".json")])
+	}
+}
+
+// ownedHeld is whether the held record at path is this proxy's: it names this edge's start.
+func ownedHeld(path, parentStarted string) bool {
+	b, err := paths.ReadRegularFile(path) // nonblocking: a FIFO under the name is not ours, and never waited on
+	if err != nil {
+		return false
+	}
+	var h map[string]any
+	if json.Unmarshal(b, &h) != nil {
+		return false
+	}
+	v := h["edge_started"]
+	s, isStr := v.(string)
+	if v != nil && !isStr {
+		return false
+	}
+	return s == parentStarted
+}
+
+// ForgetHeld removes what this proxy holds when it goes, but only its own
+// record, and with it the outcome it kept (served.<pid>.json, the same rule).
+// held.<pid>.json is named by the edge's pid, which the OS may have
+// given to a replacement edge whose proxy writes its own record there at any
+// moment. So the record is moved aside first and checked where it lies: what
+// is checked is what is removed, and a record that is not ours goes back,
+// unless a newer one stands there already.
+func (e *Edge) ForgetHeld() {
+	if e.Inference == "" || e.Parent == 0 {
+		return
+	}
+	forgetOwned(e, heldPath(e), "forget-checked")
+	forgetOwned(e, e.servedPath(), "")
+}
+
+func forgetOwned(e *Edge, path, stage string) {
+	if !ownedHeld(path, e.ParentStarted) {
+		return
+	}
+	if stage != "" {
+		runEdgeStageHook(e, stage)
+	}
+	aside := fmt.Sprintf("%s.%d.gone", path, os.Getpid())
+	if os.Rename(path, aside) != nil {
+		return
+	}
+	if !ownedHeld(aside, e.ParentStarted) {
+		os.Link(aside, path)
+	}
+	os.Remove(aside)
+}
+
+// Stop ends this proxy's handoff work for good, before its last cleanup: it
+// waits for a take in progress to finish (its taken.* file, which holds a key,
+// is gone when it does) and for the pollers Run started (close Run's done
+// first), and from then on nothing takes a handoff or writes held.<pid>.json,
+// so ForgetHeld after it is the last word.
+func (e *Edge) Stop() {
+	e.handoffs.stop()
+}
+
+func (h *edgeHandoff) stop() {
+	h.cancelLeases()
+	h.takeMu.Lock()
+	h.heldMu.Lock()
+	h.stopped = true
+	h.heldMu.Unlock()
+	h.takeMu.Unlock()
+	h.pollers.Wait()
+	h.stopLeases()
+}
+
+// Run takes handoffs every half second and follows its edge: when Parent no
+// longer runs it calls stop. Its pollers end when done is closed (Stop waits
+// for them). What the proxy holds is published before it listens (EdgeMain).
+func (e *Edge) Run(done <-chan struct{}, stop func()) {
+	e.handoffs.run(e, done, stop)
+}
+
+func (h *edgeHandoff) run(e *Edge, done <-chan struct{}, stop func()) {
+	if e.Inference != "" {
+		h.pollers.Add(1)
+		go func() {
+			defer h.pollers.Done()
+			t := time.NewTicker(500 * time.Millisecond)
+			defer t.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-t.C:
+					h.takeAll(e)
+				}
+			}
+		}()
+	}
+	if e.Parent > 0 {
+		h.pollers.Add(1)
+		go func() {
+			defer h.pollers.Done()
+			t := time.NewTicker(2 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-t.C:
+					if proc.Probe(e.Parent) == proc.Gone {
+						stop()
+						return
+					}
+				}
+			}
+		}()
+	}
+}
+
+// edgeStageHook is installed only by tests to pause a specific edge between stages.
+var edgeStageHook func(e *Edge, stage string)
+
+func runEdgeStageHook(e *Edge, stage string) {
+	if edgeStageHook != nil {
+		edgeStageHook(e, stage)
+	}
+}

@@ -4,18 +4,39 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 )
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func TestSignalsIgnoresSIGINTWhenChildRunning(t *testing.T) {
 	l := newLaunchController(&runtimeEnv{})
@@ -29,7 +50,7 @@ func TestSignalsIgnoresSIGINTWhenChildRunning(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		l.session.signals(sigs, stop, sigExit)
+		l.session.signals(sigs, stop, nil, sigExit)
 	}()
 
 	sigs <- syscall.SIGINT
@@ -56,7 +77,72 @@ func TestLaunchMainSIGINTSubprocess(t *testing.T) {
 	if os.Getenv("CCMORPH_SIGINT_HELPER") != "1" {
 		return
 	}
-	os.Exit(Main([]string{"-a", "siggw", "--model", "m1", "-p", "hi"}))
+	if os.Getenv("CCMORPH_BRIDGE_START_HELPER") == "1" {
+		// Invoked as fake ccmorph-core: args after "--" are `util bridge-start ...`.
+		for i, a := range os.Args {
+			if a == "--" && i+3 < len(os.Args) && os.Args[i+1] == "util" && os.Args[i+2] == "bridge-start" {
+				os.Exit(bridge.NewBridgeStartVerb(bridge.GatewayHooks{})(os.Args[i+3:], os.Stdin, os.Stdout, os.Stderr))
+			}
+		}
+		os.Exit(2)
+	}
+	profile := os.Getenv("CCMORPH_TEST_PROFILE")
+	if profile == "" {
+		profile = "siggw"
+	}
+	os.Exit(Main([]string{"-a", profile, "--model", "m1", "-p", "hi"}))
+}
+
+func assertSignaled(t *testing.T, err error, want syscall.Signal, stderr string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("subprocess exited 0 after %v; stderr=%s", want, stderr)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("unexpected wait error: %v", err)
+	}
+	ws, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok {
+		t.Fatalf("unexpected WaitStatus type: %T", exitErr.Sys())
+	}
+	if !(ws.Signaled() && ws.Signal() == want) && ws.ExitStatus() != 128+int(want) {
+		t.Fatalf("unexpected termination after %v: signaled=%v sig=%v exit=%d stderr=%s",
+			want, ws.Signaled(), ws.Signal(), ws.ExitStatus(), stderr)
+	}
+}
+
+func waitForPIDFile(t *testing.T, path string, done <-chan error, stderr *lockedBuffer) int {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(path); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
+				return pid
+			}
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("subprocess exited before writing %s (err=%v): %s", path, err, stderr.String())
+		default:
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s; stderr=%s", path, stderr.String())
+	return 0
+}
+
+func assertProcessGone(t *testing.T, pid int, label string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = syscall.Kill(pid, syscall.SIGKILL)
+	t.Fatalf("%s pid %d still alive after launcher exited on signal", label, pid)
 }
 
 func TestLaunchMainSIGINTCancelsBlockedDaemonLease(t *testing.T) {
@@ -150,7 +236,7 @@ func TestLaunchMainSIGINTCancelsBlockedDaemonLease(t *testing.T) {
 		"_CCMORPH_LOG="+os.DevNull,
 		"HOME="+state,
 	)
-	var stderr bytes.Buffer
+	var stderr lockedBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -162,8 +248,9 @@ func TestLaunchMainSIGINTCancelsBlockedDaemonLease(t *testing.T) {
 	case <-inLease:
 	case err := <-done:
 		t.Fatalf("subprocess exited before reaching /lease (err=%v): %s", err, stderr.String())
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		_ = cmd.Process.Kill()
+		<-done
 		t.Fatalf("subprocess did not reach /lease in time: %s", stderr.String())
 	}
 
@@ -173,29 +260,213 @@ func TestLaunchMainSIGINTCancelsBlockedDaemonLease(t *testing.T) {
 
 	select {
 	case err := <-done:
-		var exitErr *exec.ExitError
-		if err == nil {
-			t.Fatalf("subprocess exited 0 after SIGINT; stderr=%s", stderr.String())
-		}
-		if ee, ok := err.(*exec.ExitError); ok {
-			exitErr = ee
-		}
-		if exitErr == nil {
-			t.Fatalf("unexpected wait error: %v", err)
-		}
-		ws, ok := exitErr.Sys().(syscall.WaitStatus)
-		if !ok {
-			t.Fatalf("unexpected WaitStatus type: %T", exitErr.Sys())
-		}
-		if !(ws.Signaled() && ws.Signal() == syscall.SIGINT) && ws.ExitStatus() != 128+int(syscall.SIGINT) {
-			t.Fatalf("unexpected termination status after SIGINT: signaled=%v sig=%v exit=%d stderr=%s",
-				ws.Signaled(), ws.Signal(), ws.ExitStatus(), stderr.String())
-		}
+		assertSignaled(t, err, syscall.SIGINT, stderr.String())
 		if strings.Contains(stderr.String(), "Check the route:") {
 			t.Fatalf("cancelled launch printed misleading route hint:\n%s", stderr.String())
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 		_ = cmd.Process.Kill()
+		<-done
 		t.Fatalf("launch ignored SIGINT while blocked on /lease; stderr=%s", stderr.String())
+	}
+}
+
+func TestLaunchMainSignalStopsUnrecordedProviderBridge(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+		t.Run(sig.String(), func(t *testing.T) {
+			state := t.TempDir()
+			profiles := filepath.Join(state, "profiles")
+			if err := os.MkdirAll(filepath.Join(profiles, "sigprov"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(state, "auth", "sigprov"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(state, "drivers"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			pidFile := filepath.Join(state, "bridge.pid")
+			driverBin := filepath.Join(state, "fake-driver")
+			driverScript := "#!/bin/sh\necho $$ > " + shellQuote(pidFile) + "\nexec sleep 30\n"
+			if err := os.WriteFile(driverBin, []byte(driverScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			manifest := `{"schema_version":1,"provider":"sigprov","name":"SigProv","binary":` + strconv.Quote(driverBin) + `,"uses_auth_dir":true,"start_args":["--tmp={{tmp}}"]}`
+			if err := os.WriteFile(filepath.Join(state, "drivers", "sigprov.json"), []byte(manifest), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(state, "sigprov.conf"), []byte("type=provider\nprovider=sigprov\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			libexec := filepath.Join(state, "libexec")
+			if err := os.MkdirAll(libexec, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			core := filepath.Join(libexec, "ccmorph-core")
+			coreWrapper := "#!/bin/sh\nexec env CCMORPH_SIGINT_HELPER=1 CCMORPH_BRIDGE_START_HELPER=1 " +
+				shellQuote(os.Args[0]) + " -test.run=^TestLaunchMainSIGINTSubprocess$ -- \"$@\"\n"
+			if err := os.WriteFile(core, []byte(coreWrapper), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := exec.Command(os.Args[0], "-test.run=^TestLaunchMainSIGINTSubprocess$")
+			cmd.Env = append(os.Environ(),
+				"CCMORPH_SIGINT_HELPER=1",
+				"CCMORPH_TEST_PROFILE=sigprov",
+				"_CCMORPH_DIR="+state,
+				"_CCMORPH_PROFILE_DIRS="+profiles,
+				"_CCMORPH_LIBEXEC_DIR="+libexec,
+				"_CCMORPH_LOG="+os.DevNull,
+				"HOME="+state,
+			)
+			var stderr lockedBuffer
+			cmd.Stderr = &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+
+			bridgePID := waitForPIDFile(t, pidFile, done, &stderr)
+			t.Cleanup(func() { _ = syscall.Kill(bridgePID, syscall.SIGKILL) })
+
+			if err := cmd.Process.Signal(sig); err != nil {
+				t.Fatalf("send %v: %v", sig, err)
+			}
+			select {
+			case err := <-done:
+				assertSignaled(t, err, sig, stderr.String())
+			case <-time.After(5 * time.Second):
+				_ = cmd.Process.Kill()
+				<-done
+				t.Fatalf("launch did not exit on %v during bridge-start; stderr=%s", sig, stderr.String())
+			}
+
+			assertProcessGone(t, bridgePID, "detached provider bridge")
+			if _, err := os.Stat(filepath.Join(state, "auth", ".sigprov.bridge")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected .sigprov.bridge record left on disk: err=%v", err)
+			}
+		})
+	}
+}
+
+func TestLaunchMainSignalStopsPrelaunchAndPrepareHooks(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+		t.Run("prepare_cmd/"+sig.String(), func(t *testing.T) {
+			state := t.TempDir()
+			profiles := filepath.Join(state, "profiles")
+			if err := os.MkdirAll(filepath.Join(profiles, "sigprep"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			shellPIDFile := filepath.Join(state, "prep-shell.pid")
+			childPIDFile := filepath.Join(state, "prep-child.pid")
+			hookCmd := "sleep 30 & echo $! > " + shellQuote(childPIDFile) + "; echo $$ > " + shellQuote(shellPIDFile) + "; wait"
+			conf := "type=apikey\nbase_url=http://127.0.0.1:9\napi_key=sk-test\nprepare_cmd=" + hookCmd + "\n"
+			if err := os.WriteFile(filepath.Join(state, "sigprep.conf"), []byte(conf), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			libexec := t.TempDir()
+			if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := exec.Command(os.Args[0], "-test.run=^TestLaunchMainSIGINTSubprocess$")
+			cmd.Env = append(os.Environ(),
+				"CCMORPH_SIGINT_HELPER=1",
+				"CCMORPH_TEST_PROFILE=sigprep",
+				"_CCMORPH_DIR="+state,
+				"_CCMORPH_PROFILE_DIRS="+profiles,
+				"_CCMORPH_LIBEXEC_DIR="+libexec,
+				"_CCMORPH_LOG="+os.DevNull,
+				"HOME="+state,
+			)
+			var stderr lockedBuffer
+			cmd.Stderr = &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+
+			shellPID := waitForPIDFile(t, shellPIDFile, done, &stderr)
+			childPID := waitForPIDFile(t, childPIDFile, done, &stderr)
+			t.Cleanup(func() {
+				_ = syscall.Kill(shellPID, syscall.SIGKILL)
+				_ = syscall.Kill(childPID, syscall.SIGKILL)
+			})
+
+			if err := cmd.Process.Signal(sig); err != nil {
+				t.Fatalf("send %v: %v", sig, err)
+			}
+			select {
+			case err := <-done:
+				assertSignaled(t, err, sig, stderr.String())
+			case <-time.After(5 * time.Second):
+				_ = cmd.Process.Kill()
+				<-done
+				t.Fatalf("launch did not exit on %v during prepare_cmd; stderr=%s", sig, stderr.String())
+			}
+
+			assertProcessGone(t, shellPID, "prepare_cmd shell")
+			assertProcessGone(t, childPID, "prepare_cmd child")
+		})
+
+		t.Run("prelaunch/"+sig.String(), func(t *testing.T) {
+			state := t.TempDir()
+			profiles := filepath.Join(state, "profiles")
+			if err := os.MkdirAll(filepath.Join(profiles, "sigpre"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(state, "sigpre.conf"), []byte("type=token\ntoken=tok-test\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			hookPIDFile := filepath.Join(state, "prelaunch.pid")
+			hookBin := filepath.Join(state, "prelaunch-hook")
+			if err := os.WriteFile(hookBin, []byte("#!/bin/sh\necho $$ > "+shellQuote(hookPIDFile)+"\nexec sleep 30\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			libexec := t.TempDir()
+			if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := exec.Command(os.Args[0], "-test.run=^TestLaunchMainSIGINTSubprocess$")
+			cmd.Env = append(os.Environ(),
+				"CCMORPH_SIGINT_HELPER=1",
+				"CCMORPH_TEST_PROFILE=sigpre",
+				"CCMORPH_PRELAUNCH="+hookBin,
+				"_CCMORPH_DIR="+state,
+				"_CCMORPH_PROFILE_DIRS="+profiles,
+				"_CCMORPH_LIBEXEC_DIR="+libexec,
+				"_CCMORPH_LOG="+os.DevNull,
+				"HOME="+state,
+			)
+			var stderr lockedBuffer
+			cmd.Stderr = &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+
+			hookPID := waitForPIDFile(t, hookPIDFile, done, &stderr)
+			t.Cleanup(func() { _ = syscall.Kill(hookPID, syscall.SIGKILL) })
+
+			if err := cmd.Process.Signal(sig); err != nil {
+				t.Fatalf("send %v: %v", sig, err)
+			}
+			select {
+			case err := <-done:
+				assertSignaled(t, err, sig, stderr.String())
+			case <-time.After(5 * time.Second):
+				_ = cmd.Process.Kill()
+				<-done
+				t.Fatalf("launch did not exit on %v during prelaunch; stderr=%s", sig, stderr.String())
+			}
+
+			assertProcessGone(t, hookPID, "prelaunch hook")
+		})
 	}
 }

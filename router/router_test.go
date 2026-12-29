@@ -94,6 +94,7 @@ func TestRouterFlatJSON(t *testing.T) {
 	}{
 		{"config", `{"enabled":true,"timeout":1,"benchmarks_file":"bench.json","benchmarks_url":"https://example.test/bench","rulers":{"writing":"model"}}`, &Config{}},
 		{"empty config", `{"enabled":false}`, &Config{}},
+		{"outcome", `{"dispatch_id":"id","attempt":1,"profile":"route","model":"model","effort":"low","domain":"code","tier":"mid","ts":1,"finished":2,"input_tokens":10,"output_tokens":0,"cache_creation_input_tokens":3,"cache_read_input_tokens":4}`, &outcome{}},
 		{"option", `{"profile":"route","model":"model","class":"free","effort":"low","family":"demo","tier":"mid","vision":false,"image_gen":true,"lambda":0,"runway":2,"runway_window":"month","expected_cost":0,"benchmark_score":42,"warm":false,"observations":1}`, &Option{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -151,7 +152,7 @@ func TestLabelOverrideAndSevenDayRefresh(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if o := d.Pick; o.key() != "local/"+model || o.Tier != tc.tier || *o.ImageGen || !*o.Vision {
+			if o := d.Pick; o.key() != "local/"+model || o.Label.Tier != tc.tier || *o.Label.ImageGen || !*o.Label.Vision {
 				t.Fatalf("bad override: %+v", o)
 			}
 			var m map[string]record
@@ -488,8 +489,8 @@ func TestResolveBindsDeciderRequestToContext(t *testing.T) {
 		req  Request
 	}{
 		{"task", Config{Enabled: true}, Request{prompt: "work"}},
-		{"model", Config{Enabled: true}, Request{prompt: "fix bug", domain: "code", tier: "mid", requestMode: requestMode{preview: true}}},
-		{"benchmark", Config{Enabled: true}, Request{prompt: "fix bug", domain: "code", tier: "mid", requestMode: requestMode{preview: true, noJudge: true}}},
+		{"model", Config{Enabled: true}, Request{prompt: "fix bug", domain: "code", tier: "mid", mode: requestMode{preview: true}}},
+		{"benchmark", Config{Enabled: true}, Request{prompt: "fix bug", domain: "code", tier: "mid", mode: requestMode{preview: true, noJudge: true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := make(chan struct{}, 1)
@@ -513,7 +514,7 @@ func TestResolveBindsDeciderRequestToContext(t *testing.T) {
 			defer srv.Close()
 			cfg := tc.cfg
 			if tc.name == "benchmark" {
-				cfg.BenchmarksURL = srv.URL
+				cfg.Benchmarks.BenchmarksURL = srv.URL
 			} else {
 				cfg.Decider = &judge{URL: srv.URL}
 			}
@@ -522,8 +523,8 @@ func TestResolveBindsDeciderRequestToContext(t *testing.T) {
 				if err := os.WriteFile(benchPath, []byte(`{"models":[{"id":"acct-model","eng":55}]}`), 0600); err != nil {
 					t.Fatal(err)
 				}
-				cfg.BenchmarksFile = benchPath
-				cfg.BenchmarksURL = ""
+				cfg.Benchmarks.BenchmarksFile = benchPath
+				cfg.Benchmarks.BenchmarksURL = ""
 				cfg.Profiles = map[string]Policy{"acct": {Class: "free"}}
 			}
 			hookSetup(t, cfg, map[string]string{"acct": "type=apikey\nbase_url=https://invalid.test\nmodel=acct-model\n"})
@@ -582,8 +583,8 @@ func TestDispatchDeadlineCancelsStalledBenchmarkFetch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.BenchmarksFile = ""
-	c.BenchmarksURL = srv.URL
+	c.Benchmarks.BenchmarksFile = ""
+	c.Benchmarks.BenchmarksURL = srv.URL
 	if err := save(ConfigPath(), c); err != nil {
 		t.Fatal(err)
 	}
@@ -1093,7 +1094,7 @@ func TestResolveSkipsDeciderForKnownTierModels(t *testing.T) {
 		Profiles: map[string]Policy{"alpha": {Class: "free"}},
 	}
 	hookSetup(t, cfg, map[string]string{"alpha": "type=apikey\napi_key=k\nmodel=claude-sonnet-4-6\n"})
-	req := Request{prompt: "fix bug", domain: "code", tier: "mid", requestMode: requestMode{preview: true}}
+	req := Request{prompt: "fix bug", domain: "code", tier: "mid", mode: requestMode{preview: true}}
 	if _, err := newRouterRuntime(nil).resolve(context.Background(), cfg, &req); err != nil {
 		t.Fatalf("Resolve failed: %v", err)
 	}
@@ -1108,9 +1109,9 @@ func TestAdvisorOnlyMatchesModelNameNotTierAlias(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{
-		Enabled:          true,
-		AdvisorOnly:      []string{"fable"},
-		benchmarkSources: benchmarkSources{BenchmarksFile: benchPath},
+		Enabled:     true,
+		AdvisorOnly: []string{"fable"},
+		Benchmarks:  benchmarkSources{BenchmarksFile: benchPath},
 		Profiles: map[string]Policy{
 			"gateway": {Class: "free"},
 			"first":   {Class: "free"},
@@ -1124,7 +1125,7 @@ func TestAdvisorOnlyMatchesModelNameNotTierAlias(t *testing.T) {
 			"env.ANTHROPIC_DEFAULT_HAIKU_MODEL=vendor/workhorse-1\n",
 		"first": "type=apikey\napi_key=test-key\n",
 	})
-	d, err := newRouterRuntime(nil).resolve(context.Background(), cfg, &Request{prompt: "fix bug", domain: "code", tier: "mid", requestMode: requestMode{preview: true, noJudge: true}})
+	d, err := newRouterRuntime(nil).resolve(context.Background(), cfg, &Request{prompt: "fix bug", domain: "code", tier: "mid", mode: requestMode{preview: true, noJudge: true}})
 	if err != nil {
 		t.Fatalf("Resolve failed: %v", err)
 	}
@@ -1178,11 +1179,11 @@ func TestResolveSkipsDeciderForIneligibleAndBelowFloorModels(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{
-		Enabled:          true,
-		Decider:          &judge{URL: srv.URL},
-		benchmarkSources: benchmarkSources{BenchmarksFile: benchPath},
-		DisabledModels:   []string{"banned-model"},
-		AdvisorOnly:      []string{"astra"},
+		Enabled:        true,
+		Decider:        &judge{URL: srv.URL},
+		Benchmarks:     benchmarkSources{BenchmarksFile: benchPath},
+		DisabledModels: []string{"banned-model"},
+		AdvisorOnly:    []string{"astra"},
 		Profiles: map[string]Policy{
 			"live": {Class: "free"},
 			"off":  {Class: "free", Disabled: true},
@@ -1193,7 +1194,7 @@ func TestResolveSkipsDeciderForIneligibleAndBelowFloorModels(t *testing.T) {
 			"discovered_models=eligible-model:128000,weak-model:128000,banned-model:128000,astra-advisor:128000\n",
 		"off": "type=proxy\nbase_url=https://off.test\nmodel=disabled-prof-model\n",
 	})
-	req := Request{prompt: "fix bug", domain: "code", tier: "mid", requestMode: requestMode{preview: true}}
+	req := Request{prompt: "fix bug", domain: "code", tier: "mid", mode: requestMode{preview: true}}
 	d, err := newRouterRuntime(nil).resolve(context.Background(), cfg, &req)
 	if err != nil {
 		t.Fatalf("Resolve failed: %v", err)
@@ -1244,7 +1245,7 @@ func TestInventoryFallbackMonthSpendSinglePass(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s, err := rt.inventoryContext(context.Background(), cfg, Request{requestMode: requestMode{preview: true}}, now)
+	s, err := rt.inventoryContext(context.Background(), cfg, Request{mode: requestMode{preview: true}}, now)
 	if err != nil {
 		t.Fatalf("inventory failed: %v", err)
 	}
@@ -1270,7 +1271,7 @@ func TestInventoryFallbackMonthSpendSinglePass(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s2, err := rt.inventoryContext(context.Background(), cfg, Request{requestMode: requestMode{preview: true}}, now)
+	s2, err := rt.inventoryContext(context.Background(), cfg, Request{mode: requestMode{preview: true}}, now)
 	if err != nil {
 		t.Fatalf("inventory with cached spend/error failed: %v", err)
 	}

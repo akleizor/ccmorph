@@ -408,7 +408,7 @@ func prepareLaunchRoute(l *sessionState, p launchPlan, route launchRoute) (strin
 		}
 	}
 
-	if opensSession && !prepare(l.env, name, route.prepareCmd) {
+	if opensSession && !prepare(l.routes.prepCtx(), l.env, name, route.prepareCmd) {
 		return "", 1
 	}
 

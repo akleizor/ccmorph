@@ -52,7 +52,7 @@ func newGateway(t *testing.T, body string) (*gateway, string) {
 	return g, srv.URL
 }
 
-func catalogueAt(url string) *Catalogue { return newCatalogue(url, "", NewServer("").remote) }
+func catalogueAt(url string) *Catalogue { return newCatalogue(url, "", NewServer("").transport.remote) }
 
 // expire makes the cache older than age.
 func (c *Catalogue) expire(age time.Duration) { c.readAt = time.Now().Add(-age) }
@@ -367,7 +367,7 @@ func nativeRoutes(t *testing.T, upstream string, models []string, modelMap map[s
 		"profile": "p", "identity": "i", "upstream": upstream, "models": models, "model_map": modelMap,
 		"timeout": 1, "key_sha256": "x",
 	})
-	r, err := newModelRoutes(string(spec), NewServer("").remote)
+	r, err := newModelRoutes(string(spec), NewServer("").transport.remote)
 	if err != nil {
 		t.Fatal(err)
 	}

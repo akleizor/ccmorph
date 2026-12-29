@@ -23,28 +23,56 @@ import (
 
 // ExternalDriverSpec is the versioned, external process contract.
 type ExternalDriverSpec struct {
-	SchemaVersion           int      `json:"schema_version"`
-	Provider                string   `json:"provider"`
-	Name                    string   `json:"name"`
-	Binary                  string   `json:"binary"`
-	RequiresBinary          string   `json:"requires_binary"`
-	QuotaCommand            string   `json:"quota_command"`
-	VersionStamped          bool     `json:"version_stamped"`
-	CheckTimeoutSec         int      `json:"check_timeout_sec"`
-	VerifyLoginArgs         []string `json:"verify_login_args"`
-	UsesAuthDir             bool     `json:"uses_auth_dir"`
-	UsesDiscoveredCatalog   bool     `json:"uses_discovered_catalog"`
-	OwnsPlaceholderThinking bool     `json:"owns_placeholder_thinking"`
-	externalLaunchSpec
+	SchemaVersion           int                `json:"schema_version"`
+	Provider                string             `json:"provider"`
+	Name                    string             `json:"name"`
+	Binary                  string             `json:"binary"`
+	RequiresBinary          string             `json:"requires_binary"`
+	QuotaCommand            string             `json:"quota_command"`
+	VersionStamped          bool               `json:"version_stamped"`
+	CheckTimeoutSec         int                `json:"check_timeout_sec"`
+	VerifyLoginArgs         []string           `json:"verify_login_args"`
+	UsesAuthDir             bool               `json:"uses_auth_dir"`
+	UsesDiscoveredCatalog   bool               `json:"uses_discovered_catalog"`
+	OwnsPlaceholderThinking bool               `json:"owns_placeholder_thinking"`
+	launch                  externalLaunchSpec // parsed from the same flat v1 JSON object
 }
 
-// Embedded to keep the version 1 JSON contract flat.
 type externalLaunchSpec struct {
 	StartArgs       []string `json:"start_args"`
 	KeyEnv          string   `json:"key_env"`
 	HealthPath      string   `json:"health_path"`
 	ReadyTimeoutSec int      `json:"ready_timeout_sec"`
 	EnvPrefixes     []string `json:"env_prefixes"`
+}
+
+func decodeExternalDriverSpec(raw []byte, spec *ExternalDriverSpec) bool {
+	var fields map[string]json.RawMessage
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if dec.Decode(&fields) != nil || dec.Decode(new(any)) != io.EOF || fields == nil {
+		return false
+	}
+	mainFields := map[string]json.RawMessage{}
+	launchFields := map[string]json.RawMessage{}
+	for k, v := range fields {
+		switch k {
+		case "start_args", "key_env", "health_path", "ready_timeout_sec", "env_prefixes":
+			launchFields[k] = v
+		default:
+			mainFields[k] = v
+		}
+	}
+	return decodeStrictJSON(mainFields, spec) && decodeStrictJSON(launchFields, &spec.launch)
+}
+
+func decodeStrictJSON(fields map[string]json.RawMessage, dst any) bool {
+	b, err := json.Marshal(fields)
+	if err != nil {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst) == nil
 }
 
 // Search the installation before the selected state directory, never the ambient home.
@@ -107,12 +135,10 @@ func readDriver(dir, provider string) (BridgeDriver, bool) {
 		return BridgeDriver{}, false
 	}
 	spec := ExternalDriverSpec{
-		externalLaunchSpec: externalLaunchSpec{KeyEnv: "CCMORPH_BRIDGE_KEY", HealthPath: "/health", ReadyTimeoutSec: 60},
-		CheckTimeoutSec:    60, UsesDiscoveredCatalog: true,
+		launch:          externalLaunchSpec{KeyEnv: "CCMORPH_BRIDGE_KEY", HealthPath: "/health", ReadyTimeoutSec: 60},
+		CheckTimeoutSec: 60, UsesDiscoveredCatalog: true,
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if dec.Decode(&spec) != nil || dec.Decode(new(any)) != io.EOF || !spec.valid(provider) {
+	if !decodeExternalDriverSpec(raw, &spec) || !spec.valid(provider) {
 		return BridgeDriver{}, false
 	}
 	return spec.driver(), true
@@ -135,16 +161,16 @@ func (s ExternalDriverSpec) valid(provider string) bool {
 	if !s.validExecutables() {
 		return false
 	}
-	if !validDriverKeyEnv(s.KeyEnv) {
+	if !validDriverKeyEnv(s.launch.KeyEnv) {
 		return false
 	}
-	if !strings.HasPrefix(s.HealthPath, "/") || strings.Contains(s.HealthPath, "..") || strings.ContainsAny(s.HealthPath, "?#\x00\r\n") {
+	if !strings.HasPrefix(s.launch.HealthPath, "/") || strings.Contains(s.launch.HealthPath, "..") || strings.ContainsAny(s.launch.HealthPath, "?#\x00\r\n") {
 		return false
 	}
-	if s.ReadyTimeoutSec < 1 || s.ReadyTimeoutSec > 600 || s.CheckTimeoutSec < 1 || s.CheckTimeoutSec > 600 {
+	if s.launch.ReadyTimeoutSec < 1 || s.launch.ReadyTimeoutSec > 600 || s.CheckTimeoutSec < 1 || s.CheckTimeoutSec > 600 {
 		return false
 	}
-	return validDriverEnvPrefixes(s.EnvPrefixes) && validDriverStartArgs(s.StartArgs)
+	return validDriverEnvPrefixes(s.launch.EnvPrefixes) && validDriverStartArgs(s.launch.StartArgs)
 }
 
 func (s ExternalDriverSpec) validExecutables() bool {
@@ -193,15 +219,15 @@ func validDriverStartArgs(args []string) bool {
 func (s *ExternalDriverSpec) driver() BridgeDriver {
 	d := BridgeDriver{
 		provider: s.Provider, Binary: s.Binary, CLIName: s.Name, DisplayName: s.Name, external: s,
-		bridgeLifecycle: bridgeLifecycle{Start: startExternalBridge},
-		UsesAuthDir:     s.UsesAuthDir, UsesDiscoveredCatalog: s.UsesDiscoveredCatalog, OwnsPlaceholderThinking: s.OwnsPlaceholderThinking,
+		lifecycle:   bridgeLifecycle{Start: startExternalBridge},
+		UsesAuthDir: s.UsesAuthDir, UsesDiscoveredCatalog: s.UsesDiscoveredCatalog, OwnsPlaceholderThinking: s.OwnsPlaceholderThinking,
 		QuotaCommand: s.QuotaCommand, CoreStamped: s.VersionStamped,
 		CheckTimeout: time.Duration(s.CheckTimeoutSec) * time.Second,
 	}
 	if s.VersionStamped {
-		d.stale = func(argv []string, port, tmp, _, id, coreVersion string, hasID, held bool) bool {
+		d.lifecycle.stale = func(argv []string, port, tmp, _, id, coreVersion string, hasID, held bool) bool {
 			if !hasID {
-				id, hasID = probeHealthPath(port, s.HealthPath)
+				id, hasID = probeHealthPath(port, s.launch.HealthPath)
 			}
 			if !hasID {
 				return false
@@ -210,14 +236,14 @@ func (s *ExternalDriverSpec) driver() BridgeDriver {
 			if why != "" {
 				return false
 			}
-			return staleIdentity(argv[len(argv)-len(s.StartArgs)-1], tmp, id, BinaryIdentity(bin, coreVersion), held)
+			return staleIdentity(argv[len(argv)-len(s.launch.StartArgs)-1], tmp, id, BinaryIdentity(bin, coreVersion), held)
 		}
 	}
 	d.VerifyLogin = s.verifyLogin
-	d.matchesArgv = s.matchesArgv
-	d.ownsArgv = s.ownsArgv
+	d.lifecycle.matchesArgv = s.matchesArgv
+	d.lifecycle.ownsArgv = s.ownsArgv
 	base := filepath.Base(s.Binary)
-	d.namesDir = func(line, tmp string) bool {
+	d.lifecycle.namesDir = func(line, tmp string) bool {
 		if !strings.Contains(line, tmp) {
 			return false
 		}
@@ -237,18 +263,18 @@ func (s *ExternalDriverSpec) verifyLogin(ctx context.Context, bin string) bool {
 	// Give the driver a chance to reap helpers in separate process groups.
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 5 * time.Second
-	cmd.Env = profile.ChildEnv(os.Environ(), nil, s.EnvPrefixes)
+	cmd.Env = profile.ChildEnv(os.Environ(), nil, s.launch.EnvPrefixes)
 	return cmd.Run() == nil
 }
 
 // Match the executable and static argv before using the scratch operand as
 // proof of ownership. Interpreted executables may have a shebang prefix.
 func (s *ExternalDriverSpec) matchesArgv(argv []string) bool {
-	i := len(argv) - len(s.StartArgs) - 1
+	i := len(argv) - len(s.launch.StartArgs) - 1
 	if i < 0 || filepath.Base(argv[i]) != filepath.Base(s.Binary) {
 		return false
 	}
-	for j, pattern := range s.StartArgs {
+	for j, pattern := range s.launch.StartArgs {
 		value := argv[i+1+j]
 		if at := placeholders.FindStringIndex(pattern); at != nil {
 			if !strings.HasPrefix(value, pattern[:at[0]]) {
@@ -265,11 +291,11 @@ func (s *ExternalDriverSpec) ownsArgv(argv []string, tmp string) bool {
 	if tmp == "" || !s.matchesArgv(argv) {
 		return false
 	}
-	for i, arg := range s.StartArgs {
+	for i, arg := range s.launch.StartArgs {
 		if !strings.Contains(arg, "{{tmp}}") {
 			continue
 		}
-		value := argv[len(argv)-len(s.StartArgs)+i]
+		value := argv[len(argv)-len(s.launch.StartArgs)+i]
 		pattern := strings.ReplaceAll(arg, "{{tmp}}", tmp)
 		if !placeholders.MatchString(pattern) {
 			return value == pattern
@@ -296,14 +322,14 @@ func startExternalBridge(d BridgeDriver, l bridgeLaunch) int {
 		"{{port}}", port, "{{tmp}}", l.tmp, "{{profile}}", l.profile,
 		"{{auth_dir}}", l.authDir, "{{bridge_state}}", BridgeFiles(filepath.Dir(l.authDir), l.profile)[0],
 	)
-	args := make([]string, len(s.StartArgs))
-	for i, arg := range s.StartArgs {
+	args := make([]string, len(s.launch.StartArgs))
+	for i, arg := range s.launch.StartArgs {
 		args[i] = replace.Replace(arg)
 	}
 	cmd := exec.Command(bin, args...)
-	cmd.Env = profile.ChildEnv(os.Environ(), nil, s.EnvPrefixes)
+	cmd.Env = profile.ChildEnv(os.Environ(), nil, s.launch.EnvPrefixes)
 	// A legacy system-prompt opt-in maps only into a declared driver namespace.
-	for _, prefix := range s.EnvPrefixes {
+	for _, prefix := range s.launch.EnvPrefixes {
 		name := prefix + "SYSTEM_PROMPT"
 		if _, set := os.LookupEnv(name); !set {
 			if v, ok := os.LookupEnv("CCMORPH_" + name); ok {
@@ -311,8 +337,8 @@ func startExternalBridge(d BridgeDriver, l bridgeLaunch) int {
 			}
 		}
 	}
-	cmd.Env = append(cmd.Env, s.KeyEnv+"="+l.key)
-	return serveBridge(l.profile, cmd, l.port, l.key, l.tmp, l.logPath, time.Duration(s.ReadyTimeoutSec)*time.Second,
-		func() bool { _, ok := probeHealthPath(port, s.HealthPath); return ok },
+	cmd.Env = append(cmd.Env, s.launch.KeyEnv+"="+l.key)
+	return serveBridge(l.profile, cmd, l.port, l.key, l.tmp, l.logPath, time.Duration(s.launch.ReadyTimeoutSec)*time.Second,
+		func() bool { _, ok := probeHealthPath(port, s.launch.HealthPath); return ok },
 		func(pid int) { bridgeStop(pid, l.tmp, auth) }, l.out, l.errw)
 }

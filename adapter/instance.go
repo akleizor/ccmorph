@@ -67,17 +67,17 @@ type Instance struct {
 	extras        map[string]string
 	logf          func(format string, args ...any)
 
-	shimProc *proc
-	instanceTranslator
+	shimProc    *proc
+	translation instanceTranslator
 }
 
 type instanceTranslator struct {
 	renderBase  string
 	renderProxy string
-	tr          *translator.Handler
-	trSrv       *http.Server
-	trLn        net.Listener
-	trPort      int
+	handler     *translator.Handler
+	server      *http.Server
+	listener    net.Listener
+	port        int
 	paidStop    func()
 }
 
@@ -121,24 +121,24 @@ func (inst *Instance) bringUpTranslator(env map[string]string, budget *budget.Ti
 				Refused: true,
 			}
 		}
-		inst.renderBase, inst.renderProxy, inst.paidStop = base, "", stop
+		inst.translation.renderBase, inst.translation.renderProxy, inst.translation.paidStop = base, "", stop
 	}
 	trLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		inst.Close()
 		return fmt.Errorf("translator listen: %w", err)
 	}
-	inst.trLn = trLn
-	inst.trPort = trLn.Addr().(*net.TCPAddr).Port
-	cfg := renderConfig(inst.rows, inst.key, inst.trPort, inst.renderBase, inst.renderProxy, environWith(inst.extras))
+	inst.translation.listener = trLn
+	inst.translation.port = trLn.Addr().(*net.TCPAddr).Port
+	cfg := renderConfig(inst.rows, inst.key, inst.translation.port, inst.translation.renderBase, inst.translation.renderProxy, environWith(inst.extras))
 	tr, err := translator.NewHandler(cfg)
 	if err != nil {
 		inst.Close()
 		return fmt.Errorf("translator init: %w", err)
 	}
-	inst.tr = tr
+	inst.translation.handler = tr
 	trSrv := &http.Server{Handler: tr, ReadHeaderTimeout: 10 * time.Second}
-	inst.trSrv = trSrv
+	inst.translation.server = trSrv
 	go func() {
 		if err := trSrv.Serve(trLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			if inst.logf != nil {
@@ -309,15 +309,15 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 
 	randomDeviceID := env["CCMORPH_RANDOM_DEVICE_ID"] == "1"
 	inst := &Instance{
-		Profile:            opts.Profile,
-		rows:               rows,
-		upstream:           upstream,
-		key:                key,
-		upstreamProxy:      upstreamProxy,
-		instanceTranslator: instanceTranslator{renderBase: upstream, renderProxy: upstreamProxy},
-		cacheFile:          cacheFile,
-		extras:             extras,
-		logf:               opts.Logf,
+		Profile:       opts.Profile,
+		rows:          rows,
+		upstream:      upstream,
+		key:           key,
+		upstreamProxy: upstreamProxy,
+		translation:   instanceTranslator{renderBase: upstream, renderProxy: upstreamProxy},
+		cacheFile:     cacheFile,
+		extras:        extras,
+		logf:          opts.Logf,
 	}
 
 	var shimOpts shim.Options
@@ -336,7 +336,7 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 		}
 		shimOpts = shim.Options{
 			Port:           opts.Port,
-			Target:         "http://127.0.0.1:" + strconv.Itoa(inst.trPort),
+			Target:         "http://127.0.0.1:" + strconv.Itoa(inst.translation.port),
 			PreserveIDs:    !recyclesIDs,
 			RandomDeviceID: randomDeviceID,
 			Guarded:        opts.Budget != nil,
@@ -355,7 +355,7 @@ func StartInstance(opts InstanceOptions) (*Instance, error) {
 	if native {
 		opts.Logf("serving profile %s on :%d -> %s (in-process, no translator)", opts.Profile, inst.Port, upstream)
 	} else {
-		opts.Logf("serving %d model(s) for profile %s on :%d (in-process translator :%d)", len(usable), opts.Profile, inst.Port, inst.trPort)
+		opts.Logf("serving %d model(s) for profile %s on :%d (in-process translator :%d)", len(usable), opts.Profile, inst.Port, inst.translation.port)
 	}
 	return inst, nil
 }
@@ -430,7 +430,7 @@ func (inst *Instance) ensureModel(ctx context.Context, model string) error {
 		return errors.New("adapter instance closed")
 	}
 	inst.mu.Lock()
-	tr := inst.tr
+	tr := inst.translation.handler
 	upstream, key, proxy, cacheFile := inst.upstream, inst.key, inst.upstreamProxy, inst.cacheFile
 	inst.mu.Unlock()
 	if tr == nil {
@@ -453,12 +453,12 @@ func (inst *Instance) ensureModel(ctx context.Context, model string) error {
 
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
-	if inst.closed.Load() || inst.tr == nil {
+	if inst.closed.Load() || inst.translation.handler == nil {
 		return errors.New("adapter instance closed")
 	}
 	merged := mergeActiveRows(rows, inst.rows, model)
-	cfg := renderConfig(merged, inst.key, inst.trPort, inst.renderBase, inst.renderProxy, environWith(inst.extras))
-	if err := inst.tr.Update(cfg); err != nil {
+	cfg := renderConfig(merged, inst.key, inst.translation.port, inst.translation.renderBase, inst.translation.renderProxy, environWith(inst.extras))
+	if err := inst.translation.handler.Update(cfg); err != nil {
 		return err
 	}
 	inst.rows = merged
@@ -483,10 +483,10 @@ func (inst *Instance) Close() {
 	}
 	inst.mu.Lock()
 	p := inst.shimProc
-	trSrv := inst.trSrv
-	trLn := inst.trLn
-	tr := inst.tr
-	paidStop := inst.paidStop
+	trSrv := inst.translation.server
+	trLn := inst.translation.listener
+	tr := inst.translation.handler
+	paidStop := inst.translation.paidStop
 	inst.mu.Unlock()
 
 	if p != nil {
@@ -525,15 +525,15 @@ type inProcessSpec struct {
 // zero tether, and zero config file on disk.
 func (run *adapterRun) serveInProcess(a *cliArgs, spec inProcessSpec) int {
 	inst := &Instance{
-		Profile:            a.profile,
-		rows:               spec.rows,
-		upstream:           spec.upstream,
-		key:                spec.key,
-		upstreamProxy:      spec.upstreamProxy,
-		instanceTranslator: instanceTranslator{renderBase: spec.upstream, renderProxy: spec.upstreamProxy},
-		cacheFile:          cachePath(activeProfileDirs(), spec.upstream),
-		extras:             spec.extras,
-		logf:               logf,
+		Profile:       a.profile,
+		rows:          spec.rows,
+		upstream:      spec.upstream,
+		key:           spec.key,
+		upstreamProxy: spec.upstreamProxy,
+		translation:   instanceTranslator{renderBase: spec.upstream, renderProxy: spec.upstreamProxy},
+		cacheFile:     cachePath(activeProfileDirs(), spec.upstream),
+		extras:        spec.extras,
+		logf:          logf,
 	}
 	if err := inst.bringUpTranslator(spec.env, a.budget); err != nil {
 		var refusal *RefusalError
@@ -570,7 +570,7 @@ func (run *adapterRun) serveInProcess(a *cliArgs, spec inProcessSpec) int {
 	launchShim(a, shimLaunch{
 		opts: shim.Options{
 			Port:           shimPort,
-			Target:         "http://127.0.0.1:" + strconv.Itoa(inst.trPort),
+			Target:         "http://127.0.0.1:" + strconv.Itoa(inst.translation.port),
 			PreserveIDs:    !spec.recyclesIDs,
 			RandomDeviceID: spec.randomDeviceID,
 			Guarded:        a.budget != nil,
@@ -584,7 +584,7 @@ func (run *adapterRun) serveInProcess(a *cliArgs, spec inProcessSpec) int {
 		probe:      func() bool { return servingFn(shimPort, probeAuth) },
 		fail:       func(*proc, bool) { logf("shim did not serve on :%d", shimPort) },
 		interposed: "shim interposed (" + strings.Join(why, "; ") + ")",
-		serving:    fmt.Sprintf("serving %d model(s) for profile %s on :%d (in-process translator :%d)", len(spec.usable), a.profile, shimPort, inst.trPort),
+		serving:    fmt.Sprintf("serving %d model(s) for profile %s on :%d (in-process translator :%d)", len(spec.usable), a.profile, shimPort, inst.translation.port),
 	})
 	return 0
 }

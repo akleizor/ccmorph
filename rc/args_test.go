@@ -218,7 +218,7 @@ func TestArgsUnswitch(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseLauncherArgs: %v", err)
 		}
-		want := LauncherArgs{launcherUnswitch: launcherUnswitch{Unswitch: "cse_abc-123_Z", UnswitchSet: true}}
+		want := LauncherArgs{unswitch: launcherUnswitch{Unswitch: "cse_abc-123_Z", UnswitchSet: true}}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
@@ -228,7 +228,7 @@ func TestArgsUnswitch(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseLauncherArgs with conflicting flags: %v", err)
 		}
-		want = LauncherArgs{launcherUnswitch: launcherUnswitch{Unswitch: "abc", UnswitchSet: true}, Rehand: true, Session: "x", SessionSet: true}
+		want = LauncherArgs{unswitch: launcherUnswitch{Unswitch: "abc", UnswitchSet: true}, Rehand: true, Session: "x", SessionSet: true}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}

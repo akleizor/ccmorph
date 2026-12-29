@@ -38,14 +38,18 @@ func TestPrelaunchEscalatesPastIgnoredSIGALRM(t *testing.T) {
 
 	t.Run("hook ignoring SIGALRM is killed after grace", func(t *testing.T) {
 		origTimeout, origGrace := prelaunchTimeout, prelaunchGrace
-		prelaunchTimeout, prelaunchGrace = 250*time.Millisecond, 100*time.Millisecond
+		// Leave room for the race-instrumented child to install SIGALRM ignore
+		// and publish its PID before the production timeout sends the signal.
+		prelaunchTimeout, prelaunchGrace = 1500*time.Millisecond, 300*time.Millisecond
 		t.Cleanup(func() { prelaunchTimeout, prelaunchGrace = origTimeout, origGrace })
 
 		pidFile := filepath.Join(dir, "pid")
 		t.Setenv("CCMORPH_PRELAUNCH", exe)
 		t.Setenv("CCMORPH_TEST_PRELAUNCH_MODE", "ignore-alrm")
 		t.Setenv("CCMORPH_TEST_PRELAUNCH_OUT", pidFile)
+		start := time.Now()
 		l.runner().prelaunch("demo")
+		elapsed := time.Since(start)
 
 		raw, err := os.ReadFile(pidFile)
 		if err != nil {
@@ -58,6 +62,9 @@ func TestPrelaunchEscalatesPastIgnoredSIGALRM(t *testing.T) {
 		if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 			t.Fatalf("hook pid %d still alive after prelaunch returned (kill 0 err=%v)", pid, err)
+		}
+		if want := prelaunchTimeout + prelaunchGrace; elapsed < want {
+			t.Fatalf("hook exited after %v, before the timeout and grace period (%v)", elapsed, want)
 		}
 	})
 }

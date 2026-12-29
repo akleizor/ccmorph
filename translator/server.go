@@ -52,7 +52,7 @@ type ModelRoute struct {
 }
 
 type snapshot struct {
-	Config
+	cfg       Config
 	info      os.FileInfo
 	client    *http.Client
 	cache     *sidecar
@@ -120,11 +120,11 @@ func buildRoutes(models []ModelRoute) (map[string]ModelRoute, bool) {
 }
 
 func sameSidecarScope(old, c *snapshot) bool {
-	return old != nil && old.APIKey == c.APIKey && old.Upstream == c.Upstream && old.OpenAIBase == c.OpenAIBase
+	return old != nil && old.cfg.APIKey == c.cfg.APIKey && old.cfg.Upstream == c.cfg.Upstream && old.cfg.OpenAIBase == c.cfg.OpenAIBase
 }
 
 func snapshotClient(old *snapshot, proxyURL string) *http.Client {
-	if old != nil && old.ProxyURL == proxyURL {
+	if old != nil && old.cfg.ProxyURL == proxyURL {
 		return old.client
 	}
 	via := netroute.Parse(proxyURL)
@@ -143,23 +143,23 @@ func buildSnapshot(old *snapshot, cfg Config, requireLoopback bool) (*snapshot, 
 	if cfg.APIKey == "" || (requireLoopback && cfg.Host != "127.0.0.1") {
 		return nil, fmt.Errorf("expected loopback host and a nonempty key")
 	}
-	c := &snapshot{Config: cfg}
-	if c.RequestRetry == 0 {
-		c.RequestRetry = 3
+	c := &snapshot{cfg: cfg}
+	if c.cfg.RequestRetry == 0 {
+		c.cfg.RequestRetry = 3
 	}
-	if c.TransportRetry == 0 {
-		c.TransportRetry = DefaultTransportRetry
+	if c.cfg.TransportRetry == 0 {
+		c.cfg.TransportRetry = DefaultTransportRetry
 	}
-	if c.OpenAIBase == "" {
-		c.OpenAIBase = ctxwindow.APIURL(c.Upstream, "/v1")
+	if c.cfg.OpenAIBase == "" {
+		c.cfg.OpenAIBase = ctxwindow.APIURL(c.cfg.Upstream, "/v1")
 	}
-	c.routes, c.hasNative = buildRoutes(c.Models)
+	c.routes, c.hasNative = buildRoutes(c.cfg.Models)
 	if sameSidecarScope(old, c) {
 		c.cache = old.cache
 	} else {
 		c.cache = &sidecar{}
 	}
-	c.client = snapshotClient(old, c.ProxyURL)
+	c.client = snapshotClient(old, c.cfg.ProxyURL)
 	return c, nil
 }
 
@@ -183,9 +183,9 @@ func Main(args []string, watch func(int) error) int {
 		return 0
 	}
 	s := &server{path: *path}
-	cfg, err := s.load()
+	snap, err := s.load()
 	if err == nil {
-		srv := http.Server{Addr: net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)), Handler: s, ReadHeaderTimeout: 10 * time.Second}
+		srv := http.Server{Addr: net.JoinHostPort(snap.cfg.Host, strconv.Itoa(snap.cfg.Port)), Handler: s, ReadHeaderTimeout: 10 * time.Second}
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 		defer stop()
 		err = runHTTPServer(ctx, &srv)
@@ -300,7 +300,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sendJSON(w, 503, failure(503, "configuration unavailable"))
 		return
 	}
-	matches := func(k string) bool { return subtle.ConstantTimeCompare([]byte(k), []byte(c.APIKey)) == 1 }
+	matches := func(k string) bool { return subtle.ConstantTimeCompare([]byte(k), []byte(c.cfg.APIKey)) == 1 }
 	token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !matches(r.Header.Get("X-Api-Key")) && !(bearer && matches(token)) {
 		sendJSON(w, 401, failure(401, "invalid API key"))
@@ -311,8 +311,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.bridge.list(r.Context(), c, w, r.URL.RawQuery)
 			return
 		}
-		data := make([]object, 0, len(c.Models))
-		for _, m := range c.Models {
+		data := make([]object, 0, len(c.cfg.Models))
+		for _, m := range c.cfg.Models {
 			data = append(data, object{"id": m.Name, "object": "model"})
 		}
 		sendJSON(w, 200, object{"object": "list", "data": data})
@@ -353,7 +353,7 @@ func (s *server) serveCountTokens(w http.ResponseWriter, r *http.Request, c *sna
 		sendJSON(w, 404, failure(404, "unknown endpoint"))
 		return
 	}
-	target := ctxwindow.APIURL(c.Upstream, "/v1/messages/count_tokens")
+	target := ctxwindow.APIURL(c.cfg.Upstream, "/v1/messages/count_tokens")
 	resp, err := c.forward(r, target, route.Dialect, raw)
 	if err != nil {
 		c.upstreamFailure(w, r, target, err)
@@ -383,7 +383,7 @@ func (s *server) serveMessages(w http.ResponseWriter, r *http.Request, c *snapsh
 	var target string
 	var payload []byte
 	if native {
-		target = ctxwindow.APIURL(c.Upstream, "/v1/messages")
+		target = ctxwindow.APIURL(c.cfg.Upstream, "/v1/messages")
 		if top != nil && nativePassthroughUnchanged(route, top) {
 			payload = raw
 		}
@@ -485,7 +485,7 @@ func upstreamFailureMessage(target, proxyURL string, err error) string {
 // upstreamFailure logs the transport error and answers the client with the
 // cause, not a generic 502. Headers and payload bytes never reach this path.
 func (c *snapshot) upstreamFailure(w http.ResponseWriter, r *http.Request, target string, err error) {
-	msg := upstreamFailureMessage(target, c.ProxyURL, err)
+	msg := upstreamFailureMessage(target, c.cfg.ProxyURL, err)
 	fmt.Fprintf(os.Stderr, "translator: upstream error on %s %s: %s\n", r.Method, r.URL.Path, msg)
 	sendJSON(w, 502, failure(502, msg))
 }
@@ -590,7 +590,7 @@ func (c *snapshot) forward(r *http.Request, target, dialect string, payload []by
 			// Evict pooled idle sockets so the next attempt dials a fresh tunnel
 			// instead of reusing half-open connections left behind by a network drop.
 			c.client.CloseIdleConnections()
-			if transportAttempts >= c.TransportRetry {
+			if transportAttempts >= c.cfg.TransportRetry {
 				return nil, err
 			}
 			delay = forwardRetryDelay(nil, transportAttempts)
@@ -611,13 +611,13 @@ func (c *snapshot) newUpstreamRequest(r *http.Request, target, dialect string, p
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if c.AffinityHeader != "" {
-		if v := r.Header.Get(c.AffinityHeader); v != "" {
-			req.Header.Set(c.AffinityHeader, v)
+	if c.cfg.AffinityHeader != "" {
+		if v := r.Header.Get(c.cfg.AffinityHeader); v != "" {
+			req.Header.Set(c.cfg.AffinityHeader, v)
 		}
 	}
 	if dialect == "anthropic" {
-		req.Header.Set("X-Api-Key", c.APIKey)
+		req.Header.Set("X-Api-Key", c.cfg.APIKey)
 		v := r.Header.Get("Anthropic-Version")
 		if v == "" {
 			v = "2023-06-01"
@@ -626,15 +626,15 @@ func (c *snapshot) newUpstreamRequest(r *http.Request, target, dialect string, p
 		for _, b := range r.Header.Values("Anthropic-Beta") {
 			req.Header.Add("Anthropic-Beta", b)
 		}
-		ua := c.UserAgent
+		ua := c.cfg.UserAgent
 		if ua == "" {
 			ua = r.UserAgent()
 		}
 		req.Header.Set("User-Agent", ua)
 	} else if dialect == "gemini" {
-		req.Header.Set("X-Goog-Api-Key", c.APIKey)
+		req.Header.Set("X-Goog-Api-Key", c.cfg.APIKey)
 	} else {
-		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	}
 	return req, nil
 }
@@ -665,7 +665,7 @@ func (c *snapshot) checkRateLimitResponse(resp *http.Response, httpAttempts int)
 	nonRetryable := shim.IsNonRetryableError(resp.StatusCode, errBody)
 	ra, hasRA := parseRetryAfterHeader(resp.Header)
 	longLockout := hasRA && ra > forwardRetryCap
-	if nonRetryable || longLockout || httpAttempts >= c.RequestRetry {
+	if nonRetryable || longLockout || httpAttempts >= c.cfg.RequestRetry {
 		if nonRetryable {
 			resp.Header.Set(shim.ShouldRetryHeader, "false")
 		}
@@ -694,7 +694,7 @@ func (c *snapshot) checkUpstreamResponse(resp *http.Response, httpAttempts int) 
 		done, retryHdr := c.checkRateLimitResponse(resp, httpAttempts)
 		return done, retryHdr, nil
 	}
-	if httpAttempts >= c.RequestRetry || shim.RetryForbidden(resp.Header) || !isRetryableStatus(code) {
+	if httpAttempts >= c.cfg.RequestRetry || shim.RetryForbidden(resp.Header) || !isRetryableStatus(code) {
 		return true, nil, nil
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))

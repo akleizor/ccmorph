@@ -26,7 +26,7 @@ import (
 )
 
 type job struct {
-	Request
+	req             Request
 	cwd, id, budget string
 	args            []string
 }
@@ -220,7 +220,7 @@ func recordDispatchFailure(ctx context.Context, v *outcome, cmd *exec.Cmd, raw [
 			v.Failure = "transient"
 		}
 	}
-	v.Preflight = prelaunch || !active && result.Turns != nil && *result.Turns == 0 && result.Usage != nil && v.usage == (usage{})
+	v.Preflight = prelaunch || !active && result.Turns != nil && *result.Turns == 0 && result.Usage != nil && v.Usage == (usage{})
 }
 
 func shouldRetryDispatch(v outcome, attempt int, fullPin bool) bool {
@@ -247,7 +247,7 @@ func runDispatchAttempt(ctx context.Context, d Decision, id string, attempt int,
 	raw, runErr := cmd.Output()
 	result, final, active := parseStreamOutput(raw)
 	if result.Usage != nil {
-		v.usage = *result.Usage
+		v.Usage = *result.Usage
 	}
 	v.End = time.Now().Unix()
 	if runErr != nil || result.IsError {
@@ -297,12 +297,12 @@ func (rt routerRuntime) dispatch(c Config, j job, out, stderr io.Writer) int {
 		ctx, cancel = rt.dispatchContext(deadline)
 		defer cancel()
 	}
-	j.exclude = make(map[string]bool)
+	j.req.exclude = make(map[string]bool)
 	for attempt := 1; ; attempt++ {
 		if ctx.Err() != nil {
 			return 124
 		}
-		d, err := rt.resolve(ctx, c, &j.Request)
+		d, err := rt.resolve(ctx, c, &j.req)
 		if err != nil {
 			if ctx.Err() != nil {
 				return 124
@@ -321,16 +321,16 @@ func (rt routerRuntime) dispatch(c Config, j job, out, stderr io.Writer) int {
 		if ctx.Err() != nil {
 			return 124
 		}
-		run := runDispatchAttempt(ctx, d, id, attempt, cwd, j.prompt, args, env, stderr)
+		run := runDispatchAttempt(ctx, d, id, attempt, cwd, j.req.prompt, args, env, stderr)
 		if ctx.Err() != nil {
 			return 124
 		}
-		if shouldRetryDispatch(run.outcome, attempt, j.fullPin) {
-			j.exclude[o.key()] = true
-			j.maxTier = cmp.Or(o.Tier, j.tier, "top")
-			if level(j.tier) > level(j.maxTier) {
-				j.tier = j.maxTier
-				j.effort = ""
+		if shouldRetryDispatch(run.outcome, attempt, j.req.mode.fullPin) {
+			j.req.exclude[o.key()] = true
+			j.req.maxTier = cmp.Or(o.Label.Tier, j.req.tier, "top")
+			if level(j.req.tier) > level(j.req.maxTier) {
+				j.req.tier = j.req.maxTier
+				j.req.effort = ""
 			}
 			continue
 		}

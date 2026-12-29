@@ -105,7 +105,10 @@ var stages = map[string]func(l *launchController, args []string) int{
 		fmt.Println(rec.JSON())
 		return 0
 	},
-	"--prelaunch": func(l *launchController, args []string) int { prelaunch(l.env, args[1]); return 0 },
+	"--prelaunch": func(l *launchController, args []string) int {
+		prelaunch(l.session.routes.prepCtx(), l.env, args[1])
+		return 0
+	},
 	"--remove-profile": func(l *launchController, args []string) int {
 		return rc((&verbCLI{env: l.env}).removeProfileDir(args[1]))
 	},

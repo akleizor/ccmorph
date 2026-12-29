@@ -294,8 +294,11 @@ func TestPrepareExtraHook(t *testing.T) {
 			if tc.expired {
 				original := prepareContext
 				t.Cleanup(func() { prepareContext = original })
-				prepareContext = func(time.Duration) (context.Context, context.CancelCauseFunc) {
-					ctx, cancel := context.WithCancelCause(context.Background())
+				prepareContext = func(parent context.Context, _ time.Duration) (context.Context, context.CancelCauseFunc) {
+					if parent == nil {
+						parent = context.Background()
+					}
+					ctx, cancel := context.WithCancelCause(parent)
 					cancel(context.DeadlineExceeded)
 					return ctx, cancel
 				}

@@ -57,20 +57,20 @@ func TestRuntimeDependenciesAndSnapshot(t *testing.T) {
 		t.Errorf("Getenv did not read injected environment")
 	}
 
-	if got, want := rt.Here, filepath.Join(root, "addons", "remote-control"); got != want {
+	if got, want := rt.install.Here, filepath.Join(root, "addons", "remote-control"); got != want {
 		t.Errorf("Here = %q, want %q", got, want)
 	}
-	if got, want := rt.InstallRoot, root; got != want {
+	if got, want := rt.install.InstallRoot, root; got != want {
 		t.Errorf("InstallRoot = %q, want %q", got, want)
 	}
-	if got, want := rt.LibDir, filepath.Join(root, "lib"); got != want {
+	if got, want := rt.install.LibDir, filepath.Join(root, "lib"); got != want {
 		t.Errorf("LibDir = %q, want %q", got, want)
 	}
 	wantCore := filepath.Join(root, "libexec", "ccmorph-core")
 	if rt.CorePath != wantCore {
 		t.Errorf("CorePath = %q, want canonical logical path %q", rt.CorePath, wantCore)
 	}
-	if got, want := rt.ResolvedCore, canonicalPath(t, core); got != want {
+	if got, want := rt.install.ResolvedCore, canonicalPath(t, core); got != want {
 		t.Errorf("ResolvedCore = %q, want %q", got, want)
 	}
 
@@ -189,7 +189,7 @@ func TestRuntimeDefaults(t *testing.T) {
 	if rt.Getenv == nil {
 		t.Error("NewRuntime did not install the environment lookup")
 	}
-	if got, want := rt.InstallRoot, root; got != want {
+	if got, want := rt.install.InstallRoot, root; got != want {
 		t.Errorf("InstallRoot = %q, want %q", got, want)
 	}
 	if got := rt.StateRoot(); got != stateDir {

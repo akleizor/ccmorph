@@ -58,9 +58,9 @@ func (e *Edge) CountServed(miss bool, line string) {
 	if e.Inference == "" || e.Parent == 0 {
 		return
 	}
-	e.heldMu.Lock()
-	defer e.heldMu.Unlock()
-	if e.stopped {
+	e.handoffs.heldMu.Lock()
+	defer e.handoffs.heldMu.Unlock()
+	if e.handoffs.stopped {
 		return // what Stop leaves is final: no record for a proxy that is going
 	}
 	if !e.served.loaded {

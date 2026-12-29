@@ -83,7 +83,7 @@ func directive(r *Request) error {
 	if !validDirectiveTarget(*r) {
 		return bad
 	}
-	r.fullPin = seen["profile"] && seen["model"]
+	r.mode.fullPin = seen["profile"] && seen["model"]
 	return nil
 }
 
@@ -136,7 +136,7 @@ func resolvePreModel(ev event, in object, r *Request) (model string, fork bool, 
 		}
 		model = r.homeModel
 	}
-	if !r.fullPin && model != "" && model != "inherit" {
+	if !r.mode.fullPin && model != "" && model != "inherit" {
 		r.model = model
 		r.profile = cmp.Or(r.profile, r.home)
 	}
@@ -161,7 +161,7 @@ func resolveEdgeTarget(word, account, bridge string, port int) (string, error) {
 
 func applyProxyPin(r Request, ev event, in object, o *Option, account, bridge string, port int, fork bool) error {
 	dir, word := os.Getenv(agentproxy.DirEnv), o.Profile
-	if r.edge {
+	if r.mode.edge {
 		dir = filepath.Join(bridge, "agents")
 		var err error
 		word, err = resolveEdgeTarget(word, account, bridge, port)
@@ -189,13 +189,13 @@ func applyProxyPin(r Request, ev event, in object, o *Option, account, bridge st
 
 func applyPrePick(r Request, ev event, in object, o *Option, model, account, bridge string, port int, fork bool) error {
 	in["prompt"], in["effort"] = r.prompt, o.Effort
-	direct := !r.edge && r.home == o.Profile
+	direct := !r.mode.edge && r.home == o.Profile
 	switch {
-	case direct && !r.fullPin && model != "" && o.matches(model): // authorized native passthrough
+	case direct && !r.mode.fullPin && model != "" && o.matches(model): // authorized native passthrough
 		return nil
-	case direct && !fork && len(o.aliases) > 0:
-		in["model"] = o.aliases[0]
-		if slices.Contains(o.aliases, r.model) {
+	case direct && !fork && len(o.details.aliases) > 0:
+		in["model"] = o.details.aliases[0]
+		if slices.Contains(o.details.aliases, r.model) {
 			in["model"] = r.model
 		}
 		return nil
@@ -206,7 +206,7 @@ func applyPrePick(r Request, ev event, in object, o *Option, model, account, bri
 
 func (rt routerRuntime) pre(c Config, ev event) (object, error) {
 	in := ev.Input
-	r := Request{prompt: str(in, "prompt"), effort: str(in, "effort"), requestMode: requestMode{native: true}}
+	r := Request{prompt: str(in, "prompt"), effort: str(in, "effort"), mode: requestMode{native: true}}
 	if err := directive(&r); err != nil {
 		return nil, err
 	}
@@ -226,8 +226,8 @@ func (rt routerRuntime) pre(c Config, ev event) (object, error) {
 	bridge := filepath.Join(paths.ProfileRoot(), "profiles", ".rc-bridge")
 	port, ok := util.LoopbackProxyPort()
 	r.home, r.homeModel = account, util.TranscriptModel(ev.Transcript)
-	r.edge = ok && os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != ""
-	if r.edge {
+	r.mode.edge = ok && os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != ""
+	if r.mode.edge {
 		r.home = agentproxy.EdgeSessionProfile(bridge, ev.Session, account, port)
 	}
 	model, fork, err := resolvePreModel(ev, in, &r)
@@ -313,7 +313,7 @@ func settleHookPending(verb string, ev event, resp hookResp, now int64, m map[st
 		m["pending:"+resp.AgentID] = rec
 		return nil
 	}
-	v.End, v.usage = now, resp.Usage
+	v.End, v.Usage = now, resp.Usage
 	switch {
 	case verb == "stopfailure":
 		v.Failure = failure(fmt.Sprint(ev.Error), ev.Message, string(ev.Response))

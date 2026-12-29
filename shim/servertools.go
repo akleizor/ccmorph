@@ -227,7 +227,7 @@ func (s *Server) dropServerTools(body []byte, d *doc) ([]byte, *doc) {
 	}
 	v, err := ordjson.Parse(body)
 	p, ok := v.(*ordjson.Obj)
-	if err != nil || !ok || !dropServerToolsObj(p, s.KeepAdvisor) {
+	if err != nil || !ok || !dropServerToolsObj(p, s.policy.KeepAdvisor) {
 		return body, d
 	}
 	out := ordjson.Marshal(p, false)

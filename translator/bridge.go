@@ -92,9 +92,9 @@ func (b *bridgeCatalog) route(ctx context.Context, c *snapshot, model string) Mo
 func (b *bridgeCatalog) list(ctx context.Context, c *snapshot, w http.ResponseWriter, query string) bool {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "GET", c.OpenAIBase+"/models", nil)
+	req, _ := http.NewRequestWithContext(ctx, "GET", c.cfg.OpenAIBase+"/models", nil)
 	req.URL.RawQuery = query
-	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	resp, err := c.client.Do(req)
 	var raw []byte
 	if err == nil {
@@ -146,8 +146,8 @@ func (b *bridgeCatalog) list(ctx context.Context, c *snapshot, w http.ResponseWr
 func newBridge(base, key, provider string) *server {
 	s := &server{bridge: &bridgeCatalog{provider: provider}}
 	s.active.Store(&snapshot{
-		Config: Config{APIKey: key, Upstream: base, OpenAIBase: base + "/v1"},
-		cache:  &sidecar{},
+		cfg:   Config{APIKey: key, Upstream: base, OpenAIBase: base + "/v1"},
+		cache: &sidecar{},
 		client: &http.Client{
 			Transport:     &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 16},
 			CheckRedirect: shim.RedirectPolicy(false),

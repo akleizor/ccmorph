@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"github.com/akleizor/ccmorph/cli/ops"
@@ -446,7 +447,7 @@ func (flow *verbCLI) use(args []string) int {
 	if !ok || !setupProfileDir(flow.env, name, f["type"], liveSilent) {
 		return 1
 	}
-	if !prepare(flow.env, name, f["prepare_cmd"]) {
+	if !prepare(context.Background(), flow.env, name, f["prepare_cmd"]) {
 		return 1
 	}
 	if err := atomicWrite(filepath.Join(flow.env.dir, "active"), name+"\n"); err != nil {

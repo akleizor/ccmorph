@@ -71,7 +71,7 @@ func TestDirectEdgeGatewayHandoffThroughStubLeaseService(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.leaseFn = func(_ context.Context, profile, model string) (string, lease, error) {
+		e.handoffs.leaseFn = func(_ context.Context, profile, model string) (string, lease, error) {
 			l := &stubDaemonLease{}
 			mu.Lock()
 			calls = append(calls, leaseCall{profile, model})
@@ -132,12 +132,12 @@ func TestAcquireRouteLeaseWithoutCapability(t *testing.T) {
 	if err != nil || upstream != "" {
 		t.Fatalf("AcquireRouteLease without capability = (%q, %v), want empty and nil", upstream, err)
 	}
-	if _, _, err := e.acquireLease("gw", "m"); err == nil || !strings.Contains(err.Error(), "no daemon lease capability") {
+	if _, _, err := e.handoffs.acquireLease("gw", "m"); err == nil || !strings.Contains(err.Error(), "no daemon lease capability") {
 		t.Fatalf("acquireLease without capability error = %v", err)
 	}
 	e = NewEdge(&Edge{Daemon: &DaemonConfig{Core: "core"}})
 	e.Daemon = nil
-	if _, _, err := e.acquireLease("gw", "m"); err == nil || !strings.Contains(err.Error(), "no daemon lease capability") {
+	if _, _, err := e.handoffs.acquireLease("gw", "m"); err == nil || !strings.Contains(err.Error(), "no daemon lease capability") {
 		t.Fatalf("acquireLease after losing daemon config error = %v", err)
 	}
 }

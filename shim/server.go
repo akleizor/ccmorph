@@ -214,7 +214,7 @@ var errStall = errors.New("upstream stalled")
 var errConnectStall = errors.New("upstream connect stalled")
 
 func (s *Server) stallMessage() string {
-	return fmt.Sprintf("gateway sent nothing for %.0fs; ended by ccmorph so the session can retry", s.Stall.Seconds())
+	return fmt.Sprintf("gateway sent nothing for %.0fs; ended by ccmorph so the session can retry", s.transport.Stall.Seconds())
 }
 
 var idPrefix = "toolu_shim_" + randHex(4) + "_"
@@ -232,7 +232,6 @@ type serverPolicy struct {
 	RandomDeviceID bool
 	RetryTransport bool
 	KeepAdvisor    bool // CCMORPH_KEEP_ADVISOR: preserve advisor_* server tool on opted-in non-first-party gateways
-	Hooks          Hooks
 	Breaker        *Breaker
 	// Budget is a guarded launch's remaining-ticket allowance (#1285): nil on
 	// an ordinary launch, an allowance on one the caller opted in. When set,
@@ -256,11 +255,12 @@ type serverTransport struct {
 
 // Server is one shim: the relay in front of Target.
 type Server struct {
-	Target  string
-	Routes  *ModelRoutes
-	Inbound *inbound
-	serverPolicy
-	serverTransport
+	Target    string
+	Routes    *ModelRoutes
+	Inbound   *inbound
+	Hooks     Hooks
+	policy    serverPolicy
+	transport serverTransport
 	mask      *masker // CCMORPH_MASK: secrets go upstream as placeholders
 	devicesMu sync.Mutex
 	devices   map[string]string
@@ -283,9 +283,9 @@ func ConnectTimeout(stall time.Duration) time.Duration {
 // read/stall timeout; upstream requests stay bound to the client connection).
 func NewServer(target string) *Server {
 	s := &Server{
-		Target:          target,
-		serverTransport: serverTransport{RetryBase: 500 * time.Millisecond, Sleep: time.Sleep},
-		devices:         map[string]string{},
+		Target:    target,
+		transport: serverTransport{RetryBase: 500 * time.Millisecond, Sleep: time.Sleep},
+		devices:   map[string]string{},
 	}
 	s.setClients()
 	return s
@@ -293,7 +293,7 @@ func NewServer(target string) *Server {
 
 func (s *Server) setClients() {
 	s.CloseIdleConnections()
-	guarded := s.Guarded || s.Budget != nil
+	guarded := s.policy.Guarded || s.policy.Budget != nil
 	redirect := RedirectPolicy(guarded)
 	mk := func(proxy func(*http.Request) (*url.URL, error)) *http.Client {
 		return &http.Client{
@@ -304,7 +304,7 @@ func (s *Server) setClients() {
 				MaxIdleConns:        32,
 				MaxIdleConnsPerHost: 16,
 				IdleConnTimeout:     60 * time.Second,
-				DialContext:         (&net.Dialer{Timeout: ConnectTimeout(s.Stall)}).DialContext,
+				DialContext:         (&net.Dialer{Timeout: ConnectTimeout(s.transport.Stall)}).DialContext,
 			},
 		}
 	}
@@ -313,8 +313,8 @@ func (s *Server) setClients() {
 	// take the profile's upstream route when it names one, the environment's
 	// otherwise; netroute keeps the loopback exemption either way, while an
 	// inherited NO_PROXY exemption never bypasses the profile's explicit route.
-	s.loopback = mk(nil)
-	s.remote = mk(func(r *http.Request) (*url.URL, error) { return netroute.Proxy(s.Upstream, r) })
+	s.transport.loopback = mk(nil)
+	s.transport.remote = mk(func(r *http.Request) (*url.URL, error) { return netroute.Proxy(s.transport.Upstream, r) })
 }
 
 // CloseIdleConnections releases idle upstream keep-alive sockets owned by this
@@ -323,11 +323,11 @@ func (s *Server) CloseIdleConnections() {
 	if s == nil {
 		return
 	}
-	if s.loopback != nil {
-		s.loopback.CloseIdleConnections()
+	if s.transport.loopback != nil {
+		s.transport.loopback.CloseIdleConnections()
 	}
-	if s.remote != nil {
-		s.remote.CloseIdleConnections()
+	if s.transport.remote != nil {
+		s.transport.remote.CloseIdleConnections()
 	}
 }
 
@@ -433,7 +433,7 @@ func breakerMessage(seconds float64) string {
 
 // retryDelay is full jitter: retry 1 waits up to RetryBase, retry 2 up to twice that.
 func (s *Server) retryDelay(retry int) time.Duration {
-	return time.Duration(mrand.Float64() * float64(s.RetryBase) * math.Pow(2, float64(retry-1)))
+	return time.Duration(mrand.Float64() * float64(s.transport.RetryBase) * math.Pow(2, float64(retry-1)))
 }
 
 // --- request handling ---------------------------------------------------------------
@@ -624,7 +624,7 @@ func (s *Server) allowRelay(rq *request) bool {
 	// the metadata-only paths pass unmetered, the billable ones carry the
 	// meter flag into open, and an operation the guard has no rule for ends
 	// here, locally, before any upstream byte (#1285).
-	if s.Guarded || s.Budget != nil {
+	if s.policy.Guarded || s.policy.Budget != nil {
 		if s.Routes != nil && !shaMatches(bearerKey(rq.header), s.Routes.keySHA256) {
 			rq.fail(401)
 			return false
@@ -636,8 +636,8 @@ func (s *Server) allowRelay(rq *request) bool {
 		}
 		rq.meter = metered
 		// Do not even resolve a catalogue entry for an exhausted ticket.
-		if metered && s.Budget != nil && s.Budget.hold > 0 && s.Budget.left() == 0 {
-			s.Budget.Deny(rq.w)
+		if metered && s.policy.Budget != nil && s.policy.Budget.hold > 0 && s.policy.Budget.left() == 0 {
+			s.policy.Budget.Deny(rq.w)
 			return false
 		}
 	}
@@ -734,7 +734,7 @@ func (s *Server) cleanRelay(rq *request, p *relayRequest) bool {
 	}
 	// Request hooks (if any) read every POST body, whatever the path; the
 	// device-id swap only the two metadata endpoints.
-	swap := s.RandomDeviceID && p.modelEndpoint
+	swap := s.policy.RandomDeviceID && p.modelEndpoint
 	if len(p.body) > 0 && (swap || s.Hooks.RepairRequest != nil || s.Hooks.OutboundHeaders != nil) {
 		p.body, p.d = s.cleanRequest(p.body, p.docOf(), swap, &rq.session)
 	}
@@ -774,10 +774,10 @@ type relayRejection struct {
 }
 
 func (s *Server) attemptRelay(rq *request, p *relayRequest) *relayAttempts {
-	a := &relayAttempts{retrying: s.RetryTransport && p.messagePost, limit: eofRetries}
+	a := &relayAttempts{retrying: s.policy.RetryTransport && p.messagePost, limit: eofRetries}
 	if a.retrying {
 		a.limit = transportRetries
-		a.breaker = s.Breaker
+		a.breaker = s.policy.Breaker
 	}
 	if a.breaker != nil {
 		// The open breaker's answer is the whole exchange: no call goes out.
@@ -819,7 +819,7 @@ func (s *Server) attemptRelay(rq *request, p *relayRequest) *relayAttempts {
 func (a *relayAttempts) retryOpen(s *Server, rq *request, err error) bool {
 	// A local budget denial is neither retryable nor an upstream failure.
 	if errors.Is(err, errTicketBudget) {
-		s.Budget.Deny(rq.w)
+		s.policy.Budget.Deny(rq.w)
 		return false
 	}
 	if rq.r.Context().Err() != nil {
@@ -836,7 +836,7 @@ func (a *relayAttempts) retryOpen(s *Server, rq *request, err error) bool {
 func (a *relayAttempts) backoff(s *Server) {
 	a.retries++
 	if a.retrying {
-		s.Sleep(s.retryDelay(a.retries))
+		s.transport.Sleep(s.retryDelay(a.retries))
 	}
 }
 
@@ -929,7 +929,7 @@ func (s *Server) selectRelayOutcome(a *relayAttempts) (data []byte, ctype string
 	status = a.up.resp.StatusCode
 	ctype = a.up.resp.Header.Get("Content-Type")
 	restored = !a.isStream && a.first != nil && status >= 400 && status < 500 && !retryStatus(status) &&
-		!(s.Guarded && status == http.StatusPaymentRequired)
+		!(s.policy.Guarded && status == http.StatusPaymentRequired)
 	if restored {
 		return a.first.data, a.first.ctype, 400, true // only a 400 is resent
 	}
@@ -941,7 +941,7 @@ func (s *Server) applyRelayHeaders(rq *request, up *upstream, a *relayAttempts, 
 	if !restored && (a.nonRetryable || (a.isStream && status == http.StatusPaymentRequired)) {
 		h.Set(ShouldRetryHeader, "false")
 	}
-	if s.Guarded || s.Budget != nil {
+	if s.policy.Guarded || s.policy.Budget != nil {
 		if status == http.StatusPaymentRequired {
 			sidecar = nil
 		}
@@ -1119,9 +1119,9 @@ func (s *Server) open(rq *request, body []byte) (*upstream, error) {
 	// (#1285). A denial is terminal and local: the caller answers 402 without
 	// touching the breaker or writing a receipt.
 	var lease *Lease
-	if s.Budget != nil && rq.meter {
+	if s.policy.Budget != nil && rq.meter {
 		var ok bool
-		lease, ok = s.Budget.Acquire()
+		lease, ok = s.policy.Budget.Acquire()
 		if !ok {
 			stopTimer()
 			cancel(nil)
@@ -1139,18 +1139,18 @@ func (s *Server) open(rq *request, body []byte) (*upstream, error) {
 	if lease != nil {
 		TapUsage(resp, lease, nil)
 	}
-	return &upstream{resp: resp, timer: timer, ctx: ctx, cancel: cancel, stall: s.Stall}, nil
+	return &upstream{resp: resp, timer: timer, ctx: ctx, cancel: cancel, stall: s.transport.Stall}, nil
 }
 
 func (s *Server) watchStall(ctx context.Context, cancel context.CancelCauseFunc) (context.Context, *time.Timer, *atomic.Bool) {
 	var wrote atomic.Bool
-	if s.Stall <= 0 {
+	if s.transport.Stall <= 0 {
 		return ctx, nil, &wrote
 	}
-	timer := time.AfterFunc(s.Stall, func() { cancel(errStall) })
+	timer := time.AfterFunc(s.transport.Stall, func() { cancel(errStall) })
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		WroteRequest:         func(httptrace.WroteRequestInfo) { wrote.Store(true); timer.Reset(s.Stall) },
-		GotFirstResponseByte: func() { timer.Reset(s.Stall) },
+		WroteRequest:         func(httptrace.WroteRequestInfo) { wrote.Store(true); timer.Reset(s.transport.Stall) },
+		GotFirstResponseByte: func() { timer.Reset(s.transport.Stall) },
 	})
 	return ctx, timer, &wrote
 }
@@ -1159,10 +1159,10 @@ func (s *Server) clientForTarget() *http.Client {
 	if u, err := url.Parse(s.Target); err == nil {
 		switch u.Hostname() {
 		case "127.0.0.1", "localhost", "::1":
-			return s.loopback
+			return s.transport.loopback
 		}
 	}
-	return s.remote
+	return s.transport.remote
 }
 
 func classifyOpenErr(ctx context.Context, err error, wrote bool) error {

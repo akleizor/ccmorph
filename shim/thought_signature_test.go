@@ -273,7 +273,7 @@ func TestAResendRefusedWith429KeepsThe429(t *testing.T) {
 	if resp.StatusCode != 429 {
 		t.Fatalf("status %d, want the 429", resp.StatusCode)
 	}
-	if len(r.s.Breaker.failures) == 0 {
+	if len(r.s.policy.Breaker.failures) == 0 {
 		t.Fatal("the breaker recorded no failure for the 429")
 	}
 }

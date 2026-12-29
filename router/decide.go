@@ -32,11 +32,11 @@ type Task struct {
 	Tier   string `json:"tier,omitempty"`
 }
 type Option struct {
-	Profile string `json:"profile"`
-	Model   string `json:"model"`
-	Class   string `json:"class"`
-	Effort  string `json:"effort"`
-	Label
+	Profile string  `json:"profile"`
+	Model   string  `json:"model"`
+	Class   string  `json:"class"`
+	Effort  string  `json:"effort"`
+	Label   Label   `json:",embed"`
 	Lambda  float64 `json:"lambda"`
 	Runway  float64 `json:"runway"`
 	Window  string  `json:"runway_window,omitempty"`
@@ -44,7 +44,7 @@ type Option struct {
 	Score   float64 `json:"benchmark_score,omitempty"`
 	Warm    bool    `json:"warm"`
 	Samples int     `json:"observations"`
-	routeDetails
+	details routeDetails
 }
 
 type routeDetails struct {
@@ -103,7 +103,7 @@ func pace(o *Option, e quota.Entry, now int64) {
 		if !windowCoversModel(w, o, model) {
 			continue
 		}
-		o.spent = o.spent || *w.Used >= 1
+		o.details.spent = o.details.spent || *w.Used >= 1
 		duration := windowDurationSeconds(w, id)
 		if duration <= 0 {
 			continue
@@ -331,9 +331,9 @@ func indexBenchmarks(doc benchmarkSnapshot) map[string]benchmark {
 
 func benchmarks(ctx context.Context, c Config, refresh bool) map[string]benchmark {
 	var doc benchmarkSnapshot
-	path := cmp.Or(c.BenchmarksFile, filepath.Join(filepath.Dir(paths.LibDir()), "share", "benchmarks.json"))
-	if c.BenchmarksFile == "" && c.BenchmarksURL != "" {
-		doc = loadRemoteBenchmarks(ctx, c.BenchmarksURL, refresh)
+	path := cmp.Or(c.Benchmarks.BenchmarksFile, filepath.Join(filepath.Dir(paths.LibDir()), "share", "benchmarks.json"))
+	if c.Benchmarks.BenchmarksFile == "" && c.Benchmarks.BenchmarksURL != "" {
+		doc = loadRemoteBenchmarks(ctx, c.Benchmarks.BenchmarksURL, refresh)
 	}
 	if len(doc.Models) == 0 {
 		_ = read(path, &doc)
@@ -346,11 +346,11 @@ func floor(c Config, r Request, metric string) float64 {
 	}
 	id := cmp.Or(r.ruler, c.Rulers[r.domain+":"+r.tier], c.Rulers[r.tier], c.Rulers[r.domain])
 	if id != "" {
-		score, _ := r.scores[index(id)].metric(metric, r.effort)
+		score, _ := r.snap.scores[index(id)].metric(metric, r.effort)
 		return score
 	}
 	for _, alias := range []string{"haiku", "sonnet", "opus"}[level(cmp.Or(r.tier, "mid")):] {
-		if v, _ := r.scores[alias].metric(metric, r.effort); v > 0 {
+		if v, _ := r.snap.scores[alias].metric(metric, r.effort); v > 0 {
 			return v
 		}
 	}
@@ -371,15 +371,15 @@ func (m mean) estimate(all mean, prior float64) float64 {
 func (o *Option) price(c Config, r Request, cost float64) {
 	var task, all [3]mean
 	var measured mean
-	for _, v := range r.history {
+	for _, v := range r.snap.history {
 		same := v.Domain == r.domain && v.Tier == r.tier
 		if same && v.Model == o.Model && v.Profile == o.Profile {
 			o.Samples++
-			if v.In+v.Out+v.Read > 0 {
-				measured.add((float64(v.In+v.Read)*o.in + float64(v.Out)*o.out) / 1e6)
+			if v.Usage.In+v.Usage.Out+v.Usage.Read > 0 {
+				measured.add((float64(v.Usage.In+v.Usage.Read)*o.details.in + float64(v.Usage.Out)*o.details.out) / 1e6)
 			}
 		}
-		for i, x := range []float64{min(30, float64(v.End-v.Start)/60), float64(v.In + v.Out + v.Read), float64(v.Write)} {
+		for i, x := range []float64{min(30, float64(v.End-v.Start)/60), float64(v.Usage.In + v.Usage.Out + v.Usage.Read), float64(v.Usage.Write)} {
 			if x > 0 {
 				all[i].add(x)
 				if same {
@@ -389,7 +389,7 @@ func (o *Option) price(c Config, r Request, cost float64) {
 		}
 	}
 	wait := task[0].estimate(all[0], 1)
-	blended := (3*o.in + o.out) / 4
+	blended := (3*o.details.in + o.details.out) / 4
 	if measured.n >= 3 {
 		cost = measured.sum / measured.n
 	} else if cost == 0 {
@@ -397,17 +397,17 @@ func (o *Option) price(c Config, r Request, cost float64) {
 	}
 	if !o.Warm {
 		wait += .25
-		cost += 1.25 * o.in * task[2].estimate(all[2], 50000) / 1e6
+		cost += 1.25 * o.details.in * task[2].estimate(all[2], 50000) / 1e6
 	}
 	o.Cost = (o.Lambda*cost + cmp.Or(c.TimeValue, TimeValue)*wait) / o.quality(r.tier)
-	o.bonus = math.Sqrt(2 * math.Log(float64(len(r.history)+2)) / float64(o.Samples+1))
+	o.details.bonus = math.Sqrt(2 * math.Log(float64(len(r.snap.history)+2)) / float64(o.Samples+1))
 }
 
 func (o Option) quality(taskTier string) float64 {
-	if gap := level(taskTier) - level(o.Tier); o.Tier != "" && gap > 0 {
+	if gap := level(taskTier) - level(o.Label.Tier); o.Label.Tier != "" && gap > 0 {
 		return 1 / float64(2+gap)
 	}
-	switch o.rank {
+	switch o.details.rank {
 	case 0:
 		return .75
 	case 1:
@@ -457,7 +457,7 @@ func upsertShortlist(shortlist *[]Option, lines map[string]int, o Option, wantEf
 	if base(o.Model) == base(prev.Model) {
 		preferred = effortRank(o.Model, wantEffort) < effortRank(prev.Model, wantEffort)
 	}
-	if o.order > prev.order || o.order == prev.order && !preferred {
+	if o.details.order > prev.details.order || o.details.order == prev.details.order && !preferred {
 		return
 	}
 	(*shortlist)[i] = o
@@ -465,12 +465,12 @@ func upsertShortlist(shortlist *[]Option, lines map[string]int, o Option, wantEf
 
 func sortShortlist(shortlist []Option) {
 	slices.SortStableFunc(shortlist, func(a, b Option) int {
-		return cmp.Or(cmp.Compare(a.order, b.order), cmp.Compare(a.Cost, b.Cost))
+		return cmp.Or(cmp.Compare(a.details.order, b.details.order), cmp.Compare(a.Cost, b.Cost))
 	})
 	for rest := shortlist; len(rest) > 0; {
 		best := rest[0]
 		n := 1
-		for n < len(rest) && rest[n].order == best.order && rest[n].Cost <= best.Cost+tieBand(best.Cost) {
+		for n < len(rest) && rest[n].details.order == best.details.order && rest[n].Cost <= best.Cost+tieBand(best.Cost) {
 			n++
 		}
 		slices.SortStableFunc(rest[:n], func(a, b Option) int {
@@ -478,8 +478,8 @@ func sortShortlist(shortlist []Option) {
 				return cmp.Compare(b.Runway, a.Runway)
 			}
 			warm := map[bool]int{true: 1}
-			return cmp.Or(cmp.Compare(a.rank, b.rank), cmp.Compare(b.Score, a.Score), cmp.Compare(warm[b.Warm], warm[a.Warm]),
-				cmp.Compare(a.Cost, b.Cost), cmp.Compare(level(a.Tier), level(b.Tier)), cmp.Compare(b.bonus, a.bonus), cmp.Compare(a.key(), b.key()))
+			return cmp.Or(cmp.Compare(a.details.rank, b.details.rank), cmp.Compare(b.Score, a.Score), cmp.Compare(warm[b.Warm], warm[a.Warm]),
+				cmp.Compare(a.Cost, b.Cost), cmp.Compare(level(a.Label.Tier), level(b.Label.Tier)), cmp.Compare(b.details.bonus, a.details.bonus), cmp.Compare(a.key(), b.key()))
 		})
 		rest = rest[n:]
 	}
@@ -498,17 +498,17 @@ func Decide(c Config, r Request) (Decision, error) {
 	d.Dropped = drops
 	lines := map[string]int{}
 	for _, o := range opts {
-		b := r.scores[index(o.Model)]
+		b := r.snap.scores[index(o.Model)]
 		score, cost := b.metric(metric, o.Effort)
-		if score < minimum || r.domain == "vision" && o.Vision == nil && score == 0 && !r.fullPin {
+		if score < minimum || r.domain == "vision" && o.Label.Vision == nil && score == 0 && !r.mode.fullPin {
 			d.Dropped = append(d.Dropped, o.key()+": below floor")
 			continue
 		}
 		o.Score = score
-		o.order, o.rank = position(c.Order, o.Model), position(c.Domains[r.domain], o.Family)
-		o.Warm = r.state[o.key()].Warm > r.now || r.home == o.Profile && o.matches(r.homeModel)
+		o.details.order, o.details.rank = position(c.Order, o.Model), position(c.Domains[r.domain], o.Label.Family)
+		o.Warm = r.snap.state[o.key()].Warm > r.snap.now || r.home == o.Profile && o.matches(r.homeModel)
 		fallback := cmp.Or(map[string]float64{"small": 2, "top": 30}[r.tier], 10)
-		o.in, o.out = cmp.Or(o.in, b.PriceIn, fallback), cmp.Or(o.out, b.PriceOut, fallback)
+		o.details.in, o.details.out = cmp.Or(o.details.in, b.PriceIn, fallback), cmp.Or(o.details.out, b.PriceOut, fallback)
 		o.price(c, r, cost)
 		upsertShortlist(&d.Shortlist, lines, o, r.effort)
 	}

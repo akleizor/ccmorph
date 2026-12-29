@@ -1,6 +1,7 @@
 package util
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -25,16 +26,17 @@ type SharedDaemon struct {
 func (d SharedDaemon) MutexPath() string { return d.State + ".lock" }
 func (d SharedDaemon) UsersPath() string { return d.State + ".users" }
 
-// Acquire takes the mutex first, then the users lock. The caller closes any
+// Acquire takes the mutex first, then the users lock, honouring ctx
+// cancellation while waiting on a contested lock. The caller closes any
 // returned mutex, even if the users lock fails. A bridge samples existing
 // holders before taking its own shared lock.
-func (d SharedDaemon) Acquire(checkHolders bool) (mu, users *os.File, held bool, err error) {
-	mu, err = LockFile(d.MutexPath(), syscall.LOCK_EX)
+func (d SharedDaemon) Acquire(ctx context.Context, checkHolders bool) (mu, users *os.File, held bool, err error) {
+	mu, err = lockFileContext(ctx, d.MutexPath(), syscall.LOCK_EX)
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("could not lock %s: %w", d.MutexPath(), err)
 	}
 	held = checkHolders && OthersHold(d.UsersPath())
-	users, err = LockFile(d.UsersPath(), syscall.LOCK_SH)
+	users, err = lockFileContext(ctx, d.UsersPath(), syscall.LOCK_SH)
 	if err != nil {
 		return mu, nil, false, fmt.Errorf("could not lock %s: %w", d.UsersPath(), err)
 	}
@@ -78,6 +80,18 @@ func LockFile(path string, how int) (*os.File, error) {
 	return OpenLockedFile(path, os.O_CREATE|os.O_RDWR, how)
 }
 
+func lockFileContext(ctx context.Context, path string, how int) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := flockFileContext(ctx, int(f.Fd()), how); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 func OpenLockedFile(path string, flags, how int) (*os.File, error) {
 	f, err := os.OpenFile(path, flags, 0o600)
 	if err != nil {
@@ -101,6 +115,42 @@ func flockFile(fd, how int) error {
 		err := flockSyscall(fd, how)
 		if !errors.Is(err, syscall.EINTR) {
 			return err
+		}
+	}
+}
+
+func flockContended(err error) bool {
+	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+}
+
+func flockFileContext(ctx context.Context, fd, how int) error {
+	if ctx == nil || ctx.Done() == nil || how&syscall.LOCK_NB != 0 {
+		return flockFile(fd, how)
+	}
+	var tick *time.Ticker
+	defer func() {
+		if tick != nil {
+			tick.Stop()
+		}
+	}()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := flockSyscall(fd, how|syscall.LOCK_NB)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err == nil || !flockContended(err) {
+			return err
+		}
+		if tick == nil {
+			tick = time.NewTicker(10 * time.Millisecond)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
 		}
 	}
 }

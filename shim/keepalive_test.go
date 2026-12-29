@@ -66,11 +66,11 @@ func TestShimUpstreamKeepAlivePolicy(t *testing.T) {
 
 	t.Run("guarded keeps DisableKeepAlives enabled", func(t *testing.T) {
 		s := NewServer("http://127.0.0.1:1")
-		s.Guarded = true
+		s.policy.Guarded = true
 		s.setClients()
 		defer s.CloseIdleConnections()
 
-		for name, cl := range map[string]*http.Client{"loopback": s.loopback, "remote": s.remote} {
+		for name, cl := range map[string]*http.Client{"loopback": s.transport.loopback, "remote": s.transport.remote} {
 			tr, ok := cl.Transport.(*http.Transport)
 			if !ok || !tr.DisableKeepAlives {
 				t.Fatalf("%s transport DisableKeepAlives = %v, want true for guarded shim", name, ok && tr.DisableKeepAlives)

@@ -179,7 +179,7 @@ func (flow *sessionState) profileEnvironment(name string, notice func(string)) (
 		return nil, false
 	}
 	if flow.routes.adapter.ticket == nil {
-		prelaunch(flow.env, name)
+		prelaunch(flow.routes.prepCtx(), flow.env, name)
 	}
 	return env, true
 }
@@ -311,7 +311,13 @@ var (
 )
 
 // prelaunch runs CCMORPH_PRELAUNCH as `<exe> prelaunch <cwd>`: silent, 10s, best effort.
-func prelaunch(flow *runtimeEnv, name string) {
+func prelaunch(parent context.Context, flow *runtimeEnv, name string) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		return
+	}
 	exe := os.Getenv("CCMORPH_PRELAUNCH")
 	if exe == "" {
 		return
@@ -331,11 +337,21 @@ func prelaunch(flow *runtimeEnv, name string) {
 		exe = real
 	}
 	cwd, _ := os.Getwd()
-	ctx, cancel := context.WithTimeout(context.Background(), prelaunchTimeout)
+	ctx, cancel := context.WithTimeout(parent, prelaunchTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, "prelaunch", cwd)
 	cmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+filepath.Join(flow.profileDirs, name))
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGALRM) }
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		sig := syscall.SIGALRM
+		if parent.Err() != nil {
+			sig = syscall.SIGKILL
+		}
+		if err := syscall.Kill(-cmd.Process.Pid, sig); !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		return os.ErrProcessDone
+	}
 	cmd.WaitDelay = prelaunchGrace
 	_ = cmd.Run()
 }
