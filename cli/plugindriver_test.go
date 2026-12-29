@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -63,7 +64,7 @@ func TestExternalDriverProfile(t *testing.T) {
 	if out, rc := captureStdout(t, func() int { return l.verbs().getSet("get", []string{"demo", "--json"}) }); rc != 0 || !strings.Contains(out, `"fake-driver"`) {
 		t.Fatalf("config: %d %s", rc, out)
 	}
-	h := &agentHop{targets: map[string]*target{}}
+	h := &agentHop{}
 	defer h.stop()
 	resolve := h.resolver(l.runtimeEnv())
 	endpoint, err := resolve(agentproxy.Pick{Word: "demo"})
@@ -72,15 +73,26 @@ func TestExternalDriverProfile(t *testing.T) {
 		t.Fatalf("resolve: %v %s", err, log)
 	}
 	defer endpoint.Release()
-	b := h.bridges[0].b
-	pid, _ := strconv.Atoi(b.PID)
+	record, err := os.ReadFile(bridge.BridgeFiles(filepath.Join(dir, "auth"), "demo")[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := strings.SplitN(strings.TrimSpace(string(record)), " ", 4)
+	if len(fields) != 4 {
+		t.Fatalf("invalid bridge record: %d fields", len(fields))
+	}
+	pid, err := strconv.Atoi(fields[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := fields[3]
 	t.Cleanup(func() {
 		if proc.Probe(pid) != proc.Gone {
 			t.Error("driver still running")
 			p, _ := os.FindProcess(pid)
 			_ = p.Kill()
 		}
-		if _, err := os.Stat(b.TmpDir); !os.IsNotExist(err) {
+		if _, err := os.Stat(tmp); !os.IsNotExist(err) {
 			t.Error("scratch left behind")
 		}
 	})

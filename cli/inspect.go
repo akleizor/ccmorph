@@ -25,7 +25,7 @@ func grid(w int, label, value string) {
 // inspect is `ccmorph inspect [profile|-i]`: what a profile launches as, each
 // value named with its source.
 func (flow *verbCLI) inspect(args []string) int {
-	active := flow.env.active()
+	active := flow.env.profiles.active()
 	name := active
 	if len(args) > 0 {
 		name = args[0]
@@ -36,7 +36,7 @@ func (flow *verbCLI) inspect(args []string) int {
 	// The zsh read the conf alone and validated nothing: inspect is the
 	// read-only view a broken profile is diagnosed from, so it must show the
 	// conf `list` shows. Validation stays at launch and hop.
-	f, ok := flow.env.readRaw(name)
+	f, ok := flow.env.profiles.readRaw(name)
 	if !ok {
 		return 1
 	}
@@ -78,7 +78,7 @@ func printInspectDefaults(l *runtimeEnv, name string, f map[string]string) (stri
 	// seed into a profile whose conf has no model of its own (#478).
 	model := f["model"]
 	if model == "" {
-		merged, rc := l.configStore("get", name, "model")
+		merged, rc := l.profiles.configStore("get", name, "model")
 		if rc != 0 {
 			return "", false
 		}
@@ -98,7 +98,7 @@ func printInspectDefaults(l *runtimeEnv, name string, f map[string]string) (stri
 		grid(10, "model", l.colors.dim+"— "+ui.UnsavedModelWords(ops.Maskable(typ, base))+l.colors.reset)
 	}
 
-	effort, rc := l.configStore("get", name, "effort")
+	effort, rc := l.profiles.configStore("get", name, "effort")
 	if rc != 0 {
 		return "", false
 	}
@@ -107,7 +107,7 @@ func printInspectDefaults(l *runtimeEnv, name string, f map[string]string) (stri
 	} else {
 		grid(10, "effort", l.colors.dim+"— "+ui.UnsavedEffortWords+l.colors.reset)
 	}
-	if ms, rc := l.configStore("model-settings", name, ""); rc == 0 {
+	if ms, rc := l.profiles.configStore("model-settings", name, ""); rc == 0 {
 		for _, r := range store.EffortRows(ms) {
 			fmt.Printf("  effort:%s %s  (profile override)\n", r.Model, r.Effort)
 		}

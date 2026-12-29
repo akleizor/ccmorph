@@ -11,7 +11,14 @@ import pytest
 
 from support import HANG_TIMEOUT
 
-CI = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
+try:
+    import tomllib
+except ImportError:  # pytest installs tomli on Python < 3.11
+    import tomli as tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+CI = ROOT / ".github/workflows/ci.yml"
+LOCAL_CI = ROOT / ".github/ci.toml"
 
 
 def jobs_by_name(text):
@@ -40,6 +47,42 @@ def test_every_job_ends_inside_merge_gates_30_minutes():
     assert {"test", "python-floor", "install-check"} <= jobs.keys()
     late = {j: t for j, t in jobs.items() if t is None or t > 30}
     assert not late, f"set timeout-minutes <= 30 on {late}: a hung step otherwise holds CI for GitHub's 6 h default"
+
+
+@pytest.mark.parametrize(("target", "job"), [
+    ("test-go-race", "lint-go"),
+    ("check-coverage", "lint-go"),
+    ("test-go-legacyhome", "test"),
+])
+def test_both_ci_configs_run_required_go_gates(target, job):
+    jobs = jobs_by_name(CI.read_text(encoding="utf-8"))
+    assert any(re.fullmatch(rf"(?:run: )?make {target}(?:\s+#.*)?", line.strip())
+               for line in jobs[job]), f"{CI.name} job {job} must run make {target}"
+
+    checks = tomllib.loads(LOCAL_CI.read_text(encoding="utf-8"))["checks"]["commands"]
+    assert f"make {target}" in {check["cmd"] for check in checks}, (
+        f"{LOCAL_CI.name} must run make {target}"
+    )
+
+
+def test_local_ci_discovers_the_full_python_suite(request):
+    suites = tomllib.loads(LOCAL_CI.read_text(encoding="utf-8"))["suite"]
+    suite = next(s for s in suites if s["name"] == "pytest-linux")
+    assert "{targets}" in suite["run"].split(), "pytest must receive the discovered targets"
+    discovered = subprocess.run(
+        ["sh", "-c", suite["discover"]], cwd=ROOT, check=True, capture_output=True,
+        text=True, timeout=HANG_TIMEOUT,
+    )
+    targets = set(discovered.stdout.splitlines())
+    expected = {
+        p.relative_to(ROOT).as_posix()
+        for pattern in request.config.getini("python_files")
+        for p in (ROOT / "tests").rglob(pattern)
+        # Explicit pytest file arguments bypass conftest.py's directory exclusions.
+        if p.is_file() and p.name != "timeout_verdict_test.py"
+    }
+    assert expected, "pytest test-file patterns matched nothing under tests/"
+    assert targets == expected, f"missing: {sorted(expected - targets)}; extra: {sorted(targets - expected)}"
 
 
 def test_plan_exports_scoped_stamp_and_inline_stamp_uses_it():

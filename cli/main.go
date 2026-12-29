@@ -488,10 +488,10 @@ func consumeRunProfile(l *runtimeEnv, args []string, interactive bool) (string, 
 // invalid pointer is refused here with its cause; only a genuinely absent one
 // keeps the no-default summary.
 func resolveRunDefaultProfile(l *runtimeEnv) (string, int) {
-	name, err := l.resolveDefault()
+	name, err := l.profiles.resolveDefault()
 	if err != nil {
 		l.err(err.Error())
-		if len(l.confNames()) == 0 {
+		if len(l.profiles.confNames()) == 0 {
 			l.err(noProfilesMsg)
 		} else {
 			l.err("set a default with ccmorph use <profile>, or start through the picker: ccmorph run -i")
@@ -499,7 +499,7 @@ func resolveRunDefaultProfile(l *runtimeEnv) (string, int) {
 		return "", 1
 	}
 	if name == "" {
-		if len(l.confNames()) == 0 {
+		if len(l.profiles.confNames()) == 0 {
 			l.err(noProfilesMsg)
 			return "", 1
 		}

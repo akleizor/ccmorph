@@ -43,7 +43,7 @@ func (flow *contextProjector) context(args []string) int {
 	// A ceiling set by hand in the profile's env is the cap every model
 	// launches under: launch keeps it instead of deriving the model window, so
 	// it is the count this read answers, whatever the resolver found.
-	f, _ := flow.env.readQuiet(name)
+	f, _ := flow.env.profiles.readQuiet(name)
 	if v, ok := envCeiling(f); ok {
 		n, label, unprobed = v, "manual", false
 	}
@@ -103,8 +103,8 @@ func setModelContext(l *runtimeEnv, name, model, value string) int {
 		l.err(err.Error())
 		return 1
 	}
-	delete(l.cache.confReads, name)
-	delete(l.cache.storeReads, name)
+	delete(l.profiles.cache.confReads, name)
+	delete(l.profiles.cache.storeReads, name)
 	pinned, numeric := ctxwindow.ParseTokens(value)
 	what := "set to automatic"
 	if numeric {
@@ -136,7 +136,7 @@ func (flow *contextProjector) unlistedWarning(name, model, value string) string 
 	if _, numeric := ctxwindow.ParseTokens(value); !numeric {
 		return ""
 	}
-	f, err := flow.env.readProfile(name, func(string) {})
+	f, err := flow.env.profiles.readProfile(name, func(string) {})
 	if err != nil {
 		return ops.SkipNotice(name, (&configFlow{env: flow.env}).repair(name, err))
 	}
@@ -192,13 +192,13 @@ func (flow *contextProjector) quota(args []string) int {
 			only = a
 		}
 	}
-	names := flow.env.confNames()
+	names := flow.env.profiles.confNames()
 	if only != "" {
 		// A word the validator refuses that is exactly a conf on disk is the
 		// skipped profile a listing names: it takes the same skip notice and
 		// empty report as the unfiltered run (GH-915). Any other refused word
 		// keeps the one refusal.
-		if !profile.ValidName(only) && !flow.env.hasConfName(only) {
+		if !profile.ValidName(only) && !flow.env.profiles.hasConfName(only) {
 			return flow.env.badName("quota", only)
 		}
 		if !flow.env.exists(only) {

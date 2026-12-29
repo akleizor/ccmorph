@@ -48,13 +48,13 @@ func resolveTier(model string, env func(key string) (string, bool), alias func(t
 // model to it — the model adapterModel refuses — read from the conf's env keys
 // and the saved alias as doctor reads them; "" when model resolves or is no tier word.
 func (flow *verbCLI) unmappedTier(name, model string) string {
-	f, ok := flow.env.readQuiet(name)
+	f, ok := flow.env.profiles.readQuiet(name)
 	if !ok {
 		return ""
 	}
 	if _, ok := resolveTier(model,
 		func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
-		func(tier string) (string, bool) { return flow.env.tierAlias(name, tier) }); ok {
+		func(tier string) (string, bool) { return flow.env.profiles.tierAlias(name, tier) }); ok {
 		return ""
 	}
 	return modelid.TierWord(model)

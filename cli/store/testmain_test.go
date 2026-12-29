@@ -6,9 +6,6 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
-	"time"
-
-	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func TestMain(m *testing.M) {
@@ -21,13 +18,6 @@ func TestMain(m *testing.M) {
 	}
 	os.Setenv("CCMORPH_LIB_DIR", lib)
 	os.Exit(m.Run())
-}
-
-// setLockWait shortens the launch path's lock wait for one test.
-func setLockWait(d time.Duration) (restore func()) {
-	old := paths.LockWait
-	paths.LockWait = d
-	return func() { paths.LockWait = old }
 }
 
 func coreCopy(t *testing.T) string {

@@ -977,9 +977,6 @@ func TestCompactUsageBackgroundSingletonAndCooldown(t *testing.T) {
 // Background compaction must not pin historical day archives into the
 // process-global archive memo of a long-lived daemon.
 func TestCompactUsageDoesNotPinArchiveInGlobalMemo(t *testing.T) {
-	oldSettle := paths.ArchiveSettle
-	paths.ArchiveSettle = 0
-	t.Cleanup(func() { paths.ArchiveSettle = oldSettle })
 
 	base := stateHome(t)
 	seedCompactRow(t, base, "2026-11-14", "a.json", `{"response_id":"a","turn_id":"t","usage":{"cost":1}}`, 10)
@@ -989,7 +986,7 @@ func TestCompactUsageDoesNotPinArchiveInGlobalMemo(t *testing.T) {
 	// A subsequent cached read must still hit disk (1 load), proving
 	// CompactUsage did not leave 2026-11-14 pinned in archiveMemos.
 	var loads int
-	rows, err := paths.ReadUsageArchiveObserved(filepath.Join(base, "2026-11-14.jsonl"), func(string) { loads++ })
+	rows, err := paths.ReadUsageArchiveObservedAfter(filepath.Join(base, "2026-11-14.jsonl"), func(string) { loads++ }, 0)
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("ReadUsageArchive: rows=%d err=%v", len(rows), err)
 	}

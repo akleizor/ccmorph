@@ -172,8 +172,8 @@ func liveLockFor(profileDir string) string {
 }
 
 // Upgrade an already-held description without waiting on our own flock (#939).
-// Otherwise open the lock and wait up to paths.LockWait.
-func takeLiveLock(profileDir string, held *os.File) (func(), error) {
+// Otherwise open the lock and wait up to wait.
+func takeLiveLock(profileDir string, held *os.File, wait time.Duration) (func(), error) {
 	path := liveLockFor(profileDir)
 	if held != nil {
 		if upgraded, restored := paths.TryUpgradeLive(held); !upgraded {
@@ -184,7 +184,7 @@ func takeLiveLock(profileDir string, held *os.File) (func(), error) {
 		}
 		return func() { syscall.Flock(int(held.Fd()), syscall.LOCK_SH) }, nil
 	}
-	f, err := paths.TakeLive(path, syscall.LOCK_EX, nil, nil)
+	f, err := paths.TakeLiveWithin(path, syscall.LOCK_EX, wait, nil, nil)
 	if errors.Is(err, paths.ErrLiveHeld) {
 		return nil, fmt.Errorf("%s: %w", path, errLiveBusy)
 	}
@@ -238,9 +238,9 @@ func commitProjection(profileDir, target string, raw, baseBytes []byte, current,
 	promote(profileDir)
 }
 
-func compose(profileDir, canonicalPath string, mapping map[string]bool, live *os.File, afterRead func(), project project) {
+func compose(profileDir, canonicalPath string, mapping map[string]bool, live *os.File, wait time.Duration, afterRead func(), project project) {
 	refuseSymlinks(profileDir)
-	release, err := takeLiveLock(profileDir, live)
+	release, err := takeLiveLock(profileDir, live, wait)
 	if release != nil {
 		defer release()
 	} else if project == nil {
@@ -293,7 +293,7 @@ func compose(profileDir, canonicalPath string, mapping map[string]bool, live *os
 // Fold captures live edits under the exclusive live lock. afterRead runs before
 // any save, within the locked window; live is the caller's existing shared lock.
 func Fold(profileDir, canonicalPath string, mapping map[string]bool, live *os.File, afterRead func()) error {
-	if fail := catch(func() { compose(profileDir, canonicalPath, mapping, live, afterRead, nil) }); fail != nil {
+	if fail := catch(func() { compose(profileDir, canonicalPath, mapping, live, paths.LockWait, afterRead, nil) }); fail != nil {
 		return errors.New(fail.msg)
 	}
 	return nil
@@ -419,6 +419,10 @@ func Main(args []string, stderr io.Writer) int {
 
 // MainWithLive upgrades the launch's existing lock rather than opening a second one.
 func MainWithLive(args []string, stderr io.Writer, live *os.File) int {
+	return mainWithLiveWait(args, stderr, live, paths.LockWait)
+}
+
+func mainWithLiveWait(args []string, stderr io.Writer, live *os.File, wait time.Duration) int {
 	o, bad := parseArgs(args)
 	if bad != "" {
 		fmt.Fprintln(stderr, usageLine)
@@ -431,7 +435,7 @@ func MainWithLive(args []string, stderr io.Writer, live *os.File) int {
 	fail := catch(func() {
 		mapping := profile.SetOf(o.mapping)
 		if o.command == "fold" {
-			compose(o.profileDir, o.canonical, mapping, live, nil, nil)
+			compose(o.profileDir, o.canonical, mapping, live, wait, nil, nil)
 			return
 		}
 		saved := decode([]byte(o.saved), "--saved: ", "--saved must be a JSON object", false)
@@ -448,7 +452,7 @@ func MainWithLive(args []string, stderr io.Writer, live *os.File) int {
 			modelACW = parseModelACW(*o.modelACW)
 		}
 		strip := profile.SetOf(o.strip)
-		compose(o.profileDir, o.canonical, mapping, live, nil, func(canonical, layer, current *obj, loadBase func() *obj) *obj {
+		compose(o.profileDir, o.canonical, mapping, live, wait, nil, func(canonical, layer, current *obj, loadBase func() *obj) *obj {
 			top, models := acw, modelACW
 			if o.acw == nil {
 				if prev := getObj(loadBase(), "autoCompactWindow"); ACWValid(prev) {

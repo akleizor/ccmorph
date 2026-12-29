@@ -106,11 +106,13 @@ func gh299UnansweredBody() string {
 // follows the session — whatever the file holds for the key, a refusal or no
 // answer yet.
 func TestKeyApprovalKeepsASavedApprovalWhileTheProfileIsInUse(t *testing.T) {
+	t.Parallel()
 	for name, body := range map[string]string{
 		"over a refusal":     gh299RefusedBody(),
 		"over no answer yet": gh299UnansweredBody(),
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			l, path := keyApprovalLauncher(t, body)
 			before, _ := os.ReadFile(path)
 			if err := store.SaveApproval(l.profileDirs, "gw", gh299Key); err != nil {
@@ -129,8 +131,6 @@ func TestKeyApprovalKeepsASavedApprovalWhileTheProfileIsInUse(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-			restore := setLockWait(0)
-			defer restore()
 
 			if l.runner().keyApproval("gw", gh299Key) {
 				t.Fatal("a launch must not start while the saved approval cannot be recorded")
@@ -150,13 +150,12 @@ func TestKeyApprovalKeepsASavedApprovalWhileTheProfileIsInUse(t *testing.T) {
 // keeps its saved approval too; the answer is not thrown away just because it
 // could not be recorded this time.
 func TestKeyApprovalKeepsASavedApprovalTheFileRefuses(t *testing.T) {
+	t.Parallel()
 	l, path := keyApprovalLauncher(t, `{"customApiKeyResponses":`)
 	before, _ := os.ReadFile(path)
 	if err := store.SaveApproval(l.profileDirs, "gw", gh299Key); err != nil {
 		t.Fatal(err)
 	}
-	restore := setLockWait(0)
-	defer restore()
 
 	if l.runner().keyApproval("gw", gh299Key) {
 		t.Fatal("a launch must not start while the saved approval cannot be recorded")

@@ -76,12 +76,12 @@ func (flow *doctorRunner) diagnose(name string, verbose bool) int {
 		// readActive itself: doctor keeps its own reading of the default. An
 		// empty or unreadable one is no profile selected, not a refusal, and
 		// doctor never writes, where readActive re-tightens the file to 0600.
-		if read, ok := flow.env.readActiveFile(); ok {
+		if read, ok := flow.env.profiles.readActiveFile(); ok {
 			name = read
 		}
 	}
 	if name == "" {
-		if len(flow.env.confNames()) == 0 {
+		if len(flow.env.profiles.confNames()) == 0 {
 			return flow.doctorEnvironment()
 		}
 		printStatus("FAIL", "profile: no profile selected (use: ccmorph doctor <profile>)")
@@ -139,7 +139,7 @@ func readDoctorProfile(l *runtimeEnv, name, conf, recreate string) (map[string]s
 		}
 		return nil, false
 	}
-	f, readErr := l.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
+	f, readErr := l.profiles.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
 	if readErr != nil {
 		l.err(readErr.Error())
 		printStatus("FAIL", "config: invalid profile schema (launch would reject it)")
@@ -293,7 +293,7 @@ func (d *doctorDiagnosis) reportSettings() {
 	settings := l.profileLayer(name)
 	// The effective model is named below and adjudicated by DoctorRoute when the
 	// listing answers (#267); read it once, read-only.
-	d.savedModel = l.accountModel(name)
+	d.savedModel = l.profiles.accountModel(name)
 	model, tierMissing := doctorResolveModel(l, name, d.savedModel, d.typ, d.base, d.f)
 	d.model = model
 	broken := d.reportSettingsFiles(settings)
@@ -316,7 +316,7 @@ func doctorResolveModel(l *runtimeEnv, name, savedModel, typ, base string, f map
 	if bare := modelid.TierWord(savedModel); modelid.IsTier(bare) && typ == "apikey" && !util.NativeBase(base) {
 		if resolved, ok := resolveTier(savedModel,
 			func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
-			func(tier string) (string, bool) { return l.tierAlias(name, tier) }); ok {
+			func(tier string) (string, bool) { return l.profiles.tierAlias(name, tier) }); ok {
 			model = resolved
 		} else {
 			tierMissing = bare
@@ -356,7 +356,7 @@ func (d *doctorDiagnosis) reportEffectiveDefaults(broken string) {
 	// the words every screen shares for the unsaved state (#381). They stand with
 	// or without a settings file — a profile never launched is ready (#291) — and
 	// only a broken file above, or a store that cannot answer, leaves them out.
-	if top, rc := l.configStoreQ("get", name, "effort"); rc == 0 && broken == "" {
+	if top, rc := l.profiles.configStoreQ("get", name, "effort"); rc == 0 && broken == "" {
 		if model != "" {
 			d.report("INFO", "effective model: "+model+" (profile default)")
 		} else {
@@ -374,7 +374,7 @@ func (d *doctorDiagnosis) reportEffectiveDefaults(broken string) {
 				effortModel = send
 			}
 		}
-		switch effort := l.savedEffort(name, effortModel); effort {
+		switch effort := l.profiles.savedEffort(name, effortModel); effort {
 		case "":
 			d.report("INFO", "effective effort: "+ui.UnsavedEffortWords+" (no saved effort)")
 		case top:

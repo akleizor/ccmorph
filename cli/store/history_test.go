@@ -142,6 +142,7 @@ func TestMergeHistoryKeepsARecordAppendedAfterItsRead(t *testing.T) {
 // #185: a merge that cannot take the history lock within its deadline leaves
 // the profile on its own file instead of hanging the launch on it.
 func TestMergeHistoryGivesUpOnAStuckLock(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	shared := filepath.Join(root, "shared/history.jsonl")
 	mustWrite(t, shared, hrec(100, "a"))
@@ -155,7 +156,6 @@ func TestMergeHistoryGivesUpOnAStuckLock(t *testing.T) {
 	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(setLockWait(0))
 	if mergeHistory(own, shared) {
 		t.Fatal("a merge that could not take the lock must report failure")
 	}

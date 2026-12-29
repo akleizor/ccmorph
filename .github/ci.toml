@@ -29,6 +29,8 @@ name = "pytest-linux"
 os = "linux"
 timeout_s = 45
 unit_timeout_s = 35
-discover = "find tests -name 'test_*.py' | sort"
+# Explicit file arguments bypass pytest's directory exclusions. Keep the
+# deliberately timing-out repro suite opt-in, as tests/conftest.py does.
+discover = "find tests -type f \\( -name '*_test.py' -o -name 'test_*.py' \\) ! -name 'timeout_verdict_test.py' | sort"
 lockfiles = ["pyproject.toml"]
 run = "uv run --quiet pytest -q -n 0 {targets}"

@@ -30,7 +30,7 @@ import (
 // providerStartRefusal is why a profile's bridge cannot start at all, in the
 // words its own launch would say; "" when the prerequisites are there. hop asks
 // before it ends the session it runs in (#286).
-func (flow *sessionState) providerStartRefusal(name string) string {
+func (flow *adapterSession) providerStartRefusal(name string) string {
 	if flow.adapter.ticket != nil && !flow.adapter.ticket.Metered() {
 		// The bridge is shared by every session of the profile and is not
 		// guarded by this launch's knobs; joining it would silently drop the
@@ -102,7 +102,7 @@ func bridgeRefusal(dir, name string) string {
 // providerStart starts or joins the profile's shared bridge, recording the
 // handle every session of the profile shares. A route env joins it too, and a
 // holder process keeps the route's use of it until the route retires (#300).
-func (flow *sessionState) providerStart(name string) bool {
+func (flow *adapterSession) providerStart(name string) bool {
 	if why := flow.providerStartRefusal(name); why != "" {
 		flow.env.err(why)
 		return false
@@ -124,7 +124,7 @@ func (flow *sessionState) providerStart(name string) bool {
 // stopForeignBridge is the zsh driver's EXIT teardown, once per pass: a pass
 // keeps the bridge only for the provider it is about to run, so a hop from a
 // provider to any other profile starts its session with the bridge gone.
-func (flow *sessionState) stopForeignBridge(name string, isProvider bool) {
+func (flow *adapterSession) stopForeignBridge(name string, isProvider bool) {
 	if !isProvider || flow.provider.active != name {
 		flow.providerStop()
 	}
@@ -136,7 +136,7 @@ func (flow *sessionState) stopForeignBridge(name string, isProvider bool) {
 // nothing owns the route's use — the last session out, or a sibling route's
 // retirement, would stop the bridge under a live route (#300). Ok is false
 // when the hold never lands: the route must then refuse, not run unprotected.
-func (flow *sessionState) routeHold(root, name string) (string, bool) {
+func (flow *adapterSession) routeHold(root, name string) (string, bool) {
 	users := bridge.BridgeFiles(root, name)[2]
 	pr, pw, err := os.Pipe()
 	if err != nil {
@@ -170,7 +170,7 @@ func (flow *sessionState) routeHold(root, name string) (string, bool) {
 	return strconv.Itoa(cmd.Process.Pid), true
 }
 
-func (flow *sessionState) providerStop() {
+func (flow *adapterSession) providerStop() {
 	if flow.provider.bridge != nil {
 		flow.provider.bridge.Release(flow.provider.auth)
 		flow.provider.bridge = nil
@@ -194,7 +194,7 @@ func logOrNull(flow *runtimeEnv) string {
 // session, in doctor's words; "" when the route answered or has nothing to
 // probe. Only sure causes refuse — nothing answered, or the key was rejected —
 // because a hop must not strand a session over a guess (#286).
-func (flow *sessionState) routeRefusal(name string) string {
+func (flow *adapterSession) routeRefusal(name string) string {
 	typ, env, err := util.ProfileEnv(flow.env.dir, flow.env.profileDirs, name, func(string) {})
 	if err != nil || typ != "apikey" {
 		return ""
@@ -235,7 +235,7 @@ func (flow *sessionState) routeRefusal(name string) string {
 // down is true when nothing answered within the bound: then the route check is
 // named too, and the caller ends the launch, because every later wait (the
 // picker's, the adapter's) would sit on the same silence.
-func (flow *sessionState) reachGateway(name, base, key, via string) (why string, down bool) {
+func (flow *adapterSession) reachGateway(name, base, key, via string) (why string, down bool) {
 	if base == "" || key == "" {
 		return "", false
 	}

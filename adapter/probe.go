@@ -52,19 +52,8 @@ func redactURLErr(err error) error {
 	return err
 }
 
-// probeTimeout bounds one probe. A package var because a route whose own turns
-// are slower than a dialect probe — every agy turn is an agent run — widens it
-// for its check; at the default, a dialect silent for a minute is not going to
-// answer.
-var probeTimeout = 60 * time.Second
-
-// SetProbeTimeout widens the probe bound for the rest of this process; a
-// non-positive value is ignored.
-func SetProbeTimeout(d time.Duration) {
-	if d > 0 {
-		probeTimeout = d
-	}
-}
+// defaultProbeTimeout bounds one probe.
+const defaultProbeTimeout = 60 * time.Second
 
 var (
 	outCap = regexp.MustCompile(`(?i)supports at most (\d+) completion tokens`)
@@ -222,7 +211,7 @@ func postImpl(ctx context.Context, u string, body map[string]any, headers map[st
 	if postFn != nil {
 		return postFn(ctx, u, body, headers)
 	}
-	resp, err := doContext(ctx, probeClient(), "POST", u, body, headers, probeTimeout)
+	resp, err := doContext(ctx, probeClient(), "POST", u, body, headers, defaultProbeTimeout)
 	if err != nil {
 		return 0, err.Error()
 	}
@@ -260,7 +249,7 @@ func refusalText(raw []byte) string {
 }
 
 func postJSONContext(ctx context.Context, u string, body map[string]any, headers map[string]string) map[string]any {
-	resp, err := doContext(ctx, probeClient(), "POST", u, body, headers, probeTimeout)
+	resp, err := doContext(ctx, probeClient(), "POST", u, body, headers, defaultProbeTimeout)
 	if err != nil {
 		return nil
 	}
@@ -484,7 +473,7 @@ func dialectAuto(ctx context.Context, base, key, model string) (string, string, 
 	if dialectAutoFn != nil {
 		return dialectAutoFn(ctx, base, key, model)
 	}
-	data, err := fetchListingContext(ctx, base, key, probeClient(), probeTimeout)
+	data, err := fetchListingContext(ctx, base, key, probeClient(), defaultProbeTimeout)
 	if err != nil {
 		status := 0
 		if refused, ok := err.(refusingStatus); ok {

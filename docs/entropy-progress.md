@@ -18,12 +18,30 @@ in [docs/adr/README.md](adr/README.md).
   - `cmd/ccmorph-core/arch_guards_test.go`:
     `TestLivenessProbeSingleOwner`, `TestClaudeHomeSingleOwner`,
     `TestSettingsFileNamesSingleOwner`, `TestWindowMarkerSingleOwner`,
-    `TestNoNonTestInit`, `TestArchLintGrantsAreMinimal`
+    `TestNoNonTestInit`, `TestArchLintGrantsAreMinimal`,
+    `TestNoExportedMutableHooks`, `TestHTTPServersHandleServeErrors`,
+    `TestHTTPServersUseBoundedShutdown`
   - `cmd/ccmorph-core/complexity_guard_test.go`:
     `TestNoFunctionExceedsComplexityOrLength`, `TestUtilPackageScopeBudget`,
-    `TestCLIStructAndMethodLimits`
-  - `scripts/ci/check-coverage`: enforces ≥ 80% pure Go unit coverage per package
+    `TestCLIStructAndMethodLimits`, `TestNoStructExceedsFieldLimit`
+  - `adapter/client_factory_test.go`: `TestOnlyTheProbeClientFactoryBuildsAnHTTPClient`
+  - `cli/verb_lists_test.go`: `TestDispatchAnswersExactlyTheListedVerbs`
+  - `cli/verbs_msg_test.go`: `TestVerbsMsgPlacement`
+  - `ctxwindow/listing_shape_guard_test.go`: `TestOnlyListingShapeReadsTheDataKey`
+  - `rc/records_test.go`: `TestProtocolDispatchOnlyInCore`
+  - `rc/runtime_test.go`: `TestRuntimeNoPackageInit`
+  - `router/surface_guard_test.go`: `TestRouterExportedSurfaceIsFrozen`,
+    `TestRouterArchitectureLimits`, `TestRouterAuthorizeIsSingleChokepoint`
+  - `settingscompose/tombstone_key_test.go`: `TestTombstoneKeyIsOnlySpelledWithTheConstant`
   - `util/psgrace_guard_test.go`: `TestPsGraceIsDecidedOnlyInPsOutput`
+  - `util/shared_identity_guard_test.go`: `TestNoTestDerivesAnIdentityFromTheTempDirBase`,
+    `TestNoTestDerivesAnIdentityFromAFixedPort`, `TestNoTestDerivesAnIdentityFromAFixedPath`,
+    `TestEveryKeychainTestStubsSecurityOnPath`
+- **Other verification:**
+  - Bounded HTTP shutdown: `TestDaemonCloseGracefulShutdownAndTimeoutFallback`
+    in `cli/gatewayd/daemon_test.go` and `TestInstanceCloseGracefulShutdownAndBoundedFallback`
+    in `adapter/instance_test.go` exercise graceful completion and timeout fallback.
+  - `scripts/ci/check-coverage`: enforces ≥ 80% pure Go unit coverage per package.
   - `tests/repo_layout_test.py`, `tests/auth_glob_parity_test.py`,
     `tests/docs_anchor_test.py`, `tests/docs_claims_test.py`,
     `tests/docs_refs_test.py`
@@ -44,7 +62,7 @@ in [docs/adr/README.md](adr/README.md).
 | 10 | Single process liveness probe (`util/proc.Probe` returning `Alive`, `Gone`, or `Unknown`). | `TestLivenessProbeSingleOwner`, `TestProbeTellsTheThreeAnswersApart` | done |
 | 11 | Strict profile conf syntax owned by `profile.ParseConf` and shared by `profile`, `ctxwindow`, and `rc`. | `TestReadConfUsesTheLaunchSyntax`, `TestSnapshotRefusesWhatTheLaunchRefuses`, `TestARemovedKeyMayRepeatButALiveKeyMayNot` | done |
 | 12 | Remote Control launcher and edge routing consolidated into native Go (`rc/`, `agentproxy/edgeroute.go`); Python launcher retired ([ADR 0004](adr/0004-native-go-rc-boundary.md)). | `TestEdgeNameMakesEveryRouteAUniqueFileNamePart`, `TestSafePartCleansEveryTokenToOneFileNamePart`, `TestStartTagNamesAnUnreadableStartUnknown`, `TestRouteEdgeAnswersOnlyForTheRouteThatWroteIt`, `TestSwitchEdgeCountsOnlyEdgesThatServe`, `TestRCProcStartedSaysWhetherItKnows`, `TestRuntimeBoundariesConfig` | done |
-| 13 | Single gateway daemon lifecycle hardened (zero-lease auto-daemon exit, atomic drain handover, bind-before-drain `serve`, lock-FD inheritance, `ReadHeaderTimeout`, bounded `Shutdown`, no library `os.Exit`) ([ADR 0002](adr/0002-single-daemon-leases-and-handover.md)). | `TestHTTPServersSetReadHeaderTimeout`, `TestNoLibraryOsExit`, daemon `-race` suite in `make gate` | done |
+| 13 | Single gateway daemon lifecycle hardened (zero-lease auto-daemon exit, atomic drain handover, bind-before-drain `serve`, lock-FD inheritance, `ReadHeaderTimeout`, bounded `Shutdown`, no library `os.Exit`) ([ADR 0002](adr/0002-single-daemon-leases-and-handover.md)). | `TestHTTPServersSetReadHeaderTimeout`, `TestNoLibraryOsExit`, dedicated `make test-go-race` check | done |
 
 ## Open task pool
 

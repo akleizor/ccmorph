@@ -17,9 +17,6 @@ import (
 func BenchmarkRecordTranscript(b *testing.B) {
 	for _, form := range []string{"folders", "archives"} {
 		b.Run(form, func(b *testing.B) {
-			settle := paths.ArchiveSettle
-			paths.ArchiveSettle = 0 // a fixture written now is settled for the benchmark
-			b.Cleanup(func() { paths.ArchiveSettle = settle })
 
 			t := &testing.T{}
 			dir := b.TempDir()
@@ -39,6 +36,9 @@ func BenchmarkRecordTranscript(b *testing.B) {
 						b.Fatal(err)
 					}
 					if err := writeUsageArchiveWithPrevious(d+".jsonl", rows, nil); err != nil {
+						b.Fatal(err)
+					}
+					if _, err := paths.ReadUsageArchiveObservedAfter(d+".jsonl", nil, 0); err != nil {
 						b.Fatal(err)
 					}
 				} else {
@@ -68,7 +68,7 @@ func BenchmarkRecordTranscript(b *testing.B) {
 				}
 				return p
 			}
-			pass(-1) // settle the archives in the memo outside the timed region
+			pass(-1) // warm the usage path outside the timed region
 			b.ResetTimer()
 			for n := 0; n < b.N; n++ {
 				b.StopTimer()

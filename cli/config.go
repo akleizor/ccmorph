@@ -60,7 +60,7 @@ func resolveSettingProfile(l *runtimeEnv, verb string, args []string) (string, [
 	}
 	if (shorthand || jsonFirst) && name == "" {
 		// One saved profile is the choice the picker would make; more ask it.
-		if names := l.confNames(); len(names) == 1 {
+		if names := l.profiles.confNames(); len(names) == 1 {
 			name = names[0]
 		}
 	}
@@ -150,7 +150,7 @@ func applySetting(l *runtimeEnv, verb, name, key string, args []string) int {
 }
 
 func getProfileDetails(l *runtimeEnv, name, key string) int {
-	f, ok := l.readRaw(name)
+	f, ok := l.profiles.readRaw(name)
 	if !ok {
 		return 1
 	}
@@ -176,8 +176,8 @@ func printProfileJSON(l *runtimeEnv, name string, f map[string]string) {
 		out["provider"] = f["provider"]
 		out["bridge"] = bridge.BridgeDriverForIn(l.dir, f["provider"]).DisplayBinary()
 	}
-	out["model"], _ = l.configStoreQ("get", name, "model")
-	out["effort"], _ = l.configStoreQ("get", name, "effort")
+	out["model"], _ = l.profiles.configStoreQ("get", name, "model")
+	out["effort"], _ = l.profiles.configStoreQ("get", name, "effort")
 	if b := strings.TrimSpace(f["monthly_budget_usd"]); b != "" {
 		out["monthly_budget_usd"] = b
 	}
@@ -191,7 +191,7 @@ func printProfileJSON(l *runtimeEnv, name string, f map[string]string) {
 	for _, tier := range modelid.TierWords {
 		if m, ok := resolveTier(tier,
 			func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
-			func(tier string) (string, bool) { return l.tierAlias(name, tier) }); ok {
+			func(tier string) (string, bool) { return l.profiles.tierAlias(name, tier) }); ok {
 			tiers[tier] = m
 		}
 		if m := strings.TrimSpace(f["env."+modelid.TierEnvKey(tier)]); m != "" {
@@ -217,10 +217,10 @@ func getProfileSetting(l *runtimeEnv, name, key string, args []string) int {
 	}
 	// The one conf validator every reader shares: a profile `list` would
 	// skip must not answer confidently here (GH-839).
-	if _, ok := l.readRaw(name); !ok {
+	if _, ok := l.profiles.readRaw(name); !ok {
 		return 1
 	}
-	out, rc := l.configStore("get", name, key)
+	out, rc := l.profiles.configStore("get", name, key)
 	if rc != 0 {
 		return rc
 	}
@@ -232,7 +232,7 @@ func getProfileSetting(l *runtimeEnv, name, key string, args []string) int {
 		switch key {
 		case "model":
 			typ, base := "", ""
-			if f, ok := l.readQuiet(name); ok {
+			if f, ok := l.profiles.readQuiet(name); ok {
 				typ, base = f["type"], f["base_url"]
 			}
 			say(name + ": no model saved — " + ui.UnsavedModelWords(ops.Maskable(typ, base)))
@@ -272,7 +272,7 @@ func setProfileSetting(l *runtimeEnv, name, key string, args []string) int {
 			return 1
 		}
 	}
-	set := l.storeArgs("set", name, "")
+	set := l.profiles.storeArgs("set", name, "")
 	switch key {
 	case "model":
 		set.Change = store.StoreChange{Model: value}
@@ -285,7 +285,7 @@ func setProfileSetting(l *runtimeEnv, name, key string, args []string) int {
 		}
 		set.Change = store.StoreChange{MonthlyBudget: &b}
 	}
-	if _, rc := l.runStore(set, os.Stderr); rc != 0 {
+	if _, rc := l.profiles.runStore(set, os.Stderr); rc != 0 {
 		return 1
 	}
 	printSettingSaved(l, name, key, value, unchecked, clearBudget)
@@ -296,7 +296,7 @@ func validateSettingSave(l *runtimeEnv, name, key, value string, clearBudget boo
 	// A set is judged on the conf it will leave behind: overwriting the one
 	// value the file refuses is the repair, and every other refusal still
 	// stands (GH-839).
-	if _, err := l.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) }); err != nil {
+	if _, err := l.profiles.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) }); err != nil {
 		repairable := (key == "effort" && slices.Contains(profile.Efforts, value)) || key == "monthly_budget_usd"
 		if !repairable {
 			l.err(err.Error())
@@ -322,7 +322,7 @@ func checkSettingModel(l *runtimeEnv, name, value string) (unchecked string, ok 
 	// but says it went unchecked, the way the add says a key it could not ask
 	// about was not checked (gh728). The model already saved is not judged
 	// again: keeping it changes nothing (#279).
-	if f, ok := l.read(name); ok && value != l.accountModel(name) && f["type"] == "apikey" && !util.NativeBase(f["base_url"]) && strings.TrimSpace(f["api_key"]) != "" {
+	if f, ok := l.profiles.read(name); ok && value != l.profiles.accountModel(name) && f["type"] == "apikey" && !util.NativeBase(f["base_url"]) && strings.TrimSpace(f["api_key"]) != "" {
 		listing, status, answered := ops.ListingReply(f["base_url"], f["api_key"])
 		shown := profile.RedactURL(f["base_url"])
 		switch {
@@ -403,11 +403,11 @@ func (flow *configFlow) config(args []string) int {
 	defer release()
 	// The conf's one validator runs before any store read: a profile `list`
 	// would skip must not answer from the store with a different fault (GH-839).
-	f, ok := flow.env.readRaw(name)
+	f, ok := flow.env.profiles.readRaw(name)
 	if !ok {
 		return 1
 	}
-	snapshot, rc := flow.env.configStore("snapshot", name, "")
+	snapshot, rc := flow.env.profiles.configStore("snapshot", name, "")
 	if rc != 0 {
 		return 1
 	}
@@ -416,11 +416,11 @@ func (flow *configFlow) config(args []string) int {
 	if connection.credential == "" {
 		connection.credential = f["token"]
 	}
-	model, rc := flow.env.configStore("get", name, "model")
+	model, rc := flow.env.profiles.configStore("get", name, "model")
 	if rc != 0 {
 		return 1
 	}
-	effort, rc := flow.env.configStore("get", name, "effort")
+	effort, rc := flow.env.profiles.configStore("get", name, "effort")
 	if rc != 0 {
 		return 1
 	}
@@ -461,13 +461,13 @@ func saveProfileConfig(l *runtimeEnv, name, typ, model, effort, snapshot string,
 		say("Credential: hidden")
 	}
 	say("Model: " + ui.ValueOrUnsaved(model, "model", ops.Maskable(typ, endpoint)) + " · Effort: " + ui.ValueOrUnsaved(effort, "effort", ops.Maskable(typ, endpoint)))
-	save := l.storeArgs("configure", name, "")
+	save := l.profiles.storeArgs("configure", name, "")
 	change := store.StoreChange{Effort: effort, Snapshot: snapshot, Type: typ, Endpoint: endpoint, Credential: credential, KeepCredential: !connection.credentialChanged}
 	if !modelKept {
 		change.Model = model
 	}
 	save.Change = change
-	if _, rc := l.runStore(save, os.Stderr); rc != 0 {
+	if _, rc := l.profiles.runStore(save, os.Stderr); rc != 0 {
 		return 1
 	}
 	fmt.Println("Saved " + name + " (new sessions)")

@@ -185,7 +185,7 @@ func remoteControlRequestedTiers(l *runtimeEnv, name string, f, overrides map[st
 	for _, tier := range modelid.TierWords {
 		if m, ok := resolveTier(tier,
 			func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
-			func(t string) (string, bool) { return l.tierAlias(name, t) }); ok &&
+			func(t string) (string, bool) { return l.profiles.tierAlias(name, t) }); ok &&
 			!strings.HasPrefix(strings.ToLower(m), "claude-"+tier) {
 			want[tier] = m
 		}

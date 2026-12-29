@@ -25,18 +25,18 @@ func LiveLockPath(profiles, name string) string {
 // LockWait bounds every lock the launch path takes: a holder stuck on a
 // stalled volume defers the work to the next launch instead of hanging the
 // session, which INTENT promise 8 forbids (#185). Tests shorten it directly.
-var LockWait = 2 * time.Second
+const LockWait = 2 * time.Second
 
 // FlockWithin takes how on f, retrying without blocking until LockWait
 // expires; false means someone else holds the lock past the wait and the
 // caller must go on without it.
-func FlockWithin(f *os.File, how int) bool { return flockWaiting(f, how, nil) }
+func FlockWithin(f *os.File, how int) bool { return flockWaiting(f, how, LockWait, nil, syscall.Flock) }
 
 // TryUpgradeLive attempts to upgrade an already-shared live lock without
 // waiting for other sessions to end. On failure, restored reports whether
 // the shared lock was retaken: a failed conversion can drop it on Linux.
 func TryUpgradeLive(f *os.File) (upgraded, restored bool) {
-	if flockRetry(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+	if flockRetry(syscall.Flock, int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
 		return true, false
 	}
 	return false, FlockWithin(f, syscall.LOCK_SH)
@@ -44,10 +44,10 @@ func TryUpgradeLive(f *os.File) (upgraded, restored bool) {
 
 // flockWaiting is FlockWithin calling waiting, when set, once after the first
 // try finds the lock held.
-func flockWaiting(f *os.File, how int, waiting func()) bool {
-	deadline := time.Now().Add(LockWait)
+func flockWaiting(f *os.File, how int, wait time.Duration, waiting func(), flock func(int, int) error) bool {
+	deadline := time.Now().Add(wait)
 	for first := true; ; first = false {
-		if flockRetry(int(f.Fd()), how|syscall.LOCK_NB) == nil {
+		if flockRetry(flock, int(f.Fd()), how|syscall.LOCK_NB) == nil {
 			return true
 		}
 		if first && waiting != nil {
@@ -60,14 +60,11 @@ func flockWaiting(f *os.File, how int, waiting func()) bool {
 	}
 }
 
-// flockSyscall is syscall.Flock; tests swap it to inject an interrupted call.
-var flockSyscall = syscall.Flock
-
 // flockRetry takes how on fd, retrying when the kernel interrupts the call.
 // An interruption is asynchronous preemption, not an answer about the lock.
-func flockRetry(fd, how int) error {
+func flockRetry(flock func(int, int) error, fd, how int) error {
 	for {
-		err := flockSyscall(fd, how)
+		err := flock(fd, how)
 		if !errors.Is(err, syscall.EINTR) {
 			return err
 		}
@@ -126,6 +123,11 @@ func IsLinkErr(err error) bool {
 // flock. The errors are ErrLiveIsLink, ErrLiveHeld, ErrLiveReplaced, or the
 // failure to make or open the file.
 func TakeLive(path string, how int, waiting, afterOpen func()) (*os.File, error) {
+	return TakeLiveWithin(path, how, LockWait, waiting, afterOpen)
+}
+
+// TakeLiveWithin takes a live lock with the caller's contention wait budget.
+func TakeLiveWithin(path string, how int, wait time.Duration, waiting, afterOpen func()) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
@@ -140,7 +142,7 @@ func TakeLive(path string, how int, waiting, afterOpen func()) (*os.File, error)
 		if afterOpen != nil {
 			afterOpen()
 		}
-		if !flockWaiting(f, how, waiting) {
+		if !flockWaiting(f, how, wait, waiting, syscall.Flock) {
 			f.Close()
 			return nil, ErrLiveHeld
 		}

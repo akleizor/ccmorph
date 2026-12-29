@@ -3,6 +3,8 @@ package gatewayd
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -16,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 )
 
@@ -35,13 +39,10 @@ func TestServeEndToEndAndConfReload(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	oldAnthropic := AnthropicURL
 	upURL, err := url.Parse(upstream.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	AnthropicURL = upURL
-	defer func() { AnthropicURL = oldAnthropic }()
 
 	confPath := filepath.Join(state, "tokprof.conf")
 	writeConf := func(tok string) {
@@ -59,7 +60,7 @@ func TestServeEndToEndAndConfReload(t *testing.T) {
 	stopCh := make(chan struct{})
 	done := make(chan int, 1)
 	go func() {
-		done <- ServeIO(state, profiles, filepath.Join(t.TempDir(), "ccmorph-core"), []string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
+		done <- serveIO(ServerConfig{StateDir: state, ProfileDirs: profiles, Core: filepath.Join(t.TempDir(), "ccmorph-core"), AnthropicBase: upURL}, []string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
 		pw.Close()
 	}()
 
@@ -129,28 +130,21 @@ func TestServePortTakenLeavesExistingDaemonAlive(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	oldAnthropic := AnthropicURL
 	upURL, err := url.Parse(upstream.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	AnthropicURL = upURL
-	defer func() { AnthropicURL = oldAnthropic }()
 
 	if err := os.WriteFile(filepath.Join(state, "tokprof.conf"), []byte("type=token\ntoken=tok-live\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-
-	oldCoreID := daemonCoreID
-	t.Cleanup(func() { daemonCoreID = oldCoreID })
-	daemonCoreID = func() string { return "0.6.72|1000|aaaa1111" }
 
 	pr1, pw1 := io.Pipe()
 	var stderr1 bytes.Buffer
 	stopCh1 := make(chan struct{})
 	done1 := make(chan int, 1)
 	go func() {
-		done1 <- ServeIO(state, profiles, filepath.Join(t.TempDir(), "ccmorph-core"), []string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw1, &stderr1, stopCh1)
+		done1 <- serveIO(ServerConfig{StateDir: state, ProfileDirs: profiles, Core: filepath.Join(t.TempDir(), "ccmorph-core"), AnthropicBase: upURL, coreID: "0.6.72|1000|aaaa1111"}, []string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw1, &stderr1, stopCh1)
 		pw1.Close()
 	}()
 	defer func() {
@@ -176,9 +170,8 @@ func TestServePortTakenLeavesExistingDaemonAlive(t *testing.T) {
 		t.Fatalf("unexpected first daemon health: %+v", h1)
 	}
 
-	daemonCoreID = func() string { return "0.6.73|2000|bbbb2222" }
 	var stdout2, stderr2 bytes.Buffer
-	rc2 := ServeIO(state, profiles, filepath.Join(t.TempDir(), "ccmorph-core"), []string{"--listen", addr, "--token-file", tokFile}, &stdout2, &stderr2, nil)
+	rc2 := serveIO(ServerConfig{StateDir: state, ProfileDirs: profiles, Core: filepath.Join(t.TempDir(), "ccmorph-core"), coreID: "0.6.73|2000|bbbb2222"}, []string{"--listen", addr, "--token-file", tokFile}, &stdout2, &stderr2, nil)
 	if rc2 == 0 {
 		t.Fatalf("expected second ServeIO on taken port %s to fail, got rc=0", addr)
 	}
@@ -312,5 +305,110 @@ func TestServeArgValidationAndParentWatch(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("ServeIO did not exit after parent PID disappeared")
+	}
+}
+
+// Replacing a provider profile while its SSE response is open must not drop
+// the old bridge's real process-shared hold. Wait for the HTTP handler's
+// release callback, rather than guessing when the stream finished.
+func TestProviderStreamKeepsBridgeThroughConfReload(t *testing.T) {
+	state, bin := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(state, "auth", "prov"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeGatewayConf(t, state, "prov", "type=provider\nprovider=antigravity\n")
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != "bridge-key" {
+			t.Error("provider request did not use its bridge key")
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: message_start\ndata: {}\n\n")
+		w.(http.Flusher).Flush()
+		close(started)
+		select {
+		case <-finish:
+			fmt.Fprint(w, "event: message_stop\ndata: {}\n\n")
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	_, port, err := net.SplitHostPort(upstream.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	core := filepath.Join(bin, "ccmorph-core")
+	script := fmt.Sprintf("#!/bin/sh\n[ \"$2\" = bridge-start ] || exit 1\nprintf 'PID=%%s\\nPORT=%%s\\nKEY=bridge-key\\nTMPDIR=%%s\\n' %d %s '%s'\n", os.Getpid(), port, tmp)
+	if err := os.WriteFile(core, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "cliproxyapi"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+	ds := NewServer(ServerConfig{StateDir: state, Core: core})
+	t.Cleanup(ds.Close)
+	released := make(chan struct{})
+	gw, err := agentproxy.StartGateway(agentproxy.GatewayOptions{
+		AllowUnauthenticated: true,
+		Resolve: func(p agentproxy.Pick) (agentproxy.Target, error) {
+			target, err := ds.resolveTarget(p)
+			if err == nil {
+				release := target.Release
+				target.Release = func() { release(); close(released) }
+			}
+			return target, err
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = gw.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), daemonShutdownTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+gw.Addr()+"/p/prov/v1/messages", strings.NewReader(`{"model":"example","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("provider response: %s", resp.Status)
+	}
+	<-started
+	if bridge.BridgeHoldersFree(tmp) {
+		t.Fatal("stream started without holding the provider bridge")
+	}
+
+	writeGatewayConf(t, state, "prov", "type=token\ntoken=replacement-token\n")
+	next, err := ds.resolveTarget(agentproxy.Pick{Word: "prov"})
+	if err != nil || next.OAuth != "replacement-token" {
+		t.Fatalf("reload did not resolve new profile: %v", err)
+	}
+	next.Release()
+	if bridge.BridgeHoldersFree(tmp) {
+		t.Fatal("conf reload released the old bridge during the stream")
+	}
+	ds.Close()
+	if bridge.BridgeHoldersFree(tmp) {
+		t.Fatal("server close released the old bridge during the stream")
+	}
+	close(finish)
+	if body, err := io.ReadAll(resp.Body); err != nil || !bytes.Contains(body, []byte("event: message_stop")) {
+		t.Fatalf("stream did not finish: %q, %v", body, err)
+	}
+	select {
+	case <-released:
+	case <-ctx.Done():
+		t.Fatal("stream completed without releasing its target")
+	}
+	if !bridge.BridgeHoldersFree(tmp) {
+		t.Fatal("stream finished but the old bridge is still held")
 	}
 }

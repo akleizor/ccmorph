@@ -166,30 +166,30 @@ func (l *launchController) routeEnv(args []string) int {
 		fmt.Fprintln(os.Stderr, "ccmorph: unknown profile '"+name+"'")
 		return 1
 	}
-	f, ok := l.env.read(name)
+	f, ok := l.env.profiles.read(name)
 	if !ok {
 		return 1
 	}
 	if f["type"] != "provider" {
 		return l.envVerb(args)
 	}
-	if !l.session.providerStart(name) {
+	if !l.session.routes.providerStart(name) {
 		return 1
 	}
-	holder, held := l.session.routeHold(filepath.Join(l.env.dir, "auth"), name)
+	holder, held := l.session.routes.routeHold(filepath.Join(l.env.dir, "auth"), name)
 	if !held {
-		l.session.providerStop()
+		l.session.routes.providerStop()
 		l.env.err("could not keep a hold on the bridge for '" + name + "'; the route was not started — try again")
 		return 1
 	}
 	if l.envVerb(args) != 0 {
 		util.EndRouteHold(holder, bridge.BridgeFiles(filepath.Join(l.env.dir, "auth"), name)[2])
-		l.session.providerStop()
+		l.session.routes.providerStop()
 		return 1
 	}
-	fmt.Println("ANTHROPIC_BASE_URL=http://127.0.0.1:" + l.session.provider.port)
-	fmt.Println("ANTHROPIC_API_KEY=" + l.session.provider.key)
-	fmt.Println("CCMORPH_ROUTE_HANDLE=provider|" + l.session.provider.pid + "|" + l.session.provider.td + "|" + l.session.provider.auth + "|" + holder)
+	fmt.Println("ANTHROPIC_BASE_URL=http://127.0.0.1:" + l.session.routes.provider.port)
+	fmt.Println("ANTHROPIC_API_KEY=" + l.session.routes.provider.key)
+	fmt.Println("CCMORPH_ROUTE_HANDLE=provider|" + l.session.routes.provider.pid + "|" + l.session.routes.provider.td + "|" + l.session.routes.provider.auth + "|" + holder)
 	return 0
 }
 
@@ -208,8 +208,8 @@ func (l *launchController) routeStop(args []string) int {
 	if !ordjson.IsDigits(parts[1]) {
 		return 1
 	}
-	l.session.provider.pid, l.session.provider.td, l.session.provider.auth, l.session.provider.holder = parts[1], parts[2], parts[3], parts[4]
-	l.session.providerStop()
+	l.session.routes.provider.pid, l.session.routes.provider.td, l.session.routes.provider.auth, l.session.routes.provider.holder = parts[1], parts[2], parts[3], parts[4]
+	l.session.routes.providerStop()
 	return 0
 }
 

@@ -38,17 +38,17 @@ func authKey(env []string) string {
 func listingKey(base, key string) string { return base + "\x1f" + key }
 
 // listed is the listing this pass already holds for (base, key); "" when none. It sends no request.
-func (flow *sessionState) listed(base, key string) string {
-	return flow.run.listings[listingKey(base, key)]
+func (flow *adapterSession) listed(base, key string) string {
+	return flow.adapter.listings[listingKey(base, key)]
 }
 
 // listing is _ccm_models_listing: one /v1/models answer per (base, key) per run.
-func (flow *sessionState) listing(base, key string) (string, bool) {
+func (flow *adapterSession) listing(base, key string) (string, bool) {
 	if base == "" || key == "" {
 		return "", false
 	}
 	mk := listingKey(base, key)
-	if v, ok := flow.run.listings[mk]; ok && v != "" {
+	if v, ok := flow.adapter.listings[mk]; ok && v != "" {
 		return v, true
 	}
 	v, ok := ops.LaunchListing(base, key, 8)
@@ -60,18 +60,18 @@ func (flow *sessionState) listing(base, key string) (string, bool) {
 	return v, true
 }
 
-func (flow *sessionState) rememberListing(base, key, body string) {
-	if flow.run.listings == nil {
-		flow.run.listings = make(map[string]string)
+func (flow *adapterSession) rememberListing(base, key, body string) {
+	if flow.adapter.listings == nil {
+		flow.adapter.listings = make(map[string]string)
 	}
-	flow.run.listings[listingKey(base, key)] = body
+	flow.adapter.listings[listingKey(base, key)] = body
 }
 
 // forgetListing drops the memoized listing for (base, key). A 200 that is not a
 // listing is no answer, so a retry must reach the gateway again instead of
 // re-reading the malformed body the first ask stored (#747).
-func (flow *sessionState) forgetListing(base, key string) {
-	delete(flow.run.listings, listingKey(base, key))
+func (flow *adapterSession) forgetListing(base, key string) {
+	delete(flow.adapter.listings, listingKey(base, key))
 }
 
 // pickerOutcome is one project-picker pass as the launch reads it: done, refused
@@ -103,7 +103,7 @@ const (
 // gateway again: a route that answered wrongly once and then serves a listing
 // recovers in the window, and one that never serves walks the same path as
 // silence to the gateway class (#747).
-func (flow *sessionState) awaitListing(name, base, key string) bool {
+func (flow *adapterSession) awaitListing(name, base, key string) bool {
 	tty := isTTY(2)
 	shown := false
 	defer func() {
@@ -140,7 +140,7 @@ func (flow *sessionState) projectPicker(name, base, key, own, tag, launch string
 	if base == "" || key == "" {
 		return pickerDone
 	}
-	body, _ := flow.listing(base, key)
+	body, _ := flow.routes.listing(base, key)
 	if tag == "" {
 		tag = "Gateway"
 	}
@@ -178,7 +178,7 @@ func (flow *sessionState) profileEnvironment(name string, notice func(string)) (
 	if !flow.setupDir(name, typ, liveRefuse) {
 		return nil, false
 	}
-	if flow.adapter.ticket == nil {
+	if flow.routes.adapter.ticket == nil {
 		prelaunch(flow.env, name)
 	}
 	return env, true
@@ -356,7 +356,7 @@ func foldSettings(flow *runtimeEnv, name string) bool {
 	}
 	// The fold writes the profile layer the store reads, so the memoized reads
 	// read it again (#478).
-	flow.cache.storeReads = nil
+	flow.profiles.cache.storeReads = nil
 	err = settingscompose.Fold(dir, flow.canonical(), profile.SetOf(flow.env.mapping), store.LiveFile(flow.profileDirs, name), nil)
 	if err != nil {
 		// A fold that cannot take the profile's live lock is skipped, never a

@@ -242,11 +242,11 @@ func (flow *addWizard) addAPIKey(name string) int {
 			conf += line + "\n"
 		}
 	}
-	if flow.env.writeConf(name, conf) != nil {
+	if flow.env.profiles.writeConf(name, conf) != nil {
 		flow.env.err("could not save profile '" + name + "'")
 		return 1
 	}
-	if _, ok := flow.env.read(name); !ok || !setupProfileDir(flow.env, name, "apikey", liveNote) {
+	if _, ok := flow.env.profiles.read(name); !ok || !setupProfileDir(flow.env, name, "apikey", liveNote) {
 		flow.rollback(name)
 		return 1
 	}
@@ -260,8 +260,8 @@ func (flow *addWizard) addAPIKey(name string) int {
 	if isDarwin() {
 		_ = store.KeychainMigrateProfile(flow.env.conf(name), name)
 	}
-	delete(flow.env.cache.confReads, name)
-	delete(flow.env.cache.storeReads, name)
+	delete(flow.env.profiles.cache.confReads, name)
+	delete(flow.env.profiles.cache.storeReads, name)
 	printAddedAPIKey(flow.env, name, url)
 	approveAddedAPIKey(flow.env, name, key)
 	return 0

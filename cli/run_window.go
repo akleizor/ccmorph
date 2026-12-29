@@ -27,8 +27,8 @@ func migrateCredentials(flow *runtimeEnv, confs []string) {
 				if err := store.KeychainMigrate(flow.dir); err != nil {
 					fmt.Fprintln(os.Stderr, err)
 				}
-				flow.cache.storeReads = nil
-				flow.cache.confReads = nil
+				flow.profiles.cache.storeReads = nil
+				flow.profiles.cache.confReads = nil
 				return
 			}
 		}
@@ -82,7 +82,7 @@ func launchWindow(flow *runtimeEnv, name, model string, withModelWindows bool) (
 	return res.fields, res.modelWindows
 }
 
-func (flow *runtimeEnv) tierAlias(name, tier string) (string, bool) {
+func (flow *profileStore) tierAlias(name, tier string) (string, bool) {
 	v, rc := flow.configStore("get", name, "env."+modelid.TierEnvKey(tier))
 	return v, rc == 0 && v != ""
 }

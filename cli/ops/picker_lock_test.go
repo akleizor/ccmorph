@@ -172,8 +172,6 @@ func TestProjectPickerUnderALiveSessionStillWritesItsOwnKeys(t *testing.T) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
 		t.Fatal(err)
 	}
-	restore := setLockWait(0)
-	defer restore()
 	var errw bytes.Buffer
 	if got := ProjectPicker(in, &errw); got != PickerDone || errw.Len() != 0 {
 		t.Fatalf("picker %d (%s): an open session must not stop the launch", got, errw.String())

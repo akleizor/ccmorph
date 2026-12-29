@@ -8,10 +8,15 @@ import (
 )
 
 func TestRCVerbsKeepOnlyProcStarted(t *testing.T) {
-	if RCVerbs["rc-proc-started"] == nil {
+	verbs := RCVerbs()
+	if verbs["rc-proc-started"] == nil {
 		t.Error("RCVerbs must register rc-proc-started")
 	}
-	for verb := range RCVerbs {
+	delete(verbs, "rc-proc-started")
+	if RCVerbs()["rc-proc-started"] == nil {
+		t.Fatal("mutating a returned map changed the next registration")
+	}
+	for verb := range RCVerbs() {
 		if verb != "rc-proc-started" {
 			t.Errorf("RCVerbs registers retired verb %q", verb)
 		}
@@ -22,7 +27,7 @@ func TestRCVerbsKeepOnlyProcStarted(t *testing.T) {
 // "no start I can name", the one answer its caller expects when ProcStarted
 // cannot read a process start.
 func TestRCProcStartedSaysWhetherItKnows(t *testing.T) {
-	verb := RCVerbs["rc-proc-started"]
+	verb := RCVerbs()["rc-proc-started"]
 	if verb == nil {
 		t.Fatal("RCVerbs has no rc-proc-started")
 	}

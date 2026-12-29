@@ -74,7 +74,7 @@ func listModels(l *runtimeEnv, name, mode string) int {
 	// same lifetime check gives a route.
 	var listing string
 	var ok bool
-	if f, read := l.readQuiet(name); read && f["type"] == "provider" {
+	if f, read := l.profiles.readQuiet(name); read && f["type"] == "provider" {
 		session := newSessionState(l)
 		if !session.providerStart(name) {
 			return 1
@@ -121,7 +121,7 @@ func printNonEmpty(s string) {
 // The command its advice names is listingAdvice's — the one policy for which
 // command answers what a route carries (#562).
 func (flow *contextProjector) noModelList(name string) bool {
-	f, ok := flow.env.readQuiet(name)
+	f, ok := flow.env.profiles.readQuiet(name)
 	if !ok || (f["type"] != "sub" && f["type"] != "token") {
 		return false
 	}
@@ -133,7 +133,7 @@ func (flow *contextProjector) noModelList(name string) bool {
 // modelsJSON is _ccm_gw_models_json. preview is an unsaved base and key that
 // configure is trying: never the old endpoint with the new credential.
 func (flow *contextProjector) modelsJSON(name string, preview ...string) (string, bool) {
-	f, ok := flow.env.read(name)
+	f, ok := flow.env.profiles.read(name)
 	if !ok {
 		return "", false
 	}

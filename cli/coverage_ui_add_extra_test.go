@@ -25,7 +25,7 @@ func extraLauncher(t *testing.T) *launcher {
 	t.Setenv("TMPDIR", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
 	t.Cleanup(func() {
-		for _, name := range l.runtimeEnv().confNames() {
+		for _, name := range l.runtimeEnv().profiles.confNames() {
 			store.ReleaseLive(l.profileDirs, name)
 		}
 	})

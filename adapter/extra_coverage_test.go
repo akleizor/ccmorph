@@ -6,7 +6,6 @@ import (
 	"os"
 	"syscall"
 	"testing"
-	"time"
 )
 
 func TestPortReservationAndTokenHelpers(t *testing.T) {
@@ -48,15 +47,8 @@ func TestPortReservationAndTokenHelpers(t *testing.T) {
 	}
 }
 
-func TestProbeTimeoutAndErrorHelpers(t *testing.T) {
-	// Not parallel: mutates package probe timeout.
-	prev := probeTimeout
-	defer func() { probeTimeout = prev }()
-
-	SetProbeTimeout(2 * time.Second)
-	if probeTimeout != 2*time.Second {
-		t.Fatalf("probeTimeout = %v, want 2s", probeTimeout)
-	}
+func TestTruthy(t *testing.T) {
+	t.Parallel()
 
 	if !truthy(true) || !truthy("1") || !truthy(float64(1)) || !truthy([]any{"x"}) || !truthy(map[string]any{"a": 1}) {
 		t.Fatal("truthy expected true")

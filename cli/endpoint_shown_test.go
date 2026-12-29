@@ -59,7 +59,7 @@ func TestNoRendererPrintsAPasswordInTheEndpoint(t *testing.T) {
 		}
 	})
 	t.Run("profile menu", func(t *testing.T) {
-		rows := strings.Join(l.verbs().profileRows(l.verbs().active(), nil, nil), "\n")
+		rows := strings.Join(l.verbs().profileRows(l.verbs().profiles.active(), nil, nil), "\n")
 		if strings.Contains(rows, pwCanary) {
 			t.Errorf("the profile menu printed the endpoint password: %q", rows)
 		}
@@ -67,7 +67,7 @@ func TestNoRendererPrintsAPasswordInTheEndpoint(t *testing.T) {
 			t.Errorf("the profile menu did not name the endpoint it masks: %q", rows)
 		}
 		esc := storeTestLauncher(t, "esc", escConf(), `{"env":{}}`)
-		erows := strings.Join(esc.verbs().profileRows(esc.verbs().active(), nil, nil), "\n")
+		erows := strings.Join(esc.verbs().profileRows(esc.verbs().profiles.active(), nil, nil), "\n")
 		if strings.Contains(erows, pwCanary) || !strings.Contains(erows, escShown) {
 			t.Errorf("the profile menu leaked or rewrote the masked endpoint: %q", erows)
 		}
@@ -200,7 +200,7 @@ func TestRenderersNameTheEndpointAsSpelled(t *testing.T) {
 			if rc != 0 || strings.Contains(out, pwCanary) || !strings.Contains(out, c.shown) {
 				t.Errorf("list: rc %d, want %q and no password: %q", rc, c.shown, out)
 			}
-			rows := strings.Join(l.verbs().profileRows(l.verbs().active(), nil, nil), "\n")
+			rows := strings.Join(l.verbs().profileRows(l.verbs().profiles.active(), nil, nil), "\n")
 			if strings.Contains(rows, pwCanary) || !strings.Contains(rows, c.shown) {
 				t.Errorf("profile menu: want %q and no password: %q", c.shown, rows)
 			}
@@ -259,7 +259,7 @@ func TestRenderersNameTheEndpointAsSpelledWithDefaults(t *testing.T) {
 	if rc != 0 || !strings.Contains(out, want) {
 		t.Errorf("list: rc %d, want %q: %q", rc, want, out)
 	}
-	rows := strings.Join(l.verbs().profileRows(l.verbs().active(), nil, nil), "\n")
+	rows := strings.Join(l.verbs().profileRows(l.verbs().profiles.active(), nil, nil), "\n")
 	if !strings.Contains(rows, want) {
 		t.Errorf("profile menu: want %q: %q", want, rows)
 	}

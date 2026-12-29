@@ -44,18 +44,18 @@ func (flow *doctorRunner) check(args []string) int {
 	var r adapter.CheckResult
 	switch typ {
 	case "apikey":
-		routes := adapter.Routes
+		routes := adapter.Routes()
 		if d := adapter.CachedRoute(base, flow.env.profileDirs, wire); d != "" {
 			routes = []string{d}
 		}
-		r = adapter.Check(base, get("ANTHROPIC_API_KEY"), wire, get("CCMORPH_UPSTREAM_PROXY"), false, routes)
+		r = adapter.Check(base, get("ANTHROPIC_API_KEY"), wire, get("CCMORPH_UPSTREAM_PROXY"), false, routes, 0)
 	case "token":
-		r = adapter.Check(base, get("CLAUDE_CODE_OAUTH_TOKEN"), wire, "", true, anthropic)
+		r = adapter.Check(base, get("CLAUDE_CODE_OAUTH_TOKEN"), wire, "", true, anthropic, 0)
 	case "sub":
 		if token, _, err := quota.SubscriptionToken(filepath.Join(flow.env.profileDirs, name)); err != nil {
 			r = adapter.CheckResult{Route: "anthropic", Note: err.Error()}
 		} else {
-			r = adapter.Check(base, token, wire, "", true, anthropic)
+			r = adapter.Check(base, token, wire, "", true, anthropic, 0)
 		}
 	case "provider":
 		// The bridge a session runs on: joined if one is up, else started for
@@ -67,10 +67,8 @@ func (flow *doctorRunner) check(args []string) int {
 			r = adapter.CheckResult{Route: "anthropic", Note: "the provider bridge did not start"}
 		} else {
 			defer session.providerStop()
-			if timeout := bridge.BridgeDriverForConf(flow.env.conf(name)).CheckTimeout; timeout > 0 {
-				adapter.SetProbeTimeout(timeout)
-			}
-			r = adapter.Check("http://127.0.0.1:"+session.provider.port, session.provider.key, wire, "", false, anthropic)
+			timeout := bridge.BridgeDriverForConf(flow.env.conf(name)).CheckTimeout
+			r = adapter.Check("http://127.0.0.1:"+session.provider.port, session.provider.key, wire, "", false, anthropic, timeout)
 		}
 	default:
 		flow.env.err("profile '" + name + "' has type '" + typ + "', which check cannot ask")

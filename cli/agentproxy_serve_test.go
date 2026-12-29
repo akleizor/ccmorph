@@ -56,7 +56,7 @@ func proxyFixture(t *testing.T, confs map[string]string) (*launcher, *agentHop, 
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	l := &launcher{dir: dir, libexec: libexec, profileDirs: filepath.Join(dir, "profiles")}
-	return l, &agentHop{targets: map[string]*target{}}, count
+	return l, &agentHop{}, count
 }
 
 // usersHeld: another open file holds the bridge's users lock.
@@ -83,6 +83,9 @@ func TestAProviderPickJoinsItsBridgeOnceAndLetsGoWithTheSession(t *testing.T) {
 			tg, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1"})
 			if err != nil || tg.Base.String() != "http://127.0.0.1:4242" || tg.Key != "k-bridge" || tg.OAuth != "" {
 				t.Errorf("provider target: %+v %v", tg, err)
+			}
+			if err == nil {
+				tg.Release()
 			}
 		}()
 	}

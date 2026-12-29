@@ -53,7 +53,6 @@ func probeFlock(path string, how int) error {
 }
 
 func TestLiveExclusiveLockSkipsASecondSharedHolder(t *testing.T) {
-	t.Cleanup(setLockWait(time.Second))
 	profiles := filepath.Join(t.TempDir(), "profiles")
 	if _, err := HoldLive(profiles, "p", nil); err != nil {
 		t.Fatal(err)
@@ -202,8 +201,6 @@ func TestStoreFlockCallSitesRetryInterruptedFlock(t *testing.T) {
 			t.Fatalf("HoldLive: %v", why)
 		}
 		t.Cleanup(func() { ReleaseLive(profiles, "p") })
-		restore := setLockWait(0)
-		defer restore()
 		injected := interruptFlock(t, func(fd, how, attempt int) bool {
 			return fd == int(live.Fd()) && how == syscall.LOCK_SH && attempt == 1
 		})

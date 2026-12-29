@@ -38,10 +38,11 @@ func wireRuntime() {
 // (bridge-start and the Remote Control edge verbs). Passing them explicitly to
 // util.MainWithVerbs keeps util generic and avoids global verb mutation.
 func extraUtilVerbs() map[string]util.Verb {
-	extra := make(map[string]util.Verb, len(agentproxy.RCVerbs)+2)
+	rcVerbs := agentproxy.RCVerbs()
+	extra := make(map[string]util.Verb, len(rcVerbs)+2)
 	extra["bridge-start"] = bridge.NewBridgeStartVerb(adapter.GatewayHooks())
 	extra["claude-session"] = ops.ClaudeSessionVerb
-	maps.Copy(extra, agentproxy.RCVerbs)
+	maps.Copy(extra, rcVerbs)
 	return extra
 }
 

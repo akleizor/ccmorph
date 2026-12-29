@@ -172,8 +172,8 @@ func (flow *verbCLI) price(args []string) int {
 }
 
 // confNames is "$_CCMORPH_DIR"/*.conf(N), by name.
-func (flow *runtimeEnv) confNames() []string {
-	confs, _ := filepath.Glob(filepath.Join(paths.GlobQuote(flow.dir), "*.conf"))
+func (flow *profileStore) confNames() []string {
+	confs, _ := filepath.Glob(filepath.Join(paths.GlobQuote(flow.env.dir), "*.conf"))
 	var names []string
 	for _, c := range confs {
 		names = append(names, strings.TrimSuffix(filepath.Base(c), ".conf"))
@@ -186,19 +186,19 @@ func (flow *runtimeEnv) confNames() []string {
 // recognise the skipped conf every listing prints a repair hint for (GH-915):
 // the name reaches a path only after being matched against the scanner's own
 // directory entries, so it can never carry a separator.
-func (flow *runtimeEnv) hasConfName(name string) bool {
+func (flow *profileStore) hasConfName(name string) bool {
 	for _, n := range flow.confNames() {
 		if n == name {
 			// A directory spelled like a conf is not one, exactly as for a
 			// valid name: rm and mv never reach through to it.
-			fi, err := os.Lstat(flow.conf(name))
+			fi, err := os.Lstat(flow.env.conf(name))
 			return err == nil && !fi.IsDir()
 		}
 	}
 	return false
 }
 
-func (flow *runtimeEnv) active() string {
+func (flow *profileStore) active() string {
 	name, ok := flow.readActive()
 	if !ok {
 		return ""
@@ -207,7 +207,7 @@ func (flow *runtimeEnv) active() string {
 }
 
 // accountModel is _ccm_account_model: the profile's saved model, never written.
-func (flow *runtimeEnv) accountModel(name string) string {
+func (flow *profileStore) accountModel(name string) string {
 	v, rc := flow.configStoreQ("get", name, "model")
 	if rc != 0 || strings.ContainsAny(v, "\n\r") {
 		return ""
@@ -217,7 +217,7 @@ func (flow *runtimeEnv) accountModel(name string) string {
 
 // modelSource is the conf's model_source marker; "" when none or unreadable.
 func modelSource(flow *runtimeEnv, name string) string {
-	v, rc := flow.configStoreQ("get", name, "model_source")
+	v, rc := flow.profiles.configStoreQ("get", name, "model_source")
 	if rc != 0 {
 		return ""
 	}
@@ -230,7 +230,7 @@ func (flow *runtimeEnv) modelOrigin(name string) string {
 }
 
 func (flow *runtimeEnv) accountsHint() {
-	if names := flow.confNames(); len(names) > 0 {
+	if names := flow.profiles.confNames(); len(names) > 0 {
 		flow.err("profiles: " + strings.Join(names, " "))
 	}
 }
@@ -238,10 +238,10 @@ func (flow *runtimeEnv) accountsHint() {
 // noProfileMsg is the one answer every verb gives a name with no .conf: the
 // profiles that do exist, or how to make the first.
 func (flow *runtimeEnv) noProfileMsg(name string) string {
-	if twin := flow.caseTwin(name); twin != "" {
+	if twin := flow.profiles.caseTwin(name); twin != "" {
 		return "no profile '" + name + "'. Did you mean '" + twin + "'? Profile names match letter case exactly."
 	}
-	if names := flow.confNames(); len(names) > 0 {
+	if names := flow.profiles.confNames(); len(names) > 0 {
 		return "no profile '" + name + "'. Profiles: " + strings.Join(names, " ")
 	}
 	return "no profile '" + name + "'. " + noProfilesMsg
@@ -268,7 +268,7 @@ func (flow *runtimeEnv) rmBadNameMsg(name string) string {
 // call it a profile in the same breath (GH-915).
 func (flow *runtimeEnv) nameRefusal(msg string) string {
 	var names []string
-	for _, n := range flow.confNames() {
+	for _, n := range flow.profiles.confNames() {
 		if profile.ValidName(n) {
 			names = append(names, n)
 		}
@@ -332,7 +332,7 @@ func (flow *verbCLI) list(args []string) int {
 	// One validated resolve names the default: a stale or invalid pointer
 	// marks no row and stays off stderr, so the listing itself is still the
 	// answer (#1208).
-	active, _ := flow.env.resolveDefault()
+	active, _ := flow.env.profiles.resolveDefault()
 	descs, skipped := (&configFlow{env: flow.env}).describeProfiles(active, nil, nil)
 	for _, d := range descs {
 		marker, nameFmt := " ", d.name
@@ -386,7 +386,7 @@ func kindColour(flow *runtimeEnv, d profileDesc) string {
 // (get reading the api_key field). The warning is on stderr so command
 // substitution still captures only the value.
 func (flow *verbCLI) revealCredential(verb, name string) int {
-	f, ok := flow.env.readRaw(name)
+	f, ok := flow.env.profiles.readRaw(name)
 	if !ok {
 		return 1
 	}
@@ -420,14 +420,14 @@ func (flow *verbCLI) use(args []string) int {
 		// The pointer is answered once, and only a live profile is the answer:
 		// a stale or invalid one is a refusal with a cause, never an exit-0
 		// summary that reads as though no default was ever set (#1208).
-		name, err := flow.env.resolveDefault()
+		name, err := flow.env.profiles.resolveDefault()
 		if err != nil {
 			flow.env.err(err.Error())
 			return 1
 		}
 		if name != "" {
 			fmt.Println(flow.env.colors.bold + name + flow.env.colors.reset)
-		} else if names := flow.env.confNames(); len(names) == 0 {
+		} else if names := flow.env.profiles.confNames(); len(names) == 0 {
 			// #368: a fresh install hears the one sentence every command gives,
 			// not the command it just typed with no profile to name.
 			fmt.Println(flow.env.colors.dim + noProfilesMsg + flow.env.colors.reset)
@@ -442,7 +442,7 @@ func (flow *verbCLI) use(args []string) int {
 	if !(&configFlow{env: flow.env}).requireProfile(&name, "use") {
 		return 1
 	}
-	f, ok := flow.env.read(name)
+	f, ok := flow.env.profiles.read(name)
 	if !ok || !setupProfileDir(flow.env, name, f["type"], liveSilent) {
 		return 1
 	}

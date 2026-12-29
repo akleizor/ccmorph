@@ -613,7 +613,7 @@ func checkReloadProfile(l *sessionState, name string) bool {
 		l.env.err("profile '" + name + "' no longer exists")
 		return false
 	}
-	f, ok := l.env.read(name)
+	f, ok := l.env.profiles.read(name)
 	if !ok {
 		return false
 	}

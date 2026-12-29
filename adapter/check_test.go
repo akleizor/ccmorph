@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeUpstream answers each path with its fixed status and body, counting the
@@ -52,7 +53,7 @@ func TestCheckAsksEachRouteAtMostOnceAndStopsAtTheAnswer(t *testing.T) {
 		"/v1/messages":         {"403", `{"error":{"message":"not on this route"}}`},
 		"/v1/chat/completions": {"200", `{"choices":[]}`},
 	})
-	r := Check(srv.URL, "sk-test", "m", "", false, Routes)
+	r := Check(srv.URL, "sk-test", "m", "", false, Routes(), 0)
 	if !r.OK || r.Route != "chat" || r.Status != 200 || r.Note != "" {
 		t.Fatalf("got %+v", r)
 	}
@@ -77,7 +78,7 @@ func TestCheckDeclaredGemini(t *testing.T) {
 	if len(cfg.Models) != 1 {
 		t.Fatal("missing Gemini route")
 	}
-	result := Check(cfg.Upstream, cfg.APIKey, "m", "", false, []string{cfg.Models[0].Dialect})
+	result := Check(cfg.Upstream, cfg.APIKey, "m", "", false, []string{cfg.Models[0].Dialect}, 0)
 	if !result.OK || bodies[path]["contents"] == nil || bodies[path]["generationConfig"] == nil {
 		t.Fatalf("%+v: %v", result, bodies)
 	}
@@ -85,7 +86,7 @@ func TestCheckDeclaredGemini(t *testing.T) {
 
 func TestCheckStopsAtARefusalForEveryRoute(t *testing.T) {
 	srv, hits, _ := fakeUpstream(t, map[string][2]string{"/v1/messages": {"429", `{"error":{"message":"slow down"}}`}})
-	r := Check(srv.URL, "sk-test", "m", "", false, Routes)
+	r := Check(srv.URL, "sk-test", "m", "", false, Routes(), 0)
 	if r.OK || r.Status != 429 || r.Note != "slow down" || len(hits) != 1 {
 		t.Fatalf("got %+v after %v", r, hits)
 	}
@@ -95,7 +96,7 @@ func TestCheckReportsTheRelayedReasonOfTheRouteThatExists(t *testing.T) {
 	srv, hits, _ := fakeUpstream(t, map[string][2]string{
 		"/v1/messages": {"400", `{"error":{"message":"upstream said: {\"error\":{\"message\":\"model is retired\"}}"}}`},
 	})
-	r := Check(srv.URL, "sk-test", "m", "", false, Routes)
+	r := Check(srv.URL, "sk-test", "m", "", false, Routes(), 0)
 	if r.OK || r.Route != "anthropic" || r.Status != 400 || r.Note != "model is retired" {
 		t.Fatalf("got %+v", r)
 	}
@@ -111,7 +112,7 @@ func TestCheckNeverPrintsTheSecret(t *testing.T) {
 		"/v1/messages": {"403", `{"error":{"message":"` + strings.Repeat("x", 140) + ` bad key $KEY"}}`},
 	})
 	for _, oauth := range []bool{false, true} {
-		r := Check(srv.URL, key, "m", "", oauth, []string{"anthropic"})
+		r := Check(srv.URL, key, "m", "", oauth, []string{"anthropic"}, 0)
 		raw, _ := json.Marshal(r)
 		if strings.Contains(string(raw), key[:12]) {
 			t.Fatalf("oauth=%v: the note carries the secret: %s", oauth, raw)
@@ -126,7 +127,7 @@ func TestCheckOAuthSendsTheSubscriptionHeaders(t *testing.T) {
 		io.WriteString(w, `{}`)
 	}))
 	defer srv.Close()
-	if r := Check(srv.URL, "tok", "claude-x", "", true, []string{"anthropic"}); !r.OK {
+	if r := Check(srv.URL, "tok", "claude-x", "", true, []string{"anthropic"}, 0); !r.OK {
 		t.Fatalf("got %+v", r)
 	}
 	if got.Get("Authorization") != "Bearer tok" || got.Get("x-api-key") != "" || got.Get("anthropic-beta") != "oauth-2025-04-20" {
@@ -156,7 +157,7 @@ func TestCheckTrustsTheSessionsExtraCA(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{}`) }))
 	defer srv.Close()
 	t.Setenv("NODE_EXTRA_CA_CERTS", "")
-	if r := Check(srv.URL, "k", "m", "", false, []string{"anthropic"}); r.OK || r.Status != 0 {
+	if r := Check(srv.URL, "k", "m", "", false, []string{"anthropic"}, 0); r.OK || r.Status != 0 {
 		t.Fatalf("an untrusted certificate answered: %+v", r)
 	}
 	ca := filepath.Join(t.TempDir(), "ca.pem")
@@ -165,7 +166,25 @@ func TestCheckTrustsTheSessionsExtraCA(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("NODE_EXTRA_CA_CERTS", ca)
-	if r := Check(srv.URL, "k", "m", "", false, []string{"anthropic"}); !r.OK {
+	if r := Check(srv.URL, "k", "m", "", false, []string{"anthropic"}, 0); !r.OK {
 		t.Fatalf("the session's CA was not trusted: %+v", r)
+	}
+}
+
+func TestCheckTimeoutDoesNotAffectTheNextCheck(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Header.Get("x-api-key") == "stall" {
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	if r := Check(srv.URL, "stall", "m", "", false, Routes(), 20*time.Millisecond); r.OK || r.Status != 0 || !strings.Contains(r.Note, "deadline exceeded") {
+		t.Fatalf("stalled check: %+v", r)
+	}
+	if r := Check(srv.URL, "answer", "m", "", false, Routes(), 0); !r.OK {
+		t.Fatalf("next check: %+v", r)
 	}
 }

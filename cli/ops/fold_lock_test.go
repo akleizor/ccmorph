@@ -75,10 +75,10 @@ func holdLiveExclusive(t *testing.T, profiles string) *os.File {
 // exclusively; a fold that runs under that holder must not rename the layer
 // through it.
 func TestAFoldUnderTheLiveLockLeavesTheLayerAlone(t *testing.T) {
+	t.Parallel()
 	profiles, dir, canonical, layer, _ := foldLockFixture(t)
 	held := holdLiveExclusive(t, profiles)
 	defer held.Close()
-	t.Cleanup(setLockWait(0))
 	var errw bytes.Buffer
 	rc := settingscompose.Main([]string{"fold", dir, "--canonical", canonical}, &errw)
 	if rc == 0 {
@@ -100,8 +100,8 @@ func TestAFoldUnderTheLiveLockLeavesTheLayerAlone(t *testing.T) {
 // picker rewrite inside that window writes nothing; run again once the fold
 // lets go, both edits stand.
 func TestTheFoldAndThePickerKeepBothWrites(t *testing.T) {
+	t.Parallel()
 	_, dir, canonical, layer, in := foldLockFixture(t)
-	t.Cleanup(setLockWait(0))
 	var errw bytes.Buffer
 	seam := false
 	err := settingscompose.Fold(dir, canonical, nil, nil, func() {
@@ -168,10 +168,10 @@ func TestAFoldInALaunchHandsTheSharedLockBack(t *testing.T) {
 // but the generated settings must still land: a busy layer is skipped, never
 // the launch's settings.
 func TestAProjectionUnderTheLiveLockLeavesTheLayerAlone(t *testing.T) {
+	t.Parallel()
 	profiles, dir, canonical, layer, _ := foldLockFixture(t)
 	held := holdLiveExclusive(t, profiles)
 	defer held.Close()
-	t.Cleanup(setLockWait(0))
 	var errw bytes.Buffer
 	rc := settingscompose.Main([]string{"materialize", dir, "--canonical", canonical, "--saved", "{}"}, &errw)
 	if rc != 0 {
@@ -221,7 +221,6 @@ func TestPrepareLaunchUnderTheLiveLockLeavesTheLayerAlone(t *testing.T) {
 	if err := syscall.Flock(int(session.Fd()), syscall.LOCK_SH); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(setLockWait(0))
 	args := store.StoreArgs{Op: "prepare-launch", Conf: conf, Settings: layer, Shared: canonical,
 		Change: store.StoreChange{Model: "m-new"}}
 	var errw bytes.Buffer

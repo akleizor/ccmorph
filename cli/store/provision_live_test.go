@@ -108,8 +108,6 @@ func TestProvisionProfileRespectsTheLiveLock(t *testing.T) {
 				}
 			}
 			release := holdLiveLock(t, profiles, "probe", tc.how)
-			restore := setLockWait(0)
-			defer restore()
 
 			err := provisionProfile(dir+tc.trailer, "gateway")
 			if !errors.Is(err, ErrProfileInUse) {
@@ -240,8 +238,6 @@ func TestSetupProfileKeepsExclusiveLiveLockAcrossProvisioning(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ReleaseLive(profiles, "p") })
-	restore := setLockWait(0)
-	defer restore()
 
 	checked := false
 	if !SetupProfile(profiles, "p", "gateway",
@@ -289,8 +285,6 @@ func TestSetupProfileSkipsProvisioningWhileTheLiveLockIsHeld(t *testing.T) {
 		}
 	}
 	release := holdLiveLock(t, profiles, "p", syscall.LOCK_EX)
-	restore := setLockWait(0)
-	defer restore()
 
 	var logs, errs []string
 	if !SetupProfile(profiles, "p", "gateway",
@@ -431,8 +425,6 @@ func TestSetupProfileRefusesInvalidAuthFilesWhileTheLiveLockIsHeld(t *testing.T)
 			}
 			tc.invalid(t, home, dir)
 			release := holdLiveLock(t, profiles, "p", syscall.LOCK_SH)
-			restore := setLockWait(0)
-			defer restore()
 
 			err := provisionProfile(dir, "gateway")
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -472,8 +464,6 @@ func TestProvisionOKSeesAuthFilesStillNeedingProvisioning(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ReleaseLive(profiles, "p") })
-	restore := setLockWait(0)
-	defer restore()
 
 	var logs, errs []string
 	logf := func(s string) { logs = append(logs, s) }
@@ -560,7 +550,6 @@ func provisionFixture(t *testing.T) (home, profiles, dir string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ReleaseLive(profiles, "p") })
-	t.Cleanup(setLockWait(0))
 	return home, profiles, dir
 }
 

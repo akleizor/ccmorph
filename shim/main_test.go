@@ -2,11 +2,14 @@ package shim
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -106,5 +109,57 @@ func TestListenRefusesUnusableTimeouts(t *testing.T) {
 		if !strings.Contains(err.Error(), tc.knob) {
 			t.Errorf("%s=%q: error %q does not name the knob", tc.knob, tc.raw, err)
 		}
+	}
+}
+
+func TestOrphanedShimStopsEvenWithActiveRequest(t *testing.T) {
+	// A PID of zero can never name a launcher. Advance the poll timer without sleeping.
+	synctest.Test(t, func(t *testing.T) {
+		<-watchShimParent(t.Context(), []string{"0"})
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	started, stopped := make(chan struct{}), make(chan struct{})
+	srv := &http.Server{Handler: http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(stopped)
+	})}
+	defer srv.Close()
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+ln.Addr().String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		request <- err
+	}()
+	select {
+	case <-started:
+	case err := <-request:
+		t.Fatalf("request did not reach handler: %v", err)
+	}
+	if err := shutdownShim(srv); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected stalled request to force close, got %v", err)
+	}
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("forced close did not cancel the request")
+	}
+	if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+		t.Fatalf("Serve returned %v", err)
 	}
 }

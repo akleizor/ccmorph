@@ -20,7 +20,8 @@ func verbsExtraLauncher(t *testing.T) *launcher {
 	l := testLauncher(t)
 	l.libDir = filepath.Join(l.dir, "lib")
 	l.libexec = filepath.Join(l.dir, "libexec")
-	l.cache.memo = map[string]string{"claude --help": sampleHelp}
+	help := sampleHelp
+	l.claudeHelpMemo = &help
 	for k, v := range map[string]string{
 		"HOME": t.TempDir(), "CCMORPH_STATE_DIR": l.dir, "XDG_CONFIG_HOME": "",
 		"CLAUDE_CONFIG_DIR": "", "CCMORPH_PROFILE": "", "CCMORPH_RELAY_ID": "",
@@ -550,7 +551,7 @@ func TestStagesDispatchFixtures(t *testing.T) {
 	t.Cleanup(srv.Close)
 	base := srv.URL
 	const key = "fixture-key"
-	l.runner().rememberListing(base, key, listing)
+	l.runner().routes.rememberListing(base, key, listing)
 	l.logPath = filepath.Join(l.dir, "scratch.log")
 	verbsExtraWrite(t, l.conf("work"), "type=sub\nemail=fixture\x40example.test\ncontext_window.fixture-model=131072\n")
 	verbsExtraWrite(t, l.conf("gateway"), "type=apikey\nbase_url="+base+"\n"+"api_key="+key+"\nmonthly_budget_usd=20\n")

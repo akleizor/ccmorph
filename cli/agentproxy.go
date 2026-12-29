@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -9,7 +8,6 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -23,22 +21,9 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
 )
-
-type heldBridge struct {
-	b    *bridge.SharedBridge
-	auth string
-}
-
-type resolvedHolds struct {
-	lease   *daemonclient.DaemonLease
-	sb      *bridge.SharedBridge
-	sbAuth  string
-	gateway bool
-}
 
 // agentHop is one session's agent proxy (package agentproxy): started for one
 // Claude Code run and stopped when it exits, so what it knows (the session's
@@ -49,23 +34,14 @@ type agentHop struct {
 	p   *agentproxy.Proxy
 	run string // its run dir: picks, the trust bundle, the Bash env file
 
-	mu       sync.Mutex
-	stopped  bool
-	stopCh   chan struct{}
-	watchWG  sync.WaitGroup
-	targets  map[string]*target
-	bridges  []heldBridge                // provider bridges this session holds a use of
-	adapters []*daemonclient.DaemonLease // daemon leases this session holds a use of
-	logMu    sync.Mutex
+	mu      sync.Mutex
+	stopped bool
+	stopCh  chan struct{}
+	watchWG sync.WaitGroup
+	targets *gatewayd.TargetCache
+	logMu   sync.Mutex
 
 	origin agentOrigin
-
-	// idleAfter releases a subagent's daemon lease once no request has
-	// used its target for this long (zero means idleSubagentHold). idleNow and
-	// idleAfterFunc are test hooks for the clock and timer.
-	idleAfter     time.Duration
-	idleNow       func() time.Time
-	idleAfterFunc func(time.Duration, func()) *time.Timer
 }
 
 // agentOrigin serializes session-origin lease refreshes across daemon restarts
@@ -77,42 +53,10 @@ type agentOrigin struct {
 	bashEnvTheirs string
 }
 
-// target is one profile's resolution, made once: requests for it wait on the
-// first, and a failure is kept a while so a broken profile is not retried by
-// every request of a busy agent.
-type target struct {
-	once     sync.Once
-	t        agentproxy.Target
-	err      error
-	at       time.Time
-	stamp    gatewayd.ConfStamp        // <profile>.conf mtime+size: edits evict the cached target
-	sub      bool                      // a subscription token, which its own sessions refresh in place
-	gateway  bool                      // a non-native gateway profile: validate per-pick AdapterModel
-	lease    *daemonclient.DaemonLease // its daemon lease: a dead daemon evicts the cached target
-	sb       *bridge.SharedBridge      // its provider bridge: a dead one evicts the cached target
-	sbAuth   string                    // the provider bridge's auth dir, for Release on eviction
-	inFlight int                       // active requests using this target; holds release once drained
-	evicted  bool                      // removed from h.targets; holds release once inFlight == 0
-	released bool                      // holds already detached for Release
-	idle     targetIdle
-}
-
-type targetIdle struct {
-	lastUse    time.Time   // when the last request for this target finished
-	timer      *time.Timer // pending idle-release timer
-	generation uint64      // identifies the timer this target last armed
-}
-
 // idleSubagentHold is how long a subagent gateway target may go unused before
 // its daemon lease is released. A later subagent request for the same
 // profile resolves again and acquires the current route.
 const idleSubagentHold = 10 * time.Minute
-
-// adapterGone: the daemon/adapter a cached target names has exited, so the target is
-// resolved again instead of failing every later request.
-func adapterGone(lease *daemonclient.DaemonLease) bool {
-	return lease != nil && lease.Dead()
-}
 
 // sessionKeys are what the proxy changes in the session's env. Claude Code's
 // Bash children get them back as they were (CLAUDE_ENV_FILE), so curl or
@@ -121,7 +65,7 @@ var sessionKeys = []string{"HTTPS_PROXY", "https_proxy", "NODE_EXTRA_CA_CERTS", 
 
 // hasMonthlyBudget reports whether profile declares a positive monthly_budget_usd.
 func hasMonthlyBudget(flow *runtimeEnv, name string) bool {
-	f, ok := flow.readQuiet(name)
+	f, ok := flow.profiles.readQuiet(name)
 	if !ok {
 		return false
 	}
@@ -136,12 +80,12 @@ func hasMonthlyBudget(flow *runtimeEnv, name string) bool {
 // proxy as its base URL, which sends it on to that endpoint. Inside a Remote
 // Control edge the edge's own proxy routes agents and enforces budgets instead.
 // The run before it, if any, has already ended: its proxy is stopped here.
-func (flow *sessionState) agentProxyEnv(name string, env []string) []string {
+func (flow *proxySession) agentProxyEnv(name string, env []string) []string {
 	flow.swapAgents(nil).stop()
-	metered := flow.adapter.ticket.Metered()
+	metered := flow.routes.adapter.ticket.Metered()
 	// A private adapter already meters at the provider connection. Only the
 	// monthly gate, when configured, belongs in front of that adapter.
-	nativeTicket := metered && flow.adapter.guardedStop == nil
+	nativeTicket := metered && flow.routes.adapter.guardedStop == nil
 	fail := func(err error) []string {
 		if metered {
 			flow.env.err("cannot start the required budget proxy: " + err.Error())
@@ -161,7 +105,7 @@ func (flow *sessionState) agentProxyEnv(name string, env []string) []string {
 	}
 	o := agentproxy.Options{Profile: name, ConfDir: flow.env.dir, DisableRouting: metered || !router.Enabled()}
 	if nativeTicket {
-		o.Ticket = shim.NewLaunchAllowance(flow.adapter.ticket)
+		o.Ticket = shim.NewLaunchAllowance(flow.routes.adapter.ticket)
 	}
 	origin, native, err := agentProxyOrigin(env)
 	if err != nil {
@@ -179,13 +123,13 @@ func (flow *sessionState) agentProxyEnv(name string, env []string) []string {
 		flow.swapAgents(nil).stop()
 		return fail(err)
 	}
-	h.startOriginWatch(flow)
+	h.startOriginWatch(flow.routes)
 	addr := "http://127.0.0.1:" + strconv.Itoa(h.p.Port())
 	return applyAgentProxyEnv(env, native, nativeTicket, addr, bundle, restore, h.p.Dir)
 }
 
-func agentProxyNeeded(flow *sessionState, name string, nativeTicket, metered bool) bool {
-	daemonOrigin := flow.hasDaemonSessionLease(name, true)
+func agentProxyNeeded(flow *proxySession, name string, nativeTicket, metered bool) bool {
+	daemonOrigin := flow.routes.hasDaemonSessionLease(name, true)
 	if nativeTicket {
 		return true
 	}
@@ -247,15 +191,14 @@ func setEnv(env []string, key, val string) []string {
 
 // startAgentHop starts the proxy with o and writes the trust bundle the
 // session gets: ccmorph's CA and the one the session already trusted.
-func (flow *sessionState) startAgentHop(o agentproxy.Options, extra string) (*agentHop, string, error) {
+func (flow *proxySession) startAgentHop(o agentproxy.Options, extra string) (*agentHop, string, error) {
 	ca, err := agentproxy.LoadCA(filepath.Join(flow.env.dir, "agent-proxy"))
 	if err != nil {
 		return nil, "", err
 	}
 	h := &agentHop{
-		run:     filepath.Join(flow.env.dir, "run", "agent-proxy."+strconv.Itoa(flow.env.launcherPID)),
-		stopCh:  make(chan struct{}),
-		targets: map[string]*target{},
+		run:    filepath.Join(flow.env.dir, "run", "agent-proxy."+strconv.Itoa(flow.env.launcherPID)),
+		stopCh: make(chan struct{}),
 	}
 	if err := os.MkdirAll(h.run, 0o700); err != nil {
 		return nil, "", err
@@ -279,8 +222,8 @@ func (flow *sessionState) startAgentHop(o agentproxy.Options, extra string) (*ag
 	}
 	o.Dir = filepath.Join(h.run, "agents")
 	o.Resolve = h.resolver(flow.env)
-	if o.Origin != nil && flow.hasDaemonSessionLease(o.Profile, false) {
-		o.OriginFunc = h.originRefresher(flow, o.Profile, o.Origin)
+	if o.Origin != nil && flow.routes.hasDaemonSessionLease(o.Profile, false) {
+		o.OriginFunc = h.originRefresher(flow.routes, o.Profile, o.Origin)
 		h.origin.refresh = o.OriginFunc
 	}
 	o.Logf = func(format string, args ...any) {
@@ -343,7 +286,7 @@ func (h *agentHop) isStopped() bool {
 	return h.stopped
 }
 
-func (flow *sessionState) hasDaemonSessionLease(name string, supervisedOnly bool) bool {
+func (flow *adapterSession) hasDaemonSessionLease(name string, supervisedOnly bool) bool {
 	flow.mu.Lock()
 	defer flow.mu.Unlock()
 	if flow.adapter.guardedStop != nil || flow.adapter.lease == nil || !flow.adapter.lease.Daemon || flow.adapter.profile != name {
@@ -357,7 +300,7 @@ func (flow *sessionState) hasDaemonSessionLease(name string, supervisedOnly bool
 // On the fast path (lease alive and no stale dial), it returns the current URL
 // with zero I/O; when the lease died or a dial was refused, concurrent callers
 // coalesce under originMu to re-acquire one session lease and update bash-env.sh.
-func (h *agentHop) originRefresher(l *sessionState, name string, initial *url.URL) func(*url.URL) (*url.URL, error) {
+func (h *agentHop) originRefresher(l *adapterSession, name string, initial *url.URL) func(*url.URL) (*url.URL, error) {
 	cur := initial
 	return func(stale *url.URL) (*url.URL, error) {
 		h.origin.mu.Lock()
@@ -412,7 +355,7 @@ func (h *agentHop) originRefresher(l *sessionState, name string, initial *url.UR
 // startOriginWatch monitors the session's daemon lease EOF channel so a
 // ccmorph-serve restart while the session is idle proactively re-acquires the
 // lease and updates bash-env.sh immediately instead of waiting for the next turn.
-func (h *agentHop) startOriginWatch(l *sessionState) {
+func (h *agentHop) startOriginWatch(l *adapterSession) {
 	if h.origin.refresh == nil || h.stopCh == nil {
 		return
 	}
@@ -474,24 +417,11 @@ func (h *agentHop) stop() {
 			close(h.stopCh)
 		}
 	}
-	p := h.p
-	for _, e := range h.targets {
-		e.evicted = true
-		e.released = true
-		e.cancelIdleLocked()
-	}
-	bridges := h.bridges
-	adapters := h.adapters
-	h.bridges, h.adapters = nil, nil
+	p, targets := h.p, h.targets
 	h.mu.Unlock()
+	targets.Close()
 	if p != nil {
 		p.Close()
-	}
-	for _, a := range adapters {
-		a.Close()
-	}
-	for _, b := range bridges {
-		b.b.Release(b.auth)
 	}
 	h.watchWG.Wait()
 	if h.run != "" {
@@ -499,291 +429,48 @@ func (h *agentHop) stop() {
 	}
 }
 
-func (h *agentHop) detachHoldsLocked(e *target) (*daemonclient.DaemonLease, heldBridge) {
-	if e == nil || e.released {
-		return nil, heldBridge{}
-	}
-	e.released = true
-	var (
-		dead       *daemonclient.DaemonLease
-		deadBridge heldBridge
-	)
-	if e.lease != nil {
-		dead = e.lease
-		h.adapters = slices.DeleteFunc(h.adapters, func(a *daemonclient.DaemonLease) bool { return a == dead })
-	}
-	if e.sb != nil {
-		deadBridge = heldBridge{b: e.sb, auth: e.sbAuth}
-		h.bridges = slices.DeleteFunc(h.bridges, func(hb heldBridge) bool { return hb.b == deadBridge.b })
-	}
-	return dead, deadBridge
-}
-
-func releaseTargetHolds(dead *daemonclient.DaemonLease, deadBridge heldBridge) {
-	dead.Close()
-	if deadBridge.b != nil {
-		deadBridge.b.Release(deadBridge.auth)
-	}
-}
-
-func (h *agentHop) idleHoldFor() time.Duration {
-	if h.idleAfter > 0 {
-		return h.idleAfter
-	}
-	return idleSubagentHold
-}
-
-func (h *agentHop) idleNowTime() time.Time {
-	if h.idleNow != nil {
-		return h.idleNow()
-	}
-	return time.Now()
-}
-
-// cancelIdleLocked ends e's pending idle hold in one step: idleGen++ reads an
-// already-fired callback stale, and the timer is stopped and forgotten. Every
-// path that ends a hold — stop, rearm, idle release, eviction — goes through
-// here, so the invalidation and the stop cannot drift apart: a target whose
-// timer outlived its invalidation releases a hold a live request has taken
-// back. Callers hold h.mu (#1627).
-func (e *target) cancelIdleLocked() {
-	e.idle.generation++
-	if e.idle.timer != nil {
-		e.idle.timer.Stop()
-		e.idle.timer = nil
-	}
-}
-
-// armIdleLocked schedules releasing e's SharedAdapter hold once d passes with
-// no new use. A previous timer is stopped, and idleGen makes an already-fired
-// callback stale.
-func (h *agentHop) armIdleLocked(id string, e *target, d time.Duration) {
-	if e.lease == nil || e.evicted || e.released || e.inFlight > 0 || h.targets[id] != e {
-		return
-	}
-	e.cancelIdleLocked()
-	gen := e.idle.generation
-	if h.idleAfterFunc != nil {
-		e.idle.timer = h.idleAfterFunc(d, func() { h.releaseIdle(id, e, gen) })
-	} else {
-		e.idle.timer = time.AfterFunc(d, func() { h.releaseIdle(id, e, gen) })
-	}
-}
-
-// releaseIdle runs when e's idle timer fires: it drops the cached target and
-// its daemon lease only if the target is still idle and no request is in
-// flight, releasing the lease outside h.mu.
-func (h *agentHop) releaseIdle(id string, e *target, gen uint64) {
-	h.mu.Lock()
-	if h.targets[id] != e || e.idle.generation != gen || e.lease == nil {
-		h.mu.Unlock()
-		return
-	}
-	if e.inFlight > 0 {
-		h.mu.Unlock()
-		return
-	}
-	if rem := h.idleHoldFor() - h.idleNowTime().Sub(e.idle.lastUse); rem > 0 {
-		h.armIdleLocked(id, e, rem)
-		h.mu.Unlock()
-		return
-	}
-	delete(h.targets, id)
-	e.evicted = true
-	e.cancelIdleLocked()
-	sa, hb := h.detachHoldsLocked(e)
-	h.mu.Unlock()
-	releaseTargetHolds(sa, hb)
-}
-
-type hopResolveEnv struct {
-	dir         string
-	profiles    string
-	core        string
-	logPath     string
-	launcherPID int
-	authCmd     func(context.Context, string, ...string) *exec.Cmd
-}
-
-func (h *agentHop) resolvePickOnce(env hopResolveEnv, pick agentproxy.Pick) (agentproxy.Target, resolvedHolds, error) {
-	var holds resolvedHolds
-	meta, err := gatewayd.LoadProfileTargetMeta(env.dir, env.profiles, pick.Word, gatewayd.ConfStamp{})
-	if err != nil {
-		return agentproxy.Target{}, holds, err
-	}
-	t, err := gatewayd.TargetFromMeta(meta)
-	if err != nil {
-		return agentproxy.Target{}, holds, err
-	}
-	if meta.Type != "apikey" && meta.Type != "proxy" {
-		res, sb, sbAuth, err := gatewayd.ResolveNonGatewayTarget(meta.Type, meta.Env, t, env.dir, env.profiles, env.core, env.logPath, pick.Word, env.authCmd)
-		if err != nil {
-			return agentproxy.Target{}, holds, err
-		}
-		if sb != nil {
-			h.mu.Lock()
-			h.bridges = append(h.bridges, heldBridge{b: sb, auth: sbAuth})
-			h.mu.Unlock()
-			holds.sb, holds.sbAuth = sb, sbAuth
-		}
-		return res, holds, nil
-	}
-	t, native, err := gatewayd.PrepareGatewayTarget(meta.Env, t, pick.Word)
-	if err != nil || native {
-		return t, holds, err
-	}
-	lease, ok := daemonclient.AcquireDaemonLease(env.core, env.dir, env.profiles, pick.Word, gatewayd.AdapterModelHint(t, pick), "subagent", env.launcherPID, io.Discard)
-	if !ok {
-		return agentproxy.Target{}, holds, fmt.Errorf("adapter for %s did not start", pick.Word)
-	}
-	port := lease.Port
-	if lease.Native {
-		port = ""
-	} else if port == "" {
-		lease.Close()
-		return agentproxy.Target{}, holds, fmt.Errorf("adapter for %s named no port", pick.Word)
-	} else {
-		h.mu.Lock()
-		h.adapters = append(h.adapters, lease)
-		h.mu.Unlock()
-		holds.lease = lease
-	}
-	if port != "" { // else the endpoint serves this model as it is
-		t.Base = &url.URL{Scheme: "http", Host: "127.0.0.1:" + port}
-	}
-	holds.gateway = true
-	return t, holds, nil
-}
-
-func (h *agentHop) evictTargetLocked(e *target) (*daemonclient.DaemonLease, heldBridge) {
-	if e == nil {
-		return nil, heldBridge{}
-	}
-	e.evicted = true
-	e.cancelIdleLocked()
-	if e.inFlight == 0 {
-		return h.detachHoldsLocked(e)
-	}
-	return nil, heldBridge{}
-}
-
-func (h *agentHop) evictMissingTarget(id string) {
-	var (
-		dead       *daemonclient.DaemonLease
-		deadBridge heldBridge
-	)
-	h.mu.Lock()
-	if e := h.targets[id]; e != nil {
-		dead, deadBridge = h.evictTargetLocked(e)
-		delete(h.targets, id)
-	}
-	h.mu.Unlock()
-	releaseTargetHolds(dead, deadBridge)
-}
-
-func targetNeedsRefresh(e *target, stamp gatewayd.ConfStamp, refreshHost string) bool {
-	if e == nil || e.stamp != stamp {
-		return true
-	}
-	if e.err != nil && time.Since(e.at) > gatewayd.FailureKept {
-		return true
-	}
-	if e.sub && time.Since(e.at) > gatewayd.SubTokenKept {
-		return true
-	}
-	if adapterGone(e.lease) || gatewayd.BridgeGone(e.sb) {
-		return true
-	}
-	return refreshHost != "" && e.t.Base != nil && e.t.Base.Host == refreshHost
-}
-
-func (h *agentHop) checkoutTarget(id string, stamp gatewayd.ConfStamp, refreshHost string) *target {
-	var (
-		dead       *daemonclient.DaemonLease
-		deadBridge heldBridge
-	)
-	h.mu.Lock()
-	e := h.targets[id]
-	if targetNeedsRefresh(e, stamp, refreshHost) {
-		dead, deadBridge = h.evictTargetLocked(e)
-		e = &target{stamp: stamp}
-		h.targets[id] = e
-	}
-	e.inFlight++
-	h.mu.Unlock()
-	releaseTargetHolds(dead, deadBridge) // outside h.mu
-	return e
-}
-
-func (h *agentHop) makeReleaseUse(id string, e *target) func() {
-	var releaseOnce sync.Once
-	return func() {
-		releaseOnce.Do(func() {
-			var (
-				lease *daemonclient.DaemonLease
-				hb    heldBridge
-			)
-			h.mu.Lock()
-			e.inFlight--
-			e.idle.lastUse = h.idleNowTime()
-			if e.evicted && e.inFlight == 0 {
-				lease, hb = h.detachHoldsLocked(e)
-			} else if e.inFlight == 0 {
-				h.armIdleLocked(id, e, h.idleHoldFor())
-			}
-			h.mu.Unlock()
-			releaseTargetHolds(lease, hb)
-		})
-	}
-}
-
-// resolver is where a pick's profile is served. Only the launcher's state is
-// read, never a method that changes it: this runs on the proxy's goroutines.
+// resolver only captures launch configuration; request goroutines own their uses
+// through TargetCache, independently of the launcher's mutable session state.
 func (h *agentHop) resolver(l *runtimeEnv) func(agentproxy.Pick) (agentproxy.Target, error) {
-	env := hopResolveEnv{
-		dir:         l.dir,
-		profiles:    l.profileDirs,
-		core:        daemonCore(l.libexec),
-		logPath:     logOrNull(l),
-		launcherPID: l.launcherPID,
-		authCmd:     gatewayd.ClaudeAuthCmd,
-	}
-	return func(pick agentproxy.Pick) (agentproxy.Target, error) {
-		// One daemon route serves every model on a profile (its shim prepares
-		// newly requested models on demand), so a target is one profile.
-		id := pick.Word
-		st, statErr := os.Stat(filepath.Join(env.dir, pick.Word+".conf"))
-		if statErr != nil {
-			h.evictMissingTarget(id)
-			if errors.Is(statErr, os.ErrNotExist) {
-				return agentproxy.Target{}, fmt.Errorf("profile %q: %w", pick.Word, os.ErrNotExist)
-			}
-			return agentproxy.Target{}, statErr
-		}
-		stamp := gatewayd.ConfStamp{ModUnixNano: st.ModTime().UnixNano(), Size: st.Size()}
-		e := h.checkoutTarget(id, stamp, pick.RefreshHost)
-		releaseUse := h.makeReleaseUse(id, e)
+	return h.targetResolver(l, gatewayd.TargetCacheConfig{})
+}
 
-		e.once.Do(func() {
-			t, holds, err := h.resolvePickOnce(env, pick)
-			h.mu.Lock()
-			e.t, e.err, e.at, e.sub, e.gateway, e.lease, e.sb, e.sbAuth = t, err, time.Now(), t.OAuth != "", holds.gateway, holds.lease, holds.sb, holds.sbAuth
-			h.mu.Unlock()
-		})
-		h.mu.Lock()
-		t, err, gateway := e.t, e.err, e.gateway
-		h.mu.Unlock()
-		if err != nil {
-			releaseUse()
-			return agentproxy.Target{}, err
-		}
-		if gateway {
-			if _, err := t.Spec().AdapterModel(pick); err != nil {
-				releaseUse()
-				return agentproxy.Target{}, err
-			}
-		}
-		t.Release = releaseUse
-		return t, nil
+func (h *agentHop) targetResolver(l *runtimeEnv, cfg gatewayd.TargetCacheConfig) func(agentproxy.Pick) (agentproxy.Target, error) {
+	cfg.StateDir, cfg.ProfileDirs, cfg.Core = l.dir, l.profileDirs, daemonCore(l.libexec)
+	cfg.LogPath, cfg.CacheGateway = logOrNull(l), true
+	if cfg.GatewayIdle == 0 {
+		cfg.GatewayIdle = idleSubagentHold
 	}
+	if cfg.Gateway == nil {
+		cfg.Gateway = func(t agentproxy.Target, pick agentproxy.Pick) (agentproxy.Target, func() bool, error) {
+			return resolveSessionGateway(cfg, l.launcherPID, t, pick)
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.targets == nil {
+		h.targets = gatewayd.NewTargetCache(cfg)
+		if h.stopped {
+			h.targets.Close()
+		}
+	}
+	return h.targets.Resolve
+}
+
+func resolveSessionGateway(cfg gatewayd.TargetCacheConfig, launcherPID int, t agentproxy.Target, pick agentproxy.Pick) (agentproxy.Target, func() bool, error) {
+	lease, ok := daemonclient.AcquireDaemonLease(cfg.Core, cfg.StateDir, cfg.ProfileDirs, pick.Word, gatewayd.AdapterModelHint(t, pick), "subagent", launcherPID, io.Discard)
+	if !ok {
+		return agentproxy.Target{}, nil, fmt.Errorf("adapter for %s did not start", pick.Word)
+	}
+	if lease.Native {
+		lease.Close()
+		return t, lease.Dead, nil
+	}
+	if lease.Port == "" {
+		lease.Close()
+		return agentproxy.Target{}, nil, fmt.Errorf("adapter for %s named no port", pick.Word)
+	}
+	t.Base = &url.URL{Scheme: "http", Host: "127.0.0.1:" + lease.Port}
+	t.Release = lease.Close
+	return t, lease.Dead, nil
 }

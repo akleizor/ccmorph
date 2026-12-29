@@ -92,9 +92,9 @@ suites exercise the real `daemon.sock` protocol via `tests/fake_daemon.py`.
 - `tests/daemon_conformance_test.py` black-box checks the `daemon.sock`
   protocol: the `/health` contract, NDJSON `/lease` and `/sessions` release,
   and that a drain rejects a new `/lease` and exits after the last lease.
-- `-race` daemon tests in `cli/gatewayd/daemon_test.go` and
-  `util/daemonclient/daemonclient_test.go`, run in `make gate`
-  (`test-go-race`), pin zero-lease auto-daemon exit, concurrent
+- The daemon tests in `cli/gatewayd/daemon_test.go` and
+  `util/daemonclient/daemonclient_test.go` run with `-race` in the separate
+  `make test-go-race` CI and local check. They cover zero-lease auto-daemon exit, concurrent
   acquire-vs-idle-expiry handoff, failed second `serve` non-interference,
   startup lock serialization, and supervised socket ownership.
 

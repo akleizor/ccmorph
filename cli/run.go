@@ -110,8 +110,8 @@ func (flow *launchController) resolveLaunch(name string, interactive, native boo
 	// One /v1/models answer per pass: the zsh driver re-sourced ccmorph.sh between
 	// hops, which reset _ccm_models_memo, so a catalogue that changed since the
 	// previous pass reaches the next pass's picker and model checks.
-	flow.session.run.listings = nil
-	delete(flow.env.cache.memo, "claude --help")
+	flow.session.routes.adapter.listings = nil
+	flow.env.claudeHelpMemo = nil
 	p := launchPlan{name: name, native: native}
 	p, interactive, rc := resolveTarget(flow.env, p, interactive, argv)
 	if rc != 0 {
@@ -217,7 +217,7 @@ func resolveTargetName(l *runtimeEnv, name string, interactive bool) (string, in
 	// The same validated resolve every other reader uses: a pointer naming
 	// no live profile stops the pass, while a truly absent one keeps the
 	// internal bare launch (#1208).
-	active, err := l.resolveDefault()
+	active, err := l.profiles.resolveDefault()
 	if err != nil {
 		l.err(err.Error())
 		return "", 1
@@ -234,19 +234,19 @@ type launchRoute struct {
 
 func readLaunchRoute(l *sessionState, name string) (launchRoute, int) {
 	var route launchRoute
-	l.provider.usageHook = ""
+	l.routes.provider.usageHook = ""
 	if name != "" {
 		if !l.env.exists(name) {
 			l.env.noProfile(name)
 			return route, 1
 		}
-		f, ok := l.env.read(name)
+		f, ok := l.env.profiles.read(name)
 		if !ok {
 			return route, 1
 		}
 		typ, usageRoute := f["type"], f["usage_route"]
 		route.prepareCmd = f["prepare_cmd"]
-		l.provider.usageHook = usageHookFor(l.env, name, typ, usageRoute)
+		l.routes.provider.usageHook = usageHookFor(l.env, name, typ, usageRoute)
 		if pricing := usagePricing(typ, usageRoute); pricing != "" {
 			// A turn's row is priced from the models.dev slice on disk; keep it
 			// fresh in the background, never on the turn's own path.
@@ -271,7 +271,7 @@ func readLaunchRoute(l *sessionState, name string) (launchRoute, int) {
 		}
 		warnLaunchMask(l.env, name, f["env.CCMORPH_MASK"], route.needsAdapter)
 		var rc int
-		if route.defaultModel, rc = l.env.configStore("seed-model-defaults", name, "model"); rc != 0 {
+		if route.defaultModel, rc = l.env.profiles.configStore("seed-model-defaults", name, "model"); rc != 0 {
 			return route, 1
 		}
 	}
@@ -329,7 +329,7 @@ func readLaunchFlags(l *runtimeEnv, p launchPlan, routed bool) (launchPlan, int)
 func validateLaunchTicket(l *sessionState, p launchPlan) int {
 	name, args, table := p.name, p.args, p.arity
 	opensSession, needsAdapter := p.opensSession, p.needsAdapter
-	if l.adapter.ticket.Metered() {
+	if l.routes.adapter.ticket.Metered() {
 		if !opensSession || name == "" || os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "" {
 			l.env.err("a metered ticket needs a named session outside a Remote Control edge")
 			return 1
@@ -337,10 +337,10 @@ func validateLaunchTicket(l *sessionState, p launchPlan) int {
 		if rc := validateMeteredArgs(l.env, args, table); rc != 0 {
 			return rc
 		}
-		if l.adapter.ticket.Remaining > 0 {
+		if l.routes.adapter.ticket.Remaining > 0 {
 			refreshOwnedPrices("any")
 		}
-	} else if l.adapter.ticket != nil && (!opensSession || !needsAdapter || router.Enabled() || os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "") {
+	} else if l.routes.adapter.ticket != nil && (!opensSession || !needsAdapter || router.Enabled() || os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "") {
 		l.env.err("a guarded launch requires a shim-fronted gateway session without the agent router or Remote Control edge routing; select that route or relaunch without the budget knobs")
 		return 1
 	}
@@ -416,9 +416,9 @@ func prepareLaunchRoute(l *sessionState, p launchPlan, route launchRoute) (strin
 	// nothing after it can wait on a gateway in silence (#260). Silence ends
 	// the launch here; a cause named at once lets it go on as it always has.
 	reachWhy := ""
-	if needsAdapter && opensSession && l.adapter.profile != name {
+	if needsAdapter && opensSession && l.routes.adapter.profile != name {
 		var down bool
-		if reachWhy, down = l.reachGateway(name, route.base, route.key, route.via); down {
+		if reachWhy, down = l.routes.reachGateway(name, route.base, route.key, route.via); down {
 			return "", util.RCGatewayDown
 		}
 	}
@@ -580,7 +580,7 @@ func allocateLaunchRelay(l *sessionState, name string, minimal bool) (string, []
 		l.env.log("launch profile=<none> relay_id=" + relayID)
 	}
 	plugins := pluginDirs(l.env.libDir)
-	if l.adapter.ticket != nil {
+	if l.routes.adapter.ticket != nil {
 		relayID = ""
 		plugins = sessionPluginDirs(l.env.libDir, false)
 	}
@@ -680,7 +680,7 @@ func approveLaunchKey(l *sessionState, p launchPlan, penv []string, k string) bo
 				// The listing this pass was about to fetch anyway is
 				// already in hand, so the happy path still asks the
 				// route once.
-				l.rememberListing(base, k, strings.TrimRight(body, "\n"))
+				l.routes.rememberListing(base, k, strings.TrimRight(body, "\n"))
 			}
 		}
 	}
@@ -721,17 +721,17 @@ func prepareNamedRuntime(l *sessionState, p launchPlan) ([]string, int) {
 	penv := p.penv
 	var ok bool
 	foldSettings(l.env, name)
-	l.stopForeignBridge(name, isProvider)
+	l.routes.stopForeignBridge(name, isProvider)
 	// A launch that opens no session starts no route process: the bridge and
 	// the adapter exist to serve the session, and there is none (#650). Its
 	// arguments reach claude on the profile's own environment.
 	if isProvider && opensSession {
-		if l.provider.active != name {
-			if !l.providerStart(name) {
+		if l.routes.provider.active != name {
+			if !l.routes.providerStart(name) {
 				return nil, discardLaunchRelay(p)
 			}
 		}
-		if penv, ok = l.route(penv, l.provider.port, l.provider.key, false); !ok {
+		if penv, ok = l.route(penv, l.routes.provider.port, l.routes.provider.key, false); !ok {
 			return nil, discardLaunchRelay(p)
 		}
 	}
@@ -768,8 +768,8 @@ func validateRuntimeModels(l *sessionState, p launchPlan, penv []string, base, k
 	// model in cli/hop.go. A subcommand's --model belongs to claude's own
 	// verb, as does a printout's (#650).
 	if askedModel != "" && judgesModels {
-		if cf, ok := l.env.readQuiet(name); ok {
-			if listing, ok := l.listing(base, key); ok {
+		if cf, ok := l.env.profiles.readQuiet(name); ok {
+			if listing, ok := l.routes.listing(base, key); ok {
 				if msg, refuse := ops.ServedRefusal(listing, askedModel, cf["model_map"], name); refuse {
 					l.env.err(msg)
 					return false
@@ -790,9 +790,11 @@ func projectLaunchPicker(l *sessionState, p launchPlan, base, key string) int {
 	// The listing fetch, its unsized probe and the picker all speak to the
 	// session about to open: a launch that opens none asks the route nothing,
 	// so a dead endpoint cannot stall or refuse it (#650).
-	if listing, ok := l.listing(base, key); ok {
+	if listing, ok := l.routes.listing(base, key); ok {
 		l.env.noteUnservedMappings(name, listing)
-		if unsized, ok := try(l.env, "listing-has-unsized", func() bool { return l.adapter.ticket == nil && store.ListingHasUnsized(l.env.conf(name), listing) }); l.adapter.ticket == nil && (!ok || unsized) {
+		if unsized, ok := try(l.env, "listing-has-unsized", func() bool {
+			return l.routes.adapter.ticket == nil && store.ListingHasUnsized(l.env.conf(name), listing)
+		}); l.routes.adapter.ticket == nil && (!ok || unsized) {
 			l.env.logInit()
 			// Bound the requests and the profile lock together (#757). Failure
 			// leaves sizing to a later launch; it cannot block the session.
@@ -801,8 +803,8 @@ func projectLaunchPicker(l *sessionState, p launchPlan, base, key string) int {
 				defer cancel()
 				return ctxwindow.SizeListing(ctx, io.Discard, name, listing, base, key, nil)
 			})
-			delete(l.env.cache.storeReads, name)
-			delete(l.env.cache.confReads, name)
+			delete(l.env.profiles.cache.storeReads, name)
+			delete(l.env.profiles.cache.confReads, name)
 		}
 	}
 	switch l.projectPicker(name, base, key, defaultModel, tag, explicit) {
@@ -811,7 +813,7 @@ func projectLaunchPicker(l *sessionState, p launchPlan, base, key string) int {
 		// length of its silence (#723): the listing is waited on, and if the
 		// route never speaks the pass ends naming it, in the class a caller
 		// can tell from a crash — never with the picker's config message.
-		if !l.awaitListing(name, base, key) {
+		if !l.routes.awaitListing(name, base, key) {
 			l.env.err(listingFailureWhy(name, profile.RedactURL(base), 0, p.reachWhy))
 			fmt.Fprintf(os.Stderr, "  Check the route: ccmorph doctor %s\n", name)
 			return util.RCGatewayDown
@@ -829,7 +831,7 @@ func prepareLaunchAdapter(l *sessionState, p launchPlan, penv []string, base, ke
 	name := p.name
 	var ok bool
 	if p.needsAdapter && p.opensSession {
-		if l.adapter.profile != name || l.adapter.lease.Dead() {
+		if l.routes.adapter.profile != name || l.routes.adapter.lease.Dead() {
 			if rc := startLaunchAdapter(l, p, penv, base, key); rc != 0 {
 				return nil, rc
 			}
@@ -837,25 +839,25 @@ func prepareLaunchAdapter(l *sessionState, p launchPlan, penv []string, base, ke
 		if penv, ok = l.route(penv, "", "", true); !ok {
 			return nil, discardLaunchRelay(p)
 		}
-		if l.adapter.ticket.Metered() {
-			if addr, _ := envGet(penv, "ANTHROPIC_BASE_URL"); l.adapter.guardedStop == nil || l.adapter.port == "" || addr != "http://127.0.0.1:"+l.adapter.port {
+		if l.routes.adapter.ticket.Metered() {
+			if addr, _ := envGet(penv, "ANTHROPIC_BASE_URL"); l.routes.adapter.guardedStop == nil || l.routes.adapter.port == "" || addr != "http://127.0.0.1:"+l.routes.adapter.port {
 				l.env.err("metered gateway did not select its private listener; session not started")
 				return nil, discardLaunchRelay(p)
 			}
 		}
 	} else if !p.needsAdapter {
-		l.adapterStop()
+		l.routes.adapterStop()
 	}
 	return penv, 0
 }
 
 func startLaunchAdapter(l *sessionState, p launchPlan, penv []string, base, key string) int {
-	l.adapterStop()
+	l.routes.adapterStop()
 	// No model given or saved, a listing that names no chat model, and
 	// no cached protocol: the adapter has nothing to start. Say so in
 	// the picker's and doctor's words before it is asked (#862).
 	if p.model.explicit == "" && p.model.defaultID == "" {
-		if listed := l.listed(base, key); ops.NoModelToPick(l.env.conf(p.name), listed) {
+		if listed := l.routes.listed(base, key); ops.NoModelToPick(l.env.conf(p.name), listed) {
 			if _, known := adapter.TranslatorVerdict(base, l.env.profileDirs, "", listed); !known {
 				l.env.err(ops.NoUsableModel(p.name))
 				return 1
@@ -866,7 +868,7 @@ func startLaunchAdapter(l *sessionState, p launchPlan, penv []string, base, key 
 	if !ok {
 		return 1
 	}
-	if !l.adapterStart(p.name, model) {
+	if !l.routes.adapterStart(p.name, model) {
 		return discardLaunchRelay(p)
 	}
 	return 0
@@ -893,7 +895,7 @@ func finishNamedRuntime(l *sessionState, p launchPlan, penv []string) ([]string,
 	}
 	setLayers := selectedTuningLayers(l)
 	if needsAgentProxy(l, p) {
-		penv = l.agentProxyEnv(name, penv)
+		penv = l.proxy.agentProxyEnv(name, penv)
 		if penv == nil {
 			return nil, discardLaunchRelay(p)
 		}
@@ -924,10 +926,10 @@ func needsAgentProxy(l *sessionState, p launchPlan) bool {
 	if !p.opensSession || p.flags.Background {
 		return false
 	}
-	if l.adapter.ticket != nil && !l.adapter.ticket.Metered() {
+	if l.routes.adapter.ticket != nil && !l.routes.adapter.ticket.Metered() {
 		return false
 	}
-	return !p.flags.Minimal || l.adapter.ticket.Metered() || hasMonthlyBudget(l.env, p.name)
+	return !p.flags.Minimal || l.routes.adapter.ticket.Metered() || hasMonthlyBudget(l.env, p.name)
 }
 
 type claudePass struct {
@@ -947,7 +949,7 @@ func prepareClaudePass(l *sessionState, p launchPlan) (claudePass, int) {
 	args, table = l.inheritResumePermission(args, p.model.resume, p.flags, p.opensSession, table)
 	if p.opensSession {
 		isPriv := false
-		if cf, ok := l.env.readQuiet(p.name); ok {
+		if cf, ok := l.env.profiles.readQuiet(p.name); ok {
 			isPriv = cf["private"] == "1"
 		}
 		l.run.activeSession = &sessionRecord{
@@ -981,7 +983,7 @@ func launchEffort(l *sessionState, p launchPlan) ([]string, map[string]string) {
 		effortModel = p.model.launchID
 	}
 	if !flags.UserEffort && !flags.Resuming && p.opensSession {
-		if lvl := l.env.savedEffort(name, effortModel); lvl != "" {
+		if lvl := l.env.profiles.savedEffort(name, effortModel); lvl != "" {
 			if table == nil {
 				table = l.env.claudeArity()
 			}
@@ -996,7 +998,7 @@ func launchEffort(l *sessionState, p launchPlan) ([]string, map[string]string) {
 func prepareBarePass(l *sessionState, p launchPlan) claudePass {
 	resume, flags, opensSession := p.model.resume, p.flags, p.opensSession
 	edge := nestedEdgeEnv("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_MODEL_CAPABILITIES", "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT")
-	l.stopForeignBridge("", false)
+	l.routes.stopForeignBridge("", false)
 	if resume != "" {
 		l.carrySessionFor(resume, filepath.Join(paths.ClaudeHome(), "projects"), true)
 	}
@@ -1029,7 +1031,7 @@ func handleRelayExit(l *sessionState, p launchPlan, table map[string]string, rcC
 	}
 	to := rs.Profile
 	if to != "" {
-		f, ok := l.env.read(to)
+		f, ok := l.env.profiles.read(to)
 		if !ok {
 			return nil, 1
 		}

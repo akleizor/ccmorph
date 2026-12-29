@@ -15,11 +15,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -184,10 +186,42 @@ func Main(args []string, watch func(int) error) int {
 	cfg, err := s.load()
 	if err == nil {
 		srv := http.Server{Addr: net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)), Handler: s, ReadHeaderTimeout: 10 * time.Second}
-		err = srv.ListenAndServe()
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+		defer stop()
+		err = runHTTPServer(ctx, &srv)
+		if err == nil {
+			return 0
+		}
 	}
 	fmt.Fprintln(os.Stderr, "translator:", err)
 	return 1
+}
+
+const serverShutdownTimeout = 2 * time.Second
+
+func runHTTPServer(ctx context.Context, srv *http.Server) error {
+	result := make(chan error, 1)
+	go func() { result <- srv.ListenAndServe() }()
+	select {
+	case err := <-result:
+		return errors.Join(err, shutdownHTTPServer(srv))
+	case <-ctx.Done():
+		stopErr := shutdownHTTPServer(srv)
+		err := <-result
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		return errors.Join(err, stopErr)
+	}
+}
+
+func shutdownHTTPServer(srv *http.Server) error {
+	ctx, cancel := context.WithTimeout(context.Background(), serverShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		return errors.Join(err, srv.Close())
+	}
+	return nil
 }
 
 func sameFile(a, b os.FileInfo) bool {

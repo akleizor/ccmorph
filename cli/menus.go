@@ -33,7 +33,7 @@ func (flow *configFlow) readProfilesParallel(names []string, keepWarnings bool) 
 	loaded := make([]*confMemo, len(names))
 	var misses []int
 	for i, name := range names {
-		loaded[i] = flow.env.cache.confReads[name]
+		loaded[i] = flow.env.profiles.cache.confReads[name]
 		if loaded[i] == nil {
 			misses = append(misses, i)
 		}
@@ -45,7 +45,7 @@ func (flow *configFlow) readProfilesParallel(names []string, keepWarnings bool) 
 		for range min(len(misses), maxProfileReaders) {
 			workers.Go(func() {
 				for i := range jobs {
-					loaded[i] = flow.env.loadProfile(names[i])
+					loaded[i] = flow.env.profiles.loadProfile(names[i])
 				}
 			})
 		}
@@ -55,7 +55,7 @@ func (flow *configFlow) readProfilesParallel(names []string, keepWarnings bool) 
 		close(jobs)
 		workers.Wait()
 		for _, i := range misses {
-			flow.env.memoProfile(names[i], loaded[i])
+			flow.env.profiles.memoProfile(names[i], loaded[i])
 		}
 	}
 	results := make([]confMemo, len(names))
@@ -81,7 +81,7 @@ func (flow *configFlow) readProfilesParallel(names []string, keepWarnings bool) 
 func (flow *configFlow) describeProfiles(active string, types []string, accept func(map[string]string) bool) ([]profileDesc, int) {
 	var descs []profileDesc
 	skipped := 0
-	names := flow.env.confNames()
+	names := flow.env.profiles.confNames()
 	for i, m := range flow.readProfilesParallel(names, true) {
 		n, f, err := names[i], m.fields, m.err
 		for _, line := range m.notices {
@@ -127,7 +127,7 @@ func (flow *configFlow) fillProfileDetail(d *profileDesc, f map[string]string) {
 		if driver.DisplayName != "" {
 			d.kind = driver.DisplayName
 		}
-		d.detail = flow.env.accountModel(d.name)
+		d.detail = flow.env.profiles.accountModel(d.name)
 		if d.detail == "" {
 			if driver.VerifyLogin == nil {
 				d.detail = "Browser login"
@@ -143,7 +143,7 @@ func (flow *configFlow) fillProfileDetail(d *profileDesc, f map[string]string) {
 		// the URL never rides the detail every surface prints, and a
 		// blank endpoint reads as the default it means.
 		d.detail = shownEndpoint(f["base_url"])
-		if m := flow.env.accountModel(d.name); m != "" {
+		if m := flow.env.profiles.accountModel(d.name); m != "" {
 			d.detail += " → " + m + ", " + flow.env.modelOrigin(d.name)
 		}
 	}
@@ -201,10 +201,10 @@ func (flow *configFlow) profileRows(active string, types []string, accept func(m
 
 // menuProfile is _ccm_menu_profile: the profile chooser, limited to types when given.
 func (flow *configFlow) menuProfile(types ...string) (string, bool) {
-	rows := flow.profileRows(flow.env.active(), types, nil)
+	rows := flow.profileRows(flow.env.profiles.active(), types, nil)
 	if len(rows) == 0 {
 		switch {
-		case len(flow.env.confNames()) == 0:
+		case len(flow.env.profiles.confNames()) == 0:
 			flow.env.err(noProfilesMsg)
 		case len(types) > 0:
 			flow.env.err("no compatible profiles for this command. Run: ccmorph add <profile>")
@@ -225,7 +225,7 @@ const effortRows = "low\tFastest, least thorough\nmedium\tBalanced\nhigh\tMore r
 func (flow *configFlow) valueRows(slot, name string, preview ...string) (string, bool) {
 	switch slot {
 	case "model":
-		f, ok := flow.env.readRaw(name)
+		f, ok := flow.env.profiles.readRaw(name)
 		if !ok {
 			return "", false
 		}
@@ -387,11 +387,11 @@ func (flow *configFlow) valueMenu(slot, name, current, typ, base, rows string, k
 // the same way, as the model step of config, with the saved model marked as the
 // row to keep (#279).
 func (flow *configFlow) pickModelDefault(name string) (string, bool) {
-	f, ok := flow.env.readRaw(name)
+	f, ok := flow.env.profiles.readRaw(name)
 	if !ok {
 		return "", false
 	}
-	current := flow.env.accountModel(name)
+	current := flow.env.profiles.accountModel(name)
 	// A leave is answered by the picker's own Cancelled line (#280): no usage line here.
 	v, _, ok := flow.valueMenu("model", name, current, f["type"], f["base_url"], flow.defaultRows("model", name, f["type"]), current != "")
 	return v, ok

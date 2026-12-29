@@ -131,7 +131,7 @@ func (flow *addWizard) addSub(name string) int {
 		flow.rollback(name)
 		return 1
 	}
-	if flow.env.writeConf(name, "type=sub\nemail="+email+"\n") != nil {
+	if flow.env.profiles.writeConf(name, "type=sub\nemail="+email+"\n") != nil {
 		flow.env.err("could not save profile '" + name + "'")
 		flow.rollback(name)
 		return 1
@@ -176,14 +176,14 @@ func (flow *addWizard) setEmail(name, email string) error {
 	for i, line := range lines {
 		if strings.HasPrefix(line, "email=") {
 			lines[i] = "email=" + email
-			return flow.env.writeConf(name, strings.Join(lines, "\n"))
+			return flow.env.profiles.writeConf(name, strings.Join(lines, "\n"))
 		}
 	}
 	// GH-649: the line can be absent, not just stale — that is what an
 	// interrupted sign-in used to leave behind, and silently reporting success
 	// over a conf it never repaired is the lie this verb may not tell. What a
 	// completed sign-in knows and the conf lacks, the conf gets.
-	return flow.env.writeConf(name, strings.TrimSuffix(string(raw), "\n")+"\nemail="+email+"\n")
+	return flow.env.profiles.writeConf(name, strings.TrimSuffix(string(raw), "\n")+"\nemail="+email+"\n")
 }
 
 func (flow *addWizard) addToken(name string) int {
@@ -213,11 +213,11 @@ func (flow *addWizard) addToken(name string) int {
 		default:
 			fmt.Println(flow.env.colors.dim + "Anthropic answered HTTP " + code + ", so the token was not checked" + flow.env.colors.reset)
 		}
-		if flow.env.writeConf(name, "type=token\ntoken="+token+"\n") != nil {
+		if flow.env.profiles.writeConf(name, "type=token\ntoken="+token+"\n") != nil {
 			flow.env.err("could not save profile '" + name + "'")
 			return 1
 		}
-		if _, ok := flow.env.readRaw(name); !ok || !setupProfileDir(flow.env, name, "token", liveNote) {
+		if _, ok := flow.env.profiles.readRaw(name); !ok || !setupProfileDir(flow.env, name, "token", liveNote) {
 			flow.rollback(name)
 			return 1
 		}

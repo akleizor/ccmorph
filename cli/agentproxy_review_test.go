@@ -2,10 +2,8 @@ package cli
 
 import (
 	"github.com/akleizor/ccmorph/cli/gatewayd"
-	"github.com/akleizor/ccmorph/util/daemonclient"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -29,7 +27,7 @@ func TestAProxiedSessionTurnsTetherLiveOffAndItsRunDirGoesWithIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{dir: state, launcherPID: os.Getpid()}
-	env := l.runner().agentProxyEnv("p", []string{"CLAUDE_CODE_OAUTH_TOKEN=x"})
+	env := l.runner().proxy.agentProxyEnv("p", []string{"CLAUDE_CODE_OAUTH_TOKEN=x"})
 	h := l.swapAgents(nil)
 	if h == nil {
 		t.Fatalf("the proxy did not start: %v", env)
@@ -48,14 +46,14 @@ func TestAProxiedSessionTurnsTetherLiveOffAndItsRunDirGoesWithIt(t *testing.T) {
 	if err := router.SetEnabled(false); err != nil {
 		t.Fatal(err)
 	}
-	if got := l.runner().agentProxyEnv("p", []string{"A=b"}); len(got) != 1 {
+	if got := l.runner().proxy.agentProxyEnv("p", []string{"A=b"}); len(got) != 1 {
 		t.Fatalf("router off changes env: %v", got)
 	}
 	// With router off, a profile carrying monthly_budget_usd still routes behind the proxy.
 	if err := os.WriteFile(state+"/capped.conf", []byte("type=token\ntoken=t\nmonthly_budget_usd=500\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	benv := l.runner().agentProxyEnv("capped", []string{"CLAUDE_CODE_OAUTH_TOKEN=x"})
+	benv := l.runner().proxy.agentProxyEnv("capped", []string{"CLAUDE_CODE_OAUTH_TOKEN=x"})
 	bh := l.swapAgents(nil)
 	if bh == nil {
 		t.Fatalf("budgeted profile with router off did not start proxy: %v", benv)
@@ -69,7 +67,7 @@ func TestTheRunDirIsRegisteredBeforeTheProxyStarts(t *testing.T) {
 	t.Parallel()
 	state := t.TempDir()
 	l := &launcher{dir: state, launcherPID: 4242}
-	h, _, err := l.runner().startAgentHop(agentproxy.Options{}, "")
+	h, _, err := l.runner().proxy.startAgentHop(agentproxy.Options{}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +86,9 @@ func TestTheRunDirIsRegisteredBeforeTheProxyStarts(t *testing.T) {
 // cache without a data race (run under -race).
 func TestConcurrentResolvesShareTheCacheWithoutARace(t *testing.T) {
 	l, h, _ := proxyFixture(t, map[string]string{"gw": "type=provider\nprovider=codex\nmodel=m1\n"})
-	resolve := h.resolver(l.runtimeEnv())
+	now := time.Unix(1000, 0)
+	resolve := h.targetResolver(l.runtimeEnv(), gatewayd.TargetCacheConfig{Now: func() time.Time { return now }})
+	defer h.stop()
 	for range 20 {
 		var wg sync.WaitGroup
 		for range 8 {
@@ -99,30 +99,43 @@ func TestConcurrentResolvesShareTheCacheWithoutARace(t *testing.T) {
 			}()
 		}
 		wg.Wait()
-		h.mu.Lock()
-		for _, e := range h.targets {
-			e.at = time.Now().Add(-2 * gatewayd.FailureKept) // expired: the next round resolves it again
-		}
-		h.mu.Unlock()
+		now = now.Add(2 * gatewayd.FailureKept)
+
 	}
 }
 
 // A cached target whose adapter has exited is resolved again, not served to
 // fail every later request.
 func TestATargetWhoseAdapterDiedIsResolvedAgain(t *testing.T) {
-	l, h, _ := proxyFixture(t, map[string]string{"gw": "type=provider\nprovider=codex\nmodel=m1\n"})
-	dead := exec.Command("true")
-	if err := dead.Run(); err != nil {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "gw.conf"), []byte("type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	id := "gw"
-	stale := &target{t: agentproxy.Target{Base: &url.URL{Scheme: "http", Host: "127.0.0.1:1"}}, lease: &daemonclient.DaemonLease{PID: dead.Process.Pid}}
-	stale.once.Do(func() {})
-	h.targets[id] = stale
-	tg, err := h.resolver(l.runtimeEnv())(agentproxy.Pick{Word: "gw", Model: "m1"})
-	if err == nil || tg.Base != nil {
-		t.Fatalf("the dead adapter's target was served: %+v %v", tg, err)
+	l, h := &launcher{dir: dir}, &agentHop{}
+	defer h.stop()
+	dead := false
+	resolve := h.targetResolver(l.runtimeEnv(), gatewayd.TargetCacheConfig{
+		Gateway: func(target agentproxy.Target, _ agentproxy.Pick) (agentproxy.Target, func() bool, error) {
+			host := "127.0.0.1:1"
+			if dead {
+				host = "127.0.0.1:2"
+			}
+			target.Base = &url.URL{Scheme: "http", Host: host}
+			return target, func() bool { return dead }, nil
+		},
+	})
+	pick := agentproxy.Pick{Word: "gw", Model: "m1"}
+	old, err := resolve(pick)
+	if err != nil || old.Base.Host != "127.0.0.1:1" {
+		t.Fatalf("initial adapter: %v %v", old.Base, err)
 	}
+	old.Release()
+	dead = true
+	tg, err := resolve(pick)
+	if err != nil || tg.Base.Host != "127.0.0.1:2" {
+		t.Fatalf("did not replace dead adapter: %v %v", tg.Base, err)
+	}
+	tg.Release()
 }
 
 // Different models on one gateway profile share one target and one subagent
@@ -144,7 +157,7 @@ func TestGatewayPicksShareOneTargetPerProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{dir: state, profileDirs: profiles, libexec: bin}
-	h := &agentHop{targets: map[string]*target{}}
+	h := &agentHop{}
 	defer h.stop()
 	resolve := h.resolver(l.runtimeEnv())
 
@@ -166,12 +179,6 @@ func TestGatewayPicksShareOneTargetPerProfile(t *testing.T) {
 
 	if t1.Base.String() != t2.Base.String() {
 		t.Fatalf("two models on one profile got different bases: %s vs %s", t1.Base, t2.Base)
-	}
-	h.mu.Lock()
-	nTargets, nAdapters := len(h.targets), len(h.adapters)
-	h.mu.Unlock()
-	if nTargets != 1 || nAdapters != 1 {
-		t.Fatalf("want 1 target and 1 adapter hold per profile, got targets=%d adapters=%d", nTargets, nAdapters)
 	}
 	// Strict unconfigured tier still fails even when the profile target is cached.
 	if _, err := resolve(agentproxy.Pick{Word: "gw", Model: "opus", Strict: true}); err == nil || !strings.Contains(err.Error(), "no concrete model") {

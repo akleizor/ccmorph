@@ -60,12 +60,12 @@ func (flow *verbCLI) rm(args []string) int {
 	// one refusal. A stem with no private state of its own ("" from .conf, "."
 	// from ..conf) is never one of them: rm must not reach the profiles
 	// directory, and an empty operand stays the usage fault it always was.
-	if !profile.RemovableName(name) && !(profile.OwnStateName(name) && flow.env.hasConfName(name)) {
+	if !profile.RemovableName(name) && !(profile.OwnStateName(name) && flow.env.profiles.hasConfName(name)) {
 		return flow.env.rmBadName("rm", name)
 	}
 	// A name that differs only by case is refused before the leftover branch:
 	// on a volume that ignores letter case, profiles/GW2 is the real gw2.
-	if !flow.env.exists(name) && flow.env.caseTwin(name) != "" {
+	if !flow.env.exists(name) && flow.env.profiles.caseTwin(name) != "" {
 		flow.env.noProfile(name)
 		return 1
 	}
@@ -91,7 +91,7 @@ func (flow *verbCLI) rm(args []string) int {
 		flow.env.err("could not remove profile '" + name + "'")
 		return 1
 	}
-	delete(flow.env.cache.confReads, name) // what was removed must not be read back (GH-561)
+	delete(flow.env.profiles.cache.confReads, name) // what was removed must not be read back (GH-561)
 	cleanupRemovedProfile(flow.env, name, live, rawConf)
 	return finishProfileRemoval(flow.env, name)
 }
@@ -122,10 +122,10 @@ func cleanupRemovedProfile(l *runtimeEnv, name, live string, rawConf map[string]
 }
 
 func finishProfileRemoval(l *runtimeEnv, name string) int {
-	// The clear reads the active file's own content, not l.active(): that read
+	// The clear reads the active file's own content, not l.profiles.active(): that read
 	// refuses the legacy-length name a pre-#373 default can spell, and a refused
 	// read is an active file left naming a profile that no longer exists (#551).
-	active, _ := l.readActiveFile()
+	active, _ := l.profiles.readActiveFile()
 	clearedDefault := active == name
 	if clearedDefault {
 		if err := os.Remove(filepath.Join(l.dir, "active")); err != nil && !os.IsNotExist(err) {
@@ -134,7 +134,7 @@ func finishProfileRemoval(l *runtimeEnv, name string) int {
 		}
 	}
 	fmt.Println(l.colors.accent + "Removed" + l.colors.reset + " " + name)
-	if len(l.confNames()) == 0 {
+	if len(l.profiles.confNames()) == 0 {
 		// Nothing is left to be the default, so "set one: ccmorph use" would
 		// name a command with no profile to name — and the listing's own "No
 		// profiles yet" would answer it one line later. A home with no conf is
@@ -268,7 +268,7 @@ func (flow *verbCLI) mv(args []string) int {
 	// name must always be one every reader can read back, so every other word
 	// keeps the one refusal.
 	for i, n := range args[:2] {
-		if profile.ValidName(n) || (i == 0 && profile.OwnStateName(n) && flow.env.hasConfName(n)) {
+		if profile.ValidName(n) || (i == 0 && profile.OwnStateName(n) && flow.env.profiles.hasConfName(n)) {
 			continue
 		}
 		return flow.env.badName("mv", n)
@@ -293,7 +293,7 @@ func (flow *verbCLI) mv(args []string) int {
 		flow.env.err("'" + to + "' already exists")
 		return 1
 	}
-	if twin := flow.env.caseTwin(to); twin != "" {
+	if twin := flow.env.profiles.caseTwin(to); twin != "" {
 		flow.env.err(caseClashMsg(to, twin))
 		return 1
 	}
@@ -305,8 +305,8 @@ func (flow *verbCLI) mv(args []string) int {
 	}
 	// The rename moved the conf and the keychain move may have rewritten it:
 	// a read of either name must see what mv left (GH-561).
-	delete(flow.env.cache.confReads, from)
-	delete(flow.env.cache.confReads, to)
+	delete(flow.env.profiles.cache.confReads, from)
+	delete(flow.env.profiles.cache.confReads, to)
 	fmt.Println(flow.env.colors.accent + "Renamed" + flow.env.colors.reset + " " + flow.env.colors.bold + from + flow.env.colors.reset + " → " + flow.env.colors.bold + to + flow.env.colors.reset)
 	return 0
 }
@@ -353,7 +353,7 @@ func moveProfileState(l *runtimeEnv, from, to string) bool {
 		m.movedB = moveBridgeFiles(m.authRoot, from, to)
 		ok = m.movedB
 	}
-	if ok && l.active() == from {
+	if ok && l.profiles.active() == from {
 		ok = atomicWrite(filepath.Join(l.dir, "active"), to+"\n") == nil
 	}
 	if !ok {

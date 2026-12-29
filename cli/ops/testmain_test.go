@@ -26,12 +26,6 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func setLockWait(d time.Duration) (restore func()) {
-	old := paths.LockWait
-	paths.LockWait = d
-	return func() { paths.LockWait = old }
-}
-
 func mustRead(t *testing.T, path string) string {
 	t.Helper()
 	b, err := os.ReadFile(path)

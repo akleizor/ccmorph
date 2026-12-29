@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
@@ -94,7 +96,7 @@ type Server struct {
 	control     controlState
 	pool        profilePool
 	binaryCheck binaryVerdict
-	routes      routeCache
+	routes      *TargetCache
 }
 
 // binaryVerdict serializes probes and reuses the verdict while the installed file is unchanged.
@@ -120,8 +122,21 @@ func (v *binaryVerdict) check(runningID, path string, probe func(string) string)
 	if v.realPath == realPath && v.modUnixNano == st.ModTime().UnixNano() && v.size == st.Size() {
 		return v.outdated
 	}
+	if !bridge.IsCoreIdentityOlder("legacy", runningID) {
+		return false
+	}
+	if probe == nil {
+		return bridge.OnDiskBinaryOutdated(runningID, realPath, nil)
+	}
+	version := strings.TrimSpace(probe(realPath))
+	diskID := fmt.Sprintf("%s|%d|ondisk", version, st.ModTime().UnixNano())
+	// An unversioned identity sorts before every parseable core identity.
+	// Use the bridge parser to reject a failed probe without caching the fallback.
+	if !bridge.IsCoreIdentityOlder("legacy", diskID) {
+		return bridge.OnDiskBinaryOutdated(runningID, realPath, nil)
+	}
 	v.realPath, v.modUnixNano, v.size = realPath, st.ModTime().UnixNano(), st.Size()
-	v.outdated = bridge.OnDiskBinaryOutdated(runningID, realPath, probe)
+	v.outdated = bridge.IsCoreIdentityOlder(runningID, diskID)
 	return v.outdated
 }
 
@@ -152,20 +167,16 @@ type profilePool struct {
 	nextLease   uint64
 }
 
-// routeCache holds stamp-cached metadata and non-gateway targets for ccmorph serve.
-type routeCache struct {
-	confMeta map[string]*CachedConfMeta
-	nonGW    map[string]*nonGWTarget
-	bridges  []heldBridge
-}
-
 // ServerConfig configures a gateway daemon. StartInst defaults to adapter.StartInstance.
 type ServerConfig struct {
-	StateDir    string
-	ProfileDirs string
-	Supervised  bool
-	Logf        func(string, ...any)
-	StartInst   func(adapter.InstanceOptions) (*adapter.Instance, error)
+	Core          string // Executable used to start provider bridges.
+	AnthropicBase *url.URL
+	StateDir      string
+	ProfileDirs   string
+	Supervised    bool
+	Logf          func(string, ...any)
+	StartInst     func(adapter.InstanceOptions) (*adapter.Instance, error)
+	coreID        string
 }
 
 // NewServer constructs a daemon Server for cfg.StateDir.
@@ -185,8 +196,11 @@ func NewServer(cfg ServerConfig) *Server {
 		profIdle = defaultSupervisedProfileIdle
 		daemonIdle = 0
 	}
+	if cfg.coreID == "" {
+		cfg.coreID = daemonCoreID()
+	}
 	binPath, _ := os.Executable()
-	return &Server{
+	d := &Server{
 		stateDir:    cfg.StateDir,
 		profileDirs: cfg.ProfileDirs,
 		supervised:  cfg.Supervised,
@@ -194,7 +208,7 @@ func NewServer(cfg ServerConfig) *Server {
 		startInst:   cfg.StartInst,
 		control: controlState{
 			sockPath:     daemonclient.DaemonSocketPath(cfg.StateDir),
-			binID:        daemonCoreID(),
+			binID:        cfg.coreID,
 			binPath:      binPath,
 			versionProbe: bridge.BinaryFileVersion,
 			proxyEnv:     daemonclient.AmbientProxyFingerprint(),
@@ -206,11 +220,12 @@ func NewServer(cfg ServerConfig) *Server {
 			profiles:    map[string]*daemonProfile{},
 			leases:      map[uint64]*activeLease{},
 		},
-		routes: routeCache{
-			confMeta: map[string]*CachedConfMeta{},
-			nonGW:    map[string]*nonGWTarget{},
-		},
 	}
+	d.routes = NewTargetCache(TargetCacheConfig{
+		StateDir: cfg.StateDir, ProfileDirs: cfg.ProfileDirs, Core: cfg.Core,
+		AnthropicBase: cfg.AnthropicBase, Gateway: d.resolveGatewayPick,
+	})
+	return d
 }
 
 // acquireControlLock serializes socket probe/drain/unlink/bind across processes
@@ -453,13 +468,10 @@ func (d *Server) Close() {
 			}
 		}
 		d.pool.profiles = map[string]*daemonProfile{}
-		d.routes.confMeta = map[string]*CachedConfMeta{}
-		bridges := d.routes.bridges
-		d.routes.bridges = nil
-		d.routes.nonGW = map[string]*nonGWTarget{}
 		d.mu.Unlock()
 
 		close(d.control.done)
+		d.routes.Close()
 		if srv != nil {
 			if shutdownTimeout <= 0 {
 				if wasDraining && zeroLeases {
@@ -481,26 +493,23 @@ func (d *Server) Close() {
 		for _, inst := range insts {
 			inst.Close()
 		}
-		for _, hb := range bridges {
-			hb.b.Release(hb.auth)
-		}
 	})
 }
 
+func (d *Server) resolveTarget(pick agentproxy.Pick) (agentproxy.Target, error) {
+	t, err := d.routes.Resolve(pick)
+	if errors.Is(err, os.ErrNotExist) {
+		d.Evict(pick.Word)
+	}
+	return t, err
+}
+
 func (d *Server) statProfileStamp(name string) (ConfStamp, error) {
-	if !profile.ValidName(name) {
-		return ConfStamp{}, fmt.Errorf("invalid profile name %q", name)
-	}
-	confPath := filepath.Join(d.stateDir, name+".conf")
-	st, err := os.Stat(confPath)
-	if err != nil {
+	stamp, err := statConfStamp(d.stateDir, name)
+	if err != nil && profile.ValidName(name) {
 		d.Evict(name)
-		if errors.Is(err, os.ErrNotExist) {
-			return ConfStamp{}, fmt.Errorf("profile %q: %w", name, os.ErrNotExist)
-		}
-		return ConfStamp{}, err
 	}
-	return ConfStamp{ModUnixNano: st.ModTime().UnixNano(), Size: st.Size()}, nil
+	return stamp, err
 }
 
 func profileNeedsRestart(dp *daemonProfile, model string, stamp ConfStamp) bool {
@@ -688,7 +697,6 @@ func (d *Server) expireIdleDaemon(gen uint64) {
 func (d *Server) Evict(name string) {
 	var toClose *adapter.Instance
 	d.mu.Lock()
-	delete(d.routes.confMeta, name)
 	if dp := d.pool.profiles[name]; dp != nil {
 		dp.evicted = true
 		dp.evict.cancel()
@@ -698,11 +706,8 @@ func (d *Server) Evict(name string) {
 			dp.inst = nil
 		}
 	}
-	if e := d.routes.nonGW[name]; e != nil {
-		e.evicted = true
-		delete(d.routes.nonGW, name)
-	}
 	d.mu.Unlock()
+	d.routes.Evict(name)
 	if toClose != nil {
 		toClose.Close()
 	}

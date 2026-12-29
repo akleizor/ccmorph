@@ -25,7 +25,6 @@ func TestResolveLaunchRefusesAnInvalidDefaultPointer(t *testing.T) {
 			dir:         state,
 			profileDirs: profileDirs,
 			logPath:     filepath.Join(t.TempDir(), "ccmorph.log"),
-			cache:       cacheState{memo: map[string]string{}},
 		}
 	}
 	if err := os.WriteFile(filepath.Join(state, "active"), []byte("ghost\n"), 0o600); err != nil {

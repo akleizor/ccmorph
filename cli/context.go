@@ -167,7 +167,7 @@ func contextProbeModel(l *runtimeEnv, name string, penv []string, explicit, defa
 	// mapped keeps the word, and the probe answers for it as it did before.
 	if resolved, ok := resolveTier(pmodel,
 		func(key string) (string, bool) { return envGet(penv, key) },
-		func(tier string) (string, bool) { return l.tierAlias(name, tier) }); ok && resolved != pmodel {
+		func(tier string) (string, bool) { return l.profiles.tierAlias(name, tier) }); ok && resolved != pmodel {
 		l.log("alias resolved profile=" + name + " alias=" + pmodel + " model=" + resolved)
 		pmodel = resolved
 	}
@@ -414,7 +414,7 @@ func projectContextSettings(l *runtimeEnv, name string, acwArg, penv []string, s
 			return false
 		}
 	} else {
-		saved, src := l.configStore("model-settings", name, "")
+		saved, src := l.profiles.configStore("model-settings", name, "")
 		if src != 0 {
 			return false
 		}
@@ -440,9 +440,9 @@ func (flow *contextProjector) prepareAndProject(name string, acwArg, penv []stri
 			acwArg = append(acwArg, "--strip", key)
 		}
 	}
-	prepare := flow.env.storeArgs("prepare-launch", name, "")
+	prepare := flow.env.profiles.storeArgs("prepare-launch", name, "")
 	prepare.Materialize = settingsArgv(flow.env, projection.usageHook, "materialize", name, projectionArgs(acwArg, penv)...)
-	_, rc := flow.env.runStore(prepare, os.Stderr)
+	_, rc := flow.env.profiles.runStore(prepare, os.Stderr)
 	switch rc {
 	case 0:
 		return 0
@@ -462,7 +462,7 @@ func (flow *contextProjector) projectSettings(name, saved string, acwArg, penv [
 	// The projection writes the settings the store reads — for a profile
 	// never launched, the generated settings are its layer — so the memoized
 	// reads read them again (#478).
-	flow.env.cache.storeReads = nil
+	flow.env.profiles.cache.storeReads = nil
 	if rc != 0 {
 		flow.env.err("could not generate settings for '" + name + "'")
 		return rc
@@ -531,7 +531,7 @@ func (flow *contextProjector) diagnostics(name string, pctInEnv bool, pct, maxou
 
 func (s *sessionState) contextProjection() contextProjection {
 	s.run.chosen = make(map[string]bool)
-	return contextProjection{metered: s.adapter.ticket.Metered(), usageHook: s.provider.usageHook, chosen: s.run.chosen, startProbe: s.startProbe}
+	return contextProjection{metered: s.routes.adapter.ticket.Metered(), usageHook: s.routes.provider.usageHook, chosen: s.run.chosen, startProbe: s.startProbe}
 }
 
 func (s *sessionState) startProbe(name string) {

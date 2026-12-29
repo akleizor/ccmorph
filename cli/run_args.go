@@ -60,7 +60,7 @@ func probeVerdict(code string) probeStatus { return ops.ProbeVerdict(code) }
 // the per-model override for the model it runs at — Claude Code consults those
 // before the top-level default, so the launch does too — else the profile's
 // own default. Empty when neither is saved (#356).
-func (flow *runtimeEnv) savedEffort(name, model string) string {
+func (flow *profileStore) savedEffort(name, model string) string {
 	if model != "" {
 		if v, rc := flow.configStore("get", name, "effort."+model); rc == 0 && v != "" {
 			return v

@@ -214,6 +214,7 @@ func TestApproveKeyHoldsTheLiveLockAloneBetweenItsReadAndItsRename(t *testing.T)
 // .claude.json. The approval must not rewrite the file under it; it lands once
 // the session ends, and the session's own save survives.
 func TestApproveKeyUnderALiveSessionKeepsTheSessionsSaveAndLandsWhenItEnds(t *testing.T) {
+	t.Parallel()
 	const key = "sk-issue-236-test-key"
 	const tail = "k-issue-236-test-key"
 	profiles := filepath.Join(t.TempDir(), "profiles")
@@ -230,7 +231,6 @@ func TestApproveKeyUnderALiveSessionKeepsTheSessionsSaveAndLandsWhenItEnds(t *te
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(setLockWait(0))
 
 	if err := ApproveKey(profiles, "p", key); !errors.Is(err, ErrProfileInUse) {
 		t.Fatalf("an open session must hold off the rewrite: %v", err)
@@ -243,7 +243,6 @@ func TestApproveKeyUnderALiveSessionKeepsTheSessionsSaveAndLandsWhenItEnds(t *te
 		t.Fatal(err)
 	}
 	// A standalone approval still waits for a brief holder to release SH.
-	t.Cleanup(setLockWait(time.Second))
 	fd := int(f.Fd())
 	unlocked := make(chan error, 1)
 	time.AfterFunc(50*time.Millisecond, func() { unlocked <- syscall.Flock(fd, syscall.LOCK_UN) })
@@ -270,8 +269,6 @@ func TestHelperApproveKeyProcess(t *testing.T) {
 	if os.Getenv("CCMORPH_TEST_APPROVE_CHILD") != "1" {
 		return
 	}
-	restore := setLockWait(0)
-	defer restore()
 	err := ApproveKey(os.Getenv("CCMORPH_TEST_PROFILES"), "p", os.Getenv("CCMORPH_TEST_KEY"))
 	switch {
 	case err == nil:
@@ -340,6 +337,7 @@ func TestTwoApprovalsAtOnceBothLand(t *testing.T) {
 // The repo's whole-file writers take the live lock exclusively; the approval
 // waits for one within paths.LockWait and writes nothing if it outlasts the wait.
 func TestApproveKeyWaitsOutAnExclusiveHolder(t *testing.T) {
+	t.Parallel()
 	profiles := filepath.Join(t.TempDir(), "profiles")
 	body := `{"numStartups":3}`
 	path := writeClaudeJSON(t, filepath.Join(profiles, "p"), body)
@@ -355,8 +353,6 @@ func TestApproveKeyWaitsOutAnExclusiveHolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	restore := setLockWait(0)
-	defer restore()
 
 	err = ApproveKey(profiles, "p", "sk-issue-236-test-key")
 

@@ -32,22 +32,49 @@ import (
 	"github.com/akleizor/ccmorph/util/wire"
 )
 
-// runtimeEnv is the invocation's configuration, paths and read caches.
+// runtimeEnv owns the invocation paths, environment, terminal style, and log.
 type runtimeEnv struct {
 	dir, libDir, libexec, profileDirs, logPath, version string
 	launcherPID                                         int
 	env                                                 envCfg
 	colors                                              palette
-	cache                                               *cacheState
+	claudeHelpMemo                                      *string
+	profiles                                            profileStore
 }
 
-// sessionState owns the live resources of one launcher invocation.
+// profileStore owns profile reads, writes and their command-scoped memos.
+type profileStore struct {
+	env   *runtimeEnv
+	cache *cacheState
+}
+
+// sessionState coordinates one launch and owns its child and resume state.
 type sessionState struct {
+	env    *runtimeEnv
+	mu     *sync.Mutex
+	routes *adapterSession
+	proxy  *proxySession
+	run    *sessionRunState
+}
+
+// adapterSession owns the launch's backend holds and reachability observations.
+type adapterSession struct {
 	env      *runtimeEnv
 	mu       *sync.Mutex
 	adapter  *adapterState
 	provider *providerState
-	run      *sessionRunState
+}
+
+// proxySession owns the local proxy and accesses the adapter session to refresh its origin.
+type proxySession struct {
+	env    *runtimeEnv
+	routes *adapterSession
+	state  *proxyState
+}
+
+type proxyState struct {
+	mu     sync.Mutex
+	agents *agentHop
 }
 
 // launchController dispatches CLI commands and drives the session entry point.
@@ -56,12 +83,19 @@ type launchController struct {
 	session *sessionState
 }
 
-func newSessionState(env *runtimeEnv) *sessionState {
-	return &sessionState{env: env, mu: &sync.Mutex{}, adapter: &adapterState{}, provider: &providerState{}, run: &sessionRunState{}}
+// newSessionState constructs the route-only session used by check and models.
+func newSessionState(env *runtimeEnv) *adapterSession {
+	return &adapterSession{env: env, mu: &sync.Mutex{}, adapter: &adapterState{}, provider: &providerState{}}
+}
+
+func bindSession(env *runtimeEnv, mu *sync.Mutex, adapter *adapterState, provider *providerState, run *sessionRunState, proxyState *proxyState) *sessionState {
+	routes := &adapterSession{env: env, mu: mu, adapter: adapter, provider: provider}
+	proxy := &proxySession{env: env, routes: routes, state: proxyState}
+	return &sessionState{env: env, mu: mu, routes: routes, proxy: proxy, run: run}
 }
 
 func newLaunchController(env *runtimeEnv) *launchController {
-	return &launchController{env: env, session: newSessionState(env)}
+	return &launchController{env: env, session: bindSession(env, &sync.Mutex{}, &adapterState{}, &providerState{}, &sessionRunState{}, &proxyState{})}
 }
 
 type envCfg struct {
@@ -75,7 +109,6 @@ type palette struct {
 }
 
 type cacheState struct {
-	memo       map[string]string
 	storeReads map[string]*storeMemo // one profile's store, parsed once per command (#478)
 	confReads  map[string]*confMemo  // one profile's conf, parsed once per command (GH-561)
 }
@@ -89,20 +122,19 @@ type adapterState struct {
 	// nil marks an ordinary launch. A guarded launch gets a private adapter,
 	// never a shared one: the shared listener serves its profile unguarded,
 	// and its allowance belongs to whoever started it.
-	ticket *budget.TicketBudget
+	ticket   *budget.TicketBudget
+	listings map[string]string // endpoint answers scoped to the launch pass
 }
 
 type providerState struct {
 	pid, td, auth, holder        string
 	bridge                       *bridge.SharedBridge
 	active, port, key, usageHook string
-	agents                       *agentHop // the agent proxy, once a session needed it
 }
 
 type sessionRunState struct {
-	listings    map[string]string // endpoint answers scoped to the launch pass
-	liveProfile string            // whose live lock this process holds (#205)
-	probes      []*exec.Cmd       // sizing probes this pass started, joined before it returns
+	liveProfile string      // whose live lock this process holds (#205)
+	probes      []*exec.Cmd // sizing probes this pass started, joined before it returns
 	child       *os.Process
 	forwarded   int
 	notice      string
@@ -151,7 +183,7 @@ func (l *launchController) launchMain(args []string) int {
 		fmt.Fprintln(os.Stderr, "ccmorph: "+ticketErr.Error())
 		return 1
 	}
-	l.session.adapter.ticket = ticket
+	l.session.routes.adapter.ticket = ticket
 	if ticket != nil {
 		// Only the private adapter child receives the checked pair.
 		for _, k := range profile.TicketBudgetEnv {
@@ -210,7 +242,7 @@ func (l *launchController) runLaunchMain(args []string, ticket *budget.TicketBud
 			}
 			return rc
 		}
-		if l.session.adapter.ticket != nil {
+		if l.session.routes.adapter.ticket != nil {
 			// A hop moves the conversation to another profile's route, which
 			// this launch's allowance does not guard and its remaining total
 			// does not describe: refuse rather than let the hop end the guard
@@ -277,7 +309,8 @@ func announceRelayNext(l *sessionState, next *relayNext) string {
 }
 
 func newLauncherFromEnv() *launchController {
-	l := &runtimeEnv{cache: &cacheState{memo: map[string]string{}}}
+	l := &runtimeEnv{}
+	l.profiles = profileStore{env: l, cache: &cacheState{}}
 	c := newLaunchController(l)
 	get := func(k string) string { v := os.Getenv(k); os.Unsetenv(k); return v }
 	l.dir = get("_CCMORPH_DIR")
@@ -419,18 +452,18 @@ func (l *sessionState) signals(ch chan os.Signal, stop <-chan struct{}, sigExit 
 }
 
 func (l *sessionState) stopHelpers() {
-	l.swapAgents(nil).stop()
-	l.providerStop()
-	l.adapterStop()
+	l.proxy.swapAgents(nil).stop()
+	l.routes.providerStop()
+	l.routes.adapterStop()
 }
 
 // swapAgents sets the agent proxy under the lock (the signal goroutine stops it
 // too) and returns the one it replaced.
-func (l *sessionState) swapAgents(h *agentHop) *agentHop {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	old := l.provider.agents
-	l.provider.agents = h
+func (l *proxySession) swapAgents(h *agentHop) *agentHop {
+	l.state.mu.Lock()
+	defer l.state.mu.Unlock()
+	old := l.state.agents
+	l.state.agents = h
 	return old
 }
 
@@ -521,14 +554,14 @@ func (l *runtimeEnv) logInit() {
 // reasons go to errw. A crash is status 2, as a crashed helper process gave. A save
 // drops every memoized read — what it wrote is not what they saw; the store's own
 // reads (#478) and the conf's (GH-561), since the save ops rewrite the conf.
-func (l *runtimeEnv) runStore(a store.StoreArgs, errw io.Writer) (string, int) {
+func (l *profileStore) runStore(a store.StoreArgs, errw io.Writer) (string, int) {
 	var wrote bool
 	a.Wrote = &wrote
 	type res struct {
 		out string
 		rc  int
 	}
-	r, ok := try(l, "config-store "+a.Op, func() res { out, rc := store.ConfigStore(a, errw); return res{out, rc} })
+	r, ok := try(l.env, "config-store "+a.Op, func() res { out, rc := store.ConfigStore(a, errw); return res{out, rc} })
 	if !ok || wrote {
 		l.cache.storeReads = nil
 		l.cache.confReads = nil
@@ -552,7 +585,7 @@ type storeMemo struct {
 // command asks for. A refusal is kept too — a broken profile refuses every read
 // the same way — and replayed worded as the store words it. A panic is not
 // kept; the next read tries again, as each store call once did.
-func (l *runtimeEnv) storeRead(name string, errw io.Writer) (store.StoreRead, int) {
+func (l *profileStore) storeRead(name string, errw io.Writer) (store.StoreRead, int) {
 	if m, ok := l.cache.storeReads[name]; ok {
 		if m.read == nil {
 			fmt.Fprint(errw, m.why)
@@ -564,7 +597,7 @@ func (l *runtimeEnv) storeRead(name string, errw io.Writer) (store.StoreRead, in
 		r   store.StoreRead
 		err error
 	}
-	a, ok := try(l, "config-store read", func() answer { r, err := store.ConfigStoreRead(l.storeArgs("", name, "")); return answer{r, err} })
+	a, ok := try(l.env, "config-store read", func() answer { r, err := store.ConfigStoreRead(l.storeArgs("", name, "")); return answer{r, err} })
 	if !ok {
 		return store.StoreRead{}, 2
 	}
@@ -588,7 +621,7 @@ func (l *runtimeEnv) storeRead(name string, errw io.Writer) (store.StoreRead, in
 // storeCall is the one way the cli reaches the store: a read op is answered from
 // the per-profile memo, anything else runs the store — a save, which drops the
 // memo so the next read sees what it wrote (#478).
-func (l *runtimeEnv) storeCall(verb, name, key string, errw io.Writer) (string, int) {
+func (l *profileStore) storeCall(verb, name, key string, errw io.Writer) (string, int) {
 	switch verb {
 	case "get", "model-settings", "snapshot":
 		r, rc := l.storeRead(name, errw)
@@ -606,11 +639,11 @@ func (l *runtimeEnv) storeCall(verb, name, key string, errw io.Writer) (string, 
 	return l.runStore(l.storeArgs(verb, name, key), errw)
 }
 
-func (l *runtimeEnv) configStore(verb, name, key string) (string, int) {
+func (l *profileStore) configStore(verb, name, key string) (string, int) {
 	return l.storeCall(verb, name, key, os.Stderr)
 }
 
-func (l *runtimeEnv) configStoreQ(verb, name, key string) (string, int) {
+func (l *profileStore) configStoreQ(verb, name, key string) (string, int) {
 	return l.storeCall(verb, name, key, io.Discard)
 }
 
@@ -631,14 +664,15 @@ func envDrop(env []string, key string) []string { return wire.EnvDrop(env, key) 
 
 // claudeHelp is the installed claude's --help, read once for the verb and arity tables.
 func (l *runtimeEnv) claudeHelp() string {
-	if v, ok := l.cache.memo["claude --help"]; ok {
-		return v
+	if l.claudeHelpMemo != nil {
+		return *l.claudeHelpMemo
 	}
 	cmd := exec.Command("claude", "--help")
 	cmd.Env = budget.WithoutTicketBudget(cmd.Environ())
 	help, _ := cmd.Output()
-	l.cache.memo["claude --help"] = string(help)
-	return string(help)
+	text := string(help)
+	l.claudeHelpMemo = &text
+	return text
 }
 
 // claudeArity is the option arity table the argv walkers read, from claudeHelp.

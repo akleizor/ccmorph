@@ -2,13 +2,16 @@ package shim
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/netroute"
@@ -31,7 +34,7 @@ type Options struct {
 	Port                                        int
 	Target                                      string
 	Budget                                      *budget.TicketBudget // direct paid boundary
-	Guarded                                     bool               // translated front; allowance lives downstream
+	Guarded                                     bool                 // translated front; allowance lives downstream
 	PreserveIDs, RandomDeviceID, RetryTransport bool
 	EnsureModel                                 func(ctx context.Context, model string) error // in-process model preparation
 }
@@ -226,39 +229,64 @@ func runShim(h Hooks, argv []string) int {
 	if err != nil {
 		return fail(err.Error())
 	}
-	parentGone := watchShimParent(srv, args.parentPID)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	parentGone := watchShimParent(ctx, args.parentPID)
 	// Every shim start runs closed-day compaction in the background, so it
 	// never waits on a manual report (#513).
 	MoveFlatRowsAsync()
 	fmt.Printf("shim :%d -> %s\n", ln.Addr().(*net.TCPAddr).Port, args.options.Target)
-	err = srv.Serve(ln)
+	result := make(chan error, 1)
+	go func() { result <- srv.Serve(ln) }()
 	select {
+	case err := <-result:
+		return fail(errors.Join(err, shutdownShim(srv)).Error())
+	case <-ctx.Done():
 	case <-parentGone:
-		return 0
-	default:
 	}
-	if err != nil {
-		return fail(err.Error())
+	stopErr := shutdownShim(srv)
+	if err := <-result; !errors.Is(err, http.ErrServerClosed) {
+		return fail(errors.Join(err, stopErr).Error())
+	}
+	if stopErr != nil {
+		fmt.Fprintln(os.Stderr, "shim:", stopErr)
 	}
 	return 0
 }
 
-func watchShimParent(srv *http.Server, parentPID []string) <-chan struct{} {
+// An orphan must exit promptly even if a stream is still open.
+const shimShutdownTimeout = 500 * time.Millisecond
+
+func shutdownShim(srv *http.Server) error {
+	ctx, cancel := context.WithTimeout(context.Background(), shimShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		return errors.Join(err, srv.Close())
+	}
+	return nil
+}
+
+func watchShimParent(ctx context.Context, parentPID []string) <-chan struct{} {
+	if len(parentPID) != 1 {
+		return nil
+	}
 	parentGone := make(chan struct{})
-	if len(parentPID) == 1 {
-		// ccmorph-adapter's contract: die with the launcher even under SIGKILL,
-		// which no in-process cleanup can cover. An orphan has nothing to flush.
-		watched, _ := strconv.Atoi(parentPID[0])
-		go func() {
-			for {
-				time.Sleep(2 * time.Second)
+	// Die with the launcher even under SIGKILL, which no in-process cleanup can cover.
+	watched, _ := strconv.Atoi(parentPID[0])
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
 				if proc.Probe(watched) != proc.Alive {
 					close(parentGone)
-					_ = srv.Close()
 					return
 				}
 			}
-		}()
-	}
+		}
+	}()
 	return parentGone
 }

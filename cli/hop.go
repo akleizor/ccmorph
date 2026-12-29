@@ -100,7 +100,7 @@ func resolveHopProfile(l *runtimeEnv, slash bool, name string) (map[string]strin
 		l.noProfile(name)
 		return nil, 1, false
 	}
-	f, ok := l.read(name)
+	f, ok := l.profiles.read(name)
 	if !ok {
 		return nil, 1, false
 	}
@@ -215,7 +215,7 @@ func (flow *sessionState) hopCheck(name string, f map[string]string) bool {
 		return true // the target's own launch reports this in its own words
 	}
 	if typ == "provider" {
-		if why := flow.providerStartRefusal(name); why != "" {
+		if why := flow.routes.providerStartRefusal(name); why != "" {
 			flow.refuseHop(name, why)
 			return false
 		}
@@ -243,7 +243,7 @@ func (flow *sessionState) hopCheck(name string, f map[string]string) bool {
 			return flow.hopGateway(name, f["base_url"], f["api_key"], f["env.CCMORPH_UPSTREAM_PROXY"])
 		}
 	}
-	if why := flow.routeRefusal(name); why != "" {
+	if why := flow.routes.routeRefusal(name); why != "" {
 		flow.refuseHop(name, why)
 		fmt.Fprintln(os.Stderr, "  Check the route: ccmorph doctor "+name)
 		return false
@@ -327,7 +327,7 @@ func (flow *sessionState) hopChoices(current string) {
 // for the bare /ccmorph:hop hook to block with (#1118). Colours come from the
 // caller's theme: a hook's stdout is a pipe, so its reason arrives plain.
 func (flow *sessionState) hopChoicesText(current string) string {
-	names := flow.env.confNames()
+	names := flow.env.profiles.confNames()
 	if current == "" {
 		if len(names) == 0 {
 			return "No profiles yet — run: ccmorph add <name>"

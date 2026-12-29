@@ -56,15 +56,15 @@ var stages = map[string]func(l *launchController, args []string) int{
 		case "pair": // the GH-433 reference: save, then project, as two steps
 			op = "prepare-launch"
 		}
-		saved, code := l.env.configStore(op, name, "")
+		saved, code := l.env.profiles.configStore(op, name, "")
 		if code != 0 {
 			return 10
 		}
-		return (&contextProjector{env: l.env}).projectSettings(name, saved, opts, penv, l.session.provider.usageHook)
+		return (&contextProjector{env: l.env}).projectSettings(name, saved, opts, penv, l.session.routes.provider.usageHook)
 	},
 	"--adapter-start": func(l *launchController, args []string) int { // <profile> [model]
 		a := pad(args[1:], 2)
-		return rc(l.session.adapterStart(a[0], a[1]))
+		return rc(l.session.routes.adapterStart(a[0], a[1]))
 	},
 	"--invariant": func(l *launchController, args []string) int { // <profile> [pct] [max-output] [no-1m] [budget] [pct-in-env]
 		a := pad(args[1:], 6)
@@ -124,7 +124,7 @@ var stages = map[string]func(l *launchController, args []string) int{
 	// <op> <profile> [key]: the store's text; the change and materialize argv come
 	// from _CCM_CONFIG_{MODEL,EFFORT,SNAPSHOT,TYPE,ENDPOINT,CREDENTIAL} and _CCM_MATERIALIZE
 	"--config-store": func(l *launchController, args []string) int {
-		a := l.env.storeArgs(args[1], args[2], pad(args[3:], 1)[0])
+		a := l.env.profiles.storeArgs(args[1], args[2], pad(args[3:], 1)[0])
 		if m := os.Getenv("_CCM_MATERIALIZE"); m != "" {
 			a.Materialize = strings.Split(m, "\n")
 		}
@@ -141,7 +141,7 @@ var stages = map[string]func(l *launchController, args []string) int{
 	"--claude-subcommand": func(l *launchController, args []string) int { return rc(l.env.isClaudeSubcommand(args[1])) },
 	"--listing": func(l *launchController, args []string) int { // <base> <key> [<base> <key>...]: one launch's memo
 		for i := 1; i+1 < len(args); i += 2 {
-			body, ok := l.session.listing(args[i], args[i+1])
+			body, ok := l.session.routes.listing(args[i], args[i+1])
 			if !ok {
 				return 1
 			}

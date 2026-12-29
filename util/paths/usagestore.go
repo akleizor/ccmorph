@@ -274,7 +274,7 @@ func archiveFileStamp(path string) (FileStamp, bool) {
 // writer that made it, so its ctime must be older than this before a memo
 // trusts it. A variable so a test or a benchmark can make a fixture settled;
 // production keeps the constant.
-var ArchiveSettle = 2 * time.Second
+const ArchiveSettle = 2 * time.Second
 
 type archiveMemo struct {
 	stamp ArchiveStamp
@@ -301,8 +301,8 @@ func archiveMemoGet(dayPath string, stamp ArchiveStamp) ([]UsageArchiveRow, bool
 
 // archiveMemoPut remembers a successful read once its generation has settled.
 // A later read of the same identity is then a stat, not a byte.
-func archiveMemoPut(dayPath string, stamp ArchiveStamp, rows []UsageArchiveRow) {
-	if time.Since(time.Unix(0, max(stamp.Data.CTime, stamp.Meta.CTime))) < ArchiveSettle {
+func archiveMemoPut(dayPath string, stamp ArchiveStamp, rows []UsageArchiveRow, settle time.Duration) {
+	if time.Since(time.Unix(0, max(stamp.Data.CTime, stamp.Meta.CTime))) < settle {
 		return
 	}
 	archiveMemos.Lock()
@@ -335,7 +335,12 @@ func ReadUsageArchive(dayPath string) ([]UsageArchiveRow, error) {
 // ReadUsageArchiveObserved reads like ReadUsageArchive and calls onLoad with
 // the day path when at least one archive file is loaded, not on memo hits.
 func ReadUsageArchiveObserved(dayPath string, onLoad func(string)) ([]UsageArchiveRow, error) {
-	return readUsageArchive(dayPath, true, onLoad)
+	return ReadUsageArchiveObservedAfter(dayPath, onLoad, ArchiveSettle)
+}
+
+// ReadUsageArchiveObservedAfter uses settle as the minimum generation age for memo admission.
+func ReadUsageArchiveObservedAfter(dayPath string, onLoad func(string), settle time.Duration) ([]UsageArchiveRow, error) {
+	return readUsageArchive(dayPath, true, onLoad, settle)
 }
 
 // ReadUsageArchiveUncached reads and verifies usage/<day>.jsonl without
@@ -343,7 +348,7 @@ func ReadUsageArchiveObserved(dayPath string, onLoad func(string)) ([]UsageArchi
 // (migration and background compaction) uses this so scanning historical days
 // does not pin hundreds of megabytes in a long-lived daemon's heap.
 func ReadUsageArchiveUncached(dayPath string) ([]UsageArchiveRow, error) {
-	return readUsageArchive(dayPath, false, nil)
+	return readUsageArchive(dayPath, false, nil, 0)
 }
 
 type archiveFileEntry struct {
@@ -434,7 +439,7 @@ func buildArchiveRows(dayPath string, data []byte, files []archiveFileEntry) ([]
 	return rows, nil
 }
 
-func readUsageArchive(dayPath string, memoize bool, onLoad func(string)) ([]UsageArchiveRow, error) {
+func readUsageArchive(dayPath string, memoize bool, onLoad func(string), settle time.Duration) ([]UsageArchiveRow, error) {
 	stamp, haveStamp := UsageArchiveStamp(dayPath)
 	if memoize && haveStamp {
 		if rows, ok := archiveMemoGet(dayPath, stamp); ok {
@@ -458,7 +463,7 @@ func readUsageArchive(dayPath string, memoize bool, onLoad func(string)) ([]Usag
 	// changed in between is answered but never memoised.
 	if memoize && haveStamp {
 		if after, ok := UsageArchiveStamp(dayPath); ok && after == stamp {
-			archiveMemoPut(dayPath, after, rows)
+			archiveMemoPut(dayPath, after, rows, settle)
 		}
 	}
 	return rows, nil

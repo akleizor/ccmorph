@@ -1,0 +1,314 @@
+package gatewayd
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/profile"
+)
+
+// TargetCacheConfig configures one resolver and owns its backend holds.
+// Gateway acquires a non-native gateway target. Its Release ends the backend
+// hold; a non-nil liveness probe also opts that hold into idle eviction.
+type TargetCacheConfig struct {
+	StateDir, ProfileDirs, Core, LogPath string
+	AnthropicBase                        *url.URL
+	Gateway                              func(agentproxy.Target, agentproxy.Pick) (agentproxy.Target, func() bool, error)
+	CacheGateway                         bool // The session caches daemon leases; the server leases per request.
+	GatewayIdle                          time.Duration
+	Now                                  func() time.Time
+	AfterFunc                            func(time.Duration, func()) *time.Timer
+}
+
+// TargetCache owns one cached backend hold per profile. Each successful Resolve
+// borrows that hold until the returned target's Release is called.
+type TargetCache struct {
+	cfg      TargetCacheConfig
+	base     url.URL
+	mu       sync.Mutex
+	closed   bool
+	confMeta map[string]*CachedConfMeta
+	entries  map[string]*cachedTarget
+}
+
+type cachedTarget struct {
+	stamp             ConfStamp
+	once              sync.Once
+	t                 agentproxy.Target
+	err               error
+	at                time.Time
+	bridge            heldBridge
+	gatewayDead       func() bool
+	inFlight          int
+	evicted, released bool
+	idle              *time.Timer
+	generation        uint64
+	lastUse           time.Time
+}
+
+// NewTargetCache constructs a cache with independent ownership of its default URL.
+func NewTargetCache(cfg TargetCacheConfig) *TargetCache {
+	base := defaultAnthropicURL
+	if cfg.AnthropicBase != nil {
+		base = *cfg.AnthropicBase
+	}
+	if cfg.ProfileDirs == "" {
+		cfg.ProfileDirs = filepath.Join(cfg.StateDir, "profiles")
+	}
+	if cfg.LogPath == "" {
+		cfg.LogPath = os.DevNull
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.AfterFunc == nil {
+		cfg.AfterFunc = time.AfterFunc
+	}
+	return &TargetCache{cfg: cfg, base: base, confMeta: map[string]*CachedConfMeta{}, entries: map[string]*cachedTarget{}}
+}
+
+func statConfStamp(dir, name string) (ConfStamp, error) {
+	if !profile.ValidName(name) {
+		return ConfStamp{}, fmt.Errorf("invalid profile name %q", name)
+	}
+	st, err := os.Stat(filepath.Join(dir, name+".conf"))
+	if errors.Is(err, os.ErrNotExist) {
+		return ConfStamp{}, fmt.Errorf("profile %q: %w", name, os.ErrNotExist)
+	}
+	if err != nil {
+		return ConfStamp{}, err
+	}
+	return ConfStamp{ModUnixNano: st.ModTime().UnixNano(), Size: st.Size()}, nil
+}
+
+// Resolve acquires a target use. Call Release when the request, including its
+// response stream, is finished. Releases are idempotent.
+func (c *TargetCache) Resolve(pick agentproxy.Pick) (agentproxy.Target, error) {
+	meta, e, err := c.checkout(pick)
+	if err != nil {
+		return agentproxy.Target{}, err
+	}
+	if e == nil {
+		t, _, err := c.build(meta, pick)
+		if err == nil && t.Release == nil {
+			t.Release = func() {}
+		}
+		return t, err
+	}
+
+	e.once.Do(func() { c.populate(e, meta, pick) })
+	var once sync.Once
+	release := func() { once.Do(func() { c.releaseUse(pick.Word, e) }) }
+	if e.err != nil {
+		release()
+		return agentproxy.Target{}, e.err
+	}
+	t := e.t
+	if e.gatewayDead != nil {
+		if _, err := t.Spec().AdapterModel(pick); err != nil {
+			release()
+			return agentproxy.Target{}, err
+		}
+	}
+	t.Release = release
+	return t, nil
+}
+
+func (c *TargetCache) checkout(pick agentproxy.Pick) (*CachedConfMeta, *cachedTarget, error) {
+	var release func()
+	c.mu.Lock()
+	defer func() {
+		c.mu.Unlock()
+		if release != nil {
+			release()
+		}
+	}()
+	if c.closed {
+		return nil, nil, errors.New("target cache closed")
+	}
+	name := pick.Word
+	stamp, err := statConfStamp(c.cfg.StateDir, name)
+	e := c.entries[name]
+	if err != nil || c.needsRefresh(e, stamp, pick.RefreshHost) {
+		release = c.evictLocked(name)
+		e = nil
+	}
+	if err != nil {
+		delete(c.confMeta, name)
+		return nil, nil, err
+	}
+	meta := c.confMeta[name]
+	if meta == nil || meta.Stamp != stamp {
+		meta, err = loadProfileTargetMeta(c.cfg.StateDir, c.cfg.ProfileDirs, name, stamp)
+		if err != nil {
+			delete(c.confMeta, name)
+			return nil, nil, err
+		}
+		c.confMeta[name] = meta
+	}
+	if isGateway(meta.Type) && !c.cfg.CacheGateway {
+		return meta, nil, nil
+	}
+	if e == nil {
+		e = &cachedTarget{stamp: stamp}
+		c.entries[name] = e
+	}
+	e.cancelIdleLocked()
+	e.inFlight++
+	return meta, e, nil
+}
+
+func isGateway(typ string) bool { return typ == "apikey" || typ == "proxy" }
+
+func (c *TargetCache) needsRefresh(e *cachedTarget, stamp ConfStamp, host string) bool {
+	if e == nil || e.stamp != stamp {
+		return true
+	}
+	age := c.cfg.Now().Sub(e.at)
+	return (e.err != nil && age > FailureKept) ||
+		(e.t.OAuth != "" && age > SubTokenKept) || BridgeGone(e.bridge.b) ||
+		(e.gatewayDead != nil && e.gatewayDead()) ||
+		(host != "" && e.t.Base != nil && e.t.Base.Host == host)
+}
+
+func (c *TargetCache) build(meta *CachedConfMeta, pick agentproxy.Pick) (agentproxy.Target, func() bool, error) {
+	t, err := targetFromMeta(meta, c.base)
+	if err != nil {
+		return agentproxy.Target{}, nil, err
+	}
+	t, native, err := prepareGatewayTarget(meta.Env, t, pick.Word)
+	if err != nil || native {
+		return t, nil, err
+	}
+	if c.cfg.Gateway == nil {
+		return agentproxy.Target{}, nil, errors.New("no gateway adapter configured")
+	}
+	return c.cfg.Gateway(t, pick)
+}
+
+func (c *TargetCache) populate(e *cachedTarget, meta *CachedConfMeta, pick agentproxy.Pick) {
+	var t agentproxy.Target
+	var hb heldBridge
+	var dead func() bool
+	var err error
+	if isGateway(meta.Type) {
+		t, dead, err = c.build(meta, pick)
+	} else {
+		t, err = targetFromMeta(meta, c.base)
+		if err == nil {
+			t, hb.b, hb.auth, err = resolveNonGatewayTarget(meta.Type, meta.Env, t, c.cfg.StateDir,
+				c.cfg.ProfileDirs, c.cfg.Core, c.cfg.LogPath, pick.Word, ClaudeAuthCmd)
+		}
+	}
+	c.mu.Lock()
+	e.t, e.err, e.at, e.bridge, e.gatewayDead = t, err, c.cfg.Now(), hb, dead
+	c.mu.Unlock()
+}
+
+func (e *cachedTarget) cancelIdleLocked() {
+	e.generation++
+	if e.idle != nil {
+		e.idle.Stop()
+		e.idle = nil
+	}
+}
+
+func (e *cachedTarget) detachLocked() func() {
+	if !e.evicted || e.inFlight != 0 || e.released {
+		return nil
+	}
+	e.released = true
+	return func() {
+		e.bridge.b.Release(e.bridge.auth)
+		if e.t.Release != nil {
+			e.t.Release()
+		}
+	}
+}
+
+func (c *TargetCache) evictLocked(name string) func() {
+	e := c.entries[name]
+	if e == nil {
+		return nil
+	}
+	delete(c.entries, name)
+	e.evicted = true
+	e.cancelIdleLocked()
+	return e.detachLocked()
+}
+
+func (c *TargetCache) releaseUse(name string, e *cachedTarget) {
+	c.mu.Lock()
+	e.inFlight--
+	release := e.detachLocked()
+	if e.inFlight == 0 && !e.evicted && e.gatewayDead != nil && c.cfg.GatewayIdle > 0 {
+		e.lastUse = c.cfg.Now()
+		c.armIdleLocked(name, e, c.cfg.GatewayIdle)
+	}
+	c.mu.Unlock()
+	if release != nil {
+		release()
+	}
+}
+
+func (c *TargetCache) armIdleLocked(name string, e *cachedTarget, delay time.Duration) {
+	e.cancelIdleLocked()
+	gen := e.generation
+	e.idle = c.cfg.AfterFunc(delay, func() { c.releaseIdle(name, e, gen) })
+}
+
+func (c *TargetCache) releaseIdle(name string, e *cachedTarget, gen uint64) {
+	c.mu.Lock()
+	if e.generation != gen {
+		c.mu.Unlock()
+		return
+	}
+	if remaining := c.cfg.GatewayIdle - c.cfg.Now().Sub(e.lastUse); remaining > 0 {
+		c.armIdleLocked(name, e, remaining)
+		c.mu.Unlock()
+		return
+	}
+	release := c.evictLocked(name)
+	c.mu.Unlock()
+	if release != nil {
+		release()
+	}
+}
+
+// Evict drops a profile's metadata and ends its backend hold once drained.
+func (c *TargetCache) Evict(name string) {
+	c.mu.Lock()
+	delete(c.confMeta, name)
+	release := c.evictLocked(name)
+	c.mu.Unlock()
+	if release != nil {
+		release()
+	}
+}
+
+// Close prevents new acquisitions and evicts all cached targets. Existing uses
+// keep their holds and release them as each target drains.
+func (c *TargetCache) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.confMeta = nil
+	var releases []func()
+	for name := range c.entries {
+		if release := c.evictLocked(name); release != nil {
+			releases = append(releases, release)
+		}
+	}
+	c.mu.Unlock()
+	for _, release := range releases {
+		release()
+	}
+}

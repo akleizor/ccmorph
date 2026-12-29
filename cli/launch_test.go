@@ -602,7 +602,7 @@ func TestConfNamesToleratesGlobMetacharactersInTheStateDir(t *testing.T) {
 			t.Fatal(err)
 		}
 		l := &launcher{dir: dir}
-		if got := l.verbs().confNames(); !slices.Equal(got, []string{"tok"}) {
+		if got := l.verbs().profiles.confNames(); !slices.Equal(got, []string{"tok"}) {
 			t.Fatalf("state dir ending in %q: got %q", meta, got)
 		}
 	}
@@ -664,7 +664,7 @@ func TestLaunchReadsHomeNotTheCwd(t *testing.T) {
 	t.Chdir(cwd)
 
 	l := fromEnv()
-	if got := l.verbs().accountModel("p1"); got != "from-account-home" {
+	if got := l.verbs().profiles.accountModel("p1"); got != "from-account-home" {
 		t.Fatalf("model = %q, want the account home's, not the cwd's", got)
 	}
 	if _, ok := l.runner().sessionFile("sess-138"); ok {
@@ -802,13 +802,13 @@ func TestAPassOffAProviderStopsItsBridge(t *testing.T) {
 	}
 
 	l, td := fresh()
-	l.runner().stopForeignBridge("codex", true)
+	l.runner().routes.stopForeignBridge("codex", true)
 	if _, err := os.Stat(td); err != nil || l.provider.active != "codex" {
 		t.Fatalf("staying on the provider must keep its bridge: %v active=%q", err, l.provider.active)
 	}
 
 	l, td = fresh()
-	l.runner().stopForeignBridge("gw", false)
+	l.runner().routes.stopForeignBridge("gw", false)
 	if _, err := os.Stat(td); err == nil {
 		t.Fatal("a pass off the provider must stop its bridge")
 	}
@@ -817,7 +817,7 @@ func TestAPassOffAProviderStopsItsBridge(t *testing.T) {
 	}
 
 	l, td = fresh()
-	l.runner().stopForeignBridge("other", true)
+	l.runner().routes.stopForeignBridge("other", true)
 	if _, err := os.Stat(td); err == nil {
 		t.Fatal("switching providers must stop the old bridge first")
 	}
@@ -1410,17 +1410,17 @@ func TestASessionEndingLeavesABridgeARouteUsesRunning(t *testing.T) {
 	bridgePID := probePID(t, strings.Fields(string(before))[0], "the bridge record must name the bridge's pid")
 	// A session of the profile joins the bridge the route started, then ends.
 	s := fx.freshLauncher()
-	if !s.runner().providerStart("codex") {
+	if !s.runner().routes.providerStart("codex") {
 		t.Fatal("the session must join the shared bridge")
 	}
 	if n := fx.bridgeStarts(); n != 1 {
 		t.Fatalf("the session must join, not replace, the route's bridge; %d started", n)
 	}
-	fx.l.runner().providerStop() // the route env process ends with its print
+	fx.l.runner().routes.providerStop() // the route env process ends with its print
 	if syscall.Kill(bridgePID, 0) != nil {
 		t.Fatal("the route env process ending must not stop the bridge the route uses")
 	}
-	s.runner().providerStop()
+	s.runner().routes.providerStop()
 	if syscall.Kill(bridgePID, 0) != nil {
 		t.Fatal("a session ending must not stop the bridge a live route uses")
 	}
@@ -1471,8 +1471,8 @@ func TestOneOfTwoRoutesRetiringLeavesTheOthersBridgeRunning(t *testing.T) {
 		t.Fatalf("the shared bridge must be recorded: %v", err)
 	}
 	bridgePID := probePID(t, strings.Fields(string(before))[0], "the bridge record must name the bridge's pid")
-	fx.l.runner().providerStop() // each route env process ends with its print
-	r2.runner().providerStop()
+	fx.l.runner().routes.providerStop() // each route env process ends with its print
+	r2.runner().routes.providerStop()
 	release() // the session leaves
 	if rc := fx.freshLauncher().routeStop([]string{handleOf(out1)}); rc != 0 {
 		t.Fatalf("route stop failed: rc=%d", rc)
@@ -1889,7 +1889,6 @@ func TestSetupDirRefusesALaunchWithoutItsLiveLock(t *testing.T) {
 	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(setLockWait(0))
 	l := &launcher{profileDirs: profiles}
 	if l.runner().setupDir("p", "proxy", liveRefuse) {
 		t.Fatal("a launch that could not take its live lock must not start claude")
@@ -1920,7 +1919,6 @@ func TestPersonAnswersRequiresTheLiveLockBeforeClaudeStarts(t *testing.T) {
 	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(setLockWait(0))
 	l := &launcher{profileDirs: profiles}
 	saved := os.Stderr
 	r, w, err := os.Pipe()
@@ -1968,7 +1966,6 @@ func TestSetupDirProceedsForVerbsThatStartNoSession(t *testing.T) {
 		if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(setLockWait(0))
 		l := &launcher{profileDirs: profiles}
 		saved := os.Stderr
 		r, w, err := os.Pipe()
@@ -2053,7 +2050,6 @@ func TestSetupDirLeavesTheAuthFilesToALaunchWhenTheLiveLockCannotBeMade(t *testi
 				t.Fatal(err)
 			}
 			blocker := cliBlockLiveLockDir(t, profiles)
-			t.Cleanup(setLockWait(0))
 			t.Cleanup(func() { store.ReleaseLive(profiles, "p") })
 
 			ok, note := setupDirStderr(t, &launcher{profileDirs: profiles}, "p", "proxy", tc.policy)
@@ -2119,7 +2115,6 @@ func TestSetupDirStillRefusesAnInvalidAuthFileWhenTheLiveLockCannotBeMade(t *tes
 				t.Fatal(err)
 			}
 			cliBlockLiveLockDir(t, profiles)
-			t.Cleanup(setLockWait(0))
 			t.Cleanup(func() { store.ReleaseLive(profiles, "p") })
 
 			ok, note := setupDirStderr(t, &launcher{profileDirs: profiles}, "p", "proxy", tc.policy)
@@ -2304,7 +2299,7 @@ func TestAGatewayThatRejectsTheKeyRefusesTheLaunchBeforeAnyAdapter(t *testing.T)
 			}
 			saved := os.Stderr
 			os.Stderr = w
-			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv}, cache: cacheState{memo: map[string]string{}}}
+			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv}}
 			_, rc := l.runner().launch("gw374", false, false, tc.argv)
 			w.Close()
 			os.Stderr = saved
@@ -2362,7 +2357,7 @@ func TestAnAdapterRefusalStandsAlone(t *testing.T) {
 			saved := os.Stderr
 			os.Stderr = w
 			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launcherPID: os.Getpid()}
-			ok := l.runner().adapterStart("gw374b", "")
+			ok := l.runner().routes.adapterStart("gw374b", "")
 			w.Close()
 			os.Stderr = saved
 			outB, _ := io.ReadAll(r)
@@ -2428,7 +2423,7 @@ func TestALaunchThatOpensNoSessionPassesThroughADeadGateway(t *testing.T) {
 			}
 			saved := os.Stderr
 			os.Stderr = w
-			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv}, cache: cacheState{memo: map[string]string{}}}
+			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv}}
 			_, rc := l.runner().launch("gw650", false, false, argv)
 			w.Close()
 			os.Stderr = saved
@@ -2496,7 +2491,7 @@ func TestALoneVersionStaysAPromptOffTheRunVerb(t *testing.T) {
 			}
 			savedErr := os.Stderr
 			os.Stderr = w
-			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv}, cache: cacheState{memo: map[string]string{}}}
+			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv}}
 			_, rc := l.runner().launch(tc.name, false, tc.native, tc.argv)
 			w.Close()
 			os.Stderr = savedErr
@@ -3035,7 +3030,7 @@ func TestARunOnAGatewayThatNeverAnswersExitsTheGatewayClass(t *testing.T) {
 		}
 		saved := os.Stderr
 		os.Stderr = w
-		l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv}, cache: cacheState{memo: map[string]string{}}}
+		l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv}}
 		_, rc := l.runner().launch("gw723", false, false, nil)
 		w.Close()
 		os.Stderr = saved
@@ -3078,20 +3073,20 @@ func TestAWrongAnswerIsRetriedInsteadOfReadFromTheListingMemo(t *testing.T) {
 	}))
 	defer srv.Close()
 	synctest.Test(t, func(t *testing.T) {
-		l := &launcher{cache: cacheState{memo: map[string]string{}}}
+		l := &launcher{}
 		base, key := srv.URL, "k"
 		// The picker's ask, which the pass memoizes before it finds the body
 		// is not a listing.
-		if body, ok := l.runner().listing(base, key); !ok || !strings.Contains(body, `"error"`) {
+		if body, ok := l.runner().routes.listing(base, key); !ok || !strings.Contains(body, `"error"`) {
 			t.Fatalf("the first ask must answer the malformed body: %q %v", body, ok)
 		}
-		if !l.runner().awaitListing("gw", base, key) {
+		if !l.runner().routes.awaitListing("gw", base, key) {
 			t.Fatal("a listing that arrived on a retry must end the wait, not exit the gateway class")
 		}
 		if n := asks.Load(); n != 3 {
 			t.Fatalf("the gateway was asked %d time(s), want 3 (the picker's ask and one per retry): a malformed answer must not be memoized across the wait", n)
 		}
-		if body, ok := l.runner().listing(base, key); !ok || !strings.Contains(body, "wanted") {
+		if body, ok := l.runner().routes.listing(base, key); !ok || !strings.Contains(body, "wanted") {
 			t.Fatalf("the recovered listing must be the memo's answer, got %q %v", body, ok)
 		}
 	})
@@ -3288,7 +3283,7 @@ func TestMeteredLaunchRequiresPrivateGateway(t *testing.T) {
 	defer up.Close()
 	l := &launcher{dir: t.TempDir(), launcherPID: os.Getpid(), adapter: adapterState{ticket: &budget.TicketBudget{Reserve: 1}}}
 	defer l.stopHelpers()
-	env := l.runner().agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=" + up.URL})
+	env := l.runner().proxy.agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=" + up.URL})
 	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
 	if base == up.URL || !strings.HasPrefix(base, "http://127.0.0.1:") {
 		t.Fatal(base)
@@ -3302,7 +3297,7 @@ func TestMeteredLaunchRequiresPrivateGateway(t *testing.T) {
 		t.Fatalf("status=%d hits=%d", resp.StatusCode, hits.Load())
 	}
 	t.Setenv("NO_PROXY", "*")
-	env = l.runner().agentProxyEnv("native", nil)
+	env = l.runner().proxy.agentProxyEnv("native", nil)
 	if addr, _ := envGet(env, "HTTPS_PROXY"); !strings.HasPrefix(addr, "http://127.0.0.1:") {
 		t.Fatal("missing native proxy")
 	}
@@ -3314,7 +3309,7 @@ func TestMeteredLaunchRequiresPrivateGateway(t *testing.T) {
 	if err := os.WriteFile(l.dir, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if l.runner().agentProxyEnv("native", []string{"A=1"}) != nil {
+	if l.runner().proxy.agentProxyEnv("native", []string{"A=1"}) != nil {
 		t.Fatal("proxy failure allowed unguarded session")
 	}
 }
@@ -3365,7 +3360,7 @@ func TestMeteredLaunchSuppressesRouterAndAllowsProviderBridge(t *testing.T) {
 		launcherPID: os.Getpid(),
 		adapter:     adapterState{ticket: &budget.TicketBudget{Remaining: 1000, Reserve: 1}, guardedStop: func() {}},
 	}
-	env := l.runner().agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:19999"})
+	env := l.runner().proxy.agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:19999"})
 	if got, _ := envGet(env, "ANTHROPIC_BASE_URL"); got != "http://127.0.0.1:19999" {
 		t.Fatalf("metered gateway with guarded adapter should not wrap in router agentproxy, got %q", got)
 	}
@@ -3373,11 +3368,11 @@ func TestMeteredLaunchSuppressesRouterAndAllowsProviderBridge(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(state, "agy.conf"), []byte("type=provider\nprovider=agy\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if why := l.runner().providerStartRefusal("agy"); strings.Contains(why, "CCMORPH_REMAINING_BUDGET_MICRO_USD") {
+	if why := l.runner().routes.providerStartRefusal("agy"); strings.Contains(why, "CCMORPH_REMAINING_BUDGET_MICRO_USD") {
 		t.Fatalf("metered launch should not hit static provider refusal: %q", why)
 	}
 	lStatic := &launcher{dir: state, adapter: adapterState{ticket: &budget.TicketBudget{Remaining: 1000, MaxAttempt: 100}}}
-	if why := lStatic.runner().providerStartRefusal("agy"); !strings.Contains(why, "CCMORPH_REMAINING_BUDGET_MICRO_USD") {
+	if why := lStatic.runner().routes.providerStartRefusal("agy"); !strings.Contains(why, "CCMORPH_REMAINING_BUDGET_MICRO_USD") {
 		t.Fatalf("static launch must still refuse shared provider bridge, got %q", why)
 	}
 }
@@ -3409,7 +3404,7 @@ func TestAdapterStartRefusesANonExecutableCore(t *testing.T) {
 	saved := os.Stderr
 	os.Stderr = w
 	l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launcherPID: os.Getpid()}
-	ok := l.runner().adapterStart("gw374b", "")
+	ok := l.runner().routes.adapterStart("gw374b", "")
 	w.Close()
 	os.Stderr = saved
 	outB, _ := io.ReadAll(r)

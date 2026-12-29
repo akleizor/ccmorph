@@ -1,19 +1,28 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
+	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"unicode"
+	"unicode/utf8"
 )
 
 func walkNonTestGo(tree fs.FS, visit func(path string, f *ast.File, fset *token.FileSet)) (int, error) {
@@ -638,97 +647,245 @@ deps:
 	}
 }
 
-// scanExportedMutableHooks flags (a) any exported package-level var with a
-// func(...) type or initialized to a func literal, and (b) any exported
-// package-level func Set*Hooks(...) global hook mutator.
-func scanExportedMutableHooks(tree fs.FS) ([]string, error) {
+// walkTypedPackages uses the Go tool's build selection and export data rather
+// than reimplementing module resolution, build tags, or the standard importer.
+type typedGuardScan func(*token.FileSet, []*ast.File, *types.Package, *types.Info) []string
+
+func walkTypedPackages(t *testing.T, visit typedGuardScan) {
+	t.Helper()
+	root := repoRoot(t)
+	// Linux has separate arm64 and non-arm64 sources. FreeBSD also selects
+	// the portable fallbacks that neither of the release OSes compiles.
+	for _, platform := range []string{"darwin/arm64", "linux/arm64", "linux/amd64", "freebsd/arm64"} {
+		targetOS, arch, _ := strings.Cut(platform, "/")
+		walkTypedBuild(t, root, targetOS, arch, visit)
+	}
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" && runtime.GOOS != "freebsd" {
+		walkTypedBuild(t, root, runtime.GOOS, runtime.GOARCH, visit)
+	}
+}
+
+func walkTypedBuild(t *testing.T, root, targetOS, arch string, visit typedGuardScan) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-export", "-json=ImportPath,Dir,GoFiles,Export,DepOnly", "./...")
+	cmd.Dir = root
+	cmd.Env = append(cmd.Environ(), "GOOS="+targetOS, "GOARCH="+arch, "CGO_ENABLED=0")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("load Go packages for %s/%s: %v\n%s", targetOS, arch, err, stderr.String())
+	}
+	type listedPackage struct {
+		ImportPath, Dir, Export string
+		GoFiles                 []string
+		DepOnly                 bool
+	}
+	var packages []listedPackage
+	exports := map[string]string{}
+	dec := json.NewDecoder(bytes.NewReader(output))
+	for dec.More() {
+		var pkg listedPackage
+		if err := dec.Decode(&pkg); err != nil {
+			t.Fatal(err)
+		}
+		exports[pkg.ImportPath] = pkg.Export
+		if !pkg.DepOnly {
+			packages = append(packages, pkg)
+		}
+	}
+	if len(packages) == 0 {
+		t.Fatal("typed guards scanned zero Go packages")
+	}
+	fset := token.NewFileSet()
+	imp := importer.ForCompiler(fset, "gc", func(name string) (io.ReadCloser, error) {
+		return os.Open(exports[name])
+	})
+	for _, listed := range packages {
+		dir, err := filepath.Rel(root, listed.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var files []*ast.File
+		for _, name := range listed.GoFiles {
+			name := filepath.Join(dir, name)
+			src, err := os.ReadFile(filepath.Join(root, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files = append(files, f)
+		}
+		pkg, info := guardTypeCheck(t, fset, types.Config{Importer: imp, Sizes: types.SizesFor("gc", arch)}, listed.ImportPath, files)
+		for _, finding := range visit(fset, files, pkg, info) {
+			t.Errorf("%s/%s: %s", targetOS, arch, finding)
+		}
+	}
+}
+
+func guardTypeCheck(t *testing.T, fset *token.FileSet, cfg types.Config, importPath string, files []*ast.File) (*types.Package, *types.Info) {
+	t.Helper()
+	info := &types.Info{
+		Types:      map[ast.Expr]types.TypeAndValue{},
+		Uses:       map[*ast.Ident]types.Object{},
+		Selections: map[*ast.SelectorExpr]*types.Selection{},
+	}
+	pkg, err := cfg.Check(importPath, fset, files, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pkg, info
+}
+
+func isGlobalAssignment(expr ast.Expr, info *types.Info) bool {
+	switch target := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		v, ok := info.Uses[target].(*types.Var)
+		return ok && v.Pkg() != nil && v.Parent() == v.Pkg().Scope()
+	case *ast.SelectorExpr:
+		return isGlobalAssignment(target.X, info) || isGlobalAssignment(target.Sel, info)
+	case *ast.IndexExpr:
+		return isGlobalAssignment(target.X, info)
+	case *ast.StarExpr:
+		return isGlobalAssignment(target.X, info)
+	}
+	return false
+}
+
+func writesFunctionField(target ast.Expr, values []ast.Expr, index int, info *types.Info) bool {
+	sel, ok := ast.Unparen(target).(*ast.SelectorExpr)
+	if !ok || info.Selections[sel] == nil || info.Selections[sel].Kind() != types.FieldVal {
+		return false
+	}
+	if _, ok := info.TypeOf(sel).Underlying().(*types.Signature); ok {
+		return true
+	}
+	if len(values) == 1 {
+		if tuple, ok := info.TypeOf(values[0]).(*types.Tuple); ok {
+			_, ok := tuple.At(index).Type().Underlying().(*types.Signature)
+			return ok
+		}
+	}
+	if index < len(values) {
+		_, ok := info.TypeOf(values[index]).Underlying().(*types.Signature)
+		return ok
+	}
+	return false
+}
+
+func scanExportedMutableHooks(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 	var findings []string
-	files, err := walkNonTestGo(tree, func(_ string, f *ast.File, fset *token.FileSet) {
+	str := types.Typ[types.String]
+	allowed := []types.Type{types.Universe.Lookup("error").Type(), str, types.NewSlice(str)}
+	for _, name := range pkg.Scope().Names() {
+		v, ok := pkg.Scope().Lookup(name).(*types.Var)
+		if !ok || !v.Exported() || slices.ContainsFunc(allowed, func(want types.Type) bool { return types.Identical(v.Type(), want) }) {
+			continue
+		}
+		findings = append(findings, fmt.Sprintf("%s: exported mutable hook var %s (%s)", fset.PositionFor(v.Pos(), false), v.Name(), v.Type()))
+	}
+	for _, f := range files {
 		for _, decl := range f.Decls {
-			switch d := decl.(type) {
-			case *ast.GenDecl:
-				if d.Tok != token.VAR {
-					continue
-				}
-				for _, spec := range d.Specs {
-					vs, ok := spec.(*ast.ValueSpec)
-					if !ok {
-						continue
-					}
-					isFuncType := false
-					if vs.Type != nil {
-						_, isFuncType = ast.Unparen(vs.Type).(*ast.FuncType)
-					}
-					for i, name := range vs.Names {
-						if !name.IsExported() {
-							continue
-						}
-						if isFuncType {
-							findings = append(findings, fmt.Sprintf("%s: exported mutable hook var %s", fset.PositionFor(name.Pos(), false), name.Name))
-							continue
-						}
-						if i < len(vs.Values) {
-							if _, isFuncLit := ast.Unparen(vs.Values[i]).(*ast.FuncLit); isFuncLit {
-								findings = append(findings, fmt.Sprintf("%s: exported mutable hook var %s", fset.PositionFor(name.Pos(), false), name.Name))
-							}
-						}
-					}
-				}
-			case *ast.FuncDecl:
-				if d.Recv == nil && d.Name.IsExported() && strings.HasPrefix(d.Name.Name, "Set") && strings.HasSuffix(d.Name.Name, "Hooks") {
-					findings = append(findings, fmt.Sprintf("%s: exported global hook mutator %s", fset.PositionFor(d.Pos(), false), d.Name.Name))
-				}
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || !isExportedSetter(fn.Name.Name) {
+				continue
+			}
+			pos := fset.PositionFor(fn.Pos(), false)
+			// SetCoreVersion is the single build-version handoff: cmd/*/main.go
+			// supplies the version stamped at link time, not a runtime hook.
+			if fn.Recv == nil && filepath.ToSlash(pos.Filename) == "util/bridge/bridge.go" && fn.Name.Name == "SetCoreVersion" {
+				continue
+			}
+			if setterMutatesHook(fn, info) {
+				findings = append(findings, fmt.Sprintf("%s: exported mutable hook setter %s", pos, fn.Name.Name))
 			}
 		}
+	}
+	return findings
+}
+
+func isExportedSetter(name string) bool {
+	suffix, ok := strings.CutPrefix(name, "Set")
+	first, _ := utf8.DecodeRuneInString(suffix)
+	return ok && unicode.IsUpper(first)
+}
+
+func setterMutatesHook(fn *ast.FuncDecl, info *types.Info) bool {
+	for node := range ast.Preorder(fn) {
+		switch stmt := node.(type) {
+		case *ast.AssignStmt:
+			for i, target := range stmt.Lhs {
+				if fn.Recv == nil && isGlobalAssignment(target, info) || fn.Recv != nil && writesFunctionField(target, stmt.Rhs, i, info) {
+					return true
+				}
+			}
+		case *ast.IncDecStmt:
+			if fn.Recv == nil && isGlobalAssignment(stmt.X, info) {
+				return true
+			}
+		case *ast.RangeStmt:
+			if fn.Recv == nil && stmt.Tok == token.ASSIGN && (isGlobalAssignment(stmt.Key, info) || isGlobalAssignment(stmt.Value, info)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func typedGuardFixture(t *testing.T, tree fs.FS, imp types.Importer, scan typedGuardScan) []string {
+	t.Helper()
+	var files []*ast.File
+	var fset *token.FileSet
+	_, err := walkNonTestGo(tree, func(_ string, f *ast.File, set *token.FileSet) {
+		files = append(files, f)
+		fset = set
 	})
 	if err != nil {
-		return nil, err
+		t.Fatal(err)
 	}
-	if files == 0 {
-		return nil, fmt.Errorf("exported mutable hooks guard scanned zero Go files")
-	}
-	return findings, nil
+	pkg, info := guardTypeCheck(t, fset, types.Config{Importer: imp}, "example.com/fixture", files)
+	return scan(fset, files, pkg, info)
 }
 
 func TestNoExportedMutableHooks(t *testing.T) {
 	t.Parallel()
-	findings, err := scanExportedMutableHooks(os.DirFS(repoRoot(t)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, msg := range findings {
-		t.Error(msg)
-	}
+	walkTypedPackages(t, scanExportedMutableHooks)
 
 	synthetic := fstest.MapFS{
 		"pkg/bad.go": {Data: []byte(`package pkg
-var HookA func(int) error
-var HookB = func() {}
-func SetFooHooks() {}
-func SetHooks() {}
+import "time"
+var Now = time.Now
+type Hook func()
+var H Hook
+var Hooks = map[string]func(){}
+var probeTimeout time.Duration
+func SetProbeTimeout(d time.Duration) { probeTimeout = d }
+type S struct { fn func(); value any }
+func (s *S) SetStartInst(fn func()) { s.fn = fn }
+func (s *S) SetGatewayHooks(fn Hook) { s.value = fn }
 `)},
 		"pkg/ok.go": {Data: []byte(`package pkg
-var internalA func()
-var internalB = func() {}
-var ExportedVal = "ok"
-type S struct{}
-func (*S) SetFooHooks() {}
-func setFooHooks() {}
+var Err error
+var Text string
+var Words []string
+func SetNothing() { probeTimeout := 1; _ = probeTimeout }
+func (s *S) SetValue(v string) { s.value = v }
 `)},
 		"pkg/ok_test.go": {Data: []byte(`package pkg
 var TestHook func()
-func SetTestHooks() {}
 `)},
 	}
-	got, err := scanExportedMutableHooks(synthetic)
-	if err != nil {
-		t.Fatalf("self-test failed: %v", err)
-	}
+	got := typedGuardFixture(t, synthetic, importer.ForCompiler(token.NewFileSet(), "source", nil), scanExportedMutableHooks)
 	want := []string{
-		"pkg/bad.go:2:5: exported mutable hook var HookA",
-		"pkg/bad.go:3:5: exported mutable hook var HookB",
-		"pkg/bad.go:4:1: exported global hook mutator SetFooHooks",
-		"pkg/bad.go:5:1: exported global hook mutator SetHooks",
+		"pkg/bad.go:5:5: exported mutable hook var H (example.com/fixture.Hook)",
+		"pkg/bad.go:6:5: exported mutable hook var Hooks (map[string]func())",
+		"pkg/bad.go:3:5: exported mutable hook var Now (func() time.Time)",
+		"pkg/bad.go:8:1: exported mutable hook setter SetProbeTimeout",
+		"pkg/bad.go:10:1: exported mutable hook setter SetStartInst",
+		"pkg/bad.go:11:1: exported mutable hook setter SetGatewayHooks",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("self-test findings = %q, want %q", got, want)
@@ -847,5 +1004,94 @@ func testBad(srv *http.Server) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("self-test findings = %q, want %q", got, want)
+	}
+}
+
+// The structural guard requires a graceful shutdown path. Runtime tests check
+// that shutdown is bounded and falls back to Close when the deadline expires.
+func scanMissingHTTPShutdown(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+	var server token.Pos
+	for _, f := range files {
+		for node := range ast.Preorder(f) {
+			switch n := node.(type) {
+			case *ast.CompositeLit:
+				if !server.IsValid() && isHTTPServer(info.TypeOf(n)) {
+					server = n.Pos()
+				}
+			case *ast.CallExpr:
+				sel, ok := ast.Unparen(n.Fun).(*ast.SelectorExpr)
+				if !ok || (sel.Sel.Name != "Serve" && sel.Sel.Name != "Shutdown") {
+					continue
+				}
+				method, ok := info.Uses[sel.Sel].(*types.Func)
+				if !ok || method.Signature().Recv() == nil || !isHTTPServer(method.Signature().Recv().Type()) {
+					continue
+				}
+				if sel.Sel.Name == "Shutdown" {
+					return nil
+				}
+				if !server.IsValid() {
+					server = n.Pos()
+				}
+			}
+		}
+	}
+	if server.IsValid() {
+		return []string{fmt.Sprintf("%s: package uses http.Server without calling Shutdown", fset.PositionFor(server, false))}
+	}
+	return nil
+}
+
+func isHTTPServer(typ types.Type) bool {
+	if ptr, ok := types.Unalias(typ).(*types.Pointer); ok {
+		typ = ptr.Elem()
+	}
+	named, ok := types.Unalias(typ).(*types.Named)
+	return ok && named.Obj().Name() == "Server" && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "net/http"
+}
+
+func TestHTTPServersUseBoundedShutdown(t *testing.T) {
+	t.Parallel()
+	walkTypedPackages(t, scanMissingHTTPShutdown)
+
+	const closeOnly = `package sample
+import httpalias "net/http"
+func run() {
+	s := &httpalias.Server{}
+	_ = s.Serve(nil)
+	_ = s.Close()
+}
+`
+	const shutdown = `package sample
+import ("context"; "net/http")
+func stop(s *http.Server, ctx context.Context) error { return s.Shutdown(ctx) }
+`
+	imp := importer.ForCompiler(token.NewFileSet(), "source", nil)
+	for _, tc := range []struct {
+		name, server, teardown string
+		want                   []string
+	}{
+		{"close only", closeOnly, "package sample", []string{"sample/server.go:4:8: package uses http.Server without calling Shutdown"}},
+		{"graceful shutdown in another file", closeOnly, shutdown, nil},
+		{"imported server with no literal", `package sample
+import "net/http"
+func run(s *http.Server) error { return s.Serve(nil) }
+`, "package sample", []string{"sample/server.go:3:41: package uses http.Server without calling Shutdown"}},
+		{"unrelated shutdown does not count", closeOnly, `package sample
+ type other struct{}
+ func (other) Shutdown() {}
+ func stop() { other{}.Shutdown() }
+`, []string{"sample/server.go:4:8: package uses http.Server without calling Shutdown"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := fstest.MapFS{
+				"sample/server.go":        {Data: []byte(tc.server)},
+				"sample/shutdown.go":      {Data: []byte(tc.teardown)},
+				"sample/shutdown_test.go": {Data: []byte(shutdown)},
+			}
+			if got := typedGuardFixture(t, tree, imp, scanMissingHTTPShutdown); !slices.Equal(got, tc.want) {
+				t.Errorf("findings = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

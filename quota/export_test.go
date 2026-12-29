@@ -307,9 +307,12 @@ func TestFullHistoryConsumersDoNotMemoizeArchives(t *testing.T) {
 			writeSpendFixture(t, filepath.Join(store, "2026-10-16", "c.json"), row("c", "2026-10-16", "0.3"))
 			writeSpendFixture(t, filepath.Join(store, "flat.json"), row("d", "2026-10-17", "0.4"))
 			writeSpendFixture(t, filepath.Join(store, "duplicate.json"), a)
-			oldSettle := paths.ArchiveSettle
-			paths.ArchiveSettle = 0
-			t.Cleanup(func() { paths.ArchiveSettle = oldSettle })
+			past := time.Now().Add(-paths.ArchiveSettle - time.Second)
+			for _, archive := range archives {
+				if err := os.Chtimes(archive, past, past); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if consumer == "task spend" {
 				got, err := TaskSpendUSD("build")
 				if err != nil || got != 1 {

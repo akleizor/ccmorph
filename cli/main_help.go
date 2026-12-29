@@ -283,7 +283,7 @@ func (flow *verbCLI) printHelpIndex(all bool, width int) {
 	// for a reader with no profile yet: one who has any is past it, and the
 	// example name might be a profile they already have (#365).
 	fmt.Println()
-	if len(flow.env.confNames()) == 0 {
+	if len(flow.env.profiles.confNames()) == 0 {
 		fmt.Println("Start here: ccmorph add work")
 	}
 	if !all {

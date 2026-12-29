@@ -30,7 +30,7 @@ import (
 )
 
 func (flow *sessionState) route(penv []string, port, key string, adapter bool) ([]string, bool) {
-	return ops.LaunchEnv(penv, port, key, adapter, flow.adapter.port, os.Getenv("CCMORPH_TASK"), os.Getenv("CCMORPH_ATTEMPT"), os.Getenv("CLAUDE_CODE_SESSION_ID")), true
+	return ops.LaunchEnv(penv, port, key, adapter, flow.routes.adapter.port, os.Getenv("CCMORPH_TASK"), os.Getenv("CCMORPH_ATTEMPT"), os.Getenv("CLAUDE_CODE_SESSION_ID")), true
 }
 
 // usageHookFor is the Stop hook a launch installs to record its own usage. A
@@ -203,14 +203,14 @@ func (flow *sessionState) adapterModel(name string, penv []string, explicit, def
 	}
 	resolved, ok := resolveTier(model,
 		func(key string) (string, bool) { return envGet(penv, key) },
-		func(tier string) (string, bool) { return flow.env.tierAlias(name, tier) })
+		func(tier string) (string, bool) { return flow.env.profiles.tierAlias(name, tier) })
 	if !ok {
 		origin := flow.env.modelOrigin(name)
 		if explicit != "" {
 			origin = "given with --model"
 		}
 		base, _ := envGet(penv, "ANTHROPIC_BASE_URL")
-		flow.env.err(ops.UnservedTier(name, modelid.TierWord(model), origin, ops.ServedSample(flow.env.conf(name), flow.listed(base, authKey(penv)))))
+		flow.env.err(ops.UnservedTier(name, modelid.TierWord(model), origin, ops.ServedSample(flow.env.conf(name), flow.routes.listed(base, authKey(penv)))))
 		return "", false
 	}
 	return resolved, true
@@ -221,8 +221,8 @@ func (flow *sessionState) adapterModel(name string, penv []string, explicit, def
 // served-listing refusal (ops.ServedRefusal) that --model uses, while leaving
 // the caller's --fallback-model flag untouched on claude's argv.
 func (flow *sessionState) validateFallbackModels(name string, penv, fallbacks []string, base, key string) bool {
-	cf, hasConf := flow.env.readQuiet(name)
-	listing, hasListing := flow.listing(base, key)
+	cf, hasConf := flow.env.profiles.readQuiet(name)
+	listing, hasListing := flow.routes.listing(base, key)
 	var modelMap string
 	if hasConf {
 		modelMap = cf["model_map"]
@@ -230,9 +230,9 @@ func (flow *sessionState) validateFallbackModels(name string, penv, fallbacks []
 	for _, fb := range fallbacks {
 		resolved, ok := resolveTier(fb,
 			func(k string) (string, bool) { return envGet(penv, k) },
-			func(tier string) (string, bool) { return flow.env.tierAlias(name, tier) })
+			func(tier string) (string, bool) { return flow.env.profiles.tierAlias(name, tier) })
 		if !ok {
-			flow.env.err(ops.UnservedTier(name, modelid.TierWord(fb), "given with --fallback-model", ops.ServedSample(flow.env.conf(name), flow.listed(base, key))))
+			flow.env.err(ops.UnservedTier(name, modelid.TierWord(fb), "given with --fallback-model", ops.ServedSample(flow.env.conf(name), flow.routes.listed(base, key))))
 			return false
 		}
 		if hasListing {
@@ -264,7 +264,7 @@ func daemonCore(libexec string) string {
 	return core
 }
 
-func (flow *sessionState) adapterStart(name, model string) bool {
+func (flow *adapterSession) adapterStart(name, model string) bool {
 	bin := daemonCore(flow.env.libexec)
 	if !paths.IsExecutable(bin) {
 		flow.env.err("profile '" + name + "' needs an adapter but " + bin + " is not executable")
@@ -316,7 +316,7 @@ func (flow *sessionState) adapterStart(name, model string) bool {
 }
 
 // adapterStop lets go of this launch's daemon lease (or private guarded adapter).
-func (flow *sessionState) adapterStop() {
+func (flow *adapterSession) adapterStop() {
 	flow.mu.Lock()
 	guarded := flow.adapter.guardedStop
 	lease := flow.adapter.lease
@@ -452,7 +452,7 @@ func modelKnown(flow *runtimeEnv, name, want string) int {
 	if name == "" || want == "" {
 		return 2
 	}
-	f, ok := flow.readQuiet(name)
+	f, ok := flow.profiles.readQuiet(name)
 	if !ok || profile.Validate(name, f) != nil {
 		return 2
 	}
@@ -471,7 +471,7 @@ func modelKnown(flow *runtimeEnv, name, want string) int {
 // listing — the one `ccmorph models` reads — instead of the launch check that
 // calls every claude-* id served there. 0 served, 1 not served, 2 cannot tell.
 func listingKnown(flow *runtimeEnv, name, want string) int {
-	f, ok := flow.readQuiet(name)
+	f, ok := flow.profiles.readQuiet(name)
 	if ok && f["type"] == "apikey" && f["base_url"] == "" && profile.Validate(name, f) == nil {
 		base, _ := gatewayd.NativeBase(f["base_url"])
 		return int(ops.ModelServed(want, "apikey", base, "", f["api_key"]))

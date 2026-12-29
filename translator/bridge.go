@@ -3,6 +3,7 @@ package translator
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -172,17 +173,17 @@ func stopBridgeProcess(cmd *exec.Cmd, died <-chan struct{}) {
 	}
 }
 
-func serveBridge(ctx context.Context, s *server, srv *http.Server, result chan<- error) {
+func serveBridge(ctx context.Context, s *server, srv *http.Server) error {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for !s.bridge.list(ctx, s.active.Load(), nil, "") {
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-ticker.C:
 		}
 	}
-	result <- srv.ListenAndServe()
+	return runHTTPServer(ctx, srv)
 }
 
 func runBridge(port, internal int, provider string, args []string, watch func(int) error) error {
@@ -209,14 +210,14 @@ func runBridge(port, internal int, provider string, args []string, watch func(in
 	}
 	s := newBridge("http://127.0.0.1:"+strconv.Itoa(internal), string(key), provider)
 	srv := &http.Server{Addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Handler: s, ReadHeaderTimeout: 10 * time.Second}
-	defer srv.Close()
 	result := make(chan error, 1)
-	go serveBridge(ctx, s, srv, result)
+	go func() { result <- serveBridge(ctx, s, srv) }()
 	select {
 	case <-ctx.Done():
-		return nil
+		return <-result
 	case <-died:
-		return fmt.Errorf("provider exited: %s", cmd.ProcessState)
+		stop()
+		return errors.Join(fmt.Errorf("provider exited: %s", cmd.ProcessState), <-result)
 	case err := <-result:
 		return err
 	}

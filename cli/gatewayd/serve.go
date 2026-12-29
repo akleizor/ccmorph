@@ -132,6 +132,10 @@ func watchParentPID(pid int, stop <-chan struct{}) <-chan struct{} {
 // under /p/<profile>/<path> behind a single bearer/x-api-key token, while also
 // hosting the local Unix-socket daemon for `ccmorph run` sessions.
 func ServeIO(stateDir, profileDirs, core string, args []string, stdout, stderr io.Writer, stopCh <-chan struct{}) int {
+	return serveIO(ServerConfig{StateDir: stateDir, ProfileDirs: profileDirs, Core: core}, args, stdout, stderr, stopCh)
+}
+
+func serveIO(serverCfg ServerConfig, args []string, stdout, stderr io.Writer, stopCh <-chan struct{}) int {
 	cfg, rc := parseServeArgs(args, stderr)
 	if rc != 0 {
 		return rc
@@ -140,7 +144,8 @@ func ServeIO(stateDir, profileDirs, core string, args []string, stdout, stderr i
 	logf := func(format string, a ...any) {
 		fmt.Fprintf(stderr, format+"\n", a...)
 	}
-	ds := NewServer(ServerConfig{StateDir: stateDir, ProfileDirs: profileDirs, Supervised: true, Logf: logf})
+	serverCfg.Supervised, serverCfg.Logf = true, logf
+	ds := NewServer(serverCfg)
 	defer ds.Close()
 
 	gw, err := agentproxy.StartGateway(agentproxy.GatewayOptions{
@@ -148,8 +153,8 @@ func ServeIO(stateDir, profileDirs, core string, args []string, stdout, stderr i
 		Token:                cfg.token,
 		AllowUnauthenticated: cfg.noAuth,
 		AllowedProfiles:      cfg.allowed,
-		Resolve:              ds.gatewayResolver(core, os.DevNull, nil),
-		ConfDir:              stateDir,
+		Resolve:              ds.resolveTarget,
+		ConfDir:              serverCfg.StateDir,
 		Upstream:             netroute.HTTPSProxy(os.Getenv),
 		Logf:                 logf,
 	})

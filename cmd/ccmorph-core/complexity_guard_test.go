@@ -280,7 +280,7 @@ func TestUtilPackageScopeBudget(t *testing.T) {
 
 func TestCLIStructAndMethodLimits(t *testing.T) {
 	t.Parallel()
-	for _, violation := range checkCLIStructAndMethodLimits(repoRoot(t), 15, 55) {
+	for _, violation := range checkCLIStructAndMethodLimits(repoRoot(t), 15, 40) {
 		t.Error(violation)
 	}
 }
@@ -575,7 +575,7 @@ type testWrap struct { l *launcher; c *launchController }
 			"cli/wrap.go:5:21: wrapD holds forbidden field type *launchController",
 			"cli/wrap.go:8:23: badWrap holds forbidden field type *runManager",
 		}
-		if got := cliStructAndMethodViolations(badTree, 15, 55); !slices.Equal(got, want) {
+		if got := cliStructAndMethodViolations(badTree, 15, 40); !slices.Equal(got, want) {
 			t.Errorf("violations = %q, want %q", got, want)
 		}
 	})
@@ -587,7 +587,7 @@ type testWrap struct { l *launcher; c *launchController }
 		if err := os.WriteFile(filepath.Join(root, "cli", "ok.go"), []byte("package cli\ntype small struct{ a int }\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := checkCLIStructAndMethodLimits(root, 15, 55); len(got) != 0 {
+		if got := checkCLIStructAndMethodLimits(root, 15, 40); len(got) != 0 {
 			t.Fatalf("unexpected violations: %v", got)
 		}
 	})

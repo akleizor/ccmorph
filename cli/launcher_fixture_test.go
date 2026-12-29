@@ -20,17 +20,21 @@ type launcher struct {
 	cache                                               cacheState
 	mu                                                  sync.Mutex
 	adapter                                             adapterState
+	proxy                                               proxyState
+	claudeHelpMemo                                      *string
 	provider                                            providerState
 	run                                                 sessionRunState
 }
 
 func (l *launcher) runtimeEnv() *runtimeEnv {
-	return &runtimeEnv{dir: l.dir, libDir: l.libDir, libexec: l.libexec, profileDirs: l.profileDirs,
-		logPath: l.logPath, version: l.version, launcherPID: l.launcherPID, env: l.env, colors: l.colors, cache: &l.cache}
+	e := &runtimeEnv{dir: l.dir, libDir: l.libDir, libexec: l.libexec, profileDirs: l.profileDirs,
+		logPath: l.logPath, version: l.version, launcherPID: l.launcherPID, env: l.env, colors: l.colors, claudeHelpMemo: l.claudeHelpMemo}
+	e.profiles = profileStore{env: e, cache: &l.cache}
+	return e
 }
 
 func (l *launcher) runner() *sessionState {
-	return &sessionState{env: l.runtimeEnv(), mu: &l.mu, adapter: &l.adapter, provider: &l.provider, run: &l.run}
+	return bindSession(l.runtimeEnv(), &l.mu, &l.adapter, &l.provider, &l.run, &l.proxy)
 }
 
 func (l *launcher) controller() *launchController {
@@ -43,7 +47,7 @@ func fromEnv() *launcher {
 	env := c.env
 	return &launcher{dir: env.dir, libDir: env.libDir, libexec: env.libexec, profileDirs: env.profileDirs,
 		logPath: env.logPath, version: env.version, launcherPID: env.launcherPID, env: env.env, colors: env.colors,
-		cache: *env.cache, run: *c.session.run}
+		cache: *env.profiles.cache, claudeHelpMemo: env.claudeHelpMemo, run: *c.session.run}
 }
 
 func (l *launcher) adder() *addWizard     { return &addWizard{env: l.runtimeEnv()} }
@@ -81,7 +85,7 @@ func (c *testContext) contextEnv(name string, penv []string, explicit, defaultMo
 }
 
 func (s *sessionState) settingsArgv(verb, name string, rest ...string) []string {
-	return settingsArgv(s.env, s.provider.usageHook, verb, name, rest...)
+	return settingsArgv(s.env, s.routes.provider.usageHook, verb, name, rest...)
 }
 
 func (s *sessionState) launch(name string, interactive, native bool, argv []string) (*relayNext, int) {
@@ -96,26 +100,28 @@ func (s *sessionState) prelaunch(name string) { prelaunch(s.env, name) }
 
 func (l *launcher) conf(name string) string { return l.runtimeEnv().conf(name) }
 
-func (l *launcher) readActiveFile() (string, bool) { return l.runtimeEnv().readActiveFile() }
+func (l *launcher) readActiveFile() (string, bool) { return l.runtimeEnv().profiles.readActiveFile() }
 
-func (l *launcher) readActive() (string, bool) { return l.runtimeEnv().readActive() }
+func (l *launcher) readActive() (string, bool) { return l.runtimeEnv().profiles.readActive() }
 
 func (l *launcher) readRaw(name string) (map[string]string, bool) {
-	return l.runtimeEnv().readRaw(name)
+	return l.runtimeEnv().profiles.readRaw(name)
 }
 
 func (l *launcher) readQuiet(name string) (map[string]string, bool) {
-	return l.runtimeEnv().readQuiet(name)
+	return l.runtimeEnv().profiles.readQuiet(name)
 }
 
 func (l *launcher) writeConf(name, content string) error {
-	return l.runtimeEnv().writeConf(name, content)
+	return l.runtimeEnv().profiles.writeConf(name, content)
 }
 
-func (l *launcher) read(name string) (map[string]string, bool) { return l.runtimeEnv().read(name) }
+func (l *launcher) read(name string) (map[string]string, bool) {
+	return l.runtimeEnv().profiles.read(name)
+}
 
 func (l *launcher) storeArgs(verb, name, key string) store.StoreArgs {
-	return l.runtimeEnv().storeArgs(verb, name, key)
+	return l.runtimeEnv().profiles.storeArgs(verb, name, key)
 }
 
 func (l *launcher) hasClaudeSubcommand(args []string) bool {
@@ -136,7 +142,7 @@ func (l *launcher) runLaunchMain(args []string, ticket *budget.TicketBudget) int
 
 func (l *launcher) stopHelpers() { l.runner().stopHelpers() }
 
-func (l *launcher) swapAgents(h *agentHop) *agentHop { return l.runner().swapAgents(h) }
+func (l *launcher) swapAgents(h *agentHop) *agentHop { return l.runner().proxy.swapAgents(h) }
 
 func (l *launcher) noteUnservedMappings(name, listing string) {
 	l.runtimeEnv().noteUnservedMappings(name, listing)
@@ -145,15 +151,15 @@ func (l *launcher) noteUnservedMappings(name, listing string) {
 func (l *launcher) log(msg string) { l.runtimeEnv().log(msg) }
 
 func (l *launcher) runStore(a store.StoreArgs, errw io.Writer) (string, int) {
-	return l.runtimeEnv().runStore(a, errw)
+	return l.runtimeEnv().profiles.runStore(a, errw)
 }
 
 func (l *launcher) configStore(verb, name, key string) (string, int) {
-	return l.runtimeEnv().configStore(verb, name, key)
+	return l.runtimeEnv().profiles.configStore(verb, name, key)
 }
 
 func (l *launcher) configStoreQ(verb, name, key string) (string, int) {
-	return l.runtimeEnv().configStoreQ(verb, name, key)
+	return l.runtimeEnv().profiles.configStoreQ(verb, name, key)
 }
 
 func (s *sessionState) usageHookFor(name, typ, usageRoute string) string {

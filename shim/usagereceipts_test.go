@@ -142,9 +142,7 @@ func TestVisitUsageReceiptsUncachedStreamsDays(t *testing.T) {
 				t.Fatal(err)
 			}
 			seedCompactRow(t, base, "2026-11-15", "a.json", `{"response_id":"second"}`, 10)
-			oldSettle := paths.ArchiveSettle
-			paths.ArchiveSettle = 0
-			t.Cleanup(func() { paths.ArchiveSettle = oldSettle })
+
 			var events []string
 			stopped := errors.New("stop")
 			err := VisitUsageReceiptsUncached(base, "", "9999-12-31", ReceiptNotes{}, func(r UsageReceipt) error {
@@ -179,7 +177,7 @@ func TestVisitUsageReceiptsUncachedStreamsDays(t *testing.T) {
 			}
 			events = nil
 			onLoad := func(p string) { events = append(events, "load "+filepath.Base(p)) }
-			if rows, err := paths.ReadUsageArchiveObserved(filepath.Join(base, "2026-11-14.jsonl"), onLoad); err != nil || len(rows) != 1 {
+			if rows, err := paths.ReadUsageArchiveObservedAfter(filepath.Join(base, "2026-11-14.jsonl"), onLoad, 0); err != nil || len(rows) != 1 {
 				t.Fatalf("rows=%v err=%v", rows, err)
 			}
 			if !reflect.DeepEqual(events, []string{"load 2026-11-14.jsonl"}) {

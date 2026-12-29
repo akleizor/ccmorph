@@ -72,13 +72,13 @@ func checkAddTarget(l *runtimeEnv, name string) bool {
 	if l.exists(name) {
 		// A broken conf reads as no type here; existsMsg's default still answers
 		// with config, and readQuiet keeps its own refusal off the screen.
-		f, _ := l.readQuiet(name)
+		f, _ := l.profiles.readQuiet(name)
 		for _, line := range existsMsg(name, f["type"]) {
 			l.err(line)
 		}
 		return false
 	}
-	if twin := l.caseTwin(name); twin != "" {
+	if twin := l.profiles.caseTwin(name); twin != "" {
 		l.err(caseClashMsg(name, twin))
 		return false
 	}
@@ -207,7 +207,7 @@ func (flow *addWizard) rollback(name string) {
 	(&verbCLI{env: flow.env}).removeProfileDir(name)
 	_ = store.RemoveLive(flow.env.profileDirs, name)
 	os.Remove(flow.env.conf(name))
-	delete(flow.env.cache.confReads, name) // what was half-made must not be read back (GH-561)
+	delete(flow.env.profiles.cache.confReads, name) // what was half-made must not be read back (GH-561)
 }
 
 var emailRE = regexp.MustCompile(`"email": "([^"]*)"`)
@@ -221,12 +221,12 @@ func (flow *addWizard) addProvider(name, provider string) int {
 		os.RemoveAll(filepath.Join(flow.env.dir, "auth", name))
 		return 1
 	}
-	if flow.env.writeConf(name, "type=provider\nprovider="+provider+"\n") != nil {
+	if flow.env.profiles.writeConf(name, "type=provider\nprovider="+provider+"\n") != nil {
 		flow.env.err("could not save profile '" + name + "'")
 		os.RemoveAll(filepath.Join(flow.env.dir, "auth", name))
 		return 1
 	}
-	if _, ok := flow.env.readRaw(name); !ok || !setupProfileDir(flow.env, name, "provider", liveNote) {
+	if _, ok := flow.env.profiles.readRaw(name); !ok || !setupProfileDir(flow.env, name, "provider", liveNote) {
 		flow.rollback(name)
 		return 1
 	}
@@ -346,7 +346,7 @@ func (flow *addWizard) login(args []string) int {
 	// sign-in interrupted before that line left a refusal here that pointed
 	// away from this command, while `add` pointed at it — two repairs for one
 	// conf, and the profile was one sign-in from whole.
-	f, err := flow.env.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
+	f, err := flow.env.profiles.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
 	if err != nil && f["type"] != "sub" {
 		flow.env.err(err.Error())
 		return 1

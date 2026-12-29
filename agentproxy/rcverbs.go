@@ -13,8 +13,10 @@ import (
 // RCVerbs is the table cmd/ccmorph-core merges into `util`'s: util cannot
 // import agentproxy (agentproxy imports util), so the verb is registered where
 // both are already in scope, and the rule stays in its one package.
-var RCVerbs = map[string]func(args []string, in io.Reader, out, errw io.Writer) int{
-	"rc-proc-started": rcProcStarted,
+func RCVerbs() map[string]func(args []string, in io.Reader, out, errw io.Writer) int {
+	return map[string]func(args []string, in io.Reader, out, errw io.Writer) int{
+		"rc-proc-started": rcProcStarted,
+	}
 }
 
 // rcProcStarted prints the start of the process at pid, or exits 1 when no

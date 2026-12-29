@@ -386,15 +386,15 @@ func TestGatewayResolverCachesConfMetaPerStamp(t *testing.T) {
 
 	ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, Supervised: true})
 	defer ds.Close()
-	resolve := ds.gatewayResolver(filepath.Join(state, "ccmorph-core"), os.DevNull, nil)
+	resolve := ds.routes.Resolve
 
 	t1, err := resolve(agentproxy.Pick{Word: "gw"})
 	if err != nil || t1.Key != "k1" || t1.DefaultModel != "claude-sonnet-5-5" {
 		t.Fatalf("first resolve = (%+v, %v)", t1, err)
 	}
-	ds.mu.Lock()
+	ds.routes.mu.Lock()
 	firstMeta := ds.routes.confMeta["gw"]
-	ds.mu.Unlock()
+	ds.routes.mu.Unlock()
 	if firstMeta == nil {
 		t.Fatal("expected confMeta cache entry after first resolve")
 	}
@@ -403,9 +403,9 @@ func TestGatewayResolverCachesConfMetaPerStamp(t *testing.T) {
 	if err != nil || t2.Key != "k1" {
 		t.Fatalf("second resolve = (%+v, %v)", t2, err)
 	}
-	ds.mu.Lock()
+	ds.routes.mu.Lock()
 	secondMeta := ds.routes.confMeta["gw"]
-	ds.mu.Unlock()
+	ds.routes.mu.Unlock()
 	if secondMeta != firstMeta {
 		t.Fatal("expected identical cached confMeta pointer when conf stamp is unchanged")
 	}
@@ -418,9 +418,9 @@ func TestGatewayResolverCachesConfMetaPerStamp(t *testing.T) {
 	if err != nil || t3.Key != "k2-longer" || t3.DefaultModel != "claude-opus-5-5" {
 		t.Fatalf("refreshed resolve = (%+v, %v)", t3, err)
 	}
-	ds.mu.Lock()
+	ds.routes.mu.Lock()
 	thirdMeta := ds.routes.confMeta["gw"]
-	ds.mu.Unlock()
+	ds.routes.mu.Unlock()
 	if thirdMeta == firstMeta {
 		t.Fatal("expected confMeta to refresh after conf stamp change")
 	}
@@ -623,6 +623,50 @@ func TestDaemonHealthReportsBinaryIdentityAndOutdated(t *testing.T) {
 	body = health()
 	if got, ok := body["outdated"].(bool); !ok || !got {
 		t.Fatalf("same-release rebuild written after start must answer outdated true, got %v", body["outdated"])
+	}
+}
+
+func TestDaemonHealthRetriesFailedVersionProbe(t *testing.T) {
+	buildTime := time.Unix(1700000000, 0)
+	for _, tc := range []struct {
+		name, first, version string
+		mtime                time.Time
+		want                 bool
+	}{
+		{"older-mtime-upgrade", "", "0.6.73", buildTime.Add(-time.Hour), true},
+		{"newer-mtime-downgrade", "not a release", "0.6.71", buildTime.Add(time.Hour), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := NewServer(ServerConfig{StateDir: t.TempDir()})
+			t.Cleanup(ds.Close)
+			ds.control.binPath = filepath.Join(ds.stateDir, "core")
+			if err := os.WriteFile(ds.control.binPath, []byte("stub"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(ds.control.binPath, tc.mtime, tc.mtime); err != nil {
+				t.Fatal(err)
+			}
+			ds.control.binID = fmt.Sprintf("0.6.72|%d|running", buildTime.UnixNano())
+			version := tc.first
+			ds.control.versionProbe = func(string) string { return version }
+			health := func() bool {
+				t.Helper()
+				w := httptest.NewRecorder()
+				ds.handleHealth(w, httptest.NewRequest(http.MethodGet, "/health", nil))
+				var got daemonclient.DaemonHealth
+				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+					t.Fatal(err)
+				}
+				return got.Outdated
+			}
+			if got := health(); got == tc.want {
+				t.Fatalf("failed probe did not use mtime fallback: outdated=%t", got)
+			}
+			version = tc.version
+			if got := health(); got != tc.want {
+				t.Fatalf("successful re-probe: outdated=%t, want %t", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -1356,7 +1400,7 @@ func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
 			t.Fatalf("ServesProfileType(%q)=%v, want %v", typ, got, want)
 		}
 	}
-	if _, err := TargetFromMeta(&CachedConfMeta{Type: "bogus"}); !errors.Is(err, ErrNotServed) {
+	if _, err := targetFromMeta(&CachedConfMeta{Type: "bogus"}, defaultAnthropicURL); !errors.Is(err, ErrNotServed) {
 		t.Fatalf("TargetFromMeta(bogus) err=%v, want ErrNotServed", err)
 	}
 	env := []string{"A=1", "B=2", "A=3"}
@@ -1370,13 +1414,13 @@ func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
 	if b, nat := NativeBase(""); !nat || b != "https://api.anthropic.com" {
 		t.Fatalf("NativeBase('')=(%q,%v)", b, nat)
 	}
-	if _, _, err := PrepareGatewayTarget([]string{"ANTHROPIC_BASE_URL=://bad"}, agentproxy.Target{}, "p"); err == nil {
+	if _, _, err := prepareGatewayTarget([]string{"ANTHROPIC_BASE_URL=://bad"}, agentproxy.Target{}, "p"); err == nil {
 		t.Fatal("expected invalid base URL error")
 	}
-	if got := AdapterModelHint(agentproxy.Target{Base: AnthropicURL, Tiers: map[string]string{"opus": "real-opus"}}, agentproxy.Pick{Word: "p", Model: "opus"}); got != "real-opus" {
+	if got := AdapterModelHint(agentproxy.Target{Base: &defaultAnthropicURL, Tiers: map[string]string{"opus": "real-opus"}}, agentproxy.Pick{Word: "p", Model: "opus"}); got != "real-opus" {
 		t.Fatalf("AdapterModelHint(opus)=%q, want real-opus", got)
 	}
-	if got := AdapterModelHint(agentproxy.Target{Base: AnthropicURL}, agentproxy.Pick{Word: "p", Model: "opus"}); got != "" {
+	if got := AdapterModelHint(agentproxy.Target{Base: &defaultAnthropicURL}, agentproxy.Pick{Word: "p", Model: "opus"}); got != "" {
 		t.Fatalf("AdapterModelHint(unmapped tier)=%q, want empty", got)
 	}
 
@@ -1412,10 +1456,10 @@ func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
 	}
 
 	// ResolveNonGatewayTarget error cases & provider bridge path
-	if _, _, _, err := ResolveNonGatewayTarget("token", nil, agentproxy.Target{}, "", "", "", "", "p", nil); err == nil {
+	if _, _, _, err := resolveNonGatewayTarget("token", nil, agentproxy.Target{}, "", "", "", "", "p", nil); err == nil {
 		t.Fatal("expected missing OAuth token error")
 	}
-	if _, _, _, err := ResolveNonGatewayTarget("unknown", nil, agentproxy.Target{}, "", "", "", "", "p", nil); err == nil {
+	if _, _, _, err := resolveNonGatewayTarget("unknown", nil, agentproxy.Target{}, "", "", "", "", "p", nil); err == nil {
 		t.Fatal("expected unsupported type error")
 	}
 
@@ -1444,13 +1488,14 @@ func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 
-	ds := NewServer(ServerConfig{StateDir: dir, ProfileDirs: filepath.Join(dir, "profiles"), Supervised: true})
+	ds := NewServer(ServerConfig{StateDir: dir, ProfileDirs: filepath.Join(dir, "profiles"), Supervised: true, Core: core})
 	defer ds.Close()
-	resolve := ds.gatewayResolver(core, os.DevNull, nil)
+	resolve := ds.routes.Resolve
 	pt, err := resolve(agentproxy.Pick{Word: "prov"})
 	if err != nil || pt.Key != "k-bridge" || pt.Base.Host != "127.0.0.1:4242" {
 		t.Fatalf("provider resolve = (%+v, %v)", pt, err)
 	}
 	// Evicting nonGW marks entry evicted cleanly.
 	ds.Evict("prov")
+	pt.Release()
 }

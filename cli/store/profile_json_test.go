@@ -15,6 +15,7 @@ import (
 // writes nothing it was not allowed to: a change under a held lock, a name that
 // is no profile's, or a file that is not a JSON object.
 func TestRewriteProfileJSONWithNothingToChangeTakesNoLock(t *testing.T) {
+	t.Parallel()
 	profiles := filepath.Join(t.TempDir(), "profiles")
 	path := writeClaudeJSON(t, filepath.Join(profiles, "p"), `{"numStartups":3}`)
 	if err := os.MkdirAll(filepath.Dir(paths.LiveLockPath(profiles, "p")), 0o700); err != nil {
@@ -28,8 +29,6 @@ func TestRewriteProfileJSONWithNothingToChangeTakesNoLock(t *testing.T) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	restore := setLockWait(0)
-	defer restore()
 	saved := 0
 	save := func(string, *ordjson.Obj) error { saved++; return nil }
 	if err := RewriteProfileJSON(profiles, "p", path, func(*ordjson.Obj) (bool, error) { return false, nil }, save); err != nil {
