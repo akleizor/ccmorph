@@ -470,14 +470,14 @@ func (s *launcherSession) ownEdge(ctx context.Context, args LauncherArgs, overri
 // direct-route edge can still take a daemon-backed handoff later. Only
 // leaseRoute selects whether the edge leases its initial upstream at startup.
 func (s *launcherSession) edgeDaemonEnv(proxyEnv map[string]string, model string, leaseRoute bool) {
-	proxyEnv["RC_DAEMON_CORE"] = s.rt.CorePath
-	proxyEnv["RC_DAEMON_STATE"] = s.rt.StateRoot()
-	proxyEnv["RC_DAEMON_PROFILES"] = filepath.Join(s.rt.StateRoot(), "profiles")
-	proxyEnv["RC_ROUTE_MODEL"] = model
+	proxyEnv[agentproxy.EdgeEnvDaemonCore] = s.rt.CorePath
+	proxyEnv[agentproxy.EdgeEnvDaemonState] = s.rt.StateRoot()
+	proxyEnv[agentproxy.EdgeEnvDaemonProfiles] = filepath.Join(s.rt.StateRoot(), "profiles")
+	proxyEnv[agentproxy.EdgeEnvRouteModel] = model
 	if leaseRoute {
-		proxyEnv["RC_DAEMON_LEASE"] = "1"
+		proxyEnv[agentproxy.EdgeEnvDaemonLease] = agentproxy.EdgeDaemonLeaseEnabled
 	} else {
-		delete(proxyEnv, "RC_DAEMON_LEASE")
+		delete(proxyEnv, agentproxy.EdgeEnvDaemonLease)
 	}
 }
 
@@ -500,12 +500,9 @@ func (s *launcherSession) resolveEndpoint(ctx context.Context, route string, own
 }
 
 type proxyReadyExpect struct {
-	childPID   int
-	wantPort   int
-	daemonMode bool
-	upstream   string
-	ca         string
-	keyFile    string
+	agentproxy.EdgeReadinessExpect
+	ca      string
+	keyFile string
 }
 
 func writeTempKeyFile(dir, pattern, key string) (string, error) {
@@ -524,57 +521,31 @@ func writeTempKeyFile(dir, pattern, key string) (string, error) {
 func (s *launcherSession) configureProxyEnv(env map[string]string, args LauncherArgs, pid int, started, upstream, keyPath string, tiers, models map[string]string) bool {
 	t, _ := json.Marshal(tiers)
 	m, _ := json.Marshal(models)
-	daemonMode := env["RC_DAEMON_LEASE"] == "1"
+	daemonMode := env[agentproxy.EdgeEnvDaemonLease] == agentproxy.EdgeDaemonLeaseEnabled
 	if daemonMode {
-		delete(env, "RC_UPSTREAM")
+		delete(env, agentproxy.EdgeEnvUpstream)
 	} else {
-		env["RC_UPSTREAM"] = upstream
+		env[agentproxy.EdgeEnvUpstream] = upstream
 	}
-	env["RC_KEY_FILE"] = keyPath
-	env["RC_PARENT_PID"], env["RC_PARENT_STARTED"] = strconv.Itoa(pid), started
-	env["RC_TIERS"], env["RC_MODEL_MAP"] = string(t), string(m)
-	env["RC_INFERENCE"], env["RC_ROUTE_PROFILE"] = InferencePath(s.bridge), args.Route
-	delete(env, "RC_LOG")
+	env[agentproxy.EdgeEnvKeyFile] = keyPath
+	env[agentproxy.EdgeEnvParentPID], env[agentproxy.EdgeEnvParentStarted] = strconv.Itoa(pid), started
+	env[agentproxy.EdgeEnvTiers], env[agentproxy.EdgeEnvModelMap] = string(t), string(m)
+	env[agentproxy.EdgeEnvInference], env[agentproxy.EdgeEnvRouteProfile] = InferencePath(s.bridge), args.Route
+	delete(env, agentproxy.EdgeEnvLog)
 	if args.Debug {
-		env["RC_LOG"] = newLogicalPath(s.bridge).join("debug.log").String()
+		env[agentproxy.EdgeEnvLog] = newLogicalPath(s.bridge).join("debug.log").String()
 	}
 	return daemonMode
-}
-
-func parseProxyReadiness(data []byte, want proxyReadyExpect) (int, string, bool, error) {
-	line, rest, ok := strings.Cut(string(data), "\n")
-	if !ok {
-		return 0, "", false, nil
-	}
-	var childPID, actualPort int
-	if n, _ := fmt.Sscanf(line, "READY pid=%d port=%d", &childPID, &actualPort); n != 2 ||
-		childPID != want.childPID || actualPort < 1 || actualPort > 65535 || (want.wantPort != 0 && want.wantPort != actualPort) {
-		return 0, "", false, errors.New("proxy gave an invalid readiness line")
-	}
-	resolvedUpstream := want.upstream
-	if want.daemonMode {
-		upLine, _, ok := strings.Cut(rest, "\n")
-		if !ok {
-			return 0, "", false, nil
-		}
-		got, isUp := strings.CutPrefix(upLine, "UPSTREAM ")
-		u, err := url.Parse(got)
-		if !isUp || err != nil || u.Host == "" {
-			return 0, "", false, errors.New("proxy gave an invalid upstream line")
-		}
-		resolvedUpstream = got
-	}
-	return actualPort, resolvedUpstream, true, nil
 }
 
 func waitProxyReady(ctx context.Context, child *edgeProcess, readyPath string, want proxyReadyExpect) (int, string, error) {
 	wait, cancel := context.WithTimeout(ctx, edgeReadyTimeout)
 	defer cancel()
-	actualPort := want.wantPort
-	resolvedUpstream := want.upstream
+	actualPort := want.Port
+	resolvedUpstream := want.Upstream
 	err := pollUntil(wait, child.done, func() (bool, error) {
 		b, _ := ReadRecordBytes(readyPath, MaxRecordBytes)
-		gotPort, gotUpstream, complete, err := parseProxyReadiness(b, want)
+		gotPort, gotUpstream, complete, err := agentproxy.ParseEdgeReadiness(b, want.EdgeReadinessExpect)
 		if !complete || err != nil {
 			return false, err
 		}
@@ -636,7 +607,8 @@ func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, por
 		}
 	}()
 	actualPort, resolvedUpstream, err := waitProxyReady(ctx, child, ready.Name(), proxyReadyExpect{
-		childPID: cmd.Process.Pid, wantPort: port, daemonMode: daemonMode, upstream: upstream, ca: ca, keyFile: keyPath,
+		EdgeReadinessExpect: agentproxy.EdgeReadinessExpect{PID: cmd.Process.Pid, Port: port, DaemonMode: daemonMode, Upstream: upstream},
+		ca:                  ca, keyFile: keyPath,
 	})
 	if err != nil {
 		return rec, nil, fmt.Errorf("proxy startup: %w (see %s)", err, log.Name())

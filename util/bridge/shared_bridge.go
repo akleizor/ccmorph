@@ -325,11 +325,6 @@ func recordNames(path, tmp string) bool {
 	return len(f) == 4 && f[3] == tmp
 }
 
-// Release ends this session's use; the last user stops the bridge.
-func (b *SharedBridge) Release(authDir string) {
-	b.ReleaseContext(context.Background(), authDir)
-}
-
 // ReleaseContext ends this session's use with a cancellable mutex wait.
 func (b *SharedBridge) ReleaseContext(ctx context.Context, authDir string) {
 	if b == nil || b.Users == nil {
@@ -384,8 +379,10 @@ func stopReleasedBridge(stateDir, pid, tmp, authDir string) bool {
 // bridge the profile runs now, and a retirement must not take the
 // replacement's record with the bridge it names. The bridge and the holder
 // are signalled only while the process table shows each still running its
-// own, so a PID the system reused is never stopped (#408).
-func RetireRoute(authDir, pid, tmp, holder string) {
+// own, so a PID the system reused is never stopped (#408). The context bounds
+// the profile mutex wait; if the lock cannot be acquired, retirement leaves
+// the bridge alone unless the mutex file is absent.
+func RetireRoute(ctx context.Context, authDir, pid, tmp, holder string) {
 	if authDir == "" { // a handle without an auth directory names no bridge files
 		util.EndRouteHold(holder, "")
 		if n, ok := retirable("", pid, tmp); ok {
@@ -397,8 +394,11 @@ func RetireRoute(authDir, pid, tmp, holder string) {
 	stateDir := filepath.Dir(root)
 	d := bridgeDaemon(root, name)
 	util.EndRouteHold(holder, d.UsersPath())
-	if mu, err := util.LockFile(d.MutexPath(), syscall.LOCK_EX); err == nil {
+	mu, err := paths.OpenLockedFileContext(ctx, d.MutexPath(), os.O_RDWR, syscall.LOCK_EX)
+	if err == nil {
 		defer mu.Close()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return
 	}
 	if util.OthersHold(d.UsersPath()) {
 		return

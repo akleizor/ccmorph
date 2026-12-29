@@ -182,7 +182,7 @@ printf '%s\n' "$!" > "$1"
 				if !ok || err != nil {
 					t.Fatalf("AcquireBridge: ok=%v, err=%v, stderr=%s", ok, err, &errw)
 				}
-				defer b.Release("")
+				defer b.ReleaseContext(t.Context(), "")
 				bridgeStop(cmd.Process.Pid, "", "")
 			} else if ok || err != ErrBridgeNotStarted || !strings.Contains(errw.String(), "exited before becoming ready") {
 				t.Fatalf("AcquireBridge: ok=%v, err=%v, stderr=%s; want driver exit before readiness", ok, err, &errw)

@@ -352,7 +352,8 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 	components, deps := parseArchLint(t, src)
 
 	wantComponents := map[string]string{
-		"leaf":           "netroute ordjson util/paths util/modelid util/modelsdev util/proc util/argparse util/wire util/budget",
+		"leaf":           "ordjson util/paths util/modelid util/modelsdev util/proc util/argparse util/wire util/budget",
+		"netroute":       "netroute",
 		"domain":         "profile ctxwindow settingscompose",
 		"util":           "util",
 		"agymodel":       "util/agymodel",
@@ -384,24 +385,25 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 
 	wantDeps := map[string][]string{
 		"leaf":           {"leaf"},
+		"netroute":       {},
 		"domain":         {"leaf", "domain"},
 		"util":           {"leaf", "domain"},
 		"agymodel":       {"leaf", "domain"},
-		"bridge":         {"leaf", "domain", "util"},
+		"bridge":         {"leaf", "netroute", "domain", "util"},
 		"daemonclient":   {"leaf", "domain", "bridge"},
-		"shim":           {"leaf", "domain"},
-		"quota":          {"leaf", "domain", "util", "agymodel", "bridge", "shim"},
-		"agentproxy":     {"leaf", "domain", "util", "daemonclient", "shim", "quota"},
+		"shim":           {"leaf", "netroute", "domain"},
+		"quota":          {"leaf", "netroute", "domain", "util", "agymodel", "bridge", "shim"},
+		"agentproxy":     {"leaf", "netroute", "domain", "util", "daemonclient", "shim", "quota"},
 		"router":         {"leaf", "domain", "util", "agymodel", "shim", "quota", "agentproxy"},
 		"quirks":         {"leaf", "shim"},
-		"translator":     {"leaf", "domain", "shim"},
-		"adapter":        {"leaf", "domain", "util", "bridge", "shim", "quirks", "translator"},
-		"gatewayd":       {"leaf", "domain", "util", "bridge", "daemonclient", "quota", "agentproxy", "adapter"},
-		"store":          {"leaf", "domain", "util"},
-		"ops":            {"leaf", "domain", "util", "store"},
+		"translator":     {"leaf", "netroute", "domain", "shim"},
+		"adapter":        {"leaf", "netroute", "domain", "util", "bridge", "shim", "quirks", "translator"},
+		"gatewayd":       {"leaf", "netroute", "domain", "util", "bridge", "daemonclient", "quota", "agentproxy", "adapter"},
+		"store":          {"leaf", "netroute", "domain", "util"},
+		"ops":            {"leaf", "netroute", "domain", "util", "store"},
 		"ui":             {"leaf"},
 		"install":        {"leaf", "domain", "util", "store", "ops", "adapter"},
-		"cli":            {"leaf", "domain", "util", "bridge", "daemonclient", "shim", "quota", "agentproxy", "router", "adapter", "gatewayd", "store", "ops", "ui", "install"},
+		"cli":            {"leaf", "netroute", "domain", "util", "bridge", "daemonclient", "shim", "quota", "agentproxy", "router", "adapter", "gatewayd", "store", "ops", "ui", "install"},
 		"cmd":            {"leaf", "domain", "util", "bridge", "shim", "quota", "agentproxy", "quirks", "adapter", "translator", "gatewayd", "ops", "cli", "rc"},
 		"acpbridge":      {"leaf", "domain", "bridge"},
 		"agyadapter":     {"leaf", "agymodel", "bridge", "acpbridge"},
@@ -430,8 +432,8 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 	if !strings.Contains(src, "excludeFiles:\n  - '^.*_test\\.go$'") {
 		t.Error("global test-file exclusion was changed; .go-arch-lint.yml exclusions must not be relaxed")
 	}
-	if !strings.Contains(src, "allow:\n  depOnAnyVendor: true") {
-		t.Error("allow.depOnAnyVendor rule was changed")
+	if !strings.Contains(src, "allow:\n  depOnAnyVendor: false") {
+		t.Error("allow.depOnAnyVendor must stay false so vendor imports remain explicitly granted")
 	}
 }
 

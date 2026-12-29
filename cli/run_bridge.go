@@ -6,6 +6,7 @@ package cli
 // (GH-1706); behavior unchanged.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -204,13 +205,15 @@ func (flow *adapterSession) providerStop() {
 	*flow.provider = providerState{usageHook: p.usageHook}
 	flow.mu.Unlock()
 
+	ctx, cancel := context.WithTimeout(context.Background(), bridge.StopWaitBudget)
+	defer cancel()
 	if p.bridge != nil {
-		p.bridge.Release(p.auth)
+		p.bridge.ReleaseContext(ctx, p.auth)
 	} else if p.pid+p.td+p.auth != "" {
 		// No SharedBridge: the handle came from a route (_route_stop). Retire
 		// it — ending the route's hold first — without stopping a bridge a
 		// session of the profile still uses (#300).
-		bridge.RetireRoute(p.auth, p.pid, p.td, p.holder)
+		bridge.RetireRoute(ctx, p.auth, p.pid, p.td, p.holder)
 	}
 }
 

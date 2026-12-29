@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -280,6 +281,7 @@ var processGroupOwners = map[string]int{
 	"acpbridge/transport.go:reapGroup":            groupSignal,              // Escalate after the remaining cancellation grace.
 	"adapter/adapter.go:runCommandContext":        groupSetup,               // Capture streams while supervising the command.
 	"cli/add.go:signalChild":                      groupSignal,              // Forward interactive signals to the child or its group.
+	"cli/prepare.go:prepare":                      groupSetup,               // Put the prepare hook in the terminal foreground.
 	"cli/prepare.go:handOffTerminal":              groupSignal,              // Resume the hook after its group takes the foreground.
 	"cli/run_setup.go:prelaunchCommand":           groupSetup | groupSignal, // ALRM on deadline, KILL on parent cancellation.
 	"quota/refresh.go:refreshAuthDir":             groupSetup,               // Signal-aware refresh owns start and wait.
@@ -301,11 +303,48 @@ var detachedSessionOwners = map[string]bool{
 func sysProcGroupField(field *types.Var) string {
 	if field != nil && field.IsField() && field.Pkg() != nil && field.Pkg().Path() == "syscall" {
 		switch field.Name() {
-		case "Setpgid", "Setsid":
+		case "Setpgid", "Foreground", "Setsid":
 			return field.Name()
 		}
 	}
 	return ""
+}
+
+// Foreground implies Setpgid when the child starts.
+func enablesProcessGroup(field string) bool {
+	return field == "Setpgid" || field == "Foreground"
+}
+
+func visitSysProcGroupSetups(n ast.Node, info *types.Info, values guardValues, visit func(string, token.Pos)) {
+	check := func(field *types.Var, rhs ast.Expr, pos token.Pos) {
+		if name := sysProcGroupField(field); name != "" {
+			if rhs != nil && values.matches(rhs, true, func(e ast.Expr, _ func(ast.Expr) bool) bool {
+				v := info.Types[e].Value
+				return e == nil || (v != nil && v.Kind() == constant.Bool && !constant.BoolVal(v))
+			}) {
+				return
+			}
+			visit(name, pos)
+		}
+	}
+	switch n := n.(type) {
+	case *ast.CompositeLit:
+		visitStructLiteral(n, info, func(field *types.Var, rhs ast.Expr) { check(field, rhs, rhs.Pos()) })
+	case *ast.AssignStmt:
+		if n.Tok == token.ASSIGN {
+			for i, lhs := range n.Lhs {
+				var rhs ast.Expr
+				if len(n.Lhs) == len(n.Rhs) {
+					rhs = n.Rhs[i]
+				}
+				check(guardVar(lhs, info), rhs, lhs.Pos())
+			}
+		}
+	case *ast.UnaryExpr:
+		if n.Op == token.AND {
+			check(guardVar(n.X, info), nil, n.Pos())
+		}
+	}
 }
 
 // These single-process owners validate a PID from the process table or a
@@ -406,12 +445,6 @@ func scanBoundedCmd(fset *token.FileSet, files []*ast.File, pkg *types.Package, 
 			groupTraps[trap] = true
 		}
 	}
-	isFalse := func(e ast.Expr) bool {
-		return values.matches(e, true, func(e ast.Expr, _ func(ast.Expr) bool) bool {
-			v := info.Types[e].Value
-			return e == nil || (v != nil && v.Kind() == constant.Bool && !constant.BoolVal(v))
-		})
-	}
 	locals := map[*types.Var]ast.Node{}
 	processGuardFiles(fset, files, func(_ string, n ast.Node, stack []ast.Node) {
 		id, ok := n.(*ast.Ident)
@@ -436,30 +469,12 @@ func scanBoundedCmd(fset *token.FileSet, files []*ast.File, pkg *types.Package, 
 			return processGroupOwners[processGuardOwner(path, stack, info)]&operation != 0
 		}
 		setup := func(field string, pos token.Pos) {
-			if field == "Setpgid" && !allowed(groupSetup) || field == "Setsid" && !detachedSessionOwners[processGuardOwner(path, stack, info)] {
+			if enablesProcessGroup(field) && !allowed(groupSetup) || field == "Setsid" && !detachedSessionOwners[processGuardOwner(path, stack, info)] {
 				report(pos)
 			}
 		}
+		visitSysProcGroupSetups(n, info, values, setup)
 		switch n := n.(type) {
-		case *ast.CompositeLit:
-			visitStructLiteral(n, info, func(field *types.Var, rhs ast.Expr) {
-				if name := sysProcGroupField(field); name != "" && !isFalse(rhs) {
-					setup(name, rhs.Pos())
-				}
-			})
-		case *ast.AssignStmt:
-			if n.Tok != token.ASSIGN {
-				return
-			}
-			for i, lhs := range n.Lhs {
-				if name := sysProcGroupField(guardVar(lhs, info)); name != "" && (len(n.Lhs) != len(n.Rhs) || !isFalse(n.Rhs[i])) {
-					setup(name, lhs.Pos())
-				}
-			}
-		case *ast.UnaryExpr:
-			if n.Op == token.AND {
-				setup(sysProcGroupField(guardVar(n.X, info)), n.Pos())
-			}
 		case *ast.Ident:
 			if name := groupPrimitive(n, info); name != "" && !directCallOperand(n, stack) {
 				if name == "Setsid" {
@@ -625,7 +640,7 @@ func hardExitCall(call *ast.CallExpr, info *types.Info) bool {
 		return false
 	}
 	switch fn.Pkg().Path() {
-	case "os":
+	case "os", "syscall":
 		return fn.Name() == "Exit"
 	case "log":
 		switch fn.Name() {
@@ -1118,6 +1133,7 @@ func scanIsolatedCommands(pkgs []typedBuildPkg) []string {
 	)
 	builders := map[types.Object]int{}
 	decls := map[types.Object]commandGuardCall{}
+	rawSetups := map[ast.Node]bool{}
 	var calls []commandGuardCall
 	type builderRef struct {
 		id   *ast.Ident
@@ -1129,6 +1145,11 @@ func scanIsolatedCommands(pkgs []typedBuildPkg) []string {
 	for _, pkg := range pkgs {
 		s := &commandGuardScope{pkg, collectGuardValues(pkg.files, pkg.pkg, pkg.info), map[ast.Node][]commandGuardCall{}, map[ast.Node]string{}}
 		processGuardFiles(pkg.fset, pkg.files, func(path string, n ast.Node, stack []ast.Node) {
+			visitSysProcGroupSetups(n, pkg.info, s.values, func(field string, _ token.Pos) {
+				if owner := enclosingProcessFunc(stack); owner != nil && enablesProcessGroup(field) {
+					rawSetups[owner] = true
+				}
+			})
 			switch n := n.(type) {
 			case *ast.FuncDecl:
 				fn := pkg.info.Defs[n.Name]
@@ -1157,6 +1178,12 @@ func scanIsolatedCommands(pkgs []typedBuildPkg) []string {
 				}
 			}
 		})
+	}
+
+	for fn, decl := range decls {
+		if rawSetups[decl.owner] && buildsExecCommand(fn.Type()) {
+			builders[fn] = isolated
+		}
 	}
 
 	// Resolve builder wrappers and callbacks to a fixed point. In particular,
@@ -1214,7 +1241,7 @@ func scanIsolatedCommands(pkgs []typedBuildPkg) []string {
 			checked[commandGuardIdent(call.Fun)] = true
 		}
 		if primitive == "" && kind == 0 {
-			if processGroupOwners[s.owners[site.owner]]&groupSetup == 0 || builderOwner(site) != nil {
+			if (!rawSetups[site.owner] && processGroupOwners[s.owners[site.owner]]&groupSetup == 0) || builderOwner(site) != nil {
 				continue
 			}
 			method, cmd := commandMethod(call, s.info)
@@ -1263,13 +1290,11 @@ func TestIsolatedCommandsDrainGroup(t *testing.T) {
 
 const leaseClientPath = "github.com/akleizor/ccmorph/util/daemonclient"
 
-func leaseRoleParam(call *ast.CallExpr, info *types.Info) int {
-	fn, ok := typedCallObject(call.Fun, info).(*types.Func)
-	if !ok || fn.Pkg() == nil {
+func leaseRoleParam(fn *types.Func) int {
+	if fn.Pkg() == nil {
 		return -1
 	}
 	sig := fn.Signature()
-	offset := 0
 	switch fn.Pkg().Path() {
 	case leaseClientPath:
 		if sig.Recv() != nil || fn.Name() != "AcquireDaemonLease" && fn.Name() != "AcquireDaemonLeaseContext" {
@@ -1279,17 +1304,12 @@ func leaseRoleParam(call *ast.CallExpr, info *types.Info) int {
 		if fn.Name() != "AcquireProfile" || sig.Recv() == nil || !guardPointerTo(sig.Recv().Type(), authCommandPath, "Server") {
 			return -1
 		}
-		if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
-			if selection := info.Selections[sel]; selection != nil && selection.Kind() == types.MethodExpr {
-				offset = 1
-			}
-		}
 	default:
 		return -1
 	}
 	for i := range sig.Params().Len() {
 		if sig.Params().At(i).Name() == "role" {
-			return i + offset
+			return i
 		}
 	}
 	return -1
@@ -1309,74 +1329,221 @@ func leaseRequestRole(field *types.Var) bool {
 
 func scanLeaseRoles(pkgs []typedBuildPkg) []string {
 	type roleExpr struct {
-		expr  ast.Expr
+		expr  ast.Node
 		scope *commandGuardScope
 	}
-	args := map[*types.Var][]roleExpr{}
+	inputs := map[*types.Var][]roleExpr{}
+	writes := map[*types.Var][]roleExpr{}
+	unknown := map[*types.Var]bool{}
+	params := map[*types.Var]*types.Func{}
+	returns := map[*types.Func][]roleExpr{}
+	escaped := map[*types.Func]bool{}
+	forwarded := map[roleExpr]*types.Var{}
+	isString := func(t types.Type) bool {
+		b, ok := t.Underlying().(*types.Basic)
+		return ok && b.Info()&types.IsString != 0
+	}
 	var sinks []roleExpr
 	for _, pkg := range pkgs {
-		scope := &commandGuardScope{typedBuildPkg: pkg, values: collectGuardValues(pkg.files, pkg.pkg, pkg.info)}
+		scope := &commandGuardScope{typedBuildPkg: pkg}
+		// Parameters get their initial values from callers. Exclude their
+		// declarations so collectGuardValues still reports any opaque writes.
+		valueInfo := *pkg.info
+		valueInfo.Defs = maps.Clone(pkg.info.Defs)
+		called := map[*ast.Ident]bool{}
+		check := func(e ast.Expr) { sinks = append(sinks, roleExpr{e, scope}) }
 		for _, file := range pkg.files {
-			check := func(e ast.Expr) { sinks = append(sinks, roleExpr{e, scope}) }
-			for n := range ast.Preorder(file) {
+			ast.PreorderStack(file, nil, func(n ast.Node, stack []ast.Node) bool {
 				switch n := n.(type) {
-				case *ast.CallExpr:
-					site := commandGuardCall{call: n, callee: typedCallObject(n.Fun, pkg.info), scope: scope}
-					for i, arg := range n.Args {
-						if param := commandGuardParam(site, i); param != nil {
-							args[param] = append(args[param], roleExpr{arg, scope})
+				case *ast.FuncDecl:
+					fn := pkg.info.Defs[n.Name].(*types.Func)
+					for _, field := range n.Type.Params.List {
+						for _, id := range field.Names {
+							params[guardVar(id, pkg.info)] = fn
+							delete(valueInfo.Defs, id)
 						}
 					}
-					if i := leaseRoleParam(n, pkg.info); pkg.pkg.Path() != leaseClientPath && i >= 0 && i < len(n.Args) {
-						check(n.Args[i])
+				case *ast.ReturnStmt:
+					if decl, ok := enclosingProcessFunc(stack).(*ast.FuncDecl); ok {
+						fn := pkg.info.Defs[decl.Name].(*types.Func)
+						if res := fn.Signature().Results(); res.Len() == 1 && isString(res.At(0).Type()) {
+							var result ast.Node = n
+							if len(n.Results) == 1 {
+								result = n.Results[0]
+							}
+							returns[fn] = append(returns[fn], roleExpr{result, scope})
+						}
+					}
+				case *ast.CallExpr:
+					fn, ok := typedCallObject(n.Fun, pkg.info).(*types.Func)
+					if !ok {
+						break
+					}
+					called[commandGuardIdent(n.Fun)] = true
+					site := commandGuardCall{call: n, callee: fn, scope: scope}
+					var tuple *types.Tuple
+					if len(n.Args) == 1 {
+						tuple, _ = pkg.info.TypeOf(n.Args[0]).(*types.Tuple)
+					}
+					if tuple != nil {
+						for p := range fn.Signature().Params().Variables() {
+							unknown[p.Origin()] = true
+						}
+					} else {
+						for i, arg := range n.Args {
+							if param := commandGuardParam(site, i); param != nil && isString(param.Type()) {
+								inputs[param] = append(inputs[param], roleExpr{arg, scope})
+							}
+						}
+					}
+					if i := leaseRoleParam(fn); i >= 0 {
+						if sel, ok := ast.Unparen(n.Fun).(*ast.SelectorExpr); ok {
+							if selection := pkg.info.Selections[sel]; selection != nil && selection.Kind() == types.MethodExpr {
+								i++
+							}
+						}
+						if tuple == nil && i < len(n.Args) {
+							check(n.Args[i])
+						} else {
+							check(n)
+						}
+					}
+				case *ast.Ident:
+					if fn, ok := commandGuardObject(pkg.info.Uses[n]).(*types.Func); ok && !called[n] {
+						escaped[fn] = true
+						if leaseRoleParam(fn) >= 0 {
+							check(n) // An indirect call hides its role argument.
+						}
 					}
 				case *ast.CompositeLit:
-					if pkg.pkg.Path() != leaseClientPath {
-						visitStructLiteral(n, pkg.info, func(field *types.Var, e ast.Expr) {
-							if leaseRequestRole(field) {
-								check(e)
+					visitStructLiteral(n, pkg.info, func(field *types.Var, e ast.Expr) {
+						if !leaseRequestRole(field) {
+							return
+						}
+						check(e)
+						if decl, ok := enclosingProcessFunc(stack).(*ast.FuncDecl); ok && decl.Recv == nil && pkg.pkg.Path() == leaseClientPath && decl.Name.Name == "AcquireDaemonLeaseContext" {
+							if role := guardVar(e, pkg.info); role != nil && role.Name() == "role" && params[role] == pkg.info.Defs[decl.Name] {
+								forwarded[roleExpr{e, scope}] = role
 							}
-						})
-					}
+						}
+					})
 				case *ast.AssignStmt:
-					if pkg.pkg.Path() != leaseClientPath && len(n.Lhs) == len(n.Rhs) {
-						for i, lhs := range n.Lhs {
-							if leaseRequestRole(guardVar(lhs, pkg.info)) {
+					for i, lhs := range n.Lhs {
+						if leaseRequestRole(guardVar(lhs, pkg.info)) {
+							if n.Tok == token.ASSIGN && len(n.Lhs) == len(n.Rhs) {
 								check(n.Rhs[i])
+							} else {
+								check(lhs)
 							}
 						}
 					}
+				case *ast.UnaryExpr:
+					if n.Op == token.AND && leaseRequestRole(guardVar(n.X, pkg.info)) {
+						check(n)
+					}
 				}
+				return true
+			})
+		}
+		values := collectGuardValues(pkg.files, pkg.pkg, &valueInfo)
+		for v, history := range values.writes {
+			if !isString(v.Type()) {
+				continue
+			}
+			for _, e := range history {
+				writes[v] = append(writes[v], roleExpr{e, scope})
+			}
+		}
+		for v := range values.unknown {
+			unknown[v] = true
+		}
+	}
+
+	// Only the untouched parameter forwarded into the client's own wire
+	// payload is exempt. The direct call boundaries check its inputs.
+	sinks = slices.DeleteFunc(sinks, func(site roleExpr) bool {
+		v := forwarded[site]
+		return v != nil && !unknown[v] && len(writes[v]) == 0
+	})
+	isNamed := func(site roleExpr) bool {
+		e, _ := site.expr.(ast.Expr)
+		info := site.scope.info
+		obj, ok := info.Uses[guardIdent(e)].(*types.Const)
+		if !ok || obj.Pkg() == nil || obj.Pkg().Path() != leaseClientPath || obj.Parent() != obj.Pkg().Scope() {
+			return false
+		}
+		return obj.Name() == "RoleSession" || obj.Name() == "RoleSubagent"
+	}
+	sources := func(site roleExpr) []roleExpr {
+		info := site.scope.info
+		e, _ := site.expr.(ast.Expr)
+		if v := guardVar(e, info); v != nil && !v.IsField() && !unknown[v] {
+			if fn := params[v]; fn != nil && (escaped[fn] || len(inputs[v]) == 0) {
+				return nil
+			}
+			if slices.ContainsFunc(writes[v], func(write roleExpr) bool { return write.expr == nil }) {
+				return nil // The variable can still have its zero value.
+			}
+			return slices.Concat(inputs[v], writes[v])
+		}
+		if call, ok := ast.Unparen(e).(*ast.CallExpr); ok {
+			if fn, ok := typedCallObject(call.Fun, info).(*types.Func); ok && fn.Signature().Results().Len() == 1 {
+				return returns[fn]
+			}
+		}
+		return nil
+	}
+
+	// Follow all possible sources. A recursive forwarding chain is allowed
+	// only if it has a concrete source; a cycle alone proves nothing.
+	deps := map[roleExpr][]roleExpr{}
+	users := map[roleExpr][]roleExpr{}
+	grounded := map[roleExpr]bool{}
+	var terminals []roleExpr
+	var collect func(roleExpr)
+	collect = func(site roleExpr) {
+		if _, visited := deps[site]; visited {
+			return
+		}
+		deps[site] = sources(site)
+		if len(deps[site]) == 0 {
+			terminals = append(terminals, site)
+			grounded[site] = true
+		}
+		for _, source := range deps[site] {
+			users[source] = append(users[source], site)
+			collect(source)
+		}
+	}
+	for _, sink := range sinks {
+		collect(sink)
+	}
+	for len(terminals) > 0 {
+		site := terminals[len(terminals)-1]
+		terminals = terminals[:len(terminals)-1]
+		for _, user := range users[site] {
+			if !grounded[user] {
+				grounded[user] = true
+				terminals = append(terminals, user)
 			}
 		}
 	}
 	var findings []string
-	// A role expression has the same possible sources regardless of which
-	// sink led here. Visit each once, including recursive helper call sites.
-	seen := map[ast.Expr]bool{}
+	seen := map[roleExpr]bool{}
 	var trace func(roleExpr)
 	trace = func(site roleExpr) {
-		if seen[site.expr] {
+		if seen[site] {
 			return
 		}
-		seen[site.expr] = true
-		s := site.scope
-		bad := false
-		s.values.matches(site.expr, false, func(e ast.Expr, _ func(ast.Expr) bool) bool {
-			if e == nil {
-				return false
+		seen[site] = true
+		if !grounded[site] || len(deps[site]) == 0 {
+			if !isNamed(site) {
+				findings = append(findings, fmt.Sprintf("%s: use daemonclient.RoleSession or daemonclient.RoleSubagent", site.scope.fset.PositionFor(site.expr.Pos(), false)))
 			}
-			if value := s.info.Types[e].Value; value != nil && value.Kind() == constant.String {
-				name := guardMember(guardIdent(e), s.info, leaseClientPath)
-				bad = bad || name != "RoleSession" && name != "RoleSubagent"
-			}
-			for _, arg := range args[guardVar(e, s.info)] {
-				trace(arg)
-			}
-			return false // Walk all writes, even after finding a bad one.
-		})
-		if bad {
-			findings = append(findings, fmt.Sprintf("%s: use daemonclient.RoleSession or daemonclient.RoleSubagent", s.fset.PositionFor(site.expr.Pos(), false)))
+			return
+		}
+		for _, source := range deps[site] {
+			trace(source)
 		}
 	}
 	for _, sink := range sinks {
@@ -1402,16 +1569,28 @@ func TestLeaseRoleUsesNamedConstantsFixture(t *testing.T) {
 	t.Parallel()
 	imp := processFixtureImporter(t).(guardBuildImporter)
 	var pkgs []typedBuildPkg
+	var want []string
+	wantFindings := func(path, source string) {
+		for i, line := range strings.Split(source, "\n") {
+			if strings.HasSuffix(line, "// want finding") {
+				want = append(want, fmt.Sprintf("%s:%d", path, i+1))
+			}
+		}
+	}
 	for _, stub := range []struct{ pkg, source string }{
 		{leaseClientPath, `package daemonclient
 const RoleSession = "session"
 const RoleSubagent = "subagent"
 type LeaseRequest struct { Profile, Role string }
 func AcquireDaemonLease(profile, role string)
-func AcquireDaemonLeaseContext(ctx any, profile, role string)
+func AcquireDaemonLeaseContext(ctx any, profile, role string) { _ = LeaseRequest{Role: role} }
+func otherInternalCall() { AcquireDaemonLease("p", "session") } // want finding
+func otherInternalRole() { _ = LeaseRequest{Role: "session"} } // want finding
 `},
 		{authCommandPath, `package gatewayd
 import d "` + leaseClientPath + `"
+var SavedRole = d.RoleSession
+func NamedRole(ok bool) string { if ok { return d.RoleSubagent }; return SavedRole }
 func Wrap(r string) { forward(r) }
 func forward(r string) { _ = d.LeaseRequest{Role: r}; Wrap(r) }
 type Server struct{}
@@ -1419,7 +1598,9 @@ func (*Server) AcquireProfile(ctx any, profile, model, role string, pid int)
 `},
 	} {
 		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, stub.pkg+"/stub.go", stub.source, parser.SkipObjectResolution)
+		path := stub.pkg + "/stub.go"
+		wantFindings(path, stub.source)
+		f, err := parser.ParseFile(fset, path, stub.source, parser.SkipObjectResolution)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1431,35 +1612,51 @@ func (*Server) AcquireProfile(ctx any, profile, model, role string, pid int)
 	const fixture = `package fixture
 import (d "` + leaseClientPath + `"; g "` + authCommandPath + `")
 const other = d.RoleSession
-func roles(s *g.Server, request *d.LeaseRequest, dynamic string) {
- d.AcquireDaemonLease("profile", "session")
- d.AcquireDaemonLeaseContext(nil, "profile", other)
- s.AcquireProfile(nil, "profile", "model", "sub" + "agent", 0)
- (*g.Server).AcquireProfile(s, nil, "profile", "model", "subagent", 0)
- _ = d.LeaseRequest{Role: "session"}
- _ = d.LeaseRequest{"profile", "subagent"}
- request.Role = "session"
+func roles(s *g.Server, request *d.LeaseRequest, dynamic string, ok bool) {
+ d.AcquireDaemonLease("profile", "session") // want finding
+ d.AcquireDaemonLeaseContext(nil, "profile", other) // want finding
+ s.AcquireProfile(nil, "profile", "model", "sub" + "agent", 0) // want finding
+ (*g.Server).AcquireProfile(s, nil, "profile", "model", "subagent", 0) // want finding
+ _ = d.LeaseRequest{Role: "session"} // want finding
+ _ = d.LeaseRequest{"profile", "subagent"} // want finding
+ request.Role = "session" // want finding
  d.AcquireDaemonLease("profile", d.RoleSession)
  d.AcquireDaemonLeaseContext(nil, "profile", d.RoleSubagent)
  s.AcquireProfile(nil, "profile", "model", d.RoleSession, 0)
  (*g.Server).AcquireProfile(s, nil, "profile", "model", d.RoleSubagent, 0)
  _ = d.LeaseRequest{Role: d.RoleSession}
  request.Role = d.RoleSubagent
- s.AcquireProfile(nil, "profile", "model", dynamic, 0)
+ roleFromBranch := d.RoleSubagent
+ if ok { roleFromBranch = d.RoleSession }
+ d.AcquireDaemonLease("p", roleFromBranch)
+ s.AcquireProfile(nil, "profile", "model", dynamic, 0) // want finding
  _ = struct{ Role string }{Role: "same field name"}
- role := "session"
+ role := "session" // want finding
  d.AcquireDaemonLease("p", role)
- wrap("subagent")
+ wrap("subagent") // want finding
  named := d.RoleSession
  d.AcquireDaemonLease("p", named)
  wrap(d.RoleSubagent)
- g.Wrap("session")
+ g.Wrap("session") // want finding
  g.Wrap(d.RoleSession)
+ d.AcquireDaemonLease("p", typo())
+ m := map[string]string{"k": "session"}
+ d.AcquireDaemonLease("p", m["k"]) // want finding
+ d.AcquireDaemonLease("p", "se" + tail()) // want finding
+ d.AcquireDaemonLease("p", g.NamedRole(ok))
+ d.AcquireDaemonLease("p", cycle()) // want finding
+ d.AcquireDaemonLease("p", g.SavedRole)
+ g.SavedRole = d.RoleSubagent
 }
 func wrap(r string) { d.AcquireDaemonLease("p", r) }
+func typo() string { return "sesion" } // want finding
+func tail() string { return "ssion" }
+func cycle() string { return cycle() }
 `
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "pkg/lease.go", fixture, parser.SkipObjectResolution)
+	const path = "pkg/lease.go"
+	wantFindings(path, fixture)
+	f, err := parser.ParseFile(fset, path, fixture, parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1467,9 +1664,11 @@ func wrap(r string) { d.AcquireDaemonLease("p", r) }
 	pkg, info := guardTypeCheck(t, fset, types.Config{Importer: imp}, "example.com/fixture", files)
 	got := scanLeaseRoles(append(pkgs, typedBuildPkg{fset, files, pkg, info}))
 	for i, finding := range got {
-		got[i] = strings.SplitN(finding, ":", 3)[1]
+		pos, _, _ := strings.Cut(finding, ": ")
+		got[i] = pos[:strings.LastIndexByte(pos, ':')]
 	}
-	want := []string{"26", "5", "6", "7", "8", "9", "10", "11", "21", "22"}
+	slices.Sort(got)
+	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Fatalf("fixture finding lines = %v, want %v", got, want)
 	}
@@ -1548,8 +1747,12 @@ func setSession() { s.Setsid() }
 var setSessionAlias = s.Setsid
 func rawSetGroup() { s.RawSyscall(s.SYS_SETPGID, 0, 0, 0) }
 func rawSetSession() { s.RawSyscall(s.SYS_SETSID, 0, 0, 0) }
+func foregroundLiteral() { _ = s.SysProcAttr{Foreground: true} }
+func foregroundAssignment(a *s.SysProcAttr) { a.Foreground = true }
+func foregroundPointer(a *s.SysProcAttr) { p := &a.Foreground; *p = true }
+func foregroundDisabled(a *s.SysProcAttr) { a.Foreground = false; _ = s.SysProcAttr{Foreground: false} }
 `
-	assertGuardFixture(t, "pkg/bounded.go", fixture, scanBoundedCmd, 3, 4, 5, 8, 11, 15, 18, 20, 21, 22, 23, 25, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 43, 46, 47, 48, 49, 50, 51)
+	assertGuardFixture(t, "pkg/bounded.go", fixture, scanBoundedCmd, 3, 4, 5, 8, 11, 15, 18, 20, 21, 22, 23, 25, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 43, 46, 47, 48, 49, 50, 51, 52, 53, 54)
 	assertGuardFixture(t, "util/proc/bounded.go", fixture, scanBoundedCmd)
 
 	const canonical = `package fixture
@@ -1601,7 +1804,7 @@ func Inject(ctx context.Context, build func(context.Context, string, ...string) 
 	gatewayPkg, gatewayInfo := guardTypeCheck(t, fset, types.Config{Importer: imp}, authCommandPath, gateway)
 	imp.checked[authCommandPath] = gatewayPkg
 	caller := []*ast.File{parse("cli/fake.go", `package cli
-import ("context"; "log"; "os"; "os/exec"; "runtime"; p "`+guardProcPath+`"; g "`+authCommandPath+`")
+import ("context"; "log"; "os"; "os/exec"; "runtime"; "syscall"; p "`+guardProcPath+`"; g "`+authCommandPath+`")
 func missing(ctx context.Context) { _, _ = p.BoundedCmd(ctx, "x").Output() }
 func direct(ctx context.Context) {
  cmd := p.BoundedCmd(ctx, "x")
@@ -1686,6 +1889,16 @@ func lateDeferBeforeExit(ctx context.Context) error {
  log.Fatalln("failed")
  return cmd.Wait()
 }
+func foregroundWithoutDrain() {
+ cmd := exec.Command("x")
+ cmd.SysProcAttr = &syscall.SysProcAttr{Foreground: true}
+ _ = cmd.Run()
+}
+func syscallExitWithDefer(ctx context.Context) {
+ cmd := p.BoundedCmd(ctx, "x")
+ defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
+ if err := cmd.Run(); err != nil { syscall.Exit(1) }
+}
 `)}
 	caller = append(caller, parse("adapter/adapter.go", `package cli
 import ("os/exec"; "syscall")
@@ -1700,7 +1913,7 @@ var runCommandContext = func(cmd *exec.Cmd) {
 		pos, _, _ := strings.Cut(finding, ": ")
 		got[i] = pos[:strings.LastIndexByte(pos, ':')]
 	}
-	want := []string{"cli/gatewayd/fake.go:8", "cli/fake.go:3", "cli/fake.go:11", "cli/fake.go:21", "cli/fake.go:27", "cli/fake.go:33", "cli/fake.go:44", "cli/fake.go:49", "cli/fake.go:54", "cli/fake.go:64", "cli/fake.go:69", "cli/fake.go:75", "cli/fake.go:81", "adapter/adapter.go:5", "cli/fake.go:25"}
+	want := []string{"cli/gatewayd/fake.go:8", "cli/fake.go:3", "cli/fake.go:11", "cli/fake.go:21", "cli/fake.go:27", "cli/fake.go:33", "cli/fake.go:44", "cli/fake.go:49", "cli/fake.go:54", "cli/fake.go:64", "cli/fake.go:69", "cli/fake.go:75", "cli/fake.go:81", "cli/fake.go:90", "cli/fake.go:93", "adapter/adapter.go:5", "cli/fake.go:25"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("fixture findings = %v, want %v", got, want)
 	}

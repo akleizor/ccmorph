@@ -156,6 +156,6 @@ func TestAcquireBridgeReplacesIdleBridgeWhenProxyChanges(t *testing.T) {
 	if err != nil || !ok || starts != 2 || b3.PID != b2.PID {
 		t.Fatalf("held acquire should reuse bridge: ok=%v err=%v starts=%d pid=%s want=%s", ok, err, starts, b3.PID, b2.PID)
 	}
-	b3.Release(filepath.Join(root, "codex"))
-	b2.Release(filepath.Join(root, "codex"))
+	b3.ReleaseContext(t.Context(), filepath.Join(root, "codex"))
+	b2.ReleaseContext(t.Context(), filepath.Join(root, "codex"))
 }

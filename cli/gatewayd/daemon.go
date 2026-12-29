@@ -563,9 +563,11 @@ func (d *Server) Close() {
 			_ = ln.Close()
 		}
 		waitForBackendWork(&d.pool.startWG)
+		var closeWG sync.WaitGroup
 		for _, inst := range insts {
-			inst.Close()
+			closeWG.Go(inst.Close)
 		}
+		waitForBackendWork(&closeWG)
 	})
 }
 

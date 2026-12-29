@@ -115,9 +115,9 @@ func (api controlAPI) handleLease(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	role := req.Role
-	if role != daemonclient.RoleSession {
-		role = daemonclient.RoleSubagent
+	role := daemonclient.RoleSubagent
+	if req.Role == daemonclient.RoleSession {
+		role = daemonclient.RoleSession
 	}
 	id, port, err := d.AcquireProfile(r.Context(), req.Profile, req.Model, role, req.LauncherPID)
 	if err != nil {

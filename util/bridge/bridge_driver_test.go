@@ -104,7 +104,7 @@ func TestAcquireBridgeKeepsHeldAgyBridgeWithMissingScratch(t *testing.T) {
 	if started != 0 || b.PID != oldPID {
 		t.Fatalf("held acquire replaced live bridge: started=%d pid=%s want=%s", started, b.PID, oldPID)
 	}
-	b.Release(filepath.Join(root, "demo"))
+	b.ReleaseContext(t.Context(), filepath.Join(root, "demo"))
 	holder.Close()
 
 	// Once nobody holds .users, an idle bridge with vanished scratch dir IS replaced.

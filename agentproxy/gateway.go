@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -50,6 +51,9 @@ type Gateway struct {
 	budget          *BudgetGate
 	done            <-chan struct{}
 	shutdownTimeout time.Duration
+	activeMu        sync.Mutex
+	active          sync.WaitGroup
+	activeDone      chan struct{} // Non-nil once handler admission closes.
 }
 
 type gatewayCtxKey struct{}
@@ -131,7 +135,7 @@ func StartGateway(o GatewayOptions) (*Gateway, error) {
 // Addr is the bound host:port the gateway is listening on.
 func (g *Gateway) Addr() string { return g.ln.Addr().String() }
 
-// Close gracefully stops the gateway server.
+// Close stops the gateway and gives active handlers a bounded time to finish.
 func (g *Gateway) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), g.shutdownTimeout)
 	defer cancel()
@@ -140,10 +144,40 @@ func (g *Gateway) Close() error {
 		_ = g.srv.Close()
 	}
 	<-g.done
-	return err
+	select {
+	case <-g.joinHandlers():
+		return err
+	case <-time.After(g.shutdownTimeout):
+		return context.DeadlineExceeded
+	}
+}
+
+func (g *Gateway) joinHandlers() <-chan struct{} {
+	g.activeMu.Lock()
+	defer g.activeMu.Unlock()
+	// An accepted connection can enter ServeHTTP after Server.Close returns.
+	// Close admission before Wait so a late request cannot add new work.
+	if g.activeDone == nil {
+		done := make(chan struct{})
+		g.activeDone = done
+		go func() {
+			g.active.Wait()
+			close(done)
+		}()
+	}
+	return g.activeDone
 }
 
 func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	g.activeMu.Lock()
+	if g.activeDone != nil {
+		g.activeMu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	g.active.Add(1)
+	g.activeMu.Unlock()
+	defer g.active.Done()
 	origRawPath, cleanedPath := canonicalGatewayPath(r.URL)
 	if r.URL.Path == "/healthz" {
 		serveGatewayHealth(w, r)

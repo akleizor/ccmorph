@@ -40,6 +40,8 @@ type TargetCache struct {
 	metaLoads      map[string]*metaLoad
 	entries        map[string]*cachedTarget
 	inFlight       int
+	releasing      int
+	releaseDone    chan struct{}
 	workWG         sync.WaitGroup // Admit work under mu before closed is set.
 	onZeroInFlight func()         // Set before the cache is used.
 	ctx            context.Context
@@ -155,7 +157,7 @@ func (c *TargetCache) Resolve(pick agentproxy.Pick) (agentproxy.Target, error) {
 			defer c.finishUse()
 			if release != nil {
 				c.mu.Lock()
-				release := c.trackReleaseLocked(func(context.Context) { release() })
+				release := c.trackReleaseLocked(context.Background(), func(context.Context) { release() })
 				c.mu.Unlock()
 				release()
 			}
@@ -204,7 +206,7 @@ func (c *TargetCache) checkout(pick agentproxy.Pick) (*CachedConfMeta, *cachedTa
 	}
 	e := c.entries[name]
 	if err != nil || c.needsRefresh(e, stamp, pick.RefreshHost) {
-		release = c.trackReleaseLocked(c.evictLocked(name))
+		release = c.trackReleaseLocked(context.Background(), c.evictLocked(name))
 		e = nil
 	}
 	if err != nil {
@@ -360,21 +362,24 @@ func (c *TargetCache) evictLocked(name string) func(context.Context) {
 	return e.detachLocked()
 }
 
-// Join releases that have started before cancellation, but do not extend
-// shutdown for any stream that still holds its target.
-func (c *TargetCache) trackReleaseLocked(release func(context.Context)) func() {
+// Register a release before dropping mu so Close can join it, even after
+// acquisitions are no longer admitted to workWG.
+func (c *TargetCache) trackReleaseLocked(ctx context.Context, release func(context.Context)) func() {
 	if release == nil {
 		return nil
 	}
-	tracked := !c.closed
-	if tracked {
-		c.workWG.Add(1)
-	}
+	c.releasing++
 	return func() {
-		if tracked {
-			defer c.workWG.Done()
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), bridge.StopWaitBudget)
+		defer func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.releasing--
+			if c.releasing == 0 && c.releaseDone != nil {
+				close(c.releaseDone)
+				c.releaseDone = nil
+			}
+		}()
+		ctx, cancel := context.WithTimeout(ctx, bridge.StopWaitBudget)
 		defer cancel()
 		release(ctx)
 	}
@@ -384,7 +389,7 @@ func (c *TargetCache) releaseUse(name string, e *cachedTarget) {
 	defer c.finishUse()
 	c.mu.Lock()
 	e.inFlight--
-	release := c.trackReleaseLocked(e.detachLocked())
+	release := c.trackReleaseLocked(context.Background(), e.detachLocked())
 	if e.inFlight == 0 && !c.closed && !e.evicted && e.gatewayDead != nil && c.cfg.GatewayIdle > 0 {
 		e.lastUse = c.cfg.Now()
 		c.armIdleLocked(name, e, c.cfg.GatewayIdle)
@@ -412,7 +417,7 @@ func (c *TargetCache) releaseIdle(name string, e *cachedTarget, gen uint64) {
 		c.mu.Unlock()
 		return
 	}
-	release := c.trackReleaseLocked(c.evictLocked(name))
+	release := c.trackReleaseLocked(context.Background(), c.evictLocked(name))
 	c.mu.Unlock()
 	if release != nil {
 		release()
@@ -428,7 +433,7 @@ func (c *TargetCache) Evict(name string) {
 	}
 	delete(c.confMeta, name)
 	delete(c.metaLoads, name)
-	release := c.trackReleaseLocked(c.evictLocked(name))
+	release := c.trackReleaseLocked(context.Background(), c.evictLocked(name))
 	c.mu.Unlock()
 	if release != nil {
 		release()
@@ -436,7 +441,7 @@ func (c *TargetCache) Evict(name string) {
 }
 
 // Close cancels pending acquisitions and evicts all cached targets. It waits
-// up to the bridge stop budget for acquisitions and releases already underway.
+// up to the bridge stop budget for backend work and releases already underway.
 // Active streams keep their holds until they release them.
 func (c *TargetCache) Close() {
 	if c == nil {
@@ -453,8 +458,8 @@ func (c *TargetCache) closeWithBudget(budget time.Duration) {
 	if !c.closed {
 		c.confMeta = nil
 		for name := range c.entries {
-			if release := c.evictLocked(name); release != nil {
-				c.workWG.Go(func() { release(ctx) })
+			if release := c.trackReleaseLocked(ctx, c.evictLocked(name)); release != nil {
+				c.workWG.Go(release)
 			}
 		}
 		c.closed = true
@@ -464,6 +469,21 @@ func (c *TargetCache) closeWithBudget(budget time.Duration) {
 		c.cancel()
 	}
 	waitForBackendWorkContext(ctx, &c.workWG)
+	c.mu.Lock()
+	for c.releasing > 0 {
+		if c.releaseDone == nil {
+			c.releaseDone = make(chan struct{})
+		}
+		done := c.releaseDone
+		c.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return
+		}
+		c.mu.Lock()
+	}
+	c.mu.Unlock()
 }
 
 // Call only after sealing admission to the group.

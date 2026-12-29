@@ -717,8 +717,91 @@ func TestGatewayServeErrorLoggedAndDoneCloses(t *testing.T) {
 	}
 }
 
-func TestGatewayCloseBoundsHungHandler(t *testing.T) {
-	srv, _, done, resp := hungProxyServer(t)
-	g := &Gateway{srv: srv, done: done, shutdownTimeout: 50 * time.Millisecond}
-	assertHungProxyShutdown(t, resp, g.Close, context.DeadlineExceeded)
+func TestGatewayCloseJoinsReleaseAfterForceClose(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		cleanup         func(*testing.T)
+		wantReleased    bool
+		shutdownTimeout time.Duration
+	}{
+		{"slow release", func(*testing.T) { time.Sleep(25 * time.Millisecond) }, true, 250 * time.Millisecond},
+		{"hung release", func(t *testing.T) { <-t.Context().Done() }, false, 50 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testGatewayForceClose(t, func() { tc.cleanup(t) }, tc.wantReleased, tc.shutdownTimeout)
+		})
+	}
+}
+
+func testGatewayForceClose(t *testing.T, release func(), wantReleased bool, timeout time.Duration) {
+	t.Helper()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: message_start\ndata: {}\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(up.Close)
+	base, err := url.Parse(up.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	gw, err := StartGateway(GatewayOptions{
+		AllowUnauthenticated: true,
+		Resolve: func(Pick) (Target, error) {
+			return Target{Base: base, Release: func() {
+				release()
+				close(released)
+			}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw.shutdownTimeout = timeout
+	t.Cleanup(func() {
+		_ = gw.srv.Close()
+		<-gw.done
+	})
+
+	const testTimeout = 5 * time.Second
+	client := &http.Client{Timeout: testTimeout}
+	resp, err := client.Post("http://"+gw.Addr()+"/p/gw/v1/messages", "application/json", strings.NewReader(`{"model":"m","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream status = %d, want 200", resp.StatusCode)
+	}
+
+	type closeResult struct {
+		err      error
+		released bool
+	}
+	closed := make(chan closeResult, 1)
+	go func() {
+		result := closeResult{err: gw.Close()}
+		select {
+		case <-released:
+			result.released = true
+		default:
+		}
+		closed <- result
+	}()
+	select {
+	case result := <-closed:
+		if !errors.Is(result.err, context.DeadlineExceeded) {
+			t.Fatalf("Close error = %v, want graceful shutdown deadline", result.err)
+		}
+		if result.released != wantReleased {
+			t.Fatalf("Target.Release completed before Close returned = %t, want %t", result.released, wantReleased)
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("Close did not return within the test timeout")
+	}
+	if _, err := io.ReadAll(resp.Body); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("stream read error after force-close = %v, want unexpected EOF", err)
+	}
 }

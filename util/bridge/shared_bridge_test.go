@@ -178,11 +178,11 @@ func TestTwoSessionsShareOneBridge(t *testing.T) {
 				t.Fatalf("want one bridge for two sessions: ok=%v,%v err=%v,%v starts=%d", ok1, ok2, err1, err2, starts)
 			}
 			pid, _ := strconv.Atoi(a.PID)
-			a.Release(auth)
+			a.ReleaseContext(t.Context(), auth)
 			if syscall.Kill(pid, 0) != nil {
 				t.Fatal("the bridge must keep running while a session still uses it")
 			}
-			b.Release(auth)
+			b.ReleaseContext(t.Context(), auth)
 			if !waitGone(pid, 3e9) {
 				t.Fatal("the last session out must stop the bridge")
 			}
@@ -190,7 +190,7 @@ func TestTwoSessionsShareOneBridge(t *testing.T) {
 				t.Fatal("the handle must be removed with the bridge")
 			}
 			c, _, _ := AcquireBridge(context.Background(), root, "p", "", start)
-			defer c.Release(auth)
+			defer c.ReleaseContext(t.Context(), auth)
 			if starts != 2 {
 				t.Fatal("a launch after the last release must start a new bridge")
 			}
@@ -271,11 +271,11 @@ func TestASlowBridgeAnotherSessionHoldsIsJoinedNotKilled(t *testing.T) {
 		t.Fatalf("a slow bridge another session holds must be joined: ok=%v err=%v starts=%d pid=%s/%s", ok2, err2, starts, a.PID, b.PID)
 	}
 	pid, _ := strconv.Atoi(a.PID)
-	a.Release(auth)
+	a.ReleaseContext(t.Context(), auth)
 	if syscall.Kill(pid, 0) != nil {
 		t.Fatal("the slow bridge must keep running while a session still uses it")
 	}
-	b.Release(auth)
+	b.ReleaseContext(t.Context(), auth)
 	if !waitGone(pid, 3e9) {
 		t.Fatal("the last session out must stop the slow bridge")
 	}
@@ -313,7 +313,7 @@ func TestAnUnansweringBridgeNobodyHoldsIsReplaced(t *testing.T) {
 	if probes != bridgeProbeTries {
 		t.Fatalf("want %d bounded probe tries, got %d", bridgeProbeTries, probes)
 	}
-	b.Release(auth)
+	b.ReleaseContext(t.Context(), auth)
 }
 
 // The last session out signals a PID only while it still runs this bridge;
@@ -338,7 +338,7 @@ func TestReleaseNeverSignalsAPidNotRunningTheBridge(t *testing.T) {
 	go other.Wait()
 	t.Cleanup(func() { other.Process.Kill() })
 	a.PID = strconv.Itoa(other.Process.Pid) // the bridge died and the PID came back
-	a.Release(auth)
+	a.ReleaseContext(t.Context(), auth)
 	if syscall.Kill(other.Process.Pid, 0) != nil {
 		t.Fatal("release must never signal a PID that does not run this bridge")
 	}
@@ -381,7 +381,7 @@ func TestReleaseKeepsALiveBridgeTheProcessTableCannotAnswerFor(t *testing.T) {
 			orig := argvOfPID
 			argvOfPID = func(int) ([]string, bool) { return tc.read(pid) }
 			t.Cleanup(func() { argvOfPID = orig })
-			a.Release(auth)
+			a.ReleaseContext(t.Context(), auth)
 			if syscall.Kill(pid, 0) != nil {
 				return // release stopped it, which also never orphans it
 			}
@@ -396,7 +396,7 @@ func TestReleaseKeepsALiveBridgeTheProcessTableCannotAnswerFor(t *testing.T) {
 			if !ok || err != nil || starts != 1 || b.PID != a.PID {
 				t.Fatalf("the next launch must join the live bridge: ok=%v err=%v starts=%d pid=%s/%s", ok, err, starts, a.PID, b.PID)
 			}
-			b.Release(auth)
+			b.ReleaseContext(t.Context(), auth)
 		})
 	}
 }
@@ -424,7 +424,7 @@ func TestReleaseCleansUpAfterABridgeThatIsGone(t *testing.T) {
 	gone.Process.Kill()
 	gone.Wait()
 	a.PID = strconv.Itoa(gone.Process.Pid) // the recorded bridge died
-	a.Release(auth)
+	a.ReleaseContext(t.Context(), auth)
 	if _, err := os.Stat(filepath.Join(root, ".p.bridge")); err == nil {
 		t.Fatal("a dead bridge's record must not outlive it")
 	}
@@ -447,7 +447,7 @@ func TestAcquireBridgeCreatesMissingRoot(t *testing.T) {
 	if !ok || err != nil {
 		t.Fatalf("AcquireBridge with missing root %s: ok=%v err=%v", root, ok, err)
 	}
-	t.Cleanup(func() { b.Release(filepath.Join(root, "agyprof")) })
+	t.Cleanup(func() { b.ReleaseContext(context.WithoutCancel(t.Context()), filepath.Join(root, "agyprof")) })
 	fi, err := os.Stat(root)
 	if err != nil || !fi.IsDir() {
 		t.Fatalf("root dir %s missing after AcquireBridge: %v", root, err)
@@ -486,7 +486,7 @@ func TestRetireRouteNeverSignalsAPidNotRunningTheBridge(t *testing.T) {
 		if err := os.WriteFile(record, []byte(want), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		RetireRoute(auth, strconv.Itoa(other.Process.Pid), tmp, "")
+		RetireRoute(t.Context(), auth, strconv.Itoa(other.Process.Pid), tmp, "")
 		if syscall.Kill(other.Process.Pid, 0) != nil {
 			t.Fatal("retirement must never signal a PID that does not run this bridge")
 		}
@@ -499,9 +499,50 @@ func TestRetireRouteNeverSignalsAPidNotRunningTheBridge(t *testing.T) {
 	})
 	t.Run("no auth directory", func(t *testing.T) {
 		other := sleep(t)
-		RetireRoute("", strconv.Itoa(other.Process.Pid), tmp, "")
+		RetireRoute(t.Context(), "", strconv.Itoa(other.Process.Pid), tmp, "")
 		if syscall.Kill(other.Process.Pid, 0) != nil {
 			t.Fatal("retirement must never signal a PID that does not run this bridge")
+		}
+	})
+	t.Run("audit22 peer owns the mutex", func(t *testing.T) {
+		root := t.TempDir()
+		auth := filepath.Join(root, "p")
+		record := BridgeFiles(root, "p")[0]
+		tmp := filepath.Join(root, "ccmorph-bridge-2")
+		child := bridgeProc(t, tmp)
+		pid := strconv.Itoa(child.Process.Pid)
+		want := pid + " 4100 k " + tmp
+		if err := os.WriteFile(record, []byte(want), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		peer, err := util.LockFile(bridgeDaemon(root, "p").MutexPath(), syscall.LOCK_EX)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer peer.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			RetireRoute(ctx, auth, pid, tmp, "")
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			_ = peer.Close()
+			<-done
+			t.Fatal("retirement waited past its deadline for the peer's mutex")
+		}
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatal("retirement returned before the contended wait's deadline")
+		}
+		if raw, err := os.ReadFile(record); err != nil || string(raw) != want {
+			t.Fatalf("retirement changed the active bridge record: %v %q", err, raw)
+		}
+		if proc.Probe(child.Process.Pid) != proc.Alive {
+			t.Fatal("retirement stopped the bridge while the peer held the mutex")
 		}
 	})
 	t.Run("a PID that is gone", func(t *testing.T) {
@@ -515,12 +556,15 @@ func TestRetireRouteNeverSignalsAPidNotRunningTheBridge(t *testing.T) {
 		if err := os.WriteFile(record, []byte(want), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		RetireRoute(auth, strconv.Itoa(gone.Process.Pid), tmp, "")
+		RetireRoute(t.Context(), auth, strconv.Itoa(gone.Process.Pid), tmp, "")
 		if _, err := os.Stat(record); err == nil {
 			t.Fatal("a dead bridge's record must not outlive it")
 		}
 		if _, err := os.Stat(tmp); err == nil {
 			t.Fatal("a dead bridge's config dir must not outlive it")
+		}
+		if _, err := os.Stat(bridgeDaemon(root, "p").MutexPath()); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retirement must not create a missing mutex: %v", err)
 		}
 	})
 }
@@ -559,7 +603,7 @@ func TestReleaseAfterRmLeavesNoBridgeFile(t *testing.T) {
 			t.Fatalf("rm removes %s", p)
 		}
 	}
-	a.Release(auth)
+	a.ReleaseContext(t.Context(), auth)
 	if left, _ := filepath.Glob(filepath.Join(root, ".p.bridge*")); len(left) != 0 {
 		t.Fatalf("release recreated bridge state after rm: %v", left)
 	}
@@ -620,7 +664,7 @@ func TestAnUnreadableRecordWhileHeldIsRefusedLoudly(t *testing.T) {
 	if syscall.Kill(pid, 0) != nil {
 		t.Fatal("the bridge another session holds must keep running")
 	}
-	a.Release(auth)
+	a.ReleaseContext(t.Context(), auth)
 }
 
 // fdDir lists this process's open descriptor numbers on Linux (a link to
@@ -699,7 +743,7 @@ func TestAReleaseQueuedOnARemovedMutexLeavesTheNextBridgesRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	released := make(chan struct{})
-	go func() { old.Release(filepath.Join(root, "p")); close(released) }()
+	go func() { old.ReleaseContext(t.Context(), filepath.Join(root, "p")); close(released) }()
 	for until := time.Now().Add(5 * time.Second); fdsNaming(t, muStat) < 2; time.Sleep(time.Millisecond) {
 		if time.Now().After(until) {
 			t.Fatal("the old Release never opened the mutex")
@@ -799,7 +843,7 @@ func TestAReleaseAfterAFreshBridgeRecordedKeepsThatRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	released := make(chan struct{})
-	go func() { old.Release(filepath.Join(root, "p")); close(released) }()
+	go func() { old.ReleaseContext(t.Context(), filepath.Join(root, "p")); close(released) }()
 	for until := time.Now().Add(5 * time.Second); fdsNaming(t, muStat) < 2; time.Sleep(time.Millisecond) {
 		if time.Now().After(until) {
 			t.Fatal("the old Release never opened the mutex")
@@ -842,7 +886,7 @@ func TestAReleaseAfterAFreshBridgeRecordedKeepsThatRecord(t *testing.T) {
 	if _, err := os.Stat(newTmp); err != nil {
 		t.Fatalf("the old Release must leave the fresh bridge's config: %v", err)
 	}
-	fresh.Release(filepath.Join(root, "p"))
+	fresh.ReleaseContext(t.Context(), filepath.Join(root, "p"))
 	if _, err := os.Stat(files[0]); !os.IsNotExist(err) {
 		t.Fatalf("the fresh bridge's own last Release must still remove its record: %v", err)
 	}
@@ -882,7 +926,7 @@ func TestTheLastReleaseRemovesOnlyTheRecordOfItsOwnBridge(t *testing.T) {
 			if err := os.WriteFile(files[0], []byte(want), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			a.Release(filepath.Join(root, "p"))
+			a.ReleaseContext(t.Context(), filepath.Join(root, "p"))
 			raw, err := os.ReadFile(files[0])
 			if tc.gone {
 				if !os.IsNotExist(err) {
@@ -926,12 +970,12 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("first AcquireBridge: ok=%v err=%v", ok, err)
 		}
-		defer a.Release(filepath.Join(root, "agy"))
+		defer a.ReleaseContext(t.Context(), filepath.Join(root, "agy"))
 		b, ok, err := AcquireBridge(context.Background(), root, "agy", "", start)
 		if err != nil || !ok {
 			t.Fatalf("second AcquireBridge: ok=%v err=%v", ok, err)
 		}
-		defer b.Release(filepath.Join(root, "agy"))
+		defer b.ReleaseContext(t.Context(), filepath.Join(root, "agy"))
 		if starts != 1 || b.Port != "54314" {
 			t.Fatalf("expected reuse of matching agy-serve: starts=%d port=%s", starts, b.Port)
 		}
@@ -962,7 +1006,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("AcquireBridge: ok=%v err=%v", ok, err)
 		}
-		defer b.Release(filepath.Join(root, "agy"))
+		defer b.ReleaseContext(t.Context(), filepath.Join(root, "agy"))
 		if starts != 0 || b.Port != "54314" {
 			t.Fatalf("older caller must reuse newer bridge without downgrade/ping-pong: starts=%d port=%s", starts, b.Port)
 		}
@@ -1007,7 +1051,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("AcquireBridge: ok=%v err=%v", ok, err)
 		}
-		defer b.Release(filepath.Join(root, "agy"))
+		defer b.ReleaseContext(t.Context(), filepath.Join(root, "agy"))
 		if starts != 0 || b.Port != "54315" {
 			t.Fatalf("healthy /health agy bridge was not reused: starts=%d port=%s", starts, b.Port)
 		}
@@ -1051,7 +1095,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("AcquireBridge: ok=%v err=%v", ok, err)
 		}
-		defer b.Release(filepath.Join(root, "agy"))
+		defer b.ReleaseContext(t.Context(), filepath.Join(root, "agy"))
 		if starts != 0 || b.Port != "54314" {
 			t.Fatalf("transient /health failure must reuse live bridge: starts=%d port=%s", starts, b.Port)
 		}
@@ -1116,7 +1160,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("AcquireBridge: ok=%v err=%v", ok, err)
 		}
-		defer b.Release(filepath.Join(root, "agy"))
+		defer b.ReleaseContext(t.Context(), filepath.Join(root, "agy"))
 		if !oldAliveDuringStart {
 			t.Fatal("old bridge must remain running until replacement start succeeds")
 		}
@@ -1176,7 +1220,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("AcquireBridge: ok=%v err=%v", ok, err)
 		}
-		defer b.Release(filepath.Join(root, "agy"))
+		defer b.ReleaseContext(t.Context(), filepath.Join(root, "agy"))
 		if starts != 1 || b.Port != "54399" {
 			t.Fatalf("expected fresh agy-serve on upgrade: starts=%d port=%s", starts, b.Port)
 		}
@@ -1195,7 +1239,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		if err != nil || !ok || c.Port != "54399" || starts != 1 {
 			t.Fatalf("subsequent upgraded launch should reuse v2 bridge: starts=%d port=%s err=%v", starts, c.Port, err)
 		}
-		c.Release(filepath.Join(root, "agy"))
+		c.ReleaseContext(t.Context(), filepath.Join(root, "agy"))
 	})
 
 	t.Run("cliproxyapi bridge is never treated as stale", func(t *testing.T) {
@@ -1220,12 +1264,12 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("first AcquireBridge: ok=%v err=%v", ok, err)
 		}
-		defer a.Release(filepath.Join(root, "gpro"))
+		defer a.ReleaseContext(t.Context(), filepath.Join(root, "gpro"))
 		b, ok, err := AcquireBridge(context.Background(), root, "gpro", "", start)
 		if err != nil || !ok || starts != 1 {
 			t.Fatalf("cliproxyapi bridge must be reused: starts=%d ok=%v err=%v", starts, ok, err)
 		}
-		b.Release(filepath.Join(root, "gpro"))
+		b.ReleaseContext(t.Context(), filepath.Join(root, "gpro"))
 	})
 
 	t.Run("last v1 holder exiting after v2 holders reaps lingering v2 bridge", func(t *testing.T) {
@@ -1280,7 +1324,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 			t.Fatalf("acquire v2: ok=%v err=%v", ok, err)
 		}
 		// B exits first: v2 stays alive because A still holds .users.
-		b.Release(filepath.Join(root, "agy"))
+		b.ReleaseContext(t.Context(), filepath.Join(root, "agy"))
 		if !BridgeHoldersFree(newTmp) {
 			t.Fatal("v2 per-bridge .holders lock must be free after B released")
 		}
@@ -1288,7 +1332,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 			t.Fatal("v1 per-bridge .holders lock must stay held while A is active")
 		}
 		// A exits last: both v1 and lingering v2 must be stopped and record removed.
-		a.Release(filepath.Join(root, "agy"))
+		a.ReleaseContext(t.Context(), filepath.Join(root, "agy"))
 		if proc.Probe(oldCmd.Process.Pid) == proc.Alive {
 			t.Fatalf("v1 pid %d should have been stopped", oldCmd.Process.Pid)
 		}

@@ -407,6 +407,7 @@ func TestGatewayResolverCachesConfMetaPerStamp(t *testing.T) {
 	if err != nil || t1.Key != "k1" || t1.DefaultModel != "claude-sonnet-5-5" {
 		t.Fatalf("first resolve = (%+v, %v)", t1, err)
 	}
+	defer t1.Release()
 	ds.routes.mu.Lock()
 	firstMeta := ds.routes.confMeta["gw"]
 	ds.routes.mu.Unlock()
@@ -418,6 +419,7 @@ func TestGatewayResolverCachesConfMetaPerStamp(t *testing.T) {
 	if err != nil || t2.Key != "k1" {
 		t.Fatalf("second resolve = (%+v, %v)", t2, err)
 	}
+	defer t2.Release()
 	ds.routes.mu.Lock()
 	secondMeta := ds.routes.confMeta["gw"]
 	ds.routes.mu.Unlock()
@@ -433,6 +435,7 @@ func TestGatewayResolverCachesConfMetaPerStamp(t *testing.T) {
 	if err != nil || t3.Key != "k2-longer" || t3.DefaultModel != "claude-opus-5-5" {
 		t.Fatalf("refreshed resolve = (%+v, %v)", t3, err)
 	}
+	defer t3.Release()
 	ds.routes.mu.Lock()
 	thirdMeta := ds.routes.confMeta["gw"]
 	ds.routes.mu.Unlock()
@@ -479,6 +482,64 @@ func TestTargetCacheCloseWithContendedBridgeMutexAudit21(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("bridge users lock was not released while the peer held the mutex")
 		}
+	}
+}
+
+func TestTargetCacheCloseJoinsLateReleaseAudit22(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cached=%t", cached), func(t *testing.T) {
+			state := t.TempDir()
+			writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\n"+"api_"+"key=k\n")
+			synctest.Test(t, func(t *testing.T) {
+				releasing, finish, closed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				idleRelease := make(chan struct{})
+				cache := NewTargetCache(TargetCacheConfig{
+					StateDir: state, CacheGateway: cached,
+					Gateway: func(_ context.Context, target agentproxy.Target, _ agentproxy.Pick) (agentproxy.Target, func() bool, error) {
+						target.Release = func() {
+							close(releasing)
+							<-finish
+						}
+						return target, nil, nil
+					},
+				})
+				target, err := cache.Resolve(agentproxy.Pick{Word: "gw"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cache.Close()
+				defer target.Release()
+				unblock := sync.OnceFunc(func() { close(finish) })
+				defer unblock()
+				// Keep Close in its initial backend drain while the borrower starts
+				// releasing after admission is sealed.
+				cache.entries["idle"] = &cachedTarget{t: agentproxy.Target{Release: func() { <-idleRelease }}}
+				finishIdle := sync.OnceFunc(func() { close(idleRelease) })
+				defer finishIdle()
+				go func() {
+					cache.Close()
+					close(closed)
+				}()
+				<-cache.ctx.Done()                 // Admissions are sealed.
+				time.Sleep(150 * time.Millisecond) // Fake time, not a wall-clock wait.
+				go target.Release()
+				<-releasing
+				finishIdle()
+				synctest.Wait()
+				select {
+				case <-closed:
+					t.Fatal("Close returned before the late release finished")
+				default:
+				}
+				unblock()
+				synctest.Wait()
+				select {
+				case <-closed:
+				default:
+					t.Fatal("Close did not return after the late release finished")
+				}
+			})
+		})
 	}
 }
 
@@ -1429,6 +1490,105 @@ func TestDaemonServeErrorLogsAndMarksClosed(t *testing.T) {
 	logMu.Unlock()
 	if !strings.Contains(gotLogs, "control socket serve failed") {
 		t.Fatalf("expected Serve error log, got %q", gotLogs)
+	}
+}
+
+func TestDaemonCloseDrainsPooledInstancesConcurrentlyAudit22(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	finish := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"object":"list","data":[{"id":"m1","object":"model","supported_endpoints":["/v1/chat/completions"]}]}`)
+		case "/v1/chat/completions":
+			entered <- struct{}{}
+			<-finish
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: [DONE]\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	state := t.TempDir()
+	ds := NewServer(ServerConfig{StateDir: state, Supervised: true})
+	defer ds.Close()
+	unblock := sync.OnceFunc(func() { close(finish) })
+	defer unblock()
+	ctx, cancel := context.WithTimeout(t.Context(), bridge.StopWaitBudget)
+	defer cancel()
+	drained := make(chan error, 2)
+	var instances []*adapter.Instance
+	for _, profile := range []string{"one", "two"} {
+		writeGatewayConf(t, state, profile, "type=apikey\nbase_url="+upstream.URL+"\n"+"api_"+"key=test-key\n")
+		id, port, err := ds.AcquireProfile(ctx, profile, "m1", daemonclient.RoleSession, 0)
+		if err != nil {
+			t.Fatalf("acquire %s: %v", profile, err)
+		}
+		defer ds.ReleaseLease(id)
+		ds.mu.Lock()
+		instances = append(instances, ds.pool.profiles[profile].inst)
+		ds.mu.Unlock()
+		go func() {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:"+port+"/v1/messages",
+				strings.NewReader(`{"model":"m1","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+			if err != nil {
+				drained <- err
+				return
+			}
+			req.Header.Set("x-api-key", "test-key")
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				defer resp.Body.Close()
+				_, err = io.Copy(io.Discard, resp.Body)
+				if err == nil && resp.StatusCode != http.StatusOK {
+					err = fmt.Errorf("unexpected stream status %d", resp.StatusCode)
+				}
+			}
+			drained <- err
+		}()
+	}
+	for range instances {
+		select {
+		case <-entered:
+		case err := <-drained:
+			t.Fatalf("stream finished before shutdown: %v", err)
+		case <-ctx.Done():
+			t.Fatal("stream did not reach upstream")
+		}
+	}
+	closed := make(chan struct{})
+	go func() {
+		ds.Close()
+		close(closed)
+	}()
+
+	// Both instances must enter shutdown while both streams are still blocked.
+	// Sequential shutdown cannot meet this barrier before forcing the first stream closed.
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for instances[0].Alive() || instances[1].Alive() {
+		select {
+		case <-tick.C:
+		case err := <-drained:
+			t.Fatalf("one stream ended before both instances began closing: %v", err)
+		case <-ctx.Done():
+			t.Fatal("both instances did not start closing")
+		}
+	}
+	unblock()
+	for range instances {
+		if err := <-drained; err != nil {
+			t.Fatalf("active stream did not drain: %v", err)
+		}
+	}
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		t.Fatal("server did not finish closing after both streams drained")
 	}
 }
 

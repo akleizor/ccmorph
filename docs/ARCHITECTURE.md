@@ -169,31 +169,34 @@ One row per component: the May import column lists exactly the components the `.
 
 | Tier | Packages | May import |
 |---|---|---|
-| leaf | `netroute`, `ordjson`, `util/{paths,modelid,modelsdev,proc,argparse,wire,budget}` | `leaf` |
+| leaf | `ordjson`, `util/{paths,modelid,modelsdev,proc,argparse,wire,budget}` | `leaf` |
+| netroute (leaf tier) | `netroute` | none |
 | domain | `profile`, `ctxwindow`, `settingscompose` | `leaf`, `domain` |
 | util | `util` | `leaf`, `domain` |
 | agymodel | `util/agymodel` | `leaf`, `domain` |
-| bridge | `util/bridge` | `leaf`, `domain`, `util` |
+| bridge | `util/bridge` | `leaf`, `netroute`, `domain`, `util` |
 | daemonclient | `util/daemonclient` | `leaf`, `domain`, `bridge` |
-| shim | `shim` | `leaf`, `domain` |
-| quota | `quota` | `leaf`, `domain`, `util`, `agymodel`, `bridge`, `shim` |
-| agentproxy | `agentproxy` | `leaf`, `domain`, `util`, `daemonclient`, `shim`, `quota` |
+| shim | `shim` | `leaf`, `netroute`, `domain` |
+| quota | `quota` | `leaf`, `netroute`, `domain`, `util`, `agymodel`, `bridge`, `shim` |
+| agentproxy | `agentproxy` | `leaf`, `netroute`, `domain`, `util`, `daemonclient`, `shim`, `quota` |
 | router | `router` | `leaf`, `domain`, `util`, `agymodel`, `shim`, `quota`, `agentproxy` |
 | quirks | `quirks` | `leaf`, `shim` |
-| translator | `translator` | `leaf`, `domain`, `shim` |
-| adapter | `adapter` | `leaf`, `domain`, `util`, `bridge`, `shim`, `quirks`, `translator` |
+| translator | `translator` | `leaf`, `netroute`, `domain`, `shim` |
+| adapter | `adapter` | `leaf`, `netroute`, `domain`, `util`, `bridge`, `shim`, `quirks`, `translator` |
 | rc extension | `rc` | `leaf`, `domain`, `util`, `bridge`, `daemonclient`, `agentproxy` |
-| store | `cli/store` | `leaf`, `domain`, `util` |
-| ops | `cli/ops` | `leaf`, `domain`, `util`, `store` |
-| gatewayd | `cli/gatewayd` | `leaf`, `domain`, `util`, `bridge`, `daemonclient`, `quota`, `agentproxy`, `adapter` |
+| store | `cli/store` | `leaf`, `netroute`, `domain`, `util` |
+| ops | `cli/ops` | `leaf`, `netroute`, `domain`, `util`, `store` |
+| gatewayd | `cli/gatewayd` | `leaf`, `netroute`, `domain`, `util`, `bridge`, `daemonclient`, `quota`, `agentproxy`, `adapter` |
 | ui | `cli/ui` | `leaf` |
 | install | `cli/install` | `leaf`, `domain`, `util`, `store`, `ops`, `adapter` |
-| cli | `cli` | `leaf`, `domain`, `util`, `bridge`, `daemonclient`, `shim`, `quota`, `agentproxy`, `router`, `adapter`, `gatewayd`, `store`, `ops`, `ui`, `install` |
+| cli | `cli` | `leaf`, `netroute`, `domain`, `util`, `bridge`, `daemonclient`, `shim`, `quota`, `agentproxy`, `router`, `adapter`, `gatewayd`, `store`, `ops`, `ui`, `install` |
 | cmd | `cmd/ccmorph-core` | `leaf`, `domain`, `util`, `bridge`, `shim`, `quota`, `agentproxy`, `quirks`, `adapter`, `translator`, `gatewayd`, `ops`, `cli`, `rc` |
 | external bridge base | `acpbridge` | `leaf`, `domain`, `bridge` |
 | external adapter | `agyadapter` | `leaf`, `agymodel`, `bridge`, `acpbridge` |
 | external command | `cmd/ccmorph-driver-agy` | `leaf`, `agymodel`, `bridge`, `agyadapter` |
 | test fixture | `cmd/testdata/fakedriver` | none |
+
+The only third-party import allowed is `golang.org/x/net/http/httpproxy`, and only `netroute` may import it.
 
 The core stays generic: nothing below the gateway tier imports `quirks`, `translator` or `adapter`, and `shim` takes the quirks as hooks
 that `cmd` hands it (`cmd` also wires runtime hooks explicitly with zero package `init()` registrations, enforced by `TestNoNonTestInit`).
