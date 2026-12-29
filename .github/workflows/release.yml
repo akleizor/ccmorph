@@ -64,8 +64,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          tarball="dist/ccmorph-${TAG}.tar.gz"
-          stable="dist/ccmorph.tar.gz"
+          # One shared asset list for all three publish branches: every branch
+          # must hand gh the versioned tarball, the stable tarball, and the
+          # installer, because the README one-liner fetches the installer from
+          # this release before either tarball. The installer entry is the path
+          # the Resolve step's tag checkout placed in the workspace, so the
+          # asset is the copy this tag ships. tests/release_workflow_test.py
+          # runs this step with a stub gh and fails any branch that drops one.
+          assets=("dist/ccmorph-${TAG}.tar.gz" "dist/ccmorph.tar.gz" install.sh)
           notes="$(mktemp)"
           trap 'rm -f "$notes"' EXIT
           awk -v tag="$TAG" '
@@ -74,11 +80,11 @@ jobs:
             found { print }
           ' CHANGELOG.md > "$notes"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$tarball" "$stable" --clobber
+            gh release upload "$TAG" "${assets[@]}" --clobber
           elif [ -s "$notes" ]; then
-            gh release create "$TAG" "$tarball" "$stable" --title "$TAG" --notes-file "$notes"
+            gh release create "$TAG" "${assets[@]}" --title "$TAG" --notes-file "$notes"
           else
-            gh release create "$TAG" "$tarball" "$stable" --title "$TAG" --generate-notes
+            gh release create "$TAG" "${assets[@]}" --title "$TAG" --generate-notes
           fi
 
       - name: Trigger Homebrew tap bump (if token configured)
