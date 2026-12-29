@@ -340,7 +340,7 @@ func (h *agentHop) originRefresher(l *adapterSession, name string, initial *url.
 		if lease != nil && !lease.Dead() && (stale == nil || cur.Host != stale.Host) {
 			return cur, nil
 		}
-		newLease, ok := daemonclient.AcquireDaemonLeaseContext(h.stopCtx(), daemonCore(l.env.libexec), Version, l.env.dir, l.env.profileDirs, name, model, "session", pid, io.Discard)
+		newLease, ok := daemonclient.AcquireDaemonLeaseContext(h.stopCtx(), daemonCore(l.env.libexec), Version, l.env.dir, l.env.profileDirs, name, model, daemonclient.RoleSession, pid, io.Discard)
 		if !ok || newLease.Port == "" {
 			newLease.Close()
 			return nil, fmt.Errorf("adapter for %s did not restart", name)
@@ -461,9 +461,8 @@ func (h *agentHop) targetResolver(l *runtimeEnv, cfg gatewayd.TargetCacheConfig)
 	}
 	if cfg.Gateway == nil {
 		launcherPID := l.launcherPID
-		stopCtx := h.stopCtx()
-		cfg.Gateway = func(t agentproxy.Target, pick agentproxy.Pick) (agentproxy.Target, func() bool, error) {
-			return resolveSessionGateway(stopCtx, cfg, launcherPID, t, pick)
+		cfg.Gateway = func(ctx context.Context, t agentproxy.Target, pick agentproxy.Pick) (agentproxy.Target, func() bool, error) {
+			return resolveSessionGateway(ctx, cfg, launcherPID, t, pick)
 		}
 	}
 	h.mu.Lock()
@@ -478,7 +477,7 @@ func (h *agentHop) targetResolver(l *runtimeEnv, cfg gatewayd.TargetCacheConfig)
 }
 
 func resolveSessionGateway(ctx context.Context, cfg gatewayd.TargetCacheConfig, launcherPID int, t agentproxy.Target, pick agentproxy.Pick) (agentproxy.Target, func() bool, error) {
-	lease, ok := daemonclient.AcquireDaemonLeaseContext(ctx, cfg.Core, cfg.CoreVersion, cfg.StateDir, cfg.ProfileDirs, pick.Word, gatewayd.AdapterModelHint(t, pick), "subagent", launcherPID, io.Discard)
+	lease, ok := daemonclient.AcquireDaemonLeaseContext(ctx, cfg.Core, cfg.CoreVersion, cfg.StateDir, cfg.ProfileDirs, pick.Word, gatewayd.AdapterModelHint(t, pick), daemonclient.RoleSubagent, launcherPID, io.Discard)
 	if !ok {
 		return agentproxy.Target{}, nil, fmt.Errorf("adapter for %s did not start", pick.Word)
 	}

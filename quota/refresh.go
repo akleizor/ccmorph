@@ -76,6 +76,7 @@ var refreshAuthDir = func(parent context.Context, dir string) error {
 	}()
 	select {
 	case <-waitDone:
+		proc.DrainGroup(pgid, 0)
 		return waitErr
 	case <-ctx.Done():
 	}

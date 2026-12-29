@@ -63,13 +63,19 @@ type daemonProfile struct {
 	name    string
 	model   string
 	stamp   ConfStamp
-	started chan struct{}
+	start   *profileStart
 	inst    *adapter.Instance
 	err     error
 	at      time.Time
 	leases  int
 	evicted bool
 	evict   evictGate
+}
+
+type profileStart struct {
+	done        chan struct{}
+	startCancel context.CancelFunc // Non-nil until the result is published.
+	waiters     int
 }
 
 type activeLease struct {
@@ -211,6 +217,8 @@ type controlState struct {
 }
 
 type profilePool struct {
+	lifeCtx     context.Context
+	lifeCancel  context.CancelFunc
 	idleProfile time.Duration
 	profiles    map[string]*daemonProfile
 	leases      map[uint64]*activeLease
@@ -251,6 +259,7 @@ func NewServer(cfg ServerConfig) *Server {
 		cfg.coreID = bridge.CurrentCoreIdentity(cfg.CoreVersion)
 	}
 	binPath, _ := os.Executable()
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	d := &Server{
 		stateDir:    cfg.StateDir,
 		profileDirs: cfg.ProfileDirs,
@@ -267,6 +276,8 @@ func NewServer(cfg ServerConfig) *Server {
 			done:         make(chan struct{}),
 		},
 		pool: profilePool{
+			lifeCtx:     lifeCtx,
+			lifeCancel:  lifeCancel,
 			idleProfile: profIdle,
 			profiles:    map[string]*daemonProfile{},
 			leases:      map[uint64]*activeLease{},
@@ -275,8 +286,8 @@ func NewServer(cfg ServerConfig) *Server {
 	d.routes = NewTargetCache(TargetCacheConfig{
 		StateDir: cfg.StateDir, ProfileDirs: cfg.ProfileDirs, Core: cfg.Core, CoreVersion: cfg.CoreVersion,
 		AnthropicBase: cfg.AnthropicBase,
+		Gateway:       d.resolveGatewayPick,
 	})
-	d.routes.gateway = d.resolveGatewayPick
 	d.routes.onZeroInFlight = d.routesIdle
 	return d
 }
@@ -508,6 +519,7 @@ func (d *Server) Close() {
 		shutdownTimeout := d.control.shutdownTimeout
 		d.control.closed = true
 		d.control.draining = true
+		d.pool.lifeCancel()
 		d.control.evict.cancel()
 		d.unlinkOwnedSocketLocked()
 		srv := d.control.srv
@@ -570,6 +582,9 @@ func profileNeedsRestart(dp *daemonProfile, model string, stamp ConfStamp) bool 
 	if dp == nil || dp.stamp != stamp {
 		return true
 	}
+	if dp.start.startCancel != nil && dp.start.waiters == 0 {
+		return true
+	}
 	if dp.err != nil && (dp.model != model || time.Since(dp.at) > FailureKept ||
 		errors.Is(dp.err, context.Canceled) || errors.Is(dp.err, context.DeadlineExceeded)) {
 		return true
@@ -577,14 +592,14 @@ func profileNeedsRestart(dp *daemonProfile, model string, stamp ConfStamp) bool 
 	return dp.inst != nil && !dp.inst.Alive()
 }
 
-func (d *Server) checkoutProfileLocked(name, model, role string, launcherPID int, stamp ConfStamp) (*daemonProfile, uint64, *adapter.Instance, error) {
+func (d *Server) checkoutProfileLocked(name, model, role string, launcherPID int, stamp ConfStamp) (*daemonProfile, uint64, error) {
 	if d.control.closed || d.control.draining {
-		return nil, 0, nil, errDaemonDraining
+		return nil, 0, errDaemonDraining
 	}
 	d.control.evict.cancel()
-	var closeOld *adapter.Instance
 	dp := d.pool.profiles[name]
 	if profileNeedsRestart(dp, model, stamp) {
+		var closeOld *adapter.Instance
 		if dp != nil {
 			dp.evicted = true
 			dp.evict.cancel()
@@ -594,7 +609,12 @@ func (d *Server) checkoutProfileLocked(name, model, role string, launcherPID int
 			}
 		}
 		dp = &daemonProfile{name: name, model: model, stamp: stamp}
+		startCtx, startCancel := context.WithCancel(d.pool.lifeCtx)
+		dp.start = &profileStart{done: make(chan struct{}), startCancel: startCancel, waiters: 1}
 		d.pool.profiles[name] = dp
+		go runProfileStart(startCtx, d, dp, closeOld)
+	} else if dp.start.startCancel != nil {
+		dp.start.waiters++
 	}
 	dp.evict.cancel()
 	dp.leases++
@@ -606,25 +626,12 @@ func (d *Server) checkoutProfileLocked(name, model, role string, launcherPID int
 		role:        role,
 		launcherPID: launcherPID,
 	}
-	return dp, id, closeOld, nil
+	return dp, id, nil
 }
 
-func (d *Server) ensureProfileStarted(ctx context.Context, dp *daemonProfile) {
-	d.mu.Lock()
-	if done := dp.started; done != nil {
-		d.mu.Unlock()
-		select {
-		case <-done:
-		case <-ctx.Done():
-		}
-		return
-	}
-	done := make(chan struct{})
-	dp.started = done
-	d.mu.Unlock()
-	defer close(done)
-
-	inst, startErr := d.startInst(ctx, adapter.InstanceOptions{
+func runProfileStart(ctx context.Context, d *Server, dp *daemonProfile, previous *adapter.Instance) {
+	previous.Close()
+	inst, err := d.startInst(ctx, adapter.InstanceOptions{
 		Profile:     dp.name,
 		Model:       dp.model,
 		StateDir:    d.stateDir,
@@ -632,15 +639,37 @@ func (d *Server) ensureProfileStarted(ctx context.Context, dp *daemonProfile) {
 		Logf:        d.logf,
 	})
 	d.mu.Lock()
-	if d.control.closed {
-		d.mu.Unlock()
-		if inst != nil {
-			inst.Close()
+	st := dp.start
+	if !d.control.closed {
+		if st.waiters == 0 {
+			// A start which raced its last cancellation must not publish an
+			// unleased instance or cache a failure for the next caller.
+			dp.err, dp.at = context.Canceled, time.Now()
+		} else {
+			dp.inst, dp.err, dp.at = inst, err, time.Now()
+			inst = nil
 		}
-		return
 	}
-	dp.inst, dp.err, dp.at = inst, startErr, time.Now()
+	st.startCancel()
+	st.startCancel = nil
+	close(st.done)
 	d.mu.Unlock()
+	inst.Close()
+}
+
+func waitProfileStart(ctx context.Context, d *Server, st *profileStart) {
+	select {
+	case <-st.done:
+	case <-ctx.Done():
+		d.mu.Lock()
+		if st.startCancel != nil {
+			st.waiters--
+			if st.waiters == 0 {
+				st.startCancel()
+			}
+		}
+		d.mu.Unlock()
+	}
 }
 
 // AcquireProfile obtains a lease on an in-process adapter instance for name,
@@ -655,16 +684,12 @@ func (d *Server) AcquireProfile(ctx context.Context, name, model, role string, l
 	}
 
 	d.mu.Lock()
-	dp, id, closeOld, err := d.checkoutProfileLocked(name, model, role, launcherPID, stamp)
+	dp, id, err := d.checkoutProfileLocked(name, model, role, launcherPID, stamp)
 	d.mu.Unlock()
 	if err != nil {
 		return 0, "", err
 	}
-	if closeOld != nil {
-		closeOld.Close()
-	}
-
-	d.ensureProfileStarted(ctx, dp)
+	waitProfileStart(ctx, d, dp.start)
 
 	d.mu.Lock()
 	closed := d.control.closed

@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
@@ -530,6 +531,101 @@ func TestDaemonAcquireProfileRetriesDifferentModelAfterFailure(t *testing.T) {
 		t.Fatalf("good-model retry = (%d, %q, %v), want port 43210", id, port, err)
 	}
 	ds.ReleaseLease(id)
+}
+
+func TestDaemonSharedStartCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		cancelFollower bool
+	}{
+		{name: "healthy follower"},
+		{name: "both callers cancel", cancelFollower: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := t.TempDir()
+			writeGatewayConf(t, state, "gw", "type=apikey\n")
+			synctest.Test(t, func(t *testing.T) {
+				testSharedStartCancellation(t, state, tc.cancelFollower)
+			})
+		})
+	}
+}
+
+func testSharedStartCancellation(t *testing.T, state string, cancelFollower bool) {
+	t.Helper()
+	const port = 43210
+	ready := make(chan struct{})
+	started := make(chan struct{}, 2)
+	stopped := make(chan error, 2)
+	d := NewServer(ServerConfig{StateDir: state, Supervised: true, StartInst: func(ctx context.Context, _ adapter.InstanceOptions) (*adapter.Instance, error) {
+		started <- struct{}{}
+		select {
+		case <-ready:
+			stopped <- nil
+			return &adapter.Instance{Port: port}, nil
+		case <-ctx.Done():
+			stopped <- ctx.Err()
+			return nil, ctx.Err()
+		}
+	}})
+	defer d.Close()
+
+	acquire := func() (context.CancelFunc, <-chan error) {
+		ctx, cancel := context.WithCancel(t.Context())
+		result := make(chan error, 1)
+		go func() {
+			id, gotPort, err := d.AcquireProfile(ctx, "gw", "model", daemonclient.RoleSession, 0)
+			if err == nil {
+				d.ReleaseLease(id)
+				if id == 0 || gotPort != strconv.Itoa(port) {
+					err = fmt.Errorf("unexpected lease %d on port %q", id, gotPort)
+				}
+			}
+			result <- err
+		}()
+		return cancel, result
+	}
+	cancelLeader, leader := acquire()
+	defer cancelLeader()
+	<-started
+	cancelNext, follower := acquire()
+	defer cancelNext()
+	synctest.Wait() // Both callers are now waiting on the same startup.
+	cancelLeader()
+	synctest.Wait()
+	checkSharedStartResult(t, leader, context.Canceled)
+	select {
+	case err := <-stopped:
+		t.Fatalf("startup finished while the follower was still waiting: %v", err)
+	default:
+	}
+	if cancelFollower {
+		cancelNext()
+		synctest.Wait()
+		checkSharedStartResult(t, follower, context.Canceled)
+		checkSharedStartResult(t, stopped, context.Canceled)
+		return
+	}
+	close(ready)
+	synctest.Wait()
+	checkSharedStartResult(t, follower, nil)
+	select {
+	case <-started:
+		t.Fatal("follower started a second adapter instead of sharing the first")
+	default:
+	}
+}
+
+func checkSharedStartResult(t *testing.T, result <-chan error, want error) {
+	t.Helper()
+	select {
+	case err := <-result:
+		if !errors.Is(err, want) {
+			t.Fatalf("result = %v, want %v", err, want)
+		}
+	default:
+		t.Fatalf("no result, want %v", want)
+	}
 }
 
 func usageRowPath(root, needle string) (string, bool) {

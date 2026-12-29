@@ -1324,7 +1324,7 @@ class AdapterTest(unittest.TestCase):
         token = "h" * 40
         f = self.token_file(token)
         # Missing CCMORPH_TRANSLATOR: reaching PORT= at all proves the native
-        # path (front_directly) served this endpoint without spawning a translator.
+        # path (frontDirectly) served this endpoint without spawning a translator.
         proc, line = self.start_endpoint("--auto", "--model", "m-anthropic",
                                          "--port", str(p),
                                          "--inbound-token-file", str(f),

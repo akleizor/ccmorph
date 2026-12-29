@@ -141,3 +141,23 @@ func waitForProcessGone(t *testing.T, pid int, label string, sig syscall.Signal)
 	_ = syscall.Kill(pid, syscall.SIGKILL)
 	t.Fatalf("%s pid %d still alive after %v", label, pid, sig)
 }
+
+func TestBinaryFileVersionKillsDescendantsAfterSuccessfulExit(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "core")
+	pidFile := bin + ".pid"
+	if err := os.WriteFile(bin, []byte(`#!/bin/sh
+sleep 60 </dev/null >/dev/null 2>&1 &
+printf '%s\n' "$!" > "$0.pid"
+printf 'ccmorph 1.2.3\n'
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	version := BinaryFileVersion(bin)
+	pid := waitForPIDFile(t, pidFile, time.Second)
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	if version != "1.2.3" {
+		t.Errorf("BinaryFileVersion = %q, want 1.2.3", version)
+	}
+	waitForProcessGone(t, pid, "version probe descendant", syscall.SIGKILL)
+}

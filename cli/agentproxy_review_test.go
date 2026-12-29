@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -117,7 +118,7 @@ func TestATargetWhoseAdapterDiedIsResolvedAgain(t *testing.T) {
 	defer h.stop()
 	dead := false
 	resolve := h.targetResolver(l.runtimeEnv(), gatewayd.TargetCacheConfig{
-		Gateway: func(target agentproxy.Target, _ agentproxy.Pick) (agentproxy.Target, func() bool, error) {
+		Gateway: func(_ context.Context, target agentproxy.Target, _ agentproxy.Pick) (agentproxy.Target, func() bool, error) {
 			host := "127.0.0.1:1"
 			if dead {
 				host = "127.0.0.1:2"

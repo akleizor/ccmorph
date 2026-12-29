@@ -159,5 +159,9 @@ func runPrepareCmd(c *exec.Cmd, tty *os.File, inFG bool) error {
 			tty.Close()
 		}()
 	}
-	return c.Wait()
+	err = c.Wait()
+	if c.Process != nil {
+		proc.DrainGroup(c.Process.Pid, 0)
+	}
+	return err
 }

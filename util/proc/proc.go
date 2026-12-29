@@ -1,8 +1,8 @@
 // Package proc owns process liveness probing (Probe, ProbeGroup), the shared
 // termination signal set (TermSignals), process-group teardown (StopGroup,
-// DrainGroup, WaitGroupGone), and bounded process-group command helpers
-// (BoundedCmd, Run, RunOutput, RunCombinedOutput). It is a leaf (ADR 0001):
-// domain, util, core, gateway, extensions, and cli all share it.
+// DrainGroup, WaitGroupGone), command isolation (IsolateCmd, IsolateGracefulCmd),
+// and bounded commands (BoundedCmd, Run, RunOutput, RunCombinedOutput).
+// It is a leaf (ADR 0001): domain, util, core, gateway, extensions, and cli all share it.
 package proc
 
 import (

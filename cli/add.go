@@ -340,6 +340,9 @@ func runWithForwardedSignals(cmd *exec.Cmd, sigs <-chan os.Signal) error {
 	for {
 		select {
 		case err := <-done:
+			if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid {
+				proc.DrainGroup(cmd.Process.Pid, 0)
+			}
 			return err
 		case s := <-sigs:
 			if sig, ok := s.(syscall.Signal); ok {

@@ -67,7 +67,7 @@ selects `libexec/ccmorph-driver-agy` and requires `agy` on `PATH`.
 ```
 
 The first five fields are required. `provider` must be a valid profile name
-matching the filename stem. `name` is the display label. `binary` is an
+matching the filename stem. `name` is the display label. `binary` is a
 bare executable name or an absolute path without whitespace or NUL. The core
 looks for bare names in the installation's `libexec/` first, then on `PATH`.
 

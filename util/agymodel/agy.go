@@ -29,8 +29,9 @@ type AgyModel struct{ ID, Name string }
 var agyCmdTermGrace = 2 * time.Second
 
 // AgyOutput runs an `agy` subcommand in its own process group (Setpgid: true)
-// and reaps the entire group (SIGTERM -> grace -> SIGKILL) if ctx expires or is
-// cancelled. WaitDelay bounds pipe waits if a descendant leaves the group.
+// and drains surviving descendants after the leader exits. If ctx is cancelled
+// or expires, it stops the whole group (SIGTERM -> grace -> SIGKILL). WaitDelay
+// bounds pipe waits if a descendant holds the pipes open.
 func AgyOutput(ctx context.Context, agy string, args ...string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -54,6 +55,7 @@ func AgyOutput(ctx context.Context, agy string, args ...string) ([]byte, error) 
 	}()
 	select {
 	case <-waitDone:
+		proc.DrainGroup(pgid, 0)
 	case <-ctx.Done():
 		proc.StopGroup(pgid, waitDone, agyCmdTermGrace)
 		return nil, ctx.Err()

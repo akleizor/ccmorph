@@ -8,6 +8,7 @@ import (
 	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // signInStatus asks Claude Code whether it holds a sign-in for the profile's
@@ -19,6 +20,9 @@ func (l *doctorRunner) signInStatus(name string) (out []byte, answered bool) {
 	defer cancel()
 	cmd := gatewayd.ClaudeAuthCmd(ctx, filepath.Join(l.env.profileDirs, name), "status")
 	out, _ = cmd.CombinedOutput()
+	if cmd.Process != nil {
+		proc.DrainGroup(cmd.Process.Pid, 0)
+	}
 	if ctx.Err() != nil {
 		return nil, false
 	}

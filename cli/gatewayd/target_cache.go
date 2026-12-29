@@ -20,7 +20,7 @@ import (
 type TargetCacheConfig struct {
 	StateDir, ProfileDirs, Core, CoreVersion, LogPath string
 	AnthropicBase                                     *url.URL
-	Gateway                                           func(agentproxy.Target, agentproxy.Pick) (agentproxy.Target, func() bool, error)
+	Gateway                                           func(context.Context, agentproxy.Target, agentproxy.Pick) (agentproxy.Target, func() bool, error)
 	CacheGateway                                      bool // The session caches daemon leases; the server leases per request.
 	GatewayIdle                                       time.Duration
 	Now                                               func() time.Time
@@ -38,7 +38,6 @@ type TargetCache struct {
 	metaLoads      map[string]*metaLoad
 	entries        map[string]*cachedTarget
 	inFlight       int
-	gateway        func(context.Context, agentproxy.Target, agentproxy.Pick) (agentproxy.Target, func() bool, error)
 	onZeroInFlight func() // Set before the cache is used.
 	ctx            context.Context
 	cancel         context.CancelFunc
@@ -276,13 +275,10 @@ func (c *TargetCache) build(meta *CachedConfMeta, pick agentproxy.Pick) (agentpr
 	if err != nil || native {
 		return t, nil, err
 	}
-	if c.gateway != nil {
-		return c.gateway(c.ctx, t, pick)
-	}
 	if c.cfg.Gateway == nil {
 		return agentproxy.Target{}, nil, errors.New("no gateway adapter configured")
 	}
-	return c.cfg.Gateway(t, pick)
+	return c.cfg.Gateway(c.ctx, t, pick)
 }
 
 func (c *TargetCache) populate(e *cachedTarget, meta *CachedConfMeta, pick agentproxy.Pick) {

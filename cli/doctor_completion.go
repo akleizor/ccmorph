@@ -94,6 +94,9 @@ func (flow *doctorRunner) completionBound(zdot string, probe func(string) (bool,
 	}
 	cmd.Env = append(env, "ZDOTDIR="+zdot)
 	out, _ := cmd.Output()
+	if cmd.Process != nil {
+		proc.DrainGroup(cmd.Process.Pid, 0)
+	}
 	if ctx.Err() != nil {
 		return false, false
 	}

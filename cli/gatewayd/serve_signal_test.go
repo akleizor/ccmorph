@@ -3,6 +3,7 @@ package gatewayd
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 type lockedBuf struct {
@@ -304,5 +306,67 @@ func TestDaemonMainSIGQUITCleansUpRuntimeState(t *testing.T) {
 		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("stale daemon file %s left after SIGQUIT: err=%v", p, err)
 		}
+	}
+}
+
+func TestAcquireBridgeCancellationKillsTERMResistantDriver(t *testing.T) {
+	state := t.TempDir()
+	tmpRoot := filepath.Join(state, "tmp")
+	for _, dir := range []string{tmpRoot, filepath.Join(state, "drivers")} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pidFile := filepath.Join(state, "driver.pid")
+	driver := filepath.Join(state, "driver")
+	core := filepath.Join(state, "ccmorph-core")
+	for path, body := range map[string]string{
+		driver: `#!/bin/sh
+trap '' TERM
+printf '%s\n' "$$" > "$1"
+exec sleep 60
+`,
+		core: "#!/bin/sh\nexec env CCMORPH_SERVE_SIG_HELPER=bridge-start TMPDIR=" + paths.ShellQuote(tmpRoot) + " " + paths.ShellQuote(os.Args[0]) + " -- \"$@\"\n",
+		filepath.Join(state, "drivers", "sigprov.json"): `{"schema_version":1,"provider":"sigprov","name":"SigProv","binary":` +
+			strconv.Quote(driver) + `,"start_args":[` + strconv.Quote(pidFile) + `,"{{tmp}}"]}`,
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeGatewayConf(t, state, "sigprov", "type=provider\nprovider=sigprov\n")
+	ctx, cancel := context.WithTimeout(t.Context(), bridge.StopWaitBudget)
+	defer cancel()
+	done := make(chan error, 1)
+	var stderr lockedBuf
+	go func() {
+		_, err := AcquireBridge(ctx, state, core, testCoreVersion, filepath.Join(state, "bridge.log"), "sigprov", &stderr)
+		done <- err
+	}()
+	var pid int
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for pid == 0 {
+		select {
+		case err := <-done:
+			t.Fatalf("AcquireBridge exited before the driver started: %v (%s)", err, stderr.String())
+		case <-ctx.Done():
+			t.Fatalf("driver never reported its PID: %s", stderr.String())
+		case <-tick.C:
+			raw, _ := os.ReadFile(pidFile)
+			pid, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+		}
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("AcquireBridge = %v, want context.Canceled", err)
+	}
+	if proc.Probe(pid) != proc.Gone {
+		t.Errorf("TERM-resistant driver %d survived AcquireBridge cancellation", pid)
+	}
+	scratch, err := filepath.Glob(filepath.Join(tmpRoot, "ccmorph-bridge-*"))
+	if err != nil || len(scratch) != 0 {
+		t.Errorf("bridge scratch after cancellation = %v, %v; want none", scratch, err)
 	}
 }

@@ -52,7 +52,7 @@ func (api controlAPI) handleSessions(w http.ResponseWriter, r *http.Request) {
 	d.mu.Lock()
 	sessions := map[string]string{}
 	for _, l := range d.pool.leases {
-		if l.role == "session" && l.launcherPID > 0 {
+		if l.role == daemonclient.RoleSession && l.launcherPID > 0 {
 			sessions[strconv.Itoa(l.launcherPID)] = l.profile
 		}
 	}

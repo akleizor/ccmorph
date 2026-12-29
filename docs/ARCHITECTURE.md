@@ -514,8 +514,8 @@ to the generated file are folded back into that layer on the next launch.
 ### Host opt-ins live in `local.sh`, never in shipped source
 
 The `ccmorph` command reads `~/.config/ccmorph/local.sh` if it exists: `NAME=value`
-lines, optionally behind `export`, quoted as in a shell; a line only a shell could
-evaluate is named and skipped, never run. Help, version and doctor skip the file. That file
+lines, optionally behind `export`, quoted as in a shell. If any line requires shell
+evaluation, the whole file is left unapplied. Help, version and doctor skip the file. That file
 is gitignored and never ships — it is the single seam where a host's own tooling
 opts into optional behavior without the product carrying any knowledge of that
 tooling. Host opt-ins via `local.sh`: `CCMORPH_PRELAUNCH`, naming an executable
@@ -824,9 +824,9 @@ take theirs from the shim's `translator-user-agent` subcommand **[test]**. `env.
 
 ### Transport retry and the provider breaker (direct route only)
 
-The adapter passes `--retry-transport` to the shim it starts in `front_directly` and never
-to the translator path's shim: with no translator underneath, nobody else retries, while
-behind the built-in translator its `request_retry` (default `3`) retries 408, 429, 5xx
+In `frontDirectly`, the adapter sets `shim.Options.RetryTransport` in-process.
+It leaves shim retries off on the translator path because the built-in translator's
+`request_retry` (default `3`) retries 408, 429, 5xx
 and pre-stream transport failures. On a 429, 5xx or
 refused connection — and only before the client has any byte — the shim resends the same
 body to the same target twice, waiting a random interval each time (full jitter, up to

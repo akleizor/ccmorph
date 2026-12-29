@@ -72,13 +72,33 @@ if [ "$1" = "fail" ]; then
   echo "detailed stderr message" >&2
   exit 7
 fi
-sleep 60 &
+sleep 60 >/dev/null 2>&1 &
+if [ "$1" = "success" ]; then
+  echo $$
+  exit 0
+fi
 echo $! > "` + pidFile + `"
 wait
 `
 	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
 	}
+
+	t.Run("normal-exit-audit-19-defect-3", func(t *testing.T) {
+		out, err := AgyOutput(t.Context(), script, "success")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pgid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+		if err != nil || pgid <= 1 {
+			t.Fatalf("invalid fake agy process group %q: %v", out, err)
+		}
+		// DrainGroup sends SIGKILL before returning, but the OS may reap later.
+		if !proc.WaitGroupGone(pgid, time.Second) {
+			proc.DrainGroup(pgid, 0)
+			t.Fatalf("fake agy's process group %d survived normal exit", pgid)
+		}
+	})
 
 	// 1. Exit error preserves stderr on *exec.ExitError.
 	_, err := AgyOutput(context.Background(), script, "fail")

@@ -252,7 +252,7 @@ func abortBridgeOnSignal(pid int, died <-chan struct{}, s os.Signal, cleanup fun
 	cleanup(pid)
 	select {
 	case <-died:
-	case <-time.After(2 * time.Second):
+	case <-time.After(bridgeReapWait):
 	}
 	return signalExitCode(s)
 }
@@ -440,11 +440,7 @@ func BinaryFileVersion(path string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := proc.BoundedCmd(ctx, path, "--version")
-	// A wedged binary's helpers can outlive it holding the output pipe (the
-	// same guard claude's auth status carries in doctor).
-	cmd.WaitDelay = time.Second
-	out, err := cmd.Output()
+	out, err := proc.RunOutput(ctx, path, "--version")
 	if err != nil {
 		return ""
 	}
@@ -594,7 +590,7 @@ func antigravityOnly(authDir string) bool {
 }
 
 func modelListingClient() *http.Client {
-	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
+	return &http.Client{Timeout: modelListingTimeout, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
 }
 
 func probeModelListing(port, key string) bool {
@@ -627,15 +623,26 @@ func listsModel(client *http.Client, port, key string) bool {
 	return verdict == ctxwindow.ListingServed
 }
 
+const (
+	bridgeTermGrace     = 5 * time.Second
+	bridgeKillWait      = 2 * time.Second
+	bridgeReapWait      = 2 * time.Second
+	modelListingTimeout = 5 * time.Second
+
+	// StopWaitBudget lets bridge-start finish cleanup after SIGTERM: allow for
+	// the in-flight probe, TERM grace, KILL confirmation, child reap, and file cleanup.
+	StopWaitBudget = modelListingTimeout + bridgeTermGrace + bridgeKillWait + bridgeReapWait + time.Second
+)
+
 // bridgeStop sends the bridge TERM, then KILL after 5s, then re-tightens the OAuth
 // files cliproxyapi rewrote at its own umask (observed 0644) in authDir to the 0600
 // SECURITY.md promises, and removes the rendered config dir tmpDir.
 func bridgeStop(pid int, tmpDir, authDir string) {
 	if pid > 0 {
 		_ = syscall.Kill(pid, syscall.SIGTERM)
-		if !waitGone(pid, 5*time.Second) {
+		if !waitGone(pid, bridgeTermGrace) {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
-			waitGone(pid, 2*time.Second)
+			waitGone(pid, bridgeKillWait)
 		}
 	}
 	if authDir != "" {

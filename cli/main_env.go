@@ -43,6 +43,9 @@ func (l *claudeSyntax) claudeHelp() string {
 	cmd := proc.BoundedCmd(ctx, "claude", "--help")
 	cmd.Env = budget.WithoutTicketBudget(cmd.Environ())
 	help, _ := cmd.Output()
+	if cmd.Process != nil {
+		proc.DrainGroup(cmd.Process.Pid, 0)
+	}
 	text := string(help)
 	l.help = &text
 	return text
