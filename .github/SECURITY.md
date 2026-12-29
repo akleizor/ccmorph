@@ -26,11 +26,11 @@ tags; update rather than patch in place.
 | `~/.config/ccmorph/<name>.conf` | one profile: API key, OAuth token, or an email for a subscription login. On macOS a new API-key profile stores its key in the login keychain when `add` saves it, and a plain key or token already in a conf moves there on first use; the conf keeps only `keychain:<account>`. With no usable login keychain (for example, on Linux) they stay in this file in plain text | `600` |
 | login keychain, service `ccmorph` | that profile's API key or OAuth token (macOS) | keychain ACL |
 | `~/.config/ccmorph/profiles/<name>/models.json` | context limits `ccmorph models probe` discovered for the profile's route; no credential | `600` |
-| `~/.config/ccmorph/` | the state root (honours `CCMORPH_STATE_DIR`, then `XDG_CONFIG_HOME`) | `700` |
+| `~/.config/ccmorph/` | the state root (honours `CCMORPH_STATE_DIR`, then `CCMORPH_HOME/config`, then `XDG_CONFIG_HOME`) | `700` |
 | `~/.config/ccmorph/profiles/<name>/` | that profile's Claude Code config, including its own auth state | `700` |
 | `${TMPDIR}/ccmorph-<uid>.log` | launch and adapter diagnostics | ephemeral; created `600`, and an existing log of ours is tightened to `600` |
-| `${XDG_STATE_HOME:-~/.local/state}/ccmorph/usage/` | one metadata receipt per response: profile, model, token counts, cost; no prompt, header or credential | `600` |
-| `${XDG_STATE_HOME:-~/.local/state}/ccmorph/usage-cursors/` | one session transcript's read position for the usage hook; a path digest and an offset, no credential | `600` |
+| `${CCMORPH_HOME}/state/usage/` or `${XDG_STATE_HOME:-~/.local/state}/ccmorph/usage/` | one metadata receipt per response: profile, model, token counts, cost; no prompt, header or credential | `600` |
+| `${CCMORPH_HOME}/state/usage-cursors/` or `${XDG_STATE_HOME:-~/.local/state}/ccmorph/usage-cursors/` | one session transcript's read position for the usage hook; a path digest and an offset, no credential | `600` |
 | `<profile>/adapter/` | a rendered translator config, created per session | `700`, removed on exit |
 | `<state>/agent-proxy/ca.key` (and `ca.pem`) | the router's agent-proxy CA: the key signs leaf certificates for `api.anthropic.com` (certificate is public) | `600`; the directory `700` |
 | `<state>/run/agent-proxy.<pid>/` | one run's trust bundle, Bash env file and pick files, written while the router is on | `700`, files `600`; removed on exit, swept by `gc-stale` if the launcher is killed |

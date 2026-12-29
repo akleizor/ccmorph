@@ -3,6 +3,7 @@ package agentproxy
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1787,4 +1789,85 @@ func assertHungProxyShutdown(t *testing.T, resp *http.Response, closeServer func
 	case <-deadline.C:
 		t.Fatal("shutdown returned without force-closing the active connection")
 	}
+}
+
+type blackHoleConn struct {
+	net.Conn
+	drop   *atomic.Bool
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *blackHoleConn) Read(p []byte) (int, error) {
+	if c.drop.Load() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *blackHoleConn) Write(p []byte) (int, error) {
+	if c.drop.Load() {
+		return len(p), nil
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *blackHoleConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+func TestProxyTransportHTTP2BlackHoleRecovers(t *testing.T) {
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Proto)
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	baseTLS := upstream.Client().Transport.(*http.Transport).TLSClientConfig
+	tr := proxyTransport(nil, &tls.Config{RootCAs: baseTLS.RootCAs, ServerName: "127.0.0.1"})
+	defer tr.CloseIdleConnections()
+	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout <= 0 || tr.HTTP2.PingTimeout <= 0 {
+		t.Fatalf("proxyTransport missing HTTP/2 health pings: %+v", tr.HTTP2)
+	}
+	tr.Proxy = nil
+	tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 100 * time.Millisecond, PingTimeout: 100 * time.Millisecond}
+	var dials atomic.Int32
+	var drop atomic.Bool
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, upstream.Listener.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		if dials.Add(1) == 1 {
+			return &blackHoleConn{Conn: conn, drop: &drop, closed: make(chan struct{})}, nil
+		}
+		return conn, nil
+	}
+	client := &http.Client{Transport: tr, Timeout: 600 * time.Millisecond}
+
+	resp, err := client.Get("https://upstream.test/")
+	if err != nil {
+		t.Fatalf("warmup failed: %v", err)
+	}
+	proto, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(proto) != "HTTP/2.0" {
+		t.Fatalf("warmup proto = %q, want HTTP/2.0", proto)
+	}
+	drop.Store(true)
+	for i := 0; i < 4; i++ {
+		r, err := client.Get("https://upstream.test/")
+		if err != nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		r.Body.Close()
+		if r.StatusCode == http.StatusOK && dials.Load() >= 2 {
+			return
+		}
+	}
+	t.Fatalf("proxyTransport did not recover from black-holed HTTP/2 connection (dials=%d)", dials.Load())
 }

@@ -14,7 +14,10 @@ BIN="$HOME/.local/bin"
 LABEL="com.ccmorph.rc-hosts"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/Library/Logs/ccmorph/rc-hosts.log"
-STATE="${CCMORPH_STATE_DIR:-${CCMORPH_HOME:+$CCMORPH_HOME/config}}"
+CCMORPH_HOME_TRIMMED="${CCMORPH_HOME:-}"
+while [[ "$CCMORPH_HOME_TRIMMED" == [[:space:]]* ]]; do CCMORPH_HOME_TRIMMED="${CCMORPH_HOME_TRIMMED#?}"; done
+while [[ "$CCMORPH_HOME_TRIMMED" == *[[:space:]] ]]; do CCMORPH_HOME_TRIMMED="${CCMORPH_HOME_TRIMMED%?}"; done
+STATE="${CCMORPH_STATE_DIR:-${CCMORPH_HOME_TRIMMED:+$CCMORPH_HOME_TRIMMED/config}}"
 STATE="${STATE:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}"
 DOMAIN="gui/$(id -u)"
 
@@ -62,8 +65,6 @@ mkdir -p "${PLIST:h}" "${LOG:h}"
 # A stably signed launcher, when installed, owns the supervisor's macOS privacy grants:
 # without it, upgrades to an ad-hoc-signed ccmorph-core would make every bridge
 # session ask for removable volumes, Accessibility and the LAN again.
-LAUNCHER=
-[[ -x $HOME/.local/libexec/tcc-host ]] && LAUNCHER="<string>$HOME/.local/libexec/tcc-host</string>"
 xml_escape() {
   local v=$1
   v=${v//&/\&amp;}
@@ -71,13 +72,18 @@ xml_escape() {
   v=${v//>/\&gt;}
   print -rn -- "$v"
 }
+HOME_DIR_XML=$(xml_escape "$HOME")
+HERE_XML=$(xml_escape "$HERE")
+LOG_XML=$(xml_escape "$LOG")
+LAUNCHER=
+[[ -x $HOME/.local/libexec/tcc-host ]] && LAUNCHER="<string>${HOME_DIR_XML}/.local/libexec/tcc-host</string>"
 ENV_ENTRIES=""
-if [[ -n "${CCMORPH_HOME:-}" ]]; then
-  HOME_ROOT="$CCMORPH_HOME"
+if [[ -n "$CCMORPH_HOME_TRIMMED" ]]; then
+  HOME_ROOT="$CCMORPH_HOME_TRIMMED"
   [[ "$HOME_ROOT" = /* ]] || HOME_ROOT="$PWD/$HOME_ROOT"
   ENV_ENTRIES+=$'\t\t<key>CCMORPH_HOME</key><string>'$(xml_escape "$HOME_ROOT")$'</string>\n'
 fi
-if [[ -n "${CCMORPH_STATE_DIR:-}" || -z "${CCMORPH_HOME:-}" ]]; then
+if [[ -n "${CCMORPH_STATE_DIR:-}" || -z "$CCMORPH_HOME_TRIMMED" ]]; then
   ENV_ENTRIES+=$'\t\t<key>CCMORPH_STATE_DIR</key><string>'$(xml_escape "$STATE")$'</string>\n'
 fi
 # ProcessType Interactive: launchd gives the supervisor no CPU/IO throttling
@@ -89,16 +95,16 @@ cat > "$PLIST" <<PL
 <dict>
 	<key>Label</key><string>$LABEL</string>
 	<key>ProcessType</key><string>Interactive</string>
-	<key>ProgramArguments</key><array>$LAUNCHER<string>$HERE/ccmorph-rc-hosts</string></array>
+	<key>ProgramArguments</key><array>$LAUNCHER<string>${HERE_XML}/ccmorph-rc-hosts</string></array>
 	<key>EnvironmentVariables</key><dict>
-${ENV_ENTRIES}		<key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+${ENV_ENTRIES}		<key>PATH</key><string>${HOME_DIR_XML}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 	</dict>
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><true/>
 	<key>ThrottleInterval</key><integer>2</integer>
-	<key>WorkingDirectory</key><string>$HOME</string>
-	<key>StandardOutPath</key><string>$LOG</string>
-	<key>StandardErrorPath</key><string>$LOG</string>
+	<key>WorkingDirectory</key><string>${HOME_DIR_XML}</string>
+	<key>StandardOutPath</key><string>${LOG_XML}</string>
+	<key>StandardErrorPath</key><string>${LOG_XML}</string>
 </dict>
 </plist>
 PL

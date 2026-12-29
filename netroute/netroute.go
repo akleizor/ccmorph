@@ -27,6 +27,7 @@ func Transport(proxy func(*http.Request) (*url.URL, error)) *http.Transport {
 	}
 	tr.Proxy = proxy
 	tr.TLSClientConfig = ExtraCAs()
+	tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 15 * time.Second}
 	return tr
 }
 

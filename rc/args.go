@@ -65,8 +65,7 @@ Keep one Remote Control host alive per folder listed in a config file.
 
 options:
   -h, --help        show this help message and exit
-  --config PATH     folder list to watch (default: $CCMORPH_STATE_DIR/rc-
-                    hosts)
+  --config PATH     folder list to watch (default: rc-hosts in the state root)
 `
 
 // ProgramUsage returns the argparse usage block for program (without a

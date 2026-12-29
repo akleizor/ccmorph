@@ -74,7 +74,7 @@ ccmorph-rc <route-profile> -- --continue   # reattach the session last served he
 ```
 
 Pass-through: anything after `--` goes to `claude remote-control` unchanged.
-`ccmorph-rc-hosts` watches `$CCMORPH_STATE_DIR/rc-hosts` (or `--config PATH`).
+`ccmorph-rc-hosts` watches `rc-hosts` in the state root (or `--config PATH`).
 List one folder per line. A `route=<profile>` line sets the default route; add
 `route=<profile>` after a folder path to override it. Set `permission=<mode>`
 for hosts that do not pass their own `--permission-mode` after ` -- `.

@@ -22,19 +22,16 @@ import (
 // absolute path so child processes stay anchored if they change directory.
 func extractHomeFlag(args []string, errw io.Writer) ([]string, bool) {
 	if len(args) > 0 {
-		var raw string
-		var rest []string
-		switch {
-		case args[0] == "--home":
+		raw, rest, matched := "", []string(nil), false
+		if args[0] == "--home" {
+			matched = true
 			if len(args) >= 2 {
 				raw, rest = args[1], args[2:]
 			}
-		case strings.HasPrefix(args[0], "--home="):
-			raw, rest = strings.TrimPrefix(args[0], "--home="), args[1:]
-		default:
-			rest = nil
+		} else if v, ok := strings.CutPrefix(args[0], "--home="); ok {
+			raw, rest, matched = v, args[1:], true
 		}
-		if args[0] == "--home" || strings.HasPrefix(args[0], "--home=") {
+		if matched {
 			home := strings.TrimSpace(raw)
 			if home == "" {
 				fmt.Fprintln(errw, "ccmorph: --home requires a directory path")

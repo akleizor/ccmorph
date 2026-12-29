@@ -2,9 +2,12 @@ package netroute
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,6 +15,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -616,9 +621,97 @@ func TestHTTPTransports(t *testing.T) {
 	if _, err := ca.Verify(x509.VerifyOptions{Roots: tr.TLSClientConfig.RootCAs}); err != nil {
 		t.Fatalf("external transport does not trust the extra CA: %v", err)
 	}
+	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout <= 0 || tr.HTTP2.PingTimeout <= 0 {
+		t.Fatalf("external transport missing HTTP/2 health pings: %+v", tr.HTTP2)
+	}
 	local := LocalTransport()
 	if local.Proxy != nil || local.TLSClientConfig != nil {
 		t.Fatal("local transport inherited an external proxy or TLS config")
+	}
+}
+
+type blackHoleConn struct {
+	net.Conn
+	drop   *atomic.Bool
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *blackHoleConn) Read(p []byte) (int, error) {
+	if c.drop.Load() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *blackHoleConn) Write(p []byte) (int, error) {
+	if c.drop.Load() {
+		return len(p), nil
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *blackHoleConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+func TestTransportHTTP2BlackHoleRecovers(t *testing.T) {
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Proto)
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	var dials atomic.Int32
+	var drop atomic.Bool
+	tr := Transport(nil)
+	tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 100 * time.Millisecond, PingTimeout: 100 * time.Millisecond}
+	tr.TLSClientConfig = &tls.Config{
+		RootCAs:    upstream.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs,
+		ServerName: "127.0.0.1",
+	}
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, upstream.Listener.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		if dials.Add(1) == 1 {
+			return &blackHoleConn{Conn: conn, drop: &drop, closed: make(chan struct{})}, nil
+		}
+		return conn, nil
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 600 * time.Millisecond}
+
+	resp, err := client.Get("https://upstream.test/")
+	if err != nil {
+		t.Fatalf("warmup failed: %v", err)
+	}
+	proto, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(proto) != "HTTP/2.0" {
+		t.Fatalf("warmup proto = %q, want HTTP/2.0", proto)
+	}
+
+	drop.Store(true)
+	recovered := false
+	for i := 0; i < 4; i++ {
+		r, err := client.Get("https://upstream.test/")
+		if err != nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		r.Body.Close()
+		if r.StatusCode == http.StatusOK && dials.Load() >= 2 {
+			recovered = true
+			break
+		}
+	}
+	if !recovered {
+		t.Fatalf("HTTP/2 client did not recover from black-holed connection (dials=%d)", dials.Load())
 	}
 }
 

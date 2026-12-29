@@ -93,6 +93,20 @@ def test_supervisor_plist_honors_ccmorph_home(tmp_path):
     assert env_both["CCMORPH_STATE_DIR"] == str(override_state)
 
 
+def test_install_escapes_special_chars_in_script_and_home_paths(tmp_path):
+    addons = tmp_path / "R&D" / "<rc>"
+    addons.mkdir(parents=True)
+    for name in ("install.sh", "ccmorph-rc", "ccmorph-rc-hosts"):
+        shutil.copy2(INSTALL.parent / name, addons / name)
+    home = tmp_path / "home & <user>"
+    plist = _run_install(addons / "install.sh", home, CCMORPH_HOME="   ")
+    assert plist["ProgramArguments"][-1] == str(addons / "ccmorph-rc-hosts")
+    assert plist["WorkingDirectory"] == str(home)
+    assert plist["StandardOutPath"] == str(home / "Library/Logs/ccmorph/rc-hosts.log")
+    assert "CCMORPH_HOME" not in plist["EnvironmentVariables"]
+    assert plist["EnvironmentVariables"]["CCMORPH_STATE_DIR"] == str(home / ".config/ccmorph")
+
+
 def test_install_preserves_homebrew_opt_symlink(tmp_path):
     """install.sh invoked through a Homebrew opt symlink must write the logical
     opt path (not the versioned Cellar path) into ~/.local/bin and the plist."""
