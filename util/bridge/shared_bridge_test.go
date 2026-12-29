@@ -576,12 +576,31 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 2 && os.Args[1] == "util" && os.Args[2] == "route-hold" {
 		os.Exit(util.MainWithVerbs(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, nil))
 	}
+	// Re-executed race binaries need not sleep before exiting.
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+		if gorace != "" {
+			gorace += " "
+		}
+		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
+	}
+	// Resolve bundled manifests exactly as an installed binary does.
 	lib, err := filepath.Abs("../../lib")
 	if err != nil {
 		panic(err)
 	}
 	os.Setenv("CCMORPH_LIB_DIR", lib)
-	os.Exit(m.Run())
+	// The signal fixture inherits the suite home and exits directly.
+	if os.Getenv("CCMORPH_TEST_BRIDGE_BANNER_SIGNAL") == "1" {
+		os.Exit(m.Run())
+	}
+	home, err := os.MkdirTemp("", "ccmorph-bridge-home-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("HOME", home)
+	rc := m.Run()
+	os.RemoveAll(home)
+	os.Exit(rc)
 }
 
 // A session that outlives its profile's rm puts none of the bridge files back.

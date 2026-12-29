@@ -48,6 +48,14 @@ func TestMain(m *testing.M) {
 	if lib, err := filepath.Abs("../../lib"); err == nil {
 		os.Setenv("CCMORPH_LIB_DIR", lib)
 	}
+	// Re-executed race binaries need not sleep before exiting.
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+		if gorace != "" {
+			gorace += " "
+		}
+		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
+	}
+	os.Setenv("CCMORPH_MODELSDEV_OFFLINE", "1")
 	// Re-exec helpers receive their state paths from the parent test.
 	// Dispatch before allocating a suite root they cannot clean up on exit.
 	if os.Getenv("CCMORPH_TEST_DAEMON_HELPER") == "1" {
@@ -77,6 +85,7 @@ func writeGatewayConf(t *testing.T, state, name, body string) string {
 }
 
 func TestDaemonSharesInstanceAcrossLeasesAndTracksOnlySessions(t *testing.T) {
+	t.Parallel()
 	state := t.TempDir()
 	profiles := filepath.Join(state, "profiles")
 	_ = os.MkdirAll(profiles, 0o700)
@@ -136,6 +145,7 @@ func TestDaemonSharesInstanceAcrossLeasesAndTracksOnlySessions(t *testing.T) {
 }
 
 func TestDaemonConfChangeStartsFreshInstanceAndDrainsOld(t *testing.T) {
+	t.Parallel()
 	state := t.TempDir()
 	profiles := filepath.Join(state, "profiles")
 	_ = os.MkdirAll(profiles, 0o700)
@@ -171,6 +181,7 @@ func TestDaemonConfChangeStartsFreshInstanceAndDrainsOld(t *testing.T) {
 }
 
 func TestDaemonDrainHandsOverSocketWhileKeepingActiveLease(t *testing.T) {
+	t.Parallel()
 	state := t.TempDir()
 	profiles := filepath.Join(state, "profiles")
 	_ = os.MkdirAll(profiles, 0o700)
@@ -226,6 +237,7 @@ func TestDaemonDrainHandsOverSocketWhileKeepingActiveLease(t *testing.T) {
 }
 
 func TestDaemonHandoverDoesNotUnlinkReplacementSocket(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"drain", "close"} {
 		t.Run(action, func(t *testing.T) {
 			state := t.TempDir()
@@ -301,6 +313,7 @@ func TestDaemonHandoverDoesNotUnlinkReplacementSocket(t *testing.T) {
 }
 
 func TestDaemonAutoIdleExitsWhenZeroLeases(t *testing.T) {
+	t.Parallel()
 	state := t.TempDir()
 	profiles := filepath.Join(state, "profiles")
 	_ = os.MkdirAll(profiles, 0o700)
@@ -329,6 +342,7 @@ func TestDaemonAutoIdleExitsWhenZeroLeases(t *testing.T) {
 }
 
 func TestServeGatewayRoutesTranslatedProfileInProcessAndExposesDaemonSocket(t *testing.T) {
+	t.Parallel()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/models"):
@@ -394,6 +408,7 @@ func TestServeGatewayRoutesTranslatedProfileInProcessAndExposesDaemonSocket(t *t
 }
 
 func TestGatewayResolverCachesConfMetaPerStamp(t *testing.T) {
+	t.Parallel()
 	state := t.TempDir()
 	profiles := filepath.Join(state, "profiles")
 	_ = os.MkdirAll(profiles, 0o700)
@@ -613,6 +628,7 @@ func waitForSecurityStart(t *testing.T, started string) {
 }
 
 func TestDaemonAcquireProfileRetriesDifferentModelAfterFailure(t *testing.T) {
+	t.Parallel()
 	state := t.TempDir()
 	profiles := filepath.Join(state, "profiles")
 	_ = os.MkdirAll(profiles, 0o700)

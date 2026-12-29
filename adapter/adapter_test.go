@@ -55,7 +55,14 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 2 && os.Args[1] == "translator" {
 		os.Exit(translator.Main(os.Args[2:], func(int) error { return nil }))
 	}
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+		if gorace != "" {
+			gorace += " "
+		}
+		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
+	}
 	tether = func(string, *proc, string) {}
+	os.Setenv("CCMORPH_MODELSDEV_OFFLINE", "1")
 	// The in-process shim appends usage rows at paths.StateDir():
 	// $XDG_STATE_HOME/ccmorph, else ~/.local/state/ccmorph. Neither inherited
 	// value is safe: unset, the shim appends to the operator's real ledger;

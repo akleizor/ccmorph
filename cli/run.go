@@ -30,6 +30,9 @@ import (
 // answer a listing without a network.
 var probeListing = ops.ProbeListing
 
+// probeListingWhy is the adapter-refusal route probe, a package var for the same reason.
+var probeListingWhy = ops.ProbeListingWhy
+
 // reachListing is the launch's reachability probe (#260), a package var so a
 // test can answer it without a network.
 var reachListing = ops.ReachListing

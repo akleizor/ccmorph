@@ -281,8 +281,10 @@ var fetchCatalogue = func(ctx context.Context, timeout time.Duration) obj {
 // fetchCanonicalCatalogue is the flat canonical-id catalogue; offline it falls
 // back to the bundled snapshot and says so.
 var fetchCanonicalCatalogue = func(ctx context.Context, timeout time.Duration, log io.Writer) obj {
-	if live := fetchJSONDict(ctx, canonicalCatalogueURL, timeout); len(live) > 0 {
-		return live
+	if !modelsdev.Offline() {
+		if live := fetchJSONDict(ctx, canonicalCatalogueURL, timeout); len(live) > 0 {
+			return live
+		}
 	}
 	b, err := os.ReadFile(filepath.Join(probeShareDir(), "model-catalogue.json"))
 	if err != nil {

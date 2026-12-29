@@ -140,6 +140,9 @@ func TestContextServedAsksTheListingTheModelsVerbPrints(t *testing.T) {
 func TestContextServedGivesUpOnARouteThatDoesNotAnswer(t *testing.T) {
 	t.Run("a timed-out route", func(t *testing.T) {
 		noProxy(t)
+		old := boundedListingWhole
+		boundedListingWhole = 150 * time.Millisecond
+		t.Cleanup(func() { boundedListingWhole = old })
 		srv := silentServer(t)
 		if got := ContextServed("absent-chat", "apikey", srv.URL, "", "k"); got != ServedUnknown {
 			t.Fatalf("a route that timed out must be ServedUnknown, got %d", got)

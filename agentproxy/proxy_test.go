@@ -26,6 +26,28 @@ import (
 // Keep the default-port regression in review_fix_test.go on the shared resolver.
 var hop = netroute.ConnectProxyAddress
 
+func TestMain(m *testing.M) {
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+		if gorace != "" {
+			gorace += " "
+		}
+		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
+	}
+	os.Setenv("CCMORPH_MODELSDEV_OFFLINE", "1")
+	// Process fixtures inherit the parent suite’s isolated home and may call os.Exit.
+	if os.Getenv("EDGE_PROXY_HELPER") == "1" || os.Getenv("EDGE_PROXY_UPSTREAM_HELPER") == "1" || os.Getenv("EDGE_DIRECT_NO_LEASE_PROCESS") == "1" {
+		os.Exit(m.Run())
+	}
+	home, err := os.MkdirTemp("", "ccmorph-agentproxy-home-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("HOME", home)
+	rc := m.Run()
+	os.RemoveAll(home)
+	os.Exit(rc)
+}
+
 type seen struct {
 	auth, key, beta, agent, path string
 	body                         map[string]any

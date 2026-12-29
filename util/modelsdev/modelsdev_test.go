@@ -9,8 +9,6 @@ import (
 )
 
 func TestGetDelegatesURLHeadersTimeoutAndOutcome(t *testing.T) {
-	t.Parallel()
-
 	type ctxKey struct{}
 	wantCtx := context.WithValue(context.Background(), ctxKey{}, "modelsdev-test")
 	wantTimeout := 7 * time.Second
@@ -49,6 +47,17 @@ func TestGetDelegatesURLHeadersTimeoutAndOutcome(t *testing.T) {
 		}
 		if string(got) != string(wantBody) {
 			t.Errorf("body = %q, want %q", got, wantBody)
+		}
+	})
+
+	t.Run("offline", func(t *testing.T) {
+		t.Setenv("CCMORPH_MODELSDEV_OFFLINE", "1")
+		got, err := Get(wantCtx, wantTimeout, func(context.Context, string, [][2]string, time.Duration) ([]byte, error) {
+			t.Fatal("offline catalogue reached the transport")
+			return nil, nil
+		})
+		if got != nil || err == nil {
+			t.Fatalf("Get offline = (%q, %v), want an error without a body", got, err)
 		}
 	})
 

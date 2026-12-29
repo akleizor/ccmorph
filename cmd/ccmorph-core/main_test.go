@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -18,6 +19,31 @@ import (
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/paths"
 )
+
+func TestMain(m *testing.M) {
+	// Re-executed race binaries need not sleep before exiting.
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+		if gorace != "" {
+			gorace += " "
+		}
+		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
+	}
+	os.Setenv("CCMORPH_MODELSDEV_OFFLINE", "1")
+	// The architecture checks invoke Go; keep its module cache outside the scratch home.
+	cache, err := exec.Command("go", "env", "GOMODCACHE").Output()
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("GOMODCACHE", strings.TrimSpace(string(cache)))
+	home, err := os.MkdirTemp("", "ccmorph-core-home-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("HOME", home)
+	rc := m.Run()
+	os.RemoveAll(home)
+	os.Exit(rc)
+}
 
 func isolateCoreEnvironment(t *testing.T) {
 	t.Helper()

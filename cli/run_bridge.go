@@ -245,7 +245,7 @@ func (flow *adapterSession) routeRefusal(name string) string {
 		}
 		return ""
 	}
-	_, code, why := ops.ProbeListingWhy(base, authKey(env))
+	_, code, why := probeListingWhy(base, authKey(env))
 	switch ops.ProbeVerdict(code) {
 	case probeSilent:
 		if why != "" {

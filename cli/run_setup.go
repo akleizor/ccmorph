@@ -44,6 +44,10 @@ func (flow *adapterSession) listed(base, key string) string {
 	return flow.adapter.listings[listingKey(base, key)]
 }
 
+// launchListing is the launch's /v1/models fetch, a package var so tests that
+// exercise other probes against unrouted addresses do not wait 8 s on it.
+var launchListing = ops.LaunchListing
+
 // listing is _ccm_models_listing: one /v1/models answer per (base, key) per run.
 func (flow *adapterSession) listing(base, key string) (string, bool) {
 	if base == "" || key == "" {
@@ -53,7 +57,7 @@ func (flow *adapterSession) listing(base, key string) (string, bool) {
 	if v, ok := flow.adapter.listings[mk]; ok && v != "" {
 		return v, true
 	}
-	v, ok := ops.LaunchListing(base, key, 8)
+	v, ok := launchListing(base, key, 8)
 	v = strings.TrimRight(v, "\n")
 	if !ok {
 		return "", false
@@ -92,10 +96,9 @@ const (
 // outage class: a gateway that has not answered yet may answer in a moment, and
 // the launch waits that long — no longer, because a hang is exactly what a
 // session may never be (INTENT promise 8).
-const (
-	gatewayListingRetries = 2
-	gatewayListingPause   = time.Second
-)
+const gatewayListingRetries = 2
+
+var gatewayListingPause = time.Second
 
 // awaitListing is the wait the picker's silence earns: the model listing is
 // asked again a few seconds apart, and the first answer that is a listing ends

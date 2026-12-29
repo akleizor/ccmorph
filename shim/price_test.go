@@ -10,6 +10,17 @@ import (
 	"time"
 )
 
+func TestMain(m *testing.M) {
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+		if gorace != "" {
+			gorace += " "
+		}
+		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
+	}
+	os.Setenv("CCMORPH_MODELSDEV_OFFLINE", "1")
+	os.Exit(m.Run())
+}
+
 // apiDoc is the slice of models.dev/api.json the lookup reads: two providers on
 // one host (the first id wins a shared model), one elsewhere.
 const apiDoc = `{

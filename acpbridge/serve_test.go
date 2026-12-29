@@ -19,6 +19,16 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
+func TestMain(m *testing.M) {
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+		if gorace != "" {
+			gorace += " "
+		}
+		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
+	}
+	os.Exit(m.Run())
+}
+
 func TestServeHelperProcess(t *testing.T) {
 	if os.Getenv("ACP_SERVE_HELPER") != "1" {
 		return

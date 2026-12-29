@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"unicode"
 )
@@ -160,12 +161,7 @@ func TestTheSharedIdentityGuardMessagesNameTheCauseAndFix(t *testing.T) {
 	}
 }
 
-// parseRepoTestFiles parses every *_test.go of the module, from the package
-// directory the suite runs in (cwd for `go test ./pkg`), skipping hidden
-// directories. It fails rather than reporting an empty scan, so a guard that
-// stopped reading files cannot pass.
-func parseRepoTestFiles(t *testing.T) (*token.FileSet, []*ast.File, string) {
-	t.Helper()
+var repoTestFilesCache = sync.OnceValues(func() (*parsedRepoTests, error) {
 	root := ".."
 	if _, err := os.Stat("go.mod"); err == nil {
 		root = "."
@@ -193,12 +189,31 @@ func parseRepoTestFiles(t *testing.T) (*token.FileSet, []*ast.File, string) {
 		return nil
 	})
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	if len(files) == 0 {
-		t.Fatal("the guard read no test file")
+		return nil, fmt.Errorf("the guard read no test file")
 	}
-	return fset, files, root
+	return &parsedRepoTests{fset: fset, files: files, root: root}, nil
+})
+
+type parsedRepoTests struct {
+	fset  *token.FileSet
+	files []*ast.File
+	root  string
+}
+
+// parseRepoTestFiles parses every *_test.go of the module once per test binary,
+// from the package directory the suite runs in (cwd for `go test ./pkg`),
+// skipping hidden directories. It fails rather than reporting an empty scan, so
+// a guard that stopped reading files cannot pass.
+func parseRepoTestFiles(t *testing.T) (*token.FileSet, []*ast.File, string) {
+	t.Helper()
+	res, err := repoTestFilesCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.fset, res.files, res.root
 }
 
 // markedLines returns the 1-based lines ending with marker.

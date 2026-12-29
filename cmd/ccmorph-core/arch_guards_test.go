@@ -729,6 +729,10 @@ func forwardingTestSeam(v *types.Var, target *types.Func) bool {
 		return target.FullName() == guardModulePrefix+"util/daemonclient.ProbeDaemonHealth"
 	case "cli.probeListing":
 		return target.FullName() == guardModulePrefix+"cli/ops.ProbeListing"
+	case "cli.probeListingWhy":
+		return target.FullName() == guardModulePrefix+"cli/ops.ProbeListingWhy"
+	case "cli.launchListing":
+		return target.FullName() == guardModulePrefix+"cli/ops.LaunchListing"
 	case "cli.reachListing":
 		return target.FullName() == guardModulePrefix+"cli/ops.ReachListing"
 	case "cli.reachGatewayStatus":

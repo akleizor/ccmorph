@@ -30,6 +30,12 @@ import (
 // its receipts and cache under paths.StateDir, so a test that forgot to isolate
 // them would otherwise read or write the operator's usage store.
 func TestMain(m *testing.M) {
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+		if gorace != "" {
+			gorace += " "
+		}
+		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
+	}
 	home, err := os.MkdirTemp("", "ccmorph-quota-test-")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "quota tests: %v\n", err)
