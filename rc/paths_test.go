@@ -436,9 +436,42 @@ func TestPathsOverrideDotDotFollowsSymlink(t *testing.T) {
 		if got, want := daemonclient.DaemonSocketPath(rcRoot), daemonclient.DaemonSocketPath(cliRoot); got != want {
 			t.Fatalf("RC socket %q != CLI socket %q", got, want)
 		}
-		if got, want := daemonclient.DaemonRunDir(raw), daemonclient.DaemonRunDir(cliRoot); got != want {
-			t.Fatalf("DaemonRunDir(%q)=%q != %q", raw, got, want)
+		if got, want := daemonclient.DaemonRunDir(rcRoot), daemonclient.DaemonRunDir(cliRoot); got != want {
+			t.Fatalf("DaemonRunDir(%q)=%q != %q", rcRoot, got, want)
 		}
+	}
+	if got, want := daemonclient.DaemonRunDir(joinWithoutCleaning(linkDotDot, "state")), daemonclient.DaemonRunDir(filepath.Join(wantReal, "state")); got != want {
+		t.Fatalf("DaemonRunDir(symlink/..)=%q != %q", got, want)
+	}
+
+	// Real folder names with trailing spaces must stay distinct from their
+	// trimmed sibling, and ScriptDir must resolve a relative symlink under a
+	// symlinked directory physically.
+	plainProj := filepath.Join(wantReal, "proj")
+	spacedProj := filepath.Join(wantReal, "proj ")
+	for _, dir := range []string{plainProj, spacedProj} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rPlain, err := resolveLogicalPath(plainProj)
+	if err != nil {
+		t.Fatalf("resolveLogicalPath(plain): %v", err)
+	}
+	rSpaced, err := resolveLogicalPath(spacedProj)
+	if err != nil {
+		t.Fatalf("resolveLogicalPath(spaced): %v", err)
+	}
+	if rSpaced == rPlain || rSpaced != spacedProj {
+		t.Fatalf("spaced folder collided: plain=%q spaced=%q want=%q", rPlain, rSpaced, spacedProj)
+	}
+	scriptTarget := filepath.Join(wantReal, "bin", "ccmorph-rc")
+	writeTestFile(t, scriptTarget, "#!/bin/sh\n")
+	if err := os.Symlink("../bin/ccmorph-rc", filepath.Join(deep, "rel-rc")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ScriptDir(filepath.Join(link, "rel-rc")); err != nil || got != filepath.Join(wantReal, "bin") {
+		t.Fatalf("ScriptDir(link/rel-rc) = (%q, %v), want %q", got, err, filepath.Join(wantReal, "bin"))
 	}
 }
 

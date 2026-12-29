@@ -31,12 +31,14 @@ func hasDotDot(p string) bool {
 // symlinks lexically. Each `..` resolves the prefix before it with Resolve so
 // `link/../cfg` reaches the physical parent of `link`'s target, while the final
 // component is never dereferenced so symlink checks on the root itself still
-// see it.
+// see it. Leading or trailing whitespace in raw is preserved verbatim because
+// filesystem names may contain spaces; callers reading environment variables
+// trim before passing the value.
 func AnchorPath(raw string) string {
-	p := strings.TrimSpace(raw)
-	if p == "" {
+	if raw == "" {
 		return ""
 	}
+	p := raw
 	if !filepath.IsAbs(p) {
 		cwd, err := os.Getwd()
 		if err != nil {
@@ -53,7 +55,10 @@ func AnchorPath(raw string) string {
 		case "", ".":
 			continue
 		case "..":
-			cur = filepath.Dir(Resolve(cur))
+			if IsSymlink(cur) {
+				cur = Resolve(cur)
+			}
+			cur = filepath.Dir(cur)
 		default:
 			cur = filepath.Join(cur, part)
 		}
@@ -95,7 +100,7 @@ func ResolveReal(p string) (string, error) {
 // or read-only $HOME never receives writes. A relative path or one containing
 // `..` resolves via AnchorPath so symlinks and child processes stay anchored.
 func CcmorphHome() string {
-	return AnchorPath(os.Getenv("CCMORPH_HOME"))
+	return AnchorPath(CcmorphHomeSpelling())
 }
 
 // CcmorphHomeSpelling is the raw trimmed $CCMORPH_HOME without lexical cleaning,
@@ -130,14 +135,7 @@ func AnchorRootEnv() {
 // ~/.local/state/ccmorph. It is derived state (docs/ARCHITECTURE.md): deleting
 // it loses no configuration, no profile and no credential.
 func StateDir() string {
-	if h := CcmorphHome(); h != "" {
-		return filepath.Join(h, "state")
-	}
-	if root := AnchorPath(os.Getenv("XDG_STATE_HOME")); root != "" {
-		return filepath.Join(root, "ccmorph")
-	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".local", "state", "ccmorph")
+	return AnchorPath(StateDirSpelling())
 }
 
 // SpelledFromHome is path cleaned and spelled ~/… under the home directory, the
@@ -209,10 +207,17 @@ func ClaudeHomeFor(home string) string { return filepath.Join(home, ".claude") }
 // shared projects store and the profile links all hang off it. Built on Home,
 // never on a raw $HOME, so an unset HOME never makes it relative to the cwd (#138).
 func ClaudeHome() string {
-	if h := CcmorphHome(); h != "" {
-		return filepath.Join(h, "claude")
+	return AnchorPath(ClaudeHomeSpelling())
+}
+
+// ClaudeHomeSpelling is Claude Code's shared directory as install.sh spells it:
+// $CCMORPH_HOME/claude when CCMORPH_HOME is set, else $HOME/.claude, never
+// lexically cleaned so `symlink/..` segments reach physical leaf resolution.
+func ClaudeHomeSpelling() string {
+	if h := CcmorphHomeSpelling(); h != "" {
+		return h + "/claude"
 	}
-	return ClaudeHomeFor(Home())
+	return Home() + "/.claude"
 }
 
 func selectProfileRoot(getenv func(string) string, resolveHome func() (string, error)) (base, rel string, err error) {
@@ -331,7 +336,7 @@ func LibDirFromEnv(getenv func(string) string) string {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	return AnchorPath(getenv("CCMORPH_LIB_DIR"))
+	return AnchorPath(strings.TrimSpace(getenv("CCMORPH_LIB_DIR")))
 }
 
 // LibDirOverride returns the anchored $CCMORPH_LIB_DIR override, or "" when

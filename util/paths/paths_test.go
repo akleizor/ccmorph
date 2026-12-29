@@ -380,6 +380,44 @@ func TestAnchorRootEnv(t *testing.T) {
 	if got, err := ResolveReal(filepath.Join(work, "link") + "/../missing-tail/sub"); err != nil || got != filepath.Join(base, "real", "missing-tail", "sub") {
 		t.Fatalf("ResolveReal missing tail = (%q, %v)", got, err)
 	}
+
+	// AnchorPath and ResolveReal are pure filesystem helpers: trailing spaces
+	// in real directory names must never be trimmed.
+	spaced := filepath.Join(base, "proj ")
+	if err := os.MkdirAll(spaced, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := AnchorPath(spaced); got != spaced {
+		t.Fatalf("AnchorPath trimmed spaced path: got %q, want %q", got, spaced)
+	}
+	if got, err := ResolveReal(spaced); err != nil || got != spaced {
+		t.Fatalf("ResolveReal trimmed spaced path: got (%q, %v), want %q", got, err, spaced)
+	}
+
+	// HOME with symlink/.. must resolve ProfileRoot, StateDir, and ClaudeHome
+	// to the same physical home tree; unset HOME must never return a relative
+	// StateDir.
+	t.Setenv("CCMORPH_HOME", "")
+	t.Setenv("CCMORPH_STATE_DIR", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("HOME", filepath.Join(work, "link")+"/../home")
+	wantHome := filepath.Join(base, "real", "home")
+	if got := ProfileRoot(); got != filepath.Join(wantHome, ".config", "ccmorph") {
+		t.Fatalf("symlink/.. HOME ProfileRoot = %q, want %q", got, filepath.Join(wantHome, ".config", "ccmorph"))
+	}
+	if got := StateDir(); got != filepath.Join(wantHome, ".local", "state", "ccmorph") {
+		t.Fatalf("symlink/.. HOME StateDir = %q, want %q", got, filepath.Join(wantHome, ".local", "state", "ccmorph"))
+	}
+	if got := ClaudeHome(); got != filepath.Join(wantHome, ".claude") {
+		t.Fatalf("symlink/.. HOME ClaudeHome = %q, want %q", got, filepath.Join(wantHome, ".claude"))
+	}
+	if acct := AccountHome(); acct != "" {
+		t.Setenv("HOME", "")
+		if got := StateDir(); !filepath.IsAbs(got) || got != filepath.Join(AnchorPath(acct), ".local", "state", "ccmorph") {
+			t.Fatalf("unset HOME StateDir = %q, want absolute under %q", got, acct)
+		}
+	}
 }
 
 func TestHomePathsAndSpellings(t *testing.T) {

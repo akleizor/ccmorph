@@ -6,15 +6,6 @@ import (
 	"time"
 )
 
-// runtimeInstall holds the executable and installation paths for one RC invocation.
-type runtimeInstall struct {
-	Executable   string
-	Here         string
-	InstallRoot  string
-	LibDir       string
-	ResolvedCore string
-}
-
 // Runtime is the per-invocation dependency surface for the optional RC
 // extension. One Runtime is built per RC invocation: it snapshots the logical
 // install paths and state/config/edges/logs roots, and carries the output
@@ -27,7 +18,6 @@ type Runtime struct {
 	Now    func() time.Time
 	Getenv func(string) string
 
-	install     runtimeInstall
 	CorePath    string
 	CoreVersion string
 
@@ -80,13 +70,6 @@ func newRuntime(executable string, stdout, stderr io.Writer, getenv func(string)
 		Now:    now,
 		Getenv: getenv,
 
-		install: runtimeInstall{
-			Executable:   executable,
-			Here:         install.Here,
-			InstallRoot:  install.InstallRoot,
-			LibDir:       install.LibDir,
-			ResolvedCore: install.ResolvedCore(),
-		},
 		CorePath: install.CorePath,
 
 		StateRoot:  func() string { return stateRoot },

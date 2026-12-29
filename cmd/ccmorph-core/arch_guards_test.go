@@ -3569,6 +3569,25 @@ var rootEnvVarNames = map[string]bool{
 	"XDG_CONFIG_HOME": true, "XDG_STATE_HOME": true,
 }
 
+func isStringToStringFunc(t types.Type) bool {
+	sig, ok := t.Underlying().(*types.Signature)
+	if !ok || sig.Params().Len() != 1 || sig.Results().Len() != 1 {
+		return false
+	}
+	p, ok1 := sig.Params().At(0).Type().Underlying().(*types.Basic)
+	r, ok2 := sig.Results().At(0).Type().Underlying().(*types.Basic)
+	return ok1 && ok2 && p.Kind() == types.String && r.Kind() == types.String
+}
+
+func mentionsRootEnvVar(s string) bool {
+	for name := range rootEnvVarNames {
+		if strings.Contains(s, "$"+name) || strings.Contains(s, "${"+name+"}") {
+			return true
+		}
+	}
+	return false
+}
+
 func scanRawRootEnvReads(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 	if pkg.Path() == "github.com/akleizor/ccmorph/util/paths" {
 		return nil
@@ -3578,17 +3597,22 @@ func scanRawRootEnvReads(fset *token.FileSet, files []*ast.File, pkg *types.Pack
 		if !ok || len(call.Args) == 0 {
 			return false
 		}
-		id := guardIdent(call.Fun)
-		if id == nil {
+		val := guardString(call.Args[0], info)
+		if val == "" {
 			return false
 		}
-		_, isIdent := ast.Unparen(call.Fun).(*ast.Ident)
-		m := guardMember(id, info, "os")
-		if !(m == "Getenv" || m == "LookupEnv" || (isIdent && id.Name == "getenv")) {
+		m := guardMember(guardIdent(call.Fun), info, "os")
+		if m == "ExpandEnv" {
+			return mentionsRootEnvVar(val)
+		}
+		if !rootEnvVarNames[val] {
 			return false
 		}
-		name, ok := cliStringLiteral(call.Args[0])
-		return ok && rootEnvVarNames[name]
+		if m == "Getenv" || m == "LookupEnv" {
+			return true
+		}
+		funType := info.TypeOf(call.Fun)
+		return funType != nil && isStringToStringFunc(funType)
 	})
 }
 
@@ -3597,11 +3621,15 @@ func TestRootEnvVarsOwnedByPaths(t *testing.T) {
 	walkTypedPackages(t, scanRawRootEnvReads)
 	assertGuardFixture(t, "other/env.go", `package sample
 import "os"
-func bad(getenv func(string) string) {
-	_ = os.Getenv("CCMORPH_LIB_DIR")
+const homeKey = "CCMORPH_HOME"
+type holder struct{ getenv func(string) string }
+func bad(get func(string) string, h holder) {
+	_ = os.Getenv(homeKey)
 	_, _ = os.LookupEnv("XDG_CONFIG_HOME")
-	_ = getenv("CCMORPH_STATE_DIR")
+	_ = get("CCMORPH_STATE_DIR")
+	_ = h.getenv("CCMORPH_LIB_DIR")
+	_ = os.ExpandEnv("$CCMORPH_HOME/config")
 	_ = os.Getenv("OTHER_VAR")
 }
-`, scanRawRootEnvReads, 4, 5, 6)
+`, scanRawRootEnvReads, 6, 7, 8, 9, 10)
 }

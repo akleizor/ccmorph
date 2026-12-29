@@ -219,3 +219,29 @@ def test_the_page_opens_with_requirements_and_reach_before_the_first_command():
         assert word in opening, f"the opening no longer names {word}"
     assert '"$(brew --prefix ccmorph)/libexec/addons/remote-control/install.sh"' in opening
     assert "git clone" in opening and "addons/remote-control/install.sh" in opening
+
+
+def test_install_and_wrappers_trim_padded_root_env_vars(tmp_path, shell_env):
+    """Padded CCMORPH_STATE_DIR in install.sh and padded CCMORPH_LIB_DIR in the
+    POSIX sh wrappers match Go's trimmed root-env semantics."""
+    home = tmp_path / "home"
+    home.mkdir()
+    state = tmp_path / "custom-state"
+    plist = _run_install(INSTALL, home, CCMORPH_STATE_DIR=f"  {state}  ")
+    assert plist["EnvironmentVariables"]["CCMORPH_STATE_DIR"] == str(state)
+    assert (state / "rc-hosts").is_file()
+
+    inst = tmp_path / "inst"
+    (inst / "lib").mkdir(parents=True)
+    core = inst / "libexec" / "ccmorph-core"
+    core.parent.mkdir(parents=True)
+    core.write_text("#!/bin/sh\nprintf 'CORE:%s\\n' \"$1\"\n")
+    core.chmod(0o755)
+    for wrapper, verb in (("ccmorph-rc", "rc"), ("ccmorph-rc-hosts", "rc-hosts")):
+        env = dict(shell_env, CCMORPH_LIB_DIR=f"  {inst / 'lib'}  ")
+        done = subprocess.run(
+            ["/bin/sh", str(INSTALL.parent / wrapper)],
+            env=env, text=True, capture_output=True, timeout=HANG_TIMEOUT,
+        )
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.strip() == f"CORE:{verb}"

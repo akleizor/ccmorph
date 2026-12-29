@@ -114,10 +114,7 @@ func ScriptDir(executable string) (string, error) {
 	if executable == "" {
 		return "", errors.New("rc: empty executable path")
 	}
-	p, err := filepath.Abs(executable)
-	if err != nil {
-		return "", err
-	}
+	p := paths.AnchorPath(executable)
 	for hop := 0; hop < maxSymlinkHops; hop++ {
 		if !paths.IsSymlink(p) {
 			return filepath.Dir(p), nil
@@ -127,11 +124,9 @@ func ScriptDir(executable string) (string, error) {
 			return "", err
 		}
 		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(p), target)
+			target = filepath.Dir(p) + string(filepath.Separator) + target
 		}
-		if p, err = filepath.Abs(target); err != nil {
-			return "", err
-		}
+		p = paths.AnchorPath(target)
 	}
 	return "", &SymlinkLoopError{Path: p}
 }

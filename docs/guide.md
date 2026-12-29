@@ -994,14 +994,16 @@ people. `ARCHITECTURE.md` §2 has the reasoning and the full table.
 Everything ccmorph configures is under one root: profile `.conf` files sit in
 it, and profile runtime state sits in `profiles/<name>` beneath it, with the
 registry and router settings beside them. The root is
-`$CCMORPH_STATE_DIR` if you set it, otherwise `$XDG_CONFIG_HOME/ccmorph`,
-otherwise `~/.config/ccmorph`. The launcher and adapter derive the profile directory from
-that root. These variables select a location; changing them later does
-not automatically move an existing state tree.
+`$CCMORPH_STATE_DIR` if you set it, otherwise `$CCMORPH_HOME/config`, otherwise
+`$XDG_CONFIG_HOME/ccmorph`, otherwise `~/.config/ccmorph`. The launcher and
+adapter derive the profile directory from that root. These variables select a
+location; changing them later does not automatically move an existing state
+tree.
 
 Derived state lives under a second root, and a different variable moves it:
-the usage receipts and `ccmorph quota`'s spend cache resolve against the XDG
-state root — `$XDG_STATE_HOME/ccmorph`, else `~/.local/state/ccmorph`.
+the usage receipts and `ccmorph quota`'s spend cache resolve against
+`$CCMORPH_HOME/state`, else the XDG state root `$XDG_STATE_HOME/ccmorph`, else
+`~/.local/state/ccmorph`.
 `CCMORPH_STATE_DIR` does not move them, so setting both keeps your settings in
 one tree and your receipts in the other; `ccmorph quota` prints the receipts
 folder it read, and `usage-export --help` prints the folder it reads. The

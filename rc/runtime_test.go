@@ -15,7 +15,7 @@ import (
 )
 
 func TestRuntimeDependenciesAndSnapshot(t *testing.T) {
-	root, script, core := repoLayout(t)
+	_, script, core := repoLayout(t)
 	stateDir := filepath.Join(t.TempDir(), "rc-state")
 	env := map[string]string{
 		"CCMORPH_STATE_DIR": stateDir,
@@ -57,21 +57,8 @@ func TestRuntimeDependenciesAndSnapshot(t *testing.T) {
 		t.Errorf("Getenv did not read injected environment")
 	}
 
-	if got, want := rt.install.Here, filepath.Join(root, "addons", "remote-control"); got != want {
-		t.Errorf("Here = %q, want %q", got, want)
-	}
-	if got, want := rt.install.InstallRoot, root; got != want {
-		t.Errorf("InstallRoot = %q, want %q", got, want)
-	}
-	if got, want := rt.install.LibDir, filepath.Join(root, "lib"); got != want {
-		t.Errorf("LibDir = %q, want %q", got, want)
-	}
-	wantCore := filepath.Join(root, "libexec", "ccmorph-core")
-	if rt.CorePath != wantCore {
-		t.Errorf("CorePath = %q, want canonical logical path %q", rt.CorePath, wantCore)
-	}
-	if got, want := rt.install.ResolvedCore, canonicalPath(t, core); got != want {
-		t.Errorf("ResolvedCore = %q, want %q", got, want)
+	if rt.CorePath != core {
+		t.Errorf("CorePath = %q, want canonical logical path %q", rt.CorePath, core)
 	}
 
 	rootWant := stateDir
@@ -189,8 +176,8 @@ func TestRuntimeDefaults(t *testing.T) {
 	if rt.Getenv == nil {
 		t.Error("NewRuntime did not install the environment lookup")
 	}
-	if got, want := rt.install.InstallRoot, root; got != want {
-		t.Errorf("InstallRoot = %q, want %q", got, want)
+	if got, want := rt.CorePath, filepath.Join(root, "libexec", "ccmorph-core"); got != want {
+		t.Errorf("CorePath = %q, want %q", got, want)
 	}
 	if got := rt.StateRoot(); got != stateDir {
 		t.Errorf("StateRoot() = %q, want %q", got, stateDir)

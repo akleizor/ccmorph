@@ -216,12 +216,13 @@ Homebrew install keeps it in the formula's prefix, at
 `"$(brew --prefix ccmorph)/libexec/share/profile.conf.example"`. On any install,
 `ccmorph help config` prints the path of the template it holds. Runtime state
 lives under `~/.config/ccmorph/profiles/<name>`. The state root is
-`$CCMORPH_STATE_DIR`, else `$XDG_CONFIG_HOME/ccmorph`, else `~/.config/ccmorph`.
+`$CCMORPH_STATE_DIR`, else `$CCMORPH_HOME/config`, else `$XDG_CONFIG_HOME/ccmorph`,
+else `~/.config/ccmorph`.
 That root holds what you configure: profile files, runtime state, and the
 registry and router settings beside them. Derived state lives under a second
 root and follows a different variable: the usage receipts above and
-`ccmorph quota`'s spend cache resolve against the XDG state root,
-`$XDG_STATE_HOME/ccmorph`, else `~/.local/state/ccmorph`. `CCMORPH_STATE_DIR`
+`ccmorph quota`'s spend cache resolve against `$CCMORPH_HOME/state`, else the
+XDG state root `$XDG_STATE_HOME/ccmorph`, else `~/.local/state/ccmorph`. `CCMORPH_STATE_DIR`
 does not move them, so a run that sets both keeps two trees; `ccmorph quota`
 prints the receipts folder it reads, and the exporter's `--help` prints the
 folder it reads. To keep everything self-contained in one directory (for

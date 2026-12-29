@@ -1280,4 +1280,31 @@ func TestUninstallGuardSeamFiltersCandidates(t *testing.T) {
 			t.Fatalf("filtered rm candidate still printed:\n%s", out.String())
 		}
 	})
+	t.Run("CCMORPH_HOME lists only box/claude history and never native ~/.claude", func(t *testing.T) {
+		f := setup(t)
+		nativeClaude := filepath.Join(f.home, ".claude")
+		writeInstallFile(t, filepath.Join(nativeClaude, "history.jsonl"), "native\n", 0o600)
+		if err := os.MkdirAll(filepath.Join(nativeClaude, "projects"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		box := filepath.Join(f.base, "box")
+		for _, dir := range []string{filepath.Join(box, "config"), filepath.Join(box, "state"), filepath.Join(box, "claude", "projects")} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeInstallFile(t, filepath.Join(box, "claude", "history.jsonl"), "sandbox\n", 0o600)
+		t.Setenv("CCMORPH_HOME", box)
+		t.Setenv("CCMORPH_STATE_DIR", "")
+		var out, errOut bytes.Buffer
+		if code := runUninstall(installArgs{osName: "Linux"}, &out, &errOut, nil); code != 0 {
+			t.Fatalf("exit = %d, stderr = %q\n%s", code, errOut.String(), out.String())
+		}
+		text := out.String()
+		if strings.Contains(text, filepath.Join(nativeClaude, "history.jsonl")) || strings.Contains(text, filepath.Join(nativeClaude, "projects")) {
+			t.Fatalf("uninstall under CCMORPH_HOME named native ~/.claude history:\n%s", text)
+		}
+		uninstallRequireContains(t, text, filepath.Join(box, "claude", "history.jsonl"))
+		uninstallRequireContains(t, text, filepath.Join(box, "claude", "projects"))
+	})
 }

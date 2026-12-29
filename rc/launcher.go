@@ -52,7 +52,6 @@ func nativeRuntime(coreVersion string, stdout, stderr io.Writer) (*Runtime, erro
 	// entrypoints already run inside the core, including when invoked by link.
 	rt.CorePath = exe
 	rt.CoreVersion = coreVersion
-	rt.install.ResolvedCore = (InstallPaths{CorePath: exe}).ResolvedCore()
 	return rt, nil
 }
 

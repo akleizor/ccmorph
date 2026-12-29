@@ -24,7 +24,9 @@ external-module exception is `netroute` importing
 external Go dependency in `go.mod`. Callers name the leaf; `util` does not
 re-export it.
 
-- `util/paths`: file system layout, path predicates, atomic writes, file locks
+- `util/paths`: file system layout, root-env ownership (`AnchorRootEnv`,
+  `AnchorPath`, `ResolveReal`, `ProfileRootFromEnv`, `LibDirFromEnv`,
+  `ClaudeHomeSpelling`), path predicates, atomic writes, file locks
   (`FlockFile`, `FlockContext`, `OpenLockedFile`, `OpenLockedFileContext`), and
   POSIX shell quoting (`ShellQuote`).
 - `util/modelid`: model-id spellings: the tier words, the `[1m]` window
@@ -79,6 +81,7 @@ reach each other's copy. It must take those callers in the same change.
 - Go AST single-owner guards in `cmd/ccmorph-core/arch_guards_test.go`
   (`TestLivenessProbeSingleOwner`, `TestFlockSingleOwner`,
   `TestShellQuoteSingleOwner`, `TestClaudeHomeSingleOwner`,
+  `TestRootEnvVarsOwnedByPaths`,
   `TestSettingsFileNamesSingleOwner`, `TestWindowMarkerSingleOwner`) and
   `cmd/ccmorph-core/process_guards_test.go` (`TestTermSignalsSingleOwner`,
   `TestBoundedCmdSingleOwner`) prevent duplicate leaf rules outside their owning

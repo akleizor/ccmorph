@@ -2,7 +2,7 @@
 # Tab completion for ccmorph: the command names, then a profile name.
 # The command names are the ones `ccmorph help all` lists
 # (tests/completion_test.py keeps the two equal). Profile names are the .conf
-# files in the state directory, found as lib/ccmorph.sh finds it. Pure zsh, so
+# files in the state directory, following the same precedence as util/paths/paths.go. Pure zsh, so
 # a Tab starts no process.
 local -a commands=(run add list quota router serve use config inspect doctor models get set
   login mv rm hop sessions reload update uninstall profile help)

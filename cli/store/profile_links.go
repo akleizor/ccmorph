@@ -30,17 +30,10 @@ var historyShares = map[string]bool{"projects": true, "paste-cache": true}
 
 // resolved is zsh's :A: absolute, every link followed, a missing tail kept as spelled.
 func resolved(p string) string {
-	a, err := filepath.Abs(p)
-	if err != nil {
-		return p
-	}
-	if r, err := filepath.EvalSymlinks(a); err == nil {
+	if r, err := paths.ResolveReal(p); err == nil {
 		return r
 	}
-	if d := filepath.Dir(a); d != a {
-		return filepath.Join(resolved(d), filepath.Base(a))
-	}
-	return a
+	return p
 }
 
 // ensureSymlink creates link -> src, tolerating a concurrent launch that linked

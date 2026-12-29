@@ -141,7 +141,11 @@ func (g *uninstallGuard) collect() {
 	}
 	base = uninstallPhysicalAbs(base)
 	plugins := installJoin(g.claudeRoot, "plugins")
-	for _, x := range []string{g.home, g.claudeRoot, plugins, installJoin(g.home, ".claude.json")} {
+	protected := []string{g.home, g.claudeRoot, plugins, installJoin(g.home, ".claude.json")}
+	if native := paths.ClaudeHomeFor(g.home); native != g.claudeRoot {
+		protected = append(protected, native)
+	}
+	for _, x := range protected {
 		g.walk(base, x)
 	}
 	if g.holdsHome(g.pClaude) {

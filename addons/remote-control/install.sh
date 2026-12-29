@@ -14,11 +14,6 @@ BIN="$HOME/.local/bin"
 LABEL="com.ccmorph.rc-hosts"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/Library/Logs/ccmorph/rc-hosts.log"
-CCMORPH_HOME_TRIMMED="${CCMORPH_HOME:-}"
-while [[ "$CCMORPH_HOME_TRIMMED" == [[:space:]]* ]]; do CCMORPH_HOME_TRIMMED="${CCMORPH_HOME_TRIMMED#?}"; done
-while [[ "$CCMORPH_HOME_TRIMMED" == *[[:space:]] ]]; do CCMORPH_HOME_TRIMMED="${CCMORPH_HOME_TRIMMED%?}"; done
-STATE="${CCMORPH_STATE_DIR:-${CCMORPH_HOME_TRIMMED:+$CCMORPH_HOME_TRIMMED/config}}"
-STATE="${STATE:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}"
 DOMAIN="gui/$(id -u)"
 
 if [[ "${1:-}" == --uninstall ]]; then
@@ -30,6 +25,17 @@ if [[ "${1:-}" == --uninstall ]]; then
   print "removed $LABEL and its commands (rc-hosts and hosts' state are kept)"
   exit 0
 fi
+
+_trim() {
+  REPLY=$1
+  while [[ "$REPLY" == [[:space:]]* ]]; do REPLY="${REPLY#?}"; done
+  while [[ "$REPLY" == *[[:space:]] ]]; do REPLY="${REPLY%?}"; done
+}
+_trim "${CCMORPH_HOME:-}"; CCMORPH_HOME_TRIMMED=$REPLY
+_trim "${CCMORPH_STATE_DIR:-}"; CCMORPH_STATE_DIR_TRIMMED=$REPLY
+_trim "${XDG_CONFIG_HOME:-}"; XDG_CONFIG_HOME_TRIMMED=$REPLY
+STATE="${CCMORPH_STATE_DIR_TRIMMED:-${CCMORPH_HOME_TRIMMED:+$CCMORPH_HOME_TRIMMED/config}}"
+STATE="${STATE:-${XDG_CONFIG_HOME_TRIMMED:-$HOME/.config}/ccmorph}"
 
 mkdir -p "$BIN"
 for cmd in ccmorph-rc ccmorph-rc-hosts; do
@@ -83,7 +89,7 @@ if [[ -n "$CCMORPH_HOME_TRIMMED" ]]; then
   [[ "$HOME_ROOT" = /* ]] || HOME_ROOT="$PWD/$HOME_ROOT"
   ENV_ENTRIES+=$'\t\t<key>CCMORPH_HOME</key><string>'$(xml_escape "$HOME_ROOT")$'</string>\n'
 fi
-if [[ -n "${CCMORPH_STATE_DIR:-}" || -z "$CCMORPH_HOME_TRIMMED" ]]; then
+if [[ -n "$CCMORPH_STATE_DIR_TRIMMED" || -z "$CCMORPH_HOME_TRIMMED" ]]; then
   ENV_ENTRIES+=$'\t\t<key>CCMORPH_STATE_DIR</key><string>'$(xml_escape "$STATE")$'</string>\n'
 fi
 # ProcessType Interactive: launchd gives the supervisor no CPU/IO throttling

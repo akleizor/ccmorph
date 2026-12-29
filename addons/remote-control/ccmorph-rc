@@ -25,7 +25,15 @@ while :; do
     esac
 done
 
-lib_dir="${CCMORPH_LIB_DIR:-$(cd -L "$here/../.." && pwd -L)/lib}"
+lib_dir="${CCMORPH_LIB_DIR:-}"
+while :; do
+    case $lib_dir in
+        [[:space:]]*) lib_dir="${lib_dir#?}" ;;
+        *[[:space:]]) lib_dir="${lib_dir%?}" ;;
+        *) break ;;
+    esac
+done
+[ -n "$lib_dir" ] || lib_dir="$(cd -L "$here/../.." && pwd -L)/lib"
 core="$(dirname "$lib_dir")/libexec/ccmorph-core"
 if [ ! -x "$core" ]; then
     printf '%s: %s not found\n' 'ccmorph-rc' "$core" >&2
