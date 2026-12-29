@@ -39,7 +39,7 @@ func TestProbeBoundsOversizedResponses(t *testing.T) {
 	if got := postJSONContext(context.Background(), srv.URL+"/v1/messages", map[string]any{"model": "m"}, nil); got != nil {
 		t.Fatalf("postJSON oversized = %v, want nil", got)
 	}
-	if _, _, err := p.inventoryListing(context.Background(), srv.URL, "k", srv.Client()); err == nil || !strings.Contains(err.Error(), "exceeded 64 bytes") {
+	if _, _, err := inventoryListing(context.Background(), srv.URL, "k", srv.Client()); err == nil || !strings.Contains(err.Error(), "exceeded 64 bytes") {
 		t.Fatalf("inventoryListing oversized err = %v, want exceeded 64 bytes", err)
 	}
 	if dialect, note, status := p.dialectAuto(context.Background(), srv.URL, "k", "m"); dialect != "unusable" || status != 0 || !strings.Contains(note, "exceeded 64 bytes") {
@@ -59,7 +59,7 @@ func TestClassifyAndProbeRedactBaseURLUserinfo(t *testing.T) {
 	}
 	t.Cleanup(func() { probeClient = oldClient })
 
-	if _, _, err := defaultProber().inventoryListing(context.Background(), rawBase, "k", nil); err == nil {
+	if _, _, err := inventoryListing(context.Background(), rawBase, "k", nil); err == nil {
 		t.Fatal("expected inventoryListing transport error")
 	} else if strings.Contains(err.Error(), "top-pass") || strings.Contains(err.Error(), "alice") {
 		t.Fatalf("inventoryListing error leaked userinfo: %v", err)

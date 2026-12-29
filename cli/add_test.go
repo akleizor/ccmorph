@@ -208,34 +208,37 @@ const handoffForwardDeadline = 60 * time.Second
 func TestHandSignInSignalsReachTheChildNotTheParent(t *testing.T) {
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT} {
 		t.Run(sig.String(), func(t *testing.T) {
-			cmd := exec.Command("sleep", "300")
-			if err := cmd.Start(); err != nil {
+			sigs, stopSigs := armSignInSignals()
+			defer stopSigs()
+			cmd := exec.Command("/bin/sh", "-c", "printf x; exec sleep 300")
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
 				t.Fatal(err)
 			}
-			// Exactly one Wait for this child; its outcome waits on the
-			// channel, so every path below can take it without hanging.
 			gone := make(chan error, 1)
 			reaped := make(chan struct{})
 			go func() {
 				defer close(reaped)
-				gone <- cmd.Wait()
+				gone <- runWithForwardedSignals(cmd, sigs)
 			}()
-			// Whatever the outcome below, the child is ours to clear — and
-			// ours until the Wait returns, so a path that leaves early (the
-			// deadline, a failed Kill) kills it and joins that one waiter:
-			// the binary never exits ahead of the reap. On the green path
-			// the child died of the forward, the kill finds no process and
-			// the join has already happened.
-			t.Cleanup(func() {
-				_ = cmd.Process.Kill()
+			buf := make([]byte, 1)
+			if _, err := stdout.Read(buf); err != nil {
 				<-reaped
+				t.Fatalf("child did not become ready: %v", err)
+			}
+			// stdout.Read returned a byte written by the child, so cmd.Start has
+			// completed and cmd.Process is safely published.
+			t.Cleanup(func() {
+				select {
+				case <-reaped:
+				default:
+					_ = cmd.Process.Kill()
+					<-reaped
+				}
 			})
-			release := handSignInSignals(cmd.Process)
-			defer release()
 			if err := syscall.Kill(os.Getpid(), sig); err != nil {
 				t.Fatal(err)
 			}
-			var err error
 			select {
 			case err = <-gone:
 			case <-time.After(handoffForwardDeadline):

@@ -154,6 +154,9 @@ func prepareGatewayTarget(env []string, t agentproxy.Target, word string) (agent
 }
 
 // ClaudeAuthCmd isolates a Claude auth command from inherited backend credentials.
+// Non-interactive subcommands (everything except browser `login`, which owns the
+// foreground TTY) run in their own process group with group-kill cancellation
+// and a 1 s pipe WaitDelay so wedged helpers cannot outlive a timeout or signal.
 func ClaudeAuthCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "claude", append([]string{"auth"}, args...)...)
 	env := os.Environ()
@@ -161,6 +164,16 @@ func ClaudeAuthCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
 		env = envDrop(env, k)
 	}
 	cmd.Env = append(env, "CLAUDE_CONFIG_DIR="+dir)
+	if len(args) == 0 || args[0] != "login" {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return nil
+			}
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		cmd.WaitDelay = time.Second
+	}
 	return cmd
 }
 
@@ -173,7 +186,6 @@ func SubToken(dir string, read func(string) (string, string, error), auth func(c
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := auth(ctx, dir, "status")
-	cmd.WaitDelay = time.Second
 	_ = cmd.Run()
 	tok, _, err = read(dir)
 	return tok, err

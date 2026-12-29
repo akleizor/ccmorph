@@ -167,20 +167,7 @@ const bridgeStopGrace = 3 * time.Second
 // descendants that survived the first SIGTERM, so no helper outlives the
 // bridge as an orphan.
 func stopBridgeProcess(cmd *exec.Cmd, died <-chan struct{}) {
-	pgid := cmd.Process.Pid
-	_ = syscall.Kill(-pgid, syscall.SIGTERM)
-	select {
-	case <-died:
-	case <-time.After(bridgeStopGrace):
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		<-died
-	}
-	// The child is reaped (Wait closed died). Any member still answerable in
-	// the group is a surviving descendant; a vanished group answers ESRCH,
-	// and SIGKILL to one that is already exiting is harmless.
-	if proc.ProbeGroup(pgid) == proc.Alive {
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-	}
+	proc.StopGroup(cmd.Process.Pid, died, bridgeStopGrace)
 }
 
 func serveBridge(ctx context.Context, s *server, srv *http.Server) error {
@@ -204,7 +191,7 @@ func runBridge(port, internal int, provider string, args []string, watch func(in
 	if err != nil || len(key) == 0 {
 		return fmt.Errorf("missing bridge key")
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
 	defer stop()
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr

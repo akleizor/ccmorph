@@ -4,8 +4,16 @@ package proc
 
 import (
 	"math"
+	"os"
 	"syscall"
+	"time"
 )
+
+// TermSignals returns the four termination signals ccmorph catches so children
+// and temporary state are cleaned up on terminal close, Ctrl-C, SIGTERM, or Ctrl-\.
+func TermSignals() []os.Signal {
+	return []os.Signal{syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT}
+}
 
 // State is what kill(pid, 0) can tell about a pid.
 type State int
@@ -54,4 +62,52 @@ func probeErr(err error) State {
 	default:
 		return Unknown
 	}
+}
+
+// WaitGroupGone polls ProbeGroup(pgid) every 50 ms until the group is Gone or d
+// elapses. Invalid pgids report Gone immediately.
+func WaitGroupGone(pgid int, d time.Duration) bool {
+	if pgid <= 0 || pgid > math.MaxInt32 {
+		return true
+	}
+	for deadline := time.Now().Add(d); ; time.Sleep(50 * time.Millisecond) {
+		if ProbeGroup(pgid) == Gone {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+	}
+}
+
+// DrainGroup kills any surviving members of process group pgid once its leader
+// has been reaped, and waits up to d for the group to empty when d > 0. Checking
+// ProbeGroup first avoids signaling a recycled pid when the group is already gone.
+func DrainGroup(pgid int, d time.Duration) {
+	if ProbeGroup(pgid) == Gone {
+		return
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	if d > 0 {
+		WaitGroupGone(pgid, d)
+	}
+}
+
+// StopGroup tears down a Setpgid process group: SIGTERM the group, wait up to
+// grace on exited (closed after cmd.Wait reaps the leader), escalate to SIGKILL
+// if the leader ignores SIGTERM, then drain any surviving descendants for 1 s.
+func StopGroup(pgid int, exited <-chan struct{}, grace time.Duration) {
+	if pgid <= 0 || pgid > math.MaxInt32 {
+		return
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-exited:
+	case <-timer.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-exited
+	}
+	DrainGroup(pgid, time.Second)
 }

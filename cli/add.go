@@ -272,13 +272,10 @@ func (flow *addWizard) providerLogin(name, provider string) bool {
 		return true
 	}
 	fmt.Println(flow.env.colors.dim + providerSignInNotice(flow.env.dir, provider) + " — Ctrl-C to cancel." + flow.env.colors.reset)
-	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
-	defer signal.Stop(sigs)
-	select {
-	case <-sigs:
+	sigs, stopSigs := armSignInSignals()
+	defer stopSigs()
+	if signalPending(sigs) {
 		return false
-	default:
 	}
 	tmp, err := os.MkdirTemp(tmpDir(), fmt.Sprintf("ccmorph-login-%d-", os.Getuid()))
 	if err != nil {
@@ -324,19 +321,8 @@ func signalChild(cmd *exec.Cmd, sig syscall.Signal) {
 }
 
 func runWithForwardedSignals(cmd *exec.Cmd, sigs <-chan os.Signal) error {
-	if sigs == nil {
-		if err := cmd.Start(); err != nil {
-			return err
-		}
-		release := handSignInSignals(cmd.Process)
-		err := cmd.Wait()
-		release()
-		return err
-	}
-	select {
-	case <-sigs:
+	if signalPending(sigs) {
 		return context.Canceled
-	default:
 	}
 	if err := cmd.Start(); err != nil {
 		return err

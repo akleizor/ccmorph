@@ -4,8 +4,10 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"slices"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestProbeTellsTheThreeAnswersApart(t *testing.T) {
@@ -88,5 +90,55 @@ func TestProbeErrMapsSyscallErrors(t *testing.T) {
 		if got := probeErr(tc.err); got != tc.want {
 			t.Errorf("probeErr(%s) = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestTermSignalsReturnsFreshCopyOfFourSignals(t *testing.T) {
+	t.Parallel()
+	got := TermSignals()
+	want := []os.Signal{syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT}
+	if !slices.Equal(got, want) {
+		t.Fatalf("TermSignals() = %v, want %v", got, want)
+	}
+	got[0] = nil
+	if TermSignals()[0] != syscall.SIGHUP {
+		t.Fatal("mutating returned slice affected TermSignals()")
+	}
+}
+
+func TestStopGroupEscalatesAndDrainsDescendants(t *testing.T) {
+	t.Parallel()
+	// Invalid pgids are harmless no-ops.
+	if !WaitGroupGone(0, 10*time.Millisecond) || !WaitGroupGone(-1, 10*time.Millisecond) {
+		t.Fatal("WaitGroupGone should report Gone for invalid pgids")
+	}
+	StopGroup(0, nil, 10*time.Millisecond)
+	DrainGroup(0, 10*time.Millisecond)
+
+	// Stubborn leader traps SIGTERM and spawns a background sleeper in the same group.
+	cmd := exec.Command("/bin/sh", "-c", "trap '' TERM; sleep 60 & exec sleep 60")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pgid := cmd.Process.Pid
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
+	t.Cleanup(func() {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-exited
+	})
+
+	// Zero-duration WaitGroupGone reports false while the group is alive.
+	if WaitGroupGone(pgid, 0) {
+		t.Fatalf("WaitGroupGone(%d, 0) = true for live group", pgid)
+	}
+
+	StopGroup(pgid, exited, 100*time.Millisecond)
+	if got := ProbeGroup(pgid); got != Gone {
+		t.Fatalf("group %d still %v after StopGroup", pgid, got)
 	}
 }

@@ -1554,10 +1554,20 @@ func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
 		t.Fatalf("SubToken refresh=(%q,%v) authRan=%v", tok, err, authRan)
 	}
 
-	// ClaudeAuthCmd builds command with CLAUDE_CONFIG_DIR
+	// ClaudeAuthCmd builds command with CLAUDE_CONFIG_DIR and isolates non-interactive auth subcommands.
 	cmd := ClaudeAuthCmd(context.Background(), "/tmp/cfg", "status")
 	if !strings.Contains(strings.Join(cmd.Env, "\n"), "CLAUDE_CONFIG_DIR=/tmp/cfg") {
 		t.Fatalf("ClaudeAuthCmd missing CLAUDE_CONFIG_DIR: %v", cmd.Env)
+	}
+	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid || cmd.WaitDelay != time.Second || cmd.Cancel == nil {
+		t.Fatalf("non-interactive ClaudeAuthCmd should set Setpgid, WaitDelay, and group-kill Cancel")
+	}
+	if err := cmd.Cancel(); err != nil {
+		t.Fatalf("Cancel before Start should be nil-safe: %v", err)
+	}
+	loginCmd := ClaudeAuthCmd(context.Background(), "/tmp/cfg", "login")
+	if loginCmd.SysProcAttr != nil && loginCmd.SysProcAttr.Setpgid {
+		t.Fatal("interactive ClaudeAuthCmd(login) must keep foreground TTY process group")
 	}
 
 	// ResolveNonGatewayTarget error cases & provider bridge path

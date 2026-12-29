@@ -96,12 +96,7 @@ func NewEdge(e *Edge) *Edge {
 	return e
 }
 
-func (e *Edge) now() time.Time {
-	if e.Now != nil {
-		return e.Now()
-	}
-	return time.Now()
-}
+func (e *Edge) now() time.Time { return e.Now() }
 
 func (e *Edge) bridge() string { return filepath.Dir(e.Inference) }
 

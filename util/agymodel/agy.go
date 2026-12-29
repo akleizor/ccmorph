@@ -45,31 +45,17 @@ func AgyOutput(ctx context.Context, agy string, args ...string) ([]byte, error) 
 		return nil, err
 	}
 	pgid := cmd.Process.Pid
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-	}()
 	var err error
+	waitDone := make(chan struct{})
+	go func() {
+		err = cmd.Wait()
+		close(waitDone)
+	}()
 	select {
-	case err = <-waitDone:
+	case <-waitDone:
 	case <-ctx.Done():
-		_ = syscall.Kill(-pgid, syscall.SIGTERM)
-		select {
-		case err = <-waitDone:
-		case <-time.After(agyCmdTermGrace):
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
-			err = <-waitDone
-		}
-		if proc.ProbeGroup(pgid) != proc.Gone {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
-			deadline := time.Now().Add(time.Second)
-			for proc.ProbeGroup(pgid) != proc.Gone && time.Now().Before(deadline) {
-				time.Sleep(50 * time.Millisecond)
-			}
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
+		proc.StopGroup(pgid, waitDone, agyCmdTermGrace)
+		return nil, ctx.Err()
 	}
 	if err != nil {
 		var exitErr *exec.ExitError

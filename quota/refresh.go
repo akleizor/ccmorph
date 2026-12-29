@@ -49,7 +49,7 @@ var refreshAuthDir = func(parent context.Context, dir string) error {
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(parent, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	ctx, stop := signal.NotifyContext(parent, proc.TermSignals()...)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
 	defer cancel()
@@ -68,30 +68,18 @@ var refreshAuthDir = func(parent context.Context, dir string) error {
 		return err
 	}
 	pgid := cmd.Process.Pid
-	waitDone := make(chan error, 1)
-	go func() { waitDone <- cmd.Wait() }()
-	select {
-	case err := <-waitDone:
-		return err
-	case <-ctx.Done():
-	}
-	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	var waitErr error
+	waitDone := make(chan struct{})
+	go func() {
+		waitErr = cmd.Wait()
+		close(waitDone)
+	}()
 	select {
 	case <-waitDone:
-	case <-time.After(refreshTermGrace):
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		<-waitDone
+		return waitErr
+	case <-ctx.Done():
 	}
-	// The group outliving its reaped leader names descendants: kill the rest
-	// and let the group empty before the temp dir goes, so no grandchild reads
-	// or writes it after.
-	if proc.ProbeGroup(pgid) != proc.Gone {
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		deadline := time.Now().Add(time.Second)
-		for proc.ProbeGroup(pgid) != proc.Gone && time.Now().Before(deadline) {
-			time.Sleep(50 * time.Millisecond)
-		}
-	}
+	proc.StopGroup(pgid, waitDone, refreshTermGrace)
 	return ctx.Err()
 }
 

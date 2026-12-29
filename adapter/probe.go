@@ -150,7 +150,7 @@ func defaultProber() *prober {
 	p.post = p.postImpl
 	p.dialectAuto = p.dialectAutoImpl
 	p.dialectOf = p.dialectOfImpl
-	p.inventory = p.inventoryListing
+	p.inventory = inventoryListing
 	p.outputCap = p.outputCapImpl
 	p.reasons = p.reasonsImpl
 	p.recycles = p.recyclesImpl
@@ -312,21 +312,7 @@ func (e messageRefusal) Error() string {
 // fresh models from this listing pays for the GET once (#598). No
 // anthropic-version header: proxies rewrite non-claude ids into
 // claude-<junk>-<reversed-id> when they see it.
-func (p *prober) inventoryListing(ctx context.Context, base, key string, c *http.Client) ([]any, []string, error) {
-	return inventoryDirect(ctx, base, key, c)
-}
-
-// inventoryListing runs the default prober's listing fetch: the entry point
-// for callers without a prober of their own. A classification pass and any
-// test standing a gateway in the probe's place call the method on their
-// prober.
 func inventoryListing(ctx context.Context, base, key string, c *http.Client) ([]any, []string, error) {
-	return defaultProber().inventoryListing(ctx, base, key, c)
-}
-
-// inventoryDirect is the real listing fetch; a test stub may call it to wrap
-// the real reader without re-entering itself.
-func inventoryDirect(ctx context.Context, base, key string, c *http.Client) ([]any, []string, error) {
 	if c == nil {
 		c = probeClient()
 	}

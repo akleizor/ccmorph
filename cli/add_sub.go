@@ -9,16 +9,15 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
-	"time"
 
 	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/cli/store"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
-func (flow *addWizard) claudeAuth(dir string, args ...string) *exec.Cmd {
-	return gatewayd.ClaudeAuthCmd(context.Background(), dir, args...)
+func (flow *addWizard) claudeAuth(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	return gatewayd.ClaudeAuthCmd(ctx, dir, args...)
 }
 
 // claudeInstallStep is the one command that installs Claude Code where none
@@ -44,30 +43,14 @@ func (flow *addWizard) requireClaude(recovery string) bool {
 	return true
 }
 
-// handSignInSignals keeps SIGHUP, SIGTERM, SIGINT and SIGQUIT from killing this
-// process while a browser sign-in waits (GH-649, GH-837). Closing a terminal or
-// dropping SSH sends HUP and TERM to the whole foreground process group, Ctrl-C
-// sends INT, and Ctrl-\ sends QUIT; a parent that dies mid-wait never reaches
-// the rollback that makes an interrupted sign-in clean up the way a cancelled
-// one does. While the returned release is pending, those signals go on to the
-// sign-in child — the child owns the wait and a terminal sends it the signals
-// too — so the child exits, the caller's failure path runs, and Ctrl-C cancels
-// setup as the help promises instead of leaving a half-made profile and its
-// lock behind (GH-837).
-func handSignInSignals(child *os.Process) (release func()) {
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
-	go func() {
-		for s := range sigs {
-			if sig, ok := s.(syscall.Signal); ok {
-				_ = child.Signal(sig) // the child may already be gone
-			}
-		}
-	}()
-	return func() {
-		signal.Stop(sigs) // returns once no more signals can arrive
-		close(sigs)
-	}
+// armSignInSignals keeps SIGHUP, SIGTERM, SIGINT and SIGQUIT from killing this
+// process while a sign-in flow sets up its profile dir and waits on a child
+// (GH-649, GH-837). Forwarded through runWithForwardedSignals, the child exits
+// first so the caller's rollback cleans up any half-made profile or temp state.
+func armSignInSignals() (<-chan os.Signal, func()) {
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, proc.TermSignals()...)
+	return sigs, func() { signal.Stop(sigs) }
 }
 
 func signalPending(sigs <-chan os.Signal) bool {
@@ -85,16 +68,16 @@ func signalPending(sigs <-chan os.Signal) bool {
 func (flow *addWizard) subBrowserLogin(name string, sigs <-chan os.Signal) (string, bool) {
 	dir := filepath.Join(flow.env.profileDirs, name)
 	fmt.Println(flow.env.colors.dim + "Opening your browser to sign in — Ctrl-C to cancel." + flow.env.colors.reset)
-	login := flow.claudeAuth(dir, "login")
+	login := flow.claudeAuth(context.Background(), dir, "login")
 	login.Stdin, login.Stdout, login.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if runWithForwardedSignals(login, sigs) != nil {
 		flow.env.err("login failed")
 		return "", false
 	}
 	var out bytes.Buffer
-	status := flow.claudeAuth(dir, "status")
-	status.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	status.WaitDelay = 500 * time.Millisecond
+	statusCtx, cancelStatus := context.WithTimeout(context.Background(), authStatusDeadline)
+	defer cancelStatus()
+	status := flow.claudeAuth(statusCtx, dir, "status")
 	status.Stdout, status.Stderr = &out, &out
 	if runWithForwardedSignals(status, sigs) != nil {
 		flow.env.err("could not read authentication status")
@@ -125,9 +108,8 @@ func (flow *addWizard) addSub(name string) int {
 		// this flow, so it leaves nothing that needs the rollback below.
 		return 1
 	}
-	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
-	defer signal.Stop(sigs)
+	sigs, stopSigs := armSignInSignals()
+	defer stopSigs()
 	if signalPending(sigs) {
 		return 1
 	}
@@ -136,9 +118,9 @@ func (flow *addWizard) addSub(name string) int {
 		return 1
 	}
 	dir := filepath.Join(flow.env.profileDirs, name)
-	logout := flow.claudeAuth(dir, "logout")
-	logout.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	logout.WaitDelay = 500 * time.Millisecond
+	logoutCtx, cancelLogout := context.WithTimeout(context.Background(), authStatusDeadline)
+	defer cancelLogout()
+	logout := flow.claudeAuth(logoutCtx, dir, "logout")
 	if runWithForwardedSignals(logout, sigs) != nil {
 		flow.env.err("logout failed")
 		flow.rollback(name)
@@ -166,9 +148,8 @@ func (flow *addWizard) subLogin(name string, f map[string]string) int {
 	if !flow.requireClaude(claudeInstallStep + ", then run: ccmorph login " + name) {
 		return 1
 	}
-	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
-	defer signal.Stop(sigs)
+	sigs, stopSigs := armSignInSignals()
+	defer stopSigs()
 	if signalPending(sigs) {
 		return 1
 	}

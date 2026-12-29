@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -804,7 +805,7 @@ func TestClaudeAuthDropsEveryBackendKey(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "leak")
 	t.Setenv("CLAUDE_CODE_USE_BEDROCK", "leak")
 	t.Setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "leak")
-	env := l.adder().claudeAuth("/tmp/p", "status").Env
+	env := l.adder().claudeAuth(context.Background(), "/tmp/p", "status").Env
 	for _, e := range env {
 		if strings.HasSuffix(e, "=leak") {
 			t.Fatalf("auth status inherited %s", e)

@@ -334,25 +334,11 @@ func reapGroup(pgid int, cancelNano int64) {
 	if cancelNano > 0 {
 		grace = termGrace - time.Since(time.Unix(0, cancelNano))
 	}
-	if waitGroupGone(pgid, grace) {
+	if proc.WaitGroupGone(pgid, grace) {
 		return
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGKILL)
-	waitGroupGone(pgid, killConfirm)
-}
-
-func waitGroupGone(pgid int, d time.Duration) bool {
-	if pgid <= 0 {
-		return true
-	}
-	for deadline := time.Now().Add(d); ; time.Sleep(50 * time.Millisecond) {
-		if proc.ProbeGroup(pgid) == proc.Gone {
-			return true
-		}
-		if !time.Now().Before(deadline) {
-			return false
-		}
-	}
+	proc.WaitGroupGone(pgid, killConfirm)
 }
 
 func (c *acpClient) markDead(err error) {

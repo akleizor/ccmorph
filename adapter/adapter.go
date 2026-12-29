@@ -209,10 +209,11 @@ var runCommand = func(timeout time.Duration, cmd *exec.Cmd) (string, string, int
 	select {
 	case <-done:
 		// WaitDelay can release the output pipes before a descendant exits.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		pidstate.DrainGroup(cmd.Process.Pid, 0)
 	case <-timer.C:
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		<-done
+		pidstate.DrainGroup(cmd.Process.Pid, 0)
 		return stdout.String(), "timed out", -1
 	}
 	return stdout.String(), stderr.String(), cmd.ProcessState.ExitCode()
