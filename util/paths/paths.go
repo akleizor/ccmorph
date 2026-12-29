@@ -17,11 +17,40 @@ import (
 	"strings"
 )
 
-// StateDir is the XDG state root, where usage rows, receipts, prices and the
-// mask key live: $XDG_STATE_HOME/ccmorph, else ~/.local/state/ccmorph. It is
-// derived state (docs/ARCHITECTURE.md): deleting it loses no configuration,
-// no profile and no credential.
+// CcmorphHome is the single self-contained root directory selected by
+// $CCMORPH_HOME, or "" when unset. Setting CCMORPH_HOME redirects all three
+// ccmorph roots under one directory (config/, state/, claude/) so a sandboxed
+// or read-only $HOME never receives writes. A relative path resolves against
+// the current working directory once so symlinks and child processes stay
+// anchored.
+func CcmorphHome() string {
+	v := strings.TrimSpace(os.Getenv("CCMORPH_HOME"))
+	if v == "" {
+		return ""
+	}
+	if !filepath.IsAbs(v) {
+		if abs, err := filepath.Abs(v); err == nil {
+			return filepath.Clean(abs)
+		}
+	}
+	return filepath.Clean(v)
+}
+
+// CcmorphHomeSpelling is the raw trimmed $CCMORPH_HOME without lexical cleaning,
+// matching ProfileRootSpelling and StateDirSpelling so a `..` after a symlink
+// reaches physical leaf resolution intact.
+func CcmorphHomeSpelling() string {
+	return strings.TrimSpace(os.Getenv("CCMORPH_HOME"))
+}
+
+// StateDir is the derived-state root, where usage rows, receipts, prices and
+// the mask key live: $CCMORPH_HOME/state, else $XDG_STATE_HOME/ccmorph, else
+// ~/.local/state/ccmorph. It is derived state (docs/ARCHITECTURE.md): deleting
+// it loses no configuration, no profile and no credential.
 func StateDir() string {
+	if h := CcmorphHome(); h != "" {
+		return filepath.Join(h, "state")
+	}
 	if root := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); root != "" {
 		return filepath.Join(root, "ccmorph")
 	}
@@ -74,15 +103,20 @@ func Home() string {
 	return home
 }
 
-// ClaudeHome is Claude Code's own directory over Home, ~/.claude: the
-// canonical settings, the shared projects store and the profile links all
-// hang off it. Built on Home, never on a raw $HOME, so an unset HOME never
-// makes it relative to the cwd (#138).
-func ClaudeHome() string { return filepath.Join(Home(), ".claude") }
+// ClaudeHome is Claude Code's shared directory: $CCMORPH_HOME/claude when
+// CCMORPH_HOME is set, else ~/.claude over Home. Canonical settings, the
+// shared projects store and the profile links all hang off it. Built on Home,
+// never on a raw $HOME, so an unset HOME never makes it relative to the cwd (#138).
+func ClaudeHome() string {
+	if h := CcmorphHome(); h != "" {
+		return filepath.Join(h, "claude")
+	}
+	return filepath.Join(Home(), ".claude")
+}
 
 // ProfileRoot is where profiles and the registry live, the ladder every
-// builder of that root answers: $CCMORPH_STATE_DIR, else
-// $XDG_CONFIG_HOME/ccmorph, else ~/.config/ccmorph over Home — the ladder
+// builder of that root answers: $CCMORPH_STATE_DIR, else $CCMORPH_HOME/config,
+// else $XDG_CONFIG_HOME/ccmorph, else ~/.config/ccmorph over Home — the ladder
 // tests/harness/ccmorph.sh spells as
 // _CCMORPH_DIR="${CCMORPH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}".
 // The three Go
@@ -92,6 +126,9 @@ func ClaudeHome() string { return filepath.Join(Home(), ".claude") }
 func ProfileRoot() string {
 	if v := os.Getenv("CCMORPH_STATE_DIR"); v != "" {
 		return filepath.Clean(v)
+	}
+	if h := CcmorphHome(); h != "" {
+		return filepath.Join(h, "config")
 	}
 	if cfg := os.Getenv("XDG_CONFIG_HOME"); cfg != "" {
 		return filepath.Join(cfg, "ccmorph")
@@ -117,12 +154,15 @@ func InstallerSpelling(rel string) string {
 }
 
 // ProfileRootSpelling is the profile/state root as install.sh spells it:
-// "${CCMORPH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}", never
-// lexically cleaned so a `..` after a symlink reaches physical leaf resolution
-// intact.
+// $CCMORPH_STATE_DIR, else $CCMORPH_HOME/config, else
+// "${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph", never lexically cleaned so a
+// `..` after a symlink reaches physical leaf resolution intact.
 func ProfileRootSpelling() string {
 	if v := os.Getenv("CCMORPH_STATE_DIR"); v != "" {
 		return v
+	}
+	if h := CcmorphHomeSpelling(); h != "" {
+		return h + "/config"
 	}
 	if root := os.Getenv("XDG_CONFIG_HOME"); root != "" {
 		return root + "/ccmorph"
@@ -131,9 +171,13 @@ func ProfileRootSpelling() string {
 }
 
 // StateDirSpelling is the usage-receipts root as install.sh spells it:
-// "${XDG_STATE_HOME:-$HOME/.local/state}/ccmorph", never lexically cleaned so
-// trailing slashes and `symlink/..` segments reach physical leaf resolution.
+// $CCMORPH_HOME/state, else "${XDG_STATE_HOME:-$HOME/.local/state}/ccmorph",
+// never lexically cleaned so trailing slashes and `symlink/..` segments reach
+// physical leaf resolution.
 func StateDirSpelling() string {
+	if h := CcmorphHomeSpelling(); h != "" {
+		return h + "/state"
+	}
 	if root := os.Getenv("XDG_STATE_HOME"); root != "" {
 		return root + "/ccmorph"
 	}

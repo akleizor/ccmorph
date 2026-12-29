@@ -24,6 +24,9 @@ func acwString(v any) string {
 // loadObj is the provisioner's load(): a missing file is def, anything unreadable
 // or not a JSON object is an error.
 func loadObj(path string, def *ordjson.Obj) (*ordjson.Obj, error) {
+	if path == "" {
+		return def, nil
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -54,6 +57,20 @@ func atomicJSON(path string, data *ordjson.Obj) error {
 // fresh profile is provisioned from.
 func baseClaudeJSONs(home string) []string {
 	return []string{filepath.Join(home, ".claude.json"), filepath.Join(home, ".claude", ".claude.json")}
+}
+
+// provisionSeeds returns the app config path and .claude.json seed candidates.
+// Under CCMORPH_HOME, provisioning stays strictly inside paths.ClaudeHome() and
+// never reads $HOME (which may be unreadable or belong to another boundary).
+func provisionSeeds() (appCfg string, seeds []string) {
+	if paths.CcmorphHome() != "" {
+		return "", []string{filepath.Join(paths.ClaudeHome(), ".claude.json")}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = ""
+	}
+	return filepath.Join(home, "Library/Application Support/Claude/config.json"), baseClaudeJSONs(home)
 }
 
 // configEdit applies a profile's auth scoping to config.json's decoded content
@@ -98,14 +115,17 @@ func claudeJSONEdit(kind string, seeds []string, existing *ordjson.Obj) (*ordjso
 	fresh := existing == nil
 	data := existing
 	if fresh {
-		var err error
-		if data, err = loadObj(seeds[0], nil); err != nil {
-			return nil, false, err
-		}
-		if data == nil {
-			if data, err = loadObj(seeds[1], ordjson.New()); err != nil {
+		for _, seed := range seeds {
+			var err error
+			if data, err = loadObj(seed, nil); err != nil {
 				return nil, false, err
 			}
+			if data != nil {
+				break
+			}
+		}
+		if data == nil {
+			data = ordjson.New()
 		}
 	}
 	write := fresh
@@ -140,11 +160,7 @@ func provisionJSON(profiles, name, path string, write func() error) error {
 // — no marker, no retry loop (#938).
 func ProvisionOK(profiles, name, kind string) bool {
 	dir := filepath.Join(profiles, name)
-	home, err := os.UserHomeDir()
-	if err != nil {
-		home = ""
-	}
-	appCfg := filepath.Join(home, "Library/Application Support/Claude/config.json")
+	appCfg, seeds := provisionSeeds()
 	cfg := filepath.Join(dir, "config.json")
 	if paths.IsSymlink(cfg) {
 		return false
@@ -164,7 +180,7 @@ func ProvisionOK(profiles, name, kind string) bool {
 	if err != nil {
 		return false
 	}
-	if _, write, err := claudeJSONEdit(kind, baseClaudeJSONs(home), claudeExisting); err != nil || write {
+	if _, write, err := claudeJSONEdit(kind, seeds, claudeExisting); err != nil || write {
 		return false
 	}
 	return true
@@ -179,12 +195,7 @@ func ProvisionOK(profiles, name, kind string) bool {
 func provisionProfile(pdir, kind string) error {
 	pdir = filepath.Clean(pdir)
 	profiles, name := filepath.Dir(pdir), filepath.Base(pdir)
-	home, err := os.UserHomeDir()
-	if err != nil {
-		home = ""
-	}
-	appCfg := filepath.Join(home, "Library/Application Support/Claude/config.json")
-	seeds := baseClaudeJSONs(home)
+	appCfg, seeds := provisionSeeds()
 	if err := os.Chmod(pdir, 0o700); err != nil {
 		return err
 	}

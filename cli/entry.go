@@ -13,11 +13,63 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
+// extractHomeFlag peels a leading `--home <dir>` or `--home=<dir>` option off
+// args (before the verb, never touching arguments after a verb or `--`),
+// exports CCMORPH_HOME as an absolute path, and clears CCMORPH_STATE_DIR so the
+// explicit flag wins over an inherited profile-root override. When no flag is
+// given, a relative CCMORPH_HOME already in the environment is normalized to an
+// absolute path so child processes stay anchored if they change directory.
+func extractHomeFlag(args []string, errw io.Writer) ([]string, bool) {
+	if len(args) > 0 {
+		if args[0] == "--home" {
+			if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
+				fmt.Fprintln(errw, "ccmorph: --home requires a directory path")
+				return nil, false
+			}
+			home := strings.TrimSpace(args[1])
+			if !filepath.IsAbs(home) {
+				if abs, err := filepath.Abs(home); err == nil {
+					home = abs
+				}
+			}
+			os.Setenv("CCMORPH_HOME", filepath.Clean(home))
+			os.Unsetenv("CCMORPH_STATE_DIR")
+			return args[2:], true
+		}
+		if raw, ok := strings.CutPrefix(args[0], "--home="); ok {
+			home := strings.TrimSpace(raw)
+			if home == "" {
+				fmt.Fprintln(errw, "ccmorph: --home requires a directory path")
+				return nil, false
+			}
+			if !filepath.IsAbs(home) {
+				if abs, err := filepath.Abs(home); err == nil {
+					home = abs
+				}
+			}
+			os.Setenv("CCMORPH_HOME", filepath.Clean(home))
+			os.Unsetenv("CCMORPH_STATE_DIR")
+			return args[1:], true
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("CCMORPH_HOME")); raw != "" && !filepath.IsAbs(raw) {
+		if abs, err := filepath.Abs(raw); err == nil {
+			os.Setenv("CCMORPH_HOME", filepath.Clean(abs))
+		}
+	}
+	return args, true
+}
+
 // Entry is the `ccmorph` command: the core run under that name (bin/ccmorph is
 // a link to it). It finds the install's lib/ directory, applies the host's
 // local.sh, and runs the verb. No shell sits between the person and the core,
 // so the install needs no zsh at run time.
 func Entry(args []string, errw io.Writer) int {
+	var ok bool
+	args, ok = extractHomeFlag(args, errw)
+	if !ok {
+		return 2
+	}
 	lib, ok := entryLibDir(errw)
 	if !ok {
 		return 1
@@ -145,7 +197,7 @@ func parseLocal(path string, errw io.Writer) ([]localSet, bool) {
 		}
 		name, raw, ok := strings.Cut(s, "=")
 		val, valid := localValue(raw, lookup)
-		if !ok || !util.IsEnvName(name) || !valid || name == "CCMORPH_STATE_DIR" || name == "CCMORPH_LIB_DIR" {
+		if !ok || !util.IsEnvName(name) || !valid || name == "CCMORPH_HOME" || name == "CCMORPH_STATE_DIR" || name == "CCMORPH_LIB_DIR" {
 			fmt.Fprintf(errw, "ccmorph: %s:%d is not a NAME=value line ccmorph can apply\n", path, i+1)
 			bad = true
 			continue
