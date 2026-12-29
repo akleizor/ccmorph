@@ -77,11 +77,10 @@ func AtomicWrite(path string, data []byte, opts AtomicWriteOptions) error {
 	if path == "" {
 		return errors.New("rc: empty atomic write path")
 	}
-	parentLP, base, ok := splitLogicalFile(path)
+	parent, base, ok := splitLogicalFile(path)
 	if !ok {
 		return fmt.Errorf("rc: invalid atomic write path %q", path)
 	}
-	parent := parentLP.String()
 	mode := opts.Mode
 	if mode == 0 {
 		mode = PrivateFileMode

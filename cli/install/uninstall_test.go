@@ -180,8 +180,8 @@ func TestUninstallRemovesCommandAndKeepsUserData(t *testing.T) {
 		{"legacy libdir record", "work.conf", func(t *testing.T, f *uninstallFixture) string {
 			recorded := filepath.Join(f.base, "recorded", "ccmorph")
 			writeInstallFile(t, filepath.Join(recorded, "work.conf"), "type=sub\n", 0o600)
-			writeInstallFile(t, filepath.Join(f.base, "recorded", "libexec", "marker"), "x\n", 0o755)
-			writeInstallFile(t, filepath.Join(f.bin, ".ccmorph-libdir"), recorded+"/anything\n", 0o644)
+			writeInstallFile(t, filepath.Join(recorded, "libexec", "marker"), "x\n", 0o755)
+			writeInstallFile(t, filepath.Join(f.bin, ".ccmorph-libdir"), recorded+"/lib\n", 0o644)
 			return recorded
 		}},
 	} {
@@ -1339,6 +1339,33 @@ func TestUninstallGuardSeamFiltersCandidates(t *testing.T) {
 				uninstallGuardMkdir(t, nativeProjects, filepath.Join(box, "claude"))
 				uninstallGuardSymlink(t, nativeProjects, filepath.Join(box, "claude", "projects"))
 				return box, nativeProjects
+			}},
+			{"box claude root symlink to native ~/.claude", func(t *testing.T, f *uninstallFixture) (string, string) {
+				nativeClaude := filepath.Join(f.home, ".claude")
+				uninstallGuardMkdir(t, filepath.Join(nativeClaude, "projects"))
+				writeInstallFile(t, filepath.Join(nativeClaude, "history.jsonl"), "{}\n", 0o600)
+				box := filepath.Join(f.base, "box")
+				uninstallGuardMkdir(t, box)
+				uninstallGuardSymlink(t, nativeClaude, filepath.Join(box, "claude"))
+				return box, filepath.Join(box, "claude")
+			}},
+			{"native ~/.claude symlink to box claude root", func(t *testing.T, f *uninstallFixture) (string, string) {
+				box := filepath.Join(f.base, "box")
+				boxClaude := filepath.Join(box, "claude")
+				uninstallGuardMkdir(t, filepath.Join(boxClaude, "projects"))
+				writeInstallFile(t, filepath.Join(boxClaude, "history.jsonl"), "{}\n", 0o600)
+				if err := os.RemoveAll(filepath.Join(f.home, ".claude")); err != nil {
+					t.Fatal(err)
+				}
+				uninstallGuardSymlink(t, boxClaude, filepath.Join(f.home, ".claude"))
+				return box, boxClaude
+			}},
+			{"host config root outside CCMORPH_HOME stays off rm", func(t *testing.T, f *uninstallFixture) (string, string) {
+				box := filepath.Join(f.base, "box")
+				uninstallGuardMkdir(t, filepath.Join(box, "config"), filepath.Join(f.config, "libexec"))
+				writeInstallFile(t, filepath.Join(f.config, "real.conf"), "type=sub\n", 0o600)
+				writeInstallFile(t, filepath.Join(f.config, "libexec", "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o755)
+				return box, f.config
 			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

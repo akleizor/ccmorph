@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -229,15 +230,13 @@ type ProfileStamp struct {
 }
 
 // ProfileStamps returns the stat mtimes for sorted routes under stateRoot
-// (`<stateRoot>/<route>.conf`), preserving Python's logical path semantics and
-// missing-file tolerance.
+// (`<stateRoot>/<route>.conf`), tolerating missing files.
 func ProfileStamps(stateRoot string, routes []string) []ProfileStamp {
 	sorted := slices.Clone(routes)
 	slices.Sort(sorted)
-	root := newLogicalPath(stateRoot)
 	stamps := make([]ProfileStamp, len(sorted))
 	for i, r := range sorted {
-		fi, err := os.Stat(root.join(r + ".conf").String())
+		fi, err := os.Stat(filepath.Join(stateRoot, r+".conf"))
 		if err != nil {
 			continue
 		}

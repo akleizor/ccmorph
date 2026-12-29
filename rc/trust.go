@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"path/filepath"
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -34,7 +35,7 @@ func SeedTrust(accountDir, folder string) error {
 	if err != nil {
 		return err
 	}
-	cfg := newLogicalPath(accountDir).join(".claude.json").String()
+	cfg := filepath.Join(accountDir, ".claude.json")
 	top, mode, ok := readTrustConfig(cfg)
 	if !ok {
 		return nil

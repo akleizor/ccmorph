@@ -10,9 +10,9 @@
 #   bridge       managed provider bridge lifecycle & binary identity: sits above util
 #   daemonclient single-daemon Unix-socket client & lease wire types: sits above bridge, never util
 #   shim         generic Anthropic-compatible HTTP shim: imports nothing from util, quota, agentproxy, router, or gateway
-#   quota        plan/budget quota readers: imports shim, never agentproxy, router, or gateway
-#   agentproxy   optional subagent/edge proxy extension: imports shim and quota, never router or gateway
-#   router       optional subagent router extension: imports shim, quota, and agentproxy, never gateway
+#   quota        plan/budget quota readers: imports util, agymodel, bridge, and shim; never agentproxy, router, or gateway
+#   agentproxy   optional subagent/edge proxy extension: imports daemonclient, shim, and quota; never router or gateway
+#   router       optional subagent router extension: imports util, agymodel, shim, quota, and agentproxy; never gateway
 #   gateway      quirks, translator and adapter: particular gateway/backend logic; imports shim only from core
 #   rc           optional remote-control extension: imports leaves, domain, util, bridge, daemonclient and agentproxy; never cli or cmd
 #   cli          the command: composition of everything above

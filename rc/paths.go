@@ -28,10 +28,7 @@ type SymlinkLoopError struct{ Path string }
 func (e *SymlinkLoopError) Error() string { return "rc: too many levels of symbolic links: " + e.Path }
 func (e *SymlinkLoopError) Unwrap() error { return syscall.ELOOP }
 
-// logicalPath keeps ".." unresolved so "link/../state" follows link before
-// taking its parent; duplicate separators, "." and trailing separators drop.
-type logicalPath string
-
+// cleanLogical removes empty and dot components without resolving "..".
 func cleanLogical(p string) string {
 	root := ""
 	if strings.HasPrefix(p, "/") {
@@ -52,58 +49,27 @@ func cleanLogical(p string) string {
 	return root + strings.Join(parts, "/")
 }
 
-func newLogicalPath(p string) logicalPath { return logicalPath(cleanLogical(p)) }
-func (p logicalPath) String() string      { return string(p) }
-
-// parent returns the logical parent without resolving "..".
-func (p logicalPath) parent() logicalPath {
-	s := string(p)
-	if i := strings.LastIndexByte(s, '/'); i > 0 {
-		return logicalPath(s[:i])
-	} else if i == 0 {
-		return "/"
-	}
-	return "."
-}
-
-// join appends elems like pathlib's "/": an absolute elem replaces the path and
-// ".." stays unresolved.
-func (p logicalPath) join(elems ...string) logicalPath {
-	s := string(p)
-	for _, e := range elems {
-		if e == "" {
-			continue
-		}
-		if strings.HasPrefix(e, "/") || s == "" || s == "." {
-			s = e
-		} else if strings.HasSuffix(s, "/") {
-			s += e
-		} else {
-			s += "/" + e
-		}
-	}
-	return logicalPath(s)
-}
-
 // splitLogicalFile splits a non-directory file path into its logical parent
 // (preserving ".." before symlinks) and final file name.
-func splitLogicalFile(path string) (logicalPath, string, bool) {
+func splitLogicalFile(path string) (parent, base string, ok bool) {
 	if path == "" || strings.HasSuffix(path, "/") {
 		return "", "", false
 	}
 	s := cleanLogical(path)
 	i := strings.LastIndexByte(s, '/')
-	base := s[i+1:]
+	base = s[i+1:]
 	if base == "" || base == "." || base == ".." {
 		return "", "", false
 	}
-	parent := s[:i]
-	if i == 0 {
-		parent = "/"
-	} else if i < 0 {
+	switch {
+	case i < 0:
 		parent = "."
+	case i == 0:
+		parent = "/"
+	default:
+		parent = s[:i]
 	}
-	return logicalPath(parent), base, true
+	return parent, base, true
 }
 
 // ScriptDir returns the directory holding the RC script or executable named
@@ -131,27 +97,19 @@ func ScriptDir(executable string) (string, error) {
 	return "", &SymlinkLoopError{Path: p}
 }
 
-// InstallPaths holds the resolved logical core path of one RC installation:
-// CorePath keeps the invocation spelling (Homebrew opt, clone, ~/.local/bin
-// links) while ResolvedCore is the resolved core identity.
-type InstallPaths struct {
-	CorePath string
-}
-
-// ResolveInstall computes the RC logical install layout for executable.
+// ResolveCorePath computes the core executable path while preserving the
+// logical install spelling (such as Homebrew opt).
 // getenv is the per-invocation environment lookup; nil means os.Getenv.
-func ResolveInstall(executable string, getenv func(string) string) (InstallPaths, error) {
+func ResolveCorePath(executable string, getenv func(string) string) (string, error) {
 	here, err := ScriptDir(executable)
 	if err != nil {
-		return InstallPaths{}, err
+		return "", err
 	}
-	coreRoot := newLogicalPath(here).parent().parent()
+	coreRoot := filepath.Dir(filepath.Dir(here))
 	if raw := paths.LibDirFromEnv(getenv); raw != "" {
-		coreRoot = newLogicalPath(raw).parent()
+		coreRoot = filepath.Dir(raw)
 	}
-	return InstallPaths{
-		CorePath: coreRoot.join("libexec", "ccmorph-core").String(),
-	}, nil
+	return filepath.Join(coreRoot, "libexec", "ccmorph-core"), nil
 }
 
 // resolveLogicalPath mirrors Python's Path(p).resolve(strict=False) via
@@ -168,9 +126,9 @@ func resolveLogicalPath(p string) (string, error) {
 }
 
 // ResolvedCore returns the symlink-resolved path of the core executable, or
-// "" when CorePath cannot be resolved (for example, a missing core).
-func (p InstallPaths) ResolvedCore() string {
-	real, err := resolveLogicalPath(p.CorePath)
+// "" when corePath cannot be resolved (for example, a missing core).
+func ResolvedCore(corePath string) string {
+	real, err := resolveLogicalPath(corePath)
 	if err != nil || !paths.Exists(real) {
 		return ""
 	}
@@ -179,8 +137,8 @@ func (p InstallPaths) ResolvedCore() string {
 
 // CoreStamp returns the cache-invalidation stamp for the core executable:
 // resolved path, modification time and size; empty when it cannot be statted.
-func (p InstallPaths) CoreStamp() string {
-	real := p.ResolvedCore()
+func CoreStamp(corePath string) string {
+	real := ResolvedCore(corePath)
 	fi, err := os.Stat(real)
 	if real == "" || err != nil {
 		return ""
@@ -210,13 +168,12 @@ func ResolveState(getenv func(string) string) (StatePaths, error) {
 	if err != nil {
 		return StatePaths{}, err
 	}
-	rootPath := newLogicalPath(root)
-	bridge := rootPath.join("profiles", ".rc-bridge")
+	bridge := filepath.Join(root, "profiles", ".rc-bridge")
 	return StatePaths{
-		StateRoot: rootPath.String(),
-		Bridge:    bridge.String(),
-		Edges:     bridge.join("edges").String(),
-		Logs:      bridge.join("logs").String(),
-		Config:    rootPath.join("rc-hosts").String(),
+		StateRoot: root,
+		Bridge:    bridge,
+		Edges:     filepath.Join(bridge, "edges"),
+		Logs:      filepath.Join(bridge, "logs"),
+		Config:    filepath.Join(root, "rc-hosts"),
 	}, nil
 }

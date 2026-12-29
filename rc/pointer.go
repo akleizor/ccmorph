@@ -1,6 +1,7 @@
 package rc
 
 import (
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -23,15 +24,13 @@ func HostPointer(accountDir, folder string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return newLogicalPath(accountDir).
-		join("projects", sanitizePointerSlug(resolved), "bridge-pointer.json").
-		String(), nil
+	return filepath.Join(accountDir, "projects", sanitizePointerSlug(resolved), "bridge-pointer.json"), nil
 }
 
 // SavedHostPath returns the folder's saved registration record path:
 // <folder>/.claude/rc-host.json.
 func SavedHostPath(folder string) string {
-	return newLogicalPath(folder).join(".claude", "rc-host.json").String()
+	return filepath.Join(folder, ".claude", "rc-host.json")
 }
 
 // IsDirectSessionPin reports whether rcArgs explicitly pins a single Remote

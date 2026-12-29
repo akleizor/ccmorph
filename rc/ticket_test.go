@@ -93,8 +93,7 @@ func TestTicketSymlinkDotDotParentWritesInLockedDir(t *testing.T) {
 		t.Fatalf("Symlink: %v", err)
 	}
 
-	bridge := root + "/link/../state/profiles/.rc-bridge"
-	word := InferencePath(bridge)
+	word := root + "/link/../state/profiles/.rc-bridge/inference"
 
 	ticket, err := TakeTicket(ctx, word)
 	if err != nil || ticket != 1 {

@@ -48,7 +48,7 @@ func nativeRuntime(coreVersion string, stdout, stderr io.Writer) (*Runtime, erro
 	if err != nil {
 		return nil, err
 	}
-	// ResolveInstall's defaults are relative to the legacy add-on. Native
+	// ResolveCorePath's defaults are relative to the legacy add-on. Native
 	// entrypoints already run inside the core, including when invoked by link.
 	rt.CorePath = exe
 	rt.CoreVersion = coreVersion
@@ -110,7 +110,7 @@ func Main(argv []string, coreVersion string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "ccmorph-rc:", err)
 		return RefusalExitCode
 	}
-	code, err := (&launcherSession{rt: rt, env: NewEnvSession(rt), bridge: newLogicalPath(rt.EdgesRoot()).parent().String()}).run(ctx, args)
+	code, err := (&launcherSession{rt: rt, env: NewEnvSession(rt), bridge: filepath.Dir(rt.EdgesRoot())}).run(ctx, args)
 	if err != nil {
 		fmt.Fprintln(rt.Stderr, "ccmorph-rc:", err)
 		return RefusalExitCode
@@ -265,7 +265,7 @@ func (s *launcherSession) serveEdge(ctx context.Context, args LauncherArgs, over
 	}
 	defer proxy.stop()
 	port = edge.Port.Value
-	path := newLogicalPath(s.rt.EdgesRoot()).join(agentproxy.EdgeName(args.Route) + ".json").String()
+	path := filepath.Join(s.rt.EdgesRoot(), agentproxy.EdgeName(args.Route)+".json")
 	if err := WriteStateRecord(path, edge, AtomicWriteOptions{MkdirMode: PrivateDirMode, Guard: ctx.Err}); err != nil {
 		return err
 	}
@@ -457,7 +457,7 @@ func (s *launcherSession) configureProxyEnv(env map[string]string, args Launcher
 	env[agentproxy.EdgeEnvInference], env[agentproxy.EdgeEnvRouteProfile] = InferencePath(s.bridge), args.Route
 	delete(env, agentproxy.EdgeEnvLog)
 	if args.Debug {
-		env[agentproxy.EdgeEnvLog] = newLogicalPath(s.bridge).join("debug.log").String()
+		env[agentproxy.EdgeEnvLog] = filepath.Join(s.bridge, "debug.log")
 	}
 	return daemonMode
 }
@@ -519,15 +519,15 @@ func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, por
 	if err := os.MkdirAll(s.rt.LogRoot(), PrivateDirMode); err != nil {
 		return rec, nil, err
 	}
-	log, err := os.OpenFile(newLogicalPath(s.rt.LogRoot()).join("proxy-"+agentproxy.EdgeName(args.Route)+".log").String(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, PrivateFileMode)
+	log, err := os.OpenFile(filepath.Join(s.rt.LogRoot(), "proxy-"+agentproxy.EdgeName(args.Route)+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, PrivateFileMode)
 	if err != nil {
 		return rec, nil, err
 	}
 	defer log.Close()
-	caDir := newLogicalPath(s.bridge).join("edge-ca")
-	ca := caDir.join("ca.pem").String()
+	caDir := filepath.Join(s.bridge, "edge-ca")
+	ca := filepath.Join(caDir, "ca.pem")
 	daemonMode := s.configureProxyEnv(env, args, pid, started, upstream, keyPath, tiers, models)
-	cmd := exec.Command(core, "edge-proxy", "--listen", loopback(port), "--ca-dir", caDir.String())
+	cmd := exec.Command(core, "edge-proxy", "--listen", loopback(port), "--ca-dir", caDir)
 	cmd.Env, cmd.Stdout, cmd.Stderr = envMapToSlice(env), ready, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
@@ -594,7 +594,7 @@ func (s *launcherSession) sweepOrphans(ctx context.Context) error {
 
 func (s *launcherSession) sweepBridgeEntry(e os.DirEntry) {
 	name := e.Name()
-	path := newLogicalPath(s.bridge).join(name).String()
+	path := filepath.Join(s.bridge, name)
 	if strings.HasPrefix(name, "switch-") && strings.HasSuffix(name, ".tmp") && !e.IsDir() {
 		// Under SwitchLock no switch is mid-stage, so any switch-*.tmp is a crashed key orphan.
 		_ = os.Remove(path)
@@ -741,7 +741,7 @@ func (s *launcherSession) writeAccountTiers(ctx context.Context, account string)
 	if !ok {
 		tiers = map[string]string{}
 	}
-	return WriteStateRecord(newLogicalPath(s.bridge).join("account-tiers.json").String(),
+	return WriteStateRecord(filepath.Join(s.bridge, "account-tiers.json"),
 		accountTierRecord(tiers), AtomicWriteOptions{Guard: ctx.Err})
 }
 
@@ -850,7 +850,7 @@ func (s *launcherSession) overtaken(path, word string) error {
 }
 
 func (s *launcherSession) heldID(target string, owner int, started string) string {
-	held, err := ReadStateRecord[HeldRecord](newLogicalPath(s.bridge).join(fmt.Sprintf("held.%d.json", owner)).String())
+	held, err := ReadStateRecord[HeldRecord](filepath.Join(s.bridge, fmt.Sprintf("held.%d.json", owner)))
 	if err != nil || held.Edge.Value != owner || held.EdgeStarted.Value != started {
 		return ""
 	}
@@ -935,10 +935,10 @@ func (s *launcherSession) prepareHandoff(ctx context.Context, target, account st
 	if models == nil {
 		models = map[string]string{}
 	}
-	upPath := newLogicalPath(s.bridge).join("up-" + agentproxy.EdgeName(target) + ".json").String()
+	upPath := filepath.Join(s.bridge, "up-"+agentproxy.EdgeName(target)+".json")
 	core := ""
 	if p.BridgeCoreStamped {
-		core = (InstallPaths{CorePath: s.rt.CorePath}).CoreStamp()
+		core = CoreStamp(s.rt.CorePath)
 	}
 	if s.handoffCurrent(upPath, target, owner, started, core, tiers, tiersOK, models) {
 		return nil, nil, nil
@@ -977,7 +977,7 @@ func (s *launcherSession) prepareHandoff(ctx context.Context, target, account st
 }
 
 func (s *launcherSession) deliverHandoff(ctx context.Context, target string, hand HandoffRecord) error {
-	path := newLogicalPath(s.bridge).join("switch-" + target + ".json").String()
+	path := filepath.Join(s.bridge, "switch-"+target+".json")
 	if err := WriteHandoffRecord(path, hand, AtomicWriteOptions{Guard: ctx.Err}); err != nil {
 		return err
 	}

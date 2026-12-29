@@ -51,7 +51,7 @@ func newRuntime(executable string, stdout, stderr io.Writer, getenv func(string)
 	if now == nil {
 		now = time.Now
 	}
-	install, err := ResolveInstall(executable, getenv)
+	corePath, err := ResolveCorePath(executable, getenv)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +70,7 @@ func newRuntime(executable string, stdout, stderr io.Writer, getenv func(string)
 		Now:    now,
 		Getenv: getenv,
 
-		CorePath: install.CorePath,
+		CorePath: corePath,
 
 		StateRoot:  func() string { return stateRoot },
 		ConfigRoot: func() string { return configRoot },

@@ -97,7 +97,7 @@ func (m *managedRC) delay(now time.Time) {
 
 func (m *managedRC) spawn(core string, now time.Time) error {
 	m.started = now
-	if err := os.MkdirAll(newLogicalPath(m.log).parent().String(), PrivateDirMode); err != nil {
+	if err := os.MkdirAll(filepath.Dir(m.log), PrivateDirMode); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(m.log, os.O_CREATE|os.O_WRONLY|os.O_APPEND, PrivateFileMode)
@@ -160,12 +160,12 @@ type inferenceMove struct {
 }
 
 func newHostsSupervisor(rt *Runtime, config string) *hostsSupervisor {
-	s := &hostsSupervisor{rt: rt, bridge: newLogicalPath(rt.EdgesRoot()).parent().String(), edges: map[string]*managedRC{}, hosts: map[string]*managedRC{}}
+	s := &hostsSupervisor{rt: rt, bridge: filepath.Dir(rt.EdgesRoot()), edges: map[string]*managedRC{}, hosts: map[string]*managedRC{}}
 	env := NewEnvSession(rt)
 	env.Log = func(msg string) { s.logf("%s", msg) }
 	s.reload = NewConfigReloader(config, rt.StateRoot(), env, s.logf)
 	s.reload.Now = rt.Now
-	if b, err := ReadRecordBytes(newLogicalPath(s.bridge).join("inference-wanted").String(), MaxRecordBytes); err == nil {
+	if b, err := ReadRecordBytes(filepath.Join(s.bridge, "inference-wanted"), MaxRecordBytes); err == nil {
 		s.applied = Some(strings.TrimSpace(string(b)))
 		// Compare the first config load with the last handled request so an
 		// inference= removal while stopped goes through the normal edit path.
@@ -253,7 +253,7 @@ func (s *hostsSupervisor) desiredEdge(route string) *managedRC {
 	for _, tier := range slices.Sorted(maps.Keys(s.snapshot.Tiers[route])) {
 		args = append(args, "--tier", tier+"="+s.snapshot.Tiers[route][tier])
 	}
-	stamp, err := MtimeOf(newLogicalPath(s.rt.StateRoot()).join(route + ".conf").String())
+	stamp, err := MtimeOf(filepath.Join(s.rt.StateRoot(), route+".conf"))
 	_, failed := s.reload.failed[route]
 	if cur := s.edges[route]; cur != nil && (err != nil || failed) {
 		// Do not replace a live edge on the strength of an unread profile edit.
@@ -261,7 +261,7 @@ func (s *hostsSupervisor) desiredEdge(route string) *managedRC {
 	}
 	return &managedRC{
 		args:  args,
-		log:   newLogicalPath(s.rt.LogRoot()).join("edge-" + agentproxy.EdgeName(route) + ".log").String(),
+		log:   filepath.Join(s.rt.LogRoot(), "edge-"+agentproxy.EdgeName(route)+".log"),
 		stamp: stamp,
 	}
 }
@@ -284,7 +284,7 @@ func (s *hostsSupervisor) reconcileHosts(now time.Time, edgeWant map[string]*man
 		hostWant[folder] = &managedRC{
 			args:   args,
 			folder: folder,
-			log:    newLogicalPath(s.rt.LogRoot()).join("host-" + agentproxy.EdgeName(folder) + ".log").String(),
+			log:    filepath.Join(s.rt.LogRoot(), "host-"+agentproxy.EdgeName(folder)+".log"),
 		}
 	}
 	s.reconcile(now, s.hosts, hostWant)
@@ -357,7 +357,7 @@ func (s *hostsSupervisor) adopt(now time.Time, m *managedRC, route string, edge 
 	for k, v := range s.snapshot.Tiers[route] {
 		expected[k] = modelid.TrimWindowMarker(v)
 	}
-	if !maps.Equal(expected, edge.Tiers.Value) || !maps.Equal(s.snapshot.ModelMaps[route], edge.ModelMap.Value) || edge.CA.Value != newLogicalPath(s.bridge).join("edge-ca", "ca.pem").String() {
+	if !maps.Equal(expected, edge.Tiers.Value) || !maps.Equal(s.snapshot.ModelMaps[route], edge.ModelMap.Value) || edge.CA.Value != filepath.Join(s.bridge, "edge-ca", "ca.pem") {
 		m.signal(syscall.SIGTERM)
 		m.stopAt = now.Add(hostGrace)
 	}
@@ -424,8 +424,8 @@ func (s *hostsSupervisor) applyInferenceTarget(word string, ready map[string]Edg
 
 func (s *hostsSupervisor) inferenceWords(shared string) []string {
 	words := []string{shared}
-	sessions := newLogicalPath(s.bridge).join("sessions")
-	entries, err := os.ReadDir(sessions.String())
+	sessions := filepath.Join(s.bridge, "sessions")
+	entries, err := os.ReadDir(sessions)
 	if err != nil {
 		return words
 	}
@@ -433,7 +433,7 @@ func (s *hostsSupervisor) inferenceWords(shared string) []string {
 		if entry.IsDir() || ValidateSessionID(entry.Name()) != nil {
 			continue
 		}
-		if word := ReadInference(sessions.join(entry.Name()).String()); word != "" {
+		if word := ReadInference(filepath.Join(sessions, entry.Name())); word != "" {
 			words = append(words, word)
 		}
 	}
@@ -522,7 +522,7 @@ func (s *hostsSupervisor) startInferenceMove(now time.Time, target, rehand strin
 	if rehand != "" {
 		args = append(args, "--rehand")
 	}
-	m := &managedRC{args: args, log: newLogicalPath(s.rt.LogRoot()).join("switch.log").String()}
+	m := &managedRC{args: args, log: filepath.Join(s.rt.LogRoot(), "switch.log")}
 	if err := m.spawn(s.rt.CorePath, now); err != nil {
 		s.move.fail(now, rehand)
 		s.logf("start inference switch: %v", err)
@@ -535,7 +535,7 @@ func (s *hostsSupervisor) recordAsk(target string) {
 	if target != s.asked && !(target == wordRoute && s.asked == "") {
 		return
 	}
-	if err := WriteInference(s.asked, newLogicalPath(s.bridge).join("inference-wanted").String()); err != nil {
+	if err := WriteInference(s.asked, filepath.Join(s.bridge, "inference-wanted")); err != nil {
 		s.logf("record inference: %v", err)
 		return
 	}
@@ -543,7 +543,7 @@ func (s *hostsSupervisor) recordAsk(target string) {
 }
 
 func (s *hostsSupervisor) hostedPath() string {
-	return newLogicalPath(s.bridge).join("hosted.json").String()
+	return filepath.Join(s.bridge, "hosted.json")
 }
 
 func (s *hostsSupervisor) hostedRecord() HostedRecord {
@@ -582,7 +582,7 @@ func (s *hostsSupervisor) sweepLogs(now time.Time) {
 	}
 	entries, _ := os.ReadDir(s.rt.LogRoot())
 	for _, entry := range entries {
-		path := newLogicalPath(s.rt.LogRoot()).join(entry.Name()).String()
+		path := filepath.Join(s.rt.LogRoot(), entry.Name())
 		if keep[path] {
 			continue
 		}

@@ -90,15 +90,16 @@ func resolveUninstallContext(opts installArgs) (*uninstallContext, error) {
 	if native := paths.ClaudeHomeFor(home); native != claudeRoot {
 		nativeClaudeResolved = uninstallPhysicalAbs(native)
 	}
-	return &uninstallContext{
+	ctx := &uninstallContext{
 		opts: opts, home: home, homeResolved: homeResolved, claudeRoot: claudeRoot,
 		claudeResolved:       claudeResolved,
 		nativeClaudeResolved: nativeClaudeResolved,
 		pluginsResolved:      uninstallPhysicalAbs(installJoin(claudeRoot, "plugins")),
 		configRoot:           configRoot, configResolved: configResolved, binRoot: binRoot,
 		stateRoot: stateRoot, stateResolved: stateResolved, usageRoot: paths.StateDirSpelling(),
-		redirected: stateResolved != configResolved,
-	}, nil
+	}
+	ctx.redirected = !ctx.hostConfigOutsideSandbox() && stateResolved != configResolved
+	return ctx, nil
 }
 
 // uninstallConfigFallback finds the install root through the command symlink or
@@ -127,19 +128,39 @@ func uninstallConfigFallback(binRoot string) string {
 		return ""
 	}
 	candidate := installPathDir(line)
-	if !paths.IsDir(installJoin(candidate, "../libexec")) {
+	if !paths.IsDir(installJoin(candidate, "libexec")) {
 		return ""
 	}
 	return candidate
 }
 
+func (ctx *uninstallContext) hostConfigOutsideSandbox() bool {
+	box := paths.CcmorphHomeSpelling()
+	if box == "" {
+		return false
+	}
+	boxResolved := uninstallPhysicalAbs(box)
+	return ctx.configResolved != boxResolved && !strings.HasPrefix(ctx.configResolved, boxResolved+"/")
+}
+
+func (ctx *uninstallContext) claudeAliasesNative() bool {
+	return ctx.claudeRoot != paths.ClaudeHomeFor(ctx.home) &&
+		(ctx.claudeResolved == ctx.nativeClaudeResolved || paths.SameFile(ctx.claudeResolved, ctx.nativeClaudeResolved))
+}
+
 func uninstallRepairPlugins(ctx *uninstallContext) {
-	if !installCanExecute(installJoin(installJoin(ctx.configRoot, "libexec"), "ccmorph-core")) {
+	hasCore := installCanExecute(installJoin(installJoin(ctx.configRoot, "libexec"), "ccmorph-core")) ||
+		installCanExecute(installJoin(installJoin(ctx.stateRoot, "libexec"), "ccmorph-core"))
+	if !hasCore {
 		return
 	}
 	claudeAnchored := paths.AnchorPath(ctx.claudeRoot)
+	roots := []string{ctx.stateRoot, ctx.stateResolved}
+	if !ctx.hostConfigOutsideSandbox() {
+		roots = append(roots, ctx.configRoot, ctx.configResolved)
+	}
 	seen := map[string]bool{}
-	for _, root := range []string{ctx.stateRoot, ctx.configRoot, ctx.stateResolved, ctx.configResolved} {
+	for _, root := range roots {
 		home := installJoin(root, "profiles")
 		if !seen[home] {
 			seen[home] = true
@@ -149,8 +170,12 @@ func uninstallRepairPlugins(ctx *uninstallContext) {
 }
 
 func discoverUninstall(ctx *uninstallContext) *uninstallPlan {
+	planConfigRoot := ctx.configRoot
+	if ctx.hostConfigOutsideSandbox() {
+		planConfigRoot = ctx.stateRoot
+	}
 	plan := &uninstallPlan{
-		Home: ctx.home, ClaudeRoot: ctx.claudeRoot, ConfigRoot: ctx.configRoot,
+		Home: ctx.home, ClaudeRoot: ctx.claudeRoot, ConfigRoot: planConfigRoot,
 		StateRootResolved: ctx.stateResolved, Redirected: ctx.redirected,
 	}
 	plan.ProfileConfs = uninstallConfFiles(ctx.stateRoot)
@@ -161,9 +186,13 @@ func discoverUninstall(ctx *uninstallContext) *uninstallPlan {
 	}
 	collector := &uninstallCollector{ctx: ctx}
 	plan.Named = collector.unlinked(ctx.stateRoot)
-	plan.CodeDir = collector.unlinked(ctx.configRoot)
-	if !ctx.redirected {
-		plan.Named = plan.CodeDir
+	if ctx.hostConfigOutsideSandbox() {
+		plan.CodeDir = plan.Named
+	} else {
+		plan.CodeDir = collector.unlinked(ctx.configRoot)
+		if !ctx.redirected {
+			plan.Named = plan.CodeDir
+		}
 	}
 	plan.Rm = []string{plan.Named}
 	if ctx.redirected && paths.IsDir(ctx.configRoot) {
@@ -175,14 +204,16 @@ func discoverUninstall(ctx *uninstallContext) *uninstallPlan {
 		plan.StateNamed = collector.unlinked(ctx.usageRoot)
 		plan.Rm = append(plan.Rm, plan.StateNamed)
 	}
-	for _, name := range []string{"history.jsonl", "projects", "paste-cache"} {
-		store := installJoin(ctx.claudeRoot, name)
-		if !paths.Exists(store) && !paths.IsSymlink(store) {
-			continue
+	if !ctx.claudeAliasesNative() {
+		for _, name := range []string{"history.jsonl", "projects", "paste-cache"} {
+			store := installJoin(ctx.claudeRoot, name)
+			if !paths.Exists(store) && !paths.IsSymlink(store) {
+				continue
+			}
+			named := collector.historyNamed(name, store)
+			plan.preserve.History = append(plan.preserve.History, named)
+			plan.Rm = append(plan.Rm, named)
 		}
-		named := collector.historyNamed(name, store)
-		plan.preserve.History = append(plan.preserve.History, named)
-		plan.Rm = append(plan.Rm, named)
 	}
 	plan.preserve.Links, plan.preserve.Unread = collector.links, collector.unread
 	if installOSIsDarwin(ctx.opts.osName) {
@@ -324,7 +355,7 @@ func (c *uninstallCollector) historyNamed(name, store string) string {
 }
 
 func uninstallHistoryOK(target, name string, ctx *uninstallContext) bool {
-	if target == "/" || installPathBase(target) != name {
+	if ctx.claudeAliasesNative() || target == "/" || installPathBase(target) != name {
 		return false
 	}
 	if name == "history.jsonl" {

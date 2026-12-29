@@ -24,7 +24,15 @@ func wordPaths(path string) (lockPath, seqPath string, err error) {
 	if !ok {
 		return "", "", fmt.Errorf("rc: invalid inference path %q", path)
 	}
-	return parent.join("." + base + ".lock").String(), parent.join("." + base + ".seq").String(), nil
+	// Append without filepath.Join so the OS follows symlinks before "..".
+	prefix := parent + "/." + base
+	switch parent {
+	case "/":
+		prefix = "/." + base
+	case ".":
+		prefix = "." + base
+	}
+	return prefix + ".lock", prefix + ".seq", nil
 }
 
 func openFlock(ctx context.Context, lockPath string) (*os.File, error) {
@@ -32,7 +40,7 @@ func openFlock(ctx context.Context, lockPath string) (*os.File, error) {
 	if !ok {
 		return nil, fmt.Errorf("rc: invalid lock path %q", lockPath)
 	}
-	if err := os.MkdirAll(parent.String(), PrivateDirMode); err != nil {
+	if err := os.MkdirAll(parent, PrivateDirMode); err != nil {
 		return nil, err
 	}
 	return paths.OpenLockedFileContext(ctx, lockPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, syscall.LOCK_EX)

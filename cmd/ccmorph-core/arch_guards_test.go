@@ -1182,28 +1182,19 @@ func projectFrontmatterJoin(file string, call *ast.CallExpr, stack []ast.Node, i
 	return false
 }
 
-// The saved host record lives under the named project's logical folder, not
-// the user's Claude home. Match the actual call, not every join in pointer.go.
+// The saved host record lives under the named project's folder, not the user's
+// Claude home. Match the actual call, not every join in pointer.go.
 func projectSavedHostJoin(file string, call *ast.CallExpr, stack []ast.Node, info *types.Info) bool {
-	if file != "rc/pointer.go" || len(call.Args) != 2 || guardString(call.Args[0], info) != ".claude" || guardString(call.Args[1], info) != "rc-host.json" {
+	if file != "rc/pointer.go" || len(call.Args) != 3 || guardMember(guardIdent(call.Fun), info, "path/filepath") != "Join" {
 		return false
 	}
-	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
-	if !ok || info.Selections[sel] == nil || sel.Sel.Name != "join" {
-		return false
-	}
-	base, ok := ast.Unparen(sel.X).(*ast.CallExpr)
-	if !ok || len(base.Args) != 1 {
-		return false
-	}
-	ctor := calleeFunc(base, info)
-	if ctor == nil || ctor.Pkg() == nil || ctor.Pkg() != info.Selections[sel].Obj().Pkg() || ctor.Name() != "newLogicalPath" {
+	if guardString(call.Args[1], info) != ".claude" || guardString(call.Args[2], info) != "rc-host.json" {
 		return false
 	}
 	for _, node := range stack {
 		if fn, ok := node.(*ast.FuncDecl); ok && fn.Name.Name == "SavedHostPath" && fn.Recv == nil {
 			params := info.Defs[fn.Name].(*types.Func).Signature().Params()
-			id, ok := ast.Unparen(base.Args[0]).(*ast.Ident)
+			id, ok := ast.Unparen(call.Args[0]).(*ast.Ident)
 			return ok && params.Len() == 1 && info.Uses[id] == params.At(0)
 		}
 	}
@@ -3569,49 +3560,6 @@ var rootEnvVarNames = map[string]bool{
 	"XDG_CONFIG_HOME": true, "XDG_STATE_HOME": true,
 }
 
-func isBasicKind(t types.Type, kind types.BasicKind) bool {
-	b, ok := t.Underlying().(*types.Basic)
-	return ok && b.Kind() == kind
-}
-
-func isEnvReaderFunc(call *ast.CallExpr, info *types.Info) bool {
-	if id := guardIdent(call.Fun); id != nil {
-		if fn, ok := info.Uses[id].(*types.Func); ok && fn.Pkg() != nil && !strings.Contains(fn.Pkg().Path(), ".") {
-			return false
-		}
-	}
-	funType := info.TypeOf(call.Fun)
-	if funType == nil {
-		return false
-	}
-	sig, ok := funType.Underlying().(*types.Signature)
-	if !ok || sig.Params().Len() != 1 || !isBasicKind(sig.Params().At(0).Type(), types.String) {
-		return false
-	}
-	res := sig.Results()
-	if res.Len() == 1 {
-		return isBasicKind(res.At(0).Type(), types.String)
-	}
-	return res.Len() == 2 && isBasicKind(res.At(0).Type(), types.String) && isBasicKind(res.At(1).Type(), types.Bool)
-}
-
-func isRootEnvMapRead(n ast.Node, stack []ast.Node, info *types.Info) bool {
-	idx, ok := n.(*ast.IndexExpr)
-	if !ok || !rootEnvVarNames[guardString(idx.Index, info)] {
-		return false
-	}
-	m, ok := info.TypeOf(idx.X).Underlying().(*types.Map)
-	if !ok || !isBasicKind(m.Key(), types.String) || !isBasicKind(m.Elem(), types.String) {
-		return false
-	}
-	if len(stack) > 0 {
-		if assign, ok := stack[len(stack)-1].(*ast.AssignStmt); ok && slices.Contains(assign.Lhs, ast.Expr(idx)) {
-			return false
-		}
-	}
-	return true
-}
-
 func mentionsRootEnvVar(s string) bool {
 	hit := false
 	os.Expand(s, func(name string) string {
@@ -3623,34 +3571,55 @@ func mentionsRootEnvVar(s string) bool {
 	return hit
 }
 
+func rootEnvPrefix(s string) bool {
+	for name := range rootEnvVarNames {
+		if strings.HasPrefix(s, name+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+func allowedRootEnvLiteral(file string, lit *ast.BasicLit, stack []ast.Node, info *types.Info) bool {
+	if len(stack) == 0 {
+		return false
+	}
+	parent := stack[len(stack)-1]
+	if call, ok := parent.(*ast.CallExpr); ok {
+		if len(call.Args) > 0 && call.Args[0] == lit {
+			m := guardMember(guardIdent(call.Fun), info, "os")
+			return m == "Setenv" || m == "Unsetenv"
+		}
+		if file == "cli/install/install.go" && len(call.Args) == 2 && call.Args[1] == lit {
+			return guardMember(guardIdent(call.Fun), info, "strings") == "HasPrefix" && rootEnvPrefix(guardString(lit, info))
+		}
+		return false
+	}
+	if bin, ok := parent.(*ast.BinaryExpr); ok {
+		if bin.Op == token.ADD && bin.X == lit {
+			return rootEnvPrefix(guardString(lit, info))
+		}
+		if bin.Op == token.EQL && (file == "util/localsh.go" || file == "cli/sessions.go") {
+			return rootEnvVarNames[guardString(lit, info)]
+		}
+	}
+	return false
+}
+
 func scanRawRootEnvReads(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 	if pkg.Path() == "github.com/akleizor/ccmorph/util/paths" {
 		return nil
 	}
 	return scanGuardNodes(fset, files, "", func(n ast.Node, stack []ast.Node) bool {
-		if isRootEnvMapRead(n, stack, info) {
-			return true
-		}
-		call, ok := n.(*ast.CallExpr)
-		if !ok || len(call.Args) == 0 {
+		lit, ok := n.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
 			return false
 		}
-		val := guardString(call.Args[0], info)
-		if val == "" {
+		val := guardString(lit, info)
+		if !rootEnvVarNames[val] && !rootEnvPrefix(val) && !mentionsRootEnvVar(val) {
 			return false
 		}
-		id := guardIdent(call.Fun)
-		osMember := guardMember(id, info, "os")
-		if osMember == "ExpandEnv" || osMember == "Expand" {
-			return mentionsRootEnvVar(val)
-		}
-		if !rootEnvVarNames[val] {
-			return false
-		}
-		if osMember == "Getenv" || osMember == "LookupEnv" || guardMember(id, info, "syscall") == "Getenv" {
-			return true
-		}
-		return isEnvReaderFunc(call, info)
+		return !allowedRootEnvLiteral(fset.PositionFor(lit.Pos(), false).Filename, lit, stack, info)
 	})
 }
 
@@ -3661,24 +3630,23 @@ func TestRootEnvVarsOwnedByPaths(t *testing.T) {
 import (
 	"os"
 	"strings"
-	"syscall"
 )
 const homeKey = "CCMORPH_HOME"
-type holder struct{ getenv func(string) string }
-func bad(get func(string) string, lookup func(string) (string, bool), h holder, env map[string]string) {
-	_ = os.Getenv(homeKey)
-	_, _ = os.LookupEnv("XDG_CONFIG_HOME")
-	_, _ = syscall.Getenv("XDG_STATE_HOME")
-	_ = get("CCMORPH_STATE_DIR")
-	_, _ = lookup("CCMORPH_HOME")
-	_ = h.getenv("CCMORPH_LIB_DIR")
+func bad(lookup func(string) (string, error), env map[string]string) {
+	k := "CCMORPH_STATE_DIR"
+	_ = os.Getenv(k)
+	for _, n := range []string{"XDG_CONFIG_HOME"} { _ = os.Getenv(n) }
+	_, _ = lookup("XDG_STATE_HOME")
+	_ = env["CCMORPH_LIB_DIR"]
+	for _, kv := range os.Environ() { _ = strings.TrimPrefix(kv, "CCMORPH_HOME=") }
 	_ = os.ExpandEnv("$CCMORPH_HOME/config")
-	_ = os.Expand("${CCMORPH_STATE_DIR}/x", os.Getenv)
-	_ = env["CCMORPH_HOME"]
-	_ = strings.TrimSpace("CCMORPH_HOME")
+	_ = os.Setenv("CCMORPH_HOME", "/ok")
+	_ = os.Unsetenv("CCMORPH_STATE_DIR")
+	_ = []string{"CCMORPH_STATE_DIR=" + "/ok"}
+	_ = "Set CCMORPH_LIB_DIR to install lib/"
 	_ = os.ExpandEnv("$CCMORPH_HOMEPAGE")
 	_ = os.ExpandEnv("$$CCMORPH_HOME")
 	_ = os.Getenv("OTHER_VAR")
 }
-`, scanRawRootEnvReads, 10, 11, 12, 13, 14, 15, 16, 17, 18)
+`, scanRawRootEnvReads, 6, 8, 10, 11, 12, 13, 14)
 }

@@ -19,6 +19,7 @@ type uninstallGuard struct {
 	trees                                           []string
 	dep                                             map[string]bool
 	unbounded, unboundedVia                         string
+	exemptHistory                                   bool
 }
 
 func guardUninstallPlan(plan *uninstallPlan) {
@@ -38,14 +39,16 @@ func newUninstallGuard(plan *uninstallPlan) *uninstallGuard {
 	if nativeClaude != claudeRoot {
 		pNativeClaude = uninstallPhysicalAbs(nativeClaude)
 	}
+	distinct := pNativeClaude != pClaude && !paths.SameFile(pNativeClaude, pClaude)
 	trees := []string{pClaude}
-	if pNativeClaude != pClaude && !paths.SameFile(pNativeClaude, pClaude) {
+	if distinct {
 		trees = append(trees, pNativeClaude)
 	}
 	return &uninstallGuard{
 		home: plan.Home, claudeRoot: claudeRoot,
 		pHome: uninstallPhysicalAbs(plan.Home), pClaude: pClaude, pNativeClaude: pNativeClaude,
 		trees: trees, dep: make(map[string]bool),
+		exemptHistory: claudeRoot == nativeClaude || distinct,
 	}
 }
 
@@ -99,7 +102,7 @@ func (g *uninstallGuard) inTree(a string) bool {
 			return true
 		}
 		if strings.HasPrefix(a, t+"/") {
-			if t == g.pClaude && uninstallHistoryTop(a, t) {
+			if g.exemptHistory && t == g.pClaude && uninstallHistoryTop(a, t) {
 				continue
 			}
 			return true
@@ -111,7 +114,7 @@ func (g *uninstallGuard) inTree(a string) bool {
 			if !paths.SameFile(a, t) {
 				continue
 			}
-			if t == g.pClaude && b != "" && uninstallHistoryStoreName(installPathBase(b)) {
+			if g.exemptHistory && t == g.pClaude && b != "" && uninstallHistoryStoreName(installPathBase(b)) {
 				continue
 			}
 			return true
@@ -129,7 +132,7 @@ func (g *uninstallGuard) linksIn(t string) []string {
 		if err != nil {
 			return nil
 		}
-		if t == g.pClaude && installPathDir(path) == t && uninstallHistoryStoreName(d.Name()) {
+		if g.exemptHistory && t == g.pClaude && installPathDir(path) == t && uninstallHistoryStoreName(d.Name()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}

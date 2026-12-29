@@ -789,6 +789,16 @@ env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" CCMORPH_STAT
 (( rc == 0 )) && grep -qxF "  rm -rf $state $cfg" "$d/coreless-out" \
   && ok "state-dir uninstall: coreless install.sh finds installed core ignoring CCMORPH_STATE_DIR" \
   || { fail "state-dir uninstall: coreless install.sh rc=$rc"; cat "$d/coreless-out"; }
+# Under CCMORPH_HOME with the command link already removed, coreless install.sh
+# still finds the host's installed core under XDG_CONFIG_HOME / ~/.config/ccmorph
+# and leaves the host config root off the sandbox rm.
+box="$d/sandbox-home"
+mkdir -p "$box/config"
+env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" CCMORPH_HOME="$box" \
+  sh "$d/coreless/install.sh" --uninstall >"$d/box-out" 2>&1; rc=$?
+(( rc == 0 )) && grep -qxF "  rm -rf $box/config" "$d/box-out" \
+  && ok "state-dir uninstall: coreless install.sh finds installed core under CCMORPH_HOME and leaves host config off rm" \
+  || { fail "state-dir uninstall: coreless install.sh under CCMORPH_HOME rc=$rc"; cat "$d/box-out"; }
 
 # --- 5c. the redirect came AFTER the profiles: the code dir holds them too (#165)
 # A later CCMORPH_STATE_DIR moves nothing (docs: Where state lives), so at

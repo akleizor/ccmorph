@@ -13,21 +13,30 @@ import (
 )
 
 func TestInferencePathPreservesSymlinkDotDot(t *testing.T) {
-	bridge := "/tmp/root/link/../state/profiles/.rc-bridge"
-	if got, want := InferencePath(bridge), bridge+"/inference"; got != want {
+	root := canonicalPath(t, t.TempDir())
+	child := filepath.Join(root, "actual", "child")
+	if err := os.MkdirAll(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(child, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	bridge := root + "/link/../state/profiles/.rc-bridge"
+	resolved := filepath.Join(root, "actual", "state", "profiles", ".rc-bridge")
+	if got, want := InferencePath(bridge), resolved+"/inference"; got != want {
 		t.Fatalf("InferencePath = %q, want %q", got, want)
 	}
 	sess, err := SessionInferencePath(bridge, "cse_01ABC-xyz")
 	if err != nil {
 		t.Fatalf("SessionInferencePath valid: %v", err)
 	}
-	if want := bridge + "/sessions/cse_01ABC-xyz"; sess != want {
+	if want := resolved + "/sessions/cse_01ABC-xyz"; sess != want {
 		t.Fatalf("SessionInferencePath = %q, want %q", sess, want)
 	}
 	if _, err := SessionInferencePath(bridge, "../escape"); err == nil {
 		t.Fatal("SessionInferencePath accepted traversal session id")
 	}
-	if got, want := SwitchLockPath(bridge), bridge+"/.switch.lock"; got != want {
+	if got, want := SwitchLockPath(bridge), resolved+"/.switch.lock"; got != want {
 		t.Fatalf("SwitchLockPath = %q, want %q", got, want)
 	}
 }
