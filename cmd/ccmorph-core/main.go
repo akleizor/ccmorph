@@ -112,6 +112,7 @@ func dispatchMain(argv []string, out, errw io.Writer, cmds map[string]func([]str
 			panic(r)
 		}
 	}()
+	paths.AnchorRootEnv()
 	// The public commands are links to this binary.
 	if len(argv) > 0 {
 		switch filepath.Base(argv[0]) {

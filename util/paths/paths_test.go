@@ -290,12 +290,18 @@ func TestAnchorRootEnv(t *testing.T) {
 	}
 	t.Setenv("CCMORPH_HOME", " rel-home/../anchored-home ")
 	t.Setenv("CCMORPH_STATE_DIR", "rel-state")
+	t.Setenv("XDG_CONFIG_HOME", "rel-xdg-cfg")
+	t.Setenv("XDG_STATE_HOME", "rel-xdg-state")
 	AnchorRootEnv()
-	if got, want := os.Getenv("CCMORPH_HOME"), filepath.Join(cwd, "anchored-home"); got != want {
-		t.Fatalf("CCMORPH_HOME = %q, want %q", got, want)
-	}
-	if got, want := os.Getenv("CCMORPH_STATE_DIR"), filepath.Join(cwd, "rel-state"); got != want {
-		t.Fatalf("CCMORPH_STATE_DIR = %q, want %q", got, want)
+	for name, want := range map[string]string{
+		"CCMORPH_HOME":      filepath.Join(cwd, "anchored-home"),
+		"CCMORPH_STATE_DIR": filepath.Join(cwd, "rel-state"),
+		"XDG_CONFIG_HOME":   filepath.Join(cwd, "rel-xdg-cfg"),
+		"XDG_STATE_HOME":    filepath.Join(cwd, "rel-xdg-state"),
+	} {
+		if got := os.Getenv(name); got != want {
+			t.Fatalf("%s = %q, want %q", name, got, want)
+		}
 	}
 	t.Setenv("CCMORPH_HOME", "   ")
 	t.Setenv("CCMORPH_STATE_DIR", "")

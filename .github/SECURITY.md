@@ -69,7 +69,7 @@ credential has ever been tracked in this repository.
   translator through the environment or a `600` file, never as an argument, so
   they do not appear in `ps` output.
 - **Secret prompts do not echo.** `ccmorph add` reads keys and tokens with
-  `read -rs`, so they do not reach your terminal or your shell history.
+  terminal echo turned off, so they do not reach your terminal or your shell history.
 - **Per-credential isolation.** A profile holding a credential gets its own
   translator instance. A shared instance would let one profile spend another's
   credential, because the translator's inbound key list is instance-wide.

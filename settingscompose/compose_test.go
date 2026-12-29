@@ -920,3 +920,27 @@ func TestMaterializeGateStripsLaunchOwnedProxyVars(t *testing.T) {
 		}
 	}
 }
+
+func TestBackupCreatesPrivateDirAndFile(t *testing.T) {
+	dir := t.TempDir()
+	backup(dir, []byte(`{"env":{"SECRET":"val"}}`))
+	folder := filepath.Join(dir, backupsDir)
+	fi, err := os.Stat(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("backup dir mode = %04o, want 0700", perm)
+	}
+	files, err := filepath.Glob(filepath.Join(folder, "settings.*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("backups = %v, err = %v", files, err)
+	}
+	bfi, err := os.Stat(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := bfi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("backup file mode = %04o, want 0600", perm)
+	}
+}

@@ -43,11 +43,12 @@ func CcmorphHomeSpelling() string {
 	return strings.TrimSpace(os.Getenv("CCMORPH_HOME"))
 }
 
-// AnchorRootEnv resolves relative CCMORPH_HOME and CCMORPH_STATE_DIR values in
-// the process environment to cleaned absolute paths once so child processes
-// launched in another working directory still reach the same state root.
+// AnchorRootEnv resolves relative CCMORPH_HOME, CCMORPH_STATE_DIR,
+// XDG_CONFIG_HOME, and XDG_STATE_HOME values in the process environment to
+// cleaned absolute paths once so child processes launched in another working
+// directory still reach the same roots.
 func AnchorRootEnv() {
-	for _, name := range []string{"CCMORPH_HOME", "CCMORPH_STATE_DIR"} {
+	for _, name := range []string{"CCMORPH_HOME", "CCMORPH_STATE_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME"} {
 		if raw := strings.TrimSpace(os.Getenv(name)); raw != "" && !filepath.IsAbs(raw) {
 			if abs, err := filepath.Abs(raw); err == nil {
 				os.Setenv(name, filepath.Clean(abs))

@@ -84,7 +84,7 @@ func encode(doc *obj) []byte {
 }
 
 func writeBytes(path string, data []byte) {
-	require(paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".settings.", Data: data, Mode: 0o600, Mkdir: 0o777}))
+	require(paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".settings.", Data: data, Mode: 0o600, Mkdir: 0o700}))
 }
 
 func promote(profileDir string) {
@@ -138,12 +138,11 @@ func isProjectedLine(v value) bool {
 
 func backup(profileDir string, content []byte) {
 	folder := join(profileDir, backupsDir)
-	require(os.MkdirAll(folder, 0o777))
+	require(os.MkdirAll(folder, 0o700))
 	now := time.Now()
 	stamp := now.Format("20060102T150405") + fmt.Sprintf(".%06d", now.UnixNano()%1_000_000)
 	target := join(folder, "settings."+stamp+".json")
-	require(os.WriteFile(target, content, 0o666))
-	require(os.Chmod(target, 0o600))
+	require(paths.AtomicWrite(paths.WriteIn{Path: target, Temp: ".settings.", Data: content, Mode: 0o600}))
 	old, _ := filepath.Glob(join(paths.GlobQuote(folder), "settings.*.json"))
 	sort.Strings(old)
 	if len(old) > keepBackups {
@@ -155,7 +154,7 @@ func backup(profileDir string, content []byte) {
 
 func locked(profileDir string, fn func()) {
 	path := join(profileDir, lockFile)
-	require(os.MkdirAll(filepath.Dir(path), 0o777))
+	require(os.MkdirAll(filepath.Dir(path), 0o700))
 	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
 		require(&fs.PathError{Op: "open", Path: path, Err: err})

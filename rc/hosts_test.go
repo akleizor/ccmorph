@@ -719,6 +719,7 @@ func TestHostsMainAnchorsRelativeRootsAcrossFolderDir(t *testing.T) {
 	}{
 		{"relative CCMORPH_HOME", "CCMORPH_HOME", "rel-home", "config"},
 		{"relative CCMORPH_STATE_DIR", "CCMORPH_STATE_DIR", "rel-state", ""},
+		{"relative XDG_CONFIG_HOME", "XDG_CONFIG_HOME", "rel-xdg", "ccmorph"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			origWD, err := os.Getwd()
@@ -738,6 +739,7 @@ func TestHostsMainAnchorsRelativeRootsAcrossFolderDir(t *testing.T) {
 
 			t.Setenv("CCMORPH_HOME", "")
 			t.Setenv("CCMORPH_STATE_DIR", "")
+			t.Setenv("XDG_CONFIG_HOME", "")
 			t.Setenv(tc.envKey, tc.rel)
 
 			var out bytes.Buffer
