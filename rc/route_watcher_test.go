@@ -146,6 +146,12 @@ func maybeRunFakeRouteCore() {
 func TestMain(m *testing.M) {
 	maybeRunRouteExecOwner()
 	maybeRunFakeRouteCore()
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+		if gorace != "" {
+			gorace += " "
+		}
+		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
+	}
 	os.Exit(m.Run())
 }
 

@@ -1,6 +1,9 @@
 package cli
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // cutIDs prefers a balanced head/tail cut, then cuts around distinguishing
 // characters. Widen only when no distinct forms fit (#385).
@@ -44,9 +47,31 @@ func cutIDs(ids []string, width int) ([]string, int) {
 	}
 	// Include whole IDs when locating each ID's distinguishing characters.
 	own := ownPlaces(runes)
-	cutRunes, cutOwn := make([][]rune, len(cut)), make([][]int, len(cut))
+	// Deduplicate identical over-width IDs so repeated rows do not multiply
+	// pair work (#385).
+	var uniqIdx []int
+	uniqPos := map[string]int{}
+	cutToUniq := make([]int, len(cut))
 	for k, i := range cut {
-		cutRunes[k], cutOwn[k] = runes[i], own[i]
+		if u, ok := uniqPos[out[i]]; ok {
+			cutToUniq[k] = u
+			continue
+		}
+		u := len(uniqIdx)
+		uniqPos[out[i]] = u
+		uniqIdx = append(uniqIdx, i)
+		cutToUniq[k] = u
+	}
+	cutRunes, cutOwn := make([][]rune, len(uniqIdx)), make([][]int, len(uniqIdx))
+	for u, i := range uniqIdx {
+		cutRunes[u], cutOwn[u] = runes[i], own[i]
+	}
+	expand := func(uForms []string) []string {
+		forms := make([]string, len(cut))
+		for k, u := range cutToUniq {
+			forms[k] = uForms[u]
+		}
+		return forms
 	}
 	keep := width - 1 // cells the head and the tail take beside the "…"
 	headTail := func(r []rune, own []int, hc, tc int) (string, bool) {
@@ -68,7 +93,7 @@ func cutIDs(ids []string, width int) ([]string, int) {
 		// the heads nearest an even split, in cells.
 		heads := []int{}
 		first := 0
-		for _, i := range cut {
+		for _, i := range uniqIdx {
 			reach := 0
 			for j := range ids {
 				// A copy of this id is no other id: counting it would put the
@@ -86,25 +111,30 @@ func cutIDs(ids []string, width int) ([]string, int) {
 			heads = append(heads, h)
 		}
 		for _, hc := range heads {
-			forms := make([]string, len(cut))
+			uForms := make([]string, len(uniqIdx))
 			ok := true
 			for k, r := range cutRunes {
-				forms[k], ok = headTail(r, cutOwn[k], hc, keep-hc)
+				uForms[k], ok = headTail(r, cutOwn[k], hc, keep-hc)
 				if !ok {
 					break
 				}
 			}
-			if ok && parts(forms, width) {
-				return set(forms, width)
+			if ok {
+				if forms := expand(uForms); parts(forms, width) {
+					return set(forms, width)
+				}
 			}
 		}
 	}
-	diffs, diffsW := cutAtDifferences(cutRunes, cutOwn, width)
+	uDiffs, diffsW := cutAtDifferences(cutRunes, cutOwn, width)
+	diffs := expand(uDiffs)
 	if diffsW <= width && parts(diffs, diffsW) {
 		return set(diffs, diffsW)
 	}
-	if forms := cutOneEach(cutRunes, cutOwn, width); forms != nil && parts(forms, width) {
-		return set(forms, width)
+	if uForms := cutOneEach(cutRunes, cutOwn, width); uForms != nil {
+		if forms := expand(uForms); parts(forms, width) {
+			return set(forms, width)
+		}
 	}
 	if parts(diffs, diffsW) {
 		return set(diffs, diffsW)
@@ -205,23 +235,22 @@ func markedID(runes []rune, keep func(int) bool) string {
 // sides on ties). Repeated rows do not vote twice for the same ID.
 func ownPlaces(ids [][]rune) [][]int {
 	own := make([][]int, len(ids))
-	add := func(i, at int) {
-		for _, p := range own[i] {
-			if p == at {
-				return
-			}
-		}
-		own[i] = append(own[i], at)
-	}
 	// distinct is each id once: a gateway can list one model on many rows, and
 	// a row repeated is not another id to outvote the distinct ones (#385).
 	distinct := make([][]rune, 0, len(ids))
-	seen := map[string]bool{}
-	for _, r := range ids {
-		if k := string(r); !seen[k] {
-			seen[k] = true
+	distinctStr := make([]string, 0, len(ids))
+	seen := map[string]int{}
+	rowToDistinct := make([]int, len(ids))
+	for i, r := range ids {
+		k := string(r)
+		idx, ok := seen[k]
+		if !ok {
+			idx = len(distinct)
+			seen[k] = idx
 			distinct = append(distinct, r)
+			distinctStr = append(distinctStr, k)
 		}
+		rowToDistinct[i] = idx
 	}
 	// holding is how many distinct ids read as r up to its place at, from the
 	// start or the end, and hold r's character there: how many begin with
@@ -236,20 +265,26 @@ func ownPlaces(ids [][]rune) [][]int {
 			return n
 		}
 		n := 0
-		for _, o := range distinct {
-			if fromEnd && strings.HasSuffix(string(o), key) || !fromEnd && strings.HasPrefix(string(o), key) {
+		for _, o := range distinctStr {
+			if fromEnd && strings.HasSuffix(o, key) || !fromEnd && strings.HasPrefix(o, key) {
 				n++
 			}
 		}
 		seen[key] = n
 		return n
 	}
-	for a := range ids {
-		for b := a + 1; b < len(ids); b++ {
-			ra, rb := ids[a], ids[b]
-			if string(ra) == string(rb) {
-				continue
+	distinctOwn := make([][]int, len(distinct))
+	addDistinct := func(i, at int) {
+		for _, p := range distinctOwn[i] {
+			if p == at {
+				return
 			}
+		}
+		distinctOwn[i] = append(distinctOwn[i], at)
+	}
+	for a := range distinct {
+		for b := a + 1; b < len(distinct); b++ {
+			ra, rb := distinct[a], distinct[b]
 			p := commonPrefix(ra, rb)
 			atA, atB, fromEnd := p, p, false
 			if atA >= len(ra) || atA >= len(rb) {
@@ -261,12 +296,15 @@ func ownPlaces(ids [][]rune) [][]int {
 			}
 			na, nb := holding(ra, atA, fromEnd), holding(rb, atB, fromEnd)
 			if na <= nb {
-				add(a, atA)
+				addDistinct(a, atA)
 			}
 			if nb <= na {
-				add(b, atB)
+				addDistinct(b, atB)
 			}
 		}
+	}
+	for i := range ids {
+		own[i] = distinctOwn[rowToDistinct[i]]
 	}
 	return own
 }
@@ -285,12 +323,16 @@ func cutAtDifferences(ids [][]rune, own [][]int, width int) ([]string, int) {
 	ids = edged
 	type pair struct{ a, b, p, s int }
 	var pairs []pair
+	adj := make([][]pair, len(ids))
 	longest := 0
 	for a := range ids {
 		longest = max(longest, len(ids[a]))
 		for b := a + 1; b < len(ids); b++ {
 			if string(ids[a]) != string(ids[b]) {
-				pairs = append(pairs, pair{a, b, commonPrefix(ids[a], ids[b]), commonSuffix(ids[a], ids[b])})
+				pr := pair{a, b, commonPrefix(ids[a], ids[b]), commonSuffix(ids[a], ids[b])}
+				pairs = append(pairs, pr)
+				adj[a] = append(adj[a], pr)
+				adj[b] = append(adj[b], pr)
 			}
 		}
 	}
@@ -311,10 +353,7 @@ func cutAtDifferences(ids [][]rune, own [][]int, width int) ([]string, int) {
 			ahead, behind := len(r)-2-back[i], front[i]+1
 			mark(0, h-1, 0, ahead)
 			mark(len(r)-t, len(r)-1, behind, len(r)-1)
-			for _, pr := range pairs {
-				if pr.a != i && pr.b != i {
-					continue
-				}
+			for _, pr := range adj[i] {
 				if pr.p <= front[i] {
 					mark(pr.p-lead, pr.p+c-lead, 0, ahead)
 				}
@@ -340,32 +379,44 @@ func cutAtDifferences(ids [][]rune, own [][]int, width int) ([]string, int) {
 		return w
 	}
 	// A pair parts from the start when its place p is up to x, else from the
-	// end. Of every x, the one whose bare places are narrowest is taken, the
-	// deepest x first; the deepest parts every pair from the start, and
-	// always fits.
+	// end. Only x = longest-1 and x = pr.p-1 change which side each pair takes,
+	// so evaluating those thresholds in descending order gives the exact same
+	// deepest-first minimum without scanning unchanged x values.
 	var front, back []int
 	least := -1
-	for x := longest - 1; x >= 0; x-- {
-		f, b := make([]int, len(ids)), make([]int, len(ids))
-		for i := range ids {
-			f[i], b[i] = -1, -1
-		}
+	if longest > 0 {
+		xs := []int{longest - 1}
+		seenX := map[int]bool{longest - 1: true}
 		for _, pr := range pairs {
-			if pr.p <= x {
-				f[pr.a], f[pr.b] = max(f[pr.a], pr.p), max(f[pr.b], pr.p)
-			} else {
-				b[pr.a], b[pr.b] = max(b[pr.a], pr.s), max(b[pr.b], pr.s)
+			if x := pr.p - 1; x >= 0 && x < longest-1 && !seenX[x] {
+				seenX[x] = true
+				xs = append(xs, x)
 			}
 		}
-		ok := true
-		for i, r := range ids {
-			ok = ok && f[i]+b[i]+2 <= len(r)
-		}
-		if !ok {
-			continue
-		}
-		if w := widest(draw(f, b, 0, 0, 0)); least < 0 || w < least {
-			front, back, least = f, b, w
+		slices.Sort(xs)
+		slices.Reverse(xs)
+		for _, x := range xs {
+			f, b := make([]int, len(ids)), make([]int, len(ids))
+			for i := range ids {
+				f[i], b[i] = -1, -1
+			}
+			for _, pr := range pairs {
+				if pr.p <= x {
+					f[pr.a], f[pr.b] = max(f[pr.a], pr.p), max(f[pr.b], pr.p)
+				} else {
+					b[pr.a], b[pr.b] = max(b[pr.a], pr.s), max(b[pr.b], pr.s)
+				}
+			}
+			ok := true
+			for i, r := range ids {
+				ok = ok && f[i]+b[i]+2 <= len(r)
+			}
+			if !ok {
+				continue
+			}
+			if w := widest(draw(f, b, 0, 0, 0)); least < 0 || w < least {
+				front, back, least = f, b, w
+			}
 		}
 	}
 	w := max(width, least)

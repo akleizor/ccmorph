@@ -49,7 +49,14 @@ func TestMain(m *testing.M) {
 		translator.Main(os.Args[2:], func(int) error { return nil })
 		os.Exit(0)
 	}
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+		if gorace != "" {
+			gorace += " "
+		}
+		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
+	}
 	tether = func(string, *proc, string) {}
+	shim.FetchPrices = func() ([]byte, error) { return nil, errors.New("test price fetch disabled") }
 	// The in-process shim appends usage rows at paths.StateDir():
 	// $XDG_STATE_HOME/ccmorph, else ~/.local/state/ccmorph. Neither inherited
 	// value is safe: unset, the shim appends to the operator's real ledger;

@@ -435,6 +435,7 @@ func TestReachListingRetryKeepsTheBudgetASchedulerHeldStartLeft(t *testing.T) {
 // the body stalls is the gateway's own word.
 func TestReachListingCountsCapturedHeadersAsAnAnswerWhicheverTimeoutEndsCurl(t *testing.T) {
 	noProxy(t)
+	t.Setenv("CCMORPH_REACH_BOUND", "0.2")
 	srv := hangingServer(t)
 	if r := ReachListing(srv.URL, "k", "", nil, nil); r != (Reach{}) {
 		t.Fatalf("got %+v, want nothing to say: the gateway had answered with its status line before the body stalled", r)
@@ -448,21 +449,21 @@ func TestReachListingCountsCapturedHeadersAsAnAnswerWhicheverTimeoutEndsCurl(t *
 // deadline still holds: the probe returns at the stop plus the grace.
 func TestReachListingDoesNotBlameAGatewayForAStarvedStart(t *testing.T) {
 	noProxy(t)
-	for _, held := range []time.Duration{350 * time.Millisecond, 600 * time.Millisecond} {
+	for _, held := range []time.Duration{160 * time.Millisecond, 280 * time.Millisecond} {
 		for _, c := range []struct {
 			name    string
 			preempt time.Duration
 			inject  time.Duration
 		}{
 			{"a start the scheduler held", 0, 0},
-			{"a pre-call preemption", 25 * time.Millisecond, 0},
-			{"a stop whose fire arrived late", 0, 600 * time.Millisecond},
+			{"a pre-call preemption", 15 * time.Millisecond, 0},
+			{"a stop whose fire arrived late", 0, 280 * time.Millisecond},
 		} {
 			t.Run(held.String()+"/"+c.name, func(t *testing.T) {
 				srv := silentServer(t)
 				t.Setenv("CCMORPH_REACH_PROGRESS", "0.02")
-				t.Setenv("CCMORPH_REACH_BOUND", "0.5")
-				stopAt := 500*time.Millisecond - 500*time.Millisecond/20
+				t.Setenv("CCMORPH_REACH_BOUND", "0.24")
+				stopAt := 240*time.Millisecond - 240*time.Millisecond/20
 				savedStart, savedStop := reachStart, reachStop
 				t.Cleanup(func() { reachStart, reachStop = savedStart, savedStop })
 				start := time.Now()

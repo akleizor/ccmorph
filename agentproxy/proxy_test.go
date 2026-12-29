@@ -19,7 +19,26 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/netroute"
+	"github.com/akleizor/ccmorph/shim"
 )
+
+func TestMain(m *testing.M) {
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+		if gorace != "" {
+			gorace += " "
+		}
+		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
+	}
+	shim.FetchPrices = func() ([]byte, error) { return nil, errors.New("test price fetch disabled") }
+	home, err := os.MkdirTemp("", "ccmorph-agentproxy-home-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("HOME", home)
+	rc := m.Run()
+	os.RemoveAll(home)
+	os.Exit(rc)
+}
 
 type seen struct {
 	auth, key, beta, agent, path string

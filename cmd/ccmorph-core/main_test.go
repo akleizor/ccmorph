@@ -12,6 +12,16 @@ import (
 	"github.com/akleizor/ccmorph/util"
 )
 
+func TestMain(m *testing.M) {
+	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
+		if gorace != "" {
+			gorace += " "
+		}
+		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
+	}
+	os.Exit(m.Run())
+}
+
 func TestInstallCommandRegistered(t *testing.T) {
 	run, ok := commands["install"]
 	if !ok || run == nil {
