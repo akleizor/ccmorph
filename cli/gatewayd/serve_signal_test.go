@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -73,13 +74,22 @@ func TestServeSignalCleansUpProviderBridgeAndDaemonState(t *testing.T) {
 		for _, sig := range signals {
 			t.Run(tgt.name+"/"+sig.String(), func(t *testing.T) {
 				t.Parallel()
-				runServeSignalCase(t, sig, tgt.send)
+				runServeSignalCase(t, sig, tgt.send, "")
 			})
 		}
 	}
 }
 
-func runServeSignalCase(t *testing.T, sig syscall.Signal, send func(int, syscall.Signal) error) {
+func TestServeSIGTERMJoinsBridgeStartAudit20(t *testing.T) {
+	for _, mode := range []string{"never-ready", "slow-ready"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			runServeSignalCase(t, syscall.SIGTERM, syscall.Kill, mode)
+		})
+	}
+}
+
+func runServeSignalCase(t *testing.T, sig syscall.Signal, send func(int, syscall.Signal) error, startupMode string) {
 	t.Helper()
 	state, err := os.MkdirTemp("", "servesig")
 	if err != nil {
@@ -100,13 +110,27 @@ func runServeSignalCase(t *testing.T, sig syscall.Signal, send func(int, syscall
 
 	pidFile := filepath.Join(state, "bridge.pid")
 	driverBin := filepath.Join(state, "fake-driver")
+	tmpRoot := filepath.Join(state, "tmp")
+	if err := os.Mkdir(tmpRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	driverScript := `#!/usr/bin/env python3
-import http.server, os, sys
+import http.server, os, signal, sys, time
 port, pidfile = int(sys.argv[1]), sys.argv[2]
-with open(pidfile, "w") as f:
+mode = sys.argv[4]
+if mode:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(pidfile + ".new", "w") as f:
     f.write(f"{os.getpid()}\n")
+os.replace(pidfile + ".new", pidfile)
+if mode == "never-ready":
+    signal.pause()
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if mode == "slow-ready":
+            open(pidfile + ".probe", "a").close()
+            while not os.path.exists(pidfile + ".ready"):
+                time.sleep(0.01)
         body = b'{"data":[{"id":"demo-model"}]}'
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -122,7 +146,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 	manifest := `{"schema_version":1,"provider":"sigprov","name":"SigProv","binary":` +
 		strconv.Quote(driverBin) +
 		`,"uses_auth_dir":true,"start_args":["{{port}}",` +
-		strconv.Quote(pidFile) + `,"{{tmp}}"]}`
+		strconv.Quote(pidFile) + `,"{{tmp}}",` + strconv.Quote(startupMode) + `]}`
 	if err := os.WriteFile(filepath.Join(state, "drivers", "sigprov.json"), []byte(manifest), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +169,8 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 		"CCMORPH_TEST_PROFILES="+profiles,
 		"CCMORPH_TEST_CORE="+core,
 		"HOME="+state,
+		"TMPDIR="+tmpRoot,
+		"GORACE=atexit_sleep_ms=0",
 	)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -192,48 +218,84 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 		t.Fatalf("READY line missing addr")
 	}
 
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Get("http://" + addr + "/p/sigprov/v1/models")
+	ctx, cancel := context.WithTimeout(t.Context(), bridge.StopWaitBudget+daemonShutdownTimeout)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/p/sigprov/v1/models", nil)
 	if err != nil {
-		t.Fatalf("GET /p/sigprov/v1/models: %v (stderr=%s)", err, stderr.String())
+		cancel()
+		t.Fatal(err)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /p/sigprov/v1/models status = %d, want 200", resp.StatusCode)
+	var status int
+	requestDone := make(chan struct{})
+	go func() {
+		defer close(requestDone)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+			status = resp.StatusCode
+		}
+	}()
+	defer func() { cancel(); <-requestDone }()
+	if startupMode == "" {
+		<-requestDone
+		if status != http.StatusOK {
+			t.Fatalf("GET /p/sigprov/v1/models status = %d, want 200 (stderr=%s)", status, stderr.String())
+		}
 	}
-
-	rawPID, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatalf("bridge pid file missing: %v", err)
+	var bridgePID int
+	waitServeSignalCondition(t, ctx, func() bool {
+		rawPID, _ := os.ReadFile(pidFile)
+		bridgePID, _ = strconv.Atoi(strings.TrimSpace(string(rawPID)))
+		return bridgePID > 0
+	}, "driver PID", &stderr)
+	t.Cleanup(func() {
+		if proc.Probe(bridgePID) != proc.Gone {
+			_ = syscall.Kill(bridgePID, syscall.SIGKILL)
+		}
+	})
+	if startupMode == "slow-ready" {
+		waitServeSignalCondition(t, ctx, func() bool {
+			_, err := os.Stat(pidFile + ".probe")
+			return err == nil
+		}, "driver readiness probe", &stderr)
 	}
-	bridgePID, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
-	if err != nil || bridgePID <= 0 {
-		t.Fatalf("invalid bridge pid %q", rawPID)
-	}
-	t.Cleanup(func() { _ = syscall.Kill(bridgePID, syscall.SIGKILL) })
 
 	if err := send(cmd.Process.Pid, sig); err != nil {
 		t.Fatalf("send %v to serve: %v", sig, err)
+	}
+	if startupMode == "slow-ready" {
+		waitServeSignalCondition(t, ctx, func() bool {
+			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+			if err != nil {
+				return errors.Is(err, syscall.ECONNREFUSED)
+			}
+			_ = conn.Close()
+			return false
+		}, "gateway to stop listening", &stderr)
+		if err := os.WriteFile(pidFile+".ready", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("serve exited with error on %v: %v (stderr=%s)", sig, err, stderr.String())
 		}
-	case <-time.After(10 * time.Second):
+	case <-ctx.Done():
 		_ = cmd.Process.Kill()
 		<-done
 		t.Fatalf("serve did not exit on %v: %s", sig, stderr.String())
 	}
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if errors.Is(syscall.Kill(bridgePID, 0), syscall.ESRCH) {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	if startupMode == "" {
+		waitServeSignalCondition(t, ctx, func() bool { return proc.Probe(bridgePID) == proc.Gone }, "driver exit", &stderr)
+	} else if proc.Probe(bridgePID) != proc.Gone {
+		t.Errorf("provider bridge pid %d survived serve %v", bridgePID, sig)
 	}
-	if !errors.Is(syscall.Kill(bridgePID, 0), syscall.ESRCH) {
-		t.Fatalf("provider bridge pid %d survived serve %v", bridgePID, sig)
+	<-requestDone
+	if startupMode != "" && status == http.StatusOK {
+		t.Error("bridge became usable after shutdown began")
+	}
+	if scratch, err := filepath.Glob(filepath.Join(tmpRoot, "ccmorph-bridge-*")); err != nil || len(scratch) != 0 {
+		t.Errorf("bridge scratch after shutdown = %v, %v; want none", scratch, err)
 	}
 	for _, p := range []string{
 		filepath.Join(state, "auth", ".sigprov.bridge"),
@@ -242,6 +304,19 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 	} {
 		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("stale runtime file %s left after serve %v: err=%v", p, sig, err)
+		}
+	}
+}
+
+func waitServeSignalCondition(t *testing.T, ctx context.Context, ready func() bool, what string, stderr *lockedBuf) {
+	t.Helper()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for !ready() {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for %s: %v (stderr=%s)", what, ctx.Err(), stderr.String())
+		case <-tick.C:
 		}
 	}
 }

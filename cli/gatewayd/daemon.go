@@ -219,6 +219,7 @@ type controlState struct {
 type profilePool struct {
 	lifeCtx     context.Context
 	lifeCancel  context.CancelFunc
+	startWG     sync.WaitGroup
 	idleProfile time.Duration
 	profiles    map[string]*daemonProfile
 	leases      map[uint64]*activeLease
@@ -509,8 +510,13 @@ func (d *Server) unlinkOwnedSocketLocked() {
 	}
 }
 
-// Close shuts down the control socket, all in-process profile instances, and
-// any provider bridges held by this daemon.
+// CancelRoutes stops route admission and cancels pending acquisitions without
+// waiting for them to finish.
+func (d *Server) CancelRoutes() { d.routes.Cancel() }
+
+// Close cancels in-flight profile starts and route acquisitions and gives each
+// a bounded wait for cleanup. It shuts down the control server, closes pooled
+// profile instances, and releases provider bridge holds as their users drain.
 func (d *Server) Close() {
 	d.control.closeOnce.Do(func() {
 		d.mu.Lock()
@@ -556,6 +562,7 @@ func (d *Server) Close() {
 		if ln != nil {
 			_ = ln.Close()
 		}
+		waitForBackendWork(&d.pool.startWG)
 		for _, inst := range insts {
 			inst.Close()
 		}
@@ -612,6 +619,7 @@ func (d *Server) checkoutProfileLocked(name, model, role string, launcherPID int
 		startCtx, startCancel := context.WithCancel(d.pool.lifeCtx)
 		dp.start = &profileStart{done: make(chan struct{}), startCancel: startCancel, waiters: 1}
 		d.pool.profiles[name] = dp
+		d.pool.startWG.Add(1)
 		go runProfileStart(startCtx, d, dp, closeOld)
 	} else if dp.start.startCancel != nil {
 		dp.start.waiters++
@@ -630,6 +638,7 @@ func (d *Server) checkoutProfileLocked(name, model, role string, launcherPID int
 }
 
 func runProfileStart(ctx context.Context, d *Server, dp *daemonProfile, previous *adapter.Instance) {
+	defer d.pool.startWG.Done()
 	previous.Close()
 	inst, err := d.startInst(ctx, adapter.InstanceOptions{
 		Profile:     dp.name,

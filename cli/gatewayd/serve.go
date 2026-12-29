@@ -162,6 +162,7 @@ func serveIO(serverCfg ServerConfig, args []string, stdout, stderr io.Writer, st
 		return 1
 	}
 	defer gw.Close()
+	defer ds.CancelRoutes()
 
 	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, proc.TermSignals()...)

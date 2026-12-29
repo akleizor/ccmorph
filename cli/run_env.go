@@ -294,7 +294,7 @@ func (flow *adapterSession) adapterStart(name, model string) bool {
 	if pid <= 0 {
 		pid = os.Getpid()
 	}
-	lease, ok := daemonclient.AcquireDaemonLeaseContext(ctx, bin, Version, flow.env.dir, flow.env.profileDirs, name, model, "session", pid, os.Stderr)
+	lease, ok := daemonclient.AcquireDaemonLeaseContext(ctx, bin, Version, flow.env.dir, flow.env.profileDirs, name, model, daemonclient.RoleSession, pid, os.Stderr)
 	if !ok {
 		if ctx.Err() != nil {
 			return false

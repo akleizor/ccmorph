@@ -142,6 +142,57 @@ func waitForProcessGone(t *testing.T, pid int, label string, sig syscall.Signal)
 	t.Fatalf("%s pid %d still alive after %v", label, pid, sig)
 }
 
+func TestBridgeDrainsDriverGroupAudit20D3(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		tail  string
+		ready bool
+	}{
+		{name: "stop after handoff", tail: "wait", ready: true},
+		{name: "driver exits before readiness", tail: "exit 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			pidFile := filepath.Join(dir, "helper.pid")
+			cmd := exec.Command("sh", "-c", `
+trap '' TERM
+sleep 60 &
+printf '%s\n' "$!" > "$1"
+`+tc.tail, "_", pidFile)
+			t.Cleanup(func() {
+				if cmd.Process != nil {
+					proc.DrainGroup(cmd.Process.Pid, 0)
+				}
+			})
+
+			var out, errw bytes.Buffer
+			b, ok, err := AcquireBridge(context.Background(), dir, "p", "", func() (string, string, string, string, bool) {
+				rc := serveBridge("p", cmd, 1, "key", dir, filepath.Join(dir, "bridge.log"), StopWaitBudget,
+					make(chan os.Signal), func() bool {
+						_, err := os.Stat(pidFile)
+						return tc.ready && err == nil
+					}, func(pid int) { bridgeStop(pid, "", "") }, &out, &errw)
+				if rc != 0 {
+					return "", "", "", "", false
+				}
+				return strconv.Itoa(cmd.Process.Pid), "1", "key", dir, true
+			})
+			helperPID := waitForPIDFile(t, pidFile, time.Second)
+			if tc.ready {
+				if !ok || err != nil {
+					t.Fatalf("AcquireBridge: ok=%v, err=%v, stderr=%s", ok, err, &errw)
+				}
+				defer b.Release("")
+				bridgeStop(cmd.Process.Pid, "", "")
+			} else if ok || err != ErrBridgeNotStarted || !strings.Contains(errw.String(), "exited before becoming ready") {
+				t.Fatalf("AcquireBridge: ok=%v, err=%v, stderr=%s; want driver exit before readiness", ok, err, &errw)
+			}
+			waitForProcessGone(t, cmd.Process.Pid, "bridge driver", syscall.SIGKILL)
+			waitForProcessGone(t, helperPID, "bridge helper", syscall.SIGKILL)
+		})
+	}
+}
+
 func TestBinaryFileVersionKillsDescendantsAfterSuccessfulExit(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "core")

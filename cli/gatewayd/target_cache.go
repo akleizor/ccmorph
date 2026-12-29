@@ -12,6 +12,7 @@ import (
 
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 // TargetCacheConfig configures one resolver and owns its backend holds.
@@ -33,12 +34,14 @@ type TargetCache struct {
 	cfg            TargetCacheConfig
 	base           url.URL
 	mu             sync.Mutex
+	draining       bool
 	closed         bool
 	confMeta       map[string]*CachedConfMeta
 	metaLoads      map[string]*metaLoad
 	entries        map[string]*cachedTarget
 	inFlight       int
-	onZeroInFlight func() // Set before the cache is used.
+	workWG         sync.WaitGroup // Admit work under mu before closed is set.
+	onZeroInFlight func()         // Set before the cache is used.
 	ctx            context.Context
 	cancel         context.CancelFunc
 }
@@ -109,8 +112,18 @@ func (c *TargetCache) InFlight() int {
 
 func (c *TargetCache) stopAccepting() {
 	c.mu.Lock()
-	c.closed = true
+	c.draining = true
 	c.mu.Unlock()
+}
+
+// Cancel stops new acquisitions and cancels pending ones without waiting.
+func (c *TargetCache) Cancel() {
+	c.mu.Lock()
+	c.draining = true
+	c.mu.Unlock()
+	if c.cancel != nil {
+		c.cancel()
+	}
 }
 
 func (c *TargetCache) finishUse() {
@@ -130,6 +143,7 @@ func (c *TargetCache) Resolve(pick agentproxy.Pick) (agentproxy.Target, error) {
 	if err != nil {
 		return agentproxy.Target{}, err
 	}
+	defer c.workWG.Done()
 	if e == nil {
 		t, _, err := c.build(meta, pick)
 		if err != nil {
@@ -139,10 +153,17 @@ func (c *TargetCache) Resolve(pick agentproxy.Pick) (agentproxy.Target, error) {
 		release := t.Release
 		t.Release = sync.OnceFunc(func() {
 			defer c.finishUse()
+			c.mu.Lock()
+			release := c.trackReleaseLocked(release)
+			c.mu.Unlock()
 			if release != nil {
 				release()
 			}
 		})
+		if err := c.ctx.Err(); err != nil {
+			t.Release()
+			return agentproxy.Target{}, err
+		}
 		return t, nil
 	}
 
@@ -151,6 +172,10 @@ func (c *TargetCache) Resolve(pick agentproxy.Pick) (agentproxy.Target, error) {
 	if e.err != nil {
 		release()
 		return agentproxy.Target{}, e.err
+	}
+	if err := c.ctx.Err(); err != nil {
+		release()
+		return agentproxy.Target{}, err
 	}
 	t := e.t
 	if e.gatewayDead != nil {
@@ -174,18 +199,19 @@ func (c *TargetCache) checkout(pick agentproxy.Pick) (*CachedConfMeta, *cachedTa
 	}()
 	name := pick.Word
 	meta, stamp, err := c.confMetaLocked(name)
-	if c.closed {
+	if c.draining || c.closed {
 		return nil, nil, err
 	}
 	e := c.entries[name]
 	if err != nil || c.needsRefresh(e, stamp, pick.RefreshHost) {
-		release = c.evictLocked(name)
+		release = c.trackReleaseLocked(c.evictLocked(name))
 		e = nil
 	}
 	if err != nil {
 		return nil, nil, err
 	}
 	c.inFlight++
+	c.workWG.Add(1)
 	if isGateway(meta.Type) && !c.cfg.CacheGateway {
 		return meta, nil, nil
 	}
@@ -203,7 +229,7 @@ func (c *TargetCache) checkout(pick agentproxy.Pick) (*CachedConfMeta, *cachedTa
 // the current stamp before admitting a target use.
 func (c *TargetCache) confMetaLocked(name string) (*CachedConfMeta, ConfStamp, error) {
 	var completed *metaLoad
-	for !c.closed {
+	for !c.draining && !c.closed {
 		stamp, err := statConfStamp(c.cfg.StateDir, name)
 		if err != nil {
 			delete(c.confMeta, name)
@@ -238,7 +264,7 @@ func (c *TargetCache) loadMetaLocked(name string, stamp ConfStamp) *metaLoad {
 	c.mu.Lock()
 	if c.metaLoads[name] == load {
 		delete(c.metaLoads, name)
-		if !c.closed {
+		if !c.draining && !c.closed {
 			if current, statErr := statConfStamp(c.cfg.StateDir, name); statErr == nil && current == stamp {
 				load.err = err
 				if err == nil {
@@ -296,6 +322,8 @@ func (c *TargetCache) populate(e *cachedTarget, meta *CachedConfMeta, pick agent
 		}
 	}
 	c.mu.Lock()
+	// Every admitted caller holds a use until once.Do returns. If Close
+	// evicted e during this build, the final releaseUse detaches this hold.
 	e.t, e.err, e.at, e.bridge, e.gatewayDead = t, err, c.cfg.Now(), hb, dead
 	c.mu.Unlock()
 }
@@ -332,12 +360,25 @@ func (c *TargetCache) evictLocked(name string) func() {
 	return e.detachLocked()
 }
 
+// Join releases that have started before cancellation, but do not extend
+// shutdown for any stream that still holds its target.
+func (c *TargetCache) trackReleaseLocked(release func()) func() {
+	if release == nil || c.closed {
+		return release
+	}
+	c.workWG.Add(1)
+	return func() {
+		defer c.workWG.Done()
+		release()
+	}
+}
+
 func (c *TargetCache) releaseUse(name string, e *cachedTarget) {
 	defer c.finishUse()
 	c.mu.Lock()
 	e.inFlight--
-	release := e.detachLocked()
-	if e.inFlight == 0 && !e.evicted && e.gatewayDead != nil && c.cfg.GatewayIdle > 0 {
+	release := c.trackReleaseLocked(e.detachLocked())
+	if e.inFlight == 0 && !c.closed && !e.evicted && e.gatewayDead != nil && c.cfg.GatewayIdle > 0 {
 		e.lastUse = c.cfg.Now()
 		c.armIdleLocked(name, e, c.cfg.GatewayIdle)
 	}
@@ -355,7 +396,7 @@ func (c *TargetCache) armIdleLocked(name string, e *cachedTarget, delay time.Dur
 
 func (c *TargetCache) releaseIdle(name string, e *cachedTarget, gen uint64) {
 	c.mu.Lock()
-	if e.generation != gen {
+	if c.closed || e.generation != gen {
 		c.mu.Unlock()
 		return
 	}
@@ -364,7 +405,7 @@ func (c *TargetCache) releaseIdle(name string, e *cachedTarget, gen uint64) {
 		c.mu.Unlock()
 		return
 	}
-	release := c.evictLocked(name)
+	release := c.trackReleaseLocked(c.evictLocked(name))
 	c.mu.Unlock()
 	if release != nil {
 		release()
@@ -374,22 +415,28 @@ func (c *TargetCache) releaseIdle(name string, e *cachedTarget, gen uint64) {
 // Evict drops a profile's metadata and ends its backend hold once drained.
 func (c *TargetCache) Evict(name string) {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
 	delete(c.confMeta, name)
 	delete(c.metaLoads, name)
-	release := c.evictLocked(name)
+	release := c.trackReleaseLocked(c.evictLocked(name))
 	c.mu.Unlock()
 	if release != nil {
 		release()
 	}
 }
 
-// Close prevents new acquisitions and evicts all cached targets. Existing uses
-// keep their holds and release them as each target drains.
+// Close cancels pending acquisitions and evicts all cached targets. It waits
+// up to the bridge stop budget for acquisitions and releases already underway.
+// Active streams keep their holds until they release them.
 func (c *TargetCache) Close() {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
+	c.draining = true
 	c.closed = true
 	cancel := c.cancel
 	c.confMeta = nil
@@ -405,5 +452,19 @@ func (c *TargetCache) Close() {
 	}
 	for _, release := range releases {
 		release()
+	}
+	waitForBackendWork(&c.workWG)
+}
+
+// Call only after sealing admission to the group.
+func waitForBackendWork(wg *sync.WaitGroup) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(bridge.StopWaitBudget):
 	}
 }

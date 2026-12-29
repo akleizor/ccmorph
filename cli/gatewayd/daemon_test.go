@@ -616,6 +616,44 @@ func testSharedStartCancellation(t *testing.T, state string, cancelFollower bool
 	}
 }
 
+func TestDaemonCloseJoinsCanceledProfileStartAudit20(t *testing.T) {
+	state := t.TempDir()
+	writeGatewayConf(t, state, "gw", "type=apikey\n")
+	synctest.Test(t, func(t *testing.T) {
+		started, finish := make(chan struct{}), make(chan struct{})
+		allowFinish := sync.OnceFunc(func() { close(finish) })
+		defer allowFinish()
+		d := NewServer(ServerConfig{StateDir: state, Supervised: true, StartInst: func(ctx context.Context, _ adapter.InstanceOptions) (*adapter.Instance, error) {
+			close(started)
+			<-ctx.Done()
+			<-finish
+			return nil, ctx.Err()
+		}})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			_, _, err := d.AcquireProfile(ctx, "gw", "model", daemonclient.RoleSession, 0)
+			result <- err
+		}()
+		<-started
+		cancel()
+		synctest.Wait()
+		checkSharedStartResult(t, result, context.Canceled)
+
+		closed := make(chan struct{})
+		go func() { d.Close(); close(closed) }()
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Fatal("Close returned before the canceled profile start exited")
+		default:
+		}
+		allowFinish()
+		<-closed
+	})
+}
+
 func checkSharedStartResult(t *testing.T, result <-chan error, want error) {
 	t.Helper()
 	select {
@@ -1439,7 +1477,8 @@ func TestDaemonCloseGracefulShutdownAndTimeoutFallback(t *testing.T) {
 
 		entered := make(chan struct{})
 		unblock := make(chan struct{})
-		defer close(unblock)
+		allowFinish := sync.OnceFunc(func() { close(unblock) })
+		defer allowFinish()
 
 		ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, Supervised: true, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
 			close(entered)
@@ -1473,13 +1512,17 @@ func TestDaemonCloseGracefulShutdownAndTimeoutFallback(t *testing.T) {
 		}()
 
 		<-entered
-		start := time.Now()
-		ds.Close()
-		elapsed := time.Since(start)
-		if elapsed > 1*time.Second {
-			t.Fatalf("Close took %v, expected bounded fallback around 80ms", elapsed)
+		closed := make(chan struct{})
+		go func() { ds.Close(); close(closed) }()
+		select {
+		case <-clientDone:
+		case <-closed:
+			t.Fatal("Close returned before the blocked startup finished")
+		case <-time.After(daemonShutdownTimeout):
+			t.Fatal("control shutdown did not disconnect the blocked client")
 		}
-		<-clientDone
+		allowFinish()
+		<-closed
 	})
 }
 

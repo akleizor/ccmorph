@@ -4,10 +4,50 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/proc"
 )
+
+func TestPrelaunchDrainsDescendantsOnNormalExit(t *testing.T) {
+	dir := t.TempDir()
+	hook := filepath.Join(dir, "hook")
+	pidFile := filepath.Join(dir, "sleep.pid")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\n/bin/sleep 60 &\nprintf '%s\\n' \"$!\" > \"$CCMORPH_TEST_PRELAUNCH_OUT\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CCMORPH_PRELAUNCH", hook)
+	t.Setenv("CCMORPH_TEST_PRELAUNCH_OUT", pidFile)
+
+	prelaunch(t.Context(), &runtimeEnv{profileDirs: dir}, "demo")
+
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid sleep PID %q", data)
+	}
+	t.Cleanup(func() {
+		if proc.Probe(pid) == proc.Alive {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+
+	// DrainGroup sends SIGKILL; the kernel may not have reaped sleep yet.
+	deadline := time.Now().Add(prelaunchGrace)
+	for proc.Probe(pid) != proc.Gone {
+		if !time.Now().Before(deadline) {
+			t.Fatalf("sleep pid %d survived normal prelaunch exit", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
 
 func TestPrelaunchEscalatesPastIgnoredSIGALRM(t *testing.T) {
 	exe, err := os.Executable()

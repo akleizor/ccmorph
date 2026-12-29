@@ -435,7 +435,7 @@ func (s *launcherSession) ownEdge(ctx context.Context, args LauncherArgs, overri
 		// Gateway routes lease the adapter from the single ccmorph daemon.
 		// Prewarm the lease so the detached edge-proxy acquires it quickly;
 		// the edge process itself holds the lease while it runs.
-		lease, ok := daemonclient.AcquireDaemonLeaseContext(ctx, s.rt.CorePath, s.rt.CoreVersion, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), args.Route, p.Model, "subagent", os.Getpid(), s.rt.Stderr)
+		lease, ok := daemonclient.AcquireDaemonLeaseContext(ctx, s.rt.CorePath, s.rt.CoreVersion, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), args.Route, p.Model, daemonclient.RoleSubagent, os.Getpid(), s.rt.Stderr)
 		if !ok {
 			if err := ctx.Err(); err != nil {
 				return EdgeRecord{}, nil, err
@@ -992,7 +992,7 @@ func (s *launcherSession) buildHandoffRecord(ctx context.Context, target, model 
 		// Gateway routes lease the adapter from the single ccmorph daemon. The
 		// lease is prewarmed here so the edge's Take is fast; the edge process
 		// acquires and holds its own lease when it takes the handoff.
-		lease, ok := daemonclient.AcquireDaemonLeaseContext(ctx, s.rt.CorePath, s.rt.CoreVersion, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), target, model, "subagent", owner, s.rt.Stderr)
+		lease, ok := daemonclient.AcquireDaemonLeaseContext(ctx, s.rt.CorePath, s.rt.CoreVersion, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), target, model, daemonclient.RoleSubagent, owner, s.rt.Stderr)
 		if !ok {
 			if err := ctx.Err(); err != nil {
 				return HandoffRecord{}, nil, err

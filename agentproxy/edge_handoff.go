@@ -142,7 +142,7 @@ func daemonLease(ctx context.Context, daemon *DaemonConfig, parent int, log io.W
 	if name == "" {
 		return "", nil, errors.New("daemon route profile is empty")
 	}
-	l, ok := daemonclient.AcquireDaemonLeaseContext(ctx, daemon.Core, daemon.CoreVersion, daemon.StateDir, daemon.Profiles, name, model, "subagent", parent, log)
+	l, ok := daemonclient.AcquireDaemonLeaseContext(ctx, daemon.Core, daemon.CoreVersion, daemon.StateDir, daemon.Profiles, name, model, daemonclient.RoleSubagent, parent, log)
 	if !ok {
 		return "", nil, fmt.Errorf("daemon lease for %q failed (see %s)", name, daemonclient.DaemonLogPath(daemon.StateDir))
 	}

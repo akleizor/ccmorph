@@ -24,6 +24,7 @@ import (
 	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 	"github.com/akleizor/ccmorph/util/wire"
 )
 
@@ -349,7 +350,11 @@ func prelaunch(parent context.Context, flow *runtimeEnv, name string) {
 	cwd, _ := os.Getwd()
 	ctx, cancel := context.WithTimeout(parent, prelaunchTimeout)
 	defer cancel()
-	_ = prelaunchCommand(ctx, parent, exe, cwd, filepath.Join(flow.profileDirs, name), prelaunchGrace).Run()
+	cmd := prelaunchCommand(ctx, parent, exe, cwd, filepath.Join(flow.profileDirs, name), prelaunchGrace)
+	_ = cmd.Run()
+	if cmd.Process != nil {
+		proc.DrainGroup(cmd.Process.Pid, 0)
+	}
 }
 
 func prelaunchCommand(ctx, parent context.Context, exe, cwd, configDir string, grace time.Duration) *exec.Cmd {

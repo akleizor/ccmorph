@@ -236,13 +236,19 @@ func serveBridge(profile string, cmd *exec.Cmd, port int, key, tmp, logPath stri
 		return fail("bridge for '" + profile + "' exited before becoming ready")
 	}
 
+	// Successful Start proves Setsid succeeded, even if Wait reaps the
+	// group leader before readiness cleanup can look up its group.
+	cleanStarted := func(pid int) {
+		bridgeStop(pid, "", "", true)
+		cleanup(0)
+	}
 	died := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(died) }()
-	if rc := waitBridgeReady(cmd.Process.Pid, sig, died, deadline, ready, cleanup, profile, port, fail); rc != 0 {
+	if rc := waitBridgeReady(cmd.Process.Pid, sig, died, deadline, ready, cleanStarted, profile, port, fail); rc != 0 {
 		return rc
 	}
 	if s := pendingSignal(sig); s != nil {
-		return abortBridgeOnSignal(cmd.Process.Pid, died, s, cleanup)
+		return abortBridgeOnSignal(cmd.Process.Pid, died, s, cleanStarted)
 	}
 	fmt.Fprintf(out, "PID=%d\nPORT=%d\nKEY=%s\nTMPDIR=%s\n", cmd.Process.Pid, port, key, tmp)
 	return 0
@@ -634,15 +640,26 @@ const (
 	StopWaitBudget = modelListingTimeout + bridgeTermGrace + bridgeKillWait + bridgeReapWait + time.Second
 )
 
-// bridgeStop sends the bridge TERM, then KILL after 5s, then re-tightens the OAuth
-// files cliproxyapi rewrote at its own umask (observed 0644) in authDir to the 0600
-// SECURITY.md promises, and removes the rendered config dir tmpDir.
-func bridgeStop(pid int, tmpDir, authDir string) {
+// bridgeStop stops the driver, drains its own group, re-tightens the OAuth files
+// cliproxyapi rewrote at its own umask (observed 0644), and removes tmpDir.
+// Only serveBridge can supply the Setsid result for a driver it just started.
+func bridgeStop(pid int, tmpDir, authDir string, startedWithSetsid ...bool) {
 	if pid > 0 {
-		_ = syscall.Kill(pid, syscall.SIGTERM)
-		if !waitGone(pid, bridgeTermGrace) {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
-			waitGone(pid, bridgeKillWait)
+		pgid, err := syscall.Getpgid(pid)
+		drainGroup := err == nil && pgid == pid
+		gone := err == syscall.ESRCH
+		if gone {
+			drainGroup = len(startedWithSetsid) > 0 && startedWithSetsid[0]
+		} else {
+			_ = syscall.Kill(pid, syscall.SIGTERM)
+			gone = waitGone(pid, bridgeTermGrace)
+			if !gone {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+				gone = waitGone(pid, bridgeKillWait)
+			}
+		}
+		if gone && drainGroup {
+			proc.DrainGroup(pid, 0)
 		}
 	}
 	if authDir != "" {
