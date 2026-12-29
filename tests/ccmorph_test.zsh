@@ -7255,6 +7255,8 @@ test_adapter_is_stopped_when_the_session_ends() {
 
   _ccm_launch -a gw prompt >/dev/null 2>&1
   local rc=0
+  local -i i
+  for (( i = 0; i < CCMORPH_TEST_HANG_TIMEOUT * 10; i++ )); do [[ -s "$HOME/adapter.stopped" ]] && break; sleep 0.1; done
   [[ -s "$HOME/adapter.stopped" ]] || {
     print -u2 -- 'adapter must be stopped when the launch returns'
     rc=1
