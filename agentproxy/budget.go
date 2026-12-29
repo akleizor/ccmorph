@@ -2,6 +2,7 @@ package agentproxy
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -28,13 +29,14 @@ import (
 // end), reconciling without double-counting once disk totals advance.
 type BudgetGate struct {
 	ConfDir   string
-	ReadLimit func(confDir, name string) (float64, bool)
+	ReadLimit func(confDir, name string) (float64, bool, error)
 	ReadSpend func(name string) (float64, error)
 	Estimate  func(model string, in, cacheRead, cacheWrite, out int64) (float64, bool)
 	Now       func() time.Time
 
-	mu    sync.Mutex
-	state map[string]*budgetState
+	mu        sync.Mutex
+	state     map[string]*budgetState
+	lastLimit map[string]float64
 }
 
 type budgetState struct {
@@ -72,12 +74,28 @@ func (g *BudgetGate) confDir() string {
 	return paths.ProfileRoot()
 }
 
-func (g *BudgetGate) readLimit(name string) (float64, bool) {
+func (g *BudgetGate) readLimit(name string) (float64, error) {
 	fn := g.ReadLimit
 	if fn == nil {
 		fn = readConfBudget
 	}
-	return fn(g.confDir(), name)
+	// Serialize the read and cache update so concurrent checks cannot commit
+	// snapshots in reverse order. The cap survives calendar-month rollover.
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	lim, ok, err := fn(g.confDir(), name)
+	if err != nil {
+		return g.lastLimit[name], err
+	}
+	if !ok {
+		delete(g.lastLimit, name)
+		return 0, nil
+	}
+	if g.lastLimit == nil {
+		g.lastLimit = make(map[string]float64)
+	}
+	g.lastLimit[name] = lim
+	return lim, nil
 }
 
 func (g *BudgetGate) readSpend(name string) (float64, error) {
@@ -97,18 +115,20 @@ func (g *BudgetGate) estimate(model string, in, cacheRead, cacheWrite, out int64
 }
 
 // Check reports whether profile has a monthly_budget_usd cap and whether its
-// current calendar-month spend has reached or exceeded it.
+// current calendar-month spend has reached or exceeded it. When the budget
+// cannot be read and no prior cap can be enforced, it refuses inference with
+// exceeded=true and limit=0.
 func (g *BudgetGate) Check(name string) (limit, spent float64, exceeded bool, err error) {
 	if g == nil || !profile.ValidName(name) {
 		return 0, 0, false, nil
 	}
-	lim, ok := g.readLimit(name)
-	if !ok || lim <= 0 || math.IsNaN(lim) || math.IsInf(lim, 0) {
-		return 0, 0, false, nil
+	lim, cerr := g.readLimit(name)
+	if lim == 0 {
+		return 0, 0, cerr != nil, cerr
 	}
 	diskUSD, rerr := g.readSpend(name)
 	total := g.recordSpend(name, diskUSD, rerr)
-	return lim, total, total >= lim, rerr
+	return lim, total, total >= lim, errors.Join(cerr, rerr)
 }
 
 // Warm primes the calendar-month spend cache asynchronously for a capped
@@ -120,8 +140,8 @@ func (g *BudgetGate) Warm(name string) <-chan struct{} {
 	if g == nil || !profile.ValidName(name) {
 		return nil
 	}
-	lim, ok := g.readLimit(name)
-	if !ok || lim <= 0 || math.IsNaN(lim) || math.IsInf(lim, 0) {
+	lim, _ := g.readLimit(name)
+	if lim == 0 {
 		return nil
 	}
 	done := make(chan struct{})
@@ -183,32 +203,30 @@ func (g *BudgetGate) AddPending(name, model string, in, cacheRead, cacheWrite, o
 }
 
 // readConfBudget reads monthly_budget_usd from <confDir>/<name>.conf.
-func readConfBudget(confDir, name string) (float64, bool) {
-	if !profile.ValidName(name) {
-		return 0, false
-	}
+func readConfBudget(confDir, name string) (float64, bool, error) {
 	b, err := os.ReadFile(filepath.Join(confDir, name+".conf"))
+	if os.IsNotExist(err) {
+		return 0, false, nil
+	}
 	if err != nil {
-		return 0, false
+		return 0, false, err
 	}
-	var raw string
-	for _, line := range strings.Split(string(b), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+	var cap float64
+	err = profile.ParseConf(name, string(b), func(k, v string) error {
+		if k != "monthly_budget_usd" {
+			return nil
 		}
-		if k, v, ok := strings.Cut(line, "="); ok && strings.TrimSpace(k) == "monthly_budget_usd" {
-			raw = strings.TrimSpace(v)
+		amount, err := strconv.ParseFloat(v, 64)
+		if err != nil || amount <= 0 || strings.Trim(v, "0123456789.") != "" {
+			return fmt.Errorf("monthly_budget_usd for %q must be a positive number", name)
 		}
+		cap = amount
+		return nil
+	})
+	if err != nil {
+		return 0, false, err
 	}
-	if raw == "" {
-		return 0, false
-	}
-	v, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
-		return 0, false
-	}
-	return v, true
+	return cap, cap > 0, nil
 }
 
 // tapUsage sends the wire observer's estimates to the monthly gate and settles
@@ -223,19 +241,23 @@ func (g *BudgetGate) tapUsage(r *http.Response, lease *shim.Lease, track bool, p
 	shim.TapUsage(r, lease, pending)
 }
 
-// budgetErrorResponse builds the 429 response for an over-budget inference
-// request in Anthropic's error shape with x-should-retry: false so SDK clients
-// stop immediately instead of retrying a hard spend cap.
+// budgetErrorResponse refuses inference when the cap is reached or cannot be
+// determined. SDK clients must not retry until the budget or config is fixed.
 func budgetErrorResponse(r *http.Request, name string, spent, limit float64) (*http.Response, []byte) {
 	msg := fmt.Sprintf("monthly budget cap reached for profile '%s' ($%.2f / $%.2f); raise monthly_budget_usd with 'ccmorph set %s monthly_budget_usd <amount>' to continue",
 		name, spent, limit, name)
-	b := compactErrorJSON("rate_limit_error", msg)
+	status, kind := http.StatusTooManyRequests, "rate_limit_error"
+	if limit == 0 {
+		status, kind = http.StatusServiceUnavailable, "api_error"
+		msg = fmt.Sprintf("cannot verify the monthly budget for profile '%s'; check its configuration and try again", name)
+	}
+	b := compactErrorJSON(kind, msg)
 	h := make(http.Header)
 	h.Set("Content-Type", "application/json")
 	h.Set(shim.ShouldRetryHeader, "false")
 	return &http.Response{
-		StatusCode:    http.StatusTooManyRequests,
-		Status:        "429 Too Many Requests",
+		StatusCode:    status,
+		Status:        fmt.Sprintf("%d %s", status, http.StatusText(status)),
 		Proto:         "HTTP/1.1",
 		ProtoMajor:    1,
 		ProtoMinor:    1,

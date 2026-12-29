@@ -104,11 +104,16 @@ func parseServeArgs(args []string, stderr io.Writer) (serveConfig, int) {
 }
 
 func watchParentPID(pid int, stop <-chan struct{}) <-chan struct{} {
+	return watchParentPIDWithStart(pid, stop, proc.StartToken)
+}
+
+func watchParentPIDWithStart(pid int, stop <-chan struct{}, readStart func(int) (string, bool)) <-chan struct{} {
 	if pid <= 0 {
 		return nil
 	}
 	ch := make(chan struct{})
-	go proc.WatchParent(pid, "", nil, 500*time.Millisecond, stop, func() { close(ch) })
+	started, _ := readStart(pid)
+	go proc.WatchParent(pid, started, readStart, 500*time.Millisecond, stop, func() { close(ch) })
 	return ch
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/constant"
 	"go/importer"
 	"go/parser"
@@ -461,6 +462,59 @@ func scanShellQuote(fset *token.FileSet, files []*ast.File, _ *types.Package, in
 	return scanGuardNodes(fset, files, "util/paths", func(n ast.Node, _ []ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		return ok && shellQuoteCall(call, info)
+	})
+}
+
+// shellUnquoteOperand reports whether the literal is the search operand of a
+// strings.Replace/ReplaceAll undoing the shell requote idiom — a
+// reader, not a writer.
+func shellUnquoteOperand(lit ast.Expr, stack []ast.Node, info *types.Info) bool {
+	for i := len(stack) - 1; i >= 0; i-- {
+		switch p := stack[i].(type) {
+		case *ast.CallExpr:
+			switch guardMember(guardIdent(p.Fun), info, "strings") {
+			case "Replace", "ReplaceAll":
+			default:
+				return false
+			}
+			if len(p.Args) < 3 || p.Args[1] != lit {
+				return false
+			}
+			return guardString(p.Args[2], info) == "'"
+		case *ast.ParenExpr:
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// scanShellQuoteIdiom catches literals that spell the shell requote idiom in
+// any form, even when the quoting avoids the Replace family: a Join/Split
+// rewrite rebuilds util/paths.ShellQuote word for word and the call-shape
+// guard above cannot see it.
+func scanShellQuoteIdiom(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+	return scanGuardNodes(fset, files, "util/paths", func(n ast.Node, stack []ast.Node) bool {
+		var expr ast.Expr
+		switch n := n.(type) {
+		case *ast.BasicLit:
+			expr = n
+		case *ast.BinaryExpr:
+			expr = n
+		default:
+			return false
+		}
+		s := guardString(expr, info)
+		if !strings.Contains(s, `'\''`) && !strings.Contains(s, `'\\''`) {
+			return false
+		}
+		// settingscompose/fold.go only reads the idiom back off legacy usage
+		// hooks (#638): the unquote Replace and the quoted-word pattern are
+		// the two sanctioned reader uses.
+		if fset.PositionFor(expr.Pos(), false).Filename != "settingscompose/fold.go" {
+			return true
+		}
+		return !strings.Contains(s, `'\\''`) && !shellUnquoteOperand(expr, stack, info)
 	})
 }
 
@@ -924,6 +978,147 @@ func strip(v string) string { return s.ReplaceAll(v, "'", "") }
 	assertGuardFixture(t, "util/paths/quote.go", fixture, scanShellQuote)
 }
 
+func TestShellQuoteIdiomSingleOwner(t *testing.T) {
+	t.Parallel()
+	walkTypedPackages(t, func(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+		findings := scanShellQuoteIdiom(fset, files, pkg, info)
+		for i := range findings {
+			findings[i] += `: quote through util/paths.ShellQuote; only its unquote readers may spell the '\'' idiom`
+		}
+		return findings
+	})
+	const idiomFixture = `package sample
+import s "strings"
+func joined(v string) string { return s.Join(s.Split(v, "'"), "'\\''") }
+func requote(v string) string { return "'" + s.ReplaceAll(v, "'", "'\\''") + "'" }
+func unquote(v string) string { return s.ReplaceAll(v, "'\\''", "'") }
+var word = "'(?:[^']|'\\\\'')*'"
+const splitIdiom = "'" + "\\''"
+`
+	assertGuardFixture(t, "other/quote.go", idiomFixture, scanShellQuoteIdiom, 3, 4, 5, 6, 7)
+	assertGuardFixture(t, "util/paths/quote.go", idiomFixture, scanShellQuoteIdiom)
+	assertGuardFixture(t, "settingscompose/fold.go", idiomFixture, scanShellQuoteIdiom, 3, 4, 7)
+}
+
+// scanConfLineSplits guards the one conf-line grammar: profile.ParseConf
+// turns a <name>.conf line into a key and a value. Catch both readers that
+// split their own lines and parsers that receive conf bytes from a caller.
+func scanConfLineSplits(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+	confReaders := make(map[*ast.FuncDecl]bool)
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			var reads, names, splitsLines bool
+			ast.Inspect(fn, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.CallExpr:
+					callee := guardIdent(n.Fun)
+					reads = reads || guardMember(callee, info, "os") == "ReadFile"
+					if guardMember(callee, info, "strings") == "Split" && len(n.Args) == 2 {
+						splitsLines = splitsLines || guardString(n.Args[1], info) == "\n"
+					}
+				case *ast.BasicLit:
+					if n.Kind == token.STRING {
+						names = names || strings.HasSuffix(guardString(n, info), ".conf")
+					}
+				}
+				return true
+			})
+			name := strings.ToLower(fn.Name.Name)
+			parsesConfLines := splitsLines && strings.HasPrefix(name, "parse") && strings.Contains(name, "conf")
+			confReaders[fn] = reads && names || parsesConfLines
+		}
+	}
+	return scanGuardNodes(fset, files, "profile", func(n ast.Node, stack []ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		var fn *ast.FuncDecl
+		for i := len(stack) - 1; i >= 0; i-- {
+			if d, ok := stack[i].(*ast.FuncDecl); ok {
+				fn = d
+				break
+			}
+		}
+		if fn == nil || !confReaders[fn] {
+			return false
+		}
+		switch guardMember(guardIdent(call.Fun), info, "strings") {
+		case "Cut":
+			return len(call.Args) == 2 && guardString(call.Args[1], info) == "="
+		case "SplitN":
+			return len(call.Args) == 3 && guardString(call.Args[1], info) == "="
+		}
+		return false
+	})
+}
+
+func TestConfParsingSingleOwner(t *testing.T) {
+	t.Parallel()
+	walkTypedPackages(t, func(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+		findings := scanConfLineSplits(fset, files, pkg, info)
+		for i := range findings {
+			findings[i] += ": read <name>.conf through profile.ParseConf; only the profile package splits conf key=value lines"
+		}
+		return findings
+	})
+	// The actual pre-ParseConf pattern from agentproxy/budget.go (#1372).
+	assertGuardFixture(t, "agentproxy/budget.go", `package agentproxy
+import ("os"; "path/filepath"; "strings")
+func readConfBudget(confDir, name string) (float64, bool) {
+	b, err := os.ReadFile(filepath.Join(confDir, name+".conf"))
+	if err != nil {
+		return 0, false
+	}
+	var raw string
+	for _, line := range strings.Split(string(b), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok && k == "monthly_budget_usd" {
+			raw = v
+		}
+	}
+	caps := strings.SplitN(raw, "=", 2)
+	_ = caps
+	return 0, raw != ""
+}
+`, scanConfLineSplits, 10, 14)
+	assertGuardFixture(t, "cli/store/config_store_read.go", `package store
+import "strings"
+func parseStoreConf(data []byte) map[string]string {
+	fields := make(map[string]string)
+	for _, line := range strings.Split(string(data), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "#") {
+			fields[k] = v
+		}
+	}
+	return fields
+}
+`, scanConfLineSplits, 6)
+	assertGuardFixture(t, "agentproxy/list.go", `package agentproxy
+import ("os"; "path/filepath"; "strings")
+func readList(path string) []string {
+	b, err := os.ReadFile(filepath.Join(path, "list.conf"))
+	if err != nil {
+		return nil
+	}
+	return strings.Split(string(b), "\n")
+}
+func applyEnv(set []string) {
+	for _, kv := range set {
+		k, v, _ := strings.Cut(kv, "=")
+		_, _ = k, v
+	}
+}
+`, scanConfLineSplits)
+	assertGuardFixture(t, "profile/read.go", `package profile
+import "strings"
+func parse(line string) (string, string, bool) { return strings.Cut(line, "=") }
+`, scanConfLineSplits)
+}
+
 // Path operands are not user-facing diagnostic sentences.
 func isPathText(s string) bool {
 	return strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~/") || !strings.ContainsAny(s, " \t\r\n")
@@ -1275,7 +1470,9 @@ func scanWindowMarker(fset *token.FileSet, files []*ast.File, _ *types.Package, 
 			fset.PositionFor(e.Pos(), false).Filename == "profile/profile.go" {
 			return false
 		}
-		return strings.Contains(strings.ToLower(s), "[1m]")
+		// A regex matching the marker escapes the brackets and may fold case;
+		// strip the escapes so \[1m\], \[1M\] and (?i) forms read as the marker.
+		return strings.Contains(strings.ReplaceAll(strings.ToLower(s), `\`, ""), "[1m]")
 	})
 }
 
@@ -1289,12 +1486,14 @@ func TestWindowMarkerSingleOwner(t *testing.T) {
 		return findings
 	})
 	assertGuardFixture(t, "pkg/model.go", `package pkg
-import "strings"
+import ("regexp"; "strings")
 func strip(s string) string { return strings.TrimSuffix(s, "[1m]") }
 var model = "claude-opus[1m]"
 var upper = "claude-opus[1M]"
 var split = "claude-opus[" + "1m]"
-`, scanWindowMarker, 3, 4, 5, 6)
+var rx = regexp.MustCompile(`+"`\\[1m\\]$`"+`)
+var ci = regexp.MustCompile(`+"`(?i)\\[1m\\]$`"+`)
+`, scanWindowMarker, 3, 4, 5, 6, 7, 8)
 	assertGuardFixture(t, "util/modelid/model.go", `package modelid; const WindowMarker = "[1m]"`, scanWindowMarker)
 
 	modelid := types.NewPackage(windowMarkerOwner, "modelid")
@@ -1385,6 +1584,130 @@ func init() {}
 	}
 	if len(got) != 1 || got[0].Filename != "pkg/bad.go" {
 		t.Fatalf("self-test findings = %v, want [pkg/bad.go]", got)
+	}
+}
+
+// cliInDefaultBuild reports whether the file belongs to the default, untagged
+// build of package cli: //go:build lines are evaluated with only the
+// toolchain's own tags satisfied, so a ccmorph_test_harness file is not.
+func cliInDefaultBuild(f *ast.File) bool {
+	for _, c := range f.Comments {
+		if c.Pos() >= f.Package {
+			break
+		}
+		for _, cm := range c.List {
+			if !strings.HasPrefix(cm.Text, "//go:build ") {
+				continue
+			}
+			x, err := constraint.Parse(cm.Text)
+			if err != nil || !x.Eval(cliDefaultTag) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func cliDefaultTag(tag string) bool {
+	switch tag {
+	case runtime.GOOS, runtime.GOARCH:
+		return true
+	case "unix":
+		return slices.Contains([]string{"aix", "android", "darwin", "dragonfly", "freebsd", "illumos", "ios", "linux", "netbsd", "openbsd", "solaris"}, runtime.GOOS)
+	}
+	return false
+}
+
+// scanCliTestOnly flags test-harness dispatch named in the shipped build of
+// package cli: the stages map and the _env_keys verb belong to the harness
+// files behind the ccmorph_test_harness tag, never to the default build.
+func scanCliTestOnly(tree fs.FS) ([]string, error) {
+	var findings []string
+	files, err := walkNonTestGo(tree, func(p string, f *ast.File, fset *token.FileSet) {
+		if filepath.Dir(p) != "cli" || f.Name.Name != "cli" || !cliInDefaultBuild(f) {
+			return
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.Ident:
+				if n.Name == "stages" {
+					findings = append(findings, fset.PositionFor(n.Pos(), false).String())
+				}
+			case *ast.BasicLit:
+				if n.Kind == token.STRING {
+					if s, err := strconv.Unquote(n.Value); err == nil && s == "_env_keys" {
+						findings = append(findings, fset.PositionFor(n.Pos(), false).String())
+					}
+				}
+			}
+			return true
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	if files == 0 {
+		return nil, fmt.Errorf("cli test-only guard scanned zero Go files")
+	}
+	return findings, nil
+}
+
+func TestNoTestOnly(t *testing.T) {
+	t.Parallel()
+	findings, err := scanCliTestOnly(os.DirFS(repoRoot(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pos := range findings {
+		t.Errorf("%s: test-harness dispatch in the shipped cli build; keep the stages map and _env_keys behind the ccmorph_test_harness tag", pos)
+	}
+
+	synthetic := fstest.MapFS{
+		"cli/leak_env.go": {Data: []byte(`package cli
+func leak(a string) int {
+	if a == "_env_keys" {
+		return 0
+	}
+	return 1
+}
+`)},
+		"cli/leak_stage.go": {Data: []byte(`package cli
+func leak2(a []string) int { return stages[a[0]](nil, a) }
+`)},
+		"cli/harness.go": {Data: []byte(`//go:build ccmorph_test_harness
+
+package cli
+
+var stages = map[string]func(a []string) int{"--run-claude": func(a []string) int { return 0 }}
+
+func harness(a string) int {
+	if a == "_env_keys" {
+		return 0
+	}
+	return 1
+}
+`)},
+		"cli/prod_stub.go": {Data: []byte(`//go:build !ccmorph_test_harness
+
+package cli
+
+func prodStub() int { return 0 }
+`)},
+		"cli/sub/other.go": {Data: []byte(`package sub
+
+func other() int { return 0 }
+`)},
+	}
+	got, err := scanCliTestOnly(synthetic)
+	if err != nil {
+		t.Fatalf("self-test failed: %v", err)
+	}
+	var at []string
+	for _, f := range got {
+		at = append(at, f[:strings.LastIndexByte(f, ':')])
+	}
+	if !slices.Equal(at, []string{"cli/leak_env.go:3", "cli/leak_stage.go:2"}) {
+		t.Fatalf("self-test findings = %v, want [cli/leak_env.go:3 cli/leak_stage.go:2]", at)
 	}
 }
 

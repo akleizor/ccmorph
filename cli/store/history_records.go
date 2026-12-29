@@ -34,7 +34,7 @@ func historyTime(line string) (int64, bool) {
 	if err != nil {
 		return 0, false
 	}
-	n, ok := getKey(asObj(v), "timestamp").(json.Number)
+	n, ok := ordjson.GetKey(ordjson.AsObj(v), "timestamp").(json.Number)
 	if !ok {
 		return 0, false
 	}

@@ -259,7 +259,7 @@ func (l *launchController) runWithSignals(fn func() int) int {
 }
 
 func (l *launchController) runLaunchMain(args []string, ticket *budget.TicketBudget) int {
-	// One stage of the launch, for the zsh entry points and the tests.
+	// Only the tagged test harness can intercept a single stage.
 	if rc, handled := dispatchLaunchStage(l, args, ticket); handled {
 		return rc
 	}
@@ -299,25 +299,6 @@ func (l *launchController) runLaunchMain(args []string, ticket *budget.TicketBud
 		args, profileName, interactive, native = next.args, next.profile, false, true
 		relaySession = (relayFlow{session: l.session}).announceRelayNext(next)
 	}
-}
-
-func dispatchLaunchStage(l *launchController, args []string, ticket *budget.TicketBudget) (int, bool) {
-	if len(args) == 0 {
-		return 0, false
-	}
-	stage, ok := stages[args[0]]
-	if !ok {
-		return 0, false
-	}
-	if ticket.Metered() {
-		l.env.err("a metered launch requires a full session; use ccmorph run <profile>")
-		return 1, true
-	}
-	if usage, short := stageShort(args); short {
-		fmt.Fprintln(os.Stderr, usage)
-		return 2, true
-	}
-	return stage(l, args), true
 }
 
 func (rf relayFlow) announceRelayNext(next *relayNext) string {

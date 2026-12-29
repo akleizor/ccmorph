@@ -41,7 +41,7 @@ func PolicyPct(path string) (int64, bool) {
 	if err != nil {
 		return 0, false
 	}
-	doc := asObj(v)
+	doc := ordjson.AsObj(v)
 	if doc == nil {
 		return 0, false
 	}
@@ -69,8 +69,8 @@ func EffectivePct(conf string, layers []string) (string, bool) {
 			return wire.FormatG(v), true
 		}
 	}
-	env := asObj(getKey(settingscompose.MergedView(layers), "env"))
-	raw, isStr := getKey(env, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").(string)
+	env := ordjson.AsObj(ordjson.GetKey(settingscompose.MergedView(layers), "env"))
+	raw, isStr := ordjson.GetKey(env, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").(string)
 	if !isStr {
 		return "", false
 	}
@@ -131,7 +131,7 @@ func LaunchWindow(profile, model string, sources []string, withModelWindows bool
 	if pathErr == nil {
 		values = inputs.Windows()
 	}
-	models, _ := getKey(doc, "availableModels").([]any)
+	models, _ := ordjson.GetKey(doc, "availableModels").([]any)
 	best, modelWindows := offeredLaunchWindows(inputs, values, model, launchedRec, models, withModelWindows && pathErr == nil)
 	if best > 0 {
 		fields[4] = fmt.Sprint(best)

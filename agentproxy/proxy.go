@@ -443,9 +443,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u, origin, reqUR
 			return
 		}
 	}
-	if limit, spent, exceeded := p.gateBudget(d, d.billedProfile); exceeded {
-		p.opts.Logf("agent proxy: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, u.Path, d.billedProfile, spent, limit)
-		writeBudgetError(w, d.billedProfile, spent, limit)
+	if p.rejectOverBudget(w, r, d) {
 		return
 	}
 	if billable {
@@ -626,6 +624,18 @@ func applyDecision(out *http.Request, d *decision) {
 		}
 	}
 	replaceBody(out, d.body)
+}
+
+func (p *Proxy) rejectOverBudget(w http.ResponseWriter, r *http.Request, d *decision) bool {
+	limit, spent, exceeded := p.gateBudget(d, d.billedProfile)
+	if !exceeded {
+		return false
+	}
+	if limit > 0 {
+		p.opts.Logf("agent proxy: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, d.url.Path, d.billedProfile, spent, limit)
+	}
+	writeBudgetError(w, d.billedProfile, spent, limit)
+	return true
 }
 
 func (p *Proxy) gateBudget(d *decision, profile string) (limit, spent float64, exceeded bool) {
@@ -1000,7 +1010,9 @@ func (q quotaFallback) prepareQuotaFallback(r *http.Request, d *decision, resp *
 		tried[nextTarget] = true
 		billed := billingProfile(nextTarget, q.proxy.opts.Profile)
 		if limit, spent, exceeded := q.proxy.gateBudget(d, billed); exceeded {
-			q.proxy.opts.Logf("agent proxy: fallback blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, d.edge.origin.Path, billed, spent, limit)
+			if limit > 0 {
+				q.proxy.opts.Logf("agent proxy: fallback blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, d.edge.origin.Path, billed, spent, limit)
+			}
 			lastBlocked, _ = budgetErrorResponse(r, billed, spent, limit)
 			continue
 		}

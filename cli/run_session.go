@@ -284,12 +284,6 @@ func (flow sessionHistory) resumePermissionMode(id string) (string, bool) {
 	return ops.ResumePermissionMode(transcript)
 }
 
-// carrySession links session <id> into dst so Claude Code can resume it there;
-// false when the id is not a session id or no profile holds it.
-func (flow sessionHistory) carrySession(id, dst string) bool {
-	return flow.carrySessionFor(id, dst, true)
-}
-
 // sanitizeForeignThinkingFor reports whether resuming a transcript onto a
 // profile should strip synthetic "agy-thought" thinking signatures: true for
 // every target except provider=agy itself (including other type=provider

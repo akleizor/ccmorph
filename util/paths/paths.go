@@ -269,6 +269,6 @@ func Resolve(p string) string {
 const PrivateOwner = "ccmorph-owner"
 
 // PrivateOwnerStart sits beside PrivateOwner: the kernel's mark of when that
-// claude started (ProcStartToken), so the sweep knows the claude from a later
+// claude started (proc.StartToken), so the sweep knows the claude from a later
 // process that took its number without reading any clock (#218).
 const PrivateOwnerStart = "ccmorph-owner-start"

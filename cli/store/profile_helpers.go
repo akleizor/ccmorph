@@ -55,11 +55,11 @@ type EffortRow struct{ Model, Effort string }
 // document (JSON), by model name.
 func EffortRows(doc string) []EffortRow {
 	v, err := ordjson.Parse([]byte(doc))
-	d := asObj(v)
+	d := ordjson.AsObj(v)
 	if err != nil || d == nil {
 		return nil
 	}
-	rows := asObj(getKey(d, "modelSettings"))
+	rows := ordjson.AsObj(ordjson.GetKey(d, "modelSettings"))
 	if rows == nil {
 		return nil
 	}
@@ -68,7 +68,7 @@ func EffortRows(doc string) []EffortRow {
 	var out []EffortRow
 	for _, k := range keys {
 		rv, _ := rows.Get(k)
-		out = append(out, EffortRow{k, pyStr(getKey(asObj(rv), "effortLevel"))})
+		out = append(out, EffortRow{k, pyStr(ordjson.GetKey(ordjson.AsObj(rv), "effortLevel"))})
 	}
 	return out
 }
@@ -76,11 +76,11 @@ func EffortRows(doc string) []EffortRow {
 // SavedProviderModels are the picker values saved in a provider's .claude.json.
 func SavedProviderModels(claudeJSON string) (values []string) {
 	var rows []any
-	if v, err := loadJSON(claudeJSON); err == nil {
-		rows, _ = getKey(asObj(v), "additionalModelOptionsCache").([]any)
+	if v, err := ordjson.ReadFile(claudeJSON); err == nil {
+		rows, _ = ordjson.GetKey(ordjson.AsObj(v), "additionalModelOptionsCache").([]any)
 	}
 	for _, r := range rows {
-		if value, ok := getKey(asObj(r), "value").(string); ok && value != "" && !hasSpace(value) {
+		if value, ok := ordjson.GetKey(ordjson.AsObj(r), "value").(string); ok && value != "" && !hasSpace(value) {
 			values = append(values, value)
 		}
 	}
@@ -90,14 +90,14 @@ func SavedProviderModels(claudeJSON string) (values []string) {
 // SettingsValid reports whether every existing file named is a JSON object.
 func SettingsValid(paths ...string) bool {
 	for _, p := range paths {
-		v, err := loadJSON(p)
+		v, err := ordjson.ReadFile(p)
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
 			return false
 		}
-		if asObj(v) == nil {
+		if ordjson.AsObj(v) == nil {
 			return false
 		}
 	}
@@ -107,15 +107,15 @@ func SettingsValid(paths ...string) bool {
 // UnwireStatusline drops the statusLine of the settings file at path when its
 // command is one ccmorph itself once wired (one of owned).
 func UnwireStatusline(path string, owned ...string) error {
-	v, err := loadJSON(path)
+	v, err := ordjson.ReadFile(path)
 	if err != nil {
 		return nil
 	}
-	doc := asObj(v)
+	doc := ordjson.AsObj(v)
 	if doc == nil {
 		return nil
 	}
-	cmd, _ := getKey(asObj(getKey(doc, "statusLine")), "command").(string)
+	cmd, _ := ordjson.GetKey(ordjson.AsObj(ordjson.GetKey(doc, "statusLine")), "command").(string)
 	if cmd == "" || !slices.Contains(owned, cmd) {
 		return nil
 	}

@@ -116,7 +116,7 @@ deps:
   quota:
     mayDependOn: [leaf, netroute, domain, util, agymodel, bridge, shim]
   agentproxy:
-    mayDependOn: [leaf, netroute, domain, util, daemonclient, shim, quota]
+    mayDependOn: [leaf, netroute, domain, daemonclient, shim, quota]
   router:
     mayDependOn: [leaf, netroute, domain, util, agymodel, shim, quota, agentproxy]
   quirks:

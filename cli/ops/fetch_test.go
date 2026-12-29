@@ -160,6 +160,17 @@ func TestFetchLoopbackNoproxyArgs(t *testing.T) {
 	}
 }
 
+func TestIsLoopbackURLMatchesNetroute(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{"http://127.0.0.1.", "http://localhost.", "http://127.0.0.1", "ftp://localhost", "%"} {
+		u, err := url.Parse(raw)
+		want := err == nil && (u.Scheme == "http" || u.Scheme == "https") && netroute.Loopback(u)
+		if got := IsLoopbackURL(raw); got != want {
+			t.Errorf("IsLoopbackURL(%q) = %t, want %t", raw, got, want)
+		}
+	}
+}
+
 // TestFetchModelsBypassesAmbientProxyForLoopback proves end to end with real
 // curl that ModelsAnswerWhy reaches a loopback bridge directly under hostile
 // all_proxy/http_proxy and sends nothing (neither request nor bridge key) to

@@ -341,7 +341,7 @@ func assertProcessGone(t *testing.T, pid int, label string) {
 	}
 }
 
-func assertSeparateHookGroups(t *testing.T, envPID, hookPID, parentPID int) {
+func assertHookProcessGroups(t *testing.T, envPID, hookPID, parentPID int) {
 	t.Helper()
 	envPGID, err := syscall.Getpgid(envPID)
 	if err != nil {
@@ -463,7 +463,7 @@ func TestRunCommandContextCancelStopsGroupGracefully(t *testing.T) {
 
 	envPID := waitForPIDFile(t, waitCtx, fx.readyFile)
 	hookPID := waitForPIDFile(t, waitCtx, fx.hookFile)
-	assertSeparateHookGroups(t, envPID, hookPID, os.Getpid())
+	assertHookProcessGroups(t, envPID, hookPID, os.Getpid())
 
 	cancelCmd()
 	select {
@@ -533,7 +533,7 @@ func TestServingSIGTERMStopsProfileEnvGroupGracefully(t *testing.T) {
 
 	envPID := waitForPIDFile(t, ctx, fx.readyFile)
 	hookPID := waitForPIDFile(t, ctx, fx.hookFile)
-	assertSeparateHookGroups(t, envPID, hookPID, cmd.Process.Pid)
+	assertHookProcessGroups(t, envPID, hookPID, cmd.Process.Pid)
 
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)

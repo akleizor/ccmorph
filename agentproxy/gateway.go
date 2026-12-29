@@ -308,7 +308,9 @@ func (g *Gateway) checkGatewayBudget(w http.ResponseWriter, r *http.Request, pro
 			g.opts.Logf("gateway: budget read for %s failed: %v", prof, err)
 		}
 		if exceeded {
-			g.opts.Logf("gateway: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, restPath, prof, spent, limit)
+			if limit > 0 {
+				g.opts.Logf("gateway: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, restPath, prof, spent, limit)
+			}
 			writeBudgetError(w, prof, spent, limit)
 			return false, false
 		}

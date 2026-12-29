@@ -27,6 +27,27 @@ from httpstub import StubServer
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_production_core_does_not_dispatch_harness_modes(tmp_path):
+    state = tmp_path / "state"
+    marker = state / "profiles/nope/marker"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("keep")
+    env = {"HOME": str(tmp_path), "PATH": str(tmp_path),
+           "_CCMORPH_DIR": str(state), "_CCMORPH_PROFILE_DIRS": str(marker.parent.parent)}
+    core = str(ROOT / "libexec/ccmorph-core")
+
+    env_keys = subprocess.run([core, "cli", "main", "_env_keys", "backend"], env=env,
+                              capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert env_keys.returncode == 1
+    assert "unknown command '_env_keys'" in env_keys.stderr
+    assert not env_keys.stdout
+
+    removed = subprocess.run([core, "launch", "--remove-profile", "nope"], env=env,
+                             capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert removed.returncode == 127, removed.stderr
+    assert marker.read_text() == "keep"
+
+
 def conf_fields(path):
     """The conf's parsed key=value pairs. A save may regroup lines canonically;
     what it must never do is change, add or drop a field."""
@@ -65,7 +86,7 @@ TOO_DEEP_TO_DECODE = '{"sandbox":' + "[" * 2_000_000 + "0" + "]" * 2_000_000 + "
 
 
 # The core's config-store, for operations no verb exposes.
-STORE_FN = '_ccm_config_store() { _ccm_launch_core --config-store "$1" "$2" "${3:-}"; }\n'
+STORE_FN = '_ccm_config_store() { _ccm_stage_core --config-store "$1" "$2" "${3:-}"; }\n'
 
 
 class ConfigurationSaveTest(unittest.TestCase):
@@ -171,7 +192,7 @@ class ConfigurationSaveTest(unittest.TestCase):
                     'ANTHROPIC_DEFAULT_OPUS_MODEL': 'stale'},
             'enabledPlugins': {'test@example': True},
             'permissions': {'deny': ['Bash(rm *)']}}))
-        result = subprocess.run(['zsh', '-fc', 'source "$1"; _ccm_launch_core --project model-settings demo --acw none --',
+        result = subprocess.run(['zsh', '-fc', 'source "$1"; _ccm_stage_core --project model-settings demo --acw none --',
                                  '_', str(ROOT / 'tests/harness/ccmorph.sh')],
                                 env=self.env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -325,7 +346,7 @@ class ConfigurationSaveTest(unittest.TestCase):
         """Run a launch's projection the way it ran before GH-433 -- prepare-launch,
         then materialize (`pair`) -- or through the helper that folds them (`one`),
         with the same options and launch environment."""
-        script = 'source "$1"; shift; _ccm_launch_core --project "$1" demo "${@:2}"'
+        script = 'source "$1"; shift; _ccm_stage_core --project "$1" demo "${@:2}"'
         return subprocess.run(
             ['zsh', '-fc', script, '_', str(ROOT / 'tests/harness/ccmorph.sh'), style,
              *opts, '--', *penv],

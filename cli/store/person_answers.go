@@ -79,10 +79,10 @@ func SeedPersonAnswers(profiles, name, folder string) (PersonGaps, error) {
 // asking. A projects tree it cannot read counts as untrusted.
 func personGaps(doc *ordjson.Obj, folder string) PersonGaps {
 	gaps := PersonGaps{Onboarding: true, Trust: true}
-	if ordjson.Truthy(getKey(doc, "hasCompletedOnboarding")) {
+	if ordjson.Truthy(ordjson.GetKey(doc, "hasCompletedOnboarding")) {
 		gaps.Onboarding = false
 	}
-	if entry, err := folderEntry(doc, folder); err == nil && entry != nil && ordjson.Truthy(getKey(entry, "hasTrustDialogAccepted")) {
+	if entry, err := folderEntry(doc, folder); err == nil && entry != nil && ordjson.Truthy(ordjson.GetKey(entry, "hasTrustDialogAccepted")) {
 		gaps.Trust = false
 	}
 	return gaps
@@ -96,7 +96,7 @@ func folderEntry(doc *ordjson.Obj, folder string) (*ordjson.Obj, error) {
 	if !ok || v == nil {
 		return nil, nil
 	}
-	projects := asObj(v)
+	projects := ordjson.AsObj(v)
 	if projects == nil {
 		return nil, errors.New("projects is not a JSON object")
 	}
@@ -104,7 +104,7 @@ func folderEntry(doc *ordjson.Obj, folder string) (*ordjson.Obj, error) {
 	if !ok || entry == nil {
 		return nil, nil
 	}
-	o := asObj(entry)
+	o := ordjson.AsObj(entry)
 	if o == nil {
 		return nil, errors.New("the entry for " + folder + " is not a JSON object")
 	}
@@ -165,21 +165,21 @@ func readPersonDoc(path string) (personDoc, bool) {
 // every other key and projects entry stays as it is.
 func seedPerson(doc *ordjson.Obj, docs []personDoc, folder string) (bool, error) {
 	dirty := false
-	if !ordjson.Truthy(getKey(doc, "hasCompletedOnboarding")) {
+	if !ordjson.Truthy(ordjson.GetKey(doc, "hasCompletedOnboarding")) {
 		for _, d := range docs {
-			if ordjson.Truthy(getKey(d.doc, "hasCompletedOnboarding")) {
+			if ordjson.Truthy(ordjson.GetKey(d.doc, "hasCompletedOnboarding")) {
 				doc.Set("hasCompletedOnboarding", true)
 				dirty = true
 				break
 			}
 		}
 	}
-	if t, ok := getKey(doc, "theme").(string); !ok || t == "" {
+	if t, ok := ordjson.GetKey(doc, "theme").(string); !ok || t == "" {
 		// Two profiles can carry two themes; the person's choice is the one they
 		// answered last, which the newest-written source holds.
 		var newest *personDoc
 		for i := range docs {
-			if s, ok := getKey(docs[i].doc, "theme").(string); !ok || s == "" {
+			if s, ok := ordjson.GetKey(docs[i].doc, "theme").(string); !ok || s == "" {
 				continue
 			}
 			if newest == nil || docs[i].mtime.After(newest.mtime) {
@@ -187,7 +187,7 @@ func seedPerson(doc *ordjson.Obj, docs []personDoc, folder string) (bool, error)
 			}
 		}
 		if newest != nil {
-			doc.Set("theme", getKey(newest.doc, "theme"))
+			doc.Set("theme", ordjson.GetKey(newest.doc, "theme"))
 			dirty = true
 		}
 	}
@@ -208,11 +208,11 @@ func seedTrust(doc *ordjson.Obj, docs []personDoc, folder string) (bool, error) 
 	}
 	dirty := false
 	for _, k := range []string{"hasTrustDialogAccepted", "hasCompletedProjectOnboarding"} {
-		if ordjson.Truthy(getKey(entry, k)) {
+		if ordjson.Truthy(ordjson.GetKey(entry, k)) {
 			continue
 		}
 		for _, d := range docs {
-			if e, err := folderEntry(d.doc, folder); err == nil && e != nil && ordjson.Truthy(getKey(e, k)) {
+			if e, err := folderEntry(d.doc, folder); err == nil && e != nil && ordjson.Truthy(ordjson.GetKey(e, k)) {
 				entry.Set(k, true)
 				dirty = true
 				break
@@ -222,7 +222,7 @@ func seedTrust(doc *ordjson.Obj, docs []personDoc, folder string) (bool, error) 
 	if !dirty {
 		return false, nil
 	}
-	projects := asObj(getKey(doc, "projects"))
+	projects := ordjson.AsObj(ordjson.GetKey(doc, "projects"))
 	if projects == nil {
 		projects = ordjson.New()
 		doc.Set("projects", projects)

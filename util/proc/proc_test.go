@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -34,6 +35,25 @@ func TestProbeTellsTheThreeAnswersApart(t *testing.T) {
 	for _, pid := range []int{0, -1, -os.Getpid(), math.MaxInt32 + 1 + os.Getpid()} {
 		if got := Probe(pid); got != Gone {
 			t.Errorf("pid %d names no process: %v, want Gone", pid, got)
+		}
+	}
+}
+
+func TestStartTokenIdentifiesLiveProcess(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" && !(runtime.GOOS == "freebsd" && runtime.GOARCH == "amd64") {
+		t.Skip("no start-token reader for this platform")
+	}
+	pid := os.Getpid()
+	started, ok := StartToken(pid)
+	if !ok || started == "" || !ParentAlive(pid, started, StartToken) {
+		t.Fatalf("own PID did not retain its start identity: %q, %v", started, ok)
+	}
+	if ParentAlive(pid, started+"-stale", StartToken) {
+		t.Fatal("a live process with a mismatched start token was accepted")
+	}
+	for _, invalid := range []int{-1, 0, math.MaxInt32, math.MaxInt32 + 1} {
+		if started, ok := StartToken(invalid); ok || started != "" {
+			t.Errorf("StartToken(%d) = (%q, %v), want no token", invalid, started, ok)
 		}
 	}
 }

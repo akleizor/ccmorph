@@ -30,10 +30,10 @@ func checkAnswers(t *testing.T, path, folder, theme string) {
 	if err != nil {
 		t.Fatalf("%s: %v", path, err)
 	}
-	if !ordjson.Truthy(getKey(doc, "hasCompletedOnboarding")) {
+	if !ordjson.Truthy(ordjson.GetKey(doc, "hasCompletedOnboarding")) {
 		t.Fatalf("onboarding not carried: %s", mustRead(t, path))
 	}
-	if got, _ := getKey(doc, "theme").(string); got != theme {
+	if got, _ := ordjson.GetKey(doc, "theme").(string); got != theme {
 		t.Fatalf("theme = %q, want %q: %s", got, theme, mustRead(t, path))
 	}
 	entry, err := folderEntry(doc, folder)
@@ -41,7 +41,7 @@ func checkAnswers(t *testing.T, path, folder, theme string) {
 		t.Fatalf("no trust entry for %s: %s (%v)", folder, mustRead(t, path), err)
 	}
 	for _, k := range []string{"hasTrustDialogAccepted", "hasCompletedProjectOnboarding"} {
-		if !ordjson.Truthy(getKey(entry, k)) {
+		if !ordjson.Truthy(ordjson.GetKey(entry, k)) {
 			t.Fatalf("%s not carried: %s", k, mustRead(t, path))
 		}
 	}
@@ -191,10 +191,10 @@ func TestSeedPersonAnswersKeepsThePersonsOwnChoices(t *testing.T) {
 		if err != nil || entry == nil {
 			t.Fatalf("no trust entry: %s (%v)", mustRead(t, target), err)
 		}
-		if !ordjson.Truthy(getKey(entry, "hasTrustDialogAccepted")) || !ordjson.Truthy(getKey(entry, "hasCompletedProjectOnboarding")) {
+		if !ordjson.Truthy(ordjson.GetKey(entry, "hasTrustDialogAccepted")) || !ordjson.Truthy(ordjson.GetKey(entry, "hasCompletedProjectOnboarding")) {
 			t.Fatalf("the trust answer was not carried: %s", mustRead(t, target))
 		}
-		if tools, ok := getKey(entry, "allowedTools").([]any); !ok || len(tools) != 1 {
+		if tools, ok := ordjson.GetKey(entry, "allowedTools").([]any); !ok || len(tools) != 1 {
 			t.Fatalf("the entry's own keys did not survive: %s", mustRead(t, target))
 		}
 	})

@@ -83,7 +83,7 @@ func SkipNotice(name, repair string) string {
 func Advise(msg string) string {
 	o := ordjson.New()
 	o.Set("systemMessage", msg)
-	return jsonOut(o)
+	return ordjson.CompactString(o)
 }
 
 // fzfProjectPage is fzf's project page: the install step on a machine whose

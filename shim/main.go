@@ -270,12 +270,17 @@ func Shutdown(srv *http.Server, ln net.Listener, timeout time.Duration) error {
 }
 
 func watchShimParent(ctx context.Context, parentPID []string) <-chan struct{} {
+	return watchShimParentWithStart(ctx, parentPID, proc.StartToken)
+}
+
+func watchShimParentWithStart(ctx context.Context, parentPID []string, readStart func(int) (string, bool)) <-chan struct{} {
 	if len(parentPID) != 1 {
 		return nil
 	}
 	parentGone := make(chan struct{})
 	// Die with the launcher even under SIGKILL, which no in-process cleanup can cover.
 	watched, _ := strconv.Atoi(parentPID[0])
-	go proc.WatchParent(watched, "", nil, 2*time.Second, ctx.Done(), func() { close(parentGone) })
+	started, _ := readStart(watched)
+	go proc.WatchParent(watched, started, readStart, 2*time.Second, ctx.Done(), func() { close(parentGone) })
 	return parentGone
 }

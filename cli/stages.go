@@ -1,9 +1,13 @@
+//go:build ccmorph_test_harness
+
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 	"os"
 	"slices"
 	"strings"
@@ -102,7 +106,14 @@ var stages = map[string]func(l *launchController, args []string) int{
 		if rec.Window == 0 {
 			return 1
 		}
-		fmt.Println(rec.JSON())
+		b, _ := json.Marshal(struct {
+			Window   int64  `json:"window"`
+			SendID   string `json:"send_id"`
+			Source   string `json:"source"`
+			Unprobed bool   `json:"unprobed,omitempty"`
+			Budget   int64  `json:"budget,omitempty"`
+		}{rec.Window, rec.SendID, rec.Source, rec.Unprobed, rec.Budget})
+		fmt.Println(string(b))
 		return 0
 	},
 	"--prelaunch": func(l *launchController, args []string) int {
@@ -114,7 +125,7 @@ var stages = map[string]func(l *launchController, args []string) int{
 	},
 	// <id> <dst>: rc 1 when nothing was carried
 	"--carry-session": func(l *launchController, args []string) int {
-		return rc(l.env.history().carrySession(args[1], args[2]))
+		return rc(l.env.history().carrySessionFor(args[1], args[2], true))
 	},
 	"--models-json": func(l *launchController, args []string) int { // <profile> [base] [key]: the /v1/models listing
 		out, ok := (&contextProjector{env: l.env}).modelsJSON(args[1], args[2:]...)
@@ -124,9 +135,6 @@ var stages = map[string]func(l *launchController, args []string) int{
 		return rc(ok)
 	},
 	// <word>: rc 0 when the installed claude names it
-	"--model-known": func(l *launchController, args []string) int {
-		return (routeInspector{env: l.env}).modelKnown(args[1], args[2])
-	}, // <profile> <model>: 0 served, 1 not, 2 cannot tell
 	"--profile-ok": func(l *launchController, args []string) int { return rc(store.ProfileOK(l.env.profileDirs, args[1])) },
 	// <op> <profile> [key]: the store's text; the change and materialize argv come
 	// from _CCM_CONFIG_{MODEL,EFFORT,SNAPSHOT,TYPE,ENDPOINT,CREDENTIAL} and _CCM_MATERIALIZE
@@ -190,7 +198,6 @@ var stageOperands = map[string]struct {
 	"--remove-profile":      {1, "<profile>"},
 	"--carry-session":       {2, "<id> <dst>"},
 	"--models-json":         {1, "<profile> [base] [key]"},
-	"--model-known":         {2, "<profile> <model>"},
 	"--profile-ok":          {1, "<profile>"},
 	"--config-store":        {2, "<op> <profile> [key]"},
 	"--listing-has-unsized": {2, "<profile> <listing json>"},
@@ -208,4 +215,23 @@ func stageShort(args []string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimSpace("usage: ccmorph-core launch " + args[0] + " " + op.usage), true
+}
+
+func dispatchLaunchStage(l *launchController, args []string, ticket *budget.TicketBudget) (int, bool) {
+	if len(args) == 0 {
+		return 0, false
+	}
+	stage, ok := stages[args[0]]
+	if !ok {
+		return 0, false
+	}
+	if ticket.Metered() {
+		l.env.err("a metered launch requires a full session; use ccmorph run <profile>")
+		return 1, true
+	}
+	if usage, short := stageShort(args); short {
+		fmt.Fprintln(os.Stderr, usage)
+		return 2, true
+	}
+	return stage(l, args), true
 }

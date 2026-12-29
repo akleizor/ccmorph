@@ -124,7 +124,7 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 			}
 			printStoreValue(out, fields, a.Key)
 		} else {
-			fmt.Fprintln(out, jsonOut(s.projected))
+			fmt.Fprintln(out, ordjson.CompactString(s.projected))
 		}
 		return 0, "", nil
 	}
@@ -134,12 +134,12 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 	switch {
 	case a.Op == "prepare-launch":
 		if len(a.Materialize) == 0 {
-			fmt.Fprintln(out, jsonOut(s.projected))
+			fmt.Fprintln(out, ordjson.CompactString(s.projected))
 		}
 	case a.Op == "seed-model-defaults" && a.Key == "model":
 		printStoreValue(out, s.defaults, "model")
 	}
-	return 0, jsonOut(s.projected), nil
+	return 0, ordjson.CompactString(s.projected), nil
 }
 
 func printStoreValue(out io.Writer, fields *ordjson.Obj, key string) {
@@ -169,7 +169,7 @@ func saveStoreState(a StoreArgs, s *storeState, layerWrite bool, errw io.Writer)
 	if a.Wrote != nil && wrote {
 		*a.Wrote = true
 	}
-	removeReplacedStoreCredential(a, s.lines, credentialField)
+	removeReplacedStoreCredential(a, s.fields, credentialField)
 	return nil
 }
 
@@ -249,7 +249,7 @@ func buildStoreChanges(a StoreArgs, defaults *ordjson.Obj) (*ordjson.Obj, string
 func renderStoreConf(lines []string, changes *ordjson.Obj) []byte {
 	var kept []string
 	for _, line := range lines {
-		k, _, _ := strings.Cut(line, "=")
+		k, _, _ := profile.ParseConfLine("", line) // the store has already validated these lines
 		if !changes.Has(k) {
 			kept = append(kept, line)
 		}
@@ -296,11 +296,11 @@ func clearLaunchStoreLayer(doc *ordjson.Obj, mappingKeys []string) error {
 	}
 	for _, k := range rows.Keys() {
 		rv, _ := rows.Get(k)
-		if row := asObj(rv); row != nil {
+		if row := ordjson.AsObj(rv); row != nil {
 			row.Delete("effortLevel")
 		}
 	}
-	if env := asObj(getKey(doc, "env")); env != nil {
+	if env := ordjson.AsObj(ordjson.GetKey(doc, "env")); env != nil {
 		for _, name := range append([]string{"ANTHROPIC_MODEL", "CLAUDE_CODE_EFFORT_LEVEL"}, mappingKeys...) {
 			env.Delete(name)
 		}
@@ -397,15 +397,13 @@ func rollbackStoreTargets(applied []storeTarget, errw io.Writer) error {
 	return nil
 }
 
-func removeReplacedStoreCredential(a StoreArgs, lines []string, credentialField string) {
+func removeReplacedStoreCredential(a StoreArgs, fields *ordjson.Obj, credentialField string) {
 	// A replacement stops referencing the old login item. Remove it only
 	// after the new conf is committed; a failed save still needs the old item.
 	if runtime.GOOS == "darwin" && !a.Change.KeepCredential && credentialField != "" {
-		for _, line := range lines {
-			key, old, _ := strings.Cut(line, "=")
-			if key == credentialField && old != a.Change.Credential && profile.IsLoginKeychainRef(old) {
-				keychainDeleteRef(old)
-			}
+		old, _ := ordjson.GetKey(fields, credentialField).(string)
+		if old != a.Change.Credential && profile.IsLoginKeychainRef(old) {
+			keychainDeleteRef(old)
 		}
 	}
 }

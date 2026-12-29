@@ -250,14 +250,14 @@ func TestProvisionProfileHoldsTheLiveLockAcrossReadAndRename(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if doc.Has("oauth:tokenCache") || !ordjson.Truthy(getKey(doc, "numStartups")) || !ordjson.Truthy(getKey(doc, "concurrent")) {
+	if doc.Has("oauth:tokenCache") || !ordjson.Truthy(ordjson.GetKey(doc, "numStartups")) || !ordjson.Truthy(ordjson.GetKey(doc, "concurrent")) {
 		t.Fatalf("config.json must lose the auth key and keep existing and concurrent fields: %s", mustRead(t, cfg))
 	}
 	doc, err = loadObj(claudeJSON, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if doc.Has("oauthAccount") || !ordjson.Truthy(getKey(doc, "numStartups")) || !ordjson.Truthy(getKey(doc, "concurrent")) {
+	if doc.Has("oauthAccount") || !ordjson.Truthy(ordjson.GetKey(doc, "numStartups")) || !ordjson.Truthy(ordjson.GetKey(doc, "concurrent")) {
 		t.Fatalf(".claude.json must lose the auth key and keep existing and concurrent fields: %s", mustRead(t, claudeJSON))
 	}
 }

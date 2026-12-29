@@ -411,7 +411,7 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 		"daemonclient":   {"leaf", "domain", "bridge"},
 		"shim":           {"leaf", "netroute", "domain"},
 		"quota":          {"leaf", "netroute", "domain", "util", "agymodel", "bridge", "shim"},
-		"agentproxy":     {"leaf", "netroute", "domain", "util", "daemonclient", "shim", "quota"},
+		"agentproxy":     {"leaf", "netroute", "domain", "daemonclient", "shim", "quota"},
 		"router":         {"leaf", "netroute", "domain", "util", "agymodel", "shim", "quota", "agentproxy"},
 		"quirks":         {"leaf", "shim"},
 		"translator":     {"leaf", "netroute", "domain", "shim"},

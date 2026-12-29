@@ -1,52 +1,64 @@
 package util
 
 import (
+	"bufio"
 	"bytes"
+	"errors"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
 	"slices"
+	"unicode/utf8"
 
 	"github.com/akleizor/ccmorph/ordjson"
 )
 
 const transcriptTailBytes = 256 << 10
 
-func openTranscript(path string) (f *os.File, real string, size int64, ok bool) {
-	real, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return nil, "", 0, false
-	}
-	f, size, ok = openOwnedRegular(real, os.Geteuid(), false)
-	if !ok {
-		return nil, "", 0, false
-	}
-	return f, real, size, true
+// Transcript is an opened, same-owner regular transcript.
+type Transcript struct {
+	*os.File
+	size int64
 }
 
 // OpenTranscript resolves symlinks and opens a same-owner regular transcript
-// without blocking on FIFOs (#410).
-func OpenTranscript(path string) (*os.File, bool) {
-	f, _, _, ok := openTranscript(path)
-	return f, ok
-}
-
-// readTranscriptTail resolves symlinks and reads the last 256 KiB of a
-// same-owner regular transcript without blocking on FIFOs (#410).
-func readTranscriptTail(path string) (b []byte, ok bool) {
-	f, _, size, ok := openTranscript(path)
+// without blocking on FIFOs (#410). The caller closes the returned file.
+func OpenTranscript(path string) (*Transcript, bool) {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, false
+	}
+	f, size, ok := openOwnedRegular(real, os.Geteuid(), false)
 	if !ok {
 		return nil, false
 	}
-	defer f.Close()
-	off := int64(0)
-	if size > transcriptTailBytes {
-		off = size - transcriptTailBytes
+	return &Transcript{File: f, size: size}, true
+}
+
+// FindLastMain searches the last 256 KiB for a matching main-conversation
+// record. If fallback is set and no record matches, it searches the rest.
+func (t *Transcript) FindLastMain(fallback bool, match func(*ordjson.Obj) (string, bool)) (string, bool) {
+	off := max(int64(0), t.size-transcriptTailBytes)
+	b, ok := t.readFrom(off)
+	if !ok {
+		return "", false
 	}
-	if _, err := f.Seek(off, io.SeekStart); err != nil {
+	if got, found := findLastMain(b, match); found || !fallback || off == 0 {
+		return got, found
+	}
+	b, ok = t.readFrom(0)
+	if !ok {
+		return "", false
+	}
+	return findLastMain(b, match)
+}
+
+func (t *Transcript) readFrom(off int64) ([]byte, bool) {
+	if _, err := t.Seek(off, io.SeekStart); err != nil {
 		return nil, false
 	}
-	b, err := io.ReadAll(f)
+	b, err := io.ReadAll(t)
 	if err != nil {
 		return nil, false
 	}
@@ -58,11 +70,11 @@ func readTranscriptTail(path string) (b []byte, ok bool) {
 	return b, true
 }
 
-func scanTranscriptTail(b []byte, match func(*ordjson.Obj) (string, bool)) (string, bool) {
+func findLastMain(b []byte, match func(*ordjson.Obj) (string, bool)) (string, bool) {
 	for _, line := range slices.Backward(bytes.Split(b, []byte{'\n'})) {
 		v, err := ordjson.Parse(line)
 		r := asObj(v)
-		if err != nil || r == nil {
+		if err != nil || r == nil || !mainTranscriptRecord(r) {
 			continue
 		}
 		if got, ok := match(r); ok {
@@ -72,19 +84,90 @@ func scanTranscriptTail(b []byte, match func(*ordjson.Obj) (string, bool)) (stri
 	return "", false
 }
 
-func notSidechain(r *ordjson.Obj) bool { return getKey(r, "isSidechain") != true }
+func mainTranscriptRecord(r *ordjson.Obj) bool { return getKey(r, "isSidechain") != true }
+
+type transcriptRecord struct{ *ordjson.Obj }
+
+// MainRecords walks forward from the current offset, skipping sidechains and
+// malformed JSON. A candidate filter can skip object lines before parsing;
+// escaped records still reach the parser. A terminal read or format error is
+// yielded once.
+func (t *Transcript) MainRecords(candidate func([]byte) bool) iter.Seq2[transcriptRecord, error] {
+	return func(yield func(transcriptRecord, error) bool) {
+		r := bufio.NewReaderSize(t, 64<<10)
+		var longLine []byte
+		for {
+			line, invalidJSON, err := readTranscriptLine(r, &longLine)
+			record, parseErr := mainRecordLine(line, invalidJSON, candidate)
+			if parseErr != nil {
+				yield(transcriptRecord{}, parseErr)
+				return
+			}
+			if record.Obj != nil && !yield(record, nil) {
+				return
+			}
+			if err != nil {
+				if err != io.EOF {
+					yield(transcriptRecord{}, err)
+				}
+				return
+			}
+		}
+	}
+}
+
+func mainRecordLine(line []byte, invalidJSON bool, candidate func([]byte) bool) (transcriptRecord, error) {
+	if !utf8.Valid(line) {
+		return transcriptRecord{}, errors.New("invalid UTF-8 in transcript")
+	}
+	line = bytes.TrimLeft(line, " \t\r\n")
+	if invalidJSON || len(line) == 0 || (line[0] == '{' && !candidate(line) && !bytes.Contains(line, []byte(`\u`))) {
+		return transcriptRecord{}, nil
+	}
+	v, err := ordjson.Parse(line)
+	if err != nil {
+		return transcriptRecord{}, nil
+	}
+	obj := asObj(v)
+	if obj == nil {
+		return transcriptRecord{}, errors.New("transcript record is not an object")
+	}
+	if !mainTranscriptRecord(obj) {
+		return transcriptRecord{}, nil
+	}
+	return transcriptRecord{obj}, nil
+}
+
+func readTranscriptLine(r *bufio.Reader, scratch *[]byte) ([]byte, bool, error) {
+	line, err := r.ReadSlice('\n')
+	invalidJSON := err == bufio.ErrBufferFull && bytes.IndexByte(line, 0) >= 0
+	if invalidJSON {
+		for err == bufio.ErrBufferFull && utf8.Valid(line) {
+			line, err = r.ReadSlice('\n')
+		}
+	}
+	if err == bufio.ErrBufferFull {
+		*scratch = append((*scratch)[:0], line...)
+		for err == bufio.ErrBufferFull {
+			line, err = r.ReadSlice('\n')
+			*scratch = append(*scratch, line...)
+		}
+		line = *scratch
+	}
+	return line, invalidJSON, err
+}
 
 // SyntheticModel is Claude Code's placeholder model ID for assistant events
 // synthesized on an error or refusal before real model inference ran.
 const SyntheticModel = "<synthetic>"
 
-// transcriptModelOf is the one record-selection rule of a transcript's model:
+// Model is the one record-selection rule of a transcript's model:
 // an assistant record and role, never a sidechain, and a model name that is
 // real -- never "" and never Claude Code's "<synthetic>", which a turn ending
 // in an error or refusal writes and which matches no route option.
-func transcriptModelOf(r *ordjson.Obj) (string, bool) {
-	msg := asObj(getKey(r, "message"))
-	if getKey(r, "type") != "assistant" || !notSidechain(r) || msg == nil || getKey(msg, "role") != "assistant" {
+func (r transcriptRecord) Model() (string, bool) {
+	msg := asObj(getKey(r.Obj, "message"))
+	if getKey(r.Obj, "type") != "assistant" || msg == nil || getKey(msg, "role") != "assistant" {
 		return "", false
 	}
 	m, ok := getKey(msg, "model").(string)
@@ -99,10 +182,13 @@ func transcriptModelOf(r *ordjson.Obj) (string, bool) {
 // hook off a conversation's whole length; "" when the tail cannot be read or
 // holds no such turn, and the caller then falls back to the profile's aliases.
 func TranscriptModel(path string) string {
-	b, ok := readTranscriptTail(path)
+	t, ok := OpenTranscript(path)
 	if !ok {
 		return ""
 	}
-	m, _ := scanTranscriptTail(b, transcriptModelOf)
+	defer t.Close()
+	m, _ := t.FindLastMain(false, func(r *ordjson.Obj) (string, bool) {
+		return transcriptRecord{r}.Model()
+	})
 	return m
 }

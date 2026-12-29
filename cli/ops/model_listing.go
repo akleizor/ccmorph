@@ -37,7 +37,7 @@ func listing(payload any) ([]any, bool) {
 // TestTheListingWalkAndDeniedForChatDenyTheSameRowsIssue617 pins the two
 // spellings to the same verdict on every capabilities shape.
 func DeniedForChat(row *ordjson.Obj) bool {
-	if caps := asObj(getKey(row, "capabilities")); caps != nil {
+	if caps := ordjson.AsObj(ordjson.GetKey(row, "capabilities")); caps != nil {
 		if v, ok := caps.Get("chat_completion"); ok && v == false {
 			return true
 		}
@@ -47,14 +47,14 @@ func DeniedForChat(row *ordjson.Obj) bool {
 
 // chatModel reports the id of a listing row that the endpoint does not deny for chat.
 func chatModel(m any) (string, bool) {
-	row := asObj(m)
+	row := ordjson.AsObj(m)
 	if row == nil {
 		return "", false
 	}
 	if DeniedForChat(row) {
 		return "", false
 	}
-	id, ok := getKey(row, "id").(string)
+	id, ok := ordjson.GetKey(row, "id").(string)
 	return id, ok && id != ""
 }
 
@@ -81,11 +81,11 @@ func ModelsFilteredJSON(conf, body string) (string, bool) {
 	}
 	kept := []any{}
 	for _, row := range entries {
-		o := asObj(row)
+		o := ordjson.AsObj(row)
 		if o == nil {
 			continue
 		}
-		switch id := getKey(o, "id").(type) {
+		switch id := ordjson.GetKey(o, "id").(type) {
 		case []any, *ordjson.Obj:
 			return "", false // unhashable: Python's `in` raises
 		case string:
@@ -94,8 +94,8 @@ func ModelsFilteredJSON(conf, body string) (string, bool) {
 			}
 		}
 	}
-	asObj(payload).Set("data", kept)
-	return jsonOut(payload), true
+	ordjson.AsObj(payload).Set("data", kept)
+	return ordjson.CompactString(payload), true
 }
 
 // pyStr is str() of a decoded scalar.
@@ -113,7 +113,7 @@ func pyStr(v any) string {
 	case json.Number:
 		return string(t)
 	}
-	return jsonOut(v)
+	return ordjson.CompactString(v)
 }
 
 // ModelRow is one model of a gateway listing and its label: the owner when the
@@ -151,9 +151,9 @@ func gwModelsDoc(payload any, fields map[string]string) ([]ModelRow, bool) {
 			continue
 		}
 		label := ""
-		if v := getKey(asObj(m), "owned_by"); ordjson.Truthy(v) {
+		if v := ordjson.GetKey(ordjson.AsObj(m), "owned_by"); ordjson.Truthy(v) {
 			label = pyStr(v)
-		} else if v := getKey(asObj(m), "display_name"); ordjson.Truthy(v) {
+		} else if v := ordjson.GetKey(ordjson.AsObj(m), "display_name"); ordjson.Truthy(v) {
 			label = pyStr(v)
 		}
 		rows = append(rows, ModelRow{id, label})
@@ -183,7 +183,7 @@ func modelInListing(listing, want, mapJSON string) int {
 func modelInListingDoc(payload any, want, mapJSON string) int {
 	// A reply that is not the object a /v1/models listing is cannot be walked for
 	// the model either: ignorance, not absence, so the carried model survives.
-	if asObj(payload) == nil {
+	if ordjson.AsObj(payload) == nil {
 		return 2
 	}
 	want, ok := mappedListingID(want, mapJSON)
@@ -202,12 +202,12 @@ func modelInListingDoc(payload any, want, mapJSON string) int {
 		return 2
 	}
 	for _, m := range entries {
-		row := asObj(m)
+		row := ordjson.AsObj(m)
 		if row == nil {
 			uncertain = true
 			continue
 		}
-		id, ok := getKey(row, "id").(string)
+		id, ok := ordjson.GetKey(row, "id").(string)
 		if !ok || id == "" {
 			uncertain = true
 			continue
@@ -220,7 +220,7 @@ func modelInListingDoc(payload any, want, mapJSON string) int {
 		}
 		return 0
 	}
-	if uncertain || getKey(asObj(payload), "has_more") == true {
+	if uncertain || ordjson.GetKey(ordjson.AsObj(payload), "has_more") == true {
 		return 2
 	}
 	return 1
@@ -231,7 +231,7 @@ func mappedListingID(want, mapJSON string) (string, bool) {
 		mapJSON = "{}"
 	}
 	mv, err := ordjson.Parse([]byte(mapJSON))
-	modelMap := asObj(mv)
+	modelMap := ordjson.AsObj(mv)
 	if err != nil || modelMap == nil {
 		return "", false
 	}

@@ -25,7 +25,14 @@ const (
 	// that its kernel start token still matches the original owner (which
 	// execve preserves, while PID reuse changes). As soon as the owner exits
 	// or a different process reuses its PID, the watcher execs _route_stop.
-	routeWatcherIdentityScript = `while kill -0 "$3" 2>/dev/null; do cur=$("$1" util rc-proc-started "$3" 2>/dev/null) || break; [ "$cur" = "$5" ] || break; sleep "$4"; done; exec -a ccmorph "$1" _route_stop "$2"`
+	// An unavailable token leaves the owner's identity unknown, not changed.
+	routeWatcherIdentityScript = `while kill -0 "$3" 2>/dev/null; do
+  if cur=$("$1" util rc-proc-started "$3" 2>/dev/null) && [ -n "$cur" ] && [ "$cur" != "$5" ]; then
+    break
+  fi
+  sleep "$4"
+done
+exec -a ccmorph "$1" _route_stop "$2"`
 
 	// routeWatcherPIDScript is the fallback when the OS exposes no exact
 	// process start token for a live owner.

@@ -38,7 +38,7 @@ func loadObj(path string, def *ordjson.Obj) (*ordjson.Obj, error) {
 	if perr != nil {
 		return nil, fmt.Errorf("%s: malformed JSON: %v", path, perr)
 	}
-	o := asObj(v)
+	o := ordjson.AsObj(v)
 	if o == nil {
 		return nil, errors.New(path + ": root is not a JSON object")
 	}
@@ -61,7 +61,7 @@ func baseClaudeJSONs(home string) []string {
 // only have its mode tightened.
 func configEdit(kind, appCfg string, existing *ordjson.Obj) (data *ordjson.Obj, write, chmod bool, err error) {
 	if kind == "sub" {
-		hasToken := existing != nil && (ordjson.Truthy(getKey(existing, "oauth:tokenCache")) || ordjson.Truthy(getKey(existing, "oauth:tokenCacheV2")))
+		hasToken := existing != nil && (ordjson.Truthy(ordjson.GetKey(existing, "oauth:tokenCache")) || ordjson.Truthy(ordjson.GetKey(existing, "oauth:tokenCacheV2")))
 		if hasToken {
 			return existing, false, true, nil
 		}

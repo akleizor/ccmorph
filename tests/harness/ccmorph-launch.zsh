@@ -103,13 +103,30 @@ _ccm_core() {
   "${reply[@]}" "$@"
 }
 
-_ccm_launch_core() {
+_ccm_launch_prod() {
   local -a reply
   _ccm_core_env
   exec env "${reply[@]}" "$_CCMORPH_LIBEXEC_DIR/ccmorph-core" launch "$@"
 }
 
-_ccm_launch() { _ccm_fork_forward _ccm_launch_core "$@"; }
+_ccm_launch() { _ccm_fork_forward _ccm_launch_prod "$@"; }
+
+# Stages always use the source checkout's harness, even when a fixture points
+# production commands at a separate install. Build it on demand for direct
+# test invocations that have only run make shim.
+_ccm_ensure_test_core() {
+  [[ -x "$1/libexec/ccmorph-test-core" ]] || command make -s -C "$1" test-harness >&2
+}
+
+_ccm_stage_core() {
+  _ccm_ensure_test_core "$_CCMORPH_ROOT" || return
+  local -a reply
+  _ccm_core_env
+  exec env "${reply[@]}" "$_CCMORPH_ROOT/libexec/ccmorph-test-core" launch "$@"
+}
+
+# Compatibility for the credential log-mode fixture's stage call.
+_ccm_launch_core() { _ccm_stage_core "$@"; }
 
 _ccm_main_exec() {
   local -a reply
@@ -121,8 +138,8 @@ _ccm_main_exec() {
 
 # One stage of the launch each, for callers that need only that stage: Claude Code
 # through the session setup with TERM/HUP forwarded, and the gateway picker projection.
-_ccm_run_claude() { _ccm_fork_forward _ccm_launch_core --run-claude "$@"; }
-_ccm_project_picker() { ( _ccm_launch_core --project-picker "$@" ); }
+_ccm_run_claude() { _ccm_fork_forward _ccm_stage_core --run-claude "$@"; }
+_ccm_project_picker() { ( _ccm_stage_core --project-picker "$@" ); }
 
 # The `ccmorph` command, for callers that source this library.
 ccmorph() {

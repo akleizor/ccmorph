@@ -479,7 +479,7 @@ func TestAResumeHintFollowsACarriedSessionLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{profileDirs: profiles, run: sessionRunState{ended: "s1"}}
-	if !l.runtimeEnv().history().carrySession("s1", filepath.Join(profiles, "work", "projects")) {
+	if !l.runtimeEnv().history().carrySessionFor("s1", filepath.Join(profiles, "work", "projects"), true) {
 		t.Fatal("the session must be carried into the target profile")
 	}
 	link := filepath.Join(profiles, "work", "projects", "proj", "s1.jsonl")
@@ -1710,28 +1710,6 @@ func TestRetiringARouteWhoseHolderPidWasReusedLeavesTheSessionsBridge(t *testing
 	}
 	if syscall.Kill(session.Process.Pid, 0) != nil {
 		t.Fatal("retiring a route must never signal a PID that does not run its hold")
-	}
-}
-
-// TestEveryStageNamesItsOperands keeps the stage table and its usage lines in step:
-// a stage added without one would still panic on a short argv (#162).
-func TestEveryStageNamesItsOperands(t *testing.T) {
-	t.Parallel()
-	for name := range stages {
-		if _, ok := stageOperands[name]; !ok {
-			t.Errorf("stage %s has no usage line", name)
-		}
-	}
-	for name := range stageOperands {
-		if stages[name] == nil {
-			t.Errorf("usage line for %s names no stage", name)
-		}
-	}
-	if got, short := stageShort([]string{"--model-known"}); !short || got != "usage: ccmorph-core launch --model-known <profile> <model>" {
-		t.Fatalf("short --model-known: %q %v", got, short)
-	}
-	if _, short := stageShort([]string{"--model-known", "gw", "glm-5.2"}); short {
-		t.Fatal("a full --model-known still refused")
 	}
 }
 
@@ -3276,7 +3254,7 @@ func TestASessionEndStoreSpelledThroughALinkKeepsItsLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{profileDirs: profiles}
-	if !l.runtimeEnv().history().carrySession("s1", filepath.Join(profiles, "work", "projects")) {
+	if !l.runtimeEnv().history().carrySessionFor("s1", filepath.Join(profiles, "work", "projects"), true) {
 		t.Fatal("the session must be carried into the target profile")
 	}
 	for _, c := range []struct{ name, path, want string }{

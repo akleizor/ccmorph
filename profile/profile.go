@@ -304,15 +304,12 @@ func DuplicateKeyError(name, key string) error {
 func ParseConf(name, text string, each func(k, v string) error) error {
 	seen := map[string]bool{}
 	for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
-		if line == "" || line[0] == '#' {
+		k, v, err := ParseConfLine(name, line)
+		if err != nil {
+			return err
+		}
+		if k == "" {
 			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if strings.Contains(line, "\r") || !ok {
-			return fail("malformed config for '%s'", name)
-		}
-		if k == "" || strings.ContainsAny(k, " \t\v\f") {
-			return fail("invalid key in '%s'", name)
 		}
 		if _, gone := removed[k]; seen[k] && !gone {
 			return DuplicateKeyError(name, k)
@@ -323,6 +320,22 @@ func ParseConf(name, text string, each func(k, v string) error) error {
 		}
 	}
 	return nil
+}
+
+// ParseConfLine parses one profile line; empty lines and comments return an
+// empty key. ParseConf adds validation across lines, including duplicate keys.
+func ParseConfLine(name, line string) (key, value string, err error) {
+	if line == "" || line[0] == '#' {
+		return "", "", nil
+	}
+	k, v, ok := strings.Cut(line, "=")
+	if strings.Contains(line, "\r") || !ok {
+		return "", "", fail("malformed config for '%s'", name)
+	}
+	if k == "" || strings.ContainsAny(k, " \t\v\f") {
+		return "", "", fail("invalid key in '%s'", name)
+	}
+	return k, v, nil
 }
 
 var freeformKeys = map[string]bool{

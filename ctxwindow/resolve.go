@@ -264,17 +264,6 @@ type Record struct {
 	Budget   int64
 }
 
-// JSON is the record as json.dumps prints it.
-func (r Record) JSON() string {
-	return jsonString(struct {
-		Window   int64  `json:"window"`
-		SendID   string `json:"send_id"`
-		Source   string `json:"source"`
-		Unprobed bool   `json:"unprobed,omitempty"`
-		Budget   int64  `json:"budget,omitempty"`
-	}{r.Window, r.SendID, r.Source, r.Unprobed, r.Budget})
-}
-
 // Fields is the record as "<window>\t<source>\t<budget>\t<send_id>" for the shell.
 // The window is blank for an unprobed model: the fallback budget is the fact.
 func (r Record) Fields() []string {

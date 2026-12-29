@@ -14,7 +14,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
@@ -293,7 +292,7 @@ func writePrivateSessionOwner(tmp string, pid int) {
 			Mode: 0o600,
 		})
 	}
-	if mark, ok := util.ProcStartToken(pid); ok {
+	if mark, ok := proc.StartToken(pid); ok {
 		writeRecord(paths.PrivateOwnerStart, mark)
 	}
 	writeRecord(paths.PrivateOwner, strconv.Itoa(pid))

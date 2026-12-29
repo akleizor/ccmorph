@@ -93,8 +93,9 @@ func (l *launchController) dispatch(args []string) int {
 	case "_backend_env":
 		fmt.Println(strings.Join(l.env.env.backend, "\n"))
 		return 0
-	case "_env_keys": // tests: one of the Go env-key lists, a key per line
-		return d.dispatchEnvKeys(args[1:])
+	}
+	if rc, handled := d.dispatchEnvKeys(first, args[1:]); handled {
+		return rc
 	}
 	if rc, done := d.dispatchHelpAndArity(first, args[1:]); done {
 		return rc
@@ -177,18 +178,6 @@ func (d cliDispatcher) dispatchVersion(args []string) int {
 		return (profileGuard{env: l}).extraArg("version", args[1])
 	}
 	fmt.Println("ccmorph " + l.version)
-	return 0
-}
-
-func (d cliDispatcher) dispatchEnvKeys(rest []string) int {
-	l := d.env
-	lists := map[string][]string{"tuning": l.env.tuning, "profile": l.env.profileEnv, "launch": l.env.launchEnv,
-		"backend": l.env.backend, "mapping": l.env.mapping}
-	v, ok := lists[strings.Join(rest, "")]
-	if !ok {
-		return 2
-	}
-	fmt.Println(strings.Join(v, "\n"))
 	return 0
 }
 

@@ -237,8 +237,11 @@ func keychainMoveFields(conf, name, path, old, text string, before map[string]st
 
 // keychainMoveValue identifies a credential to move and resolves an existing reference.
 func keychainMoveValue(name, old, line string) (string, string, error) {
-	key, value, ok := strings.Cut(line, "=")
-	if !ok || (key != "api_key" && key != "token") || value == "" {
+	key, value, err := profile.ParseConfLine(name, line)
+	if err != nil {
+		return "", "", err
+	}
+	if (key != "api_key" && key != "token") || value == "" {
 		return "", "", nil
 	}
 	if old == "" {

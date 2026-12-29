@@ -292,11 +292,11 @@ func TestGatewayCanonicalizesUncleanPathsBeforeChecks(t *testing.T) {
 	}
 
 	gate := &BudgetGate{
-		ReadLimit: func(_, name string) (float64, bool) {
+		ReadLimit: func(_, name string) (float64, bool, error) {
 			if name == "capped" {
-				return 1.0, true
+				return 1.0, true, nil
 			}
-			return 100.0, true
+			return 100.0, true, nil
 		},
 		ReadSpend: func(string) (float64, error) { return 2.0, nil },
 	}
@@ -477,7 +477,7 @@ func TestGatewayRejectsNonAnthropicRoutesAndEncodedSeparators(t *testing.T) {
 	upURL, _ := url.Parse(up.URL + "/anthropic")
 
 	gate := &BudgetGate{
-		ReadLimit: func(_, _ string) (float64, bool) { return 1.0, true },
+		ReadLimit: func(_, _ string) (float64, bool, error) { return 1.0, true, nil },
 		ReadSpend: func(string) (float64, error) { return 5.0, nil },
 	}
 	gw, err := StartGateway(GatewayOptions{

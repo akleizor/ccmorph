@@ -27,11 +27,9 @@ def _adapter_start_run(home, selected, delay):
     adapter.chmod(0o755)
     env = {**os.environ, 'HOME': home, 'CCMORPH_LIB_DIR': str(lib), 'ARG_LOG': str(log)}
     # The real launcher, its adapter core the fake in this lib's libexec.
-    script = ('source "$1"; _ccm_core_env; '
-              'exec env "${reply[@]}" "$3" launch --adapter-start gw "$2"')
+    script = 'source "$1"; _ccm_stage_core --adapter-start gw "$2"'
     start = time.monotonic()
-    result = subprocess.run(['zsh', '-c', script, 'test', str(ROOT / 'tests/harness/ccmorph.sh'), selected,
-                             str(ROOT / 'libexec/ccmorph-core')],
+    result = subprocess.run(['zsh', '-c', script, 'test', str(ROOT / 'tests/harness/ccmorph.sh'), selected],
                             env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
     # A launch that failed before the adapter ran leaves no argv log; reading it
     # unconditionally would mask the launcher's own message with FileNotFound,
@@ -73,7 +71,7 @@ def test_adapter_alias_uses_profile_settings_before_startup():
         settings.parent.mkdir(parents=True)
         settings.write_text(json.dumps({'env': {'ANTHROPIC_DEFAULT_OPUS_MODEL': 'gpt-6-astra'}}))
         # The adapter's tier alias is the conf/settings value config-store resolves.
-        result = subprocess.run(['zsh', '-c', 'source "$1"; _ccm_launch_core --config-store get gw env.ANTHROPIC_DEFAULT_OPUS_MODEL',
+        result = subprocess.run(['zsh', '-c', 'source "$1"; _ccm_stage_core --config-store get gw env.ANTHROPIC_DEFAULT_OPUS_MODEL',
                                  'test', str(ROOT / 'tests/harness/ccmorph.sh')],
                                 env={**os.environ, 'HOME': tmp, 'CCMORPH_STATE_DIR': str(state)}, capture_output=True,
                                 text=True, timeout=HANG_TIMEOUT)

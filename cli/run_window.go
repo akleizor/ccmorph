@@ -3,11 +3,13 @@ package cli
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -22,17 +24,23 @@ func (d cliDispatcher) migrateCredentials(confs []string) {
 		if err != nil {
 			continue
 		}
-		for _, line := range strings.Split(string(b), "\n") {
-			key, value, _ := strings.Cut(line, "=")
+		name := strings.TrimSuffix(filepath.Base(conf), ".conf")
+		plain := false
+		err = profile.ParseConf(name, string(b), func(key, value string) error {
 			if (key == "api_key" || key == "token") && value != "" && !strings.HasPrefix(value, "keychain:") {
-				if err := store.KeychainMigrate(flow.dir); err != nil {
-					fmt.Fprintln(os.Stderr, err)
-				}
-				flow.profiles.cache.storeReads = nil
-				flow.profiles.cache.confReads = nil
-				return
+				plain = true
 			}
+			return nil
+		})
+		if err != nil || !plain {
+			continue
 		}
+		if err := store.KeychainMigrate(flow.dir); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		flow.profiles.cache.storeReads = nil
+		flow.profiles.cache.confReads = nil
+		return
 	}
 }
 

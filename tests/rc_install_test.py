@@ -32,7 +32,7 @@ def shell_env(tmp_path):
     return {"PATH": str(tools), "HOME": str(tmp_path), "LC_ALL": "C"}
 
 
-def _invoke_install(script: Path, home: Path) -> subprocess.CompletedProcess:
+def _invoke_install(script: Path, home: Path, **overrides: str) -> subprocess.CompletedProcess:
     # A stub launchctl: bootstrap must not reach the operator's real launchd.
     stub = home / "bin"
     stub.mkdir(parents=True, exist_ok=True)
@@ -41,12 +41,13 @@ def _invoke_install(script: Path, home: Path) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CCMORPH_", "_CCMORPH_"))}
     env.update(HOME=str(home), ZDOTDIR=str(home), XDG_CONFIG_HOME=str(home / ".config"),
                PATH=f"{stub}:/usr/bin:/bin")
+    env.update(overrides)
     return subprocess.run(["zsh", str(script)], env=env, text=True,
                           capture_output=True, timeout=HANG_TIMEOUT)
 
 
-def _run_install(script: Path, home: Path) -> dict:
-    done = _invoke_install(script, home)
+def _run_install(script: Path, home: Path, **overrides: str) -> dict:
+    done = _invoke_install(script, home, **overrides)
     assert done.returncode == 0, done.stdout + done.stderr
     return plistlib.loads((home / "Library/LaunchAgents/com.ccmorph.rc-hosts.plist").read_bytes())
 
@@ -59,6 +60,18 @@ def test_supervisor_plist_is_interactive_and_kept_alive():
         assert plist["ProcessType"] == "Interactive"
         assert plist["KeepAlive"] is True
         assert plist["ThrottleInterval"] == 2
+
+
+@pytest.mark.parametrize(("setting", "suffix"), [
+    pytest.param("CCMORPH_STATE_DIR", "", id="audit-34-d1-state-dir"),
+    pytest.param("XDG_CONFIG_HOME", "ccmorph", id="audit-34-d1-xdg-config-home"),
+])
+def test_supervisor_plist_uses_the_installed_state_dir(tmp_path, setting, suffix):
+    custom = tmp_path / "custom & <state>"
+    state = custom / suffix
+    plist = _run_install(INSTALL, tmp_path / "home", **{setting: str(custom)})
+    assert (state / "rc-hosts").is_file()
+    assert plist["EnvironmentVariables"]["CCMORPH_STATE_DIR"] == str(state)
 
 
 def test_install_preserves_homebrew_opt_symlink(tmp_path):

@@ -31,11 +31,11 @@ func reverse(s string) string {
 // The settings are loaded once, at the top: the model record and the walk read
 // the same file and must agree (#520).
 func invariantRecords(settings, profile, maxOut, budgetRaw string, no1m bool, pct string, getWalls func() map[string]int64) (records []record) {
-	v, err := loadJSON(settings)
+	v, err := ordjson.ReadFile(settings)
 	var m any
 	if err == nil {
-		if o := asObj(v); o != nil {
-			m = getKey(o, "model")
+		if o := ordjson.AsObj(v); o != nil {
+			m = ordjson.GetKey(o, "model")
 		}
 	}
 	if s, ok := m.(string); ok && disguised.MatchString(s) {
@@ -49,7 +49,7 @@ func invariantRecords(settings, profile, maxOut, budgetRaw string, no1m bool, pc
 	if err != nil {
 		return records
 	}
-	root := asObj(v)
+	root := ordjson.AsObj(v)
 	if root == nil {
 		return records
 	}
@@ -66,7 +66,7 @@ func invariantRecords(settings, profile, maxOut, budgetRaw string, no1m bool, pc
 }
 
 func invariantModelEntries(root *ordjson.Obj) []any {
-	allowed := getKey(root, "availableModels")
+	allowed := ordjson.GetKey(root, "availableModels")
 	var entries []any
 	if ordjson.Truthy(allowed) {
 		switch t := allowed.(type) {
@@ -143,12 +143,12 @@ func LaunchDiagnostics(in DiagIn) (recs []Record) {
 	// A layer the merge cannot apply answers none of the env questions; the warnings
 	// below read settings.json themselves and still run.
 	view := settingscompose.MergedView(layerPaths)
-	merged := asObj(getKey(view, "env"))
+	merged := ordjson.AsObj(ordjson.GetKey(view, "env"))
 	if merged == nil {
 		merged = ordjson.New()
 	}
 	const pctKey = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"
-	pctRaw, isStr := getKey(merged, pctKey).(string)
+	pctRaw, isStr := ordjson.GetKey(merged, pctKey).(string)
 	pctSet := false
 	if isStr {
 		_, pctSet = enginePct(pctRaw)
@@ -199,13 +199,13 @@ func LaunchDiagnostics(in DiagIn) (recs []Record) {
 
 func emitLaunchEnv(in DiagIn, merged *ordjson.Obj, emit func(...string)) {
 	for _, k := range in.Keys {
-		if s, ok := getKey(merged, k).(string); ok && s != "" {
+		if s, ok := ordjson.GetKey(merged, k).(string); ok && s != "" {
 			emit("chosen", k)
 		}
 	}
 
 	if hk := in.HdrKey; hk != "" {
-		if s, ok := getKey(merged, hk).(string); ok {
+		if s, ok := ordjson.GetKey(merged, hk).(string); ok {
 			if s = strings.TrimRight(s, "\n"); s != "" {
 				emit("userset", s)
 			}
@@ -258,8 +258,8 @@ func hazardRowsWith(in HazardIn, doc *ordjson.Obj, getWalls func() map[string]in
 	}
 	pctRaw := in.PctRaw
 	if !in.PctInEnv {
-		if env := asObj(getKey(doc, "env")); env != nil {
-			if s, ok := getKey(env, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").(string); ok {
+		if env := ordjson.AsObj(ordjson.GetKey(doc, "env")); env != nil {
+			if s, ok := ordjson.GetKey(env, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").(string); ok {
 				pctRaw = s
 			}
 		}
@@ -291,7 +291,7 @@ func hazardRowsWith(in HazardIn, doc *ordjson.Obj, getWalls func() map[string]in
 	if trigger <= 0 {
 		return nil, nil
 	}
-	offered, _ := getKey(doc, "availableModels").([]any)
+	offered, _ := ordjson.GetKey(doc, "availableModels").([]any)
 	if len(offered) == 0 {
 		return nil, nil
 	}
@@ -409,15 +409,15 @@ func HazardSet(in HazardIn) ([]string, error) {
 // WithholdFatal removes the fatal models in rows from the generated settings.json
 // at path, never the one the session is launched on.
 func WithholdFatal(path string, rows []string, launched string) {
-	v, err := loadJSON(path)
+	v, err := ordjson.ReadFile(path)
 	if err != nil {
 		return
 	}
-	doc := asObj(v)
+	doc := ordjson.AsObj(v)
 	if doc == nil {
 		return
 	}
-	offered, ok := getKey(doc, "availableModels").([]any)
+	offered, ok := ordjson.GetKey(doc, "availableModels").([]any)
 	if !ok || len(offered) == 0 {
 		return
 	}

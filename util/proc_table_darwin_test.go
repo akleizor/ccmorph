@@ -8,6 +8,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 func TestProcImageParsesKernProcArgs2AndRejectsTruncatedBuffers(t *testing.T) {
@@ -60,13 +62,13 @@ func TestSysctlProcessTableSeesAChild(t *testing.T) {
 	if self := tab[os.Getpid()]; self.start.IsZero() || self.start.After(before) {
 		t.Fatalf("this process must be read with the time it started, got %v, no later than %v", self.start, before)
 	}
-	mine, ok := ProcStartToken(os.Getpid())
-	again, _ := ProcStartToken(os.Getpid())
-	child, cok := ProcStartToken(cmd.Process.Pid)
+	mine, ok := proc.StartToken(os.Getpid())
+	again, _ := proc.StartToken(os.Getpid())
+	child, cok := proc.StartToken(cmd.Process.Pid)
 	if !ok || !cok || mine == "" || mine != again || mine == child {
 		t.Fatalf("each process must read one mark of its own, got self %q/%q, child %q", mine, again, child)
 	}
-	if m, ok := ProcStartToken(999999); ok {
+	if m, ok := proc.StartToken(999999); ok {
 		t.Fatalf("a pid nobody holds must read no mark, got %q", m)
 	}
 }

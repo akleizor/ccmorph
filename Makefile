@@ -33,7 +33,7 @@ override MAIN_COMMIT := $(call exact_commit,$(MAIN_REF))
 DIST := dist
 TARBALL := $(DIST)/ccmorph-$(TAG).tar.gz
 
-.PHONY: help shim test test-go test-go-vet test-go-race test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome test-file verify gate check gate-launch gate-install gate-configure gate-py check-psgrace check-coverage boundaries deadcode check-version tag-on-main dist release clean
+.PHONY: help shim test-harness test test-go test-go-vet test-go-race test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome test-file verify gate check gate-launch gate-install gate-configure gate-py check-psgrace check-coverage boundaries deadcode check-version tag-on-main dist release clean
 
 help:
 	@echo "ccmorph $(VERSION)"
@@ -97,6 +97,15 @@ shim:
 	buildit "$$driver" && buildit "$$stage" && \
 	  mv -f "$$driver" libexec/ccmorph-driver-agy && mv -f "$$stage" libexec/ccmorph-core; \
 	rc=$$?; rm -f "$$stage"; if [ -n "$$made" ]; then rm -rf "$$made"; fi; exit $$rc
+
+# Test-only commands never enter shim or the release tarball. Build privately
+# beside the destination, then publish the finished binary by atomic rename.
+test-harness:
+	@stage=$$(mktemp -d libexec/.test-harness.XXXXXX) || exit 1; \
+	trap 'rm -rf "$$stage"' EXIT; trap 'exit 1' HUP INT TERM; \
+	go build -tags ccmorph_test_harness -trimpath -ldflags "-X main.version=$(VERSION)" \
+	  -o "$$stage/ccmorph-test-core" ./cmd/ccmorph-core && \
+	  mv -f "$$stage/ccmorph-test-core" libexec/ccmorph-test-core
 
 test: gate
 
@@ -169,16 +178,16 @@ test-go-legacyhome:
 gate: shim check-psgrace
 	@$(MAKE) -j8 boundaries deadcode check-coverage gate-launch gate-install gate-configure gate-py test-go
 
-gate-launch:
+gate-launch: test-harness
 	@zsh tests/ccmorph_test.zsh
 
 gate-install:
 	@zsh tests/install_test.zsh
 
-gate-configure:
+gate-configure: test-harness
 	@zsh tests/cli_configure_test.zsh
 
-gate-py:
+gate-py: test-harness
 	@CCMORPH_LIB_DIR="$$PWD/lib" uv run python -m pytest tests/ -q
 
 # The named python test files only, with gate-py's runner: test-guard runs a change's own tests through this.

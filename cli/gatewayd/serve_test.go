@@ -431,3 +431,31 @@ func TestProviderStreamKeepsBridgeThroughConfReload(t *testing.T) {
 		t.Fatal("stream finished but the old bridge is still held")
 	}
 }
+
+func TestParentWatchRejectsReusedPID(t *testing.T) {
+	pid := os.Getpid()
+	start, ok := proc.StartToken(pid)
+	if !ok || start == "" {
+		t.Fatal("own PID has no start token")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		stop := make(chan struct{})
+		defer close(stop)
+		gone := watchParentPIDWithStart(pid, stop, func(readPID int) (string, bool) {
+			if readPID != pid {
+				t.Errorf("read start token for %d, want %d", readPID, pid)
+			}
+			// No watcher goroutine exists until the capture returns. Simulate the
+			// PID being reused before its first liveness check.
+			captured := start
+			start += "-replacement"
+			return captured, true
+		})
+		synctest.Wait()
+		select {
+		case <-gone:
+		default:
+			t.Fatal("gateway did not stop after the parent start token changed")
+		}
+	})
+}

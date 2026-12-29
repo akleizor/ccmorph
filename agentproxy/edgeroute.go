@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 	"github.com/akleizor/ccmorph/util/wire"
@@ -74,10 +73,7 @@ func truncate(s string, n int) string {
 // copy of this rule refused pid <= 0 and the Go rule did not; the refusal is
 // the right one and is now the only one (#595: identity is pid and start).
 func ProcStarted(pid int) (string, bool) {
-	if pid <= 0 {
-		return "", false
-	}
-	tok, ok := util.ProcStartToken(pid)
+	tok, ok := proc.StartToken(pid)
 	if !ok {
 		return "", false
 	}

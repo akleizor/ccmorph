@@ -98,8 +98,12 @@ func TestStoreSetWritesTheConfAndLeavesNativeAlone(t *testing.T) {
 	t.Parallel() // test_set_model_..., test_set_effort_...
 	s := newStoreEnv(t)
 	native := s.read(s.settings)
+	s.write(s.conf, s.read(s.conf)+"# user comment with = intact\nmodel_map=from=to\n")
 	s.ok("set", "", StoreChange{Model: "new"})
 	f := s.fields()
+	if !strings.Contains(s.read(s.conf), "# user comment with = intact\nmodel_map=from=to\n") {
+		t.Fatal("setting the model lost the comment or changed the unrelated config line")
+	}
 	if f["model"] != "new" || f["model_defaults"] != "1" || s.read(s.settings) != native {
 		t.Fatal(f, s.read(s.settings))
 	}
@@ -337,6 +341,9 @@ func TestStoreRefusesWithoutWriting(t *testing.T) {
 		name, message string
 		prepare       func(s *storeEnv)
 	}{
+		{"duplicate conf key (audit 34)", "duplicate key 'model'", func(s *storeEnv) { s.write(s.conf, s.read(s.conf)+"model=first\nmodel=again\n") }},
+		{"malformed conf line (audit 34)", "malformed config", func(s *storeEnv) { s.write(s.conf, s.read(s.conf)+"missing delimiter\n") }},
+		{"whitespace in conf key (audit 34)", "invalid key", func(s *storeEnv) { s.write(s.conf, s.read(s.conf)+" model=again\n") }},
 		{"malformed settings block the save", "could not save/read configuration", func(s *storeEnv) { s.write(s.settings, `{"env": []}`) }}, // test_malformed_settings_block_the_save_and_are_not_overwritten
 		{"shared env that is not an object", "shared settings and its env must be objects", func(s *storeEnv) { s.write(s.shared, `{"env": []}`) }},
 		{"profile modelSettings that is not an object", "modelSettings must be an object", func(s *storeEnv) { s.write(s.settings, `{"modelSettings": []}`) }},

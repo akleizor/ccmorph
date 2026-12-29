@@ -226,7 +226,7 @@ func (g *gcSweep) reapPrivateViews(views []string) {
 			continue // a pid that cannot be signalled may be the live owner: never on a guess
 		case proc.Alive:
 			want, merr := os.ReadFile(filepath.Join(d, paths.PrivateOwnerStart))
-			cur, ok := ProcStartToken(pid)
+			cur, ok := proc.StartToken(pid)
 			if merr != nil || strings.TrimSpace(string(want)) == "" || !ok || cur == strings.TrimSpace(string(want)) {
 				continue // the claude that runs from it lives, or cannot-tell
 			}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // gc-stale reaps what a killed launch left behind: the relay of a launcher
@@ -61,7 +62,7 @@ func TestGCReapsWhatAKilledLaunchLeaves(t *testing.T) {
 	// started (#218): a process that is not the holder stands in for the dead
 	// claude's mark.
 	mark := func(pid int) string {
-		s, ok := ProcStartToken(pid)
+		s, ok := proc.StartToken(pid)
 		if !ok {
 			t.Fatalf("no start mark for pid %d", pid)
 		}

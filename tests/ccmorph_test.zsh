@@ -41,6 +41,10 @@ readonly CCMORPH_SOURCE="$REPO_ROOT/tests/core_lib.zsh"
   print -u2 -- "no libexec/ccmorph-core: a checkout has none until 'make shim' builds it (needs Go)"
   exit 1
 }
+if [[ ! -x "$REPO_ROOT/libexec/ccmorph-test-core" ]]; then
+  source "$SCRIPT_DIR/harness/ccmorph-launch.zsh" || exit 1
+  _ccm_ensure_test_core "$REPO_ROOT" || exit 1
+fi
 # The core's env-key lists, read once for every test (tests/core_helpers.zsh).
 # An empty answer refuses the run here, at the door: every sweep test iterates
 # these lists, so an empty one would run green checking nothing (#141).
@@ -48,7 +52,7 @@ readonly CCMORPH_SOURCE="$REPO_ROOT/tests/core_lib.zsh"
   local n v cache
   for n v in TUNING tuning PROFILE profile LAUNCH launch BACKEND backend MODEL_MAPPING mapping; do
     # One line, space-joined: a multi-line env value reads as extra variables to `env`.
-    export _CCM_TEST_KEYS_$n="${(j: :)${(f)"$(env -u _CCMORPH_DIR "$REPO_ROOT/libexec/ccmorph-core" cli main _env_keys $v)"}}"
+    export _CCM_TEST_KEYS_$n="${(j: :)${(f)"$(env -u _CCMORPH_DIR "$REPO_ROOT/libexec/ccmorph-test-core" cli main _env_keys $v)"}}"
     cache=_CCM_TEST_KEYS_$n
     [[ -n "${(P)cache:-}" ]] || {
       print -u2 -- "env-key list '$v' is empty: the core answered nothing — every sweep test would iterate zero keys and pass"
@@ -5839,7 +5843,7 @@ test_one_models_listing_per_launch_is_shared() {
 
   # One launcher answers all three asks, so its memo is what is under test.
   local -a bodies
-  bodies=("${(@f)$( ( _ccm_launch_core --listing http://gw.invalid sk_a http://gw.invalid sk_a \
+  bodies=("${(@f)$( ( _ccm_stage_core --listing http://gw.invalid sk_a http://gw.invalid sk_a \
     http://gw.invalid sk_different ) )}")
   [[ -n "${bodies[1]:-}" && "${bodies[1]}" == "${bodies[2]:-}" ]] || {
     print -u2 -- "FAIL: a memoised listing must return the same body"
@@ -13220,7 +13224,7 @@ test_a_launch_with_stale_settings_and_a_new_policy() {
   else
     # `carried` generates its settings with the policy in place first: the one
     # fallback that is still safe.
-    [[ "$kind" == carried ]] && ( _ccm_launch_core --project one proxy -- ) >/dev/null 2>&1
+    [[ "$kind" == carried ]] && ( _ccm_stage_core --project one proxy -- ) >/dev/null 2>&1
     rm -f "$dir/cache/.settings.lock"
     mkdir -p "$dir/cache/.settings.lock"
   fi
@@ -15867,8 +15871,8 @@ test_the_suite_refuses_an_empty_env_key_list() {
   repo="$(mktemp -d)/repo"
   # A worktree's .git is a file, so this copies the sources only.
   cp -R "$REPO_ROOT" "$repo"
-  printf '%s\n' '#!/bin/sh' 'exit 0' > "$repo/libexec/ccmorph-core"
-  chmod +x "$repo/libexec/ccmorph-core"
+  printf '%s\n' '#!/bin/sh' 'exit 0' > "$repo/libexec/ccmorph-test-core"
+  chmod +x "$repo/libexec/ccmorph-test-core"
   out=$(CCMORPH_TEST_FILTER=no_such_test CCMORPH_TEST_SHARD=0/1 \
     zsh "$repo/tests/ccmorph_test.zsh" 2>&1)
   st=$?

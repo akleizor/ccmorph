@@ -19,6 +19,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 func TestDefaultStallAndConnectTimeout(t *testing.T) {
@@ -286,4 +288,32 @@ func TestShimSIGTERMReapsEnsureAdapterBeforeExit(t *testing.T) {
 		t.Fatalf("shim did not exit after SIGTERM (stderr: %s)", stderr.String())
 	}
 	assertReapedAndRolledBack(t, adapterPID, childPID, routePath)
+}
+
+func TestParentWatchRejectsReusedPID(t *testing.T) {
+	pid := os.Getpid()
+	start, ok := proc.StartToken(pid)
+	if !ok || start == "" {
+		t.Fatal("own PID has no start token")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		gone := watchShimParentWithStart(ctx, []string{strconv.Itoa(pid)}, func(readPID int) (string, bool) {
+			if readPID != pid {
+				t.Errorf("read start token for %d, want %d", readPID, pid)
+			}
+			// No watcher goroutine exists until the capture returns. Simulate the
+			// PID being reused before its first liveness check.
+			captured := start
+			start += "-replacement"
+			return captured, true
+		})
+		synctest.Wait()
+		select {
+		case <-gone:
+		default:
+			t.Fatal("shim did not stop after the parent start token changed")
+		}
+	})
 }

@@ -151,7 +151,7 @@ func pickerHasExclusions(fields map[string]string) bool {
 func pickerModelMap(fields map[string]string) *ordjson.Obj {
 	modelMap := ordjson.New()
 	if mv, err := ordjson.Parse([]byte(orDefault(fields["model_map"], "{}"))); err == nil {
-		if o := asObj(mv); o != nil {
+		if o := ordjson.AsObj(mv); o != nil {
 			modelMap = o
 		}
 	}
@@ -162,12 +162,12 @@ func cachedPickerListing(layer string) ([]any, error) {
 	// The rows a launch projected last are the profile's own record of what
 	// the route served; Claude Code's .claude.json cache is not, since
 	// Claude Code rewrites it from its own account bootstrap.
-	v, err := loadJSON(layer)
+	v, err := ordjson.ReadFile(layer)
 	if err != nil && paths.Exists(layer) {
 		return nil, err
 	}
 	var served []any
-	for _, model := range pickerModels(asObj(v)) {
+	for _, model := range pickerModels(ordjson.AsObj(v)) {
 		row := ordjson.New()
 		row.Set("id", model)
 		served = append(served, row)
@@ -209,11 +209,11 @@ func projectPickerRows(served []any, tagText string, isExcl func(string) bool, d
 	var rows []any
 	var values []string
 	for _, m := range served {
-		o := asObj(m)
+		o := ordjson.AsObj(m)
 		if o == nil {
 			continue
 		}
-		mid, ok := getKey(o, "id").(string)
+		mid, ok := ordjson.GetKey(o, "id").(string)
 		if !ok || mid == "" || isExcl(mid) {
 			continue
 		}
@@ -280,7 +280,7 @@ func trimPickerCache(doc *ordjson.Obj, values []string) bool {
 	}
 	kept := []any{}
 	for _, r := range items {
-		if v, _ := getKey(asObj(r), "value").(string); !slices.Contains(values, v) {
+		if v, _ := ordjson.GetKey(ordjson.AsObj(r), "value").(string); !slices.Contains(values, v) {
 			kept = append(kept, r)
 		}
 	}
@@ -330,7 +330,7 @@ func pickerMappedAlias(id string, modelMap *ordjson.Obj, isExcl func(string) boo
 		return false
 	}
 	bare := modelid.TrimWindowMarker(id)
-	target, ok := getKey(modelMap, bare).(string)
+	target, ok := ordjson.GetKey(modelMap, bare).(string)
 	return ok && target != "" && !isExcl(target)
 }
 
@@ -420,9 +420,9 @@ func uniquePickerModels(models []any) []any {
 
 // pickerModels are the model ids of a settings document's modelPicker rows.
 func pickerModels(doc *ordjson.Obj) (models []string) {
-	rows, _ := getKey(asObj(getKey(doc, "modelPicker")), "options").([]any)
+	rows, _ := ordjson.GetKey(ordjson.AsObj(ordjson.GetKey(doc, "modelPicker")), "options").([]any)
 	for _, r := range rows {
-		if m, ok := getKey(asObj(r), "model").(string); ok && m != "" {
+		if m, ok := ordjson.GetKey(ordjson.AsObj(r), "model").(string); ok && m != "" {
 			models = append(models, m)
 		}
 	}

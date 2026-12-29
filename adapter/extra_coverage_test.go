@@ -4,8 +4,11 @@ import (
 	"errors"
 	"net"
 	"os"
+	"strconv"
 	"syscall"
 	"testing"
+
+	pidstate "github.com/akleizor/ccmorph/util/proc"
 )
 
 func TestPortReservationAndTokenHelpers(t *testing.T) {
@@ -91,5 +94,24 @@ func TestParseArgsValueOptionsAndErrors(t *testing.T) {
 		if _, rc := parseArgs(bad); rc == 0 {
 			t.Errorf("parseArgs(%v) succeeded, want non-zero", bad)
 		}
+	}
+}
+
+func TestAdapterRejectsReusedParentPID(t *testing.T) {
+	pid := os.Getpid()
+	start, ok := pidstate.StartToken(pid)
+	if !ok || start == "" {
+		t.Fatal("own PID has no start token")
+	}
+	a, code := parseArgs([]string{"profile", "--parent-pid", strconv.Itoa(pid)})
+	if code != 0 || a == nil || a.parentStart != start {
+		t.Fatalf("startup did not capture parent's start token: %+v, status %d", a, code)
+	}
+	a.checkParent(func(int) { t.Error("adapter stopped with the original parent alive") })
+	a.parentStart += "-stale"
+	shutdownCode := -1
+	a.checkParent(func(code int) { shutdownCode = code })
+	if shutdownCode != 0 {
+		t.Fatalf("adapter shutdown code = %d, want 0 after parent identity changed", shutdownCode)
 	}
 }

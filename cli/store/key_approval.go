@@ -73,7 +73,7 @@ func keyResponses(doc *ordjson.Obj) *ordjson.Obj {
 	if !ok {
 		return nil
 	}
-	return asObj(v)
+	return ordjson.AsObj(v)
 }
 
 // KeyResponse reads the answer Claude Code stored for key in the profile home's

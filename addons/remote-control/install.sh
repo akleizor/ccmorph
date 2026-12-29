@@ -46,6 +46,8 @@ for cmd in ccmorph-rc ccmorph-rc-hosts; do
   ln -sfn "$HERE/$cmd" "$BIN/$cmd"
 done
 
+# The agent starts in HOME, not necessarily the directory used to install.
+[[ "$STATE" = /* ]] || STATE="$PWD/$STATE"
 mkdir -p "$STATE"
 [[ -e "$STATE/rc-hosts" ]] || cat > "$STATE/rc-hosts" <<'CONF'
 # One Remote Control host per folder, kept up by the com.ccmorph.rc-hosts
@@ -61,6 +63,9 @@ mkdir -p "${PLIST:h}" "${LOG:h}"
 # session ask for removable volumes, Accessibility and the LAN again.
 LAUNCHER=
 [[ -x $HOME/.local/libexec/tcc-host ]] && LAUNCHER="<string>$HOME/.local/libexec/tcc-host</string>"
+STATE_XML=${STATE//&/\&amp;}
+STATE_XML=${STATE_XML//</\&lt;}
+STATE_XML=${STATE_XML//>/\&gt;}
 # ProcessType Interactive: launchd gives the supervisor no CPU/IO throttling
 # (man launchd.plist), so the poll loop keeps its bridges online under heavy load.
 cat > "$PLIST" <<PL
@@ -72,6 +77,7 @@ cat > "$PLIST" <<PL
 	<key>ProcessType</key><string>Interactive</string>
 	<key>ProgramArguments</key><array>$LAUNCHER<string>$HERE/ccmorph-rc-hosts</string></array>
 	<key>EnvironmentVariables</key><dict>
+		<key>CCMORPH_STATE_DIR</key><string>$STATE_XML</string>
 		<key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 	</dict>
 	<key>RunAtLoad</key><true/>

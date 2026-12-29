@@ -3,6 +3,7 @@ package ordjson
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"strconv"
 	"unicode/utf8"
 )
@@ -53,4 +54,28 @@ func TruncRunes(s string, n int) string {
 		return s
 	}
 	return string([]rune(s)[:n])
+}
+
+// CompactString returns the compact ordered JSON encoding of v as a string.
+func CompactString(v any) string { return string(Marshal(v, false)) }
+
+// AsObj returns v as an object, or nil if v is not an object.
+func AsObj(v any) *Obj { o, _ := v.(*Obj); return o }
+
+// GetKey returns an object's value, or nil if the object or key is absent.
+func GetKey(o *Obj, k string) any {
+	if o == nil {
+		return nil
+	}
+	v, _ := o.Get(k)
+	return v
+}
+
+// ReadFile reads and parses one ordered JSON document.
+func ReadFile(path string) (any, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return Parse(b)
 }

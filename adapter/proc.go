@@ -33,12 +33,13 @@ func logf(format string, a ...any) {
 
 // adapterRun owns the exit status and the resources of one standalone launch.
 type adapterRun struct {
-	exitCh    chan int
-	signalCtx context.Context
-	stopping  atomic.Bool
-	exiting   atomic.Bool
-	cleanupMu sync.Mutex
-	cleanups  []func()
+	exitCh      chan int
+	signalCtx   context.Context
+	probeFailed bool // --print-config fell back to cached classification (GH-592)
+	stopping    atomic.Bool
+	exiting     atomic.Bool
+	cleanupMu   sync.Mutex
+	cleanups    []func()
 }
 
 func (run *adapterRun) atExit(fn func()) {

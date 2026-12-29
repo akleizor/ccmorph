@@ -15,9 +15,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // hostedSupervisor is the identity a supervisor stamps into hosted.json since
@@ -37,7 +37,7 @@ type hostedSupervisor struct {
 // #926 — no identity to check — and keeps the behavior that record always had.
 // A stamp missing either half can prove nothing, so it is not believed. The
 // mark is spelled `darwin:seconds.microseconds` by rc's hostedRecord method and
-// `seconds.microseconds` by util.ProcStartToken, so its platform prefix is
+// `seconds.microseconds` by proc.StartToken, so its platform prefix is
 // the only difference to normalize.
 func hostedSupervisorRuns(s *hostedSupervisor) bool {
 	if s == nil {
@@ -46,7 +46,7 @@ func hostedSupervisorRuns(s *hostedSupervisor) bool {
 	if s.Pid <= 0 || s.Started == "" {
 		return false // a stamp without both halves is not identity, and tests nothing
 	}
-	cur, ok := util.ProcStartToken(s.Pid)
+	cur, ok := proc.StartToken(s.Pid)
 	return ok && strings.TrimPrefix(s.Started, "darwin:") == cur
 }
 
@@ -220,7 +220,7 @@ func (flow *doctorRunner) reportRemoteControlTurns(edgePID int) {
 	// The record speaks only for the edge that runs now: its start stamp must be
 	// the live process's own, not just the stamp the held record carries (a record
 	// a killed edge left behind agrees with itself, and says nothing about today).
-	if cur, ok := util.ProcStartToken(edgePID); edgeRun != "" && ok && strings.TrimPrefix(edgeRun, "darwin:") == cur {
+	if cur, ok := proc.StartToken(edgePID); edgeRun != "" && ok && strings.TrimPrefix(edgeRun, "darwin:") == cur {
 		if b, err := paths.ReadRegularFile(filepath.Join(l.dir, "profiles", ".rc-bridge", "served."+strconv.Itoa(edgePID)+".json")); err == nil {
 			var out struct {
 				EdgeStarted string `json:"edge_started"`

@@ -284,6 +284,7 @@ func mustJSON(v any) string {
 type cliArgs struct {
 	profile        string
 	parentPID      int
+	parentStart    string
 	printConfig    bool
 	auto           bool
 	model          string
@@ -295,10 +296,9 @@ type cliArgs struct {
 	port           *int
 
 	// resolved during startup
-	token       string
-	reserved    int // fd of the held --port, or -1
-	budget      *budget.TicketBudget
-	probeFailed bool // --print-config only: classify failed, rows are the cache's (GH-592)
+	token    string
+	reserved int // fd of the held --port, or -1
+	budget   *budget.TicketBudget
 }
 
 const usage = "usage: ccmorph-adapter [-h] [--parent-pid PARENT_PID] [--print-config] [--auto]\n" +
@@ -357,6 +357,9 @@ func parseArgs(argv []string) (*cliArgs, int) {
 		return fail(msg)
 	}
 	a.profile = positional[0]
+	if a.parentPID > 0 {
+		a.parentStart, _ = pidstate.StartToken(a.parentPID)
+	}
 	return a, 0
 }
 
@@ -444,7 +447,7 @@ func (a *cliArgs) releasePort() {
 }
 
 func (a *cliArgs) checkParent(shutdown func(int)) {
-	if a.parentPID != 0 && !pidstate.ParentAlive(a.parentPID, "", nil) {
+	if a.parentPID != 0 && !pidstate.ParentAlive(a.parentPID, a.parentStart, pidstate.StartToken) {
 		logf("parent gone, shutting down")
 		shutdown(0)
 	}
@@ -935,7 +938,7 @@ func (run *adapterRun) classifyAndServe(a *cliArgs, spec routeSpec, env map[stri
 			rows = cachedRows(upstream, cacheFile)
 		}
 		logf("--print-config: compatibility probes failed (%v); printing the redacted config with %d cached model(s) instead", probeErr, len(rows))
-		a.probeFailed = true
+		run.probeFailed = true
 		err = nil
 	}
 	if err != nil {
@@ -1064,7 +1067,7 @@ func (run *adapterRun) serve(a *cliArgs, rows []Row, required, upstream, key, ro
 	// stderr named it) prints even an empty classification. A reachable
 	// endpoint with nothing usable still refuses, --print-config or not, and
 	// so does every launch.
-	if len(usable) == 0 && !a.probeFailed {
+	if len(usable) == 0 && !run.probeFailed {
 		if a.budget != nil {
 			fmt.Println("EXIT=no model has a known dialect; choose a model with declared endpoints or relaunch without the budget knobs")
 			return 1

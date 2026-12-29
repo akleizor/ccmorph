@@ -164,6 +164,9 @@ func newHostsSupervisor(rt *Runtime, config string) *hostsSupervisor {
 	s.reload = NewConfigReloader(config, rt.StateRoot(), env, s.logf)
 	if b, err := ReadRecordBytes(newLogicalPath(s.bridge).join("inference-wanted").String(), MaxRecordBytes); err == nil {
 		s.applied = Some(strings.TrimSpace(string(b)))
+		// Compare the first config load with the last handled request so an
+		// inference= removal while stopped goes through the normal edit path.
+		s.asked = s.applied.Value
 	}
 	return s
 }
@@ -223,8 +226,12 @@ func (s *hostsSupervisor) reconcileEdges(now time.Time) (map[string]*managedRC, 
 		for _, tier := range slices.Sorted(maps.Keys(s.snapshot.Tiers[route])) {
 			args = append(args, "--tier", tier+"="+s.snapshot.Tiers[route][tier])
 		}
-		// Route stamps are best-effort change markers, not desired-state input.
-		stamp, _ := MtimeOf(newLogicalPath(s.rt.StateRoot()).join(route + ".conf").String())
+		// A changed route stamp restarts the edge. Keep the last observed
+		// stamp if stat fails, so the failure and recovery don't restart it.
+		stamp, err := MtimeOf(newLogicalPath(s.rt.StateRoot()).join(route + ".conf").String())
+		if cur := s.edges[route]; err != nil && cur != nil {
+			stamp = cur.stamp
+		}
 		edgeWant[route] = &managedRC{
 			args:  args,
 			log:   newLogicalPath(s.rt.LogRoot()).join("edge-" + agentproxy.EdgeName(route) + ".log").String(),

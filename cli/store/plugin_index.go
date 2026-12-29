@@ -25,12 +25,12 @@ func NormalizePluginIndex(homeDir, profileDir string) bool {
 
 func normalizeKnownMarketplaces(plugins, profileRoot string) bool {
 	known := filepath.Join(plugins, "known_marketplaces.json")
-	if v, err := loadJSON(known); err == nil {
-		if o := asObj(v); o != nil {
+	if v, err := ordjson.ReadFile(known); err == nil {
+		if o := ordjson.AsObj(v); o != nil {
 			changed := false
 			for _, k := range o.Keys() {
 				rv, _ := o.Get(k)
-				rec := asObj(rv)
+				rec := ordjson.AsObj(rv)
 				if rec == nil {
 					continue
 				}
@@ -52,15 +52,15 @@ func normalizeKnownMarketplaces(plugins, profileRoot string) bool {
 
 func normalizeInstalledPlugins(plugins, profileRoot string) bool {
 	installed := filepath.Join(plugins, "installed_plugins.json")
-	if v, err := loadJSON(installed); err == nil {
-		if root := asObj(v); root != nil {
-			if recs := asObj(getKey(root, "plugins")); recs != nil {
+	if v, err := ordjson.ReadFile(installed); err == nil {
+		if root := ordjson.AsObj(v); root != nil {
+			if recs := ordjson.AsObj(ordjson.GetKey(root, "plugins")); recs != nil {
 				changed := false
 				for _, k := range recs.Keys() {
 					vv, _ := recs.Get(k)
 					versions, _ := vv.([]any)
 					for _, rv := range versions {
-						rec := asObj(rv)
+						rec := ordjson.AsObj(rv)
 						if rec == nil {
 							continue
 						}

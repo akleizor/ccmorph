@@ -106,7 +106,8 @@ exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
 	}
 	// Changing only the route profile (not the host config) replaces the edge.
 	previousEdge := s.edges["shared"]
-	launcherWriteFile(t, filepath.Join(rt.StateRoot(), "shared.conf"), "type=apikey\napi_key=test\nbase_url=http://127.0.0.1:1\n", PrivateFileMode)
+	routeConfig := filepath.Join(rt.StateRoot(), "shared.conf")
+	launcherWriteFile(t, routeConfig, "type=apikey\napi_key=test\nbase_url=http://127.0.0.1:1\n", PrivateFileMode)
 	cycle()
 	awaitManaged(t, previousEdge)
 	cycle()
@@ -119,6 +120,34 @@ exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
 	if s.hosts[second] != fresh {
 		t.Fatal("an unchanged folder host was replaced with its edge")
 	}
+	// A symlink loop makes stat fail even as root. Moving the original file
+	// back preserves its mtime, so both ticks must keep serving on this edge.
+	stamp, err := MtimeOf(routeConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(routeConfig, routeConfig+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Base(routeConfig), routeConfig); err != nil {
+		t.Fatal(err)
+	}
+	current := s.edges["shared"]
+	assertEdgeKept := func(phase string) {
+		t.Helper()
+		_, ready := s.reconcileEdges(now)
+		if live, ok := ready["shared"]; !ok || live.PID.Value != current.process.Pid {
+			t.Fatalf("audit-34-r1: %s: edge %d no longer serving: %+v", phase, current.process.Pid, ready)
+		}
+	}
+	assertEdgeKept("during stat failure")
+	if err := os.Rename(routeConfig+".saved", routeConfig); err != nil {
+		t.Fatal(err)
+	}
+	if restored, err := MtimeOf(routeConfig); err != nil || restored != stamp {
+		t.Fatalf("restored route stamp = %+v, %v; want %+v", restored, err, stamp)
+	}
+	assertEdgeKept("after stat recovery")
 	s.shutdown()
 	awaitManaged(t, fresh)
 	if _, err := os.Stat(s.hostedPath()); !errors.Is(err, os.ErrNotExist) {
@@ -341,6 +370,48 @@ func TestHostsInferenceReloadAfterSignaledSwitchLands(t *testing.T) {
 	s.tendInference(now, ready)
 	if got := ReadInference(word); got != "yprof" || s.applied != Some("yprof") {
 		t.Fatalf("inference=%q, applied=%v; want yprof live and applied", got, s.applied)
+	}
+}
+
+func TestHostsInferenceStartupWithNoConfiguredTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name, live, want string
+		applied          Optional[string]
+	}{
+		{"audit-34-r2-removed-while-down", "previous", "route", Some("previous")},
+		{"never-configured", "manual", "manual", Optional[string]{}},
+		{"previously-unset", "manual", "manual", Some("")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := launcherTestSession(t)
+			t.Setenv("CCMORPH_NATIVE_TEST_BIN", x.rt.CorePath)
+			x.rt.CorePath = writeAdapterTestCore(t, `exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"`)
+			config := x.rt.ConfigPath()
+			launcherWriteFile(t, config, "# no inference setting\n", PrivateFileMode)
+			word := InferencePath(x.bridge)
+			launcherWriteFile(t, word, tc.live+"\n", PrivateFileMode)
+			if tc.applied.Set {
+				launcherWriteFile(t, filepath.Join(x.bridge, "inference-wanted"), tc.applied.Value+"\n", PrivateFileMode)
+			}
+
+			s := newHostsSupervisor(x.rt, config)
+			t.Cleanup(s.shutdown)
+			now := time.Now()
+			s.cycle(t.Context(), now)
+			if m := s.move.proc; m != nil {
+				awaitManaged(t, m)
+				if m.err != nil {
+					t.Fatal(m.err)
+				}
+				s.cycle(t.Context(), now.Add(hostTick))
+			}
+			if got := ReadInference(word); got != tc.want {
+				t.Fatalf("live inference = %q, want %q", got, tc.want)
+			}
+			if s.applied != Some("") {
+				t.Fatalf("applied inference = %v, want recorded empty setting", s.applied)
+			}
+		})
 	}
 }
 

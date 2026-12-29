@@ -34,7 +34,7 @@ func readStoreState(a StoreArgs) (*storeState, error) {
 	if err != nil {
 		return nil, err
 	}
-	lines, fields, err := parseStoreConf(originals[0])
+	lines, fields, err := parseStoreConf(strings.TrimSuffix(filepath.Base(a.Conf), ".conf"), originals[0])
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +86,7 @@ func parseStoreLayer(data []byte) (*ordjson.Obj, error) {
 	return doc, nil
 }
 
-func parseStoreConf(data []byte) ([]string, *ordjson.Obj, error) {
+func parseStoreConf(name string, data []byte) ([]string, *ordjson.Obj, error) {
 	confText, err := decodeUTF8(data)
 	if err != nil {
 		return nil, nil, err
@@ -96,10 +96,11 @@ func parseStoreConf(data []byte) ([]string, *ordjson.Obj, error) {
 		lines = lines[:len(lines)-1]
 	}
 	fields := ordjson.New()
-	for _, line := range lines {
-		if k, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "#") {
-			fields.Set(k, v)
-		}
+	if err := profile.ParseConf(name, confText, func(k, v string) error {
+		fields.Set(k, v)
+		return nil
+	}); err != nil {
+		return nil, nil, err
 	}
 	return lines, fields, nil
 }
@@ -129,7 +130,7 @@ func inheritStoreDefaults(defaults, doc *ordjson.Obj, sharedName string, mapping
 	if err != nil {
 		return err
 	}
-	env := asObj(getKey(native, "env"))
+	env := ordjson.AsObj(ordjson.GetKey(native, "env"))
 	if env == nil {
 		env = ordjson.New()
 	}
@@ -139,19 +140,19 @@ func inheritStoreDefaults(defaults, doc *ordjson.Obj, sharedName string, mapping
 			defaults.Set(name, v)
 		}
 	}
-	if lvl := getKey(env, "CLAUDE_CODE_EFFORT_LEVEL"); ordjson.Truthy(lvl) {
+	if lvl := ordjson.GetKey(env, "CLAUDE_CODE_EFFORT_LEVEL"); ordjson.Truthy(lvl) {
 		setDefault("effort", lvl)
-	} else if lvl := getKey(native, "effortLevel"); ordjson.Truthy(lvl) {
+	} else if lvl := ordjson.GetKey(native, "effortLevel"); ordjson.Truthy(lvl) {
 		setDefault("effort", lvl)
 	}
 	for _, model := range rows.Keys() {
 		rv, _ := rows.Get(model)
-		if row := asObj(rv); row != nil && ordjson.Truthy(getKey(row, "effortLevel")) {
-			setDefault("effort."+model, getKey(row, "effortLevel"))
+		if row := ordjson.AsObj(rv); row != nil && ordjson.Truthy(ordjson.GetKey(row, "effortLevel")) {
+			setDefault("effort."+model, ordjson.GetKey(row, "effortLevel"))
 		}
 	}
 	for _, name := range mappingKeys {
-		if v := getKey(env, name); ordjson.Truthy(v) {
+		if v := ordjson.GetKey(env, name); ordjson.Truthy(v) {
 			setDefault("env."+name, v)
 		}
 	}
@@ -184,13 +185,13 @@ func readSharedStoreSettings(sharedName string) (*ordjson.Obj, error) {
 func inheritStoreModel(defaults, doc, native, env *ordjson.Obj) {
 	// GH-862: a model taken from the shared ~/.claude/settings.json, and not
 	// from this profile's own layer, is marked so every screen can name its source.
-	docEnv := asObj(getKey(doc, "env"))
-	chosen, fromShared := getKey(env, "ANTHROPIC_MODEL"), false
+	docEnv := ordjson.AsObj(ordjson.GetKey(doc, "env"))
+	chosen, fromShared := ordjson.GetKey(env, "ANTHROPIC_MODEL"), false
 	if ordjson.Truthy(chosen) {
-		fromShared = docEnv == nil || !ordjson.Truthy(getKey(docEnv, "ANTHROPIC_MODEL"))
+		fromShared = docEnv == nil || !ordjson.Truthy(ordjson.GetKey(docEnv, "ANTHROPIC_MODEL"))
 	} else {
-		chosen = getKey(native, "model")
-		fromShared = !ordjson.Truthy(getKey(doc, "model"))
+		chosen = ordjson.GetKey(native, "model")
+		fromShared = !ordjson.Truthy(ordjson.GetKey(doc, "model"))
 	}
 	if ordjson.Truthy(chosen) && !defaults.Has("model") {
 		defaults.Set("model", chosen)
@@ -277,7 +278,7 @@ func ConfigStoreRead(a StoreArgs) (StoreRead, error) {
 	if err := checkSavedEfforts(a.Conf, s.defaults); err != nil {
 		return StoreRead{}, err
 	}
-	r := StoreRead{Values: map[string]string{}, Projection: jsonOut(s.projected), Snapshot: fingerprint(s.originals[0], s.originals[1])}
+	r := StoreRead{Values: map[string]string{}, Projection: ordjson.CompactString(s.projected), Snapshot: fingerprint(s.originals[0], s.originals[1])}
 	for _, k := range s.defaults.Keys() {
 		v, _ := s.defaults.Get(k)
 		r.Values[k] = fmt.Sprint(v)

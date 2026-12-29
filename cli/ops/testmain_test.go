@@ -47,7 +47,7 @@ func loadObj(path string, def *ordjson.Obj) (*ordjson.Obj, error) {
 	if err != nil {
 		return nil, err
 	}
-	o := asObj(v)
+	o := ordjson.AsObj(v)
 	if o == nil {
 		return nil, fmt.Errorf("%s: expected JSON object", path)
 	}

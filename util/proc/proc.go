@@ -49,6 +49,15 @@ func Probe(pid int) State {
 	return probeErr(syscall.Kill(pid, 0))
 }
 
+// StartToken returns the kernel's start marker for pid, when available. A
+// process's marker is stable for its lifetime and distinguishes PID reuse.
+func StartToken(pid int) (string, bool) {
+	if pid <= 0 || pid > math.MaxInt32 {
+		return "", false
+	}
+	return startToken(pid)
+}
+
 // ParentAlive reports whether pid still names the watched parent. An unknown
 // process or an unreadable expected start marker is not proof of identity.
 func ParentAlive(pid int, started string, readStart func(int) (string, bool)) bool {

@@ -178,7 +178,7 @@ One row per component: the May import column lists exactly the components the `.
 | daemonclient | `util/daemonclient` | `leaf`, `domain`, `bridge` |
 | shim | `shim` | `leaf`, `netroute`, `domain` |
 | quota | `quota` | `leaf`, `netroute`, `domain`, `util`, `agymodel`, `bridge`, `shim` |
-| agentproxy | `agentproxy` | `leaf`, `netroute`, `domain`, `util`, `daemonclient`, `shim`, `quota` |
+| agentproxy | `agentproxy` | `leaf`, `netroute`, `domain`, `daemonclient`, `shim`, `quota` |
 | router | `router` | `leaf`, `netroute`, `domain`, `util`, `agymodel`, `shim`, `quota`, `agentproxy` |
 | quirks | `quirks` | `leaf`, `shim` |
 | translator | `translator` | `leaf`, `netroute`, `domain`, `shim` |
@@ -355,7 +355,7 @@ MCP credentials (through capsules), settings, history, and tooling are **global 
 | Profile configuration and model credential injection | per profile | `~/.config/ccmorph/<name>.conf` + `~/.config/ccmorph/profiles/<name>/` |
 | claude.ai sign-in and native secure storage | per profile | no launch sets `CLAUDE_SECURESTORAGE_CONFIG_DIR` except a private launch, which sets it to the real profile dir so the key is unchanged; otherwise Claude Code keys the keychain entry by the profile's `CLAUDE_CONFIG_DIR`; an interactive login stays in its profile and no other profile can see it. |
 | MCP credentials | global | owned by MCP capsules (`~/.agents/mcp/<name>/state/`); every profile reaches the same local service, so one grant serves every profile and every agent. A remote OAuth MCP joins as a capsule, never through Claude Code's per-profile store. |
-| Session history | global, merged per profile | every profile links `projects/`, `paste-cache` and `history.jsonl` into `~/.claude`, so `/resume`, the prompt history and pasted text see every profile's sessions (#177). A profile's pre-existing history merges into the store first, by copy-and-verify — destination-local temp file, fsync, size and hash read back, a `link(2)` publish that never overwrites — so a store on another filesystem, reached through a link, takes every file; the originals go only where nothing touched them since the walk, and only the dirs left empty are removed — a file that arrives mid-merge, or a line appended to a copied file, keeps the profile on its own dir for the next launch. Prompt history shares by appending, under one machine-wide lock beside the shared file, the records the shared file lacks (deduplicated, in their own timestamp order): the file's inode never changes, so concurrent merges and concurrent claude appends lose nothing. A same-name entry the store already holds wins unless it is a carried link giving way or a byte-identical duplicate; a divergent one is kept side by side in `projects.premigration.<pid>.<n>` and reported. A profile with a live session (`sessions/<pid>.json`, checked under the profile's setup lock) is left unchanged at launch — no swap, no failure — and merges at the next idle launch, because Claude Code's sandbox quarantines a replaced `projects/` and its transcript appends reopen by pathname. A merge that cannot complete leaves the profile on its own copy, logged, and the launch still succeeds. A profile whose `projects` links at the user's own store on another disk merges the same way, its disk left intact. A hop, or `--resume <id>` naming a session from anywhere, links that one transcript and its sidecar dir into the target (`carrySession` (`cli/run_session.go`)); Claude Code appends through the link, so the history stays one file. |
+| Session history | global, merged per profile | every profile links `projects/`, `paste-cache` and `history.jsonl` into `~/.claude`, so `/resume`, the prompt history and pasted text see every profile's sessions (#177). A profile's pre-existing history merges into the store first, by copy-and-verify — destination-local temp file, fsync, size and hash read back, a `link(2)` publish that never overwrites — so a store on another filesystem, reached through a link, takes every file; the originals go only where nothing touched them since the walk, and only the dirs left empty are removed — a file that arrives mid-merge, or a line appended to a copied file, keeps the profile on its own dir for the next launch. Prompt history shares by appending, under one machine-wide lock beside the shared file, the records the shared file lacks (deduplicated, in their own timestamp order): the file's inode never changes, so concurrent merges and concurrent claude appends lose nothing. A same-name entry the store already holds wins unless it is a carried link giving way or a byte-identical duplicate; a divergent one is kept side by side in `projects.premigration.<pid>.<n>` and reported. A profile with a live session (`sessions/<pid>.json`, checked under the profile's setup lock) is left unchanged at launch — no swap, no failure — and merges at the next idle launch, because Claude Code's sandbox quarantines a replaced `projects/` and its transcript appends reopen by pathname. A merge that cannot complete leaves the profile on its own copy, logged, and the launch still succeeds. A profile whose `projects` links at the user's own store on another disk merges the same way, its disk left intact. A hop, or `--resume <id>` naming a session from anywhere, links that one transcript and its sidecar dir into the target (`carrySessionFor` (`cli/run_session.go`)); Claude Code appends through the link, so the history stays one file. |
 | Adapter probe cache | **per endpoint**, shared across profiles | `.adapter-cache/<sha256(base_url)[:16]>.json`, beside the profile dirs — keyed by endpoint so a second profile on an already-classified gateway starts instantly; the stored `endpoint` is re-checked on read, so a moved URL or hash collision re-probes instead of mis-serving |
 | Adapter runtime config and auth | per standalone or guarded adapter | mode-0700 directory under `${TMPDIR:-/tmp}`; removed when the adapter exits. The gateway daemon keeps its adapter config in memory and writes no temporary config directory. |
 | Gateway adapter daemon (socket, lock, log) | single daemon per state dir — shared by every gateway profile, session, and model | `<state>/run/daemon.sock` (mode `0600`), `<state>/run/daemon.start.lock`, `<state>/run/daemon.log`; sessions hold streaming HTTP `POST /lease` connections over the Unix socket instead of per-adapter lock/users files (see [ADR-0002](adr/0002-single-daemon-leases-and-handover.md)) |
@@ -366,15 +366,18 @@ MCP credentials (through capsules), settings, history, and tooling are **global 
 
 ### Launch contract: arguments pass through
 
-`ccmorph run <profile> [arguments]` hands Claude Code the caller's arguments
-exactly as given. Nothing is inserted, removed or rewritten, so no subcommand —
-listed, hidden or released tomorrow — meets a flag ccmorph invented, and ccmorph
-never needs Claude Code's command grammar. (The additions are a hop's resume,
-which is ccmorph's own relaunch. The one rewrite is `ccmorph run <profile>
-version`: Claude Code has no `version` command, so that lone word becomes its
-`--version` request (#650); `ccmorph run -a` passes the word through as a
-prompt.) Launch state reaches Claude Code through the
-two channels it reads at
+`ccmorph run <profile> [arguments]` passes the caller's arguments to Claude Code
+unchanged, with these exceptions:
+
+- A hop supplies the resume arguments for its own relaunch.
+- On a new session, ccmorph inserts the saved `--effort` if the caller omitted it
+  and Claude Code advertises the flag.
+- On resume, ccmorph can restore the recorded `--permission-mode` (or the
+  supported bypass flag), unless the caller specified permissions or `--restricted`.
+- A lone `version` becomes `--version` (#650). `ccmorph run -a` passes the word
+  through as a prompt.
+
+Launch state also reaches Claude Code through the two channels it reads at
 every entry point — a session, any subcommand, the sessions Remote Control spawns:
 
 | State | Channel | Why |

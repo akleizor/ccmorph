@@ -3,7 +3,6 @@ package ops
 import (
 	"context"
 	"io"
-	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/wire"
@@ -106,15 +106,7 @@ func IsLoopbackURL(raw string) bool {
 	if scheme != "http" && scheme != "https" {
 		return false
 	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if host == "localhost" {
-		return true
-	}
-	if i := strings.IndexByte(host, '%'); i >= 0 {
-		host = host[:i]
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return netroute.Loopback(u)
 }
 
 var quotedDisguise = regexp.MustCompile(`"(claude-[^"]*-dd-[^"]+)"`)

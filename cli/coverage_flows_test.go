@@ -52,18 +52,11 @@ func TestCoverageFlowsLaunchDriver(t *testing.T) {
 		}
 	}
 	checkFlowCases(t, Main, []flowCase{
-		{"stage missing operand", []string{"--profile-ok"}, 2, "", "usage: ccmorph-core launch --profile-ok <profile>"},
-		{"stage invalid project", []string{"--project", "one", "p"}, 2, "", ""},
-		{"stage absent transcript", []string{"--carry-session", "not-recorded", t.TempDir()}, 1, "", ""},
 		{"missing launch helper", []string{"missing"}, 127, "", "libexec/ccmorph-core: no such file or directory"},
 	})
 	t.Run("incomplete budget", func(t *testing.T) {
 		t.Setenv("CCMORPH_REMAINING_BUDGET_MICRO_USD", "100")
-		checkFlowCases(t, Main, []flowCase{{"refuse before stage", []string{"--profile-ok"}, 1, "", "CCMORPH_MAX_ATTEMPT_MICRO_USD"}})
-	})
-	t.Run("metered cannot run stages", func(t *testing.T) {
-		act := func(args []string) int { return l.controller().runLaunchMain(args, &budget.TicketBudget{Reserve: 1}) }
-		checkFlowCases(t, act, []flowCase{{"stage bypass refused", []string{"--profile-ok", "p"}, 1, "", "metered launch requires a full session"}})
+		checkFlowCases(t, Main, []flowCase{{"refuse before launch", []string{"missing"}, 1, "", "CCMORPH_MAX_ATTEMPT_MICRO_USD"}})
 	})
 }
 
