@@ -135,10 +135,8 @@ func ClaudeHome() string {
 
 // ProfileRoot is where profiles and the registry live, the ladder every
 // builder of that root answers: $CCMORPH_STATE_DIR, else $CCMORPH_HOME/config,
-// else $XDG_CONFIG_HOME/ccmorph, else ~/.config/ccmorph over Home — the ladder
-// tests/harness/ccmorph.sh spells as
-// _CCMORPH_DIR="${CCMORPH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}".
-// The three Go
+// else $XDG_CONFIG_HOME/ccmorph, else ~/.config/ccmorph over Home — matching
+// tests/harness/ccmorph.sh and share/zsh/site-functions/_ccmorph. The three Go
 // spellings this replaced (#523) agreed only under a launch, and answered
 // two different nonexistent roots when the core ran on its own with HOME
 // unset.

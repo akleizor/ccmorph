@@ -22,22 +22,19 @@ import (
 // absolute path so child processes stay anchored if they change directory.
 func extractHomeFlag(args []string, errw io.Writer) ([]string, bool) {
 	if len(args) > 0 {
-		if args[0] == "--home" {
-			if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
-				fmt.Fprintln(errw, "ccmorph: --home requires a directory path")
-				return nil, false
+		var raw string
+		var rest []string
+		switch {
+		case args[0] == "--home":
+			if len(args) >= 2 {
+				raw, rest = args[1], args[2:]
 			}
-			home := strings.TrimSpace(args[1])
-			if !filepath.IsAbs(home) {
-				if abs, err := filepath.Abs(home); err == nil {
-					home = abs
-				}
-			}
-			os.Setenv("CCMORPH_HOME", filepath.Clean(home))
-			os.Unsetenv("CCMORPH_STATE_DIR")
-			return args[2:], true
+		case strings.HasPrefix(args[0], "--home="):
+			raw, rest = strings.TrimPrefix(args[0], "--home="), args[1:]
+		default:
+			rest = nil
 		}
-		if raw, ok := strings.CutPrefix(args[0], "--home="); ok {
+		if args[0] == "--home" || strings.HasPrefix(args[0], "--home=") {
 			home := strings.TrimSpace(raw)
 			if home == "" {
 				fmt.Fprintln(errw, "ccmorph: --home requires a directory path")
@@ -50,7 +47,7 @@ func extractHomeFlag(args []string, errw io.Writer) ([]string, bool) {
 			}
 			os.Setenv("CCMORPH_HOME", filepath.Clean(home))
 			os.Unsetenv("CCMORPH_STATE_DIR")
-			return args[1:], true
+			return rest, true
 		}
 	}
 	if raw := strings.TrimSpace(os.Getenv("CCMORPH_HOME")); raw != "" && !filepath.IsAbs(raw) {

@@ -59,7 +59,7 @@ re-export it.
   and no live key twice. Every reader refuses what the launch refuses, rather
   than reading half of it (maintainer decision 2026-11-29: strict).
 - `ordjson`: ordered JSON and the scalar predicates (#423).
-- `netroute`: proxy and CA routing for outbound HTTP.
+- `netroute`: proxy and CA routing plus HTTP construction and lifecycle helpers (`Transport`, `LocalTransport`, `NewServer`, `Shutdown`).
 - `util/wire`: wire keys, tag validators, environment parsing helpers, and
   placeholder/carrier signature constants shared across shim, proxies, and
   drivers.

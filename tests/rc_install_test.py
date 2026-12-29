@@ -74,6 +74,25 @@ def test_supervisor_plist_uses_the_installed_state_dir(tmp_path, setting, suffix
     assert plist["EnvironmentVariables"]["CCMORPH_STATE_DIR"] == str(state)
 
 
+def test_supervisor_plist_honors_ccmorph_home(tmp_path):
+    custom_home = tmp_path / "root & <home>"
+    plist = _run_install(INSTALL, tmp_path / "home", CCMORPH_HOME=str(custom_home))
+    assert (custom_home / "config" / "rc-hosts").is_file()
+    env = plist["EnvironmentVariables"]
+    assert env["CCMORPH_HOME"] == str(custom_home)
+    assert "CCMORPH_STATE_DIR" not in env
+
+    override_state = tmp_path / "explicit-state"
+    plist_both = _run_install(
+        INSTALL, tmp_path / "home2",
+        CCMORPH_HOME=str(custom_home), CCMORPH_STATE_DIR=str(override_state),
+    )
+    assert (override_state / "rc-hosts").is_file()
+    env_both = plist_both["EnvironmentVariables"]
+    assert env_both["CCMORPH_HOME"] == str(custom_home)
+    assert env_both["CCMORPH_STATE_DIR"] == str(override_state)
+
+
 def test_install_preserves_homebrew_opt_symlink(tmp_path):
     """install.sh invoked through a Homebrew opt symlink must write the logical
     opt path (not the versioned Cellar path) into ~/.local/bin and the plist."""

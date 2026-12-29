@@ -293,9 +293,11 @@ func (s *Server) setClients() {
 	redirect := RedirectPolicy(guarded)
 	mk := func(tr *http.Transport) *http.Client {
 		tr.DisableKeepAlives = guarded // guarded routes keep a fresh connection per request
+		tr.ForceAttemptHTTP2 = false   // keep HTTP/1.1 so cancelling a stalled request discards a dead pooled socket
 		tr.MaxIdleConns = 32
 		tr.MaxIdleConnsPerHost = 16
 		tr.IdleConnTimeout = 60 * time.Second
+		tr.TLSHandshakeTimeout = ConnectTimeout(s.transport.Stall)
 		tr.DialContext = (&net.Dialer{Timeout: ConnectTimeout(s.transport.Stall)}).DialContext
 		return &http.Client{CheckRedirect: redirect, Transport: tr}
 	}

@@ -14,7 +14,8 @@ BIN="$HOME/.local/bin"
 LABEL="com.ccmorph.rc-hosts"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/Library/Logs/ccmorph/rc-hosts.log"
-STATE="${CCMORPH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}"
+STATE="${CCMORPH_STATE_DIR:-${CCMORPH_HOME:+$CCMORPH_HOME/config}}"
+STATE="${STATE:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}"
 DOMAIN="gui/$(id -u)"
 
 if [[ "${1:-}" == --uninstall ]]; then
@@ -63,9 +64,22 @@ mkdir -p "${PLIST:h}" "${LOG:h}"
 # session ask for removable volumes, Accessibility and the LAN again.
 LAUNCHER=
 [[ -x $HOME/.local/libexec/tcc-host ]] && LAUNCHER="<string>$HOME/.local/libexec/tcc-host</string>"
-STATE_XML=${STATE//&/\&amp;}
-STATE_XML=${STATE_XML//</\&lt;}
-STATE_XML=${STATE_XML//>/\&gt;}
+xml_escape() {
+  local v=$1
+  v=${v//&/\&amp;}
+  v=${v//</\&lt;}
+  v=${v//>/\&gt;}
+  print -rn -- "$v"
+}
+ENV_ENTRIES=""
+if [[ -n "${CCMORPH_HOME:-}" ]]; then
+  HOME_ROOT="$CCMORPH_HOME"
+  [[ "$HOME_ROOT" = /* ]] || HOME_ROOT="$PWD/$HOME_ROOT"
+  ENV_ENTRIES+=$'\t\t<key>CCMORPH_HOME</key><string>'$(xml_escape "$HOME_ROOT")$'</string>\n'
+fi
+if [[ -n "${CCMORPH_STATE_DIR:-}" || -z "${CCMORPH_HOME:-}" ]]; then
+  ENV_ENTRIES+=$'\t\t<key>CCMORPH_STATE_DIR</key><string>'$(xml_escape "$STATE")$'</string>\n'
+fi
 # ProcessType Interactive: launchd gives the supervisor no CPU/IO throttling
 # (man launchd.plist), so the poll loop keeps its bridges online under heavy load.
 cat > "$PLIST" <<PL
@@ -77,8 +91,7 @@ cat > "$PLIST" <<PL
 	<key>ProcessType</key><string>Interactive</string>
 	<key>ProgramArguments</key><array>$LAUNCHER<string>$HERE/ccmorph-rc-hosts</string></array>
 	<key>EnvironmentVariables</key><dict>
-		<key>CCMORPH_STATE_DIR</key><string>$STATE_XML</string>
-		<key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+${ENV_ENTRIES}		<key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 	</dict>
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><true/>
