@@ -23,11 +23,18 @@ import (
 // Verb is `ccmorph-core cli <verb> [args]`: the `ccmorph` verbs that run in the
 // core. Entry, or the test library's dispatcher, calls it.
 func Verb(args []string) int {
-	l := newLauncherFromEnv()
-	l.env.theme()
 	if len(args) == 0 {
 		return 2
 	}
+	if args[0] == "main" {
+		rest, ok := extractHomeFlag(args[1:], os.Stderr)
+		if !ok {
+			return 2
+		}
+		args = append([]string{"main"}, rest...)
+	}
+	l := newLauncherFromEnv()
+	l.env.theme()
 	if args[0] == "main" {
 		// Reject a malformed add before dispatch provisions state. Help
 		// still wins, and an empty name can still open the interactive prompt.

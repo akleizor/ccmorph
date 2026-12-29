@@ -224,8 +224,12 @@ root and follows a different variable: the usage receipts above and
 `$XDG_STATE_HOME/ccmorph`, else `~/.local/state/ccmorph`. `CCMORPH_STATE_DIR`
 does not move them, so a run that sets both keeps two trees; `ccmorph quota`
 prints the receipts folder it reads, and the exporter's `--help` prints the
-folder it reads. Use `ccmorph rm` and `ccmorph mv` rather than editing files
-by hand.
+folder it reads. To keep everything self-contained in one directory (for
+example when `$HOME` is read-only or sandboxed), set `CCMORPH_HOME=<dir>` or
+pass `ccmorph --home <dir> <command>`: profiles live under `<dir>/config`,
+derived state under `<dir>/state`, and the shared Claude layer under
+`<dir>/claude`, with no writes to `$HOME`. Use `ccmorph rm` and `ccmorph mv`
+rather than editing files by hand.
 
 Common keys: `type`, `base_url`, `api_key`, `model`, `effort`,
 `excluded_models`, and `context_window.<model>`. To reach a private endpoint,

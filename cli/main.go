@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -70,7 +71,7 @@ var realVerbs = func() []string {
 }()
 
 // topFlags are the flags ccmorph itself takes before the verb.
-var topFlags = []string{"--help", "--version"}
+var topFlags = []string{"--help", "--home", "--version"}
 
 // guessedVerbs are the words a newcomer guesses at ccmorph's terser verbs; each
 // names the command that does what it says.
@@ -379,8 +380,15 @@ func (d cliDispatcher) secureDirs(allowInvalidActive bool) bool {
 			return false
 		}
 	}
-	if os.MkdirAll(l.dir, 0o700) != nil || os.MkdirAll(l.profileDirs, 0o700) != nil {
-		return false
+	for _, root := range []string{l.dir, l.profileDirs} {
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			msg := "cannot create state directory '" + root + "' (" + err.Error() + ")"
+			if errors.Is(err, os.ErrPermission) && paths.CcmorphHome() == "" {
+				msg += "; set CCMORPH_HOME=<dir> or pass --home <dir>"
+			}
+			l.err(msg)
+			return false
+		}
 	}
 	d.normalizePluginIndex()
 	os.Chmod(l.dir, 0o700)
@@ -406,15 +414,15 @@ func (d cliDispatcher) secureDirs(allowInvalidActive bool) bool {
 
 func (d cliDispatcher) normalizePluginIndex() {
 	l := d.env
-	home := paths.Home()
+	claude := paths.ClaudeHome()
 	for _, name := range []string{"known_marketplaces.json", "installed_plugins.json"} {
-		b, err := os.ReadFile(filepath.Join(paths.ClaudeHome(), "plugins", name))
+		b, err := os.ReadFile(filepath.Join(claude, "plugins", name))
 		if err != nil {
 			continue
 		}
 		s := string(b)
 		if strings.Contains(s, l.profileDirs+"/") {
-			store.NormalizePluginIndex(home, l.profileDirs)
+			store.NormalizePluginIndexIn(claude, l.profileDirs)
 			return
 		}
 	}

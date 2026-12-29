@@ -29,6 +29,7 @@ func TestLibDirDefaults(t *testing.T) { // moved from adapter: the CCMORPH path 
 }
 
 func TestStateDir(t *testing.T) { // where usage rows live: the XDG state root, $XDG_STATE_HOME or ~/.local/state
+	t.Setenv("CCMORPH_HOME", "")
 	t.Setenv("XDG_STATE_HOME", "  /var/state  ")
 	if got := StateDir(); got != "/var/state/ccmorph" {
 		t.Errorf("override ignored: %s", got)
@@ -45,6 +46,55 @@ func TestStateDir(t *testing.T) { // where usage rows live: the XDG state root, 
 	t.Setenv("CCMORPH_STATE_DIR", "/profiles/elsewhere")
 	if got := StateDir(); got != "/home/u/.local/state/ccmorph" {
 		t.Errorf("CCMORPH_STATE_DIR moved the usage root: %s", got)
+	}
+}
+
+func TestCcmorphHomeRedirectsAllThreeRoots(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("HOME", "/readonly/home")
+	t.Setenv("XDG_CONFIG_HOME", "/readonly/home/.config")
+	t.Setenv("XDG_STATE_HOME", "/readonly/home/.local/state")
+	t.Setenv("CCMORPH_STATE_DIR", "")
+	t.Setenv("CCMORPH_HOME", base)
+
+	if got, want := ProfileRoot(), filepath.Join(base, "config"); got != want {
+		t.Errorf("ProfileRoot = %q, want %q", got, want)
+	}
+	if got, want := StateDir(), filepath.Join(base, "state"); got != want {
+		t.Errorf("StateDir = %q, want %q", got, want)
+	}
+	if got, want := ClaudeHome(), filepath.Join(base, "claude"); got != want {
+		t.Errorf("ClaudeHome = %q, want %q", got, want)
+	}
+	if got, want := ProfileRootSpelling(), base+"/config"; got != want {
+		t.Errorf("ProfileRootSpelling = %q, want %q", got, want)
+	}
+	if got, want := StateDirSpelling(), base+"/state"; got != want {
+		t.Errorf("StateDirSpelling = %q, want %q", got, want)
+	}
+
+	// Explicit CCMORPH_STATE_DIR still takes precedence for ProfileRoot, while
+	// StateDir and ClaudeHome stay under CCMORPH_HOME.
+	t.Setenv("CCMORPH_STATE_DIR", "/explicit/profiles")
+	if got := ProfileRoot(); got != "/explicit/profiles" {
+		t.Errorf("CCMORPH_STATE_DIR precedence broken: %q", got)
+	}
+	if got, want := StateDir(), filepath.Join(base, "state"); got != want {
+		t.Errorf("StateDir moved under CCMORPH_STATE_DIR: %q, want %q", got, want)
+	}
+	if got, want := ClaudeHome(), filepath.Join(base, "claude"); got != want {
+		t.Errorf("ClaudeHome moved under CCMORPH_STATE_DIR: %q, want %q", got, want)
+	}
+
+	// Relative CCMORPH_HOME resolves to an absolute cleaned path.
+	t.Setenv("CCMORPH_STATE_DIR", "")
+	t.Setenv("CCMORPH_HOME", "rel-ccmorph-home")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := CcmorphHome(), filepath.Join(wd, "rel-ccmorph-home"); got != want {
+		t.Errorf("relative CcmorphHome = %q, want %q", got, want)
 	}
 }
 

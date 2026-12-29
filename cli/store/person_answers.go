@@ -135,12 +135,11 @@ func personDocs(profiles, name string) []personDoc {
 			}
 		}
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		for _, p := range baseClaudeJSONs(home) {
-			if d, ok := readPersonDoc(p); ok {
-				docs = append(docs, d)
-				break
-			}
+	_, seeds := provisionSeeds()
+	for _, p := range seeds {
+		if d, ok := readPersonDoc(p); ok {
+			docs = append(docs, d)
+			break
 		}
 	}
 	return docs

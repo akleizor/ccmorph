@@ -86,7 +86,7 @@ func parseLocalAssignment(s string, lookup func(string) (string, bool)) (LocalSe
 	}
 	name, raw, ok := strings.Cut(s, "=")
 	val, valid := localValue(raw, lookup)
-	if !ok || !wire.IsEnvName(name) || !valid || name == "CCMORPH_STATE_DIR" || name == "CCMORPH_LIB_DIR" {
+	if !ok || !wire.IsEnvName(name) || !valid || name == "CCMORPH_HOME" || name == "CCMORPH_STATE_DIR" || name == "CCMORPH_LIB_DIR" {
 		return LocalSet{}, false
 	}
 	_, inEnv := os.LookupEnv(name)

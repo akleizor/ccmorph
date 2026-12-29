@@ -256,12 +256,16 @@ and a line the layout does not know keeps its place after the known ones.
 
 ### One state root, and the overrides that must reach all of it
 
-The state root is `$CCMORPH_STATE_DIR`, else `$XDG_CONFIG_HOME/ccmorph`, else
-`~/.config/ccmorph`. Profile runtime state is `profiles/<name>` **under that
-root**, not a sibling of `~/.claude`. Both overrides therefore mean what they
-say: every reader — launcher, adapter, and context resolver — derives the
-profile directory from the same root. Overrides select a location; changing one
-later does not move an existing state tree.
+The state root is `$CCMORPH_STATE_DIR`, else `$CCMORPH_HOME/config`, else
+`$XDG_CONFIG_HOME/ccmorph`, else `~/.config/ccmorph`. Profile runtime state is
+`profiles/<name>` **under that root**, not a sibling of `~/.claude`. Both
+overrides therefore mean what they say: every reader — launcher, adapter, and
+context resolver — derives the profile directory from the same root. Setting
+`CCMORPH_HOME=<dir>` (or passing `ccmorph --home <dir> <command>`) redirects
+all three roots into disjoint subdirectories of `<dir>` (`config/`, `state/`,
+`claude/`), overriding `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `~/.claude` so
+sandboxed environments with a read-only `$HOME` never touch `$HOME`. Overrides
+select a location; changing one later does not move an existing state tree.
 
 Fresh installs create only the profile root, with no legacy compatibility link.
 Native `~/.claude` and the shared harness layer symlinked into it are untouched.

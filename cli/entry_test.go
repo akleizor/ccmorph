@@ -80,6 +80,7 @@ func TestLoadLocalRunsNothingAndAppliesNothingWhenALineNeedsAShell(t *testing.T)
 		"F=a b",
 		`G="${HOME:-/x}"`,
 		`H="a\"b"`,
+		"CCMORPH_HOME=/elsewhere",
 		"CCMORPH_STATE_DIR=/elsewhere",
 		"fi",
 	}
@@ -104,6 +105,41 @@ func TestEntryRefusesAWrongLibDir(t *testing.T) {
 	var errw bytes.Buffer
 	if rc := Entry([]string{"--version"}, &errw); rc != 1 || !strings.Contains(errw.String(), "CCMORPH_LIB_DIR is set but") {
 		t.Fatalf("rc %d: %s", rc, errw.String())
+	}
+}
+
+func TestExtractHomeFlag(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CCMORPH_HOME", "")
+	t.Setenv("CCMORPH_STATE_DIR", "/inherited/state")
+	var errw bytes.Buffer
+
+	rest, ok := extractHomeFlag([]string{"--home", dir, "run", "work"}, &errw)
+	if !ok || strings.Join(rest, " ") != "run work" {
+		t.Fatalf("separate flag: ok=%v rest=%v err=%q", ok, rest, errw.String())
+	}
+	if got := os.Getenv("CCMORPH_HOME"); got != filepath.Clean(dir) {
+		t.Errorf("CCMORPH_HOME=%q, want %q", got, filepath.Clean(dir))
+	}
+	if _, set := os.LookupEnv("CCMORPH_STATE_DIR"); set {
+		t.Error("--home did not clear inherited CCMORPH_STATE_DIR")
+	}
+
+	t.Setenv("CCMORPH_HOME", "")
+	t.Setenv("CCMORPH_STATE_DIR", "/inherited/state")
+	rest, ok = extractHomeFlag([]string{"--home=" + dir, "list"}, &errw)
+	if !ok || strings.Join(rest, " ") != "list" {
+		t.Fatalf("equals flag: ok=%v rest=%v err=%q", ok, rest, errw.String())
+	}
+	if got := os.Getenv("CCMORPH_HOME"); got != filepath.Clean(dir) {
+		t.Errorf("CCMORPH_HOME=%q, want %q", got, filepath.Clean(dir))
+	}
+
+	for _, bad := range [][]string{{"--home"}, {"--home", "  "}, {"--home="}} {
+		errw.Reset()
+		if _, ok := extractHomeFlag(bad, &errw); ok || !strings.Contains(errw.String(), "--home requires a directory path") {
+			t.Errorf("bad %v: ok=%v err=%q", bad, ok, errw.String())
+		}
 	}
 }
 

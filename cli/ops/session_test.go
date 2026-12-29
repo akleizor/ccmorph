@@ -108,7 +108,7 @@ func TestPrivateViewStartsUnderTheStateRunDirWhenTmpdirCannotBeWritten(t *testin
 // bounded so a missing owner reaches the assertion, and waiting only on the
 // owner lets a missing start mark reach the assertion that checks it.
 func waitForPrivateOwner() string {
-	return "i=0\nwhile [ ! -s \"$d/" + paths.PrivateOwner + "\" ] && [ $i -lt 5000 ]; do i=$((i+1)); done\n"
+	return "i=0\nwhile [ ! -s \"$d/" + paths.PrivateOwner + "\" ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done\n"
 }
 
 // A live private session's view names the claude that runs from it, so the

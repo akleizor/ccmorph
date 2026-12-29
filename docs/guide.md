@@ -1012,7 +1012,13 @@ whatever receipts remain.
 Fresh installs create only the nested directory, with no legacy link.
 
 Untouched by all of this: native `~/.claude` and the shared harness layer inside
-it. Each profile keeps its own secure storage, so a Claude account login made in one
+it. When `$HOME` is read-only or sandboxed and you want every ccmorph directory
+inside one writable folder, set `CCMORPH_HOME=<dir>` (or pass
+`ccmorph --home <dir> <command>`): profiles and locks live in `<dir>/config`,
+derived state (usage receipts, quota cache, mask key, router state) lives in
+`<dir>/state`, and the shared Claude layer lives in `<dir>/claude`, overriding
+`XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `~/.claude` so nothing writes to
+`$HOME`. Each profile keeps its own secure storage, so a Claude account login made in one
 profile is never visible to another; MCP credentials are shared through MCP
 capsules instead. `./install.sh --uninstall` still leaves your
 profile state and credentials in place — removing the state root remains a

@@ -1032,7 +1032,11 @@ func (rp runtimePrep) prepareBarePass(p launchPlan) claudePass {
 			Flags:     append([]string{}, flags.Relay...),
 		}
 	}
-	return claudePass{env: append(edge, p.common...), args: args, arity: table}
+	env := append(edge, p.common...)
+	if paths.CcmorphHome() != "" && os.Getenv("CLAUDE_CONFIG_DIR") == "" {
+		env = append(env, "CLAUDE_CONFIG_DIR="+paths.ClaudeHome())
+	}
+	return claudePass{env: env, args: args, arity: table}
 }
 
 func (rf relayFlow) handleRelayExit(p launchPlan, table map[string]string, rcClaude int) (*relayNext, int) {

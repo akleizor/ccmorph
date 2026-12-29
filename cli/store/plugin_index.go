@@ -15,11 +15,21 @@ import (
 // "$HOME" with HOME unset, or relative — resolves through paths.Home, because
 // joined it would name the cwd and rewrite the index found there (#1065).
 func NormalizePluginIndex(homeDir, profileDir string) bool {
-	home, profileRoot := filepath.Clean(homeDir), filepath.Clean(profileDir)
+	home := filepath.Clean(homeDir)
 	if !filepath.IsAbs(home) {
 		home = filepath.Clean(paths.Home())
 	}
-	plugins := filepath.Join(paths.ClaudeHomeFor(home), "plugins")
+	return NormalizePluginIndexIn(paths.ClaudeHomeFor(home), profileDir)
+}
+
+// NormalizePluginIndexIn repairs plugin index paths under claudeHome/plugins
+// (paths.ClaudeHome() for live launches, honoring CCMORPH_HOME).
+func NormalizePluginIndexIn(claudeHome, profileDir string) bool {
+	claude, profileRoot := filepath.Clean(claudeHome), filepath.Clean(profileDir)
+	if !filepath.IsAbs(claude) {
+		claude = filepath.Clean(paths.ClaudeHome())
+	}
+	plugins := filepath.Join(claude, "plugins")
 	return normalizeKnownMarketplaces(plugins, profileRoot) && normalizeInstalledPlugins(plugins, profileRoot)
 }
 

@@ -10,6 +10,13 @@
 - Document that bridge teardown kills surviving members of the driver's process group as soon as the driver is confirmed to have exited.
 - Document that `CCMORPH_PRELAUNCH` kills any surviving descendants in its process group when the script exits.
 
+## v0.6.77 — 2026-12-30
+
+- **Self-contained root (`CCMORPH_HOME` / `--home <dir>`)**: redirect profile config (`<dir>/config`), derived state (`<dir>/state`), and shared Claude harness layer (`<dir>/claude`) into one writable directory so ccmorph works cleanly when `$HOME` is read-only or sandboxed, without writing to `$HOME` (#2250).
+- **Daemon handover & edge leases**: preserve the replacement daemon socket on handover (#2236) and pass daemon lease capability independently of initial route (#2233).
+- **Router refusal classification**: classify frontier safeguard errors as refused in router outcome tracking (#2245).
+- **Release & test infrastructure**: publish GitHub Releases on `v*` tag push (#2241) and speed up/stabilize Go test suites (#2234, #2244, #2247).
+
 ## v0.6.76 — 2026-12-29
 
 - **Unbiased `search` domain routing**: only enforce the `search` domain family allowlist in `router/policy.go:Authorize` when `domains.search` is non-empty, so omitting `domains` from `router.json` routes `search` tasks by `searchElo` and expected cost instead of rejecting all candidates (#2231).

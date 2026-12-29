@@ -278,6 +278,8 @@ func (flow *verbCLI) printHelpIndex(all bool, width int) {
 		help(usageLine("reload"), "Reload one running session in place onto the installed binary")
 		help(usageLine("update"), "Update to the latest version, or to a branch or tag")
 		help(usageLine("uninstall"), "Remove the command; profiles stay")
+		head("Options:")
+		help("--home <dir>", "Use one self-contained root (config, state, claude); same as CCMORPH_HOME")
 	}
 	// The footer ends whichever page this is, once. Where to start is advice
 	// for a reader with no profile yet: one who has any is past it, and the

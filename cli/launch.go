@@ -403,7 +403,11 @@ func (l *runtimeEnv) defaultPaths() {
 	}
 	if l.env.policy == "" {
 		if l.env.policy = os.Getenv("CCMORPH_CONTEXT_POLICY"); l.env.policy == "" {
-			l.env.policy = filepath.Join(home, ".agents/runtime/policies/context.json")
+			if h := paths.CcmorphHome(); h != "" {
+				l.env.policy = filepath.Join(h, "context.json")
+			} else {
+				l.env.policy = filepath.Join(home, ".agents/runtime/policies/context.json")
+			}
 		}
 	}
 	if !l.env.logSet {

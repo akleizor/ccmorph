@@ -314,7 +314,11 @@ func (s profileSetup) takeLive(name string, policy livePolicy) (bool, error) {
 	if errors.Is(why, paths.ErrLiveHeld) {
 		flow.err("another launch of '" + name + "' is holding its live lock (" + path + ") while it links shared history and has not let go; nothing started. Try again in a moment; if it stays stuck, `lsof " + path + "` names the holder.")
 	} else {
-		flow.err("the live lock for '" + name + "' could not be created at " + path + " (" + why.Error() + "); nothing started. Remove what blocks the path and try again.")
+		msg := "the live lock for '" + name + "' could not be created at " + path + " (" + why.Error() + "); nothing started. Remove what blocks the path and try again."
+		if errors.Is(why, os.ErrPermission) && paths.CcmorphHome() == "" {
+			msg += " If your home directory is not writable, set CCMORPH_HOME=<dir> or pass --home <dir>."
+		}
+		flow.err(msg)
 	}
 	return false, why
 }
