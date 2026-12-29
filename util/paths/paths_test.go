@@ -283,6 +283,28 @@ func TestCcmorphRunsTheCoreAsTheCommand(t *testing.T) {
 	}
 }
 
+func TestAnchorRootEnv(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CCMORPH_HOME", " rel-home/../anchored-home ")
+	t.Setenv("CCMORPH_STATE_DIR", "rel-state")
+	AnchorRootEnv()
+	if got, want := os.Getenv("CCMORPH_HOME"), filepath.Join(cwd, "anchored-home"); got != want {
+		t.Fatalf("CCMORPH_HOME = %q, want %q", got, want)
+	}
+	if got, want := os.Getenv("CCMORPH_STATE_DIR"), filepath.Join(cwd, "rel-state"); got != want {
+		t.Fatalf("CCMORPH_STATE_DIR = %q, want %q", got, want)
+	}
+	t.Setenv("CCMORPH_HOME", "   ")
+	t.Setenv("CCMORPH_STATE_DIR", "")
+	AnchorRootEnv()
+	if got := os.Getenv("CCMORPH_HOME"); got != "   " {
+		t.Fatalf("whitespace CCMORPH_HOME mutated to %q", got)
+	}
+}
+
 func TestHomePathsAndSpellings(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

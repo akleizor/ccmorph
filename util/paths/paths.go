@@ -43,6 +43,19 @@ func CcmorphHomeSpelling() string {
 	return strings.TrimSpace(os.Getenv("CCMORPH_HOME"))
 }
 
+// AnchorRootEnv resolves relative CCMORPH_HOME and CCMORPH_STATE_DIR values in
+// the process environment to cleaned absolute paths once so child processes
+// launched in another working directory still reach the same state root.
+func AnchorRootEnv() {
+	for _, name := range []string{"CCMORPH_HOME", "CCMORPH_STATE_DIR"} {
+		if raw := strings.TrimSpace(os.Getenv(name)); raw != "" && !filepath.IsAbs(raw) {
+			if abs, err := filepath.Abs(raw); err == nil {
+				os.Setenv(name, filepath.Clean(abs))
+			}
+		}
+	}
+}
+
 // StateDir is the derived-state root, where usage rows, receipts, prices and
 // the mask key live: $CCMORPH_HOME/state, else $XDG_STATE_HOME/ccmorph, else
 // ~/.local/state/ccmorph. It is derived state (docs/ARCHITECTURE.md): deleting

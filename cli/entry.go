@@ -47,11 +47,7 @@ func extractHomeFlag(args []string, errw io.Writer) ([]string, bool) {
 			return rest, true
 		}
 	}
-	if raw := strings.TrimSpace(os.Getenv("CCMORPH_HOME")); raw != "" && !filepath.IsAbs(raw) {
-		if abs, err := filepath.Abs(raw); err == nil {
-			os.Setenv("CCMORPH_HOME", filepath.Clean(abs))
-		}
-	}
+	paths.AnchorRootEnv()
 	return args, true
 }
 
@@ -95,10 +91,12 @@ func Entry(args []string, errw io.Writer) (rc int) {
 	return Verb(append([]string{"main"}, args...))
 }
 
-// ApplyLocal applies the host's local.sh under the state root unconditionally
-// (including proxy vars, even if an inherited loopback proxy is set) when not in
-// read-only mode. Used by upstream processes (adapter, edge-proxy).
+// ApplyLocal anchors relative root env vars and applies the host's local.sh
+// under the state root unconditionally (including proxy vars, even if an
+// inherited loopback proxy is set) when not in read-only mode. Used by
+// upstream processes (adapter, daemon, rc, rc-hosts, edge-proxy).
 func ApplyLocal(errw io.Writer) {
+	paths.AnchorRootEnv()
 	if os.Getenv("CCMORPH_DOCTOR_READONLY") != "1" {
 		applyLocal(filepath.Join(paths.ProfileRoot(), "local.sh"), errw, localAll)
 	}

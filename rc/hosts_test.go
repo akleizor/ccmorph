@@ -712,3 +712,73 @@ func serveNativeHostsChildEdge(t *testing.T, paths StatePaths, args []string) {
 		t.Fatal(err)
 	}
 }
+
+func TestHostsMainAnchorsRelativeRootsAcrossFolderDir(t *testing.T) {
+	for _, tc := range []struct {
+		name, envKey, rel, wantSub string
+	}{
+		{"relative CCMORPH_HOME", "CCMORPH_HOME", "rel-home", "config"},
+		{"relative CCMORPH_STATE_DIR", "CCMORPH_STATE_DIR", "rel-state", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origWD, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+			workDir := t.TempDir()
+			hostDir := t.TempDir()
+			if err := os.Chdir(workDir); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chdir(origWD) })
+			cwd, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			t.Setenv("CCMORPH_HOME", "")
+			t.Setenv("CCMORPH_STATE_DIR", "")
+			t.Setenv(tc.envKey, tc.rel)
+
+			var out bytes.Buffer
+			if code := HostsMain([]string{"--help"}, "", &out, io.Discard); code != 0 {
+				t.Fatalf("HostsMain(--help) = %d", code)
+			}
+			wantAnchored := filepath.Join(cwd, tc.rel)
+			if got := os.Getenv(tc.envKey); got != wantAnchored {
+				t.Fatalf("%s = %q, want %q", tc.envKey, got, wantAnchored)
+			}
+
+			// A child host spawned in hostDir inherits the anchored absolute env
+			// and resolves the exact same state root instead of hostDir/<rel>.
+			logPath := filepath.Join(t.TempDir(), "child.log")
+			m := &managedRC{
+				folder: hostDir,
+				log:    logPath,
+				args:   []string{"-c", `printf '%s' "$` + tc.envKey + `"`},
+			}
+			if err := m.spawn("/bin/sh", time.Now()); err != nil {
+				t.Fatalf("spawn failed: %v", err)
+			}
+			<-m.done
+			gotEnv, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotEnv) != wantAnchored {
+				t.Fatalf("child in %s saw %s=%q, want %q", hostDir, tc.envKey, string(gotEnv), wantAnchored)
+			}
+			wantRoot := wantAnchored
+			if tc.wantSub != "" {
+				wantRoot = filepath.Join(wantAnchored, tc.wantSub)
+			}
+			st, err := ResolveState(os.Getenv)
+			if err != nil {
+				t.Fatalf("ResolveState: %v", err)
+			}
+			if st.StateRoot != wantRoot {
+				t.Fatalf("StateRoot = %q, want %q", st.StateRoot, wantRoot)
+			}
+		})
+	}
+}

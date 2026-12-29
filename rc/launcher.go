@@ -25,6 +25,7 @@ import (
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/daemonclient"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -98,6 +99,7 @@ func launcherSignalContext() (context.Context, context.CancelFunc) {
 // Main runs the native ccmorph-rc entrypoint. On a successful host launch it
 // replaces itself with Claude, preserving the PID that owns the private edge.
 func Main(argv []string, coreVersion string, stdout, stderr io.Writer) int {
+	paths.AnchorRootEnv()
 	ctx, stop := launcherSignalContext()
 	defer stop()
 	args, err := ParseLauncherArgs(argv)

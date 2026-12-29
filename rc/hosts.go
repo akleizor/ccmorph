@@ -17,6 +17,7 @@ import (
 
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -31,6 +32,7 @@ const (
 
 // HostsMain keeps the configured Remote Control folders running until stopped.
 func HostsMain(argv []string, coreVersion string, stdout, stderr io.Writer) int {
+	paths.AnchorRootEnv()
 	args, err := ParseHostsArgs(argv)
 	if err != nil {
 		return rcArgError(err, stdout, stderr)
