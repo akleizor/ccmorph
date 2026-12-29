@@ -5,6 +5,8 @@ inaccessible, setting CCMORPH_HOME=<dir> (or passing `ccmorph --home <dir>`)
 redirects profile config, derived state (usage/quota/masking) and the shared
 Claude harness layer into <dir>/{config,state,claude} with zero writes to $HOME.
 """
+from __future__ import annotations
+
 import os
 from pathlib import Path
 import stat
