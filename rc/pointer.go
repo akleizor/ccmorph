@@ -10,7 +10,7 @@ import (
 )
 
 // PointerTTL is the freshness window for a Claude bridge pointer before
-// KeepHost and PointerEnv fall back to the folder's saved registration.
+// KeepHost falls back to the folder's saved registration.
 // Claude drops its own bridge pointer after 4h.
 const PointerTTL = 3 * time.Hour
 

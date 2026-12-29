@@ -2290,7 +2290,7 @@ func containsByValueHTTPDefaultType(t types.Type, seen map[types.Type]bool) (str
 
 func byValueHTTPDefaultProblem(t types.Type) string {
 	if name, ok := containsByValueHTTPDefaultType(t, make(map[types.Type]bool)); ok {
-		return "declaration embeds default TLS roots via by-value " + name
+		return "embeds default TLS roots via by-value " + name
 	}
 	return ""
 }
@@ -2354,36 +2354,53 @@ func (g *httpTrustFlow) check(n ast.Node, p *typedBuildPkg, source string, stack
 		if ptr, ok := types.Unalias(typ).(*types.Pointer); ok {
 			typ = ptr.Elem()
 		}
-		if isReverseProxy(typ) {
+		switch {
+		case isReverseProxy(typ):
 			transport := httpLiteralField(n, "Transport", p.info)
 			if !g.trustsTransport(httpTrustExpr{transport, p}, nil) &&
 				(transport != nil || !g.initializesReverseProxy(g.assignedLocal(n, p.info), g.parentExpr(g.addressExpr(n)), p)) {
 				return proxyRequired
 			}
-		}
-		if localHTTPTransport(source, stack) {
-			break
-		}
-		if isNamedGoType(typ, "net/http", "Client") && !g.trustsTransport(httpTrustExpr{httpLiteralField(n, "Transport", p.info), p}, nil) {
-			return clientRequired
-		}
-		if isNamedGoType(typ, "net/http", "Transport") && !g.trusts(httpTrustExpr{httpLiteralField(n, "TLSClientConfig", p.info), p}, nil, nil) {
-			return tlsRequired
+		case isNamedGoType(typ, "net/http", "Client"):
+			if !localHTTPTransport(source, stack) && !g.trustsTransport(httpTrustExpr{httpLiteralField(n, "Transport", p.info), p}, nil) {
+				return clientRequired
+			}
+		case isNamedGoType(typ, "net/http", "Transport"):
+			if !localHTTPTransport(source, stack) && !g.trusts(httpTrustExpr{httpLiteralField(n, "TLSClientConfig", p.info), p}, nil, nil) {
+				return tlsRequired
+			}
+		default:
+			return byValueHTTPDefaultProblem(typ)
 		}
 	case *ast.CallExpr:
 		id := guardIdent(n.Fun)
-		isNew := id != nil && p.info.Uses[id] == types.Universe.Lookup("new") && len(n.Args) == 1
-		if guardMember(id, p.info, "net/http/httputil") == "NewSingleHostReverseProxy" || (isNew && isReverseProxy(p.info.TypeOf(n.Args[0]))) {
+		var allocation string
+		var typ types.Type
+		if b, ok := p.info.Uses[id].(*types.Builtin); ok && len(n.Args) > 0 {
+			switch b.Name() {
+			case "new", "make":
+				allocation = b.Name()
+				typ = p.info.TypeOf(n.Args[0])
+			}
+		}
+		if guardMember(id, p.info, "net/http/httputil") == "NewSingleHostReverseProxy" || (allocation == "new" && isReverseProxy(typ)) {
 			if !g.initializesReverseProxy(g.assignedLocal(n, p.info), g.parentExpr(n), p) {
 				return proxyRequired
 			}
+			break
 		}
-		if isNew && !localHTTPTransport(source, stack) {
+		if allocation == "new" {
 			for _, name := range []string{"Client", "Transport"} {
-				if isNamedGoType(p.info.TypeOf(n.Args[0]), "net/http", name) {
-					return "new(http." + name + ") uses the default TLS roots"
+				if isNamedGoType(typ, "net/http", name) {
+					if !localHTTPTransport(source, stack) {
+						return "new(http." + name + ") uses the default TLS roots"
+					}
+					return ""
 				}
 			}
+		}
+		if allocation != "" {
+			return byValueHTTPDefaultProblem(typ)
 		}
 	case *ast.ValueSpec:
 		if len(n.Values) == 0 && n.Type != nil {
@@ -3111,6 +3128,17 @@ func wrappedVars() {
  var ptr *definedClient
  _, _, _, _ = a, b, c, ptr
 }
+// Audit 30 D4: expressions can allocate by-value HTTP defaults too.
+func wrappedAllocations() {
+ cs := [1]h.Client{} // bad
+ slice := make([]h.Client, 1) // bad
+ array := new([1]h.Client) // bad
+ m := map[string]h.Client{} // bad
+ transports := make(map[string]h.Transport) // bad
+ clients := make(chan h.Client) // bad
+ pointers := make([]*h.Client, 1)
+ _, _, _, _, _, _, _ = cs, slice, array, m["x"], transports, clients, pointers
+}
 var rt h.RoundTripper
 var _ = h.Client{Transport: rt} // bad
 func transport() *h.Transport { return &h.Transport{TLSClientConfig: route.ExtraCAs()} }
@@ -3139,6 +3167,9 @@ func proxy(u *url.URL, flag bool) {
  ready := p.NewSingleHostReverseProxy(u)
  ready.Transport = transport()
  _ = ready
+ allocated := new(p.ReverseProxy)
+ allocated.Transport = transport()
+ _ = allocated
  _ = &p.ReverseProxy{Transport: transport()}
  ready.Transport = nil // bad
 }
@@ -4865,6 +4896,23 @@ func protocolRawSpelling(e ast.Expr, info *types.Info, aliases map[*types.Const]
 	return guardString(e, info)
 }
 
+func isAnthropicHostLiteral(s string) bool {
+	const host = "api.anthropic.com"
+	if s == host {
+		return true
+	}
+	port, ok := strings.CutPrefix(s, host+":")
+	if !ok || port == "" {
+		return false
+	}
+	for i := range len(port) {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func scanProtocolLiterals(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 	wireOwner := pkg.Path() == guardModulePrefix+"util/wire"
 	hostOwner := pkg.Path() == guardModulePrefix+"netroute"
@@ -4891,7 +4939,7 @@ func scanProtocolLiterals(fset *token.FileSet, files []*ast.File, pkg *types.Pac
 			case *ast.BasicLit, *ast.BinaryExpr, *ast.CallExpr:
 				expr := e.(ast.Expr)
 				val := guardString(expr, info)
-				if !hostOwner && val == "api.anthropic.com" && !insideConstantConcat(stack, info) &&
+				if !hostOwner && isAnthropicHostLiteral(val) && !insideConstantConcat(stack, info) &&
 					protocolRawSpelling(expr, info, aliases) == val {
 					pos := fset.Position(e.Pos())
 					findings = append(findings, fmt.Sprintf("%s:%d: use netroute.AnthropicHost", pos.Filename, pos.Line))
@@ -4915,6 +4963,10 @@ func insideConstantConcat(stack []ast.Node, info *types.Info) bool {
 		switch n := stack[i].(type) {
 		case *ast.ParenExpr:
 			continue
+		case *ast.CallExpr:
+			if !info.Types[n.Fun].IsType() || guardString(n, info) == "" {
+				return false
+			}
 		case *ast.BinaryExpr:
 			return n.Op == token.ADD && guardString(n, info) != ""
 		default:
@@ -4957,6 +5009,8 @@ const (
 	const routePath = guardModulePrefix + "netroute"
 	routeFile, err := parser.ParseFile(fset, "netroute.go", `package netroute
 const AnthropicHost = "api.anthropic.com"
+const address = "api.anthropic.com:443"
+const foldedAddress = "api.anthropic.com" + ":443"
 `, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -4989,11 +5043,21 @@ var ownerHost = netroute.AnthropicHost
 var foldedOwnerHost = netroute.AnthropicHost + ""
 var hostProse = "could not reach api.anthropic.com"
 var foldedProse = "could not reach " + ("api." + "anthropic.com")
+// Audit 30 D5: a whole host:port is an endpoint, not prose.
+const rawAddress = "api.anthropic.com:443"
+const foldedAddress = "api.anthropic.com" + ":443"
+const ownerAddress = netroute.AnthropicHost + ":443"
+const addressProse = "failed to dial api.anthropic.com:443"
+const foldedAddressProse = "failed to dial " + ("api.anthropic.com" + ":443")
+const convertedAddressProse = "failed to dial " + string("api.anthropic.com:443")
+const emptyPort = "api.anthropic.com:"
+const nonASCIIPort = "api.anthropic.com:４４３"
+const portWithSuffix = "api.anthropic.com:443/path"
 `)}}, imp, scanProtocolLiterals)
 	for i, finding := range got {
 		got[i] = finding[:strings.LastIndex(finding, ": ")]
 	}
-	want := []string{"pkg/headers.go:7", "pkg/headers.go:8", "pkg/headers.go:9", "pkg/headers.go:10", "pkg/headers.go:11", "pkg/headers.go:18", "pkg/headers.go:19"}
+	want := []string{"pkg/headers.go:7", "pkg/headers.go:8", "pkg/headers.go:9", "pkg/headers.go:10", "pkg/headers.go:11", "pkg/headers.go:18", "pkg/headers.go:19", "pkg/headers.go:25", "pkg/headers.go:26"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("protocol literal fixture findings = %v, want %v", got, want)
 	}

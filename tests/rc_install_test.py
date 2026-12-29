@@ -157,7 +157,7 @@ def test_every_example_writes_the_profile_where_a_profile_goes():
     bad = []
     for line in text.splitlines():
         m = INVOCATION.search(line)
-        if m and m.group(1) != "<route-profile>":
+        if m and m.group(1) not in ("<route-profile>", "<account-profile>"):
             bad.append(line.strip())
     assert not bad, f"ccmorph-rc examples not naming the route as a profile: {bad}"
     assert "ccmorph-rc <route-profile>" in text, "the page no longer shows the invocation"

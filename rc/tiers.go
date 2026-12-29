@@ -12,8 +12,7 @@ import (
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
-// TrimWindowMarker strips a trailing lowercase modelid.WindowMarker suffix,
-// matching Python RC's _trim_window_marker.
+// TrimWindowMarker strips a trailing lowercase modelid.WindowMarker suffix.
 func TrimWindowMarker(value string) string {
 	return strings.TrimSuffix(value, modelid.WindowMarker)
 }

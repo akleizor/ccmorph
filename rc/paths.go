@@ -14,7 +14,7 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// maxSymlinkHops is the Python RC's _script_dir symlink-chain bound.
+// maxSymlinkHops bounds the final-component symlink chain in ScriptDir.
 const maxSymlinkHops = 40
 
 // ErrNoHome reports that no HOME, nor a passwd home directory, names the RC
@@ -107,9 +107,9 @@ func splitLogicalFile(path string) (logicalPath, string, bool) {
 }
 
 // ScriptDir returns the directory holding the RC script or executable named
-// by executable, the Go counterpart of the Python RC's HERE. Only the final
-// component is followed when it is a symlink, so Homebrew's opt/ccmorph
-// ancestor link stays logical (opt) instead of collapsing into Cellar.
+// by executable. It follows symlinks only in the final component, so
+// Homebrew's opt/ccmorph ancestor link stays logical instead of resolving
+// into Cellar.
 func ScriptDir(executable string) (string, error) {
 	if executable == "" {
 		return "", errors.New("rc: empty executable path")

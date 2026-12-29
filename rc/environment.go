@@ -13,6 +13,7 @@ import (
 
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // ProxyEnvKeys returns the caller proxy environment keys stripped from RC
@@ -73,24 +74,6 @@ func isRouteEnvKey(key string) bool {
 
 func isProxyEnvKey(key string) bool {
 	return slices.Contains(ProxyEnvKeys(), key)
-}
-
-func isEnvIdent(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 && !isAlpha {
-			return false
-		}
-		if !isAlpha && !isDigit {
-			return false
-		}
-	}
-	return true
 }
 
 // CoreResult holds the captured output of one ccmorph-core invocation.
@@ -221,14 +204,14 @@ func (s *EnvSession) StripEnv(ctx context.Context) ([]string, error) {
 	if s.stripLoaded {
 		return slices.Clone(s.stripKeys), nil
 	}
-	env := setEnvSliceKey(s.baseEnvSlice(), "CCMORPH_DOCTOR_READONLY", "1")
+	env := wire.WithEnvVar(s.baseEnvSlice(), "CCMORPH_DOCTOR_READONLY", "1")
 	res, err := s.runCore(ctx, 90*time.Second, "ccmorph", []string{"_backend_env", ""}, env)
 	if err != nil {
 		return nil, fmt.Errorf("ccmorph _backend_env failed: %w", err)
 	}
 	var names []string
 	for _, tok := range strings.Fields(res.Stdout) {
-		if isEnvIdent(tok) {
+		if wire.IsEnvName(tok) {
 			names = append(names, tok)
 		}
 	}
@@ -396,26 +379,6 @@ func setDefaultEnv(env map[string]string, key, value string) {
 	if _, exists := env[key]; !exists {
 		env[key] = value
 	}
-}
-
-func setEnvSliceKey(env []string, key, value string) []string {
-	prefix := key + "="
-	out := make([]string, 0, len(env)+1)
-	replaced := false
-	for _, entry := range env {
-		if strings.HasPrefix(entry, prefix) {
-			if !replaced {
-				out = append(out, prefix+value)
-				replaced = true
-			}
-			continue
-		}
-		out = append(out, entry)
-	}
-	if !replaced {
-		out = append(out, prefix+value)
-	}
-	return out
 }
 
 func envMapToSlice(env map[string]string) []string {

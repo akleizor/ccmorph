@@ -12,8 +12,7 @@ import (
 )
 
 const (
-	// PrivateFileMode is the owner-only mode RC state records land with by
-	// default, matching the tempfile.mkstemp files the Python RC writes.
+	// PrivateFileMode is the default owner-only mode for RC state records.
 	PrivateFileMode os.FileMode = 0o600
 
 	// PrivateDirMode is the owner-only mode callers pass to AtomicWriteOptions
@@ -26,17 +25,16 @@ const (
 	MaxRecordBytes int64 = 1 << 20
 )
 
-// AtomicWriteOptions configures AtomicWrite. Its zero value is the Python
-// write_json default: a 0600 file, a temp named "<target base>.<random>.tmp"
-// in the target's directory, no directory creation and no guard.
+// AtomicWriteOptions configures AtomicWrite. Its zero value writes a 0600
+// file through a temp named "<target base>.<random>.tmp" in the target's
+// directory, with no directory creation or guard.
 type AtomicWriteOptions struct {
 	// Mode is the final file's mode. Zero selects PrivateFileMode (0600).
 	// Non-zero modes must stay owner-only (no bits outside PrivateFileMode);
 	// AtomicWrite refuses anything else before creating a temp or directory.
 	Mode os.FileMode
 	// TempPrefix replaces the temp file's leading name; AtomicWrite appends
-	// "*.tmp". It must be a file name, not a path. The edge publisher uses
-	// "." + target base + "." to match its Python prefix.
+	// "*.tmp". It must be a file name, not a path.
 	TempPrefix string
 	// MkdirMode creates the parent directory first when non-zero. It must stay
 	// owner-only (no bits outside PrivateDirMode); AtomicWrite refuses anything
@@ -47,10 +45,8 @@ type AtomicWriteOptions struct {
 	Guard func() error
 }
 
-// validatePrivateFileMode enforces owner-only record files. The Python RC
-// creates temp files with mkstemp (0600) and never widens their permissions;
-// a caller-supplied mode that grants group, other or execution/special bits
-// must not reach util/paths.AtomicWrite's pre-write chmod.
+// validatePrivateFileMode rejects permissions other than owner read and
+// write before util/paths.AtomicWrite applies them to the temp file.
 func validatePrivateFileMode(mode os.FileMode) error {
 	if mode&^PrivateFileMode != 0 {
 		return fmt.Errorf("rc: file mode %#o must be owner-only (at most %#o)", mode, PrivateFileMode)
@@ -75,7 +71,7 @@ func validatePrivateDirMode(mode os.FileMode) error {
 // Any error removes the temp and leaves path untouched.
 //
 // The temp-in-place dance itself belongs to util/paths.AtomicWrite; this
-// wrapper supplies the RC policy (owner-only default, Python temp naming,
+// wrapper supplies the RC policy (owner-only default, temp naming,
 // fsync before publication) without spelling a second implementation.
 func AtomicWrite(path string, data []byte, opts AtomicWriteOptions) error {
 	if path == "" {

@@ -37,7 +37,7 @@ func WriteInference(word, path string) error {
 
 // ReadInference reads the switch word from path, trimmed of surrounding
 // whitespace. Returns "" when path is missing, unreadable, non-regular, or
-// blank (matching Python read_inference returning None).
+// blank.
 func ReadInference(path string) string {
 	data, err := ReadRecordBytes(path, MaxRecordBytes)
 	if err != nil {

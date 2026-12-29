@@ -74,11 +74,10 @@ type StateRecord interface {
 	isStateRecord()
 }
 
-// RouteEnv is the model and behavior environment allowlist publish_edge
-// writes into a non-secret edge record. The Python RC reads its credential
-// from the full route environment (switch) but filters edge_record down to
-// MODEL_ENV and ROUTE_ENV. Both encoding and decoding reject any other key so
-// a credential or unrelated environment value cannot enter state JSON.
+// RouteEnv carries model and behavior settings in an edge record. Encoding
+// and decoding both enforce the model and route environment allowlists so
+// credentials and unrelated values from the full route environment cannot
+// enter state JSON.
 type RouteEnv map[string]string
 
 func isAllowedRouteEnvKey(key string) bool {
@@ -88,7 +87,7 @@ func isAllowedRouteEnvKey(key string) bool {
 func validateRouteEnv(env map[string]string) error {
 	for key := range env {
 		if !isAllowedRouteEnvKey(key) {
-			return fmt.Errorf("rc: route_env key %q is not in the Python RC model/behavior allowlist", key)
+			return fmt.Errorf("rc: route_env key %q is not in the RC model/behavior allowlist", key)
 		}
 	}
 	return nil
@@ -113,9 +112,8 @@ func (m *RouteEnv) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// TierMap is the alias->model map attached to edge and up records. Python RC
-// emits only modelid tier aliases; validating keys keeps a credential-shaped
-// field out of a non-secret record.
+// TierMap maps tier aliases to model IDs in edge and up records. Validating
+// keys with modelid.IsTier keeps unrelated fields out of state JSON.
 type TierMap map[string]string
 
 func validateTierMap(tiers map[string]string) error {
@@ -289,10 +287,9 @@ func (m *ProfileIDs) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// EdgeRecord is an edges/<name>.json document published by publish_edge. Route
-// is absent on legacy records. The maps and scalar fields use Optional so a
-// Python-written or older Go-written edge record preserves field presence
-// despite missing, null or empty fields.
+// EdgeRecord is an edges/<name>.json document published by the RC launcher.
+// Route can be absent on legacy records. Optional preserves the distinction
+// between missing, null and empty fields.
 type EdgeRecord struct {
 	PID      Optional[int]      `json:"pid,omitzero"`
 	Port     Optional[int]      `json:"port,omitzero"`
@@ -348,8 +345,8 @@ type HostedRecord struct {
 
 func (HostedRecord) isStateRecord() {}
 
-// HandoffRecord is the secret-bearing switch-<profile>.json payload written by
-// the Python RC and consumed by agentproxy. Its Key is a credential, so this
+// HandoffRecord is the switch-<profile>.json payload written by the RC launcher
+// and consumed by agentproxy. Its Key is a credential, so this
 // type intentionally does not implement StateRecord and its printable forms
 // redact Key.
 type HandoffRecord struct {
@@ -438,8 +435,7 @@ func ReadStateRecord[T StateRecord](path string) (T, error) {
 // WriteHandoffRecord encodes and atomically publishes the secret-bearing
 // switch record. Callers use this type only for switch-<profile>.json. Unlike
 // state records, caller options cannot widen permissions: the secret always
-// lands 0600 and a created parent directory is always 0700, matching the
-// Python handoff publisher's mkstemp temp file.
+// lands 0600 and any parent directory it creates is 0700.
 func WriteHandoffRecord(path string, rec HandoffRecord, opts AtomicWriteOptions) error {
 	data, err := EncodeHandoffRecord(rec)
 	if err != nil {

@@ -97,10 +97,9 @@ func BridgeDriverForConf(path string) BridgeDriver {
 	return BridgeDriverForIn(filepath.Dir(path), ProviderOf(path))
 }
 
-// BridgeRefusal is why a profile's bridge cannot start at all, in the words its
-// own launch would say; "" when the prerequisites are there. cli's bridgeRefusal
-// and rc.ProviderStartRefusal both ask here, so the supervisor and the launch
-// cannot disagree (GH-1813).
+// BridgeRefusal returns why a profile's bridge cannot start, or "" if its
+// prerequisites are met. Both cli/run_bridge.go and cli/doctor.go call
+// bridge.BridgeRefusal so launch and diagnostics agree (GH-1813).
 func BridgeRefusal(dir, name string) string {
 	_, why := BridgeDriverForConf(filepath.Join(dir, name+".conf")).CheckPrereq(dir, name)
 	return why

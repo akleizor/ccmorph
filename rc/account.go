@@ -47,8 +47,8 @@ func AccountCandidates(stateDir string, report func(string)) []string {
 // DefaultAccount is the launcher's one-shot Claude account resolution: the
 // single readable account profile, or a DiagnosticError (exit 1, ccmorph-rc:
 // prefix) naming the next step. No candidates names the command that creates
-// one (issue #276); several ask for --as and list them. Long-lived
-// supervisors must not call this; they resolve through AccountResolver.
+// one (issue #276); several ask for --as and list them. For enumeration
+// without the one-shot refusal, use AccountCandidates.
 func DefaultAccount(stateDir string, report func(string)) (string, error) {
 	subs := AccountCandidates(stateDir, report)
 	if len(subs) == 0 {

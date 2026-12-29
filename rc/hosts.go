@@ -178,6 +178,7 @@ type hostsSupervisor struct {
 type inferenceMove struct {
 	proc        *managedRC
 	rehand      string
+	applyRetry  managedRC
 	retry       managedRC
 	failed      map[string]bool
 	lastRetried string
@@ -237,7 +238,7 @@ func (s *hostsSupervisor) reloadConfig(ctx context.Context) {
 		if s.move.proc != nil {
 			s.move.proc.signal(syscall.SIGTERM)
 		}
-		s.move.retry = managedRC{}
+		s.move.applyRetry = managedRC{}
 	}
 	s.asked, s.snapshot, s.publish = snap.Inference, snap, true
 }
@@ -382,21 +383,24 @@ func (s *hostsSupervisor) collectMove(now time.Time) bool {
 		s.logf("inference %s: %v (see %s)", m.args[1], m.err, m.log)
 		return false
 	}
-	s.move.retry = managedRC{}
 	if target == "" {
+		s.move.applyRetry = managedRC{}
 		s.recordAsk(m.args[1])
 	} else {
+		s.move.retry = managedRC{}
 		delete(s.move.failed, target)
 	}
 	return false
 }
 
 func (m *inferenceMove) fail(now time.Time, target string) {
+	retry := &m.applyRetry
 	if target != "" {
 		m.failed[target] = true
+		retry = &m.retry
 	}
-	m.retry.started = now
-	m.retry.delay(now)
+	retry.started = now
+	retry.delay(now)
 }
 
 func (s *hostsSupervisor) applyInferenceTarget(word string, ready map[string]EdgeRecord) string {
@@ -486,25 +490,28 @@ func (s *hostsSupervisor) unheldInferenceTarget(word string, pid int, started st
 }
 
 func (s *hostsSupervisor) tendInference(now time.Time, ready map[string]EdgeRecord) {
-	if s.collectMove(now) || s.move.retry.next.After(now) {
+	if s.collectMove(now) {
 		return
 	}
 	word := ReadInference(InferencePath(s.bridge))
 	applying := !s.applied.Set || s.asked != s.applied.Value
-	var target string
-	if applying {
-		target = s.applyInferenceTarget(word, ready)
-	} else {
-		target = s.rehandInferenceTarget(word, ready)
+	if applying && !s.move.applyRetry.next.After(now) {
+		if target := s.applyInferenceTarget(word, ready); target != "" {
+			s.startInferenceMove(now, target, "")
+			return
+		}
 	}
-	if target == "" {
-		return
+	if !s.move.retry.next.After(now) {
+		if target := s.rehandInferenceTarget(word, ready); target != "" {
+			s.startInferenceMove(now, target, target)
+		}
 	}
+}
+
+func (s *hostsSupervisor) startInferenceMove(now time.Time, target, rehand string) {
 	args := []string{"rc", target, "--switch"}
-	rehand := ""
-	if !applying {
+	if rehand != "" {
 		args = append(args, "--rehand")
-		rehand = target
 	}
 	m := &managedRC{args: args, log: newLogicalPath(s.rt.LogRoot()).join("switch.log").String()}
 	if err := m.spawn(s.rt.CorePath, now); err != nil {

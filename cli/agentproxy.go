@@ -166,30 +166,20 @@ func applyAgentProxyEnv(env []string, native, nativeTicket bool, addr, bundle, r
 		if nativeTicket {
 			// Ambient proxy exemptions must not route inference around the guard.
 			for _, key := range profile.ProxyExemptionEnv() {
-				env = setEnv(env, key, "localhost,127.0.0.1,::1")
+				env = wire.WithEnvVar(env, key, "localhost,127.0.0.1,::1")
 			}
 		}
-		env = setEnv(env, "HTTPS_PROXY", addr)
-		env = setEnv(env, "https_proxy", addr)
-		env = setEnv(env, "NODE_EXTRA_CA_CERTS", bundle)
+		env = wire.WithEnvVar(env, "HTTPS_PROXY", addr)
+		env = wire.WithEnvVar(env, "https_proxy", addr)
+		env = wire.WithEnvVar(env, "NODE_EXTRA_CA_CERTS", bundle)
 	} else {
-		env = setEnv(env, "ANTHROPIC_BASE_URL", addr)
+		env = wire.WithEnvVar(env, "ANTHROPIC_BASE_URL", addr)
 	}
 	// The proxy cannot serve a tether `thread: continue` request on a routed agent,
 	// so the session turns it off as the edge path does (edgeEnv).
-	env = setEnv(env, "CLAUDE_CODE_TETHER_LIVE", "0")
-	env = setEnv(env, "CLAUDE_ENV_FILE", restore)
-	return setEnv(env, agentproxy.DirEnv, dir)
-}
-
-func setEnv(env []string, key, val string) []string {
-	out := env[:0:0]
-	for _, e := range env {
-		if !strings.HasPrefix(e, key+"=") {
-			out = append(out, e)
-		}
-	}
-	return append(out, key+"="+val)
+	env = wire.WithEnvVar(env, "CLAUDE_CODE_TETHER_LIVE", "0")
+	env = wire.WithEnvVar(env, "CLAUDE_ENV_FILE", restore)
+	return wire.WithEnvVar(env, agentproxy.DirEnv, dir)
 }
 
 // startAgentHop starts the proxy with o and writes the trust bundle the
@@ -351,7 +341,7 @@ func (h *agentHop) originRefresher(l *adapterSession, name string, initial *url.
 		l.replaceAdapter(newLease, newLease.PID, newLease.Port).Close()
 		cur = &next
 		if len(h.origin.bashEnvBase) > 0 {
-			h.origin.bashEnvBase = setEnv(h.origin.bashEnvBase, "ANTHROPIC_BASE_URL", next.String())
+			h.origin.bashEnvBase = wire.WithEnvVar(h.origin.bashEnvBase, "ANTHROPIC_BASE_URL", next.String())
 			if _, err := h.writeBashEnvLocked(); err != nil {
 				h.logMu.Lock()
 				l.env.log("agent proxy: failed to update bash-env.sh: " + err.Error())

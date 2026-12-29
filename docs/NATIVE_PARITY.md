@@ -110,8 +110,8 @@ Architectural north star: `ccmorph` is a **thin, low-friction layer over native 
 
 | Layer | Current `.go-arch-lint.yml` | Issue / Target | Class |
 |---|---|---|---|
-| core engine (`shim`, `quota`) & extensions (`agentproxy`, `router`) | Split into unidirectional components (`shim` -> `quota` -> `agentproxy` -> `router`); gateway (`quirks`, `translator`, `adapter`) imports `shim` only | Enforced mechanically by `make boundaries` (#1800). | `thin-extension` |
-| `gateway` tier (`quirks`, `translator`, `adapter`) | Strictly above `shim`; `quirks` imports `shim` only, `translator` imports `leaf`/`domain`/`shim` only (`#1904`); nothing below imports gateway and gateway cannot import extensions | Already well-isolated ("core stays generic"). | `thin-extension` |
+| core engine (`shim`, `quota`) & extensions (`agentproxy`, `router`) | `shim` may import `leaf`, `netroute`, and `domain`; `quota` may import `shim`, `agentproxy` may import both core components, and `router` may also import `agentproxy`. None may import the gateway tier. | See the canonical [package boundaries](ARCHITECTURE.md#import-boundaries), enforced by `make boundaries` (#1800). | `thin-extension` |
+| `gateway` tier (`quirks`, `translator`, `adapter`) | `quirks` may import `leaf` and `shim`; `translator` may import `leaf`, `netroute`, `domain`, and `shim`; `adapter` may import `leaf`, `netroute`, `domain`, `util`, `bridge`, `shim`, `quirks`, and `translator`. None may import `agentproxy` or `router`. | Keeps the core generic. | `thin-extension` |
 
 ---
 

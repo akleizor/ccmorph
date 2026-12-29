@@ -9,8 +9,8 @@ import (
 	"github.com/akleizor/ccmorph/util/argparse"
 )
 
-// Program names and exit statuses the Python CLI contract uses. Usage errors
-// exit 2 (argparse), a human-facing refusal exits 1, and help exits 0.
+// Program names and exit statuses for Remote Control. Usage errors exit 2,
+// a human-facing refusal exits 1, and help exits 0.
 const (
 	ProgramLauncher = "ccmorph-rc"
 	ProgramHosts    = "ccmorph-rc-hosts"
@@ -498,7 +498,7 @@ func ValidateSessionID(session string) error {
 	}
 }
 
-// ValidSessionID reports whether id matches SESSION_ID.fullmatch in Python:
+// ValidSessionID reports whether id matches the RC session ID format:
 // [A-Za-z0-9][A-Za-z0-9_-]{0,127}. Path separators, dots and anything over
 // 128 bytes are refused, so an id can only name one file under sessions/.
 func ValidSessionID(id string) bool {
@@ -524,10 +524,8 @@ func isASCIIAlnum(c byte) bool {
 // ParseTierOverrides parses repeatable --tier alias=model arguments into
 // {alias: model}: aliases are trimmed and lowercased, models trimmed, a
 // missing separator or empty side is ignored, later duplicates win, and a
-// trailing lowercase window marker is stripped as the Python
-// parse_tier_overrides does: only the exact modelid.WindowMarker spelling, so
-// a "[1M]" suffix stays part of the requested model id (modelid.TrimWindowMarker
-// would also strip it and change the pin).
+// trailing window marker is stripped only if it matches modelid.WindowMarker
+// exactly, so a "[1M]" suffix stays part of the requested model ID.
 func ParseTierOverrides(items []string) map[string]string {
 	out := map[string]string{}
 	for _, item := range items {

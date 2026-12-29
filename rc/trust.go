@@ -13,7 +13,7 @@ import (
 // unattended Remote Control start does not stall on an interactive trust
 // prompt.
 //
-// It mirrors addons/remote-control/ccmorph-rc's seed_trust:
+// SeedTrust follows these rules:
 //   - Existing .claude.json files of any size are read whole through
 //     paths.OpenRegular (refusing FIFOs/devices without blocking, and without
 //     the small-record byte cap in ReadRecordBytes because real .claude.json

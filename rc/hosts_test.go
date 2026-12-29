@@ -153,7 +153,23 @@ func TestHostsRehandsSessionInferenceAfterEdgeRestart(t *testing.T) {
 	}
 }
 
-func TestHostsDefersFailedSessionRehand(t *testing.T) {
+func TestHostsRehandsLiveSessionAfterSwitchFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, config, failedArgs string
+		staleSession             bool
+		ticks                    []time.Duration
+	}{
+		{"defer-failed-session", "", "rc stale --switch --rehand", true, []time.Duration{hostTick, 2 * hostTick}},
+		{"audit-30-defect-1", "inference=broken\n", "rc broken --switch", false, []time.Duration{hostTick}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testHostsRehandAfterFailure(t, tc.config, tc.failedArgs, tc.staleSession, tc.ticks)
+		})
+	}
+}
+
+func testHostsRehandAfterFailure(t *testing.T, config, failedArgs string, staleSession bool, ticks []time.Duration) {
+	t.Helper()
 	x := launcherTestSession(t)
 	pid := os.Getpid()
 	started, ok := agentproxy.ProcStarted(pid)
@@ -166,42 +182,45 @@ func TestHostsDefersFailedSessionRehand(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("TEST_HELD_PATH", held)
+	t.Setenv("TEST_FAILED_SWITCH", failedArgs)
 	x.rt.CorePath = writeAdapterTestCore(t, `
 case "$*" in
-  'rc stale --switch --rehand') exit 1 ;;
+  "$TEST_FAILED_SWITCH") exit 1 ;;
   'rc live --switch --rehand') exec mv "$TEST_HELD_PATH.pending" "$TEST_HELD_PATH" ;;
   *) exit 2 ;;
 esac
 `)
 	launcherWriteFile(t, filepath.Join(x.bridge, "inference-wanted"), "\n", PrivateFileMode)
-	launcherWriteFile(t, filepath.Join(x.bridge, "sessions", "01-stale"), "stale\n", PrivateFileMode)
-	launcherWriteFile(t, filepath.Join(x.bridge, "sessions", "02-live"), "live\n", PrivateFileMode)
+	if staleSession {
+		launcherWriteFile(t, filepath.Join(x.bridge, "sessions", "00-stale"), "stale\n", PrivateFileMode)
+	}
+	launcherWriteFile(t, filepath.Join(x.bridge, "sessions", "01-live"), "live\n", PrivateFileMode)
+	launcherWriteFile(t, x.rt.ConfigPath(), config, PrivateFileMode)
 	s := newHostsSupervisor(x.rt, x.rt.ConfigPath())
 	t.Cleanup(s.shutdown)
+	s.reloadConfig(t.Context())
 	ready := map[string]EdgeRecord{"shared": {PID: Some(pid)}}
 	now := time.Now()
 
 	s.tendInference(now, ready)
 	if s.move.proc == nil {
-		t.Fatal("first tick did not start a rehand")
+		t.Fatal("first tick did not start a switch")
 	}
 	awaitManaged(t, s.move.proc)
-	if got := s.move.proc.args[1]; got != "stale" {
-		t.Fatalf("first tick picked %q, want stale", got)
-	}
 	var exit *exec.ExitError
 	if !errors.As(s.move.proc.err, &exit) || exit.ExitCode() != 1 {
-		t.Fatalf("stale rehand exit = %v, want status 1", s.move.proc.err)
+		t.Fatalf("initial switch exit = %v, want status 1", s.move.proc.err)
 	}
 
-	s.tendInference(now.Add(hostTick), ready) // collect the failure and start backoff
-	s.tendInference(now.Add(2*hostTick), ready)
+	for _, tick := range ticks {
+		s.tendInference(now.Add(tick), ready)
+	}
 	if s.move.proc == nil {
-		t.Fatal("first tick after backoff did not start a rehand")
+		t.Fatal("first eligible tick did not start a rehand")
 	}
 	awaitManaged(t, s.move.proc)
 	if got := s.move.proc.args[1]; got != "live" {
-		t.Fatalf("first tick after backoff picked %q, want live", got)
+		t.Fatalf("first eligible tick picked %q, want live", got)
 	}
 	if s.move.proc.err != nil || x.heldID("live", pid, started) == "" {
 		t.Fatalf("live rehand did not leave a held profile: %v", s.move.proc.err)
