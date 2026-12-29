@@ -387,11 +387,15 @@ func (l *runtimeEnv) defaultPaths() {
 	if l.dir == "" {
 		l.dir = paths.ProfileRoot()
 	}
+	var libOverride string
+	if l.libDir == "" {
+		libOverride = paths.LibDirOverride()
+	}
 	if l.libexec == "" {
-		l.libexec = defaultLibexec(l.libDir)
+		l.libexec = defaultLibexec(l.libDir, libOverride)
 	}
 	if l.libDir == "" {
-		if l.libDir = os.Getenv("CCMORPH_LIB_DIR"); l.libDir == "" {
+		if l.libDir = libOverride; l.libDir == "" {
 			l.libDir = filepath.Join(filepath.Dir(l.libexec), "lib")
 		}
 	}
@@ -419,14 +423,12 @@ func (l *runtimeEnv) defaultPaths() {
 	}
 }
 
-func defaultLibexec(libDir string) string {
-	if libDir == "" {
+func defaultLibexec(libDir, override string) string {
+	if libDir == "" && override != "" {
 		// An install named by CCMORPH_LIB_DIR keeps its own spelling of the
 		// path (Homebrew's opt/ link, which outlives an upgrade); the
 		// executable's resolved path would name the versioned Cellar.
-		if v := os.Getenv("CCMORPH_LIB_DIR"); v != "" {
-			return filepath.Join(filepath.Dir(v), "libexec")
-		}
+		return filepath.Join(filepath.Dir(override), "libexec")
 	}
 	if exe, err := os.Executable(); err == nil {
 		if r, err := filepath.EvalSymlinks(exe); err == nil {

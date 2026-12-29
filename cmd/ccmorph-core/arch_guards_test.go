@@ -3563,3 +3563,45 @@ func run(s *http.Server) error {
 }
 `, scanDiscardedServeErrors, 4, 5)
 }
+
+var rootEnvVarNames = map[string]bool{
+	"CCMORPH_HOME": true, "CCMORPH_STATE_DIR": true, "CCMORPH_LIB_DIR": true,
+	"XDG_CONFIG_HOME": true, "XDG_STATE_HOME": true,
+}
+
+func scanRawRootEnvReads(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	if pkg.Path() == "github.com/akleizor/ccmorph/util/paths" {
+		return nil
+	}
+	return scanGuardNodes(fset, files, "", func(n ast.Node, _ []ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) == 0 {
+			return false
+		}
+		id := guardIdent(call.Fun)
+		if id == nil {
+			return false
+		}
+		_, isIdent := ast.Unparen(call.Fun).(*ast.Ident)
+		m := guardMember(id, info, "os")
+		if !(m == "Getenv" || m == "LookupEnv" || (isIdent && id.Name == "getenv")) {
+			return false
+		}
+		name, ok := cliStringLiteral(call.Args[0])
+		return ok && rootEnvVarNames[name]
+	})
+}
+
+func TestRootEnvVarsOwnedByPaths(t *testing.T) {
+	t.Parallel()
+	walkTypedPackages(t, scanRawRootEnvReads)
+	assertGuardFixture(t, "other/env.go", `package sample
+import "os"
+func bad(getenv func(string) string) {
+	_ = os.Getenv("CCMORPH_LIB_DIR")
+	_, _ = os.LookupEnv("XDG_CONFIG_HOME")
+	_ = getenv("CCMORPH_STATE_DIR")
+	_ = os.Getenv("OTHER_VAR")
+}
+`, scanRawRootEnvReads, 4, 5, 6)
+}

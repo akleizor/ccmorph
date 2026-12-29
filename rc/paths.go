@@ -146,9 +146,6 @@ type InstallPaths struct {
 // ResolveInstall computes the RC logical install layout for executable.
 // getenv is the per-invocation environment lookup; nil means os.Getenv.
 func ResolveInstall(executable string, getenv func(string) string) (InstallPaths, error) {
-	if getenv == nil {
-		getenv = os.Getenv
-	}
 	here, err := ScriptDir(executable)
 	if err != nil {
 		return InstallPaths{}, err
@@ -156,7 +153,7 @@ func ResolveInstall(executable string, getenv func(string) string) (InstallPaths
 	herePath := newLogicalPath(here)
 	root := herePath.parent().parent()
 	lib := root.join("lib")
-	if raw := getenv("CCMORPH_LIB_DIR"); raw != "" {
+	if raw := paths.LibDirFromEnv(getenv); raw != "" {
 		lib = newLogicalPath(raw)
 	}
 	return InstallPaths{
@@ -167,34 +164,17 @@ func ResolveInstall(executable string, getenv func(string) string) (InstallPaths
 	}, nil
 }
 
-// resolveLogicalPath mirrors Python's Path(p).resolve(strict=False): symlinks
-// are followed before ".." through the OS, a missing tail joins the deepest
-// resolved prefix, and a symlink loop reports SymlinkLoopError.
+// resolveLogicalPath mirrors Python's Path(p).resolve(strict=False) via
+// paths.ResolveReal, wrapping symlink-loop errors in SymlinkLoopError.
 func resolveLogicalPath(p string) (string, error) {
-	if strings.ContainsRune(p, 0) {
-		return "", errors.New("embedded null byte")
-	}
-	if !filepath.IsAbs(p) {
-		cwd, err := os.Getwd()
-		if err != nil {
+	real, err := paths.ResolveReal(p)
+	if err != nil {
+		if strings.ContainsRune(p, 0) {
 			return "", err
 		}
-		p = cwd + "/" + p
-	}
-	p = cleanLogical(p)
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
-		return resolved, nil
-	} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 		return "", &SymlinkLoopError{Path: p}
 	}
-	for i := len(p) - 1; i > 0; i-- {
-		if p[i] == '/' {
-			if prefix, err := filepath.EvalSymlinks(p[:i]); err == nil {
-				return filepath.Join(prefix, p[i+1:]), nil
-			}
-		}
-	}
-	return filepath.Clean(p), nil
+	return real, nil
 }
 
 // ResolvedCore returns the symlink-resolved path of the core executable, or
@@ -223,31 +203,15 @@ type StatePaths struct {
 	StateRoot, Bridge, Edges, Logs, Config string
 }
 
-// StateRootFromEnv resolves the RC state root with precedence
-// CCMORPH_STATE_DIR, CCMORPH_HOME/config, XDG_CONFIG_HOME/ccmorph,
-// HOME/.config/ccmorph (then the passwd home), keeping ".." for the filesystem
-// to resolve after symlinks.
+// StateRootFromEnv resolves the RC state root via paths.ProfileRootFromEnv so
+// RC and CLI always agree on the same physical state root, daemon socket, and
+// profiles directory.
 func StateRootFromEnv(getenv func(string) string) (string, error) {
-	if getenv == nil {
-		getenv = os.Getenv
-	}
-	if v := getenv("CCMORPH_STATE_DIR"); v != "" {
-		return cleanLogical(v), nil
-	}
-	if h := strings.TrimSpace(getenv("CCMORPH_HOME")); h != "" {
-		return newLogicalPath(h).join("config").String(), nil
-	}
-	if xdg := getenv("XDG_CONFIG_HOME"); xdg != "" {
-		return newLogicalPath(xdg).join("ccmorph").String(), nil
-	}
-	home := getenv("HOME")
-	if home == "" {
-		home = paths.AccountHome()
-	}
-	if home == "" {
+	root, err := paths.ProfileRootFromEnv(getenv)
+	if errors.Is(err, paths.ErrNoHome) {
 		return "", ErrNoHome
 	}
-	return newLogicalPath(home).join(".config", "ccmorph").String(), nil
+	return root, err
 }
 
 // ResolveState resolves the state, edges, logs and config paths from getenv.

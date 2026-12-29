@@ -134,7 +134,7 @@ func AmbientProxyFingerprint() string {
 
 // DaemonRunDir returns the daemon's runtime directory under stateDir.
 func DaemonRunDir(stateDir string) string {
-	return filepath.Join(stateDir, "run")
+	return filepath.Join(paths.AnchorPath(stateDir), "run")
 }
 
 // DaemonRecordPath returns the daemon descriptor path under stateDir.
@@ -165,28 +165,10 @@ func resolveStateDir(p string) string {
 	if p == "" {
 		return ""
 	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return paths.Resolve(p)
+	if real, err := paths.ResolveReal(p); err == nil {
+		return real
 	}
-	cur := abs
-	var tail []string
-	for {
-		if r, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := make([]string, 0, 1+len(tail))
-			parts = append(parts, r)
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			return filepath.Join(parts...)
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return abs
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-	}
+	return paths.Resolve(p)
 }
 
 // DaemonSocketPath returns a deterministic owner-only Unix socket path for

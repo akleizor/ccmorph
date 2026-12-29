@@ -15,6 +15,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 func hasDotDot(p string) bool {
@@ -60,6 +61,34 @@ func AnchorPath(raw string) string {
 	return cur
 }
 
+// ResolveReal canonicalizes p like Python's Path(p).resolve(strict=False):
+// `symlink/..` prefixes resolve physically via AnchorPath, and when leaf
+// directories do not exist yet it resolves the deepest existing prefix and
+// joins the missing tail. Errors other than ENOENT/ENOTDIR (such as ELOOP) are
+// returned directly.
+func ResolveReal(p string) (string, error) {
+	if strings.ContainsRune(p, 0) {
+		return "", errors.New("embedded null byte")
+	}
+	p = AnchorPath(p)
+	if p == "" {
+		return "", nil
+	}
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r, nil
+	} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+		return "", err
+	}
+	for i := len(p) - 1; i > 0; i-- {
+		if p[i] == filepath.Separator {
+			if r, err := filepath.EvalSymlinks(p[:i]); err == nil {
+				return filepath.Join(r, p[i+1:]), nil
+			}
+		}
+	}
+	return p, nil
+}
+
 // CcmorphHome is the single self-contained root directory selected by
 // $CCMORPH_HOME, or "" when unset. Setting CCMORPH_HOME redirects all three
 // ccmorph roots under one directory (config/, state/, claude/) so a sandboxed
@@ -78,15 +107,20 @@ func CcmorphHomeSpelling() string {
 
 // AnchorRootEnv resolves relative CCMORPH_HOME, CCMORPH_STATE_DIR,
 // CCMORPH_LIB_DIR, XDG_CONFIG_HOME, and XDG_STATE_HOME values in the process
-// environment via AnchorPath once so child processes launched in another
-// working directory still reach the same physical roots without collapsing
-// `symlink/..` lexically. Already-absolute values keep their spelling for
-// uninstall reports while CcmorphHome, ProfileRoot, StateDir, and LibDir
-// resolve `symlink/..` physically through AnchorPath.
+// environment via AnchorPath and trims surrounding whitespace on absolute
+// values once so child processes and spelling readers agree without collapsing
+// already-absolute `symlink/..` spellings needed for uninstall reports.
 func AnchorRootEnv() {
 	for _, name := range []string{"CCMORPH_HOME", "CCMORPH_STATE_DIR", "CCMORPH_LIB_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME"} {
-		if raw := strings.TrimSpace(os.Getenv(name)); raw != "" && !filepath.IsAbs(raw) {
-			os.Setenv(name, AnchorPath(raw))
+		raw := os.Getenv(name)
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if !filepath.IsAbs(trimmed) {
+			os.Setenv(name, AnchorPath(trimmed))
+		} else if trimmed != raw {
+			os.Setenv(name, trimmed)
 		}
 	}
 }
@@ -181,6 +215,55 @@ func ClaudeHome() string {
 	return ClaudeHomeFor(Home())
 }
 
+func selectProfileRoot(getenv func(string) string, resolveHome func() (string, error)) (base, rel string, err error) {
+	if v := strings.TrimSpace(getenv("CCMORPH_STATE_DIR")); v != "" {
+		return v, "", nil
+	}
+	if h := strings.TrimSpace(getenv("CCMORPH_HOME")); h != "" {
+		return h, "config", nil
+	}
+	if cfg := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); cfg != "" {
+		return cfg, "ccmorph", nil
+	}
+	home, err := resolveHome()
+	if err != nil {
+		return "", "", err
+	}
+	return home, ".config/ccmorph", nil
+}
+
+func profileRootFrom(getenv func(string) string, resolveHome func() (string, error)) (string, error) {
+	base, rel, err := selectProfileRoot(getenv, resolveHome)
+	if err != nil {
+		return "", err
+	}
+	base = AnchorPath(base)
+	if rel == "" {
+		return base, nil
+	}
+	return filepath.Join(base, rel), nil
+}
+
+// ProfileRootFromEnv resolves the profile/state root from getenv using the
+// canonical precedence CCMORPH_STATE_DIR, CCMORPH_HOME/config,
+// XDG_CONFIG_HOME/ccmorph, HOME/.config/ccmorph (then passwd AccountHome),
+// anchoring `symlink/..` physically via AnchorPath without mutating os.Environ.
+func ProfileRootFromEnv(getenv func(string) string) (string, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	return profileRootFrom(getenv, func() (string, error) {
+		home := strings.TrimSpace(getenv("HOME"))
+		if home == "" {
+			home = AccountHome()
+		}
+		if home == "" {
+			return "", ErrNoHome
+		}
+		return home, nil
+	})
+}
+
 // ProfileRoot is where profiles and the registry live, the ladder every
 // builder of that root answers: $CCMORPH_STATE_DIR, else $CCMORPH_HOME/config,
 // else $XDG_CONFIG_HOME/ccmorph, else ~/.config/ccmorph over Home — matching
@@ -189,16 +272,11 @@ func ClaudeHome() string {
 // two different nonexistent roots when the core ran on its own with HOME
 // unset.
 func ProfileRoot() string {
-	if v := AnchorPath(os.Getenv("CCMORPH_STATE_DIR")); v != "" {
-		return v
+	root, err := profileRootFrom(os.Getenv, HomeErr)
+	if err != nil {
+		panic(err)
 	}
-	if h := CcmorphHome(); h != "" {
-		return filepath.Join(h, "config")
-	}
-	if cfg := AnchorPath(os.Getenv("XDG_CONFIG_HOME")); cfg != "" {
-		return filepath.Join(cfg, "ccmorph")
-	}
-	return filepath.Join(Home(), ".config", "ccmorph")
+	return root
 }
 
 // InstallerSpelling is the install's directory as install.sh spells it:
@@ -207,7 +285,7 @@ func ProfileRoot() string {
 // CCMORPH_STATE_DIR redirects the profiles, not where the installer put the
 // code (GH-971). "" when neither XDG_CONFIG_HOME nor HOME names a root.
 func InstallerSpelling(rel string) string {
-	root := os.Getenv("XDG_CONFIG_HOME")
+	root := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
 	if root == "" {
 		home := os.Getenv("HOME")
 		if home == "" {
@@ -223,16 +301,14 @@ func InstallerSpelling(rel string) string {
 // "${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph", never lexically cleaned so a
 // `..` after a symlink reaches physical leaf resolution intact.
 func ProfileRootSpelling() string {
-	if v := os.Getenv("CCMORPH_STATE_DIR"); v != "" {
-		return v
+	base, rel, err := selectProfileRoot(os.Getenv, HomeErr)
+	if err != nil {
+		panic(err)
 	}
-	if h := CcmorphHomeSpelling(); h != "" {
-		return h + "/config"
+	if rel == "" {
+		return base
 	}
-	if root := os.Getenv("XDG_CONFIG_HOME"); root != "" {
-		return root + "/ccmorph"
-	}
-	return Home() + "/.config/ccmorph"
+	return base + "/" + rel
 }
 
 // StateDirSpelling is the usage-receipts root as install.sh spells it:
@@ -243,17 +319,30 @@ func StateDirSpelling() string {
 	if h := CcmorphHomeSpelling(); h != "" {
 		return h + "/state"
 	}
-	if root := os.Getenv("XDG_STATE_HOME"); root != "" {
+	if root := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); root != "" {
 		return root + "/ccmorph"
 	}
 	return Home() + "/.local/state/ccmorph"
 }
 
+// LibDirFromEnv returns the anchored CCMORPH_LIB_DIR override from getenv, or
+// "" when unset/blank.
+func LibDirFromEnv(getenv func(string) string) string {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	return AnchorPath(getenv("CCMORPH_LIB_DIR"))
+}
+
+// LibDirOverride returns the anchored $CCMORPH_LIB_DIR override, or "" when
+// unset/blank.
+func LibDirOverride() string { return LibDirFromEnv(nil) }
+
 // LibDir is the installation's lib/ directory: $CCMORPH_LIB_DIR, else the
 // lib/ beside the running binary (lib/ finds libexec/ and share/ beside
 // itself).
 func LibDir() string {
-	if v := AnchorPath(os.Getenv("CCMORPH_LIB_DIR")); v != "" {
+	if v := LibDirOverride(); v != "" {
 		return v
 	}
 	exe, err := os.Executable()

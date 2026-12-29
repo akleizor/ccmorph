@@ -32,7 +32,7 @@ tags; update rather than patch in place.
 | `${CCMORPH_HOME}/state/usage/` or `${XDG_STATE_HOME:-~/.local/state}/ccmorph/usage/` | one metadata receipt per response: profile, model, token counts, cost; no prompt, header or credential | `600` |
 | `${CCMORPH_HOME}/state/usage-cursors/` or `${XDG_STATE_HOME:-~/.local/state}/ccmorph/usage-cursors/` | one session transcript's read position for the usage hook; a path digest and an offset, no credential | `600` |
 | `${CCMORPH_HOME}/state/mask.key` or `${XDG_STATE_HOME:-~/.local/state}/ccmorph/mask.key` | persistent 32-byte key for deterministic `CCMORPH_MASK` placeholders; delete to rotate | `600` |
-| `<profile>/adapter/` | a rendered translator config, created per session | `700`, removed on exit |
+| `${TMPDIR:-/tmp}/ccmorph-adapter-<uid>-*/` | a rendered translator config, created per session | `700`, removed on exit |
 | `<state>/agent-proxy/ca.key` (and `ca.pem`) | the router's agent-proxy CA: the key signs leaf certificates for `api.anthropic.com` (certificate is public) | `600`; the directory `700` |
 | `<state>/profiles/.rc-bridge/edge-ca/ca.key` (and `ca.pem`) | the Remote Control edge's CA: signs leaf certificates trusted only via `NODE_EXTRA_CA_CERTS` by Remote Control sessions (certificate is public) | `600`; the directory `700` |
 | `<state>/run/agent-proxy.<pid>/` | one run's trust bundle, Bash env file and pick files, written while the router is on | `700`, files `600`; removed on exit, swept by `gc-stale` if the launcher is killed |

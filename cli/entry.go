@@ -126,8 +126,8 @@ func readOnlyRequest(args []string) bool {
 // libexec/ holding this binary. An install is recognized by its libexec/
 // (ccmorph-core itself), the one directory every install and checkout has.
 func entryLibDir(errw io.Writer) (string, bool) {
-	lib, explicit := os.LookupEnv("CCMORPH_LIB_DIR")
-	explicit = explicit && lib != ""
+	lib := paths.LibDirOverride()
+	explicit := lib != ""
 	if !explicit {
 		lib = paths.LibDir()
 	}

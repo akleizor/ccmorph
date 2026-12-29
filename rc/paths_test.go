@@ -9,6 +9,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/daemonclient"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func writeTestFile(t *testing.T, path, content string) {
@@ -240,10 +243,12 @@ func TestInstallRootOverrideDotDotFollowsSymlink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveInstall: %v", err)
 	}
-	wantCore := joinWithoutCleaning(link, "..", "libexec", "ccmorph-core")
+	wantReal := canonicalPath(t, real)
+	wantLib := filepath.Join(wantReal, "lib")
+	wantCore := filepath.Join(wantReal, "libexec", "ccmorph-core")
 	for _, c := range []struct{ name, got, want string }{
 		{"InstallRoot", install.InstallRoot, repoRoot},
-		{"LibDir", install.LibDir, libOverride},
+		{"LibDir", install.LibDir, wantLib},
 		{"CorePath", install.CorePath, wantCore},
 		{"ResolvedCore", install.ResolvedCore(), canonicalPath(t, core)},
 		{"CoreStamp", install.CoreStamp(), wantStamp(t, core)},
@@ -345,9 +350,9 @@ func TestPathsStateRootPrecedence(t *testing.T) {
 	}{
 		{"state dir overrides xdg and home", map[string]string{"CCMORPH_STATE_DIR": "/custom/rc-state", "CCMORPH_HOME": "/custom/home", "XDG_CONFIG_HOME": "/xdg", "HOME": "/home/u"}, "/custom/rc-state"},
 		{"ccmorph home overrides xdg and home", map[string]string{"CCMORPH_STATE_DIR": "", "CCMORPH_HOME": "/custom/home/", "XDG_CONFIG_HOME": "/xdg", "HOME": "/home/u"}, "/custom/home/config"},
-		{"state dir normalizes dot and slashes but keeps dotdot", map[string]string{"CCMORPH_STATE_DIR": "/custom//a/./../state/", "XDG_CONFIG_HOME": "/xdg", "HOME": "/home/u"}, "/custom/a/../state"},
-		{"xdg config home when state dir empty", map[string]string{"CCMORPH_STATE_DIR": "", "XDG_CONFIG_HOME": "/xdg/link/../config/", "HOME": "/home/u"}, "/xdg/link/../config/ccmorph"},
-		{"home fallback when xdg empty", map[string]string{"XDG_CONFIG_HOME": "", "HOME": "/home/link/../u/"}, "/home/link/../u/.config/ccmorph"},
+		{"state dir trims padding and cleans nonexistent dotdot", map[string]string{"CCMORPH_STATE_DIR": " /custom//a/./../state/ ", "XDG_CONFIG_HOME": "/xdg", "HOME": "/home/u"}, "/custom/state"},
+		{"xdg config home when state dir empty", map[string]string{"CCMORPH_STATE_DIR": "", "XDG_CONFIG_HOME": "/xdg/link/../config/", "HOME": "/home/u"}, "/xdg/config/ccmorph"},
+		{"home fallback when xdg empty", map[string]string{"XDG_CONFIG_HOME": "", "HOME": "/home/link/../u/"}, "/home/u/.config/ccmorph"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -381,6 +386,7 @@ func TestPathsOverrideDotDotFollowsSymlink(t *testing.T) {
 	}
 	linkDotDot := joinWithoutCleaning(link, "..")
 
+	wantReal := canonicalPath(t, real)
 	cases := []struct {
 		name     string
 		env      map[string]string
@@ -388,9 +394,9 @@ func TestPathsOverrideDotDotFollowsSymlink(t *testing.T) {
 		wantReal string
 		oldClean string
 	}{
-		{"CCMORPH_STATE_DIR", map[string]string{"CCMORPH_STATE_DIR": joinWithoutCleaning(linkDotDot, "state")}, joinWithoutCleaning(linkDotDot, "state"), filepath.Join(real, "state"), filepath.Join(base, "state")},
-		{"XDG_CONFIG_HOME", map[string]string{"XDG_CONFIG_HOME": joinWithoutCleaning(linkDotDot, "xdg"), "HOME": filepath.Join(base, "unused-home")}, joinWithoutCleaning(linkDotDot, "xdg", "ccmorph"), filepath.Join(real, "xdg", "ccmorph"), filepath.Join(base, "xdg", "ccmorph")},
-		{"HOME fallback", map[string]string{"HOME": joinWithoutCleaning(linkDotDot, "home")}, joinWithoutCleaning(linkDotDot, "home", ".config", "ccmorph"), filepath.Join(real, "home", ".config", "ccmorph"), filepath.Join(base, "home", ".config", "ccmorph")},
+		{"CCMORPH_STATE_DIR", map[string]string{"CCMORPH_STATE_DIR": joinWithoutCleaning(linkDotDot, "state")}, filepath.Join(wantReal, "state"), filepath.Join(real, "state"), filepath.Join(base, "state")},
+		{"XDG_CONFIG_HOME", map[string]string{"XDG_CONFIG_HOME": joinWithoutCleaning(linkDotDot, "xdg"), "HOME": filepath.Join(base, "unused-home")}, filepath.Join(wantReal, "xdg", "ccmorph"), filepath.Join(real, "xdg", "ccmorph"), filepath.Join(base, "xdg", "ccmorph")},
+		{"HOME fallback", map[string]string{"HOME": joinWithoutCleaning(linkDotDot, "home")}, filepath.Join(wantReal, "home", ".config", "ccmorph"), filepath.Join(real, "home", ".config", "ccmorph"), filepath.Join(base, "home", ".config", "ccmorph")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -410,6 +416,29 @@ func TestPathsOverrideDotDotFollowsSymlink(t *testing.T) {
 				t.Errorf("lexically cleaned path %s exists (err=%v); dotdot was collapsed", tc.oldClean, err)
 			}
 		})
+	}
+
+	// RC and CLI must compute identical state roots, profiles dirs, and daemon
+	// socket/run paths for both symlink/.. and whitespace-padded env values.
+	for _, raw := range []string{
+		joinWithoutCleaning(linkDotDot, "state"),
+		"  " + filepath.Join(wantReal, "state") + "  ",
+	} {
+		t.Setenv("CCMORPH_STATE_DIR", raw)
+		rcRoot, err := StateRootFromEnv(nil)
+		if err != nil {
+			t.Fatalf("StateRootFromEnv(%q): %v", raw, err)
+		}
+		cliRoot := paths.ProfileRoot()
+		if rcRoot != cliRoot || rcRoot != filepath.Join(wantReal, "state") {
+			t.Fatalf("RC root %q != CLI root %q for %q", rcRoot, cliRoot, raw)
+		}
+		if got, want := daemonclient.DaemonSocketPath(rcRoot), daemonclient.DaemonSocketPath(cliRoot); got != want {
+			t.Fatalf("RC socket %q != CLI socket %q", got, want)
+		}
+		if got, want := daemonclient.DaemonRunDir(raw), daemonclient.DaemonRunDir(cliRoot); got != want {
+			t.Fatalf("DaemonRunDir(%q)=%q != %q", raw, got, want)
+		}
 	}
 }
 

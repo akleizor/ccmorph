@@ -362,6 +362,24 @@ func TestAnchorRootEnv(t *testing.T) {
 	if got := AnchorPath(filepath.Join(work, "link") + "/../leaf-link"); got != leafLink {
 		t.Fatalf("AnchorPath final symlink = %q, want %q", got, leafLink)
 	}
+
+	// Whitespace-padded absolute root vars trim consistently across AnchorRootEnv
+	// and *Spelling readers so uninstall and runtime never split.
+	t.Setenv("CCMORPH_STATE_DIR", "  "+realCfg+"  ")
+	t.Setenv("XDG_STATE_HOME", "  "+realCfg+"  ")
+	if got := ProfileRootSpelling(); got != realCfg {
+		t.Fatalf("padded ProfileRootSpelling = %q, want %q", got, realCfg)
+	}
+	if got := StateDirSpelling(); got != realCfg+"/ccmorph" {
+		t.Fatalf("padded StateDirSpelling = %q, want %q", got, realCfg+"/ccmorph")
+	}
+	AnchorRootEnv()
+	if got := os.Getenv("CCMORPH_STATE_DIR"); got != realCfg {
+		t.Fatalf("AnchorRootEnv padded CCMORPH_STATE_DIR = %q, want %q", got, realCfg)
+	}
+	if got, err := ResolveReal(filepath.Join(work, "link") + "/../missing-tail/sub"); err != nil || got != filepath.Join(base, "real", "missing-tail", "sub") {
+		t.Fatalf("ResolveReal missing tail = (%q, %v)", got, err)
+	}
 }
 
 func TestHomePathsAndSpellings(t *testing.T) {
