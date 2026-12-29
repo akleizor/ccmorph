@@ -109,7 +109,10 @@ func TestEntryRefusesAWrongLibDir(t *testing.T) {
 }
 
 func TestExtractHomeFlag(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("CCMORPH_HOME", "")
 	t.Setenv("CCMORPH_STATE_DIR", "/inherited/state")
 	var errw bytes.Buffer
@@ -140,6 +143,66 @@ func TestExtractHomeFlag(t *testing.T) {
 		if _, ok := extractHomeFlag(bad, &errw); ok || !strings.Contains(errw.String(), "--home requires a directory path") {
 			t.Errorf("bad %v: ok=%v err=%q", bad, ok, errw.String())
 		}
+	}
+}
+
+func TestExtractHomeFlagResolvesSymlinkBeforeDotDot(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	physical := filepath.Join(base, "physical", "target")
+	if err := os.MkdirAll(filepath.Join(physical, "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "lex"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(physical, "child"), filepath.Join(base, "lex", "link")); err != nil {
+		t.Fatal(err)
+	}
+	spelling := base + "/lex/link/../box"
+	want := filepath.Join(physical, "box")
+	var errw bytes.Buffer
+	for _, tc := range []struct {
+		name string
+		env  string
+		args []string
+		rest string
+	}{
+		{"env", spelling, []string{"list"}, "list"},
+		{"flag separate", "", []string{"--home", spelling, "run", "work"}, "run work"},
+		{"flag equals", "", []string{"--home=" + spelling, "list"}, "list"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CCMORPH_HOME", tc.env)
+			t.Setenv("CCMORPH_STATE_DIR", "/inherited/state")
+			rest, ok := extractHomeFlag(tc.args, &errw)
+			if !ok || strings.Join(rest, " ") != tc.rest {
+				t.Fatalf("ok=%v rest=%v err=%q", ok, rest, errw.String())
+			}
+			if got := os.Getenv("CCMORPH_HOME"); got != want {
+				t.Errorf("CCMORPH_HOME=%q, want %q", got, want)
+			}
+			_, stateSet := os.LookupEnv("CCMORPH_STATE_DIR")
+			if tc.env == "" && stateSet {
+				t.Error("--home did not clear inherited CCMORPH_STATE_DIR")
+			}
+			if tc.env != "" && !stateSet {
+				t.Error("env spelling unexpectedly cleared inherited CCMORPH_STATE_DIR")
+			}
+		})
+	}
+
+	// A relative env spelling anchors at the cwd while following the symlink
+	// before `..`.
+	t.Chdir(base)
+	t.Setenv("CCMORPH_HOME", "lex/link/../box")
+	if _, ok := extractHomeFlag([]string{"list"}, &errw); !ok {
+		t.Fatalf("relative env rejected: %q", errw.String())
+	}
+	if got := os.Getenv("CCMORPH_HOME"); got != want {
+		t.Errorf("relative CCMORPH_HOME=%q, want %q", got, want)
 	}
 }
 

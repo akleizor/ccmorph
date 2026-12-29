@@ -20,27 +20,16 @@ import (
 // CcmorphHome is the single self-contained root directory selected by
 // $CCMORPH_HOME, or "" when unset. Setting CCMORPH_HOME redirects all three
 // ccmorph roots under one directory (config/, state/, claude/) so a sandboxed
-// or read-only $HOME never receives writes. A relative path resolves against
-// the current working directory once so symlinks and child processes stay
-// anchored.
+// or read-only $HOME never receives writes. Every subroot and spelling derives
+// from Resolve here, so a relative path anchors at the current working
+// directory and a symlink followed by `..` reaches the directory the OS names
+// instead of one lexically collapsed path.
 func CcmorphHome() string {
 	v := strings.TrimSpace(os.Getenv("CCMORPH_HOME"))
 	if v == "" {
 		return ""
 	}
-	if !filepath.IsAbs(v) {
-		if abs, err := filepath.Abs(v); err == nil {
-			return filepath.Clean(abs)
-		}
-	}
-	return filepath.Clean(v)
-}
-
-// CcmorphHomeSpelling is the raw trimmed $CCMORPH_HOME without lexical cleaning,
-// matching ProfileRootSpelling and StateDirSpelling so a `..` after a symlink
-// reaches physical leaf resolution intact.
-func CcmorphHomeSpelling() string {
-	return strings.TrimSpace(os.Getenv("CCMORPH_HOME"))
+	return Resolve(v)
 }
 
 // StateDir is the derived-state root, where usage rows, receipts, prices and
@@ -155,14 +144,16 @@ func InstallerSpelling(rel string) string {
 
 // ProfileRootSpelling is the profile/state root as install.sh spells it:
 // $CCMORPH_STATE_DIR, else $CCMORPH_HOME/config, else
-// "${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph", never lexically cleaned so a
-// `..` after a symlink reaches physical leaf resolution intact.
+// "${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph". CCMORPH_HOME comes from
+// CcmorphHome, the one resolver every subroot uses; the legacy overrides keep
+// their raw spelling so a `..` after a symlink reaches physical leaf
+// resolution intact (#731).
 func ProfileRootSpelling() string {
 	if v := os.Getenv("CCMORPH_STATE_DIR"); v != "" {
 		return v
 	}
-	if h := CcmorphHomeSpelling(); h != "" {
-		return h + "/config"
+	if h := CcmorphHome(); h != "" {
+		return filepath.Join(h, "config")
 	}
 	if root := os.Getenv("XDG_CONFIG_HOME"); root != "" {
 		return root + "/ccmorph"
@@ -171,12 +162,13 @@ func ProfileRootSpelling() string {
 }
 
 // StateDirSpelling is the usage-receipts root as install.sh spells it:
-// $CCMORPH_HOME/state, else "${XDG_STATE_HOME:-$HOME/.local/state}/ccmorph",
-// never lexically cleaned so trailing slashes and `symlink/..` segments reach
-// physical leaf resolution.
+// $CCMORPH_HOME/state, else "${XDG_STATE_HOME:-$HOME/.local/state}/ccmorph".
+// CCMORPH_HOME comes from CcmorphHome, the one resolver every subroot uses;
+// the legacy fallback stays raw so trailing slashes and `symlink/..` segments
+// reach physical leaf resolution.
 func StateDirSpelling() string {
-	if h := CcmorphHomeSpelling(); h != "" {
-		return h + "/state"
+	if h := CcmorphHome(); h != "" {
+		return filepath.Join(h, "state")
 	}
 	if root := os.Getenv("XDG_STATE_HOME"); root != "" {
 		return root + "/ccmorph"
@@ -284,20 +276,80 @@ func SameInode(a, b string) bool {
 	return err == nil && os.SameFile(ia, ib)
 }
 
-// Resolve is p with every symlink along it evaluated — Path.resolve() with a
-// missing tail kept: a path EvalSymlinks cannot follow (nothing is named, or
-// a link loops) resolves to its absolute form instead, and an empty p stays
-// empty, the callers' marker for an unset path.
+// Resolve is p resolved the way the OS walks it — Path.resolve() with a
+// missing tail kept: relative paths anchor at the current working directory,
+// every existing symlink prefix is evaluated before any later `..`, and only
+// then is a nonexistent tail applied lexically. Thus symlink/../box names the
+// directory the OS opens even when box does not exist yet. A path no prefix of
+// which can be followed (for example a link loop) resolves to its cleaned
+// absolute form instead, and an empty p stays empty, the callers' marker for an
+// unset path.
 func Resolve(p string) string {
 	if p == "" {
 		return ""
 	}
-	if r, err := filepath.EvalSymlinks(p); err == nil {
-		return r
+	raw := p
+	if !filepath.IsAbs(raw) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return p
+		}
+		raw = cwd + string(filepath.Separator) + raw
 	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return p
+	queue := strings.Split(raw, string(filepath.Separator))
+	resolved := make([]string, 0, len(queue))
+	hops := 0
+	for len(queue) > 0 {
+		comp := queue[0]
+		queue = queue[1:]
+		switch comp {
+		case "", ".":
+			continue
+		case "..":
+			if len(resolved) > 0 {
+				resolved = resolved[:len(resolved)-1]
+			}
+			continue
+		}
+		candidate := string(filepath.Separator) + strings.Join(append(append([]string(nil), resolved...), comp), string(filepath.Separator))
+		fi, err := os.Lstat(candidate)
+		if err != nil {
+			// Nothing here can be followed: the rest of the path is a missing
+			// tail, applied lexically to the resolved prefix.
+			return joinResolvedTail(resolved, append([]string{comp}, queue...))
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > 255 {
+				return filepath.Clean(raw)
+			}
+			target, err := os.Readlink(candidate)
+			if err != nil {
+				return filepath.Clean(raw)
+			}
+			if filepath.IsAbs(target) {
+				resolved = resolved[:0]
+			}
+			queue = append(strings.Split(target, string(filepath.Separator)), queue...)
+			continue
+		}
+		resolved = append(resolved, comp)
 	}
-	return abs
+	return string(filepath.Separator) + strings.Join(resolved, string(filepath.Separator))
+}
+
+func joinResolvedTail(resolved, tail []string) string {
+	stack := append([]string(nil), resolved...)
+	for _, comp := range tail {
+		switch comp {
+		case "", ".":
+		case "..":
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		default:
+			stack = append(stack, comp)
+		}
+	}
+	return string(filepath.Separator) + strings.Join(stack, string(filepath.Separator))
 }

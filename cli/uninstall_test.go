@@ -18,7 +18,10 @@ type uninstallFixture struct {
 
 func newUninstallFixture(t *testing.T) *uninstallFixture {
 	t.Helper()
-	base := t.TempDir()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	f := &uninstallFixture{
 		base: base, home: filepath.Join(base, "home"),
 		config: filepath.Join(base, "home", ".config", "ccmorph"),
@@ -28,6 +31,7 @@ func newUninstallFixture(t *testing.T) *uninstallFixture {
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("XDG_STATE_HOME", "")
 	t.Setenv("CCMORPH_STATE_DIR", "")
+	t.Setenv("CCMORPH_HOME", "")
 	t.Setenv("CCMORPH_LIB_DIR", "")
 	t.Setenv("SHELL", "/bin/zsh")
 	t.Setenv("ZDOTDIR", "")
@@ -541,6 +545,32 @@ func TestInstallMainUninstallRouting(t *testing.T) {
 			t.Fatalf("Windows refusal = %d, out %q, err %q", code, out, errOut)
 		}
 	})
+}
+
+func TestUninstallCcmorphHomeReportNamesResolvedRoots(t *testing.T) {
+	f := newUninstallFixture(t)
+	f.addCore(t)
+	physical := filepath.Join(f.base, "physical", "target")
+	if err := os.MkdirAll(filepath.Join(physical, "child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(f.base, "lex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(physical, "child"), filepath.Join(f.base, "lex", "link")); err != nil {
+		t.Fatal(err)
+	}
+	profileRoot := filepath.Join(physical, "box", "config")
+	stateRoot := filepath.Join(physical, "box", "state")
+	writeInstallFile(t, filepath.Join(profileRoot, "work.conf"), "type=sub\n", 0o600)
+	writeInstallFile(t, filepath.Join(stateRoot, "usage", "receipts", "row"), "x\n", 0o644)
+	t.Setenv("CCMORPH_HOME", f.base+"/lex/link/../box")
+
+	out := uninstallRun(t, "--uninstall", "--os", "Linux")
+	uninstallRequireLine(t, out, "  "+profileRoot+"  (1 profiles, their credentials and session history)")
+	uninstallRequireLine(t, out, "  "+stateRoot+"  (usage receipts)")
+	uninstallRequireLine(t, out, "  rm -rf "+uninstallQuotedOperands(profileRoot, f.config, stateRoot))
+	uninstallRejectContains(t, out, f.base+"/lex/box")
 }
 
 func TestUninstallOverridePreservesSymlinkDotDotAndTrailingSlashes(t *testing.T) {

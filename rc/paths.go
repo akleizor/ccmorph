@@ -225,8 +225,9 @@ type StatePaths struct {
 
 // StateRootFromEnv resolves the RC state root with precedence
 // CCMORPH_STATE_DIR, CCMORPH_HOME/config, XDG_CONFIG_HOME/ccmorph,
-// HOME/.config/ccmorph (then the passwd home), keeping ".." for the filesystem
-// to resolve after symlinks.
+// HOME/.config/ccmorph (then the passwd home). CCMORPH_HOME goes through
+// paths.Resolve, the same resolver every other CCMORPH_HOME subroot uses; the
+// legacy overrides keep ".." for the filesystem to resolve after symlinks.
 func StateRootFromEnv(getenv func(string) string) (string, error) {
 	if getenv == nil {
 		getenv = os.Getenv
@@ -235,7 +236,7 @@ func StateRootFromEnv(getenv func(string) string) (string, error) {
 		return cleanLogical(v), nil
 	}
 	if h := strings.TrimSpace(getenv("CCMORPH_HOME")); h != "" {
-		return newLogicalPath(h).join("config").String(), nil
+		return filepath.Join(paths.Resolve(h), "config"), nil
 	}
 	if xdg := getenv("XDG_CONFIG_HOME"); xdg != "" {
 		return newLogicalPath(xdg).join("ccmorph").String(), nil

@@ -102,6 +102,21 @@ def test_profile_names_come_from_ccmorph_home(home, tmp_path):
     assert offered({**home, "CCMORPH_HOME": str(custom)}, "ccmorph run ") == ["corp"]
 
 
+def test_profile_names_follow_symlink_before_dotdot_in_ccmorph_home(home, tmp_path):
+    base = tmp_path.resolve()
+    physical = base / "physical" / "target"
+    (physical / "child").mkdir(parents=True)
+    (base / "lex").mkdir()
+    (base / "lex" / "link").symlink_to(physical / "child", target_is_directory=True)
+    (physical / "box" / "config").mkdir(parents=True)
+    (physical / "box" / "config" / "os-only.conf").write_text("type=token\n")
+    lexical = base / "lex" / "box" / "config"
+    lexical.mkdir(parents=True)
+    (lexical / "lex-only.conf").write_text("type=token\n")
+    spelling = str(base / "lex" / "link" / ".." / "box")
+    assert offered({**home, "CCMORPH_HOME": spelling}, "ccmorph run ") == ["os-only"]
+
+
 def test_compinit_binds_the_function_to_the_ccmorph_command(home):
     # The real consumer is `compinit`, which scans fpath and binds a file whose
     # first line is `#compdef ccmorph`. -D writes no compdump; HOME is the

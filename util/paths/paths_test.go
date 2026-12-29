@@ -48,7 +48,10 @@ func TestStateDir(t *testing.T) { // where usage rows live: the XDG state root, 
 }
 
 func TestCcmorphHomeRedirectsAllThreeRoots(t *testing.T) {
-	base := t.TempDir()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", "/readonly/home")
 	t.Setenv("XDG_CONFIG_HOME", "/readonly/home/.config")
 	t.Setenv("XDG_STATE_HOME", "/readonly/home/.local/state")
@@ -221,6 +224,127 @@ func TestResolve(t *testing.T) { // #520: symlinks followed, a missing tail kept
 	}
 	if got := Resolve(""); got != "" {
 		t.Errorf("an unset path: %q, want empty", got)
+	}
+}
+
+func TestResolveFollowsExistingSymlinkBeforeDotDotAndCleansOnlyMissingTail(t *testing.T) {
+	// The contract GH-2255 pins: the OS walks a symlink before a later `..`,
+	// so `lex/link/../box` names physical/target/box even while its tail is
+	// missing. Lexical cleaning would silently name lex/box instead.
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	physical := filepath.Join(base, "physical", "target")
+	if err := os.MkdirAll(filepath.Join(physical, "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "lex"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(physical, "child"), filepath.Join(base, "lex", "link")); err != nil {
+		t.Fatal(err)
+	}
+	spelling := base + "/lex/link/../box"
+
+	if got, want := Resolve(spelling), filepath.Join(physical, "box"); got != want {
+		t.Errorf("symlink then .. with missing box: %s, want %s", got, want)
+	} else if _, err := os.Stat(filepath.Join(base, "lex", "box")); !os.IsNotExist(err) {
+		t.Errorf("lexical lex/box unexpectedly exists: %v", err)
+	}
+
+	// Existing target and a nonexistent tail must agree on the same physical
+	// box, including a `..` inside the missing tail itself.
+	if err := os.MkdirAll(filepath.Join(physical, "box", "config"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := Resolve(spelling), filepath.Join(physical, "box"); got != want {
+		t.Errorf("symlink then .. with existing box: %s, want %s", got, want)
+	}
+	if got, want := Resolve(spelling+"/state/usage"), filepath.Join(physical, "box", "state", "usage"); got != want {
+		t.Errorf("missing state/usage tail: %s, want %s", got, want)
+	}
+	if got, want := Resolve(spelling+"/state/a/../b/"), filepath.Join(physical, "box", "state", "b"); got != want {
+		t.Errorf("missing tail with internal .. and trailing slash: %s, want %s", got, want)
+	}
+
+	// A relative spelling anchors at the cwd, but still follows the symlink
+	// before the `..`.
+	t.Chdir(base)
+	if got, want := Resolve("lex/link/../box"), filepath.Join(physical, "box"); got != want {
+		t.Errorf("relative symlink then ..: %s, want %s", got, want)
+	}
+	fresh := filepath.Join(physical, "fresh", "state")
+	if got, want := Resolve("lex/link/../fresh/state"), fresh; got != want {
+		t.Errorf("relative fresh nonexistent root: %s, want %s", got, want)
+	}
+
+	// Trailing slash and `.` on an existing symlink-plus-dotdot also resolve
+	// physically, not lexically.
+	if got, want := Resolve(base+"/lex/link/.././"), physical; got != want {
+		t.Errorf("symlink then .. with trailing /.: %s, want %s", got, want)
+	}
+}
+
+func TestResolveLoopFallsBackToCleanedAbsolutePath(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop := filepath.Join(base, "loop")
+	if err := os.Symlink(loop, loop); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := Resolve(loop+"/tail/../end"), filepath.Join(base, "loop", "end"); got != want {
+		t.Errorf("looping symlink fallback: %s, want the cleaned absolute path %s", got, want)
+	}
+}
+
+func TestCcmorphHomeResolvesSymlinkBeforeDotDotForAllRoots(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	physical := filepath.Join(base, "physical", "target")
+	if err := os.MkdirAll(filepath.Join(physical, "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "lex"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(physical, "child"), filepath.Join(base, "lex", "link")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CCMORPH_STATE_DIR", "")
+	t.Setenv("HOME", "/readonly/home")
+	t.Setenv("XDG_CONFIG_HOME", "/readonly/home/.config")
+	t.Setenv("XDG_STATE_HOME", "/readonly/home/.local/state")
+	t.Setenv("CCMORPH_HOME", base+"/lex/link/../box")
+
+	wantHome := filepath.Join(physical, "box")
+	if got := CcmorphHome(); got != wantHome {
+		t.Errorf("CcmorphHome = %q, want %q", got, wantHome)
+	}
+	for _, tc := range []struct{ name, got, want string }{
+		{"ProfileRoot", ProfileRoot(), filepath.Join(wantHome, "config")},
+		{"ProfileRootSpelling", ProfileRootSpelling(), filepath.Join(wantHome, "config")},
+		{"StateDir", StateDir(), filepath.Join(wantHome, "state")},
+		{"StateDirSpelling", StateDirSpelling(), filepath.Join(wantHome, "state")},
+		{"ClaudeHome", ClaudeHome(), filepath.Join(wantHome, "claude")},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s = %q, want %q", tc.name, tc.got, tc.want)
+		}
+	}
+
+	// The same spelling relative to the cwd resolves to the same root.
+	t.Chdir(base)
+	t.Setenv("CCMORPH_HOME", "lex/link/../box")
+	if got := CcmorphHome(); got != wantHome {
+		t.Errorf("relative CcmorphHome = %q, want %q", got, wantHome)
+	}
+	if got := StateDirSpelling(); got != filepath.Join(wantHome, "state") {
+		t.Errorf("relative StateDirSpelling = %q, want %q", got, filepath.Join(wantHome, "state"))
 	}
 }
 

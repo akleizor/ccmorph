@@ -15,10 +15,11 @@ import (
 
 // extractHomeFlag peels a leading `--home <dir>` or `--home=<dir>` option off
 // args (before the verb, never touching arguments after a verb or `--`),
-// exports CCMORPH_HOME as an absolute path, and clears CCMORPH_STATE_DIR so the
-// explicit flag wins over an inherited profile-root override. When no flag is
-// given, a relative CCMORPH_HOME already in the environment is normalized to an
-// absolute path so child processes stay anchored if they change directory.
+// exports CCMORPH_HOME through paths.Resolve, and clears CCMORPH_STATE_DIR so
+// the explicit flag wins over an inherited profile-root override. When no flag
+// is given, CCMORPH_HOME already in the environment is resolved the same way,
+// once, so relative paths anchor at the current directory and child processes
+// inherit the directory the OS named.
 func extractHomeFlag(args []string, errw io.Writer) ([]string, bool) {
 	if len(args) > 0 {
 		if args[0] == "--home" {
@@ -26,38 +27,27 @@ func extractHomeFlag(args []string, errw io.Writer) ([]string, bool) {
 				fmt.Fprintln(errw, "ccmorph: --home requires a directory path")
 				return nil, false
 			}
-			home := strings.TrimSpace(args[1])
-			if !filepath.IsAbs(home) {
-				if abs, err := filepath.Abs(home); err == nil {
-					home = abs
-				}
-			}
-			os.Setenv("CCMORPH_HOME", filepath.Clean(home))
-			os.Unsetenv("CCMORPH_STATE_DIR")
+			exportHomeFlag(args[1])
 			return args[2:], true
 		}
 		if raw, ok := strings.CutPrefix(args[0], "--home="); ok {
-			home := strings.TrimSpace(raw)
-			if home == "" {
+			if strings.TrimSpace(raw) == "" {
 				fmt.Fprintln(errw, "ccmorph: --home requires a directory path")
 				return nil, false
 			}
-			if !filepath.IsAbs(home) {
-				if abs, err := filepath.Abs(home); err == nil {
-					home = abs
-				}
-			}
-			os.Setenv("CCMORPH_HOME", filepath.Clean(home))
-			os.Unsetenv("CCMORPH_STATE_DIR")
+			exportHomeFlag(raw)
 			return args[1:], true
 		}
 	}
-	if raw := strings.TrimSpace(os.Getenv("CCMORPH_HOME")); raw != "" && !filepath.IsAbs(raw) {
-		if abs, err := filepath.Abs(raw); err == nil {
-			os.Setenv("CCMORPH_HOME", filepath.Clean(abs))
-		}
+	if raw := strings.TrimSpace(os.Getenv("CCMORPH_HOME")); raw != "" {
+		os.Setenv("CCMORPH_HOME", paths.Resolve(raw))
 	}
 	return args, true
+}
+
+func exportHomeFlag(raw string) {
+	os.Setenv("CCMORPH_HOME", paths.Resolve(strings.TrimSpace(raw)))
+	os.Unsetenv("CCMORPH_STATE_DIR")
 }
 
 // Entry is the `ccmorph` command: the core run under that name (bin/ccmorph is

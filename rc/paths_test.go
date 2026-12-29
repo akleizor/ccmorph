@@ -413,6 +413,44 @@ func TestPathsOverrideDotDotFollowsSymlink(t *testing.T) {
 	}
 }
 
+func TestPathsCcmorphHomeDotDotFollowsSymlink(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	physical := filepath.Join(base, "physical", "target")
+	if err := os.MkdirAll(filepath.Join(physical, "child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "lex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "lex", "link")
+	if err := os.Symlink(filepath.Join(physical, "child"), link); err != nil {
+		t.Fatalf("symlink link: %v", err)
+	}
+	spelling := base + "/lex/link/../box"
+	wantRoot := filepath.Join(physical, "box", "config")
+	state, err := ResolveState(mapGetenv(map[string]string{
+		"CCMORPH_HOME": spelling,
+		"HOME":         "/readonly/home",
+	}))
+	if err != nil {
+		t.Fatalf("ResolveState: %v", err)
+	}
+	assertStatePaths(t, state, wantRoot)
+	if err := os.MkdirAll(state.Bridge, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", state.Bridge, err)
+	}
+	realBridge := filepath.Join(physical, "box", "config", "profiles", ".rc-bridge")
+	if fi, err := os.Stat(realBridge); err != nil || !fi.IsDir() {
+		t.Errorf("filesystem bridge %s: fi=%v err=%v", realBridge, fi, err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "lex", "box")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("lexically cleaned path exists (err=%v); dotdot was collapsed", err)
+	}
+}
+
 func TestPathsSymlinkLoop(t *testing.T) {
 	t.Run("self loop", func(t *testing.T) {
 		dir := t.TempDir()
