@@ -1148,6 +1148,116 @@ func TestProxyCloseBoundsHungHandler(t *testing.T) {
 	}, nil)
 }
 
+func TestProxyCloseJoinsTargetReleaseAudit23(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		tunnel, hung bool
+	}{
+		{name: "main HTTP"},
+		{name: "CONNECT", tunnel: true},
+		{name: "hung release", hung: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, "data: started\n\n")
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}))
+			defer upstream.Close()
+			base, err := url.Parse(upstream.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ca, err := LoadCA(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			unblock := make(chan struct{})
+			started, released := make(chan struct{}), make(chan struct{})
+			p, err := Start(ca, Options{
+				Dir: t.TempDir(), Origin: base, Logf: t.Logf,
+				Resolve: func(Pick) (Target, error) {
+					return Target{Base: base, Release: func() {
+						close(started)
+						if tc.hung {
+							<-unblock
+						} else {
+							time.Sleep(250 * time.Millisecond)
+						}
+						close(released)
+					}}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.shutdownTimeout = 100 * time.Millisecond
+			if tc.hung {
+				p.releaseJoinTimeout = 100 * time.Millisecond
+			}
+			defer p.Close()
+			defer close(unblock)
+
+			proxyURL := &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", itoa(p.Port()))}
+			transport := &http.Transport{}
+			defer transport.CloseIdleConnections()
+			endpoint := proxyURL.String()
+			if tc.tunnel {
+				roots := x509.NewCertPool()
+				roots.AppendCertsFromPEM(ca.PEM)
+				transport.TLSClientConfig = &tls.Config{RootCAs: roots}
+				transport.Proxy = http.ProxyURL(proxyURL)
+				endpoint = "https://" + anthropicHost
+			}
+			client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+			prompt := stagePick(t, p.Dir, "s1", "keep streaming", Pick{Word: "gw", Strict: true})
+			req, err := http.NewRequest(http.MethodPost, endpoint+"/v1/messages", strings.NewReader(
+				`{"model":"test","messages":[{"role":"user","content":`+quote(prompt)+`}]} `))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set(AgentHeader, "a1")
+			req.Header.Set(SessionHeader, "s1")
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("stream status = %s", resp.Status)
+			}
+
+			closed := make(chan bool, 1)
+			go func() {
+				p.Close()
+				select {
+				case <-released:
+					closed <- true
+				default:
+					closed <- false
+				}
+			}()
+			if _, err := io.Copy(io.Discard, resp.Body); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("active stream was not force-closed: %v", err)
+			}
+			select {
+			case finished := <-closed:
+				if finished == tc.hung {
+					t.Errorf("release completed when Close returned = %t, want %t", finished, !tc.hung)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("Close did not honor the release-join budget")
+			}
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("forward did not call target.Release")
+			}
+		})
+	}
+}
+
 func hungProxyServer(t *testing.T) (*http.Server, net.Listener, <-chan struct{}, *http.Response) {
 	t.Helper()
 	release := make(chan struct{})

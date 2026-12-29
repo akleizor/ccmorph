@@ -97,7 +97,7 @@ unexpected-EOF replay, so `0` when it re-sent nothing **[test]**.
 `usage` carries whitelisted numeric buckets only — `input_tokens`,
 `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, the nested
 `cache_creation` split, and the gateway's own billed `cost` when it reports one as a
-number `>= 0` below the shim's `COST_LIMIT` (the largest amount a float still holds to
+number `>= 0` below the shim's `costLimit` (the largest amount a float still holds to
 the cent, `2 ** 53 / 100`). `cost` is that billed amount and nothing else: no conversion
 and no list price ever enters it. When the upstream bills outside the response (a provider reached directly, such as
 DeepSeek's own API) the shim writes its computed amount as `estimated_cost` instead, in the
@@ -144,8 +144,9 @@ resolution, and `response_model` is the ID reported to the client.
 that profile's map into its native or translator shim. `/v1/messages` and
 `/v1/messages/count_tokens` apply one exact lookup before preparing or sending the
 model, and its key is the **wire** model ID: the id with the `[1m]` window marker
-stripped, which is what the gateway is asked for — the shell strips that marker before
-it hands the adapter a model to prepare, and a native client's `claude-sonnet-5-5[1m]`
+stripped, which is what the gateway is asked for. In `cli/ops/adapter_start.go`,
+`spawnAdapterProcess` strips the marker with `modelid.TrimWindowMarker` before
+passing the model to the adapter. A native client's `claude-sonnet-5-5[1m]`
 picker row reaches the wire as `claude-sonnet-5-5` because Claude Code normalizes it,
 so the launch, preparation and the request all resolve one key. The marker is
 ccmorph's own tag, never part of a model id, so a key carrying it names nothing:
@@ -232,7 +233,7 @@ exports its `estimated_cost` (`costSource: estimate`); a turn with neither expor
 differing from the requested one past one trailing `[1m]` either side — groups under the
 served model, and every recorded identity stays in the row's `ccmorph` metadata **[test]**.
 A damaged price — in `cost` or `estimated_cost`, with no good one beside it (a good estimate beside a damaged `cost` is used, as quota uses it) — a number no writer could have stored
-(too large for a float, at or above the shim's own `COST_LIMIT`, negative, or not a
+(too large for a float, at or above the shim's own `costLimit`, negative, or not a
 number at all), counts `unpriced` and exports nothing — never a corrupt number, never
 fatal **[test]** — while a malformed receipt (another schema, an impossible
 token count, a profile that is not a name) fails the whole export before it replaces

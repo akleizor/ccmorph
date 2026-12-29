@@ -267,10 +267,17 @@ func TestRuntimeNoPackageInit(t *testing.T) {
 	}
 }
 
-func parseArchLint(t *testing.T, src string) (components map[string]string, deps map[string][]string) {
+func parseArchLint(t *testing.T, src string) (map[string]string, map[string][]string) {
+	t.Helper()
+	components, deps, _ := parseArchLintWithPolicy(t, src)
+	return components, deps
+}
+
+func parseArchLintWithPolicy(t *testing.T, src string) (components map[string]string, deps, policy map[string][]string) {
 	t.Helper()
 	components = map[string]string{}
 	deps = map[string][]string{}
+	policy = map[string][]string{}
 	section, cur := "", ""
 	for _, raw := range strings.Split(src, "\n") {
 		line := strings.TrimRight(raw, " \t\r")
@@ -279,14 +286,20 @@ func parseArchLint(t *testing.T, src string) (components map[string]string, deps
 			continue
 		}
 		if !strings.HasPrefix(line, " ") {
-			switch {
-			case strings.HasPrefix(line, "components:"):
-				section, cur = "components", ""
-			case strings.HasPrefix(line, "deps:"):
-				section, cur = "deps", ""
-			default:
-				section, cur = "", ""
+			section, cur = "", ""
+			key, _, _ := strings.Cut(line, ":")
+			switch key {
+			case "components", "deps":
+				section = key
+			case "allow", "exclude", "excludeFiles":
+				section = key
+				policy[key] = append(policy[key], line)
 			}
+			continue
+		}
+		switch section {
+		case "allow", "exclude", "excludeFiles":
+			policy[section] = append(policy[section], line)
 			continue
 		}
 		if section == "components" {
@@ -337,10 +350,14 @@ func parseArchLint(t *testing.T, src string) (components map[string]string, deps
 					}
 				}
 				deps[cur] = list
+			case strings.HasPrefix(line, "    canUse:"):
+				policy["vendor grants"] = append(policy["vendor grants"], cur+": "+trimmed)
+			default:
+				t.Errorf("unexpected deps entry: %q", line)
 			}
 		}
 	}
-	return components, deps
+	return components, deps, policy
 }
 
 func TestRuntimeBoundariesConfig(t *testing.T) {
@@ -349,7 +366,7 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 		t.Fatalf("read .go-arch-lint.yml: %v", err)
 	}
 	src := string(raw)
-	components, deps := parseArchLint(t, src)
+	components, deps, policy := parseArchLintWithPolicy(t, src)
 
 	wantComponents := map[string]string{
 		"leaf":           "ordjson util/paths util/modelid util/modelsdev util/proc util/argparse util/wire util/budget",
@@ -426,14 +443,15 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 			}
 		}
 	}
-	if strings.Count(src, "excludeFiles") != 1 {
-		t.Errorf("excludeFiles count = %d, want exactly one global exclusion", strings.Count(src, "excludeFiles"))
-	}
-	if !strings.Contains(src, "excludeFiles:\n  - '^.*_test\\.go$'") {
-		t.Error("global test-file exclusion was changed; .go-arch-lint.yml exclusions must not be relaxed")
-	}
-	if !strings.Contains(src, "allow:\n  depOnAnyVendor: false") {
-		t.Error("allow.depOnAnyVendor must stay false so vendor imports remain explicitly granted")
+	for field, want := range map[string][]string{
+		"allow":         {"allow:", "  depOnAnyVendor: false"},
+		"exclude":       {"exclude:", "  - .claude"},
+		"excludeFiles":  {"excludeFiles:", `  - '^.*_test\.go$'`},
+		"vendor grants": {"netroute: canUse: [httpproxy]"}, // v3 spells the vendor grant canUse.
+	} {
+		if got := policy[field]; !slices.Equal(got, want) {
+			t.Errorf("%s = %q, want %q", field, got, want)
+		}
 	}
 }
 

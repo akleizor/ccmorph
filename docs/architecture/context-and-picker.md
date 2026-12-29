@@ -367,8 +367,9 @@ therefore needs the explicit suffixed id *and* an allowlist that does not shadow
 Dropping a mapping costs one thing beyond the tier's meaning: a bare-alias launch
 (`--model opus`) is refused outright with nothing to resolve. That refusal covers
 non-Anthropic `apikey` routes, which take the adapter path regardless of how the
-endpoint is reached — but **not** `type=provider` profiles, which set `_is_provider`
-without `needs_adapter` and proceed to the bridge. Where a launch does proceed, an
+endpoint is reached. `readLaunchRoute` in `cli/run.go` classifies `type=provider`
+profiles as bridge routes (`isProvider = true`, `needsAdapter = false`), so they
+skip this adapter-only refusal. Where a launch does proceed, an
 unresolvable alias leaves no exact model to size `autoCompactWindow` from; a saved budget
 or a computable route ceiling still applies, but a profile offering neither falls back to
 the unprobed 200,000 default. Explicit-id launches are unaffected throughout.
@@ -457,16 +458,18 @@ and fixed in v1.15.3:
   lib-dir spellings are checked, since a pre-1.8 profile may hold either **[test]**.
 
 One finding was deliberately **not** fixed, recorded so it is not rediscovered as new:
-`set_allowed` replaces `availableModels` wholesale, and for routed profiles that is
-declared — the table above gives gateway's list as tier aliases plus the projected
-served ids, withdrawal semantics are stated at `ProjectPicker`, and
-`test_projection_never_drops_the_profiles_own_model` pins what survives — and the
-launch's own `--model` survives with it when the shim serves it, because a hop
-relaunches on a `model_map` alias the endpoint never lists and dropping it silently
-remapped the session onto Claude Code's own catalogue: a map key is kept, and stays kept
-past the family-alias rule above, which would otherwise shadow the explicit row — an
-unmapped id is not, pinned by `test_relay_relaunch_keeps_a_mapped_alias_allowed`
-**[test]**. The real gap
+in `cli/ops/picker.go`, `editPickerLayer` replaces `availableModels` on a fresh
+projection with the list built by `freshPickerAllowlist`. For routed profiles this is
+by design: the table above gives gateway's list as tier aliases plus the projected
+served ids, and `ProjectPicker` documents withdrawal. The rebuilt list also keeps
+eligible Claude entries and the profile's configured and stored models, as pinned by
+`test_projection_never_drops_the_profiles_own_model`. A hop can relaunch with a
+`--model` alias the endpoint never lists. The launch id is retained when its bare id
+maps to a non-excluded target and the launch id itself is not excluded, even if a
+family alias would otherwise shadow it. An unmapped launch id gets no such exception;
+`test_relay_relaunch_keeps_a_mapped_alias_allowed` pins the distinction **[test]**.
+Without a fresh listing, the cached projection path keeps the current non-excluded
+entries and adds an eligible mapped launch id rather than rebuilding the list. The real gap
 is that the *hand-curated* regime this document names is not enforced in code: `qwen`
 declares `base_url`+`api_key`, so it sits inside the destructive path, protected today
 only by coincidence (its endpoint serves no above-trigger probed model, and its one

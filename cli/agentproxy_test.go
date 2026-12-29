@@ -2,6 +2,11 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -258,6 +263,99 @@ func TestSessionExitReleasesAdapterWithPendingIdleTimer(t *testing.T) {
 	pending.fn()
 	if _, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1"}); len(clk.arms) != before || err == nil {
 		t.Fatalf("stale idle callback changed stopped hop: arms %d->%d err=%v", before, len(clk.arms), err)
+	}
+}
+
+func TestAgentHopStopJoinsActiveTargetReleaseAudit23(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: started\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+	base, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "gw.conf"), []byte("type=apikey\nbase_url="+upstream.URL+"\napi_key=k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idleArmed, released := make(chan struct{}), make(chan struct{})
+	h := &agentHop{}
+	resolve := h.targetResolver((&launcher{dir: state}).runtimeEnv(), gatewayd.TargetCacheConfig{
+		Gateway: func(_ context.Context, target agentproxy.Target, _ agentproxy.Pick) (agentproxy.Target, func() bool, error) {
+			target.Base = base
+			return target, func() bool { return false }, nil
+		},
+		AfterFunc: func(time.Duration, func()) *time.Timer {
+			close(idleArmed)
+			return nil
+		},
+	})
+	ca, err := agentproxy.LoadCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := agentproxy.Start(ca, agentproxy.Options{Dir: t.TempDir(), Origin: base, Logf: t.Logf,
+		Resolve: func(pick agentproxy.Pick) (agentproxy.Target, error) {
+			target, err := resolve(pick)
+			if err == nil {
+				release := target.Release
+				target.Release = func() {
+					time.Sleep(250 * time.Millisecond)
+					release()
+					close(released)
+				}
+			}
+			return target, err
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.p = p
+	defer h.stop()
+
+	marker := agentproxy.NewPinMarker()
+	if err := agentproxy.LeaveMarkedPick(p.Dir, "s1", marker, agentproxy.Pick{Word: "gw", Model: "m1"}); err != nil {
+		t.Fatal(err)
+	}
+	prompt, err := json.Marshal(agentproxy.AppendPinMarker("keep streaming", marker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+strconv.Itoa(p.Port())+"/v1/messages",
+		strings.NewReader(`{"model":"m1","messages":[{"role":"user","content":`+string(prompt)+`}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(agentproxy.AgentHeader, "a1")
+	req.Header.Set(agentproxy.SessionHeader, "s1")
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || h.targets.InFlight() != 1 {
+		t.Fatalf("expected one active borrower, status = %s, borrowers = %d", resp.Status, h.targets.InFlight())
+	}
+
+	h.stop()
+	select {
+	case <-released:
+	default:
+		t.Fatal("hop stopped before the active borrower released its target")
+	}
+	select {
+	case <-idleArmed:
+	default:
+		t.Fatal("cache closed before the borrower returned its target")
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("active stream was not force-closed: %v", err)
 	}
 }
 

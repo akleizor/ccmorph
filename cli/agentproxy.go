@@ -437,9 +437,14 @@ func (h *agentHop) stop() {
 	if cancel != nil {
 		cancel()
 	}
-	targets.Close()
+	if targets != nil {
+		targets.Cancel()
+	}
 	if p != nil {
 		p.Close()
+	}
+	if targets != nil {
+		targets.Close()
 	}
 	h.watchWG.Wait()
 	if h.run != "" {

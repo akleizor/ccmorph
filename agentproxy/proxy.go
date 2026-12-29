@@ -78,17 +78,19 @@ type Proxy struct {
 	Dir  string
 	opts Options
 
-	serveLog        func(string, ...any)
-	ca              *CA
-	leafMu          sync.Mutex
-	leaf            *tls.Certificate
-	ln              net.Listener
-	srv             *http.Server
-	rp              *httputil.ReverseProxy
-	budget          *BudgetGate
-	warmDone        <-chan struct{}
-	tunnels         tunnelTracker
-	shutdownTimeout time.Duration
+	serveLog           func(string, ...any)
+	ca                 *CA
+	leafMu             sync.Mutex
+	leaf               *tls.Certificate
+	ln                 net.Listener
+	srv                *http.Server
+	rp                 *httputil.ReverseProxy
+	budget             *BudgetGate
+	warmDone           <-chan struct{}
+	tunnels            tunnelTracker
+	shutdownTimeout    time.Duration
+	releaseJoinTimeout time.Duration
+	active             sync.WaitGroup
 }
 
 // firstParty is where a decrypted api.anthropic.com request goes; a test
@@ -168,10 +170,13 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 	if budget == nil && (o.Profile != "" || o.ConfDir != "" || o.Edge != nil) {
 		budget = NewBudgetGate(o.ConfDir)
 	}
-	p := &Proxy{Dir: o.Dir, opts: o, serveLog: serveLog, ca: ca, leaf: leaf, ln: ln, budget: budget, shutdownTimeout: proxyShutdownTimeout}
+	p := &Proxy{
+		Dir: o.Dir, opts: o, serveLog: serveLog, ca: ca, leaf: leaf, ln: ln, budget: budget,
+		shutdownTimeout: proxyShutdownTimeout, releaseJoinTimeout: proxyReleaseJoinTimeout,
+	}
 	p.rp = p.reverseProxy()
 	p.srv = &http.Server{Handler: p, ReadHeaderTimeout: 30 * time.Second}
-	go serveProxyHTTP(p.srv, ln, serveLog)
+	p.tunnels.serving.Go(func() { serveProxyHTTP(p.srv, ln, serveLog) })
 	if o.Budget == nil && p.budget != nil && o.Profile != "" {
 		p.warmDone = p.budget.Warm(o.Profile)
 	}
@@ -191,7 +196,10 @@ func serveProxyHTTP(srv *http.Server, ln net.Listener, logf func(string, ...any)
 	}
 }
 
-const proxyShutdownTimeout = 2 * time.Second
+const (
+	proxyShutdownTimeout    = 2 * time.Second
+	proxyReleaseJoinTimeout = 15 * time.Second
+)
 
 func shutdownProxyHTTP(ctx context.Context, srv *http.Server) {
 	if err := srv.Shutdown(ctx); err != nil {
@@ -336,6 +344,19 @@ func (p *Proxy) shutdown() {
 	shutdownProxyHTTP(ctx, p.srv)
 	_ = p.ln.Close()
 	shuttingDown.Wait()
+	p.tunnels.serving.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		p.active.Wait()
+		close(done)
+	}()
+	joinCtx, cancelJoin := context.WithTimeout(context.Background(), p.releaseJoinTimeout)
+	defer cancelJoin()
+	select {
+	case <-done:
+	case <-joinCtx.Done():
+	}
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -374,6 +395,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // else where it was going. At the edge every inference request is decided by
 // its switch words instead (edge.go).
 func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u, origin, reqURL *url.URL) {
+	p.tunnels.mu.Lock()
+	// A handler may enter after Server.Close returns. Seal admission before Wait.
+	if p.tunnels.closed {
+		p.tunnels.mu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	p.active.Add(1)
+	p.tunnels.mu.Unlock()
+	defer p.active.Done()
+
 	d := &decision{url: u, origin: origin, reqURL: reqURL}
 	billable, allowed := p.allowTicketOperation(w, r, d)
 	if !allowed {
@@ -1106,6 +1138,7 @@ func (p *Proxy) serveTLS(raw net.Conn) {
 
 type tunnelTracker struct {
 	closeOnce sync.Once
+	serving   sync.WaitGroup
 	mu        sync.Mutex
 	closed    bool
 	servers   map[*http.Server]*oneConn
@@ -1122,13 +1155,15 @@ func (t *tunnelTracker) add(srv *http.Server, ln *oneConn) bool {
 		t.servers = make(map[*http.Server]*oneConn)
 	}
 	t.servers[srv] = ln
+	t.serving.Add(1)
 	return true
 }
 
 func (t *tunnelTracker) remove(srv *http.Server) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	delete(t.servers, srv)
+	t.mu.Unlock()
+	t.serving.Done()
 }
 
 func (t *tunnelTracker) addRaw(tunnel rawTunnel) bool {

@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -1686,6 +1687,135 @@ func parseArchLintSpec(src string) (archLintSpec, error) {
 		}
 	}
 	return spec, nil
+}
+
+// checkArchLintPolicy accepts the repository's block mappings and simple lists.
+// Reject unrecognized syntax rather than skipping lines that the linter might read.
+func checkArchLintPolicy(src string) []string {
+	src = strings.ReplaceAll(src, "\r\n", "\n")
+	if strings.ContainsAny(src, "\r\u0085\u2028\u2029") {
+		return []string{"unexpected YAML line break"}
+	}
+	exact := map[string]string{
+		"version": "3", "workdir": ".",
+		"allow": "", "allow.depOnAnyVendor": "false",
+		"exclude": "", "excludeFiles": "",
+		"vendors": "", "vendors.httpproxy": "",
+		"vendors.httpproxy.in": "golang.org/x/net/http/httpproxy",
+		"components":           "", "deps": "", "deps.netroute": "",
+		// The pinned go-arch-lint v3 schema spells its vendor grant canUse.
+		"deps.netroute.canUse": "[httpproxy]",
+	}
+	keyPattern := regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9-]*$`)
+	componentPath := regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_./*-]*$`)
+	componentPaths := regexp.MustCompile(`^\[[a-zA-Z0-9_][a-zA-Z0-9_./*-]*(, *[a-zA-Z0-9_][a-zA-Z0-9_./*-]*)*\]$`)
+	dependencyList := regexp.MustCompile(`^\[([a-zA-Z][a-zA-Z0-9-]*(, *[a-zA-Z][a-zA-Z0-9-]*)*)?\]$`)
+	seen := map[string]string{}
+	lists := map[string][]string{}
+	var parents []string
+	var issues []string
+	for i, raw := range strings.Split(src, "\n") {
+		line := strings.TrimRight(raw, " \t\r")
+		text := strings.TrimLeft(line, " ")
+		if text == "" || strings.HasPrefix(text, "#") {
+			continue
+		}
+		indent := len(line) - len(text)
+		depth := indent / 2
+		if indent%2 != 0 || depth > len(parents) {
+			return []string{fmt.Sprintf("line %d: unexpected indentation", i+1)}
+		}
+		parents = parents[:depth]
+		parent := strings.Join(parents, ".")
+		if depth > 0 && seen[parent] != "" {
+			return []string{fmt.Sprintf("line %d: unexpected content under %s", i+1, parent)}
+		}
+		if item, ok := strings.CutPrefix(text, "- "); ok {
+			if parent != "exclude" && parent != "excludeFiles" &&
+				!(depth == 3 && parents[0] == "components" && parents[2] == "in" && componentPath.MatchString(item)) {
+				return []string{fmt.Sprintf("line %d: unexpected list entry under %s", i+1, parent)}
+			}
+			lists[parent] = append(lists[parent], item)
+			continue
+		}
+		key, tail, ok := strings.Cut(text, ":")
+		if !ok || !keyPattern.MatchString(key) || (tail != "" && !strings.HasPrefix(tail, " ")) {
+			return []string{fmt.Sprintf("line %d: expected a plain mapping key", i+1)}
+		}
+		value := strings.TrimSpace(tail)
+		parents = append(parents, key)
+		field := strings.Join(parents, ".")
+		if _, duplicate := seen[field]; duplicate {
+			return []string{"duplicate key " + field}
+		}
+		seen[field] = value
+		switch want, locked := exact[field]; {
+		case locked:
+			if value != want {
+				issues = append(issues, fmt.Sprintf("%s = %q, want %q", field, value, want))
+			}
+		case depth == 1 && (parent == "components" || parent == "deps") && value == "":
+		case depth == 2 && parents[0] == "components" && key == "in" &&
+			(value == "" || componentPath.MatchString(value) || componentPaths.MatchString(value)):
+		case depth == 2 && parents[0] == "deps" && key == "mayDependOn" && dependencyList.MatchString(value):
+		default:
+			issues = append(issues, "unexpected key or value at "+field)
+		}
+	}
+	for field := range exact {
+		if _, ok := seen[field]; !ok {
+			issues = append(issues, "missing key "+field)
+		}
+	}
+	for field, want := range map[string][]string{"exclude": {".claude"}, "excludeFiles": {`'^.*_test\.go$'`}} {
+		if !slices.Equal(lists[field], want) {
+			issues = append(issues, fmt.Sprintf("%s = %q, want %q", field, lists[field], want))
+		}
+	}
+	slices.Sort(issues)
+	return issues
+}
+
+func TestArchLintPolicyIsLocked(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), ".go-arch-lint.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(raw)
+	if issues := checkArchLintPolicy(src); len(issues) != 0 {
+		t.Errorf(".go-arch-lint.yml policy violations: %v", issues)
+	}
+	const shim = "  shim:\n    mayDependOn:"
+	for _, tc := range []struct{ name, before, after, field string }{
+		{"shim-canUseVendors", shim, "  shim:\n    canUseVendors: [httpproxy]\n    mayDependOn:", "deps.shim.canUseVendors"},
+		{"shim-canUse", shim, "  shim:\n    canUse: [httpproxy]\n    mayDependOn:", "deps.shim.canUse"},
+		{"exclude-ui", "  - .claude\n", "  - .claude\n  - cli/ui\n", "exclude ="},
+		{"exclude-shim", "  - .claude\n", "  - .claude\n  - shim\n", "exclude ="},
+		{"missing-exclude", "  - .claude\n", "", "exclude ="},
+		{"extra-file-pattern", "excludeFiles:\n  - '^.*_test\\.go$'\n", "excludeFiles:\n  - '^.*_test\\.go$'\n  - '^runtime\\.go$'\n", "excludeFiles ="},
+		{"extra-vendor", "deps:\n", "  extra:\n    in: example.com/extra\ndeps:\n", "vendors.extra"},
+		{"widened-vendor-pattern", "    in: golang.org/x/net/http/httpproxy\n", "    in: [golang.org/x/net/http/httpproxy, example.com/extra]\n", "vendors.httpproxy.in"},
+		{"global-vendor-grant", "depOnAnyVendor: false", "depOnAnyVendor: true", "allow.depOnAnyVendor"},
+		{"extra-allow-key", "depOnAnyVendor: false\n", "depOnAnyVendor: false\n  depOnAnyProject: true\n", "allow.depOnAnyProject"},
+		{"extra-root-key", "version: 3\n", "version: 3\ndepOnAnyProject: true\n", "depOnAnyProject"},
+		{"anyVendorDeps", shim, "  shim:\n    anyVendorDeps: true\n    mayDependOn:", "deps.shim.anyVendorDeps"},
+		{"anyProjectDeps", shim, "  shim:\n    anyProjectDeps: true\n    mayDependOn:", "deps.shim.anyProjectDeps"},
+		{"component-exclude", shim, "  shim:\n    exclude: [shim]\n    mayDependOn:", "deps.shim.exclude"},
+		{"missing-netroute-grant", "    canUse: [httpproxy]\n", "", "deps.netroute.canUse"},
+		{"widened-netroute-grant", "    canUse: [httpproxy]\n", "    canUse: [httpproxy, extra]\n", "deps.netroute.canUse"},
+	} {
+		t.Run("audit-23-defect-3/"+tc.name, func(t *testing.T) {
+			mutated := strings.Replace(src, tc.before, tc.after, 1)
+			if mutated == src {
+				t.Fatalf("mutation anchor not found: %q", tc.before)
+			}
+			issues := checkArchLintPolicy(mutated)
+			if !strings.Contains(strings.Join(issues, "\n"), tc.field) {
+				t.Errorf("violations = %v, want a violation for %s", issues, tc.field)
+			}
+		})
+	}
 }
 
 func matchArchComponent(pkgDir string, components map[string][]string) (string, bool) {

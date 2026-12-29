@@ -1592,6 +1592,34 @@ func TestDaemonCloseDrainsPooledInstancesConcurrentlyAudit22(t *testing.T) {
 	}
 }
 
+func TestDaemonCloseStopsEvictedLeasedInstanceAudit23(t *testing.T) {
+	state := t.TempDir()
+	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k\n")
+	inst := &adapter.Instance{Profile: "gw", Port: 41234}
+	t.Cleanup(inst.Close)
+	ds := NewServer(ServerConfig{StateDir: state, Supervised: true,
+		StartInst: func(context.Context, adapter.InstanceOptions) (*adapter.Instance, error) {
+			return inst, nil
+		},
+	})
+	t.Cleanup(ds.Close)
+	for _, role := range []string{daemonclient.RoleSession, daemonclient.RoleSubagent} {
+		id, _, err := ds.AcquireProfile(t.Context(), "gw", "m1", role, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ds.ReleaseLease(id) })
+	}
+	ds.Evict("gw")
+	if !inst.Alive() {
+		t.Fatal("eviction closed the adapter before its leases drained")
+	}
+	ds.Close()
+	if inst.Alive() {
+		t.Fatal("evicted adapter survived daemon shutdown with active leases")
+	}
+}
+
 func TestDaemonCloseGracefulShutdownAndTimeoutFallback(t *testing.T) {
 	t.Run("graceful_waits_for_inflight", func(t *testing.T) {
 		state := t.TempDir()

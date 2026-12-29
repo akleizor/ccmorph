@@ -532,12 +532,23 @@ func (d *Server) Close() {
 		ln := d.control.ln
 		d.control.ln = nil
 		var insts []*adapter.Instance
+		seen := map[*adapter.Instance]bool{}
+		collect := func(dp *daemonProfile) {
+			if dp == nil || dp.inst == nil {
+				return
+			}
+			if !seen[dp.inst] {
+				insts = append(insts, dp.inst)
+				seen[dp.inst] = true
+			}
+			dp.inst = nil
+		}
 		for _, dp := range d.pool.profiles {
 			dp.evict.cancel()
-			if dp.inst != nil {
-				insts = append(insts, dp.inst)
-				dp.inst = nil
-			}
+			collect(dp)
+		}
+		for _, lease := range d.pool.leases {
+			collect(lease.dp)
 		}
 		d.pool.profiles = map[string]*daemonProfile{}
 		d.mu.Unlock()

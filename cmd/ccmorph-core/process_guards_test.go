@@ -640,8 +640,10 @@ func hardExitCall(call *ast.CallExpr, info *types.Info) bool {
 		return false
 	}
 	switch fn.Pkg().Path() {
-	case "os", "syscall":
+	case "os":
 		return fn.Name() == "Exit"
+	case "syscall":
+		return fn.Name() == "Exit" || fn.Name() == "Exec"
 	case "log":
 		switch fn.Name() {
 		case "Fatal", "Fatalf", "Fatalln":
@@ -1899,6 +1901,12 @@ func syscallExitWithDefer(ctx context.Context) {
  defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
  if err := cmd.Run(); err != nil { syscall.Exit(1) }
 }
+func syscallExecWithDeferAudit23Defect2(ctx context.Context) error {
+ cmd := p.BoundedCmd(ctx, "x")
+ defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
+ _ = cmd.Run()
+ return syscall.Exec("x", []string{"x"}, nil)
+}
 `)}
 	caller = append(caller, parse("adapter/adapter.go", `package cli
 import ("os/exec"; "syscall")
@@ -1913,7 +1921,7 @@ var runCommandContext = func(cmd *exec.Cmd) {
 		pos, _, _ := strings.Cut(finding, ": ")
 		got[i] = pos[:strings.LastIndexByte(pos, ':')]
 	}
-	want := []string{"cli/gatewayd/fake.go:8", "cli/fake.go:3", "cli/fake.go:11", "cli/fake.go:21", "cli/fake.go:27", "cli/fake.go:33", "cli/fake.go:44", "cli/fake.go:49", "cli/fake.go:54", "cli/fake.go:64", "cli/fake.go:69", "cli/fake.go:75", "cli/fake.go:81", "cli/fake.go:90", "cli/fake.go:93", "adapter/adapter.go:5", "cli/fake.go:25"}
+	want := []string{"cli/gatewayd/fake.go:8", "cli/fake.go:3", "cli/fake.go:11", "cli/fake.go:21", "cli/fake.go:27", "cli/fake.go:33", "cli/fake.go:44", "cli/fake.go:49", "cli/fake.go:54", "cli/fake.go:64", "cli/fake.go:69", "cli/fake.go:75", "cli/fake.go:81", "cli/fake.go:90", "cli/fake.go:93", "cli/fake.go:98", "adapter/adapter.go:5", "cli/fake.go:25"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("fixture findings = %v, want %v", got, want)
 	}
