@@ -318,7 +318,7 @@ _CCMORPH_LIBEXEC_DIR="$HOME/core"
 # stop curl at its bound before curl's own refusal is reaped, so a refused stub
 # can end in the bounded class; and the seconds it states are measured from the
 # call and capped at the claim the progress line promised plus curl's reap
-# grace (util/reach.go, #891), never the at-rest count. Any other cause, or a
+# grace (cli/ops/reach.go, #891), never the at-rest count. Any other cause, or a
 # count past the claim, is no ending GH-260 promised (#943).
 REACH_REFUSED = 'connection refused: old.example port 443'
 REACH_NO_ANSWER = re.compile(r'no answer from old\.example port 443 after ([0-9]+) seconds?')

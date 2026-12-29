@@ -39,7 +39,7 @@ func TestTheThreeListingReadersAnswerFromOneShapeVerdict(t *testing.T) {
 				t.Fatalf("the shared verdict %d, want %d", got, tc.want)
 			}
 
-			// modelInListing (util/model_listing.go): 0 served, 1 not, 2 cannot tell.
+			// modelInListing (cli/ops/model_listing.go): 0 served, 1 not, 2 cannot tell.
 			wantServed := ops.ServedUnknown
 			switch tc.want {
 			case ctxwindow.ListingServed:

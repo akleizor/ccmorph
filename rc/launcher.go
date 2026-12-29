@@ -48,9 +48,6 @@ func nativeRuntime(coreVersion string, stdout, stderr io.Writer) (*Runtime, erro
 	if err != nil {
 		return nil, err
 	}
-	// ResolveCorePath's defaults are relative to the legacy add-on. Native
-	// entrypoints already run inside the core, including when invoked by link.
-	rt.CorePath = exe
 	rt.CoreVersion = coreVersion
 	return rt, nil
 }

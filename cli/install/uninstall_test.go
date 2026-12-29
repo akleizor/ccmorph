@@ -1380,17 +1380,19 @@ func TestUninstallGuardSeamFiltersCandidates(t *testing.T) {
 			})
 		}
 	})
-	t.Run("CCMORPH_HOME repairs only box plugin index", func(t *testing.T) {
+	t.Run("CCMORPH_HOME repairs plugin indexes for every root on rm without touching kept host roots", func(t *testing.T) {
 		f := setup(t)
 		box := filepath.Join(f.base, "box")
-		stalePath := filepath.Join(box, "config", "profiles", "work", "plugins", "cache", "p")
+		boxStale := filepath.Join(box, "config", "profiles", "work", "plugins", "cache", "p")
+		hostStale := filepath.Join(f.config, "profiles", "real", "plugins", "cache", "p")
 		nativePlugins := filepath.Join(f.home, ".claude", "plugins")
 		boxPlugins := filepath.Join(box, "claude", "plugins")
-		uninstallGuardMkdir(t, filepath.Join(nativePlugins, "cache", "p"), filepath.Join(boxPlugins, "cache", "p"), filepath.Join(box, "config", "libexec"))
-		writeInstallFile(t, filepath.Join(box, "config", "libexec", "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o755)
-		raw := `{"plugins":{"k":[{"installPath":"` + stalePath + `"}]}}` + "\n"
-		writeInstallFile(t, filepath.Join(nativePlugins, "installed_plugins.json"), raw, 0o600)
-		writeInstallFile(t, filepath.Join(boxPlugins, "installed_plugins.json"), raw, 0o600)
+		uninstallGuardMkdir(t, filepath.Join(nativePlugins, "cache", "p"), filepath.Join(boxPlugins, "cache", "p"), filepath.Join(f.config, "libexec"))
+		writeInstallFile(t, filepath.Join(f.config, "libexec", "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o755)
+		nativeRaw := `{"plugins":{"k":[{"installPath":"` + hostStale + `"}]}}` + "\n"
+		boxRaw := `{"plugins":{"k":[{"installPath":"` + boxStale + `"}]}}` + "\n"
+		writeInstallFile(t, filepath.Join(nativePlugins, "installed_plugins.json"), nativeRaw, 0o600)
+		writeInstallFile(t, filepath.Join(boxPlugins, "installed_plugins.json"), boxRaw, 0o600)
 		t.Setenv("CCMORPH_HOME", box)
 		t.Setenv("CCMORPH_STATE_DIR", "")
 		ctx, err := resolveUninstallContext(installArgs{osName: "Linux"})
@@ -1398,11 +1400,23 @@ func TestUninstallGuardSeamFiltersCandidates(t *testing.T) {
 			t.Fatal(err)
 		}
 		uninstallRepairPlugins(ctx)
-		if got := readInstallFile(t, filepath.Join(nativePlugins, "installed_plugins.json")); got != raw {
-			t.Fatalf("native installed_plugins.json was modified under CCMORPH_HOME:\n%s", got)
+		if got := readInstallFile(t, filepath.Join(nativePlugins, "installed_plugins.json")); got != nativeRaw {
+			t.Fatalf("native index for kept host root was modified:\n%s", got)
 		}
 		if got := readInstallFile(t, filepath.Join(boxPlugins, "installed_plugins.json")); !strings.Contains(got, filepath.Join(boxPlugins, "cache", "p")) {
 			t.Fatalf("box installed_plugins.json was not repaired:\n%s", got)
+		}
+
+		// When CCMORPH_STATE_DIR points at the host config root under CCMORPH_HOME,
+		// that root goes on rm, so native ~/.claude/plugins must be repaired too.
+		t.Setenv("CCMORPH_STATE_DIR", f.config)
+		ctx2, err := resolveUninstallContext(installArgs{osName: "Linux"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		uninstallRepairPlugins(ctx2)
+		if got := readInstallFile(t, filepath.Join(nativePlugins, "installed_plugins.json")); !strings.Contains(got, filepath.Join(nativePlugins, "cache", "p")) {
+			t.Fatalf("native installed_plugins.json was not repaired when host root is on rm:\n%s", got)
 		}
 	})
 }

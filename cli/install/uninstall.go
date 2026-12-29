@@ -154,7 +154,10 @@ func uninstallRepairPlugins(ctx *uninstallContext) {
 	if !hasCore {
 		return
 	}
-	claudeAnchored := paths.AnchorPath(ctx.claudeRoot)
+	claudeHomes := []string{paths.AnchorPath(ctx.claudeRoot)}
+	if native := paths.AnchorPath(paths.ClaudeHomeFor(ctx.home)); native != claudeHomes[0] {
+		claudeHomes = append(claudeHomes, native)
+	}
 	roots := []string{ctx.stateRoot, ctx.stateResolved}
 	if !ctx.hostConfigOutsideSandbox() {
 		roots = append(roots, ctx.configRoot, ctx.configResolved)
@@ -162,9 +165,12 @@ func uninstallRepairPlugins(ctx *uninstallContext) {
 	seen := map[string]bool{}
 	for _, root := range roots {
 		home := installJoin(root, "profiles")
-		if !seen[home] {
-			seen[home] = true
-			store.NormalizePluginIndexIn(claudeAnchored, home)
+		if seen[home] {
+			continue
+		}
+		seen[home] = true
+		for _, claudeHome := range claudeHomes {
+			store.NormalizePluginIndexIn(claudeHome, home)
 		}
 	}
 }

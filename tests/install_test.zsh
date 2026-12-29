@@ -799,6 +799,16 @@ env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" CCMORPH_HOME
 (( rc == 0 )) && grep -qxF "  rm -rf $box/config" "$d/box-out" \
   && ok "state-dir uninstall: coreless install.sh finds installed core under CCMORPH_HOME and leaves host config off rm" \
   || { fail "state-dir uninstall: coreless install.sh under CCMORPH_HOME rc=$rc"; cat "$d/box-out"; }
+# A dangling command link must fall through to a valid .ccmorph-libdir record,
+# matching Go's uninstallConfigFallback discovery order.
+mkdir -p "$d/home/.local/bin" "$d/empty-xdg"
+ln -sf "/nonexistent/ccmorph/libexec/ccmorph-core" "$d/home/.local/bin/ccmorph"
+print -r -- "$cfg/lib" > "$d/home/.local/bin/.ccmorph-libdir"
+env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" XDG_CONFIG_HOME="$d/empty-xdg" \
+  sh "$d/coreless/install.sh" --uninstall >"$d/fallback-out" 2>&1; rc=$?
+(( rc == 0 )) && grep -qF "$cfg" "$d/fallback-out" \
+  && ok "state-dir uninstall: coreless install.sh falls through dangling command link to .ccmorph-libdir" \
+  || { fail "state-dir uninstall: dangling link fallback rc=$rc"; cat "$d/fallback-out"; }
 
 # --- 5c. the redirect came AFTER the profiles: the code dir holds them too (#165)
 # A later CCMORPH_STATE_DIR moves nothing (docs: Where state lives), so at
@@ -1076,7 +1086,7 @@ done
 # to remove: the report says where it led, so nothing there is left named nowhere.
 # The caller's spelling never reaches the rm line — `rm -rf` on a dangling link
 # spelled with a trailing slash exits 0 and leaves the link (#219). Unreadable
-# readlink(2) errors are covered directly in Go (`cli/uninstall_roots_test.go`),
+# readlink(2) errors are covered directly in Go (`cli/install/uninstall_test.go`),
 # since ccmorph-core calls os.Readlink rather than shelling out to PATH readlink.
 for dspell in plain slash; do
   d=$(fresh_env "uninstall_rm_dangling_$dspell")
@@ -1852,7 +1862,7 @@ for fmode in "share/model-catalogue.json:rw-r-----" "share/window-sources.json:r
 done
 # Go's installer copies modes via os.Chmod (syscall), so a broken chmod on PATH
 # cannot break an update (mode-copy failure reporting is pinned in Go by
-# TestInstallMainCopyModeWarningDoesNotAbort in cli/install_test.go).
+# TestInstallMainCopyModeWarningDoesNotAbort in cli/install/install_test.go).
 d=$(fresh_env updatemode_fail)
 run_installer "$d"; rc=$?
 (( rc == 0 )) || { fail "updatemode-fail install rc=$rc"; cat "$d/out" }

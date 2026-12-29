@@ -80,7 +80,7 @@ func TestKeychainMigrateMovesThePlainKeyAndReadsItBack(t *testing.T) {
 }
 
 // GH-848: the keychain walk scanned the state root with the same unescaped
-// join as the router (see router/profiles_test.go for the cause); a root
+// join as the old router scan; a root
 // holding `[` made the pattern bad and the walk silently migrated nothing.
 // The walk runs against the Go fake stubSecurity installs on PATH, which keeps
 // every item under its own state directory, so the check works wherever the
@@ -366,7 +366,7 @@ func stubSecurity(t *testing.T) string {
 	return state
 }
 
-// fakeSecurity answers the three commands util/keychain.go and
+// fakeSecurity answers the three commands cli/store/keychain.go and
 // profile.KeychainGet ask of the real CLI, storing items in files under state:
 //
 //	login-keychain                 reports a different path than default-keychain

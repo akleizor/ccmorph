@@ -39,7 +39,7 @@ import (
 //     stubSecurity(t) installs.
 //
 // The keychain rule trusts exactly one stub: the plain func stubSecurity in
-// util/keychain_test.go, which puts this test binary on PATH as security
+// cli/store/keychain_test.go, which puts this test binary on PATH as security
 // (GH-830). No static evidence — a written script, a t.Setenv, a Join — can
 // prove a stub is what runs, so the guard accepts none as proof; the runtime
 // tests in keychain_test.go pin that helper. A second declaration of the name
@@ -1368,7 +1368,7 @@ func pathWriterFuncs(files []*ast.File) map[string]bool {
 }
 
 // stubDeclFindings reports every declaration of stubSecurity except the one
-// plain func in util/keychain_test.go. A method is no declaration of the name
+// plain func in cli/store/keychain_test.go. A method is no declaration of the name
 // (an unqualified stubSecurity(t) cannot call it), so it is not reported; it
 // grants no trust either.
 func stubDeclFindings(fset *token.FileSet, files []*ast.File, root string) []token.Pos {
@@ -1399,7 +1399,7 @@ func stubDeclFindings(fset *token.FileSet, files []*ast.File, root string) []tok
 	return out
 }
 
-// trustedStub reports whether util/keychain_test.go declares the plain func
+// trustedStub reports whether cli/store/keychain_test.go declares the plain func
 // the guard accepts as the one security stub.
 func trustedStub(fset *token.FileSet, files []*ast.File, root string) bool {
 	for _, f := range files {

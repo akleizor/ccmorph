@@ -130,23 +130,22 @@ _ccm_take() {
   _ccm_try "$1/libexec/ccmorph-core" || return 1
   _ccm_core=$1/libexec/ccmorph-core
 }
-_ccm_root=""
 if _ccm_take "$_ccm_cfg"; then :; else
   if [ -L "$_ccm_home/.local/bin/ccmorph" ]; then
     _ccm_t=$(readlink -- "$_ccm_home/.local/bin/ccmorph" 2>/dev/null) || _ccm_t=""
     case "$_ccm_t" in
-      /*/libexec/ccmorph-core|/*/bin/ccmorph) _ccm_root=$(dirname -- "$(dirname -- "$_ccm_t")") ;;
+      /*/libexec/ccmorph-core|/*/bin/ccmorph)
+        _ccm_take "$(dirname -- "$(dirname -- "$_ccm_t")")" || true ;;
     esac
   fi
-  if [ -z "$_ccm_root" ] && [ -r "$_ccm_home/.local/bin/.ccmorph-libdir" ]; then
+  if [ -z "$_ccm_core" ] && [ -r "$_ccm_home/.local/bin/.ccmorph-libdir" ]; then
     _ccm_rec=""
     { IFS= read -r _ccm_rec < "$_ccm_home/.local/bin/.ccmorph-libdir"; } 2>/dev/null || :
     _ccm_rec=$(printf '%s\n' "$_ccm_rec" | sed 's/^[[:blank:]]*//; s/[[:blank:]]*$//')
     case "$_ccm_rec" in
-      /*) _ccm_root=$(dirname -- "$_ccm_rec") ;;
+      /*) _ccm_take "$(dirname -- "$_ccm_rec")" || true ;;
     esac
   fi
-  if [ -n "$_ccm_root" ]; then _ccm_take "$_ccm_root" || true; fi
 fi
 if [ -n "$_ccm_core" ]; then
   exec "$_ccm_core" install --uninstall --source-root "$_ccm_src" --os "$_ccm_os" --arch "$_ccm_arch"

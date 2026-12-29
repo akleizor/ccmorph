@@ -79,7 +79,7 @@ func BackendEnv() []string {
 }
 
 // ProxyEnv returns the proxy URL variables owned by the launch environment
-// (local.sh / edge-proxy). util/reach.go reads this list to tell whether an
+// (local.sh / edge-proxy). cli/ops/reach.go reads this list to tell whether an
 // ambient proxy URL is active (a bare NO_PROXY is an exemption, not a proxy).
 func ProxyEnv() []string {
 	return []string{

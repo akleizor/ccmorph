@@ -274,7 +274,7 @@ class ConfigurationSaveTest(unittest.TestCase):
 
     # A conf replacement that fails after staging (both files untouched, no staging
     # file left, and a settings failure rolls the conf back) needs an injected rename:
-    # util/store_test.go's TestConfigStore*.
+    # cli/store/store_extra_test.go's TestConfigStore*.
 
     def test_blank_endpoint_can_keep_defaults(self):
         self.conf.write_text('type=apikey\napi_key=test-key\n')

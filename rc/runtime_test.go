@@ -53,9 +53,6 @@ func TestRuntimeDependenciesAndSnapshot(t *testing.T) {
 	if got := rt.Now(); !got.Equal(now) {
 		t.Errorf("Now() = %v, want %v", got, now)
 	}
-	if rt.Getenv == nil || rt.Getenv("CCMORPH_STATE_DIR") != stateDir {
-		t.Errorf("Getenv did not read injected environment")
-	}
 
 	if rt.CorePath != core {
 		t.Errorf("CorePath = %q, want canonical logical path %q", rt.CorePath, core)
@@ -65,9 +62,6 @@ func TestRuntimeDependenciesAndSnapshot(t *testing.T) {
 	bridge := filepath.Join(rootWant, "profiles", ".rc-bridge")
 	if got := rt.StateRoot(); got != rootWant {
 		t.Errorf("StateRoot() = %q, want %q", got, rootWant)
-	}
-	if got := rt.ConfigRoot(); got != rootWant {
-		t.Errorf("ConfigRoot() = %q, want %q", got, rootWant)
 	}
 	if got, want := rt.ConfigPath(), filepath.Join(rootWant, "rc-hosts"); got != want {
 		t.Errorf("ConfigPath() = %q, want %q", got, want)
@@ -136,9 +130,6 @@ func TestRuntimeResolversFollowPrecedence(t *testing.T) {
 			if got := rt.StateRoot(); got != tc.want {
 				t.Errorf("StateRoot() = %q, want %q", got, tc.want)
 			}
-			if got := rt.ConfigRoot(); got != tc.want {
-				t.Errorf("ConfigRoot() = %q, want %q", got, tc.want)
-			}
 			if got, want := rt.ConfigPath(), filepath.Join(tc.want, "rc-hosts"); got != want {
 				t.Errorf("ConfigPath() = %q, want %q", got, want)
 			}
@@ -172,9 +163,6 @@ func TestRuntimeDefaults(t *testing.T) {
 	}
 	if rt.Now == nil || rt.Now().IsZero() {
 		t.Error("NewRuntime did not install the wall clock")
-	}
-	if rt.Getenv == nil {
-		t.Error("NewRuntime did not install the environment lookup")
 	}
 	if got, want := rt.CorePath, filepath.Join(root, "libexec", "ccmorph-core"); got != want {
 		t.Errorf("CorePath = %q, want %q", got, want)

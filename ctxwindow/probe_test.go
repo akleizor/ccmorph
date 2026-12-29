@@ -2317,8 +2317,8 @@ func TestManualOverrideNeverBecomesDiscoveredData(t *testing.T) {
 	}
 }
 
-// Ported from tests/catalogue_offline_test.py (snapshot shape) and
-// tests/launch_new_models_test.py (shipped sources): the shipped data files.
+// Check the offline catalogue snapshot shape and the shipped
+// model sources against their data contracts.
 func TestShippedDataFilesFollowTheirContracts(t *testing.T) {
 	read := func(name string) obj {
 		b, err := os.ReadFile(filepath.Join("..", "share", name))
@@ -2368,7 +2368,7 @@ func TestShippedDataFilesFollowTheirContracts(t *testing.T) {
 	}
 }
 
-// Ported from tests/openrouter_catalogue_test.py::test_listing_publishes_windows_and_drops_non_chat_models.
+// The OpenRouter listing publishes context windows for chat models only.
 func TestOpenRouterListingPublishesWindowsAndDropsNonChatModels(t *testing.T) {
 	state(t)
 	fixture, err := os.ReadFile(filepath.Join("..", "tests", "fixtures", "openrouter-models.json"))

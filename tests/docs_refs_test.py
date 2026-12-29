@@ -712,3 +712,21 @@ Wrong file: `Statusline.UnwireStatusline` in `util/pkg/symbols_test.go`."""
         "sample.md:14: missing Go method `oldStatusline.UnwireStatusline` in `util/pkg/symbols.go`",
         "sample.md:15: missing Go method `Statusline.UnwireStatusline` in `util/pkg/symbols_test.go`",
     ]
+
+
+def test_go_comments_cite_only_existing_go_files():
+    """Go line comments naming a repo `<dir>/.../<file>.go` path must stay live."""
+    top_dirs = sorted(p.name for p in ROOT.iterdir() if p.is_dir() and not p.name.startswith("."))
+    pat = re.compile(r"\b((?:" + "|".join(re.escape(d) for d in top_dirs) + r")/[A-Za-z0-9_./-]+\.go)\b")
+    raw_go = _git_files(ROOT, "--cached", "--others", "--exclude-standard", "--", "*.go").stdout.splitlines()
+    findings = []
+    for rel in sorted({p for p in raw_go if (ROOT / p).is_file()}):
+        for lineno, line in enumerate((ROOT / rel).read_text(encoding="utf-8").splitlines(), 1):
+            idx = line.find("//")
+            if idx < 0:
+                continue
+            for m in pat.finditer(line[idx:]):
+                ref = m.group(1)
+                if not (ROOT / ref).is_file():
+                    findings.append(f"{rel}:{lineno}: missing Go file `{ref}`")
+    assert not findings, "stale Go file comment references found:\n  " + "\n  ".join(findings)

@@ -17,7 +17,7 @@ type env struct {
 	root, state, a, b string
 }
 
-// setup mirrors tests/profile_context_store_test.py's setUp: two routed profiles
+// setup creates two routed profiles
 // in an isolated state dir.
 func setup(t *testing.T) env {
 	t.Helper()

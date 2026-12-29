@@ -147,6 +147,24 @@ func TestInstallRootHomebrewOptSymlink(t *testing.T) {
 	if got, want := CoreStamp(corePath), wantStamp(t, realCore); got != want {
 		t.Errorf("CoreStamp = %q, want %q", got, want)
 	}
+
+	// A direct argv0 symlink (ccmorph-rc-hosts -> opt/ccmorph/.../ccmorph-core)
+	// must follow only the final symlink so child core calls invoke ccmorph-core
+	// instead of re-entering rc-hosts, while keeping Homebrew's opt/ prefix.
+	binDir := filepath.Join(prefix, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hostsLink := filepath.Join(binDir, "ccmorph-rc-hosts")
+	if err := os.Symlink(wantCore, hostsLink); err != nil {
+		t.Fatalf("symlink hostsLink: %v", err)
+	}
+	if got, err := ResolveCorePath(hostsLink, mapGetenv(nil)); err != nil || got != wantCore {
+		t.Fatalf("ResolveCorePath(ccmorph-rc-hosts link) = (%q, %v), want %q", got, err, wantCore)
+	}
+	if rt, err := newRuntime(hostsLink, nil, nil, mapGetenv(map[string]string{"HOME": prefix}), nil); err != nil || rt.CorePath != wantCore {
+		t.Fatalf("newRuntime(ccmorph-rc-hosts link).CorePath = (%q, %v), want %q", rt.CorePath, err, wantCore)
+	}
 }
 
 func TestInstallRootLocalBinCommandLinks(t *testing.T) {
@@ -422,7 +440,7 @@ func TestPathsOverrideDotDotFollowsSymlink(t *testing.T) {
 	}
 
 	// Real folder names with trailing spaces must stay distinct from their
-	// trimmed sibling, and ScriptDir must resolve a relative symlink under a
+	// trimmed sibling, and followFinalSymlink must resolve a relative symlink under a
 	// symlinked directory physically.
 	plainProj := filepath.Join(wantReal, "proj")
 	spacedProj := filepath.Join(wantReal, "proj ")
@@ -447,8 +465,8 @@ func TestPathsOverrideDotDotFollowsSymlink(t *testing.T) {
 	if err := os.Symlink("../bin/ccmorph-rc", filepath.Join(deep, "rel-rc")); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := ScriptDir(filepath.Join(link, "rel-rc")); err != nil || got != filepath.Join(wantReal, "bin") {
-		t.Fatalf("ScriptDir(link/rel-rc) = (%q, %v), want %q", got, err, filepath.Join(wantReal, "bin"))
+	if got, err := followFinalSymlink(filepath.Join(link, "rel-rc")); err != nil || filepath.Dir(got) != filepath.Join(wantReal, "bin") {
+		t.Fatalf("followFinalSymlink(link/rel-rc) = (%q, %v), want dir %q", got, err, filepath.Join(wantReal, "bin"))
 	}
 
 	// Trailing spaces in HOME must agree between RC and CLI; non-ELOOP errors
@@ -485,9 +503,9 @@ func TestPathsSymlinkLoop(t *testing.T) {
 		if err := os.Symlink(self, self); err != nil {
 			t.Fatalf("symlink self: %v", err)
 		}
-		_, err := ScriptDir(self)
+		_, err := followFinalSymlink(self)
 		if err == nil || !errors.Is(err, syscall.ELOOP) {
-			t.Fatalf("ScriptDir self loop error = %v, want ELOOP", err)
+			t.Fatalf("followFinalSymlink self loop error = %v, want ELOOP", err)
 		}
 		var loopErr *SymlinkLoopError
 		if !errors.As(err, &loopErr) || loopErr.Path == "" {
@@ -540,12 +558,12 @@ func TestPathsSymlinkLoop(t *testing.T) {
 		if err := os.Symlink(target, link); err != nil {
 			t.Fatal(err)
 		}
-		got, err := ScriptDir(link)
+		got, err := followFinalSymlink(link)
 		if err != nil {
-			t.Fatalf("ScriptDir broken link: %v", err)
+			t.Fatalf("followFinalSymlink broken link: %v", err)
 		}
-		if want := filepath.Dir(target); got != want {
-			t.Errorf("ScriptDir = %q, want %q", got, want)
+		if got != target {
+			t.Errorf("followFinalSymlink = %q, want %q", got, target)
 		}
 	})
 }

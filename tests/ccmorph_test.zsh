@@ -2312,7 +2312,7 @@ test_claude_subcommands_are_asked_for_never_hardcoded() {
     rc=1
   fi
 
-  # Option arity (#334) is TestOptionStep in util/launchflags_test.go.
+  # Option arity (#334) is TestOptionStep in cli/launchflags_test.go.
 
   # ccmorph's own verbs win over anything the binary also names, so a future Claude
   # Code `list` or `use` cannot steal a ccmorph command.
@@ -5235,10 +5235,10 @@ test_hop_to_a_wrong_name_inside_claude_answers_in_one_line() {
 # A launch whose adapter readiness wait passes one second prints advisory
 # lines to the same stream as its status: "ccmorph: Starting adapter for
 # '<label>'…" at one second, then "ccmorph: Waiting for '<profile>' adapter
-# (Ns); Ctrl-C to cancel." every five after (util/adapter_start.go). Its reach
+# (Ns); Ctrl-C to cancel." every five after (cli/ops/adapter_start.go). Its reach
 # probe prints a third the same way once a gateway has gone unanswered past
 # its progress bound: "ccmorph: Checking '<name>' gateway (up to Ns); Ctrl-C
-# to cancel." (util/reach.go, cli/run.go). On a loaded host either wait
+# to cancel." (cli/ops/reach.go, cli/run_args.go). On a loaded host either wait
 # crosses its line routinely — the reason #766 raised the readiness limit —
 # so an exact comparison of launch output must not depend on either clock:
 # drop exactly those whole advisory lines and hold every other byte exact
@@ -13744,7 +13744,7 @@ run_test test_every_credential_type_states_how_it_authenticates
 
 # Bootstrap must observe the projected rows, not race a background refresh.
 # The launch asks the gateway more than once: the reach probe first
-# (util/reach.go, a five-second bound), the key probe next (util/reach.go
+# (cli/ops/reach.go, a five-second bound), the key probe next (cli/run.go
 # probeListing), and the picker's own listing fetch later (LaunchListing).
 # Under load any request's stub exec can fail. A reach-probe failure does NOT
 # produce this test's failure: an unclassified failure is no cause and not

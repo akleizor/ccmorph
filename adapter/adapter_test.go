@@ -238,7 +238,7 @@ func decoy(t *testing.T) (url string, hits func() int) {
 	return "http://" + l.Addr().String(), func() int { mu.Lock(); defer mu.Unlock(); return n }
 }
 
-// --- ports of tests/adapter_auto_test.py ----------------------------------------
+// --- adapter auto-detection tests ----------------------------------------
 
 // #563: the join this pin exercised is the one home now — these rows are
 // what the adapter's probes rely on: a versioned base in either case gets

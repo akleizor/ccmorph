@@ -3580,27 +3580,32 @@ func rootEnvPrefix(s string) bool {
 	return false
 }
 
-func allowedRootEnvLiteral(file string, lit *ast.BasicLit, stack []ast.Node, info *types.Info) bool {
+func allowedRootEnvExpr(file string, expr ast.Expr, stack []ast.Node, info *types.Info) bool {
 	if len(stack) == 0 {
 		return false
 	}
 	parent := stack[len(stack)-1]
 	if call, ok := parent.(*ast.CallExpr); ok {
-		if len(call.Args) > 0 && call.Args[0] == lit {
+		if len(call.Args) > 0 && call.Args[0] == expr {
 			m := guardMember(guardIdent(call.Fun), info, "os")
 			return m == "Setenv" || m == "Unsetenv"
 		}
-		if file == "cli/install/install.go" && len(call.Args) == 2 && call.Args[1] == lit {
-			return guardMember(guardIdent(call.Fun), info, "strings") == "HasPrefix" && rootEnvPrefix(guardString(lit, info))
+		if file == "cli/install/install.go" && len(call.Args) == 2 && call.Args[1] == expr {
+			return guardMember(guardIdent(call.Fun), info, "strings") == "HasPrefix" && rootEnvPrefix(guardString(expr, info))
 		}
 		return false
 	}
 	if bin, ok := parent.(*ast.BinaryExpr); ok {
-		if bin.Op == token.ADD && bin.X == lit {
-			return rootEnvPrefix(guardString(lit, info))
+		if bin.Op == token.ADD && bin.X == expr && info.Types[bin].Value == nil {
+			if len(stack) >= 2 {
+				if call, ok := stack[len(stack)-2].(*ast.CallExpr); ok && guardMember(guardIdent(call.Fun), info, "strings") != "" {
+					return false
+				}
+			}
+			return rootEnvPrefix(guardString(expr, info))
 		}
 		if bin.Op == token.EQL && (file == "util/localsh.go" || file == "cli/sessions.go") {
-			return rootEnvVarNames[guardString(lit, info)]
+			return rootEnvVarNames[guardString(expr, info)]
 		}
 	}
 	return false
@@ -3611,15 +3616,26 @@ func scanRawRootEnvReads(fset *token.FileSet, files []*ast.File, pkg *types.Pack
 		return nil
 	}
 	return scanGuardNodes(fset, files, "", func(n ast.Node, stack []ast.Node) bool {
-		lit, ok := n.(*ast.BasicLit)
-		if !ok || lit.Kind != token.STRING {
+		expr, ok := n.(ast.Expr)
+		if !ok {
 			return false
 		}
-		val := guardString(lit, info)
+		if _, isIdent := expr.(*ast.Ident); isIdent {
+			return false
+		}
+		val := guardString(expr, info)
+		if val == "" {
+			return false
+		}
+		if len(stack) > 0 {
+			if parentExpr, ok := stack[len(stack)-1].(ast.Expr); ok && guardString(parentExpr, info) != "" {
+				return false
+			}
+		}
 		if !rootEnvVarNames[val] && !rootEnvPrefix(val) && !mentionsRootEnvVar(val) {
 			return false
 		}
-		return !allowedRootEnvLiteral(fset.PositionFor(lit.Pos(), false).Filename, lit, stack, info)
+		return !allowedRootEnvExpr(fset.PositionFor(expr.Pos(), false).Filename, expr, stack, info)
 	})
 }
 
@@ -3631,22 +3647,31 @@ import (
 	"os"
 	"strings"
 )
-const homeKey = "CCMORPH_HOME"
-func bad(lookup func(string) (string, error), env map[string]string) {
+const (
+	homeKey = "CCMORPH_HOME"
+	zzPre   = "CCMORPH_"
+)
+func bad(lookup func(string) (string, error), env map[string]string, dyn string) {
 	k := "CCMORPH_STATE_DIR"
 	_ = os.Getenv(k)
+	_ = os.Getenv("XDG_" + "CONFIG_HOME")
+	_ = os.Getenv(zzPre + "HOME")
 	for _, n := range []string{"XDG_CONFIG_HOME"} { _ = os.Getenv(n) }
 	_, _ = lookup("XDG_STATE_HOME")
 	_ = env["CCMORPH_LIB_DIR"]
-	for _, kv := range os.Environ() { _ = strings.TrimPrefix(kv, "CCMORPH_HOME=") }
+	for _, kv := range os.Environ() {
+		_ = strings.TrimPrefix(kv, "CCMORPH_HOME=")
+		_, _ = strings.CutPrefix(kv, "CCMORPH_STATE_DIR="+"")
+		_, _ = strings.CutPrefix(kv, "CCMORPH_HOME="+dyn)
+	}
 	_ = os.ExpandEnv("$CCMORPH_HOME/config")
 	_ = os.Setenv("CCMORPH_HOME", "/ok")
 	_ = os.Unsetenv("CCMORPH_STATE_DIR")
-	_ = []string{"CCMORPH_STATE_DIR=" + "/ok"}
+	_ = []string{"CCMORPH_STATE_DIR=" + dyn}
 	_ = "Set CCMORPH_LIB_DIR to install lib/"
 	_ = os.ExpandEnv("$CCMORPH_HOMEPAGE")
 	_ = os.ExpandEnv("$$CCMORPH_HOME")
 	_ = os.Getenv("OTHER_VAR")
 }
-`, scanRawRootEnvReads, 6, 8, 10, 11, 12, 13, 14)
+`, scanRawRootEnvReads, 7, 11, 13, 14, 15, 16, 17, 19, 20, 21, 23)
 }

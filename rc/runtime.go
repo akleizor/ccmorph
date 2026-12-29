@@ -16,13 +16,11 @@ type Runtime struct {
 	Stdout io.Writer
 	Stderr io.Writer
 	Now    func() time.Time
-	Getenv func(string) string
 
 	CorePath    string
 	CoreVersion string
 
 	StateRoot  func() string
-	ConfigRoot func() string
 	ConfigPath func() string
 	EdgesRoot  func() string
 	LogRoot    func() string
@@ -60,7 +58,6 @@ func newRuntime(executable string, stdout, stderr io.Writer, getenv func(string)
 		return nil, err
 	}
 	stateRoot := state.StateRoot
-	configRoot := state.StateRoot
 	configPath := state.Config
 	edgesRoot := state.Edges
 	logRoot := state.Logs
@@ -68,12 +65,10 @@ func newRuntime(executable string, stdout, stderr io.Writer, getenv func(string)
 		Stdout: stdout,
 		Stderr: stderr,
 		Now:    now,
-		Getenv: getenv,
 
 		CorePath: corePath,
 
 		StateRoot:  func() string { return stateRoot },
-		ConfigRoot: func() string { return configRoot },
 		ConfigPath: func() string { return configPath },
 		EdgesRoot:  func() string { return edgesRoot },
 		LogRoot:    func() string { return logRoot },

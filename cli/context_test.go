@@ -251,7 +251,7 @@ func TestProbeNudgeStartsOnlyAnExecutableCore(t *testing.T) {
 		core := filepath.Join(dir, "ccmorph-core")
 		// Hold syscall.ForkLock across open+write+close so a concurrent t.Parallel() fork
 		// on Linux cannot inherit the write fd and trigger ETXTBSY (golang/go#22315);
-		// matches util/adapter_start_test.go:fakeCore.
+		// matches cli/ops/adapter_start_test.go:fakeCore.
 		syscall.ForkLock.Lock()
 		err := os.WriteFile(core, []byte("#!/bin/sh\nexit 0\n"), 0o600)
 		syscall.ForkLock.Unlock()
