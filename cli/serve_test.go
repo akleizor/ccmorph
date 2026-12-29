@@ -1,11 +1,13 @@
 package cli
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,7 +19,7 @@ import (
 // fakeDaemonExec returns a POSIX sh snippet that delegates `ccmorph-core daemon`
 // invocations to tests/fake_daemon.py so shell-script test doubles exercise the
 // real production daemon.sock /lease protocol, and registers t.Cleanup to drain
-// the test daemon before t.TempDir() tears down.
+// and reap every spawned test daemon before t.TempDir() tears down.
 func fakeDaemonExec(t *testing.T, stateDir string) string {
 	t.Helper()
 	_, thisFile, _, ok := runtime.Caller(0)
@@ -25,18 +27,50 @@ func fakeDaemonExec(t *testing.T, stateDir string) string {
 		t.Fatal("runtime.Caller failed")
 	}
 	script := filepath.Join(filepath.Dir(filepath.Dir(thisFile)), "tests", "fake_daemon.py")
+	pidFile := filepath.Join(t.TempDir(), "fake-daemon.pids")
 	t.Cleanup(func() {
 		sock := daemonclient.DaemonSocketPath(stateDir)
 		_ = daemonclient.SendDaemonDrain(sock)
-		deadline := time.Now().Add(time.Second)
+		pids := readRecordedPIDs(pidFile)
+		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
-			if _, err := os.Stat(sock); os.IsNotExist(err) {
+			if _, err := os.Stat(sock); os.IsNotExist(err) && allPIDsGone(pids) {
 				return
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
+		for _, pid := range pids {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+		killDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(killDeadline) && !allPIDsGone(pids) {
+			time.Sleep(10 * time.Millisecond)
+		}
 	})
-	return "if [ \"$1\" = daemon ]; then shift; exec python3 " + shellQuote(script) + " \"$0\" " + shellQuote("ver:"+Version) + " \"$@\"; fi\n"
+	return "if [ \"$1\" = daemon ]; then shift; printf '%s\\n' \"$$\" >> " + shellQuote(pidFile) + "; exec python3 " + shellQuote(script) + " \"$0\" " + shellQuote("ver:"+Version) + " \"$@\"; fi\n"
+}
+
+func readRecordedPIDs(path string) []int {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var pids []int
+	for _, line := range strings.Fields(string(raw)) {
+		if pid, err := strconv.Atoi(line); err == nil && pid > 0 {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+func allPIDsGone(pids []int) bool {
+	for _, pid := range pids {
+		if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+			return false
+		}
+	}
+	return true
 }
 
 type daemonServer struct {

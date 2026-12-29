@@ -384,8 +384,8 @@ func OnDiskBinaryOutdated(runningID, path string, versionOf func(string) string)
 			return IsCoreIdentityOlder(runningID, fileID)
 		}
 	}
-	runningVersion := fmt.Sprintf("%d.%d.%d", rv[0], rv[1], rv[2])
-	return IsCoreIdentityOlder(runningID, BinaryIdentity(path, runningVersion))
+	fileID := fmt.Sprintf("%d.%d.%d|%d|ondisk", rv[0], rv[1], rv[2], fi.ModTime().UnixNano())
+	return IsCoreIdentityOlder(runningID, fileID)
 }
 
 func probeHealth(port string) (coreID string, ok bool) {

@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"unicode"
@@ -651,30 +652,67 @@ deps:
 // than reimplementing module resolution, build tags, or the standard importer.
 type typedGuardScan func(*token.FileSet, []*ast.File, *types.Package, *types.Info) []string
 
+type typedBuildPkg struct {
+	fset  *token.FileSet
+	files []*ast.File
+	pkg   *types.Package
+	info  *types.Info
+}
+
+type typedBuild struct {
+	targetOS, arch string
+	pkgs           []typedBuildPkg
+}
+
+var (
+	typedBuildsOnce sync.Once
+	typedBuildsData []typedBuild
+	typedBuildsErr  error
+)
+
+func loadTypedBuilds(root string) ([]typedBuild, error) {
+	typedBuildsOnce.Do(func() {
+		platforms := []string{"darwin/arm64", "linux/arm64", "linux/amd64", "freebsd/arm64"}
+		if runtime.GOOS != "darwin" && runtime.GOOS != "linux" && runtime.GOOS != "freebsd" {
+			platforms = append(platforms, runtime.GOOS+"/"+runtime.GOARCH)
+		}
+		for _, platform := range platforms {
+			targetOS, arch, _ := strings.Cut(platform, "/")
+			pkgs, err := loadTypedBuild(root, targetOS, arch)
+			if err != nil {
+				typedBuildsErr = err
+				return
+			}
+			typedBuildsData = append(typedBuildsData, typedBuild{targetOS: targetOS, arch: arch, pkgs: pkgs})
+		}
+	})
+	return typedBuildsData, typedBuildsErr
+}
+
 func walkTypedPackages(t *testing.T, visit typedGuardScan) {
 	t.Helper()
-	root := repoRoot(t)
-	// Linux has separate arm64 and non-arm64 sources. FreeBSD also selects
-	// the portable fallbacks that neither of the release OSes compiles.
-	for _, platform := range []string{"darwin/arm64", "linux/arm64", "linux/amd64", "freebsd/arm64"} {
-		targetOS, arch, _ := strings.Cut(platform, "/")
-		walkTypedBuild(t, root, targetOS, arch, visit)
+	builds, err := loadTypedBuilds(repoRoot(t))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" && runtime.GOOS != "freebsd" {
-		walkTypedBuild(t, root, runtime.GOOS, runtime.GOARCH, visit)
+	for _, b := range builds {
+		for _, p := range b.pkgs {
+			for _, finding := range visit(p.fset, p.files, p.pkg, p.info) {
+				t.Errorf("%s/%s: %s", b.targetOS, b.arch, finding)
+			}
+		}
 	}
 }
 
-func walkTypedBuild(t *testing.T, root, targetOS, arch string, visit typedGuardScan) {
-	t.Helper()
-	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-export", "-json=ImportPath,Dir,GoFiles,Export,DepOnly", "./...")
+func loadTypedBuild(root, targetOS, arch string) ([]typedBuildPkg, error) {
+	cmd := exec.Command("go", "list", "-deps", "-export", "-json=ImportPath,Dir,GoFiles,Export,DepOnly", "./...")
 	cmd.Dir = root
 	cmd.Env = append(cmd.Environ(), "GOOS="+targetOS, "GOARCH="+arch, "CGO_ENABLED=0")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("load Go packages for %s/%s: %v\n%s", targetOS, arch, err, stderr.String())
+		return nil, fmt.Errorf("load Go packages for %s/%s: %v\n%s", targetOS, arch, err, stderr.String())
 	}
 	type listedPackage struct {
 		ImportPath, Dir, Export string
@@ -687,7 +725,7 @@ func walkTypedBuild(t *testing.T, root, targetOS, arch string, visit typedGuardS
 	for dec.More() {
 		var pkg listedPackage
 		if err := dec.Decode(&pkg); err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
 		exports[pkg.ImportPath] = pkg.Export
 		if !pkg.DepOnly {
@@ -695,35 +733,45 @@ func walkTypedBuild(t *testing.T, root, targetOS, arch string, visit typedGuardS
 		}
 	}
 	if len(packages) == 0 {
-		t.Fatal("typed guards scanned zero Go packages")
+		return nil, fmt.Errorf("typed guards scanned zero Go packages")
 	}
 	fset := token.NewFileSet()
 	imp := importer.ForCompiler(fset, "gc", func(name string) (io.ReadCloser, error) {
 		return os.Open(exports[name])
 	})
+	out := make([]typedBuildPkg, 0, len(packages))
 	for _, listed := range packages {
 		dir, err := filepath.Rel(root, listed.Dir)
 		if err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
 		var files []*ast.File
 		for _, name := range listed.GoFiles {
 			name := filepath.Join(dir, name)
 			src, err := os.ReadFile(filepath.Join(root, name))
 			if err != nil {
-				t.Fatal(err)
+				return nil, err
 			}
 			f, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
 			if err != nil {
-				t.Fatal(err)
+				return nil, err
 			}
 			files = append(files, f)
 		}
-		pkg, info := guardTypeCheck(t, fset, types.Config{Importer: imp, Sizes: types.SizesFor("gc", arch)}, listed.ImportPath, files)
-		for _, finding := range visit(fset, files, pkg, info) {
-			t.Errorf("%s/%s: %s", targetOS, arch, finding)
+		info := &types.Info{
+			Types:      map[ast.Expr]types.TypeAndValue{},
+			Defs:       map[*ast.Ident]types.Object{},
+			Uses:       map[*ast.Ident]types.Object{},
+			Selections: map[*ast.SelectorExpr]*types.Selection{},
 		}
+		cfg := types.Config{Importer: imp, Sizes: types.SizesFor("gc", arch)}
+		pkg, err := cfg.Check(listed.ImportPath, fset, files, info)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, typedBuildPkg{fset: fset, files: files, pkg: pkg, info: info})
 	}
+	return out, nil
 }
 
 func guardTypeCheck(t *testing.T, fset *token.FileSet, cfg types.Config, importPath string, files []*ast.File) (*types.Package, *types.Info) {

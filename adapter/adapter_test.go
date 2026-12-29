@@ -65,6 +65,22 @@ func TestMain(m *testing.M) {
 	}
 	testStateRoot = root
 	os.Setenv("XDG_STATE_HOME", root)
+	// Seed fresh empty price-book caches for loopback/fallback so adapter tests
+	// never issue live HTTPS fetches to models.dev or block on pricesWait.
+	stateDir := filepath.Join(root, "ccmorph")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		panic(err)
+	}
+	now := time.Now().Unix()
+	for _, item := range [][2]string{
+		{"prices-127.0.0.1.json", "127.0.0.1"},
+		{"prices-owned-any.json", "owned:any"},
+	} {
+		doc := fmt.Sprintf(`{"host":%q,"fetched":%d,"models":{}}`, item[1], now)
+		if err := os.WriteFile(filepath.Join(stateDir, item[0]), []byte(doc), 0o600); err != nil {
+			panic(err)
+		}
+	}
 	os.Exit(m.Run())
 }
 

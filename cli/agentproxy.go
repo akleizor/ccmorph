@@ -439,8 +439,9 @@ func (h *agentHop) targetResolver(l *runtimeEnv, cfg gatewayd.TargetCacheConfig)
 		cfg.GatewayIdle = idleSubagentHold
 	}
 	if cfg.Gateway == nil {
+		launcherPID := l.launcherPID
 		cfg.Gateway = func(t agentproxy.Target, pick agentproxy.Pick) (agentproxy.Target, func() bool, error) {
-			return resolveSessionGateway(cfg, l.launcherPID, t, pick)
+			return resolveSessionGateway(cfg, launcherPID, t, pick)
 		}
 	}
 	h.mu.Lock()
