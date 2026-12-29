@@ -108,141 +108,208 @@ func directCallOperand(n ast.Node, stack []ast.Node) bool {
 	return false
 }
 
-// Only prove values that are stable across all writes. Dynamic parameters,
-// channel receives, range values and indirect mutations stay unknown.
-type signalValues struct {
+// Prove values only when all recorded writes agree. This is package-wide
+// assignment tracking, not control-flow or pointer analysis.
+type guardValues struct {
 	info    *types.Info
-	local   map[*types.Var][]ast.Expr
+	pkg     *types.Package
+	writes  map[*types.Var][]ast.Expr
 	unknown map[*types.Var]bool
 }
 
-func (v signalValues) object(e ast.Expr) *types.Var {
-	id, ok := ast.Unparen(e).(*ast.Ident)
-	if !ok {
-		return nil
-	}
-	obj := v.info.ObjectOf(id)
-	if variable, ok := obj.(*types.Var); ok && variable.Pkg() != nil && variable.Parent() != variable.Pkg().Scope() {
-		return variable
+func guardVar(e ast.Expr, info *types.Info) *types.Var {
+	if id := guardIdent(e); id != nil {
+		if v, ok := info.ObjectOf(id).(*types.Var); ok && v.Name() != "_" {
+			return v.Origin()
+		}
 	}
 	return nil
 }
 
-func (v signalValues) record(lhs ast.Expr, rhs []ast.Expr, i int) {
-	if obj := v.object(lhs); obj != nil {
-		if i < len(rhs) {
-			v.local[obj] = append(v.local[obj], rhs[i])
-		} else {
-			v.unknown[obj] = true
+func visitStructLiteral(lit *ast.CompositeLit, info *types.Info, visit func(*types.Var, ast.Expr)) {
+	typ := info.TypeOf(lit)
+	if ptr, ok := types.Unalias(typ).(*types.Pointer); ok {
+		typ = ptr.Elem()
+	}
+	if st, ok := typ.Underlying().(*types.Struct); ok {
+		for i, elt := range lit.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				visit(guardVar(kv.Key, info), kv.Value)
+			} else {
+				visit(st.Field(i).Origin(), elt)
+			}
 		}
 	}
 }
 
-func collectSignalValues(files []*ast.File, info *types.Info) signalValues {
-	v := signalValues{info, map[*types.Var][]ast.Expr{}, map[*types.Var]bool{}}
+func collectGuardValues(files []*ast.File, pkg *types.Package, info *types.Info) guardValues {
+	v := guardValues{info, pkg, map[*types.Var][]ast.Expr{}, map[*types.Var]bool{}}
+	record := func(lhs *types.Var, rhs ast.Expr) {
+		if lhs != nil {
+			v.writes[lhs] = append(v.writes[lhs], rhs)
+		}
+	}
+	assign := func(lhs ast.Expr, rhs []ast.Expr, i int) {
+		obj := guardVar(lhs, info)
+		if i < len(rhs) {
+			record(obj, rhs[i])
+		} else {
+			v.unknown[obj] = true
+		}
+	}
 	for _, file := range files {
 		for n := range ast.Preorder(file) {
 			switch n := n.(type) {
+			case *ast.FuncType:
+				for _, field := range n.Params.List {
+					for _, id := range field.Names {
+						v.unknown[guardVar(id, info)] = true
+					}
+				}
 			case *ast.ValueSpec:
 				for i, id := range n.Names {
 					if len(n.Values) == 0 {
-						if obj := v.object(id); obj != nil {
-							v.local[obj] = append(v.local[obj], nil) // implicit zero
-						}
+						record(guardVar(id, info), nil) // implicit zero
 					} else {
-						v.record(id, n.Values, i)
+						assign(id, n.Values, i)
 					}
 				}
 			case *ast.AssignStmt:
 				for i, lhs := range n.Lhs {
 					if n.Tok == token.ASSIGN || n.Tok == token.DEFINE {
-						v.record(lhs, n.Rhs, i)
+						assign(lhs, n.Rhs, i)
 					} else {
-						v.unknown[v.object(lhs)] = true
+						v.unknown[guardVar(lhs, info)] = true
 					}
 				}
 			case *ast.RangeStmt:
-				v.unknown[v.object(n.Key)], v.unknown[v.object(n.Value)] = true, true
+				v.unknown[guardVar(n.Key, info)], v.unknown[guardVar(n.Value, info)] = true, true
 			case *ast.IncDecStmt:
-				v.unknown[v.object(n.X)] = true
+				v.unknown[guardVar(n.X, info)] = true
 			case *ast.UnaryExpr:
 				if n.Op == token.AND {
-					v.unknown[v.object(n.X)] = true
+					v.unknown[guardVar(n.X, info)] = true
 				}
+			case *ast.CompositeLit:
+				visitStructLiteral(n, info, record)
 			}
 		}
 	}
 	return v
 }
 
-func (v signalValues) stableInt(e ast.Expr, want constant.Value, seen map[*types.Var]bool) bool {
-	if e == nil {
-		return constant.Sign(want) == 0
-	}
-	e = ast.Unparen(e)
-	if value := v.info.Types[e].Value; value != nil {
-		return value.Kind() == constant.Int && constant.Compare(value, token.EQL, want)
-	}
-	if call, ok := e.(*ast.CallExpr); ok && len(call.Args) == 1 && v.info.Types[call.Fun].IsType() {
-		// A zero integer survives an integer conversion unchanged.
-		return constant.Sign(want) == 0 && v.stableInt(call.Args[0], want, seen)
-	}
-	obj := v.object(e)
-	writes := v.local[obj]
-	if len(writes) == 0 || v.unknown[obj] || seen[obj] {
-		return false
-	}
-	seen[obj] = true
-	defer delete(seen, obj)
-	for _, rhs := range writes {
-		if !v.stableInt(rhs, want, seen) {
+func (v guardValues) matches(e ast.Expr, all bool, match func(ast.Expr, func(ast.Expr) bool) bool) bool {
+	seen := map[*types.Var]bool{}
+	var visit func(ast.Expr) bool
+	visit = func(e ast.Expr) bool {
+		if e != nil {
+			e = ast.Unparen(e)
+		}
+		if match(e, visit) {
+			return true
+		}
+		obj := guardVar(e, v.info)
+		if obj == nil || (all && v.unknown[obj]) || seen[obj] {
 			return false
 		}
+		writes := v.writes[obj]
+		if len(writes) == 0 {
+			return obj.IsField() && obj.Pkg() == v.pkg && match(nil, visit)
+		}
+		seen[obj] = true
+		defer delete(seen, obj)
+		if all {
+			return !slices.ContainsFunc(writes, func(rhs ast.Expr) bool { return !visit(rhs) })
+		}
+		return slices.ContainsFunc(writes, visit)
 	}
-	return true
+	return visit(e)
 }
 
-func scanLivenessProbes(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
-	values := collectSignalValues(files, info)
-	var killTrap constant.Value
+func (v guardValues) stableInt(e ast.Expr, want int64) bool {
+	return v.matches(e, true, func(e ast.Expr, visit func(ast.Expr) bool) bool {
+		if e == nil {
+			return want == 0
+		}
+		if value := v.info.Types[e].Value; value != nil && value.Kind() == constant.Int {
+			n, ok := constant.Int64Val(value)
+			return ok && n == want
+		}
+		// A zero integer survives an integer conversion unchanged.
+		call, ok := e.(*ast.CallExpr)
+		return want == 0 && ok && len(call.Args) == 1 && v.info.Types[call.Fun].IsType() && visit(call.Args[0])
+	})
+}
+
+func syscallTrap(pkg *types.Package, name string) (int64, bool) {
 	for _, imp := range pkg.Imports() {
 		if imp.Path() == "syscall" {
-			if trap, ok := imp.Scope().Lookup("SYS_KILL").(*types.Const); ok {
-				killTrap = trap.Val()
+			if trap, ok := imp.Scope().Lookup(name).(*types.Const); ok {
+				return constant.Int64Val(trap.Val())
 			}
 		}
 	}
-	is := func(e ast.Expr, want constant.Value) bool {
-		return values.stableInt(e, want, map[*types.Var]bool{})
+	return 0, false
+}
+
+func processSignalMethod(e ast.Expr, info *types.Info, kind types.SelectionKind) bool {
+	sel, _ := e.(*ast.SelectorExpr)
+	method := info.Selections[sel]
+	if method == nil || method.Kind() != kind || method.Obj().Name() != "Signal" {
+		return false
 	}
-	zero := constant.MakeInt64(0)
+	ptr, ok := types.Unalias(method.Obj().(*types.Func).Signature().Recv().Type()).(*types.Pointer)
+	if !ok {
+		return false
+	}
+	recv, ok := types.Unalias(ptr.Elem()).(*types.Named)
+	return ok && recv.Obj().Name() == "Process" && recv.Obj().Pkg() != nil && recv.Obj().Pkg().Path() == "os"
+}
+
+func scanLivenessProbes(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	values := collectGuardValues(files, pkg, info)
+	killTrap, hasKillTrap := syscallTrap(pkg, "SYS_KILL")
 	return scanGuardNodes(fset, files, "util/proc", func(n ast.Node, stack []ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.Ident:
 			return guardMember(x, info, "syscall") == "Kill" && !directCallOperand(x, stack)
 		case *ast.CallExpr:
-			id := guardIdent(x.Fun)
-			switch guardMember(id, info, "syscall") {
+			switch guardMember(guardIdent(x.Fun), info, "syscall") {
 			case "Kill":
-				return len(x.Args) == 2 && is(x.Args[1], zero)
+				return len(x.Args) == 2 && values.stableInt(x.Args[1], 0)
 			case "Syscall", "Syscall6", "RawSyscall", "RawSyscall6":
-				return len(x.Args) >= 3 && killTrap != nil && is(x.Args[0], killTrap) && is(x.Args[2], zero)
+				return len(x.Args) >= 3 && hasKillTrap && values.stableInt(x.Args[0], killTrap) && values.stableInt(x.Args[2], 0)
 			}
-			obj := info.Uses[id]
-			return obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "os" && obj.Name() == "Signal" && len(x.Args) == 1 && is(x.Args[0], zero)
+			switch len(x.Args) {
+			case 1:
+				return values.matches(x.Fun, true, func(e ast.Expr, _ func(ast.Expr) bool) bool { return processSignalMethod(e, info, types.MethodVal) }) && values.stableInt(x.Args[0], 0)
+			case 2:
+				return values.matches(x.Fun, true, func(e ast.Expr, _ func(ast.Expr) bool) bool { return processSignalMethod(e, info, types.MethodExpr) }) && values.stableInt(x.Args[1], 0)
+			}
 		}
 		return false
 	})
 }
 
-func scanDirectFlock(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+func scanDirectFlock(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	values := collectGuardValues(files, pkg, info)
+	flock, hasFlock := syscallTrap(pkg, "SYS_FLOCK")
+	fcntl, hasFcntl := syscallTrap(pkg, "SYS_FCNTL")
 	return scanGuardNodes(fset, files, "util/paths", func(n ast.Node, _ []ast.Node) bool {
-		id, ok := n.(*ast.Ident)
-		if !ok {
-			return false
+		switch n := n.(type) {
+		case *ast.Ident:
+			name := guardMember(n, info, "syscall")
+			return name == "Flock" || name == "FcntlFlock" || name == "SYS_FLOCK"
+		case *ast.CallExpr:
+			switch guardMember(guardIdent(n.Fun), info, "syscall") {
+			case "Syscall", "Syscall6", "RawSyscall", "RawSyscall6":
+				trap := n.Args[0]
+				// Direct SYS_FLOCK references are already reported at the identifier.
+				return (hasFcntl && values.stableInt(trap, fcntl)) ||
+					(hasFlock && guardMember(guardIdent(trap), info, "syscall") != "SYS_FLOCK" && values.stableInt(trap, flock))
+			}
 		}
-		name := guardMember(id, info, "syscall")
-		return name == "Flock" || name == "FcntlFlock" || name == "SYS_FLOCK"
+		return false
 	})
 }
 
@@ -295,7 +362,12 @@ var sharedFixtureImporter = &lockedImporter{imp: importer.ForCompiler(token.NewF
 
 func assertGuardFixture(t *testing.T, path, src string, scan typedGuardScan, lines ...int) {
 	t.Helper()
-	got := typedGuardFixture(t, fstest.MapFS{path: {Data: []byte(src)}}, sharedFixtureImporter, scan)
+	assertGuardFixtureFiles(t, fstest.MapFS{path: {Data: []byte(src)}}, path, scan, lines...)
+}
+
+func assertGuardFixtureFiles(t *testing.T, tree fstest.MapFS, path string, scan typedGuardScan, lines ...int) {
+	t.Helper()
+	got := typedGuardFixture(t, tree, sharedFixtureImporter, scan)
 	var want []string
 	for _, line := range lines {
 		want = append(want, fmt.Sprintf("%s:%d", path, line))
@@ -354,6 +426,37 @@ func local(pid int, signals chan os.Signal) {
  _ = sys.Kill(pid, later)
 }
 `, scanLivenessProbes, 4, 6, 7, 8, 9, 10, 11, 15, 18, 20, 21, 26, 29)
+	assertGuardFixtureFiles(t, fstest.MapFS{
+		"pkg/defs.go": {Data: []byte(`package pkg
+import "syscall"
+var implicit syscall.Signal
+var explicit = syscall.Signal(0)
+var real syscall.Signal
+func install() { real = syscall.SIGTERM }
+type holder struct { implicit, explicit, real syscall.Signal }
+`)},
+		"pkg/use.go": {Data: []byte(`package pkg
+import ("os"; "os/exec"; "syscall")
+func sample(p *os.Process, cmd *exec.Cmd, sig os.Signal, ch chan os.Signal) {
+ _ = syscall.Kill(p.Pid, implicit)
+ _ = p.Signal(explicit)
+ x := holder{explicit: syscall.Signal(0), real: syscall.SIGTERM}
+ _ = syscall.Kill(p.Pid, x.implicit)
+ _ = p.Signal(x.explicit)
+ f := p.Signal
+ _ = f(syscall.Signal(0))
+ alias := f
+ _ = alias(explicit)
+ method := (*os.Process).Signal
+ _ = method(p, implicit)
+ _ = (*os.Process).Signal(p, explicit)
+ _ = p.Signal(real)
+ _ = f(x.real)
+ _ = method(p, <-ch)
+ _ = cmd.Process.Signal(sig)
+}
+`)},
+	}, "pkg/use.go", scanLivenessProbes, 4, 5, 7, 8, 10, 12, 14, 15)
 	assertGuardFixture(t, "pkg/dot.go", `package pkg; import . "syscall"; var k = Kill`, scanLivenessProbes, 1)
 	assertGuardFixture(t, "util/proc/ok.go", `package proc; import "syscall"; var k = syscall.Kill`, scanLivenessProbes)
 }
@@ -380,7 +483,187 @@ var dotFlock = Flock
 func f() { _, _, _ = RawSyscall(SYS_FLOCK, 0, 0, 0) }
 func ok(SYS_FLOCK int) int { return SYS_FLOCK }
 `, scanDirectFlock, 3, 4)
-	assertGuardFixture(t, "util/paths/ok.go", `package paths; import "syscall"; var f = syscall.Flock`, scanDirectFlock)
+	const rawFcntl = `package pkg
+import s "syscall"
+const trap = s.SYS_FCNTL
+func use(fd, lock uintptr) {
+ _, _, _ = s.Syscall(s.SYS_FCNTL, fd, s.F_SETLK, lock)
+ _, _, _ = s.RawSyscall(trap, fd, s.F_SETLK, lock)
+ local := uintptr(trap)
+ _, _, _ = s.Syscall6(local, fd, s.F_SETLK, lock, 0, 0, 0)
+ _, _, _ = s.RawSyscall6(local, fd, s.F_SETLK, lock, 0, 0, 0)
+ _, _, _ = s.Syscall(s.SYS_GETPID, 0, 0, 0)
+}
+`
+	assertGuardFixture(t, "pkg/raw.go", rawFcntl, scanDirectFlock, 5, 6, 8, 9)
+	assertGuardFixture(t, "util/paths/ok.go", rawFcntl, scanDirectFlock)
+
+}
+
+const guardModulePrefix = "github.com/akleizor/ccmorph/"
+
+// Index interface methods mentioned anywhere in this build, including the
+// parameter and return types of imported calls. A matching name is not enough:
+// the receiver must implement the entire interface.
+func forwardingInterfaces(pkgs []typedBuildPkg) map[string][]*types.Interface {
+	interfaces := map[string][]*types.Interface{}
+	seen := map[types.Type]bool{}
+	seenInterfaces := map[*types.Interface]bool{}
+	var collect func(types.Type)
+	collect = func(typ types.Type) {
+		if typ == nil || seen[typ] {
+			return
+		}
+		seen[typ] = true
+		switch t := typ.Underlying().(type) {
+		case *types.Interface:
+			if t.IsMethodSet() && !seenInterfaces[t] {
+				seenInterfaces[t] = true
+				for i := range t.NumMethods() {
+					id := t.Method(i).Id()
+					interfaces[id] = append(interfaces[id], t)
+				}
+			}
+		case *types.Signature:
+			collect(t.Params())
+			collect(t.Results())
+		case *types.Tuple:
+			for i := range t.Len() {
+				collect(t.At(i).Type())
+			}
+		}
+	}
+	for _, p := range pkgs {
+		for _, tv := range p.info.Types {
+			collect(tv.Type)
+		}
+	}
+	return interfaces
+}
+
+func forwardingCall(fn *ast.FuncDecl) *ast.CallExpr {
+	if fn.Body == nil || len(fn.Body.List) != 1 {
+		return nil
+	}
+	var expr ast.Expr
+	switch stmt := fn.Body.List[0].(type) {
+	case *ast.ReturnStmt:
+		if len(stmt.Results) == 1 {
+			expr = stmt.Results[0]
+		}
+	case *ast.ExprStmt:
+		expr = stmt.X
+	}
+	call, _ := ast.Unparen(expr).(*ast.CallExpr)
+	return call
+}
+
+func scanPureForwardingWrappers(pkgs []typedBuildPkg) []string {
+	interfaces := forwardingInterfaces(pkgs)
+	var findings []string
+	for _, p := range pkgs {
+		for _, f := range p.files {
+			for _, decl := range f.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok {
+					continue
+				}
+				call := forwardingCall(fn)
+				if call == nil {
+					continue
+				}
+				target := calleeFunc(call, p.info)
+				if target == nil || target.Pkg() == nil || target.Pkg() == p.pkg ||
+					!strings.HasPrefix(target.Pkg().Path(), guardModulePrefix) || target.Signature().Recv() != nil {
+					continue
+				}
+				wrapper := p.info.Defs[fn.Name].(*types.Func)
+				sig := wrapper.Signature()
+				if len(call.Args) != sig.Params().Len() {
+					continue
+				}
+				allForwarded := true
+				for i, arg := range call.Args {
+					id, ok := ast.Unparen(arg).(*ast.Ident)
+					if !ok || p.info.Uses[id] != sig.Params().At(i) {
+						allForwarded = false
+						break
+					}
+				}
+				if !allForwarded {
+					continue
+				}
+				// The call is to a package function with only wrapper parameters, so
+				// any method receiver is unused. Keep actual interface implementations.
+				if recv := sig.Recv(); recv != nil && slices.ContainsFunc(interfaces[wrapper.Id()], func(iface *types.Interface) bool {
+					return types.Implements(recv.Type(), iface)
+				}) {
+					continue
+				}
+				findings = append(findings, fmt.Sprintf("%s: %s only forwards to %s", p.fset.PositionFor(fn.Pos(), false), wrapper.FullName(), target.FullName()))
+			}
+		}
+	}
+	return findings
+}
+
+func TestNoPureForwardingWrappers(t *testing.T) {
+	t.Parallel()
+	builds, err := loadTypedBuilds(repoRoot(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, b := range builds {
+		for _, finding := range scanPureForwardingWrappers(b.pkgs) {
+			if !seen[finding] {
+				t.Error(finding)
+				seen[finding] = true
+			}
+		}
+	}
+}
+
+func TestNoPureForwardingWrappersFixture(t *testing.T) {
+	t.Parallel()
+	const leafPath = guardModulePrefix + "fixture/leaf"
+	fset := token.NewFileSet()
+	leaf, err := parser.ParseFile(fset, "leaf.go", `package leaf
+func Run(dir string, args ...string) string { return dir }
+func Use(dir string) {}
+`, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafPkg, _ := guardTypeCheck(t, fset, types.Config{}, leafPath, []*ast.File{leaf})
+	imp := guardBuildImporter{external: sharedFixtureImporter, checked: map[string]*types.Package{leafPath: leafPkg}}
+	src := `package fixture
+import ("` + leafPath + `"; "strings")
+func plain(dir string, args ...string) string { return leaf.Run(dir, args...) }
+type wizard struct{ dir string }
+func (w *wizard) auth(dir string, args ...string) string { return leaf.Run(dir, args...) }
+func (_ wizard) bare(dir string) { leaf.Use(dir) }
+func bound(args ...string) string { return leaf.Run("default", args...) }
+func (w wizard) withReceiver(args ...string) string { return leaf.Run(w.dir, args...) }
+func standard(s string) string { return strings.TrimSpace(s) }
+func reorder(a, b string) string { return leaf.Run(b, a) }
+func (wizard) Run(dir string, args ...string) string { return leaf.Run(dir, args...) }
+var _ interface{ Run(string, ...string) string } = wizard{}
+`
+	got := typedGuardFixture(t, fstest.MapFS{
+		"pkg/wrapper.go":      {Data: []byte(src)},
+		"pkg/wrapper_test.go": {Data: []byte(`package fixture; import "` + leafPath + `"; func testOnly(s string) { leaf.Use(s) }`)},
+	}, imp, func(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+		return scanPureForwardingWrappers([]typedBuildPkg{{fset: fset, files: files, pkg: pkg, info: info}})
+	})
+	want := []string{
+		"pkg/wrapper.go:3:1: example.com/fixture.plain only forwards to " + leafPath + ".Run",
+		"pkg/wrapper.go:5:1: (*example.com/fixture.wizard).auth only forwards to " + leafPath + ".Run",
+		"pkg/wrapper.go:6:1: (example.com/fixture.wizard).bare only forwards to " + leafPath + ".Use",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("fixture findings = %q, want %q", got, want)
+	}
 }
 
 func TestShellQuoteSingleOwner(t *testing.T) {
@@ -465,18 +748,99 @@ func projectFrontmatterJoin(file string, call *ast.CallExpr, stack []ast.Node, i
 	return false
 }
 
-func scanClaudeHomeBuild(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
-	return scanGuardNodes(fset, files, "util/paths", func(n ast.Node, stack []ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok {
-			id := guardIdent(call.Fun)
-			if guardMember(id, info, "path/filepath") == "Join" || guardMember(id, info, "path") == "Join" {
-				for _, arg := range call.Args {
-					if guardString(arg, info) == ".claude" {
-						return !projectFrontmatterJoin(fset.PositionFor(call.Pos(), false).Filename, call, stack, info)
-					}
+// The saved host record lives under the named project's logical folder, not
+// the user's Claude home. Match the actual call, not every join in pointer.go.
+func projectSavedHostJoin(file string, call *ast.CallExpr, stack []ast.Node, info *types.Info) bool {
+	if file != "rc/pointer.go" || len(call.Args) != 2 || guardString(call.Args[0], info) != ".claude" || guardString(call.Args[1], info) != "rc-host.json" {
+		return false
+	}
+	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || info.Selections[sel] == nil || sel.Sel.Name != "join" {
+		return false
+	}
+	base, ok := ast.Unparen(sel.X).(*ast.CallExpr)
+	if !ok || len(base.Args) != 1 {
+		return false
+	}
+	ctor := calleeFunc(base, info)
+	if ctor == nil || ctor.Pkg() == nil || ctor.Pkg() != info.Selections[sel].Obj().Pkg() || ctor.Name() != "newLogicalPath" {
+		return false
+	}
+	for _, node := range stack {
+		if fn, ok := node.(*ast.FuncDecl); ok && fn.Name.Name == "SavedHostPath" && fn.Recv == nil {
+			params := info.Defs[fn.Name].(*types.Func).Signature().Params()
+			id, ok := ast.Unparen(base.Args[0]).(*ast.Ident)
+			return ok && params.Len() == 1 && info.Uses[id] == params.At(0)
+		}
+	}
+	return false
+}
+
+func claudeJoin(call *ast.CallExpr, values guardValues) bool {
+	info := values.info
+	claudePart := func(e ast.Expr) bool {
+		return values.matches(e, false, func(e ast.Expr, _ func(ast.Expr) bool) bool {
+			s := guardString(e, info)
+			return s == ".claude" || containsClaudeDir(s)
+		})
+	}
+	id := guardIdent(call.Fun)
+	if guardMember(id, info, "strings") == "Join" {
+		if !values.matches(call.Args[1], false, func(e ast.Expr, _ func(ast.Expr) bool) bool {
+			return guardString(e, info) == "/"
+		}) {
+			return false
+		}
+		return values.matches(call.Args[0], false, func(e ast.Expr, _ func(ast.Expr) bool) bool {
+			lit, ok := e.(*ast.CompositeLit)
+			if !ok || len(lit.Elts) < 2 {
+				return false
+			}
+			return slices.ContainsFunc(lit.Elts, func(e ast.Expr) bool {
+				if kv, ok := e.(*ast.KeyValueExpr); ok {
+					e = kv.Value
 				}
+				return claudePart(e)
+			})
+		})
+	}
+	if guardMember(id, info, "path/filepath") == "Join" || guardMember(id, info, "path") == "Join" {
+		return slices.ContainsFunc(call.Args, claudePart)
+	}
+	if calleeFunc(call, info) == nil {
+		return false
+	}
+	// A method's receiver can be the base path. For a free helper, look
+	// for a separate string operand rather than guessing from its name.
+	sel, _ := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	selection := info.Selections[sel]
+	for i, arg := range call.Args {
+		if !claudePart(arg) {
+			continue
+		}
+		if selection != nil && selection.Kind() == types.MethodVal {
+			return true
+		}
+		for j, base := range call.Args {
+			if i == j {
+				continue
+			}
+			if typ, ok := info.TypeOf(base).Underlying().(*types.Basic); ok && typ.Info()&types.IsString != 0 {
+				return true
 			}
 		}
+	}
+	return false
+}
+
+func scanClaudeHomeBuild(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	values := collectGuardValues(files, pkg, info)
+	return scanGuardNodes(fset, files, "util/paths", func(n ast.Node, stack []ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && claudeJoin(call, values) {
+			file := fset.PositionFor(call.Pos(), false).Filename
+			return !projectFrontmatterJoin(file, call, stack, info) && !projectSavedHostJoin(file, call, stack, info)
+		}
+
 		e, ok := n.(ast.Expr)
 		if !ok {
 			return false
@@ -532,6 +896,42 @@ import ("os"; "path/filepath")
 func frontmatter(cwd, name string) string { return filepath.Join(cwd, ".claude") }
 func other() string { cwd := os.Getenv("HOME"); return filepath.Join(cwd, ".claude") }
 `, scanClaudeHomeBuild, 4)
+	assertGuardFixtureFiles(t, fstest.MapFS{
+		"pkg/defs.go": {Data: []byte(`package pkg
+const dir = ".claude"
+var pkgDir string
+func setDir() { pkgDir = dir }
+`)},
+		"pkg/use.go": {Data: []byte(`package pkg
+import ("os"; "path/filepath"; "strings")
+func combine(a, b string) string { return filepath.Join(a, b) }
+type builder string
+func (b builder) join(elem string) string { return filepath.Join(string(b), elem) }
+func sample(home string) {
+ local := ".claude"
+ _ = filepath.Join(home, local)
+ _ = filepath.Join(home, dir)
+ _ = filepath.Join(home, pkgDir)
+ _ = strings.Join([]string{home, ".claude"}, "/")
+ parts := []string{home, local}
+ _ = strings.Join(parts, string(os.PathSeparator))
+ _ = combine(home, local)
+ _ = builder(home).join(pkgDir)
+ _ = builder(home).join("rc-host.json")
+ _ = strings.Join([]string{home, ".claudette"}, "/")
+ _ = strings.Join([]string{home, ".claude"}, ", ")
+}
+`)},
+	}, "pkg/use.go", scanClaudeHomeBuild, 8, 9, 10, 11, 13, 14, 15)
+	assertGuardFixture(t, "rc/pointer.go", `package rc
+import "path/filepath"
+type logicalPath string
+func newLogicalPath(s string) logicalPath { return logicalPath(s) }
+func (p logicalPath) join(args ...string) logicalPath { return logicalPath(filepath.Join(append([]string{string(p)}, args...)...)) }
+func (p logicalPath) String() string { return string(p) }
+func SavedHostPath(folder string) string { return newLogicalPath(folder).join(".claude", "rc-host.json").String() }
+func unrelated(home string) string { return newLogicalPath(home).join(".claude", "rc-host.json").String() }
+`, scanClaudeHomeBuild, 8)
 	assertGuardFixture(t, "util/paths/home.go", `package paths; var home = "/.claude"`, scanClaudeHomeBuild)
 }
 
@@ -725,10 +1125,12 @@ func zeroHookResult(e ast.Expr, info *types.Info) bool {
 type productionHooks struct {
 	populated map[*types.Var]bool
 	read      map[*types.Var]bool
+	copies    map[*types.Var][]*types.Var
+	declared  map[*types.Var]bool
 }
 
 func functionVar(obj types.Object) *types.Var {
-	if v, ok := obj.(*types.Var); ok {
+	if v, ok := obj.(*types.Var); ok && v != nil {
 		if _, ok := v.Type().Underlying().(*types.Signature); ok {
 			return v.Origin()
 		}
@@ -736,48 +1138,101 @@ func functionVar(obj types.Object) *types.Var {
 	return nil
 }
 
-func (h productionHooks) record(v *types.Var, values []ast.Expr, index int, info *types.Info) {
-	if v != nil && len(values) > 0 && (index >= len(values) || hookValuePresent(values[index], info)) {
+func hookMap(v *types.Var) bool {
+	if v == nil {
+		return false
+	}
+	m, ok := v.Type().Underlying().(*types.Map)
+	if !ok {
+		return false
+	}
+	_, ok = m.Elem().Underlying().(*types.Signature)
+	return ok
+}
+
+func hookStorage(e ast.Expr, info *types.Info) *types.Var {
+	if idx, ok := ast.Unparen(e).(*ast.IndexExpr); ok {
+		v := guardVar(idx.X, info)
+		if hookMap(v) {
+			return v
+		}
+		return nil
+	}
+	v := guardVar(e, info)
+	if functionVar(v) != nil || hookMap(v) {
+		return v
+	}
+	return nil
+}
+
+func (h productionHooks) record(v *types.Var, value ast.Expr, info *types.Info) {
+	if v == nil || value == nil {
+		return
+	}
+	value = ast.Unparen(value)
+	if call, ok := value.(*ast.CallExpr); ok {
+		if info.Types[call.Fun].IsType() {
+			h.record(v, call.Args[0], info)
+			return
+		}
+		if info.Uses[guardIdent(call.Fun)] == types.Universe.Lookup("make") {
+			return // allocating an empty map does not install a hook
+		}
+	}
+	if src := hookStorage(value, info); src != nil {
+		h.copies[src] = append(h.copies[src], v)
+		return
+	}
+	if lit, ok := value.(*ast.CompositeLit); ok {
+		if _, ok := info.TypeOf(lit).Underlying().(*types.Map); ok {
+			for _, entry := range lit.Elts {
+				h.record(v, entry.(*ast.KeyValueExpr).Value, info)
+			}
+			return
+		}
+	}
+	if hookValuePresent(value, info) {
 		h.populated[v] = true
 	}
 }
 
 func (h productionHooks) inspect(f *ast.File, info *types.Info) {
 	writeOnly := map[ast.Expr]bool{}
+	record := func(lhs ast.Expr, values []ast.Expr, i int) {
+		v := hookStorage(lhs, info)
+		if v == nil {
+			return
+		}
+		if id, ok := lhs.(*ast.Ident); ok && info.Defs[id] != nil {
+			h.declared[v] = true
+		}
+		if len(values) > 0 {
+			// Multi-result assignments have an opaque source.
+			h.record(v, values[min(i, len(values)-1)], info)
+		}
+	}
 	for n := range ast.Preorder(f) {
 		switch n := n.(type) {
 		case *ast.ValueSpec:
 			for i, id := range n.Names {
-				h.record(functionVar(info.Defs[id]), n.Values, i, info)
+				record(id, n.Values, i)
 			}
 		case *ast.AssignStmt:
 			for i, lhs := range n.Lhs {
 				writeOnly[ast.Unparen(lhs)] = true
-				h.record(functionVar(info.Uses[guardIdent(lhs)]), n.Rhs, i, info)
+				record(lhs, n.Rhs, i)
 			}
 		case *ast.RangeStmt:
-			if n.Tok == token.ASSIGN {
-				for _, lhs := range []ast.Expr{n.Key, n.Value} {
+			for _, lhs := range []ast.Expr{n.Key, n.Value} {
+				if v := hookStorage(lhs, info); v != nil {
 					writeOnly[ast.Unparen(lhs)] = true
-					if v := functionVar(info.Uses[guardIdent(lhs)]); v != nil {
-						h.populated[v] = true
-					}
+					h.populated[v] = true
 				}
 			}
 		case *ast.CompositeLit:
-			typ := info.TypeOf(n)
-			if ptr, ok := types.Unalias(typ).(*types.Pointer); ok {
-				typ = ptr.Elem() // implicit & in nested composite literals
-			}
-			if st, ok := typ.Underlying().(*types.Struct); ok {
-				for i, elem := range n.Elts {
-					if kv, ok := elem.(*ast.KeyValueExpr); ok {
-						h.record(functionVar(info.Uses[guardIdent(kv.Key)]), []ast.Expr{kv.Value}, 0, info)
-					} else {
-						h.record(functionVar(st.Field(i)), []ast.Expr{elem}, 0, info)
-					}
-				}
-			}
+			visitStructLiteral(n, info, func(field *types.Var, value ast.Expr) {
+				h.record(functionVar(field), value, info)
+			})
 		case *ast.SelectorExpr:
 			if sel := info.Selections[n]; sel != nil && sel.Kind() == types.FieldVal && !writeOnly[n] {
 				if v := functionVar(sel.Obj()); v != nil {
@@ -788,16 +1243,49 @@ func (h productionHooks) inspect(f *ast.File, info *types.Info) {
 	}
 }
 
+func (h productionHooks) resolveCopies() {
+	// Parameters (and externally wired package state) may provide a hook.
+	// Copies of storage declared in this build need a real source; cycles
+	// alone have no source and never enter the queue.
+	for src := range h.copies {
+		if !src.IsField() && !h.declared[src] {
+			h.populated[src] = true
+		}
+	}
+	queue := make([]*types.Var, 0, len(h.populated))
+	for src := range h.populated {
+		queue = append(queue, src)
+	}
+	for i := 0; i < len(queue); i++ {
+		for _, dst := range h.copies[queue[i]] {
+			if !h.populated[dst] {
+				h.populated[dst] = true
+				queue = append(queue, dst)
+			}
+		}
+	}
+}
+
 func scanProductionHooks(pkgs []typedBuildPkg) []string {
-	hooks := productionHooks{populated: map[*types.Var]bool{}, read: map[*types.Var]bool{}}
+	hooks := productionHooks{
+		populated: map[*types.Var]bool{}, read: map[*types.Var]bool{},
+		copies: map[*types.Var][]*types.Var{}, declared: map[*types.Var]bool{},
+	}
 	for _, p := range pkgs {
 		for _, f := range p.files {
 			hooks.inspect(f, p.info)
 		}
 	}
+	hooks.resolveCopies()
 	var findings []string
 	for _, p := range pkgs {
 		for id, obj := range p.info.Defs {
+			if v, ok := obj.(*types.Var); ok && v.Parent() == p.pkg.Scope() && hookMap(v) {
+				if v.Exported() || !hooks.populated[v] {
+					findings = append(findings, p.fset.PositionFor(id.Pos(), false).String())
+				}
+				continue
+			}
 			v := functionVar(obj)
 			if v == nil || v != obj || hooks.populated[v] {
 				continue
@@ -852,13 +1340,32 @@ func setupProd(c *cfg, fn func()) {
  _ = cfg{nil, nil, nil, fn, nil, fn}
 }
 func localOnly() { var empty = func() {}; empty() }
+type copied struct{ self, first, second, wired, copyOfWired func() }
+func copyHooks(c *copied, fn func()) {
+ c.self = c.self
+ c.first = c.second
+ local := c.first
+ c.second = local
+ c.wired = fn
+ c.copyOfWired = c.wired
+ c.copyOfWired()
+}
+type hookTable map[string]callback
+var emptyMap = hookTable{}
+var nilMap = hookTable{"nil": callback(nil)}
+var PublicMap = hookTable{"real": realHook}
+var staticMap = hookTable{"real": realHook}
+var wiredMap = make(hookTable)
+func realHook() { println(1) }
+func wireMap() { wiredMap["real"] = realHook }
 `)},
 		"pkg/wire.go":       {Data: []byte(`package sample; func wire(fn callback) { wired = fn }`)},
 		"pkg/hooks_test.go": {Data: []byte(`package sample; func setup() { empty = func() {}; uninitialized = empty; explicit = empty; _ = cfg{hook: func() { println(1) }} }`)},
 	}
 	got := typedGuardFixture(t, fixture, nil, scanEmptyProductionHookVars)
 	want := []string{"pkg/hooks.go:10:5", "pkg/hooks.go:11:5", "pkg/hooks.go:13:19", "pkg/hooks.go:13:57",
-		"pkg/hooks.go:2:5", "pkg/hooks.go:3:5", "pkg/hooks.go:5:5", "pkg/hooks.go:8:5", "pkg/hooks.go:9:5"}
+		"pkg/hooks.go:22:21", "pkg/hooks.go:22:27", "pkg/hooks.go:22:34", "pkg/hooks.go:2:5",
+		"pkg/hooks.go:33:5", "pkg/hooks.go:34:5", "pkg/hooks.go:35:5", "pkg/hooks.go:3:5", "pkg/hooks.go:5:5", "pkg/hooks.go:8:5", "pkg/hooks.go:9:5"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("fixture findings = %v, want %v", got, want)
 	}

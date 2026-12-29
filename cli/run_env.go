@@ -27,6 +27,7 @@ import (
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 func (flow *sessionState) route(penv []string, port, key string, adapter bool) ([]string, bool) {
@@ -205,14 +206,14 @@ func (flow *sessionState) adapterModel(name string, penv []string, explicit, def
 		model = defaultModel
 	}
 	resolved, ok := resolveTier(model,
-		func(key string) (string, bool) { return envGet(penv, key) },
+		func(key string) (string, bool) { return wire.EnvGet(penv, key) },
 		func(tier string) (string, bool) { return flow.env.profiles.tierAlias(name, tier) })
 	if !ok {
 		origin := profileGuard{env: flow.env}.modelOrigin(name)
 		if explicit != "" {
 			origin = "given with --model"
 		}
-		base, _ := envGet(penv, "ANTHROPIC_BASE_URL")
+		base, _ := wire.EnvGet(penv, "ANTHROPIC_BASE_URL")
 		flow.env.err(ops.UnservedTier(name, modelid.TierWord(model), origin, ops.ServedSample(flow.env.conf(name), flow.routes.listed(base, authKey(penv)))))
 		return "", false
 	}
@@ -232,7 +233,7 @@ func (flow *sessionState) validateFallbackModels(name string, penv, fallbacks []
 	}
 	for _, fb := range fallbacks {
 		resolved, ok := resolveTier(fb,
-			func(k string) (string, bool) { return envGet(penv, k) },
+			func(k string) (string, bool) { return wire.EnvGet(penv, k) },
 			func(tier string) (string, bool) { return flow.env.profiles.tierAlias(name, tier) })
 		if !ok {
 			flow.env.err(ops.UnservedTier(name, modelid.TierWord(fb), "given with --fallback-model", ops.ServedSample(flow.env.conf(name), flow.routes.listed(base, key))))
@@ -379,7 +380,7 @@ func (flow *sessionState) runClaude(env, args []string) int {
 	flow.run.ranClaude = true
 	flow.run.child = cmd.Process
 	flow.mu.Unlock()
-	configDir, _ := envGet(env, "CLAUDE_CONFIG_DIR")
+	configDir, _ := wire.EnvGet(env, "CLAUDE_CONFIG_DIR")
 	if recPath := flow.writeActiveSessionRecord(env, configDir, cmd.Process.Pid); recPath != "" {
 		defer os.Remove(recPath)
 	}
@@ -404,7 +405,7 @@ func (flow *sessionState) runClaude(env, args []string) int {
 }
 
 func (flow *sessionState) writeActiveSessionRecord(env []string, configDir string, claudePID int) string {
-	relayID, ok := envGet(env, "CCMORPH_RELAY_ID")
+	relayID, ok := wire.EnvGet(env, "CCMORPH_RELAY_ID")
 	if !ok || relayID == "" || flow.run.activeSession == nil {
 		return ""
 	}

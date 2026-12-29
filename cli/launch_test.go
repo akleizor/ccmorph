@@ -25,12 +25,14 @@ import (
 
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/cli/gatewayd"
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 func TestStopHelpersConcurrent(t *testing.T) {
@@ -87,13 +89,13 @@ func TestStopHelpersWaitsForInProgressTeardown(t *testing.T) {
 func TestEnvHelpersReadTheLastValue(t *testing.T) {
 	t.Parallel()
 	env := []string{"A=1", "B=x=y", "A=2"}
-	if v, ok := envGet(env, "A"); !ok || v != "2" {
+	if v, ok := wire.EnvGet(env, "A"); !ok || v != "2" {
 		t.Fatalf("A=%q %v", v, ok)
 	}
-	if v, _ := envGet(env, "B"); v != "x=y" {
+	if v, _ := wire.EnvGet(env, "B"); v != "x=y" {
 		t.Fatalf("B=%q", v)
 	}
-	if got := envDrop(env, "A"); !slices.Equal(got, []string{"B=x=y"}) {
+	if got := wire.EnvDrop(env, "A"); !slices.Equal(got, []string{"B=x=y"}) {
 		t.Fatalf("drop: %q", got)
 	}
 	if authKey([]string{"ANTHROPIC_AUTH_TOKEN=t"}) != "t" || authKey([]string{"ANTHROPIC_AUTH_TOKEN=t", "ANTHROPIC_API_KEY=k"}) != "k" {
@@ -801,18 +803,17 @@ func TestHomeUnsetOneProfileRootForLauncherAndProbe(t *testing.T) {
 // `claude auth status` must not see any backend key: a Bedrock/Vertex flag or a
 // socket redirects the check just like an API key.
 func TestClaudeAuthDropsEveryBackendKey(t *testing.T) {
-	l := &launcher{env: envCfg{backend: []string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK"}}}
 	t.Setenv("ANTHROPIC_API_KEY", "leak")
 	t.Setenv("CLAUDE_CODE_USE_BEDROCK", "leak")
 	t.Setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "leak")
-	env := l.adder().claudeAuth(context.Background(), "/tmp/p", "status").Env
+	env := gatewayd.ClaudeAuthCmd(context.Background(), "/tmp/p", "status").Env
 	for _, e := range env {
 		if strings.HasSuffix(e, "=leak") {
 			t.Fatalf("auth status inherited %s", e)
 		}
 	}
 	// add sub reads the email from the profile it just logged into, never the global file.
-	if v, _ := envGet(env, "CLAUDE_CONFIG_DIR"); v != "/tmp/p" {
+	if v, _ := wire.EnvGet(env, "CLAUDE_CONFIG_DIR"); v != "/tmp/p" {
 		t.Fatalf("auth status must run against the given profile dir")
 	}
 }
@@ -2590,8 +2591,8 @@ func TestProbeVerdictSortsEveryStatusIntoItsVerdict(t *testing.T) {
 		{"20", probeOther},
 		{"2000", probeOther},
 	} {
-		if got := probeVerdict(tc.code); got != tc.want {
-			t.Errorf("probeVerdict(%q) = %d, want %d", tc.code, got, tc.want)
+		if got := ops.ProbeVerdict(tc.code); got != tc.want {
+			t.Errorf("ops.ProbeVerdict(%q) = %d, want %d", tc.code, got, tc.want)
 		}
 	}
 }
@@ -3334,7 +3335,7 @@ func TestMeteredLaunchRequiresPrivateGateway(t *testing.T) {
 	l := &launcher{dir: t.TempDir(), launcherPID: os.Getpid(), adapter: adapterState{ticket: &budget.TicketBudget{Reserve: 1}}}
 	defer l.stopHelpers()
 	env := l.runner().proxy.agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=" + up.URL})
-	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
+	base, _ := wire.EnvGet(env, "ANTHROPIC_BASE_URL")
 	if base == up.URL || !strings.HasPrefix(base, "http://127.0.0.1:") {
 		t.Fatal(base)
 	}
@@ -3348,10 +3349,10 @@ func TestMeteredLaunchRequiresPrivateGateway(t *testing.T) {
 	}
 	t.Setenv("NO_PROXY", "*")
 	env = l.runner().proxy.agentProxyEnv("native", nil)
-	if addr, _ := envGet(env, "HTTPS_PROXY"); !strings.HasPrefix(addr, "http://127.0.0.1:") {
+	if addr, _ := wire.EnvGet(env, "HTTPS_PROXY"); !strings.HasPrefix(addr, "http://127.0.0.1:") {
 		t.Fatal("missing native proxy")
 	}
-	if v, ok := envGet(env, "NO_PROXY"); !ok || v == "*" {
+	if v, ok := wire.EnvGet(env, "NO_PROXY"); !ok || v == "*" {
 		t.Fatal("native exemption leaked")
 	}
 	l.stopHelpers()
@@ -3411,7 +3412,7 @@ func TestMeteredLaunchSuppressesRouterAndAllowsProviderBridge(t *testing.T) {
 		adapter:     adapterState{ticket: &budget.TicketBudget{Remaining: 1000, Reserve: 1}, guardedStop: func() {}},
 	}
 	env := l.runner().proxy.agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:19999"})
-	if got, _ := envGet(env, "ANTHROPIC_BASE_URL"); got != "http://127.0.0.1:19999" {
+	if got, _ := wire.EnvGet(env, "ANTHROPIC_BASE_URL"); got != "http://127.0.0.1:19999" {
 		t.Fatalf("metered gateway with guarded adapter should not wrap in router agentproxy, got %q", got)
 	}
 	// Provider bridge refusal applies to static (#1285) budgets, not metered launches (which wrap via agentproxy).

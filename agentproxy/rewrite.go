@@ -33,7 +33,7 @@ type Target struct {
 
 // FirstParty is whether the target is Anthropic's own API, which takes the
 // session's request as it is: only another endpoint needs it made portable.
-func (t Target) FirstParty() bool { return IsFirstPartyHost(t.Base.Hostname()) }
+func (t Target) FirstParty() bool { return netroute.IsFirstPartyHost(t.Base.Hostname()) }
 
 // ErrNoConcreteModel reports that a strict explicit pin named a bare tier word
 // with no concrete model configured on the target.

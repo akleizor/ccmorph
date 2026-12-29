@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -11,8 +10,10 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // The proxy turns the tether off for a routed session as the edge path does,
@@ -34,10 +35,10 @@ func TestAProxiedSessionTurnsTetherLiveOffAndItsRunDirGoesWithIt(t *testing.T) {
 		t.Fatalf("the proxy did not start: %v", env)
 	}
 	defer h.stop()
-	if v, _ := envGet(env, "CLAUDE_CODE_TETHER_LIVE"); v != "0" {
+	if v, _ := wire.EnvGet(env, "CLAUDE_CODE_TETHER_LIVE"); v != "0" {
 		t.Fatalf("CLAUDE_CODE_TETHER_LIVE = %q, want 0", v)
 	}
-	if v, _ := envGet(env, "HTTPS_PROXY"); v == "" {
+	if v, _ := wire.EnvGet(env, "HTTPS_PROXY"); v == "" {
 		t.Fatalf("a native session is behind the proxy: %v", env)
 	}
 	h.stop()

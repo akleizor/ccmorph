@@ -1,18 +1,20 @@
 package install
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 type uninstallPlanFilter func(*uninstallPlan)
@@ -536,7 +538,9 @@ func uninstallHasLoginRef(refs []string) bool {
 }
 
 func uninstallLoginKeychain() string {
-	out, err := exec.Command("security", "login-keychain").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := proc.RunOutput(ctx, "security", "login-keychain")
 	value := strings.TrimRight(string(out), "\n")
 	if err == nil {
 		if i := strings.IndexByte(value, '"'); i >= 0 {

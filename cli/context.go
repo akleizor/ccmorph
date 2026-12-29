@@ -3,7 +3,13 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/cli/store"
@@ -12,12 +18,6 @@ import (
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/wire"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
-	"slices"
-	"strings"
 )
 
 var goos = runtime.GOOS
@@ -109,7 +109,7 @@ func (flow *contextProjector) contextEnv(name string, penv []string, explicit, d
 			flow.env.err("undeclared launch key " + kv[0])
 			return nil, false
 		}
-		penv = append(envDrop(penv, kv[0]), kv[0]+"="+kv[1])
+		penv = append(wire.EnvDrop(penv, kv[0]), kv[0]+"="+kv[1])
 	}
 	if !cp.projectContextSettings(name, acwArg, penv, subcommand, projection) {
 		return nil, false
@@ -138,14 +138,14 @@ func (cp contextPlanner) planContextWindow(name string, penv []string, explicit,
 	l := cp.env
 	if envHas(penv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS") {
 		ceiling := ""
-		if value, ok := envGet(penv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"); ok {
+		if value, ok := wire.EnvGet(penv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"); ok {
 			ceiling = engineInt(value)
 		}
 		plw, _ := (windowReader{env: l}).launchWindow(name, "", false)
 		return penv, contextWindow{ceiling: ceiling, saved: field(plw, 6)}
 	}
 
-	pbase, _ := envGet(penv, "ANTHROPIC_BASE_URL")
+	pbase, _ := wire.EnvGet(penv, "ANTHROPIC_BASE_URL")
 	pmodel := cp.contextProbeModel(name, penv, explicit, defaultModel)
 	// The probe sizes the window the engine sizes, so it cuts the marker
 	// where the engine does (modelid.CutWindowMarker), anywhere in the id.
@@ -162,7 +162,7 @@ func (cp contextPlanner) planContextWindow(name string, penv []string, explicit,
 
 func (cp contextPlanner) contextProbeModel(name string, penv []string, explicit, defaultModel string) string {
 	l := cp.env
-	pmodel, _ := envGet(penv, "ANTHROPIC_MODEL")
+	pmodel, _ := wire.EnvGet(penv, "ANTHROPIC_MODEL")
 	if explicit != "" {
 		pmodel = explicit
 	}
@@ -173,7 +173,7 @@ func (cp contextPlanner) contextProbeModel(name string, penv []string, explicit,
 	// one spelling (#517) — before the window is probed for it. Nothing
 	// mapped keeps the word, and the probe answers for it as it did before.
 	if resolved, ok := resolveTier(pmodel,
-		func(key string) (string, bool) { return envGet(penv, key) },
+		func(key string) (string, bool) { return wire.EnvGet(penv, key) },
 		func(tier string) (string, bool) { return l.profiles.tierAlias(name, tier) }); ok && resolved != pmodel {
 		l.log("alias resolved profile=" + name + " alias=" + pmodel + " model=" + resolved)
 		pmodel = resolved
@@ -258,7 +258,7 @@ func (cp contextPlanner) deriveContextWindow(name string, penv, plw []string, pw
 }
 
 func effectiveContextACW(penv []string, window contextWindow) (userACW, pacw string) {
-	envACW, _ := envGet(penv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+	envACW, _ := wire.EnvGet(penv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
 	userACW = ops.EffectiveACW(envACW, window.saved, "")
 	pacw = userACW
 	if pacw == "" {

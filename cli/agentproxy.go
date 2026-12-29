@@ -24,6 +24,7 @@ import (
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // agentHop is one session's agent proxy (package agentproxy): started for one
@@ -101,7 +102,7 @@ func (flow *proxySession) agentProxyEnv(name string, env []string) []string {
 		return env
 	}
 	get := func(k string) string {
-		if v, ok := envGet(env, k); ok {
+		if v, ok := wire.EnvGet(env, k); ok {
 			return v
 		}
 		return os.Getenv(k)
@@ -149,7 +150,7 @@ func agentProxyNeeded(flow *proxySession, name string, nativeTicket, metered boo
 }
 
 func agentProxyOrigin(env []string) (*url.URL, bool, error) {
-	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
+	base, _ := wire.EnvGet(env, "ANTHROPIC_BASE_URL")
 	b, native := gatewayd.NativeBase(base)
 	if native {
 		return nil, true, nil
@@ -271,7 +272,7 @@ func (h *agentHop) writeBashEnvLocked() (string, error) {
 	}
 	backendEnv := profile.BackendEnv()
 	for _, k := range append(slices.Clone(sessionKeys), profile.ProxyExemptionEnv()...) {
-		if v, ok := envGet(h.origin.bashEnvBase, k); ok {
+		if v, ok := wire.EnvGet(h.origin.bashEnvBase, k); ok {
 			fmt.Fprintf(&b, "export %s=%s\n", k, paths.ShellSingleQuote(v))
 		} else if v, ok := os.LookupEnv(k); ok && k != agentproxy.DirEnv && !slices.Contains(backendEnv, k) {
 			// A backend key absent from the launch env is one `util claude-session`

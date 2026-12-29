@@ -1,6 +1,7 @@
 package shim
 
 import (
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"fmt"
@@ -481,7 +482,7 @@ func (s *Server) deviceID(session string) string {
 		return id
 	}
 	buf := make([]byte, 32)
-	randRead(buf)
+	rand.Read(buf)
 	id := hex.EncodeToString(buf)
 	s.devices[session] = id
 	return id

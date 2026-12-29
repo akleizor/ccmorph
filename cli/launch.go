@@ -30,6 +30,7 @@ import (
 	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 	"github.com/akleizor/ccmorph/util/wire"
 )
 
@@ -226,7 +227,7 @@ func (l *launchController) runWithSignals(fn func() int) int {
 		l.session.mu.Unlock()
 	}()
 	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	signal.Notify(sigs, proc.TermSignals()...)
 	stopSigs := make(chan struct{})
 	sigExit := make(chan int, 1)
 	mainDone := make(chan struct{})
@@ -722,12 +723,7 @@ func posInt(s string) (int64, bool) {
 	return n, err == nil && n > 0
 }
 
-// envGet is the last value of key in an env list, as the zsh loops kept it.
-func envGet(env []string, key string) (string, bool) { return wire.EnvGet(env, key) }
-
 func envHas(env []string, key string) bool { _, ok := wire.EnvGet(env, key); return ok }
-
-func envDrop(env []string, key string) []string { return wire.EnvDrop(env, key) }
 
 // isTTY is whether fd is a terminal; a package var so a test can run the
 // terminal launch's branch without one. The probe is util's, the one the

@@ -3,13 +3,13 @@ package ops
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // A shebang script runs under its interpreter, which puts itself at argv[0]
@@ -103,7 +103,7 @@ func adapterChildren(t map[int]psRow, pid int, readArgv func(int) ([]string, boo
 func listenerOf(pid string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	raw, err := exec.CommandContext(ctx, "lsof", "-nP", "-a", "-p", pid, "-iTCP", "-sTCP:LISTEN").Output()
+	raw, err := proc.RunOutput(ctx, "lsof", "-nP", "-a", "-p", pid, "-iTCP", "-sTCP:LISTEN")
 	if err != nil {
 		return "__UNKNOWN__"
 	}

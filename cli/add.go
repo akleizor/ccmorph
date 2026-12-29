@@ -21,6 +21,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // add is `ccmorph add [name]`: a sign-in method, its credential, and a saved
@@ -54,7 +55,7 @@ func (flow *addWizard) resolveAddName(args []string) (string, int) {
 	if name == "" && isTTY(0) {
 		v, rc := ui.Input("New profile name: ", false)
 		if rc != 0 {
-			if addInputEnded(rc) {
+			if ui.InputClosed(rc) {
 				l.err(configNeedsTerminal)
 			}
 			return "", 1
@@ -170,7 +171,7 @@ const addHelpFooter = "details: ccmorph help add"
 func (flow *addWizard) menu(mode, title, rows, footer, inputEnded string, match func(string) (string, string, bool)) (string, bool) {
 	if isTTY(0) {
 		v, rc := ui.Select(mode, title, rows, "", ops.FzfInstallStep, footer)
-		if addInputEnded(rc) {
+		if ui.InputClosed(rc) {
 			flow.env.err(configNeedsTerminal)
 		}
 		return v, rc == 0
@@ -261,7 +262,7 @@ func (flow *addWizard) providerLogin(name, provider string) bool {
 	}
 	if driver.VerifyLogin != nil {
 		fmt.Println(flow.env.colors.dim + providerSignInNotice(flow.env.dir, provider) + flow.env.colors.reset)
-		sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT)
+		sigCtx, stopSig := signal.NotifyContext(context.Background(), proc.TermSignals()...)
 		defer stopSig()
 		ctx, cancel := context.WithTimeout(sigCtx, 20*time.Second)
 		defer cancel()

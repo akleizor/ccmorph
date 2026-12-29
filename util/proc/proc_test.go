@@ -1,10 +1,12 @@
 package proc
 
 import (
+	"context"
 	"math"
 	"os"
 	"os/exec"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -140,5 +142,35 @@ func TestStopGroupEscalatesAndDrainsDescendants(t *testing.T) {
 	StopGroup(pgid, exited, 100*time.Millisecond)
 	if got := ProbeGroup(pgid); got != Gone {
 		t.Fatalf("group %d still %v after StopGroup", pgid, got)
+	}
+}
+
+func TestBoundedHelpersReapDescendantsAndBoundWaits(t *testing.T) {
+	t.Parallel()
+	cmd := BoundedCmd(context.Background(), "true")
+	if err := cmd.Cancel(); err != nil {
+		t.Fatalf("Cancel before Start: %v", err)
+	}
+	if out, err := RunOutput(context.Background(), "/bin/sh", "-c", "printf ok"); err != nil || string(out) != "ok" {
+		t.Fatalf("RunOutput = (%q, %v), want (ok, nil)", out, err)
+	}
+	if out, err := RunCombinedOutput(context.Background(), "/bin/sh", "-c", "printf err >&2"); err != nil || !strings.Contains(string(out), "err") {
+		t.Fatalf("RunCombinedOutput = (%q, %v), want err", out, err)
+	}
+	if err := Run(context.Background(), "true"); err != nil {
+		t.Fatalf("Run(true) = %v", err)
+	}
+
+	// A child that spawns a 60 s sleeper holding stdout must finish promptly when
+	// ctx expires instead of waiting 60 s for the leaked pipe.
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := RunOutput(ctx, "/bin/sh", "-c", "sleep 60 & exec sleep 60")
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("RunOutput hung %v waiting on descendant holding stdout", elapsed)
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
@@ -694,7 +695,7 @@ func hostPort(u *url.URL) (string, int) {
 // isFirst is whether u addresses Anthropic's own API: api.anthropic.com, or
 // wherever a decrypted request to it is sent (a test points that elsewhere).
 func isFirst(u *url.URL) bool {
-	if IsFirstPartyHost(u.Hostname()) {
+	if netroute.IsFirstPartyHost(u.Hostname()) {
 		return true
 	}
 	h, p := hostPort(u)

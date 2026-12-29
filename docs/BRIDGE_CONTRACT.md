@@ -75,7 +75,7 @@ looks for bare names in the installation's `libexec/` first, then on `PATH`.
 | --- | --- | --- |
 | `requires_binary` | unset | Additional CLI name required on `PATH` for discovery, login and launch. Shown as the sign-in command. |
 | `quota_command` | unset | Bare executable name supplied to the quota reader. |
-| `version_stamped` | `false` | Publish `bridge_core_stamped=true` for Remote Control and compare the live identity with the installed driver at acquisition. |
+| `version_stamped` | `false` | Set `Profile.BridgeCoreStamped` to true for Remote Control and compare the live identity with the installed driver at acquisition. |
 | `key_env` | `CCMORPH_BRIDGE_KEY` | Uppercase variable name (`[A-Z_][A-Z0-9_]*`); excludes `PATH`, `HOME`, `LD_*`, `DYLD_*`, backend credentials and session markers. |
 | `health_path` | `/health` | Absolute HTTP path without `..`, query or fragment. |
 | `ready_timeout_sec` | `60` | Startup deadline, integer 1 to 600. |

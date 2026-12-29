@@ -17,6 +17,7 @@ package shim
 import (
 	"bytes"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
 	"errors"
@@ -328,7 +329,7 @@ func newMaskKey(dir, path string) ([]byte, error) {
 	tmp := f.Name()
 	defer os.Remove(tmp)
 	key := make([]byte, 32)
-	randRead(key)
+	rand.Read(key)
 	_, werr := f.Write(key)
 	if cerr := f.Close(); werr == nil {
 		werr = cerr

@@ -224,7 +224,7 @@ func (d *doctorDiagnosis) reportProfile(recreate string) {
 		// The launch's own refusal, in its words (providerStartRefusal, which
 		// hop asks too): a bridge that cannot start is a profile that is not
 		// ready (#787).
-		if why := bridgeRefusal(l.dir, name); why != "" {
+		if why := bridge.BridgeRefusal(l.dir, name); why != "" {
 			d.report("FAIL", "provider bridge: "+why, why)
 		} else {
 			driver := bridge.BridgeDriverForIn(l.dir, f["provider"])

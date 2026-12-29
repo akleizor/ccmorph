@@ -232,6 +232,33 @@ def test_docs_name_the_provider_type_and_its_dependency_issue_283():
         "the Profile types table does not say a provider profile needs cliproxyapi")
 
 
+def test_architecture_documents_profile_conf_contract_audit_15():
+    source = (ROOT / "profile/profile.go").read_text(encoding="utf-8")
+    common = re.search(r"\bcommon\s*=\s*\[\]string\{([^}]*)\}", source)
+    per_type = re.search(r"\bperType\s*=\s*map\[string\]\[\]string\{(.*?)^\s*\}", source, re.M | re.S)
+    validator = re.search(r"^func checkType\([^\n]*\{\n(.*?)^\}", source, re.M | re.S)
+    assert common and per_type and validator, "Could not locate the profile allowlists and type validator"
+
+    keys = set(re.findall(r'"([\w.*]+)"', common[1]))
+    keys.update(key for key, colon in re.findall(r'"([\w.*]+)"\s*(:?)', per_type[1]) if not colon)
+    cases = re.findall(r'^\s*case\s+("[^\n]+):', validator[1], re.M)
+    aliases = re.findall(r'^\s*if\s+f\["type"\]\s*==\s*"(\w+)"', validator[1], re.M)
+    types = set(re.findall(r'"(\w+)"', " ".join(cases))) | set(aliases)
+    assert keys and cases, "Could not extract the profile keys and types"
+
+    architecture = ARCHITECTURE.read_text(encoding="utf-8")
+    section = re.search(r"^## \d+\. Profile model\n(.*?)(?=^## |\Z)", architecture, re.M | re.S)
+    assert section, "ARCHITECTURE.md is missing the Profile model section"
+    type_table, separator, key_table = section[1].partition("| Key | Applies to | Meaning |")
+    assert separator, "Profile model is missing the conf key table"
+    for label, expected, table in (("types", types, type_table), ("keys", keys, key_table)):
+        documented = set(re.findall(r"^\| `([\w.*]+)` \|", table, re.M))
+        assert documented == expected, (
+            f"Profile model {label}: missing {sorted(expected - documented)}; "
+            f"not accepted by the parser {sorted(documented - expected)}"
+        )
+
+
 def test_docs_name_the_setting_effort_alone_issue_367():
     """#367: the config menu, its help and the README called the effort setting
     "reasoning" while set, get, inspect and the errors say effort, so a person

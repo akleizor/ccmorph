@@ -4,12 +4,12 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // installLayout is where an install comes from and where it goes, using
@@ -166,7 +166,7 @@ func installCoreVersion(core string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, core, "--version").Output()
+	out, err := proc.RunOutput(ctx, core, "--version")
 	if err != nil {
 		return ""
 	}

@@ -47,7 +47,7 @@ func bridgeStart(args []string, out, errw io.Writer, hooks GatewayHooks) int {
 		return 2
 	}
 	sig := make(chan os.Signal, 4)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	signal.Notify(sig, proc.TermSignals()...)
 	defer signal.Stop(sig)
 	if s := pendingSignal(sig); s != nil {
 		return signalExitCode(s)
@@ -207,7 +207,7 @@ func serveBridge(profile string, cmd *exec.Cmd, port int, key, tmp, logPath stri
 	fail := func(msg string) int { fmt.Fprintln(errw, "ccmorph: "+msg); return 1 }
 	if sig == nil {
 		owned := make(chan os.Signal, 2)
-		signal.Notify(owned, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+		signal.Notify(owned, proc.TermSignals()...)
 		defer signal.Stop(owned)
 		sig = owned
 	}
@@ -440,7 +440,7 @@ func BinaryFileVersion(path string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, "--version")
+	cmd := proc.BoundedCmd(ctx, path, "--version")
 	// A wedged binary's helpers can outlive it holding the output pipe (the
 	// same guard claude's auth status carries in doctor).
 	cmd.WaitDelay = time.Second

@@ -8,11 +8,11 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/util/argparse"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 var probeOptions = []string{"--profile", "--model", "--check", "--deadline", "--probe-timeout", "--declared-only", "--help"}
@@ -41,7 +41,7 @@ func (flow *contextProjector) probeVerb(args []string) int {
 		return code
 	}
 	opts.Only = only
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
 	defer stop()
 	restore := holdEnv(append(flow.env.handoff(), "CCMORPH_STATE_DIR="+flow.env.dir), []string{"MODEL_WINDOW_PROFILE_CONF"})
 	defer restore()

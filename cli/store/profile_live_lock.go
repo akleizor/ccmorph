@@ -97,7 +97,7 @@ func removeLive(profiles, name string, afterOpen, beforeLinkRemove func()) error
 		if afterOpen != nil {
 			afterOpen()
 		}
-		if flockFile(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		if paths.FlockFile(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 			f.Close()
 			return paths.ErrLiveHeld
 		}
@@ -135,7 +135,7 @@ func guardLiveRemoval(profiles string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := flockFile(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := paths.FlockFile(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		f.Close()
 		return nil, err
 	}

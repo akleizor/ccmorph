@@ -54,8 +54,6 @@ func gatewayStrip() []string {
 	return nil
 }
 
-func probeVerdict(code string) probeStatus { return ops.ProbeVerdict(code) }
-
 // savedEffort is the effort level a new session on this profile starts at:
 // the per-model override for the model it runs at — Claude Code consults those
 // before the top-level default, so the launch does too — else the profile's

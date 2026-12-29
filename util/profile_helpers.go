@@ -1,18 +1,20 @@
 package util
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // ValidConfs is every profile conf under dir, in Glob order: one whose name
@@ -50,7 +52,9 @@ func ProfileEnv(state, profiles, name string, notice func(string)) (typ string, 
 
 // ReadSigninKeychain reads the specified Claude Code keychain item.
 func ReadSigninKeychain(service, account string) ([]byte, error) {
-	return exec.Command("/usr/bin/security", "find-generic-password", "-a", account, "-s", service, "-w").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return proc.RunOutput(ctx, "/usr/bin/security", "find-generic-password", "-a", account, "-s", service, "-w")
 }
 
 // ReadSigninCredentials reads Claude Code's credential storage for a profile.

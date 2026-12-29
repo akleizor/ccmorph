@@ -59,10 +59,6 @@ func (g *uninstallGuard) walk(base, path string) {
 	uninstallWalk(base, path, func(entry string) { g.dep[entry] = true })
 }
 
-func uninstallSameFile(a, b string) bool {
-	return paths.SameFile(a, b)
-}
-
 // uninstallSameEntry reports whether two entries as walk records them are one
 // entry: the same spelling; the same name, in any case, in one directory; or,
 // when neither is a link, one file by identity (a firmlink or a bind mount).
@@ -70,16 +66,16 @@ func uninstallSameEntry(a, b string) bool {
 	if a == b {
 		return true
 	}
-	if strings.EqualFold(installPathBase(a), installPathBase(b)) && uninstallSameFile(installPathDir(a), installPathDir(b)) {
+	if strings.EqualFold(installPathBase(a), installPathBase(b)) && paths.SameFile(installPathDir(a), installPathDir(b)) {
 		return true
 	}
-	return !paths.IsSymlink(a) && !paths.IsSymlink(b) && uninstallSameFile(a, b)
+	return !paths.IsSymlink(a) && !paths.IsSymlink(b) && paths.SameFile(a, b)
 }
 
 // holdsHome reports whether path is the home or a directory above it.
 func (g *uninstallGuard) holdsHome(path string) bool {
 	for a := g.pHome; ; a = installPathDir(a) {
-		if uninstallSameFile(a, path) {
+		if paths.SameFile(a, path) {
 			return true
 		}
 		if a == "/" {
@@ -103,7 +99,7 @@ func (g *uninstallGuard) inTree(a string) bool {
 	b := ""
 	for {
 		for _, t := range g.trees {
-			if !uninstallSameFile(a, t) {
+			if !paths.SameFile(a, t) {
 				continue
 			}
 			if t == g.pClaude && b != "" && uninstallHistoryStoreName(installPathBase(b)) {
@@ -193,7 +189,7 @@ func (g *uninstallGuard) reachesNative(r string) bool {
 	for a := r; a != "/"; a = installPathDir(a) {
 		e := installPathDir(a)
 		for _, t := range g.trees {
-			if !uninstallSameFile(e, t) {
+			if !paths.SameFile(e, t) {
 				continue
 			}
 			if a == r && t == g.pClaude && uninstallHistoryStoreName(installPathBase(a)) {

@@ -24,6 +24,7 @@ import (
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 	"github.com/akleizor/ccmorph/util/wire"
 )
 
@@ -299,7 +300,7 @@ func (rt routerRuntime) dispatch(c Config, j job, out, stderr io.Writer) int {
 	}
 	deadline := dispatchDeadline(c)
 	id := cmp.Or(j.id, agentproxy.NewPinMarker())
-	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), proc.TermSignals()...)
 	defer stopSig()
 	ctx := sigCtx
 	if !deadline.IsZero() {

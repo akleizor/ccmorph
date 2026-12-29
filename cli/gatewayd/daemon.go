@@ -26,6 +26,7 @@ import (
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 const (
@@ -832,7 +833,7 @@ func RunDaemon(args []string, coreVersion string) int {
 		ds.control.idleDaemon = time.Duration(*idleSec) * time.Second
 	}
 	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	signal.Notify(sig, proc.TermSignals()...)
 	defer signal.Stop(sig)
 
 	if err := ds.StartControl(); err != nil {

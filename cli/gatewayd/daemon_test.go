@@ -426,6 +426,75 @@ func TestGatewayResolverCachesConfMetaPerStamp(t *testing.T) {
 	}
 }
 
+func TestBlockedProfileKeychainDoesNotDelayAnotherProfile(t *testing.T) {
+	state, bin := t.TempDir(), t.TempDir()
+	started := filepath.Join(bin, "started")
+	t.Setenv("PATH", bin)
+	t.Setenv("SECURITY_STARTED", started)
+	script := `#!/bin/sh
+if [ ! -e "$SECURITY_STARTED" ]; then
+    : > "$SECURITY_STARTED"
+    /bin/sleep 2
+fi
+printf 'slow-key\n'
+`
+	if err := os.WriteFile(filepath.Join(bin, "security"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeGatewayConf(t, state, "slow", "type=apikey\n"+"api_"+"key=keychain:slow\n")
+	writeGatewayConf(t, state, "fast", "type=apikey\n"+"api_"+"key=fast-key\n")
+	cache := NewTargetCache(TargetCacheConfig{StateDir: state})
+	defer cache.Close()
+	resolve := func(name, want string) error {
+		target, err := cache.Resolve(agentproxy.Pick{Word: name})
+		if err != nil {
+			return err
+		}
+		defer target.Release()
+		if target.Key != want {
+			return fmt.Errorf("profile %s resolved with the wrong key", name)
+		}
+		return nil
+	}
+	slow := make(chan error, 1)
+	go func() { slow <- resolve("slow", "slow-key") }()
+	defer func() {
+		if err := <-slow; err != nil {
+			t.Error(err)
+		}
+	}()
+	waitForSecurityStart(t, started)
+
+	fast := make(chan error, 1)
+	go func() { fast <- resolve("fast", "fast-key") }()
+	select {
+	case err := <-fast:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Error("unrelated profile did not resolve within 300ms while security was blocked")
+		<-fast
+	}
+}
+
+func waitForSecurityStart(t *testing.T, started string) {
+	t.Helper()
+	deadline := time.After(time.Second)
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Stat(started); err == nil {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatal("fake security did not start")
+		case <-ticker.C:
+		}
+	}
+}
+
 func TestDaemonAcquireProfileRetriesDifferentModelAfterFailure(t *testing.T) {
 	state := t.TempDir()
 	profiles := filepath.Join(state, "profiles")
@@ -1499,7 +1568,7 @@ func TestRunDaemonFlagErrorAndIdleExit(t *testing.T) {
 }
 
 func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
-	// ServesProfileType & env helpers & NativeBase
+	// ServesProfileType & NativeBase
 	for typ, want := range map[string]bool{"token": true, "apikey": true, "proxy": true, "provider": true, "sub": true, "bogus": false} {
 		if got := ServesProfileType(typ); got != want {
 			t.Fatalf("ServesProfileType(%q)=%v, want %v", typ, got, want)
@@ -1507,14 +1576,6 @@ func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
 	}
 	if _, err := targetFromMeta(&CachedConfMeta{Type: "bogus"}, defaultAnthropicURL); !errors.Is(err, ErrNotServed) {
 		t.Fatalf("TargetFromMeta(bogus) err=%v, want ErrNotServed", err)
-	}
-	env := []string{"A=1", "B=2", "A=3"}
-	if v, ok := envGet(env, "A"); !ok || v != "3" {
-		t.Fatalf("envGet(A)=(%q,%v)", v, ok)
-	}
-	dropped := envDrop(append([]string(nil), env...), "A")
-	if len(dropped) != 1 || dropped[0] != "B=2" {
-		t.Fatalf("envDrop=%v", dropped)
 	}
 	if b, nat := NativeBase(""); !nat || b != "https://api.anthropic.com" {
 		t.Fatalf("NativeBase('')=(%q,%v)", b, nat)

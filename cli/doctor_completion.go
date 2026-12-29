@@ -13,10 +13,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/util/paths"
+
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // zshQuote is zsh's ${(q)s} for printable ASCII, the spelling install.sh prints
@@ -81,10 +82,8 @@ func (flow *doctorRunner) completionBound(zdot string, probe func(string) (bool,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), completionProbeDeadline)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, shell, "-ilc",
+	cmd := proc.BoundedCmd(ctx, shell, "-ilc",
 		`print -r -- "__ccmorph_completion_${_comps[ccmorph]-}"`)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
 	env := make([]string, 0, len(os.Environ()))
 	for _, kv := range os.Environ() {

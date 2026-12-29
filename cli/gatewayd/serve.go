@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
@@ -165,7 +164,7 @@ func serveIO(serverCfg ServerConfig, args []string, stdout, stderr io.Writer, st
 	defer gw.Close()
 
 	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	signal.Notify(sig, proc.TermSignals()...)
 	defer signal.Stop(sig)
 
 	if err := ds.StartControl(); err != nil {

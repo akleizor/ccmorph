@@ -8,11 +8,11 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"syscall"
 
 	"github.com/akleizor/ccmorph/agyadapter"
 	"github.com/akleizor/ccmorph/util/agymodel"
 	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // make shim and make dist inject the release from cli/version.go without linking cli.
@@ -37,7 +37,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			if err := fs.Parse(args[1:]); err != nil {
 				return 2
 			}
-			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+			ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
 			models, err := agymodel.AgyModels(ctx, *bin)
 			stop()
 			if err != nil || len(models) == 0 {

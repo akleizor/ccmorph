@@ -449,7 +449,7 @@ func (a *cliArgs) checkParent(shutdown func(int)) {
 // group, and without this the rendered credential is left on disk.
 func watchSignals(shutdown func(int)) func() {
 	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	signal.Notify(ch, pidstate.TermSignals()...)
 	done := make(chan struct{})
 	go func() {
 		select {

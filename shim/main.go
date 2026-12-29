@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/netroute"
@@ -229,7 +228,7 @@ func runShim(h Hooks, argv []string) int {
 	if err != nil {
 		return fail(err.Error())
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
 	defer stop()
 	parentGone := watchShimParent(ctx, args.parentPID)
 	// Every shim start runs closed-day compaction in the background, so it

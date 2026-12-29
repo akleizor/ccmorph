@@ -112,7 +112,7 @@ deps:
   router:
     mayDependOn: [leaf, domain, util, agymodel, shim, quota, agentproxy]
   quirks:
-    mayDependOn: [shim]
+    mayDependOn: [leaf, shim]
   translator:
     mayDependOn: [leaf, domain, shim]
   adapter:
@@ -136,4 +136,4 @@ deps:
   rc:
     mayDependOn: [leaf, domain, util, bridge, daemonclient, agentproxy]
   cmd-driver-agy:
-    mayDependOn: [agymodel, bridge, agyadapter]
+    mayDependOn: [leaf, agymodel, bridge, agyadapter]

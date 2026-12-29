@@ -367,7 +367,7 @@ func removeCompactedRows(dir string, budget CompactBudget, folder, rows, dropped
 			return publish || unlinked > 0, syncUsageDir(dir)
 		}
 		data, ok := holding[row.Name]
-		if !ok || (!bytes.Equal(data, row.Data) && !sameNamedUsage(data, row.Data)) {
+		if !ok || (!bytes.Equal(data, row.Data) && !paths.SameNamedRows(data, row.Data)) {
 			continue
 		}
 		if err := remove(filepath.Join(dir, row.Name)); err != nil {
@@ -445,7 +445,7 @@ func mergeDayRows(dir string, archived, folder []paths.UsageArchiveRow) (rows, d
 			continue
 		}
 		if old, ok := merged[row.Name]; ok {
-			if !sameNamedUsage(old.Data, row.Data) {
+			if !paths.SameNamedRows(old.Data, row.Data) {
 				// The archive name is internal; conflicting identities remain two
 				// turns, as in every reader's keep-both. The archived copy keeps
 				// its bytes and stamp under a derived spill-style name.
@@ -681,11 +681,4 @@ func recoverFirstArchive(path string, folder []paths.UsageArchiveRow) error {
 		return err
 	}
 	return syncUsageDir(filepath.Dir(path))
-}
-
-// sameNamedUsage is util/paths.SameNamedRows — the one merge rule every
-// reader of the store shares, so a compaction can never merge rows a reader
-// would have kept apart, or keep apart rows a reader would merge (#654).
-func sameNamedUsage(a, b []byte) bool {
-	return paths.SameNamedRows(a, b)
 }

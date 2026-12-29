@@ -44,14 +44,6 @@ func credentialSpace(s string) bool {
 	return strings.IndexFunc(s, unicode.IsSpace) >= 0
 }
 
-// addInputEnded reports the statuses that mean the input itself ended rather
-// than a deliberate leave: the closed-terminal result, and SIGHUP — the hangup
-// a terminal sends when it closes while our output still reaches a reader
-// (#1612). SIGINT and SIGTERM stay the deliberate ends they were.
-func addInputEnded(rc int) bool {
-	return ui.InputClosed(rc)
-}
-
 // addAsk is one add-wizard prompt whose answer a stdin that ended cannot give:
 // the ended input is named with the config sentence, never a bare prompt
 // (#1069, #1612). On a pipe every cancel is an ended stdin; at a terminal only
@@ -60,7 +52,7 @@ func addInputEnded(rc int) bool {
 func (flow *addWizard) addAsk(prompt string, secret bool, shown func(string) string) (string, bool) {
 	answer, rc := ui.InputShown(prompt, secret, shown)
 	if rc != 0 {
-		if addInputEnded(rc) {
+		if ui.InputClosed(rc) {
 			flow.env.err(configNeedsTerminal)
 		} else {
 			(&configFlow{env: flow.env}).configInputEnded()
@@ -454,7 +446,7 @@ func (flow *addWizard) checkKey(url, key string) bool {
 		fmt.Println(flow.env.colors.dim + shown + ": listing not allowed (HTTP " + code + ") — the key was not checked" + flow.env.colors.reset)
 		return true
 	}
-	switch probeVerdict(code) {
+	switch ops.ProbeVerdict(code) {
 	case probeAccepted:
 		fmt.Println(flow.env.colors.dim + shown + " accepted the API key (HTTP " + code + ")" + flow.env.colors.reset)
 	case probeRejected:

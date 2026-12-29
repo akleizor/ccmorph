@@ -485,8 +485,8 @@ func TestAddInputEnded(t *testing.T) {
 		{"SIGTERM", 128 + int(syscall.SIGTERM), false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if got := addInputEnded(c.rc); got != c.want {
-				t.Errorf("addInputEnded(%d) = %v, want %v", c.rc, got, c.want)
+			if got := ui.InputClosed(c.rc); got != c.want {
+				t.Errorf("ui.InputClosed(%d) = %v, want %v", c.rc, got, c.want)
 			}
 		})
 	}

@@ -2,19 +2,20 @@ package cli
 
 import (
 	"fmt"
-	"github.com/akleizor/ccmorph/cli/gatewayd"
-	"github.com/akleizor/ccmorph/cli/ops"
-	"github.com/akleizor/ccmorph/cli/store"
-	"github.com/akleizor/ccmorph/util"
-	"github.com/akleizor/ccmorph/util/daemonclient"
-	"github.com/akleizor/ccmorph/util/paths"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 
+	"github.com/akleizor/ccmorph/cli/gatewayd"
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/daemonclient"
+	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 func relayValid(id string) bool {
@@ -237,7 +238,7 @@ func (flow hopFlow) hopCheck(name string, f map[string]string) bool {
 			flow.refuseHop(name, why)
 			return false
 		}
-	} else if k, ok := envGet(env, "ANTHROPIC_API_KEY"); ok && k != "" {
+	} else if k, ok := wire.EnvGet(env, "ANTHROPIC_API_KEY"); ok && k != "" {
 		if store.KeyResponse(filepath.Join(flow.env.profileDirs, name), k) == store.KeyRefused {
 			// The refusal is the launch's own words; the session survives, and
 			// `ccmorph login <name>` is the fix, not doctor.
@@ -282,7 +283,7 @@ func (flow hopFlow) hopGateway(name, base, key, via string) bool {
 		} else {
 			flow.refuseHop(name, "could not reach '"+profile.RedactURL(base)+"' — "+v.Why)
 		}
-	case probeVerdict(code) == probeRejected:
+	case ops.ProbeVerdict(code) == probeRejected:
 		flow.refuseHop(name, "the endpoint rejected the API key (HTTP "+code+")")
 	case v.Code == 407:
 		flow.refuseHop(name, "the proxy in front of the endpoint refused the request (HTTP 407)")

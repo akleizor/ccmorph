@@ -2,6 +2,7 @@ package agentproxy
 
 import (
 	"encoding/json"
+	"github.com/akleizor/ccmorph/netroute"
 	"net"
 	"net/http/httptest"
 	"net/url"
@@ -126,7 +127,7 @@ func TestOnlyFirstPartyMessagesAreInference(t *testing.T) {
 		{"evil.example", "/v1/messages", false},
 		{"api.anthropic.com.evil.example", "/v1/messages", false},
 	} {
-		if got := IsFirstPartyHost(c.host) && isInference(c.path); got != c.want {
+		if got := netroute.IsFirstPartyHost(c.host) && isInference(c.path); got != c.want {
 			t.Errorf("%s %s: got %v", c.host, c.path, got)
 		}
 	}

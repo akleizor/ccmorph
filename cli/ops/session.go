@@ -18,6 +18,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // maskedKeys are ccmorph's own knobs: they configure the shim, never Claude Code.
@@ -217,7 +218,7 @@ func execErr(err error, errw io.Writer) int {
 // claude's own (Ctrl-C keeps the session), so this process ignores them.
 func privateSession(bin string, args []string, runDir string, say func(), errw io.Writer) int {
 	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT)
+	signal.Notify(sigs, proc.TermSignals()...)
 	real := os.Getenv("CLAUDE_CONFIG_DIR")
 	tmp, err := makePrivateSessionRoot(runDir)
 	if err != nil {

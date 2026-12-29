@@ -17,10 +17,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 	"github.com/akleizor/ccmorph/util/wire"
 )
 
@@ -84,7 +84,7 @@ func UsageRowMain(args []string, stdin io.Reader) int {
 		HookEventName  string `json:"hook_event_name"`
 	}
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	signal.Notify(sigCh, proc.TermSignals()...)
 	defer signal.Stop(sigCh)
 
 	ctx, cancel := context.WithCancel(context.Background())

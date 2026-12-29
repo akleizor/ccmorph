@@ -30,8 +30,6 @@ const Refused = "REFUSED"
 // CCMORPH_ADAPTER_START_TIMEOUT to a positive number of seconds that fits a
 // duration; anything else keeps the default. Parsing and the range check are
 // EnvSeconds' (#770).
-func adapterReadyLimit() time.Duration { return wire.AdapterReadyLimit() }
-
 // adapterNow and adapterTicker are the readiness loop's clock and poll, package
 // vars so a test can drive the bound in virtual time: a starved host stretches
 // the real gap between polls, and only a controlled clock can tell that
@@ -165,7 +163,7 @@ func terminateAdapter(cmd *exec.Cmd, died <-chan struct{}) {
 }
 
 func waitAdapterReady(ctx context.Context, cmd *exec.Cmd, died <-chan struct{}, readyPath, profile, bare string, out, errw io.Writer) int {
-	limit := adapterReadyLimit()
+	limit := wire.AdapterReadyLimit()
 	label := profile
 	if bare != "" {
 		label += " (" + bare + ")"

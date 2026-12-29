@@ -21,13 +21,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 type Config struct {
@@ -186,7 +186,7 @@ func Main(args []string, watch func(int) error) int {
 	snap, err := s.load()
 	if err == nil {
 		srv := http.Server{Addr: net.JoinHostPort(snap.cfg.Host, strconv.Itoa(snap.cfg.Port)), Handler: s, ReadHeaderTimeout: 10 * time.Second}
-		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+		ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
 		defer stop()
 		err = runHTTPServer(ctx, &srv)
 		if err == nil {

@@ -35,11 +35,18 @@ type TargetCache struct {
 	mu             sync.Mutex
 	closed         bool
 	confMeta       map[string]*CachedConfMeta
+	metaLoads      map[string]*metaLoad
 	entries        map[string]*cachedTarget
 	inFlight       int
 	onZeroInFlight func() // Set before the cache is used.
 	ctx            context.Context
 	cancel         context.CancelFunc
+}
+
+type metaLoad struct {
+	done  chan struct{}
+	stamp ConfStamp
+	err   error
 }
 
 type cachedTarget struct {
@@ -76,7 +83,7 @@ func NewTargetCache(cfg TargetCacheConfig) *TargetCache {
 		cfg.AfterFunc = time.AfterFunc
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &TargetCache{cfg: cfg, base: base, confMeta: map[string]*CachedConfMeta{}, entries: map[string]*cachedTarget{}, ctx: ctx, cancel: cancel}
+	return &TargetCache{cfg: cfg, base: base, confMeta: map[string]*CachedConfMeta{}, metaLoads: map[string]*metaLoad{}, entries: map[string]*cachedTarget{}, ctx: ctx, cancel: cancel}
 }
 
 func statConfStamp(dir, name string) (ConfStamp, error) {
@@ -165,28 +172,18 @@ func (c *TargetCache) checkout(pick agentproxy.Pick) (*CachedConfMeta, *cachedTa
 			release()
 		}
 	}()
-	if c.closed {
-		return nil, nil, errors.New("target cache closed")
-	}
 	name := pick.Word
-	stamp, err := statConfStamp(c.cfg.StateDir, name)
+	meta, stamp, err := c.confMetaLocked(name)
+	if c.closed {
+		return nil, nil, err
+	}
 	e := c.entries[name]
 	if err != nil || c.needsRefresh(e, stamp, pick.RefreshHost) {
 		release = c.evictLocked(name)
 		e = nil
 	}
 	if err != nil {
-		delete(c.confMeta, name)
 		return nil, nil, err
-	}
-	meta := c.confMeta[name]
-	if meta == nil || meta.Stamp != stamp {
-		meta, err = loadProfileTargetMeta(c.cfg.StateDir, c.cfg.ProfileDirs, name, stamp)
-		if err != nil {
-			delete(c.confMeta, name)
-			return nil, nil, err
-		}
-		c.confMeta[name] = meta
 	}
 	c.inFlight++
 	if isGateway(meta.Type) && !c.cfg.CacheGateway {
@@ -199,6 +196,61 @@ func (c *TargetCache) checkout(pick agentproxy.Pick) (*CachedConfMeta, *cachedTa
 	e.cancelIdleLocked()
 	e.inFlight++
 	return meta, e, nil
+}
+
+// confMetaLocked returns with c.mu held, but drops it while loading metadata
+// or waiting on another request for the same profile. Each wake-up rechecks
+// the current stamp before admitting a target use.
+func (c *TargetCache) confMetaLocked(name string) (*CachedConfMeta, ConfStamp, error) {
+	var completed *metaLoad
+	for !c.closed {
+		stamp, err := statConfStamp(c.cfg.StateDir, name)
+		if err != nil {
+			delete(c.confMeta, name)
+			return nil, stamp, err
+		}
+		if meta := c.confMeta[name]; meta != nil && meta.Stamp == stamp {
+			return meta, stamp, nil
+		}
+		if completed != nil && completed.stamp == stamp && completed.err != nil {
+			return nil, stamp, completed.err
+		}
+		if load := c.metaLoads[name]; load != nil {
+			c.mu.Unlock()
+			select {
+			case <-load.done:
+			case <-c.ctx.Done():
+			}
+			c.mu.Lock()
+			completed = load
+		} else {
+			completed = c.loadMetaLocked(name, stamp)
+		}
+	}
+	return nil, ConfStamp{}, errors.New("target cache closed")
+}
+
+func (c *TargetCache) loadMetaLocked(name string, stamp ConfStamp) *metaLoad {
+	load := &metaLoad{done: make(chan struct{}), stamp: stamp}
+	c.metaLoads[name] = load
+	c.mu.Unlock()
+	meta, err := loadProfileTargetMeta(c.cfg.StateDir, c.cfg.ProfileDirs, name, stamp)
+	c.mu.Lock()
+	if c.metaLoads[name] == load {
+		delete(c.metaLoads, name)
+		if !c.closed {
+			if current, statErr := statConfStamp(c.cfg.StateDir, name); statErr == nil && current == stamp {
+				load.err = err
+				if err == nil {
+					c.confMeta[name] = meta
+				} else {
+					delete(c.confMeta, name)
+				}
+			}
+		}
+	}
+	close(load.done)
+	return load
 }
 
 func isGateway(typ string) bool { return typ == "apikey" || typ == "proxy" }
@@ -323,6 +375,7 @@ func (c *TargetCache) releaseIdle(name string, e *cachedTarget, gen uint64) {
 func (c *TargetCache) Evict(name string) {
 	c.mu.Lock()
 	delete(c.confMeta, name)
+	delete(c.metaLoads, name)
 	release := c.evictLocked(name)
 	c.mu.Unlock()
 	if release != nil {

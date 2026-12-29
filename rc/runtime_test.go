@@ -393,7 +393,7 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 		"quota":          {"leaf", "domain", "util", "agymodel", "bridge", "shim"},
 		"agentproxy":     {"leaf", "domain", "util", "daemonclient", "shim", "quota"},
 		"router":         {"leaf", "domain", "util", "agymodel", "shim", "quota", "agentproxy"},
-		"quirks":         {"shim"},
+		"quirks":         {"leaf", "shim"},
 		"translator":     {"leaf", "domain", "shim"},
 		"adapter":        {"leaf", "domain", "util", "bridge", "shim", "quirks", "translator"},
 		"gatewayd":       {"leaf", "domain", "util", "bridge", "daemonclient", "quota", "agentproxy", "adapter"},
@@ -405,7 +405,7 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 		"acpbridge":      {"leaf", "domain", "bridge"},
 		"agyadapter":     {"leaf", "agymodel", "bridge", "acpbridge"},
 		"rc":             {"leaf", "domain", "util", "bridge", "daemonclient", "agentproxy"},
-		"cmd-driver-agy": {"agymodel", "bridge", "agyadapter"},
+		"cmd-driver-agy": {"leaf", "agymodel", "bridge", "agyadapter"},
 	}
 	if !reflect.DeepEqual(deps, wantDeps) {
 		t.Errorf("deps = %#v\nwant %#v", deps, wantDeps)

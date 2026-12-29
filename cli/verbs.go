@@ -17,6 +17,7 @@ import (
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // Verb is `ccmorph-core cli <verb> [args]`: the `ccmorph` verbs that run in the
@@ -489,7 +490,7 @@ func (flow *verbCLI) prepareWithSignals(name, cmd string) (bool, syscall.Signal)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sigs := make(chan os.Signal, 2)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	signal.Notify(sigs, proc.TermSignals()...)
 	defer signal.Stop(sigs)
 	done := make(chan struct{})
 	var got atomic.Int32

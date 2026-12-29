@@ -16,10 +16,6 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
-func (flow *addWizard) claudeAuth(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	return gatewayd.ClaudeAuthCmd(ctx, dir, args...)
-}
-
 // claudeInstallStep is the one command that installs Claude Code where none
 // is: the native installer the setup page the refusal sentence links opens
 // with as its first step, needing no package manager of its own.
@@ -68,7 +64,7 @@ func signalPending(sigs <-chan os.Signal) bool {
 func (flow *addWizard) subBrowserLogin(name string, sigs <-chan os.Signal) (string, bool) {
 	dir := filepath.Join(flow.env.profileDirs, name)
 	fmt.Println(flow.env.colors.dim + "Opening your browser to sign in — Ctrl-C to cancel." + flow.env.colors.reset)
-	login := flow.claudeAuth(context.Background(), dir, "login")
+	login := gatewayd.ClaudeAuthCmd(context.Background(), dir, "login")
 	login.Stdin, login.Stdout, login.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if runWithForwardedSignals(login, sigs) != nil {
 		flow.env.err("login failed")
@@ -77,7 +73,7 @@ func (flow *addWizard) subBrowserLogin(name string, sigs <-chan os.Signal) (stri
 	var out bytes.Buffer
 	statusCtx, cancelStatus := context.WithTimeout(context.Background(), authStatusDeadline)
 	defer cancelStatus()
-	status := flow.claudeAuth(statusCtx, dir, "status")
+	status := gatewayd.ClaudeAuthCmd(statusCtx, dir, "status")
 	status.Stdout, status.Stderr = &out, &out
 	if runWithForwardedSignals(status, sigs) != nil {
 		flow.env.err("could not read authentication status")
@@ -120,7 +116,7 @@ func (flow *addWizard) addSub(name string) int {
 	dir := filepath.Join(flow.env.profileDirs, name)
 	logoutCtx, cancelLogout := context.WithTimeout(context.Background(), authStatusDeadline)
 	defer cancelLogout()
-	logout := flow.claudeAuth(logoutCtx, dir, "logout")
+	logout := gatewayd.ClaudeAuthCmd(logoutCtx, dir, "logout")
 	if runWithForwardedSignals(logout, sigs) != nil {
 		flow.env.err("logout failed")
 		flow.rollback(name)
@@ -207,7 +203,7 @@ func (flow *addWizard) addToken(name string) int {
 			flow.env.err("that is not a Claude token's shape — copy the whole token again")
 			continue
 		}
-		switch code := store.ProbeToken(token); probeVerdict(code) {
+		switch code := store.ProbeToken(token); ops.ProbeVerdict(code) {
 		case probeAccepted:
 			fmt.Println(flow.env.colors.dim + "Anthropic accepted the token (HTTP " + code + ")" + flow.env.colors.reset)
 		case probeRejected:

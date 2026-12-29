@@ -136,7 +136,7 @@ func setupUpgradeLive(profiles, name string, serialized bool, log func(string)) 
 		return nil
 	}
 	lock := paths.LiveLockPath(profiles, name)
-	if flockFile(int(live.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+	if paths.FlockFile(int(live.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
 		liveMu.Lock()
 		liveEx[lock]++
 		liveMu.Unlock()
@@ -154,7 +154,7 @@ func setupUpgradeLive(profiles, name string, serialized bool, log func(string)) 
 			_, still := liveFDs[lock]
 			liveMu.Unlock()
 			if rem <= 0 && still {
-				flockFile(int(live.Fd()), syscall.LOCK_SH) // back to live, for claude
+				paths.FlockFile(int(live.Fd()), syscall.LOCK_SH) // back to live, for claude
 			}
 		}
 	}
@@ -419,12 +419,12 @@ func setupSerialize(profiles, name string) (func(), bool) {
 	if err != nil {
 		return func() {}, false
 	}
-	if err := flockFile(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := paths.FlockFile(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
 		return func() {}, false
 	}
 	return func() {
-		flockFile(int(f.Fd()), syscall.LOCK_UN)
+		paths.FlockFile(int(f.Fd()), syscall.LOCK_UN)
 		f.Close()
 	}, true
 }

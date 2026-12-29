@@ -63,11 +63,6 @@ func printable(s string) bool {
 	return true
 }
 
-// modelID is the row's model for the report's by-model column: the served id
-// without its window marker — the one strip, modelid.TrimWindowMarker, every
-// surface that names a model gives it, in either marker case (#539).
-func modelID(raw string) string { return modelid.TrimWindowMarker(raw) }
-
 type taskVerdict struct {
 	outcome string
 	when    time.Time
@@ -299,12 +294,12 @@ func (rt *reportTotals) recordSpend(d *doc, cost, estimate *float64) {
 // served identity.
 func rowServedModel(d *doc) string {
 	if m, ok := d.str("served_model"); ok {
-		if model := modelID(m); model != "" {
+		if model := modelid.TrimWindowMarker(m); model != "" {
 			return model
 		}
 	}
 	if m, ok := d.str("response_model"); ok {
-		if model := modelID(m); model != "" {
+		if model := modelid.TrimWindowMarker(m); model != "" {
 			return model
 		}
 	}

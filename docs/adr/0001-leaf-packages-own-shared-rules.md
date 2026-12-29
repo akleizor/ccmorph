@@ -36,7 +36,10 @@ name the leaf; `util` does not re-export it.
   `Unknown` when kill(pid, 0) answers EPERM. Each caller writes how it reads
   `Unknown`: a process watching its parent, or a reaper of disposable files,
   as gone; a check that would delete or tear down state a live session may
-  still use as alive.
+  still use as alive. The same package defines shared termination signals
+  (`TermSignals`), process-group teardown (`StopGroup`, `DrainGroup`), and
+  bounded process-group commands (`BoundedCmd`, `Run`, `RunOutput`,
+  `RunCombinedOutput`).
 - `profile.ParseConf` (not a leaf: `profile` imports only leaves, and every
   conf reader can reach it): the one line syntax of a profile conf. A line is
   empty, a `#` comment, or `key=value` with no CR, a key with no whitespace,

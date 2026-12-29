@@ -117,8 +117,8 @@ how a backend sends a request.
    owns locks and publication. It identifies an existing process by its
    arguments, not by a profile that may have changed since launch.
 
-Remote Control reads the derived `bridge_core_stamped` field
-(`Profile.BridgeCoreStamped`) through `rc.ReadProfile`, backed by
+Remote Control reads the derived `Profile.BridgeCoreStamped` field through
+`rc.ReadProfile`, backed by
 `bridge.BridgeDriverForIn` (`util/bridge`), to check whether a core upgrade invalidates a cached
 route. Only route resolution starts a bridge, never this check.
 
@@ -157,7 +157,7 @@ older release spells, kept empty by the installer.
 | `cli/ops/` | CLI launch and verb helpers: adapter process start, model listing and interactive picker, doctor diagnostics, session transcript and hop helpers. |
 | `profile/` | Reading and validating a profile's conf, and the environment-name lists (`envkeys.go`). |
 | `util/` | Shared runtime helpers imported across layers: `util` subcommand dispatch, bounded `ps` reader (`psOutput`), native HTTP client, transcript/stale-GC utilities, and sign-in file manifest. |
-| `util/paths`, `util/modelid`, `util/modelsdev`, `util/proc`, `util/argparse`, `util/wire`, `util/budget` | Leaf packages: file layout and live locks; model-id spellings and `[1m]` window marker; bundled models.dev catalogue; process liveness probe; argv parsing; shared wire helpers; guarded ticket budgets. See [ADR 0001](adr/0001-leaf-packages-own-shared-rules.md). |
+| `util/paths`, `util/modelid`, `util/modelsdev`, `util/proc`, `util/argparse`, `util/wire`, `util/budget` | Leaf packages: file layout and live locks; model-id spellings and `[1m]` window marker; bundled models.dev catalogue; process liveness probing (`Probe`), shared termination signals (`TermSignals`), process-group teardown (`StopGroup`/`DrainGroup`), and bounded process-group commands (`BoundedCmd`/`Run*`); argv parsing; shared wire helpers; guarded ticket budgets. See [ADR 0001](adr/0001-leaf-packages-own-shared-rules.md). |
 | `util/agymodel`, `util/bridge`, `util/daemonclient` | Narrow shared helper packages above leaves: Antigravity catalogue/effort rules; managed provider bridge lifecycle and binary identity; single-daemon Unix-socket client and lease wire types. |
 
 ### Import boundaries
@@ -179,7 +179,7 @@ One row per component: the May import column lists exactly the components the `.
 | quota | `quota` | `leaf`, `domain`, `util`, `agymodel`, `bridge`, `shim` |
 | agentproxy | `agentproxy` | `leaf`, `domain`, `util`, `daemonclient`, `shim`, `quota` |
 | router | `router` | `leaf`, `domain`, `util`, `agymodel`, `shim`, `quota`, `agentproxy` |
-| quirks | `quirks` | `shim` |
+| quirks | `quirks` | `leaf`, `shim` |
 | translator | `translator` | `leaf`, `domain`, `shim` |
 | adapter | `adapter` | `leaf`, `domain`, `util`, `bridge`, `shim`, `quirks`, `translator` |
 | rc extension | `rc` | `leaf`, `domain`, `util`, `bridge`, `daemonclient`, `agentproxy` |
@@ -192,7 +192,7 @@ One row per component: the May import column lists exactly the components the `.
 | cmd | `cmd/ccmorph-core` | `leaf`, `domain`, `util`, `bridge`, `shim`, `quota`, `agentproxy`, `quirks`, `adapter`, `translator`, `gatewayd`, `ops`, `cli`, `rc` |
 | external bridge base | `acpbridge` | `leaf`, `domain`, `bridge` |
 | external adapter | `agyadapter` | `leaf`, `agymodel`, `bridge`, `acpbridge` |
-| external command | `cmd/ccmorph-driver-agy` | `agymodel`, `bridge`, `agyadapter` |
+| external command | `cmd/ccmorph-driver-agy` | `leaf`, `agymodel`, `bridge`, `agyadapter` |
 | test fixture | `cmd/testdata/fakedriver` | none |
 
 The core stays generic: nothing below the gateway tier imports `quirks`, `translator` or `adapter`, and `shim` takes the quirks as hooks
@@ -269,17 +269,37 @@ Uninstall retains profile state, as before.
 | `sub` | OAuth subscription state | Anthropic |
 | `token` | long-lived token | Anthropic |
 | `apikey` | credential presented to the selected endpoint, optional `base_url` | Anthropic or any API-key gateway |
+| `provider` | named provider sign-in and bridge | the selected provider |
+| `proxy` | legacy alias for `apikey` that requires `base_url`; use `apikey` for new API-key profiles | same as `apikey` |
 
-`proxy` remains a parser-compatible legacy alias, not a distinct architecture.
-New profiles use `apikey`. `base_url` selects the endpoint; custom endpoint
-translation is automatic at launch (`--auto`) and is not a profile knob.
-Model and effort settings select behavior; none of those facts changes the
-credential type.
+| Key | Applies to | Meaning |
+|---|---|---|
+| `type` | all | Required profile type from the table above. |
+| `model` | all | Saved default model. |
+| `effort` | all | Default reasoning effort: `low`, `medium`, `high`, `xhigh`, or `max`. |
+| `effort.*` | all | Effort override for one model, written as `effort.<model>`. |
+| `private` | all | `1` uses a temporary session view; its transcripts and session state are removed on exit. |
+| `monthly_budget_usd` | all | Positive local monthly spend cap in USD. |
+| `prepare_cmd` | all | Shell command run via `/bin/sh -c` on `ccmorph use` and before session launch. |
+| `model_defaults` | all | `1` marks that the profile owns its model defaults. |
+| `model_source` | all | `claude-settings` marks a saved model imported from `~/.claude/settings.json`. |
+| `context_discovered` | all | Legacy inline discovered context limits, migrated to the sidecar on the next discovery save. |
+| `email` | sub | Required account email. |
+| `token` | token | Required long-lived token from `claude setup-token`. |
+| `api_key` | apikey | Credential sent to the selected endpoint. |
+| `base_url` | apikey | Endpoint URL; omit for native Anthropic. Required for the legacy `proxy` spelling. |
+| `adapter` | apikey | `true` forces the translator; `false` forbids it. When unset, launch detects whether translation is needed. |
+| `model_map` | apikey | JSON object mapping wire model IDs to gateway model IDs in the adapter. Keys cannot end in `[1m]`. |
+| `provider` | provider | Required provider name. |
+| `excluded_models` | apikey, provider | Comma-separated exact model IDs to hide from the picker. |
+| `tag` | apikey, provider | Route label. |
+| `env.*` | apikey, provider; mapping keys only on sub and token | `env.<NAME>` sets a launch environment variable. `ProfileEnv` defines the allowed names; subscription and token profiles accept only the `MappingEnv` subset. |
+| `context_window.*` | apikey, provider | `context_window.<model>` pins a model's context limit to a positive token count, overriding discovery. |
+| `window_sources` | apikey, provider | Comma-separated shipped context-window catalogues to consult for this route. |
+| `usage_route` | sub, token, provider | `direct` disables the usage hook and its receipts without changing the upstream route. |
 
-Recognised keys: `type`, `email`, `token`, `base_url`, `api_key`, `model`,
-`effort`, `effort.<model>`, `model_defaults`, `model_source`, `model_map` (apikey only), `adapter`,
-`context_window.<model>`, and `env.<NAME>` for the model-behaviour variables listed in
-`ProfileEnv`.
+Removed keys (`transport`, `forward_ip`, `subagent_model`, `lean`, `role`) are
+ignored with a warning. They no longer configure the launch.
 
 The live subagent-model knob is `CLAUDE_CODE_SUBAGENT_MODEL`, owned by the
 profile `.conf` as `env.` and passed in the launch environment (forces every
@@ -476,20 +496,13 @@ menu remains vendor-owned; ccmorph supplies supported configuration only.
 
 ### settings.json is layered, not global
 
-The launch line passes `~/.claude/settings.json`, but every profile also has a real
-`settings.json` at its root, and **its keys win**. Probed: all nine shadow `hooks`;
-`codex` shadows fourteen keys including `permissions` and `theme` **[wire]**.
+Claude Code reads the generated `settings.json` under the profile's
+`CLAUDE_CONFIG_DIR`. The profile layer overrides canonical settings during
+[launch composition](#launch-contract-arguments-pass-through), and tracked edits
+to the generated file are folded back into that layer on the next launch.
 
-This is not drift to be cleaned up. Claude Code writes those files itself — theme,
-onboarding state, the model last chosen — so a populated per-profile file is expected,
-not the failure; an empty `hooks` block is what a host's own verifier (if any) should
-flag. `ccmorph` removes a profile-local `settings.json` only when it is a *symlink*,
-which is the mechanism that keeps a real file authoritative.
-
-Two consequences worth holding:
-
-- A global-only change does not reach a profile that shadows that key. Edit the
-  global file for a new key, and expect to touch each profile for a shadowed one.
+- A change to `~/.claude/settings.json` reaches profiles on their next launch
+  unless their layer overrides or removes the changed key.
 - A profile directory left behind by a deleted conf keeps its `settings.json`, and
   doctor then reports it as a broken settings home. One stale throwaway accounted
   for 25 of 26 failures until it was removed, so profile directories need

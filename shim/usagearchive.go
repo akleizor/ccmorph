@@ -81,7 +81,7 @@ func mergeArchivedRows(rows map[string]storedUsageRow, archived []paths.UsageArc
 	for i, row := range archived {
 		key := row.Name
 		if live, ok := rows[key]; ok {
-			if sameNamedUsage(live.Data, row.Data) {
+			if paths.SameNamedRows(live.Data, row.Data) {
 				if live.MTimeNS >= row.MTimeNS {
 					continue
 				}
@@ -145,7 +145,7 @@ func usageRowsNamedWith(dir string, names []string, onRead func(string)) ([]stor
 		at := sort.Search(len(archived), func(i int) bool { return archived[i].Name >= name })
 		if at < len(archived) && archived[at].Name == name {
 			kept := storedUsageRow{UsageArchiveRow: archived[at], file: fileID{archive: archivePath, line: at + 1}}
-			if row == nil || (sameNamedUsage(row.Data, kept.Data) && row.MTimeNS < kept.MTimeNS) {
+			if row == nil || (paths.SameNamedRows(row.Data, kept.Data) && row.MTimeNS < kept.MTimeNS) {
 				row = &kept
 			}
 		}

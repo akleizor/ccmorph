@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // fakeCore writes a stub `core adapter` script answering with body.
@@ -52,7 +54,7 @@ func TestAdapterReadyLimit(t *testing.T) {
 	// quiet machine, and a loaded host killed every --model run with it. The
 	// env is emptied first so the default never reads the caller's own value.
 	t.Setenv("CCMORPH_ADAPTER_START_TIMEOUT", "")
-	if got := adapterReadyLimit(); got != 600*time.Second {
+	if got := wire.AdapterReadyLimit(); got != 600*time.Second {
 		t.Errorf("default limit %v, want 600s", got)
 	}
 	// A caller on a loaded host may wait longer; anything unusable keeps the
@@ -73,7 +75,7 @@ func TestAdapterReadyLimit(t *testing.T) {
 		{"", 600 * time.Second},
 	} {
 		t.Setenv("CCMORPH_ADAPTER_START_TIMEOUT", tc.env)
-		if got := adapterReadyLimit(); got != tc.want {
+		if got := wire.AdapterReadyLimit(); got != tc.want {
 			t.Errorf("env %q: limit %v, want %v", tc.env, got, tc.want)
 		}
 	}

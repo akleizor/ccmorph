@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/akleizor/ccmorph/ordjson"
-	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func jsonOut(v any) string { return string(ordjson.Marshal(v, false)) }
@@ -53,9 +52,4 @@ func pyStr(v any) string {
 // instead of being misdescribed as "not served".
 func ModelIDShape(v string) bool {
 	return v != "" && v != "?" && !strings.HasPrefix(v, "-") && !strings.HasPrefix(v, "@") && !hasSpace(v)
-}
-
-// flockFile takes how on fd, retrying when the kernel interrupts the call.
-func flockFile(fd, how int) error {
-	return paths.FlockFile(fd, how)
 }

@@ -108,8 +108,14 @@ def test_plan_exports_scope_for_gate_but_cannot_stamp_an_unchecked_tree():
 
 @pytest.mark.parametrize(("paths", "enabled"), [
     (".go-arch-lint.yml", {"go", "python"}),
-    ("docs/ARCHITECTURE.md", {"python"}),
-    ("INTENT.md", {"python"}),
+    *(
+        pytest.param(path, {"go", "python"}, id=f"audit-15-{path}")
+        for path in ("docs/ARCHITECTURE.md", "INTENT.md", "addons/remote-control/ccmorph-rc", "tests/support.py")
+    ),
+    *(
+        pytest.param(path, {"go", "shell", "python", "install"}, id=f"audit-15-{path}")
+        for path in ("install.sh", "bin/ccmorph", "libexec/.gitkeep")
+    ),
     ("share/drivers/agy.json", {"go", "python"}),
     (".github/ci.toml", {"go", "shell", "python", "install"}),
     *(
@@ -119,7 +125,7 @@ def test_plan_exports_scope_for_gate_but_cannot_stamp_an_unchecked_tree():
     ),
     ("new/unclassified.asset", {"go", "shell", "python", "install"}),
     ("docs/ARCHITECTURE.md\nnew/unclassified.asset", {"go", "shell", "python", "install"}),
-    ("docs/ARCHITECTURE.md\ninstall.sh", {"shell", "python", "install"}),
+    ("docs/ARCHITECTURE.md\ntests/smoke.zsh", {"go", "shell", "python"}),
     ("", {"go", "shell", "python", "install"}),
 ])
 def test_plan_scope_selects_suites(tmp_path, paths, enabled):

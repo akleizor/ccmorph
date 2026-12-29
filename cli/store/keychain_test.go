@@ -351,6 +351,18 @@ func stubSecurity(t *testing.T) string {
 	}
 	t.Setenv(fakeSecurityEnv, state)
 	t.Setenv("PATH", bin)
+	// When running under `go test -cover` with GOCOVERDIR set, concurrent fake
+	// security invocations (copies of the instrumented test binary) would race
+	// writing covmeta into the shared GOCOVERDIR and emit stderr diagnostics
+	// that keychainPut treats as a security(1) failure. Give each stub its own
+	// scratch directory so coverage exit hooks stay silent and isolated.
+	if os.Getenv("GOCOVERDIR") != "" {
+		covDir := filepath.Join(state, "cov")
+		if err := os.MkdirAll(covDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOCOVERDIR", covDir)
+	}
 	return state
 }
 

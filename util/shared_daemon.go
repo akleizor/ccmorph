@@ -196,7 +196,7 @@ func routeHold(args []string, in io.Reader, out, errw io.Writer) int {
 		defer ih.Close()
 	}
 	c := make(chan os.Signal, 1)
-	signal.Notify(c, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	signal.Notify(c, proc.TermSignals()...)
 	defer signal.Stop(c)
 	fmt.Fprint(out, "1") // the hold has landed
 	if !watch {

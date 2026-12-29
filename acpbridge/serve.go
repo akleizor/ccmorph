@@ -12,10 +12,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 var (
@@ -73,7 +73,7 @@ func (s *Server) Serve(args []string) int {
 		fmt.Fprintln(os.Stderr, name+":", err)
 		return 1
 	}
-	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	sigCtx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
 	defer stop()
 	fmt.Printf("PORT=%d\n", ln.Addr().(*net.TCPAddr).Port)
 

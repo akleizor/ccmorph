@@ -26,6 +26,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/budget"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // providerStartRefusal is why a profile's bridge cannot start at all, in the
@@ -38,7 +39,7 @@ func (flow *adapterSession) providerStartRefusal(name string) string {
 		// opt-in, so a guarded launch refuses instead (#1285).
 		return "a guarded launch (CCMORPH_REMAINING_BUDGET_MICRO_USD) cannot run on a shared provider bridge: the bridge is not guarded; start this session without the budget knobs"
 	}
-	return bridgeRefusal(flow.env.dir, name)
+	return bridge.BridgeRefusal(flow.env.dir, name)
 }
 
 func validateMeteredSettings(raw string) error {
@@ -95,10 +96,6 @@ func meteredSettingsForbidsEnv(k string) bool {
 		slices.Contains(backend, upper) ||
 		slices.Contains(profile.SessionProxyEnv(), k) ||
 		slices.Contains(budget.TicketBudgetEnv(), k)
-}
-
-func bridgeRefusal(dir, name string) string {
-	return bridge.BridgeRefusal(dir, name)
 }
 
 // providerStart starts or joins the profile's shared bridge, recording the
@@ -233,20 +230,20 @@ func (flow *adapterSession) routeRefusal(name string) string {
 	if err != nil || typ != "apikey" {
 		return ""
 	}
-	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
+	base, _ := wire.EnvGet(env, "ANTHROPIC_BASE_URL")
 	if util.NativeBase(base) {
 		// A native endpoint's launch now asks Anthropic whether the key works
 		// before a session opens (#255), so the hop asks the same question, with
 		// the same header, before it ends one (#286). Only a rejection refuses:
 		// silence keeps out of the way, exactly as at launch.
 		base, _ = gatewayd.NativeBase(base)
-		if _, code := ops.ProbeListing(base, authKey(env), "anthropic-version: 2023-06-01"); probeVerdict(code) == probeRejected {
+		if _, code := ops.ProbeListing(base, authKey(env), "anthropic-version: 2023-06-01"); ops.ProbeVerdict(code) == probeRejected {
 			return "Anthropic rejected the API key (HTTP " + code + ")"
 		}
 		return ""
 	}
 	_, code, why := ops.ProbeListingWhy(base, authKey(env))
-	switch probeVerdict(code) {
+	switch ops.ProbeVerdict(code) {
 	case probeSilent:
 		if why != "" {
 			return "could not reach '" + profile.RedactURL(base) + "' — " + why

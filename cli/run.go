@@ -3,10 +3,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"github.com/akleizor/ccmorph/cli/gatewayd"
-	"github.com/akleizor/ccmorph/ctxwindow"
-	"github.com/akleizor/ccmorph/router"
-	"github.com/akleizor/ccmorph/util/modelid"
 	"io"
 	"math/rand/v2"
 	"os"
@@ -16,13 +12,18 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/cli/store"
+	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // probeListing is the launch's key pre-flight probe, a package var so a test can
@@ -39,11 +40,7 @@ var reachListing = ops.ReachListing
 // same reason.
 var reachGatewayStatus = ops.ReachGatewayStatus
 
-// probeStatus is ops.ProbeStatus, and probeVerdict is ops.ProbeVerdict: the
-// one status switch every probe of a credential reads (#488 spelled it once in
-// cli; #516 moved it down so doctor's four route checks read the same one).
-// These names keep this package's six call sites — and the table test that
-// pins the verdict — on that one definition.
+// These verdict names refer to the shared credential probe statuses in ops.
 type probeStatus = ops.ProbeStatus
 
 const (
@@ -652,7 +649,7 @@ func (rp runtimePrep) loadLaunchEnvironment(p launchPlan) ([]string, bool) {
 		return nil, false
 	}
 	if !p.isProvider {
-		if k, ok := envGet(penv, "ANTHROPIC_API_KEY"); ok && k != "" {
+		if k, ok := wire.EnvGet(penv, "ANTHROPIC_API_KEY"); ok && k != "" {
 			if !rp.approveLaunchKey(p, penv, k) {
 				return nil, false
 			}
@@ -686,10 +683,10 @@ func (rp runtimePrep) approveLaunchKey(p launchPlan, penv []string, k string) bo
 	// arguments through untouched (INTENT promise 6) and has no first
 	// message for a rejected key to kill, so it keeps out of the way too.
 	if opensSession {
-		base, _ := envGet(penv, "ANTHROPIC_BASE_URL")
+		base, _ := wire.EnvGet(penv, "ANTHROPIC_BASE_URL")
 		if !needsAdapter {
 			base, _ = gatewayd.NativeBase(base)
-			if _, code := probeListing(base, k, "anthropic-version: 2023-06-01"); probeVerdict(code) == probeRejected {
+			if _, code := probeListing(base, k, "anthropic-version: 2023-06-01"); ops.ProbeVerdict(code) == probeRejected {
 				rejected, _ := strconv.Atoi(code)
 				l.env.err(listingFailure(name, profile.RedactURL(base), rejected))
 				return false
@@ -698,7 +695,7 @@ func (rp runtimePrep) approveLaunchKey(p launchPlan, penv []string, k string) bo
 			// Doctor's own request for a gateway — no anthropic-version
 			// header — so what doctor calls a rejection, launch does too.
 			body, code := probeListing(base, k)
-			switch probeVerdict(code) {
+			switch ops.ProbeVerdict(code) {
 			case probeRejected:
 				rejected, _ := strconv.Atoi(code)
 				l.env.err(listingFailure(name, profile.RedactURL(base), rejected))
@@ -766,7 +763,7 @@ func (rp runtimePrep) prepareNamedRuntime(p launchPlan) ([]string, int) {
 			return nil, discardLaunchRelay(p)
 		}
 	}
-	base, _ := envGet(penv, "ANTHROPIC_BASE_URL")
+	base, _ := wire.EnvGet(penv, "ANTHROPIC_BASE_URL")
 	key := authKey(penv)
 	if !rp.validateRuntimeModels(p, penv, base, key) {
 		return nil, discardLaunchRelay(p)
@@ -874,7 +871,7 @@ func (rp runtimePrep) prepareLaunchAdapter(p launchPlan, penv []string, base, ke
 			return nil, discardLaunchRelay(p)
 		}
 		if l.routes.adapter.ticket.Metered() {
-			if addr, _ := envGet(penv, "ANTHROPIC_BASE_URL"); l.routes.adapter.guardedStop == nil || l.routes.adapter.port == "" || addr != "http://127.0.0.1:"+l.routes.adapter.port {
+			if addr, _ := wire.EnvGet(penv, "ANTHROPIC_BASE_URL"); l.routes.adapter.guardedStop == nil || l.routes.adapter.port == "" || addr != "http://127.0.0.1:"+l.routes.adapter.port {
 				l.env.err("metered gateway did not select its private listener; session not started")
 				return nil, discardLaunchRelay(p)
 			}

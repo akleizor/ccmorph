@@ -22,6 +22,8 @@ import (
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // documentedShorts are Claude Code's short options, for the runs where its help
@@ -38,7 +40,7 @@ func (l *claudeSyntax) claudeHelp() string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), quickProbeTimeout)
 	defer cancel()
-	cmd := quickProbeCmd(ctx, "claude", "--help")
+	cmd := proc.BoundedCmd(ctx, "claude", "--help")
 	cmd.Env = budget.WithoutTicketBudget(cmd.Environ())
 	help, _ := cmd.Output()
 	text := string(help)
@@ -296,7 +298,7 @@ func (l *launchController) runInstaller(verb string, rest []string) int {
 	env := os.Environ()
 	if verb == "update" {
 		flag = "--remote"
-		env = envDrop(env, "CCMORPH_REF")
+		env = wire.EnvDrop(env, "CCMORPH_REF")
 		if len(rest) == 1 {
 			env = append(env, "CCMORPH_REF="+rest[0])
 		}

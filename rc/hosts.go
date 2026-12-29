@@ -18,6 +18,7 @@ import (
 
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 const (
@@ -72,7 +73,7 @@ func HostsMain(argv []string, coreVersion string, stdout, stderr io.Writer) int 
 	if config == "" {
 		config = rt.ConfigPath()
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
 	defer stop()
 	tick := time.NewTicker(hostTick)
 	defer tick.Stop()

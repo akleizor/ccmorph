@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // sampleClaude21349Help captures the native Options and Commands sections of
@@ -315,7 +317,7 @@ func TestMinimalModeStripsCcmorphPluginsInResolveLaunch(t *testing.T) {
 			t.Fatalf("resolveLaunch(%s) rc=%d plan=%v", flag, rc, plan)
 		}
 		os.Remove(plan.relayFile)
-		got, ok := envGet(plan.common, "CLAUDE_CODE_PLUGIN_DIRS")
+		got, ok := wire.EnvGet(plan.common, "CLAUDE_CODE_PLUGIN_DIRS")
 		if !ok || got != "/custom/plug" {
 			t.Fatalf("%s CLAUDE_CODE_PLUGIN_DIRS = %q (ok=%v), want /custom/plug", flag, got, ok)
 		}
@@ -361,7 +363,7 @@ func TestBackgroundFlagGuardsHelperBoundProfiles(t *testing.T) {
 		if !plan.flags.Background {
 			t.Fatalf("resolveLaunch(%s, %s): Background=false, want true", tc.prof, tc.flag)
 		}
-		if proxy, ok := envGet(plan.common, "HTTPS_PROXY"); ok && proxy != "" {
+		if proxy, ok := wire.EnvGet(plan.common, "HTTPS_PROXY"); ok && proxy != "" {
 			t.Fatalf("resolveLaunch(%s, %s): started ephemeral proxy %q under --bg", tc.prof, tc.flag, proxy)
 		}
 	}

@@ -72,16 +72,12 @@ jobs:
           run_go=false; run_shell=false; run_python=false; run_install=false
           while IFS= read -r path; do
             case "$path" in
-              *.go|cmd/*|internal/*|router/*|Makefile|go.mod|go.sum|.github/*|scripts/ci/*)
+              *.go|cmd/*|internal/*|router/*|Makefile|go.mod|go.sum|.github/*|scripts/ci/*|install.sh|bin/*|libexec/*)
                 run_go=true; run_shell=true; run_python=true; run_install=true ;;
-              .go-arch-lint.yml|share/drivers/*)
+              .go-arch-lint.yml|share/drivers/*|docs/*|INTENT.md|addons/*|tests/*.py)
                 run_go=true; run_python=true ;;
-              install.sh|bin/*|libexec/*)
-                run_shell=true; run_install=true ;;
               lib/*|tests/*.sh|tests/*.zsh|tests/harness/*)
                 run_shell=true; run_python=true ;;
-              docs/*|INTENT.md|addons/*|tests/*.py)
-                run_python=true ;;
               *) # An empty diff or unknown path must not publish an unchecked stamp.
                 run_go=true; run_shell=true; run_python=true; run_install=true ;;
             esac

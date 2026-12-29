@@ -217,11 +217,9 @@ func stallMessage(stall time.Duration) string {
 
 var idPrefix = "toolu_shim_" + randHex(4) + "_"
 
-func randRead(b []byte) { rand.Read(b) }
-
 func randHex(n int) string {
 	b := make([]byte, n)
-	randRead(b)
+	rand.Read(b)
 	return hex.EncodeToString(b)
 }
 

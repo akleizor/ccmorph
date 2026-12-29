@@ -16,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -320,9 +319,6 @@ func sessionChain(sessions, session string) []string {
 	}
 	return nil
 }
-
-// IsFirstPartyHost reports whether host names Anthropic's own API endpoint.
-func IsFirstPartyHost(host string) bool { return netroute.IsFirstPartyHost(host) }
 
 // sessionsBeside is the per-session words' folder beside a switch file; ""
 // when there is no switch file to be beside.

@@ -2,9 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"github.com/akleizor/ccmorph/cli/store"
-	"github.com/akleizor/ccmorph/router"
-	"github.com/akleizor/ccmorph/util/paths"
 	"maps"
 	"os"
 	"path/filepath"
@@ -13,7 +10,11 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/router"
+	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // retiredVerb is the retired window verb, spelled without writing it: still
@@ -567,7 +568,7 @@ func execRunLaunch(l *launchController, account string, interactive bool, args [
 	base := os.Environ()
 	for _, e := range env {
 		k, _, _ := strings.Cut(e, "=")
-		base = envDrop(base, k) // getenv takes the first copy, so ours must be the only one
+		base = wire.EnvDrop(base, k) // getenv takes the first copy, so ours must be the only one
 	}
 	err := syscall.Exec(core, append([]string{core, "launch"}, args...), append(base, env...))
 	l.env.err("cannot start the launch: " + err.Error())

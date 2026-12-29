@@ -4,6 +4,7 @@
 package profile
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -15,11 +16,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // Lists are the env-key allowlists a conf is checked against; Defaults() builds
@@ -538,6 +541,8 @@ func IsLoginKeychainRef(ref string) bool {
 
 const systemSecurity = "/usr/bin/security"
 
+var keychainTimeout = 10 * time.Second
+
 var (
 	loginKeychainMu    sync.Mutex
 	loginKeychainPaths map[string]string
@@ -575,7 +580,9 @@ func LoginKeychainPath() (string, error) {
 }
 
 func readLoginKeychainPath(security string) (string, error) {
-	out, err := exec.Command(security, "login-keychain").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
+	defer cancel()
+	out, err := proc.RunOutput(ctx, security, "login-keychain")
 	if err != nil {
 		return "", err
 	}
@@ -600,7 +607,9 @@ func KeychainGet(ref string) (string, error) {
 		}
 		args = append(args, path)
 	}
-	b, err := exec.Command("security", args...).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
+	defer cancel()
+	b, err := proc.RunOutput(ctx, "security", args...)
 	return strings.TrimSuffix(string(b), "\n"), err
 }
 

@@ -61,10 +61,6 @@ func ServesProfileType(typ string) bool {
 	return typ == "token" || typ == "apikey" || typ == "proxy" || typ == "provider" || typ == "sub"
 }
 
-func envGet(env []string, key string) (string, bool) { return wire.EnvGet(env, key) }
-
-func envDrop(env []string, key string) []string { return wire.EnvDrop(env, key) }
-
 // NativeBase fills the default Anthropic endpoint and reports whether it is native.
 func NativeBase(base string) (string, bool) {
 	if base == "" {
@@ -90,11 +86,11 @@ func loadProfileTargetMeta(dir, profiles, word string, stamp ConfStamp) (*Cached
 	}
 	tiers := map[string]string{}
 	for _, tier := range modelid.TierWords() {
-		if v, ok := envGet(env, modelid.TierEnvKey(tier)); ok && v != "" {
+		if v, ok := wire.EnvGet(env, modelid.TierEnvKey(tier)); ok && v != "" {
 			tiers[tier] = v
 		}
 	}
-	defaultModel, _ := envGet(env, "ANTHROPIC_MODEL")
+	defaultModel, _ := wire.EnvGet(env, "ANTHROPIC_MODEL")
 	if defaultModel == "" {
 		if f, err := profile.Read(dir, word, false, profile.Defaults(), func(string) {}); err == nil {
 			defaultModel = f["model"]
@@ -141,8 +137,8 @@ func AdapterModelHint(t agentproxy.Target, pick agentproxy.Pick) string {
 
 // prepareGatewayTarget fills a gateway target and reports whether it needs no adapter.
 func prepareGatewayTarget(env []string, t agentproxy.Target, word string) (agentproxy.Target, bool, error) {
-	t.Key, _ = envGet(env, "ANTHROPIC_API_KEY")
-	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
+	t.Key, _ = wire.EnvGet(env, "ANTHROPIC_API_KEY")
+	base, _ := wire.EnvGet(env, "ANTHROPIC_BASE_URL")
 	if util.NativeBase(base) {
 		return t, true, nil
 	}
@@ -158,22 +154,19 @@ func prepareGatewayTarget(env []string, t agentproxy.Target, word string) (agent
 // foreground TTY) run in their own process group with group-kill cancellation
 // and a 1 s pipe WaitDelay so wedged helpers cannot outlive a timeout or signal.
 func ClaudeAuthCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "claude", append([]string{"auth"}, args...)...)
-	env := os.Environ()
-	for _, k := range append(profile.BackendEnv(), "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
-		env = envDrop(env, k)
-	}
-	cmd.Env = append(env, "CLAUDE_CONFIG_DIR="+dir)
-	if len(args) == 0 || args[0] != "login" {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error {
-			if cmd.Process == nil {
-				return nil
-			}
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
+	argv := append([]string{"auth"}, args...)
+	var cmd *exec.Cmd
+	if len(args) > 0 && args[0] == "login" {
+		cmd = exec.CommandContext(ctx, "claude", argv...)
+	} else {
+		cmd = proc.BoundedCmd(ctx, "claude", argv...)
 		cmd.WaitDelay = time.Second
 	}
+	env := os.Environ()
+	for _, k := range append(profile.BackendEnv(), "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
+		env = wire.EnvDrop(env, k)
+	}
+	cmd.Env = append(env, "CLAUDE_CONFIG_DIR="+dir)
 	return cmd
 }
 
@@ -249,7 +242,7 @@ func resolveNonGatewayTarget(ctx context.Context, typ string, env []string, t ag
 		t.OAuth = tok
 		return t, nil, "", nil
 	case "token":
-		if t.OAuth, _ = envGet(env, "CLAUDE_CODE_OAUTH_TOKEN"); t.OAuth == "" {
+		if t.OAuth, _ = wire.EnvGet(env, "CLAUDE_CODE_OAUTH_TOKEN"); t.OAuth == "" {
 			return agentproxy.Target{}, nil, "", errors.New("no OAuth token")
 		}
 		return t, nil, "", nil

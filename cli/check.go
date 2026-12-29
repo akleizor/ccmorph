@@ -11,6 +11,7 @@ import (
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // check is `ccmorph doctor check <profile> <model> [--json]`: does this model of this
@@ -32,7 +33,7 @@ func (flow *doctorRunner) check(args []string) int {
 		flow.env.err(err.Error())
 		return 2
 	}
-	get := func(k string) string { v, _ := envGet(env, k); return v }
+	get := func(k string) string { v, _ := wire.EnvGet(env, k); return v }
 	base := get("ANTHROPIC_BASE_URL")
 	if base == "" {
 		base = "https://api.anthropic.com" // Claude Code's own default

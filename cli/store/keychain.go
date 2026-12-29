@@ -1,25 +1,30 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // A credential held in a keychain is written in the conf as "keychain:<account>",
 // a generic password under service ccmorph. Legacy accounts use the profile
 // name; new writes allocate a fresh login account even for same-named profiles.
-const keychainService = profile.KeychainService
+const (
+	keychainService = profile.KeychainService
+	keychainTimeout = 10 * time.Second
+)
 
 func keychainRef(profile, key string) string { return "keychain:" + profile + "." + key }
 
@@ -32,9 +37,15 @@ func keychainPut(ref, secret, path string) error {
 	q := func(s string) string { return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"` }
 	script := "add-generic-password -s " + keychainService + " -a " +
 		q(strings.TrimPrefix(ref, "keychain:")) + " -w " + q(secret) + " " + q(path)
-	cmd := exec.Command("security", "-i")
+	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
+	defer cancel()
+	cmd := proc.BoundedCmd(ctx, "security", "-i")
 	cmd.Stdin = strings.NewReader(script + "\n")
-	if out, err := cmd.CombinedOutput(); err != nil || len(strings.TrimSpace(string(out))) > 0 {
+	out, err := cmd.CombinedOutput()
+	if cmd.Process != nil {
+		proc.DrainGroup(cmd.Process.Pid, 0)
+	}
+	if err != nil || len(strings.TrimSpace(string(out))) > 0 {
 		// The tool can echo its input, which includes the secret.
 		return errors.New("security add-generic-password failed")
 	}
@@ -74,7 +85,9 @@ func deleteKeychainItem(ref, path string) {
 	if path != "" {
 		args = append(args, path)
 	}
-	_ = exec.Command("security", args...).Run()
+	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
+	defer cancel()
+	_ = proc.Run(ctx, "security", args...)
 }
 
 // KeychainRename moves a renamed profile's items and rewrites its conf references.

@@ -1,10 +1,15 @@
-// Package proc answers whether a recorded pid is still a running process. It
-// is a leaf (ADR 0001): adapter, shim, agentproxy, cli and util all ask it.
+// Package proc owns process liveness probing (Probe, ProbeGroup), the shared
+// termination signal set (TermSignals), process-group teardown (StopGroup,
+// DrainGroup, WaitGroupGone), and bounded process-group command helpers
+// (BoundedCmd, Run, RunOutput, RunCombinedOutput). It is a leaf (ADR 0001):
+// domain, util, core, gateway, extensions, and cli all share it.
 package proc
 
 import (
+	"context"
 	"math"
 	"os"
+	"os/exec"
 	"syscall"
 	"time"
 )
@@ -110,4 +115,53 @@ func StopGroup(pgid int, exited <-chan struct{}, grace time.Duration) {
 		<-exited
 	}
 	DrainGroup(pgid, time.Second)
+}
+
+// BoundedCmd builds an exec.Cmd bound to ctx in its own process group
+// (Setpgid: true), killing the entire group on cancellation and capping
+// post-exit output pipe drains at 500 ms so wedged descendants cannot hang waits.
+func BoundedCmd(ctx context.Context, bin string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
+	return cmd
+}
+
+// RunOutput runs bin with BoundedCmd, returns its stdout, and drains any
+// surviving process-group descendants once the leader is reaped.
+func RunOutput(ctx context.Context, bin string, args ...string) ([]byte, error) {
+	cmd := BoundedCmd(ctx, bin, args...)
+	out, err := cmd.Output()
+	if cmd.Process != nil {
+		DrainGroup(cmd.Process.Pid, 0)
+	}
+	return out, err
+}
+
+// RunCombinedOutput runs bin with BoundedCmd, returns merged stdout and stderr,
+// and drains any surviving process-group descendants once the leader is reaped.
+func RunCombinedOutput(ctx context.Context, bin string, args ...string) ([]byte, error) {
+	cmd := BoundedCmd(ctx, bin, args...)
+	out, err := cmd.CombinedOutput()
+	if cmd.Process != nil {
+		DrainGroup(cmd.Process.Pid, 0)
+	}
+	return out, err
+}
+
+// Run executes bin with BoundedCmd and drains any surviving process-group
+// descendants once the leader is reaped.
+func Run(ctx context.Context, bin string, args ...string) error {
+	cmd := BoundedCmd(ctx, bin, args...)
+	err := cmd.Run()
+	if cmd.Process != nil {
+		DrainGroup(cmd.Process.Pid, 0)
+	}
+	return err
 }

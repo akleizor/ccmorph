@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,6 +18,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 type event struct {
@@ -143,16 +143,16 @@ func resolvePreModel(ev event, in object, r *Request) (model string, fork bool, 
 	return model, fork, nil
 }
 
-func resolveEdgeTarget(word, account, bridge string, port int) (string, error) {
+func resolveEdgeTarget(ctx context.Context, word, account, bridge string, port int) (string, error) {
 	switch word {
 	case account:
 		return "account", nil
 	case agentproxy.EdgeRoute(bridge, port):
 		return "route", nil
 	default:
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		if err := exec.CommandContext(ctx, "ccmorph-rc", word, "--as", account, "--switch", "--rehand").Run(); err != nil {
+		if err := proc.Run(ctx, "ccmorph-rc", word, "--as", account, "--switch", "--rehand"); err != nil {
 			return "", fmt.Errorf("edge cannot hold %s: %w", word, err)
 		}
 		return word, nil
@@ -164,7 +164,7 @@ func applyProxyPin(r Request, ev event, in object, o *Option, account, bridge st
 	if r.mode.edge {
 		dir = filepath.Join(bridge, "agents")
 		var err error
-		word, err = resolveEdgeTarget(word, account, bridge, port)
+		word, err = resolveEdgeTarget(context.Background(), word, account, bridge, port)
 		if err != nil {
 			return err
 		}

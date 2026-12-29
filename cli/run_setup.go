@@ -24,13 +24,14 @@ import (
 	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 func authKey(env []string) string {
-	if v, ok := envGet(env, "ANTHROPIC_API_KEY"); ok {
+	if v, ok := wire.EnvGet(env, "ANTHROPIC_API_KEY"); ok {
 		return v
 	}
-	v, _ := envGet(env, "ANTHROPIC_AUTH_TOKEN")
+	v, _ := wire.EnvGet(env, "ANTHROPIC_AUTH_TOKEN")
 	return v
 }
 

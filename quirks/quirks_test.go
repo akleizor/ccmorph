@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/shim"
 )
@@ -240,7 +241,9 @@ func TestTranslatorUserAgent(t *testing.T) {
 	fake := func(script string) {
 		dir := t.TempDir()
 		if script != "" {
-			os.WriteFile(filepath.Join(dir, "claude"), []byte("#!/bin/sh\n"+script+"\n"), 0o755)
+			if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
 		}
 		t.Setenv("PATH", dir)
 	}
@@ -256,6 +259,19 @@ func TestTranslatorUserAgent(t *testing.T) {
 	if got := h.TranslatorUserAgent(); got != "" {
 		t.Fatal(got)
 	}
+	t.Run("inherited-stdout", func(t *testing.T) {
+		old := versionProbeTimeout
+		versionProbeTimeout = 300 * time.Millisecond
+		t.Cleanup(func() { versionProbeTimeout = old })
+		fake(`echo "2.1.301 (Claude Code)"; /bin/sleep 10 &`)
+		start := time.Now()
+		if got := h.TranslatorUserAgent(); got != "" {
+			t.Fatalf("blocked version probe returned %q, want fallback", got)
+		}
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			t.Fatalf("version probe took %v, want under 2s", elapsed)
+		}
+	})
 }
 
 func TestFromEnvReadsTheProfileEnv(t *testing.T) {

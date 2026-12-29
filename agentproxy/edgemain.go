@@ -14,6 +14,7 @@ import (
 
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util/budget"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // EdgeMain is `ccmorph-core edge-proxy`: the Remote Control edge's proxy,
@@ -95,7 +96,7 @@ func EdgeMain(args []string, coreVersion string, stdout, stderr io.Writer) int {
 	}
 	done := make(chan struct{})
 	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	signal.Notify(sig, proc.TermSignals()...)
 	defer signal.Stop(sig)
 	e.Run(done, func() { sig <- syscall.SIGTERM })
 	// The launcher waits for this line, not for the port: an old proxy still
