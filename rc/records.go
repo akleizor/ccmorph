@@ -332,7 +332,7 @@ type HeldRecord struct {
 func (HeldRecord) isStateRecord() {}
 
 // SupervisorRecord is the supervisor block inside hosted.json. Started is the
-// supervisor process start token, or null when proc_started could not read it.
+// supervisor process start token, or null when agentproxy.ProcStarted could not read it.
 type SupervisorRecord struct {
 	PID     Optional[int]    `json:"pid,omitzero"`
 	Started Optional[string] `json:"started,omitzero"`

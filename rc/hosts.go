@@ -172,9 +172,17 @@ type hostsSupervisor struct {
 	sweepAt         time.Time
 	asked, baseline string
 	applied         Optional[string]
-	move            *managedRC
-	applying        bool
-	moveRetry       managedRC
+	move            inferenceMove
+}
+
+type inferenceMove struct {
+	proc        *managedRC
+	rehand      string
+	retry       managedRC
+	failed      map[string]bool
+	lastRetried string
+	edgePID     int
+	edgeStarted string
 }
 
 func newHostsSupervisor(rt *Runtime, config string) *hostsSupervisor {
@@ -226,10 +234,10 @@ func (s *hostsSupervisor) reloadConfig(ctx context.Context) {
 	}
 	if s.asked != snap.Inference {
 		s.baseline = ReadInference(InferencePath(s.bridge))
-		if s.move != nil {
-			s.move.signal(syscall.SIGTERM)
+		if s.move.proc != nil {
+			s.move.proc.signal(syscall.SIGTERM)
 		}
-		s.moveRetry = managedRC{}
+		s.move.retry = managedRC{}
 	}
 	s.asked, s.snapshot, s.publish = snap.Inference, snap, true
 }
@@ -360,25 +368,35 @@ func (s *hostsSupervisor) adopt(now time.Time, m *managedRC, route string, edge 
 }
 
 func (s *hostsSupervisor) collectMove(now time.Time) bool {
-	m := s.move
+	m := s.move.proc
 	if m == nil {
 		return false
 	}
 	if m.running() {
 		return true
 	}
-	s.move = nil
+	target := s.move.rehand
+	s.move.proc, s.move.rehand = nil, ""
 	if m.err != nil {
-		s.moveRetry.started = now
-		s.moveRetry.delay(now)
+		s.move.fail(now, target)
 		s.logf("inference %s: %v (see %s)", m.args[1], m.err, m.log)
 		return false
 	}
-	s.moveRetry = managedRC{}
-	if s.applying {
+	s.move.retry = managedRC{}
+	if target == "" {
 		s.recordAsk(m.args[1])
+	} else {
+		delete(s.move.failed, target)
 	}
 	return false
+}
+
+func (m *inferenceMove) fail(now time.Time, target string) {
+	if target != "" {
+		m.failed[target] = true
+	}
+	m.retry.started = now
+	m.retry.delay(now)
 }
 
 func (s *hostsSupervisor) applyInferenceTarget(word string, ready map[string]EdgeRecord) string {
@@ -428,20 +446,47 @@ func (s *hostsSupervisor) rehandInferenceTarget(word string, ready map[string]Ed
 		if !ok {
 			return ""
 		}
-		lookup := launcherSession{bridge: s.bridge}
-		for _, w := range s.inferenceWords(word) {
-			for _, profile := range ChainTargets(w) {
-				if lookup.heldID(profile, pid, started) == "" && InferenceWord(s.rt.EdgesRoot(), profile, "") == profile {
-					return profile
-				}
-			}
+		if s.move.edgePID != pid || s.move.edgeStarted != started {
+			s.move.edgePID, s.move.edgeStarted = pid, started
+			s.move.failed = make(map[string]bool)
+			s.move.lastRetried = ""
 		}
+		return s.unheldInferenceTarget(word, pid, started)
 	}
 	return ""
 }
 
+func (s *hostsSupervisor) unheldInferenceTarget(word string, pid int, started string) string {
+	lookup := launcherSession{bridge: s.bridge}
+	seen := make(map[string]bool)
+	var failed []string
+	for _, w := range s.inferenceWords(word) {
+		for _, profile := range ChainTargets(w) {
+			if seen[profile] {
+				continue
+			}
+			seen[profile] = true
+			if lookup.heldID(profile, pid, started) != "" || InferenceWord(s.rt.EdgesRoot(), profile, "") != profile {
+				continue
+			}
+			if !s.move.failed[profile] {
+				return profile
+			}
+			failed = append(failed, profile)
+		}
+	}
+	if len(failed) == 0 {
+		return ""
+	}
+	// Once every candidate has failed, retry in session order without pinning
+	// the fallback to the first profile on every tick.
+	next := (slices.Index(failed, s.move.lastRetried) + 1) % len(failed)
+	s.move.lastRetried = failed[next]
+	return failed[next]
+}
+
 func (s *hostsSupervisor) tendInference(now time.Time, ready map[string]EdgeRecord) {
-	if s.collectMove(now) || s.moveRetry.next.After(now) {
+	if s.collectMove(now) || s.move.retry.next.After(now) {
 		return
 	}
 	word := ReadInference(InferencePath(s.bridge))
@@ -456,17 +501,18 @@ func (s *hostsSupervisor) tendInference(now time.Time, ready map[string]EdgeReco
 		return
 	}
 	args := []string{"rc", target, "--switch"}
+	rehand := ""
 	if !applying {
 		args = append(args, "--rehand")
+		rehand = target
 	}
 	m := &managedRC{args: args, log: newLogicalPath(s.rt.LogRoot()).join("switch.log").String()}
 	if err := m.spawn(s.rt.CorePath, now); err != nil {
-		s.moveRetry.started = now
-		s.moveRetry.delay(now)
+		s.move.fail(now, rehand)
 		s.logf("start inference switch: %v", err)
 		return
 	}
-	s.move, s.applying = m, applying
+	s.move.proc, s.move.rehand = m, rehand
 }
 
 func (s *hostsSupervisor) recordAsk(target string) {
@@ -515,8 +561,8 @@ func (s *hostsSupervisor) sweepLogs(now time.Time) {
 			keep[m.log] = true
 		}
 	}
-	if s.move != nil {
-		keep[s.move.log] = true
+	if s.move.proc != nil {
+		keep[s.move.proc.log] = true
 	}
 	entries, _ := os.ReadDir(s.rt.LogRoot())
 	for _, entry := range entries {
@@ -539,8 +585,8 @@ func (s *hostsSupervisor) shutdown() {
 			}
 		}
 	}
-	if s.move != nil && s.move.running() {
-		children = append(children, s.move)
+	if s.move.proc != nil && s.move.proc.running() {
+		children = append(children, s.move.proc)
 	}
 	for _, m := range children {
 		m.signal(syscall.SIGTERM)

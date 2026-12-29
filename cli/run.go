@@ -1124,6 +1124,7 @@ func (rf relayFlow) relayConversation(next *relayNext, rs ops.Relay, table map[s
 // variable so a test can prove the hook builder starts no fetch.
 var refreshOwnedPrices = func(pricing string) { go shim.RefreshOwnedPrices(pricing) }
 
-// edgeEnv is what ccmorph-rc's session_env sets for the edge's route: its proxy,
-// proxy exemption, CA, the route's thread setting and the record a nested launch reads.
+// edgeEnv lists what leaveEdge clears: the route record and thread setting from
+// SessionEnv, the proxy, exemption, and CA from execHost, and the lowercase
+// proxy and exemption aliases.
 var edgeEnv = []string{"HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "NODE_EXTRA_CA_CERTS", "CLAUDE_CODE_TETHER_LIVE", "CCMORPH_EDGE_ROUTE_ENV"}

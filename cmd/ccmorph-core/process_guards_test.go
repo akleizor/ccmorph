@@ -539,10 +539,10 @@ func groupPrimitive(id *ast.Ident, info *types.Info) string {
 		return "FindProcess"
 	}
 	switch name := guardMember(id, info, "syscall"); name {
-	case "Kill", "Setpgid", "Setsid", "Syscall", "RawSyscall", "Syscall6", "RawSyscall6":
+	case "Kill", "Setpgid", "Setsid":
 		return name
 	}
-	return ""
+	return rawSyscallDispatcher(id, info)
 }
 
 // Audit the primitives independently of how a Cmd is stored or cancelled.
@@ -611,12 +611,14 @@ func scanBoundedCmd(fset *token.FileSet, files []*ast.File, pkg *types.Package, 
 				}
 			case "Setpgid", "Setsid":
 				setup(name, n.Pos())
-			case "Syscall", "RawSyscall", "Syscall6", "RawSyscall6":
-				trap := info.Types[n.Args[0]].Value
-				if trap == nil {
-					report(n.Pos())
-				} else if v, ok := constant.Int64Val(trap); ok && (groupTraps[v] || exitTraps[v] != "") {
-					report(n.Pos())
+			default:
+				if name != "" && len(n.Args) != 0 {
+					trap := info.Types[ast.Unparen(n.Args[0])].Value
+					if trap == nil {
+						report(n.Pos())
+					} else if v, ok := constant.Int64Val(trap); ok && (groupTraps[v] || exitTraps[v] != "") {
+						report(n.Pos())
+					}
 				}
 			}
 		}
@@ -799,6 +801,23 @@ func hardExitTraps(pkg *types.Package) map[int64]string {
 	return traps
 }
 
+func rawSyscallDispatcher(id *ast.Ident, info *types.Info) string {
+	fn, ok := info.Uses[id].(*types.Func)
+	if !ok || fn.Pkg() == nil || fn.Parent() != fn.Pkg().Scope() {
+		return ""
+	}
+	switch fn.Pkg().Path() {
+	case "syscall", "golang.org/x/sys/unix":
+	default:
+		return ""
+	}
+	switch fn.Name() {
+	case "Syscall", "Syscall6", "RawSyscall", "RawSyscall6", "Syscall9", "AllThreadsSyscall", "AllThreadsSyscall6":
+		return fn.Name()
+	}
+	return ""
+}
+
 // Only a direct call to a dispatcher function owned by the syscall or unix
 // package with a constant trap counts; a function value hides its arguments
 // and stays a defect at its declaration in the other guards.
@@ -806,18 +825,9 @@ func rawHardExitTrap(call *ast.CallExpr, info *types.Info, traps map[int64]strin
 	if len(traps) == 0 || len(call.Args) == 0 {
 		return "", false
 	}
-	fn, ok := info.Uses[guardIdent(call.Fun)].(*types.Func)
-	if !ok || fn.Pkg() == nil || fn.Parent() != fn.Pkg().Scope() {
-		return "", false
-	}
-	switch fn.Pkg().Path() {
-	case "syscall", "golang.org/x/sys/unix":
-	default:
-		return "", false
-	}
-	switch fn.Name() {
-	case "Syscall", "Syscall6", "RawSyscall", "RawSyscall6":
-	default:
+	id := guardIdent(call.Fun)
+	name := rawSyscallDispatcher(id, info)
+	if name == "" {
 		return "", false
 	}
 	value := info.Types[ast.Unparen(call.Args[0])].Value
@@ -832,7 +842,7 @@ func rawHardExitTrap(call *ast.CallExpr, info *types.Info, traps map[int64]strin
 	if !ok {
 		return "", false
 	}
-	return fn.Pkg().Name() + "." + fn.Name() + " trap " + trap, true
+	return info.Uses[id].Pkg().Name() + "." + name + " trap " + trap, true
 }
 
 // Pin both the declaration and the primitive. Only the existing Exec test
@@ -2436,6 +2446,47 @@ func execRunLaunch(` + tt.params + `) { ` + setup + `; ` + tt.body + ` }`
 			}
 			if !slices.Equal(got, tt.want) {
 				t.Errorf("findings = %v, want %v; diagnostics: %v", got, tt.want, findings)
+			}
+		})
+	}
+}
+
+func TestRawHardExitDispatchersAudit29D3Fixture(t *testing.T) {
+	t.Parallel()
+	const dispatchers = `
+const SYS_EXIT = 1
+func Syscall9(trap, a1, a2, a3, a4, a5, a6, a7, a8, a9 uintptr) (uintptr, uintptr, uintptr)
+func AllThreadsSyscall(trap, a1, a2, a3 uintptr) (uintptr, uintptr, uintptr)
+func AllThreadsSyscall6(trap, a1, a2, a3, a4, a5, a6 uintptr) (uintptr, uintptr, uintptr)
+`
+	// Type-check the Darwin and Linux dispatcher signatures on every host.
+	base := processFixtureImporter(t)
+	for _, path := range []string{"syscall", "golang.org/x/sys/unix"} {
+		t.Run(path, func(t *testing.T) {
+			stub := hardExitFixturePkg(t, base, path, "dispatch.go", "package "+filepath.Base(path)+dispatchers)
+			imp := guardBuildImporter{external: base, checked: map[string]*types.Package{path: stub.pkg}}
+			for _, tt := range []struct{ name, args string }{
+				{"Syscall9", "1, 0, 0, 0, 0, 0, 0, 0, 0"},
+				{"AllThreadsSyscall", "1, 0, 0"},
+				{"AllThreadsSyscall6", "1, 0, 0, 0, 0, 0"},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					source := `package cli
+import ("context"; sys "` + path + `"; p "` + guardProcPath + `")
+func caller() {
+ cmd := p.BoundedCmd(context.Background(), "x")
+ defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
+ _ = cmd.Run()
+ _, _, _ = sys.` + tt.name + `(sys.SYS_EXIT, ` + tt.args + `)
+}`
+					pkg := hardExitFixturePkg(t, imp, cliPackagePath, "cli/fake.go", source)
+					if got := scanBoundedCmd(pkg.fset, pkg.files, pkg.pkg, pkg.info); !slices.Equal(got, []string{"cli/fake.go:7:12"}) {
+						t.Errorf("bounded-command findings = %v, want the raw exit call", got)
+					}
+					if got := scanIsolatedCommands([]typedBuildPkg{pkg}); len(got) != 1 || !strings.Contains(got[0], "isolated command requires proc.DrainGroup") {
+						t.Errorf("isolated-command findings = %v, want one drain violation", got)
+					}
+				})
 			}
 		})
 	}

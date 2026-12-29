@@ -60,22 +60,20 @@ func hostedSupervisorRuns(s *hostedSupervisor) bool {
 // profile whose read keeps failing): requested-vs-served for Remote Control,
 // on the check that promises a plain reason for a broken route. The requested
 // side is resolveTier, the one spelling launch uses (#517), overlaid by the
-// `tier.` overrides the supervisor published. What is hosted is the
-// supervisor's own parse() answer, read from hosted.json, because a Go copy of
-// that grammar missed a shape in each of three review rounds — the supervisor
-// publishes what only it knows (#881).
+// `tier.` overrides the supervisor published. The supervisor reads its config
+// through rc/config.go and publishes the effective hosted routes in hosted.json.
+// Doctor reads that record rather than deriving what the supervisor hosts (#881).
 // An alias mapped to its own Claude family is not a pin (the native id is what
 // the phone sends and the route serves), a `[1m]` marker names one model with
-// or without it (ccmorph-rc's pinned_tiers), and a record naming another route
+// or without it (see PinnedTiers), and a record naming another route
 // is not this edge (#846). A drift warns without weighing on the verdict — the
 // profile itself still launches, only the hosted route is stale (the masking
 // rule of #293).
 //
-// The record can outlive the supervisor that wrote it: unpublish_hosted runs
-// only on the clean return after the tick loop, so a SIGKILL, a crash loop
-// under KeepAlive (a config parse() keeps dying, nothing republishes) or a
-// reboot before any GUI login leaves the file behind, and the state root
-// survives reboots (#926). Since #926 the record also carries its writer's
+// The record can outlive the supervisor that wrote it: hostsSupervisor.shutdown
+// removes its record on orderly exit, so a SIGKILL, a crash loop under KeepAlive
+// that prevents republishing, or a reboot before any GUI login leaves the file
+// behind. The state root survives reboots (#926). The record carries its writer's
 // identity — the pid and the kernel's mark of its start — and when that exact
 // process is gone (its pid holds nothing, or the number belongs to a later
 // process whose start mark moved) doctor names the stale record and prints no

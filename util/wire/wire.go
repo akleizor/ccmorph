@@ -27,6 +27,11 @@ const AnthropicVersionHeader = "anthropic-version: " + AnthropicVersion
 // OAuthBeta is the Anthropic beta flag for OAuth requests.
 const OAuthBeta = "oauth-2025-04-20"
 
+var envNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// IsEnvName reports whether s can name an environment variable.
+func IsEnvName(s string) bool { return envNameRe.MatchString(s) }
+
 // Known foreign reasoning markers: a signature that names its producer (an
 // adapter's fixed placeholder, a legacy translator's carrier for another backend's
 // thought state) and that no endpoint but that producer can verify.

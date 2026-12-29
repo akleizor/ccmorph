@@ -5,12 +5,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // LocalSet is an assignment read from local.sh and whether it reaches the environment.
@@ -18,8 +18,6 @@ type LocalSet struct {
 	Name, Val string
 	Export    bool
 }
-
-var localEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // LocalProxyEnv reads the exported session proxy settings without applying them.
 func LocalProxyEnv(stateDir string) map[string]string {
@@ -88,7 +86,7 @@ func parseLocalAssignment(s string, lookup func(string) (string, bool)) (LocalSe
 	}
 	name, raw, ok := strings.Cut(s, "=")
 	val, valid := localValue(raw, lookup)
-	if !ok || !localEnvName.MatchString(name) || !valid || name == "CCMORPH_STATE_DIR" || name == "CCMORPH_LIB_DIR" {
+	if !ok || !wire.IsEnvName(name) || !valid || name == "CCMORPH_STATE_DIR" || name == "CCMORPH_LIB_DIR" {
 		return LocalSet{}, false
 	}
 	_, inEnv := os.LookupEnv(name)
@@ -160,12 +158,12 @@ func expandLocal(s string, lookup func(string) (string, bool)) (string, bool) {
 			name, s = s[1:end], s[end+1:]
 		} else {
 			n := 0
-			for n < len(s) && localEnvName.MatchString(s[:n+1]) {
+			for n < len(s) && wire.IsEnvName(s[:n+1]) {
 				n++
 			}
 			name, s = s[:n], s[n:]
 		}
-		if !localEnvName.MatchString(name) {
+		if !wire.IsEnvName(name) {
 			return "", false
 		}
 		v, _ := lookup(name)

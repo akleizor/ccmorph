@@ -26,7 +26,7 @@ import (
 // The Remote Control edge's routing rules that need no request: which words
 // name a target, which file names a session's, which edge a handoff is for.
 // The Go rc launcher and its --switch command write every file
-// read here; its edge_name, proc_started and edge records are the contract.
+// read here; its EdgeName, ProcStarted and edge records are the contract.
 
 var (
 	// A switch word: "account", "route" or a profile name.

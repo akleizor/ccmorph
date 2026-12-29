@@ -95,7 +95,7 @@ exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
 		t.Fatalf("default permission overrode folder args: %s", log)
 	}
 	waitHostsCondition(t, func() bool { return ReadInference(InferencePath(s.bridge)) == "next" })
-	awaitManaged(t, s.move)
+	awaitManaged(t, s.move.proc)
 	cycle()
 	if s.hosts[first] != nil {
 		t.Fatal("removed folder is still supervised")
@@ -140,16 +140,71 @@ func TestHostsRehandsSessionInferenceAfterEdgeRestart(t *testing.T) {
 	ready := map[string]EdgeRecord{"shared": {PID: Some(os.Getpid())}}
 
 	s.tendInference(time.Now(), ready)
-	if s.move == nil {
+	if s.move.proc == nil {
 		t.Fatal("no rehand started for the session-only profile")
 	}
-	awaitManaged(t, s.move)
-	if s.move.err != nil {
-		t.Fatal(s.move.err)
+	awaitManaged(t, s.move.proc)
+	if s.move.proc.err != nil {
+		t.Fatal(s.move.proc.err)
 	}
-	got, err := os.ReadFile(s.move.log)
+	got, err := os.ReadFile(s.move.proc.log)
 	if want := "rc\nsession-profile\n--switch\n--rehand\n"; err != nil || string(got) != want {
 		t.Fatalf("switch child args = %q, %v; want %q", got, err, want)
+	}
+}
+
+func TestHostsDefersFailedSessionRehand(t *testing.T) {
+	x := launcherTestSession(t)
+	pid := os.Getpid()
+	started, ok := agentproxy.ProcStarted(pid)
+	if !ok {
+		t.Fatal("test edge has no start identity")
+	}
+	held := filepath.Join(x.bridge, fmt.Sprintf("held.%d.json", pid))
+	record := HeldRecord{Edge: Some(pid), EdgeStarted: Some(started), Profiles: Some(ProfileIDs{"live": Some("test")})}
+	if err := WriteStateRecord(held+".pending", record, AtomicWriteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_HELD_PATH", held)
+	x.rt.CorePath = writeAdapterTestCore(t, `
+case "$*" in
+  'rc stale --switch --rehand') exit 1 ;;
+  'rc live --switch --rehand') exec mv "$TEST_HELD_PATH.pending" "$TEST_HELD_PATH" ;;
+  *) exit 2 ;;
+esac
+`)
+	launcherWriteFile(t, filepath.Join(x.bridge, "inference-wanted"), "\n", PrivateFileMode)
+	launcherWriteFile(t, filepath.Join(x.bridge, "sessions", "01-stale"), "stale\n", PrivateFileMode)
+	launcherWriteFile(t, filepath.Join(x.bridge, "sessions", "02-live"), "live\n", PrivateFileMode)
+	s := newHostsSupervisor(x.rt, x.rt.ConfigPath())
+	t.Cleanup(s.shutdown)
+	ready := map[string]EdgeRecord{"shared": {PID: Some(pid)}}
+	now := time.Now()
+
+	s.tendInference(now, ready)
+	if s.move.proc == nil {
+		t.Fatal("first tick did not start a rehand")
+	}
+	awaitManaged(t, s.move.proc)
+	if got := s.move.proc.args[1]; got != "stale" {
+		t.Fatalf("first tick picked %q, want stale", got)
+	}
+	var exit *exec.ExitError
+	if !errors.As(s.move.proc.err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("stale rehand exit = %v, want status 1", s.move.proc.err)
+	}
+
+	s.tendInference(now.Add(hostTick), ready) // collect the failure and start backoff
+	s.tendInference(now.Add(2*hostTick), ready)
+	if s.move.proc == nil {
+		t.Fatal("first tick after backoff did not start a rehand")
+	}
+	awaitManaged(t, s.move.proc)
+	if got := s.move.proc.args[1]; got != "live" {
+		t.Fatalf("first tick after backoff picked %q, want live", got)
+	}
+	if s.move.proc.err != nil || x.heldID("live", pid, started) == "" {
+		t.Fatalf("live rehand did not leave a held profile: %v", s.move.proc.err)
 	}
 }
 

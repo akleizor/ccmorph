@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +18,7 @@ import (
 	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // maskedKeys are ccmorph's own knobs: they configure the shim, never Claude Code.
@@ -161,19 +161,12 @@ func applySessionEnv(entries, tuning []string) (private, ok bool) {
 	return private, true
 }
 
-// envName is the shape of an environment variable name, the only key an inline
-// KEY=value entry can have. A session env file's path never matches: it holds a
-// slash before any "=", so it is never mistaken for an entry (#137).
-var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-
-// IsEnvName reports whether s can name an environment variable.
-func IsEnvName(s string) bool { return envName.MatchString(s) }
-
 // envAssignment reports whether s is an inline KEY=value entry rather than the
-// path of the launch environment file.
+// path of the launch environment file. The path has a slash before any "=",
+// so it cannot match an environment variable name (#137).
 func envAssignment(s string) bool {
 	k, _, ok := strings.Cut(s, "=")
-	return ok && IsEnvName(k)
+	return ok && wire.IsEnvName(k)
 }
 
 // readSessionEnv takes the launch environment from the 0600 file the launcher

@@ -203,9 +203,6 @@ func TestOpsSmallHelpersAndClaudeSessionVerb(t *testing.T) {
 	}
 
 	// Session helpers & ClaudeSessionVerb argument/PATH guards
-	if !IsEnvName("FOO_1") || IsEnvName("1BAD") || IsEnvName("") {
-		t.Fatal("IsEnvName mismatch")
-	}
 	if !envAssignment("A=1") || envAssignment("1BAD=1") || envAssignment("/tmp/file") {
 		t.Fatal("envAssignment mismatch")
 	}

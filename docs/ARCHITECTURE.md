@@ -518,8 +518,10 @@ to the generated file are folded back into that layer on the next launch.
 
 The `ccmorph` command reads `~/.config/ccmorph/local.sh` if it exists: `NAME=value`
 lines, optionally behind `export`, quoted as in a shell. If any line requires shell
-evaluation, the whole file is left unapplied. Help, version and doctor skip the file. That file
-is gitignored and never ships — it is the single seam where a host's own tooling
+evaluation, the whole file is left unapplied. Help and version skip the file.
+`doctor` uses `loadLocalProxy` to apply only proxy and exemption variables.
+`doctor check` re-applies them via `leaveEdge` when it leaves a Remote Control edge.
+The file is gitignored and never ships. It is the single seam where a host's own tooling
 opts into optional behavior without the product carrying any knowledge of that
 tooling. Host opt-ins via `local.sh`: `CCMORPH_PRELAUNCH`, naming an executable
 to run before launch. ccmorph runs it in its own process group (`Setpgid`).
@@ -538,8 +540,11 @@ could evaluate (a command, control flow, `$(...)`, `${NAME:-x}`, a backslash,
 an unquoted space) is named on stderr and the whole file is left unapplied,
 because the assignments around it may depend on it; nothing in it ever runs.
 `CCMORPH_*` opt-ins, `export`ed names and names already in the environment
-reach the process; other plain assignments only feed later lines. `help`, `--version` and `doctor` skip it, and it cannot move the
-state root. `TestLoadLocalRunsNothingAndAppliesNothingWhenALineNeedsAShell`
+reach the process; other plain assignments only feed later lines. `help` and
+`--version` skip the file. `doctor` applies only proxy and exemption variables
+via `loadLocalProxy` when there is no inherited HTTPS proxy. `doctor check`
+re-applies them via `leaveEdge` if it clears the edge proxy. The file cannot move
+the state root. `TestLoadLocalRunsNothingAndAppliesNothingWhenALineNeedsAShell`
 pins this.
 
 ### Runtime logging is ephemeral and optional
@@ -1402,12 +1407,14 @@ translator's Anthropic passthrough, requests are forwarded without injecting `bl
 `HTTPS_PROXY`, which carries every api.anthropic.com request to the session's route.
 A launch that names a profile runs on that profile's own route and credential, so
 inside the edge (the add-on's `CCMORPH_EDGE_ROUTE_ENV` set and `HTTPS_PROXY` is
-`http://127.0.0.1:<port>`) every launch that names a profile clears what the edge set
-for its own route: `HTTPS_PROXY`, `https_proxy`, `NODE_EXTRA_CA_CERTS`,
-`CLAUDE_CODE_TETHER_LIVE` and `CCMORPH_EDGE_ROUTE_ENV`, before its adapter or Claude
-Code starts. It would otherwise reach the edge's route, which may map the model it
-asked for to another, and its rows would land under the edge's profile **[test]**. A
-loopback proxy without the edge record is the user's own and stays **[test]**.
+`http://127.0.0.1:<port>`) `leaveEdge` clears all seven variables in `edgeEnv`:
+`HTTPS_PROXY`, `https_proxy`, `NO_PROXY`, `no_proxy`, `NODE_EXTRA_CA_CERTS`,
+`CLAUDE_CODE_TETHER_LIVE`, and `CCMORPH_EDGE_ROUTE_ENV`. It then restores the host's
+proxy and exemption variables from `local.sh` before the adapter or Claude Code
+starts. `doctor check` uses the same `leaveEdge` path before probing the named
+profile. A nested launch would otherwise reach the edge's route, which may map
+the model it asked for to another, and its rows would land under the edge's
+profile **[test]**. A loopback proxy without the edge record is the user's own and stays **[test]**.
 A launch with no profile keeps the session's route: every launch clears the route
 flags, so it would reach that route without the advisor opt-out and be rejected
 with a 400. The add-on's session sets `CCMORPH_EDGE_ROUTE_ENV` (`KEY=VALUE` per line,

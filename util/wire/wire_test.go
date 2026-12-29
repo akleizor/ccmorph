@@ -6,6 +6,22 @@ import (
 	"testing"
 )
 
+func TestIsEnvName(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"FOO_1", true},
+		{"1BAD", false},
+		{"", false},
+	} {
+		if got := IsEnvName(tc.name); got != tc.want {
+			t.Errorf("IsEnvName(%q) = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestTagValidatorsAreTheOnesTheShimAsks(t *testing.T) {
 	t.Parallel()
 	// The launcher and the gateway shim share these two rules (#638): a tag one

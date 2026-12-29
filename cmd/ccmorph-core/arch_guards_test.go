@@ -2226,6 +2226,75 @@ func scanExternalHTTPTransports(pkgs []typedBuildPkg) []string {
 	return findings
 }
 
+func containsByValueHTTPDefaultType(t types.Type, seen map[types.Type]bool) (string, bool) {
+	if t == nil || seen[t] {
+		return "", false
+	}
+	seen[t] = true
+	switch t := t.(type) {
+	case *types.Named:
+		obj := t.Obj()
+		if pkg := obj.Pkg(); pkg != nil {
+			switch {
+			case pkg.Path() == "net/http" && (obj.Name() == "Client" || obj.Name() == "Transport"):
+				return "http." + obj.Name(), true
+			case pkg.Path() == "net/http/httputil" && obj.Name() == "ReverseProxy":
+				return "httputil.ReverseProxy", true
+			}
+		}
+		return containsByValueHTTPDefaultType(t.Underlying(), seen)
+	case *types.Alias:
+		return containsByValueHTTPDefaultType(types.Unalias(t), seen)
+	case *types.Array:
+		return containsByValueHTTPDefaultType(t.Elem(), seen)
+	case *types.Slice:
+		return containsByValueHTTPDefaultType(t.Elem(), seen)
+	case *types.Chan:
+		return containsByValueHTTPDefaultType(t.Elem(), seen)
+	case *types.Map:
+		if name, ok := containsByValueHTTPDefaultType(t.Key(), seen); ok {
+			return name, true
+		}
+		return containsByValueHTTPDefaultType(t.Elem(), seen)
+	case *types.Struct:
+		// A definition such as type client http.Client loses the original
+		// named type. Its underlying struct still has the original field owners.
+		if t.NumFields() != 0 {
+			pkg := t.Field(0).Pkg()
+			if pkg != nil {
+				var names []string
+				switch pkg.Path() {
+				case "net/http":
+					names = []string{"Client", "Transport"}
+				case "net/http/httputil":
+					names = []string{"ReverseProxy"}
+				}
+				for _, name := range names {
+					if obj := pkg.Scope().Lookup(name); obj != nil && types.Identical(t, obj.Type().Underlying()) {
+						return pkg.Name() + "." + name, true
+					}
+				}
+			}
+		}
+		for i := range t.NumFields() {
+			if name, ok := containsByValueHTTPDefaultType(t.Field(i).Type(), seen); ok {
+				return name, true
+			}
+		}
+	case *types.Pointer:
+		// Zero-value pointers do not allocate HTTP defaults.
+		return "", false
+	}
+	return "", false
+}
+
+func byValueHTTPDefaultProblem(t types.Type) string {
+	if name, ok := containsByValueHTTPDefaultType(t, make(map[types.Type]bool)); ok {
+		return "declaration embeds default TLS roots via by-value " + name
+	}
+	return ""
+}
+
 func (g *httpTrustFlow) check(n ast.Node, p *typedBuildPkg, source string, stack []ast.Node) string {
 	const tlsRequired = "http.Transport must set TLSClientConfig from netroute.ExtraCAs or netroute.ExtraCAsFrom"
 	const clientRequired = "http.Client must set Transport from a verified TLS or loopback/Unix source"
@@ -2233,12 +2302,22 @@ func (g *httpTrustFlow) check(n ast.Node, p *typedBuildPkg, source string, stack
 	switch n := n.(type) {
 	case *ast.StructType:
 		for _, field := range n.Fields.List {
-			typ := p.info.TypeOf(field.Type)
-			for _, name := range []string{"Client", "Transport"} {
-				if isNamedGoType(typ, "net/http", name) {
-					g.report(p, field.Pos(), "struct field embeds default TLS roots via by-value http."+name)
+			if problem := byValueHTTPDefaultProblem(p.info.TypeOf(field.Type)); problem != "" {
+				g.report(p, field.Pos(), problem)
+			}
+		}
+	case *ast.FuncType:
+		if n.Results != nil {
+			for _, result := range n.Results.List {
+				if problem := byValueHTTPDefaultProblem(p.info.TypeOf(result.Type)); problem != "" {
+					g.report(p, result.Pos(), problem)
 				}
 			}
+		}
+	case *ast.TypeSpec:
+		// Inline struct declarations are reported at their fields.
+		if _, inline := ast.Unparen(n.Type).(*ast.StructType); !inline {
+			return byValueHTTPDefaultProblem(p.info.TypeOf(n.Type))
 		}
 	case *ast.AssignStmt:
 		for i, lhs := range n.Lhs {
@@ -2328,6 +2407,9 @@ func (g *httpTrustFlow) check(n ast.Node, p *typedBuildPkg, source string, stack
 						return tlsRequired
 					}
 				}
+			}
+			if !isReverseProxy(typ) && !isNamedGoType(typ, "net/http", "Transport") {
+				return byValueHTTPDefaultProblem(typ)
 			}
 		}
 	}
@@ -2913,7 +2995,7 @@ import (
  "time"
  route "github.com/akleizor/ccmorph/netroute"
 )
-type client = h.Client
+type client = h.Client // bad
 var _ = &h.Transport{} // bad
 var _ = &client{Timeout: time.Second} // bad
 var _ = &h.Client{Transport: nil} // bad
@@ -3010,10 +3092,29 @@ type holder struct {
  h.Transport // bad
  pointer *h.Client
 }
+// Audit 29 D2: declarations can hide by-value HTTP defaults.
+type proxyHolder struct{ proxy p.ReverseProxy } // bad
+type arrayHolder struct{ cs [1]h.Client } // bad
+type mapHolder struct{ ts map[string]h.Transport } // bad
+type channelHolder struct{ cs chan []h.Client } // bad
+type nested struct{ inner struct{ proxy p.ReverseProxy } } // bad
+func namedResult() (c h.Client) { return } // bad
+func (holder) unnamedResult() p.ReverseProxy { panic("fixture") } // bad
+type definedClient h.Client // bad
+type definedArray [1]h.Client // bad
+type cycle []cycle
+type pointerHolder struct{ m map[*h.Client]chan *p.ReverseProxy; c cycle }
+func wrappedVars() {
+ var a [1]h.Client // bad
+ var b definedClient // bad
+ var c definedArray // bad
+ var ptr *definedClient
+ _, _, _, _ = a, b, c, ptr
+}
 var rt h.RoundTripper
 var _ = h.Client{Transport: rt} // bad
 func transport() *h.Transport { return &h.Transport{TLSClientConfig: route.ExtraCAs()} }
-func client(rt h.RoundTripper) h.Client { return h.Client{Transport: rt} }
+func client(rt h.RoundTripper) *h.Client { return &h.Client{Transport: rt} }
 var _ = client(transport())
 func local(flag bool) {
  var rt h.RoundTripper
