@@ -28,6 +28,7 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 type Config struct {
@@ -632,7 +633,7 @@ func (c *snapshot) newUpstreamRequest(r *http.Request, target, dialect string, p
 		req.Header.Set("X-Api-Key", c.cfg.APIKey)
 		v := r.Header.Get("Anthropic-Version")
 		if v == "" {
-			v = "2023-06-01"
+			v = wire.AnthropicVersion
 		}
 		req.Header.Set("Anthropic-Version", v)
 		for _, b := range r.Header.Values("Anthropic-Beta") {

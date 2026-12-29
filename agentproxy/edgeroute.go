@@ -20,11 +20,12 @@ import (
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // The Remote Control edge's routing rules that need no request: which words
 // name a target, which file names a session's, which edge a handoff is for.
-// ccmorph-rc (the launcher and the --switch command, Python) writes every file
+// The Go rc launcher and its --switch command write every file
 // read here; its edge_name, proc_started and edge records are the contract.
 
 var (
@@ -277,11 +278,11 @@ func inferenceChain(switchFile string) []string {
 
 // Claude Code stamps every request with the session it belongs to, the same
 // for its subagents. A Remote Control session child is started with
-// `--sdk-url https://api.anthropic.com/v1/code/sessions/<cse_...>`, and Claude
+// `--sdk-url` pointing to the Anthropic session URL below, and Claude
 // Code names its transcript, and so this header, by a UUIDv5 of that URL in
 // its own namespace; the header is never the cse_ id the phone and
 // `--switch --session` know.
-const sdkSessionURL = "https://api.anthropic.com/v1/code/sessions/"
+const sdkSessionURL = wire.AnthropicBaseURL + "/v1/code/sessions/"
 
 var transcriptNamespace = []byte{0x3a, 0xb1, 0x9d, 0x7e, 0x9f, 0x35, 0x45, 0xc2, 0x92, 0x6e, 0x75, 0xe2, 0x71, 0xcc, 0x60, 0xb3}
 

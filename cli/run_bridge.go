@@ -240,7 +240,7 @@ func (flow *adapterSession) routeRefusal(name string) string {
 		// the same header, before it ends one (#286). Only a rejection refuses:
 		// silence keeps out of the way, exactly as at launch.
 		base, _ = gatewayd.NativeBase(base)
-		if _, code := ops.ProbeListing(base, authKey(env), "anthropic-version: 2023-06-01"); ops.ProbeVerdict(code) == probeRejected {
+		if _, code := ops.ProbeListing(base, authKey(env), wire.AnthropicVersionHeader); ops.ProbeVerdict(code) == probeRejected {
 			return "Anthropic rejected the API key (HTTP " + code + ")"
 		}
 		return ""

@@ -39,11 +39,22 @@ exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
 	}
 	config := rt.ConfigPath()
 	launcherWriteFile(t, config, "route=shared\npermission=acceptEdits\nidle_days=2\npurge_days=7\npark_hours=1\n"+first+" -- --name first\n", PrivateFileMode)
+	var stderr bytes.Buffer
+	rt.Stderr = &stderr
 	s := newHostsSupervisor(rt, config)
 	t.Cleanup(s.shutdown)
 	now := time.Now()
 	cycle := func() { s.cycle(t.Context(), now); now = now.Add(hostTick) }
 	cycle()
+	if len(s.snapshot.Hosts) != 1 || s.snapshot.Hosts[first].Route != "shared" {
+		t.Fatalf("unexpected configured hosts: %v", s.snapshot.Hosts)
+	}
+	for _, name := range []string{"idle_days", "purge_days", "park_hours"} {
+		want := fmt.Sprintf("ccmorph-rc-hosts: setting %q is unsupported by the native supervisor and ignored", name)
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("missing warning %q in stderr:\n%s", want, stderr.String())
+		}
+	}
 	waitHostsCondition(t, func() bool { _, ok := servingEdge(rt.EdgesRoot(), "shared"); return ok })
 	cycle()
 	old := s.hosts[first]

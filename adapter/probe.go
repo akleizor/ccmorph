@@ -22,6 +22,7 @@ import (
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 const (
@@ -567,7 +568,7 @@ func listedModels(data []any, logUnsafe bool) []string {
 }
 
 func anthropicHeaders(key string) map[string]string {
-	return map[string]string{"x-api-key": key, "anthropic-version": "2023-06-01"}
+	return map[string]string{"x-api-key": key, "anthropic-version": wire.AnthropicVersion}
 }
 
 func bearer(key string) map[string]string { return map[string]string{"Authorization": "Bearer " + key} }

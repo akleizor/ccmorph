@@ -15,6 +15,18 @@ import (
 	"time"
 )
 
+// AnthropicBaseURL is the default first-party Anthropic API endpoint.
+const AnthropicBaseURL = "https://api.anthropic.com"
+
+// AnthropicVersion is the Anthropic API version sent by ccmorph.
+const AnthropicVersion = "2023-06-01"
+
+// AnthropicVersionHeader is the complete version header for listing probes.
+const AnthropicVersionHeader = "anthropic-version: " + AnthropicVersion
+
+// OAuthBeta is the Anthropic beta flag for OAuth requests.
+const OAuthBeta = "oauth-2025-04-20"
+
 // Known foreign reasoning markers: a signature that names its producer (an
 // adapter's fixed placeholder, a legacy translator's carrier for another backend's
 // thought state) and that no endpoint but that producer can verify.

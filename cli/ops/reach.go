@@ -285,7 +285,7 @@ func reachDial(ctx context.Context, p reachProbe, connect, window time.Duration,
 	defer cancel()
 	nr := store.NativeReq{
 		URL:     p.listing,
-		Headers: listingHeaders(p.key, "anthropic-version: 2023-06-01"),
+		Headers: listingHeaders(p.key, wire.AnthropicVersionHeader),
 		Via:     p.via,
 		Strip:   p.strip,
 		Connect: connect,

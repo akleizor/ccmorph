@@ -49,5 +49,8 @@ one-way isolation:
   liveness probing, edge route rules, and daemon lease acquisition.
 - Neither ccmorph-core nor the optional Remote Control add-on has a Python
   runtime dependency, including when launched through the wrappers.
-- Removing or disabling Remote Control affects only `rc/` and two entries in
-  `cmd/ccmorph-core/main.go`.
+- Uninstalling the add-on stops the LaunchAgent and removes the wrapper links;
+  it leaves the compiled Go commands intact. Removing Remote Control from the
+  codebase touches `addons/remote-control/`, `rc/`, the RC subcommand and argv0
+  dispatch entries in `cmd/ccmorph-core/main.go`, the edge proxy in
+  `agentproxy/edge*.go`, and the diagnostics in `cli/doctor_rc.go`.

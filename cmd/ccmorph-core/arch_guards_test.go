@@ -2060,49 +2060,241 @@ func walkTypedPackages(t *testing.T, visit typedGuardScan) {
 
 func TestExternalHTTPTransportsUseExtraCAs(t *testing.T) {
 	t.Parallel()
-	walkTypedPackages(t, scanExternalHTTPTransports)
+	builds, err := loadTypedBuilds(repoRoot(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range builds {
+		for _, finding := range scanExternalHTTPTransports(b.pkgs) {
+			t.Errorf("%s/%s: %s", b.targetOS, b.arch, finding)
+		}
+	}
 }
 
-func scanExternalHTTPTransports(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
-	var findings []string
-	for _, file := range files {
-		source := strings.TrimPrefix(pkg.Path(), guardModulePrefix) + "/" + filepath.Base(fset.Position(file.Pos()).Filename)
-		params := httpTLSParameters(file, info)
-		ast.PreorderStack(file, nil, func(n ast.Node, stack []ast.Node) bool {
-			lit, ok := n.(*ast.CompositeLit)
-			if !ok {
-				return true
-			}
-			if problem := httpLiteralTrustIssue(lit, info, params); problem != "" && !localHTTPTransport(source, stack) {
-				pos := fset.Position(lit.Pos())
-				findings = append(findings, fmt.Sprintf("%s:%d: %s", pos.Filename, pos.Line, problem))
-			}
-			return true
-		})
+type httpTrustExpr struct {
+	ast.Expr
+	*typedBuildPkg
+}
+
+type httpTrustSlot struct{ base, field *types.Var }
+
+type httpTrustWrite struct {
+	value httpTrustExpr
+	node  ast.Node
+}
+
+type httpTrustParam struct {
+	owner ast.Node
+	index int
+}
+
+// Follow typed assignments and direct production callers, not the spelling of
+// an argument or field. Only trace the inputs actually used as TLS configs.
+type httpTrustFlow struct {
+	parents  map[ast.Node]ast.Node
+	writes   map[httpTrustSlot][]httpTrustWrite
+	fields   map[*types.Var][]httpTrustWrite
+	params   map[*types.Var]httpTrustParam
+	calls    map[ast.Node][]httpTrustExpr
+	uses     map[*types.Var][]ast.Node
+	findings map[string]bool
+}
+
+func scanExternalHTTPTransports(pkgs []typedBuildPkg) []string {
+	g := httpTrustFlow{
+		parents: map[ast.Node]ast.Node{}, writes: map[httpTrustSlot][]httpTrustWrite{},
+		fields: map[*types.Var][]httpTrustWrite{}, params: map[*types.Var]httpTrustParam{},
+		calls: map[ast.Node][]httpTrustExpr{}, uses: map[*types.Var][]ast.Node{}, findings: map[string]bool{},
 	}
+	funcs := map[*types.Func]ast.Node{}
+	literals := map[*types.Var]*ast.FuncLit{}
+	var calls, indirect []httpTrustExpr
+	for i := range pkgs {
+		p := &pkgs[i]
+		for _, f := range p.files {
+			ast.PreorderStack(f, nil, func(n ast.Node, stack []ast.Node) bool {
+				if len(stack) > 0 {
+					g.parents[n] = stack[len(stack)-1]
+				}
+				bind := func(lhs, rhs ast.Expr) {
+					slot := httpSlot(lhs, p.info)
+					w := httpTrustWrite{httpTrustExpr{rhs, p}, n}
+					if slot.base != nil {
+						g.writes[slot] = append(g.writes[slot], w)
+					}
+					if slot.field != nil {
+						g.fields[slot.field] = append(g.fields[slot.field], w)
+					}
+					if lit, ok := rhs.(*ast.FuncLit); ok && slot.base != nil && slot.field == nil {
+						literals[slot.base] = lit
+					}
+				}
+				switch n := n.(type) {
+				case *ast.FuncDecl:
+					fn := p.info.Defs[n.Name].(*types.Func)
+					funcs[fn.Origin()] = n
+					g.bindParams(n, fn.Type().(*types.Signature))
+				case *ast.FuncLit:
+					g.bindParams(n, p.info.TypeOf(n).(*types.Signature))
+				case *ast.CallExpr:
+					calls = append(calls, httpTrustExpr{n, p})
+				case *ast.Ident:
+					if _, ok := p.info.Uses[n].(*types.Func); ok && !directCallOperand(n, stack) {
+						indirect = append(indirect, httpTrustExpr{n, p})
+					}
+					if v, ok := p.info.Uses[n].(*types.Var); ok && !v.IsField() &&
+						(isNamedGoType(v.Type(), "net/http", "Transport") || isHTTPTransportPtr(v.Type())) {
+						g.uses[v.Origin()] = append(g.uses[v.Origin()], n)
+					}
+				case *ast.AssignStmt:
+					for i, lhs := range n.Lhs {
+						bind(lhs, httpExprAt(n.Rhs, i))
+					}
+				case *ast.ValueSpec:
+					for i, lhs := range n.Names {
+						bind(lhs, httpExprAt(n.Values, i))
+					}
+				case *ast.CompositeLit:
+					if st, ok := p.info.TypeOf(n).Underlying().(*types.Struct); ok {
+						for field := range st.Fields() {
+							// Receiver fields that carry TLS options are resolved from
+							// all their constructors, including omitted fields.
+							if !httpHasTLSField(field.Type()) {
+								continue
+							}
+							w := httpTrustWrite{httpTrustExpr{httpLiteralField(n, field.Name(), p.info), p}, n}
+							g.fields[field.Origin()] = append(g.fields[field.Origin()], w)
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	for _, e := range calls {
+		call := e.Expr.(*ast.CallExpr)
+		var owner ast.Node
+		if fn := calleeFunc(call, e.info); fn != nil {
+			owner = funcs[fn.Origin()]
+		} else if lit, ok := ast.Unparen(call.Fun).(*ast.FuncLit); ok {
+			owner = lit
+		} else if lit := literals[guardVar(call.Fun, e.info)]; lit != nil {
+			owner = lit
+		}
+		if owner != nil {
+			g.calls[owner] = append(g.calls[owner], e)
+		}
+	}
+	for _, e := range indirect {
+		fn := e.info.Uses[e.Expr.(*ast.Ident)].(*types.Func)
+		if owner := funcs[fn.Origin()]; owner != nil {
+			g.calls[owner] = append(g.calls[owner], e)
+		}
+	}
+	for i := range pkgs {
+		p := &pkgs[i]
+		for _, f := range p.files {
+			source := strings.TrimPrefix(p.pkg.Path(), guardModulePrefix) + "/" + filepath.Base(p.fset.Position(f.Pos()).Filename)
+			ast.PreorderStack(f, nil, func(n ast.Node, stack []ast.Node) bool {
+				problem := g.check(n, p, source, stack)
+				if problem != "" {
+					g.report(p, n.Pos(), problem)
+				}
+				return true
+			})
+		}
+	}
+	var findings []string
+	for finding := range g.findings {
+		findings = append(findings, finding)
+	}
+	slices.Sort(findings)
 	return findings
 }
 
-func httpTLSParameters(file *ast.File, info *types.Info) map[*types.Var]bool {
-	params := map[*types.Var]bool{}
-	for node := range ast.Preorder(file) {
-		fn, ok := node.(*ast.FuncType)
-		if !ok {
-			continue
-		}
-		for _, field := range fn.Params.List {
-			ptr, ok := types.Unalias(info.TypeOf(field.Type)).(*types.Pointer)
-			if !ok || !isNamedGoType(ptr.Elem(), "crypto/tls", "Config") {
-				continue
+func (g *httpTrustFlow) check(n ast.Node, p *typedBuildPkg, source string, stack []ast.Node) string {
+	const tlsRequired = "http.Transport must set TLSClientConfig from netroute.ExtraCAs or netroute.ExtraCAsFrom"
+	switch n := n.(type) {
+	case *ast.Ident:
+		switch symbol := guardMember(n, p.info, "net/http"); symbol {
+		case "Get", "Post", "PostForm", "Head", "DefaultClient":
+			return "http." + symbol + " uses the default TLS roots"
+		case "DefaultTransport":
+			clone := g.defaultTransportClone(n, p.info)
+			if clone == nil || !g.initializesTransport(g.cloneLocal(clone, p.info), g.parentExpr(clone), p, false) {
+				return "http.DefaultTransport must be cloned into a local with TLSClientConfig from netroute.ExtraCAs or netroute.ExtraCAsFrom"
 			}
-			for _, name := range field.Names {
-				if v, ok := info.Defs[name].(*types.Var); ok {
-					params[v.Origin()] = true
+		}
+	case *ast.CompositeLit:
+		if localHTTPTransport(source, stack) {
+			break
+		}
+		typ := p.info.TypeOf(n)
+		if ptr, ok := types.Unalias(typ).(*types.Pointer); ok {
+			typ = ptr.Elem()
+		}
+		if isNamedGoType(typ, "net/http", "Client") {
+			transport := httpLiteralField(n, "Transport", p.info)
+			if transport == nil || p.info.Types[transport].IsNil() {
+				return "http.Client must set a Transport instead of using default TLS roots"
+			}
+		}
+		if isNamedGoType(typ, "net/http", "Transport") && !g.trusts(httpTrustExpr{httpLiteralField(n, "TLSClientConfig", p.info), p}, nil, nil) {
+			return tlsRequired
+		}
+	case *ast.CallExpr:
+		if id := guardIdent(n.Fun); id != nil && p.info.Uses[id] == types.Universe.Lookup("new") && len(n.Args) == 1 && !localHTTPTransport(source, stack) {
+			for _, name := range []string{"Client", "Transport"} {
+				if isNamedGoType(p.info.TypeOf(n.Args[0]), "net/http", name) {
+					return "new(http." + name + ") uses the default TLS roots"
+				}
+			}
+		}
+	case *ast.ValueSpec:
+		if len(n.Values) == 0 && n.Type != nil && !localHTTPTransport(source, stack) {
+			typ := p.info.TypeOf(n.Type)
+			if isNamedGoType(typ, "net/http", "Client") {
+				return "zero-value http.Client uses the default TLS roots"
+			}
+			if isNamedGoType(typ, "net/http", "Transport") {
+				for _, id := range n.Names {
+					if !g.initializesTransport(guardVar(id, p.info), n, p, true) {
+						return tlsRequired
+					}
 				}
 			}
 		}
 	}
-	return params
+	return ""
+}
+
+func (g *httpTrustFlow) report(p *typedBuildPkg, pos token.Pos, problem string) {
+	loc := p.fset.Position(pos)
+	g.findings[fmt.Sprintf("%s:%d: %s", loc.Filename, loc.Line, problem)] = true
+}
+
+func (g *httpTrustFlow) bindParams(owner ast.Node, sig *types.Signature) {
+	for i := 0; i < sig.Params().Len(); i++ {
+		p := sig.Params().At(i)
+		g.params[p.Origin()] = httpTrustParam{owner, i}
+	}
+}
+
+func httpExprAt(exprs []ast.Expr, i int) ast.Expr {
+	if i < len(exprs) {
+		return exprs[i]
+	}
+	return nil
+}
+
+func httpSlot(e ast.Expr, info *types.Info) httpTrustSlot {
+	switch e := ast.Unparen(e).(type) {
+	case *ast.Ident:
+		return httpTrustSlot{base: guardVar(e, info)}
+	case *ast.SelectorExpr:
+		return httpTrustSlot{base: guardVar(e.X, info), field: guardVar(e, info)}
+	}
+	return httpTrustSlot{}
 }
 
 func isNamedGoType(typ types.Type, pkgPath, name string) bool {
@@ -2110,23 +2302,30 @@ func isNamedGoType(typ types.Type, pkgPath, name string) bool {
 	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == pkgPath && named.Obj().Name() == name
 }
 
-func httpLiteralTrustIssue(lit *ast.CompositeLit, info *types.Info, params map[*types.Var]bool) string {
-	typ := info.TypeOf(lit)
-	if ptr, ok := types.Unalias(typ).(*types.Pointer); ok {
-		typ = ptr.Elem()
+func isHTTPTransportPtr(t types.Type) bool {
+	return isPointerToNamed(t, "net/http", "Transport")
+}
+
+func isTLSConfigPtr(t types.Type) bool {
+	return isPointerToNamed(t, "crypto/tls", "Config")
+}
+
+func isPointerToNamed(t types.Type, pkg, name string) bool {
+	ptr, ok := types.Unalias(t).(*types.Pointer)
+	return ok && isNamedGoType(ptr.Elem(), pkg, name)
+}
+
+func httpHasTLSField(t types.Type) bool {
+	st, ok := t.Underlying().(*types.Struct)
+	if !ok {
+		return false
 	}
-	switch {
-	case isNamedGoType(typ, "net/http", "Client"):
-		transport := httpLiteralField(lit, "Transport", info)
-		if transport == nil || info.Types[transport].IsNil() {
-			return "http.Client must set a Transport instead of using default TLS roots"
-		}
-	case isNamedGoType(typ, "net/http", "Transport"):
-		if !httpTLSUsesExtraCAs(httpLiteralField(lit, "TLSClientConfig", info), info, params) {
-			return "http.Transport must set TLSClientConfig from netroute.ExtraCAs, netroute.ExtraCAsFrom, or a caller-supplied *tls.Config"
+	for f := range st.Fields() {
+		if isTLSConfigPtr(f.Type()) {
+			return true
 		}
 	}
-	return ""
+	return false
 }
 
 func httpLiteralField(lit *ast.CompositeLit, name string, info *types.Info) ast.Expr {
@@ -2139,16 +2338,287 @@ func httpLiteralField(lit *ast.CompositeLit, name string, info *types.Info) ast.
 	return value
 }
 
-func httpTLSUsesExtraCAs(expr ast.Expr, info *types.Info, params map[*types.Var]bool) bool {
-	if expr == nil {
+func (g *httpTrustFlow) defaultTransportClone(id *ast.Ident, info *types.Info) *ast.CallExpr {
+	var ref ast.Expr = id
+	if sel, ok := g.parents[id].(*ast.SelectorExpr); ok && sel.Sel == id {
+		ref = sel
+	}
+	assert, ok := g.parentExpr(ref).(*ast.TypeAssertExpr)
+	if !ok || !isHTTPTransportPtr(info.TypeOf(assert)) {
+		return nil
+	}
+	sel, ok := g.parentExpr(assert).(*ast.SelectorExpr)
+	if !ok || ast.Unparen(sel.X) != assert {
+		return nil
+	}
+	call, ok := g.parentExpr(sel).(*ast.CallExpr)
+	if !ok || ast.Unparen(call.Fun) != sel || !httpCloneCall(call, info, "net/http", "Transport") {
+		return nil
+	}
+	return call
+}
+
+func httpCloneCall(call *ast.CallExpr, info *types.Info, pkg, name string) bool {
+	fn := calleeFunc(call, info)
+	return fn != nil && fn.Name() == "Clone" && fn.Pkg() != nil && fn.Pkg().Path() == pkg &&
+		fn.Type().(*types.Signature).Recv() != nil && len(call.Args) == 0 &&
+		isPointerToNamed(fn.Type().(*types.Signature).Recv().Type(), pkg, name)
+}
+
+func (g *httpTrustFlow) parentExpr(e ast.Expr) ast.Node {
+	for {
+		p := g.parents[e]
+		paren, ok := p.(*ast.ParenExpr)
+		if !ok {
+			return p
+		}
+		e = paren
+	}
+}
+
+func (g *httpTrustFlow) cloneLocal(call *ast.CallExpr, info *types.Info) *types.Var {
+	switch p := g.parentExpr(call).(type) {
+	case *ast.AssignStmt:
+		for i, rhs := range p.Rhs {
+			if ast.Unparen(rhs) == call && len(p.Lhs) == len(p.Rhs) {
+				if id, ok := p.Lhs[i].(*ast.Ident); ok {
+					return guardVar(id, info)
+				}
+			}
+		}
+	case *ast.ValueSpec:
+		for i, rhs := range p.Values {
+			if ast.Unparen(rhs) == call && len(p.Names) == len(p.Values) {
+				return guardVar(p.Names[i], info)
+			}
+		}
+	}
+	return nil
+}
+
+func (g *httpTrustFlow) initializesTransport(v *types.Var, init ast.Node, p *typedBuildPkg, direct bool) bool {
+	if v == nil || v.Parent() == p.pkg.Scope() {
 		return false
 	}
-	if call, ok := ast.Unparen(expr).(*ast.CallExpr); ok {
-		fn := calleeFunc(call, info)
-		return fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == guardModulePrefix+"netroute" &&
-			(fn.Name() == "ExtraCAs" || fn.Name() == "ExtraCAsFrom")
+	typ := types.Unalias(v.Type())
+	field, _, _ := types.LookupFieldOrMethod(typ, true, p.pkg, "TLSClientConfig")
+	tlsField, ok := field.(*types.Var)
+	if !ok {
+		return false
 	}
-	return params[guardVar(expr, info)]
+	block := g.httpBlock(init)
+	if block == nil || len(g.writes[httpTrustSlot{base: v}]) != 1 {
+		return false
+	}
+	var ready ast.Node
+	for _, w := range g.writes[httpTrustSlot{v, tlsField.Origin()}] {
+		if w.node.Pos() < init.End() {
+			continue
+		}
+		if (direct && !httpExtraCAs(w.value)) || !g.trusts(w.value, nil, nil) {
+			return false
+		}
+		candidate := w.node
+		// Quota leaves the cloned defaults in place when ExtraCAs returns nil.
+		if !direct {
+			candidate = g.httpOptionalCAWrite(w)
+		}
+		if ready == nil && block == g.httpBlock(candidate) {
+			ready = candidate
+		}
+	}
+	if ready == nil {
+		return false
+	}
+	for _, use := range g.uses[v] {
+		if use.Pos() < init.End() || g.dominates(ready, use) {
+			continue
+		}
+		// Transport field writes before the TLS assignment don't consume it.
+		if sel, ok := g.parents[use].(*ast.SelectorExpr); ok {
+			if a, ok := g.parentExpr(sel).(*ast.AssignStmt); ok && a.Tok == token.ASSIGN {
+				if slices.Contains(a.Lhs, ast.Expr(sel)) {
+					continue
+				}
+				// Permit a plain copy between fields, not exposing a field to
+				// another object or calling a method on the transport.
+				if len(a.Lhs) == 1 && len(a.Rhs) == 1 && ast.Unparen(a.Rhs[0]) == sel &&
+					httpSlot(a.Lhs[0], p.info).base == v && httpSlot(a.Lhs[0], p.info).field != nil {
+					continue
+				}
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func (g *httpTrustFlow) httpOptionalCAWrite(w httpTrustWrite) ast.Node {
+	block, ok := g.parents[w.node].(*ast.BlockStmt)
+	stmt, inIf := g.parents[block].(*ast.IfStmt)
+	if !ok || !inIf || stmt.Body != block || stmt.Else != nil || len(block.List) != 1 {
+		return w.node
+	}
+	init, ok := stmt.Init.(*ast.AssignStmt)
+	cond, test := ast.Unparen(stmt.Cond).(*ast.BinaryExpr)
+	if !ok || len(init.Lhs) != 1 || len(init.Rhs) != 1 || !test || cond.Op != token.NEQ || !w.value.info.Types[cond.Y].IsNil() {
+		return w.node
+	}
+	v := guardVar(init.Lhs[0], w.value.info)
+	if v != nil && v == guardVar(cond.X, w.value.info) && v == guardVar(w.value.Expr, w.value.info) && httpExtraCAs(httpTrustExpr{init.Rhs[0], w.value.typedBuildPkg}) {
+		return stmt
+	}
+	return w.node
+}
+
+func (g *httpTrustFlow) httpBlock(n ast.Node) ast.Node {
+	if _, ok := n.(*ast.ValueSpec); ok {
+		n = g.parents[g.parents[n]]
+	}
+	if block, ok := g.parents[n].(*ast.BlockStmt); ok {
+		return block
+	}
+	return nil
+}
+
+// A proof must precede the use in a containing block (or in the if initializer).
+func (g *httpTrustFlow) dominates(write, use ast.Node) bool {
+	if write.End() > use.Pos() {
+		return false
+	}
+	if stmt, ok := g.parents[write].(*ast.IfStmt); ok && stmt.Init == write {
+		for n := use; n != nil; n = g.parents[n] {
+			if n == stmt {
+				return true
+			}
+		}
+	}
+	if block := g.httpBlock(write); block != nil {
+		for n := use; n != nil; n = g.parents[n] {
+			if n == block {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func httpExtraCAs(e httpTrustExpr) bool {
+	call, ok := ast.Unparen(e.Expr).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	fn := calleeFunc(call, e.info)
+	return fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == guardModulePrefix+"netroute" &&
+		(fn.Name() == "ExtraCAs" || fn.Name() == "ExtraCAsFrom")
+}
+
+func (g *httpTrustFlow) trusts(e httpTrustExpr, fields []*types.Var, visiting map[*types.Var]bool) bool {
+	if e.Expr == nil || e.info.Types[e.Expr].IsNil() {
+		return false
+	}
+	if len(fields) == 0 && httpExtraCAs(e) {
+		return true
+	}
+	with := func(expr ast.Expr) httpTrustExpr { return httpTrustExpr{expr, e.typedBuildPkg} }
+	switch expr := ast.Unparen(e.Expr).(type) {
+	case *ast.CallExpr:
+		if len(fields) == 0 && httpCloneCall(expr, e.info, "crypto/tls", "Config") {
+			return g.trusts(with(ast.Unparen(expr.Fun).(*ast.SelectorExpr).X), nil, visiting)
+		}
+	case *ast.CompositeLit:
+		if len(fields) != 0 {
+			return g.trusts(with(httpLiteralField(expr, fields[0].Name(), e.info)), fields[1:], visiting)
+		}
+	case *ast.SelectorExpr:
+		if sel := e.info.Selections[expr]; sel != nil && sel.Kind() == types.FieldVal {
+			field := sel.Obj().(*types.Var).Origin()
+			return g.trusts(with(expr.X), append([]*types.Var{field}, fields...), visiting)
+		}
+	case *ast.Ident:
+		v := guardVar(expr, e.info)
+		if v == nil || visiting[v] {
+			return false
+		}
+		if visiting == nil {
+			visiting = map[*types.Var]bool{}
+		}
+		visiting[v] = true
+		defer delete(visiting, v)
+		// Field writes after the last whole-value write override that field.
+		var latest *httpTrustWrite
+		remaining := fields
+		for _, w := range g.writes[httpTrustSlot{base: v}] {
+			if w.node.Pos() < expr.Pos() && (latest == nil || latest.node.Pos() < w.node.Pos()) {
+				latest = &w
+			}
+		}
+		if len(fields) != 0 {
+			for _, w := range g.writes[httpTrustSlot{base: v, field: fields[0]}] {
+				if w.node.Pos() < expr.Pos() && (latest == nil || latest.node.Pos() < w.node.Pos()) {
+					latest = &w
+					remaining = fields[1:]
+				}
+			}
+		}
+		if latest != nil {
+			return g.dominates(latest.node, expr) && g.trusts(latest.value, remaining, visiting)
+		}
+		if param, ok := g.params[v]; ok {
+			calls := g.calls[param.owner]
+			valid := len(calls) > 0
+			for _, e := range calls {
+				call, direct := e.Expr.(*ast.CallExpr)
+				if !direct {
+					g.report(e.typedBuildPkg, e.Pos(), "cannot verify TLS config at indirect reference to HTTP transport constructor")
+					valid = false
+					continue
+				}
+				index := param.index
+				if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
+					if selection := e.info.Selections[sel]; selection != nil && selection.Kind() == types.MethodExpr {
+						index++
+					}
+				}
+				if !g.loopbackFactoryCall(e) && !g.trusts(httpTrustExpr{httpExprAt(call.Args, index), e.typedBuildPkg}, fields, visiting) {
+					g.report(e.typedBuildPkg, call.Pos(), "HTTP transport caller must supply TLS config from netroute.ExtraCAs or netroute.ExtraCAsFrom")
+					valid = false
+				}
+			}
+			return valid
+		}
+		// A server receiver's options come from its production constructors.
+		if len(fields) > 1 && len(g.fields[fields[0]]) > 0 {
+			for _, w := range g.fields[fields[0]] {
+				if !g.trusts(w.value, fields[1:], visiting) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// This factory also builds shim's explicitly local translator client. Keep
+// the exception on that destination, not on its shared transport literal.
+func (g *httpTrustFlow) loopbackFactoryCall(e httpTrustExpr) bool {
+	call := e.Expr.(*ast.CallExpr)
+	a, ok := g.parentExpr(call).(*ast.AssignStmt)
+	if e.pkg.Path() != guardModulePrefix+"shim" || filepath.Base(e.fset.Position(call.Pos()).Filename) != "server.go" ||
+		!ok || len(a.Lhs) != 1 || len(a.Rhs) != 1 || len(call.Args) != 2 || !e.info.Types[call.Args[0]].IsNil() || !e.info.Types[call.Args[1]].IsNil() {
+		return false
+	}
+	lhs, ok := a.Lhs[0].(*ast.SelectorExpr)
+	if !ok || lhs.Sel.Name != "loopback" {
+		return false
+	}
+	for n := g.parents[a]; n != nil; n = g.parents[n] {
+		if fn, ok := n.(*ast.FuncDecl); ok {
+			return fn.Recv != nil && fn.Name.Name == "setClients"
+		}
+	}
+	return false
 }
 
 // Exempt the declarations that only dial loopback TCP or an explicit Unix socket.
@@ -2181,13 +2651,74 @@ import (
  route "github.com/akleizor/ccmorph/netroute"
 )
 type client = h.Client
-var _ = &h.Transport{}
-var _ = &client{Timeout: time.Second}
-var _ = &h.Client{Transport: nil}
-var _ = &h.Transport{TLSClientConfig: &tls.Config{}}
+var _ = &h.Transport{} // bad
+var _ = &client{Timeout: time.Second} // bad
+var _ = &h.Client{Transport: nil} // bad
+var _ = &h.Transport{TLSClientConfig: &tls.Config{}} // bad
 var _ = &h.Client{Transport: &h.Transport{TLSClientConfig: route.ExtraCAs()}}
 var _ = h.Transport{TLSClientConfig: route.ExtraCAsFrom(nil)}
+var _ = h.Get // bad
+var _ = h.Post // bad
+var _ = h.PostForm // bad
+var _ = h.Head // bad
+var _ = h.DefaultClient.Do // bad
+var _ = h.DefaultTransport // bad
+var _ = new(client) // bad
+var _ = new(h.Transport) // bad
+var c h.Client // bad
+var tr h.Transport // bad
+func assignedZero() *h.Transport {
+ var tr h.Transport
+ tr.TLSClientConfig = route.ExtraCAs()
+ return &tr
+}
+func cloneWithoutConfig() *h.Transport {
+ tr := h.DefaultTransport.(*h.Transport).Clone() // bad
+ return tr
+}
+func cloneWithNil() *h.Transport {
+ tr := h.DefaultTransport.(*h.Transport).Clone() // bad
+ tr.TLSClientConfig = nil
+ return tr
+}
+func cloneWithOverwrittenConfig() *h.Transport {
+ tr := h.DefaultTransport.(*h.Transport).Clone() // bad
+ tr.TLSClientConfig = route.ExtraCAs()
+ tr.TLSClientConfig = nil
+ return tr
+}
+func cloneWithConditionalConfig(flag bool) *h.Transport {
+ tr := h.DefaultTransport.(*h.Transport).Clone() // bad
+ if flag { tr.TLSClientConfig = route.ExtraCAs() }
+ return tr
+}
+func cloneAfterUse() *h.Transport {
+ tr := h.DefaultTransport.(*h.Transport).Clone() // bad
+ early := *tr
+ tr.TLSClientConfig = route.ExtraCAs()
+ return &early
+}
+func cloneWithExtraCAs() *h.Transport {
+ tr := h.DefaultTransport.(*h.Transport).Clone()
+ tr.TLSClientConfig = route.ExtraCAs()
+ return tr
+}
+func cloneWithOptionalExtraCAs() *h.Transport {
+ tr := h.DefaultTransport.(*h.Transport).Clone()
+ if cfg := route.ExtraCAs(); cfg != nil { tr.TLSClientConfig = cfg }
+ return tr
+}
 func callerConfig(cfg *tls.Config) *h.Transport { return &h.Transport{TLSClientConfig: cfg} }
+var _ = callerConfig(route.ExtraCAs())
+func badConfig(cfg *tls.Config) *h.Transport { return &h.Transport{TLSClientConfig: cfg} } // bad
+var _ = badConfig(nil) // bad
+var _ = badConfig // bad
+func clonedConfig(cfg *tls.Config) *h.Transport {
+ tr := h.DefaultTransport.(*h.Transport).Clone()
+ tr.TLSClientConfig = cfg.Clone()
+ return tr
+}
+var _ = clonedConfig(route.ExtraCAs())
 type Transport struct{}
 var _ = &Transport{}
 `
@@ -2203,11 +2734,50 @@ func ExtraCAsFrom(func(string) string) *tls.Config { return nil }
 	caPath := guardModulePrefix + "netroute"
 	pkg, _ := guardTypeCheck(t, fset, types.Config{Importer: sharedFixtureImporter}, caPath, []*ast.File{ca})
 	imp := guardBuildImporter{external: sharedFixtureImporter, checked: map[string]*types.Package{caPath: pkg}}
-	got := typedGuardFixture(t, fstest.MapFS{"http.go": {Data: []byte(source)}}, imp, scanExternalHTTPTransports)
+	assertHTTPTrustFixture(t, imp, source)
+	assertHTTPTrustFixture(t, imp, `package fixture
+import (
+ "crypto/tls"
+ h "net/http"
+ route "github.com/akleizor/ccmorph/netroute"
+)
+type Options struct { TLS *tls.Config }
+type Proxy struct { opts Options }
+func (p *Proxy) transport() *h.Transport {
+ tr := h.DefaultTransport.(*h.Transport).Clone() // bad
+ tr.TLSClientConfig = p.opts.TLS.Clone()
+ return tr
+}
+func Start(o Options) *h.Transport { return (&Proxy{opts: o}).transport() }
+func forward(o Options) *h.Transport { return Start(o) } // bad
+func valid() *h.Transport {
+ o := Options{}
+ o.TLS = route.ExtraCAsFrom(nil)
+ return forward(o)
+}
+var _ = Start(Options{TLS: route.ExtraCAs()})
+var _ = Start(Options{}) // bad
+var _ = forward(Options{TLS: nil}) // bad
+`)
+}
+
+func assertHTTPTrustFixture(t *testing.T, imp types.Importer, source string) {
+	t.Helper()
+	got := typedGuardFixture(t, fstest.MapFS{"http.go": {Data: []byte(source)}}, imp,
+		func(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+			return scanExternalHTTPTransports([]typedBuildPkg{{fset, files, pkg, info}})
+		})
+	var want []string
+	for i, line := range strings.Split(source, "\n") {
+		if strings.HasSuffix(line, "// bad") {
+			want = append(want, fmt.Sprintf("http.go:%d", i+1))
+		}
+	}
 	for i, finding := range got {
 		got[i] = finding[:strings.LastIndex(finding, ": ")]
 	}
-	if want := []string{"http.go:9", "http.go:10", "http.go:11", "http.go:12"}; !slices.Equal(got, want) {
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
 		t.Fatalf("HTTP TLS fixture findings = %v, want %v", got, want)
 	}
 }
@@ -3839,5 +4409,139 @@ func stopHelper(s *http.Server) {
 				t.Errorf("findings = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+var protocolMarkers = []string{
+	"2023-06-01",
+	"oauth-2025-04-20",
+	"https://api.anthropic.com",
+}
+
+func containsProtocolMarker(s string) bool {
+	for _, marker := range protocolMarkers {
+		if strings.Contains(s, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// Keep the owner's bytes out of the raw spelling without joining fragments
+// that were separated by a wire constant in the actual expression.
+func protocolRawSpelling(e ast.Expr, info *types.Info, aliases map[*types.Const]ast.Expr) string {
+	switch x := ast.Unparen(e).(type) {
+	case *ast.BinaryExpr:
+		if x.Op == token.ADD {
+			return protocolRawSpelling(x.X, info, aliases) + protocolRawSpelling(x.Y, info, aliases)
+		}
+	case *ast.CallExpr:
+		if len(x.Args) == 1 && info.Types[x.Fun].IsType() && info.Types[x.Args[0]].Value != nil &&
+			info.Types[x.Args[0]].Value.Kind() == constant.String {
+			return protocolRawSpelling(x.Args[0], info, aliases)
+		}
+	case *ast.Ident, *ast.SelectorExpr:
+		if c, ok := info.Uses[guardIdent(e)].(*types.Const); ok {
+			if c.Pkg() != nil && c.Pkg().Path() == guardModulePrefix+"util/wire" {
+				return "\x00"
+			}
+			if init := aliases[c]; init != nil {
+				return protocolRawSpelling(init, info, aliases)
+			}
+		}
+	}
+	return guardString(e, info)
+}
+
+func scanProtocolLiterals(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	if pkg.Path() == guardModulePrefix+"util/wire" {
+		return nil
+	}
+	aliases := map[*types.Const]ast.Expr{}
+	for _, file := range files {
+		for n := range ast.Preorder(file) {
+			if spec, ok := n.(*ast.ValueSpec); ok {
+				for i, id := range spec.Names {
+					if c, ok := info.Defs[id].(*types.Const); ok && i < len(spec.Values) {
+						aliases[c] = spec.Values[i]
+					}
+				}
+			}
+		}
+	}
+	var findings []string
+	for _, file := range files {
+		filename := fset.Position(file.Pos()).Filename
+		if strings.HasSuffix(filename, "_test.go") {
+			continue
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch e := n.(type) {
+			case *ast.BasicLit, *ast.BinaryExpr, *ast.CallExpr:
+				expr := e.(ast.Expr)
+				if containsProtocolMarker(guardString(expr, info)) &&
+					containsProtocolMarker(protocolRawSpelling(expr, info, aliases)) {
+					pos := fset.Position(e.Pos())
+					findings = append(findings, fmt.Sprintf("%s:%d: use the protocol constant from util/wire", pos.Filename, pos.Line))
+					return false
+				}
+			}
+			return true
+		})
+	}
+	return findings
+}
+
+func TestProtocolLiteralsSingleOwner(t *testing.T) {
+	t.Parallel()
+	walkTypedPackages(t, scanProtocolLiterals)
+}
+
+func TestProtocolLiteralsSingleOwnerFixture(t *testing.T) {
+	t.Parallel()
+
+	// The owner spells the markers itself.
+	// A consumer that composes from the owner's constants passes; raw copies,
+	// folded spellings, a marker reassembled from fragments hidden beside a
+	// wire constant, and local aliases all fail. The stub wire package keeps
+	// the fixture independent of what util/wire has landed.
+	wireSrc := `package wire
+const (
+	AnthropicVersion = "2023-06-01"
+	OAuthBeta       = "oauth-2025-04-20"
+	AnthropicBaseURL    = "https://api.anthropic.com"
+)
+`
+	wirePath := guardModulePrefix + "util/wire"
+	fset := token.NewFileSet()
+	wireFile, err := parser.ParseFile(fset, "wire.go", wireSrc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wirePkg, wireInfo := guardTypeCheck(t, fset, types.Config{Importer: sharedFixtureImporter}, wirePath, []*ast.File{wireFile})
+	if got := scanProtocolLiterals(fset, []*ast.File{wireFile}, wirePkg, wireInfo); len(got) != 0 {
+		t.Fatalf("protocol owner findings = %v, want none", got)
+	}
+	imp := guardBuildImporter{external: sharedFixtureImporter, checked: map[string]*types.Package{wirePath: wirePkg}}
+	got := typedGuardFixture(t, fstest.MapFS{"pkg/headers.go": {Data: []byte(`package pkg
+import wire "` + guardModulePrefix + `util/wire"
+var prose = "send the client to https://api.anthropic.com for models"
+const folded = "https://" + "api.anthropic.com"
+var masked = wire.AnthropicBaseURL + ("oauth-" + "2025-04-20")
+var headers = [][2]string{{"anthropic-version", "2023-06-01"}}
+var alias = "2023-06-01"
+var okPath = wire.AnthropicBaseURL + "/v1/messages"
+var okAffix = wire.OAuthBeta + "," + wire.AnthropicVersion
+const goodAlias = wire.AnthropicBaseURL
+var okClean = "api.example.com"
+var okAlias = goodAlias + "/v1/messages"
+var okSeparated = "https://" + wire.OAuthBeta + "api.anthropic.com"
+`)}}, imp, scanProtocolLiterals)
+	for i, finding := range got {
+		got[i] = finding[:strings.LastIndex(finding, ": ")]
+	}
+	want := []string{"pkg/headers.go:3", "pkg/headers.go:4", "pkg/headers.go:5", "pkg/headers.go:6", "pkg/headers.go:7"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("protocol literal fixture findings = %v, want %v", got, want)
 	}
 }

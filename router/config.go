@@ -20,6 +20,7 @@ import (
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 const WorkerEnv = "CCMORPH_ROUTER_WORKER"
@@ -225,7 +226,7 @@ func edgeTiersFor(name string, r Request, mapping map[string]string) (map[string
 
 func isFirstParty(f map[string]string) bool {
 	return f["type"] == "sub" || f["type"] == "token" ||
-		f["type"] == "apikey" && cmp.Or(f["base_url"], f["env.ANTHROPIC_BASE_URL"], "https://api.anthropic.com") == "https://api.anthropic.com"
+		f["type"] == "apikey" && cmp.Or(f["base_url"], f["env.ANTHROPIC_BASE_URL"], wire.AnthropicBaseURL) == wire.AnthropicBaseURL
 }
 
 func served(name string, f map[string]string, r Request, e quota.Entry) []Option {

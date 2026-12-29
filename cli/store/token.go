@@ -13,6 +13,7 @@ import (
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // TokenShaped reports whether s has the shape every Claude OAuth token has:
@@ -73,8 +74,8 @@ func StoredSigninWith(home string, readKeychain func(string, string) ([]byte, er
 // sends none.
 func ProbeToken(token string) (code string) {
 	res := NativeReq{
-		URL:     ctxwindow.APIURL("https://api.anthropic.com", "/v1/models?limit=1000"),
-		Headers: [][2]string{{"Authorization", "Bearer " + token}, {"anthropic-version", "2023-06-01"}},
+		URL:     ctxwindow.APIURL(wire.AnthropicBaseURL, "/v1/models?limit=1000"),
+		Headers: [][2]string{{"Authorization", "Bearer " + token}, {"anthropic-version", wire.AnthropicVersion}},
 		Connect: 2 * time.Second,
 		Window:  5 * time.Second,
 	}.Do(context.Background())

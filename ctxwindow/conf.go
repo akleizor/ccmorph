@@ -21,6 +21,7 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 const (
@@ -251,7 +252,7 @@ func parseModelMap(fields map[string]string) obj {
 // mappedTarget is mappedTargetFromFields over an already-parsed mapping.
 func mappedTarget(fields map[string]string, mapping obj, bare string) string {
 	base := strings.TrimRight(fields["base_url"], "/")
-	if base == "" || base == "https://api.anthropic.com" {
+	if base == "" || base == wire.AnthropicBaseURL {
 		return bare
 	}
 	s, _ := mapping[bare].(string)

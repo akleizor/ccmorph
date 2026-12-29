@@ -25,6 +25,7 @@ import (
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // cleanCredential strips what a paste picks up: whitespace around the value,
@@ -436,7 +437,7 @@ func (flow *addWizard) checkKey(url, key string) bool {
 	shown := shownEndpoint(url)
 	var headers []string
 	if native {
-		headers = []string{"anthropic-version: 2023-06-01"}
+		headers = []string{wire.AnthropicVersionHeader}
 	}
 	_, code := ops.ProbeListing(base, key, headers...)
 	switch code {

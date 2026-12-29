@@ -6,13 +6,15 @@ Control in the Claude app and want those model calls on your own endpoint — a 
 or an API key — instead of the subscription: the phone signs in with the claude.ai
 account, and every model call is served by the route profile.
 
-An add-on, not core: nothing in ccmorph knows it exists, and deleting this directory
-removes the feature (see [Boundary](#boundary)).
+This optional add-on provides command wrappers and a LaunchAgent installer.
+Deleting this directory removes those files; the Go `rc` and `rc-hosts`
+subcommands remain compiled into `ccmorph-core` (see [Boundary](#boundary)).
 
 ## Requirements
 
 - macOS: the supervisor is a launchd LaunchAgent (`com.ccmorph.rc-hosts`).
-- The `claude` CLI and `zsh`, as ccmorph itself.
+- The `claude` CLI. Only `addons/remote-control/install.sh` requires `zsh`;
+  ccmorph and the Remote Control runtime do not.
 - The launcher and supervisor are the compiled `ccmorph-core` (`rc`, `rc-hosts`).
   The proxy is ccmorph's own (`ccmorph-core edge-proxy`); there is nothing else to
   install.
@@ -72,28 +74,13 @@ ccmorph-rc <route-profile> -- --continue   # reattach the session last served he
 ```
 
 Pass-through: anything after `--` goes to `claude remote-control` unchanged.
-`ccmorph-rc-hosts` (LaunchAgent `com.ccmorph.rc-hosts`, installed by install.sh) keeps every folder listed in
-`rc-hosts` served and relaunches a dead host within seconds. A host that is alive but can no longer log its
-sessions in -- Claude Code read the account token when it started and the keychain
-rotated it away, so every session answers with a login error while the account
-profile is logged in -- is restarted at the next recovery check (inside a few
-minutes), in the same folder, so its row and its sessions' ids stay; it is restarted
-at most once per ten minutes, and each event is logged as `<folder>: sessions lost
-their login`. A logged-out or expired account is neither restarted nor started, and the
-signed-out line is logged once: signing in fixes it. A phone session whose
-turn a host restart cut off is handed back to its host once that host is up again,
-so it carries on without being opened on the phone. Any active phone
-session left without a process (unarchived, exited while idle, crashed) is handed
-back to its folder's host within ~20s, so a message never waits on a dead session; one the
-server answers three times without ever starting it is parked until its next message (or
-until it is opened) instead of being handed back every ten minutes, and the supervisor
-keeps that count in memory, so a restart starts it over. An idle session with no
-event for `park_hours` (default 6, `park_hours=0` keeps every process) is parked: its process ends to free
-memory, and its next message wakes it within ~20s. An archived session's kept worktree is removed
-after `idle_days` (unarchiving still resumes it), and the session itself is deleted
-after `purge_days` (default 7); either step skips a worktree holding uncommitted or
-unmerged work. A days value that is not a valid number falls back to its default,
-never a crash.
+`ccmorph-rc-hosts` watches `$CCMORPH_STATE_DIR/rc-hosts` (or `--config PATH`).
+List one folder per line. A `route=<profile>` line sets the default route; add
+`route=<profile>` after a folder path to override it. Set `permission=<mode>`
+for hosts that do not pass their own `--permission-mode` after ` -- `.
+The supervisor starts each host when its shared edge is ready and relaunches
+hosts that exit, with backoff after failed starts.
+
 One folder is one host: `.claude/rc-host.json` in the folder keeps its environment,
 so a restart, reboot or Ctrl-C reattaches the same row in the app and its session
 instead of registering a new one. `ccmorph-rc` marks the folder trusted before
@@ -121,8 +108,9 @@ covers the whole family: the proxy rewrites full ids (`claude-fable-5-1`) too.
 
 ## After a Mac restart
 
-Nothing starts by itself. From any terminal, including SSH from the phone, serve
-your home folder as one generic entry the app can start sessions in:
+An installed LaunchAgent starts the supervisor at login. For a folder you
+serve manually, start it again from a terminal. For example, serve your home
+folder as one generic entry the app can start sessions in:
 
 ```sh
 tmux new-session -d -s rc-bridge -c ~ 'ccmorph-rc <route-profile> -- --no-create-session-in-dir'
@@ -151,9 +139,8 @@ No host restarts and no session is interrupted: each proxy reads the switch on e
 turn. The account profile sends calls to Anthropic untouched; a profile whose own edge
 is live is that edge's route (`route`); any other route or provider profile is brought
 up beside the one live shared edge and handed to that edge's proxy through a 0600 file
-it deletes on read, so its key stays in memory only. A key profile gets one adapter per
-edge (`sidecar-<profile>.json`): a repeat `--switch` reuses it while it answers, or
-stops it and confirms it gone before starting its replacement. Its model map is
+it deletes on read, so no handoff file retains the key. When a switched route
+needs an adapter, the proxy holds a lease from the single ccmorph daemon. Its model map is
 applied, so a provider such as codex receives its own models. When two switches
 overlap, the one started last wins: an older one that finishes after it writes
 nothing, and says which profile is live.
@@ -189,24 +176,6 @@ own: it shows in the session, streams, and returns to its caller as usual.
 A profile already up beside the live edge with the same tiers is reused, not started
 again. A tier the route pinned outside the Claude family (fable on a gateway model)
 reaches another target as that target's own model for the alias.
-`ccmorph-rc-hosts --list-sessions` prints the active sessions and each one's pick as
-JSON, and removes a pick whose session is gone. Each refresh reads the live Code
-Sessions registry and scopes it to the selected Claude account and the repo hosts in
-`rc-hosts`: for each folder it prefers the environment id in Claude's own
-`bridge-pointer.json` under that account's config dir -- the registration Claude
-writes whenever it creates an environment -- and falls back to the folder's saved
-`.claude/rc-host.json` row when that pointer is missing, older than three hours,
-unreadable or malformed. A session created from the phone is therefore in the power
-list on the **first refresh after the registry publishes its active row**, with no
-host restart and no saved-row rewrite. Every refresh starts a new pass at the first
-page, so a row added since the previous call is never missed. Rows on any other
-environment or another account's pointer for the same folder create no entry. A pick is removed only when the live scope
-equals the saved scope: an id absent from a differently scoped refresh is not proof
-its pick is abandoned. Listing only reads: the permission mode a host starts with
-comes from `permission=` in `rc-hosts` and, when the host opts in, [#1200]'s bypass
-settings file -- never from a listing.
-
-[#1200]: https://github.com/akleizor/ccmorph/issues/1200
 
 A conversation that moves between providers carries thinking blocks the previous one signed; a provider may refuse them.
 
@@ -231,8 +200,10 @@ and start so a record a killed supervisor left behind is never believed; `ccmorp
 
 Remote Control is offered only to a claude.ai-authenticated process talking to
 api.anthropic.com, so that stays true. A loopback proxy (`ccmorph-core edge-proxy`), trusted by this process
-tree only, moves `api.anthropic.com/v1/messages` to the route profile (through its
-`ccmorph-core adapter` when the endpoint needs one). Bridge, OAuth and telemetry traffic
+tree only, moves `api.anthropic.com/v1/messages` to the route profile. When the
+route needs an adapter, the Go launcher prewarms a lease from the single
+`ccmorph-core` daemon via `util/daemonclient`; the edge proxy holds its own lease
+while it runs. Bridge, OAuth and telemetry traffic
 reach Anthropic untouched; other hosts are not intercepted at all.
 
 One exception, for open speed: the phone opens a session by downloading every event
@@ -254,21 +225,24 @@ the Mac is never touched.
 | A pick that was not served is reported without `--debug` | the edge's proxy keeps this edge run's asked-vs-served outcome — turns, misses, the last miss with its line — in `<bridge>/served.<edge pid>.json`, believed only together with the `held.<edge pid>.json` of the same start and only while that start is the running edge process's own, read without ever waiting on a FIFO under the name, gone with the proxy and with a swept-away edge; `doctor` answers it for the hosted route and warns with the last miss (GH-977: the #920 (`14c8d09`) verdict reached only the debug log, so the phone found each miss first); `agentproxy/edgeserved_test.go` (`TestTheOutcomeIsKeptWithoutADebugLog`, `TestAFifoUnderTheOutcomeNameNeverHoldsATurn`, `TestTheFirstReplyIsNotHeldByAFifoUnderTheOutcomeName`), `tests/doctor_test.py` (`-k gh_977`) |
 | No system trust change | CA lives in `profiles/.rc-bridge/edge-ca` (0700); only `NODE_EXTRA_CA_CERTS` of this process |
 | No orphans | proxy and adapter follow the Claude pid and exit with it; a start that fails stops the proxy it spawned (`rc/launcher_test.go` `TestNativeProxyStartFailureRemovesTemporaryFiles`, `rc/route_watcher_test.go` `TestRouteLifetimeOwnerBinding`) |
-| A network outage never restarts the edge or a running host; Claude Code's own backoff reconnects, the supervisor relaunches a bridge that quit and hands back processless sessions | `edge_down` probes loopback only; `rc/hosts_test.go` (`TestHostsLifecycle`), `rc/reload_test.go` (`TestReloadRetainsRunningFoldersOnUnreadableConfigAndRetries`), `rc/upstream_test.go` (`TestSidecarWrongUpstreamHostNeverProvesLiveness`) |
+| A network outage never restarts the edge or a running host; Claude Code's own backoff reconnects, the supervisor relaunches a bridge that quit | `edge_down` probes loopback only; `rc/hosts_test.go` (`TestHostsLifecycle`), `rc/reload_test.go` (`TestReloadRetainsRunningFoldersOnUnreadableConfigAndRetries`), `rc/upstream_test.go` (`TestSidecarWrongUpstreamHostNeverProvesLiveness`) |
 
 ## Boundary
 
-Uses only `ccmorph _route_env`/`_route_stop` (the route profile, plus a running
-bridge when it is a provider), `ccmorph _env` (the account), `ccmorph _backend_env` (the names a launch never
-inherits) and
-`ccmorph-core adapter <profile> --auto --parent-pid`.
-ccmorph core names no file or path of this directory; deleting it removes the feature.
-The one seam is an environment variable, not a file: the session carries
+The wrappers exec `ccmorph-core rc` and `ccmorph-core rc-hosts`. The Go
+launcher uses `ccmorph _route_env`/`_route_stop` for the route and its provider
+bridge, `ccmorph _env` for the account, and `ccmorph _backend_env` to identify
+variables it must not inherit. It uses the daemon lease path above for
+adapters. Deleting the add-on directory removes only the wrappers and
+LaunchAgent installer, not the Go commands. To remove the installed links
+and stop the LaunchAgent, run `install.sh --uninstall` before deleting it.
+
+For nested launches, the session carries
 `CCMORPH_EDGE_ROUTE_ENV` (`KEY=VALUE` per line, the effective values of
 `CLAUDE_CODE_DISABLE_ADVISOR_TOOL` and `CLAUDE_CODE_MODEL_CAPABILITIES`, adapter
 defaults included), and a `ccmorph run` started inside the session re-applies those
 lines when its `HTTPS_PROXY` is a loopback proxy, so the nested request is not
-rejected by the route. Without the add-on the variable is never set and nothing changes.
+rejected by the route. Outside a ccmorph Remote Control launch, this behavior does not apply.
 
 ## Caveats
 

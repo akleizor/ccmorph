@@ -9,6 +9,7 @@ import (
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 var httpURL = regexp.MustCompile(`^https?://[^?#]*$`)
@@ -67,7 +68,7 @@ func doctorNativeRoute(row func(string, string, ...string), name, typ, key, home
 	case typ == "provider":
 		row("INFO", "endpoint: provider bridge, started by ccmorph run")
 	case typ == "apikey" && key != "":
-		_, code := ProbeListing("https://api.anthropic.com", key, "anthropic-version: 2023-06-01")
+		_, code := ProbeListing(wire.AnthropicBaseURL, key, wire.AnthropicVersionHeader)
 		switch ProbeVerdict(code) {
 		case ProbeAccepted:
 			row("OK", "endpoint: Anthropic accepted the API key (HTTP "+code+")")

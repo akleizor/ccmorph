@@ -6,6 +6,7 @@ import (
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/wire"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -45,7 +46,7 @@ const anthropicHost = netroute.AnthropicHost
 
 var authHeaders = []string{"Authorization", "X-Api-Key", "Cookie", "Proxy-Authorization"}
 
-const oauthBeta = "oauth-2025-04-20"
+const oauthBeta = wire.OAuthBeta
 
 // setAuth puts the target's credential on h in place of the session's own.
 func (t Target) setAuth(h http.Header) {

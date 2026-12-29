@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/akleizor/ccmorph/netroute"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 const (
@@ -38,7 +39,7 @@ type Request struct {
 func bearerHeader(key string) [2]string { return [2]string{"Authorization", "Bearer " + key} }
 func apiKeyHeader(key string) [2]string { return [2]string{"x-api-key", key} }
 
-var anthropicVersion = [2]string{"anthropic-version", "2023-06-01"}
+var anthropicVersion = [2]string{"anthropic-version", wire.AnthropicVersion}
 
 func jsonPOST(url string, body obj, headers [][2]string) Request {
 	return Request{Method: "POST", URL: url, Body: []byte(jsonString(body)),

@@ -15,6 +15,7 @@ import (
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // Note records a result; Failed distinguishes a broken lookup from a missing size.
@@ -326,7 +327,7 @@ func (s *probeState) probeProfile(ctx context.Context, profile string, snaps map
 	}
 	base, ok := env["ANTHROPIC_BASE_URL"]
 	if !ok {
-		base = "https://api.anthropic.com"
+		base = wire.AnthropicBaseURL
 	}
 	lt := s.opts.ProbeTimeout
 	if s.handle == "" && lt > listTimeout {

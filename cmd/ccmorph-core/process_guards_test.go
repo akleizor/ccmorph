@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -554,6 +555,7 @@ func scanBoundedCmd(fset *token.FileSet, files []*ast.File, pkg *types.Package, 
 			groupTraps[trap] = true
 		}
 	}
+	exitTraps := hardExitTraps(pkg)
 	locals := map[*types.Var]ast.Node{}
 	processGuardFiles(fset, files, func(_ string, n ast.Node, stack []ast.Node) {
 		id, ok := n.(*ast.Ident)
@@ -613,7 +615,7 @@ func scanBoundedCmd(fset *token.FileSet, files []*ast.File, pkg *types.Package, 
 				trap := info.Types[n.Args[0]].Value
 				if trap == nil {
 					report(n.Pos())
-				} else if v, ok := constant.Int64Val(trap); ok && groupTraps[v] {
+				} else if v, ok := constant.Int64Val(trap); ok && (groupTraps[v] || exitTraps[v] != "") {
 					report(n.Pos())
 				}
 			}
@@ -636,10 +638,11 @@ type commandGuardCall struct {
 
 type commandGuardScope struct {
 	typedBuildPkg
-	values guardValues
-	calls  map[ast.Node][]commandGuardCall
-	owners map[ast.Node]string
-	exits  commandHardExits
+	values    guardValues
+	calls     map[ast.Node][]commandGuardCall
+	owners    map[ast.Node]string
+	exits     commandHardExits
+	exitTraps map[int64]string
 }
 
 type commandHardExits struct {
@@ -769,6 +772,69 @@ func hardExitPrimitive(fn *types.Func) bool {
 	return false
 }
 
+// The raw dispatchers execute whatever trap their first argument names, so
+// they can reach exit and execve without ever mentioning a hard-exit
+// primitive. Resolve the traps by identity through the importing package's
+// own typed syscall or unix constants; the set varies per target platform.
+func hardExitTraps(pkg *types.Package) map[int64]string {
+	traps := map[int64]string{}
+	for _, imp := range pkg.Imports() {
+		switch imp.Path() {
+		case "syscall", "golang.org/x/sys/unix":
+		default:
+			continue
+		}
+		for _, name := range []string{"SYS_EXIT", "SYS_EXIT_GROUP", "SYS_EXECVE"} {
+			c, ok := imp.Scope().Lookup(name).(*types.Const)
+			if !ok {
+				continue
+			}
+			if v, ok := constant.Int64Val(c.Val()); ok {
+				if _, seen := traps[v]; !seen {
+					traps[v] = imp.Name() + "." + name
+				}
+			}
+		}
+	}
+	return traps
+}
+
+// Only a direct call to a dispatcher function owned by the syscall or unix
+// package with a constant trap counts; a function value hides its arguments
+// and stays a defect at its declaration in the other guards.
+func rawHardExitTrap(call *ast.CallExpr, info *types.Info, traps map[int64]string) (string, bool) {
+	if len(traps) == 0 || len(call.Args) == 0 {
+		return "", false
+	}
+	fn, ok := info.Uses[guardIdent(call.Fun)].(*types.Func)
+	if !ok || fn.Pkg() == nil || fn.Parent() != fn.Pkg().Scope() {
+		return "", false
+	}
+	switch fn.Pkg().Path() {
+	case "syscall", "golang.org/x/sys/unix":
+	default:
+		return "", false
+	}
+	switch fn.Name() {
+	case "Syscall", "Syscall6", "RawSyscall", "RawSyscall6":
+	default:
+		return "", false
+	}
+	value := info.Types[ast.Unparen(call.Args[0])].Value
+	if value == nil || value.Kind() != constant.Int {
+		return "", false
+	}
+	v, ok := constant.Int64Val(value)
+	if !ok {
+		return "", false
+	}
+	trap, ok := traps[v]
+	if !ok {
+		return "", false
+	}
+	return fn.Pkg().Name() + "." + fn.Name() + " trap " + trap, true
+}
+
 // Pin both the declaration and the primitive. Only the existing Exec test
 // seam may hold a primitive as a value; its sole consumer is execInstalled.
 var hardExitOwners = map[string]string{
@@ -789,11 +855,20 @@ func isExecSeam(obj types.Object) bool {
 	return ok && v.Name() == "execSyscall" && v.Pkg() != nil && v.Pkg().Path() == cliPackagePath && v.Parent() == v.Pkg().Scope()
 }
 
-func scanHardExits(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+func scanHardExits(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	traps := hardExitTraps(pkg)
 	var findings []string
 	for _, file := range files {
 		path := fset.PositionFor(file.Pos(), false).Filename
 		ast.PreorderStack(file, nil, func(n ast.Node, stack []ast.Node) bool {
+			// A raw trap is a hard exit by number, so no owner allowlist
+			// grants it; only the named primitives above may hard-exit.
+			if call, ok := n.(*ast.CallExpr); ok {
+				if primitive, ok := rawHardExitTrap(call, info, traps); ok {
+					findings = append(findings, fmt.Sprintf("%s: %s outside its approved hard-exit owner or used as a value", fset.PositionFor(call.Pos(), false), primitive))
+				}
+				return true
+			}
 			id, ok := n.(*ast.Ident)
 			if !ok {
 				return true
@@ -849,6 +924,9 @@ func TestHardExitSingleOwner(t *testing.T) {
 }
 
 func (s *commandGuardScope) hardExitCall(call *ast.CallExpr) bool {
+	if _, ok := rawHardExitTrap(call, s.info, s.exitTraps); ok {
+		return true
+	}
 	return selfProcessOperation(call, s.info, s.values) || s.hardExitTarget(call.Fun)
 }
 
@@ -1449,7 +1527,7 @@ func scanIsolatedCommands(pkgs []typedBuildPkg) []string {
 	var refs []builderRef
 	var findings []string
 	for _, pkg := range pkgs {
-		s := &commandGuardScope{pkg, collectGuardValues(pkg.files, pkg.pkg, pkg.info), map[ast.Node][]commandGuardCall{}, map[ast.Node]string{}, exits}
+		s := &commandGuardScope{pkg, collectGuardValues(pkg.files, pkg.pkg, pkg.info), map[ast.Node][]commandGuardCall{}, map[ast.Node]string{}, exits, hardExitTraps(pkg.pkg)}
 		for _, file := range pkg.files {
 			path := pkg.fset.PositionFor(file.Pos(), false).Filename
 			procOwner := strings.HasPrefix(path, "util/proc/")
@@ -2082,8 +2160,10 @@ func foregroundDisabled(a *s.SysProcAttr) { a.Foreground = false; _ = s.SysProcA
 func audit26R3SelfKill() { _ = s.Kill(os.Getpid(), s.SIGKILL) }
 func audit26R3SelfHandle() { self, _ := os.FindProcess(os.Getpid()); _ = self.Kill() }
 func audit26R3SelfAlias() { own := os.Getpid(); _ = s.Kill(own, s.SIGTERM) }
+func rawExitTrapAudit27D3() { _, _, _ = s.RawSyscall(s.SYS_EXIT, 1, 0, 0) }
+func rawExecveTrapAudit27D3() { _, _, _ = s.Syscall(s.SYS_EXECVE, 0, 0, 0) }
 `
-	assertGuardFixture(t, "pkg/bounded.go", fixture, scanBoundedCmd, 3, 4, 5, 8, 11, 15, 18, 20, 21, 22, 23, 25, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 43, 46, 47, 48, 49, 50, 51, 52, 53, 54, 56, 57, 58)
+	assertGuardFixture(t, "pkg/bounded.go", fixture, scanBoundedCmd, 3, 4, 5, 8, 11, 15, 18, 20, 21, 22, 23, 25, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 43, 46, 47, 48, 49, 50, 51, 52, 53, 54, 56, 57, 58, 59, 60)
 	assertGuardFixture(t, "util/proc/bounded.go", fixture, scanBoundedCmd)
 	assertGuardFixture(t, "cli/launch.go", `package cli
 import ("os"; "os/signal"; "syscall")
@@ -2312,24 +2392,32 @@ func TestHardExitDrainAudit25D5Fixture(t *testing.T) {
 	tests := []struct {
 		name, decls, params, body string
 		want                      []string
+		requiresTrap              string
 	}{
-		{"audit26-r3-allowlisted-owner-must-drain", "", "", drain + "; defer " + exec + "; " + run, []string{"drain"}},
-		{"late-transitive-defer", `func hop() { _ = ` + exec + ` }`, "", drain + "; defer hop(); " + run, []string{"drain"}},
-		{"passed-primitive", hop, "", drain + "; " + run + "; hop(syscall.Exec)", []string{"drain"}},
-		{"enclosing-param", `func caller() { execRunLaunch(syscall.Exec) }`, "ex " + signature, drain + "; " + run + `; _ = ex("x", nil, nil)`, []string{"drain"}},
-		{"invoked-return", `func ex() ` + signature + ` { return syscall.Exec }`, "", drain + "; " + run + `; _ = ex()("x", nil, nil)`, []string{"drain"}},
-		{"passed-literal", `func hop(f func()) { f() }`, "", drain + "; " + run + `; hop(func(){ os.Exit(1) })`, []string{"drain"}},
-		{"returned-literal", `func ex() func() { return func(){ os.Exit(1) } }`, "", drain + "; " + run + `; ex()()`, []string{"drain"}},
-		{"earlier-defer", "", "", "defer os.Exit(1); " + drain + "; " + run, nil},
-		{"earlier-defer-after-run", "", "", run + "; defer os.Exit(1); " + drain, nil},
-		{"eager-defer-operand-before-run", `func ex() int { os.Exit(1); return 0 }; func noop(int) {}`, "", drain + "; defer noop(ex()); " + run, nil},
-		{"eager-defer-operand-after-run", `func ex() int { os.Exit(1); return 0 }; func noop(int) {}`, "", drain + "; " + run + "; defer noop(ex())", []string{"drain"}},
-		{"audit26-r3-self-kill", "", "", drain + "; " + run + "; syscall.Kill(os.Getpid(), syscall.SIGKILL)", []string{"drain"}},
-		{"audit26-r3-self-handle", "", "", drain + "; " + run + "; self, _ := os.FindProcess(os.Getpid()); self.Kill()", []string{"drain"}},
-		{"callback-not-called", `func ex() func() { return func(){ os.Exit(1) } }; func store(func()) {}`, "", drain + "; " + run + `; store(ex())`, nil},
+		{"audit26-r3-allowlisted-owner-must-drain", "", "", drain + "; defer " + exec + "; " + run, []string{"drain"}, ""},
+		{"late-transitive-defer", `func hop() { _ = ` + exec + ` }`, "", drain + "; defer hop(); " + run, []string{"drain"}, ""},
+		{"passed-primitive", hop, "", drain + "; " + run + "; hop(syscall.Exec)", []string{"drain"}, ""},
+		{"enclosing-param", `func caller() { execRunLaunch(syscall.Exec) }`, "ex " + signature, drain + "; " + run + `; _ = ex("x", nil, nil)`, []string{"drain"}, ""},
+		{"invoked-return", `func ex() ` + signature + ` { return syscall.Exec }`, "", drain + "; " + run + `; _ = ex()("x", nil, nil)`, []string{"drain"}, ""},
+		{"passed-literal", `func hop(f func()) { f() }`, "", drain + "; " + run + `; hop(func(){ os.Exit(1) })`, []string{"drain"}, ""},
+		{"returned-literal", `func ex() func() { return func(){ os.Exit(1) } }`, "", drain + "; " + run + `; ex()()`, []string{"drain"}, ""},
+		{"earlier-defer", "", "", "defer os.Exit(1); " + drain + "; " + run, nil, ""},
+		{"earlier-defer-after-run", "", "", run + "; defer os.Exit(1); " + drain, nil, ""},
+		{"eager-defer-operand-before-run", `func ex() int { os.Exit(1); return 0 }; func noop(int) {}`, "", drain + "; defer noop(ex()); " + run, nil, ""},
+		{"eager-defer-operand-after-run", `func ex() int { os.Exit(1); return 0 }; func noop(int) {}`, "", drain + "; " + run + "; defer noop(ex())", []string{"drain"}, ""},
+		{"audit26-r3-self-kill", "", "", drain + "; " + run + "; syscall.Kill(os.Getpid(), syscall.SIGKILL)", []string{"drain"}, ""},
+		{"audit26-r3-self-handle", "", "", drain + "; " + run + "; self, _ := os.FindProcess(os.Getpid()); self.Kill()", []string{"drain"}, ""},
+		{"callback-not-called", `func ex() func() { return func(){ os.Exit(1) } }; func store(func()) {}`, "", drain + "; " + run + `; store(ex())`, nil, ""},
+		{"raw-exit-trap-audit27-d3", "", "", drain + "; " + run + "; _, _, _ = syscall.RawSyscall(syscall.SYS_EXIT, 1, 0, 0)", []string{"drain"}, ""},
+		{"raw-execve-trap-audit27-d3", "", "", drain + "; " + run + "; _, _, _ = syscall.Syscall(syscall.SYS_EXECVE, 0, 0, 0)", []string{"drain"}, ""},
+		{"raw-exit-group-trap-audit27-d3", "", "", drain + "; " + run + "; _, _, _ = syscall.RawSyscall6(syscall.SYS_EXIT_GROUP, 1, 0, 0, 0, 0, 0)", []string{"drain"}, "SYS_EXIT_GROUP"},
+		{"raw-benign-trap-audit27-d3", "", "", drain + "; " + run + "; _, _, _ = syscall.Syscall(syscall.SYS_READ, 0, 0, 0)", nil, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.requiresTrap != "" && !hostTrapAvailable(t, tt.requiresTrap) {
+				t.Skipf("syscall.%s is not defined on %s", tt.requiresTrap, runtime.GOOS)
+			}
 			source := `package cli
 import ("context"; "os"; "syscall"; p "` + guardProcPath + `")
 var _ = syscall.EINVAL
@@ -2359,35 +2447,42 @@ func TestHardExitReferencePolicyFixture(t *testing.T) {
 	const seam = `var execSyscall = syscall.Exec`
 	const call = `("x", nil, nil)`
 	tests := []struct {
-		name, path, source, primitive string
+		name, path, source, primitive, requiresTrap string
 	}{
-		{"approved-core", "cmd/ccmorph-core/main.go", `func main() { os.Exit(1) }`, ""},
-		{"approved-driver", "cmd/ccmorph-driver-agy/main.go", `func main() { os.Exit(1) }`, ""},
-		{"approved-fake-driver", "cmd/testdata/fakedriver/main.go", `func main() { log.Fatal("exit") }`, ""},
-		{"unapproved-logger-method", "cmd/testdata/fakedriver/main.go", `func main() { log.Default().Fatal("exit") }`, "(*log.Logger).Fatal"},
-		{"wrong-primitive", "cmd/ccmorph-core/main.go", `func main() { syscall.Exit(1) }`, "syscall.Exit"},
-		{"cmd-helper", "cmd/ccmorph-core/main.go", `func helper() { os.Exit(1) }`, "os.Exit"},
-		{"approved-owner-callback", "cmd/ccmorph-core/main.go", `func main() { var once sync.Once; once.Do(func(){ os.Exit(1) }) }`, "os.Exit"},
-		{"audit26-r3-interface", "cli/fake.go", `type E interface{ X() }; type impl struct{}; func (impl) X(){ os.Exit(1) }; func caller(){ var e E = impl{}; e.X() }`, "os.Exit"},
-		{"audit26-r3-map", "cli/fake.go", `func caller(){ m := map[string]func(){"a":func(){ os.Exit(1) }}; m["a"]() }`, "os.Exit"},
-		{"audit26-r3-slice", "cli/fake.go", `func caller(){ fs := []func(int){os.Exit}; for _, f := range fs { f(1) } }`, "os.Exit"},
-		{"audit26-r3-multi-return", "cli/fake.go", `func ex() (func(int), error){ return os.Exit, nil }; func caller(){ f, _ := ex(); f(1) }`, "os.Exit"},
-		{"audit26-r3-variadic", "cli/fake.go", `func r(fs ...func()){ for _, f := range fs { f() } }; func caller(){ r(func(){ os.Exit(1) }) }`, "os.Exit"},
-		{"audit26-r3-stdlib-callback", "cli/fake.go", `func caller(){ var once sync.Once; once.Do(func(){ os.Exit(1) }) }`, "os.Exit"},
-		{"approved-cli", "cli/main.go", `func execRunLaunch() { _ = syscall.Exec` + call + ` }`, ""},
-		{"approved-ops", "cli/ops/session.go", `func claudeSession() { _ = syscall.Exec` + call + ` }`, ""},
-		{"approved-rc", "rc/launcher.go", `type launcherSession struct{}; func (*launcherSession) execHost() { _ = syscall.Exec` + call + ` }`, ""},
-		{"approved-seam", "cli/sessions.go", seam + `; func execInstalled() { _ = execSyscall` + call + ` }`, ""},
-		{"approved-owner-wrong-function", "cli/main.go", `func other() { _ = syscall.Exec` + call + ` }`, "syscall.Exec"},
-		{"proc-not-exempt", "util/proc/fake.go", `func other() { _ = syscall.Exec` + call + ` }`, "syscall.Exec"},
-		{"seam-escape", "cli/sessions.go", seam + `; var alias = execSyscall`, "cli.execSyscall"},
-		{"seam-wrong-file", "cli/fake.go", seam, "syscall.Exec"},
-		{"os-exit-escape", "cli/fake.go", `var alias = os.Exit`, "os.Exit"},
-		{"syscall-exit-escape", "cli/fake.go", `var alias = syscall.Exit`, "syscall.Exit"},
-		{"log-method-escape", "cli/fake.go", `func other(l *log.Logger) { _ = l.Fatalf }`, "(*log.Logger).Fatalf"},
+		{"approved-core", "cmd/ccmorph-core/main.go", `func main() { os.Exit(1) }`, "", ""},
+		{"approved-driver", "cmd/ccmorph-driver-agy/main.go", `func main() { os.Exit(1) }`, "", ""},
+		{"approved-fake-driver", "cmd/testdata/fakedriver/main.go", `func main() { log.Fatal("exit") }`, "", ""},
+		{"unapproved-logger-method", "cmd/testdata/fakedriver/main.go", `func main() { log.Default().Fatal("exit") }`, "(*log.Logger).Fatal", ""},
+		{"wrong-primitive", "cmd/ccmorph-core/main.go", `func main() { syscall.Exit(1) }`, "syscall.Exit", ""},
+		{"cmd-helper", "cmd/ccmorph-core/main.go", `func helper() { os.Exit(1) }`, "os.Exit", ""},
+		{"approved-owner-callback", "cmd/ccmorph-core/main.go", `func main() { var once sync.Once; once.Do(func(){ os.Exit(1) }) }`, "os.Exit", ""},
+		{"audit26-r3-interface", "cli/fake.go", `type E interface{ X() }; type impl struct{}; func (impl) X(){ os.Exit(1) }; func caller(){ var e E = impl{}; e.X() }`, "os.Exit", ""},
+		{"audit26-r3-map", "cli/fake.go", `func caller(){ m := map[string]func(){"a":func(){ os.Exit(1) }}; m["a"]() }`, "os.Exit", ""},
+		{"audit26-r3-slice", "cli/fake.go", `func caller(){ fs := []func(int){os.Exit}; for _, f := range fs { f(1) } }`, "os.Exit", ""},
+		{"audit26-r3-multi-return", "cli/fake.go", `func ex() (func(int), error){ return os.Exit, nil }; func caller(){ f, _ := ex(); f(1) }`, "os.Exit", ""},
+		{"audit26-r3-variadic", "cli/fake.go", `func r(fs ...func()){ for _, f := range fs { f() } }; func caller(){ r(func(){ os.Exit(1) }) }`, "os.Exit", ""},
+		{"audit26-r3-stdlib-callback", "cli/fake.go", `func caller(){ var once sync.Once; once.Do(func(){ os.Exit(1) }) }`, "os.Exit", ""},
+		{"approved-cli", "cli/main.go", `func execRunLaunch() { _ = syscall.Exec` + call + ` }`, "", ""},
+		{"approved-ops", "cli/ops/session.go", `func claudeSession() { _ = syscall.Exec` + call + ` }`, "", ""},
+		{"approved-rc", "rc/launcher.go", `type launcherSession struct{}; func (*launcherSession) execHost() { _ = syscall.Exec` + call + ` }`, "", ""},
+		{"approved-seam", "cli/sessions.go", seam + `; func execInstalled() { _ = execSyscall` + call + ` }`, "", ""},
+		{"approved-owner-wrong-function", "cli/main.go", `func other() { _ = syscall.Exec` + call + ` }`, "syscall.Exec", ""},
+		{"proc-not-exempt", "util/proc/fake.go", `func other() { _ = syscall.Exec` + call + ` }`, "syscall.Exec", ""},
+		{"seam-escape", "cli/sessions.go", seam + `; var alias = execSyscall`, "cli.execSyscall", ""},
+		{"seam-wrong-file", "cli/fake.go", seam, "syscall.Exec", ""},
+		{"os-exit-escape", "cli/fake.go", `var alias = os.Exit`, "os.Exit", ""},
+		{"syscall-exit-escape", "cli/fake.go", `var alias = syscall.Exit`, "syscall.Exit", ""},
+		{"log-method-escape", "cli/fake.go", `func other(l *log.Logger) { _ = l.Fatalf }`, "(*log.Logger).Fatalf", ""},
+		{"audit27-d3-raw-exit-trap", "cli/fake.go", `func caller() { _, _, _ = syscall.RawSyscall(syscall.SYS_EXIT, 1, 0, 0) }`, "syscall.RawSyscall trap syscall.SYS_EXIT", ""},
+		{"audit27-d3-raw-execve-trap", "cli/fake.go", `func caller() { _, _, _ = syscall.Syscall(syscall.SYS_EXECVE, 0, 0, 0) }`, "syscall.Syscall trap syscall.SYS_EXECVE", ""},
+		{"audit27-d3-raw-exit-group-trap", "cli/fake.go", `func caller() { _, _, _ = syscall.RawSyscall6(syscall.SYS_EXIT_GROUP, 1, 0, 0, 0, 0, 0) }`, "syscall.RawSyscall6 trap syscall.SYS_EXIT_GROUP", "SYS_EXIT_GROUP"},
+		{"audit27-d3-benign-ioctl-trap", "cli/fake.go", `func caller() { _, _, e := syscall.Syscall(syscall.SYS_IOCTL, 0, 0, 0); _ = e }`, "", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.requiresTrap != "" && !hostTrapAvailable(t, tt.requiresTrap) {
+				t.Skipf("syscall.%s is not defined on %s", tt.requiresTrap, runtime.GOOS)
+			}
 			source := `package cli
 import ("log"; "os"; "sync"; "syscall")
 var _, _, _, _ = log.Flags, os.Args, sync.Once{}, syscall.EINVAL
@@ -2407,6 +2502,23 @@ var _, _, _, _ = log.Flags, os.Args, sync.Once{}, syscall.EINVAL
 			}
 		})
 	}
+}
+
+// Fixture sources compile against the host's syscall package, so a fixture
+// for a platform-specific trap runs only where that constant is defined.
+func hostTrapAvailable(t *testing.T, name string) bool {
+	t.Helper()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "probe.go", "package probe\nimport \"syscall\"\nvar _ = syscall."+name, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := (&types.Config{Importer: sharedFixtureImporter}).Check("example.com/hostprobe", fset, []*ast.File{f}, nil)
+	if err != nil {
+		return false
+	}
+	_, ok := syscallTrap(pkg, name)
+	return ok
 }
 
 func hardExitFixturePkg(t *testing.T, imp types.Importer, pkgPath, filePath, source string) typedBuildPkg {

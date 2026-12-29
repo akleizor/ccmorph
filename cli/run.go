@@ -686,7 +686,7 @@ func (rp runtimePrep) approveLaunchKey(p launchPlan, penv []string, k string) bo
 		base, _ := wire.EnvGet(penv, "ANTHROPIC_BASE_URL")
 		if !needsAdapter {
 			base, _ = gatewayd.NativeBase(base)
-			if _, code := probeListing(base, k, "anthropic-version: 2023-06-01"); ops.ProbeVerdict(code) == probeRejected {
+			if _, code := probeListing(base, k, wire.AnthropicVersionHeader); ops.ProbeVerdict(code) == probeRejected {
 				rejected, _ := strconv.Atoi(code)
 				l.env.err(listingFailure(name, profile.RedactURL(base), rejected))
 				return false

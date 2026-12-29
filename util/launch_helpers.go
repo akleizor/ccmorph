@@ -4,6 +4,8 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // RCGatewayDown is the exit status for a gateway that did not answer (EX_TEMPFAIL),
@@ -30,7 +32,7 @@ func LoopbackProxyPort() (int, bool) {
 // NativeBase lists the endpoints that need no adapter: launch treats these as
 // Anthropic's own, where only the key is in question.
 func NativeBase(base string) bool {
-	return base == "" || base == "https://api.anthropic.com" || base == "https://api.anthropic.com/"
+	return base == "" || base == wire.AnthropicBaseURL || base == wire.AnthropicBaseURL+"/"
 }
 
 // NoModelReason is why a gateway profile with no saved model cannot start

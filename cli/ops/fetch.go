@@ -13,6 +13,7 @@ import (
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // listingURL is the one listing endpoint every reader asks: the largest page
@@ -27,7 +28,7 @@ func listingURL(base string) string {
 // undisguised. ok is false on a non-2xx answer or nothing. The ambient HTTPS_PROXY
 // is honoured: it is how a bridge reaches a private endpoint.
 func LaunchListing(base, key string, maxSeconds int) (body string, ok bool) {
-	raw, ok := listingBody(base, key, nil, 2*time.Second, time.Duration(maxSeconds)*time.Second, "anthropic-version: 2023-06-01")
+	raw, ok := listingBody(base, key, nil, 2*time.Second, time.Duration(maxSeconds)*time.Second, wire.AnthropicVersionHeader)
 	if !ok || raw == "" {
 		return "", false
 	}
@@ -214,7 +215,7 @@ func probeServed(want, typ, base, modelMap, key string, fetch listingFetch) serv
 		return p
 	}
 	// Native routes launch without an adapter, so their maps are unused.
-	if strings.TrimSuffix(base, "/") == "https://api.anthropic.com" {
+	if strings.TrimSuffix(base, "/") == wire.AnthropicBaseURL {
 		modelMap = ""
 	}
 	p.modelMap = modelMap

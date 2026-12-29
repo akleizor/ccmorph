@@ -14,6 +14,7 @@ import (
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/translator"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // CheckResult is one `ccmorph check` answer; its JSON is the --json contract.
@@ -96,7 +97,7 @@ func checkRoute(ctx context.Context, base, secret, model, route string, oauth bo
 	if oauth {
 		// What Claude Code itself sends with a subscription's token.
 		hdr = bearer(secret)
-		hdr["anthropic-version"], hdr["anthropic-beta"] = "2023-06-01", "oauth-2025-04-20"
+		hdr["anthropic-version"], hdr["anthropic-beta"] = wire.AnthropicVersion, wire.OAuthBeta
 		body["system"] = "You are Claude Code, Anthropic's official CLI for Claude."
 	}
 	r := CheckResult{Route: route}

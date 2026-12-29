@@ -28,12 +28,13 @@ import (
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // usageURL and transport are swapped by tests. The transport keeps the tests
 // in-process: quota never needs a listening port to be verified.
 var (
-	usageURL  = "https://api.anthropic.com/api/oauth/usage"
+	usageURL  = wire.AnthropicBaseURL + "/api/oauth/usage"
 	transport http.RoundTripper
 	now       = time.Now
 )

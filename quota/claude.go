@@ -10,6 +10,7 @@ import (
 
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // readKeychain is swapped by tests.
@@ -27,7 +28,7 @@ func readClaude(ctx context.Context, client *http.Client, name, token, plan stri
 	e := Entry{Profile: name, Kind: "claude", Plan: plan, Windows: []Window{}}
 	req, _ := http.NewRequestWithContext(ctx, "GET", usageURL, nil)
 	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
+	req.Header.Set("anthropic-beta", wire.OAuthBeta)
 	body, status, err := fetch(client, req)
 	// A token's refusal varies (403, then 429 once repeated reads earn a rate
 	// limit); its row must not, and no cached reading stands in for it (#270).

@@ -52,9 +52,6 @@ type ConfigSnapshot struct {
 	ModelMaps  map[string]map[string]string
 	Permission string
 	Inference  string
-	IdleDays   float64
-	PurgeDays  float64
-	ParkHours  float64
 }
 
 func cloneSnapshot(s ConfigSnapshot) ConfigSnapshot {
@@ -115,9 +112,6 @@ func NewConfigReloader(configPath, stateRoot string, env *EnvSession, logf func(
 			Hosts:     make(map[string]HostSpec),
 			Tiers:     make(map[string]map[string]string),
 			ModelMaps: make(map[string]map[string]string),
-			IdleDays:  DefaultIdleDays,
-			PurgeDays: DefaultPurgeDays,
-			ParkHours: DefaultParkHours,
 		},
 	}
 }
@@ -190,9 +184,6 @@ func (r *ConfigReloader) Check(ctx context.Context) (ConfigSnapshot, bool, bool)
 		ModelMaps:  modelMaps,
 		Permission: PermissionMode(fresh, r.Logf),
 		Inference:  Inference(fresh),
-		IdleDays:   IdleDays(fresh, r.Logf),
-		PurgeDays:  PurgeDays(fresh, r.Logf),
-		ParkHours:  ParkHours(fresh, r.Logf),
 	}
 	return r.Snapshot(), true, true
 }

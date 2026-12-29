@@ -36,7 +36,7 @@ func (flow *doctorRunner) check(args []string) int {
 	get := func(k string) string { v, _ := wire.EnvGet(env, k); return v }
 	base := get("ANTHROPIC_BASE_URL")
 	if base == "" {
-		base = "https://api.anthropic.com" // Claude Code's own default
+		base = wire.AnthropicBaseURL // Claude Code's own default
 	}
 	modelMap := map[string]any{}
 	_ = json.Unmarshal([]byte(get("CCMORPH_MODEL_MAP")), &modelMap)

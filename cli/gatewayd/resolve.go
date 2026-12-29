@@ -64,7 +64,7 @@ func ServesProfileType(typ string) bool {
 // NativeBase fills the default Anthropic endpoint and reports whether it is native.
 func NativeBase(base string) (string, bool) {
 	if base == "" {
-		return "https://api.anthropic.com", true
+		return wire.AnthropicBaseURL, true
 	}
 	return base, util.NativeBase(base)
 }

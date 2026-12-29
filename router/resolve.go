@@ -18,7 +18,9 @@ import (
 
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 type object = map[string]any
@@ -55,7 +57,7 @@ func classifierRequest(j *judge, key, text string) (url, header, cred string, bo
 	if err != nil || f["type"] != "apikey" {
 		return "", "", "", nil, invalid
 	}
-	url = strings.TrimSuffix(strings.TrimSuffix(cmp.Or(f["base_url"], "https://api.anthropic.com"), "/"), "/v1") + "/v1/messages"
+	url = strings.TrimSuffix(strings.TrimSuffix(cmp.Or(f["base_url"], wire.AnthropicBaseURL), "/"), "/v1") + "/v1/messages"
 	header, cred = "x-api-key", cmp.Or(f["api_key"], f["env.ANTHROPIC_API_KEY"])
 	if cred == "" {
 		header, cred = "Authorization", f["env.ANTHROPIC_AUTH_TOKEN"]
@@ -139,10 +141,17 @@ func ask(ctx context.Context, c Config, key, text string, dst any) error {
 		req.Header.Set(header, cred)
 	}
 	req.Header.Set("content-type", "application/json")
-	req.Header.Set("anthropic-version", "2023-06-01")
+	req.Header.Set("anthropic-version", wire.AnthropicVersion)
+	// The RC edge would replace the classifier's credential and model with its route's.
+	proxyFn := http.ProxyFromEnvironment
+	if os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "" {
+		if _, ok := util.LoopbackProxyPort(); ok {
+			proxyFn = nil
+		}
+	}
 	client := http.Client{
 		Timeout:       5 * time.Second,
-		Transport:     &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: netroute.ExtraCAs()},
+		Transport:     &http.Transport{Proxy: proxyFn, TLSClientConfig: netroute.ExtraCAs()},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	defer client.CloseIdleConnections()

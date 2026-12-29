@@ -3,11 +3,13 @@ package translator
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -676,5 +678,37 @@ func TestTranslatorShutdownBoundsHungHandler(t *testing.T) {
 		}
 	case <-deadline.C:
 		t.Fatal("shutdown returned without force-closing the active connection")
+	}
+}
+
+func TestTranslatorUpstreamTrustsNodeExtraCA(t *testing.T) {
+	const reply = `{"id":"custom-ca-reply","content":[],"usage":{"input_tokens":0,"output_tokens":0}}`
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/messages" {
+			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, reply)
+	}))
+	t.Cleanup(upstream.Close)
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: upstream.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSL_CERT_FILE", "")
+	t.Setenv("CURL_CA_BUNDLE", "")
+	t.Setenv("NODE_EXTRA_CA_CERTS", ca)
+
+	h, err := NewHandler(Config{
+		APIKey: "test-key", Upstream: upstream.URL, TransportRetry: 1,
+		Models: []ModelRoute{{Name: "test-model", Dialect: "anthropic"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.Close)
+	got := send(t, h.s, `{"model":"test-model","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+	if got != reply {
+		t.Errorf("response = %q, want upstream reply %q", got, reply)
 	}
 }

@@ -36,7 +36,7 @@ type hostedSupervisor struct {
 // must be the one the record carries. A nil stamp is a record written before
 // #926 — no identity to check — and keeps the behavior that record always had.
 // A stamp missing either half can prove nothing, so it is not believed. The
-// mark is spelled `darwin:seconds.microseconds` by the Python writer and
+// mark is spelled `darwin:seconds.microseconds` by rc's hostedRecord method and
 // `seconds.microseconds` by util.ProcStartToken, so its platform prefix is
 // the only difference to normalize.
 func hostedSupervisorRuns(s *hostedSupervisor) bool {
