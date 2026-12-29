@@ -213,36 +213,62 @@ func assertUnreadRouteWaiting(t *testing.T, s *hostsSupervisor, folder string, r
 
 func TestHostsKeepsAdoptedEdgeWhenInitialProfileReadFails(t *testing.T) {
 	x := launcherTestSession(t)
-	t.Setenv("CCMORPH_NATIVE_TEST_BIN", x.rt.CorePath)
-	x.rt.CorePath = writeAdapterTestCore(t, `exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"`)
+	x.rt.CorePath = routeCoreCopy(t)
 	config := x.rt.ConfigPath()
 	now := time.Now()
-	writeFileWithMtime(t, config, []byte("route=unread\n"+t.TempDir()+"\n"), now)
-	s := newHostsSupervisor(x.rt, config)
-	s.reload.Env.Runner = func(context.Context, string, string, []string, []string) (CoreResult, error) {
-		return CoreResult{ExitCode: 1}, nil
+	folder, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
+	writeFileWithMtime(t, config, []byte("route=unread\n"+folder+"\n"), now)
+	writeFileWithMtime(t, filepath.Join(x.rt.StateRoot(), "unread.conf"), []byte("type=provider\nprovider=demo\n"), now)
 	child := &managedRC{args: []string{"rc", "unread", "--edge", "--tier", "opus=old"}, log: filepath.Join(x.rt.LogRoot(), "preexisting.log")}
 	if err := child.spawn(x.rt.CorePath, now); err != nil {
 		t.Fatal(err)
 	}
 	defer func() { child.signal(syscall.SIGTERM); awaitManaged(t, child) }()
-	waitHostsCondition(t, func() bool { _, ok := servingEdge(x.rt.EdgesRoot(), "unread"); return ok })
-	started, ok := agentproxy.ProcStarted(child.process.Pid)
-	if !ok {
-		t.Fatal("serving edge has no process identity")
+	pid := child.process.Pid
+	stillServing := func() bool {
+		edge, ok := servingEdge(x.rt.EdgesRoot(), "unread")
+		return ok && edge.PID.Value == pid
 	}
-	adopted := &managedRC{args: child.args, process: child.process, adopted: started, stamp: FileStamp{Exists: true, ModTime: now}}
-	s.edges["unread"] = adopted
+	waitHostsCondition(t, stillServing)
 
-	s.reloadConfig(t.Context())
-	want, ready := s.reconcileEdges(now)
-	s.reconcileHosts(now, want, ready)
-	if !s.snapshot.UnreadableRoutes["unread"] || want["unread"] != adopted || s.edges["unread"] != adopted || !adopted.stopAt.IsZero() {
-		t.Fatal("audit-36-r1: initial read failure did not preserve the existing adopted edge")
+	var stderr bytes.Buffer
+	x.rt.Stderr = &stderr
+	s := newHostsSupervisor(x.rt, config)
+	t.Cleanup(s.shutdown)
+	s.reload.Now = func() time.Time { return now }
+	unavailable := true
+	s.reload.Env.Runner = func(_ context.Context, _, _ string, args []string, _ []string) (CoreResult, error) {
+		if !slices.Equal(args, []string{"cli", "get", "unread", "--json"}) {
+			t.Fatalf("unexpected profile read: %v", args)
+		}
+		if unavailable {
+			return CoreResult{ExitCode: 1}, nil
+		}
+		return CoreResult{Stdout: `{"type":"provider","tiers_route":{"opus":"old"}}`}, nil
 	}
-	if edge, ok := servingEdge(x.rt.EdgesRoot(), "unread"); !ok || edge.PID.Value != child.process.Pid || len(s.hosts) != 0 {
-		t.Fatal("expected the same edge to keep serving without starting a new host")
+	s.cycle(t.Context(), now)
+	if !s.snapshot.UnreadableRoutes["unread"] || len(s.edges) != 0 || len(s.hosts) != 0 || !stillServing() {
+		t.Fatal("audit-37-f5: expected the untracked edge to keep serving with no supervised children")
+	}
+
+	unavailable = false
+	now = now.Add(routeRetryInitial + hostTick)
+	s.cycle(t.Context(), now)
+	assertAdoptedServingEdge(t, s.edges["unread"], pid, stillServing(), stderr.String())
+	host := s.hosts[folder]
+	if host == nil || !host.running() {
+		t.Fatal("audit-37-f5: supervisor did not start the configured folder")
+	}
+	waitHostsLog(t, host.log, "host ")
+}
+
+func assertAdoptedServingEdge(t *testing.T, edge *managedRC, pid int, serving bool, logs string) {
+	t.Helper()
+	if edge == nil || edge.process == nil || edge.adopted == "" || edge.process.Pid != pid || !edge.stopAt.IsZero() || !serving {
+		t.Fatalf("audit-37-f5: supervisor did not adopt serving PID %d: %s", pid, logs)
 	}
 }
 
@@ -611,6 +637,14 @@ func awaitManaged(t *testing.T, m *managedRC) {
 	}
 }
 
+// Keep the real launcher argv visible to the kernel for edge adoption, while
+// routing the copied test binary to the existing child fixture in Go.
+func init() {
+	if filepath.Base(os.Args[0]) == "ccmorph-core" && len(os.Args) > 1 && os.Args[1] == "rc" {
+		os.Args = append([]string{os.Args[0], "-test.run=^TestNativeHostsChild$", "--"}, os.Args[1:]...)
+	}
+}
+
 func TestNativeHostsChild(t *testing.T) {
 	i := slices.Index(os.Args, "--")
 	if i < 0 || i+1 >= len(os.Args) {
@@ -652,15 +686,29 @@ func TestNativeHostsChild(t *testing.T) {
 		return
 	}
 	if slices.Contains(args, "--edge") {
-		l := launcherTestListener(t)
-		ca := filepath.Join(paths.Bridge, "edge-ca", "ca.pem")
-		launcherWriteFile(t, ca, "test CA", PrivateFileMode)
-		rec := EdgeRecord{PID: Some(os.Getpid()), Port: Some(l.Addr().(*net.TCPAddr).Port), CA: Some(ca), Route: Some(args[1])}
-		if err := WriteStateRecord(filepath.Join(paths.Edges, agentproxy.EdgeName(args[1])+".json"), rec, AtomicWriteOptions{MkdirMode: PrivateDirMode}); err != nil {
-			t.Fatal(err)
-		}
+		serveNativeHostsChildEdge(t, paths, args)
 	} else {
 		fmt.Fprintln(os.Stdout, "host", strings.Join(args[slices.Index(args, "--")+1:], " "))
 	}
 	<-signals
+}
+
+func serveNativeHostsChildEdge(t *testing.T, paths StatePaths, args []string) {
+	t.Helper()
+	l := launcherTestListener(t)
+	ca := filepath.Join(paths.Bridge, "edge-ca", "ca.pem")
+	launcherWriteFile(t, ca, "test CA", PrivateFileMode)
+	launch, err := ParseLauncherArgs(args[1:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	tiers := make(TierMap)
+	for _, pin := range launch.Tiers {
+		tier, model, _ := strings.Cut(pin, "=")
+		tiers[tier] = model
+	}
+	rec := EdgeRecord{PID: Some(os.Getpid()), Port: Some(l.Addr().(*net.TCPAddr).Port), CA: Some(ca), Route: Some(args[1]), Tiers: Some(tiers)}
+	if err := WriteStateRecord(filepath.Join(paths.Edges, agentproxy.EdgeName(args[1])+".json"), rec, AtomicWriteOptions{MkdirMode: PrivateDirMode}); err != nil {
+		t.Fatal(err)
+	}
 }

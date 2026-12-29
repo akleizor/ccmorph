@@ -224,11 +224,6 @@ func (s *hostsSupervisor) reconcileEdges(now time.Time) (map[string]*managedRC, 
 	edgeWant := make(map[string]*managedRC)
 	for _, route := range s.snapshot.Routes {
 		if s.snapshot.UnreadableRoutes[route] {
-			// Keep a tracked live edge as-is. Leave untracked serving edges
-			// alone until there are known pins to validate them against.
-			if cur := s.edges[route]; cur != nil && cur.running() {
-				edgeWant[route] = cur
-			}
 			continue
 		}
 		edgeWant[route] = s.desiredEdge(route)
@@ -236,9 +231,6 @@ func (s *hostsSupervisor) reconcileEdges(now time.Time) (map[string]*managedRC, 
 	s.reconcile(now, s.edges, edgeWant)
 	ready := make(map[string]EdgeRecord)
 	for route, m := range s.edges {
-		if s.snapshot.UnreadableRoutes[route] {
-			continue
-		}
 		live, serves := servingEdge(s.rt.EdgesRoot(), route)
 		if m.process == nil && !m.next.After(now) {
 			if serves {
@@ -276,9 +268,6 @@ func (s *hostsSupervisor) reconcileHosts(now time.Time, edgeWant map[string]*man
 	hostWant := make(map[string]*managedRC)
 	for folder, spec := range s.snapshot.Hosts {
 		if s.snapshot.UnreadableRoutes[spec.Route] {
-			if cur := s.hosts[folder]; cur != nil && cur.args[1] == spec.Route {
-				hostWant[folder] = cur
-			}
 			continue
 		}
 		args := []string{"rc", spec.Route}

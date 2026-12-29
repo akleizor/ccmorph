@@ -609,7 +609,7 @@ func TestProxyForkStripsInheritedParentThinkingAcrossTurnsAndKeepsOwn(t *testing
 	}
 	defer p.Close()
 
-	marked := stagePick(t, dir, "s1", "Review auth.go", Pick{Word: "kathy", Model: "claude-fable-5-2", Strict: true})
+	marked := stagePick(t, dir, "s1", "Review auth.go", Pick{Word: "personal", Model: "claude-fable-5-2", Strict: true})
 	post := func(body string, want int) {
 		req, _ := http.NewRequest("POST", "http://127.0.0.1:"+itoa(p.Port())+"/v1/messages", strings.NewReader(body))
 		req.Header.Set(AgentHeader, "fork-a1")
@@ -661,7 +661,7 @@ func TestRewriteBodyForPickAppliesProfileTiersAndRejectsBareTierOnStrict(t *test
 	}
 
 	tAccount := Target{Base: &url.URL{Scheme: "https", Host: anthropicHost}}
-	if _, err := rewriteBodyForPick(body, mustObj(t, string(body)), &Pick{Word: "kathy", Model: "sonnet", Strict: true}, tAccount, false, "", ""); err == nil {
+	if _, err := rewriteBodyForPick(body, mustObj(t, string(body)), &Pick{Word: "personal", Model: "sonnet", Strict: true}, tAccount, false, "", ""); err == nil {
 		t.Fatal("strict bare tier alias with no concrete model should fail closed instead of sending bare 'sonnet'")
 	}
 }

@@ -463,7 +463,8 @@ func TestProfileCacheEvictionOnStatErrorAudit36R4(t *testing.T) {
 	t.Parallel()
 	const name = "gw"
 	state := t.TempDir()
-	conf := writeGatewayConf(t, state, name, "type=apikey\nbase_url=https://gw.test\napi_key=k\nmodel=demo\n")
+	valid := "type=apikey\nbase_url=https://gw.test\napi_key=k\nmodel=demo\n"
+	conf := writeGatewayConf(t, state, name, valid)
 	ds := NewServer(ServerConfig{StateDir: state, Supervised: true, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
 		return &adapter.Instance{Profile: o.Profile, Port: 41234}, nil
 	}})
@@ -472,7 +473,7 @@ func TestProfileCacheEvictionOnStatErrorAudit36R4(t *testing.T) {
 	ds.routes.cfg.CacheGateway = true
 	pick := agentproxy.Pick{Word: name}
 	resolve := func() error {
-		target, err := ds.routes.Resolve(pick)
+		target, err := ds.resolveTarget(pick)
 		if err == nil {
 			target.Release()
 		}
@@ -496,13 +497,18 @@ func TestProfileCacheEvictionOnStatErrorAudit36R4(t *testing.T) {
 		defer ds.routes.mu.Unlock()
 		return inst, ds.routes.entries[name], ds.routes.confMeta[name]
 	}
-	if err := resolve(); err != nil {
-		t.Fatal(err)
+	warm := func(t *testing.T) (*adapter.Instance, *cachedTarget, *CachedConfMeta) {
+		t.Helper()
+		if err := resolve(); err != nil {
+			t.Fatal(err)
+		}
+		inst, entry, meta := cached()
+		if !inst.Alive() || entry == nil || meta == nil {
+			t.Fatal("first resolve did not cache a live adapter, target, and metadata")
+		}
+		return inst, entry, meta
 	}
-	inst, entry, meta := cached()
-	if !inst.Alive() || entry == nil || meta == nil {
-		t.Fatal("first resolve did not cache a live adapter, target, and metadata")
-	}
+	inst, entry, meta := warm(t)
 
 	t.Run("permission denied", func(t *testing.T) {
 		if os.Geteuid() == 0 {
@@ -554,6 +560,23 @@ func TestProfileCacheEvictionOnStatErrorAudit36R4(t *testing.T) {
 		}
 		if gotInst, _, _ := cached(); gotInst != nil || inst.Alive() {
 			t.Error("missing config left the adapter cached or alive")
+		}
+	})
+
+	t.Run("invalid edit Audit37F1", func(t *testing.T) {
+		writeGatewayConf(t, state, name, valid)
+		inst, entry, _ := warm(t)
+		if err := os.WriteFile(conf, []byte("type=bogus\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := resolve(); err == nil || errors.Is(err, os.ErrNotExist) {
+			t.Errorf("resolve with invalid config: %v, want a validation error", err)
+		}
+		if gotInst, gotEntry, gotMeta := cached(); gotInst != nil || gotEntry != nil || gotMeta != nil {
+			t.Error("invalid config left the adapter, target, or metadata cached")
+		}
+		if !entry.released || inst.Alive() {
+			t.Error("invalid config did not release the target and close its adapter")
 		}
 	})
 }

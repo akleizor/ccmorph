@@ -91,13 +91,14 @@ type ConfigReloader struct {
 	Logf       func(string, ...any)
 	Now        func() time.Time // retry clock; defaults to time.Now
 
-	hasSeen         bool
-	seen            FileStamp
-	hasProfilesSeen bool
-	profilesSeen    []ProfileStamp
-	routes          []string
-	snapshot        ConfigSnapshot
-	failed          map[string]routeRetry
+	hasSeen          bool
+	seen             FileStamp
+	configReadFailed bool
+	hasProfilesSeen  bool
+	profilesSeen     []ProfileStamp
+	routes           []string
+	snapshot         ConfigSnapshot
+	failed           map[string]routeRetry
 }
 
 type routeRetry struct {
@@ -139,44 +140,68 @@ func (r *ConfigReloader) Snapshot() ConfigSnapshot {
 // reports whether the config is readable (or absent at startup) and no route
 // reads are outstanding. A snapshot can change even when ok is false.
 func (r *ConfigReloader) Check(ctx context.Context) (ConfigSnapshot, bool, bool) {
-	stamp, err := MtimeOf(r.ConfigPath)
-	if err != nil && (!errors.Is(err, fs.ErrNotExist) || r.hasSeen && r.seen.Exists) {
-		emitConfigLog(r.Logf, "config not statted, keeping the loaded folders: %v", err)
+	stamp, ok := r.configStamp()
+	if !ok {
 		return r.Snapshot(), false, false
 	}
 	configChanged := !r.hasSeen || stamp != r.seen
 	profiles := ProfileStamps(r.StateRoot, r.routes)
 	now := r.Now()
-	if !configChanged && r.hasProfilesSeen && slices.Equal(profiles, r.profilesSeen) && !r.retryDue(now) {
+	newSnap := r.snapshot
+	// After a stat outage, the same file can return with its original mtime.
+	if configChanged || r.configReadFailed && stamp.Exists {
+		if !r.refreshConfig(stamp, &newSnap) {
+			return r.Snapshot(), false, false
+		}
+	} else if r.hasProfilesSeen && slices.Equal(profiles, r.profilesSeen) && !r.retryDue(now) {
 		return r.Snapshot(), false, len(r.failed) == 0
 	}
 
-	var fresh string
-	if stamp.Exists {
-		text, ok := ReadConfig(r.ConfigPath, r.Logf)
-		if !ok {
-			return r.Snapshot(), false, false
-		}
-		fresh = text
-	}
-
-	configChanged = configChanged || fresh != r.snapshot.Text
-	newSnap := ConfigSnapshot{
-		Text:             fresh,
-		Hosts:            ParseHostsConfig(fresh, r.Logf),
-		Permission:       PermissionMode(fresh, r.Logf),
-		Inference:        Inference(fresh),
-		Tiers:            make(map[string]map[string]string),
-		ModelMaps:        make(map[string]map[string]string),
-		UnreadableRoutes: make(map[string]bool),
-	}
-	newSnap.Routes = r.loadRoutes(ctx, &newSnap, configChanged, now, profiles)
+	newSnap.Tiers = make(map[string]map[string]string)
+	newSnap.ModelMaps = make(map[string]map[string]string)
+	newSnap.UnreadableRoutes = make(map[string]bool)
+	newSnap.Routes = r.loadRoutes(ctx, &newSnap, configChanged || newSnap.Text != r.snapshot.Text, now, profiles)
 	changed := !r.hasSeen || !reflect.DeepEqual(newSnap, r.snapshot)
 	r.seen, r.hasSeen = stamp, true
 	if changed {
 		r.snapshot = newSnap
 	}
 	return r.Snapshot(), changed, len(r.failed) == 0
+}
+
+func (r *ConfigReloader) configStamp() (FileStamp, bool) {
+	stamp, err := MtimeOf(r.ConfigPath)
+	if err != nil && (!errors.Is(err, fs.ErrNotExist) || r.hasSeen && r.seen.Exists) {
+		r.logConfigFailure("config not statted, keeping the loaded folders: %v", err)
+		return FileStamp{}, false
+	}
+	return stamp, true
+}
+
+func (r *ConfigReloader) logConfigFailure(format string, args ...any) {
+	if !r.configReadFailed {
+		emitConfigLog(r.Logf, format, args...)
+		r.configReadFailed = true
+	}
+}
+
+func (r *ConfigReloader) refreshConfig(stamp FileStamp, snap *ConfigSnapshot) bool {
+	var fresh string
+	if stamp.Exists {
+		text, ok := ReadConfig(r.ConfigPath, r.logConfigFailure)
+		if !ok {
+			return false
+		}
+		r.configReadFailed = false
+		fresh = text
+	}
+	if !r.hasSeen || fresh != snap.Text {
+		snap.Text = fresh
+		snap.Hosts = ParseHostsConfig(fresh, r.Logf)
+		snap.Permission = PermissionMode(fresh, r.Logf)
+		snap.Inference = Inference(fresh)
+	}
+	return true
 }
 
 func (r *ConfigReloader) retryDue(now time.Time) bool {

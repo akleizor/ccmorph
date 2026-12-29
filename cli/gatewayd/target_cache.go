@@ -206,7 +206,7 @@ func (c *TargetCache) checkout(pick agentproxy.Pick) (*CachedConfMeta, *cachedTa
 	}
 	e := c.entries[name]
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || (e != nil && stamp != (ConfStamp{}) && e.stamp != stamp) {
 			release = c.trackReleaseLocked(context.Background(), c.evictLocked(name))
 		}
 		return nil, nil, err

@@ -584,8 +584,19 @@ func (d *Server) Close() {
 
 func (d *Server) resolveTarget(pick agentproxy.Pick) (agentproxy.Target, error) {
 	t, err := d.routes.Resolve(pick)
-	if errors.Is(err, os.ErrNotExist) {
-		d.Evict(pick.Word)
+	if err != nil {
+		// The route may fail before acquiring an adapter. Recheck the stamp under
+		// the pool lock so an earlier resolution failure cannot evict a newer adapter.
+		var toClose *adapter.Instance
+		d.mu.Lock()
+		if dp := d.pool.profiles[pick.Word]; dp != nil {
+			stamp, statErr := statConfStamp(d.stateDir, pick.Word)
+			if errors.Is(statErr, os.ErrNotExist) || (statErr == nil && dp.stamp != stamp) {
+				toClose = d.pool.detachLocked(pick.Word, dp)
+			}
+		}
+		d.mu.Unlock()
+		toClose.Close()
 	}
 	return t, err
 }
@@ -823,19 +834,23 @@ func (d *Server) Evict(name string) {
 	var toClose *adapter.Instance
 	d.mu.Lock()
 	if dp := d.pool.profiles[name]; dp != nil {
-		dp.evicted = true
-		dp.evict.cancel()
-		delete(d.pool.profiles, name)
-		if dp.leases == 0 && dp.inst != nil {
-			toClose = dp.inst
-			dp.inst = nil
-		}
+		toClose = d.pool.detachLocked(name, dp)
 	}
 	d.mu.Unlock()
 	d.routes.Evict(name)
-	if toClose != nil {
-		toClose.Close()
+	toClose.Close()
+}
+
+func (p *profilePool) detachLocked(name string, dp *daemonProfile) *adapter.Instance {
+	dp.evicted = true
+	dp.evict.cancel()
+	delete(p.profiles, name)
+	if dp.leases != 0 {
+		return nil
 	}
+	inst := dp.inst
+	dp.inst = nil
+	return inst
 }
 
 func (d *Server) emptyLocked() bool {

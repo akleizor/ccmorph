@@ -115,16 +115,15 @@ func TestReloadRetainsRunningFoldersOnUnreadableConfigAndRetries(t *testing.T) {
 	}
 }
 
-func TestReloadRetainsHostsOnStatFailure(t *testing.T) {
+func TestReloadLogsConfigFailureOncePerEpisode(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		interrupt func(t *testing.T, path string, replace func()) func()
+		name, warning string
+		interrupt     func(t *testing.T, path string, replace func()) func()
 	}{
-		{"unsearchable-parent-audit-33", func(t *testing.T, path string, replace func()) func() {
+		{"unsearchable-parent-audit-37-f2", "config not statted", func(t *testing.T, path string, _ func()) func() {
 			if os.Geteuid() == 0 {
 				t.Skip("root can stat files in an unsearchable directory")
 			}
-			replace()
 			dir := filepath.Dir(path)
 			restore := func() {
 				if err := os.Chmod(dir, 0o755); err != nil {
@@ -137,40 +136,97 @@ func TestReloadRetainsHostsOnStatFailure(t *testing.T) {
 			}
 			return restore
 		}},
-		{"missing-after-load-audit-33", func(t *testing.T, path string, replace func()) func() {
+		{"missing-after-load-audit-37-f2", "config not statted", func(t *testing.T, path string, replace func()) func() {
 			if err := os.Remove(path); err != nil {
 				t.Fatal(err)
 			}
 			return replace
 		}},
+		{"invalid-utf8-audit-37-f2", "config not read", func(t *testing.T, path string, replace func()) func() {
+			writeFileWithMtime(t, path, []byte{0xff}, time.Unix(200, 0))
+			return replace
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base := t.TempDir()
-			path := filepath.Join(base, "config", "rc-hosts.conf")
-			mtime := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
-			writeFileWithMtime(t, path, []byte("route=gw\ninference=xprof\n"+base+"\n"), mtime)
-			logs, logf := collectLogs()
-			r := NewConfigReloader(path, base, nil, logf)
-			before, changed, ok := r.Check(t.Context())
-			if !changed || !ok || len(before.Hosts) != 1 {
-				t.Fatalf("initial Check = (hosts=%v, changed=%v, ok=%v)", before.Hosts, changed, ok)
-			}
-			restore := tc.interrupt(t, path, func() {
-				writeFileWithMtime(t, path, []byte("route=gw\ninference=yprof\n"+base+"\n"), mtime.Add(time.Minute))
-			})
+			checkConfigOutageEpisodes(t, tc.warning, tc.interrupt)
+		})
+	}
+}
+
+func checkConfigOutageEpisodes(t *testing.T, warning string, interrupt func(*testing.T, string, func()) func()) {
+	t.Helper()
+	base := t.TempDir()
+	path := filepath.Join(base, "config", "rc-hosts.conf")
+	mtime := time.Unix(100, 0)
+	config := []byte("route=gw\ninference=xprof\n" + base + "\n")
+	replace := func() { writeFileWithMtime(t, path, config, mtime) }
+	replace()
+	logs, logf := collectLogs()
+	r := NewConfigReloader(path, base, nil, logf)
+	now := mtime
+	r.Now = func() time.Time { return now }
+	before, changed, ok := r.Check(t.Context())
+	if !changed || !ok || len(before.Hosts) != 1 {
+		t.Fatalf("initial Check = (hosts=%v, changed=%v, ok=%v)", before.Hosts, changed, ok)
+	}
+	for episode := 1; episode <= 2; episode++ {
+		restore := interrupt(t, path, replace)
+		for range 12 {
+			now = now.Add(hostTick)
 			snap, changed, ok := r.Check(t.Context())
 			if changed || ok || !reflect.DeepEqual(snap, before) {
-				t.Fatalf("failed Check = (hosts=%v, inference=%q, changed=%v, ok=%v), want unchanged snapshot and (false, false)", snap.Hosts, snap.Inference, changed, ok)
+				t.Fatalf("failed Check = (%+v, %v, %v), want unchanged snapshot and (false, false)", snap, changed, ok)
 			}
-			if len(*logs) != 1 || !strings.Contains((*logs)[0], "keeping the loaded folders") {
-				t.Fatalf("expected one stat failure log, got %v", *logs)
-			}
-			restore()
-			snap, changed, ok = r.Check(t.Context())
-			if !changed || !ok || len(snap.Hosts) != 1 || snap.Inference != "yprof" {
-				t.Fatalf("recovered Check = (hosts=%v, inference=%q, changed=%v, ok=%v), want one host, yprof and (true, true)", snap.Hosts, snap.Inference, changed, ok)
-			}
-		})
+		}
+		if len(*logs) != episode || !strings.Contains((*logs)[episode-1], warning) {
+			t.Fatalf("episode %d: wanted one new %q log, got %v", episode, warning, *logs)
+		}
+		restore() // The recovered file has its original contents and mtime.
+		snap, changed, ok := r.Check(t.Context())
+		if changed || !ok || !reflect.DeepEqual(snap, before) {
+			t.Fatalf("recovered Check = (%+v, %v, %v), want unchanged snapshot and (false, true)", snap, changed, ok)
+		}
+	}
+}
+
+func TestReloadDoesNotRepeatConfigWarningsOnRouteRetry(t *testing.T) {
+	base := t.TempDir()
+	path := filepath.Join(base, "hosts.conf")
+	now := time.Unix(100, 0)
+	config := []byte("idle_days=2\npermission=bogus\ninference=xprof\n" + base + " route=unread\n")
+	writeFileWithMtime(t, path, config, now)
+	logs, logf := collectLogs()
+	env := NewEnvSession(nil)
+	reads := 0
+	env.Runner = func(_ context.Context, _, _ string, args []string, _ []string) (CoreResult, error) {
+		if !slices.Equal(args, []string{"cli", "get", "unread", "--json"}) {
+			t.Fatalf("unexpected profile read: %v", args)
+		}
+		reads++
+		return CoreResult{ExitCode: 1}, nil
+	}
+	r := NewConfigReloader(path, base, env, logf)
+	r.Now = func() time.Time { return now }
+	before, changed, ok := r.Check(t.Context())
+	if !changed || ok || !before.UnreadableRoutes["unread"] || before.Inference != "xprof" || before.Text != string(config) {
+		t.Fatalf("initial Check = (%+v, %v, %v), want loaded config with unreadable route", before, changed, ok)
+	}
+	for range 20 {
+		now = now.Add(hostTick)
+		snap, changed, ok := r.Check(t.Context())
+		if changed || ok || !reflect.DeepEqual(snap, before) {
+			t.Fatalf("retry Check = (%+v, %v, %v), want unchanged snapshot with unreadable route", snap, changed, ok)
+		}
+	}
+	if reads < 3 {
+		t.Fatalf("wanted repeated profile reads, got %d total", reads)
+	}
+	writeFileWithMtime(t, path, config, now) // A touch must not repeat warnings either.
+	r.Check(t.Context())
+	for _, warning := range []string{`setting "idle_days" is unsupported`, "permission=bogus is not one of"} {
+		if got := strings.Count(strings.Join(*logs, "\n"), warning); got != 1 {
+			t.Errorf("audit-37-f2: %q logged %d times, want once; logs: %v", warning, got, *logs)
+		}
 	}
 }
 
