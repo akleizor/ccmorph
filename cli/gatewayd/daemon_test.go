@@ -29,6 +29,7 @@ import (
 
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -437,6 +438,47 @@ func TestGatewayResolverCachesConfMetaPerStamp(t *testing.T) {
 	ds.routes.mu.Unlock()
 	if thirdMeta == firstMeta {
 		t.Fatal("expected confMeta to refresh after conf stamp change")
+	}
+}
+
+func TestTargetCacheCloseWithContendedBridgeMutexAudit21(t *testing.T) {
+	state := t.TempDir()
+	cache := NewTargetCache(TargetCacheConfig{StateDir: state})
+	d := util.SharedDaemon{State: filepath.Join(state, ".provider.bridge")}
+	peer, users, _, err := d.Acquire(t.Context(), false)
+	if peer != nil {
+		defer peer.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Users = users
+	t.Cleanup(func() { _ = users.Close() })
+	cache.entries["provider"] = &cachedTarget{bridge: heldBridge{b: &bridge.SharedBridge{SharedDaemon: d}}}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cache.closeWithBudget(200 * time.Millisecond)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		_ = peer.Close()
+		<-done
+		t.Fatal("cache close did not return while the peer held the bridge mutex")
+	}
+	// Close may return at the deadline before the release observes cancellation.
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for util.OthersHold(d.UsersPath()) {
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal("bridge users lock was not released while the peer held the mutex")
+		}
 	}
 }
 

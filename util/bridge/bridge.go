@@ -630,14 +630,16 @@ func listsModel(client *http.Client, port, key string) bool {
 }
 
 const (
-	bridgeTermGrace     = 5 * time.Second
 	bridgeKillWait      = 2 * time.Second
 	bridgeReapWait      = 2 * time.Second
 	modelListingTimeout = 5 * time.Second
 
+	// TermGrace is how long bridgeStop waits after SIGTERM before sending SIGKILL.
+	TermGrace = 5 * time.Second
+
 	// StopWaitBudget lets bridge-start finish cleanup after SIGTERM: allow for
-	// the in-flight probe, TERM grace, KILL confirmation, child reap, and file cleanup.
-	StopWaitBudget = modelListingTimeout + bridgeTermGrace + bridgeKillWait + bridgeReapWait + time.Second
+	// the in-flight probe, TermGrace, KILL confirmation, child reap, and file cleanup.
+	StopWaitBudget = modelListingTimeout + TermGrace + bridgeKillWait + bridgeReapWait + time.Second
 )
 
 // bridgeStop stops the driver, drains its own group, re-tightens the OAuth files
@@ -652,7 +654,7 @@ func bridgeStop(pid int, tmpDir, authDir string, startedWithSetsid ...bool) {
 			drainGroup = len(startedWithSetsid) > 0 && startedWithSetsid[0]
 		} else {
 			_ = syscall.Kill(pid, syscall.SIGTERM)
-			gone = waitGone(pid, bridgeTermGrace)
+			gone = waitGone(pid, TermGrace)
 			if !gone {
 				_ = syscall.Kill(pid, syscall.SIGKILL)
 				gone = waitGone(pid, bridgeKillWait)

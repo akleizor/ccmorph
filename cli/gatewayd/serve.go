@@ -144,6 +144,10 @@ func serveIO(serverCfg ServerConfig, args []string, stdout, stderr io.Writer, st
 		fmt.Fprintf(stderr, format+"\n", a...)
 	}
 	serverCfg.Supervised, serverCfg.Logf = true, logf
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, proc.TermSignals()...)
+	defer signal.Stop(sig)
+
 	ds := NewServer(serverCfg)
 	defer ds.Close()
 
@@ -163,10 +167,6 @@ func serveIO(serverCfg ServerConfig, args []string, stdout, stderr io.Writer, st
 	}
 	defer gw.Close()
 	defer ds.CancelRoutes()
-
-	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, proc.TermSignals()...)
-	defer signal.Stop(sig)
 
 	if err := ds.StartControl(); err != nil {
 		logf("ccmorph: serve: control socket disabled (%v)", err)

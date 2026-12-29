@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"os/signal"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -157,9 +156,9 @@ func validateBridgeArgs(port, internal int, args []string) error {
 	return nil
 }
 
-// bridgeStopGrace bounds how long the bridge group gets to wind down after
+// BridgeStopGrace bounds how long the bridge group gets to wind down after
 // SIGTERM before it is killed outright.
-const bridgeStopGrace = 3 * time.Second
+const BridgeStopGrace = 2 * time.Second
 
 // stopBridgeProcess stops the bridge child and every process still running in
 // its group (Setpgid made the child the group leader): SIGTERM the group,
@@ -167,7 +166,7 @@ const bridgeStopGrace = 3 * time.Second
 // descendants that survived the first SIGTERM, so no helper outlives the
 // bridge as an orphan.
 func stopBridgeProcess(cmd *exec.Cmd, died <-chan struct{}) {
-	proc.StopGroup(cmd.Process.Pid, died, bridgeStopGrace)
+	proc.StopGroup(cmd.Process.Pid, died, BridgeStopGrace)
 }
 
 func serveBridge(ctx context.Context, s *server, srv *http.Server) error {
@@ -183,16 +182,7 @@ func serveBridge(ctx context.Context, s *server, srv *http.Server) error {
 	return runHTTPServer(ctx, srv)
 }
 
-func runBridge(port, internal int, provider string, args []string, watch func(int) error) error {
-	if err := validateBridgeArgs(port, internal, args); err != nil {
-		return err
-	}
-	key, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
-	if err != nil || len(key) == 0 {
-		return fmt.Errorf("missing bridge key")
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
-	defer stop()
+func runBridge(ctx context.Context, port, internal int, provider, key string, args []string, watch func(int) error) (err error) {
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -201,21 +191,30 @@ func runBridge(port, internal int, provider string, args []string, watch func(in
 	}
 	died := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(died) }()
-	defer stopBridgeProcess(cmd, died)
+	ctx, stop := context.WithCancel(ctx)
+	var result chan error
+	defer func() {
+		// Start HTTP shutdown before draining the group, then join both.
+		stop()
+		stopBridgeProcess(cmd, died)
+		if result != nil {
+			err = errors.Join(err, <-result)
+		}
+	}()
 	if err := watch(cmd.Process.Pid); err != nil {
 		return err
 	}
-	s := newBridge("http://127.0.0.1:"+strconv.Itoa(internal), string(key), provider)
+	s := newBridge("http://127.0.0.1:"+strconv.Itoa(internal), key, provider)
 	srv := &http.Server{Addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Handler: s, ReadHeaderTimeout: 10 * time.Second}
-	result := make(chan error, 1)
-	go func() { result <- serveBridge(ctx, s, srv) }()
+	result = make(chan error, 1)
+	go func(done chan<- error) { done <- serveBridge(ctx, s, srv) }(result)
 	select {
 	case <-ctx.Done():
-		return <-result
+		return nil
 	case <-died:
-		stop()
-		return errors.Join(fmt.Errorf("provider exited: %s", cmd.ProcessState), <-result)
+		return fmt.Errorf("provider exited: %s", cmd.ProcessState)
 	case err := <-result:
+		result = nil
 		return err
 	}
 }

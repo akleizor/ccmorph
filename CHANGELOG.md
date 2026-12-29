@@ -7,6 +7,9 @@
 
 ## Unreleased
 
+- Document that bridge teardown kills surviving members of the driver's process group as soon as the driver is confirmed to have exited.
+- Document that `CCMORPH_PRELAUNCH` kills any surviving descendants in its process group when the script exits.
+
 ## v0.6.76 — 2026-12-29
 
 - **Unbiased `search` domain routing**: only enforce the `search` domain family allowlist in `router/policy.go:Authorize` when `domains.search` is non-empty, so omitting `domains` from `router.json` routes `search` tasks by `searchElo` and expected cost instead of rejecting all candidates (#2231).

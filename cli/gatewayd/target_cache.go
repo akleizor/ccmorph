@@ -153,10 +153,10 @@ func (c *TargetCache) Resolve(pick agentproxy.Pick) (agentproxy.Target, error) {
 		release := t.Release
 		t.Release = sync.OnceFunc(func() {
 			defer c.finishUse()
-			c.mu.Lock()
-			release := c.trackReleaseLocked(release)
-			c.mu.Unlock()
 			if release != nil {
+				c.mu.Lock()
+				release := c.trackReleaseLocked(func(context.Context) { release() })
+				c.mu.Unlock()
 				release()
 			}
 		})
@@ -336,20 +336,20 @@ func (e *cachedTarget) cancelIdleLocked() {
 	}
 }
 
-func (e *cachedTarget) detachLocked() func() {
+func (e *cachedTarget) detachLocked() func(context.Context) {
 	if !e.evicted || e.inFlight != 0 || e.released {
 		return nil
 	}
 	e.released = true
-	return func() {
-		e.bridge.b.Release(e.bridge.auth)
+	return func(ctx context.Context) {
+		e.bridge.b.ReleaseContext(ctx, e.bridge.auth)
 		if e.t.Release != nil {
 			e.t.Release()
 		}
 	}
 }
 
-func (c *TargetCache) evictLocked(name string) func() {
+func (c *TargetCache) evictLocked(name string) func(context.Context) {
 	e := c.entries[name]
 	if e == nil {
 		return nil
@@ -362,14 +362,21 @@ func (c *TargetCache) evictLocked(name string) func() {
 
 // Join releases that have started before cancellation, but do not extend
 // shutdown for any stream that still holds its target.
-func (c *TargetCache) trackReleaseLocked(release func()) func() {
-	if release == nil || c.closed {
-		return release
+func (c *TargetCache) trackReleaseLocked(release func(context.Context)) func() {
+	if release == nil {
+		return nil
 	}
-	c.workWG.Add(1)
+	tracked := !c.closed
+	if tracked {
+		c.workWG.Add(1)
+	}
 	return func() {
-		defer c.workWG.Done()
-		release()
+		if tracked {
+			defer c.workWG.Done()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), bridge.StopWaitBudget)
+		defer cancel()
+		release(ctx)
 	}
 }
 
@@ -435,29 +442,38 @@ func (c *TargetCache) Close() {
 	if c == nil {
 		return
 	}
+	c.closeWithBudget(bridge.StopWaitBudget)
+}
+
+func (c *TargetCache) closeWithBudget(budget time.Duration) {
+	ctx, releaseCancel := context.WithTimeout(context.Background(), budget)
+	defer releaseCancel()
 	c.mu.Lock()
 	c.draining = true
-	c.closed = true
-	cancel := c.cancel
-	c.confMeta = nil
-	var releases []func()
-	for name := range c.entries {
-		if release := c.evictLocked(name); release != nil {
-			releases = append(releases, release)
+	if !c.closed {
+		c.confMeta = nil
+		for name := range c.entries {
+			if release := c.evictLocked(name); release != nil {
+				c.workWG.Go(func() { release(ctx) })
+			}
 		}
+		c.closed = true
 	}
 	c.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if c.cancel != nil {
+		c.cancel()
 	}
-	for _, release := range releases {
-		release()
-	}
-	waitForBackendWork(&c.workWG)
+	waitForBackendWorkContext(ctx, &c.workWG)
 }
 
 // Call only after sealing admission to the group.
 func waitForBackendWork(wg *sync.WaitGroup) {
+	ctx, cancel := context.WithTimeout(context.Background(), bridge.StopWaitBudget)
+	defer cancel()
+	waitForBackendWorkContext(ctx, wg)
+}
+
+func waitForBackendWorkContext(ctx context.Context, wg *sync.WaitGroup) {
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
@@ -465,6 +481,6 @@ func waitForBackendWork(wg *sync.WaitGroup) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(bridge.StopWaitBudget):
+	case <-ctx.Done():
 	}
 }

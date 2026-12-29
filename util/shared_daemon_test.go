@@ -1,6 +1,7 @@
 package util
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -41,7 +42,7 @@ func TestSharedDaemonReleaseLocks(t *testing.T) {
 	d := SharedDaemon{State: base, Users: users}
 	var marked, lasted bool
 	var markerErr, lastMutexErr, lastUsersErr error
-	d.Release(func() {
+	d.ReleaseContext(t.Context(), func() {
 		marked = true
 		markerErr = probeFlock(usersPath, syscall.LOCK_EX)
 	}, func() {
@@ -60,6 +61,40 @@ func TestSharedDaemonReleaseLocks(t *testing.T) {
 	}
 	if !errors.Is(lastUsersErr, syscall.EWOULDBLOCK) {
 		t.Fatalf("users probe during release last = %v, want EWOULDBLOCK", lastUsersErr)
+	}
+}
+
+func TestSharedDaemonReleaseContextDropsHoldOnMutexDeadlineAudit21(t *testing.T) {
+	d := SharedDaemon{State: filepath.Join(t.TempDir(), "gw")}
+	peer, users, _, err := d.Acquire(t.Context(), false)
+	if peer != nil {
+		defer peer.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Users = users
+	t.Cleanup(func() { _ = users.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	var marked, lasted bool
+	go func() {
+		defer close(done)
+		d.ReleaseContext(ctx, func() { marked = true }, func() { lasted = true })
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		_ = peer.Close()
+		<-done
+		t.Fatal("release did not return while the peer held the mutex")
+	}
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("release returned before the mutex wait expired: %v", ctx.Err())
+	}
+	if !marked || lasted || d.Users != nil || OthersHold(d.UsersPath()) {
+		t.Fatalf("release: marker ran=%v, last ran=%v, users file=%v, users locked=%v", marked, lasted, d.Users, OthersHold(d.UsersPath()))
 	}
 }
 

@@ -91,7 +91,7 @@ func (api controlAPI) handleDrain(w http.ResponseWriter, r *http.Request) {
 
 func writeDrainingResponse(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Ccmorph-Draining", "1")
+	w.Header().Set(daemonclient.DrainingHeader, "1")
 	w.WriteHeader(http.StatusServiceUnavailable)
 	_, _ = w.Write([]byte("{\"error\":\"daemon draining\",\"draining\":true}\n"))
 }

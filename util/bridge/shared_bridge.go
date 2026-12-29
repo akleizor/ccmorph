@@ -327,6 +327,11 @@ func recordNames(path, tmp string) bool {
 
 // Release ends this session's use; the last user stops the bridge.
 func (b *SharedBridge) Release(authDir string) {
+	b.ReleaseContext(context.Background(), authDir)
+}
+
+// ReleaseContext ends this session's use with a cancellable mutex wait.
+func (b *SharedBridge) ReleaseContext(ctx context.Context, authDir string) {
 	if b == nil || b.Users == nil {
 		return
 	}
@@ -334,7 +339,7 @@ func (b *SharedBridge) Release(authDir string) {
 		b.instanceUsers.Close()
 		b.instanceUsers = nil
 	}
-	b.SharedDaemon.Release(nil, func() { b.releaseLast(authDir) })
+	b.SharedDaemon.ReleaseContext(ctx, nil, func() { b.releaseLast(authDir) })
 }
 
 func (b *SharedBridge) releaseLast(authDir string) {

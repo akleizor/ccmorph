@@ -30,6 +30,16 @@ import (
 )
 
 const (
+	// DrainingHeader marks a control response from a draining daemon.
+	DrainingHeader = "X-Ccmorph-Draining"
+
+	// RouteHealth, RouteLease, RouteSessions, RouteEvict, and RouteDrain are the control socket paths.
+	RouteHealth   = "/health"
+	RouteLease    = "/lease"
+	RouteSessions = "/sessions"
+	RouteEvict    = "/evict"
+	RouteDrain    = "/drain"
+
 	daemonStartTimeout = 15 * time.Second
 	maxUnixSockPathLen = 95 // macOS sun_path is 104 bytes incl. NUL
 
@@ -300,7 +310,7 @@ func probeDaemonHealthContext(ctx context.Context, sockPath string) (DaemonHealt
 	}
 	cl, closeClient := unixClient(sockPath, 2*time.Second)
 	defer closeClient()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://daemon/health", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://daemon"+RouteHealth, nil)
 	if err != nil {
 		return h, err
 	}
@@ -328,7 +338,7 @@ func sendDaemonDrainContext(ctx context.Context, sockPath string) error {
 	}
 	cl, closeClient := unixClient(sockPath, 2*time.Second)
 	defer closeClient()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://daemon/drain", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://daemon"+RouteDrain, nil)
 	if err != nil {
 		return err
 	}
@@ -350,7 +360,7 @@ func DaemonSessions(stateDir string) map[string]string {
 	sockPath := DaemonSocketPath(stateDir)
 	cl, closeClient := unixClient(sockPath, 500*time.Millisecond)
 	defer closeClient()
-	resp, err := cl.Get("http://daemon/sessions")
+	resp, err := cl.Get("http://daemon" + RouteSessions)
 	if err != nil {
 		return nil
 	}
@@ -374,7 +384,7 @@ func EvictDaemonProfile(stateDir, name string) {
 	body, _ := json.Marshal(EvictRequest{Profile: name})
 	cl, closeClient := unixClient(sockPath, 1*time.Second)
 	defer closeClient()
-	resp, err := cl.Post("http://daemon/evict", "application/json", bytes.NewReader(body))
+	resp, err := cl.Post("http://daemon"+RouteEvict, "application/json", bytes.NewReader(body))
 	if err != nil {
 		return
 	}
@@ -506,7 +516,7 @@ func waitDaemonReady(ctx context.Context, sockPath, logPath string, died <-chan 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://daemon/health", nil); err == nil {
+		if req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://daemon"+RouteHealth, nil); err == nil {
 			if resp, err := pollCl.Do(req); err == nil {
 				var h DaemonHealth
 				ok := resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&h) == nil
@@ -648,7 +658,7 @@ func attemptDaemonLease(ctx context.Context, sockPath, logPath, profileName stri
 	// readiness line read before a lease is returned.
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 	stopWatch := context.AfterFunc(ctx, streamCancel)
-	req, err := http.NewRequestWithContext(streamCtx, http.MethodPost, "http://daemon/lease", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodPost, "http://daemon"+RouteLease, bytes.NewReader(payload))
 	if err != nil {
 		stopWatch()
 		streamCancel()
@@ -663,7 +673,7 @@ func attemptDaemonLease(ctx context.Context, sockPath, logPath, profileName stri
 		tr.CloseIdleConnections()
 		return leaseAttempt{lease: &DaemonLease{Log: logPath}, retry: ctx.Err() == nil, errMsg: fmt.Sprintf("ccmorph: '%s': daemon lease failed: %v", profileName, err)}
 	}
-	if resp.StatusCode == http.StatusServiceUnavailable || resp.Header.Get("X-Ccmorph-Draining") == "1" {
+	if resp.StatusCode == http.StatusServiceUnavailable || resp.Header.Get(DrainingHeader) == "1" {
 		stopWatch()
 		streamCancel()
 		resp.Body.Close()

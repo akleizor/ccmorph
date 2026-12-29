@@ -23,8 +23,13 @@ argument, with no shell, quoting, word splitting, or variable expansion.
 in at least one argument. The core uses the executable, arguments and scratch
 path to identify the process before stopping it and to protect live scratch
 files from garbage collection. Keep the manifest installed until all users
-have disconnected. On last release the core sends `SIGTERM`. Drain requests,
-stop any helpers and exit within five seconds or the core sends `SIGKILL`.
+have disconnected. On last release the core sends `SIGTERM`. Drain requests
+and exit within five seconds or the core sends `SIGKILL`. During shutdown or
+failed startup, as soon as ccmorph confirms the driver has exited, it kills
+any remaining processes in the driver's `Setsid` process group without a
+separate grace period. This applies whether the driver exits cleanly, exits
+before it becomes ready, or exits after `SIGKILL` escalation. The driver must
+wait for its helpers to flush and stop before it exits.
 
 The child receives OS, locale, proxy and certificate settings, `LC_*`,
 `XDG_*`, and variables selected by `env_prefixes`. Caller backend credentials,

@@ -2,6 +2,7 @@ package util
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -53,12 +54,12 @@ func (d SharedDaemon) WriteRecord(fields ...string) error {
 	return os.WriteFile(d.State, []byte(strings.Join(fields, " ")), 0o600)
 }
 
-// Release ends the users lock, drops any session marker, then runs last only
-// with exclusive access to the same users inode. A deleted profile's mutex
-// must not be recreated, but its old daemon can still be stopped.
-func (d *SharedDaemon) Release(endMarker, last func()) {
-	if f, err := os.OpenFile(d.MutexPath(), os.O_RDWR, 0); err == nil {
-		paths.FlockFile(int(f.Fd()), syscall.LOCK_EX)
+// ReleaseContext drops the users lock and marker even if the mutex wait fails.
+// It runs last only with exclusive access to the users inode and either the
+// mutex held or absent. A deleted profile's mutex must not be recreated.
+func (d *SharedDaemon) ReleaseContext(ctx context.Context, endMarker, last func()) {
+	f, err := paths.OpenLockedFileContext(ctx, d.MutexPath(), os.O_RDWR, syscall.LOCK_EX)
+	if err == nil {
 		defer f.Close()
 	}
 	fd := int(d.Users.Fd())
@@ -66,7 +67,7 @@ func (d *SharedDaemon) Release(endMarker, last func()) {
 	if endMarker != nil {
 		endMarker()
 	}
-	if paths.FlockFile(fd, syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+	if (err == nil || errors.Is(err, os.ErrNotExist)) && paths.FlockFile(fd, syscall.LOCK_EX|syscall.LOCK_NB) == nil {
 		last()
 	}
 	d.Users.Close()

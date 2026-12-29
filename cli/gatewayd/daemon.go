@@ -431,11 +431,11 @@ func (d *Server) listenControl() error {
 
 	api := controlAPI{d}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/health", api.handleHealth)
-	mux.HandleFunc("/lease", api.handleLease)
-	mux.HandleFunc("/sessions", api.handleSessions)
-	mux.HandleFunc("/evict", api.handleEvict)
-	mux.HandleFunc("/drain", api.handleDrain)
+	mux.HandleFunc(daemonclient.RouteHealth, api.handleHealth)
+	mux.HandleFunc(daemonclient.RouteLease, api.handleLease)
+	mux.HandleFunc(daemonclient.RouteSessions, api.handleSessions)
+	mux.HandleFunc(daemonclient.RouteEvict, api.handleEvict)
+	mux.HandleFunc(daemonclient.RouteDrain, api.handleDrain)
 
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	d.mu.Lock()

@@ -176,7 +176,18 @@ func Main(args []string, watch func(int) error) int {
 		return 2
 	}
 	if *port != 0 {
-		if err := runBridge(*port, *internal, *provider, flags.Args(), watch); err != nil {
+		if err := validateBridgeArgs(*port, *internal, flags.Args()); err != nil {
+			fmt.Fprintln(os.Stderr, "translator:", err)
+			return 1
+		}
+		key, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
+		if err != nil || len(key) == 0 {
+			fmt.Fprintln(os.Stderr, "translator: missing bridge key")
+			return 1
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
+		defer stop()
+		if err := runBridge(ctx, *port, *internal, *provider, string(key), flags.Args(), watch); err != nil {
 			fmt.Fprintln(os.Stderr, "translator:", err)
 			return 1
 		}
@@ -197,16 +208,17 @@ func Main(args []string, watch func(int) error) int {
 	return 1
 }
 
-const serverShutdownTimeout = 2 * time.Second
+// ServerShutdownTimeout bounds how long active HTTP requests have to finish on shutdown.
+const ServerShutdownTimeout = 1500 * time.Millisecond
 
 func runHTTPServer(ctx context.Context, srv *http.Server) error {
 	result := make(chan error, 1)
 	go func() { result <- srv.ListenAndServe() }()
 	select {
 	case err := <-result:
-		return errors.Join(err, shutdownHTTPServer(srv, serverShutdownTimeout))
+		return errors.Join(err, shutdownHTTPServer(srv, ServerShutdownTimeout))
 	case <-ctx.Done():
-		stopErr := shutdownHTTPServer(srv, serverShutdownTimeout)
+		stopErr := shutdownHTTPServer(srv, ServerShutdownTimeout)
 		err := <-result
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil

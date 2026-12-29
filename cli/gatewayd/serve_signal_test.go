@@ -74,7 +74,7 @@ func TestServeSignalCleansUpProviderBridgeAndDaemonState(t *testing.T) {
 		for _, sig := range signals {
 			t.Run(tgt.name+"/"+sig.String(), func(t *testing.T) {
 				t.Parallel()
-				runServeSignalCase(t, sig, tgt.send, "")
+				runServeSignalCase(t, sig, tgt.send, "", false)
 			})
 		}
 	}
@@ -84,12 +84,17 @@ func TestServeSIGTERMJoinsBridgeStartAudit20(t *testing.T) {
 	for _, mode := range []string{"never-ready", "slow-ready"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
-			runServeSignalCase(t, syscall.SIGTERM, syscall.Kill, mode)
+			runServeSignalCase(t, syscall.SIGTERM, syscall.Kill, mode, false)
 		})
 	}
 }
 
-func runServeSignalCase(t *testing.T, sig syscall.Signal, send func(int, syscall.Signal) error, startupMode string) {
+func TestServeSecondSIGTERMKeepsCleaningUpAudit21(t *testing.T) {
+	t.Parallel()
+	runServeSignalCase(t, syscall.SIGTERM, syscall.Kill, "never-ready", true)
+}
+
+func runServeSignalCase(t *testing.T, sig syscall.Signal, send func(int, syscall.Signal) error, startupMode string, repeat bool) {
 	t.Helper()
 	state, err := os.MkdirTemp("", "servesig")
 	if err != nil {
@@ -261,7 +266,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 	if err := send(cmd.Process.Pid, sig); err != nil {
 		t.Fatalf("send %v to serve: %v", sig, err)
 	}
-	if startupMode == "slow-ready" {
+	if startupMode == "slow-ready" || repeat {
 		waitServeSignalCondition(t, ctx, func() bool {
 			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 			if err != nil {
@@ -270,6 +275,20 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 			_ = conn.Close()
 			return false
 		}, "gateway to stop listening", &stderr)
+	}
+	if repeat {
+		timer := time.NewTimer(250 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case err := <-done:
+			t.Fatalf("serve exited before the second SIGTERM: %v (stderr=%s)", err, stderr.String())
+		case <-timer.C:
+		}
+		if err := send(cmd.Process.Pid, sig); err != nil {
+			t.Fatalf("send second %v to serve: %v", sig, err)
+		}
+	}
+	if startupMode == "slow-ready" {
 		if err := os.WriteFile(pidFile+".ready", nil, 0o600); err != nil {
 			t.Fatal(err)
 		}

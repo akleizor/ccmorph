@@ -1,12 +1,16 @@
 package translator
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -180,7 +184,7 @@ func TestStopBridgeProcessStopsProcessGroup(t *testing.T) {
 				if err != nil {
 					t.Fatalf("group never reported ready: %v", err)
 				}
-			case <-time.After(bridgeStopGrace):
+			case <-time.After(BridgeStopGrace):
 				t.Fatal("group never reported ready")
 			}
 			died := make(chan struct{})
@@ -205,9 +209,120 @@ func TestStopBridgeProcessStopsProcessGroup(t *testing.T) {
 				if err != nil {
 					t.Fatalf("read group liveness pipe: %v", err)
 				}
-			case <-time.After(2 * bridgeStopGrace):
+			case <-time.After(2 * BridgeStopGrace):
 				t.Fatal("a process in the bridge group outlived stopBridgeProcess")
 			}
 		})
+	}
+}
+
+func TestBridgeShutdownWithActiveStream(t *testing.T) {
+	const shutdownLimit = 3 * time.Second
+	const event = "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+	ready := filepath.Join(t.TempDir(), "provider-ready")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			// Don't publish the bridge until the child has installed SIGTERM ignore.
+			if _, err := os.Stat(ready); err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			io.WriteString(w, `{"data":[{"id":"claude-test"}]}`)
+		case "/v1/messages":
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, event)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().(*net.TCPAddr)
+	listener.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	started := make(chan int, 1)
+	done := make(chan struct{})
+	var bridgeErr error
+	go func() {
+		defer close(done)
+		args := []string{"/bin/sh", "-c", `trap '' TERM; : > "$1"; exec sleep 30`, "provider", ready}
+		bridgeErr = runBridge(ctx, addr.Port, upstream.Listener.Addr().(*net.TCPAddr).Port, "anthropic", "test-key", args, func(pid int) error {
+			started <- pid
+			return nil
+		})
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(shutdownLimit):
+			select {
+			case pid := <-started:
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			default:
+			}
+			t.Error("bridge did not stop during test cleanup")
+		}
+	}()
+
+	// Bound startup and the stream read independently of the shutdown assertion.
+	startCtx, cancelStart := context.WithTimeout(t.Context(), 2*shutdownLimit)
+	defer cancelStart()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	var dialer net.Dialer
+	for {
+		conn, err := dialer.DialContext(startCtx, "tcp4", addr.String())
+		if err == nil {
+			conn.Close()
+			break
+		}
+		select {
+		case <-done:
+			t.Fatalf("bridge exited before listening: %v", bridgeErr)
+		case <-startCtx.Done():
+			t.Fatalf("bridge did not start listening: %v", err)
+		case <-ticker.C:
+		}
+	}
+	requestCtx, cancelRequest := context.WithTimeout(t.Context(), 2*shutdownLimit)
+	defer cancelRequest()
+	url := "http://" + addr.String() + "/v1/messages"
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, url, strings.NewReader(`{"model":"claude-test","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Api-Key", "test-key")
+	resp, err := upstream.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	buf := make([]byte, len(event))
+	if _, err := io.ReadFull(resp.Body, buf); err != nil || resp.StatusCode != http.StatusOK || string(buf) != event {
+		t.Fatalf("expected active SSE stream, got HTTP %d, %q, %v", resp.StatusCode, buf, err)
+	}
+
+	// Sequential waits would take at least 3.5s even with the reduced budgets.
+	deadline := time.NewTimer(shutdownLimit)
+	defer deadline.Stop()
+	cancel()
+	select {
+	case <-done:
+		if !errors.Is(bridgeErr, context.DeadlineExceeded) {
+			t.Errorf("expected shutdown to time out on the active stream, got %v", bridgeErr)
+		}
+		if err := syscall.Kill(<-started, 0); !errors.Is(err, syscall.ESRCH) {
+			t.Errorf("TERM-ignoring provider was not reaped: signal 0 returned %v", err)
+		}
+	case <-deadline.C:
+		t.Fatalf("bridge did not stop within %v of cancellation", shutdownLimit)
 	}
 }

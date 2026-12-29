@@ -390,7 +390,7 @@ func groupPrimitive(id *ast.Ident, info *types.Info) string {
 		return "FindProcess"
 	}
 	switch name := guardMember(id, info, "syscall"); name {
-	case "Kill", "Setpgid", "Syscall", "RawSyscall", "Syscall6", "RawSyscall6":
+	case "Kill", "Setpgid", "Setsid", "Syscall", "RawSyscall", "Syscall6", "RawSyscall6":
 		return name
 	}
 	return ""
@@ -400,7 +400,12 @@ func groupPrimitive(id *ast.Ident, info *types.Info) string {
 // Require direct calls so a function value cannot hide its arguments.
 func scanBoundedCmd(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 	values := collectGuardValues(files, pkg, info)
-	killTrap, hasKillTrap := syscallTrap(pkg, "SYS_KILL")
+	groupTraps := map[int64]bool{}
+	for _, name := range []string{"SYS_KILL", "SYS_SETSID", "SYS_SETPGID"} {
+		if trap, ok := syscallTrap(pkg, name); ok {
+			groupTraps[trap] = true
+		}
+	}
 	isFalse := func(e ast.Expr) bool {
 		return values.matches(e, true, func(e ast.Expr, _ func(ast.Expr) bool) bool {
 			v := info.Types[e].Value
@@ -457,7 +462,11 @@ func scanBoundedCmd(fset *token.FileSet, files []*ast.File, pkg *types.Package, 
 			}
 		case *ast.Ident:
 			if name := groupPrimitive(n, info); name != "" && !directCallOperand(n, stack) {
-				report(n.Pos())
+				if name == "Setsid" {
+					setup(name, n.Pos())
+				} else {
+					report(n.Pos())
+				}
 			}
 		case *ast.CallExpr:
 			name := groupPrimitive(guardIdent(n.Fun), info)
@@ -468,13 +477,13 @@ func scanBoundedCmd(fset *token.FileSet, files []*ast.File, pkg *types.Package, 
 					!validatedProcessTarget(processGuardOwner(path, stack, info), name, n, info) {
 					report(n.Pos())
 				}
-			case "Setpgid":
-				setup("Setpgid", n.Pos())
+			case "Setpgid", "Setsid":
+				setup(name, n.Pos())
 			case "Syscall", "RawSyscall", "Syscall6", "RawSyscall6":
 				trap := info.Types[n.Args[0]].Value
 				if trap == nil {
 					report(n.Pos())
-				} else if v, ok := constant.Int64Val(trap); hasKillTrap && ok && v == killTrap {
+				} else if v, ok := constant.Int64Val(trap); ok && groupTraps[v] {
 					report(n.Pos())
 				}
 			}
@@ -610,7 +619,25 @@ func commandFlow(node ast.Node, visit func(ast.Node) bool) {
 	})
 }
 
-func commandExits(stmt ast.Stmt) bool {
+func hardExitCall(call *ast.CallExpr, info *types.Info) bool {
+	fn, ok := typedCallObject(call.Fun, info).(*types.Func)
+	if !ok || fn.Pkg() == nil {
+		return false
+	}
+	switch fn.Pkg().Path() {
+	case "os":
+		return fn.Name() == "Exit"
+	case "log":
+		switch fn.Name() {
+		case "Fatal", "Fatalf", "Fatalln":
+			recv := fn.Signature().Recv()
+			return recv == nil || guardPointerTo(recv.Type(), "log", "Logger")
+		}
+	}
+	return false
+}
+
+func commandExits(stmt ast.Stmt, info *types.Info) bool {
 	exits := false
 	commandFlow(stmt, func(n ast.Node) bool {
 		switch n := n.(type) {
@@ -618,10 +645,34 @@ func commandExits(stmt ast.Stmt) bool {
 			exits = true
 		case *ast.BranchStmt:
 			exits = n.Tok != token.FALLTHROUGH
+		case *ast.CallExpr:
+			exits = hardExitCall(n, info) || typedCallObject(n.Fun, info) == types.Universe.Lookup("panic") ||
+				guardMember(guardIdent(n.Fun), info, "runtime") == "Goexit"
 		}
 		return !exits
 	})
 	return exits
+}
+
+// A hard exit can skip a deferred drain even when the defer dominates Start.
+func hardExitAfter(body *ast.BlockStmt, run *ast.CallExpr, info *types.Info) bool {
+	after := run.End()
+	found := false
+	commandFlow(body, func(n ast.Node) bool {
+		if found || n.End() < after {
+			return false
+		}
+		if branch, ok := n.(*ast.IfStmt); ok && run.Pos() >= branch.Body.Pos() && run.End() <= branch.Body.End() {
+			// The else arm cannot execute on the path that ran the command.
+			found = hardExitAfter(branch.Body, run, info)
+			return false
+		}
+		if call, ok := n.(*ast.CallExpr); ok && hardExitCall(call, info) {
+			found = true
+		}
+		return !found
+	})
+	return found
 }
 
 // startFailure recognizes the error check for Start, not Run: a nonzero
@@ -651,11 +702,12 @@ func (s *commandGuardScope) startFailure(stmt *ast.IfStmt, start *ast.CallExpr, 
 
 type groupDrainProof struct {
 	*commandGuardScope
-	target ast.Expr
-	param  *types.Var
-	decls  map[types.Object]commandGuardCall
-	seen   map[*types.Var]bool
-	owner  ast.Node
+	target   ast.Expr
+	param    *types.Var
+	decls    map[types.Object]commandGuardCall
+	seen     map[*types.Var]bool
+	owner    ast.Node
+	hardExit bool
 }
 
 func (p groupDrainProof) pid(e ast.Expr) bool {
@@ -726,7 +778,7 @@ func (p groupDrainProof) cleanupStmt(stmt ast.Stmt) bool {
 			}
 		}
 	case *ast.DeferStmt:
-		return p.cleanup(stmt.Call)
+		return !p.hardExit && p.cleanup(stmt.Call)
 	case *ast.IfStmt:
 		if stmt.Init != nil || stmt.Else != nil {
 			return false
@@ -776,7 +828,7 @@ func (p groupDrainProof) block(stmts []ast.Stmt, supervisor, loop, tail bool) bo
 				}
 			}
 		}
-		if commandExits(stmt) {
+		if commandExits(stmt, p.info) {
 			return false
 		}
 	}
@@ -788,7 +840,7 @@ func (s *commandGuardScope) drains(owner ast.Node, target ast.Expr, param *types
 	if body == nil {
 		return false
 	}
-	p := groupDrainProof{s, target, param, decls, seen, owner}
+	p := groupDrainProof{commandGuardScope: s, target: target, param: param, decls: decls, seen: seen, owner: owner}
 	found := false
 	for _, site := range s.calls[owner] {
 		call := site.call
@@ -825,7 +877,7 @@ func (s *commandGuardScope) drains(owner ast.Node, target ast.Expr, param *types
 				}
 			}
 		}
-		if commandExits(stmt) {
+		if commandExits(stmt, p.info) {
 			return false
 		}
 	}
@@ -833,6 +885,7 @@ func (s *commandGuardScope) drains(owner ast.Node, target ast.Expr, param *types
 }
 
 func (p groupDrainProof) afterExecution(body *ast.BlockStmt, run *ast.CallExpr, method string) bool {
+	p.hardExit = hardExitAfter(body, run, p.info)
 	proved := false
 	ast.PreorderStack(body, nil, func(n ast.Node, stack []ast.Node) bool {
 		if n != run {
@@ -865,7 +918,7 @@ func (p groupDrainProof) afterExecution(body *ast.BlockStmt, run *ast.CallExpr, 
 					if _, ok := before.(*ast.LabeledStmt); ok {
 						break // A jump could skip the preceding defer.
 					}
-					if d, ok := before.(*ast.DeferStmt); ok && p.cleanup(d.Call) {
+					if d, ok := before.(*ast.DeferStmt); ok && p.cleanupStmt(d) {
 						proved = true
 						return false
 					}
@@ -877,7 +930,7 @@ func (p groupDrainProof) afterExecution(body *ast.BlockStmt, run *ast.CallExpr, 
 					}
 				}
 				if branch, ok := stmt.(*ast.IfStmt); !ok || method != "Start" || !p.startFailure(branch, run, nil) {
-					if commandExits(stmt) {
+					if commandExits(stmt, p.info) {
 						return false
 					}
 				}
@@ -983,7 +1036,7 @@ func (p groupDrainProof) acpHandoff(body *ast.BlockStmt, start *ast.CallExpr) bo
 				reaps = true
 				break
 			}
-			if commandExits(stmt) {
+			if commandExits(stmt, p.info) {
 				break
 			}
 		}
@@ -1026,7 +1079,7 @@ func (p groupDrainProof) acpHandoff(body *ast.BlockStmt, start *ast.CallExpr) bo
 				client = guardVar(stmt.Lhs[0], p.info)
 			}
 		case *ast.IfStmt:
-			if stmt.End() < start.Pos() || p.startFailure(stmt, start, nil) || !commandExits(stmt) {
+			if stmt.End() < start.Pos() || p.startFailure(stmt, start, nil) || !commandExits(stmt, p.info) {
 				continue
 			}
 			if client == nil || stmt.Else != nil || len(stmt.Body.List) != 2 {
@@ -1048,7 +1101,7 @@ func (p groupDrainProof) acpHandoff(body *ast.BlockStmt, start *ast.CallExpr) bo
 				return client != nil && len(stmt.Results) == 2 && guardVar(stmt.Results[0], p.info) == client && p.info.Types[ast.Unparen(stmt.Results[1])].IsNil()
 			}
 		default:
-			if stmt.Pos() > start.End() && commandExits(stmt) {
+			if stmt.Pos() > start.End() && commandExits(stmt, p.info) {
 				return false
 			}
 		}
@@ -1254,57 +1307,101 @@ func leaseRequestRole(field *types.Var) bool {
 	return field == obj
 }
 
-func scanLeaseRoles(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
-	if pkg.Path() == leaseClientPath {
-		return nil
+func scanLeaseRoles(pkgs []typedBuildPkg) []string {
+	type roleExpr struct {
+		expr  ast.Expr
+		scope *commandGuardScope
 	}
-	var findings []string
-	check := func(e ast.Expr) {
-		if value := info.Types[ast.Unparen(e)].Value; value == nil || value.Kind() != constant.String {
-			return
-		}
-		switch guardMember(guardIdent(e), info, leaseClientPath) {
-		case "RoleSession", "RoleSubagent":
-			return
-		}
-		findings = append(findings, fmt.Sprintf("%s: use daemonclient.RoleSession or daemonclient.RoleSubagent", fset.PositionFor(e.Pos(), false)))
-	}
-	for _, file := range files {
-		ast.Inspect(file, func(n ast.Node) bool {
-			switch n := n.(type) {
-			case *ast.CallExpr:
-				if i := leaseRoleParam(n, info); i >= 0 && i < len(n.Args) {
-					check(n.Args[i])
-				}
-			case *ast.CompositeLit:
-				visitStructLiteral(n, info, func(field *types.Var, e ast.Expr) {
-					if leaseRequestRole(field) {
-						check(e)
+	args := map[*types.Var][]roleExpr{}
+	var sinks []roleExpr
+	for _, pkg := range pkgs {
+		scope := &commandGuardScope{typedBuildPkg: pkg, values: collectGuardValues(pkg.files, pkg.pkg, pkg.info)}
+		for _, file := range pkg.files {
+			check := func(e ast.Expr) { sinks = append(sinks, roleExpr{e, scope}) }
+			for n := range ast.Preorder(file) {
+				switch n := n.(type) {
+				case *ast.CallExpr:
+					site := commandGuardCall{call: n, callee: typedCallObject(n.Fun, pkg.info), scope: scope}
+					for i, arg := range n.Args {
+						if param := commandGuardParam(site, i); param != nil {
+							args[param] = append(args[param], roleExpr{arg, scope})
+						}
 					}
-				})
-			case *ast.AssignStmt:
-				if len(n.Lhs) == len(n.Rhs) {
-					for i, lhs := range n.Lhs {
-						if leaseRequestRole(guardVar(lhs, info)) {
-							check(n.Rhs[i])
+					if i := leaseRoleParam(n, pkg.info); pkg.pkg.Path() != leaseClientPath && i >= 0 && i < len(n.Args) {
+						check(n.Args[i])
+					}
+				case *ast.CompositeLit:
+					if pkg.pkg.Path() != leaseClientPath {
+						visitStructLiteral(n, pkg.info, func(field *types.Var, e ast.Expr) {
+							if leaseRequestRole(field) {
+								check(e)
+							}
+						})
+					}
+				case *ast.AssignStmt:
+					if pkg.pkg.Path() != leaseClientPath && len(n.Lhs) == len(n.Rhs) {
+						for i, lhs := range n.Lhs {
+							if leaseRequestRole(guardVar(lhs, pkg.info)) {
+								check(n.Rhs[i])
+							}
 						}
 					}
 				}
 			}
-			return true
+		}
+	}
+	var findings []string
+	// A role expression has the same possible sources regardless of which
+	// sink led here. Visit each once, including recursive helper call sites.
+	seen := map[ast.Expr]bool{}
+	var trace func(roleExpr)
+	trace = func(site roleExpr) {
+		if seen[site.expr] {
+			return
+		}
+		seen[site.expr] = true
+		s := site.scope
+		bad := false
+		s.values.matches(site.expr, false, func(e ast.Expr, _ func(ast.Expr) bool) bool {
+			if e == nil {
+				return false
+			}
+			if value := s.info.Types[e].Value; value != nil && value.Kind() == constant.String {
+				name := guardMember(guardIdent(e), s.info, leaseClientPath)
+				bad = bad || name != "RoleSession" && name != "RoleSubagent"
+			}
+			for _, arg := range args[guardVar(e, s.info)] {
+				trace(arg)
+			}
+			return false // Walk all writes, even after finding a bad one.
 		})
+		if bad {
+			findings = append(findings, fmt.Sprintf("%s: use daemonclient.RoleSession or daemonclient.RoleSubagent", s.fset.PositionFor(site.expr.Pos(), false)))
+		}
+	}
+	for _, sink := range sinks {
+		trace(sink)
 	}
 	return findings
 }
 
 func TestLeaseRoleUsesNamedConstants(t *testing.T) {
 	t.Parallel()
-	walkTypedPackages(t, scanLeaseRoles)
+	builds, err := loadTypedBuilds(repoRoot(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range builds {
+		for _, finding := range scanLeaseRoles(b.pkgs) {
+			t.Errorf("%s/%s: %s", b.targetOS, b.arch, finding)
+		}
+	}
 }
 
 func TestLeaseRoleUsesNamedConstantsFixture(t *testing.T) {
 	t.Parallel()
 	imp := processFixtureImporter(t).(guardBuildImporter)
+	var pkgs []typedBuildPkg
 	for _, stub := range []struct{ pkg, source string }{
 		{leaseClientPath, `package daemonclient
 const RoleSession = "session"
@@ -1314,16 +1411,22 @@ func AcquireDaemonLease(profile, role string)
 func AcquireDaemonLeaseContext(ctx any, profile, role string)
 `},
 		{authCommandPath, `package gatewayd
+import d "` + leaseClientPath + `"
+func Wrap(r string) { forward(r) }
+func forward(r string) { _ = d.LeaseRequest{Role: r}; Wrap(r) }
 type Server struct{}
 func (*Server) AcquireProfile(ctx any, profile, model, role string, pid int)
 `},
 	} {
 		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, "stub.go", stub.source, parser.SkipObjectResolution)
+		f, err := parser.ParseFile(fset, stub.pkg+"/stub.go", stub.source, parser.SkipObjectResolution)
 		if err != nil {
 			t.Fatal(err)
 		}
-		imp.checked[stub.pkg], _ = guardTypeCheck(t, fset, types.Config{Importer: imp}, stub.pkg, []*ast.File{f})
+		files := []*ast.File{f}
+		pkg, info := guardTypeCheck(t, fset, types.Config{Importer: imp}, stub.pkg, files)
+		imp.checked[stub.pkg] = pkg
+		pkgs = append(pkgs, typedBuildPkg{fset, files, pkg, info})
 	}
 	const fixture = `package fixture
 import (d "` + leaseClientPath + `"; g "` + authCommandPath + `")
@@ -1344,13 +1447,29 @@ func roles(s *g.Server, request *d.LeaseRequest, dynamic string) {
  request.Role = d.RoleSubagent
  s.AcquireProfile(nil, "profile", "model", dynamic, 0)
  _ = struct{ Role string }{Role: "same field name"}
+ role := "session"
+ d.AcquireDaemonLease("p", role)
+ wrap("subagent")
+ named := d.RoleSession
+ d.AcquireDaemonLease("p", named)
+ wrap(d.RoleSubagent)
+ g.Wrap("session")
+ g.Wrap(d.RoleSession)
 }
+func wrap(r string) { d.AcquireDaemonLease("p", r) }
 `
-	got := typedGuardFixture(t, fstest.MapFS{"pkg/lease.go": {Data: []byte(fixture)}}, imp, scanLeaseRoles)
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "pkg/lease.go", fixture, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []*ast.File{f}
+	pkg, info := guardTypeCheck(t, fset, types.Config{Importer: imp}, "example.com/fixture", files)
+	got := scanLeaseRoles(append(pkgs, typedBuildPkg{fset, files, pkg, info}))
 	for i, finding := range got {
 		got[i] = strings.SplitN(finding, ":", 3)[1]
 	}
-	want := []string{"5", "6", "7", "8", "9", "10", "11"}
+	want := []string{"26", "5", "6", "7", "8", "9", "10", "11", "21", "22"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("fixture finding lines = %v, want %v", got, want)
 	}
@@ -1425,8 +1544,12 @@ func detached() {
 }
 func assignSession(a *s.SysProcAttr) { a.Setsid = true }
 func pointerSession(a *s.SysProcAttr) { p := &(a.Setsid); *p = true }
+func setSession() { s.Setsid() }
+var setSessionAlias = s.Setsid
+func rawSetGroup() { s.RawSyscall(s.SYS_SETPGID, 0, 0, 0) }
+func rawSetSession() { s.RawSyscall(s.SYS_SETSID, 0, 0, 0) }
 `
-	assertGuardFixture(t, "pkg/bounded.go", fixture, scanBoundedCmd, 3, 4, 5, 8, 11, 15, 18, 20, 21, 22, 23, 25, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 43, 46, 47)
+	assertGuardFixture(t, "pkg/bounded.go", fixture, scanBoundedCmd, 3, 4, 5, 8, 11, 15, 18, 20, 21, 22, 23, 25, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 43, 46, 47, 48, 49, 50, 51)
 	assertGuardFixture(t, "util/proc/bounded.go", fixture, scanBoundedCmd)
 
 	const canonical = `package fixture
@@ -1478,7 +1601,7 @@ func Inject(ctx context.Context, build func(context.Context, string, ...string) 
 	gatewayPkg, gatewayInfo := guardTypeCheck(t, fset, types.Config{Importer: imp}, authCommandPath, gateway)
 	imp.checked[authCommandPath] = gatewayPkg
 	caller := []*ast.File{parse("cli/fake.go", `package cli
-import ("context"; "os/exec"; p "`+guardProcPath+`"; g "`+authCommandPath+`")
+import ("context"; "log"; "os"; "os/exec"; "runtime"; p "`+guardProcPath+`"; g "`+authCommandPath+`")
 func missing(ctx context.Context) { _, _ = p.BoundedCmd(ctx, "x").Output() }
 func direct(ctx context.Context) {
  cmd := p.BoundedCmd(ctx, "x")
@@ -1524,6 +1647,45 @@ func guardedDefer(ctx context.Context) {
  defer func() { if false { p.DrainGroup(cmd.Process.Pid, 0) } }()
  _ = cmd.Run()
 }
+func exitAfterRun(ctx context.Context) {
+ cmd := p.BoundedCmd(ctx, "x")
+ if err := cmd.Run(); err != nil { os.Exit(1) }
+ p.DrainGroup(cmd.Process.Pid, 0)
+}
+func panicAfterRun(ctx context.Context) {
+ cmd := p.BoundedCmd(ctx, "x")
+ if err := cmd.Run(); err != nil { panic(err) }
+ p.DrainGroup(cmd.Process.Pid, 0)
+}
+func panicWithDefer(ctx context.Context) {
+ cmd := p.BoundedCmd(ctx, "x")
+ defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
+ if err := cmd.Run(); err != nil { panic(err) }
+}
+func exitWithDefer(ctx context.Context) {
+ cmd := p.BoundedCmd(ctx, "x")
+ defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
+ if err := cmd.Run(); err != nil { os.Exit(1) }
+}
+func goexitAfterRun(ctx context.Context) {
+ cmd := p.BoundedCmd(ctx, "x")
+ _ = cmd.Run()
+ runtime.Goexit()
+ p.DrainGroup(cmd.Process.Pid, 0)
+}
+func fatalWithDefer(ctx context.Context, l *log.Logger) {
+ cmd := p.BoundedCmd(ctx, "x")
+ defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
+ _ = cmd.Run()
+ (*log.Logger).Fatalf(l, "failed")
+}
+func lateDeferBeforeExit(ctx context.Context) error {
+ cmd := p.BoundedCmd(ctx, "x")
+ if err := cmd.Start(); err != nil { return err }
+ defer p.DrainGroup(cmd.Process.Pid, 0)
+ log.Fatalln("failed")
+ return cmd.Wait()
+}
 `)}
 	caller = append(caller, parse("adapter/adapter.go", `package cli
 import ("os/exec"; "syscall")
@@ -1538,7 +1700,7 @@ var runCommandContext = func(cmd *exec.Cmd) {
 		pos, _, _ := strings.Cut(finding, ": ")
 		got[i] = pos[:strings.LastIndexByte(pos, ':')]
 	}
-	want := []string{"cli/gatewayd/fake.go:8", "cli/fake.go:3", "cli/fake.go:11", "cli/fake.go:21", "cli/fake.go:27", "cli/fake.go:33", "cli/fake.go:44", "adapter/adapter.go:5", "cli/fake.go:25"}
+	want := []string{"cli/gatewayd/fake.go:8", "cli/fake.go:3", "cli/fake.go:11", "cli/fake.go:21", "cli/fake.go:27", "cli/fake.go:33", "cli/fake.go:44", "cli/fake.go:49", "cli/fake.go:54", "cli/fake.go:64", "cli/fake.go:69", "cli/fake.go:75", "cli/fake.go:81", "adapter/adapter.go:5", "cli/fake.go:25"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("fixture findings = %v, want %v", got, want)
 	}
