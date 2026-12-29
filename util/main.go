@@ -1,5 +1,5 @@
 // Package util holds the small shared runtime helpers behind `ccmorph-core util <verb>`,
-// process tables, daemon locks, transcript tail reads, and native HTTP probes.
+// process tables, daemon locks, and transcript tail reads.
 package util
 
 import (

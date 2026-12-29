@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -11,8 +10,11 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/netroute"
 )
 
 func TestNativeReq(t *testing.T) {
@@ -86,13 +88,13 @@ func TestNativeReqTunnelAndRedaction(t *testing.T) {
 	}))
 	defer target.Close()
 
-	refuse := false
+	var refuse atomic.Bool
 	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect {
 			_, _ = io.WriteString(w, "direct-proxy")
 			return
 		}
-		if refuse {
+		if refuse.Load() {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -122,13 +124,12 @@ func TestNativeReqTunnelAndRedaction(t *testing.T) {
 	}
 	proxyURL.User = url.UserPassword("puser", "ppass")
 
-	// Direct proxy transport (Tunnel: false) against non-loopback-exempted explicit Via.
-	// Use a real HTTP target address on 127.0.0.1 with Tunnel: true via connectDialer directly.
+	// Pass a resolved route directly: route selection exempts the loopback target.
 	targetAddr := strings.TrimPrefix(target.URL, "http://")
-	dial := connectDialer(proxyURL, 2*time.Second)
+	dial := (NativeReq{Tunnel: true, Connect: 2 * time.Second}).transport(proxyURL, &atomic.Bool{}).DialContext
 	c, err := dial(context.Background(), "tcp", targetAddr)
 	if err != nil {
-		t.Fatalf("connectDialer ok: %v", err)
+		t.Fatalf("CONNECT dial: %v", err)
 	}
 	_, _ = fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", targetAddr)
 	raw, _ := io.ReadAll(c)
@@ -137,28 +138,17 @@ func TestNativeReqTunnelAndRedaction(t *testing.T) {
 		t.Fatalf("tunneled body = %q", string(raw))
 	}
 
-	// Refused CONNECT yields *tunnelRefused implementing TunnelRefused().
-	refuse = true
+	refuse.Store(true)
 	if _, err := dial(context.Background(), "tcp", targetAddr); err == nil {
 		t.Fatal("expected tunnel refusal")
 	} else {
-		var tr *tunnelRefused
-		if !errors.As(err, &tr) || !tr.TunnelRefused() || !strings.Contains(tr.Error(), "403") {
+		var tr *netroute.ConnectError
+		if !errors.As(err, &tr) || !tr.TunnelRefused() || tr.StatusCode != http.StatusForbidden {
 			t.Fatalf("unexpected tunnel error: %v", err)
 		}
 		if rerr := redactURLError(err, proxyURL, true); !errors.As(rerr, &tr) {
-			t.Fatalf("redactURLError dropped tunnelRefused: %v", rerr)
+			t.Fatalf("redactURLError dropped ConnectError: %v", rerr)
 		}
-	}
-
-	// bufferedConn reads buffered bytes first.
-	p1, p2 := net.Pipe()
-	defer p1.Close()
-	defer p2.Close()
-	bc := &bufferedConn{Conn: p1, r: bufio.NewReader(strings.NewReader("abc"))}
-	buf := make([]byte, 3)
-	if n, err := bc.Read(buf); err != nil || string(buf[:n]) != "abc" {
-		t.Fatalf("bufferedConn = %q %v", string(buf[:n]), err)
 	}
 
 	// redactURLError strips credentials and preserves ViaProxy/Unwrap.

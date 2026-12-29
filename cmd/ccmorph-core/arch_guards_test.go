@@ -1974,16 +1974,61 @@ type typedBuild struct {
 }
 
 var (
-	typedBuildsOnce sync.Once
-	typedBuildsData []typedBuild
-	typedBuildsErr  error
+	typedBuildPlatforms = []string{"darwin/arm64", "darwin/amd64", "linux/arm64", "linux/amd64", "freebsd/arm64"}
+	typedBuildsOnce     sync.Once
+	typedBuildsData     []typedBuild
+	typedBuildsErr      error
 )
+
+func parseMakefilePlatforms(src string) ([]string, error) {
+	for line := range strings.Lines(src) {
+		line, _, _ = strings.Cut(line, "#")
+		name, value, ok := strings.Cut(line, ":=")
+		if ok && strings.TrimSpace(name) == "PLATFORMS" {
+			platforms := strings.Fields(value)
+			if len(platforms) == 0 {
+				return nil, fmt.Errorf("Makefile: PLATFORMS is empty")
+			}
+			return platforms, nil
+		}
+	}
+	return nil, fmt.Errorf("Makefile: missing PLATFORMS := assignment")
+}
+
+func TestTypedBuildMatrixCoversReleasePlatforms(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join(repoRoot(t), "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	platforms, err := parseMakefilePlatforms(string(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, platform := range platforms {
+		if !slices.Contains(typedBuildPlatforms, platform) {
+			t.Errorf("Makefile release platform %q is missing from typedBuildPlatforms", platform)
+		}
+	}
+}
+
+func TestTypedBuildMatrixRejectsMissingPlatforms(t *testing.T) {
+	for _, tc := range []struct{ name, src string }{
+		{"missing assignment", "# PLATFORMS := darwin/arm64\n"},
+		{"empty assignment", "PLATFORMS := # no platforms\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := parseMakefilePlatforms(tc.src); err == nil {
+				t.Fatalf("parseMakefilePlatforms(%q) = %v, want an error", tc.src, got)
+			}
+		})
+	}
+}
 
 func loadTypedBuilds(root string) ([]typedBuild, error) {
 	typedBuildsOnce.Do(func() {
-		platforms := []string{"darwin/arm64", "linux/arm64", "linux/amd64", "freebsd/arm64"}
+		platforms := typedBuildPlatforms
 		if runtime.GOOS != "darwin" && runtime.GOOS != "linux" && runtime.GOOS != "freebsd" {
-			platforms = append(platforms, runtime.GOOS+"/"+runtime.GOARCH)
+			platforms = append(slices.Clone(platforms), runtime.GOOS+"/"+runtime.GOARCH)
 		}
 		for _, platform := range platforms {
 			targetOS, arch, _ := strings.Cut(platform, "/")

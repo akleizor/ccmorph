@@ -151,12 +151,12 @@ older release spells, kept empty by the installer.
 | `cli/version.go` | The version (`cli.Version`), the one place it is written. |
 | `cli/` | The command: dispatch, help, every verb, doctor, profile-aware menus (`menus.go`) and the launch (profile and model resolution, bridge and adapter, settings projection, the claude child, the relay loop). |
 | `cli/gatewayd/` | Single gateway daemon lifecycle (`ccmorph serve` / auto-daemon), Unix-socket `/lease` & `/drain` control plane, and `/p/<profile>/...` reverse proxy. |
-| `cli/store/` | Profile and config store persistence, symlinked shared-harness setup and migration, live locks, history merge, keychain and key approval. |
+| `cli/store/` | Profile and config store persistence, symlinked shared-harness setup and migration, live locks, history merge, keychain and key approval, and native HTTP client (`nativehttp.go`). |
 | `cli/ui/` | Terminal menus, input, display layout, and TTY handling (the Go standard library plus leaf packages such as `util/proc`). |
 | `cli/install/` | Installer and uninstaller: artifact placement, dependency checks, and preservation of user state. |
 | `cli/ops/` | CLI launch and verb helpers: adapter process start, model listing and interactive picker, doctor diagnostics, session transcript and hop helpers. |
 | `profile/` | Reading and validating a profile's conf, and the environment-name lists (`envkeys.go`). |
-| `util/` | Shared runtime helpers imported across layers: `util` subcommand dispatch, bounded `ps` reader (`psOutput`), native HTTP client, transcript/stale-GC utilities, and sign-in file manifest. |
+| `util/` | Shared runtime helpers imported across layers: `util` subcommand dispatch, bounded `ps` reader (`psOutput`), transcript/stale-GC utilities, and sign-in file manifest. |
 | `util/paths`, `util/modelid`, `util/modelsdev`, `util/proc`, `util/argparse`, `util/wire`, `util/budget` | Leaf packages: file layout and live locks; model-id spellings and `[1m]` window marker; bundled models.dev catalogue; process liveness probing (`Probe`), shared termination signals (`TermSignals`), process-group teardown (`StopGroup`/`DrainGroup`/`WaitGroupGone`), and bounded process-group commands (`BoundedCmd`/`IsolateCmd`/`IsolateGracefulCmd`/`Run*`); argv parsing; shared wire helpers; guarded ticket budgets. See [ADR 0001](adr/0001-leaf-packages-own-shared-rules.md). |
 | `util/agymodel`, `util/bridge`, `util/daemonclient` | Narrow shared helper packages above leaves: Antigravity catalogue/effort rules; managed provider bridge lifecycle and binary identity; single-daemon Unix-socket client and lease wire types. |
 

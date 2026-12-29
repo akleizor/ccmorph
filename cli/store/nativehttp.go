@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -34,74 +33,6 @@ func EnvGetenv(strip []string) func(string) string {
 		return os.Getenv(k)
 	}
 }
-
-// tunnelRefused is a forward proxy's non-200 answer to CONNECT: the proxy
-// spoke, never the destination, so a strict verdict stays unconfirmed.
-type tunnelRefused struct{ code int }
-
-func (e *tunnelRefused) Error() string       { return fmt.Sprintf("proxy CONNECT refused: HTTP %d", e.code) }
-func (e *tunnelRefused) TunnelRefused() bool { return true }
-
-// connectDialer returns a DialContext that always tunnels through proxyURL with
-// CONNECT, even for plain HTTP targets, so a forward proxy's own reply can
-// never pass for the destination's. The CONNECT exchange shares the connect
-// timeout with the dial.
-func connectDialer(proxyURL *url.URL, connect time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		ctx, cancel := context.WithTimeout(ctx, connect)
-		defer cancel()
-		d := &net.Dialer{KeepAlive: 30 * time.Second}
-		var conn net.Conn
-		var err error
-		if proxyURL.Scheme == "https" {
-			cfg := &tls.Config{ServerName: proxyURL.Hostname()}
-			if extra := netroute.ExtraCAs(); extra != nil {
-				cfg = extra.Clone()
-				cfg.ServerName = proxyURL.Hostname()
-			}
-			conn, err = (&tls.Dialer{NetDialer: d, Config: cfg}).DialContext(ctx, "tcp", proxyURL.Host)
-		} else {
-			conn, err = d.DialContext(ctx, "tcp", proxyURL.Host)
-		}
-		if err != nil {
-			return nil, err
-		}
-		stop := context.AfterFunc(ctx, func() { conn.Close() })
-		defer stop()
-		req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: addr}, Host: addr, Header: http.Header{}}
-		if proxyURL.User != nil {
-			pass, _ := proxyURL.User.Password()
-			cred := base64.StdEncoding.EncodeToString([]byte(proxyURL.User.Username() + ":" + pass))
-			req.Header.Set("Proxy-Authorization", "Basic "+cred)
-		}
-		if err := req.Write(conn); err != nil {
-			conn.Close()
-			return nil, err
-		}
-		br := bufio.NewReader(conn)
-		resp, err := http.ReadResponse(br, req)
-		if err != nil {
-			conn.Close()
-			return nil, err
-		}
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			conn.Close()
-			return nil, &tunnelRefused{resp.StatusCode}
-		}
-		if br.Buffered() > 0 {
-			return &bufferedConn{Conn: conn, r: br}, nil
-		}
-		return conn, nil
-	}
-}
-
-type bufferedConn struct {
-	net.Conn
-	r *bufio.Reader
-}
-
-func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
 // NativeReq is one bounded HTTP GET exchange.
 type NativeReq struct {
@@ -220,9 +151,8 @@ func (nr NativeReq) transport(viaProxy *url.URL, connectTimed *atomic.Bool) *htt
 	// transport take that resolved proxy directly.
 	switch {
 	case nr.Tunnel && viaProxy != nil:
-		tunnel := connectDialer(viaProxy, nr.Connect)
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			c, err := tunnel(ctx, network, addr)
+			c, err := netroute.DialConnect(ctx, viaProxy, addr, tr.TLSClientConfig, nr.Connect)
 			markTimeout(err)
 			return c, err
 		}
@@ -245,7 +175,7 @@ func redactURLError(err error, u *url.URL, viaProxy bool) error {
 		ue.URL = u.Redacted()
 		err = ue
 	}
-	var te *tunnelRefused
+	var te *netroute.ConnectError
 	if errors.As(err, &te) {
 		return te
 	}

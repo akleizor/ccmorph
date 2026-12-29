@@ -524,6 +524,12 @@ type commandGuardScope struct {
 	values guardValues
 	calls  map[ast.Node][]commandGuardCall
 	owners map[ast.Node]string
+	exits  commandHardExits
+}
+
+type commandHardExits struct {
+	funcs map[*types.Func]bool
+	lits  map[*ast.FuncLit]bool
 }
 
 func commandGuardIdent(e ast.Expr) *ast.Ident {
@@ -634,9 +640,8 @@ func commandFlow(node ast.Node, visit func(ast.Node) bool) {
 	})
 }
 
-func hardExitCall(call *ast.CallExpr, info *types.Info) bool {
-	fn, ok := typedCallObject(call.Fun, info).(*types.Func)
-	if !ok || fn.Pkg() == nil {
+func hardExitPrimitive(fn *types.Func) bool {
+	if fn.Pkg() == nil {
 		return false
 	}
 	switch fn.Pkg().Path() {
@@ -654,17 +659,38 @@ func hardExitCall(call *ast.CallExpr, info *types.Info) bool {
 	return false
 }
 
-func commandExits(stmt ast.Stmt, info *types.Info) bool {
+func (s *commandGuardScope) hardExitCall(call *ast.CallExpr) bool {
+	if _, ok := typedCallObject(call.Fun, s.info).(*types.Var); ok {
+		// Any known assignment can bypass the deferred drain.
+		return s.values.matches(call.Fun, false, func(e ast.Expr, _ func(ast.Expr) bool) bool {
+			return e != nil && s.hardExitTarget(e)
+		})
+	}
+	return s.hardExitTarget(call.Fun)
+}
+
+func (s *commandGuardScope) hardExitTarget(e ast.Expr) bool {
+	if lit, ok := ast.Unparen(e).(*ast.FuncLit); ok {
+		return s.exits.lits[lit]
+	}
+	fn, ok := typedCallObject(e, s.info).(*types.Func)
+	return ok && (hardExitPrimitive(fn) || s.exits.funcs[fn])
+}
+
+func (s *commandGuardScope) commandExits(stmt ast.Stmt) bool {
 	exits := false
 	commandFlow(stmt, func(n ast.Node) bool {
+		if exits {
+			return false
+		}
 		switch n := n.(type) {
 		case *ast.ReturnStmt, *ast.LabeledStmt:
 			exits = true
 		case *ast.BranchStmt:
 			exits = n.Tok != token.FALLTHROUGH
 		case *ast.CallExpr:
-			exits = hardExitCall(n, info) || typedCallObject(n.Fun, info) == types.Universe.Lookup("panic") ||
-				guardMember(guardIdent(n.Fun), info, "runtime") == "Goexit"
+			exits = s.hardExitCall(n) || typedCallObject(n.Fun, s.info) == types.Universe.Lookup("panic") ||
+				guardMember(guardIdent(n.Fun), s.info, "runtime") == "Goexit"
 		}
 		return !exits
 	})
@@ -672,7 +698,7 @@ func commandExits(stmt ast.Stmt, info *types.Info) bool {
 }
 
 // A hard exit can skip a deferred drain even when the defer dominates Start.
-func hardExitAfter(body *ast.BlockStmt, run *ast.CallExpr, info *types.Info) bool {
+func (s *commandGuardScope) hardExitAfter(body *ast.BlockStmt, run *ast.CallExpr) bool {
 	after := run.End()
 	found := false
 	commandFlow(body, func(n ast.Node) bool {
@@ -681,10 +707,10 @@ func hardExitAfter(body *ast.BlockStmt, run *ast.CallExpr, info *types.Info) boo
 		}
 		if branch, ok := n.(*ast.IfStmt); ok && run.Pos() >= branch.Body.Pos() && run.End() <= branch.Body.End() {
 			// The else arm cannot execute on the path that ran the command.
-			found = hardExitAfter(branch.Body, run, info)
+			found = s.hardExitAfter(branch.Body, run)
 			return false
 		}
-		if call, ok := n.(*ast.CallExpr); ok && hardExitCall(call, info) {
+		if call, ok := n.(*ast.CallExpr); ok && s.hardExitCall(call) {
 			found = true
 		}
 		return !found
@@ -845,7 +871,7 @@ func (p groupDrainProof) block(stmts []ast.Stmt, supervisor, loop, tail bool) bo
 				}
 			}
 		}
-		if commandExits(stmt, p.info) {
+		if p.commandExits(stmt) {
 			return false
 		}
 	}
@@ -894,7 +920,7 @@ func (s *commandGuardScope) drains(owner ast.Node, target ast.Expr, param *types
 				}
 			}
 		}
-		if commandExits(stmt, p.info) {
+		if p.commandExits(stmt) {
 			return false
 		}
 	}
@@ -902,7 +928,7 @@ func (s *commandGuardScope) drains(owner ast.Node, target ast.Expr, param *types
 }
 
 func (p groupDrainProof) afterExecution(body *ast.BlockStmt, run *ast.CallExpr, method string) bool {
-	p.hardExit = hardExitAfter(body, run, p.info)
+	p.hardExit = p.hardExitAfter(body, run)
 	proved := false
 	ast.PreorderStack(body, nil, func(n ast.Node, stack []ast.Node) bool {
 		if n != run {
@@ -947,7 +973,7 @@ func (p groupDrainProof) afterExecution(body *ast.BlockStmt, run *ast.CallExpr, 
 					}
 				}
 				if branch, ok := stmt.(*ast.IfStmt); !ok || method != "Start" || !p.startFailure(branch, run, nil) {
-					if commandExits(stmt, p.info) {
+					if p.commandExits(stmt) {
 						return false
 					}
 				}
@@ -1053,7 +1079,7 @@ func (p groupDrainProof) acpHandoff(body *ast.BlockStmt, start *ast.CallExpr) bo
 				reaps = true
 				break
 			}
-			if commandExits(stmt, p.info) {
+			if p.commandExits(stmt) {
 				break
 			}
 		}
@@ -1096,7 +1122,7 @@ func (p groupDrainProof) acpHandoff(body *ast.BlockStmt, start *ast.CallExpr) bo
 				client = guardVar(stmt.Lhs[0], p.info)
 			}
 		case *ast.IfStmt:
-			if stmt.End() < start.Pos() || p.startFailure(stmt, start, nil) || !commandExits(stmt, p.info) {
+			if stmt.End() < start.Pos() || p.startFailure(stmt, start, nil) || !p.commandExits(stmt) {
 				continue
 			}
 			if client == nil || stmt.Else != nil || len(stmt.Body.List) != 2 {
@@ -1118,12 +1144,36 @@ func (p groupDrainProof) acpHandoff(body *ast.BlockStmt, start *ast.CallExpr) bo
 				return client != nil && len(stmt.Results) == 2 && guardVar(stmt.Results[0], p.info) == client && p.info.Types[ast.Unparen(stmt.Results[1])].IsNil()
 			}
 		default:
-			if stmt.Pos() > start.End() && commandExits(stmt, p.info) {
+			if stmt.Pos() > start.End() && p.commandExits(stmt) {
 				return false
 			}
 		}
 	}
 	return false
+}
+
+// Calls are grouped under their innermost function, so a stored closure
+// contributes only when it is actually invoked.
+func collectCommandHardExits(calls []commandGuardCall) {
+	for changed := true; changed; {
+		changed = false
+		for _, site := range calls {
+			s := site.scope
+			switch owner := site.owner.(type) {
+			case *ast.FuncDecl:
+				fn := s.info.Defs[owner.Name].(*types.Func).Origin()
+				if !s.exits.funcs[fn] && s.hardExitCall(site.call) {
+					s.exits.funcs[fn] = true
+					changed = true
+				}
+			case *ast.FuncLit:
+				if !s.exits.lits[owner] && s.hardExitCall(site.call) {
+					s.exits.lits[owner] = true
+					changed = true
+				}
+			}
+		}
+	}
 }
 
 const authCommandPath = "github.com/akleizor/ccmorph/cli/gatewayd"
@@ -1136,7 +1186,8 @@ func scanIsolatedCommands(pkgs []typedBuildPkg) []string {
 	builders := map[types.Object]int{}
 	decls := map[types.Object]commandGuardCall{}
 	rawSetups := map[ast.Node]bool{}
-	var calls []commandGuardCall
+	var calls, exitCalls []commandGuardCall
+	exits := commandHardExits{map[*types.Func]bool{}, map[*ast.FuncLit]bool{}}
 	type builderRef struct {
 		id   *ast.Ident
 		obj  types.Object
@@ -1145,42 +1196,55 @@ func scanIsolatedCommands(pkgs []typedBuildPkg) []string {
 	var refs []builderRef
 	var findings []string
 	for _, pkg := range pkgs {
-		s := &commandGuardScope{pkg, collectGuardValues(pkg.files, pkg.pkg, pkg.info), map[ast.Node][]commandGuardCall{}, map[ast.Node]string{}}
-		processGuardFiles(pkg.fset, pkg.files, func(path string, n ast.Node, stack []ast.Node) {
-			visitSysProcGroupSetups(n, pkg.info, s.values, func(field string, _ token.Pos) {
-				if owner := enclosingProcessFunc(stack); owner != nil && enablesProcessGroup(field) {
-					rawSetups[owner] = true
-				}
-			})
-			switch n := n.(type) {
-			case *ast.FuncDecl:
-				fn := pkg.info.Defs[n.Name]
-				decls[fn] = commandGuardCall{owner: n, scope: s}
-				owner := processGuardOwner(path, append(stack, n), pkg.info)
-				s.owners[n] = owner
-				if processGroupOwners[owner]&groupSetup != 0 && buildsExecCommand(fn.Type()) {
-					builders[fn] = isolated
-				}
-			case *ast.FuncLit:
-				s.owners[n] = processGuardOwner(path, append(stack, n), pkg.info)
-			case *ast.CallExpr:
-				owner := enclosingProcessFunc(stack)
-				c := commandGuardCall{n, owner, typedCallObject(n.Fun, pkg.info), s}
-				calls = append(calls, c)
-				s.calls[owner] = append(s.calls[owner], c)
-			case *ast.Ident:
-				if obj := commandGuardObject(pkg.info.Uses[n]); obj != nil && buildsExecCommand(obj.Type()) {
-					refs = append(refs, builderRef{n, obj, pkg.fset})
-				}
-				switch name := guardMember(n, pkg.info, guardProcPath); name {
-				case "BoundedCmd", "IsolateCmd", "IsolateGracefulCmd", "DrainGroup", "StopGroup":
-					if !directCallOperand(n, stack) {
-						findings = append(findings, fmt.Sprintf("%s: proc.%s must be a direct call", pkg.fset.PositionFor(n.Pos(), false), name))
+		s := &commandGuardScope{pkg, collectGuardValues(pkg.files, pkg.pkg, pkg.info), map[ast.Node][]commandGuardCall{}, map[ast.Node]string{}, exits}
+		for _, file := range pkg.files {
+			path := pkg.fset.PositionFor(file.Pos(), false).Filename
+			procOwner := strings.HasPrefix(path, "util/proc/")
+			ast.PreorderStack(file, nil, func(n ast.Node, stack []ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					owner := enclosingProcessFunc(stack)
+					c := commandGuardCall{call, owner, typedCallObject(call.Fun, pkg.info), s}
+					exitCalls = append(exitCalls, c)
+					if !procOwner {
+						calls = append(calls, c)
+						s.calls[owner] = append(s.calls[owner], c)
 					}
 				}
-			}
-		})
+				if procOwner {
+					return true // Track exit effects, but do not police process primitives here.
+				}
+				visitSysProcGroupSetups(n, pkg.info, s.values, func(field string, _ token.Pos) {
+					if owner := enclosingProcessFunc(stack); owner != nil && enablesProcessGroup(field) {
+						rawSetups[owner] = true
+					}
+				})
+				switch n := n.(type) {
+				case *ast.FuncDecl:
+					fn := pkg.info.Defs[n.Name]
+					decls[fn] = commandGuardCall{owner: n, scope: s}
+					owner := processGuardOwner(path, append(stack, n), pkg.info)
+					s.owners[n] = owner
+					if processGroupOwners[owner]&groupSetup != 0 && buildsExecCommand(fn.Type()) {
+						builders[fn] = isolated
+					}
+				case *ast.FuncLit:
+					s.owners[n] = processGuardOwner(path, append(stack, n), pkg.info)
+				case *ast.Ident:
+					if obj := commandGuardObject(pkg.info.Uses[n]); obj != nil && buildsExecCommand(obj.Type()) {
+						refs = append(refs, builderRef{n, obj, pkg.fset})
+					}
+					switch name := guardMember(n, pkg.info, guardProcPath); name {
+					case "BoundedCmd", "IsolateCmd", "IsolateGracefulCmd", "DrainGroup", "StopGroup":
+						if !directCallOperand(n, stack) {
+							findings = append(findings, fmt.Sprintf("%s: proc.%s must be a direct call", pkg.fset.PositionFor(n.Pos(), false), name))
+						}
+					}
+				}
+				return true
+			})
+		}
 	}
+	collectCommandHardExits(exitCalls)
 
 	for fn, decl := range decls {
 		if rawSetups[decl.owner] && buildsExecCommand(fn.Type()) {
@@ -1794,7 +1858,9 @@ func TestIsolatedCommandsDrainGroupFixture(t *testing.T) {
 		return f
 	}
 	gateway := []*ast.File{parse("cli/gatewayd/fake.go", `package gatewayd
-import ("context"; "os/exec"; p "`+guardProcPath+`")
+import ("context"; "os/exec"; "syscall"; p "`+guardProcPath+`")
+var execSyscall = syscall.Exec
+func Hop() { _ = execSyscall("x", []string{"x"}, nil) }
 func ClaudeAuthCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
  if len(args) > 0 && args[0] == "login" { return exec.CommandContext(ctx, "x") }
  return p.BoundedCmd(ctx, "x")
@@ -1907,6 +1973,41 @@ func syscallExecWithDeferAudit23Defect2(ctx context.Context) error {
  _ = cmd.Run()
  return syscall.Exec("x", []string{"x"}, nil)
 }
+var execSyscall = syscall.Exec
+func hop() { _ = syscall.Exec("x", []string{"x"}, nil) }
+func relay() { g.Hop() }
+func aliasAudit24Defect3(ctx context.Context) {
+ cmd := p.BoundedCmd(ctx, "x")
+ defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
+ _ = cmd.Run()
+ _ = execSyscall("x", []string{"x"}, nil)
+}
+func helperAudit24Defect3(ctx context.Context) {
+ cmd := p.BoundedCmd(ctx, "x")
+ defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
+ _ = cmd.Run()
+ hop()
+}
+func crossPackageAudit24Defect3(ctx context.Context) {
+ cmd := p.BoundedCmd(ctx, "x")
+ defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
+ _ = cmd.Run()
+ relay()
+}
+func closureAudit24Defect3(ctx context.Context) {
+ cmd := p.BoundedCmd(ctx, "x")
+ defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
+ _ = cmd.Run()
+ exit := func() { hop() }
+ exit()
+}
+func storeExit() { _ = func() { hop() } }
+func uncalledClosureAudit24Defect3(ctx context.Context) {
+ cmd := p.BoundedCmd(ctx, "x")
+ defer func() { if cmd.Process != nil { p.DrainGroup(cmd.Process.Pid, 0) } }()
+ _ = cmd.Run()
+ storeExit()
+}
 `)}
 	caller = append(caller, parse("adapter/adapter.go", `package cli
 import ("os/exec"; "syscall")
@@ -1921,7 +2022,7 @@ var runCommandContext = func(cmd *exec.Cmd) {
 		pos, _, _ := strings.Cut(finding, ": ")
 		got[i] = pos[:strings.LastIndexByte(pos, ':')]
 	}
-	want := []string{"cli/gatewayd/fake.go:8", "cli/fake.go:3", "cli/fake.go:11", "cli/fake.go:21", "cli/fake.go:27", "cli/fake.go:33", "cli/fake.go:44", "cli/fake.go:49", "cli/fake.go:54", "cli/fake.go:64", "cli/fake.go:69", "cli/fake.go:75", "cli/fake.go:81", "cli/fake.go:90", "cli/fake.go:93", "cli/fake.go:98", "adapter/adapter.go:5", "cli/fake.go:25"}
+	want := []string{"cli/gatewayd/fake.go:10", "cli/fake.go:3", "cli/fake.go:11", "cli/fake.go:21", "cli/fake.go:27", "cli/fake.go:33", "cli/fake.go:44", "cli/fake.go:49", "cli/fake.go:54", "cli/fake.go:64", "cli/fake.go:69", "cli/fake.go:75", "cli/fake.go:81", "cli/fake.go:90", "cli/fake.go:93", "cli/fake.go:98", "cli/fake.go:107", "cli/fake.go:113", "cli/fake.go:119", "cli/fake.go:125", "adapter/adapter.go:5", "cli/fake.go:25"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("fixture findings = %v, want %v", got, want)
 	}

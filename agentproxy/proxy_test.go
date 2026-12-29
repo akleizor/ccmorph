@@ -23,6 +23,9 @@ import (
 	"github.com/akleizor/ccmorph/netroute"
 )
 
+// Keep the default-port regression in review_fix_test.go on the shared resolver.
+var hop = netroute.ConnectProxyAddress
+
 type seen struct {
 	auth, key, beta, agent, path string
 	body                         map[string]any
@@ -1136,6 +1139,98 @@ func TestProxyCloseStopsOpaqueCONNECT(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Error("upstream connection survived Close")
+	}
+}
+
+func TestHungUpstreamCONNECTAudit24(t *testing.T) {
+	for _, closeProxy := range []bool{false, true} {
+		name := "client disconnect"
+		if closeProxy {
+			name = "proxy shutdown"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("NO_PROXY", "")
+			t.Setenv("no_proxy", "")
+			const target = "example.test:443"
+			type incoming struct {
+				request *http.Request
+				socket  net.Conn
+			}
+			accepted := make(chan incoming, 1)
+			peerRead := make(chan error, 1)
+			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					peerRead <- err
+					return
+				}
+				defer c.Close()
+				raw := c.(*tls.Conn).NetConn()
+				accepted <- incoming{r, raw}
+				// Never answer CONNECT; wait for the proxy to close its TCP socket.
+				_, err = raw.Read(make([]byte, 1))
+				peerRead <- err
+			}))
+			defer upstream.Close()
+			via, err := url.Parse(upstream.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ca, err := LoadCA(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := Start(ca, Options{Upstream: via, TLS: upstream.Client().Transport.(*http.Transport).TLSClientConfig})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(p.Close)
+			client, err := net.DialTimeout("tcp", p.ln.Addr().String(), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			if _, err := fmt.Fprintf(client, "CONNECT %[1]s HTTP/1.1\r\nHost: %[1]s\r\n\r\n", target); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case in := <-accepted:
+				defer in.socket.Close()
+				r := in.request
+				if r.Method != http.MethodConnect || r.Host != target {
+					t.Fatalf("upstream received %s %s", r.Method, r.Host)
+				}
+			case err := <-peerRead:
+				t.Fatalf("upstream could not accept CONNECT: %v", err)
+			case <-time.After(time.Second):
+				t.Fatal("upstream did not receive CONNECT")
+			}
+
+			done := make(chan struct{})
+			go func() {
+				if closeProxy {
+					p.Close()
+				}
+				p.active.Wait()
+				close(done)
+			}()
+			if !closeProxy {
+				_ = client.Close()
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("CONNECT handler did not exit promptly")
+			}
+			select {
+			case err := <-peerRead:
+				if !errors.Is(err, io.EOF) {
+					t.Fatalf("upstream read = %v, want EOF", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("upstream socket survived cancellation")
+			}
+		})
 	}
 }
 

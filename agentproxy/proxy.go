@@ -1,7 +1,6 @@
 package agentproxy
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -170,8 +169,10 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 	if budget == nil && (o.Profile != "" || o.ConfDir != "" || o.Edge != nil) {
 		budget = NewBudgetGate(o.ConfDir)
 	}
+	shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
 	p := &Proxy{
 		Dir: o.Dir, opts: o, serveLog: serveLog, ca: ca, leaf: leaf, ln: ln, budget: budget,
+		tunnels:         tunnelTracker{shutdownCtx: shutdownCtx, cancelShutdown: cancelShutdown},
 		shutdownTimeout: proxyShutdownTimeout, releaseJoinTimeout: proxyReleaseJoinTimeout,
 	}
 	p.rp = p.reverseProxy()
@@ -391,19 +392,25 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.forward(w, r, &u, origin, reqURL)
 }
 
+// admit seals handler admission before shutdown waits for the active set.
+func (p *Proxy) admit() bool {
+	p.tunnels.mu.Lock()
+	defer p.tunnels.mu.Unlock()
+	if p.tunnels.closed {
+		return false
+	}
+	p.active.Add(1)
+	return true
+}
+
 // forward sends one request on: to the agent's pick when its agent has one,
 // else where it was going. At the edge every inference request is decided by
 // its switch words instead (edge.go).
 func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, u, origin, reqURL *url.URL) {
-	p.tunnels.mu.Lock()
-	// A handler may enter after Server.Close returns. Seal admission before Wait.
-	if p.tunnels.closed {
-		p.tunnels.mu.Unlock()
+	if !p.admit() {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	p.active.Add(1)
-	p.tunnels.mu.Unlock()
 	defer p.active.Done()
 
 	d := &decision{url: u, origin: origin, reqURL: reqURL}
@@ -1039,6 +1046,12 @@ func hopFor(upstream *url.URL, r *http.Request) (*url.URL, error) {
 // connect answers CONNECT: api.anthropic.com is served here over TLS with the
 // CA's certificate; any other host is a tunnel whose bytes are never read.
 func (p *Proxy) connect(w http.ResponseWriter, r *http.Request) {
+	if !p.admit() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	defer p.active.Done()
+
 	host, port, err := net.SplitHostPort(r.Host)
 	if err != nil {
 		host, port = r.Host, "443"
@@ -1055,14 +1068,19 @@ func (p *Proxy) connect(w http.ResponseWriter, r *http.Request) {
 		}
 		conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 		// Bytes the client sent behind the CONNECT are in buf, not the socket.
-		if buf.Reader.Buffered() > 0 {
-			conn = &bufConn{Conn: conn, r: buf.Reader}
-		}
-		p.serveTLS(conn)
+		p.serveTLS(netroute.WithBufferedRead(conn, buf.Reader))
 		return
 	}
-	up, err := dialTunnel(r.Context(), r.Host, p.opts.Upstream, p.opts.TLS)
+	ctx, cancel := context.WithCancel(r.Context())
+	stop := context.AfterFunc(p.tunnels.shutdownCtx, cancel)
+	up, err := dialTunnel(ctx, r.Host, p.opts.Upstream, p.opts.TLS)
+	stop()
+	cancel()
 	if err != nil {
+		var refusal *netroute.ConnectError
+		if errors.As(err, &refusal) {
+			p.opts.Logf("agent proxy: CONNECT refused by upstream: HTTP %d", refusal.StatusCode)
+		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -1137,12 +1155,14 @@ func (p *Proxy) serveTLS(raw net.Conn) {
 }
 
 type tunnelTracker struct {
-	closeOnce sync.Once
-	serving   sync.WaitGroup
-	mu        sync.Mutex
-	closed    bool
-	servers   map[*http.Server]*oneConn
-	raw       map[rawTunnel]struct{}
+	shutdownCtx    context.Context
+	cancelShutdown context.CancelFunc
+	closeOnce      sync.Once
+	serving        sync.WaitGroup
+	mu             sync.Mutex
+	closed         bool
+	servers        map[*http.Server]*oneConn
+	raw            map[rawTunnel]struct{}
 }
 
 func (t *tunnelTracker) add(srv *http.Server, ln *oneConn) bool {
@@ -1189,6 +1209,9 @@ func (t *tunnelTracker) stop() (map[*http.Server]*oneConn, map[rawTunnel]struct{
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.closed = true
+	if t.cancelShutdown != nil {
+		t.cancelShutdown()
+	}
 	servers, raw := t.servers, t.raw
 	t.servers, t.raw = nil, nil
 	return servers, raw
@@ -1257,78 +1280,5 @@ func dialTunnel(ctx context.Context, addr string, via *url.URL, trust *tls.Confi
 	if via == nil {
 		return d.DialContext(ctx, "tcp", addr)
 	}
-	hostport, secure, err := hop(via)
-	if err != nil {
-		return nil, err
-	}
-	c, err := d.DialContext(ctx, "tcp", hostport)
-	if err != nil {
-		return nil, err
-	}
-	if secure {
-		// The proxy hop trusts what the transport's does: the system's roots
-		// plus the session's extra CAs.
-		cfg := trust.Clone()
-		if cfg == nil {
-			cfg = &tls.Config{}
-		}
-		cfg.ServerName = via.Hostname()
-		tc := tls.Client(c, cfg)
-		if err := tc.HandshakeContext(ctx); err != nil {
-			c.Close()
-			return nil, err
-		}
-		c = tc
-	}
-	req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: addr}, Host: addr, Header: http.Header{}}
-	if u := via.User; u != nil {
-		pw, _ := u.Password()
-		req.SetBasicAuth(u.Username(), pw)
-		req.Header.Set("Proxy-Authorization", req.Header.Get("Authorization"))
-		req.Header.Del("Authorization")
-	}
-	if err := req.Write(c); err != nil {
-		c.Close()
-		return nil, err
-	}
-	br := bufio.NewReader(c)
-	resp, err := http.ReadResponse(br, req)
-	if err != nil {
-		c.Close()
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		c.Close()
-		return nil, &net.OpError{Op: "connect", Net: "tcp", Err: io.ErrUnexpectedEOF}
-	}
-	if br.Buffered() > 0 {
-		return &bufConn{Conn: c, r: br}, nil
-	}
-	return c, nil
+	return netroute.DialConnect(ctx, via, addr, trust, 0)
 }
-
-// hop is where a tunnel's upstream proxy is dialled: its address with the
-// scheme's default port when the URL names none, and whether it speaks TLS.
-func hop(via *url.URL) (hostport string, secure bool, err error) {
-	hostport = via.Host
-	port := ""
-	switch strings.ToLower(via.Scheme) {
-	case "http":
-		port = "80"
-	case "https":
-		secure, port = true, "443"
-	default:
-		return "", false, fmt.Errorf("upstream proxy scheme %q is not supported (http or https)", via.Scheme)
-	}
-	if via.Port() == "" {
-		hostport = net.JoinHostPort(via.Hostname(), port)
-	}
-	return hostport, secure, nil
-}
-
-type bufConn struct {
-	net.Conn
-	r *bufio.Reader
-}
-
-func (c *bufConn) Read(b []byte) (int, error) { return c.r.Read(b) }
