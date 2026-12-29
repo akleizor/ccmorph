@@ -30,67 +30,62 @@ func logf(format string, a ...any) {
 	fmt.Fprintf(os.Stderr, "ccmorph-adapter: %s\n", fmt.Sprintf(format, a...))
 }
 
-// Exit paths all go through exit so the cleanups (rendered state, restored
-// config) run on every one of them, like the Python atexit handlers. Only the
-// first caller exits; a concurrent one (a signal racing the supervisor) waits
-// for the process to end.
-var (
-	exitMu       sync.Mutex
-	cleanupRunMu sync.Mutex
-	cleanups     []func()
-	exiting      atomic.Bool
-	exitCh       atomic.Pointer[chan int]
-	exitFn       func(int) // swapped by unit tests
-)
-
-func atExit(fn func()) {
-	exitMu.Lock()
-	defer exitMu.Unlock()
-	cleanups = append(cleanups, fn)
+// adapterRun owns the exit status and the resources of one standalone launch.
+type adapterRun struct {
+	exitCh    chan int
+	exiting   atomic.Bool
+	cleanupMu sync.Mutex
+	cleanups  []func()
 }
 
-func runCleanups() {
-	cleanupRunMu.Lock()
-	defer cleanupRunMu.Unlock()
-	exitMu.Lock()
-	fns := cleanups
-	cleanups = nil
-	exitMu.Unlock()
-	for i := len(fns) - 1; i >= 0; i-- {
-		fns[i]()
+func (run *adapterRun) atExit(fn func()) {
+	run.cleanupMu.Lock()
+	defer run.cleanupMu.Unlock()
+	run.cleanups = append(run.cleanups, fn)
+}
+
+// Only the launching goroutine registers cleanups; the watchdog can drain
+// them first. On a successful route update the rollback is no longer needed.
+func (run *adapterRun) discardLastCleanup() {
+	run.cleanupMu.Lock()
+	defer run.cleanupMu.Unlock()
+	if n := len(run.cleanups); n > 0 {
+		run.cleanups = run.cleanups[:n-1]
 	}
 }
 
-func exit(code int) {
-	if !exiting.CompareAndSwap(false, true) {
-		select {}
+func (run *adapterRun) runCleanups() {
+	run.cleanupMu.Lock()
+	defer run.cleanupMu.Unlock()
+	for i := len(run.cleanups) - 1; i >= 0; i-- {
+		run.cleanups[i]()
 	}
-	runCleanups()
-	if fn := exitFn; fn != nil {
-		fn(code)
-		return
-	}
-	if ch := exitCh.Load(); ch != nil {
-		select {
-		case *ch <- code:
-		default:
+	run.cleanups = nil
+}
+
+type exitStatus int
+
+func (run *adapterRun) exit(code int) {
+	if run.exiting.CompareAndSwap(false, true) {
+		run.runCleanups()
+		if run.exitCh == nil {
+			panic(exitStatus(code))
 		}
-		runtime.Goexit()
+		run.exitCh <- code
 	}
-	panic(fmt.Sprintf("adapter: exit(%d) called outside Main", code))
+	runtime.Goexit()
 }
 
-func die(format string, a ...any) {
+func (run *adapterRun) die(format string, a ...any) {
 	logf(format, a...)
-	exit(1)
+	run.exit(1)
 }
 
-// abortAfter bounds selected-model classification; it runs serially so cleanup
-// can unwind. The returned func disarms it.
-func abortAfter(d time.Duration, message string) func() {
+// abortAfter bounds selected-model classification. The returned func disarms it.
+func (run *adapterRun) abortAfter(d time.Duration, message string) func() {
 	t := time.AfterFunc(d, func() {
 		logf("%s", message)
-		exit(1)
+		run.exit(1)
 	})
 	return func() { t.Stop() }
 }
@@ -150,8 +145,8 @@ var controlChars = regexp.MustCompile(`[\x00-\x1f\x7f]`)
 // 0600 file. Everything is judged through the one O_NOFOLLOW fd, so there is no
 // window between the check and the read. The token is a credential: every
 // message names the path, never the content.
-func readInboundToken(path string) string {
-	refuse := func(why string) { die("inbound token file %s: %s", path, why) }
+func (run *adapterRun) readInboundToken(path string) string {
+	refuse := func(why string) { run.die("inbound token file %s: %s", path, why) }
 	// O_NONBLOCK so a FIFO cannot hold the open forever; a symlink dies with ELOOP
 	// before any content is read.
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)

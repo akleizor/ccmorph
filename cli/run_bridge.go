@@ -116,6 +116,8 @@ func (flow *adapterSession) providerStart(name string) bool {
 	if err != nil {
 		return false
 	}
+	flow.mu.Lock()
+	defer flow.mu.Unlock()
 	flow.provider.bridge = b
 	flow.provider.pid, flow.provider.port, flow.provider.key, flow.provider.td = b.PID, b.Port, b.Key, b.TmpDir
 	flow.provider.auth, flow.provider.active = filepath.Join(flow.env.dir, "auth", name), name
@@ -126,7 +128,7 @@ func (flow *adapterSession) providerStart(name string) bool {
 // keeps the bridge only for the provider it is about to run, so a hop from a
 // provider to any other profile starts its session with the bridge gone.
 func (flow *adapterSession) stopForeignBridge(name string, isProvider bool) {
-	if !isProvider || flow.provider.active != name {
+	if !isProvider || flow.providerSnapshot().active != name {
 		flow.providerStop()
 	}
 }
@@ -145,7 +147,7 @@ func (flow *adapterSession) routeHold(root, name string) (string, bool) {
 	}
 	defer pr.Close()
 	cmd := exec.Command(filepath.Join(flow.env.libexec, "ccmorph-core"), "util", "route-hold", users)
-	if hp := bridge.BridgeHoldersPath(flow.provider.td); hp != "" {
+	if hp := bridge.BridgeHoldersPath(flow.providerSnapshot().td); hp != "" {
 		cmd.Env = append(os.Environ(), "CCMORPH_BRIDGE_HOLDERS="+hp)
 	}
 	// The holder outlives this process by design, so it keeps none of the
@@ -171,17 +173,32 @@ func (flow *adapterSession) routeHold(root, name string) (string, bool) {
 	return strconv.Itoa(cmd.Process.Pid), true
 }
 
+func (flow *adapterSession) providerSnapshot() providerState {
+	flow.mu.Lock()
+	defer flow.mu.Unlock()
+	return *flow.provider
+}
+
+func (flow *adapterSession) setUsageHook(hook string) {
+	flow.mu.Lock()
+	defer flow.mu.Unlock()
+	flow.provider.usageHook = hook
+}
+
 func (flow *adapterSession) providerStop() {
-	if flow.provider.bridge != nil {
-		flow.provider.bridge.Release(flow.provider.auth)
-		flow.provider.bridge = nil
-	} else if flow.provider.pid+flow.provider.td+flow.provider.auth != "" {
+	flow.mu.Lock()
+	p := *flow.provider
+	*flow.provider = providerState{usageHook: p.usageHook}
+	flow.mu.Unlock()
+
+	if p.bridge != nil {
+		p.bridge.Release(p.auth)
+	} else if p.pid+p.td+p.auth != "" {
 		// No SharedBridge: the handle came from a route (_route_stop). Retire
 		// it — ending the route's hold first — without stopping a bridge a
 		// session of the profile still uses (#300).
-		bridge.RetireRoute(flow.provider.auth, flow.provider.pid, flow.provider.td, flow.provider.holder)
+		bridge.RetireRoute(p.auth, p.pid, p.td, p.holder)
 	}
-	flow.provider.pid, flow.provider.active, flow.provider.port, flow.provider.key, flow.provider.td, flow.provider.auth, flow.provider.holder = "", "", "", "", "", "", ""
 }
 
 func logOrNull(flow *runtimeEnv) string {

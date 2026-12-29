@@ -75,8 +75,8 @@ func timeoutEnv(name string, def float64) time.Duration {
 
 // Seams for the unit tests.
 var (
-	profileEnvFn    = profileEnv
-	frontDirectlyFn = frontDirectly
+	profileEnvFn    = (*adapterRun).profileEnv
+	frontDirectlyFn = (*adapterRun).frontDirectly
 	servingFn       = serving
 	answeredFn      = answered
 	freePortFn      = freePort
@@ -210,12 +210,12 @@ var runCommand = func(timeout time.Duration, cmd *exec.Cmd) (string, string, int
 
 // profileEnv returns the endpoint and credential, from the profile and nowhere
 // else: the `ccmorph _env` command, the profile name one argument of it.
-func profileEnv(profile string) map[string]string {
+func (run *adapterRun) profileEnv(profile string) map[string]string {
 	cmd := paths.Ccmorph(context.Background(), "_env", profile)
 	cmd.Env = budget.WithoutTicketBudget(cmd.Environ())
 	out, errText, code := runCommand(90*time.Second, cmd)
 	if code != 0 {
-		die("ccmorph _env %s failed: %s", profile, strings.TrimSpace(errText))
+		run.die("ccmorph _env %s failed: %s", profile, strings.TrimSpace(errText))
 	}
 	return envLinesToMap(strings.Split(out, "\n"))
 }
@@ -259,7 +259,7 @@ func environWith(extra map[string]string) []string {
 func mustJSON(v any) string {
 	raw, err := json.Marshal(v)
 	if err != nil {
-		die("cannot encode route: %v", err)
+		panic(fmt.Errorf("cannot encode route: %w", err))
 	}
 	return string(raw)
 }
@@ -436,10 +436,21 @@ func (a *cliArgs) checkParent(shutdown func(int)) {
 // watchSignals runs shutdown(0) on TERM, INT or HUP. HUP matters as much as
 // TERM: closing a terminal or killing a tmux session hangs up the process
 // group, and without this the rendered credential is left on disk.
-func watchSignals(shutdown func(int)) {
+func watchSignals(shutdown func(int)) func() {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	go func() { <-ch; shutdown(0) }()
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ch:
+			shutdown(0)
+		case <-done:
+		}
+	}()
+	return func() {
+		signal.Stop(ch)
+		close(done)
+	}
 }
 
 // The shim launch ritual, spelled once for the two paths out of Main (#480):
@@ -581,7 +592,7 @@ type shimLaunch struct {
 // the route's other processes are supervised. It never returns: supervise
 // ends the loop only through a child's exit or the shutdown it calls.
 func launchShim(a *cliArgs, l shimLaunch) {
-	watchSignals(l.shutdown)
+	defer watchSignals(l.shutdown)()
 	if l.before != nil {
 		l.before()
 	}
@@ -602,7 +613,7 @@ func launchShim(a *cliArgs, l shimLaunch) {
 // frontDirectly serves an Anthropic-native gateway through the shim
 // alone: no translator and no rendered credential, since the shim relays the
 // client's own key. Same contract as the translator path.
-func frontDirectly(a *cliArgs, upstream, key, routeIdentity string, usable []Row,
+func (run *adapterRun) frontDirectly(a *cliArgs, upstream, key, routeIdentity string, usable []Row,
 	extras map[string]string, randomDeviceID bool, modelMap map[string]any) int {
 	port := 0
 	if a.port != nil {
@@ -610,7 +621,7 @@ func frontDirectly(a *cliArgs, upstream, key, routeIdentity string, usable []Row
 	} else {
 		var err error
 		if port, err = freePortFn(); err != nil {
-			die("no free port: %v", err)
+			run.die("no free port: %v", err)
 		}
 	}
 	// No translator here, so the shim owns transport retries; behind the
@@ -621,7 +632,7 @@ func frontDirectly(a *cliArgs, upstream, key, routeIdentity string, usable []Row
 	var shimProc atomic.Pointer[proc]
 	shutdown := func(status int) {
 		stopProcesses(shimProc.Load())
-		exit(status)
+		run.exit(status)
 	}
 	launchShim(a, shimLaunch{
 		opts: shim.Options{Port: port, Target: upstream, PreserveIDs: true, RetryTransport: true,
@@ -737,16 +748,8 @@ func guardedLaunch() bool {
 // Main runs the adapter, executes registered cleanups before returning, and
 // returns its exit status.
 func Main(argv []string) int {
-	if exitFn != nil {
-		return runMain(argv)
-	}
-	ch := make(chan int, 1)
-	prev := exitCh.Swap(&ch)
-	defer func() {
-		exitCh.Store(prev)
-		runCleanups()
-		exiting.Store(false)
-	}()
+	run := &adapterRun{exitCh: make(chan int, 1)}
+	defer run.runCleanups()
 	type result struct {
 		code     int
 		panicked bool
@@ -762,7 +765,7 @@ func Main(argv []string) int {
 				done <- r
 			}
 		}()
-		r.code = runMain(argv)
+		r.code = run.runMain(argv)
 		done <- r
 	}()
 	select {
@@ -771,12 +774,12 @@ func Main(argv []string) int {
 			panic(r.val)
 		}
 		return r.code
-	case code := <-ch:
+	case code := <-run.exitCh:
 		return code
 	}
 }
 
-func runMain(argv []string) int {
+func (run *adapterRun) runMain(argv []string) int {
 	a, code := parseArgs(argv)
 	if a == nil {
 		return code
@@ -792,10 +795,10 @@ func runMain(argv []string) int {
 		return 1
 	}
 
-	a.prepareEndpoint()
+	run.prepareEndpoint(a)
 	detachAdapterStdin()
 
-	env := profileEnvFn(a.profile)
+	env := profileEnvFn(run, a.profile)
 	spec, err := prepareRouteSpec(a.profile, a.model, env, activeProfileDirs(), a.budget, a.ensureConfig == "")
 	if err != nil {
 		var ref *RefusalError
@@ -803,19 +806,16 @@ func runMain(argv []string) int {
 			fmt.Printf("EXIT=%s\n", ref.Message)
 			return 1
 		}
-		die("%v", err)
+		run.die("%v", err)
 	}
 	required := spec.required
-	// An unparsable proxy leaves probes on the environment's proxy, as before;
-	// never echo it here, it may carry a password.
-	setProbeVia(netroute.Parse(spec.upstreamProxy))
 	if a.ensureConfig != "" {
-		return ensureConfig(a, required, spec.upstream, spec.key, spec.routeIdentity, spec.cacheFile, spec.upstreamProxy, spec.extras)
+		return run.ensureConfig(a, required, spec.upstream, spec.key, spec.routeIdentity, spec.cacheFile, spec.upstreamProxy, spec.extras)
 	}
-	return classifyAndServe(a, spec, env)
+	return run.classifyAndServe(a, spec, env)
 }
 
-func (a *cliArgs) prepareEndpoint() {
+func (run *adapterRun) prepareEndpoint(a *cliArgs) {
 	// The long-lived endpoint form (--port with --inbound-token-file, for a
 	// non-Claude client such as Hermes) validates everything up front, before the
 	// stdin detach, the profile lookup or any serving: a launch caller aborts on
@@ -823,17 +823,17 @@ func (a *cliArgs) prepareEndpoint() {
 	// credential is judged before the port: its checks are purely local.
 	a.reserved = -1
 	if a.tokenFile != nil {
-		a.token = readInboundToken(*a.tokenFile)
+		a.token = run.readInboundToken(*a.tokenFile)
 	} else if a.inboundToken {
 		a.token = newToken()
 	}
 	if a.port != nil {
 		if *a.port < 1024 || *a.port > 65535 {
-			die("--port %d: must be 1024-65535", *a.port)
+			run.die("--port %d: must be 1024-65535", *a.port)
 		}
 		fd, err := reservePort(*a.port)
 		if err != nil {
-			die("--port %d: is in use", *a.port)
+			run.die("--port %d: is in use", *a.port)
 		}
 		a.reserved = fd
 	}
@@ -855,7 +855,7 @@ func detachAdapterStdin() {
 	}
 }
 
-func classifyAndServe(a *cliArgs, spec routeSpec, env map[string]string) int {
+func (run *adapterRun) classifyAndServe(a *cliArgs, spec routeSpec, env map[string]string) int {
 	modelMap, required, key, upstream, upstreamProxy := spec.modelMap, spec.required, spec.key, spec.upstream, spec.upstreamProxy
 	extras, routeIdentity, cacheFile := spec.extras, spec.routeIdentity, spec.cacheFile
 	// A launch is bounded end to end: it must fail fast rather than sit through a
@@ -864,15 +864,16 @@ func classifyAndServe(a *cliArgs, spec routeSpec, env map[string]string) int {
 	// both forms arm it; neither flag keeps the old, unbounded diagnostic sweep.
 	stop := func() {}
 	if required != "" || a.auto {
-		stop = abortAfter(selectTimeout, fmt.Sprintf("classifying %s on %s exceeded %ds",
+		stop = run.abortAfter(selectTimeout, fmt.Sprintf("classifying %s on %s exceeded %ds",
 			shim.PyRepr(required), profile.RedactURL(upstream), int(selectTimeout.Seconds())))
 	}
-	classifyFallback = nil // a stale fallback from an earlier pass never reaches this print
-	rows, err := classifyWith(context.Background(), upstream, key, cacheFile, required, a.auto, nil, &classifyFallback)
+	var fallback error
+	ctx := withProbeVia(context.Background(), netroute.Parse(upstreamProxy))
+	rows, err := classifyWith(ctx, upstream, key, cacheFile, required, a.auto, nil, &fallback)
 	stop()
 	var fatal classifyFatalError
 	if errors.As(err, &fatal) {
-		die("%s", fatal.msg)
+		run.die("%s", fatal.msg)
 	}
 	// The --print-config contract (GH-592): --print-config is how a person
 	// confirms masking without a live session (#47, #65, #139, #164), so a
@@ -883,14 +884,13 @@ func classifyAndServe(a *cliArgs, spec routeSpec, env map[string]string) int {
 	// classification cache, empty or not, the failure is named on stderr, and
 	// the exit is 0. A failed inventory that fell back to a cache of settled
 	// unusable rows is the same failure arriving with no error, so its cause
-	// is read from classifyFallback and treated identically. Every launch still
+	// is read from fallback and treated identically. Every launch still
 	// fails on the error below, and a reachable endpoint where nothing is
 	// usable still refuses.
 	probeErr, fellBack := err, false
-	if probeErr == nil && classifyFallback != nil {
-		probeErr, fellBack = classifyFallback, true
+	if probeErr == nil && fallback != nil {
+		probeErr, fellBack = fallback, true
 	}
-	classifyFallback = nil
 	if probeErr != nil && a.printConfig {
 		if !fellBack { // a fallback already holds the cache's rows, fresh probes included
 			rows = cachedRows(upstream, cacheFile)
@@ -914,37 +914,38 @@ func classifyAndServe(a *cliArgs, spec routeSpec, env map[string]string) int {
 			fmt.Printf("EXIT=%v\n", err)
 			return 1
 		}
-		die("%v", err)
+		run.die("%v", err)
 	}
-	return serve(a, rows, required, upstream, key, routeIdentity, upstreamProxy, extras, env, modelMap)
+	return run.serve(a, rows, required, upstream, key, routeIdentity, upstreamProxy, extras, env, modelMap)
 }
 
-func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile, upstreamProxy string,
+func (run *adapterRun) ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile, upstreamProxy string,
 	extras map[string]string) int {
 	if a.ensureIdentity != routeIdentity {
-		die("profile endpoint or credentials changed; resume the session to use the new route")
+		run.die("profile endpoint or credentials changed; resume the session to use the new route")
 	}
 	st, err := os.Lstat(a.ensureConfig)
 	if required == "" || a.ensurePort == 0 || err != nil || !st.Mode().IsRegular() {
-		die("invalid live model routing request")
+		run.die("invalid live model routing request")
 	}
 	conf := a.ensureConfig
-	stop := abortAfter(selectTimeout, "selected model routing timed out")
+	stop := run.abortAfter(selectTimeout, "selected model routing timed out")
 	defer stop()
-	_, advertised, err := inventoryListing(context.Background(), upstream, key, nil)
+	ctx := withProbeVia(context.Background(), netroute.Parse(upstreamProxy))
+	_, advertised, err := inventoryListing(ctx, upstream, key, nil)
 	if err != nil {
-		die("%v", err)
+		run.die("%v", err)
 	}
 	if !slices.Contains(advertised, required) {
-		die("model %s is not advertised by this gateway", shim.PyRepr(required))
+		run.die("model %s is not advertised by this gateway", shim.PyRepr(required))
 	}
-	rows, err := classifyWith(context.Background(), upstream, key, cacheFile, required, true, nil, &classifyFallback)
+	rows, err := classifyWith(ctx, upstream, key, cacheFile, required, true, nil, nil)
 	if err != nil {
-		die("%v", err)
+		run.die("%v", err)
 	}
 	previous, err := os.ReadFile(conf)
 	if err != nil {
-		die("%v", err)
+		run.die("%v", err)
 	}
 	prevActive, activeErr := os.ReadFile(activeRowsFile(conf))
 	rows = mergeActiveRows(rows, parseActiveRows(prevActive), required)
@@ -965,38 +966,36 @@ func ensureConfig(a *cliArgs, required, upstream, key, routeIdentity, cacheFile,
 			os.Remove(activeRowsFile(conf))
 		}
 	}
-	atExit(restore)
+	run.atExit(restore)
 	if err := replace([]byte(rendered)); err != nil {
-		die("%v", err)
+		run.die("%v", err)
 	}
 	if err := writeActiveRows(conf, rows); err != nil {
-		die("cannot write the translator's active row list: %v", err)
+		run.die("cannot write the translator's active row list: %v", err)
 	}
-	waitActiveTranslatorModel(a.ensurePort, key, required)
-	exitMu.Lock()
-	cleanups = cleanups[:len(cleanups)-1] // success: keep the new config
-	exitMu.Unlock()
+	run.waitActiveTranslatorModel(a.ensurePort, key, required)
+	run.discardLastCleanup()
 	return 0
 }
 
-func waitActiveTranslatorModel(port int, key, required string) {
+func (run *adapterRun) waitActiveTranslatorModel(port int, key, required string) {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		_, ids, err := inventoryListing(context.Background(), "http://127.0.0.1:"+strconv.Itoa(port), key, loopback)
 		if err != nil {
-			die("%v", err)
+			run.die("%v", err)
 		}
 		if slices.Contains(ids, required) {
 			return
 		}
 		if !time.Now().Before(deadline) {
-			die("translator has not activated the selected model")
+			run.die("translator has not activated the selected model")
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 }
 
-func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstreamProxy string,
+func (run *adapterRun) serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstreamProxy string,
 	extras map[string]string, env map[string]string, modelMap map[string]any) int {
 	usable, native, recyclesIDs := usableNative(rows)
 	// A degraded --print-config (Main's GH-592 branch: the probe failed and
@@ -1012,7 +1011,7 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 			fmt.Printf("EXIT=%s\n", util.NoModelReason(a.profile))
 			return 1
 		}
-		die("no usable models on this endpoint; refusing to start")
+		run.die("no usable models on this endpoint; refusing to start")
 	}
 
 	// Identifier handling is a per-profile opt-in; without it the shim forwards
@@ -1027,10 +1026,10 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 	// Native is a hard fast path: do not start the translator or create temp state
 	// when every usable row is plain Anthropic.
 	if a.auto && native && !a.printConfig {
-		return frontDirectlyFn(a, upstream, key, routeIdentity, usable, extras, randomDeviceID, modelMap)
+		return frontDirectlyFn(run, a, upstream, key, routeIdentity, usable, extras, randomDeviceID, modelMap)
 	}
 	if !a.printConfig && strings.TrimSpace(os.Getenv("CCMORPH_TRANSLATOR")) == "" {
-		return serveInProcess(a, inProcessSpec{
+		return run.serveInProcess(a, inProcessSpec{
 			rows:           rows,
 			usable:         usable,
 			recyclesIDs:    recyclesIDs,
@@ -1045,29 +1044,29 @@ func serve(a *cliArgs, rows []Row, required, upstream, key, routeIdentity, upstr
 		})
 	}
 
-	return serveExternalTranslator(a, inProcessSpec{
+	return run.serveExternalTranslator(a, inProcessSpec{
 		rows: rows, usable: usable, recyclesIDs: recyclesIDs,
 		upstream: upstream, key: key, routeIdentity: routeIdentity, upstreamProxy: upstreamProxy,
 		extras: extras, env: env, modelMap: modelMap, randomDeviceID: randomDeviceID,
 	})
 }
 
-func serveExternalTranslator(a *cliArgs, spec inProcessSpec) int {
+func (run *adapterRun) serveExternalTranslator(a *cliArgs, spec inProcessSpec) int {
 	rows, usable, recyclesIDs := spec.rows, spec.usable, spec.recyclesIDs
 	upstream, key, routeIdentity := spec.upstream, spec.key, spec.routeIdentity
 	upstreamProxy, extras, env, modelMap := spec.upstreamProxy, spec.extras, spec.env, spec.modelMap
 	randomDeviceID := spec.randomDeviceID
-	state := externalTranslatorState()
+	state := run.externalTranslatorState()
 	port, err := freePortFn()
 	if err != nil {
-		die("no free port: %v", err)
+		run.die("no free port: %v", err)
 	}
 	conf := filepath.Join(state, "config.json")
 
 	syscall.Umask(0o077)
 	renderBase, renderProxy := upstream, upstreamProxy
 	if a.budget != nil {
-		renderBase, err = startPaidForwarder(upstream, upstreamProxy, key, env, a.budget)
+		renderBase, err = run.startPaidForwarder(upstream, upstreamProxy, key, env, a.budget)
 		if err != nil {
 			_ = os.RemoveAll(state)
 			fmt.Println("EXIT=cannot guard this translated endpoint; use a supported HTTP gateway or relaunch without the budget knobs")
@@ -1082,15 +1081,15 @@ func serveExternalTranslator(a *cliArgs, spec inProcessSpec) int {
 	}
 	text := marshalConfig(cfg)
 	if err := os.WriteFile(conf, []byte(text), 0o600); err != nil {
-		die("%v", err)
+		run.die("%v", err)
 	}
 	os.Chmod(conf, 0o600)
 	if err := writeActiveRows(conf, rows); err != nil {
 		os.Remove(conf)
-		die("cannot write the translator's active row list: %v", err)
+		run.die("cannot write the translator's active row list: %v", err)
 	}
 
-	child, logPath := startExternalTranslator(conf, state, a.budget != nil)
+	child, logPath := run.startExternalTranslator(conf, state, a.budget != nil)
 
 	var shimProc atomic.Pointer[proc]
 	// shutdown stops the children, removes the credential and exits with status.
@@ -1101,7 +1100,7 @@ func serveExternalTranslator(a *cliArgs, spec inProcessSpec) int {
 	shutdown := func(status int) {
 		stopProcesses(shimProc.Load(), child)
 		os.Remove(conf)
-		exit(status)
+		run.exit(status)
 	}
 
 	ready := translatorReadiness{key: key, logPath: logPath}
@@ -1112,7 +1111,7 @@ func serveExternalTranslator(a *cliArgs, spec inProcessSpec) int {
 	if a.port != nil {
 		shimPort = *a.port
 	} else if shimPort, err = freePortFn(); err != nil {
-		die("no free port: %v", err)
+		run.die("no free port: %v", err)
 	}
 	why := []string{"prepare models selected mid-session"}
 	if recyclesIDs {
@@ -1171,33 +1170,33 @@ func (ready translatorReadiness) probe(port int, auth string) func() bool {
 	return func() bool { return servingFn(port, auth) }
 }
 
-func externalTranslatorState() string {
+func (run *adapterRun) externalTranslatorState() string {
 	tmpRoot := os.Getenv("TMPDIR")
 	if tmpRoot == "" {
 		tmpRoot = "/tmp"
 	}
 	state, err := os.MkdirTemp(tmpRoot, fmt.Sprintf("ccmorph-adapter-%d-", os.Getuid()))
 	if err != nil {
-		die("cannot create state directory: %v", err)
+		run.die("cannot create state directory: %v", err)
 	}
 	os.Chmod(state, 0o700)
-	atExit(func() { os.RemoveAll(state) })
+	run.atExit(func() { os.RemoveAll(state) })
 	return state
 }
 
-func startExternalTranslator(conf, state string, guarded bool) (*proc, string) {
+func (run *adapterRun) startExternalTranslator(conf, state string, guarded bool) (*proc, string) {
 	translator, translatorArgs := translatorCommand(conf)
 	if !executable(translator) {
 		os.Remove(conf)
-		die("translator not found or not executable: %s", translator)
+		run.die("translator not found or not executable: %s", translator)
 	}
 
 	logPath := filepath.Join(state, "translator.log")
 	logfile, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666)
 	if err != nil {
-		die("%v", err)
+		run.die("%v", err)
 	}
-	atExit(func() { logfile.Close() })
+	run.atExit(func() { logfile.Close() })
 	// stdin is /dev/null deliberately: the translator is an HTTP server that never
 	// reads stdin, and it must not inherit (and thus hold open) the controlling
 	// terminal, which would steal keystrokes from Claude Code's TUI.
@@ -1208,7 +1207,7 @@ func startExternalTranslator(conf, state string, guarded bool) (*proc, string) {
 	cmd.Stdout, cmd.Stderr = logfile, logfile
 	child, err := start(cmd)
 	if err != nil {
-		die("cannot start translator %s: %v", translator, err)
+		run.die("cannot start translator %s: %v", translator, err)
 	}
 	tether(selfPath(), child, state)
 	return child, logPath

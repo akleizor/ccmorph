@@ -741,19 +741,24 @@ func guardTypeCheck(t *testing.T, fset *token.FileSet, cfg types.Config, importP
 	return pkg, info
 }
 
-func isGlobalAssignment(expr ast.Expr, info *types.Info) bool {
+func globalRoot(expr ast.Expr, info *types.Info) *types.Var {
 	switch target := ast.Unparen(expr).(type) {
 	case *ast.Ident:
 		v, ok := info.Uses[target].(*types.Var)
-		return ok && v.Pkg() != nil && v.Parent() == v.Pkg().Scope()
+		if ok && v.Pkg() != nil && v.Parent() == v.Pkg().Scope() {
+			return v
+		}
 	case *ast.SelectorExpr:
-		return isGlobalAssignment(target.X, info) || isGlobalAssignment(target.Sel, info)
+		if info.Selections[target] == nil {
+			return globalRoot(target.Sel, info)
+		}
+		return globalRoot(target.X, info)
 	case *ast.IndexExpr:
-		return isGlobalAssignment(target.X, info)
+		return globalRoot(target.X, info)
 	case *ast.StarExpr:
-		return isGlobalAssignment(target.X, info)
+		return globalRoot(target.X, info)
 	}
-	return false
+	return nil
 }
 
 func writesFunctionField(target ast.Expr, values []ast.Expr, index int, info *types.Info) bool {
@@ -787,16 +792,55 @@ func scanExportedMutableHooks(fset *token.FileSet, files []*ast.File, pkg *types
 		}
 		findings = append(findings, fmt.Sprintf("%s: exported mutable hook var %s (%s)", fset.PositionFor(v.Pos(), false), v.Name(), v.Type()))
 	}
+	type effects struct {
+		writes bool
+		calls  []*types.Func
+	}
+	byFunc := map[*types.Func]effects{}
+	var exported []*ast.FuncDecl
 	for _, f := range files {
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || !ast.IsExported(fn.Name.Name) {
+			if !ok || fn.Body == nil {
 				continue
 			}
-			pos := fset.PositionFor(fn.Pos(), false)
-			if exportedMutatesGlobalOrHook(fn, info) {
-				findings = append(findings, fmt.Sprintf("%s: exported mutable hook setter %s", pos, fn.Name.Name))
+			obj := info.Defs[fn.Name].(*types.Func)
+			if obj.Exported() {
+				exported = append(exported, fn)
 			}
+			var e effects
+			for node := range ast.Preorder(fn.Body) {
+				e.writes = e.writes || mutatesGlobalOrHook(node, obj, info)
+				if call, ok := node.(*ast.CallExpr); ok {
+					if callee := calleeFunc(call, info); callee != nil && callee.Pkg() == pkg {
+						e.calls = append(e.calls, callee.Origin())
+					}
+				}
+			}
+			byFunc[obj] = e
+		}
+	}
+	var writes func(*types.Func, map[*types.Func]bool) bool
+	writes = func(fn *types.Func, seen map[*types.Func]bool) bool {
+		if seen[fn] {
+			return false
+		}
+		seen[fn] = true
+		e := byFunc[fn]
+		if e.writes {
+			return true
+		}
+		for _, callee := range e.calls {
+			if writes(callee, seen) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, fn := range exported {
+		if writes(info.Defs[fn.Name].(*types.Func), map[*types.Func]bool{}) {
+			pos := fset.PositionFor(fn.Pos(), false)
+			findings = append(findings, fmt.Sprintf("%s: exported mutable hook setter %s", pos, fn.Name.Name))
 		}
 	}
 	return findings
@@ -808,27 +852,125 @@ func isExportedSetter(name string) bool {
 	return ok && unicode.IsUpper(first)
 }
 
-func exportedMutatesGlobalOrHook(fn *ast.FuncDecl, info *types.Info) bool {
-	isMethodSetter := fn.Recv != nil && isExportedSetter(fn.Name.Name)
-	for node := range ast.Preorder(fn) {
-		switch stmt := node.(type) {
-		case *ast.AssignStmt:
-			for i, target := range stmt.Lhs {
-				if isGlobalAssignment(target, info) || (isMethodSetter && writesFunctionField(target, stmt.Rhs, i, info)) {
-					return true
-				}
-			}
-		case *ast.IncDecStmt:
-			if isGlobalAssignment(stmt.X, info) {
-				return true
-			}
-		case *ast.RangeStmt:
-			if stmt.Tok == token.ASSIGN && (isGlobalAssignment(stmt.Key, info) || isGlobalAssignment(stmt.Value, info)) {
+// The guard follows statically resolved same-package calls (including methods,
+// generic functions and closures in their bodies). From any exported entry
+// point it rejects assignment, increment/decrement, range assignment, the
+// named mutator calls, built-in delete/clear, and address-taking on package
+// variables, except the specific internal writes below. Taking the address of
+// a pure sync primitive and using its synchronization methods is not a hook.
+// This is a syntactic guard, not alias analysis or dynamic dispatch analysis.
+// Exported variables other than error sentinels and SetX methods assigning
+// function-valued fields are also rejected.
+func mutatesGlobalOrHook(node ast.Node, fn *types.Func, info *types.Info) bool {
+	writesGlobal := func(expr ast.Expr) bool {
+		v := globalRoot(expr, info)
+		return v != nil && !internalStateWrite(fn, v)
+	}
+	switch stmt := node.(type) {
+	case *ast.AssignStmt:
+		methodSetter := fn.Signature().Recv() != nil && isExportedSetter(fn.Name())
+		for i, target := range stmt.Lhs {
+			if writesGlobal(target) || (methodSetter && writesFunctionField(target, stmt.Rhs, i, info)) {
 				return true
 			}
 		}
+	case *ast.IncDecStmt:
+		return writesGlobal(stmt.X)
+	case *ast.RangeStmt:
+		return stmt.Tok == token.ASSIGN && (writesGlobal(stmt.Key) || writesGlobal(stmt.Value))
+	case *ast.UnaryExpr:
+		return stmt.Op == token.AND && globalRoot(stmt.X, info) != nil && !pureSyncPrimitive(info.TypeOf(stmt.X))
+	case *ast.CallExpr:
+		return writesGlobal(mutatorTarget(stmt, info))
 	}
 	return false
+}
+
+// Reviewed live write exceptions never permit address-taking. They are keyed
+// by both writer and storage, not by mutator name or type. They cannot suppress a new hook in the same function
+// or a write to the same storage from a new function.
+func internalStateWrite(fn *types.Func, v *types.Var) bool {
+	if fn.Pkg() != v.Pkg() || v.Exported() {
+		return false
+	}
+	pkg, ok := strings.CutPrefix(v.Pkg().Path(), "github.com/akleizor/ccmorph/")
+	if !ok {
+		return false
+	}
+	writer := fn.Name()
+	if recv := fn.Signature().Recv(); recv != nil {
+		writer = types.TypeString(recv.Type(), func(*types.Package) string { return "" }) + "." + writer
+	}
+	switch pkg + "." + v.Name() {
+	// Memos derived from file contents or the current executable.
+	case "util/paths.archiveMemos":
+		return writer == "archiveMemoPut"
+	case "ctxwindow.catalogueMemo":
+		return writer == "readCatalogueModels"
+	case "quota.tallyMemo":
+		return writer == "archiveObserver.monthTallies" || writer == "rememberMonth"
+	case "shim.priceMemo":
+		return writer == "*priceBook.readCacheDoc"
+	case "shim.dirNames":
+		return writer == "refreshNames"
+	case "util/bridge.currentCoreFP":
+		return writer == "currentCoreFingerprint"
+	case "util/bridge.antigravityRewriteREs":
+		return writer == "compiledAntigravityRewrites"
+	// Process-owned child FD, lock ownership, unique IDs and a signal checkpoint.
+	case "adapter.tetherIn":
+		return writer == "watchChild"
+	case "cli/store.liveFDs":
+		return writer == "holdLive" || writer == "ReleaseLive"
+	case "cli/store.liveEx":
+		return writer == "liveExclusiveLock" || writer == "setupUpgradeLive" || writer == "ReleaseLive"
+	case "agentproxy.agentLocks":
+		return writer == "lockAgent"
+	case "cli/install.installStagingSeq":
+		return writer == "installStagingPath"
+	case "shim.idCounter":
+		return writer == "*Server.uniqueID"
+	case "shim.progress":
+		return writer == "flushTranscriptResponses"
+	}
+	return false
+}
+
+func pureSyncPrimitive(typ types.Type) bool {
+	named, ok := types.Unalias(typ).(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "sync" {
+		return false
+	}
+	switch named.Obj().Name() {
+	case "Mutex", "RWMutex", "Once", "WaitGroup", "Cond":
+		return true
+	}
+	return false
+}
+
+func mutatorTarget(call *ast.CallExpr, info *types.Info) ast.Expr {
+	switch fun := ast.Unparen(call.Fun).(type) {
+	case *ast.Ident:
+		if b, ok := info.Uses[fun].(*types.Builtin); ok && (b.Name() == "delete" || b.Name() == "clear") {
+			return call.Args[0]
+		}
+	case *ast.SelectorExpr:
+		sel := info.Selections[fun]
+		if sel == nil || sel.Kind() == types.FieldVal {
+			return nil
+		}
+		var recv ast.Expr = fun.X
+		if sel.Kind() == types.MethodExpr {
+			recv = call.Args[0]
+		}
+		switch sel.Obj().Name() {
+		case "Store", "Swap", "CompareAndSwap", "Delete", "Clear", "Add", "Set", "Reset", "Put", "LoadOrStore", "LoadAndDelete", "CompareAndDelete":
+			if !pureSyncPrimitive(info.TypeOf(recv)) {
+				return recv
+			}
+		}
+	}
+	return nil
 }
 
 func typedGuardFixture(t *testing.T, tree fs.FS, imp types.Importer, scan typedGuardScan) []string {
@@ -869,6 +1011,26 @@ func (s *S) SetGlobal(v int) { globalV = v }
 func (s *S) SetStartInst(fn func()) { s.fn = fn }
 func (s *S) SetGatewayHooks(fn Hook) { s.value = fn }
 `)},
+		"pkg/mutators.go": {Data: []byte(`package pkg
+import ("sync"; "sync/atomic")
+var hook atomic.Pointer[func()]
+func SetAtomic(f func()) { hook.Store(&f) }
+var m sync.Map
+func SetMap(k, v any) { m.Store(k, v) }
+var tbl = map[string]func(){}
+func DropHook(k string) { delete(tbl, k) }
+func WipeHooks() { clear(tbl) }
+var aliasHook func()
+func AliasHook(f func()) { p := &aliasHook; *p = f }
+var privateHook func()
+func setHook(f func()) { privateHook = f }
+func PublicSet(f func()) { setHook(f) }
+func (s *S) PublicMethod(f func()) { s.privateMethod(f) }
+func (s *S) privateMethod(f func()) { setHook(f) }
+var once sync.Once
+var workers sync.WaitGroup
+func SyncOnly() { (&once).Do(func() {}); workers.Add(1); workers.Done() }
+`)},
 		"pkg/ok.go": {Data: []byte(`package pkg
 var Err error
 const ConstLabel = "x"
@@ -892,6 +1054,13 @@ var TestHook func()
 		"pkg/bad.go:15:1: exported mutable hook setter SetGlobal",
 		"pkg/bad.go:16:1: exported mutable hook setter SetStartInst",
 		"pkg/bad.go:17:1: exported mutable hook setter SetGatewayHooks",
+		"pkg/mutators.go:4:1: exported mutable hook setter SetAtomic",
+		"pkg/mutators.go:6:1: exported mutable hook setter SetMap",
+		"pkg/mutators.go:8:1: exported mutable hook setter DropHook",
+		"pkg/mutators.go:9:1: exported mutable hook setter WipeHooks",
+		"pkg/mutators.go:11:1: exported mutable hook setter AliasHook",
+		"pkg/mutators.go:14:1: exported mutable hook setter PublicSet",
+		"pkg/mutators.go:15:1: exported mutable hook setter PublicMethod",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("self-test findings = %q, want %q", got, want)
@@ -1029,24 +1198,30 @@ type httpServerOrigin struct {
 
 type httpServerShutdownCall struct {
 	pos  token.Pos
-	fn   *ast.FuncDecl
+	fn   ast.Node
 	recv httpFlowNode
 	ctx  ast.Expr
 }
 
+type httpServerCloseCall struct {
+	pos      token.Pos
+	recv     httpFlowNode
+	deferred bool
+}
+
 type httpServerFlow struct {
-	fset         *token.FileSet
-	pkg          *types.Package
-	info         *types.Info
-	edges        map[httpFlowNode][]httpFlowNode
-	params       map[*types.Func][]*types.Var
-	literals     []httpServerOrigin
-	serveSites   []httpServerOrigin
-	shutdowns    []httpServerShutdownCall
-	closeTargets map[*ast.FuncDecl]map[httpFlowNode]bool
-	ctxSources   map[*types.Var][]ast.Expr
-	ctxReturns   map[*types.Func][]ast.Expr
-	findings     []string
+	fset       *token.FileSet
+	pkg        *types.Package
+	info       *types.Info
+	edges      map[httpFlowNode][]httpFlowNode
+	params     map[*types.Func][]*types.Var
+	literals   []httpServerOrigin
+	serveSites []httpServerOrigin
+	shutdowns  []httpServerShutdownCall
+	closes     map[ast.Node][]httpServerCloseCall
+	ctxSources map[*types.Var][]ast.Expr
+	ctxReturns map[*types.Func][]ast.Expr
+	findings   []string
 }
 
 func (g *httpServerFlow) addEdge(src, dst httpFlowNode) {
@@ -1086,6 +1261,9 @@ func (g *httpServerFlow) nodeOf(expr ast.Expr) httpFlowNode {
 	case *ast.IndexExpr:
 		return g.nodeOf(e.X)
 	case *ast.CallExpr:
+		if isHTTPServerNew(e, g.info) {
+			return httpFlowNode{pos: e.Pos()}
+		}
 		if fn := calleeFunc(e, g.info); fn != nil && fn.Pkg() == g.pkg {
 			return httpFlowNode{obj: fn}
 		}
@@ -1094,7 +1272,14 @@ func (g *httpServerFlow) nodeOf(expr ast.Expr) httpFlowNode {
 }
 
 func calleeFunc(call *ast.CallExpr, info *types.Info) *types.Func {
-	switch fun := ast.Unparen(call.Fun).(type) {
+	funExpr := ast.Unparen(call.Fun)
+	switch e := funExpr.(type) {
+	case *ast.IndexExpr:
+		funExpr = ast.Unparen(e.X)
+	case *ast.IndexListExpr:
+		funExpr = ast.Unparen(e.X)
+	}
+	switch fun := funExpr.(type) {
 	case *ast.Ident:
 		fn, _ := info.Uses[fun].(*types.Func)
 		return fn
@@ -1229,52 +1414,64 @@ func isBuiltinAppend(call *ast.CallExpr, info *types.Info) bool {
 	return ok && b.Name() == "append"
 }
 
-func (g *httpServerFlow) recordCall(call *ast.CallExpr, curFn *ast.FuncDecl) {
+func servesHTTP(name string) bool {
+	switch name {
+	case "ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS":
+		return true
+	}
+	return false
+}
+
+func (g *httpServerFlow) recordHTTPUse(id *ast.Ident, parent ast.Node) {
+	fn, ok := g.info.Uses[id].(*types.Func)
+	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != "net/http" || fn.Signature().Recv() != nil || !servesHTTP(fn.Name()) {
+		return
+	}
+	pos := id.Pos()
+	if sel, ok := parent.(*ast.SelectorExpr); ok && sel.Sel == id {
+		pos = sel.Pos()
+	}
+	g.findings = append(g.findings, fmt.Sprintf("%s: package-level http.%s has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline", g.fset.PositionFor(pos, false), fn.Name()))
+}
+
+func (g *httpServerFlow) recordServeSelection(sel *ast.SelectorExpr, parent ast.Node) {
+	selection := g.info.Selections[sel]
+	if selection == nil || !servesHTTP(sel.Sel.Name) {
+		return
+	}
+	fn, ok := selection.Obj().(*types.Func)
+	if !ok || !isHTTPServer(fn.Signature().Recv().Type()) {
+		return
+	}
+	var recv httpFlowNode
+	if selection.Kind() == types.MethodVal {
+		recv = g.nodeOf(sel.X)
+	} else if call, ok := parent.(*ast.CallExpr); ok && ast.Unparen(call.Fun) == sel {
+		recv = g.nodeOf(call.Args[0])
+	}
+	g.serveSites = append(g.serveSites, httpServerOrigin{pos: sel.Pos(), node: recv})
+}
+
+func isHTTPServerNew(call *ast.CallExpr, info *types.Info) bool {
+	id, ok := ast.Unparen(call.Fun).(*ast.Ident)
+	return ok && info.Uses[id] == types.Universe.Lookup("new") && isHTTPServer(info.TypeOf(call))
+}
+
+func (g *httpServerFlow) recordCall(call *ast.CallExpr, scope, parent ast.Node) {
+	if isHTTPServerNew(call, g.info) {
+		node := g.nodeOf(call)
+		g.literals = append(g.literals, httpServerOrigin{pos: call.Pos(), node: node})
+		g.addEdge(g.nodeOf(call.Args[0]), node)
+		return
+	}
 	fn := calleeFunc(call, g.info)
 	if fn == nil {
 		return
 	}
-	// 1. Reject package-level http.ListenAndServe / ListenAndServeTLS / Serve / ServeTLS.
-	if fn.Pkg() != nil && fn.Pkg().Path() == "net/http" && fn.Signature().Recv() == nil {
-		switch fn.Name() {
-		case "ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS":
-			g.findings = append(g.findings, fmt.Sprintf("%s: package-level http.%s has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline", g.fset.PositionFor(call.Pos(), false), fn.Name()))
-			return
-		}
-	}
-	// 2. Inspect (*http.Server) method calls.
 	if fn.Signature().Recv() != nil && isHTTPServer(fn.Signature().Recv().Type()) {
-		sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
-		if !ok {
-			return
-		}
-		recv := g.nodeOf(sel.X)
-		switch fn.Name() {
-		case "Shutdown":
-			g.addEdge(recv, httpShutdownSink)
-			var ctxArg ast.Expr
-			if len(call.Args) > 0 {
-				ctxArg = call.Args[0]
-			}
-			g.shutdowns = append(g.shutdowns, httpServerShutdownCall{
-				pos:  call.Pos(),
-				fn:   curFn,
-				recv: recv,
-				ctx:  ctxArg,
-			})
-		case "Close":
-			if curFn != nil {
-				if g.closeTargets[curFn] == nil {
-					g.closeTargets[curFn] = map[httpFlowNode]bool{}
-				}
-				g.closeTargets[curFn][recv] = true
-			}
-		case "Serve", "ServeTLS", "ListenAndServe", "ListenAndServeTLS":
-			g.serveSites = append(g.serveSites, httpServerOrigin{pos: call.Pos(), node: recv})
-		}
+		g.recordServerCall(call, fn.Name(), scope, parent)
 		return
 	}
-	// 3. Propagate server and context arguments into same-package callees.
 	params, ok := g.params[fn]
 	if !ok {
 		return
@@ -1298,6 +1495,26 @@ func (g *httpServerFlow) recordCall(call *ast.CallExpr, curFn *ast.FuncDecl) {
 		}
 		if isContextType(p.Type()) {
 			g.ctxSources[p] = append(g.ctxSources[p], arg)
+		}
+	}
+}
+
+func (g *httpServerFlow) recordServerCall(call *ast.CallExpr, method string, scope, parent ast.Node) {
+	sel := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	recv, args := g.nodeOf(sel.X), call.Args
+	if g.info.Selections[sel].Kind() == types.MethodExpr {
+		recv, args = g.nodeOf(args[0]), args[1:]
+	}
+	switch method {
+	case "Shutdown":
+		g.addEdge(recv, httpShutdownSink)
+		g.shutdowns = append(g.shutdowns, httpServerShutdownCall{pos: call.Pos(), fn: scope, recv: recv, ctx: args[0]})
+	case "Close":
+		if scope != nil {
+			deferStmt, ok := parent.(*ast.DeferStmt)
+			g.closes[scope] = append(g.closes[scope], httpServerCloseCall{
+				pos: call.Pos(), recv: recv, deferred: ok && deferStmt.Call == call,
+			})
 		}
 	}
 }
@@ -1334,11 +1551,19 @@ func (g *httpServerFlow) recordCompositeLit(lit *ast.CompositeLit) {
 }
 
 func (g *httpServerFlow) walkNode(node ast.Node, curFn *ast.FuncDecl, curFnObj *types.Func) {
-	ast.Inspect(node, func(n ast.Node) bool {
-		if n == nil {
-			return false
+	ast.PreorderStack(node, nil, func(n ast.Node, stack []ast.Node) bool {
+		var parent ast.Node
+		for i := len(stack) - 1; i >= 0; i-- {
+			if _, paren := stack[i].(*ast.ParenExpr); !paren {
+				parent = stack[i]
+				break
+			}
 		}
 		switch s := n.(type) {
+		case *ast.Ident:
+			g.recordHTTPUse(s, parent)
+		case *ast.SelectorExpr:
+			g.recordServeSelection(s, parent)
 		case *ast.CompositeLit:
 			g.recordCompositeLit(s)
 		case *ast.AssignStmt:
@@ -1387,7 +1612,17 @@ func (g *httpServerFlow) walkNode(node ast.Node, curFn *ast.FuncDecl, curFnObj *
 				}
 			}
 		case *ast.CallExpr:
-			g.recordCall(s, curFn)
+			var scope ast.Node
+			if curFn != nil {
+				scope = curFn
+			}
+			for i := len(stack) - 1; i >= 0; i-- {
+				if fn, ok := stack[i].(*ast.FuncLit); ok {
+					scope = fn
+					break
+				}
+			}
+			g.recordCall(s, scope, parent)
 		}
 		return true
 	})
@@ -1474,44 +1709,30 @@ func (g *httpServerFlow) isBoundedCtx(expr ast.Expr, visiting map[types.Object]b
 }
 
 func (g *httpServerFlow) hasCloseFallback(sd httpServerShutdownCall) bool {
-	if sd.fn == nil {
-		return false
-	}
-	closed := g.closeTargets[sd.fn]
-	if len(closed) == 0 {
-		return false
-	}
-	if sd.recv.valid() {
-		if closed[sd.recv] {
+	reachable := g.reachableFrom(sd.recv)
+	for _, close := range g.closes[sd.fn] {
+		if (close.deferred || close.pos > sd.pos) && reachable[close.recv] {
 			return true
 		}
-		for n := range g.reachableFrom(sd.recv) {
-			if closed[n] {
-				return true
-			}
-		}
-		return false
 	}
-	return true
+	return false
 }
 
-// scanMissingHTTPShutdown enforces three invariants on every non-test package:
-//  1. No package-level http.ListenAndServe / ListenAndServeTLS / Serve / ServeTLS.
-//  2. Every http.Server composite literal (and every external *http.Server calling
-//     Serve) reaches a (*http.Server).Shutdown call along its own value flow.
-//  3. Every (*http.Server).Shutdown(ctx) call receives a context derived from
-//     context.WithTimeout or context.WithDeadline and has a (*http.Server).Close()
-//     fallback in the same function.
+// scanMissingHTTPShutdown rejects all references to net/http's package-level
+// serving functions. Each Server allocation and serving method selection must
+// reach Shutdown along its receiver's value flow. Shutdown must use a timeout
+// or deadline and share a function body with a later or deferred Close on the
+// same server. This is a source-order check, not a control-flow proof.
 func scanMissingHTTPShutdown(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 	g := &httpServerFlow{
-		fset:         fset,
-		pkg:          pkg,
-		info:         info,
-		edges:        map[httpFlowNode][]httpFlowNode{},
-		params:       map[*types.Func][]*types.Var{},
-		closeTargets: map[*ast.FuncDecl]map[httpFlowNode]bool{},
-		ctxSources:   map[*types.Var][]ast.Expr{},
-		ctxReturns:   map[*types.Func][]ast.Expr{},
+		fset:       fset,
+		pkg:        pkg,
+		info:       info,
+		edges:      map[httpFlowNode][]httpFlowNode{},
+		params:     map[*types.Func][]*types.Var{},
+		closes:     map[ast.Node][]httpServerCloseCall{},
+		ctxSources: map[*types.Var][]ast.Expr{},
+		ctxReturns: map[*types.Func][]ast.Expr{},
 	}
 	g.collectFuncDecls(files)
 	for _, f := range files {
@@ -1595,6 +1816,33 @@ func run() error { return http.ListenAndServe(":8080", nil) }
 			want:  []string{"sample/server.go:3:27: package-level http.ListenAndServe has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline"},
 		},
 		{
+			name: "indirect package-level Serve rejected",
+			server: `package sample
+import "net/http"
+func run() { f := http.ListenAndServe; _ = f(":0", nil) }
+`,
+			extra: "package sample",
+			want:  []string{"sample/server.go:3:19: package-level http.ListenAndServe has no bounded Shutdown; construct an http.Server and call Shutdown with a deadline"},
+		},
+		{
+			name: "new server with Serve method value rejected",
+			server: `package sample
+import "net/http"
+func run() { s := new(http.Server); f := s.Serve; _ = f(nil) }
+`,
+			extra: "package sample",
+			want:  []string{"sample/server.go:3:19: http.Server never reaches Shutdown"},
+		},
+		{
+			name: "Serve method value on a supplied server rejected",
+			server: `package sample
+import "net/http"
+func run(s *http.Server) { f := s.Serve; _ = f(nil) }
+`,
+			extra: "package sample",
+			want:  []string{"sample/server.go:3:33: served http.Server never reaches Shutdown"},
+		},
+		{
 			name: "close only server rejected",
 			server: `package sample
 import httpalias "net/http"
@@ -1649,6 +1897,21 @@ func run() {
 `,
 			extra: "package sample",
 			want:  []string{"sample/server.go:8:6: http.Server.Shutdown missing Close() fallback in same function"},
+		},
+		{
+			name: "Close before Shutdown rejected",
+			server: strings.Replace(cleanServer, `if err := s.Shutdown(ctx); err != nil {
+		_ = s.Close()
+	}`, `s.Close(); _ = s.Shutdown(ctx)`, 1),
+			extra: "package sample",
+			want:  []string{"sample/server.go:8:17: http.Server.Shutdown missing Close() fallback in same function"},
+		},
+		{
+			name: "new server with method value and deferred Close passes",
+			server: strings.NewReplacer("&http.Server{}", "new(http.Server)", "_ = s.Serve(nil)", "f := s.Serve; _ = f(nil)", `if err := s.Shutdown(ctx); err != nil {
+		_ = s.Close()
+	}`, `defer s.Close(); _ = s.Shutdown(ctx)`).Replace(cleanServer),
+			extra: "package sample",
 		},
 		{
 			name: "imported server with no literal rejected",

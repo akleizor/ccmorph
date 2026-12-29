@@ -80,7 +80,8 @@ func listModels(l *runtimeEnv, name, mode string) int {
 			return 1
 		}
 		defer session.providerStop()
-		listing, ok = (&contextProjector{env: l}).modelsBridge(session.provider.port, session.provider.key)
+		provider := session.providerSnapshot()
+		listing, ok = (&contextProjector{env: l}).modelsBridge(provider.port, provider.key)
 	} else {
 		listing, ok = (&contextProjector{env: l}).modelsJSON(name)
 	}

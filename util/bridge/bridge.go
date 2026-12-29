@@ -320,10 +320,9 @@ func IsCoreIdentityOlder(got, want string) bool {
 // running `<path> --version` — the one entry every ccmorph release answers
 // before reading config or the network (cli/main.go). It returns "" when the
 // file cannot be run, does not answer in time, or names no release: a caller
-// must not guess a release from a timestamp. BinaryIdentity stamps the
-// RUNNING process's version (currentCoreVersion) onto whatever path it is
-// handed, so it can name this process's release but never another file's —
-// asking the binary is the only way to learn the release installed on disk.
+// must not guess a release from a timestamp. BinaryIdentity(path, version)
+// stamps the caller-supplied version onto the fingerprint; it does not learn
+// the installed release from the file. Ask the binary to verify that release.
 func BinaryFileVersion(path string) string {
 	if path == "" {
 		return ""

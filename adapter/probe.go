@@ -106,12 +106,6 @@ var (
 	probeVia   *url.URL
 )
 
-func setProbeVia(u *url.URL) {
-	probeViaMu.Lock()
-	probeVia = u
-	probeViaMu.Unlock()
-}
-
 type probeViaKey struct{}
 
 func withProbeVia(ctx context.Context, u *url.URL) context.Context {

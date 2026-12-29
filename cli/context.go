@@ -531,7 +531,7 @@ func (flow *contextProjector) diagnostics(name string, pctInEnv bool, pct, maxou
 
 func (s *sessionState) contextProjection() contextProjection {
 	s.run.chosen = make(map[string]bool)
-	return contextProjection{metered: s.routes.adapter.ticket.Metered(), usageHook: s.routes.provider.usageHook, chosen: s.run.chosen, startProbe: s.startProbe}
+	return contextProjection{metered: s.routes.adapter.ticket.Metered(), usageHook: s.routes.providerSnapshot().usageHook, chosen: s.run.chosen, startProbe: s.startProbe}
 }
 
 func (s *sessionState) startProbe(name string) {

@@ -641,7 +641,13 @@ Lifecycle, per adapter (shared by every session and model of one profile):
 5. Hand the profile's loopback port back over the owner-only Unix control socket (`run/daemon.sock`) on a streaming `/lease` connection.
 6. Rewrite `ANTHROPIC_BASE_URL` to that port, then launch Claude Code.
 
-Steps 4 and 5 run once per profile and conf stamp (a rotated key or `base_url` evicts the cached instance once drained, and an upgraded binary drains an auto-spawned daemon smoothly by unlinking `daemon.sock` so new launches start on the new binary while active sessions finish). Each launch holds its `/lease` Unix socket connection open for the life of the session (`role="session"` for the launcher's own profile, `role="subagent"` for router subagent picks so `ccmorph hop` ignores subagent routes, #1022). Closing the lease or killing the launcher (`SIGKILL`) closes the socket immediately via the kernel, releasing the lease with zero `route-hold` child processes and zero `.adapter.*` flock files. `ccmorph hop` and `ccmorph sessions` query `GET /sessions` on `daemon.sock` (falling back to `ops.SessionAdapter` in `cli/ops` for private guarded adapters). When supervised via `ccmorph serve --listen ...`, the same daemon serves external `/p/<profile>/...` HTTP clients and local `daemon.sock` leases from one process; an auto-spawned daemon exits cleanly after an idle grace with zero leases. Provider bridges (`cliproxyapi`) keep their shared bridge lock. `--parent-pid` stays for guarded ticket launches and tests; `--port` runs until signalled.
+Steps 4 and 5 run once per profile and conf stamp (a rotated key or `base_url` evicts the cached instance once drained, and an upgraded binary drains an auto-spawned daemon smoothly by unlinking `daemon.sock` so new launches start on the new binary while active sessions finish). Each launch holds its `/lease` Unix socket connection open for the life of the session (`role="session"` for the launcher's own profile, `role="subagent"` for router subagent picks so `ccmorph hop` ignores subagent routes, #1022). Closing the lease or killing the launcher (`SIGKILL`) closes the socket immediately via the kernel, releasing the lease with zero `route-hold` child processes and zero `.adapter.*` flock files. `ccmorph hop` and `ccmorph sessions` query `GET /sessions` on `daemon.sock` (falling back to `ops.SessionAdapter` in `cli/ops` for private guarded adapters). When supervised via `ccmorph serve --listen ...`, the same daemon serves external `/p/<profile>/...` HTTP clients and local `daemon.sock` leases from one process; an auto-spawned daemon exits cleanly after an idle grace with zero active adapter leases and zero in-flight routed requests. Provider bridges (`cliproxyapi`) keep their shared bridge lock. `--parent-pid` stays for guarded ticket launches and tests; `--port` runs until signalled.
+
+`Drain()` and the unsupervised idle exit (`expireIdleDaemon`) both require
+zero active adapter leases and zero in-flight routed requests
+(`routes.InFlight() == 0`) before shutdown. `ReleaseLease` and `routesIdle`
+recheck both conditions when the last lease or routed request finishes, so
+whichever finishes last completes a pending drain.
 
 ```
   [stopped]
@@ -650,14 +656,13 @@ Steps 4 and 5 run once per profile and conf stamp (a rotated key or `base_url` e
   [starting]
       |  StartControl() binds 0600 run/daemon.sock, arms idle timer (auto mode),
       v  releases DaemonLockPath
-  [serving: leases >= 0] <--------------------------+
-      |  POST /lease (streaming HTTP over Unix sock) |  new /lease cancels
-      |  starts in-process adapter.StartInstance     |  idle timer
-      v                                              |
-  [leases == 0] ---> (idle grace expires OR /drain) -+
-      |  under d.mu: closed = true, draining = true, unlink daemon.sock
+  [serving: adapter leases and routed requests]
+      |  POST /lease streams over the Unix socket and cancels the idle timer
+      |  /drain seals admission and unlinks daemon.sock immediately;
+      |  idle expiry seals admission only when both counts are zero
       v
   [draining]  (new /lease -> HTTP 503 + X-Ccmorph-Draining: 1; client retries)
+      |  both counts are zero: mark closed under d.mu
       |  bounded http.Server.Shutdown() + adapter instance Shutdown()
       v
   [stopped]

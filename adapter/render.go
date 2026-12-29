@@ -150,7 +150,7 @@ func marshalConfig(cfg translator.Config) string {
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(cfg); err != nil {
-		die("cannot encode translator config: %v", err)
+		panic(fmt.Errorf("cannot encode translator config: %w", err))
 	}
 	return buf.String()
 }

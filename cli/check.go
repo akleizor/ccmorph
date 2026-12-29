@@ -68,7 +68,8 @@ func (flow *doctorRunner) check(args []string) int {
 		} else {
 			defer session.providerStop()
 			timeout := bridge.BridgeDriverForConf(flow.env.conf(name)).CheckTimeout
-			r = adapter.Check("http://127.0.0.1:"+session.provider.port, session.provider.key, wire, "", false, anthropic, timeout)
+			provider := session.providerSnapshot()
+			r = adapter.Check("http://127.0.0.1:"+provider.port, provider.key, wire, "", false, anthropic, timeout)
 		}
 	default:
 		flow.env.err("profile '" + name + "' has type '" + typ + "', which check cannot ask")

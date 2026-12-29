@@ -205,8 +205,8 @@ func TestLongLivedEndpointRefusesBadInputsBeforeStarting(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			output := captureStdio(t)
-			code, did := exits(t, func() {
-				Main([]string{"demo", "--auto", "--port", strconv.Itoa(tc.port), "--inbound-token-file", tc.file})
+			code, did := exits(t, func(run *adapterRun) {
+				run.runMain([]string{"demo", "--auto", "--port", strconv.Itoa(tc.port), "--inbound-token-file", tc.file})
 			})
 			text := output()
 			if !did || code == 0 {

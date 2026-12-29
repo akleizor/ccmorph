@@ -60,7 +60,7 @@ var stages = map[string]func(l *launchController, args []string) int{
 		if code != 0 {
 			return 10
 		}
-		return (&contextProjector{env: l.env}).projectSettings(name, saved, opts, penv, l.session.routes.provider.usageHook)
+		return (&contextProjector{env: l.env}).projectSettings(name, saved, opts, penv, l.session.routes.providerSnapshot().usageHook)
 	},
 	"--adapter-start": func(l *launchController, args []string) int { // <profile> [model]
 		a := pad(args[1:], 2)

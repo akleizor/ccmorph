@@ -29,6 +29,8 @@ type listingTransport struct {
 	calls []string
 }
 
+var classifyFallback error // legacy classification tests share the fallback seam
+
 func (l *listingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	l.mu.Lock()
 	l.calls = append(l.calls, r.Method+" "+r.URL.Path)

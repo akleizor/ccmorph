@@ -50,11 +50,12 @@ type profileStore struct {
 
 // sessionState coordinates one launch and owns its child and resume state.
 type sessionState struct {
-	env    *runtimeEnv
-	mu     *sync.Mutex
-	routes *adapterSession
-	proxy  *proxySession
-	run    *sessionRunState
+	stopGate chan struct{} // binary semaphore held through external helper cleanup
+	env      *runtimeEnv
+	mu       *sync.Mutex
+	routes   *adapterSession
+	proxy    *proxySession
+	run      *sessionRunState
 }
 
 // adapterSession owns the launch's backend holds and reachability observations.
@@ -91,7 +92,7 @@ func newAdapterSession(env *runtimeEnv) *adapterSession {
 func bindSession(env *runtimeEnv, mu *sync.Mutex, adapter *adapterState, provider *providerState, run *sessionRunState, proxyState *proxyState) *sessionState {
 	routes := &adapterSession{env: env, mu: mu, adapter: adapter, provider: provider}
 	proxy := &proxySession{env: env, routes: routes, state: proxyState}
-	return &sessionState{env: env, mu: mu, routes: routes, proxy: proxy, run: run}
+	return &sessionState{env: env, mu: mu, routes: routes, proxy: proxy, run: run, stopGate: make(chan struct{}, 1)}
 }
 
 func newLaunchController(env *runtimeEnv) *launchController {
@@ -455,6 +456,9 @@ func (l *sessionState) signals(ch chan os.Signal, stop <-chan struct{}, sigExit 
 }
 
 func (l *sessionState) stopHelpers() {
+	l.stopGate <- struct{}{}
+	defer func() { <-l.stopGate }()
+
 	l.proxy.swapAgents(nil).stop()
 	l.routes.providerStop()
 	l.routes.adapterStop()

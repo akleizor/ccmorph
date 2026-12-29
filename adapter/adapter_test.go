@@ -68,26 +68,21 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-type exited int
-
-// exits runs fn with the process exit turned into a recoverable event.
-func exits(t *testing.T, fn func()) (code int, did bool) {
+// exits runs fn with a private lifecycle and recovers its exit status.
+func exits(t *testing.T, fn func(*adapterRun)) (code int, did bool) {
 	t.Helper()
-	old := exitFn
-	exitFn = func(c int) { panic(exited(c)) }
-	exiting.Store(false)
+	run := &adapterRun{}
+	defer run.runCleanups()
 	defer func() {
-		exitFn = old
-		exiting.Store(false)
 		if r := recover(); r != nil {
-			e, ok := r.(exited)
+			e, ok := r.(exitStatus)
 			if !ok {
 				panic(r)
 			}
 			code, did = int(e), true
 		}
 	}()
-	fn()
+	fn(run)
 	return 0, false
 }
 
@@ -731,7 +726,7 @@ func TestPreFixCacheIsDroppedPostFixKept(t *testing.T) { // test_old_versioned_a
 
 func stubProfile(t *testing.T, env map[string]string) {
 	t.Helper()
-	swap(t, &profileEnvFn, func(string) map[string]string { return env })
+	swap(t, &profileEnvFn, func(*adapterRun, string) map[string]string { return env })
 	swap(t, &detachStdin, false)
 }
 
@@ -754,7 +749,7 @@ func TestSelectedModelMapIsClassifiedAndForwarded(t *testing.T) { // test_select
 			return []Row{row("anthropic")}, nil
 		})
 		var gotMap map[string]any
-		swap(t, &frontDirectlyFn, func(_ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, m map[string]any) int {
+		swap(t, &frontDirectlyFn, func(_ *adapterRun, _ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, m map[string]any) int {
 			gotMap = m
 			return 0
 		})
@@ -812,8 +807,6 @@ func TestNativeLaunchRejectsMappedChatBeforeUpstreamPost(t *testing.T) { // test
 			})
 			edge := portOutsideTheEphemeralPool(t)
 			swap(t, &freePortFn, func() (int, error) { return edge, nil })
-			swap(t, &exitFn, func(int) { runtime.Goexit() })
-			exiting.Store(false)
 			swap(t, &parentPoll, 100*time.Millisecond)
 			parent := exec.Command("sleep", "120")
 			parent.Start()
@@ -894,7 +887,7 @@ func TestCachedNativeMainNeedsNoTranslator(t *testing.T) { // test_cached_native
 	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { panic("probe") })
 	swap(t, &freePortFn, func() (int, error) { panic("translator state") })
 	upstream := ""
-	swap(t, &frontDirectlyFn, func(_ *cliArgs, up, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
+	swap(t, &frontDirectlyFn, func(_ *adapterRun, _ *cliArgs, up, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
 		upstream = up
 		return 0
 	})
@@ -915,12 +908,12 @@ func TestAModelMustBeNamedWhenTheGatewayOffersNoList(t *testing.T) { // issue #3
 		return nil, nil, refusingStatus{404}
 	})
 	swap(t, &dialectAutoFn, func(_ context.Context, _, _, _ string) (string, string, int) { panic("no probe can name a model") })
-	swap(t, &frontDirectlyFn, func(_ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
+	swap(t, &frontDirectlyFn, func(_ *adapterRun, _ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
 		panic("nothing is served")
 	})
 	stdio := captureStdio(t)
 	var status int
-	exits(t, func() { status = Main([]string{"demo", "--auto"}) })
+	exits(t, func(run *adapterRun) { status = run.runMain([]string{"demo", "--auto"}) })
 	if status != 1 {
 		t.Fatalf("Main = %d, want 1 (a launch without a model on a listless gateway must refuse)", status)
 	}
@@ -941,12 +934,12 @@ func TestAutoLaunchWithNoModelAndNoKnownProtocolNamesTheFixIssue862(t *testing.T
 	swap(t, &profileDirs, dir)
 	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway"})
 	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) { return nil, nil })
-	swap(t, &frontDirectlyFn, func(_ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
+	swap(t, &frontDirectlyFn, func(_ *adapterRun, _ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
 		panic("nothing is served")
 	})
 	stdio := captureStdio(t)
 	var status int
-	exits(t, func() { status = Main([]string{"demo", "--auto"}) })
+	exits(t, func(run *adapterRun) { status = run.runMain([]string{"demo", "--auto"}) })
 	if status != 1 {
 		t.Fatalf("Main = %d, want 1", status)
 	}
@@ -995,14 +988,14 @@ func TestARefusedListingNamesItsTrueCause(t *testing.T) { // issues #357, #374
 			swap(t, &profileDirs, dir)
 			stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway"})
 			inferences := tc.setup(t)
-			swap(t, &frontDirectlyFn, func(_ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
+			swap(t, &frontDirectlyFn, func(_ *adapterRun, _ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
 				panic("nothing is served")
 			})
 			stdio := captureStdio(t)
 			// The refusal must be Main's own return, never a death on the way:
 			// exits discards the intercepted code, so a die leaves status 0.
 			var status int
-			exits(t, func() { status = Main(tc.argv) })
+			exits(t, func(run *adapterRun) { status = run.runMain(tc.argv) })
 			if status != 1 {
 				t.Fatalf("Main = %d, want 1", status)
 			}
@@ -1038,13 +1031,13 @@ func TestAWarmCacheIsNotAModelChoice(t *testing.T) { // issue #357
 		return nil, nil, refusingStatus{404}
 	})
 	served := false
-	swap(t, &frontDirectlyFn, func(_ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
+	swap(t, &frontDirectlyFn, func(_ *adapterRun, _ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
 		served = true
 		return 0
 	})
 	stdio := captureStdio(t)
 	var status int
-	exits(t, func() { status = Main([]string{"demo", "--auto"}) })
+	exits(t, func(run *adapterRun) { status = run.runMain([]string{"demo", "--auto"}) })
 	if served {
 		t.Fatal("a warm cache fronted a session with no model chosen")
 	}
@@ -1092,7 +1085,7 @@ func refuseMessages(t *testing.T, status int, body string) *refusingTransport {
 	t.Helper()
 	gw := &refusingTransport{status: status, body: body}
 	swap(t, &probeClient, func() *http.Client { return &http.Client{Transport: gw} })
-	swap(t, &frontDirectlyFn, func(_ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
+	swap(t, &frontDirectlyFn, func(_ *adapterRun, _ *cliArgs, _, _, _ string, _ []Row, _ map[string]string, _ bool, _ map[string]any) int {
 		panic("a refused message must not front a session")
 	})
 	return gw
@@ -1137,7 +1130,7 @@ func TestARefusedMessageEndsTheLaunchWithItsStatusAndText(t *testing.T) { // iss
 			gw := refuseMessages(t, standIn.status, standIn.body)
 			stdio := captureStdio(t)
 			var status int
-			exits(t, func() { status = Main([]string{"demo", "--auto", "--model", "eta-opus-1"}) })
+			exits(t, func(run *adapterRun) { status = run.runMain([]string{"demo", "--auto", "--model", "eta-opus-1"}) })
 			if status != 1 {
 				t.Fatalf("Main = %d, want 1 (a refused message must not start a session)", status)
 			}
@@ -1177,7 +1170,7 @@ func TestARefusedMessageIsNotSettledAgainstTheNextLaunch(t *testing.T) { // issu
 	for launch := 1; launch <= 2; launch++ {
 		stdio := captureStdio(t)
 		var status int
-		exits(t, func() { status = Main([]string{"demo", "--auto", "--model", "eta-opus-1"}) })
+		exits(t, func(run *adapterRun) { status = run.runMain([]string{"demo", "--auto", "--model", "eta-opus-1"}) })
 		out := stdio()
 		if status != 1 || !strings.Contains(out, "EXIT=") || !strings.Contains(out, "HTTP 402") ||
 			!strings.Contains(out, "Insufficient balance: top up your account to continue") ||
@@ -1208,7 +1201,7 @@ func TestALegacyCachedRefusalIsReaskedNotServed(t *testing.T) { // issue #375
 	gw := refuseMessages(t, 402, `{"error":{"message":"Insufficient balance: top up your account to continue"}}`)
 	stdio := captureStdio(t)
 	var status int
-	exits(t, func() { status = Main([]string{"demo", "--auto", "--model", "eta-opus-1"}) })
+	exits(t, func(run *adapterRun) { status = run.runMain([]string{"demo", "--auto", "--model", "eta-opus-1"}) })
 	out := stdio()
 	if status != 1 || !strings.Contains(out, "EXIT=") || !strings.Contains(out, "HTTP 402") ||
 		!strings.Contains(out, "Insufficient balance: top up your account to continue") {
@@ -1315,8 +1308,8 @@ func TestDirectRouteReadinessNeedsNoModelList(t *testing.T) { // issue #357
 	probes := 0
 	swap(t, &answeredFn, func(port int) bool { probes++; shut(); return true })
 	stdio := captureStdio(t)
-	code, did := exits(t, func() {
-		frontDirectly(&cliArgs{profile: "demo", reserved: -1}, "https://gateway", "k", "id",
+	code, did := exits(t, func(run *adapterRun) {
+		run.frontDirectly(&cliArgs{profile: "demo", reserved: -1}, "https://gateway", "k", "id",
 			[]Row{row("anthropic")}, map[string]string{"CCMORPH_USER_AGENT": "ua/{version}"}, false, nil)
 	})
 	if !did || code != 1 { // the fake shim's exit must be what stops the loop
@@ -1341,8 +1334,8 @@ func spawnedDirect(t *testing.T, extras map[string]string, randomDeviceID bool) 
 		return nil, fmt.Errorf("abandoned")
 	})
 	swap(t, &freePortFn, func() (int, error) { return 45999, nil })
-	exits(t, func() {
-		frontDirectly(&cliArgs{profile: "demo", reserved: -1}, "https://gateway", "k", "id", []Row{row("anthropic")}, extras, randomDeviceID, nil)
+	exits(t, func(run *adapterRun) {
+		run.frontDirectly(&cliArgs{profile: "demo", reserved: -1}, "https://gateway", "k", "id", []Row{row("anthropic")}, extras, randomDeviceID, nil)
 	})
 	if gotEnv == nil {
 		t.Fatal("the shim was never started")
@@ -1388,8 +1381,8 @@ func TestWaitReadyEndsOnTheProbeTheChildOrTheDeadline(t *testing.T) {
 	dead := make(chan struct{})
 	close(dead)
 	var reported = true
-	code, did := exits(t, func() {
-		waitReady(&cliArgs{}, exit, &proc{done: dead},
+	code, did := exits(t, func(run *adapterRun) {
+		waitReady(&cliArgs{}, run.exit, &proc{done: dead},
 			func() bool { t.Error("the probe ran after the child had exited"); return true },
 			func(exited bool) { reported = exited })
 	})
@@ -1401,8 +1394,8 @@ func TestWaitReadyEndsOnTheProbeTheChildOrTheDeadline(t *testing.T) {
 	// launch that pretends to be healthy.
 	swap(t, &readyTimeout, time.Duration(0)) // the deadline is born passed; no clock is waited on
 	reported = true
-	code, did = exits(t, func() {
-		waitReady(&cliArgs{}, exit, &proc{},
+	code, did = exits(t, func(run *adapterRun) {
+		waitReady(&cliArgs{}, run.exit, &proc{},
 			func() bool { return false },
 			func(exited bool) { reported = exited })
 	})
@@ -1452,7 +1445,7 @@ func TestLaunchShimOwnsTheOrderAndTheEnv(t *testing.T) {
 	})
 	stdio := captureStdio(t)
 	var shimSlot atomic.Pointer[proc]
-	code, did := exits(t, func() {
+	code, did := exits(t, func(run *adapterRun) {
 		launchShim(a, shimLaunch{
 			opts:   shim.Options{Port: port},
 			route:  map[string]any{"profile": "demo"},
@@ -1460,7 +1453,7 @@ func TestLaunchShimOwnsTheOrderAndTheEnv(t *testing.T) {
 			key:    "k",
 			shutdown: func(status int) {
 				steps = append(steps, "shutdown")
-				exit(status)
+				run.exit(status)
 			},
 			shim:   &shimSlot,
 			before: func() { steps = append(steps, "before") },
@@ -1849,7 +1842,7 @@ func TestProfileEnvRunsThePackagedCommand(t *testing.T) { // test_profile_env_so
 		path, argv = cmd.Path, cmd.Args
 		return "ANTHROPIC_API_KEY=k\n", "", 0
 	})
-	got := profileEnv("p; nope")
+	got := (&adapterRun{}).profileEnv("p; nope")
 	if !reflect.DeepEqual(got, map[string]string{"ANTHROPIC_API_KEY": "k"}) {
 		t.Fatalf("env %v", got)
 	}
@@ -1961,7 +1954,7 @@ func TestEnsureConfigPollBypassesAmbientProxy(t *testing.T) { // InventoryLoopba
 	port, _ := strconv.Atoi(translator[strings.LastIndex(translator, ":")+1:])
 	identity := hashHex("[" + q(up) + ", " + q(key) + "]")
 	a := &cliArgs{profile: "p", ensureConfig: conf, ensurePort: port, ensureIdentity: identity}
-	if got := ensureConfig(a, "m1", up, key, identity, "", "", map[string]string{}); got != 0 {
+	if got := (&adapterRun{}).ensureConfig(a, "m1", up, key, identity, "", "", map[string]string{}); got != 0 {
 		t.Fatalf("ensureConfig = %d", got)
 	}
 	b, _ := os.ReadFile(conf)
@@ -2060,8 +2053,8 @@ func TestTranslatorOverrideStartsStubWithConfigJSON(t *testing.T) {
 		{Model: "m-chat", Dialect: "chat", Status: 200},
 	}
 	captureStdio(t)
-	exits(t, func() {
-		serve(&cliArgs{profile: "demo", reserved: -1}, rows, "", "https://gateway", "k", "id", "",
+	exits(t, func(run *adapterRun) {
+		run.serve(&cliArgs{profile: "demo", reserved: -1}, rows, "", "https://gateway", "k", "id", "",
 			map[string]string{"CCMORPH_USER_AGENT": "ua/{version}"}, map[string]string{}, nil)
 	})
 	var argv []string
@@ -2097,8 +2090,8 @@ func TestEnsureConfigRollbackOnFailure(t *testing.T) {
 		return []Row{{Model: req, Dialect: "chat", Status: 200}}, nil
 	})
 	captureStdio(t)
-	if code, did := exits(t, func() {
-		ensureConfig(&cliArgs{ensureConfig: conf, ensurePort: 45999, ensureIdentity: "id"},
+	if code, did := exits(t, func(run *adapterRun) {
+		run.ensureConfig(&cliArgs{ensureConfig: conf, ensurePort: 45999, ensureIdentity: "id"},
 			"m-chat", "https://gw", "k", "id", "", "", nil)
 	}); !did || code != 1 {
 		t.Fatalf("ensureConfig exited %d (exited %v), want 1", code, did)
@@ -2171,16 +2164,13 @@ func TestAutoLaunchWithoutModelIsBoundedBySelectDeadline(t *testing.T) {
 	done := make(chan struct{})
 	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) {
 		<-stalled
+		defer close(done)
 		runtime.Goexit() // a real deadline exits the entire process
 		return nil, nil
 	})
 	output := captureStdio(t)
 	code := make(chan int, 1)
-	swap(t, &exitFn, func(c int) { code <- c; runtime.Goexit() })
-	t.Cleanup(func() { exiting.Store(false) })
-	exiting.Store(false)
-
-	go func() { defer close(done); Main([]string{"demo", "--auto"}) }()
+	go func() { code <- Main([]string{"demo", "--auto"}) }()
 	defer func() { close(stalled); <-done }()
 	select {
 	case got := <-code:
@@ -2291,8 +2281,8 @@ func TestPrintConfigPrintsDespiteAProbeFailure(t *testing.T) { // test_print_con
 	// #164), so when the profile's proxy is not listening the probe failure is
 	// a note, never a preemption of the print: exit 0, the redacted config on
 	// stdout, the refused dial named on stderr.
-	noAmbientProxy(t)       // this machine's own exemptions would route past the dead proxy (GH-774)
-	swap(t, &probeVia, nil) // Main sets it from the profile and never resets it
+	noAmbientProxy(t) // this machine's own exemptions would route past the dead proxy (GH-774)
+	swap(t, &probeVia, nil)
 	stubProfile(t, map[string]string{"ANTHROPIC_API_KEY": "abc123", "ANTHROPIC_BASE_URL": "https://gateway",
 		"CCMORPH_UPSTREAM_PROXY": "http://alice:" + deadProxyPW + "@127.0.0.1:8118"})
 	dir := t.TempDir()
@@ -2309,7 +2299,7 @@ func TestPrintConfigPrintsDespiteAProbeFailure(t *testing.T) { // test_print_con
 	// and api_key redacted.
 	output := captureStdio(t)
 	var got int
-	code, died := exits(t, func() { got = Main([]string{"demo", "--print-config"}) })
+	code, died := exits(t, func(run *adapterRun) { got = run.runMain([]string{"demo", "--print-config"}) })
 	text := output()
 	if died || got != 0 {
 		t.Fatalf("the dead proxy preempted the cold print: died=%v code=%d exit=%d, output %q", died, code, got, text)
@@ -2331,7 +2321,7 @@ func TestPrintConfigPrintsDespiteAProbeFailure(t *testing.T) { // test_print_con
 	writeCacheJSON(t, cache, map[string]any{"endpoint": "https://gateway", "anthropic_path": "/v1/messages",
 		"thinking_probe": thinkingProbeVersion, "rows": []any{rowJSON(row("anthropic"))}})
 	output = captureStdio(t)
-	code, died = exits(t, func() { got = Main([]string{"demo", "--print-config"}) })
+	code, died = exits(t, func(run *adapterRun) { got = run.runMain([]string{"demo", "--print-config"}) })
 	text = output()
 	if died || got != 0 {
 		t.Fatalf("the dead proxy preempted the cached print: died=%v code=%d exit=%d, output %q", died, code, got, text)
@@ -2367,7 +2357,7 @@ func TestPrintConfigPrintsThroughADeadProfileProxy(t *testing.T) { // test_print
 	// redacted config, names the dial and exits 0.
 	output := captureStdio(t)
 	var got int
-	code, died := exits(t, func() { got = Main([]string{"demo", "--print-config"}) })
+	code, died := exits(t, func(run *adapterRun) { got = run.runMain([]string{"demo", "--print-config"}) })
 	text := output()
 	if died || got != 0 {
 		t.Fatalf("the dead proxy preempted the cold print: died=%v code=%d exit=%d, output %q", died, code, got, text)
@@ -2389,7 +2379,7 @@ func TestPrintConfigPrintsThroughADeadProfileProxy(t *testing.T) { // test_print
 	writeCacheJSON(t, cache, map[string]any{"endpoint": "http://gateway.invalid", "anthropic_path": "/v1/messages",
 		"thinking_probe": thinkingProbeVersion, "rows": []any{rowJSON(row("anthropic"))}})
 	output = captureStdio(t)
-	code, died = exits(t, func() { got = Main([]string{"demo", "--print-config"}) })
+	code, died = exits(t, func(run *adapterRun) { got = run.runMain([]string{"demo", "--print-config"}) })
 	text = output()
 	if died || got != 0 {
 		t.Fatalf("the dead proxy preempted the cached print: died=%v code=%d exit=%d, output %q", died, code, got, text)
@@ -2413,7 +2403,7 @@ func TestPrintConfigPrintsThroughADeadProfileProxy(t *testing.T) { // test_print
 	// A launch is not a print: it dies on the same refused dial. No --auto and
 	// no --model: either arms abortAfter, whose timer outlives exits.
 	output = captureStdio(t)
-	code, died = exits(t, func() { Main([]string{"demo"}) })
+	code, died = exits(t, func(run *adapterRun) { run.runMain([]string{"demo"}) })
 	text = output()
 	if !died || code != 1 {
 		t.Fatalf("a launch through the dead proxy did not die with 1: died=%v code=%d, output %q", died, code, text)
@@ -2431,7 +2421,7 @@ func TestPrintConfigStillRefusesAnEndpointWithNothingUsable(t *testing.T) { // G
 	swap(t, &classifyFn, func(_ context.Context, _, _, _, _ string, _ bool) ([]Row, error) { return []Row{row("unusable")}, nil })
 	swap(t, &freePortFn, func() (int, error) { return 1234, nil })
 	output := captureStdio(t)
-	code, died := exits(t, func() { Main([]string{"demo", "--print-config"}) })
+	code, died := exits(t, func(run *adapterRun) { run.runMain([]string{"demo", "--print-config"}) })
 	if text := output(); !died || code != 1 || !strings.Contains(text, "no usable models on this endpoint") {
 		t.Fatalf("a reachable endpoint with nothing usable printed instead of refusing: died=%v code=%d, output %q", died, code, text)
 	}
@@ -2459,7 +2449,7 @@ func TestPrintConfigPrintsWhenTheInventoryFallsBackToAnUnusableCache(t *testing.
 
 	output := captureStdio(t)
 	var got int
-	code, died := exits(t, func() { got = Main([]string{"demo", "--print-config"}) })
+	code, died := exits(t, func(run *adapterRun) { got = run.runMain([]string{"demo", "--print-config"}) })
 	text := output()
 	if died || got != 0 {
 		t.Fatalf("the failed inventory preempted the print: died=%v code=%d exit=%d, output %q", died, code, got, text)
@@ -2477,7 +2467,7 @@ func TestPrintConfigPrintsWhenTheInventoryFallsBackToAnUnusableCache(t *testing.
 	}
 
 	output = captureStdio(t)
-	code, died = exits(t, func() { Main([]string{"demo"}) })
+	code, died = exits(t, func(run *adapterRun) { run.runMain([]string{"demo"}) })
 	text = output()
 	if !died || code != 1 || !strings.Contains(text, "no usable models on this endpoint") {
 		t.Fatalf("a launch served, or died unnamed, on an unusable cache: died=%v code=%d, output %q", died, code, text)
@@ -2501,7 +2491,7 @@ func TestMainClassifyFatalPreservesStandaloneExit(t *testing.T) {
 			if printConfig {
 				args = append(args, "--print-config")
 			}
-			code, did := exits(t, func() { Main(args) })
+			code, did := exits(t, func(run *adapterRun) { run.runMain(args) })
 			if !did || code != 1 {
 				t.Fatalf("exit = %d, did exit = %t", code, did)
 			}

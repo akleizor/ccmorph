@@ -234,7 +234,7 @@ type launchRoute struct {
 
 func readLaunchRoute(l *sessionState, name string) (launchRoute, int) {
 	var route launchRoute
-	l.routes.provider.usageHook = ""
+	l.routes.setUsageHook("")
 	if name != "" {
 		if !l.env.exists(name) {
 			l.env.noProfile(name)
@@ -246,7 +246,7 @@ func readLaunchRoute(l *sessionState, name string) (launchRoute, int) {
 		}
 		typ, usageRoute := f["type"], f["usage_route"]
 		route.prepareCmd = f["prepare_cmd"]
-		l.routes.provider.usageHook = usageHookFor(l.env, name, typ, usageRoute)
+		l.routes.setUsageHook(usageHookFor(l.env, name, typ, usageRoute))
 		if pricing := usagePricing(typ, usageRoute); pricing != "" {
 			// A turn's row is priced from the models.dev slice on disk; keep it
 			// fresh in the background, never on the turn's own path.
@@ -726,12 +726,14 @@ func prepareNamedRuntime(l *sessionState, p launchPlan) ([]string, int) {
 	// the adapter exist to serve the session, and there is none (#650). Its
 	// arguments reach claude on the profile's own environment.
 	if isProvider && opensSession {
-		if l.routes.provider.active != name {
+		provider := l.routes.providerSnapshot()
+		if provider.active != name {
 			if !l.routes.providerStart(name) {
 				return nil, discardLaunchRelay(p)
 			}
+			provider = l.routes.providerSnapshot()
 		}
-		if penv, ok = l.route(penv, l.routes.provider.port, l.routes.provider.key, false); !ok {
+		if penv, ok = l.route(penv, provider.port, provider.key, false); !ok {
 			return nil, discardLaunchRelay(p)
 		}
 	}

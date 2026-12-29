@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -31,6 +32,57 @@ import (
 	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
 )
+
+func TestStopHelpersConcurrent(t *testing.T) {
+	t.Parallel()
+	s := newLaunchController(&runtimeEnv{}).session
+	*s.routes.provider = providerState{active: "codex", port: "1234", key: "test-key"}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			s.stopHelpers()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if s.routes.providerSnapshot() != (providerState{}) {
+		t.Fatal("provider route still attached after both callers stopped")
+	}
+}
+
+func TestStopHelpersWaitsForInProgressTeardown(t *testing.T) {
+	t.Parallel()
+	s := newLaunchController(&runtimeEnv{}).session
+	entered, release := make(chan struct{}), make(chan struct{})
+	s.routes.adapter.guardedStop = func() {
+		close(entered)
+		<-release
+	}
+	stopped := make(chan struct{})
+	go func() {
+		s.stopHelpers()
+		close(stopped)
+	}()
+	<-entered
+
+	second := make(chan struct{})
+	go func() {
+		s.stopHelpers()
+		close(second)
+	}()
+	select {
+	case <-second:
+		t.Error("second caller returned while the first was still stopping the adapter")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	<-stopped
+	<-second
+}
 
 func TestEnvHelpersReadTheLastValue(t *testing.T) {
 	t.Parallel()

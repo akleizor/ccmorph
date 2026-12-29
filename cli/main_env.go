@@ -187,9 +187,10 @@ func (l *launchController) routeEnv(args []string) int {
 		l.session.routes.providerStop()
 		return 1
 	}
-	fmt.Println("ANTHROPIC_BASE_URL=http://127.0.0.1:" + l.session.routes.provider.port)
-	fmt.Println("ANTHROPIC_API_KEY=" + l.session.routes.provider.key)
-	fmt.Println("CCMORPH_ROUTE_HANDLE=provider|" + l.session.routes.provider.pid + "|" + l.session.routes.provider.td + "|" + l.session.routes.provider.auth + "|" + holder)
+	p := l.session.routes.providerSnapshot()
+	fmt.Println("ANTHROPIC_BASE_URL=http://127.0.0.1:" + p.port)
+	fmt.Println("ANTHROPIC_API_KEY=" + p.key)
+	fmt.Println("CCMORPH_ROUTE_HANDLE=provider|" + p.pid + "|" + p.td + "|" + p.auth + "|" + holder)
 	return 0
 }
 
@@ -208,8 +209,11 @@ func (l *launchController) routeStop(args []string) int {
 	if !ordjson.IsDigits(parts[1]) {
 		return 1
 	}
-	l.session.routes.provider.pid, l.session.routes.provider.td, l.session.routes.provider.auth, l.session.routes.provider.holder = parts[1], parts[2], parts[3], parts[4]
-	l.session.routes.providerStop()
+	flow := l.session.routes
+	flow.mu.Lock()
+	flow.provider.pid, flow.provider.td, flow.provider.auth, flow.provider.holder = parts[1], parts[2], parts[3], parts[4]
+	flow.mu.Unlock()
+	flow.providerStop()
 	return 0
 }
 

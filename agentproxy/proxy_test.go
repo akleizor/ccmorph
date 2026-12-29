@@ -1075,6 +1075,70 @@ func TestProxyCloseStopsKeptAliveCONNECT(t *testing.T) {
 	}
 }
 
+func TestProxyCloseStopsOpaqueCONNECT(t *testing.T) {
+	p, _, _, _, _ := harness(t)
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	echoDone := make(chan error, 1)
+	go func() {
+		conn, err := upstream.Accept()
+		if err != nil {
+			echoDone <- err
+			return
+		}
+		defer conn.Close()
+		_, err = io.Copy(conn, conn)
+		echoDone <- err
+	}()
+
+	addr := net.JoinHostPort("127.0.0.1", itoa(p.Port()))
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	if _, err := fmt.Fprintf(conn, "CONNECT %[1]s HTTP/1.1\r\nHost: %[1]s\r\n\r\n", upstream.Addr()); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response = %v, %v", resp, err)
+	}
+	const payload = "opaque ping"
+	if _, err := io.WriteString(conn, payload); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(reader, got); err != nil || string(got) != payload {
+		t.Fatalf("echo before Close = %q, %v", got, err)
+	}
+
+	p.Close()
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// A first TCP write can succeed after the peer closes; the read must fail.
+	_, _ = io.WriteString(conn, payload)
+	if _, err := reader.ReadByte(); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("client connection survived Close: read error = %v", err)
+	}
+	select {
+	case err := <-echoDone:
+		if err != nil {
+			t.Errorf("echo server did not receive EOF: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Error("upstream connection survived Close")
+	}
+}
+
 func TestProxyCloseBoundsHungHandler(t *testing.T) {
 	srv, ln, _, resp := hungProxyServer(t)
 	p := &Proxy{srv: srv, ln: ln, shutdownTimeout: 50 * time.Millisecond}

@@ -309,10 +309,7 @@ func TestInstanceClassificationFailureIsolation(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer b.Close()
-				swap(t, &exitFn, func(code int) {
-					exiting.Store(false)
-					t.Errorf("classification invoked process exit(%d)", code)
-				})
+
 				cache := cachePath(profiles, second.URL)
 				required := "bad"
 				var want string

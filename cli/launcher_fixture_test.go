@@ -85,7 +85,7 @@ func (c *testContext) contextEnv(name string, penv []string, explicit, defaultMo
 }
 
 func (s *sessionState) settingsArgv(verb, name string, rest ...string) []string {
-	return settingsArgv(s.env, s.routes.provider.usageHook, verb, name, rest...)
+	return settingsArgv(s.env, s.routes.providerSnapshot().usageHook, verb, name, rest...)
 }
 
 func (s *sessionState) launch(name string, interactive, native bool, argv []string) (*relayNext, int) {

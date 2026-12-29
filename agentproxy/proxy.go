@@ -317,7 +317,10 @@ func (p *Proxy) Close() {
 }
 
 func (p *Proxy) shutdown() {
-	tunnels := p.tunnels.stop()
+	tunnels, raw := p.tunnels.stop()
+	for tunnel := range raw {
+		tunnel.close()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), p.shutdownTimeout)
 	defer cancel()
 	var shuttingDown sync.WaitGroup
@@ -1034,19 +1037,36 @@ func (p *Proxy) connect(w http.ResponseWriter, r *http.Request) {
 		up.Close()
 		return
 	}
+	tunnel := rawTunnel{client: conn, upstream: up}
+	if !p.tunnels.addRaw(tunnel) {
+		tunnel.close()
+		return
+	}
+	defer p.tunnels.removeRaw(tunnel)
 	conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	tunnel.relay(buf.Reader)
+}
+
+type rawTunnel struct {
+	client, upstream net.Conn
+}
+
+func (t rawTunnel) relay(clientReader io.Reader) {
+	done := make(chan struct{})
 	go func() {
-		if n := buf.Reader.Buffered(); n > 0 {
-			b, _ := buf.Reader.Peek(n)
-			up.Write(b)
-		}
-		io.Copy(up, conn)
-		closeWrite(up)
+		defer close(done)
+		// The reader also holds bytes the client sent right behind CONNECT.
+		io.Copy(t.upstream, clientReader)
+		closeWrite(t.upstream)
 	}()
-	io.Copy(conn, up)
-	closeWrite(conn)
-	conn.Close()
-	up.Close()
+	io.Copy(t.client, t.upstream)
+	t.close()
+	<-done
+}
+
+func (t rawTunnel) close() {
+	t.client.Close()
+	t.upstream.Close()
 }
 
 func closeWrite(c net.Conn) {
@@ -1087,6 +1107,7 @@ type tunnelTracker struct {
 	mu        sync.Mutex
 	closed    bool
 	servers   map[*http.Server]*oneConn
+	raw       map[rawTunnel]struct{}
 }
 
 func (t *tunnelTracker) add(srv *http.Server, ln *oneConn) bool {
@@ -1108,13 +1129,32 @@ func (t *tunnelTracker) remove(srv *http.Server) {
 	delete(t.servers, srv)
 }
 
-func (t *tunnelTracker) stop() map[*http.Server]*oneConn {
+func (t *tunnelTracker) addRaw(tunnel rawTunnel) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return false
+	}
+	if t.raw == nil {
+		t.raw = make(map[rawTunnel]struct{})
+	}
+	t.raw[tunnel] = struct{}{}
+	return true
+}
+
+func (t *tunnelTracker) removeRaw(tunnel rawTunnel) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.raw, tunnel)
+}
+
+func (t *tunnelTracker) stop() (map[*http.Server]*oneConn, map[rawTunnel]struct{}) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.closed = true
-	snapshot := t.servers
-	t.servers = nil
-	return snapshot
+	servers, raw := t.servers, t.raw
+	t.servers, t.raw = nil, nil
+	return servers, raw
 }
 
 // oneConn hands out a single TLS connection. Closing the listener unblocks

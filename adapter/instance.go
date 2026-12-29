@@ -523,7 +523,7 @@ type inProcessSpec struct {
 // serveInProcess runs the standalone `ccmorph-core adapter <profile>` translated
 // path with both the translator and the shim in-process: zero child translator,
 // zero tether, and zero config file on disk.
-func serveInProcess(a *cliArgs, spec inProcessSpec) int {
+func (run *adapterRun) serveInProcess(a *cliArgs, spec inProcessSpec) int {
 	inst := &Instance{
 		Profile:            a.profile,
 		rows:               spec.rows,
@@ -541,14 +541,14 @@ func serveInProcess(a *cliArgs, spec inProcessSpec) int {
 			fmt.Println("EXIT=" + refusal.Message)
 			return 1
 		}
-		die("%v", err)
+		run.die("%v", err)
 	}
 
 	var shimProc atomic.Pointer[proc]
 	shutdown := func(status int) {
 		stopProcesses(shimProc.Load())
 		inst.Close()
-		exit(status)
+		run.exit(status)
 	}
 
 	var err error
@@ -557,7 +557,7 @@ func serveInProcess(a *cliArgs, spec inProcessSpec) int {
 		shimPort = *a.port
 	} else if shimPort, err = freePortFn(); err != nil {
 		inst.Close()
-		die("no free port: %v", err)
+		run.die("no free port: %v", err)
 	}
 	why := []string{"prepare models selected mid-session"}
 	if spec.recyclesIDs {

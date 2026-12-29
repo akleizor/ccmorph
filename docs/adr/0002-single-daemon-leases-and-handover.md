@@ -59,13 +59,15 @@ suites exercise the real `daemon.sock` protocol via `tests/fake_daemon.py`.
   the running daemon.
 - **Drain vs. lease race:** a replacement daemon sends `POST /drain`;
   `Drain()` then sets `draining = true` under `d.mu`, unlinks and closes the
-  control socket, and keeps existing leases alive until they close. With
-  zero active leases `Drain()` marks `closed = true` immediately and shuts
-  the daemon down; with in-flight leases, `closed = true` is marked later,
-  under the same mutex, by `ReleaseLease` when the last lease finishes, and
-  the teardown follows then. The unsupervised idle exit is a separate path:
-  `expireIdleDaemon` only fires with zero leases and sets `closed = true`
-  and `draining = true` atomically under `d.mu` before closing. Either way,
+  control socket, and keeps existing leases and routed requests alive until
+  they finish. `Drain()` marks `closed = true` and starts shutdown only when
+  there are both zero active adapter leases and zero in-flight routed requests
+  (`routes.InFlight() == 0`). If either remains, `ReleaseLease` or `routesIdle`
+  completes the pending drain under the same mutex when the last lease or
+  routed request finishes. The unsupervised idle exit (`expireIdleDaemon`)
+  requires the same two conditions and rechecks them after sealing route
+  admission. If a request entered between the idle check and sealing,
+  `routesIdle` completes the pending drain when that request finishes. Either way,
   while `closed || draining` holds any `/lease` is rejected with HTTP `503
   Service Unavailable`, header `X-Ccmorph-Draining: 1`, and body
   `{"error":"daemon draining","draining":true}`. A lease checking in while
