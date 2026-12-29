@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -242,6 +243,22 @@ func TestGatewayCloseDropsIdleUpstreamAudit25(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitAudit25(t, closed, "upstream keep-alive to close after Gateway.Close")
+}
+
+func TestGatewayCloseStopsUpgradeAudit26(t *testing.T) {
+	testUpgradeShutdownAudit26(t, func(t *testing.T, upstream *httptest.Server) (net.Conn, string, func() error) {
+		upstream.Start()
+		base, _ := url.Parse(upstream.URL)
+		gw, err := StartGateway(GatewayOptions{
+			AllowUnauthenticated: true,
+			Resolve:              func(Pick) (Target, error) { return Target{Base: base}, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = gw.Close() })
+		return dialUpgradeAudit26(t, gw.Addr()), "/p/gw/v1/models", gw.Close
+	})
 }
 
 // A bare HandlerFunc (unlike http.ServeMux) receives the raw request path, so

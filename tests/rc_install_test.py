@@ -1,5 +1,4 @@
-"""The rc-hosts LaunchAgent plist, as install.sh generates it, and the install
-claims the add-on's page makes about that installer."""
+"""Remote Control installer, launch wrappers, and documented install routes."""
 import os
 import re
 import shutil
@@ -7,6 +6,8 @@ from pathlib import Path
 import plistlib
 import subprocess
 import tempfile
+
+import pytest
 
 from support import HANG_TIMEOUT
 
@@ -17,6 +18,18 @@ README = INSTALL.parent / "README.md"
 # `ccmorph-rc-hosts` never matches (no whitespace after `ccmorph-rc`), and a
 # mention in prose carries a backtick before the space, not whitespace.
 INVOCATION = re.compile(r"(?<![\w-])ccmorph-rc\s+(\S+)")
+
+RC_VERBS = [pytest.param(verb, id=f"audit-26-r4-{verb}") for verb in ("rc", "rc-hosts")]
+
+
+@pytest.fixture
+def shell_env(tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("dirname", "readlink"):
+        (tools / name).symlink_to(shutil.which(name, path=os.defpath))
+    assert shutil.which("python3", path=str(tools)) is None
+    return {"PATH": str(tools), "HOME": str(tmp_path), "LC_ALL": "C"}
 
 
 def _invoke_install(script: Path, home: Path) -> subprocess.CompletedProcess:
@@ -66,6 +79,47 @@ def test_install_preserves_homebrew_opt_symlink(tmp_path):
     for cmd in ("ccmorph-rc", "ccmorph-rc-hosts"):
         assert os.readlink(home / ".local" / "bin" / cmd) == str(opt_addons / cmd)
     assert plist["ProgramArguments"][-1] == str(opt_addons / "ccmorph-rc-hosts")
+
+
+@pytest.mark.parametrize("verb", RC_VERBS)
+def test_wrapper_execs_core_via_logical_opt_path_without_python(tmp_path, shell_env, verb):
+    cmd = f"ccmorph-{verb}"
+    wrapper = INSTALL.with_name(cmd)
+    cellar = tmp_path / "Cellar" / "ccmorph" / "0.6.4"
+    addons = cellar / "libexec" / "addons" / "remote-control"
+    addons.mkdir(parents=True)
+    shutil.copy(wrapper, addons / cmd)
+    core = cellar / "libexec" / "libexec" / "ccmorph-core"
+    core.parent.mkdir()
+    core.write_text('#!/bin/sh\nprintf "<%s>\\n" "$0" "$@"\n')
+    core.chmod(0o755)
+    opt = tmp_path / "opt" / "ccmorph"
+    opt.parent.mkdir()
+    opt.symlink_to(cellar)
+    entry = tmp_path / cmd
+    entry.symlink_to(f"opt/ccmorph/libexec/addons/../addons/remote-control/{cmd}")
+
+    done = subprocess.run([f"./{cmd}", "two words", ""], cwd=tmp_path, env=shell_env,
+                          capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines() == [f"<{opt / core.relative_to(cellar)}>",
+                                        f"<{verb}>", "<two words>", "<>"]
+    assert wrapper.read_bytes().splitlines()[0] == b"#!/bin/sh"
+    syntax = subprocess.run(["/bin/sh", "-n", str(wrapper)], env=shell_env,
+                            capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+@pytest.mark.parametrize("verb", RC_VERBS)
+def test_wrapper_reports_symlink_loop(tmp_path, shell_env, verb):
+    cmd = f"ccmorph-{verb}"
+    loop = tmp_path / cmd
+    loop.symlink_to(cmd)
+    # The kernel refuses a looping executable before its shebang can run.
+    done = subprocess.run(["/bin/sh", "-c", '. "$1"', str(loop), str(INSTALL.with_name(cmd))],
+                          env=shell_env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert done.returncode == 1
+    assert f"{cmd}: too many levels of symbolic links" in done.stderr
 
 
 def test_install_refuses_foreign_symlink_with_uninstall_hint(tmp_path):

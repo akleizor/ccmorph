@@ -18,6 +18,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/akleizor/ccmorph/netroute"
 )
 
 const (
@@ -76,6 +78,7 @@ func origin(u *url.URL) string { return strings.ToLower(u.Scheme) + "://" + stri
 func BuildOpener() Opener {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = http.ProxyFromEnvironment
+	tr.TLSClientConfig = netroute.ExtraCAs()
 	return &sameOriginClient{&http.Client{
 		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {

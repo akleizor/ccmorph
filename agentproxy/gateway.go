@@ -54,6 +54,7 @@ type Gateway struct {
 	activeMu        sync.Mutex
 	active          sync.WaitGroup
 	activeDone      chan struct{} // Non-nil once handler admission closes.
+	upgrades        rawConns
 }
 
 type gatewayCtxKey struct{}
@@ -100,7 +101,7 @@ func StartGateway(o GatewayOptions) (*Gateway, error) {
 		budget = NewBudgetGate(o.ConfDir)
 	}
 	done := make(chan struct{})
-	g := &Gateway{opts: o, ln: ln, budget: budget, done: done, shutdownTimeout: 5 * time.Second}
+	g := &Gateway{opts: o, ln: ln, budget: budget, done: done, shutdownTimeout: 5 * time.Second, upgrades: newRawConns()}
 	tr := proxyTransport(o.Upstream, o.TLS)
 	g.rp = &httputil.ReverseProxy{
 		Transport:     tr,
@@ -137,6 +138,7 @@ func (g *Gateway) Addr() string { return g.ln.Addr().String() }
 
 // Close stops the gateway and gives active handlers a bounded time to finish.
 func (g *Gateway) Close() error {
+	g.upgrades.closeAll()
 	ctx, cancel := context.WithTimeout(context.Background(), g.shutdownTimeout)
 	defer cancel()
 	err := g.srv.Shutdown(ctx)
@@ -240,7 +242,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		profile:     prof,
 		trackBudget: trackBudget,
 	}
-	g.rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), gatewayCtxKey{}, d)))
+	serveTrackedUpgrade(g.rp, &g.upgrades, w, r.WithContext(context.WithValue(r.Context(), gatewayCtxKey{}, d)))
 }
 
 func serveGatewayHealth(w http.ResponseWriter, r *http.Request) {

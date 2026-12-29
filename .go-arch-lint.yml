@@ -102,7 +102,7 @@ deps:
     mayDependOn: []
     canUse: [httpproxy]
   domain:
-    mayDependOn: [leaf, domain]
+    mayDependOn: [leaf, netroute, domain]
   util:
     mayDependOn: [leaf, domain]
   agymodel:
@@ -118,7 +118,7 @@ deps:
   agentproxy:
     mayDependOn: [leaf, netroute, domain, util, daemonclient, shim, quota]
   router:
-    mayDependOn: [leaf, domain, util, agymodel, shim, quota, agentproxy]
+    mayDependOn: [leaf, netroute, domain, util, agymodel, shim, quota, agentproxy]
   quirks:
     mayDependOn: [leaf, shim]
   translator:

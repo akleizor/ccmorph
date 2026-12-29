@@ -1078,6 +1078,134 @@ func TestProxyCloseStopsKeptAliveCONNECT(t *testing.T) {
 	}
 }
 
+func TestProxyCloseStopsUpgradeAudit26(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		open func(*testing.T, *httptest.Server) (net.Conn, string, func())
+	}{
+		{"plain HTTP", openPlainUpgradeAudit26},
+		{"decrypted CONNECT", openConnectUpgradeAudit26},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testUpgradeShutdownAudit26(t, func(t *testing.T, upstream *httptest.Server) (net.Conn, string, func() error) {
+				conn, path, closeProxy := tc.open(t, upstream)
+				return conn, path, func() error { closeProxy(); return nil }
+			})
+		})
+	}
+}
+
+func openPlainUpgradeAudit26(t *testing.T, upstream *httptest.Server) (net.Conn, string, func()) {
+	t.Helper()
+	upstream.Start()
+	p := audit25Proxy(t, Options{Dir: t.TempDir()})
+	return dialUpgradeAudit26(t, p.ln.Addr().String()), upstream.URL + "/v1/models", p.Close
+}
+
+func openConnectUpgradeAudit26(t *testing.T, upstream *httptest.Server) (net.Conn, string, func()) {
+	t.Helper()
+	upstream.StartTLS()
+	old := firstParty
+	firstParty, _ = url.Parse(upstream.URL)
+	t.Cleanup(func() { firstParty = old })
+	upstreamRoots := x509.NewCertPool()
+	upstreamRoots.AddCert(upstream.Certificate())
+	p := audit25Proxy(t, Options{Dir: t.TempDir(), TLS: &tls.Config{RootCAs: upstreamRoots}})
+	raw := dialUpgradeAudit26(t, p.ln.Addr().String())
+	if _, err := fmt.Fprintf(raw, "CONNECT %[1]s:443 HTTP/1.1\r\nHost: %[1]s:443\r\n\r\n", anthropicHost); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(raw), &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response = %v, %v", resp, err)
+	}
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(p.ca.PEM)
+	return tls.Client(raw, &tls.Config{RootCAs: roots, ServerName: anthropicHost}), "/v1/models", p.Close
+}
+
+const upgradeShutdownBound = 2 * time.Second
+
+func dialUpgradeAudit26(t *testing.T, addr string) net.Conn {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, upgradeShutdownBound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if err := conn.SetDeadline(time.Now().Add(upgradeShutdownBound)); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+func testUpgradeShutdownAudit26(t *testing.T, open func(*testing.T, *httptest.Server) (net.Conn, string, func() error)) {
+	t.Helper()
+	for _, tc := range []struct{ name, reply string }{
+		{"switched", "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"},
+		{"awaiting 101", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer := make(chan net.Conn, 1)
+			finished := make(chan struct{})
+			defer close(finished)
+			upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				if _, err := io.WriteString(conn, tc.reply); err != nil {
+					t.Error(err)
+					return
+				}
+				peer <- conn
+				<-finished
+			}))
+			t.Cleanup(upstream.Close)
+			client, path, closeServer := open(t, upstream)
+			if _, err := fmt.Fprintf(client, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", path, anthropicHost); err != nil {
+				t.Fatal(err)
+			}
+			var upstreamConn net.Conn
+			select {
+			case upstreamConn = <-peer:
+			case <-time.After(upgradeShutdownBound):
+				t.Fatal("upgrade request did not reach upstream")
+			}
+			if tc.reply != "" {
+				resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+				if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+					t.Fatalf("upgrade response = %v, %v", resp, err)
+				}
+			}
+			assertUpgradeShutdownAudit26(t, closeServer, upstreamConn)
+		})
+	}
+}
+
+func assertUpgradeShutdownAudit26(t *testing.T, closeServer func() error, peer net.Conn) {
+	t.Helper()
+	deadline := time.Now().Add(upgradeShutdownBound)
+	if err := peer.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- closeServer() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(time.Until(deadline)):
+		t.Fatal("Close did not finish within 2s with the client still connected")
+	}
+	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("upstream read after Close = %v, want EOF", err)
+	}
+}
+
 func TestProxyCloseStopsOpaqueCONNECT(t *testing.T) {
 	p, _, _, _, _ := harness(t)
 	upstream, err := net.Listen("tcp", "127.0.0.1:0")

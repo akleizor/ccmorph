@@ -1,6 +1,7 @@
 package agentproxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -169,10 +170,9 @@ func Start(ca *CA, o Options) (*Proxy, error) {
 	if budget == nil && (o.Profile != "" || o.ConfDir != "" || o.Edge != nil) {
 		budget = NewBudgetGate(o.ConfDir)
 	}
-	shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
 	p := &Proxy{
 		Dir: o.Dir, opts: o, serveLog: serveLog, ca: ca, leaf: leaf, ln: ln, budget: budget,
-		tunnels:         tunnelTracker{shutdownCtx: shutdownCtx, cancelShutdown: cancelShutdown},
+		tunnels:         tunnelTracker{rawConns: newRawConns()},
 		shutdownTimeout: proxyShutdownTimeout, releaseJoinTimeout: proxyReleaseJoinTimeout,
 	}
 	p.rp = p.reverseProxy()
@@ -328,10 +328,7 @@ func (p *Proxy) Close() {
 }
 
 func (p *Proxy) shutdown() {
-	tunnels, raw := p.tunnels.stop()
-	for tunnel := range raw {
-		tunnel.close()
-	}
+	tunnels := p.tunnels.stop()
 	ctx, cancel := context.WithTimeout(context.Background(), p.shutdownTimeout)
 	defer cancel()
 	var shuttingDown sync.WaitGroup
@@ -500,7 +497,92 @@ func (p *Proxy) forwardDecision(w http.ResponseWriter, r *http.Request, d *decis
 				}
 			}})
 	}
-	p.rp.ServeHTTP(w, r.WithContext(ctx))
+	serveTrackedUpgrade(p.rp, &p.tunnels.rawConns, w, r.WithContext(ctx))
+}
+
+// serveTrackedUpgrade gives upgraded sockets a lifetime that the server can
+// end and join. Ordinary HTTP requests keep net/http's graceful shutdown.
+func serveTrackedUpgrade(rp *httputil.ReverseProxy, conns *rawConns, w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Upgrade") == "" {
+		rp.ServeHTTP(w, r)
+		return
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	stop := context.AfterFunc(conns.shutdownCtx, cancel)
+	defer cancel()
+	defer stop()
+
+	// ReverseProxy closes the backend in a goroutine. Join the same close
+	// here so the server's handler wait includes closing the upstream socket.
+	var closeBackend func() error
+	defer func() {
+		if closeBackend != nil {
+			_ = closeBackend()
+		}
+	}()
+	proxy := *rp
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		if resp.StatusCode == http.StatusSwitchingProtocols {
+			if body, ok := resp.Body.(io.ReadWriteCloser); ok {
+				closeBackend = sync.OnceValue(body.Close)
+				resp.Body = &trackedUpgradeBody{ReadWriteCloser: body, closeOnce: closeBackend}
+			}
+		}
+		return rp.ModifyResponse(resp)
+	}
+	proxy.ServeHTTP(&upgradeTracker{ResponseWriter: w, conns: conns}, r.WithContext(ctx))
+}
+
+type upgradeTracker struct {
+	http.ResponseWriter
+	conns *rawConns
+}
+
+func (w *upgradeTracker) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *upgradeTracker) Flush() { _ = http.NewResponseController(w.ResponseWriter).Flush() }
+
+func (w *upgradeTracker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	tracked := &trackedUpgradeConn{Conn: conn}
+	tracked.closeOnce = sync.OnceValue(func() error {
+		err := conn.Close()
+		w.conns.removeRaw(tracked)
+		return err
+	})
+	if !w.conns.addRaw(tracked) {
+		_ = tracked.Close()
+		return nil, nil, net.ErrClosed
+	}
+	return tracked, rw, nil
+}
+
+type trackedUpgradeConn struct {
+	net.Conn
+	closeOnce func() error
+}
+
+func (c *trackedUpgradeConn) Close() error { return c.closeOnce() }
+
+func (c *trackedUpgradeConn) CloseWrite() error { return closeWrite(c.Conn) }
+
+type trackedUpgradeBody struct {
+	io.ReadWriteCloser
+	closeOnce func() error
+}
+
+func (b *trackedUpgradeBody) Close() error { return b.closeOnce() }
+
+func (b *trackedUpgradeBody) CloseWrite() error { return closeWrite(b.ReadWriteCloser) }
+
+func closeWrite(conn io.Closer) error {
+	if c, ok := conn.(interface{ CloseWrite() error }); ok {
+		return c.CloseWrite()
+	}
+	return http.ErrNotSupported
 }
 
 func (p *Proxy) routeInference(w http.ResponseWriter, r *http.Request, u *url.URL, d *decision) bool {
@@ -1094,7 +1176,7 @@ func (p *Proxy) connect(w http.ResponseWriter, r *http.Request) {
 	}
 	tunnel := rawTunnel{client: conn, upstream: up}
 	if !p.tunnels.addRaw(tunnel) {
-		tunnel.close()
+		_ = tunnel.Close()
 		return
 	}
 	defer p.tunnels.removeRaw(tunnel)
@@ -1112,22 +1194,15 @@ func (t rawTunnel) relay(clientReader io.Reader) {
 		defer close(done)
 		// The reader also holds bytes the client sent right behind CONNECT.
 		io.Copy(t.upstream, clientReader)
-		closeWrite(t.upstream)
+		_ = closeWrite(t.upstream)
 	}()
 	io.Copy(t.client, t.upstream)
-	t.close()
+	_ = t.Close()
 	<-done
 }
 
-func (t rawTunnel) close() {
-	t.client.Close()
-	t.upstream.Close()
-}
-
-func closeWrite(c net.Conn) {
-	if t, ok := c.(interface{ CloseWrite() error }); ok {
-		t.CloseWrite()
-	}
+func (t rawTunnel) Close() error {
+	return errors.Join(t.client.Close(), t.upstream.Close())
 }
 
 // serveTLS serves the HTTP requests a client sends inside one decrypted
@@ -1158,14 +1233,23 @@ func (p *Proxy) serveTLS(raw net.Conn) {
 }
 
 type tunnelTracker struct {
+	rawConns
+	closeOnce sync.Once
+	serving   sync.WaitGroup
+	servers   map[*http.Server]*oneConn
+}
+
+type rawConns struct {
 	shutdownCtx    context.Context
 	cancelShutdown context.CancelFunc
-	closeOnce      sync.Once
-	serving        sync.WaitGroup
 	mu             sync.Mutex
 	closed         bool
-	servers        map[*http.Server]*oneConn
-	raw            map[rawTunnel]struct{}
+	raw            map[io.Closer]struct{}
+}
+
+func newRawConns() rawConns {
+	ctx, cancel := context.WithCancel(context.Background())
+	return rawConns{shutdownCtx: ctx, cancelShutdown: cancel}
 }
 
 func (t *tunnelTracker) add(srv *http.Server, ln *oneConn) bool {
@@ -1189,35 +1273,46 @@ func (t *tunnelTracker) remove(srv *http.Server) {
 	t.serving.Done()
 }
 
-func (t *tunnelTracker) addRaw(tunnel rawTunnel) bool {
+func (t *rawConns) addRaw(conn io.Closer) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
 		return false
 	}
 	if t.raw == nil {
-		t.raw = make(map[rawTunnel]struct{})
+		t.raw = make(map[io.Closer]struct{})
 	}
-	t.raw[tunnel] = struct{}{}
+	t.raw[conn] = struct{}{}
 	return true
 }
 
-func (t *tunnelTracker) removeRaw(tunnel rawTunnel) {
+func (t *rawConns) removeRaw(conn io.Closer) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	delete(t.raw, tunnel)
+	delete(t.raw, conn)
 }
 
-func (t *tunnelTracker) stop() (map[*http.Server]*oneConn, map[rawTunnel]struct{}) {
+func (t *rawConns) closeAll() {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.closed = true
 	if t.cancelShutdown != nil {
 		t.cancelShutdown()
 	}
-	servers, raw := t.servers, t.raw
-	t.servers, t.raw = nil, nil
-	return servers, raw
+	raw := t.raw
+	t.raw = nil
+	t.mu.Unlock()
+	for conn := range raw {
+		_ = conn.Close()
+	}
+}
+
+func (t *tunnelTracker) stop() map[*http.Server]*oneConn {
+	t.closeAll()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	servers := t.servers
+	t.servers = nil
+	return servers
 }
 
 // oneConn hands out a single TLS connection. Closing the listener unblocks

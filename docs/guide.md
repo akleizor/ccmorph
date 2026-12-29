@@ -41,13 +41,12 @@ it reports those for the user to remove.
 **Platforms:** macOS and Linux. Windows shells (Git Bash, MSYS, Cygwin) are
 refused with a pointer to WSL; install inside a WSL distribution instead.
 
-**Required:** the `claude` CLI (`ccmorph` itself is one Go binary; `install.sh`
-is plain POSIX sh, so no zsh is needed to install; `python3` only for the
-remote-control add-on) — the installer refuses without it. It never installs
-it: it needs root or belongs to another vendor. It names the command for the
-package manager it finds (the first of `brew`, `apt-get`, `dnf`, `apk`,
-`pacman`, `zypper`) and stops. Claude Code gets a link to its setup page
-instead of a command.
+**Required:** the `claude` CLI. ccmorph is one Go binary, and `install.sh` is
+POSIX sh, so no zsh is needed to install it. No Python is needed, including for
+the optional Remote Control add-on. The installer refuses without `claude` and
+never installs it. For missing tools, the installer names the command for the
+first package manager it finds (`brew`, `apt-get`, `dnf`, `apk`, `pacman`, or
+`zypper`) and stops. For Claude Code, it links to the setup page instead.
 
 **Optional** (the installer explains what each one unlocks and installs on
 confirm — never silently, and never without a terminal):

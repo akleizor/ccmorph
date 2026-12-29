@@ -28,10 +28,10 @@ one-way isolation:
 - **Only `cmd/ccmorph-core` may import `rc`.** Neither `cli` nor any lower tier
   may depend on `rc`.
 - `addons/remote-control/ccmorph-rc` and `addons/remote-control/ccmorph-rc-hosts`
-  preserve the existing `install.sh` and LaunchAgent paths. Each thin
-  `#!/usr/bin/env python3` wrapper resolves its file symlinks without
-  dereferencing Homebrew `opt/` paths, then uses `os.execv` to run `ccmorph-core`
-  with `rc` or `rc-hosts`, respectively.
+  are thin POSIX `#!/bin/sh` exec wrappers that preserve the existing `install.sh`
+  and LaunchAgent paths. They follow file symlinks without dereferencing Homebrew
+  `opt/` ancestors, then exec `ccmorph-core rc` or `ccmorph-core rc-hosts`,
+  respectively.
 
 ## Enforcement
 
@@ -47,9 +47,7 @@ one-way isolation:
 - All Remote Control runtime logic runs in Go (`rc/`). Removing the parallel
   Python implementation eliminates cross-language drift in profile parsing,
   liveness probing, edge route rules, and daemon lease acquisition.
-- `ccmorph-core rc`, `ccmorph-core rc-hosts`, and argv0 symlinks pointing
-  directly to `ccmorph-core` require no Python. Installations that launch
-  through the wrappers still need Python 3 for the exec shim (25 lines after
-  the shebang).
+- Neither ccmorph-core nor the optional Remote Control add-on has a Python
+  runtime dependency, including when launched through the wrappers.
 - Removing or disabling Remote Control affects only `rc/` and two entries in
   `cmd/ccmorph-core/main.go`.

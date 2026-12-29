@@ -171,7 +171,7 @@ One row per component: the May import column lists exactly the components the `.
 |---|---|---|
 | leaf | `ordjson`, `util/{paths,modelid,modelsdev,proc,argparse,wire,budget}` | `leaf` |
 | netroute (leaf tier) | `netroute` | none |
-| domain | `profile`, `ctxwindow`, `settingscompose` | `leaf`, `domain` |
+| domain | `profile`, `ctxwindow`, `settingscompose` | `leaf`, `netroute`, `domain` |
 | util | `util` | `leaf`, `domain` |
 | agymodel | `util/agymodel` | `leaf`, `domain` |
 | bridge | `util/bridge` | `leaf`, `netroute`, `domain`, `util` |
@@ -179,7 +179,7 @@ One row per component: the May import column lists exactly the components the `.
 | shim | `shim` | `leaf`, `netroute`, `domain` |
 | quota | `quota` | `leaf`, `netroute`, `domain`, `util`, `agymodel`, `bridge`, `shim` |
 | agentproxy | `agentproxy` | `leaf`, `netroute`, `domain`, `util`, `daemonclient`, `shim`, `quota` |
-| router | `router` | `leaf`, `domain`, `util`, `agymodel`, `shim`, `quota`, `agentproxy` |
+| router | `router` | `leaf`, `netroute`, `domain`, `util`, `agymodel`, `shim`, `quota`, `agentproxy` |
 | quirks | `quirks` | `leaf`, `shim` |
 | translator | `translator` | `leaf`, `netroute`, `domain`, `shim` |
 | adapter | `adapter` | `leaf`, `netroute`, `domain`, `util`, `bridge`, `shim`, `quirks`, `translator` |

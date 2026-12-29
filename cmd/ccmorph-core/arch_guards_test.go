@@ -2058,6 +2058,160 @@ func walkTypedPackages(t *testing.T, visit typedGuardScan) {
 	}
 }
 
+func TestExternalHTTPTransportsUseExtraCAs(t *testing.T) {
+	t.Parallel()
+	walkTypedPackages(t, scanExternalHTTPTransports)
+}
+
+func scanExternalHTTPTransports(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	var findings []string
+	for _, file := range files {
+		source := strings.TrimPrefix(pkg.Path(), guardModulePrefix) + "/" + filepath.Base(fset.Position(file.Pos()).Filename)
+		params := httpTLSParameters(file, info)
+		ast.PreorderStack(file, nil, func(n ast.Node, stack []ast.Node) bool {
+			lit, ok := n.(*ast.CompositeLit)
+			if !ok {
+				return true
+			}
+			if problem := httpLiteralTrustIssue(lit, info, params); problem != "" && !localHTTPTransport(source, stack) {
+				pos := fset.Position(lit.Pos())
+				findings = append(findings, fmt.Sprintf("%s:%d: %s", pos.Filename, pos.Line, problem))
+			}
+			return true
+		})
+	}
+	return findings
+}
+
+func httpTLSParameters(file *ast.File, info *types.Info) map[*types.Var]bool {
+	params := map[*types.Var]bool{}
+	for node := range ast.Preorder(file) {
+		fn, ok := node.(*ast.FuncType)
+		if !ok {
+			continue
+		}
+		for _, field := range fn.Params.List {
+			ptr, ok := types.Unalias(info.TypeOf(field.Type)).(*types.Pointer)
+			if !ok || !isNamedGoType(ptr.Elem(), "crypto/tls", "Config") {
+				continue
+			}
+			for _, name := range field.Names {
+				if v, ok := info.Defs[name].(*types.Var); ok {
+					params[v.Origin()] = true
+				}
+			}
+		}
+	}
+	return params
+}
+
+func isNamedGoType(typ types.Type, pkgPath, name string) bool {
+	named, ok := types.Unalias(typ).(*types.Named)
+	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == pkgPath && named.Obj().Name() == name
+}
+
+func httpLiteralTrustIssue(lit *ast.CompositeLit, info *types.Info, params map[*types.Var]bool) string {
+	typ := info.TypeOf(lit)
+	if ptr, ok := types.Unalias(typ).(*types.Pointer); ok {
+		typ = ptr.Elem()
+	}
+	switch {
+	case isNamedGoType(typ, "net/http", "Client"):
+		transport := httpLiteralField(lit, "Transport", info)
+		if transport == nil || info.Types[transport].IsNil() {
+			return "http.Client must set a Transport instead of using default TLS roots"
+		}
+	case isNamedGoType(typ, "net/http", "Transport"):
+		if !httpTLSUsesExtraCAs(httpLiteralField(lit, "TLSClientConfig", info), info, params) {
+			return "http.Transport must set TLSClientConfig from netroute.ExtraCAs, netroute.ExtraCAsFrom, or a caller-supplied *tls.Config"
+		}
+	}
+	return ""
+}
+
+func httpLiteralField(lit *ast.CompositeLit, name string, info *types.Info) ast.Expr {
+	var value ast.Expr
+	visitStructLiteral(lit, info, func(field *types.Var, expr ast.Expr) {
+		if field.Name() == name {
+			value = expr
+		}
+	})
+	return value
+}
+
+func httpTLSUsesExtraCAs(expr ast.Expr, info *types.Info, params map[*types.Var]bool) bool {
+	if expr == nil {
+		return false
+	}
+	if call, ok := ast.Unparen(expr).(*ast.CallExpr); ok {
+		fn := calleeFunc(call, info)
+		return fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == guardModulePrefix+"netroute" &&
+			(fn.Name() == "ExtraCAs" || fn.Name() == "ExtraCAsFrom")
+	}
+	return params[guardVar(expr, info)]
+}
+
+// Exempt the declarations that only dial loopback TCP or an explicit Unix socket.
+func localHTTPTransport(source string, stack []ast.Node) bool {
+	for _, node := range stack {
+		switch decl := node.(type) {
+		case *ast.FuncDecl:
+			switch source {
+			case "translator/bridge.go":
+				return decl.Recv == nil && decl.Name.Name == "newBridge"
+			case "util/bridge/bridge.go":
+				return decl.Recv == nil && (decl.Name.Name == "probeHealthPath" || decl.Name.Name == "modelListingClient")
+			case "util/daemonclient/daemonclient.go":
+				return decl.Recv == nil && (decl.Name.Name == "unixClient" || decl.Name.Name == "attemptDaemonLease")
+			}
+		case *ast.ValueSpec:
+			return source == "adapter/probe.go" && len(decl.Names) == 1 && decl.Names[0].Name == "loopback"
+		}
+	}
+	return false
+}
+
+func TestExternalHTTPTransportsUseExtraCAsFixture(t *testing.T) {
+	t.Parallel()
+	const source = `package fixture
+import (
+ "crypto/tls"
+ h "net/http"
+ "time"
+ route "github.com/akleizor/ccmorph/netroute"
+)
+type client = h.Client
+var _ = &h.Transport{}
+var _ = &client{Timeout: time.Second}
+var _ = &h.Client{Transport: nil}
+var _ = &h.Transport{TLSClientConfig: &tls.Config{}}
+var _ = &h.Client{Transport: &h.Transport{TLSClientConfig: route.ExtraCAs()}}
+var _ = h.Transport{TLSClientConfig: route.ExtraCAsFrom(nil)}
+func callerConfig(cfg *tls.Config) *h.Transport { return &h.Transport{TLSClientConfig: cfg} }
+type Transport struct{}
+var _ = &Transport{}
+`
+	fset := token.NewFileSet()
+	ca, err := parser.ParseFile(fset, "ca.go", `package netroute
+import "crypto/tls"
+func ExtraCAs() *tls.Config { return nil }
+func ExtraCAsFrom(func(string) string) *tls.Config { return nil }
+`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPath := guardModulePrefix + "netroute"
+	pkg, _ := guardTypeCheck(t, fset, types.Config{Importer: sharedFixtureImporter}, caPath, []*ast.File{ca})
+	imp := guardBuildImporter{external: sharedFixtureImporter, checked: map[string]*types.Package{caPath: pkg}}
+	got := typedGuardFixture(t, fstest.MapFS{"http.go": {Data: []byte(source)}}, imp, scanExternalHTTPTransports)
+	for i, finding := range got {
+		got[i] = finding[:strings.LastIndex(finding, ": ")]
+	}
+	if want := []string{"http.go:9", "http.go:10", "http.go:11", "http.go:12"}; !slices.Equal(got, want) {
+		t.Fatalf("HTTP TLS fixture findings = %v, want %v", got, want)
+	}
+}
+
 // Source packages share object identities so a downstream package's wiring
 // can satisfy a hook declared upstream. External imports still use export data.
 type guardBuildImporter struct {

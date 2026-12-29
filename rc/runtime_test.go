@@ -197,8 +197,9 @@ func TestRuntimeDefaults(t *testing.T) {
 	}
 }
 
-// Go RC is the production default since #2160; the legacy add-ons stay in Python.
-func TestLegacyRCAddOnsRemainPython(t *testing.T) {
+// Go RC is the production default since #2160; the add-on entrypoints are thin
+// POSIX sh wrappers that exec ccmorph-core with zero Python runtime dependency.
+func TestRCAddOnWrappersArePOSIXSh(t *testing.T) {
 	for _, name := range []string{"ccmorph-rc", "ccmorph-rc-hosts"} {
 		path := filepath.Join("..", "addons", "remote-control", name)
 		fi, err := os.Lstat(path)
@@ -206,17 +207,17 @@ func TestLegacyRCAddOnsRemainPython(t *testing.T) {
 			t.Fatalf("lstat %s: %v", name, err)
 		}
 		if !fi.Mode().IsRegular() {
-			t.Errorf("%s is not a regular file (mode %v); the legacy add-on must remain a standalone Python script", name, fi.Mode())
+			t.Errorf("%s is not a regular file (mode %v); the add-on wrapper must remain a standalone POSIX sh script", name, fi.Mode())
 		}
 		body, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)
 		}
-		if !strings.HasPrefix(string(body), "#!/usr/bin/env python3\n") {
-			t.Errorf("%s no longer has Python shebang", name)
+		if !strings.HasPrefix(string(body), "#!/bin/sh\n") {
+			t.Errorf("%s must start with #!/bin/sh", name)
 		}
-		if !strings.Contains(string(body), "def _script_dir") {
-			t.Errorf("%s no longer carries the Python RC implementation", name)
+		if !strings.Contains(string(body), "ccmorph-core") {
+			t.Errorf("%s must exec ccmorph-core", name)
 		}
 	}
 }
@@ -403,7 +404,7 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 	wantDeps := map[string][]string{
 		"leaf":           {"leaf"},
 		"netroute":       {},
-		"domain":         {"leaf", "domain"},
+		"domain":         {"leaf", "netroute", "domain"},
 		"util":           {"leaf", "domain"},
 		"agymodel":       {"leaf", "domain"},
 		"bridge":         {"leaf", "netroute", "domain", "util"},
@@ -411,7 +412,7 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 		"shim":           {"leaf", "netroute", "domain"},
 		"quota":          {"leaf", "netroute", "domain", "util", "agymodel", "bridge", "shim"},
 		"agentproxy":     {"leaf", "netroute", "domain", "util", "daemonclient", "shim", "quota"},
-		"router":         {"leaf", "domain", "util", "agymodel", "shim", "quota", "agentproxy"},
+		"router":         {"leaf", "netroute", "domain", "util", "agymodel", "shim", "quota", "agentproxy"},
 		"quirks":         {"leaf", "shim"},
 		"translator":     {"leaf", "netroute", "domain", "shim"},
 		"adapter":        {"leaf", "netroute", "domain", "util", "bridge", "shim", "quirks", "translator"},

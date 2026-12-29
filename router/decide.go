@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util/agymodel"
@@ -273,7 +274,11 @@ func loadRemoteBenchmarks(ctx context.Context, url string, refresh bool) benchma
 	if !refresh && len(doc.Models) > 0 {
 		return doc
 	}
-	client := http.Client{Timeout: 4 * time.Second}
+	client := http.Client{
+		Timeout:   4 * time.Second,
+		Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: netroute.ExtraCAs()},
+	}
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return doc

@@ -104,10 +104,12 @@ jobs:
       - name: run static syntax checks
         if: steps.dedupe.outputs.skip != 'true'
         run: |
-          sh -n install.sh
-          python3 -m py_compile tests/*.py addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts
-          head -1 install.sh | grep -qx '#!/bin/sh' \
-            || { echo "install.sh: shebang must be '#!/bin/sh'"; exit 1; }
+          for script in install.sh addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts; do
+            sh -n "$script"
+            head -1 "$script" | grep -qx '#!/bin/sh' \
+              || { echo "$script: shebang must be '#!/bin/sh'"; exit 1; }
+          done
+          python3 -m py_compile tests/*.py
           test "$(readlink bin/ccmorph)" = ../libexec/ccmorph-core
           git archive --format=tar.gz --prefix=ccmorph/ -o /tmp/probe.tar.gz HEAD
           if tar tzf /tmp/probe.tar.gz | grep -E '\.conf$|/(active|local\.sh|model-registry)$'; then
@@ -607,8 +609,8 @@ jobs:
             python -m venv "$venv"
             "$venv/bin/pip" install -q -r scripts/ci/requirements-test.txt
           fi
-          "$venv/bin/python" -m py_compile $(git ls-files 'addons/remote-control/*.py') \
-            addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts
+          sh -n addons/remote-control/ccmorph-rc
+          sh -n addons/remote-control/ccmorph-rc-hosts
           CCMORPH_LIB_DIR="$PWD/lib" "$venv/bin/python" -m pytest -n 8 --dist worksteal -q tests/
 
   install-check:

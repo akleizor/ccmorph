@@ -34,6 +34,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -291,11 +292,12 @@ func (s *Server) setClients() {
 	s.CloseIdleConnections()
 	guarded := s.policy.Guarded || s.policy.Budget != nil
 	redirect := RedirectPolicy(guarded)
-	mk := func(proxy func(*http.Request) (*url.URL, error)) *http.Client {
+	mk := func(proxy func(*http.Request) (*url.URL, error), tlsConfig *tls.Config) *http.Client {
 		return &http.Client{
 			CheckRedirect: redirect,
 			Transport: &http.Transport{
 				Proxy:               proxy,
+				TLSClientConfig:     tlsConfig,
 				DisableKeepAlives:   guarded, // guarded routes keep a fresh connection per request
 				MaxIdleConns:        32,
 				MaxIdleConnsPerHost: 16,
@@ -309,8 +311,8 @@ func (s *Server) setClients() {
 	// and the catalogue take the profile's upstream route when it names one, the
 	// environment's otherwise; netroute keeps the loopback exemption either way,
 	// while an inherited NO_PROXY exemption never bypasses the profile's explicit route.
-	s.transport.loopback = mk(nil)
-	s.transport.remote = mk(func(r *http.Request) (*url.URL, error) { return netroute.Proxy(s.transport.Upstream, r) })
+	s.transport.loopback = mk(nil, nil)
+	s.transport.remote = mk(func(r *http.Request) (*url.URL, error) { return netroute.Proxy(s.transport.Upstream, r) }, netroute.ExtraCAs())
 }
 
 // CloseIdleConnections releases idle upstream keep-alive sockets owned by this
