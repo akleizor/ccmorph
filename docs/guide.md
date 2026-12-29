@@ -143,8 +143,10 @@ index paths a profile session left in `~/.claude/plugins`, so a plugin installed
 from a profile keeps loading in native `claude` after the state root is gone.
 
 Profile runtime state lives under `~/.config/ccmorph/profiles` by default, so
-everything ccmorph stores sits under one root that honours `CCMORPH_STATE_DIR`
-and `XDG_CONFIG_HOME` — see *Where state lives* below.
+everything ccmorph stores sits under one root that honours `CCMORPH_STATE_DIR`,
+`CCMORPH_HOME`, and `XDG_CONFIG_HOME` — see *Where state lives* below. Under
+`CCMORPH_HOME`, uninstall lists only that sandbox's own `config/`, `state/`,
+and `claude/` history while still keeping native `~/.claude` off the `rm`.
 
 Confirm it:
 

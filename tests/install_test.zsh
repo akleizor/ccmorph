@@ -779,6 +779,16 @@ grep -qxF "$login_delete" "$d/login-out" \
 grep -qF "\"$d/home/.claude/plugins/marketplaces/example\"" "$d/home/.claude/plugins/known_marketplaces.json" \
   && ok "state-dir uninstall: the plugin repair walks the redirected profile homes" \
   || { fail "state-dir uninstall: plugin index still spelled through the profile"; cat "$d/home/.claude/plugins/known_marketplaces.json" }
+# A coreless install.sh tree (e.g. tag archive) has no binary in libexec/, so
+# it must find the installed core under the install config root even when
+# CCMORPH_STATE_DIR points elsewhere.
+mkdir -p "$d/coreless/libexec"
+cp "$REPO/install.sh" "$d/coreless/install.sh"
+env -i HOME="$d/home" ZDOTDIR="$d/home" PATH="$d/bin:/usr/bin:/bin" CCMORPH_STATE_DIR="$state" \
+  sh "$d/coreless/install.sh" --uninstall >"$d/coreless-out" 2>&1; rc=$?
+(( rc == 0 )) && grep -qxF "  rm -rf $state $cfg" "$d/coreless-out" \
+  && ok "state-dir uninstall: coreless install.sh finds installed core ignoring CCMORPH_STATE_DIR" \
+  || { fail "state-dir uninstall: coreless install.sh rc=$rc"; cat "$d/coreless-out"; }
 
 # --- 5c. the redirect came AFTER the profiles: the code dir holds them too (#165)
 # A later CCMORPH_STATE_DIR moves nothing (docs: Where state lives), so at

@@ -97,15 +97,12 @@ func repoLayout(t *testing.T) (root, script, core string) {
 }
 
 func TestInstallRootCloneLayout(t *testing.T) {
-	root, script, core := repoLayout(t)
+	_, script, core := repoLayout(t)
 	install, err := ResolveInstall(script, mapGetenv(nil))
 	if err != nil {
 		t.Fatalf("ResolveInstall: %v", err)
 	}
 	for _, c := range []struct{ name, got, want string }{
-		{"Here", install.Here, filepath.Join(root, "addons", "remote-control")},
-		{"InstallRoot", install.InstallRoot, root},
-		{"LibDir", install.LibDir, filepath.Join(root, "lib")},
 		{"CorePath", install.CorePath, core},
 		{"ResolvedCore", install.ResolvedCore(), canonicalPath(t, core)},
 		{"CoreStamp", install.CoreStamp(), wantStamp(t, core)},
@@ -137,20 +134,12 @@ func TestInstallRootHomebrewOptSymlink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveInstall: %v", err)
 	}
-	wantHere := filepath.Join(opt, "libexec", "addons", "remote-control")
 	wantCore := filepath.Join(opt, "libexec", "libexec", "ccmorph-core")
-	for _, c := range []struct{ name, got, want string }{
-		{"Here", install.Here, wantHere},
-		{"InstallRoot", install.InstallRoot, filepath.Join(opt, "libexec")},
-		{"LibDir", install.LibDir, filepath.Join(opt, "libexec", "lib")},
-		{"CorePath", install.CorePath, wantCore},
-	} {
-		if c.got != c.want {
-			t.Errorf("%s = %q, want logical opt path %q", c.name, c.got, c.want)
-		}
-		if strings.Contains(c.got, "Cellar") {
-			t.Errorf("%s must preserve opt symlink, got Cellar path %q", c.name, c.got)
-		}
+	if install.CorePath != wantCore {
+		t.Errorf("CorePath = %q, want logical opt path %q", install.CorePath, wantCore)
+	}
+	if strings.Contains(install.CorePath, "Cellar") {
+		t.Errorf("CorePath must preserve opt symlink, got Cellar path %q", install.CorePath)
 	}
 	if got, want := install.ResolvedCore(), canonicalPath(t, realCore); got != want {
 		t.Errorf("ResolvedCore = %q, want Cellar identity %q", got, want)
@@ -161,7 +150,7 @@ func TestInstallRootHomebrewOptSymlink(t *testing.T) {
 }
 
 func TestInstallRootLocalBinCommandLinks(t *testing.T) {
-	root, script, core := repoLayout(t)
+	_, script, core := repoLayout(t)
 	bin := filepath.Join(t.TempDir(), "local", "bin")
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
@@ -184,12 +173,6 @@ func TestInstallRootLocalBinCommandLinks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveInstall(%s): %v", filepath.Base(link), err)
 		}
-		if got, want := install.Here, filepath.Join(root, "addons", "remote-control"); got != want {
-			t.Errorf("%s: Here = %q, want %q", filepath.Base(link), got, want)
-		}
-		if got, want := install.InstallRoot, root; got != want {
-			t.Errorf("%s: InstallRoot = %q, want %q", filepath.Base(link), got, want)
-		}
 		if got, want := install.CorePath, core; got != want {
 			t.Errorf("%s: CorePath = %q, want %q", filepath.Base(link), got, want)
 		}
@@ -197,7 +180,7 @@ func TestInstallRootLocalBinCommandLinks(t *testing.T) {
 }
 
 func TestInstallRootCCMORPHLibDirOverride(t *testing.T) {
-	root, script, defaultCore := repoLayout(t)
+	_, script, defaultCore := repoLayout(t)
 	alt := filepath.Join(t.TempDir(), "alt")
 	altCore := filepath.Join(alt, "libexec", "ccmorph-core")
 	writeTestFile(t, altCore, "#!/bin/sh\nexit 1\n")
@@ -208,9 +191,6 @@ func TestInstallRootCCMORPHLibDirOverride(t *testing.T) {
 		t.Fatalf("ResolveInstall: %v", err)
 	}
 	for _, c := range []struct{ name, got, want string }{
-		{"InstallRoot", install.InstallRoot, root},
-		{"Here", install.Here, filepath.Join(root, "addons", "remote-control")},
-		{"LibDir", install.LibDir, filepath.Join(alt, "lib")},
 		{"CorePath", install.CorePath, altCore},
 		{"ResolvedCore", install.ResolvedCore(), canonicalPath(t, altCore)},
 		{"CoreStamp", install.CoreStamp(), wantStamp(t, altCore)},
@@ -225,7 +205,7 @@ func TestInstallRootCCMORPHLibDirOverride(t *testing.T) {
 }
 
 func TestInstallRootOverrideDotDotFollowsSymlink(t *testing.T) {
-	repoRoot, script, _ := repoLayout(t)
+	_, script, _ := repoLayout(t)
 	base := t.TempDir()
 	real := filepath.Join(base, "real")
 	deep := filepath.Join(real, "deep")
@@ -244,11 +224,8 @@ func TestInstallRootOverrideDotDotFollowsSymlink(t *testing.T) {
 		t.Fatalf("ResolveInstall: %v", err)
 	}
 	wantReal := canonicalPath(t, real)
-	wantLib := filepath.Join(wantReal, "lib")
 	wantCore := filepath.Join(wantReal, "libexec", "ccmorph-core")
 	for _, c := range []struct{ name, got, want string }{
-		{"InstallRoot", install.InstallRoot, repoRoot},
-		{"LibDir", install.LibDir, wantLib},
 		{"CorePath", install.CorePath, wantCore},
 		{"ResolvedCore", install.ResolvedCore(), canonicalPath(t, core)},
 		{"CoreStamp", install.CoreStamp(), wantStamp(t, core)},
@@ -473,6 +450,32 @@ func TestPathsOverrideDotDotFollowsSymlink(t *testing.T) {
 	if got, err := ScriptDir(filepath.Join(link, "rel-rc")); err != nil || got != filepath.Join(wantReal, "bin") {
 		t.Fatalf("ScriptDir(link/rel-rc) = (%q, %v), want %q", got, err, filepath.Join(wantReal, "bin"))
 	}
+
+	// Trailing spaces in HOME must agree between RC and CLI; non-ELOOP errors
+	// (such as EACCES) must not be mislabeled as SymlinkLoopError.
+	spacedHome := filepath.Join(wantReal, "home ")
+	t.Setenv("CCMORPH_STATE_DIR", "")
+	t.Setenv("CCMORPH_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", spacedHome)
+	if rcRoot, err := StateRootFromEnv(nil); err != nil || rcRoot != paths.ProfileRoot() {
+		t.Fatalf("spaced HOME RC=%q (err=%v) != CLI=%q", rcRoot, err, paths.ProfileRoot())
+	}
+	if os.Geteuid() != 0 {
+		noAccess := filepath.Join(wantReal, "noaccess")
+		if err := os.MkdirAll(filepath.Join(noAccess, "sub"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(noAccess, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(noAccess, 0o700) })
+		_, err := resolveLogicalPath(filepath.Join(noAccess, "sub"))
+		var loopErr *SymlinkLoopError
+		if err == nil || errors.As(err, &loopErr) || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("resolveLogicalPath(noaccess/sub) err = %v, want permission error (not SymlinkLoopError)", err)
+		}
+	}
 }
 
 func TestPathsSymlinkLoop(t *testing.T) {
@@ -511,14 +514,11 @@ func TestPathsSymlinkLoop(t *testing.T) {
 	}
 
 	t.Run("39 links resolve", func(t *testing.T) {
-		root, script, core := repoLayout(t)
+		_, script, core := repoLayout(t)
 		first := makeChain(t, t.TempDir(), 39, script)
 		install, err := ResolveInstall(first, mapGetenv(nil))
 		if err != nil {
 			t.Fatalf("ResolveInstall 39 links: %v", err)
-		}
-		if got, want := install.Here, filepath.Join(root, "addons", "remote-control"); got != want {
-			t.Errorf("Here = %q, want %q", got, want)
 		}
 		if got, want := install.CorePath, core; got != want {
 			t.Errorf("CorePath = %q, want %q", got, want)

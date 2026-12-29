@@ -9,21 +9,10 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// NormalizePluginIndex repairs plugin index paths made stale by the shared-plugins
-// topology; false when a rewrite failed. homeDir is the caller's own home when it
-// names one: a value that does not — empty, as install.sh's uninstall spells
-// "$HOME" with HOME unset, or relative — resolves through paths.Home, because
-// joined it would name the cwd and rewrite the index found there (#1065).
-func NormalizePluginIndex(homeDir, profileDir string) bool {
-	home := filepath.Clean(homeDir)
-	if !filepath.IsAbs(home) {
-		home = filepath.Clean(paths.Home())
-	}
-	return NormalizePluginIndexIn(paths.ClaudeHomeFor(home), profileDir)
-}
-
 // NormalizePluginIndexIn repairs plugin index paths under claudeHome/plugins
-// (paths.ClaudeHome() for live launches, honoring CCMORPH_HOME).
+// made stale by the shared-plugins topology; false when a rewrite failed.
+// A non-absolute claudeHome (empty or relative) resolves through
+// paths.ClaudeHome so callers never rewrite an index in cwd (#1065).
 func NormalizePluginIndexIn(claudeHome, profileDir string) bool {
 	claude, profileRoot := filepath.Clean(claudeHome), filepath.Clean(profileDir)
 	if !filepath.IsAbs(claude) {

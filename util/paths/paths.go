@@ -258,7 +258,7 @@ func ProfileRootFromEnv(getenv func(string) string) (string, error) {
 		getenv = os.Getenv
 	}
 	return profileRootFrom(getenv, func() (string, error) {
-		home := strings.TrimSpace(getenv("HOME"))
+		home := getenv("HOME")
 		if home == "" {
 			home = AccountHome()
 		}

@@ -3569,30 +3569,68 @@ var rootEnvVarNames = map[string]bool{
 	"XDG_CONFIG_HOME": true, "XDG_STATE_HOME": true,
 }
 
-func isStringToStringFunc(t types.Type) bool {
-	sig, ok := t.Underlying().(*types.Signature)
-	if !ok || sig.Params().Len() != 1 || sig.Results().Len() != 1 {
+func isBasicKind(t types.Type, kind types.BasicKind) bool {
+	b, ok := t.Underlying().(*types.Basic)
+	return ok && b.Kind() == kind
+}
+
+func isEnvReaderFunc(call *ast.CallExpr, info *types.Info) bool {
+	if id := guardIdent(call.Fun); id != nil {
+		if fn, ok := info.Uses[id].(*types.Func); ok && fn.Pkg() != nil && !strings.Contains(fn.Pkg().Path(), ".") {
+			return false
+		}
+	}
+	funType := info.TypeOf(call.Fun)
+	if funType == nil {
 		return false
 	}
-	p, ok1 := sig.Params().At(0).Type().Underlying().(*types.Basic)
-	r, ok2 := sig.Results().At(0).Type().Underlying().(*types.Basic)
-	return ok1 && ok2 && p.Kind() == types.String && r.Kind() == types.String
+	sig, ok := funType.Underlying().(*types.Signature)
+	if !ok || sig.Params().Len() != 1 || !isBasicKind(sig.Params().At(0).Type(), types.String) {
+		return false
+	}
+	res := sig.Results()
+	if res.Len() == 1 {
+		return isBasicKind(res.At(0).Type(), types.String)
+	}
+	return res.Len() == 2 && isBasicKind(res.At(0).Type(), types.String) && isBasicKind(res.At(1).Type(), types.Bool)
+}
+
+func isRootEnvMapRead(n ast.Node, stack []ast.Node, info *types.Info) bool {
+	idx, ok := n.(*ast.IndexExpr)
+	if !ok || !rootEnvVarNames[guardString(idx.Index, info)] {
+		return false
+	}
+	m, ok := info.TypeOf(idx.X).Underlying().(*types.Map)
+	if !ok || !isBasicKind(m.Key(), types.String) || !isBasicKind(m.Elem(), types.String) {
+		return false
+	}
+	if len(stack) > 0 {
+		if assign, ok := stack[len(stack)-1].(*ast.AssignStmt); ok && slices.Contains(assign.Lhs, ast.Expr(idx)) {
+			return false
+		}
+	}
+	return true
 }
 
 func mentionsRootEnvVar(s string) bool {
-	for name := range rootEnvVarNames {
-		if strings.Contains(s, "$"+name) || strings.Contains(s, "${"+name+"}") {
-			return true
+	hit := false
+	os.Expand(s, func(name string) string {
+		if rootEnvVarNames[name] {
+			hit = true
 		}
-	}
-	return false
+		return ""
+	})
+	return hit
 }
 
 func scanRawRootEnvReads(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 	if pkg.Path() == "github.com/akleizor/ccmorph/util/paths" {
 		return nil
 	}
-	return scanGuardNodes(fset, files, "", func(n ast.Node, _ []ast.Node) bool {
+	return scanGuardNodes(fset, files, "", func(n ast.Node, stack []ast.Node) bool {
+		if isRootEnvMapRead(n, stack, info) {
+			return true
+		}
 		call, ok := n.(*ast.CallExpr)
 		if !ok || len(call.Args) == 0 {
 			return false
@@ -3601,18 +3639,18 @@ func scanRawRootEnvReads(fset *token.FileSet, files []*ast.File, pkg *types.Pack
 		if val == "" {
 			return false
 		}
-		m := guardMember(guardIdent(call.Fun), info, "os")
-		if m == "ExpandEnv" {
+		id := guardIdent(call.Fun)
+		osMember := guardMember(id, info, "os")
+		if osMember == "ExpandEnv" || osMember == "Expand" {
 			return mentionsRootEnvVar(val)
 		}
 		if !rootEnvVarNames[val] {
 			return false
 		}
-		if m == "Getenv" || m == "LookupEnv" {
+		if osMember == "Getenv" || osMember == "LookupEnv" || guardMember(id, info, "syscall") == "Getenv" {
 			return true
 		}
-		funType := info.TypeOf(call.Fun)
-		return funType != nil && isStringToStringFunc(funType)
+		return isEnvReaderFunc(call, info)
 	})
 }
 
@@ -3620,16 +3658,27 @@ func TestRootEnvVarsOwnedByPaths(t *testing.T) {
 	t.Parallel()
 	walkTypedPackages(t, scanRawRootEnvReads)
 	assertGuardFixture(t, "other/env.go", `package sample
-import "os"
+import (
+	"os"
+	"strings"
+	"syscall"
+)
 const homeKey = "CCMORPH_HOME"
 type holder struct{ getenv func(string) string }
-func bad(get func(string) string, h holder) {
+func bad(get func(string) string, lookup func(string) (string, bool), h holder, env map[string]string) {
 	_ = os.Getenv(homeKey)
 	_, _ = os.LookupEnv("XDG_CONFIG_HOME")
+	_, _ = syscall.Getenv("XDG_STATE_HOME")
 	_ = get("CCMORPH_STATE_DIR")
+	_, _ = lookup("CCMORPH_HOME")
 	_ = h.getenv("CCMORPH_LIB_DIR")
 	_ = os.ExpandEnv("$CCMORPH_HOME/config")
+	_ = os.Expand("${CCMORPH_STATE_DIR}/x", os.Getenv)
+	_ = env["CCMORPH_HOME"]
+	_ = strings.TrimSpace("CCMORPH_HOME")
+	_ = os.ExpandEnv("$CCMORPH_HOMEPAGE")
+	_ = os.ExpandEnv("$$CCMORPH_HOME")
 	_ = os.Getenv("OTHER_VAR")
 }
-`, scanRawRootEnvReads, 6, 7, 8, 9, 10)
+`, scanRawRootEnvReads, 10, 11, 12, 13, 14, 15, 16, 17, 18)
 }

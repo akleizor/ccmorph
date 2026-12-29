@@ -15,10 +15,10 @@ import (
 // delete or unlink what native claude reads through ~/.claude, and nothing
 // binds the home or an ancestor of it.
 type uninstallGuard struct {
-	home, claudeRoot, pHome, pClaude string
-	trees                            []string
-	dep                              map[string]bool
-	unbounded, unboundedVia          string
+	home, claudeRoot, pHome, pClaude, pNativeClaude string
+	trees                                           []string
+	dep                                             map[string]bool
+	unbounded, unboundedVia                         string
 }
 
 func guardUninstallPlan(plan *uninstallPlan) {
@@ -28,15 +28,24 @@ func guardUninstallPlan(plan *uninstallPlan) {
 }
 
 func newUninstallGuard(plan *uninstallPlan) *uninstallGuard {
+	nativeClaude := paths.ClaudeHomeFor(plan.Home)
 	claudeRoot := plan.ClaudeRoot
 	if claudeRoot == "" {
-		claudeRoot = paths.ClaudeHomeFor(plan.Home)
+		claudeRoot = nativeClaude
 	}
 	pClaude := uninstallPhysicalAbs(claudeRoot)
+	pNativeClaude := pClaude
+	if nativeClaude != claudeRoot {
+		pNativeClaude = uninstallPhysicalAbs(nativeClaude)
+	}
+	trees := []string{pClaude}
+	if pNativeClaude != pClaude && !paths.SameFile(pNativeClaude, pClaude) {
+		trees = append(trees, pNativeClaude)
+	}
 	return &uninstallGuard{
 		home: plan.Home, claudeRoot: claudeRoot,
-		pHome: uninstallPhysicalAbs(plan.Home), pClaude: pClaude,
-		trees: []string{pClaude}, dep: make(map[string]bool),
+		pHome: uninstallPhysicalAbs(plan.Home), pClaude: pClaude, pNativeClaude: pNativeClaude,
+		trees: trees, dep: make(map[string]bool),
 	}
 }
 
@@ -143,13 +152,15 @@ func (g *uninstallGuard) collect() {
 	plugins := installJoin(g.claudeRoot, "plugins")
 	protected := []string{g.home, g.claudeRoot, plugins, installJoin(g.home, ".claude.json")}
 	if native := paths.ClaudeHomeFor(g.home); native != g.claudeRoot {
-		protected = append(protected, native)
+		protected = append(protected, native, installJoin(native, "plugins"))
 	}
 	for _, x := range protected {
 		g.walk(base, x)
 	}
 	if g.holdsHome(g.pClaude) {
-		g.unbounded, g.unboundedVia = g.pClaude, paths.ClaudeHomeFor(g.home)
+		g.unbounded, g.unboundedVia = g.pClaude, g.claudeRoot
+	} else if g.pNativeClaude != g.pClaude && g.holdsHome(g.pNativeClaude) {
+		g.unbounded, g.unboundedVia = g.pNativeClaude, paths.ClaudeHomeFor(g.home)
 	}
 	for i := 0; i < len(g.trees) && g.unbounded == ""; i++ {
 		for _, link := range g.linksIn(g.trees[i]) {

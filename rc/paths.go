@@ -131,11 +131,11 @@ func ScriptDir(executable string) (string, error) {
 	return "", &SymlinkLoopError{Path: p}
 }
 
-// InstallPaths is the logical layout of one RC installation: InstallRoot,
-// LibDir and CorePath keep the invocation spelling (Homebrew opt, clone,
-// ~/.local/bin links) while ResolvedCore is the resolved core identity.
+// InstallPaths holds the resolved logical core path of one RC installation:
+// CorePath keeps the invocation spelling (Homebrew opt, clone, ~/.local/bin
+// links) while ResolvedCore is the resolved core identity.
 type InstallPaths struct {
-	Here, InstallRoot, LibDir, CorePath string
+	CorePath string
 }
 
 // ResolveInstall computes the RC logical install layout for executable.
@@ -145,29 +145,24 @@ func ResolveInstall(executable string, getenv func(string) string) (InstallPaths
 	if err != nil {
 		return InstallPaths{}, err
 	}
-	herePath := newLogicalPath(here)
-	root := herePath.parent().parent()
-	lib := root.join("lib")
+	coreRoot := newLogicalPath(here).parent().parent()
 	if raw := paths.LibDirFromEnv(getenv); raw != "" {
-		lib = newLogicalPath(raw)
+		coreRoot = newLogicalPath(raw).parent()
 	}
 	return InstallPaths{
-		Here:        herePath.String(),
-		InstallRoot: root.String(),
-		LibDir:      lib.String(),
-		CorePath:    lib.parent().join("libexec", "ccmorph-core").String(),
+		CorePath: coreRoot.join("libexec", "ccmorph-core").String(),
 	}, nil
 }
 
 // resolveLogicalPath mirrors Python's Path(p).resolve(strict=False) via
-// paths.ResolveReal, wrapping symlink-loop errors in SymlinkLoopError.
+// paths.ResolveReal, wrapping only symlink-loop errors in SymlinkLoopError.
 func resolveLogicalPath(p string) (string, error) {
 	real, err := paths.ResolveReal(p)
 	if err != nil {
-		if strings.ContainsRune(p, 0) {
-			return "", err
+		if errors.Is(err, syscall.ELOOP) {
+			return "", &SymlinkLoopError{Path: p}
 		}
-		return "", &SymlinkLoopError{Path: p}
+		return "", err
 	}
 	return real, nil
 }

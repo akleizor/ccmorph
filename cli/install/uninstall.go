@@ -22,6 +22,7 @@ type uninstallPlanFilter func(*uninstallPlan)
 type uninstallContext struct {
 	opts                                           installArgs
 	home, homeResolved, claudeRoot, claudeResolved string
+	nativeClaudeResolved                           string
 	pluginsResolved, configRoot, configResolved    string
 	binRoot, stateRoot, stateResolved, usageRoot   string
 	redirected                                     bool
@@ -84,11 +85,17 @@ func resolveUninstallContext(opts installArgs) (*uninstallContext, error) {
 	stateRoot := paths.ProfileRootSpelling()
 	configResolved := uninstallPhysicalAbs(configRoot)
 	stateResolved := uninstallPhysicalAbs(stateRoot)
+	claudeResolved := uninstallPhysicalAbs(claudeRoot)
+	nativeClaudeResolved := claudeResolved
+	if native := paths.ClaudeHomeFor(home); native != claudeRoot {
+		nativeClaudeResolved = uninstallPhysicalAbs(native)
+	}
 	return &uninstallContext{
 		opts: opts, home: home, homeResolved: homeResolved, claudeRoot: claudeRoot,
-		claudeResolved:  uninstallPhysicalAbs(claudeRoot),
-		pluginsResolved: uninstallPhysicalAbs(installJoin(claudeRoot, "plugins")),
-		configRoot:      configRoot, configResolved: configResolved, binRoot: binRoot,
+		claudeResolved:       claudeResolved,
+		nativeClaudeResolved: nativeClaudeResolved,
+		pluginsResolved:      uninstallPhysicalAbs(installJoin(claudeRoot, "plugins")),
+		configRoot:           configRoot, configResolved: configResolved, binRoot: binRoot,
 		stateRoot: stateRoot, stateResolved: stateResolved, usageRoot: paths.StateDirSpelling(),
 		redirected: stateResolved != configResolved,
 	}, nil
@@ -130,12 +137,13 @@ func uninstallRepairPlugins(ctx *uninstallContext) {
 	if !installCanExecute(installJoin(installJoin(ctx.configRoot, "libexec"), "ccmorph-core")) {
 		return
 	}
+	claudeAnchored := paths.AnchorPath(ctx.claudeRoot)
 	seen := map[string]bool{}
 	for _, root := range []string{ctx.stateRoot, ctx.configRoot, ctx.stateResolved, ctx.configResolved} {
 		home := installJoin(root, "profiles")
 		if !seen[home] {
 			seen[home] = true
-			store.NormalizePluginIndex(ctx.home, home)
+			store.NormalizePluginIndexIn(claudeAnchored, home)
 		}
 	}
 }
@@ -243,6 +251,10 @@ func (c *uninstallCollector) note(entry, target, rest string) {
 	c.links = append(c.links, entry+" is a symlink to "+target+rest)
 }
 
+func (ctx *uninstallContext) overlapsClaude(path string) bool {
+	return uninstallInLayer(path, ctx.claudeResolved) || uninstallInLayer(path, ctx.nativeClaudeResolved)
+}
+
 func (c *uninstallCollector) unlinked(spelling string) string {
 	entry, label := uninstallLeaf(spelling)
 	if !paths.IsSymlink(entry) {
@@ -250,7 +262,7 @@ func (c *uninstallCollector) unlinked(spelling string) string {
 	}
 	if paths.Exists(entry) {
 		target := uninstallAbs(entry)
-		if uninstallInLayer(target, c.ctx.claudeResolved) {
+		if c.ctx.overlapsClaude(target) {
 			c.note(entry, target, ", which sits inside ~/.claude or contains it: naming it would remove native claude's own files, so the rm removes only the link; "+target+" stays: it is yours to resolve.")
 			return entry
 		}
@@ -280,7 +292,7 @@ func (c *uninstallCollector) unlinked(spelling string) string {
 		reach = "unknown error"
 	}
 	targetPath := uninstallLexicalAbs(source)
-	if uninstallInLayer(targetPath, c.ctx.claudeResolved) {
+	if c.ctx.overlapsClaude(targetPath) {
 		c.unread = append(c.unread, entry)
 		c.note(entry, first, ", which could not be reached ("+reach+") and may be or contain ~/.claude: nothing in it is named, and the rm removes only the link; it is yours to resolve.")
 		return entry
@@ -322,10 +334,10 @@ func uninstallHistoryOK(target, name string, ctx *uninstallContext) bool {
 	} else if !paths.IsDir(target) {
 		return false
 	}
-	if strings.HasPrefix(target, ctx.claudeResolved+"/") {
+	if strings.HasPrefix(target, ctx.claudeResolved+"/") || strings.HasPrefix(target, ctx.nativeClaudeResolved+"/") {
 		return false
 	}
-	for _, protected := range []string{ctx.homeResolved, ctx.claudeResolved, ctx.pluginsResolved} {
+	for _, protected := range []string{ctx.homeResolved, ctx.claudeResolved, ctx.nativeClaudeResolved, ctx.pluginsResolved} {
 		if target == protected || strings.HasPrefix(protected, target+"/") {
 			return false
 		}
@@ -502,7 +514,11 @@ func renderUninstallReport(w io.Writer, plan *uninstallPlan) {
 	for _, note := range plan.preserve.Links {
 		fmt.Fprintln(w, note)
 	}
-	fmt.Fprintf(w, "Plugins installed from a profile live in %s and keep working in claude.\n", installJoin(plan.ClaudeRoot, "plugins"))
+	if native := paths.ClaudeHomeFor(plan.Home); plan.ClaudeRoot != native {
+		fmt.Fprintf(w, "Plugins installed from a profile live in %s (under CCMORPH_HOME; native claude reads %s).\n", installJoin(plan.ClaudeRoot, "plugins"), installJoin(native, "plugins"))
+	} else {
+		fmt.Fprintf(w, "Plugins installed from a profile live in %s and keep working in claude.\n", installJoin(plan.ClaudeRoot, "plugins"))
+	}
 	fmt.Fprintln(w, "Open a new shell to finish.")
 }
 

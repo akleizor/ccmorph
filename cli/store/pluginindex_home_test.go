@@ -10,9 +10,9 @@ import (
 // plantIndex plants a marketplace index under home whose one installLocation is
 // an absolute path under profiles, alongside the shared-plugins target the repair
 // rewrites it to; it reports the index path and the body as planted.
-func plantIndex(t *testing.T, home, profiles string) (index, body string) {
+func plantIndex(t *testing.T, claudeHome, profiles string) (index, body string) {
 	t.Helper()
-	plugins := filepath.Join(home, ".claude", "plugins")
+	plugins := filepath.Join(claudeHome, "plugins")
 	if err := os.MkdirAll(filepath.Join(plugins, "marketplaces", "foo"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -23,13 +23,10 @@ func plantIndex(t *testing.T, home, profiles string) (index, body string) {
 	return index, body
 }
 
-// GH-1065: the repair joined ".claude" and ".claude-profiles" on the home it was
-// handed, and install.sh's uninstall hands it "$HOME" — empty when HOME is unset
-// — so it read and rewrote .claude/plugins/known_marketplaces.json in the
-// installer's cwd, replacing an absolute installLocation with a path relative to
-// that cwd. A home that does not name one resolves through paths.Home, never
-// against the cwd; an absolute home stays the caller's own, which is how an
-// isolated test home or a redirected install gets its index repaired.
+// GH-1065: a non-absolute claudeHome (empty or relative) resolves through
+// paths.ClaudeHome, never against the cwd; an absolute claudeHome stays the
+// caller's own, which is how an isolated test home or a redirected install
+// gets its index repaired.
 func TestNormalizePluginIndexHomeIsNeverTheCwd(t *testing.T) {
 	root := t.TempDir()
 	acct, cwd, profiles := filepath.Join(root, "acct"), filepath.Join(root, "cwd"), filepath.Join(root, "profiles")
@@ -41,13 +38,13 @@ func TestNormalizePluginIndexHomeIsNeverTheCwd(t *testing.T) {
 	t.Setenv("HOME", acct)
 	t.Chdir(cwd)
 
-	for _, tc := range []struct{ name, home string }{
+	for _, tc := range []struct{ name, claude string }{
 		{"empty", ""},
-		{"relative", "relative-home"},
+		{"relative", "relative-claude"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			index, planted := plantIndex(t, filepath.Join(cwd, tc.home), profiles)
-			if !NormalizePluginIndex(tc.home, profiles) {
+			index, planted := plantIndex(t, filepath.Join(cwd, tc.claude), profiles)
+			if !NormalizePluginIndexIn(tc.claude, profiles) {
 				t.Fatal("repair failed even though there is no index under HOME")
 			}
 			if got, err := os.ReadFile(index); err != nil || string(got) != planted {
@@ -56,10 +53,10 @@ func TestNormalizePluginIndexHomeIsNeverTheCwd(t *testing.T) {
 		})
 	}
 
-	given := filepath.Join(root, "given")
+	given := filepath.Join(root, "given", ".claude")
 	index, _ := plantIndex(t, given, profiles)
-	if !NormalizePluginIndex(given, profiles) {
-		t.Fatal("the repair failed on an absolute home it was handed")
+	if !NormalizePluginIndexIn(given, profiles) {
+		t.Fatal("the repair failed on an absolute claude home it was handed")
 	}
 	rec := map[string]struct {
 		InstallLocation string `json:"installLocation"`
@@ -71,7 +68,7 @@ func TestNormalizePluginIndexHomeIsNeverTheCwd(t *testing.T) {
 	if err := json.Unmarshal(b, &rec); err != nil {
 		t.Fatal(err)
 	}
-	want := filepath.ToSlash(filepath.Join(given, ".claude", "plugins", "marketplaces", "foo"))
+	want := filepath.ToSlash(filepath.Join(given, "plugins", "marketplaces", "foo"))
 	if rec["foo"].InstallLocation != want {
 		t.Fatalf("an absolute home is the caller's own:\n got %q\nwant %q", rec["foo"].InstallLocation, want)
 	}

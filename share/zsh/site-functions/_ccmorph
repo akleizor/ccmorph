@@ -8,8 +8,14 @@ local -a commands=(run add list quota router serve use config inspect doctor mod
   login mv rm hop sessions reload update uninstall profile help)
 local -a profile_verbs=(run use rm mv config doctor inspect quota set get models
   login hop)
-local state="${CCMORPH_STATE_DIR:-${CCMORPH_HOME:+$CCMORPH_HOME/config}}"
-state="${state:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}"
+local _k _suf _v state=""
+for _k _suf in CCMORPH_STATE_DIR '' CCMORPH_HOME '/config' XDG_CONFIG_HOME '/ccmorph'; do
+  _v="${(P)_k:-}"
+  _v="${_v#"${_v%%[![:space:]]*}"}"
+  _v="${_v%"${_v##*[![:space:]]}"}"
+  [[ -n "$_v" ]] && { state="${_v}${_suf}"; break }
+done
+state="${state:-$HOME/.config/ccmorph}"
 local -a profiles=("$state"/*.conf(N:t:r))
 
 if (( CURRENT == 2 )); then

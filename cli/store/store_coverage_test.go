@@ -115,8 +115,8 @@ func TestNormalizePluginIndexRewritesInstalledAndMarketplaces(t *testing.T) {
 	if err := os.WriteFile(mktPath, []byte(mkt), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if ok := NormalizePluginIndex(home, filepath.Join(home, ".config", "ccmorph", "profiles")); !ok {
-		t.Fatal("NormalizePluginIndex returned false")
+	if ok := NormalizePluginIndexIn(filepath.Join(home, ".claude"), filepath.Join(home, ".config", "ccmorph", "profiles")); !ok {
+		t.Fatal("NormalizePluginIndexIn returned false")
 	}
 	gotInst, _ := os.ReadFile(installedPath)
 	if !strings.Contains(string(gotInst), cacheTarget) || !strings.Contains(string(gotInst), filepath.Join(stalePrefix, "cache", "missing", "v1")) {

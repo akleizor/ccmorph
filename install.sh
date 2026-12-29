@@ -121,7 +121,19 @@ fi
 # non-mutatingly first (there is no standalone shell uninstaller). Discovery
 # order matches Go: configured root, command symlink, legacy .ccmorph-libdir.
 _ccm_home=${HOME:-}
-_ccm_cfg=${CCMORPH_STATE_DIR:-${XDG_CONFIG_HOME:-${_ccm_home}/.config}/ccmorph}
+_ccm_trim() {
+  _t=$1
+  while :; do case "$_t" in [[:space:]]*) _t=${_t#?} ;; *) break ;; esac; done
+  while :; do case "$_t" in *[[:space:]]) _t=${_t%?} ;; *) break ;; esac; done
+  printf '%s' "$_t"
+}
+_ccm_ch=$(_ccm_trim "${CCMORPH_HOME:-}")
+_ccm_xdg=$(_ccm_trim "${XDG_CONFIG_HOME:-}")
+if [ -n "$_ccm_ch" ]; then
+  _ccm_cfg=$_ccm_ch/config
+else
+  _ccm_cfg=${_ccm_xdg:-${_ccm_home}/.config}/ccmorph
+fi
 _ccm_try() { [ -x "$1" ] && "$1" install --supports-install >/dev/null 2>&1; }
 _ccm_take() {
   _ccm_try "$1/libexec/ccmorph-core" || return 1

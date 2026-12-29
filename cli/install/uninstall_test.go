@@ -1306,5 +1306,76 @@ func TestUninstallGuardSeamFiltersCandidates(t *testing.T) {
 		}
 		uninstallRequireContains(t, text, filepath.Join(box, "claude", "history.jsonl"))
 		uninstallRequireContains(t, text, filepath.Join(box, "claude", "projects"))
+		uninstallRequireContains(t, text, "(under CCMORPH_HOME; native claude reads")
+	})
+	t.Run("CCMORPH_HOME protects native ~/.claude across cross-symlinks and nested roots", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			build func(t *testing.T, f *uninstallFixture) (box, forbidden string)
+		}{
+			{"config symlink to native agents", func(t *testing.T, f *uninstallFixture) (string, string) {
+				nativeAgents := filepath.Join(f.home, ".claude", "agents")
+				uninstallGuardMkdir(t, nativeAgents, filepath.Join(f.base, "box", "claude"))
+				writeInstallFile(t, filepath.Join(nativeAgents, "a.md"), "native\n", 0o600)
+				box := filepath.Join(f.base, "box")
+				uninstallGuardSymlink(t, nativeAgents, filepath.Join(box, "config"))
+				return box, nativeAgents
+			}},
+			{"native skills symlink into box config", func(t *testing.T, f *uninstallFixture) (string, string) {
+				box := filepath.Join(f.base, "box")
+				boxSkills := filepath.Join(box, "config", "skills")
+				uninstallGuardMkdir(t, boxSkills)
+				uninstallGuardSymlink(t, boxSkills, filepath.Join(f.home, ".claude", "skills"))
+				return box, filepath.Join(box, "config")
+			}},
+			{"CCMORPH_HOME nested inside native ~/.claude", func(t *testing.T, f *uninstallFixture) (string, string) {
+				nested := filepath.Join(f.home, ".claude", "box")
+				uninstallGuardMkdir(t, filepath.Join(nested, "config"), filepath.Join(nested, "state"))
+				return nested, nested
+			}},
+			{"box history symlink to native projects", func(t *testing.T, f *uninstallFixture) (string, string) {
+				nativeProjects := filepath.Join(f.home, ".claude", "projects")
+				box := filepath.Join(f.base, "box")
+				uninstallGuardMkdir(t, nativeProjects, filepath.Join(box, "claude"))
+				uninstallGuardSymlink(t, nativeProjects, filepath.Join(box, "claude", "projects"))
+				return box, nativeProjects
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := setup(t)
+				box, forbidden := tc.build(t, f)
+				t.Setenv("CCMORPH_HOME", box)
+				t.Setenv("CCMORPH_STATE_DIR", "")
+				out := uninstallGuardRun(t)
+				if line := uninstallGuardRmLine(out); strings.Contains(line, forbidden) {
+					t.Fatalf("rm names %s: %s\n%s", forbidden, line, out)
+				}
+			})
+		}
+	})
+	t.Run("CCMORPH_HOME repairs only box plugin index", func(t *testing.T) {
+		f := setup(t)
+		box := filepath.Join(f.base, "box")
+		stalePath := filepath.Join(box, "config", "profiles", "work", "plugins", "cache", "p")
+		nativePlugins := filepath.Join(f.home, ".claude", "plugins")
+		boxPlugins := filepath.Join(box, "claude", "plugins")
+		uninstallGuardMkdir(t, filepath.Join(nativePlugins, "cache", "p"), filepath.Join(boxPlugins, "cache", "p"), filepath.Join(box, "config", "libexec"))
+		writeInstallFile(t, filepath.Join(box, "config", "libexec", "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o755)
+		raw := `{"plugins":{"k":[{"installPath":"` + stalePath + `"}]}}` + "\n"
+		writeInstallFile(t, filepath.Join(nativePlugins, "installed_plugins.json"), raw, 0o600)
+		writeInstallFile(t, filepath.Join(boxPlugins, "installed_plugins.json"), raw, 0o600)
+		t.Setenv("CCMORPH_HOME", box)
+		t.Setenv("CCMORPH_STATE_DIR", "")
+		ctx, err := resolveUninstallContext(installArgs{osName: "Linux"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		uninstallRepairPlugins(ctx)
+		if got := readInstallFile(t, filepath.Join(nativePlugins, "installed_plugins.json")); got != raw {
+			t.Fatalf("native installed_plugins.json was modified under CCMORPH_HOME:\n%s", got)
+		}
+		if got := readInstallFile(t, filepath.Join(boxPlugins, "installed_plugins.json")); !strings.Contains(got, filepath.Join(boxPlugins, "cache", "p")) {
+			t.Fatalf("box installed_plugins.json was not repaired:\n%s", got)
+		}
 	})
 }
