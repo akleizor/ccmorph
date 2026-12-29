@@ -43,6 +43,12 @@ import (
 // paths.StateDir() is exactly testStateRoot/ccmorph.
 var testStateRoot string
 
+// testStateRootEnv lets re-exec'd child test binaries reuse the parent
+// TestMain's throwaway usage-ledger root instead of allocating a second
+// ccmorph-test-state-* directory that os.Exit or a signal skips removing.
+// Unlike XDG_STATE_HOME, nothing outside TestMain sets it (GH-2181).
+const testStateRootEnv = "CCMORPH_TEST_STATE_ROOT"
+
 // The tether re-executes the running binary, which here is the test binary:
 // never spawn it from a test.
 func TestMain(m *testing.M) {
@@ -59,30 +65,44 @@ func TestMain(m *testing.M) {
 	// guards refuse to run unless paths.StateDir() is exactly that root. A
 	// test that wants another root still sets its own, because its t.Setenv
 	// runs after this.
-	root, err := os.MkdirTemp("", "ccmorph-test-state-")
-	if err != nil {
-		panic(err)
+	root := os.Getenv(testStateRootEnv)
+	ownsRoot := root == ""
+	if ownsRoot {
+		var err error
+		root, err = os.MkdirTemp("", "ccmorph-test-state-")
+		if err != nil {
+			panic(err)
+		}
+		os.Setenv(testStateRootEnv, root)
+	} else if !filepath.IsAbs(root) {
+		panic(fmt.Sprintf("%s=%q must be an absolute directory path", testStateRootEnv, root))
+	} else if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
+		panic(fmt.Sprintf("%s=%q is not an existing directory", testStateRootEnv, root))
 	}
 	testStateRoot = root
 	os.Setenv("XDG_STATE_HOME", root)
-	// Seed fresh empty price-book caches for loopback/fallback so adapter tests
-	// never issue live HTTPS fetches to models.dev or block on pricesWait.
-	stateDir := filepath.Join(root, "ccmorph")
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		panic(err)
-	}
-	now := time.Now().Unix()
-	for _, item := range [][2]string{
-		{"prices-127.0.0.1.json", "127.0.0.1"},
-		{"prices-owned-any.json", "owned:any"},
-	} {
-		doc := fmt.Sprintf(`{"host":%q,"fetched":%d,"models":{}}`, item[1], now)
-		if err := os.WriteFile(filepath.Join(stateDir, item[0]), []byte(doc), 0o600); err != nil {
+	if ownsRoot {
+		// Seed fresh empty price-book caches for loopback/fallback so adapter tests
+		// never issue live HTTPS fetches to models.dev or block on pricesWait.
+		stateDir := filepath.Join(root, "ccmorph")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
 			panic(err)
+		}
+		now := time.Now().Unix()
+		for _, item := range [][2]string{
+			{"prices-127.0.0.1.json", "127.0.0.1"},
+			{"prices-owned-any.json", "owned:any"},
+		} {
+			doc := fmt.Sprintf(`{"host":%q,"fetched":%d,"models":{}}`, item[1], now)
+			if err := os.WriteFile(filepath.Join(stateDir, item[0]), []byte(doc), 0o600); err != nil {
+				panic(err)
+			}
 		}
 	}
 	code := m.Run()
-	_ = os.RemoveAll(root)
+	if ownsRoot {
+		_ = os.RemoveAll(root)
+	}
 	os.Exit(code)
 }
 

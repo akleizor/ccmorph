@@ -85,9 +85,10 @@ func raiseNofile() error {
 }
 
 func launcherSignalContext() (context.Context, context.CancelFunc) {
-	signals := []os.Signal{syscall.SIGTERM, syscall.SIGINT}
-	for _, sig := range []os.Signal{syscall.SIGHUP, syscall.SIGQUIT} {
-		if !signal.Ignored(sig) {
+	var signals []os.Signal
+	// Always subscribe to INT and TERM; leave other inherited ignores in place.
+	for _, sig := range proc.TermSignals() {
+		if sig == syscall.SIGINT || sig == syscall.SIGTERM || !signal.Ignored(sig) {
 			signals = append(signals, sig)
 		}
 	}

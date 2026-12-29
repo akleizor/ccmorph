@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -283,4 +284,264 @@ func sleepGrandchildPID(t *testing.T, pidFile string) int {
 		t.Fatalf("bad grandchild pid: %q", raw)
 	}
 	return pid
+}
+
+func readPIDFile(path string) int {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
+func waitForPIDFile(t *testing.T, ctx context.Context, path string) int {
+	t.Helper()
+	for {
+		if pid := readPIDFile(path); pid > 0 {
+			return pid
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("timed out waiting for pid file %s", path)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func killOwnGroup(pid int) {
+	if pid <= 0 || pid == os.Getpid() {
+		return
+	}
+	if pgid, err := syscall.Getpgid(pid); err == nil && pgid == pid {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	}
+}
+
+func assertProcessGone(t *testing.T, pid int, label string) {
+	t.Helper()
+	state, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || len(exit.Stderr) != 0 {
+			t.Fatal(err)
+		}
+	}
+	if s := strings.TrimSpace(string(state)); s != "" && !strings.HasPrefix(s, "Z") {
+		killOwnGroup(pid)
+		t.Fatalf("%s pid %d survived: %s", label, pid, s)
+	}
+}
+
+func assertSeparateHookGroups(t *testing.T, envPID, hookPID, parentPID int) {
+	t.Helper()
+	envPGID, err := syscall.Getpgid(envPID)
+	if err != nil {
+		t.Fatalf("getpgid(env %d): %v", envPID, err)
+	}
+	if envPGID != envPID || envPGID == parentPID {
+		t.Fatalf("env pgid = %d (pid %d), want separate group from %d", envPGID, envPID, parentPID)
+	}
+	hookPGID, err := syscall.Getpgid(hookPID)
+	if err != nil {
+		t.Fatalf("getpgid(hook %d): %v", hookPID, err)
+	}
+	if hookPGID != hookPID || hookPGID == envPGID {
+		t.Fatalf("hook pgid = %d (pid %d), want separate group from env pgid %d", hookPGID, hookPID, envPGID)
+	}
+}
+
+type sepGroupHookFixture struct {
+	readyFile  string
+	hookFile   string
+	markerFile string
+}
+
+func newSepGroupHookFixture(t *testing.T, root string) sepGroupHookFixture {
+	t.Helper()
+	fx := sepGroupHookFixture{
+		readyFile:  filepath.Join(root, "env.pid"),
+		hookFile:   filepath.Join(root, "hook.pid"),
+		markerFile: filepath.Join(root, "cleaned"),
+	}
+	t.Cleanup(func() {
+		killOwnGroup(readPIDFile(fx.hookFile))
+		killOwnGroup(readPIDFile(fx.readyFile))
+	})
+	return fx
+}
+
+func (fx sepGroupHookFixture) env() []string {
+	return []string{
+		"CCMORPH_TEST_SEPGROUP_HOOK=1",
+		"CCMORPH_TEST_HOOK_READY=" + fx.readyFile,
+		"CCMORPH_TEST_HOOK_CHILD=" + fx.hookFile,
+		"CCMORPH_TEST_HOOK_MARKER=" + fx.markerFile,
+	}
+}
+
+func (fx sepGroupHookFixture) assertCleaned(t *testing.T, envPID, hookPID int) {
+	t.Helper()
+	if raw, err := os.ReadFile(fx.markerFile); err != nil || string(raw) != "stopped" {
+		t.Fatalf("SIGTERM cleanup marker = %q, err=%v; want \"stopped\"", raw, err)
+	}
+	assertProcessGone(t, envPID, "_env")
+	assertProcessGone(t, hookPID, "separately-grouped hook")
+}
+
+// TestSeparateGroupHookHelper acts as a fake _env process that spawns a
+// separately-grouped hook (Setpgid: true) and only stops/reaps it on SIGTERM.
+func TestSeparateGroupHookHelper(t *testing.T) {
+	if os.Getenv("CCMORPH_TEST_SEPGROUP_HOOK") != "1" {
+		return
+	}
+	readyFile := os.Getenv("CCMORPH_TEST_HOOK_READY")
+	hookFile := os.Getenv("CCMORPH_TEST_HOOK_CHILD")
+	markerFile := os.Getenv("CCMORPH_TEST_HOOK_MARKER")
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	hook := exec.Command("/bin/sleep", "60")
+	hook.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := hook.Start(); err != nil {
+		os.Exit(3)
+	}
+	hookDone := make(chan struct{})
+	go func() {
+		defer close(hookDone)
+		_ = hook.Wait()
+	}()
+	if err := os.WriteFile(hookFile, []byte(strconv.Itoa(hook.Process.Pid)+"\n"), 0o600); err != nil {
+		killOwnGroup(hook.Process.Pid)
+		<-hookDone
+		os.Exit(4)
+	}
+	if err := os.WriteFile(readyFile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
+		killOwnGroup(hook.Process.Pid)
+		<-hookDone
+		os.Exit(5)
+	}
+
+	<-sigCh
+	time.Sleep(100 * time.Millisecond)
+	pidstate.StopGroup(hook.Process.Pid, hookDone, time.Second)
+	if err := os.WriteFile(markerFile, []byte("stopped"), 0o600); err != nil {
+		os.Exit(6)
+	}
+	os.Exit(0)
+}
+
+func TestRunCommandContextCancelStopsGroupGracefully(t *testing.T) {
+	fx := newSepGroupHookFixture(t, t.TempDir())
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSeparateGroupHookHelper$")
+	cmd.Env = append(os.Environ(), fx.env()...)
+
+	waitCtx, stopWait := context.WithTimeout(t.Context(), ensureSignalTimeout)
+	defer stopWait()
+	cmdCtx, cancelCmd := context.WithCancel(context.Background())
+	defer cancelCmd()
+
+	type result struct {
+		stderr string
+		code   int
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, stderr, code := runCommandContext(cmdCtx, 10*time.Second, cmd)
+		done <- result{stderr, code}
+	}()
+
+	envPID := waitForPIDFile(t, waitCtx, fx.readyFile)
+	hookPID := waitForPIDFile(t, waitCtx, fx.hookFile)
+	assertSeparateHookGroups(t, envPID, hookPID, os.Getpid())
+
+	cancelCmd()
+	select {
+	case got := <-done:
+		if got.code != -1 || got.stderr != "timed out" {
+			t.Fatalf("runCommandContext = %+v, want cancel status -1/timed out", got)
+		}
+	case <-waitCtx.Done():
+		killOwnGroup(hookPID)
+		killOwnGroup(envPID)
+		<-done
+		t.Fatal("runCommandContext did not return after cancel")
+	}
+	fx.assertCleaned(t, envPID, hookPID)
+}
+
+func TestServingSIGTERMHelper(t *testing.T) {
+	if os.Getenv("CCMORPH_TEST_SERVING_SIGTERM") != "1" {
+		return
+	}
+	swap(t, &detachStdin, false)
+	if code := Main([]string{"demo"}); code != 0 {
+		t.Fatalf("serving Main exit = %d, want 0 after SIGTERM", code)
+	}
+}
+
+func TestServingSIGTERMStopsProfileEnvGroupGracefully(t *testing.T) {
+	root := t.TempDir()
+	libDir := filepath.Join(root, "lib")
+	libexecDir := filepath.Join(root, "libexec")
+	for _, dir := range []string{libDir, libexecDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fx := newSepGroupHookFixture(t, root)
+	wrapper := "#!/bin/sh\n" +
+		"if [ \"$1\" != \"_env\" ]; then exit 2; fi\n" +
+		"exec '" + strings.ReplaceAll(os.Args[0], "'", "'\\''") + "' -test.run='^TestSeparateGroupHookHelper$'\n"
+	if err := os.WriteFile(filepath.Join(libexecDir, "ccmorph-core"), []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestServingSIGTERMHelper$")
+	cmd.Env = append(append(os.Environ(), fx.env()...),
+		"CCMORPH_TEST_SERVING_SIGTERM=1",
+		"CCMORPH_LIB_DIR="+libDir,
+		"GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0",
+	)
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		defer close(done)
+		waitErr = cmd.Wait()
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	envPID := waitForPIDFile(t, ctx, fx.readyFile)
+	hookPID := waitForPIDFile(t, ctx, fx.hookFile)
+	assertSeparateHookGroups(t, envPID, hookPID, cmd.Process.Pid)
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		killOwnGroup(hookPID)
+		killOwnGroup(envPID)
+		_ = cmd.Process.Kill()
+		<-done
+		t.Fatalf("serving adapter hung after SIGTERM:\n%s", &output)
+	}
+	if waitErr != nil {
+		t.Fatalf("serving adapter after SIGTERM: %v\n%s", waitErr, &output)
+	}
+	fx.assertCleaned(t, envPID, hookPID)
 }

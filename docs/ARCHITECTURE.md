@@ -615,10 +615,10 @@ agent proxy (see [the agent proxy](#6b-subagent-router)); the
 person's own `HTTPS_PROXY` then becomes that proxy's upstream, not the
 session's.
 
-The one exception is a probe of ccmorph's own loopback services — adapter and
-provider-bridge readiness on `127.0.0.1`. Those carry `--noproxy '*'`, because an
-ambient proxy answers `000` for a service that is serving perfectly, and readiness
-would never arrive.
+Readiness probes for ccmorph's own adapter and provider bridge connect directly
+to `127.0.0.1`. The Go HTTP clients in `adapter/probe.go` and
+`util/bridge/bridge.go` use an `http.Transport` with `Proxy: nil`, so the
+ambient proxy is not consulted and the proxy environment stays unchanged.
 
 A profile's own `env.CCMORPH_UPSTREAM_PROXY` is an explicit route for that profile's
 session and wins over an inherited `NO_PROXY` exemption for its upstream; loopback
@@ -957,9 +957,11 @@ pin wins outright; otherwise the profile's exact manual override
 (`context_window.<model>`) wins over its `context_discovered` metadata, which is
 tried by exact model id first and then by glob pattern. If no value is known
 there, `ctxwindow` falls to `MODEL_WINDOW_ENDPOINT_JSON` (the current launch's
-own endpoint listing), then to Claude Code's 200,000 default. There is no
-separate on-disk cache file and no cross-profile registry read — everything but
-the endpoint listing lives in the one profile's `.conf`.
+own endpoint listing), then to Claude Code's 200,000 default. Manual
+`context_window.<model>` overrides stay in `<name>.conf`. Discovered limits are
+stored in `profiles/<name>/models.json`, with no cross-profile registry read.
+Legacy inline `context_discovered=` entries are read in place until the next
+discovery save writes the sidecar and removes the inline entry.
 Gateway-declared sizes pass through `window-sources.json` before they are stored:
 a provider's own catalogue applies only to profiles that name it
 (`window_sources=`), scoped further by listing `owned_by`. It raises a declared size

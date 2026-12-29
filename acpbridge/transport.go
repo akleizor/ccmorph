@@ -245,6 +245,7 @@ func startACPClient(ctx context.Context, backend Backend, binary, workDir string
 
 	stderr := &tailBuffer{}
 	cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = workDir, stdinR, stdoutW, stderr
+	cmd.WaitDelay = 500 * time.Millisecond // Bound the stderr copy after the driver exits.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		_, _, _, _ = stdinR.Close(), stdinW.Close(), stdoutR.Close(), stdoutW.Close()
@@ -324,6 +325,7 @@ func (c *acpClient) close(forceReap bool) {
 		reapGroup(c.proc.pgid, c.life.cancelAt.Load())
 	}
 	<-c.life.waitDone
+	// Wait owns the stderr copy, but stdout is our pipe. Close it to wake the reader.
 	_ = c.proc.stdout.Close()
 	<-c.life.readDone
 	c.life.sendWG.Wait()

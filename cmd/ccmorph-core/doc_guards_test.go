@@ -83,6 +83,20 @@ func scanDocComments(fset *token.FileSet, files []*ast.File, _ *types.Package, i
 					case *ast.TypeSpec:
 						names = append(names, s.Name)
 						check(s.Doc, s.Name)
+						for node := range ast.Preorder(s.Type) {
+							var fields *ast.FieldList
+							switch typ := node.(type) {
+							case *ast.StructType:
+								fields = typ.Fields
+							case *ast.InterfaceType:
+								fields = typ.Methods
+							}
+							if fields != nil {
+								for _, field := range fields.List {
+									check(field.Doc, field.Names...)
+								}
+							}
+						}
 					case *ast.ValueSpec:
 						names = append(names, s.Names...)
 						check(s.Doc, s.Names...)
@@ -157,6 +171,24 @@ var (
  firstAlias = firstValue
  secondValueCopy = secondValue
 )
+type Nested struct {
+ Config struct {
+  // OldField is a stale name.
+  NewField int
+  // ReadLimit and WriteLimit share a default.
+  ReadLimit, WriteLimit int
+  // The value is optional.
+  Enabled bool
+ }
+ Callback interface {
+  // OldMethod is a stale name.
+  NewMethod()
+  // ReadNext returns the next item.
+  ReadNext() int
+  // The operation does not block.
+  CloseNow()
+ }
+}
 `)},
 		"pkg/skip_test.go": {Data: []byte("package fixture\n// testMismatch should not be scanned.\nfunc fixture() {}")},
 	}, nil, scanDocComments)
@@ -166,6 +198,8 @@ var (
 		"pkg/doc.go:6:1: doc comment names WrongName, declaration is Option",
 		"pkg/doc.go:9:2: doc comment names stale_name, declaration is value",
 		"pkg/doc.go:14:1: doc comment names old, declaration is current",
+		"pkg/doc.go:43:3: doc comment names OldField, declaration is NewField",
+		"pkg/doc.go:51:3: doc comment names OldMethod, declaration is NewMethod",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("fixture findings = %q, want %q", got, want)

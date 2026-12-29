@@ -38,8 +38,21 @@ const testCoreVersion = "0.6.72-test"
 var testStateRoot string
 
 func TestMain(m *testing.M) {
+	// Control health checks probe os.Executable() for a core version. The test
+	// binary has no core release to report; don't start a nested test suite.
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		os.Exit(2)
+	}
 	if lib, err := filepath.Abs("../../lib"); err == nil {
 		os.Setenv("CCMORPH_LIB_DIR", lib)
+	}
+	// Re-exec helpers receive their state paths from the parent test.
+	// Dispatch before allocating a suite root they cannot clean up on exit.
+	if os.Getenv("CCMORPH_TEST_DAEMON_HELPER") == "1" {
+		os.Exit(runDaemonTestHelper())
+	}
+	if mode := os.Getenv("CCMORPH_SERVE_SIG_HELPER"); mode != "" {
+		os.Exit(runServeSignalTestHelper(mode))
 	}
 	root, err := os.MkdirTemp("", "ccmorph-gatewayd-state-")
 	if err != nil {
@@ -844,10 +857,7 @@ func TestDaemonDrainKeepsRoutedTokenStream(t *testing.T) {
 	}
 }
 
-func TestDaemonHelperProcess(t *testing.T) {
-	if os.Getenv("CCMORPH_TEST_DAEMON_HELPER") != "1" {
-		return
-	}
+func runDaemonTestHelper() int {
 	var args []string
 	for i, a := range os.Args {
 		if a == "--" && i+1 < len(os.Args) {
@@ -856,7 +866,7 @@ func TestDaemonHelperProcess(t *testing.T) {
 		}
 	}
 	if len(args) == 0 || args[0] != "daemon" {
-		os.Exit(2)
+		return 2
 	}
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	stateDir := fs.String("state-dir", "", "")
@@ -872,7 +882,7 @@ func TestDaemonHelperProcess(t *testing.T) {
 	ds.control.idleDaemon = 5 * time.Second
 	if err := ds.StartControl(); err != nil {
 		fmt.Fprintf(os.Stderr, "helper StartControl: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer ds.Close()
 
@@ -884,7 +894,7 @@ func TestDaemonHelperProcess(t *testing.T) {
 	case <-sig:
 	case <-ds.Done():
 	}
-	os.Exit(0)
+	return 0
 }
 
 func TestAutoDaemonWithNoLeaseExits(t *testing.T) {
@@ -1052,7 +1062,7 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 		writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n")
 
 		helperCore := filepath.Join(t.TempDir(), "ccmorph-core-helper")
-		wrapper := "#!/bin/sh\nexec '" + os.Args[0] + "' -test.run=^TestDaemonHelperProcess$ -- \"$@\"\n"
+		wrapper := "#!/bin/sh\nexec '" + os.Args[0] + "' -- \"$@\"\n"
 		if err := os.WriteFile(helperCore, []byte(wrapper), 0o700); err != nil {
 			t.Fatal(err)
 		}

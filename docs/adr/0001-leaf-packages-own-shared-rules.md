@@ -18,8 +18,11 @@ above `util` could call.
 ## Decision
 
 A rule that more than one package compares has its one definition in a leaf
-package, which imports only the standard library or other leaves. Its callers
-name the leaf; `util` does not re-export it.
+package. Leaves import the standard library and other leaves. The only
+external-module exception is `netroute` importing
+`golang.org/x/net/http/httpproxy` from `golang.org/x/net`, the sole direct
+external Go dependency in `go.mod`. Callers name the leaf; `util` does not
+re-export it.
 
 - `util/paths`: file system layout, path predicates, atomic writes, file locks
   (`FlockFile`, `FlockContext`, `OpenLockedFile`, `OpenLockedFileContext`), and
@@ -38,11 +41,16 @@ name the leaf; `util` does not re-export it.
   as gone; a check that would delete or tear down state a live session may
   still use as alive. The same package defines shared termination signals
   (`TermSignals`), process-group teardown (`StopGroup`, `DrainGroup`), and
-  bounded process-group commands, with `IsolateCmd` as the one isolation choke
-  point: it puts an already-built `exec.Cmd` in its own process group, kills
-  that group on cancellation, and caps post-exit output pipe drains at 500 ms;
-  `BoundedCmd` builds a context-bound command through it, and `Run`,
-  `RunOutput`, `RunCombinedOutput` run through `BoundedCmd`.
+  bounded, cancellation-isolated commands. `IsolateCmd` puts an already-built
+  `exec.Cmd` in its own process group, kills that group on cancellation, and
+  caps post-exit output pipe drains at 500 ms. `BoundedCmd` builds a
+  context-bound command through it, and `Run`, `RunOutput`, and
+  `RunCombinedOutput` use `BoundedCmd`. Long-lived supervised commands set
+  `Setpgid` directly. `quota/refresh` and `translator/bridge` use
+  `proc.StopGroup`, which calls `proc.DrainGroup` to clear surviving group
+  members. `router/dispatch` sets `Setpgid` directly and handles group teardown
+  itself: it sends SIGTERM on cancellation and SIGKILL after the command returns
+  if the context was cancelled.
 - `profile.ParseConf` (not a leaf: `profile` imports only leaves, and every
   conf reader can reach it): the one line syntax of a profile conf. A line is
   empty, a `#` comment, or `key=value` with no CR, a key with no whitespace,

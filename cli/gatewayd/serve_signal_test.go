@@ -37,25 +37,25 @@ func (b *lockedBuf) String() string {
 	return b.buf.String()
 }
 
-func TestServeSignalHelperSubprocess(t *testing.T) {
-	switch os.Getenv("CCMORPH_SERVE_SIG_HELPER") {
+func runServeSignalTestHelper(mode string) int {
+	switch mode {
 	case "serve":
 		state := os.Getenv("CCMORPH_TEST_STATE")
 		profiles := os.Getenv("CCMORPH_TEST_PROFILES")
 		core := os.Getenv("CCMORPH_TEST_CORE")
-		os.Exit(ServeIO(state, profiles, core, "0.6.76", []string{"--listen", "127.0.0.1:0", "--no-auth"}, os.Stdout, os.Stderr, nil))
+		return ServeIO(state, profiles, core, "0.6.76", []string{"--listen", "127.0.0.1:0", "--no-auth"}, os.Stdout, os.Stderr, nil)
 	case "daemon":
 		state := os.Getenv("CCMORPH_TEST_STATE")
 		profiles := os.Getenv("CCMORPH_TEST_PROFILES")
-		os.Exit(RunDaemon([]string{"--state-dir", state, "--profile-dirs", profiles}, "0.6.76"))
+		return RunDaemon([]string{"--state-dir", state, "--profile-dirs", profiles}, "0.6.76")
 	case "bridge-start":
 		for i, a := range os.Args {
 			if a == "--" && i+3 < len(os.Args) && os.Args[i+1] == "util" && os.Args[i+2] == "bridge-start" {
-				os.Exit(bridge.NewBridgeStartVerb(bridge.GatewayHooks{})(os.Args[i+3:], os.Stdin, os.Stdout, os.Stderr))
+				return bridge.NewBridgeStartVerb(bridge.GatewayHooks{})(os.Args[i+3:], os.Stdin, os.Stdout, os.Stderr)
 			}
 		}
-		os.Exit(2)
 	}
+	return 2
 }
 
 func TestServeSignalCleansUpProviderBridgeAndDaemonState(t *testing.T) {
@@ -130,12 +130,12 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 
 	core := filepath.Join(state, "ccmorph-core")
 	coreScript := "#!/bin/sh\nexec env CCMORPH_SERVE_SIG_HELPER=bridge-start " +
-		paths.ShellQuote(os.Args[0]) + " -test.run=^TestServeSignalHelperSubprocess$ -- \"$@\"\n"
+		paths.ShellQuote(os.Args[0]) + " -- \"$@\"\n"
 	if err := os.WriteFile(core, []byte(coreScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestServeSignalHelperSubprocess$")
+	cmd := exec.Command(os.Args[0])
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = append(os.Environ(),
 		"CCMORPH_SERVE_SIG_HELPER=serve",
@@ -255,7 +255,7 @@ func TestDaemonMainSIGQUITCleansUpRuntimeState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestServeSignalHelperSubprocess$")
+	cmd := exec.Command(os.Args[0])
 	cmd.Env = append(os.Environ(),
 		"CCMORPH_SERVE_SIG_HELPER=daemon",
 		"CCMORPH_TEST_STATE="+state,

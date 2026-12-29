@@ -30,12 +30,13 @@ var agyCmdTermGrace = 2 * time.Second
 
 // AgyOutput runs an `agy` subcommand in its own process group (Setpgid: true)
 // and reaps the entire group (SIGTERM -> grace -> SIGKILL) if ctx expires or is
-// cancelled, so descendant helpers spawned by `agy` cannot leak.
+// cancelled. WaitDelay bounds pipe waits if a descendant leaves the group.
 func AgyOutput(ctx context.Context, agy string, args ...string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	cmd := exec.Command(agy, args...)
+	cmd.WaitDelay = 500 * time.Millisecond
 	cmd.Env = AgyChildEnv(os.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var stdout, stderr bytes.Buffer

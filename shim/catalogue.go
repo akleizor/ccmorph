@@ -315,6 +315,12 @@ type routeSpec struct {
 	Timeout     any                `json:"timeout"`
 }
 
+type ensureLifecycle struct {
+	lock   chan struct{}
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
 // ModelRoutes prepares a selected model before sending its first request, never
 // replays it. A spec without "config" fronts the gateway directly (no
 // translator). Declared non-Messages mapped targets are rejected before
@@ -332,9 +338,9 @@ type ModelRoutes struct {
 	upstream        string
 	keySHA256       string
 	timeout         time.Duration
-	lock            chan struct{}
 	usage           *UsageSidecar
 	knownMu         sync.Mutex
+	life            ensureLifecycle
 }
 
 func newModelRoutes(raw string, client *http.Client) (*ModelRoutes, error) {
@@ -363,7 +369,7 @@ func newModelRoutes(raw string, client *http.Client) (*ModelRoutes, error) {
 		timeout:   time.Duration((seconds + 5) * float64(time.Second)),
 		catalogue: newCatalogue(spec.Upstream, spec.ModelsURL, client),
 		upstream:  spec.Upstream,
-		lock:      make(chan struct{}, 1),
+		life:      ensureLifecycle{lock: make(chan struct{}, 1)},
 	}
 	for _, m := range spec.Models {
 		r.known[m] = true
@@ -539,21 +545,45 @@ func (r *ModelRoutes) ensure(d *doc, key string, requested *string, path string)
 	if r.guarded {
 		return fmt.Sprintf("Model %s was not prepared for this guarded launch; reconcile the remaining allowance and resume with the model selected.", pyRepr(model))
 	}
+	return r.prepareModel(model)
+}
+
+func (r *ModelRoutes) prepareModel(model string) string {
+	parent := r.life.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
 	select {
-	case r.lock <- struct{}{}:
+	case r.life.lock <- struct{}{}:
+	case <-parent.Done():
+		return deadlineRefusal(model)
 	case <-time.After(r.timeout):
 		return "Another model is being prepared; retry this request."
 	}
-	defer func() { <-r.lock }()
+	defer func() { <-r.life.lock }()
+	// The slot and cancellation can both be ready during shutdown.
+	if parent.Err() != nil {
+		return deadlineRefusal(model)
+	}
 	if r.knowsModel(model) {
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
+	ctx, cancel := context.WithTimeout(parent, r.timeout)
 	defer cancel()
 	if r.ensureFn != nil {
 		return r.prepareWithFn(ctx, model)
 	}
 	return r.runAdapter(ctx, model)
+}
+
+// waitForPreparation joins the current preparation after lifecycle cancellation.
+// The slot is held until runAdapter has reaped its process group.
+func (r *ModelRoutes) waitForPreparation() {
+	if r == nil || r.life.lock == nil {
+		return
+	}
+	r.life.lock <- struct{}{}
+	<-r.life.lock
 }
 
 // nativeMapRefusal is the check for a request fronted straight onto the

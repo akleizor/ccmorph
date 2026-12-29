@@ -190,6 +190,10 @@ func TranslatorVerdict(base, cacheDir, model, listing string) (needed, known boo
 	return !native, true
 }
 
+// commandTermGrace bounds how long runCommandContext waits for a canceled or
+// timed-out command group to run SIGTERM cleanup before escalating to SIGKILL.
+const commandTermGrace = 2 * time.Second
+
 // runCommandContext runs cmd to its end, ctx cancellation, or timeout: stdout,
 // stderr, exit code.
 var runCommandContext = func(ctx context.Context, timeout time.Duration, cmd *exec.Cmd) (string, string, int) {
@@ -215,9 +219,7 @@ var runCommandContext = func(ctx context.Context, timeout time.Duration, cmd *ex
 		// WaitDelay can release the output pipes before a descendant exits.
 		pidstate.DrainGroup(cmd.Process.Pid, 0)
 	case <-ctx.Done():
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		<-done
-		pidstate.DrainGroup(cmd.Process.Pid, 0)
+		pidstate.StopGroup(cmd.Process.Pid, done, commandTermGrace)
 		return stdout.String(), "timed out", -1
 	}
 	return stdout.String(), stderr.String(), cmd.ProcessState.ExitCode()
@@ -814,14 +816,18 @@ func (run *adapterRun) runMain(argv []string) int {
 	run.prepareEndpoint(a)
 	detachAdapterStdin()
 
-	ctx := context.Background()
+	ctx, stopSignals := signal.NotifyContext(context.Background(), pidstate.TermSignals()...)
+	defer stopSignals()
 	if a.ensureConfig != "" {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, selectTimeout)
 		defer cancel()
-		defer watchSignals(func(int) { cancel() })()
 	}
 	env := profileEnvFn(run, ctx, a.profile)
+	run.checkEnsureContext(ctx)
+	if a.ensureConfig == "" {
+		stopSignals()
+	}
 	spec, err := prepareRouteSpec(a.profile, a.model, env, activeProfileDirs(), a.budget, a.ensureConfig == "")
 	if err != nil {
 		var ref *RefusalError

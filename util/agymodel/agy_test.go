@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -115,6 +116,42 @@ wait
 	}
 	if proc.Probe(childPID) != proc.Gone {
 		t.Fatalf("grandchild pid %d survived AgyOutput cancellation", childPID)
+	}
+}
+
+func TestAgyOutputBoundsWaitWithDetachedPipeHolder(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "detached.pid")
+	script := filepath.Join(dir, "fake-agy")
+	body := `#!/bin/sh
+python3 -I -c '
+import pathlib, subprocess, sys
+child = subprocess.Popen(["/bin/sleep", "15"], stdin=subprocess.DEVNULL, start_new_session=True)
+pathlib.Path(sys.argv[1]).write_text(str(child.pid))
+' "$1" || exit 1
+exec /bin/sleep 15
+`
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(string(raw)); err == nil && pid > 1 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, err := AgyOutput(ctx, script, pidFile)
+	elapsed := time.Since(start)
+	if _, statErr := os.Stat(pidFile); statErr != nil {
+		t.Fatalf("detached child did not start: %v (AgyOutput: %v)", statErr, err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || elapsed >= 3*time.Second {
+		t.Fatalf("AgyOutput returned %v after %s; want deadline exceeded in under 3s", err, elapsed)
 	}
 }
 

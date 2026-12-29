@@ -230,6 +230,11 @@ func runShim(h Hooks, argv []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
 	defer stop()
+	routes := serverRoutes(srv)
+	if routes != nil {
+		routes.life.ctx, routes.life.cancel = context.WithCancel(ctx)
+		defer routes.life.cancel()
+	}
 	parentGone := watchShimParent(ctx, args.parentPID)
 	// Every shim start runs closed-day compaction in the background, so it
 	// never waits on a manual report (#513).
@@ -256,13 +261,26 @@ func runShim(h Hooks, argv []string) int {
 // An orphan must exit promptly even if a stream is still open.
 const shimShutdownTimeout = 500 * time.Millisecond
 
-func shutdownShim(srv *http.Server) error {
-	ctx, cancel := context.WithTimeout(context.Background(), shimShutdownTimeout)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		return errors.Join(err, srv.Close())
+func serverRoutes(srv *http.Server) *ModelRoutes {
+	if s, ok := srv.Handler.(*Server); ok {
+		return s.Routes
 	}
 	return nil
+}
+
+func shutdownShim(srv *http.Server) error {
+	routes := serverRoutes(srv)
+	if routes != nil && routes.life.cancel != nil {
+		routes.life.cancel()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), shimShutdownTimeout)
+	defer cancel()
+	err := srv.Shutdown(ctx)
+	if err != nil {
+		err = errors.Join(err, srv.Close())
+	}
+	routes.waitForPreparation()
+	return err
 }
 
 func watchShimParent(ctx context.Context, parentPID []string) <-chan struct{} {

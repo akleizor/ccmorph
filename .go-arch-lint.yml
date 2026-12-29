@@ -2,7 +2,7 @@
 # under go-arch-lint; `make gate` runs it, so CI and the Hive's landing gate refuse a forbidden import and name it.
 # Tiers, lowest first; a tier imports only the tiers listed under it. Test files are out of scope.
 #
-#   leaf         one rule, one owner (ADR 0001): imports the standard library and other leaves
+#   leaf         one rule, one owner (ADR 0001): imports the standard library and other leaves; only netroute imports golang.org/x/net/http/httpproxy (from golang.org/x/net, the sole direct external Go module in go.mod)
 #   domain       profile, context windows, settings composition: shared domain rules below util/core
 #   util         the small verbs the CLI and launch share
 #   agymodel     Antigravity CLI catalogue/effort rules: imported only by quota, router, agyadapter, cmd-driver-agy
