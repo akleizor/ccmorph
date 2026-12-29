@@ -264,7 +264,6 @@ func flushTranscriptResponses(ctx context.Context, profile, pricing, cursorPath 
 // optional: a line that is not an assistant message is simply skipped.
 type transcriptEntry struct {
 	Type      string `json:"type"`
-	UUID      string `json:"uuid"`
 	RequestID string `json:"requestId"`
 	SessionID string `json:"sessionId"`
 	Timestamp string `json:"timestamp"`

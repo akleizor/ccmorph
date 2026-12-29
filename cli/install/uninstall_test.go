@@ -1666,6 +1666,82 @@ func TestUninstallGuardSeamFiltersCandidates(t *testing.T) {
 					}
 				})
 			}
+
+			// R4: unreadable state dir or conf file must be surfaced, not reported as 0 profiles / silently dropped.
+			t.Run("unreadable state root and unreadable conf are reported", func(t *testing.T) {
+				f := setup(t)
+				uninstallGuardMkdir(t, f.config)
+				conf := filepath.Join(f.config, "work.conf")
+				writeInstallFile(t, conf, "type=apikey\napi_key=keychain:ccmorph.work\n", 0o600)
+				if err := os.Chmod(conf, 0o000); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(conf, 0o600) })
+				t.Setenv("CCMORPH_HOME", "")
+				t.Setenv("CCMORPH_STATE_DIR", "")
+				ctx, err := resolveUninstallContext(installArgs{osName: "Darwin"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var out bytes.Buffer
+				renderUninstallReport(&out, discoverUninstall(ctx))
+				if !strings.Contains(out.String(), conf) || !strings.Contains(out.String(), "not read") {
+					t.Fatalf("unreadable conf was not reported:\n%s", out.String())
+				}
+
+				if err := os.Chmod(f.config, 0o311); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(f.config, 0o700) })
+				out.Reset()
+				renderUninstallReport(&out, discoverUninstall(ctx))
+				if !strings.Contains(out.String(), "not read, so its profiles") {
+					t.Fatalf("unreadable state root reported as empty:\n%s", out.String())
+				}
+			})
 		}
+
+		// R3: HOME with a trailing slash must not trigger false CCMORPH_HOME wording or drop history.
+		t.Run("HOME with trailing slash keeps history and native wording", func(t *testing.T) {
+			f := setup(t)
+			uninstallGuardMkdir(t, f.config, filepath.Join(f.home, ".claude", "projects"))
+			t.Setenv("HOME", f.home+"/")
+			t.Setenv("CCMORPH_HOME", "")
+			t.Setenv("CCMORPH_STATE_DIR", "")
+			ctx, err := resolveUninstallContext(installArgs{osName: "Linux"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			renderUninstallReport(&out, discoverUninstall(ctx))
+			if strings.Contains(out.String(), "under CCMORPH_HOME") {
+				t.Fatalf("trailing-slash HOME falsely claimed CCMORPH_HOME:\n%s", out.String())
+			}
+			if !strings.Contains(out.String(), "shared session history") {
+				t.Fatalf("trailing-slash HOME dropped shared session history:\n%s", out.String())
+			}
+		})
+
+		// R5: symlinked config root prints its symlink note once, not twice.
+		t.Run("symlinked config root prints symlink note once", func(t *testing.T) {
+			f := setup(t)
+			realCfg := filepath.Join(f.base, "real-cfg")
+			uninstallGuardMkdir(t, realCfg)
+			if err := os.RemoveAll(f.config); err != nil {
+				t.Fatal(err)
+			}
+			uninstallGuardSymlink(t, realCfg, f.config)
+			t.Setenv("CCMORPH_HOME", "")
+			t.Setenv("CCMORPH_STATE_DIR", "")
+			ctx, err := resolveUninstallContext(installArgs{osName: "Linux"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			renderUninstallReport(&out, discoverUninstall(ctx))
+			if got := strings.Count(out.String(), " is a symlink to "); got != 1 {
+				t.Fatalf("expected 1 symlink note, got %d:\n%s", got, out.String())
+			}
+		})
 	})
 }

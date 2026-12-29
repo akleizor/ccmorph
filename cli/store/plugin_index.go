@@ -21,17 +21,23 @@ func NormalizePluginIndexIn(claudeHome, profileDir string) bool {
 		claude = filepath.Clean(paths.ClaudeHome())
 	}
 	plugins := filepath.Join(claude, "plugins")
-	return normalizeKnownMarketplaces(plugins, profileRoot) && normalizeInstalledPlugins(plugins, profileRoot)
+	okMarket := normalizeKnownMarketplaces(plugins, profileRoot)
+	okInstalled := normalizeInstalledPlugins(plugins, profileRoot)
+	return okMarket && okInstalled
 }
 
 func readPluginIndex(path string) (*ordjson.Obj, bool, bool) {
-	v, err := ordjson.ReadFile(path)
+	b, err := paths.ReadRegularFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if _, lerr := os.Lstat(path); errors.Is(lerr, os.ErrNotExist) {
 				return nil, false, true
 			}
 		}
+		return nil, false, false
+	}
+	v, err := ordjson.Parse(b)
+	if err != nil {
 		return nil, false, false
 	}
 	o := ordjson.AsObj(v)

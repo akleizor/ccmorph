@@ -398,13 +398,13 @@ func (r *acpRunner) runOnClient(ctx context.Context, c *acpClient, in acpTurnInp
 		Usage      acpUsage `json:"usage"`
 	}
 	_ = json.Unmarshal(raw, &pr)
-	inTok, outTok, cacheRead, cacheCreate, thoughtTok := normalizeACPUsage(pr.Usage, q.used)
+	inTok, outTok, cacheRead, cacheCreate := normalizeACPUsage(pr.Usage, q.used)
 	res := Result{
-		ConversationID: lease.id, Status: "SUCCESS", StopReason: pr.StopReason,
-		Thought: q.thought.String(), Response: q.response.String(), ContextWindow: q.size,
+		StopReason: pr.StopReason,
+		Thought:    q.thought.String(), Response: q.response.String(), ContextWindow: q.size,
 	}
 	res.Usage.InputTokens, res.Usage.OutputTokens = inTok, outTok
-	res.Usage.CacheReadTokens, res.Usage.CacheCreationTokens, res.Usage.ThinkingTokens = cacheRead, cacheCreate, thoughtTok
+	res.Usage.CacheReadTokens, res.Usage.CacheCreationTokens = cacheRead, cacheCreate
 
 	if finalize != nil {
 		if digest, ok := finalize(res); ok && res.StopReason != "max_tokens" && res.StopReason != "cancelled" {

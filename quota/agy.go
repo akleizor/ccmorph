@@ -97,7 +97,6 @@ func lastLine(s string) string {
 // agyBucket is one window of a pool, and agyGroup is a pool: its buckets share
 // one set of models.
 type agyBucket struct {
-	Name              string   `json:"name"`
 	Window            string   `json:"window"`
 	RemainingFraction *float64 `json:"remaining_fraction"`
 	ResetTime         string   `json:"reset_time"`

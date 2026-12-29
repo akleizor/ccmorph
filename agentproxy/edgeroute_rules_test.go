@@ -57,6 +57,48 @@ func TestSafePartCleansEveryTokenToOneFileNamePart(t *testing.T) {
 	}
 }
 
+func TestIsBridgePathMatchesWholeSegments(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{"/etc/ssl/corp.rc-bridge-old.pem", false},
+		{"/x/profiles/.rc-bridge/edge-ca/ca.pem", true},
+		{"/.rc-bridge/edge-ca/ca.pem", true},
+		{".rc-bridge/ca.pem", true},
+	} {
+		if got := IsBridgePath(tc.path); got != tc.want {
+			t.Errorf("IsBridgePath(%q) = %t, want %t", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestParsePIDArtifact(t *testing.T) {
+	const tag = "0123456789abcdef"
+	for _, tc := range []struct {
+		name string
+		pid  int
+		tag  string
+	}{
+		{HeldPath("", 42), 42, ""},
+		{ServedPath("", 42), 42, ""},
+		{takenName(42, tag, "gw"), 42, tag},
+		{"route-key.42." + tag + ".123", 42, tag},
+		{"proxy-ready.42." + tag + ".123", 42, tag},
+		{"taken.42.unknown.gw.json", 42, ""},
+		{"taken.42.zzzzzzzzzzzzzzzz.gw.json", 42, ""},
+		{"taken.42." + tag + ".gw.tmp", 42, ""},
+		{"held.42." + tag + ".tmp", 42, ""},
+		{"taken.0." + tag + ".gw.json", 0, ""},
+		{"held.42", 0, ""},
+		{"unrelated.42.json", 0, ""},
+	} {
+		if pid, tag := ParsePIDArtifact(tc.name); pid != tc.pid || tag != tc.tag {
+			t.Errorf("ParsePIDArtifact(%q) = (%d, %q), want (%d, %q)", tc.name, pid, tag, tc.pid, tc.tag)
+		}
+	}
+}
+
 func TestStartTagNamesAnUnreadableStartUnknown(t *testing.T) {
 	if got := StartTag(""); got != "unknown" {
 		t.Fatalf("StartTag(\"\") = %q, want unknown", got)

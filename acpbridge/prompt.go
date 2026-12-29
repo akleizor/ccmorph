@@ -41,7 +41,6 @@ type messagesRequest struct {
 	Thinking      *thinkingConfig `json:"thinking,omitempty"`
 	OutputConfig  *outputConfig   `json:"output_config,omitempty"`
 	StopSequences []string        `json:"stop_sequences,omitempty"`
-	MaxTokens     int             `json:"max_tokens"`
 	Stream        bool            `json:"stream"`
 }
 

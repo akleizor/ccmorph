@@ -176,7 +176,7 @@ func (h *edgeHandoff) stopLeases() {
 
 // HeldPath returns the path to the edge PID's held record.
 func HeldPath(bridgeDir string, parent int) string {
-	return filepath.Join(bridgeDir, "held."+strconv.Itoa(parent)+".json")
+	return filepath.Join(bridgeDir, heldArtifact+"."+strconv.Itoa(parent)+".json")
 }
 
 // PublishHeld says which handoffs this proxy holds (no key): held.<parent
@@ -282,6 +282,10 @@ func (h *edgeHandoff) endpoint(e *Edge, profile string) (endpoint, bool) {
 	return ep, ok
 }
 
+func takenName(pid int, tag, profile string) string {
+	return fmt.Sprintf("%s.%d.%s.%s.json", takenArtifact, pid, tag, profile)
+}
+
 // take takes profile's handoff if one waits for this proxy: the file is
 // renamed to taken.<pid>.<start tag>.<profile>.json, and what this proxy
 // records, holds and removes is the one publication it moved (a publication
@@ -298,7 +302,7 @@ func (h *edgeHandoff) take(e *Edge, profile string) {
 		return
 	}
 	hand := SwitchPath(e.bridge(), profile)
-	taken := filepath.Join(e.bridge(), fmt.Sprintf("taken.%d.%s.%s.json", os.Getpid(), h.ownTag, profile))
+	taken := filepath.Join(e.bridge(), takenName(os.Getpid(), h.ownTag, profile))
 	h.takeMu.Lock()
 	defer h.takeMu.Unlock()
 	if h.stopped {

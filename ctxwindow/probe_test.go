@@ -472,16 +472,31 @@ func TestCatalogueTagLifecycle(t *testing.T) {
 }
 
 func TestCatalogueFetchedAtMostOncePerRun(t *testing.T) {
+	apiFetch, flatFetch, opener := fetchCatalogue, fetchJSONDict, defaultOpener
 	state(t)
-	api, flat := 0, 0
-	fetchCatalogue = func(context.Context, time.Duration) obj { api++; return obj{} }
-	fetchJSONDict = func(ctx context.Context, url string, timeout time.Duration) obj { flat++; return obj{} }
+	t.Setenv("CCMORPH_MODELSDEV_OFFLINE", "")
+	fetchCatalogue, fetchJSONDict = apiFetch, flatFetch
+	f := &fake{reply: func(r Request) ([]byte, error) {
+		if r.Method != http.MethodGet || (r.URL != modelsdev.URL && r.URL != canonicalCatalogueURL) {
+			t.Fatalf("unexpected catalogue request: %s %s", r.Method, r.URL)
+		}
+		return []byte(`{}`), nil
+	}}
+	defaultOpener = f
+	t.Cleanup(func() { defaultOpener = opener })
 	cache := NewCache(false)
 	for _, m := range []string{"x", "y", "z"} {
-		CatalogueLookup(context.Background(), m, "", cache, time.Second)
+		if got := CatalogueLookup(context.Background(), m, "", cache, time.Second); got != nil {
+			t.Fatalf("empty catalogues returned a limit for %s: %+v", m, got)
+		}
 	}
-	if api != 1 || flat != 1 || cache.apiFetches != 1 || cache.flatFetches != 1 { // one api.json + one models.json, fetched once each
-		t.Fatalf("fetches %d %d %d %d", api, flat, cache.apiFetches, cache.flatFetches)
+	want := []string{modelsdev.URL, canonicalCatalogueURL}
+	var got []string
+	for _, req := range f.seen {
+		got = append(got, req.URL)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("catalogue requests = %v, want %v", got, want)
 	}
 }
 

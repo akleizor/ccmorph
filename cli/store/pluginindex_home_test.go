@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -136,6 +138,42 @@ func TestNormalizePluginIndexFailsClosedAndPreservesSymlink(t *testing.T) {
 		}
 		if err := json.Unmarshal(b, &rec); err != nil || rec["foo"].InstallLocation != want {
 			t.Fatalf("target installLocation = %q (err=%v), want %q", rec["foo"].InstallLocation, err, want)
+		}
+	})
+
+	t.Run("malformed marketplaces still repairs valid installed_plugins", func(t *testing.T) {
+		claude := filepath.Join(root, "partial")
+		plugins := filepath.Join(claude, "plugins")
+		if err := os.MkdirAll(filepath.Join(plugins, "cache", "p"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(plugins, "known_marketplaces.json"), `{bad`)
+		stale := filepath.ToSlash(filepath.Join(profiles, "p1", "plugins", "cache", "p"))
+		mustWrite(t, filepath.Join(plugins, "installed_plugins.json"), `{"plugins":{"k":[{"installPath":"`+stale+`"}]}}`+"\n")
+		if NormalizePluginIndexIn(claude, profiles) {
+			t.Fatal("expected false when known_marketplaces.json is malformed")
+		}
+		b, err := os.ReadFile(filepath.Join(plugins, "installed_plugins.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := filepath.ToSlash(filepath.Join(plugins, "cache", "p"))
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("installed_plugins.json was not repaired despite malformed sibling:\n%s", b)
+		}
+	})
+
+	t.Run("fifo index returns false without hanging", func(t *testing.T) {
+		claude := filepath.Join(root, "fifo")
+		plugins := filepath.Join(claude, "plugins")
+		if err := os.MkdirAll(plugins, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(filepath.Join(plugins, "known_marketplaces.json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if NormalizePluginIndexIn(claude, profiles) {
+			t.Fatal("expected false on FIFO plugin index")
 		}
 	})
 }

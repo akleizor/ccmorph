@@ -37,19 +37,15 @@ type Catalog struct {
 
 // Result is one completed ACP turn normalized for Anthropic Messages output.
 type Result struct {
-	ConversationID string `json:"conversation_id"`
-	Status         string `json:"status"`
-	StopReason     string `json:"stop_reason,omitempty"`
-	Thought        string `json:"thought,omitempty"`
-	Response       string `json:"response"`
-	Error          string `json:"error,omitempty"`
-	ContextWindow  int    `json:"context_window,omitempty"`
-	Usage          struct {
+	StopReason    string `json:"stop_reason,omitempty"`
+	Thought       string `json:"thought,omitempty"`
+	Response      string `json:"response"`
+	ContextWindow int    `json:"context_window,omitempty"`
+	Usage         struct {
 		InputTokens         int `json:"input_tokens"`
 		OutputTokens        int `json:"output_tokens"`
 		CacheReadTokens     int `json:"cache_read_tokens"`
 		CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
-		ThinkingTokens      int `json:"thinking_tokens"`
 	} `json:"usage"`
 }
 

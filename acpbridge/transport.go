@@ -882,8 +882,9 @@ func resolveACPInputTokens(rawIn, outTok, cached, usedTokens int) int {
 	return rawIn
 }
 
-func normalizeACPUsage(u acpUsage, usedTokens int) (inTok, outTok, cacheRead, cacheCreate, thought int) {
-	cacheRead, cacheCreate, thought = max(0, u.CachedReadTokens), max(0, u.CachedWriteTokens), max(0, u.ThoughtTokens)
+func normalizeACPUsage(u acpUsage, usedTokens int) (inTok, outTok, cacheRead, cacheCreate int) {
+	cacheRead, cacheCreate = max(0, u.CachedReadTokens), max(0, u.CachedWriteTokens)
+	thought := max(0, u.ThoughtTokens)
 	rawIn, rawOut, cached := max(0, u.InputTokens), max(0, u.OutputTokens), cacheRead+cacheCreate
 
 	outTok = rawOut
@@ -891,5 +892,5 @@ func normalizeACPUsage(u acpUsage, usedTokens int) (inTok, outTok, cacheRead, ca
 		outTok = rawOut + thought
 	}
 	inTok = resolveACPInputTokens(rawIn, outTok, cached, usedTokens)
-	return inTok, outTok, cacheRead, cacheCreate, thought
+	return inTok, outTok, cacheRead, cacheCreate
 }

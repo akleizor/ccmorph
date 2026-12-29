@@ -221,6 +221,34 @@ func TestNativeHandoffFailureRemovesKey(t *testing.T) {
 	}
 }
 
+func TestSweepOrphansChecksTakenArtifactOwnerStart(t *testing.T) {
+	s := launcherSession{bridge: t.TempDir()}
+	pid := os.Getpid()
+	started, ok := agentproxy.ProcStarted(pid)
+	if !ok {
+		t.Fatal("could not read test process start")
+	}
+	tag := agentproxy.StartTag(started)
+	staleTag := "0000000000000000"
+	if tag == staleTag {
+		staleTag = "1111111111111111"
+	}
+	paths := map[string]error{}
+	for candidate, wantErr := range map[string]error{tag: nil, staleTag: os.ErrNotExist, "unknown": nil} {
+		path := filepath.Join(s.bridge, fmt.Sprintf("taken.%d.%s.gw.json", pid, candidate))
+		launcherWriteFile(t, path, "{}", PrivateFileMode)
+		paths[path] = wantErr
+	}
+	if err := s.sweepOrphans(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for path, wantErr := range paths {
+		if _, err := os.Stat(path); !errors.Is(err, wantErr) {
+			t.Errorf("stat %q after sweep: %v, want %v", filepath.Base(path), err, wantErr)
+		}
+	}
+}
+
 func TestNativeProxyStartFailureRemovesTemporaryFiles(t *testing.T) {
 	s := launcherTestSession(t)
 	s.rt.CorePath = writeAdapterTestCore(t, `exit 1`)

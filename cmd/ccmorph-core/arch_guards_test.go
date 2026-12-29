@@ -3697,8 +3697,165 @@ func markStructFields(used map[types.Object]bool, t types.Type, unwrapContainer 
 	}
 }
 
-func collectProductionUses(pkgs []typedBuildPkg) map[types.Object]bool {
+func markMarshaledType(dst map[*types.Struct]bool, t types.Type, seen map[types.Type]bool) {
+	if t == nil || seen[t] {
+		return
+	}
+	seen[t] = true
+	switch u := t.Underlying().(type) {
+	case *types.Pointer:
+		markMarshaledType(dst, u.Elem(), seen)
+	case *types.Slice:
+		markMarshaledType(dst, u.Elem(), seen)
+	case *types.Array:
+		markMarshaledType(dst, u.Elem(), seen)
+	case *types.Map:
+		markMarshaledType(dst, u.Key(), seen)
+		markMarshaledType(dst, u.Elem(), seen)
+	case *types.Struct:
+		dst[u] = true
+		for i := 0; i < u.NumFields(); i++ {
+			if u.Field(i).Exported() {
+				markMarshaledType(dst, u.Field(i).Type(), seen)
+			}
+		}
+	}
+}
+
+func isMarshalCall(fn *types.Func) bool {
+	if fn == nil || fn.Pkg() == nil {
+		return false
+	}
+	switch fn.Pkg().Path() {
+	case "encoding/json":
+		return fn.Name() == "Marshal" || fn.Name() == "MarshalIndent" || fn.Name() == "Encode"
+	case "github.com/akleizor/ccmorph/ordjson":
+		return fn.Name() == "Marshal" || fn.Name() == "CompactString"
+	}
+	return false
+}
+
+func markMarshaledExpr(dst map[*types.Struct]bool, info *types.Info, expr ast.Expr) {
+	markMarshaledType(dst, info.TypeOf(expr), map[types.Type]bool{})
+	if lit, ok := ast.Unparen(expr).(*ast.CompositeLit); ok {
+		for _, elt := range lit.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				markMarshaledExpr(dst, info, kv.Value)
+			} else {
+				markMarshaledExpr(dst, info, elt)
+			}
+		}
+	}
+}
+
+func resolveCalledFunc(info *types.Info, fun ast.Expr) *types.Func {
+	if ix, ok := fun.(*ast.IndexExpr); ok {
+		fun = ix.X
+	} else if ix, ok := fun.(*ast.IndexListExpr); ok {
+		fun = ix.X
+	}
+	switch x := ast.Unparen(fun).(type) {
+	case *ast.Ident:
+		fn, _ := info.Uses[x].(*types.Func)
+		return fn
+	case *ast.SelectorExpr:
+		if s := info.Selections[x]; s != nil {
+			fn, _ := s.Obj().(*types.Func)
+			return fn
+		}
+		fn, _ := info.Uses[x.Sel].(*types.Func)
+		return fn
+	}
+	return nil
+}
+
+func collectMarshalWrappers(pkgs []typedBuildPkg) map[*types.Func]map[int]bool {
+	wrappers := map[*types.Func]map[int]bool{}
+	type callEdge struct {
+		caller   *types.Func
+		callee   *types.Func
+		argIndex int
+		paramIdx int
+	}
+	var edges []callEdge
+	for _, p := range pkgs {
+		for _, f := range p.files {
+			for _, decl := range f.Decls {
+				fd, ok := decl.(*ast.FuncDecl)
+				if !ok || fd.Body == nil {
+					continue
+				}
+				caller, _ := p.info.Defs[fd.Name].(*types.Func)
+				if caller == nil {
+					continue
+				}
+				paramIndex := map[types.Object]int{}
+				idx := 0
+				if fd.Type.Params != nil {
+					for _, field := range fd.Type.Params.List {
+						if len(field.Names) == 0 {
+							idx++
+							continue
+						}
+						for _, id := range field.Names {
+							if obj := p.info.Defs[id]; obj != nil {
+								paramIndex[obj] = idx
+							}
+							idx++
+						}
+					}
+				}
+				ast.Inspect(fd.Body, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					callee := resolveCalledFunc(p.info, call.Fun)
+					if callee == nil {
+						return true
+					}
+					for i, arg := range call.Args {
+						id, ok := ast.Unparen(arg).(*ast.Ident)
+						if !ok {
+							continue
+						}
+						pIdx, ok := paramIndex[p.info.Uses[id]]
+						if !ok {
+							continue
+						}
+						if isMarshalCall(callee) && i == 0 {
+							if wrappers[caller] == nil {
+								wrappers[caller] = map[int]bool{}
+							}
+							wrappers[caller][pIdx] = true
+						} else {
+							edges = append(edges, callEdge{caller: caller, callee: callee.Origin(), argIndex: i, paramIdx: pIdx})
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, e := range edges {
+			if wrappers[e.callee][e.argIndex] && !wrappers[e.caller][e.paramIdx] {
+				if wrappers[e.caller] == nil {
+					wrappers[e.caller] = map[int]bool{}
+				}
+				wrappers[e.caller][e.paramIdx] = true
+				changed = true
+			}
+		}
+	}
+	return wrappers
+}
+
+func collectProductionUses(pkgs []typedBuildPkg) (map[types.Object]bool, map[*types.Struct]bool) {
 	used := map[types.Object]bool{}
+	marshaled := map[*types.Struct]bool{}
+	marshalWrappers := collectMarshalWrappers(pkgs)
 	mark := func(obj types.Object) {
 		if obj == nil {
 			return
@@ -3725,12 +3882,16 @@ func collectProductionUses(pkgs []typedBuildPkg) map[types.Object]bool {
 						}
 					}
 				case *ast.AssignStmt:
-					if node.Tok == token.ASSIGN {
+					if node.Tok != token.DEFINE {
 						for _, lhs := range node.Lhs {
 							if sel, ok := lhs.(*ast.SelectorExpr); ok {
 								writeOnly[sel.Sel] = true
 							}
 						}
+					}
+				case *ast.IncDecStmt:
+					if sel, ok := node.X.(*ast.SelectorExpr); ok {
+						writeOnly[sel.Sel] = true
 					}
 				case *ast.BinaryExpr:
 					if node.Op == token.EQL || node.Op == token.NEQ {
@@ -3743,19 +3904,22 @@ func collectProductionUses(pkgs []typedBuildPkg) map[types.Object]bool {
 					if t := p.info.TypeOf(node); t != nil && t.String() == "unsafe.Pointer" && len(node.Args) == 1 {
 						markStructFields(used, p.info.TypeOf(node.Args[0]), true)
 					}
-					fun := node.Fun
-					if ix, ok := fun.(*ast.IndexExpr); ok {
-						fun = ix.X
-					} else if ix, ok := fun.(*ast.IndexListExpr); ok {
-						fun = ix.X
+					fn := resolveCalledFunc(p.info, node.Fun)
+					if isMarshalCall(fn) && len(node.Args) > 0 {
+						markMarshaledExpr(marshaled, p.info, node.Args[0])
 					}
-					if sel, ok := fun.(*ast.SelectorExpr); ok {
-						if fn, ok := p.info.Uses[sel.Sel].(*types.Func); ok && fn.Pkg() != nil {
-							path, name := fn.Pkg().Path(), fn.Name()
-							if (path == "slices" && name == "Equal") || (path == "reflect" && name == "DeepEqual") {
-								for _, arg := range node.Args {
-									markStructFields(used, p.info.TypeOf(arg), true)
-								}
+					if fn != nil {
+						for idx := range marshalWrappers[fn.Origin()] {
+							if idx < len(node.Args) {
+								markMarshaledExpr(marshaled, p.info, node.Args[idx])
+							}
+						}
+					}
+					if fn != nil && fn.Pkg() != nil {
+						path, name := fn.Pkg().Path(), fn.Name()
+						if (path == "slices" && name == "Equal") || (path == "reflect" && name == "DeepEqual") {
+							for _, arg := range node.Args {
+								markStructFields(used, p.info.TypeOf(arg), true)
 							}
 						}
 					}
@@ -3782,7 +3946,7 @@ func collectProductionUses(pkgs []typedBuildPkg) map[types.Object]bool {
 			mark(sel.Obj())
 		}
 	}
-	return used
+	return used, marshaled
 }
 
 func fieldHasSerializationTag(tag *ast.BasicLit) bool {
@@ -3790,7 +3954,7 @@ func fieldHasSerializationTag(tag *ast.BasicLit) bool {
 }
 
 func scanUnusedProductionSymbols(pkgs []typedBuildPkg) []string {
-	used := collectProductionUses(pkgs)
+	used, marshaled := collectProductionUses(pkgs)
 	ifaces := forwardingInterfaces(pkgs)
 	satisfiesIface := func(fn *types.Func) bool {
 		switch fn.Name() {
@@ -3841,12 +4005,14 @@ func scanUnusedProductionSymbols(pkgs []typedBuildPkg) []string {
 							if !ok {
 								continue
 							}
+							st, _ := p.info.TypeOf(stAST).(*types.Struct)
+							isMarshaled := st != nil && marshaled[st]
 							for _, field := range stAST.Fields.List {
-								if fieldHasSerializationTag(field.Tag) {
-									continue
-								}
 								for _, id := range field.Names {
 									if id.Name == "_" {
+										continue
+									}
+									if isMarshaled && ast.IsExported(id.Name) && fieldHasSerializationTag(field.Tag) {
 										continue
 									}
 									if v, ok := p.info.Defs[id].(*types.Var); ok && !used[v.Origin()] {
@@ -3875,41 +4041,85 @@ func TestNoTestOnlyProductionSymbols(t *testing.T) {
 		}
 	}
 	assertGuardFixture(t, "other/symbols.go", `package sample
+import "encoding/json"
 const UsedConst = 1
 const DeadConst = 2
 type DeadType int
 type S struct {
 	UsedField      int
 	WriteOnlyField int
+	CounterField   int
 }
 type Wire struct {
 	Serialized int `+"`json:\"serialized\"`"+`
 	HiddenDead int
 }
+type UnmarshaledOnly struct {
+	Unread int `+"`json:\"unread\"`"+`
+}
 func (S) Used() {}
 func (S) Error() string { return "" }
 func (S) DeadMethod() {}
-func entry(p *S) {
+func entry(p *S, raw []byte) {
 	if p != nil {
 		p.WriteOnlyField = 2
+		p.CounterField++
+		p.CounterField += 3
 	}
 	s := S{UsedField: UsedConst, WriteOnlyField: 1}
 	_ = s.UsedField
 	s.Used()
-	_ = Wire{HiddenDead: 1}
+	_, _ = json.Marshal(Wire{HiddenDead: 1})
+	var u UnmarshaledOnly
+	_ = json.Unmarshal(raw, &u)
 }
 `, func(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 		return scanUnusedProductionSymbols([]typedBuildPkg{{fset: fset, files: files, pkg: pkg, info: info}})
-	}, 3, 4, 7, 11, 15)
+	}, 4, 5, 8, 9, 13, 16, 20)
 }
 
 const bridgeOwnerPkg = "github.com/akleizor/ccmorph/agentproxy"
 
-func isBridgeLayoutToken(v string) bool {
-	return v == ".rc-bridge" || v == "hosted.json" || v == "account-tiers.json" || v == "edge-ca" ||
-		v == "held." || v == "served." || v == "switch-" ||
-		strings.Contains(v, ".rc-bridge") || strings.HasPrefix(v, "held.") || strings.HasPrefix(v, "served.") ||
-		(strings.HasPrefix(v, "switch-") && strings.HasSuffix(v, ".json"))
+func isBridgeSegment(pkgPath, seg string) bool {
+	if seg == ".rc-bridge" || seg == "hosted.json" || seg == "account-tiers.json" || seg == "edge-ca" ||
+		seg == "edges" || seg == "inference" ||
+		strings.HasPrefix(seg, "held.") || strings.HasPrefix(seg, "served.") || strings.HasPrefix(seg, "taken.") ||
+		seg == "switch-" || (strings.HasPrefix(seg, "switch-") && strings.HasSuffix(seg, ".json")) {
+		return true
+	}
+	if pkgPath == "github.com/akleizor/ccmorph/rc" && (seg == "held" || seg == "served" || seg == "taken" || seg == "sessions") {
+		return true
+	}
+	return false
+}
+
+func isBridgeLayoutValue(pkgPath, v string) bool {
+	if v == "" {
+		return false
+	}
+	if strings.Contains(v, ".rc-bridge") {
+		return true
+	}
+	for seg := range strings.SplitSeq(v, "/") {
+		if isBridgeSegment(pkgPath, seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func exprNamesBridge(e ast.Expr) bool {
+	switch x := ast.Unparen(e).(type) {
+	case *ast.Ident:
+		return strings.Contains(strings.ToLower(x.Name), "bridge")
+	case *ast.SelectorExpr:
+		return strings.Contains(strings.ToLower(x.Sel.Name), "bridge")
+	case *ast.CallExpr:
+		if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+			return strings.Contains(strings.ToLower(sel.Sel.Name), "bridge")
+		}
+	}
+	return false
 }
 
 func isBridgeSubdirArg(pkgPath, v string, args []ast.Expr) bool {
@@ -3922,23 +4132,7 @@ func isBridgeSubdirArg(pkgPath, v string, args []ast.Expr) bool {
 	if pkgPath == "github.com/akleizor/ccmorph/rc" {
 		return true
 	}
-	for _, a := range args {
-		switch x := a.(type) {
-		case *ast.Ident:
-			if strings.Contains(strings.ToLower(x.Name), "bridge") {
-				return true
-			}
-		case *ast.SelectorExpr:
-			if strings.Contains(strings.ToLower(x.Sel.Name), "bridge") {
-				return true
-			}
-		case *ast.CallExpr:
-			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && strings.Contains(strings.ToLower(sel.Sel.Name), "bridge") {
-				return true
-			}
-		}
-	}
-	return false
+	return slices.ContainsFunc(args, exprNamesBridge)
 }
 
 func scanBridgeLayoutTokens(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
@@ -3955,6 +4149,13 @@ func scanBridgeLayoutTokens(fset *token.FileSet, files []*ast.File, pkg *types.P
 	}
 	for _, f := range files {
 		ast.Inspect(f, func(n ast.Node) bool {
+			if bin, ok := n.(*ast.BinaryExpr); ok && bin.Op == token.ADD && exprNamesBridge(bin.X) {
+				if tv, ok := info.Types[bin.Y]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
+					if s := constant.StringVal(tv.Value); strings.Trim(s, "/") == "sessions" {
+						record(bin.Y.Pos(), s)
+					}
+				}
+			}
 			if call, ok := n.(*ast.CallExpr); ok {
 				if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
 					if fn, ok := info.Uses[sel.Sel].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == "path/filepath" && fn.Name() == "Join" {
@@ -3969,7 +4170,7 @@ func scanBridgeLayoutTokens(fset *token.FileSet, files []*ast.File, pkg *types.P
 				}
 			}
 			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-				if s, err := strconv.Unquote(lit.Value); err == nil && isBridgeLayoutToken(s) {
+				if s, err := strconv.Unquote(lit.Value); err == nil && isBridgeLayoutValue(pkg.Path(), s) {
 					record(lit.Pos(), s)
 				}
 				return true
@@ -3979,7 +4180,7 @@ func scanBridgeLayoutTokens(fset *token.FileSet, files []*ast.File, pkg *types.P
 				return true
 			}
 			if tv, ok := info.Types[expr]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
-				if s := constant.StringVal(tv.Value); isBridgeLayoutToken(s) {
+				if s := constant.StringVal(tv.Value); isBridgeLayoutValue(pkg.Path(), s) {
 					record(expr.Pos(), s)
 				}
 			}
@@ -3998,18 +4199,20 @@ const hidden = ".rc-" + "bridge"
 func leak(bridgeDir string) []string {
 	return []string{
 		".rc-bridge",
-		"hosted.json",
+		bridgeDir + "/hosted.json",
 		"account-tiers.json",
-		"edge-ca",
+		filepath.Join(bridgeDir, "edge-ca/ca.pem"),
 		"held.123.json",
 		"served.123.json",
+		"taken.123.tag.work.json",
 		"switch-work.json",
-		filepath.Join(bridgeDir, "edges"),
+		bridgeDir + "/edges/work.json",
+		bridgeDir + "/sessions",
 		filepath.Join(bridgeDir, "sessions"),
 		filepath.Join(bridgeDir, "inference"),
 		hidden,
 		"unrelated.json",
 	}
 }
-`, scanBridgeLayoutTokens, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+`, scanBridgeLayoutTokens, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
 }

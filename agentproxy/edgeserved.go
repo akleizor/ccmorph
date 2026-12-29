@@ -23,7 +23,7 @@ type servedOutcome struct {
 
 // ServedPath returns the path to the edge PID's served record.
 func ServedPath(bridgeDir string, parent int) string {
-	return filepath.Join(bridgeDir, "served."+strconv.Itoa(parent)+".json")
+	return filepath.Join(bridgeDir, servedArtifact+"."+strconv.Itoa(parent)+".json")
 }
 
 // load continues this very edge run's counters (a proxy that restarted behind

@@ -305,8 +305,7 @@ func decodeKeyIndex(s string) keyIndex {
 	return ix
 }
 
-func (obs spendReader) decodeRow(raw []byte) *spendRow {
-	obs.countRows(1)
+func decodeRow(raw []byte) *spendRow {
 	var r receipt
 	// A Python NaN or Infinity unprices a turn rather than dropping it (#654).
 	if json.Unmarshal(paths.NonFiniteToNull(raw), &r) != nil {
@@ -404,7 +403,7 @@ func (u *unreadableReceipts) Error() string {
 }
 
 // Defer to the report reader to name gaps and never cache its partial result.
-func (obs spendReader) receiptGapMonth(usageDir, first, last string, monthUnix, todayUnix int64) (out map[string]tally, skipped []string, ok bool) {
+func receiptGapMonth(usageDir, first, last string, monthUnix, todayUnix int64) (out map[string]tally, skipped []string, ok bool) {
 	raw, err := shim.ReadUsageWindow(usageDir, first, last, func(path string, _ error) {
 		skipped = append(skipped, path)
 	})
@@ -413,7 +412,7 @@ func (obs spendReader) receiptGapMonth(usageDir, first, last string, monthUnix, 
 	}
 	rows := make([]*spendRow, 0, len(raw))
 	for _, data := range raw {
-		rows = append(rows, obs.decodeRow(data))
+		rows = append(rows, decodeRow(data))
 	}
 	out = map[string]tally{}
 	mergeRows(rows, monthUnix, todayUnix, nil, map[keyID]struct{}{}, out)

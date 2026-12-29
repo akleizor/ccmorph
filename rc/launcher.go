@@ -122,15 +122,15 @@ type launcherSession struct {
 }
 
 func (s *launcherSession) run(ctx context.Context, args LauncherArgs) (int, error) {
-	if args.unswitch.Unswitch != "" {
-		path, err := SessionInferencePath(s.bridge, args.unswitch.Unswitch)
+	if args.Unswitch != "" {
+		path, err := SessionInferencePath(s.bridge, args.Unswitch)
 		if err != nil {
 			return 0, err
 		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return 0, err
 		}
-		fmt.Fprintf(s.rt.Stderr, "ccmorph-rc: session %s follows every host's inference again\n", args.unswitch.Unswitch)
+		fmt.Fprintf(s.rt.Stderr, "ccmorph-rc: session %s follows every host's inference again\n", args.Unswitch)
 		return 0, nil
 	}
 	account := args.Account
@@ -617,40 +617,23 @@ func sweepStaleSwitchJSON(path string) {
 }
 
 func sweepPIDArtifact(e os.DirEntry, path string) {
-	parts := strings.SplitN(e.Name(), ".", 4)
-	if len(parts) < 3 || !slices.Contains([]string{"route-key", "proxy-ready", "held", "served", "taken"}, parts[0]) {
+	pid, tag := agentproxy.ParsePIDArtifact(e.Name())
+	if pid == 0 || e.IsDir() {
 		return
 	}
-	pid, err := strconv.Atoi(parts[1])
-	if err != nil || pid <= 0 || e.IsDir() {
-		return
-	}
-	if pidArtifactGone(pid, parts) {
+	if pidArtifactGone(pid, tag) {
 		_ = os.Remove(path)
 	}
 }
 
-func pidArtifactGone(pid int, parts []string) bool {
+func pidArtifactGone(pid int, tag string) bool {
 	gone := proc.Probe(pid) == proc.Gone
-	if !hasArtifactStartTag(parts) {
-		return gone
-	}
-	if _, hexErr := hex.DecodeString(parts[2]); hexErr == nil {
+	if tag != "" {
 		if now, ok := agentproxy.ProcStarted(pid); ok {
-			return agentproxy.StartTag(now) != parts[2]
+			return agentproxy.StartTag(now) != tag
 		}
 	}
 	return gone
-}
-
-func hasArtifactStartTag(parts []string) bool {
-	if len(parts) != 4 || parts[2] == "unknown" {
-		return false
-	}
-	if parts[0] == "route-key" || parts[0] == "proxy-ready" {
-		return true
-	}
-	return parts[0] == "taken" && strings.HasSuffix(parts[3], ".json") && len(parts[2]) == 16
 }
 
 type switchHandoffs struct {

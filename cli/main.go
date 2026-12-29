@@ -429,16 +429,19 @@ func (d cliDispatcher) secureDirs(allowInvalidActive bool) bool {
 func (d cliDispatcher) normalizePluginIndex() {
 	l := d.env
 	claude := paths.ClaudeHome()
+	needsRepair := false
 	for _, name := range []string{"known_marketplaces.json", "installed_plugins.json"} {
-		b, err := os.ReadFile(filepath.Join(claude, "plugins", name))
+		b, err := paths.ReadRegularFile(filepath.Join(claude, "plugins", name))
 		if err != nil {
 			continue
 		}
-		s := string(b)
-		if strings.Contains(s, l.profileDirs+"/") {
-			store.NormalizePluginIndexIn(claude, l.profileDirs)
-			return
+		if strings.Contains(string(b), l.profileDirs+"/") {
+			needsRepair = true
+			break
 		}
+	}
+	if needsRepair && !store.NormalizePluginIndexIn(claude, l.profileDirs) {
+		fmt.Fprintf(os.Stderr, "ccmorph: warning: could not repair plugin index under %s\n", filepath.Join(claude, "plugins"))
 	}
 }
 

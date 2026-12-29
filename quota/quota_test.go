@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -96,10 +97,6 @@ func spendEntry(name, budgetRaw string) Entry {
 	return defaultSpendReader().spendEntry(name, budgetRaw)
 }
 
-func decodeRow(raw []byte) *spendRow {
-	return defaultSpendReader().decodeRow(raw)
-}
-
 func receiptMarks(dir string) ([]fileMark, bool, bool) {
 	return defaultSpendReader().receiptMarks(dir)
 }
@@ -150,12 +147,6 @@ func withArchiveObserved(fn func(string)) spendReader {
 	r.readArchive = func(dayPath string) ([]paths.UsageArchiveRow, error) {
 		return paths.ReadUsageArchiveObserved(dayPath, fn)
 	}
-	return r
-}
-
-func withRowStats(stats *spendStats) spendReader {
-	r := defaultSpendReader()
-	r.stats = stats
 	return r
 }
 
@@ -3135,54 +3126,56 @@ func TestQuotaSpendNamesAPermissionChangeDuringARebuild(t *testing.T) {
 	}
 }
 
-// An unchanged store's read decodes no row: not a receipt, and not a cache
-// that keeps rows — the flat index and the day caches are loaded only when the
-// month memo cannot answer. A new receipt today costs the flat index, today's
-// cache and the new receipt, never a closed day's rows (#538).
-func TestQuotaSpendAnUnchangedStoreDecodesNoRow(t *testing.T) {
+// A persisted memo skips index scans on a hit. A new receipt today only
+// reads that receipt, reusing the closed base and unchanged index entries (#538).
+func TestQuotaSpendMemoHitSkipsIndexScans(t *testing.T) {
 	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
 	usage := filepath.Join(state, "ccmorph", "usage")
 	closed := time.Date(2026, 10, 18, 9, 0, 0, 0, time.UTC)
 	today := time.Date(2026, 10, 20, 9, 0, 0, 0, time.UTC)
-	for i := 0; i < 5; i++ {
-		id := fmt.Sprintf("resp_%d", i)
-		writeReceipt(t, filepath.Join(usage, "2026-10-18", id+".json"),
-			id, "turn_"+id, fmt.Sprintf("2026-10-18T09:0%d:00Z", i), 1, closed)
-	}
-	for i := 0; i < 3; i++ {
-		id := fmt.Sprintf("flat_%d", i)
-		writeReceipt(t, filepath.Join(usage, id+".json"),
-			id, "turn_"+id, fmt.Sprintf("2026-10-18T10:0%d:00Z", i), 1, closed)
-	}
+	writeReceipt(t, filepath.Join(usage, "2026-10-18", "closed.json"),
+		"resp_closed", "turn_closed", "2026-10-18T09:00:00Z", 1, closed)
+	writeReceipt(t, filepath.Join(usage, "flat.json"),
+		"resp_flat", "turn_flat", "2026-10-18T10:00:00Z", 1, closed)
 	writeReceipt(t, filepath.Join(usage, "2026-10-20", "t.json"),
 		"resp_t", "turn_t", "2026-10-20T09:00:00Z", 1, today)
-	stats := &spendStats{}
-	obs := withRowStats(stats)
+	var scanned, opened []string
+	obs := defaultSpendReader()
+	obs.readMarks = func(dir string, scan *receiptScan, old map[string]seenFile, readEntry func(string, *receiptScan, int, fileMark) (seenFile, bool)) (map[string]seenFile, []fileMark, bool) {
+		scanned = append(scanned, dir)
+		return readIndexedMarks(dir, scan, old, func(dir string, scan *receiptScan, i int, mark fileMark) (seenFile, bool) {
+			opened = append(opened, mark.Name)
+			return readEntry(dir, scan, i, mark)
+		})
+	}
 	read := func() *Spend { tallyMemo.key = ""; return obs.spendEntry("gw", "").Spend }
 	cold := *read()
-	if cold.MonthTurns != 9 || cold.MonthUSD != 9 || cold.TodayTurns != 1 || cold.TodayUSD != 1 {
+	if cold.MonthTurns != 3 || cold.MonthUSD != 3 || cold.TodayTurns != 1 || cold.TodayUSD != 1 {
 		t.Fatalf("cold read %+v", cold)
 	}
-	if stats.rowsDecoded < 9 {
-		t.Fatalf("the cold read decoded %d rows: the counter is not wired", stats.rowsDecoded)
+	if got := slices.Sorted(slices.Values(opened)); !slices.Equal(got, []string{"closed.json", "flat.json", "t.json"}) {
+		t.Fatalf("cold receipt reads %v", got)
 	}
-	stats.rowsDecoded = 0
+	// Reusing the closed base must not depend on its per-day index.
+	if err := os.Remove(dayCachePath("2026-10-18")); err != nil {
+		t.Fatal(err)
+	}
+	scanned, opened = nil, nil
 	if got := *read(); got != cold {
 		t.Fatalf("steady read %+v, cold read %+v", got, cold)
 	}
-	if stats.rowsDecoded != 0 {
-		t.Fatalf("an unchanged store decoded %d rows", stats.rowsDecoded)
+	if len(scanned) != 0 || len(opened) != 0 {
+		t.Fatalf("steady index scans %v, receipt reads %v; want neither", scanned, opened)
 	}
 	writeReceipt(t, filepath.Join(usage, "2026-10-20", "t2.json"),
 		"resp_t2", "turn_t2", "2026-10-20T10:00:00Z", 1, today)
-	stats.rowsDecoded = 0
-	if s := read(); s.MonthTurns != 10 || s.TodayTurns != 2 || s.MonthUSD != 10 {
+	if s := read(); s.MonthTurns != 4 || s.TodayTurns != 2 || s.MonthUSD != 4 || s.TodayUSD != 2 {
 		t.Fatalf("today's change %+v", s)
 	}
-	if stats.rowsDecoded != 5 {
-		t.Fatalf("a new receipt today decoded %d rows, want 5: the flat index (3), today's cache (1), the new receipt (1)", stats.rowsDecoded)
+	if !slices.Equal(scanned, []string{usage, filepath.Join(usage, "2026-10-20")}) || !slices.Equal(opened, []string{"t2.json"}) {
+		t.Fatalf("changed index scans %v, receipt reads %v; want flat and today scans and only t2.json read", scanned, opened)
 	}
 }
 
@@ -3294,113 +3287,43 @@ func TestQuotaSpendRowsAreInReceiptNameOrder(t *testing.T) {
 	}
 }
 
-// A cache from a version this build does not know is discarded before its body
-// is decoded: a future version's shape is not this one's, so none of it is
-// read (#449). The version is found wherever the writer spelled it, after the
-// body as well as before it: the head's peek walks the body to reach it
-// without decoding it (#559). The peek may fast-reject, but a byte shape it
-// answers differently than the decoder — a duplicated key, a capital "V" —
-// is decided by the version the body decoded as, which contributes nothing
-// when it is not this one's (#581).
-func TestQuotaSpendDoesNotDecodeAFutureCacheVersion(t *testing.T) {
-	state := t.TempDir()
-	t.Setenv("XDG_STATE_HOME", state)
+// A cache with an unknown version never contributes rows. Check both the
+// version peek and the decoded version when duplicate keys disagree (#449, #559, #581).
+func TestQuotaSpendCacheVersions(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	if err := os.MkdirAll(spendCacheDir(), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	files := `"files": {"a.json": {"s": 1, "m": 1, "r": {"p": "gw", "w": 1}}}`
-	day := `{"v": 99, "mtime": 1, "valid": true, ` + files + `}`
-	if err := os.WriteFile(dayCachePath("2026-10-18"), []byte(day), 0o600); err != nil {
+	current := `"v": ` + strconv.Itoa(spendCacheVersion)
+	for _, tc := range []struct {
+		name, body string
+		keep       bool
+	}{
+		{"future-first", `"v": 99, "mtime": 1, "valid": true, ` + files, false},
+		{"future-last", files + `, "v": 99`, false},
+		{"duplicate-version-issue-581", current + `, ` + files + `, "v": 99`, false},
+		{"case-folded-duplicate-issue-581", current + `, ` + files + `, "V": 99`, false},
+		{"uppercase-version", `"V": ` + strconv.Itoa(spendCacheVersion) + `, ` + files, false},
+		{"current-last", files + `, ` + current, true},
+		{"writer-shape", current + `, "mtime": 1, "valid": true, ` + files, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const day = "2026-10-18"
+			if err := os.WriteFile(dayCachePath(day), []byte(`{`+tc.body+`}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got := loadDayFile(day).Files
+			if !tc.keep && got != nil || tc.keep && (len(got) != 1 || got["a.json"].Row == nil) {
+				t.Fatalf("day cache files = %+v, want row kept: %t", got, tc.keep)
+			}
+		})
+	}
+	if err := os.WriteFile(flatCachePath(), []byte(`{"v": 99, `+files+`}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	flat := `{"v": 99, ` + files + `}`
-	if err := os.WriteFile(flatCachePath(), []byte(flat), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	stats := &spendStats{}
-	obs := withRowStats(stats)
-	if got := obs.loadDayFile("2026-10-18"); got.Files != nil {
-		t.Fatalf("a future day cache was kept: %+v", got)
-	}
-	if stats.rowsDecoded != 0 {
-		t.Fatalf("a future day cache decoded %d rows", stats.rowsDecoded)
-	}
-	if got := obs.loadFlat(); got != nil {
+	if got := loadFlat(); got != nil {
 		t.Fatalf("a future flat cache was kept: %+v", got)
-	}
-	if stats.rowsDecoded != 0 {
-		t.Fatalf("a future flat cache decoded %d rows", stats.rowsDecoded)
-	}
-	// The version spelled after the body is still the version: a peek that
-	// stopped at the head's first key would take this cache for versionless.
-	late := `{` + files + `, "v": 99}`
-	if err := os.WriteFile(dayCachePath("2026-10-19"), []byte(late), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := obs.loadDayFile("2026-10-19"); got.Files != nil {
-		t.Fatalf("a future day cache was kept: %+v", got)
-	}
-	if stats.rowsDecoded != 0 {
-		t.Fatalf("a future day cache decoded %d rows", stats.rowsDecoded)
-	}
-	// #581: the peek answers the first top-level "v" and the decoder the last,
-	// so a file spelling the version twice is decided by what decoded — a
-	// future version hiding behind a current first key contributes nothing,
-	// whichever case the second key was spelled in.
-	dup := `{"v": ` + strconv.Itoa(spendCacheVersion) + `, "mtime": 1, "valid": true, ` + files + `, "v": 99}`
-	if err := os.WriteFile(dayCachePath("2026-10-21"), []byte(dup), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := obs.loadDayFile("2026-10-21"); got.Files != nil {
-		t.Fatalf("a day cache decoding as version 99 was kept: %+v", got)
-	}
-	if stats.rowsDecoded != 0 {
-		t.Fatalf("a future version hiding behind a current first key decoded %d rows", stats.rowsDecoded)
-	}
-	dupCase := `{"v": ` + strconv.Itoa(spendCacheVersion) + `, "mtime": 1, "valid": true, ` + files + `, "V": 99}`
-	if err := os.WriteFile(dayCachePath("2026-10-22"), []byte(dupCase), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := obs.loadDayFile("2026-10-22"); got.Files != nil {
-		t.Fatalf("a day cache decoding as version 99 through the tag's case fold was kept: %+v", got)
-	}
-	if stats.rowsDecoded != 0 {
-		t.Fatalf("a future capital version behind a current first key decoded %d rows", stats.rowsDecoded)
-	}
-	// The cut the other way: a capital "V" the peek does not read marks a file
-	// this reader's writer did not write — the peek fast-rejects it, and the
-	// miss decodes nothing.
-	capital := `{"V": ` + strconv.Itoa(spendCacheVersion) + `, "mtime": 1, "valid": true, ` + files + `}`
-	if err := os.WriteFile(dayCachePath("2026-10-23"), []byte(capital), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := obs.loadDayFile("2026-10-23"); got.Files != nil {
-		t.Fatalf("a capital-V day cache was kept: %+v", got)
-	}
-	if stats.rowsDecoded != 0 {
-		t.Fatalf("a capital-V day cache decoded %d rows", stats.rowsDecoded)
-	}
-	current := `{` + files + `, "v": ` + strconv.Itoa(spendCacheVersion) + `}`
-	if err := os.WriteFile(dayCachePath("2026-10-20"), []byte(current), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := obs.loadDayFile("2026-10-20"); len(got.Files) != 1 {
-		t.Fatalf("a current day cache was not kept: %+v", got)
-	}
-	if stats.rowsDecoded != 1 {
-		t.Fatalf("a current day cache decoded %d rows, want 1", stats.rowsDecoded)
-	}
-	// The writer's own shape still fast-path-decodes: the recheck asks the
-	// version the writer itself wrote (#581).
-	written := `{"v": ` + strconv.Itoa(spendCacheVersion) + `, "mtime": 1, "valid": true, ` + files + `}`
-	if err := os.WriteFile(dayCachePath("2026-10-24"), []byte(written), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := obs.loadDayFile("2026-10-24"); len(got.Files) != 1 {
-		t.Fatalf("the writer's own shape was not kept: %+v", got)
-	}
-	if stats.rowsDecoded != 2 {
-		t.Fatalf("the current caches decoded %d rows, want 2", stats.rowsDecoded)
 	}
 }
 

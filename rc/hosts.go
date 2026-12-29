@@ -132,7 +132,7 @@ func IsOurEdge(argv []string, route string) bool {
 		return false
 	}
 	a, err := ParseLauncherArgs(argv[1:])
-	return err == nil && a.Edge && !a.Switch && a.unswitch.Unswitch == "" && a.Route == route
+	return err == nil && a.Edge && !a.Switch && a.Unswitch == "" && a.Route == route
 }
 
 type hostsSupervisor struct {

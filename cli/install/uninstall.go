@@ -30,7 +30,7 @@ type uninstallContext struct {
 
 type uninstallPlan struct {
 	Home, ClaudeRoot, ConfigRoot    string
-	Redirected                      bool
+	Redirected, UsingCcmorphHome    bool
 	Profiles, PriorProfiles         int
 	ProfileConfs, PriorProfileConfs []string
 	Named, CodeDir, StateNamed      string
@@ -40,7 +40,7 @@ type uninstallPlan struct {
 }
 
 type uninstallPreservation struct {
-	Links, Unread, History, CredentialRefs []string
+	Links, Unread, UnreadConfs, History, CredentialRefs []string
 }
 
 func runUninstall(opts installArgs, stdout, stderr io.Writer, guard uninstallPlanFilter) int {
@@ -147,8 +147,13 @@ func (ctx *uninstallContext) hostConfigOutsideSandbox() bool {
 }
 
 func (ctx *uninstallContext) claudeAliasesNative() bool {
-	return ctx.claudeRoot != paths.ClaudeHomeFor(ctx.home) &&
+	return paths.CcmorphHomeSpelling() != "" &&
 		(ctx.claudeResolved == ctx.nativeClaudeResolved || paths.SameFile(ctx.claudeResolved, ctx.nativeClaudeResolved))
+}
+
+func (ctx *uninstallContext) usingCcmorphHomeClaude() bool {
+	return paths.CcmorphHomeSpelling() != "" &&
+		ctx.claudeResolved != ctx.nativeClaudeResolved && !paths.SameFile(ctx.claudeResolved, ctx.nativeClaudeResolved)
 }
 
 func uninstallRepairPlugins(ctx *uninstallContext) string {
@@ -183,28 +188,18 @@ func discoverUninstall(ctx *uninstallContext) *uninstallPlan {
 	}
 	plan := &uninstallPlan{
 		Home: ctx.home, ClaudeRoot: ctx.claudeRoot, ConfigRoot: planConfigRoot,
-		Redirected: ctx.redirected,
+		Redirected: ctx.redirected, UsingCcmorphHome: ctx.usingCcmorphHomeClaude(),
 	}
-	plan.ProfileConfs = uninstallConfFiles(ctx.stateRoot)
+	var stateReadable bool
+	plan.ProfileConfs, stateReadable = uninstallConfFiles(ctx.stateRoot)
 	plan.Profiles = len(plan.ProfileConfs)
+	priorReadable := true
 	if ctx.redirected {
-		plan.PriorProfileConfs = uninstallConfFiles(ctx.configRoot)
+		plan.PriorProfileConfs, priorReadable = uninstallConfFiles(ctx.configRoot)
 		plan.PriorProfiles = len(plan.PriorProfileConfs)
 	}
 	collector := &uninstallCollector{ctx: ctx}
-	plan.Named = collector.unlinked(ctx.stateRoot)
-	if ctx.hostConfigOutsideSandbox() {
-		plan.CodeDir = plan.Named
-	} else {
-		plan.CodeDir = collector.unlinked(ctx.configRoot)
-		if !ctx.redirected {
-			plan.Named = plan.CodeDir
-		}
-	}
-	plan.Rm = []string{plan.Named}
-	if ctx.redirected && paths.IsDir(ctx.configRoot) {
-		plan.Rm = append(plan.Rm, plan.CodeDir)
-	}
+	discoverUninstallRoots(ctx, collector, plan, stateReadable, priorReadable)
 	plan.StateNamed = ctx.usageRoot
 	plan.HasState = paths.IsDir(ctx.usageRoot) || paths.IsSymlink(ctx.usageRoot)
 	if plan.HasState {
@@ -224,15 +219,38 @@ func discoverUninstall(ctx *uninstallContext) *uninstallPlan {
 	}
 	plan.preserve.Links, plan.preserve.Unread = collector.links, collector.unread
 	if installOSIsDarwin(ctx.opts.osName) {
-		plan.preserve.CredentialRefs = uninstallKeychainRefs(plan)
+		plan.preserve.CredentialRefs, plan.preserve.UnreadConfs = uninstallKeychainRefs(plan)
 	}
 	return plan
 }
 
-func uninstallConfFiles(root string) []string {
+func discoverUninstallRoots(ctx *uninstallContext, collector *uninstallCollector, plan *uninstallPlan, stateReadable, priorReadable bool) {
+	if ctx.hostConfigOutsideSandbox() {
+		plan.Named = collector.unlinked(ctx.stateRoot)
+		plan.CodeDir = plan.Named
+	} else if !ctx.redirected {
+		plan.CodeDir = collector.unlinked(ctx.configRoot)
+		plan.Named = plan.CodeDir
+	} else {
+		plan.Named = collector.unlinked(ctx.stateRoot)
+		plan.CodeDir = collector.unlinked(ctx.configRoot)
+	}
+	if !stateReadable && !slices.Contains(collector.unread, plan.Named) {
+		collector.unread = append(collector.unread, plan.Named)
+	}
+	if !priorReadable && !slices.Contains(collector.unread, plan.CodeDir) {
+		collector.unread = append(collector.unread, plan.CodeDir)
+	}
+	plan.Rm = []string{plan.Named}
+	if ctx.redirected && paths.IsDir(ctx.configRoot) {
+		plan.Rm = append(plan.Rm, plan.CodeDir)
+	}
+}
+
+func uninstallConfFiles(root string) ([]string, bool) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return nil
+		return nil, errors.Is(err, os.ErrNotExist)
 	}
 	var confs []string
 	for _, entry := range entries {
@@ -244,19 +262,20 @@ func uninstallConfFiles(root string) []string {
 			confs = append(confs, path)
 		}
 	}
-	return confs
+	return confs, true
 }
 
-func uninstallKeychainRefs(plan *uninstallPlan) []string {
-	var refs []string
+func uninstallKeychainRefs(plan *uninstallPlan) ([]string, []string) {
+	var refs, unread []string
 	groups := [][]string{plan.ProfileConfs}
 	if plan.Redirected {
 		groups = append(groups, plan.PriorProfileConfs)
 	}
 	for _, files := range groups {
 		for _, file := range files {
-			data, err := os.ReadFile(file)
+			data, err := paths.ReadRegularFile(file)
 			if err != nil {
+				unread = append(unread, file)
 				continue
 			}
 			for _, line := range strings.Split(string(data), "\n") {
@@ -266,7 +285,7 @@ func uninstallKeychainRefs(plan *uninstallPlan) []string {
 			}
 		}
 	}
-	return refs
+	return refs, unread
 }
 
 func uninstallKeychainRef(line string) (string, bool) {
@@ -534,7 +553,9 @@ func renderUninstallReport(w io.Writer, plan *uninstallPlan) {
 	fmt.Fprintf(w, "  %s  (%s)\n", plan.Named, rootLabel)
 	if paths.IsDir(plan.ConfigRoot) && plan.Redirected {
 		codeLabel := "the installed code"
-		if plan.PriorProfiles > 0 {
+		if slices.Contains(plan.preserve.Unread, plan.CodeDir) {
+			codeLabel = "the installed code (directory not read, so prior profiles and keychain items are not counted)"
+		} else if plan.PriorProfiles > 0 {
 			codeLabel = fmt.Sprintf("the installed code, and %d profile(s), their credentials and session history, from before the state root was redirected", plan.PriorProfiles)
 		}
 		fmt.Fprintf(w, "  %s  (%s)\n", plan.CodeDir, codeLabel)
@@ -548,11 +569,15 @@ func renderUninstallReport(w io.Writer, plan *uninstallPlan) {
 	if len(plan.preserve.CredentialRefs) > 0 {
 		fmt.Fprintf(w, "  macOS keychains  (%d ccmorph item(s))\n", len(plan.preserve.CredentialRefs))
 	}
+	for _, conf := range plan.preserve.UnreadConfs {
+		fmt.Fprintf(w, "  %s  (not read — check for macOS keychain items manually)\n", conf)
+	}
 	renderUninstallRemoval(w, plan)
 	for _, note := range plan.preserve.Links {
 		fmt.Fprintln(w, note)
 	}
-	if native := paths.ClaudeHomeFor(plan.Home); plan.ClaudeRoot != native {
+	if plan.UsingCcmorphHome {
+		native := paths.ClaudeHomeFor(plan.Home)
 		fmt.Fprintf(w, "Plugins installed from a profile live in %s (under CCMORPH_HOME; native claude reads %s).\n", installJoin(plan.ClaudeRoot, "plugins"), installJoin(native, "plugins"))
 	} else {
 		fmt.Fprintf(w, "Plugins installed from a profile live in %s and keep working in claude.\n", installJoin(plan.ClaudeRoot, "plugins"))

@@ -355,7 +355,6 @@ func CatalogueLookup(ctx context.Context, model, ownedBy string, cache *Cache, t
 	defer cache.mu.Unlock()
 	if cache.api == nil {
 		cache.api = fetchCatalogue(ctx, timeout)
-		cache.apiFetches++
 	}
 	found := CatalogueWindow(cache.api, model, ownedBy)
 	if found == nil {
@@ -363,7 +362,6 @@ func CatalogueLookup(ctx context.Context, model, ownedBy string, cache *Cache, t
 		// for reselling gateways); try the flat, provider-independent catalogue.
 		if cache.flat == nil {
 			cache.flat = fetchCanonicalCatalogue(ctx, timeout, cache.log)
-			cache.flatFetches++
 		}
 		found = CanonicalCatalogueWindow(cache.flat, model, ownedBy)
 	}
@@ -372,14 +370,13 @@ func CatalogueLookup(ctx context.Context, model, ownedBy string, cache *Cache, t
 
 // Cache holds what one run fetched once: the catalogues and window sources.
 type Cache struct {
-	log                     io.Writer
-	mu                      sync.Mutex // the launch sizes models concurrently (#603); one lazy fetch per run still
-	api, flat               obj
-	apiFetches, flatFetches int
-	sources                 []val
-	sourcesLoaded           bool
-	tables                  map[string]map[string][2]int64 // url -> model -> {default (-1 = none), window}
-	launch                  bool
+	log           io.Writer
+	mu            sync.Mutex // the launch sizes models concurrently (#603); one lazy fetch per run still
+	api, flat     obj
+	sources       []val
+	sourcesLoaded bool
+	tables        map[string]map[string][2]int64 // url -> model -> {default (-1 = none), window}
+	launch        bool
 }
 
 // NewCache returns an empty run cache; launch marks the launch path, which

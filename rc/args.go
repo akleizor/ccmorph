@@ -179,15 +179,10 @@ type LauncherArgs struct {
 	Rehand      bool
 	Session     string
 	SessionSet  bool
-	unswitch    launcherUnswitch
-	Probe       bool
-	Passthrough []string
-}
-
-// launcherUnswitch records the session to detach and whether --unswitch was supplied.
-type launcherUnswitch struct {
 	Unswitch    string
 	UnswitchSet bool
+	Probe       bool
+	Passthrough []string
 }
 
 // HostsArgs is the parsed ccmorph-rc-hosts command line.
@@ -311,7 +306,7 @@ func (a *LauncherArgs) applyOption(name, value string) {
 	case "--session":
 		a.Session, a.SessionSet = value, true
 	case "--unswitch":
-		a.unswitch.Unswitch, a.unswitch.UnswitchSet = value, true
+		a.Unswitch, a.UnswitchSet = value, true
 	}
 }
 
@@ -322,8 +317,8 @@ func (a *LauncherArgs) validate() error {
 	if a.AccountSet && a.Account == "" {
 		return &UsageError{Program: ProgramLauncher, Message: "--as requires an account profile"}
 	}
-	if a.unswitch.UnswitchSet {
-		return ValidateSessionID(a.unswitch.Unswitch)
+	if a.UnswitchSet {
+		return ValidateSessionID(a.Unswitch)
 	}
 	if a.Route == "" {
 		return &UsageError{Program: ProgramLauncher, Message: "the route profile is required"}

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -71,7 +72,7 @@ func BridgeDir(stateRoot string) string {
 
 // IsBridgePath reports whether path lies inside a Remote Control bridge directory.
 func IsBridgePath(path string) bool {
-	return strings.Contains(path, bridgeDirName)
+	return slices.Contains(strings.Split(filepath.ToSlash(path), "/"), bridgeDirName)
 }
 
 // EdgesDir returns the directory containing edge records.
@@ -146,6 +147,42 @@ func ProcStarted(pid int) (string, bool) {
 	return tok, true
 }
 
+const (
+	heldArtifact   = "held"
+	servedArtifact = "served"
+	takenArtifact  = "taken"
+	startTagLength = 16
+)
+
+// ParsePIDArtifact returns the owner PID and optional process-start tag of a
+// bridge artifact. A zero PID means the name is not a PID artifact.
+func ParsePIDArtifact(name string) (int, string) {
+	parts := strings.SplitN(name, ".", 4)
+	if len(parts) < 3 {
+		return 0, ""
+	}
+	tagged := len(parts) == 4
+	switch parts[0] {
+	case heldArtifact, servedArtifact:
+		tagged = false
+	case takenArtifact:
+		tagged = tagged && len(parts[2]) == startTagLength && strings.HasSuffix(parts[3], ".json")
+	case "route-key", "proxy-ready":
+	default:
+		return 0, ""
+	}
+	pid, err := strconv.Atoi(parts[1])
+	if err != nil || pid <= 0 {
+		return 0, ""
+	}
+	if tagged {
+		if _, err := hex.DecodeString(parts[2]); err == nil {
+			return pid, parts[2]
+		}
+	}
+	return pid, ""
+}
+
 // StartTag is a process start as one file-name part: the first 16 hex digits
 // of its sha256, or "unknown" when the start could not be read.
 func StartTag(started string) string {
@@ -153,7 +190,7 @@ func StartTag(started string) string {
 		return "unknown"
 	}
 	sum := sha256.Sum256([]byte(started))
-	return hex.EncodeToString(sum[:])[:16]
+	return hex.EncodeToString(sum[:])[:startTagLength]
 }
 
 // edgeServes is the shared edge a record describes if it can serve right now:
