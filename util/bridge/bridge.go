@@ -354,9 +354,9 @@ func BinaryFileVersion(path string) string {
 // path now holds a newer release than the code I am running, so I survived an
 // upgrade without being restarted. versionOf names the release the file at
 // path carries; production passes BinaryFileVersion, which asks the binary
-// itself, because BinaryIdentity stamps the running process's version and so
-// cannot see a release upgrade sitting on disk (the comparison would be
-// semver-tied and decided by mtime alone). When versionOf cannot name a
+// itself, because BinaryIdentity stamps the caller-supplied version rather than
+// reading the file's own release (so comparing against CurrentCoreIdentity
+// would be semver-tied and decided by mtime alone). When versionOf cannot name a
 // release — the file cannot run, or predates the answer — mtime is the only
 // witness left and the stamped identity decides. An empty or unparsable
 // identity, an empty path, or a missing file is never "outdated".

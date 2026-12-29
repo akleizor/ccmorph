@@ -1375,8 +1375,8 @@ func TestBinaryIdentityChangesOnSymlinkSwapRebuildAndSameMtimeContentChange(t *t
 }
 
 // TestBinaryFileVersionReadsInstalledRelease: the release installed on disk
-// is read from the binary itself, not stamped by the reading process (GH-2209
-// — BinaryIdentity can only ever stamp the running process's version).
+// is read from the binary itself, not stamped by the caller (GH-2209
+// — BinaryIdentity stamps the caller-supplied version, not the file's own).
 func TestBinaryFileVersionReadsInstalledRelease(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "ccmorph")

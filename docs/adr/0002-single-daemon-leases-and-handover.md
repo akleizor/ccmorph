@@ -43,7 +43,8 @@ suites exercise the real `daemon.sock` protocol via `tests/fake_daemon.py`.
   shutting down gracefully (`http.Server.Shutdown` with bounded timeout and
   `Close` fallback). An auto-spawned (unsupervised) daemon arms an idle-exit
   timer both on `StartControl` (so a daemon whose first `/lease` fails never
-  leaks forever) and whenever its total lease count returns to zero.
+  leaks forever) and whenever both its lease count and in-flight routed requests
+  reach zero (`ReleaseLease` or `routesIdle`, whichever finishes last).
 
 ### Startup serialization and atomic handover
 

@@ -556,25 +556,23 @@ func IsLoginKeychainRef(ref string) bool {
 
 const systemSecurity = "/usr/bin/security"
 
-type loginKeychainPaths struct {
-	mu    sync.Mutex
-	paths map[string]string
-}
+var (
+	loginKeychainMu    sync.Mutex
+	loginKeychainPaths map[string]string
+)
 
-var loginKeychains loginKeychainPaths
-
-func (c *loginKeychainPaths) get(home string, resolve func() (string, error)) (string, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if path, ok := c.paths[home]; ok {
+func cachedLoginKeychainPath(home string, resolve func() (string, error)) (string, error) {
+	loginKeychainMu.Lock()
+	defer loginKeychainMu.Unlock()
+	if path, ok := loginKeychainPaths[home]; ok {
 		return path, nil
 	}
 	path, err := resolve()
 	if err == nil {
-		if c.paths == nil {
-			c.paths = make(map[string]string)
+		if loginKeychainPaths == nil {
+			loginKeychainPaths = make(map[string]string)
 		}
-		c.paths[home] = path
+		loginKeychainPaths[home] = path
 	}
 	return path, err
 }
@@ -587,7 +585,7 @@ func LoginKeychainPath() (string, error) {
 		return "", err
 	}
 	if security == systemSecurity {
-		return loginKeychains.get(os.Getenv("HOME"), func() (string, error) {
+		return cachedLoginKeychainPath(os.Getenv("HOME"), func() (string, error) {
 			return readLoginKeychainPath(security)
 		})
 	}

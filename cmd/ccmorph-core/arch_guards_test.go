@@ -855,12 +855,14 @@ func isExportedSetter(name string) bool {
 // The guard follows statically resolved same-package calls (including methods,
 // generic functions and closures in their bodies). From any exported entry
 // point it rejects assignment, increment/decrement, range assignment, the
-// named mutator calls, built-in delete/clear, and address-taking on package
-// variables, except the specific internal writes below. Taking the address of
-// a pure sync primitive and using its synchronization methods is not a hook.
-// This is a syntactic guard, not alias analysis or dynamic dispatch analysis.
-// Exported variables other than error sentinels and SetX methods assigning
-// function-valued fields are also rejected.
+// named mutator calls, built-in delete/clear, explicit address-taking on
+// package variables, and same-package pointer-receiver method calls or method
+// values on package variables (including implicit &v), except the specific
+// internal writes below. Taking the address of a pure sync primitive and using
+// its synchronization methods is not a hook. This is a syntactic guard, not
+// alias analysis or dynamic dispatch analysis. Exported variables other than
+// error sentinels and SetX methods assigning function-valued fields are also
+// rejected.
 func mutatesGlobalOrHook(node ast.Node, fn *types.Func, info *types.Info) bool {
 	writesGlobal := func(expr ast.Expr) bool {
 		v := globalRoot(expr, info)
@@ -880,15 +882,51 @@ func mutatesGlobalOrHook(node ast.Node, fn *types.Func, info *types.Info) bool {
 		return stmt.Tok == token.ASSIGN && (writesGlobal(stmt.Key) || writesGlobal(stmt.Value))
 	case *ast.UnaryExpr:
 		return stmt.Op == token.AND && globalRoot(stmt.X, info) != nil && !pureSyncPrimitive(info.TypeOf(stmt.X))
+	case *ast.SelectorExpr:
+		return takesGlobalPointerMethod(stmt, fn, info)
 	case *ast.CallExpr:
-		return writesGlobal(mutatorTarget(stmt, info))
+		return writesGlobal(mutatorTarget(stmt, info)) || callsGlobalPointerMethodExpr(stmt, fn, info)
 	}
 	return false
 }
 
-// Reviewed live write exceptions never permit address-taking. They are keyed
-// by both writer and storage, not by mutator name or type. They cannot suppress a new hook in the same function
-// or a write to the same storage from a new function.
+func isSamePkgPtrMethod(sel *types.Selection, fn *types.Func) bool {
+	m, ok := sel.Obj().(*types.Func)
+	if !ok || m.Pkg() != fn.Pkg() {
+		return false
+	}
+	recv := m.Signature().Recv()
+	if recv == nil {
+		return false
+	}
+	_, isPtr := recv.Type().(*types.Pointer)
+	return isPtr
+}
+
+func takesGlobalPointerMethod(expr *ast.SelectorExpr, fn *types.Func, info *types.Info) bool {
+	sel := info.Selections[expr]
+	if sel == nil || sel.Kind() != types.MethodVal || !isSamePkgPtrMethod(sel, fn) {
+		return false
+	}
+	return globalRoot(expr.X, info) != nil && !pureSyncPrimitive(info.TypeOf(expr.X))
+}
+
+func callsGlobalPointerMethodExpr(call *ast.CallExpr, fn *types.Func, info *types.Info) bool {
+	selExpr, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || len(call.Args) == 0 {
+		return false
+	}
+	sel := info.Selections[selExpr]
+	if sel == nil || sel.Kind() != types.MethodExpr || !isSamePkgPtrMethod(sel, fn) {
+		return false
+	}
+	return globalRoot(call.Args[0], info) != nil && !pureSyncPrimitive(info.TypeOf(call.Args[0]))
+}
+
+// Reviewed live write exceptions never permit address-taking (explicit or
+// implicit via pointer-receiver methods). They are keyed by both writer and
+// storage, not by mutator name or type. They cannot suppress a new hook in the
+// same function or a write to the same storage from a new function.
 func internalStateWrite(fn *types.Func, v *types.Var) bool {
 	if fn.Pkg() != v.Pkg() || v.Exported() {
 		return false
@@ -903,6 +941,8 @@ func internalStateWrite(fn *types.Func, v *types.Var) bool {
 	}
 	switch pkg + "." + v.Name() {
 	// Memos derived from file contents or the current executable.
+	case "profile.loginKeychainPaths":
+		return writer == "cachedLoginKeychainPath"
 	case "util/paths.archiveMemos":
 		return writer == "archiveMemoPut"
 	case "ctxwindow.catalogueMemo":
@@ -1027,6 +1067,14 @@ func setHook(f func()) { privateHook = f }
 func PublicSet(f func()) { setHook(f) }
 func (s *S) PublicMethod(f func()) { s.privateMethod(f) }
 func (s *S) privateMethod(f func()) { setHook(f) }
+type reg struct { fn func() }
+func (r *reg) add(f func()) { r.fn = f }
+var g reg
+var gp = &reg{}
+func RegisterImplicitAddr(f func()) { g.add(f) }
+func RegisterPtrGlobal(f func()) { gp.add(f) }
+func RegisterMethodVal(f func()) { fn := g.add; fn(f) }
+func RegisterMethodExpr(f func()) { (*reg).add(gp, f) }
 var once sync.Once
 var workers sync.WaitGroup
 func SyncOnly() { (&once).Do(func() {}); workers.Add(1); workers.Done() }
@@ -1061,6 +1109,10 @@ var TestHook func()
 		"pkg/mutators.go:11:1: exported mutable hook setter AliasHook",
 		"pkg/mutators.go:14:1: exported mutable hook setter PublicSet",
 		"pkg/mutators.go:15:1: exported mutable hook setter PublicMethod",
+		"pkg/mutators.go:21:1: exported mutable hook setter RegisterImplicitAddr",
+		"pkg/mutators.go:22:1: exported mutable hook setter RegisterPtrGlobal",
+		"pkg/mutators.go:23:1: exported mutable hook setter RegisterMethodVal",
+		"pkg/mutators.go:24:1: exported mutable hook setter RegisterMethodExpr",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("self-test findings = %q, want %q", got, want)
