@@ -275,12 +275,37 @@ func unixClient(sockPath string, timeout time.Duration) (*http.Client, func()) {
 	return &http.Client{Transport: tr, Timeout: timeout}, tr.CloseIdleConnections
 }
 
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 // ProbeDaemonHealth queries the daemon's /health endpoint over daemon.sock.
 func ProbeDaemonHealth(sockPath string) (DaemonHealth, error) {
+	return probeDaemonHealthContext(context.Background(), sockPath)
+}
+
+func probeDaemonHealthContext(ctx context.Context, sockPath string) (DaemonHealth, error) {
 	var h DaemonHealth
+	if err := ctx.Err(); err != nil {
+		return h, err
+	}
 	cl, closeClient := unixClient(sockPath, 2*time.Second)
 	defer closeClient()
-	resp, err := cl.Get("http://daemon/health")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://daemon/health", nil)
+	if err != nil {
+		return h, err
+	}
+	resp, err := cl.Do(req)
 	if err != nil {
 		return h, err
 	}
@@ -347,17 +372,23 @@ func EvictDaemonProfile(stateDir, name string) {
 
 // WaitSocketGone polls until sockPath disappears or timeout elapses.
 func WaitSocketGone(sockPath string, timeout time.Duration) {
+	waitSocketGoneContext(context.Background(), sockPath, timeout)
+}
+
+func waitSocketGoneContext(ctx context.Context, sockPath string, timeout time.Duration) {
 	dl := time.Now().Add(timeout)
 	for time.Now().Before(dl) {
 		if _, err := os.Stat(sockPath); os.IsNotExist(err) {
 			return
 		}
-		time.Sleep(25 * time.Millisecond)
+		if !sleepContext(ctx, 25*time.Millisecond) {
+			return
+		}
 	}
 }
 
-func probeReusable(sockPath string, reusable func(DaemonHealth) bool) (ok bool, supervisedDraining bool) {
-	h, err := ProbeDaemonHealth(sockPath)
+func probeReusable(ctx context.Context, sockPath string, reusable func(DaemonHealth) bool) (ok bool, supervisedDraining bool) {
+	h, err := probeDaemonHealthContext(ctx, sockPath)
 	if err != nil {
 		return false, false
 	}
@@ -367,16 +398,18 @@ func probeReusable(sockPath string, reusable func(DaemonHealth) bool) (ok bool, 
 	return false, h.Supervised
 }
 
-func waitSupervisedRestart(sockPath string, reusable func(DaemonHealth) bool) bool {
+func waitSupervisedRestart(ctx context.Context, sockPath string, reusable func(DaemonHealth) bool) bool {
 	if supervisedRestartGrace <= 0 {
 		return false
 	}
 	dl := time.Now().Add(supervisedRestartGrace)
 	for time.Now().Before(dl) {
-		if ok, _ := probeReusable(sockPath, reusable); ok {
+		if ok, _ := probeReusable(ctx, sockPath, reusable); ok {
 			return true
 		}
-		time.Sleep(40 * time.Millisecond)
+		if !sleepContext(ctx, 40*time.Millisecond) {
+			return false
+		}
 	}
 	return false
 }
@@ -384,6 +417,13 @@ func waitSupervisedRestart(sockPath string, reusable func(DaemonHealth) bool) bo
 // LockStartup acquires an exclusive flock on DaemonLockPath under stateDir,
 // retrying on EINTR. Callers invoke unlock when startup completes.
 func LockStartup(stateDir string) (*os.File, func(), error) {
+	return lockStartupContext(context.Background(), stateDir)
+}
+
+func lockStartupContext(ctx context.Context, stateDir string) (*os.File, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if err := os.MkdirAll(DaemonRunDir(stateDir), 0o700); err != nil {
 		return nil, nil, err
 	}
@@ -391,15 +431,9 @@ func LockStartup(stateDir string) (*os.File, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	for {
-		if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-			if errors.Is(err, syscall.EINTR) {
-				continue
-			}
-			_ = lf.Close()
-			return nil, nil, err
-		}
-		break
+	if err := flockFileContext(ctx, lf); err != nil {
+		_ = lf.Close()
+		return nil, nil, err
 	}
 	return lf, func() {
 		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
@@ -407,8 +441,31 @@ func LockStartup(stateDir string) (*os.File, func(), error) {
 	}, nil
 }
 
-func recheckUnderLock(sockPath string, reusable func(DaemonHealth) bool) bool {
-	h, err := ProbeDaemonHealth(sockPath)
+func flockFileContext(ctx context.Context, lf *os.File) error {
+	how := syscall.LOCK_EX
+	if ctx.Done() != nil {
+		how |= syscall.LOCK_NB
+	}
+	for {
+		err := syscall.Flock(int(lf.Fd()), how)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if ctx.Done() != nil && errors.Is(err, syscall.EWOULDBLOCK) {
+			if !sleepContext(ctx, 20*time.Millisecond) {
+				return ctx.Err()
+			}
+			continue
+		}
+		return err
+	}
+}
+
+func recheckUnderLock(ctx context.Context, sockPath string, reusable func(DaemonHealth) bool) bool {
+	h, err := probeDaemonHealthContext(ctx, sockPath)
 	if err != nil {
 		return false
 	}
@@ -420,11 +477,11 @@ func recheckUnderLock(sockPath string, reusable func(DaemonHealth) bool) bool {
 		// environment: drain it so existing sessions finish cleanly while our
 		// new daemon takes daemon.sock.
 		_ = SendDaemonDrain(sockPath)
-		WaitSocketGone(sockPath, 2*time.Second)
+		waitSocketGoneContext(ctx, sockPath, 2*time.Second)
 		return false
 	}
-	WaitSocketGone(sockPath, 2*time.Second)
-	ok, _ := probeReusable(sockPath, reusable)
+	waitSocketGoneContext(ctx, sockPath, 2*time.Second)
+	ok, _ := probeReusable(ctx, sockPath, reusable)
 	return ok
 }
 
@@ -457,23 +514,33 @@ func spawnDaemonChild(core, stateDir, profileDirs string, lf *os.File) (<-chan s
 	return died, logPath, nil
 }
 
-func waitDaemonReady(sockPath, logPath string, died <-chan struct{}) error {
+func waitDaemonReady(ctx context.Context, sockPath, logPath string, died <-chan struct{}) error {
 	deadline := time.Now().Add(daemonStartTimeout)
 	pollCl, closeClient := unixClient(sockPath, 2*time.Second)
 	defer closeClient()
 	for time.Now().Before(deadline) {
-		if resp, err := pollCl.Get("http://daemon/health"); err == nil {
-			var h DaemonHealth
-			ok := resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&h) == nil
-			resp.Body.Close()
-			if ok && !h.Draining {
-				return nil
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://daemon/health", nil); err == nil {
+			if resp, err := pollCl.Do(req); err == nil {
+				var h DaemonHealth
+				ok := resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&h) == nil
+				resp.Body.Close()
+				if ok && !h.Draining {
+					return nil
+				}
 			}
 		}
+		timer := time.NewTimer(30 * time.Millisecond)
 		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
 		case <-died:
+			timer.Stop()
 			return fmt.Errorf("daemon exited before readiness (see %s)", logPath)
-		case <-time.After(30 * time.Millisecond):
+		case <-timer.C:
 		}
 	}
 	return fmt.Errorf("daemon did not become ready within %ds (see %s)", int(daemonStartTimeout.Seconds()), logPath)
@@ -486,12 +553,15 @@ func desiredCoreIdentity(core, coreVersion string) string {
 	return bridge.CurrentCoreIdentity(coreVersion)
 }
 
-func ensureDaemonRunning(core, stateDir, profileDirs, wantBin, wantProxy string) (string, error) {
+func ensureDaemonRunning(ctx context.Context, core, stateDir, profileDirs, wantBin, wantProxy string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	sockPath := DaemonSocketPath(stateDir)
 	reusable := func(h DaemonHealth) bool {
 		return h.Supervised || (h.Binary == wantBin && h.ProxyEnv == wantProxy)
 	}
-	ok, sawSupervisedDraining := probeReusable(sockPath, reusable)
+	ok, sawSupervisedDraining := probeReusable(ctx, sockPath, reusable)
 	if ok {
 		return sockPath, nil
 	}
@@ -501,18 +571,24 @@ func ensureDaemonRunning(core, stateDir, profileDirs, wantBin, wantProxy string)
 	// replacement `ccmorph serve` can acquire DaemonLockPath in StartControl
 	// without deadlocking against this poll.
 	supPath := DaemonSupervisedPath(stateDir)
-	if (paths.Exists(supPath) || sawSupervisedDraining) && waitSupervisedRestart(sockPath, reusable) {
+	if (paths.Exists(supPath) || sawSupervisedDraining) && waitSupervisedRestart(ctx, sockPath, reusable) {
 		return sockPath, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 
-	lf, unlock, err := LockStartup(stateDir)
+	lf, unlock, err := lockStartupContext(ctx, stateDir)
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
 
-	if recheckUnderLock(sockPath, reusable) {
+	if recheckUnderLock(ctx, sockPath, reusable) {
 		return sockPath, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	_ = os.Remove(supPath)
 
@@ -520,7 +596,7 @@ func ensureDaemonRunning(core, stateDir, profileDirs, wantBin, wantProxy string)
 	if err != nil {
 		return "", err
 	}
-	if err := waitDaemonReady(sockPath, logPath, died); err != nil {
+	if err := waitDaemonReady(ctx, sockPath, logPath, died); err != nil {
 		return "", err
 	}
 	return sockPath, nil
@@ -571,36 +647,51 @@ type leaseAttempt struct {
 	errMsg string
 }
 
-func attemptDaemonLease(sockPath, logPath, profileName string, payload []byte) leaseAttempt {
+func attemptDaemonLease(ctx context.Context, sockPath, logPath, profileName string, payload []byte) leaseAttempt {
+	if err := ctx.Err(); err != nil {
+		return leaseAttempt{lease: &DaemonLease{Log: logPath}, errMsg: fmt.Sprintf("ccmorph: '%s': daemon lease canceled: %v", profileName, err)}
+	}
 	tr := &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
-			return d.DialContext(ctx, "unix", sockPath)
+			return d.DialContext(dctx, "unix", sockPath)
 		},
 		DisableKeepAlives:     true,
 		ResponseHeaderTimeout: wire.AdapterReadyLimit(),
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://daemon/lease", bytes.NewReader(payload))
+	// Stream lifetime belongs to the returned lease (closed by lease.Close()),
+	// while cancellation of ctx aborts any in-flight dial, header wait, or
+	// readiness line read before a lease is returned.
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	stopWatch := context.AfterFunc(ctx, streamCancel)
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodPost, "http://daemon/lease", bytes.NewReader(payload))
 	if err != nil {
-		cancel()
+		stopWatch()
+		streamCancel()
 		tr.CloseIdleConnections()
 		return leaseAttempt{lease: &DaemonLease{Log: logPath}, errMsg: fmt.Sprintf("ccmorph: '%s': daemon lease request failed: %v", profileName, err)}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := (&http.Client{Transport: tr}).Do(req)
 	if err != nil {
-		cancel()
+		stopWatch()
+		streamCancel()
 		tr.CloseIdleConnections()
-		return leaseAttempt{lease: &DaemonLease{Log: logPath}, retry: true, errMsg: fmt.Sprintf("ccmorph: '%s': daemon lease failed: %v", profileName, err)}
+		return leaseAttempt{lease: &DaemonLease{Log: logPath}, retry: ctx.Err() == nil, errMsg: fmt.Sprintf("ccmorph: '%s': daemon lease failed: %v", profileName, err)}
 	}
 	if resp.StatusCode == http.StatusServiceUnavailable || resp.Header.Get("X-Ccmorph-Draining") == "1" {
-		cancel()
+		stopWatch()
+		streamCancel()
 		resp.Body.Close()
 		tr.CloseIdleConnections()
-		return leaseAttempt{lease: &DaemonLease{Log: logPath}, retry: true, errMsg: fmt.Sprintf("ccmorph: '%s': daemon draining", profileName)}
+		return leaseAttempt{lease: &DaemonLease{Log: logPath}, retry: ctx.Err() == nil, errMsg: fmt.Sprintf("ccmorph: '%s': daemon draining", profileName)}
 	}
-	return readLeaseResponse(resp, tr, cancel, logPath, profileName)
+	res := readLeaseResponse(resp, tr, streamCancel, logPath, profileName)
+	if !stopWatch() || ctx.Err() != nil {
+		res.lease.Close()
+		return leaseAttempt{lease: &DaemonLease{Log: logPath}, errMsg: fmt.Sprintf("ccmorph: '%s': daemon lease canceled: %v", profileName, ctx.Err())}
+	}
+	return res
 }
 
 func readLeaseResponse(resp *http.Response, tr *http.Transport, cancel context.CancelFunc, logPath, profileName string) leaseAttempt {
@@ -662,6 +753,16 @@ func readLeaseResponse(resp *http.Response, tr *http.Transport, cancel context.C
 // spawning it when necessary. The returned lease stays alive until Close is
 // called or the daemon's stream ends (Dead/Lost).
 func AcquireDaemonLease(core, coreVersion, stateDir, profileDirs, profileName, model, role string, launcherPID int, errw io.Writer) (*DaemonLease, bool) {
+	return AcquireDaemonLeaseContext(context.Background(), core, coreVersion, stateDir, profileDirs, profileName, model, role, launcherPID, errw)
+}
+
+// AcquireDaemonLeaseContext is AcquireDaemonLease with cancellation for any
+// startup lock, daemon readiness wait, HTTP lease dial/headers wait, or retry
+// backoff before the lease is established.
+func AcquireDaemonLeaseContext(ctx context.Context, core, coreVersion, stateDir, profileDirs, profileName, model, role string, launcherPID int, errw io.Writer) (*DaemonLease, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if errw == nil {
 		errw = io.Discard
 	}
@@ -681,23 +782,29 @@ func AcquireDaemonLease(core, coreVersion, stateDir, profileDirs, profileName, m
 	const maxAttempts = 5
 	retryWait := 50 * time.Millisecond
 	for attempt := range maxAttempts {
-		sockPath, err := ensureDaemonRunning(core, stateDir, profileDirs, wantBin, wantProxy)
-		if err != nil {
-			stopProgress()
-			fmt.Fprintf(errw, "ccmorph: '%s': %v\n", profileName, err)
+		if ctx.Err() != nil {
 			return &DaemonLease{Log: logPath}, false
 		}
-		res := attemptDaemonLease(sockPath, logPath, profileName, payload)
+		sockPath, err := ensureDaemonRunning(ctx, core, stateDir, profileDirs, wantBin, wantProxy)
+		if err != nil {
+			stopProgress()
+			if ctx.Err() == nil {
+				fmt.Fprintf(errw, "ccmorph: '%s': %v\n", profileName, err)
+			}
+			return &DaemonLease{Log: logPath}, false
+		}
+		res := attemptDaemonLease(ctx, sockPath, logPath, profileName, payload)
 		if res.ok {
 			return res.lease, true
 		}
-		if res.retry && attempt+1 < maxAttempts {
-			time.Sleep(retryWait)
+		if res.retry && attempt+1 < maxAttempts && sleepContext(ctx, retryWait) {
 			retryWait *= 2
 			continue
 		}
 		stopProgress()
-		fmt.Fprintln(errw, res.errMsg)
+		if ctx.Err() == nil {
+			fmt.Fprintln(errw, res.errMsg)
+		}
 		return res.lease, false
 	}
 	return &DaemonLease{Log: logPath}, false

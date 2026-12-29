@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"net/url"
 	"os"
 	"os/exec"
@@ -416,6 +417,12 @@ func TestRunLaunchHopStopsOriginWatchBeforeAdapterRebind(t *testing.T) {
 			if _, rc := flow.runLaunch(&planA); rc != 0 {
 				t.Fatalf("pass 1 (a) rc = %d, want 0", rc)
 			}
+			flow.session.proxy.state.mu.Lock()
+			leakedAgents := flow.session.proxy.state.agents
+			flow.session.proxy.state.mu.Unlock()
+			if leakedAgents != nil {
+				t.Fatal("pass 1 left agentHop active after runClaude returned")
+			}
 			seen, err := os.ReadFile(envDump)
 			if err != nil || !strings.Contains(string(seen), "CCMORPH_AGENT_PROXY=") {
 				t.Fatalf("pass 1 did not start agentHop (env=%q, err=%v)", string(seen), err)
@@ -478,4 +485,100 @@ func TestAdapterStartClosesDisplacedLease(t *testing.T) {
 
 	routes.adapterStop()
 	waitDaemonSessionProfile(t, state, pid, "")
+}
+
+// TestAgentHopStopCancelsInFlightOriginAcquire verifies that agentHop.stop()
+// cancels an in-flight AcquireDaemonLeaseContext inside startOriginWatch and
+// returns promptly even when the replacement adapter takes a long time to start.
+func TestAgentHopStopCancelsInFlightOriginAcquire(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	state := filepath.Join(home, ".config", "ccmorph")
+	profiles := filepath.Join(state, "profiles")
+	libexec := t.TempDir()
+	for _, d := range []string{state, profiles} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(state, "a.conf"), []byte("type=apikey\nbase_url=https://a.invalid\napi_key=sk-a\nmodel=m1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	inStart := make(chan struct{})
+	releaseStart := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releaseStart:
+		default:
+			close(releaseStart)
+		}
+	})
+	srv := newDaemonServer(state, profiles, true, func(string, ...any) {})
+	srv.startInst = func(opts adapter.InstanceOptions) (*adapter.Instance, error) {
+		select {
+		case <-inStart:
+		default:
+			close(inStart)
+		}
+		<-releaseStart
+		return &adapter.Instance{Profile: opts.Profile, Port: 41099}, nil
+	}
+	if err := srv.StartControl(); err != nil {
+		t.Fatalf("StartControl: %v", err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-releaseStart:
+		default:
+			close(releaseStart)
+		}
+		srv.Close()
+		<-srv.Done()
+	})
+
+	lost := make(chan struct{})
+	l := &launcher{
+		dir: state, profileDirs: profiles, libexec: libexec, launcherPID: os.Getpid(),
+		adapter: adapterState{
+			profile:   "a",
+			modelHint: "m1",
+			lease:     daemonclient.NewDaemonLease(0, "41000", lost, nil),
+		},
+	}
+	routes := l.runner().routes
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &agentHop{
+		run:    filepath.Join(t.TempDir(), "run"),
+		stopCh: make(chan struct{}),
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	if err := os.MkdirAll(h.run, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initial, _ := url.Parse("http://127.0.0.1:41000")
+	h.origin.refresh = h.originRefresher(routes, "a", initial)
+	h.startOriginWatch(routes)
+
+	close(lost)
+	select {
+	case <-inStart:
+	case <-time.After(3 * time.Second):
+		t.Fatal("origin watcher did not reach blocked daemon StartInst")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		h.stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("agentHop.stop blocked waiting on in-flight origin AcquireDaemonLease")
+	}
 }

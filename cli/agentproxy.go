@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -37,6 +38,8 @@ type agentHop struct {
 	mu      sync.Mutex
 	stopped bool
 	stopCh  chan struct{}
+	ctx     context.Context
+	cancel  context.CancelFunc
 	watchWG sync.WaitGroup
 	targets *gatewayd.TargetCache
 	logMu   sync.Mutex
@@ -196,11 +199,15 @@ func (flow *proxySession) startAgentHop(o agentproxy.Options, extra string) (*ag
 	if err != nil {
 		return nil, "", err
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	h := &agentHop{
 		run:    filepath.Join(flow.env.dir, "run", "agent-proxy."+strconv.Itoa(flow.env.launcherPID)),
 		stopCh: make(chan struct{}),
+		ctx:    ctx,
+		cancel: cancel,
 	}
 	if err := os.MkdirAll(h.run, 0o700); err != nil {
+		cancel()
 		return nil, "", err
 	}
 	// Registered before the proxy starts, so a TERM mid-start still removes the run dir.
@@ -217,6 +224,7 @@ func (flow *proxySession) startAgentHop(o agentproxy.Options, extra string) (*ag
 	bundlePath := filepath.Join(h.run, "ca-bundle.pem")
 	if err := os.WriteFile(bundlePath, bundle, 0o600); err != nil {
 		flow.swapAgents(nil)
+		cancel()
 		os.RemoveAll(h.run)
 		return nil, "", err
 	}
@@ -234,6 +242,7 @@ func (flow *proxySession) startAgentHop(o agentproxy.Options, extra string) (*ag
 	p, err := agentproxy.Start(ca, o)
 	if err != nil {
 		flow.swapAgents(nil)
+		cancel()
 		os.RemoveAll(h.run)
 		return nil, "", err
 	}
@@ -281,6 +290,16 @@ func (h *agentHop) writeBashEnvLocked() (string, error) {
 	})
 }
 
+func (h *agentHop) stopCtx() context.Context {
+	h.mu.Lock()
+	ctx := h.ctx
+	h.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
 func (h *agentHop) isStopped() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -320,7 +339,7 @@ func (h *agentHop) originRefresher(l *adapterSession, name string, initial *url.
 		if lease != nil && !lease.Dead() && (stale == nil || cur.Host != stale.Host) {
 			return cur, nil
 		}
-		newLease, ok := daemonclient.AcquireDaemonLease(daemonCore(l.env.libexec), Version, l.env.dir, l.env.profileDirs, name, model, "session", pid, io.Discard)
+		newLease, ok := daemonclient.AcquireDaemonLeaseContext(h.stopCtx(), daemonCore(l.env.libexec), Version, l.env.dir, l.env.profileDirs, name, model, "session", pid, io.Discard)
 		if !ok || newLease.Port == "" {
 			newLease.Close()
 			return nil, fmt.Errorf("adapter for %s did not restart", name)
@@ -414,8 +433,11 @@ func (h *agentHop) stop() {
 			close(h.stopCh)
 		}
 	}
-	p, targets := h.p, h.targets
+	p, targets, cancel := h.p, h.targets, h.cancel
 	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	targets.Close()
 	if p != nil {
 		p.Close()
@@ -440,8 +462,9 @@ func (h *agentHop) targetResolver(l *runtimeEnv, cfg gatewayd.TargetCacheConfig)
 	}
 	if cfg.Gateway == nil {
 		launcherPID := l.launcherPID
+		stopCtx := h.stopCtx()
 		cfg.Gateway = func(t agentproxy.Target, pick agentproxy.Pick) (agentproxy.Target, func() bool, error) {
-			return resolveSessionGateway(cfg, launcherPID, t, pick)
+			return resolveSessionGateway(stopCtx, cfg, launcherPID, t, pick)
 		}
 	}
 	h.mu.Lock()
@@ -455,8 +478,8 @@ func (h *agentHop) targetResolver(l *runtimeEnv, cfg gatewayd.TargetCacheConfig)
 	return h.targets.Resolve
 }
 
-func resolveSessionGateway(cfg gatewayd.TargetCacheConfig, launcherPID int, t agentproxy.Target, pick agentproxy.Pick) (agentproxy.Target, func() bool, error) {
-	lease, ok := daemonclient.AcquireDaemonLease(cfg.Core, cfg.CoreVersion, cfg.StateDir, cfg.ProfileDirs, pick.Word, gatewayd.AdapterModelHint(t, pick), "subagent", launcherPID, io.Discard)
+func resolveSessionGateway(ctx context.Context, cfg gatewayd.TargetCacheConfig, launcherPID int, t agentproxy.Target, pick agentproxy.Pick) (agentproxy.Target, func() bool, error) {
+	lease, ok := daemonclient.AcquireDaemonLeaseContext(ctx, cfg.Core, cfg.CoreVersion, cfg.StateDir, cfg.ProfileDirs, pick.Word, gatewayd.AdapterModelHint(t, pick), "subagent", launcherPID, io.Discard)
 	if !ok {
 		return agentproxy.Target{}, nil, fmt.Errorf("adapter for %s did not start", pick.Word)
 	}

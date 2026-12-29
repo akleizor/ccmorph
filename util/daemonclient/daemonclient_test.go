@@ -2,6 +2,7 @@ package daemonclient
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -426,7 +427,7 @@ func TestEnsureDaemonRunningSupervisedRestartAndStaleDrain(t *testing.T) {
 			}
 		})
 
-		sock, err := ensureDaemonRunning("/nonexistent/core", state, filepath.Join(state, "profiles"), desiredCoreIdentity("/nonexistent/core", ""), AmbientProxyFingerprint())
+		sock, err := ensureDaemonRunning(context.Background(), "/nonexistent/core", state, filepath.Join(state, "profiles"), desiredCoreIdentity("/nonexistent/core", ""), AmbientProxyFingerprint())
 		if err != nil || sock != DaemonSocketPath(state) {
 			t.Fatalf("ensureDaemonRunning during supervised restart = (%q, %v)", sock, err)
 		}
@@ -458,7 +459,7 @@ func TestEnsureDaemonRunningSupervisedRestartAndStaleDrain(t *testing.T) {
 		if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ensureDaemonRunning(script, state, filepath.Join(state, "profiles"), desiredCoreIdentity(script, ""), AmbientProxyFingerprint()); err == nil {
+		if _, err := ensureDaemonRunning(context.Background(), script, state, filepath.Join(state, "profiles"), desiredCoreIdentity(script, ""), AmbientProxyFingerprint()); err == nil {
 			t.Fatal("expected ensureDaemonRunning to fail after draining stale daemon and spawning exit-1 script")
 		}
 		if !drained.Load() {
@@ -566,7 +567,7 @@ func TestDaemonEnsureRunningPassesLockFDToChild(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := ensureDaemonRunning(script, state, profiles, desiredCoreIdentity(script, ""), AmbientProxyFingerprint())
+	_, err := ensureDaemonRunning(context.Background(), script, state, profiles, desiredCoreIdentity(script, ""), AmbientProxyFingerprint())
 	if err == nil {
 		t.Fatal("expected ensureDaemonRunning to fail because fake-core exits 1")
 	}
@@ -577,4 +578,64 @@ func TestDaemonEnsureRunningPassesLockFDToChild(t *testing.T) {
 	if got := strings.TrimSpace(string(raw)); got != "3:yes" {
 		t.Fatalf("child observed %q, want 3:yes", got)
 	}
+}
+
+func TestAcquireDaemonLeaseContextCancelsPromptly(t *testing.T) {
+	t.Run("blocked_lease_headers", func(t *testing.T) {
+		state := t.TempDir()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		stop := startFakeDaemonUnixServer(t, state, func(w http.ResponseWriter, r *http.Request) {
+			close(entered)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		})
+		defer func() {
+			close(release)
+			stop()
+		}()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan bool, 1)
+		go func() {
+			_, ok := AcquireDaemonLeaseContext(ctx, "", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 21, nil)
+			done <- ok
+		}()
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("AcquireDaemonLeaseContext did not reach /lease handler")
+		}
+		cancel()
+		select {
+		case ok := <-done:
+			if ok {
+				t.Fatal("canceled AcquireDaemonLeaseContext unexpectedly succeeded")
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("AcquireDaemonLeaseContext did not abort promptly on context cancel")
+		}
+	})
+
+	t.Run("blocked_startup_flock", func(t *testing.T) {
+		state := t.TempDir()
+		_, unlock, err := LockStartup(state)
+		if err != nil {
+			t.Fatalf("LockStartup: %v", err)
+		}
+		defer unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, ok := AcquireDaemonLeaseContext(ctx, "/nonexistent/core", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 22, nil)
+		if ok {
+			t.Fatal("canceled AcquireDaemonLeaseContext under held startup lock unexpectedly succeeded")
+		}
+		if elapsed := time.Since(start); elapsed > 1*time.Second {
+			t.Fatalf("AcquireDaemonLeaseContext took %v under held startup lock, want < 1s", elapsed)
+		}
+	})
 }
