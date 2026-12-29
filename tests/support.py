@@ -43,6 +43,26 @@ def stdin_a_terminal():
 # Override with CCMORPH_TEST_HANG_TIMEOUT.
 HANG_TIMEOUT = float(os.environ.get("CCMORPH_TEST_HANG_TIMEOUT", "120"))
 
+# Run-controls an operator's own shell can export, and that bash applies the
+# moment it inherits them: SHELLOPTS=noclobber makes `> file` refuse the file
+# mktemp just created, BASH_ENV executes an operator file as step code,
+# GLOBIGNORE/FIGNORE/CDPATH change expansion, and GIT_* move a repo probe to
+# another repository. A test running a real workflow step body owes that step
+# the environment the runner gives it, not the developer's shell (REVIEW.md
+# rule 3: the local environment must not change gate test results).
+SHELL_RUN_CONTROLS = frozenset({
+    "SHELLOPTS", "BASHOPTS", "BASH_ENV", "ENV", "CDPATH", "FIGNORE", "GLOBIGNORE",
+})
+
+
+def step_subprocess_env(**extra):
+    """os.environ minus inherited shell/Git run-controls, plus the scenario's
+    vars — the env a test hands a subprocess that runs a real workflow step."""
+    kept = {k: v for k, v in os.environ.items()
+            if k not in SHELL_RUN_CONTROLS and not k.startswith("GIT_")}
+    kept.update(extra)
+    return kept
+
 
 def wait_until(pred, timeout, interval=0.05):
     """Poll `pred` until it answers true, giving up after `timeout` seconds.

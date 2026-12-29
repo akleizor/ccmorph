@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from support import HANG_TIMEOUT
+from support import HANG_TIMEOUT, step_subprocess_env
 
 CI = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
 
@@ -184,13 +184,14 @@ def run_zsh_suites_step(tmp_path, *, fail="", syntax_fail=False, require_serial=
     scratch.mkdir()
     script = root / "step.sh"
     script.write_text(zsh_suites_step_body())
-    env = {k: v for k, v in os.environ.items() if k not in ("CCMORPH_TEST_JOBS", "CCMORPH_INSTALL_JOBS")}
-    env.update(
-        PATH=f"{root / 'bin'}{os.pathsep}{env['PATH']}",
+    env = step_subprocess_env(
+        PATH=f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}",
         RUNNER_TEMP=str(runner_temp),
         FAKE_ZSH_LOG=str(scratch / "calls.log"),
         FAKE_ZSH_FAIL=fail,
     )
+    for var in ("CCMORPH_TEST_JOBS", "CCMORPH_INSTALL_JOBS"):
+        env.pop(var, None)
     if syntax_fail:
         env["FAKE_ZSH_SYNTAX_FAIL"] = "1"
     if require_serial:
